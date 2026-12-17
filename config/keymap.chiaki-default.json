@@ -1,0 +1,17 @@
+{
+  "windowOwnerKeyword": "chiaki",
+  "keys": {
+    "move_forward": 126,
+    "move_back": 125,
+    "move_left": 123,
+    "move_right": 124,
+    "cross": 36,
+    "circle": 51,
+    "square": 42,
+    "triangle": 8,
+    "l1": 19,
+    "r1": 20,
+    "options": 31,
+    "touchpad": 17
+  }
+}

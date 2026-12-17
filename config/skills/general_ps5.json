@@ -1,0 +1,29 @@
+{
+  "id": "general_ps5",
+  "name": "通用 PS5 遊戲",
+  "gameTitle": "PlayStation 5",
+  "defaultLongTermGoal": "探索遊戲世界並推進主線進度",
+  "defaultShortTermGoal": "移動角色並與前方目標互動",
+  "buttonDescriptions": {
+    "move_forward": "Move forward / Up",
+    "move_back": "Move backward / Down",
+    "move_left": "Move left",
+    "move_right": "Move right",
+    "r2": "Heavy attack / Accelerate / Fire (R2)",
+    "l2": "Aim / Guard / Brake (L2)",
+    "cross": "Confirm / Jump / Interact (X)",
+    "circle": "Cancel / Dodge / Back (O)",
+    "square": "Light attack / Use item",
+    "triangle": "Special interact / Switch",
+    "l1": "Block / Wheel (L1)",
+    "r1": "Attack / Cover (R1)",
+    "l3": "Sprint (L3)",
+    "touchpad": "Map / Menu",
+    "options": "Pause Menu"
+  },
+  "tacticalRules": [
+    "Navigate menus cleanly with directional keys and cross/circle.",
+    "Avoid getting stuck against walls; turn left or right if the scene does not change.",
+    "Never make PlayStation Store purchases, delete save data, or modify console settings."
+  ]
+}

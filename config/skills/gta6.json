@@ -1,0 +1,147 @@
+{
+  "id": "gta6",
+  "name": "GTA VI (10-Pack 完整攻略 Skill)",
+  "gameTitle": "Grand Theft Auto VI",
+  "markdownGuideFiles": [
+    "gta6-general-gameplay.md",
+    "gta6_10pack/11_lr_stick_cracking.md"
+  ],
+  "topicModules": [
+    {
+      "file": "gta6_10pack/01_map_regions_and_navigation.md",
+      "keywords": ["地圖", "導航", "區域", "位置", "傳送", "計程車", "rydeme", "vice city", "leonida", "keys", "gellhorn", "kalaga", "map"]
+    },
+    {
+      "file": "gta6_10pack/02_economy_banking_and_laundering.md",
+      "keywords": ["錢", "賺錢", "存錢", "銀行帳戶", "atm", "洗錢", "buckme", "當鋪", "鈔票", "money", "bank", "cash", "launder"]
+    },
+    {
+      "file": "gta6_10pack/03_heists_banks_and_robberies.md",
+      "keywords": ["搶劫", "搶", "銀行", "金庫", "珠寶", "運鈔車", "幫派", "據點", "heist", "rob", "vault", "jewelry"]
+    },
+    {
+      "file": "gta6_10pack/04_vehicles_and_trackers.md",
+      "keywords": ["車", "載具", "超跑", "機車", "船", "飛機", "直升機", "追蹤器", "車庫", "偷車", "改裝", "car", "vehicle", "drive", "heli", "boat"]
+    },
+    {
+      "file": "gta6_10pack/05_safe_codes_and_locks.md",
+      "keywords": ["保險箱", "密碼", "撬鎖", "開鎖", "破解", "鑽孔", "內視鏡", "safe", "code", "lock", "crack", "hack"]
+    },
+    {
+      "file": "gta6_10pack/06_weapons_and_combat.md",
+      "keywords": ["槍", "武器", "戰鬥", "射擊", "瞄準", "掩體", "補血", "護甲", "炸彈", "weapon", "gun", "combat", "shoot", "fight"]
+    },
+    {
+      "file": "gta6_10pack/07_stealth_heat_and_wanted.md",
+      "keywords": ["警察", "消星", "通緝", "潛行", "監視器", "熱度", "逃跑", "躲", "stealth", "wanted", "police", "cop", "heat"]
+    },
+    {
+      "file": "gta6_10pack/08_chapters_missables_and_endings.md",
+      "keywords": ["主線", "章節", "結局", "錯過", "任務", "劇情", "chapter", "ending", "missable", "story", "mission"]
+    },
+    {
+      "file": "gta6_10pack/09_collectibles_chests_and_secrets.md",
+      "keywords": ["收集", "寶箱", "沉船", "塗鴉", "手錶", "紅鶴", "秘密", "彩蛋", "作弊", "collectible", "chest", "secret"]
+    },
+    {
+      "file": "gta6_10pack/10_hunting_races_and_100pct.md",
+      "keywords": ["打獵", "動物", "賽車", "競速", "撞車", "跳躍", "100%", "獎盃", "hunt", "race", "derby", "trophy"]
+    }
+  ],
+  "defaultLongTermGoal": "賺錢",
+  "defaultShortTermGoal": "開車閑晃，找目標，不要被警察抓到",
+  "buttonDescriptions": {
+    "move_forward": "Left Stick Up: Walk/run forward, pitch down in aircraft, or push borescope forward",
+    "move_back": "Left Stick Down: Walk back, pull pitch up in aircraft, or retract borescope",
+    "move_left": "Left Stick Left: Walk/steer left or turn dial counter-clockwise",
+    "move_right": "Left Stick Right: Walk/steer right or turn dial clockwise",
+    "l_rotate_cw": "Hold Left Stick pushed outward and slowly sweep 360° clockwise to search for red sweet-spot when L icon is on screen and NO red is visible",
+    "l_rotate_ccw": "Hold Left Stick pushed outward and slowly sweep 360° counter-clockwise to search for red sweet-spot",
+    "l_hold_here": "FREEZE & HOLD Left Stick at its exact current angle (do NOT release!) immediately when RED indicator appears on L cracking screen",
+    "r_up": "Right Stick Up: Look/aim up or steer borescope camera up",
+    "r_down": "Right Stick Down: Look/aim down or steer borescope camera down",
+    "r_left": "Right Stick Left: Pan camera/aim left or rotate lockpick/borescope left",
+    "r_right": "Right Stick Right: Pan camera/aim right or rotate lockpick/borescope right",
+    "r_rotate_cw": "Hold Right Stick pushed outward and slowly sweep 360° clockwise to search for red sweet-spot when R icon is on screen and NO red is visible",
+    "r_rotate_ccw": "Hold Right Stick pushed outward and slowly sweep 360° counter-clockwise to search for red sweet-spot",
+    "r_hold_here": "FREEZE & HOLD Right Stick at its exact current angle (do NOT release!) immediately when RED indicator appears on R cracking screen",
+    "r2": "Accelerate gas pedal (car/boat/aircraft thrust) / Shoot weapon / Drill pressure",
+    "l2": "Brake or reverse (vehicle) / Aim weapon / Contextual interact / Drill balance",
+    "cross": "Jump/climb (on foot) / Handbrake (vehicle) / Confirm menu / Rapid tap on safe failsafe",
+    "circle": "Crouch (on foot) / Duck or Headlights (vehicle) / Yaw right (aircraft) / Cancel menu",
+    "square": "Melee punch / Yaw left (aircraft)",
+    "triangle": "Enter or exit vehicle (double-tap for boat autopilot) / Interact with doors, NPCs, trunk, items / Quick weapon swap",
+    "l1": "Hold: Weapon Wheel (attach/detach suppressor & flashlight) / Tap: Holster / Push beached boat",
+    "r1": "Take cover (on foot) / Fire aircraft weapons",
+    "l3": "Sprint/Run (on foot) / Horn or Nitro (vehicle) / Landing gear (plane)",
+    "r3": "Hold: Look behind / Tap: Switch weapon hand or ADS zoom while aiming",
+    "focus": "Press L3+R3 together: Free Focus scan (highlight safes, loot, cameras, notes, weak points) or Combat Slow-Mo",
+    "touchpad": "Open Leonida / Vice City Map",
+    "options": "Pause Menu / Settings"
+  },
+  "tacticalRules": [
+    "PS5 Home Menu: move right to Grand Theft Auto VI and press cross to launch.",
+    "Before entering buildings/shops/hideouts, press focus (L3+R3) for free scan of safes, cameras, alarms, and code notes.",
+    "Driving: hold r2 gas, steer move_left/move_right, l2 brake/reverse, cross handbrake, triangle enter/exit car.",
+    "On foot: move_forward/left/right, l3 sprint, cross jump/climb, triangle interact, r1 cover/Study, l2 aim + r2 shoot; heal in cover if HP < 40%.",
+    "L/R Cracking Minigame Rule: When L or R stick icons appear on screen: if NO red indicator is visible, hold-push and sweep 360° (l_rotate_cw / r_rotate_cw); the instant RED appears, immediately FREEZE and hold that exact angle (l_hold_here / r_hold_here) without releasing!",
+    "Wanted evasion: 1-2 stars hide in alley or Pay 'n' Spray; 3+ stars enter tunnel/subway/parking garage to break helicopter LOS then swap cars. Deposit pocket cash at physical ATM via BuckMe ATM Finder.",
+    "Never open PS Store checkout, never buy Shark Cards, never delete saves."
+  ],
+  "knowledge": {
+    "vehicles": [
+      "陸地載具（汽車/機車/卡車）：R2 油門、L2 煞車/倒車、左搖桿轉向、✕ 手煞車甩尾、○ 輕按開關大燈/長按低頭躲子彈、L3 喇叭/氮氣、長按 R3 看後方、△ 上下車、D-Pad 左右方向燈。",
+      "船隻/水上載具：R2 加速、L2 煞車倒船、連按兩下 △ 開啟船隻自動駕駛並離開舵位、擱淺時靠近船身按住 L1 推回水中。",
+      "直升機/飛機：R2 增加推力、L2 減少推力、左搖桿控制俯仰與滾轉、右搖桿環顧視野、□/○（或 L1/R1）偏航轉向、L3 收放起落架、R1 發射機載武器。",
+      "後車廂系統：走到個人載具後方按 △ 可開啟後車廂存放長槍，避免街頭顯眼引警。"
+    ],
+    "weapons": [
+      "瞄準與射擊：按住 L2 瞄準、R2 射擊；瞄準時按 D-Pad 左右切換肩射視角、按 R3 切換第一人稱瞄具縮放。",
+      "武器輪盤：按住 L1 開啟武器輪盤，可直接在輪盤中裝卸消音器與戰術手電筒，不需回槍店。",
+      "掩體與近戰：R1 貼牆掩護、□ 近戰揮拳、△ 快速切槍、長按 D-Pad 右引爆炸藥（黏彈）、L3+R3 同時按下啟動專注/特殊慢動作能力。"
+    ],
+    "lockpickingAndHacking": [
+      "密碼保險箱：優先搜尋辦公室筆電、便利貼、白板找密碼，靜音開啟不引警。",
+      "爆破保險箱：可用黏彈/手榴彈直接炸開，但會立刻觸發警報與通緝，需搶完馬上騎機車逃離。",
+      "多階段撬鎖/鑽孔保險箱（如 Safe Word 任務）：1) 鑽孔階段輕按 L2+R2 保持在安全區間（變紅立即放鬆防過熱）；2) 內視鏡/鎖芯階段用左搖桿(L)前後推進/旋轉 + 右搖桿(R)多角度旋轉對準目標環（可用 l_rotate_cw/ccw 與 r_rotate_cw/ccw 掃描角度）；3) 鎖定後按住 L2+R2 並快速連按 ✕ 開門。"
+    ],
+    "interactions": [
+      "環境互動：靠近門、NPC、道具、載具按 △ 互動，或長按 L2 觸發情境互動選單。",
+      "手機與導航：D-Pad 上開啟手機（長按開 WAiNK App）、D-Pad 下顯示目標/放大迷你地圖、Touchpad 開啟全地圖。",
+      "金融三層系統：現金分為「隨身現金 (Pocket Cash)」、「BuckMe 數位活存」與「家庭儲蓄 (Family Savings)」；死亡或被捕會扣隨身現金，務必常用手機 BuckMe 存錢；搶來的標記鈔票（Marked Bills）需透過黑市聯絡人洗白。"
+    ],
+    "moneyMaking": [
+      "第1章（Leonida Keys 初期）：清理地圖黃色面具「幫派據點」開保險箱（$1,000-$2,000）、海底沈船潛水尋寶、超商加油站搶劫（$200-$500）。",
+      "第2章（Port Gellhorn 中期）：解鎖 Moses 偷車任務（每台 $1,000+，清單總計 $22,000+）、Jason 專屬 Bret 狩獵高價動物、Ambrosia 賽道撞車大賽（$3,800-$6,300）。",
+      "第3-4章（Vice City 後期暴富）：珠寶店搶劫（$10,000-$25,000）、Randy 超跑清單出口（保持無損每台 $30,000+）、大型銀行金庫與運鈔車劫案（單次 $100,000-$205,000，建議準備機車甩開 4 星警力）。"
+    ],
+    "mapGuide": [
+      "Leonida Keys（群島起點，海灘/潛水/初期幫派據點）",
+      "Port Gellhorn（工業港區，Moses 車廠、Kingpin 保齡球館、Brooks 船廠、汽車旅館）",
+      "Cottonmouth Lake / Pelican Valley / Hamlet / Belville（內陸湖泊、露營車公園、廢車場、重機幫據點與狩獵區）",
+      "Vice City（主都會區：Salton 航運區、Little Cuba、La Perle、Country Club 高爾夫俱樂部、珠寶店與大型銀行）"
+    ],
+    "safeCodes": {
+      "Chatfield Storage & Logistics": "5800",
+      "Sunrise RV Park (Cottonmouth Lake)": "6769",
+      "Kingpin Bowling (Port Gellhorn)": "0330",
+      "Brooks Boatworks (Port Gellhorn)": "6823",
+      "La Cascara Motel (Port Gellhorn)": "6969",
+      "Pelican Valley Outpost": "0072",
+      "Nova Auto Junkyard (Hamlet)": "7777",
+      "Delights Cabaret (Port Gellhorn)": "2008",
+      "Farm Fix Meth Lab (Belville)": "2121",
+      "Biker Hideout / Thirsty Wolf Bar (Belville)": "1982",
+      "Saber Shipping Facility (Salton, Vice City)": "1122",
+      "Casa Guardia (Little Cuba, Vice City)": "1965",
+      "Saber Shipping Yard (Little Cuba, Vice City)": "8046",
+      "Janjak's Garage (La Perle)": "4444",
+      "Palmer Fishing Warehouse (Bobcat Key)": "1886",
+      "Country Club Office": "1818",
+      "Belpoint Safe": "4242",
+      "Belpoint Shipwreck Safe": "731997",
+      "Marbelle Hotel": "955214",
+      "Covgari Jewellery Store": "0502"
+    }
+  }
+}
