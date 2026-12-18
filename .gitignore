@@ -1,6 +1,7 @@
 # Build & IDE artifacts
 .build/
 .swiftpm/
+dist/
 *.xcodeproj
 *.xcworkspace
 .DS_Store
@@ -12,6 +13,7 @@
 # Python virtual environments & caches
 local_d1/.venv/
 lerobot_ps5/.venv/
+policy_studio/.venv/
 **/__pycache__/
 *.pyc
 
@@ -23,7 +25,14 @@ datasets/
 lerobot_dataset_v3/
 live_stream/
 local_d1/d1-omni-600M-MLX-4bit/
+local_d1/models/
+local_d1/installed_model.json
 *.safetensors
+*.pt
+*.onnx
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
 telemetry.sqlite
 telemetry.sqlite-shm
 telemetry.sqlite-wal
@@ -32,3 +41,8 @@ telemetry.sqlite-wal
 *.mp4
 *.mkv
 *.mov
+
+# Runtime logs, proof videos & failure bundles (keep only lightweight roadmap)
+logs/*
+!logs/ai_tuning_roadmap.md
+!logs/ai_tuning_roadmap.json

@@ -76,7 +76,10 @@ public struct AppConfig: Equatable, Sendable {
     ) throws -> AppConfig {
         let args = Array(arguments.dropFirst())
         if args.isEmpty {
-            return AppConfig(mode: .help, apiKey: nonEmpty(environment["GEMINI_API_KEY"]))
+            return AppConfig(
+                mode: .help,
+                apiKey: nonEmpty(environment["GEMINI_API_KEY"]) ?? loadAPIKeyFromDotEnv()
+            )
         }
 
         var goal: String?
@@ -333,23 +336,31 @@ public struct AppConfig: Equatable, Sendable {
     private static func loadAPIKeyFromDotEnv(
         directory: String = FileManager.default.currentDirectoryPath
     ) -> String? {
-        let envURL = URL(fileURLWithPath: directory).appendingPathComponent(".env")
-        guard let content = try? String(contentsOf: envURL, encoding: .utf8) else {
-            return nil
+        var candidateDirs = [directory]
+        if let bundleProjectDir = Bundle.main.object(forInfoDictionaryKey: "PS5StudioProjectDir") as? String,
+           !bundleProjectDir.isEmpty,
+           !candidateDirs.contains(bundleProjectDir) {
+            candidateDirs.append(bundleProjectDir)
         }
-        for rawLine in content.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            let cleaned = line.hasPrefix("export ") ? String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces) : line
-            guard cleaned.hasPrefix("GEMINI_API_KEY=") else { continue }
-            var value = String(cleaned.dropFirst("GEMINI_API_KEY=".count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if (value.hasPrefix("\"") && value.hasSuffix("\"")) ||
-                (value.hasPrefix("'") && value.hasSuffix("'")) {
-                value = String(value.dropFirst().dropLast())
+        for dir in candidateDirs {
+            let envURL = URL(fileURLWithPath: dir).appendingPathComponent(".env")
+            guard let content = try? String(contentsOf: envURL, encoding: .utf8) else {
+                continue
             }
-            if let valid = nonEmpty(value) {
-                return valid
+            for rawLine in content.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty || line.hasPrefix("#") { continue }
+                let cleaned = line.hasPrefix("export ") ? String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces) : line
+                guard cleaned.hasPrefix("GEMINI_API_KEY=") else { continue }
+                var value = String(cleaned.dropFirst("GEMINI_API_KEY=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if (value.hasPrefix("\"") && value.hasSuffix("\"")) ||
+                    (value.hasPrefix("'") && value.hasSuffix("'")) {
+                    value = String(value.dropFirst().dropLast())
+                }
+                if let valid = nonEmpty(value) {
+                    return valid
+                }
             }
         }
         return nil

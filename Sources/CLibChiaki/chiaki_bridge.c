@@ -5,6 +5,7 @@
 #include <chiaki/controller.h>
 #include <chiaki/discovery.h>
 #include <chiaki/log.h>
+#include <chiaki/opusdecoder.h>
 #include <chiaki/session.h>
 
 #include <stdlib.h>
@@ -13,12 +14,36 @@
 struct ChiakiBridge {
     ChiakiSession session;
     ChiakiLog log;
+    ChiakiOpusDecoder opus_decoder;
+    bool opus_initialized;
+    uint32_t audio_channels;
+    uint32_t audio_rate;
     ChiakiBridgeVideoCallback video_cb;
+    ChiakiBridgeAudioCallback audio_cb;
     ChiakiBridgeEventCallback event_cb;
     void *user_data;
     bool initialized;
     bool started;
 };
+
+static void bridge_audio_settings_cb(uint32_t channels, uint32_t rate, void *user) {
+    ChiakiBridge *bridge = (ChiakiBridge *)user;
+    if (!bridge) {
+        return;
+    }
+    bridge->audio_channels = channels > 0 ? channels : 2;
+    bridge->audio_rate = rate > 0 ? rate : 48000;
+}
+
+static void bridge_audio_frame_cb(int16_t *buf, size_t samples_count, void *user) {
+    ChiakiBridge *bridge = (ChiakiBridge *)user;
+    if (!bridge || !bridge->audio_cb || !buf || samples_count == 0) {
+        return;
+    }
+    uint32_t ch = bridge->audio_channels > 0 ? bridge->audio_channels : 2;
+    uint32_t rate = bridge->audio_rate > 0 ? bridge->audio_rate : 48000;
+    bridge->audio_cb(buf, samples_count, ch, rate, bridge->user_data);
+}
 
 static void bridge_log_cb(ChiakiLogLevel level, const char *msg, void *user) {
     ChiakiBridge *bridge = (ChiakiBridge *)user;
@@ -125,8 +150,25 @@ ChiakiBridge *chiaki_bridge_create(
 
     chiaki_session_set_event_cb(&bridge->session, bridge_event_cb, bridge);
     chiaki_session_set_video_sample_cb(&bridge->session, bridge_video_cb, bridge);
+
+    bridge->audio_channels = 2;
+    bridge->audio_rate = 48000;
+    chiaki_opus_decoder_init(&bridge->opus_decoder, &bridge->log);
+    chiaki_opus_decoder_set_cb(&bridge->opus_decoder, bridge_audio_settings_cb, bridge_audio_frame_cb, bridge);
+    ChiakiAudioSink audio_sink;
+    chiaki_opus_decoder_get_sink(&bridge->opus_decoder, &audio_sink);
+    chiaki_session_set_audio_sink(&bridge->session, &audio_sink);
+    bridge->opus_initialized = true;
+
     bridge->initialized = true;
     return bridge;
+}
+
+void chiaki_bridge_set_audio_cb(ChiakiBridge *bridge, ChiakiBridgeAudioCallback audio_cb) {
+    if (!bridge) {
+        return;
+    }
+    bridge->audio_cb = audio_cb;
 }
 
 bool chiaki_bridge_start(ChiakiBridge *bridge) {
@@ -160,6 +202,10 @@ void chiaki_bridge_destroy(ChiakiBridge *bridge) {
     if (bridge->initialized) {
         chiaki_session_fini(&bridge->session);
         bridge->initialized = false;
+    }
+    if (bridge->opus_initialized) {
+        chiaki_opus_decoder_fini(&bridge->opus_decoder);
+        bridge->opus_initialized = false;
     }
     free(bridge);
 }

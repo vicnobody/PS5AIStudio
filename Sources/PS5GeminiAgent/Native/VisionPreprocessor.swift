@@ -279,16 +279,20 @@ public enum DrivingPhysicsGuard {
             )
         }
 
-        // 2. Lateral Steering (Left Stick X)
+        // 2. Lateral Steering (Left Stick X) + Driving Camera Alignment (Right Stick X)
         switch steer {
         case "slight_left":
             lx = -13500
+            if scene == "driving" { rx = -5200 }
         case "hard_left":
             lx = -30500
+            if scene == "driving" { rx = -11500 }
         case "slight_right":
             lx = 13500
+            if scene == "driving" { rx = 5200 }
         case "hard_right":
             lx = 30500
+            if scene == "driving" { rx = 11500 }
         case "camera_left":
             rx = -26000
         case "camera_right":
@@ -299,7 +303,14 @@ public enum DrivingPhysicsGuard {
 
         // 3. Longitudinal Control (Driving vs On-Foot / Combat)
         if scene == "driving" {
-            switch throttle {
+            // Safety guard: never press triangle (exit vehicle) while actively throttling forward in a moving car
+            if throttle == "full_gas" || throttle == "cruise_half" {
+                buttons.removeAll { $0 == "triangle" }
+            }
+
+            // Prevent d1 reverse bias unless actually blocked_wall
+            let effectiveThrottle = (throttle == "reverse" && obstacle != "blocked_wall") ? "cruise_half" : throttle
+            switch effectiveThrottle {
             case "full_gas":
                 r2 = 255
                 pulseTimeout = 0.28
@@ -320,12 +331,12 @@ public enum DrivingPhysicsGuard {
                 pulseTimeout = 0.22
             }
 
-            // Immediate obstacle protection: if model flags blocked_wall while gas was picked, brake/reverse!
+            // Gentle obstacle protection: avoid slamming full 100% brake/reverse on false-positive depth spikes.
+            // Only apply moderate braking (l2=110) if blocked_wall is flagged while pressing gas; full reverse only when throttle=="reverse".
             if obstacle == "blocked_wall" && r2 > 0 {
                 r2 = 0
-                l2 = 255
-                if lx == 0 { lx = -30500 }
-                pulseTimeout = 0.35
+                l2 = 110
+                pulseTimeout = 0.22
             }
 
             // Cornering Throttle Cap: never enter a hard turn at full throttle!
@@ -359,8 +370,14 @@ public enum DrivingPhysicsGuard {
                 ly = 28000
                 pulseTimeout = 0.30
             default:
-                ly = 0
-                pulseTimeout = 0.22
+                // On-foot default: walk steadily forward when not blocked (prevents freezing when 600M picks throttle="none")
+                if scene == "on_foot" && obstacle != "blocked_wall" && button == "none" {
+                    ly = -24500
+                    pulseTimeout = 0.28
+                } else {
+                    ly = 0
+                    pulseTimeout = 0.22
+                }
             }
 
             if scene == "combat" && button == "aim_shoot" {
@@ -407,6 +424,11 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let isSlowMoDesaturated: Bool  // True when GTA Focus slow-motion desaturates the frame
     public let lateralFlow: Double        // -1.0 (world shifting left / turning right) ... +1.0 (turning left)
     public let squarePinkRatio: Double    // PlayStation □ Square QTE prompt pink/magenta pulse ratio in center HUD
+    public let topLeftHealthPct: Int      // Top-left health bar fill estimate (0..100)
+    public let topLeftStaminaPct: Int     // Top-left stamina/energy bar fill estimate (0..100)
+    public let topRightWantedStars: Int   // Top-right police wanted stars estimate (0..5)
+    public let edgeThreatDirection: String // "none" | "left" | "right" | "top" | "bottom" | "all_red" | "police_edge"
+    public let edgePoliceFlash: Bool      // Red+blue police light reflection along screen borders
 
     public init(
         timestamp: TimeInterval,
@@ -427,7 +449,12 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         damageVignette: Double = 0.0,
         isSlowMoDesaturated: Bool = false,
         lateralFlow: Double = 0.0,
-        squarePinkRatio: Double = 0.0
+        squarePinkRatio: Double = 0.0,
+        topLeftHealthPct: Int = -1,
+        topLeftStaminaPct: Int = 100,
+        topRightWantedStars: Int = 0,
+        edgeThreatDirection: String = "none",
+        edgePoliceFlash: Bool = false
     ) {
         self.timestamp = timestamp
         self.width = width
@@ -448,6 +475,11 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.isSlowMoDesaturated = isSlowMoDesaturated
         self.lateralFlow = lateralFlow
         self.squarePinkRatio = squarePinkRatio
+        self.topLeftHealthPct = topLeftHealthPct
+        self.topLeftStaminaPct = topLeftStaminaPct
+        self.topRightWantedStars = topRightWantedStars
+        self.edgeThreatDirection = edgeThreatDirection
+        self.edgePoliceFlash = edgePoliceFlash
     }
 
     public static let empty = DirectCVFrame(
@@ -544,13 +576,15 @@ public struct MinimapHSVPIDController: Sendable {
         return (h, s, v)
     }
 
-    /// Matches GTA VI minimap GPS route colors in HSV space:
+    /// Matches GTA VI minimap GPS route colors in HSV space (calibrated from PS5 Slim Vice City gameplay):
+    /// - Green / Mint-Green / Cyan-Turquoise GTA 6 GPS waypoint route: H in [95, 205], S >= 0.38, V >= 0.55
     /// - Yellow/Gold mission route: H in [36, 68], S >= 0.45, V >= 0.58
     /// - Purple/Magenta custom waypoint: H in [265, 325], S >= 0.35, V >= 0.45
     public static func isGTAGPSRouteHSV(h: Double, s: Double, v: Double) -> Bool {
+        let isGreenCyanGTA6Route = (h >= 95.0 && h <= 205.0) && s >= 0.38 && v >= 0.55
         let isYellowRoute = (h >= 36.0 && h <= 68.0) && s >= 0.45 && v >= 0.58
         let isPurpleWaypoint = (h >= 265.0 && h <= 325.0) && s >= 0.35 && v >= 0.45
-        return isYellowRoute || isPurpleWaypoint
+        return isGreenCyanGTA6Route || isYellowRoute || isPurpleWaypoint
     }
 
     /// Zero-copy PID step driven directly by `DirectCVFrame` (<0.01ms, zero CGImage overhead!).
@@ -628,11 +662,12 @@ public struct MinimapHSVPIDController: Sendable {
             return MinimapPIDOutput(gpsDetected: false, nearOffset: 0, farOffset: 0, curvature: 0, pidSteer: 0, r2Throttle: 120, l2Brake: 0, leftX: 0, policeAlert: false)
         }
 
+        // Calibrated to real PS5 GTA 6 bottom-left minimap (x: 1.5%..17.8%, y: 81%..97.8%)
         let minimapRect = CGRect(
-            x: Int(Double(w) * 0.01),
-            y: Int(Double(h) * 0.72),
-            width: max(32, Int(Double(w) * 0.22)),
-            height: max(32, Int(Double(h) * 0.25))
+            x: Int(Double(w) * 0.015),
+            y: Int(Double(h) * 0.81),
+            width: max(32, Int(Double(w) * 0.163)),
+            height: max(32, Int(Double(h) * 0.168))
         )
 
         guard let miniCrop = cgImage.cropping(to: minimapRect),
@@ -788,6 +823,109 @@ public enum AttentionROI: String, Codable, Equatable, CaseIterable, Sendable {
 /// 1. Stitches enlarged bottom-left GTA Minimap + crisp forward road/HUD view into one JPEG.
 /// 2. Computes 64×36 grayscale pixel diff (<0.4ms) for the local Stuck Watchdog.
 public enum VisionPreprocessor {
+    /// Builds a dedicated 4-in-1 Tactical Composite Sheet (`768×540`) exclusively for the Local Generative VLM
+    /// (e.g. `Qwen2.5-VL-3B-Instruct-6bit`), making it immediately distinguishable from Jev's single-frame input
+    /// while giving the VLM zoomed Minimap, zoomed Top-Right HUD, and temporal `T-Ns` comparison!
+    /// Layout:
+    /// - Top purple banner (768×16): distinct visual header for Local VLM
+    /// - Main view (768×384): current full gameplay frame
+    /// - Bottom 3 zoomed tiles (each 252×136 with color-coded borders):
+    ///   - Bottom-Left (cyan): zoomed bottom-left Minimap (x: 1%..24%, y: 72%..98%)
+    ///   - Bottom-Center (yellow): zoomed top-right HUD (x: 72%..99%, y: 1%..22%)
+    ///   - Bottom-Right (purple): previous frame (`T-Ns`) for temporal progress / stuck detection
+    public static func makeLocalVLMTacticalSheet(
+        current cgImage: CGImage,
+        previous prevImage: CGImage? = nil,
+        quality: Double = 0.72
+    ) -> Data? {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w >= 160, h >= 90 else { return nil }
+
+        let canvasW = 768
+        let canvasH = 540
+        let bannerH = 16
+        let mainH = 384
+        let stripY = 4
+        let tileH = canvasH - bannerH - mainH - 8 // 132
+        let tileW = (canvasW - 16) / 3            // 250
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: canvasW,
+            height: canvasH,
+            bitsPerComponent: 8,
+            bytesPerRow: canvasW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.interpolationQuality = .medium
+        // Dark slate background
+        ctx.setFillColor(CGColor(red: 0.06, green: 0.05, blue: 0.11, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+
+        // Top distinct purple banner (CoreGraphics y=0 is bottom, so top is canvasH - bannerH)
+        ctx.setFillColor(CGColor(red: 0.56, green: 0.24, blue: 0.88, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: canvasH - bannerH, width: canvasW, height: bannerH))
+
+        // Main gameplay frame right below the purple banner
+        let mainRect = CGRect(x: 0, y: canvasH - bannerH - mainH, width: canvasW, height: mainH)
+        ctx.draw(cgImage, in: mainRect)
+
+        // Bottom-Left: Zoomed Minimap + Turn-by-Turn Banner right above it (x: 1%..19%, y: 74%..98%)
+        let minimapCropRect = CGRect(
+            x: Int(Double(w) * 0.01),
+            y: Int(Double(h) * 0.74),
+            width: max(32, Int(Double(w) * 0.18)),
+            height: max(32, Int(Double(h) * 0.24))
+        )
+        let tile1 = CGRect(x: 4, y: stripY, width: tileW, height: tileH)
+        if let mmCrop = cgImage.cropping(to: minimapCropRect) {
+            ctx.draw(mmCrop, in: tile1)
+        }
+        ctx.setStrokeColor(CGColor(red: 0.15, green: 0.85, blue: 0.95, alpha: 1.0))
+        ctx.setLineWidth(3.0)
+        ctx.stroke(tile1)
+
+        // Bottom-Center: Zoomed Top-Right HUD (top-left origin crop -> x: 0.72..0.99, y: 0.01..0.22)
+        let hudCropRect = CGRect(
+            x: Int(Double(w) * 0.72),
+            y: Int(Double(h) * 0.01),
+            width: max(32, Int(Double(w) * 0.27)),
+            height: max(24, Int(Double(h) * 0.21))
+        )
+        let tile2 = CGRect(x: 8 + tileW, y: stripY, width: tileW, height: tileH)
+        if let hudCrop = cgImage.cropping(to: hudCropRect) {
+            ctx.draw(hudCrop, in: tile2)
+        }
+        ctx.setStrokeColor(CGColor(red: 0.98, green: 0.82, blue: 0.22, alpha: 1.0))
+        ctx.setLineWidth(3.0)
+        ctx.stroke(tile2)
+
+        // Bottom-Right: Previous frame (T-Ns) for temporal comparison
+        let tile3 = CGRect(x: 12 + tileW * 2, y: stripY, width: tileW, height: tileH)
+        if let prev = prevImage {
+            ctx.draw(prev, in: tile3)
+        } else {
+            ctx.draw(cgImage, in: tile3)
+        }
+        ctx.setStrokeColor(CGColor(red: 0.78, green: 0.36, blue: 0.96, alpha: 1.0))
+        ctx.setLineWidth(3.0)
+        ctx.stroke(tile3)
+
+        guard let outImage = ctx.makeImage() else { return nil }
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, outImage, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return mutableData as Data
+    }
+
     /// Creates a dynamic-attention 2-panel or 3-panel spatial composite JPEG:
     /// - When `depthHeatmap` is nil:
     ///   - Left panel (360×360): 2.5x zoomed crop of the active `AttentionROI`.
@@ -892,11 +1030,12 @@ public enum VisionPreprocessor {
         }
 
         // 1. Minimap ROI: bottom-left (x: 0.01...0.23, y: 0.72...0.97)
+        // Calibrated to real PS5 GTA 6 bottom-left minimap (x: 1.5%..17.8%, y: 81%..97.8%)
         let minimapRect = CGRect(
-            x: Int(Double(w) * 0.01),
-            y: Int(Double(h) * 0.72),
-            width: max(32, Int(Double(w) * 0.22)),
-            height: max(32, Int(Double(h) * 0.25))
+            x: Int(Double(w) * 0.015),
+            y: Int(Double(h) * 0.81),
+            width: max(32, Int(Double(w) * 0.163)),
+            height: max(32, Int(Double(h) * 0.168))
         )
         var gpsOffset = 0.0
         var gpsConf = 0.0
@@ -918,10 +1057,11 @@ public enum VisionPreprocessor {
                     let g = Int(rgba[idx + 1])
                     let b = Int(rgba[idx + 2])
 
-                    // Yellow/Gold GPS line (GTA waypoint) or Purple/Magenta route line
+                    // GTA 6 Green / Mint-Green / Cyan GPS waypoint line, Yellow/Gold mission route, or Purple/Magenta waypoint
+                    let isGreenCyanGPS = g > 160 && r < 155 && (g - r) > 45 && (g - b) > -55
                     let isYellowGPS = r > 185 && g > 155 && b < 95 && (r - b) > 95
                     let isPurpleGPS = r > 145 && g < 95 && b > 165
-                    if isAhead && (isYellowGPS || isPurpleGPS) {
+                    if isAhead && (isGreenCyanGPS || isYellowGPS || isPurpleGPS) {
                         let normX = (Double(col) / 47.0) * 2.0 - 1.0 // -1.0 (left) ... +1.0 (right)
                         weightedX += normX
                         gpsCount += 1

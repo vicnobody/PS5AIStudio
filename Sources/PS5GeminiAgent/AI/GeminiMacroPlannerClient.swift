@@ -24,7 +24,7 @@ public struct MacroActionStep: Codable, Equatable, Sendable {
     }
 }
 
-/// Structured multi-step gameplay decision returned by Cloud Gemini (`gemini-2.5-flash`).
+/// Structured multi-step gameplay decision returned by Cloud Gemini (`gemini-3.8-flash`).
 public struct MacroActionPlan: Codable, Equatable, Sendable {
     public let scene: String            // "driving" | "on_foot" | "cracking_minigame" | "combat" | "menu_or_cutscene" | "flying"
     public let observation: String      // What is clearly visible on screen right now
@@ -42,7 +42,7 @@ public final class GeminiMacroPlannerClient: @unchecked Sendable {
 
     public init(
         apiKey: String,
-        model: String = "gemini-3.5-flash-lite",
+        model: String = "gemini-3.8-flash",
         session: URLSession = .shared
     ) {
         self.apiKey = apiKey

@@ -1,5 +1,66 @@
 import Foundation
 
+public enum ContextLibraryID: String, CaseIterable, Codable, Sendable {
+    case ps5HomeMenu = "ps5_home_menu"
+    case gta6Driving = "gta6_driving"
+    case gta6OnFoot = "gta6_on_foot"
+    case gta6Combat = "gta6_combat"
+    case gta6QTELockpick = "gta6_qte_lockpick"
+    case gta6MapMenu = "gta6_map_menu"
+
+    public var displayNameZh: String {
+        switch self {
+        case .ps5HomeMenu: return "🏠 PS5主選單"
+        case .gta6Driving: return "🚗 GTA6開車"
+        case .gta6OnFoot: return "🚶 GTA6步行"
+        case .gta6Combat: return "🔫 GTA6戰鬥"
+        case .gta6QTELockpick: return "⚡ GTA6 QTE/開鎖"
+        case .gta6MapMenu: return "🗺️ GTA6地圖/選單"
+        }
+    }
+
+    public var jevL2DomainZh: String {
+        switch self {
+        case .ps5HomeMenu: return "PS5主選單子樹"
+        case .gta6Driving: return "開車控車子樹"
+        case .gta6OnFoot: return "步行探索子樹"
+        case .gta6Combat: return "戰鬥戰術子樹"
+        case .gta6QTELockpick: return "QTE反射子樹"
+        case .gta6MapMenu: return "地圖導航子樹"
+        }
+    }
+
+    public var compactRulesZh: String {
+        switch self {
+        case .ps5HomeMenu:
+            return "D-Pad ←/→ 切換遊戲圖示, ✕ 啟動/繼續遊戲, ○ 返回, Options 選單（嚴禁商店購買或刪除存檔）"
+        case .gta6Driving:
+            return "R2油門, L2煞車, ✕手煞車, 沿亮青色GPS巡航, △上下車"
+        case .gta6OnFoot:
+            return "L移動, L3跑步衝刺, ✕跳躍爬梯, ○蹲下, △萬能互動"
+        case .gta6Combat:
+            return "R1靠掩體, L2瞄準, R2射擊, L1+□吃藥丸補血, L3衝刺閃避"
+        case .gta6QTELockpick:
+            return "連打□掙脫, L/R旋轉尋紅點定格"
+        case .gta6MapMenu:
+            return "Touchpad開地圖, L移游標, ✕設導航點, ○返回"
+        }
+    }
+
+    public var markdownGuideFiles: [String] {
+        switch self {
+        case .ps5HomeMenu:
+            return ["ps5-menu-navigation.md"]
+        case .gta6Driving, .gta6OnFoot, .gta6Combat:
+            return ["gta6-general-gameplay.md"]
+        case .gta6QTELockpick:
+            return ["gta6_10pack/11_lr_stick_cracking.md"]
+        case .gta6MapMenu:
+            return ["gta6-map-navigation.md", "ps5-menu-navigation.md"]
+        }
+    }
+}
+
 public struct GameSkillKnowledge: Codable, Equatable, Sendable {
     public let vehicles: [String]?
     public let weapons: [String]?
@@ -63,20 +124,44 @@ public struct GameSkill: Codable, Equatable, Identifiable, Sendable {
         strategistGuide(forQuery: "")
     }
 
-    /// Dynamically selects the exact matching skill rules for the current live `scene` + user goals.
-    /// - `menu_or_cutscene`: loads `ps5-menu-navigation.md`
-    /// - `cracking_minigame`: loads `11_lr_stick_cracking.md`
-    /// - `driving` / `on_foot` / `combat`: dynamically matches the 10-pack topic modules by scene + goals!
+    /// Dynamically selects the exact matching skill rules for the current live `scene` (or `ContextLibraryID.rawValue`) + user goals.
+    /// - `ps5_home_menu` / `menu_or_cutscene`: loads PS5 Home / Menu rules + `ps5-menu-navigation.md`
+    /// - `gta6_map_menu`: loads Map/Menu rules + `gta6-map-navigation.md`
+    /// - `gta6_qte_lockpick` / `cracking_minigame`: loads QTE/Lockpick rules + `11_lr_stick_cracking.md`
+    /// - `gta6_driving` / `driving` / `gta6_on_foot` / `on_foot` / `gta6_combat` / `combat`: loads CL rules + top 10-pack topic modules!
     public func dynamicSkillPrompt(scene: String, query: String, maxChars: Int = 1800) -> String {
         let skillsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath + "/config/skills")
         var sections: [String] = []
 
-        if scene == "menu_or_cutscene" {
+        let resolvedCL: ContextLibraryID? = {
+            if let direct = ContextLibraryID(rawValue: scene) { return direct }
+            switch scene {
+            case "driving": return .gta6Driving
+            case "combat": return .gta6Combat
+            case "cracking_minigame": return .gta6QTELockpick
+            case "menu_or_cutscene": return .ps5HomeMenu
+            case "on_foot": return .gta6OnFoot
+            default: return nil
+            }
+        }()
+
+        if let cl = resolvedCL {
+            sections.append(Self.contextRules(for: cl.rawValue))
+        }
+
+        if resolvedCL == .ps5HomeMenu || scene == "menu_or_cutscene" {
             let menuURL = skillsDir.appendingPathComponent("ps5-menu-navigation.md")
             if let text = try? String(contentsOf: menuURL, encoding: .utf8), !text.isEmpty {
                 sections.append(text)
             }
-        } else if scene == "cracking_minigame" {
+        } else if resolvedCL == .gta6MapMenu {
+            for md in ContextLibraryID.gta6MapMenu.markdownGuideFiles {
+                let url = skillsDir.appendingPathComponent(md)
+                if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+                    sections.append(text)
+                }
+            }
+        } else if resolvedCL == .gta6QTELockpick || scene == "cracking_minigame" {
             let crackURL = skillsDir.appendingPathComponent("gta6_10pack/11_lr_stick_cracking.md")
             if let text = try? String(contentsOf: crackURL, encoding: .utf8), !text.isEmpty {
                 sections.append(text)
@@ -84,9 +169,9 @@ public struct GameSkill: Codable, Equatable, Identifiable, Sendable {
         } else {
             // Augment query with scene-specific keywords so the right 10-pack modules always activate
             let sceneBoost: String
-            switch scene {
-            case "driving": sceneBoost = " 車 載具 導航 地圖 警察 逃跑 drive vehicle map wanted"
-            case "combat": sceneBoost = " 槍 武器 戰鬥 掩體 警察 weapon combat cover wanted"
+            switch resolvedCL {
+            case .gta6Driving: sceneBoost = " 車 載具 導航 地圖 警察 逃跑 drive vehicle map wanted"
+            case .gta6Combat: sceneBoost = " 槍 武器 戰鬥 掩體 警察 weapon combat cover wanted"
             default: sceneBoost = " 探索 搶劫 錢 互動 保險箱 潛行 money rob safe stealth"
             }
             let boostedQuery = (query + sceneBoost).lowercased()
@@ -268,5 +353,77 @@ public struct GameSkill: Codable, Equatable, Identifiable, Sendable {
             if rhs.id == "gta6" { return false }
             return lhs.name < rhs.name
         }
+    }
+
+    /// Returns the exact compact rules for Jev L1's chosen Context Library (`ContextLibraryID.rawValue`).
+    public static func contextRules(for clID: String) -> String {
+        if let cl = ContextLibraryID(rawValue: clID) {
+            return "[\(cl.displayNameZh)] \(cl.compactRulesZh)"
+        }
+        return ContextLibraryID.allCases
+            .map { "[\($0.displayNameZh)] \($0.compactRulesZh)" }
+            .joined(separator: " | ")
+    }
+
+    /// Unified Context Library bundle that automatically loads ALL Context Libraries
+    /// (PS5 Home Menu + GTA 6 Driving/OnFoot/Combat/QTE/Map + all markdown skills in `config/skills/`)
+    /// so Jev L1 can dynamically select the active CL without manual user switching.
+    public static var allLoadedUnified: GameSkill {
+        loadUnified()
+    }
+
+    public static func loadUnified(
+        directory: String = FileManager.default.currentDirectoryPath + "/config/skills"
+    ) -> GameSkill {
+        let allSkills = loadAll(directory: directory)
+        let primary = allSkills.first(where: { $0.id == "gta6" }) ?? gta6Fallback
+
+        var mergedButtons = primary.buttonDescriptions
+        mergedButtons["dpad_up"] = mergedButtons["dpad_up"] ?? "PS5 Home/Menu Up / Phone"
+        mergedButtons["dpad_down"] = mergedButtons["dpad_down"] ?? "PS5 Home/Menu Down / Character Wheel"
+        mergedButtons["dpad_left"] = mergedButtons["dpad_left"] ?? "PS5 Home Switch Game Left"
+        mergedButtons["dpad_right"] = mergedButtons["dpad_right"] ?? "PS5 Home Switch Game Right"
+
+        var mergedRules = ContextLibraryID.allCases.map { "[\($0.displayNameZh)] \($0.compactRulesZh)" }
+        for skill in allSkills {
+            for rule in skill.tacticalRules where !mergedRules.contains(rule) {
+                mergedRules.append(rule)
+            }
+        }
+
+        var mdFiles: [String] = []
+        let dirURL = URL(fileURLWithPath: directory)
+        if let files = try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) {
+            mdFiles = files
+                .filter { $0.pathExtension.lowercased() == "md" }
+                .map(\.lastPathComponent)
+                .sorted()
+        }
+        if mdFiles.isEmpty {
+            mdFiles = ["ps5-menu-navigation.md", "gta6-general-gameplay.md", "gta6-map-navigation.md"]
+        }
+
+        var mergedModules: [SkillTopicModule] = []
+        var seenModuleFiles: Set<String> = []
+        for skill in allSkills {
+            for mod in skill.topicModules ?? [] where !seenModuleFiles.contains(mod.file) {
+                seenModuleFiles.insert(mod.file)
+                mergedModules.append(mod)
+            }
+        }
+
+        return GameSkill(
+            id: "unified_all_cl",
+            name: "全自動 Context Library (PS5 + GTA VI)",
+            gameTitle: "PS5 + Grand Theft Auto VI",
+            markdownGuideFile: nil,
+            markdownGuideFiles: mdFiles,
+            topicModules: mergedModules.isEmpty ? nil : mergedModules,
+            defaultLongTermGoal: primary.defaultLongTermGoal,
+            defaultShortTermGoal: primary.defaultShortTermGoal,
+            buttonDescriptions: mergedButtons,
+            tacticalRules: mergedRules,
+            knowledge: primary.knowledge
+        )
     }
 }

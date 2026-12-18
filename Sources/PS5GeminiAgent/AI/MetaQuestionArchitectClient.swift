@@ -99,6 +99,102 @@ public struct MetaAgentPlan: Codable, Equatable, Sendable {
     public let speedPolicy: String
     public let recommendedButton: String
     public let dynamicQuestions: [DynamicJevQuestion]
+
+    // MARK: Full-State Fact-Checker & Multi-Question Audit Fields (6Q)
+    public let isLocalSceneCorrect: Bool
+    public let correctedScene: String
+    public let isLocalWantedCorrect: Bool
+    public let correctedWantedStars: Int?
+    public let isLocalActivityCorrect: Bool
+    public let correctedActivity: String
+    public let isLocalBranchCorrect: Bool
+    public let correctedBranch: String
+    public let needsWaypointOnMap: Bool
+    public let isLocalActionWrong: Bool
+    public let wrongBehaviorReason: String
+    public let auditSummaryZh: String
+
+    public init(
+        scene: String,
+        moveDirection: String,
+        attentionFocus: String,
+        diagnosis: String,
+        handlingAdvice: String,
+        microGoal: String,
+        speedPolicy: String,
+        recommendedButton: String,
+        dynamicQuestions: [DynamicJevQuestion],
+        isLocalSceneCorrect: Bool = true,
+        correctedScene: String = "",
+        isLocalWantedCorrect: Bool = true,
+        correctedWantedStars: Int? = nil,
+        isLocalActivityCorrect: Bool = true,
+        correctedActivity: String = "",
+        isLocalBranchCorrect: Bool = true,
+        correctedBranch: String = "",
+        needsWaypointOnMap: Bool = false,
+        isLocalActionWrong: Bool = false,
+        wrongBehaviorReason: String = "",
+        auditSummaryZh: String = ""
+    ) {
+        self.scene = scene
+        self.moveDirection = moveDirection
+        self.attentionFocus = attentionFocus
+        self.diagnosis = diagnosis
+        self.handlingAdvice = handlingAdvice
+        self.microGoal = microGoal
+        self.speedPolicy = speedPolicy
+        self.recommendedButton = recommendedButton
+        self.dynamicQuestions = dynamicQuestions
+        self.isLocalSceneCorrect = isLocalSceneCorrect
+        self.correctedScene = correctedScene
+        self.isLocalWantedCorrect = isLocalWantedCorrect
+        self.correctedWantedStars = correctedWantedStars
+        self.isLocalActivityCorrect = isLocalActivityCorrect
+        self.correctedActivity = correctedActivity
+        self.isLocalBranchCorrect = isLocalBranchCorrect
+        self.correctedBranch = correctedBranch
+        self.needsWaypointOnMap = needsWaypointOnMap
+        self.isLocalActionWrong = isLocalActionWrong
+        self.wrongBehaviorReason = wrongBehaviorReason
+        self.auditSummaryZh = auditSummaryZh
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case scene, moveDirection, attentionFocus, diagnosis, handlingAdvice, microGoal, speedPolicy, recommendedButton, dynamicQuestions
+        case isLocalSceneCorrect, correctedScene
+        case isLocalWantedCorrect, correctedWantedStars
+        case isLocalActivityCorrect, correctedActivity
+        case isLocalBranchCorrect, correctedBranch
+        case needsWaypointOnMap
+        case isLocalActionWrong, wrongBehaviorReason
+        case auditSummaryZh
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.scene = try c.decode(String.self, forKey: .scene)
+        self.moveDirection = try c.decode(String.self, forKey: .moveDirection)
+        self.attentionFocus = try c.decode(String.self, forKey: .attentionFocus)
+        self.diagnosis = try c.decode(String.self, forKey: .diagnosis)
+        self.handlingAdvice = try c.decode(String.self, forKey: .handlingAdvice)
+        self.microGoal = try c.decode(String.self, forKey: .microGoal)
+        self.speedPolicy = try c.decode(String.self, forKey: .speedPolicy)
+        self.recommendedButton = try c.decode(String.self, forKey: .recommendedButton)
+        self.dynamicQuestions = try c.decodeIfPresent([DynamicJevQuestion].self, forKey: .dynamicQuestions) ?? []
+        self.isLocalSceneCorrect = try c.decodeIfPresent(Bool.self, forKey: .isLocalSceneCorrect) ?? true
+        self.correctedScene = try c.decodeIfPresent(String.self, forKey: .correctedScene) ?? ""
+        self.isLocalWantedCorrect = try c.decodeIfPresent(Bool.self, forKey: .isLocalWantedCorrect) ?? true
+        self.correctedWantedStars = try c.decodeIfPresent(Int.self, forKey: .correctedWantedStars)
+        self.isLocalActivityCorrect = try c.decodeIfPresent(Bool.self, forKey: .isLocalActivityCorrect) ?? true
+        self.correctedActivity = try c.decodeIfPresent(String.self, forKey: .correctedActivity) ?? ""
+        self.isLocalBranchCorrect = try c.decodeIfPresent(Bool.self, forKey: .isLocalBranchCorrect) ?? true
+        self.correctedBranch = try c.decodeIfPresent(String.self, forKey: .correctedBranch) ?? ""
+        self.needsWaypointOnMap = try c.decodeIfPresent(Bool.self, forKey: .needsWaypointOnMap) ?? false
+        self.isLocalActionWrong = try c.decodeIfPresent(Bool.self, forKey: .isLocalActionWrong) ?? false
+        self.wrongBehaviorReason = try c.decodeIfPresent(String.self, forKey: .wrongBehaviorReason) ?? ""
+        self.auditSummaryZh = try c.decodeIfPresent(String.self, forKey: .auditSummaryZh) ?? ""
+    }
 }
 
 /// Calls Google Gemini API (`gemini-3.5-flash-lite`) every ~1–2 seconds with the latest action/Jev logs
@@ -126,6 +222,7 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
         activeSkillContext: String = "",
         recentLogLines: [String],
         telemetrySummary: String,
+        localAuditContext: String = "",
         currentDynamicQuestionNames: [String],
         jpegData: Data? = nil,
         stepNumber: Int = 0,
@@ -138,19 +235,26 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
         let logsText = recentLogLines.isEmpty ? "（剛啟動，尚無歷史 log）" : recentLogLines.joined(separator: "\n")
 
         let systemPrompt = """
-        You are the Live Meta-Agent Architect for a PS5 GTA VI autonomous player.
-        Every ~1-2 seconds you receive the latest high-frequency Jev & controller logs.
-        Your job is TWO-FOLD:
-        1. Diagnose what is happening from the logs and decide HOW TO HANDLE IT (`handlingAdvice`, `microGoal`, `speedPolicy`, `recommendedButton`) without ever violating the user's Short-Term Goal.
-        2. Design AT LEAST 3 (and up to 10 — be creative and unconstrained!) sharp, situational parallel `choice` questions (`dynamicQuestions`) that our fast local `d1-omni-600M` (Jev) model should ask RIGHT NOW on every frame to understand the scene deeply and play like a pro!
-        Feel free to invent ANY helpful tactical questions (e.g. `police_distance`, `cop_line_of_sight`, `escape_alley`, `target_store`, `traffic_density`, `intersection_ahead`, `vehicle_damage`, `pedestrian_risk`, `loot_visibility`, `cover_nearby`, `wanted_heat`, `minimap_icon`, etc.).
+        You are the Live Cloud Meta-Agent **Full-State Fact-Checker, Multi-Question Auditor & Question Architect** for a PS5 GTA VI autonomous player.
+        Every ~1-3 seconds you receive the latest screenshot + local AI claims (`localAuditContext`) + high-frequency Jev & controller logs.
+        Your job is THREE-FOLD:
+        1. **FACT-CHECK & AUDIT ALL 6 QUESTIONS** against the real screenshot (NEVER blindly trust local sensors — local CV/VLM/HUD can misread sky as wanted stars, misclassify walking as driving, or brake on an empty road!):
+           - **Q1 (`isLocalSceneCorrect`, `correctedScene`)**: 本地場景判斷（開車/步行/戰鬥/選單/開鎖）是否正確？若錯請設 `isLocalSceneCorrect: false` 並給出真實 `correctedScene`（`driving` | `on_foot` | `combat` | `menu_or_cutscene` | `cracking_minigame`）；若正確則設 `true` 且 `correctedScene: ""`。
+           - **Q2 (`isLocalWantedCorrect`, `correctedWantedStars`)**: 本地通緝星數是否正確（仔細看右上角 5 個星星槽位；白雲、明亮天空、建築或 `$` 金錢文字**不是**星星！）？若錯請設 `isLocalWantedCorrect: false` 並給出正確的 `correctedWantedStars`（0–5 整數）；若正確則設 `true` 且不填或設 `null`。
+           - **Q3 (`isLocalActivityCorrect`, `correctedActivity`)**: 本地情境活動（漫遊/開車/執行目標/逃跑/躲藏/需要變裝/戰鬥/選單/過場）是否正確？若錯請設 `isLocalActivityCorrect: false` 並給出 `correctedActivity`（必須符合 `GameplaySituation.rawValue`：`roaming` | `driving_cruising` | `completing_objective` | `fleeing_pursuit` | `hiding_stealth` | `need_disguise_swap` | `combat_engagement` | `menu_planning` | `cutscene_watching`）；若正確則設 `true` 且 `""`。
+           - **Q4 (`isLocalBranchCorrect`, `correctedBranch`)**: 本地路由分支是否正確？若錯請設 `isLocalBranchCorrect: false` 並給出 `correctedBranch`（必須符合 `AgentBranch.rawValue`：`driving` | `on_foot_cv` | `combat` | `menu_ocr` | `wanted_evasion` | `cutscene_dialogue`）；若正確則設 `true` 且 `""`。
+           - **Q5 (`needsWaypointOnMap`)**: 目前是否需要按 Touchpad 開大地圖設定導航點（例如目標需要長途移動但小地圖沒有導航線）？需要設 `true`，否則 `false`。
+           - **Q6 (`isLocalActionWrong`, `wrongBehaviorReason`)**: 本地 AI 剛才的按鍵／動作有沒有異常（例如：明明在走路卻誤判開車、前方沒障礙卻亂煞車、步行時誤開槍、原地卡死、不該停卻停著）？若有請設 `isLocalActionWrong: true`、用精簡繁體中文填 `wrongBehaviorReason`，並同時給出修正後的 `microGoal` 與 `handlingAdvice`！
+           - **`auditSummaryZh`**: 一行精簡繁體中文總結本次雲端查核／糾錯結果（例如：`✅ 查核通過：步行漫遊、0星無異常` 或 `⚠️ 糾錯：通緝 3★→0★、步行誤判開車已切回 on_foot_cv`）。
+        2. Diagnose what is happening and decide HOW TO HANDLE IT (`handlingAdvice`, `microGoal`, `speedPolicy`, `recommendedButton`) without ever violating the user's Short-Term Goal.
+        3. Design AT LEAST 3 (and up to 10 — be creative and unconstrained!) sharp, situational parallel `choice` questions (`dynamicQuestions`) that our fast local `d1-omni-600M` (Jev) model should ask RIGHT NOW on every frame to understand the scene deeply and play like a pro!
 
         Rules for `dynamicQuestions`:
         - Generate between 3 and 10 questions (at least 3; feel free to add more whenever the scene is complex!).
         - Each question `name` must be short snake_case ASCII. Do NOT reuse core names: scene, throttle, steer, obstacle, button, situation, intent, expected_benefit (those 8 including 認知狀況/動作意圖/預期收益 are ALWAYS asked automatically).
         - `labelZh` must be a concise 2-6 char Traditional Chinese title (e.g. `警察距離`, `逃逸暗巷`, `路口幾何`, `車輛受損`).
         - `criteria` must have 2 to 4 concise options (key: short snake_case, value: concise 4-10 word visual/situational criterion).
-        - Output `diagnosis`, `handlingAdvice`, and `microGoal` in concise Traditional Chinese (each under 28 chars).
+        - Output `diagnosis`, `handlingAdvice`, `microGoal`, `wrongBehaviorReason`, and `auditSummaryZh` in concise Traditional Chinese (each under 36 chars).
         - `scene` MUST be the true visual scene you see in the screenshot: `driving`, `on_foot`, `combat`, `cracking_minigame`, or `menu_or_cutscene`. (Do NOT trust `menu_or_cutscene` if you see a character walking indoors or driving!)
         - MENU ENTRY RULE: If you see PS5 Home Screen, User Profile Select, GTA 6 Title/Start Screen, Story Mode menu, or a Resume button, IMMEDIATELY set `recommendedButton` to `cross` (and use `moveDirection` like `slight_left`/`slight_right`/`forward`/`back` to highlight GTA 6 or Story Mode!). If stuck in a Pause menu or Phone menu, set `recommendedButton` to `circle` to return to gameplay!
         - `attentionFocus` chooses WHERE our dynamic foveal zoom should look next: `minimap_gps` (driving GPS), `center_zoom` (car-door lockpick, safe cracking, doorway, target), `top_left_prompt` (tutorial/button hints), `bottom_right_hud` (phone/weapon HUD), `horizon_road` (distant traffic/intersections), or `auto`.
@@ -163,19 +267,25 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
         """
 
         let skillBlock = activeSkillContext.isEmpty ? "" : "\n【目前動態掛載的 Skill 攻略規則】\n\(activeSkillContext)\n"
+        let auditBlock = localAuditContext.isEmpty ? "" : "\n【本地系統宣稱的完整狀態（請對照畫面逐項查核 Q1–Q6）】\n\(localAuditContext)\n"
         let userPrompt = """
         【長期目標】\(longTermGoal)
         【短期目標（不可違反）】\(shortTermGoal)
         【目前超短期目標】\(currentMicroGoal)
         【目前場景】\(currentScene)
-        【即時遙測】\(telemetrySummary)\(skillBlock)
+        【即時遙測】\(telemetrySummary)\(auditBlock)\(skillBlock)
         【目前動態題目】\(currentDynamicQuestionNames.joined(separator: ", "))
         【最近 Jev 與動作 Log】
         \(logsText)
 
-        請立刻根據這些 log 回傳：
-        1. 我們現在該怎麼處理？
-        2. 除了固定的「認知狀況／動作意圖／預期收益」外，請自由發揮設計至少 3 題（最多 10 題）最有助於當下決策的 Jev 平行選擇題！
+        請對照真實畫面完成以下 6 題查核與糾錯，並回傳處置與動態題目：
+        - Q1：本地場景判斷（開車/步行/戰鬥/選單）是否正確？若錯請給 `correctedScene`。
+        - Q2：本地通緝星數是否正確（看右上角星星，勿把白雲或金錢誤判）？若錯請給 `correctedWantedStars`（0–5）。
+        - Q3：本地情境活動（漫遊/開車/逃跑/躲藏/戰鬥/需要變裝）是否正確？若錯請給 `correctedActivity`。
+        - Q4：本地路由分支是否正確？若錯請給 `correctedBranch`。
+        - Q5：目前是否需要按 Touchpad 開地圖設導航點（`needsWaypointOnMap`）？
+        - Q6：本地 AI 剛才的按鍵／動作有沒有異常（亂煞車、誤開槍、卡死）？若有請設 `isLocalActionWrong: true` 並說明 `wrongBehaviorReason`，同時給出修正後的 `microGoal` 與 `handlingAdvice`！
+        - 最後給出一行 `auditSummaryZh` 摘要，並設計至少 3 題（最多 10 題）最有助於當下決策的 Jev 平行選擇題。
         """
 
         var parts: [[String: Any]] = [["text": userPrompt]]
@@ -214,6 +324,34 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
                     "type": "STRING",
                     "enum": ["none", "triangle", "cross", "circle", "focus", "r1", "r_rotate_cw", "r_hold_here", "l_rotate_cw", "l_hold_here"]
                 ],
+                "isLocalSceneCorrect": ["type": "BOOLEAN"],
+                "correctedScene": [
+                    "type": "STRING",
+                    "enum": ["", "driving", "on_foot", "combat", "cracking_minigame", "menu_or_cutscene"]
+                ],
+                "isLocalWantedCorrect": ["type": "BOOLEAN"],
+                "correctedWantedStars": [
+                    "type": "INTEGER",
+                    "nullable": true
+                ],
+                "isLocalActivityCorrect": ["type": "BOOLEAN"],
+                "correctedActivity": [
+                    "type": "STRING",
+                    "enum": [
+                        "", "roaming", "driving_cruising", "completing_objective",
+                        "fleeing_pursuit", "hiding_stealth", "need_disguise_swap",
+                        "combat_engagement", "menu_planning", "cutscene_watching"
+                    ]
+                ],
+                "isLocalBranchCorrect": ["type": "BOOLEAN"],
+                "correctedBranch": [
+                    "type": "STRING",
+                    "enum": ["", "driving", "on_foot_cv", "combat", "menu_ocr", "wanted_evasion", "cutscene_dialogue"]
+                ],
+                "needsWaypointOnMap": ["type": "BOOLEAN"],
+                "isLocalActionWrong": ["type": "BOOLEAN"],
+                "wrongBehaviorReason": ["type": "STRING"],
+                "auditSummaryZh": ["type": "STRING"],
                 "dynamicQuestions": [
                     "type": "ARRAY",
                     "items": [
@@ -238,7 +376,18 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
                     ]
                 ]
             ],
-            "required": ["scene", "moveDirection", "attentionFocus", "diagnosis", "handlingAdvice", "microGoal", "speedPolicy", "recommendedButton", "dynamicQuestions"]
+            "required": [
+                "scene", "moveDirection", "attentionFocus", "diagnosis", "handlingAdvice",
+                "microGoal", "speedPolicy", "recommendedButton",
+                "isLocalSceneCorrect", "correctedScene",
+                "isLocalWantedCorrect",
+                "isLocalActivityCorrect", "correctedActivity",
+                "isLocalBranchCorrect", "correctedBranch",
+                "needsWaypointOnMap",
+                "isLocalActionWrong", "wrongBehaviorReason",
+                "auditSummaryZh",
+                "dynamicQuestions"
+            ]
         ]
 
         let payload: [String: Any] = [
@@ -247,8 +396,8 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
             "generationConfig": [
                 "responseMimeType": "application/json",
                 "responseSchema": responseSchema,
-                "temperature": 0.4,
-                "maxOutputTokens": 900
+                "temperature": 0.35,
+                "maxOutputTokens": 1200
             ]
         ]
 
@@ -285,8 +434,8 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
                 latencyMs: latencyMs,
                 sentImageCount: jpegData == nil ? 0 : 1,
                 sentImageBytes: jpegData?.count ?? 0,
-                questionCount: 1,
-                questionNames: ["meta_plan(scene+move+attention+dynamicQuestions)"],
+                questionCount: 6,
+                questionNames: ["audit_6q(scene+wanted+activity+branch+map+action)", "meta_plan(dynamicQuestions)"],
                 inputPromptText: userPrompt,
                 inputQuestionsJSON: systemPrompt,
                 inputImageJPEG: jpegData ?? Data(),
@@ -340,6 +489,12 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
         }
 
         let finalQuestions = sanitizedQuestions.isEmpty ? DynamicJevQuestion.defaultGTA6Pack : Array(sanitizedQuestions.prefix(10))
+        let isWantedCorrect = rawPlan.isLocalWantedCorrect ?? true
+        let sanitizedWantedStars: Int? = {
+            guard !isWantedCorrect, let rawStars = rawPlan.correctedWantedStars else { return nil }
+            return max(0, min(5, rawStars))
+        }()
+
         let plan = MetaAgentPlan(
             scene: rawPlan.scene,
             moveDirection: rawPlan.moveDirection,
@@ -349,7 +504,19 @@ public final class MetaQuestionArchitectClient: @unchecked Sendable {
             microGoal: rawPlan.microGoal,
             speedPolicy: rawPlan.speedPolicy,
             recommendedButton: rawPlan.recommendedButton,
-            dynamicQuestions: finalQuestions
+            dynamicQuestions: finalQuestions,
+            isLocalSceneCorrect: rawPlan.isLocalSceneCorrect ?? true,
+            correctedScene: (rawPlan.isLocalSceneCorrect ?? true) ? "" : (rawPlan.correctedScene ?? ""),
+            isLocalWantedCorrect: isWantedCorrect,
+            correctedWantedStars: sanitizedWantedStars,
+            isLocalActivityCorrect: rawPlan.isLocalActivityCorrect ?? true,
+            correctedActivity: (rawPlan.isLocalActivityCorrect ?? true) ? "" : (rawPlan.correctedActivity ?? ""),
+            isLocalBranchCorrect: rawPlan.isLocalBranchCorrect ?? true,
+            correctedBranch: (rawPlan.isLocalBranchCorrect ?? true) ? "" : (rawPlan.correctedBranch ?? ""),
+            needsWaypointOnMap: rawPlan.needsWaypointOnMap ?? false,
+            isLocalActionWrong: rawPlan.isLocalActionWrong ?? false,
+            wrongBehaviorReason: (rawPlan.isLocalActionWrong ?? false) ? (rawPlan.wrongBehaviorReason ?? "") : "",
+            auditSummaryZh: rawPlan.auditSummaryZh ?? ""
         )
         return (plan, usage, latencyMs)
     }
@@ -375,6 +542,18 @@ private struct RawMetaPlan: Decodable {
     let speedPolicy: String
     let recommendedButton: String
     let dynamicQuestions: [RawQuestion]
+    let isLocalSceneCorrect: Bool?
+    let correctedScene: String?
+    let isLocalWantedCorrect: Bool?
+    let correctedWantedStars: Int?
+    let isLocalActivityCorrect: Bool?
+    let correctedActivity: String?
+    let isLocalBranchCorrect: Bool?
+    let correctedBranch: String?
+    let needsWaypointOnMap: Bool?
+    let isLocalActionWrong: Bool?
+    let wrongBehaviorReason: String?
+    let auditSummaryZh: String?
 }
 
 private struct MetaGeminiEnvelope: Decodable {

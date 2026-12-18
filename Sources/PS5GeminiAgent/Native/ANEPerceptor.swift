@@ -85,6 +85,11 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
     public let depthLatencyMs: Int
     public let objectLatencyMs: Int
 
+    // 5. Lightweight CV Pack (<1.5ms: YOLO TTC Approach Tracker, HUD Health/Stars/WeaponWheel, Asphalt & Minimap Road Skeleton)
+    public let lightweightCV: LightweightCVSnapshot
+    // 6. Traditional CV Top-Right HUD Crop OCR values (cash / ammo / timer / distance / wanted info)
+    public let topRightStatusTexts: [String]
+
     public static let empty = ANEPerceptionResult(
         timestamp: 0,
         characterDetected: false, characterCenterX: 0.42, characterCenterY: 0.5,
@@ -99,7 +104,9 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
         detectedObjects: [], saliencyPOIs: [],
         horizonDetected: false, horizonAngleDeg: 0,
         cvMode: "unknown", cvModeConfidence: 0, cvModeReason: "",
-        visionLatencyMs: 0, depthLatencyMs: 0, objectLatencyMs: 0
+        visionLatencyMs: 0, depthLatencyMs: 0, objectLatencyMs: 0,
+        lightweightCV: .empty,
+        topRightStatusTexts: []
     )
 
     public var compactCVSummary: String {
@@ -117,12 +124,15 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
             parts.append(String(format: "char=%@(x=%.2f,n=%d)", pos, characterCenterX, humanCount))
         }
         if depthAvailable {
-            parts.append(String(format: "depth3D=(L:%d%%,C:%d%%,R:%d%%,bias=%.2f%s)",
+            parts.append(String(format: "depth3D=(L:%d%%,C:%d%%,R:%d%%,bias=%.2f%@)",
                                 Int(depthLeftOpen * 100), Int(depthCenterOpen * 100), Int(depthRightOpen * 100),
                                 depthSteerBias, frontCollisionRisk ? ",COLLISION!" : ""))
         }
         if promptDetected {
             parts.append("prompt=\"\(promptText.prefix(40))\"(btn=\(promptSuggestedButton))")
+        }
+        if lightweightCV.timestamp > 0 {
+            parts.append(lightweightCV.jevStateLine)
         }
         return parts.joined(separator: " ")
     }
@@ -135,10 +145,17 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
 /// - `yolo11n.mlpackage` (CoreML ANE): <6ms 80-class object detection (cars, trucks, bikes, people, boats, aircraft)
 /// - `DepthAnythingV2SmallF16.mlpackage` (CoreML ANE): 3D road depth & forward obstacle avoidance
 public final class ANEPerceptor: @unchecked Sendable {
-    public static let defaultDepthModelPath = "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/models/DepthAnythingV2SmallF16.mlpackage"
-    public static let compiledDepthModelPath = "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/models/DepthAnythingV2SmallF16.mlmodelc"
-    public static let defaultYoloModelPath = "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/models/yolo11n.mlpackage"
-    public static let compiledYoloModelPath = "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/models/yolo11n.mlmodelc"
+    public static var modelsDirectory: String {
+        if let dir = Bundle.main.object(forInfoDictionaryKey: "PS5StudioProjectDir") as? String, !dir.isEmpty {
+            return "\(dir)/models"
+        }
+        return "\(FileManager.default.currentDirectoryPath)/models"
+    }
+
+    public static var defaultDepthModelPath: String { "\(modelsDirectory)/DepthAnythingV2SmallF16.mlpackage" }
+    public static var compiledDepthModelPath: String { "\(modelsDirectory)/DepthAnythingV2SmallF16.mlmodelc" }
+    public static var defaultYoloModelPath: String { "\(modelsDirectory)/yolo11n.mlpackage" }
+    public static var compiledYoloModelPath: String { "\(modelsDirectory)/yolo11n.mlmodelc" }
 
     private let lock = NSLock()
     private var vnDepthModel: VNCoreMLModel?
@@ -146,6 +163,10 @@ public final class ANEPerceptor: @unchecked Sendable {
     private var vnYoloModel: VNCoreMLModel?
     private var isYoloLoaded = false
     private var latestHeatmapCG: CGImage?
+    private var latestTopRightCropCG: CGImage?
+    private var lastTopRightScanTime: TimeInterval = 0
+    private var cachedTopRightTexts: [String] = []
+    private let topRightCIContext = CIContext(options: [.useSoftwareRenderer: false])
     private var lastOCRTime: TimeInterval = 0
     private var cachedPromptDetected = false
     private var cachedPromptText = ""
@@ -153,13 +174,19 @@ public final class ANEPerceptor: @unchecked Sendable {
     private var cachedOCRTextCount = 0
     private var cachedAllOCRTexts: [String] = []
     private var cachedQTEType = "none"
+    public let lightweightCVPack = LightweightCVPack()
 
     public init(loadDepthModelAsync: Bool = true) {
         if loadDepthModelAsync {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.loadDepthModelIfPresent()
-                self?.loadYoloModelIfPresent()
-            }
+            reloadModelsAsync()
+        }
+    }
+
+    public func reloadModelsAsync(completion: (@Sendable () -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.loadDepthModelIfPresent()
+            self?.loadYoloModelIfPresent()
+            completion?()
         }
     }
 
@@ -248,19 +275,93 @@ public final class ANEPerceptor: @unchecked Sendable {
         lock.withLock { latestHeatmapCG }
     }
 
+    public func latestTopRightHUDCrop() -> CGImage? {
+        lock.withLock { latestTopRightCropCG }
+    }
+
+    /// Traditional CV crop of the Top-Right HUD status region (x: 72%..99%, y: 1%..22%) + fast OCR (~2ms, 2.5Hz).
+    private func cropAndReadTopRightHUD(pixelBuffer: CVPixelBuffer?, cgImage: CGImage?, now: TimeInterval) -> [String] {
+        let shouldScan: Bool = lock.withLock {
+            if now - lastTopRightScanTime >= 0.40 {
+                lastTopRightScanTime = now
+                return true
+            }
+            return false
+        }
+        guard shouldScan else {
+            return lock.withLock { cachedTopRightTexts }
+        }
+
+        let cropped: CGImage?
+        if let pb = pixelBuffer {
+            let w = Double(CVPixelBufferGetWidth(pb))
+            let h = Double(CVPixelBufferGetHeight(pb))
+            guard w >= 160, h >= 90 else { return lock.withLock { cachedTopRightTexts } }
+            let ciImg = CIImage(cvPixelBuffer: pb)
+            // CIImage origin is bottom-left: top 1%..22% corresponds to y: 0.78*h .. 0.99*h
+            let cropRect = CGRect(
+                x: w * 0.72,
+                y: h * 0.78,
+                width: w * 0.27,
+                height: h * 0.21
+            )
+            cropped = topRightCIContext.createCGImage(ciImg, from: cropRect)
+        } else if let cg = cgImage {
+            let w = Double(cg.width)
+            let h = Double(cg.height)
+            guard w >= 160, h >= 90 else { return lock.withLock { cachedTopRightTexts } }
+            // CGImage.cropping origin is top-left
+            let cropRect = CGRect(
+                x: w * 0.72,
+                y: h * 0.01,
+                width: w * 0.27,
+                height: h * 0.21
+            )
+            cropped = cg.cropping(to: cropRect)
+        } else {
+            cropped = nil
+        }
+
+        guard let cropCG = cropped else {
+            return lock.withLock { cachedTopRightTexts }
+        }
+
+        var texts: [String] = []
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .fast
+        req.usesLanguageCorrection = false
+        req.minimumTextHeight = 0.08
+        let hnd = VNImageRequestHandler(cgImage: cropCG, orientation: .up, options: [:])
+        try? hnd.perform([req])
+        if let obs = req.results {
+            for item in obs.prefix(8) {
+                if let top = item.topCandidates(1).first {
+                    let s = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { texts.append(s) }
+                }
+            }
+        }
+
+        lock.withLock {
+            latestTopRightCropCG = cropCG
+            cachedTopRightTexts = texts
+        }
+        return texts
+    }
+
     /// Runs zero-copy ANE perception directly on a `CVPixelBuffer` (or `CGImage` for offline file tests).
-    /// OCR has been disabled per user preference to eliminate ANE/CPU overhead and rely on 50-60 FPS visual/icon CV!
+    /// Respects the adaptive `runOCR` / `runDepth` / `runYOLO` budget flags from `AdaptivePerceptionScheduler`.
     public func analyze(pixelBuffer: CVPixelBuffer, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true) -> ANEPerceptionResult {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        return runRequests(with: handler, runOCR: false, runDepth: runDepth, runYOLO: runYOLO)
+        return runRequests(with: handler, pixelBuffer: pixelBuffer, cgImage: nil, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO)
     }
 
     public func analyze(cgImage: CGImage, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true) -> ANEPerceptionResult {
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-        return runRequests(with: handler, runOCR: false, runDepth: runDepth, runYOLO: runYOLO)
+        return runRequests(with: handler, pixelBuffer: nil, cgImage: cgImage, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO)
     }
 
-    private func runRequests(with handler: VNImageRequestHandler, runOCR: Bool, runDepth: Bool, runYOLO: Bool) -> ANEPerceptionResult {
+    private func runRequests(with handler: VNImageRequestHandler, pixelBuffer: CVPixelBuffer?, cgImage: CGImage?, runOCR: Bool, runDepth: Bool, runYOLO: Bool) -> ANEPerceptionResult {
         let tVisionStart = Date().timeIntervalSinceReferenceDate
         let now = tVisionStart
 
@@ -454,7 +555,54 @@ public final class ANEPerceptor: @unchecked Sendable {
             }
         }
 
+        // 4b. Fuse YOLO11n Forward-Lane Obstacles into Depth3D Collision Risk & Evasion Steer Bias!
+        // Excludes the player's own third-person car (bottom-center large box) and catches oncoming cars,
+        // parked vehicles, pedestrians, and bikes in the forward driving corridor well before impact.
+        for obj in detectedObjects {
+            let cx = obj.x + obj.w * 0.5
+            let isPlayerOwnCar = obj.isVehicle && obj.y2 > 0.78 && cx > 0.30 && cx < 0.70 && obj.w > 0.26
+            if isPlayerOwnCar { continue }
+            // Exclude the third-person protagonist's own body (large near-bottom person in over-the-shoulder view)
+            // so walking on foot NEVER self-triggers frontCollisionRisk=true & depthCenterOpen=0.20!
+            let isPlayerOwnBody = obj.label.lowercased() == "person"
+                && obj.y2 >= 0.82 && obj.h >= 0.36 && cx >= 0.16 && cx <= 0.74
+            if isPlayerOwnBody { continue }
+
+            let inForwardLane = (cx >= 0.28 && cx <= 0.72) && (obj.y2 >= 0.34 && obj.y2 <= 0.78)
+            guard inForwardLane else { continue }
+
+            let isHazard = obj.isVehicle || obj.label.lowercased() == "person"
+            let area = obj.w * obj.h
+            if isHazard && (obj.distanceTag == "NEAR" || area >= 0.032 || (obj.w >= 0.14 && obj.h >= 0.12)) {
+                collisionRisk = true
+                dCenter = min(dCenter, 0.20)
+                // Steer away from obstacle center X toward the more open side
+                let avoidDir: Double = (cx >= 0.50) ? -0.80 : 0.80
+                dBias = max(-1.0, min(1.0, dBias * 0.35 + avoidDir * 0.65))
+            } else if isHazard && (obj.distanceTag == "MID" || area >= 0.015) {
+                dCenter = min(dCenter, 0.48)
+                let gentleAvoid: Double = (cx >= 0.50) ? -0.40 : 0.40
+                dBias = max(-1.0, min(1.0, dBias * 0.65 + gentleAvoid * 0.35))
+            }
+        }
+
+        // 4c. Run Lightweight CV Pack (<1.5ms: YOLO TTC Approach Tracker, HUD Health/Stars/WeaponWheel, Asphalt & Minimap Road Skeleton)
+        let lightweightCV: LightweightCVSnapshot
+        if let pixelBuffer {
+            lightweightCV = lightweightCVPack.analyze(pixelBuffer: pixelBuffer, objects: detectedObjects, timestamp: now)
+        } else if let cgImage {
+            lightweightCV = lightweightCVPack.analyze(cgImage: cgImage, objects: detectedObjects, timestamp: now)
+        } else {
+            lightweightCV = .empty
+        }
+        if lightweightCV.approach.hasClosingFastHazard {
+            collisionRisk = true
+            dCenter = min(dCenter, 0.22)
+            dBias = max(-1.0, min(1.0, dBias * 0.40 + lightweightCV.approach.evasionSteerHint * 0.60))
+        }
+
         // 5. Instant CV Action-Mode Classifier (driving / flying / on_foot / cracking_minigame / menu_or_cutscene)
+        let layoutCues = Self.detectSceneLayoutCues(pixelBuffer: pixelBuffer, cgImage: cgImage)
         let (cvMode, cvModeConf, cvModeReason) = Self.classifyActionMode(
             objects: detectedObjects,
             characterDetected: charDetected,
@@ -462,8 +610,12 @@ public final class ANEPerceptor: @unchecked Sendable {
             horizonDetected: horizonDet,
             horizonAngleDeg: horizonDeg,
             promptText: pText,
-            ocrTextCount: ocrCount
+            ocrTextCount: ocrCount,
+            layoutCues: layoutCues
         )
+
+        // 5b. Traditional CV Top-Right HUD Crop + Fast Value Extraction (2.5Hz, <3ms)
+        let topRightTexts = cropAndReadTopRightHUD(pixelBuffer: pixelBuffer, cgImage: cgImage, now: now)
 
         return ANEPerceptionResult(
             timestamp: now,
@@ -498,11 +650,257 @@ public final class ANEPerceptor: @unchecked Sendable {
             cvModeReason: cvModeReason,
             visionLatencyMs: visionMs,
             depthLatencyMs: depthMs,
-            objectLatencyMs: objMs
+            objectLatencyMs: objMs,
+            lightweightCV: lightweightCV,
+            topRightStatusTexts: topRightTexts
         )
     }
 
-    /// Ultra-fast (<0.1ms) CV Action-Mode Classifier using decomposed YOLO objects, protagonist box, horizon roll, and OCR.
+    private struct SceneLayoutCues {
+        let isCinematicLetterbox: Bool
+        let isPS5SystemOverlay: Bool
+        let isGTAMenuBackdrop: Bool
+        let isPauseMapHeader: Bool
+        let isConfirmDialog: Bool
+
+        static let none = SceneLayoutCues(
+            isCinematicLetterbox: false,
+            isPS5SystemOverlay: false,
+            isGTAMenuBackdrop: false,
+            isPauseMapHeader: false,
+            isConfirmDialog: false
+        )
+    }
+
+    /// Ultra-fast (<0.15ms) sparse pixel check for cinematic black letterbox bars, PS5 system overlays,
+    /// GTA 6 Vice City purple/magenta menus (language-independent, catches zh-Hant), and the Pause Map header.
+    private static func detectSceneLayoutCues(pixelBuffer: CVPixelBuffer?, cgImage: CGImage?) -> SceneLayoutCues {
+        func evaluate(width w: Int, height h: Int, sample: (Double, Double) -> (r: Int, g: Int, b: Int)) -> SceneLayoutCues {
+            guard w >= 64, h >= 36 else { return .none }
+            @inline(__always)
+            func luma(_ c: (r: Int, g: Int, b: Int)) -> Int { (c.r + c.g * 2 + c.b) >> 2 }
+
+            // 1. Cinematic letterbox bars: pure flat black at top (ny=0.015) and bottom (ny=0.985) with bright content inside
+            var topSum = 0, topMax = 0, botSum = 0, botMax = 0
+            var innerTopSum = 0, innerBotSum = 0, midSum = 0
+            for i in 0..<12 {
+                let nx = 0.08 + (Double(i) / 11.0) * 0.84
+                let tl = luma(sample(nx, 0.015))
+                let bl = luma(sample(nx, 0.985))
+                topSum += tl; if tl > topMax { topMax = tl }
+                botSum += bl; if bl > botMax { botMax = bl }
+                innerTopSum += luma(sample(nx, 0.075))
+                innerBotSum += luma(sample(nx, 0.925))
+                midSum += luma(sample(nx, 0.50))
+            }
+            let topMean = topSum / 12
+            let botMean = botSum / 12
+            let innerTopMean = innerTopSum / 12
+            let innerBotMean = innerBotSum / 12
+            let midMean = midSum / 12
+            let isLetterbox = (topMean <= 10 && topMax <= 22 && botMean <= 10 && botMax <= 22)
+                && (midMean >= 30)
+                && ((innerTopMean - topMean) >= 18 || (innerBotMean - botMean) >= 18)
+
+            // 2. PS5 Control Center / Home overlay: dark bottom dock + dark bottom-left corner + bright icons/cards above.
+            //    Check BEFORE cinematic letterbox so dark night sky + PS5 black dock is NEVER misclassified as cutscene!
+            var dockDark = 0
+            for i in 0..<20 {
+                let nx = 0.05 + (Double(i) / 19.0) * 0.90
+                let l1 = luma(sample(nx, 0.91))
+                let l2 = luma(sample(nx, 0.97))
+                if l1 <= 18 && l2 <= 18 { dockDark += 1 }
+            }
+            var miniCornerSum = 0
+            for gy in 0..<3 {
+                for gx in 0..<3 {
+                    let nx = 0.03 + Double(gx) * 0.05
+                    let ny = 0.84 + Double(gy) * 0.05
+                    miniCornerSum += luma(sample(nx, ny))
+                }
+            }
+            let miniCornerMean = miniCornerSum / 9
+            var cardBandSum = 0
+            for i in 0..<10 {
+                let nx = 0.08 + (Double(i) / 9.0) * 0.84
+                cardBandSum += luma(sample(nx, 0.62))
+            }
+            let cardBandMean = cardBandSum / 10
+            let isPS5Overlay = dockDark >= 14 && miniCornerMean <= 22 && cardBandMean >= 24
+
+            // 3. GTA 6 Vice City purple/magenta settings & dialog backdrop (works in any UI language)
+            var purpleCount = 0
+            let gridN = 24
+            for gy in 0..<4 {
+                let ny = 0.14 + (Double(gy) / 3.0) * 0.72
+                for gx in 0..<6 {
+                    let nx = 0.08 + (Double(gx) / 5.0) * 0.84
+                    let c = sample(nx, ny)
+                    if c.r >= 70 && c.b >= 68 && (c.r - c.g) >= 18 && (c.b - c.g) >= 10 && abs(c.r - c.b) <= 80 {
+                        purpleCount += 1
+                    }
+                }
+            }
+            let isGTAMenuPurple = (purpleCount * 100 / gridN) >= 45
+
+            // 3b. GTA 6 Left-Sidebar Pause Menu (dark uniform left column x=0.04..0.24 + bright white selected row)
+            var sbLumas: [Int] = []
+            sbLumas.reserveCapacity(24)
+            var sbSum = 0
+            for gy in 0..<8 {
+                let ny = 0.28 + (Double(gy) / 7.0) * 0.62
+                for nx in [0.04, 0.14, 0.24] {
+                    let lv = luma(sample(nx, ny))
+                    sbLumas.append(lv)
+                    sbSum += lv
+                }
+            }
+            let sbMean = Double(sbSum) / Double(max(1, sbLumas.count))
+            var sbVarSum = 0.0
+            for lv in sbLumas {
+                let d = Double(lv) - sbMean
+                sbVarSum += d * d
+            }
+            let sbStd = sqrt(sbVarSum / Double(max(1, sbLumas.count)))
+            var sbHighlightRows = 0
+            for gy in 0..<12 {
+                let ny = 0.18 + (Double(gy) / 11.0) * 0.40
+                let l0 = luma(sample(0.04, ny))
+                let l1 = luma(sample(0.10, ny))
+                let l2 = luma(sample(0.16, ny))
+                let l3 = luma(sample(0.22, ny))
+                if min(min(l0, l1), min(l2, l3)) >= 140 {
+                    sbHighlightRows += 1
+                }
+            }
+            let isLeftSidebarPauseMenu = !isLetterbox && !isPS5Overlay
+                && sbMean >= 22.0 && sbMean <= 68.0
+                && sbStd <= 18.0
+                && sbHighlightRows >= 1
+            let isGTAMenu = isGTAMenuPurple || isLeftSidebarPauseMenu
+
+            // 4. GTA 6 Pause Map dark top header bar (ny=0.035 uniform dark slate) over day OR night blue/purple map
+            var headerHit = 0
+            var headerLumas: [Int] = []
+            headerLumas.reserveCapacity(14)
+            var headerSum = 0
+            var belowHeaderSum = 0
+            for i in 0..<14 {
+                let nx = 0.06 + (Double(i) / 13.0) * 0.88
+                let hc = sample(nx, 0.035)
+                let hl = luma(hc)
+                headerLumas.append(hl)
+                headerSum += hl
+                if hl >= 15 && hl <= 88 && abs(hc.r - hc.b) <= 40 && abs(hc.r - hc.g) <= 32 {
+                    headerHit += 1
+                }
+                belowHeaderSum += luma(sample(nx, 0.14))
+            }
+            let headerMean = headerSum / 14
+            let belowHeaderMean = belowHeaderSum / 14
+            var hdrVarSum = 0.0
+            for hl in headerLumas {
+                let d = Double(hl - headerMean)
+                hdrVarSum += d * d
+            }
+            let headerStd = sqrt(hdrVarSum / 14.0)
+            var mapBlueCount = 0
+            for gy in 0..<6 {
+                let ny = 0.15 + (Double(gy) / 5.0) * 0.65
+                for gx in 0..<8 {
+                    let nx = 0.10 + (Double(gx) / 7.0) * 0.75
+                    let mc = sample(nx, ny)
+                    if mc.b > mc.r + 10 && mc.b >= 55 {
+                        mapBlueCount += 1
+                    }
+                }
+            }
+            let isDayPauseMap = (headerHit >= 11) && (belowHeaderMean >= 120) && (belowHeaderMean - headerMean >= 55)
+            let isNightPauseMap = (headerHit >= 11) && (headerStd <= 12.0) && (mapBlueCount >= 12)
+            let isPauseMap = isDayPauseMap || isNightPauseMap
+
+            // 5. Modal Confirm Dialog / GTA Title / Pause overlay: uniformly dark outer scrim with distinct centered panel
+            let outerPoints: [(Double, Double)] = [
+                (0.04, 0.06), (0.96, 0.06),
+                (0.04, 0.50), (0.96, 0.50),
+                (0.04, 0.94), (0.96, 0.94)
+            ]
+            var outerSum = 0
+            var outerMax = 0
+            for (ox, oy) in outerPoints {
+                let ol = luma(sample(ox, oy))
+                outerSum += ol
+                if ol > outerMax { outerMax = ol }
+            }
+            let outerMean = outerSum / outerPoints.count
+            var centerSum = 0
+            for gy in 0..<3 {
+                let ny = 0.40 + Double(gy) * 0.10
+                for gx in 0..<3 {
+                    let nx = 0.34 + Double(gx) * 0.16
+                    centerSum += luma(sample(nx, ny))
+                }
+            }
+            let centerMean = centerSum / 9
+            let isConfirmDialog = !isLetterbox && !isPS5Overlay
+                && outerMax <= 26 && outerMean <= 18
+                && centerMean >= 30 && (centerMean - outerMean) >= 18
+
+            return SceneLayoutCues(
+                isCinematicLetterbox: isLetterbox,
+                isPS5SystemOverlay: isPS5Overlay,
+                isGTAMenuBackdrop: isGTAMenu,
+                isPauseMapHeader: isPauseMap,
+                isConfirmDialog: isConfirmDialog
+            )
+        }
+
+        if let pb = pixelBuffer {
+            let fmt = CVPixelBufferGetPixelFormatType(pb)
+            let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
+            let isRGBA = (fmt == kCVPixelFormatType_32RGBA)
+            guard isBGRA || isRGBA else { return .none }
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return .none }
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            return evaluate(width: w, height: h) { nx, ny in
+                let px = max(0, min(w - 1, Int((nx * Double(w - 1)).rounded())))
+                let py = max(0, min(h - 1, Int((ny * Double(h - 1)).rounded())))
+                let off = py * bpr + px * 4
+                return isBGRA ? (Int(ptr[off + 2]), Int(ptr[off + 1]), Int(ptr[off])) : (Int(ptr[off]), Int(ptr[off + 1]), Int(ptr[off + 2]))
+            }
+        } else if let cg = cgImage {
+            let w = min(160, max(64, cg.width))
+            let h = min(90, max(36, cg.height))
+            let bpr = w * 4
+            var rgba = [UInt8](repeating: 0, count: h * bpr)
+            let ok: Bool = rgba.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.baseAddress,
+                      let ctx = CGContext(
+                        data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                      ) else { return false }
+                ctx.interpolationQuality = .low
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            guard ok else { return .none }
+            return evaluate(width: w, height: h) { nx, ny in
+                let px = max(0, min(w - 1, Int((nx * Double(w - 1)).rounded())))
+                let py = max(0, min(h - 1, Int((ny * Double(h - 1)).rounded())))
+                let off = py * bpr + px * 4
+                return (Int(rgba[off]), Int(rgba[off + 1]), Int(rgba[off + 2]))
+            }
+        }
+        return .none
+    }
+
+    /// Ultra-fast (<0.1ms) CV Action-Mode Classifier using decomposed YOLO objects, protagonist box, horizon roll, OCR, and layout cues.
     private static func classifyActionMode(
         objects: [DetectedSceneObject],
         characterDetected: Bool,
@@ -510,14 +908,27 @@ public final class ANEPerceptor: @unchecked Sendable {
         horizonDetected: Bool,
         horizonAngleDeg: Double,
         promptText: String,
-        ocrTextCount: Int
+        ocrTextCount: Int,
+        layoutCues: SceneLayoutCues = .none
     ) -> (mode: String, confidence: Double, reason: String) {
         let lowerPrompt = promptText.lowercased()
         if lowerPrompt.contains("rotate") || lowerPrompt.contains("lockpick") || lowerPrompt.contains("slim jim") || lowerPrompt.contains("safe") {
             return ("cracking_minigame", 0.90, "prompt_lockpick")
         }
 
-        // Check for aircraft/helicopter or strong banking horizon roll
+        // 1. Visual Menu / Cutscene / PS5 System Overlay cues FIRST (check PS5 Overlay BEFORE letterbox
+        //    so night sky + PS5 bottom dock never traps the AI in cutscene_dialogue!)
+        if layoutCues.isPS5SystemOverlay {
+            return ("menu_or_cutscene", 0.94, "ps5_system_overlay")
+        }
+        if layoutCues.isCinematicLetterbox {
+            return ("menu_or_cutscene", 0.92, "cinematic_letterbox")
+        }
+        if layoutCues.isGTAMenuBackdrop {
+            return ("menu_or_cutscene", 0.92, "gta_menu_backdrop")
+        }
+
+        // 2. Check for aircraft/helicopter or strong banking horizon roll
         if objects.contains(where: { $0.label.lowercased() == "airplane" && $0.w >= 0.16 }) {
             return ("flying", 0.88, "aircraft_detected")
         }
@@ -525,30 +936,62 @@ public final class ANEPerceptor: @unchecked Sendable {
             return ("flying", 0.74, String(format: "horizon_bank_%.1fdeg", horizonAngleDeg))
         }
 
-        // Check for player vehicle occupying lower-center driving position
-        let hasCenterPlayerVehicle = objects.contains { obj in
+        // 3. Check for player vehicle occupying lower-center driving position.
+        //    Tightened geometry (midX 0.30..0.70, botY >= 0.76) prevents passing midground buses/cars
+        //    from triggering false driving while on foot! Also accepts YOLO "train" mislabels of boxy cars at bottom-center.
+        let playerVehicle = objects.first { obj in
             let lbl = obj.label.lowercased()
-            let isDriveVehicle = (lbl == "car" || lbl == "truck" || lbl == "bus" || lbl == "motorcycle")
             let midX = obj.x + obj.w * 0.5
             let botY = obj.y + obj.h
-            return isDriveVehicle && obj.w >= 0.22 && midX >= 0.28 && midX <= 0.72 && botY >= 0.56
+            if lbl == "train" {
+                return obj.w >= 0.21 && midX >= 0.34 && midX <= 0.66 && botY >= 0.82
+            }
+            let isDriveVehicle = (lbl == "car" || lbl == "truck" || lbl == "bus" || lbl == "motorcycle")
+            return isDriveVehicle && obj.w >= 0.21 && midX >= 0.30 && midX <= 0.70 && botY >= 0.76
         }
-        if hasCenterPlayerVehicle {
-            return ("driving", 0.91, "center_vehicle_box")
+
+        // 4. Standing/walking third-person protagonist check:
+        //    Fuses BOTH Vision VNDetectHumanRectangles AND YOLO11n "person" in the protagonist zone
+        //    (catches close-up / head-and-shoulders / occluded on-foot views where Vision human detector misses!).
+        let yoloProtagonist = objects.first { obj in
+            guard obj.label.lowercased() == "person" && obj.confidence >= 0.38 else { return false }
+            let midX = obj.x + obj.w * 0.5
+            let botY = obj.y + obj.h
+            return obj.h >= 0.24 && midX >= 0.20 && midX <= 0.72 && botY >= 0.62
+        }
+
+        let bestHumanH = max(characterDetected ? characterBoxH : 0.0, yoloProtagonist?.h ?? 0.0)
+        let hasProtagonist = (characterDetected && characterBoxH >= 0.24) || (yoloProtagonist != nil)
+
+        let isStandingProtagonist: Bool = {
+            guard hasProtagonist else { return false }
+            if playerVehicle != nil {
+                // If a tall standing human (h >= 0.36) is clearly visible outside/beside a car
+                // (e.g., walking past a bus or lockpicking a car door), treat as on_foot — NOT driving!
+                return bestHumanH >= 0.36
+            }
+            return bestHumanH >= 0.24
+        }()
+
+        if isStandingProtagonist {
+            let reason = (characterDetected && characterBoxH >= 0.24) ? "protagonist_standing" : "yolo_protagonist"
+            return ("on_foot", 0.88, reason)
+        }
+
+        if playerVehicle != nil {
+            return ("driving", 0.92, "center_vehicle_box")
         }
 
         if objects.contains(where: { $0.label.lowercased() == "boat" && $0.w >= 0.20 }) {
             return ("driving", 0.84, "boat_detected")
         }
 
-        // Standing/walking third-person protagonist
-        if characterDetected && characterBoxH >= 0.20 {
-            return ("on_foot", 0.86, "protagonist_standing")
+        // 5. Visual Pause Map header or Confirm Dialog / Title modal (no OCR required!)
+        if layoutCues.isPauseMapHeader && !hasProtagonist {
+            return ("menu_or_cutscene", 0.88, "pause_map_header")
         }
-
-        // Menu / settings / map screen (dense text, no protagonist or player vehicle)
-        if ocrTextCount >= 6 && !characterDetected && !hasCenterPlayerVehicle {
-            return ("menu_or_cutscene", 0.80, "dense_ui_text(\(ocrTextCount))")
+        if layoutCues.isConfirmDialog && !hasProtagonist {
+            return ("menu_or_cutscene", 0.86, "confirm_dialog")
         }
 
         return ("unknown", 0.35, "ambiguous")
@@ -564,7 +1007,7 @@ public final class ANEPerceptor: @unchecked Sendable {
             ("hold", "triangle"), ("press", "cross"), ("continue", "cross"), ("confirm", "cross"), ("skip", "cross"),
             ("確定", "cross"), ("繼續", "cross"), ("跳過", "cross"),
             ("back", "circle"), ("cancel", "circle"), ("close", "circle"), ("返回", "circle"), ("關閉", "circle"),
-            ("cover", "r1"), ("study", "r1"), ("r1", "r1"), ("l1", "l1")
+            ("take cover", "r1"), ("study", "r1")
         ]
 
         var matchedTexts: [String] = []
@@ -678,13 +1121,16 @@ public final class ANEPerceptor: @unchecked Sendable {
         let span = max(0.0001, maxD - minD)
 
         var rgba = [UInt8](repeating: 255, count: hmW * hmH * 4)
-        var zoneCloseness = [0.0, 0.0, 0.0]
-        var zoneCnt = [0, 0, 0]
+        var zoneVals: [[Double]] = [[], [], []]
+        zoneVals[0].reserveCapacity(500)
+        zoneVals[1].reserveCapacity(500)
+        zoneVals[2].reserveCapacity(500)
         var gridCloseness = [Double](repeating: 0, count: 9)
         var gridCnt = [Int](repeating: 0, count: 9)
 
         for gy in 0..<hmH {
-            let inRoadBand = (gy >= 24 && gy <= 46) // 44%..85% height
+            // Forward road corridor strictly ABOVE the player's own third-person car roof/trunk (33%..65% height)
+            let inRoadBand = (gy >= 18 && gy <= 35)
             let rowCell = min(2, (gy * 3) / hmH)
             for gx in 0..<hmW {
                 let t = max(0.0, min(1.0, (rawGrid[gy * hmW + gx] - minD) / span)) // 1.0=CLOSE(red/yellow), 0.0=FAR(deep blue)
@@ -692,10 +1138,9 @@ public final class ANEPerceptor: @unchecked Sendable {
                 let gIdx = rowCell * 3 + colCell
                 gridCloseness[gIdx] += t
                 gridCnt[gIdx] += 1
-                if inRoadBand && gx >= 8 && gx <= 87 {
-                    let z = gx < 35 ? 0 : (gx < 61 ? 1 : 2)
-                    zoneCloseness[z] += t
-                    zoneCnt[z] += 1
+                if inRoadBand && gx >= 10 && gx <= 85 {
+                    let z = gx < 36 ? 0 : (gx < 60 ? 1 : 2)
+                    zoneVals[z].append(t)
                 }
                 // Colorize: Far(0.0)=Deep Navy -> Mid(0.5)=Magenta/Purple -> Close(1.0)=Bright Orange/Yellow
                 let r: UInt8
@@ -739,16 +1184,32 @@ public final class ANEPerceptor: @unchecked Sendable {
             return ctx.makeImage()
         }
 
-        let leftOpen = max(0, min(1, 1.0 - (zoneCloseness[0] / Double(max(1, zoneCnt[0])))))
-        let centerOpen = max(0, min(1, 1.0 - (zoneCloseness[1] / Double(max(1, zoneCnt[1])))))
-        let rightOpen = max(0, min(1, 1.0 - (zoneCloseness[2] / Double(max(1, zoneCnt[2])))))
+        // Blend 60% 85th-percentile peak closeness + 40% mean so thin obstacles (poles, pedestrians, oncoming cars)
+        // are NEVER washed out by surrounding asphalt!
+        func zoneMetrics(_ vals: [Double]) -> (openness: Double, peakCloseness: Double) {
+            guard !vals.isEmpty else { return (1.0, 0.0) }
+            let sorted = vals.sorted()
+            let meanVal = vals.reduce(0.0, +) / Double(vals.count)
+            let p85 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.85))]
+            let blended = 0.60 * p85 + 0.40 * meanVal
+            return (max(0.0, min(1.0, 1.0 - blended)), p85)
+        }
+
+        let leftM = zoneMetrics(zoneVals[0])
+        let centerM = zoneMetrics(zoneVals[1])
+        let rightM = zoneMetrics(zoneVals[2])
+        let leftOpen = leftM.openness
+        let centerOpen = centerM.openness
+        let rightOpen = rightM.openness
         let grid3x3 = (0..<9).map { i in
             max(0.0, min(1.0, 1.0 - (gridCloseness[i] / Double(max(1, gridCnt[i])))))
         }
 
-        let rawBias = (rightOpen - leftOpen) * 1.8
+        let rawBias = (rightOpen - leftOpen) * 2.1
         let steerBias = max(-1.0, min(1.0, rawBias))
-        let collisionRisk = (centerOpen < 0.28)
+        // Avoid false-positive collision triggers from the player's own 3rd-person car roof/bumper:
+        // only flag imminent front collision when center lane is genuinely blocked (<22%) or very close (<30% + peak > 0.88).
+        let collisionRisk = (centerOpen < 0.22) || (centerOpen < 0.30 && centerM.peakCloseness > 0.88)
         return (leftOpen, centerOpen, rightOpen, grid3x3, steerBias, collisionRisk, heatmapCG)
     }
 }

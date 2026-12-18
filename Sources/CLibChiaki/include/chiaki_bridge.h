@@ -22,6 +22,7 @@ typedef struct {
 } ChiakiBridgeControllerState;
 
 typedef void (*ChiakiBridgeVideoCallback)(const uint8_t *buf, size_t size, void *user);
+typedef void (*ChiakiBridgeAudioCallback)(const int16_t *pcm, size_t samples_per_channel, uint32_t channels, uint32_t sample_rate, void *user);
 typedef void (*ChiakiBridgeEventCallback)(int event_type, int quit_reason, const char *message, void *user);
 
 // Button bitmask constants matching ChiakiControllerButton
@@ -65,6 +66,7 @@ ChiakiBridge *chiaki_bridge_create(
     void *user_data
 );
 
+void chiaki_bridge_set_audio_cb(ChiakiBridge *bridge, ChiakiBridgeAudioCallback audio_cb);
 bool chiaki_bridge_start(ChiakiBridge *bridge);
 void chiaki_bridge_stop(ChiakiBridge *bridge);
 void chiaki_bridge_destroy(ChiakiBridge *bridge);

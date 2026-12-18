@@ -1,0 +1,123 @@
+{
+  "updated_at": "2026-12-18T18:50:00+08:00",
+  "verification_protocol": "Two-Stage Verification: Stage-1 real-time candidate check -> Stage-2 Independent Local VLM Visual Judge (POST /v1/verify_proof using Qwen2.5-VL-3B-Instruct-6bit on AVAssetImageGenerator 2x2 chronological keyframes) + manual frame-by-frame MP4 spot-check + Offline Regression Suite (scripts/offline_regression_eval.py).",
+  "infrastructure_upgrades": {
+    "proof_recorder": "30 FPS H.264 (2.6 Mbps, keyframe interval 30)",
+    "failure_bundle": "Auto-packaged logs/failure_bundles/fail_<ts>_<level>.{json,jpg} with 2x2 contact sheet + 10s ~2Hz telemetry ring on every timeout or VLM rejection",
+    "benchmark_guard": "scripts/run_curriculum_benchmark.py prints Failure Bundle paths and enforces strict --max-retries 1 cap",
+    "offline_regression": "7/8 overall (87.5%), 5/5 MUST-PASS recall (100%), 4/4 (100%) across all vehicle levels (L2a/L2b/L3a positive & negative)"
+  },
+  "public_dashboard_url": "https://asia-parental-commonly-identify.trycloudflare.com",
+  "levels": [
+    {
+      "level": "L0a",
+      "title": "單軸前走 5 步",
+      "axes": "L-Stick (1-axis)",
+      "target_sec": 3.5,
+      "timeout_sec": 10,
+      "status": "視覺審核通過 (雙重核實)",
+      "best_time_sec": 6.4,
+      "proof_video": "proof_20261218_170831.mp4",
+      "notes": "VLM 裁判通過＋人工逐幀核實：主角平順繞過花圃前走 5+ 步，零誤按槍鍵。"
+    },
+    {
+      "level": "L0b",
+      "title": "單軸前走 10 步＋繞障",
+      "axes": "L-Stick (1-axis)",
+      "target_sec": 6.0,
+      "timeout_sec": 15,
+      "status": "視覺審核通過 (雙重核實)",
+      "best_time_sec": 6.2,
+      "proof_video": "proof_20261218_172141.mp4",
+      "notes": "VLM 裁判通過＋人工逐幀核實：主角成功穿過公車站牌與 RMG 巴士間隙走進開闊廣場。"
+    },
+    {
+      "level": "L1a",
+      "title": "原地右搖桿轉頭找車",
+      "axes": "R-Stick ONLY (1-axis)",
+      "target_sec": 6.0,
+      "timeout_sec": 15,
+      "status": "視覺審核通過 (雙重核實)",
+      "best_time_sec": 10.0,
+      "proof_video": "proof_20261218_172340.mp4",
+      "notes": "VLM 裁判通過＋人工逐幀核實：從面對磚牆原地右轉鏡頭，精準將開大燈轎車鎖定於畫面正中央；另於無車廣場實測成功攔截 YOLO 誤判。"
+    },
+    {
+      "level": "L1b",
+      "title": "雙軸走到車門旁停下",
+      "axes": "L+R (2-axis)",
+      "target_sec": 10.0,
+      "timeout_sec": 22,
+      "status": "視覺審核通過 (雙重核實)",
+      "best_time_sec": 1.9,
+      "proof_video": "proof_20261218_175847.mp4",
+      "notes": "VLM 裁判通過 (conf 0.90)＋人工逐幀核實：1.9s 精準靠近路邊車輛停在車門旁；已實作圍欄遮擋車輛扇區黑名單。"
+    },
+    {
+      "level": "L2a",
+      "title": "靠近並按 △ 坐進駕駛座",
+      "axes": "L+R+△",
+      "target_sec": 12.0,
+      "timeout_sec": 28,
+      "status": "視覺審核通過 (雙重核實)",
+      "best_time_sec": 6.4,
+      "proof_video": "proof_20261218_183457.mp4",
+      "notes": "VLM 裁判通過 (conf 0.95，重載 8787 #35 補丁後)＋人工逐幀核實 (fail_20261218_183508_L2a.jpg)：6.4s 坐進黑色敞篷車駕駛座（頭頂顯示 R 點火圖示、Lucia 繞向副駕）；已修復紅車頂誤觸 VLM 選單問題。"
+    },
+    {
+      "level": "L2b",
+      "title": "車內坐穩 3 秒（零誤按 △）",
+      "axes": "Zero buttons",
+      "target_sec": 4.0,
+      "timeout_sec": 10,
+      "status": "視覺審核通過 (雙重核實)",
+      "best_time_sec": 3.3,
+      "proof_video": "proof_20261218_172017.mp4",
+      "notes": "VLM 裁判通過 (conf 0.95)＋人工逐幀核實：全程零按鍵（已關閉靜止倒車中斷）穩坐敞篷車駕駛座 3.3s。"
+    },
+    {
+      "level": "L3a",
+      "title": "輕油門直線前進 3 秒",
+      "axes": "L+R2 (+ R-stick ignition)",
+      "target_sec": 5.0,
+      "timeout_sec": 15,
+      "status": "已編譯部署就緒 (待使用者授權開跑)",
+      "best_time_sec": null,
+      "proof_video": "proof_20261218_183701.mp4",
+      "notes": "S2 Critic 診斷 fail_20261218_183721_L3a 並已部署 #39 補丁：移除 ry>0 俯視鏡頭鎖死（維持 rx=0,ry=0 自動回正追尾視角）、加入車頭頂緣先倒車轉出脫困、提高前進光流門檻至 0.018；8787 已載入 #29/#35 硬否決規則，待使用者核准執行實機測試。"
+    },
+    {
+      "level": "L3b",
+      "title": "無碰撞平順駕駛 5 秒",
+      "axes": "L+R2+L2 (禁 R1)",
+      "target_sec": 8.0,
+      "timeout_sec": 22,
+      "status": "已編譯部署就緒 (待 L3a 後接續)",
+      "best_time_sec": null,
+      "proof_video": null,
+      "notes": "已同步套用 #39 追尾視角保護與車位倒車脫困邏輯，待使用者核准開跑 L3a -> L3b -> L4。"
+    },
+    {
+      "level": "L4",
+      "title": "沿 GPS 導航駕駛 8 秒",
+      "axes": "L+R2+L2+Map",
+      "target_sec": 18.0,
+      "timeout_sec": 40,
+      "status": "已編譯部署就緒 (待 L3b 後接續)",
+      "best_time_sec": null,
+      "proof_video": null,
+      "notes": "含自動設定 GPS 導航點、小地圖路線追隨與 #39 追尾視角保護，待 L3b 後接續實測。"
+    },
+    {
+      "level": "L5",
+      "title": "步行衝刺 L3＋繞障＋翻越 10 秒",
+      "axes": "L+R+L3+□",
+      "target_sec": 14.0,
+      "timeout_sec": 30,
+      "status": "視覺審核通過 (雙重核實)",
+      "best_time_sec": 14.4,
+      "proof_video": "proof_20261218_175503.mp4",
+      "notes": "VLM 裁判通過＋人工逐幀核實：最佳紀錄 14.4s（proof_20261218_175503.mp4），全程步行衝刺避障零誤開槍。"
+    }
+  ]
+}

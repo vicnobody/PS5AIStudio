@@ -1,0 +1,60 @@
+{
+  "total_transitions": 14203,
+  "human_transitions": 13367,
+  "feature_dim": 18,
+  "action_dim": 19,
+  "stride": 1,
+  "npz_path": "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/policy_studio/data/video_replay_dataset.npz",
+  "episodes": [
+    {
+      "id": 0,
+      "name": "20261217_212010_開車偷車",
+      "title": "開車偷車",
+      "category": "driving",
+      "frames": 4254,
+      "human_frames": 4034,
+      "extract_sec": 6.33,
+      "ms_per_frame": 1.489
+    },
+    {
+      "id": 1,
+      "name": "20261217_222432_開車示範_2224",
+      "title": "開車示範_2224",
+      "category": "driving",
+      "frames": 4152,
+      "human_frames": 4002,
+      "extract_sec": 6.26,
+      "ms_per_frame": 1.507
+    },
+    {
+      "id": 2,
+      "name": "20261217_223219_戰鬥應對_2232",
+      "title": "戰鬥應對_2232",
+      "category": "combat",
+      "frames": 773,
+      "human_frames": 712,
+      "extract_sec": 1.16,
+      "ms_per_frame": 1.499
+    },
+    {
+      "id": 3,
+      "name": "20261218_080218_開車示範_0802",
+      "title": "開車示範_0802",
+      "category": "driving",
+      "frames": 4833,
+      "human_frames": 4619,
+      "extract_sec": 7.14,
+      "ms_per_frame": 1.477
+    },
+    {
+      "id": 4,
+      "name": "decision_trace_20261218_080324.jsonl",
+      "title": "on_foot_trace:decision_trace_20261218_080324",
+      "category": "on_foot",
+      "frames": 191,
+      "human_frames": 0,
+      "extract_sec": 0.39,
+      "ms_per_frame": 2.037
+    }
+  ]
+}

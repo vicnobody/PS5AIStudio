@@ -73,9 +73,25 @@ public final class PhysicalGamepadManager: @unchecked Sendable {
         }
     }
 
+    private var lastRefreshTime: TimeInterval = 0
+
     /// Polls current controller state at 60Hz (<0.05ms).
     public func poll() -> PhysicalGamepadState {
-        let controller: GCController? = lock.withLock { activeController }
+        var controller: GCController? = lock.withLock { activeController }
+        if controller == nil {
+            let now = Date().timeIntervalSinceReferenceDate
+            let shouldRefresh: Bool = lock.withLock {
+                if now - lastRefreshTime >= 0.5 {
+                    lastRefreshTime = now
+                    return true
+                }
+                return false
+            }
+            if shouldRefresh {
+                refreshConnectedController()
+                controller = lock.withLock { activeController }
+            }
+        }
         guard let controller, let gp = controller.extendedGamepad else {
             return .disconnected
         }

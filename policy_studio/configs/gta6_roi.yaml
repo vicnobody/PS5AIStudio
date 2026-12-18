@@ -1,0 +1,47 @@
+# GTA 6 (PS5 Classic Minimap Always-On + High Vehicle Camera) ROI & HSV Calibration
+# Coordinates are normalized [0.0, 1.0] as [x1, y1, x2, y2] relative to frame width/height.
+# Works cleanly for both full 16:9 frames and 256x256 squashed frames.
+
+roi:
+  # Bottom-left Classic rectangular minimap
+  minimap: [0.015, 0.72, 0.195, 0.965]
+  # Player arrow anchor inside minimap (normalized within minimap crop)
+  minimap_player_anchor: [0.50, 0.72]
+  # Three lookahead horizontal bands above the player arrow inside minimap crop [y_top, y_bot]
+  minimap_bands:
+    - [0.50, 0.66]   # near (dx_1)
+    - [0.32, 0.49]   # mid  (dx_2)
+    - [0.14, 0.31]   # far  (dx_3)
+  # Forward driving corridor (center road ahead of vehicle hood)
+  forward_road: [0.30, 0.42, 0.70, 0.78]
+  # Wanted / Police alert indicator (minimap border + top-right stars area)
+  wanted_indicator: [0.78, 0.02, 0.98, 0.14]
+
+hsv_thresholds:
+  # OpenCV HSV ranges: H in [0, 179], S in [0, 255], V in [0, 255]
+  # Mission route line: Magenta / Purple-Pink
+  route_magenta:
+    lower: [132, 95, 110]
+    upper: [168, 255, 255]
+  # Waypoint / General GPS route line: Cyan / Blue / Yellow fallback
+  route_cyan_blue:
+    lower: [88, 100, 120]
+    upper: [122, 255, 255]
+  route_yellow:
+    lower: [18, 120, 140]
+    upper: [36, 255, 255]
+  # Police flashing red & blue on minimap / wanted zone
+  police_red_low:
+    lower: [0, 150, 140]
+    upper: [10, 255, 255]
+  police_red_high:
+    lower: [170, 150, 140]
+    upper: [179, 255, 255]
+  police_blue:
+    lower: [105, 150, 140]
+    upper: [130, 255, 255]
+
+thresholds:
+  min_route_pixels_per_band: 4
+  police_min_ratio: 0.015
+  stuck_motion_threshold: 0.015

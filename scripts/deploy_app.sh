@@ -1,9 +1,73 @@
 #!/bin/zsh
-set -e
-PROJECT_DIR="/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent"
-APP_BUNDLE="/Users/hsucw/Desktop/PS5 AI Studio.app"
+set -euo pipefail
 
-cp "$PROJECT_DIR/.build/arm64-apple-macosx/debug/PS5GeminiAgent" "$APP_BUNDLE/Contents/MacOS/PS5GeminiAgent"
-codesign --force --deep --sign "PS5StudioLocalSign" --identifier com.hsucw.ps5aistudio "$APP_BUNDLE"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+APP_BUNDLE="${1:-$PROJECT_DIR/dist/PS5 AI Studio.app}"
+BIN_PATH="$PROJECT_DIR/.build/arm64-apple-macosx/debug/PS5GeminiAgent"
+
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "❌ Binary not found at $BIN_PATH. Run: swift build --disable-sandbox"
+  exit 1
+fi
+
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+
+rm -f "$APP_BUNDLE/Contents/MacOS/PS5AIStudioLauncher"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/PS5GeminiAgent"
+if [[ -f "$PROJECT_DIR/assets/AppIcon.icns" ]]; then
+  cp "$PROJECT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_TW</string>
+    <key>CFBundleExecutable</key>
+    <string>PS5GeminiAgent</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.hsucw.ps5aistudio</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>PS5 AI Studio</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>PS5 AI Studio 需要存取區域網路以自動偵測、喚醒並直連您的 PS5 主機。</string>
+    <key>GCSupportsControllerUserInteraction</key>
+    <true/>
+    <key>GCSupportedGameControllers</key>
+    <array>
+        <dict>
+            <key>ProfileName</key>
+            <string>ExtendedGamepad</string>
+        </dict>
+    </array>
+    <key>PS5StudioProjectDir</key>
+    <string>$PROJECT_DIR</string>
+</dict>
+</plist>
+EOF
+
+SIGN_ID="-"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "PS5StudioLocalSign"; then
+  SIGN_ID="PS5StudioLocalSign"
+fi
+
+codesign --force --deep --sign "$SIGN_ID" --identifier com.hsucw.ps5aistudio "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
-echo "✅ Deployed & signed PS5 AI Studio.app with PS5StudioLocalSign"
+echo "✅ Deployed & signed $APP_BUNDLE (identity: $SIGN_ID)"

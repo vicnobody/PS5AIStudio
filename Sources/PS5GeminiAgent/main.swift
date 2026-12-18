@@ -207,8 +207,22 @@ private func runCLI() async -> Int32 {
     }
 }
 
-let parsedForApp = try? AppConfig.parse(arguments: CommandLine.arguments)
-if case .nativeApp = parsedForApp?.mode {
+let isLaunchedFromAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+if isLaunchedFromAppBundle,
+   let projectDir = Bundle.main.object(forInfoDictionaryKey: "PS5StudioProjectDir") as? String,
+   !projectDir.isEmpty {
+    FileManager.default.changeCurrentDirectoryPath(projectDir)
+}
+
+let filteredArgs = CommandLine.arguments.filter { !$0.hasPrefix("-psn_") }
+let parsedForApp = try? AppConfig.parse(arguments: filteredArgs)
+let shouldLaunchNativeApp: Bool = {
+    if case .nativeApp = parsedForApp?.mode { return true }
+    if isLaunchedFromAppBundle && filteredArgs.count <= 1 { return true }
+    return false
+}()
+
+if shouldLaunchNativeApp {
     MainActor.assumeIsolated {
         let controller = NativeStudioWindowController(
             apiKey: parsedForApp?.apiKey,

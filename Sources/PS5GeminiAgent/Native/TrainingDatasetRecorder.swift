@@ -20,6 +20,18 @@ public struct RecordedActionFrame: Codable, Sendable {
     /// [12]=l3, [13]=r3, [14]=dpad_up, [15]=dpad_down, [16]=dpad_left, [17]=dpad_right, [18]=options
     public let action: [Double]
     public let buttonsBitmask: UInt32
+    /// Human-readable active keys pressed by the user on this frame.
+    public var humanKeys: [String]? = nil
+    /// 19-dim DualSense action vector predicted by AI Shadow Mode at this exact frame.
+    public var aiPredictedAction: [Double]? = nil
+    /// Human-readable keys predicted by AI Shadow Mode.
+    public var aiPredictedKeys: [String]? = nil
+    /// Agreement score [0.0, 1.0] between human action and AI shadow prediction.
+    public var shadowMatchScore: Double? = nil
+    /// Divergence labels (e.g. "AI誤按開槍(R2)", "左右方向相反", "AI漏按(square)").
+    public var shadowDivergenceTags: [String]? = nil
+    public var jevRoute: String? = nil
+    public var jevActivity: String? = nil
 }
 
 /// Metadata written to `meta.json` inside each saved training episode folder.
@@ -57,15 +69,22 @@ public struct PendingTrainingRecording: Equatable, Sendable {
 /// Native 30.0 FPS Hardware-Accelerated H.264 MP4 + JSONL Action Recorder for LeRobot / ACT imitation learning.
 /// Uses exact `CMTime(value: frameIndex, timescale: 30)` so recorded video & actions have zero timestamp drift!
 public final class TrainingDatasetRecorder: @unchecked Sendable {
-    public static let defaultDatasetsPath = "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/datasets"
+    public static var defaultDatasetsPath: String {
+        let cwdDatasets = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("datasets", isDirectory: true)
+        return cwdDatasets.path
+    }
 
     private let queue = DispatchQueue(label: "ps5.training.recorder", qos: .userInitiated)
     private let stateLock = NSLock()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
+    private var audioInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var actionsFileHandle: FileHandle?
+    private var audioSampleIndex: Int64 = 0
+    private var audioFormatDescription: CMAudioFormatDescription?
 
     private var stagingURL: URL?
     private var recordingID: String = ""
@@ -134,6 +153,25 @@ public final class TrainingDatasetRecorder: @unchecked Sendable {
                 throw NSError(domain: "TrainingDatasetRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "無法建立 MP4 視訊寫入器"])
             }
             writer.add(input)
+
+            // Add synchronized 48kHz Stereo AAC audio track so PS5 game audio is recorded into frames.mp4!
+            let audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 128_000
+            ]
+            let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            aInput.expectsMediaDataInRealTime = true
+            if writer.canAdd(aInput) {
+                writer.add(aInput)
+                self.audioInput = aInput
+            } else {
+                self.audioInput = nil
+            }
+            self.audioSampleIndex = 0
+            self.audioFormatDescription = nil
+
             writer.startWriting()
             writer.startSession(atSourceTime: .zero)
 
@@ -168,7 +206,12 @@ public final class TrainingDatasetRecorder: @unchecked Sendable {
         ry: Int16,
         humanTakeover: Bool,
         scene: String,
-        speedProxy: Double
+        speedProxy: Double,
+        humanKeys: [String]? = nil,
+        aiPredicted: ControllerActionSnapshot? = nil,
+        shadowDiff: ShadowActionDiff? = nil,
+        jevRoute: String? = nil,
+        jevActivity: String? = nil
     ) {
         let now = Date().timeIntervalSinceReferenceDate
         queue.async { [weak self] in
@@ -215,7 +258,12 @@ public final class TrainingDatasetRecorder: @unchecked Sendable {
                 ry: ry,
                 humanTakeover: humanTakeover,
                 scene: scene,
-                speedProxy: speedProxy
+                speedProxy: speedProxy,
+                humanKeys: humanKeys,
+                aiPredicted: aiPredicted,
+                shadowDiff: shadowDiff,
+                jevRoute: jevRoute,
+                jevActivity: jevActivity
             )
         }
     }
@@ -232,7 +280,12 @@ public final class TrainingDatasetRecorder: @unchecked Sendable {
         ry: Int16,
         humanTakeover: Bool,
         scene: String,
-        speedProxy: Double
+        speedProxy: Double,
+        humanKeys: [String]? = nil,
+        aiPredicted: ControllerActionSnapshot? = nil,
+        shadowDiff: ShadowActionDiff? = nil,
+        jevRoute: String? = nil,
+        jevActivity: String? = nil
     ) {
         let idx = self.frameIndex
         let pts = CMTime(value: CMTimeValue(idx), timescale: CMTimeScale(self.targetFPS))
@@ -261,6 +314,33 @@ public final class TrainingDatasetRecorder: @unchecked Sendable {
             bit(CB_BTN_OPTIONS)
         ]
 
+        var aiVec: [Double]? = nil
+        if let ai = aiPredicted {
+            let kset = Set(ai.keys)
+            func hasKey(_ k: String) -> Double { kset.contains(k) ? 1.0 : 0.0 }
+            aiVec = [
+                Double(ai.lx) / 32767.0,
+                Double(ai.ly) / 32767.0,
+                Double(ai.rx) / 32767.0,
+                Double(ai.ry) / 32767.0,
+                Double(ai.r2) / 255.0,
+                Double(ai.l2) / 255.0,
+                hasKey("cross"),
+                hasKey("circle"),
+                hasKey("square"),
+                hasKey("triangle"),
+                hasKey("l1"),
+                hasKey("r1"),
+                hasKey("l3"),
+                hasKey("r3"),
+                hasKey("dpad_up"),
+                hasKey("dpad_down"),
+                hasKey("dpad_left"),
+                hasKey("dpad_right"),
+                hasKey("options")
+            ]
+        }
+
         let rec = RecordedActionFrame(
             frameIndex: idx,
             timestampSec: Double(idx) / Double(self.targetFPS),
@@ -269,7 +349,14 @@ public final class TrainingDatasetRecorder: @unchecked Sendable {
             scene: scene,
             speedProxy: speedProxy,
             action: actionVec,
-            buttonsBitmask: buttons
+            buttonsBitmask: buttons,
+            humanKeys: humanKeys,
+            aiPredictedAction: aiVec,
+            aiPredictedKeys: aiPredicted?.keys,
+            shadowMatchScore: shadowDiff?.matchScore,
+            shadowDivergenceTags: shadowDiff?.divergenceTags,
+            jevRoute: jevRoute,
+            jevActivity: jevActivity
         )
 
         if let data = try? JSONEncoder().encode(rec), let fh = self.actionsFileHandle {
@@ -386,47 +473,151 @@ public final class TrainingDatasetRecorder: @unchecked Sendable {
         }
     }
 
+    /// Appends one decoded 48kHz stereo Int16 PCM packet into the MP4's synchronized AAC audio track.
+    public func appendAudioPCM(
+        pcm: UnsafePointer<Int16>,
+        samplesPerChannel: Int,
+        channels: UInt32,
+        sampleRate: UInt32
+    ) {
+        guard samplesPerChannel > 0, channels > 0, sampleRate > 0 else { return }
+        guard isRecording else { return }
+
+        let byteCount = samplesPerChannel * Int(channels) * MemoryLayout<Int16>.size
+        let pcmCopy = Data(bytes: pcm, count: byteCount)
+
+        queue.async { [weak self] in
+            guard let self, self.isRecordingFlag,
+                  let aInput = self.audioInput,
+                  aInput.isReadyForMoreMediaData else {
+                return
+            }
+
+            if self.audioFormatDescription == nil {
+                var asbd = AudioStreamBasicDescription(
+                    mSampleRate: Float64(sampleRate),
+                    mFormatID: kAudioFormatLinearPCM,
+                    mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+                    mBytesPerPacket: channels * 2,
+                    mFramesPerPacket: 1,
+                    mBytesPerFrame: channels * 2,
+                    mChannelsPerFrame: channels,
+                    mBitsPerChannel: 16,
+                    mReserved: 0
+                )
+                var fmt: CMAudioFormatDescription?
+                if CMAudioFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault,
+                    asbd: &asbd,
+                    layoutSize: 0,
+                    layout: nil,
+                    magicCookieSize: 0,
+                    magicCookie: nil,
+                    extensions: nil,
+                    formatDescriptionOut: &fmt
+                ) == noErr {
+                    self.audioFormatDescription = fmt
+                }
+            }
+            guard let fmtDesc = self.audioFormatDescription else { return }
+
+            var blockBuffer: CMBlockBuffer?
+            let status1 = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0,
+                blockBufferOut: &blockBuffer
+            )
+            guard status1 == kCMBlockBufferNoErr, let bb = blockBuffer else { return }
+
+            let status2 = pcmCopy.withUnsafeBytes { raw in
+                CMBlockBufferReplaceDataBytes(
+                    with: raw.baseAddress!,
+                    blockBuffer: bb,
+                    offsetIntoDestination: 0,
+                    dataLength: byteCount
+                )
+            }
+            guard status2 == kCMBlockBufferNoErr else { return }
+
+            let pts = CMTime(value: self.audioSampleIndex, timescale: CMTimeScale(sampleRate))
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
+                presentationTimeStamp: pts,
+                decodeTimeStamp: .invalid
+            )
+            var sampleBuffer: CMSampleBuffer?
+            let status3 = CMSampleBufferCreate(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: bb,
+                dataReady: true,
+                makeDataReadyCallback: nil,
+                refcon: nil,
+                formatDescription: fmtDesc,
+                sampleCount: samplesPerChannel,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timing,
+                sampleSizeEntryCount: 0,
+                sampleSizeArray: nil,
+                sampleBufferOut: &sampleBuffer
+            )
+            guard status3 == noErr, let sb = sampleBuffer else { return }
+
+            if aInput.append(sb) {
+                self.audioSampleIndex += Int64(samplesPerChannel)
+            }
+        }
+    }
+
     /// Finishes writing MP4 & JSONL and returns a `PendingTrainingRecording` ready for user naming & saving.
     public func stopRecording() async -> PendingTrainingRecording? {
-        let state: (AVAssetWriter?, AVAssetWriterInput?, FileHandle?, URL?, String, Int, Int, String) = queue.sync {
+        let state: (AVAssetWriter?, AVAssetWriterInput?, AVAssetWriterInput?, FileHandle?, URL?, String, Int, Int, String) = queue.sync {
             guard isRecordingFlag else {
-                return (nil, nil, nil, nil, "", 0, 0, "driving")
+                return (nil, nil, nil, nil, nil, "", 0, 0, "driving")
             }
             isRecordingFlag = false
             stateLock.withLock { atomicIsRecording = false }
-            let res = (assetWriter, videoInput, actionsFileHandle, stagingURL, recordingID, frameIndex, interventionCount, suggestedCategory)
+            let res = (assetWriter, videoInput, audioInput, actionsFileHandle, stagingURL, recordingID, frameIndex, interventionCount, suggestedCategory)
             assetWriter = nil
             videoInput = nil
+            audioInput = nil
             pixelBufferAdaptor = nil
             actionsFileHandle = nil
             stagingURL = nil
+            audioFormatDescription = nil
             return res
         }
 
-        guard let writer = state.0, let input = state.1, let stageDir = state.3 else {
+        guard let writer = state.0, let input = state.1, let stageDir = state.4 else {
             return nil
         }
 
-        try? state.2?.close()
+        try? state.3?.close()
         input.markAsFinished()
+        state.2?.markAsFinished()
         await withCheckedContinuation { cont in
             writer.finishWriting {
                 cont.resume()
             }
         }
 
-        guard state.5 > 0 else {
+        guard state.6 > 0 else {
             try? FileManager.default.removeItem(at: stageDir)
             return nil
         }
 
         return PendingTrainingRecording(
-            id: state.4,
+            id: state.5,
             stagingURL: stageDir,
-            frameCount: state.5,
-            durationSeconds: Double(state.5) / Double(targetFPS),
-            interventionFrames: state.6,
-            suggestedCategory: state.7
+            frameCount: state.6,
+            durationSeconds: Double(state.6) / Double(targetFPS),
+            interventionFrames: state.7,
+            suggestedCategory: state.8
         )
     }
 

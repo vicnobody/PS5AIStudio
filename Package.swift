@@ -52,11 +52,14 @@ let package = Package(
                     "-lnghttp2",
                     "-L/opt/homebrew/opt/libevent/lib",
                     "-levent",
+                    "-L/opt/homebrew/opt/opus/lib",
+                    "-lopus",
                     "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/openssl@3/lib",
                     "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/json-c/lib",
                     "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/miniupnpc/lib",
                     "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/libnghttp2/lib",
-                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/libevent/lib"
+                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/libevent/lib",
+                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/opus/lib"
                 ])
             ]
         ),
