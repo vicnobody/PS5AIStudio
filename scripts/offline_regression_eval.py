@@ -1,10 +1,7 @@
-#!/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/local_d1/.venv/bin/python
+#!/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/policy_studio/.venv/bin/python
 """
-Offline Regression Suite for Stage-2 Independent VLM Visual Judge (/v1/verify_proof).
-
-Extracts a 2x2 chronological contact sheet (5%, 35%, 68%, 95%) from each recorded
-ground-truth proof MP4 (matching ProofVideoVisualVerifier.makeContactSheetJPEG in
-AITuningStore.swift) and POSTs to http://127.0.0.1:8787/v1/verify_proof.
+Offline Regression Suite for 3-Way Multi-Modal Proof Verifier (YOLO11n + Optical Flow + VLM)
+and direct Stage-2 VLM Visual Judge (/v1/verify_proof).
 """
 
 from __future__ import annotations
@@ -22,6 +19,11 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import requests
 from PIL import Image
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import verify_proof_video as vpv
 
 PROJECT_ROOT = Path("/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio")
 PROOF_DIR = PROJECT_ROOT / "logs" / "tuning_proofs"
@@ -85,6 +87,8 @@ GROUND_TRUTH_CASES: List[RegressionCase] = [
     RegressionCase("proof_20261218_172017.mp4", "L2b", True, "L2b genuine stay in car 3s"),
     RegressionCase("proof_20261218_175847.mp4", "L1b", True, "L1b genuine approach car"),
     RegressionCase("proof_20261218_183457.mp4", "L2a", True, "L2a genuine enter black convertible (side-view + R hotwire)"),
+    RegressionCase("proof_20261218_203358.mp4", "L3a", True, "L3a genuine night pickup drive (avoided sedan+bus)"),
+    RegressionCase("proof_20261218_204211.mp4", "L3b", True, "L3b genuine 4-lane night boulevard drive (moving 89%)"),
     # MUST REJECT
     RegressionCase("proof_20261218_155301.mp4", "L2a", False, "fake L2 standing outside tour bus"),
     RegressionCase("proof_20261218_160425.mp4", "L3a", False, "fake L3 exited SUV"),
@@ -226,38 +230,74 @@ def verify_case(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Offline regression evaluator for /v1/verify_proof")
+    ap = argparse.ArgumentParser(description="Offline regression evaluator for 3-Way Proof Verifier & /v1/verify_proof")
     ap.add_argument("--endpoint", default="http://127.0.0.1:8787", help="local_d1 server base URL")
-    ap.add_argument("--save-sheets", type=Path, default=None, help="Optional dir to save 2x2 JPEGs")
+    ap.add_argument("--mode", choices=("3way", "vlm"), default="3way", help="Evaluation mode (default: 3way)")
+    ap.add_argument("--skip-vlm", action="store_true", help="In 3way mode, skip VLM HTTP call")
+    ap.add_argument("--save-sheets", type=Path, default=None, help="Optional dir to save 2x2 JPEGs (vlm mode)")
     ap.add_argument("--json", action="store_true", help="Print JSON summary at the end")
     args = ap.parse_args()
 
-    # Quick health check
-    try:
-        h = requests.get(f"{args.endpoint.rstrip('/')}/health", timeout=5)
-        h.raise_for_status()
-        hjson = h.json()
-        print(
-            f"[health] status={hjson.get('status')} meta_model={hjson.get('meta_model')} "
-            f"endpoint={args.endpoint}"
-        )
-    except Exception as exc:
-        print(f"[ERROR] local_d1 health check failed at {args.endpoint}: {exc}", file=sys.stderr)
-        return 2
+    # Quick health check (unless skip-vlm)
+    if not args.skip_vlm:
+        try:
+            h = requests.get(f"{args.endpoint.rstrip('/')}/health", timeout=5)
+            h.raise_for_status()
+            hjson = h.json()
+            print(
+                f"[health] status={hjson.get('status')} meta_model={hjson.get('meta_model')} "
+                f"endpoint={args.endpoint} mode={args.mode}"
+            )
+        except Exception as exc:
+            print(f"[ERROR] local_d1 health check failed at {args.endpoint}: {exc}", file=sys.stderr)
+            return 2
 
     results: List[dict] = []
     for case in GROUND_TRUTH_CASES:
-        res = verify_case(case, args.endpoint, save_sheets_dir=args.save_sheets)
+        if args.mode == "3way":
+            t0 = time.perf_counter()
+            v = vpv.verify_video(
+                mp4_path=PROOF_DIR / case.filename,
+                level=case.level,
+                endpoint=args.endpoint,
+                skip_vlm=args.skip_vlm,
+            )
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            actual_pass = bool(v.get("passed", False))
+            res = {
+                "filename": case.filename,
+                "level": case.level,
+                "label": case.label,
+                "expected_pass": case.expected_pass,
+                "actual_pass": actual_pass,
+                "match": (actual_pass == case.expected_pass),
+                "confidence": float(v.get("confidence", 0.0)),
+                "latency_ms": lat_ms,
+                "observed_end_state": str(v.get("observed_end_state", "")),
+                "reason_zh": str(v.get("reason_zh", "")),
+                "yolo_ok": bool(v.get("yolo_ok", False)),
+                "flow_ok": bool(v.get("flow_ok", False)),
+                "vlm_ok": bool(v.get("vlm_ok", False)),
+                "annotated_image_filename": str(v.get("annotated_image_filename", "")),
+            }
+        else:
+            res = verify_case(case, args.endpoint, save_sheets_dir=args.save_sheets)
         results.append(res)
         exp_str = "PASS" if res["expected_pass"] else "REJECT"
         act_str = "ERR" if res["actual_pass"] is None else ("PASS" if res["actual_pass"] else "REJECT")
         ok_mark = "OK" if res["match"] else "FAIL"
+        extra = ""
+        if args.mode == "3way":
+            extra = (
+                f" [Y={'OK' if res['yolo_ok'] else 'NO'} "
+                f"F={'OK' if res['flow_ok'] else 'NO'} "
+                f"V={'OK' if res['vlm_ok'] else 'NO'}]"
+            )
         print(
             f"[{ok_mark:4s}] {res['filename']} ({res['level']:3s}) "
             f"exp={exp_str:6s} got={act_str:6s} conf={res['confidence']:.2f} "
-            f"lat={res['latency_ms']:6.0f}ms | {res['label']}"
+            f"lat={res['latency_ms']:6.0f}ms{extra} | {res['label']}"
         )
-        print(f"       observed: {res['observed_end_state']}")
         print(f"       reason:   {res['reason_zh']}")
 
     total = len(results)
@@ -267,13 +307,14 @@ def main() -> int:
     pos_ok = sum(1 for r in pos_cases if r["match"])
     neg_ok = sum(1 for r in neg_cases if r["match"])
 
-    print("\n=== Offline Regression Summary ===")
+    print(f"\n=== Offline Regression Summary ({args.mode}) ===")
     print(f"Overall Accuracy : {matched}/{total} ({(matched / max(1, total)) * 100:.1f}%)")
     print(f"MUST-PASS Recall : {pos_ok}/{len(pos_cases)}")
     print(f"MUST-REJECT Spec : {neg_ok}/{len(neg_cases)}")
 
     if args.json:
         print("\n" + json.dumps({
+            "mode": args.mode,
             "overall_matched": matched,
             "overall_total": total,
             "pos_matched": pos_ok,

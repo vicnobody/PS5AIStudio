@@ -42,7 +42,8 @@ telemetry.sqlite-wal
 *.mkv
 *.mov
 
-# Runtime logs, proof videos & failure bundles (keep only lightweight roadmap)
+# Runtime logs, proof videos, verification dumps & failure bundles (keep only lightweight roadmap)
+/verification/
 logs/*
 !logs/ai_tuning_roadmap.md
 !logs/ai_tuning_roadmap.json

@@ -4,7 +4,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_BUNDLE="${1:-$PROJECT_DIR/dist/PS5 AI Studio.app}"
-BIN_PATH="$PROJECT_DIR/.build/arm64-apple-macosx/debug/PS5GeminiAgent"
+RELEASE_BIN="$PROJECT_DIR/.build/arm64-apple-macosx/release/PS5GeminiAgent"
+DEBUG_BIN="$PROJECT_DIR/.build/arm64-apple-macosx/debug/PS5GeminiAgent"
+if [[ -x "$RELEASE_BIN" && -x "$DEBUG_BIN" ]]; then
+  if [[ "$RELEASE_BIN" -nt "$DEBUG_BIN" ]]; then
+    BIN_PATH="$RELEASE_BIN"
+  else
+    BIN_PATH="$DEBUG_BIN"
+  fi
+elif [[ -x "$RELEASE_BIN" ]]; then
+  BIN_PATH="$RELEASE_BIN"
+else
+  BIN_PATH="$DEBUG_BIN"
+fi
+echo "📦 Using binary: $BIN_PATH"
 
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "❌ Binary not found at $BIN_PATH. Run: swift build --disable-sandbox"
