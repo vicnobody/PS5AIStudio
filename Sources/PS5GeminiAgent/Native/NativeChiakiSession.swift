@@ -3800,6 +3800,41 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
+        // --- WATER SWIMMING ESCAPE (G23): When GTA 6 shows "潛水"/"浮上水面", NEVER mistake swimming for driving
+        // or spin 135° under pier pilings; sprint cleanly (`×`) toward open shore/dock and tap `□` to climb out! ---
+        let swimOut = WaterSwimEscapePolicy.step(
+            ocrLines: lastANE.allOCRTexts,
+            openL: lastANE.depthAvailable ? lastANE.depthLeftOpen : 0.70,
+            openC: lastANE.depthAvailable ? lastANE.depthCenterOpen : 0.70,
+            openR: lastANE.depthAvailable ? lastANE.depthRightOpen : 0.70,
+            minimapRoadSteerX: decoder.latestDirectCV().minimapRoadSteerX,
+            hasMinimapRoad: (decoder.latestDirectCV().minimapRoadLeft + decoder.latestDirectCV().minimapRoadCenter + decoder.latestDirectCV().minimapRoadRight) >= 0.10,
+            tickCounter: Int(padTickCounter)
+        )
+        if isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6 && swimOut.isSwimming {
+            unifiedS0TookControl = true
+            lastDrivingLatched = false
+            lx = swimOut.lx
+            ly = swimOut.ly
+            rx = swimOut.rx
+            ry = 0
+            r2 = 0
+            l2 = 0
+            buttons = 0
+            currentKeys.removeAll()
+            if swimOut.holdCross {
+                buttons |= UInt32(CB_BTN_CROSS)
+                currentKeys.insert("cross")
+            }
+            if swimOut.tapSquareClimb {
+                buttons |= UInt32(CB_BTN_SQUARE)
+                currentKeys.insert("square")
+            }
+            if currentDecisionSource != swimOut.reasonZh {
+                currentDecisionSource = swimOut.reasonZh
+            }
+        }
+
         // --- CONSOLIDATED 60Hz UNIFIED S0-FSM CONTROLLER (Spin-In-Place Breakout + Wanted/NPC Survival + Climb-or-Detour + Minimap-Road Driving) ---
         if isAIRunning && !isHumanTakingOver && !isQTEActive && !isWatchdogUnstuckActive && !unifiedS0TookControl
             && activeBranch != .menuOCR && activeBranch != .cutsceneDialogue

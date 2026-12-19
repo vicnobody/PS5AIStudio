@@ -839,3 +839,55 @@ public struct CarTrappedCompoundTracker: Sendable {
         return false
     }
 }
+
+/// Deterministic Swimming / Water-Escape policy triggered by GTA 6's unmistakable bottom-right `"潛水"` / `"浮上水面"` HUD.
+/// Prevents swimming from ever being mistaken for driving or trapped in 135° on-foot detour loops under pier pilings:
+/// sprints cleanly (`×`) across open water toward the open shore/dock and taps `□` to climb out when reaching a low dock!
+public enum WaterSwimEscapePolicy {
+    public struct Output: Sendable, Equatable {
+        public let isSwimming: Bool
+        public let lx: Int16
+        public let ly: Int16
+        public let rx: Int16
+        public let holdCross: Bool
+        public let tapSquareClimb: Bool
+        public let reasonZh: String
+    }
+
+    public static func detectSwimming(ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        return joined.contains("潛水") || joined.contains("浮上水面") || joined.contains("游泳")
+    }
+
+    public static func step(
+        ocrLines: [String],
+        openL: Double,
+        openC: Double,
+        openR: Double,
+        minimapRoadSteerX: Double,
+        hasMinimapRoad: Bool,
+        tickCounter: Int
+    ) -> Output {
+        guard detectSwimming(ocrLines: ocrLines) else {
+            return Output(isSwimming: false, lx: 0, ly: 0, rx: 0, holdCross: false, tapSquareClimb: false, reasonZh: "")
+        }
+        // If directly up against a low dock/seawall edge (`openC < 0.44`), steer gently toward open side + tap □ to climb up!
+        let openDir: Double = (openR >= openL) ? 1.0 : -1.0
+        let depthFlank = max(-0.75, min(0.75, (openR - openL) * 1.25))
+        let roadHint = hasMinimapRoad ? (minimapRoadSteerX * 0.45) : 0.0
+        let steer: Double = (openC < 0.38)
+            ? max(-0.85, min(0.85, openDir * 0.70 + roadHint * 0.30))
+            : max(-0.75, min(0.75, depthFlank * 0.55 + roadHint * 0.45))
+        let climbNow = (openC < 0.48) && ((tickCounter % 18) < 4)
+        let sprintNow = ((tickCounter % 10) < 7)
+        return Output(
+            isSwimming: true,
+            lx: Int16((steer * 26000.0).rounded()),
+            ly: -31500,
+            rx: Int16((steer * 14000.0).rounded()),
+            holdCross: sprintNow,
+            tapSquareClimb: climbNow,
+            reasonZh: String(format: "🏊 水中求生游向岸邊（按 × 游・D=%d/%d/%d%%）", Int(openL * 100), Int(openC * 100), Int(openR * 100))
+        )
+    }
+}

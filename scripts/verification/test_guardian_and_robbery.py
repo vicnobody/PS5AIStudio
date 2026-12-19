@@ -360,6 +360,15 @@ do {
     results.append(TestRes(id: "G22", title: "回歸防護：車輛受困圍欄區 35s 距離縮減 <50m（含短暫 OCR 漏讀容忍）自動棄車換車，正常巡航絕不誤下車", passed: ok, detail: "t0=\(t0) nil=\(t15Nil) t20=\(t20) t36=\(t36) moving=\(m0 || m20 || m40)"))
 }
 
+// G23: WaterSwimEscapePolicy — detects "潛水"/"浮上水面", sprints straight across water toward open shore & taps □ near dock, never fires on land!
+do {
+    let land = WaterSwimEscapePolicy.step(ocrLines: ["0.79 英里", "$105,047"], openL: 0.7, openC: 0.7, openR: 0.7, minimapRoadSteerX: 0.0, hasMinimapRoad: true, tickCounter: 2)
+    let openWater = WaterSwimEscapePolicy.step(ocrLines: ["0.79 英里", "潛水"], openL: 0.5, openC: 0.85, openR: 0.8, minimapRoadSteerX: 0.3, hasMinimapRoad: true, tickCounter: 2)
+    let atDock = WaterSwimEscapePolicy.step(ocrLines: ["潛水", "浮上水面"], openL: 0.7, openC: 0.35, openR: 0.4, minimapRoadSteerX: -0.2, hasMinimapRoad: true, tickCounter: 1)
+    let ok = (!land.isSwimming) && (openWater.isSwimming && openWater.ly == -31500 && openWater.holdCross && !openWater.tapSquareClimb) && (atDock.isSwimming && atDock.tapSquareClimb && atDock.lx < 0)
+    results.append(TestRes(id: "G23", title: "水中求生上岸策略：偵測「潛水/浮上水面」直衝空曠岸邊（按 × 游、靠岸按 □ 攀爬），陸地絕不誤觸", passed: ok, detail: "land=\(land.isSwimming) water=(ly:\(openWater.ly),x:\(openWater.holdCross)) dock=(climb:\(atDock.tapSquareClimb),lx:\(atDock.lx))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
