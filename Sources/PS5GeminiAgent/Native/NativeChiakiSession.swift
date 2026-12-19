@@ -101,6 +101,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var consecutivePS5OSDetections: Int = 0
     private var lastGuardianAutoTriggerAt: TimeInterval = 0
     private var lastWatchdogSquareQTEAt: TimeInterval = 0
+    private var mashSquareCooldownUntil: TimeInterval = 0
     // Bug2 obstacle-boundary detour + GPS spike filter + DepthAnythingV2 wall avoider + R1 car-value scanner
     private var robBug2Tracker = RobStoreBug2Tracker()
     private var robGPSFilter = RobStoreGPSFilter()
@@ -2427,16 +2428,22 @@ public final class NativePS5StudioModel: ObservableObject {
         )
 
         let doorPromptHasSmash = allOCRJoinedQ.contains("破窗") || allOCRJoinedQ.contains("勾門鎖") || allOCRJoinedQ.contains("門鎖")
-        let allowSquarePromptQTE = !isDangerousPrompt && promptBtn == "square" && !doorPromptHasSmash
+        let sinceCarTri = lastAutoEnterCarTriangleTime > 0 ? (nowTs - lastAutoEnterCarTriangleTime) : 999.0
+        let squareQTEPermitted = QTEIgnitionAndSafetyPolicy.allowSquareQTE(
+            goalMode: v2GoalMode,
+            sinceCarEnterTriangleSec: sinceCarTri,
+            takingDamage: lastANE.lightweightCV.hud.takingDamage,
+            squarePinkRatio: cv.squarePinkRatio,
+            inCooldown: nowTs < mashSquareCooldownUntil
+        )
+        let allowSquarePromptQTE = !isDangerousPrompt && promptBtn == "square" && !doorPromptHasSmash && squareQTEPermitted
         let allowPinkSquareQTE = !movingFastInCar && !isDriving && !doorPromptHasSmash
             && cv.squarePinkRatio >= 0.008
-            && (v2GoalMode == "rob_store"
-                ? (lastANE.lightweightCV.hud.takingDamage && (nowTs - lastWatchdogSquareQTEAt) >= 10.0)
-                : (hudEdgeThreat != "none" || lastANE.lightweightCV.hud.takingDamage || cv.squarePinkRatio >= 0.025))
-        if ocrQTE == "mash_square"
+            && squareQTEPermitted
+        if (ocrQTE == "mash_square" && squareQTEPermitted)
             || allowPinkSquareQTE
             || allowSquarePromptQTE
-            || vlmSuggestsSquare {
+            || (vlmSuggestsSquare && squareQTEPermitted) {
             return ("mash_square", "偵測 □ 方塊打架/掙脫 QTE (□脈衝=\(String(format: "%.1f%%", cv.squarePinkRatio * 100)))")
         }
         if ocrQTE == "lockpick_l" || vlmSuggestsLockpickL {
@@ -2453,17 +2460,18 @@ public final class NativePS5StudioModel: ObservableObject {
             && latestSwiftS0MotionEnergy < 0.025 {
             return ("lockpick_r", "🔓 階段1車門勾鎖：偵測 △ 勾門鎖後主動旋轉 R 尋找紅光甜區")
         }
-        // Stage-2 Ignition Hotwire: After sitting in a freshly lockpicked car, GTA 6 shows a SECOND pure-white (R) hotwire ring!
-        // If engine hasn't started and car stays dead-still for >= 1.2s after seating, sweep R to hotwire & start engine!
-        if isDriving
-            && !curriculumEngineStarted
-            && nowTs >= ignitionHotwireCooldownUntil
-            && lastLockedDoorTriangleAt > 0
-            && (nowTs - lastLockedDoorTriangleAt) <= 30.0
-            && seatedIdleNoMoveSec >= 1.20
-            && latestSwiftS0MotionEnergy < 0.014 {
+        // Stage-2 Ignition Hotwire: After sitting in ANY freshly stolen car (locked OR unlocked parked cars!),
+        // GTA 6 shows a pure-white (R) ignition hotwire ring! Sweep R to find the sweet spot & start the engine!
+        if QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(
+            engineStarted: curriculumEngineStarted,
+            inCooldown: nowTs < ignitionHotwireCooldownUntil || inLockpickCooldown,
+            sinceCarEnterTriangleSec: sinceCarTri,
+            characterDetectedOutside: lastANE.characterDetected,
+            motionEnergy: latestSwiftS0MotionEnergy,
+            seatedIdleSec: seatedIdleNoMoveSec
+        ) {
             ignitionHotwireActive = true
-            return ("lockpick_r", "🔑 階段2車內點火：勾鎖入座後引擎未動 → 主動旋轉 R 尋找點火紅光")
+            return ("lockpick_r", "🔑 階段2車內點火：入座後引擎未動 → 主動旋轉 R 尋找點火紅光")
         }
 
         if ocrQTE == "lockpick_r"
@@ -2921,6 +2929,21 @@ public final class NativePS5StudioModel: ObservableObject {
                         appendTimeline(source: "🛡️ 假QTE熔斷", detail: "\(exitReason) → 冷卻12s + 0.7s鏡頭回正")
                     }
                 }
+            }
+
+            if activeQTEType == "mash_square"
+                && QTEIgnitionAndSafetyPolicy.shouldAbortMashSquare(
+                    qteElapsedSec: nowTs - qteStartedAt,
+                    squarePinkRatio: cv.squarePinkRatio,
+                    takingDamage: lastANE.lightweightCV.hud.takingDamage
+                ) {
+                circuitTrippedNow = true
+                activeQTEType = "none"
+                qteHoldUntil = 0
+                qteStatusText = "待命"
+                mashSquareCooldownUntil = nowTs + 12.0
+                currentDecisionSource = "🛡️ □ QTE 無脈衝超時 5.5s → 熔斷退出並冷卻 12s"
+                appendTimeline(source: "🛡️ 假□QTE熔斷", detail: "□脈衝=0% 且無受擊持續 5.5s → 自動退出避免卡死")
             }
 
             if !circuitTrippedNow, notMenu, let matched = detectQTESignal(cv: cv, nowTs: nowTs, isDriving: isConfirmedDriving) {

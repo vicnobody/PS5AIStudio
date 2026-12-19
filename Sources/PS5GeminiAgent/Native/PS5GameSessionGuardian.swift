@@ -729,3 +729,52 @@ public struct SellCarR1ScanPolicy: Sendable {
         )
     }
 }
+
+/// Deterministic QTE Safety & Stage-2 Ignition Hotwire policy (prevents 112s stale `mash_square` freezes
+/// and ensures unlocked parked cars that require `(R)` ignition hotwire always trigger `lockpick_r`!).
+public enum QTEIgnitionAndSafetyPolicy {
+    /// Returns true if `mash_square` should be allowed from pink/OCR prompt signals.
+    /// Strictly blocked during car boarding/hotwiring (<=20s after △) or without real damage in `rob_store`/`sell_car`.
+    public static func allowSquareQTE(
+        goalMode: String,
+        sinceCarEnterTriangleSec: Double,
+        takingDamage: Bool,
+        squarePinkRatio: Double,
+        inCooldown: Bool
+    ) -> Bool {
+        if inCooldown { return false }
+        // Never mistake car boarding / (R) ignition hotwire ring for a □ brawl QTE!
+        if sinceCarEnterTriangleSec >= 0.0 && sinceCarEnterTriangleSec <= 20.0 {
+            return false
+        }
+        if goalMode == "rob_store" || goalMode == "sell_car" {
+            return takingDamage && squarePinkRatio >= 0.008
+        }
+        return takingDamage || squarePinkRatio >= 0.025
+    }
+
+    /// Hard circuit breaker: abort `mash_square` after 5.5s if there is no live pink pulse & no active damage.
+    public static func shouldAbortMashSquare(
+        qteElapsedSec: Double,
+        squarePinkRatio: Double,
+        takingDamage: Bool
+    ) -> Bool {
+        return qteElapsedSec >= 5.5 && squarePinkRatio < 0.008 && !takingDamage
+    }
+
+    /// Stage-2 Ignition Hotwire trigger for ANY stolen car (locked OR unlocked parked cars like '79 Ranger XL!):
+    /// Once Jason pressed △ to enter a car (1.8..28s ago), is no longer detected standing outside, and motion is stalled,
+    /// initiate `lockpick_r` so LockpickPrecisionController sweeps (R) to start the engine!
+    public static func shouldTriggerStage2IgnitionHotwire(
+        engineStarted: Bool,
+        inCooldown: Bool,
+        sinceCarEnterTriangleSec: Double,
+        characterDetectedOutside: Bool,
+        motionEnergy: Double,
+        seatedIdleSec: Double
+    ) -> Bool {
+        guard !engineStarted, !inCooldown, !characterDetectedOutside else { return false }
+        guard sinceCarEnterTriangleSec >= 1.8 && sinceCarEnterTriangleSec <= 28.0 else { return false }
+        return (seatedIdleSec >= 1.1 || sinceCarEnterTriangleSec >= 3.2) && motionEnergy < 0.016
+    }
+}

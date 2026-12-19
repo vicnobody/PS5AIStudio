@@ -333,6 +333,17 @@ do {
     results.append(TestRes(id: "G20", title: "賣車 R1 掃描車價狀態機：排除自身錢包餘額、跳過 $400 低價車、放行 $2,800 高價車按 △ 偷取", passed: ok, detail: "walletOnly=\(String(describing: walletOnly)) hold1=\(isHold1) skip400=\(isSkip1) hold2=\(isHold2) approve2800=\(isApprove2)"))
 }
 
+// G21: Regression — Block false mash_square QTE during car boarding/hotwire, abort stale mash_square after 5.5s, and trigger Stage-2 (R) ignition hotwire for unlocked parked cars!
+do {
+    let blockedWhileBoarding = !QTEIgnitionAndSafetyPolicy.allowSquareQTE(goalMode: "sell_car", sinceCarEnterTriangleSec: 4.0, takingDamage: false, squarePinkRatio: 0.03, inCooldown: false)
+    let blockedNoDamageSellCar = !QTEIgnitionAndSafetyPolicy.allowSquareQTE(goalMode: "sell_car", sinceCarEnterTriangleSec: 60.0, takingDamage: false, squarePinkRatio: 0.03, inCooldown: false)
+    let allowedRealDamage = QTEIgnitionAndSafetyPolicy.allowSquareQTE(goalMode: "sell_car", sinceCarEnterTriangleSec: 60.0, takingDamage: true, squarePinkRatio: 0.02, inCooldown: false)
+    let abortsStale = QTEIgnitionAndSafetyPolicy.shouldAbortMashSquare(qteElapsedSec: 5.6, squarePinkRatio: 0.0, takingDamage: false)
+    let hotwireUnlockedCar = QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(engineStarted: false, inCooldown: false, sinceCarEnterTriangleSec: 5.0, characterDetectedOutside: false, motionEnergy: 0.002, seatedIdleSec: 1.5)
+    let ok = blockedWhileBoarding && blockedNoDamageSellCar && allowedRealDamage && abortsStale && hotwireUnlockedCar
+    results.append(TestRes(id: "G21", title: "回歸防護：封鎖上車/點火期誤觸 □ QTE、5.5s 無脈衝熔斷退出、未鎖車入座同樣觸發階段2 (R) 點火", passed: ok, detail: "boardBlk=\(blockedWhileBoarding) noDmgBlk=\(blockedNoDamageSellCar) realDmg=\(allowedRealDamage) abort5.5=\(abortsStale) hotwire=\(hotwireUnlockedCar)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
