@@ -906,7 +906,7 @@ public enum QTEIgnitionAndSafetyPolicy {
     }
 
     /// Detects when `curriculumEngineStarted` was falsely latched (or AI started while already seated in an unstarted stolen car):
-    /// pressing gas (`R2 >= 80`) in an open lot (`depthOpenC >= 0.28`) for `>= 2.0s` with near-zero motion (`< 0.010`)
+    /// pressing gas/reverse (`R2 >= 80` or `L2 >= 80`) in an open lot (`depthOpenC >= 0.28`) for `>= 1.8s` with near-zero motion (`< 0.010`)
     /// means the Stage-2 `(R)` ignition hotwire ring is waiting!
     public static func shouldReopenDeadEngineHotwire(
         inVehicle: Bool,
@@ -915,10 +915,26 @@ public enum QTEIgnitionAndSafetyPolicy {
         throttleR2: Int,
         stationaryUnderThrottleSec: Double,
         motionEnergy: Double,
-        depthOpenC: Double
+        depthOpenC: Double,
+        brakeL2: Int = 0
     ) -> Bool {
         guard inVehicle, engineStarted, !inCooldown else { return false }
-        return throttleR2 >= 80 && stationaryUnderThrottleSec >= 2.0 && motionEnergy < 0.010 && depthOpenC >= 0.28
+        return (throttleR2 >= 80 || brakeL2 >= 80) && stationaryUnderThrottleSec >= 1.8 && motionEnergy < 0.010 && depthOpenC >= 0.28
+    }
+
+    /// Hard circuit-breaker for `lockpick_r` / `lockpick_l` against red car paint / red tail-lights:
+    /// a real GTA 6 lockpick / key-cloner / ignition ring finishes within ~1.0-3.0s of locking glow;
+    /// holding continuous red glow >= 4.5s without unlocking (or exceeding 11.5s total) is red car paint, NOT a lockpick ring!
+    public static func shouldAbortStaleLockpick(
+        elapsedSec: Double,
+        sweetSpotHoldSec: Double,
+        redGlowRatio: Double,
+        unlockedNow: Bool
+    ) -> Bool {
+        guard !unlockedNow else { return false }
+        return sweetSpotHoldSec >= 4.5
+            || elapsedSec >= 11.5
+            || (elapsedSec >= 10.0 && redGlowRatio < 0.004)
     }
 }
 

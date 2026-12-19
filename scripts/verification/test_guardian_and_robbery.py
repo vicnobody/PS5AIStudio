@@ -574,6 +574,17 @@ do {
     results.append(TestRes(id: "G39", title: "回歸防護：關門鏡頭擺動絕不誤判引擎已發動；開闊場地踩油門靜止 ≥2s 自動重啟階段2 (R) 車內點火", passed: ok, detail: "swingBlk=\(swingBlocked) earlyBlk=\(earlyDoorBlocked) driveOk=\(realDriveOk) reopen=\(reopenOpenLot) wallBlk=\(wallBlocked) deadSt2=\(deadEngineStage2)"))
 }
 
+// G40: Regression — Red car paint / tail-light stuck glow (sweetSpotHoldSec>=4.5s or elapsedSec>=11.5s) MUST abort lockpick_r instead of staring at red roof forever, and L2 reverse dead-engine also reopens Stage-2 hotwire at 1.8s!
+do {
+    let redPaintAbort = QTEIgnitionAndSafetyPolicy.shouldAbortStaleLockpick(elapsedSec: 5.0, sweetSpotHoldSec: 4.6, redGlowRatio: 0.06, unlockedNow: false)
+    let hardCapAbort = QTEIgnitionAndSafetyPolicy.shouldAbortStaleLockpick(elapsedSec: 11.6, sweetSpotHoldSec: 1.0, redGlowRatio: 0.04, unlockedNow: false)
+    let normalHoldOk = !QTEIgnitionAndSafetyPolicy.shouldAbortStaleLockpick(elapsedSec: 3.5, sweetSpotHoldSec: 2.0, redGlowRatio: 0.04, unlockedNow: false)
+    let unlockedOk = !QTEIgnitionAndSafetyPolicy.shouldAbortStaleLockpick(elapsedSec: 5.0, sweetSpotHoldSec: 4.6, redGlowRatio: 0.04, unlockedNow: true)
+    let revDeadReopen = QTEIgnitionAndSafetyPolicy.shouldReopenDeadEngineHotwire(inVehicle: true, engineStarted: true, inCooldown: false, throttleR2: 0, stationaryUnderThrottleSec: 1.9, motionEnergy: 0.003, depthOpenC: 0.60, brakeL2: 235)
+    let ok = redPaintAbort && hardCapAbort && normalHoldOk && unlockedOk && revDeadReopen
+    results.append(TestRes(id: "G40", title: "回歸防護：紅車烤漆/尾燈持續紅光 ≥4.5s 或 11.5s 硬上限強制熔斷（絕不盯紅車頂卡死 50s）；L2 倒車靜止 1.8s 亦重啟階段2點火", passed: ok, detail: "redPaint=\(redPaintAbort) cap11.5=\(hardCapAbort) holdOk=\(normalHoldOk) unlOk=\(unlockedOk) revReopen=\(revDeadReopen)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

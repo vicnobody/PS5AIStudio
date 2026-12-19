@@ -2497,6 +2497,7 @@ public final class NativePS5StudioModel: ObservableObject {
         // Stage-2 Ignition Hotwire: After sitting in ANY freshly stolen car (locked OR unlocked parked cars!),
         // GTA 6 shows a pure-white (R) ignition hotwire ring! STRICTLY requires `isDriving` (seated in vehicle)
         // so walking in dark shadows on foot NEVER falsely spins the camera into the sky!
+        let openCForStage2 = lastANE.depthAvailable ? lastANE.depthCenterOpen : cv.forwardCenterOpen
         if QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(
             engineStarted: curriculumEngineStarted,
             inCooldown: nowTs < ignitionHotwireCooldownUntil || inLockpickCooldown,
@@ -2505,7 +2506,7 @@ public final class NativePS5StudioModel: ObservableObject {
             characterDetectedOutside: lastANE.characterDetected,
             motionEnergy: latestSwiftS0MotionEnergy,
             seatedIdleSec: seatedIdleNoMoveSec,
-            deadEngineDetected: deadEngineHotwirePending
+            deadEngineDetected: deadEngineHotwirePending || (sinceCarTri >= 900.0 && openCForStage2 >= 0.28)
         ) {
             ignitionHotwireActive = true
             deadEngineHotwirePending = false
@@ -2883,8 +2884,8 @@ public final class NativePS5StudioModel: ObservableObject {
                     }
                     deadEngineThrottleStallSec = 0
                 } else {
-                    // Engine thought to be started, yet car sits completely motionless in an open lot under R2>=80 -> reopen Stage-2 (R) hotwire!
-                    if lastAppliedR2 >= 80 && latestSwiftS0MotionEnergy < 0.010 && openCForEngine >= 0.28 {
+                    // Engine thought to be started, yet car sits completely motionless in an open lot under R2/L2>=80 -> reopen Stage-2 (R) hotwire!
+                    if (lastAppliedR2 >= 80 || lastAppliedL2 >= 80) && latestSwiftS0MotionEnergy < 0.010 && openCForEngine >= 0.28 {
                         deadEngineThrottleStallSec += (1.0 / 60.0)
                         if QTEIgnitionAndSafetyPolicy.shouldReopenDeadEngineHotwire(
                             inVehicle: true,
@@ -2893,7 +2894,8 @@ public final class NativePS5StudioModel: ObservableObject {
                             throttleR2: lastAppliedR2,
                             stationaryUnderThrottleSec: deadEngineThrottleStallSec,
                             motionEnergy: latestSwiftS0MotionEnergy,
-                            depthOpenC: openCForEngine
+                            depthOpenC: openCForEngine,
+                            brakeL2: lastAppliedL2
                         ) {
                             curriculumEngineStarted = false
                             deadEngineThrottleStallSec = 0
@@ -2936,7 +2938,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
                 let sweptEmptyFullCircle = ctrl.noGlowSweepRad > (Double.pi * 2.0 * 1.15)
                 let isSpinningWorldCamera = !ignitionHotwireActive && lockpickHighMotionSeconds >= 1.10
-                let hitHardCap = (qteStartedAt > 0 && (nowTs - qteStartedAt) >= 10.0 && cv.redGlowRatio < 0.004)
+                let qteElapsedSec = qteStartedAt > 0 ? (nowTs - qteStartedAt) : 0.0
+                let hitHardCap = QTEIgnitionAndSafetyPolicy.shouldAbortStaleLockpick(
+                    elapsedSec: qteElapsedSec,
+                    sweetSpotHoldSec: lockpickSweetSpotHoldSec,
+                    redGlowRatio: cv.redGlowRatio,
+                    unlockedNow: lockpickUnlockedNow
+                )
                 let ammoHUDVeto = hasAmmoHUDNow && cv.redGlowRatio < 0.004 && lastANE.qteType != "lockpick_r" && lastANE.qteType != "lockpick_l"
                 let drivingAbort = isConfirmedDriving && (!ignitionHotwireActive || latestSwiftS0MotionEnergy >= 0.025)
                 if lockpickUnlockedNow || drivingAbort || sweptEmptyFullCircle || isSpinningWorldCamera || hitHardCap || ammoHUDVeto {
@@ -2954,8 +2962,10 @@ public final class NativePS5StudioModel: ObservableObject {
                         exitReason = "R轉動造成背景劇烈旋轉(pixelDiff=\(String(format: "%.3f", currentPixelDiff)))，是在轉鏡頭而非鎖芯"
                     } else if sweptEmptyFullCircle {
                         exitReason = ignitionHotwireActive ? "車內 360° 掃描無點火鎖環，直接放行油門" : "360° 空轉無紅光（非撬鎖環）"
+                    } else if lockpickSweetSpotHoldSec >= 4.5 {
+                        exitReason = "紅光持續鎖定 \(String(format: "%.1fs", lockpickSweetSpotHoldSec)) 未解鎖（紅車烤漆/尾燈誤判），立即熔斷"
                     } else {
-                        exitReason = "10秒無紅光硬上限熔斷"
+                        exitReason = "11.5秒硬上限熔斷"
                     }
                     let wasHotwire = ignitionHotwireActive
                     activeQTEType = "none"
@@ -2969,7 +2979,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     leftCrackingMode = .none
                     ignitionHotwireActive = false
                     seatedIdleNoMoveSec = 0
-                    let realHotwireJustCompleted = lockpickUnlockedNow || ((ctrl.peakGlow >= 0.025) && !hasAmmoHUDNow)
+                    let realHotwireJustCompleted = lockpickUnlockedNow && !hitHardCap
                     if realHotwireJustCompleted {
                         if wasHotwire {
                             // Stage-2 Ignition Hotwire succeeded -> Engine is RUNNING!
