@@ -2488,8 +2488,11 @@ public final class NativePS5StudioModel: ObservableObject {
         if ocrQTE == "key_cloner" {
             return ("key_cloner", "偵測遙控器複製訊號 QTE")
         }
-        // Never tap "circle" on random sidewalk OCR prompts (pressing ○ on foot puts Jason into slow crouch!)
-        if !isDangerousPrompt && ["triangle", "cross"].contains(promptBtn) {
+        // Never tap "circle" on random sidewalk OCR prompts (pressing ○ on foot puts Jason into slow crouch!),
+        // and in `sell_car` on foot NEVER spam △ on car hood/trunk "打開/關閉" prompts (let driveEnterCarStep sidestep to the door!).
+        let blockSellCarHoodPrompt = (v2GoalMode == "sell_car" && !isDriving && promptBtn == "triangle")
+            || SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: v2GoalMode, ocrLines: lastANE.allOCRTexts)
+        if !isDangerousPrompt && !blockSellCarHoodPrompt && ["triangle", "cross"].contains(promptBtn) {
             return ("prompt_tap:\(promptBtn)", "瞬時互動提示 \(promptBtn.uppercased())")
         }
         return nil
@@ -4249,6 +4252,19 @@ public final class NativePS5StudioModel: ObservableObject {
                     return
                 }
 
+                // PRIORITY 1.1: Front-hood / trunk "打開/關閉" prompt in `sell_car` -> NEVER press △ (pops hood!); sidestep around to driver's side door!
+                if SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: self.v2GoalMode, ocrLines: self.lastANE.allOCRTexts) {
+                    let sideDir: Double = (openR >= openL) ? 1.0 : -1.0
+                    lx = Int16((sideDir * 27000.0).rounded())
+                    ly = -14000
+                    rx = Int16((-sideDir * 12000.0).rounded())
+                    ry = 0; r2 = 0; l2 = 0
+                    buttons &= ~UInt32(CB_BTN_TRIANGLE)
+                    currentKeys.remove("triangle")
+                    self.currentDecisionSource = "🚪 偵測引擎蓋/後車廂「打開」→ 側繞至駕駛座車門"
+                    return
+                }
+
                 // Never walk away during the door-opening / lockpick handoff animation! (ZERO □ window smash!)
                 // Fast-abort dead wait after 1.5s if pixelDiff < 0.005 (static wheelless junkyard prop, no door anim started!)
                 if nowTick < self.curriculumDoorAnimUntil {
@@ -5217,12 +5233,16 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
             }
             if lvl == .l3aDriveForward3s || lvl == .l3bSmoothDrive5s || lvl == .l4FollowGPS8s || lvl == .l4Drive60s {
-                // Unconditionally strip R1/L1 from bitmask, keys & activeKeyExpirations so drive-by shooting is 100% impossible!
-                buttons &= ~(UInt32(CB_BTN_R1) | UInt32(CB_BTN_L1))
-                currentKeys.remove("r1")
+                // Strip L1 always; strip R1 whenever driving (ZERO drive-by!) or outside sell_car on-foot R1 scanning!
+                let allowSellCarOnFootR1 = (v2GoalMode == "sell_car" && !vehicleEval.confirmedDriving && !lastDrivingLatched)
+                buttons &= ~UInt32(CB_BTN_L1)
                 currentKeys.remove("l1")
-                activeKeyExpirations.removeValue(forKey: "r1")
                 activeKeyExpirations.removeValue(forKey: "l1")
+                if !allowSellCarOnFootR1 {
+                    buttons &= ~UInt32(CB_BTN_R1)
+                    currentKeys.remove("r1")
+                    activeKeyExpirations.removeValue(forKey: "r1")
+                }
                 if curriculumEngineStarted && !robShouldExitCarNow {
                     // Never accidentally eject mid-drive once engine is running (except intentional rob_store arrival exit)!
                     buttons &= ~UInt32(CB_BTN_TRIANGLE)
@@ -5230,7 +5250,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     activeKeyExpirations.removeValue(forKey: "triangle")
                 }
             }
-            // Final Post-Curriculum On-Foot Trigger Safety Invariant: ZERO R2/L2/L1/R1 leaks while on foot!
+            // Final Post-Curriculum On-Foot Trigger Safety Invariant: ZERO R2/L2/L1 leaks while on foot (preserve R1 only for sell_car scan!)
             // PLUS Default-Run & Anti-Crouch Policy:
             //   On foot, ALWAYS RUN (Cross ✕) when moving forward, and NEVER toggle crouch (L3 / ○)
             //   unless stealth/hiding is genuinely needed (robbery stealth, hiding from police grey_flash, cover_heal)!
@@ -5239,8 +5259,18 @@ public final class NativePS5StudioModel: ObservableObject {
                 && ((lastANE.gpsDistanceMeters ?? 9999.0) <= 26.0 || ((lastANE.gpsDistanceMeters ?? 9999.0) <= 45.0 && (vlmRobberyLocation == "inside_store" || vlmRobberyLocation == "doorway")))
             if !vehicleEval.confirmedDriving && !lastDrivingLatched && activeBranch != .driving && activeBranch != .wantedEvasion && activeBranch != .combat && !robInsideAllowActions {
                 r2 = 0; l2 = 0
-                buttons &= ~(UInt32(CB_BTN_R1) | UInt32(CB_BTN_L1))
-                currentKeys.remove("r2"); currentKeys.remove("l2"); currentKeys.remove("r1"); currentKeys.remove("l1")
+                buttons &= ~UInt32(CB_BTN_L1)
+                currentKeys.remove("r2"); currentKeys.remove("l2"); currentKeys.remove("l1")
+                if v2GoalMode != "sell_car" {
+                    buttons &= ~UInt32(CB_BTN_R1)
+                    currentKeys.remove("r1")
+                }
+                if v2GoalMode == "sell_car" && hudWantedStars == 0 && !swimOut.isSwimming && !isQTEActive {
+                    // Final ironclad guard: NEVER climb/vault onto car roofs or over fences at 0★ in sell_car!
+                    buttons &= ~UInt32(CB_BTN_SQUARE)
+                    currentKeys.remove("square")
+                    activeKeyExpirations.removeValue(forKey: "square")
+                }
                 let allowCrouchStealthNow = (activeAtomicIntent == .hideFlashStars)
                     || (activeAtomicIntent == .coverHeal)
                     || (activeAtomicIntent == .disableCCTVAlarm)

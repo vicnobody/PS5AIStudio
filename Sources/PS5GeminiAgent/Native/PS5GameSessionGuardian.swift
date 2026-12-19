@@ -604,6 +604,14 @@ public struct RobStoreDepthWallAvoider: Sendable {
         let openSideDir: Double = (openR >= openL) ? 1.0 : -1.0
         let depthFlank = max(-0.80, min(0.80, (openR - openL) * 1.45))
 
+        // Protagonist self-occlusion guard: in 3rd-person view (especially if camera pitches slightly down),
+        // Jason's own silhouette lowers openC (~20-38%) while BOTH left & right street flanks remain wide open (>= 45%)!
+        // Real walls/shuttered doors block at least one side (< 45%) or trigger frontCollisionRisk.
+        let selfOccludedCenter = !frontCollisionRisk && openL >= 0.45 && openR >= 0.45 && openC >= 0.18
+        if selfOccludedCenter {
+            return Output(lx: 0, ly: 0, rx: 0, isAvoidingWall: false, reasonZh: "")
+        }
+
         // 1. HARD WALL AHEAD (shuttered garage / fence / building front): stop walking forward & pivot away!
         if frontCollisionRisk || openC < 0.44 {
             if now >= avoidLatchUntil {
@@ -834,8 +842,8 @@ public enum QTEIgnitionAndSafetyPolicy {
     }
 
     /// Stage-2 Ignition Hotwire trigger for ANY stolen car (locked OR unlocked parked cars like '79 Ranger XL!):
-    /// STRICT GUARD (G23): MUST require `isSeatedInVehicle == true` (confirmedDriving or vehicleEval.score >= 0.30)
-    /// so dark shadows on foot NEVER falsely fire `lockpick_r` and spin the camera up into the sky!
+    /// STRICT GUARD (G23/G27): MUST require `isSeatedInVehicle == true` AND continuous `seatedIdleSec >= 1.4`
+    /// (NO single-frame bypass!) so a passing semi-truck on foot NEVER falsely fires `lockpick_r` and slams the camera!
     public static func shouldTriggerStage2IgnitionHotwire(
         engineStarted: Bool,
         inCooldown: Bool,
@@ -847,7 +855,7 @@ public enum QTEIgnitionAndSafetyPolicy {
     ) -> Bool {
         guard !engineStarted, !inCooldown, isSeatedInVehicle, !characterDetectedOutside else { return false }
         guard sinceCarEnterTriangleSec >= 1.8 && sinceCarEnterTriangleSec <= 28.0 else { return false }
-        return (seatedIdleSec >= 1.1 || sinceCarEnterTriangleSec >= 3.2) && motionEnergy < 0.016
+        return seatedIdleSec >= 1.4 && motionEnergy < 0.016
     }
 }
 
@@ -1016,5 +1024,16 @@ public enum SellCarApproachPolicy {
         confirmedDriving: Bool
     ) -> Bool {
         return attemptCount >= 3 && !confirmedDriving
+    }
+
+    /// True when OCR shows a front-hood / trunk `"打開"` or `"關閉"` prompt while trying to steal a car:
+    /// pressing `△` here only pops the hood instead of entering the driver's seat — must sidestep to the side door!
+    public static func isCarHoodOrTrunkPrompt(goalMode: String, ocrLines: [String]) -> Bool {
+        guard goalMode == "sell_car" else { return false }
+        let joined = ocrLines.joined(separator: " ")
+        if joined.contains("勾門鎖") || joined.contains("破窗") || joined.contains("門鎖") {
+            return false
+        }
+        return joined.contains("打開") || joined.contains("關閉")
     }
 }

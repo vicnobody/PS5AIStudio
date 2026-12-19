@@ -404,6 +404,27 @@ do {
     results.append(TestRes(id: "G26", title: "回歸防護：遠距 12m (w=16%) 不提前浪費 △、近車門 (w≥23%/y2≥60%) 才按 △、換車 >10s 重置次數且需滿 3 次才棄車", passed: ok, detail: "farBlk=\(farBlocked) close=\(closeAllowed) prompt=\(promptAllowed) rst12s=\(resetAfter12s) keep5s=\(keepWithin5s) bl2=\(noEarlyBlacklist) bl3=\(blacklistAt3)"))
 }
 
+// G27: Regression — Self-occlusion center guard (L55/C24/R55% is NOT a wall!) + Stage-2 (R) hotwire rejects 1-frame truck pass-by blip (seatedIdleSec=0.05s)!
+do {
+    var av = RobStoreDepthWallAvoider()
+    let selfOcc = av.stepCarSearch(now: 10.0, depthAvailable: true, openL: 0.55, openC: 0.24, openR: 0.55, frontCollisionRisk: false)
+    let realWall = av.stepCarSearch(now: 11.0, depthAvailable: true, openL: 0.60, openC: 0.28, openR: 0.25, frontCollisionRisk: false)
+    let truckBlipBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(engineStarted: false, inCooldown: false, isSeatedInVehicle: true, sinceCarEnterTriangleSec: 4.5, characterDetectedOutside: false, motionEnergy: 0.004, seatedIdleSec: 0.05)
+    let realSeatedHotwire = QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(engineStarted: false, inCooldown: false, isSeatedInVehicle: true, sinceCarEnterTriangleSec: 4.5, characterDetectedOutside: false, motionEnergy: 0.004, seatedIdleSec: 1.5)
+    let ok = (!selfOcc.isAvoidingWall) && realWall.isAvoidingWall && truckBlipBlocked && realSeatedHotwire
+    results.append(TestRes(id: "G27", title: "回歸防護：Depth3D 自遮擋防護（L55/C24/R55% 雙側開闊不誤判撞牆）＋階段2 (R) 點火嚴格要求連續入座 ≥1.4s 防大車路過誤觸", passed: ok, detail: "selfOcc=\(selfOcc.isAvoidingWall) realWall=\(realWall.isAvoidingWall) truckBlipBlk=\(truckBlipBlocked) seated1.5s=\(realSeatedHotwire)"))
+}
+
+// G28: Regression — Detect front-hood/trunk "打開/關閉" prompt in sell_car so Jason sidesteps to driver's door instead of spamming hood open/close!
+do {
+    let hoodDetected = SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: "sell_car", ocrLines: ["△ 打開", "0.58 英里"])
+    let closeDetected = SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: "sell_car", ocrLines: ["△ 關閉"])
+    let lockpickNotBlocked = !SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: "sell_car", ocrLines: ["△ 勾門鎖", "□ 破窗"])
+    let otherModeIgnored = !SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: "rob_store", ocrLines: ["△ 打開"])
+    let ok = hoodDetected && closeDetected && lockpickNotBlocked && otherModeIgnored
+    results.append(TestRes(id: "G28", title: "回歸防護：賣車模式識別車頭引擎蓋「打開/關閉」提示改為側繞駕駛座車門，不擋真「勾門鎖」且不影響搶店模式", passed: ok, detail: "hood=\(hoodDetected) close=\(closeDetected) lockpickOk=\(lockpickNotBlocked) robIgnore=\(otherModeIgnored)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
