@@ -1148,6 +1148,60 @@ struct SpinAndDrivingTestRunner {
             return (ok, detail)
         }
 
+        // =====================================================================
+        // S13: K-Turn 期間與結束後 8s 冷卻不得誤觸駕車 .breakSpin，且有 GPS 時階段2對齊 GPS 路線
+        // =====================================================================
+        suite.run(
+            id: "S13",
+            group: "S13",
+            title: "K-Turn 鏡頭擺動絕不誤觸駕車 .breakSpin 衝牆，且有青綠 GPS 時階段2於 0.6s 內順 GPS 對齊車道"
+        ) {
+            let fsm = UnifiedS0FSMController()
+            let mm = staticMinimapPatch()
+            var t: TimeInterval = 1100.0
+            var enteredKTurn = false
+            var sawBreakSpinDuringOrAfter = false
+            var phase2SteerLeftForGPS = false
+            // Trigger K-Turn (1.2s stuck)
+            for _ in 0..<80 {
+                t += dt
+                let out = fsm.step(makeInput(
+                    nowTs: t, dt: dt, fsm: "driving",
+                    isDrivingConfirmed: true, wantedStars: 0,
+                    depthOpenL: 0.25, depthOpenC: 0.14, depthOpenR: 0.80,
+                    gpsDetected: true, gpsNearOffset: -0.70, gpsFarOffset: -0.70,
+                    pixelDiff: 0.004, frontCollisionRisk: true,
+                    minimapPatch: mm
+                ))
+                if out.obstaclePhase == .kTurnReverse { enteredKTurn = true; break }
+            }
+            // Run through 2.75s K-Turn + 2.0s post-K-Turn with periodic spin frames (simulating camera swing!)
+            let kStart = t
+            for i in 0..<285 {
+                t += dt
+                let desc = periodicSpinDescriptor(elapsedSec: Double(i) * dt, periodSec: 2.2)
+                let out = fsm.step(makeInput(
+                    nowTs: t, dt: dt, fsm: "driving",
+                    isDrivingConfirmed: true, wantedStars: 0,
+                    depthOpenL: 0.65, depthOpenC: 0.65, depthOpenR: 0.65,
+                    gpsDetected: true, gpsNearOffset: -0.70, gpsFarOffset: -0.70,
+                    pixelDiff: 0.045, compassYawDelta: 0.55, lateralFlow: -0.35,
+                    prevCmdLX: -0.9, prevCmdRX: 0.0,
+                    lumaDescriptor: desc, minimapPatch: mm
+                ))
+                if out.obstaclePhase == .breakSpin { sawBreakSpinDuringOrAfter = true }
+                let el = t - kStart
+                if el > 2.15 && el < 2.65 && out.obstaclePhase == .kTurnReverse && out.lx < -10000 {
+                    phase2SteerLeftForGPS = true
+                }
+            }
+            let ok = enteredKTurn && !sawBreakSpinDuringOrAfter && phase2SteerLeftForGPS
+            let detail = ok
+                ? "K-Turn 階段2順青綠 GPS 左轉對齊 (lx<-10000)，且 K-Turn 與結束後冷卻期 0 次誤觸 .breakSpin"
+                : "失敗：enteredKTurn=\(enteredKTurn) sawBreakSpin=\(sawBreakSpinDuringOrAfter) phase2GPS=\(phase2SteerLeftForGPS)"
+            return (ok, detail)
+        }
+
         suite.emitJSONAndExit()
     }
 }

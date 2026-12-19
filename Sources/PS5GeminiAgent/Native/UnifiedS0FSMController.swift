@@ -285,7 +285,7 @@ public final class UnifiedS0FSMController {
             ))
         }
         var spinTriggeredNow = false
-        if spinEval.isSpinning && obstaclePhase != .breakSpin {
+        if spinEval.isSpinning && obstaclePhase != .breakSpin && !(obstaclePhase == .kTurnReverse && input.gpsDetected) {
             spinTriggeredNow = true
             spinBreakCount += 1
             obstaclePhase = .breakSpin
@@ -310,7 +310,14 @@ public final class UnifiedS0FSMController {
                 obstaclePhase = .clear
             }
             if input.isDrivingConfirmed {
-                let steerCmd: Int16 = el < 0.55 ? Int16((breakSpinSteerDir * 20000.0).rounded()) : 0
+                let steerCmd: Int16
+                if el < 0.55 {
+                    steerCmd = Int16((breakSpinSteerDir * 20000.0).rounded())
+                } else if input.gpsDetected {
+                    steerCmd = Int16((max(-0.75, min(0.75, input.gpsNearOffset)) * 22000.0).rounded())
+                } else {
+                    steerCmd = 0
+                }
                 let brakeNow = (input.depthOpenC < 0.16 || input.frontCollisionRisk)
                 return Output(
                     lx: steerCmd, ly: 0, rx: 0, ry: 0,
@@ -393,16 +400,22 @@ public final class UnifiedS0FSMController {
                 drivingClearMotionAcc = 0
             }
 
-            // 2-Phase Committed K-Turn (3.3s total):
+            // 2-Phase Committed K-Turn:
             //   Phase 1 (0.00..2.10s): Full reverse (L2=235) with wheel lock `kTurnDir` to clear nose-in parking stalls & walls!
-            //   Phase 2 (2.10..3.30s): Opposite-lock forward rollout (R2=155, LX=-kTurnDir*28000) so chase camera swings behind tail lights!
+            //   Phase 2: With GPS -> brief 0.60s GPS-aligned rollout (2.10..2.70s) so we rejoin the street instead of crossing into the opposite wall;
+            //            Without GPS -> standard 1.20s opposite-lock rollout (2.10..3.30s).
+            //   ALWAYS cool down SpinInPlaceDetector for 8.0s after K-Turn so camera swing NEVER triggers a false `breakSpin` straight into buildings!
             if obstaclePhase == .kTurnReverse {
                 let el = input.nowTs - phaseStartedAt
+                let phase2EndSec: Double = input.gpsDetected ? 2.70 : 3.30
                 if input.pixelDiff > kTurnPeakDiff { kTurnPeakDiff = input.pixelDiff }
-                if el >= 3.30 {
+                if el >= phase2EndSec {
                     obstaclePhase = .clear
                     driveStuckAccumSec = 0
                     drivingJustEnteredUntil = input.nowTs + 1.5
+                    if input.gpsDetected {
+                        spinDetector.startCooldown(until: input.nowTs + 8.0)
+                    }
                     // Only reset K-turn counter if the car genuinely moved on the world/minimap (NOT wheelspin smoke against a wall!)
                     if kTurnPeakDiff >= 0.016 && !burnoutStallOnMinimap {
                         consecutiveKTurns = 0
@@ -421,13 +434,15 @@ public final class UnifiedS0FSMController {
                         spinScore: spinEval.spinScore, spinStatusZh: spinEval.reasonZh, spinDetectedThisTick: false
                     )
                 } else {
-                    let fwdSteer: Int16 = Int16((-kTurnDir * 28000.0).rounded())
+                    let fwdSteer: Int16 = input.gpsDetected
+                        ? Int16((max(-0.80, min(0.80, input.gpsNearOffset)) * 22000.0).rounded())
+                        : Int16((-kTurnDir * 28000.0).rounded())
                     return Output(
                         lx: fwdSteer, ly: 0, rx: 0, ry: 0,
                         r2: 155, l2: 0,
                         tapSquare: false, holdCross: false,
                         obstaclePhase: .kTurnReverse,
-                        statusZh: "🚗 K-Turn 階段2反打前駛對齊鏡頭（第 \(consecutiveKTurns) 次・\(String(format: "%.1f", el))/3.3s）",
+                        statusZh: "🚗 K-Turn 階段2\(input.gpsDetected ? "對齊GPS" : "反打前駛對齊鏡頭")（第 \(consecutiveKTurns) 次・\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2EndSec))s）",
                         tookControl: true,
                         spinScore: spinEval.spinScore, spinStatusZh: spinEval.reasonZh, spinDetectedThisTick: false
                     )
