@@ -841,6 +841,31 @@ public enum QTEIgnitionAndSafetyPolicy {
         return qteElapsedSec >= 5.5 && squarePinkRatio < 0.008 && !takingDamage
     }
 
+    /// Stage-1 Door Lockpick trigger: fires `(R)` sweep when standing at a locked car door after pressing `△`.
+    /// Supports BOTH:
+    /// 1) OCR-confirmed `"勾門鎖"/"破窗"` prompt (`sinceLockedDoorTriangleSec` in 0.85..9.5s, `motionEnergy < 0.025`), AND
+    /// 2) Unprompted locked-car `△` press (e.g. parked SUV where GTA 6 opens the white `(R)` ring directly on the window
+    ///    without showing OCR text first): triggers if Jason stands motionless (`motionEnergy < 0.008`) at the door for 2.0..7.5s!
+    public static func shouldTriggerStage1DoorLockpick(
+        isDriving: Bool,
+        inLockpickCooldown: Bool,
+        hasWeaponAmmoHUD: Bool,
+        sinceLockedDoorTriangleSec: Double,
+        sinceAnyCarTriangleSec: Double,
+        motionEnergy: Double,
+        characterStillOutside: Bool
+    ) -> Bool {
+        guard !isDriving, !inLockpickCooldown, !hasWeaponAmmoHUD else { return false }
+        let ocrPromptPath = sinceLockedDoorTriangleSec >= 0.85
+            && sinceLockedDoorTriangleSec <= 9.5
+            && motionEnergy < 0.025
+        let unpromptedDoorPath = characterStillOutside
+            && sinceAnyCarTriangleSec >= 2.0
+            && sinceAnyCarTriangleSec <= 7.5
+            && motionEnergy < 0.008
+        return ocrPromptPath || unpromptedDoorPath
+    }
+
     /// Stage-2 Ignition Hotwire trigger for ANY stolen car (locked OR unlocked parked cars like '79 Ranger XL!):
     /// STRICT GUARD (G23/G27): MUST require `isSeatedInVehicle == true` AND continuous `seatedIdleSec >= 1.4`
     /// (NO single-frame bypass!) so a passing semi-truck on foot NEVER falsely fires `lockpick_r` and slams the camera!
@@ -916,6 +941,41 @@ public struct CarTrappedCompoundTracker: Sendable {
             return true
         }
         return false
+    }
+}
+
+/// Detects fence/curb wheelspin burnouts while driving even when 1★ flashing red/blue police overlays
+/// raise `minimapDrift` above 0.042! If GPS distance remains within `±12m` for `>= stallSec` (4.5s) while
+/// driving under throttle, flags `true` so `UnifiedS0FSM` immediately executes a 2-phase K-Turn reverse!
+public struct DrivingGPSBurnoutTracker: Sendable {
+    public var anchorDistM: Double = -1.0
+    public var anchorAt: TimeInterval = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        anchorDistM = -1.0
+        anchorAt = 0
+    }
+
+    public mutating func update(
+        now: TimeInterval,
+        inVehicle: Bool,
+        throttleR2: Int,
+        gpsDistM: Double?,
+        stallSec: Double = 4.5,
+        moveThresholdM: Double = 14.0
+    ) -> Bool {
+        guard inVehicle, throttleR2 >= 80, let dist = gpsDistM, dist > 20.0, dist < 9000.0 else {
+            reset()
+            return false
+        }
+        if anchorDistM < 0 || abs(dist - anchorDistM) >= moveThresholdM {
+            anchorDistM = dist
+            anchorAt = now
+            return false
+        }
+        return (now - anchorAt) >= stallSec
     }
 }
 

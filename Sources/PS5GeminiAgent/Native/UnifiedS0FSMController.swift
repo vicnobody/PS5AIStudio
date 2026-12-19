@@ -58,6 +58,7 @@ public final class UnifiedS0FSMController {
         public let compassCardinal: String
         public let compassCardinalX: Double
         public let nearReachableCar: Bool
+        public let gpsBurnoutStall: Bool
 
         public init(
             nowTs: TimeInterval,
@@ -98,7 +99,8 @@ public final class UnifiedS0FSMController {
             targetCardinal: String = "",
             compassCardinal: String = "",
             compassCardinalX: Double = 0.5,
-            nearReachableCar: Bool = false
+            nearReachableCar: Bool = false,
+            gpsBurnoutStall: Bool = false
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -139,6 +141,7 @@ public final class UnifiedS0FSMController {
             self.compassCardinal = compassCardinal
             self.compassCardinalX = compassCardinalX
             self.nearReachableCar = nearReachableCar
+            self.gpsBurnoutStall = gpsBurnoutStall
         }
     }
 
@@ -374,7 +377,7 @@ public final class UnifiedS0FSMController {
                 // Gentle 2.0s chase-camera alignment window after entering/starting a car so an off-axis nose straightens smoothly!
                 drivingJustEnteredUntil = input.nowTs + 2.0
             }
-            let burnoutStallOnMinimap = !input.minimapPatch.isEmpty && spinEval.minimapDrift < 0.042
+            let burnoutStallOnMinimap = (!input.minimapPatch.isEmpty && spinEval.minimapDrift < 0.042) || input.gpsBurnoutStall
             // Reset consecutive K-turn counter once vehicle sustains real forward/driving movement for >= 1.0s (NOT spinning tires against a wall!)
             if input.pixelDiff >= 0.014 && !burnoutStallOnMinimap && obstaclePhase != .kTurnReverse {
                 drivingClearMotionAcc += dt

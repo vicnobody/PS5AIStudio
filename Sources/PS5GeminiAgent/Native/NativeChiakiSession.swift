@@ -108,6 +108,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var robDepthAvoider = RobStoreDepthWallAvoider()
     private var sellCarR1Scanner = SellCarR1ScanPolicy()
     private var carTrappedTracker = CarTrappedCompoundTracker()
+    private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
     private var lastSellCarDropOffMapAt: TimeInterval = 0
     private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
@@ -2452,16 +2453,20 @@ public final class NativePS5StudioModel: ObservableObject {
         if ocrQTE == "lockpick_l" || vlmSuggestsLockpickL {
             return ("lockpick_l", "偵測 L 左搖桿開鎖 QTE")
         }
-        // Stage-1 Door Lockpick: After pressing △ on real "勾門鎖" prompt, the GTA 6 (R) ring starts PURE WHITE (redGlow=0)
-        // until R starts sweeping! Actively initiate lockpick_r 0.85s after △ on "勾門鎖" so R sweeps to find the red sweet spot!
-        if !isDriving
-            && !inLockpickCooldown
-            && !hasWeaponAmmoHUD
-            && lastLockedDoorTriangleAt > 0
-            && (nowTs - lastLockedDoorTriangleAt) >= 0.85
-            && (nowTs - lastLockedDoorTriangleAt) <= 9.5
-            && latestSwiftS0MotionEnergy < 0.025 {
-            return ("lockpick_r", "🔓 階段1車門勾鎖：偵測 △ 勾門鎖後主動旋轉 R 尋找紅光甜區")
+        // Stage-1 Door Lockpick: After pressing △ on a locked car (either OCR-confirmed "勾門鎖" OR unprompted parked SUV
+        // where GTA 6 opens the pure-white (R) ring directly on the driver's window while Jason stands motionless at the door!)
+        let sinceLockedDoorTri = lastLockedDoorTriangleAt > 0 ? (nowTs - lastLockedDoorTriangleAt) : 999.0
+        let sinceAnyCarTri = curriculumLastTriangleAt > 0 ? (nowTs - curriculumLastTriangleAt) : 999.0
+        if QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(
+            isDriving: isDriving,
+            inLockpickCooldown: inLockpickCooldown,
+            hasWeaponAmmoHUD: hasWeaponAmmoHUD,
+            sinceLockedDoorTriangleSec: sinceLockedDoorTri,
+            sinceAnyCarTriangleSec: sinceAnyCarTri,
+            motionEnergy: latestSwiftS0MotionEnergy,
+            characterStillOutside: lastANE.characterDetected
+        ) {
+            return ("lockpick_r", "🔓 階段1車門勾鎖：偵測 △ 門鎖靜止後主動旋轉 R 尋找紅光甜區")
         }
         // Stage-2 Ignition Hotwire: After sitting in ANY freshly stolen car (locked OR unlocked parked cars!),
         // GTA 6 shows a pure-white (R) ignition hotwire ring! STRICTLY requires `isDriving` (seated in vehicle)
@@ -2925,7 +2930,9 @@ public final class NativePS5StudioModel: ObservableObject {
                     } else if !isConfirmedDriving {
                         lockpickFalseCooldownUntil = nowTs + 12.0
                         lastAutoEnterCarTriangleTime = 0
-                        cameraRecoveryUntil = nowTs + 0.70
+                        lastLockedDoorTriangleAt = 0
+                        curriculumLastTriangleAt = 0
+                        cameraRecoveryUntil = nowTs + 1.35
                         if localMetaCenterPrompt == "lockpick" {
                             localMetaCenterPrompt = "none"
                         }
@@ -3883,12 +3890,18 @@ public final class NativePS5StudioModel: ObservableObject {
                 hasNearbyVehicleNow: hasNearbySellCarNow,
                 wantedStars: effStars
             )
+            let strictDrivingConfirmed = vehicleEval.confirmedDriving
+                && (activeBranch == .driving || lastDrivingLatched || (localMetaSceneState == "driving" && (nowTick - localMetaUpdatedAt) <= 10.0))
             let boardingNow = (nowTick - lastAutoEnterCarTriangleTime) < 4.0
                 || nowTick < curriculumDoorAnimUntil
                 || doorPromptVisibleU
-                || suppressSellCarVault
-            let strictDrivingConfirmed = vehicleEval.confirmedDriving
-                && (activeBranch == .driving || lastDrivingLatched || (localMetaSceneState == "driving" && (nowTick - localMetaUpdatedAt) <= 10.0))
+                || (!strictDrivingConfirmed && suppressSellCarVault)
+            let gpsBurnoutNow = drivingGPSBurnoutTracker.update(
+                now: nowTick,
+                inVehicle: strictDrivingConfirmed,
+                throttleR2: lastAppliedR2,
+                gpsDistM: filteredRobDistM
+            )
             let hasReachableCarForEscape = lastANE.detectedObjects.contains { obj in
                 guard obj.isVehicle else { return false }
                 let lbl = obj.label.lowercased()
@@ -3933,7 +3946,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 targetCardinal: targetCardinalHeading,
                 compassCardinal: !cvU.compassCardinal.isEmpty ? cvU.compassCardinal : lastANE.compassCardinal,
                 compassCardinalX: !cvU.compassCardinal.isEmpty ? cvU.compassCardinalX : lastANE.compassCardinalX,
-                nearReachableCar: hasReachableCarForEscape
+                nearReachableCar: hasReachableCarForEscape,
+                gpsBurnoutStall: gpsBurnoutNow
             ))
             if abs(spinScore - uOut.spinScore) > 0.03 { spinScore = uOut.spinScore }
             if spinStatusText != uOut.spinStatusZh { spinStatusText = uOut.spinStatusZh }

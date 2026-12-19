@@ -425,6 +425,27 @@ do {
     results.append(TestRes(id: "G28", title: "回歸防護：賣車模式識別車頭引擎蓋「打開/關閉」提示改為側繞駕駛座車門，不擋真「勾門鎖」且不影響搶店模式", passed: ok, detail: "hood=\(hoodDetected) close=\(closeDetected) lockpickOk=\(lockpickNotBlocked) robIgnore=\(otherModeIgnored)"))
 }
 
+// G29: Regression — Stage-1 Door Lockpick fires BOTH after OCR "勾門鎖" AND after unprompted △ press when standing motionless at a locked SUV door (motion < 0.008 for >=2.0s), NEVER while walking away!
+do {
+    let ocrPath = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 1.0, sinceAnyCarTriangleSec: 1.0, motionEnergy: 0.015, characterStillOutside: true)
+    let unpromptedDoor = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 2.3, motionEnergy: 0.004, characterStillOutside: true)
+    let walkingAwayBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 2.5, motionEnergy: 0.025, characterStillOutside: true)
+    let drivingBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: true, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 1.0, sinceAnyCarTriangleSec: 2.5, motionEnergy: 0.002, characterStillOutside: false)
+    let ok = ocrPath && unpromptedDoor && walkingAwayBlocked && drivingBlocked
+    results.append(TestRes(id: "G29", title: "回歸防護：階段1車門勾鎖支援「無 OCR 提示直接按 △ 後靜止 2s」主動掃描 (R) 甜區，步行離開絕不誤觸", passed: ok, detail: "ocr=\(ocrPath) unprompted=\(unpromptedDoor) walkBlk=\(walkingAwayBlocked) drvBlk=\(drivingBlocked)"))
+}
+
+// G30: Regression — DrivingGPSBurnoutTracker detects 4.5s fence burnout (GPS unchanged under R2>=80, even during 1★ flashing minimap!) and resets cleanly when moving >=14m!
+do {
+    var bt = DrivingGPSBurnoutTracker()
+    let b0 = bt.update(now: 0.0, inVehicle: true, throttleR2: 210, gpsDistM: 1738.0)
+    let b3 = bt.update(now: 3.0, inVehicle: true, throttleR2: 210, gpsDistM: 1738.0)
+    let b5 = bt.update(now: 4.8, inVehicle: true, throttleR2: 210, gpsDistM: 1738.0)
+    let moved = bt.update(now: 5.5, inVehicle: true, throttleR2: 210, gpsDistM: 1715.0)
+    let ok = (!b0 && !b3 && b5 && !moved)
+    results.append(TestRes(id: "G30", title: "回歸防護：駕車燒胎頂圍欄 4.5s GPS 距離未變（即使 1★ 紅藍閃爍小地圖）立即觸發 K-Turn 倒車脫困，正常行駛不誤觸", passed: ok, detail: "t0=\(b0) t3=\(b3) t4.8=\(b5) moved=\(moved)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
