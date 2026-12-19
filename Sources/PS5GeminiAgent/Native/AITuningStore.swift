@@ -15,6 +15,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
     case l3aDriveForward3s = "L3a"
     case l3bSmoothDrive5s = "L3b"
     case l4FollowGPS8s = "L4"
+    case l4Drive60s = "L4_60s"
     case l5OnFootMobility = "L5"
 
     public var id: String { rawValue }
@@ -41,6 +42,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
         case .l3aDriveForward3s: return "L3a 車內輕踩油門前進 3 秒"
         case .l3bSmoothDrive5s: return "L3b 平順無碰撞開車 5 秒"
         case .l4FollowGPS8s: return "L4 GPS 導航行駛 8 秒"
+        case .l4Drive60s: return "L4_60s 無碰撞連續駕駛 > 60 秒"
         case .l5OnFootMobility: return "L5 步行衝刺避障 10 秒"
         }
     }
@@ -56,6 +58,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
         case .l3aDriveForward3s: return "開放：L 轉向 + R2 油門（禁 △/R1）"
         case .l3bSmoothDrive5s: return "開放：L + R2 油門 + L2 煞車（禁 R1）"
         case .l4FollowGPS8s: return "開放：L + R2 + L2 + 手煞 ✕ + 地圖"
+        case .l4Drive60s: return "開放：L 轉向 + R2 油門 + L2 煞車（禁 R1/△，鎖定追尾視角）"
         case .l5OnFootMobility: return "開放：L + R + L3 衝刺 + □ 翻越"
         }
     }
@@ -71,6 +74,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
         case .l3aDriveForward3s: return 5.0
         case .l3bSmoothDrive5s: return 8.0
         case .l4FollowGPS8s: return 18.0
+        case .l4Drive60s: return 62.0
         case .l5OnFootMobility: return 14.0
         }
     }
@@ -86,6 +90,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
         case .l3aDriveForward3s: return 15.0
         case .l3bSmoothDrive5s: return 22.0
         case .l4FollowGPS8s: return 40.0
+        case .l4Drive60s: return 95.0
         case .l5OnFootMobility: return 30.0
         }
     }
@@ -101,6 +106,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
         case .l3aDriveForward3s: return "[L3a] 在車內輕踩 R2 油門平順直線前進 3 秒，背景明顯流動。"
         case .l3bSmoothDrive5s: return "[L3b] 車內無碰撞平順駕駛 5 秒，遇前車自動 L2 減速（禁 R1 開槍）。"
         case .l4FollowGPS8s: return "[L4] 依小地圖綠／青色 GPS 導航線穩定行駛 8 秒。"
+        case .l4Drive60s: return "[L4_60s] 車內無碰撞平順連續駕駛超過 60 秒（目標 ≥ 62s），即時 YOLO 避讓前車與 Depth 避障。"
         case .l5OnFootMobility: return "[L5] 步行衝刺（L3）＋繞障翻越（□）連續前進 10 秒。"
         }
     }
@@ -116,6 +122,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
         case .l3aDriveForward3s: return "確認車內無站立主角後平順給 R2 油門 165，以真實前進光流 ≥ 0.014 累計 3 秒並由 VLM 驗證車在動。"
         case .l3bSmoothDrive5s: return "結合 Depth 3D 避障與 R2/L2 平順控車 5 秒，硬攔截 R1 射擊。"
         case .l4FollowGPS8s: return "無導航時先設點，上車後依小地圖綠／青色方向角追蹤行駛 8 秒。"
+        case .l4Drive60s: return "CV 無碰撞駕駛控制器：鎖定 rx=0/ry=0 追尾視角，YOLO 即時避讓前車 + Depth 動態調速 + 卡死自動倒車脫困，禁按 R1/△。"
         case .l5OnFootMobility: return "L3 衝刺＋雙搖桿繞障＋看門狗讓權翻越，全程步行鎖定 R2/L2。"
         }
     }
@@ -131,6 +138,7 @@ public enum CurriculumLevel: String, CaseIterable, Codable, Identifiable, Sendab
         case .l3aDriveForward3s: return "結尾主角在車內且 4 格道路背景有明顯向前行駛移動，不是停在原地或站在車外。"
         case .l3bSmoothDrive5s: return "主角在車內持續向前駕駛 5 秒，道路背景大幅前進且未撞車或下車。"
         case .l4FollowGPS8s: return "主角在車內依導航線持續行駛，背景明顯前進且未下車。"
+        case .l4Drive60s: return "全程維持車內追尾駕駛視角，道路背景持續向前移動超過 60 秒且無卡死或主角站在車外。"
         case .l5OnFootMobility: return "主角步行奔跑前進，4 格背景明顯大幅移動且未卡死在牆邊。"
         }
     }
@@ -146,8 +154,12 @@ public struct AITuningEntry: Codable, Identifiable, Sendable, Equatable {
     public var resultSummary: String   // 改善結果／量化指標
     public var status: String          // "已驗證改善" | "改善中" | "待觀察" | "未改善"
     public var proofVideoFilename: String? // e.g. "proof_20261218_151500.mp4" inside logs/tuning_proofs/
-    public var curriculumLevel: String?    // e.g. "L0"..."L5"
+    public var curriculumLevel: String?    // e.g. "L0"..."L5", "L4_60s"
     public var completionTimeSec: Double?  // Measured completion time in seconds
+    public var annotatedEvidenceFilename: String? // e.g. "proof_20261218_151500_verified.jpg"
+    public var yoloSummary: String?
+    public var flowSummary: String?
+    public var vlmSummary: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -160,7 +172,11 @@ public struct AITuningEntry: Codable, Identifiable, Sendable, Equatable {
         status: String,
         proofVideoFilename: String? = nil,
         curriculumLevel: String? = nil,
-        completionTimeSec: Double? = nil
+        completionTimeSec: Double? = nil,
+        annotatedEvidenceFilename: String? = nil,
+        yoloSummary: String? = nil,
+        flowSummary: String? = nil,
+        vlmSummary: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -173,6 +189,10 @@ public struct AITuningEntry: Codable, Identifiable, Sendable, Equatable {
         self.proofVideoFilename = proofVideoFilename
         self.curriculumLevel = curriculumLevel
         self.completionTimeSec = completionTimeSec
+        self.annotatedEvidenceFilename = annotatedEvidenceFilename
+        self.yoloSummary = yoloSummary
+        self.flowSummary = flowSummary
+        self.vlmSummary = vlmSummary
     }
 }
 
@@ -186,6 +206,9 @@ public struct AITuningState: Codable, Sendable, Equatable {
     public var currentExpectedOutcome: String
     public var currentProofVideoFilename: String?
     public var bestTimeByLevel: [String: Double]
+    public var passCountByLevel: [String: Int]
+    public var attemptCountByLevel: [String: Int]
+    public var streakByLevel: [String: Int]
     public var updatedAt: String
     public var history: [AITuningEntry]
     public var lastFailureBundlePath: String?
@@ -200,6 +223,9 @@ public struct AITuningState: Codable, Sendable, Equatable {
         currentExpectedOutcome: String = "",
         currentProofVideoFilename: String? = nil,
         bestTimeByLevel: [String: Double] = [:],
+        passCountByLevel: [String: Int] = [:],
+        attemptCountByLevel: [String: Int] = [:],
+        streakByLevel: [String: Int] = [:],
         updatedAt: String = "",
         history: [AITuningEntry] = [],
         lastFailureBundlePath: String? = nil
@@ -213,6 +239,9 @@ public struct AITuningState: Codable, Sendable, Equatable {
         self.currentExpectedOutcome = currentExpectedOutcome
         self.currentProofVideoFilename = currentProofVideoFilename
         self.bestTimeByLevel = bestTimeByLevel
+        self.passCountByLevel = passCountByLevel
+        self.attemptCountByLevel = attemptCountByLevel
+        self.streakByLevel = streakByLevel
         self.updatedAt = updatedAt
         self.history = history
         self.lastFailureBundlePath = lastFailureBundlePath
@@ -235,6 +264,9 @@ public struct AITuningState: Codable, Sendable, Equatable {
         self.currentExpectedOutcome = (try? c.decode(String.self, forKey: .currentExpectedOutcome)) ?? ""
         self.currentProofVideoFilename = try? c.decodeIfPresent(String.self, forKey: .currentProofVideoFilename)
         self.bestTimeByLevel = (try? c.decode([String: Double].self, forKey: .bestTimeByLevel)) ?? [:]
+        self.passCountByLevel = (try? c.decodeIfPresent([String: Int].self, forKey: .passCountByLevel)) ?? [:]
+        self.attemptCountByLevel = (try? c.decodeIfPresent([String: Int].self, forKey: .attemptCountByLevel)) ?? [:]
+        self.streakByLevel = (try? c.decodeIfPresent([String: Int].self, forKey: .streakByLevel)) ?? [:]
         self.updatedAt = (try? c.decode(String.self, forKey: .updatedAt)) ?? ""
         self.history = (try? c.decode([AITuningEntry].self, forKey: .history)) ?? []
         self.lastFailureBundlePath = try? c.decodeIfPresent(String.self, forKey: .lastFailureBundlePath)
@@ -278,6 +310,9 @@ public struct AITuningState: Codable, Sendable, Equatable {
             "passCount": passCount,
             "failCount": failCount,
             "bestTimeByLevel": bestTimeByLevel,
+            "passCountByLevel": passCountByLevel,
+            "attemptCountByLevel": attemptCountByLevel,
+            "streakByLevel": streakByLevel,
             "currentGoal": currentGoal,
             "currentObservation": currentObservation,
             "currentProposedFix": currentProposedFix,
@@ -299,7 +334,12 @@ public struct AITuningState: Codable, Sendable, Equatable {
                     "status": e.status,
                     "proofVideo": e.proofVideoFilename ?? "",
                     "curriculumLevel": e.curriculumLevel ?? "",
-                    "completionTimeSec": e.completionTimeSec ?? -1.0
+                    "completionTimeSec": e.completionTimeSec ?? -1.0,
+                    "annotatedEvidence": e.annotatedEvidenceFilename ?? "",
+                    "annotatedEvidenceFilename": e.annotatedEvidenceFilename ?? "",
+                    "yoloSummary": e.yoloSummary ?? "",
+                    "flowSummary": e.flowSummary ?? "",
+                    "vlmSummary": e.vlmSummary ?? ""
                 ] as [String: Any]
             }
         ]
@@ -344,6 +384,16 @@ public enum AITuningStore {
     public static func proofFileURL(projectDir: String, filename: String) -> URL? {
         let safe = URL(fileURLWithPath: filename).lastPathComponent
         guard !safe.isEmpty, safe.hasSuffix(".mp4") else { return nil }
+        return proofsDirectoryURL(projectDir: projectDir).appendingPathComponent(safe)
+    }
+
+    public static func evidenceFileURL(projectDir: String, filename: String) -> URL? {
+        let safe = URL(fileURLWithPath: filename).lastPathComponent
+        let lower = safe.lowercased()
+        guard !safe.isEmpty,
+              lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") else {
+            return nil
+        }
         return proofsDirectoryURL(projectDir: projectDir).appendingPathComponent(safe)
     }
 
@@ -422,12 +472,28 @@ public final class AITuningProofRecorder: @unchecked Sendable {
     private var height: Int = 480
     private var frameCount: Int = 0
     private var startTime: TimeInterval = 0
+    private var lastPTS: CMTime = .invalid
     private var outputURL: URL?
 
     public init() {}
 
     public func start(outputURL: URL, width: Int = 854, height: Int = 480) -> Bool {
         queue.sync {
+            if let prevWriter = self.writer {
+                if prevWriter.status == .writing {
+                    prevWriter.cancelWriting()
+                }
+                self.writer = nil
+                self.videoInput = nil
+                self.adaptor = nil
+                self.outputURL = nil
+                self.frameCount = 0
+                self.lastPTS = .invalid
+            }
+            try? FileManager.default.createDirectory(
+                at: outputURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
             try? FileManager.default.removeItem(at: outputURL)
             guard let w = try? AVAssetWriter(outputURL: outputURL, fileType: .mp4) else { return false }
             w.shouldOptimizeForNetworkUse = true
@@ -460,6 +526,7 @@ public final class AITuningProofRecorder: @unchecked Sendable {
             self.height = height
             self.frameCount = 0
             self.startTime = Date().timeIntervalSinceReferenceDate
+            self.lastPTS = .invalid
             self.outputURL = outputURL
             return true
         }
@@ -468,6 +535,8 @@ public final class AITuningProofRecorder: @unchecked Sendable {
     public func append(cgImage: CGImage) {
         queue.async { [weak self] in
             guard let self,
+                  let writer = self.writer,
+                  writer.status == .writing,
                   let input = self.videoInput,
                   let adaptor = self.adaptor,
                   let pool = adaptor.pixelBufferPool,
@@ -497,8 +566,12 @@ public final class AITuningProofRecorder: @unchecked Sendable {
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
 
             let elapsed = max(0.0, Date().timeIntervalSinceReferenceDate - self.startTime)
-            let pts = CMTime(seconds: elapsed, preferredTimescale: 600)
+            var pts = CMTime(seconds: elapsed, preferredTimescale: 600)
+            if self.lastPTS.isValid && CMTimeCompare(pts, self.lastPTS) <= 0 {
+                pts = CMTimeAdd(self.lastPTS, CMTime(value: 1, timescale: 600))
+            }
             if adaptor.append(pixelBuffer, withPresentationTime: pts) {
+                self.lastPTS = pts
                 self.frameCount += 1
             }
         }
@@ -519,6 +592,7 @@ public final class AITuningProofRecorder: @unchecked Sendable {
             self.adaptor = nil
             self.outputURL = nil
             self.frameCount = 0
+            self.lastPTS = .invalid
 
             guard let w, let input else {
                 completion(nil, 0)
@@ -542,6 +616,30 @@ public struct VisualJudgeVerdict: Sendable {
     public let confidence: Double
     public let observedEndState: String
     public let reasonZh: String
+    public let annotatedEvidenceFilename: String?
+    public let yoloSummary: String?
+    public let flowSummary: String?
+    public let vlmSummary: String?
+
+    public init(
+        passed: Bool,
+        confidence: Double,
+        observedEndState: String,
+        reasonZh: String,
+        annotatedEvidenceFilename: String? = nil,
+        yoloSummary: String? = nil,
+        flowSummary: String? = nil,
+        vlmSummary: String? = nil
+    ) {
+        self.passed = passed
+        self.confidence = confidence
+        self.observedEndState = observedEndState
+        self.reasonZh = reasonZh
+        self.annotatedEvidenceFilename = annotatedEvidenceFilename
+        self.yoloSummary = yoloSummary
+        self.flowSummary = flowSummary
+        self.vlmSummary = vlmSummary
+    }
 }
 
 /// Independent Stage-2 Visual Video Judge.
@@ -612,12 +710,162 @@ public enum ProofVideoVisualVerifier {
         return mutable as Data
     }
 
+    private static func stringifySummary(_ raw: Any?) -> String? {
+        guard let raw else { return nil }
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if JSONSerialization.isValidJSONObject(raw),
+           let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]),
+           let s = String(data: data, encoding: .utf8), !s.isEmpty {
+            return s
+        }
+        return nil
+    }
+
+    private static func runThreeWayVerifierScript(
+        videoURL: URL,
+        level: CurriculumLevel,
+        missionGoal: String,
+        endpointBase: String,
+        timeoutSec: Double = 35.0
+    ) async -> VisualJudgeVerdict? {
+        let fm = FileManager.default
+        let inferredRoot = videoURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let fallbackRoot = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio", isDirectory: true)
+        let projectRoot: URL
+        if fm.fileExists(atPath: inferredRoot.appendingPathComponent("scripts/verify_proof_video.py").path) {
+            projectRoot = inferredRoot
+        } else if fm.fileExists(atPath: fallbackRoot.appendingPathComponent("scripts/verify_proof_video.py").path) {
+            projectRoot = fallbackRoot
+        } else {
+            return nil
+        }
+
+        let scriptPath = projectRoot.appendingPathComponent("scripts/verify_proof_video.py").path
+        let pythonCandidates = [
+            projectRoot.appendingPathComponent("policy_studio/.venv/bin/python").path,
+            projectRoot.appendingPathComponent("local_d1/.venv/bin/python").path,
+            projectRoot.appendingPathComponent(".venv/bin/python").path,
+            "/opt/homebrew/bin/python3",
+            "/usr/bin/python3"
+        ]
+        guard let pythonPath = pythonCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+            return nil
+        }
+
+        let goalArg = missionGoal.isEmpty ? level.defaultGoalZh : missionGoal
+        let stdoutData: Data? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: pythonPath)
+                proc.currentDirectoryURL = projectRoot
+                proc.arguments = [
+                    scriptPath,
+                    videoURL.path,
+                    "--level", level.rawValue,
+                    "--goal", goalArg,
+                    "--criteria", level.visualPassCriteriaZh,
+                    "--endpoint", endpointBase
+                ]
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+
+                do {
+                    try proc.run()
+                } catch {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                let timeoutItem = DispatchWorkItem {
+                    if proc.isRunning {
+                        proc.terminate()
+                    }
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + timeoutSec,
+                    execute: timeoutItem
+                )
+
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                timeoutItem.cancel()
+
+                if proc.terminationStatus == 0, !data.isEmpty {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+
+        guard let stdoutData,
+              let rawText = String(data: stdoutData, encoding: .utf8) else {
+            return nil
+        }
+
+        var jsonObj: [String: Any]? = nil
+        if let parsed = try? JSONSerialization.jsonObject(with: stdoutData) as? [String: Any] {
+            jsonObj = parsed
+        } else {
+            // Fallback: scan from bottom for the JSON object line if stdout had stray logs
+            for line in rawText.split(whereSeparator: \.isNewline).reversed() {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+                   let lineData = trimmed.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                    jsonObj = parsed
+                    break
+                }
+            }
+        }
+        guard let json = jsonObj, json["passed"] != nil else { return nil }
+
+        let passed = (json["passed"] as? Bool) ?? false
+        let conf = (json["confidence"] as? Double) ?? 0.5
+        let obs = (json["observed_end_state"] as? String) ?? ""
+        let reason = (json["reason_zh"] as? String) ?? (passed ? "三方視覺審核通過" : "三方視覺審核駁回")
+        let rawAnnotated = (json["annotated_image_filename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let annotated = (rawAnnotated?.isEmpty == false) ? rawAnnotated : nil
+        let yolo = stringifySummary(json["yolo_summary"])
+        let flow = stringifySummary(json["flow_summary"])
+        let vlm = stringifySummary(json["vlm_summary"])
+
+        return VisualJudgeVerdict(
+            passed: passed,
+            confidence: conf,
+            observedEndState: obs,
+            reasonZh: reason,
+            annotatedEvidenceFilename: annotated,
+            yoloSummary: yolo,
+            flowSummary: flow,
+            vlmSummary: vlm
+        )
+    }
+
     public static func verify(
         videoURL: URL,
         level: CurriculumLevel,
         missionGoal: String,
         endpointBase: String = "http://127.0.0.1:8787"
     ) async -> VisualJudgeVerdict? {
+        if let threeWay = await runThreeWayVerifierScript(
+            videoURL: videoURL,
+            level: level,
+            missionGoal: missionGoal,
+            endpointBase: endpointBase,
+            timeoutSec: 35.0
+        ) {
+            return threeWay
+        }
+
         guard let jpeg = makeContactSheetJPEG(videoURL: videoURL) else { return nil }
         guard let url = URL(string: "\(endpointBase)/v1/verify_proof") else { return nil }
         var req = URLRequest(url: url)
@@ -645,7 +893,13 @@ public enum ProofVideoVisualVerifier {
                     let conf = (json["confidence"] as? Double) ?? 0.5
                     let obs = (json["observed_end_state"] as? String) ?? ""
                     let reason = (json["reason_zh"] as? String) ?? (passed ? "視覺審核通過" : "視覺審核駁回")
-                    return VisualJudgeVerdict(passed: passed, confidence: conf, observedEndState: obs, reasonZh: reason)
+                    return VisualJudgeVerdict(
+                        passed: passed,
+                        confidence: conf,
+                        observedEndState: obs,
+                        reasonZh: reason,
+                        vlmSummary: reason
+                    )
                 }
                 if http.statusCode == 503 || http.statusCode >= 500 {
                     continue
@@ -727,5 +981,406 @@ public enum FailureBundleGenerator {
         } catch {
             return nil
         }
+    }
+}
+
+/// 13 independent per-model & per-decision-node runtime toggles for surgical isolation debugging.
+public struct ModuleToggleConfig: Codable, Equatable, Sendable {
+    // Perception (4)
+    public var enableYOLO: Bool
+    public var enableDepthAnything: Bool
+    public var enableOCRHudCV: Bool
+    public var enableAcousticClassifier: Bool
+
+    // Brain models (4)
+    public var enableSwiftS0: Bool
+    public var enableLocalS1Jev: Bool
+    public var enableLocalS2VLM: Bool
+    public var enableCloudS3Auditor: Bool
+
+    // Decision gates (5)
+    public var enableP1QTE: Bool
+    public var enableWatchdogUnstuck: Bool
+    public var enableVehicleSafetyGate: Bool
+    public var enableMenuCutsceneGate: Bool
+    public var enableAutoBoardVehicle: Bool
+
+    // Permanent Decision-Tree UI & Per-FSM Branch Toggles (7 — pruned dynamically from Jev choices!)
+    public var enableDecisionTreeUI: Bool
+    public var enableFSMOnFoot: Bool
+    public var enableFSMDriving: Bool
+    public var enableFSMInteractQTE: Bool
+    public var enableFSMMenuCutscene: Bool
+    public var enableFSMCombat: Bool
+    public var enableFSMWantedEvasion: Bool
+
+    public init(
+        enableYOLO: Bool = true,
+        enableDepthAnything: Bool = true,
+        enableOCRHudCV: Bool = true,
+        enableAcousticClassifier: Bool = true,
+        enableSwiftS0: Bool = true,
+        enableLocalS1Jev: Bool = true,
+        enableLocalS2VLM: Bool = true,
+        enableCloudS3Auditor: Bool = true,
+        enableP1QTE: Bool = true,
+        enableWatchdogUnstuck: Bool = true,
+        enableVehicleSafetyGate: Bool = true,
+        enableMenuCutsceneGate: Bool = true,
+        enableAutoBoardVehicle: Bool = true,
+        enableDecisionTreeUI: Bool = true,
+        enableFSMOnFoot: Bool = true,
+        enableFSMDriving: Bool = true,
+        enableFSMInteractQTE: Bool = true,
+        enableFSMMenuCutscene: Bool = true,
+        enableFSMCombat: Bool = false,
+        enableFSMWantedEvasion: Bool = true
+    ) {
+        self.enableYOLO = enableYOLO
+        self.enableDepthAnything = enableDepthAnything
+        self.enableOCRHudCV = enableOCRHudCV
+        self.enableAcousticClassifier = enableAcousticClassifier
+        self.enableSwiftS0 = enableSwiftS0
+        self.enableLocalS1Jev = enableLocalS1Jev
+        self.enableLocalS2VLM = enableLocalS2VLM
+        self.enableCloudS3Auditor = enableCloudS3Auditor
+        self.enableP1QTE = enableP1QTE
+        self.enableWatchdogUnstuck = enableWatchdogUnstuck
+        self.enableVehicleSafetyGate = enableVehicleSafetyGate
+        self.enableMenuCutsceneGate = enableMenuCutsceneGate
+        self.enableAutoBoardVehicle = enableAutoBoardVehicle
+        self.enableDecisionTreeUI = enableDecisionTreeUI
+        self.enableFSMOnFoot = enableFSMOnFoot
+        self.enableFSMDriving = enableFSMDriving
+        self.enableFSMInteractQTE = enableFSMInteractQTE
+        self.enableFSMMenuCutscene = enableFSMMenuCutscene
+        self.enableFSMCombat = enableFSMCombat
+        self.enableFSMWantedEvasion = enableFSMWantedEvasion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enableYOLO = (try? c.decodeIfPresent(Bool.self, forKey: .enableYOLO)) ?? true
+        self.enableDepthAnything = (try? c.decodeIfPresent(Bool.self, forKey: .enableDepthAnything)) ?? true
+        self.enableOCRHudCV = (try? c.decodeIfPresent(Bool.self, forKey: .enableOCRHudCV)) ?? true
+        self.enableAcousticClassifier = (try? c.decodeIfPresent(Bool.self, forKey: .enableAcousticClassifier)) ?? true
+        self.enableSwiftS0 = (try? c.decodeIfPresent(Bool.self, forKey: .enableSwiftS0)) ?? true
+        self.enableLocalS1Jev = (try? c.decodeIfPresent(Bool.self, forKey: .enableLocalS1Jev)) ?? true
+        self.enableLocalS2VLM = (try? c.decodeIfPresent(Bool.self, forKey: .enableLocalS2VLM)) ?? true
+        self.enableCloudS3Auditor = (try? c.decodeIfPresent(Bool.self, forKey: .enableCloudS3Auditor)) ?? true
+        self.enableP1QTE = (try? c.decodeIfPresent(Bool.self, forKey: .enableP1QTE)) ?? true
+        self.enableWatchdogUnstuck = (try? c.decodeIfPresent(Bool.self, forKey: .enableWatchdogUnstuck)) ?? true
+        self.enableVehicleSafetyGate = (try? c.decodeIfPresent(Bool.self, forKey: .enableVehicleSafetyGate)) ?? true
+        self.enableMenuCutsceneGate = (try? c.decodeIfPresent(Bool.self, forKey: .enableMenuCutsceneGate)) ?? true
+        self.enableAutoBoardVehicle = (try? c.decodeIfPresent(Bool.self, forKey: .enableAutoBoardVehicle)) ?? true
+        self.enableDecisionTreeUI = (try? c.decodeIfPresent(Bool.self, forKey: .enableDecisionTreeUI)) ?? true
+        self.enableFSMOnFoot = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMOnFoot)) ?? true
+        self.enableFSMDriving = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMDriving)) ?? true
+        self.enableFSMInteractQTE = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMInteractQTE)) ?? true
+        self.enableFSMMenuCutscene = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMMenuCutscene)) ?? true
+        self.enableFSMCombat = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMCombat)) ?? false
+        self.enableFSMWantedEvasion = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMWantedEvasion)) ?? true
+    }
+
+    public func isFSMEnabled(_ fsm: String) -> Bool {
+        switch fsm {
+        case "on_foot", "on_foot_cv", "local_general_cv", "gta6_on_foot": return enableFSMOnFoot
+        case "driving", "fast_driving_cv", "gta6_driving": return enableFSMDriving
+        case "interact_qte", "reflex_interrupt", "qte_reflex", "gta6_qte_lockpick": return enableFSMInteractQTE && enableP1QTE
+        case "menu_cutscene", "menu_ocr", "cutscene_dialogue", "gta6_map_menu", "ps5_home_menu": return enableFSMMenuCutscene && enableMenuCutsceneGate
+        case "combat", "combat_action", "gta6_combat": return enableFSMCombat
+        case "wanted_evasion", "fleeing_pursuit": return enableFSMWantedEvasion
+        default: return false
+        }
+    }
+
+    public var enabledFSMNames: [String] {
+        var list: [String] = []
+        if enableFSMOnFoot { list.append("on_foot") }
+        if enableFSMDriving { list.append("driving") }
+        if enableFSMInteractQTE && enableP1QTE { list.append("interact_qte") }
+        if enableFSMMenuCutscene && enableMenuCutsceneGate { list.append("menu_cutscene") }
+        if enableFSMCombat { list.append("combat") }
+        if enableFSMWantedEvasion { list.append("wanted_evasion") }
+        return list.isEmpty ? ["on_foot"] : list
+    }
+
+    public func toDictionary() -> [String: Bool] {
+        [
+            "enableYOLO": enableYOLO,
+            "enableDepthAnything": enableDepthAnything,
+            "enableOCRHudCV": enableOCRHudCV,
+            "enableAcousticClassifier": enableAcousticClassifier,
+            "enableSwiftS0": enableSwiftS0,
+            "enableLocalS1Jev": enableLocalS1Jev,
+            "enableLocalS2VLM": enableLocalS2VLM,
+            "enableCloudS3Auditor": enableCloudS3Auditor,
+            "enableP1QTE": enableP1QTE,
+            "enableWatchdogUnstuck": enableWatchdogUnstuck,
+            "enableVehicleSafetyGate": enableVehicleSafetyGate,
+            "enableMenuCutsceneGate": enableMenuCutsceneGate,
+            "enableAutoBoardVehicle": enableAutoBoardVehicle,
+            "enableDecisionTreeUI": enableDecisionTreeUI,
+            "enableFSMOnFoot": enableFSMOnFoot,
+            "enableFSMDriving": enableFSMDriving,
+            "enableFSMInteractQTE": enableFSMInteractQTE,
+            "enableFSMMenuCutscene": enableFSMMenuCutscene,
+            "enableFSMCombat": enableFSMCombat,
+            "enableFSMWantedEvasion": enableFSMWantedEvasion
+        ]
+    }
+
+    public mutating func apply(_ patch: [String: Bool]) {
+        if let v = patch["enableYOLO"] { enableYOLO = v }
+        if let v = patch["enableDepthAnything"] { enableDepthAnything = v }
+        if let v = patch["enableOCRHudCV"] { enableOCRHudCV = v }
+        if let v = patch["enableAcousticClassifier"] { enableAcousticClassifier = v }
+        if let v = patch["enableSwiftS0"] { enableSwiftS0 = v }
+        if let v = patch["enableLocalS1Jev"] { enableLocalS1Jev = v }
+        if let v = patch["enableLocalS2VLM"] { enableLocalS2VLM = v }
+        if let v = patch["enableCloudS3Auditor"] { enableCloudS3Auditor = v }
+        if let v = patch["enableP1QTE"] { enableP1QTE = v }
+        if let v = patch["enableWatchdogUnstuck"] { enableWatchdogUnstuck = v }
+        if let v = patch["enableVehicleSafetyGate"] { enableVehicleSafetyGate = v }
+        if let v = patch["enableMenuCutsceneGate"] { enableMenuCutsceneGate = v }
+        if let v = patch["enableAutoBoardVehicle"] { enableAutoBoardVehicle = v }
+        if let v = patch["enableDecisionTreeUI"] { enableDecisionTreeUI = v }
+        if let v = patch["enableFSMOnFoot"] { enableFSMOnFoot = v }
+        if let v = patch["enableFSMDriving"] { enableFSMDriving = v }
+        if let v = patch["enableFSMInteractQTE"] { enableFSMInteractQTE = v }
+        if let v = patch["enableFSMMenuCutscene"] { enableFSMMenuCutscene = v }
+        if let v = patch["enableFSMCombat"] { enableFSMCombat = v }
+        if let v = patch["enableFSMWantedEvasion"] { enableFSMWantedEvasion = v }
+    }
+
+    public static func preset(_ name: String) -> ModuleToggleConfig {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "pure_driving":
+            return ModuleToggleConfig(
+                enableYOLO: true,
+                enableDepthAnything: true,
+                enableOCRHudCV: true,
+                enableAcousticClassifier: false,
+                enableSwiftS0: true,
+                enableLocalS1Jev: false,
+                enableLocalS2VLM: false,
+                enableCloudS3Auditor: false,
+                enableP1QTE: true,
+                enableWatchdogUnstuck: true,
+                enableVehicleSafetyGate: true,
+                enableMenuCutsceneGate: false,
+                enableAutoBoardVehicle: false
+            )
+        case "pure_on_foot":
+            return ModuleToggleConfig(
+                enableYOLO: true,
+                enableDepthAnything: true,
+                enableOCRHudCV: true,
+                enableAcousticClassifier: false,
+                enableSwiftS0: true,
+                enableLocalS1Jev: false,
+                enableLocalS2VLM: false,
+                enableCloudS3Auditor: false,
+                enableP1QTE: false,
+                enableWatchdogUnstuck: true,
+                enableVehicleSafetyGate: true,
+                enableMenuCutsceneGate: false,
+                enableAutoBoardVehicle: false
+            )
+        case "pure_vlm":
+            return ModuleToggleConfig(
+                enableYOLO: false,
+                enableDepthAnything: false,
+                enableOCRHudCV: false,
+                enableAcousticClassifier: false,
+                enableSwiftS0: false,
+                enableLocalS1Jev: false,
+                enableLocalS2VLM: true,
+                enableCloudS3Auditor: false,
+                enableP1QTE: false,
+                enableWatchdogUnstuck: false,
+                enableVehicleSafetyGate: true,
+                enableMenuCutsceneGate: false,
+                enableAutoBoardVehicle: false,
+                enableDecisionTreeUI: true,
+                enableFSMOnFoot: true,
+                enableFSMDriving: false,
+                enableFSMInteractQTE: false,
+                enableFSMMenuCutscene: false,
+                enableFSMCombat: false,
+                enableFSMWantedEvasion: false
+            )
+        case "core_4fsm":
+            return ModuleToggleConfig(
+                enableYOLO: true,
+                enableDepthAnything: true,
+                enableOCRHudCV: true,
+                enableAcousticClassifier: true,
+                enableSwiftS0: true,
+                enableLocalS1Jev: true,
+                enableLocalS2VLM: true,
+                enableCloudS3Auditor: false,
+                enableP1QTE: true,
+                enableWatchdogUnstuck: true,
+                enableVehicleSafetyGate: true,
+                enableMenuCutsceneGate: true,
+                enableAutoBoardVehicle: true,
+                enableDecisionTreeUI: true,
+                enableFSMOnFoot: true,
+                enableFSMDriving: true,
+                enableFSMInteractQTE: true,
+                enableFSMMenuCutscene: true,
+                enableFSMCombat: false,
+                enableFSMWantedEvasion: true
+            )
+        case "pure_cloud":
+            return ModuleToggleConfig(
+                enableYOLO: true,
+                enableDepthAnything: true,
+                enableOCRHudCV: true,
+                enableAcousticClassifier: true,
+                enableSwiftS0: false,
+                enableLocalS1Jev: false,
+                enableLocalS2VLM: false,
+                enableCloudS3Auditor: true,
+                enableP1QTE: true,
+                enableWatchdogUnstuck: true,
+                enableVehicleSafetyGate: true,
+                enableMenuCutsceneGate: true,
+                enableAutoBoardVehicle: false
+            )
+        default: // "all_on"
+            return ModuleToggleConfig(
+                enableFSMCombat: true,
+                enableFSMWantedEvasion: true
+            )
+        }
+    }
+}
+
+public enum ModuleToggleStore {
+    public static func fileURL(projectDir: String) -> URL {
+        URL(fileURLWithPath: projectDir)
+            .appendingPathComponent("logs", isDirectory: true)
+            .appendingPathComponent("module_toggles.json")
+    }
+
+    public static func load(projectDir: String) -> ModuleToggleConfig {
+        let url = fileURL(projectDir: projectDir)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(ModuleToggleConfig.self, from: data) {
+            return decoded
+        }
+        return ModuleToggleConfig()
+    }
+
+    public static func save(_ config: ModuleToggleConfig, projectDir: String) {
+        let url = fileURL(projectDir: projectDir)
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(config) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+/// Structured 2–3Hz action chunk emitted by Cloud Flash (Pure Cloud Decision Tree Tier 2)
+/// and consumed by the Local 60Hz Arbiter (Tier 4) with EMA smoothing and >1.2s stale fallback.
+public struct CloudActionChunk: Codable, Equatable, Sendable {
+    public var sceneState: String
+    public var promptHint: String
+    public var skill: String
+    public var steer: Double
+    public var throttle: Double
+    public var brake: Double
+    public var holdButton: String
+    public var durationMs: Int
+    public var reasonZh: String
+    public var receivedAtEpochSec: Double
+    /// Direct DualSense output fields generated by Cloud Flash / Gemini Decision 2.
+    public var buttons: [String]
+    public var leftX: Double
+    public var leftY: Double
+    public var rightX: Double
+    public var rightY: Double
+    public var source: String
+
+    public init(
+        sceneState: String = "unknown",
+        promptHint: String = "none",
+        skill: String = "stop",
+        steer: Double = 0.0,
+        throttle: Double = 0.0,
+        brake: Double = 0.0,
+        holdButton: String = "none",
+        durationMs: Int = 500,
+        reasonZh: String = "",
+        receivedAtEpochSec: Double = Date().timeIntervalSince1970,
+        buttons: [String] = [],
+        leftX: Double = 0.0,
+        leftY: Double = 0.0,
+        rightX: Double = 0.0,
+        rightY: Double = 0.0,
+        source: String = "flash"
+    ) {
+        self.sceneState = sceneState
+        self.promptHint = promptHint
+        self.skill = skill
+        self.steer = steer
+        self.throttle = throttle
+        self.brake = brake
+        self.holdButton = holdButton
+        self.durationMs = durationMs
+        self.reasonZh = reasonZh
+        self.receivedAtEpochSec = receivedAtEpochSec
+        self.buttons = buttons
+        self.leftX = leftX
+        self.leftY = leftY
+        self.rightX = rightX
+        self.rightY = rightY
+        self.source = source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sceneState = try c.decodeIfPresent(String.self, forKey: .sceneState) ?? "unknown"
+        promptHint = try c.decodeIfPresent(String.self, forKey: .promptHint) ?? "none"
+        skill = try c.decodeIfPresent(String.self, forKey: .skill) ?? "stop"
+        steer = try c.decodeIfPresent(Double.self, forKey: .steer) ?? 0.0
+        throttle = try c.decodeIfPresent(Double.self, forKey: .throttle) ?? 0.0
+        brake = try c.decodeIfPresent(Double.self, forKey: .brake) ?? 0.0
+        holdButton = try c.decodeIfPresent(String.self, forKey: .holdButton) ?? "none"
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 500
+        reasonZh = try c.decodeIfPresent(String.self, forKey: .reasonZh) ?? ""
+        receivedAtEpochSec = try c.decodeIfPresent(Double.self, forKey: .receivedAtEpochSec) ?? Date().timeIntervalSince1970
+        buttons = try c.decodeIfPresent([String].self, forKey: .buttons) ?? []
+        leftX = try c.decodeIfPresent(Double.self, forKey: .leftX) ?? 0.0
+        leftY = try c.decodeIfPresent(Double.self, forKey: .leftY) ?? 0.0
+        rightX = try c.decodeIfPresent(Double.self, forKey: .rightX) ?? 0.0
+        rightY = try c.decodeIfPresent(Double.self, forKey: .rightY) ?? 0.0
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "flash"
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "sceneState": sceneState,
+            "promptHint": promptHint,
+            "skill": skill,
+            "steer": steer,
+            "throttle": throttle,
+            "brake": brake,
+            "holdButton": holdButton,
+            "durationMs": durationMs,
+            "reasonZh": reasonZh,
+            "receivedAtEpochSec": receivedAtEpochSec,
+            "buttons": buttons,
+            "leftX": leftX,
+            "leftY": leftY,
+            "rightX": rightX,
+            "rightY": rightY,
+            "source": source
+        ]
     }
 }

@@ -451,7 +451,7 @@ public enum WebDashboardHTML {
       </div>
 
       <select id="modelSelect" title="決策引擎模式">
-        <option value="gemini-decision-1">gemini-decision-1（Jev 極速 • 0 Out Tok）</option>
+        <option value="gemini-decision-2">gemini-decision-2（Jev 極速 • 0 Out Tok）</option>
         <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（深度推理）</option>
       </select>
 

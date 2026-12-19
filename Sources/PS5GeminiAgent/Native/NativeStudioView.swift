@@ -104,15 +104,22 @@ public final class NativeStudioWindowController {
 /// Zero-copy GPU-backed AVSampleBufferDisplayLayer NSView for 60 FPS low-latency PS5 video.
 private struct HardwareVideoLayerView: NSViewRepresentable {
     let decoder: H264HardwareDecoder
+    var isActive: Bool = true
 
     func makeNSView(context: Context) -> VideoContainerNSView {
         let view = VideoContainerNSView()
-        decoder.attachDisplayLayer(view.displayLayer)
+        if isActive {
+            decoder.attachDisplayLayer(view.displayLayer)
+        }
         return view
     }
 
     func updateNSView(_ nsView: VideoContainerNSView, context: Context) {
-        decoder.attachDisplayLayer(nsView.displayLayer)
+        if isActive {
+            decoder.attachDisplayLayer(nsView.displayLayer)
+        } else {
+            decoder.detachDisplayLayer(nsView.displayLayer)
+        }
     }
 
     static func dismantleNSView(_ nsView: VideoContainerNSView, coordinator: ()) {
@@ -149,12 +156,15 @@ private final class VideoContainerNSView: NSView {
 public struct NativeStudioView: View {
     @ObservedObject var model: NativePS5StudioModel
     @State private var isSidebarVisible: Bool = true
-    @State private var isActionsExpanded: Bool = true
+    @State private var isActionsExpanded: Bool = false
     @State private var isEngineSectionExpanded: Bool = false
+    @State private var isResourceChartExpanded: Bool = true
     @State private var isGoalEditorExpanded: Bool = false
     @State private var studioMode: Int = 0 // 0 = 實戰 & Debug (合一), 1 = 訓練錄影 (純淨畫面), 2 = AI調適
     @State private var showLocalModelPanel: Bool = false
     @State private var showStartupModelSheet: Bool = false
+    @State private var showEngineMonitorSheet: Bool = false
+    @State private var showMissionGoalsSheet: Bool = false
     @State private var didCheckStartupModels: Bool = false
     @State private var showDrivingLaneHUD: Bool = true
 
@@ -166,34 +176,32 @@ public struct NativeStudioView: View {
         let isPureTraining = (studioMode == 1)
         VStack(spacing: 0) {
             topBar
-            if !isPureTraining {
-                Divider().background(Color.white.opacity(0.10))
-                missionGoalBanner
-            }
-            Divider().background(Color.white.opacity(0.12))
+            Divider().background(Color.white.opacity(0.10))
 
             HStack(spacing: 0) {
-                ZStack {
-                    // Keep HardwareVideoLayerView (AVSampleBufferDisplayLayer) mounted permanently
-                    // so switching between Live/Debug, Pure Training, and AI Tuning is instant with ZERO black screen!
-                    leftStage
-                        .opacity(isPureTraining ? 1 : 0)
-                        .allowsHitTesting(isPureTraining)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 0)
-                                .stroke(model.isRecordingEpisode ? Color.red : Color.clear,
-                                        lineWidth: model.isRecordingEpisode ? 3 : 0)
-                                .allowsHitTesting(false)
-                        )
+                VStack(spacing: 0) {
+                    ZStack {
+                        // Keep HardwareVideoLayerView (AVSampleBufferDisplayLayer) mounted permanently
+                        // so switching between Live/Debug, Pure Training, and AI Tuning is instant with ZERO black screen!
+                        leftStage
+                            .opacity(isPureTraining ? 1 : 0)
+                            .allowsHitTesting(isPureTraining)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 0)
+                                    .stroke(model.isRecordingEpisode ? Color.red : Color.clear,
+                                            lineWidth: model.isRecordingEpisode ? 3 : 0)
+                                    .allowsHitTesting(false)
+                            )
 
-                    if studioMode == 0 {
-                        JevDebugInspectorSheet(
-                            model: model,
-                            onExport: { _ = model.exportJevDebugToTmp() },
-                            onClose: { studioMode = 1 }
-                        )
-                    } else if studioMode == 2 {
-                        AITuningDashboardView(model: model)
+                        if studioMode == 0 {
+                            JevDebugInspectorSheet(
+                                model: model,
+                                onExport: { _ = model.exportJevDebugToTmp() },
+                                onClose: { studioMode = 1 }
+                            )
+                        } else if studioMode == 2 {
+                            AITuningDashboardView(model: model)
+                        }
                     }
                 }
                 if isPureTraining {
@@ -207,11 +215,6 @@ public struct NativeStudioView: View {
                         .frame(width: 370)
                         .transition(.move(edge: .trailing))
                 }
-            }
-
-            if !isPureTraining {
-                Divider().background(Color.white.opacity(0.12))
-                localSystem2Footer
             }
         }
         .background(Color(red: 0.043, green: 0.059, blue: 0.090))
@@ -233,6 +236,12 @@ public struct NativeStudioView: View {
         }
         .sheet(isPresented: $showStartupModelSheet) {
             LocalModelSetupSheet(model: model, onDismiss: { showStartupModelSheet = false })
+        }
+        .sheet(isPresented: $showEngineMonitorSheet) {
+            engineMonitorSheetView
+        }
+        .sheet(isPresented: $showMissionGoalsSheet) {
+            missionGoalsSheetView
         }
     }
 
@@ -329,143 +338,174 @@ public struct NativeStudioView: View {
                 .foregroundColor(.gray)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
         .background(Color(red: 0.055, green: 0.070, blue: 0.115))
         .clipped()
     }
 
     private var topBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
+        HStack(spacing: 10) {
+            // Status light: Amber/Orange = AI playing, Green = PS5 connected idle, Gray = disconnected
+            HStack(spacing: 7) {
                 Circle()
-                    .fill(model.isAIRunning ? Color.red : (model.isConnected ? Color.green : Color.orange))
+                    .fill(model.isAIRunning ? Color.orange : (model.isConnected ? Color.green : Color.gray.opacity(0.55)))
                     .frame(width: 9, height: 9)
+                    .shadow(color: model.isAIRunning ? Color.orange.opacity(0.75) : .clear, radius: 4)
                 Text("PS5 AI STUDIO")
-                    .font(.system(size: 13, weight: .bold))
-            }
-
-            if !model.lanWebURL.isEmpty {
-                Button(action: {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(model.lanWebURL, forType: .string)
-                    model.statusMessage = "已複製區網網址：\(model.lanWebURL)"
-                }) {
-                    Text("🌐 \(model.lanWebURL.replacingOccurrences(of: "http://", with: ""))")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.cyan)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.cyan.opacity(0.14))
-                        .cornerRadius(6)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+                if model.isConnected {
+                    Text("\(model.streamFPS) / \(model.renderFPS) FPS")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(model.renderFPS >= 50 ? .mint : (model.renderFPS >= 25 ? .yellow : .orange))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(5)
+                        .frame(width: 90)
+                        .help("串流收包 FPS / 畫面實際渲染 FPS")
                 }
-                .buttonStyle(.plain)
-                .help("點擊複製區網網頁遙控網址（同 Wi-Fi 手機/電腦皆可開啟）")
             }
-
-            TextField("PS5 IP", text: $model.hostIP)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 112)
-                .disabled(model.isConnected)
-
-            Button {
-                model.discoverPS5OnLAN(silent: false)
-            } label: {
-                Image(systemName: model.isScanningPS5 ? "antenna.radiowaves.left.and.right.circle.fill" : "antenna.radiowaves.left.and.right")
-                    .font(.system(size: 12))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(model.isConnected || model.isScanningPS5)
-            .help("自動掃描區網中的 PS5 IP")
-
-            Picker("解析度", selection: Binding(
-                get: { model.resolutionPreset },
-                set: { model.applyResolutionChange($0) }
-            )) {
-                Text("540p").tag(2)
-                Text("720p").tag(3)
-            }
-            .labelsHidden()
-            .frame(width: 66)
 
             if model.isConnected {
-                Button("中斷") { model.disconnect() }
+                Button("斷線") { model.disconnect() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             } else {
-                Button(model.isConnecting ? "喚醒連線中..." : "⚡ 連線 PS5") { model.connect(autoWake: true) }
-                    .disabled(model.isConnecting)
+                Button(model.isConnecting || model.isScanningPS5 ? "連線中..." : "連線 PS5") {
+                    model.discoverPS5OnLAN(silent: true)
+                    model.connect(autoWake: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .controlSize(.small)
+                .disabled(model.isConnecting)
             }
 
             Button {
                 model.toggleAudio()
             } label: {
-                Label(model.isAudioEnabled ? "聲音" : "靜音", systemImage: model.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                Image(systemName: model.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(model.isAudioEnabled ? "靜音遊戲音效" : "開啟遊戲音效")
+
+            if !model.lanWebURL.isEmpty {
+                Button {
+                    model.isWebServerLiveStreaming.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(model.isWebServerLiveStreaming ? Color.green : Color.gray.opacity(0.6))
+                            .frame(width: 6, height: 6)
+                        Text("網頁即時")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(model.isWebServerLiveStreaming ? "點擊暫停網頁即時串流與更新" : "點擊開啟網頁即時串流與更新")
+
+                Button {
+                    model.isWebServerLiveStreaming = true
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(model.lanWebURL, forType: .string)
+                    if let url = URL(string: model.lanWebURL) {
+                        NSWorkspace.shared.open(url)
+                    }
+                    model.statusMessage = "已開啟網頁即時串流並複製網址：\(model.lanWebURL)"
+                } label: {
+                    Image(systemName: "iphone.and.arrow.forward")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("開啟並複製手機／網頁遙控網址（\(model.lanWebURL)）")
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                showEngineMonitorSheet = true
+            } label: {
+                Text("⚙️ 引擎監控")
                     .font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.bordered)
-            .tint(model.isAudioEnabled ? .cyan : .gray)
+            .tint(.cyan)
             .controlSize(.small)
-            .help("開啟或靜音 PS5 遊戲音效（訓練錄製會同步收錄遊戲音軌）")
+            .help("開啟引擎設定、本地 VLM 模型、雲端糾錯頻率與迴圈監控")
 
-            Divider().frame(height: 18)
-
-            statPill("串流", "\(model.videoResolution) • \(model.streamFPS)fps", color: .cyan)
-            statPill("AI", String(format: "%.1f fps", model.aiActionFPS), color: model.aiActionFPS >= 15 ? .green : .yellow)
-            if model.swiftS0ExtractMicros > 0 {
-                statPill("Swift S0", String(format: "%.0fµs • %@", model.swiftS0ExtractMicros + model.swiftS0InferMicros, model.swiftS0Mode), color: .mint)
+            Button {
+                showMissionGoalsSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    if model.pendingProposal != nil {
+                        Circle().fill(Color.yellow).frame(width: 6, height: 6)
+                    }
+                    Text("🎯 任務目標")
+                        .font(.system(size: 11, weight: .semibold))
+                }
             }
-            if model.isWatchdogUnstuckActive {
-                statPill("WATCHDOG", "⚠️ 脫困中", color: .red)
-            }
+            .buttonStyle(.bordered)
+            .tint(.purple)
+            .controlSize(.small)
+            .help("編輯長期與短期目標（AI 僅會自動更新超短期意圖，絕不覆寫您的目標）")
 
-            Spacer(minLength: 6)
-
-            Toggle(isOn: $showDrivingLaneHUD) {
-                Text("🛣️ 車道HUD")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(showDrivingLaneHUD ? .cyan : .secondary)
+            Button {
+                showStartupModelSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Text("🎛️ 模型開關")
+                        .font(.system(size: 11, weight: .semibold))
+                }
             }
-            .toggleStyle(.checkbox)
-            .fixedSize()
-
-            Toggle(isOn: $model.isLiveControl) {
-                Text(model.isLiveControl ? "LIVE" : "DRY")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(model.isLiveControl ? .red : .orange)
-            }
-            .toggleStyle(.switch)
-            .fixedSize()
+            .buttonStyle(.bordered)
+            .tint(.mint)
+            .controlSize(.small)
+            .help("開啟全系統模型中心與 13 個模型／決策點獨立開關")
 
             if model.isAIRunning {
                 Button("■ 停止 AI") { model.stopAI() }
                     .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .tint(.orange)
+                    .controlSize(.small)
             } else {
-                Button(model.tuningState.isReadyForAI ? "▶ 開始 AI" : "⚠️ 填寫調適後啟動") {
+                Button(model.tuningState.isReadyForAI ? "▶ 開始 AI" : "填寫調適後啟動") {
                     model.startAI()
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(model.tuningState.isReadyForAI ? .blue : .orange)
+                .controlSize(.small)
             }
 
             Picker("", selection: $studioMode) {
-                Text("🔍 實戰 & Debug").tag(0)
-                Text("🎓 訓練錄影").tag(1)
-                Text("🧪 AI調適").tag(2)
+                Text("實戰 & Debug").tag(0)
+                Text("訓練錄影").tag(1)
+                Text("AI 調適").tag(2)
             }
             .pickerStyle(.segmented)
-            .frame(width: 280)
+            .frame(width: 260)
 
-            Button(isSidebarVisible ? "收折 ❯" : "❮ 展開") {
+            Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     isSidebarVisible.toggle()
                 }
+            } label: {
+                Image(systemName: isSidebarVisible ? "sidebar.right" : "sidebar.left")
+                    .font(.system(size: 12.5))
             }
-            .font(.system(size: 11.5, weight: .semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(isSidebarVisible ? "收折右側欄" : "展開右側欄")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
-        .background(Color(red: 0.071, green: 0.094, blue: 0.149))
+        .background(Color(red: 0.06, green: 0.08, blue: 0.125))
         .clipped()
     }
 
@@ -747,7 +787,7 @@ public struct NativeStudioView: View {
         let isPureTraining = (studioMode == 1)
         return VStack(spacing: 0) {
             ZStack {
-                HardwareVideoLayerView(decoder: model.decoder)
+                HardwareVideoLayerView(decoder: model.decoder, isActive: isPureTraining)
 
                 if !isPureTraining && showDrivingLaneHUD && model.isConnected {
                     DrivingHUDLaneOverlayView(model: model, alwaysShowInDebug: false)
@@ -777,7 +817,7 @@ public struct NativeStudioView: View {
                                 Circle()
                                     .fill(model.isConnected ? Color.green : Color.orange)
                                     .frame(width: 7, height: 7)
-                                Text("\(model.videoResolution) • \(model.streamFPS) FPS • \(model.currentSkill.name)")
+                                Text("\(model.videoResolution) • \(model.streamFPS)/\(model.renderFPS) FPS • \(model.currentSkill.name)")
                                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             }
                             .padding(.horizontal, 10)
@@ -871,8 +911,10 @@ public struct NativeStudioView: View {
                 .foregroundColor(.white.opacity(0.85))
                 .lineLimit(2)
             HStack(spacing: 6) {
-                Text(model.hudHealthPct >= 0 ? "❤️\(model.hudHealthPct)%" : "❤️--")
-                    .foregroundColor(model.hudHealthPct < 0 ? .secondary : (model.hudHealthPct < 40 ? .red : .green))
+                Text(model.hudHealthBars >= 0
+                     ? "❤️\(model.hudHealthBars)/\(model.hudHealthMaxBars)格(\(String(format: "%.1f", max(0, model.hudHealthBarsFloat))))\(model.hudHealthCritical ? "!" : "")"
+                     : "❤️滿(隱藏)")
+                    .foregroundColor(model.hudHealthBars < 0 ? .secondary : ((model.hudHealthCritical || model.hudHealthBars <= 1) ? .red : .green))
                 Text("⚡\(model.hudStaminaPct)%")
                     .foregroundColor(.cyan)
                 Text("⭐\(model.hudWantedStars)")
@@ -1467,376 +1509,32 @@ public struct NativeStudioView: View {
         )
     }
 
-    // MARK: - Right Sidebar: 4-Tier Goals + AI Proposal + Collapsible Actions
+    // MARK: - Right Sidebar: Zero-Jitter Fixed-Height Decision Node Inspector + Actions + Trace
 
     private var rightSidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1. HERO (Always Visible): Live DualSense Controller — immediately see every stick & button AI presses!
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(model.isAIRunning ? Color.green : Color.gray.opacity(0.6))
-                        .frame(width: 7, height: 7)
-                    Text("即時手把")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    if model.isQTEActive {
-                        Text("QTE \(model.activeQTEType)")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.red.opacity(0.85))
-                            .foregroundColor(.white)
-                            .cornerRadius(5)
-                    } else {
-                        Text(String(format: "R2 %d%%  L2 %d%%  •  %.0ffps",
-                                    Int(Double(model.lastAppliedR2) / 2.55),
-                                    Int(Double(model.lastAppliedL2) / 2.55),
-                                    model.aiActionFPS))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 30)
-
-                DualSenseControllerView(
-                    activeKeys: model.activeKeys,
-                    leftX: model.leftStickX,
-                    leftY: model.leftStickY,
-                    rightX: model.rightStickX,
-                    rightY: model.rightStickY,
-                    onPress: { key in model.pressManual(key) },
-                    onLeftStickDrag: { x, y, active in model.setManualLeftStick(x: x, y: y, active: active) },
-                    onRightStickDrag: { x, y, active in model.setManualRightStick(x: x, y: y, active: active) }
-                )
-                .scaleEffect(0.84)
-                .frame(maxWidth: .infinity, minHeight: 118, maxHeight: 118)
-                .clipped()
-            }
-            .padding(.bottom, 4)
-            .background(Color(red: 0.055, green: 0.072, blue: 0.112))
-
-            Divider().background(Color.white.opacity(0.08))
-
-            // 2. PROGRESSIVE DISCLOSURE: Engine, Models & Telemetry (collapsed by default -> clean 36pt summary row, tap to expand ALL controls!)
+            // 1. Compact Collapsible Immediate Actions Stream (fixed 30pt header; fixed 180pt drawer when expanded)
             Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isEngineSectionExpanded.toggle()
-                }
-            }) {
-                HStack(spacing: 8) {
-                    Image(systemName: isEngineSectionExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .frame(width: 12)
-                    Text("引擎與監控")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Text("\(model.enginePreset.shortTag) • \(model.localJevHealthStatus)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .background(Color.white.opacity(isEngineSectionExpanded ? 0.04 : 0.015))
-
-            if isEngineSectionExpanded {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            HStack(spacing: 5) {
-                                Text("CL")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(.secondary)
-                                Text(model.activeContextLibrary.displayNameZh)
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(.cyan)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.05))
-                            .cornerRadius(7)
-
-                            Picker("", selection: $model.paceSeconds) {
-                                Text("50 FPS").tag(0.02)
-                                Text("30 FPS").tag(0.033)
-                                Text("20 FPS").tag(0.05)
-                                Text("10 FPS").tag(0.10)
-                                Text("4 FPS").tag(0.25)
-                            }
-                            .labelsHidden()
-                            .frame(width: 78)
-                        }
-
-                        HStack(spacing: 6) {
-                            Picker("", selection: Binding(
-                                get: { model.enginePreset },
-                                set: { model.applyEnginePreset($0) }
-                            )) {
-                                ForEach(StudioEnginePreset.allCases) { preset in
-                                    Text(preset.displayNameZh).tag(preset)
-                                }
-                            }
-                            .labelsHidden()
-
-                            Toggle(isOn: $model.isMetaAgentEnabled) {
-                                Text("Meta")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(model.isMetaAgentEnabled ? .white : .secondary)
-                            }
-                            .toggleStyle(.checkbox)
-
-                            Picker("", selection: $model.metaAgentIntervalSeconds) {
-                                Text("1s").tag(1.0)
-                                Text("2s").tag(2.0)
-                                Text("5s").tag(5.0)
-                            }
-                            .labelsHidden()
-                            .frame(width: 52)
-                            .disabled(!model.isMetaAgentEnabled && !model.shouldRunLocalMetaVLM)
-                        }
-
-                        localVLMPickerSection
-                        autoWaypointHabitBar
-
-                        if model.enginePreset.allowsCloud {
-                            cloudRateLimitAndAuditBar
-                        }
-                        if model.model == "local-policy-studio-30hz" {
-                            policyStudioHotSwapBar
-                        }
-                        multiBranchRouterBar
-                        localModelManagerCard
-
-                        // Live 3-Loop Stacked Monitors
-                        VStack(spacing: 4) {
-                            loopBadge(
-                                icon: "⚡ 快迴圈",
-                                metric: String(format: "%.1f FPS • %dms", model.aiActionFPS, model.fastLoopLatencyMs),
-                                detail: model.fastLoopSummary,
-                                tint: .green
-                            )
-                            loopBadge(
-                                icon: "👁️ 慢迴圈",
-                                metric: model.slowLoopLatencyMs > 0 ? String(format: "%.1f FPS • %dms • %d題", model.slowLoopFPS, model.slowLoopLatencyMs, model.slowLoopQuestionCount) : "待命",
-                                detail: model.slowLoopSummary,
-                                tint: .cyan
-                            )
-                            metaLoopBadgeView
-                        }
-
-                        HStack(spacing: 6) {
-                            if model.lastANE.depthAvailable {
-                                statPill("3D", String(format: "L%d/C%d/R%d", Int(model.lastANE.depthLeftOpen * 100), Int(model.lastANE.depthCenterOpen * 100), Int(model.lastANE.depthRightOpen * 100)), color: model.lastANE.frontCollisionRisk ? .red : .mint)
-                            }
-                            statPill("變化", String(format: "%.1f%%", model.currentPixelDiff * 100), color: model.stuckLowDiffSeconds >= 0.8 ? .orange : .green)
-                            statPill("費用", String(format: "$%.5f", model.stats.estimatedCostUSD), color: .green)
-                            Spacer()
-                            Button("歸零") { model.resetStats() }
-                                .font(.system(size: 10.5))
-                        }
-                    }
-                    .padding(10)
-                }
-                .frame(maxHeight: 280)
-                .background(Color(red: 0.05, green: 0.068, blue: 0.105))
-            }
-
-            Divider().background(Color.white.opacity(0.08))
-
-            // 3. PROGRESSIVE DISCLOSURE: Goal Editor (collapsed by default since Top Goal Banner already shows active goal!)
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isGoalEditorExpanded.toggle()
-                }
-            }) {
-                HStack(spacing: 8) {
-                    Image(systemName: isGoalEditorExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .frame(width: 12)
-                    Text("目標與指令")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Text(model.microGoal)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.cyan.opacity(0.9))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .background(Color.white.opacity(isGoalEditorExpanded ? 0.04 : 0.015))
-
-            if isGoalEditorExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("編輯長期／短期目標")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        Button(model.isRequestingAdvice ? "思考中..." : "立即思考") {
-                            model.requestAIAdvice()
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .disabled(model.isRequestingAdvice || !model.isConnected)
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("長期目標")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.secondary)
-                        TextField("輸入長期目標...", text: $model.longTermGoal)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11.5))
-                            .onChange(of: model.longTermGoal) { _, _ in
-                                model.notifyGoalEdited()
-                            }
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("短期目標")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.secondary)
-                        TextField("輸入短期目標...", text: $model.shortTermGoal)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11.5))
-                            .onChange(of: model.shortTermGoal) { _, _ in
-                                model.notifyGoalEdited()
-                            }
-                    }
-
-                    if !model.microThought.isEmpty {
-                        Text(model.microThought)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .lineLimit(3)
-                            .padding(7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.04))
-                            .cornerRadius(7)
-                    }
-                }
-                .padding(11)
-                .background(Color(red: 0.055, green: 0.074, blue: 0.118))
-            }
-
-            Divider().background(Color.white.opacity(0.08))
-
-            // 4. Human-in-the-Loop AI Proposal Card (only when pending)
-            if let proposal = model.pendingProposal {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("💡 AI 目標變更提案（待您核准）")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundColor(.yellow)
-                        Spacer()
-                        Text(proposal.timestamp)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-                    Text("觀察：\(proposal.observation)")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                    if let shortProp = proposal.proposedShortTermGoal {
-                        Text("建議短期目標 → \(shortProp)")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.green)
-                    }
-                    if let longProp = proposal.proposedLongTermGoal {
-                        Text("建議長期目標 → \(longProp)")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.cyan)
-                    }
-
-                    HStack(spacing: 8) {
-                        Button("✓ 核准套用") {
-                            model.approveProposal()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .font(.system(size: 11.5, weight: .bold))
-
-                        Button("✕ 維持我的規劃") {
-                            model.dismissProposal()
-                        }
-                        .font(.system(size: 11.5))
-                    }
-                }
-                .padding(10)
-                .background(Color.yellow.opacity(0.11))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.yellow.opacity(0.45)))
-                .cornerRadius(8)
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-            }
-
-            if let err = model.errorMessage {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("⚠️ 錯誤訊息")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.red)
-                        Spacer()
-                        Button("📋 複製錯誤") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(err, forType: .string)
-                        }
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .buttonStyle(.bordered)
-                    }
-                    ScrollView(.vertical, showsIndicators: true) {
-                        Text(err)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.78))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 36)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, minHeight: 72, maxHeight: 72, alignment: .leading)
-                .background(Color.red.opacity(0.18))
-                .cornerRadius(8)
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-            }
-
-            // 5. Collapsible Immediate Actions Stream (clean 36pt disclosure header)
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(.easeInOut(duration: 0.14)) {
                     isActionsExpanded.toggle()
                 }
             }) {
                 HStack(spacing: 8) {
                     Image(systemName: isActionsExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(.secondary)
                         .frame(width: 12)
                     Text("即時動作流")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(.white)
                     Spacer()
                     Text("\(model.stats.requests) 步")
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundColor(.secondary)
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 36)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1844,81 +1542,367 @@ public struct NativeStudioView: View {
 
             if isActionsExpanded {
                 ScrollView {
-                    LazyVStack(spacing: 7) {
+                    LazyVStack(spacing: 6) {
                         if model.decisions.isEmpty {
-                            Text("點擊上方「▶ 開始 AI 玩遊戲」，AI 會依「長期 > 短期 > 超短期 > 動作」自動遊玩。")
-                                .font(.system(size: 12))
+                            Text("點擊上方「▶ 開始 AI」，AI 會依目標自動遊玩並記錄動作。")
+                                .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                                 .multilineTextAlignment(.center)
-                                .padding(.top, 20)
+                                .padding(.top, 16)
                                 .padding(.horizontal, 10)
                         } else {
                             ForEach(model.decisions, id: \.step) { ev in
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     HStack {
                                         Text("#\(ev.step) • \(ev.timestamp)")
-                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .font(.system(size: 10, design: .monospaced))
                                             .foregroundColor(.secondary)
                                         Text(ev.isLive ? "LIVE" : "DRY")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .padding(.horizontal, 5)
+                                            .font(.system(size: 9, weight: .bold))
+                                            .padding(.horizontal, 4)
                                             .padding(.vertical, 1)
                                             .background(ev.isLive ? Color.red.opacity(0.25) : Color.orange.opacity(0.25))
                                             .foregroundColor(ev.isLive ? .red : .orange)
                                             .cornerRadius(99)
                                         Spacer()
-                                        Text("\(ev.totalTokens) tok • \(ev.latencyMs)ms")
-                                            .font(.system(size: 10, design: .monospaced))
+                                        Text("\(ev.latencyMs)ms")
+                                            .font(.system(size: 9.5, design: .monospaced))
                                             .foregroundColor(.secondary)
                                     }
-
-                                    HStack(spacing: 5) {
+                                    HStack(spacing: 4) {
                                         if ev.keys.isEmpty {
                                             Text("wait")
-                                                .font(.system(size: 11, weight: .bold))
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
+                                                .font(.system(size: 10, weight: .bold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
                                                 .background(Color.gray.opacity(0.25))
                                                 .cornerRadius(99)
                                         } else {
                                             ForEach(ev.keys, id: \.self) { k in
                                                 Text(k)
-                                                    .font(.system(size: 11, weight: .bold))
-                                                    .padding(.horizontal, 7)
-                                                    .padding(.vertical, 2)
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
                                                     .background(Color.blue.opacity(0.28))
                                                     .foregroundColor(.cyan)
                                                     .cornerRadius(99)
                                             }
                                         }
                                         Text(String(format: "%.2fs", ev.duration))
-                                            .font(.system(size: 10.5))
+                                            .font(.system(size: 10))
                                             .foregroundColor(.secondary)
                                         Spacer()
-                                        Text(String(format: "+$%.6f", ev.stepCostUSD))
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundColor(.green)
                                     }
-
                                     Text(ev.observation)
-                                        .font(.system(size: 11.5))
+                                        .font(.system(size: 10.5))
                                         .foregroundColor(.primary)
+                                        .lineLimit(2)
                                 }
-                                .padding(9)
+                                .padding(7)
                                 .background(Color.white.opacity(0.05))
-                                .cornerRadius(8)
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.07)))
+                                .cornerRadius(7)
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
                 }
-            } else {
-                Spacer()
+                .frame(height: 180)
+                .background(Color.black.opacity(0.18))
             }
+
+            if let err = model.errorMessage {
+                Divider().background(Color.red.opacity(0.35))
+                HStack(spacing: 6) {
+                    Text("⚠️ \(err)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.78))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 2)
+                    Button("複製") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(err, forType: .string)
+                    }
+                    .font(.system(size: 9, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button("✕") { model.errorMessage = nil }
+                        .font(.system(size: 9.5, weight: .bold))
+                        .buttonStyle(.plain)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(Color.red.opacity(0.16))
+            }
+
+            Divider().background(Color.white.opacity(0.08))
+
+            // 2. Fixed-Height 3-Box Decision Node Inspector (Input / Output / Next Nodes — fills 100% remaining height with ZERO jitter!)
+            JevDecisionFlowGraphView(model: model, inspectorOnly: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Divider().background(Color.white.opacity(0.10))
+
+            // 3. Compact CPU / GPU / ANE / MEM Trace Panel pinned at bottom of Right Sidebar
+            SystemResourceChartPanelView(model: model, isExpanded: $isResourceChartExpanded)
         }
         .background(Color(red: 0.06, green: 0.08, blue: 0.125))
+    }
+
+    // MARK: - Top-Bar Modal Sheets (Engine Monitor & Mission Goals)
+
+    private var engineMonitorSheetView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("⚙️ 引擎與監控設定")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Text("\(model.enginePreset.shortTag) • \(model.localJevHealthStatus)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.cyan)
+                Button("完成 / 關閉") {
+                    showEngineMonitorSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(red: 0.06, green: 0.08, blue: 0.125))
+
+            Divider().background(Color.white.opacity(0.12))
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 5) {
+                            Text("CL")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.secondary)
+                            Text(model.activeContextLibrary.displayNameZh)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.cyan)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(7)
+
+                        Picker("", selection: $model.paceSeconds) {
+                            Text("50 FPS").tag(0.02)
+                            Text("30 FPS").tag(0.033)
+                            Text("20 FPS").tag(0.05)
+                            Text("10 FPS").tag(0.10)
+                            Text("4 FPS").tag(0.25)
+                        }
+                        .labelsHidden()
+                        .frame(width: 90)
+                    }
+
+                    HStack(spacing: 8) {
+                        Picker("", selection: Binding(
+                            get: { model.enginePreset },
+                            set: { model.applyEnginePreset($0) }
+                        )) {
+                            ForEach(StudioEnginePreset.allCases) { preset in
+                                Text(preset.displayNameZh).tag(preset)
+                            }
+                        }
+                        .labelsHidden()
+
+                        Text("糾錯頻率")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(model.enginePreset.allowsCloud ? .cyan : .secondary.opacity(0.45))
+
+                        Picker("", selection: $model.metaAgentIntervalSeconds) {
+                            Text("1s").tag(1.0)
+                            Text("2s").tag(2.0)
+                            Text("5s").tag(5.0)
+                            Text("10s").tag(10.0)
+                        }
+                        .labelsHidden()
+                        .frame(width: 64)
+                        .disabled(!model.enginePreset.allowsCloud)
+                        .opacity(model.enginePreset.allowsCloud ? 1.0 : 0.45)
+                        .help(model.enginePreset.allowsCloud ? "雲端糾錯頻率" : "僅在雲端糾錯模式啟用時可調整")
+                    }
+
+                    localVLMPickerSection
+                    autoWaypointHabitBar
+
+                    if model.enginePreset.allowsCloud {
+                        cloudRateLimitAndAuditBar
+                    }
+                    if model.model == "local-policy-studio-30hz" {
+                        policyStudioHotSwapBar
+                    }
+                    multiBranchRouterBar
+                    localModelManagerCard
+
+                    VStack(spacing: 5) {
+                        loopBadge(
+                            icon: "⚡ 快迴圈",
+                            metric: String(format: "%.1f FPS • %dms", model.aiActionFPS, model.fastLoopLatencyMs),
+                            detail: model.fastLoopSummary,
+                            tint: .green
+                        )
+                        loopBadge(
+                            icon: "👁️ 慢迴圈",
+                            metric: model.slowLoopLatencyMs > 0 ? String(format: "%.1f FPS • %dms • %d題", model.slowLoopFPS, model.slowLoopLatencyMs, model.slowLoopQuestionCount) : "待命",
+                            detail: model.slowLoopSummary,
+                            tint: .cyan
+                        )
+                        metaLoopBadgeView
+                    }
+
+                    HStack(spacing: 8) {
+                        if model.lastANE.depthAvailable {
+                            statPill("3D", String(format: "L%d/C%d/R%d", Int(model.lastANE.depthLeftOpen * 100), Int(model.lastANE.depthCenterOpen * 100), Int(model.lastANE.depthRightOpen * 100)), color: model.lastANE.frontCollisionRisk ? .red : .mint)
+                        }
+                        statPill("變化", String(format: "%.1f%%", model.currentPixelDiff * 100), color: model.stuckLowDiffSeconds >= 0.8 ? .orange : .green)
+                        statPill("費用", String(format: "$%.5f", model.stats.estimatedCostUSD), color: .green)
+                        Spacer()
+                        Button("歸零統計") { model.resetStats() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 620, height: 620)
+        .background(Color(red: 0.045, green: 0.060, blue: 0.095))
+        .preferredColorScheme(.dark)
+    }
+
+    private var missionGoalsSheetView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("🎯 長期與短期目標設定")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Button(model.isRequestingAdvice ? "思考中..." : "🧠 立即思考") {
+                    model.requestAIAdvice()
+                }
+                .buttonStyle(.bordered)
+                .tint(.purple)
+                .controlSize(.small)
+                .disabled(model.isRequestingAdvice || !model.isConnected)
+
+                Button("完成 / 關閉") {
+                    showMissionGoalsSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(red: 0.06, green: 0.08, blue: 0.125))
+
+            Divider().background(Color.white.opacity(0.12))
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("長期目標（Long-Term Goal • 僅由您編輯）")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.cyan)
+                        TextField("輸入長期目標...", text: $model.longTermGoal)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5))
+                            .onChange(of: model.longTermGoal) { _, _ in
+                                model.notifyGoalEdited()
+                            }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("短期目標（Short-Term Goal • 僅由您編輯，AI 不會修改）")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.mint)
+                        TextField("輸入短期目標...", text: $model.shortTermGoal)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5))
+                            .onChange(of: model.shortTermGoal) { _, _ in
+                                model.notifyGoalEdited()
+                            }
+                    }
+
+                    Divider().background(Color.white.opacity(0.10))
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("🧠 AI 當前超短期意圖（Micro-Goal • 由 AI 依您的目標自動推算）")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.purple)
+                        Text("意圖：\(model.microGoal.isEmpty ? "（待命中）" : model.microGoal)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.cyan)
+                        if !model.microThought.isEmpty {
+                            Text(model.microThought)
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.85))
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.white.opacity(0.05))
+                                .cornerRadius(7)
+                        }
+                    }
+
+                    if let proposal = model.pendingProposal {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("💡 AI 目標變更提案（待您核准）")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.yellow)
+                                Spacer()
+                                Text(proposal.timestamp)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            Text("觀察：\(proposal.observation)")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                            if let shortProp = proposal.proposedShortTermGoal {
+                                Text("建議短期目標 → \(shortProp)")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.green)
+                            }
+                            if let longProp = proposal.proposedLongTermGoal {
+                                Text("建議長期目標 → \(longProp)")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.cyan)
+                            }
+                            HStack(spacing: 8) {
+                                Button("✓ 核准套用") { model.approveProposal() }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.green)
+                                    .controlSize(.small)
+                                Button("✕ 維持我的規劃") { model.dismissProposal() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.yellow.opacity(0.11))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.yellow.opacity(0.45)))
+                        .cornerRadius(8)
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 560, height: 480)
+        .background(Color(red: 0.045, green: 0.060, blue: 0.095))
+        .preferredColorScheme(.dark)
     }
 
     // MARK: - Bottom Unified Input Bar
@@ -1963,6 +1947,7 @@ private struct JevDebugInspectorSheet: View {
     private enum DebugPanelID: String, CaseIterable, Identifiable {
         case gameVideo
         case modelOutputs
+        case intentChain
         case vlmLiveIO
         case flowGraph
         case splitTimeline
@@ -1970,7 +1955,7 @@ private struct JevDebugInspectorSheet: View {
         var id: String { rawValue }
 
         static let defaultOrder: [DebugPanelID] = [
-            .gameVideo, .flowGraph, .modelOutputs, .vlmLiveIO, .splitTimeline
+            .gameVideo, .flowGraph, .intentChain, .modelOutputs, .vlmLiveIO, .splitTimeline
         ]
 
         static func loadOrder() -> [DebugPanelID] {
@@ -2008,13 +1993,15 @@ private struct JevDebugInspectorSheet: View {
         }
     }
 
-    // Clean Debug defaults: show ONLY Game Video, Decision Tree, and Gamepad; collapse heavy panels by default.
+    // Clean Debug defaults: Game Video (left) + Model Outputs (right) full-bleed hero row, with full-height Decision Tree below.
     @State private var showGameVideo: Bool = true
     @State private var showCVOverlay: Bool = true
     @State private var showLaneOverlay: Bool = true
     @State private var showYoloOverlay: Bool = true
-    @State private var showModelOutputsPanel: Bool = false
+    @State private var showModelOutputsPanel: Bool = true
     @State private var showFlowGraph: Bool = true
+    @State private var showIntentChainPanel: Bool = true
+    @State private var intentFilterMode: String = "all" // "all" | "major" | "s005"
     @State private var showObjectsPanel: Bool = true
     @State private var showJevIO: Bool = false
     @State private var showTimeline: Bool = false
@@ -2022,7 +2009,16 @@ private struct JevDebugInspectorSheet: View {
     @State private var selectedAlignedSeq: Int? = nil
     @State private var panelOrder: [DebugPanelID] = DebugPanelID.loadOrder()
     @State private var draggedPanel: DebugPanelID? = nil
-    @State private var closedPanels: Set<DebugPanelID> = []
+    @State private var closedPanels: Set<DebugPanelID> = [.intentChain, .vlmLiveIO, .splitTimeline]
+    @State private var heroRowHeight: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: "ps5aistudio.heroRowHeight")
+        return saved >= 170 ? CGFloat(saved) : 310
+    }()
+    @State private var heroHeightDragBase: CGFloat? = nil
+    @State private var isHoveringHeightSplitter: Bool = false
+    @State private var heroLeftWidthRatio: CGFloat = 0 // 0 = auto 16:9 from height; >0 = custom user ratio
+    @State private var heroWidthDragBase: CGFloat? = nil
+    @State private var isHoveringWidthSplitter: Bool = false
 
     private var activeSnapshot: JevDebugSnapshot? {
         if !followLatest, let id = selectedID, let found = model.debugHistory.first(where: { $0.id == id }) {
@@ -2042,45 +2038,20 @@ private struct JevDebugInspectorSheet: View {
             let useTabs = !isCompact && (availW < 960 || forceTabMode)
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isCompact ? "🔍 Debug（優先模式）" : "🔍 全系統視覺化 Debug Studio（自動比例 • 不變形）")
-                            .font(.system(size: isCompact ? 13 : 14.5, weight: .bold))
-                            .lineLimit(1)
-                        Text("🎮 \(model.currentDecisionSource)")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.green)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    if !isCompact {
-                        Text("本地 Jev：\(model.localJevHealthStatus)")
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.white.opacity(0.08))
-                            .cornerRadius(6)
-                        Button(model.isRecoveringLocalJev ? "⏳ 修復中..." : "🔄 重啟 Jev") {
-                            model.restartLocalJevManually()
+                if isCompact {
+                    HStack(spacing: 6) {
+                        Text("Debug")
+                            .font(.system(size: 13, weight: .bold))
+                        if model.isConnected {
+                            Text("\(model.streamFPS)/\(model.renderFPS) FPS")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(.mint)
                         }
-                        .disabled(model.isRecoveringLocalJev)
-                        if availW >= 960 {
-                            Button(forceTabMode ? "🧩 全展開總覽" : "📑 歷史分頁") {
-                                forceTabMode.toggle()
-                            }
-                            .font(.system(size: 11, weight: .semibold))
-                        }
+                        Spacer()
+                        Button("精簡") { onClose() }
+                            .keyboardShortcut(.cancelAction)
                     }
-                    if let s = activeSnapshot, !isCompact {
-                        Button(copiedNotice ? "✓ 已複製" : "📋 複製") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(s.rawResponseJSON, forType: .string)
-                            copiedNotice = true
-                        }
-                        Button("💾 匯出") { onExport() }
-                    }
-                    Button("精簡") { onClose() }
-                        .keyboardShortcut(.cancelAction)
                 }
 
                 if isCompact {
@@ -2109,6 +2080,7 @@ private struct JevDebugInspectorSheet: View {
                         Text("🎛️ 綜合決策 & 3D").tag(0)
                         Text("⚡ 本地 Jev (\(model.localJevDebugHistory.count))").tag(1)
                         Text("☁️ 雲端 API (\(model.cloudDebugHistory.count))").tag(2)
+                        Text("🧭 意圖因果 (\(model.recentIntentEvents.count))").tag(4)
                         Text("📜 全系統時間軸 (\(model.unifiedTimeline.count))").tag(3)
                     }
                     .pickerStyle(.segmented)
@@ -2125,6 +2097,8 @@ private struct JevDebugInspectorSheet: View {
                             items: model.cloudDebugHistory,
                             emptyHint: "尚無雲端 API（Cloud Jev / Google Meta-Agent）請求紀錄。"
                         )
+                    } else if mainTab == 4 {
+                        intentCausalTraceTab
                     } else {
                         unifiedTimelineTab
                     }
@@ -2133,13 +2107,337 @@ private struct JevDebugInspectorSheet: View {
                     liveOverviewTab(showAllInOneExtras: true)
                 }
             }
-            .padding(12)
+            .padding(0)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(red: 0.055, green: 0.075, blue: 0.115))
+            .background(Color(red: 0.043, green: 0.059, blue: 0.090))
             .preferredColorScheme(.dark)
             .onAppear { model.setDebugPreviewActive(true) }
             .onDisappear { model.setDebugPreviewActive(false) }
         }
+    }
+
+    private var filteredIntentEvents: [IntentChangeEvent] {
+        model.recentIntentEvents.filter { ev in
+            switch intentFilterMode {
+            case "major":
+                return ev.changedFields.contains(where: { $0 == "domain" || $0 == "intent" || $0 == "branch" || $0 == "gate" })
+            case "s005":
+                return ev.triggerSource.contains("S005") || ev.triggerSource.contains("QTE") || ev.triggerSource.contains("Watchdog")
+            default:
+                return true
+            }
+        }
+    }
+
+    private func stageColor(_ tint: String) -> Color {
+        switch tint {
+        case "cyan": return .cyan
+        case "blue": return .blue
+        case "orange": return .orange
+        case "red": return .red
+        case "purple": return .purple
+        case "green": return .green
+        default: return .gray
+        }
+    }
+
+    /// Always-visible, fixed-height Goal -> Intent Action Chain + Pipeline Stage Progress Strip (Zero Layout Jitter)
+    private var liveActionChainStrip: some View {
+        let snap = model.currentActionChainSnapshot
+        return VStack(alignment: .leading, spacing: 3) {
+            // Row 1: Goal + Step-by-Step Intent Action Chain ("走到哪")
+            HStack(spacing: 6) {
+                Text(snap.goalModeZh)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.cyan.opacity(0.20))
+                    .foregroundColor(.cyan)
+                    .cornerRadius(4)
+                    .fixedSize()
+
+                Text("🎯 \(snap.shortTermGoal.isEmpty ? "自由探索" : snap.shortTermGoal)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .frame(maxWidth: 210, alignment: .leading)
+
+                Text("步進 \(min(snap.currentStepIndex + 1, max(1, snap.totalSteps)))/\(max(1, snap.totalSteps))")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.yellow)
+                    .fixedSize()
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(snap.steps.enumerated()), id: \.element.id) { idx, step in
+                            let isAct = (step.status == "active" || step.status == "preempted")
+                            let isDone = (step.status == "done")
+                            let stepCol: Color = step.status == "preempted" ? .orange : (isAct ? .green : (isDone ? .cyan : .gray))
+                            HStack(spacing: 3) {
+                                Text(step.status == "preempted" ? "⚡" : (isAct ? "▶" : (isDone ? "✓" : "○")))
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text(step.titleZh)
+                                    .font(.system(size: 9.5, weight: isAct ? .bold : .medium))
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(stepCol.opacity(isAct ? 0.28 : (isDone ? 0.14 : 0.08)))
+                            .foregroundColor(isAct ? .white : (isDone ? .cyan : .secondary))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(stepCol.opacity(isAct ? 0.95 : 0.25), lineWidth: isAct ? 1.2 : 0.7)
+                            )
+                            .cornerRadius(5)
+                            .help("\(step.intentId) (\(step.s0Type)) · \(step.detailZh)")
+
+                            if idx < snap.steps.count - 1 {
+                                Text("→")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(isDone ? .cyan.opacity(0.8) : .secondary.opacity(0.45))
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    panelVisibilityBinding(.intentChain).wrappedValue.toggle()
+                } label: {
+                    Text(isPanelVisible(.intentChain) ? "收起除錯" : "🧭 切換除錯(\(model.recentIntentEvents.count))")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(isPanelVisible(.intentChain) ? 0.30 : 0.16))
+                        .foregroundColor(.orange)
+                        .cornerRadius(4)
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(height: 22)
+
+            // Row 2: Live Pipeline Activation ("啟動到哪") + Latest Intent Change Flash
+            HStack(spacing: 5) {
+                ForEach(Array(snap.pipelineStages.enumerated()), id: \.element.id) { idx, st in
+                    let col = stageColor(st.tint)
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(st.active ? col : Color.gray.opacity(0.35))
+                            .frame(width: 5, height: 5)
+                        Text(st.code)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(st.active ? col : .secondary)
+                        Text(st.valueZh)
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundColor(st.active ? .white : .secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(col.opacity(st.active ? 0.14 : 0.05))
+                    .cornerRadius(4)
+                    .frame(maxWidth: idx == 5 ? 185 : 148, alignment: .leading)
+
+                    if idx < snap.pipelineStages.count - 1 {
+                        Text("›")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.secondary.opacity(0.5))
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    Text("🔄")
+                        .font(.system(size: 9))
+                    Text(snap.lastTransitionSummary)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                        .lineLimit(1)
+                    if snap.lastTransitionAgeSec >= 0 {
+                        Text(String(format: "(%.1fs前)", snap.lastTransitionAgeSec))
+                            .font(.system(size: 8.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .frame(maxWidth: 280, alignment: .trailing)
+                .help(snap.lastTransitionReason.isEmpty ? snap.lastTransitionSummary : "[\(snap.lastTransitionSource)] \(snap.lastTransitionReason)")
+            }
+            .frame(height: 20)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, minHeight: 52, maxHeight: 52, alignment: .leading)
+        .background(Color(red: 0.055, green: 0.078, blue: 0.125))
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundColor(Color.cyan.opacity(0.22)),
+            alignment: .bottom
+        )
+    }
+
+    private var intentCausalTraceTab: some View {
+        let snap = model.currentActionChainSnapshot
+        let events = filteredIntentEvents
+        return VStack(alignment: .leading, spacing: 8) {
+            // Top Summary: Goal -> Domain -> Intent -> Action -> Gate + Latest Transition Reason
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text("🧭 目標・意圖動作鏈與即時切換除錯")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Text("\(snap.goalModeZh) · 步驟 \(min(snap.currentStepIndex + 1, max(1, snap.totalSteps)))/\(max(1, snap.totalSteps))")
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.22))
+                        .foregroundColor(.cyan)
+                        .cornerRadius(4)
+                    Spacer()
+                    HStack(spacing: 4) {
+                        filterPill("全部 (\(model.recentIntentEvents.count))", tag: "all")
+                        filterPill("僅意圖/大類切換", tag: "major")
+                        filterPill("僅搶佔/看門狗", tag: "s005")
+                    }
+                    if !model.intentTraceLogPath.isEmpty {
+                        Text(URL(fileURLWithPath: model.intentTraceLogPath).lastPathComponent)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                // Step-by-step Chain Detail Cards
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(snap.steps.enumerated()), id: \.element.id) { idx, step in
+                            let isAct = (step.status == "active" || step.status == "preempted")
+                            let isDone = (step.status == "done")
+                            let col: Color = step.status == "preempted" ? .orange : (isAct ? .green : (isDone ? .cyan : .gray))
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Text("#\(idx + 1)")
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundColor(col)
+                                    Text(step.titleZh)
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(isAct ? .white : (isDone ? .cyan : .secondary))
+                                    Spacer(minLength: 2)
+                                    Text(step.s0Type)
+                                        .font(.system(size: 8.5, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                                Text(step.detailZh)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(isAct ? .yellow : .secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(width: 146, alignment: .leading)
+                            .background(col.opacity(isAct ? 0.22 : (isDone ? 0.10 : 0.05)))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(col.opacity(isAct ? 0.9 : 0.28), lineWidth: isAct ? 1.4 : 0.8))
+                            .cornerRadius(7)
+                        }
+                    }
+                }
+
+                if !snap.lastTransitionReason.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("⚡ 最新切換 [\(snap.lastTransitionSource)]")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(.orange)
+                        Text(snap.lastTransitionSummary)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.yellow)
+                            .lineLimit(1)
+                        Text("— \(snap.lastTransitionReason)")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10))
+                    .cornerRadius(6)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            if events.isEmpty {
+                VStack(spacing: 8) {
+                    Text(model.recentIntentEvents.isEmpty ? "尚未記錄意圖切換事件" : "此篩選條件下無紀錄")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    Text("啟動 AI 後，每次 Domain / 原子意圖 / 分支 / 動作 / 安全閘改變，都會即時更新並寫入 logs/intent_trace_*.jsonl。")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 110)
+                .padding(16)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(events) { ev in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("#\(ev.id) t=\(String(format: "%.1fs", ev.elapsedSec)) (\(ev.timestamp))")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.cyan)
+                                    Spacer()
+                                    Text("\(ev.triggerSource)\(ev.changedFields.isEmpty ? "" : " · " + ev.changedFields.joined(separator: ","))")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(ev.triggerSource.contains("S005") ? Color.orange.opacity(0.25) : Color.blue.opacity(0.22))
+                                        .foregroundColor(ev.triggerSource.contains("S005") ? .orange : .cyan)
+                                        .cornerRadius(4)
+                                }
+                                Text("大類: \(ev.fromDomain) → \(ev.toDomain)  |  意圖: \(ev.fromIntent) → \(ev.toIntent)  |  安全閘: \(ev.toGate)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.yellow)
+                                if ev.changedFields.contains("action") || ev.changedFields.contains("branch") {
+                                    Text("分支: \(ev.fromBranch) → \(ev.toBranch)  |  動作: \(ev.fromAction) → \(ev.toAction)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.green)
+                                }
+                                Text("💡 原因：\(ev.reasonZh)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.white)
+                                Text("📊 Depth=\(ev.sensors.depthL)/\(ev.sensors.depthC)/\(ev.sensors.depthR)% · ★=\(ev.sensors.wantedStars)(\(ev.sensors.starState)) · Heat=\(ev.sensors.heatFlags) · Comp=\(ev.sensors.compassCardinal)(\(ev.sensors.compassHeadingDeg)°) · diff=\(ev.sensors.pixelDiff) · TX: \(ev.sensors.txSummary)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(8)
+                            .background(Color.white.opacity(ev.eventType == "heartbeat" ? 0.03 : 0.06))
+                            .cornerRadius(8)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func filterPill(_ title: String, tag: String) -> some View {
+        Button {
+            intentFilterMode = tag
+        } label: {
+            Text(title)
+                .font(.system(size: 9.5, weight: .bold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(intentFilterMode == tag ? Color.cyan.opacity(0.28) : Color.white.opacity(0.06))
+                .foregroundColor(intentFilterMode == tag ? .cyan : .secondary)
+                .cornerRadius(4)
+        }
+        .buttonStyle(.plain)
     }
 
     private func savePanelOrder() {
@@ -2184,7 +2482,8 @@ private struct JevDebugInspectorSheet: View {
         if isPanelVisible(id) {
             switch id {
             case .gameVideo:
-                movableDebugPanel(id: .gameVideo, title: "🎮 即時遊戲畫面 60 FPS", isExpanded: $showGameVideo, tint: .cyan) {
+                // Frameless game video — no redundant title bar or border!
+                if showGameVideo {
                     gameVideoWithRightCVOverlay
                 }
             case .modelOutputs:
@@ -2251,6 +2550,11 @@ private struct JevDebugInspectorSheet: View {
             case .flowGraph:
                 movableDebugPanel(id: .flowGraph, title: "🔀 多分支即時決策流程圖 ＋ 各分支契約總表", isExpanded: $showFlowGraph, tint: .blue) {
                     JevDecisionFlowGraphView(model: model)
+                }
+            case .intentChain:
+                movableDebugPanel(id: .intentChain, title: "🧭 目標・意圖動作鏈 ＋ 即時更換除錯 (\(model.recentIntentEvents.count))", isExpanded: $showIntentChainPanel, tint: .orange) {
+                    intentCausalTraceTab
+                        .frame(minHeight: 260, maxHeight: 340)
                 }
             case .splitTimeline:
                 if showAllInOneExtras {
@@ -2328,9 +2632,8 @@ private struct JevDebugInspectorSheet: View {
                 .help("關閉此面板（可從上方「面板：」按鈕重新開啟）")
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(tint.opacity(0.11))
-            .cornerRadius(6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.09))
 
             if isExpanded.wrappedValue {
                 content()
@@ -2352,16 +2655,243 @@ private struct JevDebugInspectorSheet: View {
     }
 
     private func liveOverviewTab(showAllInOneExtras: Bool) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                panelToggleBar(showJevIOToggle: showAllInOneExtras)
+        let showVideo = isPanelVisible(.gameVideo) && showGameVideo
+        let showModels = isPanelVisible(.modelOutputs)
+        let showHeroRow = showVideo || showModels
+        let lowerPanelIDs = panelOrder.filter { id in
+            id != .gameVideo && id != .modelOutputs && isPanelVisible(id) && (id != .splitTimeline || showAllInOneExtras)
+        }
+        let isPureFullHeightFlowGraph = (lowerPanelIDs == [.flowGraph])
 
-                ForEach(panelOrder) { panelID in
-                    renderOrderedPanel(panelID, showAllInOneExtras: showAllInOneExtras)
+        return GeometryReader { geo in
+            let totalW = max(320, geo.size.width)
+            let totalH = max(320, geo.size.height)
+            let toggleBarH: CGFloat = 26
+            let chainStripH: CGFloat = 52
+            let splitterH: CGFloat = (showHeroRow && !lowerPanelIDs.isEmpty) ? 7 : 0
+            let availContentH = max(240, totalH - toggleBarH - chainStripH - splitterH)
+            let clampedHeroH: CGFloat = lowerPanelIDs.isEmpty
+                ? availContentH
+                : min(max(170, heroRowHeight), max(170, availContentH - 150))
+
+            VStack(spacing: 0) {
+                panelToggleBar(showJevIOToggle: showAllInOneExtras)
+                    .frame(height: toggleBarH)
+
+                liveActionChainStrip
+                    .frame(width: totalW, height: chainStripH)
+
+                if showHeroRow {
+                    heroVideoAndModelsRow(
+                        showVideo: showVideo,
+                        showModels: showModels,
+                        totalWidth: totalW,
+                        rowHeight: clampedHeroH
+                    )
+                    .frame(width: totalW, height: clampedHeroH)
+                    .clipped()
+                }
+
+                if showHeroRow && !lowerPanelIDs.isEmpty {
+                    // Draggable Horizontal Height Splitter
+                    ZStack {
+                        Rectangle()
+                            .fill(isHoveringHeightSplitter || heroHeightDragBase != nil
+                                  ? Color.cyan.opacity(0.32)
+                                  : Color.white.opacity(0.08))
+                        Capsule()
+                            .fill(isHoveringHeightSplitter || heroHeightDragBase != nil
+                                  ? Color.cyan
+                                  : Color.white.opacity(0.35))
+                            .frame(width: 48, height: 3)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: splitterH, maxHeight: splitterH)
+                    .contentShape(Rectangle())
+                    .help("上下拖曳調整遊戲畫面與模型輸出高度（雙擊重設）")
+                    .onHover { hovering in
+                        if hovering && !isHoveringHeightSplitter {
+                            isHoveringHeightSplitter = true
+                            NSCursor.resizeUpDown.push()
+                        } else if !hovering && isHoveringHeightSplitter {
+                            isHoveringHeightSplitter = false
+                            NSCursor.pop()
+                        }
+                    }
+                    .onDisappear {
+                        if isHoveringHeightSplitter {
+                            isHoveringHeightSplitter = false
+                            NSCursor.pop()
+                        }
+                    }
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            heroRowHeight = 310
+                            heroLeftWidthRatio = 0
+                        }
+                        UserDefaults.standard.set(Double(310), forKey: "ps5aistudio.heroRowHeight")
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1)
+                            .onChanged { value in
+                                if heroHeightDragBase == nil {
+                                    heroHeightDragBase = clampedHeroH
+                                }
+                                let nextH = (heroHeightDragBase ?? clampedHeroH) + value.translation.height
+                                heroRowHeight = min(max(170, nextH), max(170, availContentH - 150))
+                            }
+                            .onEnded { _ in
+                                heroHeightDragBase = nil
+                                UserDefaults.standard.set(Double(heroRowHeight), forKey: "ps5aistudio.heroRowHeight")
+                            }
+                    )
+                }
+
+                if isPureFullHeightFlowGraph {
+                    // Full-bleed 100% width & remaining height 6-Stage Decision Tree
+                    JevDecisionFlowGraphView(model: model, fillHeight: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !lowerPanelIDs.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(lowerPanelIDs) { panelID in
+                                renderOrderedPanel(panelID, showAllInOneExtras: showAllInOneExtras)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 4)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .animation(.easeInOut(duration: 0.18), value: panelOrder)
-            .animation(.easeInOut(duration: 0.18), value: closedPanels)
+            .frame(width: totalW, height: totalH, alignment: .topLeading)
+        }
+    }
+
+    /// Full-bleed Top Row: Game Video (Left) + Dense Per-Model Outputs (Right), filling 100% width & adjustable height.
+    @ViewBuilder
+    private func heroVideoAndModelsRow(
+        showVideo: Bool,
+        showModels: Bool,
+        totalWidth: CGFloat,
+        rowHeight: CGFloat
+    ) -> some View {
+        if showVideo && showModels {
+            let vSplitW: CGFloat = 5
+            let auto16x9W = rowHeight * (16.0 / 9.0)
+            let minLeftW = max(260, totalWidth * 0.34)
+            let maxLeftW = max(minLeftW, totalWidth * 0.66)
+            let leftW: CGFloat = heroLeftWidthRatio > 0
+                ? min(maxLeftW, max(minLeftW, totalWidth * heroLeftWidthRatio))
+                : min(maxLeftW, max(minLeftW, auto16x9W))
+            let rightW = max(220, totalWidth - leftW - vSplitW)
+
+            HStack(spacing: 0) {
+                // LEFT: Edge-to-Edge Live 60 FPS Game Video
+                ZStack {
+                    Color.black
+                    HardwareVideoLayerView(decoder: model.decoder, isActive: true)
+                        .clipped()
+                    if showLaneOverlay || showYoloOverlay {
+                        DrivingHUDLaneOverlayView(
+                            model: model,
+                            alwaysShowInDebug: false,
+                            showLaneLayer: showLaneOverlay,
+                            showYoloLayer: showYoloOverlay
+                        )
+                    }
+                }
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .frame(width: leftW, height: rowHeight)
+                .background(Color.black)
+                .clipped()
+
+                // Draggable Vertical Width Splitter (double-click snaps back to 16:9 auto-fit)
+                ZStack {
+                    Rectangle()
+                        .fill(isHoveringWidthSplitter || heroWidthDragBase != nil
+                              ? Color.cyan.opacity(0.45)
+                              : Color.white.opacity(0.09))
+                    Capsule()
+                        .fill(isHoveringWidthSplitter || heroWidthDragBase != nil
+                              ? Color.cyan
+                              : Color.white.opacity(0.32))
+                        .frame(width: 2, height: 32)
+                }
+                .frame(width: vSplitW, height: rowHeight)
+                .contentShape(Rectangle())
+                .help("左右拖曳調整遊戲畫面與模型輸出寬度比例（雙擊回復 16:9 滿版）")
+                .onHover { hovering in
+                    if hovering && !isHoveringWidthSplitter {
+                        isHoveringWidthSplitter = true
+                        NSCursor.resizeLeftRight.push()
+                    } else if !hovering && isHoveringWidthSplitter {
+                        isHoveringWidthSplitter = false
+                        NSCursor.pop()
+                    }
+                }
+                .onDisappear {
+                    if isHoveringWidthSplitter {
+                        isHoveringWidthSplitter = false
+                        NSCursor.pop()
+                    }
+                }
+                .onTapGesture(count: 2) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        heroLeftWidthRatio = 0
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 1)
+                        .onChanged { value in
+                            if heroWidthDragBase == nil {
+                                heroWidthDragBase = leftW
+                            }
+                            let nextW = (heroWidthDragBase ?? leftW) + value.translation.width
+                            let clamped = min(maxLeftW, max(minLeftW, nextW))
+                            heroLeftWidthRatio = clamped / max(1, totalWidth)
+                        }
+                        .onEnded { _ in
+                            heroWidthDragBase = nil
+                        }
+                )
+
+                // RIGHT: Ultra-Dense Full-Bleed Per-Model Outputs + Depth3D + HUD Crop + Detected Objects
+                ModelOutputsAndLayersPanel(
+                    model: model,
+                    showLaneOverlay: $showLaneOverlay,
+                    showYoloOverlay: $showYoloOverlay,
+                    showDepthSidePanel: $showCVOverlay,
+                    compactSideMode: true
+                )
+                .frame(width: rightW, height: rowHeight)
+            }
+        } else if showVideo {
+            ZStack {
+                Color.black
+                HardwareVideoLayerView(decoder: model.decoder, isActive: true)
+                    .clipped()
+                if showLaneOverlay || showYoloOverlay {
+                    DrivingHUDLaneOverlayView(
+                        model: model,
+                        alwaysShowInDebug: false,
+                        showLaneLayer: showLaneOverlay,
+                        showYoloLayer: showYoloOverlay
+                    )
+                }
+            }
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .frame(width: totalWidth, height: rowHeight)
+            .background(Color.black)
+            .clipped()
+        } else {
+            ModelOutputsAndLayersPanel(
+                model: model,
+                showLaneOverlay: $showLaneOverlay,
+                showYoloOverlay: $showYoloOverlay,
+                showDepthSidePanel: $showCVOverlay,
+                compactSideMode: true
+            )
+            .frame(width: totalWidth, height: rowHeight)
         }
     }
 
@@ -2372,52 +2902,78 @@ private struct JevDebugInspectorSheet: View {
                 .foregroundColor(.secondary)
             panelTogglePill("🎮 遊戲畫面", isOn: panelVisibilityBinding(.gameVideo), tint: .cyan)
             panelTogglePill("🔀 決策樹", isOn: panelVisibilityBinding(.flowGraph), tint: .blue)
+            panelTogglePill("🧭 意圖鏈/除錯", isOn: panelVisibilityBinding(.intentChain), tint: .orange)
             panelTogglePill("🎛️ 模型/物件/CV", isOn: panelVisibilityBinding(.modelOutputs), tint: .mint)
             panelTogglePill("🧠 VLM輸出", isOn: panelVisibilityBinding(.vlmLiveIO), tint: .green)
             if showJevIOToggle {
                 panelTogglePill("📜 歷史紀錄", isOn: panelVisibilityBinding(.splitTimeline), tint: .purple)
             }
-            Spacer()
-            Button("↺ 重設版面") {
+            Spacer(minLength: 6)
+            if model.isConnected {
+                Text("\(model.streamFPS)/\(model.renderFPS) FPS")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(model.renderFPS >= 50 ? .mint : (model.renderFPS >= 25 ? .yellow : .orange))
+                    .frame(width: 74)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(5)
+                    .help("串流收包 FPS / 實際 enqueue 渲染 FPS")
+            }
+            Text("Jev:\(model.localJevHealthStatus)")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: 108, alignment: .leading)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.07))
+                .cornerRadius(5)
+            Button(model.isRecoveringLocalJev ? "修復中" : "🔄 Jev") {
+                model.restartLocalJevManually()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(model.isRecoveringLocalJev)
+            Button(forceTabMode ? "總覽" : "歷史分頁") {
+                forceTabMode.toggle()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button("↺") {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     panelOrder = DebugPanelID.defaultOrder
-                    closedPanels.removeAll()
+                    closedPanels = [.intentChain, .vlmLiveIO, .splitTimeline]
                     showGameVideo = true
                     showModelOutputsPanel = true
                     showJevIO = true
                     showFlowGraph = true
                     showObjectsPanel = true
                     showTimeline = true
+                    heroRowHeight = 310
+                    heroLeftWidthRatio = 0
                 }
+                UserDefaults.standard.set(Double(310), forKey: "ps5aistudio.heroRowHeight")
                 savePanelOrder()
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .help("重設版面與高度")
             Button("只看畫面") {
+                closedPanels = [.modelOutputs, .flowGraph, .intentChain, .vlmLiveIO, .splitTimeline]
                 showGameVideo = true
-                showCVOverlay = true
-                showFlowGraph = false
-                showObjectsPanel = false
-                showJevIO = false
-                showTimeline = false
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
-            Button("全部展開") {
-                showGameVideo = true
-                showCVOverlay = true
-                showFlowGraph = true
-                showObjectsPanel = true
-                showJevIO = true
-                showTimeline = true
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+            Button("精簡") { onClose() }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color.white.opacity(0.05))
-        .cornerRadius(7)
+        .padding(.vertical, 3)
+        .background(Color.white.opacity(0.04))
     }
 
     private func panelTogglePill(_ title: String, isOn: Binding<Bool>, tint: Color) -> some View {
@@ -2771,34 +3327,22 @@ private struct JevDebugInspectorSheet: View {
 
     /// Strict 16:9 Live 50 FPS Annotated PS5 Frame (scales smoothly with window, ZERO distortion!)
     private var annotatedFrameCard: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("👁️ 即時遊戲畫面 60 FPS GPU 16:9（純淨無疊字）")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.cyan)
-                    .lineLimit(1)
-                Spacer()
-                Text("CV:\(model.lastANE.cvMode) • YOLO \(model.lastANE.objectLatencyMs)ms • \(model.lastANE.detectedObjects.count)物")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.purple)
-            }
+        VStack(alignment: .leading, spacing: 0) {
             ZStack {
                 Color.black
                 // Zero-copy 60 FPS GPU AVSampleBufferDisplayLayer + optional user-controlled overlays
-                HardwareVideoLayerView(decoder: model.decoder)
+                HardwareVideoLayerView(decoder: model.decoder, isActive: true)
                     .clipped()
                 if showLaneOverlay || showYoloOverlay {
                     DrivingHUDLaneOverlayView(
                         model: model,
-                        alwaysShowInDebug: true,
+                        alwaysShowInDebug: false,
                         showLaneLayer: showLaneOverlay,
                         showYoloLayer: showYoloOverlay
                     )
                 }
             }
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .cornerRadius(8)
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.45)))
         }
         .frame(maxWidth: .infinity)
     }
@@ -3383,7 +3927,7 @@ private struct JevDebugInspectorSheet: View {
     }
 }
 
-private struct DualSenseControllerView: View {
+struct DualSenseControllerView: View {
     let activeKeys: Set<String>
     let leftX: Double
     let leftY: Double

@@ -1,13 +1,14 @@
 {
-  "updated_at": "2026-12-18T18:50:00+08:00",
-  "verification_protocol": "Two-Stage Verification: Stage-1 real-time candidate check -> Stage-2 Independent Local VLM Visual Judge (POST /v1/verify_proof using Qwen2.5-VL-3B-Instruct-6bit on AVAssetImageGenerator 2x2 chronological keyframes) + manual frame-by-frame MP4 spot-check + Offline Regression Suite (scripts/offline_regression_eval.py).",
+  "updated_at": "2026-12-18T21:07:00+08:00",
+  "verification_protocol": "3-Way Multi-Modal Verification (scripts/verify_proof_video.py): YOLO11n (yolo11n.pt) + Dense Optical Flow + Local VLM Judge (Qwen2.5-VL-3B-Instruct-6bit) with annotated _verified.jpg evidence strip + manual spot-check.",
   "infrastructure_upgrades": {
-    "proof_recorder": "30 FPS H.264 (2.6 Mbps, keyframe interval 30)",
+    "proof_recorder": "30 FPS H.264 (2.6 Mbps, keyframe interval 30, 105s cap for L4_60s)",
     "failure_bundle": "Auto-packaged logs/failure_bundles/fail_<ts>_<level>.{json,jpg} with 2x2 contact sheet + 10s ~2Hz telemetry ring on every timeout or VLM rejection",
     "benchmark_guard": "scripts/run_curriculum_benchmark.py prints Failure Bundle paths and enforces strict --max-retries 1 cap",
-    "offline_regression": "7/8 overall (87.5%), 5/5 MUST-PASS recall (100%), 4/4 (100%) across all vehicle levels (L2a/L2b/L3a positive & negative)"
+    "three_way_verifier": "scripts/verify_proof_video.py (YOLO11n + Optical Flow + VLM) producing _verified.jpg annotated evidence strips; 3/3 (100%) MUST-REJECT specificity & 10-clip offline regression suite",
+    "debug_ui": "macOS + Web UI show 3-Way Evidence Badges (YOLO/Flow/VLM), clickable _verified.jpg preview via /api/evidence/<file>, and per-level Repeatability Tracker (pass/attempt/streak)"
   },
-  "public_dashboard_url": "https://asia-parental-commonly-identify.trycloudflare.com",
+  "public_dashboard_url": "https://investigators-heaven-cdt-bargains.trycloudflare.com",
   "levels": [
     {
       "level": "L0a",
@@ -78,13 +79,13 @@
     {
       "level": "L3a",
       "title": "輕油門直線前進 3 秒",
-      "axes": "L+R2 (+ R-stick ignition)",
+      "axes": "L+R2 (+ R-stick hotwire)",
       "target_sec": 5.0,
       "timeout_sec": 15,
-      "status": "已編譯部署就緒 (待使用者授權開跑)",
-      "best_time_sec": null,
-      "proof_video": "proof_20261218_183701.mp4",
-      "notes": "S2 Critic 診斷 fail_20261218_183721_L3a 並已部署 #39 補丁：移除 ry>0 俯視鏡頭鎖死（維持 rx=0,ry=0 自動回正追尾視角）、加入車頭頂緣先倒車轉出脫困、提高前進光流門檻至 0.018；8787 已載入 #29/#35 硬否決規則，待使用者核准執行實機測試。"
+      "status": "視覺審核通過 (三路＋人工雙重核實)",
+      "best_time_sec": 13.3,
+      "proof_video": "proof_20261218_203358.mp4",
+      "notes": "三路驗證通過 (conf 0.93, proof_20261218_203358_verified.jpg)＋人工逐幀核實：rightLockpickController 4s 完成偷車點火、鎖定追尾視角，閃避左側轎車與右側紅色公車後平順駛入夜間街道（moving=65%，零車外人形）。"
     },
     {
       "level": "L3b",
@@ -92,10 +93,21 @@
       "axes": "L+R2+L2 (禁 R1)",
       "target_sec": 8.0,
       "timeout_sec": 22,
-      "status": "已編譯部署就緒 (待 L3a 後接續)",
+      "status": "視覺審核通過 (三路＋人工雙重核實)",
+      "best_time_sec": 17.8,
+      "proof_video": "proof_20261218_204211.mp4",
+      "notes": "三路驗證通過 (proof_20261218_204211_verified.jpg)＋人工逐幀核實：平順駛上四線道夜間大道，乾淨錯車對向聯結車 (truck 0.83)，全程 4 格 EgoCar 鎖定、moving=89%、stall_max=0.0s、零誤開槍。"
+    },
+    {
+      "level": "L4_60s",
+      "title": "無碰撞連續駕駛 > 60 秒",
+      "axes": "L+R2+L2 (禁 R1/△)",
+      "target_sec": 62.0,
+      "timeout_sec": 95,
+      "status": "實機連續駕駛 91s（待補暗夜駕態鎖存與錄影重置）",
       "best_time_sec": null,
-      "proof_video": null,
-      "notes": "已同步套用 #39 追尾視角保護與車位倒車脫困邏輯，待使用者核准開跑 L3a -> L3b -> L4。"
+      "proof_video": "proof_20261218_204314.mp4",
+      "notes": "首跑 (204314) 實機於市區連續駕駛達 91 秒；次跑 (210618) 發現暗夜 confirmedDriving 斷訊 >6.5s 後 inCarOrHotwiring 掉回步行導致 R2=0，已定位精準 2 行修補方案。"
     },
     {
       "level": "L4",

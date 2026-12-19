@@ -36,6 +36,11 @@ private func runCLI() async -> Int32 {
         }
     }
 
+    if CommandLine.arguments.count >= 2
+        && (CommandLine.arguments[1] == "--replay-video" || CommandLine.arguments[1] == "--replay-list") {
+        return ReplayAudit.runCLI(args: Array(CommandLine.arguments.dropFirst(1)))
+    }
+
     if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--test-ane" {
         let paths = Array(CommandLine.arguments.dropFirst(2))
         let perceptor = ANEPerceptor(loadDepthModelAsync: false)
@@ -163,7 +168,7 @@ private func runCLI() async -> Int32 {
             let inputController = InputController()
             let safetyGuard = SafetyGuard(isLive: config.isLive, inputController: inputController)
             let webKeymap = config.keymapPath != nil ? keymap : Keymap.chiakiDefault
-            let webModel = CommandLine.arguments.contains("--model") ? config.model : "gemini-decision-1"
+            let webModel = CommandLine.arguments.contains("--model") ? config.model : "gemini-decision-2"
             let orchestrator = WebAgentOrchestrator(
                 apiKey: config.apiKey,
                 keymap: webKeymap,

@@ -16,6 +16,7 @@ struct LocalModelSetupSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    moduleTogglesSection
                     perceptionSection
                     system0Section
                     system1JevSection
@@ -86,6 +87,135 @@ struct LocalModelSetupSheet: View {
                 .tint(.green)
             }
         }
+    }
+
+    // MARK: - Section 0: Per-Model & Per-Decision-Node Independent Toggles
+
+    private var moduleTogglesSection: some View {
+        let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                sectionTitle("🎛️ 各模型與決策點獨立開關（即時生效 • 支援單點隔離測試）", tint: .mint)
+                Spacer()
+                Button("全部開啟") {
+                    model.applyModuleTogglePreset("all_on")
+                }
+                .buttonStyle(.bordered)
+                .tint(.green)
+                .controlSize(.mini)
+
+                Button("純開車隔離") {
+                    model.applyModuleTogglePreset("pure_driving")
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .controlSize(.mini)
+
+                Button("純步行隔離") {
+                    model.applyModuleTogglePreset("pure_on_foot")
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .controlSize(.mini)
+
+                Button("👁️ 純測 VLM") {
+                    model.applyModuleTogglePreset("pure_vlm")
+                }
+                .buttonStyle(.bordered)
+                .tint(.pink)
+                .controlSize(.mini)
+
+                Button("🎯 核心4狀態機") {
+                    model.applyModuleTogglePreset("core_4fsm")
+                }
+                .buttonStyle(.bordered)
+                .tint(.mint)
+                .controlSize(.mini)
+
+                Button("☁️ 純雲端") {
+                    model.applyModuleTogglePreset("pure_cloud")
+                }
+                .buttonStyle(.bordered)
+                .tint(.purple)
+                .controlSize(.mini)
+            }
+
+            toggleGroupCard(title: "👁️ 感知模型（4 • 含合併 HUD+互動提示與音訊）", tint: .cyan, columns: cols) {
+                moduleToggleCell("🎯 YOLO11n 物件偵測", keyPath: \.enableYOLO)
+                moduleToggleCell("🛣️ DepthAnythingV2 深度", keyPath: \.enableDepthAnything)
+                moduleToggleCell("❤️ 螢幕 HUD/通緝/中間提示", keyPath: \.enableOCRHudCV)
+                moduleToggleCell("🔊 環境音訊（槍聲/警笛/人聲）", keyPath: \.enableAcousticClassifier)
+            }
+
+            toggleGroupCard(title: "🧠 決策大腦與顯示（5）", tint: .purple, columns: cols) {
+                moduleToggleCell("⚡ Swift S0（60Hz）", keyPath: \.enableSwiftS0)
+                moduleToggleCell("🤖 本地 S1 Jev（選狀態+微目標）", keyPath: \.enableLocalS1Jev)
+                moduleToggleCell("👁️ 本地 VLM（純看圖描述）", keyPath: \.enableLocalS2VLM)
+                moduleToggleCell("☁️ 雲端 S3 反思閉環", keyPath: \.enableCloudS3Auditor)
+                moduleToggleCell("🌳 顯示決策樹 UI（可永久關閉）", keyPath: \.enableDecisionTreeUI)
+            }
+
+            toggleGroupCard(title: "🧭 S0 狀態機永久開關（6 • 關閉即從 Jev 選項移除）", tint: .orange, columns: cols) {
+                moduleToggleCell("🚶 步行探索 (on_foot)", keyPath: \.enableFSMOnFoot)
+                moduleToggleCell("🚗 駕駛控車 (driving)", keyPath: \.enableFSMDriving)
+                moduleToggleCell("⚡ 互動／QTE (interact_qte)", keyPath: \.enableFSMInteractQTE)
+                moduleToggleCell("📋 選單／過場靜音", keyPath: \.enableFSMMenuCutscene)
+                moduleToggleCell("🔫 戰鬥交火 (combat)", keyPath: \.enableFSMCombat)
+                moduleToggleCell("🚓 通緝逃逸 (wanted)", keyPath: \.enableFSMWantedEvasion)
+            }
+
+            toggleGroupCard(title: "🚦 安全保護閘（5）", tint: .yellow, columns: cols) {
+                moduleToggleCell("🔓 P1 QTE / 點火反射", keyPath: \.enableP1QTE)
+                moduleToggleCell("🐕 卡死看門狗脫困", keyPath: \.enableWatchdogUnstuck)
+                moduleToggleCell("🔒 載具安全閘（防誤射）", keyPath: \.enableVehicleSafetyGate)
+                moduleToggleCell("🎬 選單／過場保護閘", keyPath: \.enableMenuCutsceneGate)
+                moduleToggleCell("🚗 自動靠近上車循環", keyPath: \.enableAutoBoardVehicle)
+            }
+        }
+    }
+
+    private func toggleGroupCard<Content: View>(
+        title: String,
+        tint: Color,
+        columns: [GridItem],
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(tint)
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
+                content()
+            }
+        }
+        .padding(9)
+        .background(Color.white.opacity(0.04))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.22)))
+    }
+
+    private func moduleToggleCell(_ label: String, keyPath: WritableKeyPath<ModuleToggleConfig, Bool>) -> some View {
+        let binding = Binding<Bool>(
+            get: { model.moduleToggles[keyPath: keyPath] },
+            set: { newValue in
+                model.moduleToggles[keyPath: keyPath] = newValue
+                model.saveModuleToggles()
+            }
+        )
+        return Toggle(isOn: binding) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(binding.wrappedValue ? .white : .secondary)
+                .lineLimit(1)
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(binding.wrappedValue ? Color.green.opacity(0.09) : Color.white.opacity(0.02))
+        )
     }
 
     // MARK: - Section 1: Perception (ANE CoreML)

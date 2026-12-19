@@ -11,8 +11,11 @@ public final class NativeLANWebServer: @unchecked Sendable {
     private weak var model: NativePS5StudioModel?
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "ps5.lan.webserver", qos: .userInitiated)
-    private var cachedFrameJPEG: (data: Data, ts: TimeInterval)?
-    private var cachedDepthJPEG: (data: Data, ts: TimeInterval)?
+    private let cacheLock = NSLock()
+    private var cachedFrameJPEG: (data: Data, ts: TimeInterval, imageID: ObjectIdentifier)?
+    private var cachedDepthJPEG: (data: Data, ts: TimeInterval, imageID: ObjectIdentifier)?
+    private let statusCacheLock = NSLock()
+    private var cachedStatusJSON: (data: Data, ts: TimeInterval)?
 
     public init(port: UInt16 = 8766, model: NativePS5StudioModel) {
         self.port = port
@@ -182,46 +185,96 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/api/stream.h264" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model, model.isWebServerLiveStreaming else {
+                    self?.sendResponse(connection, status: "204 No Content", contentType: "application/octet-stream", body: Data())
+                    return
+                }
+                self.startH264Stream(connection: connection, decoder: model.decoder)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/stream.mjpg" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model, model.isWebServerLiveStreaming else {
+                    self?.sendResponse(connection, status: "204 No Content", contentType: "text/plain", body: Data())
+                    return
+                }
+                model.decoder.touchWebFrameLease(seconds: 5.0)
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] err in
+                    guard err == nil else {
+                        connection.cancel()
+                        return
+                    }
+                    self?.pumpMJPEGFrame(connection: connection, lastImageID: nil)
+                })
+            }
+            return
+        }
+
         if method == "GET" && path == "/api/frame.jpg" {
             Task { @MainActor [weak self] in
-                guard let self, let model = self.model else {
+                guard let self, let model = self.model, model.isWebServerLiveStreaming else {
                     self?.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
-                let now = Date().timeIntervalSinceReferenceDate
-                if let cached = self.cachedFrameJPEG, (now - cached.ts) < 0.15 {
-                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
-                    return
-                }
-                guard let cg = model.decoder.latestCGImage(),
-                      let jpeg = try? FrameCapturer.encodeJPEG(image: cg, maxDimension: 640, quality: 0.58) else {
+                model.decoder.touchWebFrameLease(seconds: 5.0)
+                guard let cg = model.decoder.latestCGImage() else {
                     self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
-                self.cachedFrameJPEG = (jpeg, now)
-                self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                let imgID = ObjectIdentifier(cg)
+                let now = Date().timeIntervalSinceReferenceDate
+                if let cached = self.cacheLock.withLock({ self.cachedFrameJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.028 {
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    guard let jpeg = try? FrameCapturer.encodeJPEG(image: cg, maxDimension: 426, quality: 0.42) else {
+                        self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                        return
+                    }
+                    self.cacheLock.withLock {
+                        self.cachedFrameJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID)
+                    }
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                }
             }
             return
         }
 
         if method == "GET" && path == "/api/depth.jpg" {
             Task { @MainActor [weak self] in
-                guard let self, let model = self.model else {
+                guard let self, let model = self.model, model.isWebServerLiveStreaming else {
                     self?.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
-                let now = Date().timeIntervalSinceReferenceDate
-                if let cached = self.cachedDepthJPEG, (now - cached.ts) < 0.15 {
-                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
-                    return
-                }
-                guard let hm = model.anePerceptor.latestDepthHeatmap(),
-                      let jpeg = try? FrameCapturer.encodeJPEG(image: hm, maxDimension: 384, quality: 0.72) else {
+                model.decoder.touchWebFrameLease(seconds: 5.0)
+                guard let hm = model.anePerceptor.latestDepthHeatmap() else {
                     self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
-                self.cachedDepthJPEG = (jpeg, now)
-                self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                let imgID = ObjectIdentifier(hm)
+                let now = Date().timeIntervalSinceReferenceDate
+                if let cached = self.cacheLock.withLock({ self.cachedDepthJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.028 {
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    guard let jpeg = try? FrameCapturer.encodeJPEG(image: hm, maxDimension: 256, quality: 0.45) else {
+                        self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                        return
+                    }
+                    self.cacheLock.withLock {
+                        self.cachedDepthJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID)
+                    }
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                }
             }
             return
         }
@@ -241,6 +294,29 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path.hasPrefix("/api/evidence/") {
+            let rawName = String(path.dropFirst("/api/evidence/".count))
+            let filename = rawName.removingPercentEncoding ?? rawName
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model,
+                      let fileURL = AITuningStore.evidenceFileURL(projectDir: model.resolvedProjectDir(), filename: filename),
+                      let data = try? Data(contentsOf: fileURL) else {
+                    self?.sendResponse(connection, status: "404 Not Found", contentType: "text/plain", body: Data("Evidence image not found".utf8))
+                    return
+                }
+                let contentType = filename.lowercased().hasSuffix(".png") ? "image/png" : "image/jpeg"
+                self.sendResponse(connection, status: "200 OK", contentType: contentType, body: data)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/s0_selftest" {
+            let report = SwiftSystem0Engine.runPresetScenarioSelfTest()
+            let data = (try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted])) ?? Data("{}".utf8)
+            sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            return
+        }
+
         if method == "GET" && path == "/api/compute_timeline" {
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
@@ -250,6 +326,140 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 let snap = model.computeProfiler.snapshotDictionary()
                 let data = (try? JSONSerialization.data(withJSONObject: snap, options: [])) ?? Data("{}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && (path == "/api/intent_trace" || path.hasPrefix("/api/intent_trace?")) {
+            var limit = 80
+            var onlyTransitions = false
+            if let qIdx = path.firstIndex(of: "?") {
+                let qStr = String(path[path.index(after: qIdx)...])
+                for pair in qStr.split(separator: "&") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    if kv.count == 2 {
+                        if kv[0] == "limit", let v = Int(kv[1]) { limit = max(1, min(300, v)) }
+                        if kv[0] == "onlyTransitions" { onlyTransitions = (kv[1] == "1" || kv[1] == "true") }
+                    }
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let events = model.intentTracer.recentEvents(limit: limit, onlyTransitions: onlyTransitions)
+                let payload: [String: Any] = [
+                    "ok": true,
+                    "logPath": model.intentTracer.currentLogPath,
+                    "count": events.count,
+                    "events": events.map { $0.toDictionary() }
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/map_catalog" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let enc = JSONEncoder()
+                let catData = (try? enc.encode(model.menuShopCatalog)) ?? Data("{}".utf8)
+                let stData = (try? enc.encode(model.mapSearchState)) ?? Data("{}".utf8)
+                let catObj = (try? JSONSerialization.jsonObject(with: catData)) ?? [:]
+                let stObj = (try? JSONSerialization.jsonObject(with: stData)) ?? [:]
+                let payload: [String: Any] = [
+                    "ok": true,
+                    "catalogPath": model.menuCatalogFileURL.path,
+                    "totalShopEntries": model.menuShopCatalog.totalShopEntries,
+                    "catalog": catObj,
+                    "searchState": stObj
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/map_search" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let target = ((json["target"] as? String) ?? (json["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let autoClose = (json["autoClose"] as? Bool) ?? true
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                guard !target.isEmpty else {
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"target is required\"}".utf8))
+                    return
+                }
+                let resolved = model.menuShopCatalog.resolveQuery(target)
+                model.startVLMMapSearch(query: target, autoCloseMap: autoClose)
+                let resp: [String: Any] = [
+                    "ok": true,
+                    "target": target,
+                    "resolvedCategory": resolved.categoryTitleZh,
+                    "resolvedItem": resolved.itemNameZh,
+                    "displayLabel": resolved.displayLabelZh
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp)) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/map_catalog_scan" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                model.startVLMMenuCatalogScan()
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true,\"mode\":\"catalog_scan\"}".utf8))
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/return_to_gta6" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let maxSteps = (json["maxSteps"] as? Int) ?? 22
+            let resumeAI = (json["resumeAI"] as? Bool) ?? false
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                model.startReturnToGTA6(maxSteps: maxSteps, resumeAIAfter: resumeAI)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true,\"mode\":\"return_to_gta6\"}".utf8))
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/return_to_gta6_stop" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                model.stopReturnToGTA6()
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true}".utf8))
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/map_search_stop" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                model.stopVLMMapSearch()
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true}".utf8))
             }
             return
         }
@@ -295,7 +505,18 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     if (json["archive"] as? Bool) == true {
                         let res = (json["resultSummary"] as? String) ?? model.tuningState.currentExpectedOutcome
                         let st = (json["status"] as? String) ?? "已驗證改善"
-                        model.recordAITuningTrajectory(resultSummary: res, status: st)
+                        let dur = json["completionTimeSec"] as? Double
+                        let vid = json["proofVideoFilename"] as? String
+                        let img = json["annotatedEvidenceFilename"] as? String
+                        let lvl = json["curriculumLevel"] as? String
+                        model.recordAITuningTrajectory(
+                            resultSummary: res,
+                            status: st,
+                            completionTimeSec: dur,
+                            proofVideoFilename: vid,
+                            annotatedEvidenceFilename: img,
+                            curriculumLevel: lvl
+                        )
                     }
                 }
                 var resp = model.tuningState.toDictionary()
@@ -306,7 +527,51 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/api/toggles" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{}".utf8))
+                    return
+                }
+                let data = (try? JSONSerialization.data(withJSONObject: model.moduleToggles.toDictionary(), options: [.sortedKeys])) ?? Data("{}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/toggles" {
+            let bodyData = body
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{}".utf8))
+                    return
+                }
+                if let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+                    if let preset = json["preset"] as? String, !preset.isEmpty {
+                        model.applyModuleTogglePreset(preset)
+                    }
+                    var patch: [String: Bool] = [:]
+                    for (k, v) in json {
+                        if let b = v as? Bool {
+                            patch[k] = b
+                        }
+                    }
+                    if !patch.isEmpty {
+                        model.updateModuleToggles(patch)
+                    }
+                }
+                let data = (try? JSONSerialization.data(withJSONObject: model.moduleToggles.toDictionary(), options: [.sortedKeys])) ?? Data("{}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
         if method == "GET" && path == "/api/status" {
+            let nowMono = Date().timeIntervalSinceReferenceDate
+            if let cached = statusCacheLock.withLock({ cachedStatusJSON }), (nowMono - cached.ts) < 0.45 {
+                sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: cached.data)
+                return
+            }
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
                     self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{}".utf8))
@@ -315,6 +580,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 let treePayload = Self.buildTreePayload(model: model)
                 let payload: [String: Any] = [
                     "lanURL": self.lanURLString,
+                    "webLiveEnabled": model.isWebServerLiveStreaming,
                     "activeRoute": model.activeRoute,
                     "cloudEscalationCount": model.cloudEscalationCount,
                     "errorMessage": model.errorMessage ?? "",
@@ -326,6 +592,84 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "qteActive": model.isQTEActive,
                     "qteType": model.activeQTEType,
                     "qteStatus": model.qteStatusText,
+                    "faultInjection": model.lastFaultInjectionSummary,
+                    "spinScore": model.spinScore,
+                    "spinStatus": model.spinStatusText,
+                    "spinBreakCount": model.spinBreakCount,
+                    "minimapRoadSummary": model.minimapRoadSummary,
+                    "minimapStoreCount": model.minimapStoreCount,
+                    "compassCardinal": !model.decoder.latestDirectCV().compassCardinal.isEmpty ? model.decoder.latestDirectCV().compassCardinal : model.lastANE.compassCardinal,
+                    "compassCardinalX": round((!model.decoder.latestDirectCV().compassCardinal.isEmpty ? model.decoder.latestDirectCV().compassCardinalX : model.lastANE.compassCardinalX) * 1000) / 1000,
+                    "compassHeadingDeg": round(model.decoder.latestDirectCV().compassHeadingDeg * 10) / 10,
+                    "targetCardinalHeading": model.targetCardinalHeading,
+                    "gpsDistanceMeters": model.lastANE.gpsDistanceMeters ?? -1.0,
+                    "activeDomain": model.activeLayerADomain.rawValue,
+                    "activeAtomicIntent": model.activeAtomicIntent.rawValue,
+                    "invariantOverrideReason": model.invariantOverrideReason,
+                    "triggerGateProfile": model.activeTriggerGateProfile.rawValue,
+                    "wantedStarState": model.hudPerception.starState.rawValue,
+                    "heatFlags": model.hudPerception.heat.activeSummaryZh,
+                    "inMinimapRedZone": model.hudPerception.inMinimapRedZone,
+                    "v2GoalMode": model.v2GoalMode,
+                    "intentTraceLogPath": model.intentTracer.currentLogPath,
+                    "recentIntentEvents": model.intentTracer.recentEvents(limit: 30, onlyTransitions: false).map { $0.toDictionary() },
+                    "actionChain": model.currentActionChainSnapshot.toDictionary(),
+                    "mapCatalogCount": model.menuShopCatalog.totalShopEntries,
+                    "mapCatalogCategories": model.menuShopCatalog.categories.count,
+                    "cash": [
+                        "startUSD": model.cashStartUSD,
+                        "currentUSD": model.cashCurrentUSD,
+                        "earnedUSD": model.cashEarnedUSD,
+                        "targetUSD": model.cashTargetDeltaUSD,
+                        "reached": model.cashGoalReached
+                    ],
+                    "robberyVLM": [
+                        "location": model.vlmRobberyLocation,
+                        "action": model.vlmRobberyAction,
+                        "button": model.vlmRobberyButton,
+                        "steerX": model.vlmRobberySteerX,
+                        "reason": model.vlmRobberyReasonZh,
+                        "gpsWaypointX": model.lastANE.gpsWaypointX ?? -1.0
+                    ],
+                    "sessionGuardian": [
+                        "isRunning": model.isReturningToGTA6,
+                        "domain": model.guardianScreenDomain,
+                        "lastAction": model.guardianLastAction,
+                        "reason": model.guardianReasonZh,
+                        "stepCount": model.guardianStepCount,
+                        "succeeded": model.guardianSucceeded,
+                        "steps": model.guardianSteps.suffix(12).map { s in
+                            [
+                                "id": s.id,
+                                "t": s.tSec,
+                                "domain": s.domain,
+                                "vlmScreen": s.vlmScreen,
+                                "action": s.action,
+                                "reason": s.reasonZh,
+                                "ms": s.latencyMs
+                            ]
+                        }
+                    ],
+                    "mapSearch": [
+                        "isRunning": model.mapSearchState.isRunning,
+                        "mode": model.mapSearchState.mode,
+                        "targetQuery": model.mapSearchState.targetQuery,
+                        "resolvedLabel": model.mapSearchState.resolvedLabel,
+                        "phase": model.mapSearchState.phase,
+                        "phaseZh": model.mapSearchState.phaseZh,
+                        "stepCount": model.mapSearchState.stepCount,
+                        "maxSteps": model.mapSearchState.maxSteps,
+                        "lastVLMObservation": model.mapSearchState.lastVLMObservation,
+                        "lastAction": model.mapSearchState.lastAction,
+                        "resultSummary": model.mapSearchState.resultSummary,
+                        "waypointConfirmed": model.mapSearchState.waypointConfirmed,
+                        "steps": model.mapSearchState.steps.suffix(12).map { s -> [String: Any] in
+                            ["id": s.id, "t": s.elapsedSec, "phase": s.phase, "cat": s.categoryTitle, "hl": s.highlightedItem, "act": s.action, "reason": s.reasonZh, "ms": Int(s.latencyMs)]
+                        }
+                    ],
+                    "depthOpenL": round(model.lastANE.depthLeftOpen * 1000) / 1000,
+                    "depthOpenC": round(model.lastANE.depthCenterOpen * 1000) / 1000,
+                    "depthOpenR": round(model.lastANE.depthRightOpen * 1000) / 1000,
                     "decisionSource": model.currentDecisionSource,
                     "drivingExplanation": model.drivingControlExplanation,
                     "txSummary": model.lastTxSummary,
@@ -360,6 +704,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "metaHandling": model.lastMetaHandling,
                     "cvMode": model.lastANE.cvMode,
                     "tuning": model.tuningState.toDictionary(),
+                    "moduleToggles": model.moduleToggles.toDictionary(),
+                    "pureCloudMode": (model.aiExecutionProfile == .cloudJevAndFlash),
+                    "cloudActionChunk": model.latestCloudActionChunk?.toDictionary() ?? [:],
+                    "cloudActionLatencyMs": model.cloudActionLatencyMs,
                     "proofRecording": [
                         "active": model.isRecordingProofVideo,
                         "elapsed": model.proofRecordingElapsedSec,
@@ -377,6 +725,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                         "bestSec": model.tuningState.bestTimeByLevel[model.tuningState.activeLevel.rawValue] ?? -1.0
                     ] as [String: Any],
                     "tree": treePayload,
+                    "blockStats": model.computeProfiler.blockStatsDictionary(),
                     "depth": [
                         "available": model.lastANE.depthAvailable,
                         "left": Int((model.lastANE.depthLeftOpen * 100).rounded()),
@@ -415,6 +764,32 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     }
                 ]
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
+                self.statusCacheLock.withLock {
+                    self.cachedStatusJSON = (data, Date().timeIntervalSinceReferenceDate)
+                }
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/fault_inject" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let fault = (json["fault"] as? String) ?? ""
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let resultMsg = model.injectFault(fault)
+                let resp: [String: Any] = [
+                    "ok": !resultMsg.hasPrefix("unknown_fault"),
+                    "fault": fault,
+                    "detail": resultMsg,
+                    "qteActive": model.isQTEActive,
+                    "qteType": model.activeQTEType,
+                    "committedFSM": model.committedMacroState.fsm,
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }
             return
@@ -474,6 +849,19 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     if let raw = json["level"] as? String {
                         model.selectCurriculumLevel(CurriculumLevel.resolve(raw), applyTemplate: true)
                     }
+                case "set_heading_target":
+                    let h = ((json["heading"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    model.targetCardinalHeading = ["N", "E", "S", "W"].contains(h) ? h : ""
+                case "set_v2_goal":
+                    let gm = ((json["goal"] as? String) ?? "explore").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    model.v2GoalMode = ["explore", "rob_store", "sell_car", "evade_heat", "shop_disguise"].contains(gm) ? gm : "explore"
+                case "reset_cash_goal":
+                    let targetUSD = (json["targetUSD"] as? Int) ?? 1000
+                    model.resetCashGoal(targetUSD: targetUSD)
+                case "set_far_waypoint":
+                    model.triggerFarCruiseWaypoint()
+                case "set_police_escape_waypoint":
+                    model.triggerPoliceEscapeWaypoint()
                 case "set_timeout":
                     if let sec = json["seconds"] as? Double, sec >= 5 {
                         model.tuningState.currentTimeoutSeconds = sec
@@ -496,6 +884,18 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     if let key = json["key"] as? String, !key.isEmpty {
                         model.releaseManual(key)
                     }
+                case "stick":
+                    let which = (json["stick"] as? String) ?? "left"
+                    let sx = (json["x"] as? Double) ?? 0.0
+                    let sy = (json["y"] as? Double) ?? 0.0
+                    let active = (json["active"] as? Bool) ?? false
+                    if which == "right" {
+                        model.setManualRightStick(x: sx, y: sy, active: active)
+                    } else {
+                        model.setManualLeftStick(x: sx, y: sy, active: active)
+                    }
+                case "release_all":
+                    model.releaseAllManualControls()
                 case "set_goals":
                     if let lt = json["longTermGoal"] as? String, !lt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         model.longTermGoal = lt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -512,6 +912,172 @@ public final class NativeLANWebServer: @unchecked Sendable {
         }
 
         sendResponse(connection, status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
+    }
+
+    private func startH264Stream(connection: NWConnection, decoder: H264HardwareDecoder) {
+        final class StreamGate: @unchecked Sendable {
+            let lock = NSLock()
+            var closed = false
+            var sending = true
+            var waitingForKey = false
+            var queue: [(Data, Bool)] = []
+            var subID: UUID?
+        }
+        let gate = StreamGate()
+
+        func drainNext() {
+            let nextPacket: Data? = gate.lock.withLock {
+                if gate.closed || gate.sending || gate.queue.isEmpty { return nil }
+                let (au, isKey) = gate.queue.removeFirst()
+                gate.sending = true
+                var frame = Data(capacity: 5 + au.count)
+                frame.append(isKey ? 1 : 0)
+                var lenBE = UInt32(au.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { frame.append(contentsOf: $0) }
+                frame.append(au)
+                return frame
+            }
+            guard let packet = nextPacket else { return }
+            connection.send(content: packet, completion: .contentProcessed { err in
+                let subToRemove: UUID? = gate.lock.withLock {
+                    gate.sending = false
+                    if err != nil && !gate.closed {
+                        gate.closed = true
+                        gate.queue.removeAll()
+                        return gate.subID
+                    }
+                    return nil
+                }
+                if let sid = subToRemove {
+                    decoder.unsubscribeH264(sid)
+                    connection.cancel()
+                    return
+                }
+                drainNext()
+            })
+        }
+
+        let enqueueFrame: @Sendable (Data, Bool) -> Void = { au, isKey in
+            let shouldDrain: Bool = gate.lock.withLock {
+                if gate.closed { return false }
+                if gate.waitingForKey {
+                    if !isKey { return false }
+                    gate.waitingForKey = false
+                }
+                if gate.queue.count >= 24 {
+                    if isKey {
+                        gate.queue.removeAll()
+                    } else {
+                        gate.waitingForKey = true
+                        return false
+                    }
+                }
+                gate.queue.append((au, isKey))
+                return !gate.sending
+            }
+            if shouldDrain { drainNext() }
+        }
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                let sid: UUID? = gate.lock.withLock {
+                    guard !gate.closed else { return nil }
+                    gate.closed = true
+                    gate.queue.removeAll()
+                    return gate.subID
+                }
+                if let sid { decoder.unsubscribeH264(sid) }
+            default:
+                break
+            }
+        }
+
+        let sub = decoder.subscribeH264 { au, isKey in
+            enqueueFrame(au, isKey)
+        }
+        gate.lock.withLock {
+            gate.subID = sub.id
+            // Prepend cached GOP so VideoDecoder renders frame 1 in <50ms!
+            gate.queue = sub.gop + gate.queue
+        }
+
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=h264\r\nX-H264-Codec: \(sub.codecHex)\r\nCache-Control: no-store, no-cache, no-transform, must-revalidate, max-age=0\r\nPragma: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-H264-Codec\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { err in
+            if err != nil {
+                gate.lock.withLock {
+                    gate.closed = true
+                    gate.queue.removeAll()
+                }
+                decoder.unsubscribeH264(sub.id)
+                connection.cancel()
+                return
+            }
+            gate.lock.withLock { gate.sending = false }
+            drainNext()
+        })
+    }
+
+    private func pumpMJPEGFrame(connection: NWConnection, lastImageID: ObjectIdentifier?) {
+        Task { @MainActor [weak self] in
+            guard let self, let model = self.model, model.isWebServerLiveStreaming else {
+                connection.cancel()
+                return
+            }
+            model.decoder.touchWebFrameLease(seconds: 5.0)
+            guard connection.state == .ready else {
+                connection.cancel()
+                return
+            }
+            guard let cg = model.decoder.latestCGImage() else {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.033) { [weak self] in
+                    self?.pumpMJPEGFrame(connection: connection, lastImageID: lastImageID)
+                }
+                return
+            }
+            let imgID = ObjectIdentifier(cg)
+            if imgID == lastImageID {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.016) { [weak self] in
+                    self?.pumpMJPEGFrame(connection: connection, lastImageID: lastImageID)
+                }
+                return
+            }
+            let cachedData: Data? = self.cacheLock.withLock {
+                (self.cachedFrameJPEG?.imageID == imgID) ? self.cachedFrameJPEG?.data : nil
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let jpegData: Data?
+                if let cachedData {
+                    jpegData = cachedData
+                } else if let encoded = try? FrameCapturer.encodeJPEG(image: cg, maxDimension: 426, quality: 0.42) {
+                    self.cacheLock.withLock {
+                        self.cachedFrameJPEG = (encoded, Date().timeIntervalSinceReferenceDate, imgID)
+                    }
+                    jpegData = encoded
+                } else {
+                    jpegData = nil
+                }
+                guard let jpeg = jpegData else {
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.033) { [weak self] in
+                        self?.pumpMJPEGFrame(connection: connection, lastImageID: lastImageID)
+                    }
+                    return
+                }
+                var part = Data("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8)
+                part.append(jpeg)
+                part.append(Data("\r\n".utf8))
+                connection.send(content: part, completion: .contentProcessed { [weak self] err in
+                    guard err == nil else {
+                        connection.cancel()
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.055) { [weak self] in
+                        self?.pumpMJPEGFrame(connection: connection, lastImageID: imgID)
+                    }
+                })
+            }
+        }
     }
 
     private static func parseRangeHeader(_ headerText: String) -> String? {
@@ -610,6 +1176,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
         s1["yoloEnabled"] = model.perceptionBudget.enableYOLO
         s1["charDetected"] = model.lastANE.characterDetected
         s1["healthPct"] = model.hudHealthPct
+        s1["healthBars"] = model.hudHealthBars
+        s1["healthMaxBars"] = model.hudHealthMaxBars
+        s1["healthBarsFloat"] = model.hudHealthBarsFloat >= 0 ? (model.hudHealthBarsFloat * 100).rounded() / 100 : -1
+        s1["healthCritical"] = model.hudHealthCritical
         s1["staminaPct"] = model.hudStaminaPct
         s1["wantedStars"] = model.hudWantedStars
         s1["edgeThreat"] = model.hudEdgeThreat
@@ -621,13 +1191,26 @@ public final class NativeLANWebServer: @unchecked Sendable {
         s1["audioVoice"] = model.acousticAlert.voiceDetected
         s1["audioDir"] = model.acousticAlert.direction
         s1["audioSummary"] = model.acousticAlert.summaryZh
+        s1["hudEnabled"] = model.moduleToggles.enableOCRHudCV
+        s1["hudActive"] = model.isConnected && model.streamFPS > 0 && model.moduleToggles.enableOCRHudCV && (model.isAIRunning || model.isRecordingEpisode || model.isShadowPredictionEnabled)
+        s1["hudPromptBtn"] = model.screenHUDState.centerPromptButton
+        s1["hudPromptText"] = model.screenHUDState.centerPromptText
+        s1["audioActive"] = model.isConnected && model.isAudioEnabled && model.moduleToggles.enableAcousticClassifier && (model.acousticAlert.gunshotDetected || model.acousticAlert.sirenDetected || model.acousticAlert.voiceDetected)
 
         var s2: [String: Any] = [:]
-        s2["localVLMActive"] = model.shouldRunLocalMetaVLM && !model.localMetaObservation.isEmpty
+        s2["localVLMActive"] = model.shouldRunLocalMetaVLM && model.moduleToggles.enableLocalS2VLM && !model.localMetaObservation.isEmpty
         s2["localVLMStatus"] = model.localMetaVLMStatus
         s2["localVLMMs"] = model.localMetaLatencyMs
         s2["localVLMObs"] = model.localMetaObservation
+        s2["localVLMSceneState"] = model.localMetaSceneState
+        s2["localVLMCenterPrompt"] = model.localMetaCenterPrompt
         s2["localVLMInput"] = model.lastLocalMetaInputSummary
+        s2["latestTransition"] = model.latestTransitionSummary
+        s2["s0BodySummary"] = model.s0BodySummaryText
+        s2["committedFSM"] = model.committedMacroState.fsm
+        s2["committedMicroGoal"] = model.committedMacroState.microGoalLabelZh
+        s2["committedSource"] = model.committedMacroState.source
+        s2["decisionTreeEnabled"] = model.moduleToggles.enableDecisionTreeUI
         s2["sys2Status"] = model.system2State.status
         s2["sys2Progress"] = model.system2State.goalProgressPct
         s2["sys2Stuck"] = Int((model.system2State.stuckScore * 100).rounded())
@@ -664,6 +1247,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
         s5["decisionSource"] = model.currentDecisionSource
         s5["r2Blocked"] = model.r2GateBlocked
         s5["r2Reason"] = model.r2GateReason
+        s5["r2GateEnabled"] = model.moduleToggles.enableVehicleSafetyGate
         s5["lx"] = round(model.leftStickX * 100) / 100
         s5["ly"] = round(model.leftStickY * 100) / 100
         s5["rx"] = round(model.rightStickX * 100) / 100
@@ -687,33 +1271,11 @@ public final class NativeLANWebServer: @unchecked Sendable {
         <title>PS5 AI Studio — 即時決策樹與遠端控制台</title>
         <style>
           :root {
-            --bg:#070b12; --surface:rgba(16,22,34,.84); --card:rgba(19,27,42,.86); --border:rgba(255,255,255,.085);
-            --cyan:#38bdf8; --blue:#3b82f6; --green:#34d399; --mint:#2dd4bf;
-            --red:#f87171; --orange:#fb923c; --yellow:#facc15; --purple:#c084fc;
-            --text:#f8fafc; --muted:#94a3b8;
+            --bg:#080c14; --surface:#0f1624; --card:#131c2e; --border:#23314c;
+            --cyan:#22d3ee; --blue:#3b82f6; --green:#22c55e; --mint:#2dd4bf;
+            --red:#ef4444; --orange:#f97316; --yellow:#facc15; --purple:#a855f7;
+            --text:#f1f5f9; --muted:#94a3b8;
           }
-          .ive-bar {
-            background:var(--surface); backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px);
-            border:1px solid var(--border); border-radius:12px; margin-bottom:10px; overflow:hidden;
-          }
-          .ive-bar > summary {
-            list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px;
-            padding:0 12px; height:36px; font-size:12px; user-select:none;
-          }
-          .ive-bar > summary::-webkit-details-marker { display:none; }
-          .ive-bar .ive-badge {
-            font-family:ui-monospace,monospace; font-size:10.5px; font-weight:700;
-            padding:2px 7px; border-radius:6px; white-space:nowrap;
-          }
-          .ive-bar .ive-main { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
-          .ive-bar .ive-meta { font-family:ui-monospace,monospace; font-size:11px; color:var(--muted); white-space:nowrap; }
-          .ive-bar .ive-detail {
-            border-top:1px solid var(--border); padding:9px 12px; font-size:12px; color:#cbd5e1;
-            display:grid; gap:5px; background:rgba(0,0,0,.22);
-          }
-          .ive-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
-          .video-grid.single-vid { grid-template-columns:minmax(0,1fr); }
-          .video-grid.single-vid .depth-card { display:none; }
           * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
           html, body {
             margin:0; padding:0; width:100%; max-width:100vw; overflow-x:hidden;
@@ -752,8 +1314,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
           .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:11px; margin-bottom:10px; width:100%; max-width:100%; min-width:0; overflow:hidden; }
           .card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 0 8px; flex-wrap:wrap; min-width:0; }
           .card-title { font-size:13.5px; font-weight:800; color:var(--cyan); display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap; }
-          .video-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; }
-          .video-box { width:100%; aspect-ratio:16/9; max-height:34vh; background:#02040a; border-radius:10px; overflow:hidden; display:flex; align-items:center; justify-content:center; border:1px solid #1e293b; }
+          .video-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; }
+          .video-box { width:100%; aspect-ratio:16/9; max-height:46vh; background:#02040a; border-radius:10px; overflow:hidden; display:flex; align-items:center; justify-content:center; border:1px solid #1e293b; }
           .video-box img { width:100%; height:100%; object-fit:contain; }
 
           /* Unified Desktop Top Navigation Tabs (matches Mobile Bottom Tabs 1-to-1) */
@@ -778,85 +1340,213 @@ public final class NativeLANWebServer: @unchecked Sendable {
           .m-panel { display:none; width:100%; }
           .m-panel.m-active { display:block; }
 
-          /* Proof Video Player */
+          /* Proof Video Player & 3-Way Verification Evidence */
           .proof-video {
             width:100%; max-height:260px; border-radius:9px; background:#000;
             border:1px solid #2e4060; margin-top:6px; display:block;
           }
+          .evidence-img {
+            width:100%; max-height:280px; object-fit:contain; border-radius:9px; background:#050811;
+            border:1px solid rgba(250,204,21,.45); margin-top:5px; display:block; cursor:pointer;
+          }
+          .ev-badges {
+            display:flex; flex-direction:column; gap:4px; margin-top:6px;
+          }
+          .ev-badge {
+            font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10.5px; font-weight:700;
+            padding:3px 7px; border-radius:6px; line-height:1.35; word-break:break-word;
+          }
+          .ev-badge.yolo { background:rgba(34,211,238,.14); color:#67e8f9; border:1px solid rgba(34,211,238,.28); }
+          .ev-badge.flow { background:rgba(59,130,246,.16); color:#93c5fd; border:1px solid rgba(59,130,246,.30); }
+          .ev-badge.vlm  { background:rgba(168,85,247,.16); color:#d8b4fe; border:1px solid rgba(168,85,247,.30); }
+          /* Module & Decision-Node Toggles */
+          .mtog-card {
+            background:#0a101d; border:1px solid #22304a; border-radius:11px;
+            padding:10px; margin-bottom:12px; max-width:100%; overflow:hidden;
+          }
+          .mtog-group-title {
+            font-size:11px; font-weight:800; color:#94a3b8; margin:8px 0 5px 0;
+          }
+          .mtog-grid {
+            display:grid; grid-template-columns:repeat(auto-fill, minmax(136px, 1fr));
+            gap:6px; width:100%; min-width:0;
+          }
+          .mtog-pill {
+            display:flex; align-items:center; justify-content:space-between; gap:6px;
+            padding:6px 8px; border-radius:8px; font-size:11px; font-weight:700;
+            cursor:pointer; border:1px solid #263550; background:#0f172a; color:#94a3b8;
+            min-width:0; width:100%; text-align:left;
+          }
+          .mtog-pill.on {
+            background:rgba(34,197,94,.14); border-color:rgba(34,197,94,.45); color:#e2e8f0;
+          }
+          .mtog-pill .dot {
+            flex-shrink:0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10px;
+            padding:1px 5px; border-radius:999px; background:rgba(148,163,184,.16); color:#94a3b8;
+          }
+          .mtog-pill.on .dot { background:rgba(34,197,94,.24); color:#4ade80; }
+          .mtog-lbl { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
 
           /* Mobile sticky mini-video bar (hidden on desktop) */
           .mobile-video-dock { display:none; }
           .mobile-tabs { display:none; }
 
-          /* 5-Stage Decision Tree */
-          .tree-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; max-width:100%; }
-          .tree-flow {
-            display:grid;
-            grid-template-columns:repeat(5, minmax(0, 1fr));
-            gap:10px;
-            width:100%;
-            max-width:100%;
-            padding:2px 0 4px;
+          /* 4-Layer Vertical Top→Bottom Decision Tree */
+          .tree-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; max-width:100%; margin-bottom:8px; }
+          .tree-route-bar {
+            display:flex; flex-wrap:wrap; align-items:center; gap:5px;
+            background:#0b1220; border:1px solid #1e2d48; border-radius:10px;
+            padding:6px 10px; margin-bottom:8px; font-size:11px; min-height:32px;
           }
-          .stage-col {
-            background:var(--surface);
-            border:1px solid #1e2c45;
+          .route-chip {
+            display:inline-flex; align-items:center; gap:4px;
+            padding:2px 7px; border-radius:999px; cursor:pointer;
+            background:rgba(30,41,59,.9); border:1px solid var(--rtint, var(--cyan));
+            color:#f1f5f9; font-weight:700; font-size:10.5px; transition:transform .1s, background .15s;
+          }
+          .route-chip:hover { transform:translateY(-1px); background:rgba(51,65,85,.95); }
+          .route-chip .rc-code {
+            font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:9.5px;
+            padding:0.5px 4px; border-radius:4px; background:var(--rtint, var(--cyan)); color:#06101c; font-weight:900;
+          }
+          .route-sep { color:#475569; font-weight:900; font-size:11px; }
+
+          .tree-viewport {
+            width:100%; max-width:100%; overflow:visible; position:relative;
+            background:#080d18 radial-gradient(rgba(255,255,255,0.05) 1px, transparent 1px);
+            background-size:20px 20px; border:1px solid #1d2b44; border-radius:14px;
+            padding:14px 12px 16px;
+          }
+          #treeWireSvg {
+            position:absolute; inset:0; width:100%; height:100%;
+            pointer-events:none; z-index:1; overflow:visible;
+          }
+          @keyframes vflow {
+            from { stroke-dashoffset:24; }
+            to { stroke-dashoffset:0; }
+          }
+          .wire-path {
+            fill:none; stroke-linecap:round; transition:opacity .2s, stroke-width .2s;
+          }
+          .wire-path.active {
+            stroke-dasharray:6 6; animation:vflow 0.85s linear infinite;
+          }
+          .wire-path.feedback {
+            stroke-dasharray:4 4; animation:vflow 1.4s linear infinite;
+          }
+          .tree-flow {
+            position:relative; z-index:2;
+            display:flex; flex-direction:column; gap:0; width:100%;
+          }
+          .stage-band {
+            background:rgba(12,19,34,0.82);
+            border:1px solid rgba(51,65,85,0.52);
+            border-left:3.5px solid var(--stint, var(--cyan));
             border-radius:12px;
-            padding:9px;
+            padding:10px 11px 12px;
             position:relative;
-            display:flex;
-            flex-direction:column;
-            gap:7px;
-            min-width:0;
-            max-width:100%;
-            overflow:hidden;
+            display:flex; flex-direction:column; gap:9px;
+            min-width:0; width:100%;
+          }
+          .stage-band.decoupled {
+            border-style:dashed;
+            border-left-style:solid;
+            border-color:rgba(192,132,252,.42);
+            border-left-color:var(--stint, var(--purple));
           }
           .stage-head {
-            display:flex; align-items:center; gap:6px; min-width:0;
-            padding-bottom:6px; border-bottom:1px solid #1e2c45;
+            display:flex; align-items:center; gap:7px; min-width:0;
+            padding-bottom:6px; border-bottom:1px solid rgba(51,65,85,.42);
           }
           .stage-idx {
             font-size:10.5px; font-weight:900; padding:2px 6px; border-radius:6px;
             font-family:ui-monospace,monospace; color:#090d14; flex-shrink:0;
           }
           .stage-name { font-size:12.5px; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-          .stage-sub { font-size:10px; color:var(--muted); margin-left:auto; white-space:nowrap; flex-shrink:0; }
-          .stage-arrow {
-            display:none;
-            text-align:center; font-size:14px; font-weight:900; color:var(--cyan);
-            margin:-2px 0 2px; opacity:.85;
+          .stage-count {
+            font-size:10px; font-weight:800; padding:1.5px 6px; border-radius:999px;
+            font-family:ui-monospace,monospace; background:#1b263b; color:#94a3b8; flex-shrink:0;
+          }
+          .stage-count.has-active { background:rgba(34,211,238,.16); color:var(--stint, var(--cyan)); }
+          .stage-sub { font-size:10.5px; color:var(--muted); margin-left:auto; white-space:nowrap; flex-shrink:0; max-width:44%; overflow:hidden; text-overflow:ellipsis; }
+
+          .stage-connector {
+            height:32px; display:flex; align-items:center; justify-content:center;
+            position:relative; z-index:2; pointer-events:none;
+          }
+          .stage-conn-pill {
+            display:inline-flex; align-items:center; gap:5px;
+            padding:2px 10px; border-radius:999px;
+            background:rgba(11,18,32,0.92); border:1px solid rgba(51,65,85,0.65);
+            font-size:10.5px; font-weight:700; color:#94a3b8;
+            box-shadow:0 2px 8px rgba(0,0,0,.35);
+          }
+          .stage-conn-pill.active {
+            border-color:var(--ctint, var(--cyan)); color:#e2e8f0;
+          }
+          .stage-conn-pill.decoupled {
+            border-style:dashed; border-color:rgba(192,132,252,.55); color:#d8b4fe;
           }
 
+          .stage-nodes-grid {
+            display:grid;
+            grid-template-columns:repeat(auto-fit, minmax(195px, 1fr));
+            gap:10px;
+            width:100%;
+          }
           .node {
+            position:relative;
             background:#101829;
             border:1px solid #22304a;
             border-radius:10px;
-            padding:8px 9px;
+            padding:9px 10px;
             cursor:pointer;
-            transition:border-color .18s, box-shadow .18s, opacity .18s, transform .1s;
-            opacity:0.46;
+            transition:border-color .18s, box-shadow .18s, opacity .18s, transform .12s;
+            opacity:0.48;
             min-width:0;
             max-width:100%;
-            overflow:hidden;
+            overflow:visible;
           }
-          .node:hover { opacity:0.95; border-color:#475569; }
+          .node.stage-hub {
+            grid-column:1 / -1;
+            margin-bottom:10px;
+            background:linear-gradient(90deg, rgba(96,165,250,0.09), rgba(16,24,41,0.96));
+          }
+          .node:hover { opacity:0.96; border-color:#475569; transform:translateY(-1px); }
           .node.active {
             opacity:1;
-            background:linear-gradient(180deg, rgba(255,255,255,0.035), rgba(16,24,41,0.98));
+            background:linear-gradient(180deg, rgba(255,255,255,0.04), rgba(16,24,41,0.98));
             border-color:var(--ntint, var(--cyan));
-            box-shadow:0 0 0 1px var(--ntint, var(--cyan)) inset, 0 0 12px -4px var(--ntint, var(--cyan));
+            box-shadow:0 0 0 1px var(--ntint, var(--cyan)) inset, 0 0 14px -4px var(--ntint, var(--cyan));
           }
           .node.selected {
             outline:2px solid #fff;
             outline-offset:1px;
             opacity:1;
           }
-          .node-top { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:3px; min-width:0; }
+          .node-port {
+            position:absolute; left:50%; transform:translateX(-50%);
+            width:7px; height:7px; border-radius:999px;
+            background:#1e293b; border:1.5px solid #475569; z-index:3; pointer-events:none;
+          }
+          .node-port.in { top:-4px; }
+          .node-port.out { bottom:-4px; }
+          .node.active .node-port {
+            background:var(--ntint, var(--cyan)); border-color:#080d18;
+            box-shadow:0 0 6px var(--ntint, var(--cyan));
+          }
+          .node-top { display:flex; align-items:center; justify-content:space-between; gap:5px; margin-bottom:4px; min-width:0; }
           .node-title { font-size:12px; font-weight:800; display:flex; align-items:center; gap:5px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          .node-code {
+            font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+            font-size:9.5px; font-weight:900; padding:1px 4.5px; border-radius:4px;
+            background:#1e293b; color:#94a3b8; flex-shrink:0; letter-spacing:.2px;
+          }
+          .node.active .node-code { background:rgba(255,255,255,0.12); color:var(--ntint, var(--cyan)); }
           .node-badge {
             font-size:10px; font-weight:800; padding:1.5px 6px; border-radius:999px;
             background:#1e293b; color:#cbd5e1; font-family:ui-monospace,monospace;
-            white-space:nowrap; flex-shrink:0; max-width:46%; overflow:hidden; text-overflow:ellipsis;
+            white-space:nowrap; flex-shrink:0; max-width:44%; overflow:hidden; text-overflow:ellipsis;
           }
           .node.active .node-badge { background:var(--ntint, var(--cyan)); color:#06101c; }
           .node-l1 {
@@ -869,41 +1559,237 @@ public final class NativeLANWebServer: @unchecked Sendable {
             word-break:break-word; overflow-wrap:anywhere;
             display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
           }
+          .node-foot {
+            display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:5px;
+          }
+          .node-stat {
+            display:inline-flex; align-items:center; gap:4px;
+            padding:1.5px 6px; border-radius:5px;
+            font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+            font-size:10px; font-weight:700;
+            color:#94a3b8; background:rgba(15,23,42,.72);
+            border:1px solid rgba(148,163,184,.2);
+            max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+          }
+          .node.active .node-stat {
+            color:#e2e8f0; border-color:rgba(56,189,248,.35); background:rgba(15,23,42,.92);
+          }
+          .node-next-cnt {
+            font-size:9.5px; font-family:ui-monospace,monospace; color:#64748b; flex-shrink:0;
+          }
+          .node.active .node-next-cnt { color:#94a3b8; }
           .node-bar { height:4px; background:#1e293b; border-radius:99px; overflow:hidden; margin-top:5px; }
           .node-bar > i { display:block; height:100%; background:var(--ntint, var(--purple)); border-radius:99px; }
 
-          /* Inline expandable details inside tapped node */
+          /* Compact Vertical Mode */
+          .tree-viewport.compact { padding:10px 9px 12px; }
+          .tree-viewport.compact .stage-band { padding:7px 9px 9px; gap:6px; }
+          .tree-viewport.compact .stage-connector { height:22px; }
+          .tree-viewport.compact .stage-nodes-grid { gap:7px; }
+          .tree-viewport.compact .node { padding:6px 8px; }
+          .tree-viewport.compact .node.stage-hub { margin-bottom:6px; }
+          .tree-viewport.compact .node-l2 { display:none; }
+          .tree-viewport.compact .node-l1 { -webkit-line-clamp:1; font-size:11px; }
+          .tree-viewport.compact .node-foot { margin-top:3px; }
+
+          /* Inline expandable 3-box details inside tapped node (Mobile) */
           .node-inline-io {
-            margin-top:7px; padding-top:7px; border-top:1px dashed #2e4060;
+            margin-top:8px; padding-top:8px; border-top:1px dashed #2e4060;
             display:grid; grid-template-columns:1fr; gap:6px;
           }
           .io-mini {
             background:#0a101d; border:1px solid #22304a; border-radius:8px;
             padding:6px 8px; font-size:11px; line-height:1.45;
+            max-height:96px; overflow-y:auto;
             word-break:break-word; overflow-wrap:anywhere;
           }
           .io-mini b { display:block; font-size:10px; color:var(--cyan); margin-bottom:2px; }
 
-          /* Desktop Inspector Drawer */
+          /* Desktop Fixed-Height 3-Box Inspector Drawer (Zero Layout Jitter) */
           .inspector {
             margin-top:10px; background:#0b1220; border:1px solid var(--cyan);
             border-radius:12px; padding:10px 12px; display:none;
           }
           .inspector.open { display:block; }
           .insp-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; gap:8px; }
-          .insp-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; }
-          .insp-box { background:#111a2d; border:1px solid #22304a; border-radius:9px; padding:8px 10px; font-size:11.5px; line-height:1.5; word-break:break-word; overflow-wrap:anywhere; }
-          .insp-label { font-size:10.5px; font-weight:800; color:var(--cyan); margin-bottom:4px; text-transform:uppercase; letter-spacing:.4px; }
+          .insp-grid { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:10px; }
+          .insp-box {
+            background:#111a2d; border:1px solid #22304a; border-radius:9px; padding:8px 10px;
+            height:122px; display:flex; flex-direction:column; overflow:hidden;
+          }
+          .insp-label { font-size:10.5px; font-weight:800; color:var(--cyan); margin-bottom:4px; text-transform:uppercase; letter-spacing:.4px; flex-shrink:0; }
+          .insp-scroll {
+            flex:1; min-height:0; overflow-y:auto; font-size:11.5px; line-height:1.48;
+            word-break:break-word; overflow-wrap:anywhere;
+          }
+          .next-pill {
+            display:inline-flex; align-items:center; gap:5px; margin:2px 4px 3px 0;
+            padding:3px 7px; border-radius:7px; border:1px solid #2e4060;
+            background:#0a1222; color:#cbd5e1; font-size:10.5px; font-weight:700;
+            cursor:pointer; text-align:left; max-width:100%;
+          }
+          .next-pill.active { border-color:var(--ntint, var(--cyan)); background:rgba(34,211,238,.12); color:#f8fafc; }
+          .next-pill:hover { border-color:#fff; }
+          .next-pill .np-code {
+            font-family:ui-monospace,monospace; font-size:9.5px; font-weight:900;
+            padding:1px 4px; border-radius:4px; background:#1e293b; color:var(--ntint, var(--cyan));
+          }
 
           /* Lower 2-column desktop panels */
           .lower-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; }
           .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
           input { background:#0a111f; color:#fff; border:1px solid var(--border); border-radius:9px; padding:8px 10px; font-size:13px; flex:1; min-width:120px; max-width:100%; }
-          .pad { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; margin-top:8px; transition:opacity .18s; }
-          .pad.locked { opacity:0.35; pointer-events:none; user-select:none; }
-          .pad button { padding:12px 4px; font-size:13px; background:#1a253a; border:1px solid #2e4060; touch-action:none; user-select:none; }
-          .pad button.holding { background:#2563eb; border-color:var(--cyan); transform:scale(0.95); }
+          /* Goal -> Intent Action Chain & Pipeline Progress Card */
+          .ac-card {
+            background:linear-gradient(180deg, rgba(16,25,44,.96), rgba(10,16,30,.98));
+            border:1px solid rgba(34,211,238,.36); border-radius:13px;
+            padding:10px 12px; margin-bottom:10px; width:100%; max-width:100%;
+          }
+          .ac-head { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin-bottom:7px; }
+          .ac-mode {
+            font-size:11px; font-weight:900; padding:2.5px 8px; border-radius:999px;
+            background:rgba(34,211,238,.18); border:1px solid rgba(34,211,238,.5); color:#67e8f9;
+          }
+          .ac-goal { font-size:12px; font-weight:800; color:#f8fafc; min-width:0; word-break:break-word; }
+          .ac-steps {
+            display:flex; flex-wrap:wrap; align-items:center; gap:5px;
+            padding:6px 8px; border-radius:10px; background:#080e1b; border:1px solid #1e2d48;
+            margin-bottom:7px;
+          }
+          .ac-step {
+            display:inline-flex; flex-direction:column; gap:1px;
+            padding:5px 8px; border-radius:8px; border:1px solid #24344f;
+            background:#0f172a; min-width:96px; max-width:185px;
+          }
+          .ac-step.done { border-color:rgba(34,211,238,.42); background:rgba(34,211,238,.10); }
+          .ac-step.active {
+            border-color:#22c55e; background:rgba(34,197,94,.18);
+            box-shadow:0 0 0 1px rgba(34,197,94,.45) inset, 0 0 12px -4px #22c55e;
+          }
+          .ac-step.preempted {
+            border-color:#f97316; background:rgba(249,115,22,.20);
+            box-shadow:0 0 0 1px rgba(249,115,22,.5) inset, 0 0 12px -4px #f97316;
+          }
+          .ac-step-top { display:flex; align-items:center; justify-content:space-between; gap:5px; font-size:11px; font-weight:800; color:#f1f5f9; }
+          .ac-step.pending .ac-step-top { color:#94a3b8; }
+          .ac-step-type { font-size:9px; font-family:ui-monospace,monospace; color:#94a3b8; }
+          .ac-step-det { font-size:10px; color:#cbd5e1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+          .ac-step.active .ac-step-det { color:#fde047; font-weight:700; }
+          .ac-step.preempted .ac-step-det { color:#fed7aa; font-weight:700; }
+          .ac-arrow { color:#475569; font-weight:900; font-size:12px; }
+          .ac-pipe {
+            display:grid; grid-template-columns:repeat(auto-fit, minmax(135px, 1fr)); gap:6px;
+            margin-bottom:7px;
+          }
+          .ac-stage {
+            display:flex; flex-direction:column; gap:2px; padding:5px 8px;
+            border-radius:8px; background:#0b1324; border:1px solid #1e2d48; min-width:0;
+          }
+          .ac-stage.on { border-color:var(--stcol, var(--cyan)); background:rgba(15,23,42,.95); }
+          .ac-st-top { display:flex; align-items:center; gap:5px; font-size:10px; font-weight:800; color:#94a3b8; }
+          .ac-stage.on .ac-st-top { color:var(--stcol, var(--cyan)); }
+          .ac-dot { width:6px; height:6px; border-radius:999px; background:#475569; flex-shrink:0; }
+          .ac-stage.on .ac-dot { background:var(--stcol, var(--cyan)); box-shadow:0 0 6px var(--stcol, var(--cyan)); }
+          .ac-st-val { font-size:10.5px; font-family:ui-monospace,monospace; color:#e2e8f0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+          .ac-flash {
+            display:flex; flex-wrap:wrap; align-items:center; gap:6px;
+            padding:6px 9px; border-radius:8px; background:rgba(249,115,22,.11);
+            border:1px solid rgba(249,115,22,.42); font-size:11px; line-height:1.4;
+            transition:background .25s;
+          }
+          .ac-flash.pulse { background:rgba(249,115,22,.28); }
+
+          /* Full Authentic DualSense Remote Controller */
           .pad-lock-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; padding:7px 9px; border-radius:9px; background:#0d1525; border:1px solid #22304a; }
+          .ds-pad {
+            margin-top:10px; background:linear-gradient(180deg, #121b2e, #0b1220);
+            border:1px solid #263756; border-radius:16px; padding:12px;
+            display:flex; flex-direction:column; gap:10px; transition:opacity .18s;
+            user-select:none; -webkit-user-select:none;
+          }
+          .ds-pad.locked { opacity:0.38; pointer-events:none; }
+          .ds-shoulders {
+            display:grid; grid-template-columns:1fr 1fr 1.6fr 1fr 1fr; gap:6px; align-items:stretch;
+          }
+          .ds-btn {
+            display:flex; align-items:center; justify-content:center; flex-direction:column; gap:1px;
+            padding:10px 6px; font-size:12.5px; font-weight:800; color:#e2e8f0;
+            background:#1a253b; border:1px solid #32466a; border-radius:10px;
+            touch-action:none; cursor:pointer; transition:transform .08s, background .1s, border-color .1s, box-shadow .1s;
+          }
+          .ds-btn small { font-size:9px; font-weight:700; color:#94a3b8; }
+          .ds-btn.trig { border-radius:12px 12px 6px 6px; background:#1e293b; }
+          .ds-btn.touchpad {
+            background:linear-gradient(180deg, #1b2842, #121c30);
+            border:1.5px solid #3b527a; border-radius:10px; font-size:11px; letter-spacing:.5px;
+          }
+          .ds-btn.holding, .ds-btn.live-on {
+            background:#2563eb; border-color:var(--cyan); color:#fff;
+            box-shadow:0 0 10px rgba(34,211,238,.55); transform:scale(0.95);
+          }
+          .ds-btn.live-on:not(.holding) {
+            background:rgba(34,197,94,.28); border-color:#4ade80; box-shadow:0 0 8px rgba(74,222,128,.45);
+          }
+          .ds-main {
+            display:grid; grid-template-columns:minmax(0,1fr) minmax(110px,0.72fr) minmax(0,1fr);
+            gap:10px; align-items:center;
+          }
+          .ds-dpad {
+            display:grid; grid-template-columns:repeat(3, 1fr); grid-template-rows:repeat(3, 42px);
+            gap:4px; max-width:168px; width:100%; margin:0 auto;
+          }
+          .ds-dpad .ds-btn { padding:0; font-size:15px; border-radius:8px; }
+          .ds-dpad-mid {
+            background:#0f172a; border:1px solid #1e2d48; border-radius:8px;
+            display:flex; align-items:center; justify-content:center; font-size:9px; color:#475569; font-weight:800;
+          }
+          .ds-face {
+            display:grid; grid-template-columns:repeat(3, 1fr); grid-template-rows:repeat(3, 42px);
+            gap:4px; max-width:168px; width:100%; margin:0 auto;
+          }
+          .ds-face .ds-btn { padding:0; font-size:17px; border-radius:999px; }
+          .ds-center-col {
+            display:flex; flex-direction:column; gap:6px; align-items:stretch;
+          }
+          .ds-sys-row { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+          .ds-btn.ps-home {
+            border-radius:999px; padding:8px 10px; font-size:12px;
+            background:#17223a; border-color:#60a5fa; color:#93c5fd;
+          }
+          .ds-sticks {
+            display:grid; grid-template-columns:1fr 1fr; gap:12px; padding-top:4px;
+            border-top:1px dashed #243554;
+          }
+          .ds-stick-wrap {
+            display:flex; flex-direction:column; align-items:center; gap:6px;
+          }
+          .ds-stick-zone {
+            width:116px; height:116px; border-radius:999px; position:relative;
+            background:radial-gradient(circle, #17233b 0%, #0b1220 75%);
+            border:2px solid #32466a; touch-action:none; cursor:grab;
+            box-shadow:inset 0 0 18px rgba(0,0,0,.6);
+          }
+          .ds-stick-zone.active { border-color:var(--cyan); box-shadow:0 0 12px rgba(34,211,238,.35), inset 0 0 18px rgba(0,0,0,.6); }
+          .ds-stick-cross-h, .ds-stick-cross-v { position:absolute; background:rgba(148,163,184,.16); pointer-events:none; }
+          .ds-stick-cross-h { left:10px; right:10px; top:50%; height:1px; }
+          .ds-stick-cross-v { top:10px; bottom:10px; left:50%; width:1px; }
+          .ds-stick-knob {
+            position:absolute; left:50%; top:50%; width:42px; height:42px;
+            margin:-21px 0 0 -21px; border-radius:999px; pointer-events:none;
+            background:radial-gradient(circle at 35% 30%, #475569, #1e293b);
+            border:2px solid #94a3b8; display:flex; align-items:center; justify-content:center;
+            font-size:11px; font-weight:900; color:#f8fafc; box-shadow:0 4px 10px rgba(0,0,0,.55);
+          }
+          .ds-stick-zone.active .ds-stick-knob { border-color:var(--cyan); background:radial-gradient(circle at 35% 30%, #2563eb, #1e3a8a); }
+          .ds-stick-bar { display:flex; align-items:center; gap:6px; width:100%; justify-content:center; }
+          .ds-stick-readout { font-size:10px; color:var(--muted); min-width:82px; text-align:center; }
+          @media (max-width: 640px) {
+            .ds-shoulders { grid-template-columns:repeat(2, 1fr); }
+            .ds-btn.touchpad { grid-column:1 / -1; order:3; }
+            .ds-main { grid-template-columns:1fr 1fr; }
+            .ds-center-col { grid-column:1 / -1; order:3; }
+            .ds-stick-zone { width:104px; height:104px; }
+          }
           .tune-alert { background:rgba(249,115,22,.14); border:1px solid var(--orange); color:#fed7aa; padding:8px 10px; border-radius:10px; font-size:12px; font-weight:700; margin-bottom:8px; display:none; }
           .tune-alert.show { display:block; }
           .tune-grid { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,0.85fr); gap:12px; }
@@ -965,24 +1851,21 @@ public final class NativeLANWebServer: @unchecked Sendable {
             .dock-img-wrap img { width:100%; height:100%; object-fit:contain; }
             .dock-img-wrap.hidden { display:none; }
 
-            /* Mobile Vertical Single-Column 5-Stage Flow Tree */
-            .tree-flow {
-              display:flex;
-              flex-direction:column;
-              gap:8px;
-              width:100%;
-              padding:0;
-            }
-            .stage-arrow { display:block; }
-            .stage-col { padding:9px; width:100%; }
+            /* Mobile Vertical Flow Tree Tuning */
+            .tree-viewport { padding:10px 8px 12px; }
+            .stage-band { padding:8px 9px 10px; }
             .stage-nodes-grid {
               display:grid;
               grid-template-columns:minmax(0, 1fr);
-              gap:7px;
+              gap:8px;
               width:100%;
             }
+            .tree-viewport.compact .stage-nodes-grid {
+              grid-template-columns:repeat(2, minmax(0, 1fr));
+              gap:6px;
+            }
             .node { padding:9px 10px; width:100%; }
-            .node-title { font-size:12.5px; }
+            .node-title { font-size:12px; }
 
             /* Tab visibility on mobile */
             .m-panel { display:none; width:100%; }
@@ -1008,7 +1891,6 @@ public final class NativeLANWebServer: @unchecked Sendable {
             .m-tab.on { background:rgba(34,211,238,.14); color:var(--cyan); }
           }
           @media (min-width: 960px) {
-            .stage-nodes-grid { display:flex; flex-direction:column; gap:7px; }
             .node-inline-io { display:none; }
           }
         </style>
@@ -1037,46 +1919,17 @@ public final class NativeLANWebServer: @unchecked Sendable {
           </div>
         </div>
 
-        <!-- Jony Ive Unified Top Goal Disclosure Bar (Desktop + Mobile, 36px fixed collapsed height, tap to expand!) -->
-        <details class="ive-bar" id="iveGoalBar">
-          <summary>
-            <span class="ive-badge" id="iveLevelBadge" style="background:rgba(56,189,248,.18);color:var(--cyan);">L1</span>
-            <span class="ive-main" id="iveGoalTitle">載入目標中...</span>
-            <span class="ive-meta" id="iveGoalProgress">-</span>
-          </summary>
-          <div class="ive-detail">
-            <div><strong>📍 當前站點：</strong><span id="iveWaypointDetail">-</span></div>
-            <div><strong>🎯 微目標：</strong><span id="iveMicroGoalDetail">-</span></div>
-            <div><strong>✅ 已通過：</strong><span id="ivePassedDetail">尚無</span></div>
-          </div>
-        </details>
-
-        <!-- Jony Ive Local System-2 Thinking Disclosure Bar (Desktop + Mobile, tap to expand!) -->
-        <details class="ive-bar" id="iveS2Bar">
-          <summary>
-            <span class="ive-dot" id="iveS2Dot" style="background:#64748b;"></span>
-            <span class="ive-badge" style="background:rgba(192,132,252,.18);color:var(--purple);">地端 S2</span>
-            <span class="ive-main" id="iveS2Summary">等待本地 System 2 思考...</span>
-            <span class="ive-meta" id="iveS2Meta">-</span>
-          </summary>
-          <div class="ive-detail">
-            <div><strong>🧭 距離與進度：</strong><span id="iveS2Dist">-</span></div>
-            <div><strong>🔍 卡住診斷：</strong><span id="iveS2Diag">-</span></div>
-            <div><strong>⚡ 推薦微目標：</strong><span id="iveS2Micro">-</span></div>
-          </div>
-        </details>
-
         <!-- Mobile Sticky Mini Video Preview -->
         <div class="mobile-video-dock">
           <div class="dock-bar">
             <div class="dock-tabs">
-              <button class="ghost on" id="mVidPS5" onclick="setMobileVideo('ps5')">📺 PS5 畫面</button>
-              <button class="ghost" id="mVidDepth" onclick="setMobileVideo('depth')">🛣️ 3D 深度</button>
+              <button class="ghost on" id="mVidPS5" onclick="setMobileVideo('ps5')">📺 PS5 即時</button>
               <button class="ghost" id="mVidHide" onclick="setMobileVideo('hide')">▲ 收折</button>
             </div>
             <span class="mono" style="font-size:11px;color:#4ade80;" id="mQuickOut">待命中</span>
           </div>
           <div class="dock-img-wrap" id="mDockWrap">
+            <canvas id="mDockCanvas" style="display:none;width:100%;height:100%;object-fit:contain;"></canvas>
             <img id="mDockImg" alt="Live Stream">
           </div>
         </div>
@@ -1091,42 +1944,64 @@ public final class NativeLANWebServer: @unchecked Sendable {
             <button class="d-tab" data-mtab="timeline" onclick="switchMobileTab('timeline')">📜 時間軸</button>
           </div>
           <div class="row" style="gap:6px;">
-            <button class="ghost" id="btnDesktopDepthToggle" onclick="toggleDesktopDepth()">🛣️ 展開 3D 深度</button>
             <button class="ghost on" id="btnDesktopVideoToggle" onclick="toggleDesktopVideo()">📺 隱藏畫面</button>
           </div>
         </div>
 
-        <!-- Desktop Collapsible 16:9 Video (Clean Single Stream by default; 3D Depth expands on demand!) -->
+        <!-- Desktop Collapsible 16:9 Live Video (MJPEG 30fps, single persistent connection) -->
         <div class="desktop-video-dock" id="desktopVideoDock">
-          <div class="video-grid single-vid" id="desktopVideoGrid">
+          <div class="video-grid">
             <div class="card" style="margin-bottom:0;">
               <div class="card-head">
-                <div class="card-title">📺 PS5 即時畫面 (16:9)</div>
+                <div class="card-title" id="videoTitle">📺 PS5 即時畫面 (H.264 60fps)</div>
                 <span id="resText" class="mono" style="font-size:11.5px;color:var(--muted)">-</span>
               </div>
-              <div class="video-box"><img id="ps5Img" alt="PS5 Stream"></div>
-            </div>
-            <div class="card depth-card" style="margin-bottom:0;">
-              <div class="card-head">
-                <div class="card-title">🛣️ DepthAnythingV2 3D 熱力圖</div>
-                <span id="depthText" class="mono" style="font-size:11.5px;color:var(--muted)">-</span>
+              <div class="video-box">
+                <canvas id="ps5Canvas" style="display:none;width:100%;height:100%;object-fit:contain;"></canvas>
+                <img id="ps5Img" alt="PS5 Stream">
               </div>
-              <div class="video-box"><img id="depthImg" alt="3D Depth"></div>
             </div>
           </div>
         </div>
 
-        <!-- TAB 1 (Mobile Default) & Full-Width Row 2 (Desktop): 5-STAGE DECISION TREE -->
+        <!-- TAB 1 (Mobile Default) & Full-Width Row 2 (Desktop): ACTION CHAIN + 4-LAYER VERTICAL DECISION TREE -->
         <section class="m-panel m-active" data-mpanel="tree">
-          <div class="card">
+          <!-- LIVE GOAL -> INTENT ACTION CHAIN & PIPELINE PROGRESS CARD -->
+          <div id="actionChainCard" class="ac-card">
+            <div class="ac-head">
+              <span class="ac-mode" id="acGoalMode">🧭 動作鏈載入中</span>
+              <span class="ac-goal" id="acGoalText">🎯 目標：-</span>
+              <span class="pill" id="acStepPill" style="margin-left:auto;color:var(--yellow);">步進 -/-</span>
+              <button class="ghost" style="padding:3px 8px;font-size:11px;" onclick="document.getElementById('intentTraceList')?.scrollIntoView({behavior:'smooth',block:'center'})">📜 看切換紀錄</button>
+            </div>
+            <div id="acSteps" class="ac-steps"></div>
+            <div id="acPipe" class="ac-pipe"></div>
+            <div id="acFlash" class="ac-flash">
+              <span class="mono" style="color:var(--orange);font-weight:800;">🔄 最新意圖切換：</span>
+              <span class="mono" style="color:#94a3b8;">等待啟動 AI 後即時追蹤...</span>
+            </div>
+          </div>
+
+          <div style="margin-bottom:10px;">
             <div class="card-head">
-              <div class="card-title">🌳 5 階段即時決策樹（點擊任一節點展開詳細 Input / Output）</div>
-              <div class="tree-toolbar">
+              <div class="card-title">🌳 4 層垂直決策樹（由上往下流向 • 點節點看輸入 / 輸出 / 接續節點）</div>
+              <div class="tree-toolbar" style="margin-bottom:0;">
                 <button class="ghost on" id="btnActiveOnly" onclick="toggleActiveOnly()">✨ 只看啟用節點</button>
+                <button class="ghost" id="btnTreeCompact" onclick="toggleTreeCompact()">📐 緊湊視圖</button>
+                <button class="ghost on" id="btnTreeWires" onclick="cycleWireMode()">🔌 動態連線: 啟用</button>
+                <button class="ghost" id="btnTreePermOff" onclick="toggleModuleSwitch('enableDecisionTreeUI')">🚫 永久關閉決策樹</button>
                 <span class="pill" id="treeRoutePill">路由: -</span>
               </div>
             </div>
-            <div id="treeFlow" class="tree-flow"></div>
+            <div id="treeDisabledBanner" style="display:none;padding:12px 14px;border-radius:10px;background:#0f172a;border:1px dashed #334155;color:#94a3b8;font-size:12.5px;align-items:center;justify-content:space-between;gap:10px;">
+              <span>🌳 決策樹 UI 已永久關閉（已存檔，停止背景重繪）</span>
+              <button class="green" style="padding:5px 10px;font-size:11.5px;" onclick="toggleModuleSwitch('enableDecisionTreeUI')">重新開啟決策樹</button>
+            </div>
+            <div id="treeRouteBar" class="tree-route-bar"></div>
+            <div id="treeViewport" class="tree-viewport">
+              <svg id="treeWireSvg"></svg>
+              <div id="treeFlow" class="tree-flow"></div>
+            </div>
             <div id="inspector" class="inspector">
               <div class="insp-head">
                 <strong id="inspTitle" style="color:var(--cyan);font-size:13px;">節點細節</strong>
@@ -1134,15 +2009,64 @@ public final class NativeLANWebServer: @unchecked Sendable {
               </div>
               <div class="insp-grid">
                 <div class="insp-box">
-                  <div class="insp-label">⬅️ 輸入 / 狀態 (Input)</div>
-                  <div id="inspIn" class="mono">-</div>
+                  <div class="insp-label">📥 輸入 / 狀態 (Input)</div>
+                  <div id="inspIn" class="insp-scroll mono">-</div>
                 </div>
                 <div class="insp-box">
-                  <div class="insp-label">➡️ 輸出 / 決策 (Output)</div>
-                  <div id="inspOut" class="mono">-</div>
+                  <div class="insp-label">📤 輸出 / 決策 (Output)</div>
+                  <div id="inspOut" class="insp-scroll mono">-</div>
+                </div>
+                <div class="insp-box">
+                  <div class="insp-label">🔀 接續節點 (Next Nodes)</div>
+                  <div id="inspNext" class="insp-scroll">-</div>
                 </div>
               </div>
             </div>
+          </div>
+
+          <!-- INTENT & ACTION-CHANGE CAUSAL DEBUG TRACE CARD (Desktop & Mobile) -->
+          <div class="card" style="margin-top:10px;">
+            <div class="card-head">
+              <div class="card-title">🧭 意圖與動作切換因果追蹤（Intent & Action-Change Trace）</div>
+              <div class="tree-toolbar" style="gap:6px;">
+                <span class="pill" id="intentTraceCount" style="color:var(--cyan)">0 筆</span>
+                <button class="ghost" id="itFilterAll" onclick="setIntentFilter('all')">全部</button>
+                <button class="ghost" id="itFilterMajor" onclick="setIntentFilter('major')">僅意圖/大類切換</button>
+                <button class="ghost" id="itFilterS005" onclick="setIntentFilter('s005')">僅 S005 搶佔</button>
+              </div>
+            </div>
+            <div class="mono" id="intentTracePath" style="font-size:10.5px;color:var(--muted);margin-bottom:6px;word-break:break-all;">JSONL 檔案：等待啟動 AI 後自動建立 logs/intent_trace_*.jsonl</div>
+            <div id="intentTraceList" style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;">
+              <div class="mono" style="font-size:11px;color:var(--muted);padding:8px;">啟動 AI 後，每次意圖（Layer A / Layer B）、分支、S0 動作或安全閘改變，會即時記錄「舊 → 新」、「觸發模組」與「切換原因」。</div>
+            </div>
+          </div>
+
+          <!-- VLM MENU CATALOG & SLOW MAP SEARCH CARD (Desktop & Mobile) -->
+          <div class="card" style="margin-top:10px;">
+            <div class="card-head">
+              <div class="card-title">🗺️ VLM 選單文字與商店圖鑑 ＋ 慢速搜尋標記</div>
+              <div class="tree-toolbar" style="gap:6px;">
+                <span class="pill" id="vlmCatalogBadge" style="color:var(--green)">9 類圖鑑</span>
+                <button class="ghost" onclick="startVLMCatalogScan()">📚 VLM 掃描全圖鑑</button>
+                <button class="ghost" id="btnStopMapSearch" style="display:none;color:var(--red)" onclick="stopVLMMapSearch()">⏹ 停止搜尋</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+              <input id="mapSearchInput" type="text" placeholder="輸入目標（例：理髮廳、服裝店、武器店、噴漆店、便利商店）" style="flex:1;min-width:190px;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:rgba(15,23,42,.7);color:var(--text);font-size:12px;">
+              <button class="primary" onclick="runVLMMapSearch()">🔍 VLM 慢速搜尋並標記</button>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+              <button class="ghost" onclick="runVLMMapSearch('理髮廳')">💈 標記理髮廳</button>
+              <button class="ghost" onclick="runVLMMapSearch('服裝店')">👕 服裝店</button>
+              <button class="ghost" onclick="runVLMMapSearch('給點顏色噴漆店')">🎨 噴漆店</button>
+              <button class="ghost" onclick="runVLMMapSearch('改裝商店')">🔧 改車廠</button>
+              <button class="ghost" onclick="runVLMMapSearch('武器店')">🔫 武裝國度</button>
+              <button class="ghost" onclick="runVLMMapSearch('便利商店')">🏪 便利商店</button>
+              <button class="ghost" onclick="runVLMMapSearch('加油站')">⛽ 加油站</button>
+              <button class="ghost" onclick="runVLMMapSearch('刺青')">🖋️ 刺青</button>
+            </div>
+            <div class="mono" id="vlmMapSearchSummary" style="font-size:11px;color:var(--cyan);margin-bottom:6px;">待命：點選商店或輸入關鍵字，AI 會自動開啟地圖並用本地 VLM（Qwen2.5-VL-3B）慢速搜尋標記目的地。</div>
+            <div id="vlmMapSearchSteps" style="max-height:200px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;"></div>
           </div>
         </section>
 
@@ -1163,7 +2087,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
             <div style="background:rgba(250,204,21,.08);border:1px solid rgba(250,204,21,.35);border-radius:11px;padding:10px;margin-bottom:10px;">
               <div class="card-head" style="margin-bottom:6px;">
                 <div class="card-title" style="color:var(--yellow);font-size:12.5px;">🎓 漸進式課程訓練（從小目標開始，越快完成越好）</div>
-                <div class="row" style="gap:6px;">
+                <div class="row" style="gap:6px;flex-wrap:wrap;">
+                  <span class="pill" id="currRepeatPill" style="color:var(--cyan)">🔁 通過 0/0 · 連勝 0/10</span>
                   <span class="pill" id="currBestPill" style="color:var(--yellow)">🏆 最佳: -</span>
                   <span class="pill" id="currTimePill" style="color:#4ade80">⏱ 0.0s</span>
                 </div>
@@ -1178,6 +2103,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 <button class="ghost" data-lvl="L3a" onclick="selectLevel('L3a')">L3a 油門前進3s</button>
                 <button class="ghost" data-lvl="L3b" onclick="selectLevel('L3b')">L3b 平順開車5s</button>
                 <button class="ghost" data-lvl="L4" onclick="selectLevel('L4')">L4 GPS 8s</button>
+                <button class="ghost" data-lvl="L4_60s" onclick="selectLevel('L4_60s')">L4_60s 駕駛60s+</button>
                 <button class="ghost" data-lvl="L5" onclick="selectLevel('L5')">L5 衝刺10s</button>
               </div>
               <div class="actions" id="currTimeoutBar" style="margin-bottom:6px;align-items:center;">
@@ -1186,6 +2112,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 <button class="ghost" data-to="25" onclick="setTimeoutLimit(25)">25s</button>
                 <button class="ghost" data-to="45" onclick="setTimeoutLimit(45)">45s</button>
                 <button class="ghost" data-to="60" onclick="setTimeoutLimit(60)">60s</button>
+                <button class="ghost" data-to="95" onclick="setTimeoutLimit(95)">95s</button>
                 <button class="ghost" data-to="120" onclick="setTimeoutLimit(120)">120s</button>
                 <button class="red" style="margin-left:auto;padding:5px 9px;font-size:11px;" onclick="act('mark_failed')">❌ 標記失敗並記錄</button>
               </div>
@@ -1258,25 +2185,82 @@ public final class NativeLANWebServer: @unchecked Sendable {
             <div class="mono" style="font-size:11.5px;color:#94a3b8;margin-bottom:6px;" id="txText">-</div>
             <div class="pad-lock-bar">
               <span class="mono" style="font-size:11.5px;color:var(--muted)" id="padLockLabel">🔒 遠端手把預設關閉（防誤觸）</span>
-              <button class="ghost" id="btnPadLock" onclick="togglePadLock()">🔓 解鎖操控</button>
+              <div class="row" style="gap:6px;">
+                <button class="ghost" style="padding:5px 9px;font-size:11px;" onclick="releaseAllPad()">⏹ 全部放開</button>
+                <button class="ghost" id="btnPadLock" onclick="togglePadLock()">🔓 解鎖操控</button>
+              </div>
             </div>
-            <div class="pad locked" id="remotePad">
-              <button data-key="l2">L2</button>
-              <button data-key="l1">L1</button>
-              <button data-key="r1">R1</button>
-              <button data-key="r2">R2</button>
-              <button data-key="move_forward">↑</button>
-              <button data-key="triangle" style="color:#4ade80">△</button>
-              <button data-key="square" style="color:#f472b6">□</button>
-              <button data-key="circle" style="color:#f87171">○</button>
-              <button data-key="move_left">←</button>
-              <button data-key="move_back">↓</button>
-              <button data-key="move_right">→</button>
-              <button data-key="cross" style="color:#60a5fa">✕</button>
-              <button data-key="l3">L3</button>
-              <button data-key="r3">R3</button>
-              <button data-key="options">OPT</button>
-              <button data-key="touchpad">PAD</button>
+            <div class="ds-pad locked" id="remotePad">
+              <!-- Top Triggers, Bumpers & Touchpad -->
+              <div class="ds-shoulders">
+                <button class="ds-btn trig" data-key="l2">L2<small>煞車/瞄準</small></button>
+                <button class="ds-btn" data-key="l1">L1<small>武器輪</small></button>
+                <button class="ds-btn touchpad" data-key="touchpad">TOUCHPAD<small>視角 / 互動選單</small></button>
+                <button class="ds-btn" data-key="r1">R1<small>掩體/手煞</small></button>
+                <button class="ds-btn trig" data-key="r2">R2<small>油門/射擊</small></button>
+              </div>
+
+              <!-- Main Row: D-Pad + Center System Buttons + PlayStation Face Diamond -->
+              <div class="ds-main">
+                <div class="ds-dpad" aria-label="D-Pad">
+                  <div></div>
+                  <button class="ds-btn" data-key="dpad_up">▲</button>
+                  <div></div>
+                  <button class="ds-btn" data-key="dpad_left">◀</button>
+                  <div class="ds-dpad-mid">D-PAD</div>
+                  <button class="ds-btn" data-key="dpad_right">▶</button>
+                  <div></div>
+                  <button class="ds-btn" data-key="dpad_down">▼</button>
+                  <div></div>
+                </div>
+
+                <div class="ds-center-col">
+                  <div class="ds-sys-row">
+                    <button class="ds-btn" data-key="share" style="padding:7px 4px;font-size:10.5px;">CREATE<small>截圖/錄影</small></button>
+                    <button class="ds-btn" data-key="options" style="padding:7px 4px;font-size:10.5px;">OPTIONS<small>地圖/選單</small></button>
+                  </div>
+                  <button class="ds-btn ps-home" data-key="ps">PS 主頁鍵</button>
+                  <button class="ds-btn" data-key="focus" style="padding:6px 4px;font-size:10.5px;border-color:#a855f7;color:#d8b4fe;">L3+R3 專注</button>
+                </div>
+
+                <div class="ds-face" aria-label="Face Buttons">
+                  <div></div>
+                  <button class="ds-btn" data-key="triangle" style="color:#4ade80;border-color:rgba(74,222,128,.45);">△</button>
+                  <div></div>
+                  <button class="ds-btn" data-key="square" style="color:#f472b6;border-color:rgba(244,114,182,.45);">□</button>
+                  <div class="ds-dpad-mid" style="border-radius:999px;">BTN</div>
+                  <button class="ds-btn" data-key="circle" style="color:#f87171;border-color:rgba(248,113,113,.45);">○</button>
+                  <div></div>
+                  <button class="ds-btn" data-key="cross" style="color:#60a5fa;border-color:rgba(96,165,250,.45);">✕</button>
+                  <div></div>
+                </div>
+              </div>
+
+              <!-- Bottom Row: Interactive 360° Left & Right Analog Sticks + L3 / R3 -->
+              <div class="ds-sticks">
+                <div class="ds-stick-wrap">
+                  <div class="ds-stick-zone" id="stickZoneL" data-stick="left">
+                    <div class="ds-stick-cross-h"></div>
+                    <div class="ds-stick-cross-v"></div>
+                    <div class="ds-stick-knob" id="stickKnobL">L</div>
+                  </div>
+                  <div class="ds-stick-bar">
+                    <button class="ds-btn" data-key="l3" style="padding:5px 12px;font-size:11px;">L3 壓下</button>
+                    <span class="mono ds-stick-readout" id="stickReadL">中立</span>
+                  </div>
+                </div>
+                <div class="ds-stick-wrap">
+                  <div class="ds-stick-zone" id="stickZoneR" data-stick="right">
+                    <div class="ds-stick-cross-h"></div>
+                    <div class="ds-stick-cross-v"></div>
+                    <div class="ds-stick-knob" id="stickKnobR">R</div>
+                  </div>
+                  <div class="ds-stick-bar">
+                    <button class="ds-btn" data-key="r3" style="padding:5px 12px;font-size:11px;">R3 壓下</button>
+                    <span class="mono ds-stick-readout" id="stickReadR">中立</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </section>
@@ -1291,6 +2275,22 @@ public final class NativeLANWebServer: @unchecked Sendable {
             <div class="hud-chips" id="hudChips"></div>
             <div class="mono" style="font-size:12px;margin-bottom:8px;color:#e2e8f0;" id="jevBox">-</div>
             <div id="objBox" style="margin-bottom:12px;"></div>
+
+            <!-- 13 Per-Model & Per-Decision-Node Independent Toggles -->
+            <div class="mtog-card">
+              <div class="card-head" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                <div class="card-title" style="font-size:12.5px;color:#5eead4;">🎛️ 模型與決策點獨立開關</div>
+                <div class="row" style="gap:5px;flex-wrap:wrap;">
+                  <button class="ghost" style="padding:3px 8px;font-size:11px;color:#4ade80;" onclick="applyTogglePreset('all_on')">全部開啟</button>
+                  <button class="ghost" style="padding:3px 8px;font-size:11px;color:#f472b6;" onclick="applyTogglePreset('pure_vlm')">👁️ 純測 VLM</button>
+                  <button class="ghost" style="padding:3px 8px;font-size:11px;color:#2dd4bf;" onclick="applyTogglePreset('core_4fsm')">🎯 核心4狀態機</button>
+                  <button class="ghost" style="padding:3px 8px;font-size:11px;color:#38bdf8;" onclick="applyTogglePreset('pure_driving')">純開車隔離</button>
+                  <button class="ghost" style="padding:3px 8px;font-size:11px;color:#fb923c;" onclick="applyTogglePreset('pure_on_foot')">純步行隔離</button>
+                  <button class="ghost" style="padding:3px 8px;font-size:11px;color:#c084fc;" onclick="applyTogglePreset('pure_cloud')">☁️ 純雲端</button>
+                </div>
+              </div>
+              <div id="moduleTogglesBox"></div>
+            </div>
 
             <!-- 2-Minute 3-Lane Hardware XPU Contention Timeline (GPU / ANE / CPU) -->
             <div style="background:#0a101d;border:1px solid #22304a;border-radius:11px;padding:10px;">
@@ -1395,6 +2395,20 @@ public final class NativeLANWebServer: @unchecked Sendable {
               : '';
           }
 
+          // Update per-level Repeatability Badge
+          const repPill = document.getElementById('currRepeatPill');
+          if (repPill) {
+            const curLvl = tn.curriculumLevel || 'L0a';
+            const pMap = tn.passCountByLevel || {};
+            const aMap = tn.attemptCountByLevel || {};
+            const sMap = tn.streakByLevel || {};
+            const pCnt = Number(pMap[curLvl] || 0);
+            const aCnt = Number(aMap[curLvl] || 0);
+            const sCnt = Number(sMap[curLvl] || 0);
+            repPill.textContent = `🔁 ${curLvl} 通過 ${pCnt}/${aCnt} · 連勝 ${sCnt}/10`;
+            repPill.style.color = sCnt >= 10 ? '#4ade80' : '#38bdf8';
+          }
+
           // Render historical trajectory (pass + fail groups) only when data or filter changes
           document.getElementById('passCountPill').textContent = `✅ 成功 ${tn.passCount || 0}`;
           document.getElementById('failCountPill').textContent = `❌ 失敗 ${tn.failCount || 0}`;
@@ -1415,6 +2429,15 @@ public final class NativeLANWebServer: @unchecked Sendable {
                   const tBadge = (typeof h.completionTimeSec === 'number' && h.completionTimeSec >= 0)
                     ? `<span class="traj-badge" style="color:${isF ? '#fca5a5' : '#4ade80'}">⏱ ${Number(h.completionTimeSec).toFixed(1)}s</span>` : '';
                   const lvlBadge = h.curriculumLevel ? `<span class="traj-badge" style="color:#facc15">${esc(h.curriculumLevel)}</span>` : '';
+                  const evBadges = (h.yoloSummary || h.flowSummary || h.vlmSummary)
+                    ? `<div class="ev-badges">
+                        ${h.yoloSummary ? `<div class="ev-badge yolo">🎯 YOLO：${esc(h.yoloSummary)}</div>` : ''}
+                        ${h.flowSummary ? `<div class="ev-badge flow">🌊 光流：${esc(h.flowSummary)}</div>` : ''}
+                        ${h.vlmSummary ? `<div class="ev-badge vlm">👁️ VLM：${esc(h.vlmSummary)}</div>` : ''}
+                      </div>` : '';
+                  const evFile = h.annotatedEvidenceFilename || h.annotatedEvidence || '';
+                  const evImgHtml = evFile
+                    ? `<div style="margin-top:6px;"><div class="mono" style="font-size:10.5px;color:var(--yellow);">🖼️ YOLO+光流+VLM 標註驗證圖（點擊放大）：${esc(evFile)}</div><a href="/api/evidence/${encodeURIComponent(evFile)}" target="_blank" rel="noopener"><img class="evidence-img" loading="lazy" src="/api/evidence/${encodeURIComponent(evFile)}" alt="${esc(evFile)}"></a></div>` : '';
                   return `<div class="traj-item ${isF ? 'fail' : ''}">
                     <div class="traj-head">
                       <span class="traj-badge">#${hist.length - i}</span>
@@ -1428,6 +2451,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     <div style="color:#cbd5e1;">🔍 觀察：${esc(h.observation)}</div>
                     <div style="color:#cbd5e1;">🛠️ ${isF ? '當時做法' : '成功做法'}：${esc(h.proposedFix)}</div>
                     ${h.resultSummary ? `<div style="color:${isF ? '#fca5a5' : '#4ade80'};font-weight:700;margin-top:3px;">${isF ? '❌ 失敗診斷' : '✅ 成功結果'}：${esc(h.resultSummary)}</div>` : ''}
+                    ${evBadges}
+                    ${evImgHtml}
                     ${h.proofVideo ? `<div style="margin-top:6px;"><div class="mono" style="font-size:10.5px;color:var(--cyan);">🎬 實機錄影佐證：${esc(h.proofVideo)}</div><video class="proof-video" controls playsinline preload="metadata" src="/api/proof/${encodeURIComponent(h.proofVideo)}"></video></div>` : ''}
                   </div>`;
                 }).join('')
@@ -1451,19 +2476,95 @@ public final class NativeLANWebServer: @unchecked Sendable {
           const rec = state.proofRecording || {};
           act(rec.active ? 'stop_proof_rec' : 'start_proof_rec', { duration: 20 });
         }
+        const MODULE_TOGGLE_GROUPS = [
+          {
+            title: '👁️ 感知模型（4 • 含合併 HUD+提示與音訊）',
+            items: [
+              ['enableYOLO', '🎯 YOLO11n'],
+              ['enableDepthAnything', '🛣️ DepthV2'],
+              ['enableOCRHudCV', '❤️ HUD/通緝/提示'],
+              ['enableAcousticClassifier', '🔊 環境音訊']
+            ]
+          },
+          {
+            title: '🧠 決策大腦與顯示（5）',
+            items: [
+              ['enableSwiftS0', '⚡ Swift S0'],
+              ['enableLocalS1Jev', '🤖 本地 S1 Jev'],
+              ['enableLocalS2VLM', '👁️ 本地 VLM(純描述)'],
+              ['enableCloudS3Auditor', '☁️ 雲端 S2/S3 反思'],
+              ['enableDecisionTreeUI', '🌳 決策樹UI顯示']
+            ]
+          },
+          {
+            title: '🧭 S0 狀態機永久開關（6 • 關閉即從 Jev 移除）',
+            items: [
+              ['enableFSMOnFoot', '🚶 步行探索'],
+              ['enableFSMDriving', '🚗 駕駛控車'],
+              ['enableFSMInteractQTE', '⚡ 互動/QTE'],
+              ['enableFSMMenuCutscene', '📋 選單/過場'],
+              ['enableFSMCombat', '🔫 戰鬥交火'],
+              ['enableFSMWantedEvasion', '🚓 通緝逃逸']
+            ]
+          },
+          {
+            title: '🚦 安全保護閘（5）',
+            items: [
+              ['enableP1QTE', '🔓 P1 QTE'],
+              ['enableWatchdogUnstuck', '🐕 看門狗脫困'],
+              ['enableVehicleSafetyGate', '🔒 載具安全閘'],
+              ['enableMenuCutsceneGate', '🎬 選單過場閘'],
+              ['enableAutoBoardVehicle', '🚗 自動上車']
+            ]
+          }
+        ];
+        let lastModuleTogglesSig = '';
+        let currentModuleToggles = {};
+        function renderModuleToggles(toggles) {
+          if (!toggles) return;
+          currentModuleToggles = toggles;
+          const sig = JSON.stringify(toggles);
+          const box = document.getElementById('moduleTogglesBox');
+          if (!box || sig === lastModuleTogglesSig) return;
+          lastModuleTogglesSig = sig;
+          box.innerHTML = MODULE_TOGGLE_GROUPS.map(g => {
+            const pills = g.items.map(([k, lbl]) => {
+              const on = toggles[k] !== false;
+              return `<button type="button" class="mtog-pill ${on ? 'on' : 'off'}" onclick="toggleModuleSwitch('${k}')"><span class="mtog-lbl">${esc(lbl)}</span><span class="dot">${on ? 'ON' : 'OFF'}</span></button>`;
+            }).join('');
+            return `<div class="mtog-group-title">${esc(g.title)}</div><div class="mtog-grid">${pills}</div>`;
+          }).join('');
+        }
+        async function toggleModuleSwitch(key) {
+          const nextVal = !(currentModuleToggles[key] !== false);
+          try {
+            const r = await fetch('/api/toggles', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ [key]: nextVal })
+            });
+            const updated = await r.json();
+            renderModuleToggles(updated);
+          } catch (e) {}
+        }
+        async function applyTogglePreset(preset) {
+          try {
+            const r = await fetch('/api/toggles', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ preset })
+            });
+            const updated = await r.json();
+            renderModuleToggles(updated);
+          } catch (e) {}
+        }
         function toggleDesktopVideo() {
           const dock = document.getElementById('desktopVideoDock');
           const btn = document.getElementById('btnDesktopVideoToggle');
           const hidden = dock.classList.toggle('hidden');
           btn.classList.toggle('on', !hidden);
           btn.textContent = hidden ? '📺 顯示畫面' : '📺 隱藏畫面';
-        }
-        function toggleDesktopDepth() {
-          const grid = document.getElementById('desktopVideoGrid');
-          const btn = document.getElementById('btnDesktopDepthToggle');
-          const isSingle = grid.classList.toggle('single-vid');
-          btn.classList.toggle('on', !isSingle);
-          btn.textContent = isSingle ? '🛣️ 展開 3D 深度' : '🛣️ 收折 3D 深度';
+          syncLiveStream();
         }
         async function saveTuning(archive=false) {
           const payload = {
@@ -1501,6 +2602,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
         }
         let padUnlocked = false;
         const holdTimers = {};
+        const stickDragState = { left: { active: false, lastSent: 0 }, right: { active: false, lastSent: 0 } };
 
         function togglePadLock() {
           padUnlocked = !padUnlocked;
@@ -1510,11 +2612,35 @@ public final class NativeLANWebServer: @unchecked Sendable {
           pad.classList.toggle('locked', !padUnlocked);
           btn.textContent = padUnlocked ? '🔒 鎖定手把' : '🔓 解鎖操控';
           btn.className = padUnlocked ? 'red' : 'ghost';
-          lbl.textContent = padUnlocked ? '🟢 遠端操控已啟用（支援長按）' : '🔒 遠端手把預設關閉（防誤觸）';
+          lbl.textContent = padUnlocked ? '🟢 完整 DualSense 已啟用（全按鍵長按 + 雙搖桿拖曳）' : '🔒 遠端手把預設關閉（防誤觸）';
           lbl.style.color = padUnlocked ? '#4ade80' : 'var(--muted)';
           if (!padUnlocked) {
-            Object.keys(holdTimers).forEach(k => stopHoldKey(k));
+            releaseAllPad();
           }
+        }
+
+        function releaseAllPad() {
+          Object.keys(holdTimers).forEach(k => stopHoldKey(k));
+          ['left', 'right'].forEach(side => {
+            stickDragState[side].active = false;
+            const zone = document.getElementById(side === 'left' ? 'stickZoneL' : 'stickZoneR');
+            const knob = document.getElementById(side === 'left' ? 'stickKnobL' : 'stickKnobR');
+            if (zone) zone.classList.remove('active');
+            if (knob) knob.style.transform = '';
+          });
+          act('release_all');
+        }
+
+        function sendStick(side, x, y, active, force = false) {
+          const st = stickDragState[side];
+          const now = performance.now();
+          if (!force && active && (now - st.lastSent) < 42) return;
+          st.lastSent = now;
+          fetch('/api/action', {
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({ action:'stick', stick: side, x: Number(x.toFixed(3)), y: Number(y.toFixed(3)), active })
+          }).catch(() => {});
         }
 
         function startHoldKey(key, el) {
@@ -1537,18 +2663,103 @@ public final class NativeLANWebServer: @unchecked Sendable {
             act('release', { key });
           }
           if (padUnlocked) {
-            document.getElementById('padLockLabel').textContent = '🟢 遠端操控已啟用（支援長按）';
+            document.getElementById('padLockLabel').textContent = '🟢 完整 DualSense 已啟用（全按鍵長按 + 雙搖桿拖曳）';
+          }
+        }
+
+        function initStickZone(zoneId, knobId, readId, side) {
+          const zone = document.getElementById(zoneId);
+          const knob = document.getElementById(knobId);
+          const read = document.getElementById(readId);
+          if (!zone || !knob) return;
+          const maxR = 36;
+          const updateFromEvent = (e) => {
+            const rect = zone.getBoundingClientRect();
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            let dx = e.clientX - cx;
+            let dy = e.clientY - cy;
+            const dist = Math.hypot(dx, dy);
+            if (dist > maxR) {
+              dx = dx / dist * maxR;
+              dy = dy / dist * maxR;
+            }
+            knob.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+            const nx = Math.max(-1, Math.min(1, dx / maxR));
+            const ny = Math.max(-1, Math.min(1, dy / maxR));
+            if (read) read.textContent = formatStickPolar(nx, -ny);
+            sendStick(side, nx, ny, true);
+          };
+          zone.addEventListener('pointerdown', (e) => {
+            if (!padUnlocked) return;
+            e.preventDefault();
+            stickDragState[side].active = true;
+            zone.classList.add('active');
+            try { zone.setPointerCapture(e.pointerId); } catch (_) {}
+            updateFromEvent(e);
+          });
+          zone.addEventListener('pointermove', (e) => {
+            if (!stickDragState[side].active) return;
+            e.preventDefault();
+            updateFromEvent(e);
+          });
+          const endStick = (e) => {
+            if (!stickDragState[side].active) return;
+            stickDragState[side].active = false;
+            zone.classList.remove('active');
+            knob.style.transform = '';
+            if (read) read.textContent = '中立';
+            sendStick(side, 0, 0, false, true);
+            try { zone.releasePointerCapture(e.pointerId); } catch (_) {}
+          };
+          zone.addEventListener('pointerup', endStick);
+          zone.addEventListener('pointercancel', endStick);
+        }
+
+        function syncLiveGamepadState(s5) {
+          if (!s5) return;
+          const liveKeys = new Set((s5.keys || []).map(k => String(k).toLowerCase()));
+          if ((s5.l2 || 0) > 0.05) liveKeys.add('l2');
+          if ((s5.r2 || 0) > 0.05) liveKeys.add('r2');
+          document.querySelectorAll('#remotePad button[data-key]').forEach(btn => {
+            const k = btn.dataset.key;
+            const isOn = liveKeys.has(k) || (k === 'focus' && liveKeys.has('l3') && liveKeys.has('r3'));
+            btn.classList.toggle('live-on', isOn);
+          });
+          const maxR = 34;
+          if (!stickDragState.left.active) {
+            const lx = Number(s5.lx || 0), ly = Number(s5.ly || 0);
+            const knobL = document.getElementById('stickKnobL');
+            const readL = document.getElementById('stickReadL');
+            if (knobL) knobL.style.transform = `translate(${(lx * maxR).toFixed(1)}px, ${(ly * maxR).toFixed(1)}px)`;
+            if (readL) readL.textContent = formatStickPolar(lx, -ly);
+          }
+          if (!stickDragState.right.active) {
+            const rx = Number(s5.rx || 0), ry = Number(s5.ry || 0);
+            const knobR = document.getElementById('stickKnobR');
+            const readR = document.getElementById('stickReadR');
+            if (knobR) knobR.style.transform = `translate(${(rx * maxR).toFixed(1)}px, ${(ry * maxR).toFixed(1)}px)`;
+            if (readR) readR.textContent = formatStickPolar(rx, -ry);
           }
         }
 
         function initRemotePad() {
           document.querySelectorAll('#remotePad button[data-key]').forEach(btn => {
             const key = btn.dataset.key;
-            btn.addEventListener('pointerdown', e => { e.preventDefault(); startHoldKey(key, btn); });
-            btn.addEventListener('pointerup', e => { e.preventDefault(); stopHoldKey(key, btn); });
-            btn.addEventListener('pointerleave', () => stopHoldKey(key, btn));
+            btn.addEventListener('pointerdown', e => {
+              e.preventDefault();
+              try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+              startHoldKey(key, btn);
+            });
+            btn.addEventListener('pointerup', e => {
+              e.preventDefault();
+              stopHoldKey(key, btn);
+              try { btn.releasePointerCapture(e.pointerId); } catch (_) {}
+            });
             btn.addEventListener('pointercancel', () => stopHoldKey(key, btn));
           });
+          initStickZone('stickZoneL', 'stickKnobL', 'stickReadL', 'left');
+          initStickZone('stickZoneR', 'stickKnobR', 'stickReadR', 'right');
         }
         initRemotePad();
 
@@ -1566,16 +2777,23 @@ public final class NativeLANWebServer: @unchecked Sendable {
           document.querySelectorAll('[data-mtab]').forEach(el => {
             el.classList.toggle('on', el.dataset.mtab === tab);
           });
+          if (tab === 'tree') {
+            renderTree();
+            requestAnimationFrame(drawVerticalWires);
+          }
         }
 
         function setMobileVideo(mode) {
           mobileVideoMode = mode;
-          document.getElementById('mVidPS5').classList.toggle('on', mode === 'ps5');
-          document.getElementById('mVidDepth').classList.toggle('on', mode === 'depth');
-          document.getElementById('mVidHide').classList.toggle('on', mode === 'hide');
-          document.getElementById('mDockWrap').classList.toggle('hidden', mode === 'hide');
-          if (mode !== 'hide') refreshImages();
+          document.getElementById('mVidPS5')?.classList.toggle('on', mode === 'ps5');
+          document.getElementById('mVidHide')?.classList.toggle('on', mode === 'hide');
+          document.getElementById('mDockWrap')?.classList.toggle('hidden', mode === 'hide');
+          syncLiveStream();
         }
+
+        let treeCompact = false;
+        let wireMode = 'active'; // 'active' | 'all' | 'off'
+        let lastStagesCache = [];
 
         function toggleActiveOnly() {
           activeOnly = !activeOnly;
@@ -1583,23 +2801,84 @@ public final class NativeLANWebServer: @unchecked Sendable {
           renderTree();
         }
 
+        function toggleTreeCompact() {
+          treeCompact = !treeCompact;
+          const btn = document.getElementById('btnTreeCompact');
+          const vp = document.getElementById('treeViewport');
+          if (btn) btn.classList.toggle('on', treeCompact);
+          if (vp) vp.classList.toggle('compact', treeCompact);
+          requestAnimationFrame(drawVerticalWires);
+        }
+
+        function cycleWireMode() {
+          wireMode = (wireMode === 'active') ? 'all' : (wireMode === 'all' ? 'off' : 'active');
+          const btn = document.getElementById('btnTreeWires');
+          if (btn) {
+            const lbl = wireMode === 'active' ? '啟用' : (wireMode === 'all' ? '全部' : '關閉');
+            btn.textContent = `🔌 動態連線: ${lbl}`;
+            btn.classList.toggle('on', wireMode !== 'off');
+          }
+          requestAnimationFrame(drawVerticalWires);
+        }
+
         function selectNode(id) {
           selectedNodeId = (selectedNodeId === id) ? null : id;
           renderTree();
           updateInspector();
+          requestAnimationFrame(drawVerticalWires);
         }
+
+        function jumpToNode(id, ev) {
+          if (ev) ev.stopPropagation();
+          if (!id) return;
+          if (activeOnly && (!lastNodesMap[id] || !lastNodesMap[id].active)) {
+            activeOnly = false;
+            document.getElementById('btnActiveOnly')?.classList.remove('on');
+          }
+          selectedNodeId = id;
+          renderTree();
+          updateInspector();
+          requestAnimationFrame(() => {
+            drawVerticalWires();
+            const el = document.querySelector(`.node[data-nid="${id}"]`);
+            if (el) el.scrollIntoView({ behavior:'smooth', block:'center' });
+          });
+        }
+
         function closeInspector() {
           selectedNodeId = null;
           renderTree();
           updateInspector();
+          requestAnimationFrame(drawVerticalWires);
         }
 
         function esc(s) {
           return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
         }
 
+        function formatStickPolar(x, y) {
+          const fx = Number(x || 0), fy = Number(y || 0);
+          const r = Math.min(1, Math.hypot(fx, fy));
+          if (r < 0.03) return '中立 (r=0.00)';
+          let deg = Math.round(Math.atan2(fx, fy) * 180 / Math.PI);
+          if (deg < 0) deg += 360;
+          return `${deg}° • r=${r.toFixed(2)}`;
+        }
+
+        function formatBlockStat(bs, statId, active) {
+          const entry = (bs && statId) ? bs[statId] : null;
+          const hz = entry ? Number(entry.hz || 0) : 0;
+          const count = entry ? Number(entry.count || 0) : 0;
+          if (!active && hz === 0) {
+            return count > 0 ? `待機 • ${count}次` : '待機';
+          }
+          const hzStr = hz >= 1 ? hz.toFixed(1) : (hz > 0 ? hz.toFixed(2) : '0.0');
+          return `${hzStr}Hz • ${count}次`;
+        }
+
         function buildStages(st) {
           const t = st.tree || {};
+          const bs = st.blockStats || {};
           const s1 = t.s1 || {};
           const s2 = t.s2 || {};
           const s3 = t.s3 || {};
@@ -1607,282 +2886,521 @@ public final class NativeLANWebServer: @unchecked Sendable {
           const s5 = t.s5 || {};
           const j = st.jev || {};
           const br = s4.activeBranch || '';
-          const hpText = (s1.healthPct >= 0) ? `HP ${s1.healthPct}% / SP ${s1.staminaPct >= 0 ? s1.staminaPct + '%' : '-'}` : 'HUD 隱藏';
+          const hpBarStr = (typeof s1.healthBars === 'number' && s1.healthBars >= 0)
+            ? `${'■'.repeat(Math.min(3, s1.healthBars))}${'□'.repeat(Math.max(0, (s1.healthMaxBars || 2) - s1.healthBars))} ${s1.healthBars}/${s1.healthMaxBars}格 (${Number(s1.healthBarsFloat || 0).toFixed(1)}格${s1.healthCritical ? ' 紅血' : ''})`
+            : '滿血(隱藏)';
+          const hpText = `HP ${hpBarStr} / SP ${s1.staminaPct >= 0 ? s1.staminaPct + '%' : '-'}`;
           const starText = s1.wantedStars > 0 ? '★'.repeat(Math.min(6, s1.wantedStars)) : '無通緝';
           const audioAlert = s1.audioGunshot || s1.audioSiren || s1.audioVoice;
           const keysArr = s5.keys || [];
 
-          return [
+          if (st.pureCloudMode) {
+            const c = st.cloudActionChunk || {};
+            const hasChunk = !!c.skill;
+            const ageSec = hasChunk && c.receivedAtEpochSec ? Math.max(0, (Date.now() / 1000) - Number(c.receivedAtEpochSec)) : 999;
+            const isFresh = hasChunk && ageSec <= 1.2;
+            const latMs = Number(st.cloudActionLatencyMs || 0);
+            const depthL = (typeof s1.depthLeft === 'number') ? s1.depthLeft.toFixed(2) : '-';
+            const depthC = (typeof s1.depthCenter === 'number') ? s1.depthCenter.toFixed(2) : '-';
+            const depthR = (typeof s1.depthRight === 'number') ? s1.depthRight.toFixed(2) : '-';
+            return [
+              {
+                idx:'T1', title:'PS5 60Hz 串流 ＋ 極輕量安全感測', sub:'光流／Depth 緊急防撞', tint:'#22d3ee', decoupled:false,
+                flowLabel:'↓ 壓縮關鍵幀送往 Cloud Flash 視覺路由',
+                nodes:[
+                  {
+                    id:'pc_t1', code:'CL01', icon:'🎮', title:'PS5 串流 + 安全感測', badge: st.connected ? `${st.videoFPS||0} FPS` : '未連線',
+                    l1: `Depth L=${depthL} C=${depthC} R=${depthR}`,
+                    l2: s1.frontCollision ? '⚠️ 前方緊急防撞預警' : '通路開闊 • 已停用本地 S1/S2',
+                    statText: `${st.videoRes || '-'} • YOLO ${s1.objCount || 0} 物件`,
+                    tint:'#22d3ee', active: !!st.connected,
+                    inText: `串流: ${st.videoRes||'-'} @ ${st.videoFPS||0} FPS\n連線: ${st.connected ? '已連線' : '未連線'}`,
+                    outText: `Depth開闊度: L=${depthL} C=${depthC} R=${depthR}\n緊急防撞: ${s1.frontCollision ? '觸發' : '正常'}`,
+                    next:[{ to:'pc_t2', cond:'2–3Hz 送圖推論', active: !!st.connected }, { to:'pc_t4', cond:'緊急防撞直通', active: !!s1.frontCollision }]
+                  }
+                ]
+              },
+              {
+                idx:'T2', title:'Cloud Flash 視覺路由 (2–3Hz)', sub:'Gemini Flash Action Chunk', tint:'#3b82f6', decoupled:false,
+                flowLabel:'↓ 輸出動作塊至 60Hz 仲裁層 • 異步同步反思',
+                nodes:[
+                  {
+                    id:'pc_t2', code:'CL02', icon:'☁️', title:'Cloud Flash 動作塊', badge: `${latMs}ms`,
+                    l1: hasChunk ? `scene=${c.sceneState||'-'} • hint=${c.promptHint||'-'} • skill=${c.skill||'-'}` : '等待雲端動作塊...',
+                    l2: hasChunk ? `steer=${Number(c.steer||0).toFixed(2)} thr=${Number(c.throttle||0).toFixed(2)} brk=${Number(c.brake||0).toFixed(2)} btn=${c.holdButton||'none'}` : '尚未收到動作塊',
+                    statText: c.reasonZh ? `💬 ${c.reasonZh}` : '2–3Hz 視覺路由待命',
+                    tint:'#3b82f6', active: isFresh,
+                    inText: `目標: ${st.shortTermGoal || '-'}\n狀態: ${s1.cvMode || '-'}`,
+                    outText: `sceneState: ${c.sceneState||'-'}\npromptHint: ${c.promptHint||'-'}\nskill: ${c.skill||'-'}\nsteer=${c.steer||0} thr=${c.throttle||0} brk=${c.brake||0} btn=${c.holdButton||'none'}\nreason: ${c.reasonZh||'-'}`,
+                    next:[{ to:'pc_t4', cond:'Action Chunk 執行', active: isFresh }, { to:'pc_t3', cond:'0.15Hz 戰略稽核', active: !!st.aiRunning }]
+                  }
+                ]
+              },
+              {
+                idx:'T3', title:'Cloud Thinking 糾錯與長程規劃', sub:'0.15Hz 戰略反思', tint:'#a855f7', decoupled:true,
+                flowLabel:'↓ 異步反思與糾錯建議回授',
+                nodes:[
+                  {
+                    id:'pc_t3', code:'CL03', icon:'🧠', title:'Cloud Thinking 規劃', badge: '0.15Hz',
+                    l1: `🎯 目標：${st.shortTermGoal || '自由探索'}`,
+                    l2: `🧠 診斷：${st.metaDiagnosis || '監控中...'}`,
+                    statText: st.metaHandling || '雲端長程規劃',
+                    tint:'#a855f7', active: !!(st.metaDiagnosis || st.aiRunning),
+                    inText: `長期目標: ${st.longTermGoal || '-'}\n短期目標: ${st.shortTermGoal || '-'}`,
+                    outText: `診斷: ${st.metaDiagnosis || '-'}\n處置: ${st.metaHandling || '-'}`,
+                    next:[{ to:'pc_t4', cond:'修正參數回授', active: !!st.metaDiagnosis }]
+                  }
+                ]
+              },
+              {
+                idx:'T4', title:'本地 60Hz 執行仲裁層 (Arbiter)', sub:'EMA 平滑 + >1.2s 安全歸零', tint:'#34d399', decoupled:false,
+                flowLabel:'',
+                nodes:[
+                  {
+                    id:'pc_t4', code:'CL04', icon:'🛡️', title:'60Hz Arbiter 輸出', badge: `${st.aiFPS || 0}Hz`,
+                    l1: isFresh ? `🟢 FRESH (${ageSec.toFixed(2)}s ≤ 1.2s • EMA 平滑)` : (hasChunk ? `🟠 STALE FALLBACK (${ageSec.toFixed(2)}s > 1.2s • 歸零)` : '⚪ 待命歸零'),
+                    l2: `🎮 ${st.txSummary || '歸零待命'}`,
+                    statText: keysArr.length ? `按鍵: ${keysArr.join(', ')}` : 'R1/步行安全閘保護中',
+                    tint: isFresh ? '#34d399' : '#fb923c', active: !!st.aiRunning,
+                    inText: `雲端動作塊新鮮度: ${isFresh ? 'FRESH' : 'STALE (>1.2s 歸零)'}\n年齡: ${hasChunk ? ageSec.toFixed(2) + 's' : '無'}`,
+                    outText: `TX: ${st.txSummary || '歸零'}\n按鍵: ${keysArr.join(', ') || '無'}`,
+                    next:[]
+                  }
+                ]
+              }
+            ];
+          }
+
+          const tg = st.moduleToggles || {};
+          const fsmOn = (k) => tg[k] !== false;
+          const promptBtn = s1.hudPromptBtn || 'none';
+          const hasPrompt = promptBtn !== 'none';
+          const aiActive = !!st.aiRunning && !s4.humanTakeover;
+          const jevActive = aiActive && fsmOn('enableLocalS1Jev');
+          const cloudActive = !!s2.cloudAllowed && fsmOn('enableCloudS3Auditor') && (s2.cloudCalls || 0) > 0;
+          const fsmActive = aiActive && !!st.connected;
+          const onFootAct = fsmOn('enableFSMOnFoot') && aiActive && br === 'on_foot_cv';
+          const drivingAct = fsmOn('enableFSMDriving') && aiActive && br === 'driving';
+          const reflexAct = fsmOn('enableFSMInteractQTE') && (br === 'reflex_interrupt' || !!s3.qteActive || !!s3.watchdogActive);
+          const menuAct = fsmOn('enableFSMMenuCutscene') && aiActive && (br === 'menu_ocr' || br === 'cutscene_dialogue');
+          const combatAct = fsmOn('enableFSMCombat') && aiActive && br === 'combat';
+          const wantedAct = fsmOn('enableFSMWantedEvasion') && aiActive && br === 'wanted_evasion';
+          const humanAct = br === 'human_takeover' || !!s4.humanTakeover;
+          const r2GateAct = aiActive && !!s5.r2GateEnabled && (!!s5.r2Blocked || (s5.l2 || 0) > 0.02 || (s5.r2 || 0) > 0.02);
+          const lstickAct = Math.abs(s5.lx || 0) > 0.031 || Math.abs(s5.ly || 0) > 0.031;
+          const rstickAct = Math.abs(s5.rx || 0) > 0.031 || Math.abs(s5.ry || 0) > 0.031;
+          const trigAct = (s5.l2 || 0) > 0.02 || (s5.r2 || 0) > 0.02;
+          const btnAct = keysArr.length > 0;
+          const anyActionOut = [
+            { to:'r2Gate', cond:'R2/L2/R1 硬夾檢查', active: r2GateAct },
+            { to:'lstick', cond:'左搖桿方向輸出', active: lstickAct },
+            { to:'rstick', cond:'右搖桿視角/勾鎖', active: rstickAct },
+            { to:'triggers', cond:'板機油門/煞車', active: trigAct },
+            { to:'buttons', cond:'按鍵封包送出', active: btnAct }
+          ];
+
+          const rawStages = [
             {
-              idx:'01', title:'感知輸入', sub:'Perception', tint:'#22d3ee',
+              idx:'01', title:'感知匯流', sub:'ANE / CPU / VLM', tint:'#22d3ee', decoupled:false,
+              flowLabel:'↓ 視覺特徵 / HUD / 音訊 / VLM 匯流至大腦',
               nodes:[
                 {
-                  id:'video', icon:'📺', title:'H.264 視訊流', tint:'#22d3ee',
+                  id:'video', code:'IN01', statId:'video', icon:'📺', title:'H.264 視訊流', tint:'#22d3ee',
                   active: !!st.connected && (s1.videoFps || 0) > 0,
                   badge: `${s1.videoFps || 0} FPS`,
                   l1: s1.videoRes || '待命',
-                  l2: st.connected ? 'PS5 串流即時解碼' : '尚未連線 PS5',
+                  l2: st.connected ? 'PS5 串流零拷貝解碼' : '尚未連線 PS5',
                   inText: `連線狀態: ${st.connected ? '已連線' : '未連線'}\n解析度: ${s1.videoRes || '-'}`,
-                  outText: `輸出幀率: ${s1.videoFps || 0} FPS\n提供給 Swift S0 / ANE Depth / YOLO / VLM`
+                  outText: `輸出幀率: ${s1.videoFps || 0} FPS`,
+                  next:[{ to:'jevFast', cond:'零拷貝畫格特徵', active: !!st.connected && jevActive }]
                 },
                 {
-                  id:'swiftS0', icon:'⚡', title:'Swift S0 狀態', tint:'#2dd4bf',
-                  active: !!st.connected && (s1.s0ExtractUs || 0) > 0,
-                  badge: `${s1.s0Mode || '-'} ${s1.s0Conf || 0}%`,
-                  l1: `特徵 ${s1.s0ExtractUs || 0}µs • 推論 ${s1.s0InferUs || 0}µs`,
-                  l2: s1.minimapHasDest ? `GPS: ${s1.minimapDest}` : '小地圖無導航線',
-                  inText: `256×256 畫面 + 小地圖 ROI\n導航線: ${s1.minimapHasDest ? s1.minimapDest : '無'}`,
-                  outText: `模式判斷: ${s1.s0Mode || '-'} (${s1.s0Conf || 0}%)\n延遲: ${(s1.s0ExtractUs||0)+(s1.s0InferUs||0)}µs`
+                  id:'depth_yolo', code:'CV01', statId:'yolo', icon:'🎯', title:'Depth + YOLO (ANE)', tint:'#fb923c',
+                  active: (!!s1.depthAvail && !!s1.depthEnabled) || (!!s1.yoloEnabled && (s1.yoloCount || 0) > 0),
+                  badge: `${s1.yoloCount || 0}件 • D:${s1.depthHz||0}Hz`,
+                  l1: s1.depthAvail ? `3D L:${s1.depthL}% C:${s1.depthC}% R:${s1.depthR}%` : 'Depth 0Hz/待命',
+                  l2: `YOLO ${s1.yoloHz||0}Hz • ${s1.charDetected ? '主角在畫面中' : '無站立主角'}`,
+                  inText: `狀態查表控頻: Depth ${s1.depthHz||0}Hz / YOLO ${s1.yoloHz||0}Hz`,
+                  outText: `物件: ${s1.yoloCount||0} • 碰撞風險: ${s1.collision ? '高' : '安全'}`,
+                  next:[
+                    { to:'jevFast', cond:'物件 + 3D 開闊度', active: jevActive && ((!!s1.depthAvail && !!s1.depthEnabled) || !!s1.yoloEnabled) },
+                    { to:'br_driving', cond:'E2 緊急防撞直通', active: drivingAct && !!s1.collision }
+                  ]
                 },
                 {
-                  id:'depth3d', icon:'🛣️', title:'Depth 3D (ANE)', tint:'#38bdf8',
-                  active: !!s1.depthAvail && !!s1.depthEnabled,
-                  badge: s1.depthAvail ? `${s1.depthMs || 0}ms` : '待命',
-                  l1: s1.depthAvail ? `L:${s1.depthL}% C:${s1.depthC}% R:${s1.depthR}%` : '尚未啟用',
-                  l2: s1.collision ? '⚠️ 前方高碰撞風險' : `排程 ${s1.depthHz || 0}Hz`,
-                  inText: `動態排程: ${s1.depthEnabled ? (s1.depthHz + 'Hz') : '暫停'}`,
-                  outText: `左/中/右暢通度: ${s1.depthL||0}% / ${s1.depthC||0}% / ${s1.depthR||0}%\n碰撞警示: ${s1.collision ? '高風險' : '安全'}`
+                  id:'hud', code:'IN02', statId:'hud', icon:'❤️', title:'HUD / 通緝 / 互動提示', tint: hasPrompt ? '#ef4444' : '#f43f5e',
+                  active: !!s1.hudActive || hasPrompt || (!!st.connected && (s1.healthPct >= 0 || s1.wantedStars > 0 || (s1.edgeThreat && s1.edgeThreat !== 'none'))),
+                  badge: hasPrompt ? `⚡${promptBtn.toUpperCase()}` : starText,
+                  l1: `${hpText} • 提示:${promptBtn}`,
+                  l2: hasPrompt ? (s1.hudPromptText || '偵測到中間互動提示(E1)') : (s1.edgeThreat || '無邊緣威脅'),
+                  inText: `合併原 HUD/通緝 + 畫面中間互動提示(QTE) ROI`,
+                  outText: `血量/精力: ${hpText}\n通緝星: ${s1.wantedStars||0}★\n中間提示: ${promptBtn} (${s1.hudPromptText||'-'})`,
+                  next:[
+                    { to:'jevFast', cond:'血量/通緝/提示語意', active: jevActive && (!!s1.hudActive || hasPrompt) },
+                    { to:'br_reflex', cond:'E1 互動/QTE 搶佔', active: hasPrompt && reflexAct }
+                  ]
                 },
                 {
-                  id:'yolo', icon:'🎯', title:'YOLO11n 物件', tint:'#fb923c',
-                  active: !!s1.yoloEnabled && (s1.yoloCount || 0) > 0,
-                  badge: `${s1.yoloCount || 0} 件`,
-                  l1: `延遲 ${s1.yoloMs || 0}ms • ${s1.yoloHz || 0}Hz`,
-                  l2: s1.charDetected ? '✅ 主角在畫面中' : '未偵測到站立主角',
-                  inText: `排程: ${s1.yoloEnabled ? (s1.yoloHz + 'Hz') : '暫停'}`,
-                  outText: `偵測物件數: ${s1.yoloCount || 0}\n主角偵測: ${s1.charDetected ? '是' : '否'}`
-                },
-                {
-                  id:'hud', icon:'❤️', title:'HUD / 通緝', tint:'#f43f5e',
-                  active: !!st.connected && (s1.healthPct >= 0 || s1.wantedStars > 0 || s1.minimapHasDest),
-                  badge: starText,
-                  l1: hpText,
-                  l2: s1.edgeThreat || '無邊緣威脅',
-                  inText: `左上血條/精力 ROI + 右上通緝星 ROI`,
-                  outText: `血量/精力: ${hpText}\n通緝星數: ${s1.wantedStars || 0}\n邊緣威脅: ${s1.edgeThreat || '無'}`
-                },
-                {
-                  id:'audio', icon:'🔊', title:'3類環境音訊', tint:'#eab308',
-                  active: !!s1.audioEnabled && audioAlert,
+                  id:'audio', code:'IN03', statId:'audio', icon:'🔊', title:'環境音訊感知', tint:'#eab308',
+                  active: !!s1.audioActive,
                   badge: audioAlert ? (s1.audioDir || '警示') : (s1.audioEnabled ? '監聽' : '靜音'),
                   l1: s1.audioSummary || '環境安靜',
-                  l2: `槍聲:${s1.audioGunshot?'⚠️':'-'} 警笛:${s1.audioSiren?'🚨':'-'} 人聲:${s1.audioVoice?'🗣️':'-'}`,
-                  inText: `Chiaki 48kHz 立體聲 Goertzel DFT`,
-                  outText: `摘要: ${s1.audioSummary || '無'}\n方向: ${s1.audioDir || '無'}`
-                }
-              ]
-            },
-            {
-              idx:'02', title:'語意與長期思考', sub:'VLM + S2/S3', tint:'#a855f7',
-              nodes:[
+                  l2: `槍聲:${s1.audioGunshot?'⚠️E3':'-'} 警笛:${s1.audioSiren?'🚨E3':'-'} 人聲:${s1.audioVoice?'🗣️':'-'}`,
+                  inText: `Chiaki 48kHz 立體聲 Goertzel DFT（直通 Jev 與 E3 緊急中斷）`,
+                  outText: `摘要: ${s1.audioSummary || '安靜'}\n方向: ${s1.audioDir || '無'}`,
+                  next:[
+                    { to:'jevFast', cond:'環境聲景語意', active: !!s1.audioActive && jevActive },
+                    { to:'br_combat', cond:'E3 槍聲搶佔', active: !!s1.audioGunshot && combatAct },
+                    { to:'br_wanted', cond:'E3 警笛逃逸', active: !!s1.audioSiren && wantedAct }
+                  ]
+                },
                 {
-                  id:'localVLM', icon:'👁️', title:'本地 VLM (S2)', tint:'#c084fc',
+                  id:'localVLM', code:'CV04', statId:'localVLM', icon:'👁️', title:'本地 VLM (純看圖描述)', tint:'#c084fc',
                   active: !!s2.localVLMActive,
-                  badge: s2.localVLMMs ? `${s2.localVLMMs}ms` : '待命',
+                  badge: s2.localVLMSceneState ? `${s2.localVLMSceneState} ${Math.round(s2.localVLMMs||0)}ms` : '待命',
                   l1: s2.localVLMObs || s2.localVLMStatus || '待命中',
-                  l2: s2.localVLMInput || 'Qwen2.5-VL-3B-6bit',
-                  inText: `輸入戰術圖: ${s2.localVLMInput || '4合1 戰術圖 (主畫面+小地圖+HUD+前幀)'}`,
-                  outText: `狀態: ${s2.localVLMStatus || '-'}\n觀察: ${s2.localVLMObs || '尚無輸出'}`
-                },
-                {
-                  id:'system2', icon:'🧠', title:'System 2 目標', tint:'#a855f7',
-                  active: !!st.metaEnabled,
-                  badge: `${s2.sys2Progress || 0}%`,
-                  l1: st.microGoal || st.shortTermGoal || '尚無微目標',
-                  l2: `${s2.sys2Status || '-'} • 卡住 ${s2.sys2Stuck || 0}%`,
-                  progress: (s2.sys2Progress || 0) / 100,
-                  inText: `長期: ${st.longTermGoal || '-'}\n短期: ${st.shortTermGoal || '-'}\n來源: ${s2.sys2Source || '-'}`,
-                  outText: `微目標: ${st.microGoal || '-'}\n思考: ${st.microThought || '-'}\n進度: ${s2.sys2Progress || 0}%`
-                },
-                {
-                  id:'cloudS3', icon:'☁️', title:'雲端稽核 (S3)', tint:'#60a5fa',
-                  active: !!s2.cloudAllowed && (s2.cloudCalls || 0) > 0,
-                  badge: s2.cloudAllowed ? `${s2.cloudCalls || 0} 次` : '純本地',
-                  l1: s2.cloudHandling || (s2.cloudAllowed ? '待命稽核' : '已關閉雲端'),
-                  l2: s2.cloudDiagnosis || '6 問事實核對器',
-                  inText: `雲端模式: ${s2.cloudAllowed ? '啟用（限速保護）' : '停用（純本地）'}`,
-                  outText: `診斷: ${s2.cloudDiagnosis || '-'}\n處置: ${s2.cloudHandling || '-'}`
+                  l2: `384px 純描述（不寫微目標）• 提示:${s2.localVLMCenterPrompt||'none'}`,
+                  inText: `純主畫面 384px JPEG（無目標污染）`,
+                  outText: `場景錨點: ${s2.localVLMSceneState||'-'}\n中間提示: ${s2.localVLMCenterPrompt||'none'}\n純描述: ${s2.localVLMObs||'尚無'}`,
+                  next:[
+                    { to:'jevFast', cond:'場景錨點 + 純視覺描述', active: !!s2.localVLMActive && jevActive },
+                    { to:'cloudS3', cond:'Before/After 畫面記錄', active: !!s2.localVLMActive && cloudActive }
+                  ]
                 }
               ]
             },
             {
-              idx:'03', title:'即時決策與路由', sub:'Fast Decision', tint:'#3b82f6',
+              idx:'02', title:'大腦整合與反思', sub:'Jev 總指揮 + Before/After', tint:'#3b82f6', decoupled:false,
+              flowLabel:'↓ 鎖定 S0 狀態機 & 下發制式微目標',
               nodes:[
                 {
-                  id:'qte', icon:'🚨', title:'QTE 反射 (S0)', tint:'#ef4444',
-                  active: !!s3.qteActive,
-                  badge: s3.qteActive ? (s3.qteType || '觸發') : '待命',
-                  l1: s3.qteActive ? (s3.qteStatus || 'QTE 執行中') : '無 QTE 提示',
-                  l2: '最高優先級反射攔截',
-                  inText: `畫面按鈕提示偵測 (□ / △ / ✕ / ○)`,
-                  outText: s3.qteActive ? `立即觸發: ${s3.qteStatus}` : '未觸發'
+                  id:'jevFast', code:'AI03', statId:'jevFast', icon:'⚡', title:'本地 Jev (S1 總指揮)', tint:'#3b82f6',
+                  active: jevActive,
+                  badge: fsmOn('enableLocalS1Jev') ? `${s3.slowMs || 0}ms` : '已關閉',
+                  l1: `狀態: ${s2.committedFSM || '-'} • ${s2.committedMicroGoal || st.microGoal || '待命'}`,
+                  l2: j.situation ? `認知:${j.situation} • 鍵:${j.button}` : (st.localJevHealth || '-'),
+                  inText: `吃進: VLM純描述 + HUD/提示 + YOLO + 音訊 + 3s身體回報 + 上輪Before/After + 雲端建議`,
+                  outText: `鎖定狀態機: ${s2.committedFSM || '-'}\n制式微目標: ${s2.committedMicroGoal || st.microGoal || '-'}\n來源: ${s2.committedSource || '-'}`,
+                  next:[
+                    { to:'fsm', cond:`鎖定 ${s2.committedFSM || '狀態機'}`, active: jevActive && fsmActive },
+                    { to:'cloudS3', cond:'決策樣本送反思', active: jevActive && cloudActive }
+                  ]
                 },
                 {
-                  id:'watchdog', icon:'🐕', title:'卡死看門狗', tint:'#f97316',
-                  active: !!s3.watchdogActive,
-                  badge: `${s3.stuckSec || 0}s`,
-                  l1: s3.watchdogMsg || '移動正常',
-                  l2: s3.watchdogActive ? '執行倒車／轉向脫困' : '監控畫面變化率',
-                  inText: `低變化持續秒數: ${s3.stuckSec || 0}s`,
-                  outText: s3.watchdogActive ? `脫困動作: ${s3.watchdogMsg}` : '正常通行'
-                },
-                {
-                  id:'s0Judge', icon:'⚖️', title:'S0 駕駛判定', tint:'#2dd4bf',
-                  active: !!s3.confirmedDriving || (s1.s0Conf || 0) > 60,
-                  badge: s3.confirmedDriving ? '開車中' : '非開車',
-                  l1: `Swift S0: ${s1.s0Mode || '-'} (${s1.s0Conf || 0}%)`,
-                  l2: s3.confirmedDriving ? '已鎖定開車分支' : '站立主角否決保護',
-                  inText: `S0 特徵 + 主角偵測(${s1.charDetected?'站立':'無'})`,
-                  outText: `確認開車: ${s3.confirmedDriving ? '是' : '否'}`
-                },
-                {
-                  id:'fsm', icon:'🧭', title:'情境路由 FSM', tint:'#60a5fa',
-                  active: !!st.aiRunning || !!st.connected,
-                  badge: s3.situationZh || '待命',
-                  l1: `路由: ${s3.activeRoute || '-'}`,
-                  l2: `S1 ${s3.fastMs || 0}ms • Jev ${s3.slowMs || 0}ms`,
-                  inText: `多層感知匯流 + S2/S3 目標`,
-                  outText: `目前情境: ${s3.situationZh || '-'}\n路由路徑: ${s3.activeRoute || '-'}`
-                },
-                {
-                  id:'jevFast', icon:'⚡', title:'本地 Jev (S1)', tint:'#3b82f6',
-                  active: !!j.situation || !!j.intent,
-                  badge: `${s3.slowMs || 0}ms`,
-                  l1: j.situation ? `[${j.scene || '-'}] ${j.situation}` : 'Jev 待命中',
-                  l2: j.intent ? `→ ${j.intent} (${j.throttle}/${j.steer}/${j.button})` : st.localJevHealth || '-',
-                  inText: `L1 場景 → L2 細分動作\n健康狀態: ${st.localJevHealth || '-'}`,
-                  outText: `場景: ${j.scene || '-'}\n情勢: ${j.situation || '-'}\n意圖: ${j.intent || '-'}\n指令: 油門=${j.throttle||'-'} 轉向=${j.steer||'-'} 按鍵=${j.button||'-'}`
-                },
-                {
-                  id:'hz', icon:'⏱️', title:'動態頻率調度', tint:'#818cf8',
-                  active: (s3.vlmFps || 0) > 0,
-                  badge: `${s3.vlmFps || 0} Hz`,
-                  l1: s3.vlmFpsReason || '依緊急程度動態調頻',
-                  l2: `Depth ${s1.depthHz||0}Hz / YOLO ${s1.yoloHz||0}Hz`,
-                  inText: `當前緊急度與場景`,
-                  outText: `VLM 目標頻率: ${s3.vlmFps || 0} Hz\n原因: ${s3.vlmFpsReason || '-'}`
+                  id:'cloudS3', code:'AI02', statId:'cloudS3', icon:'☁️', title:'雲端 / S2 Before→After 反思', tint:'#a855f7',
+                  active: cloudActive,
+                  badge: fsmOn('enableCloudS3Auditor') ? (s2.cloudAllowed ? `${s2.cloudCalls || 0} 次` : '純本地') : '已關閉',
+                  l1: s2.latestTransition || s2.cloudHandling || '收集 (t秒VLM → 決策 → t+k秒VLM)',
+                  l2: s2.cloudDiagnosis || '非同步反思並回授下一輪 Jev',
+                  inText: `上輪對照: ${s2.latestTransition || '待收集'}\nS0身體: ${s2.s0BodySummary || '-'}`,
+                  outText: `建議回授 Jev: ${s2.cloudHandling || '-'}\n診斷: ${s2.cloudDiagnosis || '-'}`,
+                  next:[
+                    { to:'jevFast', cond:'非同步反思回授 (Feedback)', active: cloudActive && jevActive, feedback:true }
+                  ]
                 }
               ]
             },
             {
-              idx:'04', title:'執行分支', sub:'Branches', tint:'#f97316',
+              idx:'03', title:'S0 鎖定狀態機', sub:'跟 VLM 走 + E0~E3 插隊', tint:'#f97316', decoupled:false,
+              flowLabel:'↓ 60Hz 控制向量送入安全硬夾與手把輸出',
               nodes:[
-                { id:'br_human', icon:'🎮', title:'P0 實體手把接管', tint:'#22c55e', active: br === 'human_takeover' || !!s4.humanTakeover, badge: s4.physicalPad ? '已連接' : '無手把', l1: s4.humanTakeover ? '人類主控中' : '待機', l2: '實體按鍵優先覆寫', inText:'DualSense 藍牙/USB 狀態', outText: s4.humanTakeover ? '直接透傳人類操作並同步影子預測' : '待機' },
-                { id:'br_reflex', icon:'⚡', title:'P1 反射中斷', tint:'#ef4444', active: br === 'reflex_interrupt', badge: br==='reflex_interrupt'?'啟用':'待機', l1: br==='reflex_interrupt' ? (s4.branchSummary || '執行反射') : '待機', l2: 'QTE / 脫困緊急接管', inText:'QTE + Watchdog 觸發信號', outText: br==='reflex_interrupt' ? s4.branchSummary : '未啟用' },
-                { id:'br_driving', icon:'🚗', title:'開車專精', tint:'#f97316', active: br === 'driving', badge: br==='driving'?'主控':'待機', l1: br==='driving' ? (s4.branchSummary || 'S0+Depth 控車') : '待機', l2: '綠/青 GPS + 避障', inText:'小地圖 GPS + Depth 3D + S0', outText: br==='driving' ? (st.drivingExplanation || s4.branchSummary) : '待機' },
-                { id:'br_onfoot', icon:'🚶', title:'步行與 CV 互動', tint:'#22d3ee', active: br === 'on_foot_cv', badge: br==='on_foot_cv'?'主控':'待機', l1: br==='on_foot_cv' ? (s4.branchSummary || '步行探索') : '待機', l2: '依導航／探索前進', inText:'Depth + YOLO + GPS + Jev', outText: br==='on_foot_cv' ? s4.branchSummary : '待機' },
-                { id:'br_combat', icon:'🔫', title:'戰鬥閃避', tint:'#f43f5e', active: br === 'combat', badge: br==='combat'?'主控':'待機', l1: br==='combat' ? (s4.branchSummary || '戰鬥反應') : '待機', l2: '槍聲／威脅應對', inText:'槍聲偵測 + 敵人/血量', outText: br==='combat' ? s4.branchSummary : '待機' },
-                { id:'br_wanted', icon:'🚓', title:'通緝逃脫', tint:'#eab308', active: br === 'wanted_evasion', badge: br==='wanted_evasion'?'主控':'待機', l1: br==='wanted_evasion' ? (s4.branchSummary || '甩開警車') : '待機', l2: '警笛／通緝星應對', inText:'通緝星數 + 警笛方位', outText: br==='wanted_evasion' ? s4.branchSummary : '待機' },
-                { id:'br_menu', icon:'📋', title:'選單／地圖 VLM', tint:'#a855f7', active: br === 'menu_ocr', badge: br==='menu_ocr'?'主控':'待機', l1: br==='menu_ocr' ? (s4.branchSummary || '操作選單') : '待機', l2: '設定導航點／PS5選單', inText:'選單畫面 + 本地 VLM', outText: br==='menu_ocr' ? s4.branchSummary : '待機' },
-                { id:'br_cutscene', icon:'🎬', title:'過場／對話', tint:'#64748b', active: br === 'cutscene_dialogue', badge: br==='cutscene_dialogue'?'主控':'待機', l1: br==='cutscene_dialogue' ? '觀賞過場／略過' : '待機', l2: '暫停移動避免誤觸', inText:'過場／對話偵測', outText: br==='cutscene_dialogue' ? s4.branchSummary : '待機' }
+                {
+                  id:'fsm', code:'FM00', statId:'fsm', icon:'🧭', title:'S0 鎖定器 & 3s 身體回報', tint:'#60a5fa',
+                  isHub: true,
+                  active: fsmActive,
+                  badge: s2.committedFSM || s3.situationZh || '待命',
+                  l1: `微目標: ${s2.committedMicroGoal || st.microGoal || '-'}`,
+                  l2: s2.s0BodySummary || `鎖定來源: ${s2.committedSource || '-'}`,
+                  inText: `大腦鎖定: ${s2.committedFSM||'-'} (${s2.committedSource||'-'})\n緊急插隊: E0手把 / E1中間提示 / E2急煞 / E3槍聲警笛`,
+                  outText: `目前分支: ${s4.activeBranchZh || '-'}\n3秒回報: ${s2.s0BodySummary || '-'}`,
+                  next:[
+                    { to:'br_onfoot', cond:'on_foot_cv', active: onFootAct },
+                    { to:'br_driving', cond:'driving', active: drivingAct },
+                    { to:'br_reflex', cond:'E1 互動/QTE', active: reflexAct },
+                    { to:'br_menu', cond:'menu/cutscene', active: menuAct },
+                    { to:'br_combat', cond:'combat', active: combatAct },
+                    { to:'br_wanted', cond:'wanted_evasion', active: wantedAct }
+                  ]
+                },
+                { id:'br_onfoot', code:'FM01', statId:'br_onfoot', icon:'🚶', title:'步行探索 (on_foot)', tint:'#22d3ee', active: onFootAct, badge: !fsmOn('enableFSMOnFoot') ? '已關閉' : (br==='on_foot_cv'?'主控':'待機'), l1: !fsmOn('enableFSMOnFoot') ? '已永久關閉（從Jev移除）' : (br==='on_foot_cv' ? (s4.branchSummary || '步行探索') : '待機'), l2: 'Depth 5Hz / YOLO 8Hz • 禁R2', inText:'VLM鎖定 + 制式微目標', outText: br==='on_foot_cv' ? s4.branchSummary : '待機', next: anyActionOut.map(e => ({ ...e, active: onFootAct && e.active })) },
+                { id:'br_driving', code:'FM02', statId:'br_driving', icon:'🚗', title:'駕駛控車 (driving)', tint:'#f97316', active: drivingAct, badge: !fsmOn('enableFSMDriving') ? '已關閉' : (br==='driving'?'主控':'待機'), l1: !fsmOn('enableFSMDriving') ? '已永久關閉（從Jev移除）' : (br==='driving' ? (s4.branchSummary || 'S0+Depth控車') : '待機'), l2: 'Depth 15Hz / YOLO 10Hz • E2急煞', inText:'GPS + Depth 3D + S0', outText: br==='driving' ? (st.drivingExplanation || s4.branchSummary) : '待機', next: anyActionOut.map(e => ({ ...e, active: drivingAct && e.active })) },
+                { id:'br_reflex', code:'FM03', statId:'br_reflex', icon:'⚡', title:'互動 / QTE (E1)', tint:'#ef4444', active: reflexAct, badge: !fsmOn('enableFSMInteractQTE') ? '已關閉' : (reflexAct?'插隊中':'待機'), l1: !fsmOn('enableFSMInteractQTE') ? '已永久關閉（從Jev移除）' : (br==='reflex_interrupt' ? (s4.branchSummary || '執行互動/QTE') : '待機'), l2: 'Depth/YOLO 0Hz • 60Hz 獨佔', inText:'螢幕中間按鍵提示 / 勾鎖紅光 / 看門狗', outText: br==='reflex_interrupt' ? s4.branchSummary : '未觸發', next: anyActionOut.map(e => ({ ...e, active: reflexAct && e.active })) },
+                { id:'br_menu', code:'FM04', statId:'br_menu', icon:'📋', title:'選單 / 過場靜音', tint:'#a855f7', active: menuAct, badge: !fsmOn('enableFSMMenuCutscene') ? '已關閉' : (menuAct?'主控':'待機'), l1: !fsmOn('enableFSMMenuCutscene') ? '已永久關閉（從Jev移除）' : (menuAct ? (s4.branchSummary || '選單/過場') : '待機'), l2: 'Depth/YOLO 0Hz • 防誤觸', inText:'VLM 選單/過場判定', outText: menuAct ? s4.branchSummary : '待機', next: [{ to:'buttons', cond:'選單導航鍵', active: menuAct && btnAct }] },
+                { id:'br_combat', code:'FM05', statId:'br_combat', icon:'🔫', title:'戰鬥交火 (combat)', tint:'#f43f5e', active: combatAct, badge: !fsmOn('enableFSMCombat') ? '已關閉' : (combatAct?'主控':'待機'), l1: !fsmOn('enableFSMCombat') ? '已永久關閉（從Jev移除）' : (combatAct ? (s4.branchSummary || '戰鬥反應') : '待機'), l2: '預設關閉 • 可於開關啟用', inText:'槍聲偵測 + 威脅', outText: combatAct ? s4.branchSummary : '待機', next: anyActionOut.map(e => ({ ...e, active: combatAct && e.active })) },
+                { id:'br_wanted', code:'FM06', statId:'br_wanted', icon:'🚓', title:'警星逃逸 (wanted)', tint:'#eab308', active: wantedAct, badge: !fsmOn('enableFSMWantedEvasion') ? '已關閉' : (wantedAct?'主控':'待機'), l1: !fsmOn('enableFSMWantedEvasion') ? '已永久關閉（從Jev移除）' : (wantedAct ? (s4.branchSummary || '甩開警車') : '待機'), l2: '預設關閉 • 可於開關啟用', inText:'通緝星數 + 警笛', outText: wantedAct ? s4.branchSummary : '待機', next: anyActionOut.map(e => ({ ...e, active: wantedAct && e.active })) }
               ]
             },
             {
-              idx:'05', title:'安全仲裁與輸出', sub:'Arbiter & Pad', tint:'#2dd4bf',
+              idx:'04', title:'安全硬夾與輸出', sub:'60Hz DualSense', tint:'#2dd4bf', decoupled:false,
+              flowLabel:'',
               nodes:[
+                { id:'br_human', code:'KY01', statId:'br_human', icon:'🎮', title:'E0 實體手把直通', tint:'#22c55e', active: humanAct, badge: s4.physicalPad ? (s4.humanTakeover ? '直通中' : '已連') : '無手把', l1: s4.humanTakeover ? '人類最高優先直通' : '待機', l2: '跳過 AI 直接送出至 PS5', inText:'DualSense 藍牙/USB', outText: s4.humanTakeover ? '直接透傳人類操作' : '待機', next:[] },
                 {
-                  id:'arbiter', icon:'🛡️', title:'安全仲裁層', tint:'#2dd4bf',
-                  active: !!st.aiRunning || !!st.liveControl,
-                  badge: st.liveControl ? 'LIVE' : 'SHADOW',
-                  l1: s5.decisionSource || '-',
-                  l2: st.liveControl ? '實際送出至 PS5' : '影子預測（不送出）',
-                  inText: `啟用分支: ${s4.activeBranchZh || '-'}\nAI 執行: ${st.aiRunning ? '是' : '否'}`,
-                  outText: `模式: ${st.liveControl ? 'LIVE 真實操控' : 'DRY-RUN 影子預測'}\n來源: ${s5.decisionSource || '-'}`
-                },
-                {
-                  id:'r2Gate', icon:'🚦', title:'R2/L2 防誤觸閘', tint: s5.r2Blocked ? '#ef4444' : '#22c55e',
-                  active: !!s5.r2Blocked,
+                  id:'r2Gate', code:'KY02', statId:'r2Gate', icon:'🚦', title:'R2/L2/R1 防誤射硬夾', tint: s5.r2Blocked ? '#ef4444' : '#22c55e',
+                  active: r2GateAct,
                   badge: s5.r2Blocked ? '攔截中' : '通過',
                   l1: s5.r2Blocked ? (s5.r2Reason || '非開車禁止 R2') : '允許油門／按鍵',
-                  l2: '防止步行誤開槍',
-                  inText: `分支與主角狀態檢查`,
-                  outText: s5.r2Blocked ? `已攔截: ${s5.r2Reason}` : '正常放行'
+                  l2: '防止步行誤開槍與車窗 R1',
+                  inText: `載具確認與戰鬥授權硬檢查`,
+                  outText: s5.r2Blocked ? `已攔截: ${s5.r2Reason}` : '正常放行',
+                  next:[]
                 },
                 {
-                  id:'lstick', icon:'🕹️', title:'左類比搖桿 (L)', tint:'#38bdf8',
-                  active: Math.abs(s5.lx || 0) > 0.08 || Math.abs(s5.ly || 0) > 0.08,
-                  badge: `${s5.lx || 0}, ${s5.ly || 0}`,
-                  l1: `X: ${s5.lx || 0}  Y: ${s5.ly || 0}`,
+                  id:'lstick', code:'KY03', statId:'out_lstick', icon:'🕹️', title:'左搖桿', tint:'#38bdf8',
+                  active: lstickAct,
+                  badge: formatStickPolar(s5.lx, s5.ly),
+                  l1: `X: ${s5.lx || 0}  Y: ${s5.ly || 0} (${formatStickPolar(s5.lx, s5.ly)})`,
                   l2: `轉向套用: ${s5.appliedLx || 0}`,
                   inText: `移動 / 方向盤轉向輸出`,
-                  outText: `LX=${s5.lx || 0}, LY=${s5.ly || 0} (applied=${s5.appliedLx || 0})`
+                  outText: `極座標: ${formatStickPolar(s5.lx, s5.ly)}\nLX=${s5.lx || 0}, LY=${s5.ly || 0}`,
+                  next:[]
                 },
                 {
-                  id:'rstick', icon:'🎥', title:'右類比視角 (R)', tint:'#818cf8',
-                  active: Math.abs(s5.rx || 0) > 0.08 || Math.abs(s5.ry || 0) > 0.08,
-                  badge: `${s5.rx || 0}, ${s5.ry || 0}`,
-                  l1: `X: ${s5.rx || 0}  Y: ${s5.ry || 0}`,
-                  l2: '視角水平微調',
-                  inText: `攝影機轉向控制`,
-                  outText: `RX=${s5.rx || 0}, RY=${s5.ry || 0}`
+                  id:'rstick', code:'KY04', statId:'out_rstick', icon:'🎥', title:'右搖桿', tint:'#818cf8',
+                  active: rstickAct,
+                  badge: formatStickPolar(s5.rx, s5.ry),
+                  l1: `X: ${s5.rx || 0}  Y: ${s5.ry || 0} (${formatStickPolar(s5.rx, s5.ry)})`,
+                  l2: '視角微調 / 勾鎖掃描',
+                  inText: `攝影機與勾鎖控制`,
+                  outText: `極座標: ${formatStickPolar(s5.rx, s5.ry)}\nRX=${s5.rx || 0}, RY=${s5.ry || 0}`,
+                  next:[]
                 },
                 {
-                  id:'triggers', icon:'🏎️', title:'板機 L2 / R2', tint:'#f97316',
-                  active: (s5.l2 || 0) > 0.05 || (s5.r2 || 0) > 0.05,
+                  id:'triggers', code:'KY05', statId:'out_triggers', icon:'🏎️', title:'板機 (R2 / L2)', tint:'#f97316',
+                  active: trigAct,
                   badge: `R2:${Math.round((s5.r2||0)*100)}%`,
                   l1: `L2 煞車: ${Math.round((s5.l2||0)*100)}%`,
                   l2: `R2 油門: ${Math.round((s5.r2||0)*100)}%`,
                   inText: `油門與煞車類比值`,
-                  outText: `L2=${s5.l2 || 0}, R2=${s5.r2 || 0}`
+                  outText: `L2=${s5.l2 || 0}, R2=${s5.r2 || 0}`,
+                  next:[]
                 },
                 {
-                  id:'buttons', icon:'🎮', title:'DualSense 按鍵', tint:'#22c55e',
-                  active: keysArr.length > 0,
+                  id:'buttons', code:'KY06', statId:'out_buttons', icon:'🎮', title:'DualSense 按鍵', tint:'#22c55e',
+                  active: btnAct,
                   badge: keysArr.length ? `${keysArr.length} 鍵` : '放開',
                   l1: keysArr.length ? keysArr.join(', ') : '無按鍵',
                   l2: s5.txSummary || '-',
                   inText: `60Hz Chiaki 手把封包`,
-                  outText: `按鍵: ${keysArr.length ? keysArr.join(', ') : '無'}\n封包: ${s5.txSummary || '-'}`
+                  outText: `按鍵: ${keysArr.length ? keysArr.join(', ') : '無'}\n封包: ${s5.txSummary || '-'}`,
+                  next:[]
                 }
               ]
             }
           ];
+
+          rawStages.forEach(stObj => {
+            stObj.nodes.forEach(n => {
+              n.statText = formatBlockStat(bs, n.statId, n.active);
+            });
+          });
+          return rawStages;
+        }
+
+        function drawVerticalWires() {
+          const svg = document.getElementById('treeWireSvg');
+          const vp = document.getElementById('treeViewport');
+          if (!svg || !vp) return;
+          if (wireMode === 'off' || vp.style.display === 'none') {
+            svg.innerHTML = '';
+            return;
+          }
+          const vpRect = vp.getBoundingClientRect();
+          if (vpRect.width < 10 || vpRect.height < 10) {
+            svg.innerHTML = '';
+            return;
+          }
+          const nodeRects = {};
+          vp.querySelectorAll('.node[data-nid]').forEach(el => {
+            const r = el.getBoundingClientRect();
+            nodeRects[el.dataset.nid] = {
+              cx: r.left - vpRect.left + r.width / 2,
+              top: r.top - vpRect.top,
+              bottom: r.bottom - vpRect.top,
+              left: r.left - vpRect.left,
+              right: r.right - vpRect.left,
+              cy: r.top - vpRect.top + r.height / 2
+            };
+          });
+
+          const paths = [];
+          const allNodes = Object.values(lastNodesMap);
+          allNodes.forEach(src => {
+            const sr = nodeRects[src.id];
+            if (!sr || !src.next || !src.next.length) return;
+            src.next.forEach(edge => {
+              const tr = nodeRects[edge.to];
+              if (!tr) return;
+              const isSelectedEdge = selectedNodeId && (selectedNodeId === src.id || selectedNodeId === edge.to);
+              const isActive = !!edge.active;
+              if (wireMode === 'active' && !isActive && !isSelectedEdge) return;
+
+              let d = '';
+              if (edge.feedback) {
+                const sx = sr.left, sy = sr.cy;
+                const tx = tr.right, ty = tr.cy;
+                const midX = (sx + tx) / 2;
+                d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${midX.toFixed(1)} ${(sy - 26).toFixed(1)}, ${midX.toFixed(1)} ${(ty - 26).toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+              } else {
+                const x1 = sr.cx, y1 = sr.bottom;
+                const x2 = tr.cx, y2 = tr.top;
+                const dy = Math.max(20, Math.abs(y2 - y1) * 0.52);
+                d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + dy).toFixed(1)}, ${x2.toFixed(1)} ${(y2 - dy).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+              }
+              const color = edge.feedback ? '#c084fc' : (src.tint || '#22d3ee');
+              const op = isSelectedEdge ? 0.95 : (isActive ? 0.78 : 0.16);
+              const sw = isSelectedEdge ? 2.4 : (isActive ? 1.9 : 1.1);
+              const cls = `wire-path ${edge.feedback ? 'feedback' : (isActive ? 'active' : '')}`;
+              if (isActive || isSelectedEdge) {
+                paths.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${(sw + 2.6).toFixed(1)}" opacity="${(op * 0.22).toFixed(2)}" stroke-linecap="round"/>`);
+              }
+              paths.push(`<path class="${cls}" d="${d}" stroke="${color}" stroke-width="${sw}" opacity="${op}"/>`);
+              if (isActive || isSelectedEdge) {
+                const dotX = edge.feedback ? tr.right : tr.cx;
+                const dotY = edge.feedback ? tr.cy : tr.top;
+                paths.push(`<circle cx="${dotX.toFixed(1)}" cy="${dotY.toFixed(1)}" r="3.2" fill="${color}" opacity="${op}"/>`);
+              }
+            });
+          });
+          svg.setAttribute('viewBox', `0 0 ${Math.round(vpRect.width)} ${Math.round(vpRect.height)}`);
+          svg.innerHTML = paths.join('');
+        }
+
+        (function bindWireResize() {
+          window.addEventListener('resize', () => requestAnimationFrame(drawVerticalWires));
+          if (typeof ResizeObserver !== 'undefined') {
+            const flow = document.getElementById('treeFlow');
+            if (flow) {
+              new ResizeObserver(() => requestAnimationFrame(drawVerticalWires)).observe(flow);
+            }
+          }
+        })();
+
+        function renderNextPills(node) {
+          const list = node.next || [];
+          if (!list.length) return `<span style="color:#64748b;font-size:11px;">終端輸出節點（直接送至 PS5 DualSense）</span>`;
+          return list.map(e => {
+            const target = lastNodesMap[e.to];
+            const tCode = target ? target.code : e.to;
+            const tTitle = target ? target.title : e.to;
+            const tTint = target ? target.tint : '#22d3ee';
+            return `<button class="next-pill ${e.active ? 'active' : ''}" style="--ntint:${tTint}" onclick="jumpToNode('${e.to}', event)">
+              <span class="np-code">${esc(tCode)}</span>
+              <span>${esc(tTitle)}</span>
+              <span style="color:#94a3b8;font-weight:500;">· ${esc(e.cond)}</span>
+            </button>`;
+          }).join('');
+        }
+
+        function renderRouteBar(stages) {
+          const bar = document.getElementById('treeRouteBar');
+          if (!bar) return;
+          const chips = [];
+          stages.forEach((st) => {
+            const actNodes = st.nodes.filter(n => n.active);
+            if (!actNodes.length) return;
+            const pick = actNodes.slice(0, 2);
+            const groupHtml = pick.map(n =>
+              `<span class="route-chip" style="--rtint:${n.tint}" onclick="jumpToNode('${n.id}', event)"><span class="rc-code">${esc(n.code)}</span>${esc(n.title)}</span>`
+            ).join('');
+            const more = actNodes.length > 2 ? `<span style="color:#64748b;font-size:10px;">+${actNodes.length - 2}</span>` : '';
+            chips.push(groupHtml + more);
+          });
+          const html = chips.length
+            ? `<span style="color:#64748b;font-weight:800;margin-right:2px;">即時流向:</span>` + chips.join(`<span class="route-sep">↓</span>`)
+            : `<span style="color:#64748b;">⏸ 目前待機中（無啟用決策路徑）</span>`;
+          if (bar.dataset.lastHtml !== html) {
+            bar.dataset.lastHtml = html;
+            bar.innerHTML = html;
+          }
         }
 
         function renderTree() {
+          const treeEnabled = !(state && state.moduleToggles && state.moduleToggles.enableDecisionTreeUI === false);
+          const vpEl = document.getElementById('treeViewport');
+          const rbEl = document.getElementById('treeRouteBar');
+          const disEl = document.getElementById('treeDisabledBanner');
+          const btnOff = document.getElementById('btnTreePermOff');
+          if (vpEl) vpEl.style.display = treeEnabled ? '' : 'none';
+          if (rbEl) rbEl.style.display = treeEnabled ? '' : 'none';
+          if (disEl) disEl.style.display = treeEnabled ? 'none' : 'flex';
+          if (btnOff) btnOff.textContent = treeEnabled ? '🚫 永久關閉決策樹' : '🌳 開啟決策樹';
+          if (!treeEnabled) return;
+
+          const treePanel = document.querySelector('[data-mpanel="tree"]');
+          if (treePanel && !treePanel.classList.contains('m-active')) return;
+
           const stages = buildStages(state);
+          lastStagesCache = stages;
           lastNodesMap = {};
+          stages.forEach(st => st.nodes.forEach(n => { lastNodesMap[n.id] = n; }));
+          renderRouteBar(stages);
+
           let html = '';
           stages.forEach((st, idx) => {
-            const visibleNodes = activeOnly ? st.nodes.filter(n => n.active) : st.nodes;
+            const activeCnt = st.nodes.filter(n => n.active).length;
+            const visibleNodes = activeOnly ? st.nodes.filter(n => n.active || n.id === selectedNodeId) : st.nodes;
             const list = visibleNodes.length ? visibleNodes : [st.nodes[0]];
-            html += `<div class="stage-col">
+            html += `<div class="stage-band ${st.decoupled ? 'decoupled' : ''}" style="--stint:${st.tint}">
               <div class="stage-head">
                 <span class="stage-idx" style="background:${st.tint}">${st.idx}</span>
                 <span class="stage-name">${esc(st.title)}</span>
+                <span class="stage-count ${activeCnt > 0 ? 'has-active' : ''}">${activeCnt}/${st.nodes.length} 啟用</span>
                 <span class="stage-sub">${esc(st.sub)}</span>
               </div>
               <div class="stage-nodes-grid">`;
             list.forEach(n => {
-              lastNodesMap[n.id] = n;
               const isSel = selectedNodeId === n.id;
-              const cls = `node ${n.active ? 'active' : ''} ${isSel ? 'selected' : ''}`;
+              const cls = `node ${n.active ? 'active' : ''} ${isSel ? 'selected' : ''} ${n.isHub ? 'stage-hub' : ''}`;
               const bar = (typeof n.progress === 'number')
                 ? `<div class="node-bar"><i style="width:${Math.max(0, Math.min(100, Math.round(n.progress*100)))}%"></i></div>`
                 : '';
+              const nextCnt = (n.next || []).filter(e => e.active).length;
+              const nextBadge = (n.next && n.next.length)
+                ? `<span class="node-next-cnt">↓ ${nextCnt}/${n.next.length}</span>`
+                : `<span class="node-next-cnt">OUT</span>`;
               const inlineIO = isSel
                 ? `<div class="node-inline-io">
-                     <div class="io-mini mono"><b>⬅️ 輸入 / 狀態 (Input)</b>${esc(n.inText).replace(/\\n/g, '<br>')}</div>
-                     <div class="io-mini mono"><b>➡️ 輸出 / 決策 (Output)</b>${esc(n.outText).replace(/\\n/g, '<br>')}</div>
+                     <div class="io-mini mono"><b>📥 輸入 / 狀態 (Input)</b>${esc(n.inText).replace(/\\n/g, '<br>')}</div>
+                     <div class="io-mini mono"><b>📤 輸出 / 決策 (Output)</b>${esc(n.outText).replace(/\\n/g, '<br>')}</div>
+                     <div class="io-mini"><b>🔀 接續節點 (Next Nodes)</b>${renderNextPills(n)}</div>
                    </div>`
                 : '';
-              html += `<div class="${cls}" style="--ntint:${n.tint}" onclick="selectNode('${n.id}')">
+              const topPort = idx > 0 ? '<span class="node-port in"></span>' : '';
+              const botPort = idx < stages.length - 1 ? '<span class="node-port out"></span>' : '';
+              html += `<div class="${cls}" data-nid="${n.id}" style="--ntint:${n.tint}" onclick="selectNode('${n.id}')">
+                ${topPort}${botPort}
                 <div class="node-top">
-                  <div class="node-title"><span>${n.icon}</span><span>${esc(n.title)}</span></div>
+                  <div class="node-title"><span class="node-code">${esc(n.code || '')}</span><span>${n.icon}</span><span>${esc(n.title)}</span></div>
                   <span class="node-badge">${esc(n.badge)}</span>
                 </div>
                 <div class="node-l1">${esc(n.l1)}</div>
                 <div class="node-l2">${esc(n.l2)}</div>
+                <div class="node-foot">
+                  <div class="node-stat">${esc(n.statText)}</div>
+                  ${nextBadge}
+                </div>
                 ${bar}
                 ${inlineIO}
               </div>`;
             });
             html += `</div></div>`;
             if (idx < stages.length - 1) {
-              html += `<div class="stage-arrow">↓</div>`;
+              const nextSt = stages[idx + 1];
+              const nextActive = nextSt.nodes.some(n => n.active);
+              const flowActive = activeCnt > 0 && nextActive;
+              const pillCls = `stage-conn-pill ${nextSt.decoupled ? 'decoupled' : (flowActive ? 'active' : '')}`;
+              html += `<div class="stage-connector">
+                <span class="${pillCls}" style="--ctint:${st.tint}">${esc(st.flowLabel || '↓')}</span>
+              </div>`;
             }
           });
-          document.getElementById('treeFlow').innerHTML = html;
+          const treeEl = document.getElementById('treeFlow');
+          if (treeEl && treeEl.dataset.lastHtml !== html) {
+            treeEl.dataset.lastHtml = html;
+            treeEl.innerHTML = html;
+            requestAnimationFrame(drawVerticalWires);
+          }
           updateInspector();
         }
 
@@ -1893,44 +3411,349 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return;
           }
           const n = lastNodesMap[selectedNodeId];
-          document.getElementById('inspTitle').textContent = `${n.icon} ${n.title}（${n.badge}）`;
+          document.getElementById('inspTitle').textContent = `[${n.code || '-'}] ${n.icon} ${n.title}（${n.badge} • ${n.statText}）`;
           document.getElementById('inspIn').innerHTML = esc(n.inText).replace(/\\n/g, '<br>');
           document.getElementById('inspOut').innerHTML = esc(n.outText).replace(/\\n/g, '<br>');
+          const inspNext = document.getElementById('inspNext');
+          if (inspNext) inspNext.innerHTML = renderNextPills(n);
           box.classList.add('open');
         }
 
-        function refreshImages() {
-          if (document.hidden) return;
-          const t = Date.now();
-          const isMobile = window.innerWidth < 960;
-          const deskHidden = !isMobile && document.getElementById('desktopVideoDock')?.classList.contains('hidden');
-          if (deskHidden) return;
-          if ((!isMobile && !deskHidden) || mobileVideoMode === 'ps5') {
-            const f = new Image();
-            f.onload = () => {
-              const p = document.getElementById('ps5Img');
-              if (p) p.src = f.src;
-              if (isMobile && mobileVideoMode === 'ps5') {
-                document.getElementById('mDockImg').src = f.src;
-              }
-            };
-            f.src = '/api/frame.jpg?t=' + t;
-          }
-          if ((!isMobile && !deskHidden) || mobileVideoMode === 'depth') {
-            const d = new Image();
-            d.onload = () => {
-              const dp = document.getElementById('depthImg');
-              if (dp) dp.src = d.src;
-              if (isMobile && mobileVideoMode === 'depth') {
-                document.getElementById('mDockImg').src = d.src;
-              }
-            };
-            d.src = '/api/depth.jpg?t=' + t;
+        let streamEpoch = 0;
+        let statusInFlight = false;
+        let h264Abort = null;
+        let h264Decoder = null;
+        let h264ActiveCanvasId = null;
+        let h264FallbackToMjpeg = false;
+        let h264FrameCount = 0;
+        let h264FpsLastTs = performance.now();
+
+        function detachStreamImg(el) {
+          if (!el) return;
+          if (el.dataset.streaming) {
+            delete el.dataset.streaming;
+            el.removeAttribute('src');
           }
         }
-        setInterval(refreshImages, 220);
+
+        function attachStreamImg(el) {
+          if (!el || el.dataset.streaming) return;
+          el.style.display = '';
+          el.dataset.streaming = '1';
+          el.onerror = () => {
+            delete el.dataset.streaming;
+          };
+          el.src = '/api/stream.mjpg?s=' + (++streamEpoch);
+        }
+
+        function stopH264Stream() {
+          if (h264Abort) { try { h264Abort.abort(); } catch (_) {} h264Abort = null; }
+          if (h264Decoder) { try { h264Decoder.close(); } catch (_) {} h264Decoder = null; }
+          h264ActiveCanvasId = null;
+        }
+
+        async function startH264Stream(canvasEl, imgEl) {
+          if (!canvasEl) return;
+          if (h264ActiveCanvasId === canvasEl.id && h264Abort) return;
+          stopH264Stream();
+          detachStreamImg(imgEl);
+          h264ActiveCanvasId = canvasEl.id;
+          const ac = new AbortController();
+          h264Abort = ac;
+          const ctx = canvasEl.getContext('2d', { alpha: false, desynchronized: true });
+          let waitingKey = true;
+          let frameTsUs = 0;
+          let pendingFrame = null;
+          let rafScheduled = false;
+
+          function paintLatestFrame() {
+            rafScheduled = false;
+            const frame = pendingFrame;
+            pendingFrame = null;
+            if (!frame) return;
+            if (canvasEl.width !== frame.displayWidth || canvasEl.height !== frame.displayHeight) {
+              canvasEl.width = frame.displayWidth;
+              canvasEl.height = frame.displayHeight;
+            }
+            if (canvasEl.style.display === 'none') {
+              canvasEl.style.display = 'block';
+              if (imgEl) imgEl.style.display = 'none';
+            }
+            ctx.drawImage(frame, 0, 0);
+            frame.close();
+            h264FrameCount++;
+            const now = performance.now();
+            if (now - h264FpsLastTs >= 1000) {
+              const fps = Math.round(h264FrameCount * 1000 / (now - h264FpsLastTs));
+              const vt = document.getElementById('videoTitle');
+              if (vt) vt.textContent = `📺 PS5 即時畫面 (⚡ H.264 ${fps} fps)`;
+              h264FrameCount = 0;
+              h264FpsLastTs = now;
+            }
+          }
+
+          try {
+            const resp = await fetch('/api/stream.h264?s=' + (++streamEpoch), { signal: ac.signal, cache: 'no-store' });
+            if (!resp.ok || resp.status === 204 || !resp.body) {
+              throw new Error('H264 HTTP ' + resp.status);
+            }
+            const codecStr = resp.headers.get('X-H264-Codec') || 'avc1.4d0028';
+            const dec = new VideoDecoder({
+              output: (frame) => {
+                if (pendingFrame) { try { pendingFrame.close(); } catch (_) {} }
+                pendingFrame = frame;
+                if (!rafScheduled) {
+                  rafScheduled = true;
+                  requestAnimationFrame(paintLatestFrame);
+                }
+              },
+              error: (err) => {
+                console.warn('WebCodecs decode error, falling back to MJPEG:', err);
+                h264FallbackToMjpeg = true;
+                stopH264Stream();
+                syncLiveStream();
+              }
+            });
+            dec.configure({ codec: codecStr, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
+            h264Decoder = dec;
+
+            const reader = resp.body.getReader();
+            let buf = new Uint8Array(0);
+            while (!ac.signal.aborted) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (!value || !value.length) continue;
+              const next = new Uint8Array(buf.length + value.length);
+              next.set(buf, 0);
+              next.set(value, buf.length);
+              buf = next;
+
+              while (buf.length >= 5) {
+                const isKey = buf[0] === 1;
+                const len = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
+                if (len === 0 || len > 4_000_000) { throw new Error('Invalid H264 frame len ' + len); }
+                if (buf.length < 5 + len) break;
+                const payload = buf.subarray(5, 5 + len);
+                buf = buf.subarray(5 + len);
+                if (waitingKey) {
+                  if (!isKey) continue;
+                  waitingKey = false;
+                }
+                if (dec.state === 'configured') {
+                  if (dec.decodeQueueSize > 8 && !isKey) {
+                    waitingKey = true;
+                    continue;
+                  }
+                  frameTsUs += 16667;
+                  dec.decode(new EncodedVideoChunk({
+                    type: isKey ? 'key' : 'delta',
+                    timestamp: frameTsUs,
+                    data: payload
+                  }));
+                }
+              }
+            }
+          } catch (e) {
+            if (!ac.signal.aborted) {
+              console.warn('H264 stream fallback:', e);
+              h264FallbackToMjpeg = true;
+              stopH264Stream();
+              syncLiveStream();
+            }
+          }
+        }
+
+        function syncLiveStream() {
+          const enabled = !document.hidden && !!(state && state.connected && state.webLiveEnabled === true);
+          const isMobile = window.innerWidth < 960;
+          const deskEl = document.getElementById('ps5Img');
+          const mobEl = document.getElementById('mDockImg');
+          const deskCanvas = document.getElementById('ps5Canvas');
+          const mobCanvas = document.getElementById('mDockCanvas');
+          const deskHidden = document.getElementById('desktopVideoDock')?.classList.contains('hidden');
+          const wantDesktop = enabled && !isMobile && !deskHidden;
+          const wantMobile = enabled && isMobile && mobileVideoMode !== 'hide';
+          const canH264 = !h264FallbackToMjpeg && typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function';
+
+          if (!wantDesktop && !wantMobile) {
+            stopH264Stream();
+            detachStreamImg(deskEl);
+            detachStreamImg(mobEl);
+            return;
+          }
+
+          if (canH264) {
+            if (wantDesktop) {
+              detachStreamImg(mobEl);
+              if (mobCanvas) mobCanvas.style.display = 'none';
+              startH264Stream(deskCanvas, deskEl);
+            } else if (wantMobile) {
+              detachStreamImg(deskEl);
+              if (deskCanvas) deskCanvas.style.display = 'none';
+              startH264Stream(mobCanvas, mobEl);
+            }
+          } else {
+            stopH264Stream();
+            if (deskCanvas) deskCanvas.style.display = 'none';
+            if (mobCanvas) mobCanvas.style.display = 'none';
+            const vt = document.getElementById('videoTitle');
+            if (vt) vt.textContent = '📺 PS5 即時畫面 (MJPEG)';
+            if (wantDesktop) attachStreamImg(deskEl); else detachStreamImg(deskEl);
+            if (wantMobile) attachStreamImg(mobEl); else detachStreamImg(mobEl);
+          }
+        }
+        function refreshImages() { syncLiveStream(); }
+        document.addEventListener('visibilitychange', syncLiveStream);
+        window.addEventListener('resize', syncLiveStream);
+
+        let intentTraceFilter = 'all';
+        async function runVLMMapSearch(preset) {
+          const inp = document.getElementById('mapSearchInput');
+          const target = (preset || (inp ? inp.value : '') || '').trim();
+          if (!target) return;
+          if (inp && preset) inp.value = preset;
+          try {
+            await fetch('/api/map_search', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ target, autoClose: true }) });
+          } catch (e) {}
+        }
+        async function startVLMCatalogScan() {
+          try { await fetch('/api/map_catalog_scan', { method:'POST' }); } catch (e) {}
+        }
+        async function stopVLMMapSearch() {
+          try { await fetch('/api/map_search_stop', { method:'POST' }); } catch (e) {}
+        }
+        function renderVLMMapSearch(ms, cats, cnt) {
+          const badge = document.getElementById('vlmCatalogBadge');
+          if (badge) badge.textContent = `${cats} 大類 / ${cnt} 商店圖示`;
+          const stopBtn = document.getElementById('btnStopMapSearch');
+          if (stopBtn) stopBtn.style.display = ms.isRunning ? '' : 'none';
+          const sum = document.getElementById('vlmMapSearchSummary');
+          if (sum && (ms.resultSummary || ms.isRunning)) {
+            const prog = ms.isRunning ? `⏳ [${ms.stepCount}/${ms.maxSteps}] ${ms.phaseZh}｜${ms.resolvedLabel}｜${ms.lastVLMObservation || ''}` : (ms.resultSummary || '');
+            sum.textContent = prog;
+          }
+          const box = document.getElementById('vlmMapSearchSteps');
+          const steps = ms.steps || [];
+          if (box && steps.length) {
+            const html = steps.slice().reverse().map(s => `<div class="mono" style="font-size:10.5px;padding:4px 7px;border-radius:6px;background:rgba(15,23,42,.55);border:1px solid rgba(148,163,184,.16);"><span style="color:var(--cyan)">#${s.id} [${s.t}s]</span> <span style="color:var(--amber)">${esc(s.act)}</span> <span style="color:var(--green)">${esc(s.cat || '-')}</span> → ${esc(s.reason)} <span style="color:var(--muted)">(${s.ms}ms)</span></div>`).join('');
+            if (box.dataset.lastHtml !== html) { box.dataset.lastHtml = html; box.innerHTML = html; }
+          }
+        }
+        let lastFlashKey = '';
+        function renderActionChain(ac) {
+          if (!ac) return;
+          const modeEl = document.getElementById('acGoalMode');
+          const goalEl = document.getElementById('acGoalText');
+          const stepPill = document.getElementById('acStepPill');
+          const stepsEl = document.getElementById('acSteps');
+          const pipeEl = document.getElementById('acPipe');
+          const flashEl = document.getElementById('acFlash');
+          if (modeEl) modeEl.textContent = ac.goalModeZh || '🧭 動作鏈';
+          if (goalEl) {
+            const stg = ac.shortTermGoal || '自由探索';
+            const mg = ac.microGoal ? ` ｜ 微目標：${ac.microGoal}` : '';
+            goalEl.textContent = `🎯 ${stg}${mg}`;
+          }
+          if (stepPill) {
+            const cur = Math.min((ac.currentStepIndex || 0) + 1, Math.max(1, ac.totalSteps || 1));
+            stepPill.textContent = ac.isPreempted ? `⚡ 插隊中 (${cur}/${ac.totalSteps || 1})` : `步進 ${cur}/${ac.totalSteps || 1}`;
+            stepPill.style.color = ac.isPreempted ? '#fb923c' : '#facc15';
+          }
+          const steps = ac.steps || [];
+          if (stepsEl) {
+            const stepsHtml = steps.map((s, idx) => {
+              const icon = s.status === 'preempted' ? '⚡' : (s.status === 'active' ? '▶' : (s.status === 'done' ? '✓' : '○'));
+              const box = `<div class="ac-step ${esc(s.status)}" title="${esc(s.intentId)}">
+                <div class="ac-step-top"><span>${icon} ${esc(s.titleZh)}</span><span class="ac-step-type">${esc(s.s0Type)}</span></div>
+                <div class="ac-step-det">${esc(s.detailZh || s.intentId)}</div>
+              </div>`;
+              return idx < steps.length - 1 ? `${box}<span class="ac-arrow">→</span>` : box;
+            }).join('');
+            if (stepsEl.dataset.lastHtml !== stepsHtml) {
+              stepsEl.dataset.lastHtml = stepsHtml;
+              stepsEl.innerHTML = stepsHtml;
+            }
+          }
+          const tintMap = { cyan:'#22d3ee', blue:'#60a5fa', orange:'#fb923c', red:'#f87171', purple:'#c084fc', green:'#4ade80', gray:'#64748b' };
+          const pipe = ac.pipelineStages || [];
+          if (pipeEl) {
+            const pipeHtml = pipe.map(st => {
+              const col = tintMap[st.tint] || '#22d3ee';
+              return `<div class="ac-stage ${st.active ? 'on' : ''}" style="--stcol:${col}">
+                <div class="ac-st-top"><span class="ac-dot"></span><span>${esc(st.code)} ${esc(st.titleZh)}</span></div>
+                <div class="ac-st-val">${esc(st.valueZh)}</div>
+              </div>`;
+            }).join('');
+            if (pipeEl.dataset.lastHtml !== pipeHtml) {
+              pipeEl.dataset.lastHtml = pipeHtml;
+              pipeEl.innerHTML = pipeHtml;
+            }
+          }
+          if (flashEl) {
+            const ageStr = (typeof ac.lastTransitionAgeSec === 'number' && ac.lastTransitionAgeSec >= 0)
+              ? ` (${Number(ac.lastTransitionAgeSec).toFixed(1)}s前)` : '';
+            const key = `${ac.lastTransitionSource}|${ac.lastTransitionSummary}|${ac.lastTransitionReason}`;
+            const html = `<span class="mono" style="color:var(--orange);font-weight:800;">🔄 最新切換 [${esc(ac.lastTransitionSource || '-')}]${esc(ageStr)}：</span>
+              <span class="mono" style="color:#fde047;font-weight:700;">${esc(ac.lastTransitionSummary || '-')}</span>
+              ${ac.lastTransitionReason ? `<span style="color:#e2e8f0;">— ${esc(ac.lastTransitionReason)}</span>` : ''}`;
+            if (flashEl.dataset.lastHtml !== html) {
+              flashEl.dataset.lastHtml = html;
+              flashEl.innerHTML = html;
+              if (lastFlashKey && lastFlashKey !== key) {
+                flashEl.classList.add('pulse');
+                setTimeout(() => flashEl.classList.remove('pulse'), 550);
+              }
+              lastFlashKey = key;
+            }
+          }
+        }
+
+        function setIntentFilter(f) {
+          intentTraceFilter = f;
+          if (state) renderIntentTrace(state.recentIntentEvents || [], state.intentTraceLogPath || '');
+        }
+        function renderIntentTrace(events, logPath) {
+          const pathEl = document.getElementById('intentTracePath');
+          const cntEl = document.getElementById('intentTraceCount');
+          const listEl = document.getElementById('intentTraceList');
+          if (!listEl) return;
+          if (pathEl && logPath) pathEl.textContent = `📄 JSONL 紀錄檔：${logPath}（API: /api/intent_trace）`;
+          const filtered = (events || []).filter(ev => {
+            if (intentTraceFilter === 'major') return (ev.changedFields || []).some(c => c === 'domain' || c === 'intent' || c === 'gate' || c === 'branch');
+            if (intentTraceFilter === 's005') return String(ev.triggerSource || '').includes('S005');
+            return true;
+          });
+          if (cntEl) cntEl.textContent = `${filtered.length} 筆`;
+          if (!filtered.length) return;
+          const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+          listEl.innerHTML = filtered.slice(0, 25).map(ev => {
+            const isHB = ev.eventType === 'heartbeat';
+            const s = ev.sensors || {};
+            const ch = (ev.changedFields || []).join(',');
+            const borderCol = isHB ? 'rgba(148,163,184,.25)' : (String(ev.triggerSource || '').includes('S005') ? 'rgba(249,115,22,.6)' : 'rgba(56,189,248,.45)');
+            const diffTags = [];
+            if ((ev.changedFields || []).includes('domain')) diffTags.push(`<span style="color:#facc15">大類: ${esc(ev.fromDomain)} → ${esc(ev.toDomain)}</span>`);
+            if ((ev.changedFields || []).includes('intent')) diffTags.push(`<span style="color:#38bdf8">意圖: ${esc(ev.fromIntent)} → ${esc(ev.toIntent)}</span>`);
+            if ((ev.changedFields || []).includes('branch')) diffTags.push(`<span style="color:#c084fc">分支: ${esc(ev.fromBranch)} → ${esc(ev.toBranch)}</span>`);
+            if ((ev.changedFields || []).includes('action')) diffTags.push(`<span style="color:#4ade80">動作: ${esc(ev.fromAction)} → ${esc(ev.toAction)}</span>`);
+            if ((ev.changedFields || []).includes('gate')) diffTags.push(`<span style="color:#fb7185">安全閘: ${esc(ev.fromGate)} → ${esc(ev.toGate)}</span>`);
+            const headLine = diffTags.length ? diffTags.join(' · ') : `<span style="color:var(--muted)">心跳維持：${esc(ev.toDomain)} / ${esc(ev.toIntent)}</span>`;
+            const gpsStr = (s.gpsDistanceMeters && s.gpsDistanceMeters > 0) ? `${Math.round(s.gpsDistanceMeters)}m` : '-';
+            return `<div style="background:rgba(15,23,42,.72);border:1px solid ${borderCol};border-radius:9px;padding:7px 9px;font-size:11px;">
+              <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:3px;">
+                <span class="mono" style="color:var(--cyan);font-weight:700;">#${ev.id} t=${Number(ev.elapsedSec||0).toFixed(1)}s (${esc(ev.timestamp)})</span>
+                <span class="pill" style="padding:1px 7px;font-size:10px;color:#fbbf24;">${esc(ev.triggerSource)}${ch ? ' · ' + esc(ch) : ''}</span>
+              </div>
+              <div class="mono" style="font-size:11px;margin-bottom:3px;">${headLine}</div>
+              <div style="color:#e2e8f0;margin-bottom:3px;">💡 <b>原因：</b>${esc(ev.reasonZh)}</div>
+              <div class="mono" style="font-size:10px;color:var(--muted);">📊 Depth=${s.depthL}/${s.depthC}/${s.depthR}% · ★=${s.wantedStars}(${esc(s.starState)}) · Heat=${esc(s.heatFlags)} · Comp=${esc(s.compassCardinal||'-')}(${s.compassHeadingDeg}°) · GPS=${gpsStr} · diff=${s.pixelDiff} · TX: ${esc(s.txSummary)}</div>
+            </div>`;
+          }).join('');
+        }
 
         async function pollStatus() {
+          if (statusInFlight) return;
+          statusInFlight = true;
           try {
             const r = await fetch('/api/status');
             state = await r.json();
@@ -1939,43 +3762,13 @@ public final class NativeLANWebServer: @unchecked Sendable {
             const s4 = t.s4 || {};
 
             document.getElementById('statConn').textContent = state.connected ? '🟢 已連線' : (state.connecting ? '🟡 連線中' : '⚪ 未連線');
-            document.getElementById('statFps').textContent = `${state.videoFPS || 0} FPS • AI ${state.aiFPS || 0}`;
+            document.getElementById('statFps').textContent = state.webLiveEnabled === false
+              ? `⏸ 網頁串流已暫停 • AI ${state.aiFPS || 0}`
+              : `${state.videoFPS || 0} FPS • AI ${state.aiFPS || 0}`;
             document.getElementById('statBranch').textContent = s4.activeBranchZh || '待命';
             document.getElementById('statJev').textContent = `Jev: ${state.localJevHealth || '-'}`;
             document.getElementById('treeRoutePill').textContent = `路由: ${state.activeRoute || '-'}`;
             document.getElementById('mQuickOut').textContent = s4.activeBranchZh || state.decisionSource || '待命';
-
-            // Sync Jony Ive Top Goal Bar & Local System-2 Bar (Desktop + Mobile)
-            const lc = state.liveCurriculum || {};
-            const ms = state.mission || {};
-            const s2 = t.s2 || {};
-            const lvNum = lc.level || 1;
-            const elLv = document.getElementById('iveLevelBadge');
-            if (elLv) elLv.textContent = `L${lvNum}`;
-            const elTitle = document.getElementById('iveGoalTitle');
-            if (elTitle) elTitle.textContent = lc.title || state.shortTermGoal || '準備中';
-            const elProg = document.getElementById('iveGoalProgress');
-            if (elProg) elProg.textContent = lc.progress || `📍 ${ms.currentWaypoint || '-'}`;
-            const elWp = document.getElementById('iveWaypointDetail');
-            if (elWp) elWp.textContent = `${ms.currentWaypoint || '-'}（第 ${ms.stationNumber || 1}/${ms.totalStations || 5} 站 • 已耗時 ${ms.elapsedSec || 0}s）`;
-            const elMg = document.getElementById('iveMicroGoalDetail');
-            if (elMg) elMg.textContent = state.microGoal || '-';
-            const elPass = document.getElementById('ivePassedDetail');
-            if (elPass) elPass.textContent = (lc.passed && lc.passed.length) ? lc.passed.join(' / ') : '尚無';
-
-            const s2St = s2.sys2Status || 'idle';
-            const s2Dot = document.getElementById('iveS2Dot');
-            if (s2Dot) s2Dot.style.background = (s2St === 'progressing' || s2St === 'completed') ? '#34d399' : (s2St === 'stuck_loop' || s2St === 'blocked' ? '#fb923c' : '#facc15');
-            const elS2Sum = document.getElementById('iveS2Summary');
-            if (elS2Sum) elS2Sum.textContent = `${s2St} ${s2.sys2Progress || 0}% • ${s2.localVLMObs ? s2.localVLMObs.slice(0, 48) : (state.microGoal || '思考中...')}`;
-            const elS2Meta = document.getElementById('iveS2Meta');
-            if (elS2Meta) elS2Meta.textContent = `反思 ${s2.sys2Count || 0} 次`;
-            const elS2Dist = document.getElementById('iveS2Dist');
-            if (elS2Dist) elS2Dist.textContent = `狀態=${s2St} • 進度=${s2.sys2Progress || 0}% • 卡住=${s2.sys2Stuck || 0}%`;
-            const elS2Diag = document.getElementById('iveS2Diag');
-            if (elS2Diag) elS2Diag.textContent = state.metaDiagnosis || s2.localVLMObs || '-';
-            const elS2Mic = document.getElementById('iveS2Micro');
-            if (elS2Mic) elS2Mic.textContent = state.metaHandling || state.microGoal || '-';
 
             document.getElementById('resText').textContent = state.videoRes || '-';
             const btnConn = document.getElementById('btnConn');
@@ -1986,6 +3779,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             btnAI.className = state.aiRunning ? 'red' : '';
             document.getElementById('btnLive').textContent = state.liveControl ? '🟢 LIVE' : '⚪ SHADOW';
             document.getElementById('btnMeta').textContent = state.metaEnabled ? '🧠 Meta 開' : '🧠 Meta 關';
+            if (state.moduleToggles) renderModuleToggles(state.moduleToggles);
 
             const qte = document.getElementById('qteBanner');
             if (state.qteActive) { qte.style.display='block'; qte.textContent = state.qteStatus; } else { qte.style.display='none'; }
@@ -2001,32 +3795,59 @@ public final class NativeLANWebServer: @unchecked Sendable {
             document.getElementById('txText').textContent = state.txSummary || '-';
 
             const d = state.depth || {};
-            document.getElementById('depthText').textContent = d.available ? `L:${d.left}% C:${d.center}% R:${d.right}% (${d.ms}ms)` : '待命';
+            const depthEl = document.getElementById('depthText');
+            if (depthEl) depthEl.textContent = d.available ? `L:${d.left}% C:${d.center}% R:${d.right}% (${d.ms}ms)` : '待命';
+            renderActionChain(state.actionChain);
+            renderIntentTrace(state.recentIntentEvents || [], state.intentTraceLogPath || '');
+            syncLiveGamepadState((state.tree || {}).s5);
+            renderVLMMapSearch(state.mapSearch || {}, state.mapCatalogCategories || 9, state.mapCatalogCount || 0);
+            syncLiveStream();
 
-            // HUD Chips
-            document.getElementById('hudChips').innerHTML = [
-              { k:'血量 / 精力', v: s1.healthPct >= 0 ? `${s1.healthPct}% / ${s1.staminaPct >= 0 ? s1.staminaPct + '%' : '-'}` : 'HUD 隱藏' },
-              { k:'通緝星數', v: s1.wantedStars > 0 ? '★'.repeat(Math.min(6, s1.wantedStars)) : '0 ★' },
-              { k:'GPS 導航', v: s1.minimapHasDest ? (s1.minimapDest || '有路線') : '無導航' },
-              { k:'環境音訊', v: s1.audioSummary || '安靜' },
-              { k:'3D 暢通 (L/C/R)', v: d.available ? `${d.left}/${d.center}/${d.right}%` : '待命' },
-              { k:'Swift S0', v: `${s1.s0Mode || '-'} (${s1.s0Conf || 0}%)` }
-            ].map(c => `<div class="hud-chip"><div class="k">${esc(c.k)}</div><div class="v">${esc(c.v)}</div></div>`).join('');
+            const isMobView = window.innerWidth < 960;
+            const hudVisible = !isMobView || document.querySelector('[data-mpanel="hud"]')?.classList.contains('m-active');
+            const timelineVisible = !isMobView || document.querySelector('[data-mpanel="timeline"]')?.classList.contains('m-active');
+            if (hudVisible) {
+              // HUD Chips (diffed to avoid mobile DOM churn)
+              const hudEl = document.getElementById('hudChips');
+              const hudHtml = [
+                { k:'血量(3格量化) / 精力', v: `${(typeof s1.healthBars === 'number' && s1.healthBars >= 0) ? `${'■'.repeat(Math.min(3, s1.healthBars))}${'□'.repeat(Math.max(0, (s1.healthMaxBars || 2) - s1.healthBars))} ${s1.healthBars}/${s1.healthMaxBars}格 (${Number(s1.healthBarsFloat || 0).toFixed(1)}格${s1.healthCritical ? ' 紅血' : ''})` : '滿血(HUD隱藏)'} / ${s1.staminaPct >= 0 ? s1.staminaPct + '%' : '-'}` },
+                { k:'通緝星數', v: s1.wantedStars > 0 ? '★'.repeat(Math.min(6, s1.wantedStars)) : '0 ★' },
+                { k:'GPS 導航', v: s1.minimapHasDest ? (s1.minimapDest || '有路線') : '無導航' },
+                { k:'環境音訊', v: s1.audioSummary || '安靜' },
+                { k:'3D 暢通 (L/C/R)', v: d.available ? `${d.left}/${d.center}/${d.right}%` : '待命' },
+                { k:'Swift S0', v: `${s1.s0Mode || '-'} (${s1.s0Conf || 0}%)` }
+              ].map(c => `<div class="hud-chip"><div class="k">${esc(c.k)}</div><div class="v">${esc(c.v)}</div></div>`).join('');
+              if (hudEl && hudEl.dataset.lastHtml !== hudHtml) {
+                hudEl.dataset.lastHtml = hudHtml;
+                hudEl.innerHTML = hudHtml;
+              }
 
-            const j = state.jev || {};
-            document.getElementById('jevBox').textContent = j.situation
-              ? `⚡ Jev: [${j.scene || '-'}] ${j.situation} → ${j.intent} (${j.throttle}/${j.steer}/${j.button})`
-              : '⚡ Jev: 待命中';
+              const j = state.jev || {};
+              document.getElementById('jevBox').textContent = j.situation
+                ? `⚡ Jev: [${j.scene || '-'}] ${j.situation} → ${j.intent} (${j.throttle}/${j.steer}/${j.button})`
+                : '⚡ Jev: 待命中';
 
-            const objs = state.objects || [];
-            document.getElementById('objBox').innerHTML = objs.length
-              ? objs.map(o => `<span class="obj-tag">${esc(o.label)} ${o.conf}% ${esc(o.zone)} ${esc(o.dist)}(${o.depthPct}%)</span>`).join('')
-              : '<span class="mono" style="font-size:11.5px;color:#64748b">無偵測物件</span>';
-
-            const tl = state.timeline || [];
-            document.getElementById('tlBox').innerHTML = tl.map(e =>
-              `<div class="tl-row"><span style="color:#64748b">${esc(e.ts)}</span><span class="tl-src">${esc(e.src)}</span><span>${esc(e.detail)}</span></div>`
-            ).join('');
+              const objs = state.objects || [];
+              const objEl = document.getElementById('objBox');
+              const objHtml = objs.length
+                ? objs.map(o => `<span class="obj-tag">${esc(o.label)} ${o.conf}% ${esc(o.zone)} ${esc(o.dist)}(${o.depthPct}%)</span>`).join('')
+                : '<span class="mono" style="font-size:11.5px;color:#64748b">無偵測物件</span>';
+              if (objEl && objEl.dataset.lastHtml !== objHtml) {
+                objEl.dataset.lastHtml = objHtml;
+                objEl.innerHTML = objHtml;
+              }
+            }
+            if (timelineVisible) {
+              const tl = state.timeline || [];
+              const tlEl = document.getElementById('tlBox');
+              const tlHtml = tl.map(e =>
+                `<div class="tl-row"><span style="color:#64748b">${esc(e.ts)}</span><span class="tl-src">${esc(e.src)}</span><span>${esc(e.detail)}</span></div>`
+              ).join('');
+              if (tlEl && tlEl.dataset.lastHtml !== tlHtml) {
+                tlEl.dataset.lastHtml = tlHtml;
+                tlEl.innerHTML = tlHtml;
+              }
+            }
 
             renderTree();
             syncTuningUI(state.tuning);
@@ -2054,7 +3875,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 bar.style.background = (cur.progressPct >= 100) ? '#22c55e' : '#facc15';
               }
             }
-          } catch(e) {}
+          } catch(e) {} finally {
+            statusInFlight = false;
+          }
         }
         let lastComputeData = null;
         let lastComputeBoxes = [];
@@ -2181,7 +4004,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
         pollComputeTimeline();
         setInterval(() => {
           if (!document.hidden) pollStatus();
-        }, 500);
+        }, 1000);
         pollStatus();
         refreshImages();
         </script>

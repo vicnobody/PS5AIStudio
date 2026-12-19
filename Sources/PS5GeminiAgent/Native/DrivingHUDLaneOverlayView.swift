@@ -13,7 +13,7 @@ struct DrivingHUDLaneOverlayView: View {
         guard model.isConnected else { return false }
         return model.isConfirmedDriving
             || model.activeBranch == .driving
-            || model.lastANE.cvMode == "driving"
+            || model.activeBranch == .wantedEvasion
     }
 
     private var laneTint: Color {

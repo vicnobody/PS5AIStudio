@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Dedicated AI Tuning & Debug Mission Panel for macOS Native Studio.
@@ -91,12 +92,21 @@ struct AITuningDashboardView: View {
     private var curriculumCard: some View {
         let lvl = model.tuningState.activeLevel
         let best = model.tuningState.bestTimeByLevel[lvl.rawValue]
+        let lvlPass = model.tuningState.passCountByLevel[lvl.rawValue] ?? 0
+        let lvlAttempt = model.tuningState.attemptCountByLevel[lvl.rawValue] ?? 0
+        let lvlStreak = model.tuningState.streakByLevel[lvl.rawValue] ?? 0
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("🎓 漸進式課程訓練（從小目標開始，越快完成越好）")
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundColor(.yellow)
                 Spacer()
+                Text("🔁 通過 \(lvlPass)/\(lvlAttempt) · 連勝 \(lvlStreak)/10")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill((lvlStreak >= 10 ? Color.green : Color.cyan).opacity(0.20)))
+                    .foregroundColor(lvlStreak >= 10 ? .green : .cyan)
                 if let best {
                     Text(String(format: "🏆 %@ 最佳：%.1fs", lvl.rawValue, best))
                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
@@ -114,7 +124,7 @@ struct AITuningDashboardView: View {
                 Text("⏳ 限時判定（秒）：")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.85))
-                ForEach([15.0, 25.0, 45.0, 60.0, 120.0], id: \.self) { sec in
+                ForEach([15.0, 25.0, 45.0, 60.0, 95.0, 120.0], id: \.self) { sec in
                     Button("\(Int(sec))s") {
                         model.tuningState.currentTimeoutSeconds = sec
                         model.saveAITuning()
@@ -425,6 +435,63 @@ struct AITuningDashboardView: View {
                             Text(isFail ? "❌ 失敗診斷：\(entry.resultSummary)" : "✅ 成功結果：\(entry.resultSummary)")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundColor(isFail ? .red : .green)
+                        }
+                        if (entry.yoloSummary?.isEmpty == false)
+                            || (entry.flowSummary?.isEmpty == false)
+                            || (entry.vlmSummary?.isEmpty == false) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let yolo = entry.yoloSummary, !yolo.isEmpty {
+                                    Text("🎯 YOLO：\(yolo)")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.cyan.opacity(0.14)))
+                                        .foregroundColor(.cyan)
+                                }
+                                if let flow = entry.flowSummary, !flow.isEmpty {
+                                    Text("🌊 光流：\(flow)")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.blue.opacity(0.16)))
+                                        .foregroundColor(Color(red: 0.58, green: 0.80, blue: 1.0))
+                                }
+                                if let vlm = entry.vlmSummary, !vlm.isEmpty {
+                                    Text("👁️ VLM：\(vlm)")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.purple.opacity(0.16)))
+                                        .foregroundColor(Color(red: 0.85, green: 0.72, blue: 1.0))
+                                }
+                            }
+                        }
+                        if let evidenceName = entry.annotatedEvidenceFilename, !evidenceName.isEmpty,
+                           let evidenceURL = AITuningStore.evidenceFileURL(projectDir: model.resolvedProjectDir(), filename: evidenceName),
+                           let nsImg = NSImage(contentsOf: evidenceURL) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text("🖼️ YOLO+光流+VLM 驗證圖：\(evidenceName)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(.yellow)
+                                    Button("🔍 開啟原圖") {
+                                        NSWorkspace.shared.open(evidenceURL)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                                Button {
+                                    NSWorkspace.shared.open(evidenceURL)
+                                } label: {
+                                    Image(nsImage: nsImg)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fit)
+                                        .frame(maxWidth: 480, maxHeight: 280)
+                                        .cornerRadius(8)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(Color.yellow.opacity(0.35), lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                         if let proof = entry.proofVideoFilename, !proof.isEmpty {
                             HStack(spacing: 8) {

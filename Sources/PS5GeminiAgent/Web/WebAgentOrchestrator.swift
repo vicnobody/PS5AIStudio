@@ -71,7 +71,7 @@ public final class WebAgentOrchestrator: @unchecked Sendable {
         apiKey: String?,
         keymap: Keymap = .default,
         initialGoal: String = "玩 GTA6，探索城市並順利推進遊戲",
-        model: String = "gemini-decision-1",
+        model: String = "gemini-decision-2",
         isLive: Bool = false,
         intervalSeconds: Double = 0.6,
         targetFPS: Int = 30,

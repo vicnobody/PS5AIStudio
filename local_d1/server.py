@@ -71,6 +71,8 @@ _rotate_cursor: int = 0
 _tick_index: int = 0
 
 REFLEX_CONTROL_ORDER = (
+    "target_fsm",
+    "micro_goal",
     "route",
     "activity",
     "perception_hz",
@@ -159,6 +161,9 @@ VALID_MENU_SCREEN_TYPES = frozenset({
     "game_title",
     "dialog",
     "pause_menu",
+    "map_menu",
+    "shop_menu",
+    "wheel_menu",
 })
 
 VALID_MENU_ACTIONS = frozenset({
@@ -168,21 +173,28 @@ VALID_MENU_ACTIONS = frozenset({
     "dpad_right",
     "cross",
     "circle",
+    "square",
+    "triangle",
+    "l1",
+    "r1",
     "options",
+    "touchpad",
     "wait",
 })
 
+# Only block REAL-MONEY PlayStation Store / Checkout / Game Deletion — NEVER block in-game GTA Clothing/Barber/Pay'n'Spray shops!
 MENU_SAFETY_BLOCK_KEYWORDS = (
-    "store",
-    "purchase",
-    "checkout",
-    "delete",
+    "playstation store",
+    "ps store",
+    "add to cart",
+    "proceed to checkout",
+    "shark card",
+    "real money",
     "uninstall",
-    "購買",
-    "商店",
-    "結帳",
-    "刪除",
+    "delete game",
+    "刪除遊戲",
     "解除安裝",
+    "結帳付款",
 )
 
 VALID_SYS2_STATUS = frozenset({
@@ -195,13 +207,43 @@ VALID_SYS2_STATUS = frozenset({
 
 VALID_SYS2_SKILLS = frozenset({
     "follow",
+    "walk_explore",
     "stop",
-    "evade",
-    "combat",
-    "menu_nav",
-    "unstuck_reverse",
-    "enter_vehicle",
     "exit_vehicle",
+    "menu_nav",
+    "map_open_index",
+    "map_find_clothing",
+    "map_find_barber",
+    "map_find_spray_chop",
+    "map_find_fence",
+    "map_find_store",
+    "shop_menu_select",
+    "evade",
+    "evade_break_los",
+    "hide_flash_stars",
+    "leave_red_zone",
+    "holster_weapon",
+    "quick_shed_disguise",
+    "swap_trunk_outfit",
+    "change_clothes_shop",
+    "change_hair_barber",
+    "scan_car_waink",
+    "approach_car_door",
+    "enter_vehicle",
+    "solve_lockpick",
+    "ditch_hot_car",
+    "respray_paynspray",
+    "sell_car_chopshop",
+    "park_getaway_ready",
+    "enter_building",
+    "disable_cctv_alarm",
+    "intimidate_clerk",
+    "loot_cash_goods",
+    "fence_stolen_goods",
+    "solve_brawl_qte",
+    "combat",
+    "cover_heal",
+    "unstuck_reverse",
 })
 
 FAST_PRIORITY_QUESTIONS = (
@@ -215,6 +257,8 @@ FAST_PRIORITY_QUESTIONS = (
 )
 
 DEFAULT_QUESTION_CHOICES: Dict[str, str] = {
+    "target_fsm": "on_foot",
+    "micro_goal": "walk_scan_for_car",
     "scene": "on_foot",
     "activity": "roaming",
     "route": "local_general_cv",
@@ -295,12 +339,51 @@ class LocalMetaRequest(BaseModel):
     survival_summary: str = ""
     top_right_hud: str = ""
     scene_hint: str = ""
-    max_tokens: int = 240
+    max_tokens: int = 90
+    pure_caption: bool = True
 
 
 class VLMMenuNavRequest(BaseModel):
     image_b64: str
     goal: str = ""
+    model_id: str = DEFAULT_META_MODEL_ID
+
+
+class VLMExtractCatalogRequest(BaseModel):
+    image_b64: str
+    context_hint: str = ""
+    ocr_lines: List[str] = []
+    model_id: str = DEFAULT_META_MODEL_ID
+
+
+class VLMMapSearchStepRequest(BaseModel):
+    image_b64: str
+    target_query: str
+    resolved_category: str = ""
+    resolved_item: str = ""
+    aliases: List[str] = []
+    phase: str = "search"
+    step_index: int = 0
+    ocr_lines: List[str] = []
+    model_id: str = DEFAULT_META_MODEL_ID
+
+
+class VLMRobberyStepRequest(BaseModel):
+    image_b64: str
+    mission_target: str = "搶劫商店賺取 1000 元"
+    earned_usd: int = 0
+    target_usd: int = 1000
+    distance_m: float = -1.0
+    wanted_stars: int = 0
+    ocr_lines: List[str] = []
+    model_id: str = DEFAULT_META_MODEL_ID
+
+
+class VLMReturnGTA6Request(BaseModel):
+    image_b64: str
+    step_index: int = 0
+    last_action: str = ""
+    ocr_lines: List[str] = []
     model_id: str = DEFAULT_META_MODEL_ID
 
 
@@ -481,22 +564,24 @@ def decide(req: DecisionsRequest):
         _decisions_skipped_busy += 1
         now_mono = time.monotonic()
         fallback_answers: Dict[str, Any] = {}
-        for q_name in all_compact:
+        for q_name, q_spec in all_compact.items():
             cached = _get_cached_answer(q_name, now_mono)
             if cached is not None:
                 fallback_answers[q_name] = cached
             else:
+                crit = q_spec.get("criteria") if isinstance(q_spec, dict) else None
+                first_choice = next(iter(crit.keys()), "none") if isinstance(crit, dict) and crit else "none"
                 fallback_answers[q_name] = {
-                    "choice": "none",
+                    "best_choice": first_choice,
                     "confidence": 0.45,
+                    "probabilities": {first_choice: 0.45},
                 }
         return {
+            "model": _loaded_model_id or MODEL_ID,
             "answers": fallback_answers,
             "latency_ms": 0.2,
             "skipped": True,
             "busy_by": _lock_holder or "local_vlm",
-            "model_id": _loaded_model_id or MODEL_ID,
-            "turbo_mode": bool(req.turbo_mode),
         }
 
     _lock_holder = "s1_decisions"
@@ -594,6 +679,124 @@ def _ensure_meta_model_locked(model_id: str) -> None:
         raise HTTPException(status_code=500, detail=f"Failed to load local VLM {model_id}: {exc}")
 
 
+VALID_PURE_SCENE_STATES = frozenset({
+    "on_foot",
+    "driving",
+    "interact_prompt",
+    "menu",
+    "cutscene",
+})
+
+VALID_CENTER_PROMPTS = frozenset({
+    "none",
+    "square",
+    "triangle",
+    "cross",
+    "circle",
+    "lockpick",
+})
+
+
+def _build_pure_caption_prompt() -> str:
+    return (
+        "請只根據這張 PS5 GTA 遊戲截圖，客觀描述眼前畫面，不要編造目標、不要給操作建議，只輸出嚴格合法的 JSON。\n"
+        "【重要優先順序】\n"
+        "1. 若畫面是全螢幕地圖、暫停選單、設定介面、商店或 PS5 主畫面（無3D遊戲人物與道路視角），scene_state 必須填 \"menu\"，observation 請描述介面或地圖內容，切勿編造主角在街道上。\n"
+        "2. 若畫面上下有電影黑邊或純劇情對話特寫，scene_state 填 \"cutscene\"。\n"
+        "3. 畫面正中央若只是白色小圓點或十字槍枝準心（reticle），或右上角顯示武器彈藥數字（如 15 85），那是持槍步行，嚴禁判為 interact_prompt 或 lockpick，必須填 scene_state=\"on_foot\"、center_prompt=\"none\"！只有在畫面中央明確出現大型撬鎖/點火弧形環或 PS5 按鍵圓標（□△○×）時才填 \"interact_prompt\"。\n"
+        "4. 其餘 3D 遊戲畫面：已坐進車內/車尾追尾視角填 \"driving\"；步行或站車外填 \"on_foot\"。\n"
+        "欄位：\n"
+        '- "observation": 1至2句簡短繁體中文客觀描述（先說明是否為地圖/選單，若是遊戲畫面再描述主角位置、最近車輛方位、前方障礙、小地圖有無導航線）\n'
+        '- "scene_state": "menu" | "cutscene" | "interact_prompt" | "driving" | "on_foot"\n'
+        '- "center_prompt": "none" | "square" | "triangle" | "cross" | "circle" | "lockpick"\n'
+        "僅輸出 JSON："
+    )
+
+
+def _parse_pure_caption_json(raw_text: str) -> Dict[str, str]:
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text.strip(), flags=re.DOTALL).strip()
+    parsed = _extract_json_dict(raw_text)
+    if parsed is None:
+        return {
+            "observation": cleaned[:240] if cleaned else "無法解析畫面描述",
+            "scene_state": "on_foot",
+            "center_prompt": "none",
+            "activity": "roaming",
+            "microGoal": "",
+            "handlingAdvice": "",
+            "targetBranch": "onFootCV",
+            "system2Status": "progressing",
+            "goalProgressPct": "0",
+        }
+
+    obs = str(parsed.get("observation") or "").strip() or cleaned[:240]
+    scene_state = str(parsed.get("scene_state") or parsed.get("sceneState") or "on_foot").strip().lower()
+    if scene_state not in VALID_PURE_SCENE_STATES:
+        if "driv" in scene_state or "car" in scene_state:
+            scene_state = "driving"
+        elif "menu" in scene_state or "map" in scene_state:
+            scene_state = "menu"
+        elif "cutscene" in scene_state or "dialog" in scene_state:
+            scene_state = "cutscene"
+        elif "prompt" in scene_state or "qte" in scene_state or "lock" in scene_state:
+            scene_state = "interact_prompt"
+        else:
+            scene_state = "on_foot"
+
+    # Self-consistency guard: if observation clearly describes 3D gameplay (street/parking/minimap) without
+    # any menu/full-screen map/phone/PS5 UI words, never let enum-order bias emit false `menu`.
+    if scene_state == "menu":
+        menu_kws = ("全螢幕地圖", "全屏地图", "選單", "菜单", "菜單", "暫停", "暂停", "手機", "手机", "主畫面", "主画面", "設定", "设置", "介面", "界面", "loadout", "ps5")
+        world_kws = (
+            "街道", "街邊", "街边", "馬路", "马路", "停車場", "停车场", "小地圖", "小地图",
+            "游泳池", "玩家角色", "主角", "白色小圓點", "玩家正在進行遊戲",
+            "車輛", "车辆", "汽車", "汽车", "貨車", "货车", "貨櫃", "货柜", "碼頭", "码头",
+            "天際線", "天际线", "垃圾桶", "建築", "建筑", "駕駛", "驾驶", "車後方", "车后方",
+        )
+        obs_l = obs.lower()
+        if (not any(k in obs_l for k in menu_kws)) and any(k in obs_l for k in world_kws):
+            scene_state = "driving" if any(k in obs_l for k in ("駕駛", "驾驶", "車內", "车内", "皮卡", "方向盤")) and ("站在" not in obs_l and "站立" not in obs_l and "步行" not in obs_l) else "on_foot"
+
+    center_prompt = str(parsed.get("center_prompt") or parsed.get("centerPrompt") or "none").strip().lower()
+    if center_prompt not in VALID_CENTER_PROMPTS:
+        center_prompt = "none"
+
+    # Reticle / gun-aim guard: small center gun reticle on street/bricks is NOT a lockpick minigame!
+    if center_prompt == "lockpick" or (scene_state == "interact_prompt" and center_prompt == "lockpick"):
+        obs_l = obs.lower()
+        reticle_or_street_kws = ("準心", "准心", "槍", "枪", "手槍", "步槍", "彈藥", "弹药", "紅磚", "红砖", "人行道", "街道", "水溝蓋", "井蓋", "reticle", "crosshair", "pistol")
+        true_lock_kws = ("鎖芯", "锁芯", "撬鎖環", "撬锁环", "點火環", "点火环", "車門鎖", "车门锁", "紅光", "红光", "旋轉右搖桿", "旋转右摇杆")
+        if any(k in obs_l for k in reticle_or_street_kws) and not any(k in obs_l for k in true_lock_kws):
+            center_prompt = "none"
+            scene_state = "on_foot"
+
+    scene_to_activity = {
+        "on_foot": "roaming",
+        "driving": "driving",
+        "interact_prompt": "objective",
+        "menu": "menu",
+        "cutscene": "cutscene",
+    }
+    scene_to_branch = {
+        "on_foot": "onFootCV",
+        "driving": "driving",
+        "interact_prompt": "qteReflex",
+        "menu": "menuOCR",
+        "cutscene": "menuOCR",
+    }
+    return {
+        "observation": obs,
+        "scene_state": scene_state,
+        "center_prompt": center_prompt,
+        "activity": scene_to_activity.get(scene_state, "roaming"),
+        "microGoal": "",
+        "handlingAdvice": "",
+        "targetBranch": scene_to_branch.get(scene_state, "onFootCV"),
+        "system2Status": "progressing",
+        "goalProgressPct": "0",
+    }
+
+
 def _build_local_meta_prompt(req: LocalMetaRequest) -> str:
     ctx_lines: List[str] = []
     if req.long_term_goal.strip():
@@ -614,10 +817,13 @@ def _build_local_meta_prompt(req: LocalMetaRequest) -> str:
         "【嚴格安全禁令】步行狀態絕對不可建議按 L2 或 R2 來移動、左移、右移或轉視角（步行按 L2 是瞄準武器、按 R2 是開槍揮拳！）；"
         "開車 R2油門 / L2煞車倒車 / ✕手煞車 / R1車窗開槍 / 長按○低頭躲子彈；"
         "戰鬥 R1找掩體 / L2瞄準 / R2開槍 / 長按L1+按□吃藥丸補血；地圖 Touchpad 開大地圖 + ✕設導航點。\n"
-        "車輛優先規則：\n"
-        "1. 若玩家正在步行且畫面附近有停放或可搭乘的汽車／卡車／休旅車／機車，請明確輸出 microGoal = \"靠近車輛按△上車\"，且 handlingAdvice 建議用左搖桿 L 靠近車門後按 △ 上車。\n"
-        "2. 若玩家已經在車內（看得到方向盤、車尾或駕駛視角），必須明確輸出 activity = \"driving\"、targetBranch = \"driving\"、microGoal = \"按R2油門沿導航線加速行駛\"。\n"
-        "良好導航習慣：有設導航點時，小地圖上的綠色／青綠色路線就是目標方向，無論步行或開車都優先往綠色導航線方向前進；若 GPS=NONE（無導航線），優先建議按 Touchpad 開地圖設導航點再出發。\n"
+        "GTA 6 查緝熱度（Heat）與變裝規則（務必觀察右上角通緝星與星下紅色圖示）：\n"
+        "- 星色：空心星=區域搜查(收槍自然離開) / 實心白星=被鎖定(高速甩開視線) / 灰星閃爍=已脫離視線(立刻轉進暗巷/停車場熄火躲藏) / 小地圖紅區=熱區(駛離避免重燃)。\n"
+        "- 星下紅圖示對症洗白：衣架(穿著熱度)=開物品輪盤脫拋棄外衣/車廂換裝/去服裝店換裝；人臉(外貌熱度)=戴摘帽子墨鏡面罩/去理髮店換髮型；車輛(車牌熱度)=棄車換路人車或脫離視線後進 Pay 'n' Spray 先修車再噴漆；槍枝=立刻收槍；雙人=分開行動。\n"
+        "車輛、搶劫與賣車規則：\n"
+        "1. 步行近車時輸出 microGoal = \"靠近車輛按△上車\"；在車內時輸出 activity = \"driving\"、targetBranch = \"driving\"。\n"
+        "2. 找服裝店/理髮店/Pay 'n' Spray/銷贓點(Fence)/賣車廠(Chop Shop)/超商：優先按 Options/Touchpad 開地圖 → 按□開圖例索引 → D-Pad 選該類別設導航。\n"
+        "3. 搶劫超商：接應車先車頭朝外停門口 → 進門先留意 CCTV/警報 → L2 威嚇店員裝錢（不亂開槍）→ 撿錢袋 → 逃離消星並將贓物送 Fence（Yasmani/Tyrone）變現；偷車賣車可先開 WAiNK 掃車再開往 Watkins/Pay 'n' Spray/Randy 賣出。\n"
         f"當前狀態：\n{context_block}\n\n"
         "必須包含以下 7 個鍵：\n"
         '- "observation": 1-2句繁體中文畫面觀察（環境、人物、車輛、威脅或HUD狀態）\n'
@@ -779,19 +985,25 @@ def local_meta(req: LocalMetaRequest):
     if not req.image_b64:
         raise HTTPException(status_code=400, detail="image_b64 is required")
 
+    pure_mode = bool(req.pure_caption)
+    max_dim = 384 if pure_mode else 512
     try:
         b64_data = req.image_b64
         if b64_data.startswith("data:") and "," in b64_data:
             b64_data = b64_data.split(",", 1)[1]
         raw_bytes = base64.b64decode(b64_data)
         img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        if max(img.size) > 512:
-            img.thumbnail((512, 512), Image.Resampling.BILINEAR)
+        if max(img.size) > max_dim:
+            img.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image_b64: {exc}")
 
     model_id = (req.model_id or DEFAULT_META_MODEL_ID).strip() or DEFAULT_META_MODEL_ID
-    cache_key = f"{model_id}|{_image_tiny_hash(img)}|{req.short_term_goal[:40]}|{req.scene_hint}"
+    cache_key = (
+        f"{model_id}|pure|{_image_tiny_hash(img)}"
+        if pure_mode
+        else f"{model_id}|{_image_tiny_hash(img)}|{req.short_term_goal[:40]}|{req.scene_hint}"
+    )
     now_m = time.monotonic()
     cached_entry = _meta_frame_cache.get(cache_key)
     if cached_entry and (now_m - cached_entry[1]) <= META_FRAME_CACHE_TTL_SEC:
@@ -800,12 +1012,14 @@ def local_meta(req: LocalMetaRequest):
         resp_copy["latency_ms"] = 0.4
         resp_copy["cache_hit"] = True
         return resp_copy
-    prompt_text = _build_local_meta_prompt(req)
+    prompt_text = _build_pure_caption_prompt() if pure_mode else _build_local_meta_prompt(req)
 
     acquired = _acquire_meta_lock(timeout=4.0)
     if not acquired:
         return {
             "observation": "",
+            "scene_state": "",
+            "center_prompt": "none",
             "activity": "",
             "microGoal": "",
             "handlingAdvice": "",
@@ -827,13 +1041,14 @@ def local_meta(req: LocalMetaRequest):
             prompt_text,
             num_images=1,
         )
+        tok_limit = max(48, min(110, int(req.max_tokens or 90))) if pure_mode else max(64, min(384, int(req.max_tokens or 240)))
         result = generate(
             _meta_model,
             _meta_processor,
             formatted_prompt,
             image=[img],
-            max_tokens=max(64, min(384, int(req.max_tokens or 240))),
-            temperature=0.1,
+            max_tokens=tok_limit,
+            temperature=0.05 if pure_mode else 0.1,
             verbose=False,
         )
         raw_text = result.text if hasattr(result, "text") else str(result)
@@ -849,9 +1064,11 @@ def local_meta(req: LocalMetaRequest):
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     _meta_total_calls += 1
     _meta_avg_latency_ms = elapsed_ms if _meta_total_calls == 1 else (_meta_avg_latency_ms * 0.85 + elapsed_ms * 0.15)
-    parsed = _parse_local_meta_json(raw_text)
+    parsed = _parse_pure_caption_json(raw_text) if pure_mode else _parse_local_meta_json(raw_text)
     resp_payload = {
         "observation": parsed["observation"],
+        "scene_state": parsed.get("scene_state", parsed["activity"]),
+        "center_prompt": parsed.get("center_prompt", "none"),
         "activity": parsed["activity"],
         "microGoal": parsed["microGoal"],
         "handlingAdvice": parsed["handlingAdvice"],
@@ -871,15 +1088,21 @@ def local_meta(req: LocalMetaRequest):
 def _build_vlm_menu_nav_prompt(goal: str) -> str:
     goal_text = goal.strip() or "返回遊戲或繼續遊玩 (Resume gameplay / enter game)"
     return (
-        "你是 PS5 與 GTA 6 繁體中文選單視覺導航 AI。請仔細觀察畫面（可能是 PS5 主畫面、PS5 控制中心疊層、遊戲標題畫面、暫停選單/地圖/設定、確認對話框、或已經在遊戲遊玩畫面），只輸出嚴格合法的 JSON 物件（不要任何額外文字或 markdown）。\n"
+        "你是 PS5 與 GTA 6 精細選單視覺導航 AI。請仔細觀察畫面，辨識目前是遊戲中、大地圖/圖例索引、店內選單（服裝店/理髮店/Pay 'n' Spray/賣車廠/Fence）、暫停選單、確認對話框、或 PS5 系統疊層，只輸出嚴格合法的 JSON 物件。\n"
         f"使用者目標：{goal_text}\n"
-        "PS5 選單按鍵規則：dpad_up/dpad_down/dpad_left/dpad_right 移動游標、cross (✕) 確認、circle (○) 返回/關閉選單或關閉 PS5 控制中心疊層、options 切換暫停選單、wait 等待讀取或已在遊戲中。\n"
-        "特別規則：若看到 PS5 系統控制中心疊層（底部黑底圖示列、左下最新影像片段卡片），請直接輸出 screen_type=\"ps5_overlay\", action=\"circle\" 立刻關閉疊層回到遊戲！\n"
-        "安全守則：絕對不可確認任何購買、商店 (Store/Purchase/Checkout)、刪除 (Delete/Uninstall) 選項，遇到時請輸出 circle。\n\n"
+        "PS5 選單精準操作規則：\n"
+        "1. GTA 6 大地圖找特定商店（理髮廳=風格→美髮和美容 / 服飾店=風格 / 改車噴漆=載具→給點顏色噴漆店或改裝商店 / 武器店=武裝國度 / 便利商店=食物與飲料）：\n"
+        "   - 大地圖最左側有 9 大分類直排圖示列（個人、故事、搶劫、活動、探索、載具、武裝國度、風格、食物與飲料）；□ 是新增自訂標記，不是開圖例！\n"
+        "   - 按 dpad_right 展開左側清單或進入有「>」箭頭的子分類（如 美髮和美容 >）；按 dpad_left 退回左側分類列；用 dpad_up / dpad_down 慢速上下切換分類或項目。\n"
+        "   - 選中目標商店分店後，按 cross (✕) 設定目的地導航，確認標記後按 circle (○) 退出選單回遊戲！\n"
+        "2. 店內換裝／理髮／噴漆／賣車選單（screen_type=\"shop_menu\"）：\n"
+        "   - 依目標選擇分類（上衣/外套/帽子/髮型/修車/噴漆 Respray/賣出 Sell），用 dpad_up/down 選與目前不同且負擔得起的項目，按 cross (✕) 確認套用；Pay 'n' Spray 若要求先修車(Repair)請先按 cross 修車再選噴漆；完成後按 circle (○) 退出店內選單。\n"
+        "3. 頁籤切換可用 l1 / r1；PS5 系統疊層（ps5_overlay）立刻按 circle (○) 關閉回遊戲。\n"
+        "4. 安全守則：僅禁止 PS5 實體金錢商店（PlayStation Store / Checkout / 買點數）與刪除遊戲（Delete Game / Uninstall），遊戲內虛擬貨幣換裝、理髮、修車噴漆、賣車完全允許確認！\n\n"
         "必須包含以下 4 個鍵：\n"
-        '- "screen_type": 只能選一個: "gameplay", "ps5_home", "ps5_overlay", "game_title", "pause_menu", "dialog"\n'
+        '- "screen_type": 只能選一個: "gameplay", "map_menu", "shop_menu", "wheel_menu", "pause_menu", "dialog", "game_title", "ps5_home", "ps5_overlay"\n'
         '- "highlighted": 畫面上目前反白/選取的選項文字（若在遊戲中則填 ""）\n'
-        '- "action": 只能選一個: "cross", "circle", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "options", "wait"\n'
+        '- "action": 只能選一個: "cross", "circle", "square", "triangle", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "l1", "r1", "options", "touchpad", "wait"\n'
         '- "reason": 1句簡短繁體中文理由\n'
         "僅輸出 JSON："
     )
@@ -982,6 +1205,380 @@ def vlm_menu_nav(req: VLMMenuNavRequest):
         "highlighted": parsed["highlighted"],
         "action": parsed["action"],
         "reason": parsed["reason"],
+        "latency_ms": round(elapsed_ms, 1),
+    }
+
+
+def _decode_vlm_image(image_b64: str, max_side: int = 960) -> Image.Image:
+    b64_data = image_b64
+    if b64_data.startswith("data:") and "," in b64_data:
+        b64_data = b64_data.split(",", 1)[1]
+    raw_bytes = base64.b64decode(b64_data)
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return img
+
+
+@app.post("/v1/vlm_extract_menu_catalog")
+def vlm_extract_menu_catalog(req: VLMExtractCatalogRequest):
+    """Uses local VLM (Qwen2.5-VL-3B) to extract GTA 6 menu text, category, store icons & descriptions."""
+    if not req.image_b64:
+        raise HTTPException(status_code=400, detail="image_b64 is required")
+    try:
+        img = _decode_vlm_image(req.image_b64, max_side=960)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image_b64: {exc}")
+
+    model_id = (req.model_id or DEFAULT_META_MODEL_ID).strip() or DEFAULT_META_MODEL_ID
+    ocr_hint = " | ".join(req.ocr_lines[:24]) if req.ocr_lines else "(無)"
+    prompt_text = (
+        "你是 GTA 6 繁體中文選單與地圖商店圖示建檔 VLM。請只根據畫面中實際看得到的選單文字與圖示，輸出嚴格合法的 JSON。\n"
+        f"情境：{req.context_hint or 'GTA 6 地圖左側選單'}\n"
+        f"OCR 辨識文字：{ocr_hint}\n\n"
+        "必須包含以下欄位：\n"
+        '- "screen_type": "map_menu" | "pause_menu" | "shop_menu" | "gameplay" | "other"\n'
+        '- "sidebar_expanded": true 或 false\n'
+        '- "category_title": 左上角大分類標題（如 個人/故事/搶劫/活動/探索/載具/武裝國度/風格/食物與飲料，無則 ""）\n'
+        '- "highlighted_item": 目前白色反白長條選中的那一列項目名稱（無則 ""）\n'
+        '- "highlighted_has_submenu": true 或 false（反白列右側是否有 ">" 箭頭）\n'
+        '- "popup_title": 地圖彈出資訊卡標題（無則 ""）\n'
+        '- "popup_distance": 地圖距離文字（無則 ""）\n'
+        '- "popup_description": 資訊卡簡述（無則 ""）\n'
+        '- "waypoint_set": true 或 false（右下角是否顯示「移除目的地」）\n'
+        '- "items": 陣列，每項為 {"name": "項目名稱", "icon_desc": "實際觀察該項目左側小圖示的外觀形狀與顏色", "has_submenu": true/false}\n'
+        '- "bottom_prompts": 字串陣列，列出右下角按鍵提示\n'
+        "僅輸出 JSON："
+    )
+
+    acquired = _acquire_meta_lock(timeout=12.0)
+    if not acquired:
+        raise HTTPException(status_code=503, detail="Local MLX Metal GPU busy")
+
+    t0 = time.perf_counter()
+    try:
+        _ensure_meta_model_locked(model_id)
+        formatted_prompt = apply_chat_template(_meta_processor, _meta_config, prompt_text, num_images=1)
+        result = generate(
+            _meta_model,
+            _meta_processor,
+            formatted_prompt,
+            image=[img],
+            max_tokens=720,
+            temperature=0.05,
+            verbose=False,
+        )
+        raw_text = result.text if hasattr(result, "text") else str(result)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"VLM catalog extract failed: {exc}")
+    finally:
+        _lock.release()
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    parsed = _extract_json_dict(raw_text) or {}
+    items_out = []
+    raw_items = parsed.get("items")
+    if isinstance(raw_items, list):
+        for it in raw_items[:24]:
+            if isinstance(it, dict) and str(it.get("name") or "").strip():
+                items_out.append({
+                    "name": str(it.get("name")).strip(),
+                    "icon_desc": str(it.get("icon_desc") or "").strip(),
+                    "has_submenu": bool(it.get("has_submenu", False)),
+                })
+    prompts_out = [str(x).strip() for x in (parsed.get("bottom_prompts") or []) if str(x).strip()] if isinstance(parsed.get("bottom_prompts"), list) else []
+    return {
+        "screen_type": str(parsed.get("screen_type") or "map_menu").strip().lower(),
+        "sidebar_expanded": bool(parsed.get("sidebar_expanded", False)),
+        "category_title": str(parsed.get("category_title") or "").strip(),
+        "highlighted_item": str(parsed.get("highlighted_item") or "").strip(),
+        "highlighted_has_submenu": bool(parsed.get("highlighted_has_submenu", False)),
+        "popup_title": str(parsed.get("popup_title") or "").strip(),
+        "popup_distance": str(parsed.get("popup_distance") or "").strip(),
+        "popup_description": str(parsed.get("popup_description") or "").strip(),
+        "waypoint_set": bool(parsed.get("waypoint_set", False)),
+        "items": items_out,
+        "bottom_prompts": prompts_out,
+        "raw_text": raw_text[:600],
+        "latency_ms": round(elapsed_ms, 1),
+    }
+
+
+@app.post("/v1/vlm_map_search_step")
+def vlm_map_search_step(req: VLMMapSearchStepRequest):
+    """Deliberate, slow step-by-step VLM visual searcher for finding and marking a store/POI on GTA 6 map."""
+    if not req.image_b64:
+        raise HTTPException(status_code=400, detail="image_b64 is required")
+    try:
+        img = _decode_vlm_image(req.image_b64, max_side=960)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image_b64: {exc}")
+
+    model_id = (req.model_id or DEFAULT_META_MODEL_ID).strip() or DEFAULT_META_MODEL_ID
+    alias_str = " / ".join(req.aliases[:10]) if req.aliases else req.target_query
+    ocr_hint = " | ".join(req.ocr_lines[:24]) if req.ocr_lines else "(無)"
+    prompt_text = (
+        "你是 GTA 6 地圖選單慢速搜尋 VLM 領航員。請仔細看畫面上的每一個繁體中文選單項目與白色反白游標，判斷下一步最準確的按鍵，只輸出嚴格合法的 JSON。\n"
+        f"使用者想標記的目標：{req.target_query}（對照大分類：{req.resolved_category or '未知'}；對照項目：{req.resolved_item or req.target_query}；別名：{alias_str}）\n"
+        f"目前階段：{req.phase}（第 {req.step_index} 步）\n"
+        f"輔助 OCR 文字：{ocr_hint}\n\n"
+        "GTA 6 地圖操作鐵律：\n"
+        "1. 遊戲畫面(gameplay) → 按 options 開啟暫停選單。\n"
+        "2. 暫停選單(pause_menu) → 確認反白在「地圖」後按 cross (×)；若不在「地圖」則按 dpad_up。\n"
+        "3. 大地圖左側清單未展開 → 按 dpad_right 展開分類清單。\n"
+        "4. 已展開清單但左上角大分類不對（例如目標在「風格」，現在是「故事」）→ 先按 dpad_left 回到最左圖示列，再用 dpad_up / dpad_down 切到目標大分類。\n"
+        "5. 已在目標大分類內（如「風格」）→ 用 dpad_down / dpad_up 慢速對準目標項目（如「美髮和美容」）。\n"
+        "6. 若目標項目已反白且右側有「>」箭頭（代表有多間分店）→ 按 dpad_right 展開分店清單！\n"
+        "7. 已在目標分店上（無「>」箭頭，且地圖出現該店資訊卡與距離）→ 按 cross (×) 設定目的地！\n"
+        "8. 若右下角已顯示「移除目的地」或目標已設完 → 輸出 done（或按 circle 退出）。\n"
+        "9. 嚴禁觸碰 PlayStation 商店或刪除遊戲。\n\n"
+        "必須包含以下欄位：\n"
+        '- "screen_type": "gameplay" | "pause_menu" | "map_menu" | "shop_menu" | "ps5_overlay" | "other"\n'
+        '- "sidebar_expanded": true/false\n'
+        '- "category_title": 左上角大分類標題（如 "風格"，無則 ""）\n'
+        '- "highlighted_item": 目前白色反白項目文字\n'
+        '- "highlighted_has_submenu": true/false\n'
+        '- "target_visible_in_list": true/false\n'
+        '- "target_is_highlighted": true/false\n'
+        '- "in_branch_list": true/false（是否已進入該商店的各分店清單，例如看到多家理髮廳/美髮店名稱與距離）\n'
+        '- "waypoint_confirmed": true/false（右下角是否出現「移除目的地」或已確認標記成功）\n'
+        '- "popup_title": 地圖資訊卡名稱（無則 ""）\n'
+        '- "popup_distance": 距離文字（無則 ""）\n'
+        '- "next_action": 只能選 "options" | "cross" | "circle" | "dpad_up" | "dpad_down" | "dpad_left" | "dpad_right" | "wait" | "done"\n'
+        '- "reason_zh": 1 句具體繁體中文說明（說明你看到了哪個分類/哪個反白項目、為何做這步）\n'
+        "僅輸出 JSON："
+    )
+
+    acquired = _acquire_meta_lock(timeout=12.0)
+    if not acquired:
+        raise HTTPException(status_code=503, detail="Local MLX Metal GPU busy")
+
+    t0 = time.perf_counter()
+    try:
+        _ensure_meta_model_locked(model_id)
+        formatted_prompt = apply_chat_template(_meta_processor, _meta_config, prompt_text, num_images=1)
+        result = generate(
+            _meta_model,
+            _meta_processor,
+            formatted_prompt,
+            image=[img],
+            max_tokens=260,
+            temperature=0.05,
+            verbose=False,
+        )
+        raw_text = result.text if hasattr(result, "text") else str(result)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"VLM map search step failed: {exc}")
+    finally:
+        _lock.release()
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    parsed = _extract_json_dict(raw_text) or {}
+    valid_actions = {"options", "cross", "circle", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "wait", "done"}
+    act = str(parsed.get("next_action") or "wait").strip().lower()
+    if act not in valid_actions:
+        act = "wait"
+    hl = str(parsed.get("highlighted_item") or "").strip()
+    if any(kw in f"{parsed.get('screen_type','')} {hl}".lower() for kw in MENU_SAFETY_BLOCK_KEYWORDS):
+        act = "circle"
+    return {
+        "screen_type": str(parsed.get("screen_type") or "gameplay").strip().lower(),
+        "sidebar_expanded": bool(parsed.get("sidebar_expanded", False)),
+        "category_title": str(parsed.get("category_title") or "").strip(),
+        "highlighted_item": hl,
+        "highlighted_has_submenu": bool(parsed.get("highlighted_has_submenu", False)),
+        "target_visible_in_list": bool(parsed.get("target_visible_in_list", False)),
+        "target_is_highlighted": bool(parsed.get("target_is_highlighted", False)),
+        "in_branch_list": bool(parsed.get("in_branch_list", False)),
+        "waypoint_confirmed": bool(parsed.get("waypoint_confirmed", False)),
+        "popup_title": str(parsed.get("popup_title") or "").strip(),
+        "popup_distance": str(parsed.get("popup_distance") or "").strip(),
+        "next_action": act,
+        "reason_zh": str(parsed.get("reason_zh") or "依據 VLM 畫面分析推進選單搜尋").strip(),
+        "raw_text": raw_text[:450],
+        "latency_ms": round(elapsed_ms, 1),
+    }
+
+
+@app.post("/v1/vlm_robbery_step")
+def vlm_robbery_step(req: VLMRobberyStepRequest):
+    """Local VLM (Qwen2.5-VL-3B) tactical step advisor for GTA 6 store entry, clerk intimidation, register/case looting & escape."""
+    if not req.image_b64:
+        raise HTTPException(status_code=400, detail="image_b64 is required")
+    try:
+        img = _decode_vlm_image(req.image_b64, max_side=640)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image_b64: {exc}")
+
+    model_id = (req.model_id or DEFAULT_META_MODEL_ID).strip() or DEFAULT_META_MODEL_ID
+    ocr_hint = " | ".join(req.ocr_lines[:20]) if req.ocr_lines else "(無)"
+    prompt_text = (
+        "你是 GTA 6 實戰搶劫／賺錢戰術視覺 VLM。請觀察畫面與畫面提示文字，決定下一步最有效的行動，只輸出嚴格合法的 JSON。\n"
+        f"任務目標：{req.mission_target}（目前淨賺 ${req.earned_usd} / 目標 ${req.target_usd}；距目標約 {req.distance_m:.0f} 公尺；通緝星數={req.wanted_stars}）\n"
+        f"畫面 OCR 提示文字：{ocr_hint}\n\n"
+        "行動選擇規則（action 只能選一個）：\n"
+        '- "walk_door": 角色在店外且看到商店玻璃門／入口 → 朝門走進去（填 steer_x: -1.0左..+1.0右）\n'
+        '- "approach_counter": 已在店內，朝收銀櫃檯／店員／玻璃展示櫃靠近（填 steer_x）\n'
+        '- "intimidate_clerk": 已在店內面對店員／收銀員 → 拔槍舉槍 L2 瞄準威嚇店員交出收銀機現金！\n'
+        '- "smash_case": 面對珠寶／當舖玻璃展示櫃或收銀機 → 近距離按 ○/□ 敲破或搶收銀機\n'
+        '- "loot_prompt": 畫面出現可拿取／搜刮／打開／收銀機／出售互動提示 → 按對應按鈕（填 button: triangle/square/cross/r1）\n'
+        '- "escape_out": 已賺夠或被警察圍捕／受擊危急 → 立刻轉身衝出店外逃逸\n'
+        '- "turn_scan": 沒看到門或目標 → 轉動鏡頭尋找入口或櫃檯（填 steer_x: -0.7或+0.7）\n\n'
+        "必須包含欄位：\n"
+        '- "location": "outside" | "doorway" | "inside_store" | "menu"\n'
+        '- "sees_clerk": true/false\n'
+        '- "sees_register_or_loot": true/false\n'
+        '- "sees_door": true/false\n'
+        '- "action": "walk_door" | "approach_counter" | "intimidate_clerk" | "smash_case" | "loot_prompt" | "escape_out" | "turn_scan"\n'
+        '- "button": "none" | "triangle" | "square" | "cross" | "circle" | "l1" | "l2" | "r1" | "r2"\n'
+        '- "steer_x": 數字 (-1.0 到 +1.0)\n'
+        '- "reason_zh": 1句簡短繁體中文說明\n'
+        "僅輸出 JSON："
+    )
+
+    acquired = _acquire_meta_lock(timeout=10.0)
+    if not acquired:
+        raise HTTPException(status_code=503, detail="Local MLX Metal GPU busy")
+
+    t0 = time.perf_counter()
+    try:
+        _ensure_meta_model_locked(model_id)
+        formatted_prompt = apply_chat_template(_meta_processor, _meta_config, prompt_text, num_images=1)
+        result = generate(
+            _meta_model,
+            _meta_processor,
+            formatted_prompt,
+            image=[img],
+            max_tokens=180,
+            temperature=0.05,
+            verbose=False,
+        )
+        raw_text = result.text if hasattr(result, "text") else str(result)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"VLM robbery step failed: {exc}")
+    finally:
+        _lock.release()
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    parsed = _extract_json_dict(raw_text) or {}
+    valid_acts = {"walk_door", "approach_counter", "intimidate_clerk", "smash_case", "loot_prompt", "escape_out", "turn_scan"}
+    act = str(parsed.get("action") or "turn_scan").strip().lower()
+    if act not in valid_acts:
+        act = "turn_scan"
+    btn = str(parsed.get("button") or "none").strip().lower()
+    try:
+        sx = max(-1.0, min(1.0, float(parsed.get("steer_x", 0.0))))
+    except Exception:
+        sx = 0.0
+    return {
+        "location": str(parsed.get("location") or "outside").strip().lower(),
+        "sees_clerk": bool(parsed.get("sees_clerk", False)),
+        "sees_register_or_loot": bool(parsed.get("sees_register_or_loot", False)),
+        "sees_door": bool(parsed.get("sees_door", False)),
+        "action": act,
+        "button": btn,
+        "steer_x": round(sx, 2),
+        "reason_zh": str(parsed.get("reason_zh") or "依 VLM 判斷推進商店搶劫").strip(),
+        "latency_ms": round(elapsed_ms, 1),
+    }
+
+
+@app.post("/v1/vlm_return_gta6")
+def vlm_return_gta6(req: VLMReturnGTA6Request):
+    """Local VLM (Qwen2.5-VL-3B) dedicated PS5-OS / Non-Gameplay Recovery Advisor to navigate back into live GTA 6 gameplay."""
+    if not req.image_b64:
+        raise HTTPException(status_code=400, detail="image_b64 is required")
+    try:
+        img = _decode_vlm_image(req.image_b64, max_side=640)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image_b64: {exc}")
+
+    model_id = (req.model_id or DEFAULT_META_MODEL_ID).strip() or DEFAULT_META_MODEL_ID
+    ocr_hint = " | ".join(req.ocr_lines[:24]) if req.ocr_lines else "(無)"
+    prompt_text = (
+        "你是 PS5 遊戲會話守護 VLM。你的唯一任務是判斷目前 PS5 畫面是否已經在「GTA 6 即時遊玩畫面」，"
+        "如果不是（例如跳出到 PS5 獎盃、PS5 主頁/歡迎中心、PS5 控制中心、PlayStation Store 廣告、GTA 6 暫停選單或主標題），"
+        "請輸出下一步最安全、最直接回到 GTA 6 遊戲畫面的手把按鍵。只輸出嚴格合法的 JSON。\n"
+        f"目前已執行步數：{req.step_index}，上一步按鍵：{req.last_action or '無'}\n"
+        f"畫面 OCR 文字：{ocr_hint}\n\n"
+        "screen_type 分類規則：\n"
+        "- gta6_gameplay: 已在 GTA 6 3D 世界（可見主角或載具、左下角小地圖或頂部指南針，且畫面沒有 PS5 系統時鐘 PM/AM、沒有獎盃/商店/主頁/暫停選單覆蓋）\n"
+        "- ps5_trophies_or_subpage: PS5 獎盃清單、排序選單、設定子頁面、官方最新消息展開頁\n"
+        "- ps5_store_or_news: PlayStation Store 促銷廣告卡片（例如 SAVE UP TO 90%）或新聞展開頁\n"
+        "- ps5_control_center: 畫面下方出現 PS5 控制中心橫向圖示列（主頁/切換器/通知/遊戲基地）或活動卡片覆蓋在遊戲上\n"
+        "- ps5_home: PS5 主頁（上方有「遊戲」「媒體」分頁與橫排遊戲圖示，或「歡迎中心」卡片）\n"
+        "- gta6_pause_menu: GTA 6 遊戲內暫停選單或大地圖（可見「地圖」「簡報」「統計資料」「設定」「設定目的地」）\n"
+        "- gta6_title_screen: GTA 6 標題畫面或「故事模式」「繼續」啟動選單\n"
+        "- gta6_loading: 黑底讀取畫面或載入百分比\n\n"
+        "action 選擇規則（只能選一個：done / circle / cross / ps / dpad_up / dpad_down / dpad_left / dpad_right / options / wait）：\n"
+        "1) gta6_gameplay -> action=\"done\"\n"
+        "2) ps5_trophies_or_subpage 或 ps5_store_or_news -> action=\"circle\"（退回上一層）\n"
+        "3) ps5_control_center -> 若背景可見 GTA 6 遊戲畫面選 \"ps\" 關閉控制中心；若在切換器選單內且選中 GTA 6 選 \"cross\"\n"
+        "4) ps5_home -> 若畫面主按鈕顯示「玩遊戲」或「繼續遊戲」且標題是 Grand Theft Auto VI，選 \"cross\"；"
+        "若焦點在歡迎中心下方卡片（獎盃/最近遊玩/電池電量），選 \"dpad_up\" 回到上方遊戲列；"
+        "若焦點在上方遊戲列但選中的不是 Grand Theft Auto VI，選 \"dpad_right\"（若已在最右側選 \"dpad_left\"）\n"
+        "5) gta6_pause_menu -> action=\"circle\"\n"
+        "6) gta6_title_screen -> action=\"cross\"\n"
+        "7) gta6_loading -> action=\"wait\"\n\n"
+        "JSON 格式（鍵名不可更動）：\n"
+        "{\n"
+        '  "screen_type": "gta6_gameplay|ps5_trophies_or_subpage|ps5_store_or_news|ps5_control_center|ps5_home|gta6_pause_menu|gta6_title_screen|gta6_loading|unknown",\n'
+        '  "gta6_tile_highlighted": true/false,\n'
+        '  "action": "done|circle|cross|ps|dpad_up|dpad_down|dpad_left|dpad_right|options|wait",\n'
+        '  "reason_zh": "1句簡短繁體中文說明"\n'
+        "}\n僅輸出 JSON："
+    )
+
+    acquired = _acquire_meta_lock(timeout=10.0)
+    if not acquired:
+        raise HTTPException(status_code=503, detail="Local MLX Metal GPU busy")
+
+    t0 = time.perf_counter()
+    try:
+        _ensure_meta_model_locked(model_id)
+        formatted_prompt = apply_chat_template(_meta_processor, _meta_config, prompt_text, num_images=1)
+        result = generate(
+            _meta_model,
+            _meta_processor,
+            formatted_prompt,
+            image=[img],
+            max_tokens=160,
+            temperature=0.05,
+            verbose=False,
+        )
+        raw_text = result.text if hasattr(result, "text") else str(result)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"VLM return GTA6 failed: {exc}")
+    finally:
+        _lock.release()
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    parsed = _extract_json_dict(raw_text) or {}
+    valid_screens = {
+        "gta6_gameplay", "ps5_trophies_or_subpage", "ps5_store_or_news",
+        "ps5_control_center", "ps5_home", "gta6_pause_menu",
+        "gta6_title_screen", "gta6_loading", "unknown"
+    }
+    valid_acts = {"done", "circle", "cross", "ps", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "options", "wait"}
+    st = str(parsed.get("screen_type") or "unknown").strip().lower()
+    if st not in valid_screens:
+        st = "unknown"
+    act = str(parsed.get("action") or "circle").strip().lower()
+    if act not in valid_acts:
+        act = "circle"
+    return {
+        "screen_type": st,
+        "gta6_tile_highlighted": bool(parsed.get("gta6_tile_highlighted", False)),
+        "action": act,
+        "reason_zh": str(parsed.get("reason_zh") or "依 VLM 畫面分析執行返回 GTA 6 操作").strip(),
         "latency_ms": round(elapsed_ms, 1),
     }
 
@@ -1097,8 +1694,14 @@ def _build_system2_think_prompt(req: System2ThinkRequest) -> str:
         '- "goal_progress_pct": 整數 0 到 100\n'
         '- "distance_assessment": 1句繁體中文評估與目標的距離或進度變化（優先參照左下角小地圖目的地）\n'
         '- "stuck_diagnosis": 1句繁體中文診斷卡住原因或確認順暢\n'
-        '- "micro_goal": 1句簡短可執行的繁體中文微目標\n'
-        '- "recommended_skill": 只能選一個: "follow", "stop", "evade", "combat", "menu_nav", "unstuck_reverse", "enter_vehicle", "exit_vehicle"\n'
+        '- "micro_goal": 1句簡短可執行的繁體中文超短期意圖（絕不修改使用者的短期目標）\n'
+        '- "recommended_skill": 請從細分原子意圖中選最精準的一個：\n'
+        '  [探索移動] follow | walk_explore | stop | exit_vehicle\n'
+        '  [地圖選單] menu_nav | map_open_index | map_find_clothing | map_find_barber | map_find_spray_chop | map_find_fence | map_find_store | shop_menu_select\n'
+        '  [消星偽裝] evade_break_los | hide_flash_stars | leave_red_zone | holster_weapon | quick_shed_disguise | swap_trunk_outfit | change_clothes_shop | change_hair_barber\n'
+        '  [偷車賣車] scan_car_waink | approach_car_door | enter_vehicle | solve_lockpick | ditch_hot_car | respray_paynspray | sell_car_chopshop\n'
+        '  [搶劫銷贓] park_getaway_ready | enter_building | disable_cctv_alarm | intimidate_clerk | loot_cash_goods | fence_stolen_goods\n'
+        '  [戰鬥脫困] solve_brawl_qte | combat | cover_heal | unstuck_reverse | evade\n'
         '- "next_steps": 陣列（1-3個簡短繁體中文行動步驟）\n'
         "僅輸出 JSON："
     )

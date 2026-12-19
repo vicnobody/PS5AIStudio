@@ -89,6 +89,12 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
     public let lightweightCV: LightweightCVSnapshot
     // 6. Traditional CV Top-Right HUD Crop OCR values (cash / ammo / timer / distance / wanted info)
     public let topRightStatusTexts: [String]
+    // 7. Top Compass Cardinal Heading ("N" | "E" | "S" | "W" | "") + normalized X (0.50 = dead center) + GPS Distance (meters) + Waypoint X + Cash USD
+    public let compassCardinal: String
+    public let compassCardinalX: Double
+    public let gpsDistanceMeters: Double?
+    public let gpsWaypointX: Double?
+    public let hudCashUSD: Int?
 
     public static let empty = ANEPerceptionResult(
         timestamp: 0,
@@ -106,7 +112,12 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
         cvMode: "unknown", cvModeConfidence: 0, cvModeReason: "",
         visionLatencyMs: 0, depthLatencyMs: 0, objectLatencyMs: 0,
         lightweightCV: .empty,
-        topRightStatusTexts: []
+        topRightStatusTexts: [],
+        compassCardinal: "",
+        compassCardinalX: 0.5,
+        gpsDistanceMeters: nil,
+        gpsWaypointX: nil,
+        hudCashUSD: nil
     )
 
     public var compactCVSummary: String {
@@ -174,20 +185,53 @@ public final class ANEPerceptor: @unchecked Sendable {
     private var cachedOCRTextCount = 0
     private var cachedAllOCRTexts: [String] = []
     private var cachedQTEType = "none"
+    private var lastCompassOCRTime: TimeInterval = 0
+    private var cachedCompassCardinal: String = ""
+    private var cachedCompassCardinalX: Double = 0.5
+    private var cachedGPSDistanceMeters: Double? = nil
+    private var cachedGPSWaypointX: Double? = nil
+    private var lastGPSWaypointXAt: TimeInterval = 0
+    private var lastGPSDistUpdatedAt: TimeInterval = 0
+    private var pendingGPSJumpMeters: Double? = nil
+    private var cachedDepthAvailable: Bool = false
+    private var cachedDepthLeft: Double = 1.0
+    private var cachedDepthCenter: Double = 1.0
+    private var cachedDepthRight: Double = 1.0
+    private var cachedDepthGrid: [Double] = [Double](repeating: 1.0, count: 9)
+    private var cachedDepthBias: Double = 0.0
+    private var cachedCollisionRisk: Bool = false
     public let lightweightCVPack = LightweightCVPack()
 
-    public init(loadDepthModelAsync: Bool = true) {
+    public init(loadDepthModelAsync: Bool = false) {
         if loadDepthModelAsync {
             reloadModelsAsync()
         }
     }
 
-    public func reloadModelsAsync(completion: (@Sendable () -> Void)? = nil) {
+    /// Release CoreML ANE models (DepthAnythingV2 + YOLO11n) & cached heatmaps from memory when AI is OFF.
+    public func unloadModels() {
+        lock.withLock {
+            vnDepthModel = nil
+            isDepthLoaded = false
+            vnYoloModel = nil
+            isYoloLoaded = false
+            latestHeatmapCG = nil
+            latestTopRightCropCG = nil
+        }
+    }
+
+    /// Lazily load only the enabled CoreML ANE models on demand when AI starts.
+    public func ensureModelsLoadedAsync(loadDepth: Bool = true, loadYolo: Bool = true, completion: (@Sendable () -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.loadDepthModelIfPresent()
-            self?.loadYoloModelIfPresent()
+            guard let self else { return }
+            if loadDepth { self.loadDepthModelIfPresent() }
+            if loadYolo { self.loadYoloModelIfPresent() }
             completion?()
         }
+    }
+
+    public func reloadModelsAsync(completion: (@Sendable () -> Void)? = nil) {
+        ensureModelsLoadedAsync(loadDepth: true, loadYolo: true, completion: completion)
     }
 
     public func loadDepthModelSync() {
@@ -196,6 +240,7 @@ public final class ANEPerceptor: @unchecked Sendable {
     }
 
     private func loadYoloModelIfPresent() {
+        if lock.withLock({ isYoloLoaded && vnYoloModel != nil }) { return }
         let fm = FileManager.default
         let compiledURL = URL(fileURLWithPath: Self.compiledYoloModelPath)
         let pkgURL = URL(fileURLWithPath: Self.defaultYoloModelPath)
@@ -234,6 +279,7 @@ public final class ANEPerceptor: @unchecked Sendable {
     }
 
     private func loadDepthModelIfPresent() {
+        if lock.withLock({ isDepthLoaded && vnDepthModel != nil }) { return }
         let fm = FileManager.default
         let compiledURL = URL(fileURLWithPath: Self.compiledDepthModelPath)
         let pkgURL = URL(fileURLWithPath: Self.defaultDepthModelPath)
@@ -298,26 +344,32 @@ public final class ANEPerceptor: @unchecked Sendable {
             let h = Double(CVPixelBufferGetHeight(pb))
             guard w >= 160, h >= 90 else { return lock.withLock { cachedTopRightTexts } }
             let ciImg = CIImage(cvPixelBuffer: pb)
-            // CIImage origin is bottom-left: top 1%..22% corresponds to y: 0.78*h .. 0.99*h
+            // CIImage origin is bottom-left: top 0.5%..19% corresponds to y: 0.81*h .. 0.995*h
             let cropRect = CGRect(
-                x: w * 0.72,
-                y: h * 0.78,
-                width: w * 0.27,
-                height: h * 0.21
+                x: w * 0.74,
+                y: h * 0.81,
+                width: w * 0.255,
+                height: h * 0.185
             )
-            cropped = topRightCIContext.createCGImage(ciImg, from: cropRect)
+            let upscaled = ciImg.cropped(to: cropRect).transformed(by: CGAffineTransform(scaleX: 2.0, y: 2.0))
+            cropped = topRightCIContext.createCGImage(upscaled, from: upscaled.extent)
         } else if let cg = cgImage {
             let w = Double(cg.width)
             let h = Double(cg.height)
             guard w >= 160, h >= 90 else { return lock.withLock { cachedTopRightTexts } }
             // CGImage.cropping origin is top-left
             let cropRect = CGRect(
-                x: w * 0.72,
-                y: h * 0.01,
-                width: w * 0.27,
-                height: h * 0.21
+                x: w * 0.74,
+                y: h * 0.005,
+                width: w * 0.255,
+                height: h * 0.185
             )
-            cropped = cg.cropping(to: cropRect)
+            if let rawCrop = cg.cropping(to: cropRect) {
+                let ciUp = CIImage(cgImage: rawCrop).transformed(by: CGAffineTransform(scaleX: 2.0, y: 2.0))
+                cropped = topRightCIContext.createCGImage(ciUp, from: ciUp.extent) ?? rawCrop
+            } else {
+                cropped = nil
+            }
         } else {
             cropped = nil
         }
@@ -328,9 +380,10 @@ public final class ANEPerceptor: @unchecked Sendable {
 
         var texts: [String] = []
         let req = VNRecognizeTextRequest()
-        req.recognitionLevel = .fast
+        req.recognitionLevel = .accurate
+        req.recognitionLanguages = ["en-US"]
         req.usesLanguageCorrection = false
-        req.minimumTextHeight = 0.08
+        req.minimumTextHeight = 0.025
         let hnd = VNImageRequestHandler(cgImage: cropCG, orientation: .up, options: [:])
         try? hnd.perform([req])
         if let obs = req.results {
@@ -365,9 +418,9 @@ public final class ANEPerceptor: @unchecked Sendable {
         let tVisionStart = Date().timeIntervalSinceReferenceDate
         let now = tVisionStart
 
-        // In QTE Interrupt Mode (runDepth == false && runYOLO == false), run ONLY ultra-fast OCR every 0.08s!
+        // In QTE Interrupt Mode (runDepth == false && runYOLO == false), run ONLY fast prompt OCR every 0.20s!
         let isQTEFastMode = (!runDepth && !runYOLO)
-        let ocrInterval = isQTEFastMode ? 0.08 : 0.22
+        let ocrInterval = isQTEFastMode ? 0.20 : 0.45
 
         let humanReq = VNDetectHumanRectanglesRequest()
         humanReq.upperBodyOnly = false
@@ -376,16 +429,54 @@ public final class ANEPerceptor: @unchecked Sendable {
 
         var requests: [VNRequest] = isQTEFastMode ? [] : [humanReq, horizonReq, saliencyReq]
 
-        // 2. Fast Prompt & QTE OCR on ANE
+        // 2. Accurate Traditional-Chinese + English Interact-Prompt & QTE OCR on ANE (ROI excludes compass/minimap clutter)
         let shouldDoOCR = runOCR && (now - lock.withLock { lastOCRTime } >= ocrInterval)
         var textReq: VNRecognizeTextRequest?
         if shouldDoOCR {
             let tr = VNRecognizeTextRequest()
-            tr.recognitionLevel = .fast
+            tr.recognitionLevel = .accurate
+            tr.recognitionLanguages = ["zh-Hant", "zh-Hans", "en-US"]
             tr.usesLanguageCorrection = false
             tr.minimumTextHeight = 0.018
+            tr.regionOfInterest = CGRect(x: 0.08, y: 0.14, width: 0.84, height: 0.62)
             textReq = tr
             requests.append(tr)
+        }
+        // 2b. Top Compass Cardinal (N/E/S/W) + Top-Center & Bottom-Left GPS Distance OCR (~3 Hz on native HD CVPixelBuffer!)
+        let shouldDoCompassOCR = !isQTEFastMode && (now - lock.withLock { lastCompassOCRTime } >= 0.34)
+        var compassTextReq: VNRecognizeTextRequest?
+        var topDistTextReq: VNRecognizeTextRequest?
+        var distTextReq: VNRecognizeTextRequest?
+        if shouldDoCompassOCR {
+            let cr = VNRecognizeTextRequest()
+            cr.recognitionLevel = .accurate
+            cr.recognitionLanguages = ["en-US"]
+            cr.usesLanguageCorrection = false
+            cr.minimumTextHeight = 0.005
+            // GTA 6 top compass sits very close to the top edge (Vision y=0.925..0.997)
+            cr.regionOfInterest = CGRect(x: 0.24, y: 0.925, width: 0.52, height: 0.072)
+            compassTextReq = cr
+            requests.append(cr)
+
+            // GTA 6 waypoint distance ("0.19 英里", "496 英尺", "1.4 公里") renders right under the top compass bar
+            let tdr = VNRecognizeTextRequest()
+            tdr.recognitionLevel = .accurate
+            tdr.recognitionLanguages = ["zh-Hant", "en-US"]
+            tdr.usesLanguageCorrection = false
+            tdr.minimumTextHeight = 0.008
+            tdr.regionOfInterest = CGRect(x: 0.16, y: 0.82, width: 0.68, height: 0.12)
+            topDistTextReq = tdr
+            requests.append(tdr)
+
+            // Turn-by-turn / next-maneuver distance ("靠左行駛 61 英尺") renders above bottom-left minimap
+            let dr = VNRecognizeTextRequest()
+            dr.recognitionLevel = .accurate
+            dr.recognitionLanguages = ["zh-Hant", "en-US"]
+            dr.usesLanguageCorrection = false
+            dr.minimumTextHeight = 0.010
+            dr.regionOfInterest = CGRect(x: 0.01, y: 0.01, width: 0.26, height: 0.30)
+            distTextReq = dr
+            requests.append(dr)
         }
 
         if !requests.isEmpty {
@@ -464,15 +555,94 @@ public final class ANEPerceptor: @unchecked Sendable {
                 cachedQTEType = qte
             }
         }
-        let (pDet, pText, pBtn, ocrCount, allOCR, detectedQTE) = lock.withLock {
-            (cachedPromptDetected, cachedPromptText, cachedPromptButton, cachedOCRTextCount, cachedAllOCRTexts, cachedQTEType)
+        if let cr = compassTextReq {
+            var foundCard = ""
+            var foundCardX = 0.5
+            var bestCenterDist = 999.0
+            for ob in (cr.results ?? []) {
+                let rawFull = (ob.topCandidates(1).first?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let cleaned = rawFull.filter { $0.isLetter || "北東南西".contains($0) }
+                let mapped: String
+                if cleaned == "N" || cleaned == "北" { mapped = "N" }
+                else if cleaned == "E" || cleaned == "東" { mapped = "E" }
+                else if cleaned == "S" || cleaned == "南" { mapped = "S" }
+                else if cleaned == "W" || cleaned == "西" { mapped = "W" }
+                else { continue }
+                let fullX = 0.24 + Double(ob.boundingBox.midX) * 0.52
+                let d = abs(fullX - 0.50)
+                if d < bestCenterDist {
+                    bestCenterDist = d
+                    foundCard = mapped
+                    foundCardX = fullX
+                }
+            }
+            var parsedDistM: Double? = nil
+            var parsedWaypointX: Double? = nil
+            // Prioritize top-center total waypoint distance ("0.19 英里", "496 英尺") AND capture exact full-screen X!
+            for obs in (topDistTextReq?.results ?? []) {
+                guard let txt = obs.topCandidates(1).first?.string else { continue }
+                if let m = Self.parseGPSDistanceMeters(from: txt) {
+                    parsedDistM = m
+                    // Convert ROI x (0.16..0.84) to full-screen normalized X (0.50 = dead ahead!)
+                    parsedWaypointX = 0.16 + Double(obs.boundingBox.midX) * 0.68
+                    break
+                }
+            }
+            if parsedDistM == nil {
+                let distCandidates = (distTextReq?.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                for txt in distCandidates {
+                    if let m = Self.parseGPSDistanceMeters(from: txt) {
+                        parsedDistM = m
+                        break
+                    }
+                }
+            }
+            lock.withLock {
+                lastCompassOCRTime = now
+                if !foundCard.isEmpty {
+                    cachedCompassCardinal = foundCard
+                    cachedCompassCardinalX = foundCardX
+                }
+                if let parsedWaypointX {
+                    cachedGPSWaypointX = parsedWaypointX
+                    lastGPSWaypointXAt = now
+                } else if (now - lastGPSWaypointXAt) > 2.2 {
+                    cachedGPSWaypointX = nil
+                }
+                if let parsedDistM {
+                    // Reject 1-frame OCR street-number glitches unless 2 consecutive frames agree or >5s stale
+                    if let prev = cachedGPSDistanceMeters,
+                       (now - lastGPSDistUpdatedAt) < 5.0,
+                       abs(parsedDistM - prev) > 650.0 {
+                        if let pend = pendingGPSJumpMeters, abs(parsedDistM - pend) <= 250.0 {
+                            cachedGPSDistanceMeters = parsedDistM
+                            lastGPSDistUpdatedAt = now
+                            pendingGPSJumpMeters = nil
+                        } else {
+                            pendingGPSJumpMeters = parsedDistM
+                        }
+                    } else {
+                        cachedGPSDistanceMeters = parsedDistM
+                        lastGPSDistUpdatedAt = now
+                        pendingGPSJumpMeters = nil
+                    }
+                }
+            }
         }
+        let (compCard, compCardX, gpsDistM, gpsWpX): (String, Double, Double?, Double?) = lock.withLock {
+            let freshWpX = (now - lastGPSWaypointXAt) <= 2.5 ? cachedGPSWaypointX : nil
+            return (cachedCompassCardinal, cachedCompassCardinalX, cachedGPSDistanceMeters, freshWpX)
+        }
+        let (pDet, pText, pBtn, ocrCount, allOCR, detectedQTE): (Bool, String, String, Int, [String], String) = runOCR
+            ? lock.withLock {
+                (cachedPromptDetected, cachedPromptText, cachedPromptButton, cachedOCRTextCount, cachedAllOCRTexts, cachedQTEType)
+            }
+            : (false, "", "none", 0, [], "none")
 
-        // 3. 3D Road Depth on ANE (DepthAnythingV2SmallF16 CoreML)
-        var depthAvail = false
-        var dLeft = 1.0, dCenter = 1.0, dRight = 1.0, dBias = 0.0
-        var dGrid = [Double](repeating: 1.0, count: 9)
-        var collisionRisk = false
+        // 3. 3D Road Depth on ANE (DepthAnythingV2SmallF16 CoreML) — preserve last cached reading when S004 skips a Depth tick!
+        var (depthAvail, dLeft, dCenter, dRight, dGrid, dBias, collisionRisk): (Bool, Double, Double, Double, [Double], Double, Bool) = lock.withLock {
+            (cachedDepthAvailable, cachedDepthLeft, cachedDepthCenter, cachedDepthRight, cachedDepthGrid, cachedDepthBias, cachedCollisionRisk)
+        }
         var depthMs = 0
 
         if runDepth, let vnModel = lock.withLock({ vnDepthModel }) {
@@ -491,7 +661,12 @@ public final class ANEPerceptor: @unchecked Sendable {
                 dGrid = stats.grid3x3
                 dBias = stats.steerBias
                 collisionRisk = stats.collisionRisk
-                if let hm = stats.heatmap { lock.withLock { latestHeatmapCG = hm } }
+                lock.withLock {
+                    cachedDepthAvailable = true
+                    cachedDepthLeft = dLeft; cachedDepthCenter = dCenter; cachedDepthRight = dRight
+                    cachedDepthGrid = dGrid; cachedDepthBias = dBias; cachedCollisionRisk = collisionRisk
+                    if let hm = stats.heatmap { latestHeatmapCG = hm }
+                }
             } else if let featObs = depthReq.results?.first as? VNCoreMLFeatureValueObservation,
                       let pb = featObs.featureValue.imageBufferValue {
                 let stats = Self.analyzeDepthPixelBuffer(pb)
@@ -502,7 +677,12 @@ public final class ANEPerceptor: @unchecked Sendable {
                 dGrid = stats.grid3x3
                 dBias = stats.steerBias
                 collisionRisk = stats.collisionRisk
-                if let hm = stats.heatmap { lock.withLock { latestHeatmapCG = hm } }
+                lock.withLock {
+                    cachedDepthAvailable = true
+                    cachedDepthLeft = dLeft; cachedDepthCenter = dCenter; cachedDepthRight = dRight
+                    cachedDepthGrid = dGrid; cachedDepthBias = dBias; cachedCollisionRisk = collisionRisk
+                    if let hm = stats.heatmap { latestHeatmapCG = hm }
+                }
             }
         }
 
@@ -565,21 +745,22 @@ public final class ANEPerceptor: @unchecked Sendable {
             // Exclude the third-person protagonist's own body (large near-bottom person in over-the-shoulder view)
             // so walking on foot NEVER self-triggers frontCollisionRisk=true & depthCenterOpen=0.20!
             let isPlayerOwnBody = obj.label.lowercased() == "person"
-                && obj.y2 >= 0.82 && obj.h >= 0.36 && cx >= 0.16 && cx <= 0.74
+                && obj.y2 >= 0.72 && obj.h >= 0.30 && cx >= 0.14 && cx <= 0.80
             if isPlayerOwnBody { continue }
 
-            let inForwardLane = (cx >= 0.28 && cx <= 0.72) && (obj.y2 >= 0.34 && obj.y2 <= 0.78)
+            let inForwardLane = (cx >= 0.35 && cx <= 0.65) && (obj.y2 >= 0.58 && obj.y2 <= 0.80)
             guard inForwardLane else { continue }
 
             let isHazard = obj.isVehicle || obj.label.lowercased() == "person"
             let area = obj.w * obj.h
-            if isHazard && (obj.distanceTag == "NEAR" || area >= 0.032 || (obj.w >= 0.14 && obj.h >= 0.12)) {
+            let depthCorroborates = !depthAvail || dCenter < 0.45
+            if isHazard && depthCorroborates && (area >= 0.080 || (obj.distanceTag == "NEAR" && area >= 0.050)) {
                 collisionRisk = true
                 dCenter = min(dCenter, 0.20)
                 // Steer away from obstacle center X toward the more open side
                 let avoidDir: Double = (cx >= 0.50) ? -0.80 : 0.80
                 dBias = max(-1.0, min(1.0, dBias * 0.35 + avoidDir * 0.65))
-            } else if isHazard && (obj.distanceTag == "MID" || area >= 0.015) {
+            } else if isHazard && (obj.distanceTag == "MID" || area >= 0.025) {
                 dCenter = min(dCenter, 0.48)
                 let gentleAvoid: Double = (cx >= 0.50) ? -0.40 : 0.40
                 dBias = max(-1.0, min(1.0, dBias * 0.65 + gentleAvoid * 0.35))
@@ -595,7 +776,9 @@ public final class ANEPerceptor: @unchecked Sendable {
         } else {
             lightweightCV = .empty
         }
-        if lightweightCV.approach.hasClosingFastHazard {
+        if lightweightCV.approach.hasClosingFastHazard
+            && (!depthAvail || dCenter < 0.45)
+            && (lightweightCV.approach.minTTCSeconds ?? 99.0) <= 1.2 {
             collisionRisk = true
             dCenter = min(dCenter, 0.22)
             dBias = max(-1.0, min(1.0, dBias * 0.40 + lightweightCV.approach.evasionSteerHint * 0.60))
@@ -614,8 +797,9 @@ public final class ANEPerceptor: @unchecked Sendable {
             layoutCues: layoutCues
         )
 
-        // 5b. Traditional CV Top-Right HUD Crop + Fast Value Extraction (2.5Hz, <3ms)
+        // 5b. Traditional CV Top-Right HUD Crop + Accurate 2x Cash Value Extraction (2.5Hz, cached between ticks)
         let topRightTexts = cropAndReadTopRightHUD(pixelBuffer: pixelBuffer, cgImage: cgImage, now: now)
+        let parsedCashUSD = Self.parseHUDCashUSD(from: topRightTexts)
 
         return ANEPerceptionResult(
             timestamp: now,
@@ -652,8 +836,66 @@ public final class ANEPerceptor: @unchecked Sendable {
             depthLatencyMs: depthMs,
             objectLatencyMs: objMs,
             lightweightCV: lightweightCV,
-            topRightStatusTexts: topRightTexts
+            topRightStatusTexts: topRightTexts,
+            compassCardinal: compCard,
+            compassCardinalX: compCardX,
+            gpsDistanceMeters: gpsDistM,
+            gpsWaypointX: gpsWpX,
+            hudCashUSD: parsedCashUSD
         )
+    }
+
+    /// Parses GTA 6 top-right wallet balance (e.g. "$107,444") while ignoring Lucia's "$0", small ammo/price fragments,
+    /// and trailing-artifact typos like "$106,6391" (enforcing exact 3-digit comma grouping when commas are present).
+    public static func parseHUDCashUSD(from texts: [String]) -> Int? {
+        var best: Int? = nil
+        for raw in texts {
+            let s = raw.replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "S", with: "$")
+            guard let dollarIdx = s.firstIndex(of: "$") else { continue }
+            let after = s[s.index(after: dollarIdx)...]
+            var token = ""
+            for ch in after {
+                if ch.isNumber || ch == "," {
+                    token.append(ch)
+                } else {
+                    break
+                }
+            }
+            guard !token.isEmpty else { continue }
+            if token.contains(",") {
+                let groups = token.split(separator: ",", omittingEmptySubsequences: false)
+                guard groups.count >= 2,
+                      !groups[0].isEmpty, groups[0].count <= 3,
+                      groups.dropFirst().allSatisfy({ $0.count == 3 }) else {
+                    continue
+                }
+            }
+            let digits = token.replacingOccurrences(of: ",", with: "")
+            guard !digits.isEmpty, let val = Int(digits), val >= 10, val <= 999_999_999 else { continue }
+            if best == nil || val > best! {
+                best = val
+            }
+        }
+        return best
+    }
+
+    private static func parseGPSDistanceMeters(from raw: String) -> Double? {
+        let s = raw.replacingOccurrences(of: " ", with: "").lowercased()
+        let pattern = #"([0-9]+(?:\.[0-9]+)?)(km|公里|英里|mi|英尺|ft|yd|碼|公尺|米|m)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+              let numRange = Range(match.range(at: 1), in: s),
+              let unitRange = Range(match.range(at: 2), in: s),
+              let val = Double(s[numRange]) else {
+            return nil
+        }
+        let unit = String(s[unitRange])
+        if unit == "km" || unit == "公里" { return val * 1000.0 }
+        if unit == "mi" || unit == "英里" { return val * 1609.34 }
+        if unit == "ft" || unit == "英尺" { return val * 0.3048 }
+        if unit == "yd" || unit == "碼" { return val * 0.9144 }
+        return val
     }
 
     private struct SceneLayoutCues {
@@ -937,17 +1179,21 @@ public final class ANEPerceptor: @unchecked Sendable {
         }
 
         // 3. Check for player vehicle occupying lower-center driving position.
-        //    Tightened geometry (midX 0.30..0.70, botY >= 0.76) prevents passing midground buses/cars
-        //    from triggering false driving while on foot! Also accepts YOLO "train" mislabels of boxy cars at bottom-center.
+        //    Tightened geometry prevents parked cars/trucks viewed on foot (wide w>0.74 or higher botY<0.84)
+        //    from triggering false driving, while still allowing narrow rear-view vehicles anchored at botY>=0.86.
         let playerVehicle = objects.first { obj in
             let lbl = obj.label.lowercased()
             let midX = obj.x + obj.w * 0.5
             let botY = obj.y + obj.h
             if lbl == "train" {
-                return obj.w >= 0.21 && midX >= 0.34 && midX <= 0.66 && botY >= 0.82
+                return obj.w >= 0.21 && obj.w <= 0.72 && midX >= 0.34 && midX <= 0.66 && botY >= 0.85
             }
             let isDriveVehicle = (lbl == "car" || lbl == "truck" || lbl == "bus" || lbl == "motorcycle")
-            return isDriveVehicle && obj.w >= 0.21 && midX >= 0.30 && midX <= 0.70 && botY >= 0.76
+            guard isDriveVehicle else { return false }
+            let standardEgo = obj.w >= 0.22 && obj.w <= 0.74 && obj.h >= 0.16 && midX >= 0.32 && midX <= 0.68 && botY >= 0.85 && obj.y >= 0.38
+            let narrowRearEgo = obj.w >= 0.19 && obj.w < 0.22 && obj.h >= 0.20 && midX >= 0.36 && midX <= 0.64 && botY >= 0.86
+            let tallTruckEgo = (lbl == "truck" || lbl == "bus") && obj.w >= 0.38 && obj.w <= 0.92 && obj.h >= 0.60 && midX >= 0.34 && midX <= 0.66 && botY >= 0.92
+            return standardEgo || narrowRearEgo || tallTruckEgo
         }
 
         // 4. Standing/walking third-person protagonist check:
@@ -1129,8 +1375,8 @@ public final class ANEPerceptor: @unchecked Sendable {
         var gridCnt = [Int](repeating: 0, count: 9)
 
         for gy in 0..<hmH {
-            // Forward road corridor strictly ABOVE the player's own third-person car roof/trunk (33%..65% height)
-            let inRoadBand = (gy >= 18 && gy <= 35)
+            // Forward road corridor strictly ABOVE the player's own third-person car roof/trunk (30%..59% height)
+            let inRoadBand = (gy >= 16 && gy <= 32)
             let rowCell = min(2, (gy * 3) / hmH)
             for gx in 0..<hmW {
                 let t = max(0.0, min(1.0, (rawGrid[gy * hmW + gx] - minD) / span)) // 1.0=CLOSE(red/yellow), 0.0=FAR(deep blue)
@@ -1208,8 +1454,8 @@ public final class ANEPerceptor: @unchecked Sendable {
         let rawBias = (rightOpen - leftOpen) * 2.1
         let steerBias = max(-1.0, min(1.0, rawBias))
         // Avoid false-positive collision triggers from the player's own 3rd-person car roof/bumper:
-        // only flag imminent front collision when center lane is genuinely blocked (<22%) or very close (<30% + peak > 0.88).
-        let collisionRisk = (centerOpen < 0.22) || (centerOpen < 0.30 && centerM.peakCloseness > 0.88)
+        // only flag imminent front collision when center lane is genuinely blocked (<16%) or very close (<22% + peak > 0.92).
+        let collisionRisk = (centerOpen < 0.16) || (centerOpen < 0.22 && centerM.peakCloseness > 0.92)
         return (leftOpen, centerOpen, rightOpen, grid3x3, steerBias, collisionRisk, heatmapCG)
     }
 }
