@@ -936,7 +936,9 @@ public struct CarTrappedCompoundTracker: Sendable {
             return false
         }
         lastValidDistAt = now
-        if anchorDistM < 0 || dist <= (anchorDistM - minProgressM) {
+        // Reset anchor if making real progress OR actively cruising >120m down a highway/bridge detour
+        // (only flag trapped when oscillating inside a small fenced compound for 35s!)
+        if anchorDistM < 0 || dist <= (anchorDistM - minProgressM) || dist >= (anchorDistM + 120.0) {
             anchorDistM = dist
             anchorAt = now
             return false

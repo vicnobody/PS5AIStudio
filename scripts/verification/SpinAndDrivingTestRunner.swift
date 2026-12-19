@@ -1202,6 +1202,42 @@ struct SpinAndDrivingTestRunner {
             return (ok, detail)
         }
 
+        // =====================================================================
+        // S14: GPS 遠距前瞻過彎（gpsFarOffset=-0.80 預告左彎、gpsNearOffset=-0.10 仍直行 → 提前減速並提早向左切彎）
+        // =====================================================================
+        suite.run(
+            id: "S14",
+            group: "S14",
+            title: "GPS 遠距前瞻過彎（gpsFarOffset=-0.80 預告前方左彎 → 提早降油門至 ≤130 並開始向左切彎避免衝過路口）"
+        ) {
+            let fsm = UnifiedS0FSMController()
+            var t: TimeInterval = 1200.0
+            var lastOut: UnifiedS0FSMController.Output? = nil
+            for stepIdx in 1...6 {
+                t += dt
+                lastOut = fsm.step(UnifiedS0FSMController.Input(
+                    nowTs: t, dt: dt, fsm: "driving", microGoalID: "follow",
+                    isDrivingConfirmed: true, wantedStars: 0, policeAlert: false,
+                    policeZoneRatio: 0.0, policeCentroidX: 0, policeCentroidY: 0, policeEscapeSteerX: 0,
+                    depthOpenL: 0.65, depthOpenC: 0.70, depthOpenR: 0.65,
+                    gpsDetected: true, gpsNearOffset: -0.10, gpsFarOffset: -0.80,
+                    pixelDiff: 0.04, frontCollisionRisk: false,
+                    damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                    minimapRoadLeft: 0.5, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0.0,
+                    compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: 0, prevCmdRX: 0,
+                    boardingInProgress: false,
+                    lumaDescriptor: linearWalkDescriptor(stepIndex: stepIdx),
+                    minimapPatch: translatingMinimapPatch(stepIndex: stepIdx)
+                ))
+            }
+            let out = lastOut!
+            let ok = out.tookControl && out.lx < -5000 && out.r2 <= 130 && out.l2 == 0
+            let detail = ok
+                ? "gpsFarOffset=-0.80 提早預判左彎並減速左切 (lx=\(out.lx), r2=\(out.r2), l2=0)"
+                : "失敗：lx=\(out.lx) r2=\(out.r2) l2=\(out.l2) status=\(out.statusZh)"
+            return (ok, detail)
+        }
+
         suite.emitJSONAndExit()
     }
 }
