@@ -374,40 +374,41 @@ public final class UnifiedS0FSMController {
                 // Gentle 2.0s chase-camera alignment window after entering/starting a car so an off-axis nose straightens smoothly!
                 drivingJustEnteredUntil = input.nowTs + 2.0
             }
-            // Reset consecutive K-turn counter once vehicle sustains real forward/driving movement for >= 1.0s (day & night safe)
-            if input.pixelDiff >= 0.014 && obstaclePhase != .kTurnReverse {
+            let burnoutStallOnMinimap = !input.minimapPatch.isEmpty && spinEval.minimapDrift < 0.042
+            // Reset consecutive K-turn counter once vehicle sustains real forward/driving movement for >= 1.0s (NOT spinning tires against a wall!)
+            if input.pixelDiff >= 0.014 && !burnoutStallOnMinimap && obstaclePhase != .kTurnReverse {
                 drivingClearMotionAcc += dt
                 if drivingClearMotionAcc >= 1.0 {
                     consecutiveKTurns = 0
                 }
-            } else if input.pixelDiff < 0.008 {
+            } else if input.pixelDiff < 0.008 || burnoutStallOnMinimap {
                 drivingClearMotionAcc = 0
             }
 
-            // 2-Phase Committed K-Turn (3.0s total):
-            //   Phase 1 (0.00..1.80s): Full reverse (L2=235) with wheel lock `kTurnDir` to swing nose 60-90° AWAY from the wall
-            //   Phase 2 (1.80..3.00s): Opposite-lock forward rollout (R2=155, LX=-kTurnDir*28000) so chase camera swings behind tail lights!
+            // 2-Phase Committed K-Turn (3.3s total):
+            //   Phase 1 (0.00..2.10s): Full reverse (L2=235) with wheel lock `kTurnDir` to clear nose-in parking stalls & walls!
+            //   Phase 2 (2.10..3.30s): Opposite-lock forward rollout (R2=155, LX=-kTurnDir*28000) so chase camera swings behind tail lights!
             if obstaclePhase == .kTurnReverse {
                 let el = input.nowTs - phaseStartedAt
                 if input.pixelDiff > kTurnPeakDiff { kTurnPeakDiff = input.pixelDiff }
-                if el >= 3.00 {
+                if el >= 3.30 {
                     obstaclePhase = .clear
                     driveStuckAccumSec = 0
                     drivingJustEnteredUntil = input.nowTs + 1.5
-                    // If the car genuinely reversed/rolled (peak diff >= 0.016), it is NOT wedged/flipped -> don't abandon a working car!
-                    if kTurnPeakDiff >= 0.016 {
+                    // Only reset K-turn counter if the car genuinely moved on the world/minimap (NOT wheelspin smoke against a wall!)
+                    if kTurnPeakDiff >= 0.016 && !burnoutStallOnMinimap {
                         consecutiveKTurns = 0
                     }
                     kTurnPeakDiff = 0
                 }
-                if el < 1.80 {
+                if el < 2.10 {
                     let revSteer: Int16 = Int16((kTurnDir * 30000.0).rounded())
                     return Output(
                         lx: revSteer, ly: 0, rx: 0, ry: 0,
                         r2: 0, l2: 235,
                         tapSquare: false, holdCross: false,
                         obstaclePhase: .kTurnReverse,
-                        statusZh: "🚗 K-Turn 階段1倒車甩頭（第 \(consecutiveKTurns) 次・\(String(format: "%.1f", el))/1.8s）",
+                        statusZh: "🚗 K-Turn 階段1倒車甩頭（第 \(consecutiveKTurns) 次・\(String(format: "%.1f", el))/2.1s）",
                         tookControl: true,
                         spinScore: spinEval.spinScore, spinStatusZh: spinEval.reasonZh, spinDetectedThisTick: false
                     )
@@ -418,14 +419,13 @@ public final class UnifiedS0FSMController {
                         r2: 155, l2: 0,
                         tapSquare: false, holdCross: false,
                         obstaclePhase: .kTurnReverse,
-                        statusZh: "🚗 K-Turn 階段2反打前駛對齊鏡頭（第 \(consecutiveKTurns) 次・\(String(format: "%.1f", el))/3.0s）",
+                        statusZh: "🚗 K-Turn 階段2反打前駛對齊鏡頭（第 \(consecutiveKTurns) 次・\(String(format: "%.1f", el))/3.3s）",
                         tookControl: true,
                         spinScore: spinEval.spinScore, spinStatusZh: spinEval.reasonZh, spinDetectedThisTick: false
                     )
                 }
             }
 
-            let burnoutStallOnMinimap = !input.minimapPatch.isEmpty && spinEval.minimapDrift < 0.025
             if !input.boardingInProgress && (input.depthOpenC < 0.18 || input.frontCollisionRisk || input.pixelDiff < 0.009 || burnoutStallOnMinimap) {
                 driveStuckAccumSec += dt
             } else {

@@ -86,6 +86,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public var cashGoalReached: Bool { cashTargetDeltaUSD > 0 && cashEarnedUSD >= cashTargetDeltaUSD }
     private var pendingCashJumpUSD: Int? = nil
     private var pendingCashJumpCount: Int = 0
+    private var lastCashOCRTs: TimeInterval = 0
     private var lastCashPeekAt: TimeInterval = 0
     private var lastConfirmedPoliceFlashAt: TimeInterval = 0
     // Dedicated Layer-0 "PS5 Non-Gameplay -> Return to GTA 6" Guardian Loop
@@ -3754,7 +3755,8 @@ public final class NativePS5StudioModel: ObservableObject {
             let effPoliceCX = fakeWantedActive ? faultInjectedPoliceCentroidX : cvU.policeCentroidX
             let effPoliceCY = fakeWantedActive ? -0.35 : cvU.policeCentroidY
             let effEscapeX = fakeWantedActive ? -0.85 : cvU.policeEscapeSteerX
-            let healthDroppedNow = (prevHudHealthPctForSurvival > 0 && hudHealthPct > 0 && (prevHudHealthPctForSurvival - hudHealthPct) >= 5)
+            let healthDropMin = (v2GoalMode == "rob_store" && effStars == 0) ? 18 : 5
+            let healthDroppedNow = (prevHudHealthPctForSurvival > 0 && hudHealthPct > 0 && (prevHudHealthPctForSurvival - hudHealthPct) >= healthDropMin)
             if hudHealthPct > 0 { prevHudHealthPctForSurvival = hudHealthPct }
             let effDamageVignette = fakeNpcActive ? max(cvU.damageVignette, 0.28) : ((v2GoalMode == "rob_store" && !healthDroppedNow) ? 0.0 : cvU.damageVignette)
             let effEdgeThreat = fakeNpcActive ? "left" : ((v2GoalMode == "rob_store" && !healthDroppedNow && effDamageVignette < 0.18) ? "none" : hudEdgeThreat)
@@ -5205,34 +5207,38 @@ public final class NativePS5StudioModel: ObservableObject {
             if minimapRoadSummary != roadStr { minimapRoadSummary = roadStr }
             if minimapStoreCount != liveCV.minimapStoreCount { minimapStoreCount = liveCV.minimapStoreCount }
 
-            // Sync live Cash USD from Vision OCR top-right HUD (require 3 consecutive agreeing readings for ANY change to eliminate 1-frame 6->8 OCR typos!)
-            if let ocrCash = lastANE.hudCashUSD {
-                if cashCurrentUSD < 0 {
-                    if let pend = pendingCashJumpUSD, abs(ocrCash - pend) <= 5 {
+            // Sync live Cash USD from Vision OCR top-right HUD (require 3 DISTINCT OCR frames & reject 10x truncation glitches like $105,047 -> $105!)
+            if let ocrCash = lastANE.hudCashUSD, lastANE.timestamp != lastCashOCRTs {
+                lastCashOCRTs = lastANE.timestamp
+                let isTruncationGlitch = (cashCurrentUSD >= 1000 && ocrCash < cashCurrentUSD / 5)
+                if !isTruncationGlitch {
+                    if cashCurrentUSD < 0 {
+                        if let pend = pendingCashJumpUSD, abs(ocrCash - pend) <= 5 {
+                            pendingCashJumpCount += 1
+                            if pendingCashJumpCount >= 2 {
+                                cashCurrentUSD = ocrCash
+                                pendingCashJumpUSD = nil
+                                pendingCashJumpCount = 0
+                                if cashStartUSD < 0 { cashStartUSD = ocrCash }
+                            }
+                        } else {
+                            pendingCashJumpUSD = ocrCash
+                            pendingCashJumpCount = 1
+                        }
+                    } else if ocrCash == cashCurrentUSD {
+                        pendingCashJumpUSD = nil
+                        pendingCashJumpCount = 0
+                    } else if let pend = pendingCashJumpUSD, abs(ocrCash - pend) <= 5 {
                         pendingCashJumpCount += 1
-                        if pendingCashJumpCount >= 2 {
+                        if pendingCashJumpCount >= 3 {
                             cashCurrentUSD = ocrCash
                             pendingCashJumpUSD = nil
                             pendingCashJumpCount = 0
-                            if cashStartUSD < 0 { cashStartUSD = ocrCash }
                         }
                     } else {
                         pendingCashJumpUSD = ocrCash
                         pendingCashJumpCount = 1
                     }
-                } else if ocrCash == cashCurrentUSD {
-                    pendingCashJumpUSD = nil
-                    pendingCashJumpCount = 0
-                } else if let pend = pendingCashJumpUSD, abs(ocrCash - pend) <= 5 {
-                    pendingCashJumpCount += 1
-                    if pendingCashJumpCount >= 3 {
-                        cashCurrentUSD = ocrCash
-                        pendingCashJumpUSD = nil
-                        pendingCashJumpCount = 0
-                    }
-                } else {
-                    pendingCashJumpUSD = ocrCash
-                    pendingCashJumpCount = 1
                 }
             }
             // Layer-0 PS5 OS Guardian Check: if PS5 dropped out of GTA 6 (Trophies / Home / Store / Control Center),
