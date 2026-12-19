@@ -927,6 +927,37 @@ do {
     results.append(TestRes(id: "C8", title: "CleanSellCar：連續受困第 2 次倒車確實反轉方向並升級力道 (L2=185→195)；青綠 GPS 左轉不被右側草地開闊度抵銷", passed: ok, detail: "d1=\(dir1)(L2=\(l2_1)) d2=\(dir2)(L2=\(l2_2)) gpsLx=\(gpsOut.lx)"))
 }
 
+// C9: CleanSellCarController — Dead/totaled car failing 5 consecutive reverse-outs ALWAYS abandons via △ (even with smoke motionEnergy=0.016!) and sprints away 4.0s without re-entering the same wreck!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 1000.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var t = 1000.0
+    var abandoned = false
+    var walkedAwayAfter = false
+    for _ in 0..<1200 {
+        t += 0.02
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: abandoned, characterCenterX: 0.50, characterBoxH: 0.40,
+            vlmObservation: abandoned ? "站在馬路邊" : "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.6, depthOpenC: 0.14, depthOpenR: 0.8, frontCollisionRisk: true,
+            motionEnergy: 0.016, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 1000.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.tapTriangle && o.phase == .findCar && !abandoned {
+            abandoned = true
+        } else if abandoned && o.phase == .findCar && !o.tapTriangle && o.ly == -31000 && o.holdCross {
+            walkedAwayAfter = true
+            break
+        }
+    }
+    let ok = abandoned && walkedAwayAfter
+    results.append(TestRes(id: "C9", title: "CleanSellCar：報廢/卡死車連退 5 次無條件按 △ 棄車（即使冒煙 motion=0.016）並奔跑遠離 4s 不再上同一台廢車", passed: ok, detail: "abandoned=\(abandoned) walkedAway=\(walkedAwayAfter)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

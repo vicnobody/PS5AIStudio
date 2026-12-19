@@ -168,6 +168,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var triangleAttemptsOnCar: Int = 0
     private var blacklistedSectors: [(cx: Double, expiresAt: TimeInterval)] = []
     private var cameraLiftUntil: TimeInterval = 0
+    private var walkAwayUntil: TimeInterval = 0
     private var avoidWallDir: Double = 1.0
     private var avoidWallUntil: TimeInterval = 0
 
@@ -211,6 +212,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         triangleAttemptsOnCar = 0
         blacklistedSectors.removeAll()
         cameraLiftUntil = 0
+        walkAwayUntil = 0
         avoidWallDir = 1.0
         avoidWallUntil = 0
         lockpickCtrl.reset(startingAngle: 0)
@@ -363,6 +365,17 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car!
         if !standingOut && (vlmDrv || egoCar) && !Self.hasLockedDoorPrompt(input.ocrLines) {
             return Output(phase: .findCar, statusZh: "🚗 [Clean] 確認是否已在車內（暫停 △ 防誤下車）", isInVehicle: true)
+        }
+
+        // Walk briskly away from a just-abandoned dead/wrecked car for 4.0s so we NEVER re-enter the same wreck!
+        if input.nowTs < walkAwayUntil {
+            let dir: Double = (input.depthOpenR >= input.depthOpenL) ? 0.45 : -0.45
+            return Output(
+                lx: Int16((dir * 26000.0).rounded()), ly: -31000,
+                rx: Int16((dir * 16000.0).rounded()), ry: 0,
+                holdCross: true, phase: .findCar,
+                statusZh: "🏃 [Clean] 遠離報廢/卡死車輛（剩 \(String(format: "%.1fs", walkAwayUntil - input.nowTs))）改找新車"
+            )
         }
 
         // Camera horizon lift after an aborted lockpick so Jason looks forward instead of at the pavement
@@ -790,14 +803,17 @@ public final class CleanSellCarController: @unchecked Sendable {
         if driveStuckAcc >= triggerReverseSec || input.gpsBurnoutStall {
             driveStuckAcc = 0
             consecutiveFailedReverses += 1
-            if consecutiveFailedReverses >= 4 && input.motionEnergy < 0.012 {
-                // Truly flipped/wedged after 4 full reverse-outs -> abandon via △!
+            if consecutiveFailedReverses >= 5 {
+                // Truly totaled, dead-engine, or high-centered after 5 consecutive reverse-outs without 2.5s clean cruise ->
+                // ALWAYS abandon via △ (even if engine smoke / traffic keeps motionEnergy >= 0.012!) and walk away 4.0s!
                 phase = .findCar
                 phaseStartedAt = input.nowTs
-                blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 25.0))
+                consecutiveFailedReverses = 0
+                blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 30.0))
+                walkAwayUntil = input.nowTs + 4.0
                 return Output(
                     tapTriangle: true, phase: .findCar,
-                    statusZh: "🚨 [Clean] 連續 4 次倒車仍完全卡死 → 按 △ 下車換車"
+                    statusZh: "🚨 [Clean] 連續 5 次倒車無法行駛（報廢/卡死）→ 按 △ 棄車遠離換新車"
                 )
             }
             if consecutiveFailedReverses == 1 {
