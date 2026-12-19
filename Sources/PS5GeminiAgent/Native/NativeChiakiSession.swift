@@ -2321,7 +2321,7 @@ public final class NativePS5StudioModel: ObservableObject {
         let notMenuWD = (activeBranch != .menuOCR && cachedVisionScene != "menu_or_cutscene" && cachedVisionScene != "menu")
         let isDrivingWD = (lastDrivingLatched || activeBranch == .driving) && latestSwiftS0MotionEnergy >= 0.025
 
-        if moduleToggles.enableP1QTE && notMenuWD && !isDrivingWD {
+        if moduleToggles.enableP1QTE && notMenuWD && !isDrivingWD && v2GoalMode != "sell_car" {
             if let qteMatch = detectQTESignal(cv: liveCVForWD, nowTs: nowTsWD, isDriving: isDrivingWD) {
                 if !isQTEActive {
                     computeProfiler.tickBlock("watchdog")

@@ -958,6 +958,92 @@ do {
     results.append(TestRes(id: "C9", title: "CleanSellCar：報廢/卡死車連退 5 次無條件按 △ 棄車（即使冒煙 motion=0.016）並奔跑遠離 4s 不再上同一台廢車", passed: ok, detail: "abandoned=\(abandoned) walkedAway=\(walkedAwayAfter)"))
 }
 
+// C10: CleanSellCarController — Early "左轉 65 英尺" NEVER slams hard-left (-28000) into a side building before the intersection,
+// AND close relative-depth left wall (depthOpenL=0.39, depthOpenC=0.50, depthOpenR=0.65) vetoes left turn even at 25ft!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 1100.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var earlyOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: 1100.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+        depthOpenL: 0.80, depthOpenC: 0.80, depthOpenR: 0.76, frontCollisionRisk: false,
+        motionEnergy: 0.035, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: -0.10, gpsDistanceMeters: 965.0,
+        turnBannerSteer: -1.0, turnBannerFeet: 65.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    for i in 2...15 {
+        earlyOut = ctrl.step(CleanSellCarController.Input(
+            nowTs: 1100.0 + Double(i) * 0.02, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.80, depthOpenC: 0.80, depthOpenR: 0.76, frontCollisionRisk: false,
+            motionEnergy: 0.035, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: -0.10, gpsDistanceMeters: 965.0,
+            turnBannerSteer: -1.0, turnBannerFeet: 65.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+    }
+    let ctrl2 = CleanSellCarController()
+    ctrl2.resumeDrivingAfterMap(nowTs: 1200.0)
+    var wallOut = ctrl2.step(CleanSellCarController.Input(
+        nowTs: 1200.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+        depthOpenL: 0.39, depthOpenC: 0.50, depthOpenR: 0.65, frontCollisionRisk: false,
+        motionEnergy: 0.030, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: -0.50, gpsFarOffset: -0.50, gpsDistanceMeters: 965.0,
+        turnBannerSteer: -1.0, turnBannerFeet: 25.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    for i in 2...15 {
+        wallOut = ctrl2.step(CleanSellCarController.Input(
+            nowTs: 1200.0 + Double(i) * 0.02, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.39, depthOpenC: 0.50, depthOpenR: 0.65, frontCollisionRisk: false,
+            motionEnergy: 0.030, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.50, gpsFarOffset: -0.50, gpsDistanceMeters: 965.0,
+            turnBannerSteer: -1.0, turnBannerFeet: 25.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+    }
+    let ok = abs(earlyOut.lx) <= 9000 && wallOut.lx > 2000
+    results.append(TestRes(id: "C10", title: "CleanSellCar：65英尺提早左轉橫幅絕不鎖死撞進路邊工地，且左側近牆相對深度(39/50/65)否決左轉改往右閃", passed: ok, detail: "early65ftLx=\(earlyOut.lx) wallVetoLx=\(wallOut.lx)"))
+}
+
+// C11: CleanSellCarController — Post-reverse Phase 2 rollout & 2.2s escape window steer AWAY from left stairs (lx > 0)
+// even when GPS & "左轉 25 英尺" point left into the same wall!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 1300.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var t = 1300.0
+    var phase2Lx: Int16 = 0
+    var escapeLx: Int16 = 0
+    var sawReverse = false
+    for _ in 0..<240 {
+        t += 0.02
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.40, depthOpenC: sawReverse ? 0.52 : 0.14, depthOpenR: 0.72, frontCollisionRisk: !sawReverse,
+            motionEnergy: sawReverse ? 0.030 : 0.003, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.75, gpsFarOffset: -0.75, gpsDistanceMeters: 965.0,
+            turnBannerSteer: -1.0, turnBannerFeet: 25.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.l2 >= 180 { sawReverse = true }
+        else if sawReverse && o.statusZh.contains("轉向開闊側駛出") { phase2Lx = o.lx }
+        else if sawReverse && o.statusZh.contains("脫障回正開闊路") { escapeLx = o.lx; break }
+    }
+    let ok = sawReverse && phase2Lx > 8000 && escapeLx > 1000
+    results.append(TestRes(id: "C11", title: "CleanSellCar：倒車脫困 Phase 2 與 2.2s 脫障回正期強制朝開闊側駛出，不再被左轉橫幅拉回重撞同一樓梯", passed: ok, detail: "sawRev=\(sawReverse) phase2Lx=\(phase2Lx) escapeLx=\(escapeLx)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

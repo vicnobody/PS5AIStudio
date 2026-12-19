@@ -195,6 +195,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var reversePeakMotion: Double = 0.0
     private var consecutiveFailedReverses: Int = 0
     private var drivingClearAcc: Double = 0.0
+    private var postReverseEscapeUntil: TimeInterval = 0
     private var noRouteSince: TimeInterval = 0
     private var lastMapRequestAt: TimeInterval = -999.0
 
@@ -233,6 +234,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         reversePeakMotion = 0.0
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
+        postReverseEscapeUntil = 0
         noRouteSince = 0
         lastMapRequestAt = -999.0
     }
@@ -246,6 +248,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         reverseActive = false
         driveStuckAcc = 0
         consecutiveFailedReverses = 0
+        postReverseEscapeUntil = 0
         noRouteSince = 0
         lastMapRequestAt = nowTs
     }
@@ -704,6 +707,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         driveStuckAcc = 0.0
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
+        postReverseEscapeUntil = 0
         noRouteSince = 0
         if startWithReverse {
             reverseActive = true
@@ -737,8 +741,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             noRouteSince = 0
         }
 
-        // Track clean cruising progress to reset failed-reverse counter (ONLY after >= 2.5s of sustained forward cruising!)
-        if !reverseActive && input.motionEnergy >= 0.016 && !input.gpsBurnoutStall {
+        // Track clean cruising progress to reset failed-reverse counter (ONLY after >= 2.5s of sustained physical forward motion!)
+        // Do not let `gpsBurnoutStall` block reset when physically moving (e.g. detouring around a cop or backing out of a block).
+        if !reverseActive && input.motionEnergy >= 0.020 {
             drivingClearAcc += dt
             if drivingClearAcc >= 2.5 {
                 consecutiveFailedReverses = 0
@@ -749,17 +754,19 @@ public final class CleanSellCarController: @unchecked Sendable {
 
         // --- A. PROGRESSIVE 2-PHASE REVERSE-OUT ---
         // Attempt 1: L2=185, moderate steer ±24000 for 1.55s (0.6s shift + 0.95s clean 4-5m backout, clears curbs WITHOUT 180° drift spin!)
-        // Attempt 2+: L2=195 for 2.15s with OPPOSITE steer so wedged curbs/trees/parking stalls ALWAYS break free!
-        // NOTE: Do NOT reset `consecutiveFailedReverses` here just because reverse moved 1m — only 2.5s of clean forward cruising resets it!
+        // Attempt 2+: L2=195 for 2.15s with open-side-aware steering (only flip on 3rd+ consecutive fail) so wedged walls ALWAYS break free!
+        // Phase 2 rollout (1.35s) steers AWAY from the obstacle that just trapped us (NEVER back into the same wall via GPS/turn-banner!),
+        // followed by a 2.2s `postReverseEscapeUntil` window where turn-banner is suppressed and Depth3D open-space leads the car back to the road.
         if reverseActive {
             let el = input.nowTs - reverseStartedAt
             if input.motionEnergy > reversePeakMotion { reversePeakMotion = input.motionEnergy }
             let revPhaseEnd: Double = (consecutiveFailedReverses >= 2) ? 2.15 : 1.55
-            let phase2End: Double = revPhaseEnd + 0.95
+            let phase2End: Double = revPhaseEnd + 1.35
             if el >= phase2End {
                 reverseActive = false
                 driveStuckAcc = 0.0
                 reversePeakMotion = 0.0
+                postReverseEscapeUntil = input.nowTs + 2.2
             }
             if el < revPhaseEnd {
                 let revL2: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
@@ -772,15 +779,16 @@ public final class CleanSellCarController: @unchecked Sendable {
                     isInVehicle: true
                 )
             } else {
-                // Phase 2: Gentle GPS/open-side rollout onto the road (R2=116 so sports cars never skid!)
-                let rollSteer: Double = input.gpsDetected
-                    ? max(-0.70, min(0.70, input.gpsNearOffset))
-                    : ((input.depthOpenR >= input.depthOpenL) ? 0.55 : -0.55)
+                // Phase 2: Steer cleanly AWAY from the wall we just backed off (-reverseDir points nose toward open side!)
+                // Blended with Depth3D open space so we NEVER re-ram the same stairs/pillar!
+                let depthOpenDir = max(-1.0, min(1.0, (input.depthOpenR - input.depthOpenL) * 2.2))
+                let awayFromWall = -reverseDir * 0.62
+                let rollSteer = max(-0.72, min(0.72, awayFromWall * 0.65 + depthOpenDir * 0.35))
                 return Output(
-                    lx: Int16((rollSteer * 21000.0).rounded()),
-                    r2: 116, l2: 0,
+                    lx: Int16((rollSteer * 24000.0).rounded()),
+                    r2: 118, l2: 0,
                     phase: .driveToDropOff,
-                    statusZh: "🚗 [Clean] 倒車完畢緩速對齊駛出（\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2End))s）",
+                    statusZh: "🚗 [Clean] 倒車完畢轉向開闊側駛出（\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2End))s）",
                     requestMapDropOff: needMapNow,
                     isInVehicle: true
                 )
@@ -809,6 +817,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                 phase = .findCar
                 phaseStartedAt = input.nowTs
                 consecutiveFailedReverses = 0
+                postReverseEscapeUntil = 0
                 blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 30.0))
                 walkAwayUntil = input.nowTs + 4.0
                 return Output(
@@ -816,6 +825,8 @@ public final class CleanSellCarController: @unchecked Sendable {
                     statusZh: "🚨 [Clean] 連續 5 次倒車無法行駛（報廢/卡死）→ 按 △ 棄車遠離換新車"
                 )
             }
+            // Kinematics: Attempt 1 ALWAYS steers so the NOSE swings toward the open side (openR >= openL -> lx < 0).
+            // Attempt 2+ at the SAME stuck spot (without 2.5s clean motion) flips reverseDir so wedged obstacles break free!
             if consecutiveFailedReverses == 1 {
                 reverseDir = (input.depthOpenR >= input.depthOpenL) ? -1.0 : 1.0
             } else {
@@ -835,52 +846,80 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // --- C. CRISP STEERING: TURN BANNER + NEAR/FAR TEAL GPS + DEPTH3D ---
-        let depthBias = max(-1.0, min(1.0, (input.depthOpenR - input.depthOpenL) * 1.35))
+        // --- C. CRISP STEERING: DEPTH-PROTECTED TURN BANNER + NEAR/FAR TEAL GPS + DEPTH3D ---
+        let depthGap = input.depthOpenR - input.depthOpenL
+        let depthBias = max(-1.0, min(1.0, depthGap * 1.45))
         let gpsLookahead = max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
-        let hasActiveBanner = abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet <= 95.0
-        let hasPreBanner = abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet > 95.0 && input.turnBannerFeet <= 220.0
+        let inPostReverseEscape = input.nowTs < postReverseEscapeUntil
+        // GTA 6 "左轉 65 英尺" means drive straight 20m FIRST, then turn at the intersection!
+        // Only activate strong intersection turning within <= 44 ft (~13.4m, right at the intersection stop-line!)
+        // AND NEVER during post-reverse wall escape!
+        let hasActiveBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet <= 44.0
+        let hasPreBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet > 44.0 && input.turnBannerFeet <= 140.0
         let sharpTurn = hasActiveBanner || (input.gpsDetected && (abs(input.gpsNearOffset) > 0.45 || abs(input.gpsFarOffset) > 0.55))
-        let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 45.0) || (input.gpsDetected && abs(input.gpsNearOffset) > 0.65)
+        let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 42.0) || (input.gpsDetected && abs(input.gpsNearOffset) > 0.65)
         let arriving = (input.wantedStars == 0) && (input.gpsDistanceMeters ?? 9999.0) <= 34.0
 
+        // Relative-depth side-wall check (calibrated on GTA 6 DepthAnythingV2 where sunlit close wall = 0.39 vs open = 0.65!)
+        // Only treat relative asymmetry as a hard side-wall when forward center is also constrained (< 0.55),
+        // so bright right-side grass on an open street (depthOpenC >= 0.55) NEVER vetoes a genuine left GPS road turn!
+        let closeForwardWall = input.depthOpenC < 0.55
+        let leftWallBlocked = input.depthOpenL < 0.30 || (closeForwardWall && (input.depthOpenL < 0.44 || depthGap >= 0.14))
+        let rightWallBlocked = input.depthOpenR < 0.30 || (closeForwardWall && (input.depthOpenR < 0.44 || depthGap <= -0.14))
+
         let targetSteer: Double
-        if hasActiveBanner {
-            let sideBlocked = (input.turnBannerSteer < -0.35 && input.depthOpenL < 0.28)
-                || (input.turnBannerSteer > 0.35 && input.depthOpenR < 0.28)
-            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.22) : 0.0
+        if inPostReverseEscape {
+            // Right after backing off a wall/stairs, prioritize open space & road alignment so we NEVER re-ram the same obstacle!
+            let roadAssist = input.gpsDetected ? (gpsLookahead * 0.25) : (input.minimapRoadSteerX * 0.35)
+            targetSteer = max(-0.85, min(0.85, depthBias * 0.58 + roadAssist))
+        } else if hasActiveBanner {
+            let sideBlocked = (input.turnBannerSteer < -0.35 && leftWallBlocked)
+                || (input.turnBannerSteer > 0.35 && rightWallBlocked)
+            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.26) : 0.0
+            // Moderate intersection turn gain (0.64 max) so we turn cleanly onto the cross-street instead of 99%-locking into sidewalk walls!
             targetSteer = sideBlocked
-                ? max(-1.0, min(1.0, input.turnBannerSteer * 0.25 + gpsAssist + depthBias * 0.50))
-                : max(-1.0, min(1.0, input.turnBannerSteer * 0.85 + gpsAssist + depthBias * 0.08))
+                ? max(-0.85, min(0.85, depthBias * 0.62 + gpsAssist * 0.35))
+                : max(-0.85, min(0.85, input.turnBannerSteer * 0.64 + gpsAssist + depthBias * 0.12))
         } else if hasPreBanner {
+            // 38..140ft before a turn: STAY ON THE ROAD (GPS/minimap leads!), with only a tiny 0.16 lane-prep bias (zero early wall-turn!).
             let base = input.gpsDetected ? gpsLookahead : input.minimapRoadSteerX
-            targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.45 + base * 0.45 + depthBias * 0.10))
+            let sideBlocked = (input.turnBannerSteer < -0.35 && leftWallBlocked)
+                || (input.turnBannerSteer > 0.35 && rightWallBlocked)
+            let preBias = sideBlocked ? 0.0 : (input.turnBannerSteer * 0.16)
+            targetSteer = max(-0.80, min(0.80, base * 0.66 + preBias + depthBias * 0.18))
         } else if input.gpsDetected {
-            // Boost GPS gain (1.25x) and cap depthBias when road ahead is open (>=35%) so bright right-side grass/embankments NEVER cancel a left GPS turn!
+            // Boost GPS gain (1.25x) when open ahead, and veto turning straight into an adjacent close wall!
             let gpsBoosted = max(-1.0, min(1.0, gpsLookahead * 1.25))
+            let gpsIntoWall = closeForwardWall && ((gpsBoosted < -0.30 && leftWallBlocked) || (gpsBoosted > 0.30 && rightWallBlocked))
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.14) : 0.0
-            let openAhead = input.depthOpenC >= 0.35
-            targetSteer = openAhead
-                ? max(-1.0, min(1.0, gpsBoosted * 0.82 + esc + input.minimapRoadSteerX * 0.10 + depthBias * 0.08))
-                : max(-1.0, min(1.0, gpsBoosted * 0.58 + esc + depthBias * 0.32))
+            let openAhead = input.depthOpenC >= 0.42
+            if gpsIntoWall {
+                targetSteer = max(-0.85, min(0.85, depthBias * 0.55 + gpsBoosted * 0.22 + esc))
+            } else {
+                targetSteer = openAhead
+                    ? max(-0.92, min(0.92, gpsBoosted * 0.82 + esc + input.minimapRoadSteerX * 0.10 + depthBias * 0.08))
+                    : max(-0.92, min(0.92, gpsBoosted * 0.52 + esc + depthBias * 0.38))
+            }
         } else {
             // When road straight ahead is open (depthOpenC >= 0.45), trust minimap road geometry (0.72)
             // and keep depthBias gentle (0.16) so bright concrete bridge embankments NEVER yank the car off the street!
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.30) : 0.0
             let openAhead = input.depthOpenC >= 0.45
             targetSteer = openAhead
-                ? max(-1.0, min(1.0, input.minimapRoadSteerX * 0.72 + esc + depthBias * 0.16))
-                : max(-1.0, min(1.0, input.minimapRoadSteerX * 0.45 + esc + depthBias * 0.45))
+                ? max(-0.88, min(0.88, input.minimapRoadSteerX * 0.72 + esc + depthBias * 0.16))
+                : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.42 + esc + depthBias * 0.48))
         }
 
-        let alpha = hasActiveBanner ? 0.56 : (sharpTurn ? 0.46 : 0.25)
+        let alpha = hasActiveBanner ? 0.48 : (sharpTurn ? 0.42 : 0.25)
         smoothedSteer = smoothedSteer * (1.0 - alpha) + targetSteer * alpha
-        let steerInt = Int16(max(-31000, min(31000, Int((smoothedSteer * 30000.0).rounded()))))
+        let steerInt = Int16(max(-28500, min(28500, Int((smoothedSteer * 30000.0).rounded()))))
 
         // Controlled city speed (25-35 MPH covers 1 km in ~65s with ZERO supercar spinouts or overshot corners!)
         let r2Cmd: UInt8
         if arriving {
             r2Cmd = 86
+        } else if inPostReverseEscape {
+            r2Cmd = 114
         } else if tightTurn {
             r2Cmd = (input.wantedStars >= 1) ? 108 : 96
         } else if sharpTurn || hasPreBanner {
@@ -894,6 +933,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         let guideTag: String
         if arriving {
             guideTag = "抵達投放點緩進(\(Int(input.gpsDistanceMeters ?? 0))m)"
+        } else if inPostReverseEscape {
+            guideTag = "脫障回正開闊路"
         } else if hasActiveBanner {
             guideTag = "HUD轉向(\(Int(input.turnBannerFeet))ft)"
         } else if hasPreBanner {
