@@ -855,13 +855,15 @@ public enum QTEIgnitionAndSafetyPolicy {
         sinceAnyCarTriangleSec: Double,
         motionEnergy: Double,
         characterStillOutside: Bool,
-        continuousDoorStillSec: Double = 0.0
+        continuousDoorStillSec: Double = 0.0,
+        hasNearbyVehicle: Bool = true
     ) -> Bool {
         guard !isDriving, !inLockpickCooldown, !hasWeaponAmmoHUD else { return false }
         let ocrPromptPath = sinceLockedDoorTriangleSec >= 0.85
             && sinceLockedDoorTriangleSec <= 9.5
             && motionEnergy < 0.025
         let unpromptedDoorPath = characterStillOutside
+            && hasNearbyVehicle
             && sinceAnyCarTriangleSec >= 2.0
             && sinceAnyCarTriangleSec <= 8.0
             && continuousDoorStillSec >= 2.0

@@ -2464,6 +2464,8 @@ public final class NativePS5StudioModel: ObservableObject {
         } else if isDriving || latestSwiftS0MotionEnergy >= 0.010 || sinceAnyCarTri > 8.5 {
             doorMotionlessAccSec = 0
         }
+        let hasCarNearForStage1 = lastANE.detectedObjects.contains { $0.isVehicle && $0.w >= 0.14 }
+            || (curriculumLastCarSeenAt > 0 && (nowTs - curriculumLastCarSeenAt) <= 2.5 && curriculumLastCarW >= 0.16)
         if QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(
             isDriving: isDriving,
             inLockpickCooldown: inLockpickCooldown,
@@ -2472,7 +2474,8 @@ public final class NativePS5StudioModel: ObservableObject {
             sinceAnyCarTriangleSec: sinceAnyCarTri,
             motionEnergy: latestSwiftS0MotionEnergy,
             characterStillOutside: lastANE.characterDetected,
-            continuousDoorStillSec: doorMotionlessAccSec
+            continuousDoorStillSec: doorMotionlessAccSec,
+            hasNearbyVehicle: hasCarNearForStage1
         ) {
             return ("lockpick_r", "🔓 階段1車門勾鎖：偵測 △ 門鎖靜止後主動旋轉 R 尋找紅光甜區")
         }
@@ -3089,13 +3092,13 @@ public final class NativePS5StudioModel: ObservableObject {
                     break
                 }
             } else if nowTs < cameraRecoveryUntil {
-                // 0.7s Camera Recovery after fake-QTE breaker: release aim/R-stick and walk gently forward
-                // so GTA6 automatically levels the 3rd-person camera back behind the protagonist.
+                // 1.35s Camera Recovery after fake-QTE breaker: actively pitch camera UP (ry=-22000) from top-down concrete view
+                // while gently walking forward so GTA 6 restores eye-level horizon immediately!
                 r2 = 0; l2 = 0
-                lx = 0; ly = -24000
-                rx = 0; ry = 0
+                lx = 0; ly = -18000
+                rx = 0; ry = -22000
                 currentKeys.remove("l2"); currentKeys.remove("r2")
-                currentDecisionSource = "📷 視角回正中（結束假QTE空轉）"
+                currentDecisionSource = "📷 視角回正中（結束假QTE空轉・抬高視線）"
             }
         }
 
@@ -3705,8 +3708,9 @@ public final class NativePS5StudioModel: ObservableObject {
             if invariantOverrideReason != nextOverride { invariantOverrideReason = nextOverride }
             if activeTriggerGateProfile != resolvedV2.triggerGateProfile { activeTriggerGateProfile = resolvedV2.triggerGateProfile }
 
-            let robStoreOwnsGameplay = (v2GoalMode == "rob_store" && !v2FaultActive && effStarsV2 == 0 && !effUnderFireV2 && derivedScreenV2 == "gameplay")
-            if isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6 && !robStoreOwnsGameplay && enginePreset != .cloudJevFlash {
+            // Both rob_store and sell_car own 0★ gameplay (prevents P0_WATCHDOG 1.5s .evade from hijacking △ car-door boarding!)
+            let earnMissionOwnsGameplay = ((v2GoalMode == "rob_store" || v2GoalMode == "sell_car") && !v2FaultActive && effStarsV2 == 0 && !effUnderFireV2 && derivedScreenV2 == "gameplay")
+            if isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6 && !earnMissionOwnsGameplay && enginePreset != .cloudJevFlash {
                 let atomicOut = atomicS0Executor.step(
                     resolved: resolvedV2,
                     nowTs: nowTick,
@@ -5340,6 +5344,12 @@ public final class NativePS5StudioModel: ObservableObject {
             let robInsideAllowActions = (v2GoalMode == "rob_store")
                 && !cashGoalReached
                 && ((lastANE.gpsDistanceMeters ?? 9999.0) <= 26.0 || ((lastANE.gpsDistanceMeters ?? 9999.0) <= 45.0 && (vlmRobberyLocation == "inside_store" || vlmRobberyLocation == "doorway")))
+            if v2GoalMode == "sell_car" && !vehicleEval.confirmedDriving && hudWantedStars == 0 && !swimOut.isSwimming && !isQTEActive {
+                // Unconditional 0★ sell_car anti-vault guard (even during 1-frame activeBranch == .driving blips beside parked SUVs!)
+                buttons &= ~UInt32(CB_BTN_SQUARE)
+                currentKeys.remove("square")
+                activeKeyExpirations.removeValue(forKey: "square")
+            }
             if !vehicleEval.confirmedDriving && !lastDrivingLatched && activeBranch != .driving && activeBranch != .wantedEvasion && activeBranch != .combat && !robInsideAllowActions {
                 r2 = 0; l2 = 0
                 buttons &= ~UInt32(CB_BTN_L1)

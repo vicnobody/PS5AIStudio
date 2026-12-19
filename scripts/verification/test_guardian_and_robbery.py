@@ -490,6 +490,24 @@ do {
     results.append(TestRes(id: "G33", title: "回歸防護：貼近停放廂型車/皮卡時 YOLO 單幀盲區優先續追並補按 △（不被車體 Depth3D 避側牆推離目標車）", passed: ok, detail: "hold=\(holdDrop) tri=\(pressTri) farBlk=\(!farNoDrop) blBlk=\(!blNoDrop) staleBlk=\(!staleNoTri)"))
 }
 
+// G34: Regression — Unprompted Stage-1 (R) door lockpick MUST require a vehicle still nearby (never spin camera into sidewalk at a utility pole!)
+do {
+    let poleBlk = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(
+        isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false,
+        sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 5.0,
+        motionEnergy: 0.002, characterStillOutside: true, continuousDoorStillSec: 2.5,
+        hasNearbyVehicle: false
+    )
+    let carDoorOk = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(
+        isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false,
+        sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 5.0,
+        motionEnergy: 0.002, characterStillOutside: true, continuousDoorStillSec: 2.5,
+        hasNearbyVehicle: true
+    )
+    let ok = !poleBlk && carDoorOk
+    results.append(TestRes(id: "G34", title: "回歸防護：無提示階段1 (R) 車門勾鎖必須確認附近仍有車輛（絕不在電線桿/牆邊誤觸把鏡頭壓向柏油路）", passed: ok, detail: "poleBlocked=\(!poleBlk) carDoorOk=\(carDoorOk)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
