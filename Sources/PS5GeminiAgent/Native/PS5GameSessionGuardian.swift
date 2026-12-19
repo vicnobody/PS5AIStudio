@@ -1107,3 +1107,65 @@ public enum SellCarApproachPolicy {
         return joined.contains("複製鑰匙") && (joined.contains("破窗") || !joined.contains("訊號"))
     }
 }
+
+/// Pure deterministic Minimap GPS Route Pixel Filter (G32):
+/// 1) Strictly excludes GTA 6's outer minimap rim (`sx < 4 || sx > 27 || sy < 3 || sy > 21`) where off-screen
+///    purple/pink shop & mission icons are pinned (which previously dragged `nearOffset` hard-left into hedges/alleys!).
+/// 2) Prioritizes GTA 6's bright teal-green/cyan & yellow GPS route lines over purple waypoints so purple shop
+///    icons anywhere on the minimap NEVER contaminate green/cyan `投放點：載具` / robbery GPS steering!
+public struct MinimapGPSRouteAccumulator: Sendable {
+    public var primaryNearSumX: Double = 0.0
+    public var primaryNearCount: Int = 0
+    public var primaryFarSumX: Double = 0.0
+    public var primaryFarCount: Int = 0
+    public var purpleNearSumX: Double = 0.0
+    public var purpleNearCount: Int = 0
+    public var purpleFarSumX: Double = 0.0
+    public var purpleFarCount: Int = 0
+
+    public init() {}
+
+    public mutating func ingest(sx: Int, sy: Int, h: Double, s: Double, v: Double) {
+        // Strictly ignore outer minimap border rim where GTA 6 pins purple/pink shop/mission icons & player arrow!
+        guard sx >= 4 && sx <= 27 && sy >= 3 && sy <= 21 else { return }
+        let normX = (Double(sx) / 31.0) * 2.0 - 1.0
+        let isFar = sy < 12
+        let isGreenCyan = (h >= 95.0 && h <= 205.0) && s >= 0.38 && v >= 0.55
+        let isYellow = (h >= 36.0 && h <= 68.0) && s >= 0.45 && v >= 0.58
+        if isGreenCyan || isYellow {
+            if isFar { primaryFarSumX += normX; primaryFarCount += 1 }
+            else { primaryNearSumX += normX; primaryNearCount += 1 }
+            return
+        }
+        // Purple custom waypoint fallback (stricter interior bounds so edge blips are never picked up)
+        let isPurple = (h >= 265.0 && h <= 325.0) && s >= 0.38 && v >= 0.48
+        if isPurple && sx >= 6 && sx <= 25 && sy >= 4 && sy <= 20 {
+            if isFar { purpleFarSumX += normX; purpleFarCount += 1 }
+            else { purpleNearSumX += normX; purpleNearCount += 1 }
+        }
+    }
+
+    public func finalize() -> (gpsDetected: Bool, nearOffset: Double, farOffset: Double) {
+        let primaryTotal = primaryNearCount + primaryFarCount
+        if primaryTotal >= 3 {
+            let near = primaryNearCount > 0
+                ? max(-1.0, min(1.0, primaryNearSumX / Double(primaryNearCount)))
+                : max(-1.0, min(1.0, primaryFarSumX / Double(primaryFarCount)))
+            let far = primaryFarCount > 0
+                ? max(-1.0, min(1.0, primaryFarSumX / Double(primaryFarCount)))
+                : near
+            return (true, near, far)
+        }
+        let purpleTotal = purpleNearCount + purpleFarCount
+        if purpleTotal >= 4 {
+            let near = purpleNearCount > 0
+                ? max(-1.0, min(1.0, purpleNearSumX / Double(purpleNearCount)))
+                : max(-1.0, min(1.0, purpleFarSumX / Double(purpleFarCount)))
+            let far = purpleFarCount > 0
+                ? max(-1.0, min(1.0, purpleFarSumX / Double(purpleFarCount)))
+                : near
+            return (true, near, far)
+        }
+        return (false, 0.0, 0.0)
+    }
+}

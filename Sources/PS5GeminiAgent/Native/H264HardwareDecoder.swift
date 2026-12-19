@@ -630,8 +630,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         let miniY0 = Int(Double(h) * 0.762)
         let miniH = max(36, Int(Double(h) * 0.208))
 
-        var nearSumX = 0.0, nearCount = 0
-        var farSumX = 0.0, farCount = 0
+        var gpsAcc = MinimapGPSRouteAccumulator()
         var redAlert = 0, blueAlert = 0
         var policeSumX = 0.0, policeSumY = 0.0, policeZonePixels = 0
         var miniTotalPixels = 0
@@ -664,9 +663,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                     miniLumas.append(luma)
                     miniForwardSamples.append((sx: sx, sy: sy, luma: luma, sat: hsv.s))
                 }
-                if MinimapHSVPIDController.isGTAGPSRouteHSV(h: hsv.h, s: hsv.s, v: hsv.v) {
-                    if isFar { farSumX += normX; farCount += 1 } else { nearSumX += normX; nearCount += 1 }
-                }
+                gpsAcc.ingest(sx: sx, sy: sy, h: hsv.h, s: hsv.s, v: hsv.v)
                 let isRedHot = (hsv.h <= 15.0 || hsv.h >= 345.0) && hsv.s >= 0.70 && hsv.v >= 0.70
                 let isBlueHot = (hsv.h >= 210.0 && hsv.h <= 255.0) && hsv.s >= 0.70 && hsv.v >= 0.70
                 if isRedHot { redAlert += 1 }
@@ -809,9 +806,10 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             }
         }
 
-        let gpsDetected = (nearCount + farCount) >= 3
-        let nearOffset = nearCount > 0 ? max(-1, min(1, nearSumX / Double(nearCount))) : (farCount > 0 ? max(-1, min(1, farSumX / Double(farCount))) : 0)
-        let farOffset = farCount > 0 ? max(-1, min(1, farSumX / Double(farCount))) : nearOffset
+        let gpsRes = gpsAcc.finalize()
+        let gpsDetected = gpsRes.gpsDetected
+        let nearOffset = gpsRes.nearOffset
+        let farOffset = gpsRes.farOffset
         let curvature = abs(farOffset - nearOffset)
         let policeAlert = (redAlert >= 4 && blueAlert >= 4)
         let policeZoneRatio = miniTotalPixels > 0 ? Double(policeZonePixels) / Double(miniTotalPixels) : 0.0

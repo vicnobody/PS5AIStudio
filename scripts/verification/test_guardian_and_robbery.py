@@ -457,6 +457,28 @@ do {
     results.append(TestRes(id: "G31", title: "回歸防護：識別「△ 複製鑰匙 / □ 破窗」智慧鎖車門選單（跳過改找可勾鎖車、絕不誤觸 key_cloner 把鏡頭壓向地面）", passed: ok, detail: "door=\(doorMenu) solo=\(doorMenuSolo) realSig=\(realSignalQTE) lockpick=\(normalLockpick)"))
 }
 
+// G32: Regression — MinimapGPSRouteAccumulator ignores purple shop/mission icons pinned to the left/bottom minimap rim AND prioritizes teal-green GPS route pixels so steering NEVER swerves left into hedges/alleys!
+do {
+    var acc = MinimapGPSRouteAccumulator()
+    // 1. Heavy cluster of purple shop icons pinned along left & bottom minimap border (sx=1..3, sy=22..28)
+    for sy in 22...28 {
+        for sx in 1...3 { acc.ingest(sx: sx, sy: sy, h: 295.0, s: 0.70, v: 0.80) }
+    }
+    // Also a purple icon inside the left half of the minimap (sx=7, sy=16)
+    acc.ingest(sx: 7, sy: 16, h: 295.0, s: 0.70, v: 0.80)
+    // 2. Real bright teal-green GTA 6 Vehicle Drop-off GPS line going straight/slightly right (sx=17..19, sy=8..18)
+    for sy in 8...18 {
+        acc.ingest(sx: 18, sy: sy, h: 162.0, s: 0.75, v: 0.90)
+    }
+    let res = acc.finalize()
+    // Also verify purple-only border icons with NO route -> gpsDetected MUST be false!
+    var borderOnly = MinimapGPSRouteAccumulator()
+    for sy in 10...28 { borderOnly.ingest(sx: 1, sy: sy, h: 295.0, s: 0.75, v: 0.85) }
+    let resBorder = borderOnly.finalize()
+    let ok = res.gpsDetected && res.nearOffset > 0.05 && res.farOffset > 0.05 && !resBorder.gpsDetected
+    results.append(TestRes(id: "G32", title: "回歸防護：小地圖 GPS 路線濾除左/下邊框紫色商店圖示並優先鎖定青綠色導航線（絕不再被邊框紫圖示拉偏左撞樹籬/小巷）", passed: ok, detail: "det=\(res.gpsDetected) near=\(String(format: "%+.2f", res.nearOffset)) far=\(String(format: "%+.2f", res.farOffset)) borderOnly=\(resBorder.gpsDetected)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
