@@ -4548,9 +4548,9 @@ public final class NativePS5StudioModel: ObservableObject {
                         rx = Int16((openDir * 16000.0).rounded())
                         return
                     }
-                    // SELL_CAR: Before stealing a candidate car, hold R1 (~0.75s) at MEDIUM distance (w=16..30%) to scan vehicle value!
-                    // NEVER press R1 at point-blank (w > 30%) where GTA 6 snaps Jason into bumper COVER!
-                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.w <= 0.30 && car.y2 >= 0.54 {
+                    // SELL_CAR: Before stealing a candidate car, hold R1 (~0.75s) at COVER-SAFE distance (w=14..22%) to scan vehicle value!
+                    // NEVER press R1 at close range (w > 22%) where GTA 6 snaps Jason into bumper COVER & auto-vaults!
+                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.14 && car.w <= 0.22 && car.y2 >= 0.52 {
                         let scanDec = self.sellCarR1Scanner.step(
                             now: nowTick,
                             carCx: car.x + car.w * 0.5,
@@ -5103,7 +5103,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             lx = Int16((openDir * 32000.0).rounded())
                             ly = -32767
                             rx = Int16((openDir * 16000.0).rounded())
-                        } else if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.w <= 0.30 && car.y2 >= 0.54 {
+                        } else if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.14 && car.w <= 0.22 && car.y2 >= 0.52 {
                             let scanDec = self.sellCarR1Scanner.step(
                                 now: nowTick,
                                 carCx: car.x + car.w * 0.5,

@@ -481,8 +481,8 @@ public final class UnifiedS0FSMController {
                 let rawEsc = abs(input.policeEscapeSteerX) > 0.05 ? input.policeEscapeSteerX : (depthBias >= 0 ? 0.70 : -0.70)
                 targetSteer = max(-1.0, min(1.0, input.minimapRoadSteerX * 0.45 + rawEsc * 0.30 + depthBias * 0.25))
             } else if input.gpsDetected {
-                // Fuse 45% GPS + 30% Minimap Road + 25% Depth3D obstacle avoidance for smooth highway tracking
-                targetSteer = max(-1.0, min(1.0, input.gpsNearOffset * 0.45 + input.minimapRoadSteerX * 0.30 + depthBias * 0.25))
+                // Fuse 55% GPS + 25% Minimap Road + 20% Depth3D obstacle avoidance for clean city/highway tracking
+                targetSteer = max(-1.0, min(1.0, input.gpsNearOffset * 0.55 + input.minimapRoadSteerX * 0.25 + depthBias * 0.20))
             } else {
                 // No GPS route: follow calibrated bottom-left Minimap Road + Depth3D openness!
                 targetSteer = max(-1.0, min(1.0, input.minimapRoadSteerX * 0.50 + depthBias * 0.50))
@@ -520,7 +520,7 @@ public final class UnifiedS0FSMController {
             if isEscaping {
                 rawThrottle = absS > 0.45 ? 180 : 230
             } else {
-                rawThrottle = absS > 0.50 ? 150 : (absS > 0.25 ? 185 : 210)
+                rawThrottle = absS > 0.45 ? 150 : (absS > 0.22 ? 160 : 175)
             }
             let throttle: UInt8 = (!isEscaping && input.nowTs < drivingJustEnteredUntil) ? min(rawThrottle, 155) : rawThrottle
             let statusLabel: String
