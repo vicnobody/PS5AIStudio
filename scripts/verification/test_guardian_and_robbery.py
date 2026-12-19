@@ -369,14 +369,14 @@ do {
     results.append(TestRes(id: "G23", title: "水中求生上岸策略：偵測「潛水/浮上水面」直衝空曠岸邊（按 × 游、靠岸按 □ 攀爬），陸地絕不誤觸", passed: ok, detail: "land=\(land.isSwimming) water=(ly:\(openWater.ly),x:\(openWater.holdCross)) dock=(climb:\(atDock.tapSquareClimb),lx:\(atDock.lx))"))
 }
 
-// G24: Regression — SellCarApproachPolicy suppresses □ car-hood/roof vaulting across point-blank 0..5.0s YOLO dropouts!
+// G24: Regression — SellCarApproachPolicy suppresses ALL □ fence/hood vaulting at 0★ in sell_car (never jumps fences into mechanic junkyards!), while allowing fence-escape at >=1★ once >5s away from vehicles!
 do {
-    let supNow = SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 100.0, lastCarSeenAt: 0.0, hasNearbyVehicleNow: true)
-    let supDropout = SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 103.5, lastCarSeenAt: 100.0, hasNearbyVehicleNow: false)
-    let allowExpired = !SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 106.0, lastCarSeenAt: 100.0, hasNearbyVehicleNow: false)
-    let allowOtherMode = !SellCarApproachPolicy.shouldSuppressVault(goalMode: "rob_store", now: 101.0, lastCarSeenAt: 100.0, hasNearbyVehicleNow: true)
-    let ok = supNow && supDropout && allowExpired && allowOtherMode
-    results.append(TestRes(id: "G24", title: "回歸防護：賣車模式貼近車輛時（含 5s 內點距 YOLO 漏幀）全面禁止 □ 爬車頂/引擎蓋，避免受困車縫", passed: ok, detail: "now=\(supNow) dropout3.5s=\(supDropout) expired6s=\(allowExpired) robStore=\(allowOtherMode)"))
+    let supZeroStarFence = SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 120.0, lastCarSeenAt: 0.0, hasNearbyVehicleNow: false, wantedStars: 0)
+    let supWantedCarDropout = SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 103.5, lastCarSeenAt: 100.0, hasNearbyVehicleNow: false, wantedStars: 2)
+    let allowWantedFence = !SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 106.0, lastCarSeenAt: 100.0, hasNearbyVehicleNow: false, wantedStars: 2)
+    let allowOtherMode = !SellCarApproachPolicy.shouldSuppressVault(goalMode: "rob_store", now: 101.0, lastCarSeenAt: 100.0, hasNearbyVehicleNow: true, wantedStars: 0)
+    let ok = supZeroStarFence && supWantedCarDropout && allowWantedFence && allowOtherMode
+    results.append(TestRes(id: "G24", title: "回歸防護：賣車模式 0★ 全面禁 □ 翻牆/爬車頂（避免跳進死胡同修車場），通緝 ≥1★ 且遠離車 >5s 才允許翻牆逃警", passed: ok, detail: "zeroStarFenceBlk=\(supZeroStarFence) wantedCarBlk=\(supWantedCarDropout) wantedFenceOk=\(allowWantedFence) robStore=\(allowOtherMode)"))
 }
 
 // G25: Regression — RobStoreDepthWallAvoider.stepCarSearch immediately pivots away from shuttered garage wall (L60/C30/R25%) & yields on open street!

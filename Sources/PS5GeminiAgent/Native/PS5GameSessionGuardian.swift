@@ -727,7 +727,7 @@ public struct SellCarR1ScanPolicy: Sendable {
         ocrLines: [String],
         walletCashUSD: Int,
         minValueUSD: Int = 1000,
-        scanDurationSec: Double = 1.8
+        scanDurationSec: Double = 1.15
     ) -> Decision {
         // Already approved this car sector recently -> proceed directly to △ steal/lockpick!
         if now < approvedUntil && abs(carCx - approvedCarCx) <= 0.28 {
@@ -969,16 +969,19 @@ public enum WaterSwimEscapePolicy {
 /// 2) Wasting `△` enter-car attempts from 12m away (`w=0.16`) which prematurely triggered false "廢車" blacklisting;
 /// 3) Carrying stale attempt counts across unrelated car encounters.
 public enum SellCarApproachPolicy {
-    /// Suppresses `UnifiedS0FSM` `□` vaulting in `sell_car` whenever a vehicle is visible now
-    /// OR was seen within the last `graceSec` (default 5.0s) to survive point-blank YOLO dropouts.
+    /// Suppresses `UnifiedS0FSM` `□` vaulting in `sell_car` whenever on foot with 0★ wanted level
+    /// (prevents vaulting over 6-foot wooden fences into dead-end mechanic yards or onto tarped prop cars / hoods!).
+    /// During police chase (`wantedStars >= 1`), still suppresses vaulting near vehicles (`<= graceSec`) while allowing fence escape.
     public static func shouldSuppressVault(
         goalMode: String,
         now: TimeInterval,
         lastCarSeenAt: TimeInterval,
         hasNearbyVehicleNow: Bool,
+        wantedStars: Int = 0,
         graceSec: Double = 5.0
     ) -> Bool {
         guard goalMode == "sell_car" else { return false }
+        if wantedStars == 0 { return true }
         if hasNearbyVehicleNow { return true }
         return lastCarSeenAt > 0 && (now - lastCarSeenAt) >= 0.0 && (now - lastCarSeenAt) <= graceSec
     }
@@ -992,8 +995,8 @@ public enum SellCarApproachPolicy {
         hasDoorPrompt: Bool
     ) -> Bool {
         if hasDoorPrompt { return true }
-        if carW >= 0.23 && carY2 >= 0.60 { return true }
-        if carW >= 0.19 && depthOpenPct <= 40 { return true }
+        if carW >= 0.21 && carY2 >= 0.58 { return true }
+        if carW >= 0.18 && depthOpenPct <= 42 { return true }
         return false
     }
 

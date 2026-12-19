@@ -3877,7 +3877,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 goalMode: v2GoalMode,
                 now: nowTick,
                 lastCarSeenAt: curriculumLastCarSeenAt,
-                hasNearbyVehicleNow: hasNearbySellCarNow
+                hasNearbyVehicleNow: hasNearbySellCarNow,
+                wantedStars: effStars
             )
             let boardingNow = (nowTick - lastAutoEnterCarTriangleTime) < 4.0
                 || nowTick < curriculumDoorAnimUntil
@@ -4502,6 +4503,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         switch scanDec {
                         case .holdR1Scan(let slx, let sly, let srx, _, _, let reason):
                             lx = slx; ly = sly; rx = srx; ry = 0; r2 = 0; l2 = 0
+                            self.carApproachTrackStartAt = nowTick
+                            self.curriculumLastCarSeenAt = nowTick
                             buttons |= UInt32(CB_BTN_R1)
                             currentKeys.insert("r1")
                             self.currentDecisionSource = reason
@@ -4599,11 +4602,14 @@ public final class NativePS5StudioModel: ObservableObject {
                         lx = abs(errX) < 0.05 ? 0 : Int16((max(-0.45, min(0.45, errX * 0.9)) * 24000.0).rounded())
                         ly = abs(errX) > 0.25 ? -9000 : -16000
                     } else if !self.blacklistedCarSectors.isEmpty {
-                        // Steer toward the more open side while looking for an unblocked roadside car
-                        let openDir: Double = (openR >= openL) ? 0.65 : -0.65
-                        lx = Int16((openDir * 28000.0).rounded())
+                        // Stay biased toward the main street (minimap road) while bypassing a blacklisted car sector!
+                        let openDir: Double = (openR >= openL) ? 0.55 : -0.55
+                        let steer = hasRoadSearch
+                            ? max(-0.75, min(0.75, liveCVSearch.minimapRoadSteerX * 0.65 + openDir * 0.35))
+                            : openDir
+                        lx = Int16((steer * 28000.0).rounded())
                         ly = -28000
-                        rx = Int16((openDir * 12000.0).rounded())
+                        rx = Int16((steer * 12000.0).rounded())
                     } else if self.decoder.latestPixelBuffer() != nil {
                         // Use calibrated bottom-left Minimap Road to leave dead-ends/piers and walk toward main street traffic!
                         let liveCVWalk = liveCVSearch
