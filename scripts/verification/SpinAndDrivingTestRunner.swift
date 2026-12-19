@@ -1290,6 +1290,85 @@ struct SpinAndDrivingTestRunner {
             return (ok, detail)
         }
 
+        // =====================================================================
+        // S16: 回歸防護 — K-Turn 結束時即使 gpsDetected 閃爍 false，只要 gpsDistanceMeters 有效仍啟動 8s 打轉冷卻；
+        //      且 HUD 轉向橫幅遇同側障礙 (depthOpenL<0.30) 自動閃避不硬撞路邊停放廂型車
+        // =====================================================================
+        suite.run(
+            id: "S16",
+            group: "S16",
+            title: "回歸防護：K-Turn 結束時僅有 gpsDistanceMeters 亦啟動 8s 打轉冷卻（不衝上高架斜坡）；HUD 左轉遇左側廂型車阻擋先閃避再切入"
+        ) {
+            let fsm = UnifiedS0FSMController()
+            var t: TimeInterval = 1400.0
+            let mm = staticMinimapPatch()
+            // 1. Trigger K-Turn on burnout with gpsDetected=false, gpsDistanceMeters=950m
+            var enteredKTurn = false
+            for _ in 0..<80 {
+                t += dt
+                let out = fsm.step(UnifiedS0FSMController.Input(
+                    nowTs: t, dt: dt, fsm: "driving", microGoalID: "follow",
+                    isDrivingConfirmed: true, wantedStars: 0, policeAlert: false,
+                    policeZoneRatio: 0, policeCentroidX: 0, policeCentroidY: 0, policeEscapeSteerX: 0,
+                    depthOpenL: 0.65, depthOpenC: 0.14, depthOpenR: 0.65,
+                    gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0,
+                    pixelDiff: 0.005, frontCollisionRisk: true,
+                    damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                    minimapRoadLeft: 0.5, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0,
+                    compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: 0, prevCmdRX: 0,
+                    boardingInProgress: false, lumaDescriptor: [], minimapPatch: mm,
+                    gpsDistanceMeters: 950.0
+                ))
+                if out.obstaclePhase == .kTurnReverse { enteredKTurn = true; break }
+            }
+            // 2. Complete K-Turn (3.3s without gpsDetected) + 2.5s post-K-Turn camera swing -> MUST NOT fire .breakSpin!
+            var falseBreakSpin = false
+            for i in 0..<350 {
+                t += dt
+                let desc = periodicSpinDescriptor(elapsedSec: Double(i) * dt, periodSec: 2.2)
+                let out = fsm.step(UnifiedS0FSMController.Input(
+                    nowTs: t, dt: dt, fsm: "driving", microGoalID: "follow",
+                    isDrivingConfirmed: true, wantedStars: 0, policeAlert: false,
+                    policeZoneRatio: 0, policeCentroidX: 0, policeCentroidY: 0, policeEscapeSteerX: 0,
+                    depthOpenL: 0.65, depthOpenC: 0.65, depthOpenR: 0.65,
+                    gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0,
+                    pixelDiff: 0.045, frontCollisionRisk: false,
+                    damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                    minimapRoadLeft: 0.5, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0,
+                    compassYawDelta: 0.55, lateralFlow: -0.35, prevCmdLX: -0.9, prevCmdLY: 0, prevCmdRX: 0,
+                    boardingInProgress: false, lumaDescriptor: desc, minimapPatch: mm,
+                    gpsDistanceMeters: 950.0
+                ))
+                if out.obstaclePhase == .breakSpin { falseBreakSpin = true }
+            }
+            // 3. Blocked-left turn banner ("左轉 46ft" while parked van blocks depthOpenL=0.18, right open=0.82) -> do NOT yank hard left!
+            let fsm2 = UnifiedS0FSMController()
+            var blockedOut: UnifiedS0FSMController.Output? = nil
+            for stepIdx in 1...5 {
+                blockedOut = fsm2.step(UnifiedS0FSMController.Input(
+                    nowTs: 1500.0 + Double(stepIdx) * dt, dt: dt, fsm: "driving", microGoalID: "follow",
+                    isDrivingConfirmed: true, wantedStars: 0, policeAlert: false,
+                    policeZoneRatio: 0, policeCentroidX: 0, policeCentroidY: 0, policeEscapeSteerX: 0,
+                    depthOpenL: 0.18, depthOpenC: 0.55, depthOpenR: 0.82,
+                    gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0,
+                    pixelDiff: 0.04, frontCollisionRisk: false,
+                    damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                    minimapRoadLeft: 0.5, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0,
+                    compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: 0, prevCmdRX: 0,
+                    boardingInProgress: false,
+                    lumaDescriptor: linearWalkDescriptor(stepIndex: stepIdx),
+                    minimapPatch: translatingMinimapPatch(stepIndex: stepIdx),
+                    turnBannerSteer: -1.0, turnBannerFeet: 46.0, gpsDistanceMeters: 900.0
+                ))
+            }
+            let bo = blockedOut!
+            let ok = enteredKTurn && !falseBreakSpin && bo.lx >= 0
+            let detail = ok
+                ? "有 gpsDistanceMeters=950m 時 K-Turn 與結束後 0 次誤觸 .breakSpin；左側廂型車阻擋(18%)時不硬左撞 (lx=\(bo.lx))"
+                : "失敗：enteredKTurn=\(enteredKTurn) falseBreakSpin=\(falseBreakSpin) blockedLx=\(bo.lx)"
+            return (ok, detail)
+        }
+
         suite.emitJSONAndExit()
     }
 }

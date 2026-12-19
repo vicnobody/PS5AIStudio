@@ -260,6 +260,7 @@ public final class UnifiedS0FSMController {
     /// Never emits L1/R1/weapon buttons!
     public func step(_ input: Input) -> Output {
         let dt = max(0.005, min(0.10, input.dt))
+        let hasGPSMission = input.gpsDetected || (input.gpsDistanceMeters ?? 9999.0) < 9000.0
 
         if input.fsm == "interact_qte" || input.fsm == "menu_cutscene" {
             reset()
@@ -294,7 +295,7 @@ public final class UnifiedS0FSMController {
             ))
         }
         var spinTriggeredNow = false
-        if spinEval.isSpinning && obstaclePhase != .breakSpin && !(obstaclePhase == .kTurnReverse && input.gpsDetected) {
+        if spinEval.isSpinning && obstaclePhase != .breakSpin && !(obstaclePhase == .kTurnReverse && hasGPSMission) {
             spinTriggeredNow = true
             spinBreakCount += 1
             obstaclePhase = .breakSpin
@@ -324,13 +325,16 @@ public final class UnifiedS0FSMController {
                     steerCmd = Int16((breakSpinSteerDir * 20000.0).rounded())
                 } else if input.gpsDetected {
                     steerCmd = Int16((max(-0.75, min(0.75, input.gpsNearOffset)) * 22000.0).rounded())
+                } else if hasGPSMission {
+                    steerCmd = Int16((max(-0.65, min(0.65, input.minimapRoadSteerX)) * 20000.0).rounded())
                 } else {
                     steerCmd = 0
                 }
                 let brakeNow = (input.depthOpenC < 0.16 || input.frontCollisionRisk)
+                let breakR2: UInt8 = brakeNow ? 0 : (hasGPSMission ? 135 : 185)
                 return Output(
                     lx: steerCmd, ly: 0, rx: 0, ry: 0,
-                    r2: brakeNow ? 0 : 185, l2: brakeNow ? 190 : 0,
+                    r2: breakR2, l2: brakeNow ? 190 : 0,
                     tapSquare: false, holdCross: false,
                     obstaclePhase: .breakSpin,
                     statusZh: "🌀 駕車原地打轉突圍（鎖定直線脫離・剩餘 \(String(format: "%.1fs", max(0, 2.2 - el)))）",
@@ -422,7 +426,7 @@ public final class UnifiedS0FSMController {
                     obstaclePhase = .clear
                     driveStuckAccumSec = 0
                     drivingJustEnteredUntil = input.nowTs + 1.5
-                    if input.gpsDetected {
+                    if hasGPSMission {
                         spinDetector.startCooldown(until: input.nowTs + 8.0)
                     }
                     // Only reset K-turn counter if the car genuinely moved on the world/minimap (NOT wheelspin smoke against a wall!)
@@ -467,7 +471,7 @@ public final class UnifiedS0FSMController {
                 consecutiveKTurns += 1
                 driveStuckAccumSec = 0
                 kTurnPeakDiff = 0
-                if consecutiveKTurns >= 3 {
+                if consecutiveKTurns >= 3 && (input.pixelDiff < 0.020 || burnoutStallOnMinimap) {
                     // Car is physically wedged, flipped, or high-centered after 3 failed K-turns -> abandon via △!
                     consecutiveKTurns = 0
                     drivingClearMotionAcc = 0
@@ -514,8 +518,15 @@ public final class UnifiedS0FSMController {
             let arrivingAtDropOff = !isEscaping && (input.gpsDistanceMeters ?? 9999.0) <= 32.0
             if hasActiveTurnBanner {
                 // GTA 6's native HUD turn-by-turn banner ("左轉 40 英尺" / "右轉 18 英尺") is zero-noise ground truth!
+                // If turning directly into a parked van/wall on that side (<30% side openness), clear the obstacle first!
+                let turnSideBlocked = (input.turnBannerSteer < -0.35 && input.depthOpenL < 0.30)
+                    || (input.turnBannerSteer > 0.35 && input.depthOpenR < 0.30)
                 let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.15) : 0.0
-                targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.72 + gpsAssist + depthBias * 0.18))
+                if turnSideBlocked {
+                    targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.22 + gpsAssist + depthBias * 0.58))
+                } else {
+                    targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.72 + gpsAssist + depthBias * 0.18))
+                }
             } else if hasPreTurnBanner {
                 // Pre-align into the turning lane 2 seconds BEFORE the intersection!
                 let gpsBase = input.gpsDetected ? gpsLookahead : input.minimapRoadSteerX

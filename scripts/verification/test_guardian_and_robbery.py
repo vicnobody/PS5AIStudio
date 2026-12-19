@@ -544,6 +544,23 @@ do {
     results.append(TestRes(id: "G37", title: "GTA 6 原生轉向橫幅解析器（左轉/右轉/左迴轉/靠左行駛＋英尺距離零雜訊解析）", passed: ok, detail: "L=\(tL?.labelZh ?? "nil") R=\(tR?.labelZh ?? "nil") U=\(tU?.labelZh ?? "nil") KL=\(tKL?.labelZh ?? "nil") streetNil=\(tNil == nil)"))
 }
 
+// G38: Regression — DrivingGPSBurnoutTracker tolerates brief <=1.5s anti-collision brake blips (R2=0) without resetting the 4.5s burnout timer, and CarTrappedCompoundTracker resets on >=80m highway detour!
+do {
+    var bt = DrivingGPSBurnoutTracker()
+    let b0 = bt.update(now: 0.0, inVehicle: true, throttleR2: 102, gpsDistM: 940.0)
+    _ = bt.update(now: 1.8, inVehicle: true, throttleR2: 102, gpsDistM: 940.0)
+    let b2Brake = bt.update(now: 2.0, inVehicle: true, throttleR2: 0, gpsDistM: 940.0)     // brief 0.4s brake blip!
+    let b2Resume = bt.update(now: 2.4, inVehicle: true, throttleR2: 102, gpsDistM: 940.0)
+    let b48 = bt.update(now: 4.8, inVehicle: true, throttleR2: 102, gpsDistM: 940.0)       // MUST still fire at 4.8s!
+    let bLongCoast = bt.update(now: 7.0, inVehicle: true, throttleR2: 0, gpsDistM: 940.0)  // >1.5s idle resets cleanly!
+    var tr = CarTrappedCompoundTracker()
+    _ = tr.update(now: 0.0, inVehicle: true, gpsDistM: 950.0, wantedStars: 0)
+    let detourReset = !tr.update(now: 25.0, inVehicle: true, gpsDistM: 1045.0, wantedStars: 0) // +95m highway detour resets!
+    let stillInCar = !tr.update(now: 40.0, inVehicle: true, gpsDistM: 1045.0, wantedStars: 0)  // only 15s since reset -> stays!
+    let ok = (!b0 && !b2Brake && !b2Resume && b48 && !bLongCoast && detourReset && stillInCar)
+    results.append(TestRes(id: "G38", title: "回歸防護：防撞短暫點煞 (R2=0 ≤1.5s) 不重置 4.5s 燒胎 K-Turn 計時；繞行 +80m 重置圍欄受困計時避免行駛中誤棄車", passed: ok, detail: "b48=\(b48) coastRst=\(!bLongCoast) detourRst=\(detourReset) stay=\(stillInCar)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

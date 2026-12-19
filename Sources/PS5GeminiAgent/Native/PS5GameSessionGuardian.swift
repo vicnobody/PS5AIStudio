@@ -936,9 +936,9 @@ public struct CarTrappedCompoundTracker: Sendable {
             return false
         }
         lastValidDistAt = now
-        // Reset anchor if making real progress OR actively cruising >120m down a highway/bridge detour
-        // (only flag trapped when oscillating inside a small fenced compound for 35s!)
-        if anchorDistM < 0 || dist <= (anchorDistM - minProgressM) || dist >= (anchorDistM + 120.0) {
+        // Reset anchor if making real progress OR actively cruising >80m down a highway/bridge detour
+        // (only flag trapped when oscillating inside a small fenced compound for windowSec!)
+        if anchorDistM < 0 || dist <= (anchorDistM - minProgressM) || dist >= (anchorDistM + 80.0) {
             anchorDistM = dist
             anchorAt = now
             return false
@@ -957,12 +957,14 @@ public struct CarTrappedCompoundTracker: Sendable {
 public struct DrivingGPSBurnoutTracker: Sendable {
     public var anchorDistM: Double = -1.0
     public var anchorAt: TimeInterval = 0
+    public var lastThrottleAt: TimeInterval = -1.0
 
     public init() {}
 
     public mutating func reset() {
         anchorDistM = -1.0
         anchorAt = 0
+        lastThrottleAt = -1.0
     }
 
     public mutating func update(
@@ -973,7 +975,13 @@ public struct DrivingGPSBurnoutTracker: Sendable {
         stallSec: Double = 4.5,
         moveThresholdM: Double = 14.0
     ) -> Bool {
-        guard inVehicle, throttleR2 >= 80, let dist = gpsDistM, dist > 20.0, dist < 9000.0 else {
+        guard inVehicle, let dist = gpsDistM, dist > 20.0, dist < 9000.0 else {
+            reset()
+            return false
+        }
+        if throttleR2 >= 80 {
+            lastThrottleAt = now
+        } else if lastThrottleAt < 0 || (now - lastThrottleAt) > 1.5 {
             reset()
             return false
         }

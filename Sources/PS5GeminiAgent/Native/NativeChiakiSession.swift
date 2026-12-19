@@ -3812,11 +3812,13 @@ public final class NativePS5StudioModel: ObservableObject {
             && (v2GoalMode == "sell_car" || v2GoalMode == "rob_store")
             && (nowTick - lastRobArrivalExitAt) >= 12.0
             && (nowTick - lastAutoEnterCarTriangleTime) >= 18.0
+            && currentPixelDiff < 0.024
             && carTrappedTracker.update(
                 now: nowTick,
                 inVehicle: vehicleEval.confirmedDriving,
                 gpsDistM: filteredRobDistM,
-                wantedStars: hudWantedStars
+                wantedStars: hudWantedStars,
+                windowSec: (v2GoalMode == "sell_car" ? 55.0 : 35.0)
             )
         if robShouldExitCarNow || carTrappedInCompound {
             unifiedS0TookControl = true
