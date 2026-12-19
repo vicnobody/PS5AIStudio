@@ -763,17 +763,18 @@ public enum QTEIgnitionAndSafetyPolicy {
     }
 
     /// Stage-2 Ignition Hotwire trigger for ANY stolen car (locked OR unlocked parked cars like '79 Ranger XL!):
-    /// Once Jason pressed △ to enter a car (1.8..28s ago), is no longer detected standing outside, and motion is stalled,
-    /// initiate `lockpick_r` so LockpickPrecisionController sweeps (R) to start the engine!
+    /// STRICT GUARD (G23): MUST require `isSeatedInVehicle == true` (confirmedDriving or vehicleEval.score >= 0.30)
+    /// so dark shadows on foot NEVER falsely fire `lockpick_r` and spin the camera up into the sky!
     public static func shouldTriggerStage2IgnitionHotwire(
         engineStarted: Bool,
         inCooldown: Bool,
+        isSeatedInVehicle: Bool,
         sinceCarEnterTriangleSec: Double,
         characterDetectedOutside: Bool,
         motionEnergy: Double,
         seatedIdleSec: Double
     ) -> Bool {
-        guard !engineStarted, !inCooldown, !characterDetectedOutside else { return false }
+        guard !engineStarted, !inCooldown, isSeatedInVehicle, !characterDetectedOutside else { return false }
         guard sinceCarEnterTriangleSec >= 1.8 && sinceCarEnterTriangleSec <= 28.0 else { return false }
         return (seatedIdleSec >= 1.1 || sinceCarEnterTriangleSec >= 3.2) && motionEnergy < 0.016
     }
@@ -785,15 +786,20 @@ public enum QTEIgnitionAndSafetyPolicy {
 public struct CarTrappedCompoundTracker: Sendable {
     public var anchorDistM: Double = -1.0
     public var anchorAt: TimeInterval = 0
+    public var lastInVehicleAt: TimeInterval = 0
+    public var lastValidDistAt: TimeInterval = 0
 
     public init() {}
 
     public mutating func reset() {
         anchorDistM = -1.0
         anchorAt = 0
+        lastInVehicleAt = 0
+        lastValidDistAt = 0
     }
 
     /// Returns true when driving toward a GPS target (>60m away) with <50m net progress over `windowSec` (default 35s).
+    /// Tolerates brief OCR `nil` dropouts (<= 8s) and 1-tick `inVehicle` flickers (<= 3s) without losing the 35s timer!
     public mutating func update(
         now: TimeInterval,
         inVehicle: Bool,
@@ -802,10 +808,25 @@ public struct CarTrappedCompoundTracker: Sendable {
         windowSec: Double = 35.0,
         minProgressM: Double = 50.0
     ) -> Bool {
-        guard inVehicle, wantedStars == 0, let dist = gpsDistM, dist > 60.0, dist < 9000.0 else {
+        if wantedStars > 0 {
             reset()
             return false
         }
+        if inVehicle {
+            lastInVehicleAt = now
+        } else {
+            if lastInVehicleAt <= 0 || (now - lastInVehicleAt) > 3.0 {
+                reset()
+            }
+            return false
+        }
+        guard let dist = gpsDistM, dist > 60.0, dist < 9000.0 else {
+            if lastValidDistAt > 0 && (now - lastValidDistAt) > 8.0 {
+                reset()
+            }
+            return false
+        }
+        lastValidDistAt = now
         if anchorDistM < 0 || dist <= (anchorDistM - minProgressM) {
             anchorDistM = dist
             anchorAt = now

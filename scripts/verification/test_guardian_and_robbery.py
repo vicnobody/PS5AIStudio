@@ -339,23 +339,25 @@ do {
     let blockedNoDamageSellCar = !QTEIgnitionAndSafetyPolicy.allowSquareQTE(goalMode: "sell_car", sinceCarEnterTriangleSec: 60.0, takingDamage: false, squarePinkRatio: 0.03, inCooldown: false)
     let allowedRealDamage = QTEIgnitionAndSafetyPolicy.allowSquareQTE(goalMode: "sell_car", sinceCarEnterTriangleSec: 60.0, takingDamage: true, squarePinkRatio: 0.02, inCooldown: false)
     let abortsStale = QTEIgnitionAndSafetyPolicy.shouldAbortMashSquare(qteElapsedSec: 5.6, squarePinkRatio: 0.0, takingDamage: false)
-    let hotwireUnlockedCar = QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(engineStarted: false, inCooldown: false, sinceCarEnterTriangleSec: 5.0, characterDetectedOutside: false, motionEnergy: 0.002, seatedIdleSec: 1.5)
-    let ok = blockedWhileBoarding && blockedNoDamageSellCar && allowedRealDamage && abortsStale && hotwireUnlockedCar
-    results.append(TestRes(id: "G21", title: "回歸防護：封鎖上車/點火期誤觸 □ QTE、5.5s 無脈衝熔斷退出、未鎖車入座同樣觸發階段2 (R) 點火", passed: ok, detail: "boardBlk=\(blockedWhileBoarding) noDmgBlk=\(blockedNoDamageSellCar) realDmg=\(allowedRealDamage) abort5.5=\(abortsStale) hotwire=\(hotwireUnlockedCar)"))
+    let hotwireUnlockedCar = QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(engineStarted: false, inCooldown: false, isSeatedInVehicle: true, sinceCarEnterTriangleSec: 5.0, characterDetectedOutside: false, motionEnergy: 0.002, seatedIdleSec: 1.5)
+    let noFalseHotwireOnFoot = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(engineStarted: false, inCooldown: false, isSeatedInVehicle: false, sinceCarEnterTriangleSec: 5.0, characterDetectedOutside: false, motionEnergy: 0.002, seatedIdleSec: 1.5)
+    let ok = blockedWhileBoarding && blockedNoDamageSellCar && allowedRealDamage && abortsStale && hotwireUnlockedCar && noFalseHotwireOnFoot
+    results.append(TestRes(id: "G21", title: "回歸防護：封鎖上車/點火期誤觸 □ QTE、5.5s 無脈衝熔斷、僅入座後觸發階段2 (R) 點火（絕不在暗影步行誤觸仰天旋轉）", passed: ok, detail: "boardBlk=\(blockedWhileBoarding) noDmgBlk=\(blockedNoDamageSellCar) realDmg=\(allowedRealDamage) abort5.5=\(abortsStale) hotwire=\(hotwireUnlockedCar) noFootSpin=\(noFalseHotwireOnFoot)"))
 }
 
-// G22: Regression — CarTrappedCompoundTracker abandons a car stuck inside a fenced yard (<50m GPS progress in 35s), but stays in a moving car!
+// G22: Regression — CarTrappedCompoundTracker abandons a car stuck inside a fenced yard (<50m GPS progress in 35s, even across transient nil OCR dropouts!), but stays in a moving car!
 do {
     var tr = CarTrappedCompoundTracker()
     let t0 = tr.update(now: 0.0, inVehicle: true, gpsDistM: 1140.0, wantedStars: 0)
+    let t15Nil = tr.update(now: 15.0, inVehicle: true, gpsDistM: nil, wantedStars: 0)    // transient OCR dropout -> MUST NOT reset timer!
     let t20 = tr.update(now: 20.0, inVehicle: true, gpsDistM: 1110.0, wantedStars: 0)   // only 30m progress -> not yet
     let t36 = tr.update(now: 36.0, inVehicle: true, gpsDistM: 1105.0, wantedStars: 0)   // 36s with <50m progress -> MUST abandon!
     // Moving car (drops >50m every 20s) -> NEVER abandons!
     let m0 = tr.update(now: 50.0, inVehicle: true, gpsDistM: 900.0, wantedStars: 0)
     let m20 = tr.update(now: 70.0, inVehicle: true, gpsDistM: 750.0, wantedStars: 0)
     let m40 = tr.update(now: 90.0, inVehicle: true, gpsDistM: 580.0, wantedStars: 0)
-    let ok = (!t0 && !t20 && t36 && !m0 && !m20 && !m40)
-    results.append(TestRes(id: "G22", title: "回歸防護：車輛受困圍欄區 35s 距離縮減 <50m 自動棄車換車，正常巡航絕不誤下車", passed: ok, detail: "t0=\(t0) t20=\(t20) t36=\(t36) moving=\(m0 || m20 || m40)"))
+    let ok = (!t0 && !t15Nil && !t20 && t36 && !m0 && !m20 && !m40)
+    results.append(TestRes(id: "G22", title: "回歸防護：車輛受困圍欄區 35s 距離縮減 <50m（含短暫 OCR 漏讀容忍）自動棄車換車，正常巡航絕不誤下車", passed: ok, detail: "t0=\(t0) nil=\(t15Nil) t20=\(t20) t36=\(t36) moving=\(m0 || m20 || m40)"))
 }
 
 let enc = JSONEncoder()

@@ -2464,10 +2464,12 @@ public final class NativePS5StudioModel: ObservableObject {
             return ("lockpick_r", "🔓 階段1車門勾鎖：偵測 △ 勾門鎖後主動旋轉 R 尋找紅光甜區")
         }
         // Stage-2 Ignition Hotwire: After sitting in ANY freshly stolen car (locked OR unlocked parked cars!),
-        // GTA 6 shows a pure-white (R) ignition hotwire ring! Sweep R to find the sweet spot & start the engine!
+        // GTA 6 shows a pure-white (R) ignition hotwire ring! STRICTLY requires `isDriving` (seated in vehicle)
+        // so walking in dark shadows on foot NEVER falsely spins the camera into the sky!
         if QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(
             engineStarted: curriculumEngineStarted,
             inCooldown: nowTs < ignitionHotwireCooldownUntil || inLockpickCooldown,
+            isSeatedInVehicle: isDriving || lastDrivingLatched,
             sinceCarEnterTriangleSec: sinceCarTri,
             characterDetectedOutside: lastANE.characterDetected,
             motionEnergy: latestSwiftS0MotionEnergy,
@@ -3829,9 +3831,16 @@ public final class NativePS5StudioModel: ObservableObject {
             let liveMotionDiff = max(currentPixelDiff, cvU.pixelDiff)
             let ocrJoinU = lastANE.allOCRTexts.joined(separator: " ")
             let doorPromptVisibleU = ocrJoinU.contains("破窗") || ocrJoinU.contains("勾門鎖") || ocrJoinU.contains("門鎖")
+            let nearSellCarCandidate = (v2GoalMode == "sell_car")
+                && lastANE.detectedObjects.contains { obj in
+                    guard obj.isVehicle else { return false }
+                    let lbl = obj.label.lowercased()
+                    return (lbl == "car" || lbl == "truck" || lbl == "motorcycle") && obj.confidence >= 0.42 && obj.w >= 0.16 && obj.y2 >= 0.54
+                }
             let boardingNow = (nowTick - lastAutoEnterCarTriangleTime) < 4.0
                 || nowTick < curriculumDoorAnimUntil
                 || doorPromptVisibleU
+                || nearSellCarCandidate
             let strictDrivingConfirmed = vehicleEval.confirmedDriving
                 && (activeBranch == .driving || lastDrivingLatched || (localMetaSceneState == "driving" && (nowTick - localMetaUpdatedAt) <= 10.0))
             let hasReachableCarForEscape = lastANE.detectedObjects.contains { obj in
