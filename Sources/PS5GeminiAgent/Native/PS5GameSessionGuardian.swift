@@ -112,8 +112,8 @@ public enum PS5GameSessionGuardianEngine {
             return .gta6TitleScreen
         }
 
-        // 6. GTA 6 Pause / Map Menu
-        let pauseMarkers = ["設定目的地", "移除目的地", "重新置中", "統計資料", "簡報", "線上模式", "返回遊戲"]
+        // 6. GTA 6 Pause / Map / Photo Mode Menu
+        let pauseMarkers = ["設定目的地", "移除目的地", "重新置中", "統計資料", "簡報", "線上模式", "返回遊戲", "景深", "對焦距離", "儲存相片", "隱藏使用者介面", "重設鏡頭", "光圈"]
         if pauseMarkers.contains(where: { joined.contains($0) }) {
             return .gta6PauseMenu
         }
@@ -311,13 +311,16 @@ public enum RobStoreArrivalPolicy {
 }
 
 /// Deterministic Bug2 obstacle-detour scheduler with strict post-detour sprint cooldown so
-/// Bug2 NEVER re-triggers back-to-back without first letting top-compass sprint run!
+/// Bug2 NEVER re-triggers back-to-back without first letting top-compass sprint run,
+/// and flips escape side if two consecutive detours fail to reduce distance!
 public struct RobStoreBug2Tracker: Sendable {
     public var anchorM: Double = -1.0
     public var anchorAt: TimeInterval = 0
     public var detourUntil: TimeInterval = 0
     public var detourDir: Double = 1.0
     public var wasInDetour: Bool = false
+    public var lastDetourStartM: Double = -1.0
+    public var consecutiveNoProgressDetours: Int = 0
 
     public init() {}
 
@@ -326,6 +329,8 @@ public struct RobStoreBug2Tracker: Sendable {
         anchorAt = 0
         detourUntil = 0
         wasInDetour = false
+        lastDetourStartM = -1.0
+        consecutiveNoProgressDetours = 0
     }
 
     /// Returns `(inDetour, remainingSec, dir)`.
@@ -334,7 +339,7 @@ public struct RobStoreBug2Tracker: Sendable {
         distM: Double,
         openL: Double,
         openR: Double,
-        stallWindowSec: Double = 7.0,
+        stallWindowSec: Double = 4.5,
         detourDurationSec: Double = 6.5
     ) -> (inDetour: Bool, remainingSec: Double, dir: Double) {
         if distM >= 9998.0 {
@@ -348,6 +353,7 @@ public struct RobStoreBug2Tracker: Sendable {
                 wasInDetour = false
                 anchorM = distM
                 anchorAt = now
+                consecutiveNoProgressDetours = 0
                 return (false, 0, detourDir)
             }
             return (true, rem, detourDir)
@@ -355,6 +361,11 @@ public struct RobStoreBug2Tracker: Sendable {
         if wasInDetour {
             // Just finished a detour -> reset anchor & give normal compass sprint a full fresh stallWindowSec!
             wasInDetour = false
+            if lastDetourStartM > 0 && distM <= lastDetourStartM - 8.0 {
+                consecutiveNoProgressDetours = 0
+            } else {
+                consecutiveNoProgressDetours += 1
+            }
             anchorM = distM
             anchorAt = now
             return (false, 0, detourDir)
@@ -362,12 +373,17 @@ public struct RobStoreBug2Tracker: Sendable {
         if anchorM < 0 || distM <= anchorM - 5.0 {
             anchorM = distM
             anchorAt = now
+            consecutiveNoProgressDetours = 0
             return (false, 0, detourDir)
         }
         if (now - anchorAt) >= stallWindowSec {
             detourUntil = now + detourDurationSec
             wasInDetour = true
-            if abs(openR - openL) >= 0.08 {
+            lastDetourStartM = distM
+            if consecutiveNoProgressDetours >= 1 {
+                // Previous detour stayed stuck in the same courtyard/corner -> force opposite direction!
+                detourDir = -detourDir
+            } else if abs(openR - openL) >= 0.08 {
                 detourDir = (openR >= openL) ? 1.0 : -1.0
             } else {
                 detourDir = -detourDir
@@ -377,5 +393,192 @@ public struct RobStoreBug2Tracker: Sendable {
             return (true, detourDurationSec, detourDir)
         }
         return (false, 0, detourDir)
+    }
+}
+
+/// Rejects single-frame OCR digit-clip spikes on `gpsDistanceMeters` (e.g. `447 ft (136m)` misread as `73 ft (22m)`
+/// against bright sky) unless confirmed by 2 consecutive agreeing readings within 25m!
+public struct RobStoreGPSFilter: Sendable {
+    public var stableDistM: Double? = nil
+    public var stableAt: TimeInterval = 0
+    public var pendingDropM: Double? = nil
+    public var pendingCount: Int = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        stableDistM = nil
+        stableAt = 0
+        pendingDropM = nil
+        pendingCount = 0
+    }
+
+    public mutating func update(rawDistM: Double?, now: TimeInterval) -> Double? {
+        guard let raw = rawDistM, raw >= 0.0, raw < 9990.0 else {
+            // Hold last stable reading briefly (<3.0s) across transient OCR dropouts
+            if let st = stableDistM, (now - stableAt) <= 3.0 {
+                return st
+            }
+            return nil
+        }
+        guard let prev = stableDistM, (now - stableAt) <= 4.0 else {
+            stableDistM = raw
+            stableAt = now
+            pendingDropM = nil
+            pendingCount = 0
+            return raw
+        }
+        // Reject sudden impossible drops > 45m (e.g. 136m -> 22m leading-digit OCR clip) until confirmed twice!
+        if (prev - raw) > 45.0 {
+            if let pend = pendingDropM, abs(pend - raw) <= 25.0 {
+                pendingCount += 1
+                if pendingCount >= 2 {
+                    stableDistM = raw
+                    stableAt = now
+                    pendingDropM = nil
+                    pendingCount = 0
+                    return raw
+                }
+            } else {
+                pendingDropM = raw
+                pendingCount = 1
+            }
+            return prev
+        }
+        stableDistM = raw
+        stableAt = now
+        pendingDropM = nil
+        pendingCount = 0
+        return raw
+    }
+}
+
+/// Real-time 60Hz DepthAnythingV2 Wall-Avoidance Controller for `rob_store` on-foot navigation.
+/// Ensures Jason NEVER rams straight into walls (`ly = -30500`) or turns camera back into a wall (`rx = wpErr`)
+/// when DepthAnythingV2 detects a close wall ahead or hugging one flank!
+public struct RobStoreDepthWallAvoider: Sendable {
+    public struct Output: Sendable, Equatable {
+        public let lx: Int16
+        public let ly: Int16
+        public let rx: Int16
+        public let isAvoidingWall: Bool
+        public let reasonZh: String
+    }
+
+    public var avoidLatchUntil: TimeInterval = 0
+    public var avoidLatchDir: Double = 1.0
+
+    public init() {}
+
+    public mutating func reset() {
+        avoidLatchUntil = 0
+        avoidLatchDir = 1.0
+    }
+
+    public mutating func step(
+        now: TimeInterval,
+        depthAvailable: Bool,
+        openL: Double,
+        openC: Double,
+        openR: Double,
+        frontCollisionRisk: Bool,
+        wpX: Double?,
+        distM: Double,
+        minimapRoadSteerX: Double = 0.0,
+        hasMinimapRoad: Bool = false
+    ) -> Output {
+        let lPct = Int((openL * 100.0).rounded())
+        let cPct = Int((openC * 100.0).rounded())
+        let rPct = Int((openR * 100.0).rounded())
+        let openSideDir: Double = (openR >= openL) ? 1.0 : -1.0
+        let depthFlank = max(-0.80, min(0.80, (openR - openL) * 1.45))
+
+        // 1. HARD WALL AHEAD (DepthAnythingV2 collision or center openness < 0.44):
+        // STOP sprinting into the wall! Pivot BOTH left-stick & camera toward the DepthAnything open side (latched 1.2s).
+        let hardWallNow = depthAvailable && (frontCollisionRisk || openC < 0.44)
+        if hardWallNow {
+            if now >= avoidLatchUntil {
+                avoidLatchDir = openSideDir
+                avoidLatchUntil = now + 1.25
+            }
+            let dir = avoidLatchDir
+            let backOut = frontCollisionRisk || openC < 0.28
+            let lyVal: Int16 = backOut ? 11000 : -4500
+            let lxVal = Int16((dir * 28000.0).rounded())
+            let rxVal = Int16((dir * 25500.0).rounded())
+            let dirZh = dir >= 0 ? "右轉避開" : "左轉避開"
+            return Output(
+                lx: lxVal, ly: lyVal, rx: rxVal, isAvoidingWall: true,
+                reasonZh: "🧱 Depth3D 前牆\(backOut ? "急退" : "")\(dirZh)（L\(lPct)/C\(cPct)/R\(rPct)%・剩 \(Int(distM))m）"
+            )
+        }
+
+        // Continue latched hard-wall turn smoothly until clear (prevents left-right wall oscillation!)
+        if depthAvailable && now < avoidLatchUntil && openC < 0.62 {
+            let dir = avoidLatchDir
+            let lxVal = Int16((dir * 26500.0).rounded())
+            let lyVal: Int16 = -16000
+            let rxVal = Int16((dir * 22500.0).rounded())
+            let dirZh = dir >= 0 ? "右繞" : "左繞"
+            return Output(
+                lx: lxVal, ly: lyVal, rx: rxVal, isAvoidingWall: true,
+                reasonZh: "🧱 Depth3D 持續\(dirZh)脫牆（L\(lPct)/C\(cPct)/R\(rPct)%・剩 \(Int(distM))m）"
+            )
+        }
+
+        // 2. CLOSE SIDE WALL / CORNER HUGGING (e.g. L82/C68/R40% brick wall on right, or C < 0.56):
+        // Actively steer BOTH body (lx) AND camera (rx) away from the close wall toward the open DepthAnything corridor!
+        let closeFlankWall = depthAvailable && (min(openL, openR) < 0.48 && abs(openL - openR) >= 0.18)
+        let narrowCenter = depthAvailable && openC < 0.56
+        if closeFlankWall || narrowCenter {
+            let roadBias = hasMinimapRoad ? (minimapRoadSteerX * 0.25) : 0.0
+            let wpHint: Double = wpX.map { max(-0.35, min(0.35, ($0 - 0.50) * 1.8)) } ?? 0.0
+            // DepthAnything dominates (75%) so compass wpErr NEVER pulls Jason back into a wall!
+            let rawSteer = openSideDir * 0.72 + depthFlank * 0.28 + roadBias + wpHint * 0.20
+            let steer = max(-0.92, min(0.92, rawSteer))
+            let dirZh = steer >= 0 ? "靠右空曠" : "靠左空曠"
+            return Output(
+                lx: Int16((steer * 28500.0).rounded()),
+                ly: -22000,
+                rx: Int16((steer * 21000.0).rounded()),
+                isAvoidingWall: true,
+                reasonZh: "🧱 Depth3D 避側牆\(dirZh)（L\(lPct)/C\(cPct)/R\(rPct)%・剩 \(Int(distM))m）"
+            )
+        }
+
+        // 3. OPEN PATH -> Compass alignment & full sprint blended with gentle Depth3D centering
+        if let wpX {
+            let compassDelta = wpX - 0.50
+            if abs(compassDelta) >= 0.095 {
+                let dir: Double = compassDelta >= 0 ? 1.0 : -1.0
+                return Output(
+                    lx: Int16((dir * 22000.0).rounded()),
+                    ly: -4500,
+                    rx: Int16((dir * 26500.0).rounded()),
+                    isAvoidingWall: false,
+                    reasonZh: String(format: "🧭 目標在側後方(wpX=%.2f) → 原地急轉對準商店（剩 %.0fm）", wpX, distM)
+                )
+            } else {
+                let wpErr = max(-1.0, min(1.0, compassDelta / 0.11))
+                let steer = max(-0.85, min(0.85, wpErr * 0.72 + depthFlank * 0.28))
+                return Output(
+                    lx: Int16((steer * 28500.0).rounded()),
+                    ly: -30500,
+                    rx: Int16((steer * 19500.0).rounded()),
+                    isAvoidingWall: false,
+                    reasonZh: String(format: "🎯 按 × 直奔目標商店（剩 %.0fm, wpX=%.2f, D=%d/%d/%d%%）", distM, wpX, lPct, cPct, rPct)
+                )
+            }
+        } else {
+            // Waypoint not visible on compass -> pivot toward Depth3D open side!
+            let dir = depthAvailable ? openSideDir : 1.0
+            return Output(
+                lx: Int16((dir * 18000.0).rounded()),
+                ly: -4500,
+                rx: Int16((dir * 26500.0).rounded()),
+                isAvoidingWall: false,
+                reasonZh: String(format: "🧭 轉身對準目標商店（剩 %.0fm, D=%d/%d/%d%%）", distM, lPct, cPct, rPct)
+            )
+        }
     }
 }

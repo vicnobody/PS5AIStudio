@@ -100,8 +100,10 @@ public final class NativePS5StudioModel: ObservableObject {
     private var consecutivePS5OSDetections: Int = 0
     private var lastGuardianAutoTriggerAt: TimeInterval = 0
     private var lastWatchdogSquareQTEAt: TimeInterval = 0
-    // Bug2 obstacle-boundary detour state for rob_store (strict post-detour sprint cooldown; never re-triggers back-to-back!)
+    // Bug2 obstacle-boundary detour + GPS spike filter + DepthAnythingV2 wall avoider for rob_store
     private var robBug2Tracker = RobStoreBug2Tracker()
+    private var robGPSFilter = RobStoreGPSFilter()
+    private var robDepthAvoider = RobStoreDepthWallAvoider()
     private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
     @Published public var vlmRobberyLocation: String = "outside"
@@ -3701,6 +3703,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
         // --- ROB_STORE VEHICLE ARRIVAL EXIT: When driving within <=48m of the marked robbery store,
         // brake cleanly and tap △ to step out on foot instead of driving past the storefront! ---
+        let filteredRobDistM = robGPSFilter.update(rawDistM: lastANE.gpsDistanceMeters, now: nowTick)
         var unifiedS0TookControl = v2AtomicTookControl
         let robShouldExitCarNow = isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
             && (nowTick - lastRobArrivalExitAt) >= 6.0
@@ -3708,7 +3711,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 goalMode: v2GoalMode,
                 cashGoalReached: cashGoalReached,
                 inVehicle: vehicleEval.confirmedDriving,
-                gpsDistanceMeters: lastANE.gpsDistanceMeters,
+                gpsDistanceMeters: filteredRobDistM,
                 wantedStars: hudWantedStars
             )
         if robShouldExitCarNow {
@@ -4168,7 +4171,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 // PRIORITY 1.5 (rob_store autonomous earning):
                 // When near/inside target store (<=45m) or VLM sees doorway/interior, execute VLM-guided store entry & robbery!
                 // When 45..280m from marked robbery store, sprint DIRECTLY along top-compass gpsWaypointX (skip random car detours!)
-                let robDistM = self.lastANE.gpsDistanceMeters ?? 9999.0
+                let robDistM = filteredRobDistM ?? 9999.0
                 let robWpX = self.lastANE.gpsWaypointX
                 let robAtStoreNow = (self.v2GoalMode == "rob_store")
                     && !self.cashGoalReached
@@ -4234,11 +4237,24 @@ public final class NativePS5StudioModel: ObservableObject {
                         self.currentDecisionSource = "🏃 撤離商店：\(self.vlmRobberyReasonZh)"
                         return
                     } else if act == "walk_door" || act == "approach_counter" {
-                        let depthFlank = max(-0.45, min(0.45, (openR - openL) * 0.85))
-                        let steer = max(-0.85, min(0.85, sx * 0.75 + depthFlank * 0.25))
+                        if self.lastANE.depthAvailable && (self.lastANE.frontCollisionRisk || openC < 0.40) {
+                            let avoid = self.robDepthAvoider.step(
+                                now: nowTick,
+                                depthAvailable: true,
+                                openL: openL, openC: openC, openR: openR,
+                                frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                                wpX: robWpX, distM: robDistM
+                            )
+                            lx = avoid.lx; ly = avoid.ly; rx = avoid.rx
+                            r2 = 0; l2 = 0
+                            self.currentDecisionSource = avoid.reasonZh
+                            return
+                        }
+                        let depthFlank = max(-0.55, min(0.55, (openR - openL) * 1.10))
+                        let steer = max(-0.85, min(0.85, sx * 0.65 + depthFlank * 0.35))
                         lx = Int16((steer * 24000.0).rounded())
-                        ly = -24000
-                        rx = Int16((steer * 16000.0).rounded())
+                        ly = -22000
+                        rx = Int16((steer * 16500.0).rounded())
                         r2 = 0; l2 = 0
                         self.currentDecisionSource = "🚪 進店逼近目標：\(self.vlmRobberyReasonZh)"
                         return
@@ -4257,56 +4273,56 @@ public final class NativePS5StudioModel: ObservableObject {
                         return
                     }
                 } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && (robDistM < 900.0 || robDistM >= 9998.0) {
-                    // Track 7.0s distance progress for Bug2 detour with strict post-detour sprint reset (never loops back-to-back!)
-                    let bug2 = self.robBug2Tracker.update(now: nowTick, distM: robDistM, openL: openL, openR: openR, stallWindowSec: 7.0, detourDurationSec: 6.5)
-                    let depthFlank = max(-0.75, min(0.75, (openR - openL) * 1.25))
+                    // Track 4.5s distance progress for Bug2 detour (auto-flips escape side if stuck twice!)
+                    let bug2 = self.robBug2Tracker.update(now: nowTick, distM: robDistM, openL: openL, openR: openR, stallWindowSec: 4.5, detourDurationSec: 6.5)
+                    let liveCVB = self.decoder.latestDirectCV()
+                    let hasRoad = (liveCVB.minimapRoadLeft + liveCVB.minimapRoadCenter + liveCVB.minimapRoadRight) >= 0.12
                     if bug2.inDetour {
                         let rem = bug2.remainingSec
-                        if rem > 5.3 {
-                            lx = Int16((bug2.dir * 26000.0).rounded())
-                            ly = -6000
+                        if rem > 5.2 {
+                            lx = Int16((bug2.dir * 26500.0).rounded())
+                            ly = -4500
                             rx = Int16((bug2.dir * 25500.0).rounded())
                             self.currentDecisionSource = String(format: "🚪 Bug2 繞障轉向中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
+                        } else if self.lastANE.depthAvailable && (self.lastANE.frontCollisionRisk || openC < 0.44) {
+                            let avoid = self.robDepthAvoider.step(
+                                now: nowTick,
+                                depthAvailable: true,
+                                openL: openL, openC: openC, openR: openR,
+                                frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                                wpX: nil, distM: robDistM,
+                                minimapRoadSteerX: liveCVB.minimapRoadSteerX,
+                                hasMinimapRoad: hasRoad
+                            )
+                            lx = avoid.lx; ly = avoid.ly; rx = avoid.rx
+                            self.currentDecisionSource = avoid.reasonZh
+                            return
                         } else {
-                            let liveCVB = self.decoder.latestDirectCV()
-                            let roadHint = (liveCVB.minimapRoadLeft + liveCVB.minimapRoadCenter + liveCVB.minimapRoadRight) >= 0.12 ? liveCVB.minimapRoadSteerX * 0.35 : 0.0
-                            let s: Double = (openC < 0.36) ? (openR >= openL ? 0.90 : -0.90) : max(-0.80, min(0.80, depthFlank * 0.70 + roadHint))
+                            let depthFlank = max(-0.75, min(0.75, (openR - openL) * 1.30))
+                            let roadHint = hasRoad ? liveCVB.minimapRoadSteerX * 0.35 : 0.0
+                            let s = max(-0.85, min(0.85, depthFlank * 0.72 + roadHint))
                             lx = Int16((s * 28500.0).rounded())
-                            ly = -31000
-                            rx = Int16((s * 18000.0).rounded())
+                            ly = -28000
+                            rx = Int16((s * 19500.0).rounded())
                             self.currentDecisionSource = String(format: "🚪 Bug2 繞牆尋路中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
                         }
                     }
-                    // Target robbery store is within ~320m:
-                    // GTA 6 top compass spans ONLY x=0.33..0.67! When |wpX - 0.50| >= 0.095 the waypoint icon is EDGE-CLAMPED (target is 90°-180° off-axis / behind us!).
-                    // MUST pivot sharply first instead of sprinting forward in the wrong direction!
-                    if let wpX = robWpX {
-                        let compassDelta = wpX - 0.50
-                        if abs(compassDelta) >= 0.095 {
-                            let dir: Double = compassDelta >= 0 ? 1.0 : -1.0
-                            lx = Int16((dir * 22000.0).rounded())
-                            ly = -4500
-                            rx = Int16((dir * 26500.0).rounded())
-                            self.currentDecisionSource = String(format: "🧭 目標在側後方(wpX=%.2f) → 原地急轉對準商店（剩 %.0fm）", wpX, robDistM)
-                        } else {
-                            let wpErr = max(-1.0, min(1.0, compassDelta / 0.11))
-                            let steer = (openC < 0.36)
-                                ? max(-0.90, min(0.90, depthFlank * 0.80 + wpErr * 0.20))
-                                : max(-0.85, min(0.85, wpErr * 0.72 + depthFlank * 0.28))
-                            lx = Int16((steer * 28500.0).rounded())
-                            ly = -30500
-                            rx = Int16((wpErr * 21000.0).rounded())
-                            self.currentDecisionSource = String(format: "🎯 按 × 直奔目標商店（剩 %.0fm, wpX=%.2f）", robDistM, wpX)
-                        }
-                    } else {
-                        // Waypoint not visible on compass -> brisk pivot until distance badge swings onto top compass!
-                        lx = 18000
-                        ly = -4500
-                        rx = 26500
-                        self.currentDecisionSource = String(format: "🧭 轉身對準目標商店（剩 %.0fm）", robDistM)
-                    }
+                    // Real-time 60Hz DepthAnythingV2 Wall-Avoidance + Top-Compass Store Sprint!
+                    let nav = self.robDepthAvoider.step(
+                        now: nowTick,
+                        depthAvailable: self.lastANE.depthAvailable,
+                        openL: openL, openC: openC, openR: openR,
+                        frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                        wpX: robWpX, distM: robDistM,
+                        minimapRoadSteerX: liveCVB.minimapRoadSteerX,
+                        hasMinimapRoad: hasRoad
+                    )
+                    lx = nav.lx
+                    ly = nav.ly
+                    rx = nav.rx
+                    self.currentDecisionSource = nav.reasonZh
                     return
                 }
 
@@ -4674,7 +4690,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 // PRIORITY 1.5 (rob_store autonomous earning):
                 // When near/inside target store (<=45m) or VLM sees doorway/interior, execute VLM-guided store entry & robbery!
                 // When 45..280m from marked robbery store, sprint DIRECTLY along top-compass gpsWaypointX (skip random car detours!)
-                let robDistM = self.lastANE.gpsDistanceMeters ?? 9999.0
+                let robDistM = filteredRobDistM ?? 9999.0
                 let robWpX = self.lastANE.gpsWaypointX
                 let robAtStoreNow = (self.v2GoalMode == "rob_store")
                     && !self.cashGoalReached
@@ -4740,11 +4756,24 @@ public final class NativePS5StudioModel: ObservableObject {
                         self.currentDecisionSource = "🏃 撤離商店：\(self.vlmRobberyReasonZh)"
                         return
                     } else if act == "walk_door" || act == "approach_counter" {
-                        let depthFlank = max(-0.45, min(0.45, (openR - openL) * 0.85))
-                        let steer = max(-0.85, min(0.85, sx * 0.75 + depthFlank * 0.25))
+                        if self.lastANE.depthAvailable && (self.lastANE.frontCollisionRisk || openC < 0.40) {
+                            let avoid = self.robDepthAvoider.step(
+                                now: nowTick,
+                                depthAvailable: true,
+                                openL: openL, openC: openC, openR: openR,
+                                frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                                wpX: robWpX, distM: robDistM
+                            )
+                            lx = avoid.lx; ly = avoid.ly; rx = avoid.rx
+                            r2 = 0; l2 = 0
+                            self.currentDecisionSource = avoid.reasonZh
+                            return
+                        }
+                        let depthFlank = max(-0.55, min(0.55, (openR - openL) * 1.10))
+                        let steer = max(-0.85, min(0.85, sx * 0.65 + depthFlank * 0.35))
                         lx = Int16((steer * 24000.0).rounded())
-                        ly = -24000
-                        rx = Int16((steer * 16000.0).rounded())
+                        ly = -22000
+                        rx = Int16((steer * 16500.0).rounded())
                         r2 = 0; l2 = 0
                         self.currentDecisionSource = "🚪 進店逼近目標：\(self.vlmRobberyReasonZh)"
                         return
@@ -4763,56 +4792,56 @@ public final class NativePS5StudioModel: ObservableObject {
                         return
                     }
                 } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && (robDistM < 900.0 || robDistM >= 9998.0) {
-                    // Track 7.0s distance progress for Bug2 detour with strict post-detour sprint reset (never loops back-to-back!)
-                    let bug2 = self.robBug2Tracker.update(now: nowTick, distM: robDistM, openL: openL, openR: openR, stallWindowSec: 7.0, detourDurationSec: 6.5)
-                    let depthFlank = max(-0.75, min(0.75, (openR - openL) * 1.25))
+                    // Track 4.5s distance progress for Bug2 detour (auto-flips escape side if stuck twice!)
+                    let bug2 = self.robBug2Tracker.update(now: nowTick, distM: robDistM, openL: openL, openR: openR, stallWindowSec: 4.5, detourDurationSec: 6.5)
+                    let liveCVB = self.decoder.latestDirectCV()
+                    let hasRoad = (liveCVB.minimapRoadLeft + liveCVB.minimapRoadCenter + liveCVB.minimapRoadRight) >= 0.12
                     if bug2.inDetour {
                         let rem = bug2.remainingSec
-                        if rem > 5.3 {
-                            lx = Int16((bug2.dir * 26000.0).rounded())
-                            ly = -6000
+                        if rem > 5.2 {
+                            lx = Int16((bug2.dir * 26500.0).rounded())
+                            ly = -4500
                             rx = Int16((bug2.dir * 25500.0).rounded())
                             self.currentDecisionSource = String(format: "🚪 Bug2 繞障轉向中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
+                        } else if self.lastANE.depthAvailable && (self.lastANE.frontCollisionRisk || openC < 0.44) {
+                            let avoid = self.robDepthAvoider.step(
+                                now: nowTick,
+                                depthAvailable: true,
+                                openL: openL, openC: openC, openR: openR,
+                                frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                                wpX: nil, distM: robDistM,
+                                minimapRoadSteerX: liveCVB.minimapRoadSteerX,
+                                hasMinimapRoad: hasRoad
+                            )
+                            lx = avoid.lx; ly = avoid.ly; rx = avoid.rx
+                            self.currentDecisionSource = avoid.reasonZh
+                            return
                         } else {
-                            let liveCVB = self.decoder.latestDirectCV()
-                            let roadHint = (liveCVB.minimapRoadLeft + liveCVB.minimapRoadCenter + liveCVB.minimapRoadRight) >= 0.12 ? liveCVB.minimapRoadSteerX * 0.35 : 0.0
-                            let s: Double = (openC < 0.36) ? (openR >= openL ? 0.90 : -0.90) : max(-0.80, min(0.80, depthFlank * 0.70 + roadHint))
+                            let depthFlank = max(-0.75, min(0.75, (openR - openL) * 1.30))
+                            let roadHint = hasRoad ? liveCVB.minimapRoadSteerX * 0.35 : 0.0
+                            let s = max(-0.85, min(0.85, depthFlank * 0.72 + roadHint))
                             lx = Int16((s * 28500.0).rounded())
-                            ly = -31000
-                            rx = Int16((s * 18000.0).rounded())
+                            ly = -28000
+                            rx = Int16((s * 19500.0).rounded())
                             self.currentDecisionSource = String(format: "🚪 Bug2 繞牆尋路中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
                         }
                     }
-                    // Target robbery store is within ~320m:
-                    // GTA 6 top compass spans ONLY x=0.33..0.67! When |wpX - 0.50| >= 0.095 the waypoint icon is EDGE-CLAMPED (target is 90°-180° off-axis / behind us!).
-                    // MUST pivot sharply first instead of sprinting forward in the wrong direction!
-                    if let wpX = robWpX {
-                        let compassDelta = wpX - 0.50
-                        if abs(compassDelta) >= 0.095 {
-                            let dir: Double = compassDelta >= 0 ? 1.0 : -1.0
-                            lx = Int16((dir * 22000.0).rounded())
-                            ly = -4500
-                            rx = Int16((dir * 26500.0).rounded())
-                            self.currentDecisionSource = String(format: "🧭 目標在側後方(wpX=%.2f) → 原地急轉對準商店（剩 %.0fm）", wpX, robDistM)
-                        } else {
-                            let wpErr = max(-1.0, min(1.0, compassDelta / 0.11))
-                            let steer = (openC < 0.36)
-                                ? max(-0.90, min(0.90, depthFlank * 0.80 + wpErr * 0.20))
-                                : max(-0.85, min(0.85, wpErr * 0.72 + depthFlank * 0.28))
-                            lx = Int16((steer * 28500.0).rounded())
-                            ly = -30500
-                            rx = Int16((wpErr * 21000.0).rounded())
-                            self.currentDecisionSource = String(format: "🎯 按 × 直奔目標商店（剩 %.0fm, wpX=%.2f）", robDistM, wpX)
-                        }
-                    } else {
-                        // Waypoint not visible on compass -> brisk pivot until distance badge swings onto top compass!
-                        lx = 18000
-                        ly = -4500
-                        rx = 26500
-                        self.currentDecisionSource = String(format: "🧭 轉身對準目標商店（剩 %.0fm）", robDistM)
-                    }
+                    // Real-time 60Hz DepthAnythingV2 Wall-Avoidance + Top-Compass Store Sprint!
+                    let nav = self.robDepthAvoider.step(
+                        now: nowTick,
+                        depthAvailable: self.lastANE.depthAvailable,
+                        openL: openL, openC: openC, openR: openR,
+                        frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                        wpX: robWpX, distM: robDistM,
+                        minimapRoadSteerX: liveCVB.minimapRoadSteerX,
+                        hasMinimapRoad: hasRoad
+                    )
+                    lx = nav.lx
+                    ly = nav.ly
+                    rx = nav.rx
+                    self.currentDecisionSource = nav.reasonZh
                     return
                 }
 
@@ -6103,6 +6132,8 @@ public final class NativePS5StudioModel: ObservableObject {
         vlmRobberyUpdatedAt = 0
         lastCashPeekAt = 0
         robBug2Tracker.reset()
+        robGPSFilter.reset()
+        robDepthAvoider.reset()
         lastRobArrivalExitAt = 0
         appendTimeline(source: "💵 賺錢目標", detail: "啟動自主賺錢目標：目標淨賺 $\(cashTargetDeltaUSD)（目前基準=\(cashStartUSD >= 0 ? "$\(cashStartUSD)" : "偵測中")）")
         if isConnected {

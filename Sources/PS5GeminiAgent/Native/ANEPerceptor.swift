@@ -1371,12 +1371,15 @@ public final class ANEPerceptor: @unchecked Sendable {
         zoneVals[0].reserveCapacity(500)
         zoneVals[1].reserveCapacity(500)
         zoneVals[2].reserveCapacity(500)
+        var topBandVals: [Double] = []
+        topBandVals.reserveCapacity(900)
         var gridCloseness = [Double](repeating: 0, count: 9)
         var gridCnt = [Int](repeating: 0, count: 9)
 
         for gy in 0..<hmH {
             // Forward road corridor strictly ABOVE the player's own third-person car roof/trunk (30%..59% height)
             let inRoadBand = (gy >= 16 && gy <= 32)
+            let inTopSkyBand = (gy >= 2 && gy <= 11)
             let rowCell = min(2, (gy * 3) / hmH)
             for gx in 0..<hmW {
                 let t = max(0.0, min(1.0, (rawGrid[gy * hmW + gx] - minD) / span)) // 1.0=CLOSE(red/yellow), 0.0=FAR(deep blue)
@@ -1384,6 +1387,9 @@ public final class ANEPerceptor: @unchecked Sendable {
                 let gIdx = rowCell * 3 + colCell
                 gridCloseness[gIdx] += t
                 gridCnt[gIdx] += 1
+                if inTopSkyBand && gx >= 14 && gx <= 82 {
+                    topBandVals.append(t)
+                }
                 if inRoadBand && gx >= 10 && gx <= 85 {
                     let z = gx < 36 ? 0 : (gx < 60 ? 1 : 2)
                     zoneVals[z].append(t)
@@ -1444,8 +1450,17 @@ public final class ANEPerceptor: @unchecked Sendable {
         let leftM = zoneMetrics(zoneVals[0])
         let centerM = zoneMetrics(zoneVals[1])
         let rightM = zoneMetrics(zoneVals[2])
+        let topMeanT = topBandVals.isEmpty ? 0.0 : (topBandVals.reduce(0.0, +) / Double(topBandVals.count))
         let leftOpen = leftM.openness
-        let centerOpen = centerM.openness
+        // Flat-wall anti-normalization guard:
+        // DepthAnythingV2 per-frame min-max stretches a close flat wall (where no sky/far road exists)
+        // to look falsely "open" (0.55..0.70). When the top sky band (rows 4%..20%) is ALSO close (topMeanT >= 0.48),
+        // penalize centerOpen so face-first walls always trigger immediate Depth3D avoidance!
+        var centerOpen = centerM.openness
+        if topMeanT >= 0.48 && centerOpen < 0.72 {
+            let wallCap = max(0.14, 0.86 - topMeanT)
+            centerOpen = min(centerOpen, wallCap)
+        }
         let rightOpen = rightM.openness
         let grid3x3 = (0..<9).map { i in
             max(0.0, min(1.0, 1.0 - (gridCloseness[i] / Double(max(1, gridCnt[i])))))
@@ -1454,8 +1469,11 @@ public final class ANEPerceptor: @unchecked Sendable {
         let rawBias = (rightOpen - leftOpen) * 2.1
         let steerBias = max(-1.0, min(1.0, rawBias))
         // Avoid false-positive collision triggers from the player's own 3rd-person car roof/bumper:
-        // only flag imminent front collision when center lane is genuinely blocked (<16%) or very close (<22% + peak > 0.92).
-        let collisionRisk = (centerOpen < 0.16) || (centerOpen < 0.22 && centerM.peakCloseness > 0.92)
+        // flag imminent front collision when center lane is genuinely blocked (<20%), very close (<26% + peak > 0.90),
+        // OR flat wall occupies the entire upper + center frame (topMeanT >= 0.56 && centerOpen < 0.36).
+        let collisionRisk = (centerOpen < 0.20)
+            || (centerOpen < 0.26 && centerM.peakCloseness > 0.90)
+            || (topMeanT >= 0.56 && centerOpen < 0.36)
         return (leftOpen, centerOpen, rightOpen, grid3x3, steerBias, collisionRisk, heatmapCG)
     }
 }

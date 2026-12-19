@@ -204,6 +204,57 @@ do {
     results.append(TestRes(id: "G13", title: "回歸防護：Bug2 繞障結束後強制重置基準窗，絕不連續背靠背重觸跑離商店", passed: ok, detail: "r0=\(r0.inDetour) stall=\(rStall.inDetour) after=\(rAfter.inDetour) sprint4s=\(rSprint.inDetour)"))
 }
 
+// G14: Regression — GTA 6 Photo Mode ("景深 / 光圈 / 對焦距離 / 儲存相片 / 隱藏使用者介面") MUST be detected as gta6_pause_menu -> press circle!
+do {
+    let photoOCR = ["鏡頭", "景深", "光圈", "對焦距離", "0.44 公尺", "隱藏使用者介面", "儲存相片", "返回"]
+    let dec = PS5GameSessionGuardianEngine.decideNextStep(
+        ocrLines: photoOCR, topRightTexts: [], hasGameplayHUD: false,
+        vlm: PS5GuardianVLMResponse(screen_type: "gta6_gameplay", gta6_tile_highlighted: false, action: "done", reason_zh: "幻覺", latency_ms: 400),
+        stepIndex: 0, consecutiveSameDomain: 0, homeRightScans: 0
+    )
+    let ok = (dec.domain == .gta6PauseMenu && dec.action == "circle" && !dec.confirmedGameplay)
+    results.append(TestRes(id: "G14", title: "回歸防護：誤入 GTA 6 相片模式（景深/對焦距離/儲存相片）立即識別並按 ○ 退出", passed: ok, detail: "domain=\(dec.domain.rawValue) act=\(dec.action)"))
+}
+
+// G15: Regression — RobStoreGPSFilter MUST reject single-frame 136m -> 22m OCR digit-clip spike, but accept after 2 consistent reads!
+do {
+    var f = RobStoreGPSFilter()
+    let d1 = f.update(rawDistM: 136.0, now: 1.0)
+    let dSpike = f.update(rawDistM: 22.0, now: 1.5)   // 1-frame leading-digit clip -> MUST hold 136m!
+    let dBack = f.update(rawDistM: 132.0, now: 2.0)   // returns to normal 132m
+    let dReal1 = f.update(rawDistM: 24.0, now: 2.5)   // 1st low read -> still hold 132m
+    let dReal2 = f.update(rawDistM: 22.0, now: 3.0)   // 2nd consistent low read -> accept 22m!
+    let ok = (d1 == 136.0 && dSpike == 136.0 && dBack == 132.0 && dReal1 == 132.0 && dReal2 == 22.0)
+    results.append(TestRes(id: "G15", title: "回歸防護：GPS 距離單幀截字暴跌（136m→22m）需雙幀確認才放行，防誤判到店", passed: ok, detail: "d1=\(d1 ?? -1) spike=\(dSpike ?? -1) back=\(dBack ?? -1) real1=\(dReal1 ?? -1) real2=\(dReal2 ?? -1)"))
+}
+
+// G16: Regression — RobStoreDepthWallAvoider MUST stop ramming forward and steer BOTH lx & rx away from walls!
+do {
+    var av = RobStoreDepthWallAvoider()
+    // Case A: Brick wall on right (L82/C68/R40% — exact live frame!), compass pulling right (wpX=0.55) -> MUST steer LEFT (lx<0, rx<0)!
+    let sideOut = av.step(now: 1.0, depthAvailable: true, openL: 0.82, openC: 0.68, openR: 0.40, frontCollisionRisk: false, wpX: 0.55, distM: 22.0)
+    // Case B: Hard wall ahead (L75/C25/R20%, collision=true) -> MUST stop forward sprint (ly > 0 back out!) and turn LEFT (lx<0, rx<0)!
+    let wallOut = av.step(now: 2.0, depthAvailable: true, openL: 0.75, openC: 0.25, openR: 0.20, frontCollisionRisk: true, wpX: 0.54, distM: 120.0)
+    // Case C: Open street (L85/C80/R82%) -> full forward sprint (ly == -30500) toward compass wpX!
+    av.reset()
+    let openOut = av.step(now: 5.0, depthAvailable: true, openL: 0.85, openC: 0.80, openR: 0.82, frontCollisionRisk: false, wpX: 0.52, distM: 120.0)
+    let ok = (sideOut.isAvoidingWall && sideOut.lx < 0 && sideOut.rx < 0)
+        && (wallOut.isAvoidingWall && wallOut.ly > 0 && wallOut.lx < 0 && wallOut.rx < 0)
+        && (!openOut.isAvoidingWall && openOut.ly == -30500)
+    results.append(TestRes(id: "G16", title: "DepthAnythingV2 即時避牆：側牆/正牆強制停推前並把 lx+rx 轉向空曠側，空曠道路全速衝刺", passed: ok, detail: "side=(lx:\(sideOut.lx),rx:\(sideOut.rx)) wall=(ly:\(wallOut.ly),lx:\(wallOut.lx),rx:\(wallOut.rx)) open=(ly:\(openOut.ly))"))
+}
+
+// G17: Regression — RobStoreBug2Tracker flips detour direction after consecutive no-progress detour (escapes dead-end courtyards!)
+do {
+    var b = RobStoreBug2Tracker()
+    _ = b.update(now: 0.0, distM: 136.0, openL: 0.3, openR: 0.7, stallWindowSec: 4.5, detourDurationSec: 6.5)
+    let d1 = b.update(now: 4.6, distM: 136.0, openL: 0.3, openR: 0.7, stallWindowSec: 4.5, detourDurationSec: 6.5) // triggers dir = +1
+    _ = b.update(now: 11.2, distM: 136.0, openL: 0.3, openR: 0.7, stallWindowSec: 4.5, detourDurationSec: 6.5) // detour 1 ends with no progress
+    let d2 = b.update(now: 15.8, distM: 136.0, openL: 0.3, openR: 0.7, stallWindowSec: 4.5, detourDurationSec: 6.5) // 2nd stall MUST flip dir = -1!
+    let ok = (d1.inDetour && d1.dir > 0 && d2.inDetour && d2.dir < 0)
+    results.append(TestRes(id: "G17", title: "回歸防護：中庭死角連續兩次繞障無進展時自動反轉方向逃脫", passed: ok, detail: "d1.dir=\(d1.dir) d2.dir=\(d2.dir)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
