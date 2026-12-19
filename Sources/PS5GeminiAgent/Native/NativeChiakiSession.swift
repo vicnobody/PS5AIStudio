@@ -3916,10 +3916,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 let lbl = obj.label.lowercased()
                 return (lbl == "car" || lbl == "truck" || lbl == "motorcycle") && obj.confidence >= 0.42 && obj.y2 >= 0.48
             } && nowTick >= wedgedVehicleExitUntil
+            let sanitizedFSMForUnifiedS0 = (committedMacroState.fsm == "wanted_evasion" && effStars == 0 && effPoliceRatio < 0.02)
+                ? (strictDrivingConfirmed ? "driving" : "on_foot")
+                : committedMacroState.fsm
             let uOut = unifiedS0FSM.step(UnifiedS0FSMController.Input(
                 nowTs: nowTick,
                 dt: dtU,
-                fsm: (effStars >= 1 && moduleToggles.enableFSMWantedEvasion) ? "wanted_evasion" : committedMacroState.fsm,
+                fsm: (effStars >= 1 && moduleToggles.enableFSMWantedEvasion) ? "wanted_evasion" : sanitizedFSMForUnifiedS0,
                 microGoalID: committedMacroState.microGoalID,
                 isDrivingConfirmed: strictDrivingConfirmed,
                 wantedStars: effStars,
@@ -8285,13 +8288,14 @@ public final class NativePS5StudioModel: ObservableObject {
                     default:
                         physicallyPlausible = false
                     }
+                    let keepCommitted = committedMacroState.fsm != "wanted_evasion" || hudWantedStars >= 1
                     if !physicallyPlausible {
-                        if moduleToggles.isFSMEnabled(committedMacroState.fsm) {
+                        if keepCommitted && moduleToggles.isFSMEnabled(committedMacroState.fsm) {
                             return committedMacroState.fsm
                         }
                         return isConfirmedDriving ? "driving" : (moduleToggles.enabledFSMNames.first ?? "on_foot")
                     }
-                    if committedMacroState.isLeaseActive(now: nowCommit) && rawChoice != committedMacroState.fsm && moduleToggles.isFSMEnabled(committedMacroState.fsm) {
+                    if keepCommitted && committedMacroState.isLeaseActive(now: nowCommit) && rawChoice != committedMacroState.fsm && moduleToggles.isFSMEnabled(committedMacroState.fsm) {
                         return committedMacroState.fsm
                     }
                     return rawChoice

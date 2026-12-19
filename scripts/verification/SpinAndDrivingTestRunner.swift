@@ -1065,6 +1065,53 @@ struct SpinAndDrivingTestRunner {
             return (ok, detail)
         }
 
+        // =====================================================================
+        // S11: 防殘留 wanted_evasion 在 0★/0% 劫持步行找車（必須有實時警星或紅藍區才觸發逃跑）
+        // =====================================================================
+        suite.run(
+            id: "S11",
+            group: "S11",
+            title: "殘留 fsm=wanted_evasion 但 0★/0% 紅藍區不得劫持步行找車；一旦恢復警星或紅藍區即立刻逃跑"
+        ) {
+            let fsm = UnifiedS0FSMController()
+            let t0: TimeInterval = 950.0
+            let staleOut = fsm.step(UnifiedS0FSMController.Input(
+                nowTs: t0, dt: dt, fsm: "wanted_evasion", microGoalID: "wanted_flee_on_foot",
+                isDrivingConfirmed: false, wantedStars: 0, policeAlert: false,
+                policeZoneRatio: 0.0, policeCentroidX: 0, policeCentroidY: 0, policeEscapeSteerX: 0,
+                depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70,
+                gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0,
+                pixelDiff: 0.03, frontCollisionRisk: false,
+                damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                minimapRoadLeft: 0.4, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0.1,
+                compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: -0.9, prevCmdRX: 0,
+                boardingInProgress: false,
+                lumaDescriptor: linearWalkDescriptor(stepIndex: 1),
+                minimapPatch: translatingMinimapPatch(stepIndex: 1),
+                nearReachableCar: false
+            ))
+            let realStarOut = fsm.step(UnifiedS0FSMController.Input(
+                nowTs: t0 + dt, dt: dt, fsm: "wanted_evasion", microGoalID: "wanted_flee_on_foot",
+                isDrivingConfirmed: false, wantedStars: 1, policeAlert: true,
+                policeZoneRatio: 0.12, policeCentroidX: -0.2, policeCentroidY: 0.1, policeEscapeSteerX: 0.5,
+                depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70,
+                gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0,
+                pixelDiff: 0.03, frontCollisionRisk: false,
+                damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                minimapRoadLeft: 0.4, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0.1,
+                compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: -0.9, prevCmdRX: 0,
+                boardingInProgress: false,
+                lumaDescriptor: linearWalkDescriptor(stepIndex: 2),
+                minimapPatch: translatingMinimapPatch(stepIndex: 2),
+                nearReachableCar: false
+            ))
+            let ok = !staleOut.tookControl && realStarOut.tookControl && realStarOut.statusZh.contains("通緝步行逃跑")
+            let detail = ok
+                ? "0★/0% 殘留 wanted_evasion 不劫持 (tookControl=false)；1★/12% 紅藍區立即觸發通緝步行逃跑 (tookControl=true)"
+                : "失敗：staleOut.tookControl=\(staleOut.tookControl) (\(staleOut.statusZh)) realStarOut.tookControl=\(realStarOut.tookControl) (\(realStarOut.statusZh))"
+            return (ok, detail)
+        }
+
         suite.emitJSONAndExit()
     }
 }

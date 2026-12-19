@@ -366,7 +366,12 @@ public final class UnifiedS0FSMController {
             default: survivalThreatDirX = (input.depthOpenR >= input.depthOpenL) ? 0.45 : -0.45
             }
         }
-        let isWanted = (input.fsm == "wanted_evasion") || (input.wantedStars >= 1) || (input.policeAlert && input.policeZoneRatio >= 0.03)
+        // Require live police evidence (wantedStars >= 1 or radar policeZoneRatio >= 2%) so a stale
+        // committedMacroState.fsm == "wanted_evasion" at 0★/0% NEVER hijacks on-foot car stealing!
+        let hasLivePoliceEvidence = (input.wantedStars >= 1) || (input.policeZoneRatio >= 0.02)
+        let isWanted = (input.wantedStars >= 1)
+            || (input.policeAlert && input.policeZoneRatio >= 0.03)
+            || (input.fsm == "wanted_evasion" && hasLivePoliceEvidence)
         let isHostileSurvival = (input.nowTs < survivalThreatUntil)
         let isEscaping = isWanted || isHostileSurvival
 
