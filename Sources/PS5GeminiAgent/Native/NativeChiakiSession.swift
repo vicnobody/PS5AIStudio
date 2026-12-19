@@ -107,6 +107,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var robGPSFilter = RobStoreGPSFilter()
     private var robDepthAvoider = RobStoreDepthWallAvoider()
     private var sellCarR1Scanner = SellCarR1ScanPolicy()
+    private var carTrappedTracker = CarTrappedCompoundTracker()
     private var lastSellCarDropOffMapAt: TimeInterval = 0
     private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
@@ -1659,6 +1660,7 @@ public final class NativePS5StudioModel: ObservableObject {
         intentTraceLogPath = intentTracer.startNewSession(baseDir: projectRootForIntent)
         recentIntentEvents = []
         sellCarR1Scanner.reset()
+        carTrappedTracker.reset()
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
         rightLockpickController.reset(startingAngle: rightRotateAngle)
@@ -1973,6 +1975,7 @@ public final class NativePS5StudioModel: ObservableObject {
         intentTraceLogPath = intentTracer.startNewSession(baseDir: projectRootForIntent)
         recentIntentEvents = []
         sellCarR1Scanner.reset()
+        carTrappedTracker.reset()
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
         rightLockpickController.reset(startingAngle: rightRotateAngle)
@@ -3760,7 +3763,17 @@ public final class NativePS5StudioModel: ObservableObject {
                 gpsDistanceMeters: filteredRobDistM,
                 wantedStars: hudWantedStars
             )
-        if robShouldExitCarNow {
+        let carTrappedInCompound = isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
+            && (v2GoalMode == "sell_car" || v2GoalMode == "rob_store")
+            && (nowTick - lastRobArrivalExitAt) >= 12.0
+            && (nowTick - lastAutoEnterCarTriangleTime) >= 18.0
+            && carTrappedTracker.update(
+                now: nowTick,
+                inVehicle: vehicleEval.confirmedDriving,
+                gpsDistM: filteredRobDistM,
+                wantedStars: hudWantedStars
+            )
+        if robShouldExitCarNow || carTrappedInCompound {
             unifiedS0TookControl = true
             lx = 0; ly = 0; rx = 0; ry = 0
             r2 = 0; l2 = 215
@@ -3768,13 +3781,21 @@ public final class NativePS5StudioModel: ObservableObject {
             currentKeys.removeAll()
             currentKeys.insert("l2")
             lastRobArrivalExitAt = nowTick
-            lastAutoEnterCarTriangleTime = nowTick
             lastDrivingLatched = false
-            wedgedVehicleExitUntil = nowTick + 10.0
-            activeKeyExpirations["triangle"] = now.addingTimeInterval(0.24)
+            curriculumEngineStarted = false
+            curriculumDoorAnimUntil = nowTick + 2.0
+            wedgedVehicleExitUntil = nowTick + 14.0
+            blacklistedCarSectors.append((cx: 0.50, expiresAt: nowTick + 30.0))
+            activeKeyExpirations["triangle"] = now.addingTimeInterval(0.28)
             buttons |= UInt32(CB_BTN_TRIANGLE)
             currentKeys.insert("triangle")
-            currentDecisionSource = String(format: "🛑 抵達目標商店 %.0fm 內 → 煞停按 △ 下車進店搶劫", lastANE.gpsDistanceMeters ?? 0)
+            if carTrappedInCompound {
+                currentDecisionSource = String(format: "🚨 車輛受困圍欄區 35s 無進展（剩 %.0fm）→ 按 △ 棄車跑上大馬路換高價車", filteredRobDistM ?? 0)
+                appendTimeline(source: "🚨 受困棄車", detail: "駕車 35s 距離未減 50m（疑似圍欄/死巷）→ 按 △ 下車跑向主幹道重新 R1 掃描找車")
+            } else {
+                lastAutoEnterCarTriangleTime = nowTick
+                currentDecisionSource = String(format: "🛑 抵達目標商店 %.0fm 內 → 煞停按 △ 下車進店搶劫", filteredRobDistM ?? 0)
+            }
         }
 
         // --- CONSOLIDATED 60Hz UNIFIED S0-FSM CONTROLLER (Spin-In-Place Breakout + Wanted/NPC Survival + Climb-or-Detour + Minimap-Road Driving) ---
@@ -6257,6 +6278,7 @@ public final class NativePS5StudioModel: ObservableObject {
         intentTraceLogPath = intentTracer.startNewSession(baseDir: projectRootForIntent)
         recentIntentEvents = []
         sellCarR1Scanner.reset()
+        carTrappedTracker.reset()
         lastSellCarDropOffMapAt = 0
         let initialIntent: AtomicIntentID = (v2GoalMode == "sell_car") ? .scanCarWaink : ((v2GoalMode == "rob_store") ? .mapFindStore : .walkExplore)
         activeAtomicIntent = initialIntent
@@ -6276,6 +6298,7 @@ public final class NativePS5StudioModel: ObservableObject {
         robGPSFilter.reset()
         robDepthAvoider.reset()
         sellCarR1Scanner.reset()
+        carTrappedTracker.reset()
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
         lastRobArrivalExitAt = 0

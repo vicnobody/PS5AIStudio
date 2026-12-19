@@ -778,3 +778,43 @@ public enum QTEIgnitionAndSafetyPolicy {
         return (seatedIdleSec >= 1.1 || sinceCarEnterTriangleSec >= 3.2) && motionEnergy < 0.016
     }
 }
+
+/// Detects when a stolen car is trapped inside a fenced-in construction yard / dead-end compound
+/// (performing repeated K-turns without making meaningful GPS progress toward the destination)
+/// so the AI cleanly abandons the trapped vehicle and walks out to the main road for a fresh high-value street car!
+public struct CarTrappedCompoundTracker: Sendable {
+    public var anchorDistM: Double = -1.0
+    public var anchorAt: TimeInterval = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        anchorDistM = -1.0
+        anchorAt = 0
+    }
+
+    /// Returns true when driving toward a GPS target (>60m away) with <50m net progress over `windowSec` (default 35s).
+    public mutating func update(
+        now: TimeInterval,
+        inVehicle: Bool,
+        gpsDistM: Double?,
+        wantedStars: Int,
+        windowSec: Double = 35.0,
+        minProgressM: Double = 50.0
+    ) -> Bool {
+        guard inVehicle, wantedStars == 0, let dist = gpsDistM, dist > 60.0, dist < 9000.0 else {
+            reset()
+            return false
+        }
+        if anchorDistM < 0 || dist <= (anchorDistM - minProgressM) {
+            anchorDistM = dist
+            anchorAt = now
+            return false
+        }
+        if (now - anchorAt) >= windowSec {
+            reset()
+            return true
+        }
+        return false
+    }
+}
