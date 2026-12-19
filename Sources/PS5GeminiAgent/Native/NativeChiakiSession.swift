@@ -5952,7 +5952,7 @@ public final class NativePS5StudioModel: ObservableObject {
             l2 = cleanOut.l2
             buttons = 0
             currentKeys.removeAll()
-            if cleanOut.tapTriangle {
+            if cleanOut.tapTriangle || cleanOut.holdTriangle {
                 buttons |= UInt32(CB_BTN_TRIANGLE)
                 currentKeys.insert("triangle")
                 activeKeyExpirations["triangle"] = now.addingTimeInterval(0.28)

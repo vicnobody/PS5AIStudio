@@ -676,16 +676,16 @@ do {
         turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
         wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
     ))
-    let step1Ok = o1.tapTriangle && o1.phase == .unlockDoor
-    // 2. Stage-1 neon-pink glow holds 0.6s then drops -> transitions to .startEngine (with 3.4s settle)
+    let step1Ok = o1.tapTriangle && o1.holdTriangle && o1.isLockpicking
+    // 2. HOLD △ fills radial wheel (0.25s..1.05s) -> enters .unlockDoor -> Stage-1 neon-pink glow holds 0.6s then drops -> transitions to .startEngine (with 3.4s settle)
     var enteredStart = false
-    for i in 0..<80 {
+    for i in 0..<120 {
         t += 0.02
-        let glow = (i < 35) ? 0.035 : 0.0
+        let glow = (i >= 15 && i < 55) ? 0.035 : 0.0
         let o = ctrl.step(CleanSellCarController.Input(
             nowTs: t, dt: 0.02, vehicles: [ego],
             characterDetected: false, characterCenterX: 0, characterBoxH: 0,
-            vlmObservation: "", ocrLines: [],
+            vlmObservation: "", ocrLines: (i < 15) ? ["△ 複製鑰匙"] : [],
             depthOpenL: 0.6, depthOpenC: 0.7, depthOpenR: 0.6, frontCollisionRisk: false,
             motionEnergy: 0.002, ringGlow: glow,
             gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
@@ -1070,6 +1070,69 @@ do {
     }
     let ok = !tappedOnBad && !blindLockpick
     results.append(TestRes(id: "C12", title: "CleanSellCar：過濾巨型靜止貨櫃半掛車與畫面邊緣過路車，絕不在空草地盲按 △ 或無鎖環亂轉 (R) 盯地板", passed: ok, detail: "tappedOnBad=\(tappedOnBad) blindLockpick=\(blindLockpick)"))
+}
+
+// C13: CleanSellCarController — Guaranteed multi-frame △ hold (0.22s for normal boarding, 1.05s HOLD △ with ZERO (R) movement for "△ 勾門鎖"),
+// AND releases × sprint once car.w >= 0.16 so Jason NEVER parkour-vaults onto car roofs!
+do {
+    // 1. Unlocked close car -> △ stays held >= 10 ticks (~0.22s) so 30Hz PS5 never drops a 16ms pulse!
+    let ctrl1 = CleanSellCarController()
+    let closeCar = CleanSellCarController.VehicleBox(x: 0.34, y: 0.44, w: 0.32, h: 0.34, confidence: 0.88)
+    var triHoldTicks = 0
+    var t = 1500.0
+    for _ in 0..<25 {
+        t += 0.02
+        let o = ctrl1.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [closeCar],
+            characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+            vlmObservation: "站在車旁", ocrLines: [],
+            depthOpenL: 0.6, depthOpenC: 0.6, depthOpenR: 0.6, frontCollisionRisk: false,
+            motionEnergy: 0.015, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.holdTriangle { triHoldTicks += 1 }
+    }
+    // 2. "△ 勾門鎖" prompt -> holds △ continuously for >= 45 ticks (~1.0s) with rx=0, ry=0 BEFORE entering .unlockDoor!
+    let ctrl2 = CleanSellCarController()
+    var lockHoldTicks = 0
+    var spunEarly = false
+    var enteredUnlock = false
+    t = 1600.0
+    for _ in 0..<70 {
+        t += 0.02
+        let o = ctrl2.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [closeCar],
+            characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+            vlmObservation: "站在車門旁", ocrLines: ["△ 勾門鎖", "□ 破窗"],
+            depthOpenL: 0.6, depthOpenC: 0.6, depthOpenR: 0.6, frontCollisionRisk: false,
+            motionEnergy: 0.002, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.holdTriangle {
+            lockHoldTicks += 1
+            if o.rx != 0 || o.ry != 0 { spunEarly = true }
+        }
+        if o.phase == .unlockDoor { enteredUnlock = true; break }
+    }
+    // 3. Approaching mid-range car (w=0.20 >= 0.16) MUST release × sprint so Jason doesn't climb onto the hood/roof!
+    let ctrl3 = CleanSellCarController()
+    let midCar = CleanSellCarController.VehicleBox(x: 0.40, y: 0.48, w: 0.20, h: 0.20, confidence: 0.85)
+    let approachOut = ctrl3.step(CleanSellCarController.Input(
+        nowTs: 1700.02, dt: 0.02, vehicles: [midCar],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+        vlmObservation: "步行走向汽車", ocrLines: [],
+        depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+        motionEnergy: 0.03, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let ok = triHoldTicks >= 10 && lockHoldTicks >= 45 && !spunEarly && enteredUnlock && !approachOut.holdCross
+    results.append(TestRes(id: "C13", title: "CleanSellCar：一般上車連按 △ 0.22s 防漏鍵；「△ 勾門鎖」長按 △ 1.05s 零誤轉 (R)；近車停按 × 不再跳上車頂", passed: ok, detail: "triTicks=\(triHoldTicks) lockHoldTicks=\(lockHoldTicks) spunEarly=\(spunEarly) unlock=\(enteredUnlock) approachCross=\(approachOut.holdCross)"))
 }
 
 let enc = JSONEncoder()

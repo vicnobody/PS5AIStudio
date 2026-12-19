@@ -123,6 +123,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let r2: UInt8
         public let l2: UInt8
         public let tapTriangle: Bool
+        public let holdTriangle: Bool
         public let holdCross: Bool
         public let phase: Phase
         public let statusZh: String
@@ -138,6 +139,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             r2: UInt8 = 0,
             l2: UInt8 = 0,
             tapTriangle: Bool = false,
+            holdTriangle: Bool = false,
             holdCross: Bool = false,
             phase: Phase,
             statusZh: String,
@@ -147,7 +149,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
-            self.tapTriangle = tapTriangle; self.holdCross = holdCross
+            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
             self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
@@ -163,6 +165,9 @@ public final class CleanSellCarController: @unchecked Sendable {
 
     // Find-car internals
     private var lastTriangleAt: TimeInterval = 0
+    private var triangleTapHoldUntil: TimeInterval = 0
+    private var lockpickHoldStartedAt: TimeInterval = 0
+    private var lockpickHoldUntil: TimeInterval = 0
     private var boardingWaitUntil: TimeInterval = 0
     private var boardingDoorStillAcc: Double = 0
     private var triangleAttemptsOnCar: Int = 0
@@ -208,6 +213,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         onFootConfirmAcc = 0
         sprintCounter = 0
         lastTriangleAt = 0
+        triangleTapHoldUntil = 0
+        lockpickHoldStartedAt = 0
+        lockpickHoldUntil = 0
         boardingWaitUntil = 0
         boardingDoorStillAcc = 0
         triangleAttemptsOnCar = 0
@@ -328,7 +336,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             phaseStartedAt = input.nowTs
             blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 25.0))
             boardingWaitUntil = 0
-            return Output(tapTriangle: true, phase: .findCar, statusZh: "🚧 [Clean] 偵測堆高機（非可賣車輛）→ 按 △ 下車換車")
+            triangleTapHoldUntil = input.nowTs + 0.22
+            return Output(tapTriangle: true, holdTriangle: true, phase: .findCar, statusZh: "🚧 [Clean] 偵測堆高機（非可賣車輛）→ 按 △ 下車換車")
         }
 
         // Track clean, debounced in-vehicle vs on-foot confirmation
@@ -373,11 +382,12 @@ public final class CleanSellCarController: @unchecked Sendable {
 
         // Walk briskly away from a just-abandoned dead/wrecked car for 4.0s so we NEVER re-enter the same wreck!
         if input.nowTs < walkAwayUntil {
+            let keepExitTri = input.nowTs < triangleTapHoldUntil
             let dir: Double = (input.depthOpenR >= input.depthOpenL) ? 0.45 : -0.45
             return Output(
                 lx: Int16((dir * 26000.0).rounded()), ly: -31000,
                 rx: Int16((dir * 16000.0).rounded()), ry: 0,
-                holdCross: true, phase: .findCar,
+                holdTriangle: keepExitTri, holdCross: !keepExitTri, phase: .findCar,
                 statusZh: "🏃 [Clean] 遠離報廢/卡死車輛（剩 \(String(format: "%.1fs", walkAwayUntil - input.nowTs))）改找新車"
             )
         }
@@ -391,14 +401,38 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Priority 1: Locked door prompt ("△ 複製鑰匙 / △ 勾門鎖 / □ 破窗") -> press △ ONCE & enter Stage-1 `.unlockDoor`!
+        // Active HOLD △ for GTA 6's radial "△ 勾門鎖 / △ 複製鑰匙" prompt (1.05s continuous hold with ZERO (R) movement!)
+        if lockpickHoldUntil > 0 {
+            let heldSec = input.nowTs - lockpickHoldStartedAt
+            let ringAppeared = (input.ringGlow >= 0.010 && heldSec >= 0.25)
+            let promptCleared = (heldSec >= 0.65 && !Self.hasLockedDoorPrompt(input.ocrLines))
+            if ringAppeared || promptCleared || input.nowTs >= lockpickHoldUntil {
+                lockpickHoldUntil = 0
+                lockpickHoldStartedAt = 0
+                enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                return Output(
+                    phase: .unlockDoor,
+                    statusZh: "🔓 [Clean] 長按 △ 完成 (\(String(format: "%.2fs", heldSec))) → 進入階段1 (R) 無聲解鎖",
+                    isLockpicking: true
+                )
+            }
+            return Output(
+                holdTriangle: true,
+                phase: .findCar,
+                statusZh: "🔓 [Clean] 長按 △ 啟動勾門鎖/複製鑰匙 (\(String(format: "%.2f", heldSec))/1.05s)",
+                isLockpicking: true
+            )
+        }
+
+        // Priority 1: Locked door prompt ("△ 複製鑰匙 / △ 勾門鎖 / □ 破窗") -> HOLD △ continuously for 1.05s before entering `.unlockDoor`!
         if Self.hasLockedDoorPrompt(input.ocrLines) {
             if (input.nowTs - lastTriangleAt) >= 1.4 {
                 lastTriangleAt = input.nowTs
-                enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                lockpickHoldStartedAt = input.nowTs
+                lockpickHoldUntil = input.nowTs + 1.05
                 return Output(
-                    tapTriangle: true, phase: .unlockDoor,
-                    statusZh: "🔓 [Clean] 偵測鎖車門提示 → 按 △ 進入無聲解鎖/複製鑰匙",
+                    tapTriangle: true, holdTriangle: true, phase: .findCar,
+                    statusZh: "🔓 [Clean] 偵測鎖車門提示 → 長按 △ 啟動無聲解鎖/複製鑰匙",
                     isLockpicking: true
                 )
             }
@@ -409,22 +443,24 @@ public final class CleanSellCarController: @unchecked Sendable {
         if Self.isHoodOrTrunkPrompt(input.ocrLines) {
             let side: Double = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
             return Output(
-                lx: Int16((side * 27000.0).rounded()), ly: -12000,
-                rx: Int16((-side * 12000.0).rounded()),
+                lx: Int16((side * 24000.0).rounded()), ly: -10000,
+                rx: Int16((-side * 16000.0).rounded()),
                 phase: .findCar,
-                statusZh: "🚪 [Clean] 避開引擎蓋「打開」→ 側繞至駕駛座車門"
+                statusZh: "🚪 [Clean] 避開引擎蓋/後車廂「打開」→ 側繞至駕駛座車門"
             )
         }
 
         // Priority 3: Active boarding animation wait after pressing △ near a parked car
+        // Maintain △ pressed for 0.22s (7 full 30Hz GTA 6 frames!) so PS5 NEVER drops a 16ms single-tick press!
         // ONLY enter Stage-1 `.unlockDoor` on REAL visual evidence (neon-pink ring glow or locked-door OCR prompt)!
-        // NEVER blindly spin `(R)` into the dirt when standing on empty grass with zero lockpick ring!
         if input.nowTs < boardingWaitUntil {
+            let keepTrianglePressed = input.nowTs < triangleTapHoldUntil
             if input.ringGlow >= 0.010 {
+                triangleTapHoldUntil = 0
                 enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
                 return Output(phase: .unlockDoor, statusZh: "🔓 [Clean] 偵測鎖環粉紅光 → 進入階段1解鎖", isLockpicking: true)
             }
-            if input.motionEnergy < 0.008 {
+            if input.motionEnergy < 0.008 && !keepTrianglePressed {
                 boardingDoorStillAcc += dt
                 if boardingDoorStillAcc >= 1.6 {
                     // Stood motionless with no boarding animation and no lock ring -> exit wait early so we walk closer immediately!
@@ -434,7 +470,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             } else {
                 boardingDoorStillAcc = 0
             }
-            return Output(phase: .findCar, statusZh: "🚗 [Clean] 等待上車/解鎖動畫中")
+            return Output(
+                holdTriangle: keepTrianglePressed,
+                phase: .findCar,
+                statusZh: keepTrianglePressed ? "🚗 [Clean] 穩定按住 △ (0.22s) 觸發上車" : "🚗 [Clean] 等待上車/解鎖動畫中"
+            )
         }
 
         // Priority 4: Track & approach best non-blacklisted parked vehicle (ignore giant static semi-trailers!)
@@ -462,21 +502,23 @@ public final class CleanSellCarController: @unchecked Sendable {
                     return Output(
                         lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -28000,
                         rx: Int16((avoidWallDir * 16000.0).rounded()),
-                        holdCross: true, phase: .findCar,
+                        holdCross: false, phase: .findCar,
                         statusZh: "🚧 [Clean] 此車無法互動 → 封鎖並改找下一台"
                     )
                 }
                 lastTriangleAt = input.nowTs
+                triangleTapHoldUntil = input.nowTs + 0.22
                 boardingWaitUntil = input.nowTs + 2.6
                 boardingDoorStillAcc = 0
                 return Output(
-                    tapTriangle: true, phase: .findCar,
-                    statusZh: "🚗 [Clean] 貼近車門 (w=\(Int(car.w * 100))%) → 按 △ 上車"
+                    tapTriangle: true, holdTriangle: true, phase: .findCar,
+                    statusZh: "🚗 [Clean] 貼近車門 (w=\(Int(car.w * 100))%) → 穩定按 △ 上車"
                 )
             }
             let lxCmd = Int16((errX * 26000.0).rounded())
             let rxCmd = Int16((errX * 16000.0).rounded())
-            let runNow = (car.w < 0.22) && ((sprintCounter % 18) < 13)
+            // Release × sprint once within ~6m (car.w >= 0.16) so Jason NEVER parkour-vaults onto the car hood/roof!
+            let runNow = (car.w < 0.16) && ((sprintCounter % 18) < 13)
             return Output(
                 lx: lxCmd, ly: -30000, rx: rxCmd, ry: 0,
                 holdCross: runNow, phase: .findCar,
@@ -671,9 +713,10 @@ public final class CleanSellCarController: @unchecked Sendable {
                 phase = .findCar
                 phaseStartedAt = input.nowTs
                 blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 25.0))
-                boardingWaitUntil = 0
+                boardingWaitUntil = input.nowTs + 0.30
+                triangleTapHoldUntil = input.nowTs + 0.22
                 return Output(
-                    tapTriangle: true, phase: .findCar,
+                    tapTriangle: true, holdTriangle: true, phase: .findCar,
                     statusZh: "🚨 [Clean] 車輛點火測試失敗 → 按 △ 下車換車"
                 )
             }
@@ -826,8 +869,9 @@ public final class CleanSellCarController: @unchecked Sendable {
                 postReverseEscapeUntil = 0
                 blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 30.0))
                 walkAwayUntil = input.nowTs + 4.0
+                triangleTapHoldUntil = input.nowTs + 0.22
                 return Output(
-                    tapTriangle: true, phase: .findCar,
+                    tapTriangle: true, holdTriangle: true, phase: .findCar,
                     statusZh: "🚨 [Clean] 連續 5 次倒車無法行駛（報廢/卡死）→ 按 △ 棄車遠離換新車"
                 )
             }
