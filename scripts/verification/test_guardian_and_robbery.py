@@ -508,6 +508,15 @@ do {
     results.append(TestRes(id: "G34", title: "回歸防護：無提示階段1 (R) 車門勾鎖必須確認附近仍有車輛（絕不在電線桿/牆邊誤觸把鏡頭壓向柏油路）", passed: ok, detail: "poleBlocked=\(!poleBlk) carDoorOk=\(carDoorOk)"))
 }
 
+// G35: Regression — Keep recognizing active sell_car drop-off route when GPS distance (e.g. 804m / 0.50 mi) is live even if minimap briefly hides during a cutscene!
+do {
+    let byDist = SellCarApproachPolicy.hasActiveDropOffRoute(gpsDetected: false, gpsWaypointX: nil, filteredGPSDistM: 804.67, rawGPSDistM: nil)
+    let byGps = SellCarApproachPolicy.hasActiveDropOffRoute(gpsDetected: true, gpsWaypointX: nil, filteredGPSDistM: nil, rawGPSDistM: nil)
+    let none = SellCarApproachPolicy.hasActiveDropOffRoute(gpsDetected: false, gpsWaypointX: nil, filteredGPSDistM: nil, rawGPSDistM: nil)
+    let ok = byDist && byGps && !none
+    results.append(TestRes(id: "G35", title: "回歸防護：已有導航距離（如 0.50 英里）時不因短暫車內過場/小地圖隱藏誤重開 VLMMapSearch", passed: ok, detail: "byDist=\(byDist) byGps=\(byGps) none=\(none)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

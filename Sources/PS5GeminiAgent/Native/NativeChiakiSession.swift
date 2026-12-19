@@ -110,6 +110,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var carTrappedTracker = CarTrappedCompoundTracker()
     private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
     private var lastSellCarDropOffMapAt: TimeInterval = 0
+    private var sellCarNoRouteSince: TimeInterval = 0
     private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
     @Published public var vlmRobberyLocation: String = "outside"
@@ -3770,12 +3771,25 @@ public final class NativePS5StudioModel: ObservableObject {
             && (curriculumEngineStarted || seatedIdleNoMoveSec >= 1.5)
             && hudWantedStars == 0 {
             let cvSC = decoder.latestDirectCV()
-            let hasDropOffRoute = cvSC.gpsDetected || (lastANE.gpsWaypointX != nil)
-            if !hasDropOffRoute && (nowTick - lastSellCarDropOffMapAt) >= 180.0 {
-                lastSellCarDropOffMapAt = nowTick
-                startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
-                appendTimeline(source: "🚗 自動標記賣車點", detail: "已入座且無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」（完成後自動恢復 AI 駕駛）")
+            let hasDropOffRoute = SellCarApproachPolicy.hasActiveDropOffRoute(
+                gpsDetected: cvSC.gpsDetected,
+                gpsWaypointX: lastANE.gpsWaypointX,
+                filteredGPSDistM: filteredRobDistM,
+                rawGPSDistM: lastANE.gpsDistanceMeters
+            )
+            if hasDropOffRoute {
+                sellCarNoRouteSince = 0
+            } else {
+                if sellCarNoRouteSince <= 0 { sellCarNoRouteSince = nowTick }
+                if (nowTick - sellCarNoRouteSince) >= 4.5 && (nowTick - lastSellCarDropOffMapAt) >= 180.0 {
+                    lastSellCarDropOffMapAt = nowTick
+                    sellCarNoRouteSince = 0
+                    startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
+                    appendTimeline(source: "🚗 自動標記賣車點", detail: "已入座且連續 4.5s 無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」（完成後自動恢復 AI 駕駛）")
+                }
             }
+        } else {
+            sellCarNoRouteSince = 0
         }
         // --- ROB_STORE VEHICLE ARRIVAL EXIT: When driving within <=48m of the marked robbery store,
         // brake cleanly and tap △ to step out on foot instead of driving past the storefront! ---

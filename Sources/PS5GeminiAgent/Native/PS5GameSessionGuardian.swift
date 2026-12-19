@@ -1135,6 +1135,22 @@ public enum SellCarApproachPolicy {
         let age = now - lastCarSeenAt
         return age >= 0.0 && age <= 1.2 && lastCarW >= 0.20
     }
+
+    /// True ONLY when `sell_car` truly lacks a `投放點：載具` GPS route (no minimap teal route, no compass waypoint,
+    /// AND no filtered GPS distance meters like "0.50 英里") continuously for >= 4.0s (prevents 3s in-car cutscenes
+    /// like the backseat cat attack or shadows from falsely opening VLMMapSearch mid-cruise!).
+    public static func hasActiveDropOffRoute(
+        gpsDetected: Bool,
+        gpsWaypointX: Double?,
+        filteredGPSDistM: Double?,
+        rawGPSDistM: Double?
+    ) -> Bool {
+        if gpsDetected { return true }
+        if gpsWaypointX != nil { return true }
+        if let d = filteredGPSDistM, d > 0 { return true }
+        if let r = rawGPSDistM, r > 0 { return true }
+        return false
+    }
 }
 
 /// Pure deterministic Minimap GPS Route Pixel Filter (G32):
