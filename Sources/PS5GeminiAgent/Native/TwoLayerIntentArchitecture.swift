@@ -1481,6 +1481,9 @@ public final class AtomicS0Executor: @unchecked Sendable {
             if hud.wantedStars == 0 && hud.starState == .none {
                 return emit(progress: .succeeded, summary: "✅ S0[hide_flash_stars] 灰星已完全消退 (0★)")
             }
+            if (hud.wantedStars == 0 && el >= 6.0) || el >= 25.0 {
+                return emit(progress: .succeeded, summary: "✅ S0[hide_flash_stars] 靜止等候逾時 (\(String(format: "%.1fs", el))) → 恢復行動")
+            }
             if hud.starState == .solidWhite {
                 return emit(progress: .failed("spotted_solid_white"), summary: "⚠️ S0[hide_flash_stars] 重新被目視變白星")
             }

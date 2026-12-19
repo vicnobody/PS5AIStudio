@@ -3766,7 +3766,7 @@ public final class NativePS5StudioModel: ObservableObject {
             && hudWantedStars == 0 {
             let cvSC = decoder.latestDirectCV()
             let hasDropOffRoute = cvSC.gpsDetected || (lastANE.gpsWaypointX != nil)
-            if !hasDropOffRoute && (nowTick - lastSellCarDropOffMapAt) >= 45.0 {
+            if !hasDropOffRoute && (nowTick - lastSellCarDropOffMapAt) >= 180.0 {
                 lastSellCarDropOffMapAt = nowTick
                 startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
                 appendTimeline(source: "🚗 自動標記賣車點", detail: "已入座且無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」（完成後自動恢復 AI 駕駛）")
@@ -6776,6 +6776,9 @@ public final class NativePS5StudioModel: ObservableObject {
             defer {
                 self.mapSearchState.isRunning = false
                 self.mapSearchTask = nil
+                if self.mapSearchState.waypointConfirmed {
+                    self.lastSellCarDropOffMapAt = Date().timeIntervalSinceReferenceDate
+                }
                 if shouldAutoResumeAI && !Task.isCancelled && self.isConnected && !self.isAIRunning {
                     self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務")
                     self.startAI()
