@@ -1096,4 +1096,11 @@ public enum SellCarApproachPolicy {
         }
         return joined.contains("打開") || joined.contains("關閉")
     }
+
+    /// True when OCR shows GTA 6's smart-key car-door menu (`"△ 複製鑰匙"` + `"□ 破窗"`) — NOT an active signal-cloning minigame!
+    /// Prevents false `key_cloner` QTE right-stick rotation from slamming the camera into the ground while standing beside a luxury car.
+    public static func isKeyClonerDoorMenu(ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        return joined.contains("複製鑰匙") && (joined.contains("破窗") || !joined.contains("訊號"))
+    }
 }

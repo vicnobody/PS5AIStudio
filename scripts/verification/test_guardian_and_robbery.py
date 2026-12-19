@@ -446,6 +446,16 @@ do {
     results.append(TestRes(id: "G30", title: "回歸防護：駕車燒胎頂圍欄 4.5s GPS 距離未變（即使 1★ 紅藍閃爍小地圖）立即觸發 K-Turn 倒車脫困，正常行駛不誤觸", passed: ok, detail: "t0=\(b0) t3=\(b3) t4.8=\(b5) moved=\(moved)"))
 }
 
+// G31: Regression — Distinguish smart-key car-door menu ("△ 複製鑰匙 / □ 破窗") from real signal-cloner minigame ("複製訊號") so we skip smart-key cars cleanly instead of slamming camera into ground!
+do {
+    let doorMenu = SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: ["△ 複製鑰匙", "□ 破窗"])
+    let doorMenuSolo = SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: ["複製鑰匙"])
+    let realSignalQTE = !SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: ["對齊訊號", "複製遙控器訊號"])
+    let normalLockpick = !SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: ["△ 勾門鎖", "□ 破窗"])
+    let ok = doorMenu && doorMenuSolo && realSignalQTE && normalLockpick
+    results.append(TestRes(id: "G31", title: "回歸防護：識別「△ 複製鑰匙 / □ 破窗」智慧鎖車門選單（跳過改找可勾鎖車、絕不誤觸 key_cloner 把鏡頭壓向地面）", passed: ok, detail: "door=\(doorMenu) solo=\(doorMenuSolo) realSig=\(realSignalQTE) lockpick=\(normalLockpick)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

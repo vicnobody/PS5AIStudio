@@ -2490,7 +2490,7 @@ public final class NativePS5StudioModel: ObservableObject {
             || (!movingFastInCar && !lastANE.characterDetected && vlmSuggestsLockpickR) {
             return ("lockpick_r", "偵測 R 右搖桿勾車鎖/解鎖 QTE (紅光=\(String(format: "%.1f%%", cv.redGlowRatio * 100)))")
         }
-        if ocrQTE == "key_cloner" {
+        if ocrQTE == "key_cloner" && !SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: lastANE.allOCRTexts) {
             return ("key_cloner", "偵測遙控器複製訊號 QTE")
         }
         // Never tap "circle" on random sidewalk OCR prompts (pressing ○ on foot puts Jason into slow crouch!),
@@ -3754,13 +3754,15 @@ public final class NativePS5StudioModel: ObservableObject {
         let filteredRobDistM = robGPSFilter.update(rawDistM: lastANE.gpsDistanceMeters, now: nowTick)
         if isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
             && v2GoalMode == "sell_car" && !cashGoalReached && vehicleEval.confirmedDriving
+            && (nowTick - curriculumRunStartTime) >= 6.0
+            && (curriculumEngineStarted || seatedIdleNoMoveSec >= 1.5)
             && hudWantedStars == 0 {
             let cvSC = decoder.latestDirectCV()
             let hasDropOffRoute = cvSC.gpsDetected || (filteredRobDistM ?? 9999.0) < 9000.0
             if !hasDropOffRoute && (nowTick - lastSellCarDropOffMapAt) >= 45.0 {
                 lastSellCarDropOffMapAt = nowTick
-                startVLMMapSearch(query: "投放點：載具", autoCloseMap: true)
-                appendTimeline(source: "🚗 自動標記賣車點", detail: "已上車且無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」")
+                startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
+                appendTimeline(source: "🚗 自動標記賣車點", detail: "已入座且無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」（完成後自動恢復 AI 駕駛）")
             }
         }
         // --- ROB_STORE VEHICLE ARRIVAL EXIT: When driving within <=48m of the marked robbery store,
@@ -4263,6 +4265,24 @@ public final class NativePS5StudioModel: ObservableObject {
                         currentKeys.insert("triangle")
                         self.appendTimeline(source: "🔓 純勾鎖上車", detail: "偵測車門提示「\(ocrJoined.prefix(24))」→ 只按 △ 勾門鎖進兩段式 R 掃描（禁用 □ 破窗）")
                     }
+                    return
+                }
+
+                // PRIORITY 1.05: Smart-key luxury car ("△ 複製鑰匙 / □ 破窗") in `sell_car` -> skip cleanly (we only lockpick mechanical doors, NEVER smash windows!)
+                if self.v2GoalMode == "sell_car" && SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: self.lastANE.allOCRTexts) {
+                    self.blacklistedCarSectors.append((cx: 0.50, expiresAt: nowTick + 22.0))
+                    self.curriculumInteractAttemptCount = 0
+                    self.curriculumLastCarSeenAt = 0
+                    self.curriculumLastTriangleAt = 0
+                    self.wedgedVehicleExitUntil = nowTick + 4.5
+                    self.currentDecisionSource = "🔑 此車需複製鑰匙（尚未持有）→ 跳過改找可勾門鎖車輛"
+                    self.appendTimeline(source: "🔑 跳過晶片鎖車", detail: "偵測「複製鑰匙」智慧鎖豪車（禁用 □ 破窗），改找下一台可勾鎖車")
+                    let openDir: Double = (openR >= openL) ? 0.65 : -0.65
+                    lx = Int16((openDir * 28000.0).rounded())
+                    ly = -29000
+                    rx = Int16((openDir * 14000.0).rounded())
+                    buttons |= UInt32(CB_BTN_CROSS)
+                    currentKeys.insert("cross")
                     return
                 }
 
@@ -6723,10 +6743,11 @@ public final class NativePS5StudioModel: ObservableObject {
 
     /// Opens the GTA 6 map menu and SLOWLY searches step-by-step with Local VLM (`Qwen2.5-VL-3B`) + Vision OCR
     /// until the requested target store/POI (e.g. "理髮廳" -> 風格 -> 美髮和美容) is marked as GPS destination!
-    public func startVLMMapSearch(query: String, autoCloseMap: Bool = true) {
+    public func startVLMMapSearch(query: String, autoCloseMap: Bool = true, resumeAIOnFinish: Bool = false) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isConnected else { return }
         mapSearchTask?.cancel()
+        let shouldAutoResumeAI = resumeAIOnFinish && isAIRunning
         if isAIRunning { stopAI() }
 
         let target = menuShopCatalog.resolveQuery(trimmed)
@@ -6745,9 +6766,14 @@ public final class NativePS5StudioModel: ObservableObject {
         mapSearchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if !self.isAIRunning { self.decoder.setAIExtractionEnabled(false) }
                 self.mapSearchState.isRunning = false
                 self.mapSearchTask = nil
+                if shouldAutoResumeAI && !Task.isCancelled && self.isConnected && !self.isAIRunning {
+                    self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務")
+                    self.startAI()
+                } else if !self.isAIRunning {
+                    self.decoder.setAIExtractionEnabled(false)
+                }
             }
             self.decoder.setAIExtractionEnabled(true)
             let online = await self.ensureLocalJevOnline()
