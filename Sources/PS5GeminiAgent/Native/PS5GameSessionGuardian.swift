@@ -293,3 +293,19 @@ public enum PS5GameSessionGuardianEngine {
         )
     }
 }
+
+/// Deterministic vehicle-exit policy when approaching a marked robbery store by car.
+/// Prevents S0-FSM driving cruise from driving past the storefront or wedging in alleys once within 48m!
+public enum RobStoreArrivalPolicy {
+    public static func shouldBrakeAndExitVehicle(
+        goalMode: String,
+        cashGoalReached: Bool,
+        inVehicle: Bool,
+        gpsDistanceMeters: Double?,
+        wantedStars: Int
+    ) -> Bool {
+        guard goalMode == "rob_store", !cashGoalReached, inVehicle, wantedStars == 0 else { return false }
+        guard let dist = gpsDistanceMeters, dist >= 0.0, dist <= 48.0 else { return false }
+        return true
+    }
+}

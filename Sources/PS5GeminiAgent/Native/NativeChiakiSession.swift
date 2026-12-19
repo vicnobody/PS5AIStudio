@@ -3697,9 +3697,36 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
-        // --- CONSOLIDATED 60Hz UNIFIED S0-FSM CONTROLLER (Spin-In-Place Breakout + Wanted/NPC Survival + Climb-or-Detour + Minimap-Road Driving) ---
+        // --- ROB_STORE VEHICLE ARRIVAL EXIT: When driving within <=48m of the marked robbery store,
+        // brake cleanly and tap △ to step out on foot instead of driving past the storefront! ---
         var unifiedS0TookControl = v2AtomicTookControl
-        if isAIRunning && !isHumanTakingOver && !isQTEActive && !isWatchdogUnstuckActive && !v2AtomicTookControl
+        let robShouldExitCarNow = isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
+            && RobStoreArrivalPolicy.shouldBrakeAndExitVehicle(
+                goalMode: v2GoalMode,
+                cashGoalReached: cashGoalReached,
+                inVehicle: (vehicleEval.confirmedDriving || lastDrivingLatched),
+                gpsDistanceMeters: lastANE.gpsDistanceMeters,
+                wantedStars: hudWantedStars
+            )
+        if robShouldExitCarNow {
+            unifiedS0TookControl = true
+            lx = 0; ly = 0; rx = 0; ry = 0
+            r2 = 0; l2 = 215
+            buttons = 0
+            currentKeys.removeAll()
+            currentKeys.insert("l2")
+            if (nowTick - lastAutoEnterCarTriangleTime) >= 2.2 {
+                lastAutoEnterCarTriangleTime = nowTick
+                wedgedVehicleExitUntil = nowTick + 10.0
+                activeKeyExpirations["triangle"] = now.addingTimeInterval(0.24)
+                buttons |= UInt32(CB_BTN_TRIANGLE)
+                currentKeys.insert("triangle")
+            }
+            currentDecisionSource = String(format: "🛑 抵達目標商店 %.0fm 內 → 煞停按 △ 下車進店搶劫", lastANE.gpsDistanceMeters ?? 0)
+        }
+
+        // --- CONSOLIDATED 60Hz UNIFIED S0-FSM CONTROLLER (Spin-In-Place Breakout + Wanted/NPC Survival + Climb-or-Detour + Minimap-Road Driving) ---
+        if isAIRunning && !isHumanTakingOver && !isQTEActive && !isWatchdogUnstuckActive && !unifiedS0TookControl
             && activeBranch != .menuOCR && activeBranch != .cutsceneDialogue
             && enginePreset != .cloudJevFlash {
             let cvU = decoder.latestDirectCV()
@@ -4965,8 +4992,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 currentKeys.remove("l1")
                 activeKeyExpirations.removeValue(forKey: "r1")
                 activeKeyExpirations.removeValue(forKey: "l1")
-                if curriculumEngineStarted {
-                    // Never accidentally eject mid-drive once engine is running!
+                if curriculumEngineStarted && !robShouldExitCarNow {
+                    // Never accidentally eject mid-drive once engine is running (except intentional rob_store arrival exit)!
                     buttons &= ~UInt32(CB_BTN_TRIANGLE)
                     currentKeys.remove("triangle")
                     activeKeyExpirations.removeValue(forKey: "triangle")

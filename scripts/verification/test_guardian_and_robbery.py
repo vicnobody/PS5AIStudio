@@ -151,6 +151,16 @@ do {
     results.append(TestRes(id: "G9", title: "搶劫圖鑑解析「發薪日借貸／砸窗搶劫」並正確標記最近分店「多拉多當鋪」", passed: ok, detail: "payday=\(payday.displayLabelZh) dec=\(dec.action)/\(dec.nextPhase.rawValue)"))
 }
 
+// G10: RobStoreArrivalPolicy — brake & exit vehicle <=48m when 0★, stay driving >48m or when wanted!
+do {
+    let atStore = RobStoreArrivalPolicy.shouldBrakeAndExitVehicle(goalMode: "rob_store", cashGoalReached: false, inVehicle: true, gpsDistanceMeters: 22.0, wantedStars: 0)
+    let farAway = RobStoreArrivalPolicy.shouldBrakeAndExitVehicle(goalMode: "rob_store", cashGoalReached: false, inVehicle: true, gpsDistanceMeters: 180.0, wantedStars: 0)
+    let wanted = RobStoreArrivalPolicy.shouldBrakeAndExitVehicle(goalMode: "rob_store", cashGoalReached: false, inVehicle: true, gpsDistanceMeters: 15.0, wantedStars: 2)
+    let onFoot = RobStoreArrivalPolicy.shouldBrakeAndExitVehicle(goalMode: "rob_store", cashGoalReached: false, inVehicle: false, gpsDistanceMeters: 15.0, wantedStars: 0)
+    let ok = (atStore == true && farAway == false && wanted == false && onFoot == false)
+    results.append(TestRes(id: "G10", title: "rob_store 到店 ≤48m 自動煞停按 △ 下車（遠距離/通緝/步行不誤觸）", passed: ok, detail: "atStore=\(atStore) far=\(farAway) wanted=\(wanted) onFoot=\(onFoot)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
