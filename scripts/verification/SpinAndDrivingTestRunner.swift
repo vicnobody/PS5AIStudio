@@ -1238,6 +1238,58 @@ struct SpinAndDrivingTestRunner {
             return (ok, detail)
         }
 
+        // =====================================================================
+        // S15: GTA 6 原生轉向橫幅優先控制（「左轉 35 英尺」→ 降速至 ≤105 並強左切過彎；抵達投放點 ≤30m 慢速滑進車庫）
+        // =====================================================================
+        suite.run(
+            id: "S15",
+            group: "S15",
+            title: "HUD 轉向橫幅「左轉 35 英尺」優先降速強左切過彎；距投放點 ≤30m 自動降速至 95 緩進交車"
+        ) {
+            let fsm = UnifiedS0FSMController()
+            var t: TimeInterval = 1300.0
+            var turnOut: UnifiedS0FSMController.Output? = nil
+            for stepIdx in 1...5 {
+                t += dt
+                turnOut = fsm.step(UnifiedS0FSMController.Input(
+                    nowTs: t, dt: dt, fsm: "driving", microGoalID: "follow",
+                    isDrivingConfirmed: true, wantedStars: 0, policeAlert: false,
+                    policeZoneRatio: 0.0, policeCentroidX: 0, policeCentroidY: 0, policeEscapeSteerX: 0,
+                    depthOpenL: 0.65, depthOpenC: 0.70, depthOpenR: 0.65,
+                    gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0,
+                    pixelDiff: 0.04, frontCollisionRisk: false,
+                    damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                    minimapRoadLeft: 0.5, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0.0,
+                    compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: 0, prevCmdRX: 0,
+                    boardingInProgress: false,
+                    lumaDescriptor: linearWalkDescriptor(stepIndex: stepIdx),
+                    minimapPatch: translatingMinimapPatch(stepIndex: stepIdx),
+                    turnBannerSteer: -1.0, turnBannerFeet: 35.0, gpsDistanceMeters: 420.0
+                ))
+            }
+            let arriveOut = fsm.step(UnifiedS0FSMController.Input(
+                nowTs: t + dt, dt: dt, fsm: "driving", microGoalID: "follow",
+                isDrivingConfirmed: true, wantedStars: 0, policeAlert: false,
+                policeZoneRatio: 0.0, policeCentroidX: 0, policeCentroidY: 0, policeEscapeSteerX: 0,
+                depthOpenL: 0.65, depthOpenC: 0.70, depthOpenR: 0.65,
+                gpsDetected: true, gpsNearOffset: 0.05, gpsFarOffset: 0.05,
+                pixelDiff: 0.03, frontCollisionRisk: false,
+                damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                minimapRoadLeft: 0.5, minimapRoadCenter: 0.6, minimapRoadRight: 0.5, minimapRoadSteerX: 0.0,
+                compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: 0, prevCmdRX: 0,
+                boardingInProgress: false,
+                lumaDescriptor: linearWalkDescriptor(stepIndex: 7),
+                minimapPatch: translatingMinimapPatch(stepIndex: 7),
+                turnBannerSteer: 0.0, turnBannerFeet: 9999.0, gpsDistanceMeters: 22.0
+            ))
+            let to = turnOut!
+            let ok = to.tookControl && to.lx < -15000 && to.r2 <= 105 && arriveOut.r2 == 95
+            let detail = ok
+                ? "左轉 35ft 強左切降速 (lx=\(to.lx), r2=\(to.r2))；距蘭迪 22m 自動慢速滑進 (r2=\(arriveOut.r2))"
+                : "失敗：turn=(lx:\(to.lx), r2:\(to.r2)) arrive=(r2:\(arriveOut.r2))"
+            return (ok, detail)
+        }
+
         suite.emitJSONAndExit()
     }
 }

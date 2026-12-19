@@ -111,6 +111,11 @@ public final class NativePS5StudioModel: ObservableObject {
     private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
     private var lastSellCarDropOffMapAt: TimeInterval = 0
     private var sellCarNoRouteSince: TimeInterval = 0
+    // Live 3Hz bottom-left GTA 6 Turn-by-Turn HUD Banner ("左轉 40 英尺" / "右轉 18 英尺" / "左迴轉 61 英尺")
+    private var lastTurnBanner: GTA6TurnBanner? = nil
+    private var lastTurnBannerAt: TimeInterval = 0
+    private var lastTurnBannerScanAt: TimeInterval = 0
+    private var turnBannerScanInFlight: Bool = false
     private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
     @Published public var vlmRobberyLocation: String = "outside"
@@ -3940,6 +3945,37 @@ public final class NativePS5StudioModel: ObservableObject {
             let sanitizedFSMForUnifiedS0 = (committedMacroState.fsm == "wanted_evasion" && effStars == 0 && effPoliceRatio < 0.02)
                 ? (strictDrivingConfirmed ? "driving" : "on_foot")
                 : committedMacroState.fsm
+            // 3Hz asynchronous Vision OCR on GTA 6's bottom-left turn-by-turn banner (above minimap) while driving!
+            if strictDrivingConfirmed && !turnBannerScanInFlight && (nowTick - lastTurnBannerScanAt) >= 0.33,
+               let pbTurn = decoder.latestPixelBuffer() {
+                lastTurnBannerScanAt = nowTick
+                turnBannerScanInFlight = true
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let req = VNRecognizeTextRequest()
+                    req.recognitionLevel = .accurate
+                    req.recognitionLanguages = ["zh-Hant", "en-US"]
+                    req.usesLanguageCorrection = false
+                    req.minimumTextHeight = 0.012
+                    // Bottom-left above minimap (Vision bottom-up y=0.14..0.38)
+                    req.regionOfInterest = CGRect(x: 0.01, y: 0.14, width: 0.25, height: 0.24)
+                    let handler = VNImageRequestHandler(cvPixelBuffer: pbTurn, orientation: .up, options: [:])
+                    try? handler.perform([req])
+                    let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                    let parsed = GTA6TurnBannerParser.parse(ocrLines: lines)
+                    let finishedAt = Date().timeIntervalSinceReferenceDate
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.turnBannerScanInFlight = false
+                        if let p = parsed {
+                            self.lastTurnBanner = p
+                            self.lastTurnBannerAt = finishedAt
+                        }
+                    }
+                }
+            }
+            let freshTurnBanner: GTA6TurnBanner? = (strictDrivingConfirmed && lastTurnBannerAt > 0 && (nowTick - lastTurnBannerAt) <= 1.15)
+                ? lastTurnBanner
+                : nil
             let uOut = unifiedS0FSM.step(UnifiedS0FSMController.Input(
                 nowTs: nowTick,
                 dt: dtU,
@@ -3980,7 +4016,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 compassCardinal: !cvU.compassCardinal.isEmpty ? cvU.compassCardinal : lastANE.compassCardinal,
                 compassCardinalX: !cvU.compassCardinal.isEmpty ? cvU.compassCardinalX : lastANE.compassCardinalX,
                 nearReachableCar: hasReachableCarForEscape,
-                gpsBurnoutStall: gpsBurnoutNow
+                gpsBurnoutStall: gpsBurnoutNow,
+                turnBannerSteer: freshTurnBanner?.steerBias ?? 0.0,
+                turnBannerFeet: freshTurnBanner?.distanceFeet ?? 9999.0,
+                gpsDistanceMeters: filteredRobDistM
             ))
             if abs(spinScore - uOut.spinScore) > 0.03 { spinScore = uOut.spinScore }
             if spinStatusText != uOut.spinStatusZh { spinStatusText = uOut.spinStatusZh }

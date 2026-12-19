@@ -1155,6 +1155,77 @@ public enum SellCarApproachPolicy {
     }
 }
 
+/// Parsed GTA 6 native bottom-left turn-by-turn GPS banner (e.g. "左轉 148 英尺", "右轉 18 英尺", "左迴轉 61 英尺", "靠左行駛 96 英尺").
+public struct GTA6TurnBanner: Sendable, Equatable {
+    public let steerBias: Double     // -1.0 (hard left), +1.0 (hard right), -0.55 (keep left), +0.55 (keep right)
+    public let distanceFeet: Double  // 0...1000
+    public let isUTurn: Bool
+    public let labelZh: String
+
+    public init(steerBias: Double, distanceFeet: Double, isUTurn: Bool, labelZh: String) {
+        self.steerBias = steerBias
+        self.distanceFeet = distanceFeet
+        self.isUTurn = isUTurn
+        self.labelZh = labelZh
+    }
+}
+
+public enum GTA6TurnBannerParser {
+    /// Parses GTA 6 Traditional-Chinese / English turn-by-turn navigation lines above the bottom-left minimap.
+    public static func parse(ocrLines: [String]) -> GTA6TurnBanner? {
+        guard !ocrLines.isEmpty else { return nil }
+        let joined = ocrLines.joined(separator: " ")
+        let lower = joined.lowercased()
+
+        let steer: Double
+        let isUTurn: Bool
+        let verbZh: String
+        if joined.contains("左迴轉") || joined.contains("向左迴轉") || lower.contains("u-turn left") {
+            steer = -1.0; isUTurn = true; verbZh = "左迴轉"
+        } else if joined.contains("右迴轉") || joined.contains("向右迴轉") || lower.contains("u-turn right") {
+            steer = 1.0; isUTurn = true; verbZh = "右迴轉"
+        } else if joined.contains("迴轉") || lower.contains("u-turn") {
+            steer = -1.0; isUTurn = true; verbZh = "迴轉"
+        } else if joined.contains("左轉") || joined.contains("向左轉") || lower.contains("turn left") {
+            steer = -1.0; isUTurn = false; verbZh = "左轉"
+        } else if joined.contains("右轉") || joined.contains("向右轉") || lower.contains("turn right") {
+            steer = 1.0; isUTurn = false; verbZh = "右轉"
+        } else if joined.contains("靠左") || lower.contains("keep left") {
+            steer = -0.55; isUTurn = false; verbZh = "靠左行駛"
+        } else if joined.contains("靠右") || lower.contains("keep right") {
+            steer = 0.55; isUTurn = false; verbZh = "靠右行駛"
+        } else {
+            return nil
+        }
+
+        // Extract distance in feet (英尺 / ft / m / 英里)
+        var distFeet: Double = 60.0
+        let ns = joined as NSString
+        if let reFt = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)\s*(?:英尺|ft)"#, options: [.caseInsensitive]),
+           let m = reFt.firstMatch(in: joined, range: NSRange(location: 0, length: ns.length)),
+           let r = Range(m.range(at: 1), in: joined),
+           let val = Double(joined[r]) {
+            distFeet = val
+        } else if let reM = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)\s*(?:公尺|米|m\b)"#, options: [.caseInsensitive]),
+                  let m = reM.firstMatch(in: joined, range: NSRange(location: 0, length: ns.length)),
+                  let r = Range(m.range(at: 1), in: joined),
+                  let val = Double(joined[r]) {
+            distFeet = val * 3.28084
+        } else if let reMi = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)\s*(?:英里|mi)"#, options: [.caseInsensitive]),
+                  let m = reMi.firstMatch(in: joined, range: NSRange(location: 0, length: ns.length)),
+                  let r = Range(m.range(at: 1), in: joined),
+                  let val = Double(joined[r]) {
+            distFeet = val * 5280.0
+        }
+        return GTA6TurnBanner(
+            steerBias: steer,
+            distanceFeet: distFeet,
+            isUTurn: isUTurn,
+            labelZh: "\(verbZh) \(Int(distFeet.rounded())) 英尺"
+        )
+    }
+}
+
 /// Pure deterministic Minimap GPS Route Pixel Filter (G32):
 /// 1) Strictly excludes GTA 6's outer minimap rim (`sx < 4 || sx > 27 || sy < 3 || sy > 21`) where off-screen
 ///    purple/pink shop & mission icons are pinned (which previously dragged `nearOffset` hard-left into hedges/alleys!).

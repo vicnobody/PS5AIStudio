@@ -59,6 +59,9 @@ public final class UnifiedS0FSMController {
         public let compassCardinalX: Double
         public let nearReachableCar: Bool
         public let gpsBurnoutStall: Bool
+        public let turnBannerSteer: Double
+        public let turnBannerFeet: Double
+        public let gpsDistanceMeters: Double?
 
         public init(
             nowTs: TimeInterval,
@@ -100,7 +103,10 @@ public final class UnifiedS0FSMController {
             compassCardinal: String = "",
             compassCardinalX: Double = 0.5,
             nearReachableCar: Bool = false,
-            gpsBurnoutStall: Bool = false
+            gpsBurnoutStall: Bool = false,
+            turnBannerSteer: Double = 0.0,
+            turnBannerFeet: Double = 9999.0,
+            gpsDistanceMeters: Double? = nil
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -142,6 +148,9 @@ public final class UnifiedS0FSMController {
             self.compassCardinalX = compassCardinalX
             self.nearReachableCar = nearReachableCar
             self.gpsBurnoutStall = gpsBurnoutStall
+            self.turnBannerSteer = turnBannerSteer
+            self.turnBannerFeet = turnBannerFeet
+            self.gpsDistanceMeters = gpsDistanceMeters
         }
     }
 
@@ -498,9 +507,20 @@ public final class UnifiedS0FSMController {
             let targetSteer: Double
             // Fuse 62% near GPS lane error + 38% far GPS lookahead (2s early corner anticipation before T-intersections & medians!)
             let gpsLookahead = max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
-            let sharpGPSTurn = input.gpsDetected && (abs(input.gpsNearOffset) > 0.45 || abs(input.gpsFarOffset) > 0.55)
-            let veryTightTurn = input.gpsDetected && abs(input.gpsNearOffset) > 0.65
-            if isWanted && input.gpsDetected {
+            let hasActiveTurnBanner = abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet <= 95.0
+            let hasPreTurnBanner = abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet > 95.0 && input.turnBannerFeet <= 220.0
+            let sharpGPSTurn = hasActiveTurnBanner || (input.gpsDetected && (abs(input.gpsNearOffset) > 0.45 || abs(input.gpsFarOffset) > 0.55))
+            let veryTightTurn = (hasActiveTurnBanner && input.turnBannerFeet <= 45.0) || (input.gpsDetected && abs(input.gpsNearOffset) > 0.65)
+            let arrivingAtDropOff = !isEscaping && (input.gpsDistanceMeters ?? 9999.0) <= 32.0
+            if hasActiveTurnBanner {
+                // GTA 6's native HUD turn-by-turn banner ("左轉 40 英尺" / "右轉 18 英尺") is zero-noise ground truth!
+                let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.15) : 0.0
+                targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.72 + gpsAssist + depthBias * 0.18))
+            } else if hasPreTurnBanner {
+                // Pre-align into the turning lane 2 seconds BEFORE the intersection!
+                let gpsBase = input.gpsDetected ? gpsLookahead : input.minimapRoadSteerX
+                targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.42 + gpsBase * 0.42 + depthBias * 0.16))
+            } else if isWanted && input.gpsDetected {
                 // Bright teal-green GPS route shines through GTA 6's red/blue minimap flashes (even when grey roads are hidden!).
                 // Follow the GPS road geometry first so police escapes actually carve 90° turns instead of flying off T-intersections into walls!
                 let rawEsc = (input.policeZoneRatio >= 0.025 && abs(input.policeEscapeSteerX) > 0.05) ? input.policeEscapeSteerX : 0.0
@@ -516,7 +536,7 @@ public final class UnifiedS0FSMController {
                 // No GPS route: follow calibrated bottom-left Minimap Road + Depth3D openness!
                 targetSteer = max(-1.0, min(1.0, input.minimapRoadSteerX * 0.50 + depthBias * 0.50))
             }
-            let steerAlpha = sharpGPSTurn ? 0.48 : 0.24
+            let steerAlpha = hasActiveTurnBanner ? 0.58 : (sharpGPSTurn ? 0.48 : 0.24)
             smoothedSteer = smoothedSteer * (1.0 - steerAlpha) + targetSteer * steerAlpha
             let steerInt = Int16(max(-31000, min(31000, Int((smoothedSteer * 30000.0).rounded()))))
 
@@ -547,11 +567,14 @@ public final class UnifiedS0FSMController {
 
             let absS = abs(smoothedSteer)
             let rawThrottle: UInt8
-            if veryTightTurn {
-                rawThrottle = isEscaping ? 135 : 112
-            } else if sharpGPSTurn {
+            if arrivingAtDropOff {
+                // Slow smooth approach into 蘭迪 / 摩西 vehicle drop-off showroom bay!
+                rawThrottle = 95
+            } else if veryTightTurn {
+                rawThrottle = isEscaping ? 128 : 102
+            } else if sharpGPSTurn || hasPreTurnBanner {
                 // Slow down early into 90° T-intersection turns so the car carves the corner onto the cross-street instead of plowing into medians/walls!
-                rawThrottle = isEscaping ? 145 : 125
+                rawThrottle = isEscaping ? 142 : 122
             } else if isEscaping {
                 rawThrottle = (input.gpsDetected && abs(gpsLookahead) > 0.30) ? 175 : (absS > 0.45 ? 180 : 230)
             } else {
@@ -560,14 +583,18 @@ public final class UnifiedS0FSMController {
             let throttle: UInt8 = (!isEscaping && input.nowTs < drivingJustEnteredUntil) ? min(rawThrottle, 155) : rawThrottle
             let statusLabel: String
             if isWanted {
-                let dirTag = input.gpsDetected
-                    ? String(format: "沿GPS逃離(%+.2f)", input.gpsNearOffset)
-                    : (smoothedSteer < -0.15 ? "左切逃離紅藍區" : (smoothedSteer > 0.15 ? "右切逃離紅藍區" : "直線全速逃離"))
+                let dirTag = hasActiveTurnBanner
+                    ? "HUD轉向(\(Int(input.turnBannerFeet))ft)"
+                    : (input.gpsDetected
+                        ? String(format: "沿GPS逃離(%+.2f)", input.gpsNearOffset)
+                        : (smoothedSteer < -0.15 ? "左切逃離紅藍區" : (smoothedSteer > 0.15 ? "右切逃離紅藍區" : "直線全速逃離")))
                 statusLabel = "🚨 通緝駕車逃跑（\(input.wantedStars)★・紅藍區=\(Int(input.policeZoneRatio * 100))%・\(dirTag)）"
             } else if isHostileSurvival {
                 statusLabel = "🛡️ 遭受攻擊駕車急駛脫離"
             } else {
-                let guideTag = input.gpsDetected ? "GPS+深度" : "小地圖路況+深度"
+                let guideTag = hasActiveTurnBanner
+                    ? "HUD轉向(\(Int(input.turnBannerFeet))ft)"
+                    : (hasPreTurnBanner ? "預告轉彎(\(Int(input.turnBannerFeet))ft)" : (input.gpsDetected ? "GPS+深度" : "小地圖路況+深度"))
                 statusLabel = "🚗 S0-FSM 巡航駕駛（\(guideTag)・油門=\(throttle)）"
             }
             return Output(

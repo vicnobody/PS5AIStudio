@@ -529,6 +529,21 @@ do {
     results.append(TestRes(id: "G36", title: "回歸防護：投放點：載具清單反白「蘭迪」或「摩西」即立即命中按 × 設目的地（不再滑過頭把游標飛到海邊）", passed: ok, detail: "randy=\(hitRandy) moses=\(hitMoses) bankMiss=\(!missBank)"))
 }
 
+// G37: GTA 6 Turn-by-Turn HUD Banner Parser ("左轉 148 英尺", "右轉 18 英尺", "左迴轉 61 英尺", "靠左行駛 96 英尺")
+do {
+    let tL = GTA6TurnBannerParser.parse(ocrLines: ["左轉", "40 英尺"])
+    let tR = GTA6TurnBannerParser.parse(ocrLines: ["右轉 18 英尺"])
+    let tU = GTA6TurnBannerParser.parse(ocrLines: ["左迴轉", "61 英尺"])
+    let tKL = GTA6TurnBannerParser.parse(ocrLines: ["靠左行駛 144 英尺"])
+    let tNil = GTA6TurnBannerParser.parse(ocrLines: ["西北第十七街", "$105,047"])
+    let ok = (tL?.steerBias == -1.0 && tL?.distanceFeet == 40.0)
+        && (tR?.steerBias == 1.0 && tR?.distanceFeet == 18.0)
+        && (tU?.steerBias == -1.0 && tU?.isUTurn == true && tU?.distanceFeet == 61.0)
+        && (tKL?.steerBias == -0.55 && tKL?.distanceFeet == 144.0)
+        && (tNil == nil)
+    results.append(TestRes(id: "G37", title: "GTA 6 原生轉向橫幅解析器（左轉/右轉/左迴轉/靠左行駛＋英尺距離零雜訊解析）", passed: ok, detail: "L=\(tL?.labelZh ?? "nil") R=\(tR?.labelZh ?? "nil") U=\(tU?.labelZh ?? "nil") KL=\(tKL?.labelZh ?? "nil") streetNil=\(tNil == nil)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
