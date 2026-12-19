@@ -1044,6 +1044,34 @@ do {
     results.append(TestRes(id: "C11", title: "CleanSellCar：倒車脫困 Phase 2 與 2.2s 脫障回正期強制朝開闊側駛出，不再被左轉橫幅拉回重撞同一樓梯", passed: ok, detail: "sawRev=\(sawReverse) phase2Lx=\(phase2Lx) escapeLx=\(escapeLx)"))
 }
 
+// C12: CleanSellCarController — `.findCar` ignores giant static semi-trailers & off-center passing trucks (NEVER taps △ on empty grass
+// and NEVER blindly enters Stage-1 (R) dirt-spin with zero ringGlow/OCR prompt!).
+do {
+    let ctrl = CleanSellCarController()
+    let trailer = CleanSellCarController.VehicleBox(x: 0.10, y: 0.05, w: 0.65, h: 0.50, confidence: 0.90)
+    let sideTruck = CleanSellCarController.VehicleBox(x: 0.02, y: 0.40, w: 0.25, h: 0.26, confidence: 0.85) // cx=0.145 off-center!
+    var tappedOnBad = false
+    var blindLockpick = false
+    var t = 1400.0
+    for _ in 0..<150 {
+        t += 0.02
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [trailer, sideTruck],
+            characterDetected: true, characterCenterX: 0.48, characterBoxH: 0.42,
+            vlmObservation: "站在草坪旁", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.65, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.002, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.tapTriangle { tappedOnBad = true }
+        if o.phase == .unlockDoor || o.isLockpicking { blindLockpick = true }
+    }
+    let ok = !tappedOnBad && !blindLockpick
+    results.append(TestRes(id: "C12", title: "CleanSellCar：過濾巨型靜止貨櫃半掛車與畫面邊緣過路車，絕不在空草地盲按 △ 或無鎖環亂轉 (R) 盯地板", passed: ok, detail: "tappedOnBad=\(tappedOnBad) blindLockpick=\(blindLockpick)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

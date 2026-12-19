@@ -362,7 +362,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         let confirmedSeated = (!standingOut && vlmDrv && inCarConfirmAcc >= 0.25)
             || (!standingOut && egoCar && inCarConfirmAcc >= 0.65)
         if confirmedSeated {
-            enterStartEngine(nowTs: input.nowTs, settleSec: (input.nowTs < boardingWaitUntil ? 2.2 : 0.25))
+            let boardingSettle: Double = (input.wantedStars >= 1) ? 1.35 : 2.2
+            enterStartEngine(nowTs: input.nowTs, settleSec: (input.nowTs < boardingWaitUntil ? boardingSettle : 0.25))
             return Output(phase: .startEngine, statusZh: "🚗 [Clean] 已確認入座車內 → 測試發動引擎", isInVehicle: true)
         }
         // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car!
@@ -416,6 +417,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
 
         // Priority 3: Active boarding animation wait after pressing △ near a parked car
+        // ONLY enter Stage-1 `.unlockDoor` on REAL visual evidence (neon-pink ring glow or locked-door OCR prompt)!
+        // NEVER blindly spin `(R)` into the dirt when standing on empty grass with zero lockpick ring!
         if input.nowTs < boardingWaitUntil {
             if input.ringGlow >= 0.010 {
                 enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
@@ -423,10 +426,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
             if input.motionEnergy < 0.008 {
                 boardingDoorStillAcc += dt
-                if boardingDoorStillAcc >= 1.8 && !input.vehicles.isEmpty {
-                    // Standing motionless beside a locked car without OCR prompt -> enter Stage-1 (R) sweep!
-                    enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
-                    return Output(phase: .unlockDoor, statusZh: "🔓 [Clean] 車門前靜止 1.8s → 主動進入階段1 (R) 掃描", isLockpicking: true)
+                if boardingDoorStillAcc >= 1.6 {
+                    // Stood motionless with no boarding animation and no lock ring -> exit wait early so we walk closer immediately!
+                    boardingWaitUntil = 0
+                    boardingDoorStillAcc = 0
                 }
             } else {
                 boardingDoorStillAcc = 0
@@ -434,17 +437,20 @@ public final class CleanSellCarController: @unchecked Sendable {
             return Output(phase: .findCar, statusZh: "🚗 [Clean] 等待上車/解鎖動畫中")
         }
 
-        // Priority 4: Track & approach best non-blacklisted parked vehicle
+        // Priority 4: Track & approach best non-blacklisted parked vehicle (ignore giant static semi-trailers!)
         let bestCar = input.vehicles
             .filter { v in
-                v.confidence >= 0.40 && v.w >= 0.08 && v.y2 >= 0.44
+                let isGiantSemiTrailer = (v.w >= 0.52 && v.h >= 0.42 && v.y < 0.22)
+                return !isGiantSemiTrailer
+                    && v.confidence >= 0.40 && v.w >= 0.08 && v.y2 >= 0.44
                     && !blacklistedSectors.contains(where: { abs($0.cx - v.cx) < 0.22 })
             }
             .max(by: { ($0.w * $0.h) < ($1.w * $1.h) })
 
         if let car = bestCar {
             let errX = max(-1.0, min(1.0, (car.cx - 0.50) * 2.2))
-            let closeToDoor = (car.w >= 0.24 || car.y2 >= 0.64)
+            // Require car to be BOTH centered in front of Jason AND genuinely close before tapping △!
+            let closeToDoor = abs(car.cx - 0.50) <= 0.25 && (car.w >= 0.30 || (car.w >= 0.22 && car.y2 >= 0.72))
             if closeToDoor && (input.nowTs - lastTriangleAt) >= 1.8 {
                 triangleAttemptsOnCar += 1
                 if triangleAttemptsOnCar >= 3 {
@@ -461,7 +467,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                     )
                 }
                 lastTriangleAt = input.nowTs
-                boardingWaitUntil = input.nowTs + 3.2
+                boardingWaitUntil = input.nowTs + 2.6
                 boardingDoorStillAcc = 0
                 return Output(
                     tapTriangle: true, phase: .findCar,
@@ -478,9 +484,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Priority 5: No car visible -> patrol along minimap road with Depth3D wall avoidance (ZERO □ vault!)
+        // Priority 5: No car visible -> patrol along minimap road with Depth3D wall/fence avoidance (avoid auto-vaulting fences!)
         triangleAttemptsOnCar = 0
-        if input.depthOpenC < 0.34 && input.nowTs >= avoidWallUntil {
+        if input.depthOpenC < 0.46 && input.nowTs >= avoidWallUntil {
             avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
             avoidWallUntil = input.nowTs + 1.4
         }
@@ -488,15 +494,15 @@ public final class CleanSellCarController: @unchecked Sendable {
             return Output(
                 lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -12000,
                 rx: Int16((avoidWallDir * 22000.0).rounded()),
-                holdCross: true, phase: .findCar,
-                statusZh: "🧱 [Clean] Depth3D 避牆轉向開闊處找車"
+                holdCross: false, phase: .findCar,
+                statusZh: "🧱 [Clean] Depth3D 避牆/圍欄轉向開闊馬路找車"
             )
         }
         let roadSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.55 + (input.depthOpenR - input.depthOpenL) * 0.45))
         return Output(
             lx: Int16((roadSteer * 24000.0).rounded()), ly: -31000,
             rx: Int16((roadSteer * 16000.0).rounded()),
-            holdCross: (sprintCounter % 18) < 13, phase: .findCar,
+            holdCross: (input.depthOpenC >= 0.58) && ((sprintCounter % 18) < 13), phase: .findCar,
             statusZh: "🏃 [Clean] 沿馬路奔跑尋找停放車輛"
         )
     }
