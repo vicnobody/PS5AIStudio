@@ -869,6 +869,64 @@ do {
     results.append(TestRes(id: "C7", title: "CleanSellCar：無 GPS 開闊直路以小地圖道路為主 (0.72)，不被右側高亮橋墩斜坡拉偏衝出馬路", passed: ok, detail: "lx=\(out.lx) r2=\(out.r2)"))
 }
 
+// C8: CleanSellCarController — Consecutive reverses escalate Attempt 1 (L2=185) -> Attempt 2 (L2=195, OPPOSITE steer!) even if Attempt 1 moved briefly, AND GPS left turn (-0.45) is NOT cancelled by open right grass!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 800.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var t = 800.0
+    var dir1: Int16 = 0
+    var l2_1: UInt8 = 0
+    var dir2: Int16 = 0
+    var l2_2: UInt8 = 0
+    // Trigger Attempt 1 (wall ahead), simulate 1.55s reverse moving (motion=0.03) + 0.95s rollout + immediate re-stall -> Attempt 2 MUST flip steering & raise L2 to 195!
+    for i in 0..<260 {
+        t += 0.02
+        let inRevMove = (i >= 45 && i <= 120)
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.25, depthOpenC: inRevMove ? 0.40 : 0.14, depthOpenR: 0.80, frontCollisionRisk: !inRevMove,
+            motionEnergy: inRevMove ? 0.030 : 0.003, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.45, gpsFarOffset: -0.45, gpsDistanceMeters: 1000.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if dir1 == 0 && o.l2 >= 180 { dir1 = o.lx; l2_1 = o.l2 }
+        else if dir1 != 0 && o.l2 >= 190 && dir2 == 0 { dir2 = o.lx; l2_2 = o.l2; break }
+    }
+    // Separate check: GPS left (-0.45) with right-side open grass (depthOpenL=0.20, depthOpenR=0.85, depthOpenC=0.60) MUST still steer strongly left!
+    let ctrl2 = CleanSellCarController()
+    ctrl2.resumeDrivingAfterMap(nowTs: 900.0)
+    var gpsOut = ctrl2.step(CleanSellCarController.Input(
+        nowTs: 900.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+        depthOpenL: 0.20, depthOpenC: 0.60, depthOpenR: 0.85, frontCollisionRisk: false,
+        motionEnergy: 0.035, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: -0.45, gpsFarOffset: -0.45, gpsDistanceMeters: 1000.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    for i in 2...8 {
+        gpsOut = ctrl2.step(CleanSellCarController.Input(
+            nowTs: 900.0 + Double(i) * 0.02, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.20, depthOpenC: 0.60, depthOpenR: 0.85, frontCollisionRisk: false,
+            motionEnergy: 0.035, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.45, gpsFarOffset: -0.45, gpsDistanceMeters: 1000.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+    }
+    let flipped = (dir1 != 0 && dir2 != 0 && (Int(dir1) * Int(dir2) < 0) && l2_1 == 185 && l2_2 == 195)
+    let gpsLeftOk = gpsOut.lx < -7000
+    let ok = flipped && gpsLeftOk
+    results.append(TestRes(id: "C8", title: "CleanSellCar：連續受困第 2 次倒車確實反轉方向並升級力道 (L2=185→195)；青綠 GPS 左轉不被右側草地開闊度抵銷", passed: ok, detail: "d1=\(dir1)(L2=\(l2_1)) d2=\(dir2)(L2=\(l2_2)) gpsLx=\(gpsOut.lx)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

@@ -724,10 +724,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             noRouteSince = 0
         }
 
-        // Track clean cruising progress to reset failed-reverse counter
+        // Track clean cruising progress to reset failed-reverse counter (ONLY after >= 2.5s of sustained forward cruising!)
         if !reverseActive && input.motionEnergy >= 0.016 && !input.gpsBurnoutStall {
             drivingClearAcc += dt
-            if drivingClearAcc >= 1.2 {
+            if drivingClearAcc >= 2.5 {
                 consecutiveFailedReverses = 0
             }
         } else {
@@ -736,18 +736,16 @@ public final class CleanSellCarController: @unchecked Sendable {
 
         // --- A. PROGRESSIVE 2-PHASE REVERSE-OUT ---
         // Attempt 1: L2=185, moderate steer ±24000 for 1.55s (0.6s shift + 0.95s clean 4-5m backout, clears curbs WITHOUT 180° drift spin!)
-        // Attempt 2+: L2=195 for 2.10s with OPPOSITE steer so wedged curbs/trees/parking stalls ALWAYS break free!
+        // Attempt 2+: L2=195 for 2.15s with OPPOSITE steer so wedged curbs/trees/parking stalls ALWAYS break free!
+        // NOTE: Do NOT reset `consecutiveFailedReverses` here just because reverse moved 1m — only 2.5s of clean forward cruising resets it!
         if reverseActive {
             let el = input.nowTs - reverseStartedAt
             if input.motionEnergy > reversePeakMotion { reversePeakMotion = input.motionEnergy }
-            let revPhaseEnd: Double = (consecutiveFailedReverses >= 2) ? 2.10 : 1.55
-            let phase2End: Double = revPhaseEnd + 0.85
+            let revPhaseEnd: Double = (consecutiveFailedReverses >= 2) ? 2.15 : 1.55
+            let phase2End: Double = revPhaseEnd + 0.95
             if el >= phase2End {
                 reverseActive = false
                 driveStuckAcc = 0.0
-                if reversePeakMotion >= 0.015 {
-                    consecutiveFailedReverses = 0
-                }
                 reversePeakMotion = 0.0
             }
             if el < revPhaseEnd {
@@ -832,18 +830,23 @@ public final class CleanSellCarController: @unchecked Sendable {
 
         let targetSteer: Double
         if hasActiveBanner {
-            let sideBlocked = (input.turnBannerSteer < -0.35 && input.depthOpenL < 0.30)
-                || (input.turnBannerSteer > 0.35 && input.depthOpenR < 0.30)
-            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.28) : 0.0
+            let sideBlocked = (input.turnBannerSteer < -0.35 && input.depthOpenL < 0.28)
+                || (input.turnBannerSteer > 0.35 && input.depthOpenR < 0.28)
+            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.22) : 0.0
             targetSteer = sideBlocked
-                ? max(-1.0, min(1.0, input.turnBannerSteer * 0.22 + gpsAssist + depthBias * 0.52))
-                : max(-1.0, min(1.0, input.turnBannerSteer * 0.58 + gpsAssist + depthBias * 0.14))
+                ? max(-1.0, min(1.0, input.turnBannerSteer * 0.25 + gpsAssist + depthBias * 0.50))
+                : max(-1.0, min(1.0, input.turnBannerSteer * 0.85 + gpsAssist + depthBias * 0.08))
         } else if hasPreBanner {
             let base = input.gpsDetected ? gpsLookahead : input.minimapRoadSteerX
-            targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.42 + base * 0.42 + depthBias * 0.16))
+            targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.45 + base * 0.45 + depthBias * 0.10))
         } else if input.gpsDetected {
+            // Boost GPS gain (1.25x) and cap depthBias when road ahead is open (>=35%) so bright right-side grass/embankments NEVER cancel a left GPS turn!
+            let gpsBoosted = max(-1.0, min(1.0, gpsLookahead * 1.25))
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.14) : 0.0
-            targetSteer = max(-1.0, min(1.0, gpsLookahead * 0.68 + esc + input.minimapRoadSteerX * 0.15 + depthBias * 0.17))
+            let openAhead = input.depthOpenC >= 0.35
+            targetSteer = openAhead
+                ? max(-1.0, min(1.0, gpsBoosted * 0.82 + esc + input.minimapRoadSteerX * 0.10 + depthBias * 0.08))
+                : max(-1.0, min(1.0, gpsBoosted * 0.58 + esc + depthBias * 0.32))
         } else {
             // When road straight ahead is open (depthOpenC >= 0.45), trust minimap road geometry (0.72)
             // and keep depthBias gentle (0.16) so bright concrete bridge embankments NEVER yank the car off the street!
