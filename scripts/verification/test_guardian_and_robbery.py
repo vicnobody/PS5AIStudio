@@ -18,6 +18,7 @@ SWIFT_SRCS = [
     NATIVE / "LightweightCVModules.swift",
     NATIVE / "VisionPreprocessor.swift",
     NATIVE / "TwoLayerIntentArchitecture.swift",
+    NATIVE / "CleanSellCarController.swift",
 ]
 
 TEST_MAIN = r'''
@@ -583,6 +584,198 @@ do {
     let revDeadReopen = QTEIgnitionAndSafetyPolicy.shouldReopenDeadEngineHotwire(inVehicle: true, engineStarted: true, inCooldown: false, throttleR2: 0, stationaryUnderThrottleSec: 1.9, motionEnergy: 0.003, depthOpenC: 0.60, brakeL2: 235)
     let ok = redPaintAbort && hardCapAbort && normalHoldOk && unlockedOk && revDeadReopen
     results.append(TestRes(id: "G40", title: "回歸防護：紅車烤漆/尾燈持續紅光 ≥4.5s 或 11.5s 硬上限強制熔斷（絕不盯紅車頂卡死 50s）；L2 倒車靜止 1.8s 亦重啟階段2點火", passed: ok, detail: "redPaint=\(redPaintAbort) cap11.5=\(hardCapAbort) holdOk=\(normalHoldOk) unlOk=\(unlockedOk) revReopen=\(revDeadReopen)"))
+}
+
+// C1: CleanSellCarController — Parked Red SUV nose-to-nose behind black van (Sell-Car #37 scene):
+// VLM says "正駕駛一輛紅色轎車", egoCar centered, blocking van ahead, neon-pink ringGlow=0.0 ->
+// MUST enter .startEngine, probe REVERSE (L2>=180, NOT R2 forward into van!), confirm motion -> enter .driveToDropOff reversing out!
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.50, w: 0.30, h: 0.44, confidence: 0.85)
+    let vanAhead = CleanSellCarController.VehicleBox(x: 0.46, y: 0.33, w: 0.16, h: 0.22, confidence: 0.80)
+    var t = 100.0
+    var enteredStart = false
+    var probedReverse = false
+    var enteredDrive = false
+    for i in 0..<120 {
+        t += 0.02
+        let moving = i >= 35 // once reverse probe fires, car backs out smoothly!
+        let out = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego, vanAhead],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛一輛紅色轎車，前方停著一輛黑色廂型車", ocrLines: [],
+            depthOpenL: 0.72, depthOpenC: 0.42, depthOpenR: 0.35, frontCollisionRisk: false,
+            motionEnergy: moving ? 0.032 : 0.002, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.30, gpsFarOffset: -0.40, gpsDistanceMeters: 1013.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if out.phase == .startEngine { enteredStart = true }
+        if out.phase == .startEngine && out.l2 >= 180 && out.r2 == 0 { probedReverse = true }
+        if out.phase == .driveToDropOff { enteredDrive = true; break }
+    }
+    let ok = enteredStart && probedReverse && enteredDrive
+    results.append(TestRes(id: "C1", title: "CleanSellCar：停車場紅車正前方有黑廂型車阻擋 → 直接確認入座→倒車測試引擎 (L2≥180)→無衝突倒出停車格", passed: ok, detail: "start=\(enteredStart) revProbe=\(probedReverse) drive=\(enteredDrive)"))
+}
+
+// C2: CleanSellCarController — Front-car obstacle while driving triggers crisp reverse-out within 0.75s (never pushing bumper for 12s!)
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    let vanAhead = CleanSellCarController.VehicleBox(x: 0.44, y: 0.34, w: 0.18, h: 0.22, confidence: 0.80)
+    var t = 200.0
+    // First get into .driveToDropOff on open road
+    for _ in 0..<80 {
+        t += 0.02
+        let out = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.035, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 800.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if out.phase == .driveToDropOff { break }
+    }
+    // Now a stopped car blocks the hood -> must trigger L2>=220 reverse within 0.8s!
+    var triggeredAt = -1.0
+    let tBlock = t
+    for _ in 0..<60 {
+        t += 0.02
+        let out = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego, vanAhead],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.75, depthOpenC: 0.45, depthOpenR: 0.35, frontCollisionRisk: false,
+            motionEnergy: 0.004, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 800.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if out.l2 >= 220 && out.r2 == 0 { triggeredAt = t - tBlock; break }
+    }
+    let ok = triggeredAt > 0 && triggeredAt <= 0.80
+    results.append(TestRes(id: "C2", title: "CleanSellCar：行駛中前方遇停放車輛阻擋 → 0.8s 內立即倒車甩頭 (L2≥220, R2=0)，不再頂車尾空轉 12 秒", passed: ok, detail: String(format: "triggeredAt=%.2fs", triggeredAt)))
+}
+
+// C3: CleanSellCarController — Full 4-state Bentley flow: "△ 複製鑰匙" -> Stage-1 Neon-Pink Unlock -> 3.4s Settle -> Dead-Engine Probe -> Stage-2 Bottom-Arc (R) Hotwire -> Confirmed Drive!
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.48, w: 0.36, h: 0.44, confidence: 0.85)
+    var t = 300.0
+    // 1. On foot sees "△ 複製鑰匙" -> presses △ and enters .unlockDoor
+    let o1 = ctrl.step(CleanSellCarController.Input(
+        nowTs: t, dt: 0.02, vehicles: [ego],
+        characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+        vlmObservation: "站在豪車旁", ocrLines: ["△ 複製鑰匙", "□ 破窗"],
+        depthOpenL: 0.6, depthOpenC: 0.5, depthOpenR: 0.6, frontCollisionRisk: false,
+        motionEnergy: 0.003, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let step1Ok = o1.tapTriangle && o1.phase == .unlockDoor
+    // 2. Stage-1 neon-pink glow holds 0.6s then drops -> transitions to .startEngine (with 3.4s settle)
+    var enteredStart = false
+    for i in 0..<80 {
+        t += 0.02
+        let glow = (i < 35) ? 0.035 : 0.0
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "", ocrLines: [],
+            depthOpenL: 0.6, depthOpenC: 0.7, depthOpenR: 0.6, frontCollisionRisk: false,
+            motionEnergy: 0.002, ringGlow: glow,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.phase == .startEngine { enteredStart = true; break }
+    }
+    // 3. Settle 3.4s + dead-engine probe 0.95s (motion=0.002) -> triggers Stage-2 (R) hotwire -> pink glow -> re-probe moving -> .driveToDropOff!
+    var sawHotwire = false
+    var reachedDrive = false
+    var hotwireTicks = 0
+    for _ in 0..<450 {
+        t += 0.02
+        let inHotwire = sawHotwire && hotwireTicks < 60
+        if sawHotwire { hotwireTicks += 1 }
+        let glow = (inHotwire && hotwireTicks < 30) ? 0.035 : 0.0
+        let movedAfterHotwire = (hotwireTicks >= 60)
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛豪車", ocrLines: [],
+            depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+            motionEnergy: movedAfterHotwire ? 0.035 : 0.002, ringGlow: glow,
+            gpsDetected: true, gpsNearOffset: 0.1, gpsFarOffset: 0.1, gpsDistanceMeters: 900.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.phase == .startEngine && o.isLockpicking { sawHotwire = true }
+        if o.phase == .driveToDropOff { reachedDrive = true; break }
+    }
+    let ok = step1Ok && enteredStart && sawHotwire && reachedDrive
+    results.append(TestRes(id: "C3", title: "CleanSellCar：四狀態一條龍（△ 複製鑰匙 → 粉紅環解鎖 → 關門等待 → 物理油門偵測死引擎 → 階段2點火 → 正式駕車）", passed: ok, detail: "s1=\(step1Ok) start=\(enteredStart) hotwire=\(sawHotwire) drive=\(reachedDrive)"))
+}
+
+// C4: CleanSellCarController — Turn banner ("左轉 40ft") steers left when open, avoids parked van when depthOpenL=0.18, and crawls at r2=90 within 34m of drop-off!
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var t = 400.0
+    for _ in 0..<80 {
+        t += 0.02
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+            motionEnergy: 0.035, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 500.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.phase == .driveToDropOff { break }
+    }
+    var turnOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: t + 0.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+        depthOpenL: 0.75, depthOpenC: 0.70, depthOpenR: 0.70, frontCollisionRisk: false,
+        motionEnergy: 0.03, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 300.0,
+        turnBannerSteer: -1.0, turnBannerFeet: 40.0, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    for _ in 0..<5 {
+        t += 0.02
+        turnOut = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.75, depthOpenC: 0.70, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.03, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 300.0,
+            turnBannerSteer: -1.0, turnBannerFeet: 40.0, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+    }
+    t += 0.02
+    let arrOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: t, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+        depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+        motionEnergy: 0.025, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0.05, gpsFarOffset: 0.05, gpsDistanceMeters: 22.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let ok = turnOut.lx < -12000 && turnOut.r2 == 104 && arrOut.r2 == 90
+    results.append(TestRes(id: "C4", title: "CleanSellCar：HUD「左轉 40ft」強左切降速 (r2=104)；距蘭迪 ≤34m 緩進交車 (r2=90)", passed: ok, detail: "turn=(lx:\(turnOut.lx),r2:\(turnOut.r2)) arr=(r2:\(arrOut.r2))"))
 }
 
 let enc = JSONEncoder()

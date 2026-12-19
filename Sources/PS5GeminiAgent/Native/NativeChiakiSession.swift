@@ -109,6 +109,8 @@ public final class NativePS5StudioModel: ObservableObject {
     private var sellCarR1Scanner = SellCarR1ScanPolicy()
     private var carTrappedTracker = CarTrappedCompoundTracker()
     private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
+    private let cleanSellCarController = CleanSellCarController()
+    private var lastCleanSellCarTickAt: TimeInterval = 0
     private var lastSellCarDropOffMapAt: TimeInterval = 0
     private var sellCarNoRouteSince: TimeInterval = 0
     // Live 3Hz bottom-left GTA 6 Turn-by-Turn HUD Banner ("左轉 40 英尺" / "右轉 18 英尺" / "左迴轉 61 英尺")
@@ -1676,6 +1678,8 @@ public final class NativePS5StudioModel: ObservableObject {
         recentIntentEvents = []
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        cleanSellCarController.reset()
+        lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
         rightLockpickController.reset(startingAngle: rightRotateAngle)
@@ -1994,6 +1998,8 @@ public final class NativePS5StudioModel: ObservableObject {
         recentIntentEvents = []
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        cleanSellCarController.reset()
+        lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
         rightLockpickController.reset(startingAngle: rightRotateAngle)
@@ -2843,7 +2849,7 @@ public final class NativePS5StudioModel: ObservableObject {
         // - Carjacking / grappling mash □ Square (15 Hz rapid tap)
         // - Slim Jim / Safe Dial L/R 360° sweep + 16ms red-glow instant freeze
         // - Key Cloner signal alignment
-        if !moduleToggles.enableP1QTE {
+        if !moduleToggles.enableP1QTE || v2GoalMode == "sell_car" {
             if isQTEActive {
                 activeQTEType = "none"
                 qteHoldUntil = 0
@@ -5855,6 +5861,123 @@ public final class NativePS5StudioModel: ObservableObject {
             perceptionScheduler.triggerBurst(duration: 1.0)
         }
 
+        // --- SINGLE-OWNER 4-STATE CLEAN SELL-CAR CONTROLLER (Zero Multi-Layer Fighting!) ---
+        // When `v2GoalMode == "sell_car"` is active during live gameplay, `CleanSellCarController` holds
+        // EXCLUSIVE ownership of DualSense output (findCar -> unlockDoor -> startEngine -> driveToDropOff),
+        // bypassing all 5 conflicting legacy layers (V2 Atomic, Legacy QTE, CarTrapped, UnifiedS0, Curriculum)!
+        // Human physical DualSense takeover right below still preempts everything cleanly.
+        if v2GoalMode == "sell_car"
+            && isAIRunning
+            && !isHumanTakingOver
+            && !hasManualRemoteInputNow
+            && !isSettingMapWaypoint
+            && !isReturningToGTA6
+            && !swimOut.isSwimming
+            && !liveHasMapMenuOCR
+            && activeBranch != .menuOCR
+            && activeBranch != .cutsceneDialogue {
+            let dtClean = lastCleanSellCarTickAt > 0 ? min(0.10, max(0.005, nowTick - lastCleanSellCarTickAt)) : (1.0 / 60.0)
+            lastCleanSellCarTickAt = nowTick
+            // Keep 3Hz native GTA 6 Turn-by-Turn HUD Banner OCR alive while driving to drop-off!
+            if cleanSellCarController.phase == .driveToDropOff && !turnBannerScanInFlight && (nowTick - lastTurnBannerScanAt) >= 0.33,
+               let pbTurnC = decoder.latestPixelBuffer() {
+                lastTurnBannerScanAt = nowTick
+                turnBannerScanInFlight = true
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let req = VNRecognizeTextRequest()
+                    req.recognitionLevel = .accurate
+                    req.recognitionLanguages = ["zh-Hant", "en-US"]
+                    req.usesLanguageCorrection = false
+                    req.minimumTextHeight = 0.012
+                    req.regionOfInterest = CGRect(x: 0.01, y: 0.14, width: 0.25, height: 0.24)
+                    let handler = VNImageRequestHandler(cvPixelBuffer: pbTurnC, orientation: .up, options: [:])
+                    try? handler.perform([req])
+                    let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                    let parsed = GTA6TurnBannerParser.parse(ocrLines: lines)
+                    let finishedAt = Date().timeIntervalSinceReferenceDate
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.turnBannerScanInFlight = false
+                        if let p = parsed {
+                            self.lastTurnBanner = p
+                            self.lastTurnBannerAt = finishedAt
+                        }
+                    }
+                }
+            }
+            let freshBannerClean: GTA6TurnBanner? = (cleanSellCarController.phase == .driveToDropOff && lastTurnBannerAt > 0 && (nowTick - lastTurnBannerAt) <= 1.15)
+                ? lastTurnBanner
+                : nil
+            let cleanBurnoutNow = drivingGPSBurnoutTracker.update(
+                now: nowTick,
+                inVehicle: cleanSellCarController.phase == .driveToDropOff,
+                throttleR2: lastAppliedR2,
+                gpsDistM: filteredRobDistM
+            )
+            let cleanVehicles: [CleanSellCarController.VehicleBox] = lastANE.detectedObjects.compactMap { obj in
+                guard obj.isVehicle else { return nil }
+                return CleanSellCarController.VehicleBox(x: obj.x, y: obj.y, w: obj.w, h: obj.h, confidence: obj.confidence)
+            }
+            let cleanOut = cleanSellCarController.step(CleanSellCarController.Input(
+                nowTs: nowTick,
+                dt: dtClean,
+                vehicles: cleanVehicles,
+                characterDetected: lastANE.characterDetected,
+                characterCenterX: lastANE.characterCenterX,
+                characterBoxH: lastANE.characterBoxH,
+                vlmObservation: localMetaObservation,
+                ocrLines: lastANE.allOCRTexts,
+                depthOpenL: lastANE.depthAvailable ? lastANE.depthLeftOpen : liveCV.forwardLeftOpen,
+                depthOpenC: lastANE.depthAvailable ? lastANE.depthCenterOpen : liveCV.forwardCenterOpen,
+                depthOpenR: lastANE.depthAvailable ? lastANE.depthRightOpen : liveCV.forwardRightOpen,
+                frontCollisionRisk: lastANE.frontCollisionRisk,
+                motionEnergy: max(latestSwiftS0MotionEnergy, liveCV.pixelDiff),
+                ringGlow: liveCV.redGlowRatio,
+                gpsDetected: liveCV.gpsDetected,
+                gpsNearOffset: liveCV.nearOffset,
+                gpsFarOffset: liveCV.farOffset,
+                gpsDistanceMeters: filteredRobDistM,
+                turnBannerSteer: freshBannerClean?.steerBias ?? 0.0,
+                turnBannerFeet: freshBannerClean?.distanceFeet ?? 9999.0,
+                minimapRoadSteerX: liveCV.minimapRoadSteerX,
+                wantedStars: hudWantedStars,
+                policeZoneRatio: liveCV.policeZoneRatio,
+                policeEscapeSteerX: liveCV.policeEscapeSteerX,
+                gpsBurnoutStall: cleanBurnoutNow
+            ))
+            lx = cleanOut.lx
+            ly = cleanOut.ly
+            rx = cleanOut.rx
+            ry = cleanOut.ry
+            r2 = cleanOut.r2
+            l2 = cleanOut.l2
+            buttons = 0
+            currentKeys.removeAll()
+            if cleanOut.tapTriangle {
+                buttons |= UInt32(CB_BTN_TRIANGLE)
+                currentKeys.insert("triangle")
+                activeKeyExpirations["triangle"] = now.addingTimeInterval(0.28)
+            }
+            if cleanOut.holdCross {
+                buttons |= UInt32(CB_BTN_CROSS)
+                currentKeys.insert("cross")
+            }
+            if currentDecisionSource != cleanOut.statusZh {
+                currentDecisionSource = cleanOut.statusZh
+            }
+            let nextCleanGate = cleanOut.isInVehicle
+                ? "🚗 CleanSellCar 專控載具（\(cleanOut.phase.rawValue)）"
+                : (cleanOut.isLockpicking ? "🔓 CleanSellCar 專控解鎖（\(cleanOut.phase.rawValue)）" : "🚶 CleanSellCar 專控步行（\(cleanOut.phase.rawValue)）")
+            if r2GateReason != nextCleanGate { r2GateReason = nextCleanGate }
+            if r2GateBlocked != !cleanOut.isInVehicle { r2GateBlocked = !cleanOut.isInVehicle }
+            if cleanOut.requestMapDropOff {
+                startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
+                appendTimeline(source: "🚗 [Clean] 自動標記賣車點", detail: "已發動駕車且 4s 無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」（完成後自動恢復 AI）")
+            }
+        } else {
+            lastCleanSellCarTickAt = nowTick
+        }
+
         // --- HIGHEST PRIORITY: Physical DualSense Controller Passthrough & Human Takeover ---
         let nowTs = now.timeIntervalSinceReferenceDate
         let pad = physicalGamepad.poll()
@@ -6618,6 +6741,8 @@ public final class NativePS5StudioModel: ObservableObject {
         recentIntentEvents = []
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        cleanSellCarController.reset()
+        lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
         let initialIntent: AtomicIntentID = (v2GoalMode == "sell_car") ? .scanCarWaink : ((v2GoalMode == "rob_store") ? .mapFindStore : .walkExplore)
         activeAtomicIntent = initialIntent
@@ -6638,6 +6763,8 @@ public final class NativePS5StudioModel: ObservableObject {
         robDepthAvoider.reset()
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        cleanSellCarController.reset()
+        lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
         lastRobArrivalExitAt = 0

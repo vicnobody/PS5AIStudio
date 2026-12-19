@@ -826,11 +826,12 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             return policeCentroidY < 0.25 ? (policeCentroidX >= 0 ? -0.85 : 0.85) : 0.0
         }()
 
-        // 2. High-precision Center Lock-Ring & QTE Detector (44x32 dense Red-Glow + PlayStation □ Square QTE
-        //    + Geometric Rose-Pink Donut Detector calibrated on real PS5 GTA 6 Slim Jim frames)
-        let cx0 = Int(Double(w) * 0.24), cw = Int(Double(w) * 0.52)
-        let cy0 = Int(Double(h) * 0.22), ch = Int(Double(h) * 0.60)
-        var redGlowScore = 0.0
+        // 2. High-precision Center Lock-Ring & QTE Detector (44x32 Vice-City Neon-Pink Ring + PlayStation □ Square QTE
+        //    + Geometric Rose-Pink Donut Detector calibrated offline across real PS5 GTA 6 proof videos:
+        //    Bentley pink ring = R:235 G:155 B:189 (B-G=+34) -> 1.03% hit; Red SUV roof paint = R:212 G:100 B:96 (B-G=-1) -> 0.00%!)
+        let cx0 = Int(Double(w) * 0.30), cw = Int(Double(w) * 0.40)
+        let cy0 = Int(Double(h) * 0.26), ch = Int(Double(h) * 0.48)
+        var neonPinkCount = 0
         var squarePinkCount = 0
         let gridCols = 44, gridRows = 32
         let totalSamples = Double(gridCols * gridRows)
@@ -841,16 +842,16 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                 let px = min(w - 1, cx0 + (sx * cw) / gridCols)
                 let off = px * 4
                 let b = Int(rowPtr[off]), g = Int(rowPtr[off + 1]), r = Int(rowPtr[off + 2])
-                // Continuous red-dominance score (catches warm orange-red approach AND bright red sweet-spot!)
-                if r > 165 && (r - g) > 75 && (r - b) > 75 {
-                    let intensity = Double(min(r - g, r - b)) / 180.0
-                    redGlowScore += min(1.0, intensity)
+                // Vice-City Neon Rose-Pink Lockpick / Key-Cloner sweet-spot ring (B > G + 25, immune to warm red car paint & tail-lights!)
+                if r >= 185 && b >= 135 && (r - g) >= 45 && (b - g) >= 25 {
+                    neonPinkCount += 1
                 }
                 // PlayStation □ Square button signature magenta/pink glow
                 if r > 175 && b > 150 && g < 120 && abs(r - b) < 80 { squarePinkCount += 1 }
             }
         }
-        let baseRedGlowRatio = redGlowScore / totalSamples
+        // Scale so 0.45% neon-pink ring -> ~0.025 (triggers LockpickPrecisionController.lockedHold), while red car paint = 0.000!
+        let baseRedGlowRatio = min(0.10, (Double(neonPinkCount) / totalSamples) * 4.5)
 
         // 2b. Tight screen-center geometric rose-pink donut detector (x=0.42..0.58, y=0.40..0.60):
         //     Matches GTA 6 Slim Jim lockpick indicator (bright rose-white ring enclosing a darker rose-pink center dot

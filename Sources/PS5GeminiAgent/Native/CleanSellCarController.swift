@@ -1,0 +1,842 @@
+import Foundation
+
+/// Single-owner, 4-state deterministic controller for GTA 6 `sell_car` missions.
+/// Eliminates multi-layer gamepad fighting (V2 Atomic vs Legacy QTE vs CarTrapped vs UnifiedS0 vs Curriculum)
+/// by holding exclusive ownership of DualSense output across 4 explicit, physically-verified states:
+///   1. `.findCar`       — Walk/run to nearest valid parked car (zero □ window smash / zero 0★ vault), press △
+///   2. `.unlockDoor`    — Stage-1 `(R)` Lockpick / Key-Cloner using Vice-City Neon-Pink Ring (immune to red car paint!)
+///   3. `.startEngine`   — Physical 0.95s throttle/reverse motion probe + Stage-2 `(R)` bottom-arc hotwire if unstarted
+///   4. `.driveToDropOff`— Front-car + Depth3D reverse-out + GTA 6 Turn-by-Turn HUD Banner + Teal GPS cruise to 蘭迪/摩西
+public final class CleanSellCarController: @unchecked Sendable {
+
+    public enum Phase: String, Sendable, Equatable {
+        case findCar = "find_car"
+        case unlockDoor = "unlock_door"
+        case startEngine = "start_engine"
+        case driveToDropOff = "drive_to_dropoff"
+    }
+
+    public struct VehicleBox: Sendable, Equatable {
+        public let x: Double
+        public let y: Double
+        public let w: Double
+        public let h: Double
+        public let confidence: Double
+        public var cx: Double { x + w * 0.5 }
+        public var y2: Double { y + h }
+        public init(x: Double, y: Double, w: Double, h: Double, confidence: Double) {
+            self.x = x; self.y = y; self.w = w; self.h = h; self.confidence = confidence
+        }
+    }
+
+    public struct Input: Sendable {
+        public let nowTs: TimeInterval
+        public let dt: Double
+        // Vehicle & protagonist perception
+        public let vehicles: [VehicleBox]
+        public let characterDetected: Bool
+        public let characterCenterX: Double
+        public let characterBoxH: Double
+        public let vlmObservation: String
+        public let ocrLines: [String]
+        // Depth & motion
+        public let depthOpenL: Double
+        public let depthOpenC: Double
+        public let depthOpenR: Double
+        public let frontCollisionRisk: Bool
+        public let motionEnergy: Double
+        // Neon-pink / donut lockpick ring glow (immune to warm red car paint!)
+        public let ringGlow: Double
+        // Navigation & threat
+        public let gpsDetected: Bool
+        public let gpsNearOffset: Double
+        public let gpsFarOffset: Double
+        public let gpsDistanceMeters: Double?
+        public let turnBannerSteer: Double
+        public let turnBannerFeet: Double
+        public let minimapRoadSteerX: Double
+        public let wantedStars: Int
+        public let policeZoneRatio: Double
+        public let policeEscapeSteerX: Double
+        public let gpsBurnoutStall: Bool
+
+        public init(
+            nowTs: TimeInterval,
+            dt: Double,
+            vehicles: [VehicleBox],
+            characterDetected: Bool,
+            characterCenterX: Double,
+            characterBoxH: Double,
+            vlmObservation: String,
+            ocrLines: [String],
+            depthOpenL: Double,
+            depthOpenC: Double,
+            depthOpenR: Double,
+            frontCollisionRisk: Bool,
+            motionEnergy: Double,
+            ringGlow: Double,
+            gpsDetected: Bool,
+            gpsNearOffset: Double,
+            gpsFarOffset: Double,
+            gpsDistanceMeters: Double?,
+            turnBannerSteer: Double,
+            turnBannerFeet: Double,
+            minimapRoadSteerX: Double,
+            wantedStars: Int,
+            policeZoneRatio: Double,
+            policeEscapeSteerX: Double,
+            gpsBurnoutStall: Bool
+        ) {
+            self.nowTs = nowTs
+            self.dt = dt
+            self.vehicles = vehicles
+            self.characterDetected = characterDetected
+            self.characterCenterX = characterCenterX
+            self.characterBoxH = characterBoxH
+            self.vlmObservation = vlmObservation
+            self.ocrLines = ocrLines
+            self.depthOpenL = depthOpenL
+            self.depthOpenC = depthOpenC
+            self.depthOpenR = depthOpenR
+            self.frontCollisionRisk = frontCollisionRisk
+            self.motionEnergy = motionEnergy
+            self.ringGlow = ringGlow
+            self.gpsDetected = gpsDetected
+            self.gpsNearOffset = gpsNearOffset
+            self.gpsFarOffset = gpsFarOffset
+            self.gpsDistanceMeters = gpsDistanceMeters
+            self.turnBannerSteer = turnBannerSteer
+            self.turnBannerFeet = turnBannerFeet
+            self.minimapRoadSteerX = minimapRoadSteerX
+            self.wantedStars = wantedStars
+            self.policeZoneRatio = policeZoneRatio
+            self.policeEscapeSteerX = policeEscapeSteerX
+            self.gpsBurnoutStall = gpsBurnoutStall
+        }
+    }
+
+    public struct Output: Sendable, Equatable {
+        public let lx: Int16
+        public let ly: Int16
+        public let rx: Int16
+        public let ry: Int16
+        public let r2: UInt8
+        public let l2: UInt8
+        public let tapTriangle: Bool
+        public let holdCross: Bool
+        public let phase: Phase
+        public let statusZh: String
+        public let requestMapDropOff: Bool
+        public let isInVehicle: Bool
+        public let isLockpicking: Bool
+
+        public init(
+            lx: Int16 = 0,
+            ly: Int16 = 0,
+            rx: Int16 = 0,
+            ry: Int16 = 0,
+            r2: UInt8 = 0,
+            l2: UInt8 = 0,
+            tapTriangle: Bool = false,
+            holdCross: Bool = false,
+            phase: Phase,
+            statusZh: String,
+            requestMapDropOff: Bool = false,
+            isInVehicle: Bool = false,
+            isLockpicking: Bool = false
+        ) {
+            self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
+            self.r2 = r2; self.l2 = l2
+            self.tapTriangle = tapTriangle; self.holdCross = holdCross
+            self.phase = phase; self.statusZh = statusZh
+            self.requestMapDropOff = requestMapDropOff
+            self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
+        }
+    }
+
+    // State machine internals
+    public private(set) var phase: Phase = .findCar
+    private var phaseStartedAt: TimeInterval = 0
+    private var inCarConfirmAcc: Double = 0
+    private var onFootConfirmAcc: Double = 0
+    private var sprintCounter: Int = 0
+
+    // Find-car internals
+    private var lastTriangleAt: TimeInterval = 0
+    private var boardingWaitUntil: TimeInterval = 0
+    private var boardingDoorStillAcc: Double = 0
+    private var triangleAttemptsOnCar: Int = 0
+    private var blacklistedSectors: [(cx: Double, expiresAt: TimeInterval)] = []
+    private var cameraLiftUntil: TimeInterval = 0
+    private var avoidWallDir: Double = 1.0
+    private var avoidWallUntil: TimeInterval = 0
+
+    // Stage-1 & Stage-2 Lockpick / Hotwire internals
+    private var lockpickCtrl = LockpickPrecisionController()
+    private var sweetSpotHoldSec: Double = 0
+    private var postGlowDropSec: Double = 0
+
+    // Start-engine probe internals
+    private var doorSettleUntil: TimeInterval = 0
+    private var engineProbeStartedAt: TimeInterval = 0
+    private var engineProbeMovingAcc: Double = 0
+    private var engineHotwireActive: Bool = false
+    private var engineHotwireStartedAt: TimeInterval = 0
+    private var engineProbeFailures: Int = 0
+
+    // Driving & Reverse-Out internals
+    private var smoothedSteer: Double = 0.0
+    private var driveStuckAcc: Double = 0.0
+    private var reverseActive: Bool = false
+    private var reverseStartedAt: TimeInterval = 0
+    private var reverseDir: Double = -1.0
+    private var reversePeakMotion: Double = 0.0
+    private var consecutiveFailedReverses: Int = 0
+    private var drivingClearAcc: Double = 0.0
+    private var noRouteSince: TimeInterval = 0
+    private var lastMapRequestAt: TimeInterval = -999.0
+
+    public init() {}
+
+    public func reset() {
+        phase = .findCar
+        phaseStartedAt = 0
+        inCarConfirmAcc = 0
+        onFootConfirmAcc = 0
+        sprintCounter = 0
+        lastTriangleAt = 0
+        boardingWaitUntil = 0
+        boardingDoorStillAcc = 0
+        triangleAttemptsOnCar = 0
+        blacklistedSectors.removeAll()
+        cameraLiftUntil = 0
+        avoidWallDir = 1.0
+        avoidWallUntil = 0
+        lockpickCtrl.reset(startingAngle: 0)
+        sweetSpotHoldSec = 0
+        postGlowDropSec = 0
+        doorSettleUntil = 0
+        engineProbeStartedAt = 0
+        engineProbeMovingAcc = 0
+        engineHotwireActive = false
+        engineHotwireStartedAt = 0
+        engineProbeFailures = 0
+        smoothedSteer = 0.0
+        driveStuckAcc = 0.0
+        reverseActive = false
+        reverseStartedAt = 0
+        reverseDir = -1.0
+        reversePeakMotion = 0.0
+        consecutiveFailedReverses = 0
+        drivingClearAcc = 0.0
+        noRouteSince = 0
+        lastMapRequestAt = -999.0
+    }
+
+    // MARK: - Pure Perception Helpers (Deterministic & Unit-Tested)
+
+    public static func isVLMDriving(_ obs: String) -> Bool {
+        obs.contains("正在駕駛") || obs.contains("正駕駛")
+            || obs.contains("駕駛一輛") || obs.contains("駕駛汽車")
+            || obs.contains("正在開車") || obs.contains("駕駛座")
+            || obs.contains("車內")
+    }
+
+    public static func isStandingOutside(_ input: Input) -> Bool {
+        input.characterDetected
+            && input.characterBoxH >= 0.28
+            && input.characterCenterX >= 0.30
+            && input.characterCenterX <= 0.70
+    }
+
+    public static func hasCenteredEgoVehicle(_ vehicles: [VehicleBox]) -> Bool {
+        vehicles.contains { v in
+            v.confidence >= 0.38
+                && v.w >= 0.22 && v.w <= 0.90
+                && v.h >= 0.16
+                && v.cx >= 0.30 && v.cx <= 0.70
+                && v.y2 >= 0.78
+        }
+    }
+
+    /// Detects a parked/stopped car directly in front of our ego vehicle's hood (e.g. parked nose-to-nose against a van in a parking lot!)
+    /// Ego car occupies the lower center (`y2 >= 0.78`), while a blocking vehicle ahead sits in the mid-center band (`y2 in 0.42..0.76`).
+    public static func hasBlockingVehicleAhead(_ vehicles: [VehicleBox]) -> Bool {
+        vehicles.contains { v in
+            v.confidence >= 0.38
+                && v.cx >= 0.34 && v.cx <= 0.66
+                && v.y >= 0.22 && v.y <= 0.56
+                && v.y2 >= 0.44 && v.y2 <= 0.76
+                && v.w >= 0.13
+        }
+    }
+
+    public static func hasLockedDoorPrompt(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        let lower = joined.lowercased()
+        return joined.contains("複製鑰匙") || joined.contains("勾門鎖")
+            || joined.contains("門鎖") || joined.contains("破窗")
+            || lower.contains("lockpick") || lower.contains("break window")
+    }
+
+    public static func isHoodOrTrunkPrompt(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        guard !hasLockedDoorPrompt(ocrLines) else { return false }
+        return joined.contains("打開") || joined.contains("關閉") || joined.contains("引擎蓋") || joined.contains("後車廂")
+    }
+
+    // MARK: - Main 60Hz Step
+
+    public func step(_ input: Input) -> Output {
+        let dt = max(0.005, min(0.10, input.dt))
+        if phaseStartedAt <= 0 { phaseStartedAt = input.nowTs }
+        blacklistedSectors.removeAll { $0.expiresAt <= input.nowTs }
+        sprintCounter += 1
+
+        let standingOut = Self.isStandingOutside(input)
+        let egoCar = Self.hasCenteredEgoVehicle(input.vehicles)
+        let vlmDrv = Self.isVLMDriving(input.vlmObservation)
+
+        // Track clean, debounced in-vehicle vs on-foot confirmation
+        if !standingOut && (egoCar || vlmDrv) {
+            inCarConfirmAcc = min(5.0, inCarConfirmAcc + dt)
+            onFootConfirmAcc = 0
+        } else if standingOut {
+            onFootConfirmAcc = min(5.0, onFootConfirmAcc + dt)
+            inCarConfirmAcc = 0
+        } else {
+            inCarConfirmAcc = max(0, inCarConfirmAcc - dt * 0.5)
+            onFootConfirmAcc = max(0, onFootConfirmAcc - dt * 0.5)
+        }
+
+        switch phase {
+        case .findCar:
+            return stepFindCar(input, dt: dt, standingOut: standingOut, egoCar: egoCar, vlmDrv: vlmDrv)
+        case .unlockDoor:
+            return stepUnlockDoor(input, dt: dt)
+        case .startEngine:
+            return stepStartEngine(input, dt: dt, standingOut: standingOut)
+        case .driveToDropOff:
+            return stepDriveToDropOff(input, dt: dt, standingOut: standingOut)
+        }
+    }
+
+    // MARK: - STATE 1: FIND & BOARD CAR (ON FOOT)
+
+    private func stepFindCar(_ input: Input, dt: Double, standingOut: Bool, egoCar: Bool, vlmDrv: Bool) -> Output {
+        // Already seated inside a car (e.g. mission started inside parked car, or boarding finished!)
+        let confirmedSeated = (!standingOut && vlmDrv && inCarConfirmAcc >= 0.25)
+            || (!standingOut && egoCar && inCarConfirmAcc >= 0.65)
+        if confirmedSeated {
+            enterStartEngine(nowTs: input.nowTs, settleSec: (input.nowTs < boardingWaitUntil ? 2.2 : 0.25))
+            return Output(phase: .startEngine, statusZh: "🚗 [Clean] 已確認入座車內 → 測試發動引擎", isInVehicle: true)
+        }
+        // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car!
+        if !standingOut && (vlmDrv || egoCar) && !Self.hasLockedDoorPrompt(input.ocrLines) {
+            return Output(phase: .findCar, statusZh: "🚗 [Clean] 確認是否已在車內（暫停 △ 防誤下車）", isInVehicle: true)
+        }
+
+        // Camera horizon lift after an aborted lockpick so Jason looks forward instead of at the pavement
+        if input.nowTs < cameraLiftUntil {
+            return Output(
+                lx: 0, ly: -18000, rx: 0, ry: -20000,
+                holdCross: true, phase: .findCar,
+                statusZh: "📷 [Clean] 視角回正並離開原車"
+            )
+        }
+
+        // Priority 1: Locked door prompt ("△ 複製鑰匙 / △ 勾門鎖 / □ 破窗") -> press △ ONCE & enter Stage-1 `.unlockDoor`!
+        if Self.hasLockedDoorPrompt(input.ocrLines) {
+            if (input.nowTs - lastTriangleAt) >= 1.4 {
+                lastTriangleAt = input.nowTs
+                enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                return Output(
+                    tapTriangle: true, phase: .unlockDoor,
+                    statusZh: "🔓 [Clean] 偵測鎖車門提示 → 按 △ 進入無聲解鎖/複製鑰匙",
+                    isLockpicking: true
+                )
+            }
+            return Output(phase: .findCar, statusZh: "🔓 [Clean] 鎖定車門準備解鎖")
+        }
+
+        // Priority 2: Hood/trunk "打開/關閉" prompt -> sidestep around to driver's door (NEVER pop hood!)
+        if Self.isHoodOrTrunkPrompt(input.ocrLines) {
+            let side: Double = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+            return Output(
+                lx: Int16((side * 27000.0).rounded()), ly: -12000,
+                rx: Int16((-side * 12000.0).rounded()),
+                phase: .findCar,
+                statusZh: "🚪 [Clean] 避開引擎蓋「打開」→ 側繞至駕駛座車門"
+            )
+        }
+
+        // Priority 3: Active boarding animation wait after pressing △ near a parked car
+        if input.nowTs < boardingWaitUntil {
+            if input.ringGlow >= 0.010 {
+                enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                return Output(phase: .unlockDoor, statusZh: "🔓 [Clean] 偵測鎖環粉紅光 → 進入階段1解鎖", isLockpicking: true)
+            }
+            if input.motionEnergy < 0.008 {
+                boardingDoorStillAcc += dt
+                if boardingDoorStillAcc >= 1.8 && !input.vehicles.isEmpty {
+                    // Standing motionless beside a locked car without OCR prompt -> enter Stage-1 (R) sweep!
+                    enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                    return Output(phase: .unlockDoor, statusZh: "🔓 [Clean] 車門前靜止 1.8s → 主動進入階段1 (R) 掃描", isLockpicking: true)
+                }
+            } else {
+                boardingDoorStillAcc = 0
+            }
+            return Output(phase: .findCar, statusZh: "🚗 [Clean] 等待上車/解鎖動畫中")
+        }
+
+        // Priority 4: Track & approach best non-blacklisted parked vehicle
+        let bestCar = input.vehicles
+            .filter { v in
+                v.confidence >= 0.40 && v.w >= 0.08 && v.y2 >= 0.44
+                    && !blacklistedSectors.contains(where: { abs($0.cx - v.cx) < 0.22 })
+            }
+            .max(by: { ($0.w * $0.h) < ($1.w * $1.h) })
+
+        if let car = bestCar {
+            let errX = max(-1.0, min(1.0, (car.cx - 0.50) * 2.2))
+            let closeToDoor = (car.w >= 0.24 || car.y2 >= 0.64)
+            if closeToDoor && (input.nowTs - lastTriangleAt) >= 1.8 {
+                triangleAttemptsOnCar += 1
+                if triangleAttemptsOnCar >= 3 {
+                    // Unreachable / prop vehicle -> blacklist and move on!
+                    blacklistedSectors.append((cx: car.cx, expiresAt: input.nowTs + 25.0))
+                    triangleAttemptsOnCar = 0
+                    avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+                    avoidWallUntil = input.nowTs + 2.0
+                    return Output(
+                        lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -28000,
+                        rx: Int16((avoidWallDir * 16000.0).rounded()),
+                        holdCross: true, phase: .findCar,
+                        statusZh: "🚧 [Clean] 此車無法互動 → 封鎖並改找下一台"
+                    )
+                }
+                lastTriangleAt = input.nowTs
+                boardingWaitUntil = input.nowTs + 3.2
+                boardingDoorStillAcc = 0
+                return Output(
+                    tapTriangle: true, phase: .findCar,
+                    statusZh: "🚗 [Clean] 貼近車門 (w=\(Int(car.w * 100))%) → 按 △ 上車"
+                )
+            }
+            let lxCmd = Int16((errX * 26000.0).rounded())
+            let rxCmd = Int16((errX * 16000.0).rounded())
+            let runNow = (car.w < 0.22) && ((sprintCounter % 18) < 13)
+            return Output(
+                lx: lxCmd, ly: -30000, rx: rxCmd, ry: 0,
+                holdCross: runNow, phase: .findCar,
+                statusZh: "🏃 [Clean] 鎖定車輛逼近 (w=\(Int(car.w * 100))%, err=\(String(format: "%+.2f", errX)))"
+            )
+        }
+
+        // Priority 5: No car visible -> patrol along minimap road with Depth3D wall avoidance (ZERO □ vault!)
+        triangleAttemptsOnCar = 0
+        if input.depthOpenC < 0.34 && input.nowTs >= avoidWallUntil {
+            avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+            avoidWallUntil = input.nowTs + 1.4
+        }
+        if input.nowTs < avoidWallUntil {
+            return Output(
+                lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -12000,
+                rx: Int16((avoidWallDir * 22000.0).rounded()),
+                holdCross: true, phase: .findCar,
+                statusZh: "🧱 [Clean] Depth3D 避牆轉向開闊處找車"
+            )
+        }
+        let roadSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.55 + (input.depthOpenR - input.depthOpenL) * 0.45))
+        return Output(
+            lx: Int16((roadSteer * 24000.0).rounded()), ly: -31000,
+            rx: Int16((roadSteer * 16000.0).rounded()),
+            holdCross: (sprintCounter % 18) < 13, phase: .findCar,
+            statusZh: "🏃 [Clean] 沿馬路奔跑尋找停放車輛"
+        )
+    }
+
+    // MARK: - STATE 2: STAGE-1 DOOR UNLOCK / KEY-CLONER
+
+    private func enterUnlockDoor(nowTs: TimeInterval, startAngle: Double) {
+        phase = .unlockDoor
+        phaseStartedAt = nowTs
+        lockpickCtrl.reset(startingAngle: startAngle)
+        sweetSpotHoldSec = 0
+        postGlowDropSec = 0
+    }
+
+    private func stepUnlockDoor(_ input: Input, dt: Double) -> Output {
+        let elapsed = input.nowTs - phaseStartedAt
+        let out = lockpickCtrl.step(redGlow: input.ringGlow)
+
+        if out.phase == .lockedHold || input.ringGlow >= 0.020 {
+            sweetSpotHoldSec += dt
+            postGlowDropSec = 0
+        } else if sweetSpotHoldSec >= 0.45 && input.ringGlow < 0.005 {
+            postGlowDropSec += dt
+        }
+
+        let unlockedNow = (sweetSpotHoldSec >= 0.45 && postGlowDropSec >= 0.25)
+        if unlockedNow {
+            enterStartEngine(nowTs: input.nowTs, settleSec: 3.4)
+            return Output(
+                phase: .startEngine,
+                statusZh: "✅ [Clean] 階段1無聲解鎖成功（鎖定 \(String(format: "%.1fs", sweetSpotHoldSec))）→ 等待入座點火",
+                isInVehicle: true
+            )
+        }
+
+        // Hard safety caps: empty 415° sweep OR stuck glow >= 4.2s OR 9.5s total -> abort & blacklist!
+        let sweptEmpty = lockpickCtrl.noGlowSweepRad > (Double.pi * 2.0 * 1.15)
+        let hardAbort = sweptEmpty || sweetSpotHoldSec >= 4.2 || elapsed >= 9.5
+        if hardAbort {
+            phase = .findCar
+            phaseStartedAt = input.nowTs
+            blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 22.0))
+            cameraLiftUntil = input.nowTs + 1.1
+            boardingWaitUntil = 0
+            triangleAttemptsOnCar = 0
+            return Output(
+                lx: 0, ly: -18000, rx: 0, ry: -20000,
+                phase: .findCar,
+                statusZh: "🛡️ [Clean] 階段1無鎖環/逾時熔斷 → 抬起鏡頭改找下一台車"
+            )
+        }
+
+        return Output(
+            rx: out.x, ry: out.y,
+            phase: .unlockDoor,
+            statusZh: "🔓 [Clean] 階段1 (R) 解鎖 [\(out.angleDeg)°] glow=\(String(format: "%.1f%%", input.ringGlow * 100))",
+            isLockpicking: true
+        )
+    }
+
+    // MARK: - STATE 3: PHYSICAL ENGINE PROBE + STAGE-2 (R) BOTTOM-ARC HOTWIRE
+
+    private func enterStartEngine(nowTs: TimeInterval, settleSec: Double) {
+        phase = .startEngine
+        phaseStartedAt = nowTs
+        doorSettleUntil = nowTs + settleSec
+        engineProbeStartedAt = 0
+        engineProbeMovingAcc = 0
+        engineHotwireActive = false
+        engineHotwireStartedAt = 0
+        engineProbeFailures = 0
+        inCarConfirmAcc = 2.0
+        onFootConfirmAcc = 0
+    }
+
+    private func stepStartEngine(_ input: Input, dt: Double, standingOut: Bool) -> Output {
+        if standingOut && onFootConfirmAcc >= 1.2 && input.nowTs > doorSettleUntil {
+            phase = .findCar
+            phaseStartedAt = input.nowTs
+            return Output(phase: .findCar, statusZh: "🚶 [Clean] 偵測仍在車外 → 返回找車")
+        }
+
+        // 3a: Wait calmly for door-closing animation (zero premature R2/R-stick!)
+        if input.nowTs < doorSettleUntil {
+            return Output(
+                phase: .startEngine,
+                statusZh: "🚗 [Clean] 等待入座關門（剩 \(String(format: "%.1fs", doorSettleUntil - input.nowTs))）",
+                isInVehicle: true
+            )
+        }
+
+        // 3c: Stage-2 (R) Ignition Hotwire Sweep (starts on bottom half-moon 20°..160° first!)
+        if engineHotwireActive {
+            let el = input.nowTs - engineHotwireStartedAt
+            let out = lockpickCtrl.step(redGlow: input.ringGlow)
+            if out.phase == .lockedHold || input.ringGlow >= 0.020 {
+                sweetSpotHoldSec += dt
+                postGlowDropSec = 0
+            } else if sweetSpotHoldSec >= 0.40 && input.ringGlow < 0.005 {
+                postGlowDropSec += dt
+            }
+            let ignitedNow = (sweetSpotHoldSec >= 0.40 && postGlowDropSec >= 0.25)
+            let finishedSweep = lockpickCtrl.noGlowSweepRad > (Double.pi * 2.0 * 1.15) || sweetSpotHoldSec >= 4.2 || el >= 7.5
+            if ignitedNow || finishedSweep {
+                engineHotwireActive = false
+                engineProbeStartedAt = input.nowTs
+                engineProbeMovingAcc = 0
+                return Output(
+                    phase: .startEngine,
+                    statusZh: ignitedNow ? "✅ [Clean] 階段2點火完成 → 物理油門測試確認移動" : "🔑 [Clean] 階段2掃描結束 → 物理油門測試確認移動",
+                    isInVehicle: true
+                )
+            }
+            return Output(
+                rx: out.x, ry: out.y,
+                phase: .startEngine,
+                statusZh: "🔑 [Clean] 階段2車內 (R) 點火 [\(out.angleDeg)°] glow=\(String(format: "%.1f%%", input.ringGlow * 100))",
+                isInVehicle: true,
+                isLockpicking: true
+            )
+        }
+
+        // 3b: Physical 0.95s motion probe (reverse if parked car/wall blocks nose, else forward!)
+        if engineProbeStartedAt <= 0 {
+            engineProbeStartedAt = input.nowTs
+            engineProbeMovingAcc = 0
+        }
+        let probeEl = input.nowTs - engineProbeStartedAt
+        let frontBlocked = input.depthOpenC < 0.24 || input.frontCollisionRisk || Self.hasBlockingVehicleAhead(input.vehicles)
+        if input.motionEnergy >= 0.018 {
+            engineProbeMovingAcc += dt
+        } else {
+            engineProbeMovingAcc = max(0, engineProbeMovingAcc - dt * 0.5)
+        }
+        if engineProbeMovingAcc >= 0.40 {
+            // Physically verified the vehicle moved under throttle/reverse -> ENGINE IS RUNNING!
+            enterDriveToDropOff(nowTs: input.nowTs, startWithReverse: frontBlocked, openL: input.depthOpenL, openR: input.depthOpenR)
+            return Output(
+                r2: frontBlocked ? 0 : 145,
+                l2: frontBlocked ? 220 : 0,
+                phase: .driveToDropOff,
+                statusZh: "🚗 [Clean] 物理確認引擎已發動 → 開始駕車前往投放點",
+                isInVehicle: true
+            )
+        }
+        if probeEl >= 0.95 {
+            engineProbeFailures += 1
+            if engineProbeFailures >= 3 {
+                // Truly immobilized / wedged vehicle after 2 full hotwire retries -> exit via △ and pick another car
+                phase = .findCar
+                phaseStartedAt = input.nowTs
+                blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 25.0))
+                boardingWaitUntil = 0
+                return Output(
+                    tapTriangle: true, phase: .findCar,
+                    statusZh: "🚨 [Clean] 車輛點火測試失敗 → 按 △ 下車換車"
+                )
+            }
+            // Start Stage-2 (R) hotwire sweep at bottom-right (0.35 rad ≈ 20° -> sweeps right through GTA 6's bottom half-moon arc!)
+            engineHotwireActive = true
+            engineHotwireStartedAt = input.nowTs
+            lockpickCtrl.reset(startingAngle: 0.35)
+            sweetSpotHoldSec = 0
+            postGlowDropSec = 0
+            return Output(
+                phase: .startEngine,
+                statusZh: "🔑 [Clean] 踩油門無移動 → 啟動階段2 (R) 底部半圓點火掃描",
+                isInVehicle: true,
+                isLockpicking: true
+            )
+        }
+
+        // Execute probe: reverse out if front is blocked by a parked van/wall, otherwise gentle gas!
+        let probeSteer: Int16 = frontBlocked ? (input.depthOpenR >= input.depthOpenL ? -26000 : 26000) : 0
+        return Output(
+            lx: probeSteer,
+            r2: frontBlocked ? 0 : 160,
+            l2: frontBlocked ? 210 : 0,
+            phase: .startEngine,
+            statusZh: frontBlocked ? "🚗 [Clean] 前方有障礙 → 倒車測試引擎 (\(String(format: "%.1f", probeEl))s)" : "🚗 [Clean] 油門測試引擎 (\(String(format: "%.1f", probeEl))s)",
+            isInVehicle: true
+        )
+    }
+
+    // MARK: - STATE 4: CLEAN OBSTACLE-AWARE DRIVING TO 蘭迪 / 摩西
+
+    private func enterDriveToDropOff(nowTs: TimeInterval, startWithReverse: Bool, openL: Double, openR: Double) {
+        phase = .driveToDropOff
+        phaseStartedAt = nowTs
+        smoothedSteer = 0.0
+        driveStuckAcc = 0.0
+        consecutiveFailedReverses = 0
+        drivingClearAcc = 0.0
+        noRouteSince = 0
+        if startWithReverse {
+            reverseActive = true
+            reverseStartedAt = nowTs
+            reverseDir = (openR >= openL) ? -1.0 : 1.0
+            reversePeakMotion = 0.0
+        } else {
+            reverseActive = false
+        }
+    }
+
+    private func stepDriveToDropOff(_ input: Input, dt: Double, standingOut: Bool) -> Output {
+        // Only return to on-foot if protagonist is genuinely confirmed standing outside for >= 1.0s!
+        if standingOut && onFootConfirmAcc >= 1.0 {
+            phase = .findCar
+            phaseStartedAt = input.nowTs
+            return Output(phase: .findCar, statusZh: "🚶 [Clean] 已下車 → 重新找車")
+        }
+
+        // Request VLMMapSearch once if driving at 0★ with ZERO drop-off route for >= 4.0s
+        let hasRoute = input.gpsDetected || (input.gpsDistanceMeters ?? 9999.0) < 9000.0
+        var needMapNow = false
+        if !hasRoute && input.wantedStars == 0 {
+            if noRouteSince <= 0 { noRouteSince = input.nowTs }
+            if (input.nowTs - noRouteSince) >= 4.0 && (input.nowTs - lastMapRequestAt) >= 180.0 {
+                lastMapRequestAt = input.nowTs
+                noRouteSince = 0
+                needMapNow = true
+            }
+        } else {
+            noRouteSince = 0
+        }
+
+        // Track clean cruising progress to reset failed-reverse counter
+        if !reverseActive && input.motionEnergy >= 0.016 && !input.gpsBurnoutStall {
+            drivingClearAcc += dt
+            if drivingClearAcc >= 1.2 {
+                consecutiveFailedReverses = 0
+            }
+        } else {
+            drivingClearAcc = 0
+        }
+
+        // --- A. COMMITTED 2-PHASE REVERSE-OUT (NEVER HIJACKED BY .breakSpin!) ---
+        if reverseActive {
+            let el = input.nowTs - reverseStartedAt
+            if input.motionEnergy > reversePeakMotion { reversePeakMotion = input.motionEnergy }
+            let phase2End: Double = input.gpsDetected ? 2.65 : 3.00
+            if el >= phase2End {
+                reverseActive = false
+                driveStuckAcc = 0.0
+                if reversePeakMotion >= 0.015 {
+                    consecutiveFailedReverses = 0
+                }
+                reversePeakMotion = 0.0
+            }
+            if el < 1.95 {
+                // Phase 1: Clean full-lock reverse away from parked car/wall!
+                return Output(
+                    lx: Int16((reverseDir * 30000.0).rounded()),
+                    r2: 0, l2: 230,
+                    phase: .driveToDropOff,
+                    statusZh: "🚗 [Clean] 前方遇障倒車甩頭（\(String(format: "%.1f", el))/2.0s）",
+                    requestMapDropOff: needMapNow,
+                    isInVehicle: true
+                )
+            } else {
+                // Phase 2: Gentle GPS/open-side rollout onto the road
+                let rollSteer: Double = input.gpsDetected
+                    ? max(-0.80, min(0.80, input.gpsNearOffset))
+                    : ((input.depthOpenR >= input.depthOpenL) ? 0.60 : -0.60)
+                return Output(
+                    lx: Int16((rollSteer * 24000.0).rounded()),
+                    r2: 140, l2: 0,
+                    phase: .driveToDropOff,
+                    statusZh: "🚗 [Clean] 倒車完畢對齊車道駛出（\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2End))s）",
+                    requestMapDropOff: needMapNow,
+                    isInVehicle: true
+                )
+            }
+        }
+
+        // --- B. FRONT-CAR / WALL / BURNOUT STALL DETECTION ---
+        let blockedCarAhead = Self.hasBlockingVehicleAhead(input.vehicles) && input.motionEnergy < 0.015
+        let wallOrStall = input.depthOpenC < 0.20
+            || input.frontCollisionRisk
+            || blockedCarAhead
+            || input.motionEnergy < 0.009
+            || input.gpsBurnoutStall
+        if wallOrStall {
+            driveStuckAcc += dt
+        } else {
+            driveStuckAcc = max(0, driveStuckAcc - dt * 2.5)
+        }
+        let triggerReverseSec: Double = (blockedCarAhead || input.depthOpenC < 0.18) ? 0.65 : 1.15
+        if driveStuckAcc >= triggerReverseSec || input.gpsBurnoutStall {
+            driveStuckAcc = 0
+            consecutiveFailedReverses += 1
+            if consecutiveFailedReverses >= 4 && input.motionEnergy < 0.012 {
+                // Truly flipped/wedged after 4 full reverse-outs -> abandon via △!
+                phase = .findCar
+                phaseStartedAt = input.nowTs
+                blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 25.0))
+                return Output(
+                    tapTriangle: true, phase: .findCar,
+                    statusZh: "🚨 [Clean] 連續 4 次倒車仍完全卡死 → 按 △ 下車換車"
+                )
+            }
+            if consecutiveFailedReverses == 1 {
+                reverseDir = (input.depthOpenR >= input.depthOpenL) ? -1.0 : 1.0
+            } else {
+                reverseDir = -reverseDir
+            }
+            reverseActive = true
+            reverseStartedAt = input.nowTs
+            reversePeakMotion = 0.0
+            return Output(
+                lx: Int16((reverseDir * 30000.0).rounded()),
+                r2: 0, l2: 230,
+                phase: .driveToDropOff,
+                statusZh: blockedCarAhead ? "🚗 [Clean] 前方有停放車輛阻擋 → 立即倒車轉向脫離" : "🚗 [Clean] 前方受阻 → 倒車甩頭脫困（第 \(consecutiveFailedReverses) 次）",
+                requestMapDropOff: needMapNow,
+                isInVehicle: true
+            )
+        }
+
+        // --- C. CRISP STEERING: TURN BANNER + NEAR/FAR TEAL GPS + DEPTH3D ---
+        let depthBias = max(-1.0, min(1.0, (input.depthOpenR - input.depthOpenL) * 1.35))
+        let gpsLookahead = max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
+        let hasActiveBanner = abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet <= 95.0
+        let hasPreBanner = abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet > 95.0 && input.turnBannerFeet <= 220.0
+        let sharpTurn = hasActiveBanner || (input.gpsDetected && (abs(input.gpsNearOffset) > 0.45 || abs(input.gpsFarOffset) > 0.55))
+        let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 45.0) || (input.gpsDetected && abs(input.gpsNearOffset) > 0.65)
+        let arriving = (input.wantedStars == 0) && (input.gpsDistanceMeters ?? 9999.0) <= 34.0
+
+        let targetSteer: Double
+        if hasActiveBanner {
+            let sideBlocked = (input.turnBannerSteer < -0.35 && input.depthOpenL < 0.30)
+                || (input.turnBannerSteer > 0.35 && input.depthOpenR < 0.30)
+            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.15) : 0.0
+            targetSteer = sideBlocked
+                ? max(-1.0, min(1.0, input.turnBannerSteer * 0.22 + gpsAssist + depthBias * 0.58))
+                : max(-1.0, min(1.0, input.turnBannerSteer * 0.72 + gpsAssist + depthBias * 0.18))
+        } else if hasPreBanner {
+            let base = input.gpsDetected ? gpsLookahead : input.minimapRoadSteerX
+            targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.42 + base * 0.42 + depthBias * 0.16))
+        } else if input.gpsDetected {
+            let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.14) : 0.0
+            targetSteer = max(-1.0, min(1.0, gpsLookahead * 0.66 + esc + input.minimapRoadSteerX * 0.15 + depthBias * 0.19))
+        } else {
+            let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.30) : 0.0
+            targetSteer = max(-1.0, min(1.0, input.minimapRoadSteerX * 0.50 + esc + depthBias * 0.45))
+        }
+
+        let alpha = hasActiveBanner ? 0.56 : (sharpTurn ? 0.46 : 0.25)
+        smoothedSteer = smoothedSteer * (1.0 - alpha) + targetSteer * alpha
+        let steerInt = Int16(max(-31000, min(31000, Int((smoothedSteer * 30000.0).rounded()))))
+
+        // Dynamic throttle
+        let r2Cmd: UInt8
+        if arriving {
+            r2Cmd = 90
+        } else if tightTurn {
+            r2Cmd = (input.wantedStars >= 1) ? 130 : 104
+        } else if sharpTurn || hasPreBanner {
+            r2Cmd = (input.wantedStars >= 1) ? 148 : 126
+        } else if input.wantedStars >= 1 {
+            r2Cmd = 205
+        } else {
+            r2Cmd = abs(smoothedSteer) > 0.40 ? 145 : 168
+        }
+
+        let guideTag: String
+        if arriving {
+            guideTag = "抵達投放點緩進(\(Int(input.gpsDistanceMeters ?? 0))m)"
+        } else if hasActiveBanner {
+            guideTag = "HUD轉向(\(Int(input.turnBannerFeet))ft)"
+        } else if hasPreBanner {
+            guideTag = "預告轉彎(\(Int(input.turnBannerFeet))ft)"
+        } else if input.gpsDetected {
+            guideTag = "青綠GPS+深度"
+        } else {
+            guideTag = "小地圖道路+深度"
+        }
+
+        return Output(
+            lx: steerInt, ly: 0, rx: 0, ry: 0,
+            r2: r2Cmd, l2: 0,
+            phase: .driveToDropOff,
+            statusZh: "🚗 [Clean] 駛往投放點（\(guideTag)・油門=\(r2Cmd)）",
+            requestMapDropOff: needMapNow,
+            isInVehicle: true
+        )
+    }
+}
