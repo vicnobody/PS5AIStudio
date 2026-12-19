@@ -611,7 +611,7 @@ do {
             wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
         ))
         if out.phase == .startEngine { enteredStart = true }
-        if out.phase == .startEngine && out.l2 >= 180 && out.r2 == 0 { probedReverse = true }
+        if out.phase == .startEngine && out.l2 >= 150 && out.l2 <= 175 && out.r2 == 0 { probedReverse = true }
         if out.phase == .driveToDropOff { enteredDrive = true; break }
     }
     let ok = enteredStart && probedReverse && enteredDrive
@@ -654,7 +654,7 @@ do {
             turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
             wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
         ))
-        if out.l2 >= 220 && out.r2 == 0 { triggeredAt = t - tBlock; break }
+        if out.l2 >= 150 && out.l2 <= 170 && out.r2 == 0 { triggeredAt = t - tBlock; break }
     }
     let ok = triggeredAt > 0 && triggeredAt <= 0.80
     results.append(TestRes(id: "C2", title: "CleanSellCar：行駛中前方遇停放車輛阻擋 → 0.8s 內立即倒車甩頭 (L2≥220, R2=0)，不再頂車尾空轉 12 秒", passed: ok, detail: String(format: "triggeredAt=%.2fs", triggeredAt)))
@@ -774,8 +774,37 @@ do {
         turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
         wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
     ))
-    let ok = turnOut.lx < -12000 && turnOut.r2 == 104 && arrOut.r2 == 90
-    results.append(TestRes(id: "C4", title: "CleanSellCar：HUD「左轉 40ft」強左切降速 (r2=104)；距蘭迪 ≤34m 緩進交車 (r2=90)", passed: ok, detail: "turn=(lx:\(turnOut.lx),r2:\(turnOut.r2)) arr=(r2:\(arrOut.r2))"))
+    let ok = turnOut.lx < -12000 && turnOut.r2 == 96 && arrOut.r2 == 86
+    results.append(TestRes(id: "C4", title: "CleanSellCar：HUD「左轉 40ft」強左切降速 (r2=96)；距蘭迪 ≤34m 緩進交車 (r2=86)", passed: ok, detail: "turn=(lx:\(turnOut.lx),r2:\(turnOut.r2)) arr=(r2:\(arrOut.r2))"))
+}
+
+// C5: CleanSellCarController — Guardrail nose-block during forward engine probe switches to gentle reverse probe BEFORE hotwiring!
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.50, w: 0.36, h: 0.42, confidence: 0.85)
+    var t = 500.0
+    var sawReverseProbe = false
+    var enteredDriveWithoutHotwire = false
+    var sawHotwire = false
+    for _ in 0..<180 {
+        t += 0.02
+        let moving = sawReverseProbe // guardrail blocks forward, reverse moves immediately!
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛銀色跑車", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.55, depthOpenR: 0.65, frontCollisionRisk: false,
+            motionEnergy: moving ? 0.032 : 0.002, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.2, gpsFarOffset: -0.2, gpsDistanceMeters: 1000.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.phase == .startEngine && o.isLockpicking { sawHotwire = true }
+        if o.phase == .startEngine && o.l2 >= 150 && o.r2 == 0 { sawReverseProbe = true }
+        if o.phase == .driveToDropOff { enteredDriveWithoutHotwire = true; break }
+    }
+    let ok = sawReverseProbe && enteredDriveWithoutHotwire && !sawHotwire
+    results.append(TestRes(id: "C5", title: "CleanSellCar：車頭頂護欄前進未動 → 先試輕柔倒車 (L2=165) 確認引擎已發動並直接倒出，不浪費 7.5s 假點火", passed: ok, detail: "revProbe=\(sawReverseProbe) drive=\(enteredDriveWithoutHotwire) noHotwire=\(!sawHotwire)"))
 }
 
 let enc = JSONEncoder()

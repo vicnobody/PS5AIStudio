@@ -180,6 +180,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var doorSettleUntil: TimeInterval = 0
     private var engineProbeStartedAt: TimeInterval = 0
     private var engineProbeMovingAcc: Double = 0
+    private var engineProbeTriedReverse: Bool = false
     private var engineHotwireActive: Bool = false
     private var engineHotwireStartedAt: TimeInterval = 0
     private var engineProbeFailures: Int = 0
@@ -218,6 +219,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         doorSettleUntil = 0
         engineProbeStartedAt = 0
         engineProbeMovingAcc = 0
+        engineProbeTriedReverse = false
         engineHotwireActive = false
         engineHotwireStartedAt = 0
         engineProbeFailures = 0
@@ -520,6 +522,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         doorSettleUntil = nowTs + settleSec
         engineProbeStartedAt = 0
         engineProbeMovingAcc = 0
+        engineProbeTriedReverse = false
         engineHotwireActive = false
         engineHotwireStartedAt = 0
         engineProbeFailures = 0
@@ -574,30 +577,45 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // 3b: Physical 0.95s motion probe (reverse if parked car/wall blocks nose, else forward!)
+        // 3b: Physical 2-direction motion probe (forward 0.85s -> if blocked by guardrail, try reverse 0.80s BEFORE assuming dead engine!)
         if engineProbeStartedAt <= 0 {
             engineProbeStartedAt = input.nowTs
             engineProbeMovingAcc = 0
+            engineProbeTriedReverse = false
         }
         let probeEl = input.nowTs - engineProbeStartedAt
         let frontBlocked = input.depthOpenC < 0.24 || input.frontCollisionRisk || Self.hasBlockingVehicleAhead(input.vehicles)
+        let probeReverseNow = frontBlocked || engineProbeTriedReverse
         if input.motionEnergy >= 0.018 {
             engineProbeMovingAcc += dt
         } else {
             engineProbeMovingAcc = max(0, engineProbeMovingAcc - dt * 0.5)
         }
-        if engineProbeMovingAcc >= 0.40 {
+        if engineProbeMovingAcc >= 0.38 {
             // Physically verified the vehicle moved under throttle/reverse -> ENGINE IS RUNNING!
-            enterDriveToDropOff(nowTs: input.nowTs, startWithReverse: frontBlocked, openL: input.depthOpenL, openR: input.depthOpenR)
+            enterDriveToDropOff(nowTs: input.nowTs, startWithReverse: probeReverseNow, openL: input.depthOpenL, openR: input.depthOpenR)
             return Output(
-                r2: frontBlocked ? 0 : 145,
-                l2: frontBlocked ? 220 : 0,
+                r2: probeReverseNow ? 0 : 122,
+                l2: probeReverseNow ? 155 : 0,
                 phase: .driveToDropOff,
-                statusZh: "🚗 [Clean] 物理確認引擎已發動 → 開始駕車前往投放點",
+                statusZh: "🚗 [Clean] 物理確認引擎已發動 → 開始穩健駕車前往投放點",
                 isInVehicle: true
             )
         }
-        if probeEl >= 0.95 {
+        if !probeReverseNow && probeEl >= 0.85 {
+            // Forward probe motionless (could be nose against a guardrail!) -> test reverse before hotwiring!
+            engineProbeTriedReverse = true
+            engineProbeStartedAt = input.nowTs
+            engineProbeMovingAcc = 0
+            return Output(
+                lx: input.depthOpenR >= input.depthOpenL ? -20000 : 20000,
+                r2: 0, l2: 165,
+                phase: .startEngine,
+                statusZh: "🚗 [Clean] 前進未動（疑似頂護欄）→ 切換倒車測試引擎",
+                isInVehicle: true
+            )
+        }
+        if probeReverseNow && probeEl >= 0.85 {
             engineProbeFailures += 1
             if engineProbeFailures >= 3 {
                 // Truly immobilized / wedged vehicle after 2 full hotwire retries -> exit via △ and pick another car
@@ -613,25 +631,26 @@ public final class CleanSellCarController: @unchecked Sendable {
             // Start Stage-2 (R) hotwire sweep at bottom-right (0.35 rad ≈ 20° -> sweeps right through GTA 6's bottom half-moon arc!)
             engineHotwireActive = true
             engineHotwireStartedAt = input.nowTs
+            engineProbeTriedReverse = false
             lockpickCtrl.reset(startingAngle: 0.35)
             sweetSpotHoldSec = 0
             postGlowDropSec = 0
             return Output(
                 phase: .startEngine,
-                statusZh: "🔑 [Clean] 踩油門無移動 → 啟動階段2 (R) 底部半圓點火掃描",
+                statusZh: "🔑 [Clean] 進退皆未動 → 啟動階段2 (R) 底部半圓點火掃描",
                 isInVehicle: true,
                 isLockpicking: true
             )
         }
 
-        // Execute probe: reverse out if front is blocked by a parked van/wall, otherwise gentle gas!
-        let probeSteer: Int16 = frontBlocked ? (input.depthOpenR >= input.depthOpenL ? -26000 : 26000) : 0
+        // Execute gentle probe: reverse out if front is blocked by a parked van/guardrail, otherwise gentle gas!
+        let probeSteer: Int16 = probeReverseNow ? (input.depthOpenR >= input.depthOpenL ? -22000 : 22000) : 0
         return Output(
             lx: probeSteer,
-            r2: frontBlocked ? 0 : 160,
-            l2: frontBlocked ? 210 : 0,
+            r2: probeReverseNow ? 0 : 135,
+            l2: probeReverseNow ? 165 : 0,
             phase: .startEngine,
-            statusZh: frontBlocked ? "🚗 [Clean] 前方有障礙 → 倒車測試引擎 (\(String(format: "%.1f", probeEl))s)" : "🚗 [Clean] 油門測試引擎 (\(String(format: "%.1f", probeEl))s)",
+            statusZh: probeReverseNow ? "🚗 [Clean] 倒車測試引擎 (\(String(format: "%.1f", probeEl))s)" : "🚗 [Clean] 油門測試引擎 (\(String(format: "%.1f", probeEl))s)",
             isInVehicle: true
         )
     }
@@ -688,11 +707,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             drivingClearAcc = 0
         }
 
-        // --- A. COMMITTED 2-PHASE REVERSE-OUT (NEVER HIJACKED BY .breakSpin!) ---
+        // --- A. GENTLE 2-PHASE REVERSE-OUT (L2=155 for 1.05s — clears bumper cleanly WITHOUT 180° sports-car spinouts!) ---
         if reverseActive {
             let el = input.nowTs - reverseStartedAt
             if input.motionEnergy > reversePeakMotion { reversePeakMotion = input.motionEnergy }
-            let phase2End: Double = input.gpsDetected ? 2.65 : 3.00
+            let revPhaseEnd: Double = 1.05
+            let phase2End: Double = 1.80
             if el >= phase2End {
                 reverseActive = false
                 driveStuckAcc = 0.0
@@ -701,26 +721,26 @@ public final class CleanSellCarController: @unchecked Sendable {
                 }
                 reversePeakMotion = 0.0
             }
-            if el < 1.95 {
-                // Phase 1: Clean full-lock reverse away from parked car/wall!
+            if el < revPhaseEnd {
+                // Phase 1: Gentle controlled reverse (L2=155, steer ±22000) to clear bumper by ~2.5m (~45° nose angle!)
                 return Output(
-                    lx: Int16((reverseDir * 30000.0).rounded()),
-                    r2: 0, l2: 230,
+                    lx: Int16((reverseDir * 22000.0).rounded()),
+                    r2: 0, l2: 155,
                     phase: .driveToDropOff,
-                    statusZh: "🚗 [Clean] 前方遇障倒車甩頭（\(String(format: "%.1f", el))/2.0s）",
+                    statusZh: "🚗 [Clean] 輕柔倒車轉角脫障（\(String(format: "%.1f", el))/1.1s）",
                     requestMapDropOff: needMapNow,
                     isInVehicle: true
                 )
             } else {
-                // Phase 2: Gentle GPS/open-side rollout onto the road
+                // Phase 2: Gentle GPS/open-side rollout onto the road (R2=112 so sports cars never skid!)
                 let rollSteer: Double = input.gpsDetected
-                    ? max(-0.80, min(0.80, input.gpsNearOffset))
-                    : ((input.depthOpenR >= input.depthOpenL) ? 0.60 : -0.60)
+                    ? max(-0.70, min(0.70, input.gpsNearOffset))
+                    : ((input.depthOpenR >= input.depthOpenL) ? 0.55 : -0.55)
                 return Output(
-                    lx: Int16((rollSteer * 24000.0).rounded()),
-                    r2: 140, l2: 0,
+                    lx: Int16((rollSteer * 21000.0).rounded()),
+                    r2: 112, l2: 0,
                     phase: .driveToDropOff,
-                    statusZh: "🚗 [Clean] 倒車完畢對齊車道駛出（\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2End))s）",
+                    statusZh: "🚗 [Clean] 倒車完畢緩速對齊駛出（\(String(format: "%.1f", el))/1.8s）",
                     requestMapDropOff: needMapNow,
                     isInVehicle: true
                 )
@@ -762,10 +782,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             reverseStartedAt = input.nowTs
             reversePeakMotion = 0.0
             return Output(
-                lx: Int16((reverseDir * 30000.0).rounded()),
-                r2: 0, l2: 230,
+                lx: Int16((reverseDir * 22000.0).rounded()),
+                r2: 0, l2: 155,
                 phase: .driveToDropOff,
-                statusZh: blockedCarAhead ? "🚗 [Clean] 前方有停放車輛阻擋 → 立即倒車轉向脫離" : "🚗 [Clean] 前方受阻 → 倒車甩頭脫困（第 \(consecutiveFailedReverses) 次）",
+                statusZh: blockedCarAhead ? "🚗 [Clean] 前方有停放車輛阻擋 → 輕柔倒車轉角脫離" : "🚗 [Clean] 前方受阻 → 輕柔倒車脫困（第 \(consecutiveFailedReverses) 次）",
                 requestMapDropOff: needMapNow,
                 isInVehicle: true
             )
@@ -803,18 +823,18 @@ public final class CleanSellCarController: @unchecked Sendable {
         smoothedSteer = smoothedSteer * (1.0 - alpha) + targetSteer * alpha
         let steerInt = Int16(max(-31000, min(31000, Int((smoothedSteer * 30000.0).rounded()))))
 
-        // Dynamic throttle
+        // Controlled city speed (25-35 MPH covers 1 km in ~65s with ZERO supercar spinouts or overshot corners!)
         let r2Cmd: UInt8
         if arriving {
-            r2Cmd = 90
+            r2Cmd = 86
         } else if tightTurn {
-            r2Cmd = (input.wantedStars >= 1) ? 130 : 104
+            r2Cmd = (input.wantedStars >= 1) ? 108 : 96
         } else if sharpTurn || hasPreBanner {
-            r2Cmd = (input.wantedStars >= 1) ? 148 : 126
+            r2Cmd = (input.wantedStars >= 1) ? 120 : 108
         } else if input.wantedStars >= 1 {
-            r2Cmd = 205
+            r2Cmd = 148
         } else {
-            r2Cmd = abs(smoothedSteer) > 0.40 ? 145 : 168
+            r2Cmd = abs(smoothedSteer) > 0.35 ? 114 : 130
         }
 
         let guideTag: String
