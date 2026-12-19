@@ -81,12 +81,18 @@ public enum VehicleSafetyGate {
             || obsLower.contains("勾鎖") || obsLower.contains("開鎖") || obsLower.contains("撬鎖")
             || obsLower.contains("lockpick") || obsLower.contains("slim jim") || obsLower.contains("hotwire")
             || obsLower.contains("方塊") || obsLower.contains("按□") || obsLower.contains("掙脫")
+        let obsEarly = localMetaObservation
+        let vlmDrivingEarly = obsEarly.contains("正在駕駛") || obsEarly.contains("正駕駛")
+            || obsEarly.contains("駕駛一輛") || obsEarly.contains("駕駛汽車")
+            || obsEarly.contains("正在開車") || obsEarly.contains("駕駛座")
+            || obsEarly.contains("方向盤") || obsEarly.contains("車內")
+        let vlmConfirmsInCarDriving = vlmDrivingEarly && !lastANE.characterDetected && !vlmSaysQTEOrUnlocking
         let lockpickingOutside = isQTEActive
             || leftCrackingActive
             || rightCrackingActive
             || cachedVisionScene == "cracking_minigame"
             || (isStationaryScene && vlmSaysQTEOrUnlocking)
-            || ((!recentlySeatedOrRunning && (!alreadyDriving || isStationaryScene)) && liveCVNow.redGlowRatio >= 0.010)
+            || (!vlmConfirmsInCarDriving && (!recentlySeatedOrRunning && (!alreadyDriving || isStationaryScene)) && liveCVNow.redGlowRatio >= 0.010)
             || ((!recentlySeatedOrRunning && (!alreadyDriving || isStationaryScene)) && liveCVNow.squarePinkRatio >= 0.009)
         if lockpickingOutside {
             return (-1.0, false, "🔓 撬車門開鎖/QTE 中（專心解鎖，禁切駕駛/禁R2L2）")
@@ -123,8 +129,6 @@ public enum VehicleSafetyGate {
         // When Jason is standing behind/beside a parked truck (occluded from YOLO), YOLO sees a huge truck
         // and reports cvMode="driving", while BOTH S1 models (d1-omni-600M + Qwen2.5-VL-3B) clearly see he is
         // on foot outside a parked vehicle! Let S1 veto false "driving" so he walks around & presses △ to board!
-        let obsEarly = localMetaObservation
-        let vlmDrivingEarly = obsEarly.contains("正在駕駛") || obsEarly.contains("正在開車") || obsEarly.contains("駕駛座") || obsEarly.contains("方向盤") || obsEarly.contains("車內")
         let vlmSaysOutsideParkedCar = !vlmDrivingEarly && (
             obsEarly.contains("停著的") || obsEarly.contains("停着的") || obsEarly.contains("靠近車門")
             || obsEarly.contains("按△上車") || obsEarly.contains("步行時") || obsEarly.contains("步行狀態")
@@ -174,7 +178,10 @@ public enum VehicleSafetyGate {
         // 6. Local VLM semantic confirmation (Qwen2.5-VL-3B updates every ~5s)
         // CRITICAL: While already latched in driving, ignore stale VLM on-foot text unless real-time 60Hz standingProtagonist is also seen!
         let obs = localMetaObservation
-        let vlmDrivingSignal = obs.contains("正在駕駛") || obs.contains("正在開車") || obs.contains("駕駛座") || obs.contains("方向盤") || obs.contains("車內")
+        let vlmDrivingSignal = obs.contains("正在駕駛") || obs.contains("正駕駛")
+            || obs.contains("駕駛一輛") || obs.contains("駕駛汽車")
+            || obs.contains("正在開車") || obs.contains("駕駛座")
+            || obs.contains("方向盤") || obs.contains("車內")
         let vlmOnFootSignal = !vlmDrivingSignal && (obs.contains("步行") || obs.contains("走路") || obs.contains("站") || obs.contains("人行道") || obs.contains("牆邊") || obs.contains("徒步"))
         if vlmDrivingSignal {
             score += 0.34
