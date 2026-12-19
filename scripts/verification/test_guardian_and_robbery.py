@@ -561,6 +561,19 @@ do {
     results.append(TestRes(id: "G38", title: "回歸防護：防撞短暫點煞 (R2=0 ≤1.5s) 不重置 4.5s 燒胎 K-Turn 計時；繞行 +80m 重置圍欄受困計時避免行駛中誤棄車", passed: ok, detail: "b48=\(b48) coastRst=\(!bLongCoast) detourRst=\(detourReset) stay=\(stillInCar)"))
 }
 
+// G39: Regression — Entry camera swing (R2=0, sinceDoorUnlock=1.2s) MUST NOT falsely latch curriculumEngineStarted=true;
+// real driving under throttle (>=0.75s) confirms engine; motionless car in open lot under R2>=80 for >=2.0s reopens Stage-2 (R) hotwire!
+do {
+    let swingBlocked = !QTEIgnitionAndSafetyPolicy.shouldConfirmEngineStarted(inVehicle: true, throttleR2: 0, brakeL2: 0, motionEnergy: 0.045, sustainedMovingSec: 1.0, sinceDoorUnlockSec: 1.2)
+    let earlyDoorBlocked = !QTEIgnitionAndSafetyPolicy.shouldConfirmEngineStarted(inVehicle: true, throttleR2: 120, brakeL2: 0, motionEnergy: 0.030, sustainedMovingSec: 0.85, sinceDoorUnlockSec: 1.8)
+    let realDriveOk = QTEIgnitionAndSafetyPolicy.shouldConfirmEngineStarted(inVehicle: true, throttleR2: 140, brakeL2: 0, motionEnergy: 0.030, sustainedMovingSec: 0.85, sinceDoorUnlockSec: 4.0)
+    let reopenOpenLot = QTEIgnitionAndSafetyPolicy.shouldReopenDeadEngineHotwire(inVehicle: true, engineStarted: true, inCooldown: false, throttleR2: 122, stationaryUnderThrottleSec: 2.2, motionEnergy: 0.004, depthOpenC: 0.65)
+    let wallBlocked = !QTEIgnitionAndSafetyPolicy.shouldReopenDeadEngineHotwire(inVehicle: true, engineStarted: true, inCooldown: false, throttleR2: 122, stationaryUnderThrottleSec: 2.5, motionEnergy: 0.004, depthOpenC: 0.14)
+    let deadEngineStage2 = QTEIgnitionAndSafetyPolicy.shouldTriggerStage2IgnitionHotwire(engineStarted: false, inCooldown: false, isSeatedInVehicle: true, sinceCarEnterTriangleSec: 999.0, characterDetectedOutside: false, motionEnergy: 0.004, seatedIdleSec: 1.6, deadEngineDetected: true)
+    let ok = swingBlocked && earlyDoorBlocked && realDriveOk && reopenOpenLot && wallBlocked && deadEngineStage2
+    results.append(TestRes(id: "G39", title: "回歸防護：關門鏡頭擺動絕不誤判引擎已發動；開闊場地踩油門靜止 ≥2s 自動重啟階段2 (R) 車內點火", passed: ok, detail: "swingBlk=\(swingBlocked) earlyBlk=\(earlyDoorBlocked) driveOk=\(realDriveOk) reopen=\(reopenOpenLot) wallBlk=\(wallBlocked) deadSt2=\(deadEngineStage2)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

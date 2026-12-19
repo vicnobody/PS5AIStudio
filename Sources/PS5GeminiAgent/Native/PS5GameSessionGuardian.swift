@@ -881,11 +881,44 @@ public enum QTEIgnitionAndSafetyPolicy {
         sinceCarEnterTriangleSec: Double,
         characterDetectedOutside: Bool,
         motionEnergy: Double,
-        seatedIdleSec: Double
+        seatedIdleSec: Double,
+        deadEngineDetected: Bool = false
     ) -> Bool {
         guard !engineStarted, !inCooldown, isSeatedInVehicle, !characterDetectedOutside else { return false }
-        guard sinceCarEnterTriangleSec >= 1.8 && sinceCarEnterTriangleSec <= 28.0 else { return false }
+        if !deadEngineDetected {
+            guard sinceCarEnterTriangleSec >= 1.8 && sinceCarEnterTriangleSec <= 45.0 else { return false }
+        }
         return seatedIdleSec >= 1.4 && motionEnergy < 0.016
+    }
+
+    /// Confirms that a stolen car's engine is genuinely running (NOT just the 2-3s door-closing camera swing!).
+    public static func shouldConfirmEngineStarted(
+        inVehicle: Bool,
+        throttleR2: Int,
+        brakeL2: Int,
+        motionEnergy: Double,
+        sustainedMovingSec: Double,
+        sinceDoorUnlockSec: Double
+    ) -> Bool {
+        guard inVehicle else { return false }
+        guard throttleR2 >= 60 || brakeL2 >= 60 else { return false }
+        return sinceDoorUnlockSec >= 3.0 && motionEnergy >= 0.018 && sustainedMovingSec >= 0.75
+    }
+
+    /// Detects when `curriculumEngineStarted` was falsely latched (or AI started while already seated in an unstarted stolen car):
+    /// pressing gas (`R2 >= 80`) in an open lot (`depthOpenC >= 0.28`) for `>= 2.0s` with near-zero motion (`< 0.010`)
+    /// means the Stage-2 `(R)` ignition hotwire ring is waiting!
+    public static func shouldReopenDeadEngineHotwire(
+        inVehicle: Bool,
+        engineStarted: Bool,
+        inCooldown: Bool,
+        throttleR2: Int,
+        stationaryUnderThrottleSec: Double,
+        motionEnergy: Double,
+        depthOpenC: Double
+    ) -> Bool {
+        guard inVehicle, engineStarted, !inCooldown else { return false }
+        return throttleR2 >= 80 && stationaryUnderThrottleSec >= 2.0 && motionEnergy < 0.010 && depthOpenC >= 0.28
     }
 }
 

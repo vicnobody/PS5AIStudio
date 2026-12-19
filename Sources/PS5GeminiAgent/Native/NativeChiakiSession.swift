@@ -866,6 +866,9 @@ public final class NativePS5StudioModel: ObservableObject {
     private var ignitionHotwireActive: Bool = false
     private var ignitionHotwireCooldownUntil: TimeInterval = 0
     private var seatedIdleNoMoveSec: Double = 0
+    private var engineMovingConfirmSec: Double = 0
+    private var deadEngineThrottleStallSec: Double = 0
+    private var deadEngineHotwirePending: Bool = false
     private var doorMotionlessAccSec: Double = 0
     private var cameraRecoveryUntil: TimeInterval = 0
     private var manualButtonActiveUntil: TimeInterval = 0
@@ -1661,6 +1664,9 @@ public final class NativePS5StudioModel: ObservableObject {
         ignitionHotwireActive = false
         ignitionHotwireCooldownUntil = 0
         seatedIdleNoMoveSec = 0
+        engineMovingConfirmSec = 0
+        deadEngineThrottleStallSec = 0
+        deadEngineHotwirePending = false
         if lastANE.characterDetected || activeBranch != .driving {
             lastDrivingLatched = false
             lastConfirmedDrivingTime = 0
@@ -1976,6 +1982,9 @@ public final class NativePS5StudioModel: ObservableObject {
         ignitionHotwireActive = false
         ignitionHotwireCooldownUntil = 0
         seatedIdleNoMoveSec = 0
+        engineMovingConfirmSec = 0
+        deadEngineThrottleStallSec = 0
+        deadEngineHotwirePending = false
         if lastANE.characterDetected || activeBranch != .driving {
             lastDrivingLatched = false
             lastConfirmedDrivingTime = 0
@@ -2495,9 +2504,11 @@ public final class NativePS5StudioModel: ObservableObject {
             sinceCarEnterTriangleSec: sinceCarTri,
             characterDetectedOutside: lastANE.characterDetected,
             motionEnergy: latestSwiftS0MotionEnergy,
-            seatedIdleSec: seatedIdleNoMoveSec
+            seatedIdleSec: seatedIdleNoMoveSec,
+            deadEngineDetected: deadEngineHotwirePending
         ) {
             ignitionHotwireActive = true
+            deadEngineHotwirePending = false
             return ("lockpick_r", "🔑 階段2車內點火：入座後引擎未動 → 主動旋轉 R 尋找點火紅光")
         }
 
@@ -2843,16 +2854,62 @@ public final class NativePS5StudioModel: ObservableObject {
             let prevQTE = activeQTEType
             let notMenu = (activeBranch != .menuOCR && cachedVisionScene != "menu_or_cutscene" && cachedVisionScene != "menu")
 
-            // Track stationary seated time for Stage-2 Ignition Hotwire detection
-            if isConfirmedDriving && !curriculumEngineStarted && !isQTEActive {
-                if latestSwiftS0MotionEnergy < 0.014 {
-                    seatedIdleNoMoveSec += (1.0 / 60.0)
+            // Track stationary seated time & true driving confirmation for Stage-2 Ignition Hotwire detection
+            // (NEVER let the 2-3s door-closing camera swing falsely latch curriculumEngineStarted = true!)
+            let sinceDoorUnlockSec = lastLockedDoorTriangleAt > 0 ? (nowTs - lastLockedDoorTriangleAt) : 99.0
+            let openCForEngine = lastANE.depthAvailable ? lastANE.depthCenterOpen : cv.forwardCenterOpen
+            if isConfirmedDriving && !isQTEActive {
+                if !curriculumEngineStarted {
+                    if latestSwiftS0MotionEnergy < 0.014 {
+                        seatedIdleNoMoveSec += (1.0 / 60.0)
+                        engineMovingConfirmSec = 0
+                    } else if (lastAppliedR2 >= 60 || lastAppliedL2 >= 60) && latestSwiftS0MotionEnergy >= 0.018 {
+                        seatedIdleNoMoveSec = 0
+                        engineMovingConfirmSec += (1.0 / 60.0)
+                        if QTEIgnitionAndSafetyPolicy.shouldConfirmEngineStarted(
+                            inVehicle: true,
+                            throttleR2: lastAppliedR2,
+                            brakeL2: lastAppliedL2,
+                            motionEnergy: latestSwiftS0MotionEnergy,
+                            sustainedMovingSec: engineMovingConfirmSec,
+                            sinceDoorUnlockSec: sinceDoorUnlockSec
+                        ) {
+                            curriculumEngineStarted = true
+                            deadEngineHotwirePending = false
+                        }
+                    } else {
+                        // Camera swing while coasting / door closing -> do NOT latch engineStarted!
+                        engineMovingConfirmSec = 0
+                    }
+                    deadEngineThrottleStallSec = 0
                 } else {
-                    seatedIdleNoMoveSec = 0
-                    curriculumEngineStarted = true
+                    // Engine thought to be started, yet car sits completely motionless in an open lot under R2>=80 -> reopen Stage-2 (R) hotwire!
+                    if lastAppliedR2 >= 80 && latestSwiftS0MotionEnergy < 0.010 && openCForEngine >= 0.28 {
+                        deadEngineThrottleStallSec += (1.0 / 60.0)
+                        if QTEIgnitionAndSafetyPolicy.shouldReopenDeadEngineHotwire(
+                            inVehicle: true,
+                            engineStarted: true,
+                            inCooldown: nowTs < ignitionHotwireCooldownUntil || nowTs < lockpickFalseCooldownUntil,
+                            throttleR2: lastAppliedR2,
+                            stationaryUnderThrottleSec: deadEngineThrottleStallSec,
+                            motionEnergy: latestSwiftS0MotionEnergy,
+                            depthOpenC: openCForEngine
+                        ) {
+                            curriculumEngineStarted = false
+                            deadEngineThrottleStallSec = 0
+                            seatedIdleNoMoveSec = 1.6
+                            deadEngineHotwirePending = true
+                            appendTimeline(source: "🔑 重啟階段2點火", detail: "開闊場地踩油門 R2=\(lastAppliedR2) 靜止 >2s → 判定引擎未發動，觸發階段2 (R) 點火")
+                        }
+                    } else {
+                        deadEngineThrottleStallSec = 0
+                    }
                 }
             } else if !isConfirmedDriving {
                 seatedIdleNoMoveSec = 0
+                engineMovingConfirmSec = 0
+                deadEngineThrottleStallSec = 0
+                deadEngineHotwirePending = false
                 if ignitionHotwireActive { ignitionHotwireActive = false }
             }
 
@@ -4296,7 +4353,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 let ocrJoined = self.lastANE.allOCRTexts.joined(separator: " ")
                 let ocrLower = ocrJoined.lowercased()
                 let hasBreakWindowPrompt = ocrJoined.contains("破窗") || ocrJoined.contains("勾門鎖")
-                    || ocrJoined.contains("門鎖") || ocrLower.contains("break window")
+                    || ocrJoined.contains("門鎖") || ocrJoined.contains("複製鑰匙")
+                    || ocrLower.contains("break window")
                     || ocrLower.contains("smash") || ocrLower.contains("lockpick")
                 if hasBreakWindowPrompt {
                     if self.curriculumPromptFirstSeenAt <= 0 {
@@ -4342,23 +4400,8 @@ public final class NativePS5StudioModel: ObservableObject {
                     return
                 }
 
-                // PRIORITY 1.05: Smart-key luxury car ("△ 複製鑰匙 / □ 破窗") in `sell_car` -> skip cleanly (we only lockpick mechanical doors, NEVER smash windows!)
-                if self.v2GoalMode == "sell_car" && SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: self.lastANE.allOCRTexts) {
-                    self.blacklistedCarSectors.append((cx: 0.50, expiresAt: nowTick + 22.0))
-                    self.curriculumInteractAttemptCount = 0
-                    self.curriculumLastCarSeenAt = 0
-                    self.curriculumLastTriangleAt = 0
-                    self.wedgedVehicleExitUntil = nowTick + 4.5
-                    self.currentDecisionSource = "🔑 此車需複製鑰匙（尚未持有）→ 跳過改找可勾門鎖車輛"
-                    self.appendTimeline(source: "🔑 跳過晶片鎖車", detail: "偵測「複製鑰匙」智慧鎖豪車（禁用 □ 破窗），改找下一台可勾鎖車")
-                    let openDir: Double = (openR >= openL) ? 0.65 : -0.65
-                    lx = Int16((openDir * 28000.0).rounded())
-                    ly = -29000
-                    rx = Int16((openDir * 14000.0).rounded())
-                    buttons |= UInt32(CB_BTN_CROSS)
-                    currentKeys.insert("cross")
-                    return
-                }
+                // PRIORITY 1.05: Smart-key luxury cars ("△ 複製鑰匙 / □ 破窗") are now handled by PRIORITY 1 above
+                // (video-proven in Sell-Car #35: pressing △ opens the pink-ring (R) cloner which our lockpick_r solves in ~5s with 0★!).
 
                 // PRIORITY 1.1: Front-hood / trunk "打開/關閉" prompt in `sell_car` -> NEVER press △ (pops hood!); sidestep around to driver's side door!
                 if SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: self.v2GoalMode, ocrLines: self.lastANE.allOCRTexts) {
