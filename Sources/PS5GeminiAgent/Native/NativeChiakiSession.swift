@@ -452,6 +452,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var onFootNoCarAcc: Double = 0.0
     private var curriculumLastCarSeenAt: TimeInterval = 0
     private var curriculumLastCarErrX: Double = 0.0
+    private var curriculumLastCarW: Double = 0.0
     private var curriculumCompleted: Bool = false
     private var curriculumTelemetryRing: [(ts: TimeInterval, line: String)] = []
     private var curriculumLastTelemetrySampleAt: TimeInterval = 0
@@ -4527,6 +4528,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         self.blacklistedCarSectors.append((cx: blockedCx, expiresAt: nowTick + 22.0))
                         self.curriculumInteractAttemptCount = 0
                         self.curriculumLastCarSeenAt = 0
+                        self.curriculumLastCarW = 0
                         self.curriculumLastTriangleAt = 0
                         self.carApproachTrackStartAt = 0
                         self.wedgedVehicleExitUntil = nowTick + 5.5
@@ -4551,9 +4553,9 @@ public final class NativePS5StudioModel: ObservableObject {
                         rx = Int16((openDir * 16000.0).rounded())
                         return
                     }
-                    // SELL_CAR: Before stealing a candidate car, hold R1 (~0.75s) at COVER-SAFE distance (w=14..22%) to scan vehicle value!
-                    // NEVER press R1 at close range (w > 22%) where GTA 6 snaps Jason into bumper COVER & auto-vaults!
-                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.14 && car.w <= 0.22 && car.y2 >= 0.52 {
+                    // SELL_CAR: Before stealing a candidate car, hold R1 (~0.75s) at COVER-SAFE distance (w=12..18%) to scan vehicle value!
+                    // NEVER press R1 at close range (w > 18%) where fast approaching cars snap Jason into bumper COVER crouch!
+                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.12 && car.w <= 0.18 && car.y2 >= 0.50 {
                         let scanDec = self.sellCarR1Scanner.step(
                             now: nowTick,
                             carCx: car.x + car.w * 0.5,
@@ -4589,6 +4591,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     let errX = (car.x + car.w * 0.5) - 0.5
                     self.curriculumLastCarSeenAt = nowTick
                     self.curriculumLastCarErrX = errX
+                    self.curriculumLastCarW = car.w
                     // Proportional Visual-Servoing Speed Modulation:
                     // 1. Deadzoned smooth camera lock (avoid whipping past target)
                     rx = abs(errX) < 0.05 ? 0 : Int16((max(-0.85, min(0.85, errX * 1.5)) * 18000.0).rounded())
@@ -4622,6 +4625,41 @@ public final class NativePS5StudioModel: ObservableObject {
                     }
                 } else {
                     self.onFootNoCarAcc += dt
+                    let lastSectorBlocked = isCarSectorBlacklisted(self.curriculumLastCarErrX + 0.5)
+                    // G33: Check point-blank YOLO car dropout BEFORE Depth3D side-wall avoidance so the target
+                    // van/pickup's own body NEVER tricks Depth3D into steering Jason away from the door!
+                    if SellCarApproachPolicy.isPointBlankCarDropout(
+                        now: nowTick,
+                        lastCarSeenAt: self.curriculumLastCarSeenAt,
+                        lastCarW: self.curriculumLastCarW,
+                        isSectorBlacklisted: lastSectorBlocked
+                    ) {
+                        let sinceInteract = nowTick - self.curriculumLastInteractAt
+                        if safeToPressEnter && sinceInteract >= 2.8 && SellCarApproachPolicy.shouldPressTriangleOnPointBlankDropout(
+                            now: nowTick,
+                            lastCarSeenAt: self.curriculumLastCarSeenAt,
+                            lastCarW: self.curriculumLastCarW,
+                            isSectorBlacklisted: lastSectorBlocked
+                        ) {
+                            lx = 0; ly = 0; rx = 0; ry = 0
+                            self.curriculumLastInteractAt = nowTick
+                            self.lastAutoEnterCarTriangleTime = nowTick
+                            self.curriculumLastTriangleAt = nowTick
+                            self.curriculumDoorAnimUntil = nowTick + 4.2
+                            self.curriculumInteractAttemptCount += 1
+                            self.activeKeyExpirations["triangle"] = now.addingTimeInterval(0.28)
+                            buttons |= UInt32(CB_BTN_TRIANGLE)
+                            currentKeys.insert("triangle")
+                            self.currentDecisionSource = "🔓 近車盲區補按 △ 上車/勾門鎖 (第 \(self.curriculumInteractAttemptCount) 次)"
+                            return
+                        }
+                        let errX = self.curriculumLastCarErrX
+                        rx = abs(errX) < 0.05 ? 0 : Int16((max(-0.6, min(0.6, errX * 1.2)) * 16000.0).rounded())
+                        lx = abs(errX) < 0.05 ? 0 : Int16((max(-0.45, min(0.45, errX * 0.9)) * 24000.0).rounded())
+                        ly = abs(errX) > 0.25 ? -9000 : -15000
+                        self.currentDecisionSource = String(format: "🚗 貼近目標車門續追（盲區記憶 w=%.0f%%）", self.curriculumLastCarW * 100.0)
+                        return
+                    }
                     let liveCVSearch = self.decoder.latestDirectCV()
                     let hasRoadSearch = (liveCVSearch.minimapRoadLeft + liveCVSearch.minimapRoadCenter + liveCVSearch.minimapRoadRight) >= 0.12
                     // Real-time 60Hz DepthAnythingV2 Wall-Avoidance while searching for roadside cars!
@@ -4656,7 +4694,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             lx = 0
                             rx = 18000
                         }
-                    } else if (nowTick - self.curriculumLastCarSeenAt) < 1.8 && !isCarSectorBlacklisted(self.curriculumLastCarErrX + 0.5) {
+                    } else if (nowTick - self.curriculumLastCarSeenAt) < 1.8 && !lastSectorBlocked {
                         // Keep tracking remembered car direction gently across brief YOLO dropouts (never sprint past it!)
                         let errX = self.curriculumLastCarErrX
                         rx = abs(errX) < 0.05 ? 0 : Int16((max(-0.6, min(0.6, errX * 1.2)) * 16000.0).rounded())

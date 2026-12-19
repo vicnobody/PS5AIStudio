@@ -1476,16 +1476,43 @@ public final class AtomicS0Executor: @unchecked Sendable {
                 summary: "🚨 S0[abort_menu_escape] 連拍 ○ 強退選單逃離追捕 (\(String(format: "%.2fs", el)))"
             )
 
-        // --- Type A: Hide Flashing Grey Stars (Pull off road 0..1.2s -> Kill engine & stay dead still!) ---
+        // --- Type A: Hide Flashing Grey Stars (ONLY inside vehicle; NEVER freeze dead still on foot next to cops!) ---
         case .hideFlashStars:
+            if !inVehicle {
+                return AtomicS0StepOutput(
+                    raw: RawDualSenseCommand(),
+                    leftStickPolar: (0, 0), rightStickPolar: (0, 0),
+                    progressStatus: .failed("not_in_vehicle"),
+                    tookControl: false,
+                    debugSummary: "🚨 S0[hide_flash_stars] 步行不可原地靜止 → 交由通緝衝刺/搶車脫逃"
+                )
+            }
             if hud.wantedStars == 0 && hud.starState == .none {
-                return emit(progress: .succeeded, summary: "✅ S0[hide_flash_stars] 灰星已完全消退 (0★)")
+                return AtomicS0StepOutput(
+                    raw: RawDualSenseCommand(),
+                    leftStickPolar: (0, 0), rightStickPolar: (0, 0),
+                    progressStatus: .succeeded,
+                    tookControl: false,
+                    debugSummary: "✅ S0[hide_flash_stars] 灰星已完全消退 (0★)"
+                )
             }
             if (hud.wantedStars == 0 && el >= 6.0) || el >= 25.0 {
-                return emit(progress: .succeeded, summary: "✅ S0[hide_flash_stars] 靜止等候逾時 (\(String(format: "%.1fs", el))) → 恢復行動")
+                return AtomicS0StepOutput(
+                    raw: RawDualSenseCommand(),
+                    leftStickPolar: (0, 0), rightStickPolar: (0, 0),
+                    progressStatus: .succeeded,
+                    tookControl: false,
+                    debugSummary: "✅ S0[hide_flash_stars] 靜止等候逾時 (\(String(format: "%.1fs", el))) → 恢復行動"
+                )
             }
             if hud.starState == .solidWhite {
-                return emit(progress: .failed("spotted_solid_white"), summary: "⚠️ S0[hide_flash_stars] 重新被目視變白星")
+                return AtomicS0StepOutput(
+                    raw: RawDualSenseCommand(),
+                    leftStickPolar: (0, 0), rightStickPolar: (0, 0),
+                    progressStatus: .failed("spotted_solid_white"),
+                    tookControl: false,
+                    debugSummary: "⚠️ S0[hide_flash_stars] 重新被目視變白星"
+                )
             }
             return emit(
                 lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [],

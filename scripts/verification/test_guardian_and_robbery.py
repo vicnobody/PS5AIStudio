@@ -479,6 +479,17 @@ do {
     results.append(TestRes(id: "G32", title: "回歸防護：小地圖 GPS 路線濾除左/下邊框紫色商店圖示並優先鎖定青綠色導航線（絕不再被邊框紫圖示拉偏左撞樹籬/小巷）", passed: ok, detail: "det=\(res.gpsDetected) near=\(String(format: "%+.2f", res.nearOffset)) far=\(String(format: "%+.2f", res.farOffset)) borderOnly=\(resBorder.gpsDetected)"))
 }
 
+// G33: Regression — Point-blank YOLO car dropout (< 1.8s, w >= 0.14) must suppress Depth3D side-wall push-away & press △ when w >= 0.20 (<= 1.2s)
+do {
+    let holdDrop = SellCarApproachPolicy.isPointBlankCarDropout(now: 100.8, lastCarSeenAt: 100.0, lastCarW: 0.24, isSectorBlacklisted: false)
+    let pressTri = SellCarApproachPolicy.shouldPressTriangleOnPointBlankDropout(now: 100.8, lastCarSeenAt: 100.0, lastCarW: 0.24, isSectorBlacklisted: false)
+    let farNoDrop = SellCarApproachPolicy.isPointBlankCarDropout(now: 100.8, lastCarSeenAt: 100.0, lastCarW: 0.09, isSectorBlacklisted: false)
+    let blNoDrop = SellCarApproachPolicy.isPointBlankCarDropout(now: 100.8, lastCarSeenAt: 100.0, lastCarW: 0.26, isSectorBlacklisted: true)
+    let staleNoTri = SellCarApproachPolicy.shouldPressTriangleOnPointBlankDropout(now: 101.6, lastCarSeenAt: 100.0, lastCarW: 0.24, isSectorBlacklisted: false)
+    let ok = holdDrop && pressTri && !farNoDrop && !blNoDrop && !staleNoTri
+    results.append(TestRes(id: "G33", title: "回歸防護：貼近停放廂型車/皮卡時 YOLO 單幀盲區優先續追並補按 △（不被車體 Depth3D 避側牆推離目標車）", passed: ok, detail: "hold=\(holdDrop) tri=\(pressTri) farBlk=\(!farNoDrop) blBlk=\(!blNoDrop) staleBlk=\(!staleNoTri)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

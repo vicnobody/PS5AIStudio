@@ -125,13 +125,14 @@ struct TwoLayerIntentTestRunner {
             let s062 = exec.step(resolved: r062, nowTs: 10.0, hud: HUDPerceptionOutput(wantedStars: 2, starState: .solidWhite), inVehicle: false, screenType: "shop_menu", depthOpenL: 0.5, depthOpenC: 0.5, depthOpenR: 0.5, policeEscapeSteerX: 0, minimapRoadSteerX: 0)
             let g062 = IntentSafetyGate.apply(raw: s062.raw, profile: r062.triggerGateProfile, confirmedDriving: false)
 
-            // Grey flash -> hide_flash_stars -> stealthHideStop (R2=L2=sticks=0)
+            // Grey flash -> hide_flash_stars -> stealthHideStop inside vehicle (R2=L2=sticks=0), NEVER freeze on foot!
             let rGrey = IntentInvariantGuard.resolve(IntentGuardInput(
                 hud: HUDPerceptionOutput(healthPct: 90, wantedStars: 3, starState: .greyFlash),
                 inVehicle: true
             ))
             let sGrey = exec.step(resolved: rGrey, nowTs: 20.0, hud: HUDPerceptionOutput(wantedStars: 3, starState: .greyFlash), inVehicle: true, screenType: "gameplay", depthOpenL: 0.6, depthOpenC: 0.7, depthOpenR: 0.6, policeEscapeSteerX: 0, minimapRoadSteerX: 0)
             let gGrey = IntentSafetyGate.apply(raw: sGrey.raw, profile: rGrey.triggerGateProfile, confirmedDriving: true)
+            let sGreyOnFoot = exec.step(resolved: rGrey, nowTs: 21.0, hud: HUDPerceptionOutput(wantedStars: 1, starState: .greyFlash), inVehicle: false, screenType: "gameplay", depthOpenL: 0.6, depthOpenC: 0.7, depthOpenR: 0.6, policeEscapeSteerX: 0, minimapRoadSteerX: 0)
 
             // Intimidate clerk -> L2=235, R2=0
             let rClerk = IntentInvariantGuard.resolve(IntentGuardInput(
@@ -156,7 +157,7 @@ struct TwoLayerIntentTestRunner {
             ))
 
             let ok = (r062.finalIntent == .abortMenuEscape && g062.command.buttons.contains("circle") && g062.command.r2 == 0)
-                && (rGrey.finalIntent == .hideFlashStars && gGrey.command.r2 == 0 && gGrey.command.l2 == 0 && gGrey.command.lx == 0)
+                && (rGrey.finalIntent == .hideFlashStars && sGrey.tookControl && !sGreyOnFoot.tookControl && gGrey.command.r2 == 0 && gGrey.command.l2 == 0 && gGrey.command.lx == 0)
                 && (rClerk.finalIntent == .intimidateClerk && gClerk.command.l2 == 235 && gClerk.command.r2 == 0)
                 && (rHeal.finalIntent == .coverHeal && sHeal1.raw.buttons.contains("r1") && sHeal2.raw.buttons.contains("square"))
                 && (rSplit.finalIntent == .splitPartner)

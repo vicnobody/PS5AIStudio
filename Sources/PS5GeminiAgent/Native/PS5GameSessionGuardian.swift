@@ -1106,6 +1106,33 @@ public enum SellCarApproachPolicy {
         let joined = ocrLines.joined(separator: " ")
         return joined.contains("複製鑰匙") && (joined.contains("破窗") || !joined.contains("訊號"))
     }
+
+    /// True when YOLO just dropped a close car bounding box (`w >= 0.14`) during final approach (`< 1.8s` ago):
+    /// MUST be checked BEFORE Depth3D side-wall avoidance so the target vehicle's own body does not push Jason away!
+    public static func isPointBlankCarDropout(
+        now: TimeInterval,
+        lastCarSeenAt: TimeInterval,
+        lastCarW: Double,
+        isSectorBlacklisted: Bool,
+        windowSec: Double = 1.8
+    ) -> Bool {
+        guard !isSectorBlacklisted, lastCarSeenAt > 0 else { return false }
+        let age = now - lastCarSeenAt
+        return age >= 0.0 && age < windowSec && lastCarW >= 0.14
+    }
+
+    /// True when a door-range car (`lastCarW >= 0.20`) briefly drops out of YOLO at point-blank distance (`<= 1.2s`):
+    /// press `△` right away so Jason boards parked vans/pickups instead of drifting past them!
+    public static func shouldPressTriangleOnPointBlankDropout(
+        now: TimeInterval,
+        lastCarSeenAt: TimeInterval,
+        lastCarW: Double,
+        isSectorBlacklisted: Bool
+    ) -> Bool {
+        guard !isSectorBlacklisted, lastCarSeenAt > 0 else { return false }
+        let age = now - lastCarSeenAt
+        return age >= 0.0 && age <= 1.2 && lastCarW >= 0.20
+    }
 }
 
 /// Pure deterministic Minimap GPS Route Pixel Filter (G32):
