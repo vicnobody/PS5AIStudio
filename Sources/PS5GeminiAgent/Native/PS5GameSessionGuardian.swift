@@ -581,6 +581,77 @@ public struct RobStoreDepthWallAvoider: Sendable {
             )
         }
     }
+
+    /// Real-time 60Hz DepthAnythingV2 Wall-Avoidance for `sell_car` on-foot car searching.
+    /// Prevents Jason from ever rubbing against shuttered garage doors or walls (`D=60/30/25%`)
+    /// while searching for roadside vehicles; returns `isAvoidingWall = false` on open streets.
+    public mutating func stepCarSearch(
+        now: TimeInterval,
+        depthAvailable: Bool,
+        openL: Double,
+        openC: Double,
+        openR: Double,
+        frontCollisionRisk: Bool,
+        minimapRoadSteerX: Double = 0.0,
+        hasMinimapRoad: Bool = false
+    ) -> Output {
+        guard depthAvailable else {
+            return Output(lx: 0, ly: 0, rx: 0, isAvoidingWall: false, reasonZh: "")
+        }
+        let lPct = Int((openL * 100.0).rounded())
+        let cPct = Int((openC * 100.0).rounded())
+        let rPct = Int((openR * 100.0).rounded())
+        let openSideDir: Double = (openR >= openL) ? 1.0 : -1.0
+        let depthFlank = max(-0.80, min(0.80, (openR - openL) * 1.45))
+
+        // 1. HARD WALL AHEAD (shuttered garage / fence / building front): stop walking forward & pivot away!
+        if frontCollisionRisk || openC < 0.44 {
+            if now >= avoidLatchUntil {
+                avoidLatchDir = openSideDir
+                avoidLatchUntil = now + 1.25
+            }
+            let dir = avoidLatchDir
+            let backOut = frontCollisionRisk || openC < 0.28
+            let lyVal: Int16 = backOut ? 11000 : -4500
+            let lxVal = Int16((dir * 28000.0).rounded())
+            let rxVal = Int16((dir * 25500.0).rounded())
+            let dirZh = dir >= 0 ? "右轉脫離" : "左轉脫離"
+            return Output(
+                lx: lxVal, ly: lyVal, rx: rxVal, isAvoidingWall: true,
+                reasonZh: "🧱 Depth3D 找車避牆\(backOut ? "急退" : "")\(dirZh)（L\(lPct)/C\(cPct)/R\(rPct)%）"
+            )
+        }
+
+        // 2. Continue latched turn smoothly until corridor clears (prevents left-right oscillation)
+        if now < avoidLatchUntil && openC < 0.62 {
+            let dir = avoidLatchDir
+            let dirZh = dir >= 0 ? "右繞" : "左繞"
+            return Output(
+                lx: Int16((dir * 26500.0).rounded()),
+                ly: -16000,
+                rx: Int16((dir * 22500.0).rounded()),
+                isAvoidingWall: true,
+                reasonZh: "🧱 Depth3D 找車持續\(dirZh)脫牆（L\(lPct)/C\(cPct)/R\(rPct)%）"
+            )
+        }
+
+        // 3. Close side wall or tight alleyway: actively bias body + camera toward open street
+        let closeFlank = min(openL, openR) < 0.44 && abs(openL - openR) >= 0.20
+        if closeFlank || openC < 0.52 {
+            let roadBias = hasMinimapRoad ? (minimapRoadSteerX * 0.30) : 0.0
+            let steer = max(-0.90, min(0.90, openSideDir * 0.68 + depthFlank * 0.32 + roadBias))
+            let dirZh = steer >= 0 ? "靠右馬路" : "靠左馬路"
+            return Output(
+                lx: Int16((steer * 28000.0).rounded()),
+                ly: -22000,
+                rx: Int16((steer * 19500.0).rounded()),
+                isAvoidingWall: true,
+                reasonZh: "🧱 Depth3D 避側牆\(dirZh)（L\(lPct)/C\(cPct)/R\(rPct)%）"
+            )
+        }
+
+        return Output(lx: 0, ly: 0, rx: 0, isAvoidingWall: false, reasonZh: "")
+    }
 }
 
 /// Pure deterministic state machine for `sell_car` R1 Vehicle Value Scanning before stealing a car.
@@ -889,5 +960,58 @@ public enum WaterSwimEscapePolicy {
             tapSquareClimb: climbNow,
             reasonZh: String(format: "🏊 水中求生游向岸邊（按 × 游・D=%d/%d/%d%%）", Int(openL * 100), Int(openC * 100), Int(openR * 100))
         )
+    }
+}
+
+/// Deterministic `sell_car` Vehicle Approach, Vault-Suppression, and `△` Door-Range Policy.
+/// Prevents:
+/// 1) Vaulting (`□`) onto car hoods/roofs when YOLO briefly drops at point-blank range;
+/// 2) Wasting `△` enter-car attempts from 12m away (`w=0.16`) which prematurely triggered false "廢車" blacklisting;
+/// 3) Carrying stale attempt counts across unrelated car encounters.
+public enum SellCarApproachPolicy {
+    /// Suppresses `UnifiedS0FSM` `□` vaulting in `sell_car` whenever a vehicle is visible now
+    /// OR was seen within the last `graceSec` (default 5.0s) to survive point-blank YOLO dropouts.
+    public static func shouldSuppressVault(
+        goalMode: String,
+        now: TimeInterval,
+        lastCarSeenAt: TimeInterval,
+        hasNearbyVehicleNow: Bool,
+        graceSec: Double = 5.0
+    ) -> Bool {
+        guard goalMode == "sell_car" else { return false }
+        if hasNearbyVehicleNow { return true }
+        return lastCarSeenAt > 0 && (now - lastCarSeenAt) >= 0.0 && (now - lastCarSeenAt) <= graceSec
+    }
+
+    /// True ONLY when Jason is close enough to a vehicle that pressing `△` actually triggers GTA 6's
+    /// auto-walk-to-driver-door / lockpick grab (not from 12m away!).
+    public static func isCloseEnoughToPressTriangle(
+        carW: Double,
+        carY2: Double,
+        depthOpenPct: Int,
+        hasDoorPrompt: Bool
+    ) -> Bool {
+        if hasDoorPrompt { return true }
+        if carW >= 0.23 && carY2 >= 0.60 { return true }
+        if carW >= 0.19 && depthOpenPct <= 40 { return true }
+        return false
+    }
+
+    /// Resets stale `△` interact attempt counts when encountering a fresh car (> 10s since last attempt).
+    public static func shouldResetInteractAttempts(
+        now: TimeInterval,
+        lastInteractAt: TimeInterval,
+        resetAfterSec: Double = 10.0
+    ) -> Bool {
+        guard lastInteractAt > 0 else { return false }
+        return (now - lastInteractAt) > resetAfterSec
+    }
+
+    /// Requires at least 3 close-range failed `△` attempts before blacklisting a car sector as a static prop.
+    public static func shouldBlacklistFailedCar(
+        attemptCount: Int,
+        confirmedDriving: Bool
+    ) -> Bool {
+        return attemptCount >= 3 && !confirmedDriving
     }
 }

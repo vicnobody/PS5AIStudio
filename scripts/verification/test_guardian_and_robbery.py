@@ -369,6 +369,41 @@ do {
     results.append(TestRes(id: "G23", title: "水中求生上岸策略：偵測「潛水/浮上水面」直衝空曠岸邊（按 × 游、靠岸按 □ 攀爬），陸地絕不誤觸", passed: ok, detail: "land=\(land.isSwimming) water=(ly:\(openWater.ly),x:\(openWater.holdCross)) dock=(climb:\(atDock.tapSquareClimb),lx:\(atDock.lx))"))
 }
 
+// G24: Regression — SellCarApproachPolicy suppresses □ car-hood/roof vaulting across point-blank 0..5.0s YOLO dropouts!
+do {
+    let supNow = SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 100.0, lastCarSeenAt: 0.0, hasNearbyVehicleNow: true)
+    let supDropout = SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 103.5, lastCarSeenAt: 100.0, hasNearbyVehicleNow: false)
+    let allowExpired = !SellCarApproachPolicy.shouldSuppressVault(goalMode: "sell_car", now: 106.0, lastCarSeenAt: 100.0, hasNearbyVehicleNow: false)
+    let allowOtherMode = !SellCarApproachPolicy.shouldSuppressVault(goalMode: "rob_store", now: 101.0, lastCarSeenAt: 100.0, hasNearbyVehicleNow: true)
+    let ok = supNow && supDropout && allowExpired && allowOtherMode
+    results.append(TestRes(id: "G24", title: "回歸防護：賣車模式貼近車輛時（含 5s 內點距 YOLO 漏幀）全面禁止 □ 爬車頂/引擎蓋，避免受困車縫", passed: ok, detail: "now=\(supNow) dropout3.5s=\(supDropout) expired6s=\(allowExpired) robStore=\(allowOtherMode)"))
+}
+
+// G25: Regression — RobStoreDepthWallAvoider.stepCarSearch immediately pivots away from shuttered garage wall (L60/C30/R25%) & yields on open street!
+do {
+    var av = RobStoreDepthWallAvoider()
+    let wall = av.stepCarSearch(now: 10.0, depthAvailable: true, openL: 0.60, openC: 0.30, openR: 0.25, frontCollisionRisk: false, minimapRoadSteerX: 0.0, hasMinimapRoad: true)
+    let latched = av.stepCarSearch(now: 10.6, depthAvailable: true, openL: 0.68, openC: 0.50, openR: 0.30, frontCollisionRisk: false, minimapRoadSteerX: 0.0, hasMinimapRoad: true)
+    let openRoad = av.stepCarSearch(now: 13.0, depthAvailable: true, openL: 0.80, openC: 0.82, openR: 0.78, frontCollisionRisk: false, minimapRoadSteerX: 0.1, hasMinimapRoad: true)
+    let ok = (wall.isAvoidingWall && wall.lx < 0 && wall.rx < 0 && wall.ly >= -4500)
+        && (latched.isAvoidingWall && latched.lx < 0 && latched.rx < 0)
+        && (!openRoad.isAvoidingWall)
+    results.append(TestRes(id: "G25", title: "回歸防護：賣車步行找車接入 Depth3D 避牆（面對鐵捲門 L60/C30/R25% 立即左轉脫牆，開闊街道放行巡路）", passed: ok, detail: "wall=(av:\(wall.isAvoidingWall),lx:\(wall.lx),ly:\(wall.ly),rx:\(wall.rx)) latch=(av:\(latched.isAvoidingWall),lx:\(latched.lx)) open=\(openRoad.isAvoidingWall)"))
+}
+
+// G26: Regression — SellCarApproachPolicy blocks premature △ from 12m away, allows △ at door range, resets stale attempts after 10s, and requires >=3 close fails to blacklist!
+do {
+    let farBlocked = !SellCarApproachPolicy.isCloseEnoughToPressTriangle(carW: 0.16, carY2: 0.54, depthOpenPct: 62, hasDoorPrompt: false)
+    let closeAllowed = SellCarApproachPolicy.isCloseEnoughToPressTriangle(carW: 0.24, carY2: 0.62, depthOpenPct: 55, hasDoorPrompt: false)
+    let promptAllowed = SellCarApproachPolicy.isCloseEnoughToPressTriangle(carW: 0.12, carY2: 0.50, depthOpenPct: 70, hasDoorPrompt: true)
+    let resetAfter12s = SellCarApproachPolicy.shouldResetInteractAttempts(now: 25.0, lastInteractAt: 12.0)
+    let keepWithin5s = !SellCarApproachPolicy.shouldResetInteractAttempts(now: 17.0, lastInteractAt: 12.0)
+    let noEarlyBlacklist = !SellCarApproachPolicy.shouldBlacklistFailedCar(attemptCount: 2, confirmedDriving: false)
+    let blacklistAt3 = SellCarApproachPolicy.shouldBlacklistFailedCar(attemptCount: 3, confirmedDriving: false)
+    let ok = farBlocked && closeAllowed && promptAllowed && resetAfter12s && keepWithin5s && noEarlyBlacklist && blacklistAt3
+    results.append(TestRes(id: "G26", title: "回歸防護：遠距 12m (w=16%) 不提前浪費 △、近車門 (w≥23%/y2≥60%) 才按 △、換車 >10s 重置次數且需滿 3 次才棄車", passed: ok, detail: "farBlk=\(farBlocked) close=\(closeAllowed) prompt=\(promptAllowed) rst12s=\(resetAfter12s) keep5s=\(keepWithin5s) bl2=\(noEarlyBlacklist) bl3=\(blacklistAt3)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

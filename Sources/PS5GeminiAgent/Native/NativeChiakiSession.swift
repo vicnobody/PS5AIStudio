@@ -3858,24 +3858,31 @@ public final class NativePS5StudioModel: ObservableObject {
             let effPoliceCX = fakeWantedActive ? faultInjectedPoliceCentroidX : cvU.policeCentroidX
             let effPoliceCY = fakeWantedActive ? -0.35 : cvU.policeCentroidY
             let effEscapeX = fakeWantedActive ? -0.85 : cvU.policeEscapeSteerX
-            let healthDropMin = (v2GoalMode == "rob_store" && effStars == 0) ? 18 : 5
+            let isEarnGoal = (v2GoalMode == "rob_store" || v2GoalMode == "sell_car")
+            let healthDropMin = (isEarnGoal && effStars == 0) ? 18 : 5
             let healthDroppedNow = (prevHudHealthPctForSurvival > 0 && hudHealthPct > 0 && (prevHudHealthPctForSurvival - hudHealthPct) >= healthDropMin)
             if hudHealthPct > 0 { prevHudHealthPctForSurvival = hudHealthPct }
-            let effDamageVignette = fakeNpcActive ? max(cvU.damageVignette, 0.28) : ((v2GoalMode == "rob_store" && !healthDroppedNow) ? 0.0 : cvU.damageVignette)
-            let effEdgeThreat = fakeNpcActive ? "left" : ((v2GoalMode == "rob_store" && !healthDroppedNow && effDamageVignette < 0.18) ? "none" : hudEdgeThreat)
+            let effDamageVignette = fakeNpcActive ? max(cvU.damageVignette, 0.28) : ((isEarnGoal && !healthDroppedNow) ? 0.0 : cvU.damageVignette)
+            let effEdgeThreat = fakeNpcActive ? "left" : ((isEarnGoal && !healthDroppedNow && effDamageVignette < 0.18) ? "none" : hudEdgeThreat)
             let liveMotionDiff = max(currentPixelDiff, cvU.pixelDiff)
             let ocrJoinU = lastANE.allOCRTexts.joined(separator: " ")
             let doorPromptVisibleU = ocrJoinU.contains("破窗") || ocrJoinU.contains("勾門鎖") || ocrJoinU.contains("門鎖")
-            let nearSellCarCandidate = (v2GoalMode == "sell_car")
+            let hasNearbySellCarNow = (v2GoalMode == "sell_car")
                 && lastANE.detectedObjects.contains { obj in
                     guard obj.isVehicle else { return false }
                     let lbl = obj.label.lowercased()
-                    return (lbl == "car" || lbl == "truck" || lbl == "motorcycle") && obj.confidence >= 0.42 && obj.w >= 0.16 && obj.y2 >= 0.54
+                    return (lbl == "car" || lbl == "truck" || lbl == "motorcycle") && obj.confidence >= 0.42 && obj.y2 >= 0.46
                 }
+            let suppressSellCarVault = SellCarApproachPolicy.shouldSuppressVault(
+                goalMode: v2GoalMode,
+                now: nowTick,
+                lastCarSeenAt: curriculumLastCarSeenAt,
+                hasNearbyVehicleNow: hasNearbySellCarNow
+            )
             let boardingNow = (nowTick - lastAutoEnterCarTriangleTime) < 4.0
                 || nowTick < curriculumDoorAnimUntil
                 || doorPromptVisibleU
-                || nearSellCarCandidate
+                || suppressSellCarVault
             let strictDrivingConfirmed = vehicleEval.confirmedDriving
                 && (activeBranch == .driving || lastDrivingLatched || (localMetaSceneState == "driving" && (nowTick - localMetaUpdatedAt) <= 10.0))
             let hasReachableCarForEscape = lastANE.detectedObjects.contains { obj in
@@ -3905,7 +3912,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 frontCollisionRisk: lastANE.frontCollisionRisk,
                 damageVignette: effDamageVignette,
                 edgeThreat: effEdgeThreat,
-                gunshotDetected: (v2GoalMode == "rob_store" ? (healthDroppedNow || effDamageVignette >= 0.18 || effEdgeThreat != "none") : acousticAlert.gunshotDetected),
+                gunshotDetected: (isEarnGoal ? (healthDroppedNow || effDamageVignette >= 0.18 || effEdgeThreat != "none") : acousticAlert.gunshotDetected),
                 healthDropped: healthDroppedNow,
                 minimapRoadLeft: cvU.minimapRoadLeft,
                 minimapRoadCenter: cvU.minimapRoadCenter,
@@ -3939,7 +3946,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 ry = uOut.ry
                 r2 = uOut.r2
                 l2 = uOut.l2
-                if uOut.tapSquare {
+                if uOut.tapSquare && !suppressSellCarVault {
                     buttons |= UInt32(CB_BTN_SQUARE)
                     currentKeys.insert("square")
                 }
@@ -4447,8 +4454,14 @@ public final class NativePS5StudioModel: ObservableObject {
 
                 if let car = findReachableCar() {
                     self.onFootNoCarAcc = 0.0
-                    if self.curriculumInteractAttemptCount >= 2 && !vehicleEval.confirmedDriving {
-                        // Blacklist un-enterable / junkyard prop vehicle sector for 22s after 2 failed △ attempts + sprint away toward road!
+                    if SellCarApproachPolicy.shouldResetInteractAttempts(now: nowTick, lastInteractAt: self.curriculumLastInteractAt) {
+                        self.curriculumInteractAttemptCount = 0
+                    }
+                    if SellCarApproachPolicy.shouldBlacklistFailedCar(
+                        attemptCount: self.curriculumInteractAttemptCount,
+                        confirmedDriving: vehicleEval.confirmedDriving
+                    ) {
+                        // Blacklist un-enterable / junkyard prop vehicle sector for 22s after 3 close failed △ attempts + sprint away toward road!
                         let blockedCx = car.x + car.w * 0.5
                         self.blacklistedCarSectors.append((cx: blockedCx, expiresAt: nowTick + 22.0))
                         self.curriculumInteractAttemptCount = 0
@@ -4459,7 +4472,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         self.currentDecisionSource = "🚧 棄置無法上車廢車 → 按 × 跑向馬路找新車"
                         self.appendTimeline(
                             source: "🚧 障礙車黑名單",
-                            detail: String(format: "2 次上車無反應（疑似靜態廢車），封鎖扇區 cx=%.2f±0.14 22s 並衝往馬路改找真車", blockedCx)
+                            detail: String(format: "3 次近距離上車無反應（疑似靜態廢車），封鎖扇區 cx=%.2f±0.14 22s 並衝往馬路改找真車", blockedCx)
                         )
                         let openDir: Double = (openR >= openL) ? 0.65 : -0.65
                         lx = Int16((openDir * 30000.0).rounded())
@@ -4478,7 +4491,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         return
                     }
                     // SELL_CAR: Before stealing a candidate car, hold R1 (~1.8s) to scan vehicle value!
-                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.y2 >= 0.54 {
+                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.19 && car.y2 >= 0.56 {
                         let scanDec = self.sellCarR1Scanner.step(
                             now: nowTick,
                             carCx: car.x + car.w * 0.5,
@@ -4518,18 +4531,24 @@ public final class NativePS5StudioModel: ObservableObject {
                     lx = abs(errX) < 0.05 ? 0 : Int16((max(-0.55, min(0.55, errX * 1.0)) * 28000.0).rounded())
                     // 2. Turn-First when off-center + Smooth Deceleration when close to door
                     let turnLy: Int16 = abs(errX) > 0.32 ? -6000 : (abs(errX) > 0.18 ? -16000 : -26000)
-                    let distLy: Int16 = car.w >= 0.22 ? -9500 : (car.w >= 0.14 ? -17000 : -26000)
+                    let distLy: Int16 = car.w >= 0.25 ? -9500 : (car.w >= 0.18 ? -17500 : -26000)
                     ly = max(turnLy, distLy) // Less negative = slower forward speed so we never overshoot out of frame!
                     self.currentDecisionSource = String(format: "🚗 鎖定路邊車輛逼近 (w=%.0f%%, err=%+.2f)", car.w * 100.0, errX)
                     let sinceInteract = nowTick - self.curriculumLastInteractAt
-                    if safeToPressEnter && (car.w >= 0.16 || car.depthOpenPct <= 50) {
-                        if sinceInteract >= 2.6 {
+                    let inTriangleRange = SellCarApproachPolicy.isCloseEnoughToPressTriangle(
+                        carW: car.w,
+                        carY2: car.y2,
+                        depthOpenPct: car.depthOpenPct,
+                        hasDoorPrompt: hasBreakWindowPrompt
+                    )
+                    if safeToPressEnter && inTriangleRange {
+                        if sinceInteract >= 2.8 {
                             // ALWAYS use △ (上車 / 勾門鎖 QTE) — ZERO □ window smash!
                             lx = 0; ly = 0; rx = 0; ry = 0
                             self.curriculumLastInteractAt = nowTick
                             self.lastAutoEnterCarTriangleTime = nowTick
                             self.curriculumLastTriangleAt = nowTick
-                            self.curriculumDoorAnimUntil = nowTick + 3.6
+                            self.curriculumDoorAnimUntil = nowTick + 4.2
                             self.curriculumInteractAttemptCount += 1
                             self.activeKeyExpirations["triangle"] = now.addingTimeInterval(0.28)
                             buttons |= UInt32(CB_BTN_TRIANGLE)
@@ -4539,6 +4558,24 @@ public final class NativePS5StudioModel: ObservableObject {
                     }
                 } else {
                     self.onFootNoCarAcc += dt
+                    let liveCVSearch = self.decoder.latestDirectCV()
+                    let hasRoadSearch = (liveCVSearch.minimapRoadLeft + liveCVSearch.minimapRoadCenter + liveCVSearch.minimapRoadRight) >= 0.12
+                    // Real-time 60Hz DepthAnythingV2 Wall-Avoidance while searching for roadside cars!
+                    let wallAvoid = self.robDepthAvoider.stepCarSearch(
+                        now: nowTick,
+                        depthAvailable: self.lastANE.depthAvailable,
+                        openL: openL, openC: openC, openR: openR,
+                        frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                        minimapRoadSteerX: liveCVSearch.minimapRoadSteerX,
+                        hasMinimapRoad: hasRoadSearch
+                    )
+                    if wallAvoid.isAvoidingWall {
+                        lx = wallAvoid.lx
+                        ly = wallAvoid.ly
+                        rx = wallAvoid.rx
+                        self.currentDecisionSource = wallAvoid.reasonZh
+                        return
+                    }
                     let closeUpHoodieWallClip = self.lastANE.characterDetected && openL < 0.32 && openR < 0.32
                     let needWallEscape = self.stuckLowDiffSeconds >= 1.8
                         || (openC < 0.25 && self.latestSwiftS0MotionEnergy < 0.010)
@@ -4569,7 +4606,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         rx = Int16((openDir * 12000.0).rounded())
                     } else if self.decoder.latestPixelBuffer() != nil {
                         // Use calibrated bottom-left Minimap Road to leave dead-ends/piers and walk toward main street traffic!
-                        let liveCVWalk = self.decoder.latestDirectCV()
+                        let liveCVWalk = liveCVSearch
                         let facingWaterOrDeadEnd = liveCVWalk.minimapRoadLeft < 0.08
                             && liveCVWalk.minimapRoadCenter < 0.08
                             && liveCVWalk.minimapRoadRight < 0.08
@@ -5002,7 +5039,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             lx = Int16((openDir * 32000.0).rounded())
                             ly = -32767
                             rx = Int16((openDir * 16000.0).rounded())
-                        } else if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.y2 >= 0.54 {
+                        } else if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.19 && car.y2 >= 0.56 {
                             let scanDec = self.sellCarR1Scanner.step(
                                 now: nowTick,
                                 carCx: car.x + car.w * 0.5,
@@ -5062,11 +5099,28 @@ public final class NativePS5StudioModel: ObservableObject {
                         ly = -32767
                         rx = Int16((openDir * 16000.0).rounded())
                     } else {
-                        let cycle = nowTick.truncatingRemainder(dividingBy: 4.0)
-                        let flankSteer = max(-0.45, min(0.45, (openR - openL) * 0.95))
-                        lx = Int16((flankSteer * 32000.0).rounded())
-                        ly = -32767
-                        rx = (cycle >= 3.0) ? 11000 : 0
+                        let liveCVSearch2 = self.decoder.latestDirectCV()
+                        let hasRoadSearch2 = (liveCVSearch2.minimapRoadLeft + liveCVSearch2.minimapRoadCenter + liveCVSearch2.minimapRoadRight) >= 0.12
+                        let wallAvoid2 = self.robDepthAvoider.stepCarSearch(
+                            now: nowTick,
+                            depthAvailable: self.lastANE.depthAvailable,
+                            openL: openL, openC: openC, openR: openR,
+                            frontCollisionRisk: self.lastANE.frontCollisionRisk,
+                            minimapRoadSteerX: liveCVSearch2.minimapRoadSteerX,
+                            hasMinimapRoad: hasRoadSearch2
+                        )
+                        if wallAvoid2.isAvoidingWall {
+                            lx = wallAvoid2.lx
+                            ly = wallAvoid2.ly
+                            rx = wallAvoid2.rx
+                            self.currentDecisionSource = wallAvoid2.reasonZh
+                        } else {
+                            let cycle = nowTick.truncatingRemainder(dividingBy: 4.0)
+                            let flankSteer = max(-0.45, min(0.45, (openR - openL) * 0.95))
+                            lx = Int16((flankSteer * 32000.0).rounded())
+                            ly = -32767
+                            rx = (cycle >= 3.0) ? 11000 : 0
+                        }
                     }
                 case .l2aEnterCarSeat:
                     // L2a: L + R + △ to enter a car and sit in driver seat!
