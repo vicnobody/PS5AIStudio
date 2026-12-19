@@ -734,12 +734,14 @@ public final class CleanSellCarController: @unchecked Sendable {
             drivingClearAcc = 0
         }
 
-        // --- A. GENTLE 2-PHASE REVERSE-OUT (L2=155 for 1.05s — clears bumper cleanly WITHOUT 180° sports-car spinouts!) ---
+        // --- A. PROGRESSIVE 2-PHASE REVERSE-OUT ---
+        // Attempt 1: L2=185, moderate steer ±24000 for 1.55s (0.6s shift + 0.95s clean 4-5m backout, clears curbs WITHOUT 180° drift spin!)
+        // Attempt 2+: L2=195 for 2.10s with OPPOSITE steer so wedged curbs/trees/parking stalls ALWAYS break free!
         if reverseActive {
             let el = input.nowTs - reverseStartedAt
             if input.motionEnergy > reversePeakMotion { reversePeakMotion = input.motionEnergy }
-            let revPhaseEnd: Double = 1.05
-            let phase2End: Double = 1.80
+            let revPhaseEnd: Double = (consecutiveFailedReverses >= 2) ? 2.10 : 1.55
+            let phase2End: Double = revPhaseEnd + 0.85
             if el >= phase2End {
                 reverseActive = false
                 driveStuckAcc = 0.0
@@ -749,25 +751,25 @@ public final class CleanSellCarController: @unchecked Sendable {
                 reversePeakMotion = 0.0
             }
             if el < revPhaseEnd {
-                // Phase 1: Gentle controlled reverse (L2=155, steer ±22000) to clear bumper by ~2.5m (~45° nose angle!)
+                let revL2: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
                 return Output(
-                    lx: Int16((reverseDir * 22000.0).rounded()),
-                    r2: 0, l2: 155,
+                    lx: Int16((reverseDir * 24000.0).rounded()),
+                    r2: 0, l2: revL2,
                     phase: .driveToDropOff,
-                    statusZh: "🚗 [Clean] 輕柔倒車轉角脫障（\(String(format: "%.1f", el))/1.1s）",
+                    statusZh: "🚗 [Clean] 漸進倒車脫障（第 \(consecutiveFailedReverses) 次・\(String(format: "%.1f", el))/\(String(format: "%.1f", revPhaseEnd))s）",
                     requestMapDropOff: needMapNow,
                     isInVehicle: true
                 )
             } else {
-                // Phase 2: Gentle GPS/open-side rollout onto the road (R2=112 so sports cars never skid!)
+                // Phase 2: Gentle GPS/open-side rollout onto the road (R2=116 so sports cars never skid!)
                 let rollSteer: Double = input.gpsDetected
                     ? max(-0.70, min(0.70, input.gpsNearOffset))
                     : ((input.depthOpenR >= input.depthOpenL) ? 0.55 : -0.55)
                 return Output(
                     lx: Int16((rollSteer * 21000.0).rounded()),
-                    r2: 112, l2: 0,
+                    r2: 116, l2: 0,
                     phase: .driveToDropOff,
-                    statusZh: "🚗 [Clean] 倒車完畢緩速對齊駛出（\(String(format: "%.1f", el))/1.8s）",
+                    statusZh: "🚗 [Clean] 倒車完畢緩速對齊駛出（\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2End))s）",
                     requestMapDropOff: needMapNow,
                     isInVehicle: true
                 )
@@ -808,11 +810,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             reverseActive = true
             reverseStartedAt = input.nowTs
             reversePeakMotion = 0.0
+            let revL2Now: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
             return Output(
-                lx: Int16((reverseDir * 22000.0).rounded()),
-                r2: 0, l2: 155,
+                lx: Int16((reverseDir * 24000.0).rounded()),
+                r2: 0, l2: revL2Now,
                 phase: .driveToDropOff,
-                statusZh: blockedCarAhead ? "🚗 [Clean] 前方有停放車輛阻擋 → 輕柔倒車轉角脫離" : "🚗 [Clean] 前方受阻 → 輕柔倒車脫困（第 \(consecutiveFailedReverses) 次）",
+                statusZh: blockedCarAhead ? "🚗 [Clean] 前方有停放車輛阻擋 → 漸進倒車脫離" : "🚗 [Clean] 前方受阻 → 漸進倒車脫困（第 \(consecutiveFailedReverses) 次）",
                 requestMapDropOff: needMapNow,
                 isInVehicle: true
             )
@@ -831,19 +834,24 @@ public final class CleanSellCarController: @unchecked Sendable {
         if hasActiveBanner {
             let sideBlocked = (input.turnBannerSteer < -0.35 && input.depthOpenL < 0.30)
                 || (input.turnBannerSteer > 0.35 && input.depthOpenR < 0.30)
-            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.15) : 0.0
+            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.28) : 0.0
             targetSteer = sideBlocked
-                ? max(-1.0, min(1.0, input.turnBannerSteer * 0.22 + gpsAssist + depthBias * 0.58))
-                : max(-1.0, min(1.0, input.turnBannerSteer * 0.72 + gpsAssist + depthBias * 0.18))
+                ? max(-1.0, min(1.0, input.turnBannerSteer * 0.22 + gpsAssist + depthBias * 0.52))
+                : max(-1.0, min(1.0, input.turnBannerSteer * 0.58 + gpsAssist + depthBias * 0.14))
         } else if hasPreBanner {
             let base = input.gpsDetected ? gpsLookahead : input.minimapRoadSteerX
             targetSteer = max(-1.0, min(1.0, input.turnBannerSteer * 0.42 + base * 0.42 + depthBias * 0.16))
         } else if input.gpsDetected {
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.14) : 0.0
-            targetSteer = max(-1.0, min(1.0, gpsLookahead * 0.66 + esc + input.minimapRoadSteerX * 0.15 + depthBias * 0.19))
+            targetSteer = max(-1.0, min(1.0, gpsLookahead * 0.68 + esc + input.minimapRoadSteerX * 0.15 + depthBias * 0.17))
         } else {
+            // When road straight ahead is open (depthOpenC >= 0.45), trust minimap road geometry (0.72)
+            // and keep depthBias gentle (0.16) so bright concrete bridge embankments NEVER yank the car off the street!
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.30) : 0.0
-            targetSteer = max(-1.0, min(1.0, input.minimapRoadSteerX * 0.50 + esc + depthBias * 0.45))
+            let openAhead = input.depthOpenC >= 0.45
+            targetSteer = openAhead
+                ? max(-1.0, min(1.0, input.minimapRoadSteerX * 0.72 + esc + depthBias * 0.16))
+                : max(-1.0, min(1.0, input.minimapRoadSteerX * 0.45 + esc + depthBias * 0.45))
         }
 
         let alpha = hasActiveBanner ? 0.56 : (sharpTurn ? 0.46 : 0.25)

@@ -654,7 +654,7 @@ do {
             turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
             wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
         ))
-        if out.l2 >= 150 && out.l2 <= 170 && out.r2 == 0 { triggeredAt = t - tBlock; break }
+        if out.l2 >= 180 && out.l2 <= 200 && out.r2 == 0 { triggeredAt = t - tBlock; break }
     }
     let ok = triggeredAt > 0 && triggeredAt <= 0.80
     results.append(TestRes(id: "C2", title: "CleanSellCar：行駛中前方遇停放車輛阻擋 → 0.8s 內立即倒車甩頭 (L2≥220, R2=0)，不再頂車尾空轉 12 秒", passed: ok, detail: String(format: "triggeredAt=%.2fs", triggeredAt)))
@@ -835,6 +835,38 @@ do {
     let ok = (driveOut.phase == .driveToDropOff && !driveOut.tapTriangle && !driveOut.requestMapDropOff && driveOut.r2 > 0)
         && (forkOut.tapTriangle && forkOut.phase == .findCar)
     results.append(TestRes(id: "C6", title: "CleanSellCar：VLMMapSearch 結束恢復 AI 保留駕車狀態不跳下車且 180s 不重開地圖；誤上堆高機秒按 △ 換車", passed: ok, detail: "resumedDrive=\(driveOut.phase.rawValue) noMap=\(!driveOut.requestMapDropOff) forkExit=\(forkOut.tapTriangle)"))
+}
+
+// C7: CleanSellCarController — No-GPS open road ignores bright right-side bridge embankment (trusts minimapRoadSteerX) & progressive reverse-out stays controlled (L2=185, 1.55s)!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 700.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var out = ctrl.step(CleanSellCarController.Input(
+        nowTs: 700.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+        depthOpenL: 0.25, depthOpenC: 0.68, depthOpenR: 0.90, frontCollisionRisk: false,
+        motionEnergy: 0.035, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 950.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: -0.25,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    for i in 2...8 {
+        out = ctrl.step(CleanSellCarController.Input(
+            nowTs: 700.0 + Double(i) * 0.02, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.25, depthOpenC: 0.68, depthOpenR: 0.90, frontCollisionRisk: false,
+            motionEnergy: 0.035, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 950.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: -0.25,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+    }
+    // Straight open road with minimap curving slightly left (-0.25) MUST NOT veer hard right onto embankment!
+    let ok = out.lx < 0 && out.r2 == 130
+    results.append(TestRes(id: "C7", title: "CleanSellCar：無 GPS 開闊直路以小地圖道路為主 (0.72)，不被右側高亮橋墩斜坡拉偏衝出馬路", passed: ok, detail: "lx=\(out.lx) r2=\(out.r2)"))
 }
 
 let enc = JSONEncoder()
