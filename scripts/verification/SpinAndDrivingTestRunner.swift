@@ -1112,6 +1112,42 @@ struct SpinAndDrivingTestRunner {
             return (ok, detail)
         }
 
+        // =====================================================================
+        // S12: 通緝駕車遇 T 字路口青綠 GPS 急轉（即使小地圖紅藍閃爍 50% 仍須順 GPS 減速過彎不直衝撞牆）
+        // =====================================================================
+        suite.run(
+            id: "S12",
+            group: "S12",
+            title: "通緝駕車有青綠 GPS 路線遇 90° 右轉必須減速右切過彎（不因紅藍閃爍忽略 GPS 以 R2=230 直衝撞牆）"
+        ) {
+            let fsm = UnifiedS0FSMController()
+            var t: TimeInterval = 1000.0
+            var lastOut: UnifiedS0FSMController.Output? = nil
+            for stepIdx in 1...6 {
+                t += dt
+                lastOut = fsm.step(UnifiedS0FSMController.Input(
+                    nowTs: t, dt: dt, fsm: "wanted_evasion", microGoalID: "evade",
+                    isDrivingConfirmed: true, wantedStars: 1, policeAlert: true,
+                    policeZoneRatio: 0.50, policeCentroidX: 0.2, policeCentroidY: 0.1, policeEscapeSteerX: -0.3,
+                    depthOpenL: 0.55, depthOpenC: 0.50, depthOpenR: 0.60,
+                    gpsDetected: true, gpsNearOffset: 0.85, gpsFarOffset: 0.85,
+                    pixelDiff: 0.04, frontCollisionRisk: false,
+                    damageVignette: 0, edgeThreat: "none", gunshotDetected: false, healthDropped: false,
+                    minimapRoadLeft: 0.0, minimapRoadCenter: 0.0, minimapRoadRight: 0.0, minimapRoadSteerX: 0.0,
+                    compassYawDelta: 0, lateralFlow: 0, prevCmdLX: 0, prevCmdLY: 0, prevCmdRX: 0,
+                    boardingInProgress: false,
+                    lumaDescriptor: linearWalkDescriptor(stepIndex: stepIdx),
+                    minimapPatch: translatingMinimapPatch(stepIndex: stepIdx)
+                ))
+            }
+            let out = lastOut!
+            let ok = out.tookControl && out.lx > 12000 && out.r2 <= 155 && out.l2 == 0
+            let detail = ok
+                ? "1★ 紅藍區 50% + 青綠 GPS 右轉 (+0.85) 正確減速右切過彎 (lx=+\(out.lx), r2=\(out.r2), l2=0)"
+                : "失敗：lx=\(out.lx) r2=\(out.r2) l2=\(out.l2) status=\(out.statusZh)"
+            return (ok, detail)
+        }
+
         suite.emitJSONAndExit()
     }
 }

@@ -481,18 +481,25 @@ public final class UnifiedS0FSMController {
 
             let depthBias = max(-1.0, min(1.0, (input.depthOpenR - input.depthOpenL) * 1.40))
             let targetSteer: Double
-            if isWanted && input.policeZoneRatio >= 0.025 {
-                // Keep the car ON the road while escaping police so high speed doesn't steer straight into buildings!
+            let sharpGPSTurn = input.gpsDetected && abs(input.gpsNearOffset) > 0.50
+            if isWanted && input.gpsDetected {
+                // Bright teal-green GPS route shines through GTA 6's red/blue minimap flashes (even when grey roads are hidden!).
+                // Follow the GPS road geometry first so police escapes actually carve 90° turns instead of flying off T-intersections into walls!
+                let rawEsc = (input.policeZoneRatio >= 0.025 && abs(input.policeEscapeSteerX) > 0.05) ? input.policeEscapeSteerX : 0.0
+                targetSteer = max(-1.0, min(1.0, input.gpsNearOffset * 0.65 + rawEsc * 0.15 + depthBias * 0.20))
+            } else if isWanted && input.policeZoneRatio >= 0.025 {
+                // No GPS route: keep the car ON the road while escaping police cones
                 let rawEsc = abs(input.policeEscapeSteerX) > 0.05 ? input.policeEscapeSteerX : (depthBias >= 0 ? 0.70 : -0.70)
                 targetSteer = max(-1.0, min(1.0, input.minimapRoadSteerX * 0.45 + rawEsc * 0.30 + depthBias * 0.25))
             } else if input.gpsDetected {
-                // Fuse 55% GPS + 25% Minimap Road + 20% Depth3D obstacle avoidance for clean city/highway tracking
-                targetSteer = max(-1.0, min(1.0, input.gpsNearOffset * 0.55 + input.minimapRoadSteerX * 0.25 + depthBias * 0.20))
+                // Fuse 62% GPS + 20% Minimap Road + 18% Depth3D obstacle avoidance for crisp city/highway turns
+                targetSteer = max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.minimapRoadSteerX * 0.20 + depthBias * 0.18))
             } else {
                 // No GPS route: follow calibrated bottom-left Minimap Road + Depth3D openness!
                 targetSteer = max(-1.0, min(1.0, input.minimapRoadSteerX * 0.50 + depthBias * 0.50))
             }
-            smoothedSteer = smoothedSteer * 0.76 + targetSteer * 0.24
+            let steerAlpha = sharpGPSTurn ? 0.45 : 0.24
+            smoothedSteer = smoothedSteer * (1.0 - steerAlpha) + targetSteer * steerAlpha
             let steerInt = Int16(max(-31000, min(31000, Int((smoothedSteer * 30000.0).rounded()))))
 
             if input.depthOpenC < 0.16 {
@@ -522,15 +529,20 @@ public final class UnifiedS0FSMController {
 
             let absS = abs(smoothedSteer)
             let rawThrottle: UInt8
-            if isEscaping {
-                rawThrottle = absS > 0.45 ? 180 : 230
+            if sharpGPSTurn {
+                // Slow down into 90° T-intersection turns so the car carves the corner onto the cross-street instead of plowing into buildings!
+                rawThrottle = isEscaping ? 145 : 130
+            } else if isEscaping {
+                rawThrottle = (input.gpsDetected && abs(input.gpsNearOffset) > 0.30) ? 175 : (absS > 0.45 ? 180 : 230)
             } else {
                 rawThrottle = absS > 0.45 ? 150 : (absS > 0.22 ? 160 : 175)
             }
             let throttle: UInt8 = (!isEscaping && input.nowTs < drivingJustEnteredUntil) ? min(rawThrottle, 155) : rawThrottle
             let statusLabel: String
             if isWanted {
-                let dirTag = smoothedSteer < -0.15 ? "左切逃離紅藍區" : (smoothedSteer > 0.15 ? "右切逃離紅藍區" : "直線全速逃離")
+                let dirTag = input.gpsDetected
+                    ? String(format: "沿GPS逃離(%+.2f)", input.gpsNearOffset)
+                    : (smoothedSteer < -0.15 ? "左切逃離紅藍區" : (smoothedSteer > 0.15 ? "右切逃離紅藍區" : "直線全速逃離"))
                 statusLabel = "🚨 通緝駕車逃跑（\(input.wantedStars)★・紅藍區=\(Int(input.policeZoneRatio * 100))%・\(dirTag)）"
             } else if isHostileSurvival {
                 statusLabel = "🛡️ 遭受攻擊駕車急駛脫離"
