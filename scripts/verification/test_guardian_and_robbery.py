@@ -425,14 +425,15 @@ do {
     results.append(TestRes(id: "G28", title: "回歸防護：賣車模式識別車頭引擎蓋「打開/關閉」提示改為側繞駕駛座車門，不擋真「勾門鎖」且不影響搶店模式", passed: ok, detail: "hood=\(hoodDetected) close=\(closeDetected) lockpickOk=\(lockpickNotBlocked) robIgnore=\(otherModeIgnored)"))
 }
 
-// G29: Regression — Stage-1 Door Lockpick fires BOTH after OCR "勾門鎖" AND after unprompted △ press when standing motionless at a locked SUV door (motion < 0.008 for >=2.0s), NEVER while walking away!
+// G29: Regression — Stage-1 Door Lockpick fires BOTH after OCR "勾門鎖" AND after unprompted △ press when standing CONTINUOUSLY motionless >=2.0s at a locked SUV door, rejecting brief 0.2s turn/knockdown dips!
 do {
-    let ocrPath = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 1.0, sinceAnyCarTriangleSec: 1.0, motionEnergy: 0.015, characterStillOutside: true)
-    let unpromptedDoor = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 2.3, motionEnergy: 0.004, characterStillOutside: true)
-    let walkingAwayBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 2.5, motionEnergy: 0.025, characterStillOutside: true)
-    let drivingBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: true, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 1.0, sinceAnyCarTriangleSec: 2.5, motionEnergy: 0.002, characterStillOutside: false)
-    let ok = ocrPath && unpromptedDoor && walkingAwayBlocked && drivingBlocked
-    results.append(TestRes(id: "G29", title: "回歸防護：階段1車門勾鎖支援「無 OCR 提示直接按 △ 後靜止 2s」主動掃描 (R) 甜區，步行離開絕不誤觸", passed: ok, detail: "ocr=\(ocrPath) unprompted=\(unpromptedDoor) walkBlk=\(walkingAwayBlocked) drvBlk=\(drivingBlocked)"))
+    let ocrPath = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 1.0, sinceAnyCarTriangleSec: 1.0, motionEnergy: 0.015, characterStillOutside: true, continuousDoorStillSec: 0.0)
+    let briefDipBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 2.3, motionEnergy: 0.004, characterStillOutside: true, continuousDoorStillSec: 0.2)
+    let unpromptedDoor = QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 2.3, motionEnergy: 0.004, characterStillOutside: true, continuousDoorStillSec: 2.1)
+    let walkingAwayBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: false, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 999.0, sinceAnyCarTriangleSec: 2.5, motionEnergy: 0.025, characterStillOutside: true, continuousDoorStillSec: 2.5)
+    let drivingBlocked = !QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(isDriving: true, inLockpickCooldown: false, hasWeaponAmmoHUD: false, sinceLockedDoorTriangleSec: 1.0, sinceAnyCarTriangleSec: 2.5, motionEnergy: 0.002, characterStillOutside: false, continuousDoorStillSec: 3.0)
+    let ok = ocrPath && briefDipBlocked && unpromptedDoor && walkingAwayBlocked && drivingBlocked
+    results.append(TestRes(id: "G29", title: "回歸防護：階段1車門勾鎖要求連續門邊靜止 ≥2.0s 才觸發無提示 (R) 掃描（擋掉 0.2s 短暫停頓誤轉仰天），有 OCR 提示照常秒觸發", passed: ok, detail: "ocr=\(ocrPath) dipBlk=\(briefDipBlocked) unprompted=\(unpromptedDoor) walkBlk=\(walkingAwayBlocked) drvBlk=\(drivingBlocked)"))
 }
 
 // G30: Regression — DrivingGPSBurnoutTracker detects 4.5s fence burnout (GPS unchanged under R2>=80, even during 1★ flashing minimap!) and resets cleanly when moving >=14m!

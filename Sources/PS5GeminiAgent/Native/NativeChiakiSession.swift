@@ -859,6 +859,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var ignitionHotwireActive: Bool = false
     private var ignitionHotwireCooldownUntil: TimeInterval = 0
     private var seatedIdleNoMoveSec: Double = 0
+    private var doorMotionlessAccSec: Double = 0
     private var cameraRecoveryUntil: TimeInterval = 0
     private var manualButtonActiveUntil: TimeInterval = 0
     private var faultInjectedWantedUntil: TimeInterval = 0
@@ -2454,9 +2455,14 @@ public final class NativePS5StudioModel: ObservableObject {
             return ("lockpick_l", "偵測 L 左搖桿開鎖 QTE")
         }
         // Stage-1 Door Lockpick: After pressing △ on a locked car (either OCR-confirmed "勾門鎖" OR unprompted parked SUV
-        // where GTA 6 opens the pure-white (R) ring directly on the driver's window while Jason stands motionless at the door!)
+        // where GTA 6 opens the pure-white (R) ring directly on the driver's window while Jason stands continuously motionless >=2.0s!)
         let sinceLockedDoorTri = lastLockedDoorTriangleAt > 0 ? (nowTs - lastLockedDoorTriangleAt) : 999.0
         let sinceAnyCarTri = curriculumLastTriangleAt > 0 ? (nowTs - curriculumLastTriangleAt) : 999.0
+        if !isDriving && sinceAnyCarTri >= 0.0 && sinceAnyCarTri <= 8.5 && latestSwiftS0MotionEnergy < 0.007 {
+            doorMotionlessAccSec = min(10.0, doorMotionlessAccSec + (1.0 / 60.0))
+        } else if isDriving || latestSwiftS0MotionEnergy >= 0.010 || sinceAnyCarTri > 8.5 {
+            doorMotionlessAccSec = 0
+        }
         if QTEIgnitionAndSafetyPolicy.shouldTriggerStage1DoorLockpick(
             isDriving: isDriving,
             inLockpickCooldown: inLockpickCooldown,
@@ -2464,7 +2470,8 @@ public final class NativePS5StudioModel: ObservableObject {
             sinceLockedDoorTriangleSec: sinceLockedDoorTri,
             sinceAnyCarTriangleSec: sinceAnyCarTri,
             motionEnergy: latestSwiftS0MotionEnergy,
-            characterStillOutside: lastANE.characterDetected
+            characterStillOutside: lastANE.characterDetected,
+            continuousDoorStillSec: doorMotionlessAccSec
         ) {
             return ("lockpick_r", "🔓 階段1車門勾鎖：偵測 △ 門鎖靜止後主動旋轉 R 尋找紅光甜區")
         }
@@ -3758,7 +3765,7 @@ public final class NativePS5StudioModel: ObservableObject {
             && (curriculumEngineStarted || seatedIdleNoMoveSec >= 1.5)
             && hudWantedStars == 0 {
             let cvSC = decoder.latestDirectCV()
-            let hasDropOffRoute = cvSC.gpsDetected || (filteredRobDistM ?? 9999.0) < 9000.0
+            let hasDropOffRoute = cvSC.gpsDetected || (lastANE.gpsWaypointX != nil)
             if !hasDropOffRoute && (nowTick - lastSellCarDropOffMapAt) >= 45.0 {
                 lastSellCarDropOffMapAt = nowTick
                 startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
@@ -4541,8 +4548,9 @@ public final class NativePS5StudioModel: ObservableObject {
                         rx = Int16((openDir * 16000.0).rounded())
                         return
                     }
-                    // SELL_CAR: Before stealing a candidate car, hold R1 (~1.8s) to scan vehicle value!
-                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.19 && car.y2 >= 0.56 {
+                    // SELL_CAR: Before stealing a candidate car, hold R1 (~0.75s) at MEDIUM distance (w=16..30%) to scan vehicle value!
+                    // NEVER press R1 at point-blank (w > 30%) where GTA 6 snaps Jason into bumper COVER!
+                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.w <= 0.30 && car.y2 >= 0.54 {
                         let scanDec = self.sellCarR1Scanner.step(
                             now: nowTick,
                             carCx: car.x + car.w * 0.5,
@@ -5095,7 +5103,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             lx = Int16((openDir * 32000.0).rounded())
                             ly = -32767
                             rx = Int16((openDir * 16000.0).rounded())
-                        } else if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.19 && car.y2 >= 0.56 {
+                        } else if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.w <= 0.30 && car.y2 >= 0.54 {
                             let scanDec = self.sellCarR1Scanner.step(
                                 now: nowTick,
                                 carCx: car.x + car.w * 0.5,

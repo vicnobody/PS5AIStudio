@@ -735,7 +735,7 @@ public struct SellCarR1ScanPolicy: Sendable {
         ocrLines: [String],
         walletCashUSD: Int,
         minValueUSD: Int = 1000,
-        scanDurationSec: Double = 1.15
+        scanDurationSec: Double = 0.75
     ) -> Decision {
         // Already approved this car sector recently -> proceed directly to △ steal/lockpick!
         if now < approvedUntil && abs(carCx - approvedCarCx) <= 0.28 {
@@ -845,7 +845,8 @@ public enum QTEIgnitionAndSafetyPolicy {
     /// Supports BOTH:
     /// 1) OCR-confirmed `"勾門鎖"/"破窗"` prompt (`sinceLockedDoorTriangleSec` in 0.85..9.5s, `motionEnergy < 0.025`), AND
     /// 2) Unprompted locked-car `△` press (e.g. parked SUV where GTA 6 opens the white `(R)` ring directly on the window
-    ///    without showing OCR text first): triggers if Jason stands motionless (`motionEnergy < 0.008`) at the door for 2.0..7.5s!
+    ///    without showing OCR text first): requires CONTINUOUS `continuousDoorStillSec >= 2.0` (`motionEnergy < 0.007`)
+    ///    so brief turn/knockdown dips NEVER falsely spin the camera into the sky!
     public static func shouldTriggerStage1DoorLockpick(
         isDriving: Bool,
         inLockpickCooldown: Bool,
@@ -853,7 +854,8 @@ public enum QTEIgnitionAndSafetyPolicy {
         sinceLockedDoorTriangleSec: Double,
         sinceAnyCarTriangleSec: Double,
         motionEnergy: Double,
-        characterStillOutside: Bool
+        characterStillOutside: Bool,
+        continuousDoorStillSec: Double = 0.0
     ) -> Bool {
         guard !isDriving, !inLockpickCooldown, !hasWeaponAmmoHUD else { return false }
         let ocrPromptPath = sinceLockedDoorTriangleSec >= 0.85
@@ -861,7 +863,8 @@ public enum QTEIgnitionAndSafetyPolicy {
             && motionEnergy < 0.025
         let unpromptedDoorPath = characterStillOutside
             && sinceAnyCarTriangleSec >= 2.0
-            && sinceAnyCarTriangleSec <= 7.5
+            && sinceAnyCarTriangleSec <= 8.0
+            && continuousDoorStillSec >= 2.0
             && motionEnergy < 0.008
         return ocrPromptPath || unpromptedDoorPath
     }
