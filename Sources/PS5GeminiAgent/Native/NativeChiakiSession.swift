@@ -4226,7 +4226,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         self.currentDecisionSource = "👁️ VLM 搜尋入口/收銀機：\(self.vlmRobberyReasonZh)"
                         return
                     }
-                } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && robDistM < 900.0 {
+                } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && (robDistM < 900.0 || robDistM >= 9998.0) {
                     // Track 5.5s distance progress for Bug2 long-flank building-exit & circumnavigation!
                     // Using 12.5s committed flank guarantees clearing an entire building/parking lot instead of walking right back through the same door!
                     if self.robDistAnchorM < 0 || robDistM <= self.robDistAnchorM - 6.0 {
@@ -4757,7 +4757,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         self.currentDecisionSource = "👁️ VLM 搜尋入口/收銀機：\(self.vlmRobberyReasonZh)"
                         return
                     }
-                } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && robDistM < 900.0 {
+                } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && (robDistM < 900.0 || robDistM >= 9998.0) {
                     // Track 5.5s distance progress for Bug2 long-flank building-exit & circumnavigation!
                     // Using 12.5s committed flank guarantees clearing an entire building/parking lot instead of walking right back through the same door!
                     if self.robDistAnchorM < 0 || robDistM <= self.robDistAnchorM - 6.0 {
