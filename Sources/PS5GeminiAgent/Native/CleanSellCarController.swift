@@ -235,6 +235,19 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastMapRequestAt = -999.0
     }
 
+    /// Preserves `.driveToDropOff` state and 180s map cooldown when `VLMMapSearch` closes the map and resumes AI!
+    public func resumeDrivingAfterMap(nowTs: TimeInterval) {
+        phase = .driveToDropOff
+        phaseStartedAt = nowTs
+        inCarConfirmAcc = 2.0
+        onFootConfirmAcc = 0
+        reverseActive = false
+        driveStuckAcc = 0
+        consecutiveFailedReverses = 0
+        noRouteSince = 0
+        lastMapRequestAt = nowTs
+    }
+
     // MARK: - Pure Perception Helpers (Deterministic & Unit-Tested)
 
     public static func isVLMDriving(_ obs: String) -> Bool {
@@ -281,6 +294,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             || lower.contains("lockpick") || lower.contains("break window")
     }
 
+    public static func isForkliftOrNonSellable(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        return joined.contains("堆高機") || joined.contains("forklift")
+    }
+
     public static func isHoodOrTrunkPrompt(_ ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ")
         guard !hasLockedDoorPrompt(ocrLines) else { return false }
@@ -298,6 +316,15 @@ public final class CleanSellCarController: @unchecked Sendable {
         let standingOut = Self.isStandingOutside(input)
         let egoCar = Self.hasCenteredEgoVehicle(input.vehicles)
         let vlmDrv = Self.isVLMDriving(input.vlmObservation)
+
+        // Never waste time trying to hotwire or drive a slow industrial forklift!
+        if Self.isForkliftOrNonSellable(input.ocrLines) {
+            phase = .findCar
+            phaseStartedAt = input.nowTs
+            blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 25.0))
+            boardingWaitUntil = 0
+            return Output(tapTriangle: true, phase: .findCar, statusZh: "🚧 [Clean] 偵測堆高機（非可賣車輛）→ 按 △ 下車換車")
+        }
 
         // Track clean, debounced in-vehicle vs on-foot confirmation
         if !standingOut && (egoCar || vlmDrv) {

@@ -807,6 +807,36 @@ do {
     results.append(TestRes(id: "C5", title: "CleanSellCar：車頭頂護欄前進未動 → 先試輕柔倒車 (L2=165) 確認引擎已發動並直接倒出，不浪費 7.5s 假點火", passed: ok, detail: "revProbe=\(sawReverseProbe) drive=\(enteredDriveWithoutHotwire) noHotwire=\(!sawHotwire)"))
 }
 
+// C6: CleanSellCarController — resumeDrivingAfterMap preserves .driveToDropOff + 180s map cooldown (never jumps out of car after VLMMapSearch!), and forklift ("卡林 堆高機") immediately exits via △!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 600.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    let driveOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: 605.0, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "", ocrLines: [],
+        depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+        motionEnergy: 0.03, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let forkOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: 606.0, dt: 0.02, vehicles: [],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.35,
+        vlmObservation: "", ocrLines: ["卡林", "堆高機"],
+        depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+        motionEnergy: 0.0, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 900.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let ok = (driveOut.phase == .driveToDropOff && !driveOut.tapTriangle && !driveOut.requestMapDropOff && driveOut.r2 > 0)
+        && (forkOut.tapTriangle && forkOut.phase == .findCar)
+    results.append(TestRes(id: "C6", title: "CleanSellCar：VLMMapSearch 結束恢復 AI 保留駕車狀態不跳下車且 180s 不重開地圖；誤上堆高機秒按 △ 換車", passed: ok, detail: "resumedDrive=\(driveOut.phase.rawValue) noMap=\(!driveOut.requestMapDropOff) forkExit=\(forkOut.tapTriangle)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

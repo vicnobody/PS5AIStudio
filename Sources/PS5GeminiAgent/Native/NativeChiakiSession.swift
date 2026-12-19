@@ -5873,7 +5873,6 @@ public final class NativePS5StudioModel: ObservableObject {
             && !isSettingMapWaypoint
             && !isReturningToGTA6
             && !swimOut.isSwimming
-            && !liveHasMapMenuOCR
             && activeBranch != .menuOCR
             && activeBranch != .cutsceneDialogue {
             let dtClean = lastCleanSellCarTickAt > 0 ? min(0.10, max(0.005, nowTick - lastCleanSellCarTickAt)) : (1.0 / 60.0)
@@ -7045,6 +7044,7 @@ public final class NativePS5StudioModel: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isConnected else { return }
         mapSearchTask?.cancel()
+        let wasCleanDrivingBeforeMap = (v2GoalMode == "sell_car" && cleanSellCarController.phase == .driveToDropOff)
         let shouldAutoResumeAI = resumeAIOnFinish && isAIRunning
         if isAIRunning { stopAI() }
 
@@ -7070,8 +7070,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 if shouldAutoResumeAI && !Task.isCancelled && self.isConnected && !self.isAIRunning {
                     self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務（180s 內不重開地圖）")
                     self.startAI()
-                    // MUST set cooldown AFTER startAI() because startAI() resets lastSellCarDropOffMapAt = 0!
+                    // MUST set cooldown & restore CleanSellCar driving phase AFTER startAI() because startAI() resets state!
                     self.lastSellCarDropOffMapAt = stampNow
+                    if wasCleanDrivingBeforeMap {
+                        self.cleanSellCarController.resumeDrivingAfterMap(nowTs: stampNow)
+                    }
                 } else {
                     self.lastSellCarDropOffMapAt = stampNow
                     if !self.isAIRunning {
