@@ -1476,15 +1476,17 @@ public final class AtomicS0Executor: @unchecked Sendable {
                 summary: "🚨 S0[abort_menu_escape] 連拍 ○ 強退選單逃離追捕 (\(String(format: "%.2fs", el)))"
             )
 
-        // --- Type A: Hide Flashing Grey Stars (ONLY inside vehicle; NEVER freeze dead still on foot next to cops!) ---
+        // --- Type A: Hide Flashing Grey Stars (ONLY inside vehicle AND outside active police red/blue search zone!) ---
         case .hideFlashStars:
-            if !inVehicle {
+            if !inVehicle || hud.inMinimapRedZone {
                 return AtomicS0StepOutput(
                     raw: RawDualSenseCommand(),
                     leftStickPolar: (0, 0), rightStickPolar: (0, 0),
-                    progressStatus: .failed("not_in_vehicle"),
+                    progressStatus: .failed(!inVehicle ? "not_in_vehicle" : "inside_police_red_zone"),
                     tookControl: false,
-                    debugSummary: "🚨 S0[hide_flash_stars] 步行不可原地靜止 → 交由通緝衝刺/搶車脫逃"
+                    debugSummary: !inVehicle
+                        ? "🚨 S0[hide_flash_stars] 步行不可原地靜止 → 交由通緝衝刺/搶車脫逃"
+                        : "🚨 S0[hide_flash_stars] 仍在警方紅藍搜查區內 → 繼續駕車駛離不可停車等抓"
                 )
             }
             if hud.wantedStars == 0 && hud.starState == .none {

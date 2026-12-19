@@ -4269,8 +4269,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 let triangleStalledInLockpick = self.curriculumLastTriangleAt > 0
                     && (nowTick - self.curriculumLastTriangleAt) >= 2.2
                     && !vehicleEval.confirmedDriving
+                let clearlyStandingOutside = self.lastANE.characterDetected && self.lastANE.characterBoxH >= 0.28
                 let safeToPressEnter = (nowTick - self.curriculumRunStartTime) > 1.2
-                    && (self.lastANE.characterDetected || hasBreakWindowPrompt || (nowTick - self.lastConfirmedDrivingTime) > 3.5)
+                    && !vehicleEval.confirmedDriving
+                    && (clearlyStandingOutside || hasBreakWindowPrompt || (nowTick - self.lastConfirmedDrivingTime) > 6.0)
 
                 // PRIORITY 1: Real locked-door prompt (△ 勾門鎖 / □ 破窗) is visible on screen right now!
                 // STRICT USER RULE: NEVER smash window (□ 破窗)! ALWAYS use △ 勾門鎖 -> Lockpick QTE!
