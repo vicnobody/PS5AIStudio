@@ -6776,14 +6776,17 @@ public final class NativePS5StudioModel: ObservableObject {
             defer {
                 self.mapSearchState.isRunning = false
                 self.mapSearchTask = nil
-                if self.mapSearchState.waypointConfirmed {
-                    self.lastSellCarDropOffMapAt = Date().timeIntervalSinceReferenceDate
-                }
+                let stampNow = Date().timeIntervalSinceReferenceDate
                 if shouldAutoResumeAI && !Task.isCancelled && self.isConnected && !self.isAIRunning {
-                    self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務")
+                    self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務（180s 內不重開地圖）")
                     self.startAI()
-                } else if !self.isAIRunning {
-                    self.decoder.setAIExtractionEnabled(false)
+                    // MUST set cooldown AFTER startAI() because startAI() resets lastSellCarDropOffMapAt = 0!
+                    self.lastSellCarDropOffMapAt = stampNow
+                } else {
+                    self.lastSellCarDropOffMapAt = stampNow
+                    if !self.isAIRunning {
+                        self.decoder.setAIExtractionEnabled(false)
+                    }
                 }
             }
             self.decoder.setAIExtractionEnabled(true)
