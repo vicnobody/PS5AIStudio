@@ -1126,11 +1126,12 @@ public struct MinimapGPSRouteAccumulator: Sendable {
     public init() {}
 
     public mutating func ingest(sx: Int, sy: Int, h: Double, s: Double, v: Double) {
-        // Strictly ignore outer minimap border rim where GTA 6 pins purple/pink shop/mission icons & player arrow!
-        guard sx >= 4 && sx <= 27 && sy >= 3 && sy <= 21 else { return }
+        // Calibrated on live GTA 6 driving minimap (`mm_90.jpg`/`mm_91.jpg`, miniX0=0.018, miniW=0.218):
+        // Excludes bottom icon strip (sy >= 22), top street-sign bleed (sy == 0), and outer left/right border blips!
+        guard sx >= 2 && sx <= 30 && sy >= 1 && sy <= 21 else { return }
         let normX = (Double(sx) / 31.0) * 2.0 - 1.0
-        let isFar = sy < 12
-        let isGreenCyan = (h >= 95.0 && h <= 205.0) && s >= 0.38 && v >= 0.55
+        let isFar = sy < 11
+        let isGreenCyan = (h >= 115.0 && h <= 198.0) && s >= 0.35 && v >= 0.60
         let isYellow = (h >= 36.0 && h <= 68.0) && s >= 0.45 && v >= 0.58
         if isGreenCyan || isYellow {
             if isFar { primaryFarSumX += normX; primaryFarCount += 1 }

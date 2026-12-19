@@ -624,9 +624,10 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         let ptr = baseAddr.assumingMemoryBound(to: UInt8.self)
 
         // 1. Calibrated Bottom-Left Minimap HSV + Road + Store + Police Cone Scan
-        //    Measured directly on live PS5 GTA6 screenshot (`roi_minimap.jpg`): x 1.8%..20.5%, y 76.2%..97.0%
+        //    Empirically verified on live GTA 6 driving frames (`mm_90.jpg`/`mm_91.jpg`):
+        //    x 1.8%..23.6% (player arrow centered at x=12.7%), y 76.2%..97.0%
         let miniX0 = Int(Double(w) * 0.018)
-        let miniW = max(36, Int(Double(w) * 0.187))
+        let miniW = max(36, Int(Double(w) * 0.218))
         let miniY0 = Int(Double(h) * 0.762)
         let miniH = max(36, Int(Double(h) * 0.208))
 
