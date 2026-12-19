@@ -1,7 +1,7 @@
 {
-  "categories": [
+  "categories" : [
     {
-      "aliases": [
+      "aliases" : [
         "個人",
         "家",
         "安全屋",
@@ -11,90 +11,90 @@
         "personal",
         "safehouse"
       ],
-      "index": 0,
-      "items": [
+      "index" : 0,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "傑森",
             "jason"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": false,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "主角傑森定位箭頭",
-          "iconEmoji": "🧑",
-          "id": "personal_jason",
-          "itemOrderHint": 0,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Jason",
-          "nameZh": "傑森",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "主角傑森定位箭頭",
+          "iconEmoji" : "🧑",
+          "id" : "personal_jason",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Jason",
+          "nameZh" : "傑森",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "露西亞",
             "lucia"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": false,
-          "iconColor": "cyan",
-          "iconCropPath": "",
-          "iconDescriptionZh": "主角露西亞定位圓點",
-          "iconEmoji": "👩",
-          "id": "personal_lucia",
-          "itemOrderHint": 1,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Lucia",
-          "nameZh": "露西亞",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : false,
+          "iconColor" : "cyan",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "主角露西亞定位圓點",
+          "iconEmoji" : "👩",
+          "id" : "personal_lucia",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Lucia",
+          "nameZh" : "露西亞",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "傑森的載具",
             "我的車",
             "個人載具"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": false,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色小汽車圖示",
-          "iconEmoji": "🚙",
-          "id": "personal_jason_car",
-          "itemOrderHint": 2,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Jason's Vehicle",
-          "nameZh": "傑森的載具",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : false,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "綠色小汽車圖示",
+          "iconEmoji" : "🚙",
+          "id" : "personal_jason_car",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Jason's Vehicle",
+          "nameZh" : "傑森的載具",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "露西亞的載具"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": false,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "淺綠色小汽車圖示",
-          "iconEmoji": "🚗",
-          "id": "personal_lucia_car",
-          "itemOrderHint": 3,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Lucia's Vehicle",
-          "nameZh": "露西亞的載具",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : false,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "淺綠色小汽車圖示",
+          "iconEmoji" : "🚗",
+          "id" : "personal_lucia_car",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Lucia's Vehicle",
+          "nameZh" : "露西亞的載具",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "海濱公寓",
             "公寓",
             "安全屋",
@@ -103,154 +103,344 @@
             "存檔",
             "safehouse"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": false,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色房屋安全屋圖示",
-          "iconEmoji": "🏠",
-          "id": "personal_apt201",
-          "itemOrderHint": 4,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Oceanfront Apt 201",
-          "nameZh": "海濱公寓 201 號",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : false,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "綠色房屋安全屋圖示",
+          "iconEmoji" : "🏠",
+          "id" : "personal_apt201",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Oceanfront Apt 201",
+          "nameZh" : "海濱公寓 201 號",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "大屋倉儲",
             "倉庫",
             "倉儲"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": false,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色倉庫圖示",
-          "iconEmoji": "🏚️",
-          "id": "personal_storage",
-          "itemOrderHint": 5,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Big House Storage",
-          "nameZh": "大屋倉儲",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : false,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "綠色倉庫圖示",
+          "iconEmoji" : "🏚️",
+          "id" : "personal_storage",
+          "itemOrderHint" : 5,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Big House Storage",
+          "nameZh" : "大屋倉儲",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "被扣押的載具",
             "扣車場",
             "拖吊場"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "扣押車輛圖示",
-          "iconEmoji": "🚨",
-          "id": "personal_impound",
-          "itemOrderHint": 6,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Impounded Vehicle",
-          "nameZh": "被扣押的載具",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "扣押車輛圖示",
+          "iconEmoji" : "🚨",
+          "id" : "personal_impound",
+          "itemOrderHint" : 6,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Impounded Vehicle",
+          "nameZh" : "被扣押的載具",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "車庫",
             "個人車庫",
             "garage"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色車庫圖示",
-          "iconEmoji": "🅿️",
-          "id": "personal_garage",
-          "itemOrderHint": 7,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Garage",
-          "nameZh": "車庫",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "綠色車庫圖示",
+          "iconEmoji" : "🅿️",
+          "id" : "personal_garage",
+          "itemOrderHint" : 7,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Garage",
+          "nameZh" : "車庫",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "現金存款",
             "銀行",
             "存錢",
             "atm",
             "提款機"
           ],
-          "categoryIndex": 0,
-          "categoryTitleZh": "個人",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "現金鈔票存款圖示",
-          "iconEmoji": "💵",
-          "id": "personal_deposit",
-          "itemOrderHint": 8,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Cash Deposit",
-          "nameZh": "現金存款",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 0,
+          "categoryTitleZh" : "個人",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "現金鈔票存款圖示",
+          "iconEmoji" : "💵",
+          "id" : "personal_deposit",
+          "itemOrderHint" : 8,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Cash Deposit",
+          "nameZh" : "現金存款",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色實心向上玩家箭頭圖示",
-      "railIconEmoji": "🔺",
-      "titleEn": "Personal",
-      "titleZh": "個人"
+      "railIconDescriptionZh" : "白色實心向上玩家箭頭圖示",
+      "railIconEmoji" : "🔺",
+      "titleEn" : "Personal",
+      "titleZh" : "個人"
     },
     {
-      "aliases": [
+      "aliases" : [
         "故事",
         "主線",
         "任務",
         "story",
         "mission"
       ],
-      "index": 1,
-      "items": [
+      "index" : 1,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "主線任務",
             "主線",
             "任務",
             "前往古董店",
             "story"
           ],
-          "categoryIndex": 1,
-          "categoryTitleZh": "故事",
-          "hasSubmenu": false,
-          "iconColor": "pink",
-          "iconCropPath": "",
-          "iconDescriptionZh": "粉紅/彩色人物字母圓徽任務點",
-          "iconEmoji": "❗",
-          "id": "story_main",
-          "itemOrderHint": 0,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Main Story",
-          "nameZh": "主線任務",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "pink",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "❗",
+          "id" : "story_main",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "Main Story",
+          "nameZh" : "主線任務",
+          "observedCount" : 2,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "搶劫販毒集團"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_2",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "搶劫販毒集團",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "開始搶劫行動"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_3",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "開始搶劫行動",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "非強制"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_4",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "非強制",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "儲蓄未來"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_5",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "儲蓄未來",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "和比利一起進行差事"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_6",
+          "itemOrderHint" : 5,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "和比利一起進行差事",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "僅限傑森"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_7",
+          "itemOrderHint" : 6,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "僅限傑森",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "取回彼特的飛機"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_8",
+          "itemOrderHint" : 7,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "取回彼特的飛機",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "支援雅高"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_9",
+          "itemOrderHint" : 8,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "支援雅高",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "僅限露西亞"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_10",
+          "itemOrderHint" : 9,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "僅限露西亞",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "運送塞勒里卡產品"
+          ],
+          "categoryIndex" : 1,
+          "categoryTitleZh" : "故事",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_1_故事.png",
+          "iconDescriptionZh" : "圖標描述",
+          "iconEmoji" : "📖",
+          "id" : "vlm_c1_11",
+          "itemOrderHint" : 10,
+          "lastSeenISO" : "2026-12-19T15:15:38Z",
+          "nameEn" : "",
+          "nameZh" : "運送塞勒里卡產品",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色展開書本圖示（主線故事任務）",
-      "railIconEmoji": "📖",
-      "titleEn": "Story",
-      "titleZh": "故事"
+      "railIconDescriptionZh" : "白色展開書本圖示（主線故事任務）",
+      "railIconEmoji" : "📖",
+      "titleEn" : "Story",
+      "titleZh" : "故事"
     },
     {
-      "aliases": [
+      "aliases" : [
         "搶劫",
         "搶案",
         "銀行搶劫",
@@ -258,72 +448,72 @@
         "robbery",
         "heist"
       ],
-      "index": 2,
-      "items": [
+      "index" : 2,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "非法行動",
             "幫派據點"
           ],
-          "categoryIndex": 2,
-          "categoryTitleZh": "搶劫",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色非法行動據點圖示",
-          "iconEmoji": "🏴",
-          "id": "rob_illegal",
-          "itemOrderHint": 5,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Illegal Ops",
-          "nameZh": "非法行動",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "黑色的圓形圖示，內有白色文字",
+          "iconEmoji" : "🏴",
+          "id" : "rob_illegal",
+          "itemOrderHint" : 5,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "Illegal Ops",
+          "nameZh" : "非法行動",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "銀行差事",
             "搶銀行",
             "bank"
           ],
-          "categoryIndex": 2,
-          "categoryTitleZh": "搶劫",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色錢袋/銀行圖示",
-          "iconEmoji": "🏦",
-          "id": "rob_bank",
-          "itemOrderHint": 6,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Bank Job",
-          "nameZh": "銀行差事",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "綠色的圓形圖示，內有白色文字",
+          "iconEmoji" : "🏦",
+          "id" : "rob_bank",
+          "itemOrderHint" : 6,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "Bank Job",
+          "nameZh" : "銀行差事",
+          "observedCount" : 3,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "大銀行差事",
             "大銀行",
             "全福銀行"
           ],
-          "categoryIndex": 2,
-          "categoryTitleZh": "搶劫",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色大型銀行金庫圖示（$100,000-$150,000）",
-          "iconEmoji": "💰",
-          "id": "rob_bigbank",
-          "itemOrderHint": 7,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Major Bank Heist",
-          "nameZh": "大銀行差事",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "綠色大型銀行金庫圖示（$100,000-$150,000）",
+          "iconEmoji" : "💰",
+          "id" : "rob_bigbank",
+          "itemOrderHint" : 7,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Major Bank Heist",
+          "nameZh" : "大銀行差事",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "發薪日借貸",
             "發薪日借貸所",
             "借貸所",
@@ -335,96 +525,218 @@
             "發新日",
             "借貸"
           ],
-          "categoryIndex": 2,
-          "categoryTitleZh": "搶劫",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色鈔票借貸所圖示（$5,000-$15,000 現金）",
-          "iconEmoji": "💵",
-          "id": "rob_payday",
-          "itemOrderHint": 8,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Payday Loan",
-          "nameZh": "發薪日借貸",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "綠色的圓形圖示，內有白色文字",
+          "iconEmoji" : "💵",
+          "id" : "rob_payday",
+          "itemOrderHint" : 8,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "Payday Loan",
+          "nameZh" : "發薪日借貸",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "砸窗搶劫",
             "搶商店",
             "速金貸",
             "珠寶搶劫",
             "smash"
           ],
-          "categoryIndex": 2,
-          "categoryTitleZh": "搶劫",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色當舖/珠寶砸窗搶劫圖示（$1,000-$10,000）",
-          "iconEmoji": "💎",
-          "id": "rob_smash",
-          "itemOrderHint": 9,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Smash & Grab",
-          "nameZh": "砸窗搶劫",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "綠色的圓形圖示，內有白色文字",
+          "iconEmoji" : "💎",
+          "id" : "rob_smash",
+          "itemOrderHint" : 9,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "Smash & Grab",
+          "nameZh" : "砸窗搶劫",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "可拖走的提款機",
             "提款機",
             "atm"
           ],
-          "categoryIndex": 2,
-          "categoryTitleZh": "搶劫",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色可拖走提款機圖示",
-          "iconEmoji": "🏧",
-          "id": "rob_atm",
-          "itemOrderHint": 10,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Towable ATM",
-          "nameZh": "可拖走的提款機",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "綠色的圓形圖示，內有白色文字",
+          "iconEmoji" : "🏧",
+          "id" : "rob_atm",
+          "itemOrderHint" : 10,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "Towable ATM",
+          "nameZh" : "可拖走的提款機",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "持械搶劫",
             "搶劫超商",
             "搶超商",
             "羅恩小吃停",
             "robbery"
           ],
-          "categoryIndex": 2,
-          "categoryTitleZh": "搶劫",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色面罩持械搶劫圖示（$100-$1,000 低保全）",
-          "iconEmoji": "🔫",
-          "id": "rob_armed",
-          "itemOrderHint": 11,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Armed Robbery",
-          "nameZh": "持械搶劫",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "金色的圓形圖示，內有白色文字",
+          "iconEmoji" : "🔫",
+          "id" : "rob_armed",
+          "itemOrderHint" : 11,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "Armed Robbery",
+          "nameZh" : "持械搶劫",
+          "observedCount" : 2,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "投放點：載具",
+            "投放點:載具",
+            "投放點載具",
+            "載具投放點",
+            "賣車投放點",
+            "賣車",
+            "sell_car",
+            "sell car",
+            "chop shop"
+          ],
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "車輛投放賣車點（偷車掃價後直開交車賺錢，24H 開放）",
+          "iconEmoji" : "🚗",
+          "id" : "rob_drop_vehicle",
+          "itemOrderHint" : 12,
+          "lastSeenISO" : "2026-12-19T15:40:00Z",
+          "nameEn" : "Vehicle Drop-off",
+          "nameZh" : "投放點：載具",
+          "observedCount" : 2,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "與亞斯馬尼交談接差事"
+          ],
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "紫色的圓形圖示，內有白色文字",
+          "iconEmoji" : "💰",
+          "id" : "vlm_c2_8",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "",
+          "nameZh" : "與亞斯馬尼交談接差事",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "替摩西竊取載具"
+          ],
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "紫色的圓形圖示，內有白色文字",
+          "iconEmoji" : "💰",
+          "id" : "vlm_c2_9",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "",
+          "nameZh" : "替摩西竊取載具",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "蘭迪的願望清單"
+          ],
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "紫色的圓形圖示，內有白色文字",
+          "iconEmoji" : "💰",
+          "id" : "vlm_c2_10",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "",
+          "nameZh" : "蘭迪的願望清單",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "阿鄧的搶劫情報"
+          ],
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "紫色的圓形圖示，內有白色文字",
+          "iconEmoji" : "💰",
+          "id" : "vlm_c2_11",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "",
+          "nameZh" : "阿鄧的搶劫情報",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "清理貓砂"
+          ],
+          "categoryIndex" : 2,
+          "categoryTitleZh" : "搶劫",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_2_搶劫.png",
+          "iconDescriptionZh" : "紫色的圓形圖示，內有白色文字",
+          "iconEmoji" : "💰",
+          "id" : "vlm_c2_12",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T15:15:50Z",
+          "nameEn" : "",
+          "nameZh" : "清理貓砂",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色錢袋圖示（搶劫與犯罪差事）",
-      "railIconEmoji": "💰",
-      "titleEn": "Robberies",
-      "titleZh": "搶劫"
+      "railIconDescriptionZh" : "白色錢袋圖示（搶劫與犯罪差事）",
+      "railIconEmoji" : "💰",
+      "titleEn" : "Robberies",
+      "titleZh" : "搶劫"
     },
     {
-      "aliases": [
+      "aliases" : [
         "活動",
         "競速",
         "賽車",
@@ -434,82 +746,82 @@
         "activity",
         "race"
       ],
-      "index": 3,
-      "items": [
+      "index" : 3,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "釣大魚",
             "釣魚",
             "fishing"
           ],
-          "categoryIndex": 3,
-          "categoryTitleZh": "活動",
-          "hasSubmenu": false,
-          "iconColor": "purple",
-          "iconCropPath": "",
-          "iconDescriptionZh": "紫色魚竿圖示",
-          "iconEmoji": "🎣",
-          "id": "act_fishing",
-          "itemOrderHint": 0,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Fishing",
-          "nameZh": "釣大魚",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 3,
+          "categoryTitleZh" : "活動",
+          "hasSubmenu" : false,
+          "iconColor" : "purple",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "紫色魚竿圖示",
+          "iconEmoji" : "🎣",
+          "id" : "act_fishing",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Fishing",
+          "nameZh" : "釣大魚",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "競速",
             "賽車",
             "單車挑戰賽",
             "賽道",
             "race"
           ],
-          "categoryIndex": 3,
-          "categoryTitleZh": "活動",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "黑白方格旗競速圖示",
-          "iconEmoji": "🏁",
-          "id": "act_race",
-          "itemOrderHint": 2,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Racing",
-          "nameZh": "競速",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 3,
+          "categoryTitleZh" : "活動",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "黑白方格旗競速圖示",
+          "iconEmoji" : "🏁",
+          "id" : "act_race",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Racing",
+          "nameZh" : "競速",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "靶場",
             "靶場競技",
             "射擊場",
             "練槍"
           ],
-          "categoryIndex": 3,
-          "categoryTitleZh": "活動",
-          "hasSubmenu": false,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "靶心射擊場圖示",
-          "iconEmoji": "🎯",
-          "id": "act_range",
-          "itemOrderHint": 7,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Shooting Range",
-          "nameZh": "靶場競技",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 3,
+          "categoryTitleZh" : "活動",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "靶心射擊場圖示",
+          "iconEmoji" : "🎯",
+          "id" : "act_range",
+          "itemOrderHint" : 7,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Shooting Range",
+          "nameZh" : "靶場競技",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色啞鈴圖示（小遊戲、競速與靶場活動）",
-      "railIconEmoji": "🏋️",
-      "titleEn": "Activities",
-      "titleZh": "活動"
+      "railIconDescriptionZh" : "白色啞鈴圖示（小遊戲、競速與靶場活動）",
+      "railIconEmoji" : "🏋️",
+      "titleEn" : "Activities",
+      "titleZh" : "活動"
     },
     {
-      "aliases": [
+      "aliases" : [
         "探索",
         "特技",
         "收藏家",
@@ -517,59 +829,230 @@
         "潛水",
         "exploration"
       ],
-      "index": 4,
-      "items": [
+      "index" : 4,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "飛車特技",
             "特技跳台"
           ],
-          "categoryIndex": 4,
-          "categoryTitleZh": "探索",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "飛車跳台圖示",
-          "iconEmoji": "🏎️",
-          "id": "exp_stunt",
-          "itemOrderHint": 5,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Stunt Jump",
-          "nameZh": "飛車特技",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🏎️",
+          "id" : "exp_stunt",
+          "itemOrderHint" : 5,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "Stunt Jump",
+          "nameZh" : "飛車特技",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "當舖",
             "銷贓",
             "賣贓物",
             "pawn",
             "fence"
           ],
-          "categoryIndex": 4,
-          "categoryTitleZh": "探索",
-          "hasSubmenu": true,
-          "iconColor": "green",
-          "iconCropPath": "",
-          "iconDescriptionZh": "綠色當舖徽章圖示",
-          "iconEmoji": "💍",
-          "id": "exp_pawn",
-          "itemOrderHint": 8,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Pawn Shop",
-          "nameZh": "當舖",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : true,
+          "iconColor" : "green",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "綠色當舖徽章圖示",
+          "iconEmoji" : "💍",
+          "id" : "exp_pawn",
+          "itemOrderHint" : 8,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Pawn Shop",
+          "nameZh" : "當舖",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "蓋爾霍恩的失蹤遊客"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_3",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "蓋爾霍恩的失蹤遊客",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "不知名特技演員"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_4",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "不知名特技演員",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "在雷歐奈達各地冥>"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_5",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "在雷歐奈達各地冥>",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "幫威曼找車"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_6",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "幫威曼找車",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "搜索潛點"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_7",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "搜索潛點",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "低空跳傘"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_8",
+          "itemOrderHint" : 6,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "低空跳傘",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "肯頓"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "綠色圓形圖標，內有字母",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_9",
+          "itemOrderHint" : 7,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "肯頓",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "當鋪"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "綠色圓形圖標，內有字母",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_10",
+          "itemOrderHint" : 8,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "當鋪",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "籃框"
+          ],
+          "categoryIndex" : 4,
+          "categoryTitleZh" : "探索",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_4_探索.png",
+          "iconDescriptionZh" : "紫色圓形圖標，內有問號",
+          "iconEmoji" : "🔍",
+          "id" : "vlm_c4_11",
+          "itemOrderHint" : 9,
+          "lastSeenISO" : "2026-12-19T15:16:01Z",
+          "nameEn" : "",
+          "nameZh" : "籃框",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色放大鏡圖示（探索、特技點與收藏家）",
-      "railIconEmoji": "🔍",
-      "titleEn": "Exploration",
-      "titleZh": "探索"
+      "railIconDescriptionZh" : "白色放大鏡圖示（探索、特技點與收藏家）",
+      "railIconEmoji" : "🔍",
+      "titleEn" : "Exploration",
+      "titleZh" : "探索"
     },
     {
-      "aliases": [
+      "aliases" : [
         "載具",
         "車",
         "修車",
@@ -580,10 +1063,10 @@
         "vehicle",
         "car"
       ],
-      "index": 5,
-      "items": [
+      "index" : 5,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "改裝商店",
             "改車廠",
             "改車",
@@ -591,23 +1074,23 @@
             "mod shop",
             "mechanic"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色汽車與扳手改裝圖示",
-          "iconEmoji": "🔧",
-          "id": "veh_mod",
-          "itemOrderHint": 0,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Mod Shop",
-          "nameZh": "改裝商店",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色汽車與扳手改裝圖示",
+          "iconEmoji" : "🔧",
+          "id" : "veh_mod",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Mod Shop",
+          "nameZh" : "改裝商店",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "給點顏色噴漆店",
             "噴漆店",
             "噴漆",
@@ -616,194 +1099,194 @@
             "pay n spray",
             "respray"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色噴漆罐圖示（消星改色修車）",
-          "iconEmoji": "🎨",
-          "id": "veh_spray",
-          "itemOrderHint": 1,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Pay 'n' Spray",
-          "nameZh": "給點顏色噴漆店",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色噴漆罐圖示（消星改色修車）",
+          "iconEmoji" : "🎨",
+          "id" : "veh_spray",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Pay 'n' Spray",
+          "nameZh" : "給點顏色噴漆店",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "加油站",
             "加油",
             "gas station"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色加油機圖示",
-          "iconEmoji": "⛽",
-          "id": "veh_gas",
-          "itemOrderHint": 2,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Gas Station",
-          "nameZh": "加油站",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色加油機圖示",
+          "iconEmoji" : "⛽",
+          "id" : "veh_gas",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Gas Station",
+          "nameZh" : "加油站",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "洗車中心",
             "洗車",
             "car wash"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色洗車泡泡圖示",
-          "iconEmoji": "🧼",
-          "id": "veh_wash",
-          "itemOrderHint": 3,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Car Wash",
-          "nameZh": "洗車中心",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色洗車泡泡圖示",
+          "iconEmoji" : "🧼",
+          "id" : "veh_wash",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Car Wash",
+          "nameZh" : "洗車中心",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "充電站",
             "電動車充電"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色閃電充電樁圖示",
-          "iconEmoji": "🔌",
-          "id": "veh_charge",
-          "itemOrderHint": 4,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "EV Charger",
-          "nameZh": "充電站",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色閃電充電樁圖示",
+          "iconEmoji" : "🔌",
+          "id" : "veh_charge",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "EV Charger",
+          "nameZh" : "充電站",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "載具車庫",
             "車庫"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色車庫圖示",
-          "iconEmoji": "🅿️",
-          "id": "veh_garage",
-          "itemOrderHint": 5,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Vehicle Garage",
-          "nameZh": "車庫",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色車庫圖示",
+          "iconEmoji" : "🅿️",
+          "id" : "veh_garage",
+          "itemOrderHint" : 5,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Vehicle Garage",
+          "nameZh" : "車庫",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "蘭迪",
             "賣車投放點"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": false,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "車輛投放賣車點（蘭迪）",
-          "iconEmoji": "📦",
-          "id": "veh_drop_randy",
-          "itemOrderHint": 6,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Randy Drop-off",
-          "nameZh": "蘭迪",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "車輛投放賣車點（蘭迪）",
+          "iconEmoji" : "📦",
+          "id" : "veh_drop_randy",
+          "itemOrderHint" : 6,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Randy Drop-off",
+          "nameZh" : "蘭迪",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "摩西",
             "賣車廠",
             "賣車",
             "sell car"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": false,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "車輛收購與改裝投放點（摩西）",
-          "iconEmoji": "💵",
-          "id": "veh_drop_moses",
-          "itemOrderHint": 7,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Moses Drop-off",
-          "nameZh": "摩西",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "車輛收購與改裝投放點（摩西）",
+          "iconEmoji" : "💵",
+          "id" : "veh_drop_moses",
+          "itemOrderHint" : 7,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Moses Drop-off",
+          "nameZh" : "摩西",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "公車站",
             "巴士"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色公車圖示",
-          "iconEmoji": "🚌",
-          "id": "veh_bus",
-          "itemOrderHint": 8,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Bus Stop",
-          "nameZh": "公車站",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色公車圖示",
+          "iconEmoji" : "🚌",
+          "id" : "veh_bus",
+          "itemOrderHint" : 8,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Bus Stop",
+          "nameZh" : "公車站",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "列車站",
             "地鐵",
             "火車站"
           ],
-          "categoryIndex": 5,
-          "categoryTitleZh": "載具",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色列車地鐵圖示",
-          "iconEmoji": "🚆",
-          "id": "veh_train",
-          "itemOrderHint": 9,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Train Station",
-          "nameZh": "列車站",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 5,
+          "categoryTitleZh" : "載具",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色列車地鐵圖示",
+          "iconEmoji" : "🚆",
+          "id" : "veh_train",
+          "itemOrderHint" : 9,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Train Station",
+          "nameZh" : "列車站",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色汽車正面圖示（改車、噴漆、加油與大眾運輸）",
-      "railIconEmoji": "🚗",
-      "titleEn": "Vehicles",
-      "titleZh": "載具"
+      "railIconDescriptionZh" : "白色汽車正面圖示（改車、噴漆、加油與大眾運輸）",
+      "railIconEmoji" : "🚗",
+      "titleEn" : "Vehicles",
+      "titleZh" : "載具"
     },
     {
-      "aliases": [
+      "aliases" : [
         "武裝國度",
         "武器店",
         "槍店",
@@ -814,10 +1297,10 @@
         "ammu-nation",
         "weapon"
       ],
-      "index": 6,
-      "items": [
+      "index" : 6,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "武器店",
             "槍店",
             "武裝國度",
@@ -826,108 +1309,127 @@
             "gun shop",
             "weapon"
           ],
-          "categoryIndex": 6,
-          "categoryTitleZh": "武裝國度",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色盾牌手槍圖示（全部武器店）",
-          "iconEmoji": "🔫",
-          "id": "gun_all",
-          "itemOrderHint": 0,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "All Weapons",
-          "nameZh": "全部",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 6,
+          "categoryTitleZh" : "武裝國度",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_6_武裝國度.png",
+          "iconDescriptionZh" : "一個粉紅色的方形圖標，內有白色的小方框",
+          "iconEmoji" : "🔫",
+          "id" : "gun_all",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T15:16:19Z",
+          "nameEn" : "All Weapons",
+          "nameZh" : "全部",
+          "observedCount" : 3,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "日常武器店"
           ],
-          "categoryIndex": 6,
-          "categoryTitleZh": "武裝國度",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "一般日常武器店圖示",
-          "iconEmoji": "🔫",
-          "id": "gun_daily",
-          "itemOrderHint": 1,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Everyday Arms",
-          "nameZh": "日常",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 6,
+          "categoryTitleZh" : "武裝國度",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_6_武裝國度.png",
+          "iconDescriptionZh" : "一個粉紅色的方形圖標，內有白色的小方框，右側有三個灰色的圓形圖標",
+          "iconEmoji" : "🔫",
+          "id" : "gun_daily",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T15:16:19Z",
+          "nameEn" : "Everyday Arms",
+          "nameZh" : "日常",
+          "observedCount" : 3,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "高級武器店",
             "重武器"
           ],
-          "categoryIndex": 6,
-          "categoryTitleZh": "武裝國度",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "高級重武器店圖示",
-          "iconEmoji": "💣",
-          "id": "gun_high",
-          "itemOrderHint": 2,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "High-End Arms",
-          "nameZh": "高級",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 6,
+          "categoryTitleZh" : "武裝國度",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_6_武裝國度.png",
+          "iconDescriptionZh" : "一個粉紅色的方形圖標，內有白色的小方框，右側有三個灰色的圓形圖標",
+          "iconEmoji" : "💣",
+          "id" : "gun_high",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T15:16:19Z",
+          "nameEn" : "High-End Arms",
+          "nameZh" : "高級",
+          "observedCount" : 3,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "狩獵武器店",
             "獵槍"
           ],
-          "categoryIndex": 6,
-          "categoryTitleZh": "武裝國度",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "狩獵步槍商店圖示",
-          "iconEmoji": "🦌",
-          "id": "gun_hunt",
-          "itemOrderHint": 3,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Hunting",
-          "nameZh": "狩獵",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 6,
+          "categoryTitleZh" : "武裝國度",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_6_武裝國度.png",
+          "iconDescriptionZh" : "一個粉紅色的方形圖標，內有白色的小方框，右側有三個灰色的圓形圖標",
+          "iconEmoji" : "🦌",
+          "id" : "gun_hunt",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T15:16:19Z",
+          "nameEn" : "Hunting",
+          "nameZh" : "狩獵",
+          "observedCount" : 3,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "武器當舖",
             "當舖"
           ],
-          "categoryIndex": 6,
-          "categoryTitleZh": "武裝國度",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "武器當舖圖示",
-          "iconEmoji": "🏪",
-          "id": "gun_pawn",
-          "itemOrderHint": 4,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Pawn Weapons",
-          "nameZh": "當舖",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 6,
+          "categoryTitleZh" : "武裝國度",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "武器當舖圖示",
+          "iconEmoji" : "🏪",
+          "id" : "gun_pawn",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Pawn Weapons",
+          "nameZh" : "當舖",
+          "observedCount" : 1,
+          "vlmNotes" : ""
+        },
+        {
+          "aliases" : [
+            "當鋪"
+          ],
+          "categoryIndex" : 6,
+          "categoryTitleZh" : "武裝國度",
+          "hasSubmenu" : false,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_6_武裝國度.png",
+          "iconDescriptionZh" : "一個粉紅色的方形圖標，內有白色的小方框，右側有三個灰色的圓形圖標",
+          "iconEmoji" : "🔫",
+          "id" : "vlm_c6_6",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T15:16:19Z",
+          "nameEn" : "",
+          "nameZh" : "當鋪",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色手槍圖示（武器與彈藥商店）",
-      "railIconEmoji": "🔫",
-      "titleEn": "Ammu-Nation",
-      "titleZh": "武裝國度"
+      "railIconDescriptionZh" : "白色手槍圖示（武器與彈藥商店）",
+      "railIconEmoji" : "🔫",
+      "titleEn" : "Ammu-Nation",
+      "titleZh" : "武裝國度"
     },
     {
-      "aliases": [
+      "aliases" : [
         "風格",
         "服裝店",
         "服飾店",
@@ -941,10 +1443,10 @@
         "clothing",
         "barber"
       ],
-      "index": 7,
-      "items": [
+      "index" : 7,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "休閒與街頭",
             "服裝店",
             "服飾店",
@@ -954,129 +1456,129 @@
             "clothing",
             "clothes"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色 T 恤圖示（休閒街頭服飾店）",
-          "iconEmoji": "👕",
-          "id": "style_casual",
-          "itemOrderHint": 0,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Casual & Streetwear",
-          "nameZh": "休閒與街頭",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的白色T恤圖示",
+          "iconEmoji" : "👕",
+          "id" : "style_casual",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Casual & Streetwear",
+          "nameZh" : "休閒與街頭",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "運動服飾",
             "運動服"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色運動背心圖示",
-          "iconEmoji": "🏃",
-          "id": "style_sport",
-          "itemOrderHint": 1,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Sportswear",
-          "nameZh": "運動服飾",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的運動衫圖示",
+          "iconEmoji" : "🏃",
+          "id" : "style_sport",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Sportswear",
+          "nameZh" : "運動服飾",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "正式服飾",
             "西裝店",
             "正裝"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色西裝領帶圖示",
-          "iconEmoji": "🤵",
-          "id": "style_formal",
-          "itemOrderHint": 2,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Formal Wear",
-          "nameZh": "正式服飾",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的白色T恤圖示",
+          "iconEmoji" : "🤵",
+          "id" : "style_formal",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Formal Wear",
+          "nameZh" : "正式服飾",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "紀念品與游泳服飾",
             "泳衣",
             "紀念品"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色海灘紀念品服飾圖示",
-          "iconEmoji": "🩳",
-          "id": "style_swim",
-          "itemOrderHint": 3,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Souvenirs & Swimwear",
-          "nameZh": "紀念品與游泳服飾",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的禮物盒圖示",
+          "iconEmoji" : "🩳",
+          "id" : "style_swim",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Souvenirs & Swimwear",
+          "nameZh" : "紀念品與游泳服飾",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "舊物",
             "二手衣",
             "便宜衣服",
             "thrift"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色二手舊物衣架圖示（便宜換裝消熱度）",
-          "iconEmoji": "🧥",
-          "id": "style_thrift",
-          "itemOrderHint": 4,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Thrift Store",
-          "nameZh": "舊物",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的舊衣物圖示",
+          "iconEmoji" : "🧥",
+          "id" : "style_thrift",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Thrift Store",
+          "nameZh" : "舊物",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "鞋履",
             "鞋店",
             "買鞋",
             "shoes"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色球鞋圖示",
-          "iconEmoji": "👟",
-          "id": "style_shoes",
-          "itemOrderHint": 5,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Footwear",
-          "nameZh": "鞋履",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的鞋子圖示",
+          "iconEmoji" : "👟",
+          "id" : "style_shoes",
+          "itemOrderHint" : 5,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Footwear",
+          "nameZh" : "鞋履",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "美髮和美容",
             "理髮廳",
             "理髮店",
@@ -1091,73 +1593,73 @@
             "hair",
             "salon"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色交叉剪刀圖示（理髮廳／美髮美容院）",
-          "iconEmoji": "💈",
-          "id": "style_barber",
-          "itemOrderHint": 6,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Hair & Beauty (Barber)",
-          "nameZh": "美髮和美容",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的剪刀圖示",
+          "iconEmoji" : "💈",
+          "id" : "style_barber",
+          "itemOrderHint" : 6,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Hair & Beauty (Barber)",
+          "nameZh" : "美髮和美容",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "刺青",
             "紋身",
             "刺青店",
             "tattoo"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色刺青機圖示",
-          "iconEmoji": "🖋️",
-          "id": "style_tattoo",
-          "itemOrderHint": 7,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Tattoo Parlor",
-          "nameZh": "刺青",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的刺青圖示",
+          "iconEmoji" : "🖋️",
+          "id" : "style_tattoo",
+          "itemOrderHint" : 7,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Tattoo Parlor",
+          "nameZh" : "刺青",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "電子產品",
             "3c",
             "手機店",
             "electronics"
           ],
-          "categoryIndex": 7,
-          "categoryTitleZh": "風格",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色手機／電子產品圖示",
-          "iconEmoji": "📱",
-          "id": "style_electronics",
-          "itemOrderHint": 8,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Electronics",
-          "nameZh": "電子產品",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 7,
+          "categoryTitleZh" : "風格",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "data\/shop_icons\/cat_7_風格.png",
+          "iconDescriptionZh" : "一個簡單的電子產品圖示",
+          "iconEmoji" : "📱",
+          "id" : "style_electronics",
+          "itemOrderHint" : 8,
+          "lastSeenISO" : "2026-12-19T15:16:41Z",
+          "nameEn" : "Electronics",
+          "nameZh" : "電子產品",
+          "observedCount" : 2,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色短袖 T 恤圖示（服飾、理髮、刺青與造型）",
-      "railIconEmoji": "👕",
-      "titleEn": "Style",
-      "titleZh": "風格"
+      "railIconDescriptionZh" : "白色短袖 T 恤圖示（服飾、理髮、刺青與造型）",
+      "railIconEmoji" : "👕",
+      "titleEn" : "Style",
+      "titleZh" : "風格"
     },
     {
-      "aliases": [
+      "aliases" : [
         "食物與飲料",
         "食物",
         "餐廳",
@@ -1169,58 +1671,58 @@
         "food",
         "drink"
       ],
-      "index": 8,
-      "items": [
+      "index" : 8,
+      "items" : [
         {
-          "aliases": [
+          "aliases" : [
             "便利商店",
             "超商",
             "商店",
             "零食",
             "補血",
-            "24/7",
+            "24\/7",
             "convenience",
             "store"
           ],
-          "categoryIndex": 8,
-          "categoryTitleZh": "食物與飲料",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色購物籃／便利商店圖示（買零食補血）",
-          "iconEmoji": "🏪",
-          "id": "food_convenience",
-          "itemOrderHint": 0,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Convenience Store",
-          "nameZh": "便利商店",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 8,
+          "categoryTitleZh" : "食物與飲料",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色購物籃／便利商店圖示（買零食補血）",
+          "iconEmoji" : "🏪",
+          "id" : "food_convenience",
+          "itemOrderHint" : 0,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Convenience Store",
+          "nameZh" : "便利商店",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "速食",
             "速食店",
             "漢堡",
             "fast food"
           ],
-          "categoryIndex": 8,
-          "categoryTitleZh": "食物與飲料",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色漢堡／速食圖示",
-          "iconEmoji": "🍔",
-          "id": "food_fast",
-          "itemOrderHint": 1,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Fast Food",
-          "nameZh": "速食",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 8,
+          "categoryTitleZh" : "食物與飲料",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色漢堡／速食圖示",
+          "iconEmoji" : "🍔",
+          "id" : "food_fast",
+          "itemOrderHint" : 1,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Fast Food",
+          "nameZh" : "速食",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "咖啡廳與外帶",
             "咖啡廳",
             "咖啡店",
@@ -1228,237 +1730,237 @@
             "cafe",
             "coffee"
           ],
-          "categoryIndex": 8,
-          "categoryTitleZh": "食物與飲料",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色咖啡杯圖示",
-          "iconEmoji": "☕",
-          "id": "food_cafe",
-          "itemOrderHint": 2,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Cafe & Takeout",
-          "nameZh": "咖啡廳與外帶",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 8,
+          "categoryTitleZh" : "食物與飲料",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色咖啡杯圖示",
+          "iconEmoji" : "☕",
+          "id" : "food_cafe",
+          "itemOrderHint" : 2,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Cafe & Takeout",
+          "nameZh" : "咖啡廳與外帶",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "酒行",
             "酒類專賣店",
             "liquor"
           ],
-          "categoryIndex": 8,
-          "categoryTitleZh": "食物與飲料",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色酒瓶圖示",
-          "iconEmoji": "🍾",
-          "id": "food_liquor",
-          "itemOrderHint": 3,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Liquor Store",
-          "nameZh": "酒行",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 8,
+          "categoryTitleZh" : "食物與飲料",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色酒瓶圖示",
+          "iconEmoji" : "🍾",
+          "id" : "food_liquor",
+          "itemOrderHint" : 3,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Liquor Store",
+          "nameZh" : "酒行",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "酒吧",
             "夜店",
             "喝酒",
             "bar",
             "club"
           ],
-          "categoryIndex": 8,
-          "categoryTitleZh": "食物與飲料",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色調酒杯圖示",
-          "iconEmoji": "🍸",
-          "id": "food_bar",
-          "itemOrderHint": 4,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Bar",
-          "nameZh": "酒吧",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 8,
+          "categoryTitleZh" : "食物與飲料",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色調酒杯圖示",
+          "iconEmoji" : "🍸",
+          "id" : "food_bar",
+          "itemOrderHint" : 4,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Bar",
+          "nameZh" : "酒吧",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         },
         {
-          "aliases": [
+          "aliases" : [
             "街頭小吃",
             "小吃",
             "攤販",
             "street food"
           ],
-          "categoryIndex": 8,
-          "categoryTitleZh": "食物與飲料",
-          "hasSubmenu": true,
-          "iconColor": "white",
-          "iconCropPath": "",
-          "iconDescriptionZh": "白色餐車／街頭小吃圖示",
-          "iconEmoji": "🌮",
-          "id": "food_street",
-          "itemOrderHint": 5,
-          "lastSeenISO": "2026-12-19T12:45:46Z",
-          "nameEn": "Street Food",
-          "nameZh": "街頭小吃",
-          "observedCount": 1,
-          "vlmNotes": ""
+          "categoryIndex" : 8,
+          "categoryTitleZh" : "食物與飲料",
+          "hasSubmenu" : true,
+          "iconColor" : "white",
+          "iconCropPath" : "",
+          "iconDescriptionZh" : "白色餐車／街頭小吃圖示",
+          "iconEmoji" : "🌮",
+          "id" : "food_street",
+          "itemOrderHint" : 5,
+          "lastSeenISO" : "2026-12-19T12:45:46Z",
+          "nameEn" : "Street Food",
+          "nameZh" : "街頭小吃",
+          "observedCount" : 1,
+          "vlmNotes" : ""
         }
       ],
-      "railIconDescriptionZh": "白色刀叉餐具圖示（便利商店、餐廳、咖啡與酒吧）",
-      "railIconEmoji": "🍴",
-      "titleEn": "Food & Drink",
-      "titleZh": "食物與飲料"
+      "railIconDescriptionZh" : "白色刀叉餐具圖示（便利商店、餐廳、咖啡與酒吧）",
+      "railIconEmoji" : "🍴",
+      "titleEn" : "Food & Drink",
+      "titleZh" : "食物與飲料"
     }
   ],
-  "mapControlPrompts": [
+  "mapControlPrompts" : [
     {
-      "buttonHint": "l3",
-      "descriptionZh": "將地圖游標移回主角位置",
-      "id": "prompt_recenter",
-      "labelEn": "Recenter",
-      "labelZh": "重新置中",
-      "screenContext": "map_bottom_prompt"
+      "buttonHint" : "l3",
+      "descriptionZh" : "將地圖游標移回主角位置",
+      "id" : "prompt_recenter",
+      "labelEn" : "Recenter",
+      "labelZh" : "重新置中",
+      "screenContext" : "map_bottom_prompt"
     },
     {
-      "buttonHint": "r3",
-      "descriptionZh": "切換 2D / 3D 地圖視角",
-      "id": "prompt_2d",
-      "labelEn": "2D View",
-      "labelZh": "2D 視角",
-      "screenContext": "map_bottom_prompt"
+      "buttonHint" : "r3",
+      "descriptionZh" : "切換 2D \/ 3D 地圖視角",
+      "id" : "prompt_2d",
+      "labelEn" : "2D View",
+      "labelZh" : "2D 視角",
+      "screenContext" : "map_bottom_prompt"
     },
     {
-      "buttonHint": "square",
-      "descriptionZh": "在地圖上釘選自訂記號（非開圖例）",
-      "id": "prompt_poi",
-      "labelEn": "Add Marker",
-      "labelZh": "新增標記",
-      "screenContext": "map_bottom_prompt"
+      "buttonHint" : "square",
+      "descriptionZh" : "在地圖上釘選自訂記號（非開圖例）",
+      "id" : "prompt_poi",
+      "labelEn" : "Add Marker",
+      "labelZh" : "新增標記",
+      "screenContext" : "map_bottom_prompt"
     },
     {
-      "buttonHint": "cross",
-      "descriptionZh": "設為 GPS 導航路線終點",
-      "id": "prompt_waypoint",
-      "labelEn": "Set Waypoint",
-      "labelZh": "設定目的地",
-      "screenContext": "map_bottom_prompt"
+      "buttonHint" : "cross",
+      "descriptionZh" : "設為 GPS 導航路線終點",
+      "id" : "prompt_waypoint",
+      "labelEn" : "Set Waypoint",
+      "labelZh" : "設定目的地",
+      "screenContext" : "map_bottom_prompt"
     },
     {
-      "buttonHint": "cross",
-      "descriptionZh": "已設定目的地狀態（確認標記成功之指標）",
-      "id": "prompt_clear_wp",
-      "labelEn": "Clear Waypoint",
-      "labelZh": "移除目的地",
-      "screenContext": "map_bottom_prompt"
+      "buttonHint" : "cross",
+      "descriptionZh" : "已設定目的地狀態（確認標記成功之指標）",
+      "id" : "prompt_clear_wp",
+      "labelEn" : "Clear Waypoint",
+      "labelZh" : "移除目的地",
+      "screenContext" : "map_bottom_prompt"
     },
     {
-      "buttonHint": "circle",
-      "descriptionZh": "收起左側分類選單或退出地圖",
-      "id": "prompt_close_menu",
-      "labelEn": "Close Menu",
-      "labelZh": "關閉選單",
-      "screenContext": "map_bottom_prompt"
+      "buttonHint" : "circle",
+      "descriptionZh" : "收起左側分類選單或退出地圖",
+      "id" : "prompt_close_menu",
+      "labelEn" : "Close Menu",
+      "labelZh" : "關閉選單",
+      "screenContext" : "map_bottom_prompt"
     },
     {
-      "buttonHint": "circle",
-      "descriptionZh": "關閉大地圖返回遊戲畫面",
-      "id": "prompt_exit",
-      "labelEn": "Exit",
-      "labelZh": "離開",
-      "screenContext": "map_bottom_prompt"
+      "buttonHint" : "circle",
+      "descriptionZh" : "關閉大地圖返回遊戲畫面",
+      "id" : "prompt_exit",
+      "labelEn" : "Exit",
+      "labelZh" : "離開",
+      "screenContext" : "map_bottom_prompt"
     }
   ],
-  "mapTopTabs": [
+  "mapTopTabs" : [
     {
-      "buttonHint": "l1",
-      "descriptionZh": "雙主角狀態與屬性",
-      "id": "tab_chars",
-      "labelEn": "Jason & Lucia",
-      "labelZh": "傑森與露西亞",
-      "screenContext": "map_top_tab"
+      "buttonHint" : "l1",
+      "descriptionZh" : "雙主角狀態與屬性",
+      "id" : "tab_chars",
+      "labelEn" : "Jason & Lucia",
+      "labelZh" : "傑森與露西亞",
+      "screenContext" : "map_top_tab"
     },
     {
-      "buttonHint": "active",
-      "descriptionZh": "互動式大地圖與商店索引",
-      "id": "tab_map",
-      "labelEn": "Map",
-      "labelZh": "地圖",
-      "screenContext": "map_top_tab"
+      "buttonHint" : "active",
+      "descriptionZh" : "互動式大地圖與商店索引",
+      "id" : "tab_map",
+      "labelEn" : "Map",
+      "labelZh" : "地圖",
+      "screenContext" : "map_top_tab"
     },
     {
-      "buttonHint": "r1",
-      "descriptionZh": "對話與通知歷史摘要",
-      "id": "tab_brief",
-      "labelEn": "Brief",
-      "labelZh": "摘要",
-      "screenContext": "map_top_tab"
+      "buttonHint" : "r1",
+      "descriptionZh" : "對話與通知歷史摘要",
+      "id" : "tab_brief",
+      "labelEn" : "Brief",
+      "labelZh" : "摘要",
+      "screenContext" : "map_top_tab"
     },
     {
-      "buttonHint": "r1",
-      "descriptionZh": "任務與收集完成進度",
-      "id": "tab_progress",
-      "labelEn": "Progress",
-      "labelZh": "進度",
-      "screenContext": "map_top_tab"
+      "buttonHint" : "r1",
+      "descriptionZh" : "任務與收集完成進度",
+      "id" : "tab_progress",
+      "labelEn" : "Progress",
+      "labelZh" : "進度",
+      "screenContext" : "map_top_tab"
     }
   ],
-  "pauseMenuItems": [
+  "pauseMenuItems" : [
     {
-      "buttonHint": "cross",
-      "descriptionZh": "開啟雷歐奈達大地圖與左側 9 大分類商店清單",
-      "id": "pause_map",
-      "labelEn": "Map",
-      "labelZh": "地圖",
-      "screenContext": "pause_menu"
+      "buttonHint" : "cross",
+      "descriptionZh" : "開啟雷歐奈達大地圖與左側 9 大分類商店清單",
+      "id" : "pause_map",
+      "labelEn" : "Map",
+      "labelZh" : "地圖",
+      "screenContext" : "pause_menu"
     },
     {
-      "buttonHint": "cross",
-      "descriptionZh": "存檔、讀檔、重玩任務與新遊戲",
-      "id": "pause_game",
-      "labelEn": "Game",
-      "labelZh": "遊戲",
-      "screenContext": "pause_menu"
+      "buttonHint" : "cross",
+      "descriptionZh" : "存檔、讀檔、重玩任務與新遊戲",
+      "id" : "pause_game",
+      "labelEn" : "Game",
+      "labelZh" : "遊戲",
+      "screenContext" : "pause_menu"
     },
     {
-      "buttonHint": "blocked",
-      "descriptionZh": "PS Store 實體消費商店（安全閘禁止點擊）",
-      "id": "pause_store",
-      "labelEn": "Store",
-      "labelZh": "商店",
-      "screenContext": "pause_menu"
+      "buttonHint" : "blocked",
+      "descriptionZh" : "PS Store 實體消費商店（安全閘禁止點擊）",
+      "id" : "pause_store",
+      "labelEn" : "Store",
+      "labelZh" : "商店",
+      "screenContext" : "pause_menu"
     },
     {
-      "buttonHint": "cross",
-      "descriptionZh": "操作說明與新手教學",
-      "id": "pause_help",
-      "labelEn": "Help",
-      "labelZh": "協助",
-      "screenContext": "pause_menu"
+      "buttonHint" : "cross",
+      "descriptionZh" : "操作說明與新手教學",
+      "id" : "pause_help",
+      "labelEn" : "Help",
+      "labelZh" : "協助",
+      "screenContext" : "pause_menu"
     },
     {
-      "buttonHint": "square",
-      "descriptionZh": "進入遊戲拍照模式",
-      "id": "pause_photo",
-      "labelEn": "Photo Mode",
-      "labelZh": "攝影工坊",
-      "screenContext": "pause_menu"
+      "buttonHint" : "square",
+      "descriptionZh" : "進入遊戲拍照模式",
+      "id" : "pause_photo",
+      "labelEn" : "Photo Mode",
+      "labelZh" : "攝影工坊",
+      "screenContext" : "pause_menu"
     },
     {
-      "buttonHint": "cross",
-      "descriptionZh": "控制、鏡頭、顯示與輔助設定",
-      "id": "pause_settings",
-      "labelEn": "Settings",
-      "labelZh": "設定",
-      "screenContext": "pause_menu"
+      "buttonHint" : "cross",
+      "descriptionZh" : "控制、鏡頭、顯示與輔助設定",
+      "id" : "pause_settings",
+      "labelEn" : "Settings",
+      "labelZh" : "設定",
+      "screenContext" : "pause_menu"
     }
   ],
-  "updatedAtISO": "2026-12-19T12:45:46Z",
-  "version": "2.0-vlm-gta6",
-  "vlmModelUsed": "mlx-community/Qwen2.5-VL-3B-Instruct-6bit"
+  "updatedAtISO" : "2026-12-19T15:16:41Z",
+  "version" : "2.0-vlm-gta6",
+  "vlmModelUsed" : "mlx-community\/Qwen2.5-VL-3B-Instruct-6bit"
 }

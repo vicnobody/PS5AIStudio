@@ -13,6 +13,8 @@ SWIFT_SRCS = [
     NATIVE / "PS5GameSessionGuardian.swift",
     NATIVE / "VLMMenuCatalogAndSearcher.swift",
     NATIVE / "ANEPerceptor.swift",
+    NATIVE / "TrackingAndFlow.swift",
+    NATIVE / "TraversabilityAnalyzer.swift",
     NATIVE / "LightweightCVModules.swift",
     NATIVE / "VisionPreprocessor.swift",
     NATIVE / "TwoLayerIntentArchitecture.swift",
@@ -253,6 +255,82 @@ do {
     let d2 = b.update(now: 15.8, distM: 136.0, openL: 0.3, openR: 0.7, stallWindowSec: 4.5, detourDurationSec: 6.5) // 2nd stall MUST flip dir = -1!
     let ok = (d1.inDetour && d1.dir > 0 && d2.inDetour && d2.dir < 0)
     results.append(TestRes(id: "G17", title: "回歸防護：中庭死角連續兩次繞障無進展時自動反轉方向逃脫", passed: ok, detail: "d1.dir=\(d1.dir) d2.dir=\(d2.dir)"))
+}
+
+// G18: Regression — ActionChainSnapshot MUST clear trailing future steps (never show stale "進入店內" done checkmark!)
+do {
+    let staleEv = IntentChangeEvent(
+        id: 1, timestamp: "2026-12-19T15:00:00Z", elapsedSec: 1.0,
+        eventType: "intent_change", changedFields: ["intent"],
+        fromDomain: "d4_robbery_fence", toDomain: "d4_robbery_fence",
+        fromIntent: "enter_building", toIntent: "loot_cash_goods",
+        fromBranch: "onFootCV", toBranch: "onFootCV",
+        fromAction: "舊動作", toAction: "舊動作2",
+        fromGate: "pass", toGate: "pass",
+        triggerSource: "test", reasonZh: "舊輪殘留",
+        sensors: IntentSensorSnapshot(
+            depthL: 70, depthC: 70, depthR: 70, wantedStars: 0, starState: "none", heatFlags: "",
+            inMinimapRedZone: false, compassHeadingDeg: 0, compassCardinal: "N", gpsDistanceMeters: 200,
+            pixelDiff: 0.02, redGlowRatio: 0, squarePinkRatio: 0, qteType: "none",
+            confirmedDriving: false, vehicleScore: 0, r2GateReason: "", txSummary: ""
+        )
+    )
+    let snapRunning = ActionChainSnapshot.build(
+        goalMode: "rob_store", longTermGoal: "賺1000", shortTermGoal: "", microGoal: "",
+        domain: .d4RobberyFence, intent: .follow, inVehicle: false, isAIRunning: true,
+        isConnected: true, vlmActive: true, jevActive: false, isQTEActive: false, qteStatus: "",
+        isWatchdogActive: false, activeBranchZh: "步行", activeActionZh: "剛出發", activeGate: "",
+        overrideReason: "", txSummary: "", recentEvents: [staleEv]
+    )
+    let enterStep = snapRunning.steps.first(where: { $0.intentId == "enter_building" })
+    let lootStep = snapRunning.steps.first(where: { $0.intentId == "loot_cash_goods" })
+    let mapStep = snapRunning.steps.first(where: { $0.intentId == "map_find_store" })
+    let snapStopped = ActionChainSnapshot.build(
+        goalMode: "sell_car", longTermGoal: "賣車", shortTermGoal: "", microGoal: "",
+        domain: .d3VehicleSell, intent: .scanCarWaink, inVehicle: false, isAIRunning: false,
+        isConnected: true, vlmActive: false, jevActive: false, isQTEActive: false, qteStatus: "",
+        isWatchdogActive: false, activeBranchZh: "", activeActionZh: "", activeGate: "",
+        overrideReason: "", txSummary: "", recentEvents: [staleEv]
+    )
+    let allStoppedPending = snapStopped.steps.allSatisfy { $0.status == "pending" }
+    let ok = (mapStep?.status == "done" && enterStep?.status == "pending" && lootStep?.status == "pending" && allStoppedPending)
+    results.append(TestRes(id: "G18", title: "回歸防護：動作意圖串流重開/回前段時，後方步驟（如「進入店內」）一律清空為待進入不殘留打勾", passed: ok, detail: "map=\(mapStep?.status ?? "nil") enter=\(enterStep?.status ?? "nil") loot=\(lootStep?.status ?? "nil") stoppedAllPending=\(allStoppedPending)"))
+}
+
+// G19: Vehicle Drop-off ("投放點：載具" / "賣車") catalog lookup & direct X waypoint marking!
+do {
+    let catalog = GTA6MenuShopCatalog.defaultSeeded()
+    let t1 = catalog.resolveQuery("投放點：載具")
+    let t2 = catalog.resolveQuery("賣車")
+    let mapOCR = ["搶劫", "關閉選單", "設定目的地", "投放點：載具"]
+    let vlm = VLMMapSearchStepResult(screenType: "map_menu", sidebarExpanded: true, categoryTitle: "搶劫", highlightedItem: "投放點：載具", highlightedHasSubmenu: false)
+    let dec = VLMMapSearchDecisionEngine.decideNextStep(
+        catalog: catalog, target: t1, vlm: vlm, ocrLines: mapOCR,
+        currentPhase: .selectingItem, inRailMode: false, enteredBranchList: false,
+        waypointPressedCount: 0, autoCloseMap: true, highlightedOCR: "投放點：載具", detectedFocusOnRail: false
+    )
+    let ok = (t1.categoryTitleZh == "搶劫" && t1.itemNameZh == "投放點：載具" && t2.itemNameZh == "投放點：載具" && dec.action == "cross")
+    results.append(TestRes(id: "G19", title: "賣車投放點圖鑑：「投放點：載具 / 賣車」正確對應搶劫分類並按 × 直接標記", passed: ok, detail: "t1=\(t1.displayLabelZh) t2=\(t2.displayLabelZh) act=\(dec.action)"))
+}
+
+// G20: SellCarR1ScanPolicy — holds R1 to scan value, ignores player's own $105,047 wallet, skips $400 beater, approves $2,800 high-value car!
+do {
+    var sc = SellCarR1ScanPolicy()
+    let wallet = 105047
+    // 1. Wallet-only OCR MUST NOT be mistaken for car value
+    let walletOnly = SellCarR1ScanPolicy.parseScannedVehicleValueUSD(ocrLines: ["$105,047", "$0"], walletCashUSD: wallet)
+    // 2. Low-value beater ($400) -> holds R1 during scan, then skips at 1.9s!
+    let r1Hold = sc.step(now: 1.0, carCx: 0.50, carW: 0.22, ocrLines: ["$105,047", "估價 $400"], walletCashUSD: wallet)
+    let r1Skip = sc.step(now: 2.9, carCx: 0.50, carW: 0.22, ocrLines: ["$105,047", "估價 $400"], walletCashUSD: wallet)
+    // 3. High-value sports car ($2,800) -> holds R1 initially, approves early at +0.6s!
+    let r2Hold = sc.step(now: 5.0, carCx: 0.48, carW: 0.24, ocrLines: ["$105,047"], walletCashUSD: wallet)
+    let r2Approve = sc.step(now: 5.65, carCx: 0.48, carW: 0.24, ocrLines: ["$105,047", "載具價值 $2,800"], walletCashUSD: wallet)
+    let isHold1: Bool = { if case .holdR1Scan = r1Hold { return true }; return false }()
+    let isSkip1: Bool = { if case .skipLowValueCar(let v, _) = r1Skip { return v == 400 }; return false }()
+    let isHold2: Bool = { if case .holdR1Scan = r2Hold { return true }; return false }()
+    let isApprove2: Bool = { if case .approveSteal(let v, _) = r2Approve { return v == 2800 }; return false }()
+    let ok = (walletOnly == nil && isHold1 && isSkip1 && isHold2 && isApprove2)
+    results.append(TestRes(id: "G20", title: "賣車 R1 掃描車價狀態機：排除自身錢包餘額、跳過 $400 低價車、放行 $2,800 高價車按 △ 偷取", passed: ok, detail: "walletOnly=\(String(describing: walletOnly)) hold1=\(isHold1) skip400=\(isSkip1) hold2=\(isHold2) approve2800=\(isApprove2)"))
 }
 
 let enc = JSONEncoder()

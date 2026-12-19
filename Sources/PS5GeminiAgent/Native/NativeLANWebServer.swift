@@ -317,6 +317,16 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/api/perception_selftest" {
+            let report: [String: Any] = [
+                "trackingAndFlow": SparseOpticalFlowAnalyzer.runSelfTest(),
+                "traversability": TraversabilityAnalyzer.runSelfTest()
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted])) ?? Data("{}".utf8)
+            sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            return
+        }
+
         if method == "GET" && path == "/api/compute_timeline" {
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
@@ -854,7 +864,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     model.targetCardinalHeading = ["N", "E", "S", "W"].contains(h) ? h : ""
                 case "set_v2_goal":
                     let gm = ((json["goal"] as? String) ?? "explore").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    model.v2GoalMode = ["explore", "rob_store", "sell_car", "evade_heat", "shop_disguise"].contains(gm) ? gm : "explore"
+                    let resolvedGoal = ["explore", "rob_store", "sell_car", "evade_heat", "shop_disguise"].contains(gm) ? gm : "explore"
+                    model.resetActionIntentChainForNewRun(newGoalMode: resolvedGoal)
                 case "reset_cash_goal":
                     let targetUSD = (json["targetUSD"] as? Int) ?? 1000
                     model.resetCashGoal(targetUSD: targetUSD)
@@ -1196,6 +1207,20 @@ public final class NativeLANWebServer: @unchecked Sendable {
         s1["hudPromptBtn"] = model.screenHUDState.centerPromptButton
         s1["hudPromptText"] = model.screenHUDState.centerPromptText
         s1["audioActive"] = model.isConnected && model.isAudioEnabled && model.moduleToggles.enableAcousticClassifier && (model.acousticAlert.gunshotDetected || model.acousticAlert.sirenDetected || model.acousticAlert.voiceDetected)
+        let camAlign = model.lastANE.cameraAlignment
+        s1["cameraAlignment"] = (camAlign.cameraAlignment * 1000).rounded() / 1000
+        s1["foeX"] = (camAlign.foeX * 1000).rounded() / 1000
+        s1["flowTTC"] = camAlign.flowTTCSeconds.map { ($0 * 100).rounded() / 100 } ?? NSNull()
+        s1["depthTrust"] = (camAlign.depthTrust * 1000).rounded() / 1000
+        s1["trackedCount"] = model.lastANE.trackedObjects.count
+        let trav = model.lastANE.traversability
+        s1["traversability"] = [
+            "action": trav.action.rawValue,
+            "reasonZh": trav.reasonZh,
+            "stairsScore": (trav.stairsScore * 1000).rounded() / 1000,
+            "vaultScore": (trav.vaultScore * 1000).rounded() / 1000,
+            "wallBlockScore": (trav.wallBlockScore * 1000).rounded() / 1000
+        ] as [String: Any]
 
         var s2: [String: Any] = [:]
         s2["localVLMActive"] = model.shouldRunLocalMetaVLM && model.moduleToggles.enableLocalS2VLM && !model.localMetaObservation.isEmpty

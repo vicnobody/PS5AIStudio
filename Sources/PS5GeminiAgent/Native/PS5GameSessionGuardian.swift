@@ -582,3 +582,150 @@ public struct RobStoreDepthWallAvoider: Sendable {
         }
     }
 }
+
+/// Pure deterministic state machine for `sell_car` R1 Vehicle Value Scanning before stealing a car.
+/// Workflow: Approach candidate car -> Hold R1 for ~1.8s to scan value -> Parse scanned `$X,XXX` from OCR
+/// (excluding the player's own wallet balance & `$0`) -> Skip low-value beaters (`< minValueUSD`) or approve steal!
+public struct SellCarR1ScanPolicy: Sendable {
+    public enum Decision: Sendable, Equatable {
+        case holdR1Scan(lx: Int16, ly: Int16, rx: Int16, elapsedSec: Double, parsedValueUSD: Int?, reasonZh: String)
+        case approveSteal(parsedValueUSD: Int?, reasonZh: String)
+        case skipLowValueCar(parsedValueUSD: Int, reasonZh: String)
+    }
+
+    public var scanStartedAt: TimeInterval = 0
+    public var scanCarCx: Double = -1.0
+    public var bestScannedValueUSD: Int? = nil
+    public var approvedCarCx: Double = -1.0
+    public var approvedUntil: TimeInterval = 0
+    public var consecutiveSkips: Int = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        scanStartedAt = 0
+        scanCarCx = -1.0
+        bestScannedValueUSD = nil
+        approvedCarCx = -1.0
+        approvedUntil = 0
+        consecutiveSkips = 0
+    }
+
+    /// Extracts a scanned vehicle dollar value from on-screen OCR lines while strictly ignoring
+    /// the player's own wallet cash balance (top-right HUD) and `$0`.
+    public static func parseScannedVehicleValueUSD(ocrLines: [String], walletCashUSD: Int) -> Int? {
+        var best: Int? = nil
+        for raw in ocrLines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.contains("$") || line.contains("＄") else { continue }
+            let chars = Array(line)
+            var idx = 0
+            while idx < chars.count {
+                if chars[idx] == "$" || chars[idx] == "＄" {
+                    var j = idx + 1
+                    while j < chars.count && chars[j] == " " { j += 1 }
+                    var token = ""
+                    while j < chars.count && (chars[j].isNumber || chars[j] == ",") {
+                        token.append(chars[j])
+                        j += 1
+                    }
+                    let digits = token.replacingOccurrences(of: ",", with: "")
+                    if let val = Int(digits), val >= 100 && val <= 500_000 {
+                        // Exclude player's own wallet balance (e.g. $105,047) & near-wallet OCR glitches
+                        let isWallet = (walletCashUSD >= 500 && abs(val - walletCashUSD) <= 15)
+                        if !isWallet {
+                            if best == nil || val > best! {
+                                best = val
+                            }
+                        }
+                    }
+                    idx = j
+                } else {
+                    idx += 1
+                }
+            }
+        }
+        return best
+    }
+
+    /// Evaluates one tick when on foot near a candidate vehicle in `sell_car` mode.
+    public mutating func step(
+        now: TimeInterval,
+        carCx: Double,
+        carW: Double,
+        ocrLines: [String],
+        walletCashUSD: Int,
+        minValueUSD: Int = 1000,
+        scanDurationSec: Double = 1.8
+    ) -> Decision {
+        // Already approved this car sector recently -> proceed directly to △ steal/lockpick!
+        if now < approvedUntil && abs(carCx - approvedCarCx) <= 0.28 {
+            return .approveSteal(
+                parsedValueUSD: bestScannedValueUSD,
+                reasonZh: bestScannedValueUSD.map { "✅ 已掃描目標車價 $\($0) → 靠近按 △ 勾鎖偷車" }
+                    ?? "✅ 已完成 R1 車輛掃描 → 靠近按 △ 勾鎖偷車"
+            )
+        }
+
+        // Start a fresh R1 scan if this is a new car sector or scan was idle
+        if scanStartedAt <= 0 || abs(carCx - scanCarCx) > 0.28 || (now - scanStartedAt) > 6.0 {
+            scanStartedAt = now
+            scanCarCx = carCx
+            bestScannedValueUSD = nil
+        }
+
+        if let parsed = Self.parseScannedVehicleValueUSD(ocrLines: ocrLines, walletCashUSD: walletCashUSD) {
+            if bestScannedValueUSD == nil || parsed > bestScannedValueUSD! {
+                bestScannedValueUSD = parsed
+            }
+        }
+
+        let elapsed = max(0.0, now - scanStartedAt)
+        // Early approval as soon as OCR confirms value >= minValueUSD after at least 0.55s of R1 scan!
+        if let val = bestScannedValueUSD, val >= minValueUSD, elapsed >= 0.55 {
+            approvedCarCx = carCx
+            approvedUntil = now + 18.0
+            consecutiveSkips = 0
+            scanStartedAt = 0
+            return .approveSteal(
+                parsedValueUSD: val,
+                reasonZh: "💎 R1 掃描高價車 $\(val) (≥ $\(minValueUSD)) → 立即按 △ 勾鎖偷車去賣！"
+            )
+        }
+
+        if elapsed < scanDurationSec {
+            let err = max(-1.0, min(1.0, (carCx - 0.50) * 2.2))
+            let lx = Int16((err * 16000.0).rounded())
+            let ly: Int16 = carW < 0.24 ? -11000 : 0
+            let rx = Int16((err * 18000.0).rounded())
+            let valTag = bestScannedValueUSD.map { "目前讀到 $\($0)" } ?? "等待車價顯示"
+            return .holdR1Scan(
+                lx: lx, ly: ly, rx: rx, elapsedSec: elapsed,
+                parsedValueUSD: bestScannedValueUSD,
+                reasonZh: String(format: "🔍 按住 R1 掃描車輛價值中（%.1f/%.1fs・%@）", elapsed, scanDurationSec, valTag)
+            )
+        }
+
+        // Scan window completed (1.8s): reject confirmed low-value beaters (< minValueUSD) up to 3 consecutive skips!
+        scanStartedAt = 0
+        if let val = bestScannedValueUSD, val < minValueUSD, consecutiveSkips < 3 {
+            consecutiveSkips += 1
+            bestScannedValueUSD = nil
+            return .skipLowValueCar(
+                parsedValueUSD: val,
+                reasonZh: "💸 R1 掃描車價僅 $\(val) (< $\(minValueUSD)) → 跳過低價車，改找高價目標（第 \(consecutiveSkips)/3 次）"
+            )
+        }
+
+        // Otherwise approve vehicle so we NEVER stall endlessly if a car lacks floating $ OCR!
+        approvedCarCx = carCx
+        approvedUntil = now + 18.0
+        consecutiveSkips = 0
+        let v = bestScannedValueUSD
+        return .approveSteal(
+            parsedValueUSD: v,
+            reasonZh: v.map { "✅ R1 掃描完成（$\($0)）→ 執行按 △ 勾鎖偷車去投放點" }
+                ?? "✅ R1 掃描完成 → 靠近按 △ 勾鎖偷車並開往「投放點：載具」"
+        )
+    }
+}

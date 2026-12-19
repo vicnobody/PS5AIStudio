@@ -533,18 +533,33 @@ public struct ActionChainSnapshot: Sendable, Equatable {
         for (i, item) in baseChain.enumerated() {
             let status: String
             var detail = ""
-            if item == intent {
-                status = isAIRunning ? "active" : "pending"
-                detail = activeActionZh.isEmpty ? activeBranchZh : activeActionZh
-            } else if let curIdx = activeIdxInBase, i < curIdx {
-                status = "done"
-                detail = "已完成階段"
-            } else if visitedIntents.contains(item.rawValue) {
-                status = "done"
-                detail = "本輪已執行"
-            } else {
+            if !isAIRunning {
+                // When AI is stopped / resetting for a new run, NEVER display stale active or done checkmarks!
                 status = "pending"
-                detail = "待進入"
+                detail = "待啟動"
+            } else if item == intent {
+                status = "active"
+                detail = activeActionZh.isEmpty ? activeBranchZh : activeActionZh
+            } else if let curIdx = activeIdxInBase {
+                if i < curIdx {
+                    status = "done"
+                    detail = "已完成階段"
+                } else {
+                    // STRICT RULE: Any step AFTER current active index (i > curIdx) MUST be cleared to "pending"
+                    // so previous-round or brief-glitch steps (e.g. "進入店內") NEVER show stale checkmarks!
+                    status = "pending"
+                    detail = "待進入"
+                }
+            } else {
+                // Out-of-chain preemption (e.g. QTE/Watchdog): only check off contiguous prefix up to last visited step
+                let lastCompletedPreemptIdx = baseChain.lastIndex(where: { visitedIntents.contains($0.rawValue) })
+                if let lastIdx = lastCompletedPreemptIdx, i <= lastIdx {
+                    status = "done"
+                    detail = "本輪已執行"
+                } else {
+                    status = "pending"
+                    detail = "待進入"
+                }
             }
             steps.append(ActionChainStep(
                 id: "step_\(i)_\(item.rawValue)",

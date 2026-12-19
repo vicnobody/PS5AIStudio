@@ -101,10 +101,12 @@ public final class NativePS5StudioModel: ObservableObject {
     private var consecutivePS5OSDetections: Int = 0
     private var lastGuardianAutoTriggerAt: TimeInterval = 0
     private var lastWatchdogSquareQTEAt: TimeInterval = 0
-    // Bug2 obstacle-boundary detour + GPS spike filter + DepthAnythingV2 wall avoider for rob_store
+    // Bug2 obstacle-boundary detour + GPS spike filter + DepthAnythingV2 wall avoider + R1 car-value scanner
     private var robBug2Tracker = RobStoreBug2Tracker()
     private var robGPSFilter = RobStoreGPSFilter()
     private var robDepthAvoider = RobStoreDepthWallAvoider()
+    private var sellCarR1Scanner = SellCarR1ScanPolicy()
+    private var lastSellCarDropOffMapAt: TimeInterval = 0
     private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
     @Published public var vlmRobberyLocation: String = "outside"
@@ -463,6 +465,8 @@ public final class NativePS5StudioModel: ObservableObject {
     private var cutsceneEnteredAt: TimeInterval = 0
     private var lastIdleCameraWakeAt: TimeInterval = 0
     private var idleCameraWakeUntil: TimeInterval = 0
+    private var lastVaultSquareTapAt: TimeInterval = 0
+    private var lastS0RouteHeadingErr: Double? = nil
     private let perceptionScheduler = AdaptivePerceptionScheduler()
     private var lastFreshVisionSceneTime: TimeInterval = 0
     private var lastConfirmedDrivingTime: TimeInterval = 0
@@ -1653,6 +1657,9 @@ public final class NativePS5StudioModel: ObservableObject {
         let projectRootForIntent = decisionTraceLogger.logsDirectoryURL.deletingLastPathComponent()
         intentTraceLogPath = intentTracer.startNewSession(baseDir: projectRootForIntent)
         recentIntentEvents = []
+        sellCarR1Scanner.reset()
+        lastSellCarDropOffMapAt = 0
+        resetActionIntentChainForNewRun()
         rightLockpickController.reset(startingAngle: rightRotateAngle)
         onFootNoCarAcc = 0.0
         curriculumCompleted = false
@@ -1964,6 +1971,9 @@ public final class NativePS5StudioModel: ObservableObject {
         let projectRootForIntent = decisionTraceLogger.logsDirectoryURL.deletingLastPathComponent()
         intentTraceLogPath = intentTracer.startNewSession(baseDir: projectRootForIntent)
         recentIntentEvents = []
+        sellCarR1Scanner.reset()
+        lastSellCarDropOffMapAt = 0
+        resetActionIntentChainForNewRun()
         rightLockpickController.reset(startingAngle: rightRotateAngle)
         onFootNoCarAcc = 0.0
         curriculumElapsedSec = 0.0
@@ -3067,6 +3077,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 hasProtagonistHint: hasProtagonistNow || s1VetoParkedTruck,
                 qteActiveHint: isQTEActive
             )
+            lastS0RouteHeadingErr = s0State.routeHeadingErr.isFinite ? Double(s0State.routeHeadingErr) : nil
             latestSwiftS0MotionEnergy = Double(s0State.motionEnergy)
             swiftS0TickCounter &+= 1
             swiftS0RanThisTick = true
@@ -3702,9 +3713,20 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
+        let filteredRobDistM = robGPSFilter.update(rawDistM: lastANE.gpsDistanceMeters, now: nowTick)
+        if isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
+            && v2GoalMode == "sell_car" && !cashGoalReached && vehicleEval.confirmedDriving
+            && hudWantedStars == 0 {
+            let cvSC = decoder.latestDirectCV()
+            let hasDropOffRoute = cvSC.gpsDetected || (filteredRobDistM ?? 9999.0) < 9000.0
+            if !hasDropOffRoute && (nowTick - lastSellCarDropOffMapAt) >= 45.0 {
+                lastSellCarDropOffMapAt = nowTick
+                startVLMMapSearch(query: "投放點：載具", autoCloseMap: true)
+                appendTimeline(source: "🚗 自動標記賣車點", detail: "已上車且無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」")
+            }
+        }
         // --- ROB_STORE VEHICLE ARRIVAL EXIT: When driving within <=48m of the marked robbery store,
         // brake cleanly and tap △ to step out on foot instead of driving past the storefront! ---
-        let filteredRobDistM = robGPSFilter.update(rawDistM: lastANE.gpsDistanceMeters, now: nowTick)
         var unifiedS0TookControl = v2AtomicTookControl
         let robShouldExitCarNow = isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
             && (nowTick - lastRobArrivalExitAt) >= 6.0
@@ -3887,25 +3909,32 @@ public final class NativePS5StudioModel: ObservableObject {
             let combatAuthorized = (lockedBranchID == AgentBranch.combat.rawValue)
                 || (activeBranch == .combat && moduleToggles.enableFSMCombat && hasRealCombatEvidence)
             if !confirmedVehicle && !combatAuthorized {
+                let allowOnFootR1Scan = (v2GoalMode == "sell_car")
                 let hadTrigger = (r2 > 0 || l2 > 0 || currentKeys.contains("r2") || currentKeys.contains("l2")
-                    || (buttons & UInt32(CB_BTN_L1 | CB_BTN_R1)) != 0
-                    || currentKeys.contains("l1") || currentKeys.contains("r1"))
+                    || (buttons & UInt32(CB_BTN_L1)) != 0
+                    || currentKeys.contains("l1")
+                    || (!allowOnFootR1Scan && ((buttons & UInt32(CB_BTN_R1)) != 0 || currentKeys.contains("r1"))))
                 hadTriggerEvent = hadTrigger
                 r2 = 0
                 l2 = 0
-                buttons &= ~UInt32(CB_BTN_L1 | CB_BTN_R1)
+                buttons &= ~UInt32(CB_BTN_L1)
                 currentKeys.remove("r2")
                 currentKeys.remove("l2")
                 currentKeys.remove("l1")
-                currentKeys.remove("r1")
                 activeKeyExpirations.removeValue(forKey: "l1")
-                activeKeyExpirations.removeValue(forKey: "r1")
+                if !allowOnFootR1Scan {
+                    buttons &= ~UInt32(CB_BTN_R1)
+                    currentKeys.remove("r1")
+                    activeKeyExpirations.removeValue(forKey: "r1")
+                }
                 if lastAppliedR2 != 0 { lastAppliedR2 = 0 }
                 if lastAppliedL2 != 0 { lastAppliedL2 = 0 }
                 if r2GateBlocked != hadTrigger { r2GateBlocked = hadTrigger }
                 let nextGateReason = hadTrigger
-                    ? "🔒 已攔截步行拔槍/射擊 R2/L2/L1/R1（分=\(scoreTag): \(vehicleEval.summary)）"
-                    : "🔒 步行安全鎖定禁拔槍 R2/L2/L1/R1（分=\(scoreTag): \(vehicleEval.summary)）"
+                    ? "🔒 已攔截步行拔槍/射擊 R2/L2/L1（分=\(scoreTag): \(vehicleEval.summary)）"
+                    : (allowOnFootR1Scan
+                        ? "🔍 賣車掃描放行 R1・禁拔槍 R2/L2/L1（分=\(scoreTag)）"
+                        : "🔒 步行安全鎖定禁拔槍 R2/L2/L1/R1（分=\(scoreTag): \(vehicleEval.summary)）")
                 if r2GateReason != nextGateReason { r2GateReason = nextGateReason }
             } else if confirmedVehicle && !combatAuthorized {
                 // Driving safety: allow R2 gas / L2 brake, but block R1 (GTA 6 drive-by shooting out the window!)
@@ -4359,6 +4388,38 @@ public final class NativePS5StudioModel: ObservableObject {
                         ly = -32767
                         rx = Int16((openDir * 16000.0).rounded())
                         return
+                    }
+                    // SELL_CAR: Before stealing a candidate car, hold R1 (~1.8s) to scan vehicle value!
+                    if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.y2 >= 0.54 {
+                        let scanDec = self.sellCarR1Scanner.step(
+                            now: nowTick,
+                            carCx: car.x + car.w * 0.5,
+                            carW: car.w,
+                            ocrLines: self.lastANE.allOCRTexts,
+                            walletCashUSD: self.cashCurrentUSD
+                        )
+                        switch scanDec {
+                        case .holdR1Scan(let slx, let sly, let srx, _, _, let reason):
+                            lx = slx; ly = sly; rx = srx; ry = 0; r2 = 0; l2 = 0
+                            buttons |= UInt32(CB_BTN_R1)
+                            currentKeys.insert("r1")
+                            self.currentDecisionSource = reason
+                            return
+                        case .skipLowValueCar(let val, let reason):
+                            let blockedCx = car.x + car.w * 0.5
+                            self.blacklistedCarSectors.append((cx: blockedCx, expiresAt: nowTick + 22.0))
+                            self.currentDecisionSource = reason
+                            self.appendTimeline(source: "💸 跳過低價車", detail: "R1 掃描車價 $\(val) (< $1,000)，封鎖扇區 22s 改找高價車")
+                            let openDir: Double = (openR >= openL) ? 0.72 : -0.72
+                            lx = Int16((openDir * 30000.0).rounded())
+                            ly = -30500
+                            rx = Int16((openDir * 18000.0).rounded())
+                            buttons |= UInt32(CB_BTN_CROSS)
+                            currentKeys.insert("cross")
+                            return
+                        case .approveSteal(_, let reason):
+                            self.currentDecisionSource = reason
+                        }
                     }
                     let errX = (car.x + car.w * 0.5) - 0.5
                     self.curriculumLastCarSeenAt = nowTick
@@ -4853,6 +4914,44 @@ public final class NativePS5StudioModel: ObservableObject {
                             lx = Int16((openDir * 32000.0).rounded())
                             ly = -32767
                             rx = Int16((openDir * 16000.0).rounded())
+                        } else if self.v2GoalMode == "sell_car" && !self.cashGoalReached && car.w >= 0.16 && car.y2 >= 0.54 {
+                            let scanDec = self.sellCarR1Scanner.step(
+                                now: nowTick,
+                                carCx: car.x + car.w * 0.5,
+                                carW: car.w,
+                                ocrLines: self.lastANE.allOCRTexts,
+                                walletCashUSD: self.cashCurrentUSD
+                            )
+                            switch scanDec {
+                            case .holdR1Scan(let slx, let sly, let srx, _, _, let reason):
+                                lx = slx; ly = sly; rx = srx; ry = 0; r2 = 0; l2 = 0
+                                buttons |= UInt32(CB_BTN_R1)
+                                currentKeys.insert("r1")
+                                self.currentDecisionSource = reason
+                                return
+                            case .skipLowValueCar(let val, let reason):
+                                let blockedCx = car.x + car.w * 0.5
+                                self.blacklistedCarSectors.append((cx: blockedCx, expiresAt: nowTick + 22.0))
+                                self.currentDecisionSource = reason
+                                self.appendTimeline(source: "💸 跳過低價車", detail: "R1 掃描車價 $\(val) (< $1,000)，封鎖扇區 22s 改找高價車")
+                                let openDir: Double = (openR >= openL) ? 0.72 : -0.72
+                                lx = Int16((openDir * 30000.0).rounded())
+                                ly = -30500
+                                rx = Int16((openDir * 18000.0).rounded())
+                                buttons |= UInt32(CB_BTN_CROSS)
+                                currentKeys.insert("cross")
+                                return
+                            case .approveSteal(_, let reason):
+                                self.currentDecisionSource = reason
+                                let errX = (car.x + car.w * 0.5) - 0.5
+                                curriculumLastCarSeenAt = nowTick
+                                curriculumLastCarErrX = errX
+                                rx = abs(errX) < 0.05 ? 0 : Int16((max(-0.85, min(0.85, errX * 1.5)) * 18000.0).rounded())
+                                lx = abs(errX) < 0.05 ? 0 : Int16((max(-0.55, min(0.55, errX * 1.0)) * 28000.0).rounded())
+                                let turnLy: Int16 = abs(errX) > 0.32 ? -6000 : (abs(errX) > 0.18 ? -16000 : -26000)
+                                let distLy: Int16 = car.w >= 0.22 ? -9500 : (car.w >= 0.14 ? -17000 : -26000)
+                                ly = max(turnLy, distLy)
+                            }
                         } else {
                             let errX = (car.x + car.w * 0.5) - 0.5
                             curriculumLastCarSeenAt = nowTick
@@ -6127,6 +6226,19 @@ public final class NativePS5StudioModel: ObservableObject {
         }
     }
 
+    public func resetActionIntentChainForNewRun(newGoalMode: String? = nil) {
+        if let gm = newGoalMode {
+            v2GoalMode = gm
+        }
+        let projectRootForIntent = decisionTraceLogger.logsDirectoryURL.deletingLastPathComponent()
+        intentTraceLogPath = intentTracer.startNewSession(baseDir: projectRootForIntent)
+        recentIntentEvents = []
+        sellCarR1Scanner.reset()
+        lastSellCarDropOffMapAt = 0
+        let initialIntent: AtomicIntentID = (v2GoalMode == "sell_car") ? .scanCarWaink : ((v2GoalMode == "rob_store") ? .mapFindStore : .walkExplore)
+        activeAtomicIntent = initialIntent
+    }
+
     public func resetCashGoal(targetUSD: Int = 1000) {
         cashTargetDeltaUSD = max(100, targetUSD)
         cashStartUSD = cashCurrentUSD >= 0 ? cashCurrentUSD : -1
@@ -6140,6 +6252,9 @@ public final class NativePS5StudioModel: ObservableObject {
         robBug2Tracker.reset()
         robGPSFilter.reset()
         robDepthAvoider.reset()
+        sellCarR1Scanner.reset()
+        lastSellCarDropOffMapAt = 0
+        resetActionIntentChainForNewRun()
         lastRobArrivalExitAt = 0
         appendTimeline(source: "💵 賺錢目標", detail: "啟動自主賺錢目標：目標淨賺 $\(cashTargetDeltaUSD)（目前基準=\(cashStartUSD >= 0 ? "$\(cashStartUSD)" : "偵測中")）")
         if isConnected {
@@ -7278,8 +7393,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 if isConnected && streamFPS > 0 && isAIRunning && !isHumanTakingOver {
                     computeProfiler.tickBlock("hz")
                 }
+                let rightStickActive = abs(rightStickX) > 0.08 || abs(rightStickY) > 0.08
+                let movingForward = lastAppliedR2 > 18 || lastAppliedLY < -4000
                 let result = await Task.detached(priority: .userInitiated) {
-                    perceptor.analyze(pixelBuffer: pb, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO)
+                    perceptor.analyze(pixelBuffer: pb, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward)
                 }.value
                 lastANE = result
                 let doneTs = Date().timeIntervalSinceReferenceDate
@@ -9069,15 +9186,105 @@ public final class NativePS5StudioModel: ObservableObject {
                 let branchOutput: BranchOutput
                 switch routed {
                 case .driving:
-                    branchOutput = .driving(DrivingSystem0Policy.infer(gps: gpsOut, ane: lastANE, evadePolice: false))
+                    let rawDrv = DrivingSystem0Policy.infer(gps: gpsOut, ane: lastANE, evadePolice: false)
+                    let trust = lastANE.cameraAlignment.depthTrust
+                    let routeErr = gpsOut.gpsDetected ? lastS0RouteHeadingErr : nil
+                    var drvSteer = rawDrv.steer
+                    var drvThrottle = rawDrv.throttle
+                    var drvBrake = rawDrv.brake
+                    var drvReason = rawDrv.reason
+                    if trust < 0.50 {
+                        // Unaligned camera: ignore Depth steering, steer by minimap routeHeadingErr (or GPS PID).
+                        drvSteer = routeErr ?? (gpsOut.gpsDetected ? Double(gpsOut.leftX) / 32767.0 : 0.0)
+                        drvReason += "+低信任忽略Depth(\(Int((trust * 100).rounded()))%)"
+                    } else if trust < 0.70 {
+                        let w = (trust - 0.50) / 0.20
+                        let baseSteer = routeErr ?? (gpsOut.gpsDetected ? Double(gpsOut.leftX) / 32767.0 : 0.0)
+                        drvSteer = baseSteer * (1.0 - w) + rawDrv.steer * w
+                        drvReason += "+Depth過渡(\(Int((trust * 100).rounded()))%)"
+                    } else if let flowTTC = lastANE.cameraAlignment.flowTTCSeconds, flowTTC <= 1.1 {
+                        drvThrottle = 0.0
+                        drvBrake = max(drvBrake, 0.85)
+                        drvSteer = lastANE.depthSteerBias != 0 ? lastANE.depthSteerBias : drvSteer
+                        drvReason += "+光流TTC急煞(\(String(format: "%.1f", flowTTC))s)"
+                    }
+                    // Enforce rx = 0, ry = 0 during normal cruising so GTA camera doesn't spin or flip Depth.
+                    branchOutput = .driving(DrivingBranchOutput(
+                        steer: max(-1.0, min(1.0, drvSteer)),
+                        throttle: drvThrottle,
+                        brake: drvBrake,
+                        handbrake: rawDrv.handbrake,
+                        cameraYaw: 0.0,
+                        targetSpeed: drvThrottle,
+                        reason: drvReason
+                    ))
                 case .wantedEvasion:
                     if confirmedDriving {
-                        branchOutput = .wantedEvasion(DrivingSystem0Policy.infer(gps: gpsOut, ane: lastANE, evadePolice: true))
+                        let rawDrv = DrivingSystem0Policy.infer(gps: gpsOut, ane: lastANE, evadePolice: true)
+                        let trust = lastANE.cameraAlignment.depthTrust
+                        let routeErr = gpsOut.gpsDetected ? lastS0RouteHeadingErr : nil
+                        var drvSteer = rawDrv.steer
+                        var drvThrottle = rawDrv.throttle
+                        var drvBrake = rawDrv.brake
+                        var drvReason = rawDrv.reason
+                        if trust < 0.50 {
+                            drvSteer = routeErr ?? (gpsOut.gpsDetected ? Double(gpsOut.leftX) / 32767.0 : 0.0)
+                        } else if trust < 0.70 {
+                            let w = (trust - 0.50) / 0.20
+                            let baseSteer = routeErr ?? (gpsOut.gpsDetected ? Double(gpsOut.leftX) / 32767.0 : 0.0)
+                            drvSteer = baseSteer * (1.0 - w) + rawDrv.steer * w
+                        } else if let flowTTC = lastANE.cameraAlignment.flowTTCSeconds, flowTTC <= 1.1 {
+                            drvThrottle = 0.0
+                            drvBrake = max(drvBrake, 0.85)
+                            drvReason += "+光流TTC急煞"
+                        }
+                        branchOutput = .wantedEvasion(DrivingBranchOutput(
+                            steer: max(-1.0, min(1.0, drvSteer)),
+                            throttle: drvThrottle,
+                            brake: drvBrake,
+                            handbrake: rawDrv.handbrake,
+                            cameraYaw: 0.0,
+                            targetSpeed: drvThrottle,
+                            reason: drvReason
+                        ))
                     } else {
                         branchOutput = .onFoot(OnFootCVPolicy.infer(ane: lastANE, evadePolice: true, gps: decoder.latestDirectCV()))
                     }
                 case .onFootCV:
-                    branchOutput = .onFoot(OnFootCVPolicy.infer(ane: lastANE, evadePolice: false, gps: decoder.latestDirectCV()))
+                    var footOut = OnFootCVPolicy.infer(ane: lastANE, evadePolice: false, gps: decoder.latestDirectCV())
+                    let trav = lastANE.traversability
+                    let nowTrav = Date().timeIntervalSinceReferenceDate
+                    if trav.action != .walkClear && trav.confidence >= 0.55 && !isQTEActive && !isHumanTakingOver && cachedVisionScene != "menu" {
+                        var moveX = footOut.moveX
+                        var interact = footOut.interactButton
+                        var reason = footOut.reason
+                        switch trav.action {
+                        case .vaultClimb:
+                            reason += " | \(trav.action.displayZh): \(trav.reasonZh)"
+                            if trav.shouldTapJump && (nowTrav - lastVaultSquareTapAt) >= 1.5 {
+                                lastVaultSquareTapAt = nowTrav
+                                interact = "square"
+                                reason += " [按□翻越]"
+                            }
+                        case .climbStairs:
+                            moveX = max(-1.0, min(1.0, moveX * 0.7 + trav.recommendedSteer * 0.3))
+                            reason += " | \(trav.action.displayZh): \(trav.reasonZh)"
+                        case .detourLeft, .detourRight:
+                            moveX = max(-1.0, min(1.0, moveX * 0.4 + trav.recommendedSteer * 0.6))
+                            reason += " | \(trav.action.displayZh): \(trav.reasonZh)"
+                        case .walkClear:
+                            break
+                        }
+                        footOut = OnFootBranchOutput(
+                            moveX: moveX,
+                            moveY: footOut.moveY,
+                            sprint: footOut.sprint,
+                            cameraYaw: footOut.cameraYaw,
+                            interactButton: interact,
+                            reason: reason
+                        )
+                    }
+                    branchOutput = .onFoot(footOut)
                 case .combat:
                     let camYaw = max(-1.0, min(1.0, Double(lastANE.cameraCenterRightX) / 32767.0))
                     branchOutput = .combat(CombatBranchOutput(
@@ -9241,12 +9448,30 @@ public final class NativePS5StudioModel: ObservableObject {
                     var obstacleGuardTag = ""
 
                     if actScene == "driving" {
+                        safeRX = 0 // Enforce rx = 0, ry = 0 during normal cruising so GTA camera doesn't spin or flip Depth
                         safeRY = 0
                         safeKeys.remove("r3") // Never trigger look-behind camera while driving
                         safeKeys.remove("l1") // Never spam weapon wheel while driving
 
                         let ane = lastANE
-                        if ane.frontCollisionRisk {
+                        let trust = ane.cameraAlignment.depthTrust
+                        if trust < 0.50 {
+                            obstacleGuardTag = " 🧭低信任忽略Depth(\(Int((trust * 100).rounded()))%)"
+                        } else if trust < 0.70 {
+                            let w = (trust - 0.50) / 0.20
+                            if ane.depthAvailable && ane.depthCenterOpen < 0.55 {
+                                let biasLX = Int16(max(-26000, min(26000, (ane.depthSteerBias * 26000.0).rounded())))
+                                let blend = 0.40 * w
+                                safeLX = Int16((Double(safeLX) * (1.0 - blend) + Double(biasLX) * blend).rounded())
+                                obstacleGuardTag = " ⚠️Depth過渡(\(Int((trust * 100).rounded()))%)"
+                            }
+                        } else if let flowTTC = ane.cameraAlignment.flowTTCSeconds, flowTTC <= 1.1 {
+                            safeR2 = 0
+                            safeL2 = max(safeL2, 200)
+                            let avoidLX = Int16(max(-30000, min(30000, (ane.depthSteerBias * 30000.0).rounded())))
+                            safeLX = avoidLX != 0 ? avoidLX : (safeLX >= 0 ? 24000 : -24000)
+                            obstacleGuardTag = " 🛡️光流TTC急煞(\(String(format: "%.1f", flowTTC))s)"
+                        } else if ane.frontCollisionRisk {
                             safeR2 = 0
                             safeL2 = max(safeL2, 185)
                             let avoidLX = Int16(max(-30000, min(30000, (ane.depthSteerBias * 30000.0).rounded())))
@@ -9259,16 +9484,6 @@ public final class NativePS5StudioModel: ObservableObject {
                             safeLX = Int16((Double(safeLX) * 0.60 + Double(biasLX) * 0.40).rounded())
                             obstacleGuardTag = " ⚠️前方減速微閃"
                         }
-
-                        // Active R-stick camera alignment: smoothly pan RX to follow steering & open road
-                        // so the car hood always stays facing straight ahead!
-                        let steerNorm = Double(safeLX) / 32767.0
-                        var camYaw = abs(steerNorm) > 0.10 ? steerNorm * 0.45 : 0.0
-                        if ane.depthAvailable && abs(ane.depthSteerBias) > 0.25 {
-                            camYaw += ane.depthSteerBias * 0.18
-                        }
-                        camYaw = max(-0.55, min(0.55, camYaw))
-                        safeRX = Int16((camYaw * 32767.0).rounded())
                     }
 
                     if currentLive {
@@ -9456,18 +9671,25 @@ public final class NativePS5StudioModel: ObservableObject {
                     var tunedR2 = pidOut.r2Throttle
                     var tunedL2 = pidOut.l2Brake
                     var tunedLX = pidOut.leftX
-                    // Fuse M4 ANE 3D Road Depth (DepthAnythingV2) for forward obstacle avoidance!
-                    if ane.depthAvailable {
+                    // Fuse M4 ANE 3D Road Depth (DepthAnythingV2) gated by cameraAlignment.depthTrust hysteresis!
+                    let trust = ane.cameraAlignment.depthTrust
+                    if ane.depthAvailable && trust >= 0.50 {
                         let depthSteer = Int16(max(-28000, min(28000, (ane.depthSteerBias * 26000.0).rounded())))
-                        if ane.frontCollisionRisk {
+                        if trust >= 0.70, let flowTTC = ane.cameraAlignment.flowTTCSeconds, flowTTC <= 1.1 {
+                            tunedR2 = 0
+                            tunedL2 = max(tunedL2, 185)
+                            tunedLX = depthSteer != 0 ? depthSteer : tunedLX
+                        } else if trust >= 0.70 && ane.frontCollisionRisk {
                             tunedR2 = min(tunedR2, 85)
                             tunedL2 = max(tunedL2, 110)
                             tunedLX = depthSteer
                         } else if !pidOut.gpsDetected {
-                            tunedLX = depthSteer
+                            let w = trust >= 0.70 ? 1.0 : ((trust - 0.50) / 0.20)
+                            tunedLX = Int16((Double(tunedLX) * (1.0 - w) + Double(depthSteer) * w).rounded())
                         } else {
-                            // Blend 70% GPS PID + 30% 3D open-road depth
-                            tunedLX = Int16((Double(pidOut.leftX) * 0.70 + Double(depthSteer) * 0.30).rounded())
+                            // Linear ramp in 0.50..0.70; full 30% Depth blend at >= 0.70
+                            let w = trust >= 0.70 ? 0.30 : (0.30 * ((trust - 0.50) / 0.20))
+                            tunedLX = Int16((Double(pidOut.leftX) * (1.0 - w) + Double(depthSteer) * w).rounded())
                         }
                     }
                     var assistLY: Int16 = stuckLowDiffSeconds >= 0.8 ? -26000 : 0
@@ -9488,7 +9710,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         l2State: tunedL2,
                         leftX: tunedLX,
                         leftY: assistLY,
-                        rightX: ane.characterDetected ? ane.cameraCenterRightX / 2 : 0,
+                        rightX: 0,
                         rightY: 0,
                         buttons: [],
                         pulseTimeout: 0.22,
