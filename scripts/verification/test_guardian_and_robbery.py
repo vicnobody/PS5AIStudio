@@ -517,6 +517,18 @@ do {
     results.append(TestRes(id: "G35", title: "回歸防護：已有導航距離（如 0.50 英里）時不因短暫車內過場/小地圖隱藏誤重開 VLMMapSearch", passed: ok, detail: "byDist=\(byDist) byGps=\(byGps) none=\(none)"))
 }
 
+// G36: Regression — GTA 6's `投放點：載具` is a section header whose selectable drop-off rows are `蘭迪` and `摩西`:
+// VLMMapSearchDecisionEngine.matchesTarget MUST match both `蘭迪` and `摩西` immediately so it presses × instead of flying off to the ocean!
+do {
+    let cat = GTA6MenuShopCatalog.defaultSeeded()
+    let target = cat.resolveQuery("投放點：載具")
+    let hitRandy = VLMMapSearchDecisionEngine.matchesTarget("蘭迪", target: target)
+    let hitMoses = VLMMapSearchDecisionEngine.matchesTarget("摩西", target: target)
+    let missBank = VLMMapSearchDecisionEngine.matchesTarget("銀行差事", target: target)
+    let ok = hitRandy && hitMoses && !missBank
+    results.append(TestRes(id: "G36", title: "回歸防護：投放點：載具清單反白「蘭迪」或「摩西」即立即命中按 × 設目的地（不再滑過頭把游標飛到海邊）", passed: ok, detail: "randy=\(hitRandy) moses=\(hitMoses) bankMiss=\(!missBank)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
