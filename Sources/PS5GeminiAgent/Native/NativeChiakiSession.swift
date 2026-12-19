@@ -3615,10 +3615,10 @@ public final class NativePS5StudioModel: ObservableObject {
             let cvV2 = decoder.latestDirectCV()
             let v2FaultActive = nowTick < faultInjectedV2Until
             let liveOCRJoinV2 = lastANE.allOCRTexts.joined(separator: " ")
-            let isMapScreenV2 = liveOCRJoinV2.contains("地圖")
+            let isMapScreenV2 = (liveOCRJoinV2.contains("地圖") && !liveOCRJoinV2.contains("地圖已更新"))
                 || liveOCRJoinV2.contains("設定目的地")
                 || liveOCRJoinV2.contains("重新置中")
-                || liveOCRJoinV2.contains("重新")
+                || liveOCRJoinV2.contains("2D 視角")
                 || liveOCRJoinV2.contains("2D：")
             let derivedScreenV2: String
             let wantsMapIndexSearch = (v2GoalMode == "rob_store" || v2GoalMode == "sell_car" || v2GoalMode == "evade_heat" || v2GoalMode == "shop_disguise")
@@ -3920,9 +3920,11 @@ public final class NativePS5StudioModel: ObservableObject {
             )
             let strictDrivingConfirmed = vehicleEval.confirmedDriving
                 && (activeBranch == .driving || lastDrivingLatched || (localMetaSceneState == "driving" && (nowTick - localMetaUpdatedAt) <= 10.0))
+            let waitingForIgnitionHotwire = strictDrivingConfirmed && !curriculumEngineStarted && seatedIdleNoMoveSec < 2.2
             let boardingNow = (nowTick - lastAutoEnterCarTriangleTime) < 4.0
                 || nowTick < curriculumDoorAnimUntil
                 || doorPromptVisibleU
+                || waitingForIgnitionHotwire
                 || (!strictDrivingConfirmed && suppressSellCarVault)
             let gpsBurnoutNow = drivingGPSBurnoutTracker.update(
                 now: nowTick,
@@ -6893,9 +6895,25 @@ public final class NativePS5StudioModel: ObservableObject {
                 let looksPauseNow = (["地圖", "遊戲", "商店", "協助", "攝影工坊", "設定"].filter { ocrJoined.contains($0) }.count >= 2) && !looksMapNow
                 let looksPhoneNow = (ocrJoined.contains("小提醒") || ocrJoined.contains("則通知") || ocrJoined.lowercased().contains("rydeme")) && !looksMapNow && !looksPauseNow
 
-                // Skip 3B VLM inference on pure gameplay/phone frames (zero hallucination + faster opening!)
+                // Skip 3B VLM inference on pure gameplay/phone frames OR when Vision OCR already has crisp
+                // category + white-bar highlighted item during list scrolling (cuts map search from 85s -> ~20s!).
+                let ocrCatNow = self.menuShopCatalog.matchCategoryIndex(vlmTitle: "", ocrLines: ocrLines)
+                let fastOCRListScroll = looksMapNow
+                    && phase == .selectingItem
+                    && ocrJoined.contains("關閉選單")
+                    && ocrCatNow != nil
+                    && !ocrPack.highlightedItem.isEmpty
+                    && !VLMMapSearchDecisionEngine.matchesTarget(ocrPack.highlightedItem, target: target)
                 let vlm: VLMMapSearchStepResult
-                if looksMapNow || looksPauseNow {
+                if fastOCRListScroll, let catNow = ocrCatNow {
+                    vlm = VLMMapSearchStepResult(
+                        screenType: "map_menu",
+                        sidebarExpanded: true,
+                        categoryTitle: catNow.titleZh,
+                        highlightedItem: ocrPack.highlightedItem,
+                        reasonZh: "Vision OCR 高速捲動清單（\(catNow.titleZh)／\(ocrPack.highlightedItem)）"
+                    )
+                } else if looksMapNow || looksPauseNow {
                     vlm = await self.queryVLMMapSearchStep(
                         cgImage: cg,
                         target: target,
@@ -6973,8 +6991,10 @@ public final class NativePS5StudioModel: ObservableObject {
                     let holdDur: Double = (dec.action == "options") ? 0.36 : ((dec.action == "cross" || dec.action == "circle") ? 0.24 : 0.18)
                     self.pressManual(dec.action, duration: holdDur)
                 }
-                // Deliberately wait 0.95s–1.45s so GTA 6 menu animation & map pan fully settle before next VLM inspection!
-                let settleNs: UInt64 = (dec.action == "options" || dec.action == "cross" || dec.action == "circle") ? 1_450_000_000 : 900_000_000
+                // Deliberately wait for menu animation & map pan to settle (shorter 0.55s during fast OCR list scroll!)
+                let settleNs: UInt64 = fastOCRListScroll
+                    ? 550_000_000
+                    : ((dec.action == "options" || dec.action == "cross" || dec.action == "circle") ? 1_450_000_000 : 900_000_000)
                 try? await Task.sleep(nanoseconds: settleNs)
             }
 
