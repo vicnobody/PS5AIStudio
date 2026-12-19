@@ -79,6 +79,7 @@ public final class NativeAudioPlayer: @unchecked Sendable {
 
     // Protected exclusively by `stateLock`
     private var isEnabledFlag: Bool
+    private var isAcousticAnalysisEnabled: Bool = false
     private var isStoppedFlag: Bool = false
     private var pendingBuffers: Int = 0
     private var generation: UInt64 = 0
@@ -106,6 +107,10 @@ public final class NativeAudioPlayer: @unchecked Sendable {
 
     public init(enabled: Bool = true) {
         self.isEnabledFlag = enabled
+    }
+
+    public func setAcousticAnalysisEnabled(_ enabled: Bool) {
+        stateLock.withLock { isAcousticAnalysisEnabled = enabled }
     }
 
     deinit {
@@ -186,13 +191,16 @@ public final class NativeAudioPlayer: @unchecked Sendable {
     ) {
         guard samplesPerChannel > 0, channels > 0, sampleRate > 0 else { return }
 
-        // Always analyze stereo PCM for gunshots, police sirens & pedestrian voices even when speaker output is muted
-        analyzeStereoEnvironment(
-            pcm: pcm,
-            samplesPerChannel: samplesPerChannel,
-            channels: Int(channels),
-            sampleRate: Double(sampleRate)
-        )
+        // Analyze stereo PCM for gunshots, police sirens & pedestrian voices ONLY when AI is active
+        let runAcoustic = stateLock.withLock { isAcousticAnalysisEnabled }
+        if runAcoustic {
+            analyzeStereoEnvironment(
+                pcm: pcm,
+                samplesPerChannel: samplesPerChannel,
+                channels: Int(channels),
+                sampleRate: Double(sampleRate)
+            )
+        }
 
         let reservation: (token: UInt64, cachedFormat: AVAudioFormat?)? = stateLock.withLock {
             guard isEnabledFlag, !isStoppedFlag else { return nil }

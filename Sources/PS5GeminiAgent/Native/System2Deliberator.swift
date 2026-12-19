@@ -60,14 +60,52 @@ public struct System2State: Codable, Sendable, Identifiable, Equatable {
     public let timestamp: String
 
     public static let validSkills: Set<String> = [
+        // 1. Legacy & Exploration / Movement
         "follow",
+        "walk_explore",
         "stop",
-        "evade",
-        "combat",
+        "exit_vehicle",
+        // 2. Menu & Map Index (Clothing / Barber / Pay'n'Spray / Fence / Store + #062 Emergency Abort)
         "menu_nav",
-        "unstuck_reverse",
+        "abort_menu_escape",
+        "map_open_index",
+        "map_find_clothing",
+        "map_find_barber",
+        "map_find_spray_chop",
+        "map_find_fence",
+        "map_find_store",
+        "shop_menu_select",
+        // 3. Wanted Evasion & GTA 6 Heat Disguise (衣架/人臉/車輛/槍枝/雙人)
+        "evade",
+        "evade_break_los",
+        "hide_flash_stars",
+        "leave_red_zone",
+        "holster_weapon",
+        "quick_shed_disguise",
+        "swap_trunk_outfit",
+        "change_clothes_shop",
+        "change_hair_barber",
+        "split_partner",
+        // 4. Vehicle, Carjack & Chop Shop Selling
+        "scan_car_waink",
+        "approach_car_door",
         "enter_vehicle",
-        "exit_vehicle"
+        "solve_lockpick",
+        "ditch_hot_car",
+        "respray_paynspray",
+        "sell_car_chopshop",
+        // 5. Robbery & Fence Goods
+        "park_getaway_ready",
+        "enter_building",
+        "disable_cctv_alarm",
+        "intimidate_clerk",
+        "loot_cash_goods",
+        "fence_stolen_goods",
+        // 6. Combat, QTE & Recovery
+        "solve_brawl_qte",
+        "combat",
+        "cover_heal",
+        "unstuck_reverse"
     ]
 
     public init(
@@ -197,7 +235,9 @@ public struct VLMMenuNavResponse: Codable, Sendable {
     }
 
     public static let validDiscreteButtons: Set<String> = [
-        "cross", "circle", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "options"
+        "cross", "circle", "square", "triangle",
+        "dpad_up", "dpad_down", "dpad_left", "dpad_right",
+        "l1", "r1", "options", "touchpad"
     ]
 
     public var normalizedButton: String? {

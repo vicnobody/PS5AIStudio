@@ -59,6 +59,10 @@ public struct JevDecisionMetadata: Codable, Equatable, Sendable {
     public let jevL2ActionChoice: String
     public let jevL2Confidence: Double
     public let jevL2LatencyMs: Int
+    // 4-Layer Architecture: Jev Target FSM & Canonical Preset Micro-Goal (dynamically pruned by UI toggles)
+    public let targetFSMChoice: String
+    public let microGoalID: String
+    public let microGoalLabelZh: String
 
     public init(
         sceneState: String,
@@ -99,7 +103,10 @@ public struct JevDecisionMetadata: Codable, Equatable, Sendable {
         jevL2QuestionSummary: String = "move+interact_button",
         jevL2ActionChoice: String = "none",
         jevL2Confidence: Double = 0.0,
-        jevL2LatencyMs: Int = 0
+        jevL2LatencyMs: Int = 0,
+        targetFSMChoice: String = "on_foot",
+        microGoalID: String = "walk_scan_for_car",
+        microGoalLabelZh: String = "轉動視角尋找路邊車輛"
     ) {
         self.sceneState = sceneState
         self.throttleChoice = throttleChoice
@@ -140,6 +147,56 @@ public struct JevDecisionMetadata: Codable, Equatable, Sendable {
         self.jevL2ActionChoice = jevL2ActionChoice
         self.jevL2Confidence = jevL2Confidence
         self.jevL2LatencyMs = jevL2LatencyMs
+        self.targetFSMChoice = targetFSMChoice
+        self.microGoalID = microGoalID
+        self.microGoalLabelZh = microGoalLabelZh
+    }
+}
+
+/// Canonical Preset Micro-Goals selectable by Local Jev (replaces free-text VLM micro-goal hallucinations).
+public struct JevPresetMicroGoal: Sendable {
+    public let id: String
+    public let fsm: String      // "on_foot" | "driving" | "interact_qte" | "menu_cutscene" | "combat" | "wanted_evasion"
+    public let labelZh: String
+    public let criterion: String
+
+    public static let catalog: [JevPresetMicroGoal] = [
+        // on_foot
+        JevPresetMicroGoal(id: "walk_scan_for_car", fsm: "on_foot", labelZh: "轉動視角尋找路邊車輛", criterion: "On foot, no nearby car visible -> pan camera to find a roadside vehicle"),
+        JevPresetMicroGoal(id: "walk_approach_car_left", fsm: "on_foot", labelZh: "往左前方靠近車門", criterion: "On foot, target parked car is to the left -> walk left toward door"),
+        JevPresetMicroGoal(id: "walk_approach_car_right", fsm: "on_foot", labelZh: "往右前方靠近車門", criterion: "On foot, target parked car is to the right -> walk right toward door"),
+        JevPresetMicroGoal(id: "walk_approach_car_center", fsm: "on_foot", labelZh: "往前直走靠近車門", criterion: "On foot, target parked car is straight ahead -> walk forward to door"),
+        JevPresetMicroGoal(id: "walk_board_vehicle", fsm: "on_foot", labelZh: "已到車旁準備按△上車", criterion: "On foot right next to car door -> press Triangle to enter vehicle"),
+        JevPresetMicroGoal(id: "walk_follow_gps", fsm: "on_foot", labelZh: "步行沿小地圖導航線前進", criterion: "On foot with active GPS route -> walk along minimap route"),
+        JevPresetMicroGoal(id: "walk_detour_obstacle", fsm: "on_foot", labelZh: "繞開前方障礙物或圍欄", criterion: "On foot blocked by wall, fence, or stuck -> step aside and detour"),
+        // driving
+        JevPresetMicroGoal(id: "drive_follow_gps", fsm: "driving", labelZh: "沿小地圖導航線穩健行駛", criterion: "Inside vehicle with GPS route -> drive smoothly following minimap route"),
+        JevPresetMicroGoal(id: "drive_cruise_forward", fsm: "driving", labelZh: "沿主幹道直線巡航", criterion: "Inside vehicle, road ahead clear -> cruise forward safely"),
+        JevPresetMicroGoal(id: "drive_avoid_left", fsm: "driving", labelZh: "向左閃避前方車輛／障礙", criterion: "Inside vehicle, obstacle ahead and left open -> steer left to avoid"),
+        JevPresetMicroGoal(id: "drive_avoid_right", fsm: "driving", labelZh: "向右閃避前方車輛／障礙", criterion: "Inside vehicle, obstacle ahead and right open -> steer right to avoid"),
+        JevPresetMicroGoal(id: "drive_reverse_unstuck", fsm: "driving", labelZh: "倒車轉向脫困", criterion: "Inside vehicle blocked/stuck against wall -> reverse and turn"),
+        JevPresetMicroGoal(id: "drive_stop_hold", fsm: "driving", labelZh: "減速停車等待", criterion: "Inside vehicle, imminent traffic/intersection hazard -> brake and hold"),
+        // interact_qte
+        JevPresetMicroGoal(id: "qte_mash_square", fsm: "interact_qte", labelZh: "連按□互動／拉路人", criterion: "Center prompt requires mashing Square"),
+        JevPresetMicroGoal(id: "qte_lockpick_r", fsm: "interact_qte", labelZh: "右搖桿360°勾鎖找紅光", criterion: "Lockpick / ignition ring visible -> sweep R-stick to find red glow"),
+        JevPresetMicroGoal(id: "qte_press_prompt", fsm: "interact_qte", labelZh: "依畫面中間提示按下互動鍵", criterion: "Center interactive button prompt visible -> press suggested button"),
+        // menu_cutscene
+        JevPresetMicroGoal(id: "menu_close_return", fsm: "menu_cutscene", labelZh: "關閉選單返回遊戲", criterion: "Inside pause/map/PS5 menu -> back out safely to gameplay"),
+        JevPresetMicroGoal(id: "menu_set_waypoint", fsm: "menu_cutscene", labelZh: "開地圖設定導航點", criterion: "Full-screen map open -> place GPS waypoint and exit"),
+        JevPresetMicroGoal(id: "cutscene_wait_mute", fsm: "menu_cutscene", labelZh: "過場動畫靜音等待", criterion: "Cutscene or dialogue active -> zero all controls and wait"),
+        // combat (pruned when enableFSMCombat == false)
+        JevPresetMicroGoal(id: "combat_take_cover", fsm: "combat", labelZh: "找掩體規避槍火", criterion: "Under gunfire -> press R1 for cover"),
+        JevPresetMicroGoal(id: "combat_engage", fsm: "combat", labelZh: "舉槍反擊威脅目標", criterion: "Active combat sightline -> aim and shoot threat"),
+        // wanted_evasion (pruned when enableFSMWantedEvasion == false)
+        JevPresetMicroGoal(id: "wanted_escape_high_speed", fsm: "wanted_evasion", labelZh: "高速甩開警車視線", criterion: "Wanted stars active -> speed away from police search radius")
+    ]
+
+    public static func label(for id: String) -> String {
+        catalog.first(where: { $0.id == id })?.labelZh ?? id
+    }
+
+    public static func defaultGoal(for fsm: String) -> JevPresetMicroGoal {
+        catalog.first(where: { $0.fsm == fsm }) ?? catalog[0]
     }
 }
 
@@ -156,7 +213,7 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
 
     public init(
         apiKey: String = "",
-        model: String = "gemini-decision-1",
+        model: String = "gemini-decision-2",
         resolution: String = "medium",
         endpointURL: URL? = nil,
         session: URLSession = .shared
@@ -168,9 +225,118 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
         self.session = session
     }
 
-    /// Parallel Multi-Question Jev (`gemini-decision-1` Cloud OR `local-d1-omni-600m` Local Apple M4 MLX) call:
+    /// Parallel Multi-Question Jev (`gemini-decision-2` Cloud OR `local-d1-omni-600m` Local Apple M4 MLX) call:
     /// Asks `scene`, `throttle`, `steer`, `obstacle`, `button`, `situation`, `intent`, and `expected_benefit` IN PARALLEL
     /// in ONE single forward pass (0 output tokens).
+    /// Dynamically prunes Jev choice options based on persistent UI `ModuleToggleConfig` so disabled FSMs/Cloud
+    /// can NEVER be chosen by Jev, and injects canonical `target_fsm` + `micro_goal` questions.
+    public static func applyTogglePruning(to base: [String: Any], toggles: ModuleToggleConfig, preferredFSM: String? = nil) -> [String: Any] {
+        var out = base
+
+        func filterCriteria(key: String, allow: (String) -> Bool) {
+            guard var q = out[key] as? [String: Any],
+                  let crit = q["criteria"] as? [String: String] else { return }
+            let kept = crit.filter { allow($0.key) }
+            if kept.count >= 2 {
+                q["criteria"] = kept
+                out[key] = q
+            } else {
+                out.removeValue(forKey: key)
+            }
+        }
+
+        filterCriteria(key: "active_cl") { choice in
+            switch choice {
+            case "gta6_driving": return toggles.enableFSMDriving
+            case "gta6_on_foot": return toggles.enableFSMOnFoot
+            case "gta6_combat": return toggles.enableFSMCombat
+            case "gta6_qte_lockpick": return toggles.enableFSMInteractQTE && toggles.enableP1QTE
+            case "gta6_map_menu", "ps5_home_menu": return toggles.enableFSMMenuCutscene && toggles.enableMenuCutsceneGate
+            default: return true
+            }
+        }
+        filterCriteria(key: "route") { choice in
+            switch choice {
+            case "fast_driving_cv": return toggles.enableFSMDriving
+            case "local_general_cv": return toggles.enableFSMOnFoot
+            case "combat_action": return toggles.enableFSMCombat
+            case "qte_reflex": return toggles.enableFSMInteractQTE && toggles.enableP1QTE
+            case "ps5_home_nav": return toggles.enableFSMMenuCutscene && toggles.enableMenuCutsceneGate
+            case "escalate_cloud": return toggles.enableCloudS3Auditor
+            default: return true
+            }
+        }
+        filterCriteria(key: "scene") { choice in
+            switch choice {
+            case "driving", "flying": return toggles.enableFSMDriving
+            case "on_foot": return toggles.enableFSMOnFoot
+            case "combat": return toggles.enableFSMCombat
+            case "cracking_minigame": return toggles.enableFSMInteractQTE && toggles.enableP1QTE
+            case "menu_or_cutscene": return toggles.enableFSMMenuCutscene && toggles.enableMenuCutsceneGate
+            default: return true
+            }
+        }
+        filterCriteria(key: "activity") { choice in
+            switch choice {
+            case "driving_cruising": return toggles.enableFSMDriving
+            case "combat_engagement": return toggles.enableFSMCombat
+            case "fleeing_pursuit": return toggles.enableFSMWantedEvasion
+            case "menu_planning", "cutscene_watching": return toggles.enableFSMMenuCutscene && toggles.enableMenuCutsceneGate
+            default: return true
+            }
+        }
+
+        // Canonical 4-Layer `target_fsm` question (only enabled FSMs!)
+        var fsmCriteria: [String: String] = [:]
+        if toggles.enableFSMOnFoot {
+            fsmCriteria["on_foot"] = "Walking, running, approaching parked car, or exploring on foot"
+        }
+        if toggles.enableFSMDriving {
+            fsmCriteria["driving"] = "Sitting inside car/bike/truck driving along road"
+        }
+        if toggles.enableFSMInteractQTE && toggles.enableP1QTE {
+            fsmCriteria["interact_qte"] = "Center-screen button prompt or lockpick/ignition ring visible"
+        }
+        if toggles.enableFSMMenuCutscene && toggles.enableMenuCutsceneGate {
+            fsmCriteria["menu_cutscene"] = "Full-screen map, pause menu, PS5 Home, or cutscene"
+        }
+        if toggles.enableFSMCombat {
+            fsmCriteria["combat"] = "Active shootout, gunfire threat, or melee combat"
+        }
+        if toggles.enableFSMWantedEvasion {
+            fsmCriteria["wanted_evasion"] = "Police pursuit / wanted stars evasion"
+        }
+        if fsmCriteria.count >= 2 {
+            out["target_fsm"] = [
+                "type": "choice",
+                "instructions": "Select the single active S0 FSM matching [VLM_OBS] & sensors (only enabled FSMs listed):",
+                "criteria": fsmCriteria
+            ]
+        }
+
+        // Canonical Preset `micro_goal` question (scoped to enabled FSMs; narrowed to preferredFSM if unambiguous!)
+        let enabledSet = Set(toggles.enabledFSMNames)
+        var goalPool = JevPresetMicroGoal.catalog.filter { enabledSet.contains($0.fsm) }
+        if let pref = preferredFSM, enabledSet.contains(pref) {
+            let scoped = goalPool.filter { $0.fsm == pref }
+            if scoped.count >= 2 {
+                goalPool = scoped
+            }
+        }
+        if goalPool.count >= 2 {
+            var mgCriteria: [String: String] = [:]
+            for item in goalPool.prefix(10) {
+                mgCriteria[item.id] = item.criterion
+            }
+            out["micro_goal"] = [
+                "type": "choice",
+                "instructions": "Select the single best canonical preset micro-goal for the next 4 seconds:",
+                "criteria": mgCriteria
+            ]
+        }
+        return out
+    }
+
     public func decideFast(
         jpegData: Data,
         previousJPEGData: Data? = nil,
@@ -189,6 +355,9 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
         availableKeys: [String],
         history: [StepRecord],
         extraQuestions: [DynamicJevQuestion] = [],
+        moduleToggles: ModuleToggleConfig = ModuleToggleConfig(),
+        richContextLines: [String] = [],
+        preferredFSMHint: String? = nil,
         onDebugSnapshot: (@Sendable (JevDebugSnapshot) -> Void)? = nil
     ) async throws -> (DecisionWithUsage, JevDecisionMetadata) {
         let defaultEndpoint = isLocalEndpoint
@@ -216,6 +385,9 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
         }
 
         var physicsLines: [String] = []
+        if !richContextLines.isEmpty {
+            physicsLines.append(contentsOf: richContextLines)
+        }
 
         if let ane = anePerception, ane.cvMode != "unknown" {
             physicsLines.append("[MODE_CV] \(ane.cvMode)(conf=\(Int((ane.cvModeConfidence * 100).rounded()))%, reason=\(ane.cvModeReason))")
@@ -628,12 +800,15 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
         ]
 
         // Tier-2 Branch-Specific Pruning: NEVER ask driving throttle/steer questions when NOT driving!
-        let isLikelyDriving = (anePerception?.cvMode == "driving")
+        let isLikelyDriving = moduleToggles.enableFSMDriving && (anePerception?.cvMode == "driving" || preferredFSMHint == "driving")
         if !isLikelyDriving {
             questionsDict.removeValue(forKey: "throttle")
             questionsDict.removeValue(forKey: "steer")
             questionsDict.removeValue(forKey: "obstacle")
         }
+
+        // Dynamic UI-Toggle Pruning + Canonical `target_fsm` & `micro_goal` Injection
+        questionsDict = Self.applyTogglePruning(to: questionsDict, toggles: moduleToggles, preferredFSM: preferredFSMHint)
 
         // Merge dynamic questions generated by the Google API Meta-Agent (cap to 3 on local M4 to stay <800ms!)
         let limitedExtra = isLocalEndpoint ? Array(extraQuestions.prefix(3)) : extraQuestions
@@ -829,10 +1004,9 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
         if isActiveGameplayNoMenu && activeCLChoice == ContextLibraryID.ps5HomeMenu.rawValue {
             activeCLChoice = defaultActiveCL
         }
-        if !isActiveGameplayNoMenu && routeChoice == "ps5_home_nav" && activeCLChoice != ContextLibraryID.ps5HomeMenu.rawValue && routeConf >= activeCLConf {
-            activeCLChoice = ContextLibraryID.ps5HomeMenu.rawValue
-            activeCLConf = routeConf
-        }
+        // Removed `cl_cascade:active_cl->ps5_home_menu` override:
+        // Never overwrite `activeCLChoice` to `ps5_home_menu` just because `routeChoice == "ps5_home_nav"`
+        // (pure-vision route collapses to ps5_home_nav during gameplay and caused D3 regressions).
         let resolvedCL = ContextLibraryID(rawValue: activeCLChoice)
         let jevL2Domain = resolvedCL?.jevL2DomainZh ?? "通用控制子樹"
 
@@ -969,7 +1143,7 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
                 analog = DrivingPhysicsGuard.AnalogControllerOutput(
                     r2State: 0, l2State: 0,
                     leftX: 0, leftY: 0, rightX: 0, rightY: 0,
-                    buttons: ["l1", "square"], pulseTimeout: 0.30, corneringCapped: false
+                    buttons: ["square"], pulseTimeout: 0.25, corneringCapped: false
                 )
             case "sprint_evade_l3":
                 analog = DrivingPhysicsGuard.AnalogControllerOutput(
@@ -1127,6 +1301,16 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
             ))
         }
 
+        let defaultEnabledFSM = moduleToggles.enabledFSMNames.first ?? "on_foot"
+        let (rawTargetFSM, _) = Self.topAnswer(from: decoded.answers["target_fsm"], fallback: preferredFSMHint ?? defaultEnabledFSM)
+        let targetFSMChoice = moduleToggles.isFSMEnabled(rawTargetFSM) ? rawTargetFSM : defaultEnabledFSM
+        let defaultMG = JevPresetMicroGoal.defaultGoal(for: targetFSMChoice)
+        let (rawMGID, _) = Self.topAnswer(from: decoded.answers["micro_goal"], fallback: defaultMG.id)
+        let resolvedMGID = JevPresetMicroGoal.catalog.contains(where: { $0.id == rawMGID && moduleToggles.isFSMEnabled($0.fsm) })
+            ? rawMGID
+            : defaultMG.id
+        let resolvedMGLabel = JevPresetMicroGoal.label(for: resolvedMGID)
+
         let meta = JevDecisionMetadata(
             sceneState: sceneChoice,
             throttleChoice: throttleChoice,
@@ -1166,7 +1350,10 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
             jevL2QuestionSummary: jevL2QuestionSummary,
             jevL2ActionChoice: jevL2ActionChoice,
             jevL2Confidence: jevL2Confidence,
-            jevL2LatencyMs: jevL2LatencyMs
+            jevL2LatencyMs: jevL2LatencyMs,
+            targetFSMChoice: targetFSMChoice,
+            microGoalID: resolvedMGID,
+            microGoalLabelZh: resolvedMGLabel
         )
 
         return (DecisionWithUsage(decision: decision, usage: usage, latencyMs: totalLatencyMs), meta)
@@ -1566,6 +1753,366 @@ public final class GeminiDecisionsClient: @unchecked Sendable {
         case "prevent_misclick_during_cutscene": return "避免過場／選單誤觸"
         default: return key
         }
+    }
+
+    /// Pure Cloud Gemini Decision 2 (`gemini-decision-2`) direct DualSense button/stick evaluator (0 output tokens, ~120–170ms).
+    /// Evaluates scene state, discrete buttons, left/right stick axes, and triggers in parallel in a single prefill pass.
+    public func decideCloudDirectButtons(
+        jpegData: Data,
+        shortTermGoal: String,
+        recentState: String
+    ) async throws -> CloudActionChunk {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        guard let url = endpointURL ?? URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions") else {
+            throw URLError(.badURL)
+        }
+        let decisionModel = isLocalEndpoint ? model : (model.lowercased().contains("decision") ? model : "gemini-decision-2")
+
+        let contextText = """
+        GTA 6 PS5 direct DualSense controller policy (Pure Cloud Gemini Decision 2).
+        Cloud round-trip latency is ~300ms+. Choose `hold_duration_ms` carefully so running, sprinting, and driving stay smooth without stuttering between requests.
+        Goal: \(shortTermGoal)
+        State: \(recentState)
+        Pick the best immediate button press, stick/trigger values, and hold duration to advance the goal safely.
+        Never press PS button. On foot avoid shooting (R1/R2).
+        """
+
+        let questions: [String: Any] = [
+            "scene_state": [
+                "type": "choice",
+                "instructions": "Current GTA 6 scene state shown in frame.",
+                "criteria": [
+                    "on_foot": "Walking or standing on foot",
+                    "driving": "Driving a vehicle",
+                    "in_car_off": "Seated in stationary car or hotwiring",
+                    "swimming": "Swimming in water",
+                    "menu": "Pause menu, map, or settings UI",
+                    "cutscene": "Story cutscene or dialogue"
+                ]
+            ],
+            "button": [
+                "type": "choice",
+                "instructions": "Single DualSense face/shoulder/dpad button to press right now.",
+                "criteria": [
+                    "none": "No button needed",
+                    "cross": "Confirm / sprint / accept",
+                    "square": "Interact / break window / climb / swim out",
+                    "triangle": "Enter or exit vehicle",
+                    "circle": "Back / cancel / melee",
+                    "l1": "Weapon wheel / left bumper",
+                    "r1": "Handbrake / cover / action",
+                    "l3": "Focus / horn / stealth",
+                    "dpad_up": "Phone / menu up",
+                    "dpad_down": "Map zoom / menu down",
+                    "dpad_left": "Menu left",
+                    "dpad_right": "Menu right",
+                    "options": "Pause menu"
+                ]
+            ],
+            "move_y": [
+                "type": "choice",
+                "instructions": "Left stick vertical axis (forward/backward).",
+                "criteria": [
+                    "forward": "Push up (-1.0) to walk/move forward",
+                    "neutral": "Neutral (0.0)",
+                    "back": "Pull down (+1.0) to step back"
+                ]
+            ],
+            "steer": [
+                "type": "choice",
+                "instructions": "Left stick horizontal axis (steer left/right).",
+                "criteria": [
+                    "hard_left": "Strong left (-0.85)",
+                    "left": "Gentle left (-0.4)",
+                    "center": "Straight (0.0)",
+                    "right": "Gentle right (+0.4)",
+                    "hard_right": "Strong right (+0.85)"
+                ]
+            ],
+            "cam_x": [
+                "type": "choice",
+                "instructions": "Right stick horizontal camera pan.",
+                "criteria": [
+                    "left": "Look left (-0.5)",
+                    "center": "No pan (0.0)",
+                    "right": "Look right (+0.5)"
+                ]
+            ],
+            "throttle": [
+                "type": "choice",
+                "instructions": "R2 trigger throttle (for driving only).",
+                "criteria": [
+                    "off": "0.0",
+                    "half": "0.55",
+                    "full": "0.95"
+                ]
+            ],
+            "brake": [
+                "type": "choice",
+                "instructions": "L2 trigger brake/reverse (for driving only).",
+                "criteria": [
+                    "off": "0.0",
+                    "light": "0.45",
+                    "full": "0.90"
+                ]
+            ],
+            "hold_duration_ms": [
+                "type": "choice",
+                "instructions": "How long to hold this button/stick/trigger action (cloud latency is ~300ms+). Use longer durations for smooth running and driving; short durations for taps/menus.",
+                "criteria": [
+                    "tap_200": "200ms - quick tap for menu/interact/prompt",
+                    "short_450": "450ms - short nudge, micro-steer, or step",
+                    "medium_850": "850ms - smooth walking, cornering, or acceleration",
+                    "long_1400": "1400ms - sustained sprint or straight full-throttle driving",
+                    "very_long_2000": "2000ms - long highway cruise or continuous straight run"
+                ]
+            ]
+        ]
+
+        let payload: [String: Any] = [
+            "model": decisionModel,
+            "input": [
+                ["text": contextText],
+                ["inline_data": [
+                    "mime_type": "image/jpeg",
+                    "data": jpegData.base64EncodedString()
+                ]]
+            ],
+            "questions": questions
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(trimmedKey, forHTTPHeaderField: "x-goog-api-key")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let bodySnippet = String(data: data.prefix(240), encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "GeminiDecision2",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode): \(bodySnippet)"]
+            )
+        }
+
+        let decoded = try JSONDecoder().decode(DecisionsAPIResponse.self, from: data)
+        func pick(_ key: String, _ fallback: String) -> String {
+            decoded.answers[key]?.choice ?? fallback
+        }
+
+        let sceneState = pick("scene_state", "on_foot")
+        let btn = pick("button", "none")
+        let moveY = pick("move_y", "neutral")
+        let steerKey = pick("steer", "center")
+        let camKey = pick("cam_x", "center")
+        let thrKey = pick("throttle", "off")
+        let brkKey = pick("brake", "off")
+        let durKey = pick("hold_duration_ms", "medium_850")
+
+        let holdDurationMs: Int = {
+            switch durKey {
+            case "tap_200": return 200
+            case "short_450": return 450
+            case "medium_850": return 850
+            case "long_1400": return 1400
+            case "very_long_2000": return 2000
+            default: return 850
+            }
+        }()
+
+        let steerVal: Double = {
+            switch steerKey {
+            case "hard_left": return -0.85
+            case "left": return -0.40
+            case "right": return 0.40
+            case "hard_right": return 0.85
+            default: return 0.0
+            }
+        }()
+        let lyVal: Double = (moveY == "forward") ? -0.9 : (moveY == "back" ? 0.85 : 0.0)
+        let rxVal: Double = (camKey == "left") ? -0.5 : (camKey == "right" ? 0.5 : 0.0)
+        let thrVal: Double = (sceneState == "driving") ? (thrKey == "full" ? 0.95 : (thrKey == "half" ? 0.55 : 0.0)) : 0.0
+        let brkVal: Double = (sceneState == "driving") ? (brkKey == "full" ? 0.90 : (brkKey == "light" ? 0.45 : 0.0)) : 0.0
+        let buttonsArr: [String] = (btn != "none" && btn != "ps") ? [btn] : []
+
+        let btnDesc = buttonsArr.isEmpty ? "無鍵" : btn.uppercased()
+        return CloudActionChunk(
+            sceneState: sceneState,
+            promptHint: "direct",
+            skill: "direct",
+            steer: steerVal,
+            throttle: thrVal,
+            brake: brkVal,
+            holdButton: btn,
+            durationMs: holdDurationMs,
+            reasonZh: "D2直控:\(sceneState) \(btnDesc) \(holdDurationMs)ms",
+            receivedAtEpochSec: Date().timeIntervalSince1970,
+            buttons: buttonsArr,
+            leftX: steerVal,
+            leftY: (sceneState == "driving") ? 0.0 : lyVal,
+            rightX: rxVal,
+            rightY: 0.0,
+            source: "decision2"
+        )
+    }
+
+    /// Pure Cloud Flash Vision Action-Chunk (2–3Hz): sends a single JPEG frame + shortTermGoal + recentState
+    /// to Gemini Flash (`gemini-2.5-flash` or configured Flash model) in JSON response mode and returns one
+    /// structured `CloudActionChunk` with DIRECT DualSense buttons & stick axes for the local 60Hz Arbiter.
+    public func decideCloudActionChunk(
+        jpegData: Data,
+        shortTermGoal: String,
+        recentState: String
+    ) async throws -> CloudActionChunk {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let flashModel: String
+        if model.lowercased().contains("flash") {
+            flashModel = model
+        } else {
+            flashModel = "gemini-2.5-flash"
+        }
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(flashModel):generateContent?key=\(trimmedKey)") else {
+            throw URLError(.badURL)
+        }
+
+        let prompt = """
+        You are a real-time GTA 6 PlayStation 5 direct DualSense controller agent (Pure Cloud). Inspect the game screenshot and return ONLY ONE compact JSON object matching this exact schema:
+        {"scene_state":"on_foot|swimming|boarding|in_car_off|driving|menu|cutscene","prompt_hint":"none|lockpick|break_window|hotwire_r|dive_r1|interact","skill":"direct|walk_to_car|break_window|hotwire_r|swim_exit|drive_cruise|k_turn_escape|walk_forward|stop|menu_nav","buttons":["cross|square|triangle|circle|l1|r1|l3|r3|dpad_up|dpad_down|dpad_left|dpad_right|options"],"left_x":-1.0,"left_y":0.0,"right_x":0.0,"right_y":0.0,"steer":-1.0,"throttle":0.0,"brake":0.0,"hold_button":"none|triangle|square|cross|circle|l3","duration_ms":500,"reason_zh":"15字內繁中決策原因"}
+
+        Rules:
+        - Goal: \(shortTermGoal)
+        - Recent state: \(recentState)
+        - Prefer skill="direct" and directly fill `buttons`, `left_x`, `left_y` (-1=forward/up), `right_x`, `right_y`, `throttle` (R2), `brake` (L2). Never output "ps".
+        - Cloud round-trip latency is ~300ms+. Set `duration_ms` (200–2500) to how long the buttons/sticks should stay held for smooth motion: ~200ms for menu/prompt taps, 450–700ms for small adjustments, 900–1500ms for running/sprinting/cornering, and 1500–2200ms for straight highway cruising.
+        - If swimming / `潛水 R1` is visible: scene_state="swimming", prompt_hint="dive_r1", skill="swim_exit", hold_button="square", steer toward nearest pool edge.
+        - If standing right beside a locked car showing `□ 破窗` / `△ 勾門鎖`: scene_state="on_foot", prompt_hint="break_window", skill="break_window", hold_button="square".
+        - If seated inside car with `R` hotwire ring above roof and stationary: scene_state="in_car_off", prompt_hint="hotwire_r", skill="hotwire_r", throttle=0, brake=0.
+        - If driving: scene_state="driving", skill="drive_cruise" (or "direct" with left_x/throttle/brake), steer in [-1,1], throttle in [0,1], brake in [0,1], avoid shooting (no R1).
+        - Return raw JSON only, no markdown fences.
+        """
+
+        let payload: [String: Any] = [
+            "contents": [[
+                "parts": [
+                    ["text": prompt],
+                    ["inline_data": [
+                        "mime_type": "image/jpeg",
+                        "data": jpegData.base64EncodedString()
+                    ]]
+                ]
+            ]],
+            "generationConfig": [
+                "temperature": 0.1,
+                "maxOutputTokens": 300,
+                "responseMimeType": "application/json",
+                "thinkingConfig": [
+                    "thinkingBudget": 0
+                ]
+            ]
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let bodySnippet = String(data: data.prefix(240), encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "GeminiCloudActionChunk",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode): \(bodySnippet)"]
+            )
+        }
+
+        // Extract text from Gemini generateContent JSON
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = root["candidates"] as? [[String: Any]],
+              let first = candidates.first,
+              let content = first["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let rawText = parts.compactMap({ $0["text"] as? String }).first else {
+            throw URLError(.cannotParseResponse)
+        }
+
+        // Defensively strip markdown fences and locate JSON object
+        var cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            cleaned = cleaned.replacingOccurrences(of: "```json", with: "")
+                .replacingOccurrences(of: "```", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let firstBrace = cleaned.firstIndex(of: "{"), let lastBrace = cleaned.lastIndex(of: "}") {
+            cleaned = String(cleaned[firstBrace...lastBrace])
+        }
+
+        guard let jsonData = cleaned.data(using: .utf8),
+              let obj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            throw URLError(.cannotParseResponse)
+        }
+
+        func doubleVal(_ key: String, fallback: Double) -> Double {
+            if let d = obj[key] as? Double { return d }
+            if let i = obj[key] as? Int { return Double(i) }
+            if let s = obj[key] as? String, let d = Double(s) { return d }
+            return fallback
+        }
+        func intVal(_ key: String, fallback: Int) -> Int {
+            if let i = obj[key] as? Int { return i }
+            if let d = obj[key] as? Double { return Int(d.rounded()) }
+            if let s = obj[key] as? String, let i = Int(s) { return i }
+            return fallback
+        }
+
+        let sceneState = (obj["scene_state"] as? String ?? "on_foot").trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptHint = (obj["prompt_hint"] as? String ?? "none").trimmingCharacters(in: .whitespacesAndNewlines)
+        let skill = (obj["skill"] as? String ?? "stop").trimmingCharacters(in: .whitespacesAndNewlines)
+        let steer = max(-1.0, min(1.0, doubleVal("steer", fallback: 0.0)))
+        let leftX = max(-1.0, min(1.0, doubleVal("left_x", fallback: steer)))
+        let leftY = max(-1.0, min(1.0, doubleVal("left_y", fallback: 0.0)))
+        let rightX = max(-1.0, min(1.0, doubleVal("right_x", fallback: 0.0)))
+        let rightY = max(-1.0, min(1.0, doubleVal("right_y", fallback: 0.0)))
+        let throttle = max(0.0, min(1.0, doubleVal("throttle", fallback: 0.0)))
+        let brake = max(0.0, min(1.0, doubleVal("brake", fallback: 0.0)))
+        let holdButton = (obj["hold_button"] as? String ?? "none").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowedButtons: Set<String> = ["cross", "square", "triangle", "circle", "l1", "r1", "l3", "r3", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "options", "touchpad"]
+        let rawButtons = (obj["buttons"] as? [String]) ?? []
+        var buttons = rawButtons.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { allowedButtons.contains($0) }
+        if buttons.isEmpty && allowedButtons.contains(holdButton) {
+            buttons = [holdButton]
+        }
+        let durationMs = max(150, min(2500, intVal("duration_ms", fallback: 500)))
+        let reasonZh = (obj["reason_zh"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return CloudActionChunk(
+            sceneState: sceneState,
+            promptHint: promptHint,
+            skill: skill,
+            steer: steer,
+            throttle: throttle,
+            brake: brake,
+            holdButton: holdButton,
+            durationMs: durationMs,
+            reasonZh: reasonZh,
+            receivedAtEpochSec: Date().timeIntervalSince1970,
+            buttons: buttons,
+            leftX: leftX,
+            leftY: leftY,
+            rightX: rightX,
+            rightY: rightY,
+            source: "flash"
+        )
     }
 }
 

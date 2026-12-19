@@ -387,6 +387,9 @@ public final class HUDStatusDetector: @unchecked Sendable {
     private let lock = NSLock()
     private var lastValidHealthPct: Int?
     private var recentStarCounts: [Int] = []
+    private var committedWantedStars: Int = 0
+    private var pendingWantedStars: Int = 0
+    private var pendingWantedStreak: Int = 0
 
     public init() {}
 
@@ -394,6 +397,9 @@ public final class HUDStatusDetector: @unchecked Sendable {
         lock.withLock {
             lastValidHealthPct = nil
             recentStarCounts.removeAll()
+            committedWantedStars = 0
+            pendingWantedStars = 0
+            pendingWantedStreak = 0
         }
     }
 
@@ -687,13 +693,30 @@ public final class HUDStatusDetector: @unchecked Sendable {
             }
 
             recentStarCounts.append(litStars)
-            if recentStarCounts.count > 3 {
+            if recentStarCounts.count > 9 {
                 recentStarCounts.removeFirst()
             }
             let sortedStars = recentStarCounts.sorted()
             let medianStars = sortedStars[sortedStars.count / 2]
 
-            return (hpDropped || vignetteRatio >= 0.08, medianStars)
+            if medianStars == committedWantedStars {
+                pendingWantedStars = committedWantedStars
+                pendingWantedStreak = 0
+            } else {
+                if medianStars == pendingWantedStars {
+                    pendingWantedStreak += 1
+                } else {
+                    pendingWantedStars = medianStars
+                    pendingWantedStreak = 1
+                }
+                let needed = (committedWantedStars == 0 && medianStars > 0) ? 9 : 6
+                if pendingWantedStreak >= needed {
+                    committedWantedStars = medianStars
+                    pendingWantedStreak = 0
+                }
+            }
+
+            return (hpDropped || vignetteRatio >= 0.08, committedWantedStars)
         }
 
         return HUDStatusSnapshot(

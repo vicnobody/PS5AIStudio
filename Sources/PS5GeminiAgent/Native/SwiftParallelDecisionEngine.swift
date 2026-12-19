@@ -393,11 +393,26 @@ public final class SwiftParallelDecisionEngine: @unchecked Sendable {
                 }
             }
 
+            // Final post-crossfade safety clamps:
+            // 1. Cutscene / Menu -> strictly zero all sticks & triggers (no crossfade leak into D3!)
+            // 2. Non-driving & non-combat -> strictly zero R2/L2 (no crossfade leak into D1/D4!)
+            if !isHumanTakingOver && (nextSit == .cutscene || nextSit == .menuOCR) {
+                finalLX = 0
+                finalRX = 0
+                finalR2 = 0
+            }
+            let clampedLY: Float = (!isHumanTakingOver && (nextSit == .cutscene || nextSit == .menuOCR)) ? 0 : finalLY
+            var clampedL2: Float = (!isHumanTakingOver && (nextSit == .cutscene || nextSit == .menuOCR)) ? 0 : finalL2
+            if !allowsDrivingControl && nextSit != .combat && !isHumanTakingOver {
+                finalR2 = 0
+                clampedL2 = 0
+            }
+
             prevOutLX = finalLX
-            prevOutLY = finalLY
+            prevOutLY = clampedLY
             prevOutRX = finalRX
             prevOutR2 = finalR2
-            prevOutL2 = finalL2
+            prevOutL2 = clampedL2
 
             let micros = (CFAbsoluteTimeGetCurrent() - t0) * 1_000_000.0
             let snap = ParallelDecisionSnapshot(
@@ -414,7 +429,7 @@ public final class SwiftParallelDecisionEngine: @unchecked Sendable {
                 transitionCount: totalTransitions
             )
             latestSnapshot = snap
-            return (finalLX, finalLY, finalRX, finalR2, finalL2, snap, didTransition)
+            return (finalLX, clampedLY, finalRX, finalR2, clampedL2, snap, didTransition)
         }
     }
 
@@ -542,21 +557,39 @@ public final class SwiftParallelDecisionEngine: @unchecked Sendable {
         let currentScore = scores[currentSituation.rawValue] ?? 0
         let margin = bestScore - currentScore
 
-        // Asymmetric hysteresis:
-        // - Urgent enter (stuck / wanted / combat): instant or 0.12s dwell, low margin (+0.08)
-        // - Calm exit (especially driving -> onFoot): require margin >= +0.16 AND sustained dwell >= 1.8s!
+        // Asymmetric hysteresis + minimum dwell anti-jitter:
+        // - Urgent enter (wanted / combat): fast 0.15s dwell, low margin (+0.08)
+        // - Stuck recovery: 0.25s dwell + 0.85s min stay to eliminate <=1s ping-pong
+        // - Calm transitions: >= 0.85s dwell & >= 1.05s min stay in current state (driving -> onFoot: 1.80s)
+        let staySeconds = max(0, now - enteredCurrentAt)
+        let minStayRequired: Double
+        if bestSit == .wantedEvasion || bestSit == .combat {
+            minStayRequired = 0.20
+        } else if bestSit == .stuckRecovery {
+            minStayRequired = 0.85
+        } else {
+            minStayRequired = 1.05
+        }
+        guard staySeconds >= minStayRequired else {
+            candidateSituation = nil
+            candidateSince = 0
+            return (currentSituation, false)
+        }
+
         let requiredMargin: Float = bestSit.isUrgent ? 0.08 : 0.16
         let requiredDwell: Double
         if bestSit == .stuckRecovery {
-            requiredDwell = 0.0
-        } else if bestSit.isUrgent || (bestSit == .driving && ev.aneCVMode == "driving") {
-            requiredDwell = 0.12
+            requiredDwell = 0.25
+        } else if bestSit.isUrgent {
+            requiredDwell = 0.15
         } else if currentSituation == .driving && bestSit == .onFoot {
             requiredDwell = 1.80
         } else if currentSituation.isUrgent && !bestSit.isUrgent {
             requiredDwell = 1.50
+        } else if bestSit == .driving && ev.aneCVMode == "driving" {
+            requiredDwell = 0.35
         } else {
-            requiredDwell = 0.55
+            requiredDwell = 0.85
         }
 
         guard margin >= requiredMargin else {

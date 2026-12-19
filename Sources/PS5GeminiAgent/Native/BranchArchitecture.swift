@@ -613,6 +613,36 @@ public struct BranchRoutingInput: Sendable {
     public let isReflexActive: Bool
     public let isCloudEscalating: Bool
     public let lockedBranch: AgentBranch?
+    public let hud: HUDPerceptionOutput
+    public let underFire: Bool
+
+    public init(
+        ane: ANEPerceptionResult,
+        gps: MinimapPIDOutput?,
+        fastCV: FastCVTelemetry?,
+        cachedVisionScene: String,
+        visionSceneIsFresh: Bool,
+        isConfirmedDriving: Bool,
+        isHumanTakingOver: Bool,
+        isReflexActive: Bool,
+        isCloudEscalating: Bool,
+        lockedBranch: AgentBranch?,
+        hud: HUDPerceptionOutput = .empty,
+        underFire: Bool = false
+    ) {
+        self.ane = ane
+        self.gps = gps
+        self.fastCV = fastCV
+        self.cachedVisionScene = cachedVisionScene
+        self.visionSceneIsFresh = visionSceneIsFresh
+        self.isConfirmedDriving = isConfirmedDriving
+        self.isHumanTakingOver = isHumanTakingOver
+        self.isReflexActive = isReflexActive
+        self.isCloudEscalating = isCloudEscalating
+        self.lockedBranch = lockedBranch
+        self.hud = hud
+        self.underFire = underFire
+    }
 }
 
 public final class BranchModeRouter: @unchecked Sendable {
@@ -663,37 +693,43 @@ public final class BranchModeRouter: @unchecked Sendable {
     }
 
     private func inferTargetBranch(_ input: BranchRoutingInput) -> AgentBranch {
-        if input.visionSceneIsFresh && input.cachedVisionScene == "menu" {
+        let isMenuScreen = (input.visionSceneIsFresh && input.cachedVisionScene == "menu")
+            || (input.ane.cvMode == "menu_or_cutscene" && input.ane.cvModeReason != "cinematic_letterbox")
+
+        // Fix #062 (Defect E4): Never stay trapped in shop/map/pause menu while under fire or solid_white cops spotted us!
+        if isMenuScreen && (input.underFire || input.hud.starState == .solidWhite) {
+            return .reflexInterrupt
+        }
+        if isMenuScreen {
             return .menuOCR
         }
-        if input.visionSceneIsFresh && input.cachedVisionScene == "cutscene" {
+        if (input.visionSceneIsFresh && input.cachedVisionScene == "cutscene")
+            || (input.ane.cvMode == "menu_or_cutscene" && input.ane.cvModeReason == "cinematic_letterbox") {
             return .cutsceneDialogue
         }
 
-        if input.ane.cvMode == "menu_or_cutscene" {
-            if input.ane.cvModeReason == "cinematic_letterbox" {
-                return .cutsceneDialogue
-            }
-            return .menuOCR
-        }
-
-        if input.visionSceneIsFresh && input.cachedVisionScene == "combat" {
+        if input.underFire || (input.visionSceneIsFresh && input.cachedVisionScene == "combat") {
             return .combat
         }
 
-        let policeAlert = (input.gps?.policeAlert == true) || (input.fastCV?.policeAlert == true)
+        // Fix Defects E5/E6/E7/E8: Route to wantedEvasion on ANY star color (solidWhite/greyFlash/hollow), wantedStars>=1,
+        // or Heat inside minimap red zone — never rely solely on minimap red+blue flash!
+        let policeAlert = (input.gps?.policeAlert == true)
+            || (input.fastCV?.policeAlert == true)
+            || input.hud.wantedStars >= 1
+            || input.hud.starState != .none
+            || (input.hud.inMinimapRedZone && input.hud.heat.anyActive)
         if policeAlert {
             return .wantedEvasion
         }
 
-        // If YOLO confirms a large center-bottom player vehicle and cvMode is driving, don't let
-        // a driver-inside-car or sidewalk pedestrian false-veto driving!
+        // Unified protagonist height threshold (0.36 with ego car, 0.24 otherwise) matching VehicleSafetyGate — eliminates dual-FSM brain-split!
         let hasPlayerCar = input.ane.detectedObjects.contains { obj in
             let cx = obj.x + obj.w * 0.5
             return obj.isVehicle && obj.w >= 0.22 && cx >= 0.26 && cx <= 0.74 && obj.y2 >= 0.56
         }
         let protagonistOnFoot = input.ane.characterDetected
-            && (hasPlayerCar ? input.ane.characterBoxH >= 0.42 : input.ane.characterBoxH >= 0.24)
+            && (hasPlayerCar ? input.ane.characterBoxH >= 0.36 : input.ane.characterBoxH >= 0.24)
         if protagonistOnFoot || input.ane.cvMode == "on_foot" {
             return .onFootCV
         }
@@ -924,9 +960,9 @@ public final class SafetyArbiter: @unchecked Sendable {
             rawLY = clamp(f.moveY, -1.0, 1.0)
             rawRX = clamp(f.cameraYaw, -1.0, 1.0)
             if f.sprint {
-                // GTA 6: Run/Sprint moved from Cross (✕) to L3! (Cross is now Jump/Climb)
-                buttons |= UInt32(CB_BTN_L3)
-                keys.insert("l3")
+                // GTA 6: Run/Sprint uses Cross (✕); L3/○ toggles stealth crouch (only for robbery/hiding from police!)
+                buttons |= UInt32(CB_BTN_CROSS)
+                keys.insert("cross")
             }
             if let btn = f.interactButton {
                 applyNamedButton(btn, buttons: &buttons, keys: &keys)

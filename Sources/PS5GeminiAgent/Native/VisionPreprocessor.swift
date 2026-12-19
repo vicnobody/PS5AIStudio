@@ -35,7 +35,7 @@ public struct FastCVTelemetry: Codable, Equatable, Sendable {
     }
 }
 
-/// Local computed telemetry injected as JSON text into Jev (`gemini-decision-1`)
+/// Local computed telemetry injected as JSON text into Jev (`gemini-decision-2`)
 /// so the fast classifier immediately knows if the car/player is stuck or moving.
 public struct DrivingTelemetry: Codable, Equatable, Sendable {
     public let lastThrottle: String
@@ -358,10 +358,11 @@ public enum DrivingPhysicsGuard {
             switch throttle {
             case "full_gas":
                 ly = -30500
-                buttons.append("l3") // Sprint
+                buttons.append("cross") // GTA 6 Run/Sprint (NEVER L3 stealth crouch during normal exploration!)
                 pulseTimeout = 0.32
             case "cruise_half":
-                ly = -24000
+                ly = -26500
+                buttons.append("cross") // Default brisk jog/run on foot
                 pulseTimeout = 0.30
             case "tap_brake":
                 ly = 0
@@ -424,11 +425,38 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let isSlowMoDesaturated: Bool  // True when GTA Focus slow-motion desaturates the frame
     public let lateralFlow: Double        // -1.0 (world shifting left / turning right) ... +1.0 (turning left)
     public let squarePinkRatio: Double    // PlayStation □ Square QTE prompt pink/magenta pulse ratio in center HUD
-    public let topLeftHealthPct: Int      // Top-left health bar fill estimate (0..100)
+    public let topLeftHealthPct: Int      // Top-left health bar fill estimate (-1 = HUD hidden, 0..100)
+    public let topLeftHealthBars: Int     // Quantized GTA 6 HP bars (-1 = HUD hidden, 0..3 max 3 bars)
+    public let topLeftHealthMaxBars: Int  // Detected max HP bar slots (2 or 3, capped at 3)
+    public let topLeftHealthBarsFloat: Double // Continuous bar fill (-1.0 = hidden, 0.0..3.0)
+    public let topLeftHealthCritical: Bool    // True when in critical red-flashing low HP state
     public let topLeftStaminaPct: Int     // Top-left stamina/energy bar fill estimate (0..100)
     public let topRightWantedStars: Int   // Top-right police wanted stars estimate (0..5)
     public let edgeThreatDirection: String // "none" | "left" | "right" | "top" | "bottom" | "all_red" | "police_edge"
     public let edgePoliceFlash: Bool      // Red+blue police light reflection along screen borders
+    // Minimap red/blue police vision-cone / search-zone spatial telemetry (60Hz zero-copy HSV)
+    public let policeZoneRatio: Double    // 0.0..1.0 fraction of minimap covered by red/blue police cones
+    public let policeCentroidX: Double    // -1.0 (left) .. +1.0 (right) center of red/blue police zone
+    public let policeCentroidY: Double    // -1.0 (ahead/top) .. +1.0 (behind/bottom)
+    public let policeEscapeSteerX: Double // -1.0 (flee hard left) .. +1.0 (flee hard right) away from red/blue zone
+    // Top Compass visual gyroscope + calibrated Bottom-Left Minimap Road & Store telemetry + Spin-in-Place descriptors
+    public let compassYawDelta: Double    // Instantaneous horizontal shift of top compass bar (-1.0..+1.0; + = turning right)
+    public let minimapRoadLeft: Double    // 0.0..1.0 road-surface fraction in forward-left minimap sector
+    public let minimapRoadCenter: Double  // 0.0..1.0 road-surface fraction in forward-center minimap sector
+    public let minimapRoadRight: Double   // 0.0..1.0 road-surface fraction in forward-right minimap sector
+    public let minimapRoadSteerX: Double  // -1.0 (road bends left) .. +1.0 (road bends right)
+    public let minimapStoreCount: Int     // Visible purple/pink/yellow shop/POI blips on minimap
+    public let nearestStoreSteerX: Double // -1.0..+1.0 bearing toward nearest minimap store blip
+    public let lumaDescriptor: [UInt8]    // 16x12 (192B) downsampled world appearance descriptor for Visual Loop Closure
+    public let minimapPatch: [UInt8]      // 8x8 (64B) minimap center patch for spatial translation vs. spinning check
+    // CV03 v2.0: Wanted Star Color + 5 Heat Red-Circles + Minimap Red Zone (<0.15ms zero-copy)
+    public let wantedStarState: WantedStarState
+    public let heatFlags: HeatFlags
+    public let inMinimapRedZone: Bool
+    // 60Hz Zero-Copy Minimap (N) North-Badge Compass Heading (0°=N, 90°=E, 180°=S, 270°=W; -1 = unseen)
+    public let compassHeadingDeg: Double
+    public let compassCardinal: String
+    public let compassCardinalX: Double
 
     public init(
         timestamp: TimeInterval,
@@ -451,10 +479,33 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         lateralFlow: Double = 0.0,
         squarePinkRatio: Double = 0.0,
         topLeftHealthPct: Int = -1,
+        topLeftHealthBars: Int = -1,
+        topLeftHealthMaxBars: Int = 2,
+        topLeftHealthBarsFloat: Double = -1.0,
+        topLeftHealthCritical: Bool = false,
         topLeftStaminaPct: Int = 100,
         topRightWantedStars: Int = 0,
         edgeThreatDirection: String = "none",
-        edgePoliceFlash: Bool = false
+        edgePoliceFlash: Bool = false,
+        policeZoneRatio: Double = 0.0,
+        policeCentroidX: Double = 0.0,
+        policeCentroidY: Double = 0.0,
+        policeEscapeSteerX: Double = 0.0,
+        compassYawDelta: Double = 0.0,
+        minimapRoadLeft: Double = 0.33,
+        minimapRoadCenter: Double = 0.33,
+        minimapRoadRight: Double = 0.33,
+        minimapRoadSteerX: Double = 0.0,
+        minimapStoreCount: Int = 0,
+        nearestStoreSteerX: Double = 0.0,
+        lumaDescriptor: [UInt8] = [],
+        minimapPatch: [UInt8] = [],
+        wantedStarState: WantedStarState = .none,
+        heatFlags: HeatFlags = .none,
+        inMinimapRedZone: Bool = false,
+        compassHeadingDeg: Double = -1.0,
+        compassCardinal: String = "",
+        compassCardinalX: Double = 0.5
     ) {
         self.timestamp = timestamp
         self.width = width
@@ -476,10 +527,33 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.lateralFlow = lateralFlow
         self.squarePinkRatio = squarePinkRatio
         self.topLeftHealthPct = topLeftHealthPct
+        self.topLeftHealthBars = topLeftHealthBars
+        self.topLeftHealthMaxBars = topLeftHealthMaxBars
+        self.topLeftHealthBarsFloat = topLeftHealthBarsFloat
+        self.topLeftHealthCritical = topLeftHealthCritical
         self.topLeftStaminaPct = topLeftStaminaPct
         self.topRightWantedStars = topRightWantedStars
         self.edgeThreatDirection = edgeThreatDirection
         self.edgePoliceFlash = edgePoliceFlash
+        self.policeZoneRatio = policeZoneRatio
+        self.policeCentroidX = policeCentroidX
+        self.policeCentroidY = policeCentroidY
+        self.policeEscapeSteerX = policeEscapeSteerX
+        self.compassYawDelta = compassYawDelta
+        self.minimapRoadLeft = minimapRoadLeft
+        self.minimapRoadCenter = minimapRoadCenter
+        self.minimapRoadRight = minimapRoadRight
+        self.minimapRoadSteerX = minimapRoadSteerX
+        self.minimapStoreCount = minimapStoreCount
+        self.nearestStoreSteerX = nearestStoreSteerX
+        self.lumaDescriptor = lumaDescriptor
+        self.minimapPatch = minimapPatch
+        self.wantedStarState = wantedStarState
+        self.heatFlags = heatFlags
+        self.inMinimapRedZone = inMinimapRedZone
+        self.compassHeadingDeg = compassHeadingDeg
+        self.compassCardinal = compassCardinal
+        self.compassCardinalX = compassCardinalX
     }
 
     public static let empty = DirectCVFrame(
@@ -1217,15 +1291,18 @@ public struct LockpickPrecisionController: Sendable {
     public private(set) var angle: Double = 0.0          // radians [0, 2π)
     public private(set) var peakAngle: Double = 0.0
     public private(set) var peakGlow: Double = 0.0
+    public private(set) var noGlowSweepRad: Double = 0.0 // radians swept in .search without seeing glow
+    public private(set) var hasSeenGlowThisSession: Bool = false
     private var lostGlowFrames: Int = 0
     private var direction: Double = 1.0                  // +1 CW, -1 CCW
 
-    // Tuned for 60 Hz DualSense streaming on GTA VI Slim Jim & Safe dials
-    public let searchStepRad: Double = 0.017             // ~58°/sec
-    public let fineStepRad: Double = 0.0045              // ~15°/sec (ultra-fine precision!)
-    public let approachThreshold: Double = 0.005         // Faint orange/red approach glow
-    public let lockThreshold: Double = 0.022             // Bright red sweet-spot lock
-    public let lostFramesToResume: Int = 27              // ~0.45s without glow -> next pin!
+    // Tuned for fast, reliable 60 Hz DualSense lockpicking on GTA VI Slim Jim & Safe dials:
+    // Fast ~100°/s sweep when no glow -> instant 5x brake to ~19°/s on first warm glow -> exact peak lock!
+    public let searchStepRad: Double = 0.029             // ~100°/sec (full 360° in ~3.6s)
+    public let fineStepRad: Double = 0.0055              // ~19°/sec (ultra-fine precision!)
+    public let approachThreshold: Double = 0.010         // Genuine warm orange/red lock approach glow (ignores 0.2% store labels)
+    public let lockThreshold: Double = 0.028             // Bright red sweet-spot lock
+    public let lostFramesToResume: Int = 24              // ~0.40s without glow -> next pin!
 
     public init() {}
 
@@ -1234,6 +1311,8 @@ public struct LockpickPrecisionController: Sendable {
         angle = Self.normalizeAngle(startingAngle)
         peakAngle = angle
         peakGlow = 0.0
+        noGlowSweepRad = 0.0
+        hasSeenGlowThisSession = false
         lostGlowFrames = 0
         direction = 1.0
     }
@@ -1247,18 +1326,25 @@ public struct LockpickPrecisionController: Sendable {
                 peakGlow = redGlow
                 peakAngle = angle
                 lostGlowFrames = 0
+                noGlowSweepRad = 0
+                hasSeenGlowThisSession = true
                 phase = .lockedHold
             } else if redGlow >= approachThreshold {
                 peakGlow = redGlow
                 peakAngle = angle
                 lostGlowFrames = 0
+                noGlowSweepRad = 0
+                hasSeenGlowThisSession = true
                 phase = .fineApproach
                 angle = Self.normalizeAngle(angle + direction * fineStepRad)
             } else {
                 angle = Self.normalizeAngle(angle + direction * searchStepRad)
+                noGlowSweepRad += searchStepRad
             }
 
         case .fineApproach:
+            noGlowSweepRad = 0
+            hasSeenGlowThisSession = true
             if redGlow >= peakGlow {
                 peakGlow = redGlow
                 peakAngle = angle
@@ -1285,6 +1371,8 @@ public struct LockpickPrecisionController: Sendable {
             }
 
         case .backtrackToPeak:
+            noGlowSweepRad = 0
+            hasSeenGlowThisSession = true
             let diff = Self.shortestSignedAngleDiff(from: angle, to: peakAngle)
             if abs(diff) <= fineStepRad * 1.5 || redGlow >= lockThreshold {
                 angle = peakAngle
@@ -1298,13 +1386,15 @@ public struct LockpickPrecisionController: Sendable {
 
         case .lockedHold:
             angle = peakAngle
+            noGlowSweepRad = 0
+            hasSeenGlowThisSession = true
             if redGlow >= approachThreshold * 0.8 {
                 lostGlowFrames = 0
                 if redGlow > peakGlow { peakGlow = redGlow }
             } else {
                 lostGlowFrames += 1
                 if lostGlowFrames >= lostFramesToResume {
-                    // Lock shifted to next pin or completed -> resume clean slow search
+                    // Lock shifted to next pin or completed -> resume clean fast search
                     peakGlow = 0.0
                     lostGlowFrames = 0
                     phase = .search

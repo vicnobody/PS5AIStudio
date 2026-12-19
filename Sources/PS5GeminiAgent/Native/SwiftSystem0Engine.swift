@@ -533,6 +533,10 @@ public final class SwiftSystem0Engine: @unchecked Sendable {
     private var reverseCooldownSteps: Int = 0
     private var reverseSign: Float = -1.0
     private var strafePhase: Int = 0
+    private var stabilizedMode: String = "on_foot"
+    private var stabilizedConf: Float = 0.65
+    private var pendingModeCandidate: String = ""
+    private var pendingModeStreak: Int = 0
     private var _lastState: SwiftSceneState = .empty
     private var _lastOutput: SwiftS0Output = SwiftS0Output()
 
@@ -592,48 +596,276 @@ public final class SwiftSystem0Engine: @unchecked Sendable {
         goalSkill: String = "follow",
         goalMaxSpeed: Float = 1.0,
         cvModeHint: String = "unknown",
-        hasProtagonistHint: Bool = false
+        hasProtagonistHint: Bool = false,
+        qteActiveHint: Bool = false
     ) -> (state: SwiftSceneState, output: SwiftS0Output) {
         lock.withLock {
             let st = extractor.extract(pixelBuffer: pixelBuffer, dt: dt, goalMaxSpeed: goalMaxSpeed)
-            let out = inferLocked(
-                state: st,
-                goalSkill: goalSkill,
-                cvModeHint: cvModeHint,
-                hasProtagonistHint: hasProtagonistHint
-            )
+            // Ultra-fast (<0.04ms) pure-CV QTE & Menu probe directly inside System 0
+            let fastCVState = Self.detectMenuOrQTECV(pixelBuffer: pixelBuffer)
+            let out: SwiftS0Output
+            if qteActiveHint {
+                stabilizedMode = "qte"
+                stabilizedConf = 0.96
+                pendingModeCandidate = ""
+                pendingModeStreak = 0
+                out = SwiftS0Output(
+                    steer: 0, leftY: 0, rightX: 0, throttle: 0, brake: 0,
+                    mode: "qte",
+                    modeConfidence: 0.96,
+                    canBypassVLM: true,
+                    extractMicros: st.extractMicros,
+                    inferMicros: 1.0
+                )
+            } else if let fastCVState {
+                stabilizedMode = fastCVState.mode
+                stabilizedConf = fastCVState.confidence
+                pendingModeCandidate = ""
+                pendingModeStreak = 0
+                out = SwiftS0Output(
+                    steer: 0, leftY: 0, rightX: 0, throttle: 0, brake: 0,
+                    mode: fastCVState.mode,
+                    modeConfidence: fastCVState.confidence,
+                    canBypassVLM: true,
+                    extractMicros: st.extractMicros,
+                    inferMicros: fastCVState.micros
+                )
+            } else {
+                out = inferLocked(
+                    state: st,
+                    goalSkill: goalSkill,
+                    cvModeHint: cvModeHint,
+                    hasProtagonistHint: hasProtagonistHint,
+                    qteActiveHint: qteActiveHint
+                )
+            }
             _lastState = st
             _lastOutput = out
             return (st, out)
         }
     }
 
+    /// Sparse pure-CV (<0.04ms) detector for GTA 6 QTE pink/red prompts (`qte_cv`) and purple/sidebar menus (`menu_cv`).
+    private static func detectMenuOrQTECV(pixelBuffer pb: CVPixelBuffer) -> (mode: String, confidence: Float, micros: Double)? {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
+        let isRGBA = (fmt == kCVPixelFormatType_32RGBA)
+        guard isBGRA || isRGBA else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        guard w >= 64, h >= 36 else { return nil }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        @inline(__always)
+        func sample(_ nx: Double, _ ny: Double) -> (r: Int, g: Int, b: Int) {
+            let px = max(0, min(w - 1, Int((nx * Double(w - 1)).rounded())))
+            let py = max(0, min(h - 1, Int((ny * Double(h - 1)).rounded())))
+            let off = py * bpr + px * 4
+            return isBGRA ? (Int(ptr[off + 2]), Int(ptr[off + 1]), Int(ptr[off])) : (Int(ptr[off]), Int(ptr[off + 1]), Int(ptr[off + 2]))
+        }
+
+        // 1. QTE CV: Pink Square button prompt OR red lockpick ring in prompt ROI (x: 0.45..0.88, y: 0.54..0.90)
+        var pinkHits = 0
+        var redHits = 0
+        let qteGrid = 36
+        for gy in 0..<6 {
+            let ny = 0.54 + (Double(gy) / 5.0) * 0.36
+            for gx in 0..<6 {
+                let nx = 0.45 + (Double(gx) / 5.0) * 0.43
+                let c = sample(nx, ny)
+                if c.r >= 185 && c.b >= 135 && c.g <= 125 && (c.r - c.g) >= 75 {
+                    pinkHits += 1
+                } else if c.r >= 185 && c.g <= 65 && c.b <= 65 {
+                    redHits += 1
+                }
+            }
+        }
+        if Double(pinkHits) / Double(qteGrid) >= 0.08 || Double(redHits) / Double(qteGrid) >= 0.08 {
+            return ("qte_cv", 0.94, (CFAbsoluteTimeGetCurrent() - t0) * 1_000_000.0)
+        }
+
+        // 2. Menu CV: GTA 6 Vice City purple/magenta menu backdrop across 24 grid points
+        var purpleHits = 0
+        let menuGrid = 24
+        for gy in 0..<4 {
+            let ny = 0.14 + (Double(gy) / 3.0) * 0.72
+            for gx in 0..<6 {
+                let nx = 0.08 + (Double(gx) / 5.0) * 0.84
+                let c = sample(nx, ny)
+                if c.r >= 70 && c.b >= 68 && (c.r - c.g) >= 18 && (c.b - c.g) >= 10 && abs(c.r - c.b) <= 80 {
+                    purpleHits += 1
+                }
+            }
+        }
+        if (purpleHits * 100 / menuGrid) >= 45 {
+            return ("menu_cv", 0.92, (CFAbsoluteTimeGetCurrent() - t0) * 1_000_000.0)
+        }
+        return nil
+    }
+
+    /// Runs 5 deterministic preset CV scenarios (`driving`, `on_foot`, `menu_cv`, `qte_cv`, `stuck`)
+    /// to verify System 0 triggers every branch as designed—even rare ones that seldom appear in short logs!
+    public static func runPresetScenarioSelfTest() -> [String: Any] {
+        func makePixelBuffer(width: Int = 320, height: Int = 180, fill: (Int, Int) -> (UInt8, UInt8, UInt8)) -> CVPixelBuffer? {
+            var pb: CVPixelBuffer?
+            let attrs: [String: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            ]
+            guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+                  let buf = pb else { return nil }
+            CVPixelBufferLockBaseAddress(buf, [])
+            if let base = CVPixelBufferGetBaseAddress(buf) {
+                let bpr = CVPixelBufferGetBytesPerRow(buf)
+                let ptr = base.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let (r, g, b) = fill(x, y)
+                        let off = y * bpr + x * 4
+                        ptr[off] = b; ptr[off + 1] = g; ptr[off + 2] = r; ptr[off + 3] = 255
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            return buf
+        }
+
+        let engine = SwiftSystem0Engine()
+        var results: [[String: Any]] = []
+        var passed = 0
+
+        // Preset 1: Driving (sky top + asphalt bottom + green GPS route in minimap)
+        if let pb = makePixelBuffer(fill: { x, y in
+            if x >= 8 && x <= 56 && y >= 148 && y <= 174 {
+                return (x >= 28 && x <= 34) ? (30, 235, 160) : (30, 34, 40)
+            }
+            return y < 85 ? (120, 175, 230) : (62, 64, 68)
+        }) {
+            let (_, out) = engine.step(pixelBuffer: pb, dt: 0.033, cvModeHint: "driving")
+            let ok = (out.mode == "driving")
+            if ok { passed += 1 }
+            results.append(["preset": "driving", "expected": "driving", "actual": out.mode, "conf": round(Double(out.modeConfidence)*100)/100, "us": Int((out.extractMicros + out.inferMicros).rounded()), "pass": ok])
+        }
+
+        // Preset 2: On-Foot (protagonist hint + sidewalk/building scene)
+        if let pb = makePixelBuffer(fill: { x, y in
+            return (x % 16 < 8) ? (145, 130, 118) : (95, 90, 88)
+        }) {
+            let (_, out) = engine.step(pixelBuffer: pb, dt: 0.033, cvModeHint: "on_foot", hasProtagonistHint: true)
+            let ok = (out.mode == "on_foot")
+            if ok { passed += 1 }
+            results.append(["preset": "on_foot", "expected": "on_foot", "actual": out.mode, "conf": round(Double(out.modeConfidence)*100)/100, "us": Int((out.extractMicros + out.inferMicros).rounded()), "pass": ok])
+        }
+
+        // Preset 3: Menu CV (GTA 6 Vice City purple/magenta menu backdrop)
+        if let pb = makePixelBuffer(fill: { _, _ in (135, 55, 130) }) {
+            let (_, out) = engine.step(pixelBuffer: pb, dt: 0.033, cvModeHint: "unknown")
+            let ok = (out.mode == "menu_cv")
+            if ok { passed += 1 }
+            results.append(["preset": "menu_cv", "expected": "menu_cv", "actual": out.mode, "conf": round(Double(out.modeConfidence)*100)/100, "us": Int((out.extractMicros + out.inferMicros).rounded()), "pass": ok])
+        }
+
+        // Preset 4: QTE CV (Pink □ prompt glow in lower-right prompt ROI)
+        if let pb = makePixelBuffer(fill: { x, y in
+            if x >= 165 && x <= 250 && y >= 105 && y <= 155 {
+                return (245, 70, 175)
+            }
+            return (40, 44, 52)
+        }) {
+            let (_, out) = engine.step(pixelBuffer: pb, dt: 0.033, cvModeHint: "unknown")
+            let ok = (out.mode == "qte_cv")
+            if ok { passed += 1 }
+            results.append(["preset": "qte_cv", "expected": "qte_cv", "actual": out.mode, "conf": round(Double(out.modeConfidence)*100)/100, "us": Int((out.extractMicros + out.inferMicros).rounded()), "pass": ok])
+        }
+
+        // Preset 5: Stuck Escape (3s of zero-motion identical frames while driving)
+        if let pb = makePixelBuffer(fill: { _, y in y < 85 ? (110, 165, 220) : (58, 60, 64) }) {
+            var lastOut = SwiftS0Output()
+            let stuckEngine = SwiftSystem0Engine()
+            for _ in 0..<24 {
+                lastOut = stuckEngine.step(pixelBuffer: pb, dt: 0.25, cvModeHint: "driving").output
+            }
+            let ok = (lastOut.mode == "stuck")
+            if ok { passed += 1 }
+            results.append(["preset": "stuck", "expected": "stuck", "actual": lastOut.mode, "conf": round(Double(lastOut.modeConfidence)*100)/100, "us": Int((lastOut.extractMicros + lastOut.inferMicros).rounded()), "pass": ok])
+        }
+
+        return [
+            "passed": passed,
+            "total": results.count,
+            "allPass": passed == results.count,
+            "scenarios": results
+        ]
+    }
+
+    private func stabilizeModeLocked(rawMode: String, rawConf: Float) -> (String, Float) {
+        // Immediate switch for safety-critical QTE / combat or matching current stabilized mode
+        if rawMode == "qte" || rawMode == "qte_cv" || rawMode == "combat" {
+            stabilizedMode = rawMode
+            stabilizedConf = rawConf
+            pendingModeCandidate = ""
+            pendingModeStreak = 0
+            return (rawMode, rawConf)
+        }
+        if rawMode == stabilizedMode {
+            stabilizedConf = stabilizedConf * 0.75 + rawConf * 0.25
+            pendingModeCandidate = ""
+            pendingModeStreak = 0
+            return (stabilizedMode, stabilizedConf)
+        }
+        // Asymmetric hysteresis prevents driving <-> standby flicker:
+        // switching into standby requires 24 frames (~0.40s); switching between driving/on_foot requires 15 frames (~0.25s).
+        let requiredStreak = (rawMode == "standby") ? 24 : 15
+        if rawMode == pendingModeCandidate {
+            pendingModeStreak += 1
+        } else {
+            pendingModeCandidate = rawMode
+            pendingModeStreak = 1
+        }
+        if pendingModeStreak >= requiredStreak {
+            stabilizedMode = rawMode
+            stabilizedConf = rawConf
+            pendingModeCandidate = ""
+            pendingModeStreak = 0
+        }
+        return (stabilizedMode, stabilizedConf)
+    }
+
     private func predictModeLocked(
         feat: [Float],
         state: SwiftSceneState,
         cvModeHint: String = "unknown",
-        hasProtagonistHint: Bool = false
+        hasProtagonistHint: Bool = false,
+        qteActiveHint: Bool = false
     ) -> (String, Float) {
+        if qteActiveHint {
+            return stabilizeModeLocked(rawMode: "qte", rawConf: 0.96)
+        }
         // Hard external perception priors from ANE/YOLO:
         // 1. Menus / cutscenes / PS5 overlays -> standby (zero sticks/triggers, never steer or brake!)
         if cvModeHint == "menu_or_cutscene" {
-            return ("standby", 0.95)
+            return stabilizeModeLocked(rawMode: "standby", rawConf: 0.95)
         }
-        // 2. Confirmed driving from ANE/YOLO -> immediately return ("driving", 0.92) so S0 never misclassifies
-        //    a newly-stolen parked vehicle (or one with a boarding passenger) as standby or on_foot!
+        // 2. Confirmed driving from ANE/YOLO -> driving (hysteresis prevents 1-frame flicker!)
         if cvModeHint == "driving" {
-            return ("driving", 0.92)
+            return stabilizeModeLocked(rawMode: "driving", rawConf: 0.92)
         }
         // 3. Confirmed on-foot protagonist -> NEVER misclassify as "driving" (prevents L2 brake/aim stuck loop!)
         if cvModeHint == "on_foot" || hasProtagonistHint {
-            if state.combatCueScore >= 0.45 {
-                return ("combat", 0.80)
+            if state.combatCueScore >= 0.68 || (state.wantedAlert && state.combatCueScore >= 0.55) {
+                return stabilizeModeLocked(rawMode: "combat", rawConf: 0.80)
             }
-            return ("on_foot", 0.90)
+            return stabilizeModeLocked(rawMode: "on_foot", rawConf: 0.90)
         }
-        // Static / standby screen guard: do NOT emit "driving" when screen is completely static with no route/destination
-        if state.motionEnergy < 0.006 && !state.hasActiveRoute && !state.hasDestination && state.combatCueScore < 0.25 {
-            return ("standby", 0.90)
+        // Static / standby screen guard: require truly frozen screen (motion < 0.0010 sustained >= 4.0s)
+        // so normal gameplay pauses / QTEs never flicker into standby!
+        if state.motionEnergy < 0.0010 && state.stuckSeconds >= 4.0 && !state.hasActiveRoute && !state.hasDestination && state.combatCueScore < 0.25 {
+            return stabilizeModeLocked(rawMode: "standby", rawConf: 0.88)
         }
         if !classes.isEmpty && judgeWeights.count == 18 && judgeBias.count == classes.count {
             var logits = [Float](repeating: 0, count: classes.count)
@@ -662,21 +894,24 @@ public final class SwiftSystem0Engine: @unchecked Sendable {
                     bestIdx = c
                 }
             }
-            return (classes[bestIdx], bestProb)
+            return stabilizeModeLocked(rawMode: classes[bestIdx], rawConf: bestProb)
         }
         // Conservative heuristic fallback: require strong lower-center vehicle symmetry (never classify on-foot GPS/walking as driving!)
-        if state.combatCueScore >= 0.42 { return ("combat", 0.78) }
-        if state.egoVehicleScore >= 0.58 && state.flowDiv >= 0.25 {
-            return ("driving", 0.68)
+        if state.combatCueScore >= 0.68 || (state.wantedAlert && state.combatCueScore >= 0.55) {
+            return stabilizeModeLocked(rawMode: "combat", rawConf: 0.78)
         }
-        return ("on_foot", 0.62)
+        if state.egoVehicleScore >= 0.58 && state.flowDiv >= 0.25 {
+            return stabilizeModeLocked(rawMode: "driving", rawConf: 0.68)
+        }
+        return stabilizeModeLocked(rawMode: "on_foot", rawConf: 0.62)
     }
 
     private func inferLocked(
         state st: SwiftSceneState,
         goalSkill: String,
         cvModeHint: String = "unknown",
-        hasProtagonistHint: Bool = false
+        hasProtagonistHint: Bool = false,
+        qteActiveHint: Bool = false
     ) -> SwiftS0Output {
         let t0 = CFAbsoluteTimeGetCurrent()
         let g = genome
@@ -685,7 +920,8 @@ public final class SwiftSystem0Engine: @unchecked Sendable {
             feat: feat,
             state: st,
             cvModeHint: cvModeHint,
-            hasProtagonistHint: hasProtagonistHint
+            hasProtagonistHint: hasProtagonistHint,
+            qteActiveHint: qteActiveHint
         )
 
         if mode == "standby" {
@@ -756,7 +992,7 @@ public final class SwiftSystem0Engine: @unchecked Sendable {
             )
         }
 
-        // Combat Reflex Branch
+        // Combat Reflex Branch (strictly gated on strong combat cue to prevent non-combat R2 D4 fires)
         if mode == "combat" {
             strafePhase = (strafePhase + 1) % 40
             let strafeDir: Float = strafePhase < 20 ? 1.0 : -1.0
@@ -764,8 +1000,9 @@ public final class SwiftSystem0Engine: @unchecked Sendable {
             let lx = min(0.85, max(-0.85, g.combatStrafeGain * strafeDir * 0.4 + 0.5 * openBias))
             let ly = min(0.60, max(-0.80, st.centerOpen > 0.45 ? -g.combatForwardBias : 0.25))
             let rx = min(0.75, max(-0.75, g.combatRxGain * (st.roadCenterOffset - 0.5 * st.flowVx)))
-            let r2: Float = (modeConf >= 0.62 && st.frontBlockScore < 0.78) ? 0.75 : 0.0
-            let l2: Float = modeConf >= 0.55 ? 0.80 : 0.0
+            let strongCombatEvidence = st.combatCueScore >= 0.65 || (st.wantedAlert && st.combatCueScore >= 0.52)
+            let r2: Float = (strongCombatEvidence && modeConf >= 0.72 && st.frontBlockScore < 0.78) ? 0.75 : 0.0
+            let l2: Float = (strongCombatEvidence && modeConf >= 0.65) ? 0.80 : 0.0
             return SwiftS0Output(
                 steer: lx, leftY: ly, rightX: rx, throttle: r2, brake: l2,
                 mode: "combat", modeConfidence: modeConf, canBypassVLM: modeConf >= 0.72,
