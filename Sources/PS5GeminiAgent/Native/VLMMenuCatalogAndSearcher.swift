@@ -814,7 +814,9 @@ public enum VLMMapSearchDecisionEngine {
         else if ocrLooksPhone { effScreen = "phone_menu" }
         else { effScreen = "gameplay" }
 
-        let effSidebarExpanded = (effScreen == "map_menu") && (vlm.sidebarExpanded || ocrSidebarExpanded)
+        let hasGroundedCategory = !vlm.categoryTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && catalog.matchCategoryIndex(vlmTitle: vlm.categoryTitle, ocrLines: ocrLines) != nil
+        let effSidebarExpanded = (effScreen == "map_menu") && (ocrSidebarExpanded || (vlm.sidebarExpanded && hasGroundedCategory))
         let effWaypointConfirmed = (effScreen == "map_menu") && (vlm.waypointConfirmed || ocrWaypointSet)
         let effInRailMode = detectedFocusOnRail ?? inRailMode
 

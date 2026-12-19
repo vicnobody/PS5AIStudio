@@ -161,6 +161,21 @@ do {
     results.append(TestRes(id: "G10", title: "rob_store 到店 ≤48m 自動煞停按 △ 下車（遠距離/通緝/步行不誤觸）", passed: ok, detail: "atStore=\(atStore) far=\(farAway) wanted=\(wanted) onFoot=\(onFoot)"))
 }
 
+// G11: Regression — Map opened over a POI popup ("岩脊實驗室") without expanded sidebar MUST press dpad_right even if 3B VLM hallucinates sidebarExpanded=true!
+do {
+    let catalog = GTA6MenuShopCatalog.defaultSeeded()
+    let target = catalog.resolveQuery("砸窗搶劫")
+    let mapPopupOCR = ["設定目的地", "重新置中", "岩脊實驗室"]
+    let vlmHalluc = VLMMapSearchStepResult(screenType: "map_menu", sidebarExpanded: true, categoryTitle: "", highlightedItem: "岩脊實驗室")
+    let dec = VLMMapSearchDecisionEngine.decideNextStep(
+        catalog: catalog, target: target, vlm: vlmHalluc, ocrLines: mapPopupOCR,
+        currentPhase: .enteringMap, inRailMode: true, enteredBranchList: false,
+        waypointPressedCount: 0, autoCloseMap: true, highlightedOCR: "岩脊實驗室", detectedFocusOnRail: nil
+    )
+    let ok = (dec.action == "dpad_right" && dec.nextPhase == VLMMapSearchPhase.expandingSidebar)
+    results.append(TestRes(id: "G11", title: "回歸防護：地圖開啟於任務彈窗未展開側欄時，拒絕 VLM 幻覺並按右展開 9 大分類", passed: ok, detail: "act=\(dec.action) phase=\(dec.nextPhase.rawValue)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
