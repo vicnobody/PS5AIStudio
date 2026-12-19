@@ -176,6 +176,34 @@ do {
     results.append(TestRes(id: "G11", title: "回歸防護：地圖開啟於任務彈窗未展開側欄時，拒絕 VLM 幻覺並按右展開 9 大分類", passed: ok, detail: "act=\(dec.action) phase=\(dec.nextPhase.rawValue)"))
 }
 
+// G12: Regression — OCR typo "③發新日借貸" MUST match target "發薪日借貸" ($5k-$15k payday loan) and enter branch list!
+do {
+    let catalog = GTA6MenuShopCatalog.defaultSeeded()
+    let target = catalog.resolveQuery("發薪日借貸")
+    let mapOCR = ["搶劫", "關閉選單", "設定目的地", "③發新日借貸"]
+    let vlm = VLMMapSearchStepResult(screenType: "map_menu", sidebarExpanded: true, categoryTitle: "搶劫", highlightedItem: "發新日借貸", highlightedHasSubmenu: true)
+    let dec = VLMMapSearchDecisionEngine.decideNextStep(
+        catalog: catalog, target: target, vlm: vlm, ocrLines: mapOCR,
+        currentPhase: .selectingItem, inRailMode: false, enteredBranchList: false,
+        waypointPressedCount: 0, autoCloseMap: true, highlightedOCR: "③發新日借貸", detectedFocusOnRail: false
+    )
+    let ok = (dec.action == "dpad_right" && dec.nextPhase == VLMMapSearchPhase.enteringBranchList && dec.enteredBranchList == true)
+    results.append(TestRes(id: "G12", title: "回歸防護：OCR 辨識「③發新日借貸」正確對應「發薪日借貸」並右鍵展開分店", passed: ok, detail: "act=\(dec.action) phase=\(dec.nextPhase.rawValue) branch=\(dec.enteredBranchList)"))
+}
+
+// G13: Regression — RobStoreBug2Tracker MUST reset anchor after detour ends so it NEVER loops back-to-back!
+do {
+    var b = RobStoreBug2Tracker()
+    let r0 = b.update(now: 0.0, distM: 120.0, openL: 0.2, openR: 0.8, stallWindowSec: 7.0, detourDurationSec: 6.5)
+    let rStall = b.update(now: 7.1, distM: 120.0, openL: 0.2, openR: 0.8, stallWindowSec: 7.0, detourDurationSec: 6.5)
+    let rMid = b.update(now: 10.0, distM: 125.0, openL: 0.2, openR: 0.8, stallWindowSec: 7.0, detourDurationSec: 6.5)
+    // Right after detour expires at t=13.7, MUST return inDetour=false (give compass sprint 7s!) and stay false at t=18.0!
+    let rAfter = b.update(now: 13.7, distM: 130.0, openL: 0.2, openR: 0.8, stallWindowSec: 7.0, detourDurationSec: 6.5)
+    let rSprint = b.update(now: 18.0, distM: 130.0, openL: 0.2, openR: 0.8, stallWindowSec: 7.0, detourDurationSec: 6.5)
+    let ok = (!r0.inDetour && rStall.inDetour && rMid.inDetour && !rAfter.inDetour && !rSprint.inDetour)
+    results.append(TestRes(id: "G13", title: "回歸防護：Bug2 繞障結束後強制重置基準窗，絕不連續背靠背重觸跑離商店", passed: ok, detail: "r0=\(r0.inDetour) stall=\(rStall.inDetour) after=\(rAfter.inDetour) sprint4s=\(rSprint.inDetour)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

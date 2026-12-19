@@ -309,3 +309,73 @@ public enum RobStoreArrivalPolicy {
         return true
     }
 }
+
+/// Deterministic Bug2 obstacle-detour scheduler with strict post-detour sprint cooldown so
+/// Bug2 NEVER re-triggers back-to-back without first letting top-compass sprint run!
+public struct RobStoreBug2Tracker: Sendable {
+    public var anchorM: Double = -1.0
+    public var anchorAt: TimeInterval = 0
+    public var detourUntil: TimeInterval = 0
+    public var detourDir: Double = 1.0
+    public var wasInDetour: Bool = false
+
+    public init() {}
+
+    public mutating func reset() {
+        anchorM = -1.0
+        anchorAt = 0
+        detourUntil = 0
+        wasInDetour = false
+    }
+
+    /// Returns `(inDetour, remainingSec, dir)`.
+    public mutating func update(
+        now: TimeInterval,
+        distM: Double,
+        openL: Double,
+        openR: Double,
+        stallWindowSec: Double = 7.0,
+        detourDurationSec: Double = 6.5
+    ) -> (inDetour: Bool, remainingSec: Double, dir: Double) {
+        if distM >= 9998.0 {
+            return (false, 0, detourDir)
+        }
+        if now < detourUntil {
+            wasInDetour = true
+            let rem = detourUntil - now
+            if rem < (detourDurationSec - 2.5) && anchorM > 0 && distM <= anchorM - 12.0 {
+                detourUntil = 0
+                wasInDetour = false
+                anchorM = distM
+                anchorAt = now
+                return (false, 0, detourDir)
+            }
+            return (true, rem, detourDir)
+        }
+        if wasInDetour {
+            // Just finished a detour -> reset anchor & give normal compass sprint a full fresh stallWindowSec!
+            wasInDetour = false
+            anchorM = distM
+            anchorAt = now
+            return (false, 0, detourDir)
+        }
+        if anchorM < 0 || distM <= anchorM - 5.0 {
+            anchorM = distM
+            anchorAt = now
+            return (false, 0, detourDir)
+        }
+        if (now - anchorAt) >= stallWindowSec {
+            detourUntil = now + detourDurationSec
+            wasInDetour = true
+            if abs(openR - openL) >= 0.08 {
+                detourDir = (openR >= openL) ? 1.0 : -1.0
+            } else {
+                detourDir = -detourDir
+            }
+            anchorM = distM
+            anchorAt = now
+            return (true, detourDurationSec, detourDir)
+        }
+        return (false, 0, detourDir)
+    }
+}

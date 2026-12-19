@@ -100,11 +100,9 @@ public final class NativePS5StudioModel: ObservableObject {
     private var consecutivePS5OSDetections: Int = 0
     private var lastGuardianAutoTriggerAt: TimeInterval = 0
     private var lastWatchdogSquareQTEAt: TimeInterval = 0
-    // Bug2 obstacle-boundary detour state for rob_store (breaks out of buildings/walls blocking straight line to waypoint)
-    private var robDistAnchorM: Double = -1.0
-    private var robDistAnchorAt: TimeInterval = 0
-    private var robBug2DetourUntil: TimeInterval = 0
-    private var robBug2DetourDir: Double = 1.0
+    // Bug2 obstacle-boundary detour state for rob_store (strict post-detour sprint cooldown; never re-triggers back-to-back!)
+    private var robBug2Tracker = RobStoreBug2Tracker()
+    private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
     @Published public var vlmRobberyLocation: String = "outside"
     @Published public var vlmRobberyAction: String = "none"
@@ -2417,7 +2415,11 @@ public final class NativePS5StudioModel: ObservableObject {
 
         let doorPromptHasSmash = allOCRJoinedQ.contains("破窗") || allOCRJoinedQ.contains("勾門鎖") || allOCRJoinedQ.contains("門鎖")
         let allowSquarePromptQTE = !isDangerousPrompt && promptBtn == "square" && !doorPromptHasSmash
-        let allowPinkSquareQTE = !movingFastInCar && !isDriving && !doorPromptHasSmash && cv.squarePinkRatio >= 0.008 && (hudEdgeThreat != "none" || lastANE.lightweightCV.hud.takingDamage || cv.squarePinkRatio >= 0.025)
+        let allowPinkSquareQTE = !movingFastInCar && !isDriving && !doorPromptHasSmash
+            && cv.squarePinkRatio >= 0.008
+            && (v2GoalMode == "rob_store"
+                ? (lastANE.lightweightCV.hud.takingDamage && (nowTs - lastWatchdogSquareQTEAt) >= 10.0)
+                : (hudEdgeThreat != "none" || lastANE.lightweightCV.hud.takingDamage || cv.squarePinkRatio >= 0.025))
         if ocrQTE == "mash_square"
             || allowPinkSquareQTE
             || allowSquarePromptQTE
@@ -3701,10 +3703,11 @@ public final class NativePS5StudioModel: ObservableObject {
         // brake cleanly and tap △ to step out on foot instead of driving past the storefront! ---
         var unifiedS0TookControl = v2AtomicTookControl
         let robShouldExitCarNow = isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
+            && (nowTick - lastRobArrivalExitAt) >= 6.0
             && RobStoreArrivalPolicy.shouldBrakeAndExitVehicle(
                 goalMode: v2GoalMode,
                 cashGoalReached: cashGoalReached,
-                inVehicle: (vehicleEval.confirmedDriving || lastDrivingLatched),
+                inVehicle: vehicleEval.confirmedDriving,
                 gpsDistanceMeters: lastANE.gpsDistanceMeters,
                 wantedStars: hudWantedStars
             )
@@ -3715,13 +3718,13 @@ public final class NativePS5StudioModel: ObservableObject {
             buttons = 0
             currentKeys.removeAll()
             currentKeys.insert("l2")
-            if (nowTick - lastAutoEnterCarTriangleTime) >= 2.2 {
-                lastAutoEnterCarTriangleTime = nowTick
-                wedgedVehicleExitUntil = nowTick + 10.0
-                activeKeyExpirations["triangle"] = now.addingTimeInterval(0.24)
-                buttons |= UInt32(CB_BTN_TRIANGLE)
-                currentKeys.insert("triangle")
-            }
+            lastRobArrivalExitAt = nowTick
+            lastAutoEnterCarTriangleTime = nowTick
+            lastDrivingLatched = false
+            wedgedVehicleExitUntil = nowTick + 10.0
+            activeKeyExpirations["triangle"] = now.addingTimeInterval(0.24)
+            buttons |= UInt32(CB_BTN_TRIANGLE)
+            currentKeys.insert("triangle")
             currentDecisionSource = String(format: "🛑 抵達目標商店 %.0fm 內 → 煞停按 △ 下車進店搶劫", lastANE.gpsDistanceMeters ?? 0)
         }
 
@@ -4254,50 +4257,25 @@ public final class NativePS5StudioModel: ObservableObject {
                         return
                     }
                 } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && (robDistM < 900.0 || robDistM >= 9998.0) {
-                    // Track 5.5s distance progress for Bug2 long-flank building-exit & circumnavigation!
-                    // Using 12.5s committed flank guarantees clearing an entire building/parking lot instead of walking right back through the same door!
-                    if self.robDistAnchorM < 0 || robDistM <= self.robDistAnchorM - 6.0 {
-                        self.robDistAnchorM = robDistM
-                        self.robDistAnchorAt = nowTick
-                    } else if (nowTick - self.robDistAnchorAt) >= 5.5 && nowTick >= self.robBug2DetourUntil {
-                        self.robBug2DetourUntil = nowTick + 12.5
-                        if abs(openR - openL) >= 0.08 {
-                            self.robBug2DetourDir = (openR >= openL) ? 1.0 : -1.0
-                        } else {
-                            self.robBug2DetourDir = -self.robBug2DetourDir
-                        }
-                        self.robDistAnchorM = robDistM
-                        self.robDistAnchorAt = nowTick
-                    }
+                    // Track 7.0s distance progress for Bug2 detour with strict post-detour sprint reset (never loops back-to-back!)
+                    let bug2 = self.robBug2Tracker.update(now: nowTick, distM: robDistM, openL: openL, openR: openR, stallWindowSec: 7.0, detourDurationSec: 6.5)
                     let depthFlank = max(-0.75, min(0.75, (openR - openL) * 1.25))
-                    if nowTick < self.robBug2DetourUntil {
-                        let rem = self.robBug2DetourUntil - nowTick
-                        // Early exit detour ONLY once distance genuinely drops by >= 18m (we cleared the building and are moving fast toward store!)
-                        if rem < 8.5 && self.robDistAnchorM > 0 && robDistM <= self.robDistAnchorM - 18.0 {
-                            self.robBug2DetourUntil = 0
-                            self.robDistAnchorM = robDistM
-                            self.robDistAnchorAt = nowTick
-                        } else if rem > 11.2 {
-                            // First 1.3s: pivot 105° toward the widest open doorway / street corridor
-                            lx = Int16((self.robBug2DetourDir * 26000.0).rounded())
+                    if bug2.inDetour {
+                        let rem = bug2.remainingSec
+                        if rem > 5.3 {
+                            lx = Int16((bug2.dir * 26000.0).rounded())
                             ly = -6000
-                            rx = Int16((self.robBug2DetourDir * 25500.0).rounded())
-                            self.currentDecisionSource = String(format: "🚪 Bug2 繞出建築轉向中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
+                            rx = Int16((bug2.dir * 25500.0).rounded())
+                            self.currentDecisionSource = String(format: "🚪 Bug2 繞障轉向中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
                         } else {
-                            // Next 11.2s: brisk Depth3D + minimap-road sprint all the way out to the open street!
                             let liveCVB = self.decoder.latestDirectCV()
                             let roadHint = (liveCVB.minimapRoadLeft + liveCVB.minimapRoadCenter + liveCVB.minimapRoadRight) >= 0.12 ? liveCVB.minimapRoadSteerX * 0.35 : 0.0
-                            let s: Double
-                            if openC < 0.36 {
-                                s = (openR >= openL) ? 0.90 : -0.90
-                            } else {
-                                s = max(-0.80, min(0.80, depthFlank * 0.70 + roadHint))
-                            }
+                            let s: Double = (openC < 0.36) ? (openR >= openL ? 0.90 : -0.90) : max(-0.80, min(0.80, depthFlank * 0.70 + roadHint))
                             lx = Int16((s * 28500.0).rounded())
                             ly = -31000
                             rx = Int16((s * 18000.0).rounded())
-                            self.currentDecisionSource = String(format: "🚪 Bug2 長距繞樓尋路中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
+                            self.currentDecisionSource = String(format: "🚪 Bug2 繞牆尋路中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
                         }
                     }
@@ -4785,50 +4763,25 @@ public final class NativePS5StudioModel: ObservableObject {
                         return
                     }
                 } else if self.v2GoalMode == "rob_store" && !self.cashGoalReached && (robDistM < 900.0 || robDistM >= 9998.0) {
-                    // Track 5.5s distance progress for Bug2 long-flank building-exit & circumnavigation!
-                    // Using 12.5s committed flank guarantees clearing an entire building/parking lot instead of walking right back through the same door!
-                    if self.robDistAnchorM < 0 || robDistM <= self.robDistAnchorM - 6.0 {
-                        self.robDistAnchorM = robDistM
-                        self.robDistAnchorAt = nowTick
-                    } else if (nowTick - self.robDistAnchorAt) >= 5.5 && nowTick >= self.robBug2DetourUntil {
-                        self.robBug2DetourUntil = nowTick + 12.5
-                        if abs(openR - openL) >= 0.08 {
-                            self.robBug2DetourDir = (openR >= openL) ? 1.0 : -1.0
-                        } else {
-                            self.robBug2DetourDir = -self.robBug2DetourDir
-                        }
-                        self.robDistAnchorM = robDistM
-                        self.robDistAnchorAt = nowTick
-                    }
+                    // Track 7.0s distance progress for Bug2 detour with strict post-detour sprint reset (never loops back-to-back!)
+                    let bug2 = self.robBug2Tracker.update(now: nowTick, distM: robDistM, openL: openL, openR: openR, stallWindowSec: 7.0, detourDurationSec: 6.5)
                     let depthFlank = max(-0.75, min(0.75, (openR - openL) * 1.25))
-                    if nowTick < self.robBug2DetourUntil {
-                        let rem = self.robBug2DetourUntil - nowTick
-                        // Early exit detour ONLY once distance genuinely drops by >= 18m (we cleared the building and are moving fast toward store!)
-                        if rem < 8.5 && self.robDistAnchorM > 0 && robDistM <= self.robDistAnchorM - 18.0 {
-                            self.robBug2DetourUntil = 0
-                            self.robDistAnchorM = robDistM
-                            self.robDistAnchorAt = nowTick
-                        } else if rem > 11.2 {
-                            // First 1.3s: pivot 105° toward the widest open doorway / street corridor
-                            lx = Int16((self.robBug2DetourDir * 26000.0).rounded())
+                    if bug2.inDetour {
+                        let rem = bug2.remainingSec
+                        if rem > 5.3 {
+                            lx = Int16((bug2.dir * 26000.0).rounded())
                             ly = -6000
-                            rx = Int16((self.robBug2DetourDir * 25500.0).rounded())
-                            self.currentDecisionSource = String(format: "🚪 Bug2 繞出建築轉向中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
+                            rx = Int16((bug2.dir * 25500.0).rounded())
+                            self.currentDecisionSource = String(format: "🚪 Bug2 繞障轉向中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
                         } else {
-                            // Next 11.2s: brisk Depth3D + minimap-road sprint all the way out to the open street!
                             let liveCVB = self.decoder.latestDirectCV()
                             let roadHint = (liveCVB.minimapRoadLeft + liveCVB.minimapRoadCenter + liveCVB.minimapRoadRight) >= 0.12 ? liveCVB.minimapRoadSteerX * 0.35 : 0.0
-                            let s: Double
-                            if openC < 0.36 {
-                                s = (openR >= openL) ? 0.90 : -0.90
-                            } else {
-                                s = max(-0.80, min(0.80, depthFlank * 0.70 + roadHint))
-                            }
+                            let s: Double = (openC < 0.36) ? (openR >= openL ? 0.90 : -0.90) : max(-0.80, min(0.80, depthFlank * 0.70 + roadHint))
                             lx = Int16((s * 28500.0).rounded())
                             ly = -31000
                             rx = Int16((s * 18000.0).rounded())
-                            self.currentDecisionSource = String(format: "🚪 Bug2 長距繞樓尋路中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
+                            self.currentDecisionSource = String(format: "🚪 Bug2 繞牆尋路中（剩 %.1fs・目標 %.0fm）", rem, robDistM)
                             return
                         }
                     }
@@ -6149,6 +6102,8 @@ public final class NativePS5StudioModel: ObservableObject {
         vlmRobberyReasonZh = ""
         vlmRobberyUpdatedAt = 0
         lastCashPeekAt = 0
+        robBug2Tracker.reset()
+        lastRobArrivalExitAt = 0
         appendTimeline(source: "💵 賺錢目標", detail: "啟動自主賺錢目標：目標淨賺 $\(cashTargetDeltaUSD)（目前基準=\(cashStartUSD >= 0 ? "$\(cashStartUSD)" : "偵測中")）")
         if isConnected {
             pressManual("dpad_down", duration: 0.16)
