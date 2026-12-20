@@ -2880,6 +2880,24 @@ do {
     results.append(TestRes(id: "C67", title: "鏡頭俯視地面防假避牆打轉：無車且暢通移動卻連觸 Depth3D 避牆 4s 自動上推右搖桿 (ry=-20000) 抬回水平視野", passed: liftedHorizon, detail: "liftedHorizon=\(liftedHorizon)"))
 }
 
+// =========================================================================
+// C68: GPS-Guided On-Foot Car Search (Exit Empty Dead-End Parking Lots!)
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    let o = ctrl.step(CleanSellCarController.Input(
+        nowTs: 10.0, dt: 0.1, vehicles: [],
+        characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+        vlmObservation: "站在空飯店停車場", ocrLines: [],
+        depthOpenL: 0.72, depthOpenC: 0.80, depthOpenR: 0.72, frontCollisionRisk: false,
+        motionEnergy: 0.025, ringGlow: 0.0, gpsDetected: true, gpsNearOffset: -0.75,
+        gpsFarOffset: -0.75, gpsDistanceMeters: 550.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.20,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let ok = (o.phase == .findCar && o.lx < -5000 && o.ly == -31000 && o.statusZh.contains("導航主幹道"))
+    results.append(TestRes(id: "C68", title: "步行尋車融合噴漆店導航方向：空飯店停車場內順著青色 GPS 路線走出主幹道找街車不原地繞圈", passed: ok, detail: "lx=\(o.lx) ly=\(o.ly) zh=\(o.statusZh)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

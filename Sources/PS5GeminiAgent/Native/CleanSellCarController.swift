@@ -311,6 +311,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var triangleAttemptsOnCar: Int = 0
     private var blacklistedSectors: [(cx: Double, expiresAt: TimeInterval)] = []
     private var cameraLiftUntil: TimeInterval = 0
+    private var lastCameraLiftAt: TimeInterval = -999.0
     private var cameraPitchDownUntil: TimeInterval = 0
     private var skyLookAcc: Double = 0
     private var groundLookAcc: Double = 0
@@ -413,6 +414,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         triangleAttemptsOnCar = 0
         blacklistedSectors.removeAll()
         cameraLiftUntil = 0
+        lastCameraLiftAt = -999.0
         cameraPitchDownUntil = 0
         skyLookAcc = 0
         groundLookAcc = 0
@@ -1074,13 +1076,19 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Priority 5: No car visible -> patrol along minimap road with Depth3D wall/fence/hedge avoidance
+        // Priority 5: No car visible -> patrol along GPS/minimap road with Depth3D wall/fence/hedge avoidance
         triangleAttemptsOnCar = 0
+        let hasOnFootGPS = input.purePursuitDetected || input.gpsDetected
+        let gpsOnFootSteer = max(-1.0, min(1.0, input.purePursuitDetected ? input.purePursuitSteer : input.gpsNearOffset))
         let boxedInByHedge = (input.depthOpenL <= 0.22 && input.depthOpenR <= 0.22 && input.depthOpenC <= 0.58)
         if (input.depthOpenC < 0.46 || boxedInByHedge) && input.nowTs >= avoidWallUntil {
             // If STILL facing a wall/hedge right after a turn (<1.8s), KEEP turning in the SAME direction (zero left-right oscillation!)
             if (input.nowTs - lastAvoidWallEndedAt) >= 1.8 {
-                avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+                if hasOnFootGPS && abs(input.depthOpenR - input.depthOpenL) < 0.15 && abs(gpsOnFootSteer) >= 0.15 {
+                    avoidWallDir = (gpsOnFootSteer >= 0) ? 1.0 : -1.0
+                } else {
+                    avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+                }
                 avoidWallUntil = input.nowTs + 1.5
             } else {
                 avoidWallUntil = input.nowTs + 2.0
@@ -1088,14 +1096,16 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
         if input.nowTs < avoidWallUntil {
             lastAvoidWallEndedAt = input.nowTs
-            // C67: If camera is pitched straight DOWN at asphalt/grass (depthOpenC < 0.46 while Jason is moving smoothly
+            // C67: If camera is pitched straight DOWN at asphalt/grass (all 3 sectors < 0.46 while Jason is moving smoothly
             // with motionEnergy >= 0.014 and zero visible vehicles for >= 4.0s!), lift R-stick UP (ry = -20000) to restore horizon!
-            if input.vehicles.isEmpty && input.depthOpenC < 0.46 && input.motionEnergy >= 0.014 {
+            if input.vehicles.isEmpty && input.depthOpenC < 0.46 && input.depthOpenL < 0.46 && input.depthOpenR < 0.46
+                && input.motionEnergy >= 0.014 && (input.nowTs - lastCameraLiftAt) >= 15.0 {
                 groundLookAcc += dt
                 if groundLookAcc >= 4.0 {
                     groundLookAcc = 0
                     avoidWallUntil = 0
-                    cameraLiftUntil = input.nowTs + 0.70
+                    lastCameraLiftAt = input.nowTs
+                    cameraLiftUntil = input.nowTs + 0.55
                     return Output(
                         lx: 0, ly: -18000, rx: 0, ry: -20000,
                         holdCross: false, phase: .findCar,
@@ -1117,12 +1127,18 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
         groundLookAcc = 0
-        let roadSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.55 + (input.depthOpenR - input.depthOpenL) * 0.45))
+        // C68: When Pay 'n' Spray GPS route is active on foot, follow GPS out of empty dead-end parking lots onto main streets!
+        let roadSteer: Double
+        if hasOnFootGPS {
+            roadSteer = max(-0.78, min(0.78, gpsOnFootSteer * 0.55 + input.minimapRoadSteerX * 0.25 + (input.depthOpenR - input.depthOpenL) * 0.20))
+        } else {
+            roadSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.55 + (input.depthOpenR - input.depthOpenL) * 0.45))
+        }
         return Output(
             lx: Int16((roadSteer * 24000.0).rounded()), ly: -31000,
             rx: Int16((roadSteer * 11000.0).rounded()),
             holdCross: (input.depthOpenC >= 0.58) && ((sprintCounter % 18) < 13), phase: .findCar,
-            statusZh: "🏃 [Clean] 沿馬路奔跑尋找停放車輛",
+            statusZh: hasOnFootGPS ? "🏃 [Clean] 沿導航主幹道奔跑尋找停放車輛" : "🏃 [Clean] 沿馬路奔跑尋找停放車輛",
             intentStage: .exploreFindCar
         )
     }
