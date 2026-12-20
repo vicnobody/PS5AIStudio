@@ -3056,6 +3056,42 @@ do {
     results.append(TestRes(id: "C72", title: "鏡頭仰視太陽/天空自動下壓回正：即使側邊有棕櫚樹(L100/C100/R15%)或VLM見太陽光/天空，1.2s內下壓回水平", passed: pitchedDown, detail: "pitchedDown=\(pitchedDown)"))
 }
 
+// =========================================================================
+// C73: Swimming Pier Climb-Out (tapSquare) + Smooth FSD SpeedCap Floor (motion < 0.048)
+// =========================================================================
+do {
+    // 1. Swimming ("潛水 R1" OCR) MUST pulse `tapSquare` to climb onto marina piers/seawalls!
+    let ctrlSwim = CleanSellCarController()
+    var pulsedSquare = false
+    for i in 0..<26 {
+        let o = ctrlSwim.step(CleanSellCarController.Input(
+            nowTs: 10.0 + Double(i) * 0.1, dt: 0.1, vehicles: [],
+            characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.35,
+            vlmObservation: "玩家角色正在水面上游泳", ocrLines: ["潛水 R1"],
+            depthOpenL: 0.60, depthOpenC: 0.50, depthOpenR: 0.60, frontCollisionRisk: false,
+            motionEnergy: 0.025, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.tapSquare && o.ly == -31000 { pulsedSquare = true; break }
+    }
+    // 2. Cautious city driving (motion=0.040, depthC=0.74, fsdSafeSpeedCap=0.10) MUST NOT drop to R2=12 dead-stop!
+    let ctrlCruise = CleanSellCarController()
+    ctrlCruise.resumeDrivingAfterMap(nowTs: 0.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    let oCruise = ctrlCruise.step(CleanSellCarController.Input(
+        nowTs: 2.0, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "街道行駛", ocrLines: [], depthOpenL: 0.85, depthOpenC: 0.74, depthOpenR: 0.15,
+        frontCollisionRisk: false, motionEnergy: 0.040, ringGlow: 0.0, gpsDetected: true, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: 280.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        fsdSafeSpeedCap: 0.10, fsdBrake: 0.0
+    ))
+    let smoothCruiseOK = (oCruise.r2 >= 115 && oCruise.l2 == 0)
+    let ok = pulsedSquare && smoothCruiseOK
+    results.append(TestRes(id: "C73", title: "落水碼頭自動按 □ 攀爬上岸＋中低速(motion<0.048)道路開闊免遭 FSD speedCap=0.10 壓成 R2=12 熄火卡頓", passed: ok, detail: "swimSquare=\(pulsedSquare) smoothCruise=\(smoothCruiseOK)(r2:\(oCruise.r2))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

@@ -222,6 +222,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let holdCross: Bool
         public let holdR1: Bool
         public let tapCircle: Bool
+        public let tapSquare: Bool
         public let tapDpadRight: Bool
         public let tapL3Horn: Bool
         public let tapR3Recenter: Bool      // Double-tap R3 pulse to snap GTA 6 driving camera straight forward behind car!
@@ -247,6 +248,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             holdCross: Bool = false,
             holdR1: Bool = false,
             tapCircle: Bool = false,
+            tapSquare: Bool = false,
             tapDpadRight: Bool = false,
             tapL3Horn: Bool = false,
             tapR3Recenter: Bool = false,
@@ -262,7 +264,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
-            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle; self.tapDpadRight = tapDpadRight
+            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle; self.tapSquare = tapSquare; self.tapDpadRight = tapDpadRight
             self.tapL3Horn = tapL3Horn; self.tapR3Recenter = tapR3Recenter; self.turnSignal = turnSignal
             self.carGyroYawDeg = carGyroYawDeg; self.rearViewAnchored = rearViewAnchored
             self.phase = phase; self.statusZh = statusZh
@@ -839,6 +841,23 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
         } else {
             skyLookAcc = 0
+        }
+
+        // C73: Swimming / marina seawall climb-out — if OCR shows "潛水/上浮" or VLM sees swimming, swim toward nearest pier/shore
+        // and periodically tap □ (square) so Jason climbs right back onto dry land instead of swimming against a seawall!
+        let joinedSwimOCR = input.ocrLines.joined(separator: " ")
+        let isSwimmingNow = joinedSwimOCR.contains("潛水") || joinedSwimOCR.contains("上浮")
+            || input.vlmObservation.contains("游泳") || input.vlmObservation.contains("水面")
+        if isSwimmingNow {
+            let swimSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.65 + (input.depthOpenR - input.depthOpenL) * 0.35))
+            let pulseClimb = (sprintCounter % 24) < 6
+            return Output(
+                lx: Int16((swimSteer * 22000.0).rounded()), ly: -31000,
+                rx: Int16((swimSteer * 11000.0).rounded()), ry: 0,
+                holdCross: !pulseClimb, tapSquare: pulseClimb, phase: .findCar,
+                statusZh: "🏊 [Clean] 偵測落水游泳 → 游向碼頭並自動按 □ 攀爬上岸找車",
+                intentStage: .exploreFindCar
+            )
         }
 
         // Priority 1: Locked door prompt ("△ 複製鑰匙 / △ 勾門鎖 / □ 破窗") -> HOLD △ continuously for 1.05s before entering `.unlockDoor`!
@@ -1510,14 +1529,16 @@ public final class CleanSellCarController: @unchecked Sendable {
             // Snap GTA 6 driving camera straight forward behind the rear bumper upon entering drive!
             triggerR3ForwardRecenter(nowTs: input.nowTs)
         }
-        if !reverseActive && input.motionEnergy >= 0.020 {
+        // C73: Ignore R3 camera-snap frames (within 0.45s of lastR3RecenterAt) when confirming engine running via motionEnergy!
+        let notR3Snap = (input.nowTs - lastR3RecenterAt) >= 0.45
+        if !reverseActive && notR3Snap && input.motionEnergy >= 0.020 {
             drivingClearAcc += dt
             if drivingClearAcc >= 1.1 {
                 consecutiveFailedReverses = 0
                 engineConfirmedRunning = true
                 didMidDriveHotwireRecovery = true
             }
-        } else {
+        } else if notR3Snap {
             drivingClearAcc = max(0, drivingClearAcc - dt * 0.8)
         }
 
@@ -2014,7 +2035,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             if input.wantedStars >= 1 && input.depthOpenC >= 0.38 {
                 r2Cmd = max(185, capped)
             } else {
-                r2Cmd = (input.motionEnergy < 0.032 && input.depthOpenC >= 0.55 && capFrac > 0.05) ? max(115, capped) : capped
+                // C73: Raise low-speed rolling-friction guard from 0.032 -> 0.048 so real GTA 6 street cars cruise smoothly
+                // instead of stuttering to R2=12 dead-stop beside roadside curbs/trees (while still throttling fast >=0.055 cruising!).
+                r2Cmd = (input.motionEnergy < 0.048 && input.depthOpenC >= 0.55 && capFrac > 0.05) ? max(115, capped) : capped
             }
         }
         let fsdCenterTrulyBlocked = input.depthOpenC < 0.50

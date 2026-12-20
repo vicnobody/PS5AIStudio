@@ -6233,6 +6233,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 currentKeys.insert("circle")
                 activeKeyExpirations["circle"] = now.addingTimeInterval(0.30)
             }
+            if cleanOut.tapSquare {
+                buttons |= UInt32(CB_BTN_SQUARE)
+                currentKeys.insert("square")
+                activeKeyExpirations["square"] = now.addingTimeInterval(0.22)
+            }
             if cleanOut.tapDpadRight {
                 buttons |= UInt32(CB_BTN_DPAD_RIGHT)
                 currentKeys.insert("dpad_right")
