@@ -179,6 +179,11 @@ public final class CleanSellCarController: @unchecked Sendable {
 
     // State machine internals
     public private(set) var phase: Phase = .findCar
+    /// True whenever CleanSellCar is actively holding △ for lockpick, sweeping Stage-1 (R), or sweeping Stage-2 (R) hotwire.
+    /// Used by NativeChiakiSession & Gate 1 (`P0_E3`) so Lockpicking ALWAYS preempts Police Wanted Evasion (`P2`)!
+    public var isCurrentlyLockpicking: Bool {
+        phase == .unlockDoor || lockpickHoldUntil > 0 || (phase == .startEngine && engineHotwireActive)
+    }
     private var phaseStartedAt: TimeInterval = 0
     private var inCarConfirmAcc: Double = 0
     private var onFootConfirmAcc: Double = 0

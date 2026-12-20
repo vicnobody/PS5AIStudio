@@ -1290,6 +1290,33 @@ do {
     results.append(TestRes(id: "C17", title: "CleanSellCar：誤上推土機秒按 △ 換車；未辨識工程車 4.5s 零位移自動按 △ 下車絕不再發呆 195s", passed: ok, detail: "dozerExit=\(bOut.tapTriangle) zeroMotionEjectAt=\(String(format: "%.2fs", ejectedAt))"))
 }
 
+// C20: Lockpick Priority > Police Wanted Evasion — Even under 2★ police chase (policeZoneRatio=0.80),
+// "△ 勾門鎖" HOLD △ -> Stage-1 (R) unlock stays 100% locked-in with isCurrentlyLockpicking=true (zero wanted-evasion interruption!).
+do {
+    let ctrl = CleanSellCarController()
+    let car = CleanSellCarController.VehicleBox(x: 0.34, y: 0.48, w: 0.34, h: 0.38, confidence: 0.88)
+    var t = 2400.0
+    var heldLockUnderPolice = true
+    var reachedUnlockUnderPolice = false
+    for i in 0..<70 {
+        t += 0.02
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [car],
+            characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+            vlmObservation: "警察追捕中站在車門旁", ocrLines: (i < 55) ? ["△ 勾門鎖", "□ 破窗"] : [],
+            depthOpenL: 0.6, depthOpenC: 0.6, depthOpenR: 0.6, frontCollisionRisk: false,
+            motionEnergy: 0.002, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 2, policeZoneRatio: 0.80, policeEscapeSteerX: -1.0, gpsBurnoutStall: false
+        ))
+        if !o.isLockpicking || !ctrl.isCurrentlyLockpicking { heldLockUnderPolice = false }
+        if o.phase == .unlockDoor && (o.rx != 0 || o.ry != 0) { reachedUnlockUnderPolice = true; break }
+    }
+    let ok = heldLockUnderPolice && reachedUnlockUnderPolice
+    results.append(TestRes(id: "C20", title: "CleanSellCar：2★ 警方追捕下「勾門鎖 / 階段1解鎖」維持最高優先權 (P0_E3)，絕不被通緝逃逸打斷", passed: ok, detail: "heldUnderPolice=\(heldLockUnderPolice) reachedUnlock=\(reachedUnlockUnderPolice)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

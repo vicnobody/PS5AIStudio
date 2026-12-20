@@ -3771,7 +3771,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 hasGPS: cvV2.gpsDetected,
                 nearDest: minimapHasDestination && minimapDestDistanceNorm < 0.18,
                 nearCar: lastANE.detectedObjects.contains { $0.isVehicle && $0.w >= 0.20 },
-                qteLockpick: activeQTEType == "lockpick_r" || activeQTEType == "lockpick_l",
+                qteLockpick: activeQTEType == "lockpick_r" || activeQTEType == "lockpick_l" || (v2GoalMode == "sell_car" && cleanSellCarController.isCurrentlyLockpicking),
                 qteBrawl: activeQTEType == "mash_square",
                 isPhysicalPadActive: isHumanTakingOver,
                 stuckSeconds: stuckLowDiffSeconds,
@@ -5970,6 +5970,9 @@ public final class NativePS5StudioModel: ObservableObject {
             if cleanOut.holdR1 {
                 buttons |= UInt32(CB_BTN_R1)
                 currentKeys.insert("r1")
+            }
+            if cleanOut.isLockpicking && activeBranch != .qteReflex {
+                activeBranch = .qteReflex
             }
             if currentDecisionSource != cleanOut.statusZh {
                 currentDecisionSource = cleanOut.statusZh
