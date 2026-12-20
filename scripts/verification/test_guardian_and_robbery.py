@@ -14,6 +14,8 @@ SWIFT_SRCS = [
         NATIVE / "PS5GameSessionGuardian.swift",
         NATIVE / "VLMMenuCatalogAndSearcher.swift",
         NATIVE / "ANEPerceptor.swift",
+        NATIVE / "OccupancyBEVMapper.swift",
+        NATIVE / "MetalDepthFlowWarper.swift",
         NATIVE / "FSDPerceptionEngine.swift",
         NATIVE / "VehicleLabelAndWorldMemory.swift",
         NATIVE / "TrackingAndFlow.swift",
@@ -3206,6 +3208,32 @@ do {
     results.append(TestRes(id: "C75_REV_SKY", title: "白雲天空仰角自動壓平＋貼牆第2次倒車保持遠離牆面不盲目反轉撞牆", passed: ok, detail: "pitchedDown=\(pitchedDown) rev2LX=\(revAttempt2LX)(starts:\(revStarts))"))
 }
 
+// C77: Last-95m 3D Garage-Bay Visual Homing (`gpsWaypointX` guides car straight into Pay 'n' Spray bay after cyan street GPS clears!)
+do {
+    let ctrlBay = CleanSellCarController()
+    ctrlBay.resumeDrivingAfterMap(nowTs: 0.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    let oLeftBay = ctrlBay.step(CleanSellCarController.Input(
+        nowTs: 2.0, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "噴漆店正前方", ocrLines: [], depthOpenL: 0.72, depthOpenC: 0.78, depthOpenR: 0.65,
+        frontCollisionRisk: false, motionEnergy: 0.03, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: 52.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        purePursuitDetected: false, gpsWaypointX: 0.32
+    ))
+    let oNearBay = ctrlBay.step(CleanSellCarController.Input(
+        nowTs: 2.5, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "噴漆店車庫門口", ocrLines: [], depthOpenL: 0.68, depthOpenC: 0.80, depthOpenR: 0.70,
+        frontCollisionRisk: false, motionEnergy: 0.025, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: 18.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        purePursuitDetected: false, gpsWaypointX: 0.54
+    ))
+    let ok = (oLeftBay.lx < -8000 && oLeftBay.r2 == 96 && !oLeftBay.requestMapDropOff)
+        && (oNearBay.lx > 0 && oNearBay.r2 == 82 && !oNearBay.requestMapDropOff)
+    results.append(TestRes(id: "C77", title: "噴漆店最後 95m 3D 浮空路標車庫門視覺歸航（青線清除後穩速直入車庫・不誤重開地圖）", passed: ok, detail: "left52m=(lx:\(oLeftBay.lx),r2:\(oLeftBay.r2),map:\(oLeftBay.requestMapDropOff)) near18m=(lx:\(oNearBay.lx),r2:\(oNearBay.r2))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
@@ -3300,6 +3328,20 @@ with tempfile.TemporaryDirectory() as td:
         "title": "佐證影片 1280×720 四窗格即時合成（實機＋牆面輪廓形狀＋車輛方塊＋深度熱圖＋2D BEV雷達/水域/梯子＋決策/按鍵/□QTE）",
         "passed": bool(hud_wired),
         "detail": f"hudCompositorWired={hud_wired}",
+    })
+    # C77_OCR: Thread-safe CoreText HUD compositor + Accurate zh-Hant 3D Waypoint OCR ROI
+    ane_src = (NATIVE / "ANEPerceptor.swift").read_text(encoding="utf-8")
+    c77_ok = (
+        "tdr.recognitionLevel = .accurate" in ane_src
+        and "CGRect(x: 0.12, y: 0.38, width: 0.76, height: 0.58)" in ane_src
+        and "CTLineCreateWithAttributedString" in comp_src
+        and 'if ov.domainTag != "D1_MENU_MAP"' in comp_src
+    )
+    data.append({
+        "id": "C77_OCR",
+        "title": "精準中文 3D 路標距離/座標 OCR（.accurate＋中上區 ROI）＋純 CoreText 執行緒安全合成＋地圖免疊舊框",
+        "passed": bool(c77_ok),
+        "detail": f"accurateWaypointAndCoreText={c77_ok}",
     })
     print("=" * 78)
     print("PS5AIStudio 守護迴圈／現金 OCR／VLM 地圖回歸測試報告（G1–G9）")

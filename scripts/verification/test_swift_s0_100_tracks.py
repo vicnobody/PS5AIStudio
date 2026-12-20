@@ -1015,6 +1015,8 @@ def get_swift_sources(controller_override: Optional[Path] = None) -> List[Path]:
     srcs = [
         p for p in [
             NATIVE / "ANEPerceptor.swift",
+            NATIVE / "OccupancyBEVMapper.swift",
+            NATIVE / "MetalDepthFlowWarper.swift",
             NATIVE / "FSDPerceptionEngine.swift",
             NATIVE / "VehicleLabelAndWorldMemory.swift",
             NATIVE / "TrackingAndFlow.swift",

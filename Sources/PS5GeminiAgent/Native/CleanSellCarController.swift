@@ -114,6 +114,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let waterPct: Double
         public let waterAheadHazard: Bool
         public let hasLadderHint: Bool
+        // C77: 3D floating Pay 'n' Spray garage-door waypoint horizontal screen X (0.0..1.0)
+        public let gpsWaypointX: Double?
 
         public init(
             nowTs: TimeInterval,
@@ -168,7 +170,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             takingDamage: Bool = false,
             waterPct: Double = 0.0,
             waterAheadHazard: Bool = false,
-            hasLadderHint: Bool = false
+            hasLadderHint: Bool = false,
+            gpsWaypointX: Double? = nil
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -223,6 +226,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.waterPct = waterPct
             self.waterAheadHazard = waterAheadHazard
             self.hasLadderHint = hasLadderHint
+            self.gpsWaypointX = gpsWaypointX
         }
     }
 
@@ -1690,7 +1694,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         let distNow = input.gpsDistanceMeters ?? 9999.0
         let hasActiveDistance = (distNow > 1.0 && distNow < 4000.0)
         let hasRoute = input.purePursuitDetected || hasActiveDistance || (hasMarkedSprayShopThisVehicle && input.gpsDetected)
-        let justArrivedNearShop = (distNow > 1.0 && distNow <= 35.0)
+        let justArrivedNearShop = (distNow > 1.0 && distNow <= 95.0)
         let safeSeatedForMap = !standingOut && onFootConfirmAcc < 0.15 && (drivingClearAcc >= 0.8 || (input.nowTs - phaseStartedAt) >= 3.0)
         let needsSprayWaypointNow = !hasMarkedSprayShopThisVehicle || !hasRoute
         let requiredNoRouteSec: Double = hasMarkedSprayShopThisVehicle ? 12.0 : 2.5
@@ -1940,6 +1944,36 @@ public final class CleanSellCarController: @unchecked Sendable {
         let yawPredDelta = yawRateEst * tPred
         let pxPred = vMid * cos(0.5 * yawPredDelta) * tPred
         let pyPred = vMid * sin(0.5 * yawPredDelta) * tPred
+
+        // --- C77: LAST-95m 3D GARAGE-BAY VISUAL HOMING ---
+        // In GTA 6, the street cyan GPS line clears right outside Pay 'n' Spray while the 3D floating
+        // distance marker ("203 英尺" / "60 英尺") hovers DIRECTLY over the open garage bay door!
+        // When within <= 95m of the marked spray shop and not obstructed dead-ahead, steer gently straight
+        // toward `gpsWaypointX` at controlled creeping speed (R2 = 82..96) so the car glides right inside!
+        if hasMarkedSprayShopThisVehicle,
+           distNow > 1.0 && distNow <= 95.0,
+           let wpX = input.gpsWaypointX,
+           (!input.purePursuitDetected || distNow <= 65.0),
+           input.depthOpenC >= 0.24 {
+            let wpErr = max(-1.0, min(1.0, (wpX - 0.50) * 2.2))
+            let depthNudge = (input.depthOpenR - input.depthOpenL) * 0.25
+            let baySteer = max(-0.85, min(0.85, wpErr * 0.85 + depthNudge))
+            let bayR2: UInt8 = (distNow <= 28.0) ? 82 : 96
+            lastDriveR2 = bayR2
+            lastDriveL2 = 0
+            return Output(
+                lx: Int16((baySteer * 32767.0).rounded()),
+                r2: bayR2, l2: 0,
+                turnSignal: baySteer < -0.18 ? -1 : (baySteer > 0.18 ? 1 : 0),
+                carGyroYawDeg: carGyroYawDeg,
+                rearViewAnchored: rearViewAnchored,
+                phase: .driveToDropOff,
+                statusZh: String(format: "🎯 [Clean] 鎖定噴漆店車庫入口 (%.0fm・x=%.2f) → 慢速平穩駛入車庫賣車 (R2=%d)", distNow, wpX, bayR2),
+                requestMapDropOff: false,
+                isInVehicle: true,
+                intentStage: .driveToShop
+            )
+        }
 
         // --- C. CRISP CV STEERING: BEV ARROW SMITH-PREDICTOR + STANLEY CTE + STOPPING-DISTANCE SPEED + FSD LANE AIM + OBSTACLE CORRIDOR ---
         let depthGap = input.depthOpenR - input.depthOpenL

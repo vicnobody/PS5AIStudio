@@ -6260,7 +6260,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 waterAheadHazard: lastANE.semanticScene.waterAheadHazard,
                 hasLadderHint: lastANE.allOCRTexts.contains(where: { $0.contains("梯") || $0.contains("攀爬") })
                     || localMetaObservation.contains("梯子")
-                    || localMetaObservation.contains("爬梯")
+                    || localMetaObservation.contains("爬梯"),
+                gpsWaypointX: lastANE.gpsWaypointX
             ))
             lx = cleanOut.lx
             ly = cleanOut.ly
@@ -8304,8 +8305,9 @@ public final class NativePS5StudioModel: ObservableObject {
         let dec = decoder
         perceptor.setDedicatedDepthLoopActive(true)
         let dedicatedDepthTask = Task { [weak self] in
-            // Standalone free-running ANE DepthAnythingV2 loop (targets 25-30 Hz, decoupled from YOLO/OCR/CLIP/FSD!)
-            var lastFrameTs: TimeInterval = 0
+            // Adaptive 4 Hz ANE DepthAnythingV2 anchor loop (~12% ANE steady-state):
+            // Refreshes crisp absolute depth every 250ms, OR wakes early (~100ms min cooldown)
+            // when Metal GPU flow/disocclusion telemetry detects a fast camera whip-pan or scene cut!
             while !Task.isCancelled {
                 guard let self else { break }
                 let shouldRun = self.isAIRunning || self.isRecordingEpisode || self.isShadowPredictionEnabled || self.fsdLiveHUDEnabled
@@ -8330,17 +8332,56 @@ public final class NativePS5StudioModel: ObservableObject {
                     self.computeProfiler.record(lane: "ANE", task: "DepthV2", durationMs: Double(res.latencyMs))
                     self.computeProfiler.tickBlock("depth3d")
                 }
-                let elapsed = Date().timeIntervalSinceReferenceDate - tStart
-                // Target ~25 Hz (40 ms period) — leaves ~10 ms breathing room on ANE for 4-5 Hz MobileCLIP/FastViT!
-                let targetPeriod: TimeInterval = 0.040
-                let sleepSec = max(0.004, targetPeriod - elapsed)
-                _ = lastFrameTs
-                lastFrameTs = tStart
+                // Wait up to 250ms (4.0 Hz base), polling every 20ms for GPU whip-pan early-anchor boost
+                let basePeriod: TimeInterval = 0.250
+                let minAdaptivePeriod: TimeInterval = 0.095
+                while !Task.isCancelled {
+                    let elapsed = Date().timeIntervalSinceReferenceDate - tStart
+                    if elapsed >= basePeriod { break }
+                    if elapsed >= minAdaptivePeriod && perceptor.metalDepthWarper.consumeEarlyAnchorRequest() {
+                        break
+                    }
+                    let remain = min(0.020, basePeriod - elapsed)
+                    if remain <= 0.002 { break }
+                    try? await Task.sleep(nanoseconds: UInt64(remain * 1_000_000_000))
+                }
+            }
+        }
+        let gpuDepthWarpTask = Task { [weak self] in
+            // 60 FPS Metal GPU Optical-Flow Depth Warper + RGB-Guided Joint Bilateral Filter (~0.6–1.2ms GPU).
+            // Turns the 4 Hz ANE DepthV2 anchor into a silky-smooth, razor-sharp 30–60 FPS live depth stream!
+            while !Task.isCancelled {
+                guard let self else { break }
+                let shouldRun = self.isAIRunning || self.isRecordingEpisode || self.isShadowPredictionEnabled || self.fsdLiveHUDEnabled
+                if !shouldRun { break }
+                let blocked = self.isPausedForVLM
+                    || self.activeBranch == .menuOCR
+                    || self.activeBranch == .cutsceneDialogue
+                    || !self.moduleToggles.enableDepthAnything
+                if blocked || !perceptor.metalDepthWarper.hasValidAnchor {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    continue
+                }
+                guard let pb = dec.latestPixelBuffer() else {
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                    continue
+                }
+                let tNow = Date().timeIntervalSinceReferenceDate
+                let wRes = await Task.detached(priority: .userInitiated) {
+                    perceptor.warpDepthWithMetalGPU(pixelBuffer: pb, now: tNow)
+                }.value
+                if wRes.updated && self.isConnected && self.streamFPS > 0 {
+                    self.computeProfiler.record(lane: "GPU", task: "GPU FlowDepth", durationMs: wRes.gpuMs)
+                    self.computeProfiler.tickBlock("depth3d")
+                }
+                let elapsed = Date().timeIntervalSinceReferenceDate - tNow
+                let sleepSec = max(0.004, 0.0166 - elapsed)
                 try? await Task.sleep(nanoseconds: UInt64(sleepSec * 1_000_000_000))
             }
         }
         defer {
             dedicatedDepthTask.cancel()
+            gpuDepthWarpTask.cancel()
             perceptor.setDedicatedDepthLoopActive(false)
         }
         var lastDepthRunTs: TimeInterval = 0
@@ -8477,14 +8518,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
                 let doneTs = Date().timeIntervalSinceReferenceDate
                 if runDepth && isConnected && streamFPS > 0 {
-                    // Use dispatch time (`t0`) instead of `doneTs` so 20 Hz period doesn't stack on top of inference time!
+                    // ANE DepthV2 (4Hz adaptive) & GPU FlowDepth (60fps) are already profiled by dedicatedDepthTask / gpuDepthWarpTask
                     lastDepthRunTs = t0
-                    let curDepthDoneTs = perceptor.lastDepthCompletedUpdatedAt
-                    if curDepthDoneTs > lastRecordedDepthTs && result.depthAvailable && result.depthLatencyMs > 0 {
-                        lastRecordedDepthTs = curDepthDoneTs
-                        computeProfiler.record(lane: "ANE", task: "DepthV2", durationMs: Double(result.depthLatencyMs))
-                        computeProfiler.tickBlock("depth3d")
-                    }
+                    _ = lastRecordedDepthTs
                 }
                 if runYOLO && isConnected && streamFPS > 0 {
                     lastYoloRunTs = doneTs

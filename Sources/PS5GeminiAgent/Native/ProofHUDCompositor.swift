@@ -1,8 +1,6 @@
 import CoreGraphics
+import CoreText
 import Foundation
-#if canImport(AppKit)
-import AppKit
-#endif
 
 /// Lightweight, Sendable snapshot of live AI perception, intent, and DualSense output
 /// passed into `AITuningProofRecorder` so every saved `proof_*.mp4` composites
@@ -173,11 +171,11 @@ public enum ProofHUDCompositor {
         // 1. Draw Main Gameplay Video (un-flip locally so CGImage is upright)
         drawImageUpright(gameplay, in: gameRect, ctx: ctx)
 
-        // 2. Draw FSD Lane Corridor + Safe Aim Trajectory on Gameplay
-        drawLaneCorridor(ov.fsd, in: gameRect, ctx: ctx)
-
-        // 3. Draw Fused DepthAnythingV2 + YOLO11n Obstacle Boxes & Contours (plus raw YOLO boxes when on-foot)
-        drawObstaclesOnGameplay(ov, in: gameRect, ctx: ctx)
+        // 2 & 3. Skip stale 3D lane/obstacle overlays when on full-screen Map / Menu (`D1_MENU_MAP`)!
+        if ov.domainTag != "D1_MENU_MAP" {
+            drawLaneCorridor(ov.fsd, in: gameRect, ctx: ctx)
+            drawObstaclesOnGameplay(ov, in: gameRect, ctx: ctx)
+        }
 
         // 4. Top-Left FSD Lane & SpeedCap Pill + Top-Right Cash/Stars/FPS Pill
         drawGameplayTopPills(ov, in: gameRect, ctx: ctx)
@@ -792,21 +790,25 @@ public enum ProofHUDCompositor {
         borderColor: CGColor? = nil,
         ctx: CGContext
     ) {
-        #if canImport(AppKit)
-        let font = bold
-            ? NSFont.monospacedSystemFont(ofSize: size, weight: .semibold)
-            : NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-        let nsColor = NSColor(cgColor: color) ?? NSColor.white
+        // 100% thread-safe pure CoreText rendering on background recorder queue (never touches AppKit NSGraphicsContext!)
+        let fontName: CFString = (bold ? "Menlo-Bold" : "Menlo-Regular") as CFString
+        let font = CTFontCreateWithName(fontName, size, nil)
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: nsColor
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
         ]
-        let attrStr = NSAttributedString(string: text, attributes: attrs)
-        let sz = attrStr.size()
+        let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary)!
+        let line = CTLineCreateWithAttributedString(attrStr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let textWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let textHeight = ascent + descent
+
         if let bgColor {
             let padX: CGFloat = 5
             let padY: CGFloat = 2
-            let pill = CGRect(x: origin.x - padX, y: origin.y - padY, width: sz.width + padX * 2, height: sz.height + padY * 2)
+            let pill = CGRect(x: origin.x - padX, y: origin.y - padY, width: textWidth + padX * 2, height: textHeight + padY * 2)
             ctx.saveGState()
             ctx.setFillColor(bgColor)
             ctx.fill(pill)
@@ -817,11 +819,15 @@ public enum ProofHUDCompositor {
             }
             ctx.restoreGState()
         }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        attrStr.draw(at: origin)
-        NSGraphicsContext.restoreGraphicsState()
-        #endif
+
+        // Un-flip vertically around baseline so CoreText draws right-side up inside our top-left flipped CGContext!
+        ctx.saveGState()
+        ctx.translateBy(x: origin.x, y: origin.y + ascent)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.textMatrix = .identity
+        ctx.textPosition = .zero
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
     }
 
     private static func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) -> CGColor {
