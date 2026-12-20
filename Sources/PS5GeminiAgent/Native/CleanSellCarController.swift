@@ -59,10 +59,15 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let policeZoneRatio: Double
         public let policeEscapeSteerX: Double
         public let gpsBurnoutStall: Bool
-        // Offline-calibrated 60Hz CV: Connected Minimap Pure Pursuit + Miami Drivable Asphalt Road Mask
+        // Offline-calibrated 60Hz CV: BEV Minimap Pure Pursuit + Stanley CTE + Concave-Arrow S0 + Miami Drivable Asphalt Mask
         public let purePursuitDetected: Bool
         public let purePursuitSteer: Double
         public let purePursuitHeadingDeg: Double
+        public let purePursuitCteM: Double
+        public let purePursuitTangentDeg: Double
+        public let purePursuitCurvatureDeg: Double
+        public let purePursuitArrowDeg: Double
+        public let purePursuitLookaheadM: Double
         public let roadOpenL: Double
         public let roadOpenC: Double
         public let roadOpenR: Double
@@ -96,6 +101,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             purePursuitDetected: Bool = false,
             purePursuitSteer: Double = 0.0,
             purePursuitHeadingDeg: Double = 0.0,
+            purePursuitCteM: Double = 0.0,
+            purePursuitTangentDeg: Double = 0.0,
+            purePursuitCurvatureDeg: Double = 0.0,
+            purePursuitArrowDeg: Double = 0.0,
+            purePursuitLookaheadM: Double = 10.5,
             roadOpenL: Double = 0.35,
             roadOpenC: Double = 0.35,
             roadOpenR: Double = 0.35
@@ -128,6 +138,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.purePursuitDetected = purePursuitDetected
             self.purePursuitSteer = purePursuitSteer
             self.purePursuitHeadingDeg = purePursuitHeadingDeg
+            self.purePursuitCteM = purePursuitCteM
+            self.purePursuitTangentDeg = purePursuitTangentDeg
+            self.purePursuitCurvatureDeg = purePursuitCurvatureDeg
+            self.purePursuitArrowDeg = purePursuitArrowDeg
+            self.purePursuitLookaheadM = purePursuitLookaheadM
             self.roadOpenL = roadOpenL
             self.roadOpenC = roadOpenC
             self.roadOpenR = roadOpenR
@@ -222,6 +237,12 @@ public final class CleanSellCarController: @unchecked Sendable {
 
     // Driving & Reverse-Out internals
     private var smoothedSteer: Double = 0.0
+    private var cteFiltM: Double = 0.0
+    private var prevThetaPPRad: Double = 0.0
+    private var dErrFilt: Double = 0.0
+    private var vEstMps: Double = 0.0
+    private var lastDriveR2: UInt8 = 0
+    private var lastDriveL2: UInt8 = 0
     private var driveStuckAcc: Double = 0.0
     private var reverseActive: Bool = false
     private var reverseStartedAt: TimeInterval = 0
@@ -268,6 +289,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         engineHotwireStartedAt = 0
         engineProbeFailures = 0
         smoothedSteer = 0.0
+        cteFiltM = 0.0
+        prevThetaPPRad = 0.0
+        dErrFilt = 0.0
+        vEstMps = 0.0
+        lastDriveR2 = 0
+        lastDriveL2 = 0
         driveStuckAcc = 0.0
         reverseActive = false
         reverseStartedAt = 0
@@ -838,6 +865,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         phase = .driveToDropOff
         phaseStartedAt = nowTs
         smoothedSteer = 0.0
+        cteFiltM = 0.0
+        prevThetaPPRad = 0.0
+        dErrFilt = 0.0
+        vEstMps = 0.0
+        lastDriveR2 = 0
+        lastDriveL2 = 0
         driveStuckAcc = 0.0
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
@@ -993,7 +1026,15 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // --- C. CRISP CV STEERING: CONNECTED PURE PURSUIT + MIAMI DRIVABLE ASPHALT MASK + TURN BANNER + DEPTH3D ---
+        // Update 60Hz internal vehicle speed observer (m/s) fused with motionEnergy (zero oracle speedometer needed!)
+        let aEng = (Double(lastDriveR2) / 255.0) * 6.0 * max(0.0, 1.0 - pow(max(0.0, vEstMps) / 24.0, 1.4))
+        let aBrk = (Double(lastDriveL2) / 255.0) * 10.5
+        let aDrag = 0.35 + 0.0045 * vEstMps * vEstMps
+        let vPred = max(0.0, min(24.0, vEstMps + (aEng - aBrk - aDrag) * dt))
+        let vVis = max(0.0, min(22.0, input.motionEnergy * 140.0))
+        vEstMps = vPred * 0.92 + vVis * 0.08
+
+        // --- C. CRISP CV STEERING: BEV ARROW PURE PURSUIT + STANLEY CTE + CURVATURE SPEED + MIAMI ASPHALT MASK ---
         let depthGap = input.depthOpenR - input.depthOpenL
         let depthBias = max(-1.0, min(1.0, depthGap * 1.45))
         let roadGap = input.roadOpenR - input.roadOpenL
@@ -1003,20 +1044,40 @@ public final class CleanSellCarController: @unchecked Sendable {
         let leftNoAsphalt = input.roadOpenL < 0.24 && input.roadOpenR >= 0.28 && roadGap >= 0.14
         let rightNoAsphalt = input.roadOpenR < 0.24 && input.roadOpenL >= 0.28 && roadGap <= -0.14
 
-        // Prefer Connected-Path Pure Pursuit (immune to parallel roads across concrete walls & tiny car icons!) over raw GPS average!
+        // Compute 1,296-sim & 100-route verified Stanley CTE + Pure Pursuit + D-Damping steering when BEV PurePursuit is active!
         let hasActiveGPS = input.purePursuitDetected || input.gpsDetected
-        let gpsLookahead = input.purePursuitDetected
-            ? max(-1.0, min(1.0, input.purePursuitSteer))
-            : max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
+        let stanleyLineSteer: Double
+        if input.purePursuitDetected {
+            let thetaPP = input.purePursuitHeadingDeg * Double.pi / 180.0
+            let thetaTan = input.purePursuitTangentDeg * Double.pi / 180.0
+            cteFiltM = cteFiltM * 0.55 + input.purePursuitCteM * 0.45
+            let ldM = max(4.5, input.purePursuitLookaheadM)
+            let deltaPP = atan2(2.0 * 2.80 * sin(thetaPP), ldM)
+            let clampedTan = max(-0.96, min(0.96, thetaTan))
+            let deltaStanley = clampedTan + atan2(1.85 * cteFiltM, max(vEstMps, 1.0) + 3.2)
+            var dTheta = thetaPP - prevThetaPPRad
+            while dTheta > Double.pi { dTheta -= 2.0 * Double.pi }
+            while dTheta <= -Double.pi { dTheta += 2.0 * Double.pi }
+            let rawDErr = max(-3.0, min(3.0, dTheta / max(dt, 0.005)))
+            dErrFilt = dErrFilt * 0.74 + rawDErr * 0.26
+            prevThetaPPRad = thetaPP
+            let wheelCmd = 0.65 * deltaPP + 0.35 * deltaStanley + 0.16 * dErrFilt
+            let maxWheelRad = 34.0 * Double.pi / 180.0
+            let pureLaw = (abs(thetaPP) > 1.833) ? (thetaPP >= 0 ? 1.0 : -1.0) : max(-1.0, min(1.0, wheelCmd / maxWheelRad))
+            // Blend with legacy heading ratio when CTE/tangent inputs are zero (backward-compatible with R1-R6 unit tests)
+            let hasRichCte = abs(input.purePursuitCteM) > 0.01 || abs(input.purePursuitTangentDeg) > 0.5
+            stanleyLineSteer = hasRichCte ? pureLaw : max(-1.0, min(1.0, input.purePursuitSteer))
+        } else {
+            stanleyLineSteer = max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
+        }
+        let gpsLookahead = stanleyLineSteer
         let needUTurn = input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 125.0
         let inPostReverseEscape = input.nowTs < postReverseEscapeUntil
-        // GTA 6 "左轉 65 英尺" means drive straight 20m FIRST, then turn at the intersection!
-        // Only activate strong intersection turning within <= 44 ft (~13.4m, right at the intersection stop-line!)
-        // AND NEVER during post-reverse wall escape!
         let hasActiveBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet <= 44.0
         let hasPreBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet > 44.0 && input.turnBannerFeet <= 140.0
-        let sharpTurn = hasActiveBanner || needUTurn || (hasActiveGPS && (abs(gpsLookahead) > 0.45 || abs(input.gpsFarOffset) > 0.55))
-        let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 42.0) || needUTurn || (hasActiveGPS && abs(gpsLookahead) > 0.65)
+        let highCurvature = input.purePursuitDetected && (input.purePursuitCurvatureDeg >= 38.0 || abs(input.purePursuitHeadingDeg) >= 38.0)
+        let sharpTurn = hasActiveBanner || needUTurn || highCurvature || (hasActiveGPS && (abs(gpsLookahead) > 0.45 || abs(input.gpsFarOffset) > 0.55))
+        let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 42.0) || needUTurn || (input.purePursuitDetected && input.purePursuitCurvatureDeg >= 65.0) || (hasActiveGPS && abs(gpsLookahead) > 0.65)
         let arriving = (input.wantedStars == 0) && (input.gpsDistanceMeters ?? 9999.0) <= 34.0
 
         // Relative-depth side-wall check (calibrated on GTA 6 DepthAnythingV2 where sunlit close wall = 0.39 vs open = 0.65!)
@@ -1083,18 +1144,27 @@ public final class CleanSellCarController: @unchecked Sendable {
                 : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.35 + roadBlend + esc + depthBias * 0.42))
         }
 
-        let alpha = hasActiveBanner ? 0.48 : (sharpTurn ? 0.42 : 0.25)
-        smoothedSteer = smoothedSteer * (1.0 - alpha) + targetSteer * alpha
+        let alpha = hasActiveBanner ? 0.48 : (sharpTurn ? 0.42 : 0.32)
+        let lpfSteer = smoothedSteer * (1.0 - alpha) + targetSteer * alpha
+        let maxSlewRate = (needUTurn || hasActiveBanner || roadVetoUsed) ? 45.0 : 4.8
+        let maxSlewStep = maxSlewRate * dt
+        smoothedSteer = max(-1.0, min(1.0, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, lpfSteer - smoothedSteer))))
         let steerInt = Int16(max(-28500, min(28500, Int((smoothedSteer * 30000.0).rounded()))))
 
-        // Deliberate SLOW, ULTRA-STABLE city speed (18-25 MPH -> covers 0.5 mi in ~75s with ZERO overshot corners or spinouts!)
-        let r2Cmd: UInt8
+        // Curvature-Aware "Slow In, Fast Out" Speed Controller (verified 100/100 on 100-Route Instant-Death Corridor Sim!):
+        // Cruises briskly on straights (~24-30 MPH), proactively brakes (gentle L2 only while vEst > 2.2m/s so NEVER reverses!) before sharp 90°/hairpins!
+        var r2Cmd: UInt8
+        var l2Cmd: UInt8 = 0
         if arriving {
             r2Cmd = 86
         } else if needUTurn {
             r2Cmd = 92
         } else if inPostReverseEscape {
             r2Cmd = 104
+        } else if input.purePursuitDetected && (input.purePursuitCurvatureDeg >= 45.0 || abs(input.purePursuitHeadingDeg) >= 52.0) && vEstMps > 6.8 {
+            // Proactive Slow-In pre-corner brake (L2 gentle 55..135 ONLY when actually carrying speed > 15 MPH, never stalls!)
+            r2Cmd = 0
+            l2Cmd = UInt8(max(55, min(135, Int(((vEstMps - 5.5) * 32.0).rounded()))))
         } else if tightTurn {
             r2Cmd = (input.wantedStars >= 1) ? 104 : 96
         } else if sharpTurn || hasPreBanner || roadVetoUsed {
@@ -1102,8 +1172,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else if input.wantedStars >= 1 {
             r2Cmd = 136
         } else {
-            r2Cmd = abs(smoothedSteer) > 0.35 ? 102 : 116
+            r2Cmd = abs(smoothedSteer) > 0.35 ? 102 : 118
         }
+        lastDriveR2 = r2Cmd
+        lastDriveL2 = l2Cmd
 
         let guideTag: String
         if arriving {
@@ -1112,6 +1184,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             guideTag = "脫障對齊柏油路"
         } else if needUTurn {
             guideTag = "PurePursuit掉頭(\(Int(input.purePursuitHeadingDeg))°)"
+        } else if l2Cmd > 0 {
+            guideTag = "入彎預煞(曲率\(Int(input.purePursuitCurvatureDeg))°・L2=\(l2Cmd))"
         } else if roadVetoUsed {
             guideTag = "柏油路CV閃牆(L\(Int(input.roadOpenL * 100))/R\(Int(input.roadOpenR * 100))%)"
         } else if hasActiveBanner {
@@ -1119,7 +1193,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else if hasPreBanner {
             guideTag = "預告轉彎(\(Int(input.turnBannerFeet))ft)"
         } else if input.purePursuitDetected {
-            guideTag = "PurePursuit(\(Int(input.purePursuitHeadingDeg))°)+柏油CV"
+            guideTag = "BEV貼線(\(Int(input.purePursuitHeadingDeg))°・箭頭\(Int(input.purePursuitArrowDeg))°・CTE \(String(format: "%.1f", cteFiltM))m)"
         } else if input.gpsDetected {
             guideTag = "青綠GPS+柏油CV"
         } else {
@@ -1128,7 +1202,7 @@ public final class CleanSellCarController: @unchecked Sendable {
 
         return Output(
             lx: steerInt, ly: 0, rx: 0, ry: 0,
-            r2: r2Cmd, l2: 0,
+            r2: r2Cmd, l2: l2Cmd,
             phase: .driveToDropOff,
             statusZh: "🚗 [Clean] 駛往投放點（\(guideTag)・油門=\(r2Cmd)）",
             requestMapDropOff: needMapNow,

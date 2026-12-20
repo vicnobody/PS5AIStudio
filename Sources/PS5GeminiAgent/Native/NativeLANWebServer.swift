@@ -863,7 +863,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     let h = ((json["heading"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                     model.targetCardinalHeading = ["N", "E", "S", "W"].contains(h) ? h : ""
                 case "set_v2_goal":
-                    let gm = ((json["goal"] as? String) ?? "explore").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let rawGoal = (json["goal"] as? String) ?? (json["goalId"] as? String) ?? "explore"
+                    let gm = rawGoal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     let resolvedGoal = ["explore", "rob_store", "sell_car", "evade_heat", "shop_disguise"].contains(gm) ? gm : "explore"
                     model.resetActionIntentChainForNewRun(newGoalMode: resolvedGoal)
                 case "reset_cash_goal":

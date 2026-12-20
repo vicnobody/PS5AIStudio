@@ -93,6 +93,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
     private var webFrameLeaseUntil: TimeInterval = 0
     private var lastIDRRequestAt: TimeInterval = 0
     private var lastVTDecodeMs: Double = 1.2
+    private var lastMinimapArrowDeg: Double = 0.0
 
     public func latestHardwareDecodeMs() -> Double {
         lock.withLock { lastVTDecodeMs }
@@ -1644,12 +1645,26 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             edgeThreatDirection = "none"
         }
 
-        // --- 7. OFFLINE-CALIBRATED CONNECTED MINIMAP PURE PURSUIT + MIAMI DRIVABLE ASPHALT MASK (Shared DrivingCVCore!) ---
-        let ppRes = DrivingCVCore.extractPurePursuit(bgraBase: ptr, width: w, height: h, bytesPerRow: bytesPerRow)
+        // --- 7. OFFLINE-CALIBRATED BEV MINIMAP PURE PURSUIT + CONCAVE-ARROW S0 TRACKER + MIAMI ASPHALT MASK ---
+        let prevArrowDeg = lock.withLock { lastMinimapArrowDeg }
+        let ppRes = DrivingCVCore.extractPurePursuit(
+            bgraBase: ptr,
+            width: w,
+            height: h,
+            bytesPerRow: bytesPerRow,
+            prevArrowDeg: prevArrowDeg,
+            useArrowCompensation: true
+        )
+        lock.withLock { lastMinimapArrowDeg = ppRes.arrowHeadingDeg }
         let rmRes = DrivingCVCore.extractDrivableRoadMask(bgraBase: ptr, width: w, height: h, bytesPerRow: bytesPerRow)
         let purePursuitDetected = ppRes.detected
         let purePursuitSteer = ppRes.steer
         let purePursuitHeadingDeg = ppRes.headingDeg
+        let purePursuitCteM = ppRes.cteM
+        let purePursuitTangentDeg = ppRes.tangentHeadingDeg
+        let purePursuitCurvatureDeg = ppRes.curvatureAheadDeg
+        let purePursuitArrowDeg = ppRes.arrowHeadingDeg
+        let purePursuitLookaheadM = ppRes.lookaheadDistM
         let roadOpenL = rmRes.openL
         let roadOpenC = rmRes.openC
         let roadOpenR = rmRes.openR
@@ -1705,6 +1720,11 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             purePursuitDetected: purePursuitDetected,
             purePursuitSteer: purePursuitSteer,
             purePursuitHeadingDeg: purePursuitHeadingDeg,
+            purePursuitCteM: purePursuitCteM,
+            purePursuitTangentDeg: purePursuitTangentDeg,
+            purePursuitCurvatureDeg: purePursuitCurvatureDeg,
+            purePursuitArrowDeg: purePursuitArrowDeg,
+            purePursuitLookaheadM: purePursuitLookaheadM,
             roadOpenL: roadOpenL,
             roadOpenC: roadOpenC,
             roadOpenR: roadOpenR

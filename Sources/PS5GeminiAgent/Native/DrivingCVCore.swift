@@ -6,8 +6,39 @@ public enum DrivingCVCore {
 
     public struct PurePursuitResult: Sendable, Equatable {
         public let detected: Bool
-        public let steer: Double       // -1.0 (left) .. +1.0 (right)
-        public let headingDeg: Double  // -180..+180 deg relative to car nose (|deg|>=125 -> U-turn!)
+        public let steer: Double             // -1.0 (left) .. +1.0 (right)
+        public let headingDeg: Double        // -180..+180 deg relative to car nose arrow (|deg|>=125 -> U-turn!)
+        public let cteM: Double              // Signed Cross-Track Error in meters (+ = route RIGHT of car)
+        public let tangentHeadingDeg: Double // Local route tangent angle relative to car nose arrow
+        public let curvatureAheadDeg: Double // Max upcoming bend angle (near->far->horizon) for pre-corner braking
+        public let arrowHeadingDeg: Double   // Detected minimap player-arrow heading (-180..+180 deg, 0=UP)
+        public let lookaheadDistM: Double    // Effective lookahead distance along route in meters
+
+        public init(
+            detected: Bool,
+            steer: Double,
+            headingDeg: Double,
+            cteM: Double = 0.0,
+            tangentHeadingDeg: Double = 0.0,
+            curvatureAheadDeg: Double = 0.0,
+            arrowHeadingDeg: Double = 0.0,
+            lookaheadDistM: Double = 10.5
+        ) {
+            self.detected = detected
+            self.steer = steer
+            self.headingDeg = headingDeg
+            self.cteM = cteM
+            self.tangentHeadingDeg = tangentHeadingDeg
+            self.curvatureAheadDeg = curvatureAheadDeg
+            self.arrowHeadingDeg = arrowHeadingDeg
+            self.lookaheadDistM = lookaheadDistM
+        }
+    }
+
+    public struct ArrowHeadingResult: Sendable, Equatable {
+        public let detected: Bool
+        public let headingDeg: Double  // -180..+180 deg (0=UP, +90=RIGHT, -90=LEFT)
+        public let confidence: Double  // 0..1 harmonic alignment strength
     }
 
     public struct RoadMaskResult: Sendable, Equatable {
@@ -16,29 +47,268 @@ public enum DrivingCVCore {
         public let openR: Double
     }
 
+    private static func wrapDeg(_ deg: Double) -> Double {
+        var d = deg.truncatingRemainder(dividingBy: 360.0)
+        if d > 180.0 { d -= 360.0 }
+        if d <= -180.0 { d += 360.0 }
+        return d
+    }
+
+    /// Closed-form 3rd-circular-harmonic detector for GTA 6's minimap player triangle arrow (<0.02ms pure CPU).
+    /// Calibrated on real PS5 frames (`v10`, `v6`, `v14`, `bentley`): handles both normal dark-disc/white-arrow
+    /// and inverted light-disc/dark-arrow (wanted search zone), and smoothly unwraps 120° triangle symmetry via `prevArrowDeg`.
+    public static func extractPlayerArrowHeading(
+        bgraBase: UnsafePointer<UInt8>,
+        width w: Int,
+        height h: Int,
+        bytesPerRow: Int,
+        prevArrowDeg: Double = 0.0
+    ) -> ArrowHeadingResult {
+        guard w >= 160, h >= 90 else {
+            return ArrowHeadingResult(detected: false, headingDeg: prevArrowDeg, confidence: 0.0)
+        }
+        let mmX0 = Int(Double(w) * 0.015), mmX1 = min(w, Int(Double(w) * 0.235))
+        let mmY0 = Int(Double(h) * 0.745), mmY1 = min(h, Int(Double(h) * 0.975))
+        let mmW = max(1, mmX1 - mmX0), mmH = max(1, mmY1 - mmY0)
+        let cx0 = mmX0 + Int((Double(mmW) * 0.502).rounded())
+        let cy0 = mmY0 + Int((Double(mmH) * 0.756).rounded())
+        let rBadge = max(4.8, Double(mmH) * 0.050)
+        let half = max(10, Int((rBadge * 2.0).rounded()))
+        let px0 = max(0, cx0 - half), px1 = min(w - 1, cx0 + half)
+        let py0 = max(0, cy0 - half), py1 = min(h - 1, cy0 + half)
+        let pw = px1 - px0 + 1, ph = py1 - py0 + 1
+        guard pw >= 11, ph >= 11 else {
+            return ArrowHeadingResult(detected: false, headingDeg: prevArrowDeg, confidence: 0.0)
+        }
+
+        var gray = [Double](repeating: 0.0, count: pw * ph)
+        for y in 0..<ph {
+            let rowPtr = bgraBase.advanced(by: (py0 + y) * bytesPerRow)
+            for x in 0..<pw {
+                let off = (px0 + x) * 4
+                let b = Double(rowPtr[off])
+                let g = Double(rowPtr[off + 1])
+                let r = Double(rowPtr[off + 2])
+                gray[y * pw + x] = 0.299 * r + 0.587 * g + 0.114 * b
+            }
+        }
+
+        let cxInit = Double(pw) * 0.5
+        let cyInit = Double(ph) * 0.5
+        let rInSq = (rBadge * 0.62) * (rBadge * 0.62)
+        let rRimLoSq = (rBadge * 0.72) * (rBadge * 0.72)
+        let rRimHiSq = (rBadge * 1.06) * (rBadge * 1.06)
+
+        var bestScore = -1e9
+        var bestCx = cxInit
+        var bestCy = cyInit
+        var isDarkDisc = true
+
+        for dy in -3...3 {
+            for dx in -3...3 {
+                let tx = cxInit + Double(dx)
+                let ty = cyInit + Double(dy)
+                var rimCount = 0, rimDark = 0, rimBright = 0, rimSum = 0.0
+                var inCount = 0, inMax = 0.0, inMin = 255.0
+                for y in 0..<ph {
+                    let yDiff = Double(y) - ty
+                    let y2 = yDiff * yDiff
+                    if y2 > rRimHiSq { continue }
+                    for x in 0..<pw {
+                        let xDiff = Double(x) - tx
+                        let d2 = xDiff * xDiff + y2
+                        if d2 > rRimHiSq { continue }
+                        let v = gray[y * pw + x]
+                        if d2 <= rInSq {
+                            inCount += 1
+                            if v > inMax { inMax = v }
+                            if v < inMin { inMin = v }
+                        } else if d2 >= rRimLoSq {
+                            rimCount += 1
+                            rimSum += v
+                            if v < 95.0 { rimDark += 1 }
+                            if v > 195.0 { rimBright += 1 }
+                        }
+                    }
+                }
+                guard inCount >= 6, rimCount >= 10 else { continue }
+                let rimMean = rimSum / Double(rimCount)
+                let sDark = (Double(rimDark) / Double(rimCount)) * 120.0 + (inMax - rimMean)
+                if sDark > bestScore {
+                    bestScore = sDark; bestCx = tx; bestCy = ty; isDarkDisc = true
+                }
+                let sLight = (Double(rimBright) / Double(rimCount)) * 120.0 + (rimMean - inMin)
+                if sLight > bestScore {
+                    bestScore = sLight; bestCx = tx; bestCy = ty; isDarkDisc = false
+                }
+            }
+        }
+
+        let rDiscSq = (rBadge * 0.84) * (rBadge * 0.84)
+        var vMin = 255.0, vMax = 0.0
+        for y in 0..<ph {
+            let yDiff = Double(y) - bestCy
+            let y2 = yDiff * yDiff
+            if y2 > rDiscSq { continue }
+            for x in 0..<pw {
+                let xDiff = Double(x) - bestCx
+                if xDiff * xDiff + y2 <= rDiscSq {
+                    let v = gray[y * pw + x]
+                    if v < vMin { vMin = v }
+                    if v > vMax { vMax = v }
+                }
+            }
+        }
+        guard (vMax - vMin) >= 35.0 else {
+            return ArrowHeadingResult(detected: false, headingDeg: prevArrowDeg, confidence: 0.0)
+        }
+        let vSpan = vMax - vMin
+        var wSum = 0.0, fcxSum = 0.0, fcySum = 0.0
+        for y in 0..<ph {
+            let yDiff = Double(y) - bestCy
+            let y2 = yDiff * yDiff
+            if y2 > rDiscSq { continue }
+            for x in 0..<pw {
+                let xDiff = Double(x) - bestCx
+                if xDiff * xDiff + y2 <= rDiscSq {
+                    let v = gray[y * pw + x]
+                    let fg = isDarkDisc ? (v - vMin) / vSpan : (vMax - v) / vSpan
+                    let wt = max(0.0, min(1.0, (fg - 0.35) / 0.65))
+                    if wt > 0.0 {
+                        wSum += wt
+                        fcxSum += Double(x) * wt
+                        fcySum += Double(y) * wt
+                    }
+                }
+            }
+        }
+        guard wSum >= 2.0 else {
+            return ArrowHeadingResult(detected: false, headingDeg: prevArrowDeg, confidence: 0.0)
+        }
+        let fcx = fcxSum / wSum
+        let fcy = fcySum / wSum
+
+        var c3 = 0.0, s3 = 0.0, wtTot = 0.0
+        for y in 0..<ph {
+            let yDiff = Double(y) - bestCy
+            let y2 = yDiff * yDiff
+            if y2 > rDiscSq { continue }
+            for x in 0..<pw {
+                let xDiff = Double(x) - bestCx
+                if xDiff * xDiff + y2 <= rDiscSq {
+                    let v = gray[y * pw + x]
+                    let fg = isDarkDisc ? (v - vMin) / vSpan : (vMax - v) / vSpan
+                    let wFg = max(0.0, min(1.0, (fg - 0.35) / 0.65))
+                    if wFg > 0.0 {
+                        let ux = Double(x) - fcx
+                        let uy = fcy - Double(y) // +y = UP
+                        let r2 = ux * ux + uy * uy
+                        let ang = atan2(ux, uy)
+                        let wt = wFg * r2
+                        c3 += wt * cos(3.0 * ang)
+                        s3 += wt * sin(3.0 * ang)
+                        wtTot += wt
+                    }
+                }
+            }
+        }
+        let conf = wtTot > 1e-6 ? hypot(c3, s3) / wtTot : 0.0
+        guard conf >= 0.25 else {
+            return ArrowHeadingResult(detected: false, headingDeg: prevArrowDeg, confidence: conf)
+        }
+        let baseDeg = (atan2(s3, c3) * 180.0 / Double.pi) / 3.0 // unique vertex in [-60, +60]
+
+        // Concave-tail dart notch disambiguation across the 3 harmonic candidates {base, base+120, base-120}:
+        // GTA 6's minimap player arrow has a subtle concave tail notch opposite the sharp nose tip.
+        // At native 720p/1080p, sampling the tip, tail-notch center, and left/right rear wings cleanly breaks 120° symmetry!
+        func sampleFg(_ fx: Double, _ fy: Double) -> Double {
+            let ix = max(0, min(pw - 1, Int(fx.rounded())))
+            let iy = max(0, min(ph - 1, Int(fy.rounded())))
+            let v = gray[iy * pw + ix]
+            let fg = isDarkDisc ? (v - vMin) / vSpan : (vMax - v) / vSpan
+            return max(0.0, min(1.0, fg))
+        }
+        var bestCand = baseDeg
+        var bestCombined = -1e9
+        var notchScores: [Double] = []
+        let cands = [wrapDeg(baseDeg - 120.0), wrapDeg(baseDeg), wrapDeg(baseDeg + 120.0)]
+        for cand in cands {
+            let rad = cand * Double.pi / 180.0
+            let ux = sin(rad), uy = -cos(rad) // forward unit vector in image coords (+y down)
+            let rx = cos(rad), ry = sin(rad)  // right unit vector
+            // Tip presence at +0.62*rBadge
+            let tipFg = sampleFg(fcx + ux * rBadge * 0.60, fcy + uy * rBadge * 0.60)
+            // Concave tail notch directly opposite at -0.34*rBadge (center should be LOWER than flanking rear wings!)
+            let notchFg = sampleFg(fcx - ux * rBadge * 0.34, fcy - uy * rBadge * 0.34)
+            let wingLFg = sampleFg(fcx - ux * rBadge * 0.36 - rx * rBadge * 0.30, fcy - uy * rBadge * 0.36 - ry * rBadge * 0.30)
+            let wingRFg = sampleFg(fcx - ux * rBadge * 0.36 + rx * rBadge * 0.30, fcy - uy * rBadge * 0.36 + ry * rBadge * 0.30)
+            let concaveNotch = ((wingLFg + wingRFg) * 0.5 - notchFg) + 0.35 * (tipFg - notchFg)
+            notchScores.append(concaveNotch)
+        }
+        let maxNotch = notchScores.max() ?? 0.0
+        let sortedNotch = notchScores.sorted(by: >)
+        let notchMargin = sortedNotch.count >= 2 ? (sortedNotch[0] - sortedNotch[1]) : 0.0
+        for i in 0..<3 {
+            let cand = cands[i]
+            let temporalDiff = abs(wrapDeg(cand - prevArrowDeg))
+            // Strong concave-notch signal (native 720p/1080p) overrides temporal prior; at blurry 480p temporal continuity dominates!
+            let notchWeight = (notchMargin >= 0.22 && maxNotch >= 0.18) ? 2.4 : 0.55
+            let score = notchWeight * notchScores[i] - (temporalDiff / 120.0)
+            if score > bestCombined {
+                bestCombined = score
+                bestCand = cand
+            }
+        }
+        return ArrowHeadingResult(detected: true, headingDeg: bestCand, confidence: conf)
+    }
+
     /// Connected-component minimap BFS along GTA 6's teal GPS route (96x64 canonical grid).
-    /// Filters out tiny `<28px` / `span < 12px` car/shop icons and uses close `4..11` step lookahead
-    /// so immediate parking-lot exits & 90° corners never get hijacked by parallel streets across a wall.
+    /// Filters out tiny `<28px` / `span < 12px` car/shop icons, compensates for minimap player-arrow rotation,
+    /// and extracts signed Cross-Track Error (`cteM`) + multi-band lookahead curvature (`near / far / horizon`).
     public static func extractPurePursuit(
         bgraBase: UnsafePointer<UInt8>,
         width w: Int,
         height h: Int,
-        bytesPerRow: Int
+        bytesPerRow: Int,
+        prevArrowDeg: Double = 0.0,
+        useArrowCompensation: Bool = false
     ) -> PurePursuitResult {
         guard w >= 160, h >= 90 else {
             return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0)
         }
+        let arrowRes = extractPlayerArrowHeading(
+            bgraBase: bgraBase, width: w, height: h, bytesPerRow: bytesPerRow, prevArrowDeg: prevArrowDeg
+        )
+        let activeArrowDeg = (useArrowCompensation && arrowRes.detected) ? arrowRes.headingDeg : 0.0
+        let activeArrowRad = activeArrowDeg * Double.pi / 180.0
+
         let ppW = 96, ppH = 64
         let ppX0 = Int(Double(w) * 0.015), ppX1 = min(w, Int(Double(w) * 0.235))
         let ppY0 = Int(Double(h) * 0.745), ppY1 = min(h, Int(Double(h) * 0.975))
         let ppSpanW = max(1, ppX1 - ppX0), ppSpanH = max(1, ppY1 - ppY0)
         var tealGrid = [Bool](repeating: false, count: ppW * ppH)
         var tealCount = 0
+        // Bird's-Eye View (BEV) perspective un-tilt warp anchored cleanly at playerY=47 (ZERO shift at player badge!):
+        // Rows above the player (vNorm < vPlayer) gently un-compress vertical & horizontal perspective foreshortening.
+        let vPlayer = 47.0 / Double(ppH - 1)
         for gy in 4..<(ppH - 4) {
-            let py = min(h - 1, ppY0 + (gy * ppSpanH) / ppH)
+            let vNorm = Double(gy) / Double(ppH - 1)
+            let vSrc: Double
+            let horizScale: Double
+            if vNorm < vPlayer {
+                let t = vNorm / vPlayer
+                vSrc = vPlayer * pow(t, 0.96)
+                horizScale = 1.0 - 0.08 * (1.0 - t)
+            } else {
+                vSrc = vNorm
+                horizScale = 1.0
+            }
+            let py = max(0, min(h - 1, ppY0 + Int((vSrc * Double(ppSpanH)).rounded())))
             let rowPtr = bgraBase.advanced(by: py * bytesPerRow)
             for gx in 4..<(ppW - 4) {
-                let px = min(w - 1, ppX0 + (gx * ppSpanW) / ppW)
+                let uCentered = (Double(gx) / Double(ppW - 1)) - 0.5
+                let uSrc = 0.5 + uCentered * horizScale
+                let px = max(0, min(w - 1, ppX0 + Int((uSrc * Double(ppSpanW)).rounded())))
                 let off = px * 4
                 let bv = Int(rowPtr[off])
                 let gv = Int(rowPtr[off + 1])
@@ -50,7 +320,7 @@ public enum DrivingCVCore {
             }
         }
         guard tealCount >= 28 else {
-            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0)
+            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0, arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg)
         }
         let playerX = 48, playerY = 47
         var visited = [Bool](repeating: false, count: ppW * ppH)
@@ -101,7 +371,7 @@ public enum DrivingCVCore {
             }
         }
         guard bestSeedX >= 0 && bestSeedDistSq <= 38 * 38 else {
-            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0)
+            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0, arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg)
         }
         var distGrid = [Int](repeating: -1, count: ppW * ppH)
         distGrid[bestSeedY * ppW + bestSeedX] = 0
@@ -109,19 +379,23 @@ public enum DrivingCVCore {
         queueY.removeAll(keepingCapacity: true)
         queueX.append(bestSeedX); queueY.append(bestSeedY)
         var head = 0
+        var sumSeedX = 0.0, sumSeedY = 0.0, cntSeed = 0
+        var sumTanX = 0.0, sumTanY = 0.0, cntTan = 0
         var sumCloseX = 0.0, sumCloseY = 0.0, cntClose = 0
+        var sumFarX = 0.0, sumFarY = 0.0, cntFar = 0
+        var sumHorX = 0.0, sumHorY = 0.0, cntHor = 0
         var sumBroadX = 0.0, sumBroadY = 0.0, cntBroad = 0
         while head < queueX.count {
             let cx = queueX[head], cy = queueY[head]
             head += 1
             let cd = distGrid[cy * ppW + cx]
-            if cd >= 4 && cd <= 11 {
-                sumCloseX += Double(cx); sumCloseY += Double(cy); cntClose += 1
-            }
-            if cd >= 2 && cd <= 16 {
-                sumBroadX += Double(cx); sumBroadY += Double(cy); cntBroad += 1
-            }
-            if cd >= 18 { continue }
+            if cd <= 2 { sumSeedX += Double(cx); sumSeedY += Double(cy); cntSeed += 1 }
+            if cd >= 2 && cd <= 5 { sumTanX += Double(cx); sumTanY += Double(cy); cntTan += 1 }
+            if cd >= 4 && cd <= 11 { sumCloseX += Double(cx); sumCloseY += Double(cy); cntClose += 1 }
+            if cd >= 10 && cd <= 18 { sumFarX += Double(cx); sumFarY += Double(cy); cntFar += 1 }
+            if cd >= 18 && cd <= 26 { sumHorX += Double(cx); sumHorY += Double(cy); cntHor += 1 }
+            if cd >= 2 && cd <= 16 { sumBroadX += Double(cx); sumBroadY += Double(cy); cntBroad += 1 }
+            if cd >= 26 { continue }
             let nyMin = max(4, cy - 2), nyMax = min(ppH - 5, cy + 2)
             let nxMin = max(4, cx - 2), nxMax = min(ppW - 5, cx + 2)
             for ny in nyMin...nyMax {
@@ -135,6 +409,8 @@ public enum DrivingCVCore {
                 }
             }
         }
+        let sx = cntSeed >= 1 ? sumSeedX / Double(cntSeed) : Double(bestSeedX)
+        let sy = cntSeed >= 1 ? sumSeedY / Double(cntSeed) : Double(bestSeedY)
         let lx: Double
         let ly: Double
         if cntClose >= 3 {
@@ -146,9 +422,45 @@ public enum DrivingCVCore {
         }
         let vx = lx - Double(playerX)
         let vy = Double(playerY) - ly
-        let hdgDeg = atan2(vx, vy) * 180.0 / Double.pi
+        let mapNearDeg = atan2(vx, vy) * 180.0 / Double.pi
+        let hdgDeg = wrapDeg(mapNearDeg - activeArrowDeg)
         let steer = max(-1.0, min(1.0, hdgDeg / 65.0))
-        return PurePursuitResult(detected: true, steer: steer, headingDeg: hdgDeg)
+        let lookaheadDistM = max(4.5, hypot(vx, vy) * 1.50)
+
+        // Signed Cross-Track Error relative to player arrow (+ = route RIGHT of car)
+        let exPx = sx - Double(playerX)
+        let eyPx = Double(playerY) - sy
+        let ctePx = exPx * cos(activeArrowRad) - eyPx * sin(activeArrowRad)
+        let cteM = ctePx * 1.50
+
+        // Multi-band route tangent & upcoming curvature (near -> far -> horizon) for "Slow In, Fast Out"
+        let tx = cntTan >= 2 ? (sumTanX / Double(cntTan)) : lx
+        let ty = cntTan >= 2 ? (sumTanY / Double(cntTan)) : ly
+        let seg1Deg = atan2(tx - sx, sy - ty) * 180.0 / Double.pi
+        let tangentHdgDeg = wrapDeg(seg1Deg - activeArrowDeg)
+
+        var curvAheadDeg = 0.0
+        if cntFar >= 3 {
+            let fx = sumFarX / Double(cntFar), fy = sumFarY / Double(cntFar)
+            let seg2Deg = atan2(fx - lx, ly - fy) * 180.0 / Double.pi
+            curvAheadDeg = max(curvAheadDeg, abs(wrapDeg(seg2Deg - seg1Deg)))
+            if cntHor >= 3 {
+                let hx = sumHorX / Double(cntHor), hy = sumHorY / Double(cntHor)
+                let seg3Deg = atan2(hx - fx, fy - hy) * 180.0 / Double.pi
+                curvAheadDeg = max(curvAheadDeg, abs(wrapDeg(seg3Deg - seg2Deg)))
+            }
+        }
+
+        return PurePursuitResult(
+            detected: true,
+            steer: steer,
+            headingDeg: hdgDeg,
+            cteM: cteM,
+            tangentHeadingDeg: tangentHdgDeg,
+            curvatureAheadDeg: curvAheadDeg,
+            arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg,
+            lookaheadDistM: lookaheadDistM
+        )
     }
 
     /// Miami golden-hour & shaded asphalt drivable-surface detector (160x90 lower driving apron).

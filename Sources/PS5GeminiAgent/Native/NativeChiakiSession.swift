@@ -5946,6 +5946,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 purePursuitDetected: liveCV.purePursuitDetected,
                 purePursuitSteer: liveCV.purePursuitSteer,
                 purePursuitHeadingDeg: liveCV.purePursuitHeadingDeg,
+                purePursuitCteM: liveCV.purePursuitCteM,
+                purePursuitTangentDeg: liveCV.purePursuitTangentDeg,
+                purePursuitCurvatureDeg: liveCV.purePursuitCurvatureDeg,
+                purePursuitArrowDeg: liveCV.purePursuitArrowDeg,
+                purePursuitLookaheadM: liveCV.purePursuitLookaheadM,
                 roadOpenL: liveCV.roadOpenL,
                 roadOpenC: liveCV.roadOpenC,
                 roadOpenR: liveCV.roadOpenR

@@ -457,10 +457,15 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let compassHeadingDeg: Double
     public let compassCardinal: String
     public let compassCardinalX: Double
-    // 60Hz Offline-Calibrated Pure Pursuit (connected minimap BFS) + Miami Drivable Asphalt Road Mask
+    // 60Hz Offline-Calibrated Pure Pursuit (connected minimap BFS) + Stanley CTE + Arrow Heading + Miami Drivable Asphalt Road Mask
     public let purePursuitDetected: Bool
     public let purePursuitSteer: Double       // -1.0 (left) .. +1.0 (right) along connected teal path
     public let purePursuitHeadingDeg: Double  // -180..+180 deg relative to car nose (|deg|>=125 -> U-turn!)
+    public let purePursuitCteM: Double        // Signed Cross-Track Error in meters (+ = route RIGHT of car)
+    public let purePursuitTangentDeg: Double  // Local route tangent heading relative to car nose
+    public let purePursuitCurvatureDeg: Double // Upcoming bend angle (near->far->horizon) for pre-corner braking
+    public let purePursuitArrowDeg: Double    // Minimap player triangle arrow heading (-180..+180 deg, 0=UP)
+    public let purePursuitLookaheadM: Double  // Lookahead distance along route in meters
     public let roadOpenL: Double              // 0..1 lower-band smooth asphalt fraction (left)
     public let roadOpenC: Double              // 0..1 lower-band smooth asphalt fraction (ahead of hood)
     public let roadOpenR: Double              // 0..1 lower-band smooth asphalt fraction (right)
@@ -516,6 +521,11 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         purePursuitDetected: Bool = false,
         purePursuitSteer: Double = 0.0,
         purePursuitHeadingDeg: Double = 0.0,
+        purePursuitCteM: Double = 0.0,
+        purePursuitTangentDeg: Double = 0.0,
+        purePursuitCurvatureDeg: Double = 0.0,
+        purePursuitArrowDeg: Double = 0.0,
+        purePursuitLookaheadM: Double = 10.5,
         roadOpenL: Double = 0.35,
         roadOpenC: Double = 0.35,
         roadOpenR: Double = 0.35
@@ -570,6 +580,11 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.purePursuitDetected = purePursuitDetected
         self.purePursuitSteer = purePursuitSteer
         self.purePursuitHeadingDeg = purePursuitHeadingDeg
+        self.purePursuitCteM = purePursuitCteM
+        self.purePursuitTangentDeg = purePursuitTangentDeg
+        self.purePursuitCurvatureDeg = purePursuitCurvatureDeg
+        self.purePursuitArrowDeg = purePursuitArrowDeg
+        self.purePursuitLookaheadM = purePursuitLookaheadM
         self.roadOpenL = roadOpenL
         self.roadOpenC = roadOpenC
         self.roadOpenR = roadOpenR
