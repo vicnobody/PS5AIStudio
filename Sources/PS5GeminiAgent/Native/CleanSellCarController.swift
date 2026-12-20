@@ -43,10 +43,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let w: Double
         public let h: Double
         public let confidence: Double
+        public let isCommercialTruck: Bool
         public var cx: Double { x + w * 0.5 }
         public var y2: Double { y + h }
-        public init(x: Double, y: Double, w: Double, h: Double, confidence: Double) {
-            self.x = x; self.y = y; self.w = w; self.h = h; self.confidence = confidence
+        public init(x: Double, y: Double, w: Double, h: Double, confidence: Double, isCommercialTruck: Bool = false) {
+            self.x = x; self.y = y; self.w = w; self.h = h; self.confidence = confidence; self.isCommercialTruck = isCommercialTruck
         }
     }
 
@@ -927,16 +928,23 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Prune 5-second rolling spatial memory of recently seen vehicles!
         recentSeenCars.removeAll { (input.nowTs - $0.ts) > 5.0 }
 
-        // Priority 4: Track & approach best non-blacklisted parked vehicle (ignore giant static semi-trailers & low-conf trailer-house windows!)
+        // Priority 4: Track & approach best non-blacklisted passenger vehicle (ignore giant semi-trailers, tall box trucks & wall-window false positives!)
         let bestCar = input.vehicles
             .filter { v in
                 let isGiantSemiTrailer = (v.w >= 0.52 && v.h >= 0.42 && v.y < 0.22)
+                let isTallCommercialBoxTruck = (v.isCommercialTruck && (v.h >= 0.28 || v.h > v.w * 0.85))
                 let isWallWindowFalsePositive = (v.confidence < 0.54 && (v.y < 0.25 || v.h >= 0.45))
-                return !isGiantSemiTrailer && !isWallWindowFalsePositive
+                return !isGiantSemiTrailer && !isTallCommercialBoxTruck && !isWallWindowFalsePositive
                     && v.confidence >= 0.40 && v.w >= 0.08 && v.y2 >= 0.44
                     && !blacklistedSectors.contains(where: { abs($0.cx - v.cx) < 0.22 })
             }
-            .max(by: { ($0.w * $0.h) < ($1.w * $1.h) })
+            .max(by: { a, b in
+                // C65: Strictly prefer sellable passenger cars (`car`) over pickups (`truck`) when both are visible!
+                if a.isCommercialTruck != b.isCommercialTruck {
+                    return a.isCommercialTruck && !b.isCommercialTruck
+                }
+                return (a.w * a.h) < (b.w * b.h)
+            })
 
         if let car = bestCar {
             // Record genuine high-confidence ground vehicles in 5-second short-term spatial memory (never store low-conf wall/window flickers!)

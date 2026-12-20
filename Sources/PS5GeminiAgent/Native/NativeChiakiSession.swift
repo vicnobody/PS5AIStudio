@@ -6113,7 +6113,15 @@ public final class NativePS5StudioModel: ObservableObject {
             )
             let cleanVehicles: [CleanSellCarController.VehicleBox] = lastANE.detectedObjects.compactMap { obj in
                 guard obj.isVehicle else { return nil }
-                return CleanSellCarController.VehicleBox(x: obj.x, y: obj.y, w: obj.w, h: obj.h, confidence: obj.confidence)
+                let lbl = obj.label.lowercased()
+                if cleanSellCarController.phase == .findCar && (lbl == "bus" || lbl == "train") {
+                    return nil
+                }
+                let isTruckFlag = (cleanSellCarController.phase == .findCar) && (lbl == "truck")
+                return CleanSellCarController.VehicleBox(
+                    x: obj.x, y: obj.y, w: obj.w, h: obj.h,
+                    confidence: obj.confidence, isCommercialTruck: isTruckFlag
+                )
             }
             // Keep 3Hz native GTA 6 Door-Prompt, Vehicle-Name & Passenger-Seat ("換座位 →") OCR alive!
             let needBottomBandOCR = (cleanSellCarController.phase == .findCar && cleanVehicles.contains(where: { $0.w >= 0.20 }))

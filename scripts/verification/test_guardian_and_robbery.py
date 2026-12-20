@@ -2802,6 +2802,38 @@ do {
     results.append(TestRes(id: "C64", title: "鏡頭仰視天空自動回正：連看藍天/全100%深度 1.2s 自動下壓右搖桿 (ry=+18000) 恢復路面視野尋車", passed: pitchedDown, detail: "pitchedDown=\(pitchedDown)"))
 }
 
+// =========================================================================
+// C65: Ignore Tall Commercial Box/Semi Trucks & Strictly Prefer Passenger Cars
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    let boxTruck = CleanSellCarController.VehicleBox(x: 0.30, y: 0.26, w: 0.34, h: 0.38, confidence: 0.85, isCommercialTruck: true)
+    let sedanRight = CleanSellCarController.VehicleBox(x: 0.72, y: 0.50, w: 0.18, h: 0.18, confidence: 0.78, isCommercialTruck: false)
+    // 1) Box truck alone -> MUST ignore (stay .exploreFindCar)!
+    let o1 = ctrl.step(CleanSellCarController.Input(
+        nowTs: 10.0, dt: 0.1, vehicles: [boxTruck],
+        characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+        vlmObservation: "站在貨運場", ocrLines: [], depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.80,
+        frontCollisionRisk: false, motionEnergy: 0.02, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    // 2) Small pickup (left) + passenger sedan (right) -> MUST steer RIGHT toward the passenger sedan!
+    let smallPickup = CleanSellCarController.VehicleBox(x: 0.10, y: 0.48, w: 0.24, h: 0.18, confidence: 0.88, isCommercialTruck: true)
+    let o2 = ctrl.step(CleanSellCarController.Input(
+        nowTs: 10.2, dt: 0.1, vehicles: [smallPickup, sedanRight],
+        characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+        vlmObservation: "站在街道上", ocrLines: [], depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.80,
+        frontCollisionRisk: false, motionEnergy: 0.02, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let ignoredBoxTruck = (o1.intentStage == .exploreFindCar)
+    let preferredSedan = (o2.intentStage == .approachCarDoor && o2.lx > 0)
+    let ok = ignoredBoxTruck && preferredSedan
+    results.append(TestRes(id: "C65", title: "商用大貨車/廂型車過濾與轎車優先：拒追噴漆店不收的高車身貨車，同框時優先鎖定可賣轎車/休旅車", passed: ok, detail: "ignoredBox=\(ignoredBoxTruck) preferSedan=\(preferredSedan)(lx=\(o2.lx))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
