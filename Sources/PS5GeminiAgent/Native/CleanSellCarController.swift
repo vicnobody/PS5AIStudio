@@ -310,6 +310,8 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var triangleAttemptsOnCar: Int = 0
     private var blacklistedSectors: [(cx: Double, expiresAt: TimeInterval)] = []
     private var cameraLiftUntil: TimeInterval = 0
+    private var cameraPitchDownUntil: TimeInterval = 0
+    private var skyLookAcc: Double = 0
     private var walkAwayUntil: TimeInterval = 0
     private var avoidWallDir: Double = 1.0
     private var avoidWallUntil: TimeInterval = 0
@@ -409,6 +411,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         triangleAttemptsOnCar = 0
         blacklistedSectors.removeAll()
         cameraLiftUntil = 0
+        cameraPitchDownUntil = 0
+        skyLookAcc = 0
         walkAwayUntil = 0
         avoidWallDir = 1.0
         avoidWallUntil = 0
@@ -796,6 +800,38 @@ public final class CleanSellCarController: @unchecked Sendable {
                 holdCross: true, phase: .findCar,
                 statusZh: "📷 [Clean] 視角回正並離開原車"
             )
+        }
+
+        // C64: Auto-level sky-pitched camera (e.g. after squeezing under an overpass/semi-trailer so Depth3D reads 100/100/100% sky
+        // or VLM sees "面向天空/藍天" with zero visible vehicles -> pitch R-stick DOWN to restore street-level horizon!)
+        if input.nowTs < cameraPitchDownUntil {
+            return Output(
+                lx: 0, ly: -22000, rx: 0, ry: 18000,
+                holdCross: false, phase: .findCar,
+                statusZh: "📷 [Clean] 偵測鏡頭仰視天空 → 下壓右搖桿(R)回正路面水平視角",
+                intentStage: .exploreFindCar
+            )
+        }
+        let lookingAtSky = input.vehicles.isEmpty && (
+            (input.depthOpenL >= 0.95 && input.depthOpenC >= 0.95 && input.depthOpenR >= 0.95)
+            || input.vlmObservation.contains("面向天空")
+            || input.vlmObservation.contains("藍天")
+            || input.vlmObservation.contains("蓝天")
+        )
+        if lookingAtSky {
+            skyLookAcc += dt
+            if skyLookAcc >= 1.2 {
+                skyLookAcc = 0
+                cameraPitchDownUntil = input.nowTs + 0.65
+                return Output(
+                    lx: 0, ly: -22000, rx: 0, ry: 18000,
+                    holdCross: false, phase: .findCar,
+                    statusZh: "📷 [Clean] 偵測鏡頭仰視天空 → 下壓右搖桿(R)回正路面水平視角",
+                    intentStage: .exploreFindCar
+                )
+            }
+        } else {
+            skyLookAcc = 0
         }
 
         // Priority 1: Locked door prompt ("△ 複製鑰匙 / △ 勾門鎖 / □ 破窗") -> HOLD △ continuously for 1.05s before entering `.unlockDoor`!

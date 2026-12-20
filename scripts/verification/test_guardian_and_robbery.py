@@ -2778,6 +2778,30 @@ do {
     results.append(TestRes(id: "C63", title: "地圖標記完成後絕不誤退回點火棄車：舊版自動搜圖限 driveToDropOff 觸發，且恢復駕駛立即鎖定引擎已發動", passed: ok, detail: "noHotwire=\(!enteredHotwire) legacyGated=\(legacyGated) coversStart=\(resumeCoversStartEngine)"))
 }
 
+// =========================================================================
+// C64: Auto-Level Sky-Pitched Camera (Depth 100/100/100% or VLM "面向天空")
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    var pitchedDown = false
+    for i in 0..<18 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 10.0 + Double(i) * 0.1, dt: 0.1, vehicles: [],
+            characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.40,
+            vlmObservation: "玩家角色站在街道上，面向天空，背景是清澈的蓝天", ocrLines: [],
+            depthOpenL: 1.0, depthOpenC: 1.0, depthOpenR: 1.0, frontCollisionRisk: false,
+            motionEnergy: 0.02, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ry >= 15000 && o.phase == .findCar {
+            pitchedDown = true
+            break
+        }
+    }
+    results.append(TestRes(id: "C64", title: "鏡頭仰視天空自動回正：連看藍天/全100%深度 1.2s 自動下壓右搖桿 (ry=+18000) 恢復路面視野尋車", passed: pitchedDown, detail: "pitchedDown=\(pitchedDown)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
