@@ -3108,6 +3108,104 @@ do {
     results.append(TestRes(id: "C74_SEAT", title: "駕車階段偵測副駕駛座「換座位 →」即時按十字鍵右(→)滑入駕駛座", passed: seatOK, detail: "tapDpadRight=\(oSeat.tapDpadRight) r2=\(oSeat.r2) phase=\(oSeat.phase.rawValue)"))
 }
 
+// C75_QTE: Carjacking & Police Pull-Out □ Struggle QTE across ALL phases (15Hz alternating taps!)
+do {
+    let ctrlQ = CleanSellCarController()
+    ctrlQ.resumeDrivingAfterMap(nowTs: 0.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var sawOn = false
+    var sawOff = false
+    for i in 0..<8 {
+        let o = ctrlQ.step(CleanSellCarController.Input(
+            nowTs: 1.0 + Double(i) * 0.016, dt: 0.016, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "警察正在拉開車門", ocrLines: [], depthOpenL: 0.6, depthOpenC: 0.6, depthOpenR: 0.6,
+            frontCollisionRisk: false, motionEnergy: 0.01, ringGlow: 0.0, gpsDetected: true, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: 200.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 1, policeZoneRatio: 0.1, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            squarePinkRatio: 0.014, takingDamage: true
+        ))
+        if o.isSquareQTEActive && o.tapSquare { sawOn = true }
+        if o.isSquareQTEActive && !o.tapSquare { sawOff = true }
+    }
+    let noFalseSmash = !CleanSellCarController.isStruggleSquareQTE(
+        ocrLines: ["長按 □ 破窗"], vlmObservation: "", squarePinkRatio: 0.02, takingDamage: false, wantedStars: 0, ringGlow: 0.0, isStandingOut: true, phase: .findCar
+    )
+    let allowCarjackGuard = QTEIgnitionAndSafetyPolicy.allowSquareQTE(
+        goalMode: "sell_car", sinceCarEnterTriangleSec: 3.0, takingDamage: true, squarePinkRatio: 0.014, inCooldown: false
+    )
+    let ok = sawOn && sawOff && noFalseSmash && allowCarjackGuard
+    results.append(TestRes(id: "C75_QTE", title: "搶車/被警察拉下車 □ 掙脫 QTE 全階段偵測（15Hz 連按 □＋解除 20s 封鎖＋不誤判破窗）", passed: ok, detail: "sawOn=\(sawOn) sawOff=\(sawOff) noFalseSmash=\(noFalseSmash) allowGuard=\(allowCarjackGuard)"))
+}
+
+// C75_WATER_LADDER: In-water self-awareness + ladder climb-out + proactive water hazard avoidance
+do {
+    let ctrlW = CleanSellCarController()
+    var climbedInWater = false
+    for i in 0..<15 {
+        let o = ctrlW.step(CleanSellCarController.Input(
+            nowTs: Double(i) * 0.066, dt: 0.066, vehicles: [], characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.35,
+            vlmObservation: "在水裡游泳靠近牆面梯子", ocrLines: [], depthOpenL: 0.4, depthOpenC: 0.5, depthOpenR: 0.7,
+            frontCollisionRisk: false, motionEnergy: 0.02, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.3,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            waterPct: 0.55, waterAheadHazard: true, hasLadderHint: true
+        ))
+        if o.isInWater && o.ladderDetected && o.tapSquare { climbedInWater = true }
+    }
+    let ctrlDry = CleanSellCarController()
+    let oWarn = ctrlDry.step(CleanSellCarController.Input(
+        nowTs: 1.0, dt: 0.066, vehicles: [], characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.35,
+        vlmObservation: "運河邊行走", ocrLines: [], depthOpenL: 0.20, depthOpenC: 0.65, depthOpenR: 0.85,
+        frontCollisionRisk: false, motionEnergy: 0.02, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        waterPct: 0.28, waterAheadHazard: true, hasLadderHint: false
+    ))
+    let avoidedWater = !oWarn.isInWater && oWarn.lx > 20000
+    let ok = climbedInWater && avoidedWater
+    results.append(TestRes(id: "C75_WATER_LADDER", title: "水域自我感知（判斷是否在水裡＋前方避水）＋岸邊梯子自動按 □ 攀爬", passed: ok, detail: "climbedInWater=\(climbedInWater) avoidedWater=\(avoidedWater)(lx:\(oWarn.lx))"))
+}
+
+// C75_REV_SKY: Cloudy white-sky auto-leveling + wall-aware reverse sign (never flips back into <25% wall!)
+do {
+    let ctrlSky = CleanSellCarController()
+    var pitchedDown = false
+    for i in 0..<25 {
+        let o = ctrlSky.step(CleanSellCarController.Input(
+            nowTs: Double(i) * 0.066, dt: 0.066, vehicles: [], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "畫面中央有一個白色小圓點", ocrLines: [], depthOpenL: 0.92, depthOpenC: 0.89, depthOpenR: 0.85,
+            frontCollisionRisk: false, motionEnergy: 0.01, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ry > 15000 { pitchedDown = true; break }
+    }
+    let ctrlRev = CleanSellCarController()
+    ctrlRev.resumeDrivingAfterMap(nowTs: 0.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var revAttempt2LX: Int16 = 0
+    var revStarts = 0
+    var wasRev = false
+    for i in 0..<180 {
+        let o = ctrlRev.step(CleanSellCarController.Input(
+            nowTs: 1.0 + Double(i) * 0.066, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "靠牆受阻", ocrLines: [], depthOpenL: 0.15, depthOpenC: 0.20, depthOpenR: 0.83,
+            frontCollisionRisk: true, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        let isRevNow = o.l2 >= 180
+        if isRevNow && !wasRev {
+            revStarts += 1
+            if revStarts == 2 { revAttempt2LX = o.lx; break }
+        }
+        wasRev = isRevNow
+    }
+    let revKeptAwayFromWall = (revStarts >= 2 && revAttempt2LX < -20000)
+    let ok = pitchedDown && revKeptAwayFromWall
+    results.append(TestRes(id: "C75_REV_SKY", title: "白雲天空仰角自動壓平＋貼牆第2次倒車保持遠離牆面不盲目反轉撞牆", passed: ok, detail: "pitchedDown=\(pitchedDown) rev2LX=\(revAttempt2LX)(starts:\(revStarts))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
@@ -3183,6 +3281,24 @@ with tempfile.TemporaryDirectory() as td:
         "title": "根治駕車誤按 btn=r3+triangle 彈下車（非侵入式雙按 R3＋sell_car 單一主控隔離＋清除殘留 △）",
         "passed": bool(c74_r3_non_manual and c74_single_owner),
         "detail": f"nonManualR3={c74_r3_non_manual} singleOwnerIsolation={c74_single_owner}",
+    })
+    # C75_HUD: 1280x720 Unified 4-Pane Diagnostic Composite Proof Video (Gameplay+Wall Shapes+Car Boxes+Depth Heatmap+2D BEV Radar+Telemetry)
+    comp_src = (NATIVE / "ProofHUDCompositor.swift").read_text(encoding="utf-8")
+    hud_wired = (
+        "ProofHUDCompositor.render(" in tuning_src
+        and "ProofHUDCompositor.defaultWidth" in sess_src
+        and "ProofCompositeOverlaySnapshot(" in sess_src
+        and "[WALL SHAPE]" in comp_src
+        and "[CAR BOX]" in comp_src
+        and "2D BEV CORRIDOR & OBSTACLE RADAR" in comp_src
+        and "🌊 WATER (IN WATER)" in comp_src
+        and "🥊 [QTE]" in comp_src
+    )
+    data.append({
+        "id": "C75_HUD",
+        "title": "佐證影片 1280×720 四窗格即時合成（實機＋牆面輪廓形狀＋車輛方塊＋深度熱圖＋2D BEV雷達/水域/梯子＋決策/按鍵/□QTE）",
+        "passed": bool(hud_wired),
+        "detail": f"hudCompositorWired={hud_wired}",
     })
     print("=" * 78)
     print("PS5AIStudio 守護迴圈／現金 OCR／VLM 地圖回歸測試報告（G1–G9）")

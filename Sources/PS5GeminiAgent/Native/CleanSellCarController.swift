@@ -108,6 +108,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let fsdSafeSpeedCap: Double
         public let fsdBrake: Double
         public let fsdMinCorridorDistM: Double
+        // C75: Carjacking / Police Pull-Out □ Struggle QTE + Water & Ladder Self-Awareness
+        public let squarePinkRatio: Double
+        public let takingDamage: Bool
+        public let waterPct: Double
+        public let waterAheadHazard: Bool
+        public let hasLadderHint: Bool
 
         public init(
             nowTs: TimeInterval,
@@ -157,7 +163,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             bevPlanBlockedAhead: Bool = false,
             fsdSafeSpeedCap: Double = 1.0,
             fsdBrake: Double = 0.0,
-            fsdMinCorridorDistM: Double = 40.0
+            fsdMinCorridorDistM: Double = 40.0,
+            squarePinkRatio: Double = 0.0,
+            takingDamage: Bool = false,
+            waterPct: Double = 0.0,
+            waterAheadHazard: Bool = false,
+            hasLadderHint: Bool = false
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -207,6 +218,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.fsdSafeSpeedCap = fsdSafeSpeedCap
             self.fsdBrake = fsdBrake
             self.fsdMinCorridorDistM = fsdMinCorridorDistM
+            self.squarePinkRatio = squarePinkRatio
+            self.takingDamage = takingDamage
+            self.waterPct = waterPct
+            self.waterAheadHazard = waterAheadHazard
+            self.hasLadderHint = hasLadderHint
         }
     }
 
@@ -234,6 +250,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let requestMapDropOff: Bool
         public let isInVehicle: Bool
         public let isLockpicking: Bool
+        public let isSquareQTEActive: Bool
+        public let isInWater: Bool
+        public let ladderDetected: Bool
         public let intentStage: CleanIntentStage
 
         public init(
@@ -260,6 +279,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             requestMapDropOff: Bool = false,
             isInVehicle: Bool = false,
             isLockpicking: Bool = false,
+            isSquareQTEActive: Bool = false,
+            isInWater: Bool = false,
+            ladderDetected: Bool = false,
             intentStage: CleanIntentStage? = nil
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -270,6 +292,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
             self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
+            self.isSquareQTEActive = isSquareQTEActive
+            self.isInWater = isInWater
+            self.ladderDetected = ladderDetected
             if let explicitStage = intentStage {
                 self.intentStage = explicitStage
             } else if tapCircle {
@@ -373,6 +398,14 @@ public final class CleanSellCarController: @unchecked Sendable {
     public var hasMarkedSprayShop: Bool { hasMarkedSprayShopThisVehicle }
     private var lastCircleMenuEscapeAt: TimeInterval = -999.0
     private var circleMenuHoldUntil: TimeInterval = 0
+    // C75: Carjacking / Police Pull-Out □ Struggle QTE State (15Hz alternating discrete taps!)
+    private var squareQTEStartedAt: TimeInterval = 0
+    private var squareQTEActiveUntil: TimeInterval = 0
+    private var squareQTECooldownUntil: TimeInterval = 0
+    private var squareQTETick: Int = 0
+    public private(set) var lastIsInWater: Bool = false
+    public private(set) var lastLadderDetected: Bool = false
+    public private(set) var lastSquareQTEActive: Bool = false
     private var lastSeatSwitchAt: TimeInterval = -999.0
     private var seatSwitchHoldUntil: TimeInterval = 0
     private var triedSeatSwitchFallback: Bool = false
@@ -477,6 +510,13 @@ public final class CleanSellCarController: @unchecked Sendable {
         hasMarkedSprayShopThisVehicle = false
         lastCircleMenuEscapeAt = -999.0
         circleMenuHoldUntil = 0
+        squareQTEStartedAt = 0
+        squareQTEActiveUntil = 0
+        squareQTECooldownUntil = 0
+        squareQTETick = 0
+        lastIsInWater = false
+        lastLadderDetected = false
+        lastSquareQTEActive = false
     }
 
     /// Preserves `.driveToDropOff` state and 150s map cooldown when `VLMMapSearch` confirms a Pay 'n' Spray waypoint and resumes AI!
@@ -629,6 +669,64 @@ public final class CleanSellCarController: @unchecked Sendable {
             || lower.contains("gta+") || lower.contains("gta +")
     }
 
+    /// Detects carjacking / police pull-out □ struggle QTE prompts via OCR, VLM, or pink □ indicator!
+    public static func isStruggleSquareQTE(
+        ocrLines: [String],
+        vlmObservation: String,
+        squarePinkRatio: Double,
+        takingDamage: Bool,
+        wantedStars: Int,
+        ringGlow: Double,
+        isStandingOut: Bool,
+        phase: Phase
+    ) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        let lower = joined.lowercased()
+        let vlmLower = vlmObservation.lowercased()
+        // Never mistake locked-door smash/lockpick or seat-switch prompts for a struggle QTE!
+        if joined.contains("破窗") || joined.contains("勾門鎖") || joined.contains("複製鑰匙") || joined.contains("換座位") {
+            return false
+        }
+        let ocrStruggle = joined.contains("掙脫") || joined.contains("反擊") || joined.contains("連按")
+            || joined.contains("狂按") || joined.contains("推開") || joined.contains("抵抗")
+            || joined.contains("拉出") || joined.contains("逃脫")
+            || lower.contains("break free") || lower.contains("struggle") || lower.contains("resist") || lower.contains("mash square")
+        let vlmStruggle = vlmObservation.contains("掙脫") || vlmObservation.contains("拉出")
+            || vlmObservation.contains("扭打") || vlmObservation.contains("按方塊")
+            || vlmObservation.contains("狂按") || vlmLower.contains("struggle") || vlmLower.contains("pulled out")
+        // Visual pink □ button pulse (works during BOTH carjacking and police pull-out even when in/near vehicle!)
+        let pinkStruggle = squarePinkRatio >= 0.010 && ringGlow < 0.015 && (
+            takingDamage
+            || wantedStars >= 1
+            || (phase == .driveToDropOff && isStandingOut)
+            || squarePinkRatio >= 0.018
+        )
+        return ocrStruggle || vlmStruggle || pinkStruggle
+    }
+
+    /// Detects ladders on walls/obstacles via OCR, VLM, or explicit vision hint.
+    public static func detectLadder(ocrLines: [String], vlmObservation: String, hasLadderHint: Bool) -> Bool {
+        if hasLadderHint { return true }
+        let joined = ocrLines.joined(separator: " ")
+        let lower = joined.lowercased()
+        return joined.contains("梯子") || joined.contains("爬梯") || joined.contains("攀爬")
+            || lower.contains("ladder") || lower.contains("climb")
+            || vlmObservation.contains("梯子") || vlmObservation.contains("爬梯")
+    }
+
+    /// Detects whether protagonist is currently in water (swimming / submerged / canal / ocean).
+    public static func detectInWater(ocrLines: [String], vlmObservation: String, waterPct: Double, isDriving: Bool) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        if joined.contains("潛水") || joined.contains("上浮") || joined.contains("游泳") {
+            return true
+        }
+        if vlmObservation.contains("游泳") || vlmObservation.contains("水裡") || vlmObservation.contains("水中")
+            || vlmObservation.contains("海裡") || vlmObservation.contains("水面") {
+            return true
+        }
+        return !isDriving && waterPct >= 0.42
+    }
+
     // MARK: - Main 60Hz Step
 
     public func step(_ input: Input) -> Output {
@@ -640,6 +738,59 @@ public final class CleanSellCarController: @unchecked Sendable {
         let standingOut = Self.isStandingOutside(input)
         let egoCar = Self.hasCenteredEgoVehicle(input.vehicles)
         let vlmDrv = Self.isVLMDriving(input.vlmObservation)
+        let inWaterNow = Self.detectInWater(
+            ocrLines: input.ocrLines,
+            vlmObservation: input.vlmObservation,
+            waterPct: input.waterPct,
+            isDriving: (phase == .driveToDropOff && !standingOut)
+        )
+        let ladderNow = Self.detectLadder(
+            ocrLines: input.ocrLines,
+            vlmObservation: input.vlmObservation,
+            hasLadderHint: input.hasLadderHint
+        )
+        lastIsInWater = inWaterNow
+        lastLadderDetected = ladderNow
+
+        // P0 C75: Carjacking / Police Pull-Out □ Struggle QTE — Works Across ALL Phases (never blocked by boarding window!)
+        let triggerSquareQTE = (input.nowTs >= squareQTECooldownUntil) && Self.isStruggleSquareQTE(
+            ocrLines: input.ocrLines,
+            vlmObservation: input.vlmObservation,
+            squarePinkRatio: input.squarePinkRatio,
+            takingDamage: input.takingDamage,
+            wantedStars: input.wantedStars,
+            ringGlow: input.ringGlow,
+            isStandingOut: standingOut,
+            phase: phase
+        )
+        if triggerSquareQTE {
+            if squareQTEStartedAt <= 0 {
+                squareQTEStartedAt = input.nowTs
+                squareQTETick = 0
+            }
+            squareQTEActiveUntil = max(squareQTEActiveUntil, input.nowTs + 1.10)
+        }
+        let squareQTEElapsed = squareQTEStartedAt > 0 ? (input.nowTs - squareQTEStartedAt) : 0.0
+        if input.nowTs < squareQTEActiveUntil && squareQTEElapsed <= 4.5 {
+            squareQTETick += 1
+            let pulseSquare = ((squareQTETick / 2) % 2) == 0 // ~15Hz crisp discrete □ taps (2 ticks ON / 2 ticks OFF)
+            lastSquareQTEActive = true
+            return Output(
+                tapSquare: pulseSquare,
+                phase: phase,
+                statusZh: String(format: "🥊 [Clean] 偵測搶車/警察拉人 □ 掙脫 QTE → 15Hz 狂按 □ (%.1fs・粉紅=%.1f%%)", squareQTEElapsed, input.squarePinkRatio * 100.0),
+                isInVehicle: (phase == .driveToDropOff && !standingOut),
+                isLockpicking: true,
+                isSquareQTEActive: true,
+                isInWater: inWaterNow,
+                ladderDetected: ladderNow
+            )
+        } else if squareQTEStartedAt > 0 {
+            squareQTEStartedAt = 0
+            squareQTEActiveUntil = 0
+            squareQTECooldownUntil = input.nowTs + 2.5
+        }
+        lastSquareQTEActive = false
 
         // Accidental Pause / Photo Mode / GTA+ Store escape guard: cleanly tap ○ (0.28s) instead of pressing ×!
         if input.nowTs < circleMenuHoldUntil {
@@ -819,8 +970,10 @@ public final class CleanSellCarController: @unchecked Sendable {
                 intentStage: .exploreFindCar
             )
         }
+        // C75: Also catch bright cloudy white-sky pitch-up (`L>=0.82 && C>=0.85 && R>=0.82 && !characterDetected && vehicles.isEmpty`)!
         let lookingAtSky = input.vehicles.isEmpty && (
             (input.depthOpenC >= 0.96 && max(input.depthOpenL, input.depthOpenR) >= 0.95)
+            || (!input.characterDetected && input.depthOpenL >= 0.82 && input.depthOpenC >= 0.85 && input.depthOpenR >= 0.82)
             || input.vlmObservation.contains("天空")
             || input.vlmObservation.contains("藍天")
             || input.vlmObservation.contains("蓝天")
@@ -836,6 +989,8 @@ public final class CleanSellCarController: @unchecked Sendable {
                     lx: 0, ly: -22000, rx: 0, ry: 24000,
                     holdCross: false, phase: .findCar,
                     statusZh: "📷 [Clean] 偵測鏡頭仰視天空 → 下壓右搖桿(R)回正路面水平視角",
+                    isInWater: lastIsInWater,
+                    ladderDetected: lastLadderDetected,
                     intentStage: .exploreFindCar
                 )
             }
@@ -843,19 +998,32 @@ public final class CleanSellCarController: @unchecked Sendable {
             skyLookAcc = 0
         }
 
-        // C73: Swimming / marina seawall climb-out — if OCR shows "潛水/上浮" or VLM sees swimming, swim toward nearest pier/shore
-        // and periodically tap □ (square) so Jason climbs right back onto dry land instead of swimming against a seawall!
-        let joinedSwimOCR = input.ocrLines.joined(separator: " ")
-        let isSwimmingNow = joinedSwimOCR.contains("潛水") || joinedSwimOCR.contains("上浮")
-            || input.vlmObservation.contains("游泳") || input.vlmObservation.contains("水面")
-        if isSwimmingNow {
+        // C73 + C75: Water Self-Awareness & Swimming/Ladder Climb-Out (`要知道自己是不是在水裡` + `注意牆上梯子`)!
+        if lastIsInWater {
             let swimSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.65 + (input.depthOpenR - input.depthOpenL) * 0.35))
-            let pulseClimb = (sprintCounter % 24) < 6
+            let pulseClimb = lastLadderDetected ? ((sprintCounter % 12) < 4) : ((sprintCounter % 24) < 6)
             return Output(
                 lx: Int16((swimSteer * 22000.0).rounded()), ly: -31000,
                 rx: Int16((swimSteer * 11000.0).rounded()), ry: 0,
                 holdCross: !pulseClimb, tapSquare: pulseClimb, phase: .findCar,
-                statusZh: "🏊 [Clean] 偵測落水游泳 → 游向碼頭並自動按 □ 攀爬上岸找車",
+                statusZh: lastLadderDetected
+                    ? "🌊🪜 [Clean] 在水裡且偵測岸邊梯子 → 游向梯子按 □ 攀爬上岸"
+                    : "🌊 [Clean] 偵測落水游泳（水=\(Int((input.waterPct * 100).rounded()))%）→ 游向碼頭並自動按 □ 攀爬上岸找車",
+                isInWater: true,
+                ladderDetected: lastLadderDetected,
+                intentStage: .exploreFindCar
+            )
+        }
+        // Proactive Water Avoidance BEFORE falling into a canal/marina!
+        if input.waterAheadHazard || input.waterPct >= 0.25 {
+            let dryTurn: Double = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+            return Output(
+                lx: Int16((dryTurn * 28000.0).rounded()), ly: -18000,
+                rx: Int16((dryTurn * 18000.0).rounded()), ry: 0,
+                holdCross: false, phase: .findCar,
+                statusZh: "⚠️💧 [Clean] 偵測前方水域/運河（水=\(Int((input.waterPct * 100).rounded()))%）→ 提前轉向陸地避水",
+                isInWater: false,
+                ladderDetected: lastLadderDetected,
                 intentStage: .exploreFindCar
             )
         }
@@ -1704,7 +1872,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             // Kinematics: When GPS route is >= 30° off-axis, Attempt 1 ALWAYS reverses with opposite steer
             // so the NOSE swings directly TOWARD the GPS road (hdg < 0 left -> reverseDir = +1.0; hdg > 0 right -> reverseDir = -1.0)!
             // Otherwise fall back to Depth3D open side; Attempt 2+ at the same stuck spot flips reverseDir to break wedges.
-            if consecutiveFailedReverses == 1 {
+            // C75: Wall-aware reverse direction! When one side is a hard wall (<0.25) and the opposite side is wide open (>=0.60, diff >= 0.35),
+            // NEVER blindly flip `reverseDir` back into the wall on Attempt 2+!
+            let strongWallAsymmetry = abs(input.depthOpenR - input.depthOpenL) >= 0.35 && min(input.depthOpenL, input.depthOpenR) < 0.25
+            if strongWallAsymmetry {
+                reverseDir = (input.depthOpenR >= input.depthOpenL) ? -1.0 : 1.0
+            } else if consecutiveFailedReverses == 1 {
                 if input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 30.0 {
                     reverseDir = (input.purePursuitHeadingDeg > 0) ? -1.0 : 1.0
                 } else {

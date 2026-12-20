@@ -1700,7 +1700,11 @@ public final class NativePS5StudioModel: ObservableObject {
         let clampedDur = max(5, min(240, durationSec))
         let filename = AITuningStore.makeProofFilename()
         guard let url = AITuningStore.proofFileURL(projectDir: resolvedProjectDir(), filename: filename) else { return }
-        guard proofRecorder.start(outputURL: url, width: 854, height: 480) else {
+        guard proofRecorder.start(
+            outputURL: url,
+            width: ProofHUDCompositor.defaultWidth,
+            height: ProofHUDCompositor.defaultHeight
+        ) else {
             appendTimeline(source: "🎥 錄影存證", detail: "啟動 H.264 錄影器失敗")
             return
         }
@@ -1708,17 +1712,60 @@ public final class NativePS5StudioModel: ObservableObject {
         proofRecordingElapsedSec = 0
         proofRecordingMaxSec = clampedDur
         activeProofFilename = filename
-        appendTimeline(source: "🎥 錄影存證", detail: "開始錄製 \(clampedDur) 秒佐證影片（\(filename)）")
+        appendTimeline(source: "🎥 錄影存證", detail: "開始錄製 \(clampedDur) 秒 1280×720 診斷合成佐證影片（\(filename)）")
 
         proofRecordTask?.cancel()
         proofRecordTask = Task { [weak self] in
             let startTs = Date().timeIntervalSinceReferenceDate
             while !Task.isCancelled {
                 guard let self, self.isRecordingProofVideo else { break }
+                let nowEl = max(0.0, Date().timeIntervalSinceReferenceDate - startTs)
                 if let cg = self.decoder.latestCGImage() {
-                    self.proofRecorder.append(cgImage: cg)
+                    let cvSnap = self.decoder.latestDirectCV()
+                    let aneSnap = self.lastANE
+                    let overlay = ProofCompositeOverlaySnapshot(
+                        depthHeatmap: self.anePerceptor.latestDepthHeatmap(),
+                        fsd: aneSnap.fsd,
+                        detectedObjects: aneSnap.detectedObjects,
+                        depthAvailable: aneSnap.depthAvailable,
+                        depthOpenL: aneSnap.depthAvailable ? aneSnap.depthLeftOpen : cvSnap.forwardLeftOpen,
+                        depthOpenC: aneSnap.depthAvailable ? aneSnap.depthCenterOpen : cvSnap.forwardCenterOpen,
+                        depthOpenR: aneSnap.depthAvailable ? aneSnap.depthRightOpen : cvSnap.forwardRightOpen,
+                        depthLatencyMs: aneSnap.depthLatencyMs,
+                        depthFPS: aneSnap.depthFPS,
+                        yoloLatencyMs: aneSnap.objectLatencyMs,
+                        videoFPS: self.renderFPS,
+                        purePursuitDetected: cvSnap.purePursuitDetected,
+                        purePursuitHeadingDeg: cvSnap.purePursuitHeadingDeg,
+                        purePursuitArrowDeg: cvSnap.purePursuitArrowDeg,
+                        purePursuitCTE: cvSnap.purePursuitCteM,
+                        gpsDistanceMeters: aneSnap.gpsDistanceMeters,
+                        wantedStars: cvSnap.topRightWantedStars,
+                        cashCurrentUSD: self.cashCurrentUSD,
+                        cashStartUSD: self.cashStartUSD,
+                        cashTargetUSD: self.cashTargetDeltaUSD,
+                        domainTag: self.activeLayerADomain.rawValue,
+                        intentTag: self.activeAtomicIntent.rawValue,
+                        cleanPhase: self.cleanSellCarController.phase.rawValue,
+                        decisionSource: self.currentDecisionSource,
+                        vlmSummary: self.localMetaObservation,
+                        lxNorm: self.leftStickX,
+                        lyNorm: self.leftStickY,
+                        rxNorm: self.rightStickX,
+                        r2: self.lastAppliedR2,
+                        l2: self.lastAppliedL2,
+                        activeButtonsText: self.activeKeys.sorted().joined(separator: "+"),
+                        elapsedSec: nowEl,
+                        waterPct: aneSnap.semanticScene.waterPct,
+                        waterAheadHazard: aneSnap.semanticScene.waterAheadHazard,
+                        isInWater: self.cleanSellCarController.lastIsInWater,
+                        ladderDetected: self.cleanSellCarController.lastLadderDetected,
+                        squareQTEActive: self.cleanSellCarController.lastSquareQTEActive || (self.isQTEActive && self.activeQTEType == "mash_square"),
+                        squarePinkRatio: cvSnap.squarePinkRatio
+                    )
+                    self.proofRecorder.append(cgImage: cg, overlay: overlay)
                 }
-                let elapsed = Int(Date().timeIntervalSinceReferenceDate - startTs)
+                let elapsed = Int(nowEl)
                 if self.proofRecordingElapsedSec != elapsed {
                     self.proofRecordingElapsedSec = elapsed
                 }
@@ -1726,7 +1773,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     self.stopProofRecording()
                     break
                 }
-                try? await Task.sleep(nanoseconds: 33_333_333) // 30 FPS smooth proof MP4
+                try? await Task.sleep(nanoseconds: 33_333_333) // 30 FPS smooth 1280×720 composite HUD proof MP4
             }
         }
     }
@@ -6206,7 +6253,14 @@ public final class NativePS5StudioModel: ObservableObject {
                 bevPlanBlockedAhead: bevPlanNow.blockedAhead,
                 fsdSafeSpeedCap: fsdFreshClean ? lastANE.fsd.s0.safeSpeedCap : 1.0,
                 fsdBrake: fsdFreshClean ? lastANE.fsd.s0.s0Brake : 0.0,
-                fsdMinCorridorDistM: fsdFreshClean ? lastANE.fsd.s0.minCorridorDistM : 40.0
+                fsdMinCorridorDistM: fsdFreshClean ? lastANE.fsd.s0.minCorridorDistM : 40.0,
+                squarePinkRatio: liveCV.squarePinkRatio,
+                takingDamage: lastANE.lightweightCV.hud.takingDamage || liveCV.damageVignette >= 0.08,
+                waterPct: lastANE.semanticScene.waterPct,
+                waterAheadHazard: lastANE.semanticScene.waterAheadHazard,
+                hasLadderHint: lastANE.allOCRTexts.contains(where: { $0.contains("梯") || $0.contains("攀爬") })
+                    || localMetaObservation.contains("梯子")
+                    || localMetaObservation.contains("爬梯")
             ))
             lx = cleanOut.lx
             ly = cleanOut.ly

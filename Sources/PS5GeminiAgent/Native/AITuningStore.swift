@@ -477,7 +477,7 @@ public final class AITuningProofRecorder: @unchecked Sendable {
 
     public init() {}
 
-    public func start(outputURL: URL, width: Int = 854, height: Int = 480) -> Bool {
+    public func start(outputURL: URL, width: Int = 1280, height: Int = 720) -> Bool {
         queue.sync {
             if let prevWriter = self.writer {
                 if prevWriter.status == .writing {
@@ -497,12 +497,13 @@ public final class AITuningProofRecorder: @unchecked Sendable {
             try? FileManager.default.removeItem(at: outputURL)
             guard let w = try? AVAssetWriter(outputURL: outputURL, fileType: .mp4) else { return false }
             w.shouldOptimizeForNetworkUse = true
+            let bitrate = (width >= 1200) ? 4_200_000 : 2_600_000
             let settings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: width,
                 AVVideoHeightKey: height,
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 2_600_000,
+                    AVVideoAverageBitRateKey: bitrate,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
                     AVVideoMaxKeyFrameIntervalKey: 30
                 ]
@@ -532,7 +533,7 @@ public final class AITuningProofRecorder: @unchecked Sendable {
         }
     }
 
-    public func append(cgImage: CGImage) {
+    public func append(cgImage: CGImage, overlay: ProofCompositeOverlaySnapshot? = nil) {
         queue.async { [weak self] in
             guard let self,
                   let writer = self.writer,
@@ -559,8 +560,13 @@ public final class AITuningProofRecorder: @unchecked Sendable {
                     space: cs,
                     bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
                 ) {
-                    ctx.interpolationQuality = .medium
-                    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: self.width, height: self.height))
+                    ProofHUDCompositor.render(
+                        into: ctx,
+                        width: self.width,
+                        height: self.height,
+                        gameplay: cgImage,
+                        overlay: overlay
+                    )
                 }
             }
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])

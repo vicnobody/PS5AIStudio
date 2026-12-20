@@ -822,9 +822,12 @@ public enum QTEIgnitionAndSafetyPolicy {
         inCooldown: Bool
     ) -> Bool {
         if inCooldown { return false }
-        // Never mistake car boarding / (R) ignition hotwire ring for a □ brawl QTE!
+        // Never mistake parked-car (R) ignition hotwire ring for a □ brawl QTE —
+        // EXCEPT when protagonist is actively taking damage / being pulled out of a car with a live pink □ struggle QTE!
         if sinceCarEnterTriangleSec >= 0.0 && sinceCarEnterTriangleSec <= 20.0 {
-            return false
+            if !(takingDamage && squarePinkRatio >= 0.010) {
+                return false
+            }
         }
         if goalMode == "rob_store" || goalMode == "sell_car" {
             return takingDamage && squarePinkRatio >= 0.008
