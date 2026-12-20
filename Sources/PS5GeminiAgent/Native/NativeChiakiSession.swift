@@ -6152,7 +6152,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 characterDetected: lastANE.characterDetected,
                 characterCenterX: lastANE.characterCenterX,
                 characterBoxH: lastANE.characterBoxH,
-                vlmObservation: localMetaObservation,
+                vlmObservation: (localMetaSceneState == "driving" && localMetaUpdatedAt > 0 && (nowTick - localMetaUpdatedAt) < 12.0)
+                    ? "[driving] \(localMetaObservation)"
+                    : localMetaObservation,
                 ocrLines: lastANE.allOCRTexts + freshDoorOCR,
                 depthOpenL: fsdFreshClean ? lastANE.fsd.s0.leftOpen : (lastANE.depthAvailable ? lastANE.depthLeftOpen : liveCV.forwardLeftOpen),
                 depthOpenC: fsdFreshClean ? lastANE.fsd.s0.centerOpen : (lastANE.depthAvailable ? lastANE.depthCenterOpen : liveCV.forwardCenterOpen),

@@ -507,7 +507,8 @@ public final class CleanSellCarController: @unchecked Sendable {
     // MARK: - Pure Perception Helpers (Deterministic & Unit-Tested)
 
     public static func isVLMDriving(_ obs: String) -> Bool {
-        obs.contains("正在駕駛") || obs.contains("正駕駛")
+        obs.contains("[driving]")
+            || obs.contains("正在駕駛") || obs.contains("正駕駛")
             || obs.contains("駕駛一輛") || obs.contains("駕駛汽車")
             || obs.contains("正在開車") || obs.contains("駕駛座")
             || obs.contains("車內")

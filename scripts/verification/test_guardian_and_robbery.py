@@ -2573,6 +2573,27 @@ do {
     results.append(TestRes(id: "C55", title: "低速出庫防 FSD speedCap=0.10 壓成 r2=12 熄火假死（motion<0.032 且開闊保留 r2>=115）", passed: ok, detail: "r2=\(oSlow.r2) l2=\(oSlow.l2)"))
 }
 
+// =========================================================================
+// C56: Nighttime VLM [driving] Scene-State Confirmation When Dark-Shadow YOLO Misses Ego Car
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    var enteredStartEngine = false
+    for i in 0..<8 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 1.0 + Double(i) * 0.1, dt: 0.1, vehicles: [],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "[driving] 遊戲畫面顯示在一個停車場，車輛停在路邊，前方有一個路障。",
+            ocrLines: [], depthOpenL: 0.59, depthOpenC: 0.15, depthOpenR: 0.59,
+            frontCollisionRisk: false, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.phase == .startEngine { enteredStartEngine = true; break }
+    }
+    results.append(TestRes(id: "C56", title: "夜間暗車 YOLO 漏檢保護：VLM 回報 [driving] 立刻確認已入座切入發動駕駛（絕不誤推步行左搖桿後棄車）", passed: enteredStartEngine, detail: "enteredStartEngine=\(enteredStartEngine)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
