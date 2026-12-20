@@ -1563,16 +1563,19 @@ public final class CleanSellCarController: @unchecked Sendable {
             if asphaltVeto {
                 roadVetoUsed = true
                 targetSteer = max(-0.88, min(0.88, roadSteer * 0.78 + depthBias * 0.18 + esc + bevFeedbackShift * 0.45))
+            } else if bevAvoidActive {
+                // Full-authority Unified BEV Obstacle Avoidance: BEV has already evaluated all obstacles & road walls,
+                // so execute the planned lane change immediately with crisp authority!
+                directPureLawSteer = true
+                let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.08) : 0.0
+                targetSteer = max(-1.0, min(1.0, input.bevPlanSteer * 0.86 + gpsBoosted * 0.14 + bevFeedbackShift * 0.18 + roadBlend + esc))
             } else if gpsIntoWall {
                 targetSteer = max(-0.85, min(0.85, depthBias * 0.45 + roadSteer * 0.30 + gpsBoosted * 0.20 + esc + bevFeedbackShift * 0.45))
             } else if hasRichCte && openAhead {
                 // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE + Unified BEV Obstacle-Avoidance Feedback!
                 directPureLawSteer = true
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.15) : 0.0
-                let baseSteer = bevAvoidActive
-                    ? (gpsBoosted * 0.62 + input.bevPlanSteer * 0.38 + bevFeedbackShift * 0.45)
-                    : (gpsBoosted + bevFeedbackShift * 0.35)
-                targetSteer = max(-1.0, min(1.0, baseSteer + corridorShift + roadBlend + esc + depthBias * 0.05))
+                targetSteer = max(-1.0, min(1.0, gpsBoosted + bevFeedbackShift * 0.35 + corridorShift + roadBlend + esc + depthBias * 0.05))
             } else {
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.24) : 0.0
                 let bevBlended = input.bevPlanValid
@@ -1593,8 +1596,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
 
         if directPureLawSteer {
-            // Crisp slew-limited steering without extra LPF delay (eliminates 167ms phase lag at 15Hz!)
-            let maxSlewStep = 5.0 * dt
+            // Crisp slew-limited steering without extra LPF delay (faster 8.5/s during active BEV obstacle dodge!)
+            let maxSlewStep = (bevAvoidActive ? 8.5 : 5.0) * dt
             smoothedSteer = max(-1.0, min(1.0, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, targetSteer - smoothedSteer))))
         } else {
             let alpha = hasActiveBanner ? 0.48 : (sharpTurn ? 0.42 : 0.32)
@@ -1661,9 +1664,13 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             r2Cmd = abs(smoothedSteer) > 0.35 ? 102 : 118
         }
-        // Proactive BEV obstacle speed cap when planned trajectory clearance is tight (< 1.85m)
-        if input.bevPlanValid && input.bevPlanBlockedAhead && l2Cmd == 0 {
-            r2Cmd = min(r2Cmd, 78)
+        // Proactive BEV obstacle speed cap when planned trajectory clearance is tight (< 2.2m) so Kamm-circle keeps full steering grip!
+        if input.bevPlanValid && l2Cmd == 0 {
+            if input.bevPlanBlockedAhead {
+                r2Cmd = min(r2Cmd, 72)
+            } else if input.bevPlanMinClearanceM < 2.2 || abs(input.bevPlanAvoidShiftM) >= 2.8 {
+                r2Cmd = min(r2Cmd, 92)
+            }
         }
         lastDriveR2 = r2Cmd
         lastDriveL2 = l2Cmd

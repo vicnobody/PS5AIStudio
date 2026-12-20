@@ -575,10 +575,11 @@ public enum DrivingCVCore {
         )
     }
 
-    /// Unified 60Hz BEV Local Path Planner (<0.05ms pure CPU):
+    /// Unified 60Hz BEV Local Path Planner (<0.08ms pure CPU):
     /// Takes the real arrow-compensated minimap GPS polyline (`gpsPoints` in ego-car meters) AND all live BEV obstacles
-    /// (Depth walls + YOLO cars + EgoWorldMemory tracks), evaluates 11 candidate lateral offsets (`-4.5m..+4.5m`),
-    /// and outputs BOTH the visual planned polyline for the BEV HUD AND the exact obstacle-free steering feedback for S0!
+    /// (Depth walls + YOLO cars + EgoWorldMemory tracks), evaluates 21 smooth ego-anchored Hermite trajectories across
+    /// full multi-lane width (`-8.0m..+8.0m`), and outputs BOTH the visual planned polyline for the BEV HUD AND exact
+    /// collision-free steering + clearance feedback for S0!
     public static func planBEVRouteWithObstacles(
         gpsPoints: [BEVRoutePoint],
         obstacles: [(latM: Double, distM: Double, halfW: Double)],
@@ -591,80 +592,148 @@ public enum DrivingCVCore {
             basePoints = gpsPoints
         } else {
             var synth: [BEVRoutePoint] = []
-            for i in 1...10 {
-                let d = Double(i) * 2.8
-                let t = d / 28.0
+            for i in 1...12 {
+                let d = Double(i) * 2.2
+                let t = d / 26.4
                 synth.append(BEVRoutePoint(latM: fallbackSteer * 5.0 * t * t, distM: d))
             }
             basePoints = synth
         }
 
-        // Filter relevant forward BEV obstacles (0.8m .. 28m ahead, within ±14m lateral)
-        let activeObs = obstacles.filter { $0.distM >= 0.8 && $0.distM <= 28.0 && abs($0.latM) <= 14.0 }
-        let candidateShifts: [Double] = [0.0, -0.9, 0.9, -1.8, 1.8, -2.7, 2.7, -3.6, 3.6, -4.5, 4.5]
+        // Helper to interpolate baseline GPS lateral offset at any forward distance zM
+        func interpBaseLat(_ zM: Double) -> Double {
+            if zM <= basePoints[0].distM {
+                let d0 = max(0.5, basePoints[0].distM)
+                return basePoints[0].latM * (zM / d0)
+            }
+            for i in 1..<basePoints.count {
+                if zM <= basePoints[i].distM {
+                    let d0 = basePoints[i - 1].distM, d1 = basePoints[i].distM
+                    let f = abs(d1 - d0) > 0.05 ? max(0.0, min(1.0, (zM - d0) / (d1 - d0))) : 0.0
+                    return basePoints[i - 1].latM + (basePoints[i].latM - basePoints[i - 1].latM) * f
+                }
+            }
+            return basePoints.last?.latM ?? 0.0
+        }
+
+        let maxRouteDist = min(28.0, max(12.0, basePoints.last?.distM ?? 20.0))
+        // Keep blind-spot obstacles down to -3.8m so we NEVER snap back to centerline while still alongside a car!
+        let activeObs = obstacles.filter { $0.distM >= -3.8 && $0.distM <= maxRouteDist + 4.0 && abs($0.latM) <= 15.0 }
+        let candidateShifts: [Double] = [
+            0.0, -0.8, 0.8, -1.6, 1.6, -2.4, 2.4, -3.2, 3.2,
+            -4.0, 4.0, -4.8, 4.8, -5.6, 5.6, -6.4, 6.4, -7.2, 7.2, -8.0, 8.0
+        ]
 
         var bestShift = 0.0
         var bestCost = Double.infinity
         var bestMinClear = 40.0
         var bestPlanned: [BEVRoutePoint] = basePoints
 
-        let carHalfWidthM = 1.05
+        let carHalfWidthM = 1.42
+        let egoObsHalfLenM = 3.45 // combined ego+obstacle longitudinal buffer along swept corridor
+
         for shift in candidateShifts {
-            var pts: [BEVRoutePoint] = []
-            pts.reserveCapacity(basePoints.count)
+            // Responsive steering-arc departure anchored at ego car nose (0, 0) blending cleanly onto (gpsLat + shift)
+            let nearTgtLat = interpBaseLat(min(8.0, maxRouteDist)) + shift
+            let sBlend = max(4.2, min(9.2, abs(nearTgtLat) * 1.15 + 3.2))
+
             var minClear = 40.0
             var obsPenalty = 0.0
-            for (idx, p) in basePoints.enumerated() {
-                // Smooth lateral ramp: 0 at bumper, full `shift` between 4m..22m, gently returns to GPS spine beyond 24m
-                let ramp: Double
-                if p.distM <= 1.0 {
-                    ramp = 0.15
-                } else if p.distM < 18.0 {
-                    ramp = sin(min(1.0, p.distM / 12.0) * Double.pi * 0.5)
-                } else {
-                    ramp = max(0.35, 1.0 - (p.distM - 18.0) / 18.0)
-                }
-                let qLat = p.latM + shift * ramp
-                let qDist = p.distM
-                pts.append(BEVRoutePoint(latM: qLat, distM: qDist))
 
-                guard qDist >= 1.2 && qDist <= 24.0 else { continue }
-                let distWeight = 1.0 / max(0.35, qDist / 10.0)
+            // Dense 1.25m swept-corridor collision evaluation from ego body (0.0m) out to maxRouteDist
+            var zChk = 0.0
+            while zChk <= maxRouteDist {
+                let u = min(1.0, max(0.0, zChk / sBlend))
+                let depart = sin(u * Double.pi * 0.5)
+                let qLat = (interpBaseLat(zChk) + shift) * depart
+                let distWeight = 1.0 / max(0.25, zChk / 9.5)
+
                 for obs in activeObs {
-                    let dz = abs(qDist - obs.distM)
-                    if dz > 3.8 { continue }
+                    let dz = abs(zChk - obs.distM)
+                    if dz > egoObsHalfLenM + 2.6 { continue }
                     let dx = max(0.0, abs(qLat - obs.latM) - obs.halfW - carHalfWidthM)
-                    let effClear = hypot(dx, max(0.0, dz - 1.6))
+                    let dzEff = max(0.0, dz - egoObsHalfLenM)
+                    let effClear = hypot(dx, dzEff)
                     if effClear < minClear { minClear = effClear }
-                    if effClear < 0.8 {
-                        obsPenalty += (120.0 + (0.8 - effClear) * 80.0) * distWeight
-                    } else if effClear < 2.2 {
-                        let margin = 2.2 - effClear
-                        obsPenalty += (margin * margin * 18.0) * distWeight
-                    } else if effClear < 3.6 && idx <= 5 {
-                        obsPenalty += (3.6 - effClear) * 1.4
+                    if effClear < 0.65 {
+                        obsPenalty += (6500.0 + (0.65 - effClear) * 5500.0) * distWeight
+                    } else if effClear < 2.25 {
+                        let m = 2.25 - effClear
+                        obsPenalty += (m * m * 320.0) * distWeight
+                    } else if effClear < 3.6 && zChk <= 16.0 {
+                        obsPenalty += (3.6 - effClear) * 5.5
                     }
                 }
+                zChk += 1.25
             }
-            // Prefer hugging the real GPS route (`shift == 0`), and keep temporal smoothness with `prevAvoidShiftM`
-            let routeCost = abs(shift) * 1.65
-            let smoothCost = abs(shift - prevAvoidShiftM) * 0.55
+
+            // Prefer staying near GPS centerline (`shift == 0`) with smooth temporal hysteresis (`prevAvoidShiftM`)
+            let routeCost = abs(shift) * 0.95
+            let smoothCost = abs(shift - prevAvoidShiftM) * 0.85
             let totalCost = obsPenalty + routeCost + smoothCost
             if totalCost < bestCost {
                 bestCost = totalCost
                 bestShift = shift
                 bestMinClear = minClear
+
+                var pts: [BEVRoutePoint] = []
+                pts.reserveCapacity(basePoints.count)
+                for p in basePoints {
+                    let u = min(1.0, max(0.0, p.distM / sBlend))
+                    let depart = sin(u * Double.pi * 0.5)
+                    pts.append(BEVRoutePoint(latM: (p.latM + shift) * depart, distM: p.distM))
+                }
                 bestPlanned = pts
             }
         }
 
-        // Compute PurePursuit lookahead steer directly along `bestPlanned` (at ~8..13m ahead)
+        // Compute PurePursuit lookahead steer directly along `bestPlanned` (tighter 5.6..8.5m lookahead during active swerve!)
+        let lookTargetDist = abs(bestShift) >= 1.2 ? 5.6 : 8.5
         let lookPt: BEVRoutePoint = {
-            if let hit = bestPlanned.first(where: { $0.distM >= 7.5 }) { return hit }
-            return bestPlanned.last ?? BEVRoutePoint(latM: 0.0, distM: 10.0)
+            if let hit = bestPlanned.first(where: { $0.distM >= lookTargetDist }) { return hit }
+            return bestPlanned.last ?? BEVRoutePoint(latM: 0.0, distM: 7.5)
         }()
         let lookHeadingDeg = atan2(lookPt.latM, max(1.5, lookPt.distM)) * 180.0 / Double.pi
-        let bevSteer = max(-1.0, min(1.0, lookHeadingDeg / 58.0))
+        var bevSteer = max(-1.0, min(1.0, lookHeadingDeg / 38.0))
+        // Emergency close-obstacle lateral escape bias if best path is still tight (<0.70m): never freeze at 0!
+        if bestMinClear < 0.70,
+           let nearestObs = activeObs.filter({ $0.distM >= 0.5 && $0.distM <= 11.0 && abs($0.latM) <= 3.8 }).min(by: { $0.distM < $1.distM }) {
+            let awaySign: Double = (nearestObs.latM >= 0.0) ? -1.0 : 1.0
+            bevSteer = max(-1.0, min(1.0, bevSteer * 0.40 + awaySign * 0.78))
+        }
+
+        // Blind-Spot Door-Clearance Guard: NEVER snap back into a lane while an obstacle is still alongside our doors (-3.8m..+2.8m)!
+        let leftBlindSpotOccupied = activeObs.contains {
+            $0.distM >= -3.8 && $0.distM <= 2.8 && $0.latM <= -0.8 && $0.latM >= -($0.halfW + 3.0)
+        }
+        let rightBlindSpotOccupied = activeObs.contains {
+            $0.distM >= -3.8 && $0.distM <= 2.8 && $0.latM >= 0.8 && $0.latM <= ($0.halfW + 3.0)
+        }
+        if leftBlindSpotOccupied && bevSteer < 0.0 {
+            bevSteer = max(0.0, bevSteer)
+        }
+        if rightBlindSpotOccupied && bevSteer > 0.0 {
+            bevSteer = min(0.0, bevSteer)
+        }
+
+        // Boxed-in Front-Blocker Guard: if an obstacle sits dead-ahead (< 8.5m, |latM| <= halfW + 1.15m)
+        // AND the immediate swerve side next to our door (-1.5m..+6.0m) is occupied (e.g. parked car beside us),
+        // flag `blockedAhead = true` so S0 yields/brakes cleanly instead of rear-ending while boxed in!
+        let hasCloseFrontBlocker = activeObs.contains {
+            $0.distM >= 0.5 && $0.distM <= 8.5 && abs($0.latM) <= ($0.halfW + 1.15)
+        }
+        let swerveDirSign: Double = (bevSteer >= 0.0) ? 1.0 : -1.0
+        let swerveSideOccupied = activeObs.contains {
+            $0.distM >= -1.8 && $0.distM <= 5.8
+                && ($0.latM * swerveDirSign) >= 0.9
+                && ($0.latM * swerveDirSign) <= ($0.halfW + 3.2)
+        }
+        let boxedIn = hasCloseFrontBlocker && swerveSideOccupied
+        if boxedIn {
+            // Do NOT sideswipe the car beside our door while yielding to the front blocker!
+            bevSteer *= 0.18
+        }
+        let blockedNow = (bestMinClear < 0.85) || boxedIn
 
         return BEVLocalPlan(
             valid: gpsPoints.count >= 2 || !activeObs.isEmpty,
@@ -673,7 +742,7 @@ public enum DrivingCVCore {
             bevSteer: bevSteer,
             avoidShiftM: bestShift,
             minClearanceM: bestMinClear,
-            blockedAhead: bestMinClear < 1.85
+            blockedAhead: blockedNow
         )
     }
 
