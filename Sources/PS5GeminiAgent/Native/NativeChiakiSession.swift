@@ -7459,12 +7459,19 @@ public final class NativePS5StudioModel: ObservableObject {
                 ) && !looksMapNow
                 let looksPhoneNow = (ocrJoined.contains("小提醒") || ocrJoined.contains("則通知") || ocrJoined.lowercased().contains("rydeme")) && !looksMapNow && !looksPauseNow
 
-                // Fast Pay 'n' Spray Sellability Gate (proven in v49c & v50b):
-                // If Pay 'n' Spray map popup explicitly says "沒有興趣", immediately abort marking & close map to swap cars!
-                if trimmed.contains("噴漆") && looksMapNow && ocrJoined.contains("沒有興趣") && !detectedUnsellableVehicle {
+                // Fast Pay 'n' Spray Sellability & Personal-Vehicle Gate (proven in v49c, v50b & C59):
+                // If Pay 'n' Spray map popup says "沒有興趣" OR names Jason's/Lucia's personal vehicle ("菲斯特艾斯創"),
+                // IMMEDIATELY abort marking, close map, and eject to steal a street car instead!
+                let isPersonalOnMapPopup = CleanSellCarController.isPersonalVehicle(ocrLines)
+                if trimmed.contains("噴漆") && looksMapNow && (ocrJoined.contains("沒有興趣") || isPersonalOnMapPopup) && !detectedUnsellableVehicle {
                     detectedUnsellableVehicle = true
                     phase = .closingMap
-                    self.appendTimeline(source: "🚫 賣車快篩", detail: "噴漆店彈窗顯示「沒有興趣」（非可收購載具）→ 立即按 ○ 關閉地圖換偷轎車/休旅車！")
+                    self.appendTimeline(
+                        source: isPersonalOnMapPopup ? "🚫 嚴禁賣個人車" : "🚫 賣車快篩",
+                        detail: isPersonalOnMapPopup
+                            ? "噴漆店彈窗顯示個人載具（菲斯特艾斯創）→ 嚴禁賣自己的車！立即按 ○ 關閉地圖下車換偷路邊街車！"
+                            : "噴漆店彈窗顯示「沒有興趣」（非可收購載具）→ 立即按 ○ 關閉地圖換偷轎車/休旅車！"
+                    )
                 }
                 if detectedUnsellableVehicle {
                     if !looksMapNow && !looksPauseNow {

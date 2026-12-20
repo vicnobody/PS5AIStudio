@@ -2636,6 +2636,18 @@ do {
     results.append(TestRes(id: "C58", title: "肩膀頂住車側葉子板防卡死：cx 偏左(0.17)且零位移 1.2s 立刻視為貼門觸發 △ 上車或換車", passed: pressedTri, detail: "pressedTri=\(pressedTri)"))
 }
 
+// =========================================================================
+// C59: Personal-Vehicle Map Popup Veto (`對菲斯特艾斯創有興趣` MUST Reject & Eject, Never Sell Own Car!)
+// =========================================================================
+do {
+    let popupOCR = ["給點顏色噴漆店 - 巴爾塞羅", "對菲斯特艾斯創有興趣", "出售價值 $8,525", "移除目的地"]
+    let streetCarOCR = ["給點顏色噴漆店 - 巴爾塞羅", "對冒險家過境者有興趣", "出售價值 $3,200", "設定目的地"]
+    let blocksPersonal = CleanSellCarController.isPersonalVehicle(popupOCR)
+    let allowsStreet = !CleanSellCarController.isPersonalVehicle(streetCarOCR)
+    let ok = blocksPersonal && allowsStreet
+    results.append(TestRes(id: "C59", title: "噴漆店地圖彈窗個人載具硬攔截：「對菲斯特艾斯創有興趣」立即退車換偷路邊街車，路邊車正常放行", passed: ok, detail: "blocksPersonal=\(blocksPersonal) allowsStreet=\(allowsStreet)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

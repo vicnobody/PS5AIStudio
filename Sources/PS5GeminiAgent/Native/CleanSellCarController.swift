@@ -577,8 +577,10 @@ public final class CleanSellCarController: @unchecked Sendable {
     public static func isPersonalVehicle(_ ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ").lowercased()
         return joined.contains("傑森的") || joined.contains("露西婭的")
-            || joined.contains("艾斯創") || joined.contains("jason's")
-            || joined.contains("lucia's") || joined.contains("個人載具")
+            || joined.contains("艾斯創") || joined.contains("菲斯特")
+            || joined.contains("pfister") || joined.contains("astron")
+            || joined.contains("jason's") || joined.contains("lucia's")
+            || joined.contains("個人載具")
     }
 
     public static func isHoodOrTrunkPrompt(_ ocrLines: [String]) -> Bool {
