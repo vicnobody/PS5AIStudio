@@ -7114,6 +7114,7 @@ public final class NativePS5StudioModel: ObservableObject {
             var inRailMode = true
             var enteredBranchList = false
             var waypointPressedCount = 0
+            var lastActionWasOptions = false
 
             for step in 1...28 {
                 if Task.isCancelled { return }
@@ -7134,11 +7135,15 @@ public final class NativePS5StudioModel: ObservableObject {
                 let looksMapNow = ocrJoined.contains("設定目的地") || ocrJoined.contains("移除目的地")
                     || ocrJoined.contains("重新置中") || ocrJoined.contains("關閉選單")
                     || ocrJoined.contains("2D 視角") || ocrJoined.contains("傑森與露西亞")
-                let looksPauseNow = (["地圖", "遊戲", "商店", "協助", "攝影工坊", "設定"].filter { ocrJoined.contains($0) }.count >= 2) && !looksMapNow
+                let looksPauseNow = (
+                    ["地圖", "遊戲", "商店", "協助", "攝影工坊", "設定"].contains(where: { ocrJoined.contains($0) })
+                    || (ocrJoined.contains("選擇") && ocrJoined.contains("返回"))
+                ) && !looksMapNow
                 let looksPhoneNow = (ocrJoined.contains("小提醒") || ocrJoined.contains("則通知") || ocrJoined.lowercased().contains("rydeme")) && !looksMapNow && !looksPauseNow
 
                 // Skip 3B VLM inference on pure gameplay/phone frames OR when Vision OCR already has crisp
                 // category + white-bar highlighted item during list scrolling (cuts map search from 85s -> ~20s!).
+                // NEVER skip VLM right after pressing OPTIONS (prevents open/close pause toggle loop if OCR misses faint text!).
                 let ocrCatNow = self.menuShopCatalog.matchCategoryIndex(vlmTitle: "", ocrLines: ocrLines)
                 let fastOCRListScroll = looksMapNow
                     && phase == .selectingItem
@@ -7155,7 +7160,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         highlightedItem: ocrPack.highlightedItem,
                         reasonZh: "Vision OCR 高速捲動清單（\(catNow.titleZh)／\(ocrPack.highlightedItem)）"
                     )
-                } else if looksMapNow || looksPauseNow {
+                } else if looksMapNow || looksPauseNow || lastActionWasOptions {
                     vlm = await self.queryVLMMapSearchStep(
                         cgImage: cg,
                         target: target,
@@ -7233,6 +7238,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     let holdDur: Double = (dec.action == "options") ? 0.36 : ((dec.action == "cross" || dec.action == "circle") ? 0.24 : 0.18)
                     self.pressManual(dec.action, duration: holdDur)
                 }
+                lastActionWasOptions = (dec.action == "options")
                 // Deliberately wait for menu animation & map pan to settle (shorter 0.55s during fast OCR list scroll!)
                 let settleNs: UInt64 = fastOCRListScroll
                     ? 550_000_000

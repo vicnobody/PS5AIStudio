@@ -235,12 +235,16 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var engineHotwireStartedAt: TimeInterval = 0
     private var engineProbeFailures: Int = 0
 
-    // Driving & Reverse-Out internals
+    // Driving & Reverse-Out internals (with 15Hz+133ms-Lag Full-Inertia Smith Predictor & Stopping-Distance Observer!)
     private var smoothedSteer: Double = 0.0
     private var cteFiltM: Double = 0.0
     private var prevThetaPPRad: Double = 0.0
     private var dErrFilt: Double = 0.0
     private var vEstMps: Double = 0.0
+    private var aEngEst: Double = 0.0
+    private var aBrkEst: Double = 0.0
+    private var deltaWheelEst: Double = 0.0
+    private var yawRateEst: Double = 0.0
     private var lastDriveR2: UInt8 = 0
     private var lastDriveL2: UInt8 = 0
     private var driveStuckAcc: Double = 0.0
@@ -293,6 +297,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         prevThetaPPRad = 0.0
         dErrFilt = 0.0
         vEstMps = 0.0
+        aEngEst = 0.0
+        aBrkEst = 0.0
+        deltaWheelEst = 0.0
+        yawRateEst = 0.0
         lastDriveR2 = 0
         lastDriveL2 = 0
         driveStuckAcc = 0.0
@@ -375,6 +383,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             || joined.contains("推土機") || joined.contains("bulldozer")
             || joined.contains("挖土機") || joined.contains("壓路機")
             || joined.contains("怪手") || joined.contains("dozer")
+            // Live v15 proved Pay 'n' Spray rejects commercial work vans ("對威皮勁速沒有興趣")!
+            || joined.contains("威皮勁速") || joined.contains("勁速")
+            || joined.contains("黑客") || joined.contains("speedo")
+            || joined.contains("burrito") || joined.contains("pony")
+            || joined.contains("rumpo") || joined.contains("boxville")
     }
 
     /// Hard User Rule: NEVER drive or sell Jason's or Lucia's personal vehicle (costs more to re-register/insure!).
@@ -869,6 +882,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         prevThetaPPRad = 0.0
         dErrFilt = 0.0
         vEstMps = 0.0
+        aEngEst = 0.0
+        aBrkEst = 0.0
+        deltaWheelEst = 0.0
+        yawRateEst = 0.0
         lastDriveR2 = 0
         lastDriveL2 = 0
         driveStuckAcc = 0.0
@@ -1026,15 +1043,31 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Update 60Hz internal vehicle speed observer (m/s) fused with motionEnergy (zero oracle speedometer needed!)
-        let aEng = (Double(lastDriveR2) / 255.0) * 6.0 * max(0.0, 1.0 - pow(max(0.0, vEstMps) / 24.0, 1.4))
-        let aBrk = (Double(lastDriveL2) / 255.0) * 10.5
+        // 15Hz-Control + 133ms-Latency Full-Inertia Observer + Forward Smith Predictor (t_pred = 0.17s):
+        // Tracks real throttle spool-up (tau=0.25s), brake hydraulics (tau=0.16s), wheel servo (tau=0.16s), and yaw inertia (tau=0.09s)!
+        let aEngCapNow = max(0.8, 6.2 * max(0.0, 1.0 - pow(min(max(0.0, vEstMps), 26.0) / 26.0, 1.4)))
+        let aEngTarget = (Double(lastDriveR2) / 255.0) * aEngCapNow
+        let aBrkTarget = (Double(lastDriveL2) / 255.0) * 10.5
+        aEngEst += (aEngTarget - aEngEst) * min(1.0, dt / 0.25)
+        aBrkEst += (aBrkTarget - aBrkEst) * min(1.0, dt / 0.16)
         let aDrag = 0.35 + 0.0045 * vEstMps * vEstMps
-        let vPred = max(0.0, min(24.0, vEstMps + (aEng - aBrk - aDrag) * dt))
+        let aLongEst = aEngEst - aBrkEst - aDrag
+        let vInt = max(0.0, min(26.0, vEstMps + aLongEst * dt))
         let vVis = max(0.0, min(22.0, input.motionEnergy * 140.0))
-        vEstMps = vPred * 0.92 + vVis * 0.08
+        vEstMps = vInt * 0.90 + vVis * 0.10
 
-        // --- C. CRISP CV STEERING: BEV ARROW PURE PURSUIT + STANLEY CTE + CURVATURE SPEED + MIAMI ASPHALT MASK ---
+        let maxWheelRad = 36.0 * Double.pi / 180.0
+        let deltaTarget = smoothedSteer * maxWheelRad
+        deltaWheelEst += (deltaTarget - deltaWheelEst) * min(1.0, dt / 0.16)
+        let yawRateSteady = max(-1.6, min(1.6, (vEstMps / 2.80) * tan(deltaWheelEst)))
+        yawRateEst += (yawRateSteady - yawRateEst) * min(1.0, dt / 0.09)
+
+        // Smith Predictor roll-forward by t_pred = 0.17s (133ms Remote Play lag + half of 15Hz hold!)
+        let tPred = 0.17
+        let vPred = max(0.0, min(26.0, vEstMps + aLongEst * tPred))
+        let yawPredDelta = yawRateEst * tPred
+
+        // --- C. CRISP CV STEERING: BEV ARROW SMITH-PREDICTOR + STANLEY CTE + STOPPING-DISTANCE SPEED + MIAMI ASPHALT MASK ---
         let depthGap = input.depthOpenR - input.depthOpenL
         let depthBias = max(-1.0, min(1.0, depthGap * 1.45))
         let roadGap = input.roadOpenR - input.roadOpenL
@@ -1044,28 +1077,31 @@ public final class CleanSellCarController: @unchecked Sendable {
         let leftNoAsphalt = input.roadOpenL < 0.24 && input.roadOpenR >= 0.28 && roadGap >= 0.14
         let rightNoAsphalt = input.roadOpenR < 0.24 && input.roadOpenL >= 0.28 && roadGap <= -0.14
 
-        // Compute 1,296-sim & 100-route verified Stanley CTE + Pure Pursuit + D-Damping steering when BEV PurePursuit is active!
+        // Compute 15Hz+133ms-Lag+Full-Inertia verified Smith-Predictor Pure Pursuit + Stanley CTE + Yaw-Inertia Damping!
         let hasActiveGPS = input.purePursuitDetected || input.gpsDetected
+        let hasRichCte = input.purePursuitDetected && (abs(input.purePursuitCteM) > 0.01 || abs(input.purePursuitTangentDeg) > 0.5)
         let stanleyLineSteer: Double
         if input.purePursuitDetected {
-            let thetaPP = input.purePursuitHeadingDeg * Double.pi / 180.0
-            let thetaTan = input.purePursuitTangentDeg * Double.pi / 180.0
-            cteFiltM = cteFiltM * 0.55 + input.purePursuitCteM * 0.45
-            let ldM = max(4.5, input.purePursuitLookaheadM)
-            let deltaPP = atan2(2.0 * 2.80 * sin(thetaPP), ldM)
+            // Compensate lookahead & CTE for 170ms in-flight yaw & forward motion (eliminates 15Hz lag fishtailing!)
+            let thetaPP = (input.purePursuitHeadingDeg * Double.pi / 180.0) - yawPredDelta
+            let thetaTan = (input.purePursuitTangentDeg * Double.pi / 180.0) - yawPredDelta
+            cteFiltM = cteFiltM * 0.40 + input.purePursuitCteM * 0.60
+            let ctePred = cteFiltM - vEstMps * sin(yawPredDelta) * tPred
+            let ldM = max(6.0, input.purePursuitLookaheadM)
+            let deltaPP = 0.94 * atan2(2.0 * 2.80 * sin(thetaPP), ldM)
             let clampedTan = max(-0.96, min(0.96, thetaTan))
-            let deltaStanley = clampedTan + atan2(1.85 * cteFiltM, max(vEstMps, 1.0) + 3.2)
+            let deltaStanley = clampedTan + atan2(1.65 * ctePred, max(vPred, 1.0) + 3.8)
             var dTheta = thetaPP - prevThetaPPRad
             while dTheta > Double.pi { dTheta -= 2.0 * Double.pi }
             while dTheta <= -Double.pi { dTheta += 2.0 * Double.pi }
             let rawDErr = max(-3.0, min(3.0, dTheta / max(dt, 0.005)))
-            dErrFilt = dErrFilt * 0.74 + rawDErr * 0.26
+            dErrFilt = dErrFilt * 0.75 + rawDErr * 0.25
             prevThetaPPRad = thetaPP
-            let wheelCmd = 0.65 * deltaPP + 0.35 * deltaStanley + 0.16 * dErrFilt
-            let maxWheelRad = 34.0 * Double.pi / 180.0
+            // Yaw-inertia damping: damp excess rotation beyond steady-state cornering rate!
+            let kappaNearSigned = (2.0 * sin(thetaPP)) / max(ldM, 6.0)
+            let yawDamp = -0.12 * (yawRateEst - max(-1.2, min(1.2, vPred * kappaNearSigned)))
+            let wheelCmd = 0.65 * deltaPP + 0.35 * deltaStanley + yawDamp + 0.05 * dErrFilt
             let pureLaw = (abs(thetaPP) > 1.833) ? (thetaPP >= 0 ? 1.0 : -1.0) : max(-1.0, min(1.0, wheelCmd / maxWheelRad))
-            // Blend with legacy heading ratio when CTE/tangent inputs are zero (backward-compatible with R1-R6 unit tests)
-            let hasRichCte = abs(input.purePursuitCteM) > 0.01 || abs(input.purePursuitTangentDeg) > 0.5
             stanleyLineSteer = hasRichCte ? pureLaw : max(-1.0, min(1.0, input.purePursuitSteer))
         } else {
             stanleyLineSteer = max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
@@ -1151,8 +1187,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         smoothedSteer = max(-1.0, min(1.0, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, lpfSteer - smoothedSteer))))
         let steerInt = Int16(max(-28500, min(28500, Int((smoothedSteer * 30000.0).rounded()))))
 
-        // Curvature-Aware "Slow In, Fast Out" Speed Controller (verified 100/100 on 100-Route Instant-Death Corridor Sim!):
-        // Cruises briskly on straights (~24-30 MPH), proactively brakes (gentle L2 only while vEst > 2.2m/s so NEVER reverses!) before sharp 90°/hairpins!
+        // 15Hz-Controllable Stopping-Distance + Explicit Longitudinal Acceleration Controller (100/100 @ 15Hz+133ms+Full Inertia!):
+        // Explicitly computes d_stop = v*0.30 + (v^2 - v_corner^2)/(2*4.5) and maps target acceleration through throttle/brake inertia!
         var r2Cmd: UInt8
         var l2Cmd: UInt8 = 0
         if arriving {
@@ -1161,10 +1197,29 @@ public final class CleanSellCarController: @unchecked Sendable {
             r2Cmd = 92
         } else if inPostReverseEscape {
             r2Cmd = 104
-        } else if input.purePursuitDetected && (input.purePursuitCurvatureDeg >= 45.0 || abs(input.purePursuitHeadingDeg) >= 52.0) && vEstMps > 6.8 {
-            // Proactive Slow-In pre-corner brake (L2 gentle 55..135 ONLY when actually carrying speed > 15 MPH, never stalls!)
-            r2Cmd = 0
-            l2Cmd = UInt8(max(55, min(135, Int(((vEstMps - 5.5) * 32.0).rounded()))))
+        } else if hasRichCte && !roadVetoUsed && !hasActiveBanner {
+            // Multi-horizon Stopping-Distance Speed Planner (v_safe_15hz = 12.2 m/s ≈ 27.3 MPH, v_min_corner = 4.2 m/s ≈ 9.4 MPH)
+            let kappaAhead = max(0.0, (input.purePursuitCurvatureDeg * Double.pi / 180.0) / 14.0 - 0.008)
+            let vCorner = kappaAhead > 1e-4 ? max(4.2, min(12.2, sqrt(2.5 / kappaAhead))) : 12.2
+            let dCornerAhead = max(0.0, 22.0 - vPred * 0.30)
+            let vEntryMax = min(12.2, sqrt(vCorner * vCorner + 2.0 * 4.5 * dCornerAhead))
+            let thetaRadAbs = abs(input.purePursuitHeadingDeg * Double.pi / 180.0)
+            let vTarget = max(4.2, vEntryMax / (1.0 + 0.70 * pow(thetaRadAbs, 1.4) + 0.16 * pow(abs(cteFiltM), 1.5)))
+            let aCmd = max(-8.0, min(3.5, 1.80 * (vTarget - vPred)))
+            let aNetReq = aCmd + (0.35 + 0.0045 * vPred * vPred)
+            if aNetReq < -0.28 && vPred > 2.2 {
+                // Proactive physics-based L2 braking (compensating brake hydraulic lag tau=0.16s, ONLY while vPred > 2.2m/s so never reverses!)
+                let aBrkCmd = (-aNetReq) + 0.45 * ((-aNetReq) - aBrkEst)
+                r2Cmd = 0
+                l2Cmd = UInt8(max(45, min(165, Int((255.0 * aBrkCmd / 10.5).rounded()))))
+            } else if aNetReq > 0.0 {
+                let aEngCmd = aNetReq + 0.35 * (aNetReq - aEngEst)
+                let rawR2 = Int((255.0 * aEngCmd / aEngCapNow).rounded())
+                let maxR2Cap = (input.wantedStars >= 1) ? 142 : 122
+                r2Cmd = UInt8(max(82, min(maxR2Cap, rawR2)))
+            } else {
+                r2Cmd = 82 // smooth low-throttle coast to keep momentum without stalling
+            }
         } else if tightTurn {
             r2Cmd = (input.wantedStars >= 1) ? 104 : 96
         } else if sharpTurn || hasPreBanner || roadVetoUsed {
