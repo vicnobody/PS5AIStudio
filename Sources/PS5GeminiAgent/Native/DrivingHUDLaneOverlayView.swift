@@ -12,8 +12,16 @@ struct DrivingHUDLaneOverlayView: View {
     var showLaneLayer: Bool = true
     var showYoloLayer: Bool = true
 
+    private var isMenuSuppressed: Bool {
+        model.isPausedForVLM
+            || model.activeBranch == .menuOCR
+            || model.lastANE.cvMode == "menu_or_cutscene"
+            || model.lastANE.cvMode == "menu_cv"
+            || model.lastANE.multiTileVision.menuDetected
+    }
+
     private var shouldRenderLane: Bool {
-        guard model.isConnected else { return false }
+        guard model.isConnected, !isMenuSuppressed else { return false }
         return alwaysShowInDebug
             || model.fsdLiveHUDEnabled
             || model.isConfirmedDriving
@@ -76,22 +84,22 @@ struct DrivingHUDLaneOverlayView: View {
         GeometryReader { geo in
             let vRect = fitted16by9Rect(in: geo.size)
             ZStack(alignment: .topLeading) {
-                if shouldRenderLane && showLaneLayer {
-                    if hasFreshFSD {
-                        fsdCorridorCanvas(size: vRect.size, fsd: model.lastANE.fsd)
-                    } else {
-                        legacyCorridorCanvas(size: vRect.size)
+                if !isMenuSuppressed {
+                    if shouldRenderLane && showLaneLayer {
+                        if hasFreshFSD {
+                            fsdCorridorCanvas(size: vRect.size, fsd: model.lastANE.fsd)
+                        } else {
+                            legacyCorridorCanvas(size: vRect.size)
+                        }
+                        intentTargetLockAndConnector(size: vRect.size)
                     }
-                    fsdBEVRadarOverlay(size: vRect.size)
-                    fsdStatusBanner(size: vRect.size)
-                    vehicleGyroSignalBadge(size: vRect.size)
-                }
-                if showYoloLayer || (model.fsdLiveHUDEnabled && shouldRenderLane) {
-                    characterOverlayBox(size: vRect.size)
-                    if hasFreshFSD && shouldRenderLane {
-                        fsdObstaclesCanvasAndLabels(size: vRect.size, fsd: model.lastANE.fsd)
-                    } else {
-                        legacyObstacleBoxes(size: vRect.size)
+                    if showYoloLayer {
+                        characterOverlayBox(size: vRect.size)
+                        if hasFreshFSD && shouldRenderLane {
+                            fsdObstaclesCanvasAndLabels(size: vRect.size, fsd: model.lastANE.fsd)
+                        } else {
+                            legacyObstacleBoxes(size: vRect.size)
+                        }
                     }
                 }
             }
@@ -209,10 +217,18 @@ struct DrivingHUDLaneOverlayView: View {
     private func fsdObstaclesCanvasAndLabels(size: CGSize, fsd: FSDPerceptionSnapshot) -> some View {
         let w = size.width
         let h = size.height
+        let ane = model.lastANE
+        let filteredObs = fsd.obstacles.filter { obs in
+            if !model.isConfirmedDriving && ane.characterDetected && obs.label == "PERSON" {
+                let charCx = ane.characterBoxX + ane.characterBoxW * 0.5
+                if abs(obs.cx - charCx) < 0.14 && obs.y2 > 0.72 { return false }
+            }
+            return true
+        }
         return ZStack(alignment: .topLeading) {
             // Vector contours & corner-bracketed boxes in one GPU-accelerated Canvas
             Canvas { ctx, sz in
-                for obs in fsd.obstacles {
+                for obs in filteredObs {
                     let col = threatColor(obs.threat)
                     let rect = CGRect(
                         x: sz.width * obs.x1,
@@ -262,7 +278,7 @@ struct DrivingHUDLaneOverlayView: View {
             .frame(width: w, height: h)
 
             // Crisp floating distance + threat + source tags
-            ForEach(fsd.obstacles) { obs in
+            ForEach(filteredObs) { obs in
                 let col = threatColor(obs.threat)
                 let srcTag = obs.source == "YOLO+DEPTH" ? "" : " 3D"
                 let ttcStr = obs.ttcSeconds.map { String(format: " TTC%.1fs", $0) } ?? ""
@@ -383,6 +399,27 @@ struct DrivingHUDLaneOverlayView: View {
                     }
                 }
 
+                // Plot Locked Intent Target Diamond + Lane-to-Target Guidance Curve on BEV Radar!
+                let target = model.liveIntentTargetLock
+                if target.active && target.distM > 0.5 && target.distM <= maxDistM {
+                    let tp = m2px(latM: target.lateralM, distM: target.distM)
+                    let startPt = m2px(latM: 0, distM: 2.0)
+                    let ctrlPt = CGPoint(x: (startPt.x + tp.x) * 0.5, y: max(18, (startPt.y + tp.y) * 0.5 - 10))
+                    var guide = Path()
+                    guide.move(to: startPt)
+                    guide.addQuadCurve(to: tp, control: ctrlPt)
+                    ctx.stroke(guide, with: .color(Color(red: 1.0, green: 0.25, blue: 0.82).opacity(0.9)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [4, 3]))
+                    var diamond = Path()
+                    let dr: CGFloat = 6.5
+                    diamond.move(to: CGPoint(x: tp.x, y: tp.y - dr))
+                    diamond.addLine(to: CGPoint(x: tp.x + dr, y: tp.y))
+                    diamond.addLine(to: CGPoint(x: tp.x, y: tp.y + dr))
+                    diamond.addLine(to: CGPoint(x: tp.x - dr, y: tp.y))
+                    diamond.closeSubpath()
+                    ctx.fill(diamond, with: .color(Color(red: 1.0, green: 0.82, blue: 0.15)))
+                    ctx.stroke(diamond, with: .color(Color(red: 1.0, green: 0.20, blue: 0.80)), lineWidth: 1.8)
+                }
+
                 // Ego Vehicle Marker at bottom center
                 let egoRect = CGRect(x: w * 0.5 - 6.5, y: egoY - 9, width: 13, height: 17)
                 ctx.fill(Path(roundedRect: egoRect, cornerRadius: 3), with: .color(Color.cyan))
@@ -428,6 +465,106 @@ struct DrivingHUDLaneOverlayView: View {
         .position(x: size.width - radarW * 0.5 - 8, y: size.height - radarH * 0.5 - 8)
     }
 
+    // MARK: - 3b. Intent Target Highlight & Lane-Endpoint-to-Target Guidance Connector
+
+    private func intentTargetLockAndConnector(size: CGSize) -> some View {
+        let target = model.liveIntentTargetLock
+        let fsd = model.lastANE.fsd
+        let w = size.width
+        let h = size.height
+        return Group {
+            if target.active {
+                ZStack(alignment: .topLeading) {
+                    Canvas { ctx, sz in
+                        let sw = sz.width
+                        let sh = sz.height
+                        let tx = sw * target.anchorX
+                        let ty = sh * target.anchorY
+                        let endPt = CGPoint(x: tx, y: ty)
+
+                        // Start from far endpoint of FSD safePath (or bottom center if lane not ready)
+                        let startPt: CGPoint = {
+                            if hasFreshFSD, let sx = fsd.lane.safePathX.first, let sy = fsd.lane.ysNorm.first {
+                                return CGPoint(x: sw * sx, y: sh * sy)
+                            }
+                            return CGPoint(x: sw * 0.50, y: sh * 0.78)
+                        }()
+
+                        // 1. Glowing curved Bezier guidance line connecting Lane Endpoint -> Locked Target!
+                        let ctrlPt = CGPoint(
+                            x: startPt.x * 0.35 + endPt.x * 0.65,
+                            y: min(startPt.y, endPt.y) - abs(endPt.x - startPt.x) * 0.16
+                        )
+                        var curve = Path()
+                        curve.move(to: startPt)
+                        curve.addQuadCurve(to: endPt, control: ctrlPt)
+
+                        let magenta = Color(red: 1.0, green: 0.22, blue: 0.80)
+                        let gold = Color(red: 1.0, green: 0.85, blue: 0.18)
+                        ctx.stroke(curve, with: .color(magenta.opacity(0.35)), style: StrokeStyle(lineWidth: 8.0, lineCap: .round))
+                        ctx.stroke(
+                            curve,
+                            with: .linearGradient(Gradient(colors: [Color(red: 0.20, green: 1.0, blue: 0.65), magenta, gold]), startPoint: startPt, endPoint: endPt),
+                            style: StrokeStyle(lineWidth: 3.0, lineCap: .round, dash: [8, 5])
+                        )
+
+                        // 2. Target bounding highlight (solid corner lock for YOLO+CLIP+ViT, dashed zone for CLIP_TILE)
+                        let box = CGRect(
+                            x: sw * target.x1,
+                            y: sh * target.y1,
+                            width: max(18, sw * (target.x2 - target.x1)),
+                            height: max(18, sh * (target.y2 - target.y1))
+                        )
+                        if target.source == "CLIP_TILE" {
+                            ctx.fill(Path(roundedRect: box, cornerRadius: 8), with: .color(magenta.opacity(0.10)))
+                            ctx.stroke(Path(roundedRect: box, cornerRadius: 8), with: .color(gold.opacity(0.85)), style: StrokeStyle(lineWidth: 2.0, dash: [7, 5]))
+                        } else {
+                            ctx.fill(Path(roundedRect: box, cornerRadius: 5), with: .color(magenta.opacity(0.14)))
+                            ctx.stroke(Path(roundedRect: box, cornerRadius: 5), with: .color(gold), lineWidth: 2.6)
+                        }
+
+                        // 3. Endpoint Lock Diamond + Ring at ground contact (anchorX, anchorY)
+                        let ring = Path(ellipseIn: CGRect(x: endPt.x - 11, y: endPt.y - 11, width: 22, height: 22))
+                        ctx.stroke(ring, with: .color(magenta), lineWidth: 2.2)
+                        var dia = Path()
+                        let r: CGFloat = 6.0
+                        dia.move(to: CGPoint(x: endPt.x, y: endPt.y - r))
+                        dia.addLine(to: CGPoint(x: endPt.x + r, y: endPt.y))
+                        dia.addLine(to: CGPoint(x: endPt.x, y: endPt.y + r))
+                        dia.addLine(to: CGPoint(x: endPt.x - r, y: endPt.y))
+                        dia.closeSubpath()
+                        ctx.fill(dia, with: .color(gold))
+                        ctx.stroke(dia, with: .color(.white), lineWidth: 1.2)
+                    }
+                    .frame(width: w, height: h)
+
+                    // Floating Intent Target Badge above locked object
+                    let badgeText = String(
+                        format: "🎯 %@ • CLIP %.2f • %.1fm",
+                        target.targetLabel, target.clipScore, target.distM
+                    )
+                    Text(badgeText)
+                        .font(.system(size: 9.0, weight: .black, design: .monospaced))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 1.0, green: 0.85, blue: 0.20), Color(red: 1.0, green: 0.45, blue: 0.85)],
+                                startPoint: .leading, endPoint: .trailing
+                            )
+                        )
+                        .cornerRadius(4)
+                        .shadow(color: Color.black.opacity(0.65), radius: 3)
+                        .position(
+                            x: max(90, min(w - 90, w * target.anchorX)),
+                            y: max(16, h * target.y1 - 12)
+                        )
+                }
+            }
+        }
+    }
+
     // MARK: - 4. Compact Telemetry Strip & Vehicle Gyro Badge
 
     private func fsdStatusBanner(size: CGSize) -> some View {
@@ -438,14 +575,18 @@ struct DrivingHUDLaneOverlayView: View {
             let wallTag = fsd.s0.isFlatWall ? " 🚨WALL AHEAD!" : ""
             let obsCount = fsd.obstacles.count
             let structCount = fsd.obstacles.filter { $0.source != "YOLO+DEPTH" }.count
+            let dFPS = model.lastANE.depthFPS
+            let dTTC = model.lastANE.depthTTCSeconds
+            let ttcTag = dTTC < 9.5 ? String(format: " • 3F-TTC %.1fs", dTTC) : ""
             label = String(
-                format: "🛣️ FSD 214×120 [3F中位] • 車道%d%%(%.1fm) • 障礙%d(3D:%d) • 最近%.1fm • 避障%+.2f • %.1fms%@",
+                format: "🛣️ Depth %.0fFPS[3F中位]%@ • 車道%d%%(%.1fm) • 障礙%d(3D:%d) • 最近%.1fm • 避障%+.2f%@",
+                dFPS,
+                ttcTag,
                 Int((fsd.lane.laneConfidence * 100).rounded()),
                 fsd.lane.laneWidthM,
                 obsCount, structCount,
                 min(40.0, fsd.s0.minCorridorDistM),
                 fsd.s0.obsAvoidShift,
-                fsd.cvMs,
                 wallTag
             )
             isAlert = fsd.s0.isFlatWall || fsd.s0.minCorridorDistM < 8.0

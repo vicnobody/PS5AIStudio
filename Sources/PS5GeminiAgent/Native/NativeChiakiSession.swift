@@ -3520,8 +3520,6 @@ public final class NativePS5StudioModel: ObservableObject {
             let isMenuLikeNow = moduleToggles.enableMenuCutsceneGate && !activeCurriculumSuppressMenu && (
                 (lastANE.cvMode == "menu_or_cutscene" && lastANE.cvModeReason != "cinematic_letterbox" && !aneMenuFalsePositive)
                 || (visionSceneIsFresh && (cachedVisionScene == "menu" || cachedVisionScene == "menu_or_cutscene"))
-                || lastJev?.sceneState == "menu_or_cutscene"
-                || currentSituation == .menuPlanning
             )
             let hasCombatEvidenceNow = hudWantedStars >= 1
                 || acousticAlert.gunshotDetected
@@ -3530,6 +3528,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 || lastJev?.routeChoice == "combat_action"
             let confirmedSeatedDrivingNow = (lastDrivingLatched || (curriculumLastSeatedAt > 0 && (nowTick - curriculumLastSeatedAt) < 4.0)) && !hasRealMenuOCRKeywords && !MenuIntentVLMOnlyGate.hasMenuOrStoreOCR(lastANE.allOCRTexts)
             let menuVLMOnlyRoute = isMenuIntentVLMOnlyActive
+            // Periodic live menu exit recovery: if we are NOT in a real menu anymore, release stale `.d1MenuMap` immediately!
+            if !menuVLMOnlyRoute && activeLayerADomain == .d1MenuMap {
+                activeLayerADomain = (v2GoalMode == "sell_car" && (confirmedSeatedDrivingNow || isConfirmedDriving)) ? .d3VehicleSell : .d5ExploreMove
+                if cachedVisionScene == "menu" || cachedVisionScene == "menu_or_cutscene" {
+                    cachedVisionScene = confirmedSeatedDrivingNow ? "driving" : "on_foot"
+                }
+            }
             if let locked {
                 inferred = locked
                 reason = "🔒 使用者鎖定分支：\(locked.shortTag)"
@@ -8112,15 +8117,15 @@ public final class NativePS5StudioModel: ObservableObject {
                 case .reflexInterrupt, .menuOCR, .cutsceneDialogue:
                     return (0.0, 0.0)
                 case .driving:
-                    return (15.0, 10.0)
+                    return (20.0, 14.0)
                 case .combat, .wantedEvasion:
-                    return (12.0, 12.0)
+                    return (15.0, 12.0)
                 default:
-                    return (5.0, 8.0)
+                    return (8.0, 8.0)
                 }
             }()
-            let effDepthHz = fsdLiveHUDEnabled ? max(min(budget.depthHz, stateDepthHz), 12.0) : min(budget.depthHz, stateDepthHz)
-            let effYoloHz = fsdLiveHUDEnabled ? max(min(budget.yoloHz, stateYoloHz), 10.0) : min(budget.yoloHz, stateYoloHz)
+            let effDepthHz = fsdLiveHUDEnabled ? max(min(budget.depthHz, stateDepthHz), 18.0) : min(budget.depthHz, stateDepthHz)
+            let effYoloHz = fsdLiveHUDEnabled ? max(min(budget.yoloHz, stateYoloHz), 12.0) : min(budget.yoloHz, stateYoloHz)
             let depthPeriod = effDepthHz > 0 ? (1.0 / effDepthHz) : 999.0
             let yoloPeriod = effYoloHz > 0 ? (1.0 / effYoloHz) : 999.0
             // Static-scene Depth skip: when not driving and frame is motionless (<0.5% diff), refresh Depth at most once every 1.2s
@@ -8132,7 +8137,13 @@ public final class NativePS5StudioModel: ObservableObject {
             let inRecentBoardingOCR = (t0 - lastAutoEnterCarTriangleTime) < 15.0
                 || (t0 - curriculumLastInteractAt) < 15.0
                 || t0 < curriculumDoorAnimUntil
-            let runOCR = moduleToggles.enableOCRHudCV && (budget.enableOCR || inRecentBoardingOCR || activeBranch == .onFootCV || activeBranch == .reflexInterrupt)
+            // Periodic Menu Re-Verification: while in `.menuOCR` or `.d1MenuMap`, ALWAYS keep OCR alive so stale
+            // menu text NEVER freezes forever, and periodically wake VLM to confirm whether we are truly still in a menu!
+            let inMenuReverify = (activeBranch == .menuOCR || activeLayerADomain == .d1MenuMap)
+            if inMenuReverify && isAIRunning && (t0 - localMetaUpdatedAt) >= 2.5 {
+                urgentVLMWakeRequested = true
+            }
+            let runOCR = moduleToggles.enableOCRHudCV && (budget.enableOCR || inRecentBoardingOCR || inMenuReverify || activeBranch == .onFootCV || activeBranch == .reflexInterrupt)
             if !moduleToggles.enableDepthAnything && !moduleToggles.enableYOLO && !moduleToggles.enableOCRHudCV {
                 if !lastANE.detectedObjects.isEmpty || lastANE.depthAvailable || !lastANE.allOCRTexts.isEmpty {
                     lastANE = .empty
@@ -8141,21 +8152,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 continue
             }
 
-            // Interleave Depth and YOLO on separate ticks so they NEVER collide on the single Apple ANE hardware queue!
-            var runDepth = false
-            var runYOLO = false
-            if depthDue && yoloDue {
-                let depthOverdue = (t0 - lastDepthRunTs) / max(0.05, effectiveDepthPeriod)
-                let yoloOverdue = (t0 - lastYoloRunTs) / max(0.05, yoloPeriod)
-                if depthOverdue >= yoloOverdue {
-                    runDepth = true
-                } else {
-                    runYOLO = true
-                }
-            } else {
-                runDepth = depthDue
-                runYOLO = yoloDue
-            }
+            // Depth now runs asynchronously on `depthAsyncQueue` (non-blocking!), so Depth and YOLO can both
+            // trigger without starving Depth FPS down to 8Hz!
+            let runDepth = depthDue
+            let runYOLO = yoloDue
 
             if runOCR || runDepth || runYOLO {
                 if isConnected && streamFPS > 0 && isAIRunning && !isHumanTakingOver {

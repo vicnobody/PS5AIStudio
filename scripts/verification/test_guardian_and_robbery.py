@@ -1771,11 +1771,11 @@ do {
     results.append(TestRes(id: "C35", title: "3 幀環狀中位數深度去抖 [D(t-2),D(t-1),D(t)] 免疫反光尖峰 ＋ 實際寬闊車道走廊", passed: ok, detail: "spikeVal=\(String(format: "%.2f", smoothed.first ?? -1)) laneW=\(String(format: "%.2f", snap.lane.laneWidthM))m botSpan=\(String(format: "%.2f", botW)) yEnd=\(String(format: "%.2f", snap.lane.ysNorm.last ?? 0))"))
 }
 
-// C36: Menu-Intent VLM-Only Isolation Gate (ignores Jev/S0/CleanSellCar/YOLO in menus & auto-detects Store promo overlays)
+// C36: Menu-Intent VLM-Only Isolation Gate (ignores Jev/S0/CleanSellCar/YOLO in menus, auto-detects Store promo overlays & NEVER self-latches on stale domain)
 do {
-    let byDomain = MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+    let byMacro = MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
         activeDomain: .d1MenuMap, activeBranchIsMenu: false,
-        mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
+        mapSearchRunning: true, settingWaypoint: false, returningToGTA6: false,
         ocrLines: [], vlmSceneState: "on_foot", vlmSceneFresh: false
     )
     let byStoreOCR = MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
@@ -1794,14 +1794,39 @@ do {
         mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
         ocrLines: ["丁卡 斯國一", "1.05 英里"], vlmSceneState: "driving", vlmSceneFresh: true
     )
-    // Anti-self-latch: stale d1MenuMap + activeBranchIsMenu=true MUST release immediately when fresh VLM confirms gameplay & no menu OCR!
-    let noSelfLatch = !MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+    // Anti-self-latch: stale d1MenuMap + stale VLM (>10s) + empty OCR + no macro MUST release immediately!
+    let noSelfLatchFresh = !MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
         activeDomain: .d1MenuMap, activeBranchIsMenu: true,
         mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
         ocrLines: [], vlmSceneState: "driving", vlmSceneFresh: true
     )
-    let ok = byDomain && byStoreOCR && storeDetected && byPauseOCR && !normalGameplay && noSelfLatch
-    results.append(TestRes(id: "C36", title: "選單意圖 VLM 專屬隔離閘：意圖在選單或商店頁時完全無視 Jev/S0/其他回饋，僅保留 VLM 控制（且絕不自鎖）", passed: ok, detail: "byDomain=\(byDomain) byStoreOCR=\(byStoreOCR) store=\(storeDetected) byPause=\(byPauseOCR) normalGameplay=\(normalGameplay) noSelfLatch=\(noSelfLatch)"))
+    let noSelfLatchStaleVLM = !MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+        activeDomain: .d1MenuMap, activeBranchIsMenu: true,
+        mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
+        ocrLines: [], vlmSceneState: "menu", vlmSceneFresh: false
+    )
+    let ok = byMacro && byStoreOCR && storeDetected && byPauseOCR && !normalGameplay && noSelfLatchFresh && noSelfLatchStaleVLM
+    results.append(TestRes(id: "C36", title: "選單意圖 VLM 專屬隔離閘：意圖在選單/商店頁僅保留 VLM 控制，無實證或 VLM 過期立即解鎖防自鎖", passed: ok, detail: "byMacro=\(byMacro) byStoreOCR=\(byStoreOCR) store=\(storeDetected) byPause=\(byPauseOCR) normal=\(normalGameplay) noLatchFresh=\(noSelfLatchFresh) noLatchStale=\(noSelfLatchStaleVLM)"))
+}
+
+// C37: True 3-frame stacked inverse-depth TTC [D(t-2), D(t-1), D(t)] + single-frame glare rejection
+do {
+    let n = FSDPerceptionEngine.gridW * FSDPerceptionEngine.gridH
+    let d0 = [Float](repeating: 0.40, count: n)
+    let d1 = [Float](repeating: 0.45, count: n)
+    let d2 = [Float](repeating: 0.50, count: n)
+    let ttcClosing = ANEPerceptor.compute3FrameDepthTTC(ring: [d0, d1, d2], timestamps: [1.00, 1.05, 1.10])
+    // Exact inverse-depth TTC: d0 * dt / (d2 - d0) = 0.40 * 0.10 / 0.10 = 0.40s
+    let closingOK = abs(ttcClosing - 0.40) < 0.02
+
+    // Single-frame headlight glare spike (0.40 -> 0.95 -> 0.41) MUST NOT trigger TTC!
+    let dSpike = [Float](repeating: 0.95, count: n)
+    let d2Flat = [Float](repeating: 0.41, count: n)
+    let ttcSpike = ANEPerceptor.compute3FrameDepthTTC(ring: [d0, dSpike, d2Flat], timestamps: [1.00, 1.05, 1.10])
+    let spikeRejected = ttcSpike >= 90.0
+
+    let ok = closingOK && spikeRejected
+    results.append(TestRes(id: "C37", title: "3 幀疊加 DepthAnythingV2 倒數深度 TTC（d0·Δt/(d2-d0)）精準碰撞預警＋免疫單幀反光尖峰", passed: ok, detail: "ttcClosing=\(String(format: "%.2f", ttcClosing))s (expected 0.40s) ttcSpike=\(String(format: "%.1f", ttcSpike))s"))
 }
 
 let enc = JSONEncoder()

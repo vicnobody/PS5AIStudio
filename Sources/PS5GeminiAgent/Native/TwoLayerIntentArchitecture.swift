@@ -2112,7 +2112,7 @@ public struct MenuIntentVLMOnlyGate {
         }
         // 3. Fresh VLM scene confirmation is authoritative:
         //    - If VLM confirms "menu" / "menu_or_cutscene" -> isolate to VLM-only.
-        //    - If VLM confirms live gameplay ("driving" / "on_foot" / "interact_prompt" / "combat") -> NEVER self-latch!
+        //    - If VLM confirms live gameplay -> NEVER self-latch!
         if vlmSceneFresh {
             if vlmSceneState == "menu" || vlmSceneState == "menu_or_cutscene" {
                 return true
@@ -2121,12 +2121,9 @@ public struct MenuIntentVLMOnlyGate {
                 return false
             }
         }
-        // 4. Explicit Layer-A `.d1MenuMap` intent isolates to VLM-only when no fresh gameplay VLM contradicts it.
-        if activeDomain == .d1MenuMap {
-            return true
-        }
-        // 5. High-confidence global pause/map menu detection (only if not contradicted above).
-        if multiTileConcept == "pause_or_map_menu" && multiTileScore >= 0.30 {
+        // 4. NEVER self-latch on stale `.d1MenuMap` or `activeBranchIsMenu` when live OCR sees zero menu text
+        //    and no VLM menu macro is running! Only isolate if high-confidence CLIP confirms full-screen menu.
+        if multiTileConcept == "pause_or_map_menu" && multiTileScore >= 0.34 {
             return true
         }
         return false

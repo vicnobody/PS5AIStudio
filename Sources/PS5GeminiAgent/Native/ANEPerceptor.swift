@@ -71,6 +71,8 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
     public let depthGrid3x3: [Double]         // 9-cell openness [TL,TC,TR, ML,MC,MR, BL,BC,BR]
     public let depthSteerBias: Double         // -1.0 (steer left) ... +1.0 (steer right) toward deepest open path
     public let frontCollisionRisk: Bool
+    public let depthFPS: Double               // Rolling real-time DepthAnythingV2 completion FPS
+    public let depthTTCSeconds: Double        // 3-frame stacked inverse-depth TTC from [D(t-2), D(t-1), D(t)] (99.0 = clear)
 
     // 4. Full Scene Decomposition: Objects (YOLO11n CoreML), Horizon/Lines, Saliency POIs & CV Action Mode
     public let detectedObjects: [DetectedSceneObject]
@@ -104,6 +106,8 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
     public let multiTileVision: MultiTileVisionSnapshot
     // 10. High-precision 214x120 Depth ground-plane residual obstacles + 12-band perspective lane corridor + S0 drop-in
     public let fsd: FSDPerceptionSnapshot
+    // 11. Ego-centric BEV world memory with FastViT-T8 vehicle subtypes & yaw-compensated persistence
+    public let worldMemory: [WorldMemoryEntity]
 
     public static let empty = ANEPerceptionResult(
         timestamp: 0,
@@ -116,6 +120,7 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
         depthAvailable: false, depthLeftOpen: 1, depthCenterOpen: 1, depthRightOpen: 1,
         depthGrid3x3: [1, 1, 1, 1, 1, 1, 1, 1, 1],
         depthSteerBias: 0, frontCollisionRisk: false,
+        depthFPS: 0, depthTTCSeconds: 99.0,
         detectedObjects: [], saliencyPOIs: [],
         horizonDetected: false, horizonAngleDeg: 0,
         cvMode: "unknown", cvModeConfidence: 0, cvModeReason: "",
@@ -132,7 +137,8 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
         traversability: .clear,
         sceneFingerprint: .empty,
         multiTileVision: .empty,
-        fsd: .empty
+        fsd: .empty,
+        worldMemory: []
     )
 
     public var compactCVSummary: String {
@@ -224,9 +230,15 @@ public final class ANEPerceptor: @unchecked Sendable {
     private var lastDepthCompletedAt: TimeInterval = 0
     private var lastDepthLatencyMs: Int = 0
     private var depth214Ring: [[Float]] = []
+    private var depthTimestampsRing: [TimeInterval] = []
+    private var recentDepthDoneTimes: [TimeInterval] = []
+    private var cachedDepthFPS: Double = 0.0
+    private var cachedDepthTTCSeconds: Double = 99.0
     private var depthGridRing: [[Double]] = []
     private var depthTripletRing: [(Double, Double, Double, Double)] = []
     private var cachedFSD: FSDPerceptionSnapshot = .empty
+    private var cachedDetectedObjects: [DetectedSceneObject] = []
+    private var cachedDetectedObjectsAt: TimeInterval = 0
     public let fsdEngine = FSDPerceptionEngine()
     public let lightweightCVPack = LightweightCVPack()
     public let tracker = OCSortTracker()
@@ -234,7 +246,13 @@ public final class ANEPerceptor: @unchecked Sendable {
     public let traversabilityAnalyzer = TraversabilityAnalyzer()
     public let sceneFingerprintAnalyzer = SceneFingerprintAnalyzer()
     public let multiTileEncoder = MultiTileVisionEncoder()
+    public let vehicleClassifier = FastViTVehicleClassifier()
+    public let egoWorldMemory = EgoWorldMemory()
     private var lastTrackingTime: TimeInterval = 0
+    private var lastMultiTileAt: TimeInterval = 0
+    private var cachedMultiTile: MultiTileVisionSnapshot = .empty
+    private var lastVehicleClassifyAt: TimeInterval = 0
+    private var cachedVehicleLabels: [Int: VehicleFineLabel] = [:]
 
     public init(loadDepthModelAsync: Bool = false) {
         if loadDepthModelAsync {
@@ -257,7 +275,15 @@ public final class ANEPerceptor: @unchecked Sendable {
             lastDepthDispatchAt = 0
             lastDepthCompletedAt = 0
             lastDepthLatencyMs = 0
+            lastMultiTileAt = 0
+            cachedMultiTile = .empty
+            lastVehicleClassifyAt = 0
+            cachedVehicleLabels.removeAll()
             depth214Ring.removeAll()
+            depthTimestampsRing.removeAll()
+            recentDepthDoneTimes.removeAll()
+            cachedDepthFPS = 0.0
+            cachedDepthTTCSeconds = 99.0
             depthGridRing.removeAll()
             depthTripletRing.removeAll()
             cachedFSD = .empty
@@ -267,6 +293,8 @@ public final class ANEPerceptor: @unchecked Sendable {
         flowAnalyzer.reset()
         sceneFingerprintAnalyzer.reset()
         multiTileEncoder.unload()
+        vehicleClassifier.unload()
+        egoWorldMemory.reset()
     }
 
     /// Lazily load only the enabled CoreML ANE models on demand when AI starts.
@@ -453,17 +481,17 @@ public final class ANEPerceptor: @unchecked Sendable {
 
     /// Runs zero-copy ANE perception directly on a `CVPixelBuffer` (or `CGImage` for offline file tests).
     /// Respects the adaptive `runOCR` / `runDepth` / `runYOLO` budget flags from `AdaptivePerceptionScheduler`.
-    public func analyze(pixelBuffer: CVPixelBuffer, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, movingForward: Bool = true) -> ANEPerceptionResult {
+    public func analyze(pixelBuffer: CVPixelBuffer, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        return runRequests(with: handler, pixelBuffer: pixelBuffer, cgImage: nil, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward)
+        return runRequests(with: handler, pixelBuffer: pixelBuffer, cgImage: nil, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward, egoHeadingDeg: egoHeadingDeg, egoForwardSpeedMps: egoForwardSpeedMps)
     }
 
-    public func analyze(cgImage: CGImage, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, movingForward: Bool = true) -> ANEPerceptionResult {
+    public func analyze(cgImage: CGImage, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-        return runRequests(with: handler, pixelBuffer: nil, cgImage: cgImage, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward)
+        return runRequests(with: handler, pixelBuffer: nil, cgImage: cgImage, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward, egoHeadingDeg: egoHeadingDeg, egoForwardSpeedMps: egoForwardSpeedMps)
     }
 
-    private func runRequests(with handler: VNImageRequestHandler, pixelBuffer: CVPixelBuffer?, cgImage: CGImage?, runOCR: Bool, runDepth: Bool, runYOLO: Bool, rightStickActive: Bool = false, movingForward: Bool = true) -> ANEPerceptionResult {
+    private func runRequests(with handler: VNImageRequestHandler, pixelBuffer: CVPixelBuffer?, cgImage: CGImage?, runOCR: Bool, runDepth: Bool, runYOLO: Bool, rightStickActive: Bool = false, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
         let tVisionStart = Date().timeIntervalSinceReferenceDate
         let now = tVisionStart
 
@@ -691,8 +719,8 @@ public final class ANEPerceptor: @unchecked Sendable {
         // 3. 3D Road Depth on ANE (DepthAnythingV2SmallF16 CoreML) — Non-blocking ~20Hz async schedule
         //    with 3-frame sliding ring buffer [D(t-2), D(t-1), D(t)] -> Median-of-3 D_smooth!
         //    High-frequency 30Hz TTC + Optical Flow + YOLO11n NEVER blocks on the 27.5ms Depth call.
-        var (depthAvail, dLeft, dCenter, dRight, dGrid, dBias, collisionRisk, depth214, depthCompletedAt, depthMs): (Bool, Double, Double, Double, [Double], Double, Bool, [Float]?, TimeInterval, Int) = lock.withLock {
-            (cachedDepthAvailable, cachedDepthLeft, cachedDepthCenter, cachedDepthRight, cachedDepthGrid, cachedDepthBias, cachedCollisionRisk, cachedDepth214x120, lastDepthCompletedAt, lastDepthLatencyMs)
+        var (depthAvail, dLeft, dCenter, dRight, dGrid, dBias, collisionRisk, depth214, depthCompletedAt, depthMs, liveDepthFPS, liveDepthTTC): (Bool, Double, Double, Double, [Double], Double, Bool, [Float]?, TimeInterval, Int, Double, Double) = lock.withLock {
+            (cachedDepthAvailable, cachedDepthLeft, cachedDepthCenter, cachedDepthRight, cachedDepthGrid, cachedDepthBias, cachedCollisionRisk, cachedDepth214x120, lastDepthCompletedAt, lastDepthLatencyMs, cachedDepthFPS, cachedDepthTTCSeconds)
         }
         var depthUpdatedThisTick = false
 
@@ -718,6 +746,8 @@ public final class ANEPerceptor: @unchecked Sendable {
                     depth214 = smoothed.depth214x120
                     depthCompletedAt = now
                     depthMs = ms
+                    liveDepthFPS = smoothed.depthFPS
+                    liveDepthTTC = smoothed.depthTTCSeconds
                 }
             } else if let pbForAsync = pixelBuffer {
                 // Steady-state non-blocking 20Hz (~50ms period) background Depth update
@@ -797,6 +827,15 @@ public final class ANEPerceptor: @unchecked Sendable {
                     detectedObjects = Array(detectedObjects.prefix(10))
                 }
             }
+            lock.withLock {
+                cachedDetectedObjects = detectedObjects
+                cachedDetectedObjectsAt = now
+            }
+        } else {
+            let (prevObjs, prevAt) = lock.withLock { (cachedDetectedObjects, cachedDetectedObjectsAt) }
+            if (now - prevAt) <= 0.65 {
+                detectedObjects = prevObjs
+            }
         }
 
         // 4b. Fuse YOLO11n Forward-Lane Obstacles into Depth3D Collision Risk & Evasion Steer Bias!
@@ -859,7 +898,9 @@ public final class ANEPerceptor: @unchecked Sendable {
                 pixelBuffer: pixelBuffer,
                 cgImage: cgImage,
                 yoloObjects: detectedObjects,
-                timestamp: now
+                timestamp: now,
+                egoHeadingDeg: egoHeadingDeg,
+                egoForwardSpeedMps: egoForwardSpeedMps
             )
             lock.withLock { cachedFSD = fsdSnap }
             // Fuse high-precision corridor openness & dead-end/imminent obstacle alert directly into ANE depth outputs!
@@ -899,12 +940,14 @@ public final class ANEPerceptor: @unchecked Sendable {
         let traversability: TraversabilitySnapshot
         let sceneFingerprint: SceneFingerprintSnapshot
         let multiTileVision: MultiTileVisionSnapshot
+        let worldMemory: [WorldMemoryEntity]
         if isQTEFastMode {
             trackedObjects = []
             cameraAlignment = .neutral
             traversability = .clear
             sceneFingerprint = .empty
             multiTileVision = .empty
+            worldMemory = egoWorldMemory.snapshot()
         } else {
             let dt: Double = lock.withLock {
                 let prev = lastTrackingTime
@@ -943,11 +986,68 @@ public final class ANEPerceptor: @unchecked Sendable {
             }
             if let pixelBuffer {
                 sceneFingerprint = sceneFingerprintAnalyzer.analyze(pixelBuffer: pixelBuffer, now: now)
-                multiTileEncoder.loadEncoderIfPresent()
-                multiTileVision = multiTileEncoder.encodeBatch(pixelBuffer: pixelBuffer)
+                // Throttle MobileCLIP-S0 (5 Hz) and FastViT-T8 (4 Hz, 1 crop/tick) so DepthAnythingV2 (20 Hz)
+                // & YOLO11n stay uncontended on the ANE and BEV updates remain crisp and immediate.
+                let (shouldRunCLIP, prevCLIP, shouldRunViT, prevViT) = lock.withLock { () -> (Bool, MultiTileVisionSnapshot, Bool, [Int: VehicleFineLabel]) in
+                    let runC = (now - lastMultiTileAt) >= 0.20
+                    let runV = (now - lastVehicleClassifyAt) >= 0.25
+                    return (runC, cachedMultiTile, runV, cachedVehicleLabels)
+                }
+                if shouldRunCLIP {
+                    multiTileEncoder.loadEncoderIfPresent()
+                    let freshCLIP = multiTileEncoder.encodeBatch(pixelBuffer: pixelBuffer, candidateObjects: detectedObjects)
+                    lock.withLock {
+                        cachedMultiTile = freshCLIP
+                        lastMultiTileAt = now
+                    }
+                    multiTileVision = freshCLIP
+                } else {
+                    multiTileVision = prevCLIP
+                }
+                let vehicleLabels: [Int: VehicleFineLabel]
+                if shouldRunViT {
+                    vehicleClassifier.loadIfPresent()
+                    let freshViT = vehicleClassifier.classifyTracks(
+                        pixelBuffer: pixelBuffer,
+                        tracks: trackedObjects,
+                        now: now,
+                        maxPerFrame: 1
+                    )
+                    lock.withLock {
+                        cachedVehicleLabels = freshViT
+                        lastVehicleClassifyAt = now
+                    }
+                    vehicleLabels = freshViT
+                } else {
+                    vehicleLabels = prevViT
+                }
+                // Estimate Δyaw from camera FOE offset (positive = turning right) and Δz when moving forward
+                let foeDelta = cameraAlignment.foeX - 0.5
+                let estDeltaYaw = abs(foeDelta) > 0.04 ? (foeDelta * 0.45 * dt * 10.0) : 0.0
+                let estDeltaZ = movingForward ? (cvMode == "driving" ? 10.0 * dt : 2.2 * dt) : 0.0
+                worldMemory = egoWorldMemory.update(
+                    tracks: trackedObjects,
+                    detectedObjects: detectedObjects,
+                    vehicleLabels: vehicleLabels,
+                    fsdObstacles: fsdSnap.obstacles,
+                    clipTopTag: multiTileVision.topPrompts.first?.labelZh ?? "",
+                    deltaYawRad: estDeltaYaw,
+                    deltaForwardM: estDeltaZ,
+                    now: now
+                )
             } else {
                 sceneFingerprint = .empty
                 multiTileVision = .empty
+                worldMemory = egoWorldMemory.update(
+                    tracks: trackedObjects,
+                    detectedObjects: detectedObjects,
+                    vehicleLabels: vehicleClassifier.allCachedLabels(),
+                    fsdObstacles: fsdSnap.obstacles,
+                    clipTopTag: "",
+                    deltaYawRad: 0,
+                    deltaForwardM: 0,
+                    now: now
+                )
             }
         }
 
@@ -975,6 +1075,8 @@ public final class ANEPerceptor: @unchecked Sendable {
             depthGrid3x3: dGrid,
             depthSteerBias: dBias,
             frontCollisionRisk: collisionRisk,
+            depthFPS: liveDepthFPS,
+            depthTTCSeconds: liveDepthTTC,
             detectedObjects: detectedObjects,
             saliencyPOIs: pois,
             horizonDetected: horizonDet,
@@ -997,7 +1099,8 @@ public final class ANEPerceptor: @unchecked Sendable {
             traversability: traversability,
             sceneFingerprint: sceneFingerprint,
             multiTileVision: multiTileVision,
-            fsd: fsdSnap
+            fsd: fsdSnap,
+            worldMemory: worldMemory
         )
     }
 
@@ -1520,17 +1623,80 @@ public final class ANEPerceptor: @unchecked Sendable {
         return out
     }
 
+    /// Computes scale-free Time-To-Collision directly from 3 stacked inverse-depth frames `[D(t-2), D(t-1), D(t)]`.
+    /// Because `DepthAnythingV2` outputs inverse depth `d ∝ 1/Z`, the scale factor cancels out exactly:
+    /// `TTC = d0 * (t2 - t0) / (d2 - d0)`!
+    /// Requires monotonic closing (`d1 >= d0 - 0.004 && d2 > d1`) so single-frame glare spikes NEVER false-trigger.
+    public static func compute3FrameDepthTTC(ring: [[Float]], timestamps: [TimeInterval]) -> Double {
+        guard ring.count >= 3, timestamps.count >= 3 else { return 99.0 }
+        let dw = FSDPerceptionEngine.gridW
+        let dh = FSDPerceptionEngine.gridH
+        let expected = dw * dh
+        let f0 = ring[ring.count - 3]
+        let f1 = ring[ring.count - 2]
+        let f2 = ring[ring.count - 1]
+        guard f0.count == expected, f1.count == expected, f2.count == expected else { return 99.0 }
+        let dt = timestamps[timestamps.count - 1] - timestamps[timestamps.count - 3]
+        guard dt >= 0.03 && dt <= 0.80 else { return 99.0 }
+
+        let y0 = Int(Double(dh) * 0.46), y1 = Int(Double(dh) * 0.72)
+        let x0 = Int(Double(dw) * 0.35), x1 = Int(Double(dw) * 0.65)
+        func corridorP75(_ grid: [Float]) -> Double {
+            var vals: [Float] = []
+            vals.reserveCapacity(((y1 - y0) / 2 + 1) * ((x1 - x0) / 2 + 1))
+            var y = y0
+            while y < y1 {
+                let row = y * dw
+                var x = x0
+                while x < x1 {
+                    vals.append(grid[row + x])
+                    x += 2
+                }
+                y += 2
+            }
+            guard !vals.isEmpty else { return 0.0 }
+            vals.sort()
+            return Double(vals[min(vals.count - 1, Int(Double(vals.count) * 0.75))])
+        }
+
+        let d0 = corridorP75(f0)
+        let d1 = corridorP75(f1)
+        let d2 = corridorP75(f2)
+        // Require monotonic 3-frame approach + meaningful closing delta + close enough inverse depth
+        guard d0 > 0.05, d1 >= (d0 - 0.004), d2 > d1, (d2 - d0) >= 0.025, d2 >= 0.35 else {
+            return 99.0
+        }
+        let ttc = (d0 * dt) / (d2 - d0)
+        return max(0.15, min(10.0, ttc))
+    }
+
     /// Pushes a newly completed DepthAnythingV2 frame into the 3-frame sliding ring buffer `[D(t-2), D(t-1), D(t)]`
-    /// and updates the lock-protected `D_smooth` cache read by the non-blocking 30Hz TTC + YOLO foreground loop.
+    /// and updates the lock-protected `D_smooth` cache, rolling `depthFPS`, and 3-frame stacked `depthTTCSeconds`.
     private func ingestDepthPixelBufferIntoRing(
         _ pb: CVPixelBuffer,
         latencyMs: Int,
         now: TimeInterval
-    ) -> (leftOpen: Double, centerOpen: Double, rightOpen: Double, grid3x3: [Double], steerBias: Double, collisionRisk: Bool, depth214x120: [Float]) {
+    ) -> (leftOpen: Double, centerOpen: Double, rightOpen: Double, grid3x3: [Double], steerBias: Double, collisionRisk: Bool, depth214x120: [Float], depthFPS: Double, depthTTCSeconds: Double) {
         let stats = Self.analyzeDepthPixelBuffer(pb)
         return lock.withLock {
             depth214Ring.append(stats.depth214x120)
-            if depth214Ring.count > 3 { depth214Ring.removeFirst(depth214Ring.count - 3) }
+            depthTimestampsRing.append(now)
+            if depth214Ring.count > 3 {
+                depth214Ring.removeFirst(depth214Ring.count - 3)
+                depthTimestampsRing.removeFirst(depthTimestampsRing.count - 3)
+            }
+
+            recentDepthDoneTimes.append(now)
+            recentDepthDoneTimes.removeAll { (now - $0) > 2.0 }
+            let liveFPS: Double
+            if recentDepthDoneTimes.count >= 2, let firstTs = recentDepthDoneTimes.first {
+                let span = max(0.25, now - firstTs)
+                liveFPS = Double(recentDepthDoneTimes.count - 1) / span
+            } else {
+                liveFPS = latencyMs > 0 ? min(20.0, 1000.0 / Double(latencyMs)) : 0.0
+            }
+
+            let depthTTC = Self.compute3FrameDepthTTC(ring: depth214Ring, timestamps: depthTimestampsRing)
 
             depthGridRing.append(stats.grid3x3)
             if depthGridRing.count > 3 { depthGridRing.removeFirst(depthGridRing.count - 3) }
@@ -1570,21 +1736,24 @@ public final class ANEPerceptor: @unchecked Sendable {
             } else {
                 sLeft = stats.leftOpen; sCenter = stats.centerOpen; sRight = stats.rightOpen; sBias = stats.steerBias
             }
-            let sCollision = sCenter < 0.24 || (stats.collisionRisk && sCenter < 0.34)
+            let sCollision = sCenter < 0.24 || (stats.collisionRisk && sCenter < 0.34) || depthTTC <= 1.25
+            let effCenter = depthTTC <= 1.25 ? min(sCenter, 0.20) : sCenter
 
             cachedDepthAvailable = true
             cachedDepthLeft = sLeft
-            cachedDepthCenter = sCenter
+            cachedDepthCenter = effCenter
             cachedDepthRight = sRight
             cachedDepthGrid = smoothGrid
             cachedDepthBias = sBias
             cachedCollisionRisk = sCollision
             cachedDepth214x120 = smooth214
+            cachedDepthFPS = liveFPS
+            cachedDepthTTCSeconds = depthTTC
             lastDepthCompletedAt = now
             lastDepthLatencyMs = latencyMs
             if let hm = stats.heatmap { latestHeatmapCG = hm }
 
-            return (sLeft, sCenter, sRight, smoothGrid, sBias, sCollision, smooth214)
+            return (sLeft, effCenter, sRight, smoothGrid, sBias, sCollision, smooth214, liveFPS, depthTTC)
         }
     }
 
