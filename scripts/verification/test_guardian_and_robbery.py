@@ -865,8 +865,8 @@ do {
         ))
     }
     // Straight open road with minimap curving slightly left (-0.25) MUST NOT veer hard right onto embankment!
-    let ok = out.lx < 0 && out.r2 == 130
-    results.append(TestRes(id: "C7", title: "CleanSellCar：無 GPS 開闊直路以小地圖道路為主 (0.72)，不被右側高亮橋墩斜坡拉偏衝出馬路", passed: ok, detail: "lx=\(out.lx) r2=\(out.r2)"))
+    let ok = out.lx < 0 && out.r2 >= 100 && out.r2 <= 122
+    results.append(TestRes(id: "C7", title: "CleanSellCar：無 GPS 開闊直路以小地圖道路為主，慢速穩開 (R2=116) 不被右側高亮橋墩斜坡拉偏衝出馬路", passed: ok, detail: "lx=\(out.lx) r2=\(out.r2)"))
 }
 
 // C8: CleanSellCarController — Consecutive reverses escalate Attempt 1 (L2=185) -> Attempt 2 (L2=195, OPPOSITE steer!) even if Attempt 1 moved briefly, AND GPS left turn (-0.45) is NOT cancelled by open right grass!
@@ -1038,7 +1038,7 @@ do {
         ))
         if o.l2 >= 180 { sawReverse = true }
         else if sawReverse && o.statusZh.contains("轉向開闊側駛出") { phase2Lx = o.lx }
-        else if sawReverse && o.statusZh.contains("脫障回正開闊路") { escapeLx = o.lx; break }
+        else if sawReverse && o.statusZh.contains("脫障對齊柏油路") { escapeLx = o.lx; break }
     }
     let ok = sawReverse && phase2Lx > 8000 && escapeLx > 1000
     results.append(TestRes(id: "C11", title: "CleanSellCar：倒車脫困 Phase 2 與 2.2s 脫障回正期強制朝開闊側駛出，不再被左轉橫幅拉回重撞同一樓梯", passed: ok, detail: "sawRev=\(sawReverse) phase2Lx=\(phase2Lx) escapeLx=\(escapeLx)"))
@@ -1171,6 +1171,88 @@ do {
     ))
     let ok = !falseRevInOpen && realBurnout.l2 >= 180
     results.append(TestRes(id: "C14", title: "CleanSellCar：開闊停車場正常行駛 (px=0.045, DepthC=80%) 不被 0.01mi 量化燒胎誤觸倒車；真頂圍欄仍秒觸發倒車", passed: ok, detail: "falseRevInOpen=\(falseRevInOpen) realBurnoutL2=\(realBurnout.l2)"))
+}
+
+// C15: Rule #1 Personal-Vehicle Guard — NEVER drive or sell Jason's / Lucia's own personal car ("傑森的艾斯創")!
+// Immediately exits via △ (0.22s hold), blacklists sector 45s, and walks away 4.0s to steal a street car instead.
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 1900.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    let out1 = ctrl.step(CleanSellCarController.Input(
+        nowTs: 1900.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛紅色休旅車", ocrLines: ["傑森的艾斯創"],
+        depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+        motionEnergy: 0.02, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: 500.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let out2 = ctrl.step(CleanSellCarController.Input(
+        nowTs: 1900.10, dt: 0.02, vehicles: [ego],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+        vlmObservation: "站在車旁", ocrLines: [],
+        depthOpenL: 0.7, depthOpenC: 0.7, depthOpenR: 0.7, frontCollisionRisk: false,
+        motionEnergy: 0.02, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let ok = out1.tapTriangle && out1.holdTriangle && out1.phase == .findCar && out2.holdTriangle && out2.ly == -31000
+    results.append(TestRes(id: "C15", title: "CleanSellCar：嚴禁賣個人載具（偵測「傑森的艾斯創」立刻長按 △ 0.22s 下車遠離 4s 改偷路邊車）", passed: ok, detail: "exit1=\(out1.tapTriangle)/\(out1.holdTriangle) walkAway=\(out2.ly) hold2=\(out2.holdTriangle)"))
+}
+
+// C16: Pure Pursuit + Miami Asphalt Road-Veto & Smart U-Turn —
+// (a) When left has white concrete wall (roadOpenL=0.09) and right has open EXIT asphalt (roadOpenR=0.88),
+//     Asphalt Road-Veto overrides left GPS/PurePursuit (-0.50) and steers RIGHT (lx > +8000) out the EXIT!
+// (b) When facing away from GPS (purePursuitHeadingDeg = -150°), triggers clean slow U-turn (r2 == 92)!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 2000.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var vetoOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: 2000.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛SUV", ocrLines: [],
+        depthOpenL: 0.78, depthOpenC: 0.70, depthOpenR: 0.80, frontCollisionRisk: false,
+        motionEnergy: 0.030, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: -0.50, gpsFarOffset: -0.50, gpsDistanceMeters: 700.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false,
+        purePursuitDetected: true, purePursuitSteer: -0.50, purePursuitHeadingDeg: -33.0,
+        roadOpenL: 0.09, roadOpenC: 0.12, roadOpenR: 0.88
+    ))
+    for i in 2...12 {
+        vetoOut = ctrl.step(CleanSellCarController.Input(
+            nowTs: 2000.0 + Double(i) * 0.02, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛SUV", ocrLines: [],
+            depthOpenL: 0.78, depthOpenC: 0.70, depthOpenR: 0.80, frontCollisionRisk: false,
+            motionEnergy: 0.030, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.50, gpsFarOffset: -0.50, gpsDistanceMeters: 700.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: -0.50, purePursuitHeadingDeg: -33.0,
+            roadOpenL: 0.09, roadOpenC: 0.12, roadOpenR: 0.88
+        ))
+    }
+    let ctrlU = CleanSellCarController()
+    ctrlU.resumeDrivingAfterMap(nowTs: 2100.0)
+    let uOut = ctrlU.step(CleanSellCarController.Input(
+        nowTs: 2100.02, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛SUV", ocrLines: [],
+        depthOpenL: 0.65, depthOpenC: 0.70, depthOpenR: 0.75, frontCollisionRisk: false,
+        motionEnergy: 0.025, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: -0.90, gpsFarOffset: -0.90, gpsDistanceMeters: 700.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false,
+        purePursuitDetected: true, purePursuitSteer: -1.0, purePursuitHeadingDeg: -150.0,
+        roadOpenL: 0.20, roadOpenC: 0.45, roadOpenR: 0.60
+    ))
+    let ok = vetoOut.lx > 10000 && vetoOut.r2 <= 105 && uOut.r2 == 92 && uOut.lx > 5000
+    results.append(TestRes(id: "C16", title: "CleanSellCar：柏油路 CV 否決左側白牆 (L9%/R88%) 右轉駛出 EXIT；PurePursuit 航向角 ≥125° 自動慢速掉頭 (R2=92)", passed: ok, detail: "vetoLx=\(vetoOut.lx) vetoR2=\(vetoOut.r2) uTurnLx=\(uOut.lx) uTurnR2=\(uOut.r2)"))
 }
 
 let enc = JSONEncoder()

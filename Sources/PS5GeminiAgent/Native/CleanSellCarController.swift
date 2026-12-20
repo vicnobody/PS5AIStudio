@@ -59,6 +59,13 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let policeZoneRatio: Double
         public let policeEscapeSteerX: Double
         public let gpsBurnoutStall: Bool
+        // Offline-calibrated 60Hz CV: Connected Minimap Pure Pursuit + Miami Drivable Asphalt Road Mask
+        public let purePursuitDetected: Bool
+        public let purePursuitSteer: Double
+        public let purePursuitHeadingDeg: Double
+        public let roadOpenL: Double
+        public let roadOpenC: Double
+        public let roadOpenR: Double
 
         public init(
             nowTs: TimeInterval,
@@ -85,7 +92,13 @@ public final class CleanSellCarController: @unchecked Sendable {
             wantedStars: Int,
             policeZoneRatio: Double,
             policeEscapeSteerX: Double,
-            gpsBurnoutStall: Bool
+            gpsBurnoutStall: Bool,
+            purePursuitDetected: Bool = false,
+            purePursuitSteer: Double = 0.0,
+            purePursuitHeadingDeg: Double = 0.0,
+            roadOpenL: Double = 0.35,
+            roadOpenC: Double = 0.35,
+            roadOpenR: Double = 0.35
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -112,6 +125,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.policeZoneRatio = policeZoneRatio
             self.policeEscapeSteerX = policeEscapeSteerX
             self.gpsBurnoutStall = gpsBurnoutStall
+            self.purePursuitDetected = purePursuitDetected
+            self.purePursuitSteer = purePursuitSteer
+            self.purePursuitHeadingDeg = purePursuitHeadingDeg
+            self.roadOpenL = roadOpenL
+            self.roadOpenC = roadOpenC
+            self.roadOpenR = roadOpenR
         }
     }
 
@@ -315,6 +334,14 @@ public final class CleanSellCarController: @unchecked Sendable {
         return joined.contains("堆高機") || joined.contains("forklift")
     }
 
+    /// Hard User Rule: NEVER drive or sell Jason's or Lucia's personal vehicle (costs more to re-register/insure!).
+    public static func isPersonalVehicle(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        return joined.contains("傑森的") || joined.contains("露西婭的")
+            || joined.contains("艾斯創") || joined.contains("jason's")
+            || joined.contains("lucia's") || joined.contains("個人載具")
+    }
+
     public static func isHoodOrTrunkPrompt(_ ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ")
         guard !hasLockedDoorPrompt(ocrLines) else { return false }
@@ -340,7 +367,23 @@ public final class CleanSellCarController: @unchecked Sendable {
             blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 25.0))
             boardingWaitUntil = 0
             triangleTapHoldUntil = input.nowTs + 0.22
+            walkAwayUntil = input.nowTs + 3.5
             return Output(tapTriangle: true, holdTriangle: true, phase: .findCar, statusZh: "🚧 [Clean] 偵測堆高機（非可賣車輛）→ 按 △ 下車換車")
+        }
+
+        // Hard User Rule #1: NEVER drive or sell Jason's / Lucia's own personal vehicle!
+        // Immediately exit via △ (0.22s hold), blacklist for 45s, and walk away 4.0s to steal a street car instead!
+        if Self.isPersonalVehicle(input.ocrLines) && input.nowTs >= walkAwayUntil {
+            phase = .findCar
+            phaseStartedAt = input.nowTs
+            blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 45.0))
+            boardingWaitUntil = 0
+            triangleTapHoldUntil = input.nowTs + 0.22
+            walkAwayUntil = input.nowTs + 4.0
+            return Output(
+                tapTriangle: true, holdTriangle: true, phase: .findCar,
+                statusZh: "🚫 [Clean] 偵測個人載具（嚴禁賣自己的車）→ 按 △ 下車遠離改偷路邊車"
+            )
         }
 
         // Track clean, debounced in-vehicle vs on-foot confirmation
@@ -908,103 +951,137 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // --- C. CRISP STEERING: DEPTH-PROTECTED TURN BANNER + NEAR/FAR TEAL GPS + DEPTH3D ---
+        // --- C. CRISP CV STEERING: CONNECTED PURE PURSUIT + MIAMI DRIVABLE ASPHALT MASK + TURN BANNER + DEPTH3D ---
         let depthGap = input.depthOpenR - input.depthOpenL
         let depthBias = max(-1.0, min(1.0, depthGap * 1.45))
-        let gpsLookahead = max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
+        let roadGap = input.roadOpenR - input.roadOpenL
+        let roadSteer = max(-1.0, min(1.0, roadGap * 2.2))
+        // Asphalt Road-Veto (offline-calibrated on proof_20261220_080242.mp4 EXIT driveway vs concrete wall/bushes!):
+        // When one side has <24% asphalt (wall/bushes) and the other has >=28% smooth asphalt (+14% gap), NEVER turn into the wall!
+        let leftNoAsphalt = input.roadOpenL < 0.24 && input.roadOpenR >= 0.28 && roadGap >= 0.14
+        let rightNoAsphalt = input.roadOpenR < 0.24 && input.roadOpenL >= 0.28 && roadGap <= -0.14
+
+        // Prefer Connected-Path Pure Pursuit (immune to parallel roads across concrete walls & tiny car icons!) over raw GPS average!
+        let hasActiveGPS = input.purePursuitDetected || input.gpsDetected
+        let gpsLookahead = input.purePursuitDetected
+            ? max(-1.0, min(1.0, input.purePursuitSteer))
+            : max(-1.0, min(1.0, input.gpsNearOffset * 0.62 + input.gpsFarOffset * 0.38))
+        let needUTurn = input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 125.0
         let inPostReverseEscape = input.nowTs < postReverseEscapeUntil
         // GTA 6 "左轉 65 英尺" means drive straight 20m FIRST, then turn at the intersection!
         // Only activate strong intersection turning within <= 44 ft (~13.4m, right at the intersection stop-line!)
         // AND NEVER during post-reverse wall escape!
         let hasActiveBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet <= 44.0
         let hasPreBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet > 44.0 && input.turnBannerFeet <= 140.0
-        let sharpTurn = hasActiveBanner || (input.gpsDetected && (abs(input.gpsNearOffset) > 0.45 || abs(input.gpsFarOffset) > 0.55))
-        let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 42.0) || (input.gpsDetected && abs(input.gpsNearOffset) > 0.65)
+        let sharpTurn = hasActiveBanner || needUTurn || (hasActiveGPS && (abs(gpsLookahead) > 0.45 || abs(input.gpsFarOffset) > 0.55))
+        let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 42.0) || needUTurn || (hasActiveGPS && abs(gpsLookahead) > 0.65)
         let arriving = (input.wantedStars == 0) && (input.gpsDistanceMeters ?? 9999.0) <= 34.0
 
         // Relative-depth side-wall check (calibrated on GTA 6 DepthAnythingV2 where sunlit close wall = 0.39 vs open = 0.65!)
-        // Only treat relative asymmetry as a hard side-wall when forward center is also constrained (< 0.55),
-        // so bright right-side grass on an open street (depthOpenC >= 0.55) NEVER vetoes a genuine left GPS road turn!
+        // Combined with Asphalt Road-Veto so low concrete walls / palm bushes NEVER fool global relative depth!
         let closeForwardWall = input.depthOpenC < 0.55
-        let leftWallBlocked = input.depthOpenL < 0.30 || (closeForwardWall && (input.depthOpenL < 0.44 || depthGap >= 0.14))
-        let rightWallBlocked = input.depthOpenR < 0.30 || (closeForwardWall && (input.depthOpenR < 0.44 || depthGap <= -0.14))
+        let leftWallBlocked = leftNoAsphalt || input.depthOpenL < 0.30 || (closeForwardWall && (input.depthOpenL < 0.44 || depthGap >= 0.14))
+        let rightWallBlocked = rightNoAsphalt || input.depthOpenR < 0.30 || (closeForwardWall && (input.depthOpenR < 0.44 || depthGap <= -0.14))
 
         let targetSteer: Double
+        var roadVetoUsed = false
         if inPostReverseEscape {
-            // Right after backing off a wall/stairs, prioritize open space & road alignment so we NEVER re-ram the same obstacle!
-            let roadAssist = input.gpsDetected ? (gpsLookahead * 0.25) : (input.minimapRoadSteerX * 0.35)
-            targetSteer = max(-0.85, min(0.85, depthBias * 0.58 + roadAssist))
+            // Right after backing off a wall/stairs, prioritize open asphalt & Depth3D so we NEVER re-ram the same obstacle!
+            let openCombo = (abs(roadGap) >= 0.12) ? (roadSteer * 0.50 + depthBias * 0.35) : (depthBias * 0.58)
+            let roadAssist = hasActiveGPS ? (gpsLookahead * 0.20) : (input.minimapRoadSteerX * 0.30)
+            targetSteer = max(-0.85, min(0.85, openCombo + roadAssist))
+        } else if needUTurn {
+            // Facing away from GPS route (|heading| >= 125°) -> smooth U-turn toward the wider open asphalt side!
+            let uDir: Double = (input.roadOpenR >= input.roadOpenL) ? 0.82 : -0.82
+            targetSteer = uDir
         } else if hasActiveBanner {
             let sideBlocked = (input.turnBannerSteer < -0.35 && leftWallBlocked)
                 || (input.turnBannerSteer > 0.35 && rightWallBlocked)
-            let gpsAssist = input.gpsDetected ? (gpsLookahead * 0.26) : 0.0
-            // Moderate intersection turn gain (0.64 max) so we turn cleanly onto the cross-street instead of 99%-locking into sidewalk walls!
-            targetSteer = sideBlocked
-                ? max(-0.85, min(0.85, depthBias * 0.62 + gpsAssist * 0.35))
-                : max(-0.85, min(0.85, input.turnBannerSteer * 0.64 + gpsAssist + depthBias * 0.12))
+            let gpsAssist = hasActiveGPS ? (gpsLookahead * 0.26) : 0.0
+            if sideBlocked {
+                roadVetoUsed = leftNoAsphalt || rightNoAsphalt
+                let escapeBias = roadVetoUsed ? (roadSteer * 0.65 + depthBias * 0.25) : (depthBias * 0.62)
+                targetSteer = max(-0.85, min(0.85, escapeBias + gpsAssist * 0.25))
+            } else {
+                targetSteer = max(-0.85, min(0.85, input.turnBannerSteer * 0.64 + gpsAssist + depthBias * 0.12))
+            }
         } else if hasPreBanner {
-            // 38..140ft before a turn: STAY ON THE ROAD (GPS/minimap leads!), with only a tiny 0.16 lane-prep bias (zero early wall-turn!).
-            let base = input.gpsDetected ? gpsLookahead : input.minimapRoadSteerX
+            // 44..140ft before a turn: STAY ON THE ROAD (Pure Pursuit / GPS / asphalt leads!), tiny 0.16 lane-prep bias.
+            let base = hasActiveGPS ? gpsLookahead : input.minimapRoadSteerX
             let sideBlocked = (input.turnBannerSteer < -0.35 && leftWallBlocked)
                 || (input.turnBannerSteer > 0.35 && rightWallBlocked)
             let preBias = sideBlocked ? 0.0 : (input.turnBannerSteer * 0.16)
-            targetSteer = max(-0.80, min(0.80, base * 0.66 + preBias + depthBias * 0.18))
-        } else if input.gpsDetected {
-            // Boost GPS gain (1.25x) when open ahead, and veto turning straight into an adjacent close wall!
-            let gpsBoosted = max(-1.0, min(1.0, gpsLookahead * 1.25))
-            let gpsIntoWall = closeForwardWall && ((gpsBoosted < -0.30 && leftWallBlocked) || (gpsBoosted > 0.30 && rightWallBlocked))
+            targetSteer = max(-0.80, min(0.80, base * 0.62 + preBias + roadSteer * 0.18 + depthBias * 0.14))
+        } else if hasActiveGPS {
+            let gpsBoosted = input.purePursuitDetected
+                ? max(-1.0, min(1.0, gpsLookahead * 1.05))
+                : max(-1.0, min(1.0, gpsLookahead * 1.25))
+            let asphaltVeto = (gpsBoosted < -0.18 && leftNoAsphalt) || (gpsBoosted > 0.18 && rightNoAsphalt)
+            let gpsIntoWall = asphaltVeto || (closeForwardWall && ((gpsBoosted < -0.30 && leftWallBlocked) || (gpsBoosted > 0.30 && rightWallBlocked)))
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.14) : 0.0
             let openAhead = input.depthOpenC >= 0.42
-            if gpsIntoWall {
-                targetSteer = max(-0.85, min(0.85, depthBias * 0.55 + gpsBoosted * 0.22 + esc))
+            if asphaltVeto {
+                roadVetoUsed = true
+                targetSteer = max(-0.88, min(0.88, roadSteer * 0.78 + depthBias * 0.18 + esc))
+            } else if gpsIntoWall {
+                targetSteer = max(-0.85, min(0.85, depthBias * 0.45 + roadSteer * 0.30 + gpsBoosted * 0.20 + esc))
             } else {
+                let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.24) : 0.0
                 targetSteer = openAhead
-                    ? max(-0.92, min(0.92, gpsBoosted * 0.82 + esc + input.minimapRoadSteerX * 0.10 + depthBias * 0.08))
-                    : max(-0.92, min(0.92, gpsBoosted * 0.52 + esc + depthBias * 0.38))
+                    ? max(-0.90, min(0.90, gpsBoosted * 0.74 + roadBlend + esc + input.minimapRoadSteerX * 0.08 + depthBias * 0.08))
+                    : max(-0.90, min(0.90, gpsBoosted * 0.48 + roadBlend + esc + depthBias * 0.32))
             }
         } else {
-            // When road straight ahead is open (depthOpenC >= 0.45), trust minimap road geometry (0.72)
-            // and keep depthBias gentle (0.16) so bright concrete bridge embankments NEVER yank the car off the street!
+            // No GPS visible: combine minimap road centering + drivable asphalt mask + gentle depth!
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.30) : 0.0
             let openAhead = input.depthOpenC >= 0.45
+            let roadBlend = (abs(roadGap) >= 0.10) ? (roadSteer * 0.35) : 0.0
             targetSteer = openAhead
-                ? max(-0.88, min(0.88, input.minimapRoadSteerX * 0.72 + esc + depthBias * 0.16))
-                : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.42 + esc + depthBias * 0.48))
+                ? max(-0.88, min(0.88, input.minimapRoadSteerX * 0.65 + roadBlend + esc + depthBias * 0.14))
+                : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.35 + roadBlend + esc + depthBias * 0.42))
         }
 
         let alpha = hasActiveBanner ? 0.48 : (sharpTurn ? 0.42 : 0.25)
         smoothedSteer = smoothedSteer * (1.0 - alpha) + targetSteer * alpha
         let steerInt = Int16(max(-28500, min(28500, Int((smoothedSteer * 30000.0).rounded()))))
 
-        // Controlled city speed (25-35 MPH covers 1 km in ~65s with ZERO supercar spinouts or overshot corners!)
+        // Deliberate SLOW, ULTRA-STABLE city speed (18-25 MPH -> covers 0.5 mi in ~75s with ZERO overshot corners or spinouts!)
         let r2Cmd: UInt8
         if arriving {
             r2Cmd = 86
+        } else if needUTurn {
+            r2Cmd = 92
         } else if inPostReverseEscape {
-            r2Cmd = 114
+            r2Cmd = 104
         } else if tightTurn {
-            r2Cmd = (input.wantedStars >= 1) ? 108 : 96
-        } else if sharpTurn || hasPreBanner {
-            r2Cmd = (input.wantedStars >= 1) ? 120 : 108
+            r2Cmd = (input.wantedStars >= 1) ? 104 : 96
+        } else if sharpTurn || hasPreBanner || roadVetoUsed {
+            r2Cmd = (input.wantedStars >= 1) ? 114 : 102
         } else if input.wantedStars >= 1 {
-            r2Cmd = 148
+            r2Cmd = 136
         } else {
-            r2Cmd = abs(smoothedSteer) > 0.35 ? 114 : 130
+            r2Cmd = abs(smoothedSteer) > 0.35 ? 102 : 116
         }
 
         let guideTag: String
         if arriving {
-            guideTag = "抵達投放點緩進(\(Int(input.gpsDistanceMeters ?? 0))m)"
+            guideTag = "抵達修車/投放點緩進(\(Int(input.gpsDistanceMeters ?? 0))m)"
         } else if inPostReverseEscape {
-            guideTag = "脫障回正開闊路"
+            guideTag = "脫障對齊柏油路"
+        } else if needUTurn {
+            guideTag = "PurePursuit掉頭(\(Int(input.purePursuitHeadingDeg))°)"
+        } else if roadVetoUsed {
+            guideTag = "柏油路CV閃牆(L\(Int(input.roadOpenL * 100))/R\(Int(input.roadOpenR * 100))%)"
         } else if hasActiveBanner {
             guideTag = "HUD轉向(\(Int(input.turnBannerFeet))ft)"
         } else if hasPreBanner {
             guideTag = "預告轉彎(\(Int(input.turnBannerFeet))ft)"
+        } else if input.purePursuitDetected {
+            guideTag = "PurePursuit(\(Int(input.purePursuitHeadingDeg))°)+柏油CV"
         } else if input.gpsDetected {
-            guideTag = "青綠GPS+深度"
+            guideTag = "青綠GPS+柏油CV"
         } else {
-            guideTag = "小地圖道路+深度"
+            guideTag = "小地圖+柏油CV"
         }
 
         return Output(

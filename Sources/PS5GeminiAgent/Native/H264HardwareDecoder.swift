@@ -1644,6 +1644,197 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             edgeThreatDirection = "none"
         }
 
+        // --- 7. OFFLINE-CALIBRATED CONNECTED MINIMAP PURE PURSUIT (96x64 BFS) + MIAMI DRIVABLE ASPHALT MASK (160x90) ---
+        // Ported verbatim from `scripts/offline_driving_cv_lab.py` (<0.3ms CPU @ 60Hz!):
+        // (a) Connected BFS along minimap teal route (`>=28px` & `span>=12px` ignores tiny car/shop badges!) with close 4..11 step lookahead.
+        // (b) Lower-band smooth grey/warm-tan asphalt detector (`sat<=40, luma 52..173, g-r<=5, grad<=105`) rejecting sunlit walls & bushes.
+        let ppW = 96, ppH = 64
+        let ppX0 = Int(Double(w) * 0.015), ppX1 = min(w, Int(Double(w) * 0.235))
+        let ppY0 = Int(Double(h) * 0.745), ppY1 = min(h, Int(Double(h) * 0.975))
+        let ppSpanW = max(1, ppX1 - ppX0), ppSpanH = max(1, ppY1 - ppY0)
+        var tealGrid = [Bool](repeating: false, count: ppW * ppH)
+        var tealCount = 0
+        for gy in 4..<(ppH - 4) {
+            let py = min(h - 1, ppY0 + (gy * ppSpanH) / ppH)
+            let rowPtr = ptr.advanced(by: py * bytesPerRow)
+            for gx in 4..<(ppW - 4) {
+                let px = min(w - 1, ppX0 + (gx * ppSpanW) / ppW)
+                let off = px * 4
+                let bv = Int(rowPtr[off])
+                let gv = Int(rowPtr[off + 1])
+                let rv = Int(rowPtr[off + 2])
+                if gv >= 135 && bv >= 125 && (gv - rv) >= 40 && (bv - rv) >= 30 && abs(gv - bv) <= 68 {
+                    tealGrid[gy * ppW + gx] = true
+                    tealCount += 1
+                }
+            }
+        }
+        var purePursuitDetected = false
+        var purePursuitSteer = 0.0
+        var purePursuitHeadingDeg = 0.0
+        if tealCount >= 28 {
+            let playerX = 48, playerY = 47
+            var visited = [Bool](repeating: false, count: ppW * ppH)
+            var bestSeedX = -1, bestSeedY = -1
+            var bestSeedDistSq = 999999
+            var queueX = [Int](); queueX.reserveCapacity(256)
+            var queueY = [Int](); queueY.reserveCapacity(256)
+            for sy in 4..<(ppH - 4) {
+                for sx in 4..<(ppW - 4) {
+                    let idx0 = sy * ppW + sx
+                    guard tealGrid[idx0] && !visited[idx0] else { continue }
+                    visited[idx0] = true
+                    queueX.removeAll(keepingCapacity: true)
+                    queueY.removeAll(keepingCapacity: true)
+                    queueX.append(sx); queueY.append(sy)
+                    var head = 0
+                    var minX = sx, maxX = sx, minY = sy, maxY = sy
+                    var localBestX = sx, localBestY = sy
+                    var localBestDistSq = (sx - playerX) * (sx - playerX) + (sy - playerY) * (sy - playerY)
+                    while head < queueX.count {
+                        let cx = queueX[head], cy = queueY[head]
+                        head += 1
+                        if cx < minX { minX = cx } else if cx > maxX { maxX = cx }
+                        if cy < minY { minY = cy } else if cy > maxY { maxY = cy }
+                        let d2 = (cx - playerX) * (cx - playerX) + (cy - playerY) * (cy - playerY)
+                        if d2 < localBestDistSq {
+                            localBestDistSq = d2; localBestX = cx; localBestY = cy
+                        }
+                        let nyMin = max(4, cy - 2), nyMax = min(ppH - 5, cy + 2)
+                        let nxMin = max(4, cx - 2), nxMax = min(ppW - 5, cx + 2)
+                        for ny in nyMin...nyMax {
+                            let rOff = ny * ppW
+                            for nx in nxMin...nxMax {
+                                let nIdx = rOff + nx
+                                if tealGrid[nIdx] && !visited[nIdx] {
+                                    visited[nIdx] = true
+                                    queueX.append(nx); queueY.append(ny)
+                                }
+                            }
+                        }
+                    }
+                    // Reject tiny 6-24px car/shop icons; require elongated GPS route (>=28px & span>=12px)!
+                    if queueX.count >= 28 && max(maxX - minX, maxY - minY) >= 12 {
+                        if localBestDistSq < bestSeedDistSq {
+                            bestSeedDistSq = localBestDistSq
+                            bestSeedX = localBestX; bestSeedY = localBestY
+                        }
+                    }
+                }
+            }
+            if bestSeedX >= 0 && bestSeedDistSq <= 38 * 38 {
+                var distGrid = [Int](repeating: -1, count: ppW * ppH)
+                distGrid[bestSeedY * ppW + bestSeedX] = 0
+                queueX.removeAll(keepingCapacity: true)
+                queueY.removeAll(keepingCapacity: true)
+                queueX.append(bestSeedX); queueY.append(bestSeedY)
+                var head = 0
+                var sumCloseX = 0.0, sumCloseY = 0.0, cntClose = 0
+                var sumBroadX = 0.0, sumBroadY = 0.0, cntBroad = 0
+                while head < queueX.count {
+                    let cx = queueX[head], cy = queueY[head]
+                    head += 1
+                    let cd = distGrid[cy * ppW + cx]
+                    if cd >= 4 && cd <= 11 {
+                        sumCloseX += Double(cx); sumCloseY += Double(cy); cntClose += 1
+                    }
+                    if cd >= 2 && cd <= 16 {
+                        sumBroadX += Double(cx); sumBroadY += Double(cy); cntBroad += 1
+                    }
+                    if cd >= 18 { continue }
+                    let nyMin = max(4, cy - 2), nyMax = min(ppH - 5, cy + 2)
+                    let nxMin = max(4, cx - 2), nxMax = min(ppW - 5, cx + 2)
+                    for ny in nyMin...nyMax {
+                        let rOff = ny * ppW
+                        for nx in nxMin...nxMax {
+                            let nIdx = rOff + nx
+                            if tealGrid[nIdx] && distGrid[nIdx] == -1 {
+                                distGrid[nIdx] = cd + 1
+                                queueX.append(nx); queueY.append(ny)
+                            }
+                        }
+                    }
+                }
+                let lx: Double
+                let ly: Double
+                if cntClose >= 3 {
+                    lx = sumCloseX / Double(cntClose); ly = sumCloseY / Double(cntClose)
+                } else if cntBroad >= 1 {
+                    lx = sumBroadX / Double(cntBroad); ly = sumBroadY / Double(cntBroad)
+                } else {
+                    lx = Double(bestSeedX); ly = Double(bestSeedY)
+                }
+                let vx = lx - Double(playerX)
+                let vy = Double(playerY) - ly // +Y is UP (ahead in GTA 6 minimap!)
+                let hdgDeg = atan2(vx, vy) * 180.0 / Double.pi
+                purePursuitDetected = true
+                purePursuitHeadingDeg = hdgDeg
+                purePursuitSteer = max(-1.0, min(1.0, hdgDeg / 65.0))
+            }
+        }
+
+        // (b) Miami Drivable Asphalt Road Mask (sampled on 160x90 lower driving apron y=42..78)
+        let rmW = 160, rmH = 90
+        let yStartRM = 41, yEndRM = 79
+        let rmRows = yEndRM - yStartRM + 1
+        var rmLuma = [Int](repeating: 0, count: rmRows * rmW)
+        var rmIsNeutral = [Bool](repeating: false, count: rmRows * rmW)
+        for gy in yStartRM...yEndRM {
+            let py = min(h - 1, (gy * h) / rmH)
+            let rowPtr = ptr.advanced(by: py * bytesPerRow)
+            let rIdx = (gy - yStartRM) * rmW
+            for gx in 7..<153 {
+                let px = min(w - 1, (gx * w) / rmW)
+                let off = px * 4
+                let bv = Int(rowPtr[off])
+                let gv = Int(rowPtr[off + 1])
+                let rv = Int(rowPtr[off + 2])
+                let maxC = max(rv, max(gv, bv))
+                let minC = min(rv, min(gv, bv))
+                let sat = maxC - minC
+                let luma = (rv * 30 + gv * 59 + bv * 11) / 100
+                rmLuma[rIdx + gx] = luma
+                if sat <= 40 && luma >= 52 && luma <= 173 && (gv - rv) <= 5 {
+                    rmIsNeutral[rIdx + gx] = true
+                }
+            }
+        }
+        var roadHitsL = 0, roadTotL = 0
+        var roadHitsC = 0, roadTotC = 0
+        var roadHitsR = 0, roadTotR = 0
+        for gy in 42..<78 {
+            let rIdx = (gy - yStartRM) * rmW
+            let upIdx = (gy - 1 - yStartRM) * rmW
+            let dnIdx = (gy + 1 - yStartRM) * rmW
+            for gx in 8..<152 {
+                // Fast 3x3 gradient proxy (matches Sobel ~105 threshold rejecting palm foliage & fences!)
+                let gxDiff = abs(rmLuma[rIdx + gx + 1] - rmLuma[rIdx + gx - 1])
+                let gyDiff = abs(rmLuma[dnIdx + gx] - rmLuma[upIdx + gx])
+                let gradApprox = (gxDiff + gyDiff) * 2
+                let isAsphalt = rmIsNeutral[rIdx + gx] && gradApprox <= 105
+                if gy >= 42 && gy < 56 && gx >= 54 && gx < 106 {
+                    roadTotC += 1
+                    if isAsphalt { roadHitsC += 1 }
+                }
+                if gy >= 44 {
+                    let inEgo = (gy >= 52 && gx >= 52 && gx < 108)
+                    let inMini = (gy >= 64 && gx < 42)
+                    if !inEgo && !inMini {
+                        if gx < 58 {
+                            roadTotL += 1
+                            if isAsphalt { roadHitsL += 1 }
+                        } else if gx >= 102 {
+                            roadTotR += 1
+                            if isAsphalt { roadHitsR += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        let roadOpenL = roadTotL > 0 ? Double(roadHitsL) / Double(roadTotL) : 0.35
+        let roadOpenC = roadTotC > 0 ? Double(roadHitsC) / Double(roadTotC) : 0.35
+        let roadOpenR = roadTotR > 0 ? Double(roadHitsR) / Double(roadTotR) : 0.35
+
         return DirectCVFrame(
             timestamp: Date().timeIntervalSinceReferenceDate,
             width: w,
@@ -1691,7 +1882,13 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             inMinimapRedZone: inMinimapRedZone,
             compassHeadingDeg: smoothedHeadingDeg,
             compassCardinal: nbCardinal,
-            compassCardinalX: nbCardinalX
+            compassCardinalX: nbCardinalX,
+            purePursuitDetected: purePursuitDetected,
+            purePursuitSteer: purePursuitSteer,
+            purePursuitHeadingDeg: purePursuitHeadingDeg,
+            roadOpenL: roadOpenL,
+            roadOpenC: roadOpenC,
+            roadOpenR: roadOpenR
         )
     }
 

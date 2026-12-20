@@ -457,6 +457,13 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let compassHeadingDeg: Double
     public let compassCardinal: String
     public let compassCardinalX: Double
+    // 60Hz Offline-Calibrated Pure Pursuit (connected minimap BFS) + Miami Drivable Asphalt Road Mask
+    public let purePursuitDetected: Bool
+    public let purePursuitSteer: Double       // -1.0 (left) .. +1.0 (right) along connected teal path
+    public let purePursuitHeadingDeg: Double  // -180..+180 deg relative to car nose (|deg|>=125 -> U-turn!)
+    public let roadOpenL: Double              // 0..1 lower-band smooth asphalt fraction (left)
+    public let roadOpenC: Double              // 0..1 lower-band smooth asphalt fraction (ahead of hood)
+    public let roadOpenR: Double              // 0..1 lower-band smooth asphalt fraction (right)
 
     public init(
         timestamp: TimeInterval,
@@ -505,7 +512,13 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         inMinimapRedZone: Bool = false,
         compassHeadingDeg: Double = -1.0,
         compassCardinal: String = "",
-        compassCardinalX: Double = 0.5
+        compassCardinalX: Double = 0.5,
+        purePursuitDetected: Bool = false,
+        purePursuitSteer: Double = 0.0,
+        purePursuitHeadingDeg: Double = 0.0,
+        roadOpenL: Double = 0.35,
+        roadOpenC: Double = 0.35,
+        roadOpenR: Double = 0.35
     ) {
         self.timestamp = timestamp
         self.width = width
@@ -554,6 +567,12 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.compassHeadingDeg = compassHeadingDeg
         self.compassCardinal = compassCardinal
         self.compassCardinalX = compassCardinalX
+        self.purePursuitDetected = purePursuitDetected
+        self.purePursuitSteer = purePursuitSteer
+        self.purePursuitHeadingDeg = purePursuitHeadingDeg
+        self.roadOpenL = roadOpenL
+        self.roadOpenC = roadOpenC
+        self.roadOpenR = roadOpenR
     }
 
     public static let empty = DirectCVFrame(

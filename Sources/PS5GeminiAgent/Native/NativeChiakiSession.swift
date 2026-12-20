@@ -5942,7 +5942,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 wantedStars: hudWantedStars,
                 policeZoneRatio: liveCV.policeZoneRatio,
                 policeEscapeSteerX: liveCV.policeEscapeSteerX,
-                gpsBurnoutStall: cleanBurnoutNow
+                gpsBurnoutStall: cleanBurnoutNow,
+                purePursuitDetected: liveCV.purePursuitDetected,
+                purePursuitSteer: liveCV.purePursuitSteer,
+                purePursuitHeadingDeg: liveCV.purePursuitHeadingDeg,
+                roadOpenL: liveCV.roadOpenL,
+                roadOpenC: liveCV.roadOpenC,
+                roadOpenR: liveCV.roadOpenR
             ))
             lx = cleanOut.lx
             ly = cleanOut.ly
@@ -5970,8 +5976,8 @@ public final class NativePS5StudioModel: ObservableObject {
             if r2GateReason != nextCleanGate { r2GateReason = nextCleanGate }
             if r2GateBlocked != !cleanOut.isInVehicle { r2GateBlocked = !cleanOut.isInVehicle }
             if cleanOut.requestMapDropOff {
-                startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
-                appendTimeline(source: "🚗 [Clean] 自動標記賣車點", detail: "已發動駕車且 4s 無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」（完成後自動恢復 AI）")
+                startVLMMapSearch(query: "給點顏色噴漆店", autoCloseMap: true, resumeAIOnFinish: true)
+                appendTimeline(source: "🚗 [Clean] 自動標記最近噴漆修車廠", detail: "已發動駕車且 4s 無導航線 → 啟動 VLM 地圖搜尋最近「給點顏色噴漆店」（不糾結遠處蘭迪，完成後自動恢復 AI）")
             }
         } else {
             lastCleanSellCarTickAt = nowTick
