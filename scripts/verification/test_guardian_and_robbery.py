@@ -15,6 +15,7 @@ SWIFT_SRCS = [
         NATIVE / "VLMMenuCatalogAndSearcher.swift",
         NATIVE / "ANEPerceptor.swift",
         NATIVE / "FSDPerceptionEngine.swift",
+        NATIVE / "VehicleLabelAndWorldMemory.swift",
         NATIVE / "TrackingAndFlow.swift",
         NATIVE / "TraversabilityAnalyzer.swift",
         NATIVE / "SceneFingerprintAnalyzer.swift",
@@ -1793,8 +1794,14 @@ do {
         mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
         ocrLines: ["丁卡 斯國一", "1.05 英里"], vlmSceneState: "driving", vlmSceneFresh: true
     )
-    let ok = byDomain && byStoreOCR && storeDetected && byPauseOCR && !normalGameplay
-    results.append(TestRes(id: "C36", title: "選單意圖 VLM 專屬隔離閘：意圖在選單或商店頁時完全無視 Jev/S0/其他回饋，僅保留 VLM 控制", passed: ok, detail: "byDomain=\(byDomain) byStoreOCR=\(byStoreOCR) store=\(storeDetected) byPause=\(byPauseOCR) normalGameplay=\(normalGameplay)"))
+    // Anti-self-latch: stale d1MenuMap + activeBranchIsMenu=true MUST release immediately when fresh VLM confirms gameplay & no menu OCR!
+    let noSelfLatch = !MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+        activeDomain: .d1MenuMap, activeBranchIsMenu: true,
+        mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
+        ocrLines: [], vlmSceneState: "driving", vlmSceneFresh: true
+    )
+    let ok = byDomain && byStoreOCR && storeDetected && byPauseOCR && !normalGameplay && noSelfLatch
+    results.append(TestRes(id: "C36", title: "選單意圖 VLM 專屬隔離閘：意圖在選單或商店頁時完全無視 Jev/S0/其他回饋，僅保留 VLM 控制（且絕不自鎖）", passed: ok, detail: "byDomain=\(byDomain) byStoreOCR=\(byStoreOCR) store=\(storeDetected) byPause=\(byPauseOCR) normalGameplay=\(normalGameplay) noSelfLatch=\(noSelfLatch)"))
 }
 
 let enc = JSONEncoder()

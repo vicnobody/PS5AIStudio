@@ -2088,6 +2088,8 @@ public struct MenuIntentVLMOnlyGate {
     }
 
     /// Single source of truth: returns `true` when ONLY VLM should control & all other AI feedback must be ignored.
+    /// IMPORTANT: Never self-latches on stale `activeBranchIsMenu` or stale `.d1MenuMap` once live gameplay
+    /// (VLM `driving`/`on_foot` with no menu OCR and no running menu macro) is confirmed!
     public static func shouldIsolateToVLMOnly(
         activeDomain: IntentDomain,
         activeBranchIsMenu: Bool,
@@ -2100,16 +2102,31 @@ public struct MenuIntentVLMOnlyGate {
         multiTileConcept: String = "",
         multiTileScore: Double = 0.0
     ) -> Bool {
-        if activeDomain == .d1MenuMap || activeBranchIsMenu || mapSearchRunning || settingWaypoint || returningToGTA6 {
+        // 1. Active VLM menu/map/guardian macros ALWAYS own the controller exclusively.
+        if mapSearchRunning || settingWaypoint || returningToGTA6 {
             return true
         }
+        // 2. Real on-screen Pause Menu, Map, Save/Load, or Store/Promo OCR ALWAYS isolates to VLM-only.
         if hasMenuOrStoreOCR(ocrLines) {
             return true
         }
-        if vlmSceneFresh && (vlmSceneState == "menu" || vlmSceneState == "menu_or_cutscene") {
+        // 3. Fresh VLM scene confirmation is authoritative:
+        //    - If VLM confirms "menu" / "menu_or_cutscene" -> isolate to VLM-only.
+        //    - If VLM confirms live gameplay ("driving" / "on_foot" / "interact_prompt" / "combat") -> NEVER self-latch!
+        if vlmSceneFresh {
+            if vlmSceneState == "menu" || vlmSceneState == "menu_or_cutscene" {
+                return true
+            }
+            if vlmSceneState == "driving" || vlmSceneState == "on_foot" || vlmSceneState == "interact_prompt" || vlmSceneState == "combat" {
+                return false
+            }
+        }
+        // 4. Explicit Layer-A `.d1MenuMap` intent isolates to VLM-only when no fresh gameplay VLM contradicts it.
+        if activeDomain == .d1MenuMap {
             return true
         }
-        if multiTileConcept == "pause_or_map_menu" && multiTileScore >= 0.26 {
+        // 5. High-confidence global pause/map menu detection (only if not contradicted above).
+        if multiTileConcept == "pause_or_map_menu" && multiTileScore >= 0.30 {
             return true
         }
         return false

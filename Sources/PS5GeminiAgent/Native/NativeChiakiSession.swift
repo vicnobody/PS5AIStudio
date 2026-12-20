@@ -571,9 +571,8 @@ public final class NativePS5StudioModel: ObservableObject {
     public var isMenuIntentVLMOnlyActive: Bool {
         let nowTs = Date().timeIntervalSinceReferenceDate
         let vlmFresh = localMetaUpdatedAt > 0 && (nowTs - localMetaUpdatedAt) <= 10.0
-        let mt = lastANE.multiTileVision
-        let mtConcept = mt.menuDetected ? "pause_or_map_menu" : (mt.topPrompts.first?.key ?? "")
-        let mtScore = mt.menuDetected ? 1.0 : (mt.topPrompts.first?.score ?? 0.0)
+        // Do NOT feed minimap-triggered multiTile.menuDetected into full-screen menu isolation!
+        // Rely on real Menu/Store OCR, active VLM macros, fresh VLM scene, and explicit Layer-A `.d1MenuMap`.
         return MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
             activeDomain: activeLayerADomain,
             activeBranchIsMenu: activeBranch == .menuOCR,
@@ -582,9 +581,7 @@ public final class NativePS5StudioModel: ObservableObject {
             returningToGTA6: isReturningToGTA6,
             ocrLines: lastANE.allOCRTexts,
             vlmSceneState: localMetaSceneState,
-            vlmSceneFresh: vlmFresh,
-            multiTileConcept: mtConcept,
-            multiTileScore: mtScore
+            vlmSceneFresh: vlmFresh
         )
     }
 
@@ -8166,8 +8163,24 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
                 let rightStickActive = abs(rightStickX) > 0.08 || abs(rightStickY) > 0.08
                 let movingForward = lastAppliedR2 > 18 || lastAppliedLY < -4000
+                let directCVNow = decoder.latestDirectCV()
+                let liveHeadingDeg: Double = abs(directCVNow.compassHeadingDeg) > 0.5
+                    ? directCVNow.compassHeadingDeg
+                    : (abs(liveCarGyroYawDeg) > 0.5 ? liveCarGyroYawDeg : directCVNow.purePursuitHeadingDeg)
+                let estSpeedMps: Double = isConfirmedDriving
+                    ? max(0.0, (Double(lastAppliedR2) / 255.0) * 14.0 + min(6.0, latestSwiftS0MotionEnergy * 120.0))
+                    : (movingForward ? 2.2 : 0.0)
                 let result = await Task.detached(priority: .userInitiated) {
-                    perceptor.analyze(pixelBuffer: pb, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward)
+                    perceptor.analyze(
+                        pixelBuffer: pb,
+                        runOCR: runOCR,
+                        runDepth: runDepth,
+                        runYOLO: runYOLO,
+                        rightStickActive: rightStickActive,
+                        movingForward: movingForward,
+                        egoHeadingDeg: liveHeadingDeg,
+                        egoForwardSpeedMps: estSpeedMps
+                    )
                 }.value
                 lastANE = result
                 let doneTs = Date().timeIntervalSinceReferenceDate

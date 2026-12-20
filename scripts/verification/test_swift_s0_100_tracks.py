@@ -1013,16 +1013,19 @@ do {
 def get_swift_sources(controller_override: Optional[Path] = None) -> List[Path]:
     ctrl_path = controller_override if controller_override is not None else (NATIVE / "CleanSellCarController.swift")
     srcs = [
-        NATIVE / "ANEPerceptor.swift",
-        NATIVE / "FSDPerceptionEngine.swift",
-        NATIVE / "TrackingAndFlow.swift",
-        NATIVE / "TraversabilityAnalyzer.swift",
-        NATIVE / "SceneFingerprintAnalyzer.swift",
-        NATIVE / "MultiTileVisionEncoder.swift",
-        NATIVE / "LightweightCVModules.swift",
-        NATIVE / "VisionPreprocessor.swift",
-        NATIVE / "TwoLayerIntentArchitecture.swift",
-        ctrl_path,
+        p for p in [
+            NATIVE / "ANEPerceptor.swift",
+            NATIVE / "FSDPerceptionEngine.swift",
+            NATIVE / "VehicleLabelAndWorldMemory.swift",
+            NATIVE / "TrackingAndFlow.swift",
+            NATIVE / "TraversabilityAnalyzer.swift",
+            NATIVE / "SceneFingerprintAnalyzer.swift",
+            NATIVE / "MultiTileVisionEncoder.swift",
+            NATIVE / "LightweightCVModules.swift",
+            NATIVE / "VisionPreprocessor.swift",
+            NATIVE / "TwoLayerIntentArchitecture.swift",
+            ctrl_path,
+        ] if p.exists()
     ]
     missing = [p for p in srcs if not p.exists()]
     if missing:
