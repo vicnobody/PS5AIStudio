@@ -1435,6 +1435,88 @@ do {
     results.append(TestRes(id: "C24", title: "CleanSellCar：開闊大馬路 (DepthC=85%/diff=0.065) 遠車閃過 frontCollisionRisk 絕不誤觸馬路中央倒車", passed: ok, detail: "falseReverse=\(falseReverse)"))
 }
 
+// C25: 5-Second Short-Term Object Memory + Stop-and-Pan Re-Acquisition —
+// When Jason sees a car on the right (cx=0.76, w=0.18) and then loses sight of it (sprint inertia overshoot),
+// he MUST stop moving forward (lx=0, ly=0, holdCross=false) and pan right stick (R) toward the right (rx >= 18000)
+// to re-acquire the car instead of sprinting straight ahead! And once re-acquired, immediately resume calm approach!
+do {
+    let ctrl = CleanSellCarController()
+    let carRight = CleanSellCarController.VehicleBox(x: 0.67, y: 0.45, w: 0.18, h: 0.24, confidence: 0.85)
+    var t = 2900.0
+    var approachStageOk = false
+    for _ in 0..<10 {
+        t += 0.05
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.05, vehicles: [carRight],
+            characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+            vlmObservation: "步行在街上看到右側車輛", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.04, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.intentStage == .approachCarDoor && !o.holdCross { approachStageOk = true }
+    }
+    // Now car leaves viewport (overshot past right edge!) -> MUST stop & pan right!
+    t += 0.20
+    let rescanOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: t, dt: 0.05, vehicles: [],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+        vlmObservation: "步行在街上", ocrLines: [],
+        depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70, frontCollisionRisk: false,
+        motionEnergy: 0.03, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let stoppedAndPanned = (rescanOut.lx == 0 && rescanOut.ly == 0 && !rescanOut.holdCross
+        && rescanOut.rx >= 18000 && rescanOut.intentStage == .rescanNearbyCar)
+    // Car re-appears after panning (~4m away, w=0.19, y2=0.68) -> MUST immediately exit rescan and walk calmly (no sprint!) toward door!
+    t += 0.30
+    let carCenter = CleanSellCarController.VehicleBox(x: 0.41, y: 0.44, w: 0.19, h: 0.24, confidence: 0.88)
+    let relockOut = ctrl.step(CleanSellCarController.Input(
+        nowTs: t, dt: 0.05, vehicles: [carCenter],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+        vlmObservation: "重新對準車門", ocrLines: [],
+        depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70, frontCollisionRisk: false,
+        motionEnergy: 0.01, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let relocked = (relockOut.ly < -15000 && !relockOut.holdCross && relockOut.intentStage == .approachCarDoor)
+    let ok = approachStageOk && stoppedAndPanned && relocked
+    results.append(TestRes(id: "C25", title: "CleanSellCar：5秒短期車輛記憶防衝過頭（看到車後視野遺失立即停步並以右搖桿 R 轉視角回掃重鎖）", passed: ok, detail: "approach=\(approachStageOk) stopPan=\(stoppedAndPanned) (ly=\(rescanOut.ly),rx=\(rescanOut.rx)) relock=\(relocked)"))
+}
+
+// C26: Authoritative Intent Rollback when car steal fails (3x failed △ / car disappears / rescan finishes) ->
+// intentStage MUST immediately roll back to `.exploreFindCar` (never stuck on lockpick/drive/map)!
+do {
+    let ctrl = CleanSellCarController()
+    let carNear = CleanSellCarController.VehicleBox(x: 0.34, y: 0.48, w: 0.34, h: 0.36, confidence: 0.88)
+    var t = 3000.0
+    var rolledBack = false
+    for i in 0..<120 {
+        t += 0.10
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.10, vehicles: (i < 95) ? [carNear] : [],
+            characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+            vlmObservation: "站在無法互動的廢車旁", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.002, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.statusZh.contains("封鎖") && o.intentStage == .exploreFindCar {
+            rolledBack = true
+            break
+        }
+    }
+    results.append(TestRes(id: "C26", title: "CleanSellCar：未能搶到車（上車失敗／黑名單換車）時權威意圖立即退回 exploreFindCar 絕不殘留後續步驟", passed: rolledBack, detail: "rolledBack=\(rolledBack)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

@@ -5986,6 +5986,27 @@ public final class NativePS5StudioModel: ObservableObject {
             if cleanOut.isLockpicking && activeBranch != .reflexInterrupt {
                 activeBranch = .reflexInterrupt
             }
+            // Authoritative Intent Sync & Instant Rollback for `sell_car`:
+            // Whenever CleanSellCar fails to board/steal or loses the car, IMMEDIATELY roll back Layer-A/Layer-B intent
+            // to `D5_EXPLORE_MOVE / walk_explore` instead of leaving stale downstream driving/map intents active!
+            let (syncedDomain, syncedIntent): (IntentDomain, AtomicIntentID) = {
+                switch cleanOut.intentStage {
+                case .exploreFindCar, .rescanNearbyCar:
+                    return (.d5ExploreMove, .walkExplore)
+                case .approachCarDoor:
+                    return (.d3VehicleSell, .approachCarDoor)
+                case .lockpickDoor:
+                    return (.d3VehicleSell, .solveLockpick)
+                case .hotwireStartEngine:
+                    return (.d3VehicleSell, .enterVehicle)
+                case .driveToShop:
+                    return mapSearchState.isRunning ? (.d1MenuMap, .mapFindSprayChop) : (.d3VehicleSell, .sellCarChopshop)
+                case .escapeMenu:
+                    return (.d1MenuMap, .abortMenuEscape)
+                }
+            }()
+            if activeLayerADomain != syncedDomain { activeLayerADomain = syncedDomain }
+            if activeAtomicIntent != syncedIntent { activeAtomicIntent = syncedIntent }
             if currentDecisionSource != cleanOut.statusZh {
                 currentDecisionSource = cleanOut.statusZh
             }

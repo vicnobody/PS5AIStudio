@@ -16,6 +16,27 @@ public final class CleanSellCarController: @unchecked Sendable {
         case driveToDropOff = "drive_to_dropoff"
     }
 
+    /// Authoritative intent stage synced directly to NativeChiakiSession's Layer-A/Layer-B intent tracker.
+    /// Guarantees instant intent rollback to `.exploreFindCar` / `.rescanNearbyCar` whenever boarding fails or a car is lost!
+    public enum CleanIntentStage: String, Sendable, Equatable {
+        case exploreFindCar = "explore_find_car"
+        case rescanNearbyCar = "rescan_nearby_car"
+        case approachCarDoor = "approach_car_door"
+        case lockpickDoor = "lockpick_door"
+        case hotwireStartEngine = "hotwire_start_engine"
+        case driveToShop = "drive_to_shop"
+        case escapeMenu = "escape_menu"
+    }
+
+    /// 5-second rolling spatial memory of recently spotted street vehicles so Jason NEVER sprints blindly past a car
+    /// due to momentum/camera turn — instead stops immediately and pans (R) to re-acquire it!
+    private struct ShortTermCarMemoryEntry {
+        let ts: TimeInterval
+        let cx: Double
+        let w: Double
+        let y2: Double
+    }
+
     public struct VehicleBox: Sendable, Equatable {
         public let x: Double
         public let y: Double
@@ -166,6 +187,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let requestMapDropOff: Bool
         public let isInVehicle: Bool
         public let isLockpicking: Bool
+        public let intentStage: CleanIntentStage
 
         public init(
             lx: Int16 = 0,
@@ -183,7 +205,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             statusZh: String,
             requestMapDropOff: Bool = false,
             isInVehicle: Bool = false,
-            isLockpicking: Bool = false
+            isLockpicking: Bool = false,
+            intentStage: CleanIntentStage? = nil
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
@@ -191,6 +214,20 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
             self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
+            if let explicitStage = intentStage {
+                self.intentStage = explicitStage
+            } else if tapCircle {
+                self.intentStage = .escapeMenu
+            } else if isLockpicking {
+                self.intentStage = (phase == .startEngine) ? .hotwireStartEngine : .lockpickDoor
+            } else {
+                switch phase {
+                case .findCar: self.intentStage = .exploreFindCar
+                case .unlockDoor: self.intentStage = .lockpickDoor
+                case .startEngine: self.intentStage = .hotwireStartEngine
+                case .driveToDropOff: self.intentStage = .driveToShop
+                }
+            }
         }
     }
 
@@ -222,6 +259,12 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var onFootZeroMotionAcc: Double = 0
     private var lastR1ScanAt: TimeInterval = -999.0
     private var r1ScanHoldUntil: TimeInterval = 0
+    // 5-second short-term spatial car memory + stop-and-pan re-acquisition (prevents sprint-inertia overshoot!)
+    private var recentSeenCars: [ShortTermCarMemoryEntry] = []
+    private var carRescanStartedAt: TimeInterval = 0
+    private var carRescanUntil: TimeInterval = 0
+    private var carRescanDir: Double = 1.0
+    private var carRescanCooldownUntil: TimeInterval = 0
 
     // Stage-1 & Stage-2 Lockpick / Hotwire internals
     private var lockpickCtrl = LockpickPrecisionController()
@@ -287,6 +330,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         onFootZeroMotionAcc = 0
         lastR1ScanAt = -999.0
         r1ScanHoldUntil = 0
+        recentSeenCars.removeAll()
+        carRescanStartedAt = 0
+        carRescanUntil = 0
+        carRescanDir = 1.0
+        carRescanCooldownUntil = 0
         lockpickCtrl.reset(startingAngle: 0)
         sweetSpotHoldSec = 0
         postGlowDropSec = 0
@@ -644,6 +692,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
+        // Prune 5-second rolling spatial memory of recently seen vehicles!
+        recentSeenCars.removeAll { (input.nowTs - $0.ts) > 5.0 }
+
         // Priority 4: Track & approach best non-blacklisted parked vehicle (ignore giant static semi-trailers!)
         let bestCar = input.vehicles
             .filter { v in
@@ -655,14 +706,23 @@ public final class CleanSellCarController: @unchecked Sendable {
             .max(by: { ($0.w * $0.h) < ($1.w * $1.h) })
 
         if let car = bestCar {
+            // Record in 5-second short-term spatial memory & cancel any active stop-and-pan rescan immediately!
+            if car.w >= 0.11 || car.y2 >= 0.56 {
+                recentSeenCars.append(ShortTermCarMemoryEntry(ts: input.nowTs, cx: car.cx, w: car.w, y2: car.y2))
+                if recentSeenCars.count > 40 { recentSeenCars.removeFirst(recentSeenCars.count - 40) }
+            }
+            carRescanUntil = 0
+            carRescanStartedAt = 0
             let errX = max(-1.0, min(1.0, (car.cx - 0.50) * 2.2))
             // Require car to be BOTH centered in front of Jason AND genuinely close before tapping △!
             let closeToDoor = abs(car.cx - 0.50) <= 0.25 && (car.w >= 0.30 || (car.w >= 0.22 && car.y2 >= 0.72))
             if closeToDoor && (input.nowTs - lastTriangleAt) >= 1.8 {
                 triangleAttemptsOnCar += 1
                 if triangleAttemptsOnCar >= 3 {
-                    // Unreachable / prop vehicle -> blacklist and move on!
+                    // Unreachable / prop vehicle -> blacklist, clear memory for this spot, roll back to explore!
                     blacklistedSectors.append((cx: car.cx, expiresAt: input.nowTs + 25.0))
+                    recentSeenCars.removeAll()
+                    carRescanCooldownUntil = input.nowTs + 3.0
                     triangleAttemptsOnCar = 0
                     avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
                     avoidWallUntil = input.nowTs + 2.0
@@ -670,7 +730,8 @@ public final class CleanSellCarController: @unchecked Sendable {
                         lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -28000,
                         rx: Int16((avoidWallDir * 16000.0).rounded()),
                         holdCross: false, phase: .findCar,
-                        statusZh: "🚧 [Clean] 此車無法互動 → 封鎖並改找下一台"
+                        statusZh: "🚧 [Clean] 此車無法互動 → 封鎖並意圖退回探索找下一台",
+                        intentStage: .exploreFindCar
                     )
                 }
                 lastTriangleAt = input.nowTs
@@ -679,18 +740,58 @@ public final class CleanSellCarController: @unchecked Sendable {
                 boardingDoorStillAcc = 0
                 return Output(
                     tapTriangle: true, holdTriangle: true, phase: .findCar,
-                    statusZh: "🚗 [Clean] 貼近車門 (w=\(Int(car.w * 100))%) → 穩定按 △ 上車"
+                    statusZh: "🚗 [Clean] 貼近車門 (w=\(Int(car.w * 100))%) → 穩定按 △ 上車",
+                    intentStage: .approachCarDoor
                 )
             }
             let lxCmd = Int16((errX * 26000.0).rounded())
             let rxCmd = Int16((errX * 16000.0).rounded())
-            // Release × sprint once within ~6m (car.w >= 0.16) so Jason NEVER parkour-vaults onto the car hood/roof!
-            // NOTE: Never press R1 next to a parked car (in GTA 6, R1 near a vehicle snaps Jason into crouch-cover!).
-            let runNow = (car.w < 0.16) && ((sprintCounter % 18) < 13)
+            // Decelerate smoothly as we close in (drop sprint at w>=0.14 and slow walk at w>=0.20) so Jason NEVER
+            // overshoots past the car door due to sprint momentum or vaults onto the hood!
+            let runNow = (car.w < 0.14 && car.y2 < 0.62) && ((sprintCounter % 18) < 13)
+            let walkLy: Int16 = (car.w >= 0.20) ? -19000 : (car.w >= 0.14 ? -24000 : -30000)
             return Output(
-                lx: lxCmd, ly: -30000, rx: rxCmd, ry: 0,
+                lx: lxCmd, ly: walkLy, rx: rxCmd, ry: 0,
                 holdCross: runNow, holdR1: false, phase: .findCar,
-                statusZh: "🏃 [Clean] 鎖定車輛逼近 (w=\(Int(car.w * 100))%, err=\(String(format: "%+.2f", errX)))"
+                statusZh: "🏃 [Clean] 鎖定車輛逼近 (w=\(Int(car.w * 100))%, err=\(String(format: "%+.2f", errX)))",
+                intentStage: .approachCarDoor
+            )
+        }
+
+        // Priority 4.5: 5-Second Short-Term Object Memory -> STOP forward inertia & pan (R) to re-acquire nearby car!
+        // Prevents Jason from sprinting straight past a car he saw 0.2..5.0 seconds ago when momentum/camera turns it off-screen!
+        if input.nowTs < carRescanUntil {
+            let scanEl = input.nowTs - carRescanStartedAt
+            let panSpeed: Double = (scanEl < 1.5) ? 23500.0 : 28000.0
+            let rxScan = Int16((carRescanDir * panSpeed).rounded())
+            let phaseTag = (scanEl < 1.5) ? "原方向回掃" : "轉身180°搜尋"
+            return Output(
+                lx: 0, ly: 0, rx: rxScan, ry: 0,
+                holdCross: false, phase: .findCar,
+                statusZh: "🔄 [Clean] 5秒短期記憶附近有車 → 停步轉視角(R)\(phaseTag) (\(String(format: "%.1f", scanEl))/3.2s)",
+                intentStage: .rescanNearbyCar
+            )
+        }
+        if carRescanStartedAt > 0 && input.nowTs >= carRescanUntil {
+            // Finished 3.2s stop-and-turn sweep without seeing car (likely drove away) -> clear memory & resume exploration!
+            carRescanStartedAt = 0
+            carRescanUntil = 0
+            recentSeenCars.removeAll()
+            carRescanCooldownUntil = input.nowTs + 4.5
+        }
+        if input.nowTs >= carRescanCooldownUntil,
+           let lastCar = recentSeenCars.last,
+           (input.nowTs - lastCar.ts) <= 5.0,
+           (lastCar.w >= 0.11 || lastCar.y2 >= 0.56) {
+            carRescanStartedAt = input.nowTs
+            carRescanUntil = input.nowTs + 3.2
+            carRescanDir = (lastCar.cx >= 0.50) ? 1.0 : -1.0
+            let rxScan = Int16((carRescanDir * 23500.0).rounded())
+            return Output(
+                lx: 0, ly: 0, rx: rxScan, ry: 0,
+                holdCross: false, phase: .findCar,
+                statusZh: "🔄 [Clean] 5秒前發現車輛 (\(String(format: "%.1fs", input.nowTs - lastCar.ts))前・\(carRescanDir > 0 ? "右側" : "左側")) → 立即停步用(R)回頭重掃",
+                intentStage: .rescanNearbyCar
             )
         }
 
@@ -977,7 +1078,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Never trust a stale numeric OCR distance when there is ZERO teal GPS line on the minimap,
         // EXCEPT when we JUST arrived within <= 35m of the spray shop (GTA 6 clears the teal line right outside the bay!).
         let hasRoute = input.purePursuitDetected || input.gpsDetected
-        let justArrivedNearShop = (input.gpsDistanceMeters ?? 9999.0) <= 35.0
+        let distNow = input.gpsDistanceMeters ?? 9999.0
+        let justArrivedNearShop = (distNow > 1.0 && distNow <= 35.0)
         var needMapNow = false
         if !hasRoute && !justArrivedNearShop && input.wantedStars == 0 {
             if noRouteSince <= 0 { noRouteSince = input.nowTs }
