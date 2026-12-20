@@ -2419,6 +2419,56 @@ do {
     results.append(TestRes(id: "C50", title: "精簡模式選單閉環：非搜尋大地圖快退○＋噴漆店「出售載具」選單交由 VLM 確認絕不誤按○", passed: ok, detail: "strayGate=\(strayDetectedByGate) strayClean=\(strayEscapedByClean) sellVLM=\(sellMenuIsolatedToVLM) sellSafe=\(sellMenuNotCancelledByClean)"))
 }
 
+// =========================================================================
+// C51: Sideways Post-Reverse Rollout Grace — Moving Car Must Not Re-Reverse on Own-Car DepthC=9%
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 100.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    // Trigger 1 reverse due to nose-in wall (motion=0.002, depthC=0.09)
+    var enteredRev = false
+    var t = 100.0
+    for _ in 0..<25 {
+        t += 0.1
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.1, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "駕駛汽車", ocrLines: [], depthOpenL: 0.45, depthOpenC: 0.09, depthOpenR: 0.52,
+            frontCollisionRisk: true, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: 400.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.2, wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.l2 >= 180 { enteredRev = true; break }
+    }
+    // Finish the 2-phase reverse (1.45s rev + 1.25s rollout = 2.70s)
+    for _ in 0..<28 {
+        t += 0.1
+        _ = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.1, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "駕駛汽車", ocrLines: [], depthOpenL: 0.45, depthOpenC: 0.09, depthOpenR: 0.52,
+            frontCollisionRisk: true, motionEnergy: 0.030, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: 400.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.2, wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+    }
+    // Now inside 1.0s postReverseEscapeUntil window while rolling forward (motion=0.025, sideways depthC=0.09):
+    // MUST keep accelerating forward (r2 > 0, l2 == 0) instead of chaining another reverse!
+    var reReversed = false
+    for _ in 0..<10 {
+        t += 0.1
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.1, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "駕駛汽車", ocrLines: [], depthOpenL: 0.45, depthOpenC: 0.09, depthOpenR: 0.52,
+            frontCollisionRisk: true, motionEnergy: 0.025, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: 400.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.2, wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.l2 >= 180 { reReversed = true }
+    }
+    let ok = enteredRev && !reReversed
+    results.append(TestRes(id: "C51", title: "倒車脫障側身視角保護：倒出起步有位移(motion>=0.015)不因側面DepthC=9%連環再倒車棄車", passed: ok, detail: "enteredRev=\(enteredRev) noSpuriousReReverse=\(!reReversed)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

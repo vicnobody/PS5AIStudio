@@ -1347,9 +1347,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         // just because a distant car/overpass/sign flashed frontCollisionRisk!
         let genuineFrontCollision = input.frontCollisionRisk && (input.depthOpenC < 0.42 || input.motionEnergy < 0.018)
         let inOpenLaunchGrace = (input.nowTs - phaseStartedAt) < 1.8 && input.depthOpenC >= 0.50 && !genuineFrontCollision && !blockedCarAhead
+        let inSidewaysRolloutGrace = input.nowTs < postReverseEscapeUntil && input.motionEnergy >= 0.020
         let bevPassingCleanly = input.bevPlanValid && !input.bevPlanBlockedAhead && input.motionEnergy >= 0.020
-        let wallOrStall = (!bevPassingCleanly && input.depthOpenC < 0.20)
-            || genuineFrontCollision
+        let wallOrStall = (!bevPassingCleanly && !inSidewaysRolloutGrace && input.depthOpenC < 0.20)
+            || (!inSidewaysRolloutGrace && genuineFrontCollision)
             || (!bevPassingCleanly && blockedCarAhead)
             || uTurnBlockedAhead
             || (!intentionalBrake && !inOpenLaunchGrace && input.motionEnergy < 0.009)

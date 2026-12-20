@@ -128,6 +128,9 @@ public final class NativePS5StudioModel: ObservableObject {
     private var lastTurnBannerAt: TimeInterval = 0
     private var lastTurnBannerScanAt: TimeInterval = 0
     private var turnBannerScanInFlight: Bool = false
+    private var lastDoorPromptOCR: [String] = []
+    private var lastDoorPromptOCRAt: TimeInterval = 0
+    private var doorPromptScanInFlight: Bool = false
     private var lastRobArrivalExitAt: TimeInterval = 0
     // VLM Store Robbery Executor State (when v2GoalMode == "rob_store" & near/inside store)
     @Published public var vlmRobberyLocation: String = "outside"
@@ -3995,8 +3998,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 if (nowTick - sellCarNoRouteSince) >= 4.5 && (nowTick - lastSellCarDropOffMapAt) >= 180.0 {
                     lastSellCarDropOffMapAt = nowTick
                     sellCarNoRouteSince = 0
-                    startVLMMapSearch(query: "投放點：載具", autoCloseMap: true, resumeAIOnFinish: true)
-                    appendTimeline(source: "🚗 自動標記賣車點", detail: "已入座且連續 4.5s 無導航線 → 啟動 VLM 地圖搜尋「投放點：載具」（完成後自動恢復 AI 駕駛）")
+                    startVLMMapSearch(query: "給點顏色噴漆店", autoCloseMap: true, resumeAIOnFinish: true)
+                    appendTimeline(source: "🚗 自動標記賣車點", detail: "已入座且連續 4.5s 無導航線 → 啟動 VLM 地圖搜尋最近「給點顏色噴漆店」（完成後自動恢復 AI 駕駛）")
                 }
             }
         } else {
@@ -4090,7 +4093,9 @@ public final class NativePS5StudioModel: ObservableObject {
         }
 
         // --- CONSOLIDATED 60Hz UNIFIED S0-FSM CONTROLLER (Spin-In-Place Breakout + Wanted/NPC Survival + Climb-or-Detour + Minimap-Road Driving) ---
+        // Never compete with CleanSellCarController when `v2GoalMode == "sell_car"` (eliminates K-Turn vs Clean reverse fighting!)
         if isAIRunning && !isHumanTakingOver && !isQTEActive && !isWatchdogUnstuckActive && !unifiedS0TookControl && !menuVLMOnlyNow
+            && v2GoalMode != "sell_car"
             && activeBranch != .menuOCR && activeBranch != .cutsceneDialogue
             && enginePreset != .cloudJevFlash {
             let cvU = decoder.latestDirectCV()
@@ -6109,6 +6114,35 @@ public final class NativePS5StudioModel: ObservableObject {
                 guard obj.isVehicle else { return nil }
                 return CleanSellCarController.VehicleBox(x: obj.x, y: obj.y, w: obj.w, h: obj.h, confidence: obj.confidence)
             }
+            // Keep 3Hz native GTA 6 Door-Prompt & Vehicle-Name OCR alive when near a car (`△ 複製鑰匙`, `□ 破窗`, `傑森的...`)!
+            if cleanSellCarController.phase == .findCar
+                && cleanVehicles.contains(where: { $0.w >= 0.20 })
+                && !doorPromptScanInFlight
+                && (nowTick - lastDoorPromptOCRAt) >= 0.30,
+               let pbDoor = decoder.latestPixelBuffer() {
+                lastDoorPromptOCRAt = nowTick
+                doorPromptScanInFlight = true
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let req = VNRecognizeTextRequest()
+                    req.recognitionLevel = .accurate
+                    req.recognitionLanguages = ["zh-Hant", "en-US"]
+                    req.usesLanguageCorrection = false
+                    req.minimumTextHeight = 0.014
+                    // Bottom band (Vision bottom-up y=0.08..0.38 -> screen y=62%..92%): catches `△ 複製鑰匙` / `□ 破窗` AND vehicle name!
+                    req.regionOfInterest = CGRect(x: 0.10, y: 0.08, width: 0.80, height: 0.30)
+                    let handler = VNImageRequestHandler(cvPixelBuffer: pbDoor, orientation: .up, options: [:])
+                    try? handler.perform([req])
+                    let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                    let finishedAt = Date().timeIntervalSinceReferenceDate
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.doorPromptScanInFlight = false
+                        self.lastDoorPromptOCR = lines
+                        self.lastDoorPromptOCRAt = finishedAt
+                    }
+                }
+            }
+            let freshDoorOCR: [String] = (lastDoorPromptOCRAt > 0 && (nowTick - lastDoorPromptOCRAt) <= 1.2) ? lastDoorPromptOCR : []
             let fsdFreshClean = lastANE.fsd.available && (nowTick - lastANE.fsd.timestamp) < 1.5
             let cleanOut = cleanSellCarController.step(CleanSellCarController.Input(
                 nowTs: nowTick,
@@ -6118,7 +6152,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 characterCenterX: lastANE.characterCenterX,
                 characterBoxH: lastANE.characterBoxH,
                 vlmObservation: localMetaObservation,
-                ocrLines: lastANE.allOCRTexts,
+                ocrLines: lastANE.allOCRTexts + freshDoorOCR,
                 depthOpenL: fsdFreshClean ? lastANE.fsd.s0.leftOpen : (lastANE.depthAvailable ? lastANE.depthLeftOpen : liveCV.forwardLeftOpen),
                 depthOpenC: fsdFreshClean ? lastANE.fsd.s0.centerOpen : (lastANE.depthAvailable ? lastANE.depthCenterOpen : liveCV.forwardCenterOpen),
                 depthOpenR: fsdFreshClean ? lastANE.fsd.s0.rightOpen : (lastANE.depthAvailable ? lastANE.depthRightOpen : liveCV.forwardRightOpen),
