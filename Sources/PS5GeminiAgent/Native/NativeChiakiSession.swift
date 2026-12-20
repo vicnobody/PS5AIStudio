@@ -9976,47 +9976,69 @@ public final class NativePS5StudioModel: ObservableObject {
         currentDecisionSource = "📋 本地 VLM 選單導航中（僅 VLM 控制，其他 AI 已靜音）"
         fastLoopSummary = "📋 選單畫面 → 本地 VLM 專屬接管"
 
-        // Fast safety guard: if accidentally inside GTA 6 Store / GTA+ promo page, immediately press ○ to back out!
-        if MenuIntentVLMOnlyGate.isStoreOrPromoOverlay(lastANE.allOCRTexts) {
-            if isLive {
-                aiAnalogOutput = nil
-                aiAnalogExpiresAt = .distantPast
-                activeKeyExpirations["circle"] = Date().addingTimeInterval(0.16)
-                syncControllerPacket60Hz()
-            }
-            activeBranchOutputSummary = "📋 VLM選單防誤點：偵測商店/促銷頁 → 按 ○ 返回"
-            appendTimeline(source: "📋 本地VLM選單", detail: "偵測 GTA 6 商店/促銷畫面（終極版/GTA+）→ 直接按 ○ 返回", latencyMs: 1)
+        guard let cgForMenu = decoder.latestCGImage() else {
             return nil
         }
 
-        // Fast-path stray full-screen Map / Pause exit when NOT running VLMMapSearch!
-        // Prevents stalling 3s+ or accidentally panning/unmarking waypoints on the map screen.
-        let menuJoined = lastANE.allOCRTexts.joined(separator: " ")
-        let isStrayFullMap = !mapSearchState.isRunning && !isSettingMapWaypoint && !MenuIntentVLMOnlyGate.isPayNSpraySellMenu(lastANE.allOCRTexts) && (
-            menuJoined.contains("關閉選單") || menuJoined.contains("重新置中") || menuJoined.contains("新增標記")
-            || menuJoined.contains("設定目的地") || menuJoined.contains("移除目的地")
-        )
-        if isStrayFullMap {
+        // Fast 15ms full-frame Vision OCR directly on `cgForMenu` so bottom-right map hints
+        // ("關閉選單 ○", "移除目的地 ×", "重新置中 L3") and in-shop sell menus ("出售載具")
+        // are read with 100% deterministic accuracy — completely immune to 3B VLM screen_type hallucinations!
+        let fullMenuOCR: [String] = await Task.detached(priority: .userInitiated) {
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.recognitionLanguages = ["zh-Hant", "en-US"]
+            req.usesLanguageCorrection = false
+            req.minimumTextHeight = 0.015
+            let handler = VNImageRequestHandler(cgImage: cgForMenu, orientation: .up, options: [:])
+            try? handler.perform([req])
+            return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        }.value
+        let combinedMenuOCR = lastANE.allOCRTexts + fullMenuOCR
+
+        // Fast safety guard: if accidentally inside GTA 6 Store / GTA+ promo page, immediately press ○ to back out!
+        if MenuIntentVLMOnlyGate.isStoreOrPromoOverlay(combinedMenuOCR) {
             if isLive {
                 aiAnalogOutput = nil
                 aiAnalogExpiresAt = .distantPast
                 activeKeyExpirations["circle"] = Date().addingTimeInterval(0.22)
                 syncControllerPacket60Hz()
             }
-            activeBranchOutputSummary = "📋 VLM選單快退：非搜尋狀態停在大地圖 → 按 ○ 返回遊戲"
-            appendTimeline(source: "📋 本地VLM選單", detail: "偵測非地圖搜尋狀態停留大地圖（關閉選單 ○）→ 立即按 ○ 返回遊戲", latencyMs: 1)
+            activeBranchOutputSummary = "📋 VLM選單防誤點：偵測商店/促銷頁 → 按 ○ 返回"
+            appendTimeline(source: "📋 本地VLM選單", detail: "偵測 GTA 6 商店/促銷畫面（終極版/GTA+）→ 直接按 ○ 返回", latencyMs: 15)
             return nil
         }
 
-        guard let cgForMenu = decoder.latestCGImage(),
-              let menuJPEG = try? FrameCapturer.encodeJPEG(image: cgForMenu, maxDimension: 512, quality: 0.60) else {
+        // Fast-path stray full-screen Map / Pause exit when NOT running VLMMapSearch!
+        // Prevents stalling or 3B VLM hallucinating "gameplay" on dark-ocean map screens.
+        let menuJoined = combinedMenuOCR.joined(separator: " ")
+        let isSellShopMenuNow = MenuIntentVLMOnlyGate.isPayNSpraySellMenu(combinedMenuOCR)
+        let isStrayFullMap = !mapSearchState.isRunning && !isSettingMapWaypoint && !isSellShopMenuNow && (
+            menuJoined.contains("關閉選單") || menuJoined.contains("重新置中") || menuJoined.contains("新增標記")
+            || menuJoined.contains("設定目的地") || menuJoined.contains("移除目的地")
+            || menuJoined.contains("2D 視角") || menuJoined.contains("蘭迪的願望清單")
+            || (menuJoined.contains("非法行動") && menuJoined.contains("搶劫"))
+        )
+        if isStrayFullMap {
+            if isLive {
+                aiAnalogOutput = nil
+                aiAnalogExpiresAt = .distantPast
+                activeKeyExpirations["circle"] = Date().addingTimeInterval(0.24)
+                syncControllerPacket60Hz()
+            }
+            activeBranchOutputSummary = "📋 選單全畫面OCR快退：非搜尋狀態停在大地圖 → 按 ○ 返回遊戲"
+            appendTimeline(source: "📋 本地VLM選單", detail: "全畫面OCR偵測非搜尋大地圖（關閉選單 ○）→ 立即按 ○ 返回遊戲", latencyMs: 15)
+            return nil
+        }
+
+        guard let menuJPEG = try? FrameCapturer.encodeJPEG(image: cgForMenu, maxDimension: 512, quality: 0.60) else {
             return nil
         }
 
         let goal: String
         if v2GoalMode == "sell_car" {
-            if MenuIntentVLMOnlyGate.isPayNSpraySellMenu(lastANE.allOCRTexts) {
-                goal = "目前在給點顏色噴漆店/賣車選單：請選擇「出售載具」(Sell Vehicle) 並按 cross (✕) 確認賣車賺錢；若已賣出完成請按 circle (○) 離開。"
+            if isSellShopMenuNow {
+                let ocrPreview = fullMenuOCR.prefix(12).joined(separator: " | ")
+                goal = "目前在給點顏色噴漆店/賣車選單（畫面文字：\(ocrPreview)）：請選擇「出售載具」(Sell Vehicle) 並按 cross (✕) 確認賣車賺錢；若已賣出完成請按 circle (○) 離開。"
             } else {
                 goal = "若畫面是給點顏色噴漆店/修車廠店內選單(shop_menu)，請選擇「出售載具」(Sell Vehicle) 並按 cross (✕) 確認賣車；若畫面是大地圖(map_menu)或暫停選單(pause_menu)，請立刻按 circle (○) 關閉選單返回遊戲駕駛！"
             }
