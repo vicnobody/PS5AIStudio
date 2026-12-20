@@ -2834,6 +2834,28 @@ do {
     results.append(TestRes(id: "C65", title: "商用大貨車/廂型車過濾與轎車優先：拒追噴漆店不收的高車身貨車，同框時優先鎖定可賣轎車/休旅車", passed: ok, detail: "ignoredBox=\(ignoredBoxTruck) preferSedan=\(preferredSedan)(lx=\(o2.lx))"))
 }
 
+// =========================================================================
+// C66: 1★+ Anti-Bust Escape Throttle Boost Outside Pay 'n' Spray
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 100.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.50, w: 0.36, h: 0.42, confidence: 0.90)
+    // Cop car pulling alongside causes fsdSafeSpeedCap=0.25 while forward road is open (depthC=0.72) at 1★ -> MUST boost >= 185 (not crawl at 115!)
+    let o = ctrl.step(CleanSellCarController.Input(
+        nowTs: 102.0, dt: 0.1, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "[driving] 藍色跑車被警車尾隨", ocrLines: [],
+        depthOpenL: 0.25, depthOpenC: 0.72, depthOpenR: 0.75, frontCollisionRisk: false,
+        motionEnergy: 0.025, ringGlow: 0.0, gpsDetected: true, gpsNearOffset: -0.05,
+        gpsFarOffset: -0.05, gpsDistanceMeters: 220.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 1, policeZoneRatio: 0.35, policeEscapeSteerX: 0.20, gpsBurnoutStall: false,
+        fsdSafeSpeedCap: 0.25, fsdBrake: 0.0
+    ))
+    let ok = (o.phase == .driveToDropOff && o.r2 >= 185 && o.l2 == 0)
+    results.append(TestRes(id: "C66", title: "通緝 1★+ 噴漆店門口防龜速遭逮捕：前方開闊時無視側邊警車限速，強制保底油門 ≥185 高速甩警直衝進廠", passed: ok, detail: "r2=\(o.r2) l2=\(o.l2)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

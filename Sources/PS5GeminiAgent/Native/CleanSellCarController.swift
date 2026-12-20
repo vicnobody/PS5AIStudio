@@ -1927,10 +1927,19 @@ public final class CleanSellCarController: @unchecked Sendable {
         //    (`depthOpenC >= 0.55`) retains moving throttle (`r2 >= 115`) — in GTA 6, `r2=12..14` cannot overcome rolling friction and causes a fake stall!
         // 2. In GTA 6, holding L2 continuously when slow/stopped shifts into REVERSE! ONLY press L2 when forward center is TRULY blocked
         //    (`depthOpenC < 0.50`) AND the car is moving forward fast (`vPred >= 3.5 || motionEnergy >= 0.032`) AND not already braking (`lastDriveL2 == 0`).
+        // C66: Anti-bust 1★+ escape throttle boost — when cops are beside our fender on open road (depthOpenC >= 0.45),
+        // NEVER crawl at 14 MPH (r2=115) and get busted outside Pay 'n' Spray! Floor escape throttle >= 215 (185 under FSD speedCap)!
+        if input.wantedStars >= 1 && !needUTurn && !tightTurn && !arriving && input.depthOpenC >= 0.45 && l2Cmd == 0 {
+            r2Cmd = max(r2Cmd, 215)
+        }
         if !inPostReverseEscape && input.fsdSafeSpeedCap < 0.99 {
             let capFrac = max(0.0, min(1.0, input.fsdSafeSpeedCap))
             let capped = UInt8((Double(r2Cmd) * capFrac).rounded())
-            r2Cmd = (input.motionEnergy < 0.032 && input.depthOpenC >= 0.55 && capFrac > 0.05) ? max(115, capped) : capped
+            if input.wantedStars >= 1 && input.depthOpenC >= 0.38 {
+                r2Cmd = max(185, capped)
+            } else {
+                r2Cmd = (input.motionEnergy < 0.032 && input.depthOpenC >= 0.55 && capFrac > 0.05) ? max(115, capped) : capped
+            }
         }
         let fsdCenterTrulyBlocked = input.depthOpenC < 0.50
         let fsdMovingForwardFast = (vPred >= 3.5 || input.motionEnergy >= 0.032) && lastDriveL2 == 0
