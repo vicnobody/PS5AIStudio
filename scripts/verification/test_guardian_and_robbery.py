@@ -3035,6 +3035,27 @@ do {
     results.append(TestRes(id: "C71", title: "轉彎側身鏡頭自身車體深度免疫：行駛中(motion>=0.022)且側方開闊(>=55%)不因車頂DepthC=15%連環倒車棄車", passed: ok, detail: "noSpuriousReverseOrAbandon=\(ok)"))
 }
 
+// =========================================================================
+// C72: Sky-Pitch Auto-Leveling Even With Side Palm Tree (L=1.0, C=1.0, R=0.15) or Sun/Sky VLM
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    var pitchedDown = false
+    for i in 0..<20 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 10.0 + Double(i) * 0.1, dt: 0.1, vehicles: [],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "周圍是明亮的太陽光，背景是晴朗的天空", ocrLines: [],
+            depthOpenL: 1.0, depthOpenC: 1.0, depthOpenR: 0.15, frontCollisionRisk: false,
+            motionEnergy: 0.025, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ry >= 18000 && o.phase == .findCar { pitchedDown = true; break }
+    }
+    results.append(TestRes(id: "C72", title: "鏡頭仰視太陽/天空自動下壓回正：即使側邊有棕櫚樹(L100/C100/R15%)或VLM見太陽光/天空，1.2s內下壓回水平", passed: pitchedDown, detail: "pitchedDown=\(pitchedDown)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

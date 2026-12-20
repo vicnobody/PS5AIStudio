@@ -807,29 +807,31 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // C64: Auto-level sky-pitched camera (e.g. after squeezing under an overpass/semi-trailer so Depth3D reads 100/100/100% sky
-        // or VLM sees "面向天空/藍天" with zero visible vehicles -> pitch R-stick DOWN to restore street-level horizon!)
+        // C72: Auto-level sky-pitched camera (e.g. after lockpick abort or overpass so Depth3D reads C>=96% + one side>=95% sky
+        // or VLM sees "天空/藍天/太陽/白雲" with zero visible vehicles -> pitch R-stick DOWN to restore street-level horizon!)
         if input.nowTs < cameraPitchDownUntil {
             return Output(
-                lx: 0, ly: -22000, rx: 0, ry: 18000,
+                lx: 0, ly: -22000, rx: 0, ry: 24000,
                 holdCross: false, phase: .findCar,
                 statusZh: "📷 [Clean] 偵測鏡頭仰視天空 → 下壓右搖桿(R)回正路面水平視角",
                 intentStage: .exploreFindCar
             )
         }
         let lookingAtSky = input.vehicles.isEmpty && (
-            (input.depthOpenL >= 0.95 && input.depthOpenC >= 0.95 && input.depthOpenR >= 0.95)
-            || input.vlmObservation.contains("面向天空")
+            (input.depthOpenC >= 0.96 && max(input.depthOpenL, input.depthOpenR) >= 0.95)
+            || input.vlmObservation.contains("天空")
             || input.vlmObservation.contains("藍天")
             || input.vlmObservation.contains("蓝天")
+            || input.vlmObservation.contains("太陽")
+            || input.vlmObservation.contains("太阳")
         )
         if lookingAtSky {
             skyLookAcc += dt
             if skyLookAcc >= 1.2 {
                 skyLookAcc = 0
-                cameraPitchDownUntil = input.nowTs + 0.35
+                cameraPitchDownUntil = input.nowTs + 0.45
                 return Output(
-                    lx: 0, ly: -22000, rx: 0, ry: 18000,
+                    lx: 0, ly: -22000, rx: 0, ry: 24000,
                     holdCross: false, phase: .findCar,
                     statusZh: "📷 [Clean] 偵測鏡頭仰視天空 → 下壓右搖桿(R)回正路面水平視角",
                     intentStage: .exploreFindCar
@@ -1194,12 +1196,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             phase = .findCar
             phaseStartedAt = input.nowTs
             blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 22.0))
-            cameraLiftUntil = input.nowTs + 1.0
+            cameraLiftUntil = input.nowTs + 0.45
             lastCameraLiftAt = input.nowTs
             boardingWaitUntil = 0
             triangleAttemptsOnCar = 0
             return Output(
-                lx: 0, ly: -18000, rx: 0, ry: -28000,
+                lx: 0, ly: -18000, rx: 0, ry: -24000,
                 phase: .findCar,
                 statusZh: "🛡️ [Clean] 階段1無鎖環/逾時熔斷 → 抬起鏡頭改找下一台車"
             )
