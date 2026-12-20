@@ -1405,6 +1405,36 @@ do {
     results.append(TestRes(id: "C23", title: "CleanSellCar：真實高速進急彎（曲率58°）維持物理預煞車 (L2 >= 45) 防甩尾衝出車道", passed: ok, detail: "braked=\(brakedForCorner) peakL2=\(peakL2)"))
 }
 
+// C24: Open-road highway driving (depthOpenC=0.85, motionEnergy=0.065) MUST NOT reverse-out when
+// a distant car/overpass/sign flashes frontCollisionRisk=true!
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.28, y: 0.48, w: 0.44, h: 0.42, confidence: 0.90)
+    ctrl.resumeDrivingAfterMap(nowTs: 2800.0)
+    var t = 2800.0
+    var falseReverse = false
+    for _ in 0..<40 {
+        t += 0.05
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.05, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "開闊市區道路行駛", ocrLines: [],
+            depthOpenL: 0.87, depthOpenC: 0.85, depthOpenR: 0.90, frontCollisionRisk: true,
+            motionEnergy: 0.065, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.05, gpsFarOffset: 0.08, gpsDistanceMeters: 300.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: 0.05, purePursuitHeadingDeg: 4.0,
+            purePursuitCteM: 0.4, purePursuitTangentDeg: 2.0, purePursuitCurvatureDeg: 3.0,
+            purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 14.0,
+            roadOpenL: 0.55, roadOpenC: 0.75, roadOpenR: 0.55
+        ))
+        if o.l2 > 0 || o.statusZh.contains("倒車") { falseReverse = true }
+    }
+    let ok = !falseReverse
+    results.append(TestRes(id: "C24", title: "CleanSellCar：開闊大馬路 (DepthC=85%/diff=0.065) 遠車閃過 frontCollisionRisk 絕不誤觸馬路中央倒車", passed: ok, detail: "falseReverse=\(falseReverse)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

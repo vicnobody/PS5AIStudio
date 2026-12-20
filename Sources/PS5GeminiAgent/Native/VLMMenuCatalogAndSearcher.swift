@@ -903,6 +903,19 @@ public enum VLMMapSearchDecisionEngine {
             let ocrHasBranchCard = ocrJoined.contains("保全強度") || ocrJoined.contains("收入價值") || ocrJoined.contains("1 /") || ocrJoined.contains("1/")
             let highlightedIsDifferentFromParent = !effHighlighted.isEmpty && !matchesTarget(effHighlighted, target: target)
             let isNonStoreStoryItem = effHighlighted.contains("與亞斯馬尼") || effHighlighted.contains("前往古董店") || effHighlighted.contains("清理貓砂") || effHighlighted.contains("摘要")
+            let targetIsSprayShop = target.itemNameZh.contains("噴漆") || target.itemNameZh.contains("給點顏色")
+            let inWrongVehicleSubmenu: Bool = targetIsSprayShop
+                && !ocrJoined.contains("給點顏色")
+                && (ocrJoined.contains("加油站") || ocrJoined.contains("羅恩加油") || ocrJoined.contains("希羅加油")
+                    || ocrJoined.contains("罪惡汽車改裝") || ocrJoined.contains("高速改裝") || ocrJoined.contains("雙輪之怒")
+                    || ocrJoined.contains("罪惡膜鬼") || ocrJoined.contains("•改裝商店") || ocrJoined.contains("·改裝商店"))
+            if inWrongVehicleSubmenu {
+                return VLMMapSearchDecision(
+                    action: "dpad_left", nextPhase: .selectingItem,
+                    reasonZh: "⬅️ 誤入非噴漆店分店清單（加油站/改裝商店）→ 按左退回「載具」主清單重新鎖定「給點顏色噴漆店」",
+                    done: false, succeeded: false, inRailMode: false, enteredBranchList: false
+                )
+            }
             if enteredBranchList && !isNonStoreStoryItem {
                 if !vlm.highlightedHasSubmenu || !vlm.popupTitle.isEmpty || !vlm.popupDistance.isEmpty || ocrHasDistance || ocrHasBranchCard || highlightedIsDifferentFromParent {
                     let branchName = !vlm.popupTitle.isEmpty ? vlm.popupTitle : (!effHighlighted.isEmpty ? effHighlighted : target.itemNameZh)

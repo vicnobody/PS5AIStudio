@@ -1055,8 +1055,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         let uTurnBlockedAhead = input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 120.0
             && (input.depthOpenC < 0.34 || input.roadOpenC < 0.24)
         let intentionalBrake = (lastDriveL2 > 0 && lastDriveR2 == 0)
+        // Never slam into reverse on a wide-open highway (depthOpenC >= 0.42 && motionEnergy >= 0.020)
+        // just because a distant car/overpass/sign flashed frontCollisionRisk!
+        let genuineFrontCollision = input.frontCollisionRisk && (input.depthOpenC < 0.42 || input.motionEnergy < 0.018)
         let wallOrStall = input.depthOpenC < 0.20
-            || input.frontCollisionRisk
+            || genuineFrontCollision
             || blockedCarAhead
             || uTurnBlockedAhead
             || (!intentionalBrake && input.motionEnergy < 0.009)
