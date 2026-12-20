@@ -1517,6 +1517,60 @@ do {
     results.append(TestRes(id: "C26", title: "CleanSellCar：未能搶到車（上車失敗／黑名單換車）時權威意圖立即退回 exploreFindCar 絕不殘留後續步驟", passed: rolledBack, detail: "rolledBack=\(rolledBack)"))
 }
 
+// C27: FSD Lane Aiming + Obstacle-Free Corridor drop-in steers cleanly inside lane & avoids pillar without changing S0!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 100.0)
+    // Feed neutral GPS with real lane centered to the RIGHT (+0.50) and a left bridge pillar pushing RIGHT (+0.32)!
+    var lastOut: CleanSellCarController.Output?
+    for i in 0..<8 {
+        lastOut = ctrl.step(CleanSellCarController.Input(
+            nowTs: 100.2 + Double(i) * 0.05, dt: 0.05,
+            vehicles: [CleanSellCarController.VehicleBox(x: 0.30, y: 0.55, w: 0.40, h: 0.32, confidence: 0.90)],
+            characterDetected: false, characterCenterX: 0.50, characterBoxH: 0.0,
+            vlmObservation: "正在駕駛汽車", ocrLines: [],
+            depthOpenL: 0.55, depthOpenC: 0.72, depthOpenR: 0.70,
+            frontCollisionRisk: false, motionEnergy: 0.045, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 220.0,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: 0.0, purePursuitHeadingDeg: 0.0,
+            purePursuitCteM: 0.0, purePursuitTangentDeg: 0.0, purePursuitCurvatureDeg: 4.0,
+            purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.40, roadOpenC: 0.65, roadOpenR: 0.50,
+            laneDetected: true, laneAimOffset: 0.50, laneConfidence: 0.85, obstacleAvoidShift: 0.32
+        ))
+    }
+    let lxOut = Int(lastOut?.lx ?? 0)
+    let r2Out = Int(lastOut?.r2 ?? 0)
+    let ok = (lxOut >= 6500 && r2Out > 0 && lastOut?.l2 == 0)
+    results.append(TestRes(id: "C27", title: "FSD 車道瞄準＋障礙避讓偏移無縫接回原 S0：未換 S0 即可穩定右移對齊車道並閃開左側橋墩", passed: ok, detail: "lx=\(lxOut) r2=\(r2Out) l2=\(lastOut?.l2 ?? 0)"))
+}
+
+// C28: Carjack Pull-Out Guard — NEVER trigger VLMMapSearch while standing outside / dragged out during early unstable seating!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 200.0)
+    var triggeredWhilePulledOut = false
+    for i in 0..<18 {
+        // Simulate NPC dragging Jason out (`standingOut = true`, `motionEnergy = 0.004`, no GPS route)
+        let out = ctrl.step(CleanSellCarController.Input(
+            nowTs: 400.0 + Double(i) * 0.05, dt: 0.05,
+            vehicles: [],
+            characterDetected: true, characterCenterX: 0.48, characterBoxH: 0.42,
+            vlmObservation: "步行街頭", ocrLines: [],
+            depthOpenL: 0.6, depthOpenC: 0.6, depthOpenR: 0.6,
+            frontCollisionRisk: false, motionEnergy: 0.004, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if out.requestMapDropOff { triggeredWhilePulledOut = true }
+    }
+    let ok = !triggeredWhilePulledOut
+    results.append(TestRes(id: "C28", title: "防搶車衝突誤開地圖保護：遭路人拉下車或未穩定行駛時絕不觸發 VLMMapSearch 暫停 AI", passed: ok, detail: "triggeredWhilePulledOut=\(triggeredWhilePulledOut)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

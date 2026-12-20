@@ -47,10 +47,12 @@ struct DrivingHUDLaneOverlayView: View {
             ZStack(alignment: .topLeading) {
                 if shouldRenderLane && showLaneLayer {
                     laneCorridorCanvas(size: vRect.size)
+                    bevRadarOverlay(size: vRect.size)
                     drivableRoadBadge(size: vRect.size)
                 }
                 if showYoloLayer {
                     characterOverlayBox(size: vRect.size)
+                    cvAndDepthObstacleBoxes(size: vRect.size)
                     forwardObstacleBadges(size: vRect.size)
                 }
             }
@@ -86,122 +88,143 @@ struct DrivingHUDLaneOverlayView: View {
     }
 
     private func drivableRoadBadge(size: CGSize) -> some View {
+        let cv = model.lastDirectCV
         let road = model.lastANE.lightweightCV.road
         let ttc = model.lastANE.lightweightCV.approach
-        let roadText = String(format: "🛣️ 柏油中心 %+.2f (%d%%)", road.asphaltLaneOffset, Int((road.asphaltCoverage * 100).rounded()))
+        let aimText = cv.laneDetected
+            ? String(format: "🎯 車道瞄準 %+.2f (信心%d%%) • 避障偏移 %+.2f • 障礙 %d",
+                     cv.laneAimOffset, Int((cv.laneConfidence * 100).rounded()),
+                     cv.obstacleAvoidShift, cv.cvObstacles.count)
+            : String(format: "🛣️ 柏油中心 %+.2f (%d%%)", road.asphaltLaneOffset, Int((road.asphaltCoverage * 100).rounded()))
         let warnText = road.onSidewalkRisk ? " ⚠️偏離車道" : ""
         let ttcText = (ttc.hasClosingFastHazard && ttc.minTTCSeconds != nil) ? String(format: " • 🚨TTC %.1fs", ttc.minTTCSeconds ?? 9.9) : ""
-        return Text(roadText + warnText + ttcText)
+        return Text(aimText + warnText + ttcText)
             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
             .foregroundColor(.white)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background((road.onSidewalkRisk || ttc.hasClosingFastHazard ? Color.red : Color.black).opacity(0.68))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(laneTint.opacity(0.7)))
+            .background((road.onSidewalkRisk || ttc.hasClosingFastHazard || abs(cv.obstacleAvoidShift) >= 0.14 ? Color.red : Color.black).opacity(0.72))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(laneTint.opacity(0.75)))
             .cornerRadius(5)
             .position(x: size.width * 0.50, y: size.height * 0.88)
     }
 
-    // MARK: - Curved Driving Lane Corridor + Direction Arrow + 3-Zone Depth Gates
+    // MARK: - Real-Time FSD Lane Corridor + 1s Aim Reticle + DepthAnything 3x3 Threat Overlay
 
     private func laneCorridorCanvas(size: CGSize) -> some View {
         let w = size.width
         let h = size.height
         let ane = model.lastANE
+        let cv = model.lastDirectCV
         let steerNorm = max(-1.0, min(1.0, Double(model.lastAppliedLX) / 32767.0))
         let biasNorm = max(-1.0, min(1.0, ane.depthSteerBias))
         let tint = laneTint
 
         return Canvas { ctx, _ in
-            // Perspective lane anchors: bottom hood (y=0.80) -> far horizon (y=0.38)
-            let botY = h * 0.82
-            let topY = h * 0.38
-            let midY = h * 0.58
+            let bandYsNorm: [CGFloat] = [0.76, 0.70, 0.64, 0.58, 0.52]
+            let hasRealLane = cv.laneDetected && cv.laneLeftBands.count == 5 && cv.laneRightBands.count == 5 && cv.laneCenterBands.count == 5
 
-            let botCenterX = w * 0.50
-            let botHalfW = w * 0.21
-            let topHalfW = w * 0.075
-
-            // Curve top center horizontally with active steering command
-            let curveShift = CGFloat(steerNorm) * w * 0.16
-            let topCenterX = botCenterX + curveShift
-            let midCenterX = botCenterX + curveShift * 0.42
-
-            let botLeft = CGPoint(x: botCenterX - botHalfW, y: botY)
-            let botRight = CGPoint(x: botCenterX + botHalfW, y: botY)
-            let topLeft = CGPoint(x: topCenterX - topHalfW, y: topY)
-            let topRight = CGPoint(x: topCenterX + topHalfW, y: topY)
-
-            let ctrlLeft = CGPoint(x: midCenterX - (botHalfW + topHalfW) * 0.46, y: midY)
-            let ctrlRight = CGPoint(x: midCenterX + (botHalfW + topHalfW) * 0.46, y: midY)
-
-            // 1. Translucent Lane Carpet Fill
-            var carpet = Path()
-            carpet.move(to: botLeft)
-            carpet.addQuadCurve(to: topLeft, control: ctrlLeft)
-            carpet.addLine(to: topRight)
-            carpet.addQuadCurve(to: botRight, control: ctrlRight)
-            carpet.closeSubpath()
-
-            ctx.fill(
-                carpet,
-                with: .linearGradient(
-                    Gradient(colors: [tint.opacity(ane.frontCollisionRisk ? 0.32 : 0.20), tint.opacity(0.03)]),
-                    startPoint: CGPoint(x: botCenterX, y: botY),
-                    endPoint: CGPoint(x: topCenterX, y: topY)
+            if hasRealLane {
+                // 1A. REAL 5-band detected asphalt lane corridor polygon!
+                var poly = Path()
+                poly.move(to: CGPoint(x: w * CGFloat(cv.laneLeftBands[0]), y: h * bandYsNorm[0]))
+                for i in 1..<5 {
+                    poly.addLine(to: CGPoint(x: w * CGFloat(cv.laneLeftBands[i]), y: h * bandYsNorm[i]))
+                }
+                for i in stride(from: 4, through: 0, by: -1) {
+                    poly.addLine(to: CGPoint(x: w * CGFloat(cv.laneRightBands[i]), y: h * bandYsNorm[i]))
+                }
+                poly.closeSubpath()
+                ctx.fill(
+                    poly,
+                    with: .linearGradient(
+                        Gradient(colors: [Color.green.opacity(0.24), tint.opacity(0.08)]),
+                        startPoint: CGPoint(x: w * 0.5, y: h * 0.76),
+                        endPoint: CGPoint(x: w * CGFloat(cv.laneAimX), y: h * 0.52)
+                    )
                 )
-            )
 
-            // 2. Crisp Left & Right Lane Boundary Rails
-            var leftRail = Path()
-            leftRail.move(to: botLeft)
-            leftRail.addQuadCurve(to: topLeft, control: ctrlLeft)
-            var rightRail = Path()
-            rightRail.move(to: botRight)
-            rightRail.addQuadCurve(to: topRight, control: ctrlRight)
+                var lRail = Path()
+                var rRail = Path()
+                var cLine = Path()
+                lRail.move(to: CGPoint(x: w * CGFloat(cv.laneLeftBands[0]), y: h * bandYsNorm[0]))
+                rRail.move(to: CGPoint(x: w * CGFloat(cv.laneRightBands[0]), y: h * bandYsNorm[0]))
+                cLine.move(to: CGPoint(x: w * CGFloat(cv.laneCenterBands[0]), y: h * bandYsNorm[0]))
+                for i in 1..<5 {
+                    lRail.addLine(to: CGPoint(x: w * CGFloat(cv.laneLeftBands[i]), y: h * bandYsNorm[i]))
+                    rRail.addLine(to: CGPoint(x: w * CGFloat(cv.laneRightBands[i]), y: h * bandYsNorm[i]))
+                    cLine.addLine(to: CGPoint(x: w * CGFloat(cv.laneCenterBands[i]), y: h * bandYsNorm[i]))
+                }
+                ctx.stroke(lRail, with: .color(Color.cyan.opacity(0.95)), lineWidth: 2.6)
+                ctx.stroke(rRail, with: .color(Color.cyan.opacity(0.95)), lineWidth: 2.6)
+                ctx.stroke(cLine, with: .color(Color.green.opacity(0.90)), style: StrokeStyle(lineWidth: 2.2, dash: [7, 5]))
 
-            ctx.stroke(leftRail, with: .color(tint.opacity(0.92)), lineWidth: 2.5)
-            ctx.stroke(rightRail, with: .color(tint.opacity(0.92)), lineWidth: 2.5)
+                // 1B. Target Lane Aiming Crosshair Reticle (1.0s lookahead + safe obstacle-avoidance shift!)
+                let safeAimNorm = max(0.18, min(0.82, cv.laneAimX + cv.obstacleAvoidShift * 0.25))
+                let aimPt = CGPoint(x: w * CGFloat(safeAimNorm), y: h * 0.58)
+                let ring = Path(ellipseIn: CGRect(x: aimPt.x - 10, y: aimPt.y - 10, width: 20, height: 20))
+                ctx.stroke(ring, with: .color(abs(cv.obstacleAvoidShift) >= 0.10 ? .orange : .green), lineWidth: 2.4)
+                var cross = Path()
+                cross.move(to: CGPoint(x: aimPt.x - 14, y: aimPt.y))
+                cross.addLine(to: CGPoint(x: aimPt.x + 14, y: aimPt.y))
+                cross.move(to: CGPoint(x: aimPt.x, y: aimPt.y - 14))
+                cross.addLine(to: CGPoint(x: aimPt.x, y: aimPt.y + 14))
+                ctx.stroke(cross, with: .color(Color.white.opacity(0.92)), lineWidth: 1.5)
+            } else {
+                // Fallback curved corridor when asphalt road mask is occluded
+                let botY = h * 0.82
+                let topY = h * 0.38
+                let midY = h * 0.58
+                let botCenterX = w * 0.50
+                let botHalfW = w * 0.21
+                let topHalfW = w * 0.075
+                let curveShift = CGFloat(steerNorm) * w * 0.16
+                let topCenterX = botCenterX + curveShift
+                let midCenterX = botCenterX + curveShift * 0.42
+                let botLeft = CGPoint(x: botCenterX - botHalfW, y: botY)
+                let botRight = CGPoint(x: botCenterX + botHalfW, y: botY)
+                let topLeft = CGPoint(x: topCenterX - topHalfW, y: topY)
+                let topRight = CGPoint(x: topCenterX + topHalfW, y: topY)
+                let ctrlLeft = CGPoint(x: midCenterX - (botHalfW + topHalfW) * 0.46, y: midY)
+                let ctrlRight = CGPoint(x: midCenterX + (botHalfW + topHalfW) * 0.46, y: midY)
 
-            // 3. Center Trajectory Spine + Forward Direction Arrowhead
-            var spine = Path()
-            spine.move(to: CGPoint(x: botCenterX, y: botY - 4))
-            spine.addQuadCurve(
-                to: CGPoint(x: topCenterX, y: topY + 6),
-                control: CGPoint(x: midCenterX, y: midY)
-            )
-            ctx.stroke(
-                spine,
-                with: .color(Color.white.opacity(0.85)),
-                style: StrokeStyle(lineWidth: 2.0, dash: [8, 6])
-            )
+                var carpet = Path()
+                carpet.move(to: botLeft)
+                carpet.addQuadCurve(to: topLeft, control: ctrlLeft)
+                carpet.addLine(to: topRight)
+                carpet.addQuadCurve(to: botRight, control: ctrlRight)
+                carpet.closeSubpath()
+                ctx.fill(
+                    carpet,
+                    with: .linearGradient(
+                        Gradient(colors: [tint.opacity(ane.frontCollisionRisk ? 0.32 : 0.20), tint.opacity(0.03)]),
+                        startPoint: CGPoint(x: botCenterX, y: botY),
+                        endPoint: CGPoint(x: topCenterX, y: topY)
+                    )
+                )
+                var leftRail = Path(); leftRail.move(to: botLeft); leftRail.addQuadCurve(to: topLeft, control: ctrlLeft)
+                var rightRail = Path(); rightRail.move(to: botRight); rightRail.addQuadCurve(to: topRight, control: ctrlRight)
+                ctx.stroke(leftRail, with: .color(tint.opacity(0.92)), lineWidth: 2.5)
+                ctx.stroke(rightRail, with: .color(tint.opacity(0.92)), lineWidth: 2.5)
+            }
 
-            // Arrowhead at top of trajectory spine
-            let tip = CGPoint(x: topCenterX, y: topY + 2)
-            var arrow = Path()
-            arrow.move(to: tip)
-            arrow.addLine(to: CGPoint(x: tip.x - 8, y: tip.y + 12))
-            arrow.addLine(to: CGPoint(x: tip.x + 8, y: tip.y + 12))
-            arrow.closeSubpath()
-            ctx.fill(arrow, with: .color(tint))
-
-            // 4. Recommended 3D Open-Path Evasion Vector (shown when Depth3D/YOLO suggests steering around obstacle)
+            // 2. Recommended 3D Open-Path Evasion Vector (DepthAnythingV2)
             if ane.depthAvailable && (ane.frontCollisionRisk || abs(biasNorm) > 0.25) {
-                let avoidTopX = botCenterX + CGFloat(biasNorm) * w * 0.22
+                let avoidTopX = w * 0.50 + CGFloat(biasNorm) * w * 0.22
                 var avoidPath = Path()
-                avoidPath.move(to: CGPoint(x: botCenterX, y: botY - 8))
+                avoidPath.move(to: CGPoint(x: w * 0.50, y: h * 0.78))
                 avoidPath.addQuadCurve(
-                    to: CGPoint(x: avoidTopX, y: topY + 14),
-                    control: CGPoint(x: (botCenterX + avoidTopX) * 0.5, y: midY)
+                    to: CGPoint(x: avoidTopX, y: h * 0.44),
+                    control: CGPoint(x: (w * 0.50 + avoidTopX) * 0.5, y: h * 0.60)
                 )
                 ctx.stroke(
                     avoidPath,
-                    with: .color(Color.green.opacity(0.9)),
-                    style: StrokeStyle(lineWidth: 2.4, dash: [4, 4])
+                    with: .color(Color.yellow.opacity(0.9)),
+                    style: StrokeStyle(lineWidth: 2.2, dash: [4, 4])
                 )
             }
 
-            // 5. 3-Zone Forward Depth Gate Band (L | C | R at y = 33%..65%, matching ANEPerceptor corridor)
+            // 3. DepthAnythingV2 3-Zone Forward Depth Gate Band (L | C | R)
             if ane.depthAvailable {
                 let gateY = h * 0.34
                 let zones: [(CGFloat, CGFloat, Double)] = [
@@ -218,6 +241,145 @@ struct DrivingHUDLaneOverlayView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Non-YOLO Structural & DepthAnythingV2 Obstacle Boxes (Pillars, Walls, Fences, Curbs)
+
+    private func cvAndDepthObstacleBoxes(size: CGSize) -> some View {
+        let w = size.width
+        let h = size.height
+        let ane = model.lastANE
+        let cvObs = model.lastDirectCV.cvObstacles
+
+        return ZStack(alignment: .topLeading) {
+            ForEach(cvObs) { obs in
+                let col: Color = obs.threat >= 2 ? .red : (obs.threat == 1 ? .orange : .yellow)
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(col, style: StrokeStyle(lineWidth: obs.threat >= 2 ? 2.4 : 1.6, dash: [6, 3]))
+                        .background(RoundedRectangle(cornerRadius: 4).fill(col.opacity(obs.threat >= 2 ? 0.16 : 0.08)))
+                        .frame(width: max(14, w * obs.w), height: max(16, h * obs.h))
+                    Text(String(format: "🧱 障礙 %.1fm [CV]", obs.distM))
+                        .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(col.opacity(0.90))
+                        .cornerRadius(3)
+                        .offset(y: -15)
+                }
+                .offset(x: w * obs.x, y: h * obs.y)
+            }
+
+            // DepthAnythingV2 middle-band near-wall blocks (catches flat walls / overpass columns YOLO misses!)
+            if ane.depthAvailable && ane.depthGrid3x3.count == 9 {
+                let midCells: [(Int, CGFloat, CGFloat, String)] = [
+                    (3, 0.14, 0.22, "左牆[D]"),
+                    (4, 0.39, 0.22, "前牆[D]"),
+                    (5, 0.64, 0.22, "右牆[D]")
+                ]
+                ForEach(midCells, id: \.0) { idx, xNorm, wNorm, tag in
+                    let open = ane.depthGrid3x3[idx]
+                    if open < 0.42 {
+                        let col: Color = open < 0.28 ? .red : .orange
+                        let estM = max(2.5, open * 22.0)
+                        ZStack(alignment: .topLeading) {
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(col, lineWidth: 2.2)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(col.opacity(0.14)))
+                                .frame(width: w * wNorm, height: h * 0.22)
+                            Text(String(format: "📐 %@ %.1fm", tag, estM))
+                                .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1.5)
+                                .background(col.opacity(0.92))
+                                .cornerRadius(3)
+                                .offset(y: -15)
+                        }
+                        .offset(x: w * xNorm, y: h * 0.37)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Live 2D Bird's-Eye Local Corridor & Obstacle Radar (Top-Right Driving HUD)
+
+    private func bevRadarOverlay(size: CGSize) -> some View {
+        let radarW: CGFloat = 114
+        let radarH: CGFloat = 132
+        let cv = model.lastDirectCV
+        let ane = model.lastANE
+        let combinedAim = max(-1.0, min(1.0, cv.laneAimOffset + cv.obstacleAvoidShift))
+
+        return Canvas { ctx, sz in
+            let bg = Path(roundedRect: CGRect(origin: .zero, size: sz), cornerRadius: 8)
+            ctx.fill(bg, with: .color(Color.black.opacity(0.66)))
+            ctx.stroke(bg, with: .color(Color.cyan.opacity(0.55)), lineWidth: 1.2)
+
+            let egoX = sz.width * 0.50
+            let egoY = sz.height - 16
+            let pxPerM: CGFloat = (sz.height - 28) / 26.0
+            let latPxPerM: CGFloat = (sz.width * 0.44) / 10.0
+
+            for (distM, col) in [(8.0, Color.red.opacity(0.35)), (16.0, Color.orange.opacity(0.28))] {
+                let r = CGFloat(distM) * pxPerM
+                var arc = Path()
+                arc.addArc(center: CGPoint(x: egoX, y: egoY), radius: r, startAngle: .degrees(205), endAngle: .degrees(335), clockwise: false)
+                ctx.stroke(arc, with: .color(col), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+            }
+
+            let shiftPx = CGFloat(combinedAim) * 24.0
+            let halfLanePx: CGFloat = 14.0
+            var lanePath = Path()
+            lanePath.move(to: CGPoint(x: egoX - halfLanePx, y: egoY))
+            lanePath.addLine(to: CGPoint(x: egoX + shiftPx - halfLanePx * 0.85, y: 14))
+            lanePath.addLine(to: CGPoint(x: egoX + shiftPx + halfLanePx * 0.85, y: 14))
+            lanePath.addLine(to: CGPoint(x: egoX + halfLanePx, y: egoY))
+            lanePath.closeSubpath()
+            ctx.fill(lanePath, with: .color(Color.green.opacity(0.18)))
+            ctx.stroke(lanePath, with: .color(Color.green.opacity(0.75)), lineWidth: 1.4)
+
+            for obs in cv.cvObstacles {
+                let ox = egoX + CGFloat(obs.lateralM) * latPxPerM
+                let oy = egoY - CGFloat(obs.distM) * pxPerM
+                if oy > 8 && oy < egoY && ox > 4 && ox < sz.width - 4 {
+                    let col: Color = obs.threat >= 2 ? .red : (obs.threat == 1 ? .orange : .yellow)
+                    let rect = CGRect(x: ox - 6, y: oy - 4, width: 12, height: 8)
+                    ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(col.opacity(0.85)))
+                }
+            }
+
+            for obj in ane.detectedObjects where obj.isVehicle || obj.label.lowercased() == "person" {
+                let cx = obj.x + obj.w * 0.5
+                let isEgo = obj.isVehicle && obj.y2 > 0.78 && cx > 0.30 && cx < 0.70 && obj.w > 0.26
+                if !isEgo && obj.y2 >= 0.32 && obj.y2 <= 0.82 {
+                    let estDistM = max(3.0, min(25.0, Double(obj.depthOpenPct) * 0.26))
+                    let latM = (cx - 0.50) * estDistM * 1.1
+                    let ox = egoX + CGFloat(latM) * latPxPerM
+                    let oy = egoY - CGFloat(estDistM) * pxPerM
+                    if oy > 8 && oy < egoY && ox > 4 && ox < sz.width - 4 {
+                        let col: Color = estDistM < 8.0 ? .red : (estDistM < 16.0 ? .orange : .yellow)
+                        let rect = CGRect(x: ox - 5, y: oy - 6, width: 10, height: 12)
+                        ctx.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(.white), lineWidth: 1.2)
+                        ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(col.opacity(0.75)))
+                    }
+                }
+            }
+
+            let egoRect = CGRect(x: egoX - 5, y: egoY - 8, width: 10, height: 14)
+            ctx.fill(Path(roundedRect: egoRect, cornerRadius: 2.5), with: .color(.cyan))
+            ctx.stroke(Path(roundedRect: egoRect, cornerRadius: 2.5), with: .color(.white), lineWidth: 1.0)
+        }
+        .frame(width: radarW, height: radarH)
+        .overlay(alignment: .top) {
+            Text("BEV 雷達")
+                .font(.system(size: 8.0, weight: .heavy, design: .monospaced))
+                .foregroundColor(.cyan)
+                .padding(.top, 2)
+        }
+        .position(x: size.width - radarW * 0.5 - 12, y: radarH * 0.5 + 48)
     }
 
     // MARK: - Forward-Direction Obstacle Bounding Boxes & Warning Tags

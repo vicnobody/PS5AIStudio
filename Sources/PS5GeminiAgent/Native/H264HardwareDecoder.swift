@@ -1657,6 +1657,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         )
         lock.withLock { lastMinimapArrowDeg = ppRes.arrowHeadingDeg }
         let rmRes = DrivingCVCore.extractDrivableRoadMask(bgraBase: ptr, width: w, height: h, bytesPerRow: bytesPerRow)
+        let laneRes = DrivingCVCore.extractLaneAndObstacles(bgraBase: ptr, width: w, height: h, bytesPerRow: bytesPerRow)
         let purePursuitDetected = ppRes.detected
         let purePursuitSteer = ppRes.steer
         let purePursuitHeadingDeg = ppRes.headingDeg
@@ -1727,7 +1728,22 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             purePursuitLookaheadM: purePursuitLookaheadM,
             roadOpenL: roadOpenL,
             roadOpenC: roadOpenC,
-            roadOpenR: roadOpenR
+            roadOpenR: roadOpenR,
+            laneDetected: laneRes.detected,
+            laneAimX: laneRes.aimX,
+            laneAimOffset: laneRes.aimOffset,
+            laneConfidence: laneRes.confidence,
+            laneLeftBands: laneRes.leftBands,
+            laneRightBands: laneRes.rightBands,
+            laneCenterBands: laneRes.centerBands,
+            obstacleAvoidShift: laneRes.obstacleAvoidShift,
+            cvObstacles: laneRes.obstacles.map {
+                CVNearbyObstacle(
+                    x: $0.x, y: $0.y, w: $0.w, h: $0.h,
+                    distM: $0.distM, lateralM: $0.lateralM,
+                    source: $0.source, threat: $0.threat
+                )
+            }
         )
     }
 

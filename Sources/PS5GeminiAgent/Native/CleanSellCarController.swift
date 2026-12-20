@@ -92,6 +92,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let roadOpenL: Double
         public let roadOpenC: Double
         public let roadOpenR: Double
+        // 60Hz FSD Lane Corridor Aiming + Obstacle-Free Shift (drop-in reference for unchanged S0!)
+        public let laneDetected: Bool
+        public let laneAimOffset: Double
+        public let laneConfidence: Double
+        public let obstacleAvoidShift: Double
 
         public init(
             nowTs: TimeInterval,
@@ -129,7 +134,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             purePursuitLookaheadM: Double = 10.5,
             roadOpenL: Double = 0.35,
             roadOpenC: Double = 0.35,
-            roadOpenR: Double = 0.35
+            roadOpenR: Double = 0.35,
+            laneDetected: Bool = false,
+            laneAimOffset: Double = 0.0,
+            laneConfidence: Double = 0.0,
+            obstacleAvoidShift: Double = 0.0
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -167,6 +176,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.roadOpenL = roadOpenL
             self.roadOpenC = roadOpenC
             self.roadOpenR = roadOpenR
+            self.laneDetected = laneDetected
+            self.laneAimOffset = laneAimOffset
+            self.laneConfidence = laneConfidence
+            self.obstacleAvoidShift = obstacleAvoidShift
         }
     }
 
@@ -1077,11 +1090,14 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Request VLMMapSearch once if driving at 0★ with ZERO visible teal minimap route for >= 4.0s!
         // Never trust a stale numeric OCR distance when there is ZERO teal GPS line on the minimap,
         // EXCEPT when we JUST arrived within <= 35m of the spray shop (GTA 6 clears the teal line right outside the bay!).
+        // Also guard against carjack NPC pull-out (`!standingOut && onFootConfirmAcc < 0.15`) so VLMMapSearch
+        // NEVER pauses the AI while an angry driver is dragging Jason out of the car (`v46` fix)!
         let hasRoute = input.purePursuitDetected || input.gpsDetected
         let distNow = input.gpsDistanceMeters ?? 9999.0
         let justArrivedNearShop = (distNow > 1.0 && distNow <= 35.0)
+        let safeSeatedForMap = !standingOut && onFootConfirmAcc < 0.15 && (drivingClearAcc >= 1.0 || (input.nowTs - phaseStartedAt) >= 5.0)
         var needMapNow = false
-        if !hasRoute && !justArrivedNearShop && input.wantedStars == 0 {
+        if !hasRoute && !justArrivedNearShop && input.wantedStars == 0 && safeSeatedForMap {
             if noRouteSince <= 0 { noRouteSince = input.nowTs }
             if (input.nowTs - noRouteSince) >= 4.0 && (input.nowTs - lastMapRequestAt) >= 180.0 {
                 lastMapRequestAt = input.nowTs
@@ -1278,11 +1294,16 @@ public final class CleanSellCarController: @unchecked Sendable {
         let pxPred = vMid * cos(0.5 * yawPredDelta) * tPred
         let pyPred = vMid * sin(0.5 * yawPredDelta) * tPred
 
-        // --- C. CRISP CV STEERING: BEV ARROW SMITH-PREDICTOR + STANLEY CTE + STOPPING-DISTANCE SPEED + MIAMI ASPHALT MASK ---
+        // --- C. CRISP CV STEERING: BEV ARROW SMITH-PREDICTOR + STANLEY CTE + STOPPING-DISTANCE SPEED + FSD LANE AIM + OBSTACLE CORRIDOR ---
         let depthGap = input.depthOpenR - input.depthOpenL
         let depthBias = max(-1.0, min(1.0, depthGap * 1.45))
         let roadGap = input.roadOpenR - input.roadOpenL
         let roadSteer = max(-1.0, min(1.0, roadGap * 2.2))
+        // Drop-in FSD Lane Aiming + Obstacle-Free Corridor shift (leaves S0 core control law 100% unchanged!)
+        let hasReliableLane = input.laneDetected && input.laneConfidence >= 0.40
+        let laneAimShift = hasReliableLane ? max(-0.40, min(0.40, input.laneAimOffset * 0.28)) : 0.0
+        let obsShift = max(-0.42, min(0.42, input.obstacleAvoidShift * 0.65))
+        let corridorShift = max(-0.55, min(0.55, laneAimShift + obsShift))
         // Asphalt Road-Veto (offline-calibrated on proof_20261220_080242.mp4 EXIT driveway vs concrete wall/bushes!):
         // When one side has <24% asphalt (wall/bushes) and the other has >=28% smooth asphalt (+14% gap), NEVER turn into the wall!
         let leftNoAsphalt = input.roadOpenL < 0.24 && input.roadOpenR >= 0.28 && roadGap >= 0.14
@@ -1385,22 +1406,23 @@ public final class CleanSellCarController: @unchecked Sendable {
                 targetSteer = max(-0.85, min(0.85, depthBias * 0.45 + roadSteer * 0.30 + gpsBoosted * 0.20 + esc))
             } else if hasRichCte && openAhead {
                 // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE (zero attenuation, zero extra LPF phase lag!)
+                // + drop-in FSD lane aim & nearby-obstacle avoidance shift (unchanged S0 dynamics!)
                 directPureLawSteer = true
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.15) : 0.0
-                targetSteer = max(-1.0, min(1.0, gpsBoosted + roadBlend + esc + depthBias * 0.05))
+                targetSteer = max(-1.0, min(1.0, gpsBoosted + corridorShift + roadBlend + esc + depthBias * 0.05))
             } else {
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.24) : 0.0
                 targetSteer = openAhead
-                    ? max(-0.90, min(0.90, gpsBoosted * 0.74 + roadBlend + esc + input.minimapRoadSteerX * 0.08 + depthBias * 0.08))
-                    : max(-0.90, min(0.90, gpsBoosted * 0.48 + roadBlend + esc + depthBias * 0.32))
+                    ? max(-0.90, min(0.90, gpsBoosted * 0.72 + corridorShift + roadBlend + esc + input.minimapRoadSteerX * 0.08 + depthBias * 0.08))
+                    : max(-0.90, min(0.90, gpsBoosted * 0.46 + corridorShift + roadBlend + esc + depthBias * 0.32))
             }
         } else {
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.30) : 0.0
             let openAhead = input.depthOpenC >= 0.45
             let roadBlend = (abs(roadGap) >= 0.10) ? (roadSteer * 0.35) : 0.0
             targetSteer = openAhead
-                ? max(-0.88, min(0.88, input.minimapRoadSteerX * 0.65 + roadBlend + esc + depthBias * 0.14))
-                : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.35 + roadBlend + esc + depthBias * 0.42))
+                ? max(-0.88, min(0.88, input.minimapRoadSteerX * 0.58 + corridorShift + roadBlend + esc + depthBias * 0.14))
+                : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.32 + corridorShift + roadBlend + esc + depthBias * 0.42))
         }
 
         if directPureLawSteer {

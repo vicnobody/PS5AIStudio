@@ -2076,8 +2076,16 @@ public final class NativePS5StudioModel: ObservableObject {
         }
     }
 
-    public func stopAI() {
+    public func stopAI(cancelMapSearch: Bool = true) {
         isAIRunning = false
+        if cancelMapSearch {
+            mapSearchTask?.cancel()
+            mapSearchTask = nil
+            if mapSearchState.isRunning {
+                mapSearchState.isRunning = false
+                mapSearchState.phaseZh = "已手動停止"
+            }
+        }
         decoder.setAIExtractionEnabled(isRecordingEpisode)
         audioPlayer.setAcousticAnalysisEnabled(false)
         aiLoopTask?.cancel()
@@ -5955,7 +5963,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 purePursuitLookaheadM: liveCV.purePursuitLookaheadM,
                 roadOpenL: liveCV.roadOpenL,
                 roadOpenC: liveCV.roadOpenC,
-                roadOpenR: liveCV.roadOpenR
+                roadOpenR: liveCV.roadOpenR,
+                laneDetected: liveCV.laneDetected,
+                laneAimOffset: liveCV.laneAimOffset,
+                laneConfidence: liveCV.laneConfidence,
+                obstacleAvoidShift: liveCV.obstacleAvoidShift
             ))
             lx = cleanOut.lx
             ly = cleanOut.ly
@@ -6626,7 +6638,7 @@ public final class NativePS5StudioModel: ObservableObject {
         guard isConnected else { return }
         guardianTask?.cancel()
         let wasAIRunning = isAIRunning
-        if isAIRunning { stopAI() }
+        if isAIRunning { stopAI(cancelMapSearch: false) }
 
         isReturningToGTA6 = true
         guardianSucceeded = false
@@ -7094,7 +7106,7 @@ public final class NativePS5StudioModel: ObservableObject {
         mapSearchTask?.cancel()
         let wasCleanDrivingBeforeMap = (v2GoalMode == "sell_car" && cleanSellCarController.phase == .driveToDropOff)
         let shouldAutoResumeAI = resumeAIOnFinish && isAIRunning
-        if isAIRunning { stopAI() }
+        if isAIRunning { stopAI(cancelMapSearch: false) }
 
         let target = menuShopCatalog.resolveQuery(trimmed)
         var st = VLMMapSearchProgress()
@@ -7287,7 +7299,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public func startVLMMenuCatalogScan() {
         guard isConnected else { return }
         mapSearchTask?.cancel()
-        if isAIRunning { stopAI() }
+        if isAIRunning { stopAI(cancelMapSearch: false) }
 
         var st = VLMMapSearchProgress()
         st.isRunning = true

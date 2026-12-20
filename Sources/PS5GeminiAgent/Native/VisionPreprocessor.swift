@@ -405,6 +405,25 @@ public enum DrivingPhysicsGuard {
 
 /// Zero-copy CV telemetry computed directly on VideoToolbox's `CVPixelBuffer` (kCVPixelFormatType_32BGRA)
 /// in <0.15ms at 30–60 FPS — NO CIImage, NO CGImage, NO JPEG screenshot overhead!
+/// Compact 60Hz structural obstacle footprint (pillars, walls, fences, curbs) stored on `DirectCVFrame`.
+public struct CVNearbyObstacle: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { "\(source)_\(Int((x * 1000).rounded()))_\(Int((y * 1000).rounded()))" }
+    public let x: Double
+    public let y: Double
+    public let w: Double
+    public let h: Double
+    public let distM: Double
+    public let lateralM: Double
+    public let source: String
+    public let threat: Int
+
+    public init(x: Double, y: Double, w: Double, h: Double, distM: Double, lateralM: Double, source: String, threat: Int) {
+        self.x = x; self.y = y; self.w = w; self.h = h
+        self.distM = distM; self.lateralM = lateralM
+        self.source = source; self.threat = threat
+    }
+}
+
 public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let timestamp: TimeInterval
     public let width: Int
@@ -469,6 +488,16 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let roadOpenL: Double              // 0..1 lower-band smooth asphalt fraction (left)
     public let roadOpenC: Double              // 0..1 lower-band smooth asphalt fraction (ahead of hood)
     public let roadOpenR: Double              // 0..1 lower-band smooth asphalt fraction (right)
+    // 60Hz FSD Lane Corridor Aiming + Structural Nearby Obstacles (feeds unchanged S0 & live HUD overlay!)
+    public let laneDetected: Bool
+    public let laneAimX: Double
+    public let laneAimOffset: Double
+    public let laneConfidence: Double
+    public let laneLeftBands: [Double]
+    public let laneRightBands: [Double]
+    public let laneCenterBands: [Double]
+    public let obstacleAvoidShift: Double
+    public let cvObstacles: [CVNearbyObstacle]
 
     public init(
         timestamp: TimeInterval,
@@ -528,7 +557,16 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         purePursuitLookaheadM: Double = 10.5,
         roadOpenL: Double = 0.35,
         roadOpenC: Double = 0.35,
-        roadOpenR: Double = 0.35
+        roadOpenR: Double = 0.35,
+        laneDetected: Bool = false,
+        laneAimX: Double = 0.50,
+        laneAimOffset: Double = 0.0,
+        laneConfidence: Double = 0.0,
+        laneLeftBands: [Double] = [],
+        laneRightBands: [Double] = [],
+        laneCenterBands: [Double] = [],
+        obstacleAvoidShift: Double = 0.0,
+        cvObstacles: [CVNearbyObstacle] = []
     ) {
         self.timestamp = timestamp
         self.width = width
@@ -588,6 +626,15 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.roadOpenL = roadOpenL
         self.roadOpenC = roadOpenC
         self.roadOpenR = roadOpenR
+        self.laneDetected = laneDetected
+        self.laneAimX = laneAimX
+        self.laneAimOffset = laneAimOffset
+        self.laneConfidence = laneConfidence
+        self.laneLeftBands = laneLeftBands
+        self.laneRightBands = laneRightBands
+        self.laneCenterBands = laneCenterBands
+        self.obstacleAvoidShift = obstacleAvoidShift
+        self.cvObstacles = cvObstacles
     }
 
     public static let empty = DirectCVFrame(
