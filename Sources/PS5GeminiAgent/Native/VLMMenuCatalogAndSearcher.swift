@@ -802,7 +802,11 @@ public enum VLMMapSearchDecisionEngine {
             || ocrJoined.contains("傑森與露西亞")
             || ocrHasCategoryWithItems
         let pauseTokenHits = ["地圖", "遊戲", "商店", "協助", "攝影工坊", "設定"].filter { ocrJoined.contains($0) }.count
-        let ocrLooksPause = (pauseTokenHits >= 2) && !ocrLooksMap
+        let hasPauseFooter = ocrJoined.contains("選擇") && ocrJoined.contains("返回")
+        let vlmHighlightedPauseItem = ["地圖", "遊戲", "商店", "協助", "攝影工坊", "設定"].contains(where: { effHighlighted.contains($0) })
+        let ocrLooksPause = (pauseTokenHits >= 2
+            || (pauseTokenHits >= 1 && (hasPauseFooter || vlm.screenType == "pause_menu"))
+            || (vlm.screenType == "pause_menu" && (hasPauseFooter || vlmHighlightedPauseItem))) && !ocrLooksMap
         let ocrLooksPhone = (ocrJoined.contains("小提醒") || ocrJoined.contains("則通知") || ocrLower.contains("rydeme") || ocrJoined.contains("新目的地"))
             && !ocrLooksMap && !ocrLooksPause
         let ocrWaypointSet = ocrJoined.contains("移除目的地") || ocrLower.contains("remove waypoint") || ocrLower.contains("clear waypoint")
@@ -872,7 +876,8 @@ public enum VLMMapSearchDecisionEngine {
         // 4. Pause Menu -> ensure 「地圖」 is selected and press Cross
         if effScreen == "pause_menu" {
             let hl = effHighlighted
-            if hl.isEmpty || hl.contains("地圖") || hl.lowercased().contains("map") {
+            let freshPauseDefaultMap = (currentPhase == .openingPauseMenu && highlightedOCR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if freshPauseDefaultMap || hl.isEmpty || hl.contains("地圖") || hl.lowercased().contains("map") {
                 return VLMMapSearchDecision(
                     action: "cross", nextPhase: .enteringMap,
                     reasonZh: "🗺️ 暫停選單已對準「地圖」→ 按 × 進入大地圖",

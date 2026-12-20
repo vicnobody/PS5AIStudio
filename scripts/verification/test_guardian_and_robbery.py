@@ -2696,6 +2696,37 @@ do {
     results.append(TestRes(id: "C60", title: "屋窗誤辨car過濾與14秒Depth3D遠離逃逸：低信心高牆框不入5秒記憶，棄個人車沿開闊馬路避牆狂奔14秒徹底脫離", passed: ok, detail: "ignoredWindow=\(ignoredWindow) avoidedWall=\(avoidedWallOnEscape) sprint10s=\(stillSprintingAt10s)"))
 }
 
+// =========================================================================
+// C61: Pause-Menu OCR/VLM Alignment — Stop Infinite OPTIONS Open/Close Loop!
+// =========================================================================
+do {
+    let cat = GTA6MenuShopCatalog.defaultSeeded()
+    let target = cat.resolveQuery("給點顏色噴漆店")
+    // Scenario A: OCR only reads footer ("選擇", "返回") + 1 faint item ("地圖"), VLM sees pause_menu -> MUST press cross (NOT options!)
+    let decA = VLMMapSearchDecisionEngine.decideNextStep(
+        catalog: cat, target: target,
+        vlm: VLMMapSearchStepResult(screenType: "pause_menu", highlightedItem: "遊戲"),
+        ocrLines: ["選擇", "返回", "地圖"],
+        currentPhase: .openingPauseMenu, inRailMode: true, enteredBranchList: false, waypointPressedCount: 0, autoCloseMap: true
+    )
+    // Scenario B: OCR completely misses sidebar text during fade-in, but VLM reports pause_menu + highlightedItem "地圖" -> MUST press cross!
+    let decB = VLMMapSearchDecisionEngine.decideNextStep(
+        catalog: cat, target: target,
+        vlm: VLMMapSearchStepResult(screenType: "pause_menu", highlightedItem: "地圖"),
+        ocrLines: [],
+        currentPhase: .openingPauseMenu, inRailMode: true, enteredBranchList: false, waypointPressedCount: 0, autoCloseMap: true
+    )
+    // Scenario C: True gameplay (no pause OCR, VLM gameplay) -> MUST still press options!
+    let decC = VLMMapSearchDecisionEngine.decideNextStep(
+        catalog: cat, target: target,
+        vlm: VLMMapSearchStepResult(screenType: "gameplay", highlightedItem: ""),
+        ocrLines: ["0.51 英里"],
+        currentPhase: .openingPauseMenu, inRailMode: true, enteredBranchList: false, waypointPressedCount: 0, autoCloseMap: true
+    )
+    let ok = (decA.action == "cross") && (decB.action == "cross") && (decC.action == "options")
+    results.append(TestRes(id: "C61", title: "暫停選單防 OPTIONS 無限開關迴圈：單字/頁尾 OCR 或 VLM 辨識暫停選單立即按 × 進大地圖，純實戰仍正常按 OPTIONS", passed: ok, detail: "A=\(decA.action) B=\(decB.action) C=\(decC.action)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
