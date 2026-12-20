@@ -21,30 +21,34 @@ echo "[1/7] Python syntax check (local_d1/server.py & scripts)..."
   "${ROOT}/scripts/verification/test_spin_and_driving.py" \
   "${ROOT}/scripts/verification/test_guardian_and_robbery.py" \
   "${ROOT}/scripts/verification/test_golden_frame_replay.py" \
-  "${ROOT}/scripts/verification/sim_driving_and_lockpick.py"
+  "${ROOT}/scripts/verification/sim_driving_and_lockpick.py" \
+  "${ROOT}/scripts/verification/test_swift_s0_100_tracks.py"
 echo "✅ Python syntax OK"
 
-echo "[2/8] U1-U4 Lockpick / Obstacle / Wanted / Highway..."
+echo "[2/9] U1-U4 Lockpick / Obstacle / Wanted / Highway..."
 "$PY" "${ROOT}/scripts/verification/test_unified_s0_fsm.py"
 
-echo "[3/8] T1-T6 + 200 Scenarios Two-Layer Intent Architecture & 3-Bar HP..."
+echo "[3/9] T1-T6 + 200 Scenarios Two-Layer Intent Architecture & 3-Bar HP..."
 "$PY" "${ROOT}/scripts/verification/test_two_layer_intent.py"
 
-echo "[4/8] M1-M4 VLM Menu Catalog & Slow Map Search..."
+echo "[4/9] M1-M4 VLM Menu Catalog & Slow Map Search..."
 "$PY" "${ROOT}/scripts/verification/test_vlm_menu_catalog.py"
 
-echo "[5/8] S1-S16 Spin-in-Place / Survival / Safe Driving / Police Escape Car..."
+echo "[5/9] S1-S16 Spin-in-Place / Survival / Safe Driving / Police Escape Car..."
 "$PY" "${ROOT}/scripts/verification/test_spin_and_driving.py"
 
-echo "[6/8] G1-G40 + C1-C17 PS5 Session Guardian / CleanSellCar Regressions..."
+echo "[6/9] G1-G40 + C1-C24 PS5 Session Guardian / CleanSellCar Regressions..."
 "$PY" "${ROOT}/scripts/verification/test_guardian_and_robbery.py"
 
-echo "[7/8] R1-R8 Real PS5 GTA 6 Screenshot Golden-Frame Shadow Replay (Production Swift)..."
+echo "[7/9] R1-R8 Real PS5 GTA 6 Screenshot Golden-Frame Shadow Replay (Production Swift)..."
 "$PY" "${ROOT}/scripts/verification/test_golden_frame_replay.py"
 
-echo "[8/8] SIM_LP (100 Trials) + SIM_D1..D4 Closed-Loop 2D Driving & Lockpick Physics Simulator..."
+echo "[8/9] SIM_LP (100 Trials) + SIM_D1..D4 Closed-Loop 2D Driving & Lockpick Physics Simulator..."
 "$PY" "${ROOT}/scripts/verification/sim_driving_and_lockpick.py"
 
+echo "[9/9] SIM_S0_100 Production Swift S0 100-Random-Track Verification (60Hz Inertia + 15Hz Lag + 1s Sightline + ±3.2m)..."
+"$PY" "${ROOT}/scripts/verification/test_swift_s0_100_tracks.py"
+
 echo "============================================================================"
-echo "🎉 ALL 8 AUTOMATED VERIFICATION SUITES PASSED!"
+echo "🎉 ALL 9 AUTOMATED VERIFICATION SUITES PASSED!"
 echo "============================================================================"
