@@ -303,6 +303,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var lockpickHoldUntil: TimeInterval = 0
     private var boardingWaitUntil: TimeInterval = 0
     private var boardingDoorStillAcc: Double = 0
+    private var wedgedAtCarAcc: Double = 0
     private var frozenDoorLockAcc: Double = 0
     private var lastFrozenLockpickProbeAt: TimeInterval = -999.0
     private var triangleAttemptsOnCar: Int = 0
@@ -888,7 +889,15 @@ public final class CleanSellCarController: @unchecked Sendable {
             carRescanStartedAt = 0
             let errX = max(-1.0, min(1.0, (car.cx - 0.50) * 2.2))
             // Require car to be BOTH centered in front of Jason AND genuinely close before tapping △!
-            let closeToDoor = abs(car.cx - 0.50) <= 0.25 && (car.w >= 0.30 || (car.w >= 0.22 && car.y2 >= 0.72))
+            // C58: If Jason is physically wedged against a side fender (`w >= 0.28 && y2 >= 0.78`) with zero motion for >= 1.2s,
+            // treat as `closeToDoor = true` so we immediately attempt △ (or blacklist & move on instead of stalling forever!).
+            if car.w >= 0.28 && car.y2 >= 0.78 && input.motionEnergy < 0.010 {
+                wedgedAtCarAcc += dt
+            } else {
+                wedgedAtCarAcc = 0
+            }
+            let closeToDoor = (abs(car.cx - 0.50) <= 0.25 && (car.w >= 0.30 || (car.w >= 0.22 && car.y2 >= 0.72)))
+                || (wedgedAtCarAcc >= 1.2 && car.w >= 0.28 && car.y2 >= 0.78)
             if closeToDoor && (input.nowTs - lastTriangleAt) >= 1.8 {
                 triangleAttemptsOnCar += 1
                 if triangleAttemptsOnCar >= 3 {

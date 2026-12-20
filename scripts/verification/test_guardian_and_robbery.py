@@ -2615,6 +2615,27 @@ do {
     results.append(TestRes(id: "C57", title: "人行道側上車誤坐副駕保底：首次油門+倒車皆未動自動補按十字鍵右(→)滑進駕駛座", passed: tappedRight, detail: "tappedRight=\(tappedRight)"))
 }
 
+// =========================================================================
+// C58: Wedged-Against-Side-Fender Deadlock Breaker (cx=0.17, w=0.33, y2=0.95, motion=0.002 -> closeToDoor)
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    let sideCar = CleanSellCarController.VehicleBox(x: 0.01, y: 0.45, w: 0.33, h: 0.50, confidence: 0.88)
+    var pressedTri = false
+    for i in 0..<25 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 5.0 + Double(i) * 0.1, dt: 0.1, vehicles: [sideCar],
+            characterDetected: true, characterCenterX: 0.40, characterBoxH: 0.50,
+            vlmObservation: "站在車旁", ocrLines: [], depthOpenL: 0.15, depthOpenC: 0.47, depthOpenR: 0.96,
+            frontCollisionRisk: false, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.tapTriangle || o.holdTriangle { pressedTri = true; break }
+    }
+    results.append(TestRes(id: "C58", title: "肩膀頂住車側葉子板防卡死：cx 偏左(0.17)且零位移 1.2s 立刻視為貼門觸發 △ 上車或換車", passed: pressedTri, detail: "pressedTri=\(pressedTri)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
