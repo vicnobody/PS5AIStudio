@@ -1601,6 +1601,33 @@ do {
     results.append(TestRes(id: "C30", title: "主暫停選單逃脫保護：誤留暫停選單立刻觸發按 ○ 退回遊戲，且絕不誤關噴漆店賣車選單", passed: ok, detail: "pauseDetected=\(pauseDetected) sellMenuSafe=\(sellMenuSafe)"))
 }
 
+// C31: Low-speed parking-lot high-CTE + high-curvature (v52b exact scenario: CTE=19.8m, curv=28°, vVis=1.4m/s)
+// MUST maintain creep throttle (r2 >= 84, l2 == 0) instead of stalling at r2=0 and triggering fake reverses!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 500.0)
+    var lastOut: CleanSellCarController.Output?
+    for i in 0..<8 {
+        lastOut = ctrl.step(CleanSellCarController.Input(
+            nowTs: 500.1 + Double(i) * 0.05, dt: 0.05,
+            vehicles: [CleanSellCarController.VehicleBox(x: 0.30, y: 0.55, w: 0.40, h: 0.32, confidence: 0.90)],
+            characterDetected: false, characterCenterX: 0.50, characterBoxH: 0.0,
+            vlmObservation: "正在駕駛黑色休旅車", ocrLines: [],
+            depthOpenL: 0.65, depthOpenC: 0.72, depthOpenR: 0.68,
+            frontCollisionRisk: false, motionEnergy: 0.012, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.30, gpsFarOffset: 0.40, gpsDistanceMeters: 177.0,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.25,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: 0.35, purePursuitHeadingDeg: 18.0,
+            purePursuitCteM: 19.8, purePursuitTangentDeg: 12.0, purePursuitCurvatureDeg: 28.0,
+            purePursuitArrowDeg: -4.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.50, roadOpenC: 0.68, roadOpenR: 0.55
+        ))
+    }
+    let ok = (lastOut?.r2 ?? 0) >= 84 && (lastOut?.l2 ?? 1) == 0
+    results.append(TestRes(id: "C31", title: "停車場大偏離＋彎道防零油門熄火：CTE=19.8m・曲率=28° 低速出庫維持蠕行油門 r2>=84 且 l2=0", passed: ok, detail: "r2=\(lastOut?.r2 ?? 0) l2=\(lastOut?.l2 ?? 0)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

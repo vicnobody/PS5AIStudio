@@ -1510,10 +1510,10 @@ public final class CleanSellCarController: @unchecked Sendable {
                 let aEngCmd = aNetReq + 0.35 * (aNetReq - aEngEst)
                 let rawR2 = Int((255.0 * aEngCmd / aEngCapNow).rounded())
                 let maxR2Cap = (input.wantedStars >= 1) ? 148 : 135
-                let minR2Floor = (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0) ? 84 : 0
+                let minR2Floor = (vVis < 3.4 || (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0)) ? 84 : 0
                 r2Cmd = UInt8(max(minR2Floor, min(maxR2Cap, rawR2)))
             } else {
-                r2Cmd = (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0) ? 84 : 0
+                r2Cmd = (vVis < 3.4 || (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0)) ? 84 : 0
             }
         } else if tightTurn {
             r2Cmd = (input.wantedStars >= 1) ? 104 : 96
