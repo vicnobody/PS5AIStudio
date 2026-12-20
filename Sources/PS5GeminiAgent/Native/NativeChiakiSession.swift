@@ -5971,8 +5971,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 buttons |= UInt32(CB_BTN_R1)
                 currentKeys.insert("r1")
             }
-            if cleanOut.isLockpicking && activeBranch != .qteReflex {
-                activeBranch = .qteReflex
+            if cleanOut.isLockpicking && activeBranch != .reflexInterrupt {
+                activeBranch = .reflexInterrupt
             }
             if currentDecisionSource != cleanOut.statusZh {
                 currentDecisionSource = cleanOut.statusZh
