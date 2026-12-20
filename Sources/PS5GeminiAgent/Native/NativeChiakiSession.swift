@@ -6114,9 +6114,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 guard obj.isVehicle else { return nil }
                 return CleanSellCarController.VehicleBox(x: obj.x, y: obj.y, w: obj.w, h: obj.h, confidence: obj.confidence)
             }
-            // Keep 3Hz native GTA 6 Door-Prompt & Vehicle-Name OCR alive when near a car (`△ 複製鑰匙`, `□ 破窗`, `傑森的...`)!
-            if cleanSellCarController.phase == .findCar
-                && cleanVehicles.contains(where: { $0.w >= 0.20 })
+            // Keep 3Hz native GTA 6 Door-Prompt, Vehicle-Name & Passenger-Seat ("換座位 →") OCR alive!
+            let needBottomBandOCR = (cleanSellCarController.phase == .findCar && cleanVehicles.contains(where: { $0.w >= 0.20 }))
+                || cleanSellCarController.phase == .startEngine
+            if needBottomBandOCR
                 && !doorPromptScanInFlight
                 && (nowTick - lastDoorPromptOCRAt) >= 0.30,
                let pbDoor = decoder.latestPixelBuffer() {
@@ -6219,6 +6220,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 buttons |= UInt32(CB_BTN_CIRCLE)
                 currentKeys.insert("circle")
                 activeKeyExpirations["circle"] = now.addingTimeInterval(0.30)
+            }
+            if cleanOut.tapDpadRight {
+                buttons |= UInt32(CB_BTN_DPAD_RIGHT)
+                currentKeys.insert("dpad_right")
+                activeKeyExpirations["dpad_right"] = now.addingTimeInterval(0.22)
             }
             if cleanOut.tapL3Horn {
                 buttons |= UInt32(CB_BTN_L3)
@@ -6494,7 +6500,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 if curriculumTitle != lvTitle { curriculumTitle = lvTitle }
                 curriculumProgressText = lvProg
 
-                if lvPassed {
+                if lvPassed && !(curriculumLevel == 5 && curriculumPassedHistory.contains(where: { $0.contains("L5 通過") })) {
                     let doneTag = "✅ L\(curriculumLevel) 通過（耗時 \(Int(lvElapsed.rounded()))s）：\(lvTitle)"
                     curriculumPassedHistory.append(doneTag)
                     appendTimeline(source: "🎓 目標達成", detail: "\(doneTag) → 自動升級至 L\(min(5, curriculumLevel + 1))！")

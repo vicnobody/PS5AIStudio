@@ -221,6 +221,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let holdCross: Bool
         public let holdR1: Bool
         public let tapCircle: Bool
+        public let tapDpadRight: Bool
         public let tapL3Horn: Bool
         public let tapR3Recenter: Bool      // Double-tap R3 pulse to snap GTA 6 driving camera straight forward behind car!
         public let turnSignal: Int          // -1=left blinker, 0=off, +1=right blinker
@@ -245,6 +246,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             holdCross: Bool = false,
             holdR1: Bool = false,
             tapCircle: Bool = false,
+            tapDpadRight: Bool = false,
             tapL3Horn: Bool = false,
             tapR3Recenter: Bool = false,
             turnSignal: Int = 0,
@@ -259,7 +261,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
-            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle
+            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle; self.tapDpadRight = tapDpadRight
             self.tapL3Horn = tapL3Horn; self.tapR3Recenter = tapR3Recenter; self.turnSignal = turnSignal
             self.carGyroYawDeg = carGyroYawDeg; self.rearViewAnchored = rearViewAnchored
             self.phase = phase; self.statusZh = statusZh
@@ -360,6 +362,8 @@ public final class CleanSellCarController: @unchecked Sendable {
     public var hasMarkedSprayShop: Bool { hasMarkedSprayShopThisVehicle }
     private var lastCircleMenuEscapeAt: TimeInterval = -999.0
     private var circleMenuHoldUntil: TimeInterval = 0
+    private var lastSeatSwitchAt: TimeInterval = -999.0
+    private var seatSwitchHoldUntil: TimeInterval = 0
     // Internal Vehicle Gyroscope + Rear-View Anchor + Turn Signal + Front-Car Horn + Double-Tap R3 Forward Camera Recenter
     private var carGyroYawDeg: Double = 0.0
     private var rearViewAnchored: Bool = false
@@ -576,6 +580,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         let joined = ocrLines.joined(separator: " ")
         guard !hasLockedDoorPrompt(ocrLines) else { return false }
         return joined.contains("打開") || joined.contains("關閉") || joined.contains("引擎蓋") || joined.contains("後車廂")
+    }
+
+    /// Detects GTA 6 passenger-seat prompt ("換座位 →") so AI slides into the driver's seat via `dpad_right`.
+    public static func isPassengerSeatPrompt(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        return joined.contains("換座位") || joined.contains("switch seat") || joined.contains("change seat")
     }
 
     /// Detects accidental Pause / Photo Mode / GTA+ Store overlays so CleanSellCar exits cleanly via ○
@@ -926,7 +936,8 @@ public final class CleanSellCarController: @unchecked Sendable {
 
         // Priority 5: No car visible -> patrol along minimap road with Depth3D wall/fence/hedge avoidance
         triangleAttemptsOnCar = 0
-        if input.depthOpenC < 0.46 && input.nowTs >= avoidWallUntil {
+        let boxedInByHedge = (input.depthOpenL <= 0.22 && input.depthOpenR <= 0.22 && input.depthOpenC <= 0.58)
+        if (input.depthOpenC < 0.46 || boxedInByHedge) && input.nowTs >= avoidWallUntil {
             // If STILL facing a wall/hedge right after a turn (<1.8s), KEEP turning in the SAME direction (zero left-right oscillation!)
             if (input.nowTs - lastAvoidWallEndedAt) >= 1.8 {
                 avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
@@ -937,8 +948,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
         if input.nowTs < avoidWallUntil {
             lastAvoidWallEndedAt = input.nowTs
-            // NEVER ram forward into a close wall/hedge: step backward when depthOpenC < 0.36, pivot smoothly otherwise!
-            let wallLy: Int16 = (input.depthOpenC < 0.36) ? 18000 : 0
+            // NEVER ram forward into a close wall/hedge: step backward when depthOpenC < 0.36 or boxed-in hedge, pivot smoothly otherwise!
+            let wallLy: Int16 = (input.depthOpenC < 0.36 || boxedInByHedge) ? 18000 : 0
             return Output(
                 lx: Int16((avoidWallDir * 24000.0).rounded()), ly: wallLy,
                 rx: Int16((avoidWallDir * 14500.0).rounded()),
@@ -1035,6 +1046,25 @@ public final class CleanSellCarController: @unchecked Sendable {
             phase = .findCar
             phaseStartedAt = input.nowTs
             return Output(phase: .findCar, statusZh: "🚶 [Clean] 偵測仍在車外 → 返回找車")
+        }
+
+        // Passenger-seat auto-slide: if seated in passenger seat ("換座位 →"), press D-Pad Right to move to driver's seat!
+        if input.nowTs < seatSwitchHoldUntil {
+            return Output(
+                tapDpadRight: true, phase: .startEngine,
+                statusZh: "💺 [Clean] 偵測副駕駛座「換座位 →」→ 按十字鍵右滑入駕駛座",
+                isInVehicle: true
+            )
+        }
+        if Self.isPassengerSeatPrompt(input.ocrLines) && (input.nowTs - lastSeatSwitchAt) >= 1.8 {
+            lastSeatSwitchAt = input.nowTs
+            seatSwitchHoldUntil = input.nowTs + 0.22
+            doorSettleUntil = max(doorSettleUntil, input.nowTs + 1.4)
+            return Output(
+                tapDpadRight: true, phase: .startEngine,
+                statusZh: "💺 [Clean] 偵測副駕駛座「換座位 →」→ 按十字鍵右滑入駕駛座",
+                isInVehicle: true
+            )
         }
 
         // 3a: Wait calmly for door-closing animation (zero premature R2/R-stick!)

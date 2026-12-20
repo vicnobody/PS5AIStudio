@@ -2496,6 +2496,38 @@ do {
     results.append(TestRes(id: "C52", title: "GTA 6 防 L2 誤倒車保護：前方開闊(93%)側邊棕櫚樹不觸發 L2 倒撞且靜止保留蠕行油門", passed: ok, detail: "l2=\(oOpen.l2) r2=\(oOpen.r2)"))
 }
 
+// =========================================================================
+// C53: Passenger-Seat Auto-Slide (`換座位 →` -> dpad_right) + Waist-High Hedge Escape
+// =========================================================================
+do {
+    // 1. Passenger seat OCR triggers `tapDpadRight = true` in `.startEngine`
+    let ctrlSeat = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var sawDpadRight = false
+    for i in 0..<20 {
+        let o = ctrlSeat.step(CleanSellCarController.Input(
+            nowTs: Double(i) * 0.1, dt: 0.1, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "駕駛汽車", ocrLines: ["換座位"], depthOpenL: 0.50, depthOpenC: 0.80, depthOpenR: 0.50,
+            frontCollisionRisk: false, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.tapDpadRight { sawDpadRight = true; break }
+    }
+    // 2. Waist-high hedge (`depthL=0.15, depthC=0.50, depthR=0.15`) triggers step-back pivot (`ly > 0`, `rx != 0`)
+    let ctrlHedge = CleanSellCarController()
+    let oHedge = ctrlHedge.step(CleanSellCarController.Input(
+        nowTs: 5.0, dt: 0.1, vehicles: [], characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.45,
+        vlmObservation: "步行", ocrLines: [], depthOpenL: 0.15, depthOpenC: 0.50, depthOpenR: 0.15,
+        frontCollisionRisk: false, motionEnergy: 0.005, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let hedgeOK = (oHedge.ly > 0 && oHedge.rx != 0)
+    let ok = sawDpadRight && hedgeOK
+    results.append(TestRes(id: "C53", title: "副駕駛座「換座位→」自動按右滑入駕駛座＋低矮樹籬 (L15/C50/R15%) 退步轉向脫困", passed: ok, detail: "dpadRight=\(sawDpadRight) hedgeEsc=\(hedgeOK)(ly:\(oHedge.ly),rx:\(oHedge.rx))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
