@@ -1497,6 +1497,24 @@ public final class CleanSellCarController: @unchecked Sendable {
             return Output(phase: .findCar, statusZh: "🚶 [Clean] 已下車 → 重新找車")
         }
 
+        // C74: Passenger-seat auto-slide ALSO works inside `driveToDropOff` (e.g., after map-return or open-door passenger boarding)!
+        if input.nowTs < seatSwitchHoldUntil {
+            return Output(
+                tapDpadRight: true, phase: .driveToDropOff,
+                statusZh: "💺 [Clean] 駕車偵測副駕駛座「換座位 →」→ 按十字鍵右滑入駕駛座",
+                isInVehicle: true
+            )
+        }
+        if Self.isPassengerSeatPrompt(input.ocrLines) && (input.nowTs - lastSeatSwitchAt) >= 1.8 {
+            lastSeatSwitchAt = input.nowTs
+            seatSwitchHoldUntil = input.nowTs + 0.22
+            return Output(
+                tapDpadRight: true, phase: .driveToDropOff,
+                statusZh: "💺 [Clean] 駕車偵測副駕駛座「換座位 →」→ 按十字鍵右滑入駕駛座",
+                isInVehicle: true
+            )
+        }
+
         // Request VLMMapSearch for nearest Pay 'n' Spray (`給點顏色噴漆店`) if:
         //  (a) we have NOT yet marked a Pay 'n' Spray for THIS stolen vehicle (even if a stale non-spray cyan line exists!), OR
         //  (b) we lost our GPS route (`!hasRoute`) while driving at 0★ and are not right outside the spray bay (<=35m).

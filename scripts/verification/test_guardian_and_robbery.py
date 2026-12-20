@@ -3092,6 +3092,22 @@ do {
     results.append(TestRes(id: "C73", title: "落水碼頭自動按 □ 攀爬上岸＋中低速(motion<0.048)道路開闊免遭 FSD speedCap=0.10 壓成 R2=12 熄火卡頓", passed: ok, detail: "swimSquare=\(pulsedSquare) smoothCruise=\(smoothCruiseOK)(r2:\(oCruise.r2))"))
 }
 
+// C74: Passenger-seat "換座位 →" auto-slide inside driveToDropOff (e.g., after map-return or open-door passenger boarding!)
+do {
+    let ctrlSeat = CleanSellCarController()
+    ctrlSeat.resumeDrivingAfterMap(nowTs: 0.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    let oSeat = ctrlSeat.step(CleanSellCarController.Input(
+        nowTs: 2.0, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "玩家在車內副駕座", ocrLines: ["換座位 →"], depthOpenL: 0.82, depthOpenC: 0.70, depthOpenR: 0.80,
+        frontCollisionRisk: false, motionEnergy: 0.0, ringGlow: 0.0, gpsDetected: true, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: 230.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let seatOK = oSeat.tapDpadRight && oSeat.r2 == 0 && oSeat.phase == .driveToDropOff
+    results.append(TestRes(id: "C74_SEAT", title: "駕車階段偵測副駕駛座「換座位 →」即時按十字鍵右(→)滑入駕駛座", passed: seatOK, detail: "tapDpadRight=\(oSeat.tapDpadRight) r2=\(oSeat.r2) phase=\(oSeat.phase.rawValue)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
@@ -3149,6 +3165,24 @@ with tempfile.TemporaryDirectory() as td:
         "title": "徹底清除 d1-omni 預載與 UI 殘留標籤 ＋ 啟用上方指南針即時截圖條",
         "passed": bool(srv_vlm_only and sess_clean and ui_clean),
         "detail": f"srvVlmOnly={srv_vlm_only} sessClean={sess_clean} uiClean={ui_clean}",
+    })
+    # C74: Single-owner isolation for sell_car + non-intrusive automatic double-tap R3 (prevents fatal btn=r3+triangle car ejection!)
+    c74_r3_non_manual = (
+        "private var autoRecenterR3Until: TimeInterval = 0" in sess_src
+        and "if nowTick < autoRecenterR3Until" in sess_src
+        and "self.autoRecenterR3Until = Date().timeIntervalSinceReferenceDate + 0.07" in sess_src
+    )
+    c74_single_owner = (
+        'if v2GoalMode != "sell_car" && isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !unifiedS0TookControl' in sess_src
+        and 'let allowAutoBoardInCurriculum = (v2GoalMode != "sell_car")' in sess_src
+        and 'activeKeyExpirations.removeValue(forKey: "triangle")' in sess_src
+        and 'if v2GoalMode == "sell_car" { continue }' in sess_src
+    )
+    data.append({
+        "id": "C74",
+        "title": "根治駕車誤按 btn=r3+triangle 彈下車（非侵入式雙按 R3＋sell_car 單一主控隔離＋清除殘留 △）",
+        "passed": bool(c74_r3_non_manual and c74_single_owner),
+        "detail": f"nonManualR3={c74_r3_non_manual} singleOwnerIsolation={c74_single_owner}",
     })
     print("=" * 78)
     print("PS5AIStudio 守護迴圈／現金 OCR／VLM 地圖回歸測試報告（G1–G9）")

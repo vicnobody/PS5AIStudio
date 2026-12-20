@@ -960,6 +960,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var doorMotionlessAccSec: Double = 0
     private var cameraRecoveryUntil: TimeInterval = 0
     private var manualButtonActiveUntil: TimeInterval = 0
+    private var autoRecenterR3Until: TimeInterval = 0
     private var faultInjectedWantedUntil: TimeInterval = 0
     private var faultInjectedWantedStars: Int = 0
     private var faultInjectedPoliceCentroidX: Double = 0
@@ -2635,8 +2636,8 @@ public final class NativePS5StudioModel: ObservableObject {
             return ("key_cloner", "偵測遙控器複製訊號 QTE")
         }
         // Never tap "circle" on random sidewalk OCR prompts (pressing ○ on foot puts Jason into slow crouch!),
-        // and in `sell_car` on foot NEVER spam △ on car hood/trunk "打開/關閉" prompts (let driveEnterCarStep sidestep to the door!).
-        let blockSellCarHoodPrompt = (v2GoalMode == "sell_car" && !isDriving && promptBtn == "triangle")
+        // and in `sell_car` or while driving NEVER emit `prompt_tap:triangle` (which ejects protagonist out of a moving car!).
+        let blockSellCarHoodPrompt = ((v2GoalMode == "sell_car" || isDriving) && promptBtn == "triangle")
             || SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: v2GoalMode, ocrLines: lastANE.allOCRTexts)
         if !isDangerousPrompt && !blockSellCarHoodPrompt && ["triangle", "cross"].contains(promptBtn) {
             return ("prompt_tap:\(promptBtn)", "瞬時互動提示 \(promptBtn.uppercased())")
@@ -4397,8 +4398,8 @@ public final class NativePS5StudioModel: ObservableObject {
         }
 
         // --- PROGRESSIVE CURRICULUM ACTION-SPACE MASK & 60Hz CLOSED-LOOP EVALUATOR (L0 -> L9) ---
-        // Yield cleanly to UnifiedS0FSMController, Waypoint Map Macro, or Stuck-Menu Auto-Exit!
-        if isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !unifiedS0TookControl && !menuVLMOnlyNow && !isSettingMapWaypoint && !isReturningToGTA6 && activeBranch != .menuOCR && !liveHasMapMenuOCR && enginePreset != .cloudJevFlash {
+        // Yield cleanly to CleanSellCarController (`sell_car`), UnifiedS0FSMController, Waypoint Map Macro, or Stuck-Menu Auto-Exit!
+        if v2GoalMode != "sell_car" && isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !unifiedS0TookControl && !menuVLMOnlyNow && !isSettingMapWaypoint && !isReturningToGTA6 && activeBranch != .menuOCR && !liveHasMapMenuOCR && enginePreset != .cloudJevFlash {
             let lvl = tuningState.activeLevel
             let dt = (curriculumLastTickTime > 0) ? min(0.15, max(0.005, nowTick - curriculumLastTickTime)) : (1.0 / 60.0)
             curriculumLastTickTime = nowTick
@@ -6219,6 +6220,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 buttons |= UInt32(CB_BTN_TRIANGLE)
                 currentKeys.insert("triangle")
                 activeKeyExpirations["triangle"] = now.addingTimeInterval(0.28)
+            } else {
+                // C74: Purge any stale `"triangle"` expiration so nothing can ever eject protagonist out of a moving car!
+                activeKeyExpirations.removeValue(forKey: "triangle")
             }
             if cleanOut.holdCross {
                 buttons |= UInt32(CB_BTN_CROSS)
@@ -6303,6 +6307,13 @@ public final class NativePS5StudioModel: ObservableObject {
             lastCleanSellCarTickAt = nowTick
         }
 
+        // C74: Non-intrusive automatic double-tap R3 camera recenter — NEVER hijacks `manualButtonActiveUntil`
+        // or skips `CleanSellCarController`, so stale legacy buttons can NEVER leak alongside R3 (`btn=r3+triangle`)!
+        if nowTick < autoRecenterR3Until && isAIRunning && !isPausedForVLM && !isHumanTakingOver && !menuVLMOnlyNow && activeBranch != .menuOCR {
+            buttons |= UInt32(CB_BTN_R3)
+            currentKeys.insert("r3")
+        }
+
         // --- HARD MENU-INTENT STICK/TRIGGER SILENCE (VLM-Only Menu Authority) ---
         // When intent/screen is in a Menu/Map/Store, zero ALL analog sticks & triggers from S0/Jev/CleanSellCar
         // so ONLY discrete button presses issued by VLM (or manual human remote input) reach the PS5!
@@ -6373,7 +6384,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     || cachedVisionScene == "cracking_minigame"
                     || liveCV.redGlowRatio >= 0.012
                     || liveCV.squarePinkRatio >= 0.008
-                let allowAutoBoardInCurriculum = !["L0a", "L0b", "L1a", "L1b", "L5"].contains(tuningState.curriculumLevel)
+                let allowAutoBoardInCurriculum = (v2GoalMode != "sell_car") && !["L0a", "L0b", "L1a", "L1b", "L5"].contains(tuningState.curriculumLevel)
                 if moduleToggles.enableAutoBoardVehicle && allowAutoBoardInCurriculum && isLiveControl && !isHumanTakingOver && !isLockpickingNow && !isConfirmedDriving && activeBranch == .onFootCV {
                     let s1SeesCarPrompt = (lastJev?.situationLabel.contains("互動提示") == true)
                         && (localMetaObservation.contains("車") || localMetaObservation.contains("貨車"))
@@ -9211,8 +9222,10 @@ public final class NativePS5StudioModel: ObservableObject {
                     let nowBtn = Date().timeIntervalSinceReferenceDate
                     let releaseAt = Date().addingTimeInterval(0.22)
                     for k in btns where availableKeys.contains(k) && !k.contains("rotate") && !k.contains("sweep") && !k.contains("hold_here") {
-                        // Block triangle/circle while lockpicking so it never cancels car-door unlocking!
-                        if isLockpicking && (k == "triangle" || k == "circle") { continue }
+                        // C74: CleanSellCarController holds exclusive button ownership during `sell_car` gameplay;
+                        // also never allow background slow VLM to inject `triangle` while driving or lockpicking!
+                        if v2GoalMode == "sell_car" { continue }
+                        if (isLockpicking || lastDrivingLatched) && (k == "triangle" || k == "circle") { continue }
                         if k == "focus" {
                             guard nowBtn - lastFocusPressTime >= 15.0 else { continue }
                             lastFocusPressTime = nowBtn
@@ -9306,11 +9319,23 @@ public final class NativePS5StudioModel: ObservableObject {
         appendTimeline(source: "🎥 雙按R3回正", detail: "原因：\(reason) • 校正前對齊=\(Int((beforeAlign * 100).rounded()))%")
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.pressManual("r3", duration: 0.06)
+            if forceManual {
+                self.pressManual("r3", duration: 0.06)
+            } else {
+                // C74: Use dedicated `autoRecenterR3Until` instead of `pressManual("r3")` so CleanSellCarController
+                // is NEVER bypassed for 80ms during driving!
+                self.autoRecenterR3Until = Date().timeIntervalSinceReferenceDate + 0.07
+                self.syncControllerPacket60Hz()
+            }
             try? await Task.sleep(nanoseconds: 110_000_000)
             guard !self.isPausedForVLM else { return }
             if !forceManual && self.isHumanTakingOver { return }
-            self.pressManual("r3", duration: 0.06)
+            if forceManual {
+                self.pressManual("r3", duration: 0.06)
+            } else {
+                self.autoRecenterR3Until = Date().timeIntervalSinceReferenceDate + 0.07
+                self.syncControllerPacket60Hz()
+            }
             try? await Task.sleep(nanoseconds: 650_000_000)
             let afterAlign = self.lastANE.cameraAlignment.cameraAlignment
             let ok = afterAlign >= 0.72 || afterAlign >= beforeAlign + 0.08 || !self.lastANE.cameraAlignment.needsRecenter
