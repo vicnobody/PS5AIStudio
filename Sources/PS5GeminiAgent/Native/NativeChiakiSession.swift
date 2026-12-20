@@ -10118,7 +10118,10 @@ public final class NativePS5StudioModel: ObservableObject {
         while !Task.isCancelled && isAIRunning {
             let tickStart = Date().timeIntervalSinceReferenceDate
             let currentModel = model
-            let isLocal = currentModel.lowercased().hasPrefix("local-") || currentModel.lowercased().contains("d1-omni")
+            let isLocal = currentModel == "multi-branch-router"
+                || currentModel == "swift-system0-60hz"
+                || currentModel.lowercased().hasPrefix("local-")
+                || currentModel.lowercased().contains("d1-omni")
             if !isLocal && apiKey == nil { break }
 
             // While Layer-0 QTE Reflex or Watchdog unstuck macro is active, pause 30 FPS driving/walking loop!
@@ -10129,7 +10132,12 @@ public final class NativePS5StudioModel: ObservableObject {
 
             // Universal Menu-Intent VLM-Only Handler (applies to ALL lean modes including
             // `local-vlm-menu-only` with `enableLocalS1Jev = false` and `swift-system0-60hz`!):
-            if isMenuIntentVLMOnlyActive && !isHumanTakingOver {
+            // Aligned 1:1 with the exact conditions under which `CleanSellCarController` yields to `.menuOCR`.
+            let menuNeedsVLMNow = isMenuIntentVLMOnlyActive
+                || activeBranch == .menuOCR
+                || activeLayerADomain == .d1MenuMap
+                || (lastANE.cvMode == "menu_or_cutscene" && lastANE.cvModeReason != "cinematic_letterbox")
+            if menuNeedsVLMNow && !isHumanTakingOver {
                 if mapSearchState.isRunning || isSettingMapWaypoint || isReturningToGTA6 {
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     continue
