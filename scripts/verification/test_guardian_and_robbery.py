@@ -2856,6 +2856,30 @@ do {
     results.append(TestRes(id: "C66", title: "通緝 1★+ 噴漆店門口防龜速遭逮捕：前方開闊時無視側邊警車限速，強制保底油門 ≥185 高速甩警直衝進廠", passed: ok, detail: "r2=\(o.r2) l2=\(o.l2)"))
 }
 
+// =========================================================================
+// C67: Auto-Lift Ground-Pitched Camera Causing Endless Fake Wall Avoidance
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    var liftedHorizon = false
+    for i in 0..<50 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 10.0 + Double(i) * 0.1, dt: 0.1, vehicles: [],
+            characterDetected: true, characterCenterX: 0.42, characterBoxH: 0.45,
+            vlmObservation: "畫面中央有一個白色小圓點", ocrLines: [],
+            depthOpenL: 0.25, depthOpenC: 0.28, depthOpenR: 0.25, frontCollisionRisk: false,
+            motionEnergy: 0.025, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ry <= -18000 && o.phase == .findCar {
+            liftedHorizon = true
+            break
+        }
+    }
+    results.append(TestRes(id: "C67", title: "鏡頭俯視地面防假避牆打轉：無車且暢通移動卻連觸 Depth3D 避牆 4s 自動上推右搖桿 (ry=-20000) 抬回水平視野", passed: liftedHorizon, detail: "liftedHorizon=\(liftedHorizon)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

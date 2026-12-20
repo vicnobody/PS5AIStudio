@@ -313,6 +313,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var cameraLiftUntil: TimeInterval = 0
     private var cameraPitchDownUntil: TimeInterval = 0
     private var skyLookAcc: Double = 0
+    private var groundLookAcc: Double = 0
     private var walkAwayUntil: TimeInterval = 0
     private var avoidWallDir: Double = 1.0
     private var avoidWallUntil: TimeInterval = 0
@@ -414,6 +415,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         cameraLiftUntil = 0
         cameraPitchDownUntil = 0
         skyLookAcc = 0
+        groundLookAcc = 0
         walkAwayUntil = 0
         avoidWallDir = 1.0
         avoidWallUntil = 0
@@ -823,7 +825,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             skyLookAcc += dt
             if skyLookAcc >= 1.2 {
                 skyLookAcc = 0
-                cameraPitchDownUntil = input.nowTs + 0.65
+                cameraPitchDownUntil = input.nowTs + 0.35
                 return Output(
                     lx: 0, ly: -22000, rx: 0, ry: 18000,
                     holdCross: false, phase: .findCar,
@@ -1086,6 +1088,24 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
         if input.nowTs < avoidWallUntil {
             lastAvoidWallEndedAt = input.nowTs
+            // C67: If camera is pitched straight DOWN at asphalt/grass (depthOpenC < 0.46 while Jason is moving smoothly
+            // with motionEnergy >= 0.014 and zero visible vehicles for >= 4.0s!), lift R-stick UP (ry = -20000) to restore horizon!
+            if input.vehicles.isEmpty && input.depthOpenC < 0.46 && input.motionEnergy >= 0.014 {
+                groundLookAcc += dt
+                if groundLookAcc >= 4.0 {
+                    groundLookAcc = 0
+                    avoidWallUntil = 0
+                    cameraLiftUntil = input.nowTs + 0.70
+                    return Output(
+                        lx: 0, ly: -18000, rx: 0, ry: -20000,
+                        holdCross: false, phase: .findCar,
+                        statusZh: "📷 [Clean] 偵測鏡頭俯視地面造成假避牆 → 上推右搖桿(R)抬回水平視角",
+                        intentStage: .exploreFindCar
+                    )
+                }
+            } else {
+                groundLookAcc = 0
+            }
             // NEVER ram forward into a close wall/hedge: step backward when depthOpenC < 0.36 or boxed-in hedge, pivot smoothly otherwise!
             let wallLy: Int16 = (input.depthOpenC < 0.36 || boxedInByHedge) ? 18000 : 0
             return Output(
@@ -1096,6 +1116,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                 intentStage: .exploreFindCar
             )
         }
+        groundLookAcc = 0
         let roadSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.55 + (input.depthOpenR - input.depthOpenL) * 0.45))
         return Output(
             lx: Int16((roadSteer * 24000.0).rounded()), ly: -31000,
