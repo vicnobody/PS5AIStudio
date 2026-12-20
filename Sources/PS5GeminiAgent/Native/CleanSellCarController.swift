@@ -201,6 +201,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var consecutiveFailedReverses: Int = 0
     private var drivingClearAcc: Double = 0.0
     private var postReverseEscapeUntil: TimeInterval = 0
+    private var lastReverseEndedAt: TimeInterval = -999.0
     private var noRouteSince: TimeInterval = 0
     private var lastMapRequestAt: TimeInterval = -999.0
 
@@ -243,6 +244,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
         postReverseEscapeUntil = 0
+        lastReverseEndedAt = -999.0
         noRouteSince = 0
         lastMapRequestAt = -999.0
     }
@@ -257,6 +259,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         driveStuckAcc = 0
         consecutiveFailedReverses = 0
         postReverseEscapeUntil = 0
+        lastReverseEndedAt = -999.0
         noRouteSince = 0
         lastMapRequestAt = nowTs
     }
@@ -757,6 +760,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
         postReverseEscapeUntil = 0
+        lastReverseEndedAt = -999.0
         noRouteSince = 0
         if startWithReverse {
             reverseActive = true
@@ -816,6 +820,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                 driveStuckAcc = 0.0
                 reversePeakMotion = 0.0
                 postReverseEscapeUntil = input.nowTs + 2.2
+                lastReverseEndedAt = input.nowTs
             }
             if el < revPhaseEnd {
                 let revL2: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
@@ -846,18 +851,25 @@ public final class CleanSellCarController: @unchecked Sendable {
 
         // --- B. FRONT-CAR / WALL / BURNOUT STALL DETECTION ---
         let blockedCarAhead = Self.hasBlockingVehicleAhead(input.vehicles) && input.motionEnergy < 0.015
+        // GTA 6 GPS distance is quantized in 0.01 mi (16.1m) increments!
+        // A car moving smoothly across a parking lot / turning onto a street (motionEnergy >= 0.024 && depthOpenC >= 0.45)
+        // is NOT burning out against a fence — and NEVER allow back-to-back gpsBurnoutStall within 5.5s of a reverse finishing!
+        let movingCleanlyInOpen = input.motionEnergy >= 0.024 && input.depthOpenC >= 0.45
+        let genuineBurnout = input.gpsBurnoutStall
+            && !movingCleanlyInOpen
+            && (input.nowTs - lastReverseEndedAt) >= 5.5
         let wallOrStall = input.depthOpenC < 0.20
             || input.frontCollisionRisk
             || blockedCarAhead
             || input.motionEnergy < 0.009
-            || input.gpsBurnoutStall
+            || genuineBurnout
         if wallOrStall {
             driveStuckAcc += dt
         } else {
             driveStuckAcc = max(0, driveStuckAcc - dt * 2.5)
         }
         let triggerReverseSec: Double = (blockedCarAhead || input.depthOpenC < 0.18) ? 0.65 : 1.15
-        if driveStuckAcc >= triggerReverseSec || input.gpsBurnoutStall {
+        if driveStuckAcc >= triggerReverseSec || genuineBurnout {
             driveStuckAcc = 0
             consecutiveFailedReverses += 1
             if consecutiveFailedReverses >= 5 {

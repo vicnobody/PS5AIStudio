@@ -1135,6 +1135,44 @@ do {
     results.append(TestRes(id: "C13", title: "CleanSellCar：一般上車連按 △ 0.22s 防漏鍵；「△ 勾門鎖」長按 △ 1.05s 零誤轉 (R)；近車停按 × 不再跳上車頂", passed: ok, detail: "triTicks=\(triHoldTicks) lockHoldTicks=\(lockHoldTicks) spunEarly=\(spunEarly) unlock=\(enteredUnlock) approachCross=\(approachOut.holdCross)"))
 }
 
+// C14: CleanSellCarController — Quantized 0.01mi GPS burnout flag MUST NOT trigger reverse while moving cleanly in open parking lot
+// (motionEnergy=0.045, depthOpenC=0.80) AND MUST NOT back-to-back re-trigger within 5.5s after a reverse finishes!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 1800.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
+    var falseRevInOpen = false
+    var t = 1800.0
+    for _ in 0..<50 {
+        t += 0.02
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "玩家正駕駛SUV", ocrLines: [],
+            depthOpenL: 0.85, depthOpenC: 0.80, depthOpenR: 0.72, frontCollisionRisk: false,
+            motionEnergy: 0.045, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.15, gpsFarOffset: 0.20, gpsDistanceMeters: 1207.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0.10,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: true
+        ))
+        if o.l2 > 0 { falseRevInOpen = true }
+    }
+    // Real fence burnout (motionEnergy=0.012, depthOpenC=0.35) MUST still trigger reverse!
+    t += 0.02
+    let realBurnout = ctrl.step(CleanSellCarController.Input(
+        nowTs: t, dt: 0.02, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "玩家正駕駛SUV", ocrLines: [],
+        depthOpenL: 0.40, depthOpenC: 0.35, depthOpenR: 0.55, frontCollisionRisk: false,
+        motionEnergy: 0.012, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0.15, gpsFarOffset: 0.20, gpsDistanceMeters: 1207.0,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0.10,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: true
+    ))
+    let ok = !falseRevInOpen && realBurnout.l2 >= 180
+    results.append(TestRes(id: "C14", title: "CleanSellCar：開闊停車場正常行駛 (px=0.045, DepthC=80%) 不被 0.01mi 量化燒胎誤觸倒車；真頂圍欄仍秒觸發倒車", passed: ok, detail: "falseRevInOpen=\(falseRevInOpen) realBurnoutL2=\(realBurnout.l2)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
