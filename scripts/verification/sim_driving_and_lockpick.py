@@ -522,37 +522,110 @@ def plot_trajectories(report: dict, out_path: Path):
     cv2.imwrite(str(out_path), np.vstack([top, bot]))
 
 
-with tempfile.TemporaryDirectory() as td:
-    main_swift = Path(td) / "main.swift"
-    main_swift.write_text(SIM_SWIFT, encoding="utf-8")
-    bin_path = Path(td) / "closed_loop_sim"
-    cmd = ["swiftc", "-O"] + [str(p) for p in SWIFT_SRCS] + [str(main_swift), "-o", str(bin_path)]
-    comp = subprocess.run(cmd, capture_output=True, text=True)
-    if comp.returncode != 0:
-        print("SIM COMPILE FAILED:\n", comp.stderr)
-        sys.exit(1)
-    run = subprocess.run([str(bin_path)], capture_output=True, text=True)
-    if run.returncode != 0:
-        print("SIM RUN FAILED:\n", run.stderr)
-        sys.exit(1)
-    rep = json.loads(run.stdout)
-    out_img = ROOT / "logs" / "tuning_proofs" / "sim_driving_trajectories.png"
-    plot_trajectories(rep, out_img)
+def render_sim_video(report: dict, out_path: Path):
+    import math
+    WALLS = {
+        "SIM_D1": [(-10,-8,-10,20),(-10,20,14,20),(-10,-8,28,-8),(28,-8,28,16),(28,16,350,16),(14,38,350,38)],
+        "SIM_D2": [(-10,-9,269,-9),(-10,9,251,9),(269,-9,269,269),(251,9,251,251),(49,269,269,269),(31,251,251,251),(31,251,31,450),(49,269,49,450)],
+        "SIM_D3": [(-40,-12,420,-12),(-40,12,420,12),(-40,-12,-40,12)],
+        "SIM_D4": [(-12,8,12,8),(-12,-14,-12,8),(-12,-14,310,-14),(12,8,310,8)],
+    }
+    scs = report["driving"]
+    max_pts = max(len(sc["path"]) for sc in scs)
+    writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"avc1"), 30.0, (960, 680))
+    bgs, xforms = [], []
+    for sc in scs:
+        img = np.full((340, 480, 3), 22, dtype=np.uint8)
+        pts = [(p["x"], p["y"]) for p in sc["path"]]
+        wps = [(p["x"], p["y"]) for p in sc["waypoints"]]
+        ws = WALLS.get(sc["id"], [])
+        all_x = [p[0] for p in pts + wps] + [w[0] for w in ws] + [w[2] for w in ws]
+        all_y = [p[1] for p in pts + wps] + [w[1] for w in ws] + [w[3] for w in ws]
+        min_x, max_x = min(all_x) - 18, max(all_x) + 18
+        min_y, max_y = min(all_y) - 18, max(all_y) + 18
+        span = max(max_x - min_x, max_y - min_y, 20.0)
+        cx, cy = (min_x + max_x) * 0.5, (min_y + max_y) * 0.5
+        xf = (lambda cx=cx, cy=cy, span=span: lambda wx, wy: (int(240 + ((wx - cx) / span) * 420), int(195 - ((wy - cy) / span) * 265)))()
+        xforms.append(xf)
+        for x1, y1, x2, y2 in ws:
+            cv2.line(img, xf(x1, y1), xf(x2, y2), (125, 130, 140), 2, cv2.LINE_AA)
+        for i in range(len(wps) - 1):
+            cv2.line(img, xf(*wps[i]), xf(*wps[i + 1]), (210, 210, 45), 1, cv2.LINE_AA)
+        cv2.circle(img, xf(*pts[0]), 5, (255, 255, 255), -1)
+        cv2.circle(img, xf(*wps[-1]), 7, (0, 220, 255), 2)
+        bgs.append(img)
 
-    print("=" * 78)
-    print("PS5AIStudio 閉環物理模擬器報告（100 輪隨機兩階段偷車 ＋ 4 大市區開車關卡）")
-    print("=" * 78)
-    lp_ok = rep["lockpickPassed"] == rep["lockpickTotal"]
-    print(f"{'✅ [PASS]' if lp_ok else '❌ [FAIL]'} SIM_LP 100 輪隨機角度偷車（長按 △ 0.85s → 階段1解鎖 → 關門 → 階段2點火 → 發動）")
-    print(f"    細節：{rep['lockpickPassed']}/{rep['lockpickTotal']} 成功，平均耗時 {rep['lockpickAvgSec']:.2f}s / 台")
-    d_pass = 0
-    for sc in rep["driving"]:
-        if sc["passed"]:
-            d_pass += 1
-        print(f"{'✅ [PASS]' if sc['passed'] else '❌ [FAIL]'} {sc['id']} {sc['title']}")
-        print(f"    細節：{sc['detail']}")
-    print("-" * 78)
-    print(f"軌跡圖已輸出：{out_img}")
-    print(f"總計：偷車 {rep['lockpickPassed']}/{rep['lockpickTotal']}｜開車 {d_pass}/{len(rep['driving'])}")
-    print("=" * 78)
-    sys.exit(0 if (lp_ok and d_pass == len(rep["driving"])) else 1)
+    total_frames = max_pts + 35
+    for fidx in range(total_frames):
+        tiles = []
+        for si, sc in enumerate(scs):
+            canvas = bgs[si].copy()
+            xf = xforms[si]
+            pts = [(p["x"], p["y"]) for p in sc["path"]]
+            wps = [(p["x"], p["y"]) for p in sc["waypoints"]]
+            k = min(fidx, len(pts) - 1)
+            done_now = (fidx >= len(pts) - 1)
+            col = (80, 245, 95) if sc["passed"] else (70, 90, 255)
+            for i in range(k):
+                cv2.line(canvas, xf(*pts[i]), xf(*pts[i + 1]), col, 2, cv2.LINE_AA)
+            px, py = xf(*pts[k])
+            if k > 0:
+                dx = pts[k][0] - pts[k - 1][0]; dy = pts[k][1] - pts[k - 1][1]
+                ang = math.atan2(dy, dx) if (dx * dx + dy * dy) > 1e-4 else 0.0
+            else:
+                ang = 0.0
+            tip = (int(px + math.cos(ang) * 11), int(py - math.sin(ang) * 11))
+            cv2.circle(canvas, (px, py), 5, (0, 255, 255), -1)
+            cv2.line(canvas, (px, py), tip, (0, 140, 255), 2, cv2.LINE_AA)
+            sim_t = min(sc["elapsedSec"], k * 0.20)
+            rem_d = math.hypot(wps[-1][0] - pts[k][0], wps[-1][1] - pts[k][1])
+            status = "ARRIVED" if (done_now and sc["passed"]) else ("RUNNING" if not done_now else "FAIL")
+            sc_col = (80, 245, 95) if status == "ARRIVED" else (0, 235, 255)
+            cv2.rectangle(canvas, (0, 0), (480, 44), (12, 14, 18), -1)
+            cv2.putText(canvas, f"{sc['id']} [{status}] t={sim_t:5.1f}s  dist={rem_d:5.1f}m", (10, 18),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.50, sc_col, 1, cv2.LINE_AA)
+            cv2.putText(canvas, f"hits={sc['wallHits']} rev={sc['reverses']}  (6x Speed | Lockpick {report['lockpickPassed']}/{report['lockpickTotal']})", (10, 36),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.41, (190, 200, 210), 1, cv2.LINE_AA)
+            tiles.append(canvas)
+        writer.write(np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:4])]))
+    writer.release()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as td:
+        main_swift = Path(td) / "main.swift"
+        main_swift.write_text(SIM_SWIFT, encoding="utf-8")
+        bin_path = Path(td) / "closed_loop_sim"
+        cmd = ["swiftc", "-O"] + [str(p) for p in SWIFT_SRCS] + [str(main_swift), "-o", str(bin_path)]
+        comp = subprocess.run(cmd, capture_output=True, text=True)
+        if comp.returncode != 0:
+            print("SIM COMPILE FAILED:\n", comp.stderr)
+            sys.exit(1)
+        run = subprocess.run([str(bin_path)], capture_output=True, text=True)
+        if run.returncode != 0:
+            print("RUN FAILED:\n", run.stderr)
+            sys.exit(1)
+        rep = json.loads(run.stdout)
+        out_img = ROOT / "logs" / "tuning_proofs" / "sim_driving_trajectories.png"
+        out_vid = ROOT / "logs" / "tuning_proofs" / "sim_driving_closed_loop.mp4"
+        plot_trajectories(rep, out_img)
+        render_sim_video(rep, out_vid)
+
+        print("=" * 78)
+        print("PS5AIStudio 閉環物理模擬器報告（100 輪隨機兩階段偷車 ＋ 4 大市區開車關卡）")
+        print("=" * 78)
+        lp_ok = rep["lockpickPassed"] == rep["lockpickTotal"]
+        print(f"{'✅ [PASS]' if lp_ok else '❌ [FAIL]'} SIM_LP 100 輪隨機角度偷車（長按 △ 0.85s → 階段1解鎖 → 關門 → 階段2點火 → 發動）")
+        print(f"    細節：{rep['lockpickPassed']}/{rep['lockpickTotal']} 成功，平均耗時 {rep['lockpickAvgSec']:.2f}s / 台")
+        d_pass = 0
+        for sc in rep["driving"]:
+            if sc["passed"]:
+                d_pass += 1
+            print(f"{'✅ [PASS]' if sc['passed'] else '❌ [FAIL]'} {sc['id']} {sc['title']}")
+            print(f"    細節：{sc['detail']}")
+        print("-" * 78)
+        print(f"軌跡圖已輸出：{out_img}")
+        print(f"動畫片已輸出：{out_vid}")
+        print(f"總計：偷車 {rep['lockpickPassed']}/{rep['lockpickTotal']}｜開車 {d_pass}/{len(rep['driving'])}")
+        print("=" * 78)
+        sys.exit(0 if (lp_ok and d_pass == len(rep["driving"])) else 1)

@@ -597,19 +597,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             let lxCmd = Int16((errX * 26000.0).rounded())
             let rxCmd = Int16((errX * 16000.0).rounded())
             // Release × sprint once within ~6m (car.w >= 0.16) so Jason NEVER parkour-vaults onto the car hood/roof!
+            // NOTE: Never press R1 next to a parked car (in GTA 6, R1 near a vehicle snaps Jason into crouch-cover!).
             let runNow = (car.w < 0.16) && ((sprintCounter % 18) < 13)
-            // Pulse R1 (0.35s, 8s cooldown) while approaching a mid-range parked car to scan its resale value!
-            if car.w >= 0.14 && car.w < 0.28 && abs(car.cx - 0.50) <= 0.25 && (input.nowTs - lastR1ScanAt) >= 8.0 {
-                lastR1ScanAt = input.nowTs
-                r1ScanHoldUntil = input.nowTs + 0.35
-            }
-            let scanR1Now = input.nowTs < r1ScanHoldUntil
             return Output(
                 lx: lxCmd, ly: -30000, rx: rxCmd, ry: 0,
-                holdCross: runNow, holdR1: scanR1Now, phase: .findCar,
-                statusZh: scanR1Now
-                    ? "🔍 [Clean] R1 掃描車輛價值並逼近 (w=\(Int(car.w * 100))%)"
-                    : "🏃 [Clean] 鎖定車輛逼近 (w=\(Int(car.w * 100))%, err=\(String(format: "%+.2f", errX)))"
+                holdCross: runNow, holdR1: false, phase: .findCar,
+                statusZh: "🏃 [Clean] 鎖定車輛逼近 (w=\(Int(car.w * 100))%, err=\(String(format: "%+.2f", errX)))"
             )
         }
 

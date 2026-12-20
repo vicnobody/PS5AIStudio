@@ -1600,7 +1600,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
     public func startProofRecording(durationSec: Int = 20) {
         guard !isRecordingProofVideo else { return }
-        let clampedDur = max(5, min(105, durationSec))
+        let clampedDur = max(5, min(240, durationSec))
         let filename = AITuningStore.makeProofFilename()
         guard let url = AITuningStore.proofFileURL(projectDir: resolvedProjectDir(), filename: filename) else { return }
         guard proofRecorder.start(outputURL: url, width: 854, height: 480) else {
@@ -2021,7 +2021,7 @@ public final class NativePS5StudioModel: ObservableObject {
             stopProofRecording()
         }
         if autoRecordProofOnStartAI {
-            startProofRecording(durationSec: min(105, Int(limitSec) + 2))
+            startProofRecording(durationSec: (v2GoalMode == "sell_car") ? 240 : min(105, Int(limitSec) + 2))
         }
 
         aiLoopTask?.cancel()
