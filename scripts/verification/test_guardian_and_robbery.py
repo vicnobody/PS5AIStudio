@@ -2528,6 +2528,27 @@ do {
     results.append(TestRes(id: "C53", title: "副駕駛座「換座位→」自動按右滑入駕駛座＋低矮樹籬 (L15/C50/R15%) 退步轉向脫困", passed: ok, detail: "dpadRight=\(sawDpadRight) hedgeEsc=\(hedgeOK)(ly:\(oHedge.ly),rx:\(oHedge.rx))"))
 }
 
+// =========================================================================
+// C54: Locked-Car White (R) Ring Auto-Entry After 1.12s △ Hold (Zero-Glow Until R Sweeps)
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    let closeCar = CleanSellCarController.VehicleBox(x: 0.20, y: 0.38, w: 0.65, h: 0.52, confidence: 0.90)
+    var enteredUnlock = false
+    for i in 0..<25 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 10.0 + Double(i) * 0.1, dt: 0.1, vehicles: [closeCar],
+            characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.50,
+            vlmObservation: "站在車旁", ocrLines: [], depthOpenL: 0.80, depthOpenC: 0.10, depthOpenR: 0.25,
+            frontCollisionRisk: false, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.phase == .unlockDoor { enteredUnlock = true; break }
+    }
+    results.append(TestRes(id: "C54", title: "近距離長按 △ 定格車窗（白色(R)鎖環啟動前無粉紅光）→ 自動切入階段1 (R) 掃描解鎖", passed: enteredUnlock, detail: "enteredUnlock=\(enteredUnlock)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

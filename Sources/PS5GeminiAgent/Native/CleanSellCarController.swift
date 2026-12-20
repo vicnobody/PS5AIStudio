@@ -303,6 +303,8 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var lockpickHoldUntil: TimeInterval = 0
     private var boardingWaitUntil: TimeInterval = 0
     private var boardingDoorStillAcc: Double = 0
+    private var frozenDoorLockAcc: Double = 0
+    private var lastFrozenLockpickProbeAt: TimeInterval = -999.0
     private var triangleAttemptsOnCar: Int = 0
     private var blacklistedSectors: [(cx: Double, expiresAt: TimeInterval)] = []
     private var cameraLiftUntil: TimeInterval = 0
@@ -811,8 +813,22 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
             if input.motionEnergy < 0.008 && !keepTrianglePressed {
                 boardingDoorStillAcc += dt
+                let atCloseDoor = standingOut && input.vehicles.contains(where: { $0.w >= 0.48 && $0.y2 >= 0.65 })
+                if atCloseDoor && boardingDoorStillAcc >= 0.55 {
+                    // Live C54 fix: after 1.12s △ hold next to a locked car, GTA 6 freezes Jason at the window with a white (R) lockpick ring
+                    // (glow stays 0.0 until (R) sweeps to the sweet spot!). Immediately enter `.unlockDoor` to sweep (R) 360°!
+                    boardingWaitUntil = 0
+                    boardingDoorStillAcc = 0
+                    lastFrozenLockpickProbeAt = input.nowTs
+                    enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                    return Output(
+                        phase: .unlockDoor,
+                        statusZh: "🔓 [Clean] 長按 △ 後定格車窗（已開啟白色(R)鎖環）→ 立即進入階段1 (R) 掃描解鎖",
+                        isLockpicking: true
+                    )
+                }
                 if boardingDoorStillAcc >= 1.6 {
-                    // Stood motionless with no boarding animation and no lock ring -> exit wait early so we walk closer immediately!
+                    // Stood motionless with no boarding animation and no close car -> exit wait early so we walk closer immediately!
                     boardingWaitUntil = 0
                     boardingDoorStillAcc = 0
                 }
@@ -825,6 +841,26 @@ public final class CleanSellCarController: @unchecked Sendable {
                 statusZh: keepTrianglePressed ? "🚗 [Clean] 穩定按住 △ (0.22s) 觸發上車" : "🚗 [Clean] 等待上車/解鎖動畫中",
                 intentStage: .approachCarDoor
             )
+        }
+
+        // Frozen-in-lockpick recovery (C54): if standing completely motionless right at a huge close car (`w >= 0.55`)
+        // for >= 1.5s (e.g. AI restarted while already inside GTA 6's white (R) lockpick ring), sweep (R) immediately!
+        if standingOut && input.motionEnergy < 0.008 && input.nowTs >= walkAwayUntil
+            && input.vehicles.contains(where: { $0.w >= 0.55 && $0.y2 >= 0.65 })
+            && (input.nowTs - lastFrozenLockpickProbeAt) >= 12.0 {
+            frozenDoorLockAcc += dt
+            if frozenDoorLockAcc >= 1.5 {
+                frozenDoorLockAcc = 0
+                lastFrozenLockpickProbeAt = input.nowTs
+                enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                return Output(
+                    phase: .unlockDoor,
+                    statusZh: "🔓 [Clean] 偵測定格於車門解鎖環 → 接管進入階段1 (R) 掃描解鎖",
+                    isLockpicking: true
+                )
+            }
+        } else {
+            frozenDoorLockAcc = 0
         }
 
         // Prune 5-second rolling spatial memory of recently seen vehicles!
