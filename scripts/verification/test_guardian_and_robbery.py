@@ -2751,6 +2751,33 @@ do {
     results.append(TestRes(id: "C62", title: "防撞柱/圍籬隔車卡死脫困：逼近中距離車輛 (w=21%) 遭前障阻擋 2.2s 自動封鎖扇區並退步轉向開闊側繞開", passed: brokeOut, detail: "brokeOut=\(brokeOut)"))
 }
 
+// =========================================================================
+// C63: Never Re-Hotwire / Abandon Sellable Car After VLMMapSearch Resume
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 100.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.48, w: 0.40, h: 0.44, confidence: 0.88)
+    var enteredHotwire = false
+    for i in 0..<80 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 100.0 + Double(i) * 0.1, dt: 0.1, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "[driving] 白色皮卡車停在馬路上", ocrLines: [],
+            depthOpenL: 0.45, depthOpenC: 0.18, depthOpenR: 0.72, frontCollisionRisk: true,
+            motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: true, gpsNearOffset: 0.10,
+            gpsFarOffset: 0.10, gpsDistanceMeters: 800.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.10,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.phase == .startEngine || o.isLockpicking { enteredHotwire = true; break }
+    }
+    let sessSrc = (try? String(contentsOfFile: "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/Sources/PS5GeminiAgent/Native/NativeChiakiSession.swift", encoding: .utf8)) ?? ""
+    let legacyGated = sessSrc.contains("v2GoalMode == \"sell_car\" && cleanSellCarController.phase == .driveToDropOff")
+    let resumeCoversStartEngine = sessSrc.contains("cleanSellCarController.phase == .driveToDropOff || cleanSellCarController.phase == .startEngine")
+    let ok = !enteredHotwire && legacyGated && resumeCoversStartEngine
+    results.append(TestRes(id: "C63", title: "地圖標記完成後絕不誤退回點火棄車：舊版自動搜圖限 driveToDropOff 觸發，且恢復駕駛立即鎖定引擎已發動", passed: ok, detail: "noHotwire=\(!enteredHotwire) legacyGated=\(legacyGated) coversStart=\(resumeCoversStartEngine)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

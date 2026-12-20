@@ -3980,7 +3980,8 @@ public final class NativePS5StudioModel: ObservableObject {
 
         let filteredRobDistM = robGPSFilter.update(rawDistM: lastANE.gpsDistanceMeters, now: nowTick)
         if isAIRunning && !isHumanTakingOver && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6
-            && v2GoalMode == "sell_car" && !cashGoalReached && vehicleEval.confirmedDriving
+            && v2GoalMode == "sell_car" && cleanSellCarController.phase == .driveToDropOff
+            && !cashGoalReached && vehicleEval.confirmedDriving
             && (nowTick - curriculumRunStartTime) >= 6.0
             && (curriculumEngineStarted || seatedIdleNoMoveSec >= 1.5)
             && hudWantedStars == 0 {
@@ -7370,7 +7371,8 @@ public final class NativePS5StudioModel: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isConnected else { return }
         mapSearchTask?.cancel()
-        let wasCleanDrivingBeforeMap = (v2GoalMode == "sell_car" && cleanSellCarController.phase == .driveToDropOff)
+        let wasCleanDrivingBeforeMap = (v2GoalMode == "sell_car"
+            && (cleanSellCarController.phase == .driveToDropOff || cleanSellCarController.phase == .startEngine))
         let shouldAutoResumeAI = resumeAIOnFinish && isAIRunning
         if isAIRunning { stopAI(cancelMapSearch: false) }
 

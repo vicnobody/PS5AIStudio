@@ -472,6 +472,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     public func resumeDrivingAfterMap(nowTs: TimeInterval, waypointConfirmed: Bool = false) {
         phase = .driveToDropOff
         phaseStartedAt = nowTs
+        engineConfirmedRunning = true
         inCarConfirmAcc = 2.0
         onFootConfirmAcc = 0
         reverseActive = false
