@@ -2190,6 +2190,55 @@ do {
     results.append(TestRes(id: "C43", title: "高速 60-80km/h BEV 動態避障＋RWD Kamm 循跡防打滑（直線全油門＋過彎限扭）", passed: ok, detail: String(format: "shift=%+.2fm clr=%.2fm straightPeakR2=%d tightTurnR2=%d", planHS.avoidShiftM, planHS.minClearanceM, straightPeakR2, tightTurnR2)))
 }
 
+// =========================================================================
+// C45: Top Compass Strip 60Hz Police Direction + Cyan Waypoint Detector
+// =========================================================================
+do {
+    let w = 640, h = 360, bpr = w * 4
+    // 1. Clean Miami blue sky -> MUST report zero police false positives & zero waypoint false positives
+    var skyBuf = [UInt8](repeating: 0, count: h * bpr)
+    for y in 0..<h {
+        for x in 0..<w {
+            let off = y * bpr + x * 4
+            skyBuf[off] = 225     // B
+            skyBuf[off + 1] = 175 // G
+            skyBuf[off + 2] = 135 // R
+            skyBuf[off + 3] = 255 // A
+        }
+    }
+    let skyRes = skyBuf.withUnsafeBufferPointer { ptr in
+        DrivingCVCore.analyzeTopCompassStrip(bgraBase: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr)
+    }
+
+    // 2. Paint bright red+blue police bearing bar on RIGHT side (x: 56%..68%, y: 2.8%..4.8%)
+    //    AND cyan GPS waypoint marker on LEFT side (x: 34%..38%, y: 4.8%..7.0%)
+    var alertBuf = skyBuf
+    for y in Int(Double(h) * 0.028)..<Int(Double(h) * 0.048) {
+        for x in Int(Double(w) * 0.56)..<Int(Double(w) * 0.62) {
+            let off = y * bpr + x * 4
+            alertBuf[off] = 30; alertBuf[off + 1] = 25; alertBuf[off + 2] = 240 // crimson red
+        }
+        for x in Int(Double(w) * 0.62)..<Int(Double(w) * 0.68) {
+            let off = y * bpr + x * 4
+            alertBuf[off] = 245; alertBuf[off + 1] = 65; alertBuf[off + 2] = 20 // siren blue
+        }
+    }
+    for y in Int(Double(h) * 0.048)..<Int(Double(h) * 0.070) {
+        for x in Int(Double(w) * 0.34)..<Int(Double(w) * 0.38) {
+            let off = y * bpr + x * 4
+            alertBuf[off] = 235; alertBuf[off + 1] = 225; alertBuf[off + 2] = 40 // cyan waypoint pin
+        }
+    }
+    let alertRes = alertBuf.withUnsafeBufferPointer { ptr in
+        DrivingCVCore.analyzeTopCompassStrip(bgraBase: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr)
+    }
+    let skyClean = !skyRes.policeDetected && !skyRes.waypointDetected
+    let policeOK = alertRes.policeDetected && alertRes.policeOffsetX >= 0.30 && alertRes.policeDirectionZh == "右側警力" && alertRes.policeEscapeSteerX <= -0.35
+    let wpOK = alertRes.waypointDetected && alertRes.waypointOffsetX <= -0.35
+    let ok = skyClean && policeOK && wpOK
+    results.append(TestRes(id: "C45", title: "螢幕上方指南針 ROI 60Hz 警察紅藍方位＋青色目標偵測（藍天零誤報＋右側警力自動反打左逃）", passed: ok, detail: String(format: "skyClean=%@ pol=%@(off=%+.2f,esc=%+.2f,%@) wp=%@(off=%+.2f)", "\(skyClean)", "\(alertRes.policeDetected)", alertRes.policeOffsetX, alertRes.policeEscapeSteerX, alertRes.policeDirectionZh, "\(alertRes.waypointDetected)", alertRes.waypointOffsetX)))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
@@ -2235,6 +2284,18 @@ with tempfile.TemporaryDirectory() as td:
         "title": "精簡 4-Stage 12 節點架構契約：預設關閉 Jev/CloudS3/Audio/Before-After，主迴圈精簡並啟用 BEV01 計數",
         "passed": bool(lean_defaults_ok and lean_graph_ok and lean_loop_ok),
         "detail": f"leanDefaults={lean_defaults_ok} leanGraph={lean_graph_ok} leanLoop={lean_loop_ok}",
+    })
+    # C46: Complete d1-omni purge (VLM-only lazy server + cleaned UI/session labels + top-compass UI crop)
+    srv_src = (ROOT / "local_d1" / "server.py").read_text(encoding="utf-8")
+    view_src = (NATIVE / "NativeStudioView.swift").read_text(encoding="utf-8")
+    srv_vlm_only = 'PRELOAD_D1_OMNI = os.environ.get("PRELOAD_D1_OMNI", "0")' in srv_src
+    sess_clean = 'model: String = "local-vlm-menu-only"' in sess_src
+    ui_clean = ("topCompassCropStrip" in view_src and "等待本地 d1-omni-600M" not in view_src and "⚡ Jev 600M" not in view_src)
+    data.append({
+        "id": "C46",
+        "title": "徹底清除 d1-omni 預載與 UI 殘留標籤 ＋ 啟用上方指南針即時截圖條",
+        "passed": bool(srv_vlm_only and sess_clean and ui_clean),
+        "detail": f"srvVlmOnly={srv_vlm_only} sessClean={sess_clean} uiClean={ui_clean}",
     })
     print("=" * 78)
     print("PS5AIStudio 守護迴圈／現金 OCR／VLM 地圖回歸測試報告（G1–G9）")

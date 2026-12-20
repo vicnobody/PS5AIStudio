@@ -155,7 +155,7 @@ private final class VideoContainerNSView: NSView {
 
 public struct NativeStudioView: View {
     @ObservedObject var model: NativePS5StudioModel
-    @State private var isSidebarVisible: Bool = true
+    @State private var isSidebarVisible: Bool = false // 決策節點 I/O 面板預設折疊，可隨時展開
     @State private var isActionsExpanded: Bool = false
     @State private var isEngineSectionExpanded: Bool = false
     @State private var isResourceChartExpanded: Bool = true
@@ -496,15 +496,19 @@ public struct NativeStudioView: View {
                     isSidebarVisible.toggle()
                 }
             } label: {
-                Image(systemName: isSidebarVisible ? "sidebar.right" : "sidebar.left")
-                    .font(.system(size: 12.5))
+                HStack(spacing: 4) {
+                    Image(systemName: isSidebarVisible ? "sidebar.right" : "sidebar.left")
+                        .font(.system(size: 11.5))
+                    Text("節點 I/O")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help(isSidebarVisible ? "收折右側欄" : "展開右側欄")
+            .help(isSidebarVisible ? "收折右側決策節點輸入/輸出面板" : "展開右側決策節點輸入/輸出面板")
         }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
         .background(Color(red: 0.06, green: 0.08, blue: 0.125))
         .clipped()
     }
@@ -789,7 +793,7 @@ public struct NativeStudioView: View {
             ZStack {
                 HardwareVideoLayerView(decoder: model.decoder, isActive: isPureTraining)
 
-                if !isPureTraining && showDrivingLaneHUD && model.isConnected {
+                if !isPureTraining && showDrivingLaneHUD && model.isConnected && !model.isPausedForVLM && model.activeBranch != .menuOCR {
                     DrivingHUDLaneOverlayView(model: model, alwaysShowInDebug: true)
                 }
 
@@ -1170,25 +1174,15 @@ public struct NativeStudioView: View {
                         target: "yolo"
                     )
                     HStack(spacing: 5) {
-                        Picker("", selection: $model.selectedLocalModelID) {
-                            Text("⚡ Jev 600M 8-bit").tag("LiquidAI/d1-omni-600M-MLX-8bit")
-                            Text("⚡ Jev 2B 4-bit").tag("LiquidAI/d1-2B-MLX-4bit")
-                            Text("⚡ Jev 600M fp16").tag("LiquidAI/d1-omni-600M-MLX-fp16")
-                        }
-                        .labelsHidden()
-                        .disabled(model.isLocalModelInstalling)
+                        Text("🧠 選單 VLM 伺服器 (Qwen2.5-VL • d1-omni 已移除)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
 
-                        Text(model.isLocalModelServerOnline ? "🟢 運行中" : (model.isLocalModelInstalled ? "🟡 已裝" : "⚪ 未裝"))
+                        Text(model.isLocalModelServerOnline ? "🟢 運行中" : (model.isLocalModelInstalled ? "🟡 待命" : "⚪ 未裝"))
                             .font(.system(size: 9, weight: .bold))
                             .foregroundColor(model.isLocalModelServerOnline ? .green : (model.isLocalModelInstalled ? .yellow : .secondary))
-
-                        Button(model.isLocalModelInstalled ? "重裝" : "下載") {
-                            showLocalModelPanel = true
-                            model.installLocalModelTarget("jev")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .disabled(model.isLocalModelInstalling)
 
                         if model.isLocalModelInstalled && !model.isLocalModelInstalling {
                             Button(model.isLocalModelServerOnline ? "🔄" : "▶️") {
@@ -1642,11 +1636,6 @@ public struct NativeStudioView: View {
             // 2. Fixed-Height 3-Box Decision Node Inspector (Input / Output / Next Nodes — fills 100% remaining height with ZERO jitter!)
             JevDecisionFlowGraphView(model: model, inspectorOnly: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider().background(Color.white.opacity(0.10))
-
-            // 3. Compact CPU / GPU / ANE / MEM Trace Panel pinned at bottom of Right Sidebar
-            SystemResourceChartPanelView(model: model, isExpanded: $isResourceChartExpanded)
         }
         .background(Color(red: 0.06, green: 0.08, blue: 0.125))
     }
@@ -1996,8 +1985,8 @@ private struct JevDebugInspectorSheet: View {
     // Clean Debug defaults: Game Video (left) + Model Outputs (right) full-bleed hero row, with full-height Decision Tree below.
     @State private var showGameVideo: Bool = true
     @State private var showCVOverlay: Bool = true
-    @State private var showLaneOverlay: Bool = true
-    @State private var showYoloOverlay: Bool = true
+    @State private var showLaneOverlay: Bool = false
+    @State private var showYoloOverlay: Bool = false
     @State private var showModelOutputsPanel: Bool = true
     @State private var showFlowGraph: Bool = true
     @State private var showIntentChainPanel: Bool = true
@@ -2498,26 +2487,24 @@ private struct JevDebugInspectorSheet: View {
                         HStack(alignment: .top, spacing: 10) {
                             detectedObjectsCard(stacked: false)
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("🖼️ CV 截圖（Depth3D 熱力圖 ＋ 右上角 HUD 裁切）")
+                                Text("🖼️ CV 截圖（Depth3D ＋ 上方指南針/警力方位 ＋ 右上角 HUD）")
                                     .font(.system(size: 11.5, weight: .bold))
                                     .foregroundColor(.cyan)
                                 HStack(alignment: .top, spacing: 8) {
                                     depthHeatmapCard
                                         .frame(maxWidth: .infinity)
                                     VStack(alignment: .leading, spacing: 4) {
+                                        topCompassCropStrip
                                         topRightHUDCropStrip
-                                        Text(String(format: "🔴 鎖環紅光: %.2f%% • 🟪 □脈衝: %.2f%%", model.lastDirectCV.redGlowRatio * 100, model.lastDirectCV.squarePinkRatio * 100))
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundColor(.secondary)
-                                        Text("🌤️ 天空 \(Int(model.lastDirectCV.skyRatio * 100))% • ⏱️ 慢動作 \(model.lastDirectCV.isSlowMoDesaturated ? "是" : "否") • 🚨 警燈 \(model.lastDirectCV.policeAlert ? "有" : "無")")
-                                            .font(.system(size: 9.5, design: .monospaced))
+                                        Text(String(format: "🔴 鎖環紅光: %.2f%% • 🟪 □脈衝: %.2f%% • 🚨 警燈: %@", model.lastDirectCV.redGlowRatio * 100, model.lastDirectCV.squarePinkRatio * 100, model.lastDirectCV.policeAlert ? "有" : "無"))
+                                            .font(.system(size: 9.2, design: .monospaced))
                                             .foregroundColor(model.lastDirectCV.policeAlert ? .red : .secondary)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
                             .padding(10)
-                            .frame(maxWidth: .infinity, minHeight: 170, maxHeight: 170, alignment: .topLeading)
+                            .frame(maxWidth: .infinity, minHeight: 224, maxHeight: 224, alignment: .topLeading)
                             .background(Color.white.opacity(0.05))
                             .cornerRadius(8)
                             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cyan.opacity(0.28)))
@@ -2525,24 +2512,18 @@ private struct JevDebugInspectorSheet: View {
                     }
                 }
             case .vlmLiveIO:
-                movableDebugPanel(id: .vlmLiveIO, title: "🧠 VLM 即時輸出（🧠 Meta 獨立畫面 ＋ ⚡ 本地 Jev ＋ ☁️ 雲端 VLM）", isExpanded: $showJevIO, tint: .green) {
+                movableDebugPanel(id: .vlmLiveIO, title: "🧠 選單 VLM 即時輸出（純選單/地圖代理 • 已移除 d1-omni）", isExpanded: $showJevIO, tint: .green) {
                     HStack(alignment: .top, spacing: 8) {
                         liveSnapshotCard(
-                            title: "🧠 Meta VLM 獨立畫面 (\(model.metaVLMDebugHistory.count))",
+                            title: "🧠 選單專屬 VLM (\(model.metaVLMDebugHistory.count))",
                             snapshot: model.lastMetaVLMSnapshot,
-                            emptyText: "等待 Meta VLM（本地或雲端）回傳獨立高解析畫面與目標建議...",
+                            emptyText: "選單/地圖時啟動本地 VLM（遊戲中靜默不干擾 S0）...",
                             tint: .cyan
-                        )
-                        liveSnapshotCard(
-                            title: "⚡ 本地 Jev (\(model.localJevDebugHistory.count))",
-                            snapshot: model.localJevDebugHistory.first,
-                            emptyText: "等待本地 d1-omni-600M (127.0.0.1:8787) 回傳...",
-                            tint: .green
                         )
                         liveSnapshotCard(
                             title: "☁️ 雲端 VLM (\(model.cloudDebugHistory.count))",
                             snapshot: model.cloudDebugHistory.first,
-                            emptyText: model.isMetaAgentEnabled ? "等待 Google Cloud API / Meta 回傳..." : "🧠 Meta 已暫停（歷史紀錄保留於此）",
+                            emptyText: model.isMetaAgentEnabled ? "等待 Google Cloud API / Meta 回傳..." : "已關閉（精簡純本地模式）",
                             tint: .purple
                         )
                     }
@@ -2654,114 +2635,212 @@ private struct JevDebugInspectorSheet: View {
         )
     }
 
+    /// Layout A — Tesla FSD Cockpit:
+    /// - Left Column (~60% width): Pixel-tight 16:9 Game Video (ZERO black bars!) stacked cleanly above 6-Stage Decision Tree.
+    /// - Right Column (~40% width, FULL 100% height): 4-Row Telemetry Tower (Intent LEDs -> BEV+Gamepad+Depth3D -> Perception+Objects -> Full-Width xPU 60f).
     private func liveOverviewTab(showAllInOneExtras: Bool) -> some View {
         let showVideo = isPanelVisible(.gameVideo) && showGameVideo
         let showModels = isPanelVisible(.modelOutputs)
-        let showHeroRow = showVideo || showModels
         let lowerPanelIDs = panelOrder.filter { id in
             id != .gameVideo && id != .modelOutputs && isPanelVisible(id) && (id != .splitTimeline || showAllInOneExtras)
         }
         let isPureFullHeightFlowGraph = (lowerPanelIDs == [.flowGraph])
+        let hasLeftColumn = showVideo || !lowerPanelIDs.isEmpty
 
         return GeometryReader { geo in
             let totalW = max(320, geo.size.width)
             let totalH = max(320, geo.size.height)
-            let toggleBarH: CGFloat = 26
-            let chainStripH: CGFloat = 52
-            let splitterH: CGFloat = (showHeroRow && !lowerPanelIDs.isEmpty) ? 7 : 0
-            let availContentH = max(240, totalH - toggleBarH - chainStripH - splitterH)
-            let clampedHeroH: CGFloat = lowerPanelIDs.isEmpty
-                ? availContentH
-                : min(max(170, heroRowHeight), max(170, availContentH - 150))
+            let toggleBarH: CGFloat = 24
+            let availContentH = max(240, totalH - toggleBarH)
+            let vSplitW: CGFloat = (hasLeftColumn && showModels) ? 5 : 0
+            let defaultLeftRatio: CGFloat = 0.59
+            let minLeftW = max(340, totalW * 0.44)
+            let maxLeftW = max(minLeftW, totalW * 0.72)
+            let leftW: CGFloat = {
+                if !hasLeftColumn { return 0 }
+                if !showModels { return totalW }
+                let ratio = heroLeftWidthRatio > 0 ? heroLeftWidthRatio : defaultLeftRatio
+                return min(maxLeftW, max(minLeftW, floor(totalW * ratio)))
+            }()
+            let rightW: CGFloat = showModels ? max(280, totalW - leftW - vSplitW) : 0
+
+            // Compute exact 16:9 height from leftW so there are ZERO top/bottom black letterbox bars!
+            let exact16x9H = floor(leftW * 9.0 / 16.0)
+            let hSplitH: CGFloat = (showVideo && !lowerPanelIDs.isEmpty) ? 6 : 0
+            let maxVideoH = lowerPanelIDs.isEmpty ? availContentH : max(180, availContentH - 180 - hSplitH)
+            let clampedVideoH: CGFloat = {
+                if !showVideo { return 0 }
+                if lowerPanelIDs.isEmpty { return availContentH }
+                // Default to exact 16:9 fit; if user dragged custom heroRowHeight, respect within safe bounds
+                let targetH = (heroRowHeight > 0 && abs(heroRowHeight - 310) > 2) ? heroRowHeight : exact16x9H
+                return min(maxVideoH, max(180, targetH))
+            }()
 
             VStack(spacing: 0) {
                 panelToggleBar(showJevIOToggle: showAllInOneExtras)
                     .frame(height: toggleBarH)
 
-                liveActionChainStrip
-                    .frame(width: totalW, height: chainStripH)
-
-                if showHeroRow {
-                    heroVideoAndModelsRow(
-                        showVideo: showVideo,
-                        showModels: showModels,
-                        totalWidth: totalW,
-                        rowHeight: clampedHeroH
-                    )
-                    .frame(width: totalW, height: clampedHeroH)
-                    .clipped()
-                }
-
-                if showHeroRow && !lowerPanelIDs.isEmpty {
-                    // Draggable Horizontal Height Splitter
-                    ZStack {
-                        Rectangle()
-                            .fill(isHoveringHeightSplitter || heroHeightDragBase != nil
-                                  ? Color.cyan.opacity(0.32)
-                                  : Color.white.opacity(0.08))
-                        Capsule()
-                            .fill(isHoveringHeightSplitter || heroHeightDragBase != nil
-                                  ? Color.cyan
-                                  : Color.white.opacity(0.35))
-                            .frame(width: 48, height: 3)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: splitterH, maxHeight: splitterH)
-                    .contentShape(Rectangle())
-                    .help("上下拖曳調整遊戲畫面與模型輸出高度（雙擊重設）")
-                    .onHover { hovering in
-                        if hovering && !isHoveringHeightSplitter {
-                            isHoveringHeightSplitter = true
-                            NSCursor.resizeUpDown.push()
-                        } else if !hovering && isHoveringHeightSplitter {
-                            isHoveringHeightSplitter = false
-                            NSCursor.pop()
-                        }
-                    }
-                    .onDisappear {
-                        if isHoveringHeightSplitter {
-                            isHoveringHeightSplitter = false
-                            NSCursor.pop()
-                        }
-                    }
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            heroRowHeight = 310
-                            heroLeftWidthRatio = 0
-                        }
-                        UserDefaults.standard.set(Double(310), forKey: "ps5aistudio.heroRowHeight")
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 1)
-                            .onChanged { value in
-                                if heroHeightDragBase == nil {
-                                    heroHeightDragBase = clampedHeroH
+                HStack(spacing: 0) {
+                    // LEFT COLUMN (~59%): Edge-to-Edge 16:9 Game Video + 6-Stage Decision Tree directly below
+                    if hasLeftColumn {
+                        VStack(spacing: 0) {
+                            if showVideo {
+                                ZStack {
+                                    Color.black
+                                    HardwareVideoLayerView(decoder: model.decoder, isActive: true)
+                                        .clipped()
+                                    if (showLaneOverlay || showYoloOverlay) && !model.isPausedForVLM && model.activeBranch != .menuOCR {
+                                        DrivingHUDLaneOverlayView(
+                                            model: model,
+                                            alwaysShowInDebug: showLaneOverlay,
+                                            showLaneLayer: showLaneOverlay,
+                                            showYoloLayer: showYoloOverlay
+                                        )
+                                    }
                                 }
-                                let nextH = (heroHeightDragBase ?? clampedHeroH) + value.translation.height
-                                heroRowHeight = min(max(170, nextH), max(170, availContentH - 150))
+                                .frame(width: leftW, height: clampedVideoH)
+                                .background(Color.black)
+                                .clipped()
                             }
-                            .onEnded { _ in
-                                heroHeightDragBase = nil
-                                UserDefaults.standard.set(Double(heroRowHeight), forKey: "ps5aistudio.heroRowHeight")
-                            }
-                    )
-                }
 
-                if isPureFullHeightFlowGraph {
-                    // Full-bleed 100% width & remaining height 6-Stage Decision Tree
-                    JevDecisionFlowGraphView(model: model, fillHeight: true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if !lowerPanelIDs.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(lowerPanelIDs) { panelID in
-                                renderOrderedPanel(panelID, showAllInOneExtras: showAllInOneExtras)
+                            if showVideo && !lowerPanelIDs.isEmpty {
+                                // Draggable Horizontal Height Splitter (double-click snaps to exact 16:9 zero-black-bar height)
+                                ZStack {
+                                    Rectangle()
+                                        .fill(isHoveringHeightSplitter || heroHeightDragBase != nil
+                                              ? Color.cyan.opacity(0.36)
+                                              : Color.white.opacity(0.08))
+                                    Capsule()
+                                        .fill(isHoveringHeightSplitter || heroHeightDragBase != nil
+                                              ? Color.cyan
+                                              : Color.white.opacity(0.35))
+                                        .frame(width: 48, height: 2.5)
+                                }
+                                .frame(width: leftW, height: hSplitH)
+                                .contentShape(Rectangle())
+                                .help("上下拖曳調整遊戲畫面與決策樹高度（雙擊回復精準 16:9 無黑邊）")
+                                .onHover { hovering in
+                                    if hovering && !isHoveringHeightSplitter {
+                                        isHoveringHeightSplitter = true
+                                        NSCursor.resizeUpDown.push()
+                                    } else if !hovering && isHoveringHeightSplitter {
+                                        isHoveringHeightSplitter = false
+                                        NSCursor.pop()
+                                    }
+                                }
+                                .onDisappear {
+                                    if isHoveringHeightSplitter {
+                                        isHoveringHeightSplitter = false
+                                        NSCursor.pop()
+                                    }
+                                }
+                                .onTapGesture(count: 2) {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        heroRowHeight = 310 // sentinel for exact 16:9 auto-fit
+                                    }
+                                    UserDefaults.standard.set(Double(310), forKey: "ps5aistudio.heroRowHeight")
+                                }
+                                .gesture(
+                                    DragGesture(minimumDistance: 1)
+                                        .onChanged { value in
+                                            if heroHeightDragBase == nil {
+                                                heroHeightDragBase = clampedVideoH
+                                            }
+                                            let nextH = (heroHeightDragBase ?? clampedVideoH) + value.translation.height
+                                            heroRowHeight = min(maxVideoH, max(180, nextH))
+                                        }
+                                        .onEnded { _ in
+                                            heroHeightDragBase = nil
+                                            UserDefaults.standard.set(Double(heroRowHeight), forKey: "ps5aistudio.heroRowHeight")
+                                        }
+                                )
+                            }
+
+                            if isPureFullHeightFlowGraph {
+                                JevDecisionFlowGraphView(model: model, fillHeight: true)
+                                    .frame(width: leftW, height: max(120, availContentH - clampedVideoH - hSplitH))
+                            } else if !lowerPanelIDs.isEmpty {
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(lowerPanelIDs) { panelID in
+                                            renderOrderedPanel(panelID, showAllInOneExtras: showAllInOneExtras)
+                                        }
+                                    }
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 4)
+                                }
+                                .frame(width: leftW, height: max(120, availContentH - clampedVideoH - hSplitH))
                             }
                         }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 4)
+                        .frame(width: leftW, height: availContentH, alignment: .top)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // Draggable Vertical Width Splitter between Left Cockpit & Right Telemetry Tower
+                    if hasLeftColumn && showModels {
+                        ZStack {
+                            Rectangle()
+                                .fill(isHoveringWidthSplitter || heroWidthDragBase != nil
+                                      ? Color.cyan.opacity(0.45)
+                                      : Color.white.opacity(0.09))
+                            Capsule()
+                                .fill(isHoveringWidthSplitter || heroWidthDragBase != nil
+                                      ? Color.cyan
+                                      : Color.white.opacity(0.32))
+                                .frame(width: 2, height: 40)
+                        }
+                        .frame(width: vSplitW, height: availContentH)
+                        .contentShape(Rectangle())
+                        .help("左右拖曳調整主畫面與右側情報塔寬度（雙擊回復 59/41 黃金比例）")
+                        .onHover { hovering in
+                            if hovering && !isHoveringWidthSplitter {
+                                isHoveringWidthSplitter = true
+                                NSCursor.resizeLeftRight.push()
+                            } else if !hovering && isHoveringWidthSplitter {
+                                isHoveringWidthSplitter = false
+                                NSCursor.pop()
+                            }
+                        }
+                        .onDisappear {
+                            if isHoveringWidthSplitter {
+                                isHoveringWidthSplitter = false
+                                NSCursor.pop()
+                            }
+                        }
+                        .onTapGesture(count: 2) {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                heroLeftWidthRatio = 0
+                                heroRowHeight = 310
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 1)
+                                .onChanged { value in
+                                    if heroWidthDragBase == nil {
+                                        heroWidthDragBase = leftW
+                                    }
+                                    let nextW = (heroWidthDragBase ?? leftW) + value.translation.width
+                                    let clamped = min(maxLeftW, max(minLeftW, nextW))
+                                    heroLeftWidthRatio = clamped / max(1, totalW)
+                                }
+                                .onEnded { _ in
+                                    heroWidthDragBase = nil
+                                }
+                        )
+                    }
+
+                    // RIGHT COLUMN (~41%, FULL 100% HEIGHT): Tesla FSD Telemetry Tower
+                    if showModels {
+                        ModelOutputsAndLayersPanel(
+                            model: model,
+                            showLaneOverlay: $showLaneOverlay,
+                            showYoloOverlay: $showYoloOverlay,
+                            showDepthSidePanel: $showCVOverlay,
+                            compactSideMode: true
+                        )
+                        .frame(width: rightW, height: availContentH)
+                    }
                 }
+                .frame(width: totalW, height: availContentH, alignment: .topLeading)
             }
             .frame(width: totalW, height: totalH, alignment: .topLeading)
         }
@@ -2791,10 +2870,10 @@ private struct JevDebugInspectorSheet: View {
                     Color.black
                     HardwareVideoLayerView(decoder: model.decoder, isActive: true)
                         .clipped()
-                    if showLaneOverlay || showYoloOverlay {
+                    if (showLaneOverlay || showYoloOverlay) && !model.isPausedForVLM && model.activeBranch != .menuOCR {
                         DrivingHUDLaneOverlayView(
                             model: model,
-                            alwaysShowInDebug: false,
+                            alwaysShowInDebug: showLaneOverlay,
                             showLaneLayer: showLaneOverlay,
                             showYoloLayer: showYoloOverlay
                         )
@@ -2870,10 +2949,10 @@ private struct JevDebugInspectorSheet: View {
                 Color.black
                 HardwareVideoLayerView(decoder: model.decoder, isActive: true)
                     .clipped()
-                if showLaneOverlay || showYoloOverlay {
+                if (showLaneOverlay || showYoloOverlay) && !model.isPausedForVLM && model.activeBranch != .menuOCR {
                     DrivingHUDLaneOverlayView(
                         model: model,
-                        alwaysShowInDebug: false,
+                        alwaysShowInDebug: showLaneOverlay,
                         showLaneLayer: showLaneOverlay,
                         showYoloLayer: showYoloOverlay
                     )
@@ -2905,32 +2984,35 @@ private struct JevDebugInspectorSheet: View {
             panelTogglePill("🧭 意圖鏈/除錯", isOn: panelVisibilityBinding(.intentChain), tint: .orange)
             panelTogglePill("🎛️ 模型/物件/CV", isOn: panelVisibilityBinding(.modelOutputs), tint: .mint)
             panelTogglePill("🧠 VLM輸出", isOn: panelVisibilityBinding(.vlmLiveIO), tint: .green)
+            Button {
+                let next = !model.fsdLiveHUDEnabled
+                model.setFSDLiveHUDEnabled(next)
+            } label: {
+                Text(model.fsdLiveHUDEnabled ? "🗺️ 環境模擬 ON" : "🗺️ 環境模擬")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(model.fsdLiveHUDEnabled ? .black : .white.opacity(0.82))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(model.fsdLiveHUDEnabled ? Color(red: 0.20, green: 0.95, blue: 0.65) : Color.white.opacity(0.08))
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+            .help("開啟/關閉右側 214×120 周邊環境與車道模擬器＋CLIP/ViT 感知（不遮擋主遊戲畫面）")
             if showJevIOToggle {
                 panelTogglePill("📜 歷史紀錄", isOn: panelVisibilityBinding(.splitTimeline), tint: .purple)
             }
             Spacer(minLength: 6)
-            if model.isConnected {
-                Text("\(model.streamFPS)/\(model.renderFPS) FPS")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundColor(model.renderFPS >= 50 ? .mint : (model.renderFPS >= 25 ? .yellow : .orange))
-                    .frame(width: 74)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.08))
-                    .cornerRadius(5)
-                    .help("串流收包 FPS / 實際 enqueue 渲染 FPS")
-            }
-            Text("Jev:\(model.localJevHealthStatus)")
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+            Text("VLM:\(model.localJevHealthStatus)")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                 .monospacedDigit()
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(width: 108, alignment: .leading)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Color.white.opacity(0.07))
-                .cornerRadius(5)
-            Button(model.isRecoveringLocalJev ? "修復中" : "🔄 Jev") {
+                .frame(maxWidth: 112, alignment: .leading)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.white.opacity(0.06))
+                .cornerRadius(4)
+            Button(model.isRecoveringLocalJev ? "修復中" : "🔄 VLM") {
                 model.restartLocalJevManually()
             }
             .buttonStyle(.bordered)
@@ -3274,6 +3356,98 @@ private struct JevDebugInspectorSheet: View {
     }
 
     /// Traditional CV Top-Right HUD crop preview + extracted status values (cash / ammo / timer / wanted).
+    private var topCompassCropStrip: some View {
+        let cv = model.lastDirectCV
+        let bearingStr: String = {
+            if !cv.compassCardinal.isEmpty && cv.compassHeadingDeg >= 0 {
+                return "\(cv.compassCardinal) \(Int(cv.compassHeadingDeg.rounded()))°"
+            }
+            if cv.compassHeadingDeg >= 0 { return "\(Int(cv.compassHeadingDeg.rounded()))°" }
+            return !cv.compassCardinal.isEmpty ? cv.compassCardinal : "--"
+        }()
+        let policeStr: String = {
+            guard cv.topCompassPoliceDetected else { return "無警力威脅" }
+            let side = cv.topCompassPoliceOffsetX <= -0.18 ? "左側" : (cv.topCompassPoliceOffsetX >= 0.18 ? "右側" : "正前方")
+            let esc = cv.topCompassPoliceOffsetX >= 0 ? "往左逃" : "往右逃"
+            return String(format: "🚨 %@ (%+.2f) → %@", side, cv.topCompassPoliceOffsetX, esc)
+        }()
+        let wpStr: String = cv.topCompassWaypointDetected
+            ? String(format: "🎯 目標 %+.2f", cv.topCompassWaypointOffsetX)
+            : "🎯 無上方標記"
+
+        return HStack(spacing: 8) {
+            ZStack {
+                if let crop = model.topCompassCropImage {
+                    Image(nsImage: NSImage(cgImage: crop, size: NSSize(width: crop.width, height: crop.height)))
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 172, height: 42)
+                        .clipped()
+                } else {
+                    Text("上方指南針截圖等待中...")
+                        .font(.system(size: 9.0))
+                        .foregroundColor(.secondary)
+                        .frame(width: 172, height: 42)
+                        .background(Color.black.opacity(0.45))
+                }
+
+                // Live center reticle + detected waypoint / police bearing pins
+                GeometryReader { g in
+                    let w = g.size.width
+                    let h = g.size.height
+                    Rectangle()
+                        .fill(Color.white.opacity(0.45))
+                        .frame(width: 1, height: h)
+                        .position(x: w * 0.5, y: h * 0.5)
+                    if cv.topCompassWaypointDetected {
+                        let wx = w * CGFloat(max(0.05, min(0.95, 0.5 + cv.topCompassWaypointOffsetX * 0.45)))
+                        Rectangle()
+                            .fill(Color.cyan)
+                            .frame(width: 2.5, height: h * 0.55)
+                            .position(x: wx, y: h * 0.65)
+                    }
+                    if cv.topCompassPoliceDetected {
+                        let px = w * CGFloat(max(0.05, min(0.95, 0.5 + cv.topCompassPoliceOffsetX * 0.45)))
+                        Capsule()
+                            .fill(Color.red)
+                            .frame(width: 12, height: 4.5)
+                            .overlay(Capsule().stroke(Color.blue, lineWidth: 1))
+                            .position(x: px, y: 6)
+                    }
+                }
+                .frame(width: 172, height: 42)
+                .allowsHitTesting(false)
+            }
+            .frame(width: 172, height: 42)
+            .background(Color.black)
+            .cornerRadius(5)
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(cv.topCompassPoliceDetected ? Color.red.opacity(0.85) : Color.cyan.opacity(0.55), lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text("🧭 上方指南針")
+                        .font(.system(size: 9.8, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Text(bearingStr)
+                        .font(.system(size: 9.2, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text(wpStr)
+                        .font(.system(size: 8.8, design: .monospaced))
+                        .foregroundColor(cv.topCompassWaypointDetected ? .cyan : .secondary)
+                }
+                Text(policeStr)
+                    .font(.system(size: 9.2, weight: cv.topCompassPoliceDetected ? .bold : .regular, design: .monospaced))
+                    .foregroundColor(cv.topCompassPoliceDetected ? .red : .secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(5)
+        .background(Color.black.opacity(0.28))
+        .cornerRadius(6)
+    }
+
     private var topRightHUDCropStrip: some View {
         HStack(spacing: 8) {
             if let crop = model.anePerceptor.latestTopRightHUDCrop() {
@@ -3333,10 +3507,10 @@ private struct JevDebugInspectorSheet: View {
                 // Zero-copy 60 FPS GPU AVSampleBufferDisplayLayer + optional user-controlled overlays
                 HardwareVideoLayerView(decoder: model.decoder, isActive: true)
                     .clipped()
-                if showLaneOverlay || showYoloOverlay {
+                if (showLaneOverlay || showYoloOverlay) && !model.isPausedForVLM && model.activeBranch != .menuOCR {
                     DrivingHUDLaneOverlayView(
                         model: model,
-                        alwaysShowInDebug: false,
+                        alwaysShowInDebug: showLaneOverlay,
                         showLaneLayer: showLaneOverlay,
                         showYoloLayer: showYoloOverlay
                     )

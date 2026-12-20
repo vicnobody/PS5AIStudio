@@ -216,6 +216,20 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         lock.withLock { latestAIImage }
     }
 
+    /// Crops the GTA 6 top-center compass strip (`x: 26%..74%, y: 1.5%..11.0%`) for live UI bearing & police direction inspection.
+    public func latestTopCompassCropCGImage() -> CGImage? {
+        guard let full = latestCGImage() else { return nil }
+        let fw = full.width, fh = full.height
+        guard fw >= 160, fh >= 90 else { return nil }
+        let rect = CGRect(
+            x: Int(Double(fw) * 0.26),
+            y: Int(Double(fh) * 0.015),
+            width: max(64, Int(Double(fw) * 0.48)),
+            height: max(20, Int(Double(fh) * 0.095))
+        )
+        return full.cropping(to: rect)
+    }
+
     public func latestPixelBuffer() -> CVPixelBuffer? {
         lock.withLock { latestBuffer }
     }
@@ -808,23 +822,43 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             }
         }
 
+        // 1c-2. Top Compass Bar Red/Blue Police Direction + Cyan Waypoint Bearing Scan (<0.08ms zero-copy)
+        let topCompassScan = DrivingCVCore.analyzeTopCompassStrip(
+            bgraBase: ptr,
+            width: w,
+            height: h,
+            bytesPerRow: bytesPerRow
+        )
+
         let gpsRes = gpsAcc.finalize()
         let gpsDetected = gpsRes.gpsDetected
         let nearOffset = gpsRes.nearOffset
         let farOffset = gpsRes.farOffset
         let curvature = abs(farOffset - nearOffset)
-        let policeAlert = (redAlert >= 4 && blueAlert >= 4)
-        let policeZoneRatio = miniTotalPixels > 0 ? Double(policeZonePixels) / Double(miniTotalPixels) : 0.0
-        let policeCentroidX = policeZonePixels >= 6 ? max(-1.0, min(1.0, policeSumX / Double(policeZonePixels))) : 0.0
+        let policeAlert = (redAlert >= 4 && blueAlert >= 4) || topCompassScan.policeDetected
+        let policeZoneRatio = max(
+            miniTotalPixels > 0 ? Double(policeZonePixels) / Double(miniTotalPixels) : 0.0,
+            topCompassScan.policeDetected ? topCompassScan.policeRatio : 0.0
+        )
+        let policeCentroidX = policeZonePixels >= 6
+            ? max(-1.0, min(1.0, policeSumX / Double(policeZonePixels)))
+            : (topCompassScan.policeDetected ? topCompassScan.policeOffsetX : 0.0)
         let policeCentroidY = policeZonePixels >= 6 ? max(-1.0, min(1.0, policeSumY / Double(policeZonePixels))) : 0.0
         let policeEscapeSteerX: Double = {
-            guard policeZonePixels >= 6 else { return 0.0 }
-            if abs(policeCentroidX) >= 0.12 {
-                // Steer strongly OPPOSITE to the red/blue police zone centroid!
-                return max(-1.0, min(1.0, -policeCentroidX * 1.45))
+            if policeZonePixels >= 6 {
+                let miniEsc: Double
+                if abs(policeCentroidX) >= 0.12 {
+                    miniEsc = max(-1.0, min(1.0, -policeCentroidX * 1.45))
+                } else {
+                    miniEsc = policeCentroidY < 0.25 ? (policeCentroidX >= 0 ? -0.85 : 0.85) : 0.0
+                }
+                if topCompassScan.policeDetected {
+                    return max(-1.0, min(1.0, miniEsc * 0.65 + topCompassScan.policeEscapeSteerX * 0.35))
+                }
+                return miniEsc
             }
-            // Police zone is dead-ahead: steer sharply away (+1 or -1 resolved by Depth openness in UnifiedS0FSMController)
-            return policeCentroidY < 0.25 ? (policeCentroidX >= 0 ? -0.85 : 0.85) : 0.0
+            // Early long-range police escape from top compass bar BEFORE police even enter minimap!
+            return topCompassScan.policeEscapeSteerX
         }()
 
         // 2. High-precision Center Lock-Ring & QTE Detector (44x32 Vice-City Neon-Pink Ring + PlayStation □ Square QTE
@@ -1745,7 +1779,12 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                 )
             },
             purePursuitBevLatM: ppRes.bevRoutePoints.map(\.latM),
-            purePursuitBevDistM: ppRes.bevRoutePoints.map(\.distM)
+            purePursuitBevDistM: ppRes.bevRoutePoints.map(\.distM),
+            topCompassPoliceDetected: topCompassScan.policeDetected,
+            topCompassPoliceOffsetX: topCompassScan.policeOffsetX,
+            topCompassPoliceRatio: topCompassScan.policeRatio,
+            topCompassWaypointDetected: topCompassScan.waypointDetected,
+            topCompassWaypointOffsetX: topCompassScan.waypointOffsetX
         )
     }
 

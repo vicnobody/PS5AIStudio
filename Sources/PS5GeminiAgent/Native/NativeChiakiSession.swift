@@ -49,7 +49,7 @@ public final class NativePS5StudioModel: ObservableObject {
     }
     @Published public var currentSituation: GameplaySituation = .roaming
     @Published public var currentSituationConfidence: Double = 0.0
-    @Published public var model: String = "local-d1-omni-600m"
+    @Published public var model: String = "local-vlm-menu-only"
     @Published public var paceSeconds: Double = 0.033 // 30 FPS target (options: 50/30/20/10/4 FPS)
     @Published public var isConnected: Bool = false
     @Published public var isConnecting: Bool = false
@@ -117,7 +117,9 @@ public final class NativePS5StudioModel: ObservableObject {
     private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
     private let cleanSellCarController = CleanSellCarController()
     @Published public var liveBEVLocalPlan: DrivingCVCore.BEVLocalPlan = .empty
+    @Published public var topCompassCropImage: CGImage? = nil
     private var lastBEVPlanPublishAt: TimeInterval = 0
+    private var lastTopCompassCropAt: TimeInterval = 0
     private var lastCleanSellCarTickAt: TimeInterval = 0
     private var lastSellCarDropOffMapAt: TimeInterval = 0
     private var sellCarNoRouteSince: TimeInterval = 0
@@ -642,11 +644,11 @@ public final class NativePS5StudioModel: ObservableObject {
             let online = await self.pingLocalJevHealth(timeoutSeconds: 1.5)
             self.isLocalModelServerOnline = online
             if online && self.missingLocalModelCount == 0 {
-                self.localJevHealthStatus = "🟢 全本機模型就緒（Jev + 3D + YOLO）"
+                self.localJevHealthStatus = "🟢 本地模型就緒（VLM + 3D + YOLO）"
             } else if online {
-                self.localJevHealthStatus = "🟡 本地 Jev 在線（尚缺 \(self.missingLocalModelCount) 個模型）"
+                self.localJevHealthStatus = "🟡 選單 VLM 在線（尚缺 \(self.missingLocalModelCount) 個模型）"
             } else if self.missingLocalModelCount == 0 {
-                self.localJevHealthStatus = "🟡 模型已全安裝（待啟動本地 Jev）"
+                self.localJevHealthStatus = "🟡 模型已全安裝（待啟動選單 VLM）"
             } else {
                 self.localJevHealthStatus = "⚪ 尚缺 \(self.missingLocalModelCount) 個本機模型"
             }
@@ -1133,7 +1135,7 @@ public final class NativePS5StudioModel: ObservableObject {
         enginePreset = preset
         switch preset {
         case .pureLocal:
-            model = "local-d1-omni-600m"
+            model = "local-vlm-menu-only"
             isMetaAgentEnabled = false
             cloudActionChunkLoopTask?.cancel()
             cloudActionChunkLoopTask = nil
@@ -1159,7 +1161,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 ? "🏠 已切換為「1. 精簡純本地」模式（Swift S0 + 統一 BEV + 選單專屬 VLM，零雲端費用）"
                 : "🏠 已切換為「1. 精簡純本地」模式（Swift S0 + 統一 BEV，零雲端費用）"
         case .localPlusCloud:
-            model = "local-d1-omni-600m"
+            model = "local-vlm-menu-only"
             cloudActionChunkLoopTask?.cancel()
             cloudActionChunkLoopTask = nil
             moduleToggles.enableLocalS1Jev = false
@@ -6033,6 +6035,12 @@ public final class NativePS5StudioModel: ObservableObject {
             lastBEVPlanPublishAt = nowTick
             liveBEVLocalPlan = bevPlanNow
         }
+        if isConnected && (nowTick - lastTopCompassCropAt) >= 0.20 {
+            lastTopCompassCropAt = nowTick
+            if let crop = decoder.latestTopCompassCropCGImage() {
+                topCompassCropImage = crop
+            }
+        }
 
         // --- SINGLE-OWNER 4-STATE CLEAN SELL-CAR CONTROLLER (Zero Multi-Layer Fighting!) ---
         // When `v2GoalMode == "sell_car"` is active during live gameplay, `CleanSellCarController` holds
@@ -8148,6 +8156,47 @@ public final class NativePS5StudioModel: ObservableObject {
     private func runANEPerceptionLoop() async {
         let perceptor = anePerceptor
         let dec = decoder
+        perceptor.setDedicatedDepthLoopActive(true)
+        let dedicatedDepthTask = Task { [weak self] in
+            // Standalone free-running ANE DepthAnythingV2 loop (targets 25-30 Hz, decoupled from YOLO/OCR/CLIP/FSD!)
+            var lastFrameTs: TimeInterval = 0
+            while !Task.isCancelled {
+                guard let self else { break }
+                let shouldRun = self.isAIRunning || self.isRecordingEpisode || self.isShadowPredictionEnabled || self.fsdLiveHUDEnabled
+                if !shouldRun { break }
+                let blocked = self.isPausedForVLM
+                    || self.activeBranch == .menuOCR
+                    || self.activeBranch == .cutsceneDialogue
+                    || !self.moduleToggles.enableDepthAnything
+                if blocked {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    continue
+                }
+                guard let pb = dec.latestPixelBuffer() else {
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                    continue
+                }
+                let tStart = Date().timeIntervalSinceReferenceDate
+                let res = await Task.detached(priority: .userInitiated) {
+                    perceptor.runDedicatedDepthStep(pixelBuffer: pb, now: tStart)
+                }.value
+                if res.updated && self.isConnected && self.streamFPS > 0 {
+                    self.computeProfiler.record(lane: "ANE", task: "DepthV2", durationMs: Double(res.latencyMs))
+                    self.computeProfiler.tickBlock("depth3d")
+                }
+                let elapsed = Date().timeIntervalSinceReferenceDate - tStart
+                // Target ~25 Hz (40 ms period) — leaves ~10 ms breathing room on ANE for 4-5 Hz MobileCLIP/FastViT!
+                let targetPeriod: TimeInterval = 0.040
+                let sleepSec = max(0.004, targetPeriod - elapsed)
+                _ = lastFrameTs
+                lastFrameTs = tStart
+                try? await Task.sleep(nanoseconds: UInt64(sleepSec * 1_000_000_000))
+            }
+        }
+        defer {
+            dedicatedDepthTask.cancel()
+            perceptor.setDedicatedDepthLoopActive(false)
+        }
         var lastDepthRunTs: TimeInterval = 0
         var lastYoloRunTs: TimeInterval = 0
         var lastRecordedDepthTs: TimeInterval = 0

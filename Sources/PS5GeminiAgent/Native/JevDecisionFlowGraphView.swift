@@ -1474,9 +1474,16 @@ struct JevDecisionFlowGraphView: View {
             let hpDetail = model.hudHealthBars >= 0
                 ? "\(model.hudHealthBars)/\(model.hudHealthMaxBars) 格 (\(model.hudHealthPct)%)"
                 : "滿血 (HUD 自動隱藏)"
+            let cv = model.lastDirectCV
+            let topPol = cv.topCompassPoliceDetected
+                ? String(format: "🚨 警力 %+.2f (%.1f%%)", cv.topCompassPoliceOffsetX, cv.topCompassPoliceRatio * 100)
+                : "無"
+            let topWp = cv.topCompassWaypointDetected
+                ? String(format: "🎯 %+.2f", cv.topCompassWaypointOffsetX)
+                : "無"
             return (
-                "60Hz Zero-Copy HUD + 左下小地圖 + 勾鎖紅光 ROI",
-                "HP: \(hpDetail) | 通緝: ★\(model.hudWantedStars)\n紅光: \(String(format: "%.2f%%", model.lastDirectCV.redGlowRatio * 100)) | 提示: \(model.screenHUDState.centerPromptButton)"
+                "60Hz Zero-Copy HUD + 左下小地圖 + 上方指南針(警力/方位) + 勾鎖紅光 ROI",
+                "HP: \(hpDetail) | 通緝: ★\(model.hudWantedStars)\n上方警力: \(topPol) | 上方目標: \(topWp)\n紅光: \(String(format: "%.2f%%", cv.redGlowRatio * 100)) | 提示: \(model.screenHUDState.centerPromptButton)"
             )
         case .clip:
             let mt = model.lastANE.multiTileVision

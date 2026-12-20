@@ -1114,4 +1114,142 @@ public enum DrivingCVCore {
         guard total > 0 else { return 0.0 }
         return min(1.0, (Double(hits) / Double(total)) * 4.5)
     }
+
+    // MARK: - Top Compass Bar: Bearing Waypoint + Early Red/Blue Police Direction Detector (60Hz Zero-Copy)
+
+    /// Structured 60Hz detection result for the GTA 6 top compass strip (`x: 28%..72%, y: 2.2%..7.8%`).
+    /// Captures both the glowing red/blue police direction bar (`y: 2.2%..5.6%`) — giving early police bearing
+    /// BEFORE police even enter minimap range — and the cyan objective waypoint marker (`y: 4.0%..7.8%`).
+    public struct TopCompassScanResult: Equatable, Sendable {
+        public let policeDetected: Bool
+        public let policeOffsetX: Double       // -1.0 (far left) .. 0.0 (dead ahead) .. +1.0 (far right)
+        public let policeRatio: Double         // 0.0..1.0 glowing red/blue coverage on top bar
+        public let policeEscapeSteerX: Double  // -1.0 (flee left) .. +1.0 (flee right)
+        public let policeDirectionZh: String   // "左側警力" | "前方警力" | "右側警力" | "無"
+        public let waypointDetected: Bool
+        public let waypointOffsetX: Double     // -1.0 (left) .. +1.0 (right) cyan objective icon on top compass
+
+        public static let empty = TopCompassScanResult(
+            policeDetected: false,
+            policeOffsetX: 0.0,
+            policeRatio: 0.0,
+            policeEscapeSteerX: 0.0,
+            policeDirectionZh: "無",
+            waypointDetected: false,
+            waypointOffsetX: 0.0
+        )
+    }
+
+    /// Scans the GTA 6 top-center compass strip (`x: 28%..72%, y: 2.2%..7.8%`) directly on a BGRA buffer (<0.08ms).
+    /// Calibrated on real PS5 GTA 6 wanted frames (`verify_sheet_20261219_185754.jpg` t=22.7s..52.9s).
+    public static func analyzeTopCompassStrip(
+        bgraBase: UnsafePointer<UInt8>,
+        width w: Int,
+        height h: Int,
+        bytesPerRow: Int
+    ) -> TopCompassScanResult {
+        guard w >= 160, h >= 90 else { return .empty }
+        let x0 = Int(Double(w) * 0.28)
+        let x1 = min(w, Int(Double(w) * 0.72))
+        let spanX = max(1, x1 - x0)
+
+        // Band 1: Top Red/Blue Police Direction Bar (y: 2.2%..5.6%)
+        let py0 = Int(Double(h) * 0.022)
+        let py1 = min(h - 1, max(py0 + 1, Int(Double(h) * 0.056)))
+        let pRows = max(1, py1 - py0)
+        let bins = 64
+        let pRowSteps = min(10, max(4, pRows))
+
+        var redHits = 0
+        var blueHits = 0
+        var policeSumX = 0.0
+        var policeTotalSamples = 0
+
+        for bin in 0..<bins {
+            let px = min(w - 1, x0 + (bin * spanX) / bins)
+            let normX = (Double(bin) / Double(bins - 1)) * 2.0 - 1.0 // -1.0..+1.0
+            for ri in 0..<pRowSteps {
+                let py = min(h - 1, py0 + (ri * pRows) / pRowSteps)
+                let off = py * bytesPerRow + px * 4
+                let b = Double(bgraBase[off])
+                let g = Double(bgraBase[off + 1])
+                let r = Double(bgraBase[off + 2])
+                policeTotalSamples += 1
+                let maxC = max(r, max(g, b))
+                let minC = min(r, min(g, b))
+                let delta = maxC - minC
+                if maxC < 128.0 || delta < 68.0 { continue }
+                let sat = delta / max(1.0, maxC)
+                if sat < 0.54 { continue }
+                // Bright GTA wanted crimson-red (R dominant, low G/B) vs police siren blue (B dominant, low R)
+                let isRed = (r >= 170.0 && (r - g) >= 75.0 && (r - b) >= 65.0)
+                let isBlue = (b >= 165.0 && (b - r) >= 72.0 && (b - g) >= 30.0)
+                if isRed {
+                    redHits += 1
+                    policeSumX += normX
+                } else if isBlue {
+                    blueHits += 1
+                    policeSumX += normX
+                }
+            }
+        }
+
+        let policeHits = redHits + blueHits
+        let policeRatio = policeTotalSamples > 0 ? Double(policeHits) / Double(policeTotalSamples) : 0.0
+        // Require either a clear red+blue siren combo OR strong glowing single-color alert segment (avoid sky/sunset false hits)
+        let policeDetected = (redHits >= 3 && blueHits >= 3) || (redHits >= 10 && policeRatio >= 0.018) || (blueHits >= 12 && policeRatio >= 0.022 && redHits >= 1)
+        let policeOffsetX: Double = policeDetected && policeHits > 0
+            ? max(-1.0, min(1.0, policeSumX / Double(policeHits)))
+            : 0.0
+        let policeEscapeSteerX: Double = {
+            guard policeDetected else { return 0.0 }
+            if abs(policeOffsetX) >= 0.14 {
+                return max(-1.0, min(1.0, -policeOffsetX * 1.35))
+            }
+            return policeOffsetX >= 0.0 ? -0.85 : 0.85
+        }()
+        let policeDirectionZh: String = {
+            guard policeDetected else { return "無" }
+            if policeOffsetX <= -0.18 { return "左側警力" }
+            if policeOffsetX >= 0.18 { return "右側警力" }
+            return "前方警力"
+        }()
+
+        // Band 2: Top Compass Cyan Objective Waypoint Icon (y: 4.0%..7.8%)
+        let wy0 = Int(Double(h) * 0.040)
+        let wy1 = min(h - 1, max(wy0 + 1, Int(Double(h) * 0.078)))
+        let wRows = max(1, wy1 - wy0)
+        let wRowSteps = min(10, max(4, wRows))
+        var wpHits = 0
+        var wpSumX = 0.0
+
+        for bin in 0..<bins {
+            let px = min(w - 1, x0 + (bin * spanX) / bins)
+            let normX = (Double(bin) / Double(bins - 1)) * 2.0 - 1.0
+            for ri in 0..<wRowSteps {
+                let py = min(h - 1, wy0 + (ri * wRows) / wRowSteps)
+                let off = py * bytesPerRow + px * 4
+                let b = Double(bgraBase[off])
+                let g = Double(bgraBase[off + 1])
+                let r = Double(bgraBase[off + 2])
+                // GTA 6 cyan/teal GPS objective pin: high G & B, significantly lower R (distinct from blue sky)
+                if g >= 165.0 && b >= 175.0 && r <= 125.0 && (min(g, b) - r) >= 65.0 && abs(g - b) <= 65.0 {
+                    wpHits += 1
+                    wpSumX += normX
+                }
+            }
+        }
+        let waypointDetected = wpHits >= 4
+        let waypointOffsetX = waypointDetected ? max(-1.0, min(1.0, wpSumX / Double(wpHits))) : 0.0
+
+        return TopCompassScanResult(
+            policeDetected: policeDetected,
+            policeOffsetX: policeOffsetX,
+            policeRatio: policeRatio,
+            policeEscapeSteerX: policeEscapeSteerX,
+            policeDirectionZh: policeDirectionZh,
+            waypointDetected: waypointDetected,
+            waypointOffsetX: waypointOffsetX
+        )
+    }
 }

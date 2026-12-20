@@ -48,10 +48,11 @@ def _resolve_default_model_id() -> str:
 
 
 MODEL_ID = _resolve_default_model_id()
+PRELOAD_D1_OMNI = os.environ.get("PRELOAD_D1_OMNI", "0").strip() == "1"
 HOST = os.environ.get("D1_HOST", "127.0.0.1")
 PORT = int(os.environ.get("D1_PORT", "8787"))
 
-app = FastAPI(title="Local d1-omni-600M System-One Server (Apple Silicon MLX)")
+app = FastAPI(title="Local Menu-VLM Server (Apple Silicon MLX • Pure VLM Mode)")
 
 # --- Shared MLX GPU Lock & Fair Priority Queue ---
 _lock = threading.Lock()
@@ -457,16 +458,25 @@ def _load_model() -> None:
 
 @app.on_event("startup")
 def on_startup():
-    _load_model()
+    if PRELOAD_D1_OMNI:
+        _load_model()
+    else:
+        print(
+            "[local_vlm] Pure Menu-VLM mode ready (d1-omni disabled by default — saving ~750MB+ RAM; "
+            "set PRELOAD_D1_OMNI=1 to restore legacy Jev).",
+            flush=True,
+        )
 
 
 @app.get("/health")
 def health():
-    ready = _model is not None
+    ready = True if not PRELOAD_D1_OMNI else (_model is not None)
     return {
         "status": "ok" if ready else "loading",
-        "model": _loaded_model_id or MODEL_ID,
+        "mode": "vlm_only" if _model is None else "full",
+        "model": _loaded_model_id if _model is not None else (_loaded_meta_model_id or DEFAULT_META_MODEL_ID),
         "ready": ready,
+        "d1_omni_loaded": _model is not None,
         "warmup_ms": round(_warmup_ms, 1),
         "total_calls": _total_calls,
         "avg_latency_ms": round(_avg_latency_ms, 1),
@@ -480,7 +490,9 @@ def health():
 def decide(req: DecisionsRequest):
     global _total_calls, _avg_latency_ms
     if _model is None or _processor is None:
-        raise HTTPException(status_code=503, detail="Local d1 model still loading")
+        if PRELOAD_D1_OMNI:
+            raise HTTPException(status_code=503, detail="Local d1 model still loading")
+        _load_model()
 
     t0 = time.perf_counter()
     text_parts: List[str] = []

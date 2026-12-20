@@ -501,6 +501,12 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     // Ordered ego-car-frame BEV GPS polyline from minimap (latM = +right, distM = +ahead)
     public let purePursuitBevLatM: [Double]
     public let purePursuitBevDistM: [Double]
+    // Top Compass Bar 60Hz Early Police Direction & Objective Bearing Telemetry
+    public let topCompassPoliceDetected: Bool
+    public let topCompassPoliceOffsetX: Double
+    public let topCompassPoliceRatio: Double
+    public let topCompassWaypointDetected: Bool
+    public let topCompassWaypointOffsetX: Double
 
     public init(
         timestamp: TimeInterval,
@@ -571,7 +577,12 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         obstacleAvoidShift: Double = 0.0,
         cvObstacles: [CVNearbyObstacle] = [],
         purePursuitBevLatM: [Double] = [],
-        purePursuitBevDistM: [Double] = []
+        purePursuitBevDistM: [Double] = [],
+        topCompassPoliceDetected: Bool = false,
+        topCompassPoliceOffsetX: Double = 0.0,
+        topCompassPoliceRatio: Double = 0.0,
+        topCompassWaypointDetected: Bool = false,
+        topCompassWaypointOffsetX: Double = 0.0
     ) {
         self.timestamp = timestamp
         self.width = width
@@ -642,6 +653,11 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.cvObstacles = cvObstacles
         self.purePursuitBevLatM = purePursuitBevLatM
         self.purePursuitBevDistM = purePursuitBevDistM
+        self.topCompassPoliceDetected = topCompassPoliceDetected
+        self.topCompassPoliceOffsetX = topCompassPoliceOffsetX
+        self.topCompassPoliceRatio = topCompassPoliceRatio
+        self.topCompassWaypointDetected = topCompassWaypointDetected
+        self.topCompassWaypointOffsetX = topCompassWaypointOffsetX
     }
 
     public static let empty = DirectCVFrame(
