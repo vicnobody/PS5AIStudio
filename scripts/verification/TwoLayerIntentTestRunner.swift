@@ -97,6 +97,12 @@ struct TwoLayerIntentTestRunner {
             let gMenu = IntentSafetyGate.apply(raw: fullHot, profile: .menuButtonsOnly, confirmedDriving: false)
             let gQTE = IntentSafetyGate.apply(raw: fullHot, profile: .qteExclusive, confirmedDriving: false)
 
+            let sellDrive = AtomicIntentID.sellCarChopshop.defaultTriggerGateProfile(inVehicle: true)
+            let sellFoot = AtomicIntentID.sellCarChopshop.defaultTriggerGateProfile(inVehicle: false)
+            let sprayDrive = AtomicIntentID.resprayPayNSpray.defaultTriggerGateProfile(inVehicle: true)
+            let sprayFoot = AtomicIntentID.resprayPayNSpray.defaultTriggerGateProfile(inVehicle: false)
+            let sellGateOk = (sellDrive == .driveFull && sellFoot == .menuButtonsOnly && sprayDrive == .driveFull && sprayFoot == .menuButtonsOnly)
+
             let ok = (gDrive.command.r2 == 255 && gDrive.command.l2 == 240 && !gDrive.command.buttons.contains("r1"))
                 && (gDriveDenied.command.r2 == 0 && gDriveDenied.command.l2 == 0 && gDriveDenied.r2Blocked)
                 && (gFoot.command.r2 == 0 && gFoot.command.l2 == 0 && !gFoot.command.buttons.contains("r1"))
@@ -105,6 +111,7 @@ struct TwoLayerIntentTestRunner {
                 && (gStealth.command.r2 == 0 && gStealth.command.l2 == 0 && gStealth.command.lx == 0 && gStealth.command.ly == 0 && gStealth.command.buttons.isEmpty)
                 && (gMenu.command.r2 == 0 && gMenu.command.l2 == 0 && gMenu.command.lx == 0 && gMenu.command.buttons.contains("circle"))
                 && (gQTE.command.r2 == 0 && gQTE.command.l2 == 0 && gQTE.command.lx == 0 && gQTE.command.rx == 16000)
+                && sellGateOk
             units.append(UnitResult(
                 id: "T2",
                 title: "KY02 意圖感知安全閘 7 種 Profile 全數驗證（含 intimidateAimOnly L2放行/R2硬鎖0、stealthHideStop 全歸零）",

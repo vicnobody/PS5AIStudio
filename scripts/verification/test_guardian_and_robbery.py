@@ -1628,6 +1628,41 @@ do {
     results.append(TestRes(id: "C31", title: "停車場大偏離＋彎道防零油門熄火：CTE=19.8m・曲率=28° 低速出庫維持蠕行油門 r2>=84 且 l2=0", passed: ok, detail: "r2=\(lastOut?.r2 ?? 0) l2=\(lastOut?.l2 ?? 0)"))
 }
 
+// C32: GPS-Guided 90° K-Turn Alignment (v55c exact scenario: GPS is -75° LEFT while DepthR=0.65 > DepthL=0.59!).
+// Attempt 1 reverse MUST steer RIGHT (+lx) so nose swings LEFT toward -75° GPS, Phase 2 steers LEFT (-lx),
+// and once GPS aligns (|hdg| <= 20°), reverse exits early into forward cruising instead of 180° overshoot!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 600.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.55, w: 0.40, h: 0.32, confidence: 0.90)
+    var revLx: Int16 = 0
+    var earlyExited = false
+    var t = 600.0
+    for step in 0..<90 {
+        t += 0.05
+        let inEarlyAlign = step >= 38
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.05, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.50, characterBoxH: 0.0,
+            vlmObservation: "正駕駛白色轎車", ocrLines: [],
+            depthOpenL: 0.59, depthOpenC: inEarlyAlign ? 0.65 : 0.16, depthOpenR: 0.65,
+            frontCollisionRisk: !inEarlyAlign, motionEnergy: inEarlyAlign ? 0.030 : 0.004, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: inEarlyAlign ? -0.10 : -0.80, gpsFarOffset: -0.60, gpsDistanceMeters: 180.0,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: -0.40,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: inEarlyAlign ? -0.15 : -0.95,
+            purePursuitHeadingDeg: inEarlyAlign ? -14.0 : -75.0,
+            purePursuitCteM: inEarlyAlign ? -1.5 : -14.0, purePursuitTangentDeg: -10.0, purePursuitCurvatureDeg: 18.0,
+            purePursuitArrowDeg: -32.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.50, roadOpenC: inEarlyAlign ? 0.65 : 0.20, roadOpenR: 0.50
+        ))
+        if o.l2 >= 180 && revLx == 0 { revLx = o.lx }
+        if inEarlyAlign && revLx > 0 && o.r2 > 0 && o.l2 == 0 { earlyExited = true; break }
+    }
+    let ok = revLx > 15000 && earlyExited
+    results.append(TestRes(id: "C32", title: "GPS 導引 90° K-Turn 脫困：左偏 -75° 撞圍欄倒車強制反打 +lx 使車頭左轉對齊道路，對齊後提前切回前進防 180° 過轉", passed: ok, detail: "revLx=\(revLx) earlyExited=\(earlyExited)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

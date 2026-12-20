@@ -1157,20 +1157,25 @@ public final class CleanSellCarController: @unchecked Sendable {
         if reverseActive {
             let el = input.nowTs - reverseStartedAt
             if input.motionEnergy > reversePeakMotion { reversePeakMotion = input.motionEnergy }
-            let revPhaseEnd: Double = (consecutiveFailedReverses >= 2) ? 2.15 : 1.55
-            let phase2End: Double = revPhaseEnd + 1.35
-            if el >= phase2End {
+            let revPhaseEnd: Double = (consecutiveFailedReverses >= 2) ? 2.15 : 1.45
+            let phase2End: Double = revPhaseEnd + 1.25
+            // Early exit once reverse has swung the nose into clean alignment with the GPS road (prevents 180° overshoot!)
+            let alignedWithGPSNow = el >= 0.70 && el < revPhaseEnd
+                && input.purePursuitDetected
+                && abs(input.purePursuitHeadingDeg) <= 22.0
+                && input.depthOpenC >= 0.48
+                && !input.frontCollisionRisk
+            if el >= phase2End || alignedWithGPSNow {
                 reverseActive = false
                 driveStuckAcc = 0.0
-        didMidDriveHotwireRecovery = false
+                didMidDriveHotwireRecovery = false
                 reversePeakMotion = 0.0
-                postReverseEscapeUntil = input.nowTs + 2.2
+                postReverseEscapeUntil = input.nowTs + (alignedWithGPSNow ? 0.5 : (input.purePursuitDetected ? 1.0 : 2.2))
                 lastReverseEndedAt = input.nowTs
-            }
-            if el < revPhaseEnd {
+            } else if el < revPhaseEnd {
                 let revL2: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
                 return Output(
-                    lx: Int16((reverseDir * 28500.0).rounded()),
+                    lx: Int16((reverseDir * 30000.0).rounded()),
                     r2: 0, l2: revL2,
                     phase: .driveToDropOff,
                     statusZh: "🚗 [Clean] 漸進倒車脫障（第 \(consecutiveFailedReverses) 次・\(String(format: "%.1f", el))/\(String(format: "%.1f", revPhaseEnd))s）",
@@ -1178,13 +1183,18 @@ public final class CleanSellCarController: @unchecked Sendable {
                     isInVehicle: true
                 )
             } else {
-                // Phase 2: Steer cleanly AWAY from the wall we just backed off (-reverseDir points nose toward open side!)
-                // Blended with Depth3D open space so we NEVER re-ram the same stairs/pillar!
+                // Phase 2: Steer cleanly toward the GPS road (or away from the wall we just backed off)!
                 let depthOpenDir = max(-1.0, min(1.0, (input.depthOpenR - input.depthOpenL) * 2.2))
-                let awayFromWall = -reverseDir * 0.62
-                let rollSteer = max(-0.72, min(0.72, awayFromWall * 0.65 + depthOpenDir * 0.35))
+                let awayFromWall = -reverseDir * 0.72
+                let rollSteer: Double
+                if input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 20.0 {
+                    let gpsSign: Double = (input.purePursuitHeadingDeg > 0) ? 1.0 : -1.0
+                    rollSteer = max(-0.82, min(0.82, gpsSign * 0.62 + awayFromWall * 0.38))
+                } else {
+                    rollSteer = max(-0.75, min(0.75, awayFromWall * 0.65 + depthOpenDir * 0.35))
+                }
                 return Output(
-                    lx: Int16((rollSteer * 24000.0).rounded()),
+                    lx: Int16((rollSteer * 26000.0).rounded()),
                     r2: 118, l2: 0,
                     phase: .driveToDropOff,
                     statusZh: "🚗 [Clean] 倒車完畢轉向開闊側駛出（\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2End))s）",
@@ -1262,10 +1272,15 @@ public final class CleanSellCarController: @unchecked Sendable {
                     statusZh: "🚨 [Clean] 連續 5 次倒車無法行駛（報廢/卡死）→ 按 △ 棄車遠離換新車"
                 )
             }
-            // Kinematics: Attempt 1 ALWAYS steers so the NOSE swings toward the open side (openR >= openL -> lx < 0).
-            // Attempt 2+ at the SAME stuck spot (without 2.5s clean motion) flips reverseDir so wedged obstacles break free!
+            // Kinematics: When GPS route is >= 30° off-axis, Attempt 1 ALWAYS reverses with opposite steer
+            // so the NOSE swings directly TOWARD the GPS road (hdg < 0 left -> reverseDir = +1.0; hdg > 0 right -> reverseDir = -1.0)!
+            // Otherwise fall back to Depth3D open side; Attempt 2+ at the same stuck spot flips reverseDir to break wedges.
             if consecutiveFailedReverses == 1 {
-                reverseDir = (input.depthOpenR >= input.depthOpenL) ? -1.0 : 1.0
+                if input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 30.0 {
+                    reverseDir = (input.purePursuitHeadingDeg > 0) ? -1.0 : 1.0
+                } else {
+                    reverseDir = (input.depthOpenR >= input.depthOpenL) ? -1.0 : 1.0
+                }
             } else {
                 reverseDir = -reverseDir
             }
@@ -1398,9 +1413,13 @@ public final class CleanSellCarController: @unchecked Sendable {
         var roadVetoUsed = false
         var directPureLawSteer = false
         if inPostReverseEscape {
-            let openCombo = (abs(roadGap) >= 0.12) ? (roadSteer * 0.50 + depthBias * 0.35) : (depthBias * 0.58)
-            let roadAssist = hasActiveGPS ? (gpsLookahead * 0.20) : (input.minimapRoadSteerX * 0.30)
-            targetSteer = max(-0.85, min(0.85, openCombo + roadAssist))
+            if hasActiveGPS && input.depthOpenC >= 0.45 {
+                targetSteer = max(-0.88, min(0.88, gpsLookahead * 0.68 + roadSteer * 0.18 + depthBias * 0.14))
+            } else {
+                let openCombo = (abs(roadGap) >= 0.12) ? (roadSteer * 0.50 + depthBias * 0.35) : (depthBias * 0.58)
+                let roadAssist = hasActiveGPS ? (gpsLookahead * 0.25) : (input.minimapRoadSteerX * 0.30)
+                targetSteer = max(-0.85, min(0.85, openCombo + roadAssist))
+            }
         } else if needUTurn {
             let uDir: Double = (input.roadOpenR >= input.roadOpenL) ? 0.98 : -0.98
             targetSteer = uDir

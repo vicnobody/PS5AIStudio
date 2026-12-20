@@ -301,8 +301,10 @@ public enum AtomicIntentID: String, Codable, CaseIterable, Sendable, Equatable {
         case .menuNav, .abortMenuEscape, .mapOpenIndex, .mapFindClothing, .mapFindBarber,
              .mapFindSprayChop, .mapFindFence, .mapFindStore, .shopMenuSelect,
              .quickShedDisguise, .swapTrunkOutfit, .changeClothesShop, .changeHairBarber,
-             .splitPartner, .scanCarWaink, .resprayPayNSpray, .sellCarChopshop, .fenceStolenGoods:
+             .splitPartner, .scanCarWaink, .fenceStolenGoods:
             return .menuButtonsOnly
+        case .resprayPayNSpray, .sellCarChopshop:
+            return inVehicle ? .driveFull : .menuButtonsOnly
         case .hideFlashStars:
             return .stealthHideStop
         case .intimidateClerk:
