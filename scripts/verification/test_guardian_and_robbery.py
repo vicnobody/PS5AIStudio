@@ -1255,6 +1255,41 @@ do {
     results.append(TestRes(id: "C16", title: "CleanSellCar：柏油路 CV 否決左側白牆 (L9%/R88%) 右轉駛出 EXIT；PurePursuit 航向角 ≥125° 自動慢速掉頭 (R2=92)", passed: ok, detail: "vetoLx=\(vetoOut.lx) vetoR2=\(vetoOut.r2) uTurnLx=\(uOut.lx) uTurnR2=\(uOut.r2)"))
 }
 
+// C17: CleanSellCarController — Bulldozer/construction equipment OCR exits immediately, AND seated-in-unrecognized-vehicle
+// watchdog (not standing outside + 0 motion for 4.5s) exits via △ instead of sitting frozen 195s!
+do {
+    let ctrl1 = CleanSellCarController()
+    let bOut = ctrl1.step(CleanSellCarController.Input(
+        nowTs: 2200.02, dt: 0.02, vehicles: [],
+        characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+        vlmObservation: "工地", ocrLines: ["HVY 推土機"],
+        depthOpenL: 0.5, depthOpenC: 0.7, depthOpenR: 0.8, frontCollisionRisk: false,
+        motionEnergy: 0.0, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let ctrl2 = CleanSellCarController()
+    var t = 2300.0
+    var ejectedAt = -1.0
+    for _ in 0..<260 {
+        t += 0.02
+        let o = ctrl2.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.02, vehicles: [],
+            characterDetected: false, characterCenterX: 0, characterBoxH: 0,
+            vlmObservation: "畫面中有一輛黃色工程車", ocrLines: [],
+            depthOpenL: 0.4, depthOpenC: 0.7, depthOpenR: 0.8, frontCollisionRisk: false,
+            motionEnergy: 0.001, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.tapTriangle && o.holdTriangle { ejectedAt = t - 2300.0; break }
+    }
+    let ok = bOut.tapTriangle && bOut.holdTriangle && ejectedAt >= 4.4 && ejectedAt <= 4.7
+    results.append(TestRes(id: "C17", title: "CleanSellCar：誤上推土機秒按 △ 換車；未辨識工程車 4.5s 零位移自動按 △ 下車絕不再發呆 195s", passed: ok, detail: "dozerExit=\(bOut.tapTriangle) zeroMotionEjectAt=\(String(format: "%.2fs", ejectedAt))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

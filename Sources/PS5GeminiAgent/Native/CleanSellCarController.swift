@@ -195,6 +195,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var walkAwayUntil: TimeInterval = 0
     private var avoidWallDir: Double = 1.0
     private var avoidWallUntil: TimeInterval = 0
+    private var onFootZeroMotionAcc: Double = 0
 
     // Stage-1 & Stage-2 Lockpick / Hotwire internals
     private var lockpickCtrl = LockpickPrecisionController()
@@ -244,6 +245,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         walkAwayUntil = 0
         avoidWallDir = 1.0
         avoidWallUntil = 0
+        onFootZeroMotionAcc = 0
         lockpickCtrl.reset(startingAngle: 0)
         sweetSpotHoldSec = 0
         postGlowDropSec = 0
@@ -332,6 +334,9 @@ public final class CleanSellCarController: @unchecked Sendable {
     public static func isForkliftOrNonSellable(_ ocrLines: [String]) -> Bool {
         let joined = ocrLines.joined(separator: " ").lowercased()
         return joined.contains("堆高機") || joined.contains("forklift")
+            || joined.contains("推土機") || joined.contains("bulldozer")
+            || joined.contains("挖土機") || joined.contains("壓路機")
+            || joined.contains("怪手") || joined.contains("dozer")
     }
 
     /// Hard User Rule: NEVER drive or sell Jason's or Lucia's personal vehicle (costs more to re-register/insure!).
@@ -424,6 +429,25 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car!
         if !standingOut && (vlmDrv || egoCar) && !Self.hasLockedDoorPrompt(input.ocrLines) {
             return Output(phase: .findCar, statusZh: "🚗 [Clean] 確認是否已在車內（暫停 △ 防誤下車）", isInVehicle: true)
+        }
+
+        // Seated-in-unrecognized-vehicle watchdog (e.g. yellow bulldozer whose YOLO box doesn't hit y2>=0.78!):
+        // If protagonist is NOT standing outside AND walking forward produces zero motion (<0.006) for >= 4.5s,
+        // we are seated inside a vehicle (likely industrial equipment or dead engine) -> exit via △ and walk away!
+        if !standingOut && input.motionEnergy < 0.006 && input.nowTs >= boardingWaitUntil && input.nowTs >= walkAwayUntil {
+            onFootZeroMotionAcc += dt
+            if onFootZeroMotionAcc >= 4.5 {
+                onFootZeroMotionAcc = 0
+                blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 35.0))
+                triangleTapHoldUntil = input.nowTs + 0.22
+                walkAwayUntil = input.nowTs + 4.0
+                return Output(
+                    tapTriangle: true, holdTriangle: true, phase: .findCar,
+                    statusZh: "🚧 [Clean] 疑似誤坐無反應工業車/推土機 (4.5s 零位移) → 按 △ 下車換正常街車"
+                )
+            }
+        } else {
+            onFootZeroMotionAcc = 0
         }
 
         // Walk briskly away from a just-abandoned dead/wrecked car for 4.0s so we NEVER re-enter the same wreck!

@@ -13,30 +13,34 @@ echo "==========================================================================
 echo "PS5 AI Studio — Full Pre-Commit Automated Test Suite"
 echo "============================================================================"
 
-echo "[1/6] Python syntax check (local_d1/server.py & scripts)..."
+echo "[1/7] Python syntax check (local_d1/server.py & scripts)..."
 "$PY" -m py_compile "${ROOT}/local_d1/server.py" \
   "${ROOT}/scripts/verification/test_unified_s0_fsm.py" \
   "${ROOT}/scripts/verification/test_two_layer_intent.py" \
   "${ROOT}/scripts/verification/test_vlm_menu_catalog.py" \
   "${ROOT}/scripts/verification/test_spin_and_driving.py" \
-  "${ROOT}/scripts/verification/test_guardian_and_robbery.py"
+  "${ROOT}/scripts/verification/test_guardian_and_robbery.py" \
+  "${ROOT}/scripts/verification/test_golden_frame_replay.py"
 echo "✅ Python syntax OK"
 
-echo "[2/6] U1-U4 Lockpick / Obstacle / Wanted / Highway..."
+echo "[2/7] U1-U4 Lockpick / Obstacle / Wanted / Highway..."
 "$PY" "${ROOT}/scripts/verification/test_unified_s0_fsm.py"
 
-echo "[3/6] T1-T6 + 200 Scenarios Two-Layer Intent Architecture & 3-Bar HP..."
+echo "[3/7] T1-T6 + 200 Scenarios Two-Layer Intent Architecture & 3-Bar HP..."
 "$PY" "${ROOT}/scripts/verification/test_two_layer_intent.py"
 
-echo "[4/6] M1-M4 VLM Menu Catalog & Slow Map Search..."
+echo "[4/7] M1-M4 VLM Menu Catalog & Slow Map Search..."
 "$PY" "${ROOT}/scripts/verification/test_vlm_menu_catalog.py"
 
-echo "[5/6] S1-S10 Spin-in-Place / Survival / Safe Driving / Police Escape Car..."
+echo "[5/7] S1-S16 Spin-in-Place / Survival / Safe Driving / Police Escape Car..."
 "$PY" "${ROOT}/scripts/verification/test_spin_and_driving.py"
 
-echo "[6/6] G1-G9 PS5 Session Guardian / Strict Cash OCR / VLM Map Regressions..."
+echo "[6/7] G1-G40 + C1-C17 PS5 Session Guardian / CleanSellCar Regressions..."
 "$PY" "${ROOT}/scripts/verification/test_guardian_and_robbery.py"
 
+echo "[7/7] R1-R8 Real PS5 GTA 6 Screenshot Golden-Frame Shadow Replay (Production Swift)..."
+"$PY" "${ROOT}/scripts/verification/test_golden_frame_replay.py"
+
 echo "============================================================================"
-echo "🎉 ALL 6 AUTOMATED VERIFICATION SUITES PASSED!"
+echo "🎉 ALL 7 AUTOMATED VERIFICATION SUITES PASSED!"
 echo "============================================================================"
