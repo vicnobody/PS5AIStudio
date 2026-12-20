@@ -1448,7 +1448,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             let vTarget = max(vCornerMin, vPlan / (1.0 + 0.85 * pow(thetaPPForSpeed, 1.35) + 0.18 * pow(cteEff, 1.5)))
             let aCmd = max(-9.0, min(3.4, 2.15 * (vTarget - vPred)))
             let aNetReq = aCmd + (vPred > 0.05 ? (0.35 + 0.0045 * vPred * vPred) : 0.0)
-            let cornerBrakingAllowed = input.motionEnergy >= 0.028 && vPred >= 4.2
+            let cornerBrakingAllowed = input.motionEnergy >= 0.038 && vPred >= 5.5
                 && (input.purePursuitCurvatureDeg >= 18.0 || abs(input.purePursuitHeadingDeg) >= 20.0)
             if aNetReq < -0.22 && cornerBrakingAllowed {
                 let aBrkCmd = (-aNetReq) + 0.55 * ((-aNetReq) - aBrkEst)
