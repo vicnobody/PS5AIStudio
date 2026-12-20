@@ -1510,13 +1510,13 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
         if !reverseActive && input.motionEnergy >= 0.020 {
             drivingClearAcc += dt
-            if drivingClearAcc >= 1.5 {
+            if drivingClearAcc >= 1.1 {
                 consecutiveFailedReverses = 0
                 engineConfirmedRunning = true
                 didMidDriveHotwireRecovery = true
             }
         } else {
-            drivingClearAcc = 0
+            drivingClearAcc = max(0, drivingClearAcc - dt * 0.8)
         }
 
         // --- A. PROGRESSIVE 2-PHASE REVERSE-OUT ---
@@ -1602,8 +1602,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         let genuineFrontCollision = input.frontCollisionRisk && (input.depthOpenC < 0.42 || input.motionEnergy < 0.018)
         let inOpenLaunchGrace = (input.nowTs - phaseStartedAt) < 1.8 && input.depthOpenC >= 0.50 && !genuineFrontCollision && !blockedCarAhead
         let inSidewaysRolloutGrace = input.nowTs < postReverseEscapeUntil && input.motionEnergy >= 0.020
+        // C71: Sideways-camera own-car roof/door immunity — when the car is physically moving forward (motionEnergy >= 0.022)
+        // with a wide-open side sector (>= 0.55) and no front collision risk, a low depthOpenC (< 0.20) is just the orbiting
+        // GTA 6 camera viewing our own SUV/coupe's side panel, NOT a head-on wall! Never chain reverses & abandon!
+        let ownSidewaysCarDepth = (input.motionEnergy >= 0.022 && max(input.depthOpenL, input.depthOpenR) >= 0.55 && !input.frontCollisionRisk)
         let bevPassingCleanly = input.bevPlanValid && !input.bevPlanBlockedAhead && input.motionEnergy >= 0.020
-        let wallOrStall = (!bevPassingCleanly && !inSidewaysRolloutGrace && input.depthOpenC < 0.20)
+        let wallOrStall = (!bevPassingCleanly && !inSidewaysRolloutGrace && !ownSidewaysCarDepth && input.depthOpenC < 0.20)
             || (!inSidewaysRolloutGrace && genuineFrontCollision)
             || (!bevPassingCleanly && blockedCarAhead)
             || uTurnBlockedAhead
@@ -1640,7 +1644,8 @@ public final class CleanSellCarController: @unchecked Sendable {
                     isLockpicking: true
                 )
             }
-            if consecutiveFailedReverses >= 5 {
+            let movingInOpenRoadNow = (input.motionEnergy >= 0.022 && input.depthOpenC >= 0.45 && !input.frontCollisionRisk)
+            if consecutiveFailedReverses >= 5 && !movingInOpenRoadNow {
                 // Truly totaled, dead-engine, or high-centered after 5 consecutive reverse-outs without 2.5s clean cruise ->
                 // ALWAYS abandon via △ (even if engine smoke / traffic keeps motionEnergy >= 0.012!) and walk away 4.0s!
                 phase = .findCar

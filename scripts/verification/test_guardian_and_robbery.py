@@ -3008,6 +3008,33 @@ do {
     results.append(TestRes(id: "C70", title: "主角身體深度免疫＋實測全速抬鏡頭(ry=-28000/1.0s/2.5s觸發)＋移動中紅車尾燈不誤觸階段1鎖環", passed: ok, detail: "bodyOK=\(bodyOK)(ly:\(oBody.ly)) fullLiftOK=\(fullLiftOK) taillightSafe=\(taillightSafe)"))
 }
 
+// =========================================================================
+// C71: Sideways-Camera Own-Car Depth Immunity (Never Chain-Reverse & Abandon Moving SUV/Coupe!)
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 100.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    // Simulate orbiting side-view camera on turning SUV: depthL=0.54, depthC=0.15 (own roof/door), depthR=0.83 (open exit road),
+    // motionEnergy=0.028 (physically rolling forward!), frontCollisionRisk=false for 3.0s -> MUST NOT reverse or abandon!
+    var reversedOrAbandoned = false
+    var t = 100.0
+    for _ in 0..<30 {
+        t += 0.1
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.1, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "玩家正駕駛汽車", ocrLines: [],
+            depthOpenL: 0.54, depthOpenC: 0.15, depthOpenR: 0.83, frontCollisionRisk: false,
+            motionEnergy: 0.028, ringGlow: 0.0, gpsDetected: true, gpsNearOffset: 0.25, gpsFarOffset: 0.25,
+            gpsDistanceMeters: 380.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.25,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.l2 >= 180 || o.phase == .findCar || o.tapTriangle { reversedOrAbandoned = true }
+    }
+    let ok = !reversedOrAbandoned
+    results.append(TestRes(id: "C71", title: "轉彎側身鏡頭自身車體深度免疫：行駛中(motion>=0.022)且側方開闊(>=55%)不因車頂DepthC=15%連環倒車棄車", passed: ok, detail: "noSpuriousReverseOrAbandon=\(ok)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
