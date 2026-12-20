@@ -585,7 +585,8 @@ public enum DrivingCVCore {
         obstacles: [(latM: Double, distM: Double, halfW: Double)],
         fallbackSteer: Double = 0.0,
         prevAvoidShiftM: Double = 0.0,
-        egoSpeedMps: Double = 10.0
+        egoSpeedMps: Double = 10.0,
+        minimapRoadGrid: [UInt8] = []
     ) -> BEVLocalPlan {
         // Build baseline route polyline: prefer real minimap BEV GPS polyline; if unavailable, synthesize mild fallback arc.
         let basePoints: [BEVRoutePoint]
@@ -670,11 +671,40 @@ public enum DrivingCVCore {
                 zChk += 1.5
             }
 
+            // Soft minimap road-boundary cost when 16x16 ego-aligned minimap road grid is present:
+            // Prefer keeping planned trajectory on real minimap drivable roads/intersections instead of off-road buildings/curbs!
+            var offRoadPenalty = 0.0
+            if minimapRoadGrid.count == 256 {
+                var offHits = 0
+                var gridSamples = 0
+                var zGrid = 3.0
+                while zGrid <= min(26.0, maxRouteDist) {
+                    let u = min(1.0, max(0.0, zGrid / sBlend))
+                    let depart = sin(u * Double.pi * 0.5)
+                    let qLat = interpBaseLat(zGrid) + shift * depart
+                    let gx = Int((((qLat / 12.0) + 1.0) * 0.5 * 15.0).rounded())
+                    let gy = 15 - Int(((zGrid / 28.0) * 15.0).rounded())
+                    if gx >= 0 && gx < 16 && gy >= 0 && gy < 16 {
+                        gridSamples += 1
+                        let cell = minimapRoadGrid[gy * 16 + gx]
+                        if cell == 0 {
+                            offHits += 1
+                        } else if cell == 3 {
+                            offRoadPenalty += 35.0 // Avoid police vision cones drawn on minimap!
+                        }
+                    }
+                    zGrid += 3.0
+                }
+                if gridSamples > 0 {
+                    offRoadPenalty += (Double(offHits) / Double(gridSamples)) * 16.0
+                }
+            }
+
             // Prefer staying near GPS centerline (`shift == 0`) with strong temporal hysteresis (`prevAvoidShiftM`) so high-speed paths never oscillate L<->R
             let routeCost = abs(shift) * 0.95
             let smoothWeight = egoSpeedMps > 11.0 ? 2.1 : 0.85
             let smoothCost = abs(shift - prevAvoidShiftM) * smoothWeight
-            let totalCost = obsPenalty + routeCost + smoothCost
+            let totalCost = obsPenalty + offRoadPenalty + routeCost + smoothCost
             if totalCost < bestCost {
                 bestCost = totalCost
                 bestShift = shift

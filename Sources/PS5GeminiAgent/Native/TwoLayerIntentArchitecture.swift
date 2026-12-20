@@ -465,17 +465,78 @@ public struct ActionChainSnapshot: Sendable, Equatable {
     public let lastTransitionReason: String
     public let lastTransitionSource: String
     public let lastTransitionAgeSec: Double
+}
 
-    public static func canonicalChain(goalMode: String, domain: IntentDomain, inVehicle: Bool) -> (modeZh: String, intents: [AtomicIntentID]) {
-        switch goalMode {
-        case "rob_store":
-            return ("🏪 搶超商賺錢", [.mapFindStore, .follow, .parkGetawayReady, .enterBuilding, .intimidateClerk, .lootCashGoods, .evadeBreakLOS, .hideFlashStars])
-        case "sell_car":
-            return ("🚗 偷車與賣車", [.scanCarWaink, .approachCarDoor, .solveLockpick, .enterVehicle, .mapFindSprayChop, .follow, .sellCarChopshop])
-        case "clear_heat", "evade_police":
-            return ("🚓 躲警消星偽裝", [.evadeBreakLOS, .hideFlashStars, .leaveRedZone, .holsterWeapon, .quickShedDisguise, .changeClothesShop, .changeHairBarber])
-        default:
-            break
+/// Extensible, data-driven mission definition so new GTA 6 tasks (car theft, store robbery, taxi,
+/// police escape, stunt cruise, etc.) can be added declaratively without hardcoding switch spaghetti.
+public struct MissionBlueprint: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let titleZh: String
+    public let targetMapQuery: String?
+    public let orderedIntents: [AtomicIntentID]
+
+    public init(id: String, titleZh: String, targetMapQuery: String? = nil, orderedIntents: [AtomicIntentID]) {
+        self.id = id
+        self.titleZh = titleZh
+        self.targetMapQuery = targetMapQuery
+        self.orderedIntents = orderedIntents
+    }
+}
+
+/// Thread-safe extensible Mission Blueprint Registry: built-in missions + runtime plug-in support!
+public final class MissionBlueprintRegistry: @unchecked Sendable {
+    public static let shared = MissionBlueprintRegistry()
+    private let lock = NSLock()
+    private var blueprints: [String: MissionBlueprint] = [
+        "sell_car": MissionBlueprint(
+            id: "sell_car",
+            titleZh: "🚗 掃車偷車 → 最近烤漆店賣車 ($1000+)",
+            targetMapQuery: "給點顏色噴漆店",
+            orderedIntents: [.scanCarWaink, .approachCarDoor, .solveLockpick, .enterVehicle, .mapFindSprayChop, .follow, .sellCarChopshop]
+        ),
+        "rob_store": MissionBlueprint(
+            id: "rob_store",
+            titleZh: "🏪 標記超商 → 搶劫 → 甩警銷贓",
+            targetMapQuery: "便利商店",
+            orderedIntents: [.mapFindStore, .follow, .parkGetawayReady, .enterBuilding, .intimidateClerk, .lootCashGoods, .evadeBreakLOS, .hideFlashStars]
+        ),
+        "clear_heat": MissionBlueprint(
+            id: "clear_heat",
+            titleZh: "🚓 甩警消星 → 換裝洗白",
+            targetMapQuery: "服裝店",
+            orderedIntents: [.evadeBreakLOS, .hideFlashStars, .leaveRedZone, .holsterWeapon, .quickShedDisguise, .changeClothesShop, .changeHairBarber]
+        ),
+        "evade_police": MissionBlueprint(
+            id: "evade_police",
+            titleZh: "🚓 甩警消星 → 換裝洗白",
+            targetMapQuery: "服裝店",
+            orderedIntents: [.evadeBreakLOS, .hideFlashStars, .leaveRedZone, .holsterWeapon, .quickShedDisguise, .changeClothesShop, .changeHairBarber]
+        ),
+        "safe_cruise": MissionBlueprint(
+            id: "safe_cruise",
+            titleZh: "🛣️ BEV 城市安全巡航",
+            targetMapQuery: nil,
+            orderedIntents: [.enterVehicle, .follow]
+        )
+    ]
+
+    public func register(_ blueprint: MissionBlueprint) {
+        lock.withLock { blueprints[blueprint.id] = blueprint }
+    }
+
+    public func blueprint(for id: String) -> MissionBlueprint? {
+        lock.withLock { blueprints[id] }
+    }
+
+    public func allBlueprints() -> [MissionBlueprint] {
+        lock.withLock { Array(blueprints.values).sorted { $0.id < $1.id } }
+    }
+}
+
+public extension ActionChainSnapshot {
+    static func canonicalChain(goalMode: String, domain: IntentDomain, inVehicle: Bool) -> (modeZh: String, intents: [AtomicIntentID]) {
+        if let bp = MissionBlueprintRegistry.shared.blueprint(for: goalMode) {
+            return (bp.titleZh, bp.orderedIntents)
         }
         switch domain {
         case .d1MenuMap:
@@ -516,12 +577,20 @@ public struct ActionChainSnapshot: Sendable, Equatable {
         activeGate: String,
         overrideReason: String,
         txSummary: String,
-        recentEvents: [IntentChangeEvent]
+        recentEvents: [IntentChangeEvent],
+        isMapSearching: Bool = false
     ) -> ActionChainSnapshot {
         let (modeZh, baseChain) = canonicalChain(goalMode: goalMode, domain: domain, inVehicle: inVehicle)
-        // Map `walk_explore` cleanly onto Step 0 (`scan_car_waink`) during `sell_car` so rolling back to on-foot
-        // car search ALWAYS anchors at Step 0 and strictly cancels ALL downstream steps (approach/lockpick/enter/sell)!
-        let effectiveIntent: AtomicIntentID = (goalMode == "sell_car" && intent == .walkExplore) ? .scanCarWaink : intent
+        let isMissionActive = isAIRunning || isMapSearching
+        // Map `walk_explore` cleanly onto Step 0 (`scan_car_waink`) during `sell_car`, and anchor map searching directly to `.mapFindSprayChop`/`.mapFindStore`!
+        let effectiveIntent: AtomicIntentID = {
+            if isMapSearching {
+                if baseChain.contains(.mapFindSprayChop) { return .mapFindSprayChop }
+                if baseChain.contains(.mapFindStore) { return .mapFindStore }
+            }
+            if goalMode == "sell_car" && intent == .walkExplore { return .scanCarWaink }
+            return intent
+        }()
         let activeIdxInBase = baseChain.firstIndex(of: effectiveIntent)
         let isPreempted = (activeIdxInBase == nil) || !overrideReason.isEmpty || isQTEActive || isWatchdogActive
 
@@ -555,13 +624,13 @@ public struct ActionChainSnapshot: Sendable, Equatable {
         for (i, item) in baseChain.enumerated() {
             let status: String
             var detail = ""
-            if !isAIRunning {
+            if !isMissionActive {
                 // When AI is stopped / resetting for a new run, NEVER display stale active or done checkmarks!
                 status = "pending"
                 detail = "待啟動"
             } else if item == effectiveIntent {
                 status = "active"
-                detail = activeActionZh.isEmpty ? activeBranchZh : activeActionZh
+                detail = isMapSearching ? "🗺️ 選單 VLM 標記最近目標中..." : (activeActionZh.isEmpty ? activeBranchZh : activeActionZh)
             } else if let curIdx = activeIdxInBase {
                 if i < curIdx {
                     status = "done"
@@ -612,35 +681,27 @@ public struct ActionChainSnapshot: Sendable, Equatable {
 
         let pipeline: [ActionChainStageStatus] = [
             ActionChainStageStatus(
-                id: "st_sense", code: "01 感知", titleZh: "視訊/VLM/HUD",
-                valueZh: isConnected ? (vlmActive ? "串流+VLM在線" : "串流+CV在線") : "未連線",
+                id: "st_sense", code: "01 感知", titleZh: "串流/ANE/指南針",
+                valueZh: isConnected ? (vlmActive ? "60Hz CV+選單VLM" : "60Hz CV+Depth/YOLO") : "未連線",
                 active: isConnected, tint: isConnected ? "cyan" : "gray"
             ),
             ActionChainStageStatus(
-                id: "st_domain", code: "02 大類", titleZh: "Layer A",
-                valueZh: domain.labelZh,
-                active: isAIRunning, tint: isAIRunning ? "blue" : "gray"
+                id: "st_bev", code: "02 BEV", titleZh: "小地圖+障礙融合",
+                valueZh: isMissionActive ? "\(domain.labelZh) · \(intent.labelZh)" : "待命",
+                active: isMissionActive, tint: isMissionActive ? "teal" : "gray"
             ),
             ActionChainStageStatus(
-                id: "st_intent", code: "03 意圖", titleZh: "Layer B",
-                valueZh: "\(intent.labelZh) (\(intent.rawValue))",
-                active: isAIRunning, tint: isPreempted ? "orange" : (isAIRunning ? "purple" : "gray")
+                id: "st_brain", code: "03 大腦", titleZh: isMapSearching ? "選單VLM" : "60Hz S0",
+                valueZh: isMapSearching
+                    ? "🗺️ 選單 VLM 獨佔標記中"
+                    : (isQTEActive ? "⚡ P1 QTE 搶佔" : (isWatchdogActive ? "🔧 脫困接管" : (activeActionZh.isEmpty ? activeBranchZh : String(activeActionZh.prefix(26))))),
+                active: isMissionActive,
+                tint: isMapSearching ? "purple" : ((isQTEActive || isWatchdogActive) ? "red" : (isMissionActive ? "orange" : "gray"))
             ),
             ActionChainStageStatus(
-                id: "st_guard", code: "04 仲裁", titleZh: "S005 / QTE",
-                valueZh: isQTEActive ? "P1 QTE 搶佔" : (isWatchdogActive ? "看門狗脫困" : (!overrideReason.isEmpty ? "S005 介入" : (jevActive ? "Jev 正常" : "待命"))),
-                active: isQTEActive || isWatchdogActive || !overrideReason.isEmpty || jevActive,
-                tint: (isQTEActive || isWatchdogActive) ? "red" : (!overrideReason.isEmpty ? "orange" : "blue")
-            ),
-            ActionChainStageStatus(
-                id: "st_s0", code: "05 執行", titleZh: "S0 動作",
-                valueZh: activeActionZh.isEmpty ? activeBranchZh : String(activeActionZh.prefix(26)),
-                active: isAIRunning, tint: isAIRunning ? "orange" : "gray"
-            ),
-            ActionChainStageStatus(
-                id: "st_out", code: "06 輸出", titleZh: "安全閘 & TX",
+                id: "st_out", code: "04 輸出", titleZh: "安全閘 & TX",
                 valueZh: "\(activeGate) · \(txSummary.isEmpty ? "歸零" : String(txSummary.prefix(20)))",
-                active: isAIRunning && !txSummary.isEmpty, tint: isAIRunning ? "green" : "gray"
+                active: isMissionActive && !txSummary.isEmpty, tint: isMissionActive ? "green" : "gray"
             )
         ]
 

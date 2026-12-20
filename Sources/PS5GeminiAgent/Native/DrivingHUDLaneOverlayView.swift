@@ -101,6 +101,11 @@ struct DrivingHUDLaneOverlayView: View {
                             legacyObstacleBoxes(size: vRect.size)
                         }
                     }
+                    // Restored `lane_aim_depth_obstacles_proof` Top-Left Lane/Clearance Pill + Bottom-Right 2D BEV Radar!
+                    if shouldRenderLane {
+                        fsdTopLeftStatusPill(size: vRect.size)
+                        fsdBEVRadarOverlay(size: vRect.size)
+                    }
                 }
             }
             .frame(width: vRect.width, height: vRect.height, alignment: .topLeading)
@@ -238,7 +243,7 @@ struct DrivingHUDLaneOverlayView: View {
                     )
 
                     if !obs.contour.isEmpty && obs.contour.count >= 3 {
-                        // Structural Depth Obstacle (PILLAR / WALL / BARRIER / WALL AHEAD): crisp 3D silhouette polygon!
+                        // Structural Depth Obstacle (PILLAR / WALL / BARRIER / WALL AHEAD): crisp 3D silhouette polygon + ground-contact baseline!
                         var poly = Path()
                         poly.move(to: CGPoint(x: sz.width * obs.contour[0][0], y: sz.height * obs.contour[0][1]))
                         for pt in obs.contour.dropFirst() {
@@ -247,6 +252,11 @@ struct DrivingHUDLaneOverlayView: View {
                         poly.closeSubpath()
                         ctx.fill(poly, with: .color(col.opacity(obs.source == "DEPTH_WALL" ? 0.24 : 0.19)))
                         ctx.stroke(poly, with: .color(col), style: StrokeStyle(lineWidth: obs.inCorridor ? 2.4 : 1.7, lineJoin: .round))
+                        // Crisp white ground-contact baseline matching `lane_aim_depth_obstacles_proof.mp4`
+                        var baseLine = Path()
+                        baseLine.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+                        baseLine.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+                        ctx.stroke(baseLine, with: .color(.white.opacity(0.92)), lineWidth: 1.8)
                     } else {
                         // YOLO+Depth Dynamic Vehicle / Pedestrian: translucent fill + Tesla-style corner brackets
                         let rPath = Path(roundedRect: rect, cornerRadius: 4)
@@ -277,25 +287,60 @@ struct DrivingHUDLaneOverlayView: View {
             }
             .frame(width: w, height: h)
 
-            // Crisp floating distance + threat + source tags
+            // Crisp floating distance + threat + source tags (`[Y+D]` / `[D]` matching `lane_aim_depth_obstacles_proof.mp4`)
             ForEach(filteredObs) { obs in
                 let col = threatColor(obs.threat)
-                let srcTag = obs.source == "YOLO+DEPTH" ? "" : " 3D"
-                let ttcStr = obs.ttcSeconds.map { String(format: " TTC%.1fs", $0) } ?? ""
-                let tag = String(format: "%@%@ %.1fm%@", obs.label, srcTag, obs.distM, ttcStr)
+                let srcTag = obs.source == "YOLO+DEPTH" ? " [Y+D]" : " [D]"
+                let ttcStr = obs.ttcSeconds.map { String(format: " TTC:%.1fs", $0) } ?? ""
+                let tag = String(format: "%@ %.1fm%@%@", obs.label, obs.distM, srcTag, ttcStr)
                 Text(tag)
                     .font(.system(size: 8.5, weight: .black, design: .monospaced))
-                    .foregroundColor(obs.threat == "RED" ? .white : .black)
+                    .foregroundColor(.white)
                     .padding(.horizontal, 4.5)
                     .padding(.vertical, 1.5)
-                    .background(col.opacity(0.92))
+                    .background(Color.black.opacity(0.78))
+                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(col, lineWidth: 1.2))
                     .cornerRadius(3)
                     .position(
-                        x: max(46, min(w - 46, w * obs.cx)),
+                        x: max(54, min(w - 54, w * obs.cx)),
                         y: max(12, h * obs.y1 - 8)
                     )
             }
         }
+    }
+
+    // MARK: - 2b. Top-Left FSD Lane & SpeedCap Status Pill (exact `lane_aim_depth_obstacles_proof.mp4` style)
+
+    private func fsdTopLeftStatusPill(size: CGSize) -> some View {
+        let fsd = model.lastANE.fsd
+        let lane = fsd.lane
+        let s0 = fsd.s0
+        let laneText = hasFreshFSD
+            ? String(format: "LANE: L=%@ R=%@ | W=%.1fm | CONF=%d%%", lane.leftType, lane.rightType, lane.laneWidthM, Int((lane.laneConfidence * 100).rounded()))
+            : "LANE: CV STANDBY"
+        let clearText = hasFreshFSD
+            ? String(format: "CLR %.1fm | CAP %d%% | AIM %+.2f | OBS %+.2f", min(40.0, s0.minCorridorDistM), Int((s0.safeSpeedCap * 100).rounded()), s0.laneAimOffset, s0.obsAvoidShift)
+            : ""
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(laneText)
+                .font(.system(size: 9.0, weight: .bold, design: .monospaced))
+                .foregroundColor(Color(red: 0.90, green: 0.98, blue: 0.42))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.72))
+                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color(red: 0.72, green: 0.85, blue: 0.25).opacity(0.85), lineWidth: 1.0))
+                .cornerRadius(3)
+            if !clearText.isEmpty {
+                Text(clearText)
+                    .font(.system(size: 8.2, weight: .bold, design: .monospaced))
+                    .foregroundColor(s0.minCorridorDistM < 8.0 ? .red : (s0.minCorridorDistM < 16.0 ? .orange : .mint))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.black.opacity(0.68))
+                    .cornerRadius(3)
+            }
+        }
+        .position(x: min(size.width * 0.42, 136), y: 20)
     }
 
     // MARK: - 3. Bottom-Right High-Precision 2D BEV Bird's-Eye Radar (0..30m Range Rings + Obstacles + Safe Path)
@@ -330,22 +375,51 @@ struct DrivingHUDLaneOverlayView: View {
                     )
                 }
 
-                // Distance range arcs (8m RED, 16m ORANGE, 24m GRAY)
+                // Curved distance range arcs (8m RED, 16m ORANGE, 28m YELLOW — matching `lane_aim_depth_obstacles_proof.mp4`!)
                 let rings: [(Double, Color)] = [
-                    (8.0, Color.red.opacity(0.45)),
-                    (16.0, Color.orange.opacity(0.38)),
-                    (24.0, Color.white.opacity(0.20))
+                    (8.0, Color.red.opacity(0.55)),
+                    (16.0, Color.orange.opacity(0.48)),
+                    (28.0, Color.yellow.opacity(0.35))
                 ]
                 for (dm, col) in rings {
-                    let p = m2px(latM: 0, distM: dm)
-                    var line = Path()
-                    line.move(to: CGPoint(x: 6, y: p.y))
-                    line.addLine(to: CGPoint(x: w - 6, y: p.y))
-                    ctx.stroke(line, with: .color(col), style: StrokeStyle(lineWidth: 1.0, dash: [4, 4]))
+                    let rPx = usableH * CGFloat(dm / maxDistM)
+                    var arc = Path()
+                    arc.addArc(
+                        center: CGPoint(x: w * 0.5, y: egoY),
+                        radius: rPx,
+                        startAngle: .degrees(205),
+                        endAngle: .degrees(335),
+                        clockwise: false
+                    )
+                    ctx.stroke(arc, with: .color(col), style: StrokeStyle(lineWidth: 1.0))
+                }
+
+                // 0. Live 16x16 Ego-Aligned Bottom-Left Minimap Road / Intersection / Police / Shop Ground Map Layer!
+                let cv = model.lastDirectCV
+                if cv.minimapBevGrid.count == 256 {
+                    let cellW = w / 16.0
+                    let cellH = (h - 28.0) / 16.0
+                    for gy in 0..<16 {
+                        for gx in 0..<16 {
+                            let cell = cv.minimapBevGrid[gy * 16 + gx]
+                            guard cell != 0 else { continue }
+                            let rx = CGFloat(gx) * cellW
+                            let ry = 10.0 + CGFloat(gy) * cellH
+                            let rect = CGRect(x: rx, y: ry, width: cellW + 0.6, height: cellH + 0.6)
+                            let fillCol: Color
+                            switch cell {
+                            case 1: fillCol = Color(red: 0.58, green: 0.66, blue: 0.74).opacity(0.22) // Minimap asphalt road / intersection
+                            case 2: fillCol = Color.cyan.opacity(0.28)                               // Cyan GPS corridor
+                            case 3: fillCol = Color.red.opacity(0.32)                                // Police search/vision cone
+                            case 4: fillCol = Color.purple.opacity(0.45)                             // Shop / Pay 'n' Spray POI
+                            default: continue
+                            }
+                            ctx.fill(Path(rect), with: .color(fillCol))
+                        }
+                    }
                 }
 
                 // Live Unified BEV GPS Polyline + Obstacle-Avoiding Planned Path (EXACT same plan fed into S0!)
-                let cv = model.lastDirectCV
                 let bevPlan = model.liveBEVLocalPlan
                 let hasRealGPSPoly = bevPlan.gpsPoints.count >= 2
                 let hasGPS = hasRealGPSPoly || cv.purePursuitDetected || cv.gpsDetected

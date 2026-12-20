@@ -1704,6 +1704,47 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         let roadOpenC = rmRes.openC
         let roadOpenR = rmRes.openR
 
+        // 4d. 16x16 Ego-Heading-Aligned Minimap Road/Building/Police/Shop Occupancy Grid for Unified BEV (<0.05ms zero-copy)
+        //     Row 0 = far ahead (28m), Row 15 = ego nose (0m); Col 0 = -12m (left), Col 15 = +12m (right).
+        var minimapBevGrid = [UInt8](repeating: 0, count: 256)
+        do {
+            let arrowRad = purePursuitArrowDeg * Double.pi / 180.0
+            let cosA = cos(arrowRad), sinA = sin(arrowRad)
+            let playerPxX = Double(miniX0) + Double(miniW) * 0.50
+            let playerPxY = Double(miniY0) + Double(miniH) * 0.78
+            let pxPerMeterX = (Double(miniW) * 0.48) / 24.0
+            let pxPerMeterY = (Double(miniH) * 0.76) / 30.0
+            for gy in 0..<16 {
+                let distM = (Double(15 - gy) / 15.0) * 28.0
+                for gx in 0..<16 {
+                    let latM = ((Double(gx) / 15.0) * 2.0 - 1.0) * 12.0
+                    // Rotate ego-frame (+latM=right, +distM=forward) by minimap arrow heading into minimap pixel coords
+                    let mRight = latM * cosA + distM * sinA
+                    let mUp = -latM * sinA + distM * cosA
+                    let px = Int((playerPxX + mRight * pxPerMeterX).rounded())
+                    let py = Int((playerPxY - mUp * pxPerMeterY).rounded())
+                    guard px >= miniX0 && px < min(w, miniX0 + miniW) && py >= miniY0 && py < min(h, miniY0 + miniH) else { continue }
+                    let off = py * bytesPerRow + px * 4
+                    let bv = Int(ptr[off]), gv = Int(ptr[off + 1]), rv = Int(ptr[off + 2])
+                    let hsv = MinimapHSVPIDController.rgbToHSV(r: rv, g: gv, b: bv)
+                    let luma = (rv + (gv << 1) + bv) >> 2
+                    let cell: UInt8
+                    if hsv.h >= 165.0 && hsv.h <= 205.0 && hsv.s >= 0.42 && hsv.v >= 0.45 {
+                        cell = 2 // Cyan GPS route
+                    } else if ((hsv.h <= 18.0 || hsv.h >= 342.0) || (hsv.h >= 195.0 && hsv.h <= 258.0)) && hsv.s >= 0.48 && hsv.v >= 0.45 {
+                        cell = 3 // Red/Blue police vision cone / search zone
+                    } else if ((hsv.h >= 252.0 && hsv.h <= 356.0) || (hsv.h >= 40.0 && hsv.h <= 68.0)) && hsv.s >= 0.28 && hsv.v >= 0.48 {
+                        cell = 4 // Shop / Pay 'n' Spray POI blip
+                    } else if luma >= roadLumaThresh && hsv.s <= roadSatThresh {
+                        cell = 1 // Drivable minimap road / parking asphalt
+                    } else {
+                        cell = 0 // Off-road building / curb / grass
+                    }
+                    minimapBevGrid[gy * 16 + gx] = cell
+                }
+            }
+        }
+
         return DirectCVFrame(
             timestamp: Date().timeIntervalSinceReferenceDate,
             width: w,
@@ -1784,7 +1825,8 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             topCompassPoliceOffsetX: topCompassScan.policeOffsetX,
             topCompassPoliceRatio: topCompassScan.policeRatio,
             topCompassWaypointDetected: topCompassScan.waypointDetected,
-            topCompassWaypointOffsetX: topCompassScan.waypointOffsetX
+            topCompassWaypointOffsetX: topCompassScan.waypointOffsetX,
+            minimapBevGrid: minimapBevGrid
         )
     }
 

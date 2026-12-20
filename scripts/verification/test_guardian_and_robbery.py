@@ -2239,6 +2239,129 @@ do {
     results.append(TestRes(id: "C45", title: "螢幕上方指南針 ROI 60Hz 警察紅藍方位＋青色目標偵測（藍天零誤報＋右側警力自動反打左逃）", passed: ok, detail: String(format: "skyClean=%@ pol=%@(off=%+.2f,esc=%+.2f,%@) wp=%@(off=%+.2f)", "\(skyClean)", "\(alertRes.policeDetected)", alertRes.policeOffsetX, alertRes.policeEscapeSteerX, alertRes.policeDirectionZh, "\(alertRes.waypointDetected)", alertRes.waypointOffsetX)))
 }
 
+// =========================================================================
+// C47: Extensible MissionBlueprintRegistry + Guaranteed Map Mark on New Car + Minimap-Road BEV Planning
+// =========================================================================
+do {
+    // 1. Extensible MissionBlueprintRegistry supports runtime registration of brand-new tasks without hardcoding
+    let customBP = MissionBlueprint(
+        id: "taxi_vip_test",
+        titleZh: "🚕 VIP 載客任務",
+        targetMapQuery: "飯店",
+        orderedIntents: [.enterVehicle, .mapFindStore, .follow]
+    )
+    MissionBlueprintRegistry.shared.register(customBP)
+    let resolved = ActionChainSnapshot.canonicalChain(goalMode: "taxi_vip_test", domain: .d5ExploreMove, inVehicle: true)
+    let customOK = resolved.modeZh == "🚕 VIP 載客任務" && resolved.intents == [.enterVehicle, .mapFindStore, .follow]
+
+    // 2. ActionChain stays active on Step 5 (map_find_spray_chop) even while isAIRunning=false during VLM map search!
+    let mapSnap = ActionChainSnapshot.build(
+        goalMode: "sell_car",
+        longTermGoal: "賺超過1000元", shortTermGoal: "偷車賣給最近噴漆店", microGoal: "標記最近噴漆店",
+        domain: .d1MenuMap, intent: .mapFindSprayChop, inVehicle: true,
+        isAIRunning: false, isConnected: true, vlmActive: true, jevActive: false,
+        isQTEActive: false, qteStatus: "", isWatchdogActive: false,
+        activeBranchZh: "menuOCR", activeActionZh: "VLM標記中", activeGate: "menu_only",
+        overrideReason: "", txSummary: "", recentEvents: [], isMapSearching: true
+    )
+    let mapChainOK = mapSnap.steps.contains(where: { $0.intentId == "map_find_spray_chop" && $0.status == "active" })
+        && mapSnap.pipelineStages.count == 4
+
+    // 3. CleanSellCarController on a newly stolen car MUST request nearest Pay 'n' Spray map marking even if a stale cyan GPS line exists!
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var firedMapOnNewCar = false
+    var t = 100.0
+    for _ in 0..<85 {
+        t += 0.10
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.10, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "正在駕駛跑車", ocrLines: [],
+            depthOpenL: 0.80, depthOpenC: 0.85, depthOpenR: 0.80, frontCollisionRisk: false,
+            motionEnergy: 0.055, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 420.0,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: 0.0, purePursuitHeadingDeg: 0.0,
+            purePursuitCteM: 0.0, purePursuitTangentDeg: 0.0, purePursuitCurvatureDeg: 1.0,
+            purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.75, roadOpenC: 0.85, roadOpenR: 0.75
+        ))
+        if o.requestMapDropOff { firedMapOnNewCar = true; break }
+    }
+
+    // 4. Unified BEV with 16x16 minimap road grid prefers drivable paved road on RIGHT (cell=1) over off-road/police on LEFT (cell=0/3)!
+    var roadGrid = [UInt8](repeating: 0, count: 256)
+    for gy in 0..<16 {
+        for gx in 8..<16 { roadGrid[gy * 16 + gx] = 1 } // RIGHT half is paved road; LEFT half is off-road/building!
+        for gx in 0..<6 { roadGrid[gy * 16 + gx] = 3 }  // LEFT side has police cone!
+    }
+    var gpsLine: [DrivingCVCore.BEVRoutePoint] = []
+    for k in 1...10 { gpsLine.append(DrivingCVCore.BEVRoutePoint(latM: 0.0, distM: Double(k) * 2.5)) }
+    let bevMapPlan = DrivingCVCore.planBEVRouteWithObstacles(
+        gpsPoints: gpsLine,
+        obstacles: [(latM: 0.0, distM: 10.0, halfW: 1.2)],
+        fallbackSteer: 0.0,
+        prevAvoidShiftM: 0.0,
+        egoSpeedMps: 10.0,
+        minimapRoadGrid: roadGrid
+    )
+    let bevRoadOK = bevMapPlan.valid && bevMapPlan.avoidShiftM > 0.5
+
+    let ok = customOK && mapChainOK && firedMapOnNewCar && bevRoadOK
+    results.append(TestRes(id: "C47", title: "可擴充 MissionBlueprintRegistry＋新偷車輛必標最近烤漆店＋16x16 小地圖路面融合 BEV 避障", passed: ok, detail: String(format: "custom=%@ mapChain=%@ newCarMap=%@ bevRoad=%@(shift=%+.2fm)", "\(customOK)", "\(mapChainOK)", "\(firedMapOnNewCar)", "\(bevRoadOK)", bevMapPlan.avoidShiftM)))
+}
+
+// =========================================================================
+// C48: Restored `lane_aim_depth_obstacles_proof` FSD DepthV2 Drop-In SpeedCap & Front-Block Brake
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 0.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    // 1. Tight clearance speedCap=0.10 -> throttle MUST scale down cleanly (r2 <= 30)
+    let oCap = ctrl.step(CleanSellCarController.Input(
+        nowTs: 1.0, dt: 0.066, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "道路行駛", ocrLines: [],
+        depthOpenL: 0.25, depthOpenC: 0.78, depthOpenR: 0.65, frontCollisionRisk: false,
+        motionEnergy: 0.055, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 300.0,
+        turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        purePursuitDetected: true, purePursuitSteer: 0.0, purePursuitHeadingDeg: 0.0,
+        purePursuitCteM: 0.0, purePursuitTangentDeg: 0.0, purePursuitCurvatureDeg: 1.0,
+        purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+        roadOpenL: 0.70, roadOpenC: 0.80, roadOpenR: 0.70,
+        laneDetected: true, laneAimOffset: 0.25, laneConfidence: 0.80,
+        obstacleAvoidShift: 0.45,
+        fsdSafeSpeedCap: 0.10, fsdBrake: 0.0, fsdMinCorridorDistM: 4.4
+    ))
+    // 2. Front-block fsdBrake=0.82 -> MUST cut throttle to 0 and apply strong L2 brake (>= 200)
+    let oBrk = ctrl.step(CleanSellCarController.Input(
+        nowTs: 1.1, dt: 0.066, vehicles: [ego],
+        characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "前方卡車阻擋", ocrLines: [],
+        depthOpenL: 0.15, depthOpenC: 0.35, depthOpenR: 0.85, frontCollisionRisk: false,
+        motionEnergy: 0.055, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 295.0,
+        turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        purePursuitDetected: true, purePursuitSteer: 0.0, purePursuitHeadingDeg: 0.0,
+        purePursuitCteM: 0.0, purePursuitTangentDeg: 0.0, purePursuitCurvatureDeg: 1.0,
+        purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+        roadOpenL: 0.70, roadOpenC: 0.80, roadOpenR: 0.70,
+        laneDetected: true, laneAimOffset: 0.25, laneConfidence: 0.80,
+        obstacleAvoidShift: 0.50,
+        fsdSafeSpeedCap: 0.10, fsdBrake: 0.82, fsdMinCorridorDistM: 2.7
+    ))
+    let capOK = oCap.r2 <= 30 && oCap.lx > 3000
+    let brkOK = oBrk.r2 == 0 && oBrk.l2 >= 200
+    let ok = capOK && brkOK
+    results.append(TestRes(id: "C48", title: "回復 lane_aim_depth_obstacles_proof FSD DepthV2 控制律：限速係數 speedCap 生效＋前方阻擋強制煞停 L2", passed: ok, detail: "cap=(r2:\(oCap.r2),lx:\(oCap.lx)) brk=(r2:\(oBrk.r2),l2:\(oBrk.l2))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

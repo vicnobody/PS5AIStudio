@@ -1985,8 +1985,8 @@ private struct JevDebugInspectorSheet: View {
     // Clean Debug defaults: Game Video (left) + Model Outputs (right) full-bleed hero row, with full-height Decision Tree below.
     @State private var showGameVideo: Bool = true
     @State private var showCVOverlay: Bool = true
-    @State private var showLaneOverlay: Bool = false
-    @State private var showYoloOverlay: Bool = false
+    @State private var showLaneOverlay: Bool = true
+    @State private var showYoloOverlay: Bool = true
     @State private var showModelOutputsPanel: Bool = true
     @State private var showFlowGraph: Bool = true
     @State private var showIntentChainPanel: Bool = true

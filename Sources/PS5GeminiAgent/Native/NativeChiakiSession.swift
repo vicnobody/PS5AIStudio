@@ -537,7 +537,7 @@ public final class NativePS5StudioModel: ObservableObject {
         return VehicleSafetyGate.evaluate(gi)
     }
 
-    @Published public var fsdLiveHUDEnabled: Bool = false
+    @Published public var fsdLiveHUDEnabled: Bool = true
 
     public func setFSDLiveHUDEnabled(_ enabled: Bool) {
         if fsdLiveHUDEnabled == enabled { return }
@@ -1082,9 +1082,17 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
-        // Load persisted AI Tuning mission & historical improvement trajectory + 13 per-module toggles
+        // Load persisted AI Tuning mission & historical improvement trajectory + per-module toggles
         self.tuningState = AITuningStore.load(projectDir: self.resolvedProjectDir())
         self.moduleToggles = ModuleToggleStore.load(projectDir: self.resolvedProjectDir())
+        // One-time migration to Lean 4-Stage 12-Node Architecture (purges saved legacy Jev/CloudS3/Audio toggles!)
+        if !UserDefaults.standard.bool(forKey: "ps5aistudio.leanArchV1Migrated") {
+            self.moduleToggles.enableLocalS1Jev = false
+            self.moduleToggles.enableCloudS3Auditor = false
+            self.moduleToggles.enableAcousticClassifier = false
+            ModuleToggleStore.save(self.moduleToggles, projectDir: self.resolvedProjectDir())
+            UserDefaults.standard.set(true, forKey: "ps5aistudio.leanArchV1Migrated")
+        }
 
         // Start embedded LAN Web Mirror Server on port 8766 for phones/tablets/browsers on the same Wi-Fi!
         let lanServer = NativeLANWebServer(port: 8766, model: self)
@@ -1532,7 +1540,8 @@ public final class NativePS5StudioModel: ObservableObject {
             activeGate: activeTriggerGateProfile.rawValue,
             overrideReason: invariantOverrideReason,
             txSummary: lastTxSummary,
-            recentEvents: recentIntentEvents
+            recentEvents: recentIntentEvents,
+            isMapSearching: mapSearchState.isRunning
         )
     }
 
@@ -6026,7 +6035,8 @@ public final class NativePS5StudioModel: ObservableObject {
             obstacles: bevObstaclesNow,
             fallbackSteer: liveCV.purePursuitDetected ? liveCV.purePursuitSteer : (liveCV.gpsDetected ? liveCV.nearOffset : 0.0),
             prevAvoidShiftM: liveBEVLocalPlan.avoidShiftM,
-            egoSpeedMps: max(0.0, latestSwiftS0MotionEnergy * 145.0)
+            egoSpeedMps: max(0.0, latestSwiftS0MotionEnergy * 145.0),
+            minimapRoadGrid: liveCV.minimapBevGrid
         )
         if bevPlanNow.valid {
             computeProfiler.tickBlock("bevPlan")
@@ -6145,7 +6155,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 bevPlanSteer: bevPlanNow.bevSteer,
                 bevPlanAvoidShiftM: bevPlanNow.avoidShiftM,
                 bevPlanMinClearanceM: bevPlanNow.minClearanceM,
-                bevPlanBlockedAhead: bevPlanNow.blockedAhead
+                bevPlanBlockedAhead: bevPlanNow.blockedAhead,
+                fsdSafeSpeedCap: fsdFreshClean ? lastANE.fsd.s0.safeSpeedCap : 1.0,
+                fsdBrake: fsdFreshClean ? lastANE.fsd.s0.s0Brake : 0.0,
+                fsdMinCorridorDistM: fsdFreshClean ? lastANE.fsd.s0.minCorridorDistM : 40.0
             ))
             lx = cleanOut.lx
             ly = cleanOut.ly
@@ -6204,7 +6217,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 case .hotwireStartEngine:
                     return (.d3VehicleSell, .enterVehicle)
                 case .driveToShop:
-                    if mapSearchState.isRunning {
+                    if mapSearchState.isRunning || cleanOut.requestMapDropOff || !cleanSellCarController.hasMarkedSprayShop {
                         return (.d1MenuMap, .mapFindSprayChop)
                     }
                     let ocrAllClean = lastANE.allOCRTexts.joined(separator: " ")

@@ -103,6 +103,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let bevPlanAvoidShiftM: Double
         public let bevPlanMinClearanceM: Double
         public let bevPlanBlockedAhead: Bool
+        // Accelerated DepthAnythingV2 + Ground Residual FSD S0 Drop-In safety signals (`lane_aim_depth_obstacles_proof` law!)
+        public let fsdSafeSpeedCap: Double
+        public let fsdBrake: Double
+        public let fsdMinCorridorDistM: Double
 
         public init(
             nowTs: TimeInterval,
@@ -149,7 +153,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             bevPlanSteer: Double = 0.0,
             bevPlanAvoidShiftM: Double = 0.0,
             bevPlanMinClearanceM: Double = 40.0,
-            bevPlanBlockedAhead: Bool = false
+            bevPlanBlockedAhead: Bool = false,
+            fsdSafeSpeedCap: Double = 1.0,
+            fsdBrake: Double = 0.0,
+            fsdMinCorridorDistM: Double = 40.0
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -196,6 +203,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.bevPlanAvoidShiftM = bevPlanAvoidShiftM
             self.bevPlanMinClearanceM = bevPlanMinClearanceM
             self.bevPlanBlockedAhead = bevPlanBlockedAhead
+            self.fsdSafeSpeedCap = fsdSafeSpeedCap
+            self.fsdBrake = fsdBrake
+            self.fsdMinCorridorDistM = fsdMinCorridorDistM
         }
     }
 
@@ -346,6 +356,8 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var lastReverseEndedAt: TimeInterval = -999.0
     private var noRouteSince: TimeInterval = 0
     private var lastMapRequestAt: TimeInterval = -999.0
+    private var hasMarkedSprayShopThisVehicle: Bool = false
+    public var hasMarkedSprayShop: Bool { hasMarkedSprayShopThisVehicle }
     private var lastCircleMenuEscapeAt: TimeInterval = -999.0
     private var circleMenuHoldUntil: TimeInterval = 0
     // Internal Vehicle Gyroscope + Rear-View Anchor + Turn Signal + Front-Car Horn + Double-Tap R3 Forward Camera Recenter
@@ -440,6 +452,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastReverseEndedAt = -999.0
         noRouteSince = 0
         lastMapRequestAt = -999.0
+        hasMarkedSprayShopThisVehicle = false
         lastCircleMenuEscapeAt = -999.0
         circleMenuHoldUntil = 0
     }
@@ -455,6 +468,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         consecutiveFailedReverses = 0
         postReverseEscapeUntil = 0
         lastReverseEndedAt = -999.0
+        hasMarkedSprayShopThisVehicle = true
         noRouteSince = 0
         lastMapRequestAt = nowTs
     }
@@ -1198,24 +1212,22 @@ public final class CleanSellCarController: @unchecked Sendable {
         if standingOut && onFootConfirmAcc >= 1.0 {
             phase = .findCar
             phaseStartedAt = input.nowTs
+            hasMarkedSprayShopThisVehicle = false
             return Output(phase: .findCar, statusZh: "🚶 [Clean] 已下車 → 重新找車")
         }
 
-        // Request VLMMapSearch once if driving at 0★ with ZERO visible teal minimap route for >= 4.0s!
-        // Never trust a stale numeric OCR distance when there is ZERO teal GPS line on the minimap,
-        // EXCEPT when we JUST arrived within <= 35m of the spray shop (GTA 6 clears the teal line right outside the bay!).
-        // Also guard against carjack NPC pull-out (`!standingOut && onFootConfirmAcc < 0.15`) so VLMMapSearch
-        // NEVER pauses the AI while an angry driver is dragging Jason out of the car (`v46` fix)!
-        // Require genuine GPS route (`purePursuitDetected` spline OR live on-screen numeric distance readout);
-        // never let a stray cyan minimap icon (`gpsDetected=true` with `gpsDistanceMeters=nil`) suppress Pay 'n' Spray search,
-        // AND never spuriously reopen the map mid-drive when a real `gpsDistanceMeters` (e.g. 515m) is already active on HUD!
+        // Request VLMMapSearch for nearest Pay 'n' Spray (`給點顏色噴漆店`) if:
+        //  (a) we have NOT yet marked a Pay 'n' Spray for THIS stolen vehicle (even if a stale non-spray cyan line exists!), OR
+        //  (b) we lost our GPS route (`!hasRoute`) while driving at 0★ and are not right outside the spray bay (<=35m).
+        // Never fires while an angry NPC is dragging the player out (`!standingOut && onFootConfirmAcc < 0.15`).
         let distNow = input.gpsDistanceMeters ?? 9999.0
         let hasActiveDistance = (distNow > 1.0 && distNow < 4000.0)
         let hasRoute = input.purePursuitDetected || hasActiveDistance
         let justArrivedNearShop = (distNow > 1.0 && distNow <= 35.0)
         let safeSeatedForMap = !standingOut && onFootConfirmAcc < 0.15 && (drivingClearAcc >= 0.8 || (input.nowTs - phaseStartedAt) >= 3.0)
+        let needsSprayWaypointNow = !hasMarkedSprayShopThisVehicle || !hasRoute
         var needMapNow = false
-        if !hasRoute && !justArrivedNearShop && input.wantedStars == 0 && safeSeatedForMap {
+        if needsSprayWaypointNow && !justArrivedNearShop && input.wantedStars == 0 && safeSeatedForMap {
             if noRouteSince <= 0 { noRouteSince = input.nowTs }
             if (input.nowTs - noRouteSince) >= 2.5 && (input.nowTs - lastMapRequestAt) >= 30.0 {
                 lastMapRequestAt = input.nowTs
@@ -1452,11 +1464,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         let depthBias = max(-1.0, min(1.0, depthGap * 1.45))
         let roadGap = input.roadOpenR - input.roadOpenL
         let roadSteer = max(-1.0, min(1.0, roadGap * 2.2))
-        // Drop-in FSD Lane Aiming + Obstacle-Free Corridor shift (leaves S0 core control law 100% unchanged!)
-        let hasReliableLane = input.laneDetected && input.laneConfidence >= 0.40
-        let laneAimShift = hasReliableLane ? max(-0.40, min(0.40, input.laneAimOffset * 0.28)) : 0.0
-        let obsShift = max(-0.42, min(0.42, input.obstacleAvoidShift * 0.65))
-        let corridorShift = max(-0.55, min(0.55, laneAimShift + obsShift))
+        // Drop-in FSD Lane Aiming + DepthAnythingV2/YOLO Obstacle-Free Corridor shift (`lane_aim_depth_obstacles_proof` law!)
+        let hasReliableLane = input.laneDetected && input.laneConfidence >= 0.35
+        let laneAimShift = hasReliableLane ? max(-0.45, min(0.45, input.laneAimOffset * 0.36)) : 0.0
+        let obsShift = max(-0.55, min(0.55, input.obstacleAvoidShift * 0.78))
+        let corridorShift = max(-0.68, min(0.68, laneAimShift + obsShift))
         // Asphalt Road-Veto (offline-calibrated on proof_20261220_080242.mp4 EXIT driveway vs concrete wall/bushes!):
         // When one side has <24% asphalt (wall/bushes) and the other has >=28% smooth asphalt (+14% gap), NEVER turn into the wall!
         let leftNoAsphalt = input.roadOpenL < 0.24 && input.roadOpenR >= 0.28 && roadGap >= 0.14
@@ -1584,10 +1596,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             } else if gpsIntoWall {
                 targetSteer = max(-0.85, min(0.85, depthBias * 0.45 + roadSteer * 0.30 + gpsBoosted * 0.20 + esc + bevFeedbackShift * 0.45))
             } else if hasRichCte && openAhead {
-                // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE (do not double-add bevFeedbackShift when BEV already shapes PurePursuit!)
+                // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE + FSD DepthV2 Obstacle Avoidance (`obsShift`)!
                 directPureLawSteer = true
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.15) : 0.0
-                let extraShift = input.bevPlanValid ? (laneAimShift) : (bevFeedbackShift * 0.35 + corridorShift)
+                let extraShift = input.bevPlanValid ? (laneAimShift + obsShift) : (bevFeedbackShift * 0.35 + corridorShift)
                 targetSteer = max(-1.0, min(1.0, gpsBoosted + extraShift + roadBlend + esc + depthBias * 0.05))
             } else {
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.24) : 0.0
@@ -1714,6 +1726,16 @@ public final class CleanSellCarController: @unchecked Sendable {
             } else if input.bevPlanMinClearanceM < 1.6 {
                 r2Cmd = min(r2Cmd, 185)
             }
+        }
+        // Accelerated DepthAnythingV2 + Ground Residual FSD S0 Drop-In SpeedCap & Front-Block Brake (`lane_aim_depth_obstacles_proof` law!)
+        if input.fsdSafeSpeedCap < 0.99 {
+            let capFrac = max(0.0, min(1.0, input.fsdSafeSpeedCap))
+            r2Cmd = UInt8((Double(r2Cmd) * capFrac).rounded())
+        }
+        if input.fsdBrake >= 0.25 && (vPred >= 2.0 || input.motionEnergy >= 0.016) {
+            r2Cmd = 0
+            let fsdL2 = UInt8(min(235, Int((input.fsdBrake * 255.0).rounded())))
+            l2Cmd = max(l2Cmd, fsdL2)
         }
         lastDriveR2 = r2Cmd
         lastDriveL2 = l2Cmd

@@ -507,6 +507,8 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let topCompassPoliceRatio: Double
     public let topCompassWaypointDetected: Bool
     public let topCompassWaypointOffsetX: Double
+    // 16x16 Ego-Aligned Minimap Road & Map Occupancy Grid for Unified BEV (0=offroad/wall, 1=road, 2=gps, 3=police, 4=shop)
+    public let minimapBevGrid: [UInt8]
 
     public init(
         timestamp: TimeInterval,
@@ -582,7 +584,8 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         topCompassPoliceOffsetX: Double = 0.0,
         topCompassPoliceRatio: Double = 0.0,
         topCompassWaypointDetected: Bool = false,
-        topCompassWaypointOffsetX: Double = 0.0
+        topCompassWaypointOffsetX: Double = 0.0,
+        minimapBevGrid: [UInt8] = []
     ) {
         self.timestamp = timestamp
         self.width = width
@@ -658,6 +661,7 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.topCompassPoliceRatio = topCompassPoliceRatio
         self.topCompassWaypointDetected = topCompassWaypointDetected
         self.topCompassWaypointOffsetX = topCompassWaypointOffsetX
+        self.minimapBevGrid = minimapBevGrid
     }
 
     public static let empty = DirectCVFrame(
