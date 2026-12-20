@@ -2727,6 +2727,30 @@ do {
     results.append(TestRes(id: "C61", title: "暫停選單防 OPTIONS 無限開關迴圈：單字/頁尾 OCR 或 VLM 辨識暫停選單立即按 × 進大地圖，純實戰仍正常按 OPTIONS", passed: ok, detail: "A=\(decA.action) B=\(decB.action) C=\(decC.action)"))
 }
 
+// =========================================================================
+// C62: Bollard/Fence Mid-Distance Car Approach Deadlock Breaker
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    let farTruck = CleanSellCarController.VehicleBox(x: 0.72, y: 0.45, w: 0.21, h: 0.24, confidence: 0.74)
+    var brokeOut = false
+    for i in 0..<30 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 10.0 + Double(i) * 0.1, dt: 0.1, vehicles: [farTruck],
+            characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+            vlmObservation: "站在防撞柱後方", ocrLines: [], depthOpenL: 0.80, depthOpenC: 0.16, depthOpenR: 0.51,
+            frontCollisionRisk: true, motionEnergy: 0.005, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ly > 0 && o.intentStage == .exploreFindCar && o.statusZh.contains("阻擋") {
+            brokeOut = true
+            break
+        }
+    }
+    results.append(TestRes(id: "C62", title: "防撞柱/圍籬隔車卡死脫困：逼近中距離車輛 (w=21%) 遭前障阻擋 2.2s 自動封鎖扇區並退步轉向開闊側繞開", passed: brokeOut, detail: "brokeOut=\(brokeOut)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

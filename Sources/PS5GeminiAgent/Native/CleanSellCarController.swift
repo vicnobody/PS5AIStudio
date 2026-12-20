@@ -304,6 +304,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var boardingWaitUntil: TimeInterval = 0
     private var boardingDoorStillAcc: Double = 0
     private var wedgedAtCarAcc: Double = 0
+    private var approachStuckAcc: Double = 0
     private var frozenDoorLockAcc: Double = 0
     private var lastFrozenLockpickProbeAt: TimeInterval = -999.0
     private var triangleAttemptsOnCar: Int = 0
@@ -403,6 +404,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         lockpickHoldUntil = 0
         boardingWaitUntil = 0
         boardingDoorStillAcc = 0
+        wedgedAtCarAcc = 0
+        approachStuckAcc = 0
         triangleAttemptsOnCar = 0
         blacklistedSectors.removeAll()
         cameraLiftUntil = 0
@@ -948,6 +951,28 @@ public final class CleanSellCarController: @unchecked Sendable {
                     intentStage: .approachCarDoor
                 )
             }
+            // C62: Approach-obstacle deadlock breaker — if a bollard/fence/pillar/wall blocks Jason while approaching
+            // a mid-distance car (!closeToDoor) with low motion or close center obstacle for >= 2.2s, step back & detour around!
+            if !closeToDoor && (input.motionEnergy < 0.012 || input.depthOpenC < 0.30) {
+                approachStuckAcc += dt
+                if approachStuckAcc >= 2.2 {
+                    approachStuckAcc = 0
+                    blacklistedSectors.append((cx: car.cx, expiresAt: input.nowTs + 22.0))
+                    recentSeenCars.removeAll()
+                    carRescanCooldownUntil = input.nowTs + 3.5
+                    avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+                    avoidWallUntil = input.nowTs + 2.8
+                    return Output(
+                        lx: Int16((avoidWallDir * 24000.0).rounded()), ly: 18000,
+                        rx: Int16((avoidWallDir * 14500.0).rounded()),
+                        holdCross: false, phase: .findCar,
+                        statusZh: "🚧 [Clean] 逼近車輛遭柱體/圍籬阻擋 (2.2s) → 退步繞開改道",
+                        intentStage: .exploreFindCar
+                    )
+                }
+            } else {
+                approachStuckAcc = 0
+            }
             let lxCmd = Int16((errX * 26000.0).rounded())
             let rxCmd = Int16((errX * 11500.0).rounded())
             // Decelerate smoothly as we close in (drop sprint at w>=0.14 and slow walk at w>=0.20) so Jason NEVER
@@ -963,6 +988,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
 
         // Priority 4.5: 5-Second Short-Term Object Memory -> STOP forward inertia & pan (R) smoothly so BEV stays locked!
+        approachStuckAcc = 0
         if input.nowTs < carRescanUntil {
             let scanEl = input.nowTs - carRescanStartedAt
             // Slower smooth camera pan (12500..14500 instead of 23500..28000) so BEV rotation & YOLO stay 100% synced!
