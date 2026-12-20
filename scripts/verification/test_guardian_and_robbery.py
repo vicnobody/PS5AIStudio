@@ -14,6 +14,7 @@ SWIFT_SRCS = [
         NATIVE / "PS5GameSessionGuardian.swift",
         NATIVE / "VLMMenuCatalogAndSearcher.swift",
         NATIVE / "ANEPerceptor.swift",
+        NATIVE / "FSDPerceptionEngine.swift",
         NATIVE / "TrackingAndFlow.swift",
         NATIVE / "TraversabilityAnalyzer.swift",
         NATIVE / "SceneFingerprintAnalyzer.swift",
@@ -26,6 +27,7 @@ SWIFT_SRCS = [
 ]
 
 TEST_MAIN = r'''
+import CoreVideo
 import Foundation
 
 struct TestRes: Codable { let id: String; let title: String; let passed: Bool; let detail: String }
@@ -1703,6 +1705,47 @@ do {
     }
     let ok = anchored && zeroRightStick && sawLeftSignal && sawHorn && !hornReFiredEarly && abs(lastYaw) > 0.1
     results.append(TestRes(id: "C33", title: "車況陀螺儀＋車尾鎖定＋方向燈＋前車按喇叭(L3)：上車鎖定車尾與陀螺航向(零亂轉R)、左轉亮左燈、前車擋道自動按L3喇叭且守2.8s冷卻", passed: ok, detail: "anchored=\(anchored) zeroR=\(zeroRightStick) leftSig=\(sawLeftSignal) horn=\(sawHorn) earlyRefire=\(hornReFiredEarly) yaw=\(String(format: "%.1f", lastYaw))°"))
+}
+
+// C34: 5-tile pure-ANE MobileCLIP-S0 encoder + 18 GTA6 zero-shot prompts + stuck detection + rear-view anchor
+do {
+    let enc = MultiTileVisionEncoder()
+    enc.loadEncoderIfPresent(modelsDirectory: "\(FileManager.default.currentDirectoryPath)/models", computeUnits: .cpuAndNeuralEngine)
+    let selfTest = MultiTileVisionEncoder.runSelfTest()
+    let loaded = (selfTest["modelLoaded"] as? Bool) ?? false
+    let promptCnt = (selfTest["promptCount"] as? Int) ?? 0
+    // Create synthetic 320x180 BGRA pixelBuffer to test batched 5-tile ANE inference, stuck loop, & rear anchor
+    var pb: CVPixelBuffer?
+    let attrs: [CFString: Any] = [
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+        kCVPixelBufferMetalCompatibilityKey: true
+    ]
+    CVPixelBufferCreate(kCFAllocatorDefault, 320, 180, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+    var s1 = MultiTileVisionSnapshot.empty
+    var s7 = MultiTileVisionSnapshot.empty
+    if let pb {
+        CVPixelBufferLockBaseAddress(pb, [])
+        if let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) {
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            for y in 0..<180 {
+                for x in 0..<320 {
+                    let p = base + y * bpr + x * 4
+                    p[0] = UInt8((x + y) % 255)
+                    p[1] = UInt8((y * 2) % 255)
+                    p[2] = UInt8((x * 2) % 255)
+                    p[3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        s1 = enc.encodeBatch(pixelBuffer: pb)
+        enc.captureRearAnchor()
+        for _ in 0..<7 {
+            s7 = enc.encodeBatch(pixelBuffer: pb)
+        }
+    }
+    let ok = loaded && promptCnt >= 18 && s1.modelLoaded && s1.computeUnits == "ANE" && s1.tileTopLabels.count == 5 && !s1.semanticScores.isEmpty && s7.isSemanticStuck && s7.rearAnchorSim > 0.98
+    results.append(TestRes(id: "C34", title: "5 切片純 ANE MobileCLIP-S0 零樣本語意＋語意卡死偵測＋車尾錨定", passed: ok, detail: "loaded=\(loaded) prompts=\(promptCnt) cu=\(s1.computeUnits) labels=\(s1.tileTopLabels.count) semKeys=\(s1.semanticScores.count) stuck=\(s7.isSemanticStuck) rearSim=\(String(format: "%.3f", s7.rearAnchorSim)) ms=\(s7.latencyMs)"))
 }
 
 let enc = JSONEncoder()

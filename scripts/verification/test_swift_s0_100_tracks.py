@@ -1014,6 +1014,7 @@ def get_swift_sources(controller_override: Optional[Path] = None) -> List[Path]:
     ctrl_path = controller_override if controller_override is not None else (NATIVE / "CleanSellCarController.swift")
     srcs = [
         NATIVE / "ANEPerceptor.swift",
+        NATIVE / "FSDPerceptionEngine.swift",
         NATIVE / "TrackingAndFlow.swift",
         NATIVE / "TraversabilityAnalyzer.swift",
         NATIVE / "SceneFingerprintAnalyzer.swift",
