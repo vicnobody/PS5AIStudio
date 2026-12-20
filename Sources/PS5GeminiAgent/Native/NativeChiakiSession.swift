@@ -7116,24 +7116,31 @@ public final class NativePS5StudioModel: ObservableObject {
         st.resolvedLabel = target.displayLabelZh
         st.phase = VLMMapSearchPhase.openingPauseMenu.rawValue
         st.phaseZh = "啟動本地 VLM 準備搜尋"
-        st.maxSteps = 28
+        st.maxSteps = 34
         st.resultSummary = "⏳ 正在啟動本地 VLM 並慢速搜尋「\(target.displayLabelZh)」..."
         mapSearchState = st
         appendTimeline(source: "🗺️ VLM搜尋", detail: "啟動慢速選單搜尋「\(trimmed)」→ 對照圖鑑 \(target.displayLabelZh)")
 
         mapSearchTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var detectedUnsellableVehicle = false
             defer {
                 self.mapSearchState.isRunning = false
                 self.mapSearchTask = nil
                 let stampNow = Date().timeIntervalSinceReferenceDate
                 if shouldAutoResumeAI && !Task.isCancelled && self.isConnected && !self.isAIRunning {
-                    self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務（180s 內不重開地圖）")
-                    self.startAI()
-                    // MUST set cooldown & restore CleanSellCar driving phase AFTER startAI() because startAI() resets state!
-                    self.lastSellCarDropOffMapAt = stampNow
-                    if wasCleanDrivingBeforeMap {
-                        self.cleanSellCarController.resumeDrivingAfterMap(nowTs: stampNow)
+                    if detectedUnsellableVehicle {
+                        self.appendTimeline(source: "🚫 自動換車", detail: "噴漆店回報「沒有興趣」→ 自動重啟 AI 並立刻下車改偷可賣轎車/休旅車")
+                        self.startAI()
+                        self.cleanSellCarController.abandonUnsellableVehicle(nowTs: stampNow)
+                    } else {
+                        self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務（180s 內不重開地圖）")
+                        self.startAI()
+                        // MUST set cooldown & restore CleanSellCar driving phase AFTER startAI() because startAI() resets state!
+                        self.lastSellCarDropOffMapAt = stampNow
+                        if wasCleanDrivingBeforeMap {
+                            self.cleanSellCarController.resumeDrivingAfterMap(nowTs: stampNow)
+                        }
                     }
                 } else {
                     self.lastSellCarDropOffMapAt = stampNow
@@ -7158,7 +7165,7 @@ public final class NativePS5StudioModel: ObservableObject {
             var waypointPressedCount = 0
             var lastActionWasOptions = false
 
-            for step in 1...28 {
+            for step in 1...34 {
                 if Task.isCancelled { return }
                 self.mapSearchState.stepCount = step
                 self.mapSearchState.phase = phase.rawValue
@@ -7182,6 +7189,24 @@ public final class NativePS5StudioModel: ObservableObject {
                     || (ocrJoined.contains("選擇") && ocrJoined.contains("返回"))
                 ) && !looksMapNow
                 let looksPhoneNow = (ocrJoined.contains("小提醒") || ocrJoined.contains("則通知") || ocrJoined.lowercased().contains("rydeme")) && !looksMapNow && !looksPauseNow
+
+                // Fast Pay 'n' Spray Sellability Gate (proven in v49c & v50b):
+                // If Pay 'n' Spray map popup explicitly says "沒有興趣", immediately abort marking & close map to swap cars!
+                if trimmed.contains("噴漆") && looksMapNow && ocrJoined.contains("沒有興趣") && !detectedUnsellableVehicle {
+                    detectedUnsellableVehicle = true
+                    phase = .closingMap
+                    self.appendTimeline(source: "🚫 賣車快篩", detail: "噴漆店彈窗顯示「沒有興趣」（非可收購載具）→ 立即按 ○ 關閉地圖換偷轎車/休旅車！")
+                }
+                if detectedUnsellableVehicle {
+                    if !looksMapNow && !looksPauseNow {
+                        self.mapSearchState.resultSummary = "🚫 噴漆店對此車沒有興趣 → 已返回遊戲準備換車"
+                        return
+                    }
+                    self.pressManual("circle", duration: 0.24)
+                    lastActionWasOptions = false
+                    try? await Task.sleep(nanoseconds: 1_100_000_000)
+                    continue
+                }
 
                 // Skip 3B VLM inference on pure gameplay/phone frames OR when Vision OCR already has crisp
                 // category + white-bar highlighted item during list scrolling (cuts map search from 85s -> ~20s!).

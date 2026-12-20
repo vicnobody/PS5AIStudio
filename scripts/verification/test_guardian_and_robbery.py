@@ -1571,6 +1571,36 @@ do {
     results.append(TestRes(id: "C28", title: "防搶車衝突誤開地圖保護：遭路人拉下車或未穩定行駛時絕不觸發 VLMMapSearch 暫停 AI", passed: ok, detail: "triggeredWhilePulledOut=\(triggeredWhilePulledOut)"))
 }
 
+// C29: Pay 'n' Spray "沒有興趣" Unsellable Vehicle Auto-Reject + Traditional Chinese Van/Pickup Blacklist!
+do {
+    let badNames = ["威皮 瀾波", "州際 '80 拖曳者", "冒險家野牛 3800"]
+    let allBadDetected = badNames.allSatisfy { CleanSellCarController.isForkliftOrNonSellable([$0]) }
+    let goodAllowed = !CleanSellCarController.isForkliftOrNonSellable(["絕緻 屌王 3600LX"])
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 100.0)
+    ctrl.abandonUnsellableVehicle(nowTs: 105.0)
+    let out = ctrl.step(CleanSellCarController.Input(
+        nowTs: 105.05, dt: 0.05, vehicles: [],
+        characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "正在駕駛貨車", ocrLines: [],
+        depthOpenL: 0.6, depthOpenC: 0.7, depthOpenR: 0.7,
+        frontCollisionRisk: false, motionEnergy: 0.01, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let ok = allBadDetected && goodAllowed && out.phase == .findCar && out.holdTriangle && out.r2 == 0
+    results.append(TestRes(id: "C29", title: "賣車快篩：噴漆店回報「沒有興趣」或偵測瀾波/野牛3800/拖曳者立即按 △ 棄車遠離換偷轎車", passed: ok, detail: "bad=\(allBadDetected) good=\(goodAllowed) phase=\(out.phase.rawValue) holdTri=\(out.holdTriangle)"))
+}
+
+// C30: Main Pause Menu OCR Guard — NEVER get stuck inside GTA 6 Pause Menu ("地圖 遊戲 商店 設定")!
+do {
+    let pauseDetected = CleanSellCarController.isAccidentalMenuOverlay(["地圖", "遊戲", "商店", "協助", "設定"])
+    let sellMenuSafe = !CleanSellCarController.isAccidentalMenuOverlay(["給點顏色噴漆店", "出售載具", "選擇", "返回"])
+    let ok = pauseDetected && sellMenuSafe
+    results.append(TestRes(id: "C30", title: "主暫停選單逃脫保護：誤留暫停選單立刻觸發按 ○ 退回遊戲，且絕不誤關噴漆店賣車選單", passed: ok, detail: "pauseDetected=\(pauseDetected) sellMenuSafe=\(sellMenuSafe)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

@@ -401,6 +401,27 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastMapRequestAt = nowTs
     }
 
+    /// Called immediately when Pay 'n' Spray map popup reports `"沒有興趣"` (unsellable commercial van/pickup/tow truck):
+    /// Exits the unsellable vehicle via △, blacklists it for 45s, clears 5s car memory, and walks away 4.5s to steal a passenger car/SUV!
+    public func abandonUnsellableVehicle(nowTs: TimeInterval) {
+        phase = .findCar
+        phaseStartedAt = nowTs
+        inCarConfirmAcc = 0
+        onFootConfirmAcc = 0
+        reverseActive = false
+        driveStuckAcc = 0
+        consecutiveFailedReverses = 0
+        recentSeenCars.removeAll()
+        carRescanUntil = 0
+        carRescanStartedAt = 0
+        carRescanCooldownUntil = nowTs + 6.0
+        blacklistedSectors.append((cx: 0.50, expiresAt: nowTs + 45.0))
+        boardingWaitUntil = 0
+        triangleTapHoldUntil = nowTs + 0.24
+        walkAwayUntil = nowTs + 4.5
+        lastMapRequestAt = nowTs - 150.0 // Allow fast map re-check on the NEXT stolen passenger car!
+    }
+
     // MARK: - Pure Perception Helpers (Deterministic & Unit-Tested)
 
     public static func isVLMDriving(_ obs: String) -> Bool {
@@ -454,11 +475,17 @@ public final class CleanSellCarController: @unchecked Sendable {
             || joined.contains("挖土機") || joined.contains("壓路機")
             || joined.contains("怪手") || joined.contains("dozer")
             || joined.contains("移動機械手臂") || joined.contains("機械手臂")
-            // Live v15 proved Pay 'n' Spray rejects commercial work vans ("對威皮勁速沒有興趣")!
+            // Live v15/v48/v49/v50 proved Pay 'n' Spray rejects commercial vans, flatbeds & work pickups ("沒有興趣")!
             || joined.contains("威皮勁速") || joined.contains("勁速")
+            || joined.contains("瀾波") || joined.contains("拖曳者")
+            || joined.contains("野牛") || joined.contains("3800")
+            || joined.contains("平板") || joined.contains("貨車")
+            || joined.contains("垃圾車") || joined.contains("巴士")
+            || joined.contains("公車") || joined.contains("吊車")
             || joined.contains("黑客") || joined.contains("speedo")
             || joined.contains("burrito") || joined.contains("pony")
             || joined.contains("rumpo") || joined.contains("boxville")
+            || joined.contains("bison") || joined.contains("flatbed")
     }
 
     /// Hard User Rule: NEVER drive or sell Jason's or Lucia's personal vehicle (costs more to re-register/insure!).
@@ -487,6 +514,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         return joined.contains("攝影工坊") || joined.contains("儲存相片") || joined.contains("對焦距離")
             || joined.contains("覆寫遊戲存檔") || joined.contains("關閉選單")
             || joined.contains("控制模式") || joined.contains("暫停預覽")
+            || (joined.contains("地圖") && (joined.contains("遊戲") || joined.contains("設定")))
+            || (joined.contains("選擇") && joined.contains("返回"))
             || lower.contains("gta+") || lower.contains("gta +")
     }
 
@@ -598,8 +627,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
 
         // Already seated inside a car (e.g. mission started inside parked car, or boarding finished!)
-        // Never treat as already seated while a locked-door prompt is actively shown outside the door!
-        let confirmedSeated = !Self.hasLockedDoorPrompt(input.ocrLines)
+        // Never treat as already seated while a locked-door prompt is actively shown OR while actively exiting an abandoned/unsellable car!
+        let confirmedSeated = input.nowTs >= walkAwayUntil
+            && !Self.hasLockedDoorPrompt(input.ocrLines)
             && ((!standingOut && vlmDrv && inCarConfirmAcc >= 0.25)
                 || (!standingOut && egoCar && inCarConfirmAcc >= 0.65))
         if confirmedSeated {
@@ -608,7 +638,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             return Output(phase: .startEngine, statusZh: "🚗 [Clean] 已確認入座車內 → 測試發動引擎", isInVehicle: true)
         }
         // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car!
-        if !standingOut && (vlmDrv || egoCar) && !Self.hasLockedDoorPrompt(input.ocrLines) {
+        if input.nowTs >= walkAwayUntil && !standingOut && (vlmDrv || egoCar) && !Self.hasLockedDoorPrompt(input.ocrLines) {
             return Output(phase: .findCar, statusZh: "🚗 [Clean] 確認是否已在車內（暫停 △ 防誤下車）", isInVehicle: true)
         }
 
