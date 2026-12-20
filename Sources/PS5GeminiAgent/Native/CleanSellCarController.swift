@@ -502,7 +502,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         blacklistedSectors.append((cx: 0.50, expiresAt: nowTs + 45.0))
         boardingWaitUntil = 0
         triangleTapHoldUntil = nowTs + 0.24
-        walkAwayUntil = nowTs + 4.5
+        walkAwayUntil = nowTs + 14.0
         lastMapRequestAt = nowTs - 150.0 // Allow fast map re-check on the NEXT stolen passenger car!
     }
 
@@ -656,14 +656,17 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
 
         // Hard User Rule #1: NEVER drive or sell Jason's / Lucia's own personal vehicle!
-        // Immediately exit via △ (0.22s hold), blacklist for 45s, and walk away 4.0s to steal a street car instead!
+        // Immediately exit via △ (0.22s hold), blacklist for 45s, and sprint away 14.0s with Depth3D wall avoidance to steal a street car instead!
         if Self.isPersonalVehicle(input.ocrLines) && input.nowTs >= walkAwayUntil {
             phase = .findCar
             phaseStartedAt = input.nowTs
+            recentSeenCars.removeAll()
+            carRescanUntil = 0
+            carRescanStartedAt = 0
             blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 45.0))
             boardingWaitUntil = 0
             triangleTapHoldUntil = input.nowTs + 0.22
-            walkAwayUntil = input.nowTs + 4.0
+            walkAwayUntil = input.nowTs + 14.0
             return Output(
                 tapTriangle: true, holdTriangle: true, phase: .findCar,
                 statusZh: "🚫 [Clean] 偵測個人載具（嚴禁賣自己的車）→ 按 △ 下車遠離改偷路邊車"
@@ -756,15 +759,28 @@ public final class CleanSellCarController: @unchecked Sendable {
             onFootZeroMotionAcc = 0
         }
 
-        // Walk briskly away from a just-abandoned dead/wrecked car for 4.0s so we NEVER re-enter the same wreck!
+        // Walk briskly away from a just-abandoned/personal/fake car with Depth3D wall avoidance + road steering so we NEVER ram walls or re-enter it!
         if input.nowTs < walkAwayUntil {
             let keepExitTri = input.nowTs < triangleTapHoldUntil
-            let dir: Double = (input.depthOpenR >= input.depthOpenL) ? 0.45 : -0.45
+            let blockedByWall = input.depthOpenC < 0.44 && (min(input.depthOpenL, input.depthOpenR) < 0.35 || input.motionEnergy < 0.012)
+            if !keepExitTri && blockedByWall {
+                let avoidDir: Double = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+                let avoidLy: Int16 = (input.depthOpenC < 0.30) ? 14000 : -10000
+                return Output(
+                    lx: Int16((avoidDir * 24000.0).rounded()), ly: avoidLy,
+                    rx: Int16((avoidDir * 14500.0).rounded()), ry: 0,
+                    holdTriangle: false, holdCross: false, phase: .findCar,
+                    statusZh: "🧱 [Clean] 遠離原車遇牆壁避障轉向開闊馬路（剩 \(String(format: "%.1fs", walkAwayUntil - input.nowTs))）",
+                    intentStage: .exploreFindCar
+                )
+            }
+            let roadSteer = max(-0.70, min(0.70, input.minimapRoadSteerX * 0.55 + (input.depthOpenR - input.depthOpenL) * 0.45))
+            let dir: Double = (abs(roadSteer) >= 0.08) ? roadSteer : ((input.depthOpenR >= input.depthOpenL) ? 0.25 : -0.25)
             return Output(
                 lx: Int16((dir * 26000.0).rounded()), ly: -31000,
                 rx: Int16((dir * 11500.0).rounded()), ry: 0,
                 holdTriangle: keepExitTri, holdCross: !keepExitTri, phase: .findCar,
-                statusZh: "🏃 [Clean] 遠離報廢/卡死車輛（剩 \(String(format: "%.1fs", walkAwayUntil - input.nowTs))）改找新車",
+                statusZh: "🏃 [Clean] 遠離個人/報廢車輛衝向大馬路（剩 \(String(format: "%.1fs", walkAwayUntil - input.nowTs))）改找新車",
                 intentStage: .exploreFindCar
             )
         }
@@ -871,19 +887,20 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Prune 5-second rolling spatial memory of recently seen vehicles!
         recentSeenCars.removeAll { (input.nowTs - $0.ts) > 5.0 }
 
-        // Priority 4: Track & approach best non-blacklisted parked vehicle (ignore giant static semi-trailers!)
+        // Priority 4: Track & approach best non-blacklisted parked vehicle (ignore giant static semi-trailers & low-conf trailer-house windows!)
         let bestCar = input.vehicles
             .filter { v in
                 let isGiantSemiTrailer = (v.w >= 0.52 && v.h >= 0.42 && v.y < 0.22)
-                return !isGiantSemiTrailer
+                let isWallWindowFalsePositive = (v.confidence < 0.54 && (v.y < 0.25 || v.h >= 0.45))
+                return !isGiantSemiTrailer && !isWallWindowFalsePositive
                     && v.confidence >= 0.40 && v.w >= 0.08 && v.y2 >= 0.44
                     && !blacklistedSectors.contains(where: { abs($0.cx - v.cx) < 0.22 })
             }
             .max(by: { ($0.w * $0.h) < ($1.w * $1.h) })
 
         if let car = bestCar {
-            // Record in 5-second short-term spatial memory & cancel any active stop-and-pan rescan immediately!
-            if car.w >= 0.11 || car.y2 >= 0.56 {
+            // Record genuine high-confidence ground vehicles in 5-second short-term spatial memory (never store low-conf wall/window flickers!)
+            if car.confidence >= 0.55 && car.y >= 0.22 && (car.w >= 0.11 || car.y2 >= 0.56) {
                 recentSeenCars.append(ShortTermCarMemoryEntry(ts: input.nowTs, cx: car.cx, w: car.w, y2: car.y2))
                 if recentSeenCars.count > 40 { recentSeenCars.removeFirst(recentSeenCars.count - 40) }
             }
@@ -910,6 +927,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                     triangleAttemptsOnCar = 0
                     avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
                     avoidWallUntil = input.nowTs + 2.0
+                    walkAwayUntil = input.nowTs + 6.0
                     return Output(
                         lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -28000,
                         rx: Int16((avoidWallDir * 12000.0).rounded()),

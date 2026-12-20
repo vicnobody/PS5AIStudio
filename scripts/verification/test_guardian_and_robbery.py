@@ -2648,6 +2648,54 @@ do {
     results.append(TestRes(id: "C59", title: "噴漆店地圖彈窗個人載具硬攔截：「對菲斯特艾斯創有興趣」立即退車換偷路邊街車，路邊車正常放行", passed: ok, detail: "blocksPersonal=\(blocksPersonal) allowsStreet=\(allowsStreet)"))
 }
 
+// =========================================================================
+// C60: Trailer-Window False-Positive Filter + 14s Depth3D Walk-Away Escape
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    let wallWindow = CleanSellCarController.VehicleBox(x: 0.01, y: 0.12, w: 0.33, h: 0.62, confidence: 0.47)
+    // 1) Low-conf tall house-window box must NEVER trigger car approach or 5s memory rescan!
+    let o1 = ctrl.step(CleanSellCarController.Input(
+        nowTs: 10.0, dt: 0.1, vehicles: [wallWindow],
+        characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+        vlmObservation: "站在木屋旁", ocrLines: [], depthOpenL: 0.15, depthOpenC: 0.78, depthOpenR: 0.84,
+        frontCollisionRisk: false, motionEnergy: 0.02, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.35,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let o2 = ctrl.step(CleanSellCarController.Input(
+        nowTs: 10.2, dt: 0.1, vehicles: [],
+        characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+        vlmObservation: "站在木屋旁", ocrLines: [], depthOpenL: 0.15, depthOpenC: 0.78, depthOpenR: 0.84,
+        frontCollisionRisk: false, motionEnergy: 0.02, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.35,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    // 2) After abandonUnsellableVehicle (e.g. personal car veto), MUST still walk away at t+10s AND pivot away from wall when depthC=0.22!
+    ctrl.abandonUnsellableVehicle(nowTs: 20.0)
+    let oWall = ctrl.step(CleanSellCarController.Input(
+        nowTs: 25.0, dt: 0.1, vehicles: [],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.45,
+        vlmObservation: "遠離個人車", ocrLines: [], depthOpenL: 0.15, depthOpenC: 0.22, depthOpenR: 0.85,
+        frontCollisionRisk: true, motionEnergy: 0.01, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let oRoad = ctrl.step(CleanSellCarController.Input(
+        nowTs: 30.0, dt: 0.1, vehicles: [],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.45,
+        vlmObservation: "遠離個人車", ocrLines: [], depthOpenL: 0.45, depthOpenC: 0.82, depthOpenR: 0.85,
+        frontCollisionRisk: false, motionEnergy: 0.03, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.30,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let ignoredWindow = (o1.intentStage == .exploreFindCar) && (o2.intentStage == .exploreFindCar)
+    let avoidedWallOnEscape = (oWall.ly > 0 && oWall.lx > 0 && !oWall.holdCross)
+    let stillSprintingAt10s = (oRoad.ly == -31000 && oRoad.holdCross && oRoad.statusZh.contains("遠離"))
+    let ok = ignoredWindow && avoidedWallOnEscape && stillSprintingAt10s
+    results.append(TestRes(id: "C60", title: "屋窗誤辨car過濾與14秒Depth3D遠離逃逸：低信心高牆框不入5秒記憶，棄個人車沿開闊馬路避牆狂奔14秒徹底脫離", passed: ok, detail: "ignoredWindow=\(ignoredWindow) avoidedWall=\(avoidedWallOnEscape) sprint10s=\(stillSprintingAt10s)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
