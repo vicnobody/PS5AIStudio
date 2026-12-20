@@ -1756,7 +1756,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         l2: self.lastAppliedL2,
                         activeButtonsText: self.activeKeys.sorted().joined(separator: "+"),
                         elapsedSec: nowEl,
-                        waterPct: aneSnap.semanticScene.waterPct,
+                        waterPct: aneSnap.semanticScene.waterPct / 100.0,
                         waterAheadHazard: aneSnap.semanticScene.waterAheadHazard,
                         isInWater: self.cleanSellCarController.lastIsInWater,
                         ladderDetected: self.cleanSellCarController.lastLadderDetected,
@@ -6256,7 +6256,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 fsdMinCorridorDistM: fsdFreshClean ? lastANE.fsd.s0.minCorridorDistM : 40.0,
                 squarePinkRatio: liveCV.squarePinkRatio,
                 takingDamage: lastANE.lightweightCV.hud.takingDamage || liveCV.damageVignette >= 0.08,
-                waterPct: lastANE.semanticScene.waterPct,
+                waterPct: lastANE.semanticScene.waterPct / 100.0,
                 waterAheadHazard: lastANE.semanticScene.waterAheadHazard,
                 hasLadderHint: lastANE.allOCRTexts.contains(where: { $0.contains("梯") || $0.contains("攀爬") })
                     || localMetaObservation.contains("梯子")

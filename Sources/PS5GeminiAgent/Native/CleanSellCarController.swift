@@ -724,7 +724,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             || vlmObservation.contains("海裡") || vlmObservation.contains("水面") {
             return true
         }
-        return !isDriving && waterPct >= 0.42
+        return !isDriving && waterPct >= 0.55
     }
 
     // MARK: - Main 60Hz Step
@@ -1014,8 +1014,8 @@ public final class CleanSellCarController: @unchecked Sendable {
                 intentStage: .exploreFindCar
             )
         }
-        // Proactive Water Avoidance BEFORE falling into a canal/marina!
-        if input.waterAheadHazard || input.waterPct >= 0.25 {
+        // Proactive Water Avoidance BEFORE falling into a canal/marina (ignores wet puddles < 28%!)
+        if input.waterAheadHazard && input.waterPct >= 0.28 {
             let dryTurn: Double = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
             return Output(
                 lx: Int16((dryTurn * 28000.0).rounded()), ly: -18000,

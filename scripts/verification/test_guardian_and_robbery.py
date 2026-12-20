@@ -3288,6 +3288,7 @@ with tempfile.TemporaryDirectory() as td:
         "ProofHUDCompositor.render(" in tuning_src
         and "ProofHUDCompositor.defaultWidth" in sess_src
         and "ProofCompositeOverlaySnapshot(" in sess_src
+        and "semanticScene.waterPct / 100.0" in sess_src
         and "[WALL SHAPE]" in comp_src
         and "[CAR BOX]" in comp_src
         and "2D BEV CORRIDOR & OBSTACLE RADAR" in comp_src
