@@ -2898,6 +2898,57 @@ do {
     results.append(TestRes(id: "C68", title: "步行尋車融合噴漆店導航方向：空飯店停車場內順著青色 GPS 路線走出主幹道找街車不原地繞圈", passed: ok, detail: "lx=\(o.lx) ly=\(o.ly) zh=\(o.statusZh)"))
 }
 
+// =========================================================================
+// C69: Universal Downward-Pitch Recovery (Even With L/R=0.62 Open Road) + Block On-Foot Stage-2 Hotwire Pitch-Lock
+// =========================================================================
+do {
+    // 1. Open-road downward-pitched camera (`L=0.62, C=0.21, R=0.62`, zero cars, low motion) MUST still lift after 3.5s!
+    let ctrl = CleanSellCarController()
+    var liftedWideRoad = false
+    for i in 0..<45 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 20.0 + Double(i) * 0.1, dt: 0.1, vehicles: [],
+            characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+            vlmObservation: "玩家角色站在街道上", ocrLines: [],
+            depthOpenL: 0.62, depthOpenC: 0.21, depthOpenR: 0.62, frontCollisionRisk: false,
+            motionEnergy: 0.005, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ry <= -18000 && o.phase == .findCar { liftedWideRoad = true; break }
+    }
+    // 2. Standing outside during `.startEngine` with red taillight glow (`ringGlow=0.04`) MUST NOT sweep `(R)` downward!
+    let ctrlHW = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    // First enter `.startEngine` cleanly
+    var t = 10.0
+    for _ in 0..<10 {
+        t += 0.1
+        _ = ctrlHW.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.1, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "駕駛汽車", ocrLines: [], depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70,
+            frontCollisionRisk: false, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+    }
+    // Now protagonist is standing outside (`characterDetected=true, characterBoxH=0.45`) with a passing red taillight (`ringGlow=0.04`)
+    var sweptDownOnFoot = false
+    for _ in 0..<12 {
+        t += 0.1
+        let o = ctrlHW.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.1, vehicles: [], characterDetected: true, characterCenterX: 0.48, characterBoxH: 0.45,
+            vlmObservation: "步行", ocrLines: [], depthOpenL: 0.70, depthOpenC: 0.70, depthOpenR: 0.70,
+            frontCollisionRisk: false, motionEnergy: 0.005, ringGlow: 0.04, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ry > 3000 { sweptDownOnFoot = true }
+    }
+    let ok = liftedWideRoad && !sweptDownOnFoot
+    results.append(TestRes(id: "C69", title: "根治俯視地面打轉與車外誤觸階段2點火：寬馬路中心深度<34%照常3.5s抬鏡頭＋禁止車外尾燈觸發(R)下壓掃描", passed: ok, detail: "liftedWideRoad=\(liftedWideRoad) noSweptDownOnFoot=\(!sweptDownOnFoot)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

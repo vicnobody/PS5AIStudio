@@ -1096,18 +1096,22 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
         if input.nowTs < avoidWallUntil {
             lastAvoidWallEndedAt = input.nowTs
-            // C67: If camera is pitched straight DOWN at asphalt/grass (all 3 sectors < 0.46 while Jason is moving smoothly
-            // with motionEnergy >= 0.014 and zero visible vehicles for >= 4.0s!), lift R-stick UP (ry = -20000) to restore horizon!
-            if input.vehicles.isEmpty && input.depthOpenC < 0.46 && input.depthOpenL < 0.46 && input.depthOpenR < 0.46
-                && input.motionEnergy >= 0.014 && (input.nowTs - lastCameraLiftAt) >= 15.0 {
+            // C69: Universal downward-pitch camera recovery — whether all 3 sectors are < 0.42 (looking straight down at
+            // asphalt/grass) OR center is stuck < 0.34 in avoidWall with zero visible cars for >= 3.5s (camera pitched down
+            // over Jason's head even when L/R read 0.60+ on a wide road!), lift R-stick UP (ry = -20000) to restore horizon!
+            let looksPitchedDown = input.vehicles.isEmpty && (
+                input.depthOpenC < 0.34
+                || (input.depthOpenC < 0.42 && input.depthOpenL < 0.42 && input.depthOpenR < 0.42)
+            )
+            if looksPitchedDown && (input.nowTs - lastCameraLiftAt) >= 10.0 {
                 groundLookAcc += dt
-                if groundLookAcc >= 4.0 {
+                if groundLookAcc >= 3.5 {
                     groundLookAcc = 0
                     avoidWallUntil = 0
                     lastCameraLiftAt = input.nowTs
-                    cameraLiftUntil = input.nowTs + 0.55
+                    cameraLiftUntil = input.nowTs + 0.65
                     return Output(
-                        lx: 0, ly: -18000, rx: 0, ry: -20000,
+                        lx: 0, ly: -20000, rx: 0, ry: -20000,
                         holdCross: false, phase: .findCar,
                         statusZh: "📷 [Clean] 偵測鏡頭俯視地面造成假避牆 → 上推右搖桿(R)抬回水平視角",
                         intentStage: .exploreFindCar
@@ -1218,9 +1222,22 @@ public final class CleanSellCarController: @unchecked Sendable {
     }
 
     private func stepStartEngine(_ input: Input, dt: Double, standingOut: Bool) -> Output {
-        if standingOut && onFootConfirmAcc >= 1.2 && input.nowTs > doorSettleUntil {
+        // C69: If standing outside while Stage-2 (R) hotwire was running, abort immediately AND lift camera horizon
+        // so the bottom-arc (ry > 0) sweep NEVER leaves the on-foot camera pitched straight down at the pavement!
+        if standingOut && ((engineHotwireActive && onFootConfirmAcc >= 0.35) || (onFootConfirmAcc >= 0.85 && input.nowTs > doorSettleUntil)) {
+            let hadHotwirePitch = engineHotwireActive
+            engineHotwireActive = false
             phase = .findCar
             phaseStartedAt = input.nowTs
+            if hadHotwirePitch {
+                lastCameraLiftAt = input.nowTs
+                cameraLiftUntil = input.nowTs + 0.65
+                return Output(
+                    lx: 0, ly: -18000, rx: 0, ry: -20000,
+                    phase: .findCar,
+                    statusZh: "📷 [Clean] 偵測車外誤觸點火 → 中止並上抬鏡頭回正找車"
+                )
+            }
             return Output(phase: .findCar, statusZh: "🚶 [Clean] 偵測仍在車外 → 返回找車")
         }
 
@@ -1283,8 +1300,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // 3b-fast: If neon-pink Stage-2 (R) hotwire ring is ALREADY glowing on screen, start hotwire immediately!
-        if input.ringGlow >= 0.015 {
+        // 3b-fast: If neon-pink Stage-2 (R) hotwire ring is ALREADY glowing on screen (and NOT standing outside!), start hotwire immediately!
+        if !standingOut && input.ringGlow >= 0.015 {
             engineHotwireActive = true
             engineHotwireStartedAt = input.nowTs
             engineProbeTriedReverse = false
@@ -1366,6 +1383,11 @@ public final class CleanSellCarController: @unchecked Sendable {
                     tapTriangle: true, holdTriangle: true, phase: .findCar,
                     statusZh: "🚨 [Clean] 車輛點火測試失敗 → 按 △ 下車換車"
                 )
+            }
+            if standingOut {
+                phase = .findCar
+                phaseStartedAt = input.nowTs
+                return Output(phase: .findCar, statusZh: "🚶 [Clean] 偵測仍在車外（禁止車外掃描點火）→ 返回找車")
             }
             // Start Stage-2 (R) hotwire sweep at bottom-right (0.35 rad ≈ 20° -> sweeps right through GTA 6's bottom half-moon arc!)
             engineHotwireActive = true
