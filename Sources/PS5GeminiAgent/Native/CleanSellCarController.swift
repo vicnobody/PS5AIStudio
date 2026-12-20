@@ -144,6 +144,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let tapTriangle: Bool
         public let holdTriangle: Bool
         public let holdCross: Bool
+        public let holdR1: Bool
         public let phase: Phase
         public let statusZh: String
         public let requestMapDropOff: Bool
@@ -160,6 +161,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             tapTriangle: Bool = false,
             holdTriangle: Bool = false,
             holdCross: Bool = false,
+            holdR1: Bool = false,
             phase: Phase,
             statusZh: String,
             requestMapDropOff: Bool = false,
@@ -168,7 +170,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
-            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross
+            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
             self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
@@ -196,6 +198,8 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var avoidWallDir: Double = 1.0
     private var avoidWallUntil: TimeInterval = 0
     private var onFootZeroMotionAcc: Double = 0
+    private var lastR1ScanAt: TimeInterval = -999.0
+    private var r1ScanHoldUntil: TimeInterval = 0
 
     // Stage-1 & Stage-2 Lockpick / Hotwire internals
     private var lockpickCtrl = LockpickPrecisionController()
@@ -246,6 +250,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         avoidWallDir = 1.0
         avoidWallUntil = 0
         onFootZeroMotionAcc = 0
+        lastR1ScanAt = -999.0
+        r1ScanHoldUntil = 0
         lockpickCtrl.reset(startingAngle: 0)
         sweetSpotHoldSec = 0
         postGlowDropSec = 0
@@ -418,9 +424,35 @@ public final class CleanSellCarController: @unchecked Sendable {
     // MARK: - STATE 1: FIND & BOARD CAR (ON FOOT)
 
     private func stepFindCar(_ input: Input, dt: Double, standingOut: Bool, egoCar: Bool, vlmDrv: Bool) -> Output {
+        // HIGHEST PRIORITY inside `.findCar`: Active HOLD △ for GTA 6's radial "△ 勾門鎖 / △ 複製鑰匙" wheel!
+        // MUST run BEFORE `confirmedSeated` so camera zoom onto the car door during the 1.05s hold NEVER aborts lockpicking!
+        if lockpickHoldUntil > 0 {
+            let heldSec = input.nowTs - lockpickHoldStartedAt
+            let ringAppeared = (input.ringGlow >= 0.010 && heldSec >= 0.25)
+            let promptCleared = (heldSec >= 0.65 && !Self.hasLockedDoorPrompt(input.ocrLines))
+            if ringAppeared || promptCleared || input.nowTs >= lockpickHoldUntil {
+                lockpickHoldUntil = 0
+                lockpickHoldStartedAt = 0
+                enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
+                return Output(
+                    phase: .unlockDoor,
+                    statusZh: "🔓 [Clean] 長按 △ 完成 (\(String(format: "%.2fs", heldSec))) → 進入階段1 (R) 無聲解鎖",
+                    isLockpicking: true
+                )
+            }
+            return Output(
+                holdTriangle: true,
+                phase: .findCar,
+                statusZh: "🔓 [Clean] 長按 △ 啟動勾門鎖/複製鑰匙 (\(String(format: "%.2f", heldSec))/1.05s)",
+                isLockpicking: true
+            )
+        }
+
         // Already seated inside a car (e.g. mission started inside parked car, or boarding finished!)
-        let confirmedSeated = (!standingOut && vlmDrv && inCarConfirmAcc >= 0.25)
-            || (!standingOut && egoCar && inCarConfirmAcc >= 0.65)
+        // Never treat as already seated while a locked-door prompt is actively shown outside the door!
+        let confirmedSeated = !Self.hasLockedDoorPrompt(input.ocrLines)
+            && ((!standingOut && vlmDrv && inCarConfirmAcc >= 0.25)
+                || (!standingOut && egoCar && inCarConfirmAcc >= 0.65))
         if confirmedSeated {
             let boardingSettle: Double = (input.wantedStars >= 1) ? 1.35 : 2.2
             enterStartEngine(nowTs: input.nowTs, settleSec: (input.nowTs < boardingWaitUntil ? boardingSettle : 0.25))
@@ -468,29 +500,6 @@ public final class CleanSellCarController: @unchecked Sendable {
                 lx: 0, ly: -18000, rx: 0, ry: -20000,
                 holdCross: true, phase: .findCar,
                 statusZh: "📷 [Clean] 視角回正並離開原車"
-            )
-        }
-
-        // Active HOLD △ for GTA 6's radial "△ 勾門鎖 / △ 複製鑰匙" prompt (1.05s continuous hold with ZERO (R) movement!)
-        if lockpickHoldUntil > 0 {
-            let heldSec = input.nowTs - lockpickHoldStartedAt
-            let ringAppeared = (input.ringGlow >= 0.010 && heldSec >= 0.25)
-            let promptCleared = (heldSec >= 0.65 && !Self.hasLockedDoorPrompt(input.ocrLines))
-            if ringAppeared || promptCleared || input.nowTs >= lockpickHoldUntil {
-                lockpickHoldUntil = 0
-                lockpickHoldStartedAt = 0
-                enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
-                return Output(
-                    phase: .unlockDoor,
-                    statusZh: "🔓 [Clean] 長按 △ 完成 (\(String(format: "%.2fs", heldSec))) → 進入階段1 (R) 無聲解鎖",
-                    isLockpicking: true
-                )
-            }
-            return Output(
-                holdTriangle: true,
-                phase: .findCar,
-                statusZh: "🔓 [Clean] 長按 △ 啟動勾門鎖/複製鑰匙 (\(String(format: "%.2f", heldSec))/1.05s)",
-                isLockpicking: true
             )
         }
 
@@ -589,10 +598,18 @@ public final class CleanSellCarController: @unchecked Sendable {
             let rxCmd = Int16((errX * 16000.0).rounded())
             // Release × sprint once within ~6m (car.w >= 0.16) so Jason NEVER parkour-vaults onto the car hood/roof!
             let runNow = (car.w < 0.16) && ((sprintCounter % 18) < 13)
+            // Pulse R1 (0.35s, 8s cooldown) while approaching a mid-range parked car to scan its resale value!
+            if car.w >= 0.14 && car.w < 0.28 && abs(car.cx - 0.50) <= 0.25 && (input.nowTs - lastR1ScanAt) >= 8.0 {
+                lastR1ScanAt = input.nowTs
+                r1ScanHoldUntil = input.nowTs + 0.35
+            }
+            let scanR1Now = input.nowTs < r1ScanHoldUntil
             return Output(
                 lx: lxCmd, ly: -30000, rx: rxCmd, ry: 0,
-                holdCross: runNow, phase: .findCar,
-                statusZh: "🏃 [Clean] 鎖定車輛逼近 (w=\(Int(car.w * 100))%, err=\(String(format: "%+.2f", errX)))"
+                holdCross: runNow, holdR1: scanR1Now, phase: .findCar,
+                statusZh: scanR1Now
+                    ? "🔍 [Clean] R1 掃描車輛價值並逼近 (w=\(Int(car.w * 100))%)"
+                    : "🏃 [Clean] 鎖定車輛逼近 (w=\(Int(car.w * 100))%, err=\(String(format: "%+.2f", errX)))"
             )
         }
 
@@ -633,14 +650,14 @@ public final class CleanSellCarController: @unchecked Sendable {
         let elapsed = input.nowTs - phaseStartedAt
         let out = lockpickCtrl.step(redGlow: input.ringGlow)
 
-        if out.phase == .lockedHold || input.ringGlow >= 0.020 {
+        if input.ringGlow >= 0.015 {
             sweetSpotHoldSec += dt
             postGlowDropSec = 0
-        } else if sweetSpotHoldSec >= 0.45 && input.ringGlow < 0.005 {
+        } else if sweetSpotHoldSec >= 0.42 && input.ringGlow < 0.005 {
             postGlowDropSec += dt
         }
 
-        let unlockedNow = (sweetSpotHoldSec >= 0.45 && postGlowDropSec >= 0.25)
+        let unlockedNow = (sweetSpotHoldSec >= 0.42 && postGlowDropSec >= 0.20)
         if unlockedNow {
             enterStartEngine(nowTs: input.nowTs, settleSec: 3.4)
             return Output(
@@ -711,13 +728,13 @@ public final class CleanSellCarController: @unchecked Sendable {
         if engineHotwireActive {
             let el = input.nowTs - engineHotwireStartedAt
             let out = lockpickCtrl.step(redGlow: input.ringGlow)
-            if out.phase == .lockedHold || input.ringGlow >= 0.020 {
+            if input.ringGlow >= 0.015 {
                 sweetSpotHoldSec += dt
                 postGlowDropSec = 0
-            } else if sweetSpotHoldSec >= 0.40 && input.ringGlow < 0.005 {
+            } else if sweetSpotHoldSec >= 0.38 && input.ringGlow < 0.005 {
                 postGlowDropSec += dt
             }
-            let ignitedNow = (sweetSpotHoldSec >= 0.40 && postGlowDropSec >= 0.25)
+            let ignitedNow = (sweetSpotHoldSec >= 0.38 && postGlowDropSec >= 0.20)
             let finishedSweep = lockpickCtrl.noGlowSweepRad > (Double.pi * 2.0 * 1.15) || sweetSpotHoldSec >= 4.2 || el >= 7.5
             if ignitedNow || finishedSweep {
                 engineHotwireActive = false
@@ -892,7 +909,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             if el < revPhaseEnd {
                 let revL2: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
                 return Output(
-                    lx: Int16((reverseDir * 24000.0).rounded()),
+                    lx: Int16((reverseDir * 28500.0).rounded()),
                     r2: 0, l2: revL2,
                     phase: .driveToDropOff,
                     statusZh: "🚗 [Clean] 漸進倒車脫障（第 \(consecutiveFailedReverses) 次・\(String(format: "%.1f", el))/\(String(format: "%.1f", revPhaseEnd))s）",
@@ -925,9 +942,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         let genuineBurnout = input.gpsBurnoutStall
             && !movingCleanlyInOpen
             && (input.nowTs - lastReverseEndedAt) >= 5.5
+        let uTurnBlockedAhead = input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 120.0
+            && (input.depthOpenC < 0.34 || input.roadOpenC < 0.24)
         let wallOrStall = input.depthOpenC < 0.20
             || input.frontCollisionRisk
             || blockedCarAhead
+            || uTurnBlockedAhead
             || input.motionEnergy < 0.009
             || genuineBurnout
         if wallOrStall {
@@ -935,7 +955,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             driveStuckAcc = max(0, driveStuckAcc - dt * 2.5)
         }
-        let triggerReverseSec: Double = (blockedCarAhead || input.depthOpenC < 0.18) ? 0.65 : 1.15
+        let triggerReverseSec: Double = uTurnBlockedAhead ? 0.25 : ((blockedCarAhead || input.depthOpenC < 0.18) ? 0.65 : 1.15)
         if driveStuckAcc >= triggerReverseSec || genuineBurnout {
             driveStuckAcc = 0
             consecutiveFailedReverses += 1
@@ -966,7 +986,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             reversePeakMotion = 0.0
             let revL2Now: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
             return Output(
-                lx: Int16((reverseDir * 24000.0).rounded()),
+                lx: Int16((reverseDir * 28500.0).rounded()),
                 r2: 0, l2: revL2Now,
                 phase: .driveToDropOff,
                 statusZh: blockedCarAhead ? "🚗 [Clean] 前方有停放車輛阻擋 → 漸進倒車脫離" : "🚗 [Clean] 前方受阻 → 漸進倒車脫困（第 \(consecutiveFailedReverses) 次）",
@@ -1015,8 +1035,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             let roadAssist = hasActiveGPS ? (gpsLookahead * 0.20) : (input.minimapRoadSteerX * 0.30)
             targetSteer = max(-0.85, min(0.85, openCombo + roadAssist))
         } else if needUTurn {
-            // Facing away from GPS route (|heading| >= 125°) -> smooth U-turn toward the wider open asphalt side!
-            let uDir: Double = (input.roadOpenR >= input.roadOpenL) ? 0.82 : -0.82
+            // Facing away from GPS route (|heading| >= 125°) -> tight full-lock 3-point turn toward the wider open asphalt side!
+            let uDir: Double = (input.roadOpenR >= input.roadOpenL) ? 0.98 : -0.98
             targetSteer = uDir
         } else if hasActiveBanner {
             let sideBlocked = (input.turnBannerSteer < -0.35 && leftWallBlocked)

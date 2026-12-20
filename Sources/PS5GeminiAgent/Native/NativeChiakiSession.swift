@@ -5632,7 +5632,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     let telemetrySnapshot = curriculumTelemetryRing.map(\.line)
                     curriculumStatusText = "⏳ \(resultMsg)"
                     appendTimeline(source: "⏳ 待視覺審核", detail: resultMsg)
-                    if isRecordingProofVideo {
+                    if isRecordingProofVideo && v2GoalMode != "sell_car" {
                         pendingAutoArchiveSummary = (result: resultMsg, status: "待視覺審核", level: lvl.rawValue, timeSec: finalT, needsVisualJudge: true, telemetryLines: telemetrySnapshot)
                         stopProofRecording()
                     } else {
@@ -5645,7 +5645,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     let telemetrySnapshot = curriculumTelemetryRing.map(\.line)
                     curriculumStatusText = failMsg
                     appendTimeline(source: "❌ 關卡超時失敗", detail: failMsg)
-                    if isRecordingProofVideo {
+                    if isRecordingProofVideo && v2GoalMode != "sell_car" {
                         pendingAutoArchiveSummary = (result: failMsg, status: "任務失敗", level: lvl.rawValue, timeSec: finalT, needsVisualJudge: false, telemetryLines: telemetrySnapshot)
                         stopProofRecording()
                     } else {
@@ -5966,6 +5966,10 @@ public final class NativePS5StudioModel: ObservableObject {
             if cleanOut.holdCross {
                 buttons |= UInt32(CB_BTN_CROSS)
                 currentKeys.insert("cross")
+            }
+            if cleanOut.holdR1 {
+                buttons |= UInt32(CB_BTN_R1)
+                currentKeys.insert("r1")
             }
             if currentDecisionSource != cleanOut.statusZh {
                 currentDecisionSource = cleanOut.statusZh
