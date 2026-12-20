@@ -1500,8 +1500,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             let vTarget = max(vCornerMin, vPlan / (1.0 + 0.85 * pow(thetaPPForSpeed, 1.35) + 0.18 * pow(cteEff, 1.5)))
             let aCmd = max(-9.0, min(3.4, 2.15 * (vTarget - vPred)))
             let aNetReq = aCmd + (vPred > 0.05 ? (0.35 + 0.0045 * vPred * vPred) : 0.0)
-            let cornerBrakingAllowed = input.motionEnergy >= 0.038 && vPred >= 5.5
-                && (input.purePursuitCurvatureDeg >= 18.0 || abs(input.purePursuitHeadingDeg) >= 20.0)
+            let cornerBrakingAllowed = input.motionEnergy >= 0.045 && vPred >= 6.8
+                && (input.purePursuitCurvatureDeg >= 26.0 || abs(input.purePursuitHeadingDeg) >= 34.0)
             if aNetReq < -0.22 && cornerBrakingAllowed {
                 let aBrkCmd = (-aNetReq) + 0.55 * ((-aNetReq) - aBrkEst)
                 r2Cmd = 0
@@ -1510,10 +1510,10 @@ public final class CleanSellCarController: @unchecked Sendable {
                 let aEngCmd = aNetReq + 0.35 * (aNetReq - aEngEst)
                 let rawR2 = Int((255.0 * aEngCmd / aEngCapNow).rounded())
                 let maxR2Cap = (input.wantedStars >= 1) ? 148 : 135
-                let minR2Floor = (vVis < 3.4 || (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0)) ? 84 : 0
+                let minR2Floor = (min(vVis, vPred) < 3.6 || (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0)) ? 84 : 0
                 r2Cmd = UInt8(max(minR2Floor, min(maxR2Cap, rawR2)))
             } else {
-                r2Cmd = (vVis < 3.4 || (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0)) ? 84 : 0
+                r2Cmd = (min(vVis, vPred) < 3.6 || (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0)) ? 84 : 0
             }
         } else if tightTurn {
             r2Cmd = (input.wantedStars >= 1) ? 104 : 96
