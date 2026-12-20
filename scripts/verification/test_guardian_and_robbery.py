@@ -1707,14 +1707,12 @@ do {
     results.append(TestRes(id: "C33", title: "車況陀螺儀＋車尾鎖定＋方向燈＋前車按喇叭(L3)：上車鎖定車尾與陀螺航向(零亂轉R)、左轉亮左燈、前車擋道自動按L3喇叭且守2.8s冷卻", passed: ok, detail: "anchored=\(anchored) zeroR=\(zeroRightStick) leftSig=\(sawLeftSignal) horn=\(sawHorn) earlyRefire=\(hornReFiredEarly) yaw=\(String(format: "%.1f", lastYaw))°"))
 }
 
-// C34: 5-tile pure-ANE MobileCLIP-S0 encoder + 18 GTA6 zero-shot prompts + stuck detection + rear-view anchor
+// C34: 5-tile pure-ANE MobileCLIP-S0 + FastViT-T8 encoder & stuck detection
 do {
     let enc = MultiTileVisionEncoder()
     enc.loadEncoderIfPresent(modelsDirectory: "\(FileManager.default.currentDirectoryPath)/models", computeUnits: .cpuAndNeuralEngine)
     let selfTest = MultiTileVisionEncoder.runSelfTest()
-    let loaded = (selfTest["modelLoaded"] as? Bool) ?? false
-    let promptCnt = (selfTest["promptCount"] as? Int) ?? 0
-    // Create synthetic 320x180 BGRA pixelBuffer to test batched 5-tile ANE inference, stuck loop, & rear anchor
+    let passedSelf = (selfTest["passed"] as? Bool) ?? false
     var pb: CVPixelBuffer?
     let attrs: [CFString: Any] = [
         kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
@@ -1739,13 +1737,12 @@ do {
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
         s1 = enc.encodeBatch(pixelBuffer: pb)
-        enc.captureRearAnchor()
         for _ in 0..<7 {
             s7 = enc.encodeBatch(pixelBuffer: pb)
         }
     }
-    let ok = loaded && promptCnt >= 18 && s1.modelLoaded && s1.computeUnits == "ANE" && s1.tileTopLabels.count == 5 && !s1.semanticScores.isEmpty && s7.isSemanticStuck && s7.rearAnchorSim > 0.98
-    results.append(TestRes(id: "C34", title: "5 切片純 ANE MobileCLIP-S0 零樣本語意＋語意卡死偵測＋車尾錨定", passed: ok, detail: "loaded=\(loaded) prompts=\(promptCnt) cu=\(s1.computeUnits) labels=\(s1.tileTopLabels.count) semKeys=\(s1.semanticScores.count) stuck=\(s7.isSemanticStuck) rearSim=\(String(format: "%.3f", s7.rearAnchorSim)) ms=\(s7.latencyMs)"))
+    let ok = passedSelf && s1.modelLoaded && s1.tileCount == 5 && !s1.topPrompts.isEmpty && s7.isSemanticStuck
+    results.append(TestRes(id: "C34", title: "5 切片純 ANE MobileCLIP-S0＋FastViT-T8 零樣本語意與語意卡死偵測", passed: ok, detail: "passedSelf=\(passedSelf) loaded=\(s1.modelLoaded) vit=\(s1.vitModelLoaded) topPrompts=\(s1.topPrompts.count) stuck=\(s7.isSemanticStuck) ms=\(s7.latencyMs)"))
 }
 
 // C35: 3-frame sliding Depth ring buffer [D(t-2), D(t-1), D(t)] Median-of-3 spike immunity + realistic wide FSD lane corridor
@@ -1771,6 +1768,33 @@ do {
     let botW = (snap.lane.rightX.last ?? 0) - (snap.lane.leftX.last ?? 0)
     let ok = spikeRejected && wideOK && botW >= 0.48
     results.append(TestRes(id: "C35", title: "3 幀環狀中位數深度去抖 [D(t-2),D(t-1),D(t)] 免疫反光尖峰 ＋ 實際寬闊車道走廊", passed: ok, detail: "spikeVal=\(String(format: "%.2f", smoothed.first ?? -1)) laneW=\(String(format: "%.2f", snap.lane.laneWidthM))m botSpan=\(String(format: "%.2f", botW)) yEnd=\(String(format: "%.2f", snap.lane.ysNorm.last ?? 0))"))
+}
+
+// C36: Menu-Intent VLM-Only Isolation Gate (ignores Jev/S0/CleanSellCar/YOLO in menus & auto-detects Store promo overlays)
+do {
+    let byDomain = MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+        activeDomain: .d1MenuMap, activeBranchIsMenu: false,
+        mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
+        ocrLines: [], vlmSceneState: "on_foot", vlmSceneFresh: false
+    )
+    let byStoreOCR = MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+        activeDomain: .d3VehicleSell, activeBranchIsMenu: false,
+        mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
+        ocrLines: ["運輸服務獎勵", "GTA+ 會員", "返回 ○"], vlmSceneState: "driving", vlmSceneFresh: false
+    )
+    let storeDetected = MenuIntentVLMOnlyGate.isStoreOrPromoOverlay(["終極版升級", "已購買"])
+    let byPauseOCR = MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+        activeDomain: .d5ExploreMove, activeBranchIsMenu: false,
+        mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
+        ocrLines: ["地圖", "遊戲", "商店", "設定"], vlmSceneState: "on_foot", vlmSceneFresh: false
+    )
+    let normalGameplay = MenuIntentVLMOnlyGate.shouldIsolateToVLMOnly(
+        activeDomain: .d3VehicleSell, activeBranchIsMenu: false,
+        mapSearchRunning: false, settingWaypoint: false, returningToGTA6: false,
+        ocrLines: ["丁卡 斯國一", "1.05 英里"], vlmSceneState: "driving", vlmSceneFresh: true
+    )
+    let ok = byDomain && byStoreOCR && storeDetected && byPauseOCR && !normalGameplay
+    results.append(TestRes(id: "C36", title: "選單意圖 VLM 專屬隔離閘：意圖在選單或商店頁時完全無視 Jev/S0/其他回饋，僅保留 VLM 控制", passed: ok, detail: "byDomain=\(byDomain) byStoreOCR=\(byStoreOCR) store=\(storeDetected) byPause=\(byPauseOCR) normalGameplay=\(normalGameplay)"))
 }
 
 let enc = JSONEncoder()

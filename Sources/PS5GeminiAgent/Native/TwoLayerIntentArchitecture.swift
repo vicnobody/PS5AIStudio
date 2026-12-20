@@ -2053,3 +2053,66 @@ public final class IntentChangeTracer: @unchecked Sendable {
         return ("AI01/AI03 意圖規劃", "切換為 \(domain)/\(intent) → \(action.prefix(48))（DepthC=\(sensors.depthC)%｜diff=\(String(format: "%.3f", sensors.pixelDiff))）")
     }
 }
+
+/// Authoritative Menu-Intent Isolation Gate:
+/// Whenever the active intent OR live screen evidence indicates a Pause Menu, Full Map, Save/Load list,
+/// or GTA 6 Store/Promo overlay, ALL non-VLM AI feedback & controllers (Jev, S0, UnifiedS0FSM,
+/// CleanSellCar, QTE, YOLO/Depth reflexes, analog sticks/triggers) MUST be completely ignored/silenced.
+/// ONLY VLM (`performVLMMenuNavigation` / `startVLMMapSearch` / `startReturnToGTA6`) holds menu control.
+public struct MenuIntentVLMOnlyGate {
+    /// Detects accidental GTA 6 Store / GTA+ / DLC promo overlays so VLM immediately backs out with ○.
+    public static func isStoreOrPromoOverlay(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        let promoKeywords = [
+            "終極版升級", "gta+", "運輸服務獎勵", "商店折扣", "罪惡市復古包",
+            "提升出售價值", "會員", "已購買", "ultimate edition", "upgrade"
+        ]
+        return promoKeywords.contains { joined.contains($0) }
+    }
+
+    /// Detects real GTA 6 Pause Menu, Full-Screen Map, Save/Load, Settings, or Store overlays via OCR.
+    public static func hasMenuOrStoreOCR(_ ocrLines: [String]) -> Bool {
+        if isStoreOrPromoOverlay(ocrLines) { return true }
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        let strongSingleKeywords = [
+            "儲存遊戲", "載入遊戲", "新增標記", "設定目的地", "移除目的地",
+            "關閉選單", "重新置中", "攝影工坊", "自動儲存", "給點顏色噴漆店"
+        ]
+        if strongSingleKeywords.contains(where: { joined.contains($0) }) {
+            return true
+        }
+        // Pause menu requires >=2 distinct menu entries to avoid matching gameplay subtitles
+        let pauseMenuWords = ["地圖", "遊戲", "商店", "協助", "設定", "返回", "選擇", "離開", "map", "settings", "store"]
+        let hitCount = pauseMenuWords.reduce(0) { $0 + (joined.contains($1) ? 1 : 0) }
+        return hitCount >= 2
+    }
+
+    /// Single source of truth: returns `true` when ONLY VLM should control & all other AI feedback must be ignored.
+    public static func shouldIsolateToVLMOnly(
+        activeDomain: IntentDomain,
+        activeBranchIsMenu: Bool,
+        mapSearchRunning: Bool,
+        settingWaypoint: Bool,
+        returningToGTA6: Bool,
+        ocrLines: [String],
+        vlmSceneState: String,
+        vlmSceneFresh: Bool,
+        multiTileConcept: String = "",
+        multiTileScore: Double = 0.0
+    ) -> Bool {
+        if activeDomain == .d1MenuMap || activeBranchIsMenu || mapSearchRunning || settingWaypoint || returningToGTA6 {
+            return true
+        }
+        if hasMenuOrStoreOCR(ocrLines) {
+            return true
+        }
+        if vlmSceneFresh && (vlmSceneState == "menu" || vlmSceneState == "menu_or_cutscene") {
+            return true
+        }
+        if multiTileConcept == "pause_or_map_menu" && multiTileScore >= 0.26 {
+            return true
+        }
+        return false
+    }
+}
+
