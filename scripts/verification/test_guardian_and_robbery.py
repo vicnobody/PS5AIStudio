@@ -1748,6 +1748,31 @@ do {
     results.append(TestRes(id: "C34", title: "5 切片純 ANE MobileCLIP-S0 零樣本語意＋語意卡死偵測＋車尾錨定", passed: ok, detail: "loaded=\(loaded) prompts=\(promptCnt) cu=\(s1.computeUnits) labels=\(s1.tileTopLabels.count) semKeys=\(s1.semanticScores.count) stuck=\(s7.isSemanticStuck) rearSim=\(String(format: "%.3f", s7.rearAnchorSim)) ms=\(s7.latencyMs)"))
 }
 
+// C35: 3-frame sliding Depth ring buffer [D(t-2), D(t-1), D(t)] Median-of-3 spike immunity + realistic wide FSD lane corridor
+do {
+    let f0 = [Float](repeating: 0.20, count: 25680)
+    let f1Spike = [Float](repeating: 0.99, count: 25680) // single-frame headlight glare spike
+    let f2 = [Float](repeating: 0.22, count: 25680)
+    let smoothed = ANEPerceptor.smoothDepth214Ring([f0, f1Spike, f2])
+    let spikeRejected = smoothed.count == 25680 && abs(smoothed[12000] - 0.22) < 0.001
+
+    // Build clean sloped ground-plane depth grid (near bottom higher inverse depth, far top lower)
+    let dw = FSDPerceptionEngine.gridW, dh = FSDPerceptionEngine.gridH
+    var groundDepth = [Float](repeating: 0.1, count: dw * dh)
+    for y in 0..<dh {
+        let yn = Float(y) / Float(dh - 1)
+        let d: Float = yn < 0.45 ? 0.08 : (0.12 + 0.72 * ((yn - 0.45) / 0.55))
+        let row = y * dw
+        for x in 0..<dw { groundDepth[row + x] = d }
+    }
+    let fsd = FSDPerceptionEngine()
+    let snap = fsd.process(depthGrid: groundDepth, pixelBuffer: nil, cgImage: nil, yoloObjects: [], timestamp: 1.0)
+    let wideOK = snap.available && snap.lane.ysNorm.count == 12 && (snap.lane.ysNorm.last ?? 0) >= 0.85 && snap.lane.laneWidthM >= 3.5
+    let botW = (snap.lane.rightX.last ?? 0) - (snap.lane.leftX.last ?? 0)
+    let ok = spikeRejected && wideOK && botW >= 0.48
+    results.append(TestRes(id: "C35", title: "3 幀環狀中位數深度去抖 [D(t-2),D(t-1),D(t)] 免疫反光尖峰 ＋ 實際寬闊車道走廊", passed: ok, detail: "spikeVal=\(String(format: "%.2f", smoothed.first ?? -1)) laneW=\(String(format: "%.2f", snap.lane.laneWidthM))m botSpan=\(String(format: "%.2f", botW)) yEnd=\(String(format: "%.2f", snap.lane.ysNorm.last ?? 0))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
