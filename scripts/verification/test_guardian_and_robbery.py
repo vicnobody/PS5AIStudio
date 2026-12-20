@@ -2056,6 +2056,68 @@ do {
     results.append(TestRes(id: "C41", title: "統一 BEV 真實導航折線＋障礙規劃直饋 S0 開車＋有效距離不誤重開地圖", passed: ok, detail: "leftTurn=\(leftTurnOK) (steer=\(String(format: "%.2f", cleanPlan.bevSteer))) dodgeRight=\(dodgeRightOK) (shift=\(String(format: "%.1f", dodgePlan.avoidShiftM))m) s0Right=\(s0SteeredRight) noSpuriousMap=\(!spuriousMapReopen)"))
 }
 
+// C42: Close-Door 1.12s △ Hold (fills floating keyhole ring even without OCR) + Non-Oscillating Hedge/Wall Escape!
+do {
+    // 1. Close parked car with ZERO OCR text -> MUST hold △ continuously >= 1.0s (>= 20 ticks at 0.05s) so floating keyhole ring fills 100%!
+    let ctrl = CleanSellCarController()
+    let carDoor = CleanSellCarController.VehicleBox(x: 0.31, y: 0.40, w: 0.36, h: 0.38, confidence: 0.90)
+    var holdTicks = 0
+    var t = 700.0
+    for _ in 0..<24 {
+        t += 0.05
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.05, vehicles: [carDoor],
+            characterDetected: true, characterCenterX: 0.48, characterBoxH: 0.42,
+            vlmObservation: "站在白色SUV車門旁", ocrLines: [],
+            depthOpenL: 0.60, depthOpenC: 0.60, depthOpenR: 0.60, frontCollisionRisk: false,
+            motionEnergy: 0.01, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+        ))
+        if o.holdTriangle { holdTicks += 1 }
+    }
+    let longDoorHoldOK = holdTicks >= 20
+
+    // 2. Facing a green hedge dead-ahead (depthOpenC=0.25) -> MUST step backward (ly >= 15000, NEVER ram forward ly < 0!)
+    //    AND when second avoid cycle triggers immediately with flipped L/R noise, MUST KEEP same turn direction (zero oscillation!)
+    let ctrl2 = CleanSellCarController()
+    let w1 = ctrl2.step(CleanSellCarController.Input(
+        nowTs: 800.0, dt: 0.05, vehicles: [],
+        characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.42,
+        vlmObservation: "面對樹叢", ocrLines: [],
+        depthOpenL: 0.20, depthOpenC: 0.25, depthOpenR: 0.40, frontCollisionRisk: true,
+        motionEnergy: 0.01, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    // Step to end of first avoid cycle (801.45s) then trigger consecutive cycle at 801.60s with noisy L > R
+    _ = ctrl2.step(CleanSellCarController.Input(
+        nowTs: 801.45, dt: 0.05, vehicles: [],
+        characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.42,
+        vlmObservation: "面對樹叢", ocrLines: [],
+        depthOpenL: 0.20, depthOpenC: 0.25, depthOpenR: 0.40, frontCollisionRisk: true,
+        motionEnergy: 0.01, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let w2 = ctrl2.step(CleanSellCarController.Input(
+        nowTs: 801.60, dt: 0.05, vehicles: [],
+        characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.42,
+        vlmObservation: "面對樹叢", ocrLines: [],
+        depthOpenL: 0.42, depthOpenC: 0.28, depthOpenR: 0.18, frontCollisionRisk: true,
+        motionEnergy: 0.01, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let hedgeEscapeOK = (w1.ly >= 15000 && w1.rx > 0 && w2.ly >= 15000 && w2.rx > 0)
+    let ok = longDoorHoldOK && hedgeEscapeOK
+    results.append(TestRes(id: "C42", title: "近門長按 △ 1.12s 無 OCR 亦填滿浮動鎖環＋面對樹叢/牆壁退步單向旋轉脫困防左右抖動", passed: ok, detail: "holdTicks=\(holdTicks) w1=(ly:\(w1.ly),rx:\(w1.rx)) w2=(ly:\(w2.ly),rx:\(w2.rx))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

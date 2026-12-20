@@ -297,6 +297,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var walkAwayUntil: TimeInterval = 0
     private var avoidWallDir: Double = 1.0
     private var avoidWallUntil: TimeInterval = 0
+    private var lastAvoidWallEndedAt: TimeInterval = -999.0
     private var onFootZeroMotionAcc: Double = 0
     private var lastR1ScanAt: TimeInterval = -999.0
     private var r1ScanHoldUntil: TimeInterval = 0
@@ -388,6 +389,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         walkAwayUntil = 0
         avoidWallDir = 1.0
         avoidWallUntil = 0
+        lastAvoidWallEndedAt = -999.0
         onFootZeroMotionAcc = 0
         lastR1ScanAt = -999.0
         r1ScanHoldUntil = 0
@@ -838,12 +840,14 @@ public final class CleanSellCarController: @unchecked Sendable {
                     )
                 }
                 lastTriangleAt = input.nowTs
-                triangleTapHoldUntil = input.nowTs + 0.22
-                boardingWaitUntil = input.nowTs + 2.6
+                // Hold △ for 1.12s (not 0.22s!) so locked parked cars showing only the floating purple door keyhole ring
+                // fill 100% into Stage-1 lockpick even if OCR misses text, while unlocked cars board cleanly!
+                triangleTapHoldUntil = input.nowTs + 1.12
+                boardingWaitUntil = input.nowTs + 3.0
                 boardingDoorStillAcc = 0
                 return Output(
                     tapTriangle: true, holdTriangle: true, phase: .findCar,
-                    statusZh: "🚗 [Clean] 貼近車門 (w=\(Int(car.w * 100))%) → 穩定按 △ 上車",
+                    statusZh: "🚗 [Clean] 貼近車門 (w=\(Int(car.w * 100))%) → 長按 △ (1.12s) 觸發上車/鎖環",
                     intentStage: .approachCarDoor
                 )
             }
@@ -900,18 +904,26 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Priority 5: No car visible -> patrol along minimap road with Depth3D wall/fence avoidance (avoid auto-vaulting fences!)
+        // Priority 5: No car visible -> patrol along minimap road with Depth3D wall/fence/hedge avoidance
         triangleAttemptsOnCar = 0
         if input.depthOpenC < 0.46 && input.nowTs >= avoidWallUntil {
-            avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
-            avoidWallUntil = input.nowTs + 1.4
+            // If STILL facing a wall/hedge right after a turn (<1.8s), KEEP turning in the SAME direction (zero left-right oscillation!)
+            if (input.nowTs - lastAvoidWallEndedAt) >= 1.8 {
+                avoidWallDir = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
+                avoidWallUntil = input.nowTs + 1.5
+            } else {
+                avoidWallUntil = input.nowTs + 2.0
+            }
         }
         if input.nowTs < avoidWallUntil {
+            lastAvoidWallEndedAt = input.nowTs
+            // NEVER ram forward into a close wall/hedge: step backward when depthOpenC < 0.36, pivot smoothly otherwise!
+            let wallLy: Int16 = (input.depthOpenC < 0.36) ? 18000 : 0
             return Output(
-                lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -12000,
-                rx: Int16((avoidWallDir * 13500.0).rounded()),
+                lx: Int16((avoidWallDir * 24000.0).rounded()), ly: wallLy,
+                rx: Int16((avoidWallDir * 14500.0).rounded()),
                 holdCross: false, phase: .findCar,
-                statusZh: "🧱 [Clean] Depth3D 避牆/圍欄轉向開闊馬路找車",
+                statusZh: "🧱 [Clean] Depth3D 避牆/樹叢退步轉向開闊馬路找車",
                 intentStage: .exploreFindCar
             )
         }
