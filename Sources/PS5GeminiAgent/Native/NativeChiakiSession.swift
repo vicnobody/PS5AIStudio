@@ -7362,7 +7362,10 @@ public final class NativePS5StudioModel: ObservableObject {
                         // MUST set cooldown & restore CleanSellCar driving phase AFTER startAI() because startAI() resets state!
                         self.lastSellCarDropOffMapAt = stampNow
                         if wasCleanDrivingBeforeMap {
-                            self.cleanSellCarController.resumeDrivingAfterMap(nowTs: stampNow)
+                            self.cleanSellCarController.resumeDrivingAfterMap(
+                                nowTs: stampNow,
+                                waypointConfirmed: self.mapSearchState.waypointConfirmed
+                            )
                         }
                     }
                 } else {
@@ -8866,7 +8869,7 @@ public final class NativePS5StudioModel: ObservableObject {
             let loopStart = Date().timeIntervalSinceReferenceDate
             let currentModel = model
             let isLocal = currentModel.lowercased().hasPrefix("local-") || currentModel.lowercased().contains("d1-omni")
-            guard isLocal else {
+            guard isLocal && moduleToggles.enableLocalS1Jev else {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }

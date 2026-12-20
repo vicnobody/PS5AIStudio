@@ -921,6 +921,13 @@ public enum VLMMapSearchDecisionEngine {
             if enteredBranchList && !isNonStoreStoryItem {
                 if !vlm.highlightedHasSubmenu || !vlm.popupTitle.isEmpty || !vlm.popupDistance.isEmpty || ocrHasDistance || ocrHasBranchCard || highlightedIsDifferentFromParent {
                     let branchName = !vlm.popupTitle.isEmpty ? vlm.popupTitle : (!effHighlighted.isEmpty ? effHighlighted : target.itemNameZh)
+                    if ocrJoined.contains("移除目的地") {
+                        return VLMMapSearchDecision(
+                            action: "circle", nextPhase: .closingMap,
+                            reasonZh: "✅ 目標分店「\(branchName)」已設定為目的地（移除目的地）→ 絕不重按 × 取消，直接按 ○ 退出返回駕駛！",
+                            done: false, succeeded: false, inRailMode: false, enteredBranchList: true
+                        )
+                    }
                     return VLMMapSearchDecision(
                         action: "cross", nextPhase: .verifyingWaypoint,
                         reasonZh: "📍 已進入「\(target.itemNameZh)」分店清單並選中最近分店「\(branchName)」\(vlm.popupDistance.isEmpty ? "" : "（\(vlm.popupDistance)）") → 按 × 設定目的地！",

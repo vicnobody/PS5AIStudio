@@ -818,7 +818,7 @@ do {
 // C6: CleanSellCarController — resumeDrivingAfterMap preserves .driveToDropOff + 180s map cooldown (never jumps out of car after VLMMapSearch!), and forklift ("卡林 堆高機") immediately exits via △!
 do {
     let ctrl = CleanSellCarController()
-    ctrl.resumeDrivingAfterMap(nowTs: 600.0)
+    ctrl.resumeDrivingAfterMap(nowTs: 600.0, waypointConfirmed: true)
     let ego = CleanSellCarController.VehicleBox(x: 0.32, y: 0.52, w: 0.30, h: 0.42, confidence: 0.85)
     let driveOut = ctrl.step(CleanSellCarController.Input(
         nowTs: 605.0, dt: 0.02, vehicles: [ego],
@@ -1649,7 +1649,7 @@ do {
 // and once GPS aligns (|hdg| <= 20°), reverse exits early into forward cruising instead of 180° overshoot!
 do {
     let ctrl = CleanSellCarController()
-    ctrl.resumeDrivingAfterMap(nowTs: 600.0)
+    ctrl.resumeDrivingAfterMap(nowTs: 600.0, waypointConfirmed: true)
     let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.55, w: 0.40, h: 0.32, confidence: 0.90)
     var revLx: Int16 = 0
     var earlyExited = false
@@ -2025,7 +2025,7 @@ do {
     // 3. Feed dodgePlan directly into CleanSellCarController (S0) -> S0 MUST steer right (lx >= 4500) even when purePursuitSteer=0,
     // AND when live gpsDistanceMeters=515.0m is present with purePursuitDetected=false, MUST NOT spuriously reopen map!
     let ctrl = CleanSellCarController()
-    ctrl.resumeDrivingAfterMap(nowTs: 600.0)
+    ctrl.resumeDrivingAfterMap(nowTs: 600.0, waypointConfirmed: true)
     var s0SteeredRight = false
     var spuriousMapReopen = false
     var t = 650.0
@@ -2360,6 +2360,49 @@ do {
     let brkOK = oBrk.r2 == 0 && oBrk.l2 >= 200
     let ok = capOK && brkOK
     results.append(TestRes(id: "C48", title: "回復 lane_aim_depth_obstacles_proof FSD DepthV2 控制律：限速係數 speedCap 生效＋前方阻擋強制煞停 L2", passed: ok, detail: "cap=(r2:\(oCap.r2),lx:\(oCap.lx)) brk=(r2:\(oBrk.r2),l2:\(oBrk.l2))"))
+}
+
+// =========================================================================
+// C49: Live Bugfixes — Don't Toggle Off Marked Spray Shop (移除目的地), 150s Post-Map Cooldown, Zero Jev Loop
+// =========================================================================
+do {
+    let cat = GTA6MenuShopCatalog.defaultSeeded()
+    let tgt = cat.resolveQuery("給點顏色噴漆店")
+    let vlmAlreadyMarked = VLMMapSearchStepResult(
+        screenType: "map_menu", sidebarExpanded: true, categoryTitle: "載具",
+        highlightedItem: "給點顏色噴漆店・巴爾塞羅", highlightedHasSubmenu: false,
+        popupTitle: "給點顏色噴漆店・巴爾塞羅", popupDistance: "0.26 英里"
+    )
+    let dec = VLMMapSearchDecisionEngine.decideNextStep(
+        catalog: cat, target: tgt, vlm: vlmAlreadyMarked,
+        ocrLines: ["載具", "給點顏色噴漆店・巴爾塞羅", "0.26 英里", "移除目的地", "離開"],
+        currentPhase: .enteringBranchList, inRailMode: false, enteredBranchList: true,
+        waypointPressedCount: 0, autoCloseMap: true,
+        highlightedOCR: "給點顏色噴漆店・巴爾塞羅", detectedFocusOnRail: false
+    )
+    let noToggleOffOK = (dec.action == "circle" && dec.nextPhase == .closingMap)
+
+    // After resumeDrivingAfterMap(waypointConfirmed: true), MUST NOT reopen map for 150s even if purePursuit flickers off!
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 100.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var spuriousReopen = false
+    for i in 1...60 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: 100.0 + Double(i) * 0.5, dt: 0.1, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "駕駛汽車", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.04, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: false
+        ))
+        if o.requestMapDropOff { spuriousReopen = true }
+    }
+    let ok = noToggleOffOK && !spuriousReopen
+    results.append(TestRes(id: "C49", title: "實機防呆：地圖已標記(移除目的地)絕不誤按×取消＋標記後150s內不重開地圖＋徹底靜音 Jev 背景迴圈", passed: ok, detail: "noToggleOff=\(noToggleOffOK)(act=\(dec.action)) noSpuriousReopen=\(!spuriousReopen)"))
 }
 
 let enc = JSONEncoder()

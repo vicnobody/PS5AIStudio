@@ -457,8 +457,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         circleMenuHoldUntil = 0
     }
 
-    /// Preserves `.driveToDropOff` state and 180s map cooldown when `VLMMapSearch` closes the map and resumes AI!
-    public func resumeDrivingAfterMap(nowTs: TimeInterval) {
+    /// Preserves `.driveToDropOff` state and 150s map cooldown when `VLMMapSearch` confirms a Pay 'n' Spray waypoint and resumes AI!
+    public func resumeDrivingAfterMap(nowTs: TimeInterval, waypointConfirmed: Bool = false) {
         phase = .driveToDropOff
         phaseStartedAt = nowTs
         inCarConfirmAcc = 2.0
@@ -468,7 +468,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         consecutiveFailedReverses = 0
         postReverseEscapeUntil = 0
         lastReverseEndedAt = -999.0
-        hasMarkedSprayShopThisVehicle = true
+        if waypointConfirmed {
+            hasMarkedSprayShopThisVehicle = true
+            lastMapRequestAt = nowTs
+        }
+        noRouteSince = 0
         noRouteSince = 0
         lastMapRequestAt = nowTs
     }
@@ -1222,14 +1226,16 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Never fires while an angry NPC is dragging the player out (`!standingOut && onFootConfirmAcc < 0.15`).
         let distNow = input.gpsDistanceMeters ?? 9999.0
         let hasActiveDistance = (distNow > 1.0 && distNow < 4000.0)
-        let hasRoute = input.purePursuitDetected || hasActiveDistance
+        let hasRoute = input.purePursuitDetected || hasActiveDistance || (hasMarkedSprayShopThisVehicle && input.gpsDetected)
         let justArrivedNearShop = (distNow > 1.0 && distNow <= 35.0)
         let safeSeatedForMap = !standingOut && onFootConfirmAcc < 0.15 && (drivingClearAcc >= 0.8 || (input.nowTs - phaseStartedAt) >= 3.0)
         let needsSprayWaypointNow = !hasMarkedSprayShopThisVehicle || !hasRoute
+        let requiredNoRouteSec: Double = hasMarkedSprayShopThisVehicle ? 12.0 : 2.5
+        let requiredCooldownSec: Double = hasMarkedSprayShopThisVehicle ? 150.0 : 30.0
         var needMapNow = false
         if needsSprayWaypointNow && !justArrivedNearShop && input.wantedStars == 0 && safeSeatedForMap {
             if noRouteSince <= 0 { noRouteSince = input.nowTs }
-            if (input.nowTs - noRouteSince) >= 2.5 && (input.nowTs - lastMapRequestAt) >= 30.0 {
+            if (input.nowTs - noRouteSince) >= requiredNoRouteSec && (input.nowTs - lastMapRequestAt) >= requiredCooldownSec {
                 lastMapRequestAt = input.nowTs
                 noRouteSince = 0
                 needMapNow = true
@@ -1728,11 +1734,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
         }
         // Accelerated DepthAnythingV2 + Ground Residual FSD S0 Drop-In SpeedCap & Front-Block Brake (`lane_aim_depth_obstacles_proof` law!)
-        if input.fsdSafeSpeedCap < 0.99 {
+        // Skip during `inPostReverseEscape` rollout so a sideways unparking chase-cam seeing our own car side doesn't re-trap us in reverse!
+        if !inPostReverseEscape && input.fsdSafeSpeedCap < 0.99 {
             let capFrac = max(0.0, min(1.0, input.fsdSafeSpeedCap))
             r2Cmd = UInt8((Double(r2Cmd) * capFrac).rounded())
         }
-        if input.fsdBrake >= 0.25 && (vPred >= 2.0 || input.motionEnergy >= 0.016) {
+        if !inPostReverseEscape && !inOpenLaunchGrace && input.fsdBrake >= 0.25 && (vPred >= 2.0 || input.motionEnergy >= 0.016) {
             r2Cmd = 0
             let fsdL2 = UInt8(min(235, Int((input.fsdBrake * 255.0).rounded())))
             l2Cmd = max(l2Cmd, fsdL2)
