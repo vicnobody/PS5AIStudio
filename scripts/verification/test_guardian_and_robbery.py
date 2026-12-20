@@ -1905,6 +1905,59 @@ do {
     results.append(TestRes(id: "C38", title: "意圖動作嚴格對齊＋回退清空所有後續步驟打勾＋慢轉(R)對齊BEV旋轉", passed: ok, detail: "step0=\(step0Active) downstreamCanceled=\(allDownstreamPending) holdApproach=\(holdStaysApproach) slowRx=\(oBlink.rx) antiBlink=\(slowScanAndAntiBlink)"))
 }
 
+// C39: In-Car Pay 'n' Spray Auto-Search Reliability —
+// Even if a stray cyan minimap pixel trips `gpsDetected=true` while `purePursuitDetected=false` and `gpsDistanceMeters=nil`,
+// once seated safely in a car for ~3s with 0★, CleanSellCarController MUST fire `requestMapDropOff=true` (and retry after 30s if still no route)!
+do {
+    let ctrl = CleanSellCarController()
+    let egoCar = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.42, h: 0.34, confidence: 0.92)
+    var firedFirst = false
+    var firedAt = -1.0
+    var firedRetry = false
+    var t = 100.0
+    // Transition into driving cleanly
+    ctrl.resumeDrivingAfterMap(nowTs: 50.0)
+    for _ in 0..<180 {
+        t += 0.10
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.10, vehicles: [egoCar],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "正在駕駛一輛銀色轎車", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70,
+            frontCollisionRisk: false, motionEnergy: 0.03, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0,
+            gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.0, wantedStars: 0, policeZoneRatio: 0.0,
+            policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: false
+        ))
+        if o.requestMapDropOff && !firedFirst {
+            firedFirst = true
+            firedAt = t - 100.0
+        }
+    }
+    // Advance 35s with still no route -> MUST retry within 35s (not 180s!)
+    t += 31.0
+    for _ in 0..<40 {
+        t += 0.10
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.10, vehicles: [egoCar],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "正在駕駛一輛銀色轎車", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70,
+            frontCollisionRisk: false, motionEnergy: 0.03, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0,
+            gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.0, wantedStars: 0, policeZoneRatio: 0.0,
+            policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: false
+        ))
+        if o.requestMapDropOff { firedRetry = true }
+    }
+    let ok = firedFirst && firedAt <= 6.0 && firedRetry
+    results.append(TestRes(id: "C39", title: "上車自動找噴漆修車廠防漏觸發：無視無距離青色雜訊、3s內必發起地圖搜尋、30s無路線自動重試", passed: ok, detail: "firedFirst=\(firedFirst) at=\(String(format: "%.1f", firedAt))s retry30s=\(firedRetry)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

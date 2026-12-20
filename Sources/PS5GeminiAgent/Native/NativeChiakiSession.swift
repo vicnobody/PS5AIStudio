@@ -71,7 +71,13 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var activeAtomicIntent: AtomicIntentID = .walkExplore
     @Published public var invariantOverrideReason: String = ""
     @Published public var activeTriggerGateProfile: TriggerGateProfile = .onFootSafe
-    @Published public var v2GoalMode: String = "explore"
+    @Published public var v2GoalMode: String = UserDefaults.standard.string(forKey: "ps5ai.v2GoalMode") ?? "sell_car" {
+        didSet {
+            if v2GoalMode != oldValue {
+                UserDefaults.standard.set(v2GoalMode, forKey: "ps5ai.v2GoalMode")
+            }
+        }
+    }
     public let intentTracer = IntentChangeTracer()
     @Published public var recentIntentEvents: [IntentChangeEvent] = []
     @Published public var intentTraceLogPath: String = ""
@@ -8117,27 +8123,20 @@ public final class NativePS5StudioModel: ObservableObject {
             }
 
             let t0 = Date().timeIntervalSinceReferenceDate
-            // Deterministic Main-State Activation Table intersected with User ModuleToggles:
-            // interact_qte / menu_cutscene -> 0Hz (yield ANE), on_foot -> 5/8Hz, driving -> 15/10Hz, combat/wanted -> 12/12Hz
+            // Fixed 15 Hz target for active gameplay states (menu/cutscene/QTE still yield ANE at 0 Hz).
             let (stateDepthHz, stateYoloHz): (Double, Double) = {
                 switch activeBranch {
                 case .reflexInterrupt, .menuOCR, .cutsceneDialogue:
                     return (0.0, 0.0)
-                case .driving:
-                    return (20.0, 14.0)
-                case .combat, .wantedEvasion:
-                    return (15.0, 12.0)
                 default:
-                    return (8.0, 8.0)
+                    return (15.0, 15.0)
                 }
             }()
-            let effDepthHz = fsdLiveHUDEnabled ? max(min(budget.depthHz, stateDepthHz), 18.0) : min(budget.depthHz, stateDepthHz)
-            let effYoloHz = fsdLiveHUDEnabled ? max(min(budget.yoloHz, stateYoloHz), 12.0) : min(budget.yoloHz, stateYoloHz)
+            let effDepthHz = (stateDepthHz > 0) ? 15.0 : (fsdLiveHUDEnabled ? 15.0 : 0.0)
+            let effYoloHz = (stateYoloHz > 0) ? 15.0 : (fsdLiveHUDEnabled ? 15.0 : 0.0)
             let depthPeriod = effDepthHz > 0 ? (1.0 / effDepthHz) : 999.0
             let yoloPeriod = effYoloHz > 0 ? (1.0 / effYoloHz) : 999.0
-            // Static-scene Depth skip: when not driving and frame is motionless (<0.5% diff), refresh Depth at most once every 1.2s
-            let staticNonDriving = (!fsdLiveHUDEnabled && activeBranch != .driving && activeBranch != .wantedEvasion && currentPixelDiff < 0.005)
-            let effectiveDepthPeriod = staticNonDriving ? max(depthPeriod, 1.2) : depthPeriod
+            let effectiveDepthPeriod = depthPeriod
 
             let depthDue = moduleToggles.enableDepthAnything && (budget.enableDepth || fsdLiveHUDEnabled) && effDepthHz > 0 && (t0 - lastDepthRunTs) >= effectiveDepthPeriod
             let yoloDue = moduleToggles.enableYOLO && (budget.enableYOLO || fsdLiveHUDEnabled) && effYoloHz > 0 && (t0 - lastYoloRunTs) >= yoloPeriod

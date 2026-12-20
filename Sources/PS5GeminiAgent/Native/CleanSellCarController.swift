@@ -1156,14 +1156,16 @@ public final class CleanSellCarController: @unchecked Sendable {
         // EXCEPT when we JUST arrived within <= 35m of the spray shop (GTA 6 clears the teal line right outside the bay!).
         // Also guard against carjack NPC pull-out (`!standingOut && onFootConfirmAcc < 0.15`) so VLMMapSearch
         // NEVER pauses the AI while an angry driver is dragging Jason out of the car (`v46` fix)!
-        let hasRoute = input.purePursuitDetected || input.gpsDetected
+        // Require genuine GPS route (`purePursuitDetected` spline OR `gpsDetected` + active numeric distance readout);
+        // never let a stray cyan minimap icon (`gpsDetected=true` with `gpsDistanceMeters=nil`) suppress Pay 'n' Spray search!
+        let hasRoute = input.purePursuitDetected || (input.gpsDetected && input.gpsDistanceMeters != nil)
         let distNow = input.gpsDistanceMeters ?? 9999.0
         let justArrivedNearShop = (distNow > 1.0 && distNow <= 35.0)
-        let safeSeatedForMap = !standingOut && onFootConfirmAcc < 0.15 && (drivingClearAcc >= 1.0 || (input.nowTs - phaseStartedAt) >= 5.0)
+        let safeSeatedForMap = !standingOut && onFootConfirmAcc < 0.15 && (drivingClearAcc >= 0.8 || (input.nowTs - phaseStartedAt) >= 3.0)
         var needMapNow = false
         if !hasRoute && !justArrivedNearShop && input.wantedStars == 0 && safeSeatedForMap {
             if noRouteSince <= 0 { noRouteSince = input.nowTs }
-            if (input.nowTs - noRouteSince) >= 4.0 && (input.nowTs - lastMapRequestAt) >= 180.0 {
+            if (input.nowTs - noRouteSince) >= 2.5 && (input.nowTs - lastMapRequestAt) >= 30.0 {
                 lastMapRequestAt = input.nowTs
                 noRouteSince = 0
                 needMapNow = true
