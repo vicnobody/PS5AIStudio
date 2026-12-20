@@ -10189,10 +10189,14 @@ public final class NativePS5StudioModel: ObservableObject {
             // Universal Menu-Intent VLM-Only Handler (applies to ALL lean modes including
             // `local-vlm-menu-only` with `enableLocalS1Jev = false` and `swift-system0-60hz`!):
             // Aligned 1:1 with the exact conditions under which `CleanSellCarController` yields to `.menuOCR`.
+            let cvMenuNotDriving = lastANE.cvMode == "menu_or_cutscene"
+                && lastANE.cvModeReason != "cinematic_letterbox"
+                && !isConfirmedDriving
+                && !(v2GoalMode == "sell_car" && cleanSellCarController.phase == .driveToDropOff)
             let menuNeedsVLMNow = isMenuIntentVLMOnlyActive
                 || activeBranch == .menuOCR
                 || activeLayerADomain == .d1MenuMap
-                || (lastANE.cvMode == "menu_or_cutscene" && lastANE.cvModeReason != "cinematic_letterbox")
+                || cvMenuNotDriving
             if menuNeedsVLMNow && !isHumanTakingOver {
                 if mapSearchState.isRunning || isSettingMapWaypoint || isReturningToGTA6 {
                     try? await Task.sleep(nanoseconds: 350_000_000)

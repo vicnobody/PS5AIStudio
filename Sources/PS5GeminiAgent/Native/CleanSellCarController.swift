@@ -1737,12 +1737,19 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
         }
         // Accelerated DepthAnythingV2 + Ground Residual FSD S0 Drop-In SpeedCap & Front-Block Brake (`lane_aim_depth_obstacles_proof` law!)
-        // Skip during `inPostReverseEscape` rollout so a sideways unparking chase-cam seeing our own car side doesn't re-trap us in reverse!
+        // CRITICAL GTA 6 PHYSICS GUARD (C52):
+        // 1. SpeedCap scales moving cruise throttle cleanly, while a stopped car (`motionEnergy < 0.015`) facing wide-open road (`depthOpenC >= 0.60`)
+        //    retains minimum creep (`r2 >= 88`) so static friction never traps it beside a roadside palm tree!
+        // 2. In GTA 6, holding L2 continuously when slow/stopped shifts into REVERSE! ONLY press L2 when forward center is TRULY blocked
+        //    (`depthOpenC < 0.50`) AND the car is moving forward fast (`vPred >= 3.5 || motionEnergy >= 0.032`) AND not already braking (`lastDriveL2 == 0`).
         if !inPostReverseEscape && input.fsdSafeSpeedCap < 0.99 {
             let capFrac = max(0.0, min(1.0, input.fsdSafeSpeedCap))
-            r2Cmd = UInt8((Double(r2Cmd) * capFrac).rounded())
+            let capped = UInt8((Double(r2Cmd) * capFrac).rounded())
+            r2Cmd = (input.motionEnergy < 0.015 && input.depthOpenC >= 0.60 && capFrac > 0.05) ? max(88, capped) : capped
         }
-        if !inPostReverseEscape && !inOpenLaunchGrace && input.fsdBrake >= 0.25 && (vPred >= 2.0 || input.motionEnergy >= 0.016) {
+        let fsdCenterTrulyBlocked = input.depthOpenC < 0.50
+        let fsdMovingForwardFast = (vPred >= 3.5 || input.motionEnergy >= 0.032) && lastDriveL2 == 0
+        if !inPostReverseEscape && !inOpenLaunchGrace && fsdCenterTrulyBlocked && fsdMovingForwardFast && input.fsdBrake >= 0.35 {
             r2Cmd = 0
             let fsdL2 = UInt8(min(235, Int((input.fsdBrake * 255.0).rounded())))
             l2Cmd = max(l2Cmd, fsdL2)

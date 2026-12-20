@@ -2469,6 +2469,33 @@ do {
     results.append(TestRes(id: "C51", title: "倒車脫障側身視角保護：倒出起步有位移(motion>=0.015)不因側面DepthC=9%連環再倒車棄車", passed: ok, detail: "enteredRev=\(enteredRev) noSpuriousReReverse=\(!reReversed)"))
 }
 
+// =========================================================================
+// C52: GTA 6 Anti-Accidental-Reverse Guard on FSD Brake — Open Road (DepthC=93%) / Stopped Must NEVER Hold L2
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 0.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    // Case 1: Wide-open road (depthC=0.935) + side palm tree causing fsdBrake=0.811 & safeSpeedCap=0.10 while slow/stopped:
+    // MUST NOT press L2 (which reverses into the palm tree in GTA 6!) and MUST keep creep r2 >= 88 to pull away cleanly!
+    let oOpen = ctrl.step(CleanSellCarController.Input(
+        nowTs: 2.0, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "道路行駛", ocrLines: [], depthOpenL: 0.46, depthOpenC: 0.935, depthOpenR: 0.15,
+        frontCollisionRisk: false, motionEnergy: 0.010, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 300.0,
+        turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        purePursuitDetected: true, purePursuitSteer: 0.0, purePursuitHeadingDeg: 0.0,
+        purePursuitCteM: 0.0, purePursuitTangentDeg: 0.0, purePursuitCurvatureDeg: 1.0,
+        purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+        roadOpenL: 0.70, roadOpenC: 0.80, roadOpenR: 0.70,
+        fsdSafeSpeedCap: 0.10, fsdBrake: 0.811, fsdMinCorridorDistM: 2.9
+    ))
+    let noReverseOnOpen = (oOpen.l2 == 0 && oOpen.r2 >= 88)
+    let ok = noReverseOnOpen
+    results.append(TestRes(id: "C52", title: "GTA 6 防 L2 誤倒車保護：前方開闊(93%)側邊棕櫚樹不觸發 L2 倒撞且靜止保留蠕行油門", passed: ok, detail: "l2=\(oOpen.l2) r2=\(oOpen.r2)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
