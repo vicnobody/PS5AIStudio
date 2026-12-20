@@ -2405,6 +2405,20 @@ do {
     results.append(TestRes(id: "C49", title: "實機防呆：地圖已標記(移除目的地)絕不誤按×取消＋標記後150s內不重開地圖＋徹底靜音 Jev 背景迴圈", passed: ok, detail: "noToggleOff=\(noToggleOffOK)(act=\(dec.action)) noSpuriousReopen=\(!spuriousReopen)"))
 }
 
+// =========================================================================
+// C50: Universal Menu VLM-Only Isolation + Stray Map Escape + Pay 'n' Spray Sell Menu Preservation
+// =========================================================================
+do {
+    let strayMapOCR = ["搶劫", "重新置中", "2D 視角", "新增標記", "設定目的地", "關閉選單"]
+    let sellMenuOCR = ["給點顏色噴漆店", "修理載具 $250", "出售載具 $8,525", "選擇", "返回"]
+    let strayDetectedByGate = MenuIntentVLMOnlyGate.hasMenuOrStoreOCR(strayMapOCR)
+    let strayEscapedByClean = CleanSellCarController.isAccidentalMenuOverlay(strayMapOCR)
+    let sellMenuIsolatedToVLM = MenuIntentVLMOnlyGate.hasMenuOrStoreOCR(sellMenuOCR) && MenuIntentVLMOnlyGate.isPayNSpraySellMenu(sellMenuOCR)
+    let sellMenuNotCancelledByClean = !CleanSellCarController.isAccidentalMenuOverlay(sellMenuOCR)
+    let ok = strayDetectedByGate && strayEscapedByClean && sellMenuIsolatedToVLM && sellMenuNotCancelledByClean
+    results.append(TestRes(id: "C50", title: "精簡模式選單閉環：非搜尋大地圖快退○＋噴漆店「出售載具」選單交由 VLM 確認絕不誤按○", passed: ok, detail: "strayGate=\(strayDetectedByGate) strayClean=\(strayEscapedByClean) sellVLM=\(sellMenuIsolatedToVLM) sellSafe=\(sellMenuNotCancelledByClean)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

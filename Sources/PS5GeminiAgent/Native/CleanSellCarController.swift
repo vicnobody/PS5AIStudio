@@ -584,11 +584,13 @@ public final class CleanSellCarController: @unchecked Sendable {
         let joined = ocrLines.joined(separator: " ")
         let lower = joined.lowercased()
         guard !hasLockedDoorPrompt(ocrLines) else { return false }
-        if joined.contains("出售載具") || joined.contains("賣出") || joined.contains("給點顏色") || joined.contains("噴漆") {
+        if joined.contains("出售載具") || joined.contains("賣出") || joined.contains("修理載具") || joined.contains("給點顏色") || joined.contains("噴漆") {
             return false
         }
         return joined.contains("攝影工坊") || joined.contains("儲存相片") || joined.contains("對焦距離")
             || joined.contains("覆寫遊戲存檔") || joined.contains("關閉選單")
+            || joined.contains("重新置中") || joined.contains("新增標記")
+            || joined.contains("設定目的地") || joined.contains("移除目的地") || lower.contains("2d 視角")
             || joined.contains("控制模式") || joined.contains("暫停預覽")
             || (joined.contains("地圖") && (joined.contains("遊戲") || joined.contains("設定")))
             || (joined.contains("選擇") && joined.contains("返回"))

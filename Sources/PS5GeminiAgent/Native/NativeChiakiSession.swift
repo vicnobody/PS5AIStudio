@@ -9989,14 +9989,42 @@ public final class NativePS5StudioModel: ObservableObject {
             return nil
         }
 
+        // Fast-path stray full-screen Map / Pause exit when NOT running VLMMapSearch!
+        // Prevents stalling 3s+ or accidentally panning/unmarking waypoints on the map screen.
+        let menuJoined = lastANE.allOCRTexts.joined(separator: " ")
+        let isStrayFullMap = !mapSearchState.isRunning && !isSettingMapWaypoint && !MenuIntentVLMOnlyGate.isPayNSpraySellMenu(lastANE.allOCRTexts) && (
+            menuJoined.contains("關閉選單") || menuJoined.contains("重新置中") || menuJoined.contains("新增標記")
+            || menuJoined.contains("設定目的地") || menuJoined.contains("移除目的地")
+        )
+        if isStrayFullMap {
+            if isLive {
+                aiAnalogOutput = nil
+                aiAnalogExpiresAt = .distantPast
+                activeKeyExpirations["circle"] = Date().addingTimeInterval(0.22)
+                syncControllerPacket60Hz()
+            }
+            activeBranchOutputSummary = "📋 VLM選單快退：非搜尋狀態停在大地圖 → 按 ○ 返回遊戲"
+            appendTimeline(source: "📋 本地VLM選單", detail: "偵測非地圖搜尋狀態停留大地圖（關閉選單 ○）→ 立即按 ○ 返回遊戲", latencyMs: 1)
+            return nil
+        }
+
         guard let cgForMenu = decoder.latestCGImage(),
               let menuJPEG = try? FrameCapturer.encodeJPEG(image: cgForMenu, maxDimension: 512, quality: 0.60) else {
             return nil
         }
 
-        let goal = shortTermGoal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? longTermGoal
-            : shortTermGoal
+        let goal: String
+        if v2GoalMode == "sell_car" {
+            if MenuIntentVLMOnlyGate.isPayNSpraySellMenu(lastANE.allOCRTexts) {
+                goal = "目前在給點顏色噴漆店/賣車選單：請選擇「出售載具」(Sell Vehicle) 並按 cross (✕) 確認賣車賺錢；若已賣出完成請按 circle (○) 離開。"
+            } else {
+                goal = "若畫面是給點顏色噴漆店/修車廠店內選單(shop_menu)，請選擇「出售載具」(Sell Vehicle) 並按 cross (✕) 確認賣車；若畫面是大地圖(map_menu)或暫停選單(pause_menu)，請立刻按 circle (○) 關閉選單返回遊戲駕駛！"
+            }
+        } else {
+            goal = shortTermGoal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? longTermGoal
+                : shortTermGoal
+        }
         let localModel = isLocalMetaVLMEnabled ? localMetaVLMModelID : nil
 
         do {
@@ -10022,12 +10050,20 @@ public final class NativePS5StudioModel: ObservableObject {
                 return nav
             }
 
-            if let button = nav.normalizedButton {
+            var effectiveButton = nav.normalizedButton
+            // In sell_car mode when VLMMapSearch is NOT running, a stray map_menu/pause_menu MUST exit via circle (○),
+            // never wander around the map sidebar or toggle off an already-set Pay 'n' Spray waypoint!
+            if v2GoalMode == "sell_car" && !mapSearchState.isRunning && !isSettingMapWaypoint && !isReturningToGTA6
+                && (nav.screenType == "map_menu" || nav.screenType == "pause_menu") {
+                effectiveButton = "circle"
+            }
+
+            if let button = effectiveButton {
                 if isLive {
                     // Clear any stale analog stick so dpad_* / cross / circle register cleanly
                     aiAnalogOutput = nil
                     aiAnalogExpiresAt = .distantPast
-                    activeKeyExpirations[button] = Date().addingTimeInterval(0.16)
+                    activeKeyExpirations[button] = Date().addingTimeInterval(0.22)
                     syncControllerPacket60Hz()
                 }
                 let hi = nav.highlighted.isEmpty ? "" : " 焦點「\(nav.highlighted)」"
@@ -10088,6 +10124,18 @@ public final class NativePS5StudioModel: ObservableObject {
             // While Layer-0 QTE Reflex or Watchdog unstuck macro is active, pause 30 FPS driving/walking loop!
             if isQTEActive || isWatchdogUnstuckActive {
                 try? await Task.sleep(nanoseconds: 50_000_000)
+                continue
+            }
+
+            // Universal Menu-Intent VLM-Only Handler (applies to ALL lean modes including
+            // `local-vlm-menu-only` with `enableLocalS1Jev = false` and `swift-system0-60hz`!):
+            if isMenuIntentVLMOnlyActive && !isHumanTakingOver {
+                if mapSearchState.isRunning || isSettingMapWaypoint || isReturningToGTA6 {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    continue
+                }
+                _ = await performVLMMenuNavigation(isLive: isLiveControl)
+                try? await Task.sleep(nanoseconds: 550_000_000)
                 continue
             }
 

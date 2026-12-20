@@ -2149,13 +2149,23 @@ public struct MenuIntentVLMOnlyGate {
         return promoKeywords.contains { joined.contains($0) }
     }
 
-    /// Detects real GTA 6 Pause Menu, Full-Screen Map, Save/Load, Settings, or Store overlays via OCR.
+    /// Detects in-garage Pay 'n' Spray / Chop Shop sell menus so VLM selects "出售載具" instead of pressing ○.
+    public static func isPayNSpraySellMenu(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        let sellKeywords = [
+            "出售載具", "出售這輛載具", "賣出載具", "修理載具", "sell vehicle", "pay 'n' spray"
+        ]
+        return sellKeywords.contains { joined.contains($0) }
+    }
+
+    /// Detects real GTA 6 Pause Menu, Full-Screen Map, Save/Load, Settings, Shop Sell, or Store overlays via OCR.
     public static func hasMenuOrStoreOCR(_ ocrLines: [String]) -> Bool {
         if isStoreOrPromoOverlay(ocrLines) { return true }
+        if isPayNSpraySellMenu(ocrLines) { return true }
         let joined = ocrLines.joined(separator: " ").lowercased()
         let strongSingleKeywords = [
             "儲存遊戲", "載入遊戲", "新增標記", "設定目的地", "移除目的地",
-            "關閉選單", "重新置中", "攝影工坊", "自動儲存", "給點顏色噴漆店"
+            "關閉選單", "重新置中", "2d 視角", "攝影工坊", "自動儲存", "給點顏色噴漆店"
         ]
         if strongSingleKeywords.contains(where: { joined.contains($0) }) {
             return true
