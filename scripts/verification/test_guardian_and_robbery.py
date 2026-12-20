@@ -2949,6 +2949,65 @@ do {
     results.append(TestRes(id: "C69", title: "根治俯視地面打轉與車外誤觸階段2點火：寬馬路中心深度<34%照常3.5s抬鏡頭＋禁止車外尾燈觸發(R)下壓掃描", passed: ok, detail: "liftedWideRoad=\(liftedWideRoad) noSweptDownOnFoot=\(!sweptDownOnFoot)"))
 }
 
+// =========================================================================
+// C70: Own-Body Center Depth Immunity + Full -28000 Horizon Lift (2.5s) + Moving Taillight Lockpick Guard
+// =========================================================================
+do {
+    // 1. Own-body center depth (`L=0.89, C=0.31, R=0.88`, moving smoothly) MUST run forward (ly=-31000), NOT back up into camera!
+    let ctrlBody = CleanSellCarController()
+    let oBody = ctrlBody.step(CleanSellCarController.Input(
+        nowTs: 10.0, dt: 0.1, vehicles: [],
+        characterDetected: true, characterCenterX: 0.48, characterBoxH: 0.55,
+        vlmObservation: "步行在開闊道路", ocrLines: [],
+        depthOpenL: 0.89, depthOpenC: 0.31, depthOpenR: 0.88, frontCollisionRisk: false,
+        motionEnergy: 0.024, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let bodyOK = (oBody.ly == -31000 && oBody.phase == .findCar)
+
+    // 2. Real downward-pitched camera (`L=0.45, C=0.10, R=0.48`) lifts with FULL `-28000` within 2.6s (even with 1-frame flicker!)
+    let ctrlLift = CleanSellCarController()
+    var fullLiftOK = false
+    for i in 0..<32 {
+        let flicker = (i == 12)
+        let o = ctrlLift.step(CleanSellCarController.Input(
+            nowTs: 20.0 + Double(i) * 0.1, dt: 0.1, vehicles: [],
+            characterDetected: true, characterCenterX: 0.45, characterBoxH: 0.45,
+            vlmObservation: "步行", ocrLines: [],
+            depthOpenL: 0.45, depthOpenC: flicker ? 0.40 : 0.10, depthOpenR: 0.48, frontCollisionRisk: false,
+            motionEnergy: 0.005, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.ry <= -28000 && o.phase == .findCar { fullLiftOK = true; break }
+    }
+
+    // 3. Passing red taillight (`ringGlow=0.012`, `motionEnergy=0.025`) during boarding wait MUST NOT trigger `.unlockDoor`!
+    let ctrlGlow = CleanSellCarController()
+    let nearCar = CleanSellCarController.VehicleBox(x: 0.34, y: 0.45, w: 0.32, h: 0.35, confidence: 0.85)
+    _ = ctrlGlow.step(CleanSellCarController.Input(
+        nowTs: 30.0, dt: 0.1, vehicles: [nearCar],
+        characterDetected: true, characterCenterX: 0.48, characterBoxH: 0.45,
+        vlmObservation: "步行", ocrLines: [], depthOpenL: 0.60, depthOpenC: 0.50, depthOpenR: 0.60,
+        frontCollisionRisk: false, motionEnergy: 0.020, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let oTail = ctrlGlow.step(CleanSellCarController.Input(
+        nowTs: 30.2, dt: 0.1, vehicles: [nearCar],
+        characterDetected: true, characterCenterX: 0.48, characterBoxH: 0.45,
+        vlmObservation: "步行", ocrLines: [], depthOpenL: 0.60, depthOpenC: 0.50, depthOpenR: 0.60,
+        frontCollisionRisk: false, motionEnergy: 0.025, ringGlow: 0.012, gpsDetected: false, gpsNearOffset: 0.0,
+        gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+    ))
+    let taillightSafe = (oTail.phase != .unlockDoor)
+
+    let ok = bodyOK && fullLiftOK && taillightSafe
+    results.append(TestRes(id: "C70", title: "主角身體深度免疫＋實測全速抬鏡頭(ry=-28000/1.0s/2.5s觸發)＋移動中紅車尾燈不誤觸階段1鎖環", passed: ok, detail: "bodyOK=\(bodyOK)(ly:\(oBody.ly)) fullLiftOK=\(fullLiftOK) taillightSafe=\(taillightSafe)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

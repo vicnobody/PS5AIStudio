@@ -798,10 +798,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Camera horizon lift after an aborted lockpick so Jason looks forward instead of at the pavement
+        // Camera horizon lift after an aborted lockpick or downward-pitch recovery so Jason looks forward instead of at the pavement
         if input.nowTs < cameraLiftUntil {
             return Output(
-                lx: 0, ly: -18000, rx: 0, ry: -20000,
+                lx: 0, ly: -18000, rx: 0, ry: -28000,
                 holdCross: true, phase: .findCar,
                 statusZh: "📷 [Clean] 視角回正並離開原車"
             )
@@ -872,7 +872,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         // ONLY enter Stage-1 `.unlockDoor` on REAL visual evidence (neon-pink ring glow or locked-door OCR prompt)!
         if input.nowTs < boardingWaitUntil {
             let keepTrianglePressed = input.nowTs < triangleTapHoldUntil
-            if input.ringGlow >= 0.010 {
+            // C70: Require strong neon-pink glow (>= 0.018) AND low protagonist motion (< 0.014) so passing red taillights
+            // on the street NEVER trigger a 9.5s blind on-foot (R) camera spin!
+            if input.ringGlow >= 0.018 && input.motionEnergy < 0.014 {
                 triangleTapHoldUntil = 0
                 enterUnlockDoor(nowTs: input.nowTs, startAngle: 0.0)
                 return Output(phase: .unlockDoor, statusZh: "🔓 [Clean] 偵測鎖環粉紅光 → 進入階段1解鎖", isLockpicking: true)
@@ -1081,7 +1083,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         let hasOnFootGPS = input.purePursuitDetected || input.gpsDetected
         let gpsOnFootSteer = max(-1.0, min(1.0, input.purePursuitDetected ? input.purePursuitSteer : input.gpsNearOffset))
         let boxedInByHedge = (input.depthOpenL <= 0.22 && input.depthOpenR <= 0.22 && input.depthOpenC <= 0.58)
-        if (input.depthOpenC < 0.46 || boxedInByHedge) && input.nowTs >= avoidWallUntil {
+        // C70: Own-body center depth immunity — when BOTH sides are wide open (>= 0.72) and moving smoothly,
+        // a low depthOpenC is just Jason's own hoodie/head in center, NOT a wall! Never back up into the camera lens!
+        let ownBodyFalseWall = (input.depthOpenL >= 0.72 && input.depthOpenR >= 0.72 && input.motionEnergy >= 0.010 && !boxedInByHedge)
+        let realWallAhead = ((input.depthOpenC < 0.46 && !ownBodyFalseWall) || boxedInByHedge)
+        if realWallAhead && input.nowTs >= avoidWallUntil {
             // If STILL facing a wall/hedge right after a turn (<1.8s), KEEP turning in the SAME direction (zero left-right oscillation!)
             if (input.nowTs - lastAvoidWallEndedAt) >= 1.8 {
                 if hasOnFootGPS && abs(input.depthOpenR - input.depthOpenL) < 0.15 && abs(gpsOnFootSteer) >= 0.15 {
@@ -1094,31 +1100,34 @@ public final class CleanSellCarController: @unchecked Sendable {
                 avoidWallUntil = input.nowTs + 2.0
             }
         }
+        // C70: Exit avoidWall early once center depth opens wide (>= 0.58) instead of spinning blindly for 2 full seconds!
+        if input.nowTs < avoidWallUntil && input.depthOpenC >= 0.58 && !boxedInByHedge {
+            avoidWallUntil = 0
+        }
         if input.nowTs < avoidWallUntil {
             lastAvoidWallEndedAt = input.nowTs
-            // C69: Universal downward-pitch camera recovery — whether all 3 sectors are < 0.42 (looking straight down at
-            // asphalt/grass) OR center is stuck < 0.34 in avoidWall with zero visible cars for >= 3.5s (camera pitched down
-            // over Jason's head even when L/R read 0.60+ on a wide road!), lift R-stick UP (ry = -20000) to restore horizon!
+            // C70: Universal downward-pitch camera recovery with smooth decay (immune to 1-frame flickers) & empirically proven
+            // full lift strength (`ry = -28000` for `1.0s` restores 90° straight-down -> street horizon in one shot!).
             let looksPitchedDown = input.vehicles.isEmpty && (
                 input.depthOpenC < 0.34
                 || (input.depthOpenC < 0.42 && input.depthOpenL < 0.42 && input.depthOpenR < 0.42)
             )
-            if looksPitchedDown && (input.nowTs - lastCameraLiftAt) >= 10.0 {
+            if looksPitchedDown && (input.nowTs - lastCameraLiftAt) >= 6.0 {
                 groundLookAcc += dt
-                if groundLookAcc >= 3.5 {
+                if groundLookAcc >= 2.5 {
                     groundLookAcc = 0
                     avoidWallUntil = 0
                     lastCameraLiftAt = input.nowTs
-                    cameraLiftUntil = input.nowTs + 0.65
+                    cameraLiftUntil = input.nowTs + 1.0
                     return Output(
-                        lx: 0, ly: -20000, rx: 0, ry: -20000,
+                        lx: 0, ly: -20000, rx: 0, ry: -28000,
                         holdCross: false, phase: .findCar,
                         statusZh: "📷 [Clean] 偵測鏡頭俯視地面造成假避牆 → 上推右搖桿(R)抬回水平視角",
                         intentStage: .exploreFindCar
                     )
                 }
             } else {
-                groundLookAcc = 0
+                groundLookAcc = max(0, groundLookAcc - dt * 0.5)
             }
             // NEVER ram forward into a close wall/hedge: step backward when depthOpenC < 0.36 or boxed-in hedge, pivot smoothly otherwise!
             let wallLy: Int16 = (input.depthOpenC < 0.36 || boxedInByHedge) ? 18000 : 0
@@ -1130,7 +1139,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                 intentStage: .exploreFindCar
             )
         }
-        groundLookAcc = 0
+        groundLookAcc = max(0, groundLookAcc - dt * 0.5)
         // C68: When Pay 'n' Spray GPS route is active on foot, follow GPS out of empty dead-end parking lots onto main streets!
         let roadSteer: Double
         if hasOnFootGPS {
@@ -1185,11 +1194,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             phase = .findCar
             phaseStartedAt = input.nowTs
             blacklistedSectors.append((cx: 0.50, expiresAt: input.nowTs + 22.0))
-            cameraLiftUntil = input.nowTs + 1.1
+            cameraLiftUntil = input.nowTs + 1.0
+            lastCameraLiftAt = input.nowTs
             boardingWaitUntil = 0
             triangleAttemptsOnCar = 0
             return Output(
-                lx: 0, ly: -18000, rx: 0, ry: -20000,
+                lx: 0, ly: -18000, rx: 0, ry: -28000,
                 phase: .findCar,
                 statusZh: "🛡️ [Clean] 階段1無鎖環/逾時熔斷 → 抬起鏡頭改找下一台車"
             )
@@ -1231,9 +1241,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             phaseStartedAt = input.nowTs
             if hadHotwirePitch {
                 lastCameraLiftAt = input.nowTs
-                cameraLiftUntil = input.nowTs + 0.65
+                cameraLiftUntil = input.nowTs + 1.0
                 return Output(
-                    lx: 0, ly: -18000, rx: 0, ry: -20000,
+                    lx: 0, ly: -18000, rx: 0, ry: -28000,
                     phase: .findCar,
                     statusZh: "📷 [Clean] 偵測車外誤觸點火 → 中止並上抬鏡頭回正找車"
                 )
