@@ -790,7 +790,7 @@ public struct NativeStudioView: View {
                 HardwareVideoLayerView(decoder: model.decoder, isActive: isPureTraining)
 
                 if !isPureTraining && showDrivingLaneHUD && model.isConnected {
-                    DrivingHUDLaneOverlayView(model: model, alwaysShowInDebug: false)
+                    DrivingHUDLaneOverlayView(model: model, alwaysShowInDebug: true)
                 }
 
                 if !model.isConnected {

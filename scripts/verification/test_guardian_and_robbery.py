@@ -1663,6 +1663,48 @@ do {
     results.append(TestRes(id: "C32", title: "GPS 導引 90° K-Turn 脫困：左偏 -75° 撞圍欄倒車強制反打 +lx 使車頭左轉對齊道路，對齊後提前切回前進防 180° 過轉", passed: ok, detail: "revLx=\(revLx) earlyExited=\(earlyExited)"))
 }
 
+// C33: Internal Vehicle Gyroscope + Rear-View Anchor + Turn Signal + Front-Car L3 Horn + Zero Blind (R) Spin!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 700.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.55, w: 0.40, h: 0.32, confidence: 0.90)
+    let leadCar = CleanSellCarController.VehicleBox(x: 0.41, y: 0.36, w: 0.18, h: 0.18, confidence: 0.88) // directly ahead!
+    var anchored = false
+    var zeroRightStick = true
+    var sawLeftSignal = false
+    var sawHorn = false
+    var hornReFiredEarly = false
+    var lastYaw = 0.0
+    var t = 700.0
+    for step in 0..<45 {
+        t += 0.05
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.05, vehicles: step >= 10 ? [ego, leadCar] : [ego],
+            characterDetected: false, characterCenterX: 0.50, characterBoxH: 0.0,
+            vlmObservation: "高速公路行駛中", ocrLines: [],
+            depthOpenL: 0.72, depthOpenC: 0.68, depthOpenR: 0.75,
+            frontCollisionRisk: false, motionEnergy: 0.035, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.45, gpsFarOffset: -0.40, gpsDistanceMeters: 350.0,
+            turnBannerSteer: -0.80, turnBannerFeet: 35.0, minimapRoadSteerX: -0.35,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: -0.55, purePursuitHeadingDeg: -22.0,
+            purePursuitCteM: -2.0, purePursuitTangentDeg: -15.0, purePursuitCurvatureDeg: 18.0,
+            purePursuitArrowDeg: -12.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.60, roadOpenC: 0.75, roadOpenR: 0.65
+        ))
+        if o.rearViewAnchored { anchored = true }
+        if o.rx != 0 || o.ry != 0 { zeroRightStick = false }
+        if o.turnSignal == -1 { sawLeftSignal = true }
+        if o.tapL3Horn {
+            if step >= 18 { hornReFiredEarly = true } // cooldown is 2.8s (> 1.5s remaining)
+            sawHorn = true
+        }
+        lastYaw = o.carGyroYawDeg
+    }
+    let ok = anchored && zeroRightStick && sawLeftSignal && sawHorn && !hornReFiredEarly && abs(lastYaw) > 0.1
+    results.append(TestRes(id: "C33", title: "車況陀螺儀＋車尾鎖定＋方向燈＋前車按喇叭(L3)：上車鎖定車尾與陀螺航向(零亂轉R)、左轉亮左燈、前車擋道自動按L3喇叭且守2.8s冷卻", passed: ok, detail: "anchored=\(anchored) zeroR=\(zeroRightStick) leftSig=\(sawLeftSignal) horn=\(sawHorn) earlyRefire=\(hornReFiredEarly) yaw=\(String(format: "%.1f", lastYaw))°"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {

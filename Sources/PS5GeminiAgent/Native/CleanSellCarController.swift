@@ -195,6 +195,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let holdCross: Bool
         public let holdR1: Bool
         public let tapCircle: Bool
+        public let tapL3Horn: Bool
+        public let turnSignal: Int          // -1=left blinker, 0=off, +1=right blinker
+        public let carGyroYawDeg: Double    // internal vehicle gyroscope heading (-180..+180 deg)
+        public let rearViewAnchored: Bool   // rear-of-car reference snapped upon boarding
         public let phase: Phase
         public let statusZh: String
         public let requestMapDropOff: Bool
@@ -214,6 +218,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             holdCross: Bool = false,
             holdR1: Bool = false,
             tapCircle: Bool = false,
+            tapL3Horn: Bool = false,
+            turnSignal: Int = 0,
+            carGyroYawDeg: Double = 0.0,
+            rearViewAnchored: Bool = false,
             phase: Phase,
             statusZh: String,
             requestMapDropOff: Bool = false,
@@ -224,6 +232,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
             self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle
+            self.tapL3Horn = tapL3Horn; self.turnSignal = turnSignal
+            self.carGyroYawDeg = carGyroYawDeg; self.rearViewAnchored = rearViewAnchored
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
             self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
@@ -319,6 +329,12 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var lastMapRequestAt: TimeInterval = -999.0
     private var lastCircleMenuEscapeAt: TimeInterval = -999.0
     private var circleMenuHoldUntil: TimeInterval = 0
+    // Internal Vehicle Gyroscope + Rear-View Anchor + Turn Signal + Front-Car Horn (zero blind (R) camera spinning!)
+    private var carGyroYawDeg: Double = 0.0
+    private var rearViewAnchored: Bool = false
+    private var lastHornAt: TimeInterval = -999.0
+    private var hornHoldUntil: TimeInterval = 0.0
+    private var engineConfirmedRunning: Bool = false
 
     public init() {}
 
@@ -378,6 +394,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         reversePeakMotion = 0.0
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
+        carGyroYawDeg = 0.0
+        rearViewAnchored = false
+        lastHornAt = -999.0
+        hornHoldUntil = 0.0
+        engineConfirmedRunning = false
         postReverseEscapeUntil = 0
         lastReverseEndedAt = -999.0
         noRouteSince = 0
@@ -1096,6 +1117,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         didMidDriveHotwireRecovery = false
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
+        carGyroYawDeg = 0.0
+        rearViewAnchored = false
+        lastHornAt = -999.0
+        hornHoldUntil = 0.0
+        engineConfirmedRunning = false
         postReverseEscapeUntil = 0
         lastReverseEndedAt = -999.0
         noRouteSince = 0
@@ -1138,12 +1164,18 @@ public final class CleanSellCarController: @unchecked Sendable {
             noRouteSince = 0
         }
 
-        // Track clean cruising progress to reset failed-reverse counter (after >= 1.8s of sustained physical forward motion!)
-        // Do not let `gpsBurnoutStall` block reset when physically moving (e.g. detouring around a cop or backing out of a block).
+        // Track clean cruising progress to reset failed-reverse counter (after >= 1.5s of sustained physical forward motion!)
+        // Once confirmed running, lock `engineConfirmedRunning = true` so we NEVER waste 25s re-running Stage-2 (R) hotwire!
+        if !rearViewAnchored {
+            rearViewAnchored = true
+            carGyroYawDeg = input.purePursuitDetected ? input.purePursuitArrowDeg : 0.0
+        }
         if !reverseActive && input.motionEnergy >= 0.020 {
             drivingClearAcc += dt
-            if drivingClearAcc >= 1.8 {
+            if drivingClearAcc >= 1.5 {
                 consecutiveFailedReverses = 0
+                engineConfirmedRunning = true
+                didMidDriveHotwireRecovery = true
             }
         } else {
             drivingClearAcc = 0
@@ -1168,15 +1200,21 @@ public final class CleanSellCarController: @unchecked Sendable {
             if el >= phase2End || alignedWithGPSNow {
                 reverseActive = false
                 driveStuckAcc = 0.0
-                didMidDriveHotwireRecovery = false
+                if !engineConfirmedRunning { didMidDriveHotwireRecovery = false }
                 reversePeakMotion = 0.0
                 postReverseEscapeUntil = input.nowTs + (alignedWithGPSNow ? 0.5 : (input.purePursuitDetected ? 1.0 : 2.2))
                 lastReverseEndedAt = input.nowTs
             } else if el < revPhaseEnd {
                 let revL2: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
+                // Integrate reverse yaw into internal gyroscope (reversing with +lx swings nose LEFT -> negative yaw)
+                let revYawRateDeg = -reverseDir * 38.0
+                carGyroYawDeg = (carGyroYawDeg + revYawRateDeg * dt).truncatingRemainder(dividingBy: 360.0)
                 return Output(
                     lx: Int16((reverseDir * 30000.0).rounded()),
                     r2: 0, l2: revL2,
+                    turnSignal: reverseDir > 0 ? -1 : 1,
+                    carGyroYawDeg: carGyroYawDeg,
+                    rearViewAnchored: rearViewAnchored,
                     phase: .driveToDropOff,
                     statusZh: "🚗 [Clean] 漸進倒車脫障（第 \(consecutiveFailedReverses) 次・\(String(format: "%.1f", el))/\(String(format: "%.1f", revPhaseEnd))s）",
                     requestMapDropOff: needMapNow,
@@ -1196,6 +1234,9 @@ public final class CleanSellCarController: @unchecked Sendable {
                 return Output(
                     lx: Int16((rollSteer * 26000.0).rounded()),
                     r2: 118, l2: 0,
+                    turnSignal: rollSteer < -0.25 ? -1 : (rollSteer > 0.25 ? 1 : 0),
+                    carGyroYawDeg: carGyroYawDeg,
+                    rearViewAnchored: rearViewAnchored,
                     phase: .driveToDropOff,
                     statusZh: "🚗 [Clean] 倒車完畢轉向開闊側駛出（\(String(format: "%.1f", el))/\(String(format: "%.1f", phase2End))s）",
                     requestMapDropOff: needMapNow,
@@ -1546,6 +1587,37 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastDriveR2 = r2Cmd
         lastDriveL2 = l2Cmd
 
+        // Integrate Internal Vehicle Gyroscope (bicycle-model yaw + minimap arrow fusion — zero blind (R) camera spinning!)
+        let gyroStepDeg = (yawRateEst * 180.0 / Double.pi) * dt
+        var nextYaw = carGyroYawDeg + gyroStepDeg
+        if input.purePursuitDetected {
+            var diffArrow = input.purePursuitArrowDeg - nextYaw
+            while diffArrow > 180.0 { diffArrow -= 360.0 }
+            while diffArrow <= -180.0 { diffArrow += 360.0 }
+            nextYaw += diffArrow * 0.25
+        }
+        while nextYaw > 180.0 { nextYaw -= 360.0 }
+        while nextYaw <= -180.0 { nextYaw += 360.0 }
+        carGyroYawDeg = nextYaw
+
+        // Turn Signal + Left/Right Clearance Check
+        let turnSignalNow: Int = {
+            if hasActiveBanner || hasPreBanner {
+                return input.turnBannerSteer < -0.35 ? -1 : (input.turnBannerSteer > 0.35 ? 1 : 0)
+            }
+            if smoothedSteer <= -0.35 { return -1 }
+            if smoothedSteer >= 0.35 { return 1 }
+            return 0
+        }()
+
+        // Front-Vehicle Horn Trigger (L3): if an NPC vehicle is closely ahead in our lane, tap L3 horn (2.8s cooldown)
+        let closeLeadCar = Self.hasBlockingVehicleAhead(input.vehicles)
+        if closeLeadCar && (input.nowTs - lastHornAt) >= 2.8 {
+            lastHornAt = input.nowTs
+            hornHoldUntil = input.nowTs + 0.22
+        }
+        let hornNow = input.nowTs < hornHoldUntil
+
         let guideTag: String
         if arriving {
             guideTag = "抵達修車/投放點緩進(\(Int(input.gpsDistanceMeters ?? 0))m)"
@@ -1568,12 +1640,18 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             guideTag = "小地圖+柏油CV"
         }
+        let signalTag = turnSignalNow < 0 ? "◀" : (turnSignalNow > 0 ? "▶" : "")
+        let hornTag = hornNow ? "📢" : ""
 
         return Output(
             lx: steerInt, ly: 0, rx: 0, ry: 0,
             r2: r2Cmd, l2: l2Cmd,
+            tapL3Horn: hornNow,
+            turnSignal: turnSignalNow,
+            carGyroYawDeg: carGyroYawDeg,
+            rearViewAnchored: rearViewAnchored,
             phase: .driveToDropOff,
-            statusZh: "🚗 [Clean] 駛往投放點（\(guideTag)・油門=\(r2Cmd)）",
+            statusZh: "🚗 [Clean] \(signalTag)\(hornTag)駛往投放點（\(guideTag)・陀螺\(Int(carGyroYawDeg))°・油門=\(r2Cmd)）",
             requestMapDropOff: needMapNow,
             isInVehicle: true
         )

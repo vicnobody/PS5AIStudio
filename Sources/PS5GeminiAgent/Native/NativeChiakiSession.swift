@@ -139,6 +139,10 @@ public final class NativePS5StudioModel: ObservableObject {
     private var faultInjectedInBuilding: Bool = false
     private var faultInjectedClerkPresent: Bool = false
     @Published public var acousticAlert: AcousticAlertSnapshot = .quiet
+    @Published public var liveCarGyroYawDeg: Double = 0.0
+    @Published public var liveTurnSignal: Int = 0
+    @Published public var liveHornActive: Bool = false
+    @Published public var liveRearAnchored: Bool = false
     private let audioPlayer = NativeAudioPlayer(enabled: false)
 
     @Published public var streamFPS: Int = 0
@@ -5995,6 +5999,15 @@ public final class NativePS5StudioModel: ObservableObject {
                 currentKeys.insert("circle")
                 activeKeyExpirations["circle"] = now.addingTimeInterval(0.30)
             }
+            if cleanOut.tapL3Horn {
+                buttons |= UInt32(CB_BTN_L3)
+                currentKeys.insert("l3")
+                activeKeyExpirations["l3"] = now.addingTimeInterval(0.24)
+            }
+            if abs(liveCarGyroYawDeg - cleanOut.carGyroYawDeg) >= 0.8 { liveCarGyroYawDeg = cleanOut.carGyroYawDeg }
+            if liveTurnSignal != cleanOut.turnSignal { liveTurnSignal = cleanOut.turnSignal }
+            if liveHornActive != cleanOut.tapL3Horn { liveHornActive = cleanOut.tapL3Horn }
+            if liveRearAnchored != cleanOut.rearViewAnchored { liveRearAnchored = cleanOut.rearViewAnchored }
             if cleanOut.isLockpicking && activeBranch != .reflexInterrupt {
                 activeBranch = .reflexInterrupt
             }

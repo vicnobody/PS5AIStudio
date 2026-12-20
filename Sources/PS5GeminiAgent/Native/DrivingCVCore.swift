@@ -595,6 +595,7 @@ public enum DrivingCVCore {
         var luma = [Int](repeating: 0, count: rows * rmW)
         var isNeutral = [Bool](repeating: false, count: rows * rmW)
         var isYellowLine = [Bool](repeating: false, count: rows * rmW)
+        var isWhiteMarking = [Bool](repeating: false, count: rows * rmW)
 
         for gy in yMin...yMax {
             let py = min(h - 1, (gy * h) / rmH)
@@ -611,15 +612,20 @@ public enum DrivingCVCore {
                 let sat = maxC - minC
                 let lv = (rv * 30 + gv * 59 + bv * 11) / 100
                 luma[rIdx + gx] = lv
-                if sat <= 42 && lv >= 48 && lv <= 178 && (gv - rv) <= 7 {
+                // Include sunlit concrete highway decks (lv up to 212) as well as urban dark asphalt
+                if sat <= 42 && lv >= 48 && lv <= 212 && (gv - rv) <= 7 {
                     isNeutral[rIdx + gx] = true
+                    // White dashed highway dividers & crosswalk stripes (bright low-sat painted markings)
+                    if sat <= 32 && lv >= 184 {
+                        isWhiteMarking[rIdx + gx] = true
+                    }
                 } else if rv >= 145 && gv >= 115 && bv <= 98 && (rv - bv) >= 52 && (gv - bv) >= 28 {
                     isYellowLine[rIdx + gx] = true
                 }
             }
         }
 
-        // Precompute smooth asphalt mask on 160x90 grid
+        // Precompute smooth asphalt + painted highway marking mask on 160x90 grid
         var asphalt = [Bool](repeating: false, count: rows * rmW)
         for gy in (yMin + 1)..<yMax {
             let rIdx = (gy - yMin) * rmW
@@ -629,7 +635,7 @@ public enum DrivingCVCore {
                 let gxDiff = abs(luma[rIdx + gx + 1] - luma[rIdx + gx - 1])
                 let gyDiff = abs(luma[dnIdx + gx] - luma[upIdx + gx])
                 let grad = (gxDiff + gyDiff) * 2
-                if isNeutral[rIdx + gx] && grad <= 112 {
+                if (isNeutral[rIdx + gx] && grad <= 118) || (isWhiteMarking[rIdx + gx] && grad <= 165) {
                     asphalt[rIdx + gx] = true
                 }
             }

@@ -11,7 +11,8 @@ struct DrivingHUDLaneOverlayView: View {
 
     private var shouldRenderLane: Bool {
         guard model.isConnected else { return false }
-        return model.isConfirmedDriving
+        return alwaysShowInDebug
+            || model.isConfirmedDriving
             || model.activeBranch == .driving
             || model.activeBranch == .wantedEvasion
     }
@@ -45,10 +46,14 @@ struct DrivingHUDLaneOverlayView: View {
         GeometryReader { geo in
             let vRect = fitted16by9Rect(in: geo.size)
             ZStack(alignment: .topLeading) {
+                if showLaneLayer && model.isConnected && model.lastANE.depthAvailable {
+                    depthAnythingHeatmapMask(size: vRect.size)
+                }
                 if shouldRenderLane && showLaneLayer {
                     laneCorridorCanvas(size: vRect.size)
                     bevRadarOverlay(size: vRect.size)
                     drivableRoadBadge(size: vRect.size)
+                    vehicleGyroSignalBadge(size: vRect.size)
                 }
                 if showYoloLayer {
                     characterOverlayBox(size: vRect.size)
@@ -107,6 +112,67 @@ struct DrivingHUDLaneOverlayView: View {
             .overlay(RoundedRectangle(cornerRadius: 5).stroke(laneTint.opacity(0.75)))
             .cornerRadius(5)
             .position(x: size.width * 0.50, y: size.height * 0.88)
+    }
+
+    // MARK: - Live DepthAnythingV2 3x3 Semi-Transparent Obstacle Mask (Directly Visible on Game Video!)
+
+    private func depthAnythingHeatmapMask(size: CGSize) -> some View {
+        let w = size.width
+        let h = size.height
+        let ane = model.lastANE
+        let grid = ane.depthGrid3x3
+
+        return Canvas { ctx, _ in
+            guard grid.count == 9 else { return }
+            let colXs: [CGFloat] = [0.06, 0.35, 0.65, 0.94]
+            let rowYs: [CGFloat] = [0.16, 0.36, 0.58, 0.78]
+            for r in 0..<3 {
+                for c in 0..<3 {
+                    let open = grid[r * 3 + c]
+                    // Mask out ego car bottom-center cell (row 2, col 1)
+                    if r == 2 && c == 1 { continue }
+                    let rect = CGRect(
+                        x: w * colXs[c],
+                        y: h * rowYs[r],
+                        width: w * (colXs[c + 1] - colXs[c]),
+                        height: h * (rowYs[r + 1] - rowYs[r])
+                    ).insetBy(dx: 2, dy: 2)
+                    let path = Path(roundedRect: rect, cornerRadius: 5)
+                    if open < 0.38 {
+                        ctx.fill(path, with: .color(Color.red.opacity(0.24)))
+                        ctx.stroke(path, with: .color(Color.red.opacity(0.78)), style: StrokeStyle(lineWidth: 1.6, dash: [5, 3]))
+                    } else if open < 0.60 {
+                        ctx.fill(path, with: .color(Color.orange.opacity(0.14)))
+                        ctx.stroke(path, with: .color(Color.orange.opacity(0.55)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 4]))
+                    } else {
+                        ctx.stroke(path, with: .color(Color.cyan.opacity(0.18)), lineWidth: 0.8)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Internal Car Gyroscope + Turn Signal + Horn + Rear-Anchor HUD
+
+    private func vehicleGyroSignalBadge(size: CGSize) -> some View {
+        let yaw = Int(model.liveCarGyroYawDeg.rounded())
+        let sig = model.liveTurnSignal
+        let sigText = sig < 0 ? "◀ 左轉燈" : (sig > 0 ? "▶ 右轉燈" : "直行")
+        let sigColor: Color = sig != 0 ? .yellow : .cyan
+        let hornText = model.liveHornActive ? " • 📢 喇叭(L3)" : ""
+        let rearText = model.liveRearAnchored ? "📹車尾鎖定" : "📹對齊中"
+        let depthTag = model.lastANE.depthAvailable
+            ? String(format: " • 3D遮罩 L%d/C%d/R%d%%", Int(model.lastANE.depthLeftOpen * 100), Int(model.lastANE.depthCenterOpen * 100), Int(model.lastANE.depthRightOpen * 100))
+            : ""
+        return Text("🧭 陀螺 \(yaw)° • \(sigText)\(hornText) • \(rearText)\(depthTag)")
+            .font(.system(size: 9.0, weight: .bold, design: .monospaced))
+            .foregroundColor(model.liveHornActive ? .black : sigColor)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background((model.liveHornActive ? Color.yellow : Color.black).opacity(0.76))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(sigColor.opacity(0.70)))
+            .cornerRadius(5)
+            .position(x: size.width * 0.50, y: size.height * 0.935)
     }
 
     // MARK: - Real-Time FSD Lane Corridor + 1s Aim Reticle + DepthAnything 3x3 Threat Overlay
@@ -274,21 +340,21 @@ struct DrivingHUDLaneOverlayView: View {
             // DepthAnythingV2 middle-band near-wall blocks (catches flat walls / overpass columns YOLO misses!)
             if ane.depthAvailable && ane.depthGrid3x3.count == 9 {
                 let midCells: [(Int, CGFloat, CGFloat, String)] = [
-                    (3, 0.14, 0.22, "左牆[D]"),
-                    (4, 0.39, 0.22, "前牆[D]"),
-                    (5, 0.64, 0.22, "右牆[D]")
+                    (3, 0.10, 0.24, "左障[Depth]"),
+                    (4, 0.38, 0.24, "前障[Depth]"),
+                    (5, 0.66, 0.24, "右障[Depth]")
                 ]
                 ForEach(midCells, id: \.0) { idx, xNorm, wNorm, tag in
                     let open = ane.depthGrid3x3[idx]
-                    if open < 0.42 {
-                        let col: Color = open < 0.28 ? .red : .orange
+                    if open < 0.56 {
+                        let col: Color = open < 0.34 ? .red : .orange
                         let estM = max(2.5, open * 22.0)
                         ZStack(alignment: .topLeading) {
                             RoundedRectangle(cornerRadius: 5)
-                                .stroke(col, lineWidth: 2.2)
-                                .background(RoundedRectangle(cornerRadius: 5).fill(col.opacity(0.14)))
+                                .stroke(col, lineWidth: open < 0.34 ? 2.4 : 1.7)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(col.opacity(open < 0.34 ? 0.20 : 0.11)))
                                 .frame(width: w * wNorm, height: h * 0.22)
-                            Text(String(format: "📐 %@ %.1fm", tag, estM))
+                            Text(String(format: "📐 %@ %.1fm (%d%%)", tag, estM, Int((open * 100).rounded())))
                                 .font(.system(size: 8.5, weight: .heavy, design: .monospaced))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 4)
