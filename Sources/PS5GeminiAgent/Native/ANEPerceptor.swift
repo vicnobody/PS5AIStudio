@@ -249,6 +249,7 @@ public final class ANEPerceptor: @unchecked Sendable {
     public let vehicleClassifier = FastViTVehicleClassifier()
     public let egoWorldMemory = EgoWorldMemory()
     private var lastTrackingTime: TimeInterval = 0
+    private var prevEgoHeadingForBEV: Double? = nil
     private var lastMultiTileAt: TimeInterval = 0
     private var cachedMultiTile: MultiTileVisionSnapshot = .empty
     private var lastVehicleClassifyAt: TimeInterval = 0
@@ -481,17 +482,17 @@ public final class ANEPerceptor: @unchecked Sendable {
 
     /// Runs zero-copy ANE perception directly on a `CVPixelBuffer` (or `CGImage` for offline file tests).
     /// Respects the adaptive `runOCR` / `runDepth` / `runYOLO` budget flags from `AdaptivePerceptionScheduler`.
-    public func analyze(pixelBuffer: CVPixelBuffer, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
+    public func analyze(pixelBuffer: CVPixelBuffer, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, rightStickX: Double = 0.0, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        return runRequests(with: handler, pixelBuffer: pixelBuffer, cgImage: nil, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward, egoHeadingDeg: egoHeadingDeg, egoForwardSpeedMps: egoForwardSpeedMps)
+        return runRequests(with: handler, pixelBuffer: pixelBuffer, cgImage: nil, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, rightStickX: rightStickX, movingForward: movingForward, egoHeadingDeg: egoHeadingDeg, egoForwardSpeedMps: egoForwardSpeedMps)
     }
 
-    public func analyze(cgImage: CGImage, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
+    public func analyze(cgImage: CGImage, runOCR: Bool = false, runDepth: Bool = true, runYOLO: Bool = true, rightStickActive: Bool = false, rightStickX: Double = 0.0, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-        return runRequests(with: handler, pixelBuffer: nil, cgImage: cgImage, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, movingForward: movingForward, egoHeadingDeg: egoHeadingDeg, egoForwardSpeedMps: egoForwardSpeedMps)
+        return runRequests(with: handler, pixelBuffer: nil, cgImage: cgImage, runOCR: runOCR, runDepth: runDepth, runYOLO: runYOLO, rightStickActive: rightStickActive, rightStickX: rightStickX, movingForward: movingForward, egoHeadingDeg: egoHeadingDeg, egoForwardSpeedMps: egoForwardSpeedMps)
     }
 
-    private func runRequests(with handler: VNImageRequestHandler, pixelBuffer: CVPixelBuffer?, cgImage: CGImage?, runOCR: Bool, runDepth: Bool, runYOLO: Bool, rightStickActive: Bool = false, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
+    private func runRequests(with handler: VNImageRequestHandler, pixelBuffer: CVPixelBuffer?, cgImage: CGImage?, runOCR: Bool, runDepth: Bool, runYOLO: Bool, rightStickActive: Bool = false, rightStickX: Double = 0.0, movingForward: Bool = true, egoHeadingDeg: Double = 0.0, egoForwardSpeedMps: Double = 0.0) -> ANEPerceptionResult {
         let tVisionStart = Date().timeIntervalSinceReferenceDate
         let now = tVisionStart
 
@@ -1021,10 +1022,33 @@ public final class ANEPerceptor: @unchecked Sendable {
                 } else {
                     vehicleLabels = prevViT
                 }
-                // Estimate Δyaw from camera FOE offset (positive = turning right) and Δz when moving forward
+                // Fuse true camera Δyaw for BEV WorldMemory:
+                // 1) Direct (R) right-stick camera yaw rate (~52°/s at full stick -> zero lag when panning camera!)
+                // 2) Absolute compass/minimap/gyro heading delta (continuous recalibration against drift)
+                // 3) Sparse Optical Flow FOE fallback when (R) is idle
+                let headingDeltaRad: Double = lock.withLock {
+                    defer { if abs(egoHeadingDeg) > 0.01 { prevEgoHeadingForBEV = egoHeadingDeg } }
+                    guard let prevH = prevEgoHeadingForBEV, abs(egoHeadingDeg) > 0.01 else { return 0.0 }
+                    var dDeg = egoHeadingDeg - prevH
+                    while dDeg > 180 { dDeg -= 360 }
+                    while dDeg < -180 { dDeg += 360 }
+                    // Guard against single-frame compass OCR glitches (> 32 deg jump in one tick)
+                    return abs(dDeg) <= 32.0 ? (dDeg * .pi / 180.0) : 0.0
+                }
+                let rStickYawRad = abs(rightStickX) >= 0.08 ? (rightStickX * 0.92 * dt) : 0.0
                 let foeDelta = cameraAlignment.foeX - 0.5
-                let estDeltaYaw = abs(foeDelta) > 0.04 ? (foeDelta * 0.45 * dt * 10.0) : 0.0
-                let estDeltaZ = movingForward ? (cvMode == "driving" ? 10.0 * dt : 2.2 * dt) : 0.0
+                let foeYawRad = abs(foeDelta) > 0.04 ? (foeDelta * 0.45 * dt * 10.0) : 0.0
+                let estDeltaYaw: Double = {
+                    if abs(rStickYawRad) > 0.001 {
+                        // Right-stick active: combine immediate (R) rate with absolute heading recalibration if available
+                        return abs(headingDeltaRad) > 0.002 ? (0.60 * rStickYawRad + 0.40 * headingDeltaRad) : rStickYawRad
+                    }
+                    if abs(headingDeltaRad) > 0.002 {
+                        return headingDeltaRad
+                    }
+                    return foeYawRad
+                }()
+                let estDeltaZ = movingForward ? max(0.0, egoForwardSpeedMps > 0.1 ? egoForwardSpeedMps * dt : (cvMode == "driving" ? 10.0 * dt : 2.2 * dt)) : 0.0
                 worldMemory = egoWorldMemory.update(
                     tracks: trackedObjects,
                     detectedObjects: detectedObjects,

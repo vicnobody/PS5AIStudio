@@ -432,6 +432,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var recentKeyframesForVLM: [CGImage] = []
     private var lastKeyframeSampleAt: TimeInterval = 0
     private var lastPauseForVLMAt: TimeInterval = 0
+    private var lastDoubleTapR3At: TimeInterval = 0
     private var cloudActionChunkLoopTask: Task<Void, Never>?
     private var cloudEmaSteer: Double = 0.0
     private var cloudEmaThrottle: Double = 0.0
@@ -6116,7 +6117,7 @@ public final class NativePS5StudioModel: ObservableObject {
             let (syncedDomain, syncedIntent): (IntentDomain, AtomicIntentID) = {
                 switch cleanOut.intentStage {
                 case .exploreFindCar, .rescanNearbyCar:
-                    return (.d5ExploreMove, .walkExplore)
+                    return (.d3VehicleSell, .scanCarWaink)
                 case .approachCarDoor:
                     return (.d3VehicleSell, .approachCarDoor)
                 case .lockpickDoor:
@@ -6124,7 +6125,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 case .hotwireStartEngine:
                     return (.d3VehicleSell, .enterVehicle)
                 case .driveToShop:
-                    return mapSearchState.isRunning ? (.d1MenuMap, .mapFindSprayChop) : (.d3VehicleSell, .sellCarChopshop)
+                    if mapSearchState.isRunning {
+                        return (.d1MenuMap, .mapFindSprayChop)
+                    }
+                    let ocrAllClean = lastANE.allOCRTexts.joined(separator: " ")
+                    let atSellShopNow = (filteredRobDistM ?? 9999.0) <= 35.0
+                        || ocrAllClean.contains("出售載具") || ocrAllClean.contains("賣出")
+                    return atSellShopNow ? (.d3VehicleSell, .sellCarChopshop) : (.d3VehicleSell, .follow)
                 case .escapeMenu:
                     return (.d1MenuMap, .abortMenuEscape)
                 }
@@ -8162,6 +8169,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     computeProfiler.tickBlock("hz")
                 }
                 let rightStickActive = abs(rightStickX) > 0.08 || abs(rightStickY) > 0.08
+                let liveRightStickXNorm = rightStickX
                 let movingForward = lastAppliedR2 > 18 || lastAppliedLY < -4000
                 let directCVNow = decoder.latestDirectCV()
                 let liveHeadingDeg: Double = abs(directCVNow.compassHeadingDeg) > 0.5
@@ -8177,12 +8185,18 @@ public final class NativePS5StudioModel: ObservableObject {
                         runDepth: runDepth,
                         runYOLO: runYOLO,
                         rightStickActive: rightStickActive,
+                        rightStickX: liveRightStickXNorm,
                         movingForward: movingForward,
                         egoHeadingDeg: liveHeadingDeg,
                         egoForwardSpeedMps: estSpeedMps
                     )
                 }.value
                 lastANE = result
+                if result.cameraAlignment.needsRecenter,
+                   isConnected, isAIRunning, isLiveControl, !isHumanTakingOver, !isPausedForVLM,
+                   activeBranch != .menuOCR, result.cvMode != "menu_or_cutscene", !result.multiTileVision.menuDetected {
+                    triggerDoubleTapR3CameraRecenter(reason: result.cameraAlignment.summaryZh)
+                }
                 let doneTs = Date().timeIntervalSinceReferenceDate
                 if runDepth && isConnected && streamFPS > 0 {
                     lastDepthRunTs = doneTs
@@ -8207,6 +8221,9 @@ public final class NativePS5StudioModel: ObservableObject {
                     if result.multiTileVision.vitModelLoaded && result.multiTileVision.vitLatencyMs > 0 {
                         computeProfiler.record(lane: "ANE", task: "FastViT", durationMs: Double(result.multiTileVision.vitLatencyMs))
                         computeProfiler.tickBlock("vit")
+                    }
+                    if result.fsd.available && result.fsd.cvMs > 0 {
+                        computeProfiler.record(lane: "CPU", task: "FSD 214×120", durationMs: result.fsd.cvMs)
                     }
                 }
             } else if budgetChanged && isConnected && streamFPS > 0 && isAIRunning && !isHumanTakingOver {
@@ -9046,6 +9063,23 @@ public final class NativePS5StudioModel: ObservableObject {
     /// 3. Pause ALL frame-based AI & hide overlays (`isPausedForVLM = true`).
     /// 4. Ask Cloud Flash VLM (or report graceful fallback) with a strict timeout.
     /// 5. Press `options` again to return to gameplay and resume AI cleanly.
+    /// Double-taps `R3` to snap the GTA 6 camera smoothly back behind the car/character hood.
+    /// Cooldown-guarded (>= 4.0s) so it never fights manual camera control or triggers accidentally.
+    public func triggerDoubleTapR3CameraRecenter(reason: String) {
+        guard isConnected, !isHumanTakingOver, !isPausedForVLM else { return }
+        let nowTs = Date().timeIntervalSinceReferenceDate
+        guard (nowTs - lastDoubleTapR3At) >= 4.0 else { return }
+        lastDoubleTapR3At = nowTs
+        appendTimeline(source: "🎥 雙按R3回正", detail: "原因：\(reason)")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.pressManual("r3", duration: 0.06)
+            try? await Task.sleep(nanoseconds: 110_000_000)
+            guard !self.isHumanTakingOver, !self.isPausedForVLM else { return }
+            self.pressManual("r3", duration: 0.06)
+        }
+    }
+
     public func triggerPauseForVLMAnalysis(reason: String) {
         guard !isPausedForVLM else { return }
         let nowTs = Date().timeIntervalSinceReferenceDate

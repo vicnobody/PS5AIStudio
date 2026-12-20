@@ -688,9 +688,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             let dir: Double = (input.depthOpenR >= input.depthOpenL) ? 0.45 : -0.45
             return Output(
                 lx: Int16((dir * 26000.0).rounded()), ly: -31000,
-                rx: Int16((dir * 16000.0).rounded()), ry: 0,
+                rx: Int16((dir * 11500.0).rounded()), ry: 0,
                 holdTriangle: keepExitTri, holdCross: !keepExitTri, phase: .findCar,
-                statusZh: "🏃 [Clean] 遠離報廢/卡死車輛（剩 \(String(format: "%.1fs", walkAwayUntil - input.nowTs))）改找新車"
+                statusZh: "🏃 [Clean] 遠離報廢/卡死車輛（剩 \(String(format: "%.1fs", walkAwayUntil - input.nowTs))）改找新車",
+                intentStage: .exploreFindCar
             )
         }
 
@@ -712,10 +713,11 @@ public final class CleanSellCarController: @unchecked Sendable {
                 return Output(
                     tapTriangle: true, holdTriangle: true, phase: .findCar,
                     statusZh: "🔓 [Clean] 偵測鎖車門提示 → 長按 △ 啟動無聲解鎖/複製鑰匙",
-                    isLockpicking: true
+                    isLockpicking: true,
+                    intentStage: .lockpickDoor
                 )
             }
-            return Output(phase: .findCar, statusZh: "🔓 [Clean] 鎖定車門準備解鎖")
+            return Output(phase: .findCar, statusZh: "🔓 [Clean] 鎖定車門準備解鎖", intentStage: .lockpickDoor)
         }
 
         // Priority 2: Hood/trunk "打開/關閉" prompt -> sidestep around to driver's door (NEVER pop hood!)
@@ -723,9 +725,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             let side: Double = (input.depthOpenR >= input.depthOpenL) ? 1.0 : -1.0
             return Output(
                 lx: Int16((side * 24000.0).rounded()), ly: -10000,
-                rx: Int16((-side * 16000.0).rounded()),
+                rx: Int16((-side * 11500.0).rounded()),
                 phase: .findCar,
-                statusZh: "🚪 [Clean] 避開引擎蓋/後車廂「打開」→ 側繞至駕駛座車門"
+                statusZh: "🚪 [Clean] 避開引擎蓋/後車廂「打開」→ 側繞至駕駛座車門",
+                intentStage: .approachCarDoor
             )
         }
 
@@ -752,7 +755,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             return Output(
                 holdTriangle: keepTrianglePressed,
                 phase: .findCar,
-                statusZh: keepTrianglePressed ? "🚗 [Clean] 穩定按住 △ (0.22s) 觸發上車" : "🚗 [Clean] 等待上車/解鎖動畫中"
+                statusZh: keepTrianglePressed ? "🚗 [Clean] 穩定按住 △ (0.22s) 觸發上車" : "🚗 [Clean] 等待上車/解鎖動畫中",
+                intentStage: .approachCarDoor
             )
         }
 
@@ -792,7 +796,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                     avoidWallUntil = input.nowTs + 2.0
                     return Output(
                         lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -28000,
-                        rx: Int16((avoidWallDir * 16000.0).rounded()),
+                        rx: Int16((avoidWallDir * 12000.0).rounded()),
                         holdCross: false, phase: .findCar,
                         statusZh: "🚧 [Clean] 此車無法互動 → 封鎖並意圖退回探索找下一台",
                         intentStage: .exploreFindCar
@@ -809,7 +813,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                 )
             }
             let lxCmd = Int16((errX * 26000.0).rounded())
-            let rxCmd = Int16((errX * 16000.0).rounded())
+            let rxCmd = Int16((errX * 11500.0).rounded())
             // Decelerate smoothly as we close in (drop sprint at w>=0.14 and slow walk at w>=0.20) so Jason NEVER
             // overshoots past the car door due to sprint momentum or vaults onto the hood!
             let runNow = (car.w < 0.14 && car.y2 < 0.62) && ((sprintCounter % 18) < 13)
@@ -822,22 +826,23 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Priority 4.5: 5-Second Short-Term Object Memory -> STOP forward inertia & pan (R) to re-acquire nearby car!
-        // Prevents Jason from sprinting straight past a car he saw 0.2..5.0 seconds ago when momentum/camera turns it off-screen!
+        // Priority 4.5: 5-Second Short-Term Object Memory -> STOP forward inertia & pan (R) smoothly so BEV stays locked!
         if input.nowTs < carRescanUntil {
             let scanEl = input.nowTs - carRescanStartedAt
-            let panSpeed: Double = (scanEl < 1.5) ? 23500.0 : 28000.0
+            // Slower smooth camera pan (12500..14500 instead of 23500..28000) so BEV rotation & YOLO stay 100% synced!
+            let panSpeed: Double = (scanEl < 1.5) ? 12500.0 : 14500.0
             let rxScan = Int16((carRescanDir * panSpeed).rounded())
-            let phaseTag = (scanEl < 1.5) ? "原方向回掃" : "轉身180°搜尋"
+            let phaseTag = (scanEl < 1.5) ? "慢速回掃" : "平穩轉身搜尋"
+            // Anti-blink hysteresis: keep `.approachCarDoor` for first 0.65s so 1-frame YOLO blinks don't flip-flop intent!
+            let stageNow: CleanIntentStage = (scanEl < 0.65) ? .approachCarDoor : .rescanNearbyCar
             return Output(
                 lx: 0, ly: 0, rx: rxScan, ry: 0,
                 holdCross: false, phase: .findCar,
-                statusZh: "🔄 [Clean] 5秒短期記憶附近有車 → 停步轉視角(R)\(phaseTag) (\(String(format: "%.1f", scanEl))/3.2s)",
-                intentStage: .rescanNearbyCar
+                statusZh: "🔄 [Clean] 5秒短期記憶附近有車 → 停步慢轉視角(R)\(phaseTag) (\(String(format: "%.1f", scanEl))/3.2s)",
+                intentStage: stageNow
             )
         }
         if carRescanStartedAt > 0 && input.nowTs >= carRescanUntil {
-            // Finished 3.2s stop-and-turn sweep without seeing car (likely drove away) -> clear memory & resume exploration!
             carRescanStartedAt = 0
             carRescanUntil = 0
             recentSeenCars.removeAll()
@@ -850,12 +855,13 @@ public final class CleanSellCarController: @unchecked Sendable {
             carRescanStartedAt = input.nowTs
             carRescanUntil = input.nowTs + 3.2
             carRescanDir = (lastCar.cx >= 0.50) ? 1.0 : -1.0
-            let rxScan = Int16((carRescanDir * 23500.0).rounded())
+            let rxScan = Int16((carRescanDir * 12500.0).rounded())
+            let stageNow: CleanIntentStage = ((input.nowTs - lastCar.ts) < 0.65) ? .approachCarDoor : .rescanNearbyCar
             return Output(
                 lx: 0, ly: 0, rx: rxScan, ry: 0,
                 holdCross: false, phase: .findCar,
-                statusZh: "🔄 [Clean] 5秒前發現車輛 (\(String(format: "%.1fs", input.nowTs - lastCar.ts))前・\(carRescanDir > 0 ? "右側" : "左側")) → 立即停步用(R)回頭重掃",
-                intentStage: .rescanNearbyCar
+                statusZh: "🔄 [Clean] 5秒前發現車輛 (\(String(format: "%.1fs", input.nowTs - lastCar.ts))前・\(carRescanDir > 0 ? "右側" : "左側")) → 停步慢轉(R)回頭重掃",
+                intentStage: stageNow
             )
         }
 
@@ -868,17 +874,19 @@ public final class CleanSellCarController: @unchecked Sendable {
         if input.nowTs < avoidWallUntil {
             return Output(
                 lx: Int16((avoidWallDir * 26000.0).rounded()), ly: -12000,
-                rx: Int16((avoidWallDir * 22000.0).rounded()),
+                rx: Int16((avoidWallDir * 13500.0).rounded()),
                 holdCross: false, phase: .findCar,
-                statusZh: "🧱 [Clean] Depth3D 避牆/圍欄轉向開闊馬路找車"
+                statusZh: "🧱 [Clean] Depth3D 避牆/圍欄轉向開闊馬路找車",
+                intentStage: .exploreFindCar
             )
         }
         let roadSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.55 + (input.depthOpenR - input.depthOpenL) * 0.45))
         return Output(
             lx: Int16((roadSteer * 24000.0).rounded()), ly: -31000,
-            rx: Int16((roadSteer * 16000.0).rounded()),
+            rx: Int16((roadSteer * 11000.0).rounded()),
             holdCross: (input.depthOpenC >= 0.58) && ((sprintCounter % 18) < 13), phase: .findCar,
-            statusZh: "🏃 [Clean] 沿馬路奔跑尋找停放車輛"
+            statusZh: "🏃 [Clean] 沿馬路奔跑尋找停放車輛",
+            intentStage: .exploreFindCar
         )
     }
 

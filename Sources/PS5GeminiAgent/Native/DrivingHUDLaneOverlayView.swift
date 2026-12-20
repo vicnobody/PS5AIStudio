@@ -344,40 +344,83 @@ struct DrivingHUDLaneOverlayView: View {
                     ctx.stroke(line, with: .color(col), style: StrokeStyle(lineWidth: 1.0, dash: [4, 4]))
                 }
 
-                // Fitted physical lane rails (±laneWidthM / 2)
-                let laneHalfW = useFSD ? (fsd.lane.laneWidthM * 0.5) : 1.8
-                let railL0 = m2px(latM: -laneHalfW, distM: 0)
-                let railL1 = m2px(latM: -laneHalfW, distM: 28)
-                let railR0 = m2px(latM: laneHalfW, distM: 0)
-                let railR1 = m2px(latM: laneHalfW, distM: 28)
+                // Live GPS Navigation Curve + Fitted Physical Lane Corridor in BEV!
+                // Previously drew a fixed straight vertical box; now bends smoothly along active cyan GPS navigation.
+                let cv = model.lastDirectCV
+                let hasGPS = cv.purePursuitDetected || cv.gpsDetected
+                let gpsSteer: Double = cv.purePursuitDetected
+                    ? max(-1.0, min(1.0, cv.purePursuitSteer))
+                    : (cv.gpsDetected ? max(-1.0, min(1.0, cv.nearOffset * 0.65 + cv.farOffset * 0.35)) : 0.0)
+                let gpsCurvBend: Double = cv.purePursuitDetected
+                    ? max(-1.0, min(1.0, cv.purePursuitCurvatureDeg / 45.0))
+                    : (cv.gpsDetected ? max(-1.0, min(1.0, cv.farOffset)) : 0.0)
 
+                func gpsCenterLatM(atDistM dm: Double) -> Double {
+                    guard hasGPS else { return 0.0 }
+                    let t = max(0.0, min(1.0, dm / 28.0))
+                    return gpsSteer * 3.8 * t + gpsCurvBend * 5.2 * t * t
+                }
+
+                let laneHalfW = useFSD ? (fsd.lane.laneWidthM * 0.5) : 2.1
                 var lanePoly = Path()
-                lanePoly.move(to: railL0)
-                lanePoly.addLine(to: railL1)
-                lanePoly.addLine(to: railR1)
-                lanePoly.addLine(to: railR0)
-                lanePoly.closeSubpath()
-                ctx.fill(lanePoly, with: .color(Color.green.opacity(0.10)))
-
                 var railPathL = Path()
-                railPathL.move(to: railL0); railPathL.addLine(to: railL1)
                 var railPathR = Path()
-                railPathR.move(to: railR0); railPathR.addLine(to: railR1)
+                for step in 0...10 {
+                    let dm = Double(step) * 2.8
+                    let cLat = gpsCenterLatM(atDistM: dm)
+                    let ptL = m2px(latM: cLat - laneHalfW, distM: dm)
+                    if step == 0 {
+                        lanePoly.move(to: ptL)
+                        railPathL.move(to: ptL)
+                    } else {
+                        lanePoly.addLine(to: ptL)
+                        railPathL.addLine(to: ptL)
+                    }
+                }
+                for step in stride(from: 10, through: 0, by: -1) {
+                    let dm = Double(step) * 2.8
+                    let cLat = gpsCenterLatM(atDistM: dm)
+                    let ptR = m2px(latM: cLat + laneHalfW, distM: dm)
+                    lanePoly.addLine(to: ptR)
+                }
+                lanePoly.closeSubpath()
+                for step in 0...10 {
+                    let dm = Double(step) * 2.8
+                    let cLat = gpsCenterLatM(atDistM: dm)
+                    let ptR = m2px(latM: cLat + laneHalfW, distM: dm)
+                    if step == 0 { railPathR.move(to: ptR) } else { railPathR.addLine(to: ptR) }
+                }
+                ctx.fill(lanePoly, with: .color(Color.green.opacity(0.11)))
                 ctx.stroke(railPathL, with: .color(useFSD ? railColor(fsd.lane.leftType).opacity(0.85) : Color.cyan.opacity(0.7)), lineWidth: 1.5)
                 ctx.stroke(railPathR, with: .color(useFSD ? railColor(fsd.lane.rightType).opacity(0.85) : Color.cyan.opacity(0.7)), lineWidth: 1.5)
 
-                // Predicted S0 avoidance trajectory curve
-                let steer = useFSD ? fsd.s0.s0Steer : model.leftStickX
+                // Glowing Cyan GPS Navigation Spine inside BEV Radar
+                if hasGPS {
+                    var gpsPath = Path()
+                    gpsPath.move(to: m2px(latM: 0, distM: 0))
+                    for step in 1...12 {
+                        let dm = Double(step) * 2.35
+                        gpsPath.addLine(to: m2px(latM: gpsCenterLatM(atDistM: dm), distM: dm))
+                    }
+                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.32)), style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
+                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.95)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [5, 3]))
+                }
+
+                // Predicted S0 avoidance trajectory curve — follows GPS navigation spine while bowing smoothly around obstacles!
+                let steer = hasGPS
+                    ? max(-1.0, min(1.0, gpsSteer * 0.72 + (useFSD ? fsd.s0.s0Steer : model.leftStickX) * 0.28))
+                    : (useFSD ? fsd.s0.s0Steer : model.leftStickX)
                 let avoidShift = useFSD ? fsd.s0.obsAvoidShift : model.lastDirectCV.obstacleAvoidShift
                 var traj = Path()
                 traj.move(to: m2px(latM: 0, distM: 0))
                 for step in 1...10 {
                     let dm = Double(step) * 2.4
                     let t = dm / 24.0
-                    let lat = steer * 4.2 * t * t + avoidShift * 2.4 * sin(t * Double.pi * 0.85)
+                    let baseLat = hasGPS ? gpsCenterLatM(atDistM: dm) : (steer * 4.2 * t * t)
+                    let lat = baseLat + avoidShift * 2.4 * sin(t * Double.pi * 0.85)
                     traj.addLine(to: m2px(latM: lat, distM: dm))
                 }
-                ctx.stroke(traj, with: .color(Color(red: 0.20, green: 1.0, blue: 0.65)), style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                ctx.stroke(traj, with: .color(Color(red: 0.20, green: 1.0, blue: 0.65)), style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
 
                 // Plot Obstacles in metric BEV space
                 if useFSD {

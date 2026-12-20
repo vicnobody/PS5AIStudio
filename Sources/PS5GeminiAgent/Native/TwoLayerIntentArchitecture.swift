@@ -471,7 +471,7 @@ public struct ActionChainSnapshot: Sendable, Equatable {
         case "rob_store":
             return ("🏪 搶超商賺錢", [.mapFindStore, .follow, .parkGetawayReady, .enterBuilding, .intimidateClerk, .lootCashGoods, .evadeBreakLOS, .hideFlashStars])
         case "sell_car":
-            return ("🚗 偷車與賣車", [.scanCarWaink, .approachCarDoor, .enterVehicle, .solveLockpick, .mapFindSprayChop, .follow, .sellCarChopshop])
+            return ("🚗 偷車與賣車", [.scanCarWaink, .approachCarDoor, .solveLockpick, .enterVehicle, .mapFindSprayChop, .follow, .sellCarChopshop])
         case "clear_heat", "evade_police":
             return ("🚓 躲警消星偽裝", [.evadeBreakLOS, .hideFlashStars, .leaveRedZone, .holsterWeapon, .quickShedDisguise, .changeClothesShop, .changeHairBarber])
         default:
@@ -519,9 +519,29 @@ public struct ActionChainSnapshot: Sendable, Equatable {
         recentEvents: [IntentChangeEvent]
     ) -> ActionChainSnapshot {
         let (modeZh, baseChain) = canonicalChain(goalMode: goalMode, domain: domain, inVehicle: inVehicle)
-        let visitedIntents = Set(recentEvents.flatMap { [$0.fromIntent, $0.toIntent] })
-        let activeIdxInBase = baseChain.firstIndex(of: intent)
+        // Map `walk_explore` cleanly onto Step 0 (`scan_car_waink`) during `sell_car` so rolling back to on-foot
+        // car search ALWAYS anchors at Step 0 and strictly cancels ALL downstream steps (approach/lockpick/enter/sell)!
+        let effectiveIntent: AtomicIntentID = (goalMode == "sell_car" && intent == .walkExplore) ? .scanCarWaink : intent
+        let activeIdxInBase = baseChain.firstIndex(of: effectiveIntent)
         let isPreempted = (activeIdxInBase == nil) || !overrideReason.isEmpty || isQTEActive || isWatchdogActive
+
+        // STRICT ROLLBACK PRUNING:
+        // Walk `recentEvents` newest-first ONLY until a rollback occurs (any earlier chain step after a later step)
+        // or a step-0 reset (`walk_explore` / `scan_car_waink`). Never preserve stale post-rollback checkmarks!
+        var highestPreRollbackCompletedIdx: Int = -1
+        if activeIdxInBase == nil {
+            for ev in recentEvents {
+                let toId = ev.toIntent
+                if toId == AtomicIntentID.walkExplore.rawValue || toId == AtomicIntentID.scanCarWaink.rawValue {
+                    highestPreRollbackCompletedIdx = -1
+                    break
+                }
+                if let idx = baseChain.firstIndex(where: { $0.rawValue == toId }) {
+                    highestPreRollbackCompletedIdx = idx
+                    break
+                }
+            }
+        }
 
         var steps: [ActionChainStep] = []
         let shortS0Type: (AtomicIntentID) -> String = { id in
@@ -539,7 +559,7 @@ public struct ActionChainSnapshot: Sendable, Equatable {
                 // When AI is stopped / resetting for a new run, NEVER display stale active or done checkmarks!
                 status = "pending"
                 detail = "待啟動"
-            } else if item == intent {
+            } else if item == effectiveIntent {
                 status = "active"
                 detail = activeActionZh.isEmpty ? activeBranchZh : activeActionZh
             } else if let curIdx = activeIdxInBase {
@@ -547,15 +567,13 @@ public struct ActionChainSnapshot: Sendable, Equatable {
                     status = "done"
                     detail = "已完成階段"
                 } else {
-                    // STRICT RULE: Any step AFTER current active index (i > curIdx) MUST be cleared to "pending"
-                    // so previous-round or brief-glitch steps (e.g. "進入店內") NEVER show stale checkmarks!
+                    // STRICT ROLLBACK RULE: Any step AFTER current active index (i > curIdx) is IMMEDIATELY canceled to "pending"!
                     status = "pending"
                     detail = "待進入"
                 }
             } else {
-                // Out-of-chain preemption (e.g. QTE/Watchdog): only check off contiguous prefix up to last visited step
-                let lastCompletedPreemptIdx = baseChain.lastIndex(where: { visitedIntents.contains($0.rawValue) })
-                if let lastIdx = lastCompletedPreemptIdx, i <= lastIdx {
+                // Out-of-chain preemption: only mark steps strictly BEFORE the latest non-rolled-back step!
+                if highestPreRollbackCompletedIdx >= 0 && i <= highestPreRollbackCompletedIdx {
                     status = "done"
                     detail = "本輪已執行"
                 } else {

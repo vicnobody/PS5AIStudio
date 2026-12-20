@@ -1461,7 +1461,7 @@ do {
         ))
         if o.intentStage == .approachCarDoor && !o.holdCross { approachStageOk = true }
     }
-    // Now car leaves viewport (overshot past right edge!) -> MUST stop & pan right!
+    // Now car leaves viewport (overshot past right edge!) -> MUST stop & pan right smoothly (10000..15000 so BEV stays synced)!
     t += 0.20
     let rescanOut = ctrl.step(CleanSellCarController.Input(
         nowTs: t, dt: 0.05, vehicles: [],
@@ -1473,8 +1473,20 @@ do {
         turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
         wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
     ))
+    // After 0.65s anti-blink grace window elapses with car still missing -> authoritative intent transitions to .rescanNearbyCar
+    t += 0.70
+    let rescanConfirmed = ctrl.step(CleanSellCarController.Input(
+        nowTs: t, dt: 0.05, vehicles: [],
+        characterDetected: true, characterCenterX: 0.50, characterBoxH: 0.42,
+        vlmObservation: "步行在街上", ocrLines: [],
+        depthOpenL: 0.70, depthOpenC: 0.75, depthOpenR: 0.70, frontCollisionRisk: false,
+        motionEnergy: 0.03, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
     let stoppedAndPanned = (rescanOut.lx == 0 && rescanOut.ly == 0 && !rescanOut.holdCross
-        && rescanOut.rx >= 18000 && rescanOut.intentStage == .rescanNearbyCar)
+        && rescanOut.rx >= 10000 && rescanOut.rx <= 15000 && rescanConfirmed.intentStage == .rescanNearbyCar)
     // Car re-appears after panning (~4m away, w=0.19, y2=0.68) -> MUST immediately exit rescan and walk calmly (no sprint!) toward door!
     t += 0.30
     let carCenter = CleanSellCarController.VehicleBox(x: 0.41, y: 0.44, w: 0.19, h: 0.24, confidence: 0.88)
@@ -1827,6 +1839,70 @@ do {
 
     let ok = closingOK && spikeRejected
     results.append(TestRes(id: "C37", title: "3 幀疊加 DepthAnythingV2 倒數深度 TTC（d0·Δt/(d2-d0)）精準碰撞預警＋免疫單幀反光尖峰", passed: ok, detail: "ttcClosing=\(String(format: "%.2f", ttcClosing))s (expected 0.40s) ttcSpike=\(String(format: "%.1f", ttcSpike))s"))
+}
+
+// C38: Intent-Action 1-to-1 Alignment + Strict Rollback Cancellation of ALL Downstream Steps + Slower (R) BEV Sync
+do {
+    // 1. Simulate a full sell_car history that reached sell_car_chopshop, then rolled back to Step 0 (walk_explore / scan_car_waink)
+    let fakeSensors = IntentSensorSnapshot(
+        depthL: 70, depthC: 70, depthR: 70,
+        wantedStars: 0, starState: "none", heatFlags: "無", inMinimapRedZone: false,
+        compassHeadingDeg: 0.0, compassCardinal: "N", gpsDistanceMeters: 800.0,
+        pixelDiff: 0.03, redGlowRatio: 0.0, squarePinkRatio: 0.0, qteType: "none",
+        confirmedDriving: false, vehicleScore: -0.5, r2GateReason: "步行", txSummary: "L=(0,-28000)"
+    )
+    let rollbackEvents = [
+        IntentChangeEvent(
+            id: 2, timestamp: "20:50:10", elapsedSec: 100.0, eventType: "transition",
+            changedFields: ["intent", "branch"],
+            fromDomain: "D3_VEHICLE_SELL", toDomain: "D3_VEHICLE_SELL",
+            fromIntent: "sell_car_chopshop", toIntent: "scan_car_waink",
+            fromBranch: "driving", toBranch: "on_foot_cv",
+            fromAction: "駕車", toAction: "棄車改找新車",
+            fromGate: "drive_full", toGate: "on_foot_safe",
+            triggerSource: "CleanSellCar",
+            reasonZh: "棄車退回找車", sensors: fakeSensors
+        )
+    ]
+    let chainWalk = ActionChainSnapshot.build(
+        goalMode: "sell_car", longTermGoal: "賣車賺1000", shortTermGoal: "找車", microGoal: "找車",
+        domain: .d5ExploreMove, intent: .walkExplore, inVehicle: false, isAIRunning: true, isConnected: true,
+        vlmActive: true, jevActive: true, isQTEActive: false, qteStatus: "", isWatchdogActive: false,
+        activeBranchZh: "步行", activeActionZh: "改找新車", activeGate: "on_foot_safe",
+        overrideReason: "", txSummary: "L=(0,-28000)", recentEvents: rollbackEvents
+    )
+    let step0Active = chainWalk.steps.first?.status == "active"
+    let allDownstreamPending = chainWalk.steps.dropFirst().allSatisfy { $0.status == "pending" }
+
+    func makeWalkIn(_ ts: Double, vehicles: [CleanSellCarController.VehicleBox]) -> CleanSellCarController.Input {
+        CleanSellCarController.Input(
+            nowTs: ts, dt: 0.05, vehicles: vehicles,
+            characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.4,
+            vlmObservation: "", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.70, depthOpenR: 0.70,
+            frontCollisionRisk: false, motionEnergy: 0.03, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0,
+            gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.0, wantedStars: 0, policeZoneRatio: 0.0,
+            policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        )
+    }
+
+    // 2. Verify CleanSellCarController keeps `.approachCarDoor` while holding △ at door AND slows (R) rescan to |rx|<=15000
+    let ctrl = CleanSellCarController()
+    let carBox = CleanSellCarController.VehicleBox(x: 0.30, y: 0.35, w: 0.38, h: 0.42, confidence: 0.90)
+    let oDoor = ctrl.step(makeWalkIn(10.0, vehicles: [carBox]))
+    let oHold = ctrl.step(makeWalkIn(10.1, vehicles: [carBox]))
+    let holdStaysApproach = (oDoor.intentStage == .approachCarDoor && oHold.holdTriangle && oHold.intentStage == .approachCarDoor)
+
+    // 3. Verify slower (R) rescan (|rx| <= 15000) so BEV rotation stays synced
+    let ctrl2 = CleanSellCarController()
+    _ = ctrl2.step(makeWalkIn(20.0, vehicles: [CleanSellCarController.VehicleBox(x: 0.60, y: 0.45, w: 0.16, h: 0.20, confidence: 0.85)]))
+    let oBlink = ctrl2.step(makeWalkIn(20.2, vehicles: []))
+    let slowScanAndAntiBlink = (abs(oBlink.rx) > 0 && abs(oBlink.rx) <= 15000 && oBlink.intentStage == .approachCarDoor)
+
+    let ok = step0Active && allDownstreamPending && holdStaysApproach && slowScanAndAntiBlink
+    results.append(TestRes(id: "C38", title: "意圖動作嚴格對齊＋回退清空所有後續步驟打勾＋慢轉(R)對齊BEV旋轉", passed: ok, detail: "step0=\(step0Active) downstreamCanceled=\(allDownstreamPending) holdApproach=\(holdStaysApproach) slowRx=\(oBlink.rx) antiBlink=\(slowScanAndAntiBlink)"))
 }
 
 let enc = JSONEncoder()
