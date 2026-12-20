@@ -10,15 +10,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "Sources" / "PS5GeminiAgent" / "Native"
 SWIFT_SRCS = [
-    NATIVE / "PS5GameSessionGuardian.swift",
-    NATIVE / "VLMMenuCatalogAndSearcher.swift",
-    NATIVE / "ANEPerceptor.swift",
-    NATIVE / "TrackingAndFlow.swift",
-    NATIVE / "TraversabilityAnalyzer.swift",
-    NATIVE / "LightweightCVModules.swift",
-    NATIVE / "VisionPreprocessor.swift",
-    NATIVE / "TwoLayerIntentArchitecture.swift",
-    NATIVE / "CleanSellCarController.swift",
+    p for p in [
+        NATIVE / "PS5GameSessionGuardian.swift",
+        NATIVE / "VLMMenuCatalogAndSearcher.swift",
+        NATIVE / "ANEPerceptor.swift",
+        NATIVE / "TrackingAndFlow.swift",
+        NATIVE / "TraversabilityAnalyzer.swift",
+        NATIVE / "SceneFingerprintAnalyzer.swift",
+        NATIVE / "MultiTileVisionEncoder.swift",
+        NATIVE / "LightweightCVModules.swift",
+        NATIVE / "VisionPreprocessor.swift",
+        NATIVE / "TwoLayerIntentArchitecture.swift",
+        NATIVE / "CleanSellCarController.swift",
+    ] if p.exists()
 ]
 
 TEST_MAIN = r'''
@@ -1315,6 +1319,90 @@ do {
     }
     let ok = heldLockUnderPolice && reachedUnlockUnderPolice
     results.append(TestRes(id: "C20", title: "CleanSellCar：2★ 警方追捕下「勾門鎖 / 階段1解鎖」維持最高優先權 (P0_E3)，絕不被通緝逃逸打斷", passed: ok, detail: "heldUnderPolice=\(heldLockUnderPolice) reachedUnlock=\(reachedUnlockUnderPolice)"))
+}
+
+// C21: Low-speed / straight-road driving with large off-road CTE (e.g. parking-lot rejoin CTE=22.5m, curvature=1°)
+// MUST NEVER slam L2 brake (which shifts GTA 6 cars into reverse!) and MUST keep forward throttle >= 82.
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.28, y: 0.48, w: 0.44, h: 0.42, confidence: 0.90)
+    ctrl.resumeDrivingAfterMap(nowTs: 2500.0)
+    var t = 2500.0
+    var falseL2 = false
+    var minR2: UInt8 = 255
+    for _ in 0..<60 {
+        t += 0.05
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.05, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "駕駛白色SUV在馬路上行駛", ocrLines: [],
+            depthOpenL: 0.72, depthOpenC: 0.78, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.025, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: -0.35, gpsFarOffset: -0.25, gpsDistanceMeters: 120.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: -0.45, purePursuitHeadingDeg: -18.0,
+            purePursuitCteM: -22.5, purePursuitTangentDeg: -12.0, purePursuitCurvatureDeg: 1.0,
+            purePursuitArrowDeg: 4.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.50, roadOpenC: 0.65, roadOpenR: 0.50
+        ))
+        if o.l2 > 0 { falseL2 = true }
+        if o.r2 < minR2 { minR2 = o.r2 }
+    }
+    let ok = !falseL2 && minR2 >= 82
+    results.append(TestRes(id: "C21", title: "CleanSellCar：低速直線大偏移 (CTE=22.5m/曲率1°) 絕不誤踩 L2 煞車倒退，維持順暢前進", passed: ok, detail: "falseL2=\(falseL2) minR2=\(minR2)"))
+}
+
+// C22: Accidental Photo Mode / GTA+ Store overlay MUST immediately tap ○ (tapCircle=true, holdCross=false) to exit!
+do {
+    let ctrl = CleanSellCarController()
+    let o = ctrl.step(CleanSellCarController.Input(
+        nowTs: 2600.0, dt: 0.05, vehicles: [],
+        characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "攝影工坊畫面", ocrLines: ["攝影工坊", "對焦距離 1.28 公尺", "儲存相片", "返回"],
+        depthOpenL: 0.6, depthOpenC: 0.6, depthOpenR: 0.6, frontCollisionRisk: false,
+        motionEnergy: 0.0, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0, gpsFarOffset: 0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+        wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false
+    ))
+    let ok = o.tapCircle && !o.holdCross && !o.tapTriangle && o.r2 == 0
+    results.append(TestRes(id: "C22", title: "CleanSellCar：誤入攝影工坊/GTA+/意外選單時自動按 ○ 退出（絕不按 × 誤點）", passed: ok, detail: "tapCircle=\(o.tapCircle) holdCross=\(o.holdCross) status=\(o.statusZh)"))
+}
+
+// C23: Genuine high-speed sharp corner entry (motionEnergy=0.075, curvature=55°, heading=42°) STILL triggers proactive L2 pre-braking!
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.28, y: 0.48, w: 0.44, h: 0.42, confidence: 0.90)
+    ctrl.resumeDrivingAfterMap(nowTs: 2700.0)
+    var t = 2700.0
+    var brakedForCorner = false
+    var peakL2: UInt8 = 0
+    // Accelerate straight first so vEstMps builds up to ~10 m/s
+    for i in 0..<45 {
+        t += 0.05
+        let sharp = i >= 30
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.05, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "高速行駛", ocrLines: [],
+            depthOpenL: 0.72, depthOpenC: 0.78, depthOpenR: 0.70, frontCollisionRisk: false,
+            motionEnergy: 0.078, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: sharp ? 0.55 : 0.0, gpsFarOffset: sharp ? 0.70 : 0.0, gpsDistanceMeters: 200.0,
+            turnBannerSteer: 0, turnBannerFeet: 9999, minimapRoadSteerX: 0,
+            wantedStars: 0, policeZoneRatio: 0, policeEscapeSteerX: 0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: sharp ? 0.65 : 0.0,
+            purePursuitHeadingDeg: sharp ? 42.0 : 2.0,
+            purePursuitCteM: sharp ? 1.5 : 0.2,
+            purePursuitTangentDeg: sharp ? 30.0 : 1.0,
+            purePursuitCurvatureDeg: sharp ? 58.0 : 2.0,
+            purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.50, roadOpenC: 0.65, roadOpenR: 0.50
+        ))
+        if sharp && o.l2 >= 45 { brakedForCorner = true; peakL2 = max(peakL2, o.l2) }
+    }
+    let ok = brakedForCorner
+    results.append(TestRes(id: "C23", title: "CleanSellCar：真實高速進急彎（曲率58°）維持物理預煞車 (L2 >= 45) 防甩尾衝出車道", passed: ok, detail: "braked=\(brakedForCorner) peakL2=\(peakL2)"))
 }
 
 let enc = JSONEncoder()

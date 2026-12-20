@@ -160,6 +160,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let holdTriangle: Bool
         public let holdCross: Bool
         public let holdR1: Bool
+        public let tapCircle: Bool
         public let phase: Phase
         public let statusZh: String
         public let requestMapDropOff: Bool
@@ -177,6 +178,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             holdTriangle: Bool = false,
             holdCross: Bool = false,
             holdR1: Bool = false,
+            tapCircle: Bool = false,
             phase: Phase,
             statusZh: String,
             requestMapDropOff: Bool = false,
@@ -185,7 +187,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
-            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1
+            self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
             self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
@@ -259,6 +261,8 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var lastReverseEndedAt: TimeInterval = -999.0
     private var noRouteSince: TimeInterval = 0
     private var lastMapRequestAt: TimeInterval = -999.0
+    private var lastCircleMenuEscapeAt: TimeInterval = -999.0
+    private var circleMenuHoldUntil: TimeInterval = 0
 
     public init() {}
 
@@ -317,6 +321,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastReverseEndedAt = -999.0
         noRouteSince = 0
         lastMapRequestAt = -999.0
+        lastCircleMenuEscapeAt = -999.0
+        circleMenuHoldUntil = 0
     }
 
     /// Preserves `.driveToDropOff` state and 180s map cooldown when `VLMMapSearch` closes the map and resumes AI!
@@ -408,6 +414,20 @@ public final class CleanSellCarController: @unchecked Sendable {
         return joined.contains("打開") || joined.contains("關閉") || joined.contains("引擎蓋") || joined.contains("後車廂")
     }
 
+    /// Detects accidental Pause / Photo Mode / GTA+ Store overlays so CleanSellCar exits cleanly via ○
+    /// instead of pressing × into menus or stalling! Never fires on lockpick prompts or Pay 'n' Spray sell menus.
+    public static func isAccidentalMenuOverlay(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        let lower = joined.lowercased()
+        guard !hasLockedDoorPrompt(ocrLines) else { return false }
+        if joined.contains("出售載具") || joined.contains("賣出") || joined.contains("給點顏色") || joined.contains("噴漆") {
+            return false
+        }
+        return joined.contains("攝影工坊") || joined.contains("儲存相片") || joined.contains("對焦距離")
+            || joined.contains("覆寫遊戲存檔") || joined.contains("關閉選單")
+            || lower.contains("gta+") || lower.contains("gta +")
+    }
+
     // MARK: - Main 60Hz Step
 
     public func step(_ input: Input) -> Output {
@@ -419,6 +439,24 @@ public final class CleanSellCarController: @unchecked Sendable {
         let standingOut = Self.isStandingOutside(input)
         let egoCar = Self.hasCenteredEgoVehicle(input.vehicles)
         let vlmDrv = Self.isVLMDriving(input.vlmObservation)
+
+        // Accidental Pause / Photo Mode / GTA+ Store escape guard: cleanly tap ○ (0.28s) instead of pressing ×!
+        if input.nowTs < circleMenuHoldUntil {
+            return Output(
+                tapCircle: true, phase: phase,
+                statusZh: "🔙 [Clean] 偵測意外選單/攝影工坊/GTA+ → 穩定按 ○ 返回遊戲",
+                isInVehicle: (phase == .driveToDropOff || phase == .startEngine)
+            )
+        }
+        if Self.isAccidentalMenuOverlay(input.ocrLines) && (input.nowTs - lastCircleMenuEscapeAt) >= 0.85 {
+            lastCircleMenuEscapeAt = input.nowTs
+            circleMenuHoldUntil = input.nowTs + 0.28
+            return Output(
+                tapCircle: true, phase: phase,
+                statusZh: "🔙 [Clean] 偵測意外選單/攝影工坊/GTA+ → 按 ○ 退出返回遊戲",
+                isInVehicle: (phase == .driveToDropOff || phase == .startEngine)
+            )
+        }
 
         // Never waste time trying to hotwire or drive a slow industrial forklift!
         if Self.isForkliftOrNonSellable(input.ocrLines) {
@@ -949,11 +987,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             noRouteSince = 0
         }
 
-        // Track clean cruising progress to reset failed-reverse counter (ONLY after >= 2.5s of sustained physical forward motion!)
+        // Track clean cruising progress to reset failed-reverse counter (after >= 1.8s of sustained physical forward motion!)
         // Do not let `gpsBurnoutStall` block reset when physically moving (e.g. detouring around a cop or backing out of a block).
         if !reverseActive && input.motionEnergy >= 0.020 {
             drivingClearAcc += dt
-            if drivingClearAcc >= 2.5 {
+            if drivingClearAcc >= 1.8 {
                 consecutiveFailedReverses = 0
             }
         } else {
@@ -1016,11 +1054,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             && (input.nowTs - lastReverseEndedAt) >= 5.5
         let uTurnBlockedAhead = input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= 120.0
             && (input.depthOpenC < 0.34 || input.roadOpenC < 0.24)
+        let intentionalBrake = (lastDriveL2 > 0 && lastDriveR2 == 0)
         let wallOrStall = input.depthOpenC < 0.20
             || input.frontCollisionRisk
             || blockedCarAhead
             || uTurnBlockedAhead
-            || input.motionEnergy < 0.009
+            || (!intentionalBrake && input.motionEnergy < 0.009)
             || genuineBurnout
         if wallOrStall {
             driveStuckAcc += dt
@@ -1090,17 +1129,23 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
 
         // 15Hz-Control + 133ms-Latency Full-Inertia Observer + Forward Smith Predictor (t_pred = 0.17s):
-        // Tracks real throttle spool-up (tau=0.25s), brake hydraulics (tau=0.16s), wheel servo (tau=0.16s), and yaw inertia (tau=0.09s)!
-        let aEngCapNow = max(0.8, 6.2 * max(0.0, 1.0 - pow(min(max(0.0, vEstMps), 26.0) / 26.0, 1.4)))
-        let aEngTarget = (Double(lastDriveR2) / 255.0) * aEngCapNow
+        // Calibrated to GTA 6 real partial-throttle cruise speed + visual optical-flow damping so a creeping car
+        // NEVER hallucinates high speed and slams L2 (which shifts into REVERSE in GTA 6!).
+        let throttleFrac = Double(lastDriveR2) / 255.0
+        let vThrottleCap = max(4.0, throttleFrac * 20.0) // R2=104 -> ~8.2m/s, R2=122 -> ~9.6m/s
+        let aEngCapNow = max(0.8, 6.2 * max(0.0, 1.0 - pow(min(max(0.0, vEstMps), vThrottleCap) / vThrottleCap, 1.4)))
+        let aEngTarget = throttleFrac * aEngCapNow
         let aBrkTarget = (Double(lastDriveL2) / 255.0) * 10.5
         aEngEst += (aEngTarget - aEngEst) * min(1.0, dt / 0.25)
         aBrkEst += (aBrkTarget - aBrkEst) * min(1.0, dt / 0.16)
-        let aDrag = 0.35 + 0.0045 * vEstMps * vEstMps
+        let aDrag = 0.45 + 0.0065 * vEstMps * vEstMps
         let aLongEst = aEngEst - aBrkEst - aDrag
         let vInt = max(0.0, min(26.0, vEstMps + aLongEst * dt))
-        let vVis = max(0.0, min(22.0, input.motionEnergy * 140.0))
-        vEstMps = vInt * 0.90 + vVis * 0.10
+        let vVis = max(0.0, min(22.0, input.motionEnergy * 145.0))
+        vEstMps = (vVis < vInt) ? (vInt * 0.65 + vVis * 0.35) : (vInt * 0.85 + vVis * 0.15)
+        if input.motionEnergy < 0.015 {
+            vEstMps = min(vEstMps, 2.2)
+        }
 
         let maxWheelRad = 36.0 * Double.pi / 180.0
         let deltaTarget = smoothedSteer * maxWheelRad
@@ -1245,16 +1290,21 @@ public final class CleanSellCarController: @unchecked Sendable {
             r2Cmd = 104
         } else if hasRichCte && !roadVetoUsed && !hasActiveBanner {
             // Multi-horizon Stopping-Distance Speed Planner (v_safe_15hz = 12.2 m/s ≈ 27.3 MPH, v_min_corner = 4.2 m/s ≈ 9.4 MPH)
+            // Clamp effective CTE to 5.5m so off-road/parking-lot rejoins never crash vTarget, and ONLY apply L2 braking
+            // at genuine high speed approaching a real corner (NEVER at low speed where GTA 6 L2 shifts into REVERSE!).
             let kappaAhead = max(0.0, (input.purePursuitCurvatureDeg * Double.pi / 180.0) / 14.0 - 0.008)
             let vCorner = kappaAhead > 1e-4 ? max(4.2, min(12.2, sqrt(2.5 / kappaAhead))) : 12.2
             let dCornerAhead = max(0.0, 22.0 - vPred * 0.30)
             let vEntryMax = min(12.2, sqrt(vCorner * vCorner + 2.0 * 4.5 * dCornerAhead))
             let thetaRadAbs = abs(input.purePursuitHeadingDeg * Double.pi / 180.0)
-            let vTarget = max(4.2, vEntryMax / (1.0 + 0.70 * pow(thetaRadAbs, 1.4) + 0.16 * pow(abs(cteFiltM), 1.5)))
+            let cteEff = min(5.5, abs(cteFiltM))
+            let vTarget = max(4.2, vEntryMax / (1.0 + 0.70 * pow(thetaRadAbs, 1.4) + 0.14 * pow(cteEff, 1.4)))
             let aCmd = max(-8.0, min(3.5, 1.80 * (vTarget - vPred)))
-            let aNetReq = aCmd + (0.35 + 0.0045 * vPred * vPred)
-            if aNetReq < -0.28 && vPred > 2.2 {
-                // Proactive physics-based L2 braking (compensating brake hydraulic lag tau=0.16s, ONLY while vPred > 2.2m/s so never reverses!)
+            let aNetReq = aCmd + (0.45 + 0.0065 * vPred * vPred)
+            let highSpeedCornerAhead = input.motionEnergy >= 0.048 && vPred >= 7.5
+                && (input.purePursuitCurvatureDeg >= 25.0 || abs(input.purePursuitHeadingDeg) >= 35.0)
+            if aNetReq < -0.28 && highSpeedCornerAhead {
+                // Proactive physics-based L2 braking ONLY at genuine high-speed corner entry (never reverses at low speed!)
                 let aBrkCmd = (-aNetReq) + 0.45 * ((-aNetReq) - aBrkEst)
                 r2Cmd = 0
                 l2Cmd = UInt8(max(45, min(165, Int((255.0 * aBrkCmd / 10.5).rounded()))))
@@ -1262,9 +1312,9 @@ public final class CleanSellCarController: @unchecked Sendable {
                 let aEngCmd = aNetReq + 0.35 * (aNetReq - aEngEst)
                 let rawR2 = Int((255.0 * aEngCmd / aEngCapNow).rounded())
                 let maxR2Cap = (input.wantedStars >= 1) ? 142 : 122
-                r2Cmd = UInt8(max(82, min(maxR2Cap, rawR2)))
+                r2Cmd = UInt8(max(86, min(maxR2Cap, rawR2)))
             } else {
-                r2Cmd = 82 // smooth low-throttle coast to keep momentum without stalling
+                r2Cmd = 86 // smooth low-throttle coast to keep momentum without shifting into reverse
             }
         } else if tightTurn {
             r2Cmd = (input.wantedStars >= 1) ? 104 : 96

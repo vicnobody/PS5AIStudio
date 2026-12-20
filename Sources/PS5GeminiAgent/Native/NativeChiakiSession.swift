@@ -5978,6 +5978,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 buttons |= UInt32(CB_BTN_R1)
                 currentKeys.insert("r1")
             }
+            if cleanOut.tapCircle {
+                buttons |= UInt32(CB_BTN_CIRCLE)
+                currentKeys.insert("circle")
+                activeKeyExpirations["circle"] = now.addingTimeInterval(0.30)
+            }
             if cleanOut.isLockpicking && activeBranch != .reflexInterrupt {
                 activeBranch = .reflexInterrupt
             }
@@ -8830,6 +8835,12 @@ public final class NativePS5StudioModel: ObservableObject {
                 continue
             }
             let tickStart = Date().timeIntervalSinceReferenceDate
+            if lastANE.sceneFingerprint.shouldSkipCloudOrVLM,
+               let prevChunk = latestCloudActionChunk,
+               (Date().timeIntervalSince1970 - prevChunk.receivedAtEpochSec) < 2.2 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                continue
+            }
             if let cg = decoder.latestCGImage(),
                let jpeg = try? FrameCapturer.encodeJPEG(image: cg, maxDimension: 512, quality: 0.62) {
                 let recentState = "branch=\(activeBranch.rawValue) depth=\(String(format: "%.2f/%.2f/%.2f", lastANE.depthLeftOpen, lastANE.depthCenterOpen, lastANE.depthRightOpen)) motion=\(String(format: "%.3f", latestSwiftS0MotionEnergy)) ocr=\(lastANE.allOCRTexts.prefix(3).joined(separator: ","))"
