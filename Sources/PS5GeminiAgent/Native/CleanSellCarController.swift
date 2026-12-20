@@ -1434,7 +1434,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             // (open space ahead, NOT blocked by a wall/car, yet still motionless), run ONE Stage-2 (R) hotwire sweep!
             let deadEngineInOpen = (input.depthOpenC >= 0.45 && !input.frontCollisionRisk && !blockedCarAhead && input.motionEnergy < 0.015)
                 || input.ringGlow >= 0.015
-            if consecutiveFailedReverses == 2 && !didMidDriveHotwireRecovery && deadEngineInOpen {
+            if consecutiveFailedReverses == 2 && !engineConfirmedRunning && !didMidDriveHotwireRecovery && deadEngineInOpen {
                 didMidDriveHotwireRecovery = true
                 phase = .startEngine
                 phaseStartedAt = input.nowTs
@@ -1803,15 +1803,15 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
         }
         // Accelerated DepthAnythingV2 + Ground Residual FSD S0 Drop-In SpeedCap & Front-Block Brake (`lane_aim_depth_obstacles_proof` law!)
-        // CRITICAL GTA 6 PHYSICS GUARD (C52):
-        // 1. SpeedCap scales moving cruise throttle cleanly, while a stopped car (`motionEnergy < 0.015`) facing wide-open road (`depthOpenC >= 0.60`)
-        //    retains minimum creep (`r2 >= 88`) so static friction never traps it beside a roadside palm tree!
+        // CRITICAL GTA 6 PHYSICS GUARD (C52 + C55):
+        // 1. SpeedCap throttles fast cruising (`motionEnergy >= 0.032`), while a slow/starting car (`motionEnergy < 0.032`) facing open road
+        //    (`depthOpenC >= 0.55`) retains moving throttle (`r2 >= 115`) — in GTA 6, `r2=12..14` cannot overcome rolling friction and causes a fake stall!
         // 2. In GTA 6, holding L2 continuously when slow/stopped shifts into REVERSE! ONLY press L2 when forward center is TRULY blocked
         //    (`depthOpenC < 0.50`) AND the car is moving forward fast (`vPred >= 3.5 || motionEnergy >= 0.032`) AND not already braking (`lastDriveL2 == 0`).
         if !inPostReverseEscape && input.fsdSafeSpeedCap < 0.99 {
             let capFrac = max(0.0, min(1.0, input.fsdSafeSpeedCap))
             let capped = UInt8((Double(r2Cmd) * capFrac).rounded())
-            r2Cmd = (input.motionEnergy < 0.015 && input.depthOpenC >= 0.60 && capFrac > 0.05) ? max(88, capped) : capped
+            r2Cmd = (input.motionEnergy < 0.032 && input.depthOpenC >= 0.55 && capFrac > 0.05) ? max(115, capped) : capped
         }
         let fsdCenterTrulyBlocked = input.depthOpenC < 0.50
         let fsdMovingForwardFast = (vPred >= 3.5 || input.motionEnergy >= 0.032) && lastDriveL2 == 0

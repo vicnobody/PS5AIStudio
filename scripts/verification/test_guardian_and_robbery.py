@@ -2549,6 +2549,30 @@ do {
     results.append(TestRes(id: "C54", title: "近距離長按 △ 定格車窗（白色(R)鎖環啟動前無粉紅光）→ 自動切入階段1 (R) 掃描解鎖", passed: enteredUnlock, detail: "enteredUnlock=\(enteredUnlock)"))
 }
 
+// =========================================================================
+// C55: GTA 6 Rolling-Friction Floor Under fsdSafeSpeedCap=0.10 at Low Speed (motion=0.020, depthC=1.0)
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 0.0, waypointConfirmed: true)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    let oSlow = ctrl.step(CleanSellCarController.Input(
+        nowTs: 2.0, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+        vlmObservation: "停車場駛出", ocrLines: [], depthOpenL: 0.15, depthOpenC: 1.0, depthOpenR: 0.15,
+        frontCollisionRisk: false, motionEnergy: 0.020, ringGlow: 0.0,
+        gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 500.0,
+        turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        purePursuitDetected: true, purePursuitSteer: 0.0, purePursuitHeadingDeg: 0.0,
+        purePursuitCteM: 0.0, purePursuitTangentDeg: 0.0, purePursuitCurvatureDeg: 1.0,
+        purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+        roadOpenL: 0.70, roadOpenC: 0.80, roadOpenR: 0.70,
+        fsdSafeSpeedCap: 0.10, fsdBrake: 0.811, fsdMinCorridorDistM: 2.7
+    ))
+    let ok = (oSlow.r2 >= 115 && oSlow.l2 == 0)
+    results.append(TestRes(id: "C55", title: "低速出庫防 FSD speedCap=0.10 壓成 r2=12 熄火假死（motion<0.032 且開闊保留 r2>=115）", passed: ok, detail: "r2=\(oSlow.r2) l2=\(oSlow.l2)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
