@@ -1678,6 +1678,7 @@ public final class NativePS5StudioModel: ObservableObject {
         recentIntentEvents = []
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        robGPSFilter.reset()
         cleanSellCarController.reset()
         lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
@@ -1998,6 +1999,7 @@ public final class NativePS5StudioModel: ObservableObject {
         recentIntentEvents = []
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        robGPSFilter.reset()
         cleanSellCarController.reset()
         lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
@@ -6758,6 +6760,7 @@ public final class NativePS5StudioModel: ObservableObject {
         recentIntentEvents = []
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        robGPSFilter.reset()
         cleanSellCarController.reset()
         lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
@@ -6780,6 +6783,7 @@ public final class NativePS5StudioModel: ObservableObject {
         robDepthAvoider.reset()
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
+        robGPSFilter.reset()
         cleanSellCarController.reset()
         lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0

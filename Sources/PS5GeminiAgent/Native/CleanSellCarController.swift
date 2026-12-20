@@ -248,6 +248,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var lastDriveR2: UInt8 = 0
     private var lastDriveL2: UInt8 = 0
     private var driveStuckAcc: Double = 0.0
+    private var didMidDriveHotwireRecovery: Bool = false
     private var reverseActive: Bool = false
     private var reverseStartedAt: TimeInterval = 0
     private var reverseDir: Double = -1.0
@@ -292,6 +293,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         engineHotwireActive = false
         engineHotwireStartedAt = 0
         engineProbeFailures = 0
+        didMidDriveHotwireRecovery = false
         smoothedSteer = 0.0
         cteFiltM = 0.0
         prevThetaPPRad = 0.0
@@ -304,6 +306,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastDriveR2 = 0
         lastDriveL2 = 0
         driveStuckAcc = 0.0
+        didMidDriveHotwireRecovery = false
         reverseActive = false
         reverseStartedAt = 0
         reverseDir = -1.0
@@ -383,6 +386,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             || joined.contains("推土機") || joined.contains("bulldozer")
             || joined.contains("挖土機") || joined.contains("壓路機")
             || joined.contains("怪手") || joined.contains("dozer")
+            || joined.contains("移動機械手臂") || joined.contains("機械手臂")
             // Live v15 proved Pay 'n' Spray rejects commercial work vans ("對威皮勁速沒有興趣")!
             || joined.contains("威皮勁速") || joined.contains("勁速")
             || joined.contains("黑客") || joined.contains("speedo")
@@ -742,6 +746,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         engineHotwireActive = false
         engineHotwireStartedAt = 0
         engineProbeFailures = 0
+        didMidDriveHotwireRecovery = false
         inCarConfirmAcc = 2.0
         onFootConfirmAcc = 0
     }
@@ -788,6 +793,22 @@ public final class CleanSellCarController: @unchecked Sendable {
                 rx: out.x, ry: out.y,
                 phase: .startEngine,
                 statusZh: "🔑 [Clean] 階段2車內 (R) 點火 [\(out.angleDeg)°] glow=\(String(format: "%.1f%%", input.ringGlow * 100))",
+                isInVehicle: true,
+                isLockpicking: true
+            )
+        }
+
+        // 3b-fast: If neon-pink Stage-2 (R) hotwire ring is ALREADY glowing on screen, start hotwire immediately!
+        if input.ringGlow >= 0.015 {
+            engineHotwireActive = true
+            engineHotwireStartedAt = input.nowTs
+            engineProbeTriedReverse = false
+            lockpickCtrl.reset(startingAngle: 0.35)
+            sweetSpotHoldSec = 0
+            postGlowDropSec = 0
+            return Output(
+                phase: .startEngine,
+                statusZh: "🔑 [Clean] 偵測階段2粉紅點火環 → 立即啟動 (R) 精準點火",
                 isInVehicle: true,
                 isLockpicking: true
             )
@@ -889,6 +910,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastDriveR2 = 0
         lastDriveL2 = 0
         driveStuckAcc = 0.0
+        didMidDriveHotwireRecovery = false
         consecutiveFailedReverses = 0
         drivingClearAcc = 0.0
         postReverseEscapeUntil = 0
@@ -912,8 +934,9 @@ public final class CleanSellCarController: @unchecked Sendable {
             return Output(phase: .findCar, statusZh: "🚶 [Clean] 已下車 → 重新找車")
         }
 
-        // Request VLMMapSearch once if driving at 0★ with ZERO drop-off route for >= 4.0s
-        let hasRoute = input.gpsDetected || (input.gpsDistanceMeters ?? 9999.0) < 9000.0
+        // Request VLMMapSearch once if driving at 0★ with ZERO visible teal minimap route for >= 4.0s!
+        // Never trust a stale numeric OCR distance when there is ZERO teal GPS line on the minimap.
+        let hasRoute = input.purePursuitDetected || input.gpsDetected
         var needMapNow = false
         if !hasRoute && input.wantedStars == 0 {
             if noRouteSince <= 0 { noRouteSince = input.nowTs }
@@ -950,6 +973,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             if el >= phase2End {
                 reverseActive = false
                 driveStuckAcc = 0.0
+        didMidDriveHotwireRecovery = false
                 reversePeakMotion = 0.0
                 postReverseEscapeUntil = input.nowTs + 2.2
                 lastReverseEndedAt = input.nowTs
@@ -1007,6 +1031,28 @@ public final class CleanSellCarController: @unchecked Sendable {
         if driveStuckAcc >= triggerReverseSec || genuineBurnout {
             driveStuckAcc = 0
             consecutiveFailedReverses += 1
+            // Live v21 fix: if swaying palm leaves fooled stepStartEngine into .driveToDropOff with a dead engine
+            // (open space ahead, NOT blocked by a wall/car, yet still motionless), run ONE Stage-2 (R) hotwire sweep!
+            let deadEngineInOpen = (input.depthOpenC >= 0.45 && !input.frontCollisionRisk && !blockedCarAhead && input.motionEnergy < 0.015)
+                || input.ringGlow >= 0.015
+            if consecutiveFailedReverses == 2 && !didMidDriveHotwireRecovery && deadEngineInOpen {
+                didMidDriveHotwireRecovery = true
+                phase = .startEngine
+                phaseStartedAt = input.nowTs
+                doorSettleUntil = 0
+                engineHotwireActive = true
+                engineHotwireStartedAt = input.nowTs
+                engineProbeTriedReverse = false
+                lockpickCtrl.reset(startingAngle: 0.35)
+                sweetSpotHoldSec = 0
+                postGlowDropSec = 0
+                return Output(
+                    phase: .startEngine,
+                    statusZh: "🔑 [Clean] 疑似引擎未發動（連 2 次無位移）→ 補做階段2 (R) 點火",
+                    isInVehicle: true,
+                    isLockpicking: true
+                )
+            }
             if consecutiveFailedReverses >= 5 {
                 // Truly totaled, dead-engine, or high-centered after 5 consecutive reverse-outs without 2.5s clean cruise ->
                 // ALWAYS abandon via △ (even if engine smoke / traffic keeps motionEnergy >= 0.012!) and walk away 4.0s!
