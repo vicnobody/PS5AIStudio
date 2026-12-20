@@ -437,10 +437,14 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var cloudActionLatencyMs: Int = 0
     @Published public var isPausedForVLM: Bool = false
     @Published public var pauseForVLMStatus: String = ""
+    @Published public var cameraRecenterStatus: String = "朝前對齊"
+    @Published public var cameraRecenterCount: Int = 0
+    @Published public var lastCameraRecenterSucceeded: Bool? = nil
     private var recentKeyframesForVLM: [CGImage] = []
     private var lastKeyframeSampleAt: TimeInterval = 0
     private var lastPauseForVLMAt: TimeInterval = 0
     private var lastDoubleTapR3At: TimeInterval = 0
+    private var offCenterSince: TimeInterval = 0
     private var cloudActionChunkLoopTask: Task<Void, Never>?
     private var cloudEmaSteer: Double = 0.0
     private var cloudEmaThrottle: Double = 0.0
@@ -1133,7 +1137,8 @@ public final class NativePS5StudioModel: ObservableObject {
             isMetaAgentEnabled = false
             cloudActionChunkLoopTask?.cancel()
             cloudActionChunkLoopTask = nil
-            moduleToggles.enableLocalS1Jev = true
+            moduleToggles.enableLocalS1Jev = false
+            moduleToggles.enableCloudS3Auditor = false
             moduleToggles.enableLocalS2VLM = true
             moduleToggles.enableSwiftS0 = true
             saveModuleToggles()
@@ -1151,13 +1156,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
             }
             statusMessage = isLocalMetaVLMEnabled
-                ? "🏠 已切換為「1. 純本地」模式（整合 Swift S0 + 本地 Jev + 本地 VLM，零雲端費用）"
-                : "🏠 已切換為「1. 純本地」模式（整合 Swift S0 + 本地 Jev，零雲端費用）"
+                ? "🏠 已切換為「1. 精簡純本地」模式（Swift S0 + 統一 BEV + 選單專屬 VLM，零雲端費用）"
+                : "🏠 已切換為「1. 精簡純本地」模式（Swift S0 + 統一 BEV，零雲端費用）"
         case .localPlusCloud:
             model = "local-d1-omni-600m"
             cloudActionChunkLoopTask?.cancel()
             cloudActionChunkLoopTask = nil
-            moduleToggles.enableLocalS1Jev = true
+            moduleToggles.enableLocalS1Jev = false
             moduleToggles.enableLocalS2VLM = true
             moduleToggles.enableSwiftS0 = true
             saveModuleToggles()
@@ -5939,19 +5944,22 @@ public final class NativePS5StudioModel: ObservableObject {
                     urgentVLMWakeRequested = true
                 }
             }
-            let intrTag = isQTEActive ? "E1_QTE" : (hudWantedStars > prevStars ? "E3_WANTED" : "")
-            transitionCollector.recordExecutionTick(
-                motion: latestSwiftS0MotionEnergy,
-                stuckSec: stuckLowDiffSeconds,
-                activeKeys: currentKeys,
-                interrupt: intrTag
-            )
+            if moduleToggles.enableCloudS3Auditor || moduleToggles.enableLocalS1Jev {
+                let intrTag = isQTEActive ? "E1_QTE" : (hudWantedStars > prevStars ? "E3_WANTED" : "")
+                transitionCollector.recordExecutionTick(
+                    motion: latestSwiftS0MotionEnergy,
+                    stuckSec: stuckLowDiffSeconds,
+                    activeKeys: currentKeys,
+                    interrupt: intrTag
+                )
+            }
         }
         let liveAcoustic = moduleToggles.enableAcousticClassifier ? audioPlayer.latestAcousticAlert() : .quiet
         if (nowTick - lastAudioHudSyncAt) >= 0.10 {
             lastAudioHudSyncAt = nowTick
             let hasAcousticAlert = liveAcoustic.gunshotDetected || liveAcoustic.sirenDetected || liveAcoustic.voiceDetected
-            if isConnected && isAudioEnabled && moduleToggles.enableAcousticClassifier && hasAcousticAlert {
+            // Note: do NOT require `isAudioEnabled` here — Chiaki Opus PCM analysis still works even when local speakers are muted!
+            if isConnected && moduleToggles.enableAcousticClassifier && hasAcousticAlert {
                 computeProfiler.tickBlock("audio")
             }
             // E3 Audio Emergency Interrupt: gunshot or siren immediately breaks sticky lease & wakes Brain
@@ -5959,12 +5967,14 @@ public final class NativePS5StudioModel: ObservableObject {
                 committedMacroState.leaseUntil = 0
                 urgentJevWakeRequested = true
                 urgentVLMWakeRequested = true
-                transitionCollector.recordExecutionTick(
-                    motion: latestSwiftS0MotionEnergy,
-                    stuckSec: stuckLowDiffSeconds,
-                    activeKeys: currentKeys,
-                    interrupt: liveAcoustic.gunshotDetected ? "E3_GUNSHOT" : "E3_SIREN"
-                )
+                if moduleToggles.enableCloudS3Auditor || moduleToggles.enableLocalS1Jev {
+                    transitionCollector.recordExecutionTick(
+                        motion: latestSwiftS0MotionEnergy,
+                        stuckSec: stuckLowDiffSeconds,
+                        activeKeys: currentKeys,
+                        interrupt: liveAcoustic.gunshotDetected ? "E3_GUNSHOT" : "E3_SIREN"
+                    )
+                }
             }
             if acousticAlert != liveAcoustic { acousticAlert = liveAcoustic }
         }
@@ -6004,7 +6014,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     arr.append((latM: o.lateralM, distM: o.distM, halfW: 1.0))
                 }
             }
-            for e in lastANE.worldMemory.entities where e.zForwardM >= 1.2 && e.zForwardM <= 26.0 && e.confidence >= 0.35 {
+            for e in lastANE.worldMemory where e.zForwardM >= 1.2 && e.zForwardM <= 26.0 && e.confidence >= 0.35 {
                 arr.append((latM: e.xRightM, distM: e.zForwardM, halfW: 1.15))
             }
             return arr
@@ -6013,8 +6023,12 @@ public final class NativePS5StudioModel: ObservableObject {
             gpsPoints: bevGPSPtsNow,
             obstacles: bevObstaclesNow,
             fallbackSteer: liveCV.purePursuitDetected ? liveCV.purePursuitSteer : (liveCV.gpsDetected ? liveCV.nearOffset : 0.0),
-            prevAvoidShiftM: liveBEVLocalPlan.avoidShiftM
+            prevAvoidShiftM: liveBEVLocalPlan.avoidShiftM,
+            egoSpeedMps: max(0.0, latestSwiftS0MotionEnergy * 145.0)
         )
+        if bevPlanNow.valid {
+            computeProfiler.tickBlock("bevPlan")
+        }
         if (nowTick - lastBEVPlanPublishAt) >= 0.066 {
             lastBEVPlanPublishAt = nowTick
             liveBEVLocalPlan = bevPlanNow
@@ -8136,6 +8150,7 @@ public final class NativePS5StudioModel: ObservableObject {
         let dec = decoder
         var lastDepthRunTs: TimeInterval = 0
         var lastYoloRunTs: TimeInterval = 0
+        var lastRecordedDepthTs: TimeInterval = 0
         var lastRecordedMultiTileTs: TimeInterval = 0
         var lastRecordedSemSegTs: TimeInterval = 0
         while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled) {
@@ -8182,11 +8197,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 case .reflexInterrupt, .menuOCR, .cutsceneDialogue:
                     return (0.0, 0.0)
                 default:
-                    return (15.0, 15.0)
+                    return (20.0, 20.0)
                 }
             }()
-            let effDepthHz = (stateDepthHz > 0) ? 15.0 : (fsdLiveHUDEnabled ? 15.0 : 0.0)
-            let effYoloHz = (stateYoloHz > 0) ? 15.0 : (fsdLiveHUDEnabled ? 15.0 : 0.0)
+            let effDepthHz = (stateDepthHz > 0) ? 20.0 : (fsdLiveHUDEnabled ? 20.0 : 0.0)
+            let effYoloHz = (stateYoloHz > 0) ? 20.0 : (fsdLiveHUDEnabled ? 20.0 : 0.0)
             let depthPeriod = effDepthHz > 0 ? (1.0 / effDepthHz) : 999.0
             let yoloPeriod = effYoloHz > 0 ? (1.0 / effYoloHz) : 999.0
             let effectiveDepthPeriod = depthPeriod
@@ -8244,15 +8259,34 @@ public final class NativePS5StudioModel: ObservableObject {
                     )
                 }.value
                 lastANE = result
-                if result.cameraAlignment.needsRecenter,
-                   isConnected, isAIRunning, isLiveControl, !isHumanTakingOver, !isPausedForVLM,
-                   activeBranch != .menuOCR, result.cvMode != "menu_or_cutscene", !result.multiTileVision.menuDetected {
-                    triggerDoubleTapR3CameraRecenter(reason: result.cameraAlignment.summaryZh)
+                let recenterNow = Date().timeIntervalSinceReferenceDate
+                let inMenuNow = isPausedForVLM || activeBranch == .menuOCR || result.cvMode == "menu_or_cutscene" || result.multiTileVision.menuDetected
+                let yawOffCenter = (isConfirmedDriving || result.cvMode == "driving") && abs(liveCarGyroYawDeg) >= 28.0 && !rightStickActive && movingForward
+                let wantsRecenter = !inMenuNow && (result.cameraAlignment.needsRecenter || yawOffCenter)
+                if wantsRecenter {
+                    if offCenterSince <= 0 { offCenterSince = recenterNow }
+                    let heldSec = recenterNow - offCenterSince
+                    if isConnected && isAIRunning && isLiveControl && !isHumanTakingOver && (result.cameraAlignment.needsRecenter || heldSec >= 0.8) {
+                        let reason = result.cameraAlignment.needsRecenter
+                            ? result.cameraAlignment.summaryZh
+                            : String(format: "車頭偏角 %+.0f° 持續 %.1fs", liveCarGyroYawDeg, heldSec)
+                        triggerDoubleTapR3CameraRecenter(reason: reason)
+                    } else if !isAIRunning {
+                        cameraRecenterStatus = String(format: "⚠️ 鏡頭偏離 (對齊%d%%・可雙按R3)", Int((result.cameraAlignment.cameraAlignment * 100).rounded()))
+                    }
+                } else {
+                    offCenterSince = 0
+                    if !cameraRecenterStatus.hasPrefix("🎥") {
+                        cameraRecenterStatus = String(format: "朝前對齊 (%d%%)", Int((result.cameraAlignment.cameraAlignment * 100).rounded()))
+                    }
                 }
                 let doneTs = Date().timeIntervalSinceReferenceDate
                 if runDepth && isConnected && streamFPS > 0 {
-                    lastDepthRunTs = doneTs
-                    if result.depthAvailable && result.depthLatencyMs > 0 {
+                    // Use dispatch time (`t0`) instead of `doneTs` so 20 Hz period doesn't stack on top of inference time!
+                    lastDepthRunTs = t0
+                    let curDepthDoneTs = perceptor.lastDepthCompletedUpdatedAt
+                    if curDepthDoneTs > lastRecordedDepthTs && result.depthAvailable && result.depthLatencyMs > 0 {
+                        lastRecordedDepthTs = curDepthDoneTs
                         computeProfiler.record(lane: "ANE", task: "DepthV2", durationMs: Double(result.depthLatencyMs))
                         computeProfiler.tickBlock("depth3d")
                     }
@@ -8295,9 +8329,9 @@ public final class NativePS5StudioModel: ObservableObject {
             }
 
             let elapsed = Date().timeIntervalSinceReferenceDate - t0
-            let nextDepthIn = (budget.enableDepth || fsdLiveHUDEnabled) ? max(0.012, effectiveDepthPeriod - (Date().timeIntervalSinceReferenceDate - lastDepthRunTs)) : 0.25
-            let nextYoloIn = (budget.enableYOLO || fsdLiveHUDEnabled) ? max(0.012, yoloPeriod - (Date().timeIntervalSinceReferenceDate - lastYoloRunTs)) : 0.25
-            let sleepSec = max(0.015, min(0.25, min(nextDepthIn, nextYoloIn)))
+            let nextDepthIn = (budget.enableDepth || fsdLiveHUDEnabled) ? max(0.008, effectiveDepthPeriod - (Date().timeIntervalSinceReferenceDate - lastDepthRunTs)) : 0.25
+            let nextYoloIn = (budget.enableYOLO || fsdLiveHUDEnabled) ? max(0.008, yoloPeriod - (Date().timeIntervalSinceReferenceDate - lastYoloRunTs)) : 0.25
+            let sleepSec = max(0.008, min(0.25, min(nextDepthIn, nextYoloIn)))
             _ = elapsed
             try? await Task.sleep(nanoseconds: UInt64(sleepSec * 1_000_000_000))
         }
@@ -9127,20 +9161,34 @@ public final class NativePS5StudioModel: ObservableObject {
     /// 3. Pause ALL frame-based AI & hide overlays (`isPausedForVLM = true`).
     /// 4. Ask Cloud Flash VLM (or report graceful fallback) with a strict timeout.
     /// 5. Press `options` again to return to gameplay and resume AI cleanly.
-    /// Double-taps `R3` to snap the GTA 6 camera smoothly back behind the car/character hood.
-    /// Cooldown-guarded (>= 4.0s) so it never fights manual camera control or triggers accidentally.
-    public func triggerDoubleTapR3CameraRecenter(reason: String) {
-        guard isConnected, !isHumanTakingOver, !isPausedForVLM else { return }
+    /// Dedicated decision node: double-taps `R3` to snap the GTA 6 camera back behind the car/character hood,
+    /// then verifies 0.65s later whether `cameraAlignment` improved. Cooldown-guarded (>= 4.0s).
+    public func triggerDoubleTapR3CameraRecenter(reason: String, forceManual: Bool = false) {
+        guard isConnected, !isPausedForVLM else { return }
+        if !forceManual && isHumanTakingOver { return }
         let nowTs = Date().timeIntervalSinceReferenceDate
-        guard (nowTs - lastDoubleTapR3At) >= 4.0 else { return }
+        if !forceManual && (nowTs - lastDoubleTapR3At) < 4.0 { return }
         lastDoubleTapR3At = nowTs
-        appendTimeline(source: "🎥 雙按R3回正", detail: "原因：\(reason)")
+        offCenterSince = 0
+        let beforeAlign = lastANE.cameraAlignment.cameraAlignment
+        cameraRecenterCount += 1
+        cameraRecenterStatus = "🎥 雙按 R3 校正中 (\(reason))"
+        appendTimeline(source: "🎥 雙按R3回正", detail: "原因：\(reason) • 校正前對齊=\(Int((beforeAlign * 100).rounded()))%")
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.pressManual("r3", duration: 0.06)
             try? await Task.sleep(nanoseconds: 110_000_000)
-            guard !self.isHumanTakingOver, !self.isPausedForVLM else { return }
+            guard !self.isPausedForVLM else { return }
+            if !forceManual && self.isHumanTakingOver { return }
             self.pressManual("r3", duration: 0.06)
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            let afterAlign = self.lastANE.cameraAlignment.cameraAlignment
+            let ok = afterAlign >= 0.72 || afterAlign >= beforeAlign + 0.08 || !self.lastANE.cameraAlignment.needsRecenter
+            self.lastCameraRecenterSucceeded = ok
+            self.cameraRecenterStatus = ok
+                ? String(format: "✅ 雙按R3已回正 (%d%%→%d%%)", Int((beforeAlign * 100).rounded()), Int((afterAlign * 100).rounded()))
+                : String(format: "⚠️ 雙按R3未完全回正 (%d%%→%d%%)", Int((beforeAlign * 100).rounded()), Int((afterAlign * 100).rounded()))
+            self.appendTimeline(source: "🎥 雙按R3驗證", detail: self.cameraRecenterStatus)
         }
     }
 
@@ -9622,7 +9670,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         default: return "on_foot"
                         }
                     }()
-                    if let finishedEp = transitionCollector.rollover(
+                    if (moduleToggles.enableCloudS3Auditor || moduleToggles.enableLocalS1Jev),
+                       let finishedEp = transitionCollector.rollover(
                         snapshot: snap,
                         nextFSM: committedMacroState.fsm,
                         nextMicroGoalID: committedMacroState.microGoalID,

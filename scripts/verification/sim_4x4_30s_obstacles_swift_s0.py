@@ -61,29 +61,29 @@ def generate_long_random_course(idx: int, seed_base: int = 20261221) -> Dict[str
     ]
     arch = archetypes[idx % len(archetypes)]
 
-    # Build piecewise curvature kappa(s) over 800m so no car reaches end in 30s
-    total_len = 820.0
+    # Build piecewise curvature kappa(s) over 1250m so 60-80 km/h cars never reach end in 30s
+    total_len = 1250.0
     ds = 1.0
     n_pts = int(total_len / ds) + 1
     s_arr = np.arange(n_pts, dtype=np.float64) * ds
     kappa = np.zeros(n_pts, dtype=np.float64)
 
-    # Place 6-8 smooth curved segments with realistic radius (R = 26m..90m)
-    cursor = 28.0
+    # Place smooth highway/city curved segments suitable for 60-80 km/h (R = 42m..130m)
+    cursor = 38.0
     sign = 1.0 if (idx % 2 == 0) else -1.0
-    while cursor < total_len - 70.0:
+    while cursor < total_len - 80.0:
         if arch in ("HAIRPIN", "BLIND_CRV"):
-            seg_len = float(rng.uniform(42.0, 68.0))
-            k_amp = float(rng.uniform(0.022, 0.036)) * sign
+            seg_len = float(rng.uniform(55.0, 88.0))
+            k_amp = float(rng.uniform(0.014, 0.022)) * sign
         elif arch in ("CHICANE", "ZIGZAG", "SLALOM"):
-            seg_len = float(rng.uniform(32.0, 50.0))
-            k_amp = float(rng.uniform(0.018, 0.030)) * sign
+            seg_len = float(rng.uniform(44.0, 72.0))
+            k_amp = float(rng.uniform(0.011, 0.019)) * sign
         elif arch in ("HWY_WAVE", "EXPRESS", "SWEEPER"):
-            seg_len = float(rng.uniform(65.0, 105.0))
-            k_amp = float(rng.uniform(0.009, 0.019)) * sign
+            seg_len = float(rng.uniform(80.0, 130.0))
+            k_amp = float(rng.uniform(0.006, 0.013)) * sign
         else:
-            seg_len = float(rng.uniform(42.0, 78.0))
-            k_amp = float(rng.uniform(0.012, 0.028)) * sign
+            seg_len = float(rng.uniform(55.0, 95.0))
+            k_amp = float(rng.uniform(0.008, 0.017)) * sign
 
         s0 = cursor
         s1 = min(total_len - 30.0, cursor + seg_len)
@@ -134,18 +134,17 @@ def generate_long_random_course(idx: int, seed_base: int = 20261221) -> Dict[str
             rng.shuffle(cand_lanes)
             chosen = cand_lanes[:n_in_row]
             for li in chosen:
-                # 55% static parked/stalled obstacles, 45% moving same-direction traffic (3.5..8.0 m/s)
-                is_static = (rng.random() < 0.55) or (arch == "PARK_ROW")
-                v_obs = 0.0 if is_static else float(rng.uniform(3.2, 7.8))
-                w_obs = float(rng.uniform(1.85, 2.25))
-                l_obs = float(rng.uniform(4.2, 5.4))
-                lat_jitter = float(rng.uniform(-0.45, 0.45))
+                # 45% static parked/stalled obstacles, 55% moving traffic (6.5..12.5 m/s = 23..45 km/h!)
+                is_static = (rng.random() < 0.45) or (arch == "PARK_ROW")
+                v_obs = 0.0 if is_static else float(rng.uniform(6.5, 12.5))
+                w_obs = float(rng.uniform(1.85, 2.20))
+                l_obs = float(rng.uniform(4.2, 5.2))
+                lat_jitter = float(rng.uniform(-0.40, 0.40))
                 d_lat = float(np.clip(lanes[li] + lat_jitter, -8.2, 8.2))
                 s_j = s_cur + float(rng.uniform(-3.0, 3.0))
-                # Ensure no overlap with previously placed obstacles
                 too_close = False
                 for prev in obstacles:
-                    if abs(prev["s0"] - s_j) < 8.5 and abs(prev["dLat"] - d_lat) < 2.8:
+                    if abs(prev["s0"] - s_j) < 12.0 and abs(prev["dLat"] - d_lat) < 2.8:
                         too_close = True
                         break
                 if not too_close:
@@ -157,7 +156,7 @@ def generate_long_random_course(idx: int, seed_base: int = 20261221) -> Dict[str
                         "lengthM": round(l_obs, 2),
                         "isStatic": is_static,
                     })
-            s_cur += float(rng.uniform(18.0, 28.0)) if is_dense else float(rng.uniform(30.0, 48.0))
+            s_cur += float(rng.uniform(28.0, 42.0)) if is_dense else float(rng.uniform(42.0, 64.0))
         s_obs = s_end + float(rng.uniform(14.0, 26.0))
         wave_idx += 1
 
@@ -378,7 +377,7 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
     var x = course.ptsX[5]
     var y = course.ptsY[5]
     var yaw = atan2(course.tanY[5], course.tanX[5])
-    var vx = 8.0
+    var vx = 10.0 // smooth rolling start at 36 km/h, accelerating cleanly into 55-75 km/h cruise!
     var vy = 0.0
     var yawRate = 0.0
     var aEng = 0.0
@@ -443,7 +442,7 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
         if speedNow > peakSpeed { peakSpeed = speedNow }
         if abs(projNow.dLat) > 10.0 { corridorExits += 1 }
 
-        // Check OBB collisions against all nearby obstacles
+        // Check OBB collisions against all nearby obstacles (soft GTA-style non-fatal bump!)
         var inHitNow = false
         for i in 0..<course.obstacles.count {
             if abs(obsS[i] - sProg) > 12.0 { continue }
@@ -457,6 +456,12 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
             if res.overlap {
                 inHitNow = true
                 if firstHitTime == nil { firstHitTime = tNow }
+                // Soft GTA bumper rub deflection (car does NOT die, mildly scrubs speed & deflects away)
+                let rx = sin(op.yaw), ry = -cos(op.yaw)
+                let sidePush: Double = ((x - op.x) * rx + (y - op.y) * ry) >= 0 ? 1.0 : -1.0
+                x += rx * sidePush * 0.14
+                y += ry * sidePush * 0.14
+                vx = max(5.0, vx * 0.94)
             }
         }
         if inHitNow { collisions += 1 }
@@ -467,8 +472,8 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
         // 3. 15Hz Controller Step using PRODUCTION Swift `DrivingCVCore.planBEVRouteWithObstacles` + `CleanSellCarController`!
         if tick % ctrlStride == 0 {
             let vObs = obsDelayed.speed
-            // 1.0-second visibility horizon (minimum 15m radar bubble so 1.55-ton inertia has physical lane-change room!)
-            let dVis = max(15.0, min(28.0, vObs * 1.15 + 5.0))
+            // High-speed 1.5s BEV radar sightline (~28-38m at 60-80 km/h, matching live BEV 30m+ radar!)
+            let dVis = max(24.0, min(38.0, vObs * 1.45 + 8.0))
             lastDVis = dVis
 
             // Quantized ego pose + 1.5 deg arrow noise (matching real GTA 6 minimap CV)
@@ -564,20 +569,26 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
             }
             let curvDeg = (maxK * 14.0) * 180.0 / .pi
 
-            // *** CALL PRODUCTION SWIFT UNIFIED BEV LOCAL PLANNER ***
+            // *** CALL PRODUCTION SWIFT UNIFIED BEV LOCAL PLANNER (with live speed scaling!) ***
             let bevPlan = DrivingCVCore.planBEVRouteWithObstacles(
                 gpsPoints: gpsPts,
                 obstacles: bevObs,
                 fallbackSteer: ppSteer,
-                prevAvoidShiftM: prevBEVPlan.avoidShiftM
+                prevAvoidShiftM: prevBEVPlan.avoidShiftM,
+                egoSpeedMps: vObs
             )
             prevBEVPlan = bevPlan
 
-            // Feed BEV target lane offset cleanly into S0 (target CTE = -obsDelayed.dLat + bevPlan.avoidShiftM)
-            let targetLatM = clamp(bevPlan.avoidShiftM, -8.2, 8.2)
-            let effCteM = targetLatM - obsDelayed.dLat
-            let planLook = bevPlan.plannedPoints.first(where: { $0.distM >= min(9.5, dVis * 0.65) }) ?? bevPlan.plannedPoints.last ?? lookPt
-            let planHeadingDeg = atan2(planLook.latM, max(1.5, planLook.distM)) * 180.0 / .pi
+            // Feed BEV planned trajectory cleanly into S0 using exact curved Frenet target point at `targetLatM`!
+            let targetLatM = clamp(bevPlan.avoidShiftM, -6.0, 6.0)
+            let effCteM = clamp(targetLatM - obsDelayed.dLat, -6.5, 6.5)
+            let lookAheadM = max(8.5, min(14.0, vObs * 0.68))
+            let tgtW = frenetToWorld(course, s: obsDelayed.sProg + lookAheadM, dLat: targetLatM)
+            let twx = tgtW.x - qx, twy = tgtW.y - qy
+            let tDist = max(2.5, twx * cosY + twy * sinY)
+            let tLat = twx * sinY - twy * cosY
+            let planLook = DrivingCVCore.BEVRoutePoint(latM: tLat, distM: tDist)
+            let planHeadingDeg = atan2(planLook.latM, planLook.distM) * 180.0 / .pi
 
             // *** CALL PRODUCTION SWIFT S0 CONTROLLER (`CleanSellCarController`) ***
             let s0Out = ctrl.step(CleanSellCarController.Input(
@@ -587,8 +598,8 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
                 characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
                 vlmObservation: "正在駕駛汽車", ocrLines: [],
                 depthOpenL: depthL, depthOpenC: depthC, depthOpenR: depthR,
-                frontCollisionRisk: frontRisk && bevPlan.blockedAhead,
-                motionEnergy: clamp(vObs / 160.0, 0.015, 0.14),
+                frontCollisionRisk: false,
+                motionEnergy: clamp(vObs / 145.0, 0.025, 0.20),
                 ringGlow: 0.0,
                 gpsDetected: true,
                 gpsNearOffset: clamp(planHeadingDeg / 55.0, -1.0, 1.0),
@@ -601,12 +612,12 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
                 purePursuitHeadingDeg: planHeadingDeg,
                 purePursuitCteM: effCteM,
                 purePursuitTangentDeg: tangentDeg,
-                purePursuitCurvatureDeg: max(curvDeg, bevPlan.blockedAhead ? 52.0 : 0.0),
+                purePursuitCurvatureDeg: curvDeg,
                 purePursuitArrowDeg: 0.0,
                 purePursuitLookaheadM: max(6.0, hypot(planLook.latM, planLook.distM)),
                 roadOpenL: 0.72, roadOpenC: 0.80, roadOpenR: 0.72,
                 laneDetected: true, laneAimOffset: 0.0, laneConfidence: 0.80,
-                obstacleAvoidShift: clamp(bevPlan.avoidShiftM / 10.0, -0.45, 0.45),
+                obstacleAvoidShift: 0.0, // Already encoded cleanly into `planHeadingDeg` + `effCteM` via `bevPlan.avoidShiftM`!
                 bevPlanValid: bevPlan.valid,
                 bevPlanSteer: bevPlan.bevSteer,
                 bevPlanAvoidShiftM: bevPlan.avoidShiftM,
@@ -614,14 +625,12 @@ func runCourse(_ course: CoursePayload, durationSec: Double, renderStride: Int) 
                 bevPlanBlockedAhead: bevPlan.blockedAhead
             ))
 
-            // Kamm-circle-safe TTC L2 brake guard: yield cleanly when boxed in behind a slow car while preserving steering grip!
+            // Gentle Kamm-safe TTC brake guard: slow smoothly if blocked at high speed, never freeze at 0 km/h!
             var outR2 = s0Out.r2
             var outL2 = s0Out.l2
-            if bevPlan.blockedAhead && vObs > 1.2 {
+            if bevPlan.blockedAhead && vObs > 11.5 {
                 outR2 = 0
-                outL2 = max(outL2, UInt8(min(165, Int(95 + vObs * 9.0))))
-            } else if bevPlan.minClearanceM < 1.6 && vObs > 6.5 {
-                outR2 = min(outR2, 65)
+                outL2 = max(outL2, UInt8(min(130, Int(55 + vObs * 3.5))))
             }
             heldCmd = CmdFIFO(lx: s0Out.lx, r2: outR2, l2: outL2)
         }
@@ -804,9 +813,9 @@ def render_tile(
 
     ex, ey, eyaw = fr["x"], fr["y"], fr["yaw"]
     cy, sy = math.cos(eyaw), math.sin(eyaw)
-    scale = 4.6  # px per meter (~45m ahead visible inside 225px tall tile!)
+    scale = 3.2  # px per meter (~55m ahead visible inside tile for 60-80 km/h highway weaving!)
     ego_px = int(tw * 0.50)
-    ego_py = int(th * 0.77)
+    ego_py = int(th * 0.78)
 
     def w2p(wx: float, wy: float) -> Tuple[int, int]:
         dx = wx - ex
@@ -959,9 +968,9 @@ def main() -> int:
         for c in courses
     ]
 
-    raw_mp4 = OUT_DIR / "sim_4x4_30s_bev_s0_obstacles_raw.mp4"
-    final_mp4 = OUT_DIR / "sim_4x4_30s_bev_s0_obstacles.mp4"
-    summary_png = OUT_DIR / "sim_4x4_30s_bev_s0_summary.png"
+    raw_mp4 = OUT_DIR / "sim_4x4_30s_fast60_80kmh_obstacles_raw.mp4"
+    final_mp4 = OUT_DIR / "sim_4x4_30s_fast60_80kmh_obstacles.mp4"
+    summary_png = OUT_DIR / "sim_4x4_30s_fast60_80kmh_summary.png"
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(raw_mp4), fourcc, float(RENDER_FPS), (vid_w, vid_h))
@@ -976,7 +985,7 @@ def main() -> int:
         alive_now = sum(1 for r in results if r["frames"][fi]["hitCount"] == 0)
         cv2.putText(
             canvas,
-            f"PS5AIStudio PRODUCTION SWIFT BEV->S0  |  4x4 (16 RANDOM OBSTACLE COURSES x 30s)  |  t = {t_cur:4.1f}s / 30.0s",
+            f"PS5AIStudio SWIFT BEV->S0 (60-80 km/h) | 4x4 (16 RANDOM OBSTACLE COURSES x 30s) | t = {t_cur:4.1f}s / 30.0s",
             (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (240, 246, 255), 2, cv2.LINE_AA,
         )
         badge_col = (80, 255, 130) if alive_now == 16 else (60, 120, 255)

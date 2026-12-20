@@ -584,7 +584,8 @@ public enum DrivingCVCore {
         gpsPoints: [BEVRoutePoint],
         obstacles: [(latM: Double, distM: Double, halfW: Double)],
         fallbackSteer: Double = 0.0,
-        prevAvoidShiftM: Double = 0.0
+        prevAvoidShiftM: Double = 0.0,
+        egoSpeedMps: Double = 10.0
     ) -> BEVLocalPlan {
         // Build baseline route polyline: prefer real minimap BEV GPS polyline; if unavailable, synthesize mild fallback arc.
         let basePoints: [BEVRoutePoint]
@@ -616,12 +617,12 @@ public enum DrivingCVCore {
             return basePoints.last?.latM ?? 0.0
         }
 
-        let maxRouteDist = min(28.0, max(12.0, basePoints.last?.distM ?? 20.0))
+        let maxRouteDist = min(40.0, max(14.0, basePoints.last?.distM ?? 24.0))
         // Keep blind-spot obstacles down to -3.8m so we NEVER snap back to centerline while still alongside a car!
-        let activeObs = obstacles.filter { $0.distM >= -3.8 && $0.distM <= maxRouteDist + 4.0 && abs($0.latM) <= 15.0 }
+        let activeObs = obstacles.filter { $0.distM >= -3.8 && $0.distM <= maxRouteDist + 5.0 && abs($0.latM) <= 15.0 }
         let candidateShifts: [Double] = [
-            0.0, -0.8, 0.8, -1.6, 1.6, -2.4, 2.4, -3.2, 3.2,
-            -4.0, 4.0, -4.8, 4.8, -5.6, 5.6, -6.4, 6.4, -7.2, 7.2, -8.0, 8.0
+            0.0, -0.75, 0.75, -1.5, 1.5, -2.25, 2.25, -3.0, 3.0,
+            -3.75, 3.75, -4.5, 4.5, -5.25, 5.25, -6.0, 6.0
         ]
 
         var bestShift = 0.0
@@ -630,27 +631,29 @@ public enum DrivingCVCore {
         var bestPlanned: [BEVRoutePoint] = basePoints
 
         let carHalfWidthM = 1.42
-        let egoObsHalfLenM = 3.45 // combined ego+obstacle longitudinal buffer along swept corridor
+        let egoObsHalfLenM = max(3.45, min(4.2, 2.8 + egoSpeedMps * 0.06)) // realistic speed-scaled longitudinal buffer
 
         for shift in candidateShifts {
-            // Responsive steering-arc departure anchored at ego car nose (0, 0) blending cleanly onto (gpsLat + shift)
-            let nearTgtLat = interpBaseLat(min(8.0, maxRouteDist)) + shift
-            let sBlend = max(4.2, min(9.2, abs(nearTgtLat) * 1.15 + 3.2))
+            // Crisp steering-arc departure anchored at ego car nose (0, 0) blending cleanly onto (gpsLat + shift)
+            let nearTgtLat = interpBaseLat(min(9.0, maxRouteDist)) + shift
+            let sBlend = max(4.2, min(10.5, egoSpeedMps * 0.25 + abs(nearTgtLat) * 0.95 + 2.4))
 
             var minClear = 40.0
             var obsPenalty = 0.0
 
-            // Dense 1.25m swept-corridor collision evaluation from ego body (0.0m) out to maxRouteDist
+            // Dense 1.5m swept-corridor collision evaluation from ego body (0.0m) out to maxRouteDist
             var zChk = 0.0
             while zChk <= maxRouteDist {
                 let u = min(1.0, max(0.0, zChk / sBlend))
                 let depart = sin(u * Double.pi * 0.5)
-                let qLat = (interpBaseLat(zChk) + shift) * depart
-                let distWeight = 1.0 / max(0.25, zChk / 9.5)
+                // NEVER shrink the road's own curvature (`interpBaseLat(zChk)`)! Only ramp the relative lateral departure.
+                let baseLat = interpBaseLat(zChk)
+                let qLat = baseLat + shift * depart
+                let distWeight = 1.0 / max(0.25, zChk / max(10.0, egoSpeedMps * 0.95))
 
                 for obs in activeObs {
                     let dz = abs(zChk - obs.distM)
-                    if dz > egoObsHalfLenM + 2.6 { continue }
+                    if dz > egoObsHalfLenM + 3.0 { continue }
                     let dx = max(0.0, abs(qLat - obs.latM) - obs.halfW - carHalfWidthM)
                     let dzEff = max(0.0, dz - egoObsHalfLenM)
                     let effClear = hypot(dx, dzEff)
@@ -660,16 +663,17 @@ public enum DrivingCVCore {
                     } else if effClear < 2.25 {
                         let m = 2.25 - effClear
                         obsPenalty += (m * m * 320.0) * distWeight
-                    } else if effClear < 3.6 && zChk <= 16.0 {
-                        obsPenalty += (3.6 - effClear) * 5.5
+                    } else if effClear < 3.8 && zChk <= max(16.0, egoSpeedMps * 1.3) {
+                        obsPenalty += (3.8 - effClear) * 5.5
                     }
                 }
-                zChk += 1.25
+                zChk += 1.5
             }
 
-            // Prefer staying near GPS centerline (`shift == 0`) with smooth temporal hysteresis (`prevAvoidShiftM`)
+            // Prefer staying near GPS centerline (`shift == 0`) with strong temporal hysteresis (`prevAvoidShiftM`) so high-speed paths never oscillate L<->R
             let routeCost = abs(shift) * 0.95
-            let smoothCost = abs(shift - prevAvoidShiftM) * 0.85
+            let smoothWeight = egoSpeedMps > 11.0 ? 2.1 : 0.85
+            let smoothCost = abs(shift - prevAvoidShiftM) * smoothWeight
             let totalCost = obsPenalty + routeCost + smoothCost
             if totalCost < bestCost {
                 bestCost = totalCost
@@ -681,20 +685,22 @@ public enum DrivingCVCore {
                 for p in basePoints {
                     let u = min(1.0, max(0.0, p.distM / sBlend))
                     let depart = sin(u * Double.pi * 0.5)
-                    pts.append(BEVRoutePoint(latM: (p.latM + shift) * depart, distM: p.distM))
+                    pts.append(BEVRoutePoint(latM: p.latM + shift * depart, distM: p.distM))
                 }
                 bestPlanned = pts
             }
         }
 
-        // Compute PurePursuit lookahead steer directly along `bestPlanned` (tighter 5.6..8.5m lookahead during active swerve!)
-        let lookTargetDist = abs(bestShift) >= 1.2 ? 5.6 : 8.5
+        // Speed-scaled PurePursuit lookahead along `bestPlanned` (prevents high-speed 60-80 km/h fishtailing!)
+        let baseLook = max(6.2, min(17.5, egoSpeedMps * 0.72))
+        let lookTargetDist = abs(bestShift) >= 1.2 ? max(5.6, baseLook * 0.82) : baseLook
         let lookPt: BEVRoutePoint = {
             if let hit = bestPlanned.first(where: { $0.distM >= lookTargetDist }) { return hit }
-            return bestPlanned.last ?? BEVRoutePoint(latM: 0.0, distM: 7.5)
+            return bestPlanned.last ?? BEVRoutePoint(latM: 0.0, distM: 8.0)
         }()
         let lookHeadingDeg = atan2(lookPt.latM, max(1.5, lookPt.distM)) * 180.0 / Double.pi
-        var bevSteer = max(-1.0, min(1.0, lookHeadingDeg / 38.0))
+        let steerDivDeg = max(38.0, min(58.0, 32.0 + egoSpeedMps * 1.15))
+        var bevSteer = max(-1.0, min(1.0, lookHeadingDeg / steerDivDeg))
         // Emergency close-obstacle lateral escape bias if best path is still tight (<0.70m): never freeze at 0!
         if bestMinClear < 0.70,
            let nearestObs = activeObs.filter({ $0.distM >= 0.5 && $0.distM <= 11.0 && abs($0.latM) <= 3.8 }).min(by: { $0.distM < $1.distM }) {

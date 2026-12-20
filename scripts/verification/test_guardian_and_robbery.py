@@ -2118,6 +2118,78 @@ do {
     results.append(TestRes(id: "C42", title: "近門長按 △ 1.12s 無 OCR 亦填滿浮動鎖環＋面對樹叢/牆壁退步單向旋轉脫困防左右抖動", passed: ok, detail: "holdTicks=\(holdTicks) w1=(ly:\(w1.ly),rx:\(w1.rx)) w2=(ly:\(w2.ly),rx:\(w2.rx))"))
 }
 
+// =========================================================================
+// C43: High-Speed 60-80 km/h BEV Route Planner + RWD Kamm-Circle Traction Control
+// =========================================================================
+do {
+    // 1. Speed-scaled BEV planner at 18 m/s (65 km/h) dodges center blocker cleanly without shrinking road curvature
+    var gpsPts: [DrivingCVCore.BEVRoutePoint] = []
+    for k in 1...10 {
+        let d = Double(k) * 3.0
+        gpsPts.append(DrivingCVCore.BEVRoutePoint(latM: 0.0, distM: d))
+    }
+    let planHS = DrivingCVCore.planBEVRouteWithObstacles(
+        gpsPoints: gpsPts,
+        obstacles: [(latM: 0.0, distM: 12.0, halfW: 1.3)],
+        fallbackSteer: 0.0,
+        prevAvoidShiftM: 0.0,
+        egoSpeedMps: 18.0
+    )
+    let bevDodgeOK = planHS.valid && abs(planHS.avoidShiftM) >= 2.2 && abs(planHS.avoidShiftM) <= 6.2 && planHS.minClearanceM >= 1.2
+
+    // 2. CleanSellCarController cruises briskly on straight BEV highway (r2 >= 180) AND applies RWD TCS cap on tight steer (r2 <= 165)
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 0.0)
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var straightPeakR2: UInt8 = 0
+    for i in 1...12 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: Double(i) * 0.066, dt: 0.066, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "高速公路行駛", ocrLines: [],
+            depthOpenL: 0.85, depthOpenC: 0.85, depthOpenR: 0.85, frontCollisionRisk: false,
+            motionEnergy: 0.085, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 800.0,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: 0.0, purePursuitHeadingDeg: 0.0,
+            purePursuitCteM: 0.05, purePursuitTangentDeg: 0.0, purePursuitCurvatureDeg: 1.0,
+            purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 12.0,
+            roadOpenL: 0.75, roadOpenC: 0.85, roadOpenR: 0.75,
+            laneDetected: true, laneAimOffset: 0.0, laneConfidence: 0.80,
+            obstacleAvoidShift: 0.0,
+            bevPlanValid: true, bevPlanSteer: 0.0, bevPlanAvoidShiftM: 0.0,
+            bevPlanMinClearanceM: 10.0, bevPlanBlockedAhead: false
+        ))
+        if o.r2 > straightPeakR2 { straightPeakR2 = o.r2 }
+    }
+    var tightTurnR2: UInt8 = 255
+    for i in 13...24 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: Double(i) * 0.066, dt: 0.066, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "彎道行駛", ocrLines: [],
+            depthOpenL: 0.80, depthOpenC: 0.80, depthOpenR: 0.80, frontCollisionRisk: false,
+            motionEnergy: 0.060, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: 0.65, gpsFarOffset: 0.65, gpsDistanceMeters: 750.0,
+            turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: 0.65, purePursuitHeadingDeg: 32.0,
+            purePursuitCteM: 2.5, purePursuitTangentDeg: 14.0, purePursuitCurvatureDeg: 18.0,
+            purePursuitArrowDeg: 0.0, purePursuitLookaheadM: 9.0,
+            roadOpenL: 0.75, roadOpenC: 0.80, roadOpenR: 0.75,
+            laneDetected: true, laneAimOffset: 0.0, laneConfidence: 0.80,
+            obstacleAvoidShift: 0.0,
+            bevPlanValid: true, bevPlanSteer: 0.65, bevPlanAvoidShiftM: 2.5,
+            bevPlanMinClearanceM: 4.0, bevPlanBlockedAhead: false
+        ))
+        if o.r2 > 0 && o.r2 < tightTurnR2 { tightTurnR2 = o.r2 }
+    }
+    let tcsOK = straightPeakR2 >= 180 && tightTurnR2 <= 165
+    let ok = bevDodgeOK && tcsOK
+    results.append(TestRes(id: "C43", title: "高速 60-80km/h BEV 動態避障＋RWD Kamm 循跡防打滑（直線全油門＋過彎限扭）", passed: ok, detail: String(format: "shift=%+.2fm clr=%.2fm straightPeakR2=%d tightTurnR2=%d", planHS.avoidShiftM, planHS.minClearanceM, straightPeakR2, tightTurnR2)))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
@@ -2139,6 +2211,31 @@ with tempfile.TemporaryDirectory() as td:
         print("RUN FAILED:\n", run.stderr)
         sys.exit(1)
     data = json.loads(run.stdout)
+    # C44: Lean 4-Stage 12-Node Architecture Contract Verification
+    tuning_src = (NATIVE / "AITuningStore.swift").read_text(encoding="utf-8")
+    graph_src = (NATIVE / "JevDecisionFlowGraphView.swift").read_text(encoding="utf-8")
+    sess_src = (NATIVE / "NativeChiakiSession.swift").read_text(encoding="utf-8")
+    lean_defaults_ok = (
+        "enableLocalS1Jev: Bool = false" in tuning_src
+        and "enableCloudS3Auditor: Bool = false" in tuning_src
+        and "enableAcousticClassifier: Bool = false" in tuning_src
+    )
+    lean_graph_ok = (
+        "4-Stage 精簡核心決策流 (12 節點)" in graph_src
+        and "case bevPlan" in graph_src
+        and "case jevFast" not in graph_src
+        and "case cloudBrain" not in graph_src
+    )
+    lean_loop_ok = (
+        'computeProfiler.tickBlock("bevPlan")' in sess_src
+        and "if moduleToggles.enableCloudS3Auditor || moduleToggles.enableLocalS1Jev" in sess_src
+    )
+    data.append({
+        "id": "C44",
+        "title": "精簡 4-Stage 12 節點架構契約：預設關閉 Jev/CloudS3/Audio/Before-After，主迴圈精簡並啟用 BEV01 計數",
+        "passed": bool(lean_defaults_ok and lean_graph_ok and lean_loop_ok),
+        "detail": f"leanDefaults={lean_defaults_ok} leanGraph={lean_graph_ok} leanLoop={lean_loop_ok}",
+    })
     print("=" * 78)
     print("PS5AIStudio 守護迴圈／現金 OCR／VLM 地圖回歸測試報告（G1–G9）")
     print("=" * 78)

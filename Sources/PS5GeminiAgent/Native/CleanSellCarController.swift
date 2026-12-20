@@ -1327,9 +1327,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         // just because a distant car/overpass/sign flashed frontCollisionRisk!
         let genuineFrontCollision = input.frontCollisionRisk && (input.depthOpenC < 0.42 || input.motionEnergy < 0.018)
         let inOpenLaunchGrace = (input.nowTs - phaseStartedAt) < 1.8 && input.depthOpenC >= 0.50 && !genuineFrontCollision && !blockedCarAhead
-        let wallOrStall = input.depthOpenC < 0.20
+        let bevPassingCleanly = input.bevPlanValid && !input.bevPlanBlockedAhead && input.motionEnergy >= 0.020
+        let wallOrStall = (!bevPassingCleanly && input.depthOpenC < 0.20)
             || genuineFrontCollision
-            || blockedCarAhead
+            || (!bevPassingCleanly && blockedCarAhead)
             || uTurnBlockedAhead
             || (!intentionalBrake && !inOpenLaunchGrace && input.motionEnergy < 0.009)
             || genuineBurnout
@@ -1483,17 +1484,22 @@ public final class CleanSellCarController: @unchecked Sendable {
             cteFiltM = cteFiltM * 0.35 + input.purePursuitCteM * 0.65
             let ctePred = cteFiltM + vMid * sin(thetaTanRaw - 0.5 * yawPredDelta) * tPred
 
-            let deltaPP = 0.96 * atan2(2.0 * 2.80 * sin(thetaPP), ldPred)
-            let deltaStanley = atan2(1.72 * ctePred, vPred + 3.5)
+            // Full Ackermann Pure Pursuit + crisp Stanley CTE at all speeds (never under-pull off-road on curves!)
+            let stanleyHsScale: Double = (input.bevPlanValid && vPred > 13.0)
+                ? max(0.82, min(1.0, 14.5 / vPred))
+                : 1.0
+            let deltaPP = 0.98 * atan2(2.0 * 2.80 * sin(thetaPP), ldPred)
+            let deltaStanley = stanleyHsScale * atan2(1.75 * ctePred, vPred + 3.5)
             var dTheta = thetaPP - prevThetaPPRad
             while dTheta > Double.pi { dTheta -= 2.0 * Double.pi }
             while dTheta <= -Double.pi { dTheta += 2.0 * Double.pi }
             let rawDErr = max(-5.0, min(5.0, dTheta / max(dt, 0.005)))
             dErrFilt = dErrFilt * 0.75 + rawDErr * 0.25
             prevThetaPPRad = thetaPP
-            // Yaw-inertia damping: damp excess rotation beyond steady-state cornering rate!
+            // Yaw-inertia damping: balanced active counter-steer damping above 40 km/h (11 m/s) for crisp 60-80 km/h stability
             let kappaNearSigned = (2.0 * sin(thetaPP)) / max(ldPred, 5.0)
-            let yawDamp = -0.12 * (yawRateEst - max(-1.2, min(1.2, vPred * kappaNearSigned)))
+            let yawDampGain = (input.bevPlanValid && vPred > 11.0) ? -0.18 : -0.12
+            let yawDamp = yawDampGain * (yawRateEst - max(-1.2, min(1.2, vPred * kappaNearSigned)))
             let wheelCmd = deltaPP + deltaStanley + yawDamp + 0.05 * dErrFilt
             let pureLaw = (abs(thetaPPRaw) > 1.833) ? (thetaPPRaw >= 0 ? 1.0 : -1.0) : max(-1.0, min(1.0, wheelCmd / maxWheelRad))
             stanleyLineSteer = hasRichCte ? pureLaw : max(-1.0, min(1.0, input.purePursuitSteer))
@@ -1564,18 +1570,25 @@ public final class CleanSellCarController: @unchecked Sendable {
                 roadVetoUsed = true
                 targetSteer = max(-0.88, min(0.88, roadSteer * 0.78 + depthBias * 0.18 + esc + bevFeedbackShift * 0.45))
             } else if bevAvoidActive {
-                // Full-authority Unified BEV Obstacle Avoidance: BEV has already evaluated all obstacles & road walls,
-                // so execute the planned lane change immediately with crisp authority!
+                // Full-authority Unified BEV Obstacle Avoidance:
+                // When rich CTE/tangent telemetry is available, ALWAYS track the BEV planned trajectory via full
+                // Smith-Predictor + Stanley CTE + Yaw-Damping (`gpsBoosted`) at all speeds (zero 133ms phase-lag oscillation!).
+                // Fall back to direct `bevPlanSteer` only when rich CTE is unavailable (e.g. partial minimap).
                 directPureLawSteer = true
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.08) : 0.0
-                targetSteer = max(-1.0, min(1.0, input.bevPlanSteer * 0.86 + gpsBoosted * 0.14 + bevFeedbackShift * 0.18 + roadBlend + esc))
+                if hasRichCte {
+                    targetSteer = max(-1.0, min(1.0, gpsBoosted * 0.92 + input.bevPlanSteer * 0.08 + roadBlend + esc))
+                } else {
+                    targetSteer = max(-1.0, min(1.0, input.bevPlanSteer * 0.86 + gpsBoosted * 0.14 + bevFeedbackShift * 0.18 + roadBlend + esc))
+                }
             } else if gpsIntoWall {
                 targetSteer = max(-0.85, min(0.85, depthBias * 0.45 + roadSteer * 0.30 + gpsBoosted * 0.20 + esc + bevFeedbackShift * 0.45))
             } else if hasRichCte && openAhead {
-                // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE + Unified BEV Obstacle-Avoidance Feedback!
+                // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE (do not double-add bevFeedbackShift when BEV already shapes PurePursuit!)
                 directPureLawSteer = true
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.15) : 0.0
-                targetSteer = max(-1.0, min(1.0, gpsBoosted + bevFeedbackShift * 0.35 + corridorShift + roadBlend + esc + depthBias * 0.05))
+                let extraShift = input.bevPlanValid ? (laneAimShift) : (bevFeedbackShift * 0.35 + corridorShift)
+                targetSteer = max(-1.0, min(1.0, gpsBoosted + extraShift + roadBlend + esc + depthBias * 0.05))
             } else {
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.24) : 0.0
                 let bevBlended = input.bevPlanValid
@@ -1595,16 +1608,23 @@ public final class CleanSellCarController: @unchecked Sendable {
                 : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.30 + bevAssist + corridorShift + roadBlend + esc + depthBias * 0.42))
         }
 
+        // Physical speed-dependent steering envelope above 45 km/h: allow full safe cornering up to 7.8 m/s^2 tire limit
+        let kammSteerCap: Double = (input.bevPlanValid && vPred > 12.5)
+            ? max(0.32, min(1.0, ((2.80 * 8.2) / max(1.0, vPred * vPred)) * (1.0 + kUsModel * vPred * vPred) / maxWheelRad))
+            : 1.0
+        let boundedTargetSteer = max(-kammSteerCap, min(kammSteerCap, targetSteer))
+
         if directPureLawSteer {
-            // Crisp slew-limited steering without extra LPF delay (faster 8.5/s during active BEV obstacle dodge!)
-            let maxSlewStep = (bevAvoidActive ? 8.5 : 5.0) * dt
-            smoothedSteer = max(-1.0, min(1.0, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, targetSteer - smoothedSteer))))
+            // Crisp slew-limited steering without extra LPF delay (responsive 5.5/s at 60-80 km/h!)
+            let slewRate = (input.bevPlanValid && vPred > 11.0) ? 5.5 : (bevAvoidActive ? 8.5 : 5.0)
+            let maxSlewStep = slewRate * dt
+            smoothedSteer = max(-kammSteerCap, min(kammSteerCap, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, boundedTargetSteer - smoothedSteer))))
         } else {
             let alpha = hasActiveBanner ? 0.48 : (sharpTurn ? 0.42 : 0.32)
-            let lpfSteer = smoothedSteer * (1.0 - alpha) + targetSteer * alpha
+            let lpfSteer = smoothedSteer * (1.0 - alpha) + boundedTargetSteer * alpha
             let maxSlewRate = (needUTurn || hasActiveBanner || roadVetoUsed) ? 45.0 : 4.8
             let maxSlewStep = maxSlewRate * dt
-            smoothedSteer = max(-1.0, min(1.0, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, lpfSteer - smoothedSteer))))
+            smoothedSteer = max(-kammSteerCap, min(kammSteerCap, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, lpfSteer - smoothedSteer))))
         }
         let steerInt = directPureLawSteer
             ? Int16(max(-32767, min(32767, Int((smoothedSteer * 32767.0).rounded()))))
@@ -1621,35 +1641,58 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else if inPostReverseEscape {
             r2Cmd = 104
         } else if hasRichCte && !roadVetoUsed && !hasActiveBanner {
-            let vVisMax = 8.21
-            let vCornerMin = 4.2
-            let dVisNow = max(7.0, vPred * 1.0)
-            let kappaTip = max(0.0, (input.purePursuitCurvatureDeg * Double.pi / 180.0) / 14.0 - 0.014)
+            // When Unified BEV obstacle planner is active (`bevPlanValid`), cruise briskly at real GTA 6 55-78 km/h (15..21.8 m/s)
+            // using true physical lateral-grip corner speed `sqrt(5.0 / kappa)` with ZERO deadzone so 45m bends pre-brake smoothly!
+            // When running blind 1.0s hairpin-only mode (`!bevPlanValid`), preserve exact 8.21 m/s stopping-horizon bound!
+            let vVisMax: Double = input.bevPlanValid ? 22.2 : 8.21
+            let vCornerMin: Double = input.bevPlanValid ? 9.5 : 4.2
+            let dVisNow: Double = input.bevPlanValid ? max(26.0, vPred * 1.5) : max(7.0, vPred * 1.0)
+            let rawKappa = (input.purePursuitCurvatureDeg * Double.pi / 180.0) / 14.0
+            let kappaTip = input.bevPlanValid ? rawKappa : max(0.0, rawKappa - 0.014)
             var vPlan = vVisMax
-            if kappaTip > 0.012 {
-                let kPredApex = 1.25 * kappaTip
-                let vCTip = max(vCornerMin, min(vVisMax, sqrt(2.4 / kPredApex)))
-                let dBrkTip = max(0.0, 0.45 * dVisNow - vPred * 0.30)
-                let vEntryTip = sqrt(vCTip * vCTip + 2.0 * 4.5 * dBrkTip)
+            if kappaTip > (input.bevPlanValid ? 0.005 : 0.012) {
+                let kPredApex = input.bevPlanValid ? (1.22 * kappaTip) : (1.25 * kappaTip)
+                let latAccCap = input.bevPlanValid ? 4.1 : 2.4
+                let vCTip = max(vCornerMin, min(vVisMax, sqrt(latAccCap / kPredApex)))
+                let dBrkTip = input.bevPlanValid
+                    ? max(0.0, 0.14 * dVisNow - vPred * 0.18)
+                    : max(0.0, 0.45 * dVisNow - vPred * 0.30)
+                let vEntryTip = sqrt(vCTip * vCTip + 2.0 * 4.8 * dBrkTip)
                 vPlan = min(vPlan, vEntryTip)
             }
-            if input.purePursuitCurvatureDeg >= 38.0 || thetaPPForSpeed >= 0.38 {
+            if !input.bevPlanValid && (input.purePursuitCurvatureDeg >= 38.0 || thetaPPForSpeed >= 0.38) {
                 vPlan = min(vPlan, vCornerMin + 0.9)
+            } else if input.bevPlanValid && (input.purePursuitCurvatureDeg >= 28.0 || thetaPPForSpeed >= 0.36) {
+                vPlan = min(vPlan, 11.2)
             }
-            let cteEff = min(5.5, abs(cteFiltM))
-            let vTarget = max(vCornerMin, vPlan / (1.0 + 0.85 * pow(thetaPPForSpeed, 1.35) + 0.18 * pow(cteEff, 1.5)))
-            let aCmd = max(-9.0, min(3.4, 2.15 * (vTarget - vPred)))
+            let cteEff = min(6.0, abs(cteFiltM))
+            let cteDrop = input.bevPlanValid ? 0.045 : 0.18
+            let headDrop = input.bevPlanValid ? 0.55 : 0.85
+            let vTarget = max(vCornerMin, vPlan / (1.0 + headDrop * pow(thetaPPForSpeed, 1.35) + cteDrop * pow(cteEff, 1.4)))
+            let maxAccelCmd = input.bevPlanValid ? 5.8 : 3.4
+            let aCmd = max(-9.5, min(maxAccelCmd, 2.35 * (vTarget - vPred)))
             let aNetReq = aCmd + (vPred > 0.05 ? (0.35 + 0.0045 * vPred * vPred) : 0.0)
-            let cornerBrakingAllowed = input.motionEnergy >= 0.045 && vPred >= 6.8
-                && (input.purePursuitCurvatureDeg >= 26.0 || abs(input.purePursuitHeadingDeg) >= 34.0)
+            let cornerBrakingAllowed = input.bevPlanValid
+                ? (vPred > vTarget + 0.8 && vPred >= 8.5)
+                : (input.motionEnergy >= 0.045 && vPred >= 6.8 && (input.purePursuitCurvatureDeg >= 26.0 || abs(input.purePursuitHeadingDeg) >= 34.0))
             if aNetReq < -0.22 && cornerBrakingAllowed {
                 let aBrkCmd = (-aNetReq) + 0.55 * ((-aNetReq) - aBrkEst)
                 r2Cmd = 0
-                l2Cmd = UInt8(max(45, min(255, Int((255.0 * aBrkCmd / 10.5).rounded()))))
+                let brkCap = input.bevPlanValid ? 220 : 255
+                l2Cmd = UInt8(max(45, min(brkCap, Int((255.0 * aBrkCmd / 10.5).rounded()))))
             } else if aNetReq > 0.0 {
                 let aEngCmd = aNetReq + 0.35 * (aNetReq - aEngEst)
                 let rawR2 = Int((255.0 * aEngCmd / aEngCapNow).rounded())
-                let maxR2Cap = (input.wantedStars >= 1) ? 148 : 135
+                // RWD Kamm-Circle Traction Control (TCS): full throttle on straights (up to 78 km/h!),
+                // progressively cap rear-wheel torque as steering angle increases so RWD never breaks rear traction into a drift spinout!
+                let steerAbs = abs(smoothedSteer)
+                let bevTcsR2Cap: Int = {
+                    if steerAbs >= 0.42 { return 124 }
+                    if steerAbs >= 0.26 { return 158 }
+                    if steerAbs >= 0.14 { return 198 }
+                    return 248
+                }()
+                let maxR2Cap: Int = input.bevPlanValid ? bevTcsR2Cap : ((input.wantedStars >= 1) ? 148 : 135)
                 let minR2Floor = (min(vVis, vPred) < 3.6 || (vVis < 4.2 && input.purePursuitCurvatureDeg < 15.0)) ? 84 : 0
                 r2Cmd = UInt8(max(minR2Floor, min(maxR2Cap, rawR2)))
             } else {
@@ -1664,12 +1707,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             r2Cmd = abs(smoothedSteer) > 0.35 ? 102 : 118
         }
-        // Proactive BEV obstacle speed cap when planned trajectory clearance is tight (< 2.2m) so Kamm-circle keeps full steering grip!
+        // Proactive BEV obstacle speed cap when planned trajectory clearance is tight (keeps brisk 50-65 km/h weave!)
         if input.bevPlanValid && l2Cmd == 0 {
             if input.bevPlanBlockedAhead {
-                r2Cmd = min(r2Cmd, 72)
-            } else if input.bevPlanMinClearanceM < 2.2 || abs(input.bevPlanAvoidShiftM) >= 2.8 {
-                r2Cmd = min(r2Cmd, 92)
+                r2Cmd = min(r2Cmd, 115)
+            } else if input.bevPlanMinClearanceM < 1.6 {
+                r2Cmd = min(r2Cmd, 185)
             }
         }
         lastDriveR2 = r2Cmd
