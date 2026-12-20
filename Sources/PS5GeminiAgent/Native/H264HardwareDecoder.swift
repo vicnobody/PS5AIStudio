@@ -1743,7 +1743,9 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                     distM: $0.distM, lateralM: $0.lateralM,
                     source: $0.source, threat: $0.threat
                 )
-            }
+            },
+            purePursuitBevLatM: ppRes.bevRoutePoints.map(\.latM),
+            purePursuitBevDistM: ppRes.bevRoutePoints.map(\.distM)
         )
     }
 

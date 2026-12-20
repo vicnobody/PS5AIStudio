@@ -498,6 +498,9 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let laneCenterBands: [Double]
     public let obstacleAvoidShift: Double
     public let cvObstacles: [CVNearbyObstacle]
+    // Ordered ego-car-frame BEV GPS polyline from minimap (latM = +right, distM = +ahead)
+    public let purePursuitBevLatM: [Double]
+    public let purePursuitBevDistM: [Double]
 
     public init(
         timestamp: TimeInterval,
@@ -566,7 +569,9 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         laneRightBands: [Double] = [],
         laneCenterBands: [Double] = [],
         obstacleAvoidShift: Double = 0.0,
-        cvObstacles: [CVNearbyObstacle] = []
+        cvObstacles: [CVNearbyObstacle] = [],
+        purePursuitBevLatM: [Double] = [],
+        purePursuitBevDistM: [Double] = []
     ) {
         self.timestamp = timestamp
         self.width = width
@@ -635,6 +640,8 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.laneCenterBands = laneCenterBands
         self.obstacleAvoidShift = obstacleAvoidShift
         self.cvObstacles = cvObstacles
+        self.purePursuitBevLatM = purePursuitBevLatM
+        self.purePursuitBevDistM = purePursuitBevDistM
     }
 
     public static let empty = DirectCVFrame(

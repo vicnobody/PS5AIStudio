@@ -344,21 +344,34 @@ struct DrivingHUDLaneOverlayView: View {
                     ctx.stroke(line, with: .color(col), style: StrokeStyle(lineWidth: 1.0, dash: [4, 4]))
                 }
 
-                // Live GPS Navigation Curve + Fitted Physical Lane Corridor in BEV!
-                // Previously drew a fixed straight vertical box; now bends smoothly along active cyan GPS navigation.
+                // Live Unified BEV GPS Polyline + Obstacle-Avoiding Planned Path (EXACT same plan fed into S0!)
                 let cv = model.lastDirectCV
-                let hasGPS = cv.purePursuitDetected || cv.gpsDetected
+                let bevPlan = model.liveBEVLocalPlan
+                let hasRealGPSPoly = bevPlan.gpsPoints.count >= 2
+                let hasGPS = hasRealGPSPoly || cv.purePursuitDetected || cv.gpsDetected
                 let gpsSteer: Double = cv.purePursuitDetected
                     ? max(-1.0, min(1.0, cv.purePursuitSteer))
                     : (cv.gpsDetected ? max(-1.0, min(1.0, cv.nearOffset * 0.65 + cv.farOffset * 0.35)) : 0.0)
-                let gpsCurvBend: Double = cv.purePursuitDetected
-                    ? max(-1.0, min(1.0, cv.purePursuitCurvatureDeg / 45.0))
-                    : (cv.gpsDetected ? max(-1.0, min(1.0, cv.farOffset)) : 0.0)
+                // Signed bend (NEVER unsigned abs(curvature)!) if falling back when minimap polyline is unavailable
+                let signedFarBend: Double = cv.gpsDetected ? max(-1.0, min(1.0, cv.farOffset)) : gpsSteer
 
                 func gpsCenterLatM(atDistM dm: Double) -> Double {
+                    if hasRealGPSPoly {
+                        // Interpolate directly along the real arrow-compensated minimap cyan GPS polyline!
+                        let pts = bevPlan.gpsPoints
+                        if dm <= pts[0].distM { return pts[0].latM }
+                        for i in 1..<pts.count {
+                            if dm <= pts[i].distM {
+                                let d0 = pts[i - 1].distM, d1 = pts[i].distM
+                                let frac = abs(d1 - d0) > 0.05 ? max(0.0, min(1.0, (dm - d0) / (d1 - d0))) : 0.0
+                                return pts[i - 1].latM + (pts[i].latM - pts[i - 1].latM) * frac
+                            }
+                        }
+                        return pts.last?.latM ?? 0.0
+                    }
                     guard hasGPS else { return 0.0 }
                     let t = max(0.0, min(1.0, dm / 28.0))
-                    return gpsSteer * 3.8 * t + gpsCurvBend * 5.2 * t * t
+                    return gpsSteer * 3.8 * t + signedFarBend * 4.0 * t * t
                 }
 
                 let laneHalfW = useFSD ? (fsd.lane.laneWidthM * 0.5) : 2.1
@@ -394,8 +407,16 @@ struct DrivingHUDLaneOverlayView: View {
                 ctx.stroke(railPathL, with: .color(useFSD ? railColor(fsd.lane.leftType).opacity(0.85) : Color.cyan.opacity(0.7)), lineWidth: 1.5)
                 ctx.stroke(railPathR, with: .color(useFSD ? railColor(fsd.lane.rightType).opacity(0.85) : Color.cyan.opacity(0.7)), lineWidth: 1.5)
 
-                // Glowing Cyan GPS Navigation Spine inside BEV Radar
-                if hasGPS {
+                // 1. REAL Arrow-Compensated Cyan GPS Navigation Polyline inside BEV Radar
+                if hasRealGPSPoly {
+                    var gpsPath = Path()
+                    gpsPath.move(to: m2px(latM: 0, distM: 0))
+                    for p in bevPlan.gpsPoints where p.distM >= -2.0 && p.distM <= maxDistM + 4.0 {
+                        gpsPath.addLine(to: m2px(latM: p.latM, distM: max(0.0, p.distM)))
+                    }
+                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.32)), style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round))
+                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.95)), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round, dash: [5, 3]))
+                } else if hasGPS {
                     var gpsPath = Path()
                     gpsPath.move(to: m2px(latM: 0, distM: 0))
                     for step in 1...12 {
@@ -406,21 +427,30 @@ struct DrivingHUDLaneOverlayView: View {
                     ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.95)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [5, 3]))
                 }
 
-                // Predicted S0 avoidance trajectory curve — follows GPS navigation spine while bowing smoothly around obstacles!
-                let steer = hasGPS
-                    ? max(-1.0, min(1.0, gpsSteer * 0.72 + (useFSD ? fsd.s0.s0Steer : model.leftStickX) * 0.28))
-                    : (useFSD ? fsd.s0.s0Steer : model.leftStickX)
-                let avoidShift = useFSD ? fsd.s0.obsAvoidShift : model.lastDirectCV.obstacleAvoidShift
-                var traj = Path()
-                traj.move(to: m2px(latM: 0, distM: 0))
-                for step in 1...10 {
-                    let dm = Double(step) * 2.4
-                    let t = dm / 24.0
-                    let baseLat = hasGPS ? gpsCenterLatM(atDistM: dm) : (steer * 4.2 * t * t)
-                    let lat = baseLat + avoidShift * 2.4 * sin(t * Double.pi * 0.85)
-                    traj.addLine(to: m2px(latM: lat, distM: dm))
+                // 2. Unified BEV-to-S0 Obstacle-Avoiding Planned Trajectory (EXACT curve fed back to S0!)
+                if bevPlan.valid && bevPlan.plannedPoints.count >= 2 {
+                    var traj = Path()
+                    traj.move(to: m2px(latM: 0, distM: 0))
+                    for p in bevPlan.plannedPoints where p.distM >= 0.0 && p.distM <= maxDistM + 4.0 {
+                        traj.addLine(to: m2px(latM: p.latM, distM: p.distM))
+                    }
+                    let trajCol = bevPlan.blockedAhead
+                        ? Color.orange
+                        : (abs(bevPlan.avoidShiftM) >= 0.45 ? Color.yellow : Color(red: 0.20, green: 1.0, blue: 0.65))
+                    ctx.stroke(traj, with: .color(trajCol), style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
+                } else {
+                    let steer = useFSD ? fsd.s0.s0Steer : model.leftStickX
+                    let avoidShift = useFSD ? fsd.s0.obsAvoidShift : model.lastDirectCV.obstacleAvoidShift
+                    var traj = Path()
+                    traj.move(to: m2px(latM: 0, distM: 0))
+                    for step in 1...10 {
+                        let dm = Double(step) * 2.4
+                        let t = dm / 24.0
+                        let lat = steer * 4.2 * t * t + avoidShift * 2.4 * sin(t * Double.pi * 0.85)
+                        traj.addLine(to: m2px(latM: lat, distM: dm))
+                    }
+                    ctx.stroke(traj, with: .color(Color(red: 0.20, green: 1.0, blue: 0.65)), style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
                 }
-                ctx.stroke(traj, with: .color(Color(red: 0.20, green: 1.0, blue: 0.65)), style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
 
                 // Plot Obstacles in metric BEV space
                 if useFSD {
@@ -484,18 +514,22 @@ struct DrivingHUDLaneOverlayView: View {
             .padding(.horizontal, 6)
             .padding(.top, 3)
 
-            // Bottom S0 Steer / Brake Mini Readout
-            if useFSD {
+            // Bottom BEV->S0 Feedback Readout (real planned steer + obstacle shift!)
+            let bevPlanFoot = model.liveBEVLocalPlan
+            if bevPlanFoot.valid || useFSD {
                 HStack(spacing: 4) {
-                    Text(String(format: "S0 %+.2f", fsd.s0.s0Steer))
-                        .foregroundColor(.mint)
+                    Text(String(format: "BEV→S0 %+.2f", bevPlanFoot.valid ? bevPlanFoot.bevSteer : fsd.s0.s0Steer))
+                        .foregroundColor(abs(bevPlanFoot.avoidShiftM) >= 0.45 ? .yellow : .mint)
                     Spacer()
-                    if fsd.s0.s0Brake > 0.05 {
+                    if abs(bevPlanFoot.avoidShiftM) >= 0.45 {
+                        Text(String(format: "閃%+.1fm", bevPlanFoot.avoidShiftM))
+                            .foregroundColor(.yellow)
+                    } else if useFSD && fsd.s0.s0Brake > 0.05 {
                         Text(String(format: "BRK %d%%", Int((fsd.s0.s0Brake * 100).rounded())))
                             .foregroundColor(.red)
                     } else {
-                        Text(String(format: "THR %d%%", Int((fsd.s0.s0Throttle * 100).rounded())))
-                            .foregroundColor(.cyan)
+                        Text(String(format: "CLR %.0fm", min(40.0, bevPlanFoot.minClearanceM)))
+                            .foregroundColor(bevPlanFoot.blockedAhead ? .red : .cyan)
                     }
                 }
                 .font(.system(size: 7.5, weight: .bold, design: .monospaced))

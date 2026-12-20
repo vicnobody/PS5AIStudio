@@ -116,6 +116,8 @@ public final class NativePS5StudioModel: ObservableObject {
     private var carTrappedTracker = CarTrappedCompoundTracker()
     private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
     private let cleanSellCarController = CleanSellCarController()
+    @Published public var liveBEVLocalPlan: DrivingCVCore.BEVLocalPlan = .empty
+    private var lastBEVPlanPublishAt: TimeInterval = 0
     private var lastCleanSellCarTickAt: TimeInterval = 0
     private var lastSellCarDropOffMapAt: TimeInterval = 0
     private var sellCarNoRouteSince: TimeInterval = 0
@@ -5979,6 +5981,45 @@ public final class NativePS5StudioModel: ObservableObject {
             perceptionScheduler.triggerBurst(duration: 1.0)
         }
 
+        // --- UNIFIED BEV LOCAL PATH PLANNER (Real Minimap GPS Polyline + BEV Obstacles -> BOTH HUD & S0 Feedback!) ---
+        let bevGPSPtsNow: [DrivingCVCore.BEVRoutePoint] = {
+            let n = min(liveCV.purePursuitBevLatM.count, liveCV.purePursuitBevDistM.count)
+            guard n >= 2 else { return [] }
+            var pts: [DrivingCVCore.BEVRoutePoint] = []
+            pts.reserveCapacity(n)
+            for i in 0..<n {
+                pts.append(DrivingCVCore.BEVRoutePoint(latM: liveCV.purePursuitBevLatM[i], distM: liveCV.purePursuitBevDistM[i]))
+            }
+            return pts
+        }()
+        let bevObstaclesNow: [(latM: Double, distM: Double, halfW: Double)] = {
+            var arr: [(latM: Double, distM: Double, halfW: Double)] = []
+            let fsdFreshBEV = lastANE.fsd.available && (nowTick - lastANE.fsd.timestamp) < 1.5
+            if fsdFreshBEV {
+                for o in lastANE.fsd.obstacles where o.distM >= 0.8 && o.distM <= 28.0 {
+                    arr.append((latM: o.lateralM, distM: o.distM, halfW: max(0.7, o.widthM * 0.5)))
+                }
+            } else {
+                for o in liveCV.cvObstacles where o.distM >= 0.8 && o.distM <= 28.0 {
+                    arr.append((latM: o.lateralM, distM: o.distM, halfW: 1.0))
+                }
+            }
+            for e in lastANE.worldMemory.entities where e.zForwardM >= 1.2 && e.zForwardM <= 26.0 && e.confidence >= 0.35 {
+                arr.append((latM: e.xRightM, distM: e.zForwardM, halfW: 1.15))
+            }
+            return arr
+        }()
+        let bevPlanNow = DrivingCVCore.planBEVRouteWithObstacles(
+            gpsPoints: bevGPSPtsNow,
+            obstacles: bevObstaclesNow,
+            fallbackSteer: liveCV.purePursuitDetected ? liveCV.purePursuitSteer : (liveCV.gpsDetected ? liveCV.nearOffset : 0.0),
+            prevAvoidShiftM: liveBEVLocalPlan.avoidShiftM
+        )
+        if (nowTick - lastBEVPlanPublishAt) >= 0.066 {
+            lastBEVPlanPublishAt = nowTick
+            liveBEVLocalPlan = bevPlanNow
+        }
+
         // --- SINGLE-OWNER 4-STATE CLEAN SELL-CAR CONTROLLER (Zero Multi-Layer Fighting!) ---
         // When `v2GoalMode == "sell_car"` is active during live gameplay, `CleanSellCarController` holds
         // EXCLUSIVE ownership of DualSense output (findCar -> unlockDoor -> startEngine -> driveToDropOff),
@@ -6077,7 +6118,12 @@ public final class NativePS5StudioModel: ObservableObject {
                 laneDetected: fsdFreshClean ? (lastANE.fsd.lane.laneConfidence >= 0.35) : liveCV.laneDetected,
                 laneAimOffset: fsdFreshClean ? lastANE.fsd.lane.laneAimOffset : liveCV.laneAimOffset,
                 laneConfidence: fsdFreshClean ? lastANE.fsd.lane.laneConfidence : liveCV.laneConfidence,
-                obstacleAvoidShift: fsdFreshClean ? lastANE.fsd.s0.obsAvoidShift : liveCV.obstacleAvoidShift
+                obstacleAvoidShift: fsdFreshClean ? lastANE.fsd.s0.obsAvoidShift : liveCV.obstacleAvoidShift,
+                bevPlanValid: bevPlanNow.valid,
+                bevPlanSteer: bevPlanNow.bevSteer,
+                bevPlanAvoidShiftM: bevPlanNow.avoidShiftM,
+                bevPlanMinClearanceM: bevPlanNow.minClearanceM,
+                bevPlanBlockedAhead: bevPlanNow.blockedAhead
             ))
             lx = cleanOut.lx
             ly = cleanOut.ly
@@ -6109,6 +6155,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 buttons |= UInt32(CB_BTN_L3)
                 currentKeys.insert("l3")
                 activeKeyExpirations["l3"] = now.addingTimeInterval(0.24)
+            }
+            if cleanOut.tapR3Recenter {
+                buttons |= UInt32(CB_BTN_R3)
+                currentKeys.insert("r3")
+                activeKeyExpirations["r3"] = now.addingTimeInterval(0.10)
             }
             if abs(liveCarGyroYawDeg - cleanOut.carGyroYawDeg) >= 0.8 { liveCarGyroYawDeg = cleanOut.carGyroYawDeg }
             if liveTurnSignal != cleanOut.turnSignal { liveTurnSignal = cleanOut.turnSignal }
@@ -8085,6 +8136,8 @@ public final class NativePS5StudioModel: ObservableObject {
         let dec = decoder
         var lastDepthRunTs: TimeInterval = 0
         var lastYoloRunTs: TimeInterval = 0
+        var lastRecordedMultiTileTs: TimeInterval = 0
+        var lastRecordedSemSegTs: TimeInterval = 0
         while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled) {
             if isPausedForVLM || activeBranch == .menuOCR {
                 // Inside pause/menu: freeze all frame-based AI (Depth / YOLO / MobileCLIP / Flow / Traversability)
@@ -8207,19 +8260,31 @@ public final class NativePS5StudioModel: ObservableObject {
                 if runYOLO && isConnected && streamFPS > 0 {
                     lastYoloRunTs = doneTs
                     if result.objectLatencyMs > 0 {
-                        computeProfiler.record(lane: "ANE", task: "YOLO11n", durationMs: Double(result.objectLatencyMs))
+                        computeProfiler.record(lane: "ANE", task: perceptor.activeYoloModelName, durationMs: Double(result.objectLatencyMs))
                         computeProfiler.tickBlock("yolo")
                     }
                 }
                 if isConnected && streamFPS > 0 {
-                    if result.multiTileVision.modelLoaded && result.multiTileVision.latencyMs > 0 {
-                        let clipOnlyMs = max(1, result.multiTileVision.latencyMs - result.multiTileVision.vitLatencyMs)
-                        computeProfiler.record(lane: "ANE", task: "CLIP-S0", durationMs: Double(clipOnlyMs))
-                        computeProfiler.tickBlock("clip")
+                    let curMultiTileTs = perceptor.lastMultiTileUpdatedAt
+                    if curMultiTileTs > lastRecordedMultiTileTs {
+                        lastRecordedMultiTileTs = curMultiTileTs
+                        if result.multiTileVision.modelLoaded && result.multiTileVision.latencyMs > 0 {
+                            let clipOnlyMs = max(1, result.multiTileVision.latencyMs - result.multiTileVision.vitLatencyMs)
+                            computeProfiler.record(lane: "ANE", task: "CLIP-S0", durationMs: Double(clipOnlyMs))
+                            computeProfiler.tickBlock("clip")
+                        }
+                        if result.multiTileVision.vitModelLoaded && result.multiTileVision.vitLatencyMs > 0 {
+                            computeProfiler.record(lane: "ANE", task: "FastViT", durationMs: Double(result.multiTileVision.vitLatencyMs))
+                            computeProfiler.tickBlock("vit")
+                        }
                     }
-                    if result.multiTileVision.vitModelLoaded && result.multiTileVision.vitLatencyMs > 0 {
-                        computeProfiler.record(lane: "ANE", task: "FastViT", durationMs: Double(result.multiTileVision.vitLatencyMs))
-                        computeProfiler.tickBlock("vit")
+                    let curSemSegTs = perceptor.lastSemSegUpdatedAt
+                    if curSemSegTs > lastRecordedSemSegTs {
+                        lastRecordedSemSegTs = curSemSegTs
+                        if result.semanticScene.modelLoaded && result.semanticScene.latencyMs > 0 {
+                            computeProfiler.record(lane: "ANE", task: "YOLO26-Sem", durationMs: Double(result.semanticScene.latencyMs))
+                            computeProfiler.tickBlock("semSeg")
+                        }
                     }
                     if result.fsd.available && result.fsd.cvMs > 0 {
                         computeProfiler.record(lane: "CPU", task: "FSD 214×120", durationMs: result.fsd.cvMs)

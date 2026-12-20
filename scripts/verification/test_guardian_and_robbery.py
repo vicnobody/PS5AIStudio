@@ -22,6 +22,7 @@ SWIFT_SRCS = [
         NATIVE / "MultiTileVisionEncoder.swift",
         NATIVE / "LightweightCVModules.swift",
         NATIVE / "VisionPreprocessor.swift",
+        NATIVE / "DrivingCVCore.swift",
         NATIVE / "TwoLayerIntentArchitecture.swift",
         NATIVE / "CleanSellCarController.swift",
     ] if p.exists()
@@ -1956,6 +1957,103 @@ do {
     }
     let ok = firedFirst && firedAt <= 6.0 && firedRetry
     results.append(TestRes(id: "C39", title: "上車自動找噴漆修車廠防漏觸發：無視無距離青色雜訊、3s內必發起地圖搜尋、30s無路線自動重試", passed: ok, detail: "firedFirst=\(firedFirst) at=\(String(format: "%.1f", firedAt))s retry30s=\(firedRetry)"))
+}
+
+// C40: Driving Double-Tap R3 Forward Camera Calibration —
+// Entering driving triggers a crisp 2-pulse R3 double-tap (0..0.09s ON, 0.09..0.18s OFF, 0.18..0.27s ON, >=0.27s OFF)
+// and automatically re-triggers after >=42° cumulative turn (with 4.5s cooldown) so driving camera stays aligned straight forward!
+do {
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 500.0)
+    func driveIn(_ ts: Double, steer: Double = 0.0, arrowDeg: Double = 0.0) -> CleanSellCarController.Input {
+        CleanSellCarController.Input(
+            nowTs: ts, dt: 0.03,
+            vehicles: [CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.42, h: 0.34, confidence: 0.90)],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "正在駕駛汽車", ocrLines: [],
+            depthOpenL: 0.70, depthOpenC: 0.80, depthOpenR: 0.70,
+            frontCollisionRisk: false, motionEnergy: 0.04, ringGlow: 0.0,
+            gpsDetected: true, gpsNearOffset: steer, gpsFarOffset: steer,
+            gpsDistanceMeters: 300.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.0, wantedStars: 0, policeZoneRatio: 0.0,
+            policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: true, purePursuitSteer: steer, purePursuitHeadingDeg: steer * 35.0,
+            purePursuitArrowDeg: arrowDeg
+        )
+    }
+    let p1 = ctrl.step(driveIn(500.00)).tapR3Recenter
+    let gap = ctrl.step(driveIn(500.12)).tapR3Recenter
+    let p2 = ctrl.step(driveIn(500.21)).tapR3Recenter
+    let done = ctrl.step(driveIn(500.32)).tapR3Recenter
+    let doubleTapOK = (p1 && !gap && p2 && !done)
+    // Turn steadily through a real 60-deg corner for >5s -> MUST fire R3 recenter again after 4.5s cooldown!
+    var cornerRecentered = false
+    var t = 500.35
+    for _ in 0..<220 {
+        t += 0.03
+        let turnDeg = min(65.0, (t - 500.35) * 14.0)
+        let o = ctrl.step(driveIn(t, steer: 0.75, arrowDeg: turnDeg))
+        if t >= 504.6 && o.tapR3Recenter { cornerRecentered = true }
+    }
+    let ok = doubleTapOK && cornerRecentered
+    results.append(TestRes(id: "C40", title: "開車雙按 R3 自動回正前視角：入座雙擊脈衝 (ON-OFF-ON)＋過彎 ≥42° 後守 4.5s 冷卻自動回正", passed: ok, detail: "p1=\(p1) gap=\(gap) p2=\(p2) done=\(done) cornerRecenter=\(cornerRecentered)"))
+}
+
+// C41: Unified BEV Local Path Planner -> S0 Direct Feedback + No Spurious Map Reopen When Live GPS Distance Exists
+do {
+    // 1. Real left-turning minimap GPS polyline in car-frame BEV meters (+latM=right, +distM=ahead)
+    let leftTurnGPS: [DrivingCVCore.BEVRoutePoint] = (1...10).map { i in
+        let d = Double(i) * 2.8
+        let lat = -0.024 * d * d // genuine LEFT curve (negative latM!)
+        return DrivingCVCore.BEVRoutePoint(latM: lat, distM: d)
+    }
+    let cleanPlan = DrivingCVCore.planBEVRouteWithObstacles(gpsPoints: leftTurnGPS, obstacles: [])
+    // With zero obstacles, BEV MUST steer LEFT (bevSteer < -0.15, NEVER curved right!) and hug GPS (avoidShiftM == 0)
+    let leftTurnOK = cleanPlan.valid && cleanPlan.bevSteer < -0.15 && abs(cleanPlan.avoidShiftM) < 0.01
+
+    // 2. Place a parked obstacle car sitting right on the straight GPS path at (latM: 0.0, distM: 10.0) + wall on left (-3.5m) ->
+    // BEV MUST dodge RIGHT (avoidShiftM > 0, bevSteer > 0) AND S0 MUST steer RIGHT when receiving this BEV feedback!
+    let straightGPS: [DrivingCVCore.BEVRoutePoint] = (1...10).map { i in
+        DrivingCVCore.BEVRoutePoint(latM: 0.0, distM: Double(i) * 2.8)
+    }
+    let dodgePlan = DrivingCVCore.planBEVRouteWithObstacles(
+        gpsPoints: straightGPS,
+        obstacles: [(latM: 0.0, distM: 10.0, halfW: 1.2), (latM: -3.5, distM: 10.0, halfW: 1.4)]
+    )
+    let dodgeRightOK = dodgePlan.valid && dodgePlan.avoidShiftM >= 1.8 && dodgePlan.bevSteer > 0.12 && dodgePlan.minClearanceM >= 1.5
+
+    // 3. Feed dodgePlan directly into CleanSellCarController (S0) -> S0 MUST steer right (lx >= 4500) even when purePursuitSteer=0,
+    // AND when live gpsDistanceMeters=515.0m is present with purePursuitDetected=false, MUST NOT spuriously reopen map!
+    let ctrl = CleanSellCarController()
+    ctrl.resumeDrivingAfterMap(nowTs: 600.0)
+    var s0SteeredRight = false
+    var spuriousMapReopen = false
+    var t = 650.0
+    for _ in 0..<50 {
+        t += 0.10
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.10,
+            vehicles: [CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.42, h: 0.34, confidence: 0.90)],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "正在駕駛汽車", ocrLines: [],
+            depthOpenL: 0.65, depthOpenC: 0.72, depthOpenR: 0.75,
+            frontCollisionRisk: false, motionEnergy: 0.04, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0,
+            gpsDistanceMeters: 515.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.0, wantedStars: 0, policeZoneRatio: 0.0,
+            policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            purePursuitDetected: false,
+            bevPlanValid: dodgePlan.valid,
+            bevPlanSteer: dodgePlan.bevSteer,
+            bevPlanAvoidShiftM: dodgePlan.avoidShiftM,
+            bevPlanMinClearanceM: dodgePlan.minClearanceM,
+            bevPlanBlockedAhead: dodgePlan.blockedAhead
+        ))
+        if o.lx >= 4500 { s0SteeredRight = true }
+        if o.requestMapDropOff { spuriousMapReopen = true }
+    }
+    let ok = leftTurnOK && dodgeRightOK && s0SteeredRight && !spuriousMapReopen
+    results.append(TestRes(id: "C41", title: "統一 BEV 真實導航折線＋障礙規劃直饋 S0 開車＋有效距離不誤重開地圖", passed: ok, detail: "leftTurn=\(leftTurnOK) (steer=\(String(format: "%.2f", cleanPlan.bevSteer))) dodgeRight=\(dodgeRightOK) (shift=\(String(format: "%.1f", dodgePlan.avoidShiftM))m) s0Right=\(s0SteeredRight) noSpuriousMap=\(!spuriousMapReopen)"))
 }
 
 let enc = JSONEncoder()

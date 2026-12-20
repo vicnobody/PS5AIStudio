@@ -4,6 +4,52 @@ import Foundation
 /// Shared verbatim between live `H264HardwareDecoder` (CVPixelBuffer BGRA) and offline Golden-Frame Swift unit tests (`Suite [7/7]`).
 public enum DrivingCVCore {
 
+    public struct BEVRoutePoint: Codable, Equatable, Sendable {
+        public let latM: Double   // Signed lateral meters in ego-car frame (+ = RIGHT of car nose, - = LEFT)
+        public let distM: Double  // Forward longitudinal meters in ego-car frame (+ = AHEAD of car)
+
+        public init(latM: Double, distM: Double) {
+            self.latM = latM
+            self.distM = distM
+        }
+    }
+
+    /// Unified BEV Local Path Plan shared by BOTH the BEV Radar HUD and S0 Driving Controller (`CleanSellCarController`).
+    /// Fuses the exact arrow-compensated minimap cyan GPS polyline (`gpsPoints`) with all live BEV obstacles
+    /// (Depth walls + YOLO vehicles + EgoWorldMemory tracks) into one collision-free planned trajectory & S0 feedback!
+    public struct BEVLocalPlan: Codable, Equatable, Sendable {
+        public let valid: Bool
+        public let gpsPoints: [BEVRoutePoint]
+        public let plannedPoints: [BEVRoutePoint]
+        public let bevSteer: Double         // -1..+1 PurePursuit steer along the obstacle-free planned trajectory
+        public let avoidShiftM: Double      // Signed lateral dodge shift around obstacles (+ right, - left, 0 = on GPS spine)
+        public let minClearanceM: Double    // Closest obstacle clearance along the chosen planned trajectory
+        public let blockedAhead: Bool       // True when even the best BEV candidate has clearance < 1.85m
+
+        public init(
+            valid: Bool,
+            gpsPoints: [BEVRoutePoint],
+            plannedPoints: [BEVRoutePoint],
+            bevSteer: Double,
+            avoidShiftM: Double,
+            minClearanceM: Double,
+            blockedAhead: Bool
+        ) {
+            self.valid = valid
+            self.gpsPoints = gpsPoints
+            self.plannedPoints = plannedPoints
+            self.bevSteer = bevSteer
+            self.avoidShiftM = avoidShiftM
+            self.minClearanceM = minClearanceM
+            self.blockedAhead = blockedAhead
+        }
+
+        public static let empty = BEVLocalPlan(
+            valid: false, gpsPoints: [], plannedPoints: [],
+            bevSteer: 0.0, avoidShiftM: 0.0, minClearanceM: 40.0, blockedAhead: false
+        )
+    }
+
     public struct PurePursuitResult: Sendable, Equatable {
         public let detected: Bool
         public let steer: Double             // -1.0 (left) .. +1.0 (right)
@@ -13,6 +59,7 @@ public enum DrivingCVCore {
         public let curvatureAheadDeg: Double // Max upcoming bend angle (near->far->horizon) for pre-corner braking
         public let arrowHeadingDeg: Double   // Detected minimap player-arrow heading (-180..+180 deg, 0=UP)
         public let lookaheadDistM: Double    // Effective lookahead distance along route in meters
+        public let bevRoutePoints: [BEVRoutePoint] // Ordered car-frame (latM, distM) waypoints extracted from cyan minimap route
 
         public init(
             detected: Bool,
@@ -22,7 +69,8 @@ public enum DrivingCVCore {
             tangentHeadingDeg: Double = 0.0,
             curvatureAheadDeg: Double = 0.0,
             arrowHeadingDeg: Double = 0.0,
-            lookaheadDistM: Double = 10.5
+            lookaheadDistM: Double = 10.5,
+            bevRoutePoints: [BEVRoutePoint] = []
         ) {
             self.detected = detected
             self.steer = steer
@@ -32,6 +80,7 @@ public enum DrivingCVCore {
             self.curvatureAheadDeg = curvatureAheadDeg
             self.arrowHeadingDeg = arrowHeadingDeg
             self.lookaheadDistM = lookaheadDistM
+            self.bevRoutePoints = bevRoutePoints
         }
     }
 
@@ -424,10 +473,18 @@ public enum DrivingCVCore {
         var sumFarX = 0.0, sumFarY = 0.0, cntFar = 0
         var sumHorX = 0.0, sumHorY = 0.0, cntHor = 0
         var sumBroadX = 0.0, sumBroadY = 0.0, cntBroad = 0
+        // 13 ordered BFS distance buckets (each bucket ~3m along the real cyan minimap route -> BEV car-frame polyline!)
+        var bucketX = [Double](repeating: 0.0, count: 13)
+        var bucketY = [Double](repeating: 0.0, count: 13)
+        var bucketCnt = [Int](repeating: 0, count: 13)
         while head < queueX.count {
             let cx = queueX[head], cy = queueY[head]
             head += 1
             let cd = distGrid[cy * ppW + cx]
+            let bIdx = min(12, max(0, cd / 2))
+            bucketX[bIdx] += Double(cx)
+            bucketY[bIdx] += Double(cy)
+            bucketCnt[bIdx] += 1
             if cd <= 2 { sumSeedX += Double(cx); sumSeedY += Double(cy); cntSeed += 1 }
             if cd >= 2 && cd <= 5 { sumTanX += Double(cx); sumTanY += Double(cy); cntTan += 1 }
             if cd >= 4 && cd <= 11 { sumCloseX += Double(cx); sumCloseY += Double(cy); cntClose += 1 }
@@ -490,6 +547,21 @@ public enum DrivingCVCore {
             }
         }
 
+        // Transform the real ordered cyan GPS route buckets into ego-car BEV metric frame (+latM = RIGHT, +distM = AHEAD)
+        let cosA = cos(activeArrowRad)
+        let sinA = sin(activeArrowRad)
+        var bevRoutePoints: [BEVRoutePoint] = []
+        bevRoutePoints.reserveCapacity(13)
+        for b in 0..<13 where bucketCnt[b] > 0 {
+            let mx = bucketX[b] / Double(bucketCnt[b])
+            let my = bucketY[b] / Double(bucketCnt[b])
+            let dxPx = mx - Double(playerX)
+            let dyPx = Double(playerY) - my
+            let latM = (dxPx * cosA - dyPx * sinA) * 1.50
+            let distM = (dxPx * sinA + dyPx * cosA) * 1.50
+            bevRoutePoints.append(BEVRoutePoint(latM: latM, distM: distM))
+        }
+
         return PurePursuitResult(
             detected: true,
             steer: steer,
@@ -498,7 +570,110 @@ public enum DrivingCVCore {
             tangentHeadingDeg: tangentHdgDeg,
             curvatureAheadDeg: curvAheadDeg,
             arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg,
-            lookaheadDistM: lookaheadDistM
+            lookaheadDistM: lookaheadDistM,
+            bevRoutePoints: bevRoutePoints
+        )
+    }
+
+    /// Unified 60Hz BEV Local Path Planner (<0.05ms pure CPU):
+    /// Takes the real arrow-compensated minimap GPS polyline (`gpsPoints` in ego-car meters) AND all live BEV obstacles
+    /// (Depth walls + YOLO cars + EgoWorldMemory tracks), evaluates 11 candidate lateral offsets (`-4.5m..+4.5m`),
+    /// and outputs BOTH the visual planned polyline for the BEV HUD AND the exact obstacle-free steering feedback for S0!
+    public static func planBEVRouteWithObstacles(
+        gpsPoints: [BEVRoutePoint],
+        obstacles: [(latM: Double, distM: Double, halfW: Double)],
+        fallbackSteer: Double = 0.0,
+        prevAvoidShiftM: Double = 0.0
+    ) -> BEVLocalPlan {
+        // Build baseline route polyline: prefer real minimap BEV GPS polyline; if unavailable, synthesize mild fallback arc.
+        let basePoints: [BEVRoutePoint]
+        if gpsPoints.count >= 2 {
+            basePoints = gpsPoints
+        } else {
+            var synth: [BEVRoutePoint] = []
+            for i in 1...10 {
+                let d = Double(i) * 2.8
+                let t = d / 28.0
+                synth.append(BEVRoutePoint(latM: fallbackSteer * 5.0 * t * t, distM: d))
+            }
+            basePoints = synth
+        }
+
+        // Filter relevant forward BEV obstacles (0.8m .. 28m ahead, within ±14m lateral)
+        let activeObs = obstacles.filter { $0.distM >= 0.8 && $0.distM <= 28.0 && abs($0.latM) <= 14.0 }
+        let candidateShifts: [Double] = [0.0, -0.9, 0.9, -1.8, 1.8, -2.7, 2.7, -3.6, 3.6, -4.5, 4.5]
+
+        var bestShift = 0.0
+        var bestCost = Double.infinity
+        var bestMinClear = 40.0
+        var bestPlanned: [BEVRoutePoint] = basePoints
+
+        let carHalfWidthM = 1.05
+        for shift in candidateShifts {
+            var pts: [BEVRoutePoint] = []
+            pts.reserveCapacity(basePoints.count)
+            var minClear = 40.0
+            var obsPenalty = 0.0
+            for (idx, p) in basePoints.enumerated() {
+                // Smooth lateral ramp: 0 at bumper, full `shift` between 4m..22m, gently returns to GPS spine beyond 24m
+                let ramp: Double
+                if p.distM <= 1.0 {
+                    ramp = 0.15
+                } else if p.distM < 18.0 {
+                    ramp = sin(min(1.0, p.distM / 12.0) * Double.pi * 0.5)
+                } else {
+                    ramp = max(0.35, 1.0 - (p.distM - 18.0) / 18.0)
+                }
+                let qLat = p.latM + shift * ramp
+                let qDist = p.distM
+                pts.append(BEVRoutePoint(latM: qLat, distM: qDist))
+
+                guard qDist >= 1.2 && qDist <= 24.0 else { continue }
+                let distWeight = 1.0 / max(0.35, qDist / 10.0)
+                for obs in activeObs {
+                    let dz = abs(qDist - obs.distM)
+                    if dz > 3.8 { continue }
+                    let dx = max(0.0, abs(qLat - obs.latM) - obs.halfW - carHalfWidthM)
+                    let effClear = hypot(dx, max(0.0, dz - 1.6))
+                    if effClear < minClear { minClear = effClear }
+                    if effClear < 0.8 {
+                        obsPenalty += (120.0 + (0.8 - effClear) * 80.0) * distWeight
+                    } else if effClear < 2.2 {
+                        let margin = 2.2 - effClear
+                        obsPenalty += (margin * margin * 18.0) * distWeight
+                    } else if effClear < 3.6 && idx <= 5 {
+                        obsPenalty += (3.6 - effClear) * 1.4
+                    }
+                }
+            }
+            // Prefer hugging the real GPS route (`shift == 0`), and keep temporal smoothness with `prevAvoidShiftM`
+            let routeCost = abs(shift) * 1.65
+            let smoothCost = abs(shift - prevAvoidShiftM) * 0.55
+            let totalCost = obsPenalty + routeCost + smoothCost
+            if totalCost < bestCost {
+                bestCost = totalCost
+                bestShift = shift
+                bestMinClear = minClear
+                bestPlanned = pts
+            }
+        }
+
+        // Compute PurePursuit lookahead steer directly along `bestPlanned` (at ~8..13m ahead)
+        let lookPt: BEVRoutePoint = {
+            if let hit = bestPlanned.first(where: { $0.distM >= 7.5 }) { return hit }
+            return bestPlanned.last ?? BEVRoutePoint(latM: 0.0, distM: 10.0)
+        }()
+        let lookHeadingDeg = atan2(lookPt.latM, max(1.5, lookPt.distM)) * 180.0 / Double.pi
+        let bevSteer = max(-1.0, min(1.0, lookHeadingDeg / 58.0))
+
+        return BEVLocalPlan(
+            valid: gpsPoints.count >= 2 || !activeObs.isEmpty,
+            gpsPoints: gpsPoints,
+            plannedPoints: bestPlanned,
+            bevSteer: bevSteer,
+            avoidShiftM: bestShift,
+            minClearanceM: bestMinClear,
+            blockedAhead: bestMinClear < 1.85
         )
     }
 

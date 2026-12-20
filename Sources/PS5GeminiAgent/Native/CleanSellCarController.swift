@@ -97,6 +97,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let laneAimOffset: Double
         public let laneConfidence: Double
         public let obstacleAvoidShift: Double
+        // Unified BEV Local Path Plan feedback (real minimap GPS polyline + BEV obstacles -> S0 direct feedback!)
+        public let bevPlanValid: Bool
+        public let bevPlanSteer: Double
+        public let bevPlanAvoidShiftM: Double
+        public let bevPlanMinClearanceM: Double
+        public let bevPlanBlockedAhead: Bool
 
         public init(
             nowTs: TimeInterval,
@@ -138,7 +144,12 @@ public final class CleanSellCarController: @unchecked Sendable {
             laneDetected: Bool = false,
             laneAimOffset: Double = 0.0,
             laneConfidence: Double = 0.0,
-            obstacleAvoidShift: Double = 0.0
+            obstacleAvoidShift: Double = 0.0,
+            bevPlanValid: Bool = false,
+            bevPlanSteer: Double = 0.0,
+            bevPlanAvoidShiftM: Double = 0.0,
+            bevPlanMinClearanceM: Double = 40.0,
+            bevPlanBlockedAhead: Bool = false
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -180,6 +191,11 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.laneAimOffset = laneAimOffset
             self.laneConfidence = laneConfidence
             self.obstacleAvoidShift = obstacleAvoidShift
+            self.bevPlanValid = bevPlanValid
+            self.bevPlanSteer = bevPlanSteer
+            self.bevPlanAvoidShiftM = bevPlanAvoidShiftM
+            self.bevPlanMinClearanceM = bevPlanMinClearanceM
+            self.bevPlanBlockedAhead = bevPlanBlockedAhead
         }
     }
 
@@ -196,6 +212,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let holdR1: Bool
         public let tapCircle: Bool
         public let tapL3Horn: Bool
+        public let tapR3Recenter: Bool      // Double-tap R3 pulse to snap GTA 6 driving camera straight forward behind car!
         public let turnSignal: Int          // -1=left blinker, 0=off, +1=right blinker
         public let carGyroYawDeg: Double    // internal vehicle gyroscope heading (-180..+180 deg)
         public let rearViewAnchored: Bool   // rear-of-car reference snapped upon boarding
@@ -219,6 +236,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             holdR1: Bool = false,
             tapCircle: Bool = false,
             tapL3Horn: Bool = false,
+            tapR3Recenter: Bool = false,
             turnSignal: Int = 0,
             carGyroYawDeg: Double = 0.0,
             rearViewAnchored: Bool = false,
@@ -232,7 +250,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
             self.r2 = r2; self.l2 = l2
             self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle
-            self.tapL3Horn = tapL3Horn; self.turnSignal = turnSignal
+            self.tapL3Horn = tapL3Horn; self.tapR3Recenter = tapR3Recenter; self.turnSignal = turnSignal
             self.carGyroYawDeg = carGyroYawDeg; self.rearViewAnchored = rearViewAnchored
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
@@ -329,12 +347,26 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var lastMapRequestAt: TimeInterval = -999.0
     private var lastCircleMenuEscapeAt: TimeInterval = -999.0
     private var circleMenuHoldUntil: TimeInterval = 0
-    // Internal Vehicle Gyroscope + Rear-View Anchor + Turn Signal + Front-Car Horn (zero blind (R) camera spinning!)
+    // Internal Vehicle Gyroscope + Rear-View Anchor + Turn Signal + Front-Car Horn + Double-Tap R3 Forward Camera Recenter
     private var carGyroYawDeg: Double = 0.0
     private var rearViewAnchored: Bool = false
     private var lastHornAt: TimeInterval = -999.0
     private var hornHoldUntil: TimeInterval = 0.0
+    private var r3DoubleTapStartedAt: TimeInterval = -999.0
+    private var lastR3RecenterAt: TimeInterval = -999.0
+    private var carGyroYawAtLastRecenter: Double = 0.0
     private var engineConfirmedRunning: Bool = false
+
+    private func triggerR3ForwardRecenter(nowTs: TimeInterval) {
+        r3DoubleTapStartedAt = nowTs
+        lastR3RecenterAt = nowTs
+        carGyroYawAtLastRecenter = carGyroYawDeg
+    }
+
+    private func isR3DoubleTapPulseActive(nowTs: TimeInterval) -> Bool {
+        let dtR3 = nowTs - r3DoubleTapStartedAt
+        return (dtR3 >= 0.0 && dtR3 < 0.09) || (dtR3 >= 0.18 && dtR3 < 0.27)
+    }
 
     public init() {}
 
@@ -398,6 +430,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         rearViewAnchored = false
         lastHornAt = -999.0
         hornHoldUntil = 0.0
+        r3DoubleTapStartedAt = -999.0
+        lastR3RecenterAt = -999.0
+        carGyroYawAtLastRecenter = 0.0
         engineConfirmedRunning = false
         postReverseEscapeUntil = 0
         lastReverseEndedAt = -999.0
@@ -1129,6 +1164,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         rearViewAnchored = false
         lastHornAt = -999.0
         hornHoldUntil = 0.0
+        r3DoubleTapStartedAt = -999.0
+        lastR3RecenterAt = -999.0
+        carGyroYawAtLastRecenter = 0.0
         engineConfirmedRunning = false
         postReverseEscapeUntil = 0
         lastReverseEndedAt = -999.0
@@ -1156,10 +1194,12 @@ public final class CleanSellCarController: @unchecked Sendable {
         // EXCEPT when we JUST arrived within <= 35m of the spray shop (GTA 6 clears the teal line right outside the bay!).
         // Also guard against carjack NPC pull-out (`!standingOut && onFootConfirmAcc < 0.15`) so VLMMapSearch
         // NEVER pauses the AI while an angry driver is dragging Jason out of the car (`v46` fix)!
-        // Require genuine GPS route (`purePursuitDetected` spline OR `gpsDetected` + active numeric distance readout);
-        // never let a stray cyan minimap icon (`gpsDetected=true` with `gpsDistanceMeters=nil`) suppress Pay 'n' Spray search!
-        let hasRoute = input.purePursuitDetected || (input.gpsDetected && input.gpsDistanceMeters != nil)
+        // Require genuine GPS route (`purePursuitDetected` spline OR live on-screen numeric distance readout);
+        // never let a stray cyan minimap icon (`gpsDetected=true` with `gpsDistanceMeters=nil`) suppress Pay 'n' Spray search,
+        // AND never spuriously reopen the map mid-drive when a real `gpsDistanceMeters` (e.g. 515m) is already active on HUD!
         let distNow = input.gpsDistanceMeters ?? 9999.0
+        let hasActiveDistance = (distNow > 1.0 && distNow < 4000.0)
+        let hasRoute = input.purePursuitDetected || hasActiveDistance
         let justArrivedNearShop = (distNow > 1.0 && distNow <= 35.0)
         let safeSeatedForMap = !standingOut && onFootConfirmAcc < 0.15 && (drivingClearAcc >= 0.8 || (input.nowTs - phaseStartedAt) >= 3.0)
         var needMapNow = false
@@ -1179,6 +1219,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         if !rearViewAnchored {
             rearViewAnchored = true
             carGyroYawDeg = input.purePursuitDetected ? input.purePursuitArrowDeg : 0.0
+            // Snap GTA 6 driving camera straight forward behind the rear bumper upon entering drive!
+            triggerR3ForwardRecenter(nowTs: input.nowTs)
         }
         if !reverseActive && input.motionEnergy >= 0.020 {
             drivingClearAcc += dt
@@ -1214,6 +1256,8 @@ public final class CleanSellCarController: @unchecked Sendable {
                 reversePeakMotion = 0.0
                 postReverseEscapeUntil = input.nowTs + (alignedWithGPSNow ? 0.5 : (input.purePursuitDetected ? 1.0 : 2.2))
                 lastReverseEndedAt = input.nowTs
+                // Double-tap R3 right after reverse/K-turn finishes so camera immediately aligns straight forward!
+                triggerR3ForwardRecenter(nowTs: input.nowTs)
             } else if el < revPhaseEnd {
                 let revL2: UInt8 = (consecutiveFailedReverses >= 2) ? 195 : 185
                 // Integrate reverse yaw into internal gyroscope (reversing with +lx swings nose LEFT -> negative yaw)
@@ -1460,16 +1504,21 @@ public final class CleanSellCarController: @unchecked Sendable {
         let leftWallBlocked = leftNoAsphalt || input.depthOpenL < 0.30 || (closeForwardWall && (input.depthOpenL < 0.44 || depthGap >= 0.14))
         let rightWallBlocked = rightNoAsphalt || input.depthOpenR < 0.30 || (closeForwardWall && (input.depthOpenR < 0.44 || depthGap <= -0.14))
 
+        // Unified BEV-to-S0 Feedback: fuse real BEV obstacle-avoidance shift & planned curve directly into S0!
+        let bevAvoidActive = input.bevPlanValid && abs(input.bevPlanAvoidShiftM) >= 0.35
+        let bevFeedbackShift: Double = input.bevPlanValid
+            ? max(-0.48, min(0.48, (input.bevPlanAvoidShiftM / 4.5) * 0.44))
+            : 0.0
         let targetSteer: Double
         var roadVetoUsed = false
         var directPureLawSteer = false
         if inPostReverseEscape {
             if hasActiveGPS && input.depthOpenC >= 0.45 {
-                targetSteer = max(-0.88, min(0.88, gpsLookahead * 0.68 + roadSteer * 0.18 + depthBias * 0.14))
+                targetSteer = max(-0.88, min(0.88, gpsLookahead * 0.68 + roadSteer * 0.18 + depthBias * 0.14 + bevFeedbackShift * 0.50))
             } else {
                 let openCombo = (abs(roadGap) >= 0.12) ? (roadSteer * 0.50 + depthBias * 0.35) : (depthBias * 0.58)
                 let roadAssist = hasActiveGPS ? (gpsLookahead * 0.25) : (input.minimapRoadSteerX * 0.30)
-                targetSteer = max(-0.85, min(0.85, openCombo + roadAssist))
+                targetSteer = max(-0.85, min(0.85, openCombo + roadAssist + bevFeedbackShift * 0.50))
             }
         } else if needUTurn {
             let uDir: Double = (input.roadOpenR >= input.roadOpenL) ? 0.98 : -0.98
@@ -1481,16 +1530,16 @@ public final class CleanSellCarController: @unchecked Sendable {
             if sideBlocked {
                 roadVetoUsed = leftNoAsphalt || rightNoAsphalt
                 let escapeBias = roadVetoUsed ? (roadSteer * 0.65 + depthBias * 0.25) : (depthBias * 0.62)
-                targetSteer = max(-0.85, min(0.85, escapeBias + gpsAssist * 0.25))
+                targetSteer = max(-0.85, min(0.85, escapeBias + gpsAssist * 0.25 + bevFeedbackShift * 0.45))
             } else {
-                targetSteer = max(-0.85, min(0.85, input.turnBannerSteer * 0.64 + gpsAssist + depthBias * 0.12))
+                targetSteer = max(-0.85, min(0.85, input.turnBannerSteer * 0.64 + gpsAssist + depthBias * 0.12 + bevFeedbackShift * 0.40))
             }
         } else if hasPreBanner {
             let base = hasActiveGPS ? gpsLookahead : input.minimapRoadSteerX
             let sideBlocked = (input.turnBannerSteer < -0.35 && leftWallBlocked)
                 || (input.turnBannerSteer > 0.35 && rightWallBlocked)
             let preBias = sideBlocked ? 0.0 : (input.turnBannerSteer * 0.16)
-            targetSteer = max(-0.80, min(0.80, base * 0.62 + preBias + roadSteer * 0.18 + depthBias * 0.14))
+            targetSteer = max(-0.80, min(0.80, base * 0.62 + preBias + roadSteer * 0.18 + depthBias * 0.14 + bevFeedbackShift * 0.55))
         } else if hasActiveGPS {
             let gpsBoosted = input.purePursuitDetected
                 ? max(-1.0, min(1.0, gpsLookahead))
@@ -1501,28 +1550,34 @@ public final class CleanSellCarController: @unchecked Sendable {
             let openAhead = input.depthOpenC >= 0.42
             if asphaltVeto {
                 roadVetoUsed = true
-                targetSteer = max(-0.88, min(0.88, roadSteer * 0.78 + depthBias * 0.18 + esc))
+                targetSteer = max(-0.88, min(0.88, roadSteer * 0.78 + depthBias * 0.18 + esc + bevFeedbackShift * 0.45))
             } else if gpsIntoWall {
-                targetSteer = max(-0.85, min(0.85, depthBias * 0.45 + roadSteer * 0.30 + gpsBoosted * 0.20 + esc))
+                targetSteer = max(-0.85, min(0.85, depthBias * 0.45 + roadSteer * 0.30 + gpsBoosted * 0.20 + esc + bevFeedbackShift * 0.45))
             } else if hasRichCte && openAhead {
-                // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE (zero attenuation, zero extra LPF phase lag!)
-                // + drop-in FSD lane aim & nearby-obstacle avoidance shift (unchanged S0 dynamics!)
+                // Full-authority Smith-Predictor Pure Pursuit + Stanley CTE + Unified BEV Obstacle-Avoidance Feedback!
                 directPureLawSteer = true
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.15) : 0.0
-                targetSteer = max(-1.0, min(1.0, gpsBoosted + corridorShift + roadBlend + esc + depthBias * 0.05))
+                let baseSteer = bevAvoidActive
+                    ? (gpsBoosted * 0.62 + input.bevPlanSteer * 0.38 + bevFeedbackShift * 0.45)
+                    : (gpsBoosted + bevFeedbackShift * 0.35)
+                targetSteer = max(-1.0, min(1.0, baseSteer + corridorShift + roadBlend + esc + depthBias * 0.05))
             } else {
                 let roadBlend = (abs(roadGap) >= 0.12) ? (roadSteer * 0.24) : 0.0
+                let bevBlended = input.bevPlanValid
+                    ? (gpsBoosted * 0.68 + input.bevPlanSteer * 0.32 + bevFeedbackShift * 0.50)
+                    : gpsBoosted
                 targetSteer = openAhead
-                    ? max(-0.90, min(0.90, gpsBoosted * 0.72 + corridorShift + roadBlend + esc + input.minimapRoadSteerX * 0.08 + depthBias * 0.08))
-                    : max(-0.90, min(0.90, gpsBoosted * 0.46 + corridorShift + roadBlend + esc + depthBias * 0.32))
+                    ? max(-0.90, min(0.90, bevBlended * 0.76 + corridorShift + roadBlend + esc + input.minimapRoadSteerX * 0.08 + depthBias * 0.08))
+                    : max(-0.90, min(0.90, bevBlended * 0.50 + corridorShift + roadBlend + esc + depthBias * 0.32))
             }
         } else {
             let esc = (input.wantedStars >= 1 && input.policeZoneRatio >= 0.025) ? (input.policeEscapeSteerX * 0.30) : 0.0
             let openAhead = input.depthOpenC >= 0.45
             let roadBlend = (abs(roadGap) >= 0.10) ? (roadSteer * 0.35) : 0.0
+            let bevAssist = input.bevPlanValid ? (input.bevPlanSteer * 0.32 + bevFeedbackShift * 0.55) : 0.0
             targetSteer = openAhead
-                ? max(-0.88, min(0.88, input.minimapRoadSteerX * 0.58 + corridorShift + roadBlend + esc + depthBias * 0.14))
-                : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.32 + corridorShift + roadBlend + esc + depthBias * 0.42))
+                ? max(-0.88, min(0.88, input.minimapRoadSteerX * 0.54 + bevAssist + corridorShift + roadBlend + esc + depthBias * 0.14))
+                : max(-0.88, min(0.88, input.minimapRoadSteerX * 0.30 + bevAssist + corridorShift + roadBlend + esc + depthBias * 0.42))
         }
 
         if directPureLawSteer {
@@ -1594,6 +1649,10 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             r2Cmd = abs(smoothedSteer) > 0.35 ? 102 : 118
         }
+        // Proactive BEV obstacle speed cap when planned trajectory clearance is tight (< 1.85m)
+        if input.bevPlanValid && input.bevPlanBlockedAhead && l2Cmd == 0 {
+            r2Cmd = min(r2Cmd, 78)
+        }
         lastDriveR2 = r2Cmd
         lastDriveL2 = l2Cmd
 
@@ -1650,18 +1709,27 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             guideTag = "小地圖+柏油CV"
         }
+        // Periodic / post-corner double-tap R3 forward camera calibration (never spams, >= 4.5s cooldown)
+        if abs(carGyroYawDeg - carGyroYawAtLastRecenter) >= 42.0
+            && (input.nowTs - lastR3RecenterAt) >= 4.5
+            && !reverseActive {
+            triggerR3ForwardRecenter(nowTs: input.nowTs)
+        }
+        let r3RecenterNow = isR3DoubleTapPulseActive(nowTs: input.nowTs)
         let signalTag = turnSignalNow < 0 ? "◀" : (turnSignalNow > 0 ? "▶" : "")
         let hornTag = hornNow ? "📢" : ""
+        let r3Tag = r3RecenterNow ? "🎯R3回正" : ""
 
         return Output(
             lx: steerInt, ly: 0, rx: 0, ry: 0,
             r2: r2Cmd, l2: l2Cmd,
             tapL3Horn: hornNow,
+            tapR3Recenter: r3RecenterNow,
             turnSignal: turnSignalNow,
             carGyroYawDeg: carGyroYawDeg,
             rearViewAnchored: rearViewAnchored,
             phase: .driveToDropOff,
-            statusZh: "🚗 [Clean] \(signalTag)\(hornTag)駛往投放點（\(guideTag)・陀螺\(Int(carGyroYawDeg))°・油門=\(r2Cmd)）",
+            statusZh: "🚗 [Clean] \(signalTag)\(hornTag)\(r3Tag)駛往投放點（\(guideTag)・陀螺\(Int(carGyroYawDeg))°・油門=\(r2Cmd)）",
             requestMapDropOff: needMapNow,
             isInVehicle: true
         )
