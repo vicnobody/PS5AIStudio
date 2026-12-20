@@ -366,6 +366,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var circleMenuHoldUntil: TimeInterval = 0
     private var lastSeatSwitchAt: TimeInterval = -999.0
     private var seatSwitchHoldUntil: TimeInterval = 0
+    private var triedSeatSwitchFallback: Bool = false
     // Internal Vehicle Gyroscope + Rear-View Anchor + Turn Signal + Front-Car Horn + Double-Tap R3 Forward Camera Recenter
     private var carGyroYawDeg: Double = 0.0
     private var rearViewAnchored: Bool = false
@@ -1074,6 +1075,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         engineHotwireStartedAt = 0
         engineProbeFailures = 0
         didMidDriveHotwireRecovery = false
+        triedSeatSwitchFallback = false
         inCarConfirmAcc = 2.0
         onFootConfirmAcc = 0
     }
@@ -1200,6 +1202,22 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
         if probeReverseNow && probeEl >= 0.85 {
             engineProbeFailures += 1
+            if engineProbeFailures == 2 && !triedSeatSwitchFallback && sweetSpotHoldSec < 0.1 {
+                // Curb-side boarding often places protagonist in the passenger seat ("換座位 →")!
+                // If Stage-2 hotwire found zero glow, tap D-Pad Right once to slide into the driver's seat before abandoning!
+                triedSeatSwitchFallback = true
+                lastSeatSwitchAt = input.nowTs
+                seatSwitchHoldUntil = input.nowTs + 0.22
+                doorSettleUntil = input.nowTs + 0.95
+                engineProbeStartedAt = 0
+                engineProbeMovingAcc = 0
+                engineProbeTriedReverse = false
+                return Output(
+                    tapDpadRight: true, phase: .startEngine,
+                    statusZh: "💺 [Clean] 進退未動且無點火環（疑似副駕座）→ 按十字鍵右(→)滑入駕駛座再試發動",
+                    isInVehicle: true
+                )
+            }
             if engineProbeFailures >= 3 {
                 // Truly immobilized / wedged vehicle after 2 full hotwire retries -> exit via △ and pick another car
                 phase = .findCar

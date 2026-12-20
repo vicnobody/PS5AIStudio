@@ -6129,8 +6129,9 @@ public final class NativePS5StudioModel: ObservableObject {
                     req.recognitionLanguages = ["zh-Hant", "en-US"]
                     req.usesLanguageCorrection = false
                     req.minimumTextHeight = 0.014
-                    // Bottom band (Vision bottom-up y=0.08..0.38 -> screen y=62%..92%): catches `△ 複製鑰匙` / `□ 破窗` AND vehicle name!
-                    req.regionOfInterest = CGRect(x: 0.10, y: 0.08, width: 0.80, height: 0.30)
+                    // Bottom band (Vision bottom-up y=0.01..0.37 -> screen y=63%..99%, x=8%..100%):
+                    // Catches bottom-left `△ 複製鑰匙` / `□ 破窗` AND bottom-right `換座位 →` & vehicle names!
+                    req.regionOfInterest = CGRect(x: 0.08, y: 0.01, width: 0.92, height: 0.36)
                     let handler = VNImageRequestHandler(cvPixelBuffer: pbDoor, orientation: .up, options: [:])
                     try? handler.perform([req])
                     let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }

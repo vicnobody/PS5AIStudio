@@ -2594,6 +2594,27 @@ do {
     results.append(TestRes(id: "C56", title: "夜間暗車 YOLO 漏檢保護：VLM 回報 [driving] 立刻確認已入座切入發動駕駛（絕不誤推步行左搖桿後棄車）", passed: enteredStartEngine, detail: "enteredStartEngine=\(enteredStartEngine)"))
 }
 
+// =========================================================================
+// C57: Curb-Side Passenger-Seat Auto-Recovery Fallback (First Motionless Probe Taps dpad_right)
+// =========================================================================
+do {
+    let ctrl = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var tappedRight = false
+    for i in 0..<140 {
+        let o = ctrl.step(CleanSellCarController.Input(
+            nowTs: Double(i) * 0.1, dt: 0.1, vehicles: [ego],
+            characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "[driving] 車內", ocrLines: [], depthOpenL: 0.50, depthOpenC: 0.80, depthOpenR: 0.50,
+            frontCollisionRisk: false, motionEnergy: 0.002, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: nil, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false
+        ))
+        if o.tapDpadRight { tappedRight = true; break }
+    }
+    results.append(TestRes(id: "C57", title: "人行道側上車誤坐副駕保底：首次油門+倒車皆未動自動補按十字鍵右(→)滑進駕駛座", passed: tappedRight, detail: "tappedRight=\(tappedRight)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
