@@ -6261,7 +6261,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 hasLadderHint: lastANE.allOCRTexts.contains(where: { $0.contains("梯") || $0.contains("攀爬") })
                     || localMetaObservation.contains("梯子")
                     || localMetaObservation.contains("爬梯"),
-                gpsWaypointX: lastANE.gpsWaypointX
+                gpsWaypointX: lastANE.gpsWaypointX,
+                skyRatio: liveCV.skyRatio
             ))
             lx = cleanOut.lx
             ly = cleanOut.ly

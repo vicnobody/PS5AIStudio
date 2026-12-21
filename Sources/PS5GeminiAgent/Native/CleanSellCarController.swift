@@ -116,6 +116,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let hasLadderHint: Bool
         // C77: 3D floating Pay 'n' Spray garage-door waypoint horizontal screen X (0.0..1.0)
         public let gpsWaypointX: Double?
+        // C78: Upper-mid sky/cloud coverage (0.0..1.0) to separate sky-staring (>=0.72) from ground-staring (<0.45)
+        public let skyRatio: Double
 
         public init(
             nowTs: TimeInterval,
@@ -171,7 +173,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             waterPct: Double = 0.0,
             waterAheadHazard: Bool = false,
             hasLadderHint: Bool = false,
-            gpsWaypointX: Double? = nil
+            gpsWaypointX: Double? = nil,
+            skyRatio: Double = 0.0
         ) {
             self.nowTs = nowTs
             self.dt = dt
@@ -227,6 +230,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.waterAheadHazard = waterAheadHazard
             self.hasLadderHint = hasLadderHint
             self.gpsWaypointX = gpsWaypointX
+            self.skyRatio = skyRatio
         }
     }
 
@@ -782,7 +786,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             return Output(
                 tapSquare: pulseSquare,
                 phase: phase,
-                statusZh: String(format: "🥊 [Clean] 偵測搶車/警察拉人 □ 掙脫 QTE → 15Hz 狂按 □ (%.1fs・粉紅=%.1f%%)", squareQTEElapsed, input.squarePinkRatio * 100.0),
+                statusZh: String(format: "🥊 [Clean] 偵測搶車/警察拉人 □ 掙脫 QTE → 15Hz 狂按 □ (%.1fs・□訊號=%.1f%%)", squareQTEElapsed, input.squarePinkRatio * 100.0),
                 isInVehicle: (phase == .driveToDropOff && !standingOut),
                 isLockpicking: true,
                 isSquareQTEActive: true,
@@ -901,9 +905,10 @@ public final class CleanSellCarController: @unchecked Sendable {
             && ((!standingOut && vlmDrv && inCarConfirmAcc >= 0.25)
                 || (!standingOut && egoCar && inCarConfirmAcc >= 0.65))
         if confirmedSeated {
-            let boardingSettle: Double = (input.wantedStars >= 1) ? 1.35 : 2.2
-            enterStartEngine(nowTs: input.nowTs, settleSec: (input.nowTs < boardingWaitUntil ? boardingSettle : 0.25))
-            return Output(phase: .startEngine, statusZh: "🚗 [Clean] 已確認入座車內 → 測試發動引擎", isInVehicle: true)
+            let hasPoliceThreat = input.wantedStars >= 1 || input.ocrLines.contains(where: { $0.contains("投降") })
+            let boardingSettle: Double = hasPoliceThreat ? 0.50 : 2.2
+            enterStartEngine(nowTs: input.nowTs, settleSec: (input.nowTs < boardingWaitUntil ? boardingSettle : (hasPoliceThreat ? 0.10 : 0.25)))
+            return Output(phase: .startEngine, statusZh: hasPoliceThreat ? "🚨🚗 [Clean] 通緝急逃入座 → 立即全力踩油門脫離警察！" : "🚗 [Clean] 已確認入座車內 → 測試發動引擎", isInVehicle: true)
         }
         // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car!
         if input.nowTs >= walkAwayUntil && !standingOut && (vlmDrv || egoCar) && !Self.hasLockedDoorPrompt(input.ocrLines) {
@@ -964,19 +969,19 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // C72: Auto-level sky-pitched camera (e.g. after lockpick abort or overpass so Depth3D reads C>=96% + one side>=95% sky
-        // or VLM sees "天空/藍天/太陽/白雲" with zero visible vehicles -> pitch R-stick DOWN to restore street-level horizon!)
+        // C72 + C78: Auto-level sky-pitched camera (using direct upper-mid skyRatio >= 0.72 + VLM sky observation)
+        // so Jason NEVER runs around staring up at white clouds & power lines blind to parked cars!
         if input.nowTs < cameraPitchDownUntil {
             return Output(
-                lx: 0, ly: -22000, rx: 0, ry: 24000,
+                lx: 0, ly: -22000, rx: 0, ry: 28000,
                 holdCross: false, phase: .findCar,
-                statusZh: "📷 [Clean] 偵測鏡頭仰視天空 → 下壓右搖桿(R)回正路面水平視角",
+                statusZh: "📷 [Clean] 偵測鏡頭仰視天空 (sky=\(Int((input.skyRatio * 100).rounded()))%) → 下壓右搖桿(R)回正路面水平視角",
                 intentStage: .exploreFindCar
             )
         }
-        // C75: Also catch bright cloudy white-sky pitch-up (`L>=0.82 && C>=0.85 && R>=0.82 && !characterDetected && vehicles.isEmpty`)!
         let lookingAtSky = input.vehicles.isEmpty && (
-            (input.depthOpenC >= 0.96 && max(input.depthOpenL, input.depthOpenR) >= 0.95)
+            input.skyRatio >= 0.72
+            || (input.depthOpenC >= 0.96 && max(input.depthOpenL, input.depthOpenR) >= 0.95)
             || (!input.characterDetected && input.depthOpenL >= 0.82 && input.depthOpenC >= 0.85 && input.depthOpenR >= 0.82)
             || input.vlmObservation.contains("天空")
             || input.vlmObservation.contains("藍天")
@@ -986,13 +991,15 @@ public final class CleanSellCarController: @unchecked Sendable {
         )
         if lookingAtSky {
             skyLookAcc += dt
-            if skyLookAcc >= 1.2 {
+            if skyLookAcc >= 0.75 {
                 skyLookAcc = 0
-                cameraPitchDownUntil = input.nowTs + 0.45
+                groundLookAcc = 0
+                avoidWallUntil = 0
+                cameraPitchDownUntil = input.nowTs + 0.65
                 return Output(
-                    lx: 0, ly: -22000, rx: 0, ry: 24000,
+                    lx: 0, ly: -22000, rx: 0, ry: 28000,
                     holdCross: false, phase: .findCar,
-                    statusZh: "📷 [Clean] 偵測鏡頭仰視天空 → 下壓右搖桿(R)回正路面水平視角",
+                    statusZh: "📷 [Clean] 偵測鏡頭仰視天空 (sky=\(Int((input.skyRatio * 100).rounded()))%) → 下壓右搖桿(R)回正路面水平視角",
                     isInWater: lastIsInWater,
                     ladderDetected: lastLadderDetected,
                     intentStage: .exploreFindCar
@@ -1299,9 +1306,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         }
         if input.nowTs < avoidWallUntil {
             lastAvoidWallEndedAt = input.nowTs
-            // C70: Universal downward-pitch camera recovery with smooth decay (immune to 1-frame flickers) & empirically proven
-            // full lift strength (`ry = -28000` for `1.0s` restores 90° straight-down -> street horizon in one shot!).
-            let looksPitchedDown = input.vehicles.isEmpty && (
+            // C70 + C78: Universal downward-pitch camera recovery — STRICTLY GUARDED by `skyRatio < 0.45`
+            // so bright white clouds (`depthC < 0.34, skyRatio = 0.84`) NEVER trigger an upward `ry = -28000` zenith feedback loop!
+            let looksPitchedDown = input.vehicles.isEmpty && input.skyRatio < 0.45 && (
                 input.depthOpenC < 0.34
                 || (input.depthOpenC < 0.42 && input.depthOpenL < 0.42 && input.depthOpenR < 0.42)
             )
@@ -1463,8 +1470,19 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // 3a: Wait calmly for door-closing animation (zero premature R2/R-stick!)
+        // C78: 1★ Anti-Hotwire Fast Escape — when cops are chasing/pulling us out (wantedStars >= 1 or OCR "投降"),
+        // carjacked vehicles are almost always ALREADY running! Floor high-power R2=225 immediately and transition after 0.18s motion!
+        let policeUrgent = input.wantedStars >= 1 || input.ocrLines.contains(where: { $0.contains("投降") })
+
+        // 3a: Wait calmly for door-closing animation (shortened to <=0.50s under police threat!)
         if input.nowTs < doorSettleUntil {
+            if policeUrgent {
+                return Output(
+                    r2: 225, phase: .startEngine,
+                    statusZh: "🚨🚗 [Clean] 警察逼近！入座同步全油門逃離 (\(String(format: "%.1fs", doorSettleUntil - input.nowTs)))",
+                    isInVehicle: true
+                )
+            }
             return Output(
                 phase: .startEngine,
                 statusZh: "🚗 [Clean] 等待入座關門（剩 \(String(format: "%.1fs", doorSettleUntil - input.nowTs))）",
@@ -1533,14 +1551,15 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             engineProbeMovingAcc = max(0, engineProbeMovingAcc - dt * 0.5)
         }
-        if engineProbeMovingAcc >= 0.38 {
+        let confirmMoveThreshold: Double = policeUrgent ? 0.18 : 0.38
+        if engineProbeMovingAcc >= confirmMoveThreshold {
             // Physically verified the vehicle moved under throttle/reverse -> ENGINE IS RUNNING!
             enterDriveToDropOff(nowTs: input.nowTs, startWithReverse: probeReverseNow, openL: input.depthOpenL, openR: input.depthOpenR)
             return Output(
-                r2: probeReverseNow ? 0 : 122,
-                l2: probeReverseNow ? 155 : 0,
+                r2: probeReverseNow ? 0 : (policeUrgent ? 225 : 122),
+                l2: probeReverseNow ? (policeUrgent ? 215 : 155) : 0,
                 phase: .driveToDropOff,
-                statusZh: "🚗 [Clean] 物理確認引擎已發動 → 開始穩健駕車前往投放點",
+                statusZh: policeUrgent ? "🚨🚗 [Clean] 通緝車輛已發動 → 全油門突圍甩警！" : "🚗 [Clean] 物理確認引擎已發動 → 開始穩健駕車前往投放點",
                 isInVehicle: true
             )
         }
@@ -1607,14 +1626,18 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Execute gentle probe: reverse out if front is blocked by a parked van/guardrail, otherwise gentle gas!
+        // Execute gentle probe (or FULL escape throttle under 1★ police threat!):
         let probeSteer: Int16 = probeReverseNow ? (input.depthOpenR >= input.depthOpenL ? -22000 : 22000) : 0
+        let probeR2: UInt8 = probeReverseNow ? 0 : (policeUrgent ? 225 : 135)
+        let probeL2: UInt8 = probeReverseNow ? (policeUrgent ? 215 : 165) : 0
         return Output(
             lx: probeSteer,
-            r2: probeReverseNow ? 0 : 135,
-            l2: probeReverseNow ? 165 : 0,
+            r2: probeR2,
+            l2: probeL2,
             phase: .startEngine,
-            statusZh: probeReverseNow ? "🚗 [Clean] 倒車測試引擎 (\(String(format: "%.1f", probeEl))s)" : "🚗 [Clean] 油門測試引擎 (\(String(format: "%.1f", probeEl))s)",
+            statusZh: policeUrgent
+                ? (probeReverseNow ? "🚨🚗 [Clean] 警察逼近！全力倒車突圍 (\(String(format: "%.1f", probeEl))s)" : "🚨🚗 [Clean] 警察逼近！全力踩油門脫離 (\(String(format: "%.1f", probeEl))s)")
+                : (probeReverseNow ? "🚗 [Clean] 倒車測試引擎 (\(String(format: "%.1f", probeEl))s)" : "🚗 [Clean] 油門測試引擎 (\(String(format: "%.1f", probeEl))s)"),
             isInVehicle: true
         )
     }

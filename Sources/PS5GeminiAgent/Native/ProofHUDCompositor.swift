@@ -280,10 +280,20 @@ public enum ProofHUDCompositor {
                     width: max(4, CGFloat(obs.w) * rect.width),
                     height: max(4, CGFloat(obs.h) * rect.height)
                 )
-                let isVehicle = obs.source == "YOLO+DEPTH"
-                    || ["CAR", "TRUCK", "BUS", "MOTORCYCLE", "VEHICLE", "VEHICLE/OBS"].contains(obs.label.uppercased())
+                let upperLabel = obs.label.uppercased()
+                let isPerson = upperLabel.contains("PERSON") || upperLabel.contains("PEDESTRIAN") || upperLabel.contains("HUMAN")
+                let isVehicle = !isPerson && (obs.source == "YOLO+DEPTH"
+                    || ["CAR", "TRUCK", "BUS", "MOTORCYCLE", "VEHICLE", "VEHICLE/OBS"].contains(upperLabel))
                 ctx.saveGState()
-                if isVehicle {
+                if isPerson {
+                    // Pedestrians / Cops: distinct amber/magenta box so they are NEVER mislabeled as [CAR BOX]!
+                    let pedCol = obs.threat == "RED" ? rgba(1.0, 0.25, 0.55, 0.96) : rgba(1.0, 0.78, 0.20, 0.94)
+                    ctx.setFillColor(pedCol.copy(alpha: 0.14) ?? pedCol)
+                    ctx.fill(box)
+                    ctx.setStrokeColor(pedCol)
+                    ctx.setLineWidth(2.2)
+                    ctx.stroke(box)
+                } else if isVehicle {
                     // Vehicles: crisp solid-bordered bounding box + corner brackets!
                     let vehCol = obs.threat == "RED" ? col : rgba(0.20, 0.92, 0.96, 0.95)
                     ctx.setFillColor(vehCol.copy(alpha: 0.14) ?? vehCol)
@@ -349,7 +359,7 @@ public enum ProofHUDCompositor {
                 }
                 ctx.restoreGState()
 
-                let srcTag = isVehicle ? "[CAR BOX]" : "[WALL SHAPE]"
+                let srcTag = isPerson ? "[PERSON]" : (isVehicle ? "[CAR BOX]" : "[WALL SHAPE]")
                 let ttcStr = obs.ttcSeconds.map { $0 < 8.0 ? String(format: " TTC:%.1fs", $0) : "" } ?? ""
                 let tag = String(format: "%@ %.1fm %@%@", obs.label, obs.distM, srcTag, ttcStr)
                 let labelY = max(rect.minY + 28, box.minY - 15)
@@ -385,7 +395,7 @@ public enum ProofHUDCompositor {
         // Pulsing Center Alert Banners for □ Struggle QTE / In-Water / Ladder Awareness
         var alertY = rect.minY + 34
         if ov.squareQTEActive {
-            drawText(String(format: "🥊 [QTE] 搶車/警察掙脫 □ 連按中！(15Hz・粉紅=%.1f%%)", ov.squarePinkRatio * 100.0),
+            drawText(String(format: "🥊 [QTE] 搶車/警察掙脫 □ 連按中！(15Hz・□訊號=%.1f%%)", ov.squarePinkRatio * 100.0),
                      at: CGPoint(x: rect.midX - 185, y: alertY),
                      size: 12.5, bold: true, color: rgba(1, 1, 1, 1),
                      bgColor: rgba(0.85, 0.10, 0.55, 0.92), borderColor: rgba(1, 0.8, 0.95, 1), ctx: ctx)

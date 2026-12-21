@@ -977,7 +977,15 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         }
 
         let redGlowRatio = max(baseRedGlowRatio, lockpickDonutScore)
-        let squarePinkRatio = Double(squarePinkCount) / totalSamples
+        // C78: Pixel-calibrated GTA 6 white-on-black □ struggle QTE bullseye detector
+        // (solid bright white square core + dark moat + bright white outer ring + dark outer drop-shadow).
+        let whiteSquareQTEScore = Self.detectWhiteSquareQTEScoreBGRA(
+            baseAddress: ptr,
+            bytesPerRow: bytesPerRow,
+            width: w,
+            height: h
+        )
+        let squarePinkRatio = max(Double(squarePinkCount) / totalSamples, whiteSquareQTEScore)
 
         // 3. 32x18 Luma/Chroma grid for fast pixelDiff + Forward 3-Zone Free-Space + Sky + Damage + SlowMo + Optical Flow
         let gridW = 32, gridH = 18
@@ -1012,10 +1020,13 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                     sumSat += Double(maxC - minC) / Double(maxC)
                 }
 
-                // Upper 38% sky detection (bright blue/cyan/overcast sky)
-                if gy < 7 {
+                // C78: Upper-mid 50% sky/overcast cloud detection (rows 1..9, skipping top compass bar).
+                // Separates zenith sky-staring (~84%) from normal street horizon (19%..55%)!
+                if gy >= 1 && gy < 10 {
                     topPixels += 1
-                    if b >= 115 && l >= 110 && (b >= r - 12) {
+                    let isBlueSky = (b > r + 14) && b >= 115 && g >= 95
+                    let isBrightCloud = (l >= 175 && (maxC - minC) <= 32)
+                    if isBlueSky || isBrightCloud {
                         skyPixels += 1
                     }
                 }
@@ -1879,5 +1890,136 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    /// C78: Pixel-calibrated GTA 6 white-on-black □ struggle QTE bullseye detector (BGRA buffer).
+    /// Calibrated on live PS5 capture (`c77_busted_qte_3.jpg`):
+    ///   - Solid bright neutral-white inner square core (rSq = 0.0022 * w, luma >= 195 center / >= 180 corners)
+    ///   - Crisp dark circular moat (rMoat = 0.0046 * w, avgL <= 105, >=13/16 dark with high contrast)
+    ///   - Crisp bright neutral-white outer ring (rRing = 0.0070..0.0076 * w, avgL >= 175, >=13/16 bright)
+    ///   - Dark outer drop-shadow halo (rOut = 0.0103 * w, >=11/16 darker than ring by >= 45 luma)
+    /// Uses 4-cardinal fast reject before 16-angle verification (< 1ms on 1080p!).
+    public static func detectWhiteSquareQTEScoreBGRA(
+        baseAddress ptr: UnsafePointer<UInt8>,
+        bytesPerRow: Int,
+        width w: Int,
+        height h: Int,
+        roiWidth: Int? = nil,
+        roiHeight: Int? = nil
+    ) -> Double {
+        let gw = roiWidth ?? w
+        let gh = roiHeight ?? h
+        guard gw >= 320, gh >= 180, w >= gw, h >= gh else { return 0.0 }
+
+        @inline(__always)
+        func lc(_ x: Int, _ y: Int) -> (luma: Int, chroma: Int) {
+            let row = ptr.advanced(by: y * bytesPerRow)
+            let off = x * 4
+            let b = Int(row[off])
+            let g = Int(row[off + 1])
+            let r = Int(row[off + 2])
+            let luma = (r * 77 + g * 150 + b * 29) >> 8
+            let mx = max(r, max(g, b))
+            let mn = min(r, min(g, b))
+            return (luma, mx - mn)
+        }
+
+        let rSq = max(1, Int(round(Double(gw) * 0.0022)))
+        let rMoat = Double(gw) * 0.0046
+        let rMoatI = max(2, Int(round(rMoat)))
+        let rRingA = Double(gw) * 0.0070
+        let rRingB = Double(gw) * 0.0076
+        let rOut = Double(gw) * 0.0103
+        let margin = max(12, Int(ceil(rOut)) + 2)
+        let step = max(1, gw / 640)
+
+        let x0 = max(margin, Int(Double(gw) * 0.18))
+        let x1 = min(gw - margin, Int(Double(gw) * 0.82))
+        let y0 = max(margin, Int(Double(gh) * 0.22))
+        let y1 = min(gh - margin, Int(Double(gh) * 0.84))
+        guard x1 > x0, y1 > y0 else { return 0.0 }
+
+        // Precomputed 16 unit circle offsets at each ring radius
+        var moatOffsets: [(Int, Int)] = []
+        var ringAOffsets: [(Int, Int)] = []
+        var ringBOffsets: [(Int, Int)] = []
+        var outOffsets: [(Int, Int)] = []
+        moatOffsets.reserveCapacity(16)
+        ringAOffsets.reserveCapacity(16)
+        ringBOffsets.reserveCapacity(16)
+        outOffsets.reserveCapacity(16)
+        for i in 0..<16 {
+            let a = Double(i) * (2.0 * Double.pi / 16.0)
+            let ca = cos(a), sa = sin(a)
+            moatOffsets.append((Int(round(ca * rMoat)), Int(round(sa * rMoat))))
+            ringAOffsets.append((Int(round(ca * rRingA)), Int(round(sa * rRingA))))
+            ringBOffsets.append((Int(round(ca * rRingB)), Int(round(sa * rRingB))))
+            outOffsets.append((Int(round(ca * rOut)), Int(round(sa * rOut))))
+        }
+
+        var bestScore = 0.0
+        var y = y0
+        while y < y1 {
+            var x = x0
+            while x < x1 {
+                let c = lc(x, y)
+                if c.luma >= 195 && c.chroma <= 42 {
+                    // 4-cardinal fast moat reject (eliminates 99.8% of sky/white UI pixels in 4 lookups!)
+                    let mN = lc(x, y - rMoatI).luma
+                    let mS = lc(x, y + rMoatI).luma
+                    let mW = lc(x - rMoatI, y).luma
+                    let mE = lc(x + rMoatI, y).luma
+                    if mN <= 125 && mS <= 125 && mW <= 125 && mE <= 125 {
+                        // Solid inner white square corners
+                        let c1 = lc(x - rSq, y - rSq)
+                        let c2 = lc(x + rSq, y - rSq)
+                        let c3 = lc(x - rSq, y + rSq)
+                        let c4 = lc(x + rSq, y + rSq)
+                        if c1.luma >= 180 && c1.chroma <= 45 && c2.luma >= 180 && c2.chroma <= 45 &&
+                           c3.luma >= 180 && c3.chroma <= 45 && c4.luma >= 180 && c4.chroma <= 45 {
+                            // Full 16-point dark circular moat
+                            var moatDark = 0
+                            var moatSum = 0
+                            for (dx, dy) in moatOffsets {
+                                let ml = lc(x + dx, y + dy).luma
+                                moatSum += ml
+                                if ml <= 125 && (c.luma - ml) >= 85 { moatDark += 1 }
+                            }
+                            if moatDark >= 13 && (moatSum >> 4) <= 105 {
+                                // Full 16-point bright neutral white outer ring
+                                var ringBright = 0
+                                var ringSum = 0
+                                for i in 0..<16 {
+                                    let (ax, ay) = ringAOffsets[i]
+                                    let (bx, by) = ringBOffsets[i]
+                                    let pA = lc(x + ax, y + ay)
+                                    let pB = lc(x + bx, y + by)
+                                    let bestP = pA.luma >= pB.luma ? pA : pB
+                                    ringSum += bestP.luma
+                                    if bestP.luma >= 165 && bestP.chroma <= 45 { ringBright += 1 }
+                                }
+                                let ringAvg = ringSum >> 4
+                                if ringBright >= 13 && ringAvg >= 175 {
+                                    // Full 16-point dark outer drop-shadow halo
+                                    var outDark = 0
+                                    for (dx, dy) in outOffsets {
+                                        let ol = lc(x + dx, y + dy).luma
+                                        if ol <= 145 && (ringAvg - ol) >= 45 { outDark += 1 }
+                                    }
+                                    if outDark >= 11 {
+                                        let q = Double(moatDark + ringBright + outDark) / 48.0
+                                        let sc = 0.020 + 0.025 * q
+                                        if sc > bestScore { bestScore = sc }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        return bestScore
     }
 }

@@ -3234,6 +3234,51 @@ do {
     results.append(TestRes(id: "C77", title: "噴漆店最後 95m 3D 浮空路標車庫門視覺歸航（青線清除後穩速直入車庫・不誤重開地圖）", passed: ok, detail: "left52m=(lx:\(oLeftBay.lx),r2:\(oLeftBay.r2),map:\(oLeftBay.requestMapDropOff)) near18m=(lx:\(oNearBay.lx),r2:\(oNearBay.r2))"))
 }
 
+// C78_1STAR: 1★ Anti-Hotwire Fast Escape (carjacked running vehicle under police threat floors R2=225 immediately & enters driveToDropOff in <=0.25s!)
+do {
+    let ctrlCop = CleanSellCarController()
+    let ego = CleanSellCarController.VehicleBox(x: 0.30, y: 0.56, w: 0.40, h: 0.34, confidence: 0.92)
+    var sawEscapeR2 = false
+    var enteredDrive = false
+    var neverHotwired = true
+    for i in 0..<25 {
+        let t = Double(i) * 0.066
+        let o = ctrlCop.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.066, vehicles: [ego], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "玩家已進入駕駛座", ocrLines: ["投降 R1"], depthOpenL: 0.70, depthOpenC: 0.78, depthOpenR: 0.72,
+            frontCollisionRisk: false, motionEnergy: (i >= 6 ? 0.04 : 0.005), ringGlow: 0.0, gpsDetected: true,
+            gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: 220.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0,
+            minimapRoadSteerX: 0.0, wantedStars: 1, policeZoneRatio: 0.20, policeEscapeSteerX: 0.35, gpsBurnoutStall: false
+        ))
+        if o.r2 >= 215 { sawEscapeR2 = true }
+        if o.isLockpicking { neverHotwired = false }
+        if o.phase == .driveToDropOff { enteredDrive = true; break }
+    }
+    let ok = sawEscapeR2 && enteredDrive && neverHotwired
+    results.append(TestRes(id: "C78_1STAR", title: "1★ 遭警圍捕急逃模式（搶發動中車輛立即全油門 R2=225 突圍・不浪費 3 秒原地掃點火）", passed: ok, detail: "escapeR2=\(sawEscapeR2) enteredDrive=\(enteredDrive) neverHotwired=\(neverHotwired)"))
+}
+
+// C78_SKY: Zenith Sky-Staring Auto-Leveling + Anti-Feedback Guard (skyRatio=0.84 with low cloud depthC=0.20 NEVER lifts UP ry=-28000, pitches DOWN ry=28000!)
+do {
+    let ctrlSky2 = CleanSellCarController()
+    var everLiftedUp = false
+    var pitchedDown = false
+    for i in 0..<30 {
+        let t = Double(i) * 0.066
+        let o = ctrlSky2.step(CleanSellCarController.Input(
+            nowTs: t, dt: 0.066, vehicles: [], characterDetected: false, characterCenterX: 0.5, characterBoxH: 0.0,
+            vlmObservation: "畫面中央有一個白色小圓點，周圍是電線和電杆", ocrLines: [], depthOpenL: 0.30, depthOpenC: 0.18, depthOpenR: 0.28,
+            frontCollisionRisk: false, motionEnergy: 0.015, ringGlow: 0.0, gpsDetected: false, gpsNearOffset: 0.0,
+            gpsFarOffset: 0.0, gpsDistanceMeters: 225.0, turnBannerSteer: 0.0, turnBannerFeet: 9999.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false, skyRatio: 0.84
+        ))
+        if o.ry < -10000 { everLiftedUp = true }
+        if o.ry >= 24000 { pitchedDown = true; break }
+    }
+    let ok = (!everLiftedUp) && pitchedDown
+    results.append(TestRes(id: "C78_SKY", title: "白雲仰視天空防正回饋鎖定（skyRatio=84% 嚴禁上抬 ry=-28000・0.75s 立即下壓回正路面）", passed: ok, detail: "everLiftedUp=\(everLiftedUp) pitchedDown=\(pitchedDown)"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
@@ -3342,6 +3387,20 @@ with tempfile.TemporaryDirectory() as td:
         "title": "精準中文 3D 路標距離/座標 OCR（.accurate＋中上區 ROI）＋純 CoreText 執行緒安全合成＋地圖免疊舊框",
         "passed": bool(c77_ok),
         "detail": f"accurateWaypointAndCoreText={c77_ok}",
+    })
+    # C78_QTE_WHITE: Pixel-calibrated white-on-black □ struggle QTE detector + skyRatio wiring + [PERSON] HUD tag
+    h264_src = (NATIVE / "H264HardwareDecoder.swift").read_text(encoding="utf-8")
+    c78_wired = (
+        "public static func detectWhiteSquareQTEScoreBGRA(" in h264_src
+        and "let whiteSquareQTEScore = Self.detectWhiteSquareQTEScoreBGRA(" in h264_src
+        and "skyRatio: liveCV.skyRatio" in sess_src
+        and 'let srcTag = isPerson ? "[PERSON]"' in comp_src
+    )
+    data.append({
+        "id": "C78_QTE_WHITE",
+        "title": "實機像素校準白底黑槽 □ 掙脫 QTE 偵測器＋skyRatio 接線＋HUD 區分 [PERSON]/[CAR BOX]",
+        "passed": bool(c78_wired),
+        "detail": f"whiteSquareQTEAndPersonTag={c78_wired}",
     })
     print("=" * 78)
     print("PS5AIStudio 守護迴圈／現金 OCR／VLM 地圖回歸測試報告（G1–G9）")
