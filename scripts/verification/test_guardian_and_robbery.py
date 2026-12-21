@@ -27,6 +27,7 @@ SWIFT_SRCS = [
         NATIVE / "DrivingCVCore.swift",
         NATIVE / "TwoLayerIntentArchitecture.swift",
         NATIVE / "CleanSellCarController.swift",
+        NATIVE / "SemanticEnvMapAndS0.swift",
     ] if p.exists()
 ]
 
@@ -3279,6 +3280,69 @@ do {
     results.append(TestRes(id: "C78_SKY", title: "白雲仰視天空防正回饋鎖定（skyRatio=84% 嚴禁上抬 ry=-28000・0.75s 立即下壓回正路面）", passed: ok, detail: "everLiftedUp=\(everLiftedUp) pitchedDown=\(pitchedDown)"))
 }
 
+// C79_ENV_MAP_S0: Unified Persistent Semantic Environment Map (People/Cars/Buildings/Roads/Depth) + Walking & Driving Zero-Collision S0
+do {
+    let envMap = SemanticEnvMap()
+    let s0 = UnifiedCollisionFreeS0()
+
+    // 1. Live perception self-car filter (own GTA 6 black SUV w=0.22, y2=0.80 MUST be ignored, while oncoming street car & close ped MUST be tracked!)
+    var dummyDepth = [Float](repeating: 0.45, count: 214 * 120)
+    // Put close pedestrian depth (0.84 -> ~4.0m directly ahead in center!)
+    for y in 55..<90 {
+        for x in 98..<118 { dummyDepth[y * 214 + x] = 0.84 }
+    }
+    var dummySem = [UInt8](repeating: 6, count: 64 * 64) // Road
+    for y in 24..<52 {
+        for x in 46..<64 { dummySem[y * 64 + x] = 1 } // Building wall on right side!
+    }
+    let raysLive = envMap.ingestLivePerception(
+        depth214: dummyDepth,
+        semClassMap64: dummySem,
+        yoloBoxes: [
+            (label: "car", x: 0.39, y: 0.56, w: 0.22, h: 0.24, conf: 0.99),    // Own SUV -> MUST filter!
+            (label: "car", x: 0.22, y: 0.44, w: 0.10, h: 0.12, conf: 0.91),    // Traffic car ahead-left -> MUST track!
+            (label: "person", x: 0.47, y: 0.48, w: 0.06, h: 0.22, conf: 0.88)  // Close pedestrian directly ahead -> MUST track & yield!
+        ],
+        forwardStepM: 0.5,
+        deltaYawRad: 0.0,
+        isDriving: true,
+        nowTs: 1.0
+    )
+    let snap1 = envMap.makeSnapshot(nowTs: 1.0)
+    let selfCarFiltered = (snap1.vehicleCount == 1 && snap1.personCount == 1 && snap1.buildingCellCount > 0 && snap1.roadCellCount > 0)
+
+    // 2. Driving S0 MUST brake/yield or swerve sharply for close pedestrian directly ahead!
+    let drvOut = s0.step(map: envMap, input: UnifiedS0Input(
+        mode: .driving, nowTs: 1.0, dt: 0.066, goalLatM: 0.0, goalFwdM: 25.0,
+        roadHeadingRad: 0.0, laneCenterOffsetM: 0.0, currentSpeedMps: 6.0, depthRays: raysLive
+    ))
+    let drvSafe = (drvOut.emergencyStop || drvOut.brakeNorm >= 0.5 || abs(drvOut.steerNorm) >= 0.15)
+
+    // 3. Walking S0 avoids close front building wall by turning toward open left corridor!
+    let wMap = SemanticEnvMap()
+    let wS0 = UnifiedCollisionFreeS0()
+    var wRays: [SemanticRaySample] = []
+    for i in 0..<41 {
+        let ang = (Double(i) / 40.0 - 0.5) * 1.8
+        let hitRightOrFront = (ang >= -0.25)
+        wRays.append(SemanticRaySample(
+            angleRad: ang,
+            hitDistM: hitRightOrFront ? 2.2 : 18.0,
+            hitClass: hitRightOrFront ? .building : .unknown,
+            groundSegments: [(0.5, hitRightOrFront ? 2.0 : 18.0, .sidewalk)]
+        ))
+    }
+    wMap.update(forwardStepM: 0, deltaYawRad: 0, rays: wRays, detections: [], nowTs: 0.1)
+    let wOut = wS0.step(map: wMap, input: UnifiedS0Input(
+        mode: .walking, nowTs: 0.1, dt: 0.066, goalLatM: 0.0, goalFwdM: 15.0,
+        currentSpeedMps: 1.5, depthRays: wRays
+    ))
+    let wlkTurnsLeft = (!wOut.emergencyStop && wOut.steerNorm < -0.15)
+
+    let ok = selfCarFiltered && drvSafe && wlkTurnsLeft
+    results.append(TestRes(id: "C79_ENV_MAP_S0", title: "統一語義環境地圖（人/車/建築/馬路/深度＋自車過濾）與步行/開車無碰撞 S0 單元驗證", passed: ok, detail: "selfCarFiltered=\(selfCarFiltered)(v:\(snap1.vehicleCount),p:\(snap1.personCount),b:\(snap1.buildingCellCount),r:\(snap1.roadCellCount)) drvSafe=\(drvSafe) wlkTurnsLeft=\(wlkTurnsLeft)(steer:\(String(format: "%.2f", wOut.steerNorm)))"))
+}
+
 let enc = JSONEncoder()
 enc.outputFormatting = [.prettyPrinted]
 if let d = try? enc.encode(results), let s = String(data: d, encoding: .utf8) {
@@ -3401,6 +3465,18 @@ with tempfile.TemporaryDirectory() as td:
         "title": "實機像素校準白底黑槽 □ 掙脫 QTE 偵測器＋skyRatio 接線＋HUD 區分 [PERSON]/[CAR BOX]",
         "passed": bool(c78_wired),
         "detail": f"whiteSquareQTEAndPersonTag={c78_wired}",
+    })
+    # C80_VLM_MENU_ONLY: VLM strictly sleeps during 3D walking/driving and ONLY activates when entering a menu!
+    c80_vlm_menu_only = (
+        "public var vlmMenuOnlyGateEnabled: Bool = true" in sess_src
+        and "if vlmMenuOnlyGateEnabled && !isCurrentlyInMenuForVLM" in sess_src
+        and "💤 休眠中（僅進選單才開啟 VLM）" in sess_src
+    )
+    data.append({
+        "id": "C80_VLM_MENU_ONLY",
+        "title": "VLM 僅進選單啟用閘門（3D 步行/開車全程休眠不佔 GPU・進地圖/暫停/商店選單才喚醒）",
+        "passed": bool(c80_vlm_menu_only),
+        "detail": f"vlmMenuOnlyGate={c80_vlm_menu_only}",
     })
     print("=" * 78)
     print("PS5AIStudio 守護迴圈／現金 OCR／VLM 地圖回歸測試報告（G1–G9）")

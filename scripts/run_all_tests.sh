@@ -22,7 +22,9 @@ echo "[1/7] Python syntax check (local_d1/server.py & scripts)..."
   "${ROOT}/scripts/verification/test_guardian_and_robbery.py" \
   "${ROOT}/scripts/verification/test_golden_frame_replay.py" \
   "${ROOT}/scripts/verification/sim_driving_and_lockpick.py" \
-  "${ROOT}/scripts/verification/test_swift_s0_100_tracks.py"
+  "${ROOT}/scripts/verification/test_swift_s0_100_tracks.py" \
+  "${ROOT}/scripts/verification/sim_env_map_walk_and_drive.py" \
+  "${ROOT}/scripts/verification/replay_past_gta6_env_map.py"
 echo "✅ Python syntax OK"
 
 echo "[2/9] U1-U4 Lockpick / Obstacle / Wanted / Highway..."
@@ -46,9 +48,12 @@ echo "[7/9] R1-R8 Real PS5 GTA 6 Screenshot Golden-Frame Shadow Replay (Producti
 echo "[8/9] SIM_LP (100 Trials) + SIM_D1..D4 Closed-Loop 2D Driving & Lockpick Physics Simulator..."
 "$PY" "${ROOT}/scripts/verification/sim_driving_and_lockpick.py"
 
-echo "[9/9] SIM_S0_100 Production Swift S0 100-Random-Track Verification (60Hz Inertia + 15Hz Lag + 1s Sightline + ±3.2m)..."
+echo "[9/10] SIM_S0_100 Production Swift S0 100-Random-Track Verification (60Hz Inertia + 15Hz Lag + 1s Sightline + ±3.2m)..."
 "$PY" "${ROOT}/scripts/verification/test_swift_s0_100_tracks.py"
 
+echo "[10/10] SIM_ENV_100 Unified Semantic Environment Map + Walking & Driving S0 (50+50 Zero-Collision Benchmark)..."
+"$PY" "${ROOT}/scripts/verification/sim_env_map_walk_and_drive.py" --no-video
+
 echo "============================================================================"
-echo "🎉 ALL 9 AUTOMATED VERIFICATION SUITES PASSED!"
+echo "🎉 ALL 10 AUTOMATED VERIFICATION SUITES PASSED!"
 echo "============================================================================"
