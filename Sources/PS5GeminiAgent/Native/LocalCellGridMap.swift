@@ -383,9 +383,20 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 let obsVFwd = det.measuredVFwdMps ?? ((det.fwdM - tracked[idx].fwdM) / dt)
                 let clampedVLat = max(-18.0, min(18.0, obsVLat))
                 let clampedVFwd = max(-18.0, min(18.0, obsVFwd))
-                let alpha = (det.measuredVLatMps != nil) ? 0.55 : 0.35
-                tracked[idx].vLatMps = tracked[idx].vLatMps * (1.0 - alpha) + clampedVLat * alpha
-                tracked[idx].vFwdMps = tracked[idx].vFwdMps * (1.0 - alpha) + clampedVFwd * alpha
+                let isExplicitStaticFlow = (det.kind == .vehicle && det.measuredVLatMps == 0.0 && det.measuredVFwdMps == 0.0)
+                if isExplicitStaticFlow {
+                    // Optical flow confirms vehicle is visually stationary relative to background:
+                    // damp monocular depth-jitter velocity immediately so parked cars stay crisp LF-STATIC!
+                    tracked[idx].vLatMps *= 0.20
+                    tracked[idx].vFwdMps *= 0.20
+                    tracked[idx].emaSpeedMps *= 0.28
+                } else {
+                    let alpha = (det.measuredVLatMps != nil || det.measuredVFwdMps != nil) ? 0.55 : 0.30
+                    tracked[idx].vLatMps = tracked[idx].vLatMps * (1.0 - alpha) + clampedVLat * alpha
+                    tracked[idx].vFwdMps = tracked[idx].vFwdMps * (1.0 - alpha) + clampedVFwd * alpha
+                    let spd = hypot(tracked[idx].vLatMps, tracked[idx].vFwdMps)
+                    tracked[idx].emaSpeedMps = tracked[idx].emaSpeedMps * 0.60 + spd * 0.40
+                }
                 tracked[idx].latM = tracked[idx].latM * 0.25 + det.latM * 0.75
                 tracked[idx].fwdM = tracked[idx].fwdM * 0.25 + det.fwdM * 0.75
                 tracked[idx].yawRad = det.yawRad
@@ -398,14 +409,12 @@ public final class LocalCellGridMap: @unchecked Sendable {
                         tracked[idx].personRole = .hostile
                     }
                 }
-                let spd = hypot(tracked[idx].vLatMps, tracked[idx].vFwdMps)
-                tracked[idx].emaSpeedMps = tracked[idx].emaSpeedMps * 0.60 + spd * 0.40
-                if tracked[idx].emaSpeedMps >= 0.45 {
+                if tracked[idx].emaSpeedMps >= 0.45 && !isExplicitStaticFlow {
                     tracked[idx].movingSec += dt
                     tracked[idx].stationarySec = max(0.0, tracked[idx].stationarySec - dt * 1.5)
                 } else {
                     tracked[idx].stationarySec += dt
-                    tracked[idx].movingSec = max(0.0, tracked[idx].movingSec - dt * 1.2)
+                    tracked[idx].movingSec = max(0.0, tracked[idx].movingSec - dt * 1.5)
                 }
                 tracked[idx].lastSeenTs = nowTs
                 tracked[idx].hits += 1
@@ -473,7 +482,8 @@ public final class LocalCellGridMap: @unchecked Sendable {
             // Pedestrians / Police / Hostiles are treated as High-Frequency dynamic agents (unless frozen)
             return (e.emaSpeedMps >= 0.20 || e.personRole != .civilian) ? .highFreqDynamic : .lowFreqStatic
         }
-        return (e.emaSpeedMps >= 0.45) ? .highFreqDynamic : .lowFreqStatic
+        // Moving traffic travels >= 1.0..15 m/s; requiring >= 0.75 m/s eliminates monocular depth-jitter FPs on parked cars!
+        return (e.emaSpeedMps >= 0.75) ? .highFreqDynamic : .lowFreqStatic
     }
 
     private func computeDoorPosition(_ e: TrackedGridEntity) -> (latM: Double, fwdM: Double) {
@@ -997,8 +1007,8 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 }
             }
             if !isDriving && isPed {
-                // Filter Jason's own back in 3rd-person walking view (lower-center tall silhouette)
-                if abs(cx - 0.50) <= 0.14 && y2 >= 0.88 && box.h >= 0.26 {
+                // Filter Jason's own back in 3rd-person over-the-shoulder walking view (slightly-left to center silhouette)
+                if cx >= 0.32 && cx <= 0.64 && y2 >= 0.76 && box.h >= 0.24 {
                     continue
                 }
             }
@@ -1065,7 +1075,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 // and flag cars moving independently of background as HF-MOVING!
                 let flowSpeedHint: Double?
                 if hasFlow {
-                    flowSpeedHint = (localFlow >= 0.44) ? max(1.2, localFlow * 3.8) : ((localFlow <= 0.24) ? 0.0 : nil)
+                    flowSpeedHint = (localFlow >= 0.55) ? max(1.4, localFlow * 3.8) : ((localFlow <= 0.38) ? 0.0 : nil)
                 } else {
                     flowSpeedHint = nil
                 }
@@ -1100,15 +1110,65 @@ public final class LocalCellGridMap: @unchecked Sendable {
         }
 
         // 2. Project static RED obstacles + LIGHT-BLUE water (ADE20K water/sea/river/pool)
-        //    and free rays; roads & sidewalks remain BLANK!
-        let staticObsClasses: Set<UInt8> = [0, 1, 4, 8, 17, 25, 32, 42, 43, 48, 84, 87, 93]
-        let waterClasses: Set<UInt8> = [21, 26, 60, 109, 128]
-        let groundClasses: Set<UInt8> = [3, 6, 9, 11, 13, 29, 52, 53, 91]
+        //    + BRIGHT-GREEN climbable stairs/ladders + free rays; roads & sidewalks remain BLANK!
+        //    Expanded staticObsClasses covers urban walls, poles, railings, tables, chairs, benches, bushes, fences!
+        let staticObsClasses: Set<UInt8> = [0, 1, 4, 8, 15, 17, 19, 25, 31, 32, 33, 38, 42, 43, 48, 66, 69, 72, 75, 84, 87, 93, 125]
+        let waterClasses: Set<UInt8> = [21, 26, 60, 109, 113, 128]
+        let stairsClasses: Set<UInt8> = [53, 59, 96, 121]
+        let groundClasses: Set<UInt8> = [3, 6, 9, 11, 13, 29, 52, 91]
 
         var obsPoints: [(latM: Double, fwdM: Double)] = []
         var waterPoints: [(latM: Double, fwdM: Double)] = []
+        var stairsPoints: [(latM: Double, fwdM: Double)] = []
         var freeRays: [(angleRad: Double, maxFreeDistM: Double)] = []
         var hfPoints: [(latM: Double, fwdM: Double)] = []
+
+        @inline(__always)
+        func groundPlaneDistM(_ v: Double) -> Double {
+            // Calibrated 3rd-person GTA 6 pinhole camera ground-plane distance for flat water / stairs / low curbs (v > 0.45)
+            // v=0.65 -> 2.95m (enters ±3.0m BEV), v=0.75 -> 2.00m, v=0.85 -> 1.51m
+            guard v > 0.46 else { return fullHalfExtentM }
+            return max(0.60, min(fullHalfExtentM, 0.62 / max(0.05, v - 0.44)))
+        }
+
+        // Compute Ego-Excluded World Depth p98:
+        // In 3rd-person GTA 6, Jason's own hoodie/back (0.5m from camera) often hogs invD=1.0 during min-max normalization,
+        // squashing real 1.8m walls/fences/patio obstacles down to 0.22..0.35! Re-stretching ONLY when worldP98 < 0.76
+        // restores hidden real-world collision walls without introducing phantom walls on open roads!
+        var worldDepthMin: Float = 0.0
+        var worldDepthP98: Float = 1.0
+        var needsWorldStretch = false
+        if hasDepth {
+            var wSamples: [Float] = []
+            wSamples.reserveCapacity(600)
+            for sy in stride(from: 26, to: 104, by: 3) {
+                let v = Double(sy) / Double(dH)
+                for sx in stride(from: 4, to: dW - 4, by: 4) {
+                    let u = Double(sx) / Double(dW)
+                    if u <= 0.27 && v >= 0.65 { continue } // minimap
+                    if isDriving {
+                        if u >= 0.28 && u <= 0.72 && v >= 0.50 { continue } // ego car
+                    } else {
+                        if u >= 0.33 && u <= 0.65 && v >= 0.42 { continue } // Jason's 3rd-person body
+                    }
+                    wSamples.append(depth214x120[sy * dW + sx])
+                }
+            }
+            if wSamples.count >= 40 {
+                wSamples.sort()
+                worldDepthMin = wSamples[wSamples.count / 20]
+                worldDepthP98 = wSamples[(wSamples.count * 98) / 100]
+                if worldDepthP98 < 0.62 && (worldDepthP98 - worldDepthMin) >= 0.14 {
+                    needsWorldStretch = true
+                }
+            }
+        }
+        @inline(__always)
+        func worldCalibratedInvD(_ rawInvD: Float) -> Float {
+            guard needsWorldStretch else { return rawInvD }
+            let stretched = ((rawInvD - worldDepthMin) / max(0.16, worldDepthP98 - worldDepthMin)) * 0.78
+            return max(rawInvD, min(0.86, stretched))
+        }
 
         if hasDepth {
             let numCols = 48
@@ -1122,9 +1182,9 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 let fx = min(63, Int(u * 64.0))
 
                 var nearestObsD = fullHalfExtentM
-                // Scan vertical band covering mid-height walls/barriers/curbs (y in 0.36..0.74)
-                for rowStep in 0..<10 {
-                    let v = 0.36 + Double(rowStep) * 0.042
+                // Scan vertical band from eye-level walls (0.34) down to close water/stairs/low barriers (0.86)
+                for rowStep in 0..<14 {
+                    let v = 0.34 + Double(rowStep) * 0.040
                     // Hard-mask GTA 6 bottom-left minimap HUD (u <= 27%, v >= 65%) so minimap NEVER creates left obstacles!
                     if u <= 0.27 && v >= 0.65 { continue }
                     // Skip pixels inside detected car/person bboxes so entities stay crisp and don't turn into red walls
@@ -1139,28 +1199,60 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     let dy = min(dH - 1, Int(v * Double(dH)))
                     let sy = min(63, Int(v * 64.0))
                     let fy = min(35, Int(v * 36.0))
-                    let invD = depth214x120[dy * dW + dx]
+                    let rawInvD = depth214x120[dy * dW + dx]
+                    let invD = worldCalibratedInvD(rawInvD)
                     let dM = invDepthToDistM(invD)
-                    guard dM >= 0.9 && dM <= fullHalfExtentM else { continue }
 
                     let semId: UInt8 = hasSem ? sem64x64[sy * 64 + sx] : 255
                     let flowVal: Float = hasFlow ? hfFlow64x36[fy * 64 + fx] : 0.0
 
-                    if flowVal >= 0.48 && dM <= fullHalfExtentM {
+                    // 1. Climbable stairs / ladders (use ground-plane fusion so nearby stairs always appear in ±3m BEV!)
+                    if stairsClasses.contains(semId) {
+                        let sd = min(dM, groundPlaneDistM(v))
+                        if sd >= 0.55 && sd <= fullHalfExtentM {
+                            stairsPoints.append((sd * sinA, sd * cosA))
+                        }
+                        continue
+                    }
+
+                    // 2. Water / sea / harbor / pool (use ground-plane fusion so reflective flat water maps into ±3m BEV!)
+                    if waterClasses.contains(semId) {
+                        let wd = min(dM, groundPlaneDistM(v))
+                        if wd >= 0.55 && wd <= fullHalfExtentM {
+                            waterPoints.append((wd * sinA, wd * cosA))
+                            if wd < nearestObsD { nearestObsD = wd }
+                        }
+                        continue
+                    }
+
+                    // Hard-mask ego's own 3rd-person body/vehicle silhouette ONLY for static red obstacle depth (never water/stairs!)
+                    // Keep eye-level v < 0.52 unmasked so close dark walls dead-ahead are always caught!
+                    if isDriving {
+                        if u >= 0.30 && u <= 0.70 && v >= 0.56 { continue }
+                    } else {
+                        if u >= 0.38 && u <= 0.60 && v >= 0.52 { continue }
+                    }
+
+                    guard dM >= 0.85 && dM <= fullHalfExtentM else { continue }
+
+                    if flowVal >= 0.50 && dM <= fullHalfExtentM {
                         hfPoints.append((dM * sinA, dM * cosA))
                         continue
                     }
 
-                    if waterClasses.contains(semId) {
-                        waterPoints.append((dM * sinA, dM * cosA))
-                        if dM < nearestObsD { nearestObsD = dM }
-                        continue
-                    }
-
-                    let isStaticWall = staticObsClasses.contains(semId) || (!groundClasses.contains(semId) && v < 0.62 && invD >= 0.44)
-                    if isStaticWall && dM < nearestObsD {
-                        nearestObsD = dM
-                        obsPoints.append((dM * sinA, dM * cosA))
+                    // 3. Static RED Obstacles:
+                    //    (a) Known urban wall/building/tree/furniture/fence/pole class (with eye/waist-height distance fusion)
+                    //    (b) Physical eye-level close wall override (v <= 0.56 & invD >= 0.68): dark shadowed walls misclassified as floor/road!
+                    //    (c) Mid-height non-ground structure (v < 0.62 & invD >= 0.50)
+                    let isEyeLevelCloseWall = (v <= 0.56 && invD >= 0.68)
+                    let isKnownStaticObj = staticObsClasses.contains(semId) && (v <= 0.64 || invD >= 0.46)
+                    let isMidNonGround = (!groundClasses.contains(semId) && v < 0.62 && invD >= 0.50)
+                    if isEyeLevelCloseWall || isKnownStaticObj || isMidNonGround {
+                        let effD = (v >= 0.60 && isKnownStaticObj) ? min(dM, groundPlaneDistM(v)) : dM
+                        if effD >= 0.65 && effD < nearestObsD {
+                            nearestObsD = effD
+                            obsPoints.append((effD * sinA, effD * cosA))
+                        }
                     }
                 }
                 freeRays.append((ang, nearestObsD))
@@ -1173,6 +1265,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
             deltaYawRad: deltaYawRad,
             obstaclePoints: obsPoints,
             waterPoints: waterPoints,
+            stairsPoints: stairsPoints,
             freeRays: freeRays,
             detections: entityDets,
             hfMotionPoints: hfPoints,

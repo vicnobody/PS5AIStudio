@@ -3429,6 +3429,44 @@ do {
         if out.requestReloadSave { triggeredReload = true; break }
     }
     results.append(TestRes(id: "C83_WATER_STAIRS_AND_RELOAD", title: "水域見樓梯直衝連按 □ 上岸（不再因牆深轉離）＋水中受困22秒無法脫困自動觸發載入存檔", passed: straightClimbOk && triggeredReload, detail: "straightClimb=\(straightClimbOk)(lx=\(climbOut.lx),ly=\(climbOut.ly),sq=\(climbOut.tapSquare)) reloadOnTrap=\(triggeredReload)"))
+
+    // C84_OFFLINE_COLLISION_PERCEPTION_FIX: Verify real-video offline audit fixes:
+    // (1) Reflective low-depth water maps into ±3m via ground-plane fusion; (2) ADE20K stairs map to .stairsClimbable;
+    // (3) Dark shadowed eye-level wall (invD=0.82 misclassified as road=6) still paints RED obstacle;
+    // (4) Parked car with low optical flow locks to LF-STATIC despite depth jitter; (5) Over-the-shoulder self-body filtered!
+    let gm84 = LocalCellGridMap(cellSizeM: 0.25, nearHalfExtentM: 3.0, fullHalfExtentM: 12.0)
+    // Case A: Dark shadowed close wall dead-ahead (v=0.38..0.52, invD=0.82, sem=6 road!) + Jason's own body (cx=0.41, y2=0.84, h=0.38)
+    var dWall = [Float](repeating: 0.15, count: 214 * 120)
+    for dy in 40..<66 { for dx in 70..<145 { dWall[dy * 214 + dx] = 0.82 } }
+    let sRoad = [UInt8](repeating: 6, count: 64 * 64)
+    let fZero = [Float](repeating: 0.05, count: 64 * 36)
+    let jasonSelfBox: [(label: String, x: Double, y: Double, w: Double, h: Double, conf: Double)] = [
+        ("person", 0.31, 0.46, 0.20, 0.38, 0.90),  // cx=0.41, y2=0.84 -> MUST be filtered!
+        ("car", 0.68, 0.44, 0.22, 0.22, 0.88),     // Parked car on right with low flow=0.05!
+    ]
+    gm84.ingestRealPerception(forwardStepM: 0.0, deltaYawRad: 0.0, depth214x120: dWall, sem64x64: sRoad, hfFlow64x36: fZero, yoloDetections: jasonSelfBox, isDriving: false, nowTs: 1.0)
+    // Inject 0.8m monocular jitter on next frame while optical flow stays 0.05 -> car MUST stay LF-STATIC!
+    let jasonSelfBox2: [(label: String, x: Double, y: Double, w: Double, h: Double, conf: Double)] = [
+        ("person", 0.31, 0.46, 0.20, 0.38, 0.90),
+        ("car", 0.70, 0.43, 0.24, 0.24, 0.88),
+    ]
+    gm84.ingestRealPerception(forwardStepM: 0.0, deltaYawRad: 0.0, depth214x120: dWall, sem64x64: sRoad, hfFlow64x36: fZero, yoloDetections: jasonSelfBox2, isDriving: false, nowTs: 1.2)
+    let darkWallBlocked = gm84.isMoveBlockedByRedObstacle(stepLatM: 0.0, stepFwdM: 2.5, bodyRadiusM: 0.35)
+    let recs84 = gm84.entityRecords()
+    let selfBodyFiltered = !recs84.contains { $0.kind == .person }
+    let parkedCarStaticLF = recs84.contains { $0.kind == .vehicle && $0.frequency == .lowFreqStatic }
+    // Case B: Swimming in reflective low-depth water (invD=0.14) with nearby climbable stairs (sem=53)
+    gm84.reset()
+    let dLowWater = [Float](repeating: 0.14, count: 214 * 120)
+    var sWaterStairs = [UInt8](repeating: 21, count: 64 * 64)
+    for sy in 32..<52 { for sx in 26..<38 { sWaterStairs[sy * 64 + sx] = 53 } } // stairs dead-ahead
+    gm84.ingestRealPerception(forwardStepM: 0.0, deltaYawRad: 0.0, depth214x120: dLowWater, sem64x64: sWaterStairs, hfFlow64x36: fZero, yoloDetections: [], isDriving: false, nowTs: 2.0)
+    gm84.ingestRealPerception(forwardStepM: 0.0, deltaYawRad: 0.0, depth214x120: dLowWater, sem64x64: sWaterStairs, hfFlow64x36: fZero, yoloDetections: [], isDriving: false, nowTs: 2.2)
+    let snap84 = gm84.snapshot(timestamp: 2.2)
+    let nearWater84 = snap84.nearCells.filter { $0 == LocalGridCellState.waterLightBlue.rawValue }.count
+    let nearStairs84 = snap84.nearCells.filter { $0 == LocalGridCellState.stairsClimbable.rawValue }.count
+    let c84Ok = darkWallBlocked && selfBodyFiltered && parkedCarStaticLF && nearWater84 >= 8 && nearStairs84 >= 3
+    results.append(TestRes(id: "C84_OFFLINE_COLLISION_PERCEPTION_FIX", title: "實機離線衝突修正驗證（暗牆深度覆蓋／低深反光水域接地投影／樓梯綠格／低光流停放車鎖LF／肩後自身過濾）", passed: c84Ok, detail: "darkWallBlk=\(darkWallBlocked) selfFilt=\(selfBodyFiltered) parkedLF=\(parkedCarStaticLF) nearWater=\(nearWater84) nearStairs=\(nearStairs84)"))
 }
 
 let enc = JSONEncoder()
