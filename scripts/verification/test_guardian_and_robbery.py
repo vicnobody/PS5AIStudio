@@ -28,6 +28,7 @@ SWIFT_SRCS = [
         NATIVE / "TwoLayerIntentArchitecture.swift",
         NATIVE / "CleanSellCarController.swift",
         NATIVE / "SemanticEnvMapAndS0.swift",
+        NATIVE / "LocalCellGridMap.swift",
     ] if p.exists()
 ]
 
@@ -3341,6 +3342,62 @@ do {
 
     let ok = selfCarFiltered && drvSafe && wlkTurnsLeft
     results.append(TestRes(id: "C79_ENV_MAP_S0", title: "統一語義環境地圖（人/車/建築/馬路/深度＋自車過濾）與步行/開車無碰撞 S0 單元驗證", passed: ok, detail: "selfCarFiltered=\(selfCarFiltered)(v:\(snap1.vehicleCount),p:\(snap1.personCount),b:\(snap1.buildingCellCount),r:\(snap1.roadCellCount)) drvSafe=\(drvSafe) wlkTurnsLeft=\(wlkTurnsLeft)(steer:\(String(format: "%.2f", wOut.steerNorm)))"))
+
+    // C81_PERSON_ROLES: Distinguish Civilian vs Police vs Hostile pedestrians (incl. auto-hostile promotion by fast closing speed!)
+    let rMap = SemanticEnvMap()
+    let rS0 = UnifiedCollisionFreeS0()
+    var openRays: [SemanticRaySample] = []
+    for i in 0..<72 {
+        let ang = -Double.pi + (Double(i) / 72.0) * 2.0 * Double.pi
+        openRays.append(SemanticRaySample(angleRad: ang, hitDistM: 32.0, hitClass: .unknown, groundSegments: [(0.5, 32.0, .sidewalk)]))
+    }
+    rMap.update(forwardStepM: 0, deltaYawRad: 0, rays: openRays, detections: [
+        PerceivedEntityDetection(kind: .person, latM: -5.5, fwdM: 8.0, halfLengthM: 0.38, halfWidthM: 0.38, measuredVLatMps: 0.0, measuredVFwdMps: 0.0, personRole: .civilian),
+        PerceivedEntityDetection(kind: .person, latM: 2.2, fwdM: 4.5, halfLengthM: 0.38, halfWidthM: 0.38, measuredVLatMps: -0.4, measuredVFwdMps: -1.5, personRole: .police),
+        // Generic civilian label BUT charging straight at ego at -2.8 m/s -> MUST auto-promote to .hostile!
+        PerceivedEntityDetection(kind: .person, latM: 0.8, fwdM: 5.0, halfLengthM: 0.38, halfWidthM: 0.38, measuredVLatMps: -0.2, measuredVFwdMps: -2.8, personRole: .civilian),
+    ], nowTs: 0.1)
+    let rSnap = rMap.makeSnapshot(nowTs: 0.1)
+    let rolesSeparated = (rSnap.civilianCount == 1 && rSnap.policeCount == 1 && rSnap.hostileCount == 1)
+    let evOut = rS0.step(map: rMap, input: UnifiedS0Input(mode: .walking, nowTs: 0.1, dt: 0.066, goalLatM: 0.0, goalFwdM: 20.0, currentSpeedMps: 1.5, depthRays: openRays))
+    let sprintsAwayFromThreats = (!evOut.emergencyStop && evOut.targetSpeedMps >= 3.5 && evOut.steerNorm < -0.10)
+    results.append(TestRes(id: "C81_PERSON_ROLES", title: "人型目標三分類（普通路人／警察／攻擊性路人＋高速逼近自動標紅）與 S0 專屬衝刺避讓", passed: rolesSeparated && sprintsAwayFromThreats, detail: "civ=\(rSnap.civilianCount) pol=\(rSnap.policeCount) hos=\(rSnap.hostileCount) sprint=\(String(format: "%.1f", evOut.targetSpeedMps))m/s steer=\(String(format: "%+.2f", evOut.steerNorm))"))
+
+    // C82_GRID25CM_SELF_SCORE: 25cm ±3m blank-road dual-frequency grid + 4-pillar physical self-scorer
+    let g25 = LocalCellGridMap(cellSizeM: 0.25, nearHalfExtentM: 3.0, fullHalfExtentM: 9.0)
+    let gScorer = EnvGridSelfScorer()
+    let wallPts: [(latM: Double, fwdM: Double)] = [
+        (-0.5, 1.5), (-0.25, 1.5), (0.0, 1.5), (0.25, 1.5), (0.5, 1.5),
+        (-0.5, 1.75), (0.0, 1.75), (0.5, 1.75)
+    ]
+    let gDets: [PerceivedEntityDetection] = [
+        // Stationary LF parked car right beside ego door (interactable & boardable!)
+        PerceivedEntityDetection(kind: .vehicle, latM: 1.55, fwdM: 0.0, yawRad: 0.0, halfLengthM: 2.0, halfWidthM: 0.92, measuredVLatMps: 0.0, measuredVFwdMps: 0.0, personRole: .civilian),
+        // High-frequency moving car (cannot board!)
+        PerceivedEntityDetection(kind: .vehicle, latM: -2.2, fwdM: 4.0, yawRad: 0.0, halfLengthM: 2.0, halfWidthM: 0.92, measuredVLatMps: 0.0, measuredVFwdMps: 3.2, personRole: .civilian),
+        // Police officer right next to ego (MUST reject unlocking!)
+        PerceivedEntityDetection(kind: .person, latM: -0.7, fwdM: 0.5, halfLengthM: 0.34, halfWidthM: 0.34, measuredVLatMps: 0.2, measuredVFwdMps: 0.0, personRole: .police),
+    ]
+    let waterPts: [(latM: Double, fwdM: Double)] = [(-2.0, -1.5), (-1.75, -1.5), (-2.0, 2.5)]
+    g25.update(forwardStepM: 0, lateralStepM: 0, deltaYawRad: 0, obstaclePoints: wallPts, waterPoints: waterPts, detections: gDets, nowTs: 0.1)
+    g25.update(forwardStepM: 0, lateralStepM: 0, deltaYawRad: 0, obstaclePoints: wallPts, waterPoints: waterPts, detections: gDets, nowTs: 0.2)
+    g25.update(forwardStepM: 0, lateralStepM: 0, deltaYawRad: 0, obstaclePoints: wallPts, waterPoints: waterPts, detections: gDets, nowTs: 0.3)
+    gScorer.recordFrame(grid: g25)
+    let waterLightBlueOk = (g25.cellState(latM: -2.0, fwdM: -1.5) == .waterLightBlue) && (g25.cellState(latM: -2.0, fwdM: 2.5) == .carMovingHF)
+    let gRecs = g25.entityRecords()
+    let wallBlocked = g25.isMoveBlockedByRedObstacle(stepLatM: 0.0, stepFwdM: 1.8, bodyRadiusM: 0.28)
+    gScorer.recordWallBlockProbe(blockedAsExpected: wallBlocked)
+    let copRec = gRecs.first { $0.kind == .person && $0.personRole == .police }
+    let copRes = copRec.map { g25.attemptUnlockAndBoard(entityId: $0.id) } ?? .rejectedNotFound
+    gScorer.recordPersonUnlockAttempt(result: copRes)
+    let copRejected: Bool = { if case .rejectedPersonCannotUnlock(.police) = copRes { return true }; return false }()
+    let hfCar = gRecs.first { $0.kind == .vehicle && $0.frequency == .highFreqDynamic }
+    let hfCarRejected: Bool = { if let c = hfCar, case .rejectedCarMovingHF = g25.attemptUnlockAndBoard(entityId: c.id) { return true }; return false }()
+    let lfCar = gRecs.first { $0.kind == .vehicle && $0.frequency == .lowFreqStatic && $0.interactable }
+    let lfBoardOk: Bool = { if let c = lfCar, case .boardedCarNowDrivable = g25.attemptUnlockAndBoard(entityId: c.id) { gScorer.recordCarBoarded(); gScorer.recordFrame(grid: g25, droveBoardedCarStepM: 5.0); return true }; return false }()
+    let gEval = gScorer.evaluate(isOfflineVideoOnly: false)
+    let g25Ok = wallBlocked && waterLightBlueOk && copRejected && hfCarRejected && lfBoardOk && gEval.totalScore >= 95.0
+    results.append(TestRes(id: "C82_GRID25CM_SELF_SCORE", title: "25cm ±3m 雙頻格點地圖與四大物理自評（水淺藍／靜止紅牆阻擋／停放車上車可開／移動車與警察禁解鎖）", passed: g25Ok, detail: "score=\(String(format: "%.1f", gEval.totalScore))/100[\(gEval.grade)] water=\(waterLightBlueOk) wallBlk=\(wallBlocked) copRej=\(copRejected) hfRej=\(hfCarRejected) lfBoard=\(lfBoardOk)"))
 }
 
 let enc = JSONEncoder()

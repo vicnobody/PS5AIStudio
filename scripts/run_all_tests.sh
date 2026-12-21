@@ -24,7 +24,9 @@ echo "[1/7] Python syntax check (local_d1/server.py & scripts)..."
   "${ROOT}/scripts/verification/sim_driving_and_lockpick.py" \
   "${ROOT}/scripts/verification/test_swift_s0_100_tracks.py" \
   "${ROOT}/scripts/verification/sim_env_map_walk_and_drive.py" \
-  "${ROOT}/scripts/verification/replay_past_gta6_env_map.py"
+  "${ROOT}/scripts/verification/replay_past_gta6_env_map.py" \
+  "${ROOT}/scripts/verification/sim_grid25cm_interact_and_edge.py" \
+  "${ROOT}/scripts/verification/replay_past_videos_grid25cm.py"
 echo "✅ Python syntax OK"
 
 echo "[2/9] U1-U4 Lockpick / Obstacle / Wanted / Highway..."
@@ -51,9 +53,12 @@ echo "[8/9] SIM_LP (100 Trials) + SIM_D1..D4 Closed-Loop 2D Driving & Lockpick P
 echo "[9/10] SIM_S0_100 Production Swift S0 100-Random-Track Verification (60Hz Inertia + 15Hz Lag + 1s Sightline + ±3.2m)..."
 "$PY" "${ROOT}/scripts/verification/test_swift_s0_100_tracks.py"
 
-echo "[10/10] SIM_ENV_100 Unified Semantic Environment Map + Walking & Driving S0 (50+50 Zero-Collision Benchmark)..."
+echo "[10/11] SIM_ENV_100 Unified Semantic Environment Map + Walking & Driving S0 (50+50 Benchmark)..."
 "$PY" "${ROOT}/scripts/verification/sim_env_map_walk_and_drive.py" --no-video
 
+echo "[11/11] SIM_GRID_25CM 25cm Dual-Freq Cell Grid + 4-Pillar Physical Self-Scoring (30/30 Benchmark)..."
+"$PY" "${ROOT}/scripts/verification/sim_grid25cm_interact_and_edge.py" --no-video
+
 echo "============================================================================"
-echo "🎉 ALL 10 AUTOMATED VERIFICATION SUITES PASSED!"
+echo "🎉 ALL 11 AUTOMATED VERIFICATION SUITES PASSED!"
 echo "============================================================================"

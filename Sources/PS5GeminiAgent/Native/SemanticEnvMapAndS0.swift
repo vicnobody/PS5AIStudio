@@ -15,8 +15,16 @@ public enum SemanticCellClass: UInt8, Codable, Sendable {
 
 /// Dynamic obstacle class tracked in world-compensated ego-metric coordinates.
 public enum EnvEntityKind: UInt8, Codable, Sendable {
-    case person = 1     // 行人 / NPC / 警察
+    case person = 1     // 行人 / NPC / 警察 / 攻擊性路人
     case vehicle = 2    // 車輛（停放或行駛中之汽車/卡車/機車）
+}
+
+/// Tactical role classification for human entities in the Environment Map.
+/// Distinguishes ordinary civilians, police officers (arrest/pull-out threat), and hostile/aggressive pedestrians!
+public enum PersonRole: UInt8, Codable, Sendable {
+    case civilian = 0   // 普通路人（禮讓、維持標準安全距）
+    case police = 1     // 警察（紅藍高威脅警戒圈、主動遠離、絕不在身旁煞停防遭拉下車）
+    case hostile = 2    // 攻擊性路人（追擊／揮拳／搶車車主、拉大安全距＋主動衝刺／變道脫離）
 }
 
 /// A single depth+semantic camera ray sample from either the simulator sensor
@@ -57,6 +65,8 @@ public struct PerceivedEntityDetection: Sendable {
     /// Optional direct velocity measurement (if available from tracker); otherwise estimated by multi-frame association.
     public let measuredVLatMps: Double?
     public let measuredVFwdMps: Double?
+    /// Tactical person role (`civilian`, `police`, `hostile`); ignored when `kind == .vehicle`.
+    public let personRole: PersonRole
 
     public init(
         kind: EnvEntityKind,
@@ -66,7 +76,8 @@ public struct PerceivedEntityDetection: Sendable {
         halfLengthM: Double = 2.25,
         halfWidthM: Double = 0.98,
         measuredVLatMps: Double? = nil,
-        measuredVFwdMps: Double? = nil
+        measuredVFwdMps: Double? = nil,
+        personRole: PersonRole = .civilian
     ) {
         self.kind = kind
         self.latM = latM
@@ -76,6 +87,7 @@ public struct PerceivedEntityDetection: Sendable {
         self.halfWidthM = halfWidthM
         self.measuredVLatMps = measuredVLatMps
         self.measuredVFwdMps = measuredVFwdMps
+        self.personRole = personRole
     }
 }
 
@@ -83,6 +95,7 @@ public struct PerceivedEntityDetection: Sendable {
 public struct TrackedEnvEntity: Codable, Equatable, Sendable {
     public let id: Int
     public let kind: EnvEntityKind
+    public var personRole: PersonRole
     public var latM: Double
     public var fwdM: Double
     public var yawRad: Double
@@ -98,6 +111,7 @@ public struct TrackedEnvEntity: Codable, Equatable, Sendable {
     public init(
         id: Int,
         kind: EnvEntityKind,
+        personRole: PersonRole = .civilian,
         latM: Double,
         fwdM: Double,
         yawRad: Double,
@@ -110,6 +124,7 @@ public struct TrackedEnvEntity: Codable, Equatable, Sendable {
     ) {
         self.id = id
         self.kind = kind
+        self.personRole = personRole
         self.latM = latM
         self.fwdM = fwdM
         self.yawRad = yawRad
@@ -144,12 +159,16 @@ public struct SemanticEnvMapSnapshot: Codable, Equatable, Sendable {
     public let roadCellCount: Int
     public let sidewalkCellCount: Int
     public let personCount: Int
+    public let civilianCount: Int
+    public let policeCount: Int
+    public let hostileCount: Int
     public let vehicleCount: Int
 
     public static let empty = SemanticEnvMapSnapshot(
         timestamp: 0, gridSize: 80, cellSizeM: 0.75, fwdMaxM: 42.0, fwdMinM: -18.0, latMinM: -30.0,
         cells: [], entities: [], depthHitPoints: [],
-        buildingCellCount: 0, roadCellCount: 0, sidewalkCellCount: 0, personCount: 0, vehicleCount: 0
+        buildingCellCount: 0, roadCellCount: 0, sidewalkCellCount: 0,
+        personCount: 0, civilianCount: 0, policeCount: 0, hostileCount: 0, vehicleCount: 0
     )
 }
 
@@ -232,7 +251,8 @@ public final class SemanticEnvMap: @unchecked Sendable {
         deltaYawRad: Double,
         rays: [SemanticRaySample],
         detections: [PerceivedEntityDetection],
-        nowTs: TimeInterval
+        nowTs: TimeInterval,
+        takingDamage: Bool = false
     ) {
         let dt = lastUpdateTs > 0 ? max(0.01, min(0.35, nowTs - lastUpdateTs)) : (1.0 / 15.0)
         lastUpdateTs = nowTs
@@ -278,8 +298,8 @@ public final class SemanticEnvMap: @unchecked Sendable {
             }
         }
 
-        // 3. Associate & update dynamic entities (people & vehicles) with velocity tracking
-        updateEntities(detections: detections, dt: dt, nowTs: nowTs)
+        // 3. Associate & update dynamic entities (people: civilian/police/hostile & vehicles) with velocity tracking
+        updateEntities(detections: detections, dt: dt, nowTs: nowTs, takingDamage: takingDamage)
     }
 
     private func stampFreeTerrain(latM: Double, fwdM: Double, kind: SemanticCellClass, nowTs: TimeInterval) {
@@ -367,8 +387,24 @@ public final class SemanticEnvMap: @unchecked Sendable {
         }
     }
 
-    private func updateEntities(detections: [PerceivedEntityDetection], dt: Double, nowTs: TimeInterval) {
+    private func updateEntities(detections: [PerceivedEntityDetection], dt: Double, nowTs: TimeInterval, takingDamage: Bool) {
         var matchedTrackIndices = Set<Int>()
+
+        func classifyPersonRole(prevRole: PersonRole, detRole: PersonRole, latM: Double, fwdM: Double, vLat: Double, vFwd: Double) -> PersonRole {
+            // Police classification is sticky once confirmed (uniform / patrol / wanted badge)
+            if detRole == .police || prevRole == .police { return .police }
+            if detRole == .hostile || prevRole == .hostile { return .hostile }
+            // Auto-detect hostile/aggressive pedestrian from fast direct closing speed toward ego (>= 2.15 m/s within 11m)
+            // OR physical damage while standing right beside ego (<= 6.5m)!
+            let dist = hypot(latM, fwdM)
+            if dist > 0.15 && dist <= 11.0 {
+                // Closing speed = -(r_hat · v)
+                let closingSpeed = -(latM * vLat + fwdM * vFwd) / dist
+                if closingSpeed >= 2.15 { return .hostile }
+            }
+            if takingDamage && dist <= 6.5 { return .hostile }
+            return .civilian
+        }
 
         for det in detections {
             let gateM: Double = (det.kind == .person) ? 2.4 : 4.2
@@ -405,25 +441,38 @@ public final class SemanticEnvMap: @unchecked Sendable {
                 tr.yawRad = det.yawRad
                 tr.halfLengthM = det.halfLengthM
                 tr.halfWidthM = det.halfWidthM
+                if tr.kind == .person {
+                    tr.personRole = classifyPersonRole(
+                        prevRole: tr.personRole, detRole: det.personRole,
+                        latM: tr.latM, fwdM: tr.fwdM, vLat: tr.vLatMps, vFwd: tr.vFwdMps
+                    )
+                }
                 tr.lastSeenTs = nowTs
                 tr.hits += 1
                 entities[idx] = tr
             } else {
+                let initVL = det.measuredVLatMps ?? 0.0
+                let initVF = det.measuredVFwdMps ?? 0.0
+                let role: PersonRole = (det.kind == .person)
+                    ? classifyPersonRole(prevRole: .civilian, detRole: det.personRole, latM: det.latM, fwdM: det.fwdM, vLat: initVL, vFwd: initVF)
+                    : .civilian
                 let tr = TrackedEnvEntity(
                     id: nextEntityId,
                     kind: det.kind,
+                    personRole: role,
                     latM: det.latM,
                     fwdM: det.fwdM,
                     yawRad: det.yawRad,
                     halfLengthM: det.halfLengthM,
                     halfWidthM: det.halfWidthM,
-                    vLatMps: det.measuredVLatMps ?? 0.0,
-                    vFwdMps: det.measuredVFwdMps ?? 0.0,
+                    vLatMps: initVL,
+                    vFwdMps: initVF,
                     lastSeenTs: nowTs,
                     hits: 1
                 )
                 nextEntityId += 1
                 entities.append(tr)
+                matchedTrackIndices.insert(entities.count - 1)
             }
         }
 
@@ -522,9 +571,18 @@ public final class SemanticEnvMap: @unchecked Sendable {
             default: break
             }
         }
-        var pCnt = 0, vCnt = 0
+        var pCnt = 0, civCnt = 0, polCnt = 0, hosCnt = 0, vCnt = 0
         for e in entities {
-            if e.kind == .person { pCnt += 1 } else { vCnt += 1 }
+            if e.kind == .person {
+                pCnt += 1
+                switch e.personRole {
+                case .civilian: civCnt += 1
+                case .police: polCnt += 1
+                case .hostile: hosCnt += 1
+                }
+            } else {
+                vCnt += 1
+            }
         }
         let hits = lastDepthHitPoints.map { [$0.latM, $0.fwdM, Double($0.hitClass.rawValue)] }
         return SemanticEnvMapSnapshot(
@@ -541,6 +599,9 @@ public final class SemanticEnvMap: @unchecked Sendable {
             roadCellCount: rCnt,
             sidewalkCellCount: sCnt,
             personCount: pCnt,
+            civilianCount: civCnt,
+            policeCount: polCnt,
+            hostileCount: hosCnt,
             vehicleCount: vCnt
         )
     }
@@ -565,7 +626,9 @@ public final class SemanticEnvMap: @unchecked Sendable {
         forwardStepM: Double,
         deltaYawRad: Double,
         isDriving: Bool,
-        nowTs: TimeInterval
+        nowTs: TimeInterval,
+        wantedStars: Int = 0,
+        takingDamage: Bool = false
     ) -> [SemanticRaySample] {
         let dw = 214, dh = 120
         let hasDepth = (depth214?.count == dw * dh)
@@ -580,7 +643,9 @@ public final class SemanticEnvMap: @unchecked Sendable {
         for box in yoloBoxes {
             let lbl = box.label.lowercased()
             let isVeh = vehLabels.contains(lbl)
-            let isPed = (lbl == "person")
+            let isPoliceLbl = (lbl == "police" || lbl == "cop" || lbl == "officer" || lbl == "person_police")
+            let isHostileLbl = (lbl == "hostile" || lbl == "attacker" || lbl == "person_hostile" || lbl == "aggressor")
+            let isPed = (lbl == "person" || isPoliceLbl || isHostileLbl)
             guard isVeh || isPed else { continue }
 
             let cx = box.x + box.w * 0.5
@@ -636,13 +701,22 @@ public final class SemanticEnvMap: @unchecked Sendable {
 
             let latM = estDistM * (cx - 0.5) * 1.38
             if estDistM <= 34.0 && abs(latM) <= 26.0 {
+                let role: PersonRole
+                if isPoliceLbl || (isPed && wantedStars >= 1 && estDistM <= 12.0) {
+                    role = .police
+                } else if isHostileLbl {
+                    role = .hostile
+                } else {
+                    role = .civilian
+                }
                 detections.append(PerceivedEntityDetection(
                     kind: isVeh ? .vehicle : .person,
                     latM: latM,
                     fwdM: estDistM,
                     yawRad: 0.0,
                     halfLengthM: isVeh ? (lbl == "truck" || lbl == "bus" ? 3.2 : 2.25) : 0.38,
-                    halfWidthM: isVeh ? (lbl == "truck" || lbl == "bus" ? 1.25 : 0.98) : 0.38
+                    halfWidthM: isVeh ? (lbl == "truck" || lbl == "bus" ? 1.25 : 0.98) : 0.38,
+                    personRole: role
                 ))
             }
         }
@@ -734,7 +808,8 @@ public final class SemanticEnvMap: @unchecked Sendable {
             deltaYawRad: deltaYawRad,
             rays: rays,
             detections: detections,
-            nowTs: nowTs
+            nowTs: nowTs,
+            takingDamage: takingDamage
         )
         return rays
     }
@@ -823,6 +898,8 @@ public struct UnifiedS0Output: Sendable {
     public let minClearanceBuildingM: Double
     public let minClearanceCarM: Double
     public let minClearancePersonM: Double
+    public let minClearancePoliceM: Double
+    public let minClearanceHostileM: Double
     public let selectedTrajectory: [[Double]] // [[latM, fwdM], ...]
     public let candidateArcs: [CandidateArcDebug]
     public let reasonZh: String
@@ -865,22 +942,26 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
 
     // MARK: - Instantaneous Clearance Audit
 
-    private func measureImmediateClearances(map: SemanticEnvMap, rays: [SemanticRaySample]) -> (bldg: Double, car: Double, person: Double) {
+    private func measureImmediateClearances(map: SemanticEnvMap, rays: [SemanticRaySample]) -> (bldg: Double, car: Double, person: Double, police: Double, hostile: Double) {
         var minB = map.minDistanceToCellClass(latM: 0, fwdM: 0, targetClass: .building, searchRadiusM: 12.0)
         for ray in rays where ray.hitClass == .building || ray.hitClass == .water {
             if ray.hitDistM < minB { minB = ray.hitDistM }
         }
         var minC = 99.0
         var minP = 99.0
+        var minPol = 99.0
+        var minHos = 99.0
         for e in map.entities {
             let d = SemanticEnvMap.distanceToEntityOBB(pLat: 0, pFwd: 0, entity: e, atTime: 0.0)
             if e.kind == .vehicle {
                 if d < minC { minC = d }
             } else {
                 if d < minP { minP = d }
+                if e.personRole == .police && d < minPol { minPol = d }
+                if e.personRole == .hostile && d < minHos { minHos = d }
             }
         }
-        return (minB, minC, minP)
+        return (minB, minC, minP, minPol, minHos)
     }
 
     // MARK: - Mode A: Collision-Free Walking S0
@@ -913,18 +994,45 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             walkBypassSign = 0.0
         }
 
-        // Candidate heading fan (-145..+145 deg) × brisk walking speed tiers (3.6, 2.4, 1.4 m/s)
+        // Candidate heading fan (-145..+145 deg) × brisk walking / threat-sprint speed tiers!
+        // Trigger early at 13.5m so ego flanks wide BEFORE a charging Police/Hostile NPC can close inside braking skid distance!
+        let threatNearby = (clr.police < 13.5 || clr.hostile < 13.5)
         let anglesDeg: [Double] = [
             0, -10, 10, -22, 22, -35, 35, -50, 50, -68, 68, -88, 88, -112, 112, -138, 138, 180
         ]
-        let speeds: [Double] = [3.6, 2.4, 1.4]
-        let evalTimes: [Double] = [0.08, 0.22, 0.42, 0.68, 1.00, 1.38]
+        let speeds: [Double] = threatNearby ? [4.8, 3.8, 2.8, 1.8] : [3.6, 2.4, 1.4]
+        // Dense close-range time samples prevent fast 4.8 m/s sprint + 2.25 m/s pursuer from tunneling between samples!
+        // When a Police/Hostile pursuer closes inside 3.2m, switch to agile 0.62s close-quarters dodge window!
+        let urgentCloseThreat = (clr.police < 3.4 || clr.hostile < 3.0)
+        let evalTimes: [Double] = urgentCloseThreat
+            ? [0.06, 0.14, 0.24, 0.38, 0.56]
+            : [0.06, 0.14, 0.24, 0.38, 0.58, 0.84, 1.12, 1.35]
 
         let egoRadius = 0.40
         // Include 0.75m grid half-diagonal quantization padding (0.53m) + inertia safety margin!
         let hardBldgMargin = egoRadius + 0.68       // 1.08m from mapped building cell center
-        let hardPersonMargin = egoRadius + 0.96     // 1.36m strict personal-space shield!
-        let hardCarMargin = egoRadius + 1.08        // 1.48m from vehicle OBB
+        // During active Police/Hostile chase, allow nimble 0.98m civilian pass-through (still +24cm clean gap!)
+        // so ego NEVER freezes at 0 m/s on a crowded sidewalk while being chased!
+        let hardCivilianMargin = threatNearby ? (egoRadius + 0.58) : (egoRadius + 0.96)
+        let hardHostileMargin = egoRadius + 1.85    // 2.25m wide flank clearance around hostile NPCs!
+        let hardPoliceMargin = egoRadius + 2.15     // 2.55m wide arrest-zone flank clearance around police!
+        let hardCarMargin = egoRadius + 1.25        // 1.65m strict vehicle shield even during evasive sprints!
+
+        // Compute normalized repulsive escape direction away from any close Police/Hostile threat (< 8.5m)
+        var awayLat = 0.0
+        var awayFwd = 0.0
+        if threatNearby {
+            for e in map.entities where e.kind == .person && e.personRole != .civilian {
+                let d = hypot(e.latM, e.fwdM)
+                if d > 0.05 && d < 9.0 {
+                    let w = ((9.0 - d) / d) * (e.personRole == .police ? 1.4 : 1.2)
+                    awayLat -= e.latM * w
+                    awayFwd -= e.fwdM * w
+                }
+            }
+            let aNorm = hypot(awayLat, awayFwd)
+            if aNorm > 1e-4 { awayLat /= aNorm; awayFwd /= aNorm }
+        }
 
         var bestScore = -1e9
         var bestAngle = 0.0
@@ -933,6 +1041,13 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
         var bestReason = "🚶 步行 S0 停步禮讓觀察"
         var debugArcs: [CandidateArcDebug] = []
         debugArcs.reserveCapacity(anglesDeg.count)
+
+        // Best sprint-escape fallback when a Police/Hostile pursuer is already inside normal margin:
+        // strictly collision-free against buildings, water, cars & civilians, maximizing separation from pursuers!
+        var bestThreatEscScore = -1e9
+        var bestThreatEscAng = 0.0
+        var bestThreatEscSpd = 0.0
+        var bestThreatEscPts: [[Double]] = [[0, 0]]
 
         for deg in anglesDeg {
             let ang = deg * Double.pi / 180.0
@@ -943,11 +1058,14 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             var arcSamplePts: [[Double]] = []
 
             for spd in speeds {
-                let cappedSpd = min(spd, max(0.9, goalDist * 1.15))
+                let cappedSpd = threatNearby ? spd : min(spd, max(0.9, goalDist * 1.15))
                 var safe = true
+                var safeStaticAndCiv = true
                 var minBldgD = 12.0
                 var minCarD = 20.0
                 var minPedD = 20.0
+                var minPoliceD = 25.0
+                var minHostileD = 25.0
                 var roadSteps = 0
                 var sidewalkSteps = 0
                 var unknownSteps = 0
@@ -956,39 +1074,45 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 // Immediate depth-ray reflex guard along candidate direction (within +/-16 deg)
                 for ray in input.depthRays where ray.hitClass == .building || ray.hitClass == .water {
                     if abs(SemanticEnvMap.wrapAngle(ray.angleRad - ang)) <= 0.28 {
-                        if ray.hitDistM < cappedSpd * 0.60 + hardBldgMargin {
-                            safe = false
+                        if ray.hitDistM < cappedSpd * 0.50 + hardBldgMargin {
+                            safe = false; safeStaticAndCiv = false
                             break
                         }
                     }
                 }
-                if !safe { continue }
+                if !safeStaticAndCiv { continue }
 
                 for t in evalTimes {
-                    // Include 15Hz latency inertia carry along current forward speed
-                    let dist = cappedSpd * t + (abs(ang) < 0.8 ? input.currentSpeedMps * 0.08 : 0.0)
-                    let px = dist * sinA
-                    let py = dist * cosA
+                    // Realistic human inertia rollout: blend current forward momentum during first 0.25s braking/turn phase!
+                    let blend = min(1.0, t / 0.28)
+                    let skidFwd = input.currentSpeedMps * (1.0 - blend) * 0.24
+                    let px = cappedSpd * t * sinA
+                    let py = cappedSpd * t * cosA + skidFwd
                     pts.append([px, py])
 
-                    // 0. Never walk blind backward/sideways (>72 deg outside FOV) into unmapped `.unknown` fog-of-war!
+                    // 0. Never walk blind into unmapped `.unknown` fog-of-war — EXCEPT allow >2.5m behind ego during threat retreat
+                    //    (ego just walked through the immediate 2.5m behind it, so don't block a lifesaving 180-deg retreat!).
                     let cellCls = map.cellClass(latM: px, fwdM: py)
-                    if abs(ang) > 1.25 && cellCls == .unknown {
-                        safe = false
+                    if abs(ang) > 1.25 && cellCls == .unknown && (!threatNearby || t <= 0.45) {
+                        safe = false; safeStaticAndCiv = false
                         break
                     }
 
                     // 1. Building / Wall / Water hard clearance from persistent SemanticEnvMap
-                    let bDist = map.minDistanceToCellClass(latM: px, fwdM: py, targetClass: .building, searchRadiusM: 2.8)
-                    if bDist < minBldgD { minBldgD = bDist }
-                    if bDist < hardBldgMargin {
-                        safe = false
-                        break
-                    }
-                    let wDist = map.minDistanceToCellClass(latM: px, fwdM: py, targetClass: .water, searchRadiusM: 1.8)
-                    if wDist < hardBldgMargin + 0.25 {
-                        safe = false
-                        break
+                    //    Human stopping distance at 4.8 m/s (a=6.5 m/s^2) is 1.77m (~0.58s), so during threat sprints
+                    //    only check static walls within 0.62s (don't reject 4.8 m/s sprint because of a far wall 6.5m away!).
+                    if !threatNearby || t <= 0.85 {
+                        let bDist = map.minDistanceToCellClass(latM: px, fwdM: py, targetClass: .building, searchRadiusM: 2.8)
+                        if bDist < minBldgD { minBldgD = bDist }
+                        if bDist < hardBldgMargin {
+                            safe = false; safeStaticAndCiv = false
+                            break
+                        }
+                        let wDist = map.minDistanceToCellClass(latM: px, fwdM: py, targetClass: .water, searchRadiusM: 1.8)
+                        if wDist < hardBldgMargin + 0.25 {
+                            safe = false; safeStaticAndCiv = false
+                            break
+                        }
                     }
 
                     // 2. Semantic terrain preference (prefer sidewalk & crosswalk over active road; avoid blind unknown reverse!)
@@ -996,36 +1120,76 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                     else if cellCls == .sidewalk || cellCls == .crosswalk { sidewalkSteps += 1 }
                     else if cellCls == .unknown { unknownSteps += 1 }
 
-                    // 3. Dynamic tracked Vehicles & Pedestrians across swept interval [t-0.1, t+0.30]
+                    // 3. Dynamic tracked Vehicles & Pedestrians (strictly time-matched at `t` for pursuing Police/Hostiles!)
                     for e in map.entities {
                         if e.kind == .vehicle {
                             let carSpd = e.speedMps
                             let frontDanger = carSpd > 0.5 ? (carSpd * 0.95 + 2.6) : 0.45
                             let d0 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: max(0.0, t - 0.10), extraFrontM: frontDanger)
                             let d1 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t, extraFrontM: frontDanger)
-                            let d2 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t + 0.30, extraFrontM: frontDanger)
+                            let d2 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t + 0.35, extraFrontM: frontDanger)
                             let d = min(d0, min(d1, d2))
                             if d < minCarD { minCarD = d }
                             if d < hardCarMargin {
-                                safe = false
+                                safe = false; safeStaticAndCiv = false
                                 break
                             }
                         } else {
-                            let d0 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: max(0.0, t - 0.10))
-                            let d1 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t)
-                            let d2 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t + 0.30)
-                            let d = min(d0, min(d1, d2))
+                            // Compare ego(t) vs pursuer(t) at MATCHED timestamp t (avoids false ghost collision when sprinting away!)
+                            let dSame = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t)
+                            let d: Double
+                            if e.personRole == .civilian {
+                                let d0 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: max(0.0, t - 0.10))
+                                let d2 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t + 0.25)
+                                d = min(d0, min(dSame, d2))
+                            } else {
+                                d = dSame
+                            }
                             if d < minPedD { minPedD = d }
-                            if d < hardPersonMargin {
+                            let reqMargin: Double
+                            switch e.personRole {
+                            case .police:
+                                if d < minPoliceD { minPoliceD = d }
+                                reqMargin = hardPoliceMargin
+                            case .hostile:
+                                if d < minHostileD { minHostileD = d }
+                                reqMargin = hardHostileMargin
+                            case .civilian:
+                                reqMargin = hardCivilianMargin
+                            }
+                            if d < reqMargin {
                                 safe = false
-                                break
+                                // Never abort full-horizon check for Police/Hostile threat-escape fallback:
+                                // keep evaluating buildings/cars/civilians & true t=1.35s escape separation!
+                                if e.personRole == .civilian {
+                                    safeStaticAndCiv = false
+                                    break
+                                }
                             }
                         }
                     }
-                    if !safe { break }
+                    if !safeStaticAndCiv { break }
                 }
 
                 if pts.count > arcSamplePts.count { arcSamplePts = pts }
+                if !safe && safeStaticAndCiv && threatNearby {
+                    let endPt = pts.last ?? [0, 0]
+                    var endMinThreat = 25.0
+                    for e in map.entities where e.kind == .person && e.personRole != .civilian {
+                        let dEnd = SemanticEnvMap.distanceToEntityOBB(pLat: endPt[0], pFwd: endPt[1], entity: e, atTime: evalTimes.last ?? 1.35)
+                        if dEnd < endMinThreat { endMinThreat = dEnd }
+                    }
+                    // Strictly forbid tunneling through a pursuer! Weight trajectory MINIMUM threat clearance overwhelmingly!
+                    let minThreatNow = min(minPoliceD, minHostileD)
+                    let tunnelPenalty = (minThreatNow < 1.08) ? -60.0 : 0.0
+                    let escScore = tunnelPenalty + minThreatNow * 14.0 + endMinThreat * 2.2 + cappedSpd * 1.1 - abs(SemanticEnvMap.wrapAngle(ang - prevWalkHeadingRad)) * 0.35
+                    if escScore > bestThreatEscScore {
+                        bestThreatEscScore = escScore
+                        bestThreatEscAng = ang
+                        bestThreatEscSpd = cappedSpd
+                        bestThreatEscPts = pts
+                    }
+                }
                 guard safe else { continue }
 
                 // Score this safe walking trajectory
@@ -1036,15 +1200,22 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 let angDiffGoal = abs(SemanticEnvMap.wrapAngle(ang - goalAngle))
                 let angDiffPrev = abs(SemanticEnvMap.wrapAngle(ang - prevWalkHeadingRad))
 
-                var score = progressM * 3.8
-                score += cappedSpd * 0.55
-                score -= angDiffGoal * 0.65
-                score -= angDiffPrev * 0.50
+                var score = progressM * (threatNearby ? 1.8 : 3.8)
+                score += cappedSpd * (threatNearby ? 1.55 : 0.55)
+                score -= angDiffGoal * (threatNearby ? 0.25 : 0.65)
+                score -= angDiffPrev * 0.40
                 score += min(2.6, minBldgD) * 0.90
                 score += min(4.2, minCarD) * 0.50
                 score += min(3.2, minPedD) * 0.60
-                score += Double(sidewalkSteps) * 0.20
-                score -= Double(roadSteps) * 0.14
+                // Strong tactical evasion rewards away from police officers & hostile attackers!
+                score += min(10.0, minPoliceD) * 3.60
+                score += min(9.0, minHostileD) * 3.20
+                if threatNearby && (abs(awayLat) > 0.01 || abs(awayFwd) > 0.01) {
+                    let awayAlign = sinA * awayLat + cosA * awayFwd
+                    score += awayAlign * 2.85
+                }
+                score += Double(sidewalkSteps) * (threatNearby ? 0.05 : 0.20)
+                score -= Double(roadSteps) * (threatNearby ? 0.02 : 0.14)
                 score -= Double(unknownSteps) * 0.35
 
                 // Wall-bypass consistency bonus when rounding a building
@@ -1063,10 +1234,14 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                     bestAngle = ang
                     bestSpeed = cappedSpd
                     bestPts = pts
-                    if minCarD < 4.5 {
+                    if minPoliceD < 7.5 {
+                        bestReason = String(format: "🚔 步行 S0 偵測警察 (距 %.1fm) 加速繞離警戒圈", minPoliceD)
+                    } else if minHostileD < 6.5 {
+                        bestReason = String(format: "🥊 步行 S0 偵測攻擊性路人 (距 %.1fm) 衝刺閃避脫離", minHostileD)
+                    } else if minCarD < 4.5 {
                         bestReason = String(format: "🚶 步行 S0 避讓車輛 (距車 %.1fm) 沿安全側通行", minCarD)
                     } else if minPedD < 2.6 {
-                        bestReason = String(format: "🚶 步行 S0 禮讓行人 (距人 %.1fm) 平滑繞行", minPedD)
+                        bestReason = String(format: "🚶 步行 S0 禮讓普通路人 (距人 %.1fm) 平滑繞行", minPedD)
                     } else if minBldgD < 1.8 {
                         bestReason = String(format: "🚶 步行 S0 貼建築安全距 (%.1fm) 沿走廊繞行", minBldgD)
                     } else {
@@ -1080,6 +1255,16 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             }
         }
 
+        // If a Police/Hostile pursuer compressed normal margin, NEVER freeze at 0 m/s — take the highest-separation sprint arc!
+        if bestSpeed <= 0.05 && threatNearby && bestThreatEscSpd > 0.1 {
+            bestAngle = bestThreatEscAng
+            bestSpeed = bestThreatEscSpd
+            bestPts = bestThreatEscPts
+            bestReason = (clr.police <= clr.hostile)
+                ? "🚔 步行 S0 極限衝刺甩離警察追捕"
+                : "🥊 步行 S0 極限衝刺甩開攻擊性路人"
+        }
+
         // Active evasion fallback if all normal arcs are blocked: NEVER freeze in front of an approaching pedestrian!
         // Try 4 candidate sidestep bearings (repulsive away, perp-left, perp-right, opposite-velocity) and pick first safe one!
         let emergencyStop = (bestSpeed <= 0.05)
@@ -1088,8 +1273,10 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             var repFwd = 0.0
             for e in map.entities {
                 let d = hypot(e.latM, e.fwdM)
-                if d < 3.5 && d > 0.05 {
-                    let w = (3.5 - d) / d
+                let rangeM: Double = (e.kind == .person && e.personRole == .police) ? 7.5 : ((e.kind == .person && e.personRole == .hostile) ? 6.5 : 3.5)
+                let roleBoost: Double = (e.kind == .person && e.personRole == .police) ? 3.0 : ((e.kind == .person && e.personRole == .hostile) ? 2.4 : 1.0)
+                if d < rangeM && d > 0.05 {
+                    let w = ((rangeM - d) / d) * roleBoost
                     repLat -= e.latM * w
                     repFwd -= e.fwdM * w
                 }
@@ -1098,12 +1285,12 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 let baseAng = atan2(repLat, repFwd)
                 let candAngs = [baseAng, baseAng + 0.85, baseAng - 0.85, baseAng + 1.45, baseAng - 1.45, baseAng + 2.2, baseAng - 2.2, baseAng + Double.pi]
                 for escAng in candAngs {
-                    let escSpd = 2.65
+                    let escSpd = threatNearby ? 3.85 : 2.65
                     let ex = escSpd * 0.42 * sin(escAng)
                     let ey = escSpd * 0.42 * cos(escAng)
                     let cEsc = map.cellClass(latM: ex, fwdM: ey)
                     guard cEsc != .unknown && cEsc != .building && cEsc != .water else { continue }
-                    guard map.minDistanceToCellClass(latM: ex, fwdM: ey, targetClass: .building, searchRadiusM: 1.8) >= 1.10 else { continue }
+                    guard map.minDistanceToCellClass(latM: ex, fwdM: ey, targetClass: .building, searchRadiusM: 1.8) >= 1.08 else { continue }
                     var rayBlocked = false
                     for ray in input.depthRays where ray.hitClass == .building || ray.hitClass == .water {
                         if abs(SemanticEnvMap.wrapAngle(ray.angleRad - escAng)) <= 0.30 && ray.hitDistM < 1.35 {
@@ -1120,7 +1307,7 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                         } else {
                             let dNow = SemanticEnvMap.distanceToEntityOBB(pLat: 0, pFwd: 0, entity: e, atTime: 0.0)
                             let dEsc = SemanticEnvMap.distanceToEntityOBB(pLat: ex, pFwd: ey, entity: e, atTime: 0.40)
-                            if dEsc < max(0.88, dNow - 0.05) {
+                            if dEsc < max(0.92, dNow - 0.05) {
                                 entSafe = false; break
                             }
                         }
@@ -1130,22 +1317,24 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                             mode: .walking,
                             steerNorm: max(-1.0, min(1.0, escAng / 1.2)),
                             targetSpeedMps: escSpd,
-                            throttleNorm: 0.50,
+                            throttleNorm: threatNearby ? 0.95 : 0.50,
                             brakeNorm: 0.0,
                             walkCmdLatMps: escSpd * sin(escAng),
                             walkCmdFwdMps: escSpd * cos(escAng),
-                            walkYawRateRadS: max(-2.2, min(2.2, escAng * 1.8)),
-                            lx: Int16((sin(escAng) * 18000.0).rounded()),
-                            ly: Int16((-cos(escAng) * 18000.0).rounded()),
-                            rx: 0, r2: 0, l2: 0, holdCross: false,
+                            walkYawRateRadS: max(-2.4, min(2.4, escAng * 2.0)),
+                            lx: Int16((sin(escAng) * 24000.0).rounded()),
+                            ly: Int16((-cos(escAng) * 24000.0).rounded()),
+                            rx: 0, r2: 0, l2: 0, holdCross: threatNearby,
                             emergencyStop: false,
                             reversing: false,
                             minClearanceBuildingM: clr.bldg,
                             minClearanceCarM: clr.car,
                             minClearancePersonM: clr.person,
+                            minClearancePoliceM: clr.police,
+                            minClearanceHostileM: clr.hostile,
                             selectedTrajectory: [[0.0, 0.0], [ex, ey]],
                             candidateArcs: debugArcs,
-                            reasonZh: "🚶 步行 S0 主動側身讓道（避開迎面行人/車輛）"
+                            reasonZh: clr.police < 7.5 ? "🚔 步行 S0 緊急閃離警察攔截範圍" : (clr.hostile < 6.5 ? "🥊 步行 S0 衝刺閃避攻擊性路人" : "🚶 步行 S0 主動側身讓道（避開迎面行人/車輛）")
                         )
                     }
                 }
@@ -1172,6 +1361,8 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 minClearanceBuildingM: clr.bldg,
                 minClearanceCarM: clr.car,
                 minClearancePersonM: clr.person,
+                minClearancePoliceM: clr.police,
+                minClearanceHostileM: clr.hostile,
                 selectedTrajectory: [[0.0, 0.0]],
                 candidateArcs: debugArcs,
                 reasonZh: stopReason
@@ -1182,16 +1373,17 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
         // Mark selected arc for visualization
         let cmdLat = bestSpeed * sin(bestAngle)
         let cmdFwd = bestSpeed * cos(bestAngle)
-        // Smoothly align camera/facing heading toward walking direction
-        let yawRate = max(-2.2, min(2.2, bestAngle * 2.4))
-        let lxNorm = max(-1.0, min(1.0, cmdLat / 3.5))
-        let lyNorm = max(-1.0, min(1.0, cmdFwd / 3.5))
+        // Smoothly align camera/facing heading toward walking direction (faster agile turn when evading threats!)
+        let maxYawR = threatNearby ? 3.6 : 2.4
+        let yawRate = max(-maxYawR, min(maxYawR, bestAngle * (threatNearby ? 3.2 : 2.4)))
+        let lxNorm = max(-1.0, min(1.0, cmdLat / 3.8))
+        let lyNorm = max(-1.0, min(1.0, cmdFwd / 3.8))
 
         return UnifiedS0Output(
             mode: .walking,
             steerNorm: max(-1.0, min(1.0, bestAngle / 1.2)),
             targetSpeedMps: bestSpeed,
-            throttleNorm: min(1.0, bestSpeed / 3.5),
+            throttleNorm: min(1.0, bestSpeed / 4.2),
             brakeNorm: 0.0,
             walkCmdLatMps: cmdLat,
             walkCmdFwdMps: cmdFwd,
@@ -1205,6 +1397,8 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             minClearanceBuildingM: clr.bldg,
             minClearanceCarM: clr.car,
             minClearancePersonM: clr.person,
+            minClearancePoliceM: clr.police,
+            minClearanceHostileM: clr.hostile,
             selectedTrajectory: bestPts,
             candidateArcs: debugArcs,
             reasonZh: bestReason
@@ -1227,7 +1421,9 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
         // Safety margins (include 0.75m grid half-diagonal 0.53m + 15Hz latency + 1.55-ton inertia!)
         let bldgHardDist = carBodyRadius + 0.68      // 1.70m from spine (zero building hits!)
         let sidewalkHardDist = carBodyRadius + 0.16  // 1.18m from spine (all 4 wheels strictly on road, smooth 90-deg turns!)
-        let personHardDist = carBodyRadius + 1.55    // 2.57m from spine (generous human safety halo!)
+        let civilianHardDist = carBodyRadius + 1.55  // 2.57m from spine (generous human safety halo!)
+        let hostileHardDist = carBodyRadius + 1.35   // 2.37m from spine (swerve cleanly around charging attackers without freezing!)
+        let policeHardDist = carBodyRadius + 1.65    // 2.67m from spine (evade police pull-out range while staying mobile!)
         let carHardDist = carBodyRadius + 0.92       // 1.94m from spine to other car OBB edge
 
         // Account for 15Hz latency (0.16s) + realistic braking deceleration (7.2 m/s^2 for 1.55-ton car)
@@ -1264,6 +1460,8 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                     minClearanceBuildingM: clr.bldg,
                     minClearanceCarM: clr.car,
                     minClearancePersonM: clr.person,
+                    minClearancePoliceM: clr.police,
+                    minClearanceHostileM: clr.hostile,
                     selectedTrajectory: [[0.0, 0.0], [steerRev * 1.2, -3.5]],
                     candidateArcs: [],
                     reasonZh: "🔄 開車 S0 安全倒車脫困（後方環境地圖已確認淨空）"
@@ -1273,13 +1471,14 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             }
         }
 
-        // Proactive Crosswalk & Road-Crossing Pedestrian Yield:
-        // Detect ANY pedestrian ACTUALLY on road/crosswalk (or stepping into our lane |latM| < 2.2m),
-        // ignoring pedestrians walking safely along raised sidewalks outside the asphalt!
+        // Proactive Crosswalk & Road-Crossing Civilian Pedestrian Yield:
+        // ONLY yield/brake to 0 m/s for ORDINARY CIVILIANS crossing the road/crosswalk!
+        // NEVER brake to 0 m/s right beside a pursuing Police officer or Hostile attacker (they will yank you out of the car!);
+        // instead, Driving S0 actively swerves around Police/Hostiles and maintains escape speed!
         var pedYieldUrgent = false
         var pedNearestM = 99.0
         let yieldHorizonM = max(9.5, stopDistNow + 5.0)
-        for e in map.entities where e.kind == .person {
+        for e in map.entities where e.kind == .person && e.personRole == .civilian {
             for tCheck in [0.0, 0.4, 0.8, 1.3, 1.9, 2.5] {
                 let pc = e.predictedCenter(at: tCheck)
                 if pc.fwdM > 0.2 && pc.fwdM < yieldHorizonM && abs(pc.latM) < 2.8 {
@@ -1291,6 +1490,7 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 }
             }
         }
+        let driveThreatNearby = (clr.police < 10.5 || clr.hostile < 10.5)
 
         // Blind-intersection speed cap: if a building corner sits within 12m at +/-25..55 deg OR crosswalk ahead,
         // cap cruising speed to 8.8 m/s (brisk city speed with stopping distance < 6m!)
@@ -1332,6 +1532,13 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
         var debugArcs: [CandidateArcDebug] = []
         debugArcs.reserveCapacity(kappas.count)
 
+        // Track best "threat-evasion fallback" arc (strictly collision-free vs buildings/sidewalks/cars/civilians,
+        // maximizing clearance from pursuing police/hostiles!) so a car NEVER freezes at 0 m/s to get pulled out!
+        var bestThreatEscapeScore = -1e9
+        var bestThreatEscapeKappa = 0.0
+        var bestThreatEscapeSpeed = 0.0
+        var bestThreatEscapePts: [[Double]] = [[0, 0]]
+
         for kappa in kappas {
             // Lateral grip speed cap: a_lat_max = 4.6 m/s^2 -> v_curve = sqrt(4.6 / |kappa|)
             let vCurveMax = min(maxZoneSpeed, sqrt(4.6 / max(0.005, abs(kappa))))
@@ -1342,10 +1549,13 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             for rawSpd in speedTiers {
                 let targetSpd = min(rawSpd, vCurveMax)
                 var safe = true
+                var safeStaticAndCiv = true
                 var minBldgD = 15.0
                 var minSidewalkD = 15.0
                 var minCarD = 30.0
                 var minPedD = 30.0
+                var minPoliceD = 30.0
+                var minHostileD = 30.0
                 var roadHits = 0
                 var unknownHits = 0
                 var pts: [[Double]] = [[0.0, 0.0]]
@@ -1391,12 +1601,12 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                         let bDist = map.minDistanceToCellClass(latM: px, fwdM: py, targetClass: .building, searchRadiusM: 3.6)
                         if bDist < minBldgD { minBldgD = bDist }
                         if bDist < bldgHardDist {
-                            safe = false
+                            safe = false; safeStaticAndCiv = false
                             break
                         }
                         let wDist = map.minDistanceToCellClass(latM: px, fwdM: py, targetClass: .water, searchRadiusM: 2.6)
                         if wDist < bldgHardDist {
-                            safe = false
+                            safe = false; safeStaticAndCiv = false
                             break
                         }
 
@@ -1404,7 +1614,7 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                         let swDist = map.minDistanceToCellClass(latM: px, fwdM: py, targetClass: .sidewalk, searchRadiusM: 2.6)
                         if swDist < minSidewalkD { minSidewalkD = swDist }
                         if swDist < sidewalkHardDist {
-                            safe = false
+                            safe = false; safeStaticAndCiv = false
                             break
                         }
 
@@ -1416,8 +1626,22 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                                 let d2 = SemanticEnvMap.distanceToEntityOBB(pLat: px, pFwd: py, entity: e, atTime: t + 0.45)
                                 let d = min(d0, min(d1, d2))
                                 if d < minPedD { minPedD = d }
-                                if d < personHardDist {
+                                let reqPedDist: Double
+                                switch e.personRole {
+                                case .police:
+                                    if d < minPoliceD { minPoliceD = d }
+                                    reqPedDist = policeHardDist
+                                case .hostile:
+                                    if d < minHostileD { minHostileD = d }
+                                    reqPedDist = hostileHardDist
+                                case .civilian:
+                                    reqPedDist = civilianHardDist
+                                }
+                                if d < reqPedDist {
                                     safe = false
+                                    if e.personRole == .civilian || d < (carBodyRadius + 0.65) {
+                                        safeStaticAndCiv = false
+                                    }
                                     break
                                 }
                             } else {
@@ -1430,14 +1654,14 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                                 if d < minCarD { minCarD = d }
                                 let reqCarD = carHardDist + min(0.85, vSim * 0.06)
                                 if d < reqCarD {
-                                    safe = false
+                                    safe = false; safeStaticAndCiv = false
                                     break
                                 }
                             }
                         }
-                        if !safe { break }
+                        if !safeStaticAndCiv { break }
                     }
-                    if !safe { break }
+                    if !safeStaticAndCiv { break }
 
                     let clsCenter = map.cellClass(latM: cx, fwdM: cy)
                     if clsCenter == .road || clsCenter == .crosswalk { roadHits += 1 }
@@ -1445,12 +1669,12 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 }
 
                 // Verify direct close-range depth rays along arc launch bearing don't see an unmapped wall inside stopping distance!
-                if safe {
+                if safeStaticAndCiv {
                     let launchAng = kappa * min(5.5, stopDistNow * 0.45)
                     for ray in input.depthRays where ray.hitClass == .building || ray.hitClass == .water {
                         if abs(SemanticEnvMap.wrapAngle(ray.angleRad - launchAng)) <= 0.20 {
                             if ray.hitDistM < max(4.0, stopDistNow) {
-                                safe = false
+                                safe = false; safeStaticAndCiv = false
                                 break
                             }
                         }
@@ -1458,6 +1682,15 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 }
 
                 if pts.count > arcSamplePts.count { arcSamplePts = pts }
+                if !safe && safeStaticAndCiv && driveThreatNearby {
+                    let escScore = min(minPoliceD, minHostileD) * 4.5 + targetSpd * 1.4 - abs(kappa) * 2.0
+                    if escScore > bestThreatEscapeScore {
+                        bestThreatEscapeScore = escScore
+                        bestThreatEscapeKappa = kappa
+                        bestThreatEscapeSpeed = max(7.5, targetSpd)
+                        bestThreatEscapePts = pts
+                    }
+                }
                 guard safe else { continue }
 
                 // Score this safe driving trajectory
@@ -1470,8 +1703,8 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 let steerJump = abs(steerNormCand - prevSteerNorm)
 
                 var score = progressM * 3.1
-                score += targetSpd * 1.45
-                score -= headingErr * 2.4
+                score += targetSpd * (driveThreatNearby ? 2.35 : 1.45)
+                score -= headingErr * (driveThreatNearby ? 1.6 : 2.4)
                 score -= steerJump * 1.0
                 score -= abs(kappa) * 2.2
                 score += Double(roadHits) * 0.75
@@ -1480,6 +1713,8 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 score += min(2.8, minSidewalkD) * 0.75
                 score += min(6.5, minCarD) * 0.85
                 score += min(6.0, minPedD) * 1.05
+                score += min(9.5, minPoliceD) * 2.60
+                score += min(8.5, minHostileD) * 2.20
 
                 let goalAlign = abs(SemanticEnvMap.wrapAngle(atan2(endPt[0], max(0.5, endPt[1])) - goalAngle))
                 score -= goalAlign * 1.2
@@ -1494,8 +1729,12 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                     bestKappa = kappa
                     bestSpeed = targetSpd
                     bestPts = pts
-                    if minPedD < 6.0 {
-                        bestReason = String(format: "🚗 開車 S0 偵測行人 (%.1fm) 減速安全繞行", minPedD)
+                    if minPoliceD < 7.5 {
+                        bestReason = String(format: "🚨🚗 開車 S0 避開警察攔截圈 (%.1fm) 加速改道脫離", minPoliceD)
+                    } else if minHostileD < 6.5 {
+                        bestReason = String(format: "⚠️🚗 開車 S0 閃避攻擊性路人 (%.1fm) 保持距離通行", minHostileD)
+                    } else if minPedD < 6.0 {
+                        bestReason = String(format: "🚗 開車 S0 偵測普通路人 (%.1fm) 減速安全繞行", minPedD)
                     } else if minCarD < 5.5 && abs(kappa) >= 0.03 {
                         bestReason = String(format: "🚗 開車 S0 變道閃避前車 (距車 %.1fm・轉彎半徑 %.0fm)", minCarD, 1.0 / max(0.01, abs(kappa)))
                     } else if minSidewalkD < 2.2 || minBldgD < 3.0 {
@@ -1511,13 +1750,24 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             }
         }
 
+        // If normal forward arcs were rejected only by a charging police/hostile threat, take the safest
+        // maximum-clearance swerve escape arc rather than freezing at 0 m/s to get pulled out!
+        if bestSpeed <= 0.1 && driveThreatNearby && bestThreatEscapeSpeed > 0.1 {
+            bestKappa = bestThreatEscapeKappa
+            bestSpeed = bestThreatEscapeSpeed
+            bestPts = bestThreatEscapePts
+            bestReason = (clr.police <= clr.hostile)
+                ? "🚨🚗 開車 S0 急轉甩脫逼近警察（絕不原地煞停遭拉下車）"
+                : "⚠️🚗 開車 S0 加速變道甩開攻擊性路人"
+        }
+
         // Proactive Pedestrian Yield & Emergency Brake Guard:
         // Only trigger straight-ahead pedestrian override when a road/crosswalk pedestrian is actually inside
         // our CHOSEN trajectory's corridor (not on a perpendicular intersection leg we are turning away from!)
         let noSafeForwardArc = (bestSpeed <= 0.1)
         var chosenArcBlockedByPed = false
         if !noSafeForwardArc && pedYieldUrgent {
-            for e in map.entities where e.kind == .person {
+            for e in map.entities where e.kind == .person && e.personRole == .civilian {
                 for tCheck in [0.0, 0.35, 0.75, 1.20] {
                     let pc = e.predictedCenter(at: tCheck)
                     let sCheck = max(0.5, min(stopDistNow + 2.8, pc.fwdM))
@@ -1559,6 +1809,8 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
                 minClearanceBuildingM: clr.bldg,
                 minClearanceCarM: clr.car,
                 minClearancePersonM: clr.person,
+                minClearancePoliceM: clr.police,
+                minClearanceHostileM: clr.hostile,
                 selectedTrajectory: [[0.0, 0.0]],
                 candidateArcs: debugArcs,
                 reasonZh: stopReason
@@ -1602,6 +1854,8 @@ public final class UnifiedCollisionFreeS0: @unchecked Sendable {
             minClearanceBuildingM: clr.bldg,
             minClearanceCarM: clr.car,
             minClearancePersonM: clr.person,
+            minClearancePoliceM: clr.police,
+            minClearanceHostileM: clr.hostile,
             selectedTrajectory: bestPts,
             candidateArcs: debugArcs,
             reasonZh: bestReason
