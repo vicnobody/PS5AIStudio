@@ -59,7 +59,14 @@ MODELS = ROOT / "models"
 OUT_DIR = ROOT / "logs/tuning_proofs"
 CLIPS_DIR = OUT_DIR / "bev10m3m_clips"
 
-COL_STAIRS_GREEN = (95, 240, 120)
+COL_STAIRS_CYAN = (245, 245, 175)       # Bright cyan-white climbable stairs
+COL_DESTRUCT_ORANGE = (30, 185, 255)    # Orange-Yellow destructible obstacles (fence/sign/pole/bush/chair/hydrant)
+COL_WATER_VIVID_BLUE = (255, 165, 22)   # Vivid Bright Blue water
+COL_CAR_DARK_GREEN = (48, 128, 28)      # Dark Pine Green (Truck / Bus)
+COL_CAR_EMERALD = (72, 186, 48)         # Medium Emerald Green (Parked Car / SUV LF)
+COL_CAR_LIME_HF = (116, 248, 118)       # Bright Lime Green (Moving Car HF)
+COL_CAR_MOTO_GREEN = (68, 224, 158)     # Yellow-Green (Motorcycle)
+COL_DOOR_MINT = (145, 238, 178)         # Pale Mint Green (Car interact door)
 
 # 8 Hand-Picked Iconic Pure-Raw (854x480) Real Collisions covering Walls, Driving, Cars, and Water+Seawall!
 FEATURED_CLIPS = [
@@ -114,11 +121,21 @@ struct Frame10mOut: Codable {
     let relSec: Double
     let tVidSec: Double
     let isDrivingEst: Bool
+    let egoVehicleClass: String
+    let egoWidthM: Double
+    let egoLengthM: Double
+    let egoLabel: String
+    let estSpeedMps: Double
+    let vpFwdMaxM: Double
+    let vpRearMaxM: Double
+    let vpLatHalfM: Double
+    let vpScaleTag: String
     let latencyMs: Double
     let realFwdFlowPx: Double
     let centerMidDepth: Double
-    // Impact zone stats (0..2.75m ahead, ±1.5m) + Early +10m corridor lookahead stats!
+    // Impact zone stats (0..3.0m ahead, ±1.5m) + Forward corridor lookahead stats!
     let impactZoneRedCnt: Int
+    let impactZoneOrangeCnt: Int
     let impactZoneCarCnt: Int
     let impactZonePedCnt: Int
     let impactZoneWaterCnt: Int
@@ -128,11 +145,12 @@ struct Frame10mOut: Codable {
     let impactMinObsDistM: Double
     let bevBlockedFwd: Bool
     let bevSteer: Double
-    // Asymmetric +10.0m / -3.0m / ±4.5m slice (36 cols x 52 rows @ 25cm) — populated for CLIP frames & impact frames
+    // Speed-adaptive asymmetric slice (cols x rows @ 25cm) — populated for CLIP frames & impact frames
     let asymCols: Int
     let asymRows: Int
     let asymCells: [UInt8]
     let asymFreq: [UInt8]
+    let mapLabels: [GridMapLabel]
     let depth64x36: [UInt8]
     let yoloBoxes: [Box10m]
     let entities: [GridEntityRecord]
@@ -222,8 +240,9 @@ let cfgG = MLModelConfiguration(); cfgG.computeUnits = .cpuAndGPU
 let vnYolo = try! VNCoreMLModel(for: try! MLModel(contentsOf: URL(fileURLWithPath: "\(modelsDir)/yolo26n.mlmodelc"), configuration: cfgG))
 let vnSem = try! VNCoreMLModel(for: try! MLModel(contentsOf: URL(fileURLWithPath: "\(modelsDir)/yolo26n-sem-ade20k_fast64.mlmodelc"), configuration: cfgG))
 
-let grid = LocalCellGridMap(cellSizeM: 0.25, nearHalfExtentM: 3.0, fullHalfExtentM: 12.0)
+let grid = LocalCellGridMap(cellSizeM: 0.25, nearHalfExtentM: 3.0, fullHalfExtentM: 18.0)
 var prevKey = ""
+var emaSpeedMps = 0.0
 var outs: [Frame10mOut] = []
 outs.reserveCapacity(jobs.count)
 let tStart = CFAbsoluteTimeGetCurrent()
@@ -232,6 +251,7 @@ for (idx, job) in jobs.enumerated() {
     let key = "\(job.jobKind)_\(job.groupId)"
     if key != prevKey {
         grid.reset()
+        emaSpeedMps = 0.0
         prevKey = key
     }
     guard let cg = loadCG(job.imagePath) else { continue }
@@ -256,6 +276,7 @@ for (idx, job) in jobs.enumerated() {
     var boxes: [Box10m] = []
     var tupleBoxes: [(label: String, x: Double, y: Double, w: Double, h: Double, conf: Double)] = []
     var hasOwnCar = false
+    var ownCarLabel = "car"
     var hasOwnPed = false
     if let objs = rY.results as? [VNRecognizedObjectObservation] {
         for o in objs {
@@ -265,8 +286,12 @@ for (idx, job) in jobs.enumerated() {
             let cx = x + w * 0.5, y2 = y + h
             if cx <= 0.27 && y >= 0.63 { continue }
             let lbl = top.identifier.lowercased()
-            if ["car", "truck", "bus", "van", "suv"].contains(lbl) && abs(cx - 0.50) <= 0.22 && w >= 0.16 && y2 >= 0.68 && y >= 0.34 {
+            if ["car", "truck", "bus", "van", "suv", "motorcycle"].contains(lbl) && abs(cx - 0.50) <= 0.22 && w >= 0.16 && y2 >= 0.68 && y >= 0.34 {
                 hasOwnCar = true
+                if lbl == "truck" || lbl == "bus" { ownCarLabel = "truck" }
+                else if lbl == "suv" || lbl == "van" || (w >= 0.34 && h >= 0.28) { ownCarLabel = "suv" }
+                else if lbl == "motorcycle" { ownCarLabel = "motorcycle" }
+                else { ownCarLabel = "car" }
             }
             if ["person", "pedestrian"].contains(lbl) && cx >= 0.32 && cx <= 0.64 && y2 >= 0.76 && h >= 0.24 {
                 hasOwnPed = true
@@ -276,6 +301,11 @@ for (idx, job) in jobs.enumerated() {
         }
     }
     let isDriving = hasOwnCar && !hasOwnPed
+    // Smooth speed estimation from real optical flow (driving scales faster than walking!)
+    let instSpeedMps = isDriving ? min(24.0, job.realFwdFlowPx * 4.2) : min(4.2, job.realFwdFlowPx * 1.45)
+    emaSpeedMps = emaSpeedMps * 0.65 + instSpeedMps * 0.35
+    let vp = LocalCellGridMap.recommendedViewport(speedMps: emaSpeedMps, isDriving: isDriving)
+    let egoFP = LocalCellGridMap.egoFootprint(isDriving: isDriving, vehicleClass: ownCarLabel)
     let nowTs = job.relSec + 20.0
 
     if !job.isMenuLikely {
@@ -294,32 +324,34 @@ for (idx, job) in jobs.enumerated() {
         )
     }
 
-    let path = grid.planCellPath(goalLatM: 0.0, goalFwdM: 9.5, allowCarInteractGoal: false)
+    let path = grid.planCellPath(goalLatM: 0.0, goalFwdM: max(6.0, vp.fwdMaxM - 0.5), allowCarInteractGoal: false)
     var shortLat = 0.0, shortFwd = 2.6
     for pt in path { if hypot(pt.latM, pt.fwdM) >= 2.2 { shortLat = pt.latM; shortFwd = pt.fwdM; break } }
     let bevSteer = max(-1.0, min(1.0, atan2(shortLat, max(0.3, shortFwd)) / 0.85))
     let bevBlockedFwd = grid.isMoveBlockedByRedObstacle(stepLatM: 0.0, stepFwdM: isDriving ? 2.6 : 1.9, bodyRadiusM: isDriving ? 0.55 : 0.30)
     let snap = grid.snapshot(timestamp: nowTs, plannedPath: path)
-    let asym = grid.asymmetricSlice(fwdMaxM: 10.0, rearMaxM: 3.0, latHalfM: 4.5)
+    let asym = grid.asymmetricSlice(fwdMaxM: vp.fwdMaxM, rearMaxM: vp.rearMaxM, latHalfM: vp.latHalfM)
+    let mapLabels = grid.extractMapLabels(fwdMaxM: vp.fwdMaxM, rearMaxM: vp.rearMaxM, latHalfM: vp.latHalfM)
 
-    // Measure both Close Impact Zone (0..3.0m ahead, ±1.6m) AND Forward +10m Corridor (0..10.0m, ±2.0m)
+    // Measure Close Impact Zone (0..3.0m ahead, ±1.5/1.75m) AND Forward Corridor Lookahead!
     let latLim = isDriving ? 1.75 : 1.50
     let fwdLim = isDriving ? 3.25 : 3.00
-    var redCnt = 0, carCnt = 0, pedCnt = 0, watCnt = 0, stCnt = 0
+    var redCnt = 0, orangeCnt = 0, carCnt = 0, pedCnt = 0, watCnt = 0, stCnt = 0
     var c10Red = 0, c10Car = 0
-    var minObsD = 12.0
+    var minObsD = 18.0
     for ry in 0..<asym.rows {
-        let fwdM = 10.0 - (Double(ry) + 0.5) * 0.25
+        let fwdM = vp.fwdMaxM - (Double(ry) + 0.5) * 0.25
         for rx in 0..<asym.cols {
-            let latM = -4.5 + (Double(rx) + 0.5) * 0.25
+            let latM = -vp.latHalfM + (Double(rx) + 0.5) * 0.25
             let st = asym.cells[ry * asym.cols + rx]
-            if fwdM >= 0.0 && fwdM <= 10.0 && abs(latM) <= 2.25 {
-                if st == LocalGridCellState.staticObstacleRed.rawValue { c10Red += 1 }
+            if fwdM >= 0.0 && fwdM <= vp.fwdMaxM && abs(latM) <= 2.4 {
+                if st == LocalGridCellState.staticObstacleRed.rawValue || st == LocalGridCellState.destructibleObstacleOrange.rawValue { c10Red += 1 }
                 else if st == LocalGridCellState.carStaticLF.rawValue || st == LocalGridCellState.carMovingHF.rawValue { c10Car += 1 }
             }
             guard fwdM >= -0.25 && fwdM <= fwdLim && abs(latM) <= latLim else { continue }
             let d = hypot(latM, max(0.0, fwdM))
             if st == LocalGridCellState.staticObstacleRed.rawValue { redCnt += 1; if d < minObsD { minObsD = d } }
+            else if st == LocalGridCellState.destructibleObstacleOrange.rawValue { orangeCnt += 1; if d < minObsD { minObsD = d } }
             else if st == LocalGridCellState.carStaticLF.rawValue || st == LocalGridCellState.carMovingHF.rawValue { carCnt += 1; if d < minObsD { minObsD = d } }
             else if st == LocalGridCellState.personCivilian.rawValue || st == LocalGridCellState.personPolice.rawValue || st == LocalGridCellState.personHostile.rawValue { pedCnt += 1; if d < minObsD { minObsD = d } }
             else if st == LocalGridCellState.waterLightBlue.rawValue { watCnt += 1; if d < minObsD { minObsD = d } }
@@ -331,16 +363,21 @@ for (idx, job) in jobs.enumerated() {
     outs.append(Frame10mOut(
         jobKind: job.jobKind, groupId: job.groupId, clipTag: job.clipTag,
         vidName: job.vidName, eventType: job.eventType, imagePath: job.imagePath,
-        relSec: job.relSec, tVidSec: job.tVidSec, isDrivingEst: isDriving,
+        relSec: job.relSec, tVidSec: job.tVidSec,
+        isDrivingEst: isDriving, egoVehicleClass: ownCarLabel,
+        egoWidthM: egoFP.widthM, egoLengthM: egoFP.lengthM, egoLabel: egoFP.label,
+        estSpeedMps: emaSpeedMps,
+        vpFwdMaxM: vp.fwdMaxM, vpRearMaxM: vp.rearMaxM, vpLatHalfM: vp.latHalfM, vpScaleTag: vp.scaleTag,
         latencyMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
         realFwdFlowPx: job.realFwdFlowPx, centerMidDepth: centerMidD,
-        impactZoneRedCnt: redCnt, impactZoneCarCnt: carCnt, impactZonePedCnt: pedCnt,
+        impactZoneRedCnt: redCnt, impactZoneOrangeCnt: orangeCnt, impactZoneCarCnt: carCnt, impactZonePedCnt: pedCnt,
         impactZoneWaterCnt: watCnt, impactZoneStairsCnt: stCnt,
         corridor10mRedCnt: c10Red, corridor10mCarCnt: c10Car,
         impactMinObsDistM: minObsD, bevBlockedFwd: bevBlockedFwd, bevSteer: bevSteer,
         asymCols: asym.cols, asymRows: asym.rows,
         asymCells: keepHeavy ? asym.cells : [],
         asymFreq: keepHeavy ? asym.freq : [],
+        mapLabels: keepHeavy ? mapLabels : [],
         depth64x36: keepHeavy ? depth64 : [],
         yoloBoxes: keepHeavy ? boxes : [],
         entities: keepHeavy ? snap.entities : [],
@@ -359,14 +396,28 @@ print("DONE_10M3M frames=\(outs.count)")
 '''
 
 
+def draw_pill_label(panel: np.ndarray, text: str, cx: int, cy: int, fg: Tuple[int, int, int], bg: Tuple[int, int, int] = (14, 18, 26), scale: float = 0.36) -> None:
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    x0 = max(4, min(panel.shape[1] - tw - 10, cx - tw // 2 - 4))
+    y0 = max(4, min(panel.shape[0] - th - 8, cy - th // 2 - 3))
+    cv2.rectangle(panel, (x0, y0), (x0 + tw + 8, y0 + th + 6), bg, -1)
+    cv2.rectangle(panel, (x0, y0), (x0 + tw + 8, y0 + th + 6), fg, 1)
+    cv2.putText(panel, text, (x0 + 4, y0 + th + 2), cv2.FONT_HERSHEY_SIMPLEX, scale, fg, 1, cv2.LINE_AA)
+
+
 def draw_asymmetric_10m_3m_bev(
     cols: int,
     rows: int,
     cells: List[int],
     freq: List[int],
     entities: List[Dict[str, Any]],
+    map_labels: List[Dict[str, Any]],
     planned_path: List[List[float]],
     is_driving: bool,
+    ego_width_m: float,
+    ego_length_m: float,
+    ego_label: str,
+    est_speed_mps: float,
     steer_norm: float,
     verdict_badge: str,
     explained: bool,
@@ -375,24 +426,28 @@ def draw_asymmetric_10m_3m_bev(
     lat_half_m: float = 4.5,
 ) -> np.ndarray:
     """
-    Renders crisp asymmetric Forward +10.0m / Rear -3.0m / Lateral ±4.5m BEV panel (25cm/cell = 36x52 cells).
+    Renders speed-adaptive asymmetric BEV panel (25cm/cell) with:
+      1. Red = Solid Walls | Orange-Yellow = Destructible Obstacles (fences/signs/poles/bushes/chairs)
+      2. Vehicles = Shades of Green (Truck=Dark Pine, Parked=Emerald, Moving=Bright Lime) | Water = Bright Vivid Blue
+      3. Dynamic Ego Footprint (small 0.62m walking human vs true-scale vehicle body!) + Speed-Adaptive Scale!
+      4. Object Names printed directly on the BEV map!
     Size: 520w x 610h.
     """
     PW, PH = 520, 610
     panel = np.full((PH, PW, 3), (14, 17, 23), dtype=np.uint8)
 
-    # Header inside panel
-    cv2.putText(panel, "ASYMMETRIC BEV: +10.0m FWD / -3.0m REAR (25cm/cell)", (14, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.49, (235, 245, 255), 1, cv2.LINE_AA)
-    cv2.putText(panel, "Road=Blank | Wall=RED | Water=LtBlue | Stairs=Green | Car/Ped Overwrite", (14, 43), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (165, 185, 210), 1, cv2.LINE_AA)
+    kmh = est_speed_mps * 3.6
+    cv2.putText(panel, f"ADAPTIVE BEV: +{fwd_max_m:.1f}m / -{rear_max_m:.1f}m (+/-{lat_half_m:.1f}m) @ {kmh:.0f}km/h", (12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (235, 245, 255), 1, cv2.LINE_AA)
+    cv2.putText(panel, "Wall=RED | Breakable=ORANGE | Cars=GREENs | Water=BLUE | Road=Blank", (12, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (175, 195, 218), 1, cv2.LINE_AA)
 
-    # Grid geometry: 36 cols x 52 rows -> cell_px = 10 -> 360w x 520h centered horizontally!
-    cell_px = 10
-    gw = cols * cell_px  # 360
-    gh = rows * cell_px  # 520
-    ox = (PW - gw) // 2 + 10  # 90 (room for left distance labels!)
-    oy = 56                   # top of +10.0m
+    # Fit asymmetric (cols x rows) cleanly into max 420w x 518h canvas while preserving 1:1 isotropic meters!
+    max_gw, max_gh = 420.0, 518.0
+    px_per_cell = min(max_gw / max(1, cols), max_gh / max(1, rows))
+    gw = int(round(cols * px_per_cell))
+    gh = int(round(rows * px_per_cell))
+    ox = 54 + (int(max_gw) - gw) // 2
+    oy = 54 + (int(max_gh) - gh) // 2
 
-    # Base blank road surface
     cv2.rectangle(panel, (ox, oy), (ox + gw, oy + gh), BG_CELL_BLANK, -1)
 
     def m_to_px(lat_m: float, fwd_m: float) -> Tuple[int, int]:
@@ -400,20 +455,44 @@ def draw_asymmetric_10m_3m_bev(
         py = int(round(oy + ((fwd_max_m - fwd_m) / (fwd_max_m + rear_max_m)) * gh))
         return px, py
 
+    # Pre-index vehicle entities to shade each car cell in its specific shade of GREEN!
+    veh_ents = [e for e in entities if e.get("kind") == "vehicle"]
+
+    def shade_green_for_cell(lat_m: float, fwd_m: float, st: int) -> Tuple[int, int, int]:
+        if st == 3:
+            return COL_CAR_LIME_HF  # Moving HF traffic = Bright Lime Green!
+        # Match nearest vehicle entity to distinguish Truck/Bus (Dark Pine) vs SUV/Car (Emerald) vs Moto (Yellow-Green)
+        best_lbl = "CAR"
+        best_d = 4.5
+        for e in veh_ents:
+            d = math.hypot(e["latM"] - lat_m, e["fwdM"] - fwd_m)
+            if d < best_d:
+                best_d = d
+                best_lbl = str(e.get("labelName", "CAR")).upper()
+        if "TRUCK" in best_lbl or "BUS" in best_lbl:
+            return COL_CAR_DARK_GREEN
+        if "MOTO" in best_lbl:
+            return COL_CAR_MOTO_GREEN
+        return COL_CAR_EMERALD
+
     # Paint 25cm cells (road=0 stays BLANK!)
     for ry in range(rows):
-        y0 = oy + ry * cell_px
+        y0 = int(round(oy + ry * px_per_cell))
+        y1 = int(round(oy + (ry + 1) * px_per_cell))
+        fwd_c = fwd_max_m - (ry + 0.5) * 0.25
         for rx in range(cols):
             st = cells[ry * cols + rx]
             if st == 0 or st == 8:
                 continue
-            x0 = ox + rx * cell_px
+            x0 = int(round(ox + rx * px_per_cell))
+            x1 = int(round(ox + (rx + 1) * px_per_cell))
+            lat_c = -lat_half_m + (rx + 0.5) * 0.25
             if st == 1:
-                col = COL_RED_OBS
-            elif st == 2:
-                col = COL_CAR_LF
-            elif st == 3:
-                col = COL_CAR_HF
+                col = COL_RED_OBS               # Solid indestructible wall = RED
+            elif st == 11:
+                col = COL_DESTRUCT_ORANGE       # Destructible obstacle = ORANGE-YELLOW!
+            elif st in (2, 3):
+                col = shade_green_for_cell(lat_c, fwd_c, st)  # Vehicles = SHADES OF GREEN!
             elif st == 4:
                 col = COL_CIV
             elif st == 5:
@@ -421,53 +500,58 @@ def draw_asymmetric_10m_3m_bev(
             elif st == 6:
                 col = COL_HOSTILE
             elif st == 7:
-                col = COL_CAR_DOOR
+                col = COL_DOOR_MINT
             elif st == 9:
-                col = COL_WATER_LTBLUE
+                col = COL_WATER_VIVID_BLUE      # Water = BRIGHT VIVID BLUE!
             elif st == 10:
-                col = COL_STAIRS_GREEN
+                col = COL_STAIRS_CYAN           # Stairs = Bright Cyan-White!
             else:
                 continue
-            cv2.rectangle(panel, (x0 + 1, y0 + 1), (x0 + cell_px - 1, y0 + cell_px - 1), col, -1)
+            pad = 1 if px_per_cell >= 6 else 0
+            cv2.rectangle(panel, (x0 + pad, y0 + pad), (max(x0 + pad, x1 - pad), max(y0 + pad, y1 - pad)), col, -1)
 
-    # Subtle 1m grid lines + crisp meter rulers (+10m .. +2m .. 0m .. -3m)
-    for fm in range(-3, 11):
+    # Dynamic metric rulers adapting smoothly to current viewport scale!
+    fm_step = 2 if fwd_max_m <= 12.0 else 4
+    for fm in range(-int(math.floor(rear_max_m)), int(math.ceil(fwd_max_m)) + 1):
+        if fm < -rear_max_m - 0.01 or fm > fwd_max_m + 0.01:
+            continue
         _, py = m_to_px(0.0, float(fm))
-        is_major = (fm % 2 == 0) or (fm == 0)
-        line_c = (48, 56, 70) if fm == 0 else ((32, 38, 48) if is_major else (22, 26, 34))
+        is_major = (fm % fm_step == 0) or (fm == 0)
+        line_c = (52, 62, 78) if fm == 0 else ((32, 38, 48) if is_major else (20, 24, 32))
         cv2.line(panel, (ox, py), (ox + gw, py), line_c, 1)
-        if is_major or fm == -3:
+        if is_major or fm == -int(round(rear_max_m)):
             lbl = f"+{fm}m" if fm > 0 else f"{fm}m"
-            cv2.putText(panel, lbl, (ox - 42, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (175, 190, 215) if fm != 0 else (120, 255, 175), 1, cv2.LINE_AA)
-    for lm in range(-4, 5):
+            cv2.putText(panel, lbl, (max(4, ox - 44), py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (175, 192, 215) if fm != 0 else (120, 255, 175), 1, cv2.LINE_AA)
+    lm_step = 2 if lat_half_m <= 5.5 else 3
+    for lm in range(-int(math.floor(lat_half_m)), int(math.floor(lat_half_m)) + 1):
         px, _ = m_to_px(float(lm), 0.0)
-        is_major = (lm % 2 == 0)
-        cv2.line(panel, (px, oy), (px, oy + gh), (32, 38, 48) if is_major else (22, 26, 34), 1)
+        is_major = (lm % lm_step == 0)
+        cv2.line(panel, (px, oy), (px, oy + gh), (32, 38, 48) if is_major else (20, 24, 32), 1)
         if is_major:
             lbl = f"{lm:+d}m" if lm != 0 else "0m"
-            cv2.putText(panel, lbl, (px - 14, oy + gh + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (165, 180, 205), 1, cv2.LINE_AA)
+            cv2.putText(panel, lbl, (px - 13, oy + gh + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (165, 180, 205), 1, cv2.LINE_AA)
 
-    # Faint cyan dashed ±3.0m Near Tactical Core reference box
-    nx0, ny0 = m_to_px(-3.0, 3.0)
-    nx1, ny1 = m_to_px(3.0, -3.0)
-    cv2.rectangle(panel, (nx0, ny0), (nx1, ny1), (110, 130, 145), 1, cv2.LINE_AA)
-    cv2.putText(panel, "+/-3m CORE", (nx1 - 66, ny0 + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (130, 165, 185), 1, cv2.LINE_AA)
+    # Faint cyan ±3.0m Near Core reference box (clamped inside viewport)
+    nx0, ny0 = m_to_px(max(-lat_half_m, -3.0), min(fwd_max_m, 3.0))
+    nx1, ny1 = m_to_px(min(lat_half_m, 3.0), max(-rear_max_m, -3.0))
+    cv2.rectangle(panel, (nx0, ny0), (nx1, ny1), (105, 128, 145), 1, cv2.LINE_AA)
+    cv2.putText(panel, "+/-3m", (nx1 - 36, ny0 + 11), cv2.FONT_HERSHEY_SIMPLEX, 0.30, (130, 165, 185), 1, cv2.LINE_AA)
 
-    # Yellow Front Impact Zone (0 .. +3.0m, ±1.5m / ±1.75m)
+    # Yellow Front Impact Zone
     lat_lim = 1.75 if is_driving else 1.50
     fwd_lim = 3.25 if is_driving else 3.00
     ix0, iy0 = m_to_px(-lat_lim, fwd_lim)
     ix1, iy1 = m_to_px(lat_lim, 0.0)
     cv2.rectangle(panel, (ix0, iy0), (ix1, iy1), (0, 225, 255), 2, cv2.LINE_AA)
-    cv2.putText(panel, "IMPACT ZONE", (ix0 + 4, iy0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 225, 255), 1, cv2.LINE_AA)
 
-    # Neon Green Planned Avoidance Path
+    # Neon Green Planned Avoidance Path (with bright white inner core so it pops clearly against green cars!)
     if len(planned_path) >= 2:
         pts = [m_to_px(pt[0], pt[1]) for pt in planned_path if -lat_half_m <= pt[0] <= lat_half_m and -rear_max_m <= pt[1] <= fwd_max_m]
         if len(pts) >= 2:
-            cv2.polylines(panel, [np.array(pts, dtype=np.int32)], False, COL_NAV_GREEN, 2, cv2.LINE_AA)
+            cv2.polylines(panel, [np.array(pts, dtype=np.int32)], False, (90, 255, 140), 3, cv2.LINE_AA)
+            cv2.polylines(panel, [np.array(pts, dtype=np.int32)], False, (230, 255, 238), 1, cv2.LINE_AA)
 
-    # Own Steering Projection Arc (0..4.5m)
+    # Own Steering Projection Arc
     arc_pts = []
     for k in range(1, 14):
         s = k * 0.32
@@ -475,26 +559,51 @@ def draw_asymmetric_10m_3m_bev(
         if abs(lat_s) <= lat_half_m and s <= fwd_max_m:
             arc_pts.append(m_to_px(lat_s, s))
     if len(arc_pts) >= 2:
-        cv2.polylines(panel, [np.array(arc_pts, dtype=np.int32)], False, (245, 252, 255), 2, cv2.LINE_AA)
+        cv2.polylines(panel, [np.array(arc_pts, dtype=np.int32)], False, (250, 252, 255), 2, cv2.LINE_AA)
 
-    # Ego marker (green car box if driving, sharp green arrow if walking)
+    # Dynamic Ego Footprint (TRUE METRIC SCALE: compact 0.62m walking human vs exact car/SUV/truck rectangle!)
     ex, ey = m_to_px(0.0, 0.0)
     if is_driving:
-        c0x, c0y = m_to_px(-0.95, 2.05)
-        c1x, c1y = m_to_px(0.95, -2.05)
-        cv2.rectangle(panel, (c0x, c0y), (c1x, c1y), (60, 220, 90), -1)
-        cv2.rectangle(panel, (c0x, c0y), (c1x, c1y), (245, 255, 245), 2)
-        cv2.putText(panel, "EGO", (ex - 14, ey + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (10, 25, 14), 1, cv2.LINE_AA)
+        hw, hl = ego_width_m * 0.5, ego_length_m * 0.5
+        c0x, c0y = m_to_px(-hw, hl)
+        c1x, c1y = m_to_px(hw, -hl)
+        cv2.rectangle(panel, (c0x, c0y), (c1x, c1y), (110, 215, 70), -1)
+        cv2.rectangle(panel, (c0x, c0y), (c1x, c1y), (255, 255, 255), 2)
+        # Windshield bar at front of ego car
+        wy = c0y + max(3, int((c1y - c0y) * 0.22))
+        cv2.line(panel, (c0x + 3, wy), (c1x - 3, wy), (20, 40, 25), 2)
+        draw_pill_label(panel, ego_label, ex, ey, (245, 255, 245), (18, 62, 28), scale=0.33)
     else:
-        tri = np.array([[ex, ey - 11], [ex - 8, ey + 8], [ex, ey + 4], [ex + 8, ey + 8]], dtype=np.int32)
-        cv2.fillPoly(panel, [tri], (80, 255, 125))
-        cv2.polylines(panel, [tri], True, (245, 255, 245), 1, cv2.LINE_AA)
+        # Compact true-scale human circle (radius 0.32m) + heading nose chevron!
+        hr = max(6, int(round((ego_width_m * 0.5 / (2.0 * lat_half_m)) * gw)))
+        cv2.circle(panel, (ex, ey), hr, (125, 255, 165), -1, cv2.LINE_AA)
+        cv2.circle(panel, (ex, ey), hr, (255, 255, 255), 2, cv2.LINE_AA)
+        nose = np.array([[ex, ey - hr - 6], [ex - 5, ey - hr + 2], [ex + 5, ey - hr + 2]], dtype=np.int32)
+        cv2.fillPoly(panel, [nose], (255, 255, 255))
+        draw_pill_label(panel, ego_label, ex, ey + hr + 12, (165, 255, 195), (16, 42, 26), scale=0.32)
 
-    # Outer border
+    # Render Object & Terrain Names directly onto the BEV map (with smart spacing to avoid overlap!)
+    placed_pts: List[Tuple[int, int]] = [(ex, ey)]
+    lbl_colors = {
+        "CAR": (150, 255, 155),
+        "PERSON": (85, 235, 255),
+        "WALL": (110, 125, 255),
+        "DESTRUCTIBLE": (60, 205, 255),
+        "WATER": (255, 200, 95),
+        "STAIRS": (250, 250, 190),
+    }
+    for lb in map_labels[:12]:
+        lx, ly = m_to_px(lb["latM"], lb["fwdM"])
+        if lx < ox + 8 or lx > ox + gw - 8 or ly < oy + 8 or ly > oy + gh - 8:
+            continue
+        if any(abs(lx - px) < 42 and abs(ly - py) < 16 for (px, py) in placed_pts):
+            continue
+        placed_pts.append((lx, ly))
+        fg = lbl_colors.get(lb["kind"], (235, 240, 248))
+        draw_pill_label(panel, lb["text"], lx, ly, fg, (14, 18, 26), scale=0.34)
+
     cv2.rectangle(panel, (ox, oy), (ox + gw, oy + gh), (75, 220, 125) if explained else (80, 95, 245), 2)
-
-    # Bottom Verdict Pill inside BEV panel
-    cv2.putText(panel, verdict_badge, (ox, oy + gh + 31), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (115, 255, 165) if explained else (120, 165, 255), 1, cv2.LINE_AA)
+    cv2.putText(panel, verdict_badge, (ox, oy + gh + 31), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (115, 255, 165) if explained else (120, 165, 255), 1, cv2.LINE_AA)
     return panel
 
 
@@ -563,18 +672,27 @@ def render_10m3m_frame(
     # Left-Bottom: Collision Causal Explanation Box
     cv2.rectangle(canvas, (16, 594), (696, 668), (20, 28, 26) if explained else (36, 20, 24), -1)
     cv2.rectangle(canvas, (16, 594), (696, 668), (75, 220, 125) if explained else (85, 95, 245), 1)
-    cv2.putText(canvas, f"CAUSAL EXPLANATION: {verdict}  |  10m Lookahead Walls={fr['corridor10mRedCnt']} cells, Cars={fr['corridor10mCarCnt']} cells", (26, 617), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (125, 255, 170) if explained else (120, 165, 255), 1, cv2.LINE_AA)
-    cv2.putText(canvas, f"Impact Zone (0..3m): RedWall={fr['impactZoneRedCnt']} | Car={fr['impactZoneCarCnt']} | Ped={fr['impactZonePedCnt']} | Water={fr['impactZoneWaterCnt']} | Nearest={fr['impactMinObsDistM']:.2f}m", (26, 640), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (225, 236, 248), 1, cv2.LINE_AA)
-    cv2.putText(canvas, f"Lead Warning: +{grade['leadTimeSec']:.1f}s BEFORE impact | Mode: {'DRIVING' if fr['isDrivingEst'] else 'WALKING'} | S0 Avoidable: {'YES' if grade['counterfactualAvoidable'] else 'NO'}", (26, 660), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (125, 255, 170) if grade["counterfactualAvoidable"] else (120, 165, 255), 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"CAUSAL EXPLANATION: {verdict}  |  Ego={fr['egoLabel']} ({fr['egoWidthM']:.1f}x{fr['egoLengthM']:.1f}m)  |  Scale={fr['vpScaleTag']}", (26, 617), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (125, 255, 170) if explained else (120, 165, 255), 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"Impact Zone: RedWall={fr['impactZoneRedCnt']} | Breakable={fr['impactZoneOrangeCnt']} | Car={fr['impactZoneCarCnt']} | Ped={fr['impactZonePedCnt']} | Water={fr['impactZoneWaterCnt']}", (26, 640), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (225, 236, 248), 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"Lead Warning: +{grade['leadTimeSec']:.1f}s BEFORE impact | Nearest={fr['impactMinObsDistM']:.2f}m | S0 Avoidable: {'YES' if grade['counterfactualAvoidable'] else 'NO'}", (26, 660), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (125, 255, 170) if grade["counterfactualAvoidable"] else (120, 165, 255), 1, cv2.LINE_AA)
 
-    # Right: Asymmetric +10.0m / -3.0m BEV Panel (520 x 610)
+    # Right: Speed-Adaptive Asymmetric BEV Panel (520 x 610)
     bev_panel = draw_asymmetric_10m_3m_bev(
         cols=fr["asymCols"], rows=fr["asymRows"],
         cells=fr["asymCells"], freq=fr["asymFreq"],
-        entities=fr["entities"], planned_path=fr["plannedPath"],
-        is_driving=fr["isDrivingEst"], steer_norm=fr["bevSteer"],
+        entities=fr["entities"], map_labels=fr.get("mapLabels", []),
+        planned_path=fr["plannedPath"],
+        is_driving=fr["isDrivingEst"],
+        ego_width_m=fr.get("egoWidthM", 0.62),
+        ego_length_m=fr.get("egoLengthM", 0.62),
+        ego_label=fr.get("egoLabel", "WALK"),
+        est_speed_mps=fr.get("estSpeedMps", 0.0),
+        steer_norm=fr["bevSteer"],
         verdict_badge=f"VERDICT: {verdict} (Lead +{grade['leadTimeSec']:.1f}s)",
         explained=explained,
+        fwd_max_m=fr.get("vpFwdMaxM", 10.0),
+        rear_max_m=fr.get("vpRearMaxM", 3.0),
+        lat_half_m=fr.get("vpLatHalfM", 4.5),
     )
     canvas[56:56 + bev_panel.shape[0], 726:726 + bev_panel.shape[1]] = bev_panel
 
@@ -772,6 +890,7 @@ def grade_10m3m_event(ev_frames: List[Dict[str, Any]]) -> Dict[str, Any]:
     impact_f = min(ev_frames, key=lambda x: abs(x["relSec"]))
 
     max_red = max((f["impactZoneRedCnt"] for f in win), default=0)
+    max_orange = max((f.get("impactZoneOrangeCnt", 0) for f in win), default=0)
     max_car = max((f["impactZoneCarCnt"] for f in win), default=0)
     max_ped = max((f["impactZonePedCnt"] for f in win), default=0)
     max_wat = max((f["impactZoneWaterCnt"] for f in win), default=0)
@@ -784,6 +903,8 @@ def grade_10m3m_event(ev_frames: List[Dict[str, Any]]) -> Dict[str, Any]:
         verdict, explained = "EXPLAINED_CAR", True
     elif max_red >= 2:
         verdict, explained = "EXPLAINED_RED_WALL", True
+    elif max_orange >= 2:
+        verdict, explained = "EXPLAINED_BREAKABLE", True
     elif max_wat >= 3:
         verdict, explained = "EXPLAINED_WATER", True
     elif max_st >= 2:

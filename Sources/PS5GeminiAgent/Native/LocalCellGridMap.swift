@@ -14,8 +14,33 @@ public enum LocalGridCellState: UInt8, Codable, Sendable {
     case personHostile = 6      // 攻擊性路人（橘紅警戒色）
     case carInteractZone = 7    // 可互動汽車車門接觸格（走到此格即接觸成功）
     case obstacleEdgeGuide = 8  // 紅色障礙物沿邊緣偵測安全導引格（距紅格 1~2 格）
-    case waterLightBlue = 9     // 水域（淺藍色・低頻地形層，會被障礙物/車/人覆寫）
-    case stairsClimbable = 10   // 樓梯/梯子（亮綠階梯・水中/岸邊優先攀爬脫困出口！）
+    case waterLightBlue = 9     // 水域（亮藍色・低頻地形層，會被障礙物/車/人覆寫）
+    case stairsClimbable = 10   // 樓梯/梯子（青白階梯・水中/岸邊優先攀爬脫困出口！）
+    case destructibleObstacleOrange = 11 // 可拆除/可撞毀障礙物（圍欄/路牌/電線桿/桌椅/樹叢/消防栓 — 橘黃色！）
+}
+
+/// Speed-adaptive asymmetric BEV viewport geometry (smoothly expands as ego speed increases!).
+public struct BEVAdaptiveViewport: Codable, Equatable, Sendable {
+    public let fwdMaxM: Double
+    public let rearMaxM: Double
+    public let latHalfM: Double
+    public let scaleTag: String
+}
+
+/// Dynamic ego footprint sized by whether ego is walking or driving (and by vehicle class!).
+public struct BEVEgoFootprint: Codable, Equatable, Sendable {
+    public let widthM: Double
+    public let lengthM: Double
+    public let label: String
+    public let isVehicle: Bool
+}
+
+/// Named object / terrain label anchored at ego-local metric coordinates for rendering directly on the BEV map.
+public struct GridMapLabel: Codable, Equatable, Sendable {
+    public let text: String
+    public let kind: String     // "CAR", "PERSON", "WALL", "DESTRUCTIBLE", "WATER", "STAIRS"
+    public let latM: Double
+    public let fwdM: Double
 }
 
 /// Temporal update frequency class inferred per cell and per entity.
@@ -30,6 +55,7 @@ public struct GridEntityRecord: Codable, Equatable, Sendable {
     public let id: Int
     public let kind: EnvEntityKind
     public var personRole: PersonRole
+    public var labelName: String
     public var latM: Double
     public var fwdM: Double
     public var yawRad: Double
@@ -90,8 +116,9 @@ public final class LocalCellGridMap: @unchecked Sendable {
     public let fullGridN: Int
 
     private struct StaticCell {
-        var obsLogOdds: Float = 0.0         // Low-frequency static obstacle evidence (> 0.75 => RED)
-        var waterLogOdds: Float = 0.0       // Low-frequency static water evidence (> 0.65 => LIGHT BLUE)
+        var obsLogOdds: Float = 0.0         // Low-frequency solid indestructible obstacle (> 0.72 => RED)
+        var destructibleLogOdds: Float = 0.0 // Low-frequency destructible obstacle (fence/pole/sign/chair/bush > 0.65 => ORANGE-YELLOW)
+        var waterLogOdds: Float = 0.0       // Low-frequency static water evidence (> 0.65 => BRIGHT BLUE)
         var stairsLogOdds: Float = 0.0      // Low-frequency climbable stairs/ladder (> 0.60 => CLIMBABLE EXIT!)
         var hfFluxEma: Float = 0.0          // High-frequency change indicator (motion/flicker energy)
         var stableSec: Float = 0.0          // Duration cell has remained steadily occupied
@@ -102,6 +129,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
         var id: Int
         var kind: EnvEntityKind
         var personRole: PersonRole
+        var labelName: String
         var latM: Double
         var fwdM: Double
         var yawRad: Double
@@ -201,10 +229,12 @@ public final class LocalCellGridMap: @unchecked Sendable {
         lateralStepM: Double = 0.0,
         deltaYawRad: Double,
         obstaclePoints: [(latM: Double, fwdM: Double)],
+        destructiblePoints: [(latM: Double, fwdM: Double)] = [],
         waterPoints: [(latM: Double, fwdM: Double)] = [],
         stairsPoints: [(latM: Double, fwdM: Double)] = [],
         freeRays: [(angleRad: Double, maxFreeDistM: Double)] = [],
         detections: [PerceivedEntityDetection],
+        detectionLabels: [String] = [],
         hfMotionPoints: [(latM: Double, fwdM: Double)] = [],
         nowTs: TimeInterval
     ) {
@@ -222,7 +252,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
         }
 
         // 2. Associate & classify detections into LF Static vs HF Dynamic
-        updateTrackedEntities(detections: detections, dt: dt, nowTs: nowTs)
+        updateTrackedEntities(detections: detections, detectionLabels: detectionLabels, dt: dt, nowTs: nowTs)
 
         // 3. Build dynamic entity mask BEFORE updating static obstacles so moving cars/people never smear red walls!
         for i in 0..<dynamicEntityMask.count { dynamicEntityMask[i] = false }
@@ -278,6 +308,15 @@ public final class LocalCellGridMap: @unchecked Sendable {
             }
         }
 
+        for pt in destructiblePoints {
+            guard hypot(pt.latM, pt.fwdM) >= 0.40 else { continue }
+            if let c = fullCoordToIndex(latM: pt.latM, fwdM: pt.fwdM) {
+                if dynamicEntityMask[c.idx] { continue }
+                staticGrid[c.idx].destructibleLogOdds = min(4.0, staticGrid[c.idx].destructibleLogOdds + 0.65)
+                staticGrid[c.idx].lastSeenTs = nowTs
+            }
+        }
+
         for pt in obstaclePoints {
             guard hypot(pt.latM, pt.fwdM) >= 0.40 else { continue }
             if let c = fullCoordToIndex(latM: pt.latM, fwdM: pt.fwdM) {
@@ -297,6 +336,9 @@ public final class LocalCellGridMap: @unchecked Sendable {
             if nowTs - staticGrid[i].lastSeenTs > 0.35 {
                 if staticGrid[i].obsLogOdds > 0 {
                     staticGrid[i].obsLogOdds = max(0.0, staticGrid[i].obsLogOdds - decay)
+                }
+                if staticGrid[i].destructibleLogOdds > 0 {
+                    staticGrid[i].destructibleLogOdds = max(0.0, staticGrid[i].destructibleLogOdds - decay)
                 }
                 if staticGrid[i].waterLogOdds > 0 {
                     staticGrid[i].waterLogOdds = max(0.0, staticGrid[i].waterLogOdds - decay)
@@ -363,9 +405,26 @@ public final class LocalCellGridMap: @unchecked Sendable {
         }
     }
 
-    private func updateTrackedEntities(detections: [PerceivedEntityDetection], dt: Double, nowTs: TimeInterval) {
+    private func defaultEntityLabel(_ det: PerceivedEntityDetection) -> String {
+        if det.kind == .person {
+            switch det.personRole {
+            case .police: return "POLICE"
+            case .hostile: return "HOSTILE"
+            case .civilian: return "PERSON"
+            }
+        }
+        if det.halfLengthM >= 2.65 { return "TRUCK" }
+        if det.halfWidthM <= 0.60 { return "MOTO" }
+        if det.halfLengthM >= 2.30 { return "SUV" }
+        return "CAR"
+    }
+
+    private func updateTrackedEntities(detections: [PerceivedEntityDetection], detectionLabels: [String], dt: Double, nowTs: TimeInterval) {
         var matched = Set<Int>()
-        for det in detections {
+        for (detIdx, det) in detections.enumerated() {
+            let lblHint = (detIdx < detectionLabels.count && !detectionLabels[detIdx].isEmpty)
+                ? detectionLabels[detIdx].uppercased()
+                : defaultEntityLabel(det)
             let gateM: Double = (det.kind == .vehicle) ? 2.4 : 1.35
             var bestIdx: Int? = nil
             var bestD = gateM
@@ -402,6 +461,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 tracked[idx].yawRad = det.yawRad
                 tracked[idx].halfLengthM = tracked[idx].halfLengthM * 0.65 + det.halfLengthM * 0.35
                 tracked[idx].halfWidthM = tracked[idx].halfWidthM * 0.65 + det.halfWidthM * 0.35
+                if !lblHint.isEmpty { tracked[idx].labelName = lblHint }
                 if det.kind == .person {
                     if det.personRole == .police {
                         tracked[idx].personRole = .police
@@ -426,6 +486,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     id: nextEntityId,
                     kind: det.kind,
                     personRole: det.personRole,
+                    labelName: lblHint,
                     latM: det.latM,
                     fwdM: det.fwdM,
                     yawRad: det.yawRad,
@@ -511,6 +572,9 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 compositeFreq[i] = TemporalFrequencyClass.lowFreqStatic.rawValue
             } else if staticGrid[i].obsLogOdds >= 0.72 {
                 compositeCells[i] = LocalGridCellState.staticObstacleRed.rawValue
+                compositeFreq[i] = TemporalFrequencyClass.lowFreqStatic.rawValue
+            } else if staticGrid[i].destructibleLogOdds >= 0.65 {
+                compositeCells[i] = LocalGridCellState.destructibleObstacleOrange.rawValue
                 compositeFreq[i] = TemporalFrequencyClass.lowFreqStatic.rawValue
             } else if staticGrid[i].waterLogOdds >= 0.65 {
                 compositeCells[i] = LocalGridCellState.waterLightBlue.rawValue
@@ -680,6 +744,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 id: e.id,
                 kind: e.kind,
                 personRole: e.personRole,
+                labelName: e.labelName,
                 latM: e.latM,
                 fwdM: e.fwdM,
                 yawRad: e.yawRad,
@@ -727,6 +792,9 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     costMap[idx] = -1.0
                 case .carStaticLF:
                     costMap[idx] = -1.0
+                case .destructibleObstacleOrange:
+                    // Breakable/destructible obstacle (fence/sign/pole/bush/chair): strong detour preference, but passable if forced!
+                    costMap[idx] = 6.5
                 case .empty, .carInteractZone, .obstacleEdgeGuide, .stairsClimbable:
                     break
                 }
@@ -897,6 +965,108 @@ public final class LocalCellGridMap: @unchecked Sendable {
         return rev.reversed()
     }
 
+    /// Recommends a speed-adaptive asymmetric BEV viewport:
+    /// - Walking (0..3.5 m/s): high-detail +6.5m..+8.0m forward / -3.0m rear / ±3.5..4.0m lateral.
+    /// - Slow driving (0..8 m/s): +10.0m forward / -3.0m rear / ±4.5m lateral.
+    /// - City driving (8..16 m/s): expands smoothly to +14.0m forward / -4.0m rear / ±6.0m lateral.
+    /// - Highway driving (16+ m/s): expands up to +18.0m forward / -5.0m rear / ±7.5m lateral!
+    public static func recommendedViewport(speedMps: Double, isDriving: Bool) -> BEVAdaptiveViewport {
+        let spd = max(0.0, speedMps)
+        if !isDriving {
+            let t = min(1.0, spd / 4.0)
+            let fwd = (6.5 + t * 2.0)
+            let lat = (3.5 + t * 0.75)
+            return BEVAdaptiveViewport(
+                fwdMaxM: (fwd * 2.0).rounded() / 2.0,
+                rearMaxM: 3.0,
+                latHalfM: (lat * 4.0).rounded() / 4.0,
+                scaleTag: String(format: "WALK +%.1fm/-3.0m", (fwd * 2.0).rounded() / 2.0)
+            )
+        }
+        let t = min(1.0, max(0.0, (spd - 4.0) / 18.0))
+        let fwd = 10.0 + t * 8.0   // 10.0m -> 18.0m
+        let rear = 3.0 + t * 2.0   // 3.0m -> 5.0m
+        let lat = 4.5 + t * 3.0    // 4.5m -> 7.5m
+        let fwdR = (fwd * 2.0).rounded() / 2.0
+        let rearR = (rear * 2.0).rounded() / 2.0
+        let latR = (lat * 4.0).rounded() / 4.0
+        return BEVAdaptiveViewport(
+            fwdMaxM: fwdR,
+            rearMaxM: rearR,
+            latHalfM: latR,
+            scaleTag: String(format: "DRIVE +%.1fm/-%.1fm", fwdR, rearR)
+        )
+    }
+
+    /// Returns dynamic ego physical footprint sized by whether ego is on foot or inside a vehicle (and by vehicle class!).
+    public static func egoFootprint(isDriving: Bool, vehicleClass: String = "car") -> BEVEgoFootprint {
+        guard isDriving else {
+            return BEVEgoFootprint(widthM: 0.62, lengthM: 0.62, label: "WALK", isVehicle: false)
+        }
+        let vc = vehicleClass.lowercased()
+        if vc.contains("truck") || vc.contains("bus") {
+            return BEVEgoFootprint(widthM: 2.45, lengthM: 6.20, label: "EGO TRUCK", isVehicle: true)
+        }
+        if vc.contains("suv") || vc.contains("van") || vc.contains("pickup") {
+            return BEVEgoFootprint(widthM: 2.05, lengthM: 4.75, label: "EGO SUV", isVehicle: true)
+        }
+        if vc.contains("moto") || vc.contains("bike") || vc.contains("bicycle") {
+            return BEVEgoFootprint(widthM: 0.85, lengthM: 2.10, label: "EGO MOTO", isVehicle: true)
+        }
+        return BEVEgoFootprint(widthM: 1.85, lengthM: 4.20, label: "EGO CAR", isVehicle: true)
+    }
+
+    /// Extracts de-cluttered named labels for tracked vehicles, people, and major terrain clusters (WALL / BREAKABLE / WATER / STAIRS)
+    /// inside the requested BEV viewport so the map displays clear object names directly!
+    public func extractMapLabels(
+        fwdMaxM: Double = 10.0,
+        rearMaxM: Double = 3.0,
+        latHalfM: Double = 4.5
+    ) -> [GridMapLabel] {
+        var labels: [GridMapLabel] = []
+        // 1. Every tracked vehicle & person inside viewport
+        for e in tracked {
+            guard abs(e.latM) <= latHalfM && e.fwdM >= -rearMaxM && e.fwdM <= fwdMaxM else { continue }
+            let freq = entityFrequency(e)
+            if e.kind == .vehicle {
+                let tag = freq == .highFreqDynamic ? "\(e.labelName) (MOV)" : e.labelName
+                labels.append(GridMapLabel(text: tag, kind: "CAR", latM: e.latM, fwdM: e.fwdM))
+            } else {
+                let roleTag: String = (e.personRole == .police) ? "POLICE" : ((e.personRole == .hostile) ? "HOSTILE" : "PERSON")
+                labels.append(GridMapLabel(text: roleTag, kind: "PERSON", latM: e.latM, fwdM: e.fwdM))
+            }
+        }
+        // 2. Summarize major static clusters (WALL, BREAKABLE, WATER, STAIRS) via centroid inside viewport (max 1 crisp tag per class!)
+        var sums: [UInt8: (lat: Double, fwd: Double, cnt: Int)] = [:]
+        let slice = asymmetricSlice(fwdMaxM: fwdMaxM, rearMaxM: rearMaxM, latHalfM: latHalfM)
+        for ry in 0..<slice.rows {
+            let fwdM = fwdMaxM - (Double(ry) + 0.5) * cellSizeM
+            for rx in 0..<slice.cols {
+                let st = slice.cells[ry * slice.cols + rx]
+                guard st == LocalGridCellState.staticObstacleRed.rawValue
+                    || st == LocalGridCellState.destructibleObstacleOrange.rawValue
+                    || st == LocalGridCellState.waterLightBlue.rawValue
+                    || st == LocalGridCellState.stairsClimbable.rawValue else { continue }
+                let latM = -latHalfM + (Double(rx) + 0.5) * cellSizeM
+                var cur = sums[st] ?? (0, 0, 0)
+                cur.lat += latM; cur.fwd += fwdM; cur.cnt += 1
+                sums[st] = cur
+            }
+        }
+        let clusterDefs: [(UInt8, Int, String, String)] = [
+            (LocalGridCellState.staticObstacleRed.rawValue, 4, "WALL", "WALL"),
+            (LocalGridCellState.destructibleObstacleOrange.rawValue, 3, "BREAKABLE", "DESTRUCTIBLE"),
+            (LocalGridCellState.waterLightBlue.rawValue, 8, "WATER", "WATER"),
+            (LocalGridCellState.stairsClimbable.rawValue, 3, "STAIRS", "STAIRS"),
+        ]
+        for (code, minCnt, text, kind) in clusterDefs {
+            if let s = sums[code], s.cnt >= minCnt {
+                labels.append(GridMapLabel(text: text, kind: kind, latM: s.lat / Double(s.cnt), fwdM: s.fwd / Double(s.cnt)))
+            }
+        }
+        return labels
+    }
+
     /// Extracts an asymmetric ego-local slice (e.g. Forward +10.0m / Rear -3.0m / Lateral ±4.5m @ 25cm/cell)
     /// directly from the ±12.0m internal rolling memory grid without re-running perception!
     /// Row 0 = +fwdMaxM ahead, Row (rows-1) = -rearMaxM behind, Col 0 = -latHalfM left.
@@ -1013,18 +1183,25 @@ public final class LocalCellGridMap: @unchecked Sendable {
             return max(1.0, min(16.0, 2.05 / pow(clamped, 1.38)))
         }
 
-        // 1. Detect cars & people (with ego 3rd-person car filter when driving)
+        // 1. Detect cars, people, AND YOLO destructible street props (hydrants, signs, chairs, benches, potted plants!)
         var entityDets: [PerceivedEntityDetection] = []
+        var entityLabels: [String] = []
         var entityBoxes: [(x1: Double, y1: Double, x2: Double, y2: Double)] = []
+        var yoloDestructiblePts: [(latM: Double, fwdM: Double)] = []
         let carLabels: Set<String> = ["car", "truck", "bus", "motorcycle", "van", "pickup", "suv", "vehicle"]
         let pedLabels: Set<String> = ["person", "pedestrian", "police", "cop", "officer"]
+        let breakableYoloLabels: Set<String> = [
+            "fire hydrant", "stop sign", "parking meter", "bench", "chair", "potted plant",
+            "umbrella", "dining table", "traffic light", "suitcase", "backpack", "bottle", "bicycle"
+        ]
 
         for box in yoloDetections {
             let lbl = box.label.lowercased()
             let isCar = carLabels.contains(lbl)
             let isPed = pedLabels.contains(lbl)
-            guard isCar || isPed else { continue }
-            guard box.conf >= (isPed ? 0.30 : 0.32) else { continue }
+            let isBreakableProp = breakableYoloLabels.contains(lbl)
+            guard isCar || isPed || isBreakableProp else { continue }
+            guard box.conf >= (isPed ? 0.30 : (isBreakableProp ? 0.28 : 0.32)) else { continue }
             let cx = box.x + box.w * 0.5
             let y2 = box.y + box.h
             if isDriving && isCar {
@@ -1066,14 +1243,22 @@ public final class LocalCellGridMap: @unchecked Sendable {
             } else {
                 distM = isCar ? (2.1 / max(0.04, box.h)) : (1.5 / max(0.04, box.h))
             }
-            // Fuse with bounding-box height prior so close cars map crisply into ±3m..±9m
-            let heightPrior = isCar ? (1.85 / max(0.06, box.h)) : (1.35 / max(0.06, box.h))
-            distM = max(1.1, min(14.0, distM * 0.55 + heightPrior * 0.45))
+            // Fuse with bounding-box height prior so close cars map crisply into ±3m..±14m
+            let heightPrior = isCar ? (1.85 / max(0.06, box.h)) : (isPed ? (1.35 / max(0.06, box.h)) : (0.95 / max(0.06, box.h)))
+            distM = max(1.1, min(16.0, distM * 0.55 + heightPrior * 0.45))
 
             let ang = (cx - 0.5) * 2.0 * fovHalf
             let latM = distM * sin(ang)
             let fwdM = distM * cos(ang)
             guard abs(latM) <= fullHalfExtentM + 1.5 && fwdM >= 0.4 && fwdM <= fullHalfExtentM + 1.5 else { continue }
+
+            if isBreakableProp {
+                // Project YOLO breakable prop (chair/bench/hydrant/sign/potted plant) as ORANGE-YELLOW destructible cells!
+                yoloDestructiblePts.append((latM, fwdM))
+                yoloDestructiblePts.append((latM, fwdM))
+                entityBoxes.append((box.x, box.y, box.x + box.w, box.y + box.h))
+                continue
+            }
 
             // Measure local optical flow inside bbox to help infer HF moving vs LF static immediately!
             var localFlow: Double = 0.0
@@ -1114,6 +1299,8 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     measuredVFwdMps: flowSpeedHint,
                     personRole: .civilian
                 ))
+                let niceCarName: String = (lbl == "motorcycle") ? "MOTO" : lbl.uppercased()
+                entityLabels.append(niceCarName)
             } else {
                 var role: PersonRole = .civilian
                 if lbl == "police" || lbl == "cop" || lbl == "officer" {
@@ -1131,19 +1318,21 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     measuredVLatMps: nil, measuredVFwdMps: nil,
                     personRole: role
                 ))
+                entityLabels.append(role == .police ? "POLICE" : (role == .hostile ? "HOSTILE" : "PERSON"))
             }
             entityBoxes.append((box.x, box.y, box.x + box.w, box.y + box.h))
         }
 
-        // 2. Project static RED obstacles + LIGHT-BLUE water (ADE20K water/sea/river/pool)
-        //    + BRIGHT-GREEN climbable stairs/ladders + free rays; roads & sidewalks remain BLANK!
-        //    Expanded staticObsClasses covers urban walls, buildings, doors, bridges, poles, railings, tables, chairs, benches, bushes, fences!
-        let staticObsClasses: Set<UInt8> = [0, 1, 4, 8, 14, 15, 17, 19, 25, 31, 32, 33, 38, 42, 43, 48, 61, 66, 69, 72, 75, 84, 87, 93, 95, 125]
+        // 2. Project SOLID RED walls/structures + ORANGE-YELLOW destructible obstacles (fences/signs/poles/bushes/furniture)
+        //    + BRIGHT-BLUE water + climbable stairs + free rays; roads & sidewalks remain BLANK!
+        let solidWallClasses: Set<UInt8> = [0, 1, 4, 8, 14, 25, 42, 48, 61, 72, 84]
+        let destructibleClasses: Set<UInt8> = [15, 17, 19, 31, 32, 33, 38, 43, 66, 69, 75, 87, 93, 95, 125]
         let waterClasses: Set<UInt8> = [21, 26, 60, 109, 113, 128]
         let stairsClasses: Set<UInt8> = [53, 59, 96, 121]
         let groundClasses: Set<UInt8> = [3, 6, 9, 11, 13, 29, 52, 91]
 
         var obsPoints: [(latM: Double, fwdM: Double)] = []
+        var destructiblePoints: [(latM: Double, fwdM: Double)] = yoloDestructiblePts
         var waterPoints: [(latM: Double, fwdM: Double)] = []
         var stairsPoints: [(latM: Double, fwdM: Double)] = []
         var freeRays: [(angleRad: Double, maxFreeDistM: Double)] = []
@@ -1212,7 +1401,9 @@ public final class LocalCellGridMap: @unchecked Sendable {
 
                 var nearestObsD = fullHalfExtentM
                 var colWallDists: [Double] = []
+                var colDestructDists: [Double] = []
                 colWallDists.reserveCapacity(14)
+                colDestructDists.reserveCapacity(10)
 
                 // Scan vertical band from upper building walls (0.28) down to close water/stairs/low barriers (0.86)
                 for rowStep in 0..<15 {
@@ -1275,19 +1466,42 @@ public final class LocalCellGridMap: @unchecked Sendable {
                         continue
                     }
 
-                    // 3. Static RED Obstacles & Continuous Building/Concrete Walls:
-                    //    (a) Known urban wall/building/door/bridge/tree/furniture/fence/pole class
+                    // 3a. Destructible / Breakable Obstacles (ORANGE-YELLOW: fences, railings, signs, poles, bushes, tables, chairs!)
+                    if destructibleClasses.contains(semId) && (v <= 0.68 || invD >= 0.42) {
+                        let effD = (v >= 0.58) ? min(dM, groundPlaneDistM(v)) : dM
+                        if effD >= 0.65 && effD <= fullHalfExtentM {
+                            colDestructDists.append(effD)
+                            if effD < nearestObsD { nearestObsD = effD }
+                        }
+                        continue
+                    }
+
+                    // 3b. Solid Indestructible RED Obstacles & Continuous Building/Concrete Walls:
+                    //    (a) Known solid wall/building/door/bridge/tree/pillar class
                     //    (b) Physical eye-level close wall override (v <= 0.56 & invD >= 0.68): dark shadowed walls misclassified as floor/road!
                     //    (c) Mid-height non-ground structure (v < 0.62 & invD >= 0.50)
                     let isEyeLevelCloseWall = (v <= 0.56 && invD >= 0.68)
-                    let isKnownStaticObj = staticObsClasses.contains(semId) && (v <= 0.64 || invD >= 0.44)
+                    let isKnownSolidWall = solidWallClasses.contains(semId) && (v <= 0.64 || invD >= 0.44)
                     let isMidNonGround = (!groundClasses.contains(semId) && v < 0.62 && invD >= 0.50)
-                    if isEyeLevelCloseWall || isKnownStaticObj || isMidNonGround {
-                        let effD = (v >= 0.60 && isKnownStaticObj) ? min(dM, groundPlaneDistM(v)) : dM
+                    if isEyeLevelCloseWall || isKnownSolidWall || isMidNonGround {
+                        let effD = (v >= 0.60 && isKnownSolidWall) ? min(dM, groundPlaneDistM(v)) : dM
                         if effD >= 0.65 && effD <= fullHalfExtentM {
                             colWallDists.append(effD)
                             if effD < nearestObsD { nearestObsD = effD }
                         }
+                    }
+                }
+
+                // Deposit ORANGE-YELLOW destructible obstacles (fences/signs/poles/bushes/furniture)
+                if !colDestructDists.isEmpty {
+                    colDestructDists.sort()
+                    let dFront = colDestructDists[0]
+                    let dCluster = colDestructDists.filter { ($0 - dFront) <= 0.90 }
+                    let dd = dCluster[dCluster.count / 2]
+                    let dLat = dd * sinA, dFwd = dd * cosA
+                    destructiblePoints.append((dLat, dFwd))
+                    if dCluster.count >= 2 {
+                        destructiblePoints.append((dLat, dFwd))
                     }
                 }
 
@@ -1343,10 +1557,12 @@ public final class LocalCellGridMap: @unchecked Sendable {
             lateralStepM: lateralStepM,
             deltaYawRad: deltaYawRad,
             obstaclePoints: obsPoints,
+            destructiblePoints: destructiblePoints,
             waterPoints: waterPoints,
             stairsPoints: stairsPoints,
             freeRays: freeRays,
             detections: entityDets,
+            detectionLabels: entityLabels,
             hfMotionPoints: hfPoints,
             nowTs: nowTs
         )

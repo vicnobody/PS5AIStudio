@@ -3472,6 +3472,37 @@ do {
     let fakeWaterBlocked = gm84.snapshot(timestamp: 3.2).nearCells.filter { $0 == LocalGridCellState.waterLightBlue.rawValue }.count == 0
     let c84Ok = darkWallBlocked && selfBodyFiltered && parkedCarStaticLF && nearWater84 >= 8 && nearStairs84 >= 3 && fakeWaterBlocked
     results.append(TestRes(id: "C84_OFFLINE_COLLISION_PERCEPTION_FIX", title: "實機離線衝突修正驗證（暗牆深度覆蓋／低深反光水域接地投影／假水域裁判否決／樓梯綠格／停放車鎖LF／自身過濾）", passed: c84Ok, detail: "darkWallBlk=\(darkWallBlocked) selfFilt=\(selfBodyFiltered) parkedLF=\(parkedCarStaticLF) nearWater=\(nearWater84) nearStairs=\(nearStairs84) fakeWaterVeto=\(fakeWaterBlocked)"))
+
+    // C85_BEV_DESTRUCTIBLE_ADAPTIVE_LABELS: Verify destructible orange-yellow obstacles, named entity/cluster map labels,
+    // dynamic ego footprint (walking vs car/SUV/truck), and speed-adaptive BEV scale expansion!
+    let gm85 = LocalCellGridMap(cellSizeM: 0.25, nearHalfExtentM: 3.0, fullHalfExtentM: 18.0)
+    let vpWalk = LocalCellGridMap.recommendedViewport(speedMps: 1.5, isDriving: false)
+    let vpSlowDrv = LocalCellGridMap.recommendedViewport(speedMps: 5.0, isDriving: true)
+    let vpFastDrv = LocalCellGridMap.recommendedViewport(speedMps: 20.0, isDriving: true)
+    let scaleExpandsOk = (vpWalk.fwdMaxM < vpSlowDrv.fwdMaxM) && (vpSlowDrv.fwdMaxM < vpFastDrv.fwdMaxM) && (vpFastDrv.fwdMaxM >= 16.0)
+    let fpWalk = LocalCellGridMap.egoFootprint(isDriving: false)
+    let fpCar = LocalCellGridMap.egoFootprint(isDriving: true, vehicleClass: "car")
+    let fpTruck = LocalCellGridMap.egoFootprint(isDriving: true, vehicleClass: "truck")
+    let egoSizeDynamicOk = (!fpWalk.isVehicle && fpWalk.lengthM < 1.0) && (fpCar.isVehicle && fpCar.lengthM > 3.5) && (fpTruck.lengthM > fpCar.lengthM)
+    let d85 = [Float](repeating: 0.58, count: 214 * 120)
+    var s85 = [UInt8](repeating: 6, count: 64 * 64)
+    for sy in 24..<44 { for sx in 6..<20 { s85[sy * 64 + sx] = 32 } }  // Left ADE20K fence -> destructible ORANGE-YELLOW!
+    for sy in 24..<44 { for sx in 48..<62 { s85[sy * 64 + sx] = 0 } }  // Right ADE20K wall -> solid RED!
+    let f85 = [Float](repeating: 0.04, count: 64 * 36)
+    let y85: [(label: String, x: Double, y: Double, w: Double, h: Double, conf: Double)] = [
+        ("truck", 0.38, 0.35, 0.18, 0.26, 0.90),                       // Center truck (zero overlap with left fence or right wall!)
+        ("fire hydrant", 0.24, 0.56, 0.06, 0.12, 0.85),
+    ]
+    gm85.ingestRealPerception(forwardStepM: 0, deltaYawRad: 0, depth214x120: d85, sem64x64: s85, hfFlow64x36: f85, yoloDetections: y85, isDriving: false, waterPhysicalAllowed: false, nowTs: 1.0)
+    gm85.ingestRealPerception(forwardStepM: 0, deltaYawRad: 0, depth214x120: d85, sem64x64: s85, hfFlow64x36: f85, yoloDetections: y85, isDriving: false, waterPhysicalAllowed: false, nowTs: 1.2)
+    let sl85 = gm85.asymmetricSlice(fwdMaxM: 10.0, rearMaxM: 3.0, latHalfM: 4.5)
+    let orangeCnt = sl85.cells.filter { $0 == LocalGridCellState.destructibleObstacleOrange.rawValue }.count
+    let redCnt85 = sl85.cells.filter { $0 == LocalGridCellState.staticObstacleRed.rawValue }.count
+    let lbls85 = gm85.extractMapLabels(fwdMaxM: 10.0, rearMaxM: 3.0, latHalfM: 4.5)
+    let hasTruckLbl = lbls85.contains { $0.text.contains("TRUCK") }
+    let hasWallOrBrkLbl = lbls85.contains { $0.kind == "DESTRUCTIBLE" || $0.kind == "WALL" }
+    let c85Ok = scaleExpandsOk && egoSizeDynamicOk && orangeCnt >= 3 && redCnt85 >= 3 && hasTruckLbl && hasWallOrBrkLbl
+    results.append(TestRes(id: "C85_BEV_DESTRUCTIBLE_ADAPTIVE_LABELS", title: "BEV 四項新規格（橘黃可拆障礙／載具動態本體大小／速度自適應視野擴張／地圖物件名稱標籤）", passed: c85Ok, detail: "scale=\(vpWalk.fwdMaxM)->\(vpSlowDrv.fwdMaxM)->\(vpFastDrv.fwdMaxM)m ego=\(fpWalk.lengthM)->\(fpCar.lengthM)->\(fpTruck.lengthM)m orange=\(orangeCnt) red=\(redCnt85) lbls=\(lbls85.map{$0.text})"))
 }
 
 let enc = JSONEncoder()
