@@ -742,12 +742,17 @@ public enum ProofVideoVisualVerifier {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let fallbackRoot = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio", isDirectory: true)
+        let bundleRoot: URL? = (Bundle.main.infoDictionary?["PS5StudioProjectDir"] as? String).map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        let cwdRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let projectRoot: URL
         if fm.fileExists(atPath: inferredRoot.appendingPathComponent("scripts/verify_proof_video.py").path) {
             projectRoot = inferredRoot
-        } else if fm.fileExists(atPath: fallbackRoot.appendingPathComponent("scripts/verify_proof_video.py").path) {
-            projectRoot = fallbackRoot
+        } else if let b = bundleRoot, fm.fileExists(atPath: b.appendingPathComponent("scripts/verify_proof_video.py").path) {
+            projectRoot = b
+        } else if fm.fileExists(atPath: cwdRoot.appendingPathComponent("scripts/verify_proof_video.py").path) {
+            projectRoot = cwdRoot
         } else {
             return nil
         }

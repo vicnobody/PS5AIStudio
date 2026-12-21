@@ -336,12 +336,18 @@ public enum DrivingCVCore {
         let maxNotch = notchScores.max() ?? 0.0
         let sortedNotch = notchScores.sorted(by: >)
         let notchMargin = sortedNotch.count >= 2 ? (sortedNotch[0] - sortedNotch[1]) : 0.0
+        // GTA 6's rotating minimap aligns the driving chase camera upward (~0 deg).
+        // Never allow a noisy 1-frame 13px H.264 notch glitch to latch a permanent ±120° harmonic flip!
+        // Require a crisp, high-margin concave notch (notchMargin >= 0.36 && maxNotch >= 0.30) to flip away from forward `baseDeg`,
+        // and gently decay any stale rear-facing `prevArrowDeg` back toward 0° so a transient sideways camera never locks ±120°!
+        let priorRefDeg = (abs(prevArrowDeg) > 75.0 && notchMargin < 0.36) ? (prevArrowDeg * 0.35) : prevArrowDeg
         for i in 0..<3 {
             let cand = cands[i]
-            let temporalDiff = abs(wrapDeg(cand - prevArrowDeg))
-            // Strong concave-notch signal (native 720p/1080p) overrides temporal prior; at blurry 480p temporal continuity dominates!
-            let notchWeight = (notchMargin >= 0.22 && maxNotch >= 0.18) ? 2.4 : 0.55
-            let score = notchWeight * notchScores[i] - (temporalDiff / 120.0)
+            let temporalDiff = abs(wrapDeg(cand - priorRefDeg))
+            let forwardPriorPenalty = (abs(cand) > 75.0 && notchMargin < 0.36) ? 0.55 : 0.0
+            // Strong concave-notch signal (native 720p/1080p) overrides temporal prior; at blurry/compressed stream forward+temporal dominates!
+            let notchWeight = (notchMargin >= 0.36 && maxNotch >= 0.30) ? 2.4 : 0.45
+            let score = notchWeight * notchScores[i] - (temporalDiff / 120.0) - forwardPriorPenalty
             if score > bestCombined {
                 bestCombined = score
                 bestCand = cand

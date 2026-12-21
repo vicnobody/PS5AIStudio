@@ -31,6 +31,10 @@ cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/PS5GeminiAgent"
 if [[ -f "$PROJECT_DIR/assets/AppIcon.icns" ]]; then
   cp "$PROJECT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
+if [[ -f "$PROJECT_DIR/web/dashboard.html" ]]; then
+  mkdir -p "$APP_BUNDLE/Contents/Resources/web"
+  cp "$PROJECT_DIR/web/dashboard.html" "$APP_BUNDLE/Contents/Resources/web/dashboard.html"
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

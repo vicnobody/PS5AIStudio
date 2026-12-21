@@ -72,7 +72,17 @@ public struct TelemetryLogEntry: Sendable {
 /// Records every fast loop, slow vision loop, Google Meta-Agent call, DualSense TX packet,
 /// Watchdog trigger, and error indexed by timestamp (`ts_ms`) so the agent can query & debug directly.
 public final class TelemetryDatabase: @unchecked Sendable {
-    public static let defaultPath = "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/telemetry.sqlite"
+    public static var defaultPath: String {
+        if let envRoot = ProcessInfo.processInfo.environment["PS5_STUDIO_ROOT"], !envRoot.isEmpty {
+            return "\(envRoot)/telemetry.sqlite"
+        }
+        if let projectDir = Bundle.main.infoDictionary?["PS5StudioProjectDir"] as? String,
+           !projectDir.isEmpty,
+           FileManager.default.fileExists(atPath: projectDir) {
+            return "\(projectDir)/telemetry.sqlite"
+        }
+        return "\(FileManager.default.currentDirectoryPath)/telemetry.sqlite"
+    }
     public static let shared = TelemetryDatabase(path: defaultPath)
 
     public let dbPath: String

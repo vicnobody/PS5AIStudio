@@ -2,19 +2,119 @@ import SwiftUI
 import Darwin
 import IOKit
 
-/// High-resolution per-frame (2.0s rolling window) process-scoped telemetry & Perfetto span sampler for THIS App only.
-/// - CPU %: THIS App process CPU % via Mach `TASK_THREAD_TIMES_INFO` + `MACH_TASK_BASIC_INFO`
-/// - GPU: Exact `ComputeSpan` durations (d1-omni / Qwen2.5-VL / System 2) + true per-frame H.264 decode pulses (~1.5ms/16.6ms)
-/// - ANE: Exact `ComputeSpan` durations (`DepthV2`, `YOLO11n`, `HUD`)
-/// - MEM: THIS App's own `phys_footprint` MB
+/// Process-scoped 60-frame stacked workload & dynamic memory composition sampler for PS5 AI Studio.
+/// - CPU / GPU / ANE: Computes 60-frame (1.0s = 1000ms budget) average workload share stacked by task
+///   across 4 rolling windows: `1s`, `5s`, `10s`, `1m` (60s).
+/// - MEM: Real dynamic stacked memory composition via Mach `TASK_VM_INFO` + `proc_pid_rusage`:
+///   App Swift/UI internal, CoreML/VideoToolbox/Metal, local MLX server (`local_d1`), Web Gateway (`8767`), and compressed RAM.
 final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
-    struct TraceBlock: Sendable, Identifiable {
+    enum WorkloadWindow: String, CaseIterable, Identifiable, Sendable {
+        case s1  = "1s"
+        case s5  = "5s"
+        case s10 = "10s"
+        case m1  = "1m"
+
+        var id: String { rawValue }
+        var seconds: Double {
+            switch self {
+            case .s1: return 1.0
+            case .s5: return 5.0
+            case .s10: return 10.0
+            case .m1: return 60.0
+            }
+        }
+    }
+
+    struct WorkloadSegment: Sendable, Identifiable {
         let id: String
-        let startFrac: Double   // 0...1 along 2.0s window
-        let widthFrac: Double   // proportional to real durationMs / 2000ms
-        let shortLabel: String
-        let detailText: String
+        let task: String
+        let msPer60Frames: Double  // Average busy ms per 60 frames (= per 1.0s)
+        let pctOfBudget: Double    // (msPer60Frames / 1000.0) * 100.0
+        let msPerFrame: Double     // msPer60Frames / 60.0
+        let callsPer60f: Double    // Invocations per 60 frames
         let colorKey: String
+        let detailText: String
+
+        func toDictionary() -> [String: Any] {
+            [
+                "task": task,
+                "msPer60f": round(msPer60Frames * 10) / 10,
+                "pct": round(pctOfBudget * 10) / 10,
+                "msPerFrame": round(msPerFrame * 100) / 100,
+                "callsPer60f": round(callsPer60f * 10) / 10,
+                "colorKey": colorKey,
+                "detail": detailText
+            ]
+        }
+    }
+
+    struct LaneStackedSummary: Sendable {
+        let lane: String
+        let windowKey: String
+        let totalPct: Double
+        let totalMsPer60f: Double
+        let segments: [WorkloadSegment]
+
+        func toDictionary() -> [String: Any] {
+            [
+                "lane": lane,
+                "window": windowKey,
+                "totalPct": round(totalPct * 10) / 10,
+                "totalMsPer60f": round(totalMsPer60f * 10) / 10,
+                "segments": segments.map { $0.toDictionary() }
+            ]
+        }
+    }
+
+    struct MemoryComponent: Sendable, Identifiable {
+        let id: String
+        let label: String
+        let mb: Double
+        let shareOfAIPct: Double
+        let shareOfSysPct: Double
+        let colorKey: String
+        let detailText: String
+
+        func toDictionary() -> [String: Any] {
+            [
+                "id": id,
+                "label": label,
+                "mb": round(mb * 10) / 10,
+                "shareOfAIPct": round(shareOfAIPct * 10) / 10,
+                "shareOfSysPct": round(shareOfSysPct * 10) / 10,
+                "colorKey": colorKey,
+                "detail": detailText
+            ]
+        }
+    }
+
+    struct TaskLatencyRow: Sendable, Identifiable {
+        let id: String
+        let lane: String          // "ANE" | "GPU" | "CPU"
+        let task: String
+        let detail: String
+        let colorKey: String
+        let avgMs: Double         // True mean per-invocation latency (ms)
+        let p95Ms: Double         // 95th percentile latency (ms)
+        let maxMs: Double         // Max latency (ms)
+        let hz: Double            // Invocations per second in window
+        let sharePct: Double      // 60-frame (1000ms) budget share %
+        let count: Int
+
+        func toDictionary() -> [String: Any] {
+            [
+                "lane": lane,
+                "task": task,
+                "detail": detail,
+                "colorKey": colorKey,
+                "avgMs": round(avgMs * 100) / 100,
+                "p95Ms": round(p95Ms * 100) / 100,
+                "maxMs": round(maxMs * 100) / 100,
+                "hz": round(hz * 10) / 10,
+                "sharePct": round(sharePct * 10) / 10,
+                "count": count
+            ]
+        }
     }
 
     struct Snapshot: Sendable {
@@ -22,14 +122,18 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
         var gpuPct: Double? = nil
         var aneHz: Double = 0.0
         var appFootprintMB: Double = 0.0
+        var aiStackTotalMB: Double = 0.0
         var memTotalGB: Double = 0.0
         var mainLagMs: Double = 0.0
         var h264DecodeMs: Double = 0.0
 
-        var cpuBlocks: [TraceBlock] = []
-        var gpuBlocks: [TraceBlock] = []
-        var aneBlocks: [TraceBlock] = []
-        var memBlocks: [TraceBlock] = []
+        // 4 rolling windows ("1s", "5s", "10s", "1m") -> per-lane 60-frame stacked workload summaries
+        var cpuByWindow: [String: LaneStackedSummary] = [:]
+        var gpuByWindow: [String: LaneStackedSummary] = [:]
+        var aneByWindow: [String: LaneStackedSummary] = [:]
+        // 4 rolling windows -> ALL tasks listed with true average/p95/max latency & Hz
+        var tasksByWindow: [String: [TaskLatencyRow]] = [:]
+        var memComponents: [MemoryComponent] = []
     }
 
     struct LiveState: Sendable {
@@ -46,6 +150,8 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
 
     private var timer: Timer?
     private let queue = DispatchQueue(label: "ps5.sysmon.sampler", qos: .utility)
+    private let snapLock = NSLock()
+    private var latestThreadSafeSnapshot = Snapshot()
     private var prevAppCPUSec: Double? = nil
     private var prevWallSec: Double? = nil
     private var maxMainLagMsWindow: Double = 0.0
@@ -53,14 +159,20 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
     private var pingInFlight = false
     private weak var modelRef: NativePS5StudioModel?
 
-    private let windowSec: Double = 2.0 // 2000ms = 120 frames @ 60Hz (true per-frame precision!)
+    // Cached external helper PIDs refreshed every ~5s without stalling sampling
+    private var lastPidScanAt: TimeInterval = 0.0
+    private var cachedMlxPids: [pid_t] = []
+    private var cachedGatewayPids: [pid_t] = []
+
+    // Rolling CPU% samples (1m) so CPU stacked bar reconciles tracked + untracked Swift/UI CPU accurately
+    private var cpuPctHistory: [(ts: Double, pct: Double)] = []
 
     func start(model: NativePS5StudioModel) {
         self.modelRef = model
         guard timer == nil else { return }
         sampleAsync()
-        // 4 Hz refresh for crisp per-frame scrolling trace with tiny CPU cost
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // 2 Hz refresh (500ms) is smooth for 1s/5s/10s/1m stacked averages with minimal CPU overhead
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.sampleAsync()
         }
     }
@@ -72,6 +184,30 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
 
     deinit {
         stop()
+    }
+
+    /// Thread-safe JSON export of the 4-window 60-frame stacked workloads and dynamic memory composition for LAN Web Server.
+    func webStackedSummaryDictionary() -> [String: Any] {
+        let snap = snapLock.withLock { latestThreadSafeSnapshot }
+        var byWindow: [String: Any] = [:]
+        for w in WorkloadWindow.allCases {
+            let k = w.rawValue
+            byWindow[k] = [
+                "CPU": (snap.cpuByWindow[k] ?? LaneStackedSummary(lane: "CPU", windowKey: k, totalPct: 0, totalMsPer60f: 0, segments: [])).toDictionary(),
+                "GPU": (snap.gpuByWindow[k] ?? LaneStackedSummary(lane: "GPU", windowKey: k, totalPct: 0, totalMsPer60f: 0, segments: [])).toDictionary(),
+                "ANE": (snap.aneByWindow[k] ?? LaneStackedSummary(lane: "ANE", windowKey: k, totalPct: 0, totalMsPer60f: 0, segments: [])).toDictionary()
+            ]
+        }
+        return [
+            "windows": WorkloadWindow.allCases.map(\.rawValue),
+            "stacked60f": byWindow,
+            "memoryComposition": [
+                "aiStackTotalMB": round(snap.aiStackTotalMB * 10) / 10,
+                "appFootprintMB": round(snap.appFootprintMB * 10) / 10,
+                "systemTotalGB": round(snap.memTotalGB * 10) / 10,
+                "components": snap.memComponents.map { $0.toDictionary() }
+            ]
+        ]
     }
 
     private func sampleAsync() {
@@ -91,124 +227,124 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
             self.queue.async { [weak self] in
                 guard let self else { return }
 
+                let nowEpoch = Date().timeIntervalSince1970
                 let appCPU = self.sampleThisProcessCPUPct()
                 let gpuPct = Self.sampleAppleSiliconGPU()
-                let appMB = Self.sampleAppFootprintMB()
+                let appMem = Self.sampleAppMemoryBreakdown()
                 let totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
-                let nowEpoch = Date().timeIntervalSince1970
-                let winStart = nowEpoch - self.windowSec
+                let totalSysMB = totalGB * 1024.0
 
-                let spans = prof?.recentSpans(lastSeconds: self.windowSec, now: nowEpoch).filter { !$0.skipped } ?? []
+                // Record rolling CPU% history for 1s/5s/10s/1m reconciliation
+                self.cpuPctHistory.append((ts: nowEpoch, pct: appCPU))
+                let cpuCutoff = nowEpoch - 62.0
+                if let firstValid = self.cpuPctHistory.firstIndex(where: { $0.ts >= cpuCutoff }), firstValid > 0 {
+                    self.cpuPctHistory.removeFirst(firstValid)
+                }
+
+                // Refresh external local MLX & Web Gateway PIDs every 5s
+                if nowEpoch - self.lastPidScanAt >= 5.0 {
+                    self.lastPidScanAt = nowEpoch
+                    self.cachedMlxPids = Self.findPids(matching: "local_d1/server.py")
+                    self.cachedGatewayPids = Self.findPids(matching: "ps5_web_gateway.py")
+                }
+                let mlxMB = self.cachedMlxPids.reduce(0.0) { $0 + Self.pidPhysFootprintMB($1) }
+                let gwMB = self.cachedGatewayPids.reduce(0.0) { $0 + Self.pidPhysFootprintMB($1) }
+
+                // Fetch 60s spans once from profiler (covers 1s, 5s, 10s, 1m in a single lock acquisition!)
+                let spans60s = prof?.recentSpans(lastSeconds: 60.0, now: nowEpoch, includeSkipped: false) ?? []
                 let depthHz = prof?.blockStat("depth3d", now: nowEpoch).hz ?? 0.0
                 let yoloHz = prof?.blockStat("yolo", now: nowEpoch).hz ?? 0.0
                 let aneHz = depthHz + yoloHz
 
-                // 1. CPU exact per-frame spans
-                var cpuBlocks: [TraceBlock] = spans
-                    .filter { $0.lane == "CPU" }
-                    .compactMap { Self.makeBlock(from: $0, winStart: winStart, windowSec: self.windowSec, lane: "CPU") }
-                if live.isRecording {
-                    cpuBlocks.append(TraceBlock(
-                        id: "cpu_rec",
-                        startFrac: 0.0,
-                        widthFrac: 1.0,
-                        shortLabel: "錄影寫檔",
-                        detailText: "[CPU] 錄影管線 • 50 FPS 訓練片段寫入磁碟（背景連續寫入）",
-                        colorKey: "rec"
-                    ))
-                }
-                if live.isWebLive {
-                    cpuBlocks.append(TraceBlock(
-                        id: "cpu_web",
-                        startFrac: 0.0,
-                        widthFrac: 0.12,
-                        shortLabel: "Web MJPEG",
-                        detailText: "[CPU] LAN Web Server • 30 FPS MJPEG 編碼推流（每幀 ~2–4ms）",
-                        colorKey: "web"
-                    ))
-                }
+                var cpuByWin: [String: LaneStackedSummary] = [:]
+                var gpuByWin: [String: LaneStackedSummary] = [:]
+                var aneByWin: [String: LaneStackedSummary] = [:]
+                var tasksByWin: [String: [TaskLatencyRow]] = [:]
 
-                // 2. GPU exact per-frame spans: MLX models at true duration + real recorded H.264 per-frame decode pulses
-                var gpuBlocks: [TraceBlock] = []
-                let recordedH264 = spans.filter { $0.lane == "GPU" && $0.task == "H.264 解碼" }
-                if !recordedH264.isEmpty {
-                    let fps = max(15.0, min(60.0, Double(max(1, live.streamFPS))))
-                    let frameIntervalMs = 1000.0 / fps
-                    for sp in recordedH264 {
-                        let s0 = max(0.0, min(1.0, (sp.startTime - winStart) / self.windowSec))
-                        let s1 = max(s0, min(1.0, (sp.endTime - winStart) / self.windowSec))
-                        let wFrac = max(0.001, s1 - s0)
-                        gpuBlocks.append(TraceBlock(
-                            id: "h264_\(sp.id)",
-                            startFrac: s0,
-                            widthFrac: wFrac,
-                            shortLabel: "",
-                            detailText: String(format: "[GPU] Stage 01 • H.264 VideoToolbox 硬體解碼（單幀 ~%.1fms / 每幀 %.1fms，佔比 %.0f%%）",
-                                               sp.durationMs, frameIntervalMs, (sp.durationMs / frameIntervalMs) * 100.0),
-                            colorKey: "video"
-                        ))
-                    }
-                } else if live.isConnected && live.streamFPS > 0 {
-                    let fps = max(15.0, min(60.0, Double(live.streamFPS)))
-                    let frameIntervalSec = 1.0 / fps
-                    let pulseWidthFrac = max(0.001, (live.h264DecodeMs / 1000.0) / self.windowSec)
-                    let count = min(120, Int(self.windowSec * fps))
-                    for i in 0..<count {
-                        let frac = (Double(i) * frameIntervalSec) / self.windowSec
-                        gpuBlocks.append(TraceBlock(
-                            id: "h264_\(i)",
-                            startFrac: frac,
-                            widthFrac: pulseWidthFrac,
-                            shortLabel: "",
-                            detailText: String(format: "[GPU] Stage 01 • H.264 VideoToolbox 硬體解碼（單幀 ~%.1fms / 每幀 %.1fms，佔比 %.0f%%）",
-                                               live.h264DecodeMs, frameIntervalSec * 1000.0, (live.h264DecodeMs / (frameIntervalSec * 1000.0)) * 100.0),
-                            colorKey: "video"
-                        ))
-                    }
-                }
-                for sp in spans where sp.lane == "GPU" && sp.task != "H.264 解碼" {
-                    if let blk = Self.makeBlock(from: sp, winStart: winStart, windowSec: self.windowSec, lane: "GPU") {
-                        gpuBlocks.append(blk)
-                    }
-                }
+                for w in WorkloadWindow.allCases {
+                    let wSec = w.seconds
+                    let cutoff = nowEpoch - wSec
+                    let winSpans = spans60s.filter { $0.endTime >= cutoff }
 
-                // 3. ANE exact per-frame spans (`DepthV2`, `YOLO11n`)
-                let aneBlocks: [TraceBlock] = spans
-                    .filter { $0.lane == "ANE" }
-                    .compactMap { Self.makeBlock(from: $0, winStart: winStart, windowSec: self.windowSec, lane: "ANE") }
+                    // Average App CPU% over this window (normalized to 0..100% single-core scale or multi-core capped)
+                    let cpuHistSlice = self.cpuPctHistory.filter { $0.ts >= cutoff }
+                    let avgAppCPUPct = cpuHistSlice.isEmpty ? appCPU : (cpuHistSlice.reduce(0.0) { $0 + $1.pct } / Double(cpuHistSlice.count))
 
-                // 4. MEM bar proportional to app footprint (scale 0..2048 MB)
-                let memMode: String = {
-                    if live.isAIRunning && live.isRecording { return "AI+錄影" }
-                    if live.isAIRunning { return "AI運行" }
-                    if live.isRecording { return "錄影緩衝" }
-                    if live.isConnected { return "PS5串流" }
-                    return "待機"
-                }()
-                let memWidth = max(0.05, min(1.0, appMB / 2048.0))
-                let memBlocks = [
-                    TraceBlock(
-                        id: "mem_app",
-                        startFrac: 0.0,
-                        widthFrac: memWidth,
-                        shortLabel: String(format: "%.0f MB (%@)", appMB, memMode),
-                        detailText: String(format: "[MEM] 本 App 實體記憶體佔用 %.1f MB（系統總 RAM %.0f GB）• 模式：%@", appMB, totalGB, memMode),
-                        colorKey: "mem"
+                    cpuByWin[w.rawValue] = Self.buildStackedLane(
+                        lane: "CPU",
+                        windowKey: w.rawValue,
+                        windowSec: wSec,
+                        cutoff: cutoff,
+                        nowEpoch: nowEpoch,
+                        spans: winSpans.filter { $0.lane == "CPU" },
+                        extraOtherPct: avgAppCPUPct,
+                        live: live
                     )
-                ]
+                    gpuByWin[w.rawValue] = Self.buildStackedLane(
+                        lane: "GPU",
+                        windowKey: w.rawValue,
+                        windowSec: wSec,
+                        cutoff: cutoff,
+                        nowEpoch: nowEpoch,
+                        spans: winSpans.filter { $0.lane == "GPU" },
+                        extraOtherPct: nil,
+                        live: live
+                    )
+                    aneByWin[w.rawValue] = Self.buildStackedLane(
+                        lane: "ANE",
+                        windowKey: w.rawValue,
+                        windowSec: wSec,
+                        cutoff: cutoff,
+                        nowEpoch: nowEpoch,
+                        spans: winSpans.filter { $0.lane == "ANE" },
+                        extraOtherPct: nil,
+                        live: live
+                    )
+                    tasksByWin[w.rawValue] = Self.buildAllTaskLatencies(
+                        windowSec: wSec,
+                        cutoff: cutoff,
+                        nowEpoch: nowEpoch,
+                        spans: winSpans,
+                        live: live
+                    )
+                }
+
+                // Dynamic Stacked Memory Composition (real components in MB)
+                let aiTotalMB = max(1.0, appMem.internalMB + appMem.metalCoreMLMB + appMem.compressedMB + mlxMB + gwMB)
+                var memParts: [MemoryComponent] = []
+                func addMem(id: String, label: String, mb: Double, colorKey: String, desc: String) {
+                    guard mb >= 1.0 else { return }
+                    let aiShare = (mb / aiTotalMB) * 100.0
+                    let sysShare = totalSysMB > 0 ? (mb / totalSysMB) * 100.0 : 0.0
+                    memParts.append(MemoryComponent(
+                        id: id,
+                        label: label,
+                        mb: mb,
+                        shareOfAIPct: aiShare,
+                        shareOfSysPct: sysShare,
+                        colorKey: colorKey,
+                        detailText: String(format: "[MEM] %@: %@ (佔 AI %.1f%% • 佔系統 %.1f%%)", desc, Self.formatMB(mb), aiShare, sysShare)
+                    ))
+                }
+                addMem(id: "mem_mlx", label: "MLX模型", mb: mlxMB, colorKey: "vlm", desc: "本地 MLX 伺服器 (local_d1: Qwen2.5-VL / d1-omni)")
+                addMem(id: "mem_app", label: "App本體", mb: appMem.internalMB, colorKey: "s0", desc: "PS5 AI Studio Swift / UI / 畫面與歷史緩衝")
+                addMem(id: "mem_metal", label: "CoreML/Metal", mb: appMem.metalCoreMLMB, colorKey: "depth", desc: "CoreML ANE (DepthV2/YOLO11n) & VideoToolbox IOSurface")
+                addMem(id: "mem_gw", label: "Web閘道", mb: gwMB, colorKey: "web", desc: "8767 獨立 Web Gateway (Python FastAPI)")
+                addMem(id: "mem_comp", label: "壓縮頁", mb: appMem.compressedMB, colorKey: "mem", desc: "macOS 壓縮記憶體頁")
+                memParts.sort { $0.mb > $1.mb }
 
                 // Main-thread UI lag probe
-                let now = Date().timeIntervalSinceReferenceDate
+                let nowRef = Date().timeIntervalSinceReferenceDate
                 let lagMs: Double
                 if self.pingInFlight && self.lastPingAt > 0 {
-                    lagMs = max(self.maxMainLagMsWindow, (now - self.lastPingAt) * 1000.0)
+                    lagMs = max(self.maxMainLagMsWindow, (nowRef - self.lastPingAt) * 1000.0)
                 } else {
                     lagMs = self.maxMainLagMsWindow
                 }
                 self.maxMainLagMsWindow = 0.0
                 if !self.pingInFlight {
                     self.pingInFlight = true
-                    self.lastPingAt = now
+                    self.lastPingAt = nowRef
                     DispatchQueue.main.async { [weak self] in
                         let done = Date().timeIntervalSinceReferenceDate
                         guard let self else { return }
@@ -227,7 +363,7 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
                     appCPUPct: appCPU,
                     gpuPct: gpuPct,
                     aneHz: aneHz,
-                    appFootprintMB: appMB,
+                    appFootprintMB: appMem.totalFootprintMB,
                     mainLagMs: lagMs,
                     maxFrameGapMs: live.maxFrameGapMs,
                     h264DecodeMs: live.h264DecodeMs,
@@ -238,15 +374,20 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
                     appCPUPct: appCPU,
                     gpuPct: gpuPct,
                     aneHz: aneHz,
-                    appFootprintMB: appMB,
+                    appFootprintMB: appMem.totalFootprintMB,
+                    aiStackTotalMB: aiTotalMB,
                     memTotalGB: totalGB,
                     mainLagMs: lagMs,
                     h264DecodeMs: live.h264DecodeMs,
-                    cpuBlocks: cpuBlocks,
-                    gpuBlocks: gpuBlocks,
-                    aneBlocks: aneBlocks,
-                    memBlocks: memBlocks
+                    cpuByWindow: cpuByWin,
+                    gpuByWindow: gpuByWin,
+                    aneByWindow: aneByWin,
+                    tasksByWindow: tasksByWin,
+                    memComponents: memParts
                 )
+                self.snapLock.withLock {
+                    self.latestThreadSafeSnapshot = next
+                }
                 DispatchQueue.main.async {
                     self.snapshot = next
                 }
@@ -254,21 +395,233 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private static func makeBlock(from sp: ComputeSpan, winStart: Double, windowSec: Double, lane: String) -> TraceBlock? {
-        let s0 = max(0.0, min(1.0, (sp.startTime - winStart) / windowSec))
-        let s1 = max(s0, min(1.0, (sp.startTime + sp.durationMs / 1000.0 - winStart) / windowSec))
-        guard s1 > 0.0 else { return nil }
-        let width = max(0.004, s1 - s0)
-        let (detailDesc, cKey) = describeTask(sp.task)
-        let detail = String(format: "[%@] %@ • 實測耗時 %.1fms", lane, detailDesc, sp.durationMs)
-        return TraceBlock(
-            id: "\(lane)_\(sp.id)",
-            startFrac: s0,
-            widthFrac: width,
-            shortLabel: sp.task,
-            detailText: detail,
-            colorKey: cKey
+    private static func buildStackedLane(
+        lane: String,
+        windowKey: String,
+        windowSec: Double,
+        cutoff: Double,
+        nowEpoch: Double,
+        spans: [ComputeSpan],
+        extraOtherPct: Double?,
+        live: LiveState
+    ) -> LaneStackedSummary {
+        var taskBusyMs: [String: Double] = [:]
+        var taskCounts: [String: Int] = [:]
+
+        for sp in spans {
+            // Clip span duration accurately to the active window [cutoff, nowEpoch]
+            let s0 = max(cutoff, sp.startTime)
+            let s1 = min(nowEpoch, sp.endTime)
+            let clippedMs = max(0.0, (s1 - s0) * 1000.0)
+            guard clippedMs > 0 else { continue }
+            taskBusyMs[sp.task, default: 0.0] += clippedMs
+            taskCounts[sp.task, default: 0] += 1
+        }
+
+        // If GPU has active PS5 video stream but H.264 spans weren't recorded in profiler yet, estimate from live decode ms
+        if lane == "GPU" && taskBusyMs["H.264 解碼"] == nil && live.isConnected && live.streamFPS > 0 {
+            let estPerSecMs = Double(live.streamFPS) * live.h264DecodeMs
+            taskBusyMs["H.264 解碼"] = estPerSecMs * windowSec
+            taskCounts["H.264 解碼"] = Int(Double(live.streamFPS) * windowSec)
+        }
+
+        // 60 frames @ 60Hz = 1.0s = 1000.0ms budget per lane
+        var segments: [WorkloadSegment] = []
+        var trackedPctSum = 0.0
+        for (task, totalMs) in taskBusyMs {
+            let msPer60f = totalMs / windowSec
+            let pct = (msPer60f / 1000.0) * 100.0
+            guard pct >= 0.05 else { continue }
+            trackedPctSum += pct
+            let callsPer60f = Double(taskCounts[task] ?? 0) / windowSec
+            let (desc, cKey) = describeTask(task)
+            let detail = String(
+                format: "[%@ • %@均/60f] %@: %.1f%% (%.1fms/60f • %.2fms/幀 • %.1f次/60f)",
+                lane, windowKey, desc, pct, msPer60f, msPer60f / 60.0, callsPer60f
+            )
+            segments.append(WorkloadSegment(
+                id: "\(lane)_\(windowKey)_\(task)",
+                task: task,
+                msPer60Frames: msPer60f,
+                pctOfBudget: pct,
+                msPerFrame: msPer60f / 60.0,
+                callsPer60f: callsPer60f,
+                colorKey: cKey,
+                detailText: detail
+            ))
+        }
+
+        // For CPU, show recording / Web MJPEG / SwiftUI & Chiaki network overhead so stacked bar matches real process CPU%
+        if lane == "CPU", let procPct = extraOtherPct {
+            let coreCount = max(1.0, Double(ProcessInfo.processInfo.processorCount))
+            // Normalize macOS multi-core CPU% to 100% of one full 60f core budget (cap at 100% if single-core, or show real%)
+            let normalizedTotal = min(100.0, procPct / max(1.0, min(4.0, coreCount * 0.25)))
+            var remaining = max(0.0, normalizedTotal - trackedPctSum)
+            if live.isRecording && remaining > 1.0 {
+                let recPct = min(remaining, 12.0)
+                remaining -= recPct
+                let ms60 = recPct * 10.0
+                segments.append(WorkloadSegment(
+                    id: "CPU_\(windowKey)_錄影寫檔",
+                    task: "錄影寫檔",
+                    msPer60Frames: ms60,
+                    pctOfBudget: recPct,
+                    msPerFrame: ms60 / 60.0,
+                    callsPer60f: 50.0,
+                    colorKey: "rec",
+                    detailText: String(format: "[CPU • %@均/60f] 錄影寫檔管線: %.1f%% (%.0fms/60f)", windowKey, recPct, ms60)
+                ))
+            }
+            if live.isWebLive && remaining > 0.8 {
+                let webPct = min(remaining, 6.0)
+                remaining -= webPct
+                let ms60 = webPct * 10.0
+                segments.append(WorkloadSegment(
+                    id: "CPU_\(windowKey)_Web推流",
+                    task: "Web推流",
+                    msPer60Frames: ms60,
+                    pctOfBudget: webPct,
+                    msPerFrame: ms60 / 60.0,
+                    callsPer60f: 30.0,
+                    colorKey: "web",
+                    detailText: String(format: "[CPU • %@均/60f] LAN Web 串流封裝: %.1f%% (%.0fms/60f)", windowKey, webPct, ms60)
+                ))
+            }
+            if remaining >= 0.5 {
+                let ms60 = remaining * 10.0
+                segments.append(WorkloadSegment(
+                    id: "CPU_\(windowKey)_UI/Chiaki",
+                    task: "UI/串流",
+                    msPer60Frames: ms60,
+                    pctOfBudget: remaining,
+                    msPerFrame: ms60 / 60.0,
+                    callsPer60f: 60.0,
+                    colorKey: "other",
+                    detailText: String(format: "[CPU • %@均/60f] SwiftUI 介面 & Chiaki 網路收包: %.1f%% (進程總CPU %.0f%%)", windowKey, remaining, procPct)
+                ))
+            }
+        }
+
+        segments.sort { $0.pctOfBudget > $1.pctOfBudget }
+        let totalPct = segments.reduce(0.0) { $0 + $1.pctOfBudget }
+        let totalMs = segments.reduce(0.0) { $0 + $1.msPer60Frames }
+        return LaneStackedSummary(
+            lane: lane,
+            windowKey: windowKey,
+            totalPct: totalPct,
+            totalMsPer60f: totalMs,
+            segments: segments
         )
+    }
+
+    private static func buildAllTaskLatencies(
+        windowSec: Double,
+        cutoff: Double,
+        nowEpoch: Double,
+        spans: [ComputeSpan],
+        live: LiveState
+    ) -> [TaskLatencyRow] {
+        struct Acc {
+            let lane: String
+            let task: String
+            var durations: [Double] = []
+            var clippedBusyMs: Double = 0.0
+        }
+        var grouped: [String: Acc] = [:]
+        for sp in spans {
+            let key = "\(sp.lane)|\(sp.task)"
+            var acc = grouped[key] ?? Acc(lane: sp.lane, task: sp.task)
+            acc.durations.append(sp.durationMs)
+            let s0 = max(cutoff, sp.startTime)
+            let s1 = min(nowEpoch, sp.endTime)
+            acc.clippedBusyMs += max(0.0, (s1 - s0) * 1000.0)
+            grouped[key] = acc
+        }
+
+        func buildRows() -> [TaskLatencyRow] {
+            var rows: [TaskLatencyRow] = []
+            rows.reserveCapacity(grouped.count + 1)
+            for (key, acc) in grouped {
+                let cnt = acc.durations.count
+                guard cnt > 0 else { continue }
+                let sorted = acc.durations.sorted()
+                let avg = acc.durations.reduce(0.0, +) / Double(cnt)
+                let p95Idx = min(cnt - 1, max(0, Int(Double(cnt - 1) * 0.95)))
+                let p95 = sorted[p95Idx]
+                let mx = sorted[cnt - 1]
+                let msPer60f = acc.clippedBusyMs / max(0.1, windowSec)
+                let (desc, cKey) = describeTask(acc.task)
+                rows.append(TaskLatencyRow(
+                    id: key,
+                    lane: acc.lane,
+                    task: acc.task,
+                    detail: desc,
+                    colorKey: cKey,
+                    avgMs: avg,
+                    p95Ms: p95,
+                    maxMs: mx,
+                    hz: Double(cnt) / max(0.1, windowSec),
+                    sharePct: (msPer60f / 1000.0) * 100.0,
+                    count: cnt
+                ))
+            }
+            return rows
+        }
+
+        var out = buildRows()
+
+        // Include live H.264 GPU decode row when connected even if spans aren't logged per-frame
+        let h264Key = "GPU|H.264 解碼"
+        if grouped[h264Key] == nil && live.isConnected && live.streamFPS > 0 {
+            let estCount = max(1, Int((Double(live.streamFPS) * windowSec).rounded()))
+            let (desc, cKey) = describeTask("H.264 解碼")
+            let msPer60f = Double(live.streamFPS) * live.h264DecodeMs
+            out.append(TaskLatencyRow(
+                id: h264Key,
+                lane: "GPU",
+                task: "H.264 解碼",
+                detail: desc,
+                colorKey: cKey,
+                avgMs: live.h264DecodeMs,
+                p95Ms: live.h264DecodeMs,
+                maxMs: live.h264DecodeMs,
+                hz: Double(live.streamFPS),
+                sharePct: (msPer60f / 1000.0) * 100.0,
+                count: estCount
+            ))
+        }
+
+        return sortTaskRows(out)
+    }
+
+    private static func sortTaskRows(_ rows: [TaskLatencyRow]) -> [TaskLatencyRow] {
+        func laneOrder(_ l: String) -> Int {
+            switch l {
+            case "ANE": return 0
+            case "GPU": return 1
+            case "CPU": return 2
+            default: return 3
+            }
+        }
+        return rows.sorted { a, b in
+            if a.lane != b.lane { return laneOrder(a.lane) < laneOrder(b.lane) }
+            if abs(a.sharePct - b.sharePct) > 0.2 { return a.sharePct > b.sharePct }
+            return a.avgMs > b.avgMs
+        }
+    }
+
+    static func formatMB(_ mb: Double) -> String {
+        if mb >= 1024.0 {
+            return String(format: "%.2f GB", mb / 1024.0)
+        }
+        return String(format: "%.0f MB", mb)
+    }
+
+    static func formatMBCompact(_ mb: Double) -> String {
+        if mb >= 1024.0 {
+            return String(format: "%.1fG", mb / 1024.0)
+        }
+        return String(format: "%.0fM", mb)
     }
 
     static func describeTaskPublic(_ task: String) -> String {
@@ -278,13 +631,22 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
     private static func describeTask(_ task: String) -> (String, String) {
         let lower = task.lowercased()
         if lower.contains("h.264") { return ("Stage 01 • H.264 VideoToolbox 硬體解碼 (GPU)", "video") }
-        if lower.contains("depth") { return ("Stage 02 • DepthAnythingV2 3D 深度估計 (CoreML ANE)", "depth") }
+        if lower.contains("flowdepth") { return ("Stage 02 • Metal GPU 60fps 光流深度補幀＋RGB雙邊修邊 (GPU)", "depth") }
+        if lower.contains("depth") { return ("Stage 02 • DepthAnythingV2 4Hz 絕對深度錨點 (CoreML ANE)", "depth") }
+        if lower.contains("sem") { return ("Stage 02 • YOLO26-Sem ADE20K 150類水域/天空/路面語意分割 (CoreML ANE)", "ocr") }
+        if lower.contains("yolo26") { return ("Stage 02 • YOLO26n 物件與主角偵測 (CoreML ANE)", "yolo") }
         if lower.contains("yolo") { return ("Stage 02 • YOLO11n 物件與主角偵測 (CoreML ANE)", "yolo") }
+        if lower.contains("clip") { return ("Stage 02 • MobileCLIP-S0 5切片零樣本語意 (CoreML ANE)", "web") }
+        if lower.contains("vit") { return ("Stage 02 • FastViT-T8 1000類細粒度辨識 (CoreML ANE)", "vlm") }
+        if lower.contains("fsd") { return ("Stage 02 • FSD 214×120 深度殘差與車道 (CPU)", "s0") }
+        if lower.contains("ocr") { return ("Stage 02 • Apple Vision OCR (ANE)", "ocr") }
         if lower.contains("hud") { return ("Stage 02 • Zero-Copy HUD / 通緝 / 血量掃描 (CPU)", "s0") }
         if lower.contains("qwen") || lower.contains("vlm") { return ("Stage 02 • 本地 VLM (Qwen2.5-VL / MLX GPU)", "vlm") }
-        if lower.contains("d1") || lower.contains("jev") { return ("Stage 03 • 本地 Jev (d1-omni / MLX GPU 快語意決策)", "jev") }
+        if lower.contains("d1") || lower.contains("jev") { return ("Stage 03 • 本地 Jev (d1-omni / MLX GPU)", "jev") }
         if lower.contains("s2") || lower.contains("system") { return ("Stage 03 • System 2 長期目標反思 (MLX GPU)", "s2") }
-        if lower.contains("swift") || lower.contains("s0") { return ("Stage 04 • Swift S0（60Hz 零拷貝純像素特徵與控制）", "s0") }
+        if lower.contains("swift") || lower.contains("s0") { return ("Stage 04 • Swift S0 (60Hz 零拷貝控制)", "s0") }
+        if lower.contains("錄影") { return ("錄影寫檔管線", "rec") }
+        if lower.contains("web") { return ("Web 串流推流", "web") }
         return (task, "other")
     }
 
@@ -352,7 +714,7 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
         return nil
     }
 
-    private static func sampleAppFootprintMB() -> Double {
+    private static func sampleAppMemoryBreakdown() -> (totalFootprintMB: Double, internalMB: Double, metalCoreMLMB: Double, compressedMB: Double) {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
         let kr = withUnsafeMutablePointer(to: &info) { ptr in
@@ -360,76 +722,143 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
             }
         }
-        guard kr == KERN_SUCCESS else { return 0.0 }
-        return Double(info.phys_footprint) / 1_048_576.0
+        guard kr == KERN_SUCCESS else { return (0, 0, 0, 0) }
+        let total = Double(info.phys_footprint) / 1_048_576.0
+        let internalMB = Double(info.internal) / 1_048_576.0
+        let compressedMB = Double(info.compressed) / 1_048_576.0
+        let metalCoreMLMB = max(0.0, total - internalMB - compressedMB)
+        return (total, internalMB, metalCoreMLMB, compressedMB)
+    }
+
+    private static func findPids(matching pattern: String) -> [pid_t] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        proc.arguments = ["-f", pattern]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return []
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let str = String(data: data, encoding: .utf8) else { return [] }
+        return str.split(whereSeparator: \.isNewline).compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+    }
+
+    private static func pidPhysFootprintMB(_ pid: pid_t) -> Double {
+        var rinfo = rusage_info_v4()
+        let rc = withUnsafeMutablePointer(to: &rinfo) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { _ in
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: rusage_info_t?.self))
+            }
+        }
+        guard rc == 0 else { return 0.0 }
+        return Double(rinfo.ri_phys_footprint) / 1_048_576.0
     }
 }
 
-/// Frameless per-frame (2.0s window) 4-Track Perfetto Timeline Trace Panel for THIS App's Decision Nodes.
+/// 60-Frame Stacked Workload (1s / 5s / 10s / 1m) + Dynamic Stacked Memory Composition Panel for macOS App.
 struct SystemResourceChartPanelView: View {
     let model: NativePS5StudioModel
     @Binding var isExpanded: Bool
+    let fixedHeight: CGFloat?
     @ObservedObject var sampler: SystemResourceSampler
+    @State private var selectedWindow: SystemResourceSampler.WorkloadWindow = .s10
+    @State private var showAllFourWindows: Bool = false
+    @State private var showTaskList: Bool = true
     @State private var hoveredDetail: String? = nil
 
-    init(model: NativePS5StudioModel, isExpanded: Binding<Bool>) {
+    init(model: NativePS5StudioModel, isExpanded: Binding<Bool>, fixedHeight: CGFloat? = nil) {
         self.model = model
         self._isExpanded = isExpanded
+        self.fixedHeight = fixedHeight
         self._sampler = ObservedObject(wrappedValue: model.resourceSampler)
     }
 
     var body: some View {
         let s = sampler.snapshot
-        let fh = model.decoder.frameHealthSnapshot()
-        let lagTint: Color = s.mainLagMs >= 33 ? .red : (s.mainLagMs >= 16 ? .orange : .mint)
-        let gapTint: Color = fh.maxGapMs >= 45 ? .red : (fh.maxGapMs >= 25 ? .orange : .mint)
+        let wKey = selectedWindow.rawValue
+        let cpuSum = s.cpuByWindow[wKey] ?? .init(lane: "CPU", windowKey: wKey, totalPct: 0, totalMsPer60f: 0, segments: [])
+        let gpuSum = s.gpuByWindow[wKey] ?? .init(lane: "GPU", windowKey: wKey, totalPct: 0, totalMsPer60f: 0, segments: [])
+        let aneSum = s.aneByWindow[wKey] ?? .init(lane: "ANE", windowKey: wKey, totalPct: 0, totalMsPer60f: 0, segments: [])
+        let taskRows = s.tasksByWindow[wKey] ?? []
+        let baseExpandedH: CGFloat = showAllFourWindows ? 204 : 114
+        let panelHeight: CGFloat = fixedHeight ?? (!isExpanded ? 24 : (baseExpandedH + (showTaskList ? 116 : 0)))
 
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 3) {
+            // Header: Title + 1s/5s/10s/1m Window Picker + 4-Window Compare + 10m Trace Button
+            HStack(spacing: 4) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         isExpanded.toggle()
                         model.setMiniTraceExpanded(isExpanded)
-                        if !isExpanded {
-                            hoveredDetail = nil
-                        }
+                        if !isExpanded { hoveredDetail = nil }
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 8.5, weight: .bold))
                             .foregroundColor(.secondary)
-                        Text("Trace")
+                        Text("xPU 60f")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundColor(isExpanded ? .mint : .secondary)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(isExpanded ? "收折並停用 Profile" : "展開並啟用 Profile")
 
-                if let hoveredDetail, isExpanded {
-                    Text(hoveredDetail)
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.yellow)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else if isExpanded {
-                    HStack(spacing: 5) {
-                        Text(String(format: "幀%.0fms", fh.maxGapMs))
-                            .foregroundColor(gapTint)
-                        Text(String(format: "UI%.0fms", s.mainLagMs))
-                            .foregroundColor(lagTint)
-                        Text(String(format: "H264 %.1f", s.h264DecodeMs))
-                            .foregroundColor(.cyan.opacity(0.85))
-                        if fh.flushCount > 0 {
-                            Text("R\(fh.flushCount)")
-                                .foregroundColor(.red)
+                if isExpanded {
+                    HStack(spacing: 2) {
+                        ForEach(SystemResourceSampler.WorkloadWindow.allCases) { w in
+                            Button {
+                                selectedWindow = w
+                                showAllFourWindows = false
+                            } label: {
+                                Text(w.rawValue)
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(!showAllFourWindows && selectedWindow == w ? Color.cyan.opacity(0.28) : Color.white.opacity(0.06))
+                                    .foregroundColor(!showAllFourWindows && selectedWindow == w ? .cyan : .secondary)
+                                    .cornerRadius(3.5)
+                            }
+                            .buttonStyle(.plain)
                         }
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                showAllFourWindows.toggle()
+                            }
+                        } label: {
+                            Text("4窗")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1.5)
+                                .background(showAllFourWindows ? Color.orange.opacity(0.28) : Color.white.opacity(0.06))
+                                .foregroundColor(showAllFourWindows ? .orange : .secondary)
+                                .cornerRadius(3.5)
+                        }
+                        .buttonStyle(.plain)
+                        .help("同時對比 1s / 5s / 10s / 1m 的 60f 平均 Workload 堆疊")
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                showTaskList.toggle()
+                            }
+                        } label: {
+                            Text("清單(\(taskRows.count))")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1.5)
+                                .background(showTaskList ? Color.mint.opacity(0.26) : Color.white.opacity(0.06))
+                                .foregroundColor(showTaskList ? .mint : .secondary)
+                                .cornerRadius(3.5)
+                        }
+                        .buttonStyle(.plain)
+                        .help("條列此區間所有工作與平均延遲 (avg / P95 / Hz)")
                     }
-                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .lineLimit(1)
                 } else {
                     Text("已收折（停用 Profile）")
                         .font(.system(size: 8.5, design: .monospaced))
@@ -442,60 +871,226 @@ struct SystemResourceChartPanelView: View {
                 Button {
                     TraceDebuggerWindowController.shared.open(model: model)
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "waveform.path.ecg.rectangle")
-                            .font(.system(size: 8.5, weight: .bold))
-                        Text("10m 詳細")
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.cyan.opacity(0.18))
-                    .foregroundColor(.cyan)
-                    .cornerRadius(4)
+                    Text("10m")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.cyan.opacity(0.16))
+                        .foregroundColor(.cyan)
+                        .cornerRadius(3.5)
                 }
                 .buttonStyle(.plain)
-                .help("開啟獨立 10 分鐘詳細 Trace Debug 視窗（支援 Zoom In / Out、拖曳平移與區間統計）")
+                .help("開啟 10 分鐘詳細 Trace Debug 視窗")
             }
-            .frame(height: 16)
+            .frame(height: 17)
 
             if isExpanded {
-                perfettoTrackRow(
-                    lane: "CPU",
-                    readout: String(format: "%.0f%%", s.appCPUPct),
-                    blocks: s.cpuBlocks,
-                    defaultTint: .cyan
-                )
-                perfettoTrackRow(
-                    lane: "GPU",
-                    readout: s.gpuPct.map { String(format: "%.0f%%", $0) } ?? "--",
-                    blocks: s.gpuBlocks,
-                    defaultTint: .mint
-                )
-                perfettoTrackRow(
-                    lane: "ANE",
-                    readout: s.aneHz >= 0.1 ? String(format: "%.1fHz", s.aneHz) : "待機",
-                    blocks: s.aneBlocks,
-                    defaultTint: .purple
-                )
-                perfettoTrackRow(
-                    lane: "MEM",
-                    readout: String(format: "%.0fMB", s.appFootprintMB),
-                    blocks: s.memBlocks,
-                    defaultTint: .orange
-                )
+                if let fixedH = fixedHeight {
+                    let barsBudget: CGFloat = showAllFourWindows ? 186 : 92
+                    let tableH = max(68, fixedH - barsBudget - 38)
+                    if showAllFourWindows {
+                        multiWindowLaneBlock(lane: "CPU", map: s.cpuByWindow, tint: .cyan)
+                        multiWindowLaneBlock(lane: "GPU", map: s.gpuByWindow, tint: .mint)
+                        multiWindowLaneBlock(lane: "ANE", map: s.aneByWindow, tint: .purple)
+                    } else {
+                        stackedWorkloadRow(summary: cpuSum, defaultTint: .cyan)
+                        stackedWorkloadRow(summary: gpuSum, defaultTint: .mint)
+                        stackedWorkloadRow(summary: aneSum, defaultTint: .purple)
+                    }
+                    stackedMemoryRow(components: s.memComponents, totalAIMB: s.aiStackTotalMB, sysGB: s.memTotalGB)
+                    if showTaskList {
+                        taskLatencyTable(rows: taskRows, windowKey: wKey, height: tableH)
+                    }
+                } else {
+                    if showAllFourWindows {
+                        multiWindowLaneBlock(lane: "CPU", map: s.cpuByWindow, tint: .cyan)
+                        multiWindowLaneBlock(lane: "GPU", map: s.gpuByWindow, tint: .mint)
+                        multiWindowLaneBlock(lane: "ANE", map: s.aneByWindow, tint: .purple)
+                    } else {
+                        stackedWorkloadRow(summary: cpuSum, defaultTint: .cyan)
+                        stackedWorkloadRow(summary: gpuSum, defaultTint: .mint)
+                        stackedWorkloadRow(summary: aneSum, defaultTint: .purple)
+                    }
+
+                    // Row 4: Dynamic Stacked Memory Composition Bar
+                    stackedMemoryRow(components: s.memComponents, totalAIMB: s.aiStackTotalMB, sysGB: s.memTotalGB)
+
+                    // Row 5 (Default ON when expanded): All Tasks & Average Latency Table (fixed 112px height, scrollable)
+                    if showTaskList {
+                        taskLatencyTable(rows: taskRows, windowKey: wKey, height: 110)
+                    }
+                }
+
+                // Bottom single-line hover / top-workload legend (strictly fixed height)
+                HStack(spacing: 4) {
+                    if let hoveredDetail {
+                        Text(hoveredDetail)
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.yellow)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        let topItems = ([gpuSum, aneSum, cpuSum].flatMap(\.segments).prefix(4))
+                        if topItems.isEmpty {
+                            Text(String(format: "每 60 幀 (1s) 堆疊佔比 • 幀距 %.0fms • 滑鼠移上色塊看明細", model.decoder.frameHealthSnapshot().maxGapMs))
+                                .font(.system(size: 8.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            ForEach(Array(topItems)) { seg in
+                                HStack(spacing: 2) {
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(blockColor(seg.colorKey, fallback: .cyan))
+                                        .frame(width: 6, height: 6)
+                                    Text(String(format: "%@ %.0f%%", seg.task, seg.pctOfBudget))
+                                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.82))
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 13)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .frame(height: isExpanded ? 82 : 22)
+        .padding(.horizontal, fixedHeight != nil ? 5 : 8)
+        .padding(.vertical, fixedHeight != nil ? 3 : 4)
+        .frame(height: panelHeight)
         .background(Color(red: 0.042, green: 0.056, blue: 0.088))
-        .onAppear {
-            model.setMiniTraceExpanded(isExpanded)
+        .cornerRadius(fixedHeight != nil ? 5 : 0)
+        .overlay(
+            RoundedRectangle(cornerRadius: fixedHeight != nil ? 5 : 0)
+                .stroke(Color.mint.opacity(fixedHeight != nil ? 0.22 : 0.0), lineWidth: 0.7)
+        )
+        .clipped()
+        .onAppear { model.setMiniTraceExpanded(isExpanded) }
+        .onDisappear { model.setMiniTraceExpanded(false) }
+    }
+
+    private func laneBadgeColor(_ lane: String) -> Color {
+        switch lane {
+        case "ANE": return .purple
+        case "GPU": return .mint
+        case "CPU": return .cyan
+        default: return .orange
         }
-        .onDisappear {
-            model.setMiniTraceExpanded(false)
+    }
+
+    private func formatLatencyMs(_ ms: Double) -> String {
+        if ms >= 100.0 { return String(format: "%.0fms", ms) }
+        if ms >= 10.0 { return String(format: "%.1fms", ms) }
+        return String(format: "%.2fms", ms)
+    }
+
+    private func taskLatencyTable(rows: [SystemResourceSampler.TaskLatencyRow], windowKey: String, height: CGFloat = 110) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            // Table header
+            HStack(spacing: 4) {
+                Text("裝置").frame(width: 30, alignment: .leading)
+                Text("全部工作 (\(windowKey) 區間 • \(rows.count) 項)").frame(maxWidth: .infinity, alignment: .leading)
+                Text("平均延遲").frame(width: 56, alignment: .trailing)
+                Text("P95").frame(width: 48, alignment: .trailing)
+                Text("頻率").frame(width: 42, alignment: .trailing)
+                Text("60f佔比").frame(width: 44, alignment: .trailing)
+                Text("次數").frame(width: 34, alignment: .trailing)
+            }
+            .font(.system(size: 7.8, weight: .bold, design: .monospaced))
+            .foregroundColor(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.top, 3)
+
+            Divider().background(Color.white.opacity(0.08))
+
+            if rows.isEmpty {
+                HStack {
+                    Text("目前 \(windowKey) 區間尚無執行紀錄（連線 PS5、開啟環境模擬或啟動 AI 後立即條列所有工作與平均延遲）")
+                        .font(.system(size: 8.2, design: .monospaced))
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                Spacer(minLength: 0)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 1.5) {
+                        ForEach(rows) { row in
+                            let lCol = laneBadgeColor(row.lane)
+                            HStack(spacing: 4) {
+                                Text(row.lane)
+                                    .font(.system(size: 7.2, weight: .black, design: .monospaced))
+                                    .foregroundColor(.black)
+                                    .frame(width: 28, height: 12)
+                                    .background(lCol.opacity(0.92))
+                                    .cornerRadius(2.5)
+                                HStack(spacing: 3) {
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(blockColor(row.colorKey, fallback: lCol))
+                                        .frame(width: 6, height: 6)
+                                    Text(row.task)
+                                        .font(.system(size: 8.2, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Text(formatLatencyMs(row.avgMs))
+                                    .font(.system(size: 8.4, weight: .black, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundColor(row.avgMs >= 100 ? .orange : (row.avgMs >= 30 ? .yellow : .mint))
+                                    .frame(width: 56, alignment: .trailing)
+
+                                Text(formatLatencyMs(row.p95Ms))
+                                    .font(.system(size: 8.0, weight: .semibold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundColor(.white.opacity(0.75))
+                                    .frame(width: 48, alignment: .trailing)
+
+                                Text(String(format: "%.1fHz", row.hz))
+                                    .font(.system(size: 8.0, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundColor(.cyan.opacity(0.9))
+                                    .frame(width: 42, alignment: .trailing)
+
+                                Text(String(format: "%.1f%%", row.sharePct))
+                                    .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundColor(row.sharePct >= 50 ? .orange : .white.opacity(0.85))
+                                    .frame(width: 44, alignment: .trailing)
+
+                                Text("\(row.count)")
+                                    .font(.system(size: 7.8, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.white.opacity(0.025))
+                            .cornerRadius(3)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                let info = String(format: "[%@] %@ • 平均 %@ • P95 %@ • 最大 %@ • %.1fHz (%d次)",
+                                                  row.lane, row.detail,
+                                                  formatLatencyMs(row.avgMs), formatLatencyMs(row.p95Ms), formatLatencyMs(row.maxMs),
+                                                  row.hz, row.count)
+                                if hovering { hoveredDetail = info }
+                                else if hoveredDetail == info { hoveredDetail = nil }
+                            }
+                            .help(row.detail)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
+        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+        .background(Color.black.opacity(0.28))
+        .cornerRadius(4)
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.08), lineWidth: 0.7))
     }
 
     private func blockColor(_ key: String, fallback: Color) -> Color {
@@ -503,116 +1098,188 @@ struct SystemResourceChartPanelView: View {
         case "s0": return .cyan
         case "rec": return .pink
         case "web": return .teal
-        case "video": return Color(red: 0.20, green: 0.62, blue: 0.96)
+        case "video": return Color(red: 0.22, green: 0.64, blue: 0.98)
         case "jev": return .blue
         case "vlm": return .green
         case "s2": return .purple
-        case "depth": return .purple
+        case "depth": return Color(red: 0.68, green: 0.38, blue: 0.96)
         case "yolo": return .indigo
+        case "ocr": return Color(red: 0.96, green: 0.32, blue: 0.48)
         case "mem": return .orange
+        case "other": return Color(red: 0.42, green: 0.52, blue: 0.68)
         default: return fallback
         }
     }
 
-    private func perfettoTrackRow(
-        lane: String,
-        readout: String,
-        blocks: [SystemResourceSampler.TraceBlock],
-        defaultTint: Color
-    ) -> some View {
-        let isActive = !blocks.isEmpty
+    private func stackedWorkloadRow(summary: SystemResourceSampler.LaneStackedSummary, defaultTint: Color) -> some View {
+        let total = summary.totalPct
+        let scaleMax = max(100.0, total)
+        let pctTint: Color = total >= 95 ? .red : (total >= 75 ? .orange : defaultTint)
 
-        return HStack(spacing: 6) {
-            HStack(spacing: 4) {
+        return HStack(spacing: 5) {
+            HStack(spacing: 3) {
                 Circle()
-                    .fill(isActive ? defaultTint : Color.gray.opacity(0.35))
+                    .fill(total > 0.1 ? defaultTint : Color.gray.opacity(0.35))
                     .frame(width: 5, height: 5)
-                Text(lane)
+                Text(summary.lane)
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.85))
+                    .foregroundColor(.white.opacity(0.88))
             }
-            .frame(width: 34, alignment: .leading)
+            .frame(width: 32, alignment: .leading)
 
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
                 let h = geo.size.height
-
                 ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.white.opacity(0.03))
-
-                    // Time grid + lightweight Canvas for high-frequency H.264 per-frame pulses
-                    Canvas { ctx, size in
-                        for frac in [0.25, 0.5, 0.75] {
-                            let x = size.width * frac
-                            var line = Path()
-                            line.move(to: CGPoint(x: x, y: 0))
-                            line.addLine(to: CGPoint(x: x, y: size.height))
-                            ctx.stroke(line, with: .color(Color.white.opacity(0.05)), lineWidth: 0.5)
-                        }
-                        for blk in blocks where blk.colorKey == "video" {
-                            let x = size.width * blk.startFrac
-                            let bw = max(1.2, size.width * blk.widthFrac)
-                            ctx.fill(
-                                Path(CGRect(x: x, y: 2, width: bw, height: size.height - 4)),
-                                with: .color(Color(red: 0.20, green: 0.62, blue: 0.96).opacity(0.55))
-                            )
-                        }
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.white.opacity(0.05))
+                    // Subtle 25 / 50 / 75% budget ticks
+                    ForEach([0.25, 0.5, 0.75], id: \.self) { frac in
+                        Rectangle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(width: 0.5, height: h)
+                            .offset(x: w * frac)
                     }
-
-                    // Interactive hoverable decision-node blocks (non-H.264 spans + MEM bar)
-                    let interactiveBlocks = blocks.filter { $0.colorKey != "video" }
-                    ForEach(interactiveBlocks) { blk in
-                        let x0 = w * blk.startFrac
-                        let segW = max(5, w * blk.widthFrac)
-                        let col = blockColor(blk.colorKey, fallback: defaultTint)
-
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(col.opacity(0.76))
-                            if segW >= 24 && !blk.shortLabel.isEmpty {
-                                Text(blk.shortLabel)
-                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.white)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .padding(.horizontal, 3)
-                            }
-                        }
-                        .frame(width: segW, height: h - 1)
-                        .offset(x: x0)
-                        .contentShape(Rectangle())
-                        .onHover { hovering in
-                            if hovering {
-                                hoveredDetail = blk.detailText
-                            } else if hoveredDetail == blk.detailText {
-                                hoveredDetail = nil
-                            }
-                        }
-                        .help(blk.detailText)
-                    }
-
-                    // If GPU only has H.264 pulses, let hovering the track show the exact H.264 per-frame detail!
-                    if interactiveBlocks.isEmpty, let firstVideo = blocks.first(where: { $0.colorKey == "video" }) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onHover { hovering in
-                                if hovering {
-                                    hoveredDetail = firstVideo.detailText
-                                } else if hoveredDetail == firstVideo.detailText {
-                                    hoveredDetail = nil
+                    HStack(spacing: 1) {
+                        ForEach(summary.segments) { seg in
+                            let segW = max(3, w * (seg.pctOfBudget / scaleMax))
+                            let col = blockColor(seg.colorKey, fallback: defaultTint)
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(col.opacity(0.86))
+                                if segW >= 36 {
+                                    Text(String(format: "%@ %.0f%%", seg.task, seg.pctOfBudget))
+                                        .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 2.5)
                                 }
                             }
-                            .help(firstVideo.detailText)
+                            .frame(width: segW, height: h - 1)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering { hoveredDetail = seg.detailText }
+                                else if hoveredDetail == seg.detailText { hoveredDetail = nil }
+                            }
+                            .help(seg.detailText)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+            }
+            .frame(height: 14)
+
+            Text(total > 0.1 ? String(format: "%.0f%%", total) : "0%")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(pctTint)
+                .frame(width: 34, alignment: .trailing)
+        }
+    }
+
+    private func multiWindowLaneBlock(lane: String, map: [String: SystemResourceSampler.LaneStackedSummary], tint: Color) -> some View {
+        HStack(alignment: .center, spacing: 5) {
+            Text(lane)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundColor(tint)
+                .frame(width: 28, alignment: .leading)
+
+            VStack(spacing: 1.5) {
+                ForEach(SystemResourceSampler.WorkloadWindow.allCases) { w in
+                    let sum = map[w.rawValue] ?? .init(lane: lane, windowKey: w.rawValue, totalPct: 0, totalMsPer60f: 0, segments: [])
+                    let scaleMax = max(100.0, sum.totalPct)
+                    HStack(spacing: 3) {
+                        Text(w.rawValue)
+                            .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .frame(width: 20, alignment: .leading)
+                        GeometryReader { geo in
+                            let bw = max(1, geo.size.width)
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.05))
+                                HStack(spacing: 0.5) {
+                                    ForEach(sum.segments) { seg in
+                                        let segW = max(2, bw * (seg.pctOfBudget / scaleMax))
+                                        Rectangle()
+                                            .fill(blockColor(seg.colorKey, fallback: tint).opacity(0.88))
+                                            .frame(width: segW, height: geo.size.height)
+                                            .onHover { hovering in
+                                                if hovering { hoveredDetail = seg.detailText }
+                                                else if hoveredDetail == seg.detailText { hoveredDetail = nil }
+                                            }
+                                            .help(seg.detailText)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 2))
+                            }
+                        }
+                        .frame(height: 8.5)
+                        Text(String(format: "%3.0f%%", sum.totalPct))
+                            .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(sum.totalPct >= 80 ? .orange : tint)
+                            .frame(width: 28, alignment: .trailing)
                     }
                 }
             }
-            .frame(height: 13)
+        }
+        .padding(.vertical, 1)
+    }
 
-            Text(readout)
+    private func stackedMemoryRow(components: [SystemResourceSampler.MemoryComponent], totalAIMB: Double, sysGB: Double) -> some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 5, height: 5)
+                Text("MEM")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.88))
+            }
+            .frame(width: 32, alignment: .leading)
+
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let h = geo.size.height
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.white.opacity(0.05))
+                    HStack(spacing: 1) {
+                        ForEach(components) { comp in
+                            let segW = max(4, w * (comp.shareOfAIPct / 100.0))
+                            let col = blockColor(comp.colorKey, fallback: .orange)
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(col.opacity(0.84))
+                                if segW >= 42 {
+                                    Text("\(comp.label) \(SystemResourceSampler.formatMBCompact(comp.mb))")
+                                        .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 2.5)
+                                }
+                            }
+                            .frame(width: segW, height: h - 1)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering { hoveredDetail = comp.detailText }
+                                else if hoveredDetail == comp.detailText { hoveredDetail = nil }
+                            }
+                            .help(comp.detailText)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+            }
+            .frame(height: 14)
+
+            Text(SystemResourceSampler.formatMBCompact(totalAIMB))
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .monospacedDigit()
-                .foregroundColor(defaultTint)
-                .frame(width: 44, alignment: .trailing)
-                .lineLimit(1)
+                .foregroundColor(.orange)
+                .frame(width: 34, alignment: .trailing)
+                .help(String(format: "AI 總記憶體 %@ / 系統 %.0f GB", SystemResourceSampler.formatMB(totalAIMB), sysGB))
         }
     }
 }

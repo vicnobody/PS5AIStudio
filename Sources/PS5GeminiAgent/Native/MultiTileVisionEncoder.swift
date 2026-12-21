@@ -1,4 +1,3 @@
-import Accelerate
 import CoreGraphics
 import CoreImage
 import CoreML
@@ -6,7 +5,7 @@ import CoreVideo
 import Foundation
 
 /// Defines a normalized multi-tile crop layout (5 tiles: 1 global + 4 overlapping quadrants)
-/// for batched MobileCLIP-S0 / FastViT-T8 encoding on Apple Neural Engine (ANE).
+/// for batched MobileCLIP-S0 / FastViT encoding on M1 Max.
 public struct VisionTileSpec: Sendable, Codable, Equatable {
     public let name: String
     public let rect: CGRect // Normalized (0..1) in top-left origin coordinates
@@ -20,22 +19,121 @@ public struct VisionTileSpec: Sendable, Codable, Equatable {
     ]
 }
 
+public struct CLIPPromptScore: Sendable, Codable, Equatable {
+    public let key: String
+    public let labelZh: String
+    public let score: Double      // 0..1 softmax probability (or max tile score)
+    public let bestTile: String
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "key": key,
+            "labelZh": labelZh,
+            "score": round(score * 1000) / 1000,
+            "bestTile": bestTile
+        ]
+    }
+}
+
+public struct ObjectSemanticTag: Sendable, Codable, Equatable {
+    public var yoloLabel: String
+    public var vitLabel: String
+    public var vitConf: Double
+    public var clipTopLabelZh: String
+
+    public init(yoloLabel: String, vitLabel: String, vitConf: Double = 0.0, clipTopLabelZh: String) {
+        self.yoloLabel = yoloLabel
+        self.vitLabel = vitLabel
+        self.vitConf = vitConf
+        self.clipTopLabelZh = clipTopLabelZh
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "yoloLabel": yoloLabel,
+            "vitLabel": vitLabel,
+            "vitConf": round(vitConf * 1000) / 1000,
+            "clipLabelZh": clipTopLabelZh
+        ]
+    }
+}
+
+public struct IntentTargetLock: Sendable, Codable, Equatable {
+    public var active: Bool
+    public var targetLabel: String
+    public var source: String
+    public var x1: Double
+    public var y1: Double
+    public var x2: Double
+    public var y2: Double
+    public var anchorX: Double
+    public var anchorY: Double
+    public var lateralM: Double
+    public var distM: Double
+    public var clipScore: Double
+    public var intentQueryZh: String
+
+    public var steerToTarget: Double {
+        max(-1.0, min(1.0, (anchorX - 0.5) * 2.0))
+    }
+
+    public static let none = IntentTargetLock(
+        active: false, targetLabel: "", source: "",
+        x1: 0, y1: 0, x2: 0, y2: 0, anchorX: 0.5, anchorY: 0.5,
+        lateralM: 0, distM: 0, clipScore: 0, intentQueryZh: ""
+    )
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "active": active,
+            "targetLabel": targetLabel,
+            "source": source,
+            "x1": round(x1 * 1000) / 1000,
+            "y1": round(y1 * 1000) / 1000,
+            "x2": round(x2 * 1000) / 1000,
+            "y2": round(y2 * 1000) / 1000,
+            "anchorX": round(anchorX * 1000) / 1000,
+            "anchorY": round(anchorY * 1000) / 1000,
+            "lateralM": round(lateralM * 100) / 100,
+            "distM": round(distM * 100) / 100,
+            "clipScore": round(clipScore * 1000) / 1000,
+            "intentQueryZh": intentQueryZh
+        ]
+    }
+}
+
 public struct MultiTileVisionSnapshot: Sendable, Codable, Equatable {
     public var modelLoaded: Bool
     public var modelName: String
     public var tileCount: Int
     public var hottestTile: String
-    public var tileChangeEnergy: [Double] // 0..1 per tile matching VisionTileSpec.defaultFiveTiles
+    public var tileChangeEnergy: [Double]
+    public var promptInputs: [String]
+    public var topPrompts: [CLIPPromptScore]
+    public var menuDetected: Bool
     public var latencyMs: Int
     public var reasonZh: String
-    public var computeUnits: String
-    public var tileTopLabels: [String]
-    public var tileTopScores: [Double]
-    public var globalTopConcept: String
+    public var vitModelLoaded: Bool
+    public var vitLatencyMs: Int
+    public var vitGlobalLabel: String
+    public var vitGlobalConf: Double
+    public var vitTileLabels: [String]
+    public var objectTags: [ObjectSemanticTag]
     public var globalVisualSim: Double
     public var isSemanticStuck: Bool
-    public var rearAnchorSim: Double
-    public var semanticScores: [String: Double]
+
+    public var topClipConcepts: [String] {
+        topPrompts.prefix(4).map { String(format: "%@ %d%%", $0.labelZh, Int(($0.score * 100).rounded())) }
+    }
+    public var tileTopLabels: [String] {
+        topPrompts.prefix(5).map { $0.labelZh }
+    }
+    public var tileTopScores: [Double] {
+        topPrompts.prefix(5).map { $0.score }
+    }
+    public var globalTopConcept: String {
+        topPrompts.first?.key ?? ""
+    }
 
     public init(
         modelLoaded: Bool = false,
@@ -43,105 +141,93 @@ public struct MultiTileVisionSnapshot: Sendable, Codable, Equatable {
         tileCount: Int = 5,
         hottestTile: String = "global",
         tileChangeEnergy: [Double] = [0, 0, 0, 0, 0],
+        promptInputs: [String] = [],
+        topPrompts: [CLIPPromptScore] = [],
+        menuDetected: Bool = false,
         latencyMs: Int = 0,
-        reasonZh: String = "待機（未載入 MobileCLIP/FastViT，使用 5 區塊輕量能量備援）",
-        computeUnits: String = "cpuAndNeuralEngine",
-        tileTopLabels: [String] = [],
-        tileTopScores: [Double] = [],
-        globalTopConcept: String = "",
+        reasonZh: String = "待命",
+        vitModelLoaded: Bool = false,
+        vitLatencyMs: Int = 0,
+        vitGlobalLabel: String = "",
+        vitGlobalConf: Double = 0.0,
+        vitTileLabels: [String] = [],
+        objectTags: [ObjectSemanticTag] = [],
         globalVisualSim: Double = 0.0,
-        isSemanticStuck: Bool = false,
-        rearAnchorSim: Double = 0.0,
-        semanticScores: [String: Double] = [:]
+        isSemanticStuck: Bool = false
     ) {
         self.modelLoaded = modelLoaded
         self.modelName = modelName
         self.tileCount = tileCount
         self.hottestTile = hottestTile
         self.tileChangeEnergy = tileChangeEnergy
+        self.promptInputs = promptInputs
+        self.topPrompts = topPrompts
+        self.menuDetected = menuDetected
         self.latencyMs = latencyMs
         self.reasonZh = reasonZh
-        self.computeUnits = computeUnits
-        self.tileTopLabels = tileTopLabels
-        self.tileTopScores = tileTopScores
-        self.globalTopConcept = globalTopConcept
+        self.vitModelLoaded = vitModelLoaded
+        self.vitLatencyMs = vitLatencyMs
+        self.vitGlobalLabel = vitGlobalLabel
+        self.vitGlobalConf = vitGlobalConf
+        self.vitTileLabels = vitTileLabels
+        self.objectTags = objectTags
         self.globalVisualSim = globalVisualSim
         self.isSemanticStuck = isSemanticStuck
-        self.rearAnchorSim = rearAnchorSim
-        self.semanticScores = semanticScores
     }
 
     public static let empty = MultiTileVisionSnapshot()
 
     public func toDictionary() -> [String: Any] {
-        var roundedSem: [String: Double] = [:]
-        for (k, v) in semanticScores {
-            roundedSem[k] = (v * 1000.0).rounded() / 1000.0
-        }
-        return [
+        [
             "modelLoaded": modelLoaded,
             "modelName": modelName,
             "tileCount": tileCount,
             "hottestTile": hottestTile,
-            "tileChangeEnergy": tileChangeEnergy.map { ($0 * 1000.0).rounded() / 1000.0 },
+            "tileChangeEnergy": tileChangeEnergy.map { round($0 * 1000) / 1000 },
+            "promptInputs": promptInputs,
+            "topPrompts": topPrompts.map { $0.toDictionary() },
+            "topClipConcepts": topClipConcepts,
+            "tileTopLabels": tileTopLabels,
+            "menuDetected": menuDetected,
             "latencyMs": latencyMs,
             "reasonZh": reasonZh,
-            "computeUnits": computeUnits,
-            "tileTopLabels": tileTopLabels,
-            "tileTopScores": tileTopScores.map { ($0 * 1000.0).rounded() / 1000.0 },
-            "globalTopConcept": globalTopConcept,
-            "globalVisualSim": (globalVisualSim * 1000.0).rounded() / 1000.0,
-            "isSemanticStuck": isSemanticStuck,
-            "rearAnchorSim": (rearAnchorSim * 1000.0).rounded() / 1000.0,
-            "semanticScores": roundedSem
+            "vitModelLoaded": vitModelLoaded,
+            "vitLatencyMs": vitLatencyMs,
+            "vitGlobalLabel": vitGlobalLabel,
+            "vitGlobalConf": round(vitGlobalConf * 1000) / 1000,
+            "vitTileLabels": vitTileLabels,
+            "objectTags": objectTags.map { $0.toDictionary() },
+            "globalVisualSim": round(globalVisualSim * 1000) / 1000,
+            "isSemanticStuck": isSemanticStuck
         ]
     }
 }
 
-private struct MobileCLIPPromptEntry: Codable {
-    let key: String
-    let labelZh: String
-    let embedding: [Float]
-}
-
-private struct MobileCLIPPromptBank: Codable {
+private struct PrecomputedPromptFile: Decodable {
+    struct Entry: Decodable {
+        let key: String
+        let labelZh: String
+        let embedding: [Float]
+    }
     let model: String
     let dim: Int
-    let entries: [MobileCLIPPromptEntry]
+    let entries: [Entry]
 }
 
-/// Multi-tile batched ANE vision encoder running `mobileclip_s0_image.mlmodelc` (preferred, 512-dim Zero-Shot
-/// semantic embeddings + cosine stuck/loop & rear-view anchor tracking) or `FastViTT8F16.mlmodelc` fallback.
+/// Multi-tile batched vision encoder supporting `mobileclip_s0_image` (with precomputed
+/// fixed GTA 6 keyword embeddings from `models/mobileclip_s0_gta6_prompts.json`) on ANE.
 ///
-/// Key properties:
-/// - Runs strictly on `.cpuAndNeuralEngine` (ANE) by default so GPU remains free for Metal rendering,
-///   DepthAnythingV2, and local MLX VLM.
-/// - Reuses a `CVPixelBufferPool` to avoid per-frame IOSurface allocation overhead during 5-tile cropping.
-/// - Zero-shot semantic matching against precomputed `models/mobileclip_s0_gta6_prompts.json` runs in <0.05ms
-///   via Accelerate `vDSP_dotpr` — complementing YOLO11n's precise bounding boxes with fine-grained GTA 6
-///   semantics (open garage bay vs closed shutter, forklift blocker, sellable car vs truck/van, traffic lights,
-///   rear-view camera alignment, and instant semantic stuck/loop detection).
+/// Why fixed keywords + 5-tile batch on M1 Max:
+/// - Text embeddings are precomputed once (zero runtime text encoder cost).
+/// - 5 overlapping `256×256` tiles run together in one ANE batch (~8.9ms total end-to-end).
+/// - Gracefully falls back to 5-tile luma change energy if the model file is missing.
 public final class MultiTileVisionEncoder: @unchecked Sendable {
     private let lock = NSLock()
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var mlModel: MLModel?
+    private var vitModel: MLModel?
     private var loadedModelName: String = "builtin_luma_tiles"
-    private var loadedComputeUnitsLabel: String = "cpuAndNeuralEngine"
-    private var promptEntries: [MobileCLIPPromptEntry] = []
-    private var embeddingDim: Int = 512
-
-    // Reusable tile pixel buffer pool keyed by (targetW, targetH)
-    private var tilePool: CVPixelBufferPool?
-    private var tilePoolSize: (Int, Int) = (0, 0)
-
-    // Temporal semantic memory (5 tiles) + global stuck/loop ring buffer + rear-view anchor
-    private var prevTileEmbeddings: [[Float]] = []
-    private var globalEmbeddingHistory: [[Float]] = []
-    private var consecutiveHighSimTicks: Int = 0
-    private var rearAnchorEmbedding: [Float]? = nil
-    private var latestGlobalEmbedding: [Float]? = nil
-    private var latestBottomEmbedding: [Float]? = nil
-
+    private var prompts: [(key: String, labelZh: String, emb: [Float])] = []
     private var prevTileMeans: [Double] = Array(repeating: -1.0, count: VisionTileSpec.defaultFiveTiles.count)
     private var lastAttemptedLoad: Bool = false
 
@@ -154,78 +240,47 @@ public final class MultiTileVisionEncoder: @unchecked Sendable {
     public func unload() {
         lock.withLock {
             mlModel = nil
+            vitModel = nil
             loadedModelName = "builtin_luma_tiles"
-            promptEntries = []
-            tilePool = nil
-            tilePoolSize = (0, 0)
-            prevTileEmbeddings = []
-            globalEmbeddingHistory = []
-            consecutiveHighSimTicks = 0
-            rearAnchorEmbedding = nil
-            latestGlobalEmbedding = nil
-            latestBottomEmbedding = nil
             prevTileMeans = Array(repeating: -1.0, count: tiles.count)
             lastAttemptedLoad = false
         }
     }
 
-    /// Captures the latest bottom/global tile embedding as the rear-view camera anchor right after boarding a car.
-    public func captureRearAnchor() {
-        lock.withLock {
-            if let emb = latestBottomEmbedding ?? latestGlobalEmbedding {
-                rearAnchorEmbedding = emb
-            }
-        }
-    }
-
-    public func clearRearAnchor() {
-        lock.withLock {
-            rearAnchorEmbedding = nil
-        }
-    }
-
-    public func resetTemporalState() {
-        lock.withLock {
-            prevTileEmbeddings = []
-            globalEmbeddingHistory = []
-            consecutiveHighSimTicks = 0
-            prevTileMeans = Array(repeating: -1.0, count: tiles.count)
-        }
-    }
-
-    /// Lazily discover and load `mobileclip_s0_image.mlmodelc/.mlpackage` (preferred) or `FastViT*.mlmodelc/.mlpackage`
-    /// in `models/`, plus precomputed GTA 6 zero-shot text embeddings if available.
-    public func loadEncoderIfPresent(
-        modelsDirectory: String = ANEPerceptor.modelsDirectory,
-        computeUnits: MLComputeUnits = .cpuAndNeuralEngine
-    ) {
+    /// Lazily discover and load `mobileclip_s0_image` (preferred) or `FastViT` from `models/`,
+    /// plus `models/mobileclip_s0_gta6_prompts.json` fixed keyword embeddings.
+    public func loadEncoderIfPresent(modelsDirectory: String = ANEPerceptor.modelsDirectory, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) {
         let alreadyChecked = lock.withLock { lastAttemptedLoad }
         if alreadyChecked { return }
         lock.withLock { lastAttemptedLoad = true }
 
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(atPath: modelsDirectory) else { return }
-
-        // Prefer compiled .mlmodelc and MobileCLIP-S0 image encoder first (512-dim zero-shot embeddings).
-        let candidates = entries.filter { name in
-            let lower = name.lowercased()
-            let isClipImage = lower.contains("mobileclip") && !lower.contains("text")
-            let isFastViT = lower.contains("fastvit")
-            return (isClipImage || isFastViT) && (lower.hasSuffix(".mlmodelc") || lower.hasSuffix(".mlpackage"))
-        }.sorted { a, b in
-            func rank(_ n: String) -> Int {
-                let l = n.lowercased()
-                var score = 0
-                if l.contains("mobileclip_s0_image") { score += 100 }
-                else if l.contains("mobileclip") { score += 80 }
-                else if l.contains("fastvit") { score += 40 }
-                if l.hasSuffix(".mlmodelc") { score += 10 }
-                return score
+        // 1. Load precomputed fixed GTA 6 text embeddings (18 prompts, 512-dim normalized)
+        let promptURL = URL(fileURLWithPath: modelsDirectory).appendingPathComponent("mobileclip_s0_gta6_prompts.json")
+        if let data = try? Data(contentsOf: promptURL),
+           let decoded = try? JSONDecoder().decode(PrecomputedPromptFile.self, from: data) {
+            let loadedPrompts = decoded.entries.map { entry -> (String, String, [Float]) in
+                let norm = sqrt(entry.embedding.reduce(Float(0)) { $0 + $1 * $1 })
+                let unit = norm > 1e-6 ? entry.embedding.map { $0 / norm } : entry.embedding
+                return (entry.key, entry.labelZh, unit)
             }
-            return rank(a) > rank(b)
+            lock.withLock { self.prompts = loadedPrompts }
         }
 
-        guard let candidate = candidates.first else { return }
+        // 2. Discover Core ML image encoder (prefer compiled mobileclip_s0_image.mlmodelc)
+        guard let entries = try? fm.contentsOfDirectory(atPath: modelsDirectory) else { return }
+        let preferredOrder = [
+            "mobileclip_s0_image.mlmodelc",
+            "mobileclip_s0_image.mlpackage",
+            "FastViTT8F16.mlmodelc",
+            "FastViTT8F16.mlpackage"
+        ]
+        let candidate = preferredOrder.first(where: { entries.contains($0) }) ?? entries.first { name in
+            let lower = name.lowercased()
+            let isEncoder = (lower.contains("mobileclip") && lower.contains("image")) || lower.contains("fastvit")
+            return isEncoder && (lower.hasSuffix(".mlmodelc") || lower.hasSuffix(".mlpackage"))
+        }
+        guard let candidate else { return }
 
         let fullURL = URL(fileURLWithPath: modelsDirectory).appendingPathComponent(candidate)
         let loadURL: URL
@@ -246,94 +301,120 @@ public final class MultiTileVisionEncoder: @unchecked Sendable {
 
         let cfg = MLModelConfiguration()
         cfg.computeUnits = computeUnits
-        guard let model = try? MLModel(contentsOf: loadURL, configuration: cfg) else { return }
-
-        // Load precomputed MobileCLIP-S0 GTA 6 prompt embeddings if present.
-        var loadedPrompts: [MobileCLIPPromptEntry] = []
-        var dim = 512
-        if candidate.lowercased().contains("mobileclip") {
-            let promptPath = URL(fileURLWithPath: modelsDirectory).appendingPathComponent("mobileclip_s0_gta6_prompts.json")
-            if let data = try? Data(contentsOf: promptPath),
-               let bank = try? JSONDecoder().decode(MobileCLIPPromptBank.self, from: data),
-               !bank.entries.isEmpty {
-                loadedPrompts = bank.entries
-                dim = bank.dim
+        if let model = try? MLModel(contentsOf: loadURL, configuration: cfg) {
+            lock.withLock {
+                self.mlModel = model
+                self.loadedModelName = candidate
             }
         }
 
-        let cuLabel: String
-        switch computeUnits {
-        case .cpuAndNeuralEngine: cuLabel = "ANE"
-        case .cpuAndGPU: cuLabel = "GPU"
-        case .cpuOnly: cuLabel = "CPU"
-        case .all: cuLabel = "ALL"
-        @unknown default: cuLabel = "ANE"
-        }
-
-        lock.withLock {
-            self.mlModel = model
-            self.loadedModelName = candidate
-            self.loadedComputeUnitsLabel = cuLabel
-            self.promptEntries = loadedPrompts
-            self.embeddingDim = dim
+        // 3. Also load FastViT-T8 alongside MobileCLIP-S0 (shares the exact same 256x256 tile batch on ANE)
+        if let vitCandidate = ["FastViTT8F16.mlmodelc", "FastViTT8F16.mlpackage"].first(where: { entries.contains($0) }),
+           vitCandidate != candidate {
+            let vURL = URL(fileURLWithPath: modelsDirectory).appendingPathComponent(vitCandidate)
+            var vLoadURL = vURL
+            if vitCandidate.lowercased().hasSuffix(".mlpackage") {
+                let cURL = vURL.deletingPathExtension().appendingPathExtension("mlmodelc")
+                if fm.fileExists(atPath: cURL.path) {
+                    vLoadURL = cURL
+                } else if let tmp = try? MLModel.compileModel(at: vURL) {
+                    try? fm.removeItem(at: cURL)
+                    try? fm.copyItem(at: tmp, to: cURL)
+                    vLoadURL = cURL
+                }
+            }
+            if let vModel = try? MLModel(contentsOf: vLoadURL, configuration: cfg) {
+                lock.withLock { self.vitModel = vModel }
+            }
         }
     }
 
-    /// Runs batched 5-tile ANE analysis on `pixelBuffer`.
-    /// Extracts real 512-dim MobileCLIP embeddings (or FastViT top class labels), computes semantic cosine change
-    /// energy, zero-shot GTA 6 scene tags per tile, stuck/loop detection, and rear-view anchor similarity.
-    public func encodeBatch(pixelBuffer: CVPixelBuffer) -> MultiTileVisionSnapshot {
+    public func encodeBatch(
+        pixelBuffer: CVPixelBuffer,
+        candidateObjects: [DetectedSceneObject] = []
+    ) -> MultiTileVisionSnapshot {
         let t0 = Date().timeIntervalSinceReferenceDate
-        let (modelRef, modelName, cuLabel, prompts, embDim) = lock.withLock {
-            (mlModel, loadedModelName, loadedComputeUnitsLabel, promptEntries, embeddingDim)
-        }
+        let (modelRef, vitRef, modelName, promptTable) = lock.withLock { (mlModel, vitModel, loadedModelName, prompts) }
+        let promptLabels = promptTable.map(\.labelZh)
 
         if let modelRef,
            let inputEntry = modelRef.modelDescription.inputDescriptionsByName.first(where: { $0.value.type == .image }),
            let constraint = inputEntry.value.imageConstraint,
            let features = buildBatchFeatures(pixelBuffer: pixelBuffer, inputName: inputEntry.key, constraint: constraint) {
             let batchProvider = MLArrayBatchProvider(array: features)
-            if let batchOut = try? modelRef.predictions(fromBatch: batchProvider),
-               batchOut.count == tiles.count {
 
-                // Check if model outputs MultiArray embeddings (MobileCLIP-S0) vs classLabel dictionary (FastViT-T8).
-                if let embeddings = extractNormalizedEmbeddings(batchOut: batchOut, expectedDim: embDim) {
-                    return finalizeEmbeddingSnapshot(
-                        embeddings: embeddings,
-                        prompts: prompts,
-                        modelName: modelName,
-                        cuLabel: cuLabel,
-                        t0: t0
-                    )
+            // Run FastViT-T8 on the SAME 256x256 tile batch (zero extra crop cost!)
+            var vitLoaded = false
+            var vitMs = 0
+            var vitTileLabels: [String] = []
+            var vitGlobalLbl = ""
+            var vitGlobalCf = 0.0
+            if let vitRef {
+                let tVit = Date().timeIntervalSinceReferenceDate
+                if let vitOut = try? vitRef.predictions(fromBatch: batchProvider), vitOut.count > 0 {
+                    vitLoaded = true
+                    vitMs = max(1, Int(((Date().timeIntervalSinceReferenceDate - tVit) * 1000.0).rounded()))
+                    for i in 0..<vitOut.count {
+                        let fp = vitOut.features(at: i)
+                        let rawLbl = fp.featureValue(for: "classLabel")?.stringValue ?? ""
+                        let cleanLbl = rawLbl.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? rawLbl
+                        let probs = fp.featureValue(for: "classLabel_probs")?.dictionaryValue as? [String: NSNumber]
+                        let cf = probs?[rawLbl]?.doubleValue ?? 0.0
+                        vitTileLabels.append(cleanLbl)
+                        if i == 0 {
+                            vitGlobalLbl = cleanLbl
+                            vitGlobalCf = cf
+                        }
+                    }
                 }
+            }
 
-                // FastViT-T8 classifier path: extract top ImageNet label + confidence per tile + luma change energy.
-                var topLabels: [String] = []
-                var topScores: [Double] = []
-                for i in 0..<batchOut.count {
-                    let fp = batchOut.features(at: i)
-                    let label = fp.featureValue(for: "classLabel")?.stringValue ?? ""
-                    let probs = fp.featureValue(for: "classLabel_probs")?.dictionaryValue as? [String: NSNumber]
-                    let score = probs?[label]?.doubleValue ?? 0.0
-                    topLabels.append(label)
-                    topScores.append(score)
-                }
+            if let batchOut = try? modelRef.predictions(fromBatch: batchProvider) {
                 let energies = computeTileChangeEnergy(pixelBuffer: pixelBuffer)
                 let hot = hottestTileName(from: energies)
+                let scoredPrompts = scorePrompts(batchOut: batchOut, promptTable: promptTable)
+                let menuHit = scoredPrompts.prefix(2).contains {
+                    ($0.key == "pause_or_map_menu" || $0.key == "in_shop_menu") && $0.score >= 0.32
+                }
+                let topClipLabel = scoredPrompts.first?.labelZh ?? ""
+                var objTags: [ObjectSemanticTag] = []
+                for obj in candidateObjects.prefix(3) {
+                    let cx = obj.x + obj.w * 0.5
+                    let cy = obj.y + obj.h * 0.5
+                    let qIdx = (cy < 0.5 ? (cx < 0.5 ? 1 : 2) : (cx < 0.5 ? 3 : 4))
+                    let vLbl = (qIdx < vitTileLabels.count && !vitTileLabels[qIdx].isEmpty) ? vitTileLabels[qIdx] : vitGlobalLbl
+                    objTags.append(ObjectSemanticTag(yoloLabel: obj.label, vitLabel: vLbl, vitConf: vitGlobalCf, clipTopLabelZh: topClipLabel))
+                }
+                let maxEng = energies.max() ?? 0.0
+                let isStuck = maxEng < 0.008 && energies.count >= 5
                 let ms = max(1, Int(((Date().timeIntervalSinceReferenceDate - t0) * 1000.0).rounded()))
-                let globalLabel = topLabels.first ?? ""
+                let summary: String
+                if let top = scoredPrompts.first {
+                    let second = scoredPrompts.count > 1 ? " • \(scoredPrompts[1].labelZh) \(Int((scoredPrompts[1].score * 100).rounded()))%" : ""
+                    let vitPart = vitLoaded && !vitGlobalLbl.isEmpty ? " + ViT:\(vitGlobalLbl)" : ""
+                    summary = "\(top.labelZh) \(Int((top.score * 100).rounded()))%\(second)\(vitPart) [\(top.bestTile)]"
+                } else {
+                    summary = "CoreML 批次編碼 \(tiles.count) 張 (\(hot))"
+                }
                 return MultiTileVisionSnapshot(
                     modelLoaded: true,
                     modelName: modelName,
                     tileCount: tiles.count,
                     hottestTile: hot,
                     tileChangeEnergy: energies,
+                    promptInputs: promptLabels,
+                    topPrompts: Array(scoredPrompts.prefix(6)),
+                    menuDetected: menuHit,
                     latencyMs: ms,
-                    reasonZh: "ANE 5切片 \(modelName) [\(globalLabel)] (\(ms)ms)",
-                    computeUnits: cuLabel,
-                    tileTopLabels: topLabels,
-                    tileTopScores: topScores,
-                    globalTopConcept: globalLabel
+                    reasonZh: summary,
+                    vitModelLoaded: vitLoaded,
+                    vitLatencyMs: vitMs,
+                    vitGlobalLabel: vitGlobalLbl,
+                    vitGlobalConf: vitGlobalCf,
+                    vitTileLabels: vitTileLabels,
+                    objectTags: objTags,
+                    globalVisualSim: max(0.0, min(1.0, 1.0 - maxEng)),
+                    isSemanticStuck: isStuck
                 )
             }
         }
@@ -347,199 +428,84 @@ public final class MultiTileVisionEncoder: @unchecked Sendable {
             tileCount: tiles.count,
             hottestTile: hot,
             tileChangeEnergy: energies,
+            promptInputs: promptLabels,
+            topPrompts: [],
+            menuDetected: false,
             latencyMs: ms,
             reasonZh: "5 區塊能量掃描（變化最高: \(hot)）"
         )
     }
 
-    private func extractNormalizedEmbeddings(batchOut: MLBatchProvider, expectedDim: Int) -> [[Float]]? {
-        guard batchOut.count > 0 else { return nil }
-        let firstFP = batchOut.features(at: 0)
-        guard let outName = firstFP.featureNames.first(where: { firstFP.featureValue(for: $0)?.type == .multiArray }) else {
-            return nil
-        }
+    private func scorePrompts(batchOut: MLBatchProvider, promptTable: [(key: String, labelZh: String, emb: [Float])]) -> [CLIPPromptScore] {
+        guard !promptTable.isEmpty, batchOut.count > 0 else { return [] }
+        let nPrompts = promptTable.count
+        var bestLogit = [Float](repeating: -999.0, count: nPrompts)
+        var bestTile = [String](repeating: "global", count: nPrompts)
+        var globalLogits = [Float](repeating: 0.0, count: nPrompts)
+        var gotAny = false
 
-        var result: [[Float]] = []
-        result.reserveCapacity(batchOut.count)
-        for i in 0..<batchOut.count {
-            guard let arr = batchOut.features(at: i).featureValue(for: outName)?.multiArrayValue else {
-                return nil
-            }
+        for tileIdx in 0..<min(batchOut.count, tiles.count) {
+            let feat = batchOut.features(at: tileIdx)
+            guard let arr = feat.featureValue(for: "final_emb_1")?.multiArrayValue else { continue }
             let count = arr.count
-            guard count >= expectedDim else { return nil }
-            var vec = [Float](repeating: 0, count: expectedDim)
-            if arr.dataType == .float32 {
-                let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: count)
-                for j in 0..<expectedDim { vec[j] = ptr[j] }
-            } else if arr.dataType == .float16 {
-                let ptr = arr.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-                for j in 0..<expectedDim { vec[j] = Float(Float16(bitPattern: ptr[j])) }
-            } else {
-                for j in 0..<expectedDim { vec[j] = arr[j].floatValue }
-            }
-            var normSq: Float = 0
-            vDSP_dotpr(vec, 1, vec, 1, &normSq, vDSP_Length(expectedDim))
-            var invNorm = 1.0 / max(1e-6, sqrt(normSq))
-            vDSP_vsmul(vec, 1, &invNorm, &vec, 1, vDSP_Length(expectedDim))
-            result.append(vec)
-        }
-        return result
-    }
-
-    private func finalizeEmbeddingSnapshot(
-        embeddings: [[Float]],
-        prompts: [MobileCLIPPromptEntry],
-        modelName: String,
-        cuLabel: String,
-        t0: TimeInterval
-    ) -> MultiTileVisionSnapshot {
-        let count = embeddings.count
-        let dim = embeddings[0].count
-
-        // 1. Zero-shot semantic classification per tile via vDSP dot product (<0.03ms total for 5 tiles x 18 concepts)
-        var tileTopLabels = [String](repeating: "", count: count)
-        var tileTopScores = [Double](repeating: 0.0, count: count)
-        var maxConceptScores: [String: Double] = [:]
-        var globalTopKey = ""
-        var globalTopLabelZh = ""
-
-        if !prompts.isEmpty {
+            guard count > 0 else { continue }
+            var emb = [Float](repeating: 0, count: count)
             for i in 0..<count {
-                let tileEmb = embeddings[i]
-                var bestIdx = 0
-                var bestDot: Float = -2.0
-                for (pIdx, p) in prompts.enumerated() where p.embedding.count == dim {
-                    var dot: Float = 0
-                    vDSP_dotpr(tileEmb, 1, p.embedding, 1, &dot, vDSP_Length(dim))
-                    let d = Double(dot)
-                    if let existing = maxConceptScores[p.key] {
-                        if d > existing { maxConceptScores[p.key] = d }
-                    } else {
-                        maxConceptScores[p.key] = d
-                    }
-                    if dot > bestDot {
-                        bestDot = dot
-                        bestIdx = pIdx
-                    }
-                }
-                tileTopLabels[i] = prompts[bestIdx].labelZh
-                tileTopScores[i] = Double(bestDot)
-                if i == 0 {
-                    globalTopKey = prompts[bestIdx].key
-                    globalTopLabelZh = prompts[bestIdx].labelZh
-                }
+                emb[i] = arr[i].floatValue
             }
-        }
+            let norm = sqrt(emb.reduce(Float(0)) { $0 + $1 * $1 })
+            guard norm > 1e-6 else { continue }
+            let inv = 1.0 / norm
+            for i in 0..<count { emb[i] *= inv }
+            gotAny = true
 
-        // 2. Semantic temporal change energy, stuck/loop detection, and rear-view anchor similarity
-        let (energies, globalSimPrev, isStuck, rearSim) = lock.withLock { () -> ([Double], Double, Bool, Double) in
-            var eng = [Double](repeating: 0.0, count: count)
-            var gSim: Double = 0.0
-
-            if prevTileEmbeddings.count == count {
-                for i in 0..<count where prevTileEmbeddings[i].count == dim {
-                    var dot: Float = 0
-                    vDSP_dotpr(embeddings[i], 1, prevTileEmbeddings[i], 1, &dot, vDSP_Length(dim))
-                    let sim = Double(max(-1.0, min(1.0, dot)))
-                    if i == 0 { gSim = sim }
-                    // Cosine distance scaled so real visual change maps smoothly into 0..1
-                    eng[i] = min(1.0, max(0.0, (1.0 - sim) * 5.0))
-                }
-            }
-            prevTileEmbeddings = embeddings
-
-            // Average bottom_left (3) + bottom_right (4) for rear-view car anchor comparison
-            let globalEmb = embeddings[0]
-            latestGlobalEmbedding = globalEmb
-            var bottomEmb = globalEmb
-            if count >= 5 {
-                var avg = [Float](repeating: 0, count: dim)
-                vDSP_vadd(embeddings[3], 1, embeddings[4], 1, &avg, 1, vDSP_Length(dim))
-                var nSq: Float = 0
-                vDSP_dotpr(avg, 1, avg, 1, &nSq, vDSP_Length(dim))
-                var inv = 1.0 / max(1e-6, sqrt(nSq))
-                vDSP_vsmul(avg, 1, &inv, &avg, 1, vDSP_Length(dim))
-                bottomEmb = avg
-            }
-            latestBottomEmbedding = bottomEmb
-
-            // Stuck / visual loop detection
-            if gSim > 0.975 {
-                consecutiveHighSimTicks += 1
-            } else {
-                consecutiveHighSimTicks = 0
-            }
-            var maxOlderLoopSim: Double = 0.0
-            if globalEmbeddingHistory.count >= 5 {
-                for older in globalEmbeddingHistory.dropLast(3) where older.count == dim {
-                    var dot: Float = 0
-                    vDSP_dotpr(globalEmb, 1, older, 1, &dot, vDSP_Length(dim))
-                    maxOlderLoopSim = max(maxOlderLoopSim, Double(dot))
-                }
-            }
-            globalEmbeddingHistory.append(globalEmb)
-            if globalEmbeddingHistory.count > 24 {
-                globalEmbeddingHistory.removeFirst(globalEmbeddingHistory.count - 24)
-            }
-            let stuck = (consecutiveHighSimTicks >= 6) || (globalEmbeddingHistory.count >= 8 && maxOlderLoopSim > 0.968)
-
-            // Rear-view anchor similarity
-            var rSim: Double = 0.0
-            if let anchor = rearAnchorEmbedding, anchor.count == dim {
+            let tileName = tiles[tileIdx].name
+            for p in 0..<nPrompts {
+                let target = promptTable[p].emb
+                let dim = min(count, target.count)
                 var dot: Float = 0
-                vDSP_dotpr(bottomEmb, 1, anchor, 1, &dot, vDSP_Length(dim))
-                rSim = Double(max(0.0, min(1.0, dot)))
+                for i in 0..<dim { dot += emb[i] * target[i] }
+                if tileIdx == 0 {
+                    globalLogits[p] = dot
+                }
+                // Favor global slightly so quadrant noise doesn't hijack overall state,
+                // while still letting strong quadrant hits surface.
+                let weighted = (tileIdx == 0) ? dot : (dot * 0.96)
+                if weighted > bestLogit[p] {
+                    bestLogit[p] = weighted
+                    bestTile[p] = tileName
+                }
             }
-
-            return (eng, gSim, stuck, rSim)
         }
+        guard gotAny else { return [] }
 
-        let hot = hottestTileName(from: energies)
-        let ms = max(1, Int(((Date().timeIntervalSinceReferenceDate - t0) * 1000.0).rounded()))
-        let tagSummary = globalTopLabelZh.isEmpty ? hot : "\(globalTopLabelZh) | 動:\(hot)"
-        let stuckSuffix = isStuck ? " ⚠️語意卡死" : ""
-
-        return MultiTileVisionSnapshot(
-            modelLoaded: true,
-            modelName: modelName,
-            tileCount: count,
-            hottestTile: hot,
-            tileChangeEnergy: energies,
-            latencyMs: ms,
-            reasonZh: "ANE 5切片(\(cuLabel)) \(tagSummary)\(stuckSuffix) (\(ms)ms)",
-            computeUnits: cuLabel,
-            tileTopLabels: tileTopLabels,
-            tileTopScores: tileTopScores,
-            globalTopConcept: globalTopKey,
-            globalVisualSim: globalSimPrev,
-            isSemanticStuck: isStuck,
-            rearAnchorSim: rearSim,
-            semanticScores: maxConceptScores
-        )
-    }
-
-    private func getOrCreateTilePool(width: Int, height: Int) -> CVPixelBufferPool? {
-        return lock.withLock {
-            if let existing = tilePool, tilePoolSize == (width, height) {
-                return existing
-            }
-            let poolAttrs: [CFString: Any] = [
-                kCVPixelBufferPoolMinimumBufferCountKey: tiles.count + 2
-            ]
-            let pbAttrs: [CFString: Any] = [
-                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey: width,
-                kCVPixelBufferHeightKey: height,
-                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-                kCVPixelBufferMetalCompatibilityKey: true
-            ]
-            var pool: CVPixelBufferPool?
-            let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, pbAttrs as CFDictionary, &pool)
-            guard status == kCVReturnSuccess, let pool else { return nil }
-            tilePool = pool
-            tilePoolSize = (width, height)
-            return pool
+        // CLIP logit scale (~22 for readable calibrated softmax across 18 GTA 6 classes)
+        let logitScale: Float = 22.0
+        var maxLogit: Float = -999.0
+        var fused = [Float](repeating: 0, count: nPrompts)
+        for p in 0..<nPrompts {
+            let v = (bestLogit[p] * 0.6 + globalLogits[p] * 0.4) * logitScale
+            fused[p] = v
+            if v > maxLogit { maxLogit = v }
         }
+        var exps = [Float](repeating: 0, count: nPrompts)
+        var sumExp: Float = 0
+        for p in 0..<nPrompts {
+            let e = exp(fused[p] - maxLogit)
+            exps[p] = e
+            sumExp += e
+        }
+        guard sumExp > 0 else { return [] }
+
+        let scores: [CLIPPromptScore] = (0..<nPrompts).map { p in
+            CLIPPromptScore(
+                key: promptTable[p].key,
+                labelZh: promptTable[p].labelZh,
+                score: Double(exps[p] / sumExp),
+                bestTile: bestTile[p]
+            )
+        }
+        return scores.sorted { $0.score > $1.score }
     }
 
     private func buildBatchFeatures(pixelBuffer: CVPixelBuffer, inputName: String, constraint: MLImageConstraint) -> [MLFeatureProvider]? {
@@ -551,11 +517,9 @@ public final class MultiTileVisionEncoder: @unchecked Sendable {
 
         let targetW = max(32, constraint.pixelsWide)
         let targetH = max(32, constraint.pixelsHigh)
-        let pool = getOrCreateTilePool(width: targetW, height: targetH)
         let srcCI = CIImage(cvPixelBuffer: pixelBuffer)
 
         for tile in tiles {
-            // CoreImage uses bottom-left origin; flip Y from top-left normalized tile rect.
             let cropRect = CGRect(
                 x: tile.rect.minX * CGFloat(baseW),
                 y: (1.0 - tile.rect.maxY) * CGFloat(baseH),
@@ -570,23 +534,20 @@ public final class MultiTileVisionEncoder: @unchecked Sendable {
                 .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
 
             var outPB: CVPixelBuffer?
-            if let pool {
-                CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPB)
-            } else {
-                let attrs: [CFString: Any] = [
-                    kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-                    kCVPixelBufferMetalCompatibilityKey: true
-                ]
-                CVPixelBufferCreate(
-                    kCFAllocatorDefault,
-                    targetW,
-                    targetH,
-                    kCVPixelFormatType_32BGRA,
-                    attrs as CFDictionary,
-                    &outPB
-                )
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey: true
+            ]
+            guard CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                targetW,
+                targetH,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &outPB
+            ) == kCVReturnSuccess, let tilePB = outPB else {
+                continue
             }
-            guard let tilePB = outPB else { continue }
             ciContext.render(transformed, to: tilePB)
             let fv = MLFeatureValue(pixelBuffer: tilePB)
             if let fp = try? MLDictionaryFeatureProvider(dictionary: [inputName: fv]) {
@@ -660,19 +621,86 @@ public final class MultiTileVisionEncoder: @unchecked Sendable {
         return tiles[bestIdx].name
     }
 
+    public static func resolveIntentTarget(
+        goalMode: String,
+        atomicIntent: String,
+        shortTermGoal: String,
+        multiTile: MultiTileVisionSnapshot,
+        yoloObjects: [DetectedSceneObject],
+        fsdObstacles: [FSDDetectedObstacle]
+    ) -> IntentTargetLock {
+        let wantKeys: [String]
+        let queryZh: String
+        switch goalMode {
+        case "sell_car":
+            wantKeys = ["garage_bay_open", "sellable_car", "car_rear_drive", "garage_door_closed"]
+            queryZh = "賣車/車庫目標"
+        case "evade_police":
+            wantKeys = ["police_car", "open_road_lane"]
+            queryZh = "警車規避"
+        default:
+            wantKeys = []
+            queryZh = shortTermGoal.isEmpty ? atomicIntent : shortTermGoal
+        }
+        guard !wantKeys.isEmpty,
+              let best = multiTile.topPrompts.first(where: { wantKeys.contains($0.key) && $0.score >= 0.14 }) else {
+            return .none
+        }
+        if let obs = fsdObstacles.first(where: { $0.inCorridor && $0.distM > 1.0 && $0.distM < 35.0 }) {
+            return IntentTargetLock(
+                active: true,
+                targetLabel: best.labelZh,
+                source: "CLIP+FSD",
+                x1: obs.x1, y1: obs.y1, x2: obs.x2, y2: obs.y2,
+                anchorX: obs.cx, anchorY: obs.y2,
+                lateralM: obs.lateralM, distM: obs.distM,
+                clipScore: best.score, intentQueryZh: queryZh
+            )
+        }
+        if let y = yoloObjects.first(where: { $0.isVehicle }) {
+            let cx = 0.5 * (y.x + y.x2)
+            return IntentTargetLock(
+                active: true,
+                targetLabel: best.labelZh,
+                source: "CLIP+YOLO",
+                x1: y.x, y1: y.y, x2: y.x2, y2: y.y2,
+                anchorX: cx, anchorY: y.y2,
+                lateralM: (cx - 0.5) * 10.0, distM: max(2.0, Double(100 - y.depthOpenPct) * 0.25),
+                clipScore: best.score, intentQueryZh: queryZh
+            )
+        }
+        let tileSpec = VisionTileSpec.defaultFiveTiles.first(where: { $0.name == best.bestTile }) ?? VisionTileSpec.defaultFiveTiles[0]
+        let r = tileSpec.rect
+        let cx = Double(r.midX)
+        let cy = Double(r.midY)
+        return IntentTargetLock(
+            active: true,
+            targetLabel: best.labelZh,
+            source: "CLIP_TILE",
+            x1: Double(r.minX), y1: Double(r.minY), x2: Double(r.maxX), y2: Double(r.maxY),
+            anchorX: cx, anchorY: cy,
+            lateralM: (cx - 0.5) * 12.0, distM: 12.0,
+            clipScore: best.score, intentQueryZh: queryZh
+        )
+    }
+
     public static func runSelfTest() -> [String: Any] {
         let enc = MultiTileVisionEncoder()
         enc.loadEncoderIfPresent()
+        let (modelLoaded, modelName, promptCount, promptLabels) = enc.lock.withLock {
+            (enc.mlModel != nil, enc.loadedModelName, enc.prompts.count, enc.prompts.map(\.labelZh))
+        }
         let okCount = enc.tiles.count == 5
         let okOverlap = enc.tiles.dropFirst().allSatisfy { $0.rect.width > 0.5 && $0.rect.height > 0.5 }
-        let (loaded, name, promptCount) = enc.lock.withLock { (enc.mlModel != nil, enc.loadedModelName, enc.promptEntries.count) }
+        let okPrompts = !modelLoaded || promptCount > 0
         return [
-            "passed": okCount && okOverlap,
+            "passed": okCount && okOverlap && okPrompts,
             "tileCount": enc.tiles.count,
             "tileNames": enc.tiles.map(\.name),
-            "modelLoaded": loaded,
-            "modelName": name,
-            "promptCount": promptCount
+            "modelLoaded": modelLoaded,
+            "modelName": modelName,
+            "promptCount": promptCount,
+            "samplePrompts": Array(promptLabels.prefix(6))
         ]
     }
 }

@@ -166,7 +166,7 @@ public struct NativeStudioView: View {
     @State private var showEngineMonitorSheet: Bool = false
     @State private var showMissionGoalsSheet: Bool = false
     @State private var didCheckStartupModels: Bool = false
-    @State private var showDrivingLaneHUD: Bool = true
+    @State private var showDrivingLaneHUD: Bool = false
 
     public init(model: NativePS5StudioModel) {
         self.model = model
@@ -1982,11 +1982,11 @@ private struct JevDebugInspectorSheet: View {
         }
     }
 
-    // Clean Debug defaults: Game Video (left) + Model Outputs (right) full-bleed hero row, with full-height Decision Tree below.
+    // Clean Debug defaults: Pure 16:9 Game Video (ZERO driving HUD / lane / YOLO overlays & Depth heatmap OFF by default).
     @State private var showGameVideo: Bool = true
-    @State private var showCVOverlay: Bool = true
-    @State private var showLaneOverlay: Bool = true
-    @State private var showYoloOverlay: Bool = true
+    @State private var showCVOverlay: Bool = false
+    @State private var showLaneOverlay: Bool = false
+    @State private var showYoloOverlay: Bool = false
     @State private var showModelOutputsPanel: Bool = true
     @State private var showFlowGraph: Bool = true
     @State private var showIntentChainPanel: Bool = true
@@ -1998,7 +1998,7 @@ private struct JevDebugInspectorSheet: View {
     @State private var selectedAlignedSeq: Int? = nil
     @State private var panelOrder: [DebugPanelID] = DebugPanelID.loadOrder()
     @State private var draggedPanel: DebugPanelID? = nil
-    @State private var closedPanels: Set<DebugPanelID> = [.intentChain, .vlmLiveIO, .splitTimeline]
+    @State private var closedPanels: Set<DebugPanelID> = [.flowGraph, .intentChain, .vlmLiveIO, .splitTimeline]
     @State private var heroRowHeight: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: "ps5aistudio.heroRowHeight")
         return saved >= 170 ? CGFloat(saved) : 310
@@ -2653,8 +2653,8 @@ private struct JevDebugInspectorSheet: View {
             let toggleBarH: CGFloat = 24
             let availContentH = max(240, totalH - toggleBarH)
             let vSplitW: CGFloat = (hasLeftColumn && showModels) ? 5 : 0
-            let defaultLeftRatio: CGFloat = 0.59
-            let minLeftW = max(340, totalW * 0.44)
+            let defaultLeftRatio: CGFloat = 0.55
+            let minLeftW = max(340, totalW * 0.42)
             let maxLeftW = max(minLeftW, totalW * 0.72)
             let leftW: CGFloat = {
                 if !hasLeftColumn { return 0 }
@@ -2662,16 +2662,17 @@ private struct JevDebugInspectorSheet: View {
                 let ratio = heroLeftWidthRatio > 0 ? heroLeftWidthRatio : defaultLeftRatio
                 return min(maxLeftW, max(minLeftW, floor(totalW * ratio)))
             }()
-            let rightW: CGFloat = showModels ? max(280, totalW - leftW - vSplitW) : 0
+            let rightW: CGFloat = showModels ? max(320, totalW - leftW - vSplitW) : 0
 
             // Compute exact 16:9 height from leftW so there are ZERO top/bottom black letterbox bars!
+            // When Decision Tree is collapsed (`lowerPanelIDs.isEmpty`), reserve the bottom strip for our
+            // 3-Pane Spatial Simulator Inspector (1. Minimap Crop | 2. Depth Mask | 3. Obstacle Mask)!
             let exact16x9H = floor(leftW * 9.0 / 16.0)
-            let hSplitH: CGFloat = (showVideo && !lowerPanelIDs.isEmpty) ? 6 : 0
-            let maxVideoH = lowerPanelIDs.isEmpty ? availContentH : max(180, availContentH - 180 - hSplitH)
+            let showSpatialMaskLab = showVideo && lowerPanelIDs.isEmpty
+            let hSplitH: CGFloat = (showVideo && (!lowerPanelIDs.isEmpty || showSpatialMaskLab)) ? 6 : 0
+            let maxVideoH = max(180, availContentH - (showSpatialMaskLab ? 190 : 180) - hSplitH)
             let clampedVideoH: CGFloat = {
                 if !showVideo { return 0 }
-                if lowerPanelIDs.isEmpty { return availContentH }
-                // Default to exact 16:9 fit; if user dragged custom heroRowHeight, respect within safe bounds
                 let targetH = (heroRowHeight > 0 && abs(heroRowHeight - 310) > 2) ? heroRowHeight : exact16x9H
                 return min(maxVideoH, max(180, targetH))
             }()
@@ -2703,7 +2704,7 @@ private struct JevDebugInspectorSheet: View {
                                 .clipped()
                             }
 
-                            if showVideo && !lowerPanelIDs.isEmpty {
+                            if showVideo && (!lowerPanelIDs.isEmpty || showSpatialMaskLab) {
                                 // Draggable Horizontal Height Splitter (double-click snaps to exact 16:9 zero-black-bar height)
                                 ZStack {
                                     Rectangle()
@@ -2756,7 +2757,9 @@ private struct JevDebugInspectorSheet: View {
                                 )
                             }
 
-                            if isPureFullHeightFlowGraph {
+                            if showSpatialMaskLab {
+                                spatialMaskLabStrip(width: leftW, height: max(150, availContentH - clampedVideoH - hSplitH))
+                            } else if isPureFullHeightFlowGraph {
                                 JevDecisionFlowGraphView(model: model, fillHeight: true)
                                     .frame(width: leftW, height: max(120, availContentH - clampedVideoH - hSplitH))
                             } else if !lowerPanelIDs.isEmpty {
@@ -2843,6 +2846,149 @@ private struct JevDebugInspectorSheet: View {
                 .frame(width: totalW, height: availContentH, alignment: .topLeading)
             }
             .frame(width: totalW, height: totalH, alignment: .topLeading)
+        }
+    }
+
+    /// Dedicated 3-Pane Spacious Spatial Perception & Mask Inspector docked right below the 16:9 Game Video
+    /// when Decision Tree is collapsed (ALL OPEN by default!):
+    /// 1. Live Minimap Crop (for 1:1 visual alignment check against +10m/-3m BEV)
+    /// 2. Live Depth Mask (4Hz ANE + 60fps Metal GPU with bottom-left minimap masked)
+    /// 3. Live Obstacle Mask (Self / Own Driving Vehicle excluded; Depth Walls vs YOLO Movable Obstacles color-coded!)
+    private func spatialMaskLabStrip(width: CGFloat, height: CGFloat) -> some View {
+        let pad: CGFloat = 6
+        let gap: CGFloat = 6
+        let cardW = max(140, floor((width - pad * 2 - gap * 2) / 3.0))
+        let cardH = max(120, height - pad * 2)
+
+        return TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { _ in
+            let compFPS = model.anePerceptor.latestCompositeDepthFPS
+            HStack(spacing: gap) {
+                // 1. Live Bottom-Left Minimap Crop
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text("🗺️ 1. 小地圖截圖")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.cyan)
+                        Spacer()
+                        Text(String(format: "箭頭 %+.0f°", model.lastDirectCV.purePursuitArrowDeg))
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.top, 4)
+
+                    GeometryReader { g in
+                        ZStack {
+                            Color.black
+                            if let mm = model.decoder.latestMinimapCropCG() {
+                                Image(nsImage: NSImage(cgImage: mm, size: NSSize(width: mm.width, height: mm.height)))
+                                    .resizable()
+                                    .interpolation(.medium)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: g.size.width, height: g.size.height)
+                                // Subtle alignment crosshair at player arrow anchor (50%, 74%)
+                                Circle()
+                                    .stroke(Color.green.opacity(0.85), lineWidth: 1.2)
+                                    .frame(width: 12, height: 12)
+                                    .position(x: g.size.width * 0.50, y: g.size.height * 0.74)
+                            } else {
+                                Text("等待小地圖畫面...")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 4)
+                }
+                .frame(width: cardW, height: cardH)
+                .background(Color(red: 0.055, green: 0.072, blue: 0.115))
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.cyan.opacity(0.32), lineWidth: 0.8))
+
+                // 2. Live Depth Mask (4Hz ANE + 60fps Metal GPU, bottom-left minimap masked)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text(String(format: "🧱 3. Depth 遮罩 • %.0ffps", compFPS))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(.mint)
+                        Spacer()
+                        Text("小地圖屏蔽")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(.mint.opacity(0.75))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.top, 4)
+
+                    GeometryReader { g in
+                        ZStack {
+                            Color.black
+                            if let hm = model.anePerceptor.latestDepthHeatmap() {
+                                Image(nsImage: NSImage(cgImage: hm, size: NSSize(width: hm.width, height: hm.height)))
+                                    .resizable()
+                                    .interpolation(.medium)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: g.size.width, height: g.size.height)
+                            } else {
+                                Text("等待 Depth 4Hz+GPU...")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 4)
+                }
+                .frame(width: cardW, height: cardH)
+                .background(Color(red: 0.055, green: 0.072, blue: 0.115))
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.mint.opacity(0.32), lineWidth: 0.8))
+
+                // 3. Live Obstacle Mask (Self / Own Car Excluded + Immovable Wall vs YOLO Movable Prop!)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text("🚧 4. 障礙物遮罩")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.orange)
+                        Spacer()
+                        Text("🟥牆 🟧可移 🟩車 🩵自車排除")
+                            .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.80))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.top, 4)
+
+                    GeometryReader { g in
+                        ZStack {
+                            Color.black
+                            if let om = model.anePerceptor.latestObstacleMask() {
+                                Image(nsImage: NSImage(cgImage: om, size: NSSize(width: om.width, height: om.height)))
+                                    .resizable()
+                                    .interpolation(.none)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: g.size.width, height: g.size.height)
+                            } else {
+                                Text("等待障礙物遮罩...")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 4)
+                }
+                .frame(width: cardW, height: cardH)
+                .background(Color(red: 0.055, green: 0.072, blue: 0.115))
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.34), lineWidth: 0.8))
+            }
+            .padding(pad)
+            .frame(width: width, height: height, alignment: .center)
+            .background(Color(red: 0.036, green: 0.048, blue: 0.076))
         }
     }
 

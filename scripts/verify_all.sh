@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio"
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${1:-${PROJECT_DIR}/logs/verify_latest}"
 mkdir -p "${OUT_DIR}"
 

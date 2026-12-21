@@ -380,24 +380,72 @@ public final class ComputeTimelineProfiler: @unchecked Sendable {
         )
     }
 
-    /// Web-friendly compact JSON snapshot (capped to last 60s and excluding per-frame H.264 spam so LAN Web stays fast).
-    public func snapshotDictionary(now: Double = Date().timeIntervalSince1970) -> [String: Any] {
-        let webWindowSec = 60.0
+    /// Web-friendly compact Perfetto workload JSON snapshot (supports 2s..600s zoom window,
+    /// includes all CPU/GPU/ANE/MEM workload spans with subsampled H.264 pulses, task descriptions & per-task stats).
+    public func snapshotDictionary(now: Double = Date().timeIntervalSince1970, windowSec requestedWindow: Double = 10.0) -> [String: Any] {
+        let webWindowSec = max(2.0, min(windowSeconds, requestedWindow))
         let windowStart = now - webWindowSec
-        let recent = spans(from: windowStart, to: now, includeSkipped: true).filter { $0.task != "H.264 解碼" }
-        let copy = recent.count > 600 ? Array(recent.suffix(600)) : recent
+        let allRecent = spans(from: windowStart, to: now, includeSkipped: true)
+        let nonVideo = allRecent.filter { $0.task != "H.264 解碼" }
+        let videoSpans = allRecent.filter { $0.task == "H.264 解碼" }
+        let keptNonVideo = nonVideo.count > 750 ? Array(nonVideo.suffix(750)) : nonVideo
+        // Keep up to 240 evenly-sampled H.264 decode pulses so per-frame GPU workload is clearly visible without bloating JSON
+        var keptVideo: [ComputeSpan] = []
+        if !videoSpans.isEmpty {
+            let vStride = max(1, videoSpans.count / 240)
+            var vi = 0
+            while vi < videoSpans.count {
+                keptVideo.append(videoSpans[vi])
+                vi += vStride
+            }
+        }
+        let copy = (keptNonVideo + keptVideo).sorted { $0.startTime < $1.startTime }
+        let rawSamples = telemetrySamples(from: windowStart, to: now)
         lock.lock()
         let skippedTotal = totalSkippedCount
+        let latestSample = telemetrySamples.last
         lock.unlock()
+
+        func describeWorkload(_ task: String) -> String {
+            let lower = task.lowercased()
+            if lower.contains("h.264") { return "Stage 01 • H.264 VideoToolbox 硬體解碼 (GPU)" }
+            if lower.contains("depth") { return "Stage 02 • DepthAnythingV2 3D 深度估計 (CoreML ANE)" }
+            if lower.contains("yolo") { return "Stage 02 • YOLO11n 物件與主角偵測 (CoreML ANE)" }
+            if lower.contains("ocr") { return "Stage 02 • Apple Vision 文字辨識 OCR (ANE)" }
+            if lower.contains("hud") { return "Stage 02 • Zero-Copy HUD / 通緝 / 血量掃描 (CPU)" }
+            if lower.contains("qwen") || lower.contains("vlm") { return "Stage 02 • 本地 VLM (Qwen2.5-VL / MLX GPU)" }
+            if lower.contains("d1") || lower.contains("jev") { return "Stage 03 • 本地 Jev (d1-omni / MLX GPU)" }
+            if lower.contains("s2") || lower.contains("system") { return "Stage 03 • System 2 長期目標反思 (MLX GPU)" }
+            if lower.contains("swift") || lower.contains("s0") { return "Stage 04 • Swift S0 (60Hz 零拷貝純像素控制)" }
+            return task
+        }
 
         var laneBusyMs: [String: Double] = ["GPU": 0, "ANE": 0, "CPU": 0]
         var laneLastEnd: [String: Double] = [:]
         var overlapCount = 0
 
-        let items: [[String: Any]] = copy.map { s in
+        struct TaskAgg {
+            var lane: String
+            var count: Int = 0
+            var totalMs: Double = 0
+            var maxMs: Double = 0
+        }
+        var taskAggMap: [String: TaskAgg] = [:]
+
+        // Compute full accurate taskStats over ALL spans in window (including un-downsampled H.264)
+        for s in allRecent where !s.skipped {
+            laneBusyMs[s.lane, default: 0] += s.durationMs
+            let aggKey = "\(s.lane)|\(s.task)"
+            var agg = taskAggMap[aggKey] ?? TaskAgg(lane: s.lane)
+            agg.count += 1
+            agg.totalMs += s.durationMs
+            agg.maxMs = max(agg.maxMs, s.durationMs)
+            taskAggMap[aggKey] = agg
+        }
+
+        var items: [[String: Any]] = copy.map { s in
             var isOverlap = false
-            if !s.skipped {
-                laneBusyMs[s.lane, default: 0] += s.durationMs
+            if !s.skipped && s.task != "H.264 解碼" {
                 if let prevEnd = laneLastEnd[s.lane], s.startTime < prevEnd - 0.005 {
                     isOverlap = true
                     overlapCount += 1
@@ -408,18 +456,76 @@ public final class ComputeTimelineProfiler: @unchecked Sendable {
             return [
                 "lane": s.lane,
                 "task": s.task,
+                "detail": describeWorkload(s.task),
                 "startEpoch": round(s.startTime * 1000) / 1000,
-                "relStartSec": round((s.startTime - windowStart) * 100) / 100,
+                "relStartSec": round((s.startTime - windowStart) * 1000) / 1000,
                 "durMs": round(s.durationMs * 10) / 10,
                 "skipped": s.skipped,
                 "overlap": isOverlap
             ]
         }
 
-        let elapsedWindowMs = max(1000.0, min(webWindowSec, max(1.0, (copy.last?.startTime ?? now) - (copy.first?.startTime ?? (now - 1.0)) + 1.0)) * 1000.0)
+        // Synthesize MEM workload blocks across the window so MEM track matches App's 4-track Perfetto view
+        if !rawSamples.isEmpty {
+            let memBuckets = min(24, max(4, rawSamples.count))
+            let bStride = max(1, rawSamples.count / memBuckets)
+            var bi = 0
+            while bi < rawSamples.count {
+                let sm = rawSamples[bi]
+                let nextTs = (bi + bStride < rawSamples.count) ? rawSamples[bi + bStride].timestamp : now
+                let durMs = max(80.0, (nextTs - sm.timestamp) * 1000.0)
+                let memStr = sm.appFootprintMB >= 1024.0
+                    ? String(format: "%.2fGB", sm.appFootprintMB / 1024.0)
+                    : String(format: "%.0fMB", sm.appFootprintMB)
+                items.append([
+                    "lane": "MEM",
+                    "task": "App \(memStr)",
+                    "detail": String(format: "App 常駐實體記憶體 %.1f MB • %d FPS • 幀距 %.1fms • MainLag %.1fms", sm.appFootprintMB, sm.streamFPS, sm.maxFrameGapMs, sm.mainLagMs),
+                    "startEpoch": round(sm.timestamp * 1000) / 1000,
+                    "relStartSec": round((sm.timestamp - windowStart) * 1000) / 1000,
+                    "durMs": round(durMs * 10) / 10,
+                    "skipped": false,
+                    "overlap": sm.maxFrameGapMs > 40.0
+                ])
+                bi += bStride
+            }
+        }
+
+        let elapsedWindowMs = max(1000.0, webWindowSec * 1000.0)
         let gpuPct = min(100.0, round((laneBusyMs["GPU", default: 0] / elapsedWindowMs) * 1000) / 10)
         let anePct = min(100.0, round((laneBusyMs["ANE", default: 0] / elapsedWindowMs) * 1000) / 10)
         let cpuPct = min(100.0, round((laneBusyMs["CPU", default: 0] / elapsedWindowMs) * 1000) / 10)
+
+        let latestDict: [String: Any] = latestSample.map { sm in
+            [
+                "cpu": round(sm.appCPUPct * 10) / 10,
+                "gpu": sm.gpuPct.map { round($0 * 10) / 10 } ?? -1.0,
+                "aneHz": round(sm.aneHz * 10) / 10,
+                "memMB": round(sm.appFootprintMB * 10) / 10,
+                "lagMs": round(sm.mainLagMs * 10) / 10,
+                "gapMs": round(sm.maxFrameGapMs * 10) / 10,
+                "h264Ms": round(sm.h264DecodeMs * 10) / 10,
+                "fps": sm.streamFPS
+            ]
+        } ?? [
+            "cpu": cpuPct, "gpu": gpuPct, "aneHz": 0.0, "memMB": 0.0, "lagMs": 0.0, "gapMs": 0.0, "h264Ms": 0.0, "fps": 0
+        ]
+
+        let taskStats: [[String: Any]] = taskAggMap.map { (k, v) in
+            let taskName = k.split(separator: "|", maxSplits: 1).dropFirst().first.map(String.init) ?? k
+            let avg = v.count > 0 ? (v.totalMs / Double(v.count)) : 0
+            let share = min(100.0, (v.totalMs / elapsedWindowMs) * 100.0)
+            return [
+                "lane": v.lane,
+                "task": taskName,
+                "detail": describeWorkload(taskName),
+                "count": v.count,
+                "totalMs": round(v.totalMs * 10) / 10,
+                "avgMs": round(avg * 10) / 10,
+                "maxMs": round(v.maxMs * 10) / 10,
+                "sharePct": round(share * 10) / 10
+            ]
+        }.sorted { (($0["totalMs"] as? Double) ?? 0) > (($1["totalMs"] as? Double) ?? 0) }
 
         return [
             "windowSec": webWindowSec,
@@ -433,6 +539,8 @@ public final class ComputeTimelineProfiler: @unchecked Sendable {
                 "ANE": anePct,
                 "CPU": cpuPct
             ],
+            "latestTelemetry": latestDict,
+            "taskStats": Array(taskStats.prefix(16)),
             "spans": items
         ]
     }

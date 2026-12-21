@@ -137,6 +137,73 @@ public struct FSDS0DropIn: Codable, Equatable, Sendable {
     }
 }
 
+/// Heading-stabilized egocentric BEV memory obstacle (retains surrounding walls/pillars/cars for up to 3.5s
+/// across turns via yaw rotation & forward ego translation, plus metric closing-speed TTC & motion heading).
+public struct BEVMemoryObstacle: Codable, Equatable, Sendable, Identifiable {
+    public let id: Int
+    public let label: String
+    public let source: String          // "YOLO+DEPTH" | "DEPTH_STRUCT" | "DEPTH_WALL"
+    public let threat: String          // "RED" | "ORANGE" | "YELLOW"
+    public let lateralM: Double        // +right / -left in meters (ego frame)
+    public let distM: Double           // +ahead / -behind in meters (ego frame, supports -6m..+30m)
+    public let widthM: Double
+    public let vxMps: Double           // relative lateral velocity (m/s)
+    public let vzMps: Double           // relative longitudinal velocity (m/s, negative = closing!)
+    public let headingDeg: Double      // obstacle motion heading in ego frame (0 = straight ahead)
+    public let ttcSeconds: Double?     // metric TTC fused with YOLO looming TTC
+    public let ageSec: Double          // 0.0 = live seen this frame, >0 = remembered ghost up to 3.5s
+    public let inCorridor: Bool
+
+    public var isMemoryGhost: Bool { ageSec > 0.18 }
+    public var fadeAlpha: Double { max(0.22, min(1.0, 1.0 - (ageSec / 3.5))) }
+
+    public func toDictionary() -> [String: Any] {
+        var d: [String: Any] = [
+            "id": id,
+            "label": label,
+            "source": source,
+            "threat": threat,
+            "lateralM": (lateralM * 10.0).rounded() / 10.0,
+            "distM": (distM * 10.0).rounded() / 10.0,
+            "widthM": (widthM * 10.0).rounded() / 10.0,
+            "vxMps": (vxMps * 10.0).rounded() / 10.0,
+            "vzMps": (vzMps * 10.0).rounded() / 10.0,
+            "headingDeg": headingDeg.rounded(),
+            "ageSec": (ageSec * 100.0).rounded() / 100.0,
+            "ghost": isMemoryGhost,
+            "alpha": (fadeAlpha * 100.0).rounded() / 100.0,
+            "inCorridor": inCorridor
+        ]
+        if let ttc = ttcSeconds {
+            d["ttcS"] = (ttc * 10.0).rounded() / 10.0
+        }
+        return d
+    }
+}
+
+/// Complete heading-stabilized local BEV environment memory map (persists across turns + tracks vehicle trail & orientation).
+public struct BEVMemoryMap: Codable, Equatable, Sendable {
+    public let headingDeg: Double          // Current ego vehicle heading in degrees
+    public let yawRateDegPerSec: Double    // Live turn rate (+ right, - left)
+    public let speedMps: Double            // Estimated ego forward speed (m/s)
+    public let egoTrail: [[Double]]        // Recent driven path [[latM, distM], ...] rotated into current ego frame
+    public let obstacles: [BEVMemoryObstacle]
+
+    public static let empty = BEVMemoryMap(
+        headingDeg: 0, yawRateDegPerSec: 0, speedMps: 0, egoTrail: [], obstacles: []
+    )
+
+    public func toDictionary() -> [String: Any] {
+        return [
+            "headingDeg": headingDeg.rounded(),
+            "yawRateDegPerSec": (yawRateDegPerSec * 10.0).rounded() / 10.0,
+            "speedMps": (speedMps * 10.0).rounded() / 10.0,
+            "egoTrail": egoTrail.map { [($0[0] * 10.0).rounded() / 10.0, ($0[1] * 10.0).rounded() / 10.0] },
+            "obstacles": obstacles.map { $0.toDictionary() }
+        ]
+    }
+}
+
 /// Complete real-time FSD perception snapshot attached to `ANEPerceptionResult` and broadcast to App + Web 8767 HUDs.
 public struct FSDPerceptionSnapshot: Codable, Equatable, Sendable {
     public let timestamp: TimeInterval
@@ -146,11 +213,12 @@ public struct FSDPerceptionSnapshot: Codable, Equatable, Sendable {
     public let lane: FSDLaneCorridor
     public let obstacles: [FSDDetectedObstacle]
     public let s0: FSDS0DropIn
+    public let bevMemory: BEVMemoryMap
 
     public static let empty = FSDPerceptionSnapshot(
         timestamp: 0, available: false, cvMs: 0,
         egoBox: [0.35, 0.56, 0.65, 0.87],
-        lane: .empty, obstacles: [], s0: .empty
+        lane: .empty, obstacles: [], s0: .empty, bevMemory: .empty
     )
 
     public func toDictionary() -> [String: Any] {
@@ -161,7 +229,8 @@ public struct FSDPerceptionSnapshot: Codable, Equatable, Sendable {
             "egoBox": egoBox.map { ($0 * 1000.0).rounded() / 1000.0 },
             "lane": lane.toDictionary(),
             "obstacles": obstacles.map { $0.toDictionary() },
-            "s0": s0.toDictionary()
+            "s0": s0.toDictionary(),
+            "bevMemory": bevMemory.toDictionary()
         ]
     }
 }
@@ -174,7 +243,10 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
     public static let gridH = 120
 
     private let lock = NSLock()
-    private var prevEgoBox: (Double, Double, Double, Double) = (0.35, 0.56, 0.65, 0.87)
+    private var prevEgoCarBox: (Double, Double, Double, Double)? = nil
+    private var lastEgoCarSeenAt: TimeInterval = 0
+    private var prevEgoPersonBox: (Double, Double, Double, Double)? = nil
+    private var lastEgoPersonSeenAt: TimeInterval = 0
     private var prevEgoDepth: Double = 0.72
     private var prevLeftX: [Double]? = nil
     private var prevRightX: [Double]? = nil
@@ -182,6 +254,19 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
     private var prevS0Steer: Double = 0.0
     private var prevYoloTracks: [(cx: Double, y2: Double, area: Double)] = []
     private var frameCount: Int = 0
+    // Heading-stabilized 2D BEV local environment memory (persists across turns for 3.5s)
+    private var lastMemoryTimestamp: TimeInterval = 0
+    private var lastEgoHeadingDeg: Double = 0
+    private var hasEgoHeadingInit: Bool = false
+    private var nextMemoryID: Int = 100
+    private var memoryTracks: [BEVMemoryObstacle] = []
+    private var memoryTrackHits: [Int: Int] = [:]
+    private var egoTrailPoints: [(x: Double, z: Double)] = []
+    private var latestObstacleMaskCG: CGImage? = nil
+
+    public func latestObstacleMask() -> CGImage? {
+        lock.withLock { latestObstacleMaskCG }
+    }
 
     // Unchanged SwiftSystem0Engine driving constants
     private let kpRoadOffset = 0.90
@@ -195,14 +280,20 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
     private let blockBrakeGain = 0.45
 
     private static let vehicleLabels: Set<String> = ["car", "truck", "bus", "motorcycle", "bicycle"]
-    private static let dynamicLabels: Set<String> = ["car", "truck", "bus", "motorcycle", "bicycle", "person", "stop sign", "traffic light"]
+    private static let dynamicLabels: Set<String> = ["car", "truck", "bus", "motorcycle", "bicycle", "person", "stop sign", "traffic light", "fire hydrant", "bench", "parking meter"]
+    /// YOLO classes that classify a Depth-detected obstacle as MOVABLE / BREAKABLE (rather than an immovable solid wall!)
+    private static let movablePropYoloLabels: Set<String> = [
+        "bench", "chair", "potted plant", "fire hydrant", "parking meter", "stop sign",
+        "traffic light", "dining table", "umbrella", "suitcase", "backpack", "handbag",
+        "skateboard", "surfboard", "bottle", "cup", "bowl", "vase", "bicycle", "motorcycle"
+    ]
     private static let ysNorm: [Double] = (0..<12).map { 0.49 + (0.38 * Double($0) / 11.0) }
 
     // Precomputed static HUD exclusion mask at 214x120 (bottom-left minimap + top-right HUD + 1% border)
     private static let hudMask: [Bool] = {
         let w = gridW, h = gridH
         var m = [Bool](repeating: false, count: w * h)
-        let mmY0 = Int(Double(h) * 0.69), mmX1 = Int(Double(w) * 0.25)
+        let mmY0 = Int(Double(h) * 0.65), mmX1 = Int(Double(w) * 0.27)
         let trY1 = Int(Double(h) * 0.16), trX0 = Int(Double(w) * 0.80)
         let bY0 = Int(Double(h) * 0.96)
         let xL = max(1, Int(Double(w) * 0.01)), xR = Int(Double(w) * 0.99)
@@ -224,7 +315,10 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
 
     public func reset() {
         lock.withLock {
-            prevEgoBox = (0.35, 0.56, 0.65, 0.87)
+            prevEgoCarBox = nil
+            lastEgoCarSeenAt = 0
+            prevEgoPersonBox = nil
+            lastEgoPersonSeenAt = 0
             prevEgoDepth = 0.72
             prevLeftX = nil
             prevRightX = nil
@@ -232,6 +326,13 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             prevS0Steer = 0.0
             prevYoloTracks = []
             frameCount = 0
+            lastMemoryTimestamp = 0
+            lastEgoHeadingDeg = 0
+            hasEgoHeadingInit = false
+            memoryTracks = []
+            memoryTrackHits = [:]
+            egoTrailPoints = []
+            latestObstacleMaskCG = nil
         }
     }
 
@@ -247,7 +348,11 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         pixelBuffer: CVPixelBuffer?,
         cgImage: CGImage?,
         yoloObjects: [DetectedSceneObject],
-        timestamp: TimeInterval
+        timestamp: TimeInterval,
+        egoHeadingDeg: Double = 0.0,
+        egoForwardSpeedMps: Double = 0.0,
+        semClassMap64: [UInt8]? = nil,
+        isDriving: Bool = false
     ) -> FSDPerceptionSnapshot {
         let dw = Self.gridW
         let dh = Self.gridH
@@ -271,19 +376,46 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             }
 
             let hudMask = Self.hudMask
-            let (egoBox, cleanYolo) = filterYoloAndFindEgo(yoloObjects)
+            let validSem: [UInt8]? = (semClassMap64?.count == 64 * 64) ? semClassMap64 : nil
+            let (egoCarBox, selfPersonBox, cleanYolo) = filterYoloAndFindEgo(
+                yoloObjects,
+                now: timestamp,
+                sem64: validSem,
+                isDriving: isDriving
+            )
 
-            // Build dilated ego vehicle mask at 214x120
+            // Build dilated ego vehicle (ONLY while actively driving!) OR 3rd-person protagonist body mask (while on foot!)
+            // so ego NEVER blocks itself in BEV, and exiting a car IMMEDIATELY removes the car mask!
             var egoMask = [Bool](repeating: false, count: dw * dh)
-            let ex0 = max(0, Int((egoBox.0 - 0.012) * Double(dw)))
-            let ey0 = max(0, Int((egoBox.1 - 0.010) * Double(dh)))
-            let ex1 = min(dw, Int((egoBox.2 + 0.012) * Double(dw)))
-            let ey1 = min(dh, Int((egoBox.3 + 0.015) * Double(dh)))
-            if ey0 < ey1 && ex0 < ex1 {
-                for y in ey0..<ey1 {
-                    let row = y * dw
-                    for x in ex0..<ex1 { egoMask[row + x] = true }
+            func paintEgoMask(_ box: (Double, Double, Double, Double), padX: Double, padTop: Double, padBot: Double) {
+                let ex0 = max(0, Int((box.0 - padX) * Double(dw)))
+                let ey0 = max(0, Int((box.1 - padTop) * Double(dh)))
+                let ex1 = min(dw, Int((box.2 + padX) * Double(dw)))
+                let ey1 = min(dh, Int((box.3 + padBot) * Double(dh)))
+                if ey0 < ey1 && ex0 < ex1 {
+                    for y in ey0..<ey1 {
+                        let row = y * dw
+                        for x in ex0..<ex1 { egoMask[row + x] = true }
+                    }
                 }
+            }
+            if let ec = egoCarBox {
+                paintEgoMask(ec, padX: 0.024, padTop: 0.022, padBot: 0.024)
+            }
+            if let sp = selfPersonBox {
+                paintEgoMask(sp, padX: 0.036, padTop: 0.034, padBot: 0.028)
+            }
+
+            // Collect raw YOLO movable-prop hints (bench/chair/hydrant/sign/plant/meter/etc.) so Step 2b can
+            // classify Depth-detected obstacles into MOVABLE (fence/prop) vs IMMOVABLE (wall/building)!
+            let yoloPropHints: [(label: String, x1: Double, y1: Double, x2: Double, y2: Double)] = yoloObjects.compactMap { o in
+                let lbl = o.label.lowercased()
+                guard Self.movablePropYoloLabels.contains(lbl) else { return nil }
+                let x1 = max(0.0, o.x), y1 = max(0.0, o.y)
+                let x2 = min(1.0, x1 + o.w), y2 = min(1.0, y1 + o.h)
+                guard (x2 - x1) >= 0.014 && (y2 - y1) >= 0.016 else { return nil }
+                if (x1 + x2) * 0.5 < 0.27 && (y1 + y2) * 0.5 > 0.65 { return nil }
+                return (lbl, x1, y1, x2, y2)
             }
 
             var yoloMask = [Bool](repeating: false, count: dw * dh)
@@ -300,20 +432,29 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
                 }
             }
 
-            // 1. Robust Theil-Sen Ground-Plane Regression + Flat-Wall Check
+            // 1. Robust Semantic-Guided Theil-Sen Ground-Plane Regression + Flat-Wall Check
             let (dGround1D, yHorizon, isFlatWall) = fitGroundPlane(
-                depth: depth, hudMask: hudMask, egoMask: egoMask, yoloMask: yoloMask
+                depth: depth, hudMask: hudMask, egoMask: egoMask, yoloMask: yoloMask, sem64: validSem
             )
 
-            // 2. Multi-Source Obstacle Extraction (YOLO+Depth + 214x120 Depth Structural Residual + Flat-Wall)
-            var (obstacles, obsMask) = extractObstacles(
+            // 2. Multi-Source Obstacle Extraction (Depth-First Structural Walls + YOLO Movable/Immovable Classification!)
+            var (obstacles, obsMask, obsClassMap) = extractObstacles(
                 depth: depth,
                 dGround1D: dGround1D,
                 yHorizon: yHorizon,
                 isFlatWall: isFlatWall,
                 hudMask: hudMask,
                 egoMask: egoMask,
-                yoloObjs: cleanYolo
+                yoloObjs: cleanYolo,
+                yoloPropHints: yoloPropHints,
+                sem64: validSem
+            )
+            // Render crisp 214x120 color-coded Obstacle Mask CGImage (ego/own-car & minimap explicitly excluded!)
+            latestObstacleMaskCG = Self.renderObstacleMaskCGImage(
+                classMap: obsClassMap,
+                hudMask: hudMask,
+                egoMask: egoMask,
+                sem64: validSem
             )
 
             // 3. 12-Band Perspective Lane Aiming & Drivable Corridor (Ground-Plane + Adaptive Road Color + Paint Ridge)
@@ -352,18 +493,212 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
                 yHorizon: rawLane.yHorizon
             )
 
+            let bevMemory = updateBEVMemory(
+                liveObstacles: obstacles,
+                timestamp: timestamp,
+                egoHeadingDeg: egoHeadingDeg,
+                egoForwardSpeedMps: egoForwardSpeedMps
+            )
+
             frameCount += 1
             let cvMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let activeEgoBoxArr: [Double] = {
+                if let ec = egoCarBox { return [ec.0, ec.1, ec.2, ec.3] }
+                if let sp = selfPersonBox { return [sp.0, sp.1, sp.2, sp.3] }
+                return []
+            }()
             return FSDPerceptionSnapshot(
                 timestamp: timestamp,
                 available: true,
                 cvMs: cvMs,
-                egoBox: [egoBox.0, egoBox.1, egoBox.2, egoBox.3],
+                egoBox: activeEgoBoxArr,
                 lane: finalLane,
                 obstacles: obstacles,
-                s0: s0
+                s0: s0,
+                bevMemory: bevMemory
             )
         }
+    }
+
+    // MARK: - Step 5: Heading-Stabilized Local BEV Environment Memory + Metric TTC
+
+    private func updateBEVMemory(
+        liveObstacles: [FSDDetectedObstacle],
+        timestamp: TimeInterval,
+        egoHeadingDeg: Double,
+        egoForwardSpeedMps: Double
+    ) -> BEVMemoryMap {
+        let dt: Double
+        if lastMemoryTimestamp > 0 {
+            dt = max(0.02, min(0.45, timestamp - lastMemoryTimestamp))
+        } else {
+            dt = 0.083
+        }
+        lastMemoryTimestamp = timestamp
+
+        var dYawDeg = 0.0
+        if hasEgoHeadingInit {
+            var diff = egoHeadingDeg - lastEgoHeadingDeg
+            while diff > 180.0 { diff -= 360.0 }
+            while diff < -180.0 { diff += 360.0 }
+            // Guard against 1-frame compass OCR jumps (>45 deg in 0.1s) AND stationary heading micro-jitter (<1.0 deg)
+            if abs(diff) <= 45.0 && abs(diff) >= 1.0 { dYawDeg = diff }
+        }
+        lastEgoHeadingDeg = egoHeadingDeg
+        hasEgoHeadingInit = true
+
+        let dYawRad = dYawDeg * Double.pi / 180.0
+        let cosR = cos(-dYawRad)
+        let sinR = sin(-dYawRad)
+        // Stationary deadzone: when speed < 0.30m/s, lock world position so BEV NEVER drifts when standing still!
+        let dzStep = (egoForwardSpeedMps >= 0.30 ? egoForwardSpeedMps : 0.0) * dt
+
+        // 1. Rotate & translate recent ego trail so you see the exact path the car just drove
+        egoTrailPoints = egoTrailPoints.compactMap { pt in
+            let rx = pt.x * cosR - pt.z * sinR
+            let rz = pt.x * sinR + pt.z * cosR - dzStep
+            guard abs(rx) <= 18.0 && rz >= -10.0 && rz <= 26.0 else { return nil }
+            return (x: rx, z: rz)
+        }
+        if dzStep >= 0.12 || abs(dYawDeg) >= 1.8 || egoTrailPoints.isEmpty {
+            egoTrailPoints.append((x: 0.0, z: 0.0))
+            if egoTrailPoints.count > 26 {
+                egoTrailPoints.removeFirst(egoTrailPoints.count - 26)
+            }
+        }
+
+        // 2. Transform all remembered obstacles by inverse ego yaw + forward translation (persistent world memory!)
+        //    Static world structures stay anchored for 8.0s; dynamic cars/people persist for 4.5s.
+        var predicted: [BEVMemoryObstacle] = memoryTracks.compactMap { tr in
+            let nextAge = tr.ageSec + dt
+            let maxTTL: Double = (tr.source == "YOLO+DEPTH") ? 4.5 : 8.0
+            guard nextAge <= maxTTL else { return nil }
+            let rx = tr.lateralM * cosR - tr.distM * sinR
+            let rz = tr.lateralM * sinR + tr.distM * cosR - dzStep
+            guard abs(rx) <= 18.0 && rz >= -7.0 && rz <= 34.0 else { return nil }
+            // Keep gentle linear velocity propagation ONLY for genuinely moving dynamic YOLO vehicles
+            let propScale = (tr.source == "YOLO+DEPTH" && nextAge < 1.0 && hypot(tr.vxMps, tr.vzMps) > 1.4) ? 0.35 : 0.0
+            let px = rx + tr.vxMps * dt * propScale
+            let pz = rz + tr.vzMps * dt * propScale
+            let newDist = max(-6.5, min(34.0, pz))
+            let newThreat = (newDist >= 0 && newDist < 8.0) ? "RED" : ((newDist >= 0 && newDist < 16.0) ? "ORANGE" : "YELLOW")
+            return BEVMemoryObstacle(
+                id: tr.id, label: tr.label, source: tr.source, threat: newThreat,
+                lateralM: px, distM: newDist, widthM: tr.widthM,
+                vxMps: tr.vxMps * 0.90, vzMps: tr.vzMps * 0.90,
+                headingDeg: tr.headingDeg - dYawDeg,
+                ttcSeconds: tr.ttcSeconds,
+                ageSec: nextAge,
+                inCorridor: tr.inCorridor && newDist > 0
+            )
+        }
+
+        // 3. Associate live obstacles with predicted memory tracks + strong simulator EMA + multi-frame confirmation!
+        var matchedPredIndices = Set<Int>()
+        var updatedTracks: [BEVMemoryObstacle] = []
+
+        for obs in liveObstacles {
+            let isDynamic = (obs.source == "YOLO+DEPTH")
+            var bestIdx = -1
+            var bestDist = isDynamic ? 3.4 : 4.2
+            for (i, pr) in predicted.enumerated() where !matchedPredIndices.contains(i) {
+                let sameKind = (pr.source == "YOLO+DEPTH") == isDynamic
+                let dx = pr.lateralM - obs.lateralM
+                let dz = pr.distM - obs.distM
+                let d = hypot(dx, dz) + (sameKind ? 0.0 : 1.8)
+                if d < bestDist {
+                    bestDist = d
+                    bestIdx = i
+                }
+            }
+
+            if bestIdx >= 0 {
+                matchedPredIndices.insert(bestIdx)
+                let pr = predicted[bestIdx]
+                let hits = min(60, (memoryTrackHits[pr.id] ?? 1) + 1)
+                memoryTrackHits[pr.id] = hits
+                // Calm world-locked EMA: static walls/pillars move at alpha=0.18 (rock-solid!), cars/people at 0.34
+                let alpha = isDynamic ? 0.34 : 0.18
+                let sx = alpha * obs.lateralM + (1.0 - alpha) * pr.lateralM
+                let sz = alpha * obs.distM + (1.0 - alpha) * pr.distM
+                let wAlpha = isDynamic ? 0.28 : 0.14
+                let sw = wAlpha * obs.widthM + (1.0 - wAlpha) * pr.widthM
+                let rawVx = isDynamic ? ((obs.lateralM - pr.lateralM) / max(0.04, dt)) : 0.0
+                let rawVz = isDynamic ? ((obs.distM - pr.distM) / max(0.04, dt)) : 0.0
+                let vx = isDynamic ? max(-18.0, min(18.0, 0.25 * rawVx + 0.75 * pr.vxMps)) : 0.0
+                let vz = isDynamic ? max(-25.0, min(25.0, 0.25 * rawVz + 0.75 * pr.vzMps)) : 0.0
+                let closingSpeed = -vz
+                let metricTTC: Double? = (isDynamic && sz > 0.5 && closingSpeed > 1.4)
+                    ? max(0.3, min(9.9, sz / closingSpeed))
+                    : nil
+                let fusedTTC: Double? = {
+                    switch (obs.ttcSeconds, metricTTC) {
+                    case let (a?, b?): return min(a, b)
+                    case let (a?, nil): return a
+                    case let (nil, b?): return b
+                    default: return nil
+                    }
+                }()
+                let motionHeading = (isDynamic && hypot(vx, vz) > 1.4) ? (atan2(vx, vz) * 180.0 / Double.pi) : 0.0
+                updatedTracks.append(BEVMemoryObstacle(
+                    id: pr.id, label: obs.label, source: obs.source, threat: obs.threat,
+                    lateralM: sx, distM: sz, widthM: sw,
+                    vxMps: vx, vzMps: vz, headingDeg: motionHeading,
+                    ttcSeconds: fusedTTC, ageSec: 0.0, inCorridor: obs.inCorridor
+                ))
+            } else {
+                let tid = nextMemoryID
+                nextMemoryID += 1
+                memoryTrackHits[tid] = 1
+                updatedTracks.append(BEVMemoryObstacle(
+                    id: tid, label: obs.label, source: obs.source, threat: obs.threat,
+                    lateralM: obs.lateralM, distM: obs.distM, widthM: obs.widthM,
+                    vxMps: 0.0, vzMps: 0.0, headingDeg: 0.0,
+                    ttcSeconds: obs.ttcSeconds, ageSec: 0.0, inCorridor: obs.inCorridor
+                ))
+            }
+        }
+
+        // Keep unmatched remembered tracks (only keep ghosts that were genuinely confirmed!)
+        for (i, pr) in predicted.enumerated() where !matchedPredIndices.contains(i) {
+            let minHits = (pr.source == "YOLO+DEPTH") ? 2 : 3
+            if (memoryTrackHits[pr.id] ?? 0) >= minHits {
+                updatedTracks.append(pr)
+            }
+        }
+
+        // Prune dead hit counters
+        let liveIDs = Set(updatedTracks.map(\.id))
+        memoryTrackHits = memoryTrackHits.filter { liveIDs.contains($0.key) }
+
+        // Keep internal candidate tracks (up to 24), but ONLY broadcast confirmed stable tracks to BEV UI!
+        updatedTracks.sort { a, b in
+            let ha = memoryTrackHits[a.id] ?? 1
+            let hb = memoryTrackHits[b.id] ?? 1
+            if (a.ageSec == 0) != (b.ageSec == 0) { return a.ageSec < b.ageSec }
+            if ha != hb { return ha > hb }
+            return abs(a.distM) < abs(b.distM)
+        }
+        if updatedTracks.count > 24 { updatedTracks = Array(updatedTracks.prefix(24)) }
+        memoryTracks = updatedTracks
+
+        // Confirmed world-locked entities only: static structures need >=3 hits, vehicles/people >=2 hits (or urgent <6.5m)!
+        let confirmedTracks = updatedTracks.filter { tr in
+            let hits = memoryTrackHits[tr.id] ?? 1
+            if tr.source == "YOLO+DEPTH" {
+                return hits >= 2 || tr.distM < 6.5
+            }
+            return hits >= 3 || (hits >= 2 && tr.distM < 5.0)
+        }.prefix(16)
+
+        let trailArr = egoTrailPoints.map { [$0.x, $0.z] }
+        return BEVMemoryMap(
+            headingDeg: egoHeadingDeg,
+            yawRateDegPerSec: dYawDeg / max(0.04, dt),
+            speedMps: egoForwardSpeedMps,
+            egoTrail: trailArr,
+            obstacles: Array(confirmedTracks)
+        )
     }
 
     // MARK: - Step 0: Class-Agnostic NMS & Ego Vehicle Isolation
@@ -394,7 +729,7 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         return (iw * ih) / areaS
     }
 
-    private func filterYoloAndFindEgo(_ rawObjs: [DetectedSceneObject]) -> ((Double, Double, Double, Double), [CleanYolo]) {
+    private func filterYoloAndFindEgo(_ rawObjs: [DetectedSceneObject], now: TimeInterval, sem64: [UInt8]? = nil, isDriving: Bool = false) -> ((Double, Double, Double, Double)?, (Double, Double, Double, Double)?, [CleanYolo]) {
         var cleaned: [CleanYolo] = []
         cleaned.reserveCapacity(rawObjs.count)
         for o in rawObjs {
@@ -406,11 +741,31 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             let y2 = min(1.0, y1 + o.h)
             let w = x2 - x1
             let h = y2 - y1
-            guard w >= 0.022 && h >= 0.025 else { continue }
+            guard w >= 0.016 && h >= 0.018 else { continue }
             let cx = 0.5 * (x1 + x2)
             let cy = 0.5 * (y1 + y2)
             // Reject minimap false positives
             if cx < 0.245 && cy > 0.69 { continue }
+            // Semantic sanity veto: reject giant edge-touching building facades misclassified by YOLO as BUS/TRUCK!
+            if (lbl == "bus" || lbl == "truck") && w >= 0.28 && h >= 0.36 && (x1 <= 0.03 || x2 >= 0.97), let sem = sem64 {
+                let sx0 = max(0, min(63, Int(x1 * 64.0)))
+                let sx1 = max(sx0 + 1, min(64, Int(x2 * 64.0)))
+                let sy0 = max(0, min(63, Int(y1 * 64.0)))
+                let sy1 = max(sy0 + 1, min(64, Int(y2 * 64.0)))
+                var bldgCnt = 0, vehCnt = 0, tot = 0
+                for sy in sy0..<sy1 {
+                    let row = sy * 64
+                    for sx in sx0..<sx1 {
+                        let c = sem[row + sx]
+                        tot += 1
+                        if c == 0 || c == 1 || c == 25 || c == 48 { bldgCnt += 1 }
+                        else if c == 20 || c == 80 || c == 83 || c == 102 { vehCnt += 1 }
+                    }
+                }
+                if tot > 12 && Double(bldgCnt) / Double(tot) >= 0.52 && Double(vehCnt) / Double(tot) < 0.12 {
+                    continue
+                }
+            }
             cleaned.append(CleanYolo(label: lbl, conf: o.confidence, x1: x1, y1: y1, x2: x2, y2: y2, cx: cx, cy: cy, w: w, h: h))
         }
 
@@ -430,31 +785,99 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             if !dup { kept.append(cand) }
         }
 
-        // Identify player's own 3rd-person vehicle (lower-center anchor)
-        var egoIdx = -1
-        var bestScore = Double.greatestFiniteMagnitude
+        // 1. Identify & exclude player's own 3rd-person protagonist body FIRST (on-foot over-the-shoulder view).
+        //    Whenever the player exits a vehicle and is visible standing/walking on foot, IMMEDIATELY clear any stale car mask!
+        var selfPersonIdx = -1
+        var bestPersonScore = Double.greatestFiniteMagnitude
         for (i, d) in kept.enumerated() {
-            guard Self.vehicleLabels.contains(d.label) else { continue }
-            if d.cx >= 0.34 && d.cx <= 0.66 && d.y2 >= 0.74 && d.y1 >= 0.42 && d.y1 <= 0.68 && d.w >= 0.11 && d.w <= 0.48 {
-                let distC = abs(d.cx - 0.50) + 0.5 * abs(d.y2 - 0.84)
-                if distC < bestScore {
-                    bestScore = distC
-                    egoIdx = i
+            guard d.label == "person" else { continue }
+            if d.cx >= 0.16 && d.cx <= 0.72 && d.y2 >= 0.70 && d.h >= 0.26 && d.y1 >= 0.16 && d.y1 <= 0.68 {
+                let distC = abs(d.cx - 0.42) + 0.6 * abs(d.y2 - 0.94) - d.h * 0.35
+                if distC < bestPersonScore {
+                    bestPersonScore = distC
+                    selfPersonIdx = i
                 }
             }
         }
-        if egoIdx >= 0 {
-            let eb = kept.remove(at: egoIdx)
-            let a = (frameCount > 0) ? 0.45 : 1.0
-            prevEgoBox = (
-                a * eb.x1 + (1.0 - a) * prevEgoBox.0,
-                a * eb.y1 + (1.0 - a) * prevEgoBox.1,
-                a * eb.x2 + (1.0 - a) * prevEgoBox.2,
-                a * eb.y2 + (1.0 - a) * prevEgoBox.3
-            )
+        if selfPersonIdx >= 0 {
+            let pb = kept.remove(at: selfPersonIdx)
+            let nextBox = (pb.x1, pb.y1, pb.x2, pb.y2)
+            if let old = prevEgoPersonBox, (now - lastEgoPersonSeenAt) <= 0.75 {
+                let a = 0.55
+                prevEgoPersonBox = (
+                    a * nextBox.0 + (1.0 - a) * old.0,
+                    a * nextBox.1 + (1.0 - a) * old.1,
+                    a * nextBox.2 + (1.0 - a) * old.2,
+                    a * nextBox.3 + (1.0 - a) * old.3
+                )
+            } else {
+                prevEgoPersonBox = nextBox
+            }
+            lastEgoPersonSeenAt = now
+            // Player is visibly on foot -> immediately clear own-vehicle mask!
+            prevEgoCarBox = nil
+            lastEgoCarSeenAt = 0
+        } else if (now - lastEgoPersonSeenAt) > 0.75 {
+            prevEgoPersonBox = nil
         }
-        let others = kept.filter { boxOverlapRatio(($0.x1, $0.y1, $0.x2, $0.y2), prevEgoBox) < 0.55 }
-        return (prevEgoBox, others)
+
+        // 2. Identify player's own 3rd-person vehicle ONLY when actively driving AND no walking protagonist is visible.
+        //    When `!isDriving` (player stepped out of car) OR YOLO stops seeing the own car for >0.65s, clear `prevEgoCarBox`!
+        if !isDriving || selfPersonIdx >= 0 || prevEgoPersonBox != nil {
+            prevEgoCarBox = nil
+            lastEgoCarSeenAt = 0
+        } else {
+            var egoIdx = -1
+            var bestScore = Double.greatestFiniteMagnitude
+            for (i, d) in kept.enumerated() {
+                guard Self.vehicleLabels.contains(d.label) else { continue }
+                if d.cx >= 0.28 && d.cx <= 0.72 && d.y2 >= 0.72 && d.y1 >= 0.36 && d.y1 <= 0.72 && d.w >= 0.11 && d.w <= 0.62 {
+                    let distC = abs(d.cx - 0.50) + 0.5 * abs(d.y2 - 0.85)
+                    if distC < bestScore {
+                        bestScore = distC
+                        egoIdx = i
+                    }
+                }
+            }
+            if egoIdx >= 0 {
+                let eb = kept.remove(at: egoIdx)
+                let nextCar = (eb.x1, eb.y1, eb.x2, eb.y2)
+                if let oldCar = prevEgoCarBox, (now - lastEgoCarSeenAt) <= 0.65 {
+                    let a = 0.48
+                    prevEgoCarBox = (
+                        a * nextCar.0 + (1.0 - a) * oldCar.0,
+                        a * nextCar.1 + (1.0 - a) * oldCar.1,
+                        a * nextCar.2 + (1.0 - a) * oldCar.2,
+                        a * nextCar.3 + (1.0 - a) * oldCar.3
+                    )
+                } else {
+                    prevEgoCarBox = nextCar
+                }
+                lastEgoCarSeenAt = now
+                // Actively driving own vehicle -> clear any stale on-foot protagonist body mask
+                prevEgoPersonBox = nil
+                lastEgoPersonSeenAt = 0
+            } else if (now - lastEgoCarSeenAt) > 0.65 {
+                prevEgoCarBox = nil
+                lastEgoCarSeenAt = 0
+            }
+        }
+
+        let activeEgoCar = prevEgoCarBox
+        let activeSelfPerson = prevEgoPersonBox
+        let others = kept.filter { d in
+            let box = (d.x1, d.y1, d.x2, d.y2)
+            // Only suppress duplicate detections of ego's OWN active driving car OR seated driver inside it!
+            if let ec = activeEgoCar {
+                let egoW = max(0.15, ec.2 - ec.0)
+                let isSameScaleOwnCar = (d.w >= egoW * 0.55) && (d.y2 >= ec.3 - 0.14)
+                let isDriverInsideOwnCar = (d.label == "person") && boxOverlapRatio(box, ec) >= 0.70
+                if (isSameScaleOwnCar && boxOverlapRatio(box, ec) >= 0.55) || isDriverInsideOwnCar { return false }
+            }
+            if let sp = activeSelfPerson, d.y2 >= sp.3 - 0.14 && boxOverlapRatio(box, sp) >= 0.40 { return false }
+            return true
+        }
+        return (activeEgoCar, activeSelfPerson, others)
     }
 
     // MARK: - Step 1: Theil-Sen Ground Plane Regression + Flat-Wall Check
@@ -478,7 +901,8 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         depth: [Float],
         hudMask: [Bool],
         egoMask: [Bool],
-        yoloMask: [Bool]
+        yoloMask: [Bool],
+        sem64: [UInt8]? = nil
     ) -> (dGround1D: [Float], yHorizon: Double, isFlatWall: Bool) {
         let dw = Self.gridW, dh = Self.gridH
 
@@ -505,11 +929,11 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         midVals.reserveCapacity((midY1 - farY1) * (farX1 - farX0))
         for y in farY0..<farY1 {
             let row = y * dw
-            for x in farX0..<farX1 { farVals.append(depth[row + x]) }
+            for x in farX0..<farX1 where !egoMask[row + x] { farVals.append(depth[row + x]) }
         }
         for y in farY1..<midY1 {
             let row = y * dw
-            for x in farX0..<farX1 { midVals.append(depth[row + x]) }
+            for x in farX0..<farX1 where !egoMask[row + x] { midVals.append(depth[row + x]) }
         }
         let farMed = percentile(farVals, p: 0.50)
         let midMed = percentile(midVals, p: 0.50)
@@ -541,24 +965,43 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             }
         }
 
-        // Sample road lower envelope (22nd percentile) across y in [0.50 .. 0.90]
+        // Sample road lower envelope (20th percentile) across y in [0.48 .. 0.90]:
+        // When ADE20K sem64 is available, prioritize true road/sidewalk/ground pixels so roadside walls & parked cars
+        // on narrow city streets NEVER pull the ground plane upward and hide real road obstacles!
         var ysFit: [Double] = []
         var dsFit: [Double] = []
         let xLo = Int(Double(dw) * 0.22), xHi = Int(Double(dw) * 0.84)
+        let xCenterLo = Int(Double(dw) * 0.30), xCenterHi = Int(Double(dw) * 0.72)
+        var semGroundBuf: [Float] = []
         var validBuf: [Float] = []
-        validBuf.reserveCapacity(xHi - xLo)
-        for r in Int(Double(dh) * 0.50)..<Int(Double(dh) * 0.90) {
+        semGroundBuf.reserveCapacity(xHi - xLo)
+        validBuf.reserveCapacity(xCenterHi - xCenterLo)
+        for r in Int(Double(dh) * 0.48)..<Int(Double(dh) * 0.90) {
+            semGroundBuf.removeAll(keepingCapacity: true)
             validBuf.removeAll(keepingCapacity: true)
             let base = r * dw
+            let sy = min(63, (r * 64) / dh)
+            let sRow = sy * 64
             for x in xLo..<xHi {
                 let idx = base + x
                 if !hudMask[idx] && !egoMask[idx] && !yoloMask[idx] {
-                    validBuf.append(depth[idx])
+                    if let sem = sem64 {
+                        let c = sem[sRow + min(63, (x * 64) / dw)]
+                        if c == 6 || c == 11 || c == 52 || c == 9 || c == 13 {
+                            semGroundBuf.append(depth[idx])
+                        }
+                    }
+                    if x >= xCenterLo && x < xCenterHi {
+                        validBuf.append(depth[idx])
+                    }
                 }
             }
-            if validBuf.count >= 18 {
+            if semGroundBuf.count >= 12 {
                 ysFit.append(Double(r) / Double(dh))
-                dsFit.append(percentile(validBuf, p: 0.22))
+                dsFit.append(percentile(semGroundBuf, p: 0.22))
+            } else if validBuf.count >= 14 {
+                ysFit.append(Double(r) / Double(dh))
+                dsFit.append(percentile(validBuf, p: 0.18))
             }
         }
 
@@ -622,7 +1065,8 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
     }
 
     private func projectLateralM(cxNorm: Double, distM: Double) -> Double {
-        return (cxNorm - 0.50) * 2.0 * 0.60 * (distM + 5.0)
+        let cfg = BEVTuningStore.shared.current
+        return (cxNorm - 0.50) * cfg.pinholeScale * (distM + cfg.cameraOffsetM)
     }
 
     private func extractObstacles(
@@ -632,8 +1076,10 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         isFlatWall: Bool,
         hudMask: [Bool],
         egoMask: [Bool],
-        yoloObjs: [CleanYolo]
-    ) -> ([FSDDetectedObstacle], [Bool]) {
+        yoloObjs: [CleanYolo],
+        yoloPropHints: [(label: String, x1: Double, y1: Double, x2: Double, y2: Double)] = [],
+        sem64: [UInt8]? = nil
+    ) -> ([FSDDetectedObstacle], [Bool], [UInt8]) {
         let dw = Self.gridW, dh = Self.gridH
         let total = dw * dh
         var residual = [Float](repeating: 0, count: total)
@@ -651,13 +1097,17 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
 
         var obstacles: [FSDDetectedObstacle] = []
         var obsMask = [Bool](repeating: false, count: total)
+        // Per-pixel semantic obstacle class map for the live 214x120 Obstacle Mask visualization:
+        // 0=free, 1=immovable wall (red), 2=movable/breakable prop (orange), 3=dynamic vehicle (green), 4=pedestrian (yellow)
+        var obsClassMap = [UInt8](repeating: 0, count: total)
         var yoloBoxesKept: [(Double, Double, Double, Double)] = []
         var nextId = 1
         var newTracks: [(cx: Double, y2: Double, area: Double)] = []
 
-        // 2a. YOLO11n Dynamic Obstacles enriched with DepthAnythingV2 distance + looming TTC
+        // 2a. YOLO Dynamic Obstacles enriched with DepthAnythingV2 + Pinhole Vehicle-Width Distance + Looming TTC
         for yo in yoloObjs {
-            guard yo.y2 >= 0.44 && yo.y1 <= 0.88 else { continue }
+            // Allow mid/far road traffic & uphill intersections down to y2 >= 0.33 (rescues real oncoming/parked cars!)
+            guard yo.y2 >= 0.33 && yo.y1 <= 0.94 else { continue }
             let bx0 = max(0, Int(yo.x1 * Double(dw)))
             let bx1 = min(dw, Int(yo.x2 * Double(dw)))
             let by0 = max(0, Int(yo.y1 * Double(dh)))
@@ -675,8 +1125,17 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
                 for x in cx0..<cx1 { patchD.append(depth[row + x]) }
             }
             let dObs = patchD.isEmpty ? 0.15 : percentile(patchD, p: 0.68)
-            let distM = estimateDistanceM(dObs: dObs, yBottom: yo.y2, yHorizon: yHorizon, isWall: false)
-            guard distM <= 32.0 else { continue }
+            var distM = estimateDistanceM(dObs: dObs, yBottom: yo.y2, yHorizon: yHorizon, isWall: false)
+            // Pinhole physical-width fusion for vehicles: prevents low relative depth on distant cars from inflating
+            // a real 14m sedan (w=9%) into 40m and getting dropped!
+            if Self.vehicleLabels.contains(yo.label) && yo.w >= 0.045 {
+                let physW = (yo.label == "truck" || yo.label == "bus") ? 2.55 : (yo.label == "motorcycle" || yo.label == "bicycle" ? 0.85 : 1.90)
+                let zWidth = max(2.2, min(36.0, (physW / (yo.w * 1.15)) - 3.2))
+                if zWidth < distM {
+                    distM = 0.52 * distM + 0.48 * zWidth
+                }
+            }
+            guard distM <= 40.0 else { continue }
 
             let area = yo.w * yo.h
             var ttcS: Double? = nil
@@ -692,15 +1151,40 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             }
             newTracks.append((cx: yo.cx, y2: yo.y2, area: area))
 
+            let isVehClass = Self.vehicleLabels.contains(yo.label)
+            let isPedClass = (yo.label == "person")
+            let maskCode: UInt8 = isVehClass ? 3 : (isPedClass ? 4 : 2)
             for y in by0..<by1 {
                 let row = y * dw
-                for x in bx0..<bx1 { obsMask[row + x] = true }
+                for x in bx0..<bx1 {
+                    let k = row + x
+                    if !hudMask[k] && !egoMask[k] {
+                        obsMask[k] = true
+                        obsClassMap[k] = maskCode
+                    }
+                }
             }
-            yoloBoxesKept.append((yo.x1, yo.y1, yo.x2, yo.y2))
+            // Only suppress structural Depth walls under actual vehicles/pedestrians — keep Depth+YOLO fusion for movable props!
+            if isVehClass || isPedClass {
+                yoloBoxesKept.append((yo.x1, yo.y1, yo.x2, yo.y2))
+            }
 
             let latM = projectLateralM(cxNorm: yo.cx, distM: distM)
-            let widthM = max(0.8, min(4.2, yo.w * 1.2 * (distM + 5.0)))
+            let rawW = yo.w * 1.20 * (distM + 5.0)
             let lblUpper = (yo.label == "motorcycle") ? "BIKE" : yo.label.uppercased()
+            let widthM: Double
+            switch lblUpper {
+            case "PERSON":
+                widthM = max(0.55, min(0.95, rawW))
+            case "BIKE", "BICYCLE":
+                widthM = max(0.65, min(1.15, rawW))
+            case "CAR":
+                widthM = max(1.65, min(2.35, rawW))
+            case "TRUCK", "BUS":
+                widthM = max(2.25, min(3.30, rawW))
+            default:
+                widthM = max(0.70, min(3.80, rawW))
+            }
             obstacles.append(FSDDetectedObstacle(
                 id: nextId,
                 source: "YOLO+DEPTH",
@@ -719,27 +1203,62 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         }
         prevYoloTracks = newTracks
 
-        // 2b. DepthAnythingV2 Structural Obstacles (pillars, walls, barriers, poles, missed vans)
-        var structBin = [UInt8](repeating: 0, count: total)
-        let yTopLim = Int(Double(dh) * 0.18)
-        let yBotLim = Int(Double(dh) * 0.87)
+        // 2b. Semantic-Depth Fused Road Obstacles (walls, buildings, fences, guardrails, poles, signs, bollards, trees, missed cars!)
+        // Keeps thin poles & low roadside barriers intact (zero morphOpen erosion on semantic-confirmed obstacle pixels!)
+        // while tightening noise thresholds on confirmed open asphalt road pixels so dry open lanes stay clean!
+        var rawStructBin = [UInt8](repeating: 0, count: total)
+        var semStructBin = [UInt8](repeating: 0, count: total)
+        let yTopLim = Int(Double(dh) * 0.16)
+        let yBotLim = Int(Double(dh) * 0.95)
         for r in yTopLim..<yBotLim {
             let yn = Double(r) / Double(dh)
-            let threshR: Float = (yn < yHorizon) ? 0.13 : 0.11
-            let threshD: Float = (yn < yHorizon) ? 0.22 : 0.21
+            let baseR: Float = (yn < yHorizon) ? 0.105 : 0.085
+            let baseD: Float = (yn < yHorizon) ? 0.19 : 0.18
             let row = r * dw
+            let sy = min(63, (r * 64) / dh)
+            let sRow = sy * 64
             for c in 0..<dw {
                 let idx = row + c
-                if residual[idx] >= threshR && depth[idx] >= threshD && !hudMask[idx] && !egoMask[idx] {
-                    structBin[idx] = 1
+                guard !hudMask[idx] && !egoMask[idx] else { continue }
+                let res = residual[idx]
+                let dVal = depth[idx]
+                if let sem = sem64 {
+                    let cls = sem[sRow + min(63, (c * 64) / dw)]
+                    let isSemObs = (cls == 0 || cls == 1 || cls == 4 || cls == 25 || cls == 32
+                        || cls == 34 || cls == 38 || cls == 43 || cls == 48 || cls == 72
+                        || cls == 87 || cls == 93 || cls == 20 || cls == 80 || cls == 83 || cls == 102)
+                    let isSemGroundOrSky = (cls == 2 || cls == 6 || cls == 11 || cls == 52)
+                    if isSemObs {
+                        // Semantic-corroborated road obstacle: catch walls, fences, signs, poles & parked cars much earlier!
+                        let semThreshR: Float = (cls == 32 || cls == 38 || cls == 43 || cls == 87 || cls == 93) ? 0.045 : 0.058
+                        let semThreshD: Float = (cls == 0 || cls == 1 || cls == 48) ? 0.135 : 0.145
+                        if res >= semThreshR && dVal >= semThreshD {
+                            semStructBin[idx] = 1
+                        }
+                    } else if isSemGroundOrSky {
+                        // Confirmed open asphalt / sky -> stricter threshold to prevent phantom road obstacles
+                        if res >= 0.14 && dVal >= 0.24 {
+                            rawStructBin[idx] = 1
+                        }
+                    } else {
+                        if res >= baseR && dVal >= baseD {
+                            rawStructBin[idx] = 1
+                        }
+                    }
+                } else {
+                    if res >= baseR && dVal >= baseD {
+                        rawStructBin[idx] = 1
+                    }
                 }
             }
         }
 
-        // Suppress pixels within 2px dilation of YOLO detections
+        // Suppress pixels within 2px dilation of YOLO detections so dynamic cars don't double-trigger as red walls
         for y in 0..<dh {
             let y0 = max(0, y - 2), y1 = min(dh - 1, y + 2)
-            for x in 0..<dw where structBin[y * dw + x] != 0 {
+            for x in 0..<dw {
+                let idx = y * dw + x
+                guard rawStructBin[idx] != 0 || semStructBin[idx] != 0 else { continue }
                 let x0 = max(0, x - 2), x1 = min(dw - 1, x + 2)
                 var hitYolo = false
                 outer: for yy in y0...y1 {
@@ -748,13 +1267,23 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
                         if obsMask[rr + xx] { hitYolo = true; break outer }
                     }
                 }
-                if hitYolo { structBin[y * dw + x] = 0 }
+                if hitYolo {
+                    rawStructBin[idx] = 0
+                    semStructBin[idx] = 0
+                }
             }
         }
 
-        // Morphological open (3x3) + close (5x7)
-        structBin = morphOpen(structBin, w: dw, h: dh, rx: 1, ry: 1)
-        structBin = morphClose(structBin, w: dw, h: dh, rx: 2, ry: 3)
+        // Only erode pure-depth rawStructBin; preserve thin poles/bollards/fences in semStructBin with close-only!
+        rawStructBin = morphOpen(rawStructBin, w: dw, h: dh, rx: 1, ry: 1)
+        rawStructBin = morphClose(rawStructBin, w: dw, h: dh, rx: 2, ry: 3)
+        semStructBin = morphClose(semStructBin, w: dw, h: dh, rx: 1, ry: 2)
+        var structBin = [UInt8](repeating: 0, count: total)
+        for i in 0..<total {
+            if rawStructBin[i] != 0 || semStructBin[i] != 0 {
+                structBin[i] = 1
+            }
+        }
 
         // Connected components (8-connected BFS) + lightweight row-envelope polygon contour
         var labels = [Int32](repeating: 0, count: total)
@@ -772,10 +1301,12 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             queue.append(startIdx)
             var qHead = 0
             var minX = dw, maxX = 0, minY = dh, maxY = 0
+            var semHits = 0
             while qHead < queue.count {
                 let cur = queue[qHead]
                 qHead += 1
                 pixels.append(cur)
+                if semStructBin[cur] != 0 { semHits += 1 }
                 let cy = cur / dw
                 let cx = cur - cy * dw
                 if cx < minX { minX = cx }
@@ -797,30 +1328,38 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             }
 
             let areaPx = pixels.count
-            guard areaPx >= 48 else { continue }
+            let hasSemSupport = (Double(semHits) >= Double(areaPx) * 0.35)
+            guard areaPx >= (hasSemSupport ? 22 : 40) else { continue }
             let x1 = Double(minX) / Double(dw)
             let y1 = Double(minY) / Double(dh)
             let x2 = Double(maxX + 1) / Double(dw)
             let y2 = Double(maxY + 1) / Double(dh)
-            // Ground-contact filter: reject floating ceilings/sky/canopies
-            guard y2 >= 0.51 && y2 <= 0.90 else { continue }
-            guard (x2 - x1) >= 0.025 && (y2 - y1) >= 0.065 else { continue }
+            // Ground-contact filter: include mid-distance roadside walls (y2 >= 0.44) & close poles/bollards (y2 <= 0.96)!
+            guard y2 >= 0.44 && y2 <= 0.96 else { continue }
+            guard (x2 - x1) >= (hasSemSupport ? 0.015 : 0.024) && (y2 - y1) >= (hasSemSupport ? 0.038 : 0.058) else { continue }
             if x2 < 0.27 && y1 > 0.60 { continue }
             if yoloBoxesKept.contains(where: { boxOverlapRatio((x1, y1, x2, y2), $0) > 0.42 }) { continue }
 
             var compD: [Float] = []
             compD.reserveCapacity(areaPx)
             var rSum: Double = 0
+            var semVotes: [UInt8: Int] = [:]
             for idx in pixels {
                 compD.append(depth[idx])
                 rSum += Double(residual[idx])
+                if let sem = sem64 {
+                    let py = idx / dw
+                    let px = idx - py * dw
+                    let cls = sem[min(63, (py * 64) / dh) * 64 + min(63, (px * 64) / dw)]
+                    semVotes[cls, default: 0] += 1
+                }
             }
             let dObs = percentile(compD, p: 0.72)
             let rMean = rSum / Double(areaPx)
-            guard rMean >= 0.11 && dObs >= 0.24 else { continue }
+            guard rMean >= (hasSemSupport ? 0.055 : 0.095) && dObs >= (hasSemSupport ? 0.145 : 0.22) else { continue }
 
             let distM = estimateDistanceM(dObs: dObs, yBottom: y2, yHorizon: yHorizon, isWall: false)
-            guard distM <= 26.0 else { continue }
+            guard distM <= 30.0 else { continue }
 
             // Build crisp 10-vertex row-envelope contour (left edge top->bottom, right edge bottom->top)
             let contour = buildRowEnvelopeContour(pixels: pixels, minY: minY, maxY: maxY, dw: dw, dh: dh)
@@ -829,29 +1368,78 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             let bh = y2 - y1
             let aspect = bh / max(1e-4, bw)
             let cx = 0.5 * (x1 + x2)
+            let domSem = semVotes.max(by: { $0.value < $1.value })?.key
+
+            // Requirement #5: Depth detects ALL walls/obstacles; YOLO + ADE20K classifies WHAT that obstacle is
+            // into MOVABLE/BREAKABLE (e.g. fence/barrier/sign/pole/bench/hydrant/plant -> Orange) vs IMMOVABLE WALL (Red)!
+            let matchedYoloProp = yoloPropHints.first { hp in
+                boxOverlapRatio((hp.x1, hp.y1, hp.x2, hp.y2), (x1, y1, x2, y2)) >= 0.25
+                    || boxOverlapRatio((x1, y1, x2, y2), (hp.x1, hp.y1, hp.x2, hp.y2)) >= 0.25
+            }
+            let isMovableSem: Bool = {
+                guard let ds = domSem else { return false }
+                return ds == 32 || ds == 38 || ds == 43 || ds == 87 || ds == 93 || ds == 19 || ds == 69 || ds == 17 || ds == 138
+            }()
             let sLabel: String
-            if aspect >= 1.85 && y1 < 0.38 {
-                sLabel = "PILLAR"
+            let isMovableProp: Bool
+            if let yp = matchedYoloProp {
+                isMovableProp = true
+                switch yp.label {
+                case "bench", "chair", "dining table": sLabel = "BENCH/可移"
+                case "fire hydrant": sLabel = "HYDRANT/可移"
+                case "parking meter", "stop sign", "traffic light": sLabel = "SIGN/可移"
+                case "potted plant": sLabel = "PLANT/可移"
+                default: sLabel = "FENCE/可移"
+                }
+            } else if hasSemSupport, let ds = domSem {
+                switch ds {
+                case 20, 80, 83, 102:
+                    isMovableProp = false; sLabel = "CAR/OBS"
+                case 32, 38:
+                    isMovableProp = true; sLabel = "FENCE/圍欄"
+                case 43:
+                    isMovableProp = true; sLabel = "SIGN/可移"
+                case 87, 93:
+                    isMovableProp = true; sLabel = "POLE/可移"
+                case 19, 69, 17, 138:
+                    isMovableProp = true; sLabel = "PROP/可移"
+                case 4, 72:
+                    isMovableProp = false; sLabel = "TREE"
+                case 0, 1, 25, 48:
+                    isMovableProp = false
+                    sLabel = (aspect >= 1.9 && bw < 0.12) ? "PILLAR" : "WALL"
+                default:
+                    isMovableProp = isMovableSem
+                    sLabel = (aspect >= 1.9 && bw < 0.10) ? "POLE/可移" : "WALL"
+                }
+            } else if aspect >= 1.85 && y1 < 0.38 {
+                isMovableProp = false; sLabel = "PILLAR"
             } else if aspect >= 2.2 && bw < 0.08 {
-                sLabel = "POLE"
+                isMovableProp = true; sLabel = "POLE/可移"
             } else if bw >= 0.22 && bh >= 0.18 && y1 < 0.42 {
-                sLabel = "WALL"
+                isMovableProp = false; sLabel = "WALL"
             } else if bh < 0.14 && (cx < 0.30 || cx > 0.70) {
-                sLabel = "CURB/BARRIER"
+                isMovableProp = true; sLabel = "BARRIER/圍欄"
             } else if bw >= 0.13 && bh >= 0.15 && y2 >= 0.64 {
-                sLabel = "VEHICLE/OBS"
+                isMovableProp = false; sLabel = "VEHICLE/OBS"
             } else {
-                sLabel = "BARRIER"
+                isMovableProp = false; sLabel = "WALL"
+            }
+            let compCode: UInt8 = isMovableProp ? 2 : 1
+            for idx in pixels {
+                if !hudMask[idx] && !egoMask[idx] && obsClassMap[idx] < 3 {
+                    obsClassMap[idx] = compCode
+                }
             }
 
             for idx in pixels { obsMask[idx] = true }
             let latM = projectLateralM(cxNorm: cx, distM: distM)
-            let widthM = max(0.6, min(6.5, bw * 1.15 * (distM + 4.8)))
+            let widthM = max(0.55, min(6.5, bw * 1.15 * (distM + 4.8)))
             obstacles.append(FSDDetectedObstacle(
                 id: nextId,
-                source: "DEPTH_STRUCT",
+                source: hasSemSupport ? "SEM+DEPTH" : "DEPTH_STRUCT",
                 label: sLabel,
-                confidence: min(0.96, 0.55 + rMean * 1.3),
+                confidence: min(0.96, (hasSemSupport ? 0.65 : 0.55) + rMean * 1.3),
                 x1: x1, y1: y1, x2: x2, y2: y2,
                 contour: contour,
                 distM: distM,
@@ -885,7 +1473,13 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
             if !alreadyCenterWall {
                 for y in wy0..<wy1 {
                     let row = y * dw
-                    for x in wx0..<wx1 { obsMask[row + x] = true }
+                    for x in wx0..<wx1 {
+                        let k = row + x
+                        if !hudMask[k] && !egoMask[k] {
+                            obsMask[k] = true
+                            if obsClassMap[k] == 0 { obsClassMap[k] = 1 }
+                        }
+                    }
                 }
                 obstacles.append(FSDDetectedObstacle(
                     id: nextId,
@@ -905,8 +1499,82 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         }
 
         obstacles.sort { $0.distM < $1.distM }
-        if obstacles.count > 8 { obstacles = Array(obstacles.prefix(8)) }
-        return (obstacles, obsMask)
+        if obstacles.count > 12 { obstacles = Array(obstacles.prefix(12)) }
+        return (obstacles, obsMask, obsClassMap)
+    }
+
+    /// Renders a crisp 214x120 color-coded Obstacle Classification Mask CGImage (<0.15ms):
+    /// - Crimson Red: Immovable Wall / Building / Pillar (Depth-detected, NOT YOLO-dependent)
+    /// - Vivid Orange: Movable / Breakable Obstacle (Fence / Barrier / Sign / Pole / Bench — Depth + YOLO/ADE20K classified)
+    /// - Vivid Green: Other Vehicles (YOLO+Depth)
+    /// - Vivid Yellow: Pedestrians / Police (YOLO+Depth)
+    /// - Sky Blue: Water (ADE20K)
+    /// - Muted Cyan-Teal: Excluded Self / Own Driving Vehicle (`egoMask`)
+    /// - Dark Slate: Excluded Minimap HUD (`hudMask`)
+    private static func renderObstacleMaskCGImage(
+        classMap: [UInt8],
+        hudMask: [Bool],
+        egoMask: [Bool],
+        sem64: [UInt8]?
+    ) -> CGImage? {
+        let dw = Self.gridW, dh = Self.gridH
+        guard classMap.count == dw * dh else { return nil }
+        var rgba = [UInt8](repeating: 255, count: dw * dh * 4)
+        for y in 0..<dh {
+            let row = y * dw
+            let sRow = ((y * 64) / dh) * 64
+            for x in 0..<dw {
+                let i = row + x
+                let o = i * 4
+                if hudMask[i] {
+                    rgba[o] = 16; rgba[o + 1] = 22; rgba[o + 2] = 34; rgba[o + 3] = 255
+                    continue
+                }
+                if egoMask[i] {
+                    let isBorder = (x == 0 || x == dw - 1 || y == 0 || y == dh - 1
+                        || !egoMask[i - 1] || !egoMask[i + 1] || !egoMask[i - dw] || !egoMask[i + dw])
+                    if isBorder {
+                        rgba[o] = 56; rgba[o + 1] = 220; rgba[o + 2] = 240; rgba[o + 3] = 255
+                    } else {
+                        rgba[o] = 16; rgba[o + 1] = 68; rgba[o + 2] = 84; rgba[o + 3] = 255
+                    }
+                    continue
+                }
+                switch classMap[i] {
+                case 1:
+                    rgba[o] = 238; rgba[o + 1] = 44; rgba[o + 2] = 56; rgba[o + 3] = 255
+                case 2:
+                    rgba[o] = 255; rgba[o + 1] = 166; rgba[o + 2] = 28; rgba[o + 3] = 255
+                case 3:
+                    rgba[o] = 36; rgba[o + 1] = 212; rgba[o + 2] = 98; rgba[o + 3] = 255
+                case 4:
+                    rgba[o] = 250; rgba[o + 1] = 218; rgba[o + 2] = 36; rgba[o + 3] = 255
+                default:
+                    if let sem = sem64 {
+                        let c = sem[sRow + min(63, (x * 64) / dw)]
+                        if c == 21 || c == 26 || c == 60 || c == 109 || c == 113 || c == 128 {
+                            rgba[o] = 42; rgba[o + 1] = 165; rgba[o + 2] = 255; rgba[o + 3] = 255
+                            continue
+                        } else if c == 6 || c == 11 || c == 52 {
+                            rgba[o] = 18; rgba[o + 1] = 32; rgba[o + 2] = 42; rgba[o + 3] = 255
+                            continue
+                        }
+                    }
+                    rgba[o] = 10; rgba[o + 1] = 15; rgba[o + 2] = 26; rgba[o + 3] = 255
+                }
+            }
+        }
+        return rgba.withUnsafeMutableBytes { rawPtr in
+            guard let basePtr = rawPtr.baseAddress,
+                  let ctx = CGContext(
+                    data: basePtr,
+                    width: dw, height: dh,
+                    bitsPerComponent: 8, bytesPerRow: dw * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                  ) else { return nil }
+            return ctx.makeImage()
+        }
     }
 
     private func buildRowEnvelopeContour(pixels: [Int], minY: Int, maxY: Int, dw: Int, dh: Int) -> [[Double]] {
@@ -1152,7 +1820,8 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
 
         // 3d. Scan 12 horizontal bands y = 0.49 .. 0.87 (realistic wide GTA 6 third-person lane perspective)
         let ysNorm = Self.ysNorm
-        let egoCx = 0.5 * (prevEgoBox.0 + prevEgoBox.2)
+        let activeEgoAnchor = prevEgoCarBox ?? prevEgoPersonBox
+        let egoCx = activeEgoAnchor.map { 0.5 * ($0.0 + $0.2) } ?? 0.50
         // Expanded perspective half-width prior (~30% screen width at 1s lookahead y=0.56, ~68% at y=0.87 framing ego tires)
         let hwPrior = ysNorm.map { 0.074 + 0.68 * max(0.0, $0 - yHorizon) }
 
@@ -1200,7 +1869,7 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
                     if drivU8[k] != 0 { drivRow[c] = true }
                     if yellowPaint[k] { yelRow[c] = true }
                     if whitePaint[k] { whtRow[c] = true }
-                    if obsMask[k] || hudMask[k] { obsRow[c] = true }
+                    if obsMask[k] && !hudMask[k] { obsRow[c] = true }
                 }
             }
 
@@ -1335,22 +2004,23 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
         let ones = [Double](repeating: 1.0, count: 12)
         let midLin = weightedPolyFit1(xs: ysNorm, ys: rawMid, ws: ones)
         let midQuad = weightedPolyFit2(xs: ysNorm, ys: rawMid, ws: ones)
-        let clampedHW = (0..<12).map { max(hwPrior[$0] * 0.78, min(hwPrior[$0] * 1.55, 0.5 * (fitRX[$0] - fitLX[$0]))) }
+        let clampedHW = (0..<12).map { max(hwPrior[$0] * 0.55, min(hwPrior[$0] * 1.85, 0.5 * (fitRX[$0] - fitLX[$0]))) }
         let hwLin = weightedPolyFit1(xs: ysNorm, ys: clampedHW, ws: ones)
 
         var hwFit = [Double](repeating: 0, count: 12)
         for i in 0..<12 {
             let y = ysNorm[i]
             let midX = 0.70 * (midLin.0 * y + midLin.1) + 0.30 * (midQuad.0 * y * y + midQuad.1 * y + midQuad.2)
-            let hw = max(hwPrior[i] * 0.80, min(hwPrior[i] * 1.50, hwLin.0 * y + hwLin.1))
+            let hw = max(hwPrior[i] * 0.55, min(hwPrior[i] * 1.85, hwLin.0 * y + hwLin.1))
             hwFit[i] = hw
             fitLX[i] = max(0.02, min(0.84, midX - hw))
             fitRX[i] = max(fitLX[i] + 0.08, min(0.98, midX + hw))
         }
 
-        // Temporal EMA smoothing
+        // Temporal EMA smoothing (hot-tunable via config/bev_tuning.json)
+        let bevCfg = BEVTuningStore.shared.current
         if let pl = prevLeftX, let pr = prevRightX, pl.count == 12, pr.count == 12 {
-            let alpha = 0.36
+            let alpha = bevCfg.laneEmaAlpha
             for i in 0..<12 {
                 fitLX[i] = alpha * fitLX[i] + (1.0 - alpha) * pl[i]
                 fitRX[i] = alpha * fitRX[i] + (1.0 - alpha) * pr[i]
@@ -1365,8 +2035,21 @@ public final class FSDPerceptionEngine: @unchecked Sendable {
 
         let laneAimX = interp1D(x: 0.56, xs: ysNorm, ys: centerX)
         let laneAimOffset = max(-1.0, min(1.0, (laneAimX - 0.50) * 2.4))
+        // Pinhole-calibrated physical lane width from middle bands (hot-tunable via config/bev_tuning.json)
+        var pinholeWidthSum = 0.0
+        var pinholeCount = 0.0
+        for i in 2...8 where i < ysNorm.count {
+            let dy = max(0.032, ysNorm[i] - yHorizon)
+            let zGeom = max(2.0, min(28.0, (2.35 / dy) - 1.2))
+            let bandW = (fitRX[i] - fitLX[i]) * bevCfg.pinholeScale * (zGeom + bevCfg.cameraOffsetM)
+            pinholeWidthSum += bandW
+            pinholeCount += 1.0
+        }
+        let pinholeLaneW = pinholeCount > 0 ? (pinholeWidthSum / pinholeCount) : 4.2
         let widthRatio = (0..<12).map { hwFit[$0] / max(0.02, hwPrior[$0]) }.reduce(0, +) / 12.0
-        let laneWidthM = max(3.2, min(7.2, 4.2 * widthRatio))
+        let priorLaneW = 4.2 * widthRatio
+        let pw = bevCfg.pinholeWidthWeight
+        let laneWidthM = max(bevCfg.laneWidthMinM, min(bevCfg.laneWidthMaxM, pw * pinholeLaneW + (1.0 - pw) * priorLaneW))
 
         let paintScore = min(1.0, (Double(lVotes["YELLOW"] ?? 0) * 1.3 + Double(lVotes["WHITE"] ?? 0) + Double(rVotes["WHITE"] ?? 0) + 0.6 * Double((lVotes["CURB"] ?? 0) + (rVotes["CURB"] ?? 0))) / 14.0)
         let covScore = Double(roadCovHits) / 12.0

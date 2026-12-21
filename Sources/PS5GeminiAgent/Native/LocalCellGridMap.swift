@@ -1167,7 +1167,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
         yoloDetections: [(label: String, x: Double, y: Double, w: Double, h: Double, conf: Double)],
         isDriving: Bool,
         isWanted: Bool = false,
-        waterPhysicalAllowed: Bool = true,
+        waterPhysicalAllowed: Bool = false,
         nowTs: TimeInterval
     ) {
         let dW = 214, dH = 120
@@ -1277,9 +1277,37 @@ public final class LocalCellGridMap: @unchecked Sendable {
             }
 
             if isCar {
-                // Estimate orientation from box aspect ratio (wide side-view vs narrow rear/front view)
+                // Fine-grained DepthAnythingV2 left-vs-right slice slant estimation:
+                // Instead of treating the entire car as a single uniform distance, sample left-third vs right-third
+                // DepthAnythingV2 metric distances to recover the true continuous 3D vehicle orientation yaw!
                 let aspect = box.w / max(0.03, box.h)
-                let yaw = (aspect >= 1.65) ? (Double.pi * 0.5) : 0.0
+                var yaw: Double = (aspect >= 1.65) ? (Double.pi * 0.5) : 0.0
+                if hasDepth && box.w >= 0.07 {
+                    let yMid0 = max(0, min(dH - 1, Int((box.y + box.h * 0.30) * Double(dH))))
+                    let yMid1 = max(yMid0, min(dH - 1, Int((box.y + box.h * 0.75) * Double(dH))))
+                    let xL0 = max(0, min(dW - 1, Int((box.x + box.w * 0.12) * Double(dW))))
+                    let xL1 = max(xL0, min(dW - 1, Int((box.x + box.w * 0.36) * Double(dW))))
+                    let xR0 = max(0, min(dW - 1, Int((box.x + box.w * 0.64) * Double(dW))))
+                    let xR1 = max(xR0, min(dW - 1, Int((box.x + box.w * 0.88) * Double(dW))))
+                    var lVals: [Float] = []
+                    var rVals: [Float] = []
+                    for yy in yMid0...yMid1 {
+                        let rOff = yy * dW
+                        for xx in xL0...xL1 { lVals.append(depth214x120[rOff + xx]) }
+                        for xx in xR0...xR1 { rVals.append(depth214x120[rOff + xx]) }
+                    }
+                    if lVals.count >= 4 && rVals.count >= 4 {
+                        lVals.sort(); rVals.sort()
+                        let dLeftM = invDepthToDistM(lVals[(lVals.count * 65) / 100])
+                        let dRightM = invDepthToDistM(rVals[(rVals.count * 65) / 100])
+                        let spanLatM = max(0.8, box.w * 0.56 * distM * 2.0 * fovHalf)
+                        let slopeYaw = atan2(dRightM - dLeftM, spanLatM)
+                        // Continuous 3D yaw from DepthAnythingV2 slant (maps cleanly to angled parked/turning cars!)
+                        if abs(dRightM - dLeftM) >= 0.45 {
+                            yaw = (Double.pi * 0.5) - slopeYaw
+                        }
+                    }
+                }
                 let hl = (lbl == "truck" || lbl == "bus") ? 2.85 : 2.15
                 let hw = (lbl == "motorcycle") ? 0.48 : 0.96
                 // Use ego-compensated optical flow residual to keep truly parked cars LF-STATIC (0.0 m/s)

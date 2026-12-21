@@ -388,9 +388,10 @@ public final class DecisionTraceLogger: @unchecked Sendable {
            FileManager.default.fileExists(atPath: projectDir) {
             return URL(fileURLWithPath: projectDir, isDirectory: true)
         }
-        let defaultRepo = "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio"
-        if FileManager.default.fileExists(atPath: defaultRepo) {
-            return URL(fileURLWithPath: defaultRepo, isDirectory: true)
+        if let envRoot = ProcessInfo.processInfo.environment["PS5_STUDIO_ROOT"],
+           !envRoot.isEmpty,
+           FileManager.default.fileExists(atPath: envRoot) {
+            return URL(fileURLWithPath: envRoot, isDirectory: true)
         }
         return URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
     }

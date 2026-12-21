@@ -635,6 +635,31 @@ public final class SemanticEnvMap: @unchecked Sendable {
         let hasSem = (semClassMap64?.count == 64 * 64)
         let camOffsetM = isDriving ? 2.6 : 1.1
 
+        // Compute normalized [dMin, dMax] excluding bottom-left GTA 6 minimap HUD (x < 27%, y >= 65%)
+        var dMin: Float = .greatestFiniteMagnitude
+        var dMax: Float = -.greatestFiniteMagnitude
+        if hasDepth, let dArr = depth214 {
+            let mmX1 = Int(Double(dw) * 0.27)
+            let mmY0 = Int(Double(dh) * 0.65)
+            var yy = 0
+            while yy < dh {
+                let row = yy * dw
+                var xx = 0
+                while xx < dw {
+                    if !(yy >= mmY0 && xx < mmX1) {
+                        let v = dArr[row + xx]
+                        if v.isFinite {
+                            if v < dMin { dMin = v }
+                            if v > dMax { dMax = v }
+                        }
+                    }
+                    xx += 4
+                }
+                yy += 2
+            }
+        }
+        let dSpan: Double = (dMin.isFinite && dMax.isFinite && dMax > dMin) ? max(1e-4, Double(dMax - dMin)) : 1.0
+
         // 1. Dynamic Scavenger Mask + Metric Entity Extraction (People & Vehicles)
         var dynMask = [Bool](repeating: false, count: dw * dh)
         var detections: [PerceivedEntityDetection] = []
@@ -650,6 +675,8 @@ public final class SemanticEnvMap: @unchecked Sendable {
 
             let cx = box.x + box.w * 0.5
             let y2 = box.y + box.h
+            // Exclude bottom-left GTA minimap HUD false positives
+            if cx <= 0.27 && box.y >= 0.63 { continue }
             // Exclude protagonist's own body / own driving car at bottom-center (calibrated on real GTA 6 3rd-person FOV!)
             if isDriving && isVeh && abs(cx - 0.50) <= 0.22 && box.w >= 0.16 && y2 >= 0.68 && box.y >= 0.34 { continue }
             if !isDriving && isPed && abs(cx - 0.45) <= 0.22 && box.h >= 0.24 && y2 >= 0.68 { continue }
@@ -690,7 +717,8 @@ public final class SemanticEnvMap: @unchecked Sendable {
                 }
                 if !vals.isEmpty {
                     vals.sort()
-                    let med = max(0.05, min(0.98, Double(vals[vals.count / 2])))
+                    let rawMed = Double(vals[vals.count / 2])
+                    let med = max(0.05, min(0.98, (rawMed - Double(dMin)) / dSpan))
                     estDistM = max(1.4, min(34.0, (1.0 - med) * 30.0 + 1.8 - camOffsetM))
                 } else {
                     estDistM = isVeh ? max(2.0, min(32.0, 2.2 / max(0.06, box.w))) : max(1.5, min(26.0, 1.8 / max(0.06, box.h)))
@@ -744,12 +772,15 @@ public final class SemanticEnvMap: @unchecked Sendable {
             while yStep >= 24 {
                 let yNorm = (Double(yStep) + 0.5) / 64.0
                 let dy = min(dh - 1, max(0, Int(yNorm * Double(dh))))
+                // Hard-mask GTA 6 bottom-left minimap HUD (x <= 27%, y >= 65%) so left rays NEVER create phantom obstacles!
+                let isMinimapHUD = (xNorm <= 0.27 && yNorm >= 0.65)
                 let isSelfBody = !isDriving && xNorm >= 0.24 && xNorm <= 0.62 && yNorm >= 0.48
                 let isSelfCar = isDriving && xNorm >= 0.30 && xNorm <= 0.70 && yNorm >= 0.56
-                if !isSelfBody && !isSelfCar && !dynMask[dy * dw + dx] {
+                if !isMinimapHUD && !isSelfBody && !isSelfCar && !dynMask[dy * dw + dx] {
                     let estR: Double
                     if hasDepth, let dArr = depth214 {
-                        let dVal = max(0.05, min(0.98, Double(dArr[dy * dw + dx])))
+                        let rawD = Double(dArr[dy * dw + dx])
+                        let dVal = max(0.05, min(0.98, (rawD - Double(dMin)) / dSpan))
                         estR = max(0.8, min(34.0, (1.0 - dVal) * 30.0 + 1.8 - camOffsetM))
                     } else {
                         let t = max(0.04, (yNorm - 0.38) / 0.58)

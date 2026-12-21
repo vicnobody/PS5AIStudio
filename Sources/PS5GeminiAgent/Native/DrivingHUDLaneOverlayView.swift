@@ -203,14 +203,34 @@ struct DrivingHUDLaneOverlayView: View {
             cross.addLine(to: CGPoint(x: aimPt.x, y: aimPt.y + 14))
             ctx.stroke(cross, with: .color(Color(red: 0.22, green: 1.0, blue: 0.48).opacity(0.95)), lineWidth: 1.4)
 
-            // 7. Horizon reference ticks (left/right edges)
-            let hy = h * lane.yHorizon
+            // 7. Horizon reference line + Nav-Coupled Dark-Depth Aim Reticle
+            let hAim = model.lastANE.horizonAim
+            let hy = h * (hAim.available ? hAim.vHorizonNorm : lane.yHorizon)
             var hLine = Path()
             hLine.move(to: CGPoint(x: w * 0.03, y: hy))
-            hLine.addLine(to: CGPoint(x: w * 0.08, y: hy))
-            hLine.move(to: CGPoint(x: w * 0.92, y: hy))
             hLine.addLine(to: CGPoint(x: w * 0.97, y: hy))
-            ctx.stroke(hLine, with: .color(Color.cyan.opacity(0.45)), lineWidth: 1.2)
+            ctx.stroke(hLine, with: .color(Color.cyan.opacity(hAim.available ? 0.55 : 0.32)), style: StrokeStyle(lineWidth: 1.2, dash: [6, 5]))
+
+            if hAim.available {
+                let darkPt = CGPoint(x: w * hAim.aimXNorm, y: min(h * 0.72, hy + h * 0.055))
+                let darkCol: Color = hAim.imminentCollision
+                    ? Color(red: 1.0, green: 0.22, blue: 0.22)
+                    : (hAim.evadingVehicle ? Color(red: 1.0, green: 0.58, blue: 0.12) : Color(red: 0.08, green: 0.96, blue: 1.0))
+                var sightRay = Path()
+                sightRay.move(to: CGPoint(x: w * 0.50, y: h * 0.76))
+                sightRay.addLine(to: darkPt)
+                ctx.stroke(sightRay, with: .color(darkCol.opacity(0.65)), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: [5, 4]))
+
+                let dRing = Path(ellipseIn: CGRect(x: darkPt.x - 11, y: darkPt.y - 11, width: 22, height: 22))
+                ctx.stroke(dRing, with: .color(darkCol), lineWidth: 2.4)
+                ctx.fill(Path(ellipseIn: CGRect(x: darkPt.x - 3.5, y: darkPt.y - 3.5, width: 7, height: 7)), with: .color(darkCol))
+
+                let tagStr = hAim.evadingVehicle ? "EVADE CAR" : (hAim.navAligned ? "NAV×DARK" : "DARK AIM")
+                ctx.draw(
+                    Text(tagStr).font(.system(size: 8.5, weight: .black, design: .monospaced)).foregroundColor(darkCol),
+                    at: CGPoint(x: darkPt.x, y: max(12, darkPt.y - 17))
+                )
+            }
         }
         .frame(width: size.width, height: size.height)
     }

@@ -797,30 +797,68 @@ def hunt_true_physical_collisions_worker(vpath_str: str) -> List[Dict[str, Any]]
     return evs
 
 
-def verify_physical_water_referee(frame: np.ndarray) -> bool:
+def verify_physical_water_referee(frame: np.ndarray, is_driving: bool = False) -> bool:
     """
-    Strict Independent Physical Water Referee:
-      Veto ADE20K water hallucinations on shadowed asphalt/trees/city roads!
+    Strict Independent Physical Water Referee (100% parity with Swift OccupancyBEVMapper.evaluatePhysicalWaterReferee):
+      Vetoes ADE20K water hallucinations on shadowed asphalt, trees, bright cyan GPS navigation routes,
+      blue-painted vertical walls (including minimap bleed-through), loading/cutscene frames, and bridge roadways!
       Allows BEV Light-Blue Water ONLY when independently corroborated by:
-        1. GTA 6 Bottom-Left Minimap Water/Teal color (>= 8% of minimap), OR
-        2. Horizontal wave-ripple texture ratio gy/gx >= 2.25 with >= 3% minimap water, OR
-        3. Bright cyan swimming-pool water (>= 5% of lower frame).
+        1. GTA 6 Bottom-Left Minimap true bay/canal water tint (>= 14% with gy/gx >= 1.05, excluding cyan GPS lines & wall bleed), OR
+        2. Minimap canal water (>= 6%) corroborated by horizontal water-ripple ratio gy/gx >= 1.55, OR
+        3. Independent bright cyan swimming-pool water (>= 6% of lower viewport) with its OWN ripple gy/gx >= 1.70.
+      Additionally, while driving, bridge/waterfront asphalt ahead is vetoed unless the forward lane itself is water!
     """
     h, w = frame.shape[:2]
-    mm = frame[int(h * 0.72):int(h * 0.94), int(w * 0.03):int(w * 0.21)]
+    mm = frame[int(h * 0.74):int(h * 0.95), int(w * 0.02):int(w * 0.22)]
     mb, mg, mr = mm[:, :, 0].astype(np.float32), mm[:, :, 1].astype(np.float32), mm[:, :, 2].astype(np.float32)
-    mm_water = float(np.mean(((mb > mr + 8.0) & (mg > mr + 4.0)) | ((mb > mr + 12.0) & (mb > mg + 4.0))))
-    if mm_water >= 0.08:
-        return True
-    roi = frame[int(h * 0.55):int(h * 0.92), int(w * 0.55):int(w * 0.95)]
+    is_gps_cyan = ((mg >= 180.0) & (mb >= 160.0) & (mr <= 125.0)) | ((mg - mr >= 60.0) & (mb - mr >= 40.0) & (mg >= 140.0))
+    is_police_strobe = (mb >= 155.0) & (mr <= 85.0) & ((mb - mg) >= 24.0)
+    mm_sea = (
+        (~is_gps_cyan)
+        & (~is_police_strobe)
+        & (mb >= 115.0) & (mb <= 200.0)
+        & (mr >= 45.0) & (mr <= 136.0)
+        & (mg >= 100.0) & (mg <= 185.0)
+        & ((mb - mr) >= 42.0) & ((mg - mr) >= 26.0)
+        & (mb >= mg - 4.0)
+    )
+    mm_water = float(np.mean(mm_sea))
+
+    roi = frame[int(h * 0.52):int(h * 0.90), int(w * 0.24):int(w * 0.92)]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gx = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))))
-    gy = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))))
-    if (gy / max(0.1, gx)) >= 2.25 and mm_water >= 0.03:
-        return True
+    sobel_x = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    sobel_y = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    gy_gx = float(np.mean(sobel_y)) / max(0.1, float(np.mean(sobel_x)))
+
     rb, rg, rr = roi[:, :, 0].astype(np.float32), roi[:, :, 1].astype(np.float32), roi[:, :, 2].astype(np.float32)
-    cyan_pool = float(np.mean((rb > rr + 24.0) & (rg > rr + 12.0) & (rb > 110.0)))
-    return cyan_pool >= 0.05
+    pool_mask = (rb > rr + 34.0) & (rg > rr + 18.0) & (rb > 120.0) & (rg > 105.0) & (rr < 155.0)
+    pool_pct = float(np.mean(pool_mask))
+    pool_gy_gx = (
+        float(np.mean(sobel_y[pool_mask])) / max(0.1, float(np.mean(sobel_x[pool_mask])))
+        if int(np.sum(pool_mask)) > 150
+        else 0.0
+    )
+
+    allowed = False
+    if mm_water >= 0.14 and gy_gx >= 1.05:
+        allowed = True
+    elif mm_water >= 0.06 and gy_gx >= 1.55:
+        allowed = True
+    elif pool_pct >= 0.06 and pool_gy_gx >= 1.70:
+        allowed = True
+
+    if allowed and is_driving:
+        fwd = frame[int(h * 0.62):int(h * 0.90), int(w * 0.34):int(w * 0.66)]
+        fb, fg, fr = fwd[:, :, 0].astype(np.float32), fwd[:, :, 1].astype(np.float32), fwd[:, :, 2].astype(np.float32)
+        fwd_blue = float(np.mean((fb > fr + 20.0) & (fg > fr + 10.0) & (fb > 85.0)))
+        fwd_gray = cv2.cvtColor(fwd, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        fwd_gy_gx = float(np.mean(np.abs(cv2.Sobel(fwd_gray, cv2.CV_32F, 0, 1, ksize=3)))) / max(
+            0.1, float(np.mean(np.abs(cv2.Sobel(fwd_gray, cv2.CV_32F, 1, 0, ksize=3))))
+        )
+        if fwd_blue < 0.08 and fwd_gy_gx < 2.20:
+            allowed = False
+
+    return allowed
 
 
 def extract_window_worker(task: Tuple[str, int, str, str, str, float, List[float], str]) -> List[Dict[str, Any]]:

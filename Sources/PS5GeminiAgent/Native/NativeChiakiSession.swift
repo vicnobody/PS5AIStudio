@@ -116,6 +116,8 @@ public final class NativePS5StudioModel: ObservableObject {
     private var carTrappedTracker = CarTrappedCompoundTracker()
     private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
     private let cleanSellCarController = CleanSellCarController()
+    private let fastLoopGridDriver = OccupancyGridDriver(maxSpeedKmh: 150.0)
+    @Published public var lastOccupancyGridDriverOutput: OccupancyGridDriver.Output? = nil
     @Published public var liveBEVLocalPlan: DrivingCVCore.BEVLocalPlan = .empty
     @Published public var topCompassCropImage: CGImage? = nil
     private var lastBEVPlanPublishAt: TimeInterval = 0
@@ -236,7 +238,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 if isAIRunning && shouldRunLocalMetaVLM && localMetaVLMLoopTask == nil {
                     localMetaVLMLoopTask = Task { [weak self] in
                         guard let self else { return }
-                        _ = await self.ensureLocalJevOnline(forceRestart: false)
+                        if !self.vlmMenuOnlyGateEnabled {
+                            _ = await self.ensureLocalJevOnline(forceRestart: false)
+                        }
                         await self.runLocalMetaVLMLoop()
                     }
                 }
@@ -244,7 +248,9 @@ public final class NativePS5StudioModel: ObservableObject {
         }
     }
     @Published public var availableLocalMetaVLMs: [String] = []
-    @Published public var localMetaVLMStatus: String = "待命"
+    @Published public var localMetaVLMStatus: String = "💤 休眠中（僅進選單才開啟 VLM）"
+    /// Strict user rule: VLM ONLY wakes up inside menus (pause/map/shop/PS5 system menu), staying 100% idle during 3D walking/driving!
+    @Published public var vlmMenuOnlyGateEnabled: Bool = true
     @Published public var localMetaObservation: String = ""
     @Published public var localMetaLatencyMs: Double = 0
     @Published public var localMetaVLMIntervalSeconds: Double = 5.0 {
@@ -449,7 +455,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var lastKeyframeSampleAt: TimeInterval = 0
     private var lastPauseForVLMAt: TimeInterval = 0
     private var lastDoubleTapR3At: TimeInterval = 0
-    private var offCenterSince: TimeInterval = 0
+    private let cameraRecenterPolicy = CameraRecenterPolicy()
     private var cloudActionChunkLoopTask: Task<Void, Never>?
     private var cloudEmaSteer: Double = 0.0
     private var cloudEmaThrottle: Double = 0.0
@@ -558,7 +564,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     await self?.runANEPerceptionLoop()
                 }
             }
-        } else if !isAIRunning && !isRecordingEpisode && !isShadowPredictionEnabled {
+        } else if !isAIRunning && !isRecordingEpisode && !isShadowPredictionEnabled && !isHumanTakingOver && !physicalControllerConnected {
             aneLoopTask?.cancel()
             aneLoopTask = nil
             if !isRecordingProofVideo {
@@ -575,6 +581,22 @@ public final class NativePS5StudioModel: ObservableObject {
             multiTile: lastANE.multiTileVision,
             yoloObjects: lastANE.detectedObjects,
             fsdObstacles: lastANE.fsd.obstacles
+        )
+    }
+
+    /// Decoupled, UI-ready BEV snapshot (`CoreContracts`) consumed by SwiftUI / Web UI without perception coupling.
+    public var bevRenderSnapshot: BEVRenderSnapshot {
+        let menuSuppressed = isPausedForVLM
+            || activeBranch == .menuOCR
+            || lastANE.cvMode == "menu_or_cutscene"
+            || lastANE.cvMode == "menu_cv"
+            || lastANE.multiTileVision.menuDetected
+        return BEVSnapshotBuilder.build(
+            ane: lastANE,
+            cv: lastDirectCV,
+            target: liveIntentTargetLock,
+            leftStickX: leftStickX,
+            isMenuSuppressed: menuSuppressed
         )
     }
 
@@ -1165,7 +1187,9 @@ public final class NativePS5StudioModel: ObservableObject {
             if isAIRunning && shouldRunLocalMetaVLM && localMetaVLMLoopTask == nil {
                 localMetaVLMLoopTask = Task { [weak self] in
                     guard let self else { return }
-                    _ = await self.ensureLocalJevOnline(forceRestart: false)
+                    if !self.vlmMenuOnlyGateEnabled {
+                        _ = await self.ensureLocalJevOnline(forceRestart: false)
+                    }
                     await self.runLocalMetaVLMLoop()
                 }
             }
@@ -1187,7 +1211,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 if shouldRunLocalMetaVLM && localMetaVLMLoopTask == nil {
                     localMetaVLMLoopTask = Task { [weak self] in
                         guard let self else { return }
-                        _ = await self.ensureLocalJevOnline(forceRestart: false)
+                        if !self.vlmMenuOnlyGateEnabled {
+                            _ = await self.ensureLocalJevOnline(forceRestart: false)
+                        }
                         await self.runLocalMetaVLMLoop()
                     }
                 } else if !shouldRunLocalMetaVLM {
@@ -1823,7 +1849,9 @@ public final class NativePS5StudioModel: ObservableObject {
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
         robGPSFilter.reset()
-        cleanSellCarController.reset()
+        if !(v2GoalMode == "city_cruise" && cleanSellCarController.phase == .driveToDropOff) {
+            cleanSellCarController.reset()
+        }
         lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
@@ -2144,7 +2172,9 @@ public final class NativePS5StudioModel: ObservableObject {
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
         robGPSFilter.reset()
-        cleanSellCarController.reset()
+        if !(v2GoalMode == "city_cruise" && cleanSellCarController.phase == .driveToDropOff) {
+            cleanSellCarController.reset()
+        }
         lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
         resetActionIntentChainForNewRun()
@@ -2201,16 +2231,20 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
         if shouldRunLocalMetaVLM {
-            localMetaVLMStatus = "⏳ 啟動本地 VLM 中..."
+            localMetaVLMStatus = vlmMenuOnlyGateEnabled ? "💤 休眠中（僅進選單才開啟 VLM）" : "⏳ 啟動本地 VLM 中..."
             localMetaVLMLoopTask = Task { [weak self] in
                 guard let self else { return }
-                _ = await self.ensureLocalJevOnline(forceRestart: false)
+                if !self.vlmMenuOnlyGateEnabled {
+                    _ = await self.ensureLocalJevOnline(forceRestart: false)
+                }
                 await self.runLocalMetaVLMLoop()
             }
         }
         system2LoopTask = Task { [weak self] in
             guard let self else { return }
-            _ = await self.ensureLocalJevOnline(forceRestart: false)
+            if !self.vlmMenuOnlyGateEnabled || self.moduleToggles.enableLocalS1Jev {
+                _ = await self.ensureLocalJevOnline(forceRestart: false)
+            }
             await self.runSystem2Loop()
         }
         if enginePreset == .cloudJevFlash {
@@ -2475,7 +2509,7 @@ public final class NativePS5StudioModel: ObservableObject {
         let notMenuWD = (activeBranch != .menuOCR && cachedVisionScene != "menu_or_cutscene" && cachedVisionScene != "menu")
         let isDrivingWD = (lastDrivingLatched || activeBranch == .driving) && latestSwiftS0MotionEnergy >= 0.025
 
-        if moduleToggles.enableP1QTE && notMenuWD && !isDrivingWD && v2GoalMode != "sell_car" {
+        if moduleToggles.enableP1QTE && notMenuWD && !isDrivingWD && v2GoalMode != "sell_car" && v2GoalMode != "city_cruise" {
             if let qteMatch = detectQTESignal(cv: liveCVForWD, nowTs: nowTsWD, isDriving: isDrivingWD) {
                 if !isQTEActive {
                     computeProfiler.tickBlock("watchdog")
@@ -2684,7 +2718,7 @@ public final class NativePS5StudioModel: ObservableObject {
         }
         // Never tap "circle" on random sidewalk OCR prompts (pressing ○ on foot puts Jason into slow crouch!),
         // and in `sell_car` or while driving NEVER emit `prompt_tap:triangle` (which ejects protagonist out of a moving car!).
-        let blockSellCarHoodPrompt = ((v2GoalMode == "sell_car" || isDriving) && promptBtn == "triangle")
+        let blockSellCarHoodPrompt = ((v2GoalMode == "sell_car" || v2GoalMode == "city_cruise" || isDriving) && promptBtn == "triangle")
             || SellCarApproachPolicy.isCarHoodOrTrunkPrompt(goalMode: v2GoalMode, ocrLines: lastANE.allOCRTexts)
         if !isDangerousPrompt && !blockSellCarHoodPrompt && ["triangle", "cross"].contains(promptBtn) {
             return ("prompt_tap:\(promptBtn)", "瞬時互動提示 \(promptBtn.uppercased())")
@@ -3003,7 +3037,7 @@ public final class NativePS5StudioModel: ObservableObject {
         // - Carjacking / grappling mash □ Square (15 Hz rapid tap)
         // - Slim Jim / Safe Dial L/R 360° sweep + 16ms red-glow instant freeze
         // - Key Cloner signal alignment
-        if !moduleToggles.enableP1QTE || v2GoalMode == "sell_car" {
+        if !moduleToggles.enableP1QTE || v2GoalMode == "sell_car" || v2GoalMode == "city_cruise" {
             if isQTEActive {
                 activeQTEType = "none"
                 qteHoldUntil = 0
@@ -3972,7 +4006,7 @@ public final class NativePS5StudioModel: ObservableObject {
             if activeTriggerGateProfile != resolvedV2.triggerGateProfile { activeTriggerGateProfile = resolvedV2.triggerGateProfile }
 
             // Both rob_store and sell_car own 0★ gameplay (prevents P0_WATCHDOG 1.5s .evade from hijacking △ car-door boarding!)
-            let earnMissionOwnsGameplay = ((v2GoalMode == "rob_store" || v2GoalMode == "sell_car") && !v2FaultActive && effStarsV2 == 0 && !effUnderFireV2 && derivedScreenV2 == "gameplay")
+            let earnMissionOwnsGameplay = ((v2GoalMode == "rob_store" || v2GoalMode == "sell_car" || v2GoalMode == "city_cruise") && !v2FaultActive && effStarsV2 == 0 && !effUnderFireV2 && derivedScreenV2 == "gameplay")
             if isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !isQTEActive && !isSettingMapWaypoint && !isReturningToGTA6 && !earnMissionOwnsGameplay && enginePreset != .cloudJevFlash {
                 let atomicOut = atomicS0Executor.step(
                     resolved: resolvedV2,
@@ -4144,7 +4178,7 @@ public final class NativePS5StudioModel: ObservableObject {
         // --- CONSOLIDATED 60Hz UNIFIED S0-FSM CONTROLLER (Spin-In-Place Breakout + Wanted/NPC Survival + Climb-or-Detour + Minimap-Road Driving) ---
         // Never compete with CleanSellCarController when `v2GoalMode == "sell_car"` (eliminates K-Turn vs Clean reverse fighting!)
         if isAIRunning && !isHumanTakingOver && !isQTEActive && !isWatchdogUnstuckActive && !unifiedS0TookControl && !menuVLMOnlyNow
-            && v2GoalMode != "sell_car"
+            && v2GoalMode != "sell_car" && v2GoalMode != "city_cruise"
             && activeBranch != .menuOCR && activeBranch != .cutsceneDialogue
             && enginePreset != .cloudJevFlash {
             let cvU = decoder.latestDirectCV()
@@ -4446,7 +4480,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
         // --- PROGRESSIVE CURRICULUM ACTION-SPACE MASK & 60Hz CLOSED-LOOP EVALUATOR (L0 -> L9) ---
         // Yield cleanly to CleanSellCarController (`sell_car`), UnifiedS0FSMController, Waypoint Map Macro, or Stuck-Menu Auto-Exit!
-        if v2GoalMode != "sell_car" && isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !unifiedS0TookControl && !menuVLMOnlyNow && !isSettingMapWaypoint && !isReturningToGTA6 && activeBranch != .menuOCR && !liveHasMapMenuOCR && enginePreset != .cloudJevFlash {
+        if v2GoalMode != "sell_car" && isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !unifiedS0TookControl && !menuVLMOnlyNow && !isSettingMapWaypoint && !isReturningToGTA6 && activeBranch != .menuOCR && !liveHasMapMenuOCR && enginePreset != .cloudJevFlash && v2GoalMode != "city_cruise" {
             let lvl = tuningState.activeLevel
             let dt = (curriculumLastTickTime > 0) ? min(0.15, max(0.005, nowTick - curriculumLastTickTime)) : (1.0 / 60.0)
             curriculumLastTickTime = nowTick
@@ -5662,7 +5696,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 r2 = 0; l2 = 0
                 buttons &= ~UInt32(CB_BTN_L1)
                 currentKeys.remove("r2"); currentKeys.remove("l2"); currentKeys.remove("l1")
-                if v2GoalMode != "sell_car" {
+                if v2GoalMode != "sell_car" && v2GoalMode != "city_cruise" {
                     buttons &= ~UInt32(CB_BTN_R1)
                     currentKeys.remove("r1")
                 }
@@ -6111,7 +6145,7 @@ public final class NativePS5StudioModel: ObservableObject {
         // EXCLUSIVE ownership of DualSense output (findCar -> unlockDoor -> startEngine -> driveToDropOff),
         // bypassing all 5 conflicting legacy layers (V2 Atomic, Legacy QTE, CarTrapped, UnifiedS0, Curriculum)!
         // Human physical DualSense takeover right below still preempts everything cleanly.
-        if v2GoalMode == "sell_car"
+        if (v2GoalMode == "sell_car" || v2GoalMode == "city_cruise")
             && isAIRunning
             && !isHumanTakingOver
             && !hasManualRemoteInputNow
@@ -6121,6 +6155,8 @@ public final class NativePS5StudioModel: ObservableObject {
             && !swimOut.isSwimming
             && activeBranch != .menuOCR
             && activeBranch != .cutsceneDialogue {
+            cleanSellCarController.cityCruiseMode = (v2GoalMode == "city_cruise")
+            cleanSellCarController.enableInitScan360 = (v2GoalMode == "city_cruise")
             let dtClean = lastCleanSellCarTickAt > 0 ? min(0.10, max(0.005, nowTick - lastCleanSellCarTickAt)) : (1.0 / 60.0)
             lastCleanSellCarTickAt = nowTick
             // Keep 3Hz native GTA 6 Turn-by-Turn HUD Banner OCR alive while driving to drop-off!
@@ -6258,12 +6294,39 @@ public final class NativePS5StudioModel: ObservableObject {
                 takingDamage: lastANE.lightweightCV.hud.takingDamage || liveCV.damageVignette >= 0.08,
                 waterPct: lastANE.semanticScene.waterPct / 100.0,
                 waterAheadHazard: lastANE.semanticScene.waterAheadHazard,
-                hasLadderHint: lastANE.allOCRTexts.contains(where: { $0.contains("梯") || $0.contains("攀爬") })
+                hasLadderHint: lastANE.occupancyGrid.stairsAhead
+                    || lastANE.occupancyGrid.stairsCellCount >= 2
+                    || lastANE.allOCRTexts.contains(where: { $0.contains("梯") || $0.contains("攀爬") || $0.contains("樓梯") })
                     || localMetaObservation.contains("梯子")
-                    || localMetaObservation.contains("爬梯"),
+                    || localMetaObservation.contains("爬梯")
+                    || localMetaObservation.contains("樓梯"),
                 gpsWaypointX: lastANE.gpsWaypointX,
-                skyRatio: liveCV.skyRatio
+                skyRatio: liveCV.skyRatio,
+                shortTermGoalActive: lastANE.occupancyGrid.shortTermGoalActive,
+                shortTermGoalLabel: lastANE.occupancyGrid.shortTermGoalLabel,
+                shortTermGoalLatM: lastANE.occupancyGrid.shortTermGoalLatM,
+                shortTermGoalDistM: lastANE.occupancyGrid.shortTermGoalDistM,
+                shortTermGoalSteerX: lastANE.occupancyGrid.shortTermGoalSteerX,
+                occupancyGrid: lastANE.occupancyGrid,
+                navRoutePoints: bevGPSPtsNow,
+                horizonAim: lastANE.horizonAim
             ))
+            if let gdOut = cleanSellCarController.lastGridDriverOutput {
+                lastOccupancyGridDriverOutput = gdOut
+                let modeLabel: String = {
+                    switch gdOut.mode {
+                    case 1: return "MAX150"
+                    case 2: return "入彎預煞"
+                    case 3: return "BEV避障換道"
+                    case 4: return "緊急防撞煞車"
+                    default: return "高速巡航"
+                    }
+                }()
+                let nextExplain = "🧭 OccupancyGridDriver[\(modeLabel)]：淨空 \(String(format: "%.1f", gdOut.freeDistM))m・車道偏 \(String(format: "%+.1f", gdOut.selectedOffsetM))m → LX=\(Int((gdOut.steerLx * 100.0).rounded()))% R2=\(Int((Double(cleanOut.r2) / 2.55).rounded()))% L2=\(Int((Double(cleanOut.l2) / 2.55).rounded()))%"
+                if drivingControlExplanation != nextExplain {
+                    drivingControlExplanation = nextExplain
+                }
+            }
             lx = cleanOut.lx
             ly = cleanOut.ly
             rx = cleanOut.rx
@@ -6309,9 +6372,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 activeKeyExpirations["l3"] = now.addingTimeInterval(0.24)
             }
             if cleanOut.tapR3Recenter {
+                // Clean discrete double-tap R3 pulse: NEVER extend via `activeKeyExpirations["r3"]` (+0.10s)
+                // which previously bridged the 90ms gap and merged both taps into a single long rearview hold!
                 buttons |= UInt32(CB_BTN_R3)
                 currentKeys.insert("r3")
-                activeKeyExpirations["r3"] = now.addingTimeInterval(0.10)
+                activeKeyExpirations.removeValue(forKey: "r3")
+            } else {
+                activeKeyExpirations.removeValue(forKey: "r3")
             }
             if abs(liveCarGyroYawDeg - cleanOut.carGyroYawDeg) >= 0.8 { liveCarGyroYawDeg = cleanOut.carGyroYawDeg }
             if liveTurnSignal != cleanOut.turnSignal { liveTurnSignal = cleanOut.turnSignal }
@@ -6363,9 +6430,9 @@ public final class NativePS5StudioModel: ObservableObject {
             lastCleanSellCarTickAt = nowTick
         }
 
-        // C74: Non-intrusive automatic double-tap R3 camera recenter — NEVER hijacks `manualButtonActiveUntil`
-        // or skips `CleanSellCarController`, so stale legacy buttons can NEVER leak alongside R3 (`btn=r3+triangle`)!
-        if nowTick < autoRecenterR3Until && isAIRunning && !isPausedForVLM && !isHumanTakingOver && !menuVLMOnlyNow && activeBranch != .menuOCR {
+        // C74: Non-intrusive automatic double-tap R3 camera recenter (works in BOTH `sell_car` and `city_cruise`,
+        // strictly guarded against L3 horn overlap so L3+R3 never triggers Focus slow-mo!).
+        if nowTick < autoRecenterR3Until && (buttons & UInt32(CB_BTN_L3)) == 0 && isAIRunning && !isPausedForVLM && !isHumanTakingOver && !menuVLMOnlyNow && activeBranch != .menuOCR {
             buttons |= UInt32(CB_BTN_R3)
             currentKeys.insert("r3")
         }
@@ -6440,7 +6507,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     || cachedVisionScene == "cracking_minigame"
                     || liveCV.redGlowRatio >= 0.012
                     || liveCV.squarePinkRatio >= 0.008
-                let allowAutoBoardInCurriculum = (v2GoalMode != "sell_car") && !["L0a", "L0b", "L1a", "L1b", "L5"].contains(tuningState.curriculumLevel)
+                let allowAutoBoardInCurriculum = (v2GoalMode != "sell_car" && v2GoalMode != "city_cruise") && !["L0a", "L0b", "L1a", "L1b", "L5"].contains(tuningState.curriculumLevel)
                 if moduleToggles.enableAutoBoardVehicle && allowAutoBoardInCurriculum && isLiveControl && !isHumanTakingOver && !isLockpickingNow && !isConfirmedDriving && activeBranch == .onFootCV {
                     let s1SeesCarPrompt = (lastJev?.situationLabel.contains("互動提示") == true)
                         && (localMetaObservation.contains("車") || localMetaObservation.contains("貨車"))
@@ -6645,6 +6712,23 @@ public final class NativePS5StudioModel: ObservableObject {
                 isHumanTakingOver = true
                 currentDecisionSource = "🎮 實體手把接管（\(pad.controllerName)）"
             }
+            // Keep DepthAnythingV2 + BEV v4 alive whenever the player is actively controlling the DualSense!
+            if isConnected && moduleToggles.enableDepthAnything {
+                decoder.setAIExtractionEnabled(true)
+                if !anePerceptor.hasDepthModel {
+                    anePerceptor.ensureModelsLoadedAsync(
+                        loadDepth: moduleToggles.enableDepthAnything,
+                        loadYolo: moduleToggles.enableYOLO
+                    ) { [weak self] in
+                        Task { @MainActor in self?.refreshLocalModelStatus() }
+                    }
+                }
+                if aneLoopTask == nil {
+                    aneLoopTask = Task { [weak self] in
+                        await self?.runANEPerceptionLoop()
+                    }
+                }
+            }
             // Direct 60Hz passthrough to PS5 — human ALWAYS wins over AI & QTE!
             buttons = pad.buttons
             l2 = pad.l2State
@@ -6691,10 +6775,8 @@ public final class NativePS5StudioModel: ObservableObject {
                     recordingDurationSeconds = Double(cnt) / Double(datasetRecorder.targetFPS)
                 }
             }
-            // In auto-takeover DAgger mode, auto-stop & prompt for title 2.5s after releasing controller!
-            if recordingTriggeredByAutoTakeover && !isHumanTakingOver && (nowTs - lastHumanActiveTime > 2.5) && recordingFrameCount >= 15 {
-                stopTrainingRecording()
-            }
+            // Manual-stop only: NEVER auto-stop recording when the player pauses controller input.
+            // Recording continues until the user explicitly clicks Stop (or presses DualSense Share/Create).
         }
 
         // Light up HUD indicators when analog triggers are pressed
@@ -6875,8 +6957,23 @@ public final class NativePS5StudioModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 950_000_000)
             guard !Task.isCancelled, self.isConnected, !self.isHumanTakingOver else { return }
 
-            // Step 3: Pan map cursor with Left Stick toward chosen Vice City sector
-            let clampedPan = max(0.35, min(2.2, panDurationSec))
+            // Step 3: Optional map zoom-out (L2) for >1-mile far waypoints, then pan cursor with Left Stick!
+            let clampedPan = max(0.35, min(4.5, panDurationSec))
+            if clampedPan >= 1.65 {
+                let zoomSec = 0.65
+                self.aiAnalogOutput = DrivingPhysicsGuard.AnalogControllerOutput(
+                    r2State: 0, l2State: 230,
+                    leftX: 0, leftY: 0, rightX: 0, rightY: 0,
+                    buttons: [], pulseTimeout: zoomSec, corneringCapped: false
+                )
+                self.aiAnalogExpiresAt = Date().addingTimeInterval(zoomSec)
+                self.syncControllerPacket60Hz()
+                try? await Task.sleep(nanoseconds: UInt64((zoomSec + 0.12) * 1_000_000_000))
+                self.aiAnalogOutput = nil
+                self.aiAnalogExpiresAt = .distantPast
+                self.syncControllerPacket60Hz()
+                guard !Task.isCancelled, self.isConnected, !self.isHumanTakingOver else { return }
+            }
             let panUntil = Date().addingTimeInterval(clampedPan)
             self.aiAnalogOutput = DrivingPhysicsGuard.AnalogControllerOutput(
                 r2State: 0, l2State: 0,
@@ -6918,6 +7015,15 @@ public final class NativePS5StudioModel: ObservableObject {
             reason: "🗺️ G10 長程巡航：開地圖設定 >1.5 公里遠距主幹道導航點",
             panDurationSec: 1.15,
             customPan: (20000, -18000, "遠距跨區主幹道（>1.5km）")
+        )
+    }
+
+    /// Opens PS5 Map and drops a custom-direction >1-mile waypoint for 10× City Cruise runs.
+    public func triggerCustomCityWaypoint(panX: Int16, panY: Int16, panSec: Double, label: String) {
+        triggerAutoSetWaypoint(
+            reason: "🗺️ 城市巡航：開地圖設定「\(label)」導航點",
+            panDurationSec: panSec,
+            customPan: (panX, panY, label)
         )
     }
 
@@ -7146,7 +7252,9 @@ public final class NativePS5StudioModel: ObservableObject {
         sellCarR1Scanner.reset()
         carTrappedTracker.reset()
         robGPSFilter.reset()
-        cleanSellCarController.reset()
+        if !(v2GoalMode == "city_cruise" && cleanSellCarController.phase == .driveToDropOff) {
+            cleanSellCarController.reset()
+        }
         lastCleanSellCarTickAt = 0
         lastSellCarDropOffMapAt = 0
         let initialIntent: AtomicIntentID = (v2GoalMode == "sell_car") ? .scanCarWaink : ((v2GoalMode == "rob_store") ? .mapFindStore : .walkExplore)
@@ -8305,18 +8413,73 @@ public final class NativePS5StudioModel: ObservableObject {
         let perceptor = anePerceptor
         let dec = decoder
         perceptor.setDedicatedDepthLoopActive(true)
+        final class GPUFlowDepthBridge: @unchecked Sendable {
+            let lock = NSLock()
+            let queue = DispatchQueue(label: "com.ps5aistudio.gpu.flowdepth", qos: .userInteractive)
+            var enabled = true
+            var connectedLive = true
+            var inFlight = false
+            var pendingPB: CVPixelBuffer? = nil
+        }
+        let gpuBridge = GPUFlowDepthBridge()
+        let profilerRef = computeProfiler
+        dec.setDecodedPixelBufferHandler { pb in
+            let shouldLaunch: Bool = gpuBridge.lock.withLock {
+                guard gpuBridge.enabled else { return false }
+                if gpuBridge.inFlight {
+                    // Latest-frame-wins: keep only the newest frame so GPU never lags behind live video
+                    gpuBridge.pendingPB = pb
+                    return false
+                }
+                gpuBridge.inFlight = true
+                return true
+            }
+            guard shouldLaunch else { return }
+            func runOne(_ framePB: CVPixelBuffer) {
+                gpuBridge.queue.async {
+                    if perceptor.metalDepthWarper.hasValidAnchor {
+                        let tNow = Date().timeIntervalSinceReferenceDate
+                        let wRes = perceptor.warpDepthWithMetalGPU(pixelBuffer: framePB, now: tNow)
+                        let liveNow = gpuBridge.lock.withLock { gpuBridge.connectedLive }
+                        if wRes.updated && liveNow {
+                            profilerRef.record(lane: "GPU", task: "GPU FlowDepth", durationMs: wRes.gpuMs)
+                            profilerRef.tickBlock("depth3d")
+                        }
+                    }
+                    let nextPB: CVPixelBuffer? = gpuBridge.lock.withLock {
+                        if let p = gpuBridge.pendingPB, gpuBridge.enabled {
+                            gpuBridge.pendingPB = nil
+                            return p
+                        }
+                        gpuBridge.pendingPB = nil
+                        gpuBridge.inFlight = false
+                        return nil
+                    }
+                    if let nextPB {
+                        runOne(nextPB)
+                    }
+                }
+            }
+            runOne(pb)
+        }
+
         let dedicatedDepthTask = Task { [weak self] in
-            // Adaptive 4 Hz ANE DepthAnythingV2 anchor loop (~12% ANE steady-state):
-            // Refreshes crisp absolute depth every 250ms, OR wakes early (~100ms min cooldown)
+            // Adaptive 4 Hz ANE DepthAnythingV2 anchor loop (~12–15% ANE steady-state):
+            // Refreshes crisp absolute depth every 250ms, OR wakes early (~95ms min cooldown)
             // when Metal GPU flow/disocclusion telemetry detects a fast camera whip-pan or scene cut!
             while !Task.isCancelled {
                 guard let self else { break }
-                let shouldRun = self.isAIRunning || self.isRecordingEpisode || self.isShadowPredictionEnabled || self.fsdLiveHUDEnabled
+                let shouldRun = self.isAIRunning || self.isRecordingEpisode || self.isShadowPredictionEnabled || self.fsdLiveHUDEnabled || self.isHumanTakingOver || self.physicalControllerConnected
                 if !shouldRun { break }
                 let blocked = self.isPausedForVLM
                     || self.activeBranch == .menuOCR
                     || self.activeBranch == .cutsceneDialogue
                     || !self.moduleToggles.enableDepthAnything
+                let isLive = self.isConnected && self.streamFPS > 0
+                gpuBridge.lock.withLock {
+                    gpuBridge.enabled = !blocked
+                    gpuBridge.connectedLive = isLive
+                }
                 if blocked {
                     try? await Task.sleep(nanoseconds: 120_000_000)
                     continue
@@ -8333,9 +8496,10 @@ public final class NativePS5StudioModel: ObservableObject {
                     self.computeProfiler.record(lane: "ANE", task: "DepthV2", durationMs: Double(res.latencyMs))
                     self.computeProfiler.tickBlock("depth3d")
                 }
-                // Wait up to 250ms (4.0 Hz base), polling every 20ms for GPU whip-pan early-anchor boost
-                let basePeriod: TimeInterval = 0.250
-                let minAdaptivePeriod: TimeInterval = 0.095
+                // Wait up to 155ms (~6.5 Hz crisp ANE DepthV2 anchor; Metal GPU warper interpolates live stream to 55-65 FPS
+                // while keeping ANE headroom wide open for 30+ FPS async YOLO26n & 10 Hz YOLO26-Sem!)
+                let basePeriod: TimeInterval = 0.155
+                let minAdaptivePeriod: TimeInterval = 0.070
                 while !Task.isCancelled {
                     let elapsed = Date().timeIntervalSinceReferenceDate - tStart
                     if elapsed >= basePeriod { break }
@@ -8348,41 +8512,13 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
             }
         }
-        let gpuDepthWarpTask = Task { [weak self] in
-            // 60 FPS Metal GPU Optical-Flow Depth Warper + RGB-Guided Joint Bilateral Filter (~0.6–1.2ms GPU).
-            // Turns the 4 Hz ANE DepthV2 anchor into a silky-smooth, razor-sharp 30–60 FPS live depth stream!
-            while !Task.isCancelled {
-                guard let self else { break }
-                let shouldRun = self.isAIRunning || self.isRecordingEpisode || self.isShadowPredictionEnabled || self.fsdLiveHUDEnabled
-                if !shouldRun { break }
-                let blocked = self.isPausedForVLM
-                    || self.activeBranch == .menuOCR
-                    || self.activeBranch == .cutsceneDialogue
-                    || !self.moduleToggles.enableDepthAnything
-                if blocked || !perceptor.metalDepthWarper.hasValidAnchor {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    continue
-                }
-                guard let pb = dec.latestPixelBuffer() else {
-                    try? await Task.sleep(nanoseconds: 16_000_000)
-                    continue
-                }
-                let tNow = Date().timeIntervalSinceReferenceDate
-                let wRes = await Task.detached(priority: .userInitiated) {
-                    perceptor.warpDepthWithMetalGPU(pixelBuffer: pb, now: tNow)
-                }.value
-                if wRes.updated && self.isConnected && self.streamFPS > 0 {
-                    self.computeProfiler.record(lane: "GPU", task: "GPU FlowDepth", durationMs: wRes.gpuMs)
-                    self.computeProfiler.tickBlock("depth3d")
-                }
-                let elapsed = Date().timeIntervalSinceReferenceDate - tNow
-                let sleepSec = max(0.004, 0.0166 - elapsed)
-                try? await Task.sleep(nanoseconds: UInt64(sleepSec * 1_000_000_000))
-            }
-        }
         defer {
             dedicatedDepthTask.cancel()
-            gpuDepthWarpTask.cancel()
+            gpuBridge.lock.withLock {
+                gpuBridge.enabled = false
+                gpuBridge.pendingPB = nil
+            }
+            dec.setDecodedPixelBufferHandler(nil)
             perceptor.setDedicatedDepthLoopActive(false)
         }
         var lastDepthRunTs: TimeInterval = 0
@@ -8390,7 +8526,7 @@ public final class NativePS5StudioModel: ObservableObject {
         var lastRecordedDepthTs: TimeInterval = 0
         var lastRecordedMultiTileTs: TimeInterval = 0
         var lastRecordedSemSegTs: TimeInterval = 0
-        while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled) {
+        while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled || isHumanTakingOver || physicalControllerConnected) {
             if isPausedForVLM || activeBranch == .menuOCR {
                 // Inside pause/menu: freeze all frame-based AI (Depth / YOLO / MobileCLIP / Flow / Traversability)
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -8428,23 +8564,24 @@ public final class NativePS5StudioModel: ObservableObject {
             }
 
             let t0 = Date().timeIntervalSinceReferenceDate
-            // Fixed 15 Hz target for active gameplay states (menu/cutscene/QTE still yield ANE at 0 Hz).
+            // Target 42 Hz for BEV, FSD Road Obstacles & Async YOLO26n during active gameplay so ALL perception modules sustain >= 30 FPS!
             let (stateDepthHz, stateYoloHz): (Double, Double) = {
                 switch activeBranch {
                 case .reflexInterrupt, .menuOCR, .cutsceneDialogue:
                     return (0.0, 0.0)
                 default:
-                    return (20.0, 20.0)
+                    return (42.0, 42.0)
                 }
             }()
-            let effDepthHz = (stateDepthHz > 0) ? 20.0 : (fsdLiveHUDEnabled ? 20.0 : 0.0)
-            let effYoloHz = (stateYoloHz > 0) ? 20.0 : (fsdLiveHUDEnabled ? 20.0 : 0.0)
+            let humanOrHudActive = fsdLiveHUDEnabled || isHumanTakingOver || physicalControllerConnected
+            let effDepthHz = (stateDepthHz > 0) ? 42.0 : (humanOrHudActive ? 42.0 : 0.0)
+            let effYoloHz = (stateYoloHz > 0) ? 42.0 : (humanOrHudActive ? 42.0 : 0.0)
             let depthPeriod = effDepthHz > 0 ? (1.0 / effDepthHz) : 999.0
             let yoloPeriod = effYoloHz > 0 ? (1.0 / effYoloHz) : 999.0
             let effectiveDepthPeriod = depthPeriod
 
-            let depthDue = moduleToggles.enableDepthAnything && (budget.enableDepth || fsdLiveHUDEnabled) && effDepthHz > 0 && (t0 - lastDepthRunTs) >= effectiveDepthPeriod
-            let yoloDue = moduleToggles.enableYOLO && (budget.enableYOLO || fsdLiveHUDEnabled) && effYoloHz > 0 && (t0 - lastYoloRunTs) >= yoloPeriod
+            let depthDue = moduleToggles.enableDepthAnything && (budget.enableDepth || humanOrHudActive) && effDepthHz > 0 && (t0 - lastDepthRunTs) >= effectiveDepthPeriod
+            let yoloDue = moduleToggles.enableYOLO && (budget.enableYOLO || humanOrHudActive) && effYoloHz > 0 && (t0 - lastYoloRunTs) >= yoloPeriod
             let inRecentBoardingOCR = (t0 - lastAutoEnterCarTriangleTime) < 15.0
                 || (t0 - curriculumLastInteractAt) < 15.0
                 || t0 < curriculumDoorAnimUntil
@@ -8472,9 +8609,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 if isConnected && streamFPS > 0 && isAIRunning && !isHumanTakingOver {
                     computeProfiler.tickBlock("hz")
                 }
-                let rightStickActive = abs(rightStickX) > 0.08 || abs(rightStickY) > 0.08
-                let liveRightStickXNorm = rightStickX
-                let movingForward = lastAppliedR2 > 18 || lastAppliedLY < -4000
+                let liveRightStickXNorm: Double = manualRightStick?.x ?? (isLiveControl ? rightStickX : 0.0)
+                let liveRightStickYNorm: Double = manualRightStick?.y ?? (isLiveControl ? rightStickY : 0.0)
+                let rightStickActive = abs(liveRightStickXNorm) > 0.08 || abs(liveRightStickYNorm) > 0.08
+                let movingForward = (manualLeftStick?.y ?? 0.0) < -0.25 || lastAppliedR2 > 18 || lastAppliedLY < -4000
                 let directCVNow = decoder.latestDirectCV()
                 let liveHeadingDeg: Double = abs(directCVNow.compassHeadingDeg) > 0.5
                     ? directCVNow.compassHeadingDeg
@@ -8482,6 +8620,15 @@ public final class NativePS5StudioModel: ObservableObject {
                 let estSpeedMps: Double = isConfirmedDriving
                     ? max(0.0, (Double(lastAppliedR2) / 255.0) * 14.0 + min(6.0, latestSwiftS0MotionEnergy * 120.0))
                     : (movingForward ? 2.2 : 0.0)
+                let navSteerForHorizon: Double? = {
+                    if directCVNow.purePursuitDetected {
+                        return max(-1.0, min(1.0, directCVNow.purePursuitSteer))
+                    }
+                    if directCVNow.gpsDetected {
+                        return max(-1.0, min(1.0, directCVNow.nearOffset * 0.72 + directCVNow.farOffset * 0.28))
+                    }
+                    return nil
+                }()
                 let result = await Task.detached(priority: .userInitiated) {
                     perceptor.analyze(
                         pixelBuffer: pb,
@@ -8492,30 +8639,35 @@ public final class NativePS5StudioModel: ObservableObject {
                         rightStickX: liveRightStickXNorm,
                         movingForward: movingForward,
                         egoHeadingDeg: liveHeadingDeg,
-                        egoForwardSpeedMps: estSpeedMps
+                        egoForwardSpeedMps: estSpeedMps,
+                        navSteerBias: navSteerForHorizon
                     )
                 }.value
                 lastANE = result
                 let recenterNow = Date().timeIntervalSinceReferenceDate
                 let inMenuNow = isPausedForVLM || activeBranch == .menuOCR || result.cvMode == "menu_or_cutscene" || result.multiTileVision.menuDetected
-                let yawOffCenter = (isConfirmedDriving || result.cvMode == "driving") && abs(liveCarGyroYawDeg) >= 28.0 && !rightStickActive && movingForward
-                let wantsRecenter = !inMenuNow && (result.cameraAlignment.needsRecenter || yawOffCenter)
-                if wantsRecenter {
-                    if offCenterSince <= 0 { offCenterSince = recenterNow }
-                    let heldSec = recenterNow - offCenterSince
-                    if isConnected && isAIRunning && isLiveControl && !isHumanTakingOver && (result.cameraAlignment.needsRecenter || heldSec >= 0.8) {
-                        let reason = result.cameraAlignment.needsRecenter
-                            ? result.cameraAlignment.summaryZh
-                            : String(format: "車頭偏角 %+.0f° 持續 %.1fs", liveCarGyroYawDeg, heldSec)
-                        triggerDoubleTapR3CameraRecenter(reason: reason)
-                    } else if !isAIRunning {
-                        cameraRecenterStatus = String(format: "⚠️ 鏡頭偏離 (對齊%d%%・可雙按R3)", Int((result.cameraAlignment.cameraAlignment * 100).rounded()))
-                    }
-                } else {
-                    offCenterSince = 0
-                    if !cameraRecenterStatus.hasPrefix("🎥") {
-                        cameraRecenterStatus = String(format: "朝前對齊 (%d%%)", Int((result.cameraAlignment.cameraAlignment * 100).rounded()))
-                    }
+                let worldSnap = WorldStateSnapshot(
+                    now: recenterNow,
+                    isConnected: isConnected,
+                    isAIRunning: isAIRunning,
+                    isLiveControl: isLiveControl,
+                    isHumanTakingOver: isHumanTakingOver,
+                    isMenuOrPaused: inMenuNow,
+                    isDriving: isConfirmedDriving || result.cvMode == "driving",
+                    movingForward: movingForward,
+                    rightStickActive: rightStickActive,
+                    cameraAlignment: result.cameraAlignment.cameraAlignment,
+                    cameraNeedsRecenter: result.cameraAlignment.needsRecenter,
+                    cameraAlignmentSummaryZh: result.cameraAlignment.summaryZh,
+                    carGyroYawDeg: liveCarGyroYawDeg
+                )
+                let recenterProposal = cameraRecenterPolicy.decide(world: worldSnap)
+                if recenterProposal.active && recenterProposal.command == "double_tap_r3" {
+                    triggerDoubleTapR3CameraRecenter(reason: recenterProposal.reasonZh)
+                } else if !inMenuNow && result.cameraAlignment.needsRecenter && !isAIRunning {
+                    cameraRecenterStatus = String(format: "⚠️ 鏡頭偏離 (對齊%d%%・可雙按R3)", Int((result.cameraAlignment.cameraAlignment * 100).rounded()))
+                } else if !cameraRecenterStatus.hasPrefix("🎥") {
+                    cameraRecenterStatus = String(format: "朝前對齊 (%d%%)", Int((result.cameraAlignment.cameraAlignment * 100).rounded()))
                 }
                 let doneTs = Date().timeIntervalSinceReferenceDate
                 if runDepth && isConnected && streamFPS > 0 {
@@ -8524,7 +8676,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     _ = lastRecordedDepthTs
                 }
                 if runYOLO && isConnected && streamFPS > 0 {
-                    lastYoloRunTs = doneTs
+                    lastYoloRunTs = t0
                     if result.objectLatencyMs > 0 {
                         computeProfiler.record(lane: "ANE", task: perceptor.activeYoloModelName, durationMs: Double(result.objectLatencyMs))
                         computeProfiler.tickBlock("yolo")
@@ -8561,9 +8713,9 @@ public final class NativePS5StudioModel: ObservableObject {
             }
 
             let elapsed = Date().timeIntervalSinceReferenceDate - t0
-            let nextDepthIn = (budget.enableDepth || fsdLiveHUDEnabled) ? max(0.008, effectiveDepthPeriod - (Date().timeIntervalSinceReferenceDate - lastDepthRunTs)) : 0.25
-            let nextYoloIn = (budget.enableYOLO || fsdLiveHUDEnabled) ? max(0.008, yoloPeriod - (Date().timeIntervalSinceReferenceDate - lastYoloRunTs)) : 0.25
-            let sleepSec = max(0.008, min(0.25, min(nextDepthIn, nextYoloIn)))
+            let nextDepthIn = (budget.enableDepth || fsdLiveHUDEnabled) ? max(0.002, effectiveDepthPeriod - (Date().timeIntervalSinceReferenceDate - lastDepthRunTs)) : 0.25
+            let nextYoloIn = (budget.enableYOLO || fsdLiveHUDEnabled) ? max(0.002, yoloPeriod - (Date().timeIntervalSinceReferenceDate - lastYoloRunTs)) : 0.25
+            let sleepSec = max(0.002, min(0.25, min(nextDepthIn, nextYoloIn)))
             _ = elapsed
             try? await Task.sleep(nanoseconds: UInt64(sleepSec * 1_000_000_000))
         }
@@ -8573,7 +8725,7 @@ public final class NativePS5StudioModel: ObservableObject {
     /// `latest_state.json`, and 10-frame ring buffer) every 1.5s so Antigravity can literally SEE the live
     /// PS5 gameplay + ANE/Jev/Meta decisions and self-improve the code!
     private func dumpLiveVisualSnapshotForSelfImprovement(cgImage: CGImage, compositeJPEG: Data) {
-        let dir = "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/live_stream"
+        let dir = "\(resolvedProjectDir())/live_stream"
         let idx = liveStreamFrameIndex % 10
         liveStreamFrameIndex += 1
 
@@ -8749,6 +8901,22 @@ public final class NativePS5StudioModel: ObservableObject {
         slowLoopSummary = "💤 模型已卸載省記憶體"
         isLocalModelServerOnline = false
         appendTimeline(source: "💤 模型省記憶體", detail: reason)
+        Task.detached(priority: .utility) {
+            let killProc = Process()
+            killProc.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            killProc.arguments = ["-f", "local_d1/server.py"]
+            try? killProc.run()
+            killProc.waitUntilExit()
+        }
+    }
+
+    /// Stops ONLY the local MLX VLM server (`local_d1/server.py`) when leaving a menu so Metal GPU
+    /// is immediately freed for Depth GPU warping / YOLO without unloading ANE CoreML models.
+    public func stopLocalVLMServerOnly(reason: String) {
+        isLocalModelServerOnline = false
+        localMetaVLMStatus = "💤 已自動關閉 VLM（釋放 GPU 給 Depth）"
+        localJevHealthStatus = "💤 VLM 選單休眠中"
+        appendTimeline(source: "💤 關閉選單VLM", detail: reason)
         Task.detached(priority: .utility) {
             let killProc = Process()
             killProc.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
@@ -9315,7 +9483,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     for k in btns where availableKeys.contains(k) && !k.contains("rotate") && !k.contains("sweep") && !k.contains("hold_here") {
                         // C74: CleanSellCarController holds exclusive button ownership during `sell_car` gameplay;
                         // also never allow background slow VLM to inject `triangle` while driving or lockpicking!
-                        if v2GoalMode == "sell_car" { continue }
+                        if v2GoalMode == "sell_car" || v2GoalMode == "city_cruise" { continue }
                         if (isLockpicking || lastDrivingLatched) && (k == "triangle" || k == "circle") { continue }
                         if k == "focus" {
                             guard nowBtn - lastFocusPressTime >= 15.0 else { continue }
@@ -9401,9 +9569,9 @@ public final class NativePS5StudioModel: ObservableObject {
         guard isConnected, !isPausedForVLM else { return }
         if !forceManual && isHumanTakingOver { return }
         let nowTs = Date().timeIntervalSinceReferenceDate
-        if !forceManual && (nowTs - lastDoubleTapR3At) < 4.0 { return }
+        if !forceManual && (nowTs - lastDoubleTapR3At) < 1.8 { return }
         lastDoubleTapR3At = nowTs
-        offCenterSince = 0
+        cameraRecenterPolicy.reset()
         let beforeAlign = lastANE.cameraAlignment.cameraAlignment
         cameraRecenterCount += 1
         cameraRecenterStatus = "🎥 雙按 R3 校正中 (\(reason))"
@@ -9411,18 +9579,17 @@ public final class NativePS5StudioModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             if forceManual {
-                self.pressManual("r3", duration: 0.06)
+                self.pressManual("r3", duration: 0.065)
             } else {
-                // C74: Use dedicated `autoRecenterR3Until` instead of `pressManual("r3")` so CleanSellCarController
-                // is NEVER bypassed for 80ms during driving!
+                // C74: Clean 70ms tap #1 -> 120ms full release -> 70ms tap #2 so PS5 always registers a true double-tap R3!
                 self.autoRecenterR3Until = Date().timeIntervalSinceReferenceDate + 0.07
                 self.syncControllerPacket60Hz()
             }
-            try? await Task.sleep(nanoseconds: 110_000_000)
+            try? await Task.sleep(nanoseconds: 190_000_000)
             guard !self.isPausedForVLM else { return }
             if !forceManual && self.isHumanTakingOver { return }
             if forceManual {
-                self.pressManual("r3", duration: 0.06)
+                self.pressManual("r3", duration: 0.065)
             } else {
                 self.autoRecenterR3Until = Date().timeIntervalSinceReferenceDate + 0.07
                 self.syncControllerPacket60Hz()
@@ -9792,7 +9959,8 @@ public final class NativePS5StudioModel: ObservableObject {
         df.dateFormat = "HH:mm:ss.SSS"
 
         var lastSuccessfulMetaTs: TimeInterval = 0
-        while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled) {
+        var leftMenuAt: TimeInterval = 0
+        while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled || isHumanTakingOver || physicalControllerConnected) {
             guard isConnected else {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 continue
@@ -9803,8 +9971,39 @@ public final class NativePS5StudioModel: ObservableObject {
             }
 
             let nowLoop = Date().timeIntervalSinceReferenceDate
-            // Smart Skip #1: Yield 100% GPU to Menu Navigation or QTE Reflex
-            if activeBranch == .menuOCR || isQTEActive {
+            // Hard User Rule (C80): VLM ONLY wakes up when inside a menu (pause/map/shop/sell/PS5 menu)!
+            // During 3D walking & driving gameplay, keep VLM 100% asleep so 100% GPU/ANE goes to Depth + YOLO + SemanticEnvMap + S0!
+            let ocrJoinedForVLM = lastANE.allOCRTexts.joined(separator: " ")
+            let isCurrentlyInMenuForVLM = (activeBranch == .menuOCR)
+                || (activeLayerADomain == .d1MenuMap)
+                || isPausedForVLM
+                || mapSearchState.isRunning
+                || MenuIntentVLMOnlyGate.isPayNSpraySellMenu(lastANE.allOCRTexts)
+                || ocrJoinedForVLM.contains("地圖")
+                || ocrJoinedForVLM.contains("設定")
+                || ocrJoinedForVLM.contains("出售載具")
+                || ocrJoinedForVLM.contains("繼續遊戲")
+            if vlmMenuOnlyGateEnabled && !isCurrentlyInMenuForVLM {
+                if localMetaSceneState == "menu" {
+                    localMetaSceneState = "gameplay"
+                }
+                if leftMenuAt <= 0 { leftMenuAt = nowLoop }
+                // Auto-kill local_d1/server.py after 8s outside menus so Metal GPU is 100% free for Depth GPU & YOLO!
+                if isLocalModelServerOnline && !moduleToggles.enableLocalS1Jev && (nowLoop - leftMenuAt) >= 8.0 {
+                    stopLocalVLMServerOnly(reason: "離開選單超過 8 秒，自動關閉 VLM 釋放 GPU 給 Depth")
+                } else {
+                    localMetaVLMStatus = "💤 休眠中（僅進選單才開啟 VLM）"
+                }
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                continue
+            }
+            leftMenuAt = 0
+            // Only boot/check local VLM server lazily AFTER we are genuinely inside a menu!
+            if vlmMenuOnlyGateEnabled {
+                _ = await ensureLocalJevOnline(forceRestart: false)
+            }
+            // Smart Skip #1: Yield 100% GPU to QTE Reflex (or Menu Navigation when menu-only gate is off)
+            if (!vlmMenuOnlyGateEnabled && activeBranch == .menuOCR) || isQTEActive {
                 localMetaVLMStatus = "⏭️ 讓出 GPU（選單/QTE）"
                 computeProfiler.record(lane: "GPU", task: "VLM 略過", durationMs: 60.0, skipped: true)
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -10339,7 +10538,7 @@ public final class NativePS5StudioModel: ObservableObject {
             let cvMenuNotDriving = lastANE.cvMode == "menu_or_cutscene"
                 && lastANE.cvModeReason != "cinematic_letterbox"
                 && !isConfirmedDriving
-                && !(v2GoalMode == "sell_car" && cleanSellCarController.phase == .driveToDropOff)
+                && !((v2GoalMode == "sell_car" || v2GoalMode == "city_cruise") && cleanSellCarController.phase == .driveToDropOff)
             let menuNeedsVLMNow = isMenuIntentVLMOnlyActive
                 || activeBranch == .menuOCR
                 || activeLayerADomain == .d1MenuMap
@@ -10770,8 +10969,8 @@ public final class NativePS5StudioModel: ObservableObject {
                                 proc.arguments = ["-m", "policy_studio.server"]
                                 proc.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
                             } else {
-                                proc.executableURL = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/lerobot_ps5/.venv/bin/python")
-                                proc.arguments = ["/Users/hsucw/.gemini/antigravity/scratch/PS5GeminiAgent/lerobot_ps5/act_server.py"]
+                                proc.executableURL = URL(fileURLWithPath: "\(repoRoot)/lerobot_ps5/.venv/bin/python")
+                                proc.arguments = ["\(repoRoot)/lerobot_ps5/act_server.py"]
                             }
                             proc.standardOutput = FileHandle.nullDevice
                             proc.standardError = FileHandle.nullDevice
@@ -10944,6 +11143,8 @@ public final class NativePS5StudioModel: ObservableObject {
 
                 let analog: DrivingPhysicsGuard.AnalogControllerOutput
                 let ane = lastANE
+                var fastLoopGridActive = false
+                var fastLoopGridOut: OccupancyGridDriver.Output? = nil
                 if ane.cvMode == "menu_or_cutscene" && ane.cvModeReason == "ps5_system_overlay" {
                     // Instant pure-local recovery from PS5 Control Center overlay: tap Circle to dismiss overlay!
                     currentDecisionSource = "📋 偵測 PS5 控制中心疊層 → 按 ○ 關閉返回遊戲"
@@ -11041,25 +11242,77 @@ public final class NativePS5StudioModel: ObservableObject {
                     var tunedR2 = pidOut.r2Throttle
                     var tunedL2 = pidOut.l2Brake
                     var tunedLX = pidOut.leftX
-                    // Fuse M4 ANE 3D Road Depth (DepthAnythingV2) gated by cameraAlignment.depthTrust hysteresis!
-                    let trust = ane.cameraAlignment.depthTrust
-                    if ane.depthAvailable && trust >= 0.50 {
-                        let depthSteer = Int16(max(-28000, min(28000, (ane.depthSteerBias * 26000.0).rounded())))
-                        if trust >= 0.70, let flowTTC = ane.cameraAlignment.flowTTCSeconds, flowTTC <= 1.1 {
+
+                    if cachedVisionScene == "driving" && OccupancyGridDriver.hasUsableMap(ane.occupancyGrid) {
+                        let fallbackHorizonSteer = ane.horizonAim.available ? ane.horizonAim.aimSteer : ane.depthSteerBias
+                        let navPts: [DrivingCVCore.BEVRoutePoint] = (liveBEVLocalPlan.gpsPoints.count >= 2)
+                            ? liveBEVLocalPlan.gpsPoints
+                            : OccupancyGridDriver.synthesizeNavRoute(
+                                steerBias: (ane.horizonAim.available && ane.horizonAim.evadingVehicle)
+                                    ? ane.horizonAim.aimSteer
+                                    : (pidOut.gpsDetected ? pidOut.nearOffset : fallbackHorizonSteer),
+                                horizonM: 36.0
+                            )
+                        let estSpeedMps = ane.occupancyGrid.voValid
+                            ? max(ane.occupancyGrid.voSpeedMps, latestSwiftS0MotionEnergy * 145.0)
+                            : (latestSwiftS0MotionEnergy * 145.0)
+                        let estYawRateRad = ane.occupancyGrid.voValid
+                            ? (ane.occupancyGrid.voYawRateDegPerSec * Double.pi / 180.0)
+                            : 0.0
+                        let gdOut = fastLoopGridDriver.step(
+                            snapshot: ane.occupancyGrid,
+                            navRoute: navPts,
+                            speedMps: estSpeedMps,
+                            yawRateRad: estYawRateRad,
+                            dt: 1.0 / 30.0
+                        )
+                        fastLoopGridActive = true
+                        fastLoopGridOut = gdOut
+                        let finalGdSteer: Double = {
+                            if ane.horizonAim.available && ane.horizonAim.evadingVehicle {
+                                return max(-1.0, min(1.0, gdOut.steerLx * 0.45 + ane.horizonAim.aimSteer * 0.55))
+                            }
+                            if ane.horizonAim.available && ane.horizonAim.navAligned {
+                                return max(-1.0, min(1.0, gdOut.steerLx * 0.80 + ane.horizonAim.aimSteer * 0.20))
+                            }
+                            return gdOut.steerLx
+                        }()
+                        tunedLX = Int16(max(-32767, min(32767, Int((finalGdSteer * 32767.0).rounded()))))
+                        let canBrakeNow = (estSpeedMps >= 5.5 && latestSwiftS0MotionEnergy >= 0.032)
+                        let horizonImmBrk = ane.horizonAim.available && ane.horizonAim.imminentCollision
+                        if gdOut.brakeL2 >= 0.10 || horizonImmBrk {
                             tunedR2 = 0
-                            tunedL2 = max(tunedL2, 185)
-                            tunedLX = depthSteer != 0 ? depthSteer : tunedLX
-                        } else if trust >= 0.70 && ane.frontCollisionRisk {
-                            tunedR2 = min(tunedR2, 85)
-                            tunedL2 = max(tunedL2, 110)
-                            tunedLX = depthSteer
-                        } else if !pidOut.gpsDetected {
-                            let w = trust >= 0.70 ? 1.0 : ((trust - 0.50) / 0.20)
-                            tunedLX = Int16((Double(tunedLX) * (1.0 - w) + Double(depthSteer) * w).rounded())
+                            let reqBrk = horizonImmBrk ? max(gdOut.brakeL2, 0.72) : gdOut.brakeL2
+                            tunedL2 = canBrakeNow
+                                ? UInt8(max(45, min(235, Int((reqBrk * 255.0).rounded()))))
+                                : 0
                         } else {
-                            // Linear ramp in 0.50..0.70; full 30% Depth blend at >= 0.70
-                            let w = trust >= 0.70 ? 0.30 : (0.30 * ((trust - 0.50) / 0.20))
-                            tunedLX = Int16((Double(pidOut.leftX) * (1.0 - w) + Double(depthSteer) * w).rounded())
+                            tunedL2 = 0
+                            let rawR2 = Int((gdOut.throttleR2 * 255.0).rounded())
+                            let minFloor = (estSpeedMps < 4.0 && gdOut.freeDistM >= 5.0) ? 120 : 0
+                            tunedR2 = UInt8(max(minFloor, min(255, rawR2)))
+                        }
+                    } else {
+                        // Fuse M4 ANE 3D Road Depth (DepthAnythingV2) gated by cameraAlignment.depthTrust hysteresis!
+                        let trust = ane.cameraAlignment.depthTrust
+                        if ane.depthAvailable && trust >= 0.50 {
+                            let depthSteer = Int16(max(-28000, min(28000, (ane.depthSteerBias * 26000.0).rounded())))
+                            if trust >= 0.70, let flowTTC = ane.cameraAlignment.flowTTCSeconds, flowTTC <= 1.1 {
+                                tunedR2 = 0
+                                tunedL2 = max(tunedL2, 185)
+                                tunedLX = depthSteer != 0 ? depthSteer : tunedLX
+                            } else if trust >= 0.70 && ane.frontCollisionRisk {
+                                tunedR2 = min(tunedR2, 85)
+                                tunedL2 = max(tunedL2, 110)
+                                tunedLX = depthSteer
+                            } else if !pidOut.gpsDetected {
+                                let w = trust >= 0.70 ? 1.0 : ((trust - 0.50) / 0.20)
+                                tunedLX = Int16((Double(tunedLX) * (1.0 - w) + Double(depthSteer) * w).rounded())
+                            } else {
+                                // Linear ramp in 0.50..0.70; full 30% Depth blend at >= 0.70
+                                let w = trust >= 0.70 ? 0.30 : (0.30 * ((trust - 0.50) / 0.20))
+                                tunedLX = Int16((Double(pidOut.leftX) * (1.0 - w) + Double(depthSteer) * w).rounded())
+                            }
                         }
                     }
                     var assistLY: Int16 = stuckLowDiffSeconds >= 0.8 ? -26000 : 0
@@ -11138,8 +11391,14 @@ public final class NativePS5StudioModel: ObservableObject {
                     let steerPct = Int((Double(analog.leftX) / 320.0).rounded())
                     let r2Pct = Int((Double(analog.r2State) / 2.55).rounded())
                     let l2Pct = Int((Double(analog.l2State) / 2.55).rounded())
+                    if let gdOut = fastLoopGridOut {
+                        lastOccupancyGridDriverOutput = gdOut
+                    }
                     if cachedVisionScene == "driving" {
-                        if ane.frontCollisionRisk {
+                        if fastLoopGridActive, let gdOut = fastLoopGridOut {
+                            let modeStr = (gdOut.mode == 4) ? "緊急防撞" : (gdOut.mode == 3 ? "BEV繞障" : (gdOut.mode == 2 ? "入彎預煞" : (gdOut.mode == 1 ? "MAX150" : "巡航加速")))
+                            drivingControlExplanation = "🧭 OccupancyGridDriver[\(modeStr)]：淨空 \(String(format: "%.1f", gdOut.freeDistM))m・車道偏 \(String(format: "%+.1f", gdOut.selectedOffsetM))m → LX=\(steerPct)% R2=\(r2Pct)% L2=\(l2Pct)%"
+                        } else if ane.frontCollisionRisk {
                             drivingControlExplanation = "🚨 3D 碰撞預警 (正前僅 \(Int(ane.depthCenterOpen*100))%) → 減速點煞 L2=\(l2Pct)% + 往較開闊側轉向 LX=\(steerPct)%"
                         } else if pidOut.gpsDetected {
                             drivingControlExplanation = "🛣️ GPS導航 (70%, 偏角 \(String(format: "%+.2f", pidOut.nearOffset))) ＋ 3D深度 (30%, 偏角 \(String(format: "%+.2f", ane.depthSteerBias))) → 融合轉向 \(steerPct)%，油門 R2=\(r2Pct)%\(analog.corneringCapped ? " [過彎限速]" : "")"
@@ -11151,7 +11410,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     }
 
                     let modeWhy = cachedVisionScene == "driving"
-                        ? (ane.frontCollisionRisk ? "ANE 3D 碰撞閃避" : (pidOut.gpsDetected ? "HSV+PID 沿 GPS + ANE 3D" : "ANE 3D 找開闊道路巡航"))
+                        ? (fastLoopGridActive ? "OccupancyGridDriver BEV 格點駕控" : (ane.frontCollisionRisk ? "ANE 3D 碰撞閃避" : (pidOut.gpsDetected ? "HSV+PID 沿 GPS + ANE 3D" : "ANE 3D 找開闊道路巡航")))
                         : "步行導航 [\(metaMoveDirection)] + ANE 角色置中"
                     currentDecisionSource = "⚡ 快迴圈 \(String(format: "%.0f", measuredFPS)) FPS（\(modeWhy)）"
                     fastLoopSummary = pidOut.gpsDetected

@@ -56,8 +56,11 @@ echo "[9/10] SIM_S0_100 Production Swift S0 100-Random-Track Verification (60Hz 
 echo "[10/11] SIM_ENV_100 Unified Semantic Environment Map + Walking & Driving S0 (50+50 Benchmark)..."
 "$PY" "${ROOT}/scripts/verification/sim_env_map_walk_and_drive.py" --no-video
 
-echo "[11/11] SIM_GRID_25CM 25cm Dual-Freq Cell Grid + 4-Pillar Physical Self-Scoring (30/30 Benchmark)..."
+echo "[11/12] SIM_GRID_25CM 25cm Dual-Freq Cell Grid + 4-Pillar Physical Self-Scoring (30/30 Benchmark)..."
 "$PY" "${ROOT}/scripts/verification/sim_grid25cm_interact_and_edge.py" --no-video
+
+echo "[12/12] PhysicalWaterReferee Production Swift Verification (Dry/GPS/BlueWall/Bridge vs Real Harbor)..."
+"$PY" "${ROOT}/scripts/verification/test_physical_water_referee.py"
 
 echo "============================================================================"
 echo "🎉 ALL 11 AUTOMATED VERIFICATION SUITES PASSED!"

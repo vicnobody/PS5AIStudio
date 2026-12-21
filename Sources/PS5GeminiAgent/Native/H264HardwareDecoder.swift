@@ -27,6 +27,9 @@ public final class H264HardwareDecoder: @unchecked Sendable {
 
     private var latestAIImage: CGImage?
     private var latestBuffer: CVPixelBuffer?
+    private var latestMinimapCG: CGImage?
+    private var lastMinimapCropAt: TimeInterval = 0
+    private var decodedPixelBufferHandler: (@Sendable (CVPixelBuffer) -> Void)?
     private var latestDirectCVFrame: DirectCVFrame = .empty
     private var previousLumaGrid: [UInt8] = []
     private var compassStripHistory: [[UInt8]] = []
@@ -232,6 +235,16 @@ public final class H264HardwareDecoder: @unchecked Sendable {
 
     public func latestPixelBuffer() -> CVPixelBuffer? {
         lock.withLock { latestBuffer }
+    }
+
+    /// Returns the latest live cropped GTA 6 bottom-left minimap CGImage (~15 Hz, zero CIContext overhead).
+    public func latestMinimapCropCG() -> CGImage? {
+        lock.withLock { latestMinimapCG }
+    }
+
+    /// Registers a zero-copy callback invoked immediately whenever VideoToolbox decodes a fresh BGRA `CVPixelBuffer` (50–60 FPS).
+    public func setDecodedPixelBufferHandler(_ handler: (@Sendable (CVPixelBuffer) -> Void)?) {
+        lock.withLock { decodedPixelBufferHandler = handler }
     }
 
     public func latestDirectCV() -> DirectCVFrame {
@@ -584,10 +597,12 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                     return
                 }
                 let vtMs = max(0.3, min(12.0, (Date().timeIntervalSinceReferenceDate - vtStart) * 1000.0))
-                self.lock.withLock {
+                let pbHandler: (@Sendable (CVPixelBuffer) -> Void)? = self.lock.withLock {
                     self.latestBuffer = pixelBuffer
                     self.lastVTDecodeMs = self.lastVTDecodeMs * 0.8 + vtMs * 0.2
+                    return self.decodedPixelBufferHandler
                 }
+                pbHandler?(pixelBuffer)
 
                 let imgSB = Self.makeImageSampleBuffer(from: pixelBuffer)
                 let fallbackLayers: [AVSampleBufferDisplayLayer] = self.lock.withLock {
@@ -1715,21 +1730,71 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         let roadOpenC = rmRes.openC
         let roadOpenR = rmRes.openR
 
+        // 4c. Live Minimap Crop CGImage (~15 Hz, <0.08ms direct BGRA copy) for side-by-side BEV alignment inspection!
+        let nowMiniCrop = Date().timeIntervalSinceReferenceDate
+        let wantMiniCrop: Bool = lock.withLock {
+            if nowMiniCrop - lastMinimapCropAt >= 0.065 {
+                lastMinimapCropAt = nowMiniCrop
+                return true
+            }
+            return false
+        }
+        if wantMiniCrop {
+            let cropX0 = max(0, Int(Double(w) * 0.008))
+            let cropY0 = max(0, Int(Double(h) * 0.690))
+            let cropW = max(32, min(w - cropX0, Int(Double(w) * 0.215)))
+            let cropH = max(24, min(h - cropY0, Int(Double(h) * 0.265)))
+            let outW = 192, outH = 128
+            var rgba = [UInt8](repeating: 255, count: outW * outH * 4)
+            for oy in 0..<outH {
+                let sy = min(h - 1, cropY0 + (oy * cropH) / outH)
+                let rowOff = sy * bytesPerRow
+                let dstRow = oy * outW * 4
+                for ox in 0..<outW {
+                    let sx = min(w - 1, cropX0 + (ox * cropW) / outW)
+                    let srcOff = rowOff + sx * 4
+                    let dOff = dstRow + ox * 4
+                    rgba[dOff] = ptr[srcOff + 2]     // R
+                    rgba[dOff + 1] = ptr[srcOff + 1] // G
+                    rgba[dOff + 2] = ptr[srcOff]     // B
+                    rgba[dOff + 3] = 255
+                }
+            }
+            let miniCG: CGImage? = rgba.withUnsafeMutableBytes { rawPtr in
+                guard let basePtr = rawPtr.baseAddress,
+                      let ctx = CGContext(
+                        data: basePtr,
+                        width: outW, height: outH,
+                        bitsPerComponent: 8, bytesPerRow: outW * 4,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                      ) else { return nil }
+                return ctx.makeImage()
+            }
+            if let miniCG {
+                lock.withLock { latestMinimapCG = miniCG }
+            }
+        }
+
         // 4d. 16x16 Ego-Heading-Aligned Minimap Road/Building/Police/Shop Occupancy Grid for Unified BEV (<0.05ms zero-copy)
-        //     Row 0 = far ahead (28m), Row 15 = ego nose (0m); Col 0 = -12m (left), Col 15 = +12m (right).
+        //     EXACTLY matches the BEV +10m forward / -3m rear / ±6.5m lateral coordinate frame (1:1 alignment!):
+        //     Row 0 = +10.0m ahead, Row 15 = -3.0m rear; Col 0 = -6.5m left, Col 15 = +6.5m right.
         var minimapBevGrid = [UInt8](repeating: 0, count: 256)
         do {
-            let arrowRad = purePursuitArrowDeg * Double.pi / 180.0
+            // GTA 6 minimap is Heading-Up (player arrow points straight UP at ~50% width, ~74% height of minimap box).
+            // Use gentle arrow compensation when small (<25 deg), otherwise keep pure Heading-Up so BEV locks 1:1 with minimap!
+            let clampedArrowDeg = abs(purePursuitArrowDeg) <= 25.0 ? purePursuitArrowDeg : 0.0
+            let arrowRad = clampedArrowDeg * Double.pi / 180.0
             let cosA = cos(arrowRad), sinA = sin(arrowRad)
             let playerPxX = Double(miniX0) + Double(miniW) * 0.50
-            let playerPxY = Double(miniY0) + Double(miniH) * 0.78
-            let pxPerMeterX = (Double(miniW) * 0.48) / 24.0
-            let pxPerMeterY = (Double(miniH) * 0.76) / 30.0
+            let playerPxY = Double(miniY0) + Double(miniH) * 0.74
+            // Calibrated GTA 6 minimap scale: ~10m ahead spans ~32% of minimap height, -3m behind spans ~10% below arrow
+            let pxPerMeterY = Double(miniH) / 31.0
+            let pxPerMeterX = pxPerMeterY
             for gy in 0..<16 {
-                let distM = (Double(15 - gy) / 15.0) * 28.0
+                let distM = 10.0 - (Double(gy) / 15.0) * 13.0 // +10.0m (top) .. -3.0m (bottom)
                 for gx in 0..<16 {
-                    let latM = ((Double(gx) / 15.0) * 2.0 - 1.0) * 12.0
-                    // Rotate ego-frame (+latM=right, +distM=forward) by minimap arrow heading into minimap pixel coords
+                    let latM = ((Double(gx) / 15.0) * 2.0 - 1.0) * 6.5 // -6.5m (left) .. +6.5m (right)
                     let mRight = latM * cosA + distM * sinA
                     let mUp = -latM * sinA + distM * cosA
                     let px = Int((playerPxX + mRight * pxPerMeterX).rounded())
@@ -1748,8 +1813,10 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                         cell = 4 // Shop / Pay 'n' Spray POI blip
                     } else if luma >= roadLumaThresh && hsv.s <= roadSatThresh {
                         cell = 1 // Drivable minimap road / parking asphalt
+                    } else if luma <= 92 && hsv.s <= 0.32 {
+                        cell = 5 // Minimap dark building footprint / solid block
                     } else {
-                        cell = 0 // Off-road building / curb / grass
+                        cell = 0 // Off-road grass / terrain
                     }
                     minimapBevGrid[gy * 16 + gx] = cell
                 }

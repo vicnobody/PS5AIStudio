@@ -9,19 +9,26 @@ dist/
 # Secrets & Environment
 .env
 .env.*
+!.env.example
 
 # Python virtual environments & caches
 local_d1/.venv/
 lerobot_ps5/.venv/
 policy_studio/.venv/
+.pytest_cache/
 **/__pycache__/
 *.pyc
 
 # Large binaries, vendor builds, models, checkpoints & personal recordings
 vendor/
-models/
+models/*
+!models/mobileclip_s0_gta6_prompts.json
 outputs/
 datasets/
+data/gta6_driving_84k/
+e2e_driver/cache/
+e2e_driver/checkpoints/
+e2e_driver/reports/
 lerobot_dataset_v3/
 live_stream/
 local_d1/d1-omni-600M-MLX-4bit/
