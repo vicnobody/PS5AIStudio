@@ -3465,8 +3465,13 @@ do {
     let snap84 = gm84.snapshot(timestamp: 2.2)
     let nearWater84 = snap84.nearCells.filter { $0 == LocalGridCellState.waterLightBlue.rawValue }.count
     let nearStairs84 = snap84.nearCells.filter { $0 == LocalGridCellState.stairsClimbable.rawValue }.count
-    let c84Ok = darkWallBlocked && selfBodyFiltered && parkedCarStaticLF && nearWater84 >= 8 && nearStairs84 >= 3
-    results.append(TestRes(id: "C84_OFFLINE_COLLISION_PERCEPTION_FIX", title: "實機離線衝突修正驗證（暗牆深度覆蓋／低深反光水域接地投影／樓梯綠格／低光流停放車鎖LF／肩後自身過濾）", passed: c84Ok, detail: "darkWallBlk=\(darkWallBlocked) selfFilt=\(selfBodyFiltered) parkedLF=\(parkedCarStaticLF) nearWater=\(nearWater84) nearStairs=\(nearStairs84)"))
+    // Case C: Shadowed asphalt mislabeled by ADE20K as water, but physical water referee says FALSE -> MUST paint 0 fake water!
+    gm84.reset()
+    gm84.ingestRealPerception(forwardStepM: 0.0, deltaYawRad: 0.0, depth214x120: dLowWater, sem64x64: sWaterStairs, hfFlow64x36: fZero, yoloDetections: [], isDriving: false, waterPhysicalAllowed: false, nowTs: 3.0)
+    gm84.ingestRealPerception(forwardStepM: 0.0, deltaYawRad: 0.0, depth214x120: dLowWater, sem64x64: sWaterStairs, hfFlow64x36: fZero, yoloDetections: [], isDriving: false, waterPhysicalAllowed: false, nowTs: 3.2)
+    let fakeWaterBlocked = gm84.snapshot(timestamp: 3.2).nearCells.filter { $0 == LocalGridCellState.waterLightBlue.rawValue }.count == 0
+    let c84Ok = darkWallBlocked && selfBodyFiltered && parkedCarStaticLF && nearWater84 >= 8 && nearStairs84 >= 3 && fakeWaterBlocked
+    results.append(TestRes(id: "C84_OFFLINE_COLLISION_PERCEPTION_FIX", title: "實機離線衝突修正驗證（暗牆深度覆蓋／低深反光水域接地投影／假水域裁判否決／樓梯綠格／停放車鎖LF／自身過濾）", passed: c84Ok, detail: "darkWallBlk=\(darkWallBlocked) selfFilt=\(selfBodyFiltered) parkedLF=\(parkedCarStaticLF) nearWater=\(nearWater84) nearStairs=\(nearStairs84) fakeWaterVeto=\(fakeWaterBlocked)"))
 }
 
 let enc = JSONEncoder()

@@ -77,6 +77,7 @@ struct AuditJob: Codable {
     let imagePath: String
     let tSec: Double
     let isMenuLikely: Bool
+    let waterPhysicalAllowed: Bool
     let realFwdFlowPx: Double
     let estForwardStepM: Double
     let estDeltaYawRad: Double
@@ -298,6 +299,7 @@ for (idx, job) in jobs.enumerated() {
             yoloDetections: tupleBoxes,
             isDriving: isDrivingEst,
             isWanted: false,
+            waterPhysicalAllowed: job.waterPhysicalAllowed,
             nowTs: job.tSec
         )
     }
@@ -354,8 +356,8 @@ for (idx, job) in jobs.enumerated() {
             details.append(String(format: "靜止車誤判HF移動:光流=%.2f卻標v=%.1fm/s", staticCarBoxes[0].boxFlow, hfCars[0].speedMps))
             severity += 2.4
         }
-        // C4: WATER / STAIRS MISS — ADE20K detects real water (>=10%) or stairs (>=2.5%), yet ±3m BEV painted 0!
-        if adeWaterPct >= 10.0 && nearWater == 0 {
+        // C4: WATER / STAIRS MISS — ADE20K detects physically verified real water (>=10%) or stairs (>=2.5%), yet ±3m BEV painted 0!
+        if job.waterPhysicalAllowed && adeWaterPct >= 10.0 && nearWater == 0 {
             conflicts.append("C4_WATER_MISS")
             details.append(String(format: "漏水域:ADE20K水=%.0f%%但BEV水格=0", adeWaterPct))
             severity += 3.2
@@ -469,6 +471,19 @@ def extract_20_videos(out_frames_dir: Path, max_videos: int = 20, frames_per_vid
             cv2.imwrite(str(img_p), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
 
             is_menu, has_gps, nav_dir = analyze_minimap_and_menu(frame)
+            h_f, w_f = frame.shape[:2]
+            mm_f = frame[int(h_f * 0.72):int(h_f * 0.94), int(w_f * 0.03):int(w_f * 0.21)]
+            mb_f, mg_f, mr_f = mm_f[:, :, 0].astype(np.float32), mm_f[:, :, 1].astype(np.float32), mm_f[:, :, 2].astype(np.float32)
+            mm_wat_f = float(np.mean(((mb_f > mr_f + 8.0) & (mg_f > mr_f + 4.0)) | ((mb_f > mr_f + 12.0) & (mb_f > mg_f + 4.0))))
+            water_phys_ok = mm_wat_f >= 0.08
+            if not water_phys_ok:
+                roi_f = frame[int(h_f * 0.55):int(h_f * 0.92), int(w_f * 0.55):int(w_f * 0.95)]
+                gr_f = cv2.cvtColor(roi_f, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                gx_f = float(np.mean(np.abs(cv2.Sobel(gr_f, cv2.CV_32F, 1, 0, ksize=3))))
+                gy_f = float(np.mean(np.abs(cv2.Sobel(gr_f, cv2.CV_32F, 0, 1, ksize=3))))
+                rb_f, rg_f, rr_f = roi_f[:, :, 0].astype(np.float32), roi_f[:, :, 1].astype(np.float32), roi_f[:, :, 2].astype(np.float32)
+                cyan_f = float(np.mean((rb_f > rr_f + 24.0) & (rg_f > rr_f + 12.0) & (rb_f > 110.0)))
+                water_phys_ok = ((gy_f / max(0.1, gx_f)) >= 2.25 and mm_wat_f >= 0.03) or (cyan_f >= 0.05)
             gray = cv2.cvtColor(cv2.resize(frame, (128, 72)), cv2.COLOR_BGR2GRAY)
             real_fwd_flow = 0.0
             est_dyaw = 0.0
@@ -495,6 +510,7 @@ def extract_20_videos(out_frames_dir: Path, max_videos: int = 20, frames_per_vid
                 "imagePath": str(img_p),
                 "tSec": round(fi / sample_fps, 2),
                 "isMenuLikely": is_menu,
+                "waterPhysicalAllowed": water_phys_ok,
                 "realFwdFlowPx": round(real_fwd_flow, 3),
                 "estForwardStepM": round(est_fwd_m, 4),
                 "estDeltaYawRad": round(est_dyaw, 4),

@@ -63,14 +63,15 @@ COL_STAIRS_GREEN = (95, 240, 120)
 
 # 8 Hand-Picked Iconic Pure-Raw (854x480) Real Collisions covering Walls, Driving, Cars, and Water+Seawall!
 FEATURED_CLIPS = [
-    ("01_drive_wall_barrier", "proof_20261220_204556.mp4", 15.8, "DRIVING INTO WALL / BARRIER"),
-    ("02_drive_wall_crash",   "proof_20261220_194608.mp4", 41.1, "DRIVING INTO CONCRETE WALL"),
-    ("03_walk_solid_wall",    "proof_20261221_062312.mp4", 165.9, "WALKING INTO BUILDING WALL"),
-    ("04_walk_concrete_wall", "proof_20261220_051740.mp4", 24.5, "CONTINUOUS RED WALL CONTOUR"),
-    ("05_walk_alley_wall",    "proof_20261218_211229.mp4", 20.9, "ALLEY WALL & FENCE IMPACT"),
-    ("06_drive_car_impact",   "proof_20261220_150105.mp4", 9.2,  "DRIVING CAR-TO-CAR COLLISION"),
-    ("07_walk_parked_car",    "proof_20261220_004823.mp4", 21.8, "WALKING INTO PARKED CAR"),
-    ("08_harbor_seawall_wat", "proof_20261221_055128.mp4", 29.8, "SEAWALL + HARBOR WATER"),
+    ("01_drive_wall_barrier",  "proof_20261220_204556.mp4", 15.8,  "DRIVING INTO WALL / BARRIER"),
+    ("02_drive_wall_crash",    "proof_20261220_194608.mp4", 41.1,  "DRIVING INTO CONCRETE WALL"),
+    ("03_walk_solid_wall",     "proof_20261221_062312.mp4", 165.9, "WALKING INTO BUILDING WALL"),
+    ("04_walk_concrete_wall",  "proof_20261220_051740.mp4", 24.5,  "CONTINUOUS RED WALL CONTOUR"),
+    ("05_walk_alley_wall",     "proof_20261218_211229.mp4", 20.9,  "ALLEY WALL & FENCE IMPACT"),
+    ("06_drive_car_impact",    "proof_20261220_150105.mp4", 9.2,   "DRIVING CAR-TO-CAR (NO FAKE WATER)"),
+    ("07_walk_parked_car",     "proof_20261220_004823.mp4", 21.8,  "WALKING INTO PARKED CAR"),
+    ("08_tree_shadow_fixed",   "proof_20261221_055128.mp4", 29.8,  "TREE + SHADOW ROAD (WATER VETOED!)"),
+    ("09_real_harbor_water",   "proof_20261220_210123.mp4", 87.7,  "VERIFIED REAL HARBOR WATER"),
 ]
 
 SWIFT_10M3M_SRC = r'''
@@ -90,6 +91,7 @@ struct Job10m3m: Codable {
     let relSec: Double
     let tVidSec: Double
     let isMenuLikely: Bool
+    let waterPhysicalAllowed: Bool
     let realFwdFlowPx: Double
     let realLatJoltPx: Double
     let estForwardStepM: Double
@@ -287,6 +289,7 @@ for (idx, job) in jobs.enumerated() {
             yoloDetections: tupleBoxes,
             isDriving: isDriving,
             isWanted: false,
+            waterPhysicalAllowed: job.waterPhysicalAllowed,
             nowTs: nowTs
         )
     }
@@ -676,6 +679,32 @@ def hunt_true_physical_collisions_worker(vpath_str: str) -> List[Dict[str, Any]]
     return evs
 
 
+def verify_physical_water_referee(frame: np.ndarray) -> bool:
+    """
+    Strict Independent Physical Water Referee:
+      Veto ADE20K water hallucinations on shadowed asphalt/trees/city roads!
+      Allows BEV Light-Blue Water ONLY when independently corroborated by:
+        1. GTA 6 Bottom-Left Minimap Water/Teal color (>= 8% of minimap), OR
+        2. Horizontal wave-ripple texture ratio gy/gx >= 2.25 with >= 3% minimap water, OR
+        3. Bright cyan swimming-pool water (>= 5% of lower frame).
+    """
+    h, w = frame.shape[:2]
+    mm = frame[int(h * 0.72):int(h * 0.94), int(w * 0.03):int(w * 0.21)]
+    mb, mg, mr = mm[:, :, 0].astype(np.float32), mm[:, :, 1].astype(np.float32), mm[:, :, 2].astype(np.float32)
+    mm_water = float(np.mean(((mb > mr + 8.0) & (mg > mr + 4.0)) | ((mb > mr + 12.0) & (mb > mg + 4.0))))
+    if mm_water >= 0.08:
+        return True
+    roi = frame[int(h * 0.55):int(h * 0.92), int(w * 0.55):int(w * 0.95)]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))))
+    gy = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))))
+    if (gy / max(0.1, gx)) >= 2.25 and mm_water >= 0.03:
+        return True
+    rb, rg, rr = roi[:, :, 0].astype(np.float32), roi[:, :, 1].astype(np.float32), roi[:, :, 2].astype(np.float32)
+    cyan_pool = float(np.mean((rb > rr + 24.0) & (rg > rr + 12.0) & (rb > 110.0)))
+    return cyan_pool >= 0.05
+
+
 def extract_window_worker(task: Tuple[str, int, str, str, str, float, List[float], str]) -> List[Dict[str, Any]]:
     job_kind, gid, clip_tag, vpath_str, ev_type, t_impact, rel_offsets, fdir_str = task
     fdir = Path(fdir_str)
@@ -694,6 +723,7 @@ def extract_window_worker(task: Tuple[str, int, str, str, str, float, List[float
         img_p = fdir / f"{job_kind}_{gid:03d}_{fi:02d}.jpg"
         cv2.imwrite(str(img_p), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
         m_flag = is_menu_frame(frame)
+        w_ok = verify_physical_water_referee(frame)
         gray = cv2.cvtColor(cv2.resize(frame, (128, 72)), cv2.COLOR_BGR2GRAY)
 
         real_fwd, lat_jolt, est_dyaw, est_fwd_m = 0.0, 0.0, 0.0, 0.0
@@ -725,6 +755,7 @@ def extract_window_worker(task: Tuple[str, int, str, str, str, float, List[float
             "relSec": rel_s,
             "tVidSec": round(t_vid, 2),
             "isMenuLikely": m_flag,
+            "waterPhysicalAllowed": w_ok,
             "realFwdFlowPx": round(real_fwd, 3),
             "realLatJoltPx": round(lat_jolt, 3),
             "estForwardStepM": round(est_fwd_m, 4),
@@ -810,26 +841,27 @@ def main() -> int:
     CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
     # 1. Hunt pure-raw TRUE physical collisions across all 520 raw videos
-    all_vids = [str(p) for p in sorted(OUT_DIR.glob("proof_*.mp4")) if p.stat().st_size >= 150_000]
-    t0 = time.time()
-    all_evs: List[Dict[str, Any]] = []
-    with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        for res in ex.map(hunt_true_physical_collisions_worker, all_vids):
-            all_evs.extend(res)
-
-    # Prefer distinct pure-raw videos (max 1 per video for top 100 benchmark!)
-    all_evs.sort(key=lambda x: (0 if x["eventType"] == "HARD_IMPACT_STOP" else (1 if x["eventType"] == "BLOCKED_WALL_STALL" else 2), -x["score"]))
     picked_bench: List[Dict[str, Any]] = []
-    used_v = set()
-    for ev in all_evs:
-        if ev["vidName"] in used_v:
-            continue
-        used_v.add(ev["vidName"])
-        picked_bench.append(ev)
-        if len(picked_bench) >= args.bench_events:
-            break
-    print(f"Hunted {len(all_evs)} TRUE physical collision arrests across pure-raw corpus in {time.time() - t0:.1f}s -> benchmarking Top {len(picked_bench)} distinct raw videos!")
-    sys.stdout.flush()
+    if args.bench_events > 0:
+        all_vids = [str(p) for p in sorted(OUT_DIR.glob("proof_*.mp4")) if p.stat().st_size >= 150_000]
+        t0 = time.time()
+        all_evs: List[Dict[str, Any]] = []
+        with ProcessPoolExecutor(max_workers=args.workers) as ex:
+            for res in ex.map(hunt_true_physical_collisions_worker, all_vids):
+                all_evs.extend(res)
+
+        # Prefer distinct pure-raw videos (max 1 per video for top 100 benchmark!)
+        all_evs.sort(key=lambda x: (0 if x["eventType"] == "HARD_IMPACT_STOP" else (1 if x["eventType"] == "BLOCKED_WALL_STALL" else 2), -x["score"]))
+        used_v = set()
+        for ev in all_evs:
+            if ev["vidName"] in used_v:
+                continue
+            used_v.add(ev["vidName"])
+            picked_bench.append(ev)
+            if len(picked_bench) >= args.bench_events:
+                break
+        print(f"Hunted {len(all_evs)} TRUE physical collision arrests across pure-raw corpus in {time.time() - t0:.1f}s -> benchmarking Top {len(picked_bench)} distinct raw videos!")
+        sys.stdout.flush()
 
     with tempfile.TemporaryDirectory(prefix="bev10m3m_") as td:
         tdir = Path(td)
@@ -954,13 +986,12 @@ def main() -> int:
             print(f"  Rendered {out_mp4.name:34s} | {g['verdict']:18s} | Lead=+{g['leadTimeSec']:.1f}s | Red={g['maxRedInZone']} Car={g['maxCarInZone']} Wat={g['maxWaterInZone']}")
 
         w_reel.release()
-        while len(sheet_tiles) < 8:
+        while len(sheet_tiles) < 9:
             sheet_tiles.append(np.zeros((380, 640, 3), dtype=np.uint8))
         sheet = np.vstack([
-            np.hstack([sheet_tiles[0], sheet_tiles[1]]),
-            np.hstack([sheet_tiles[2], sheet_tiles[3]]),
-            np.hstack([sheet_tiles[4], sheet_tiles[5]]),
-            np.hstack([sheet_tiles[6], sheet_tiles[7]]),
+            np.hstack([sheet_tiles[0], sheet_tiles[1], sheet_tiles[2]]),
+            np.hstack([sheet_tiles[3], sheet_tiles[4], sheet_tiles[5]]),
+            np.hstack([sheet_tiles[6], sheet_tiles[7], sheet_tiles[8]]),
         ])
         sheet_p = OUT_DIR / "bev_10m_3m_collision_sheet.jpg"
         cv2.imwrite(str(sheet_p), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 88])

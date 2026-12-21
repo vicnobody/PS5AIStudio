@@ -997,6 +997,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
         yoloDetections: [(label: String, x: Double, y: Double, w: Double, h: Double, conf: Double)],
         isDriving: Bool,
         isWanted: Bool = false,
+        waterPhysicalAllowed: Bool = true,
         nowTs: TimeInterval
     ) {
         let dW = 214, dH = 120
@@ -1246,12 +1247,15 @@ public final class LocalCellGridMap: @unchecked Sendable {
                         continue
                     }
 
-                    // 2. Water / sea / harbor / pool (use ground-plane fusion so reflective flat water maps into BEV!)
+                    // 2. Water / sea / harbor / pool (gated by physical water referee: minimap water / horizontal ripple / cyan pool!
+                    //    Prevents ADE20K from hallucinating fake light-blue ocean on shadowed asphalt or tree shadows!)
                     if waterClasses.contains(semId) {
-                        let wd = min(dM, groundPlaneDistM(v))
-                        if wd >= 0.55 && wd <= fullHalfExtentM {
-                            waterPoints.append((wd * sinA, wd * cosA))
-                            if wd < nearestObsD { nearestObsD = wd }
+                        if waterPhysicalAllowed {
+                            let wd = min(dM, groundPlaneDistM(v))
+                            if wd >= 0.55 && wd <= fullHalfExtentM {
+                                waterPoints.append((wd * sinA, wd * cosA))
+                                if wd < nearestObsD { nearestObsD = wd }
+                            }
                         }
                         continue
                     }
