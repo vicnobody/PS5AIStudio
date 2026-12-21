@@ -3287,7 +3287,10 @@ do {
     let s0 = UnifiedCollisionFreeS0()
 
     // 1. Live perception self-car filter (own GTA 6 black SUV w=0.22, y2=0.80 MUST be ignored, while oncoming street car & close ped MUST be tracked!)
-    var dummyDepth = [Float](repeating: 0.45, count: 214 * 120)
+    var dummyDepth = [Float](repeating: 0.18, count: 214 * 120) // Sky/far background
+    for y in 45..<98 {
+        for x in 150..<214 { dummyDepth[y * 214 + x] = 0.65 } // Right-side building wall (~6m)
+    }
     // Put close pedestrian depth (0.84 -> ~4.0m directly ahead in center!)
     for y in 55..<90 {
         for x in 98..<118 { dummyDepth[y * 214 + x] = 0.84 }
@@ -3398,6 +3401,34 @@ do {
     let gEval = gScorer.evaluate(isOfflineVideoOnly: false)
     let g25Ok = wallBlocked && waterLightBlueOk && copRejected && hfCarRejected && lfBoardOk && gEval.totalScore >= 95.0
     results.append(TestRes(id: "C82_GRID25CM_SELF_SCORE", title: "25cm ±3m 雙頻格點地圖與四大物理自評（水淺藍／靜止紅牆阻擋／停放車上車可開／移動車與警察禁解鎖）", passed: g25Ok, detail: "score=\(String(format: "%.1f", gEval.totalScore))/100[\(gEval.grade)] water=\(waterLightBlueOk) wallBlk=\(wallBlocked) copRej=\(copRejected) hfRej=\(hfCarRejected) lfBoard=\(lfBoardOk)"))
+
+    // C83_WATER_STAIRS_AND_RELOAD: In water + stairs visible -> straight climb (lx==0, ly==-31000, tapSquare); trapped >=22s -> requestReloadSave!
+    let wCtrl = CleanSellCarController()
+    let climbOut = wCtrl.step(CleanSellCarController.Input(
+        nowTs: 1.0, dt: 0.08, vehicles: [], characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.32,
+        vlmObservation: "", ocrLines: [], depthOpenL: 0.85, depthOpenC: 0.15, depthOpenR: 0.20,
+        frontCollisionRisk: false, motionEnergy: 0.01, ringGlow: 0.0,
+        gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: nil,
+        turnBannerSteer: 0.0, turnBannerFeet: 0.0, minimapRoadSteerX: 0.0,
+        wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+        waterPct: 0.62, waterAheadHazard: true, hasLadderHint: true
+    ))
+    let straightClimbOk = (climbOut.isInWater && climbOut.ladderDetected && climbOut.lx == 0 && climbOut.ly == -31000 && climbOut.tapSquare)
+    var triggeredReload = false
+    let wCtrl2 = CleanSellCarController()
+    for tick in 0..<240 {
+        let out = wCtrl2.step(CleanSellCarController.Input(
+            nowTs: 1.0 + Double(tick) * 0.10, dt: 0.10, vehicles: [], characterDetected: true, characterCenterX: 0.5, characterBoxH: 0.32,
+            vlmObservation: "", ocrLines: [], depthOpenL: 0.5, depthOpenC: 0.5, depthOpenR: 0.5,
+            frontCollisionRisk: false, motionEnergy: 0.01, ringGlow: 0.0,
+            gpsDetected: false, gpsNearOffset: 0.0, gpsFarOffset: 0.0, gpsDistanceMeters: nil,
+            turnBannerSteer: 0.0, turnBannerFeet: 0.0, minimapRoadSteerX: 0.0,
+            wantedStars: 0, policeZoneRatio: 0.0, policeEscapeSteerX: 0.0, gpsBurnoutStall: false,
+            waterPct: 0.68, waterAheadHazard: true, hasLadderHint: false
+        ))
+        if out.requestReloadSave { triggeredReload = true; break }
+    }
+    results.append(TestRes(id: "C83_WATER_STAIRS_AND_RELOAD", title: "水域見樓梯直衝連按 □ 上岸（不再因牆深轉離）＋水中受困22秒無法脫困自動觸發載入存檔", passed: straightClimbOk && triggeredReload, detail: "straightClimb=\(straightClimbOk)(lx=\(climbOut.lx),ly=\(climbOut.ly),sq=\(climbOut.tapSquare)) reloadOnTrap=\(triggeredReload)"))
 }
 
 let enc = JSONEncoder()

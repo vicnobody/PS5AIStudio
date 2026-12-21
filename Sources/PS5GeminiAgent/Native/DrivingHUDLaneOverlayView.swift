@@ -179,31 +179,29 @@ struct DrivingHUDLaneOverlayView: View {
                 ctx.stroke(rawCenter, with: .color(Color.white.opacity(0.35)), style: StrokeStyle(lineWidth: 1.4, dash: [6, 5]))
             }
 
-            // 5. Glowing Safe Offset Avoidance Path (bows smoothly around pillars/cars!)
+            // 5. Highlighted GREEN Navigation Route on Gameplay Video
             if lane.safePathX.count == n {
                 var safePath = Path()
                 safePath.move(to: CGPoint(x: w * lane.safePathX[n - 1], y: h * lane.ysNorm[n - 1]))
                 for i in stride(from: n - 2, through: 0, by: -1) {
                     safePath.addLine(to: CGPoint(x: w * lane.safePathX[i], y: h * lane.ysNorm[i]))
                 }
-                let pathColor = abs(s0.obsAvoidShift) > 0.12
-                    ? Color(red: 0.25, green: 0.96, blue: 1.0)
-                    : Color(red: 0.20, green: 1.0, blue: 0.58)
-                ctx.stroke(safePath, with: .color(pathColor.opacity(0.32)), style: StrokeStyle(lineWidth: 7.0, lineCap: .round, lineJoin: .round))
-                ctx.stroke(safePath, with: .color(pathColor), style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
+                let navGreen = Color(red: 0.20, green: 1.0, blue: 0.45)
+                ctx.stroke(safePath, with: .color(navGreen.opacity(0.36)), style: StrokeStyle(lineWidth: 9.0, lineCap: .round, lineJoin: .round))
+                ctx.stroke(safePath, with: .color(navGreen), style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
             }
 
-            // 6. 1.0s Lookahead Aim Reticle at y = 0.56
+            // 6. Short-Term Green Navigation Target Reticle at y = 0.56
             let aimPt = CGPoint(x: w * lane.laneAimX, y: h * 0.56)
             let ringR: CGFloat = 10.0
             let aimRing = Path(ellipseIn: CGRect(x: aimPt.x - ringR, y: aimPt.y - ringR, width: ringR * 2, height: ringR * 2))
-            ctx.stroke(aimRing, with: .color(Color.yellow), lineWidth: 2.2)
+            ctx.stroke(aimRing, with: .color(Color(red: 0.22, green: 1.0, blue: 0.48)), lineWidth: 2.2)
             var cross = Path()
             cross.move(to: CGPoint(x: aimPt.x - 14, y: aimPt.y))
             cross.addLine(to: CGPoint(x: aimPt.x + 14, y: aimPt.y))
             cross.move(to: CGPoint(x: aimPt.x, y: aimPt.y - 14))
             cross.addLine(to: CGPoint(x: aimPt.x, y: aimPt.y + 14))
-            ctx.stroke(cross, with: .color(Color.yellow.opacity(0.9)), lineWidth: 1.4)
+            ctx.stroke(cross, with: .color(Color(red: 0.22, green: 1.0, blue: 0.48).opacity(0.95)), lineWidth: 1.4)
 
             // 7. Horizon reference ticks (left/right edges)
             let hy = h * lane.yHorizon
@@ -350,240 +348,144 @@ struct DrivingHUDLaneOverlayView: View {
         let radarH = min(180.0, max(126.0, size.height * 0.42))
         let fsd = model.lastANE.fsd
         let useFSD = hasFreshFSD
-        let maxDistM = 30.0
-        let halfLatM = 11.0
+        let maxDistM = 3.0 // ±3.0m BEV @ 25cm/cell = 24x24 (backed by 12m memory!)
+        let halfLatM = 3.0
 
         return ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 9)
-                .fill(Color(red: 0.04, green: 0.06, blue: 0.10).opacity(0.84))
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(laneTint.opacity(0.55), lineWidth: 1.2))
+                .fill(Color(red: 0.055, green: 0.065, blue: 0.088).opacity(0.88))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.green.opacity(0.55), lineWidth: 1.2))
 
             Canvas { ctx, sz in
                 let w = sz.width
                 let h = sz.height
-                let padTop: CGFloat = 18
-                let padBot: CGFloat = 18
-                let usableH = max(20, h - padTop - padBot)
-                let egoY = h - padBot
+                let padTop: CGFloat = 16
+                let padBot: CGFloat = 16
+                let side = min(w - 8, max(20, h - padTop - padBot))
+                let x0 = (w - side) * 0.5
+                let y0 = padTop + max(0, (h - padTop - padBot - side) * 0.5)
+                let cx = x0 + side * 0.5
+                let cy = y0 + side * 0.5
+                let pxPerM = (side * 0.5) / CGFloat(maxDistM)
+                let cellN = 24
+                let cellPx = side / CGFloat(cellN)
 
                 func m2px(latM: Double, distM: Double) -> CGPoint {
-                    let nx = 0.5 + (latM / (halfLatM * 2.0))
-                    let ny = max(0.0, min(1.0, distM / maxDistM))
-                    return CGPoint(
-                        x: max(4, min(w - 4, w * nx)),
-                        y: egoY - usableH * ny
-                    )
+                    let dx = max(-side * 0.5, min(side * 0.5, CGFloat(latM) * pxPerM))
+                    let dy = max(-side * 0.5, min(side * 0.5, CGFloat(-distM) * pxPerM))
+                    return CGPoint(x: cx + dx, y: cy + dy)
                 }
 
-                // Curved distance range arcs (8m RED, 16m ORANGE, 28m YELLOW — matching `lane_aim_depth_obstacles_proof.mp4`!)
-                let rings: [(Double, Color)] = [
-                    (8.0, Color.red.opacity(0.55)),
-                    (16.0, Color.orange.opacity(0.48)),
-                    (28.0, Color.yellow.opacity(0.35))
-                ]
-                for (dm, col) in rings {
-                    let rPx = usableH * CGFloat(dm / maxDistM)
-                    var arc = Path()
-                    arc.addArc(
-                        center: CGPoint(x: w * 0.5, y: egoY),
-                        radius: rPx,
-                        startAngle: .degrees(205),
-                        endAngle: .degrees(335),
-                        clockwise: false
-                    )
-                    ctx.stroke(arc, with: .color(col), style: StrokeStyle(lineWidth: 1.0))
+                // Crisp 25cm gridlines (roads/movable stay BLANK!)
+                for i in 0...cellN {
+                    let isMajor = (i % 4 == 0)
+                    let col = isMajor ? Color.white.opacity(0.18) : Color.white.opacity(0.06)
+                    let gx = x0 + CGFloat(i) * cellPx
+                    let gy = y0 + CGFloat(i) * cellPx
+                    var vl = Path(); vl.move(to: CGPoint(x: gx, y: y0)); vl.addLine(to: CGPoint(x: gx, y: y0 + side))
+                    var hl = Path(); hl.move(to: CGPoint(x: x0, y: gy)); hl.addLine(to: CGPoint(x: x0 + side, y: gy))
+                    ctx.stroke(vl, with: .color(col), lineWidth: isMajor ? 0.8 : 0.4)
+                    ctx.stroke(hl, with: .color(col), lineWidth: isMajor ? 0.8 : 0.4)
                 }
 
-                // 0. Live 16x16 Ego-Aligned Bottom-Left Minimap Road / Intersection / Police / Shop Ground Map Layer!
+                // Layer 1 (Base Map from 12m occupancy memory): Road=BLANK | Water=LIGHT BLUE | Obstacles=RED
+                let occ = model.lastANE.occupancyGrid
+                if occ.cells.count == occ.gridSize * occ.gridSize && occ.gridSize > 0 {
+                    let gN = occ.gridSize
+                    let halfG = Double(gN) * 0.5
+                    let cM = occ.cellSizeM
+                    let drawCellPx = max(2.2, CGFloat(cM) * pxPerM)
+                    for gy in 0..<gN {
+                        let distM = (halfG - (Double(gy) + 0.5)) * cM
+                        let rowOff = gy * gN
+                        for gx in 0..<gN {
+                            let k = occ.cells[rowOff + gx]
+                            guard k == 2 || k == 3 || k == 5 else { continue }
+                            let latM = ((Double(gx) + 0.5) - halfG) * cM
+                            guard abs(latM) <= halfLatM && abs(distM) <= maxDistM else { continue }
+                            let pt = m2px(latM: latM, distM: distM)
+                            let rect = CGRect(x: pt.x - drawCellPx * 0.5, y: pt.y - drawCellPx * 0.5, width: drawCellPx, height: drawCellPx)
+                            ctx.fill(Path(rect), with: .color(k == 3 ? Color(red: 0.42, green: 0.80, blue: 1.0).opacity(0.78) : Color(red: 0.96, green: 0.22, blue: 0.24).opacity(0.88)))
+                        }
+                    }
+                }
+
+                // Layer 2 (Objects OVERWRITE Map State!): Cars & People overwrite terrain/water/wall!
                 let cv = model.lastDirectCV
-                if cv.minimapBevGrid.count == 256 {
-                    let cellW = w / 16.0
-                    let cellH = (h - 28.0) / 16.0
-                    for gy in 0..<16 {
-                        for gx in 0..<16 {
-                            let cell = cv.minimapBevGrid[gy * 16 + gx]
-                            guard cell != 0 else { continue }
-                            let rx = CGFloat(gx) * cellW
-                            let ry = 10.0 + CGFloat(gy) * cellH
-                            let rect = CGRect(x: rx, y: ry, width: cellW + 0.6, height: cellH + 0.6)
-                            let fillCol: Color
-                            switch cell {
-                            case 1: fillCol = Color(red: 0.58, green: 0.66, blue: 0.74).opacity(0.22) // Minimap asphalt road / intersection
-                            case 2: fillCol = Color.cyan.opacity(0.28)                               // Cyan GPS corridor
-                            case 3: fillCol = Color.red.opacity(0.32)                                // Police search/vision cone
-                            case 4: fillCol = Color.purple.opacity(0.45)                             // Shop / Pay 'n' Spray POI
-                            default: continue
-                            }
-                            ctx.fill(Path(rect), with: .color(fillCol))
-                        }
-                    }
-                }
-
-                // Live Unified BEV GPS Polyline + Obstacle-Avoiding Planned Path (EXACT same plan fed into S0!)
-                let bevPlan = model.liveBEVLocalPlan
-                let hasRealGPSPoly = bevPlan.gpsPoints.count >= 2
-                let hasGPS = hasRealGPSPoly || cv.purePursuitDetected || cv.gpsDetected
-                let gpsSteer: Double = cv.purePursuitDetected
-                    ? max(-1.0, min(1.0, cv.purePursuitSteer))
-                    : (cv.gpsDetected ? max(-1.0, min(1.0, cv.nearOffset * 0.65 + cv.farOffset * 0.35)) : 0.0)
-                // Signed bend (NEVER unsigned abs(curvature)!) if falling back when minimap polyline is unavailable
-                let signedFarBend: Double = cv.gpsDetected ? max(-1.0, min(1.0, cv.farOffset)) : gpsSteer
-
-                func gpsCenterLatM(atDistM dm: Double) -> Double {
-                    if hasRealGPSPoly {
-                        // Interpolate directly along the real arrow-compensated minimap cyan GPS polyline!
-                        let pts = bevPlan.gpsPoints
-                        if dm <= pts[0].distM { return pts[0].latM }
-                        for i in 1..<pts.count {
-                            if dm <= pts[i].distM {
-                                let d0 = pts[i - 1].distM, d1 = pts[i].distM
-                                let frac = abs(d1 - d0) > 0.05 ? max(0.0, min(1.0, (dm - d0) / (d1 - d0))) : 0.0
-                                return pts[i - 1].latM + (pts[i].latM - pts[i - 1].latM) * frac
-                            }
-                        }
-                        return pts.last?.latM ?? 0.0
-                    }
-                    guard hasGPS else { return 0.0 }
-                    let t = max(0.0, min(1.0, dm / 28.0))
-                    return gpsSteer * 3.8 * t + signedFarBend * 4.0 * t * t
-                }
-
-                let laneHalfW = useFSD ? (fsd.lane.laneWidthM * 0.5) : 2.1
-                var lanePoly = Path()
-                var railPathL = Path()
-                var railPathR = Path()
-                for step in 0...10 {
-                    let dm = Double(step) * 2.8
-                    let cLat = gpsCenterLatM(atDistM: dm)
-                    let ptL = m2px(latM: cLat - laneHalfW, distM: dm)
-                    if step == 0 {
-                        lanePoly.move(to: ptL)
-                        railPathL.move(to: ptL)
-                    } else {
-                        lanePoly.addLine(to: ptL)
-                        railPathL.addLine(to: ptL)
-                    }
-                }
-                for step in stride(from: 10, through: 0, by: -1) {
-                    let dm = Double(step) * 2.8
-                    let cLat = gpsCenterLatM(atDistM: dm)
-                    let ptR = m2px(latM: cLat + laneHalfW, distM: dm)
-                    lanePoly.addLine(to: ptR)
-                }
-                lanePoly.closeSubpath()
-                for step in 0...10 {
-                    let dm = Double(step) * 2.8
-                    let cLat = gpsCenterLatM(atDistM: dm)
-                    let ptR = m2px(latM: cLat + laneHalfW, distM: dm)
-                    if step == 0 { railPathR.move(to: ptR) } else { railPathR.addLine(to: ptR) }
-                }
-                ctx.fill(lanePoly, with: .color(Color.green.opacity(0.11)))
-                ctx.stroke(railPathL, with: .color(useFSD ? railColor(fsd.lane.leftType).opacity(0.85) : Color.cyan.opacity(0.7)), lineWidth: 1.5)
-                ctx.stroke(railPathR, with: .color(useFSD ? railColor(fsd.lane.rightType).opacity(0.85) : Color.cyan.opacity(0.7)), lineWidth: 1.5)
-
-                // 1. REAL Arrow-Compensated Cyan GPS Navigation Polyline inside BEV Radar
-                if hasRealGPSPoly {
-                    var gpsPath = Path()
-                    gpsPath.move(to: m2px(latM: 0, distM: 0))
-                    for p in bevPlan.gpsPoints where p.distM >= -2.0 && p.distM <= maxDistM + 4.0 {
-                        gpsPath.addLine(to: m2px(latM: p.latM, distM: max(0.0, p.distM)))
-                    }
-                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.32)), style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round))
-                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.95)), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round, dash: [5, 3]))
-                } else if hasGPS {
-                    var gpsPath = Path()
-                    gpsPath.move(to: m2px(latM: 0, distM: 0))
-                    for step in 1...12 {
-                        let dm = Double(step) * 2.35
-                        gpsPath.addLine(to: m2px(latM: gpsCenterLatM(atDistM: dm), distM: dm))
-                    }
-                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.32)), style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
-                    ctx.stroke(gpsPath, with: .color(Color.cyan.opacity(0.95)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [5, 3]))
-                }
-
-                // 2. Unified BEV-to-S0 Obstacle-Avoiding Planned Trajectory (EXACT curve fed back to S0!)
-                if bevPlan.valid && bevPlan.plannedPoints.count >= 2 {
-                    var traj = Path()
-                    traj.move(to: m2px(latM: 0, distM: 0))
-                    for p in bevPlan.plannedPoints where p.distM >= 0.0 && p.distM <= maxDistM + 4.0 {
-                        traj.addLine(to: m2px(latM: p.latM, distM: p.distM))
-                    }
-                    let trajCol = bevPlan.blockedAhead
-                        ? Color.orange
-                        : (abs(bevPlan.avoidShiftM) >= 0.45 ? Color.yellow : Color(red: 0.20, green: 1.0, blue: 0.65))
-                    ctx.stroke(traj, with: .color(trajCol), style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
-                } else {
-                    let steer = useFSD ? fsd.s0.s0Steer : model.leftStickX
-                    let avoidShift = useFSD ? fsd.s0.obsAvoidShift : model.lastDirectCV.obstacleAvoidShift
-                    var traj = Path()
-                    traj.move(to: m2px(latM: 0, distM: 0))
-                    for step in 1...10 {
-                        let dm = Double(step) * 2.4
-                        let t = dm / 24.0
-                        let lat = steer * 4.2 * t * t + avoidShift * 2.4 * sin(t * Double.pi * 0.85)
-                        traj.addLine(to: m2px(latM: lat, distM: dm))
-                    }
-                    ctx.stroke(traj, with: .color(Color(red: 0.20, green: 1.0, blue: 0.65)), style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
-                }
-
-                // Plot Obstacles in metric BEV space
                 if useFSD {
-                    for obs in fsd.obstacles where obs.distM <= maxDistM {
-                        let col = threatColor(obs.threat)
-                        let center = m2px(latM: obs.lateralM, distM: obs.distM)
-                        let pxW = max(8.0, min(w * 0.72, (obs.widthM / (halfLatM * 2.0)) * w))
-                        let pxH: CGFloat = (obs.source == "DEPTH_WALL") ? 7.0 : (obs.label == "PILLAR" || obs.label == "POLE" ? 8.0 : 12.0)
-                        let rect = CGRect(x: center.x - pxW * 0.5, y: center.y - pxH * 0.5, width: pxW, height: pxH)
-                        ctx.fill(Path(roundedRect: rect, cornerRadius: 2.5), with: .color(col.opacity(0.82)))
-                        ctx.stroke(Path(roundedRect: rect, cornerRadius: 2.5), with: .color(.white.opacity(0.75)), lineWidth: 0.8)
-                    }
-                } else {
-                    for obs in model.lastDirectCV.cvObstacles {
-                        let center = m2px(latM: obs.lateralM, distM: min(maxDistM, obs.distM))
-                        let col: Color = obs.threat == 2 ? .red : (obs.threat == 1 ? .orange : .yellow)
-                        let rect = CGRect(x: center.x - 6, y: center.y - 4, width: 12, height: 8)
-                        ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(col.opacity(0.85)))
+                    for obs in fsd.obstacles where abs(obs.lateralM) <= halfLatM + 0.5 && abs(obs.distM) <= maxDistM + 0.5 {
+                        let upper = obs.label.uppercased()
+                        let isPerson = ["PERSON", "PEDESTRIAN", "COP", "POLICE"].contains(upper)
+                        let isCar = obs.source == "YOLO+DEPTH" && !isPerson
+                        let c = m2px(latM: obs.lateralM, distM: obs.distM)
+                        if isCar {
+                            let cw = max(cellPx * 3, CGFloat(max(1.5, min(2.4, obs.widthM))) * pxPerM)
+                            let ch = max(cellPx * 4, CGFloat(3.4) * pxPerM)
+                            let rect = CGRect(x: c.x - cw * 0.5, y: c.y - ch * 0.5, width: cw, height: ch)
+                            ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(Color(red: 0.14, green: 0.80, blue: 0.96).opacity(0.92)))
+                            ctx.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(.white.opacity(0.8)), lineWidth: 0.8)
+                        } else if isPerson {
+                            let pCol: Color = (upper == "POLICE" || upper == "COP" || model.hudWantedStars > 0) ? .red : .yellow
+                            let rect = CGRect(x: c.x - cellPx * 0.9, y: c.y - cellPx * 0.9, width: cellPx * 1.8, height: cellPx * 1.8)
+                            ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(pCol))
+                        } else {
+                            let ow = max(cellPx * 1.4, CGFloat(max(0.4, obs.widthM)) * pxPerM)
+                            let rect = CGRect(x: c.x - ow * 0.5, y: c.y - cellPx * 0.6, width: ow, height: cellPx * 1.2)
+                            ctx.fill(Path(rect), with: .color(Color(red: 0.96, green: 0.22, blue: 0.24).opacity(0.92)))
+                        }
                     }
                 }
 
-                // Plot Locked Intent Target Diamond + Lane-to-Target Guidance Curve on BEV Radar!
-                let target = model.liveIntentTargetLock
-                if target.active && target.distM > 0.5 && target.distM <= maxDistM {
-                    let tp = m2px(latM: target.lateralM, distM: target.distM)
-                    let startPt = m2px(latM: 0, distM: 2.0)
-                    let ctrlPt = CGPoint(x: (startPt.x + tp.x) * 0.5, y: max(18, (startPt.y + tp.y) * 0.5 - 10))
-                    var guide = Path()
-                    guide.move(to: startPt)
-                    guide.addQuadCurve(to: tp, control: ctrlPt)
-                    ctx.stroke(guide, with: .color(Color(red: 1.0, green: 0.25, blue: 0.82).opacity(0.9)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [4, 3]))
-                    var diamond = Path()
-                    let dr: CGFloat = 6.5
-                    diamond.move(to: CGPoint(x: tp.x, y: tp.y - dr))
-                    diamond.addLine(to: CGPoint(x: tp.x + dr, y: tp.y))
-                    diamond.addLine(to: CGPoint(x: tp.x, y: tp.y + dr))
-                    diamond.addLine(to: CGPoint(x: tp.x - dr, y: tp.y))
-                    diamond.closeSubpath()
-                    ctx.fill(diamond, with: .color(Color(red: 1.0, green: 0.82, blue: 0.15)))
-                    ctx.stroke(diamond, with: .color(Color(red: 1.0, green: 0.20, blue: 0.80)), lineWidth: 1.8)
+                // Layer 3 (NO side lanes!): Highlighted GREEN Nav Route + Short-Term Target + Own Steering Arc!
+                let navSteer: Double = cv.purePursuitDetected
+                    ? max(-1.0, min(1.0, cv.purePursuitSteer))
+                    : (cv.gpsDetected ? max(-1.0, min(1.0, cv.nearOffset * 0.65 + cv.farOffset * 0.35)) : (useFSD ? fsd.s0.s0Steer : model.leftStickX))
+                var navPath = Path()
+                navPath.move(to: CGPoint(x: cx, y: cy))
+                var shortTargetPt = m2px(latM: 0, distM: 2.1)
+                for step in 1...10 {
+                    let dm = Double(step) * 0.30
+                    let ang = navSteer * 0.75 * (0.45 + 0.55 * (dm / 3.0))
+                    let pt = m2px(latM: sin(ang) * dm, distM: cos(ang) * dm)
+                    navPath.addLine(to: pt)
+                    if step == 7 { shortTargetPt = pt }
                 }
+                ctx.stroke(navPath, with: .color(Color(red: 0.16, green: 1.0, blue: 0.42).opacity(0.32)), style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
+                ctx.stroke(navPath, with: .color(Color(red: 0.22, green: 1.0, blue: 0.48)), style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
 
-                // Ego Vehicle Marker at bottom center
-                let egoRect = CGRect(x: w * 0.5 - 6.5, y: egoY - 9, width: 13, height: 17)
-                ctx.fill(Path(roundedRect: egoRect, cornerRadius: 3), with: .color(Color.cyan))
-                ctx.stroke(Path(roundedRect: egoRect, cornerRadius: 3), with: .color(.white), lineWidth: 1.2)
+                // Own Steering Arc (white curve — expected to overlap green short-term target!)
+                let steer = useFSD ? (fsd.s0.s0Steer * 0.55 + model.leftStickX * 0.45) : model.leftStickX
+                var steerArc = Path()
+                steerArc.move(to: CGPoint(x: cx, y: cy))
+                for step in 1...10 {
+                    let dm = Double(step) * 0.28
+                    let ang = steer * 0.75 * (0.45 + 0.55 * (dm / 2.8))
+                    steerArc.addLine(to: m2px(latM: sin(ang) * dm, distM: cos(ang) * dm))
+                }
+                ctx.stroke(steerArc, with: .color(.white.opacity(0.95)), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+
+                // Green Short-Term Target Crosshair
+                ctx.stroke(Path(ellipseIn: CGRect(x: shortTargetPt.x - 5, y: shortTargetPt.y - 5, width: 10, height: 10)), with: .color(Color(red: 0.22, green: 1.0, blue: 0.48)), lineWidth: 1.6)
+
+                // Ego marker at center
+                var egoTri = Path()
+                egoTri.move(to: CGPoint(x: cx, y: cy - 6.5))
+                egoTri.addLine(to: CGPoint(x: cx - 4.5, y: cy + 5))
+                egoTri.addLine(to: CGPoint(x: cx + 4.5, y: cy + 5))
+                egoTri.closeSubpath()
+                ctx.fill(egoTri, with: .color(.white))
+                ctx.stroke(egoTri, with: .color(.green), lineWidth: 1.1)
             }
 
             // Header + Distance Legend
             HStack(spacing: 3) {
-                Text(useFSD ? "BEV 30m" : "BEV CV")
-                    .font(.system(size: 8.5, weight: .black, design: .monospaced))
-                    .foregroundColor(.cyan)
+                Text("BEV ±3m (25cm)")
+                    .font(.system(size: 8.2, weight: .black, design: .monospaced))
+                    .foregroundColor(.green)
                 Spacer()
-                if useFSD {
-                    Text(String(format: "%.1fm", min(40.0, fsd.s0.minCorridorDistM)))
-                        .font(.system(size: 8.5, weight: .black, design: .monospaced))
-                        .foregroundColor(fsd.s0.minCorridorDistM < 8.0 ? .red : (fsd.s0.minCorridorDistM < 16.0 ? .orange : .mint))
-                }
+                Text("記憶12m")
+                    .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
             }
             .padding(.horizontal, 6)
             .padding(.top, 3)

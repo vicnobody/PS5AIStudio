@@ -261,6 +261,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let isSquareQTEActive: Bool
         public let isInWater: Bool
         public let ladderDetected: Bool
+        public let requestReloadSave: Bool
         public let intentStage: CleanIntentStage
 
         public init(
@@ -290,6 +291,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             isSquareQTEActive: Bool = false,
             isInWater: Bool = false,
             ladderDetected: Bool = false,
+            requestReloadSave: Bool = false,
             intentStage: CleanIntentStage? = nil
         ) {
             self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -303,6 +305,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.isSquareQTEActive = isSquareQTEActive
             self.isInWater = isInWater
             self.ladderDetected = ladderDetected
+            self.requestReloadSave = requestReloadSave
             if let explicitStage = intentStage {
                 self.intentStage = explicitStage
             } else if tapCircle {
@@ -414,6 +417,7 @@ public final class CleanSellCarController: @unchecked Sendable {
     public private(set) var lastIsInWater: Bool = false
     public private(set) var lastLadderDetected: Bool = false
     public private(set) var lastSquareQTEActive: Bool = false
+    private var inWaterAcc: Double = 0.0
     private var lastSeatSwitchAt: TimeInterval = -999.0
     private var seatSwitchHoldUntil: TimeInterval = 0
     private var triedSeatSwitchFallback: Bool = false
@@ -525,6 +529,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastIsInWater = false
         lastLadderDetected = false
         lastSquareQTEActive = false
+        inWaterAcc = 0.0
     }
 
     /// Preserves `.driveToDropOff` state and 150s map cooldown when `VLMMapSearch` confirms a Pay 'n' Spray waypoint and resumes AI!
@@ -1009,19 +1014,61 @@ public final class CleanSellCarController: @unchecked Sendable {
             skyLookAcc = 0
         }
 
-        // C73 + C75: Water Self-Awareness & Swimming/Ladder Climb-Out (`要知道自己是不是在水裡` + `注意牆上梯子`)!
+        // C73 + C75 + C83: Water Self-Awareness -> Priority 1: Climb Stairs/Ladder directly!
+        // Priority 2: Actively scan shoreline to FIND stairs/ladder!
+        // Priority 3: Evaluate reachability — if trapped in water >= 22s with no escape, trigger Reload Save!
         if lastIsInWater {
-            let swimSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.65 + (input.depthOpenR - input.depthOpenL) * 0.35))
-            let pulseClimb = lastLadderDetected ? ((sprintCounter % 12) < 4) : ((sprintCounter % 24) < 6)
+            inWaterAcc += dt
+            if inWaterAcc >= 22.0 && !lastLadderDetected {
+                inWaterAcc = 0.0
+                return Output(
+                    phase: .findCar,
+                    statusZh: "🔄🌊 [Clean] 水中受困逾 22 秒且找不到樓梯／岸邊出口（判斷無法回去）→ 觸發載入存檔重新開始",
+                    isInWater: true,
+                    ladderDetected: false,
+                    requestReloadSave: true,
+                    intentStage: .exploreFindCar
+                )
+            }
+            if lastLadderDetected {
+                // CRITICAL FIX: When stairs/ladder are visible in water, swim STRAIGHT INTO THE STAIRS and pulse □!
+                // NEVER steer away from the dock wall using (depthOpenR - depthOpenL)!
+                let pulseClimb = ((sprintCounter % 8) < 4)
+                return Output(
+                    lx: 0, ly: -31000,
+                    rx: 0, ry: 0,
+                    holdCross: !pulseClimb, tapSquare: pulseClimb, phase: .findCar,
+                    statusZh: "🌊🪜 [Clean] 水域偵測樓梯/梯子 → 直衝樓梯並連按 □ 攀爬上岸",
+                    isInWater: true,
+                    ladderDetected: true,
+                    intentStage: .exploreFindCar
+                )
+            }
+            // No stairs visible yet: actively scan camera + swim along dock wall to search for stairs/ladder!
+            let scanSign: Double = (Int(inWaterAcc / 5.0) % 2 == 0) ? 1.0 : -1.0
+            let swimSteer = max(-0.75, min(0.75, input.minimapRoadSteerX * 0.50 + scanSign * 0.35))
+            let pulseClimb = ((sprintCounter % 18) < 4)
             return Output(
                 lx: Int16((swimSteer * 22000.0).rounded()), ly: -31000,
-                rx: Int16((swimSteer * 11000.0).rounded()), ry: 0,
+                rx: Int16((scanSign * 14500.0).rounded()), ry: 0,
                 holdCross: !pulseClimb, tapSquare: pulseClimb, phase: .findCar,
-                statusZh: lastLadderDetected
-                    ? "🌊🪜 [Clean] 在水裡且偵測岸邊梯子 → 游向梯子按 □ 攀爬上岸"
-                    : "🌊 [Clean] 偵測落水游泳（水=\(Int((input.waterPct * 100).rounded()))%）→ 游向碼頭並自動按 □ 攀爬上岸找車",
+                statusZh: String(format: "🌊🔍 [Clean] 在水裡 (%.1fs/22s) → 目標優先尋找樓梯/梯子上岸", inWaterAcc),
                 isInWater: true,
-                ladderDetected: lastLadderDetected,
+                ladderDetected: false,
+                intentStage: .exploreFindCar
+            )
+        } else {
+            inWaterAcc = max(0.0, inWaterAcc - dt * 2.0)
+        }
+        // If standing near water edge AND stairs/ladder are right ahead, climb UP the stairs instead of turning away!
+        if input.waterAheadHazard && lastLadderDetected {
+            let pulseClimb = ((sprintCounter % 8) < 4)
+            return Output(
+                lx: 0, ly: -31000, rx: 0, ry: 0,
+                holdCross: !pulseClimb, tapSquare: pulseClimb, phase: .findCar,
+                statusZh: "🪜 [Clean] 水岸邊偵測樓梯/梯子 → 直走並按 □ 爬上陸地",
+                isInWater: false,
+                ladderDetected: true,
                 intentStage: .exploreFindCar
             )
         }

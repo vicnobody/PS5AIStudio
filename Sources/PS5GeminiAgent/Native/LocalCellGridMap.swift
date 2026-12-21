@@ -15,6 +15,7 @@ public enum LocalGridCellState: UInt8, Codable, Sendable {
     case carInteractZone = 7    // 可互動汽車車門接觸格（走到此格即接觸成功）
     case obstacleEdgeGuide = 8  // 紅色障礙物沿邊緣偵測安全導引格（距紅格 1~2 格）
     case waterLightBlue = 9     // 水域（淺藍色・低頻地形層，會被障礙物/車/人覆寫）
+    case stairsClimbable = 10   // 樓梯/梯子（亮綠階梯・水中/岸邊優先攀爬脫困出口！）
 }
 
 /// Temporal update frequency class inferred per cell and per entity.
@@ -91,6 +92,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
     private struct StaticCell {
         var obsLogOdds: Float = 0.0         // Low-frequency static obstacle evidence (> 0.75 => RED)
         var waterLogOdds: Float = 0.0       // Low-frequency static water evidence (> 0.65 => LIGHT BLUE)
+        var stairsLogOdds: Float = 0.0      // Low-frequency climbable stairs/ladder (> 0.60 => CLIMBABLE EXIT!)
         var hfFluxEma: Float = 0.0          // High-frequency change indicator (motion/flicker energy)
         var stableSec: Float = 0.0          // Duration cell has remained steadily occupied
         var lastSeenTs: TimeInterval = 0.0
@@ -200,6 +202,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
         deltaYawRad: Double,
         obstaclePoints: [(latM: Double, fwdM: Double)],
         waterPoints: [(latM: Double, fwdM: Double)] = [],
+        stairsPoints: [(latM: Double, fwdM: Double)] = [],
         freeRays: [(angleRad: Double, maxFreeDistM: Double)] = [],
         detections: [PerceivedEntityDetection],
         hfMotionPoints: [(latM: Double, fwdM: Double)] = [],
@@ -255,6 +258,14 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     }
                 }
                 r += cellSizeM * 0.75
+            }
+        }
+
+        for pt in stairsPoints {
+            if let c = fullCoordToIndex(latM: pt.latM, fwdM: pt.fwdM) {
+                staticGrid[c.idx].stairsLogOdds = min(4.0, staticGrid[c.idx].stairsLogOdds + 0.85)
+                staticGrid[c.idx].obsLogOdds = min(0.0, staticGrid[c.idx].obsLogOdds)
+                staticGrid[c.idx].lastSeenTs = nowTs
             }
         }
 
@@ -482,10 +493,13 @@ public final class LocalCellGridMap: @unchecked Sendable {
 
     private func composeGridLayers(nowTs: TimeInterval) {
         let n = fullGridN
-        // Layer 0 (Base Map): Road/Free Space = BLANK, Water = LIGHT BLUE, Static Obstacle = RED
+        // Layer 0 (Base Map): Road/Free Space = BLANK, Stairs = CLIMBABLE, Water = LIGHT BLUE, Static Obstacle = RED
         // Layers 1..2 (Objects strictly overwrite map state!): Vehicles -> People/Police/Hostiles!
         for i in 0..<(n * n) {
-            if staticGrid[i].obsLogOdds >= 0.72 {
+            if staticGrid[i].stairsLogOdds >= 0.60 {
+                compositeCells[i] = LocalGridCellState.stairsClimbable.rawValue
+                compositeFreq[i] = TemporalFrequencyClass.lowFreqStatic.rawValue
+            } else if staticGrid[i].obsLogOdds >= 0.72 {
                 compositeCells[i] = LocalGridCellState.staticObstacleRed.rawValue
                 compositeFreq[i] = TemporalFrequencyClass.lowFreqStatic.rawValue
             } else if staticGrid[i].waterLogOdds >= 0.65 {
@@ -703,7 +717,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     costMap[idx] = -1.0
                 case .carStaticLF:
                     costMap[idx] = -1.0
-                case .empty, .carInteractZone, .obstacleEdgeGuide:
+                case .empty, .carInteractZone, .obstacleEdgeGuide, .stairsClimbable:
                     break
                 }
             }
@@ -1111,6 +1125,8 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 // Scan vertical band covering mid-height walls/barriers/curbs (y in 0.36..0.74)
                 for rowStep in 0..<10 {
                     let v = 0.36 + Double(rowStep) * 0.042
+                    // Hard-mask GTA 6 bottom-left minimap HUD (u <= 27%, v >= 65%) so minimap NEVER creates left obstacles!
+                    if u <= 0.27 && v >= 0.65 { continue }
                     // Skip pixels inside detected car/person bboxes so entities stay crisp and don't turn into red walls
                     var inEntity = false
                     for b in entityBoxes {
