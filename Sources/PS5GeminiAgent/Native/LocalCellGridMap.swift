@@ -897,6 +897,31 @@ public final class LocalCellGridMap: @unchecked Sendable {
         return rev.reversed()
     }
 
+    /// Extracts an asymmetric ego-local slice (e.g. Forward +10.0m / Rear -3.0m / Lateral ±4.5m @ 25cm/cell)
+    /// directly from the ±12.0m internal rolling memory grid without re-running perception!
+    /// Row 0 = +fwdMaxM ahead, Row (rows-1) = -rearMaxM behind, Col 0 = -latHalfM left.
+    public func asymmetricSlice(
+        fwdMaxM: Double = 10.0,
+        rearMaxM: Double = 3.0,
+        latHalfM: Double = 4.5
+    ) -> (cols: Int, rows: Int, cells: [UInt8], freq: [UInt8]) {
+        let cols = max(8, Int(((latHalfM * 2.0) / cellSizeM).rounded()))
+        let rows = max(8, Int(((fwdMaxM + rearMaxM) / cellSizeM).rounded()))
+        var outCells = [UInt8](repeating: LocalGridCellState.empty.rawValue, count: cols * rows)
+        var outFreq = [UInt8](repeating: TemporalFrequencyClass.none.rawValue, count: cols * rows)
+        for ry in 0..<rows {
+            let fwdM = fwdMaxM - (Double(ry) + 0.5) * cellSizeM
+            for rx in 0..<cols {
+                let latM = -latHalfM + (Double(rx) + 0.5) * cellSizeM
+                if let hit = fullCoordToIndex(latM: latM, fwdM: fwdM) {
+                    outCells[ry * cols + rx] = compositeCells[hit.idx]
+                    outFreq[ry * cols + rx] = compositeFreq[hit.idx]
+                }
+            }
+        }
+        return (cols, rows, outCells, outFreq)
+    }
+
     /// Exports both the crisp core ±3.0m (`nearGridN × nearGridN`) grid and ±9.0m context grid.
     public func snapshot(
         timestamp: TimeInterval,
@@ -1111,8 +1136,8 @@ public final class LocalCellGridMap: @unchecked Sendable {
 
         // 2. Project static RED obstacles + LIGHT-BLUE water (ADE20K water/sea/river/pool)
         //    + BRIGHT-GREEN climbable stairs/ladders + free rays; roads & sidewalks remain BLANK!
-        //    Expanded staticObsClasses covers urban walls, poles, railings, tables, chairs, benches, bushes, fences!
-        let staticObsClasses: Set<UInt8> = [0, 1, 4, 8, 15, 17, 19, 25, 31, 32, 33, 38, 42, 43, 48, 66, 69, 72, 75, 84, 87, 93, 125]
+        //    Expanded staticObsClasses covers urban walls, buildings, doors, bridges, poles, railings, tables, chairs, benches, bushes, fences!
+        let staticObsClasses: Set<UInt8> = [0, 1, 4, 8, 14, 15, 17, 19, 25, 31, 32, 33, 38, 42, 43, 48, 61, 66, 69, 72, 75, 84, 87, 93, 95, 125]
         let waterClasses: Set<UInt8> = [21, 26, 60, 109, 113, 128]
         let stairsClasses: Set<UInt8> = [53, 59, 96, 121]
         let groundClasses: Set<UInt8> = [3, 6, 9, 11, 13, 29, 52, 91]
@@ -1171,7 +1196,10 @@ public final class LocalCellGridMap: @unchecked Sendable {
         }
 
         if hasDepth {
-            let numCols = 48
+            // 64 angular columns across ~82 deg FOV -> dense continuous RED wall contours all the way out to +10.0m!
+            let numCols = 64
+            var prevConfirmedWall: (latM: Double, fwdM: Double, distM: Double)? = nil
+
             for ci in 0..<numCols {
                 let u = (Double(ci) + 0.5) / Double(numCols)
                 let ang = (u - 0.5) * 2.0 * fovHalf
@@ -1182,9 +1210,12 @@ public final class LocalCellGridMap: @unchecked Sendable {
                 let fx = min(63, Int(u * 64.0))
 
                 var nearestObsD = fullHalfExtentM
-                // Scan vertical band from eye-level walls (0.34) down to close water/stairs/low barriers (0.86)
-                for rowStep in 0..<14 {
-                    let v = 0.34 + Double(rowStep) * 0.040
+                var colWallDists: [Double] = []
+                colWallDists.reserveCapacity(14)
+
+                // Scan vertical band from upper building walls (0.28) down to close water/stairs/low barriers (0.86)
+                for rowStep in 0..<15 {
+                    let v = 0.28 + Double(rowStep) * 0.041
                     // Hard-mask GTA 6 bottom-left minimap HUD (u <= 27%, v >= 65%) so minimap NEVER creates left obstacles!
                     if u <= 0.27 && v >= 0.65 { continue }
                     // Skip pixels inside detected car/person bboxes so entities stay crisp and don't turn into red walls
@@ -1206,7 +1237,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
                     let semId: UInt8 = hasSem ? sem64x64[sy * 64 + sx] : 255
                     let flowVal: Float = hasFlow ? hfFlow64x36[fy * 64 + fx] : 0.0
 
-                    // 1. Climbable stairs / ladders (use ground-plane fusion so nearby stairs always appear in ±3m BEV!)
+                    // 1. Climbable stairs / ladders (use ground-plane fusion so nearby stairs always appear in BEV!)
                     if stairsClasses.contains(semId) {
                         let sd = min(dM, groundPlaneDistM(v))
                         if sd >= 0.55 && sd <= fullHalfExtentM {
@@ -1215,7 +1246,7 @@ public final class LocalCellGridMap: @unchecked Sendable {
                         continue
                     }
 
-                    // 2. Water / sea / harbor / pool (use ground-plane fusion so reflective flat water maps into ±3m BEV!)
+                    // 2. Water / sea / harbor / pool (use ground-plane fusion so reflective flat water maps into BEV!)
                     if waterClasses.contains(semId) {
                         let wd = min(dM, groundPlaneDistM(v))
                         if wd >= 0.55 && wd <= fullHalfExtentM {
@@ -1233,28 +1264,72 @@ public final class LocalCellGridMap: @unchecked Sendable {
                         if u >= 0.38 && u <= 0.60 && v >= 0.52 { continue }
                     }
 
-                    guard dM >= 0.85 && dM <= fullHalfExtentM else { continue }
+                    guard dM >= 0.80 && dM <= fullHalfExtentM else { continue }
 
                     if flowVal >= 0.50 && dM <= fullHalfExtentM {
                         hfPoints.append((dM * sinA, dM * cosA))
                         continue
                     }
 
-                    // 3. Static RED Obstacles:
-                    //    (a) Known urban wall/building/tree/furniture/fence/pole class (with eye/waist-height distance fusion)
+                    // 3. Static RED Obstacles & Continuous Building/Concrete Walls:
+                    //    (a) Known urban wall/building/door/bridge/tree/furniture/fence/pole class
                     //    (b) Physical eye-level close wall override (v <= 0.56 & invD >= 0.68): dark shadowed walls misclassified as floor/road!
                     //    (c) Mid-height non-ground structure (v < 0.62 & invD >= 0.50)
                     let isEyeLevelCloseWall = (v <= 0.56 && invD >= 0.68)
-                    let isKnownStaticObj = staticObsClasses.contains(semId) && (v <= 0.64 || invD >= 0.46)
+                    let isKnownStaticObj = staticObsClasses.contains(semId) && (v <= 0.64 || invD >= 0.44)
                     let isMidNonGround = (!groundClasses.contains(semId) && v < 0.62 && invD >= 0.50)
                     if isEyeLevelCloseWall || isKnownStaticObj || isMidNonGround {
                         let effD = (v >= 0.60 && isKnownStaticObj) ? min(dM, groundPlaneDistM(v)) : dM
-                        if effD >= 0.65 && effD < nearestObsD {
-                            nearestObsD = effD
-                            obsPoints.append((effD * sinA, effD * cosA))
+                        if effD >= 0.65 && effD <= fullHalfExtentM {
+                            colWallDists.append(effD)
+                            if effD < nearestObsD { nearestObsD = effD }
                         }
                     }
                 }
+
+                // Vertical Multi-Row Wall Consensus per column:
+                // Real solid vertical walls/buildings/fences span >= 2 vertical rows at consistent depth ->
+                // deposit confirmed solid wall evidence (turns RED immediately up to +10m!) and bridge continuous
+                // horizontal wall segments between neighboring agreeing columns so walls NEVER fragment into sparse dots!
+                if !colWallDists.isEmpty {
+                    colWallDists.sort()
+                    // Cluster rows near the front wall surface (within 0.90m of front-most hit)
+                    let frontD = colWallDists[0]
+                    let frontCluster = colWallDists.filter { ($0 - frontD) <= 0.90 }
+                    let wallD = frontCluster[frontCluster.count / 2]
+                    let wLat = wallD * sinA
+                    let wFwd = wallD * cosA
+
+                    if frontCluster.count >= 2 {
+                        // Confirmed vertical wall surface -> double vote (+1.10 >= 0.72) turns solid RED cleanly on frame 1!
+                        obsPoints.append((wLat, wFwd))
+                        obsPoints.append((wLat, wFwd))
+                        // Bridge continuous wall contour between adjacent columns at consistent depth (<= 0.85m jump)
+                        if let prev = prevConfirmedWall,
+                           abs(prev.distM - wallD) <= 0.85,
+                           hypot(wLat - prev.latM, wFwd - prev.fwdM) <= 1.20 {
+                            let span = hypot(wLat - prev.latM, wFwd - prev.fwdM)
+                            let nSteps = max(1, Int(ceil(span / (cellSizeM * 0.75))))
+                            if nSteps >= 2 {
+                                for s in 1..<nSteps {
+                                    let f = Double(s) / Double(nSteps)
+                                    let ml = prev.latM + (wLat - prev.latM) * f
+                                    let mf = prev.fwdM + (wFwd - prev.fwdM) * f
+                                    obsPoints.append((ml, mf))
+                                    obsPoints.append((ml, mf))
+                                }
+                            }
+                        }
+                        prevConfirmedWall = (wLat, wFwd, wallD)
+                    } else {
+                        // Single-row isolated hit -> normal gentle LF vote (+0.55 < 0.72; needs 2-frame persistence!)
+                        obsPoints.append((wLat, wFwd))
+                        prevConfirmedWall = nil
+                    }
+                } else {
+                    prevConfirmedWall = nil
+                }
+
                 freeRays.append((ang, nearestObsD))
             }
         }
