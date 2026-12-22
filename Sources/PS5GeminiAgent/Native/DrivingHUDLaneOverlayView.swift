@@ -307,24 +307,27 @@ struct DrivingHUDLaneOverlayView: View {
 
             // Crisp floating distance + threat + source tags (`[Y+D]` / `[D]` matching `lane_aim_depth_obstacles_proof.mp4`)
             ForEach(filteredObs) { obs in
-                let col = threatColor(obs.threat)
-                let srcTag = obs.source == "YOLO+DEPTH" ? " [Y+D]" : " [D]"
-                let ttcStr = obs.ttcSeconds.map { String(format: " TTC:%.1fs", $0) } ?? ""
-                let tag = String(format: "%@ %.1fm%@%@", obs.label, obs.distM, srcTag, ttcStr)
-                Text(tag)
-                    .font(.system(size: 8.5, weight: .black, design: .monospaced))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1.5)
-                    .background(Color.black.opacity(0.78))
-                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(col, lineWidth: 1.2))
-                    .cornerRadius(3)
-                    .position(
-                        x: max(54, min(w - 54, w * obs.cx)),
-                        y: max(12, h * obs.y1 - 8)
-                    )
+                obsTagView(obs: obs, w: w, h: h)
             }
         }
+    }
+
+    private func obsTagView(obs: FSDDetectedObstacle, w: CGFloat, h: CGFloat) -> some View {
+        let col = threatColor(obs.threat)
+        let srcTag = obs.source == "YOLO+DEPTH" ? " [Y+D]" : " [D]"
+        let ttcStr = obs.ttcSeconds.map { String(format: " TTC:%.1fs", $0) } ?? ""
+        let tag = String(format: "%@ %.1fm%@%@", obs.label, obs.distM, srcTag, ttcStr)
+        let px = max(54, min(w - 54, w * obs.cx))
+        let py = max(12, h * obs.y1 - 8)
+        return Text(tag)
+            .font(.system(size: 8.5, weight: .black, design: .monospaced))
+            .foregroundColor(.white)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .background(Color.black.opacity(0.78))
+            .overlay(RoundedRectangle(cornerRadius: 3).stroke(col, lineWidth: 1.2))
+            .cornerRadius(3)
+            .position(x: px, y: py)
     }
 
     // MARK: - 2b. Top-Left FSD Lane & SpeedCap Status Pill (exact `lane_aim_depth_obstacles_proof.mp4` style)

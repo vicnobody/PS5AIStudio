@@ -11,7 +11,13 @@ MODEL_DIR="$LOCAL_D1_DIR/models/$SAFE_NAME"
 MANIFEST_PATH="$LOCAL_D1_DIR/installed_model.json"
 
 echo "[1/4] 檢查 Python 虛擬環境: $VENV_DIR"
-PYTHON_BIN="$(command -v python3 || echo /opt/homebrew/bin/python3)"
+PYTHON_BIN=""
+for cand in /opt/homebrew/opt/python@3.11/bin/python3.11 /opt/homebrew/opt/python@3.12/bin/python3.12 /opt/homebrew/opt/python@3.13/bin/python3.13 /opt/homebrew/opt/python@3.14/bin/python3.14 /opt/homebrew/bin/python3 python3; do
+  if [[ -x "$cand" ]] || command -v "$cand" >/dev/null 2>&1; then
+    PYTHON_BIN="$cand"
+    break
+  fi
+done
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi

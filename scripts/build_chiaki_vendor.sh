@@ -58,8 +58,12 @@ fi
 
 echo "━━━ [3/4] Setting up nanopb Python venv & building libchiaki via CMake ━━━"
 PB_VENV="$VENDOR_DIR/.pb-venv"
+PB_PYTHON="python3"
+if [[ -x "/opt/homebrew/bin/python3" ]]; then
+  PB_PYTHON="/opt/homebrew/bin/python3"
+fi
 if [[ ! -x "$PB_VENV/bin/python" ]]; then
-  python3 -m venv "$PB_VENV"
+  "$PB_PYTHON" -m venv "$PB_VENV"
 fi
 if ! "$PB_VENV/bin/python" -c "import google.protobuf" >/dev/null 2>&1; then
   "$PB_VENV/bin/pip" install --quiet protobuf
@@ -76,6 +80,8 @@ PKG_CONFIG_PATH="${PKG_CONFIG_PATH_EXTRA}:${PKG_CONFIG_PATH:-}" \
 cmake -S "$CHIAKI_SRC" -B "$CHIAKI_BUILD" \
   -DCMAKE_BUILD_TYPE=Release \
   -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT" \
+  -DPYTHON_EXECUTABLE="$PB_VENV/bin/python" \
+  -DPython_EXECUTABLE="$PB_VENV/bin/python" \
   -DPython3_EXECUTABLE="$PB_VENV/bin/python" \
   -DCHIAKI_ENABLE_GUI=OFF \
   -DCHIAKI_ENABLE_CLI=OFF \
