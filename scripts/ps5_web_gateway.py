@@ -1346,23 +1346,59 @@ async def api_tuning_post(request: Request) -> Response:
 
 @app.websocket("/ws/h264")
 async def ws_h264(ws: WebSocket) -> None:
+    import socket
+    from urllib.parse import urlparse
+
     await ws.accept()
-    assert _client is not None
-    req = _client.build_request("GET", f"{UPSTREAM}/api/stream.h264")
-    upstream_resp = None
+    parsed = urlparse(UPSTREAM)
+    up_host = parsed.hostname or "127.0.0.1"
+    up_port = parsed.port or 8766
+    reader = None
+    writer = None
     try:
-        upstream_resp = await _client.send(req, stream=True)
-        if upstream_resp.status_code != 200:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(up_host, up_port), timeout=3.0)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+        req_bytes = (
+            f"GET /api/stream.h264 HTTP/1.1\r\n"
+            f"Host: {up_host}:{up_port}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(req_bytes)
+        await writer.drain()
+
+        # Read HTTP response headers with zero body buffering
+        hdr_buf = bytearray()
+        while b"\r\n\r\n" not in hdr_buf:
+            chunk = await asyncio.wait_for(reader.read(4096), timeout=3.0)
+            if not chunk:
+                await ws.close(code=1011)
+                return
+            hdr_buf.extend(chunk)
+            if len(hdr_buf) > 16384:
+                await ws.close(code=1011)
+                return
+
+        sep_idx = hdr_buf.index(b"\r\n\r\n")
+        hdr_text = hdr_buf[:sep_idx].decode("iso-8859-1", errors="replace")
+        hdr_lines = hdr_text.split("\r\n")
+        if not hdr_lines or " 200 " not in hdr_lines[0]:
             await ws.close(code=1011)
             return
-        codec = upstream_resp.headers.get("X-H264-Codec", "avc1.4d4020")
+
+        codec = "avc1.4d4020"
+        for line in hdr_lines[1:]:
+            if line.lower().startswith("x-h264-codec:"):
+                codec = line.split(":", 1)[1].strip() or codec
+                break
         await ws.send_text(json.dumps({"codec": codec}))
 
-        buf = bytearray()
-        async for chunk in upstream_resp.aiter_bytes(chunk_size=16384):
-            if not chunk:
-                continue
-            buf.extend(chunk)
+        buf = bytearray(hdr_buf[sep_idx + 4 :])
+        while True:
             off = 0
             n = len(buf)
             while n - off >= 5:
@@ -1371,15 +1407,28 @@ async def ws_h264(ws: WebSocket) -> None:
                     return
                 if n - off < 5 + ln:
                     break
-                await ws.send_bytes(bytes([buf[off]]) + bytes(buf[off + 5 : off + 5 + ln]))
+                payload = bytearray(1 + ln)
+                payload[0] = buf[off]
+                payload[1:] = buf[off + 5 : off + 5 + ln]
+                await ws.send_bytes(bytes(payload))
                 off += 5 + ln
             if off > 0:
                 del buf[:off]
+
+            # StreamReader.read() returns IMMEDIATELY on the very first kernel TCP packet (0ms batching!)
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
     except (WebSocketDisconnect, Exception):
         pass
     finally:
-        if upstream_resp is not None:
-            await upstream_resp.aclose()
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
 
 
 @app.get("/api/stream.h264")
@@ -2539,29 +2588,33 @@ function toggleMode() {
   syncVideo();
 }
 
+const frameQueue = [];
 function stopAllVideo() {
   if (h264Ac) { try { if (h264Ac.close) h264Ac.close(); else if (h264Ac.abort) h264Ac.abort(); } catch (_) {} h264Ac = null; }
   if (h264Dec) { try { h264Dec.close(); } catch (_) {} h264Dec = null; }
   if (pendingFrame) { try { pendingFrame.close(); } catch (_) {} pendingFrame = null; }
+  while (frameQueue.length) { try { frameQueue.shift().close(); } catch (_) {} }
   iVideo.removeAttribute('src');
   iVideo.style.display = 'none';
   cVideo.style.display = 'none';
 }
 
+let cVideoCtx = null;
 function paintFrame() {
   rafOn = false;
-  const f = pendingFrame;
-  pendingFrame = null;
+  const f = frameQueue.shift();
   if (!f) return;
   if (cVideo.width !== f.displayWidth || cVideo.height !== f.displayHeight) {
     cVideo.width = f.displayWidth;
     cVideo.height = f.displayHeight;
+    cVideoCtx = cVideo.getContext('2d', { alpha: false, desynchronized: true });
   }
+  if (!cVideoCtx) cVideoCtx = cVideo.getContext('2d', { alpha: false, desynchronized: true });
   if (cVideo.style.display !== 'block') {
     cVideo.style.display = 'block';
     iVideo.style.display = 'none';
   }
-  cVideo.getContext('2d', { alpha: false, desynchronized: true }).drawImage(f, 0, 0);
+  cVideoCtx.drawImage(f, 0, 0);
   f.close();
   fCnt++;
   const now = performance.now();
@@ -2569,6 +2622,7 @@ function paintFrame() {
     vBadge.textContent = `⚡ H.264 ${Math.round(fCnt * 1000 / (now - fTs))} fps`;
     fCnt = 0; fTs = now;
   }
+  if (frameQueue.length > 0 && !rafOn) { rafOn = true; requestAnimationFrame(paintFrame); }
 }
 
 async function startH264() {
@@ -2598,8 +2652,8 @@ async function startH264() {
         const dec = new VideoDecoder({
           output: (f) => {
             lastPaintTs = performance.now();
-            if (pendingFrame) { try { pendingFrame.close(); } catch (_) {} }
-            pendingFrame = f;
+            while (frameQueue.length >= 2) { try { frameQueue.shift().close(); } catch (_) {} }
+            frameQueue.push(f);
             if (!rafOn) { rafOn = true; requestAnimationFrame(paintFrame); }
           },
           error: () => { clearInterval(stallWatch); streamMode = 'mjpg'; stopAllVideo(); syncVideo(); }
@@ -2614,8 +2668,13 @@ async function startH264() {
     if (arr.length < 2) return;
     const isKey = arr[0] === 1;
     if (waitKey) { if (!isKey) return; waitKey = false; }
-    // Tolerate brief browser bursts up to 18 frames without freezing video waiting for distant IDR!
-    if (h264Dec.decodeQueueSize > 18 && !isKey) return;
+    // Never silently drop a mid-GOP P-frame (which corrupts H.264 reference chain); only resync on extreme backlog!
+    if (h264Dec.decodeQueueSize > 30 && !isKey) {
+      clearInterval(stallWatch);
+      stopAllVideo();
+      setTimeout(syncVideo, 100);
+      return;
+    }
     tsUs += 16667;
     h264Dec.decode(new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: tsUs, data: arr.subarray(1) }));
   };

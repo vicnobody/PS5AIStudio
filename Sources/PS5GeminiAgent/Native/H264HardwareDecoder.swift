@@ -97,6 +97,11 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         }
     }
 
+    /// Immediately ask PS5 (via libchiaki) for a fresh IDR keyframe so live H.264 subscribers lock on in <50ms.
+    public func requestIDRNow() {
+        requestIDRIfDue(minInterval: 0.20)
+    }
+
     /// Enable/disable secondary VideoToolbox pixel extraction (BGRA + CGImage).
     /// When waking from disabled -> enabled, immediately request an IDR keyframe so VTDecompressionSession locks on in <50ms!
     public func setAIExtractionEnabled(_ enabled: Bool) {
@@ -294,8 +299,13 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             }
             if isKey {
                 cachedH264GOP = [(built, true)]
-            } else if !cachedH264GOP.isEmpty && cachedH264GOP.count < 180 {
-                cachedH264GOP.append((built, false))
+            } else if !cachedH264GOP.isEmpty {
+                if cachedH264GOP.count < 30 {
+                    cachedH264GOP.append((built, false))
+                } else {
+                    // Never keep a stale disconnected GOP (which used to freeze at 180 frames and deadlock new H.264 clients).
+                    cachedH264GOP.removeAll(keepingCapacity: true)
+                }
             }
             return (built, h264Subscribers.isEmpty ? [] : Array(h264Subscribers.values))
         }
@@ -307,7 +317,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
 
     public func subscribeH264(_ handler: @escaping @Sendable (Data, Bool) -> Void) -> (id: UUID, codecHex: String, gop: [(data: Data, isKey: Bool)]) {
         let id = UUID()
-        return lock.withLock {
+        let result: (id: UUID, codecHex: String, gop: [(data: Data, isKey: Bool)], needIDR: Bool) = lock.withLock {
             h264Subscribers[id] = handler
             let codecHex: String
             if let s = sps, s.count >= 4 {
@@ -315,8 +325,16 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             } else {
                 codecHex = "avc1.4d0028"
             }
-            return (id, codecHex, cachedH264GOP)
+            // Only replay a short, contiguous GOP (<=15 frames ≈ 250ms); otherwise request a fresh live IDR from PS5!
+            if !cachedH264GOP.isEmpty && cachedH264GOP.count <= 15 {
+                return (id, codecHex, cachedH264GOP, false)
+            }
+            return (id, codecHex, [], true)
         }
+        if result.needIDR {
+            requestIDRIfDue(minInterval: 0.20)
+        }
+        return (result.id, result.codecHex, result.gop)
     }
 
     public func unsubscribeH264(_ id: UUID) {
@@ -404,7 +422,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             lastSliceTimestamp = now
             let webActive = now < webFrameLeaseUntil
             let needVT = aiExtractionEnabled || webActive
-            let effectiveCGInterval = webActive ? min(aiDecodeMinInterval, 0.033) : aiDecodeMinInterval
+            let effectiveCGInterval = webActive ? min(aiDecodeMinInterval, 0.025) : aiDecodeMinInterval
             let needAI = needVT && (now - lastAIDecodeTime) >= effectiveCGInterval
             if needAI {
                 lastAIDecodeTime = now

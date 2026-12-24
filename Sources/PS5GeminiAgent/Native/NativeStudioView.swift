@@ -16,35 +16,12 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
 
     public func runAppLoop() {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        // Run headless (menu-bar accessory only) by default — never instantiate NSWindow/SwiftUI/AVSampleBufferDisplayLayer
+        // unless the user explicitly clicks "顯示除錯主視窗" from the menu bar, saving significant CPU/WindowServer overhead.
+        app.setActivationPolicy(.accessory)
         app.delegate = self
         setupMainMenu(for: app)
         setupMenuBarStatusItem()
-
-        let rootView = NativeStudioView(model: model)
-        let hostingController = NSHostingController(rootView: rootView)
-
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1680, height: 1020)
-        let initW = min(1680.0, max(1280.0, screenFrame.width * 0.92))
-        let initH = min(1020.0, max(820.0, screenFrame.height * 0.92))
-        let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: initW, height: initH),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        win.minSize = NSSize(width: 1200, height: 760)
-        win.title = "PS5 AI Studio • Native libchiaki 60 FPS + V3 World Model"
-        win.contentViewController = hostingController
-        win.isReleasedWhenClosed = false
-        win.delegate = self
-        win.setContentSize(NSSize(width: initW, height: initH))
-        win.center()
-        win.makeKeyAndOrderFront(nil)
-        win.backgroundColor = NSColor(red: 0.043, green: 0.059, blue: 0.090, alpha: 1.0)
-        self.window = win
-
-        app.activate(ignoringOtherApps: true)
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -56,14 +33,20 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
             }
         }
 
+        model.refreshAvailableLocalMetaVLMs()
         model.connect()
         app.run()
     }
 
-    // MARK: - Background-Resident Lifecycle (Closing window hides UI; keeps PS5 + Web API alive!)
+    // MARK: - Headless Menu-Bar Lifecycle (Closing debug window tears down SwiftUI completely; keeps PS5 + Web API alive!)
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.contentViewController = nil
         sender.orderOut(nil)
+        if self.window === sender {
+            self.window = nil
+        }
+        NSApplication.shared.setActivationPolicy(.accessory)
         return false
     }
 
@@ -72,25 +55,22 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            showMainWindow()
-        }
-        return true
+        return false
     }
 
     private func setupMenuBarStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "🎮 PS5"
-        item.button?.toolTip = "PS5 AI Studio（背景常駐中）"
+        item.button?.toolTip = "PS5 AI Studio（無介面背景常駐中）"
 
         let menu = NSMenu(title: "PS5 AI Studio")
-        let openWin = NSMenuItem(title: "顯示主視窗", action: #selector(handleShowMainWindow), keyEquivalent: "")
-        openWin.target = self
-        menu.addItem(openWin)
-
         let openWeb = NSMenuItem(title: "開啟 V3 網頁控制台 (:8767)", action: #selector(handleOpenWebConsole), keyEquivalent: "")
         openWeb.target = self
         menu.addItem(openWeb)
+
+        let openWin = NSMenuItem(title: "顯示原生除錯視窗（較耗 CPU）", action: #selector(handleShowMainWindow), keyEquivalent: "")
+        openWin.target = self
+        menu.addItem(openWin)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -112,8 +92,30 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
     }
 
     public func showMainWindow() {
-        guard let win = window else { return }
-        win.makeKeyAndOrderFront(nil)
+        if window == nil {
+            let rootView = NativeStudioView(model: model)
+            let hostingController = NSHostingController(rootView: rootView)
+            let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1680, height: 1020)
+            let initW = min(1680.0, max(1280.0, screenFrame.width * 0.92))
+            let initH = min(1020.0, max(820.0, screenFrame.height * 0.92))
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: initW, height: initH),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.minSize = NSSize(width: 1200, height: 760)
+            win.title = "PS5 AI Studio • Native libchiaki 60 FPS + V3 World Model"
+            win.contentViewController = hostingController
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            win.setContentSize(NSSize(width: initW, height: initH))
+            win.center()
+            win.backgroundColor = NSColor(red: 0.043, green: 0.059, blue: 0.090, alpha: 1.0)
+            self.window = win
+        }
+        NSApplication.shared.setActivationPolicy(.regular)
+        window?.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 

@@ -308,14 +308,15 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     self?.sendResponse(connection, status: "204 No Content", contentType: "text/plain", body: Data())
                     return
                 }
-                model.decoder.touchWebFrameLease(seconds: 5.0)
+                let decoder = model.decoder
+                decoder.touchWebFrameLease(seconds: 5.0)
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
                 connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] err in
                     guard err == nil else {
                         connection.cancel()
                         return
                     }
-                    self?.pumpMJPEGFrame(connection: connection, lastImageID: nil)
+                    self?.pumpMJPEGFrame(connection: connection, decoder: decoder, lastImageID: nil)
                 })
             }
             return
@@ -1238,7 +1239,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             let lock = NSLock()
             var closed = false
             var sending = true
-            var waitingForKey = false
+            var waitingForKey = true
             var queue: [(Data, Bool)] = []
             var subID: UUID?
         }
@@ -1277,23 +1278,25 @@ public final class NativeLANWebServer: @unchecked Sendable {
         }
 
         let enqueueFrame: @Sendable (Data, Bool) -> Void = { au, isKey in
-            let shouldDrain: Bool = gate.lock.withLock {
-                if gate.closed { return false }
+            let (shouldDrain, shouldRequestIDR): (Bool, Bool) = gate.lock.withLock {
+                if gate.closed { return (false, false) }
                 if gate.waitingForKey {
-                    if !isKey { return false }
+                    if !isKey { return (false, false) }
                     gate.waitingForKey = false
                 }
-                if gate.queue.count >= 24 {
+                if gate.queue.count >= 60 {
                     if isKey {
                         gate.queue.removeAll()
                     } else {
+                        gate.queue.removeAll()
                         gate.waitingForKey = true
-                        return false
+                        return (false, true)
                     }
                 }
                 gate.queue.append((au, isKey))
-                return !gate.sending
+                return (!gate.sending, false)
             }
+            if shouldRequestIDR { decoder.requestIDRNow() }
             if shouldDrain { drainNext() }
         }
 
@@ -1317,7 +1320,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
         }
         gate.lock.withLock {
             gate.subID = sub.id
-            gate.queue = sub.gop + gate.queue
+            if !sub.gop.isEmpty && gate.waitingForKey {
+                gate.waitingForKey = false
+                gate.queue = sub.gop + gate.queue
+            }
         }
 
         let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=h264\r\nX-H264-Codec: \(sub.codecHex)\r\nCache-Control: no-store, no-cache, no-transform, must-revalidate, max-age=0\r\nPragma: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-H264-Codec\r\nConnection: close\r\n\r\n"
@@ -1336,65 +1342,60 @@ public final class NativeLANWebServer: @unchecked Sendable {
         })
     }
 
-    private func pumpMJPEGFrame(connection: NWConnection, lastImageID: ObjectIdentifier?) {
-        Task { @MainActor [weak self] in
-            guard let self, let model = self.model, model.isWebServerLiveStreaming else {
-                connection.cancel()
-                return
+    /// Zero-MainActor ~30–35 FPS 720p MJPEG stream (used automatically on non-HTTPS LAN where browsers disable WebCodecs).
+    private func pumpMJPEGFrame(connection: NWConnection, decoder: H264HardwareDecoder, lastImageID: ObjectIdentifier?) {
+        guard connection.state == .ready else {
+            connection.cancel()
+            return
+        }
+        decoder.touchWebFrameLease(seconds: 5.0)
+        guard let cg = decoder.latestCGImage() else {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.020) { [weak self] in
+                self?.pumpMJPEGFrame(connection: connection, decoder: decoder, lastImageID: lastImageID)
             }
-            model.decoder.touchWebFrameLease(seconds: 5.0)
-            guard connection.state == .ready else {
-                connection.cancel()
-                return
+            return
+        }
+        let imgID = ObjectIdentifier(cg)
+        if imgID == lastImageID {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.008) { [weak self] in
+                self?.pumpMJPEGFrame(connection: connection, decoder: decoder, lastImageID: lastImageID)
             }
-            guard let cg = model.decoder.latestCGImage() else {
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.033) { [weak self] in
-                    self?.pumpMJPEGFrame(connection: connection, lastImageID: lastImageID)
-                }
-                return
-            }
-            let imgID = ObjectIdentifier(cg)
-            if imgID == lastImageID {
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.016) { [weak self] in
-                    self?.pumpMJPEGFrame(connection: connection, lastImageID: lastImageID)
-                }
-                return
-            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
             let cachedData: Data? = self.cacheLock.withLock {
                 (self.cachedFrameJPEG?.imageID == imgID) ? self.cachedFrameJPEG?.data : nil
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
-                let jpegData: Data?
-                if let cachedData {
-                    jpegData = cachedData
-                } else if let encoded = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 426, quality: 0.42) {
-                    self.cacheLock.withLock {
-                        self.cachedFrameJPEG = (encoded, Date().timeIntervalSinceReferenceDate, imgID)
-                    }
-                    jpegData = encoded
-                } else {
-                    jpegData = nil
+            let jpegData: Data?
+            if let cachedData {
+                jpegData = cachedData
+            } else if let encoded = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 720, quality: 0.56) {
+                self.cacheLock.withLock {
+                    self.cachedFrameJPEG = (encoded, Date().timeIntervalSinceReferenceDate, imgID)
                 }
-                guard let jpeg = jpegData else {
-                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.033) { [weak self] in
-                        self?.pumpMJPEGFrame(connection: connection, lastImageID: lastImageID)
-                    }
+                jpegData = encoded
+            } else {
+                jpegData = nil
+            }
+            guard let jpeg = jpegData else {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.020) { [weak self] in
+                    self?.pumpMJPEGFrame(connection: connection, decoder: decoder, lastImageID: lastImageID)
+                }
+                return
+            }
+            var part = Data("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8)
+            part.append(jpeg)
+            part.append(Data("\r\n".utf8))
+            connection.send(content: part, completion: .contentProcessed { [weak self] err in
+                guard err == nil else {
+                    connection.cancel()
                     return
                 }
-                var part = Data("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8)
-                part.append(jpeg)
-                part.append(Data("\r\n".utf8))
-                connection.send(content: part, completion: .contentProcessed { [weak self] err in
-                    guard err == nil else {
-                        connection.cancel()
-                        return
-                    }
-                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.055) { [weak self] in
-                        self?.pumpMJPEGFrame(connection: connection, lastImageID: imgID)
-                    }
-                })
-            }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.016) { [weak self] in
+                    self?.pumpMJPEGFrame(connection: connection, decoder: decoder, lastImageID: imgID)
+                }
+            })
         }
     }
 
