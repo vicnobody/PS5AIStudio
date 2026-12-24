@@ -33,7 +33,7 @@ from datetime import datetime, timezone, timedelta
 import numpy as np
 
 
-DEFAULT_V2_META = "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model_v1/v2_f1_labels_backup/v2_meta.npz"
+DEFAULT_V2_META = "/Users/hsucw/.gemini/antigravity/brain/2cc22245-1d8b-47a8-ae6f-68f0367b8fa0/scratch/v31_label_audit/v2_1_teacher_cache_97k_v2_meta.npz"
 DEFAULT_V3_CLEAN = "/Users/hsucw/.gemini/antigravity/brain/2cc22245-1d8b-47a8-ae6f-68f0367b8fa0/scratch/v31_label_audit/v31_clean_meta_28k.npz"
 DEFAULT_DOM0_CLEAN = "/Users/hsucw/.gemini/antigravity/brain/2cc22245-1d8b-47a8-ae6f-68f0367b8fa0/scratch/v31_label_audit/v31_clean_meta_dom0_6clips.npz"
 DEFAULT_PACK_SUMMARY = "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model_v1/v3_pipeline/v3_new_pack/pack_summary.json"
@@ -355,45 +355,50 @@ def main():
     rt09_deadzoned = int(dead_lx.sum())
     act16_old[dead_lx, 0] = 0.0
 
-    # --- RT-04: Re-split 84K ep=79/80 with distinct ep_ids per split AND hard >= 10.0s embargo! ---
-    # Strategy: for each original ep in {79, 80}, find every split transition boundary (0->1, 1->2).
-    # Drop all frames within ±(embargo_sec / 2) of each transition (with half_emb = 5.5s -> total gap >= 11.0s!)
-    # into split_id=255, drop_frame_mask=1, policy_weight=0, ep_id=ep*100+99!
-    # Assign surviving split s in {0, 1, 2} to distinct ep_id = ep*100 + s (e.g. 7900, 7901, 7902; 8000, 8001, 8002)!
+    # --- RT-04: Guarantee disjoint ep_ids per split AND hard >= 10.0s embargo across ALL 84K split boundaries! ---
+    # Handles BOTH:
+    #   (a) V2.0 layout where ep=79 & ep=80 span splits {0,1,2}
+    #   (b) V2.1 authoritative 97,036-frame layout where 84K is already split into (79,80,81) & (82,83,84) with 5.1s gap
+    # Embargo frames are kept in-place (preserving exact memmap frame indices!) and marked:
+    #   split_id=255, drop_frame_mask=1, policy_weight=0.0, ep_id=<orig_group>*100+99.
     half_emb = max(5.2, args.embargo_sec / 2.0)
     rt04_embargo_frames = 0
     rt04_min_gap_sec = 999.0
-    for orig_ep in [79, 80]:
-        idx = np.where((dom_old == 1) & (ep_old == orig_ep))[0]
+    d1_eps = sorted(int(x) for x in np.unique(ep_old[dom_old == 1]))
+    if set([79, 80, 81, 82, 83, 84]).issubset(set(d1_eps)):
+        # V2.1 layout: two contiguous recordings split as (79->80->81) and (82->83->84)
+        ep_groups = [(79, [79, 80, 81]), (82, [82, 83, 84])]
+    else:
+        ep_groups = [(79, [79]), (80, [80])]
+
+    for grp_id, ep_list in ep_groups:
+        idx = np.where((dom_old == 1) & np.isin(ep_old, ep_list))[0]
         if len(idx) == 0:
             continue
         sp_e = sp_old[idx]
         ts_e = ts_old[idx]
-        # Find boundary timestamps where split changes
         trans_pos = np.where(sp_e[1:] != sp_e[:-1])[0]
         emb_mask = np.zeros(len(idx), dtype=bool)
         for tp in trans_pos:
             t_mid = 0.5 * (float(ts_e[tp]) + float(ts_e[tp + 1]))
             emb_mask |= (np.abs(ts_e - t_mid) <= half_emb)
-        # Apply distinct ep_ids and embargo
         for k, gi in enumerate(idx):
             if emb_mask[k]:
-                ep_old[gi] = orig_ep * 100 + 99
+                ep_old[gi] = grp_id * 100 + 99
                 sp_old[gi] = 255
                 drop_old[gi] = 1
                 pw_old[gi] = 0.0
                 rt04_embargo_frames += 1
-            else:
-                ep_old[gi] = orig_ep * 100 + int(sp_e[k])
-        # Verify exact gap between surviving splits!
+            elif len(ep_list) == 1:
+                ep_old[gi] = grp_id * 100 + int(sp_e[k])
         for s_a, s_b in [(0, 1), (1, 2)]:
             ta = ts_e[(~emb_mask) & (sp_e == s_a)]
             tb = ts_e[(~emb_mask) & (sp_e == s_b)]
             if len(ta) and len(tb):
                 gap = float(tb.min() - ta.max())
                 rt04_min_gap_sec = min(rt04_min_gap_sec, gap)
-                assert gap >= 10.0, f"RT-04 embargo gap too small on ep={orig_ep} {s_a}->{s_b}: {gap:.2f}s"
-    print(f"  [RT-04] 84K ep=79/80 re-split into 6 disjoint ep_ids (7900..7902, 8000..8002) | embargoed={rt04_embargo_frames}f | min cross-split gap={rt04_min_gap_sec:.2f}s")
+                assert gap >= 10.0, f"RT-04 embargo gap too small on group={grp_id} {s_a}->{s_b}: {gap:.2f}s"
+    print(f"  [RT-04] 84K split embargo verified (groups={[g[1] for g in ep_groups]}) | embargoed={rt04_embargo_frames}f | min cross-split gap={rt04_min_gap_sec:.2f}s")
 
     # --- Bug #3 / RT-06: Scrub poisoned VLM/stutter risk_05s & stuck_flag across ALL of Domains 0, 1, 2 ---
     risk_old = np.zeros(N_old, dtype=np.uint8)
@@ -596,7 +601,7 @@ def main():
     has_risk_all[(drop_all == 1) | (in_boat_all == 1)] = 0
 
     # Strict global integrity assertions before writing
-    assert len(ep_all) == 125603, f"Expected 125603 frames, got {len(ep_all)}"
+    assert len(ep_all) == N_tot, f"Expected {N_tot} frames, got {len(ep_all)}"
     assert np.all(gs13_all[:, [0, 1, 2, 3, 4, 5]].sum(axis=1) == 1), "State13 exclusivity failed!"
     assert np.all(np.isin(cam_pose_all[:, 2], [0.0, 1.0])), "cam_pose[:,2] MUST be strictly binary {0,1} (never raw logits)!"
     assert np.allclose(s0_act16_all[s0_valid_all == 1], act16_all[s0_valid_all == 1]), "s0_act16 out of sync with cleaned act16!"

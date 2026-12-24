@@ -1,0 +1,126 @@
+=============================================================================
+=== [V3.1 DOWNSTREAM START] Thu Dec 24 12:16:18 UTC 2026 | GPU=NVIDIA L4, 23034 MiB
+=============================================================================
+Copying file:///home/hsucw/v3_work/v31_run_status.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/v31_run_status.json
+  
+
+=== [1/2] V3.1 Stage 1-B (Frozen Stage-A Backbone, 6 epochs) ===
+[V3 Stage1] meta=/home/hsucw/v3_work/v3_cache/v31_unified_125k_meta_clean.npz | train=98,277 | val=14,206 (eval_sub=2,500) | save_prefix=vision_v31
+[V3 Stage1-A] Warm-started from --resume-stageA: /home/hsucw/v3_work/v3_checkpoints/vision_v3_best.pt (ep=?)
+[V3 Stage1-A] Skipped (--epochs-a 0); preserving exact --resume-stageA weights for frozen-backbone Stage 1-B.
+[V3 Stage1-B Baseline (Pre-Finetune Stage-A)] {"tag": "stage1b_baseline", "val_recon_psnr_mean": 32.47, "val_recon_psnr_p10": 29.46, "val_recon_psnr_min": 23.78, "val_depth_3d_psnr_mean": 25.84, "val_depth_psnr_mean": 24.53, "val_water_iou": 0.2485, "val_cam_pitch_mae": 0.313, "val_topdown_f1": 0.0}
+[V3 Stage1-B] Freezing Stage-A Vision/Recon/Depth/Water/CamPose -> training downstream heads (6 ep x 36,000, lr=0.0008)...
+[V3 Stage1-B] Frozen params=9,053,589 | Trainable Stage-B params=52,525
+[Stage1-B Ep 0/6 (Pre)] {"val_state13_f1": 0.7114, "val_state13_macro_f1": 0.477, "val_menu_map_f1": 0.5781, "val_in_veh_f1": 0.8897, "val_on_foot_f1": 0.4895, "val_in_water_f1": 0.5814, "val_qte_acc": 0.9028, "val_qte_macro_f1": 0.3166, "val_gps_mae": 0.3939, "val_gps_pres_f1": 0.8529, "val_road_cx_mae": 0.1868, "val_s0_act_l1": 0.1488, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2433, "stage1b_score": 4.9351, "epoch": 0, "train_loss": null}
+[Stage1-B Ep 1/6] {"val_state13_f1": 0.7994, "val_state13_macro_f1": 0.5048, "val_menu_map_f1": 0.5792, "val_in_veh_f1": 0.9044, "val_on_foot_f1": 0.773, "val_in_water_f1": 0.4571, "val_qte_acc": 0.9489, "val_qte_macro_f1": 0.4208, "val_gps_mae": 0.3405, "val_gps_pres_f1": 0.9026, "val_road_cx_mae": 0.1898, "val_s0_act_l1": 0.1316, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2147, "stage1b_score": 5.2585, "epoch": 1, "train_loss": 1.9227, "sec": 94.5}
+[Stage1-B Ep 2/6] {"val_state13_f1": 0.7901, "val_state13_macro_f1": 0.4808, "val_menu_map_f1": 0.6116, "val_in_veh_f1": 0.9009, "val_on_foot_f1": 0.7448, "val_in_water_f1": 0.3179, "val_qte_acc": 0.9149, "val_qte_macro_f1": 0.4348, "val_gps_mae": 0.362, "val_gps_pres_f1": 0.8931, "val_road_cx_mae": 0.1948, "val_s0_act_l1": 0.1298, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2245, "stage1b_score": 4.9105, "epoch": 2, "train_loss": 1.6901, "sec": 85.2}
+[Stage1-B Ep 3/6] {"val_state13_f1": 0.804, "val_state13_macro_f1": 0.5151, "val_menu_map_f1": 0.5823, "val_in_veh_f1": 0.9066, "val_on_foot_f1": 0.7777, "val_in_water_f1": 0.5217, "val_qte_acc": 0.9434, "val_qte_macro_f1": 0.4438, "val_gps_mae": 0.3425, "val_gps_pres_f1": 0.8935, "val_road_cx_mae": 0.1903, "val_s0_act_l1": 0.1298, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2594, "stage1b_score": 5.4228, "epoch": 3, "train_loss": 1.5994, "sec": 89.2}
+[Stage1-B Ep 4/6] {"val_state13_f1": 0.8078, "val_state13_macro_f1": 0.5136, "val_menu_map_f1": 0.6011, "val_in_veh_f1": 0.9095, "val_on_foot_f1": 0.7811, "val_in_water_f1": 0.4898, "val_qte_acc": 0.9445, "val_qte_macro_f1": 0.4461, "val_gps_mae": 0.3536, "val_gps_pres_f1": 0.8997, "val_road_cx_mae": 0.1922, "val_s0_act_l1": 0.1289, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2558, "stage1b_score": 5.3638, "epoch": 4, "train_loss": 1.5837, "sec": 85.2}
+[Stage1-B Ep 5/6] {"val_state13_f1": 0.7913, "val_state13_macro_f1": 0.5181, "val_menu_map_f1": 0.5793, "val_in_veh_f1": 0.9011, "val_on_foot_f1": 0.7686, "val_in_water_f1": 0.5854, "val_qte_acc": 0.9451, "val_qte_macro_f1": 0.4301, "val_gps_mae": 0.3486, "val_gps_pres_f1": 0.8922, "val_road_cx_mae": 0.1891, "val_s0_act_l1": 0.1285, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2657, "stage1b_score": 5.4794, "epoch": 5, "train_loss": 1.5281, "sec": 88.1}
+[Stage1-B Ep 6/6] {"val_state13_f1": 0.8054, "val_state13_macro_f1": 0.527, "val_menu_map_f1": 0.6099, "val_in_veh_f1": 0.9058, "val_on_foot_f1": 0.7711, "val_in_water_f1": 0.6, "val_qte_acc": 0.9473, "val_qte_macro_f1": 0.4278, "val_gps_mae": 0.3395, "val_gps_pres_f1": 0.8904, "val_road_cx_mae": 0.1897, "val_s0_act_l1": 0.129, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2648, "stage1b_score": 5.5648, "epoch": 6, "train_loss": 1.5231, "sec": 85.6}
+[V3 Stage1 DONE] Saved /home/hsucw/v3_work/v31_checkpoints/vision_v31_best.pt | StageA={"tag": "final", "val_recon_psnr_mean": 32.47, "val_recon_psnr_p10": 29.46, "val_recon_psnr_min": 23.78, "val_depth_3d_psnr_mean": 25.84, "val_depth_psnr_mean": 24.53, "val_water_iou": 0.2485, "val_cam_pitch_mae": 0.313, "val_topdown_f1": 0.0, "baseline_recon_psnr_mean": 32.47, "baseline_depth_3d_psnr_mean": 25.84, "stageA_recon_delta_db": 0.0, "stageA_depth_delta_db": 0.0} | Stage1B_best={"val_state13_f1": 0.8054, "val_state13_macro_f1": 0.527, "val_menu_map_f1": 0.6099, "val_in_veh_f1": 0.9058, "val_on_foot_f1": 0.7711, "val_in_water_f1": 0.6, "val_qte_acc": 0.9473, "val_qte_macro_f1": 0.4278, "val_gps_mae": 0.3395, "val_gps_pres_f1": 0.8904, "val_road_cx_mae": 0.1897, "val_s0_act_l1": 0.129, "val_s0_btn_f1": 0.0, "val_s0_route_acc": 0.2648, "stage1b_score": 5.5648, "epoch": 6, "train_loss": 1.5231, "sec": 85.6}
+=== [V3.1 SYNC] Thu Dec 24 12:26:30 UTC 2026 ===
+Copying file:///home/hsucw/v3_work/train_v31_master.log to gs://gta-agent-train-2026-bucket/v31_run1/logs/train_v31_master.log
+  
+
+Copying file:///home/hsucw/v3_work/v31_checkpoints/vision_v31_best.pt to gs://gta-agent-train-2026-bucket/v31_run1/checkpoints/vision_v31_best.pt
+  
+....
+
+Average throughput: 59.3MiB/s
+Copying file:///home/hsucw/v3_work/v31_checkpoints/stage1b_v31_history.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/stage1b_v31_history.json
+  
+
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage1_preview_final.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage1_preview_final.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage1_preview_stage1b_baseline.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage1_preview_stage1b_baseline.jpg
+  
+.
+
+Average throughput: 43.4MiB/s
+Copying file:///home/hsucw/v3_work/v31_run_status.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/v31_run_status.json
+  
+
+[V3.1 Gate] vision_v31_best.pt metrics: {"tag": "final", "val_recon_psnr_mean": 32.47, "val_recon_psnr_p10": 29.46, "val_recon_psnr_min": 23.78, "val_depth_3d_psnr_mean": 25.84, "val_depth_psnr_mean": 24.53, "val_water_iou": 0.2485, "val_cam_pitch_mae": 0.313, "val_topdown_f1": 0.0, "baseline_recon_psnr_mean": 32.47, "baseline_depth_3d_psnr_mean": 25.84, "stageA_recon_delta_db": 0.0, "stageA_depth_delta_db": 0.0}
+[V3.1 Gate] Stage-A 30dB invariance VERIFIED (delta == 0.0)!
+Copying file:///home/hsucw/v3_work/v31_run_status.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/v31_run_status.json
+  
+
+=== [2/2] V3.1 Stage 2 (WorldModelV3, 14 epochs, Stratified Sampler + Soft-BCE Risk) ===
+[Stage2] Reusing existing V3 z_wm FP16 cache: /home/hsucw/v3_work/v3_cache/z_wm_v3_64x18x32.f16 (125,403 frames; Stage 1-B freezes z_wm encoder)
+[V3 Stage2] WorldModelV3_EgoMemory_RoPE (2.74M) | meta=/home/hsucw/v3_work/v3_cache/v31_unified_125k_meta_clean.npz | save_prefix=wm_v31 | train=68,858 (per_ep=56,000) | val=3,000 | bs=32 | btn_pw=[4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]
+[V3 Stage2] Using StratifiedCurriculumBatchSampler | buckets={'ps5_clean_drive': 11734, 'web_84k_drive': 23613, 'hard_edge': 16258, 'on_foot_qte': 12235, 'water_menu_neg': 5018} | excluded_dropped=0
+[Stage2 Ep 01/14] (462.1s) tr=0.3400 score=8.748 | PredPSNR=26.07dB (Mov=25.20, Copy=32.25, -6.18) | ActMAE=0.0793 | CF_win=99.7% d=0.1340 | MemErr=7.9deg HitAUC=1.000 | RiskBCE=0.4039 MAE=0.1098 AUC=0.376/0.817 | BtnF1=0.000 TriLeak=0.00%
+[Stage2 Ep 02/14] (453.9s) tr=-0.0857 score=8.803 | PredPSNR=26.25dB (Mov=25.36, Copy=32.25, -6.00) | ActMAE=0.0742 | CF_win=99.7% d=0.1333 | MemErr=7.2deg HitAUC=1.000 | RiskBCE=0.4063 MAE=0.1169 AUC=0.369/0.797 | BtnF1=0.000 TriLeak=0.00%
+[Stage2 Ep 03/14] (453.0s) tr=-0.1824 score=9.158 | PredPSNR=26.36dB (Mov=25.46, Copy=32.25, -5.89) | ActMAE=0.0745 | CF_win=99.6% d=0.1289 | MemErr=6.0deg HitAUC=1.000 | RiskBCE=0.4122 MAE=0.1218 AUC=0.549/0.796 | BtnF1=0.323 TriLeak=0.09%
+[Stage2 Ep 04/14] (454.1s) tr=-0.2387 score=8.894 | PredPSNR=26.39dB (Mov=25.50, Copy=32.25, -5.85) | ActMAE=0.0639 | CF_win=99.6% d=0.1340 | MemErr=5.5deg HitAUC=1.000 | RiskBCE=0.4155 MAE=0.1083 AUC=0.383/0.797 | BtnF1=0.000 TriLeak=0.00%
+[Stage2 Ep 05/14] (455.9s) tr=-0.2498 score=9.128 | PredPSNR=26.35dB (Mov=25.49, Copy=32.25, -5.89) | ActMAE=0.0694 | CF_win=99.7% d=0.1299 | MemErr=4.9deg HitAUC=1.000 | RiskBCE=0.4186 MAE=0.1299 AUC=0.673/0.794 | BtnF1=0.000 TriLeak=0.00%
+[Stage2 Ep 06/14] (455.5s) tr=-0.2980 score=9.220 | PredPSNR=26.34dB (Mov=25.48, Copy=32.25, -5.91) | ActMAE=0.0698 | CF_win=99.6% d=0.1213 | MemErr=4.7deg HitAUC=1.000 | RiskBCE=0.4210 MAE=0.1249 AUC=0.301/0.782 | BtnF1=0.786 TriLeak=0.09%
+[Stage2 Ep 07/14] (454.7s) tr=-0.3359 score=8.887 | PredPSNR=26.29dB (Mov=25.47, Copy=32.25, -5.95) | ActMAE=0.0692 | CF_win=99.5% d=0.1209 | MemErr=4.9deg HitAUC=1.000 | RiskBCE=0.4255 MAE=0.1291 AUC=0.388/0.788 | BtnF1=0.027 TriLeak=0.45%
+[Stage2 Ep 08/14] (454.7s) tr=-0.3659 score=8.760 | PredPSNR=26.25dB (Mov=25.43, Copy=32.25, -6.00) | ActMAE=0.0765 | CF_win=99.6% d=0.1243 | MemErr=4.6deg HitAUC=1.000 | RiskBCE=0.4507 MAE=0.1482 AUC=0.251/0.760 | BtnF1=0.033 TriLeak=0.45%
+[Stage2 Ep 09/14] (456.5s) tr=-0.3818 score=8.806 | PredPSNR=26.34dB (Mov=25.51, Copy=32.25, -5.91) | ActMAE=0.0744 | CF_win=99.7% d=0.1284 | MemErr=4.8deg HitAUC=1.000 | RiskBCE=0.4387 MAE=0.1308 AUC=0.262/0.778 | BtnF1=0.037 TriLeak=0.27%
+[Stage2 Ep 10/14] (456.8s) tr=-0.4014 score=8.706 | PredPSNR=26.11dB (Mov=25.30, Copy=32.25, -6.14) | ActMAE=0.0734 | CF_win=99.6% d=0.1257 | MemErr=4.3deg HitAUC=1.000 | RiskBCE=0.4554 MAE=0.1393 AUC=0.235/0.759 | BtnF1=0.000 TriLeak=0.00%
+[Stage2 Ep 11/14] (454.7s) tr=-0.4287 score=8.716 | PredPSNR=26.21dB (Mov=25.41, Copy=32.25, -6.03) | ActMAE=0.0750 | CF_win=99.6% d=0.1235 | MemErr=4.3deg HitAUC=1.000 | RiskBCE=0.4471 MAE=0.1305 AUC=0.221/0.761 | BtnF1=0.000 TriLeak=0.18%
+[Stage2 Ep 12/14] (455.4s) tr=-0.4418 score=8.729 | PredPSNR=26.21dB (Mov=25.42, Copy=32.25, -6.04) | ActMAE=0.0775 | CF_win=99.5% d=0.1256 | MemErr=4.0deg HitAUC=1.000 | RiskBCE=0.4520 MAE=0.1407 AUC=0.228/0.765 | BtnF1=0.000 TriLeak=0.00%
+[Stage2 Ep 13/14] (455.9s) tr=-0.4548 score=8.730 | PredPSNR=26.22dB (Mov=25.43, Copy=32.25, -6.03) | ActMAE=0.0765 | CF_win=99.5% d=0.1247 | MemErr=3.7deg HitAUC=1.000 | RiskBCE=0.4452 MAE=0.1370 AUC=0.218/0.763 | BtnF1=0.000 TriLeak=0.09%
+[Stage2 Ep 14/14] (455.7s) tr=-0.4621 score=8.775 | PredPSNR=26.27dB (Mov=25.46, Copy=32.25, -5.98) | ActMAE=0.0783 | CF_win=99.5% d=0.1250 | MemErr=3.7deg HitAUC=1.000 | RiskBCE=0.4400 MAE=0.1339 AUC=0.250/0.768 | BtnF1=0.018 TriLeak=0.18%
+[V3 Stage2 DONE] Calibrated & Saved /home/hsucw/v3_work/v31_checkpoints/wm_v31_best.pt | best_ep=6 | {"temp_risk": 1.2333, "risk_nll_before_after": [0.421, 0.417], "temp_btn": 0.7, "btn_nll_before_after": [0.016, 0.0141], "temp_mem": 0.35, "mem_nll_before_after": [0.0, 0.0]}
+=== [V3.1 ALL DONE!] Thu Dec 24 14:14:35 UTC 2026 ===
+total 49M
+-rw-rw-r-- 1 hsucw hsucw 3.6K Dec 24 12:26 stage1b_v31_history.json
+-rw-rw-r-- 1 hsucw hsucw  15K Dec 24 14:14 stage2_history.json
+-rw-rw-r-- 1 hsucw hsucw  15K Dec 24 14:14 stage2_v31_history.json
+-rw-rw-r-- 1 hsucw hsucw 316K Dec 24 12:26 v3_stage1_preview_final.jpg
+-rw-rw-r-- 1 hsucw hsucw 316K Dec 24 12:16 v3_stage1_preview_stage1b_baseline.jpg
+-rw-rw-r-- 1 hsucw hsucw 301K Dec 24 12:34 v3_stage2_preview_ep01.jpg
+-rw-rw-r-- 1 hsucw hsucw 305K Dec 24 12:42 v3_stage2_preview_ep02.jpg
+-rw-rw-r-- 1 hsucw hsucw 314K Dec 24 12:57 v3_stage2_preview_ep04.jpg
+-rw-rw-r-- 1 hsucw hsucw 307K Dec 24 13:12 v3_stage2_preview_ep06.jpg
+-rw-rw-r-- 1 hsucw hsucw 308K Dec 24 13:28 v3_stage2_preview_ep08.jpg
+-rw-rw-r-- 1 hsucw hsucw 307K Dec 24 13:43 v3_stage2_preview_ep10.jpg
+-rw-rw-r-- 1 hsucw hsucw 307K Dec 24 13:58 v3_stage2_preview_ep12.jpg
+-rw-rw-r-- 1 hsucw hsucw 309K Dec 24 14:14 v3_stage2_preview_ep14.jpg
+-rw-rw-r-- 1 hsucw hsucw 307K Dec 24 14:14 v3_stage2_preview_final.jpg
+-rw-rw-r-- 1 hsucw hsucw  35M Dec 24 12:26 vision_v31_best.pt
+-rw-rw-r-- 1 hsucw hsucw  11M Dec 24 14:14 wm_v31_best.pt
+=== [V3.1 FINISHING] stage=completed rc=0 ALL_DONE=1 at Thu Dec 24 14:14:35 UTC 2026 ===
+=== [V3.1 SYNC] Thu Dec 24 14:14:35 UTC 2026 ===
+Copying file:///home/hsucw/v3_work/train_v31_master.log to gs://gta-agent-train-2026-bucket/v31_run1/logs/train_v31_master.log
+  
+
+Copying file:///home/hsucw/v3_work/v31_checkpoints/vision_v31_best.pt to gs://gta-agent-train-2026-bucket/v31_run1/checkpoints/vision_v31_best.pt
+Copying file:///home/hsucw/v3_work/v31_checkpoints/wm_v31_best.pt to gs://gta-agent-train-2026-bucket/v31_run1/checkpoints/wm_v31_best.pt
+  
+...
+
+Average throughput: 116.2MiB/s
+Copying file:///home/hsucw/v3_work/v31_checkpoints/stage1b_v31_history.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/stage1b_v31_history.json
+Copying file:///home/hsucw/v3_work/v31_checkpoints/stage2_history.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/stage2_history.json
+  
+Copying file:///home/hsucw/v3_work/v31_checkpoints/stage2_v31_history.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/stage2_v31_history.json
+.
+
+Average throughput: 1.7MiB/s
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage1_preview_final.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage1_preview_final.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage1_preview_stage1b_baseline.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage1_preview_stage1b_baseline.jpg
+  
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep01.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep01.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep02.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep02.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep04.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep04.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep06.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep06.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep08.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep08.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep10.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep10.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep12.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep12.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_ep14.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_ep14.jpg
+Copying file:///home/hsucw/v3_work/v31_checkpoints/v3_stage2_preview_final.jpg to gs://gta-agent-train-2026-bucket/v31_run1/previews/v3_stage2_preview_final.jpg
+.
+
+Average throughput: 28.3MiB/s
+Copying file:///home/hsucw/v3_work/v31_run_status.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/v31_run_status.json
+  
+.
+Copying file:///home/hsucw/v3_work/v31_run_status.json to gs://gta-agent-train-2026-bucket/v31_run1/logs/v31_run_status.json
+  
+
+=== [COST SAFETY] Powering off VM in 20s to save GPU billing (300GB disk intact)! ===
+Copying file:///home/hsucw/v3_work/train_v31_master.log to gs://gta-agent-train-2026-bucket/v31_run1/logs/train_v31_master.log
+  

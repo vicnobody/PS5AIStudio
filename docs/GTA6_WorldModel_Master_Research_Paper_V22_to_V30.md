@@ -426,3 +426,10 @@ python3 06_Training_Code_and_Scripts/bench_v3_coreml_ane.py
    - 啟動前務必確認啟動腳本含 `trap 'sync_to_gcs; sudo poweroff' EXIT`，確保無論完訓或出錯皆自動關機歸零 GPU 費用；
    - 直接掛載 `gs://gta-agent-train-2026-bucket/v2_1_teacher_cache_97k/` 與 `gs://gta-agent-train-2026-bucket/v3_run1/` 免重複下載或重算 Depth-L / YOLO / CLIP；
    - 任何實機 PS5 Remote Play 測試前，必須啟用附錄與 §6.2 規定之 **K1–K5 熔斷看門狗**（特別是 **K1 `T+15s` 雙軌 `raw_clean.mp4` 驗證**與 **K2 `60s` 零位移中止**），並同步記錄 `(s0_raw_pred, final_safe_action, shield_reason)` 供下一代 Rule-to-Neural 飛輪使用。
+
+---
+
+## 續篇索引：GTA 6 V3.1 資料中心下游升級（V3.1 Continuation）
+
+針對上述 V3.0 紅隊審計所揭露之資料與標籤毒化問題，後續全量 `125,603` 幀四域法證清洗（**12/12 紅隊閘門 PASS**、`commit de0591a`）、本地 `Qwen2.5-VL-3B-6bit` 仲裁＋`34/34` 人類覆寫、物理 **Sigmoid Speed × Depth × Control ＋ Steep Sigmoid TTC 軟風險曲線**、五桶分層課程取樣器，以及 **Stage 1-B 凍結骨幹＋Stage 2 下游訓練與 CoreML A/B 實測日誌**，請見續篇研究文件：
+- [GTA6_V31_DataCentric_Downstream_Paper_and_Log.md](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/docs/GTA6_V31_DataCentric_Downstream_Paper_and_Log.md)（`2026-12-24 20:10 UTC+8` 啟動，實時更新中）

@@ -178,12 +178,15 @@ def bin_f1_np(probs: np.ndarray, labels: np.ndarray, thr: float = 0.5):
     return float(f1), float(pr), float(rc)
 
 
-def fit_temperature_1d(logits: np.ndarray, labels: np.ndarray) -> tuple:
-    """Grid-search scalar temperature T in [0.35, 4.0] minimizing exact unweighted Val NLL."""
+def fit_temperature_1d(logits: np.ndarray, labels: np.ndarray, soft: bool = False) -> tuple:
+    """Grid-search scalar temperature T in [0.35, 4.0] minimizing exact unweighted Val NLL (binary or soft targets)."""
     if len(logits) < 10:
         return 1.0, 0.0, 0.0
     lt = torch.from_numpy(logits.astype(np.float64))
-    yt = torch.from_numpy((labels > 0.5).astype(np.float64))
+    if soft:
+        yt = torch.from_numpy(np.clip(labels.astype(np.float64), 0.0, 1.0))
+    else:
+        yt = torch.from_numpy((labels > 0.5).astype(np.float64))
     nll0 = float(F.binary_cross_entropy_with_logits(lt, yt).item())
     best_t, best_nll = 1.0, nll0
     for t in np.linspace(0.35, 4.0, 220):
@@ -447,10 +450,18 @@ def build_ego_memory_slots(
 
 
 @torch.no_grad()
-def extract_zwm_and_decoder(cache_dir: str, vision_ckpt: str, device: torch.device, batch_size: int = 96):
-    meta = dict(np.load(os.path.join(cache_dir, "v3_meta.npz")))
-    total_n = int(meta["total_n"])
-    z_path = os.path.join(cache_dir, "z_wm_v3_64x18x32.f16")
+def extract_zwm_and_decoder(
+    cache_dir: str,
+    vision_ckpt: str,
+    device: torch.device,
+    batch_size: int = 96,
+    meta_npz: str = "",
+    z_cache_path: str = "",
+):
+    meta_path = meta_npz if meta_npz else os.path.join(cache_dir, "v3_meta.npz")
+    meta = dict(np.load(meta_path, allow_pickle=True))
+    total_n = int(meta["total_n"]) if "total_n" in meta else int(len(meta["ep_id"]))
+    z_path = z_cache_path if z_cache_path else os.path.join(cache_dir, "z_wm_v3_64x18x32.f16")
     expected_bytes = total_n * WM_CH * WM_H * WM_W * 2
 
     vis = VisionV3_ConvNeXtFemto(pretrained=False).to(device).eval()
@@ -461,7 +472,7 @@ def extract_zwm_and_decoder(cache_dir: str, vision_ckpt: str, device: torch.devi
         p.requires_grad_(False)
 
     if os.path.exists(z_path) and os.path.getsize(z_path) == expected_bytes:
-        print(f"[Stage2] Reusing existing V3 z_wm FP16 cache: {z_path} ({total_n:,} frames)", flush=True)
+        print(f"[Stage2] Reusing existing V3 z_wm FP16 cache: {z_path} ({total_n:,} frames; Stage 1-B freezes z_wm encoder)", flush=True)
     else:
         amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
         frames = np.memmap(os.path.join(cache_dir, "frames_288x512_rgb.u8"), dtype=np.uint8, mode="r", shape=(total_n, IMG_H, IMG_W, 3))
@@ -486,9 +497,11 @@ def extract_zwm_and_decoder(cache_dir: str, vision_ckpt: str, device: torch.devi
 
 
 class V3WorldModelDataset(Dataset):
-    def __init__(self, cache_dir: str, z_path: str, bundle_dir: str = "", split: int = 0):
-        meta = dict(np.load(os.path.join(cache_dir, "v3_meta.npz")))
-        total_n = int(meta["total_n"])
+    def __init__(self, cache_dir: str, z_path: str, bundle_dir: str = "", split: int = 0, meta_npz: str = ""):
+        meta_path = meta_npz if meta_npz else os.path.join(cache_dir, "v3_meta.npz")
+        meta = dict(np.load(meta_path, allow_pickle=True))
+        total_n = int(meta["total_n"]) if "total_n" in meta else int(len(meta["ep_id"]))
+        self.meta_path = meta_path
         self.total_n = total_n
         self.split = split
 
@@ -921,7 +934,7 @@ def compute_v3_wm_loss(
         batch["in_veh"].float() * batch["has_road"].float()
         * (batch["nav_raw"].abs() < 0.15).float()
         * (a_gt[:, 0:1].abs() < 0.25).float()
-        * (1.0 - eff_risk) * (pw.unsqueeze(-1) > 0.1).float()
+        * (1.0 - risk_soft * rm_lbl).clamp(0.0, 1.0) * (pw.unsqueeze(-1) > 0.1).float()
     )
     l_road = (((act_c[:, 0:1] - batch["road_cx"].float() * 0.65) ** 2) * straight_mask).sum() / straight_mask.sum().clamp_min(1.0)
 
@@ -1086,6 +1099,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--out-dir", "--ckpt-dir", dest="out_dir", required=True)
+    ap.add_argument("--meta-npz", default="", help="Optional override metadata NPZ (default: <cache-dir>/v3_meta.npz)")
+    ap.add_argument("--save-prefix", default="world_model_v3", help="Checkpoint prefix (e.g. wm_v31 -> wm_v31_best.pt)")
+    ap.add_argument("--z-cache-path", default="", help="Optional existing z_wm_v3_64x18x32.f16 cache path to reuse")
     ap.add_argument("--vision-ckpt", default="")
     ap.add_argument("--bundle-dir", default="")
     ap.add_argument("--gcs-dir", default="")
@@ -1109,13 +1125,18 @@ def main():
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
 
     # Step 2A: Extract z_wm FP16 cache & load frozen SharedLatentDecoderV3
-    z_path, shared_decoder = extract_zwm_and_decoder(args.cache_dir, vision_ckpt, device, batch_size=args.extract_batch_size)
+    z_path, shared_decoder = extract_zwm_and_decoder(
+        args.cache_dir, vision_ckpt, device,
+        batch_size=args.extract_batch_size,
+        meta_npz=args.meta_npz,
+        z_cache_path=args.z_cache_path,
+    )
 
-    ds_tr = V3WorldModelDataset(args.cache_dir, z_path, bundle_dir=args.bundle_dir, split=0)
-    ds_va = V3WorldModelDataset(args.cache_dir, z_path, bundle_dir=args.bundle_dir, split=1)
+    ds_tr = V3WorldModelDataset(args.cache_dir, z_path, bundle_dir=args.bundle_dir, split=0, meta_npz=args.meta_npz)
+    ds_va = V3WorldModelDataset(args.cache_dir, z_path, bundle_dir=args.bundle_dir, split=1, meta_npz=args.meta_npz)
     if len(ds_va) == 0:
         print("[Stage2][WARN] Val split empty; falling back to split=0 subset for validation.", flush=True)
-        ds_va = V3WorldModelDataset(args.cache_dir, z_path, bundle_dir=args.bundle_dir, split=0)
+        ds_va = V3WorldModelDataset(args.cache_dir, z_path, bundle_dir=args.bundle_dir, split=0, meta_npz=args.meta_npz)
 
     va_indices = np.linspace(0, len(ds_va) - 1, min(args.val_max_samples, len(ds_va)), dtype=int).tolist()
     ds_va_sub = torch.utils.data.Subset(ds_va, va_indices)
@@ -1133,13 +1154,16 @@ def main():
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(
-        f"[V3 Stage2] WorldModelV3_EgoMemory_RoPE ({n_params:.2f}M) | train={len(ds_tr):,} (per_ep={min(args.samples_per_epoch, len(ds_tr)):,}) "
+        f"[V3 Stage2] WorldModelV3_EgoMemory_RoPE ({n_params:.2f}M) | meta={ds_tr.meta_path} | save_prefix={args.save_prefix} "
+        f"| train={len(ds_tr):,} (per_ep={min(args.samples_per_epoch, len(ds_tr)):,}) "
         f"| val={len(ds_va_sub):,} | bs={args.batch_size} | btn_pw={np.round(btn_pw.cpu().numpy(), 2).tolist()}",
         flush=True,
     )
 
     best_score = -1e9
-    best_ckpt_path = os.path.join(args.out_dir, "world_model_v3_best.pt")
+    best_ckpt_path = os.path.join(args.out_dir, f"{args.save_prefix}_best.pt")
+    hist_path = os.path.join(args.out_dir, "stage2_history.json")
+    hist_v31_path = os.path.join(args.out_dir, "stage2_v31_history.json") if args.save_prefix == "wm_v31" else ""
     history = []
 
     strat_sampler = None
@@ -1188,22 +1212,42 @@ def main():
         model.eval()
         shared_decoder.eval()
         va_logs = []
-        r_logits, r_gts = [], []
+        r_logits, r_gts, r_softs = [], [], []
         b_logits, b_gts = [], []
         m_logits, m_gts, m_ang_errs = [], [], []
         tri_sup_probs = []
+        act_maes = []
+        psnr_moving_list = []
         with torch.no_grad():
             for batch in dl_va:
                 b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
-                _, lg, out, _ = compute_v3_wm_loss(
+                _, lg, out, pred_rgb_1 = compute_v3_wm_loss(
                     model, shared_decoder, b, btn_pw, amp_dtype, device.type,
                     run_rollout_and_cf=True, return_preds=True,
                 )
                 va_logs.append(lg)
+
+                # Moving-scene PSNR (non-static frames or active controller input)
+                pred_c = pred_rgb_1.float().clamp(0.0, 1.0)
+                gt_144 = b["img_next_144"].float()
+                now_144 = b["img_now_144"].float()
+                psnr_vec = -10.0 * torch.log10(((pred_c - gt_144) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8))
+                px_motion = (gt_144 - now_144).abs().mean(dim=(1, 2, 3))
+                act_mag = b["a_target"][:, :6].float().abs().max(dim=-1).values
+                mov_m = (px_motion > 0.025) | (act_mag > 0.15)
+                if mov_m.any():
+                    psnr_moving_list.append(psnr_vec[mov_m].cpu().numpy())
+
+                # Policy continuous action MAE on valid policy frames
+                pm = b["policy_weight"].float() > 0.05
+                if pm.any():
+                    act_maes.append((out["act_cont"].float()[pm] - b["a_target"][:, :6].float()[pm]).abs().mean(dim=-1).cpu().numpy())
+
                 rm = b["has_risk_lbl"].squeeze(-1) > 0.5
                 if rm.any():
                     r_logits.append(out["risk_05s_logit"].squeeze(-1).float()[rm].cpu().numpy())
                     r_gts.append(b["risk"].squeeze(-1).float()[rm].cpu().numpy())
+                    r_softs.append(b["risk_soft"].squeeze(-1).float()[rm].cpu().numpy())
                 bm = (b["has_buttons"] > 0.5) & (b["policy_weight"] > 0.05)
                 if bm.any():
                     b_logits.append(out["act_btn_logits"].float()[bm].cpu().numpy())
@@ -1222,7 +1266,22 @@ def main():
         tm_loss = round(float(np.mean([d["loss"] for d in tr_logs])), 4) if tr_logs else 0.0
         rl = np.concatenate(r_logits) if r_logits else np.zeros((1,))
         rg = np.concatenate(r_gts) if r_gts else np.zeros((1,))
-        r_auc = tie_safe_auroc_np(1.0 / (1.0 + np.exp(-np.clip(rl, -20, 20))), rg)
+        rs = np.concatenate(r_softs) if r_softs else rg
+        rp = 1.0 / (1.0 + np.exp(-np.clip(rl, -20, 20)))
+        r_auc = tie_safe_auroc_np(rp, rg)
+        r_auc_soft = tie_safe_auroc_np(rp, (rs >= 0.40).astype(np.float32))
+        if r_logits:
+            val_risk_bce = float(F.binary_cross_entropy_with_logits(
+                torch.from_numpy(rl.astype(np.float64)),
+                torch.from_numpy(np.clip(rs.astype(np.float64), 0.0, 1.0)),
+            ).item())
+            val_risk_mae = float(np.mean(np.abs(rp - np.clip(rs, 0.0, 1.0))))
+        else:
+            val_risk_bce = 0.0
+            val_risk_mae = 0.0
+        val_act_mae = float(np.mean(np.concatenate(act_maes))) if act_maes else 0.0
+        val_z_psnr_moving = float(np.mean(np.concatenate(psnr_moving_list))) if psnr_moving_list else vm["psnr_pred"]
+
         bl = np.concatenate(b_logits) if b_logits else np.zeros((1, NUM_BUTTONS))
         bg = np.concatenate(b_gts) if b_gts else np.zeros((1, NUM_BUTTONS))
         b_f1, _, _ = bin_f1_np(1.0 / (1.0 + np.exp(-np.clip(bl, -20, 20))), bg, 0.5)
@@ -1230,12 +1289,14 @@ def main():
         mg = np.concatenate(m_gts) if m_gts else np.zeros((1,))
         m_auc = tie_safe_auroc_np(1.0 / (1.0 + np.exp(-np.clip(ml, -20, 20))), mg)
         mem_ang_deg = float(np.mean(np.concatenate(m_ang_errs))) if m_ang_errs else 90.0
-        tri_ft = float((np.concatenate(tri_sup_probs) > 0.5).mean()) if tri_sup_probs else 0.0
+        tri_arr = np.concatenate(tri_sup_probs) if tri_sup_probs else np.zeros((0,), dtype=np.float32)
+        tri_ft = float((tri_arr > 0.5).mean()) if len(tri_arr) > 0 else 0.0
+        tri_mean_p = float(tri_arr.mean()) if len(tri_arr) > 0 else 0.0
         psnr_gain = round(vm["psnr_pred"] - vm["psnr_copy"], 3)
 
         # Composite generalization score: rewards high Pred PSNR, CF win, low mem angular err, high Risk/Btn/Mem, low act err!
         score = round(
-            0.25 * vm["psnr_pred"] + 1.5 * vm["cf_win"] + 0.8 * r_auc + 0.5 * b_f1 + 0.6 * m_auc
+            0.25 * vm["psnr_pred"] + 1.5 * vm["cf_win"] + 0.8 * r_auc + 0.4 * r_auc_soft + 0.5 * b_f1 + 0.6 * m_auc
             - 0.02 * mem_ang_deg - 2.2 * vm["act"] - 3.5 * vm["dyn_lat"] - 1.5 * tri_ft,
             4,
         )
@@ -1244,24 +1305,35 @@ def main():
             "sec": round(time.time() - t0, 1),
             "train_loss": tm_loss,
             "val": vm,
+            "val_z_psnr": vm["psnr_pred"],
+            "val_z_psnr_moving": round(val_z_psnr_moving, 3),
             "val_psnr_pred": vm["psnr_pred"],
             "val_psnr_copy": vm["psnr_copy"],
             "val_psnr_gain": psnr_gain,
+            "val_act_mae": round(val_act_mae, 4),
             "val_cf_win": vm["cf_win"],
             "val_cf_delta": vm["cf_delta"],
+            "val_risk_bce": round(val_risk_bce, 4),
+            "val_risk_mae": round(val_risk_mae, 4),
+            "val_risk_auc": round(r_auc, 4),
             "val_risk_auroc": round(r_auc, 4),
+            "val_risk_auc_soft": round(r_auc_soft, 4),
             "val_btn_f1": round(b_f1, 4),
             "val_mem_hit_auroc": round(m_auc, 4),
             "val_mem_ang_err_deg": round(mem_ang_deg, 2),
+            "val_tri_sup_leak": round(tri_ft, 4),
             "val_tri_sup_false_trig": round(tri_ft, 4),
+            "val_tri_sup_mean_p": round(tri_mean_p, 4),
             "score": score,
         }
         history.append(row)
         print(
             f"[Stage2 Ep {ep:02d}/{args.epochs}] ({row['sec']}s) tr={tm_loss:.4f} score={score:.3f} | "
-            f"PredPSNR={vm['psnr_pred']:.2f}dB (Copy={vm['psnr_copy']:.2f}, {psnr_gain:+.2f}) | "
-            f"CF_win={vm['cf_win']*100:.1f}% d={vm['cf_delta']:.4f} | "
-            f"MemErr={mem_ang_deg:.1f}deg HitAUC={m_auc:.3f} | RiskAUC={r_auc:.3f} BtnF1={b_f1:.3f} TriFT={tri_ft*100:.2f}%",
+            f"PredPSNR={vm['psnr_pred']:.2f}dB (Mov={val_z_psnr_moving:.2f}, Copy={vm['psnr_copy']:.2f}, {psnr_gain:+.2f}) | "
+            f"ActMAE={val_act_mae:.4f} | CF_win={vm['cf_win']*100:.1f}% d={vm['cf_delta']:.4f} | "
+            f"MemErr={mem_ang_deg:.1f}deg HitAUC={m_auc:.3f} | "
+            f"RiskBCE={val_risk_bce:.4f} MAE={val_risk_mae:.4f} AUC={r_auc:.3f}/{r_auc_soft:.3f} | "
+            f"BtnF1={b_f1:.3f} TriLeak={tri_ft*100:.2f}%",
             flush=True,
         )
 
@@ -1269,14 +1341,18 @@ def main():
             best_score = score
             torch.save({"model": model.state_dict(), "epoch": ep, "score": score, "val_metrics": row}, best_ckpt_path)
 
-        hist_path = os.path.join(args.out_dir, "stage2_history.json")
         with open(hist_path, "w") as f:
             json.dump(history, f, indent=2)
+        if hist_v31_path:
+            with open(hist_v31_path, "w") as f:
+                json.dump(history, f, indent=2)
 
         if ep % 2 == 0 or ep == 1 or ep == args.epochs:
             render_stage2_preview(model, shared_decoder, ds_va, device, args.out_dir, f"ep{ep:02d}", args.gcs_dir)
             if args.gcs_dir:
                 subprocess.run(["gsutil", "-q", "cp", hist_path, f"{args.gcs_dir.rstrip('/')}/logs/"], check=False)
+                if hist_v31_path:
+                    subprocess.run(["gsutil", "-q", "cp", hist_v31_path, f"{args.gcs_dir.rstrip('/')}/logs/"], check=False)
 
     # =========================================================================
     # Post-hoc Validation Temperature Scaling (`temp_risk`, `temp_btn`, `temp_mem`)
@@ -1284,7 +1360,7 @@ def main():
     ck = torch.load(best_ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(ck["model"], strict=True)
     model.eval()
-    r_l, r_g, b_l, b_g, m_l, m_g = [], [], [], [], [], []
+    r_l, r_g_soft, b_l, b_g, m_l, m_g = [], [], [], [], [], []
     with torch.no_grad():
         for batch in dl_va:
             b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
@@ -1298,7 +1374,7 @@ def main():
             rm = b["has_risk_lbl"].squeeze(-1) > 0.5
             if rm.any():
                 r_l.append(out["risk_05s_logit"].squeeze(-1).float()[rm].cpu().numpy())
-                r_g.append(b["risk"].squeeze(-1).float()[rm].cpu().numpy())
+                r_g_soft.append(b["risk_soft"].squeeze(-1).float()[rm].cpu().numpy())
             bm = (b["has_buttons"] > 0.5) & (b["policy_weight"] > 0.05)
             if bm.any():
                 b_l.append(out["act_btn_logits"].float()[bm].cpu().numpy().reshape(-1))
@@ -1306,9 +1382,9 @@ def main():
             m_l.append(out["mem_hit_logit"].squeeze(-1).float().cpu().numpy())
             m_g.append(b["mem_hit_gt"].squeeze(-1).float().cpu().numpy())
 
-    tr_t, rn0, rn1 = fit_temperature_1d(np.concatenate(r_l), np.concatenate(r_g)) if r_l else (1.0, 0.0, 0.0)
-    tb_t, bn0, bn1 = fit_temperature_1d(np.concatenate(b_l), np.concatenate(b_g)) if b_l else (1.0, 0.0, 0.0)
-    tm_t, mn0, mn1 = fit_temperature_1d(np.concatenate(m_l), np.concatenate(m_g)) if m_l else (1.0, 0.0, 0.0)
+    tr_t, rn0, rn1 = fit_temperature_1d(np.concatenate(r_l), np.concatenate(r_g_soft), soft=True) if r_l else (1.0, 0.0, 0.0)
+    tb_t, bn0, bn1 = fit_temperature_1d(np.concatenate(b_l), np.concatenate(b_g), soft=False) if b_l else (1.0, 0.0, 0.0)
+    tm_t, mn0, mn1 = fit_temperature_1d(np.concatenate(m_l), np.concatenate(m_g), soft=False) if m_l else (1.0, 0.0, 0.0)
 
     model.temp_risk.fill_(tr_t)
     model.temp_btn.fill_(tb_t)
@@ -1325,7 +1401,9 @@ def main():
     print(f"[V3 Stage2 DONE] Calibrated & Saved {best_ckpt_path} | best_ep={ck['epoch']} | {json.dumps(ck['calibration'])}", flush=True)
     if args.gcs_dir:
         subprocess.run(["gsutil", "-q", "cp", best_ckpt_path, f"{args.gcs_dir.rstrip('/')}/checkpoints/"], check=False)
-        subprocess.run(["gsutil", "-q", "cp", os.path.join(args.out_dir, "stage2_history.json"), f"{args.gcs_dir.rstrip('/')}/logs/"], check=False)
+        subprocess.run(["gsutil", "-q", "cp", hist_path, f"{args.gcs_dir.rstrip('/')}/logs/"], check=False)
+        if hist_v31_path:
+            subprocess.run(["gsutil", "-q", "cp", hist_v31_path, f"{args.gcs_dir.rstrip('/')}/logs/"], check=False)
 
 
 if __name__ == "__main__":
