@@ -55,6 +55,7 @@ public final class NativePS5StudioModel: ObservableObject {
     let resourceSampler = SystemResourceSampler()
     public let worldModelV3 = WorldModelV3Pipeline()
     public let minimalFSM = V3MinimalFSMController()
+    public let liveClipRecorder = V3LiveClipRecorder()
     private let datasetRecorder = TrainingDatasetRecorder()
     private var lanServer: NativeLANWebServer?
 
@@ -517,7 +518,7 @@ public final class NativePS5StudioModel: ObservableObject {
         } else {
             statusMessage = "⏹ V3 錄影已停止"
         }
-        if !isAIRunning && !isRecordingEpisode {
+        if !isAIRunning && !isRecordingEpisode && !liveClipRecorder.isRecording {
             decoder.setAIExtractionEnabled(false)
         }
         return summary
@@ -531,6 +532,70 @@ public final class NativePS5StudioModel: ObservableObject {
         } else {
             _ = startV3RolloutRecording()
         }
+    }
+
+    /// Starts a timed 0%-HUD, 0%-Metal-GPU native H.264 clip + telemetry recording.
+    /// When `config.stepMode == true`, automatically starts AI and guarantees `stopAI()` + `minimalFSM.stop()` on completion or manual stop.
+    public func startLiveClipRecording(config: V3LiveClipConfig) throws -> V3LiveClipStartResult {
+        decoder.setAIExtractionEnabled(true)
+        decoder.touchWebFrameLease(seconds: config.durationSec + 2.0)
+
+        let started = try liveClipRecorder.start(
+            projectDir: resolvedProjectDir(),
+            config: config,
+            onDurationExpired: { [weak self] wasStepMode, _ in
+                guard wasStepMode else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.stopAI()
+                    self.minimalFSM.stop()
+                }
+            },
+            onFinished: { [weak self] meta in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if meta.stepMode {
+                        if self.isAIRunning { self.stopAI() }
+                        if self.minimalFSM.isActive { self.minimalFSM.stop() }
+                    }
+                    if !self.isAIRunning && !self.isRecordingEpisode && !self.isV3RolloutRecording && self.isPureTrainingMode {
+                        self.decoder.setAIExtractionEnabled(false)
+                    }
+                    self.appendTimeline(
+                        source: "🎞️ Clip 完成",
+                        detail: "\(meta.label) [\(meta.sampleMode)] \(meta.frameCount)幀/\(String(format: "%.1f", meta.durationSec))s • div=\(meta.divergenceFrames)"
+                    )
+                }
+            }
+        )
+
+        if config.stepMode {
+            startAI(skipPauseToPlan: true)
+        }
+        appendTimeline(
+            source: "🎞️ Clip 開始",
+            detail: "\(config.label) [\(config.sampleMode)] \(String(format: "%.1f", config.durationSec))s @ \(config.fps)fps step=\(config.stepMode)"
+        )
+        return started
+    }
+
+    /// Immediately stops an active native clip recording, finalizes `clip.mp4` + `meta.json`,
+    /// and enforces `stopAI()` + `minimalFSM.stop()` whenever `stepMode == true`.
+    public func stopLiveClipRecording(stopReason: String = "manual_stop") async -> (meta: V3LiveClipMeta?, wasRecording: Bool, wasStepMode: Bool) {
+        let wasStepModeNow = liveClipRecorder.currentStepMode
+        if wasStepModeNow {
+            stopAI()
+            minimalFSM.stop()
+        }
+        let result = await liveClipRecorder.stop(stopReason: stopReason)
+        if result.wasStepMode {
+            if isAIRunning { stopAI() }
+            if minimalFSM.isActive { minimalFSM.stop() }
+        }
+        if !isAIRunning && !isRecordingEpisode && !isV3RolloutRecording && isPureTrainingMode {
+            decoder.setAIExtractionEnabled(false)
+        }
+        return result
     }
 
     // MARK: - AI Start / Stop (V3 + Minimal Core v0.1)
@@ -590,7 +655,7 @@ public final class NativePS5StudioModel: ObservableObject {
             v3FrameGate.autoRunActive = !isPureTrainingMode && isConnected
             v3FrameGate.passivePreviewOnly = true
         }
-        if !isRecordingEpisode && !isV3RolloutRecording && isPureTrainingMode {
+        if !isRecordingEpisode && !isV3RolloutRecording && !liveClipRecorder.isRecording && isPureTrainingMode {
             decoder.setAIExtractionEnabled(false)
         }
         releaseAllManualControls()
@@ -744,6 +809,11 @@ public final class NativePS5StudioModel: ObservableObject {
     }
 
     public func disconnect() {
+        if liveClipRecorder.isBusy {
+            Task { @MainActor [weak self] in
+                _ = await self?.stopLiveClipRecording(stopReason: "disconnected")
+            }
+        }
         stopAI()
         audioPlayer.stop()
 
@@ -970,6 +1040,15 @@ public final class NativePS5StudioModel: ObservableObject {
                         gate.inFlight = false
                         return nil
                     }
+                    if gate.passivePreviewOnly && !gate.recordingActive {
+                        let now = Date().timeIntervalSinceReferenceDate
+                        let minInterval: TimeInterval = (now - gate.lastWebV3AccessTs < 4.0) ? 0.10 : 0.50
+                        if (now - gate.lastPassiveDispatchTs) < minInterval {
+                            gate.inFlight = false
+                            return nil
+                        }
+                        gate.lastPassiveDispatchTs = now
+                    }
                     let seq = gate.latestSeq
                     gate.lastDispatchedSeq = seq
                     return (
@@ -1145,7 +1224,7 @@ public final class NativePS5StudioModel: ObservableObject {
         // Pure Training Recording Mode: 0% background AI / ANE / VLM
         if isPureTrainingMode {
             v3FrameGate.lock.withLock { v3FrameGate.autoRunActive = false }
-            decoder.setAIExtractionEnabled(isRecordingEpisode)
+            decoder.setAIExtractionEnabled(isRecordingEpisode || liveClipRecorder.isRecording)
             if pad.connected && pad.isActive {
                 lastHumanActiveTime = nowTs
                 if !isHumanTakingOver { isHumanTakingOver = true }
@@ -1174,6 +1253,21 @@ public final class NativePS5StudioModel: ObservableObject {
                     recordingDurationSeconds = Double(cnt) / Double(datasetRecorder.targetFPS)
                 }
             }
+            if liveClipRecorder.isRecording {
+                let pbTraining = decoder.latestPixelBuffer()
+                liveClipRecorder.appendFrameIfDue(
+                    pixelBuffer: pbTraining,
+                    nowTs: nowTs,
+                    telemetry: self.buildLiveClipTelemetry(
+                        v3Out: nil,
+                        fsmActive: false,
+                        fsmDryRun: false,
+                        fsmStepResult: nil,
+                        lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2,
+                        appliedKeys: currentKeys
+                    )
+                )
+            }
             dispatchControllerPacket(buttons: buttons, l2: l2, r2: r2, lx: lx, ly: ly, rx: rx, ry: ry, currentKeys: &currentKeys, nowTs: nowTs)
             return
         }
@@ -1191,6 +1285,9 @@ public final class NativePS5StudioModel: ObservableObject {
         }()
         let projDir = resolvedProjectDir()
         var latestV3Out: V3PipelineOutput? = nil
+        var fsmActiveThisTick: Bool = minimalFSM.isActive
+        var fsmDryRunThisTick: Bool = minimalFSM.isDryRun
+        var fsmStepResultThisTick: MinimalStepResult? = nil
 
         if pad.connected && pad.isActive {
             lastHumanActiveTime = nowTs
@@ -1285,7 +1382,10 @@ public final class NativePS5StudioModel: ObservableObject {
                         rawFrame: pbNow
                     )
                     let dryRunNow = minimalFSM.isDryRun
+                    fsmActiveThisTick = true
+                    fsmDryRunThisTick = dryRunNow
                     if let fsmRes = minimalFSM.step(obs: obs) {
+                        fsmStepResultThisTick = fsmRes
                         if !dryRunNow {
                             if fsmRes.emergencyStop {
                                 lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
@@ -1356,7 +1456,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 let needsReattach: Bool = v3FrameGate.lock.withLock {
                     v3FrameGate.autoRunActive = true
                     v3FrameGate.passivePreviewOnly = passivePreviewOnly
-                    v3FrameGate.recordingActive = isRecordingEpisode || isV3RolloutRecording
+                    v3FrameGate.recordingActive = isRecordingEpisode || isV3RolloutRecording || liveClipRecorder.isRecording
                     v3FrameGate.projDir = projDir
                     v3FrameGate.explicitQTE = qteSnap
                     v3FrameGate.mapSearchRunning = mapSearchNow
@@ -1458,7 +1558,98 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
+        if liveClipRecorder.isRecording {
+            liveClipRecorder.appendFrameIfDue(
+                pixelBuffer: pbNow,
+                nowTs: nowTs,
+                telemetry: self.buildLiveClipTelemetry(
+                    v3Out: latestV3Out ?? worldModelV3.latestOutput,
+                    fsmActive: fsmActiveThisTick,
+                    fsmDryRun: fsmDryRunThisTick,
+                    fsmStepResult: fsmStepResultThisTick,
+                    lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2,
+                    appliedKeys: currentKeys
+                )
+            )
+        }
+
         dispatchControllerPacket(buttons: buttons, l2: l2, r2: r2, lx: lx, ly: ly, rx: rx, ry: ry, currentKeys: &currentKeys, nowTs: nowTs)
+    }
+
+    private func buildLiveClipTelemetry(
+        v3Out: V3PipelineOutput?,
+        fsmActive: Bool,
+        fsmDryRun: Bool,
+        fsmStepResult: MinimalStepResult?,
+        lx: Int16, ly: Int16, rx: Int16, ry: Int16,
+        r2: UInt8, l2: UInt8,
+        appliedKeys: Set<String>
+    ) -> V3ClipFrameTelemetry {
+        let out = v3Out ?? worldModelV3.latestOutput
+        let mlAct = V3ClipActionSnapshot(
+            lx: Double(out.lx) / 32767.0,
+            ly: Double(out.ly) / 32767.0,
+            rx: Double(out.rx) / 32767.0,
+            ry: Double(out.ry) / 32767.0,
+            r2: Double(out.r2) / 255.0,
+            l2: Double(out.l2) / 255.0,
+            buttons: out.activeKeys.sorted(),
+            tag: out.fsmOverride
+        )
+        let fsmAct: V3ClipActionSnapshot? = fsmStepResult.map { res in
+            V3ClipActionSnapshot(
+                lx: res.action.lx,
+                ly: res.action.ly,
+                rx: res.action.rx,
+                ry: res.action.ry,
+                r2: res.action.r2,
+                l2: res.action.l2,
+                buttons: res.action.buttons.sorted(),
+                tag: res.action.tag
+            )
+        }
+        let fsmTag: String = fsmStepResult?.action.tag ?? (fsmActive ? minimalFSM.currentEntrySkill : "")
+        let appliedAct = V3ClipActionSnapshot(
+            lx: Double(lx) / 32767.0,
+            ly: Double(ly) / 32767.0,
+            rx: Double(rx) / 32767.0,
+            ry: Double(ry) / 32767.0,
+            r2: Double(r2) / 255.0,
+            l2: Double(l2) / 255.0,
+            buttons: Array(appliedKeys).sorted(),
+            tag: currentDecisionSource
+        )
+        let divergence: Bool = {
+            if let fsmAct {
+                return V3ClipActionSnapshot.diverges(fsmAct, mlAct)
+            }
+            if isAIRunning && out.valid {
+                return V3ClipActionSnapshot.diverges(appliedAct, mlAct)
+            }
+            return false
+        }()
+
+        return V3ClipFrameTelemetry(
+            s1State: out.valid ? out.s1.state.rawValue : "unknown",
+            motionEma: out.s1.motionEma,
+            upperHoodLCR: [
+                out.s1.upperHoodClearanceLeft,
+                out.s1.upperHoodClearanceCenter,
+                out.s1.upperHoodClearanceRight
+            ],
+            rawFrameDiff: out.s1.rawFrameDiff,
+            actConf: out.s0.actConf,
+            rawActConf: out.s0.rawActConf,
+            oodConf: out.s0.oodConf,
+            rawNeuralRiskProb: out.s0.rawNeuralRiskProb,
+            fsmActive: fsmActive,
+            fsmDryRun: fsmDryRun,
+            fsmTag: fsmTag,
+            fsmAction: fsmAct,
+            mlAct: mlAct,
+            appliedAction: appliedAct,
+            divergenceDetected: divergence
+        )
     }
 
     private func kickV3PassivePreview(pbNow: CVPixelBuffer?, projDir: String) {

@@ -1236,6 +1236,120 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        // MARK: - Native 0%-HUD Live Clip Recorder (`/api/v3/clip/*`, 0% Metal GPU)
+
+        if method == "GET" && path == "/api/v3/clip/status" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let payload = model.liveClipRecorder.statusDictionary()
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/clip/record" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let durationSec = (json["durationSec"] as? NSNumber)?.doubleValue
+                ?? (json["duration"] as? NSNumber)?.doubleValue
+                ?? 10.0
+            let fps = (json["fps"] as? NSNumber)?.intValue ?? 6
+            let label = (json["label"] as? String) ?? "clip"
+            let sampleMode = (json["sampleMode"] as? String) ?? "audit"
+            let stepMode = (json["stepMode"] as? Bool) ?? false
+            let config = V3LiveClipConfig(
+                durationSec: durationSec,
+                fps: fps,
+                label: label,
+                sampleMode: sampleMode,
+                stepMode: stepMode
+            )
+
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                do {
+                    let started = try model.startLiveClipRecording(config: config)
+                    let resp: [String: Any] = [
+                        "ok": true,
+                        "recording": true,
+                        "clipDir": started.clipDir,
+                        "clipPath": started.clipPath,
+                        "telemetryPath": started.telemetryPath,
+                        "metaPath": started.metaPath,
+                        "targetDurationSec": V3LiveClipRecorder.safeRound(started.config.durationSec, decimals: 3),
+                        "fps": started.config.fps,
+                        "label": started.config.label,
+                        "sampleMode": started.config.sampleMode,
+                        "stepMode": started.config.stepMode,
+                        "aiRunning": model.isAIRunning,
+                        "fsmActive": model.minimalFSM.isActive
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                    self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                } catch let err as V3LiveClipRecorderError {
+                    var resp = model.liveClipRecorder.statusDictionary()
+                    resp["ok"] = false
+                    resp["error"] = err.localizedDescription
+                    let status = {
+                        switch err {
+                        case .alreadyRecording: return "409 Conflict"
+                        case .directoryCreationFailed: return "500 Internal Server Error"
+                        }
+                    }()
+                    let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: status, contentType: "application/json; charset=utf-8", body: data)
+                } catch {
+                    let resp: [String: Any] = [
+                        "ok": false,
+                        "recording": model.liveClipRecorder.isRecording,
+                        "error": error.localizedDescription
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: data)
+                }
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/clip/stop" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let result = await model.stopLiveClipRecording(stopReason: "manual_stop")
+                var resp: [String: Any] = [
+                    "ok": result.wasRecording ? (result.meta?.ok ?? false) : true,
+                    "recording": false,
+                    "wasRecording": result.wasRecording,
+                    "stepModeStoppedAI": result.wasStepMode,
+                    "clipPath": result.meta?.clipPath ?? "",
+                    "telemetryPath": result.meta?.telemetryPath ?? "",
+                    "metaPath": result.meta?.metaPath ?? "",
+                    "frameCount": result.meta?.frameCount ?? 0,
+                    "durationSec": V3LiveClipRecorder.safeRound(result.meta?.durationSec ?? 0.0, decimals: 3),
+                    "label": result.meta?.label ?? "",
+                    "sampleMode": result.meta?.sampleMode ?? "audit",
+                    "divergenceFrames": result.meta?.divergenceFrames ?? 0,
+                    "stateCounts": result.meta?.stateCounts ?? [:],
+                    "meta": result.meta?.toDictionary() ?? NSNull(),
+                    "lastMeta": result.meta?.toDictionary() ?? NSNull()
+                ]
+                if let err = result.meta?.error, !err.isEmpty {
+                    resp["error"] = err
+                }
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
         sendResponse(connection, status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
     }
 

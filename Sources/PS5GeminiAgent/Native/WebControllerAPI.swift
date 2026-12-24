@@ -126,6 +126,9 @@ public enum WebControllerHelpDocs {
         | `GET /api/v3/semseg.jpg` | Latest V3 semantic segmentation preview JPEG |
         | `POST /api/v3/record/start` | Start V3 H.264 HUD + JSONL rollout recording |
         | `POST /api/v3/record/stop` | Stop V3 rollout recording and return run summary |
+        | `POST /api/v3/clip/record` | Start timed 0%-HUD native H.264 clip + telemetry recording (`durationSec`, `fps`, `label`, `sampleMode`, `stepMode`) |
+        | `POST /api/v3/clip/stop` | Stop active native clip recording immediately and finalize `clip.mp4` + `meta.json` |
+        | `GET /api/v3/clip/status` | Inspect native clip recorder state (`recording`, `elapsedSec`, `frameCount`, `lastClipPath`, `lastMeta`) |
         | `GET /api/frame.jpg` | Capture latest live PS5 frame as JPEG (0% HUD) |
         | `POST /api/action` | Session actions (`connect`, `disconnect`, `start_ai`, `stop_ai`, `release_all`) |
         """
@@ -140,7 +143,7 @@ public enum WebControllerHelpDocs {
                 ["path": "/help", "summary": "Master API index"],
                 ["path": "/help/control", "summary": "Web DualSense Controller API (timed holds, sticks, L2/R2 analog force, sequences)"],
                 ["path": "/help/fsm", "summary": "Minimal Core v0.1 Dual-Slot JS FSM API (hot-reload, rollback, live cv.match)"],
-                ["path": "/help/status", "summary": "V3 status, config toggles, live JPEG frame capture, session actions"]
+                ["path": "/help/status", "summary": "V3 status, config toggles, native 0%-HUD clip recording (/api/v3/clip/*), live JPEG frame capture, session actions"]
             ]
         ]
     }
@@ -377,6 +380,12 @@ public enum WebControllerHelpDocs {
         - `POST /api/v3/goal` — Update S2 intent planner mission goal (`{"goal": "..."}`).
         - `GET /api/v3/depth.jpg` / `GET /api/v3/semseg.jpg` — Live V3 depth & semantic segmentation preview JPEGs.
         - `POST /api/v3/record/start` / `POST /api/v3/record/stop` — Start or stop V3 rollout recording.
+        - `POST /api/v3/clip/record` — Start timed pure-native H.264 (0% HUD, 0% Metal GPU) clip + `telemetry.jsonl` + `meta.json` recording under `world_model/v3_live_audit/clips_native/<timestamp>_<label>/`:
+          - Body (all optional): `{"durationSec": 10.0, "fps": 6, "label": "opt_a_shield_on", "sampleMode": "positive|negative|audit", "stepMode": false}`
+          - `durationSec`: `1.0 .. 60.0` (default `10.0`); `fps`: `2 .. 30` (default `6`).
+          - `stepMode: true` automatically calls `startAI()` on start and ALWAYS calls `stopAI()` + `minimalFSM.stop()` on auto-finish or manual stop.
+        - `POST /api/v3/clip/stop` — Immediately stop active clip recording, finalize `clip.mp4` + `meta.json`, and stop AI/FSM if `stepMode` was enabled.
+        - `GET /api/v3/clip/status` — Inspect clip recording progress (`ok`, `recording`, `elapsedSec`, `targetDurationSec`, `frameCount`, `label`, `sampleMode`, `lastClipPath`, `lastMeta`).
         - `GET /api/frame.jpg` — Latest raw PS5 frame (JPEG, 0% HUD).
         - `GET /api/frame_hd.jpg` — Full-resolution raw PS5 frame (JPEG).
         - `POST /api/action` — Session controls: `{"action": "connect" | "disconnect" | "start_ai" | "stop_ai" | "release_all"}`.
@@ -399,6 +408,28 @@ public enum WebControllerHelpDocs {
                 ["method": "GET", "path": "/api/v3/semseg.jpg"],
                 ["method": "POST", "path": "/api/v3/record/start"],
                 ["method": "POST", "path": "/api/v3/record/stop"],
+                [
+                    "method": "POST",
+                    "path": "/api/v3/clip/record",
+                    "summary": "Start timed 0%-HUD, 0%-Metal-GPU native H.264 clip + telemetry.jsonl + meta.json recording",
+                    "body": [
+                        "durationSec": "number [1.0..60.0], default 10.0",
+                        "fps": "integer [2..30], default 6",
+                        "label": "string tag (e.g. 'opt_a_shield_on')",
+                        "sampleMode": "'positive' | 'negative' | 'audit' (default 'audit')",
+                        "stepMode": "boolean (default false; auto-calls startAI on start and stopAI + minimalFSM.stop on finish/stop)"
+                    ]
+                ],
+                [
+                    "method": "POST",
+                    "path": "/api/v3/clip/stop",
+                    "summary": "Stop active clip recording immediately, finalize clip.mp4 + meta.json, and enforce stepMode cleanup"
+                ],
+                [
+                    "method": "GET",
+                    "path": "/api/v3/clip/status",
+                    "summary": "Return { ok, recording, elapsedSec, targetDurationSec, frameCount, label, sampleMode, lastClipPath, lastMeta }"
+                ],
                 ["method": "GET", "path": "/api/frame.jpg"],
                 ["method": "GET", "path": "/api/frame_hd.jpg"],
                 ["method": "POST", "path": "/api/action", "actions": ["connect", "disconnect", "start_ai", "stop_ai", "release_all"]]
