@@ -14,6 +14,10 @@
     "bumperUnstuck",
   ];
 
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
   function safeDt(obs) {
     const dt = obs && Number(obs.dt);
     return dt > 0 ? dt : 1 / 60;
@@ -86,6 +90,36 @@
     const bumperUnstuckSec = c.bumperUnstuckSec !== undefined ? Number(c.bumperUnstuckSec) : 1.6;
     const bumperUnstuckCooldownSec = c.bumperUnstuckCooldownSec !== undefined ? Number(c.bumperUnstuckCooldownSec) : 1.2;
 
+    // V3.3 egoSpeed config (100% V3.0/V3.1 fallback compatible when egoSpeed === 0 or undefined)
+    const nestedToggles = c.toggles && typeof c.toggles === "object" ? c.toggles : {};
+    const highSpeedSteerClampOn = allDrivingOff
+      ? false
+      : (nestedToggles.highSpeedSteerClamp !== undefined
+        ? Boolean(nestedToggles.highSpeedSteerClamp)
+        : (c.highSpeedSteerClamp !== undefined ? Boolean(c.highSpeedSteerClamp) : true));
+    const highSpeedSteerThresh = c.highSpeedSteerThresh !== undefined ? Number(c.highSpeedSteerThresh) : 0.35;
+    const highSpeedSteerTightenAt = c.highSpeedSteerTightenAt !== undefined ? Number(c.highSpeedSteerTightenAt) : 0.65;
+    const highSpeedMaxLx = c.highSpeedMaxLx !== undefined ? Number(c.highSpeedMaxLx) : 0.45;
+    const highSpeedMinLx = c.highSpeedMinLx !== undefined ? Number(c.highSpeedMinLx) : 0.30;
+    const egoStuckRecoveryOn = allDrivingOff
+      ? false
+      : (nestedToggles.egoStuckRecovery !== undefined
+        ? Boolean(nestedToggles.egoStuckRecovery)
+        : (c.egoStuckRecovery !== undefined ? Boolean(c.egoStuckRecovery) : Boolean(toggles.bumperUnstuck)));
+    const egoStuckSpeedThresh = c.egoStuckSpeedThresh !== undefined ? Number(c.egoStuckSpeedThresh) : 0.05;
+    const egoStuckSpeedMax = c.egoStuckSpeedMax !== undefined ? Number(c.egoStuckSpeedMax) : 0.24;
+    const egoStuckMotionMax = c.egoStuckMotionMax !== undefined ? Number(c.egoStuckMotionMax) : 1.8;
+    const egoStuckR2Thresh = c.egoStuckR2Thresh !== undefined ? Number(c.egoStuckR2Thresh) : 0.5;
+    const egoStuckSec = c.egoStuckSec !== undefined ? Number(c.egoStuckSec) : 2.0;
+    const egoUnstuckSec = c.egoUnstuckSec !== undefined ? Number(c.egoUnstuckSec) : 1.6;
+    const egoUnstuckCooldownCfg = c.egoUnstuckCooldownSec !== undefined ? Number(c.egoUnstuckCooldownSec) : 1.2;
+
+    function computeHighSpeedLxCap(spd) {
+      const span = Math.max(0.05, highSpeedSteerTightenAt - highSpeedSteerThresh);
+      const t = clamp((spd - highSpeedSteerThresh) / span, 0.0, 1.0);
+      return highSpeedMaxLx - t * (highSpeedMaxLx - highSpeedMinLx);
+    }
+
     let elapsed = 0;
     let sawK3 = false;
     let interventions = 0;
@@ -96,6 +130,11 @@
     let unstuckCooldownSec = 0;
     let unstuckSteer = -0.75;
     let unstuckCount = 0;
+    let everPositiveEgoSpeed = false;
+    let egoStuckTimer = 0;
+    let egoUnstuckLeftSec = 0;
+    let egoUnstuckCooldownSec = 0;
+    let egoUnstuckSteer = 0.45;
 
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
@@ -164,12 +203,24 @@
       const motion = Number(obs.motion) || 0;
       const oodConf = obs.oodConf === undefined ? 1.0 : Number(obs.oodConf);
       const actConf = obs.actConf === undefined ? 1.0 : Number(obs.actConf);
+      const hasEgoField = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+      const egoSpeed = hasEgoField ? Number(obs.egoSpeed) : 0.0;
+      const isV33Model = String(obs.modelVersion || "").indexOf("V3.3") >= 0;
+      if (hasEgoField && egoSpeed > 0.0) {
+        everPositiveEgoSpeed = true;
+      }
+      const isV33Active = hasEgoField && (isV33Model || everPositiveEgoSpeed);
 
       const act = copyMlAct(obs.mlAct);
       const rawR2 = act.r2;
       const rawL2 = act.l2;
+      const lrDiff = uR - uL;
+      const steerOpen = Math.abs(lrDiff) >= 0.04
+        ? clamp(lrDiff * 1.8, -0.85, 0.85)
+        : clamp(Number(act.lx) || (uR >= uL ? 0.45 : -0.45), -0.85, 0.85);
       let activeTag = null;
       let shadowTag = null;
+      let emergencyShieldActive = false;
 
       // Rule A: crashCutBrake
       const crashCutCond = rawDiff > 35.0;
@@ -179,6 +230,7 @@
           act.r2 = 0;
           act.lx = uR > uL ? 0.65 : -0.65;
           activeTag = makeTag("crash_cut_brake", toggles, true);
+          emergencyShieldActive = true;
         } else if (!shadowTag) {
           shadowTag = makeTag("crash_cut_brake", toggles, false);
         }
@@ -205,6 +257,7 @@
               act.lx = uL < uR ? 0.65 : -0.65;
             }
             activeTag = makeTag(base, toggles, true);
+            emergencyShieldActive = true;
           } else if (!shadowTag) {
             shadowTag = makeTag(base, toggles, false);
           }
@@ -220,6 +273,29 @@
         obs.s1 === "in_vehicle" ||
         (everInVehicle && obs.s1 !== "menu" && nonVehicleStreak < flickerDebounceCap);
 
+      // Active V3.3 egoSpeed unstuck reverse maneuver (1.6s reverse+steer, 1.2s cooldown)
+      if (egoUnstuckCooldownSec > 0) {
+        egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
+      }
+      if (egoUnstuckLeftSec > 0) {
+        if (!inDrivingContext) {
+          egoUnstuckLeftSec = 0;
+          egoStuckTimer = 0;
+        } else if (!activeTag) {
+          act.l2 = 0.85;
+          act.r2 = 0;
+          act.lx = egoUnstuckSteer;
+          activeTag = makeTag("ego_stuck_rev", toggles, true);
+          emergencyShieldActive = true;
+          egoUnstuckLeftSec -= dt;
+          if (egoUnstuckLeftSec <= 0) {
+            egoUnstuckLeftSec = 0;
+            egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+            stuckThrottleSec = 0;
+          }
+        }
+      }
+
       // Active bumper-unstuck reverse maneuver (Trial #24b/#25 fix: reverse+steer out of pinned bumper burnout)
       if (unstuckCooldownSec > 0) {
         unstuckCooldownSec = Math.max(0, unstuckCooldownSec - dt);
@@ -233,6 +309,7 @@
           act.r2 = 0;
           act.lx = unstuckSteer;
           activeTag = makeTag("bumper_unstuck", toggles, true);
+          emergencyShieldActive = true;
           unstuckLeftSec -= dt;
           if (unstuckLeftSec <= 0) {
             unstuckLeftSec = 0;
@@ -241,7 +318,7 @@
         }
       }
 
-      // Rules C, D, E (normal cruise / filter / caution rules when emergency A/B or unstuck did not take over)
+      // Rules C, D, E, V3.3 egoStuck, G (normal cruise / filter / caution rules when emergency A/B or unstuck did not take over)
       if (!activeTag) {
         let oodIntervened = false;
 
@@ -293,12 +370,50 @@
           }
         }
 
-        // Rule G: bumperUnstuck (Trial #24b/#25 fix — detects pinned bumper burning rubber with r2>0.2 & low motionEma,
-        // even when tall van hood uC>=0.45 looks over a low parked car OR S1 flickers on_foot within debounce!
-        // Require engineRunning || motion>=0.20 so a motionless dead engine (<0.15) still lets static_guards K3 hotwire trigger.)
+        // Rule G0 (V3.3): precise egoSpeed stuck recovery
+        // #249 calibrated for V3.3 stationary egoSpeed floor (~0.14-0.21):
+        // triggers on R2 > 0.5 && (egoSpeed < 0.05 || (egoSpeed < 0.24 && motion < 1.8)) for >= 2.0s
+        const isEgoSpeedStalled =
+          egoSpeed < egoStuckSpeedThresh ||
+          (egoSpeed < egoStuckSpeedMax && motion < egoStuckMotionMax);
+        const egoStuckCond =
+          inDrivingContext &&
+          isV33Active &&
+          egoUnstuckCooldownSec <= 0 &&
+          rawL2 < 0.2 &&
+          (rawR2 > egoStuckR2Thresh || act.r2 > egoStuckR2Thresh) &&
+          isEgoSpeedStalled &&
+          !(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+        if (egoStuckCond) {
+          egoStuckTimer += dt;
+          if (egoStuckTimer >= egoStuckSec) {
+            if (egoStuckRecoveryOn) {
+              egoUnstuckSteer = steerOpen;
+              egoUnstuckLeftSec = Math.max(0, egoUnstuckSec - dt);
+              if (egoUnstuckLeftSec <= 0) {
+                egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+              }
+              egoStuckTimer = 0;
+              stuckThrottleSec = 0;
+              act.l2 = 0.85;
+              act.r2 = 0;
+              act.lx = egoUnstuckSteer;
+              activeTag = makeTag("ego_stuck_rev", toggles, true);
+              emergencyShieldActive = true;
+            } else if (!shadowTag) {
+              shadowTag = makeTag("ego_stuck_rev", toggles, false);
+            }
+          }
+        } else {
+          egoStuckTimer = 0;
+        }
+
+        // Rule G: bumperUnstuck (Trial #24b/#25 fix — fallback when V3.3 egoStuckCond is not tracking stuck)
         const pinnedThrottle =
+          !egoStuckCond &&
           inDrivingContext &&
           unstuckCooldownSec <= 0 &&
+          egoUnstuckCooldownSec <= 0 &&
           rawL2 < 0.2 &&
           (rawR2 > 0.2 || act.r2 > 0.2) &&
           (Boolean(obs.engineRunning) || motion >= 0.20) &&
@@ -320,6 +435,7 @@
               act.r2 = 0;
               act.lx = unstuckSteer;
               activeTag = makeTag("bumper_unstuck", toggles, true);
+              emergencyShieldActive = true;
             } else if (!shadowTag) {
               shadowTag = makeTag("bumper_unstuck", toggles, false);
             }
@@ -327,8 +443,26 @@
         } else if (motion >= bumperStuckMotionThresh || !inDrivingContext || rawL2 >= 0.2) {
           stuckThrottleSec = 0;
         }
-      } else if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
-        stuckThrottleSec = 0;
+      } else {
+        egoStuckTimer = 0;
+        if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
+          stuckThrottleSec = 0;
+        }
+      }
+
+      // Rule H (V3.3): high-speed steering clamp (egoSpeed > 0.35 and NOT in emergency shield braking/unstuck)
+      if (!emergencyShieldActive && inDrivingContext && hasEgoField && egoSpeed > highSpeedSteerThresh) {
+        const lxCap = computeHighSpeedLxCap(egoSpeed);
+        if (Math.abs(act.lx) > lxCap) {
+          if (highSpeedSteerClampOn) {
+            act.lx = clamp(act.lx, -lxCap, lxCap);
+            if (!activeTag) {
+              activeTag = makeTag("highspeed_steer", toggles, true);
+            }
+          } else if (!shadowTag) {
+            shadowTag = makeTag("highspeed_steer", toggles, false);
+          }
+        }
       }
 
       // Rule F: blockVehicleBailout (Trial #24b/#25 fix — strip "triangle" mid-drive so V3 never ejects Jason

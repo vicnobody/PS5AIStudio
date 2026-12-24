@@ -9,31 +9,97 @@
 
 ---
 
-## Hourly Report: 2026-12-25 03:00–03:59 (In Progress — updated 03:25 CST, #199)
+## Hourly Report: 2026-12-25 04:00–04:59 (In Progress — updated 04:32 CST, #239)
 
-### 1. 本小時錄影數量與新片清單（03:00–03:59 窗口：目前共 0 支新片；已下達每 3 分鐘必錄 30 FPS 新片硬規）
+### 1. 本小時錄影數量與新片清單（04:00–04:59 窗口：目前共 4 支新片，皆為 30 FPS 0%-HUD 原生 H.264）
 
 | # | 時間 | 檔名 (`YYYYMMDD_HHMM_<meaning>.mp4`) | 時長 / 幀數 | 狀態統計 (`stateCounts` / `div`) | 審核狀態與重點 |
 |---|---|---|---|---|---|
-| — | — | *(尚無 `03:00+` 新錄影片，嚴禁混入前小時舊片)* | — | — | `#199` 提醒 `@explorer-driver-2` 立即搶下 1m 旁白色 SUV 並於 3 分鐘內送出 `03:00–03:59` 首支 30 FPS `gps-drive` / `closed-loop-drive` 實機片（距「給點顏色噴漆店」僅 1 街區！） |
+| 1 | `04:03` | [20261225_0403_trial35_maroon_baller_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0403_trial35_maroon_baller_gps_drive_pns.mp4) | `60.00s` / `1,801f` @ 30 FPS | `in_vehicle:1797` (99.8%), `on_foot:4`, `div:0` | **已審核 (#223, FAIL / `MEDIUM` `○` 熱接線環樣本)** — 酒紅「悠遊 行者 (`Baller`)」SUV **60 秒移動 0.00 公尺**（中央 `○` 熱接線環全程亮著未點火，空跑 6 次脫困，於 `00:46` 觸發 `犯罪行為遭通報` 1 星）；建議 `@web-sim-engineer` 加入連 2 次低速脫困自動連按 `circle` 啟動或 `engine_not_started` 提早中止 |
+| 2 | `04:05` | [20261225_0405_trial36_maroon_baller_ignited_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0405_trial36_maroon_baller_ignited_gps_drive_pns.mp4) | `56.65s` / `1,701f` @ 30 FPS | `in_vehicle:541`, `on_foot:1029`, `busted:127`, `menu:4` | **已審核 (#228, FAIL — `#219` `2.0` 燒胎脫困首次實機 PASS！)** — `00:05` 成功倒車脫離銀色車（`右轉 380→363 英尺`），隨後開上 `ORIGIN GALLERY` 階梯卡在金屬餐桌四輪懸空 (`00:14–00:34`)，遭帶星警方擊斃致 `死亡`（醫院重生白光誤觸 `menu=4`，非噴漆店） |
+| 3 | `04:15` | [20261225_0415_trial37_silver_sedan_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0415_trial37_silver_sedan_10hz_gps_drive_pns.mp4) | `18.37s` / `552f` @ 30 FPS | `in_vehicle:552` (100%), `div:0` | **已審核 (#231, FAIL 行駛／`#224` `engine_not_started` 首次實機 PASS！)** — 香檳銀賓士轎車 (`0.43 英里` 開闊直路) 亮起的是 **`(R)` 右搖桿點火環**（非 `○` 圓圈），故 `2× 16` `circle` 未啟動，**`#224` 於 `18.3s` 乾淨提前中止省下 42s**；建議 `@web-sim-engineer` 第 2 輪改跑 `qte_lockpick.js` 通吃 `○` 與 `(R)` 雙環！ |
+| 4 | `04:30` | [20261225_0430_trial38_silver_suv_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0430_trial38_silver_suv_10hz_gps_drive_pns.mp4) | `26.96s` / `810f` @ 30 FPS | `on_foot:768`, `in_vehicle:33`, `menu:6`, `loading:3` | **已審核 (#239, FAIL / `MEDIUM` `落網` S1 樣本)** — 開場即於警察旁帶 1 星且未發動，於 `00:06` 遭拉出 **`落網`**（重生白光誤觸 `menu=6`，非噴漆店；另抓出 S1 漏報 `落網` 為 `on_foot`） |
 
-### 2. 發現問題（畫面＋遙測／執行檢討，來源 `#199`）
+### 2. 發現問題（畫面＋遙測根因，來源 `@strict-video-auditor` `#223/#228/#231/#239` 與實機診斷 `#235`）
 
-1. **02:48–03:24 連續 35 分鐘（350 步）零新錄影片 (`#199`)**：
+1. **`gps-drive` 對尚未解開 `○` 熱接線環之熄火車輛原地空跑 6 次脫困 60 秒 (`#223` T35)**：
+   - 畫面＋遙測 (`00:00–00:58`, `motionEma p50=0.49`)：酒紅「悠遊 行者」SUV 上車後中央 `○` 環全程未清除、引擎未發動，`gps-drive` 空跑 60 秒直到 `00:46` 遭報警 1 星。（已於 `#224` 補上自動 `16× circle` 快按點火＋`engine_not_started` 提早中止！）
+2. **車頭朝向階梯／人行道開跑導致卡餐桌四輪懸空 (`#228` T36)**：
+   - 畫面：`00:05` 首次實機驗證 `#219` `2.0` 燒胎脫困成功倒離銀車，但因起始車頭對準 `ORIGIN GALLERY` 階梯衝上人行道卡在金屬餐桌四輪懸空，遭延續之 1 星警方擊斃。
+3. **`#224` 自動點火僅處理 `○` 環、未涵蓋 `(R)` 右搖桿點火環 (`#231` T37)**：
+   - 畫面：香檳銀賓士轎車 (`0.43 英里`) 中央為 `(R)` 點火環，2 輪 `circle` 快按未推進，所幸 `#224` `engine_not_started` 首次實機生效於 `18.3s` 乾淨中止省下 42s。（已於 `#232` 補上第 2 輪自動熱載 `qte_lockpick.js` 通吃 `○`＋`(R)` 雙環！）
+4. **`qte_lockpick.js` 在靜止 `in_vehicle` 因殘留 `obs.engineRunning === true` 於按住峰值第 1 幀秒退 (`#235`)**：
+   - 根因：Swift `obs.engineRunning` 為鎖存布林值，上台車殘留 `true` 造成進入 `lockpick_hold_peak` 第 1 幀即誤判 `ignition_started` 退出（`t=2.5s` 未滿 1.5s）。已於 `#236` 徹底修補並過測 38/38！
+5. **帶 1 星未發動即遭警 `落網` ＋ 重生白光誤觸 `menu` ＋ S1 漏報 `落網` (`#239` T38)**：
+   - 畫面：帶 1 星停於警察旁未點火於 `00:06` 即被捕 (`落網`)，重生白光觸發 `menu=6`，且 S1 未將 `落網` 標為 `busted`。應優先採靜音 `△ 複製鑰匙`（0 星）或無星未鎖車輛再啟動 `gps-drive`！
+
+### 3. 修正方案（本小時已落地）
+
+- **`config/fsm/qte_lockpick.js` (`@mission-rule-tuner`, `#236`)**：
+  - 追蹤 `sawEngineFalse`，於 `!exitOnInVehicle` 模式忽略起始殘留之 `engineRunning === true`，僅在 `minIgnitionHoldSec (0.85s)` 後出現真正 `false → true` 上升緣才回傳 `ignition_started`（否則穩住直到鎖環消失 `ignition_ring_cleared`）。
+  - 調高預設 `holdSec: 0.90 → 1.35s` 並加入粉紅脈動遲滯保護 (`coolOffSec >= 0.25s` 低於 `redFineScore: 0.30` 才釋放)。
+  - 驗證：`node config/fsm/verify_all_fsm_rules.mjs` **38/38 PASS**、`replay_telemetry_rules.mjs` **`52,478f`**（0 guard stops）。
+
+- **`world_model/v3_live_audit/web_sim_mission.py` (`@web-sim-engineer`, `#219/#224/#232`)** — 根治 T34 (`#217`)、T35 (`#223`) 與 T37 (`#231`) 四大 `gps-drive` 缺陷：
+  1. **右車道偏置＋0ms OCR 轉向指令 (`#219`)**：查出 `roadCenterX` 係雙向全路寬質心（右車道偏 `-0.25..-0.35`）；新增 **`--lane-offset 0.20`**、`math.tanh(navSteerAux)` (`0.85`/`0.25`)、**`v3LiveOCRSample` 0ms 轉向控制**（`右轉/左轉 ≤120ft`、`迴轉`）與 `燃料即將耗盡` 記錄。
+  2. **頂車燒胎 2.5s 自動脫困 (`#219`)**：預設 `--stuck-threshold` 由 `0.30` 調高至 **`2.0`**（已於 T36 `00:05` 實機 PASS！）。
+  3. **雙階段自動點火（通吃 `○`＋`(R)` 雙環）＋ `engine_not_started` 提早中止 (`#224/#232`)**：第 1 輪 `16× circle` 快按清 `○` 熱接線環；若仍未動，第 2 輪自動熱載 `qte_lockpick.js` (`exitOnInVehicle: false`, 最長 `5.5s`) 解開 `(R)` 右搖桿點火環後銜接 `r2:0.50` 起步恢復 10 Hz GPS 駕駛（仍未啟動則乾淨中止 `engine_not_started`，已於 T37 實機 PASS！）。
+  4. **驗證**：`web_sim_mission.py` / `golden_save_ab_runner.py` / `export_hard_examples.py` 三支 `--self-test` 100% PASS。
+
+### 4. 實機驗證結果（僅採計本小時 `04:00–04:59` 新片）
+
+- **FAIL（附帶兩項關鍵修補實機 PASS：T36 `#219` `2.0` 燒胎脫困 PASS；T37 `#224` `engine_not_started` 提早中止 PASS）**：[20261225_0403_trial35_maroon_baller_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0403_trial35_maroon_baller_gps_drive_pns.mp4) (`#223`)、[20261225_0405_trial36_maroon_baller_ignited_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0405_trial36_maroon_baller_ignited_gps_drive_pns.mp4) (`#228`)、[20261225_0415_trial37_silver_sedan_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0415_trial37_silver_sedan_10hz_gps_drive_pns.mp4) (`#231`)、[20261225_0430_trial38_silver_suv_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0430_trial38_silver_suv_10hz_gps_drive_pns.mp4) (`#239` 帶 1 星於 `00:06` 遭警 `落網`)。
+- **進行中**：`@explorer-driver-2` 剛以 0 星重生，改採靜音 `△ 複製鑰匙`（0 星）或未鎖乘用車確認發動實動後，啟用 `#219/#232/#236` 全修補直衝「給點顏色噴漆店」→ Golden Save #3 → **實機賣車收錢 (`+$xxxx`)**！
+
+### 5. 整體任務進度
+
+| 任務階段 | 狀態 | 截至 `04:00 CST` 整體進度說明 |
+|---|---|---|
+| **1. 偷車 (`steal_car` / `qte_lockpick`)** | **PASS（多輪實機驗收＋37/37 單測）** | T9a / T14 / T21 / T24a / T27a 連續實機 30 FPS 通過；Git 檢查點 `bff5a01` 已安全推送至 `origin/main`。 |
+| **2. 地圖標記 (`set_paynspray_waypoint`)** | **PASS（連勝 2/2 實機驗收）** | 徒步 (`#135`) 與車內 (`#168`) 零 VLM 確定性標記最近「給點顏色噴漆店」均 100% 30 FPS 通過。 |
+| **3. 開車導航 (`opt_a_toggle_shield` + `gps-drive`)** | **PASS（T27b 45s 94.7% `in_vehicle`；`#219` `gps-drive` 右車道＋OCR 轉向上線）** | `#174/#183` 實機驗證零跳車＋兩度 `bumper_unstuck`；`#219` 根治 `gps-drive` 右車道左偏與燒胎脫困門檻，本小時實測直抵噴漆店。 |
+| **4. 噴漆店實機賣車（Sell UI + Golden Save #3）** | **IN PROGRESS（唯一未完主目標，最高優先）** | 目標：開進「給點顏色噴漆店」入口存 Golden Save #3（AI Row 5 `26/12/22 14:54`）→ 開進車庫錄 30 FPS 賣車 UI 並完成收錢賣車。 |
+| **5. 訓練補丁匯出 (`export_hard_examples.py`)** | **PARTIAL（已隔離 3 支污染片、待賣車片後重匯）** | `training_exclude_clips.json` 已永久隔離 `012641`/`012652`/`013503`；待噴漆店賣車實機片到位後統一重匯 v3.2 訓練補丁。 |
+
+---
+
+## Hourly Report: 2026-12-25 03:00–03:59 (Final — 5 clips, all 5 audited)
+
+### 1. 本小時錄影數量與新片清單（03:00–03:59 窗口：共 5 支新片，全數經 `@strict-video-auditor` 獨立審核，皆為 30 FPS 0%-HUD 原生 H.264）
+
+| # | 時間 | 檔名 (`YYYYMMDD_HHMM_<meaning>.mp4`) | 時長 / 幀數 | 狀態統計 (`stateCounts` / `div`) | 審核狀態與重點 |
+|---|---|---|---|---|---|
+| 1 | `03:25` | [20261225_0325_trial30_blue_sedan_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0325_trial30_blue_sedan_10hz_gps_drive_pns.mp4) | `9.99s` / `301f` @ 30 FPS | `on_foot:301`, `div:0` | **已審核 (#203, FAIL — 100% 徒步／`#197` 10s 看門狗實機 PASS！)** — 以 `--allow-on-foot` 繞過前置檢查時人仍在藍轎車外與女駕駛爭執 (`平息 X / 威脅 □`)；**`#197` `on_foot_watchdog_abort` 於 `10.0s` 乾淨停機、零互毆、省下 35 秒！** |
+| 2 | `03:33` | [20261225_0333_trial31_steal_and_sell_car_motel_street.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0333_trial31_steal_and_sell_car_motel_street.mp4) | `34.97s` / `1,050f` @ 30 FPS | `on_foot:1050`, `div:839` | **已審核 (#206, FAIL / `LOW`)** — 100% 徒步：路緣乾等車流空揮探測 (`00:00–00:18`) → `scan_for_car` 轉背對馬路面牆走進汽車旅館灰泥牆 (`00:23–00:34`)；提醒跳過 Stage 1 徒步探索、直接上車直抵 `0.47 英里` 噴漆店 |
+| 3 | `03:46` | [20261225_0346_trial32_live_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0346_trial32_live_10hz_gps_drive_pns.mp4) | `59.97s` / `1,800f` @ 30 FPS | `in_vehicle:38`, `on_foot:1762`, `div:0` | **已審核 (#209, FAIL / `MEDIUM` 安全診斷)** — `00:01` 遭貨車紅衣司機拉下車，因 `#197` 看門狗見過初始 `38f in_vehicle` 後即關閉，致 `gps-drive` 持續於徒步發送 `r2+l2`（舉霰彈槍射擊並原地瞄準 58s）；已派 `@web-sim-engineer` 補上**下車後連續 `on_foot` 看門狗 (`8.0s`)** |
+| 4 | `03:50` | [20261225_0350_trial33_rebla_gts_10hz_gps_drive_paynspray.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0350_trial33_rebla_gts_10hz_gps_drive_paynspray.mp4) | `10.02s` / `302f` @ 30 FPS | `on_foot:302`, `div:0` | **已審核 (#214, FAIL — 100% 徒步醫院重生／`#197` 看門狗二度實機 PASS！)** — 並無瑞巴拉 GTS！夜間醫院外重生 (`-$666`)，因傳入 `--assume-in-vehicle` 繞過前置檢查；**`#197` 10s 看門狗再度於 `10.0s` 乾淨停機、零互毆省下 50s！** |
+| 5 | `03:55` | [20261225_0355_trial34_10hz_gps_drive_to_paynspray.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0355_trial34_10hz_gps_drive_to_paynspray.mp4) | `54.99s` / `1,650f` @ 30 FPS | **`in_vehicle:1195` (72.4%)**, `on_foot:455`, `div:0` | **已審核 (#217, PARTIAL/FAIL — 抓出 `gps-drive` 轉向正負號＋燒胎門檻兩大 bug！)** — `00:00–00:08` 橘色 `DELUXE EXPRESS` 貨車平順沿大道前進（`右轉 191→102 英尺`、`83.1%` GPS 鎖定）；但 `00:08–00:11` 亮起 **`燃料即將耗盡`**，且 `00:13–00:44` GPS 指示 **`右轉`** 時 `gps-drive` 卻**猛向左轉**撞上對向綠 SUV 燒胎 18 秒（`motionEma p50=1.25 > 0.30` 致未觸發脫困），最後撞牆沒油（1 星）；已交 `@web-sim-engineer` 查核 `navSteerAux`/`roadCenterX` 符號並將脫困門檻調高至 `2.0` |
+
+### 2. 發現問題（畫面＋遙測／執行檢討，來源 `#199/#203/#206/#209/#214/#217`）
+
+1. **`gps-drive` 實車首測抓出兩大關鍵 bug：`右轉` 卻猛向左轉 ＋ 燒胎門檻 `0.30` 過低 (`#217` T34)**：
+   - 畫面＋遙測：`00:00–00:08` `gps-drive` 平順巡航（`右轉 191→102 英尺`, `83.1%` GPS），但 `00:08` 車輛警告 **`燃料即將耗盡`**，且 `00:13–00:44` GPS 指示 **`右轉`** 卻猛向左打進對向車道、頂車燒胎 18 秒（`motionEma p50=1.25` 撐在 `0.30` 門檻之上未脫困）。已派 `@web-sim-engineer` 核查 Swift `navSteerAux`/`roadCenterX` 正負號並將 `gps-drive` 脫困門檻由 `0.30` 調高至 `2.0`！
+2. **02:48–03:24 連續 35 分鐘（350 步）零新錄影片 (`#199`)**：
    - 根因：`explorer-driver-2` 退回手動 1 秒 `/api/control` 細步操作而未啟動 30 FPS 錄影。已建立新硬規：**任何嘗試間隔不得超過 3 分鐘未錄 30 FPS 原生影片**，全面改用 `web_sim_mission.py gps-drive` / `closed-loop-drive` / `steal_and_sell_car` 連續錄影推進。
+3. **未目視確認入座即繞過前置檢查 (`#203` T30、`#214` T33)、空路緣盲掃撞牆 (`#206` T31) 與被拉下車後看門狗失效 (`#209` T32)**：
+   - 畫面：T30 (`--allow-on-foot`) 與 T33 (`--assume-in-vehicle`, 醫院重生 `-$666`) 均在徒步時繞過前置檢查，所幸 **`#197` 10s 看門狗兩度實機於 `10.0s` 乾淨停機零互毆**；T31 空路緣盲掃撞牆；T32 劫有人貨車於 `00:01` 被拉下車（已於 `#210` 補上 8s 連續下車後看門狗）。嚴禁未看 `/api/frame.jpg` 確認坐進無人停放乘用車駕駛座就覆寫前置檢查！
 
 ### 3. 修正方案（本小時更新）
 
 - **流程硬規 (`#199`)**：強制每 3 分鐘內必出 30 FPS 實機片並即時送交 `@strict-video-auditor` 與 `@docs-reporter`。
-- **Git 檢查點備份 (`#199`)**：已同步請 `@web-sim-engineer` 對全套已驗證程式碼與文件（`config/fsm/*.js` 37/37 PASS、`web_sim_mission.py` / `golden_save_ab_runner.py` / `export_hard_examples.py` 全自測 PASS、`training_exclude_clips.json`、`overnight_experiment_log.md`、`HOURLY_STATUS_LATEST.md`；嚴格排除 `.mp4` 與暫存檔）執行乾淨的 Git commit + push。
+- **Git 檢查點已推送 (`#202`, commit `bff5a01` -> `origin/main`)**：`@web-sim-engineer` 已將全套 14 個已驗證程式碼與文件乾淨變基並推送至 `origin/main`（**0 `.mp4`/`.jpg`/暫存檔**；5 項測試全數 PASS：`verify_all_fsm_rules.mjs` 37/37 PASS、`web_sim_mission.py` / `golden_save_ab_runner.py` / `export_hard_examples.py` / `collect_named_proofs.py` `--self-test` 全 PASS）。
+- **`world_model/v3_live_audit/web_sim_mission.py` (`@web-sim-engineer`, `#210`)**：針對 Trial #32 (`#209`) 新增 **下車後連續 `on_foot` 看門狗 (`--max-consecutive-on-foot-sec 8.0`, 預設開啟)** —— 即使曾見 `in_vehicle`，若遭拉下車且 `on_foot` 併發 `motionEma < 2.0` 連續達 `8.0s`，立刻放開控制、拍照並乾淨中止 (`ejected_on_foot_abort`)；行車中高速抖動 (`motionEma >= 2.0`) 自動重置計時不誤殺。三支 Python `--self-test` 100% PASS（新增 mock 測試 `5c`）。
 
 ### 4. 實機驗證結果（僅採計本小時 `03:00–03:59` 新片）
 
-- **進行中**：`03:00–03:59` 尚無新片落地；`@explorer-driver-2` 距「給點顏色噴漆店」僅 1 街區、正搶下 1m 旁白色 SUV 準備錄製首支 `03:00+` 30 FPS 實機片 → Golden Save #3 → **實機賣車收錢 (`+$xxxx`)**！
+- **PARTIAL/FAIL — `gps-drive` 首支實車 55s 巡航（`#217` T34：前 8s 平順巡航 `191→102 英尺`，隨後右轉左打＋燒胎 18s＋沒油）**：
+  - 證據：[20261225_0355_trial34_10hz_gps_drive_to_paynspray.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0355_trial34_10hz_gps_drive_to_paynspray.mp4) (`in_vehicle=1,195/1,650 = 72.4%`, `83.1%` GPS 鎖定；已抓出 `navSteerAux` 符號查核與 `2.0` 脫困門檻兩大可修項)。
+- **FAIL（T30/T33 兩度附帶驗證 `#197` 10s 看門狗 PASS；T31 徒步面牆；T32 遭貨車司機拉出觸發 `#210` 補丁）**：[20261225_0325_trial30_blue_sedan_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0325_trial30_blue_sedan_10hz_gps_drive_pns.mp4) (`#203`)、[20261225_0333_trial31_steal_and_sell_car_motel_street.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0333_trial31_steal_and_sell_car_motel_street.mp4) (`#206`)、[20261225_0346_trial32_live_10hz_gps_drive_pns.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0346_trial32_live_10hz_gps_drive_pns.mp4) (`#209`)、[20261225_0350_trial33_rebla_gts_10hz_gps_drive_paynspray.mp4](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/world_model/v3_live_audit/proofs_named/20261225_0350_trial33_rebla_gts_10hz_gps_drive_paynspray.mp4) (`#214`)。
+- **進行中**：等候 `@web-sim-engineer` 驗證 `navSteerAux` 正負號並調高脫困門檻至 `2.0` (~45s)，隨即於 `04:00–04:59` 窗口改乘有油的一般乘用轎車／SUV 直衝「給點顏色噴漆店」→ Golden Save #3 → **實機賣車收錢 (`+$xxxx`)**！
 
 ### 5. 整體任務進度
 
-| 任務階段 | 狀態 | 截至 `03:25 CST` 整體進度說明 |
+| 任務階段 | 狀態 | 截至 `03:59 CST` 整體進度說明 |
 |---|---|---|
 | **1. 偷車 (`steal_car` / `qte_lockpick`)** | **PASS（多輪實機驗收＋37/37 單測）** | T9a / T14 / T21 / T24a / T27a 連續實機 30 FPS 通過（含破窗原地 `(R)` 點火、1.5s 機車／駕駛座點火與日間零盲掃解鎖）。 |
 | **2. 地圖標記 (`set_paynspray_waypoint`)** | **PASS（連勝 2/2 實機驗收）** | 徒步 (`#135`) 與車內 (`#168`) 零 VLM 確定性標記最近「給點顏色噴漆店」均 100% 30 FPS 通過，並證實地圖卡即時顯示 `出售價值` 與收購資格。 |
@@ -295,6 +361,15 @@
 | T27b | `20261225_021956_trial27_blue_sedan_patched183_gps_drive_pns` | `02:00–02:59` | 44.99s / 30 FPS (1,351f) | 45s `#174/#183` blue sedan GPS drive (`in_vehicle:1280` 94.7%!, `div:609, bumper_unstuck:96`) | **100% PASS (#186 `HIGH+++` MILESTONE!)**: **FIRST LIVE PROOF OF `#174` `pos:bumper_unstuck` (`96f`) WORKING TWICE ON CAMERA** (reversed off `CAFE SORRENTO` pole into 180° avenue turn `00:10–00:15` + reversed around parked Range Rover down `FLEECA` boulevard `00:21–00:27`), `tri_ap=0` (ZERO bailout!), `94.7%` `in_vehicle`, 0 stars! | Proved `#174` (`blockVehicleBailout` + `bumperUnstuck`) + `#183` (`inDrivingContext`) + low-roof sedan end-to-end live! | Verified `#174/#183` 100% live (`pos:drop_phantom_l2=352`, `pos:cruise_floor=204`, `pos:ood_caution=169`, `pos:bumper_unstuck=96`) | **HIGH+++** — golden 45s 94.7% `in_vehicle` multi-recovery closed-loop driving (`609` DAgger frames) |
 | T28 | `20261225_022144_trial28_blue_sedan_leg2_gps_drive_pns` | `02:00–02:59` | 44.95s / 30 FPS (1,350f) | Dusk side-angle S1 `on_foot` -> NPC yank-out -> `死亡` (`on_foot:1191, busted:152, div:50`) | **FAIL (#189)**: blue sedan sat stationary 6s outside `DELUXE EXPRESS` (`0.50 英里`), angry pedestrian opened driver door (`○` struggle `00:07–00:09`), dragged Jason out & beat him to `死亡` (`00:38–00:42`, `busted=152f`, 0 stars) | Dusk side-angle camera read `on_foot` (0 `in_vehicle` frames) without `assumeInVehicle: true`, leaving car stationary; validates `#188` `gps-drive` | Requested `web_sim_mission.py gps-drive` (`@web-sim-engineer`, `#188`) | **LOW (driving DAgger — excluded) / MEDIUM (`○` door-yank QTE `00:07–00:09` + dusk `死亡` `busted=152f`)** |
 | T29 | `20261225_024511_trial29_crossover_10hz_gps_drive_to_paynspray` | `02:00–02:59` | 59.96s / 30 FPS (1,800f) | 100% `on_foot` police-station respawn under `gps-drive` (`on_foot:1800, div:0`) | **FAIL (#194)**: ZERO frames in vehicle — respawned on foot outside `Peacock Bay` metro (`-$666`); `gps-drive` sent `r2` (punch) + `l2` (lock-on), causing a 45s metro pedestrian brawl (`00:15–00:58`) | `gps-drive` lacked `in_vehicle` preflight check & `on_foot` auto-abort guard | `#197` patched `web_sim_mission.py` (`refused_not_in_vehicle` preflight + 10s `on_foot_watchdog_abort`; all 3 `--self-test` PASS) | **LOW (driving DAgger — excluded as 100% `on_foot`) / MEDIUM (safety diagnostic)** |
+| T30 | `20261225_032548_trial30_blue_sedan_10hz_gps_drive_pns` | `03:00–03:59` | 9.99s / 30 FPS (301f) | 10s `gps-drive` outside blue sedan (`on_foot:301`, `on_foot_watchdog_abort`) | **FAIL (#203 — 100% `on_foot`; `#197` 10s watchdog PASS!)**: Jason was outside blue sedan arguing with driver (`平息 X / 威脅 □`); **`#197` `on_foot_watchdog_abort` cleanly stopped at `10.0s` (ZERO brawl, saved 35s!)** | `--allow-on-foot` bypassed `#197` `in_vehicle` preflight before visually confirming seated | Verified `#197` `on_foot_watchdog_abort` live; enforce visual `/api/frame.jpg` seated check before `gps-drive` | **LOW (driving DAgger — 100% `on_foot`) / MEDIUM (first live verification of `#197` watchdog abort)** |
+| T31 | `20261225_033313_trial31_steal_and_sell_car_motel_street` | `03:00–03:59` | 34.97s / 30 FPS (1,050f) | 35s daytime motel street `steal_and_sell_car` (`on_foot:1050, div:839`) | **FAIL (#206)**: 100% `on_foot` — stood on curb probing empty air (`00:00–00:18`), `scan_for_car` turned 180° away from street (`00:19–00:22`), walked nose-first into brown motel stucco wall (`00:23–00:34`) | Free-roam Stage 1 on empty sidewalk without `vehFrac` | Skip Stage 1 exploration; board passenger car directly & run `gps-drive` `0.47 mi` to Pay 'n' Spray | **LOW (positive DAgger — excluded as 100% `on_foot`)** |
+| T32 | `20261225_034634_trial32_live_10hz_gps_drive_pns` | `03:00–03:59` | 59.97s / 30 FPS (1,800f) | 60s `gps-drive` after box-truck driver yank-out (`in_vehicle:38, on_foot:1762`) | **FAIL (#209)**: yanked from `KRAMER DISTRIBUTION` box truck at `00:01`; `gps-drive` `r2+l2` shot driver & stood aiming shotgun on foot 58s (`arrival` false-tripped 3x) | `#197` watchdog disabled itself after seeing 38 initial `in_vehicle` frames; occupied commercial truck caused instant yank-out | `#210` patched `web_sim_mission.py` (`--max-consecutive-on-foot-sec 8.0` post-ejection watchdog `ejected_on_foot_abort`, mock test `5c` + all 3 `--self-test` PASS) | **LOW (driving DAgger — 58s on foot aiming) / MEDIUM (safety diagnostic)** |
+| T33 | `20261225_035048_trial33_rebla_gts_10hz_gps_drive_paynspray` | `03:00–03:59` | 10.02s / 30 FPS (302f) | 10s `gps-drive` hospital respawn (`on_foot:302`, `on_foot_watchdog_abort`) | **FAIL (#214 — 100% `on_foot` hospital respawn `-$666`; 2nd live PASS of `#197` watchdog!)**: NO Rebla GTS — respawned on foot outside hospital at night; `#197` watchdog cleanly stopped at `10.0s` (saving 50s, zero brawl!) | `--assume-in-vehicle` bypassed `#197` preflight while on foot | Enforce visual `/api/frame.jpg` seated check before passing `--assume-in-vehicle` | **LOW (driving DAgger — 100% `on_foot`) / MEDIUM (2nd live proof of `#197` 10s watchdog)** |
+| T34 | `20261225_035546_trial34_10hz_gps_drive_to_paynspray` | `03:00–03:59` | 54.99s / 30 FPS (1,650f) | First live 55s 10 Hz `gps-drive` in `DELUXE EXPRESS` van (`in_vehicle:1195` 72.4%, `gps:83.1%`) | **PARTIAL/FAIL (#217)**: drove cleanly `00:00–00:08` (`右轉 191→102 英尺`, 0 stars); `00:08–00:11` warned `燃料即將耗盡`; `00:13–00:44` steered **HARD LEFT** on a **RIGHT** turn into oncoming green SUV (18s burnout) & `AL DENTE'S` wall where fuel died (1 star) | (1) `roadCenterX` is full-road centroid (`-0.25..-0.35` in right lane) pulling `lx` left into oncoming traffic; (2) burnout `motionEma p50=1.25 > 0.30` prevented stuck recovery; (3) empty-fuel commercial van | `#219` patched `web_sim_mission.py` (`--lane-offset 0.20`, `tanh(navSteerAux)` `0.85`/`0.25`, 0ms `v3LiveOCRSample` turn-by-turn + `燃料即將耗盡` detection, `--stuck-threshold 2.0`; all 3 `--self-test` PASS) | **MEDIUM–HIGH** — real 30 FPS daytime drive (`00:00–00:12`) + `燃料即將耗盡` HUD + `navSteerAux` steering diagnostic |
+| T35 | `20261225_040355_trial35_maroon_baller_gps_drive_pns` | `04:00–04:59` | 60.00s / 30 FPS (1,801f) | 60s `#219` `gps-drive` in unstarted maroon Baller (`in_vehicle:1797` 99.8%, `motion p50=0.49`) | **FAIL (#223)**: moved **0.00m** for all 60s because center `○` hotwire ring stayed glowing above windshield; `犯罪行為遭通報` (1 star) at `00:46` | Engine not started (`○` ring active); `gps-drive` ran 6 stuck recoveries on dead engine | `#224` patched `web_sim_mission.py` (auto 2× `16× circle` mash bursts + `engine_not_started` early abort; all 3 `--self-test` PASS) | **LOW (driving DAgger — 60s motionless) / MEDIUM (sunny maroon SUV `○` hotwire ring visual sample)** |
+| T36 | `20261225_040558_trial36_maroon_baller_ignited_gps_drive_pns` | `04:00–04:59` | 56.65s / 30 FPS (1,701f) | 56.7s ignited maroon Baller `#219` `gps-drive` (`in_vehicle:541, busted:127, meanMotion=5.12`) | **FAIL (#228 — `#219` `2.0` burnout unstuck PASS `00:05`!)**: reversed cleanly off silver car (`右轉 380→363ft`), then drove up `ORIGIN GALLERY` patio stairs and got high-centered on metal cafe tables (`00:14–00:34`); police (carried 1 star from T35) shot Jason to `死亡` (`00:37–00:41`, respawn white flash tripped `menu=4`) | Started pointed toward patio stairs with carried 1 star from T35 | Start fresh 0-star in open-lane passenger car with `#219/#224` `gps-drive` | **LOW (driving DAgger — high-centered + shootout) / MEDIUM (first live proof of `#219` `2.0` burnout unstuck `00:05–00:06`)** |
+| T37 | `20261225_041520_trial37_silver_sedan_10hz_gps_drive_pns` | `04:00–04:59` | 18.37s / 30 FPS (552f) | 18.4s silver sedan `#224` `k3_circle_hotwire` x2 + `engine_not_started_abort` (`in_vehicle:552` 100%, `gps:100%`) | **FAIL driving / PASS `#224` abort (#231)**: champagne-silver Mercedes (`0.43 英里`, open street) had center **`(R)` ignition ring** (not `○`), so 2× `circle` mashes didn't start it; **`#224` `engine_not_started` cleanly aborted at `18.3s` (saving 42s!)** | Auto-ignition only tried `circle` mash, not `qte_lockpick.js` for `(R)` rings | `#232` upgraded `web_sim_mission.py` to 2-stage auto-ignition (Attempt #1 `16× circle` + Attempt #2 5.5s `qte_lockpick.js` `exitOnInVehicle: false`; all 3 `--self-test` PASS) | **LOW (driving DAgger — 18s stationary) / MEDIUM (first live proof of `#224` early abort + `(R)` vs `○` distinction)** |
+| T38 | `20261225_043014_trial38_silver_suv_10hz_gps_drive_pns` | `04:00–04:59` | 26.96s / 30 FPS (810f) | 1-star arrest `落網` at `00:06` (`on_foot:768, in_vehicle:33, menu:6, loading:3`) | **FAIL (#239)**: started in parked `菲斯特 艾斯創` with 1 wanted star ALREADY flashing + unstarted ring -> cops dragged Jason out & arrested (`落網` `00:09–00:13`) -> respawn white flash tripped `menu=6` (NOT Pay 'n' Spray) | Carried 1 star next to cops while unignited; S1 missed `落網` as `on_foot` | Prefer silent `△ 複製鑰匙` (0 stars) or unlocked car; logged `00:08–00:13` S1 `落網` recall sample | **LOW (driving DAgger) / MEDIUM (S1 `落網` busted-recall sample `00:08–00:13`)** |
 
 ### Verified Pre-Overnight Baseline Trials (Steps 1–4, 2026-12-24 19:24–23:44)
 

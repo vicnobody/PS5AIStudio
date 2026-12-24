@@ -57,11 +57,39 @@
       oodCautionThresh: 0.55,
       actConfCautionThresh: 0.45,
       oodThrottleScale: 0.65,
+
+      // 4. V3.3 egoSpeed High-Speed Steering Clamp & Stuck Recovery + Zero TriLeak
+      highSpeedSteerClamp: true,
+      highSpeedSteerThresh: 0.35,   // egoSpeed > 0.35 triggers smooth |lx| clamp
+      highSpeedSteerTightenAt: 0.65,// egoSpeed >= 0.65 tightens clamp down to highSpeedMinLx
+      highSpeedMaxLx: 0.45,         // max |lx| at highSpeedSteerThresh
+      highSpeedMinLx: 0.30,         // max |lx| at/above highSpeedSteerTightenAt
+      egoStuckRecovery: true,
+      egoStuckSpeedThresh: 0.05,    // strict zero-speed V3.3 threshold (independent of motion)
+      egoStuckSpeedMax: 0.24,       // #249 calibrated V3.3 stationary egoSpeed floor (~0.14-0.21)
+      egoStuckMotionMax: 1.8,       // paired low motionEma guard for stationary floor band [0.05..0.24)
+      egoStuckR2Thresh: 0.5,
+      egoStuckSec: 2.0,             // continuous stuck duration before reverse+steer
+      egoUnstuckSec: 1.6,           // reverse+steer maneuver duration
+      egoUnstuckCooldownSec: 1.2,   // cooldown after unstuck completes
+      blockExitTriangle: true,      // strip "triangle" whenever driveGate > 0 (0.000% TriLeak)
     }, cfg || {});
+
+    function computeHighSpeedLxCap(spd) {
+      const span = Math.max(0.05, o.highSpeedSteerTightenAt - o.highSpeedSteerThresh);
+      const t = clamp((spd - o.highSpeedSteerThresh) / span, 0.0, 1.0);
+      return o.highSpeedMaxLx - t * (o.highSpeedMaxLx - o.highSpeedMinLx);
+    }
 
     let everInVeh = false;
     let lastInVehSec = 999.0;
     let crashLatchSec = 0.0;
+
+    let everPositiveEgoSpeed = false;
+    let egoStuckTimer = 0.0;
+    let egoUnstuckLeftSec = 0.0;
+    let egoUnstuckCooldownSec = 0.0;
+    let egoUnstuckSteer = 0.45;
 
     let prevU = null;
     let accumDt = 0.0;
@@ -76,6 +104,14 @@
       const fdiff = Number(obs.rawFrameDiff) || 0.0;
       const ood = (obs.oodConf === undefined || obs.oodConf === null) ? 1.0 : Number(obs.oodConf);
       const actConf = (obs.actConf === undefined || obs.actConf === null) ? 1.0 : Number(obs.actConf);
+
+      const hasEgoField = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+      const egoSpeed = hasEgoField ? Number(obs.egoSpeed) : 0.0;
+      const isV33Model = String(obs.modelVersion || "").indexOf("V3.3") >= 0;
+      if (hasEgoField && egoSpeed > 0.0) {
+        everPositiveEgoSpeed = true;
+      }
+      const isV33Active = hasEgoField && (isV33Model || everPositiveEgoSpeed);
 
       const rawU = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
         ? obs.upperHoodLCR
@@ -93,6 +129,10 @@
       }
       const inCrashGrace = everInVeh && lastInVehSec <= o.crashGraceSec;
       const driveGate = (s1 === "in_vehicle" || inCrashGrace) ? 1.0 : 0.0;
+
+      if (egoUnstuckCooldownSec > 0.0) {
+        egoUnstuckCooldownSec = Math.max(0.0, egoUnstuckCooldownSec - dt);
+      }
 
       // 依真實影格更新計算逼近速度（避免 60Hz tick 重複讀同一張 VisionV3 深度幀時速度歸零震盪）
       accumDt += dt;
@@ -129,8 +169,29 @@
       // Branch 1: 非駕駛（且不在 3.5s 翻鏡寬限期）→ 原樣透傳
       if (driveGate <= 0.0) {
         crashLatchSec = 0.0;
+        egoStuckTimer = 0.0;
+        egoUnstuckLeftSec = 0.0;
         yield copyML(ml, { tag: "opt_a_pass_" + s1 });
         continue;
+      }
+
+      function finalizeDriveAction(act, isEmergency) {
+        if (o.blockExitTriangle && Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0) {
+          act.buttons = act.buttons.filter(function (b) { return b !== "triangle"; });
+          if (act.tag === "opt_a_drive_pass") {
+            act.tag = "opt_a_block_bailout";
+          }
+        }
+        if (!isEmergency && o.highSpeedSteerClamp && hasEgoField && egoSpeed > o.highSpeedSteerThresh) {
+          const lxCap = computeHighSpeedLxCap(egoSpeed);
+          if (Math.abs(act.lx) > lxCap) {
+            act.lx = clamp(act.lx, -lxCap, lxCap);
+            if (act.tag === "opt_a_drive_pass" || act.tag === "opt_a_block_bailout") {
+              act.tag = "opt_a_highspeed_steer";
+            }
+          }
+        }
+        return act;
       }
 
       // 計算 Concept A 綜合風險（與離線 PoC 2 完全同式）
@@ -158,22 +219,88 @@
 
       // Branch 2: Upper-Hood 防撞護盾 / 撞擊切鏡急停
       if (shieldHit) {
+        egoStuckTimer = 0.0;
         if (motion < o.pulloutMotionMax && crashLatchSec <= 0.0 && uC >= 0.12) {
-          yield copyML(ml, {
+          yield finalizeDriveAction(copyML(ml, {
             lx: steerOpen,
             r2: clamp(Math.max(Number(ml.r2) || 0.0, o.pulloutR2Min), o.pulloutR2Min, o.pulloutR2Max),
             l2: 0.0,
             tag: "opt_a_pullout_creep",
-          });
+          }), true);
         } else {
-          yield copyML(ml, {
+          yield finalizeDriveAction(copyML(ml, {
             lx: steerOpen,
             r2: 0.0,
             l2: Math.max(Number(ml.l2) || 0.0, o.brakeL2Min),
             tag: crashLatchSec > 0.0 ? "opt_a_crash_cut_brake" : "opt_a_upper_hood_brake",
-          });
+          }), true);
         }
         continue;
+      }
+
+      // 若 Slot 1 K3 標記引擎未發動（原地空催 8s），不強加巡航油門或倒車脫困
+      if (ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning) {
+        egoStuckTimer = 0.0;
+        egoUnstuckLeftSec = 0.0;
+        yield finalizeDriveAction(copyML(ml, { tag: "opt_a_k3_engine_off" }), false);
+        continue;
+      }
+
+      // Branch 2.2: V3.3 egoSpeed 持續倒車脫困執行中（1.6s reverse+steer, 1.2s cooldown）
+      if (egoUnstuckLeftSec > 0.0) {
+        if (s1 !== "in_vehicle") {
+          egoUnstuckLeftSec = 0.0;
+          egoStuckTimer = 0.0;
+        } else {
+          egoUnstuckLeftSec -= dt;
+          if (egoUnstuckLeftSec <= 0.0) {
+            egoUnstuckLeftSec = 0.0;
+            egoUnstuckCooldownSec = o.egoUnstuckCooldownSec;
+          }
+          yield finalizeDriveAction(copyML(ml, {
+            lx: egoUnstuckSteer,
+            r2: 0.0,
+            l2: 0.85,
+            tag: "opt_a_ego_stuck_rev",
+          }), true);
+          continue;
+        }
+      }
+
+      // Branch 2.3: V3.3 egoSpeed 精準卡死偵測（R2 > 0.5 && (egoSpeed < 0.05 || (egoSpeed < 0.24 && motion < 1.8)) 持續 >= 2.0s）
+      const mlR2 = Number(ml.r2) || 0.0;
+      const mlL2 = Number(ml.l2) || 0.0;
+      const mlLX = Number(ml.lx) || 0.0;
+      const isEgoSpeedStalled =
+        egoSpeed < o.egoStuckSpeedThresh ||
+        (egoSpeed < o.egoStuckSpeedMax && motion < o.egoStuckMotionMax);
+      if (
+        o.egoStuckRecovery &&
+        s1 === "in_vehicle" &&
+        isV33Active &&
+        egoUnstuckCooldownSec <= 0.0 &&
+        mlR2 > o.egoStuckR2Thresh &&
+        mlL2 < 0.2 &&
+        isEgoSpeedStalled
+      ) {
+        egoStuckTimer += dt;
+        if (egoStuckTimer >= o.egoStuckSec) {
+          egoStuckTimer = 0.0;
+          egoUnstuckSteer = steerOpen;
+          egoUnstuckLeftSec = Math.max(0.0, o.egoUnstuckSec - dt);
+          if (egoUnstuckLeftSec <= 0.0) {
+            egoUnstuckCooldownSec = o.egoUnstuckCooldownSec;
+          }
+          yield finalizeDriveAction(copyML(ml, {
+            lx: egoUnstuckSteer,
+            r2: 0.0,
+            l2: 0.85,
+            tag: "opt_a_ego_stuck_rev",
+          }), true);
+          continue;
+        }
+      } else {
+        egoStuckTimer = 0.0;
       }
 
       // Branch 2.5: 側邊預警推離（還沒撞到前，單側 < 0.32 且對側空曠 >= 0.55 → 溫和拉離護欄/路標並控速）
@@ -183,18 +310,12 @@
         ((uL < o.sideKeepoutU && uR >= 0.55) || (uR < o.sideKeepoutU && uL >= 0.55))
       ) {
         const pushDir = (uL < uR) ? 1.0 : -1.0;
-        const nudgedLX = clamp((Number(ml.lx) || 0.0) * 0.4 + pushDir * 0.55, -0.80, 0.80);
-        yield copyML(ml, {
+        const nudgedLX = clamp(mlLX * 0.4 + pushDir * 0.55, -0.80, 0.80);
+        yield finalizeDriveAction(copyML(ml, {
           lx: nudgedLX,
-          r2: Math.min(Number(ml.r2) || 0.0, 0.52),
+          r2: Math.min(mlR2, 0.52),
           tag: "opt_a_side_keepout",
-        });
-        continue;
-      }
-
-      // 若 Slot 1 K3 標記引擎未發動（原地空催 8s），不強加巡航油門
-      if (ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning) {
-        yield copyML(ml, { tag: "opt_a_k3_engine_off" });
+        }), false);
         continue;
       }
 
@@ -207,18 +328,16 @@
         optARisk < 0.25 &&
         motion < 4.0
       ) {
-        yield copyML(ml, {
+        yield finalizeDriveAction(copyML(ml, {
           lx: clamp(lrDiff * 1.2, -0.35, 0.35),
           r2: 0.55,
           l2: 0.0,
           tag: "opt_a_drop_false_reverse",
-        });
+        }), false);
         continue;
       }
 
       // Branch 3: 空路假煞車 L2=93% 攔截（僅在車內、直路與兩側皆空曠、低風險時介入）
-      const mlL2 = Number(ml.l2) || 0.0;
-      const mlLX = Number(ml.lx) || 0.0;
       if (
         s1 === "in_vehicle" &&
         uC >= o.openRoadUC &&
@@ -227,26 +346,26 @@
         Math.abs(mlLX) < o.straightSteerMax &&
         mlL2 > o.phantomL2Min
       ) {
-        yield copyML(ml, {
+        yield finalizeDriveAction(copyML(ml, {
           l2: 0.0,
-          r2: Math.max(Number(ml.r2) || 0.0, o.cruiseRestoreR2),
+          r2: Math.max(mlR2, o.cruiseRestoreR2),
           tag: "opt_a_drop_phantom_l2",
-        });
+        }), false);
         continue;
       }
 
       // Branch 4: OOD / 校準信心度偏低 → 溫和降速（不誤煞停）
       if (ood < o.oodCautionThresh || (actConf < o.actConfCautionThresh && ood < 0.72)) {
-        yield copyML(ml, {
-          r2: (Number(ml.r2) || 0.0) * o.oodThrottleScale,
+        yield finalizeDriveAction(copyML(ml, {
+          r2: mlR2 * o.oodThrottleScale,
           l2: uC >= o.openRoadUC ? Math.min(mlL2, 0.25) : mlL2,
           tag: "opt_a_ood_caution",
-        });
+        }), false);
         continue;
       }
 
-      // Branch 5: 正常行駛原樣透傳
-      yield copyML(ml, { tag: "opt_a_drive_pass" });
+      // Branch 5: 正常行駛原樣透傳（自動經 finalizeDriveAction 處理高速轉向限幅與零 TriLeak）
+      yield finalizeDriveAction(copyML(ml, { tag: "opt_a_drive_pass" }), false);
     }
   }
 

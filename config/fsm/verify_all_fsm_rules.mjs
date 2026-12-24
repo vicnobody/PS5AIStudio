@@ -78,6 +78,7 @@ const SKILL_FILES = [
   "qte_lockpick.js",
   "qte_prompt_guard.js",
   "steal_car.js",
+  "opt_a_driving_shield.js",
   "opt_a_toggle_shield.js",
   "steal_and_sell_car.js",
 ];
@@ -2183,6 +2184,367 @@ test("Trial #25 fix: bumperUnstuck accumulates & completes across S1 in_vehicle<
   }
   assert.ok(assumeFloorTicks >= 70, `assumeInVehicle must apply cruise_floor during tree occlusion, got ${assumeFloorTicks}`);
   assert.ok(assumeUnstuckTicks >= 45, `assumeInVehicle must trigger bumper_unstuck if stationary under tree, got ${assumeUnstuckTicks}`);
+});
+
+test("#235 fix: qte_lockpick started in_vehicle with STALE engineRunning=true ignores stale latch and holds >=1.35s through pulsing pink ring until ring clears", () => {
+  let sweepTicks = 0;
+  let holdTicks = 0;
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      // Ring clears only after 90 hold ticks (1.5s @ 60Hz)
+      if (holdTicks >= 90) return 0.12;
+      if (sig.id === "lockpick_r_ring_v1") return 0.72;
+      if (sig.id === "lockpick_hot_red_v1") {
+        if (sweepTicks < 15) return 0.10;
+        // Pulsing pink ring: dips to 0.42 (< 0.55 redHoldScore, >= 0.30 redFineScore) mid-hold!
+        return holdTicks > 0 && (holdTicks % 10 === 0) ? 0.42 : 0.62;
+      }
+      return 0;
+    },
+  });
+
+  // Start with STALE engineRunning: true while parked in_vehicle (exact #235 bug!)
+  host.start("qte_lockpick", { timeoutSec: 8.0 });
+  let finalStep = null;
+  for (let i = 0; i < 300; i++) {
+    const step = host.tick(makeObs({ s1: "in_vehicle", motion: 0.25, engineRunning: true }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    if (step.action.tag === "lockpick_sweep" || step.action.tag === "lockpick_fine") sweepTicks++;
+    if (step.action.tag === "lockpick_hold_peak") holdTicks++;
+  }
+  assert.ok(holdTicks >= 90, `stale engineRunning=true MUST NOT abort hold on tick 1; expected >=90 hold ticks (1.5s), got ${holdTicks}`);
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  assert.equal(finalStep.result.reason, "ignition_ring_cleared");
+});
+
+// ---------------------------------------------------------------------------
+// V3.3 egoSpeed High-Speed Steer Clamp, Stuck Recovery, V3.0 Fallback & Zero TriLeak
+// ---------------------------------------------------------------------------
+test("V3.3 opt_a_driving_shield & opt_a_toggle_shield: high-speed |lx| clamp (egoSpeed > 0.35 -> 0.45..0.30, exempt emergency brake)", () => {
+  for (const [skillName, expectedTag, passTag] of [
+    ["opt_a_driving_shield", "opt_a_highspeed_steer", "opt_a_drive_pass"],
+    ["opt_a_toggle_shield", "pos:highspeed_steer", "neural_passthrough"],
+  ]) {
+    const host = createHost();
+    host.start(skillName, { durationSec: 10.0 });
+
+    // 1) Low speed (egoSpeed = 0.25 <= 0.35): full steering preserved
+    const rLow = host.tick(makeObs({
+      s1: "in_vehicle",
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.25,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.85, r2: 0.70, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rLow.action.lx, 0.85, `${skillName}: low speed should not clamp lx`);
+    assert.equal(rLow.action.tag, passTag);
+
+    // 2) Medium-high speed (egoSpeed = 0.50 -> midpoint cap = 0.375 <= 0.45)
+    const rMid = host.tick(makeObs({
+      s1: "in_vehicle",
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.50,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: 0.90, r2: 0.80, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rMid.action.tag, expectedTag, `${skillName}: expected ${expectedTag} at egoSpeed=0.50`);
+    assert.ok(Math.abs(rMid.action.lx - 0.375) < 1e-6, `${skillName}: expected lx=0.375 at egoSpeed=0.50, got ${rMid.action.lx}`);
+
+    // 3) Highway speed (egoSpeed = 0.80 >= 0.65 -> tight cap = 0.30, negative sign preserved)
+    const rHigh = host.tick(makeObs({
+      s1: "in_vehicle",
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.80,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: -0.95, r2: 0.90, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rHigh.action.tag, expectedTag);
+    assert.ok(Math.abs(rHigh.action.lx - (-0.30)) < 1e-6, `${skillName}: expected lx=-0.30 at egoSpeed=0.80, got ${rHigh.action.lx}`);
+
+    // 4) Emergency shield brake at high speed MUST NOT clamp evasive steering
+    const rEmerg = host.tick(makeObs({
+      s1: "in_vehicle",
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.85,
+      motion: 6.0,
+      upperHoodLCR: [0.15, 0.10, 0.80],
+      mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
+    }));
+    assert.ok(Math.abs(rEmerg.action.lx) > 0.5, `${skillName}: emergency shield brake must keep full evasive steer, got lx=${rEmerg.action.lx}`);
+    assert.ok(rEmerg.action.l2 >= 0.80, `${skillName}: emergency shield must brake`);
+  }
+});
+
+test("V3.3 opt_a_driving_shield & opt_a_toggle_shield: R2>0.5 && egoSpeed<0.05 for 2.0s triggers 1.6s reverse+steer with 1.2s cooldown", () => {
+  for (const [skillName, expectedTag] of [
+    ["opt_a_driving_shield", "opt_a_ego_stuck_rev"],
+    ["opt_a_toggle_shield", "pos:ego_stuck_rev"],
+  ]) {
+    const host = createHost();
+    host.start(skillName, { durationSec: 15.0 });
+
+    const dt = 1 / 30;
+    let firstTriggerTick = -1;
+    let firstRevTicks = 0;
+    let secondTriggerTick = -1;
+    let lastRevTick = -1;
+
+    // Run 260 ticks (~8.67s @ 30Hz):
+    // 0..~60 (2.0s stuck) -> trigger #1 -> ~48 ticks (1.6s rev) -> ~36 ticks (1.2s cooldown) -> ~60 ticks (2.0s stuck) -> trigger #2
+    for (let i = 0; i < 260; i++) {
+      const r = host.tick(makeObs({
+        dt,
+        s1: "in_vehicle",
+        motion: 5.5, // High noisy pixel-motion (e.g. tire smoke/rain) must NOT block V3.3 egoSpeed stuck detection!
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.02,
+        upperHoodLCR: [0.35, 0.70, 0.85], // uR - uL = 0.50 -> steerOpen = clamp(0.90, -0.85, 0.85) = 0.85
+        mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: ["triangle"] },
+      }));
+      assert.equal(r.action.buttons.includes("triangle"), false, `${skillName}: must strip triangle during stuck & rev`);
+      if (r.action.tag === expectedTag) {
+        assert.equal(r.action.l2, 0.85, `${skillName}: ego stuck rev must apply l2=0.85`);
+        assert.equal(r.action.r2, 0, `${skillName}: ego stuck rev must zero r2`);
+        assert.ok(Math.abs(r.action.lx - 0.85) < 1e-6, `${skillName}: expected steerOpen=0.85, got ${r.action.lx}`);
+        if (firstTriggerTick < 0) {
+          firstTriggerTick = i;
+          firstRevTicks++;
+          lastRevTick = i;
+        } else if (i === lastRevTick + 1 && secondTriggerTick < 0) {
+          firstRevTicks++;
+          lastRevTick = i;
+        } else if (secondTriggerTick < 0) {
+          secondTriggerTick = i;
+        }
+      }
+    }
+
+    assert.ok(firstTriggerTick >= 58 && firstTriggerTick <= 62, `${skillName}: expected trigger #1 at ~2.0s (tick 59-60), got ${firstTriggerTick}`);
+    assert.ok(firstRevTicks >= 46 && firstRevTicks <= 50, `${skillName}: expected ~1.6s (48 ticks) reverse, got ${firstRevTicks}`);
+    // Cooldown (1.2s = 36 ticks) + stuck (2.0s = 60 ticks) = ~96 ticks gap after lastRevTick
+    const gapTicks = secondTriggerTick - lastRevTick;
+    assert.ok(
+      secondTriggerTick > 0 && gapTicks >= 90 && gapTicks <= 102,
+      `${skillName}: expected 1.2s cooldown + 2.0s stuck (~96 ticks) before re-trigger, got gap=${gapTicks} (second=${secondTriggerTick}, last=${lastRevTick})`
+    );
+  }
+});
+
+test("V3.0 fallback: opt_a_driving_shield & opt_a_toggle_shield do NOT false-trigger ego_stuck_rev when modelVersion is V3.0 (egoSpeed=0)", () => {
+  for (const [skillName, stuckTag] of [
+    ["opt_a_driving_shield", "opt_a_ego_stuck_rev"],
+    ["opt_a_toggle_shield", "pos:ego_stuck_rev"],
+  ]) {
+    const host = createHost();
+    host.start(skillName, { durationSec: 10.0 });
+
+    for (let i = 0; i < 150; i++) {
+      const r = host.tick(makeObs({
+        dt: 1 / 30,
+        s1: "in_vehicle",
+        motion: 5.0,
+        modelVersion: "V3-EgoMemory-RoPE",
+        egoSpeed: 0.0,
+        upperHoodLCR: [0.75, 0.80, 0.78],
+        mlAct: { lx: 0.1, r2: 0.80, l2: 0.0, buttons: [] },
+      }));
+      assert.notEqual(r.action.tag, stuckTag, `${skillName}: V3.0 fallback (egoSpeed=0) must NEVER false-trigger ${stuckTag}`);
+      assert.equal(r.action.l2, 0.0, `${skillName}: V3.0 normal cruise must not brake`);
+      assert.equal(r.action.r2, 0.80, `${skillName}: V3.0 normal cruise must preserve r2`);
+    }
+  }
+});
+
+test("Zero TriLeak: opt_a_driving_shield strips triangle whenever driveGate > 0 (blockExitTriangle: true default), preserves on_foot", () => {
+  const host = createHost();
+  host.start("opt_a_driving_shield", {});
+
+  // 1) On foot before ever entering vehicle -> driveGate == 0 -> triangle preserved!
+  const rFoot = host.tick(makeObs({
+    s1: "on_foot",
+    motion: 0.5,
+    mlAct: { lx: 0.0, r2: 0.0, l2: 0.0, buttons: ["triangle"] },
+  }));
+  assert.deepEqual(Array.from(rFoot.action.buttons), ["triangle"], "on_foot must preserve triangle to enter car");
+
+  // 2) In vehicle normal drive -> triangle stripped, other buttons preserved
+  const rDrive = host.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 6.0,
+    upperHoodLCR: [0.80, 0.85, 0.80],
+    mlAct: { lx: 0.1, r2: 0.75, l2: 0.0, buttons: ["triangle", "r1"] },
+  }));
+  assert.deepEqual(Array.from(rDrive.action.buttons), ["r1"], "in_vehicle must strip triangle while keeping r1");
+  assert.equal(rDrive.action.tag, "opt_a_block_bailout");
+
+  // 3) In vehicle emergency brake + crash grace flicker -> triangle STILL stripped (0.000% TriLeak)
+  const rEmerg = host.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 6.0,
+    upperHoodLCR: [0.15, 0.10, 0.80],
+    mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: ["triangle"] },
+  }));
+  assert.deepEqual(Array.from(rEmerg.action.buttons), [], "emergency brake must strip triangle");
+
+  const rGrace = host.tick(makeObs({
+    s1: "on_foot", // within 3.5s crashGraceSec -> driveGate > 0
+    motion: 3.0,
+    upperHoodLCR: [0.80, 0.85, 0.80],
+    mlAct: { lx: 0.0, r2: 0.60, l2: 0.0, buttons: ["triangle"] },
+  }));
+  assert.deepEqual(Array.from(rGrace.action.buttons), [], "crashGraceSec driveGate>0 must strip triangle");
+
+  // 4) Configurable blockExitTriangle: false -> passes triangle through
+  const hostOff = createHost();
+  hostOff.start("opt_a_driving_shield", { blockExitTriangle: false });
+  const rOff = hostOff.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 6.0,
+    upperHoodLCR: [0.80, 0.85, 0.80],
+    mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: ["triangle"] },
+  }));
+  assert.deepEqual(Array.from(rOff.action.buttons), ["triangle"], "blockExitTriangle:false must pass triangle");
+});
+
+test("#246 fix: white-roof sunlight in-vehicle (R) ignition (ringScore=0.0) falls through 0.6s wait into sweep, holds redScore=0.72 peak, and exits cleanly", () => {
+  let waitTicks = 0;
+  let sweepTicks = 0;
+  let fineTicks = 0;
+  let holdTicks = 0;
+  let heldRx = null;
+  let heldRy = null;
+
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      // Bright silver-white car roof in direct sunlight -> LOCKPICK_RING_SIG returns 0.00!
+      if (sig.id === "lockpick_r_ring_v1") return 0.0;
+      if (sig.id === "lockpick_hot_red_v1") {
+        // After >= 1.40s (84 ticks @ 60Hz) of holding peak, ring clears -> redScore drops to 0.05 (< 0.30 redFineScore)
+        if (holdTicks >= 84) return 0.05;
+        if (sweepTicks < 12) return 0.08;
+        if (fineTicks < 6) return 0.38;
+        return 0.72; // Hot pink/red sweet spot!
+      }
+      return 0;
+    },
+  });
+
+  host.start("qte_lockpick", { timeoutSec: 10.0 });
+  let finalStep = null;
+  for (let i = 0; i < 400; i++) {
+    const step = host.tick(makeObs({ s1: "in_vehicle", motion: 0.25, engineRunning: false }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    const tag = step.action.tag;
+    if (tag === "lockpick_wait_ring") waitTicks++;
+    else if (tag === "lockpick_sweep") sweepTicks++;
+    else if (tag === "lockpick_fine") fineTicks++;
+    else if (tag === "lockpick_hold_peak") {
+      holdTicks++;
+      if (heldRx === null) {
+        heldRx = step.action.rx;
+        heldRy = step.action.ry;
+      } else {
+        assert.equal(step.action.rx, heldRx, "must hold exact rx angle on peak");
+        assert.equal(step.action.ry, heldRy, "must hold exact ry angle on peak");
+      }
+    }
+  }
+
+  assert.ok(waitTicks >= 34 && waitTicks <= 38, `expected ~0.6s (36 ticks) wait before fallback sweep, got ${waitTicks}`);
+  assert.ok(sweepTicks >= 12, `expected fallback lockpick_sweep, got ${sweepTicks}`);
+  assert.ok(fineTicks >= 6, `expected redFineScore lockpick_fine, got ${fineTicks}`);
+  // >= 81 ticks (1.35s holdSec) + 27 ticks (0.45s settle after redScore drops) -> ~111 hold ticks
+  assert.ok(holdTicks >= 105, `expected >=1.35s hold + 0.45s settle (~111 ticks), got ${holdTicks}`);
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  assert.equal(finalStep.result.reason, "ignition_ring_cleared");
+  assert.equal(finalStep.result.heldPeakOnce, true);
+
+  // Safety check: if there is NO ring and camera spins in 3D (motion=8.0, ringScore=0, redScore=0),
+  // #107 falseRingMotionThresh MUST still abort within ~0.45s after 0.6s wait!
+  const hostSpin = createHost({ matcher: () => 0.0 });
+  hostSpin.start("qte_lockpick", { timeoutSec: 10.0 });
+  let spinFinal = null;
+  for (let i = 0; i < 120; i++) {
+    const step = hostSpin.tick(makeObs({ s1: "in_vehicle", motion: 8.0, engineRunning: false }));
+    if (step.done) {
+      spinFinal = step;
+      break;
+    }
+  }
+  assert.ok(spinFinal && spinFinal.done && !spinFinal.result.ok);
+  assert.equal(spinFinal.result.reason, "false_ring_camera_spun");
+});
+
+test("#249 fix: V3.3 calibrated egoStuckSpeedMax (egoSpeed<0.24 && motion<1.8) triggers 2.0s reverse on median stall, ignores moving crawl & V3.0", () => {
+  for (const [skillName, expectedTag] of [
+    ["opt_a_driving_shield", "opt_a_ego_stuck_rev"],
+    ["opt_a_toggle_shield", "pos:ego_stuck_rev"],
+  ]) {
+    // 1) Live 065350 Cullinan median stall: egoSpeed=0.205, motion=0.9, r2=0.75 -> triggers at 2.0s!
+    const hostStall = createHost();
+    hostStall.start(skillName, { durationSec: 10.0 });
+    let firstTrigger = -1;
+    let revTicks = 0;
+    for (let i = 0; i < 120; i++) {
+      const r = hostStall.tick(makeObs({
+        dt: 1 / 30,
+        s1: "in_vehicle",
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.205,
+        motion: 0.9,
+        upperHoodLCR: [0.40, 0.72, 0.85],
+        mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: [] },
+      }));
+      if (r.action.tag === expectedTag) {
+        if (firstTrigger < 0) firstTrigger = i;
+        revTicks++;
+        assert.equal(r.action.l2, 0.85);
+        assert.equal(r.action.r2, 0);
+      }
+    }
+    assert.ok(firstTrigger >= 58 && firstTrigger <= 62, `${skillName}: expected median-stall trigger at ~2.0s (tick 59-60), got ${firstTrigger}`);
+    assert.ok(revTicks >= 46 && revTicks <= 50, `${skillName}: expected ~1.6s rev, got ${revTicks}`);
+
+    // 2) Moving slow crawl: egoSpeed=0.205, motion=3.5 >= 1.8 -> must NOT false-trigger!
+    const hostMove = createHost();
+    hostMove.start(skillName, { durationSec: 10.0 });
+    for (let i = 0; i < 120; i++) {
+      const r = hostMove.tick(makeObs({
+        dt: 1 / 30,
+        s1: "in_vehicle",
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.205,
+        motion: 3.5,
+        upperHoodLCR: [0.75, 0.82, 0.78],
+        mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: [] },
+      }));
+      assert.notEqual(r.action.tag, expectedTag, `${skillName}: moving crawl (motion=3.5) must NOT trigger ${expectedTag}`);
+    }
+
+    // 3) V3.0 fallback with low motion (egoSpeed=0.0, motion=0.5) -> must NOT false-trigger ego_stuck_rev!
+    const hostV30 = createHost();
+    hostV30.start(skillName, { durationSec: 10.0 });
+    for (let i = 0; i < 100; i++) {
+      const r = hostV30.tick(makeObs({
+        dt: 1 / 30,
+        s1: "in_vehicle",
+        modelVersion: "V3-EgoMemory-RoPE",
+        egoSpeed: 0.0,
+        motion: 0.5,
+        upperHoodLCR: [0.75, 0.82, 0.78],
+        mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: [] },
+      }));
+      assert.notEqual(r.action.tag, expectedTag, `${skillName}: V3.0 fallback must NEVER trigger ${expectedTag}`);
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------

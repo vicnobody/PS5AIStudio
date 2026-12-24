@@ -82,10 +82,12 @@
       maxRounds: 3,
       timeoutSec: 12.0,
       waitRingTimeoutSec: null,
+      inVehicleWaitRingSec: 0.6, // #246: bright-sunlight white-roof fallback wait before sweeping in-vehicle (R) ignition
       exitOnInVehicle: undefined, // auto-disabled when started already s1 === "in_vehicle" (Trial #10a in-car ignition ring!)
       coarseDegPerSec: 100,
       fineDegPerSec: 19,
-      holdSec: 0.90,
+      holdSec: 1.35,
+      minIgnitionHoldSec: 0.85,
       maxHotHoldSec: 3.5,
       confirmFrames: 2,
       falseRingMotionThresh: 6.5,
@@ -98,22 +100,32 @@
     }, cfg || {});
 
     const startedInVehicle = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
+    let sawEngineFalse = Boolean(ctx.obs && !ctx.obs.engineRunning);
     const exitOnInVehicle = o.exitOnInVehicle !== undefined
       ? Boolean(o.exitOnInVehicle)
       : !startedInVehicle;
+    const minIgnHold = Math.min(Math.max(Number(o.minIgnitionHoldSec) || 0.85, 0), o.holdSec);
     const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
     const initialWaitCap =
       o.waitRingTimeoutSec !== null && o.waitRingTimeoutSec !== undefined
         ? Math.min(Math.max(Number(o.waitRingTimeoutSec), 0.2), o.timeoutSec)
         : o.timeoutSec;
+    const inVehWaitCap = Math.min(
+      initialWaitCap,
+      Math.max(0.1, Number(o.inVehicleWaitRingSec) || 0.6)
+    );
+    const effectiveWaitCap = !exitOnInVehicle ? inVehWaitCap : initialWaitCap;
     let elapsed = 0;
     let angle = 0;
     let heldPeakOnce = false;
 
     // 0) 先等待畫面中央連續 confirmFrames 幀確認出現鎖環（防日光柏油/井蓋單幀反光誤觸，且不消耗 maxRounds！）
+    // #246: 車內點火 (!exitOnInVehicle) 遇強光銀白車頂時 LOCKPICK_RING_SIG 可能為 0.00，等待 inVehicleWaitRingSec (0.6s) 後直進 lockpick_sweep，搭配 #107 鏡頭狂轉防呆 + LOCKPICK_HOT_RED_SIG 紅峰解鎖。
     let confirmStreak = 0;
     let sawRing = false;
-    while (elapsed < initialWaitCap) {
+    let inVehFallbackSweep = false;
+    while (elapsed < effectiveWaitCap) {
+      if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
       const initScore = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
       if (initScore >= o.weakScore) {
@@ -130,13 +142,17 @@
     }
 
     if (!sawRing) {
-      return { ok: false, reason: "timeout_no_ring", elapsed };
+      if (!exitOnInVehicle) {
+        inVehFallbackSweep = true;
+      } else {
+        return { ok: false, reason: "timeout_no_ring", elapsed };
+      }
     }
 
     for (let round = 1; round <= o.maxRounds && elapsed < o.timeoutSec; round++) {
       // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在（遺失後需連續 confirmFrames 幀重新確認）
       let score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-      if (score < o.weakScore) {
+      if (score < o.weakScore && !(!exitOnInVehicle && inVehFallbackSweep)) {
         let waitSec = 0;
         let streak = 0;
         while (waitSec < 1.5 && elapsed < o.timeoutSec) {
@@ -150,9 +166,10 @@
           yield { tag: "lockpick_wait_ring" };
           waitSec += ctx.obs.dt;
           elapsed += ctx.obs.dt;
+          if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
           if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
-          if (!exitOnInVehicle && heldPeakOnce && ctx.obs.engineRunning) {
-            return { ok: true, reason: "ignition_started", round, angleDeg: (angle * 180 / Math.PI) % 360 };
+          if (!exitOnInVehicle && heldPeakOnce && sawEngineFalse && ctx.obs.engineRunning) {
+            return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (angle * 180 / Math.PI) % 360 };
           }
         }
         if (streak < needConfirm) {
@@ -172,18 +189,24 @@
         score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
         const redScore = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
 
-        // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度（必須同時確認鎖環存在 score >= weakScore，防日光灌木誤觸！）
-        const redPeakConfirmed = score >= o.weakScore && redScore >= o.redHoldScore;
+        // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度
+        // 步行 (exitOnInVehicle=true) 維持 score >= weakScore 防日光灌木誤觸；
+        // 車內點火 (!exitOnInVehicle) 允許純紅峰 redScore >= redHoldScore 直接鎖定（強光銀白車頂 ringScore=0.00 仍可成功點火）。
+        const redPeakConfirmed = (!exitOnInVehicle || score >= o.weakScore) && redScore >= o.redHoldScore;
         if (redPeakConfirmed || score >= o.lockScore) {
           camSpinSec = 0;
           heldPeakOnce = true;
+          const ringPresentAtHoldStart = score >= o.weakScore;
           const holdAngle = angle;
           const holdRx = Math.cos(holdAngle);
           const holdRy = Math.sin(holdAngle);
           const maxHold = Math.max(o.holdSec, Number(o.maxHotHoldSec) || 3.5);
           let hold = 0;
           let ringGoneSec = 0;
+          let coolOffSec = 0;
+          let redClearedSec = 0;
           while (elapsed < o.timeoutSec) {
+            if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
             yield { rx: holdRx, ry: holdRy, tag: "lockpick_hold_peak" };
             hold += ctx.obs.dt;
             elapsed += ctx.obs.dt;
@@ -192,10 +215,13 @@
               return { ok: true, reason: "unlocked", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
             }
             if (!exitOnInVehicle) {
-              if (ctx.obs.engineRunning) {
+              // #235 fix: ignore stale engineRunning=true latched before qte_lockpick started!
+              // Only exit on genuine false->true engineRunning edge AFTER minIgnitionHoldSec,
+              // or when the (R) ring itself clearly vanishes for >=0.45s.
+              if (sawEngineFalse && ctx.obs.engineRunning && hold >= minIgnHold) {
                 return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
               }
-              if (hold >= 0.25) {
+              if (ringPresentAtHoldStart && hold >= 0.35) {
                 const curRing = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
                 ringGoneSec = curRing < o.weakScore ? (ringGoneSec + ctx.obs.dt) : 0;
                 if (ringGoneSec >= 0.45) {
@@ -205,8 +231,20 @@
             }
             if (hold >= o.holdSec) {
               const curRed = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
-              if (curRed < o.redHoldScore || hold >= maxHold) {
-                break;
+              if (!exitOnInVehicle && !ringPresentAtHoldStart) {
+                // #246 white-roof sunlight ignition: exit cleanly once redScore drops below redFineScore for 0.45s after >= holdSec
+                redClearedSec = curRed < o.redFineScore ? (redClearedSec + ctx.obs.dt) : 0;
+                if (redClearedSec >= 0.45) {
+                  return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+                }
+                if (hold >= maxHold) {
+                  break;
+                }
+              } else {
+                coolOffSec = curRed < o.redFineScore ? (coolOffSec + ctx.obs.dt) : 0;
+                if (coolOffSec >= 0.25 || hold >= maxHold) {
+                  break;
+                }
               }
             }
           }

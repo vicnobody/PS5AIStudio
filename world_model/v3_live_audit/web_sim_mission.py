@@ -52,6 +52,8 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+import math
+import re
 import socketserver
 import sys
 import tempfile
@@ -129,6 +131,44 @@ def detect_anti_theft_ev_ocr(status: Dict[str, Any]) -> str:
             if kw in txt or kw in low:
                 return f"{kw} ({txt[:48]})"
     return ""
+
+
+def parse_turn_banner_ocr(status: Dict[str, Any]) -> Tuple[float, str, bool]:
+    """
+    Parse GTA VI minimap turn-by-turn OCR text from `v3LiveOCRSample` (0ms cost inside `/api/v3/status`):
+      - `右轉` (+0.55 when <= 120 英尺/ft/m or imminent, +0.20 when <= 220)
+      - `左轉` (-0.55 when <= 120 英尺/ft/m or imminent, -0.20 when <= 220)
+      - `迴轉` (-0.85)
+      - Also flags `燃料即將耗盡` (low/out of fuel warning).
+    Returns `(turn_bias, turn_label, low_fuel_warning)`.
+    """
+    samples = status.get("v3LiveOCRSample")
+    if not isinstance(samples, list) or not samples:
+        return 0.0, "", False
+    joined = " ".join(str(x or "") for x in samples)
+    low_fuel = ("燃料即將耗盡" in joined) or ("燃料不足" in joined) or ("low fuel" in joined.lower())
+
+    dist_val: Optional[float] = None
+    m_dist = re.search(r"(\d+(?:\.\d+)?)\s*(英尺|公尺|ft|m)\b", joined, flags=re.IGNORECASE)
+    if m_dist:
+        try:
+            dist_val = float(m_dist.group(1))
+        except ValueError:
+            dist_val = None
+
+    if "迴轉" in joined or "u-turn" in joined.lower():
+        return -0.85, "ocr_uturn", low_fuel
+    if "右轉" in joined or "turn right" in joined.lower():
+        if dist_val is None or dist_val <= 120.0:
+            return 0.58, "ocr_turn_right", low_fuel
+        if dist_val <= 220.0:
+            return 0.22, "ocr_prep_right", low_fuel
+    if "左轉" in joined or "turn left" in joined.lower():
+        if dist_val is None or dist_val <= 120.0:
+            return -0.58, "ocr_turn_left", low_fuel
+        if dist_val <= 220.0:
+            return -0.22, "ocr_prep_left", low_fuel
+    return 0.0, "", low_fuel
 
 
 def resolve_scripts_for_entry(entry: str, explicit_scripts: Optional[List[str]] = None) -> List[str]:
@@ -407,6 +447,17 @@ def format_trial_summary_table(trials: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def build_k3_circle_mash_steps(taps: int = 16) -> List[Dict[str, Any]]:
+    """Rapid `circle` mash sequence (~2.2s @ 0.08s/0.06s) to complete GTA VI in-cab `○` hotwire QTE."""
+    steps: List[Dict[str, Any]] = []
+    n = max(4, min(24, int(taps)))
+    for _ in range(n):
+        steps.append({"buttons": ["circle"], "duration": 0.08})
+        steps.append({"duration": 0.06})
+    steps.append({"r2": 0.50, "duration": 0.40})
+    return steps
+
+
 def build_stuck_recovery_steps(
     attempt: int,
     upper_hood_lcr: Optional[List[float]] = None,
@@ -438,25 +489,33 @@ def compute_gps_drive_control(
     status: Dict[str, Any],
     prev_lx: float = 0.0,
     base_throttle: float = 0.58,
-    nav_weight: float = 0.72,
-    road_weight: float = 0.35,
+    nav_weight: float = 0.85,
+    road_weight: float = 0.25,
+    lane_offset: float = 0.20,
     steer_alpha: float = 0.55,
     step_duration: float = 0.22,
 ) -> Tuple[Dict[str, Any], str]:
     """
     Pure 10 Hz closed-loop GPS-following control law from `GET /api/v3/status`.
     Blends:
-      - `gpsDetected` / `hasGpsAux` + `navSteerAux` (`-1..+1`)
-      - `hasRoad` + `roadCenterX` (`-1..+1`, signed normCx from WorldModelV3Pipeline.swift)
+      - `gpsDetected` / `hasGpsAux` + `tanh(navSteerAux)` (`-1..+1`; +1 = right, -1 = left)
+      - GTA VI minimap turn-by-turn OCR (`右轉` / `左轉` / `迴轉` from `v3LiveOCRSample`)
+      - `hasRoad` + right-hand lane corrected `roadCenterX + lane_offset` (prevents drifting LEFT
+        across the double-yellow median into oncoming lanes on 2-way American streets!)
       - `upperHoodLCR` (`[uL, uC, uR]` in `0..1`, 0=blocked, 1=open) obstacle avoidance
       - `rawFrameDiff` (`> 35.0` crash-cut brake) & `motionEma` cornering speed control
     NEVER emits `buttons` (zero `triangle` bailouts guaranteed).
     Returns `(control_payload, mode_tag)`.
     """
     gps_active = bool(status.get("gpsDetected") or status.get("hasGpsAux"))
-    nav_steer = _clamp(float(status.get("navSteerAux", 0.0) or 0.0), -1.0, 1.0)
+    nav_raw = float(status.get("navSteerAux", 0.0) or 0.0)
+    # Vision nav_aux[0] was trained with tanh() in gcp_v3_step1_vision.py:351
+    nav_steer = _clamp(math.tanh(nav_raw), -1.0, 1.0)
     has_road = bool(status.get("hasRoad", False))
     road_cx = _clamp(float(status.get("roadCenterX", 0.0) or 0.0), -1.0, 1.0)
+    # Right-hand traffic lane correction: on a 2-way road, the right lane has roadCenterX ~ -lane_offset
+    lane_err = _clamp(road_cx + float(lane_offset), -1.0, 1.0)
+    ocr_turn_bias, ocr_turn_label, _ = parse_turn_banner_ocr(status)
     raw_hood = status.get("upperHoodLCR")
     if isinstance(raw_hood, (list, tuple)) and len(raw_hood) >= 3:
         u_l = _clamp(float(raw_hood[0]), 0.0, 1.0)
@@ -488,25 +547,29 @@ def compute_gps_drive_control(
             return ({"lx": lx, "r2": 0.0, "l2": 0.75, "duration": dur, "mode": "replace"}, "obstacle_brake")
         return ({"lx": lx, "r2": 0.32, "l2": 0.0, "duration": dur, "mode": "replace"}, "obstacle_steer")
 
-    # Priority 3: Soft side-clearance bias + GPS/road centerline steering
+    # Priority 3: Soft side-clearance bias + GPS/OCR/right-lane steering
     avoid_bias = 0.0
-    if min(u_l, u_r) < 0.36 and abs(u_r - u_l) > 0.10:
-        avoid_bias = _clamp((u_r - u_l) * 0.45, -0.35, 0.35)
+    if min(u_l, u_r) < 0.32 and abs(u_r - u_l) > 0.14:
+        avoid_bias = _clamp((u_r - u_l) * 0.35, -0.28, 0.28)
 
-    if gps_active and has_road:
-        # On sharp GPS turns (|navSteerAux| >= 0.55), let GPS dominate over straight road centerline
-        eff_road_w = road_weight * (0.35 if abs(nav_steer) >= 0.55 else 1.0)
-        raw_lx = nav_weight * nav_steer + eff_road_w * road_cx + avoid_bias
+    if abs(ocr_turn_bias) >= 0.45:
+        # Imminent OCR turn banner (`右轉`/`左轉 <= 120ft`) overrides straight lane-keeping
+        raw_lx = ocr_turn_bias + 0.35 * nav_steer + avoid_bias
+        mode_tag = ocr_turn_label
+    elif gps_active and has_road:
+        # On sharp GPS turns (|navSteer| >= 0.45), let GPS dominate over road centerline
+        eff_road_w = road_weight * (0.25 if abs(nav_steer) >= 0.45 else 1.0)
+        raw_lx = nav_weight * nav_steer + eff_road_w * lane_err + ocr_turn_bias + avoid_bias
         mode_tag = "gps_road_blend"
     elif gps_active:
-        raw_lx = nav_steer * 0.90 + avoid_bias
+        raw_lx = nav_steer * 0.90 + ocr_turn_bias + avoid_bias
         mode_tag = "gps_only"
     elif has_road:
-        raw_lx = road_cx * 0.65 + avoid_bias
+        raw_lx = lane_err * 0.55 + ocr_turn_bias + avoid_bias
         mode_tag = "road_only"
     else:
-        raw_lx = avoid_bias
-        mode_tag = "cruise_straight"
+        raw_lx = ocr_turn_bias + avoid_bias
+        mode_tag = ocr_turn_label or "cruise_straight"
 
     raw_lx = _clamp(raw_lx, -1.0, 1.0)
     alpha = _clamp(steer_alpha, 0.1, 1.0)
@@ -1173,12 +1236,13 @@ def run_gps_drive(
     label: str = "gps_drive_pns",
     hz: float = 10.0,
     base_throttle: float = 0.58,
-    nav_weight: float = 0.72,
-    road_weight: float = 0.35,
+    nav_weight: float = 0.85,
+    road_weight: float = 0.25,
+    lane_offset: float = 0.20,
     steer_alpha: float = 0.55,
     sample_mode: str = "positive",
     goal: str = "",
-    stuck_threshold: float = 0.30,
+    stuck_threshold: float = 2.0,
     stuck_sec: float = 2.5,
     recovery_cooldown: float = 5.5,
     max_recoveries: int = 6,
@@ -1191,6 +1255,7 @@ def run_gps_drive(
     abort_on_ev_trap: bool = True,
     assume_in_vehicle: bool = False,
     max_on_foot_without_vehicle_sec: float = 10.0,
+    max_consecutive_on_foot_sec: float = 8.0,
     capture_event_frames: bool = True,
     auto_reconnect: bool = True,
     reconnect_timeout: float = 15.0,
@@ -1275,8 +1340,13 @@ def run_gps_drive(
     arrival_grace_until = -1e9
     ev_trap_detected = False
     ev_trap_match = ""
+    low_fuel_detected = False
     ever_seen_in_vehicle = init_s1 == "in_vehicle"
+    ever_moved_in_vehicle = False
+    hotwire_attempts = 0
+    last_hotwire_ts = -1e9
     on_foot_no_veh_accum = 0.0
+    post_eject_on_foot_accum = 0.0
     gps_true_polls = 0
     gps_false_polls = 0
     nav_steers: List[float] = []
@@ -1340,31 +1410,66 @@ def run_gps_drive(
                 time.sleep(tick_sec)
                 continue
 
-            # 0a) On-foot safety watchdog (even under --assume-in-vehicle / --allow-on-foot):
-            #     If we have NEVER seen in_vehicle and s1 stays on_foot >= max_on_foot_without_vehicle_sec,
-            #     abort immediately so R2+L2 cannot brawl pedestrians!
+            # 0a) On-foot safety watchdogs:
+            #     (1) Pre-vehicle: if we have NEVER seen in_vehicle and s1 stays on_foot >= max_on_foot_without_vehicle_sec, abort.
+            #     (2) Post-ejection (#209): even AFTER seeing in_vehicle, if Jason is dragged out and stays
+            #         on_foot with low motion (< 2.0) for >= max_consecutive_on_foot_sec, release R2/L2 & abort!
             if s1 == "in_vehicle":
                 ever_seen_in_vehicle = True
+                if motion >= 2.2:
+                    ever_moved_in_vehicle = True
                 on_foot_no_veh_accum = 0.0
-            elif not ever_seen_in_vehicle and s1 == "on_foot":
-                on_foot_no_veh_accum += dt
-                if float(max_on_foot_without_vehicle_sec) > 0 and on_foot_no_veh_accum >= float(max_on_foot_without_vehicle_sec):
-                    api.release_control()
-                    frame_res = None
-                    if capture_event_frames:
-                        snap_path = (clip_dir / f"event_on_foot_abort_t{elapsed:.1f}s.jpg") if clip_dir else None
-                        frame_res = api.capture_frame_jpeg(snap_path)
-                    events.append({
-                        "type": "on_foot_watchdog_abort",
-                        "tSec": elapsed,
-                        "s1State": s1,
-                        "motionEma": round(motion, 3),
-                        "onFootNoVehicleSec": round(on_foot_no_veh_accum, 2),
-                        "frame": frame_res,
-                    })
-                    stopped_early_reason = "on_foot_watchdog_abort"
-                    final_status_resp = api.stop_clip_record()
-                    break
+                post_eject_on_foot_accum = 0.0
+            elif s1 == "on_foot":
+                if not ever_seen_in_vehicle:
+                    on_foot_no_veh_accum += dt
+                    if float(max_on_foot_without_vehicle_sec) > 0 and on_foot_no_veh_accum >= float(max_on_foot_without_vehicle_sec):
+                        api.release_control()
+                        frame_res = None
+                        if capture_event_frames:
+                            snap_path = (clip_dir / f"event_on_foot_abort_t{elapsed:.1f}s.jpg") if clip_dir else None
+                            frame_res = api.capture_frame_jpeg(snap_path)
+                        events.append({
+                            "type": "on_foot_watchdog_abort",
+                            "tSec": elapsed,
+                            "s1State": s1,
+                            "motionEma": round(motion, 3),
+                            "onFootNoVehicleSec": round(on_foot_no_veh_accum, 2),
+                            "frame": frame_res,
+                        })
+                        stopped_early_reason = "on_foot_watchdog_abort"
+                        final_status_resp = api.stop_clip_record()
+                        break
+                elif motion < 2.0:
+                    post_eject_on_foot_accum += dt
+                    if float(max_consecutive_on_foot_sec) > 0 and post_eject_on_foot_accum >= float(max_consecutive_on_foot_sec):
+                        api.release_control()
+                        frame_res = None
+                        if capture_event_frames:
+                            snap_path = (clip_dir / f"event_ejected_on_foot_abort_t{elapsed:.1f}s.jpg") if clip_dir else None
+                            frame_res = api.capture_frame_jpeg(snap_path)
+                        events.append({
+                            "type": "ejected_on_foot_abort",
+                            "tSec": elapsed,
+                            "s1State": s1,
+                            "motionEma": round(motion, 3),
+                            "consecutiveOnFootSec": round(post_eject_on_foot_accum, 2),
+                            "frame": frame_res,
+                        })
+                        stopped_early_reason = "ejected_on_foot_abort"
+                        final_status_resp = api.stop_clip_record()
+                        break
+                else:
+                    post_eject_on_foot_accum = 0.0
+            else:
+                post_eject_on_foot_accum = 0.0
+
+            # 0b) Low-fuel warning OCR check (`燃料即將耗盡`)
+            if not low_fuel_detected:
+                _, _, fuel_hit = parse_turn_banner_ocr(st)
+                if fuel_hit:
+                    low_fuel_detected = True
+                    events.append({"type": "fuel_warning_detected", "tSec": elapsed, "s1State": s1, "motionEma": round(motion, 3)})
 
             # 0) Anti-theft EV trap detection via v3LiveOCRSample
             if not ev_trap_detected:
@@ -1461,7 +1566,110 @@ def run_gps_drive(
             else:
                 arrival_streak = 0
 
-            # 3) Stuck detection -> 2-step reverse+steer unstuck maneuver
+            # 3) Stuck / Dead-Engine detection:
+            #    - Attempt #1: rapid `16x circle` mash to clear any waiting `○` hotwire ring (Trial #35).
+            #    - Attempt #2 (#231): load & run `qte_lockpick.js` (`exitOnInVehicle: false`, <= 5.5s) to
+            #      solve any `(R)` right-stick ignition ring (Trial #37), then stop AI/FSM and resume 10 Hz GPS!
+            #    - Otherwise fire 2-step reverse+steer unstuck maneuver.
+            wd_k3 = bool((st.get("watchdogK1K5") or {}).get("k3NeedsHotwire", False))
+            qte_hotwire = str(st.get("s1QTE") or "") == "lockpickHotwire"
+            if (
+                s1 == "in_vehicle"
+                and not ever_moved_in_vehicle
+                and hotwire_attempts < 2
+                and (loop_start - last_hotwire_ts) >= 4.0
+                and (qte_hotwire or wd_k3 or (motion < float(stuck_threshold) and stuck_accum >= min(2.0, float(stuck_sec))))
+            ):
+                hotwire_attempts += 1
+                last_hotwire_ts = loop_start
+                stuck_accum = 0.0
+
+                if hotwire_attempts == 1:
+                    hw_steps = build_k3_circle_mash_steps(16)
+                    ctrl_res = api.post_control({"steps": hw_steps, "mode": "replace"})
+                    control_sent += 1
+                    mode_counts["k3_circle_hotwire"] += 1
+                    frame_res = None
+                    if capture_event_frames:
+                        snap_path = (clip_dir / f"event_k3_hotwire_{hotwire_attempts}.jpg") if clip_dir else None
+                        frame_res = api.capture_frame_jpeg(snap_path)
+                    events.append({
+                        "type": "k3_circle_hotwire",
+                        "attempt": hotwire_attempts,
+                        "tSec": elapsed,
+                        "s1State": s1,
+                        "motionEma": round(motion, 3),
+                        "s1QTE": str(st.get("s1QTE") or ""),
+                        "k3NeedsHotwire": wd_k3,
+                        "controlOk": bool(ctrl_res.get("ok", True)),
+                        "frame": frame_res,
+                    })
+                    hw_total = sum(float(s.get("duration", 0.08)) for s in hw_steps)
+                    hw_end = time.monotonic() + min(hw_total, max(0.1, deadline - time.monotonic()))
+                    while time.monotonic() < hw_end:
+                        time.sleep(min(0.25, max(0.02, hw_end - time.monotonic())))
+                        clip_st = api.get_clip_status()
+                        if is_native_clip_done(clip_st, expected_clip_path=expected_clip_path):
+                            final_status_resp = clip_st
+                            break
+                else:
+                    # Attempt #2 (#231): solve `(R)` ignition ring using proven pure-red JS `qte_lockpick`
+                    api.release_control()
+                    lp_scripts = resolve_scripts_for_entry("qte_lockpick")
+                    lp_res = api.load_fsm(
+                        scripts=lp_scripts,
+                        entry_skill="qte_lockpick",
+                        entry_cfg={"exitOnInVehicle": False, "maxSweepSec": 5.5},
+                        active=True,
+                        dry_run=False,
+                    )
+                    if lp_res.get("ok"):
+                        try:
+                            api.action("start_ai")
+                        except Exception:
+                            pass
+                    mode_counts["r_ring_qte_lockpick"] += 1
+                    frame_res = None
+                    if capture_event_frames:
+                        snap_path = (clip_dir / f"event_r_ring_lockpick_{hotwire_attempts}.jpg") if clip_dir else None
+                        frame_res = api.capture_frame_jpeg(snap_path)
+                    events.append({
+                        "type": "r_ring_qte_lockpick",
+                        "attempt": hotwire_attempts,
+                        "tSec": elapsed,
+                        "s1State": s1,
+                        "motionEma": round(motion, 3),
+                        "fsmOk": bool(lp_res.get("ok")),
+                        "frame": frame_res,
+                    })
+                    lp_end = time.monotonic() + min(5.5, max(0.1, deadline - time.monotonic()))
+                    while lp_res.get("ok") and time.monotonic() < lp_end:
+                        time.sleep(min(0.25, max(0.02, lp_end - time.monotonic())))
+                        clip_st = api.get_clip_status()
+                        if is_native_clip_done(clip_st, expected_clip_path=expected_clip_path):
+                            final_status_resp = clip_st
+                            break
+                        cur_st = api.get_status()
+                        fsm_info = cur_st.get("minimalFSM") if isinstance(cur_st.get("minimalFSM"), dict) else {}
+                        if float(cur_st.get("motionEma", 0.0) or 0.0) >= 2.2:
+                            ever_moved_in_vehicle = True
+                            break
+                        if fsm_info and not fsm_info.get("active", True):
+                            break
+                    api.stop_fsm()
+                    try:
+                        api.action("stop_ai")
+                    except Exception:
+                        pass
+                    if final_status_resp is None:
+                        api.post_control({"r2": 0.50, "duration": 0.40, "mode": "replace"})
+                        control_sent += 1
+
+                if final_status_resp is not None:
+                    break
+                last_tick_ts = time.monotonic()
+                continue
+
             if (
                 loop_start >= arrival_grace_until
                 and s1 not in NON_DRIVING_STUCK_EXEMPT_STATES
@@ -1474,6 +1682,24 @@ def run_gps_drive(
                     and recoveries < int(max_recoveries)
                 )
                 if can_recover:
+                    # If 2 circle-mash hotwires + 1 reverse unstuck STILL never got motion >= 2.2, abort early!
+                    if not ever_moved_in_vehicle and hotwire_attempts >= 2 and recoveries >= 1:
+                        api.release_control()
+                        frame_res = None
+                        if capture_event_frames:
+                            snap_path = (clip_dir / f"event_engine_not_started_t{elapsed:.1f}s.jpg") if clip_dir else None
+                            frame_res = api.capture_frame_jpeg(snap_path)
+                        events.append({
+                            "type": "engine_not_started_abort",
+                            "tSec": elapsed,
+                            "s1State": s1,
+                            "motionEma": round(motion, 3),
+                            "hotwireAttempts": hotwire_attempts,
+                            "frame": frame_res,
+                        })
+                        stopped_early_reason = "engine_not_started"
+                        final_status_resp = api.stop_clip_record()
+                        break
                     steer, rec_steps = build_stuck_recovery_steps(recoveries, upper_hood_lcr=hood_list)
                     ctrl_res = api.post_control({"steps": rec_steps, "mode": "replace"})
                     control_sent += 1
@@ -1527,6 +1753,7 @@ def run_gps_drive(
                 base_throttle=base_throttle,
                 nav_weight=nav_weight,
                 road_weight=road_weight,
+                lane_offset=lane_offset,
                 steer_alpha=steer_alpha,
                 step_duration=step_dur,
             )
@@ -1590,6 +1817,8 @@ def run_gps_drive(
         "arrivalCount": arrival_count,
         "evTrapDetected": ev_trap_detected,
         "evTrapMatch": ev_trap_match or None,
+        "lowFuelDetected": low_fuel_detected,
+        "hotwireAttempts": hotwire_attempts,
         "stuckRecoveries": recoveries,
         "stoppedEarlyReason": stopped_early_reason or None,
         "gpsSummary": gps_summary,
@@ -2043,6 +2272,25 @@ def run_self_test() -> int:
             assert format_named_mp4_filename(cl["clip"]["clipPath"], label="closed_loop_pns_test") == Path(cl["namedMp4Path"]).name
 
             # 5) gps-drive pure control law + live mock closed-loop test (10 Hz /api/control + stuck + arrival + menu!)
+            # Right-hand lane centering: roadCenterX=-0.20 in right lane must drive straight (~0.0), NOT left into oncoming!
+            ctrl_lane, tag_lane = compute_gps_drive_control({
+                "gpsDetected": False, "hasRoad": True, "roadCenterX": -0.20,
+                "upperHoodLCR": [0.8, 0.8, 0.8], "motionEma": 4.0,
+            })
+            assert tag_lane == "road_only" and abs(ctrl_lane["lx"]) <= 0.02, f"expected straight in right lane, got {ctrl_lane}"
+            # OCR turn-by-turn banner (`右轉 80 英尺` -> RIGHT, `左轉 60 英尺` -> LEFT) + fuel warning
+            ctrl_ocr_r, tag_ocr_r = compute_gps_drive_control({
+                "gpsDetected": True, "navSteerAux": 0.1, "hasRoad": True, "roadCenterX": -0.25,
+                "v3LiveOCRSample": ["右轉 80 英尺", "燃料即將耗盡"], "motionEma": 3.0,
+            })
+            assert tag_ocr_r == "ocr_turn_right" and ctrl_ocr_r["lx"] > 0.30
+            _, _, fuel_flag = parse_turn_banner_ocr({"v3LiveOCRSample": ["燃料即將耗盡"]})
+            assert fuel_flag is True
+            ctrl_ocr_l, tag_ocr_l = compute_gps_drive_control({
+                "gpsDetected": True, "navSteerAux": -0.1, "hasRoad": True, "roadCenterX": 0.2,
+                "v3LiveOCRSample": ["左轉 60 英尺"], "motionEma": 3.0,
+            })
+            assert tag_ocr_l == "ocr_turn_left" and ctrl_ocr_l["lx"] < -0.30
             ctrl_turn, tag_turn = compute_gps_drive_control({
                 "gpsDetected": True, "hasGpsAux": True, "navSteerAux": 0.78,
                 "hasRoad": True, "roadCenterX": -0.10, "upperHoodLCR": [0.8, 0.8, 0.8],
@@ -2079,18 +2327,43 @@ def run_self_test() -> int:
             )
             assert gd_abort["ok"] is True and gd_abort["stoppedEarlyReason"] == "on_foot_watchdog_abort"
             assert any(e["type"] == "on_foot_watchdog_abort" for e in gd_abort["events"])
+
+            # 5c) Post-ejection watchdog (#209): started in_vehicle, then yanked onto asphalt (on_foot, motion<2.0) -> aborts!
+            state.status_script = [
+                {"s1State": "in_vehicle", "motionEma": 2.5},
+                {"s1State": "in_vehicle", "motionEma": 2.8},
+                {"s1State": "on_foot", "motionEma": 0.4},
+            ]
+            state.status_idx = 0
+            gd_eject = run_gps_drive(
+                api,
+                duration=2.5,
+                fps=30,
+                label="ejected_watchdog_abort_test",
+                hz=15.0,
+                assume_in_vehicle=False,
+                max_consecutive_on_foot_sec=0.18,
+                capture_event_frames=True,
+            )
+            assert gd_eject["ok"] is True and gd_eject["stoppedEarlyReason"] == "ejected_on_foot_abort"
+            assert any(e["type"] == "ejected_on_foot_abort" for e in gd_eject["events"])
             state.status_script = []
+
+            # Verify build_k3_circle_mash_steps() emits rapid circle taps + throttle kick
+            hw_seq = build_k3_circle_mash_steps(10)
+            assert sum(1 for s in hw_seq if s.get("buttons") == ["circle"]) == 10
+            assert hw_seq[-1].get("r2", 0) >= 0.45
 
             state.scenario_mode = "closed_loop_stuck_then_menu"
             state.closed_loop_recovered = False
             state.closed_loop_polls_after_recovery = 0
             gd = run_gps_drive(
                 api,
-                duration=3.5,
+                duration=4.5,
                 fps=30,
                 label="gps_drive_pns_test",
                 hz=15.0,
-                stuck_threshold=0.30,
+                stuck_threshold=2.0,
                 stuck_sec=0.14,
                 recovery_cooldown=0.20,
                 max_recoveries=2,
@@ -2102,7 +2375,7 @@ def run_self_test() -> int:
             )
             assert gd["ok"] is True and gd["command"] == "gps-drive"
             assert gd["controlCalls"] >= 3
-            assert gd["stuckRecoveries"] == 1
+            assert (gd["hotwireAttempts"] + gd["stuckRecoveries"]) >= 1
             assert gd["arrivalDetected"] is True and gd["arrivalCount"] == 1
             assert gd["menuDetected"] is True and gd["stoppedEarlyReason"] == "menu_detected"
             assert gd["namedMp4Path"] and Path(gd["namedMp4Path"]).exists()
@@ -2307,12 +2580,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gd.add_argument("--label", default="gps_drive_pns", help="Clip meaning label (default: gps_drive_pns)")
     p_gd.add_argument("--hz", type=float, default=10.0, help="Closed-loop control frequency Hz (default: 10.0)")
     p_gd.add_argument("--throttle", type=float, default=0.58, help="Base R2 cruise throttle [0.25..0.90] (default: 0.58)")
-    p_gd.add_argument("--nav-weight", type=float, default=0.72, help="Weight for navSteerAux GPS steering (default: 0.72)")
-    p_gd.add_argument("--road-weight", type=float, default=0.35, help="Weight for roadCenterX lane centering (default: 0.35)")
+    p_gd.add_argument("--nav-weight", type=float, default=0.85, help="Weight for tanh(navSteerAux) GPS steering (default: 0.85)")
+    p_gd.add_argument("--road-weight", type=float, default=0.25, help="Weight for right-lane-corrected roadCenterX (default: 0.25)")
+    p_gd.add_argument("--lane-offset", type=float, default=0.20, help="Right-hand traffic lane offset added to roadCenterX (default: 0.20)")
     p_gd.add_argument("--steer-alpha", type=float, default=0.55, help="Steering EMA smoothing alpha [0.1..1.0] (default: 0.55)")
     p_gd.add_argument("--sample-mode", choices=["positive", "negative", "audit"], default="positive")
     p_gd.add_argument("--goal", default="", help="Optional S2 goal to set via POST /api/v3/goal")
-    p_gd.add_argument("--stuck-threshold", type=float, default=0.30, help="motionEma threshold for stuck detection (default: 0.30)")
+    p_gd.add_argument("--stuck-threshold", type=float, default=2.0, help="motionEma threshold for stuck/burnout detection (default: 2.0)")
     p_gd.add_argument("--stuck-sec", type=float, default=2.5, help="Continuous low-motion seconds before reverse unstuck (default: 2.5)")
     p_gd.add_argument("--recovery-cooldown", type=float, default=5.5, help="Cooldown seconds between recoveries (default: 5.5)")
     p_gd.add_argument("--max-recoveries", type=int, default=6, help="Max stuck recovery maneuvers per run (default: 6)")
@@ -2325,6 +2599,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gd.add_argument("--no-abort-on-ev-trap", action="store_true", help="Do NOT abort if OCR detects anti-theft EV trap (□ 爬出)")
     p_gd.add_argument("--assume-in-vehicle", "--allow-on-foot", dest="assume_in_vehicle", action="store_true", help="Allow starting even if s1State != in_vehicle (ONLY after visually confirming seated in car via /api/frame.jpg)")
     p_gd.add_argument("--max-on-foot-without-vehicle-sec", type=float, default=10.0, help="Auto-abort if s1 stays on_foot this many seconds without ever seeing in_vehicle (default: 10.0, 0=disable)")
+    p_gd.add_argument("--max-consecutive-on-foot-sec", type=float, default=8.0, help="Post-ejection watchdog: auto-abort if s1 stays on_foot with motionEma<2.0 this many seconds even after in_vehicle (default: 8.0, 0=disable)")
     p_gd.add_argument("--no-event-frames", action="store_true", help="Skip /api/frame.jpg snapshots")
     p_gd.add_argument("--no-reconnect", action="store_true", help="Do not auto-reconnect if connected == false")
 
@@ -2427,6 +2702,7 @@ def main() -> int:
             base_throttle=args.throttle,
             nav_weight=args.nav_weight,
             road_weight=args.road_weight,
+            lane_offset=args.lane_offset,
             steer_alpha=args.steer_alpha,
             sample_mode=args.sample_mode,
             goal=args.goal,
@@ -2443,6 +2719,7 @@ def main() -> int:
             abort_on_ev_trap=not args.no_abort_on_ev_trap,
             assume_in_vehicle=args.assume_in_vehicle,
             max_on_foot_without_vehicle_sec=args.max_on_foot_without_vehicle_sec,
+            max_consecutive_on_foot_sec=args.max_consecutive_on_foot_sec,
             capture_event_frames=not args.no_event_frames,
             auto_reconnect=not args.no_reconnect,
         )
