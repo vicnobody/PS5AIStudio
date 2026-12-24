@@ -307,6 +307,11 @@ public enum WebControllerHelpDocs {
         | `rawActConf` | `number` | Uncalibrated neural `act_conf` in `[0..1]` |
         | `oodConf` | `number` | World-model latent-surprise OOD confidence in `[0..1]` |
         | `rawNeuralRiskProb` | `number` | Raw neural `risk_prob_cal` head output in `[0..1]` |
+        | `egoSpeed` | `number` | V3.3 normalized forward ego speed from `ego_speed[0]` (`sigmoid` in `(0, 1)`; `0` = stopped, `~0.4–0.6` = cruise, `~0.95` = highway; fallback `0.0` on V3.0/V3.1) |
+        | `closingRateC` | `number` | V3.3 center-sector depth closing rate from `ego_speed[1]` (`tanh` in `(-1, 1)`, supervised by `depthCue6[4]`; `+` approaching, `-` receding; fallback `0.0` on V3.0/V3.1) |
+        | `depthCue6` | `number[6]` | V3.3 6D upper-hood inverse-depth cue `[uL, uC, uR, duL, duC, duR]`: `u*` in `[0, 1]` are stride-1 85th-pct raw inverse depth (larger = closer) on `y=[43..79)`, `x=[38..97)/[97..159)/[159..218)`; `du*` in `[-1, 1]` are causal `clamp((u - prevU)/clamp(dt, 0.015, 0.35), -3, 3)/3` (`[0,0,0]` on first frame/reset; fallback `[0,0,0,0,0,0]` on V3.0/V3.1) |
+        | `flowMagMean` | `number` | V3.3 mean optical-flow magnitude across `flow_1f [1, 2, 18, 32]` (`mean(sqrt(u^2 + v^2))` over 576 cells, unitless `grid_sample [-1, 1]` displacement/step, `>= 0`; fallback `0.0` on V3.0/V3.1) |
+        | `modelVersion` | `string` | Active World Model version tag (e.g. `"V3.3-FlowWarp-PhysRisk"`, `"V3.1-EgoMemory-RoPE"`, `"V3-EgoMemory-RoPE"`, or `"V2.2-Final"`) |
         | `mlAct` | `object` | Current V3 neural policy suggestion `{ lx, ly, rx, ry, r2, l2, buttons, tag }` (passthrough default) |
 
         ## `yield action` Schema (Return Object from `yield { ... }`)
@@ -347,6 +352,11 @@ public enum WebControllerHelpDocs {
                 "rawActConf": "number (raw neural act_conf in [0..1])",
                 "oodConf": "number (world-model latent-surprise OOD confidence in [0..1])",
                 "rawNeuralRiskProb": "number (raw neural risk_prob_cal in [0..1])",
+                "egoSpeed": "number (V3.3 normalized forward ego speed from ego_speed[0], sigmoid in (0, 1): 0=stopped, ~0.4-0.6=cruise, ~0.95=highway; fallback 0.0 on V3.0/V3.1)",
+                "closingRateC": "number (V3.3 center-sector closing rate from ego_speed[1], tanh in (-1, 1), supervised by depthCue6[4]: + approaching, - receding; fallback 0.0 on V3.0/V3.1)",
+                "depthCue6": "number[6] (V3.3 [uL, uC, uR, duL, duC, duR]: u* in [0, 1] stride-1 p85 raw inverse depth on y=[43,79), x=[38,97)/[97,159)/[159,218) larger=closer; du* in [-1, 1] causal clamp((u-prevU)/clamp(dt,0.015,0.35), -3, 3)/3, 0 on first frame/reset; fallback [0,0,0,0,0,0] on V3.0/V3.1)",
+                "flowMagMean": "number (V3.3 mean sqrt(u^2+v^2) optical-flow magnitude across flow_1f [1,2,18,32] 576 cells, unitless normalized [-1,1] grid displacement/step >= 0; fallback 0.0 on V3.0/V3.1)",
+                "modelVersion": "string (active World Model version tag, e.g. 'V3.3-FlowWarp-PhysRisk', 'V3.1-EgoMemory-RoPE', 'V3-EgoMemory-RoPE', or 'V2.2-Final')",
                 "mlAct": "object { lx, ly, rx, ry, r2, l2, buttons, tag }"
             ],
             "yieldActionSchema": [
@@ -374,7 +384,7 @@ public enum WebControllerHelpDocs {
         """
         # PS5 AI Studio — Status, Vision & Session API (`GET /help/status`)
 
-        - `GET /api/v3/status` — Live V3 telemetry (`connected`, `streamFPS`, `s1State`, `motionEma`, `aneMs`, `vlmAssistEnabled`, `minimalFSM`, `watchdogK1K5`, `v3LiveOCRSample`).
+        - `GET /api/v3/status` — Live V3 telemetry (`connected`, `streamFPS`, `modelVersion`, `s1State`, `motionEma`, `aneMs`, `visionMs`, `wmMs`, `egoSpeed`, `closingRateC`, `depthCue6`, `flowMagMean`, `rawNeuralRiskProb`, `vlmAssistEnabled`, `minimalFSM`, `watchdogK1K5`, `v3LiveOCRSample`).
         - `GET /api/v3/config` / `POST /api/v3/config` — Read/update `{"vlmAssistEnabled": false, "vlmMapAndSellOnly": true, "intentStageLockEnabled": true}`.
         - `GET /api/v3/rules` / `POST /api/v3/rules` — Inspect or toggle V3 Rule Engine slots (`active` / `shadow` / `off`).
         - `POST /api/v3/goal` — Update S2 intent planner mission goal (`{"goal": "..."}`).

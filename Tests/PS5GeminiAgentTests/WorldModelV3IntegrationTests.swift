@@ -3,7 +3,9 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 import ImageIO
+#if canImport(XCTest)
 import XCTest
+#endif
 @testable import PS5GeminiAgent
 
 final class WorldModelV3IntegrationTests: XCTestCase {
@@ -51,13 +53,14 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         let v3Vis = FileManager.default.fileExists(atPath: preferredVis.path) ? preferredVis : legacyVis
         try XCTSkipUnless(FileManager.default.fileExists(atPath: v3Vis.path), "V3 mlmodelc not present")
 
+        let expectedBundle = WorldModelV3Pipeline.resolveModelBundle(projectDir: projectDir)
         let pipe = WorldModelV3Pipeline()
         pipe.preferredComputeUnits = .cpuAndNeuralEngine
         try pipe.loadSyncIfNeeded(projectDir: projectDir)
 
         XCTAssertTrue(pipe.isLoaded, "V3 models should load cleanly")
-        XCTAssertTrue(pipe.isV3ModelLoaded, "Pipeline should auto-detect and load V3 EgoMemory+RoPE models")
-        XCTAssertEqual(pipe.modelVersionTag, "V3-EgoMemory-RoPE")
+        XCTAssertTrue(pipe.isV3ModelLoaded, "Pipeline should auto-detect and load V3/V3.3 architecture models")
+        XCTAssertEqual(pipe.modelVersionTag, expectedBundle.modelVersion)
         pipe.setGoal("steal_and_sell_car")
 
         var aneTimes: [Double] = []
@@ -82,6 +85,10 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             XCTAssertTrue(out.valid, "Step \(i) must produce valid V3 output")
             XCTAssertFalse(out.s0.rawLx.isNaN || out.s0.rawR2.isNaN, "S0 controls must be finite")
             XCTAssertFalse(out.s0.memHitProb.isNaN || out.s0.stageDoneProb.isNaN, "V3 memory/stage heads must be finite")
+            XCTAssertTrue(out.egoSpeed.isFinite && out.closingRateC.isFinite && out.flowMagMean.isFinite, "V3.3 egoSpeed/closingRateC/flowMagMean must be finite")
+            XCTAssertEqual(out.depthCue6.count, 6, "depthCue6 must always have 6 elements")
+            XCTAssertTrue(out.depthCue6.allSatisfy(\.isFinite), "depthCue6 elements must all be finite")
+            XCTAssertEqual(out.modelVersion, expectedBundle.modelVersion)
             XCTAssertEqual(out.s0.memTargetBearing.count, 2)
             XCTAssertEqual(out.s0.camPose.count, 3)
             if i >= 5 {
@@ -113,8 +120,16 @@ final class WorldModelV3IntegrationTests: XCTestCase {
                      lastOut.s2.activeNode.id))
 
         let status = pipe.statusDictionary()
-        XCTAssertEqual(status["modelVersion"] as? String, "V3-EgoMemory-RoPE")
+        XCTAssertEqual(status["modelVersion"] as? String, expectedBundle.modelVersion)
         XCTAssertEqual(status["isV3"] as? Bool, true)
+        XCTAssertTrue((status["egoSpeed"] as? Double)?.isFinite == true)
+        XCTAssertTrue((status["closingRateC"] as? Double)?.isFinite == true)
+        XCTAssertTrue((status["flowMagMean"] as? Double)?.isFinite == true)
+        XCTAssertEqual((status["depthCue6"] as? [Double])?.count, 6)
+        XCTAssertTrue((status["depthCue6"] as? [Double])?.allSatisfy(\.isFinite) == true)
+        XCTAssertTrue((status["rawNeuralRiskProb"] as? Double)?.isFinite == true)
+        XCTAssertTrue((status["visionMs"] as? Double)?.isFinite == true)
+        XCTAssertTrue((status["wmMs"] as? Double)?.isFinite == true)
         XCTAssertEqual(status["vlmAssistEnabled"] as? Bool, true)
         XCTAssertEqual(status["vlmMapAndSellOnly"] as? Bool, true)
         XCTAssertEqual(status["intentStageLockEnabled"] as? Bool, true)

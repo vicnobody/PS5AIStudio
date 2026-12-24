@@ -1549,6 +1549,11 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
     public let memHitProb: Double
     public let stageDoneProb: Double
     public let camPose: [Double]
+    /// V3.3 Flow-Warp + 11D Exogenous PhysRisk telemetry outputs (`ego_speed [1, 2]`, `depth_cue [1, 6]`, `flow_1f [1, 2, 18, 32]`).
+    public let egoSpeed: Double
+    public let closingRateC: Double
+    public let depthCue6: [Double]
+    public let flowMagMean: Double
 
     public init(
         valid: Bool,
@@ -1562,7 +1567,11 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
         stageDoneProb: Double = 0.0,
         camPose: [Double] = [0.0, 0.4, 0.0],
         rawActConf: Double? = nil,
-        rawNeuralRiskProb: Double? = nil
+        rawNeuralRiskProb: Double? = nil,
+        egoSpeed: Double = 0.0,
+        closingRateC: Double = 0.0,
+        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        flowMagMean: Double = 0.0
     ) {
         self.valid = valid
         self.rawLx = rawLx; self.rawLy = rawLy; self.rawRx = rawRx; self.rawRy = rawRy
@@ -1578,6 +1587,12 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
         self.memHitProb = memHitProb
         self.stageDoneProb = stageDoneProb
         self.camPose = camPose
+        self.egoSpeed = egoSpeed.isFinite ? egoSpeed : 0.0
+        self.closingRateC = closingRateC.isFinite ? closingRateC : 0.0
+        self.depthCue6 = depthCue6.count == 6
+            ? depthCue6.map { $0.isFinite ? $0 : 0.0 }
+            : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self.flowMagMean = flowMagMean.isFinite ? flowMagMean : 0.0
     }
 
     public static let empty = V3S0PolicyOutput(
@@ -1622,6 +1637,13 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let timestampSec: Double
     public let v3: V3TelemetrySnapshot
     public let ruleAudit: V3RuleAuditSnapshot
+    public let modelVersion: String
+
+    /// Convenience forwarding accessors for V3.3 exogenous physics telemetry (`s0`).
+    public var egoSpeed: Double { s0.egoSpeed }
+    public var closingRateC: Double { s0.closingRateC }
+    public var depthCue6: [Double] { s0.depthCue6 }
+    public var flowMagMean: Double { s0.flowMagMean }
 
     public init(
         valid: Bool,
@@ -1642,7 +1664,8 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         explanationZh: String,
         timestampSec: Double,
         v3: V3TelemetrySnapshot = .empty,
-        ruleAudit: V3RuleAuditSnapshot = .mlOnly
+        ruleAudit: V3RuleAuditSnapshot = .mlOnly,
+        modelVersion: String = ""
     ) {
         self.valid = valid
         self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -1661,6 +1684,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         self.timestampSec = timestampSec
         self.v3 = v3
         self.ruleAudit = ruleAudit
+        self.modelVersion = modelVersion
     }
 
     public static let empty = V3PipelineOutput(
@@ -2427,9 +2451,35 @@ public final class V3RolloutRecorder: @unchecked Sendable {
 
 // MARK: - 5. Standalone V2.2-Final Local ML Decision Pipeline (S2 -> S1 -> S0 -> Hybrid FSM)
 
-/// Standalone Apple M4 ANE V2.2-Final Local ML Decision Pipeline:
-/// - **VisionV2_2_ConvNeXtFemto.mlmodelc** (288x512 RGB FP16 -> z_wm, sem, depth, det, clip, game_state13, qte4, nav_aux)
-/// - **WorldModelV2_2_CalibratedConf.mlmodelc** (8-frame causal temporal transformer -> act_cont, act_conf, btn_prob_cal, risk_prob_cal, stuck_logit, traj5, z_next_pred)
+/// Resolved CoreML model bundle selected by priority: V3.3 -> V3.1 -> V3.0 -> V2.2.
+public struct V3ResolvedModelBundle: Equatable, Sendable {
+    public let modelVersion: String
+    public let tier: String
+    public let isV3Architecture: Bool
+    public let visionURL: URL
+    public let worldModelURL: URL
+    public let intentBankURL: URL
+
+    public init(
+        modelVersion: String,
+        tier: String,
+        isV3Architecture: Bool,
+        visionURL: URL,
+        worldModelURL: URL,
+        intentBankURL: URL
+    ) {
+        self.modelVersion = modelVersion
+        self.tier = tier
+        self.isV3Architecture = isV3Architecture
+        self.visionURL = visionURL
+        self.worldModelURL = worldModelURL
+        self.intentBankURL = intentBankURL
+    }
+}
+
+/// Standalone Apple M4 ANE V3.3 / V3.1 / V3.0 / V2.2 Local ML Decision Pipeline:
+/// - **VisionV31_ConvNeXtFemto.mlmodelc** (288x512 RGB FP16 -> z_wm, sem, depth, det, clip, game_state13, qte4, nav_aux, cam_pose)
+/// - **WorldModelV33_FlowWarp_PhysRisk.mlmodelc** (8-frame causal RoPE + EgoMemory + Flow-Warp + 11D Exogenous PhysRisk -> act_cont, act_conf, btn_prob_cal, risk_prob_cal, stuck_logit, traj5, z_next_pred, flow_1f, mem_target_bearing, mem_hit_prob, stage_done_prob, ego_speed)
 /// - **S2 Intent Chain Planner + S1 State Judge + Hybrid Rule-Based FSM Arbiter + V3RolloutRecorder**
 /// Zero dependency on legacy DepthAnythingV2 / YOLO / CLIP / CleanSellCarController / V1 WorldModelS0Driver!
 public final class WorldModelV3Pipeline: @unchecked Sendable {
@@ -2465,6 +2515,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var visionModel: MLModel? = nil
     private var worldModel: MLModel? = nil
     private var isV3ModelLoadedFlag: Bool = false
+    private var loadedModelVersionTag: String = "V2.2-Final"
+    private var wmExpectsDepthCueFlag: Bool = false
+    private var wmDepthCueDataType: MLMultiArrayDataType = .float16
     private var intentBank: [String: [Float16]] = [:]
     private var isLoadingFlag: Bool = false
     private var loadErrorMsg: String? = nil
@@ -2498,6 +2551,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var cachedDnArr: MLMultiArray? = nil
     private var cachedObjMemSlots: MLMultiArray? = nil
     private var cachedObjMemMask: MLMultiArray? = nil
+    private var cachedDepthCueArr: MLMultiArray? = nil
+    /// Causal previous-frame 3-sector upper-hood inverse depth p85 `[uL, uC, uR]` for V3.3 `depth_cue [1, 6]`.
+    private var prevDepthCueU3: [Double]? = nil
+    private var prevDepthCueTs: TimeInterval = 0.0
 
     /// Exact V3 Continuous-Time RoPE angular frequencies (`models_v3.py` line 168: logspace(0.5 Hz .. 16.0 Hz, 32) * 2π).
     private static let ropeAngFreqs32: [Double] = (0..<32).map { i in
@@ -2626,14 +2683,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     }
 
     public var modelVersionTag: String {
-        lock.withLock { isV3ModelLoadedFlag ? "V3-EgoMemory-RoPE" : "V2.2-Final" }
+        lock.withLock { loadedModelVersionTag }
+    }
+
+    public var wmExpectsDepthCue: Bool {
+        lock.withLock { wmExpectsDepthCueFlag }
     }
 
     public var statusSummary: String {
         lock.withLock {
             if visionModel != nil && worldModel != nil {
-                let tag = isV3ModelLoadedFlag ? "V3" : "V2.2"
-                return "ready [\(tag)] (\(intentBank.count) intents)"
+                return "ready [\(loadedModelVersionTag)] (\(intentBank.count) intents)"
             }
             if isLoadingFlag { return "loading V3 CoreML..." }
             if let err = loadErrorMsg { return "error: \(err)" }
@@ -2740,37 +2800,125 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
     }
 
-    private func loadModelsInternal(projectDir: String) throws {
+    /// Resolves CoreML model directory & filenames by priority:
+    /// 1. V3.3 (`world_model/v33_trained/coreml_v33/`): `VisionV31_ConvNeXtFemto.mlmodelc` + `WorldModelV33_FlowWarp_PhysRisk.mlmodelc`
+    /// 2. V3.1 (`world_model/v31_trained/coreml_v31/`): `VisionV31_ConvNeXtFemto.mlmodelc` + V3.1/V3 WM `.mlmodelc`
+    /// 3. V3.0 (`world_model/v3_trained/coreml_v3/`): `VisionV3_ConvNeXtFemto.mlmodelc` + `WorldModelV3_EgoMemory_RoPE.mlmodelc`
+    /// 4. V2.2 legacy (`world_model/v2_1_trained/coreml_v2_2/`): `VisionV2_2_ConvNeXtFemto.mlmodelc` + `WorldModelV2_2_CalibratedConf.mlmodelc`
+    public static func resolveModelBundle(projectDir: String) -> V3ResolvedModelBundle {
         let fm = FileManager.default
-        let projURL = URL(fileURLWithPath: projectDir)
-        let v3PreferredBase = projURL.appendingPathComponent("world_model/v3_trained/coreml_v3", isDirectory: true)
-        let v3FallbackBase = projURL.appendingPathComponent("world_model_v1/v3_trained/coreml_v3", isDirectory: true)
-        let v3Base = fm.fileExists(atPath: v3PreferredBase.path) ? v3PreferredBase : v3FallbackBase
-        let v3VisURL = v3Base.appendingPathComponent("VisionV3_ConvNeXtFemto.mlmodelc", isDirectory: true)
-        let v3WmURL = v3Base.appendingPathComponent("WorldModelV3_EgoMemory_RoPE.mlmodelc", isDirectory: true)
+        let projURL = URL(fileURLWithPath: projectDir, isDirectory: true)
 
-        let legacyPreferredBase = projURL.appendingPathComponent("world_model/v2_1_trained/coreml_v2_2", isDirectory: true)
-        let legacyFallbackBase = projURL.appendingPathComponent("world_model_v1/v2_1_trained/coreml_v2_2", isDirectory: true)
-        let legacyBase = fm.fileExists(atPath: legacyPreferredBase.path) ? legacyPreferredBase : legacyFallbackBase
-        let legacyVisURL = legacyBase.appendingPathComponent("VisionV2_2_ConvNeXtFemto.mlmodelc", isDirectory: true)
-        let legacyWmURL = legacyBase.appendingPathComponent("WorldModelV2_2_CalibratedConf.mlmodelc", isDirectory: true)
+        func preferredBase(_ relSubpath: String) -> URL {
+            let primary = projURL.appendingPathComponent("world_model/\(relSubpath)", isDirectory: true)
+            let legacy = projURL.appendingPathComponent("world_model_v1/\(relSubpath)", isDirectory: true)
+            return fm.fileExists(atPath: primary.path) ? primary : legacy
+        }
 
-        let useV3 = fm.fileExists(atPath: v3VisURL.path) && fm.fileExists(atPath: v3WmURL.path)
-        let visURL = useV3 ? v3VisURL : legacyVisURL
-        let wmURL = useV3 ? v3WmURL : legacyWmURL
-        let v3BankURL = v3Base.appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
-        let legacyBankURL = legacyBase.appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
-        let bankURL = fm.fileExists(atPath: v3BankURL.path) ? v3BankURL : legacyBankURL
+        func resolveIntentBank(in bases: [URL]) -> URL {
+            for base in bases {
+                let candidate = base.appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
+                if fm.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+            return bases[0].appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
+        }
+
+        let v33Base = preferredBase("v33_trained/coreml_v33")
+        let v31Base = preferredBase("v31_trained/coreml_v31")
+        let v30Base = preferredBase("v3_trained/coreml_v3")
+        let v22Base = preferredBase("v2_1_trained/coreml_v2_2")
+
+        // Priority 1: V3.3 Flow-Warp + 11D Exogenous PhysRisk
+        let v33Vis = v33Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        let v33Wm = v33Base.appendingPathComponent("WorldModelV33_FlowWarp_PhysRisk.mlmodelc", isDirectory: true)
+        if fm.fileExists(atPath: v33Vis.path) && fm.fileExists(atPath: v33Wm.path) {
+            return V3ResolvedModelBundle(
+                modelVersion: "V3.3-FlowWarp-PhysRisk",
+                tier: "v3.3",
+                isV3Architecture: true,
+                visionURL: v33Vis,
+                worldModelURL: v33Wm,
+                intentBankURL: resolveIntentBank(in: [v33Base, v31Base, v30Base, v22Base])
+            )
+        }
+
+        // Priority 2: V3.1 fallback
+        let v31Vis = v31Base.appendingPathComponent("VisionV31_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        if fm.fileExists(atPath: v31Vis.path) {
+            let preferredV31WmNames = [
+                "WorldModelV31_EgoMemory_RoPE.mlmodelc",
+                "WorldModelV31_FlowWarp.mlmodelc",
+                "WorldModelV3_EgoMemory_RoPE.mlmodelc"
+            ]
+            var v31Wm: URL? = nil
+            for name in preferredV31WmNames {
+                let cand = v31Base.appendingPathComponent(name, isDirectory: true)
+                if fm.fileExists(atPath: cand.path) {
+                    v31Wm = cand
+                    break
+                }
+            }
+            if v31Wm == nil, let entries = try? fm.contentsOfDirectory(atPath: v31Base.path) {
+                if let match = entries.sorted().first(where: { $0.hasPrefix("WorldModelV31") && $0.hasSuffix(".mlmodelc") }) {
+                    v31Wm = v31Base.appendingPathComponent(match, isDirectory: true)
+                }
+            }
+            if let v31Wm {
+                return V3ResolvedModelBundle(
+                    modelVersion: "V3.1-EgoMemory-RoPE",
+                    tier: "v3.1",
+                    isV3Architecture: true,
+                    visionURL: v31Vis,
+                    worldModelURL: v31Wm,
+                    intentBankURL: resolveIntentBank(in: [v31Base, v30Base, v22Base])
+                )
+            }
+        }
+
+        // Priority 3: V3.0 fallback (preserved intact)
+        let v30Vis = v30Base.appendingPathComponent("VisionV3_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        let v30Wm = v30Base.appendingPathComponent("WorldModelV3_EgoMemory_RoPE.mlmodelc", isDirectory: true)
+        if fm.fileExists(atPath: v30Vis.path) && fm.fileExists(atPath: v30Wm.path) {
+            return V3ResolvedModelBundle(
+                modelVersion: "V3-EgoMemory-RoPE",
+                tier: "v3.0",
+                isV3Architecture: true,
+                visionURL: v30Vis,
+                worldModelURL: v30Wm,
+                intentBankURL: resolveIntentBank(in: [v30Base, v22Base])
+            )
+        }
+
+        // Priority 4: V2.2 legacy fallback (preserved intact)
+        let v22Vis = v22Base.appendingPathComponent("VisionV2_2_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        let v22Wm = v22Base.appendingPathComponent("WorldModelV2_2_CalibratedConf.mlmodelc", isDirectory: true)
+        return V3ResolvedModelBundle(
+            modelVersion: "V2.2-Final",
+            tier: "v2.2",
+            isV3Architecture: false,
+            visionURL: v22Vis,
+            worldModelURL: v22Wm,
+            intentBankURL: resolveIntentBank(in: [v22Base])
+        )
+    }
+
+    private func loadModelsInternal(projectDir: String) throws {
+        let resolved = Self.resolveModelBundle(projectDir: projectDir)
 
         let cfg = MLModelConfiguration()
         let selectedUnits = lock.withLock { computeUnitsConfig }
         cfg.computeUnits = selectedUnits
 
-        let vis = try MLModel(contentsOf: visURL, configuration: cfg)
-        let wm = try MLModel(contentsOf: wmURL, configuration: cfg)
+        let vis = try MLModel(contentsOf: resolved.visionURL, configuration: cfg)
+        let wm = try MLModel(contentsOf: resolved.worldModelURL, configuration: cfg)
+        let depthCueDesc = wm.modelDescription.inputDescriptionsByName["depth_cue"]
+        let expectsDepthCue = (depthCueDesc != nil)
+        let depthCueType = depthCueDesc?.multiArrayConstraint?.dataType ?? .float16
 
         var parsedBank: [String: [Float16]] = [:]
-        if let data = try? Data(contentsOf: bankURL),
+        if let data = try? Data(contentsOf: resolved.intentBankURL),
            let raw = try? JSONSerialization.jsonObject(with: data) as? [String: [Double]] {
             for (k, vec) in raw where vec.count == 512 {
                 parsedBank[k] = vec.map { Float16($0) }
@@ -2783,16 +2931,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         lock.withLock {
             self.visionModel = vis
             self.worldModel = wm
-            self.isV3ModelLoadedFlag = useV3
+            self.isV3ModelLoadedFlag = resolved.isV3Architecture
+            self.loadedModelVersionTag = resolved.modelVersion
+            self.wmExpectsDepthCueFlag = expectsDepthCue
+            self.wmDepthCueDataType = depthCueType
+            self.cachedDepthCueArr = nil
             self.intentBank = parsedBank
             self.isLoadingFlag = false
             self.loadErrorMsg = nil
         }
-        if useV3 {
-            print("[WorldModelV3Pipeline] ✅ Loaded V3 VisionV3_ConvNeXtFemto + WorldModelV3_EgoMemory_RoPE (\(computeUnitsLabel), 0% GPU, \(parsedBank.count) intents)")
-        } else {
-            print("[WorldModelV3Pipeline] ✅ Loaded V2.2-Final ConvNeXtFemto + CalibratedConf WM (\(computeUnitsLabel), 0% GPU, \(parsedBank.count) intents)")
-        }
+        print("[WorldModelV3Pipeline] ✅ Loaded \(resolved.modelVersion) (\(resolved.visionURL.lastPathComponent) + \(resolved.worldModelURL.lastPathComponent), \(computeUnitsLabel), 0% GPU, depth_cue=\(expectsDepthCue), \(parsedBank.count) intents)")
     }
 
     public func setGoal(_ goalText: String) {
@@ -2805,6 +2953,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             ring.removeAll(keepingCapacity: true)
             lastExecAct16 = [Float](repeating: 0.0, count: 16)
             pendingZPreds.removeAll(keepingCapacity: true)
+            prevDepthCueU3 = nil
+            prevDepthCueTs = 0.0
             hasPrevGray = false
             prevMotionTs = 0.0
             motionEma = 0.0
@@ -3149,16 +3299,20 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 "lx": out.lx, "ly": out.ly, "rx": out.rx, "ry": out.ry,
                 "r2": out.r2, "l2": out.l2, "buttons": out.buttons, "activeKeys": out.activeKeys
             ],
-            "riskProbCal": out.s0.riskProbCal,
-            "rawNeuralRiskProb": out.s0.rawNeuralRiskProb,
-            "stuckProb": out.s0.stuckProb,
-            "actConf": out.s0.actConf,
-            "rawActConf": out.s0.rawActConf,
-            "oodConf": out.s0.oodConf,
-            "latentRmse": out.s0.latentRmse,
-            "aneMs": out.totalAneMs,
-            "visionMs": out.s1.visionMs,
-            "wmMs": out.s0.wmMs,
+            "riskProbCal": out.s0.riskProbCal.isFinite ? out.s0.riskProbCal : 0.0,
+            "rawNeuralRiskProb": out.s0.rawNeuralRiskProb.isFinite ? out.s0.rawNeuralRiskProb : 0.0,
+            "egoSpeed": out.s0.egoSpeed.isFinite ? out.s0.egoSpeed : 0.0,
+            "closingRateC": out.s0.closingRateC.isFinite ? out.s0.closingRateC : 0.0,
+            "depthCue6": out.s0.depthCue6.count == 6 ? out.s0.depthCue6.map { $0.isFinite ? $0 : 0.0 } : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "flowMagMean": out.s0.flowMagMean.isFinite ? out.s0.flowMagMean : 0.0,
+            "stuckProb": out.s0.stuckProb.isFinite ? out.s0.stuckProb : 0.0,
+            "actConf": out.s0.actConf.isFinite ? out.s0.actConf : 0.0,
+            "rawActConf": out.s0.rawActConf.isFinite ? out.s0.rawActConf : 0.0,
+            "oodConf": out.s0.oodConf.isFinite ? out.s0.oodConf : 1.0,
+            "latentRmse": out.s0.latentRmse.isFinite ? out.s0.latentRmse : 0.0,
+            "aneMs": out.totalAneMs.isFinite ? out.totalAneMs : 0.0,
+            "visionMs": out.s1.visionMs.isFinite ? out.s1.visionMs : 0.0,
+            "wmMs": out.s0.wmMs.isFinite ? out.s0.wmMs : 0.0,
             "liveInferenceFPS": liveInferenceFPS,
             "fsmOverride": out.fsmOverride,
             "safetyBrakeActive": out.safetyBrakeActive,
@@ -3205,7 +3359,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 "v3MemHitProb": out.s0.memHitProb,
                 "v3MemTargetBearing": out.s0.memTargetBearing,
                 "v3StageDoneProb": out.s0.stageDoneProb,
-                "v3CamPoseRaw": out.s0.camPose
+                "v3CamPoseRaw": out.s0.camPose,
+                "egoSpeed": out.s0.egoSpeed,
+                "closingRateC": out.s0.closingRateC,
+                "depthCue6": out.s0.depthCue6,
+                "flowMagMean": out.s0.flowMagMean,
+                "wmExpectsDepthCue": wmExpectsDepthCue
             ],
             "ruleAudit": [
                 "firedRules": out.ruleAudit.firedRules,
@@ -3429,7 +3588,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return (rmse, max(0.0, min(1.0, conf)))
         }
 
-        // 5. Run S0 WorldModel (V3 EgoMemory+RoPE or V2.2 fallback) with 0.5s-horizon resampled 8-frame causal ring!
+        // 5. Run S0 WorldModel (V3.3 FlowWarp+PhysRisk / V3.1 / V3.0 / V2.2) with 0.5s-horizon resampled 8-frame causal ring!
+        let depthCue6 = computeAndAdvanceDepthCue6(depthArr: depthArrNow, nowTs: nowTs)
         let tWm0 = CFAbsoluteTimeGetCurrent()
         let v3CamPitchNorm = max(-1.0, min(1.0, Double(v3Snap.camPitchEst) / 45.0))
         let v3LoopAlert = (abs(camSpinRateNow) > 0.65 || v3Snap.cameraSpinLoop || v3Snap.badLoop)
@@ -3442,7 +3602,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             camPitchNorm: v3CamPitchNorm,
             camSpinRate: camSpinRateNow,
             loopAlert: v3LoopAlert,
-            s2TargetClassIndex: s2TargetClsNow
+            s2TargetClassIndex: s2TargetClsNow,
+            depthCue6: depthCue6
         )
         guard let wmInputs,
               let wmProv = try? MLDictionaryFeatureProvider(dictionary: wmInputs),
@@ -3458,7 +3619,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             intentBankKey: intentBankKey,
             validFrames: validFrames,
             wmMs: wmMs,
-            camPose: visionCamPose3
+            camPose: visionCamPose3,
+            depthCue6: depthCue6
         )
 
         // Queue z_next_pred targeting `nowTs + 0.066s` for temporally exact OOD check at up to 60 FPS!
@@ -3588,7 +3750,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             totalAneMs: shadow.totalAneMs,
             rewardProxy: reward,
             explanationZh: "🎮 P0 人類手把接管中（已同步寫入 V3 DAgger/RL 軌跡）",
-            timestampSec: nowTs
+            timestampSec: nowTs,
+            modelVersion: shadow.modelVersion.isEmpty ? modelVersionTag : shadow.modelVersion
         )
 
         lock.withLock {
@@ -3666,19 +3829,21 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let raw = Self.readFloat16Array1D(cpArr, count: 3)
             return [max(-1.0, min(1.0, raw[0])), max(0.0, min(1.0, raw[1])), Self.sigmoid(raw[2])]
         }()
+        let shadowDepthArr = visOut.featureValue(for: "depth")?.multiArrayValue
         lock.withLock {
             let dtReal = lastPredictTs > 0 ? max(0.004, min(0.50, nowTs - lastPredictTs)) : 0.016
             let prevRx = Double(lastExecAct16[2])
             objectMemoryPool.stepYawAndExpire(rxNorm: prevRx, dtSec: dtReal, nowTs: nowTs)
             objectMemoryPool.ingestIfDue(
                 detections: s1.detections,
-                depthArr: visOut.featureValue(for: "depth")?.multiArrayValue,
+                depthArr: shadowDepthArr,
                 zFlat: zVec,
                 camPitchEst: 0.0,
                 s2TargetClassIndex: 0,
                 nowTs: nowTs
             )
         }
+        let shadowDepthCue6 = computeAndAdvanceDepthCue6(depthArr: shadowDepthArr, nowTs: nowTs)
         let tWm = CFAbsoluteTimeGetCurrent()
         let (wmIn, validFrames) = buildWorldModelInputs(
             zVec: zVec,
@@ -3689,7 +3854,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             camPitchNorm: 0.0,
             camSpinRate: 0.0,
             loopAlert: false,
-            s2TargetClassIndex: 0
+            s2TargetClassIndex: 0,
+            depthCue6: shadowDepthCue6
         )
         var s0 = V3S0PolicyOutput.empty
         if let wmIn,
@@ -3703,7 +3869,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 intentBankKey: intentKey,
                 validFrames: validFrames,
                 wmMs: wmMs,
-                camPose: shadowCamPose3
+                camPose: shadowCamPose3,
+                depthCue6: shadowDepthCue6
             )
             if let zn = wmOut.featureValue(for: "z_next_pred")?.multiArrayValue {
                 let zp = Self.readFloat16Array3D(zn, d0: Self.zCh, d1: Self.zH, d2: Self.zW)
@@ -3731,7 +3898,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             s2: s2, s1: s1, s0: s0, fsmOverride: "HUMAN_TAKEOVER",
             safetyBrakeActive: false, lowConfCaution: (s0.actConf < 0.78 || s0.oodConf < 0.55),
             needsVLMMenuAssist: false, humanTakeover: true, totalAneMs: totalMs,
-            rewardProxy: 0.0, explanationZh: "shadow", timestampSec: nowTs
+            rewardProxy: 0.0, explanationZh: "shadow", timestampSec: nowTs,
+            modelVersion: modelVersionTag
         )
     }
 
@@ -4178,6 +4346,261 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         )
     }
 
+    // MARK: - V3.3 Exact Exogenous Depth Cue (`depth_cue [1, 6]`) & Flow Magnitude Helpers
+
+    /// Linear-interpolated 85th percentile matching `np.percentile(patch, 85.0)` / `torch.quantile(patch, 0.85)`,
+    /// clamped to `[0.0, 1.0]` AFTER interpolation (`models_v32.py`).
+    private static func linearPercentile85Clamped(_ values: inout [Double]) -> Double {
+        guard !values.isEmpty else { return 0.0 }
+        values.sort()
+        let pos = 0.85 * Double(values.count - 1)
+        let lo = Int(floor(pos))
+        let hi = min(lo + 1, values.count - 1)
+        let frac = pos - Double(lo)
+        let p85 = values[lo] * (1.0 - frac) + values[hi] * frac
+        guard p85.isFinite else { return 0.0 }
+        return max(0.0, min(1.0, p85))
+    }
+
+    /// Extracts V3.3 exact 3-sector upper-hood inverse depth p85 `[uL, uC, uR]` from a flat row-major depth map (`[144 * 256]`),
+    /// matching `world_model/v3_pipeline/models_v32.py` (`y in [43, 79)`, `x in [38, 97) / [97, 159) / [159, 218)`, stride 1, larger = closer).
+    public static func extractDepthUpperHoodP85(
+        depthMap: [Float],
+        height: Int = 144,
+        width: Int = 256
+    ) -> [Double] {
+        guard height >= 79, width >= 218, depthMap.count >= height * width else {
+            return [0.0, 0.0, 0.0]
+        }
+        func bandP85(xStart: Int, xEnd: Int) -> Double {
+            var vals: [Double] = []
+            vals.reserveCapacity((79 - 43) * (xEnd - xStart))
+            for y in 43..<79 {
+                let rowBase = y * width
+                for x in xStart..<xEnd {
+                    let v = Double(depthMap[rowBase + x])
+                    vals.append(v.isFinite ? v : 0.0)
+                }
+            }
+            return linearPercentile85Clamped(&vals)
+        }
+        return [
+            bandP85(xStart: 38, xEnd: 97),
+            bandP85(xStart: 97, xEnd: 159),
+            bandP85(xStart: 159, xEnd: 218)
+        ]
+    }
+
+    /// Extracts V3.3 exact 3-sector upper-hood inverse depth p85 `[uL, uC, uR]` from a CoreML `MLMultiArray`
+    /// (`[1, 1, 144, 256]`, `[1, 144, 256]`, or `[144, 256]`, Float16 / Float32 / Float64).
+    public static func extractDepthUpperHoodP85(_ depthArr: MLMultiArray?) -> [Double]? {
+        guard let arr = depthArr else { return nil }
+        let rank = arr.shape.count
+        guard rank >= 2 else { return nil }
+        let h = arr.shape[rank - 2].intValue
+        let w = arr.shape[rank - 1].intValue
+        guard h >= 79, w >= 218 else { return nil }
+        let sH = arr.strides[rank - 2].intValue
+        let sW = arr.strides[rank - 1].intValue
+
+        var leftVals: [Double] = []
+        var centerVals: [Double] = []
+        var rightVals: [Double] = []
+        leftVals.reserveCapacity(36 * 59)
+        centerVals.reserveCapacity(36 * 62)
+        rightVals.reserveCapacity(36 * 59)
+
+        switch arr.dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            for y in 43..<79 {
+                let rowBase = y * sH
+                for x in 38..<97 {
+                    let v = Double(ptr[rowBase + x * sW])
+                    leftVals.append(v.isFinite ? v : 0.0)
+                }
+                for x in 97..<159 {
+                    let v = Double(ptr[rowBase + x * sW])
+                    centerVals.append(v.isFinite ? v : 0.0)
+                }
+                for x in 159..<218 {
+                    let v = Double(ptr[rowBase + x * sW])
+                    rightVals.append(v.isFinite ? v : 0.0)
+                }
+            }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            for y in 43..<79 {
+                let rowBase = y * sH
+                for x in 38..<97 {
+                    let v = Double(ptr[rowBase + x * sW])
+                    leftVals.append(v.isFinite ? v : 0.0)
+                }
+                for x in 97..<159 {
+                    let v = Double(ptr[rowBase + x * sW])
+                    centerVals.append(v.isFinite ? v : 0.0)
+                }
+                for x in 159..<218 {
+                    let v = Double(ptr[rowBase + x * sW])
+                    rightVals.append(v.isFinite ? v : 0.0)
+                }
+            }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+            for y in 43..<79 {
+                let rowBase = y * sH
+                for x in 38..<97 {
+                    let v = ptr[rowBase + x * sW]
+                    leftVals.append(v.isFinite ? v : 0.0)
+                }
+                for x in 97..<159 {
+                    let v = ptr[rowBase + x * sW]
+                    centerVals.append(v.isFinite ? v : 0.0)
+                }
+                for x in 159..<218 {
+                    let v = ptr[rowBase + x * sW]
+                    rightVals.append(v.isFinite ? v : 0.0)
+                }
+            }
+        default:
+            return nil
+        }
+
+        return [
+            linearPercentile85Clamped(&leftVals),
+            linearPercentile85Clamped(&centerVals),
+            linearPercentile85Clamped(&rightVals)
+        ]
+    }
+
+    /// Assembles causal 6D `depth_cue = [uL, uC, uR, duL, duC, duR]` matching `models_v32.py::assemble_depth_cue_6d`.
+    /// - First frame / post-reset (`prevU == nil`): `du = [0, 0, 0]`.
+    /// - Subsequent frames: `dt = min(max(dtLastSec, 0.015), 0.35)`, `du[b] = clamp((u[b] - prevU[b]) / dt, -3.0, 3.0) / 3.0`.
+    public static func assembleDepthCue6(
+        uNow: [Double],
+        prevU: [Double]?,
+        dtLastSec: Double
+    ) -> [Double] {
+        let u0 = (uNow.count > 0 && uNow[0].isFinite) ? max(0.0, min(1.0, uNow[0])) : 0.0
+        let u1 = (uNow.count > 1 && uNow[1].isFinite) ? max(0.0, min(1.0, uNow[1])) : 0.0
+        let u2 = (uNow.count > 2 && uNow[2].isFinite) ? max(0.0, min(1.0, uNow[2])) : 0.0
+        guard let prev = prevU, prev.count >= 3 else {
+            return [u0, u1, u2, 0.0, 0.0, 0.0]
+        }
+        let p0 = prev[0].isFinite ? max(0.0, min(1.0, prev[0])) : u0
+        let p1 = prev[1].isFinite ? max(0.0, min(1.0, prev[1])) : u1
+        let p2 = prev[2].isFinite ? max(0.0, min(1.0, prev[2])) : u2
+        let dt = dtLastSec.isFinite ? min(max(dtLastSec, 0.015), 0.35) : 0.066
+        let du0 = max(-3.0, min(3.0, (u0 - p0) / dt)) / 3.0
+        let du1 = max(-3.0, min(3.0, (u1 - p1) / dt)) / 3.0
+        let du2 = max(-3.0, min(3.0, (u2 - p2) / dt)) / 3.0
+        return [u0, u1, u2, du0, du1, du2]
+    }
+
+    /// End-to-end V3.3 `depth_cue [6]` helper from a flat row-major `[144 * 256]` Float depth map.
+    public static func computeDepthCue6(
+        depthMap: [Float],
+        prevU: [Double]?,
+        dtLastSec: Double,
+        height: Int = 144,
+        width: Int = 256
+    ) -> [Double] {
+        let uNow = extractDepthUpperHoodP85(depthMap: depthMap, height: height, width: width)
+        return assembleDepthCue6(uNow: uNow, prevU: prevU, dtLastSec: dtLastSec)
+    }
+
+    /// End-to-end V3.3 `depth_cue [6]` helper from a CoreML `MLMultiArray` depth tensor (`[1, 1, 144, 256]` or `[144, 256]`).
+    public static func computeDepthCue6(
+        depthArr: MLMultiArray?,
+        prevU: [Double]?,
+        dtLastSec: Double
+    ) -> [Double] {
+        guard let uNow = extractDepthUpperHoodP85(depthArr) else {
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+        return assembleDepthCue6(uNow: uNow, prevU: prevU, dtLastSec: dtLastSec)
+    }
+
+    /// Computes mean optical-flow magnitude `mean(sqrt(u^2 + v^2))` across all grid cells of V3.3 `flow_1f [1, 2, 18, 32]`.
+    public static func computeFlowMagMean(_ flowArr: MLMultiArray?) -> Double {
+        guard let arr = flowArr else { return 0.0 }
+        let rank = arr.shape.count
+        guard rank >= 3 else { return 0.0 }
+        let c = arr.shape[rank - 3].intValue
+        let h = arr.shape[rank - 2].intValue
+        let w = arr.shape[rank - 1].intValue
+        guard c >= 2, h > 0, w > 0 else { return 0.0 }
+        let sC = arr.strides[rank - 3].intValue
+        let sH = arr.strides[rank - 2].intValue
+        let sW = arr.strides[rank - 1].intValue
+
+        var magSum = 0.0
+        var validCount = 0
+        switch arr.dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            for y in 0..<h {
+                let rowBase = y * sH
+                for x in 0..<w {
+                    let off = rowBase + x * sW
+                    let u = Double(ptr[off])
+                    let v = Double(ptr[sC + off])
+                    if u.isFinite && v.isFinite {
+                        magSum += hypot(u, v)
+                        validCount += 1
+                    }
+                }
+            }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            for y in 0..<h {
+                let rowBase = y * sH
+                for x in 0..<w {
+                    let off = rowBase + x * sW
+                    let u = Double(ptr[off])
+                    let v = Double(ptr[sC + off])
+                    if u.isFinite && v.isFinite {
+                        magSum += hypot(u, v)
+                        validCount += 1
+                    }
+                }
+            }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+            for y in 0..<h {
+                let rowBase = y * sH
+                for x in 0..<w {
+                    let off = rowBase + x * sW
+                    let u = ptr[off]
+                    let v = ptr[sC + off]
+                    if u.isFinite && v.isFinite {
+                        magSum += hypot(u, v)
+                        validCount += 1
+                    }
+                }
+            }
+        default:
+            return 0.0
+        }
+        guard validCount > 0 else { return 0.0 }
+        let mean = magSum / Double(validCount)
+        return mean.isFinite ? mean : 0.0
+    }
+
+    /// Computes causal 6D `depth_cue` for the live frame and advances `prevDepthCueU3` / `prevDepthCueTs`.
+    private func computeAndAdvanceDepthCue6(depthArr: MLMultiArray?, nowTs: TimeInterval) -> [Double] {
+        guard let uNow = Self.extractDepthUpperHoodP85(depthArr) else {
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+        return lock.withLock {
+            let dt = (prevDepthCueTs > 0) ? (nowTs - prevDepthCueTs) : 0.066
+            let cue6 = Self.assembleDepthCue6(uNow: uNow, prevU: prevDepthCueU3, dtLastSec: dt)
+            prevDepthCueU3 = [cue6[0], cue6[1], cue6[2]]
+            prevDepthCueTs = nowTs
+            return cue6
+        }
+    }
+
     /// Concept C post-hoc variance temperature calibration (`T_var = 12.478`) on `act_conf`.
     public static func calibrateActConf(_ rawActConf: Double) -> Double {
         let clamped = max(1e-6, min(1.0, rawActConf))
@@ -4479,7 +4902,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         camPitchNorm: Double = 0.0,
         camSpinRate: Double = 0.0,
         loopAlert: Bool = false,
-        s2TargetClassIndex: Int? = 0
+        s2TargetClassIndex: Int? = 0,
+        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     ) -> ([String: MLFeatureValue]?, Int) {
         lock.withLock {
             // Keep up to 48 high-rate entries (~0.8s at 60 FPS) so 0.5s resampling always has exact targets!
@@ -4614,7 +5038,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     nowTs: nowTs
                 )
 
-                return ([
+                var inputs: [String: MLFeatureValue] = [
                     "z_seq": MLFeatureValue(multiArray: zSeq),
                     "a_hist": MLFeatureValue(multiArray: aHist),
                     "dt_seq": MLFeatureValue(multiArray: dtSeq),
@@ -4626,7 +5050,45 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     "dt_next": MLFeatureValue(multiArray: dnArr),
                     "obj_mem_slots": MLFeatureValue(multiArray: memSlots),
                     "obj_mem_mask": MLFeatureValue(multiArray: memMask)
-                ], nValid)
+                ]
+
+                // Dynamically pass V3.3 input #12 `depth_cue [1, 6]` ONLY when declared by the loaded WM model;
+                // keep the exact 11-tensor contract for V3.0 / V3.1!
+                if wmExpectsDepthCueFlag {
+                    if cachedDepthCueArr == nil || cachedDepthCueArr?.dataType != wmDepthCueDataType {
+                        cachedDepthCueArr = try? MLMultiArray(shape: [1, 6], dataType: wmDepthCueDataType)
+                    }
+                    if let dcArr = cachedDepthCueArr {
+                        switch dcArr.dataType {
+                        case .float16:
+                            let dcPtr = dcArr.dataPointer.bindMemory(to: Float16.self, capacity: 6)
+                            for i in 0..<6 {
+                                let v = (i < depthCue6.count && depthCue6[i].isFinite) ? depthCue6[i] : 0.0
+                                dcPtr[i] = Float16(v)
+                            }
+                        case .float32:
+                            let dcPtr = dcArr.dataPointer.bindMemory(to: Float.self, capacity: 6)
+                            for i in 0..<6 {
+                                let v = (i < depthCue6.count && depthCue6[i].isFinite) ? depthCue6[i] : 0.0
+                                dcPtr[i] = Float(v)
+                            }
+                        case .double:
+                            let dcPtr = dcArr.dataPointer.bindMemory(to: Double.self, capacity: 6)
+                            for i in 0..<6 {
+                                let v = (i < depthCue6.count && depthCue6[i].isFinite) ? depthCue6[i] : 0.0
+                                dcPtr[i] = v
+                            }
+                        default:
+                            for i in 0..<6 {
+                                let v = (i < depthCue6.count && depthCue6[i].isFinite) ? depthCue6[i] : 0.0
+                                dcArr[i] = NSNumber(value: v)
+                            }
+                        }
+                        inputs["depth_cue"] = MLFeatureValue(multiArray: dcArr)
+                    }
+                }
+
+                return (inputs, nValid)
             }
 
             return ([
@@ -4648,20 +5110,32 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         intentBankKey: String,
         validFrames: Int,
         wmMs: Double,
-        camPose: [Double] = [0.0, 0.4, 0.0]
+        camPose: [Double] = [0.0, 0.4, 0.0],
+        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     ) -> V3S0PolicyOutput {
         let act6 = Self.readFloat16Array1D(wmOut.featureValue(for: "act_cont")?.multiArrayValue, count: 6)
         let btn10 = Self.readFloat16Array1D(wmOut.featureValue(for: "btn_prob_cal")?.multiArrayValue, count: 10)
-            .map { max(0.0, min(1.0, $0)) }
-        let rawActConf = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "act_conf")?.multiArrayValue, fallback: 0.85)))
+            .map { $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0 }
+        let rawActConfRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "act_conf")?.multiArrayValue, fallback: 0.85)
+        let rawActConf = rawActConfRaw.isFinite ? max(0.0, min(1.0, rawActConfRaw)) : 0.85
         let actConf = Self.calibrateActConf(rawActConf)
-        let rawNeuralRiskProb = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "risk_prob_cal")?.multiArrayValue, fallback: 0.0)))
+        let rawRiskRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "risk_prob_cal")?.multiArrayValue, fallback: 0.0)
+        let rawNeuralRiskProb = rawRiskRaw.isFinite ? max(0.0, min(1.0, rawRiskRaw)) : 0.0
         let riskProb = rawNeuralRiskProb
-        let stuckLogit = Self.readFloat16Scalar(wmOut.featureValue(for: "stuck_logit")?.multiArrayValue, fallback: -4.0)
+        let stuckLogitRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "stuck_logit")?.multiArrayValue, fallback: -4.0)
+        let stuckLogit = stuckLogitRaw.isFinite ? stuckLogitRaw : -4.0
         let stuckProb = Self.sigmoid(stuckLogit / Self.tempStuck)
         let memBearing = Self.readFloat16Array1D(wmOut.featureValue(for: "mem_target_bearing")?.multiArrayValue, count: 2)
-        let memHitProb = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "mem_hit_prob")?.multiArrayValue, fallback: 0.0)))
-        let stageDoneProb = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "stage_done_prob")?.multiArrayValue, fallback: 0.0)))
+        let memHitRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "mem_hit_prob")?.multiArrayValue, fallback: 0.0)
+        let memHitProb = memHitRaw.isFinite ? max(0.0, min(1.0, memHitRaw)) : 0.0
+        let stageDoneRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "stage_done_prob")?.multiArrayValue, fallback: 0.0)
+        let stageDoneProb = stageDoneRaw.isFinite ? max(0.0, min(1.0, stageDoneRaw)) : 0.0
+
+        // V3.3 outputs #11 & #12: `ego_speed [1, 2]` and `flow_1f [1, 2, 18, 32]` (default 0.0 on V3.0 / V3.1)
+        let egoSpeedPair = Self.readFloatArray1D(wmOut.featureValue(for: "ego_speed")?.multiArrayValue, count: 2)
+        let egoSpeed = egoSpeedPair[0].isFinite ? egoSpeedPair[0] : 0.0
+        let closingRateC = egoSpeedPair[1].isFinite ? egoSpeedPair[1] : 0.0
+        let flowMagMean = Self.computeFlowMagMean(wmOut.featureValue(for: "flow_1f")?.multiArrayValue)
 
         // Decode traj5 [1, 5, 2]
         var traj5: [[Double]] = []
@@ -4671,20 +5145,22 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let s2 = tArr.strides.count >= 3 ? tArr.strides[2].intValue : 1
             traj5.reserveCapacity(5)
             for i in 0..<5 {
-                let u = max(-1.0, min(1.0, Double(ptr[i * s1])))
-                let v = max(-1.0, min(1.0, Double(ptr[i * s1 + s2])))
+                let uRaw = Double(ptr[i * s1])
+                let vRaw = Double(ptr[i * s1 + s2])
+                let u = uRaw.isFinite ? max(-1.0, min(1.0, uRaw)) : 0.0
+                let v = vRaw.isFinite ? max(-1.0, min(1.0, vRaw)) : 0.0
                 traj5.append([u, v])
             }
         }
 
         return V3S0PolicyOutput(
             valid: true,
-            rawLx: max(-1.0, min(1.0, act6[0])),
-            rawLy: max(-1.0, min(1.0, act6[1])),
-            rawRx: max(-1.0, min(1.0, act6[2])),
-            rawRy: max(-1.0, min(1.0, act6[3])),
-            rawR2: max(0.0, min(1.0, act6[4])),
-            rawL2: max(0.0, min(1.0, act6[5])),
+            rawLx: act6[0].isFinite ? max(-1.0, min(1.0, act6[0])) : 0.0,
+            rawLy: act6[1].isFinite ? max(-1.0, min(1.0, act6[1])) : 0.0,
+            rawRx: act6[2].isFinite ? max(-1.0, min(1.0, act6[2])) : 0.0,
+            rawRy: act6[3].isFinite ? max(-1.0, min(1.0, act6[3])) : 0.0,
+            rawR2: act6[4].isFinite ? max(0.0, min(1.0, act6[4])) : 0.0,
+            rawL2: act6[5].isFinite ? max(0.0, min(1.0, act6[5])) : 0.0,
             btnProbs10: btn10,
             actConf: actConf,
             riskProbCal: riskProb,
@@ -4700,7 +5176,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             stageDoneProb: stageDoneProb,
             camPose: camPose,
             rawActConf: rawActConf,
-            rawNeuralRiskProb: rawNeuralRiskProb
+            rawNeuralRiskProb: rawNeuralRiskProb,
+            egoSpeed: egoSpeed,
+            closingRateC: closingRateC,
+            depthCue6: depthCue6,
+            flowMagMean: flowMagMean
         )
     }
 
@@ -5688,7 +6168,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             explanationZh: explain,
             timestampSec: nowTs,
             v3: v3,
-            ruleAudit: ruleAudit
+            ruleAudit: ruleAudit,
+            modelVersion: modelVersionTag
         )
     }
 
@@ -5789,6 +6270,40 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let n = min(count, arr.count)
         for i in 0..<n {
             out[i] = Double(ptr[i * stride])
+        }
+        return out
+    }
+
+    /// Dtype-safe, finite-guarded 1D CoreML tensor reader supporting Float16, Float32, and Float64.
+    private static func readFloatArray1D(_ arr: MLMultiArray?, count: Int) -> [Double] {
+        guard let arr else { return [Double](repeating: 0.0, count: count) }
+        let stride = arr.strides.last?.intValue ?? 1
+        var out = [Double](repeating: 0.0, count: count)
+        let n = min(count, arr.count)
+        switch arr.dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            for i in 0..<n {
+                let v = Double(ptr[i * stride])
+                out[i] = v.isFinite ? v : 0.0
+            }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            for i in 0..<n {
+                let v = Double(ptr[i * stride])
+                out[i] = v.isFinite ? v : 0.0
+            }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+            for i in 0..<n {
+                let v = ptr[i * stride]
+                out[i] = v.isFinite ? v : 0.0
+            }
+        default:
+            for i in 0..<n {
+                let v = arr[i * stride].doubleValue
+                out[i] = v.isFinite ? v : 0.0
+            }
         }
         return out
     }

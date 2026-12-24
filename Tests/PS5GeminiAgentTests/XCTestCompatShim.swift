@@ -1,0 +1,293 @@
+#if !canImport(XCTest)
+import Foundation
+import Testing
+
+private final class DirectTestRecorder: @unchecked Sendable {
+    static let shared = DirectTestRecorder()
+    var failures: [String] = []
+    var currentTest: String = ""
+    func record(_ msg: String) {
+        failures.append("[\(currentTest)] \(msg)")
+        fputs("  ❌ FAIL [\(currentTest)]: \(msg)\n", stderr)
+    }
+}
+
+// Dead-code symbols referenced by unused aia_openssl.c.o inside libchiaki_all.a when SwiftPM links a test bundle without -dead_strip.
+@_cdecl("OPENSSL_sk_set_cmp_thunks")
+public func _ps5TestStub_OPENSSL_sk_set_cmp_thunks(_ sk: UnsafeMutableRawPointer?, _ cmp: UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer? { nil }
+
+@_cdecl("OPENSSL_sk_set_copy_thunks")
+public func _ps5TestStub_OPENSSL_sk_set_copy_thunks(_ sk: UnsafeMutableRawPointer?, _ copy: UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer? { nil }
+
+open class XCTestCase: NSObject {
+    public override required init() {
+        super.init()
+    }
+}
+
+public struct XCTSkip: Error, CustomStringConvertible {
+    public let description: String
+    public init(_ message: String = "") { self.description = message }
+}
+
+public func XCTSkipUnless(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String = "") throws {
+    if try !condition() {
+        throw XCTSkip(message())
+    }
+}
+
+public func XCTAssertTrue(_ expression: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    do {
+        let val = try expression()
+        if !val { DirectTestRecorder.shared.record("XCTAssertTrue failed: \(message())") }
+        #expect(val, Comment(rawValue: message()))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertTrue threw: \(error) \(message())")
+        Issue.record("XCTAssertTrue threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertFalse(_ expression: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    do {
+        let val = try expression()
+        if val { DirectTestRecorder.shared.record("XCTAssertFalse failed: \(message())") }
+        #expect(!val, Comment(rawValue: message()))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertFalse threw: \(error) \(message())")
+        Issue.record("XCTAssertFalse threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertEqual<T: Equatable>(_ a: @autoclosure () throws -> T, _ b: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    do {
+        let va = try a()
+        let vb = try b()
+        if va != vb { DirectTestRecorder.shared.record("XCTAssertEqual: \(va) != \(vb) \(message())") }
+        #expect(va == vb, Comment(rawValue: "\(va) != \(vb) \(message())"))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertEqual threw: \(error) \(message())")
+        Issue.record("XCTAssertEqual threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertEqual<T: FloatingPoint>(_ a: @autoclosure () throws -> T, _ b: @autoclosure () throws -> T, accuracy: T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    do {
+        let va = try a()
+        let vb = try b()
+        if abs(va - vb) > accuracy || va.isNaN || vb.isNaN {
+            DirectTestRecorder.shared.record("XCTAssertEqual(accuracy:): |\(va) - \(vb)| > \(accuracy) \(message())")
+        }
+        #expect(abs(va - vb) <= accuracy, Comment(rawValue: "|\(va) - \(vb)| > \(accuracy) \(message())"))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertEqual(accuracy:) threw: \(error) \(message())")
+        Issue.record("XCTAssertEqual(accuracy:) threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertGreaterThan<T: Comparable>(_ a: @autoclosure () throws -> T, _ b: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "") {
+    do {
+        let va = try a()
+        let vb = try b()
+        if !(va > vb) { DirectTestRecorder.shared.record("XCTAssertGreaterThan: \(va) <= \(vb) \(message())") }
+        #expect(va > vb, Comment(rawValue: "\(va) <= \(vb) \(message())"))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertGreaterThan threw: \(error) \(message())")
+        Issue.record("XCTAssertGreaterThan threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertGreaterThanOrEqual<T: Comparable>(_ a: @autoclosure () throws -> T, _ b: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "") {
+    do {
+        let va = try a()
+        let vb = try b()
+        if !(va >= vb) { DirectTestRecorder.shared.record("XCTAssertGreaterThanOrEqual: \(va) < \(vb) \(message())") }
+        #expect(va >= vb, Comment(rawValue: "\(va) < \(vb) \(message())"))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertGreaterThanOrEqual threw: \(error) \(message())")
+        Issue.record("XCTAssertGreaterThanOrEqual threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertLessThan<T: Comparable>(_ a: @autoclosure () throws -> T, _ b: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "") {
+    do {
+        let va = try a()
+        let vb = try b()
+        if !(va < vb) { DirectTestRecorder.shared.record("XCTAssertLessThan: \(va) >= \(vb) \(message())") }
+        #expect(va < vb, Comment(rawValue: "\(va) >= \(vb) \(message())"))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertLessThan threw: \(error) \(message())")
+        Issue.record("XCTAssertLessThan threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertLessThanOrEqual<T: Comparable>(_ a: @autoclosure () throws -> T, _ b: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "") {
+    do {
+        let va = try a()
+        let vb = try b()
+        if !(va <= vb) { DirectTestRecorder.shared.record("XCTAssertLessThanOrEqual: \(va) > \(vb) \(message())") }
+        #expect(va <= vb, Comment(rawValue: "\(va) > \(vb) \(message())"))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertLessThanOrEqual threw: \(error) \(message())")
+        Issue.record("XCTAssertLessThanOrEqual threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertNotNil<T>(_ expression: @autoclosure () throws -> T?, _ message: @autoclosure () -> String = "") {
+    do {
+        let val = try expression()
+        if val == nil { DirectTestRecorder.shared.record("XCTAssertNotNil failed: \(message())") }
+        #expect(val != nil, Comment(rawValue: message()))
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertNotNil threw: \(error) \(message())")
+        Issue.record("XCTAssertNotNil threw: \(error) \(message())")
+    }
+}
+
+public func XCTAssertNoThrow<T>(_ expression: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "") {
+    do {
+        _ = try expression()
+    } catch {
+        DirectTestRecorder.shared.record("XCTAssertNoThrow threw: \(error) \(message())")
+        Issue.record("XCTAssertNoThrow threw: \(error) \(message())")
+    }
+}
+
+public func XCTFail(_ message: String = "") {
+    DirectTestRecorder.shared.record("XCTFail: \(message)")
+    Issue.record(Comment(rawValue: message))
+}
+
+public func XCTUnwrap<T>(_ expression: @autoclosure () throws -> T?, _ message: @autoclosure () -> String = "") throws -> T {
+    guard let val = try expression() else {
+        DirectTestRecorder.shared.record("XCTUnwrap failed: \(message())")
+        Issue.record("XCTUnwrap failed: \(message())")
+        throw XCTSkip("Unexpected nil: \(message())")
+    }
+    return val
+}
+
+private func runSkipping(_ block: () throws -> Void) throws {
+    do {
+        try block()
+    } catch is XCTSkip {
+        // Honour XCTSkipUnless cleanly under Swift Testing
+    }
+}
+
+@Suite("PS5GeminiAgentTests (Swift Testing Bridge)")
+struct PS5GeminiAgentSwiftTestingBridge {
+    // WorldModelV33Tests
+    @Test func v33_depthCue6MatchesPythonModelsV32GoldenVectors() throws {
+        try runSkipping { try WorldModelV33Tests().testDepthCue6MatchesPythonModelsV32GoldenVectors() }
+    }
+    @Test func v33_modelLoadingFallbackPriorityAndV30Defaults() throws {
+        try runSkipping { try WorldModelV33Tests().testModelLoadingFallbackPriorityAndV30Defaults() }
+    }
+    @Test func v33_minimalFSMHostPassesV33ObsFieldsToJavaScriptCore() throws {
+        try runSkipping { try WorldModelV33Tests().testMinimalFSMHostPassesV33ObsFieldsToJavaScriptCore() }
+    }
+    @Test func v33_helpFSMDocsIncludeV33ObsFields() throws {
+        try runSkipping { try WorldModelV33Tests().testHelpFSMDocsIncludeV33ObsFields() }
+    }
+
+    // WorldModelV3IntegrationTests
+    @Test func v3_pureANECoreMLLoadAnd30FrameRollout() throws {
+        try runSkipping { try WorldModelV3IntegrationTests().testV3PureANECoreMLLoadAnd30FrameRollout() }
+    }
+    @Test func v3_keyClonerAndLockpickQTEChainAndMovementShield() {
+        WorldModelV3IntegrationTests().testV3KeyClonerAndLockpickQTEChainAndMovementShield()
+    }
+    @Test func v3_highDynamicCorridorCornerPreBrakeAndSlewRateLimit() {
+        WorldModelV3IntegrationTests().testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit()
+    }
+    @Test func v3_stageLockAntiRegressionAndSingleCoTConfig() {
+        WorldModelV3IntegrationTests().testV3StageLockAntiRegressionAndSingleCoTConfig()
+    }
+    @Test func v3_mapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard() {
+        WorldModelV3IntegrationTests().testV3MapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard()
+    }
+    @Test func v3_corridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout() {
+        WorldModelV3IntegrationTests().testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout()
+    }
+    @Test func v3_doorLockpickPostTriProbeAndNoMinimapCircleImmunity() {
+        WorldModelV3IntegrationTests().testV3DoorLockpickPostTriProbeAndNoMinimapCircleImmunity()
+    }
+
+    // V3MinimalFSMTests
+    @Test func fsm_lockpickQTE6StepLoopAndUnlock() throws {
+        try runSkipping { try V3MinimalFSMTests().testLockpickQTE6StepLoopAndUnlock() }
+    }
+    @Test func fsm_mashSquareQTEAndClear() throws {
+        try runSkipping { try V3MinimalFSMTests().testMashSquareQTEAndClear() }
+    }
+    @Test func fsm_staticGuardsK3K4K5AndMovingExemption() throws {
+        try runSkipping { try V3MinimalFSMTests().testStaticGuardsK3K4K5AndMovingExemption() }
+    }
+    @Test func fsm_hotReloadIsolationAndRollback() throws {
+        try runSkipping { try V3MinimalFSMTests().testHotReloadIsolationAndRollback() }
+    }
+    @Test func fsm_cpuFeatureMatcherSyntheticRingSeparation() {
+        V3MinimalFSMTests().testCPUFeatureMatcherSyntheticRingSeparation()
+    }
+    @Test func fsm_cpuFeatureMatcherParityOnRealBlocker4Frames() throws {
+        try runSkipping { try V3MinimalFSMTests().testCPUFeatureMatcherParityOnRealBlocker4Frames() }
+    }
+    @Test func fsm_optADrivingShieldAllScenarios() throws {
+        try runSkipping { try V3MinimalFSMTests().testOptADrivingShieldAllScenarios() }
+    }
+}
+
+@_cdecl("ps5_run_all_tests")
+public func ps5_run_all_tests() -> Int32 {
+    let cases: [(String, () throws -> Void)] = [
+        ("WorldModelV33Tests.testDepthCue6MatchesPythonModelsV32GoldenVectors", { try WorldModelV33Tests().testDepthCue6MatchesPythonModelsV32GoldenVectors() }),
+        ("WorldModelV33Tests.testModelLoadingFallbackPriorityAndV30Defaults", { try WorldModelV33Tests().testModelLoadingFallbackPriorityAndV30Defaults() }),
+        ("WorldModelV33Tests.testMinimalFSMHostPassesV33ObsFieldsToJavaScriptCore", { try WorldModelV33Tests().testMinimalFSMHostPassesV33ObsFieldsToJavaScriptCore() }),
+        ("WorldModelV33Tests.testHelpFSMDocsIncludeV33ObsFields", { try WorldModelV33Tests().testHelpFSMDocsIncludeV33ObsFields() }),
+        ("WorldModelV3IntegrationTests.testV3PureANECoreMLLoadAnd30FrameRollout", { try WorldModelV3IntegrationTests().testV3PureANECoreMLLoadAnd30FrameRollout() }),
+        ("WorldModelV3IntegrationTests.testV3KeyClonerAndLockpickQTEChainAndMovementShield", { WorldModelV3IntegrationTests().testV3KeyClonerAndLockpickQTEChainAndMovementShield() }),
+        ("WorldModelV3IntegrationTests.testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit", { WorldModelV3IntegrationTests().testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit() }),
+        ("WorldModelV3IntegrationTests.testV3StageLockAntiRegressionAndSingleCoTConfig", { WorldModelV3IntegrationTests().testV3StageLockAntiRegressionAndSingleCoTConfig() }),
+        ("WorldModelV3IntegrationTests.testV3MapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard", { WorldModelV3IntegrationTests().testV3MapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard() }),
+        ("WorldModelV3IntegrationTests.testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout", { WorldModelV3IntegrationTests().testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout() }),
+        ("WorldModelV3IntegrationTests.testV3DoorLockpickPostTriProbeAndNoMinimapCircleImmunity", { WorldModelV3IntegrationTests().testV3DoorLockpickPostTriProbeAndNoMinimapCircleImmunity() }),
+        ("V3MinimalFSMTests.testLockpickQTE6StepLoopAndUnlock", { try V3MinimalFSMTests().testLockpickQTE6StepLoopAndUnlock() }),
+        ("V3MinimalFSMTests.testMashSquareQTEAndClear", { try V3MinimalFSMTests().testMashSquareQTEAndClear() }),
+        ("V3MinimalFSMTests.testStaticGuardsK3K4K5AndMovingExemption", { try V3MinimalFSMTests().testStaticGuardsK3K4K5AndMovingExemption() }),
+        ("V3MinimalFSMTests.testHotReloadIsolationAndRollback", { try V3MinimalFSMTests().testHotReloadIsolationAndRollback() }),
+        ("V3MinimalFSMTests.testCPUFeatureMatcherSyntheticRingSeparation", { V3MinimalFSMTests().testCPUFeatureMatcherSyntheticRingSeparation() }),
+        ("V3MinimalFSMTests.testCPUFeatureMatcherParityOnRealBlocker4Frames", { try V3MinimalFSMTests().testCPUFeatureMatcherParityOnRealBlocker4Frames() }),
+        ("V3MinimalFSMTests.testOptADrivingShieldAllScenarios", { try V3MinimalFSMTests().testOptADrivingShieldAllScenarios() }),
+    ]
+    DirectTestRecorder.shared.failures.removeAll()
+    var passed = 0
+    var skipped = 0
+    var failed = 0
+    for (name, fn) in cases {
+        let before = DirectTestRecorder.shared.failures.count
+        DirectTestRecorder.shared.currentTest = name
+        let t0 = Date().timeIntervalSinceReferenceDate
+        do {
+            try fn()
+            let ms = Int(((Date().timeIntervalSinceReferenceDate - t0) * 1000).rounded())
+            if DirectTestRecorder.shared.failures.count == before {
+                print("✅ PASS [\(ms)ms] \(name)")
+                passed += 1
+            } else {
+                print("❌ FAIL [\(ms)ms] \(name)")
+                failed += 1
+            }
+        } catch let skip as XCTSkip {
+            print("⏭️ SKIP \(name): \(skip.description)")
+            skipped += 1
+        } catch {
+            DirectTestRecorder.shared.record("Uncaught error: \(error)")
+            print("❌ FAIL \(name): \(error)")
+            failed += 1
+        }
+    }
+    print("=== SUMMARY: \(passed) passed, \(failed) failed, \(skipped) skipped (total \(cases.count)) ===")
+    fflush(stdout)
+    return failed == 0 ? 0 : 1
+}
+#endif

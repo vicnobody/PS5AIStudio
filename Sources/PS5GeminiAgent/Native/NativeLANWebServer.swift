@@ -797,8 +797,19 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 let out = model.worldModelV3.latestOutput
                 let nowTs = Date().timeIntervalSinceReferenceDate
                 let vlmTuningActive = model.mapSearchState.isRunning || model.v3VLMAssistInFlight
+                let safeFinite: (Double) -> Double = { $0.isFinite ? $0 : 0.0 }
+                let safeDepthCue6: [Double] = (out.depthCue6.count == 6 ? out.depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).map(safeFinite)
+                let resolvedModelVersion = !out.modelVersion.isEmpty ? out.modelVersion : model.worldModelV3.modelVersionTag
                 payload["ok"] = true
                 payload["valid"] = out.valid
+                payload["modelVersion"] = resolvedModelVersion
+                payload["egoSpeed"] = safeFinite(out.egoSpeed)
+                payload["closingRateC"] = safeFinite(out.closingRateC)
+                payload["depthCue6"] = safeDepthCue6
+                payload["flowMagMean"] = safeFinite(out.flowMagMean)
+                payload["rawNeuralRiskProb"] = safeFinite(out.s0.rawNeuralRiskProb)
+                payload["visionMs"] = safeFinite(out.s1.visionMs)
+                payload["wmMs"] = safeFinite(out.s0.wmMs)
                 payload["enginePreset"] = model.enginePreset.rawValue
                 payload["isV3Mode"] = true
                 payload["connected"] = model.isConnected

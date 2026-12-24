@@ -19,6 +19,11 @@ public struct MinimalObs {
     public let rawActConf: Double
     public let oodConf: Double
     public let rawNeuralRiskProb: Double
+    public let egoSpeed: Double
+    public let closingRateC: Double
+    public let depthCue6: [Double]
+    public let flowMagMean: Double
+    public let modelVersion: String
     public let mlAct: MinimalAction
     public let rawFrame: CVPixelBuffer? // 0% HUD 原始幀供 cv.match 使用
 
@@ -34,20 +39,31 @@ public struct MinimalObs {
         rawActConf: Double = 1.0,
         oodConf: Double = 1.0,
         rawNeuralRiskProb: Double = 0.0,
+        egoSpeed: Double = 0.0,
+        closingRateC: Double = 0.0,
+        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        flowMagMean: Double = 0.0,
+        modelVersion: String = "",
         mlAct: MinimalAction,
         rawFrame: CVPixelBuffer?
     ) {
+        let safeFinite: (Double) -> Double = { $0.isFinite ? $0 : 0.0 }
         self.s1 = s1
-        self.motion = motion
-        self.zDelta = zDelta
-        self.dt = dt
+        self.motion = safeFinite(motion)
+        self.zDelta = safeFinite(zDelta)
+        self.dt = safeFinite(dt)
         self.engineRunning = engineRunning
-        self.upperHoodLCR = upperHoodLCR
-        self.rawFrameDiff = rawFrameDiff
-        self.actConf = actConf
-        self.rawActConf = rawActConf
-        self.oodConf = oodConf
-        self.rawNeuralRiskProb = rawNeuralRiskProb
+        self.upperHoodLCR = upperHoodLCR.map(safeFinite)
+        self.rawFrameDiff = safeFinite(rawFrameDiff)
+        self.actConf = safeFinite(actConf)
+        self.rawActConf = safeFinite(rawActConf)
+        self.oodConf = safeFinite(oodConf)
+        self.rawNeuralRiskProb = safeFinite(rawNeuralRiskProb)
+        self.egoSpeed = safeFinite(egoSpeed)
+        self.closingRateC = safeFinite(closingRateC)
+        self.depthCue6 = (depthCue6.count == 6 ? depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).map(safeFinite)
+        self.flowMagMean = safeFinite(flowMagMean)
+        self.modelVersion = modelVersion
         self.mlAct = mlAct
         self.rawFrame = rawFrame
     }
@@ -107,6 +123,8 @@ public final class V3MinimalFSMHost {
         s1: "unknown", motion: 0, zDelta: 1, dt: 1/60, engineRunning: false,
         upperHoodLCR: [0.85, 0.85, 0.85], rawFrameDiff: 0,
         actConf: 1, rawActConf: 1, oodConf: 1, rawNeuralRiskProb: 0,
+        egoSpeed: 0, closingRateC: 0, depthCue6: [0, 0, 0, 0, 0, 0],
+        flowMagMean: 0, modelVersion: "",
         mlAct: {}
       },
       flags: {},
@@ -202,18 +220,25 @@ public final class V3MinimalFSMHost {
         activeFrame = obs.rawFrame
         defer { activeFrame = nil }
 
+        let safeFinite: (Double) -> Double = { $0.isFinite ? $0 : 0.0 }
+        let safeDepthCue6: [Double] = (obs.depthCue6.count == 6 ? obs.depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).map(safeFinite)
         let obsDict: [String: Any] = [
             "s1": obs.s1,
-            "motion": obs.motion,
-            "zDelta": obs.zDelta,
-            "dt": obs.dt,
+            "motion": safeFinite(obs.motion),
+            "zDelta": safeFinite(obs.zDelta),
+            "dt": safeFinite(obs.dt),
             "engineRunning": obs.engineRunning,
-            "upperHoodLCR": obs.upperHoodLCR,
-            "rawFrameDiff": obs.rawFrameDiff,
-            "actConf": obs.actConf,
-            "rawActConf": obs.rawActConf,
-            "oodConf": obs.oodConf,
-            "rawNeuralRiskProb": obs.rawNeuralRiskProb,
+            "upperHoodLCR": obs.upperHoodLCR.map(safeFinite),
+            "rawFrameDiff": safeFinite(obs.rawFrameDiff),
+            "actConf": safeFinite(obs.actConf),
+            "rawActConf": safeFinite(obs.rawActConf),
+            "oodConf": safeFinite(obs.oodConf),
+            "rawNeuralRiskProb": safeFinite(obs.rawNeuralRiskProb),
+            "egoSpeed": safeFinite(obs.egoSpeed),
+            "closingRateC": safeFinite(obs.closingRateC),
+            "depthCue6": safeDepthCue6,
+            "flowMagMean": safeFinite(obs.flowMagMean),
+            "modelVersion": obs.modelVersion,
             "mlAct": [
                 "lx": obs.mlAct.lx, "ly": obs.mlAct.ly,
                 "rx": obs.mlAct.rx, "ry": obs.mlAct.ry,

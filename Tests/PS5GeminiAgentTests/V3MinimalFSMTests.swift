@@ -1,5 +1,9 @@
+#if canImport(XCTest)
 import XCTest
+#endif
 import CoreGraphics
+import CoreVideo
+import Foundation
 import ImageIO
 @testable import PS5GeminiAgent
 

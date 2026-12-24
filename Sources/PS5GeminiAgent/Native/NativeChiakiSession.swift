@@ -1362,6 +1362,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         buttons: cachedOut.activeKeys,
                         tag: cachedOut.fsmOverride
                     )
+                    let resolvedModelVersion = !cachedOut.modelVersion.isEmpty ? cachedOut.modelVersion : worldModelV3.modelVersionTag
                     let obs = MinimalObs(
                         s1: cachedOut.s1.state.rawValue,
                         motion: cachedOut.s1.motionEma,
@@ -1378,6 +1379,11 @@ public final class NativePS5StudioModel: ObservableObject {
                         rawActConf: cachedOut.s0.rawActConf,
                         oodConf: cachedOut.s0.oodConf,
                         rawNeuralRiskProb: cachedOut.s0.rawNeuralRiskProb,
+                        egoSpeed: cachedOut.egoSpeed,
+                        closingRateC: cachedOut.closingRateC,
+                        depthCue6: cachedOut.depthCue6,
+                        flowMagMean: cachedOut.flowMagMean,
+                        modelVersion: resolvedModelVersion,
                         mlAct: mlAct,
                         rawFrame: pbNow
                     )
