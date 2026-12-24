@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "policy": {
+    "neverOverwriteUserSaves": true,
+    "requireDateRecordForAgentFixtures": true,
+    "notes": "NEVER overwrite any save slot owned by the user (e.g., 26/12/22 user saves or autosave). Agent test fixtures MUST be saved into a new empty slot (or an agent-owned slot whose recorded savedDate matches) and logged under agentFixtures with exact YY/MM/DD HH:MM date."
+  },
+  "protectedUserSaves": [
+    { "slot": 1, "owner": "user", "readOnly": true, "savedDate": "autosave", "title": "(自動儲存) 磚斷毒行 (65%)" },
+    { "slot": 2, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:59", "title": "磚斷毒行 (65%)" },
+    { "slot": 3, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:54", "title": "磚斷毒行 (65%)" },
+    { "slot": 4, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:54", "title": "磚斷毒行 (65%)" },
+    { "slot": 5, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:53", "title": "磚斷毒行 (65%)" },
+    { "slot": 6, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:52", "title": "磚斷毒行 (65%)" },
+    { "slot": 7, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:42", "title": "磚斷毒行 (65%)" },
+    { "slot": 8, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:42", "title": "磚斷毒行 (65%)" },
+    { "slot": 9, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:41", "title": "磚斷毒行 (65%)" },
+    { "slot": 10, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:41", "title": "磚斷毒行 (65%)" },
+    { "slot": 11, "owner": "user", "readOnly": true, "savedDate": "26/12/22 (user slot 11)", "title": "user_protected" },
+    { "slot": 12, "owner": "user", "readOnly": true, "savedDate": "26/12/22 (user slot 12)", "title": "user_protected" },
+    { "slot": 13, "owner": "user", "readOnly": true, "savedDate": "26/12/22 (user slot 13)", "title": "user_protected" }
+  ],
+  "agentFixtures": []
+}
