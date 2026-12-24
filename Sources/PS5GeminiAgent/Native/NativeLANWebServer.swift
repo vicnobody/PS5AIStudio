@@ -697,6 +697,13 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     model.stopAI()
                 case "toggle_live":
                     model.isLiveControl.toggle()
+                case "toggle_audio":
+                    model.toggleAudio()
+                case "set_audio":
+                    if let enabled = json["enabled"] as? Bool {
+                        model.isAudioEnabled = enabled
+                        model.audioPlayer.setEnabled(enabled)
+                    }
                 case "clear_error":
                     model.errorMessage = nil
                 case "set_stick", "stick":

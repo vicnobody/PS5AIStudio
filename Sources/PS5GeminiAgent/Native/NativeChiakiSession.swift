@@ -49,7 +49,7 @@ public final class NativePS5StudioModel: ObservableObject {
     // MARK: - Core Subsystems
 
     public let decoder = H264HardwareDecoder()
-    public let audioPlayer = NativeAudioPlayer()
+    public let audioPlayer = NativeAudioPlayer(enabled: false)
     public let physicalGamepad = PhysicalGamepadManager()
     public let computeProfiler = ComputeTimelineProfiler()
     let resourceSampler = SystemResourceSampler()
@@ -66,7 +66,7 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var isConnecting: Bool = false
     @Published public var isWakingPS5: Bool = false
     @Published public var isScanningPS5: Bool = false
-    @Published public var isAudioEnabled: Bool = true
+    @Published public var isAudioEnabled: Bool = false
     @Published public var resolutionPreset: Int = 3 // 1=360p, 2=540p, 3=720p, 4=1080p
     @Published public var streamFPS: Int = 0
     @Published public var renderFPS: Int = 0
