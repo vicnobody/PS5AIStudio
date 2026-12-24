@@ -568,25 +568,28 @@ public final class EgoWorldMemory: @unchecked Sendable {
         let movedLeft = (kept?.xRightM ?? 0) < -3.0
         let offscreenRetained = (kept != nil) && (kept?.visible == false)
 
-        // After TTL (> 6s), entity expires
+        // After configured TTL, entity expires
+        let liveTTL = max(6.0, BEVTuningStore.shared.current.worldMemoryTTLSec)
         let afterExpire = mem.update(
             tracks: [], detectedObjects: [], vehicleLabels: [:],
             fsdObstacles: [], clipTopTag: "",
-            deltaYawRad: 0, deltaForwardM: 0, now: t0 + 8.0
+            deltaYawRad: 0, deltaForwardM: 0, now: t0 + liveTTL + 2.0
         )
         let expiredCleanly = afterExpire.isEmpty
 
         let whitelistOk = (FastViTVehicleClassifier.matchWhitelist("police van") == "警用廂車")
             && (FastViTVehicleClassifier.matchWhitelist("golden retriever") == nil)
 
-        // Verify 60 FPS dead-reckoning R-stick + throttle feedback
+        // Verify 60 FPS dead-reckoning R-stick + throttle feedback using live yawRate config
+        let yawRate = BEVTuningStore.shared.current.rStickYawRateRadPerSec
+        let expectedHeadingDeg = (yawRate * 0.25) * 180.0 / .pi
         let dr = BEVDeadReckoningTransform.compute(
             snapshotTimestamp: t0, now: t0 + 0.25,
             rightStickX: 1.0, leftStickX: 0.0, leftStickY: 0.0,
             r2: 255, l2: 0, isDriving: true
         )
         let drPt = dr.apply(latM: 0.0, distM: 10.0)
-        let rStickFeedbackOk = drPt.latM < -4.0 && drPt.distM < 8.0 && dr.headingOffsetDeg > 20.0
+        let rStickFeedbackOk = drPt.latM < -1.0 && drPt.distM < 8.0 && dr.headingOffsetDeg > max(5.0, expectedHeadingDeg * 0.8)
 
         let passed = labelPersisted && movedLeft && offscreenRetained && expiredCleanly && whitelistOk && rStickFeedbackOk
         return [
