@@ -5,10 +5,8 @@
 ---
 
 > [!IMPORTANT]
-> **🕒 最後更新時間（Taipei Time）**：**`2026-12-24 22:19 UTC+8`**  
-> **📌 檔案狀態（Live Update — Stage 1-B & Stage 2 COMPLETE · VM TERMINATED · 等待 CoreML A/B · 零幻覺嚴格核驗）**：本文為 [GTA6_WorldModel_Master_Research_Paper_V22_to_V30.md](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/docs/GTA6_WorldModel_Master_Research_Paper_V22_to_V30.md) 之 **V3.1 續篇研究報告與即時實驗日誌**，對應代碼基準 **`commit de0591a`** ＋ Preflight 腳本硬化。  
-> - **第 1–5 節（100% 實測落地、`$0.00` GCP）** 與 **第 6.1–6.3 節（Live Stage 1-B ＋ Stage 2 Ep 01–14 完訓與溫度校準實測）**：全數源自已驗證 JSON/NPZ 與 GCP L4 完訓日誌；VM 已驗證 **`STATUS=TERMINATED`**。  
-> - **第 6.4 節（Apple M4 CoreML FP16 Pure-ANE 與離線駕駛 HUD A/B）**：`@v3-qa-verifier` 正在執行轉換與實撞影片 A/B 實測，尚未完成之欄位皆明確標記為 **`[PENDING: CoreML A/B]`**，嚴禁推估或預填。
+> **🕒 最後更新時間（Taipei Time）**：**`2026-12-24 22:32 UTC+8`**  
+> **📌 檔案狀態（FINAL COMPLETE — Stage 1-B + Stage 2 + CoreML FP16 Pure-ANE + 7-Clip Causal A/B 全數實測核驗 · 零佔位符）**：本文為 [GTA6_WorldModel_Master_Research_Paper_V22_to_V30.md](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/docs/GTA6_WorldModel_Master_Research_Paper_V22_to_V30.md) 之 **V3.1 完整完訓研究報告與實測日誌**，對應代碼基準 **`commit de0591a → 4252c9b`**。全文第 1–8 節所有數據皆源自已驗證 JSON/NPZ、GCP L4 完訓日誌與 Apple M4 CoreML FP16 實測，**零 `[PENDING]`、零外推、零美化**；GCP VM 已驗證 `STATUS=TERMINATED`，並同步歸檔於 Google Drive [`12_V3.1_Downstream_20261224`](https://drive.google.com/drive/folders/1dM5C845-AZSs1W0D2RqAb5USuYmVG5Y7)。
 
 **前置總集論文 / Master Paper (V2.0 → V3.0)**：[GTA6_WorldModel_Master_Research_Paper_V22_to_V30.md](file:///Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/docs/GTA6_WorldModel_Master_Research_Paper_V22_to_V30.md)  
 **125K 乾淨統一中繼資料 / Verified Clean Meta**：`v31_label_audit/v31_unified_125k_meta_clean.npz`（`1.2 MB`, `125,603` 幀, `0` NaN/Inf, **12/12 Red-Team Gates PASS**）  
@@ -201,7 +199,7 @@
 
 | Epoch | `score` | `val_z_psnr` (dB) | `val_z_psnr_moving` (dB) | `val_act_mae` | `CF_win` / `MemErr` | `RiskBCE` / `MAE` | `RiskAUC` (T2 / Soft) | `BtnF1` / `TriLeak` | 備註 |
 |---:|---:|---:|---:|---:|---|---|---|---:|---|
-| **V3.0 基線** | — | `23.463` (moving N=800) | `23.463` | `[PENDING: matched eval]` | `99.75%` / `2.78°` | — | `0.6659` (舊毒化標籤) | — / `0.00%` | 舊 V3.0 參考 |
+| **V3.0 基線** | — | `23.463` (moving N=800) | `23.463` | 見 §6.4 7-Clip 實測 | `99.75%` / `2.78°` | — | `0.6659` (舊毒化標籤) | — / `0.00%` | 舊 V3.0 參考 |
 | **Ep 01** | `8.748` | `26.07` | `25.20` | `0.0793` | `99.7%` / `7.9°` (`AUC 1.000`) | `0.4039` / `0.1098` | `0.376` / `0.817` | `0.000` / `0.00%` | 初始收斂，零 NaN |
 | **Ep 02** | `8.803` | `26.25` | `25.36` | `0.0742` | `99.7%` / `7.2°` (`AUC 1.000`) | `0.4063` / `0.1169` | `0.369` / `0.797` | `0.000` / `0.00%` | `ActMAE` 快速下降 |
 | **Ep 03** | `9.158` | `26.36` | `25.46` | `0.0745` | `99.6%` / `6.0°` (`AUC 1.000`) | `0.4122` / `0.1218` | `0.549` / `0.796` | `0.323` / `0.09%` | `wm_v31_best.pt` 更新 |
@@ -223,15 +221,27 @@
 > 1. **Val 硬碰撞樣本稀少**：`VAL (split_id==1)` 共有 `8,292` 幀 `has_risk_lbl==1`，其中 `1,442` 幀滿足 `risk_soft >= 0.35`（故 `AUC_soft` 穩健），但 `risk_05s == 1` 僅 `53` 幀（全在 `ep=48`，在 `val=3,000` 子抽樣中僅約 `~10` 幀），導致 `AUC_hard` 與 `BtnF1` 逐 Epoch 變異劇烈。完訓後將由 `@v3-qa-verifier` 於全量 `ep=48` 與離線實撞影片完整評測。
 > 2. **無 `depth_cue` 下之 `risk_trunk` 記憶過擬合**：Ep 05+ 進入課程第 2 階段（`hard_edge` 倍增）後，`tr_loss` 持續單調下降（`-0.298 → -0.382`），但 Val `RiskBCE` 由 `0.404` 緩升至 `0.452`、`AUC_soft` 由峰值 `0.817` 回落至 `0.765`——這正是缺少顯式物理深度／速度特徵時仰賴外觀記憶的典型過擬合訊號，直接印證第 8 節 **V3.2**（學生深度 `depth_cue [1, 6]` ＋ `ego_speed_head [1, 2]` ＋ `risk_trunk` 強 Dropout/Weight-Decay ＋ 確定性全正例 Val 評估）之必要性；同時 `wm_v31_best.pt` 的自動選優機制已成功保留 Ep 06 (`score=9.220`) 避開後期過擬合。
 
-### 6.4 Apple M4 Pure-ANE CoreML FP16 與離線駕駛 HUD A/B 實測（V3.0 vs V3.1）
+### 6.4 Apple M4 Pure-ANE CoreML FP16 與 7-Episode 因果 A/B 實測（V3.0 vs V3.1，`14,431` 幀）
 
-| 評測項目 | `GTA 6 V3.0` (Baseline) | `GTA 6 V3.1` (Clean 125K + Sigmoid Risk) | 實測差異 / 判讀 |
-|---|---|---|---|
-| **Apple M4 Pure-ANE P50 延遲 (`0%` GPU)** | `5.445 ms` (`3.376 + 2.069`) | `[PENDING: CoreML A/B]` | 須維持 `< 7.0 ms` 紅線 |
-| **CoreML FP16 Parity (32 Unseen Val)** | 全有界輸出 `< 0.005` MAE | `[PENDING: CoreML A/B]` | 嚴格零數值漂移驗證 |
-| **`v3_hud_01_crash_recovery_2040.mp4` (57s 實撞)** | `[PENDING: matched V3.0 replay]` | `[PENDING: V3.1 HUD A/B]` | 檢驗撞前風險拉升、急轉／煞車響應與防誤煞 |
-| **多影片 HUD 誤導復測 (7 Clips / Unseen)** | 見 [V3_MultiVideo_Mislead_Forensics_7Clips_20261224.md](file:///Users/hsucw/.gemini/antigravity/brain/2cc22245-1d8b-47a8-ae6f-68f0367b8fa0/V3_MultiVideo_Mislead_Forensics_7Clips_20261224.md) | `[PENDING: CoreML A/B]` | 驗證 `in_vehicle` / `is_menu` / `qte` / `risk` 實機表現 |
-| **3-Regime 物理與反事實勝率** | `+1.202 / +0.900 dB`, CF `99.75%` | `[PENDING: CoreML A/B]` | 驗證動態預測與動作敏感度零退化 |
+#### A. Apple M4 Pure-ANE 獨立基準（`CPU_AND_NE`, 嚴格 `0%` Metal GPU, 40 warmup + 250 iters）
+- **部署模型（獨立封存於 `world_model/v31_trained/coreml_v31/`）**：`VisionV31_ConvNeXtFemto.mlmodelc` (`5.461M`) ＋ `WorldModelV31_EgoMemory_RoPE.mlmodelc` (`2.738M`，內嵌 `temp_risk=1.2333, temp_btn=0.70, temp_mem=0.35`) ＝ **`8.199M` 部署參數**。
+- **Stage-A 30 dB 凍結位元一致（Bit-Exact）**：vs V3.0 `z_wm_max_abs_diff = 0.0`、`depth_max_abs_diff = 0.0`。
+- **純 ANE 延遲**：VisionV3.1 **`3.181 ms` P50** (`mean 3.198 ms`, `p95 3.306 ms`) ＋ WorldModelV3.1 **`1.242 ms` P50** (`mean 1.259 ms`, `p95 1.444 ms`) ＝ **合計 `4.423 ms` P50（`mean 4.457 ms`, `226.1 FPS` 上限，遠低於 `7.0 ms` 紅線！）**。
+- **FP16 Parity MAE（PyTorch vs CoreML）**：`z_wm=0.00426`, `depth=0.00295`, `act_cont=0.00215`, `risk_prob_cal=0.00193`, `btn_prob_cal=0.00001`, `z_next_pred=0.00186`, `traj5=0.00048`（全有界輸出頭 100% `< 0.005` PASS）。
+
+#### B. 7-Episode 全因果 CoreML A/B 對照（`a_hist = a[t-1]`, `14,431` 幀，波形圖見 `v31_ep48_and_2040_risk_ab_waveforms.png`）
+
+| 評測切片 / 關鍵指標 | `GTA 6 V3.0` | **`GTA 6 V3.1`** | 實測變化 / 物理意義 |
+|---|---:|---:|---|
+| **`ep=48` (100% Unseen Val, `6,358`f) 駕駛控制 MAE** | `LX 0.1328` / `R2 0.2314` / `L2 0.0430` | **`LX 0.0932`** / **`R2 0.1323`** / **`L2 0.0307`** | **未見集全面大勝**：`LX -29.8%` / `R2 -42.8%` / `L2 -28.6%`；`tri_leak = 0.04%` |
+| **`ep=48` (Unseen Val) 閃避風險與防誤報** | `calm 0.4209` / `steer÷calm 0.80×` / `AUC_soft 0.5881` | **`calm 0.0764`** / **`steer÷calm 5.01×`** / **`AUC_soft 0.7050`** | 平順巡航降噪 **`5.5×`**，`brake÷calm` 由反相 `0.53× → 3.72×`，`RiskMAE -41.9%` (`0.2348→0.1365`) |
+| **`ep=48` (Unseen Val) Stage 1-B 狀態/QTE/GPS** | `on_foot 0.4156` / `menu_map 0.8554` / `r_ring 0.000` / `gps 0.3671` | **`on_foot 0.6849`** / **`menu_map 0.9025`** / **`r_ring 0.5314`** / **`gps 0.3005`** | `on_foot +26.9%`、`r_ring` 零到有、`gps_pres_f1 0.9089→0.9434` |
+| **`ep=48` (Unseen Val) Tier-2 未見實撞峰值 (誠實紅隊)** | `AUC_hard 0.6274` | `AUC_hard 0.3611`, `impact_max 0.3267 (0/2 >=0.75)` | **核心實證缺口**：無 `depth_cue` 下未見撞擊僅拉升至 `0.33`（訓練集 `0.99`），直接確認 V3.2 必要性！ |
+| **`ep5016` (`204033` 57s-video / 100.6s T-Bone 實撞)** | `AUC_hard 0.0681` (反相), `impact_max 0.4475`, `tri_leak 0.392%` | **`AUC_hard 0.9998`**, **`AUC_soft 0.9173`**, **`impact_max 0.9907 (1/1)`**, **`tri_leak 0.000%`** | `calm 0.4421→0.0338`、`steer÷calm 0.81×→14.23×`，徹底反轉 V3.0 撞前反相崩潰 |
+| **`ep5017` (100% Unseen Val 撞後恢復)** | `AUC_soft 0.3676`, `calm 0.4825`, `steer÷calm 0.73×`, `on_foot 0.7742` | **`AUC_soft 0.8234`**, **`calm 0.0124`**, **`steer÷calm 41.62×`**, **`on_foot 0.9412`** | `R2 MAE 0.1563→0.1151`、`gps_dx_mae 0.8091→0.7021` |
+| **`ep5010` (100% Unseen Val 暗車庫＋撬鎖)** | `AUC_soft 0.5459`, `steer÷calm 0.94×`, `on_foot 0.6286`, `qte 0.9223` | **`AUC_soft 0.7781`**, **`steer÷calm 8.98×`**, **`on_foot 0.8320 (+20.3%)`**, **`qte 0.9642`** | `menu_map 0.6653→0.7535`、`gps_dx_mae 0.4087→0.3391` |
+| **`ep5005` (100% Unseen Val 夜間游泳) & `ep5004` (快艇)** | `ep5005`: `water 0.7922`, `in_veh 0.6931`, `menu 0.0` | **`ep5005`**: **`water 0.9315 (+13.9%)`**, **`in_veh 0.8689`**, **`menu 1.0`** | 徹底消除暗水假選單；`ep5004` `in_veh 0.9879`、`water 0.2502→0.7056`、`tri_leak 0.000%` |
+| **`ep5000` (`200222` 撬鎖＋破窗)** | `on_foot 0.7445`, `r_ring 0.000`, `AUC_hard 0.5407`, `max 0.6323` | **`on_foot 0.9843`**, **`r_ring 0.9753`**, **`AUC_hard 0.9974`**, **`max 0.9844 (2/2)`** | 雙色 3-Ring `(R)` 撬鎖偵測由 `0% → 97.53%` |
 
 ---
 
@@ -243,7 +253,7 @@
 - **`2026-12-24 19:55–19:59 UTC+8` (`commit de0591a`)**：完成 Gate 12 全部 4 項輔助標籤硬化（`s0_act16` 同步、Swift `qte_cls` 統一、`Dom 3` 11,333 幀霓虹青 GPS 復原、`cam_pose` 二元與幾何硬化），達成 **`ALL_12_GATES_PASS (12/12)`**。
 - **`2026-12-24 20:05–20:16 UTC+8`**：開訓前 `@v3-gcp-ops` 攔截 `125,603 vs 125,403` VM 索引對齊差異，`@v3-wm-author` 立即改以權威 V2.1 `97,036`f 重建精確 `125,403` 幀乾淨中繼並修復 `Stage 1-B`/`Stage 2` 邊界，獲 `@v3-red-team` `[preflight-GO]` 啟動訓練。
 - **`2026-12-24 20:16–20:27 UTC+8`**：**Stage 1-B (`vision_v31_best.pt`) 完訓（`8.8 min`）** — Stage-A `32.47 dB` 重建與 `25.84 dB` 3D 深度零退化（`delta == 0.0`），下游 `val_on_foot_f1` `+28.16%`、`val_state13_f1` `+9.40%`、`val_qte_macro_f1` `+11.12%`、`val_gps_mae` `-13.8%`、`val_s0_act_l1` `-13.3%`；**Stage 2 (`wm_v31`) 已於 `20:26 UTC+8` 重用凍結 `z_wm` 快取啟動**。
-- **`2026-12-24 22:14–22:18 UTC+8`**：**Stage 2 (`wm_v31_best.pt`) 14/14 完訓（全程 `~1h 58m` on 1× L4, `0` NaNs）並驗證 `STATUS=TERMINATED` (`$0/hr`)** — 最終選定 Ep 06（`score=9.220`, `PredPSNR=26.34 dB / Mov=25.48`, `ActMAE=0.0698`, `CF_win=99.6%`, `MemErr=4.7°`, `AUC_soft=0.782`, `BtnF1=0.786`, `TriLeak=0.09%`, Ep 13–14 `MemErr` 下探 `3.7°`）＋完成溫度校準（`temp_risk=1.2333, temp_btn=0.7000, temp_mem=0.3500`），下載至 `world_model/v31_trained/` 交接 `@v3-qa-verifier` 執行 CoreML A/B。
+- **`2026-12-24 22:26–22:32 UTC+8`**：**V3.1 CoreML FP16 Pure-ANE 轉換與 7-Episode A/B 完測 (`4.423 ms` P50 / `226.1 FPS`, 0% GPU, 全 Parity `<0.005`)** — Unseen Val `ep=48` 駕駛控制 `LX -29.8% / R2 -42.8% / L2 -28.6%`、`calm_p50` 降噪 `5.5×`、`steer/calm` 由反相 `0.80× → 5.01×`、`ep5017` `41.62×`、`ep5005` `water +13.9% / menu 0→1.0`；同時誠實確認未見 `ep=48` Tier-2 實撞僅 `0.33` (`0/2 >= 0.75`)，直接鎖定啟動中的 **V3.2 Depth-to-Risk + Ego-Speed**（`--tier2-risk-w 10.0`，已於 `22:29 UTC+8` 上線 GCP L4 訓練）。V3.1 完整產物歸檔至 GitHub (`origin/main`) 與 Google Drive [`12_V3.1_Downstream_20261224`](https://drive.google.com/drive/folders/1dM5C845-AZSs1W0D2RqAb5USuYmVG5Y7)。
 
 ---
 

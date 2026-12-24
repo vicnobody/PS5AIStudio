@@ -1,0 +1,82 @@
+{
+  "compute_units": "CPU_AND_NE (Strictly 0% Metal GPU)",
+  "stageA_invariance_vs_v30": {
+    "z_wm_max_abs_diff": 0.0,
+    "depth_max_abs_diff": 0.0,
+    "pass": true
+  },
+  "wm_calibration": {
+    "temp_risk": 1.2333,
+    "temp_btn": 0.7,
+    "temp_mem": 0.35,
+    "ckpt_epoch": 6,
+    "ckpt_score": 9.22,
+    "ckpt_cal_raw": {
+      "temp_risk": 1.2333,
+      "risk_nll_before_after": [
+        0.421,
+        0.417
+      ],
+      "temp_btn": 0.7,
+      "btn_nll_before_after": [
+        0.016,
+        0.0141
+      ],
+      "temp_mem": 0.35,
+      "mem_nll_before_after": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "deploy_params_m": {
+    "vision_v31": 5.461,
+    "wm_v31": 2.738,
+    "total": 8.199
+  },
+  "vision_v31_ane_fp16": {
+    "mean_ms": 3.198,
+    "p50_ms": 3.181,
+    "p95_ms": 3.306,
+    "min_ms": 3.145
+  },
+  "wm_v31_ane_fp16": {
+    "mean_ms": 1.259,
+    "p50_ms": 1.242,
+    "p95_ms": 1.444,
+    "min_ms": 1.136
+  },
+  "total_mean_ms": 4.457,
+  "total_p50_ms": 4.423,
+  "max_ane_fps_p50": 226.1,
+  "under_7ms_pass": true,
+  "fp16_parity_mae": {
+    "vision": {
+      "z_wm": 0.00426,
+      "sem_logits": 0.02167,
+      "depth": 0.00295,
+      "det_hm_logits": 0.01039,
+      "det_wh": 0.00208,
+      "clip": 0.00118,
+      "game_state_logits": 0.01754,
+      "qte_logits": 0.01767,
+      "nav_aux": 0.01147,
+      "s0_route_logits": 0.00574,
+      "s0_act_cont": 1e-05,
+      "s0_act_btn_logits": 0.00849,
+      "cam_pose": 0.0109
+    },
+    "world_model": {
+      "act_cont": 0.00215,
+      "act_conf": 0.00019,
+      "btn_prob_cal": 1e-05,
+      "risk_prob_cal": 0.00193,
+      "stuck_logit": 0.00123,
+      "traj5": 0.00048,
+      "z_next_pred": 0.00186,
+      "mem_target_bearing": 0.03296,
+      "mem_hit_prob": 0.0,
+      "stage_done_prob": 0.00031
+    }
+  }
+}
