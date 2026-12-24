@@ -25,6 +25,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -167,6 +170,41 @@ def build_load_save_steps(slot: int) -> List[Dict[str, Any]]:
     return steps
 
 
+def build_waypoint_nearest_paynspray_steps() -> List[Dict[str, Any]]:
+    """
+    Build deterministic zero-VLM DualSense sequence to set GPS waypoint to the nearest
+    `給點顏色噴漆店` (Pay 'n' Spray — sorted nearest-first in GTA VI zh-Hant Pause -> 地圖):
+      Verified directly against `map_09_car_list.jpg` + Trial #11/#12:
+      Map opens on `🗺` (below `▲`), followed by `💰` (+1), `🏋` (+2), `🔍 探索` (+3),
+      `🚗 載具` (+4), `🔫 武裝國度` (+5), `👕` (+6), `🍴` (+7).
+      Sequence:
+        options -> cross (地圖, settle 2.00s past fade-in so 1st press is never swallowed)
+        -> dpad_down×4 (`🚗 載具`) -> dpad_right -> dpad_down (`給點顏色噴漆店`)
+        -> dpad_right (#1 nearest shop) -> cross (設定目的地) -> options (exit map).
+    """
+    steps: List[Dict[str, Any]] = [
+        {"buttons": ["options"], "duration": 0.22},
+        {"duration": 1.10},
+        {"buttons": ["cross"], "duration": 0.20},
+        {"duration": 2.00},
+    ]
+    for _ in range(4):
+        steps.append({"buttons": ["dpad_down"], "duration": 0.16})
+        steps.append({"duration": 0.22})
+    steps.extend([
+        {"buttons": ["dpad_right"], "duration": 0.18},
+        {"duration": 0.30},
+        {"buttons": ["dpad_down"], "duration": 0.18},
+        {"duration": 0.30},
+        {"buttons": ["dpad_right"], "duration": 0.18},
+        {"duration": 0.35},
+        {"buttons": ["cross"], "duration": 0.22},
+        {"duration": 0.50},
+        {"buttons": ["options"], "duration": 0.22},
+    ])
+    return steps
+
+
 def build_save_to_ai_slot_steps(
     slot: int,
     manifest: Optional[Dict[str, Any]] = None,
@@ -271,6 +309,52 @@ def is_native_clip_done(status: Dict[str, Any], expected_clip_path: Optional[str
     return True
 
 
+def format_named_mp4_filename(clip_path: str, label: str = "", created_at_iso: str = "") -> str:
+    """
+    Build user-requested `YYYYMMDD_HHMM_<meaning>.mp4` filename from clip folder timestamp + meaning label.
+    Example: `.../20261224_231611_step3_verified_moving_ON_pos/clip.mp4` -> `20261224_2316_step3_verified_moving_ON_pos.mp4`.
+    """
+    p = Path(clip_path) if clip_path else Path("clip.mp4")
+    folder_name = p.parent.name if p.parent and p.parent.name else ""
+    m = re.match(r"^(\d{8})_(\d{4})\d{2}_(.+)$", folder_name)
+    if m:
+        stamp = f"{m.group(1)}_{m.group(2)}"
+        raw_meaning = label.strip() if label and label.strip() else m.group(3)
+    else:
+        stamp = ""
+        if created_at_iso:
+            digits = re.sub(r"[^0-9]", "", created_at_iso)
+            if len(digits) >= 12:
+                stamp = f"{digits[:8]}_{digits[8:12]}"
+        if not stamp:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M")
+        raw_meaning = label.strip() if label and label.strip() else (folder_name or p.stem or "clip")
+    meaning = re.sub(r"[^A-Za-z0-9_\-]+", "_", raw_meaning).strip("_")[:64] or "clip"
+    return f"{stamp}_{meaning}.mp4"
+
+
+def ensure_named_mp4_copy(clip_path: str, label: str = "", created_at_iso: str = "") -> str:
+    """
+    Create a `YYYYMMDD_HHMM_<meaning>.mp4` hardlink (falling back to copy) right next to `clip.mp4`
+    when `clip_path` exists on disk. Returns the named path (or "" if source doesn't exist).
+    """
+    if not clip_path:
+        return ""
+    src = Path(clip_path)
+    if not src.exists() or not src.is_file():
+        return ""
+    named_name = format_named_mp4_filename(clip_path, label=label, created_at_iso=created_at_iso)
+    dst = src.parent / named_name
+    if dst == src:
+        return str(dst)
+    if not dst.exists():
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+    return str(dst)
+
+
 def extract_native_clip_result(rec_res: Dict[str, Any], status_or_stop: Dict[str, Any]) -> Dict[str, Any]:
     """
     Normalize native Swift `POST /api/v3/clip/record` + `GET /api/v3/clip/status` (or `POST /api/v3/clip/stop`)
@@ -311,12 +395,16 @@ def extract_native_clip_result(rec_res: Dict[str, Any], status_or_stop: Dict[str
     ok_val = meta.get("ok") if "ok" in meta else status_or_stop.get("ok", False)
     frame_count = int(meta.get("frameCount", status_or_stop.get("frameCount", 0)) or 0)
     divergence_frames = int(meta.get("divergenceFrames", status_or_stop.get("divergenceFrames", 0)) or 0)
+    label_val = str(meta.get("label") or status_or_stop.get("label") or rec_res.get("label") or "")
+    created_iso = str(meta.get("createdAtISO") or "")
+    named_mp4 = ensure_named_mp4_copy(clip_path, label=label_val, created_at_iso=created_iso)
 
     return {
         "ok": bool(ok_val),
         "recorder": "native_swift_v3_clip",
         "clipPath": clip_path,
         "mp4Path": clip_path,
+        "namedMp4Path": named_mp4,
         "telemetryPath": telemetry_path,
         "metaPath": meta_path,
         "clipDir": clip_dir,
@@ -398,6 +486,9 @@ def record_single_run(
     )
     summary = json.loads(proc.stdout)
     summary["recorder"] = "python_toggle_harness"
+    mp4_path = str(summary.get("mp4Path") or summary.get("clipPath") or "")
+    if mp4_path and not summary.get("namedMp4Path"):
+        summary["namedMp4Path"] = ensure_named_mp4_copy(mp4_path, label=label)
     return summary
 
 
@@ -700,7 +791,26 @@ def run_self_test() -> int:
 
     assert DEFAULT_SETTLE_SEC == 27.0, f"expected DEFAULT_SETTLE_SEC=27.0, got {DEFAULT_SETTLE_SEC}"
     assert DEFAULT_FPS == 30, f"expected DEFAULT_FPS=30, got {DEFAULT_FPS}"
-    print("GOLDEN_SAVE_AB_RUNNER_SELF_TEST_PASSED (5 AI slots 2..6 + save_to_ai_slot gated + settle_sec=27.0 + fps=30 + native Swift 17-field replay verified)")
+    pns_steps = build_waypoint_nearest_paynspray_steps()
+    assert pns_steps[0]["buttons"] == ["options"] and pns_steps[-1]["buttons"] == ["options"]
+    assert pns_steps[3]["duration"] >= 2.00, "map fade-in settle after cross must be >= 2.00s"
+    assert sum(1 for x in pns_steps if x.get("buttons") == ["dpad_down"]) == 5, "4 downs to 🚗 載具 + 1 down to 給點顏色噴漆店"
+    assert sum(1 for x in pns_steps if x.get("buttons") == ["dpad_right"]) == 2
+    assert sum(float(x.get("duration", 0)) for x in pns_steps) < 12.0
+    # Verify YYYYMMDD_HHMM_<meaning>.mp4 naming helper & hardlink creation
+    assert format_named_mp4_filename(
+        "/tmp/clips_native/20261224_231611_step3_verified_moving_ON_pos/clip.mp4",
+        label="step3_verified_moving_ON_pos",
+    ) == "20261224_2316_step3_verified_moving_ON_pos.mp4"
+    with tempfile.TemporaryDirectory(prefix="v3_named_mp4_test_") as tmp_named:
+        clip_dir = Path(tmp_named) / "20261225_002544_white_sedan_ignition"
+        clip_dir.mkdir(parents=True)
+        raw_mp4 = clip_dir / "clip.mp4"
+        raw_mp4.write_bytes(b"fake-mp4")
+        named_out = ensure_named_mp4_copy(str(raw_mp4), label="white_sedan_ignition")
+        assert Path(named_out).name == "20261225_0025_white_sedan_ignition.mp4"
+        assert Path(named_out).exists() and Path(named_out).read_bytes() == b"fake-mp4"
+    print("GOLDEN_SAVE_AB_RUNNER_SELF_TEST_PASSED (5 AI slots 2..6 + save_to_ai_slot gated + pns_waypoint + named_mp4 + settle_sec=27.0 + fps=30 + native Swift 17-field replay verified)")
     return 0
 
 

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "description": "Audited clips quarantined from v3.2 DAgger/QTE hard-example training export (e.g. scripted anti-theft EV where game disabled DualSense controls).",
+  "excludedClips": [
+    {
+      "clipId": "20261225_012641_jeep_ignition_022mi_from_pns",
+      "reason": "Audit #150 FAIL: GTA VI autonomous anti-theft Pfister EV (□ 爬出) locked doors & initiated self-drive."
+    },
+    {
+      "clipId": "20261225_012652_drive_into_paynspray_022mi",
+      "reason": "Audit #150 FAIL: Game disabled manual controls during anti-theft Pfister EV self-drive to police station; DO NOT train DAgger."
+    },
+    {
+      "clipId": "20261225_013503_day_gas_suv_closed_loop_drive_pns",
+      "reason": "Audit #157 FAIL: 100% on-foot on I-97 elevated highway with 469/1200 false S1 in_vehicle predictions near traffic; quarantine from driving DAgger (retain for S1 hard-negative mining only)."
+    }
+  ]
+}

@@ -171,6 +171,8 @@ test("rule_toggles: defaults, overrides, allOff/dryRun/shadow, tagWithSampleMode
     phantomL2Filter: true,
     oodCaution: true,
     throttleFloor: true,
+    blockVehicleBailout: true,
+    bumperUnstuck: true,
     doorLockpickQTE: true,
     breakWindowFallback: true,
     hotwireK3: true,
@@ -657,7 +659,7 @@ test("opt_a_toggle_shield: allOff / all driving toggles false passes through mlA
     rawFrameDiff: 50.0,
     upperHoodLCR: [0.05, 0.05, 0.05],
     oodConf: 0.20,
-    mlAct: { lx: -0.44, ly: 0.11, r2: 0.91, l2: 0.37, buttons: ["r1"] },
+    mlAct: { lx: -0.44, ly: 0.11, r2: 0.91, l2: 0.37, buttons: ["r1", "triangle"] },
   });
 
   for (const cfg of [
@@ -670,6 +672,8 @@ test("opt_a_toggle_shield: allOff / all driving toggles false passes through mlA
         phantomL2Filter: false,
         oodCaution: false,
         throttleFloor: false,
+        blockVehicleBailout: false,
+        bumperUnstuck: false,
       },
     },
   ]) {
@@ -680,7 +684,7 @@ test("opt_a_toggle_shield: allOff / all driving toggles false passes through mlA
     assert.equal(r.action.lx, -0.44);
     assert.equal(r.action.r2, 0.91);
     assert.equal(r.action.l2, 0.37);
-    assert.deepEqual(Array.from(r.action.buttons), ["r1"]);
+    assert.deepEqual(Array.from(r.action.buttons), ["r1", "triangle"]);
   }
 });
 
@@ -705,6 +709,7 @@ test("steal_and_sell_car: full 4-stage mission (approach -> steal -> >35s moving
   });
 
   host.start("steal_and_sell_car", {
+    scanOnFirstAttempt: true,
     approachSec: 1.0,
     skipWake: false,
     driveSliceSec: 20.0,
@@ -1027,7 +1032,7 @@ test("steal_car: breakWindowFallback fires square hold on timeout_no_ring (ON) a
   assert.ok(finalAllOff && finalAllOff.done && finalAllOff.result.bypassed === true);
 });
 
-test("steal_car + k3_hotwire: break-window post-boarding fast circle-mash QTE completes hotwire and reaches in_vehicle", () => {
+test("steal_car + k3_hotwire: break-window post-boarding fast circle-mash QTE completes hotwire when s1 becomes in_vehicle (dead engine)", () => {
   const host = createHost({ matcher: () => 0.20 }); // no lockpick ring -> triggers breakWindowFallback
   host.start("steal_car", {
     skipWake: true,
@@ -1046,20 +1051,25 @@ test("steal_car + k3_hotwire: break-window post-boarding fast circle-mash QTE co
   let prevCircle = false;
   let sawR2DuringHotwire = false;
   let hotwireTicks = 0;
-  let hotwireDone = false;
+  let enteredCarDuringSettle = false;
+  let engineStarted = false;
   let finalStep = null;
 
   for (let i = 0; i < 800; i++) {
-    // Simulate GTA VI truck hotwire: remains on_foot/boarding (with camera motion!) until ~1.5s of circle mashing completes ○ ring
+    // Simulate GTA VI locked SUV/truck after □ 破窗: Jason climbs in (s1 -> in_vehicle, engineRunning: false, ○ ring glowing),
+    // then fast circle-mash completes the ○ ring -> engineRunning: true!
     const step = host.tick(makeObs({
-      s1: hotwireDone ? "in_vehicle" : "on_foot",
-      motion: hotwireDone ? 1.2 : 1.1, // high boarding motion must NOT prematurely abort circle hotwire before in_vehicle!
-      engineRunning: hotwireDone,
+      s1: enteredCarDuringSettle ? "in_vehicle" : "on_foot",
+      motion: engineStarted ? 2.5 : 0.2,
+      engineRunning: engineStarted,
     }));
     assert.equal(step.stop, false, `unexpected static guard stop: ${step.stopReason}`);
     if (step.done) {
       finalStep = step;
       break;
+    }
+    if (step.action.tag === "steal_break_window_settle") {
+      enteredCarDuringSettle = true;
     }
     if (step.action.tag === "pos:steal_k3_hotwire") {
       hotwireTicks++;
@@ -1069,9 +1079,8 @@ test("steal_car + k3_hotwire: break-window post-boarding fast circle-mash QTE co
       if (hasCircle && !prevCircle) circleTransitions++;
       prevCircle = hasCircle;
       if (step.action.r2 > 0.3) sawR2DuringHotwire = true;
-      // After ~1.4s (84 ticks = ~10 circle mash pulses), ○ hotwire ring completes -> s1 transitions to in_vehicle
       if (hotwireTicks >= 84) {
-        hotwireDone = true;
+        engineStarted = true;
       }
     }
   }
@@ -1144,13 +1153,14 @@ test("steal_car: lockpick_timeout triggers circle cancel -> breakWindowFallback,
   });
   const seenB = new Set();
   let hotwireTicksB = 0;
-  let seatedB = false;
+  let inCarDeadEngineB = false;
+  let engineStartedB = false;
   let finalB = null;
   for (let i = 0; i < 400; i++) {
     const step = hostPrefer.tick(makeObs({
-      s1: seatedB ? "in_vehicle" : "on_foot",
-      motion: 0.4,
-      engineRunning: seatedB,
+      s1: inCarDeadEngineB ? "in_vehicle" : "on_foot",
+      motion: engineStartedB ? 2.5 : 0.2,
+      engineRunning: engineStartedB,
     }));
     assert.equal(step.stop, false);
     if (step.done) {
@@ -1158,9 +1168,10 @@ test("steal_car: lockpick_timeout triggers circle cancel -> breakWindowFallback,
       break;
     }
     seenB.add(step.action.tag);
+    if (step.action.tag === "steal_break_window_settle") inCarDeadEngineB = true;
     if (step.action.tag === "pos:steal_k3_hotwire") {
       hotwireTicksB++;
-      if (hotwireTicksB >= 30) seatedB = true;
+      if (hotwireTicksB >= 30) engineStartedB = true;
     }
   }
   assert.ok(!seenB.has("steal_hold_tri"), "preferBreakWindow must skip steal_hold_tri");
@@ -1258,7 +1269,7 @@ test("steal_and_sell_car: Stage 1a scan_for_car -> Stage 1b move_to_car (visual 
 
     if (tick < 20) {
       assert.equal(step.action.tag, "mission_scan_for_car");
-      assert.equal(step.action.rx, 0.38);
+      assert.equal(step.action.rx, 0.72);
       sawScanPan = true;
     } else if (tick >= 20 && tick < 35) {
       assert.equal(step.action.tag, "mission_move_to_car");
@@ -1428,8 +1439,8 @@ test("qte_lockpick: LOCKPICK_HOT_RED_SIG slows to fine at redFineScore (>=0.30) 
   assert.equal(finalStep.result.reason, "unlocked");
 });
 
-test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (25) absorbs brief on_foot flicker, exits immediately on menu, and exits on >=25 on_foot frames", () => {
-  // Part A: 10-frame on_foot flicker mid-drive MUST NOT abort Stage 3; frame 1 of menu MUST exit immediately into sell_car_menu
+test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (150) absorbs 35f on_foot flicker, exits immediately on menu, and exits on >=150 on_foot frames", () => {
+  // Part A: 35-frame on_foot flicker mid-drive MUST NOT abort Stage 3; frame 1 of menu MUST exit immediately into sell_car_menu
   const hostFlicker = createHost();
   hostFlicker.start("steal_and_sell_car", {
     driveSliceSec: 5.0,
@@ -1443,8 +1454,8 @@ test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (25) absorbs br
   let finalA = null;
   for (let tick = 0; tick < 300; tick++) {
     let s1 = "in_vehicle";
-    if (tick >= 5 && tick < 15) s1 = "on_foot"; // 10-frame flicker (< 25 debounce)
-    else if (tick >= 40 && confirmTicks < 15) s1 = "menu"; // Pay 'n' Spray menu on tick 40
+    if (tick >= 5 && tick < 40) s1 = "on_foot"; // 35-frame flicker (< 90 debounce; beats Trial #4 33f flicker!)
+    else if (tick >= 60 && confirmTicks < 15) s1 = "menu"; // Pay 'n' Spray menu on tick 60
     else if (confirmTicks >= 15) s1 = "on_foot"; // Sold!
 
     const step = hostFlicker.tick(makeObs({
@@ -1463,10 +1474,10 @@ test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (25) absorbs br
       confirmTicks++;
     }
   }
-  assert.equal(enteredSellMenuAt, 40, `must enter sell_car_menu immediately on menu frame 40, got ${enteredSellMenuAt}`);
+  assert.equal(enteredSellMenuAt, 60, `must enter sell_car_menu immediately on menu frame 60, got ${enteredSellMenuAt}`);
   assert.ok(finalA && finalA.done && finalA.result.ok && finalA.result.reason === "car_sold");
 
-  // Part B: sustained on_foot (>= 25 consecutive frames) DOES exit Stage 3 cleanly
+  // Part B: sustained on_foot (>= 150 consecutive frames) DOES exit Stage 3 cleanly
   const hostExit = createHost();
   hostExit.start("steal_and_sell_car", {
     driveSliceSec: 5.0,
@@ -1474,7 +1485,7 @@ test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (25) absorbs br
   });
   let exitTick = -1;
   let finalB = null;
-  for (let tick = 0; tick < 100; tick++) {
+  for (let tick = 0; tick < 200; tick++) {
     const s1 = tick < 3 ? "in_vehicle" : "on_foot";
     const step = hostExit.tick(makeObs({ s1, motion: 0.2, engineRunning: s1 === "in_vehicle" }));
     assert.equal(step.stop, false);
@@ -1484,8 +1495,694 @@ test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (25) absorbs br
       break;
     }
   }
-  assert.equal(exitTick, 3 + 25 - 1, `must exit on exact 25th consecutive on_foot frame (tick 27), got ${exitTick}`);
+  assert.equal(exitTick, 3 + 150 - 1, `must exit on exact 150th consecutive on_foot frame (tick 152), got ${exitTick}`);
   assert.ok(finalB && finalB.done && finalB.result.reason === "exited_vehicle_before_menu");
+});
+
+test("Trial #1+#2 anti-air-steal fixes: shadow uC=0.21 & 1-frame ml triangle do NOT abort scan/move; melee motion=13.2 on_foot skips k3_hotwire", () => {
+  // Part A: building shadow (uC=0.21) + 1-frame mlAct triangle hallucination on tick 1 & tick 45 MUST NOT abort scan/move;
+  // sustained 24-frame mlAct triangle exits move_to_car early; high melee/crouch motion=13.2 while on_foot MUST STILL skip k3_hotwire!
+  const hostShadow = createHost({ matcher: () => 0.20 });
+  hostShadow.start("steal_and_sell_car", {
+    scanSec: 0.5,
+    approachSec: 7.0,
+    mlDoorConfirmFrames: 24,
+    maxSearchAttempts: 1,
+    skipWake: true,
+    steal: {
+      holdTriSec: 0.2,
+      holdSettleSec: 0.1,
+      lockpickWaitSec: 0.3,
+      cancelLockpickTapSec: 0.1,
+      cancelLockpickSettleSec: 0.1,
+      breakWindowHoldSec: 0.3,
+      breakWindowSettleSec: 0.3,
+      waitSeatedSec: 4.5,
+      emptyAirWaitSeatedSec: 0.3,
+    },
+  });
+
+  let scanTicks = 0;
+  let moveTicks = 0;
+  let sawHotwireOnEmptyAir = false;
+  let waitSeatedTicks = 0;
+  let finalStep = null;
+
+  for (let tick = 0; tick < 500; tick++) {
+    // 1-frame hallucinated triangle on tick 1 (during scan) & tick 40 (during move);
+    // real sustained triangle on ticks 60..90 (30 consecutive frames >= 24 confirm)
+    const mlBtns = tick === 1 || tick === 40 || (tick >= 60 && tick <= 90) ? ["triangle"] : [];
+    const step = hostShadow.tick(makeObs({
+      s1: "on_foot",
+      motion: 13.2, // Trial #2 melee/crouch camera spike while still on_foot MUST NOT trip k3_hotwire!
+      engineRunning: false,
+      upperHoodLCR: [0.30, 0.21, 0.30],
+      mlAct: { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: mlBtns },
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    if (step.action.tag === "mission_scan_for_car") scanTicks++;
+    if (step.action.tag === "mission_move_to_car") moveTicks++;
+    if (step.action.tag === "pos:steal_k3_hotwire") sawHotwireOnEmptyAir = true;
+    if (step.action.tag === "steal_wait_seated") waitSeatedTicks++;
+  }
+
+  assert.ok(scanTicks >= 28, `shadow uC=0.21 + 1f triangle must NOT skip 0.5s scan_for_car (got ${scanTicks} ticks)`);
+  assert.ok(moveTicks >= 50 && moveTicks < 70, `1f triangle must NOT abort move_to_car, 24f sustained triangle must exit early (got ${moveTicks} ticks)`);
+  assert.equal(sawHotwireOnEmptyAir, false, "even motion=13.2 melee spike while on_foot must NEVER fire k3_hotwire!");
+  assert.ok(waitSeatedTicks <= 25, `empty-air wait_seated must cut short to ~0.3s, got ${waitSeatedTicks} ticks`);
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok === false);
+  assert.equal(finalStep.result.summary.lastNearDoorReason, "ml_door_button");
+  assert.equal(finalStep.result.summary.steal.breakWindowHotwireSkippedEmptyAir, true);
+});
+
+test("Trial #3+#7 NPC-brawl safety & fast probe fix: unconfirmed free-roam uses triangle-only probe (ZERO square/circle) and finishes in ~4s", () => {
+  const host = createHost({ matcher: () => 0.20 }); // no lockpick ring, no vehicle
+  host.start("steal_and_sell_car", {
+    scanSec: 0.3,
+    approachSec: 0.3,
+    maxSearchAttempts: 1,
+    skipWake: true,
+  });
+
+  let sawSquareOrCircle = false;
+  let sawTriangle = false;
+  let stealStageTicks = 0;
+  let finalStep = null;
+  for (let tick = 0; tick < 600; tick++) {
+    const step = host.tick(makeObs({
+      s1: "on_foot",
+      motion: 0.8,
+      engineRunning: false,
+      mlAct: { lx: 0, ly: -0.6, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [] },
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    const btns = Array.from(step.action.buttons || []);
+    if (btns.includes("triangle")) sawTriangle = true;
+    if (btns.includes("square") || btns.includes("circle")) sawSquareOrCircle = true;
+    if (!step.action.tag.startsWith("mission_")) stealStageTicks++;
+  }
+
+  assert.ok(sawTriangle, "free-roam probe must still test triangle");
+  assert.equal(sawSquareOrCircle, false, "unconfirmed free-roam MUST NEVER press square or circle melee buttons on NPCs!");
+  // Default unconfirmed free-roam probe: holdTri(1.35) + settle(0.6) + lockpickWait(1.8) + emptyAirWait(1.0) = ~4.75s (~285 ticks, way below old 12s/720 ticks!)
+  assert.ok(stealStageTicks < 330, `unconfirmed free-roam sidewalk probe must cut short to <5.5s, got ${stealStageTicks} ticks`);
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok === false);
+  assert.equal(finalStep.result.summary.steal.brokeWindow, false);
+});
+
+test("Trial #4 fix: post-break-window (R) ignition ring completes in-place via qte_lockpick without re-pressing triangle", () => {
+  // Simulate G-Wagon (貝飛特 迪布達): initial triangle yields no door ring -> break window ->
+  // once inside (steal_break_window_settle finished), (R) ignition ring appears (ring=0.70, red=0.65) while s1 is still on_foot!
+  let afterBreakSettle = false;
+  let holdTicks = 0;
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      if (!afterBreakSettle) return 0.20;
+      if (sig.id === "lockpick_r_ring_v1") return 0.70;
+      if (sig.id === "lockpick_hot_red_v1") return 0.65;
+      return 0;
+    },
+  });
+
+  host.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    lockpickWaitSec: 0.3,
+    cancelLockpickTapSec: 0.1,
+    cancelLockpickSettleSec: 0.1,
+    breakWindowHoldSec: 0.3,
+    breakWindowSettleSec: 0.3,
+    breakWindowIgnitionRingSec: 2.0,
+    lockpick: { holdSec: 0.3 },
+  });
+
+  let triangleCountAfterBreak = 0;
+  let sawIgnitionHold = false;
+  let inVehicle = false;
+  let finalStep = null;
+  for (let tick = 0; tick < 500; tick++) {
+    const step = host.tick(makeObs({
+      s1: inVehicle ? "in_vehicle" : "on_foot",
+      motion: inVehicle ? 2.0 : 0.3,
+      engineRunning: inVehicle,
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    if (step.action.tag === "steal_break_window_settle") afterBreakSettle = true;
+    if (afterBreakSettle && step.action.buttons.includes("triangle")) triangleCountAfterBreak++;
+    if (afterBreakSettle && step.action.tag === "lockpick_hold_peak") {
+      sawIgnitionHold = true;
+      holdTicks++;
+      if (holdTicks >= 15) inVehicle = true;
+    }
+  }
+
+  assert.ok(sawIgnitionHold, "must complete post-break-window (R) ignition ring via qte_lockpick");
+  assert.equal(triangleCountAfterBreak, 0, "must NEVER press triangle to bail out before completing ignition ring");
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  assert.equal(finalStep.result.reason, "car_stolen");
+  assert.equal(finalStep.result.brokeWindow, true);
+});
+
+test("Trial #5 fix: NPC pullout during Stage 3 re-enters Stage 1 -> steals 2nd car -> drives -> sells car (maxDriveRetries)", () => {
+  let stealCalls = 0;
+  let holdPeakTicks = 0;
+  let ejectedOnce = false;
+  let driveTicks2 = 0;
+  let sellConfirms = 0;
+  let stage = "on_foot";
+  let prevTag = "";
+
+  const host = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
+  });
+  host.start("steal_and_sell_car", {
+    scanSec: 0.25,
+    approachSec: 0.25,
+    maxSearchAttempts: 1,
+    maxDriveRetries: 1,
+    driveExitOnFootFrames: 10,
+    driveSliceSec: 5.0,
+    maxDriveSlices: 2,
+    sellMenuDownSteps: 0,
+    skipWake: true,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.1, lockpick: { holdSec: 0.15 } },
+  });
+
+  let finalStep = null;
+  for (let tick = 0; tick < 600; tick++) {
+    const obs = makeObs({
+      s1: stage === "sold" ? "on_foot" : stage,
+      motion: stage === "in_vehicle" ? 3.5 : 0.3,
+      engineRunning: stage === "in_vehicle",
+      mlAct: { lx: 0, ly: stage === "on_foot" ? -0.6 : 0, r2: stage === "in_vehicle" ? 0.6 : 0, l2: 0, buttons: [] },
+    });
+    const step = host.tick(obs);
+    assert.equal(step.stop, false, `unexpected stop: ${step.stopReason}`);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    const tag = step.action.tag;
+    if (tag === "steal_hold_tri" && prevTag !== "steal_hold_tri") stealCalls++;
+    if (stage === "on_foot" && tag === "lockpick_hold_peak") {
+      holdPeakTicks++;
+      if (holdPeakTicks >= 6) {
+        stage = "in_vehicle";
+        holdPeakTicks = 0;
+      }
+    } else if (stage === "in_vehicle") {
+      if (!ejectedOnce) {
+        // Angry NPC yanks Jason out of car #1 on first driving tick!
+        ejectedOnce = true;
+        stage = "on_foot";
+      } else {
+        driveTicks2++;
+        if (driveTicks2 >= 15) stage = "menu";
+      }
+    } else if (stage === "menu" && step.action.buttons.includes("cross")) {
+      sellConfirms++;
+      if (sellConfirms >= 12) stage = "sold";
+    }
+    prevTag = tag;
+  }
+
+  assert.equal(stealCalls, 2, "must re-enter Stage 1->2 and steal a 2nd car after NPC pullout");
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  assert.equal(finalStep.result.reason, "car_sold");
+  assert.equal(finalStep.result.summary.driveRetries, 1);
+  assert.equal(finalStep.result.summary.sold, true);
+});
+
+test("postStealGetawaySec (obstacle-gated) & set_paynspray_waypoint (zero-VLM GPS macro) work cleanly", () => {
+  // Part A: standalone set_paynspray_waypoint emits exact deterministic button sequence
+  const hostWp = createHost();
+  hostWp.start("set_paynspray_waypoint", {});
+  const buttonTransitions = [];
+  let prevBtnKey = "";
+  let finalWp = null;
+  for (let i = 0; i < 600; i++) {
+    const step = hostWp.tick(makeObs({ s1: "in_vehicle", motion: 0.0 }));
+    assert.equal(step.stop, false, `unexpected guard stop: ${step.stopReason}`);
+    if (step.done) {
+      finalWp = step;
+      break;
+    }
+    const key = (step.action.buttons || []).join(",");
+    if (key && key !== prevBtnKey) buttonTransitions.push(key);
+    prevBtnKey = key;
+  }
+  assert.deepEqual(buttonTransitions, [
+    "options",
+    "cross",
+    "dpad_down",
+    "dpad_down",
+    "dpad_down",
+    "dpad_down",
+    "dpad_right",
+    "dpad_down",
+    "dpad_right",
+    "cross",
+    "options",
+  ]);
+  assert.ok(finalWp && finalWp.done && finalWp.result.ok && finalWp.result.reason === "paynspray_waypoint_set");
+  assert.ok(finalWp.result.elapsed >= 7.5, `expected >=7.5s total with 2.00s map fade + 4x dpad_down, got ${finalWp.result.elapsed}`);
+
+  // Part B: postStealGetawaySec accelerates at r2=0.65 with tag pos:steal_getaway right after steal,
+  // AND autoMarkPayNSpray sets GPS when enabled
+  let holdTicks = 0;
+  let inVeh = false;
+  const hostGetaway = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
+  });
+  hostGetaway.start("steal_and_sell_car", {
+    assumeAtDoor: true,
+    skipWake: true,
+    postStealGetawaySec: 0.5,
+    autoMarkPayNSpray: true,
+    driveSliceSec: 1.0,
+    maxDriveSlices: 1,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.1, lockpick: { holdSec: 0.15 } },
+  });
+  let getawayTicks = 0;
+  let sawWaypointTag = false;
+  let finalG = null;
+  for (let i = 0; i < 800; i++) {
+    const step = hostGetaway.tick(makeObs({
+      s1: inVeh ? "in_vehicle" : "on_foot",
+      motion: inVeh ? 3.0 : 0.3,
+      engineRunning: inVeh,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalG = step;
+      break;
+    }
+    if (step.action.tag === "lockpick_hold_peak") {
+      holdTicks++;
+      if (holdTicks >= 6) inVeh = true;
+    }
+    if (step.action.tag === "pos:steal_getaway") {
+      assert.equal(step.action.r2, 0.65);
+      assert.equal(step.action.l2, 0);
+      getawayTicks++;
+    }
+    if (step.action.tag === "pos:set_paynspray_waypoint") sawWaypointTag = true;
+  }
+  assert.ok(getawayTicks >= 28, `expected ~0.5s (30 ticks) pos:steal_getaway, got ${getawayTicks}`);
+  assert.ok(sawWaypointTag, "expected autoMarkPayNSpray to invoke set_paynspray_waypoint");
+  assert.ok(finalG && finalG.done && finalG.result.ok && finalG.result.summary.payNSprayMarked === true);
+
+  // Part C: obstacle guard (upperHoodLCR[1] = 0.15 < 0.25) skips pos:steal_getaway completely
+  let holdTicksC = 0;
+  let inVehC = false;
+  const hostObs = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
+  });
+  hostObs.start("steal_and_sell_car", {
+    assumeAtDoor: true,
+    skipWake: true,
+    postStealGetawaySec: 1.0,
+    driveSliceSec: 1.0,
+    maxDriveSlices: 1,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.1, lockpick: { holdSec: 0.15 } },
+  });
+  let obsGetawayTicks = 0;
+  for (let i = 0; i < 400; i++) {
+    const step = hostObs.tick(makeObs({
+      s1: inVehC ? "in_vehicle" : "on_foot",
+      motion: inVehC ? 2.5 : 0.3,
+      engineRunning: inVehC,
+      upperHoodLCR: [0.50, 0.15, 0.50], // wall right in front of hood!
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) break;
+    if (step.action.tag === "lockpick_hold_peak") {
+      holdTicksC++;
+      if (holdTicksC >= 6) inVehC = true;
+    }
+    if (step.action.tag === "pos:steal_getaway") obsGetawayTicks++;
+  }
+  assert.equal(obsGetawayTicks, 0, "obstacle uC=0.15 < 0.25 must skip pos:steal_getaway!");
+});
+
+test("Trial #8 fix: without vehFrac, attempt 1 starts directly in move_to_car (V3 ONFOOT_APPROACH_CAR), scanning only on retry attempt >= 2", () => {
+  const host = createHost({ matcher: () => 0.20 });
+  host.start("steal_and_sell_car", {
+    approachSec: 0.3,
+    maxSearchAttempts: 2,
+    skipWake: true,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.1, lockpickWaitSec: 0.2, emptyAirWaitSeatedSec: 0.2 },
+  });
+
+  const firstAttemptTags = [];
+  let sawSecondAttemptScan = false;
+  let stealHits = 0;
+  let prevTag = "";
+  for (let i = 0; i < 600; i++) {
+    const step = host.tick(makeObs({
+      s1: "on_foot",
+      motion: 0.8,
+      engineRunning: false,
+      mlAct: { lx: 0.1, ly: -0.7, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [] },
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) break;
+    const tag = step.action.tag;
+    if (stealHits === 0 && firstAttemptTags[firstAttemptTags.length - 1] !== tag) {
+      firstAttemptTags.push(tag);
+    }
+    if (tag === "steal_hold_tri" && prevTag !== "steal_hold_tri") stealHits++;
+    if (stealHits >= 1 && tag === "mission_scan_for_car") sawSecondAttemptScan = true;
+    prevTag = tag;
+  }
+
+  assert.equal(firstAttemptTags[0], "mission_move_to_car", `attempt 1 must start in move_to_car (not blind scan), got ${firstAttemptTags}`);
+  assert.ok(!firstAttemptTags.includes("mission_scan_for_car"), "attempt 1 without vehFrac must NOT spin away in scan_for_car");
+  assert.ok(sawSecondAttemptScan, "retry attempt 2 must run mission_scan_for_car");
+});
+
+test("qte_lockpick + steal_car: false-ring camera-spin guard aborts in ~0.45s (false_ring_camera_spun) and routes directly to steal_break_window", () => {
+  // Part A: standalone qte_lockpick — bright △/□ prompt false-matches ringScore=0.70 (redScore=0.10)
+  // while sweeping rx/ry spins 3D camera (motion=8.5 >= 6.5) -> must abort in ~0.45s with false_ring_camera_spun!
+  const hostSpin = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.70),
+  });
+  hostSpin.start("qte_lockpick", { timeoutSec: 10.0, falseRingMotionThresh: 6.5, falseRingAbortSec: 0.45 });
+  let spinTicks = 0;
+  let finalSpin = null;
+  for (let i = 0; i < 120; i++) {
+    const step = hostSpin.tick(makeObs({ s1: "on_foot", motion: 8.5, engineRunning: false }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalSpin = step;
+      break;
+    }
+    spinTicks++;
+  }
+  assert.ok(finalSpin && finalSpin.done && finalSpin.result.ok === false);
+  assert.equal(finalSpin.result.reason, "false_ring_camera_spun");
+  assert.ok(spinTicks <= 35, `must abort false camera spin within ~0.5s (30 ticks), got ${spinTicks} ticks`);
+
+  // Part B: steal_car on false_ring_camera_spun skips circle cancel and goes straight to steal_break_window -> car_stolen
+  const hostSteal = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.70),
+  });
+  hostSteal.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    breakWindowHoldSec: 0.3,
+    breakWindowSettleSec: 0.3,
+    breakWindowIgnitionRingSec: 0,
+    waitSeatedSec: 0.5,
+  });
+  let sawCancelCircle = false;
+  let sawBreakWindow = false;
+  let inCarB = false;
+  let finalSteal = null;
+  for (let i = 0; i < 300; i++) {
+    const step = hostSteal.tick(makeObs({
+      s1: inCarB ? "in_vehicle" : "on_foot",
+      motion: inCarB ? 2.0 : 8.5,
+      engineRunning: inCarB,
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalSteal = step;
+      break;
+    }
+    if (step.action.tag === "steal_cancel_lockpick") sawCancelCircle = true;
+    if (step.action.tag === "steal_break_window") sawBreakWindow = true;
+    if (step.action.tag === "steal_break_window_settle") inCarB = true;
+  }
+  assert.equal(sawCancelCircle, false, "false_ring_camera_spun had no lockpick UI open -> skip circle cancel!");
+  assert.ok(sawBreakWindow, "false_ring_camera_spun must immediately trigger steal_break_window");
+  assert.ok(finalSteal && finalSteal.done && finalSteal.result.ok);
+  assert.equal(finalSteal.result.lockpick.reason, "false_ring_camera_spun");
+  assert.equal(finalSteal.result.brokeWindow, true);
+});
+
+test("Trial #10a fix: qte_lockpick started while ALREADY s1 === in_vehicle solves in-car (R) ignition ring instead of exiting on frame 1", () => {
+  // Simulate Vapid Rumpo in parking garage: s1 is ALREADY "in_vehicle" (engineRunning: false) with (R) ring visible;
+  // after 30 hold ticks the ring clears (score drops to 0.15) -> returns ignition_ring_cleared!
+  let holdTicks = 0;
+  let sweepTicks = 0;
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      if (holdTicks >= 30) return 0.15; // ring cleared after pink completion!
+      if (sig.id === "lockpick_r_ring_v1") return 0.72;
+      if (sig.id === "lockpick_hot_red_v1") return sweepTicks >= 10 ? 0.65 : 0.10;
+      return 0;
+    },
+  });
+  host.start("qte_lockpick", { timeoutSec: 8.0, holdSec: 0.9 });
+
+  let finalStep = null;
+  for (let i = 0; i < 240; i++) {
+    const step = host.tick(makeObs({ s1: "in_vehicle", motion: 0.3, engineRunning: false }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    if (step.action.tag === "lockpick_sweep" || step.action.tag === "lockpick_fine") sweepTicks++;
+    if (step.action.tag === "lockpick_hold_peak") holdTicks++;
+  }
+
+  assert.ok(sweepTicks >= 10, `must sweep in-car (R) ring instead of exiting on frame 1, got ${sweepTicks} sweep ticks`);
+  assert.ok(holdTicks >= 30, `must hold peak until ring clears, got ${holdTicks} hold ticks`);
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  assert.equal(finalStep.result.reason, "ignition_ring_cleared");
+});
+
+test("Trial #21 fix: post-lockpick in-cab ○ hotwire runs k3_hotwire (circle mash) when S1 reads parked van as on_foot, without re-pressing triangle", () => {
+  // Simulate DTH van (威皮 瀾波): qte_lockpick holds pink peak (heldPeakOnce=true) & door unlocks,
+  // Jason boards while S1 still reads on_foot with ○ ignition ring -> steal_car runs k3_hotwire (circle mash)
+  // in-place without exiting/re-entering -> s1 transitions to in_vehicle -> car_stolen (hotwired: true)!
+  let holdPeakTicks = 0;
+  let hotwireTicks = 0;
+  let circlePulses = 0;
+  let prevCircle = false;
+  let startedEngine = false;
+  let triangleAfterLockpick = 0;
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      if (holdPeakTicks >= 20) return 0.15; // door ring cleared once unlocked
+      if (sig.id === "lockpick_r_ring_v1") return 0.72;
+      if (sig.id === "lockpick_hot_red_v1") return 0.65;
+      return 0;
+    },
+  });
+  host.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    lockpick: { timeoutSec: 0.6, holdSec: 0.35, maxRounds: 1 },
+    postLockpickBoardSec: 0.4,
+    postLockpickHotwireSec: 2.5,
+  });
+
+  let finalStep = null;
+  for (let i = 0; i < 400; i++) {
+    const step = host.tick(makeObs({
+      s1: startedEngine ? "in_vehicle" : "on_foot",
+      motion: startedEngine ? 2.5 : 0.3,
+      engineRunning: startedEngine,
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    const tag = step.action.tag;
+    if (tag === "lockpick_hold_peak") holdPeakTicks++;
+    if (holdPeakTicks >= 20 && step.action.buttons.includes("triangle")) triangleAfterLockpick++;
+    if (tag === "pos:steal_k3_hotwire") {
+      hotwireTicks++;
+      const hasCircle = step.action.buttons.includes("circle");
+      if (hasCircle && !prevCircle) circlePulses++;
+      prevCircle = hasCircle;
+      if (hotwireTicks >= 45) startedEngine = true;
+    }
+  }
+
+  assert.ok(circlePulses >= 4, `expected in-cab circle mash hotwire after lockpick, got ${circlePulses} pulses`);
+  assert.equal(triangleAfterLockpick, 0, "must NOT press triangle to bail out before completing in-cab hotwire");
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  assert.equal(finalStep.result.reason, "car_stolen");
+  assert.equal(finalStep.result.hotwired, true);
+  assert.equal(finalStep.result.brokeWindow, false);
+});
+
+test("Trial #24b fix: blockVehicleBailout strips mlAct triangle mid-drive (solo pos:block_bailout & alongside pos:cruise_floor), ON vs OFF", () => {
+  // 1) Solo bailout during normal cruise (r2=0.75) -> strips triangle, preserves r1, tags pos:block_bailout
+  const hostOn = createHost();
+  hostOn.start("opt_a_toggle_shield", { durationSec: 5.0 });
+  const rSolo = hostOn.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 6.0,
+    upperHoodLCR: [0.70, 0.80, 0.78],
+    mlAct: { lx: 0.05, r2: 0.75, l2: 0.0, buttons: ["triangle", "r1"] },
+  }));
+  assert.equal(rSolo.action.tag, "pos:block_bailout");
+  assert.deepEqual(Array.from(rSolo.action.buttons), ["r1"]);
+
+  // 2) Exact Trial #24b f=356..368 scenario: r2=0.0 triggers pos:cruise_floor AND mlAct has ["triangle"]
+  const rWithFloor = hostOn.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 1.0,
+    upperHoodLCR: [0.68, 0.81, 0.82],
+    mlAct: { lx: 0.0, r2: 0.0, l2: 0.0, buttons: ["triangle"] },
+  }));
+  assert.equal(rWithFloor.action.tag, "pos:cruise_floor");
+  assert.equal(rWithFloor.action.r2, 0.36);
+  assert.deepEqual(Array.from(rWithFloor.action.buttons), [], "triangle MUST still be stripped alongside pos:cruise_floor");
+
+  // 3) OFF via blockVehicleBailout:false or alias blockExitTriangle:false -> passes triangle through with neg:block_bailout
+  for (const offCfg of [{ toggles: { blockVehicleBailout: false } }, { toggles: { blockExitTriangle: false } }]) {
+    const hostOff = createHost();
+    hostOff.start("opt_a_toggle_shield", Object.assign({ durationSec: 5.0 }, offCfg));
+    const rOff = hostOff.tick(makeObs({
+      s1: "in_vehicle",
+      motion: 6.0,
+      upperHoodLCR: [0.70, 0.80, 0.78],
+      mlAct: { lx: 0.05, r2: 0.75, l2: 0.0, buttons: ["triangle"] },
+    }));
+    assert.equal(rOff.action.tag, "neg:block_bailout");
+    assert.deepEqual(Array.from(rOff.action.buttons), ["triangle"]);
+  }
+});
+
+test("Trial #24b fix: bumperUnstuck triggers reverse+steer on pinned burnout (uC=0.80, r2>0.2, motion<3.0 >=2.5s), ON vs OFF", () => {
+  // Simulate exact Trial #24b van burnout: uC=0.80, uL=0.63 < uR=0.82, r2=0.75, motion=1.2
+  const hostOn = createHost();
+  hostOn.start("opt_a_toggle_shield", { durationSec: 10.0 });
+
+  let unstuckTicks = 0;
+  let sawSteer = 0;
+  let firstUnstuckTick = -1;
+  for (let i = 0; i < 160; i++) {
+    const r = hostOn.tick(makeObs({
+      dt: 1 / 30,
+      s1: "in_vehicle",
+      motion: 1.2,
+      upperHoodLCR: [0.63, 0.80, 0.82],
+      mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: i === 80 ? ["triangle"] : [] },
+    }));
+    if (r.action.tag === "pos:bumper_unstuck") {
+      if (firstUnstuckTick < 0) firstUnstuckTick = i;
+      unstuckTicks++;
+      sawSteer = r.action.lx;
+      assert.equal(r.action.l2, 0.85);
+      assert.equal(r.action.r2, 0);
+      assert.equal(r.action.buttons.includes("triangle"), false, "must also strip triangle during unstuck");
+    }
+  }
+  assert.ok(firstUnstuckTick >= 70 && firstUnstuckTick <= 80, `expected unstuck at ~2.5s (tick ~75), got tick ${firstUnstuckTick}`);
+  assert.ok(unstuckTicks >= 45 && unstuckTicks <= 52, `expected ~1.6s (~48 ticks) of reverse+steer, got ${unstuckTicks}`);
+  assert.equal(sawSteer, -0.75, "uL<uR should steer -0.75 in reverse to swing nose right");
+
+  // OFF (bumperUnstuck: false) -> tags neg:bumper_unstuck and preserves mlAct r2
+  const hostOff = createHost();
+  hostOff.start("opt_a_toggle_shield", { durationSec: 10.0, toggles: { bumperUnstuck: false } });
+  let negTicks = 0;
+  for (let i = 0; i < 90; i++) {
+    const r = hostOff.tick(makeObs({
+      dt: 1 / 30,
+      s1: "in_vehicle",
+      motion: 1.2,
+      upperHoodLCR: [0.63, 0.80, 0.82],
+      mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: [] },
+    }));
+    if (r.action.tag === "neg:bumper_unstuck") {
+      negTicks++;
+      assert.equal(r.action.r2, 0.75);
+      assert.equal(r.action.l2, 0.0);
+    }
+  }
+  assert.ok(negTicks >= 10, `expected neg:bumper_unstuck after 2.5s when toggle OFF, got ${negTicks}`);
+
+  // Normal acceleration (motion rises >= 3.0 at 0.5s) -> ZERO unstuck false triggers
+  const hostNormal = createHost();
+  hostNormal.start("opt_a_toggle_shield", { durationSec: 5.0 });
+  for (let i = 0; i < 120; i++) {
+    const r = hostNormal.tick(makeObs({
+      dt: 1 / 30,
+      s1: "in_vehicle",
+      motion: i < 15 ? 1.0 : 7.4,
+      upperHoodLCR: [0.65, 0.80, 0.82],
+      mlAct: { lx: 0.0, r2: 0.75, l2: 0.0, buttons: [] },
+    }));
+    assert.notEqual(r.action.tag, "pos:bumper_unstuck", "normal acceleration must NOT trigger bumper_unstuck");
+  }
+});
+
+test("Trial #25 fix: bumperUnstuck accumulates & completes across S1 in_vehicle<->on_foot flicker during exitOnFootFrames (150) debounce", () => {
+  const host = createHost();
+  host.start("opt_a_toggle_shield", {
+    durationSec: 10.0,
+    exitOnStateChange: true,
+    exitOnFootFrames: 150,
+  });
+
+  let unstuckTicks = 0;
+  let exitedEarly = false;
+  for (let i = 0; i < 150; i++) {
+    // Flicker on_foot for frames 15..125 (110 frames < 150 cap, matching Trial #25 f=941..1059!)
+    const s1 = i < 15 || i > 125 ? "in_vehicle" : "on_foot";
+    const r = host.tick(makeObs({
+      dt: 1 / 30,
+      s1,
+      motion: 1.0,
+      upperHoodLCR: [0.62, 0.78, 0.80],
+      mlAct: { lx: 0.0, r2: 0.70, l2: 0.0, buttons: i === 50 ? ["triangle"] : [] },
+    }));
+    if (r.done) {
+      exitedEarly = true;
+      break;
+    }
+    if (i === 50) {
+      assert.equal(r.action.buttons.includes("triangle"), false, "triangle must remain stripped during flicker debounce");
+    }
+    if (r.action.tag === "pos:bumper_unstuck") unstuckTicks++;
+  }
+  assert.equal(exitedEarly, false, "110-frame S1 tall-van flicker must NOT exit Stage 3 under driveExitOnFootFrames=150");
+  assert.ok(unstuckTicks >= 45 && unstuckTicks <= 52, `expected full 1.6s bumper_unstuck across flicker, got ${unstuckTicks} ticks`);
+
+  // Trial #26 fix: assumeInVehicle:true keeps throttleFloor + bumperUnstuck + blockVehicleBailout alive
+  // even when tree branches occlude S1 as on_foot for >30s (still yields on menu!)
+  const hostAssume = createHost();
+  hostAssume.start("opt_a_toggle_shield", { durationSec: 10.0, assumeInVehicle: true });
+  let assumeFloorTicks = 0;
+  let assumeUnstuckTicks = 0;
+  for (let i = 0; i < 140; i++) {
+    const r = hostAssume.tick(makeObs({
+      dt: 1 / 30,
+      s1: "on_foot",
+      motion: 0.4,
+      upperHoodLCR: [0.65, 0.78, 0.80],
+      mlAct: { lx: 0.0, r2: 0.0, l2: 0.0, buttons: i === 10 ? ["triangle"] : [] },
+    }));
+    if (i === 10) assert.equal(r.action.buttons.includes("triangle"), false);
+    if (r.action.tag === "pos:cruise_floor") assumeFloorTicks++;
+    if (r.action.tag === "pos:bumper_unstuck") assumeUnstuckTicks++;
+  }
+  assert.ok(assumeFloorTicks >= 70, `assumeInVehicle must apply cruise_floor during tree occlusion, got ${assumeFloorTicks}`);
+  assert.ok(assumeUnstuckTicks >= 45, `assumeInVehicle must trigger bumper_unstuck if stationary under tree, got ${assumeUnstuckTicks}`);
 });
 
 // ---------------------------------------------------------------------------

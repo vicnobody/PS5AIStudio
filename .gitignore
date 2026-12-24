@@ -86,6 +86,8 @@ world_model/v2_f1_trained/
 world_model/v3_hard_examples/
 world_model/v3_live_audit/*
 !world_model/v3_live_audit/*.py
+!world_model/v3_live_audit/HOURLY_STATUS_LATEST.md
+!world_model/v3_live_audit/training_exclude_clips.json
 world_model/v3_trained/
 world_model/v3_pipeline/coreml_v3_bench/
 world_model/v3_pipeline/v3_new_pack/

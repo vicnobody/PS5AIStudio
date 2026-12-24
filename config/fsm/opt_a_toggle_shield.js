@@ -10,6 +10,8 @@
     "phantomL2Filter",
     "oodCaution",
     "throttleFloor",
+    "blockVehicleBailout",
+    "bumperUnstuck",
   ];
 
   function safeDt(obs) {
@@ -78,11 +80,22 @@
     const exitOnStateChange = Boolean(c.exitOnStateChange);
     const exitOnFootFrames = Math.max(0, Math.floor(Number(c.exitOnFootFrames) || 0));
     const exitOnK3 = Boolean(c.exitOnK3);
+    const bumperStuckMotionThresh = c.bumperStuckMotionThresh !== undefined ? Number(c.bumperStuckMotionThresh) : 3.0;
+    const bumperStuckBlockedSec = c.bumperStuckBlockedSec !== undefined ? Number(c.bumperStuckBlockedSec) : 1.8;
+    const bumperStuckSec = c.bumperStuckSec !== undefined ? Number(c.bumperStuckSec) : 2.5;
+    const bumperUnstuckSec = c.bumperUnstuckSec !== undefined ? Number(c.bumperUnstuckSec) : 1.6;
+    const bumperUnstuckCooldownSec = c.bumperUnstuckCooldownSec !== undefined ? Number(c.bumperUnstuckCooldownSec) : 1.2;
 
     let elapsed = 0;
     let sawK3 = false;
     let interventions = 0;
     let nonVehicleStreak = 0;
+    let everInVehicle = false;
+    let stuckThrottleSec = 0;
+    let unstuckLeftSec = 0;
+    let unstuckCooldownSec = 0;
+    let unstuckSteer = -0.75;
+    let unstuckCount = 0;
 
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
@@ -101,9 +114,16 @@
         }
       }
 
+      if (obs.s1 === "in_vehicle") {
+        everInVehicle = true;
+        nonVehicleStreak = 0;
+      } else {
+        nonVehicleStreak++;
+      }
+
       if (exitOnStateChange) {
         if (obs.s1 === "in_vehicle") {
-          nonVehicleStreak = 0;
+          // stay in driving slice
         } else if (obs.s1 === "menu") {
           // Always exit IMMEDIATELY on menu so Stage 4 sell_car_menu triggers on frame 1
           return {
@@ -114,18 +134,15 @@
             interventions: interventions,
             elapsed: elapsed,
           };
-        } else {
-          nonVehicleStreak++;
-          if (exitOnFootFrames <= 0 || nonVehicleStreak >= exitOnFootFrames) {
-            return {
-              ok: true,
-              reason: "state_changed:" + String(obs.s1 || "unknown"),
-              s1: obs.s1,
-              needsHotwire: sawK3,
-              interventions: interventions,
-              elapsed: elapsed,
-            };
-          }
+        } else if (exitOnFootFrames <= 0 || nonVehicleStreak >= exitOnFootFrames) {
+          return {
+            ok: true,
+            reason: "state_changed:" + String(obs.s1 || "unknown"),
+            s1: obs.s1,
+            needsHotwire: sawK3,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
         }
       }
 
@@ -194,7 +211,37 @@
         }
       }
 
-      // Rules C, D, E (normal cruise / filter / caution rules when emergency A/B did not take over)
+      // Trial #25/#26 fix: preserve driving context across transient S1 on_foot flicker (e.g. tall vans/trees)
+      // or explicit cfg.assumeInVehicle (for closed-loop-drive when confirmed seated), keeping throttleFloor,
+      // bumperUnstuck, and blockVehicleBailout alive instead of stalling or leaking bailout triangle!
+      const flickerDebounceCap = exitOnFootFrames > 0 ? exitOnFootFrames : 30;
+      const inDrivingContext =
+        (Boolean(c.assumeInVehicle) && obs.s1 !== "menu") ||
+        obs.s1 === "in_vehicle" ||
+        (everInVehicle && obs.s1 !== "menu" && nonVehicleStreak < flickerDebounceCap);
+
+      // Active bumper-unstuck reverse maneuver (Trial #24b/#25 fix: reverse+steer out of pinned bumper burnout)
+      if (unstuckCooldownSec > 0) {
+        unstuckCooldownSec = Math.max(0, unstuckCooldownSec - dt);
+      }
+      if (unstuckLeftSec > 0) {
+        if (!inDrivingContext) {
+          unstuckLeftSec = 0;
+          stuckThrottleSec = 0;
+        } else if (!activeTag) {
+          act.l2 = 0.85;
+          act.r2 = 0;
+          act.lx = unstuckSteer;
+          activeTag = makeTag("bumper_unstuck", toggles, true);
+          unstuckLeftSec -= dt;
+          if (unstuckLeftSec <= 0) {
+            unstuckLeftSec = 0;
+            unstuckCooldownSec = bumperUnstuckCooldownSec;
+          }
+        }
+      }
+
+      // Rules C, D, E (normal cruise / filter / caution rules when emergency A/B or unstuck did not take over)
       if (!activeTag) {
         let oodIntervened = false;
 
@@ -229,9 +276,9 @@
           }
         }
 
-        // Rule E: throttleFloor (in vehicle on clear road, skip if OOD caution intentionally slowed down)
+        // Rule E: throttleFloor (in driving context on clear road, skip if OOD caution intentionally slowed down)
         const throttleFloorCond =
-          obs.s1 === "in_vehicle" &&
+          inDrivingContext &&
           uC >= 0.40 &&
           act.r2 < 0.32 &&
           act.l2 < 0.1;
@@ -244,6 +291,56 @@
           } else if (!shadowTag) {
             shadowTag = makeTag("cruise_floor", toggles, false);
           }
+        }
+
+        // Rule G: bumperUnstuck (Trial #24b/#25 fix — detects pinned bumper burning rubber with r2>0.2 & low motionEma,
+        // even when tall van hood uC>=0.45 looks over a low parked car OR S1 flickers on_foot within debounce!
+        // Require engineRunning || motion>=0.20 so a motionless dead engine (<0.15) still lets static_guards K3 hotwire trigger.)
+        const pinnedThrottle =
+          inDrivingContext &&
+          unstuckCooldownSec <= 0 &&
+          rawL2 < 0.2 &&
+          (rawR2 > 0.2 || act.r2 > 0.2) &&
+          (Boolean(obs.engineRunning) || motion >= 0.20) &&
+          motion < bumperStuckMotionThresh;
+        if (pinnedThrottle) {
+          stuckThrottleSec += dt;
+          const needStuckSec = uC < 0.45 ? bumperStuckBlockedSec : bumperStuckSec;
+          if (stuckThrottleSec >= needStuckSec) {
+            if (toggles.bumperUnstuck) {
+              if (Math.abs(uL - uR) >= 0.05) {
+                unstuckSteer = uL < uR ? -0.75 : 0.75;
+              } else {
+                unstuckSteer = (unstuckCount % 2 === 0) ? -0.75 : 0.75;
+              }
+              unstuckCount++;
+              unstuckLeftSec = Math.max(0, bumperUnstuckSec - dt);
+              stuckThrottleSec = 0;
+              act.l2 = 0.85;
+              act.r2 = 0;
+              act.lx = unstuckSteer;
+              activeTag = makeTag("bumper_unstuck", toggles, true);
+            } else if (!shadowTag) {
+              shadowTag = makeTag("bumper_unstuck", toggles, false);
+            }
+          }
+        } else if (motion >= bumperStuckMotionThresh || !inDrivingContext || rawL2 >= 0.2) {
+          stuckThrottleSec = 0;
+        }
+      } else if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
+        stuckThrottleSec = 0;
+      }
+
+      // Rule F: blockVehicleBailout (Trial #24b/#25 fix — strip "triangle" mid-drive so V3 never ejects Jason
+      // out of a running vehicle, even when another rule like cruise_floor or ood_caution fires on the same frame!)
+      if (inDrivingContext && Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0) {
+        if (toggles.blockVehicleBailout) {
+          act.buttons = act.buttons.filter(function (b) { return b !== "triangle"; });
+          if (!activeTag) {
+            activeTag = makeTag("block_bailout", toggles, true);
+          }
+        } else if (!shadowTag) {
+          shadowTag = makeTag("block_bailout", toggles, false);
         }
       }
 

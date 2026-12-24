@@ -155,7 +155,13 @@
       cancelLockpickSettleSec: 0.7,
       breakWindowHoldSec: 1.4,
       breakWindowSettleSec: 4.5,
+      breakWindowIgnitionRingSec: 3.0,
       breakWindowHotwireSec: 5.0,
+      postLockpickBoardSec: 2.2,
+      postLockpickHotwireSec: 3.2,
+      breakWindowOnlyOnRing: false,
+      forceBreakWindowHotwire: false,
+      emptyAirWaitSeatedSec: 1.0,
       waitSeatedSec: 4.5,
       shadowLockpickSec: 3.0,
       hotwireSec: 2.8,
@@ -193,6 +199,7 @@
     // Phase 2: steal_hold_tri (1.35s hold triangle to trigger door lockpick + 0.6s settle)
     // Skipped when preferBreakWindow === true (goes directly to □ 破窗 -> hotwire).
     const skipLockpickForBreakWindow = Boolean(o.preferBreakWindow && toggles.breakWindowFallback);
+    let maxMotionAfterHoldTri = 0;
     if (!skipLockpickForBreakWindow && !isSeated(ctx.obs)) {
       let t = 0;
       while (t < o.holdTriSec && !isSeated(ctx.obs)) {
@@ -201,6 +208,8 @@
       }
       t = 0;
       while (t < o.holdSettleSec && !isSeated(ctx.obs)) {
+        const m = Number(ctx.obs.motion) || 0;
+        if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
         yield { tag: "steal_hold_tri_settle" };
         t += safeDt(ctx.obs);
       }
@@ -240,6 +249,32 @@
       }
     }
 
+    // Phase 3a: Trial #21 fix — when qte_lockpick genuinely unlocked/held a real (R) door peak
+    // (100% vehicle confirmed!), some vans (e.g. DTH 威皮 瀾波) pop an in-cab ○ ignition ring
+    // while S1 still reads the parked interior as on_foot. Run k3_hotwire (circle mash) BEFORE
+    // falling back to retry triangle so Jason never exits & re-enters the passenger seat!
+    let postLockpickHotwireRes = null;
+    const lockpickConfirmedPeak = Boolean(
+      lockpickRes &&
+      !lockpickRes.bypassed &&
+      (lockpickRes.reason === "unlocked" || lockpickRes.heldPeakOnce === true)
+    );
+    if (lockpickConfirmedPeak && !ctx.obs.engineRunning && toggles.hotwireK3) {
+      let bt = 0;
+      const boardCap = Math.max(0, Number(o.postLockpickBoardSec) || 0);
+      while (bt < boardCap && !ctx.obs.engineRunning && ctx.obs.s1 !== "in_vehicle") {
+        yield { tag: "steal_post_lockpick_board" };
+        bt += safeDt(ctx.obs);
+      }
+      if (!ctx.obs.engineRunning) {
+        postLockpickHotwireRes = yield* ctx.call("k3_hotwire", {
+          toggles: toggles,
+          hotwireSec: o.postLockpickHotwireSec,
+          stopOnInVehicle: ctx.obs.s1 !== "in_vehicle",
+        });
+      }
+    }
+
     // Phase 3b: steal_break_window (□ 破窗 fallback when preferBreakWindow OR qte_lockpick timed out)
     // IMPORTANT: When triggered after qte_lockpick timeout, tap circle (0.2s) + settle (0.7s) first
     // to exit any active (R) lockpick minigame UI back to the △/□ prompt before holding square!
@@ -248,15 +283,25 @@
     let breakWindowBypassed = false;
     let canceledLockpickUI = false;
     let breakWindowHotwireRes = null;
+    let breakWindowHotwireSkippedEmptyAir = false;
+    const noRingReason = Boolean(
+      lockpickRes &&
+      (lockpickRes.reason === "timeout_no_ring" || lockpickRes.reason === "false_ring_camera_spun")
+    );
     const lockpickTimedOut = Boolean(
       lockpickRes &&
       !lockpickRes.ok &&
       !lockpickRes.bypassed &&
-      (lockpickRes.reason === "timeout_no_ring" || lockpickRes.reason === "lockpick_timeout")
+      !postLockpickHotwireRes &&
+      (lockpickRes.reason === "lockpick_timeout" ||
+        (!o.breakWindowOnlyOnRing && noRingReason))
+    );
+    const needsCancelCircle = Boolean(
+      lockpickTimedOut && lockpickRes.reason !== "false_ring_camera_spun"
     );
     if (!isSeated(ctx.obs) && (skipLockpickForBreakWindow || lockpickTimedOut)) {
       if (toggles.breakWindowFallback) {
-        if (lockpickTimedOut) {
+        if (needsCancelCircle) {
           canceledLockpickUI = true;
           let tCancel = 0;
           while (tCancel < o.cancelLockpickTapSec && !isSeated(ctx.obs)) {
@@ -270,35 +315,66 @@
           }
         }
         brokeWindow = true;
+        let sawInVehicleDuringBreak = false;
         let t = 0;
         while (t < o.breakWindowHoldSec && !isSeated(ctx.obs)) {
           yield { buttons: ["square"], tag: "steal_break_window" };
           t += safeDt(ctx.obs);
         }
+        if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
         t = 0;
         while (t < o.breakWindowSettleSec && !isSeated(ctx.obs)) {
           yield { tag: "steal_break_window_settle" };
           t += safeDt(ctx.obs);
         }
-        // Locked vehicles entered via □ 破窗 pop up a center ○ hotwire QTE ring prior to s1 === "in_vehicle"
-        if (!isSeated(ctx.obs)) {
+        if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
+        // Trial #4 fix: broken-into luxury cars (e.g. G-Wagon 貝飛特 迪布達) show a center (R) ignition ring
+        // while S1 is still on_foot — run a short qte_lockpick (default 3.0s wait) BEFORE k3_hotwire / retry
+        // so the (R) ignition completes in-place without pressing triangle to exit & re-enter the car!
+        let breakWindowIgnitionRes = null;
+        if (!isSeated(ctx.obs) && toggles.doorLockpickQTE && o.breakWindowIgnitionRingSec > 0) {
+          const ignCfg = Object.assign(
+            { waitRingTimeoutSec: o.breakWindowIgnitionRingSec, timeoutSec: 8.0 },
+            o.lockpick || {}
+          );
+          breakWindowIgnitionRes = yield* ctx.call("qte_lockpick", ignCfg);
+          if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
+        }
+        // Trial #2 fix: NEVER gate post-break-window k3_hotwire on raw camera motion alone
+        // (empty-air crouch/melee spikes motion to 13.17!). Gate strictly on s1 === "in_vehicle"
+        // (while engine is not yet running -> ○ hotwire ring active!) or explicit cfg.forceBreakWindowHotwire.
+        const needInVehHotwire = sawInVehicleDuringBreak && !ctx.obs.engineRunning && !(breakWindowIgnitionRes && breakWindowIgnitionRes.ok);
+        const needForcedHotwire = Boolean(o.forceBreakWindowHotwire) && !isSeated(ctx.obs);
+        if (needInVehHotwire || needForcedHotwire) {
           breakWindowHotwireRes = yield* ctx.call("k3_hotwire", {
             toggles: toggles,
             hotwireSec: o.breakWindowHotwireSec,
-            stopOnInVehicle: true,
+            stopOnInVehicle: needForcedHotwire && !sawInVehicleDuringBreak,
           });
+        } else if (!sawInVehicleDuringBreak && !isSeated(ctx.obs)) {
+          breakWindowHotwireSkippedEmptyAir = true;
         }
       } else {
         breakWindowBypassed = true;
       }
     }
 
-    // Phase 4: steal_wait_seated (up to 4.5s wait for s1 === "in_vehicle" or motion confirmation)
+    // Phase 4: steal_wait_seated (cut short to emptyAirWaitSeatedSec when empty-air break-window OR
+    // unconfirmed free-roam timeout_no_ring had low motion < 1.5 -> Trial #7 speedup 12s -> ~4s!)
     let seated = isSeated(ctx.obs);
     if (!seated) {
       let waitSec = 0;
       let movingConfirmSec = 0;
-      while (waitSec < o.waitSeatedSec) {
+      const isIdleFreeRoamMiss = Boolean(
+        o.breakWindowOnlyOnRing &&
+        !brokeWindow &&
+        noRingReason &&
+        maxMotionAfterHoldTri < 1.5
+      );
+      const waitCap = (breakWindowHotwireSkippedEmptyAir || isIdleFreeRoamMiss)
+        ? Math.min(o.waitSeatedSec, Math.max(0.2, Number(o.emptyAirWaitSeatedSec) || 1.0))
+        : o.waitSeatedSec;
+      while (waitSec < waitCap) {
         if (isSeated(ctx.obs)) {
           seated = true;
           break;
@@ -318,6 +394,12 @@
       if (!seated) seated = isSeated(ctx.obs);
     }
 
+    const priorHotwired = Boolean(
+      (postLockpickHotwireRes && postLockpickHotwireRes.hotwired) ||
+      (breakWindowHotwireRes && breakWindowHotwireRes.hotwired)
+    );
+    const priorHotwireRes = breakWindowHotwireRes || postLockpickHotwireRes;
+
     if (!seated) {
       return {
         ok: false,
@@ -326,8 +408,9 @@
         canceledLockpickUI: canceledLockpickUI,
         brokeWindow: brokeWindow,
         breakWindowBypassed: breakWindowBypassed,
-        hotwired: Boolean(breakWindowHotwireRes && breakWindowHotwireRes.hotwired),
-        hotwire: breakWindowHotwireRes,
+        breakWindowHotwireSkippedEmptyAir: breakWindowHotwireSkippedEmptyAir,
+        hotwired: priorHotwired,
+        hotwire: priorHotwireRes,
       };
     }
 
@@ -341,7 +424,7 @@
       return {
         ok: true,
         reason: hwRes && hwRes.bypassed ? "car_stolen_k3_shadow" : "car_stolen",
-        hotwired: Boolean((hwRes && hwRes.hotwired) || (breakWindowHotwireRes && breakWindowHotwireRes.hotwired)),
+        hotwired: Boolean((hwRes && hwRes.hotwired) || priorHotwired),
         canceledLockpickUI: canceledLockpickUI,
         brokeWindow: brokeWindow,
         hotwire: hwRes,
@@ -352,10 +435,10 @@
     return {
       ok: true,
       reason: "car_stolen",
-      hotwired: Boolean(breakWindowHotwireRes && breakWindowHotwireRes.hotwired),
+      hotwired: priorHotwired,
       canceledLockpickUI: canceledLockpickUI,
       brokeWindow: brokeWindow,
-      hotwire: breakWindowHotwireRes,
+      hotwire: priorHotwireRes,
       lockpick: lockpickRes,
     };
   }

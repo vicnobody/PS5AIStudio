@@ -55,13 +55,13 @@
     brightCoreThreshold: 0.72,
     brightCoreTarget: 0.50,
     chromaTint: {
-      minLuma: 0.30,
-      minRG: 28.0,
-      minBG: 6.0,
-      hotRedMinLuma: 0.25,
-      hotRedMinR: 135.0,
-      hotRedMinRG: 24.0,
-      targetRatio: 0.12,
+      minLuma: 0.32,
+      minRG: 36.0,
+      minBG: 8.0,
+      hotRedMinLuma: 0.28,
+      hotRedMinR: 155.0,
+      hotRedMinRG: 35.0,
+      targetRatio: 0.14,
     },
     radialContrast: {
       rCoreFracH: 0.02,
@@ -72,7 +72,7 @@
       targetContrast: 0.42,
     },
     weights: { brightCore: 0.0, chromaTint: 1.0, radialContrast: 0.0, patchNCC: 0.0 },
-    gateBase: 0.65,
+    gateBase: 0.40,
     redFineScore: 0.30,
     redHoldScore: 0.55,
   };
@@ -82,11 +82,14 @@
       maxRounds: 3,
       timeoutSec: 12.0,
       waitRingTimeoutSec: null,
+      exitOnInVehicle: undefined, // auto-disabled when started already s1 === "in_vehicle" (Trial #10a in-car ignition ring!)
       coarseDegPerSec: 100,
       fineDegPerSec: 19,
       holdSec: 0.90,
       maxHotHoldSec: 3.5,
       confirmFrames: 2,
+      falseRingMotionThresh: 6.5,
+      falseRingAbortSec: 0.45,
       weakScore: LOCKPICK_RING_SIG.weakScore,
       fineScore: LOCKPICK_RING_SIG.fineScore,
       lockScore: LOCKPICK_RING_SIG.lockScore,
@@ -94,6 +97,10 @@
       redHoldScore: LOCKPICK_HOT_RED_SIG.redHoldScore,
     }, cfg || {});
 
+    const startedInVehicle = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
+    const exitOnInVehicle = o.exitOnInVehicle !== undefined
+      ? Boolean(o.exitOnInVehicle)
+      : !startedInVehicle;
     const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
     const initialWaitCap =
       o.waitRingTimeoutSec !== null && o.waitRingTimeoutSec !== undefined
@@ -101,12 +108,13 @@
         : o.timeoutSec;
     let elapsed = 0;
     let angle = 0;
+    let heldPeakOnce = false;
 
     // 0) 先等待畫面中央連續 confirmFrames 幀確認出現鎖環（防日光柏油/井蓋單幀反光誤觸，且不消耗 maxRounds！）
     let confirmStreak = 0;
     let sawRing = false;
     while (elapsed < initialWaitCap) {
-      if (ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
+      if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
       const initScore = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
       if (initScore >= o.weakScore) {
         confirmStreak++;
@@ -142,30 +150,58 @@
           yield { tag: "lockpick_wait_ring" };
           waitSec += ctx.obs.dt;
           elapsed += ctx.obs.dt;
-          if (ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
+          if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
+          if (!exitOnInVehicle && heldPeakOnce && ctx.obs.engineRunning) {
+            return { ok: true, reason: "ignition_started", round, angleDeg: (angle * 180 / Math.PI) % 360 };
+          }
         }
-        if (streak < needConfirm) continue;
+        if (streak < needConfirm) {
+          if (!exitOnInVehicle && heldPeakOnce) {
+            return { ok: true, reason: "ignition_ring_cleared", round, angleDeg: (angle * 180 / Math.PI) % 360 };
+          }
+          continue;
+        }
       }
 
       // 3) 進入轉圈迴圈（粗轉 → 變亮/泛紅減速微調 → 紅峰立刻鎖定角度按住）
+      // 物理防呆：真正的 (R) 勾鎖畫面鏡頭鎖死（obs.motion 低）；若無鎖環卻誤觸，推 rx/ry 會讓 3D 鏡頭狂轉（motion >= 6.5），0.45s 立刻熔斷！
+      let camSpinSec = 0;
+      const spinMotionTh = Number(o.falseRingMotionThresh);
+      const spinAbortSec = Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
         score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
         const redScore = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
 
-        // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度（只要紅圈仍熱就持續按住！）
-        if (redScore >= o.redHoldScore || score >= o.lockScore) {
+        // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度（必須同時確認鎖環存在 score >= weakScore，防日光灌木誤觸！）
+        const redPeakConfirmed = score >= o.weakScore && redScore >= o.redHoldScore;
+        if (redPeakConfirmed || score >= o.lockScore) {
+          camSpinSec = 0;
+          heldPeakOnce = true;
           const holdAngle = angle;
           const holdRx = Math.cos(holdAngle);
           const holdRy = Math.sin(holdAngle);
           const maxHold = Math.max(o.holdSec, Number(o.maxHotHoldSec) || 3.5);
           let hold = 0;
+          let ringGoneSec = 0;
           while (elapsed < o.timeoutSec) {
             yield { rx: holdRx, ry: holdRy, tag: "lockpick_hold_peak" };
             hold += ctx.obs.dt;
             elapsed += ctx.obs.dt;
             // 5) 確認解鎖了嗎？
-            if (ctx.obs.s1 === "in_vehicle") {
-              return { ok: true, reason: "unlocked", round, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+            if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") {
+              return { ok: true, reason: "unlocked", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+            }
+            if (!exitOnInVehicle) {
+              if (ctx.obs.engineRunning) {
+                return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+              }
+              if (hold >= 0.25) {
+                const curRing = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
+                ringGoneSec = curRing < o.weakScore ? (ringGoneSec + ctx.obs.dt) : 0;
+                if (ringGoneSec >= 0.45) {
+                  return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+                }
+              }
             }
             if (hold >= o.holdSec) {
               const curRed = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
@@ -179,19 +215,34 @@
           break;
         }
 
+        // 3b) 鏡頭狂轉防呆：無泛紅且連續 >= falseRingAbortSec 畫面高速旋轉 → 判定誤觸假鎖環立即中止
+        if (
+          spinMotionTh > 0 &&
+          spinAbortSec > 0 &&
+          redScore < o.redFineScore &&
+          (Number(ctx.obs.motion) || 0) >= spinMotionTh
+        ) {
+          camSpinSec += ctx.obs.dt;
+          if (camSpinSec >= spinAbortSec) {
+            return { ok: false, reason: "false_ring_camera_spun", elapsed };
+          }
+        } else {
+          camSpinSec = 0;
+        }
+
         const isFine = redScore >= o.redFineScore || score >= o.fineScore;
         const degPerSec = isFine ? o.fineDegPerSec : o.coarseDegPerSec;
         angle += (degPerSec * Math.PI / 180) * ctx.obs.dt;
         yield { rx: Math.cos(angle), ry: Math.sin(angle), tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += ctx.obs.dt;
 
-        if (ctx.obs.s1 === "in_vehicle") {
-          return { ok: true, reason: "unlocked", round, angleDeg: (angle * 180 / Math.PI) % 360 };
+        if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") {
+          return { ok: true, reason: "unlocked", round, heldPeakOnce: heldPeakOnce, angleDeg: (angle * 180 / Math.PI) % 360 };
         }
       }
     }
 
-    return { ok: false, reason: "lockpick_timeout", elapsed };
+    return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, elapsed };
   }
 
   globalThis.LOCKPICK_RING_SIG = LOCKPICK_RING_SIG;

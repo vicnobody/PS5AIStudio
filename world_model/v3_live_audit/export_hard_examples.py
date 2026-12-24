@@ -36,6 +36,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -45,6 +48,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 PROJECT_ROOT = Path("/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio")
 DEFAULT_CLIPS_NATIVE_DIR = PROJECT_ROOT / "world_model" / "v3_live_audit" / "clips_native"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "world_model" / "v3_live_audit" / "training_export_v32_patch"
+DEFAULT_EXCLUDE_FILE = PROJECT_ROOT / "world_model" / "v3_live_audit" / "training_exclude_clips.json"
 
 # Exact de0591a / gcp_v31_clean_125k_labels.py canonical 16-dim act16 button channel map:
 # [0:lx, 1:ly, 2:rx, 3:ry, 4:r2, 5:l2,
@@ -87,6 +91,46 @@ ALL_CATEGORIES = [
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
+
+
+def resolve_named_mp4(clip_dir: Path, meta: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    """
+    Resolve `YYYYMMDD_HHMM_<meaning>.mp4` filename and sibling path inside `clip_dir`.
+    Reuses any existing sibling `YYYYMMDD_HHMM_*.mp4` if present, otherwise builds the
+    canonical `YYYYMMDD_HHMM_<meaning>.mp4` name and creates a hardlink (or copy) if `clip.mp4` exists.
+    Returns `(named_mp4_name, named_mp4_path)` (path is "" when `clip.mp4` is absent).
+    """
+    existing = sorted(
+        p for p in clip_dir.glob("*.mp4")
+        if re.match(r"^\d{8}_\d{4}_.+\.mp4$", p.name)
+    )
+    if existing:
+        return existing[0].name, str(existing[0])
+
+    folder_name = clip_dir.name
+    label = str((meta or {}).get("label") or "").strip()
+    m = re.match(r"^(\d{8})_(\d{4})\d{2}_(.+)$", folder_name)
+    if m:
+        stamp = f"{m.group(1)}_{m.group(2)}"
+        raw_meaning = label or m.group(3)
+    else:
+        created_iso = str((meta or {}).get("createdAtISO") or "")
+        digits = re.sub(r"[^0-9]", "", created_iso)
+        stamp = f"{digits[:8]}_{digits[8:12]}" if len(digits) >= 12 else datetime.now().strftime("%Y%m%d_%H%M")
+        raw_meaning = label or folder_name or "clip"
+    meaning = re.sub(r"[^A-Za-z0-9_\-]+", "_", raw_meaning).strip("_")[:64] or "clip"
+    named_name = f"{stamp}_{meaning}.mp4"
+
+    raw_mp4 = clip_dir / "clip.mp4"
+    if not raw_mp4.exists() or not raw_mp4.is_file():
+        return named_name, ""
+    dst = clip_dir / named_name
+    if not dst.exists():
+        try:
+            os.link(raw_mp4, dst)
+        except OSError:
+            shutil.copy2(raw_mp4, dst)
+    return named_name, str(dst)
 
 
 def action_snapshot_to_act16(act: Optional[Dict[str, Any]]) -> Optional[List[float]]:
@@ -221,28 +265,45 @@ def classify_clip_rows(
     clip_dir: Path,
     meta: Optional[Dict[str, Any]],
     rows: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], int]:
     clip_id = clip_dir.name
     mp4_path = clip_dir / "clip.mp4"
+    named_mp4_name, named_mp4_path = resolve_named_mp4(clip_dir, meta)
     tel_path = clip_dir / "telemetry.jsonl"
     sample_mode = str((meta or {}).get("sampleMode", "audit"))
     fps = int((meta or {}).get("fps", 0) or 0)
 
+    has_any_in_vehicle = any(str(r.get("s1State", "")) == "in_vehicle" for r in rows)
     flicker_indices = detect_s1_flicker_indices(rows)
     exported: List[Dict[str, Any]] = []
+    skipped_on_foot_only = 0
 
     for idx, row in enumerate(rows):
         fsm_tag = str(row.get("fsmTag", "") or "")
         divergence = bool(row.get("divergenceDetected", False))
         s1_state = str(row.get("s1State", "unknown") or "unknown")
+        clean_tag = strip_tag_prefix(fsm_tag)
 
         matched: List[str] = []
         if idx in flicker_indices:
             matched.append(CATEGORY_S1_FLICKER)
         if is_qte_tag(fsm_tag):
-            matched.append(CATEGORY_QTE)
+            # Hygiene (Trial #1): do NOT pollute positive QTE/hotwire datasets with air-stealing
+            # on 100% on_foot sidewalk clips (where s1 never reached in_vehicle and no real lockpick ring matched).
+            is_air_steal_qte = (not has_any_in_vehicle) and (
+                clean_tag in ("steal_k3_hotwire", "hotwire_k3", "lockpick_wait_ring")
+                or clean_tag.startswith("steal_break_window")
+            )
+            if is_air_steal_qte:
+                skipped_on_foot_only += 1
+            else:
+                matched.append(CATEGORY_QTE)
         if divergence and fsm_tag.startswith("pos:"):
-            matched.append(CATEGORY_DAGGER)
+            # Hygiene (Trial #1): exclude 100% on_foot-only clips from Category A DAgger positives
+            if has_any_in_vehicle:
+                matched.append(CATEGORY_DAGGER)
+            else:
+                skipped_on_foot_only += 1
         if fsm_tag.startswith("neg:"):
             matched.append(CATEGORY_NEG_SHADOW)
 
@@ -263,6 +324,8 @@ def classify_clip_rows(
             "clipId": clip_id,
             "clipDir": str(clip_dir),
             "mp4Path": str(mp4_path) if mp4_path.exists() else str((meta or {}).get("clipPath", "")),
+            "namedMp4Name": named_mp4_name,
+            "namedMp4Path": named_mp4_path,
             "telemetryPath": str(tel_path),
             "sampleMode": sample_mode,
             "fps": fps,
@@ -298,7 +361,7 @@ def classify_clip_rows(
         }
         exported.append(rec)
 
-    return exported
+    return exported, skipped_on_foot_only
 
 
 def extract_representative_jpegs(
@@ -348,27 +411,63 @@ def extract_representative_jpegs(
     return extracted
 
 
+def load_excluded_clip_ids(exclude_file: Optional[Path] = DEFAULT_EXCLUDE_FILE) -> Dict[str, str]:
+    """Load audited poisoned/quarantined clip IDs (e.g. anti-theft self-driving EV clips) -> reason."""
+    if exclude_file is None or not exclude_file.exists():
+        return {}
+    try:
+        raw = json.loads(exclude_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        items = raw.get("excludedClips")
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict) and entry.get("clipId"):
+                    out[str(entry["clipId"])] = str(entry.get("reason") or "excluded")
+                elif isinstance(entry, str) and entry.strip():
+                    out[entry.strip()] = "excluded"
+        elif isinstance(items, dict):
+            for k, v in items.items():
+                out[str(k)] = str(v)
+    return out
+
+
 def export_hard_examples(
     clips_dir: Path = DEFAULT_CLIPS_NATIVE_DIR,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     extract_jpegs: bool = False,
     max_jpegs_per_category: int = 12,
+    exclude_file: Optional[Path] = DEFAULT_EXCLUDE_FILE,
 ) -> Dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     clip_dirs = sorted(
         p for p in clips_dir.iterdir() if p.is_dir() and (p / "telemetry.jsonl").exists()
     ) if clips_dir.exists() else []
+    excluded_map = load_excluded_clip_ids(exclude_file)
 
     all_records: List[Dict[str, Any]] = []
     category_counts: Dict[str, int] = {c: 0 for c in ALL_CATEGORIES}
     matched_category_counts: Dict[str, int] = {c: 0 for c in ALL_CATEGORIES}
     clip_summaries: List[Dict[str, Any]] = []
+    excluded_clips_skipped: List[Dict[str, str]] = []
     total_frames_scanned = 0
+    total_skipped_on_foot_only = 0
 
     for cdir in clip_dirs:
         meta, rows = load_clip_telemetry(cdir)
+        excl_reason = excluded_map.get(cdir.name) or (
+            str((meta or {}).get("excludeReason") or "meta.excludeFromTraining")
+            if (meta or {}).get("excludeFromTraining")
+            else ""
+        )
+        if excl_reason:
+            excluded_clips_skipped.append({"clipId": cdir.name, "reason": excl_reason})
+            continue
         total_frames_scanned += len(rows)
-        exported = classify_clip_rows(cdir, meta, rows)
+        exported, skipped_air = classify_clip_rows(cdir, meta, rows)
+        total_skipped_on_foot_only += skipped_air
 
         per_clip_cats: Dict[str, int] = {c: 0 for c in ALL_CATEGORIES}
         for rec in exported:
@@ -379,8 +478,11 @@ def export_hard_examples(
                 matched_category_counts[m] = matched_category_counts.get(m, 0) + 1
         all_records.extend(exported)
 
+        named_mp4_name, named_mp4_path = resolve_named_mp4(cdir, meta)
         clip_summaries.append({
             "clipId": cdir.name,
+            "namedMp4Name": named_mp4_name,
+            "namedMp4Path": named_mp4_path,
             "framesScanned": len(rows),
             "framesExported": len(exported),
             "fps": int((meta or {}).get("fps", 0) or 0),
@@ -407,9 +509,11 @@ def export_hard_examples(
         "sourceClipsDir": str(clips_dir),
         "outputDir": str(output_dir),
         "jsonlPath": str(jsonl_path),
-        "clipsScanned": len(clip_dirs),
+        "clipsScanned": len(clip_dirs) - len(excluded_clips_skipped),
+        "excludedClipsSkipped": excluded_clips_skipped,
         "totalFramesScanned": total_frames_scanned,
         "totalFramesExported": len(all_records),
+        "skippedOnFootOnlyPositives": total_skipped_on_foot_only,
         "categoryCounts": category_counts,
         "matchedCategoryCounts": matched_category_counts,
         "jpegsExtracted": jpegs_extracted,
@@ -527,6 +631,7 @@ def run_self_test() -> int:
                 "divergenceDetected": False,
             },
         ]
+        (c1 / "clip.mp4").write_bytes(b"synth-mp4-c1")
         (c1 / "telemetry.jsonl").write_text("\n".join(json.dumps(r) for r in rows1) + "\n", encoding="utf-8")
         (c1 / "meta.json").write_text(json.dumps({"ok": True, "fps": 10, "sampleMode": "positive"}), encoding="utf-8")
 
@@ -549,11 +654,57 @@ def run_self_test() -> int:
         (c2 / "telemetry.jsonl").write_text("\n".join(json.dumps(r) for r in rows2) + "\n", encoding="utf-8")
         (c2 / "meta.json").write_text(json.dumps({"ok": True, "fps": 10, "sampleMode": "negative"}), encoding="utf-8")
 
-        summary = export_hard_examples(clips_dir=clips_root, output_dir=out_root, extract_jpegs=False)
+        # Clip 3: 100% on_foot air-steal clip (must be EXCLUDED from Category A DAgger & air QTE!)
+        c3 = clips_root / "20261224_220200_synth_onfoot_air_steal"
+        c3.mkdir(parents=True)
+        rows3 = [
+            {
+                "frameIdx": 0, "tSec": 0.0, "s1State": "on_foot", "motionEma": 0.2,
+                "upperHoodLCR": [0.3, 0.2, 0.3], "rawFrameDiff": 0.5,
+                "actConf": 0.5, "rawActConf": 0.5, "oodConf": 0.4, "rawNeuralRiskProb": 0.0,
+                "fsmActive": True, "fsmDryRun": False, "fsmTag": "pos:steal_k3_hotwire",
+                "fsmAction": {"lx": 0, "ly": 0, "rx": 0, "ry": 0, "r2": 0.75, "l2": 0, "buttons": ["circle"], "tag": "pos:steal_k3_hotwire"},
+                "mlAct": {"lx": 0, "ly": 0, "rx": 0, "ry": 0, "r2": 0, "l2": 0, "buttons": [], "tag": "IDLE"},
+                "appliedAction": {"lx": 0, "ly": 0, "rx": 0, "ry": 0, "r2": 0.75, "l2": 0, "buttons": ["circle"], "tag": "pos:steal_k3_hotwire"},
+                "divergenceDetected": True,
+            },
+            {
+                "frameIdx": 1, "tSec": 0.1, "s1State": "on_foot", "motionEma": 0.2,
+                "upperHoodLCR": [0.3, 0.2, 0.3], "rawFrameDiff": 0.5,
+                "actConf": 0.5, "rawActConf": 0.5, "oodConf": 0.4, "rawNeuralRiskProb": 0.0,
+                "fsmActive": True, "fsmDryRun": False, "fsmTag": "pos:ood_caution",
+                "fsmAction": {"lx": 0, "ly": 0, "rx": 0, "ry": 0, "r2": 0.2, "l2": 0, "buttons": [], "tag": "pos:ood_caution"},
+                "mlAct": {"lx": 0, "ly": 0, "rx": 0, "ry": 0, "r2": 0.5, "l2": 0, "buttons": [], "tag": "IDLE"},
+                "appliedAction": {"lx": 0, "ly": 0, "rx": 0, "ry": 0, "r2": 0.2, "l2": 0, "buttons": [], "tag": "pos:ood_caution"},
+                "divergenceDetected": True,
+            },
+        ]
+        (c3 / "telemetry.jsonl").write_text("\n".join(json.dumps(r) for r in rows3) + "\n", encoding="utf-8")
+        (c3 / "meta.json").write_text(json.dumps({"ok": True, "fps": 10, "sampleMode": "positive"}), encoding="utf-8")
+
+        # Clip 4: Quarantined poisoned clip (anti-theft self-driving EV) — MUST be excluded!
+        c4 = clips_root / "20261225_012652_synth_ev_trap"
+        c4.mkdir(parents=True)
+        (c4 / "telemetry.jsonl").write_text(json.dumps(rows1[3]) + "\n", encoding="utf-8")
+        (c4 / "meta.json").write_text(json.dumps({"ok": True, "fps": 30, "sampleMode": "positive"}), encoding="utf-8")
+        excl_json = tmp_path / "training_exclude_clips.json"
+        excl_json.write_text(
+            json.dumps({"excludedClips": [{"clipId": c4.name, "reason": "anti_theft_ev_disabled_controls"}]}),
+            encoding="utf-8",
+        )
+
+        summary = export_hard_examples(
+            clips_dir=clips_root,
+            output_dir=out_root,
+            extract_jpegs=False,
+            exclude_file=excl_json,
+        )
         assert summary["ok"] is True
-        assert summary["clipsScanned"] == 2
-        assert summary["totalFramesScanned"] == 9
+        assert summary["clipsScanned"] == 3
+        assert len(summary["excludedClipsSkipped"]) == 1 and summary["excludedClipsSkipped"][0]["clipId"] == c4.name
+        assert summary["totalFramesScanned"] == 11
         assert summary["totalFramesExported"] == 8
+        assert summary["skippedOnFootOnlyPositives"] >= 2
         assert summary["categoryCounts"] == {
             CATEGORY_DAGGER: 1,
             CATEGORY_S1_FLICKER: 2,
@@ -576,8 +727,11 @@ def run_self_test() -> int:
         assert all(r["groundTruthS1Hint"] == "in_vehicle" for r in flickers)
         hotwire = [r for r in exported_rows if r["fsmTag"] == "pos:steal_k3_hotwire"][0]
         assert hotwire["qte_cls_hint"] == 2 and hotwire["s0_act16_fsm"][7] == 1.0 and hotwire["s0_act16_fsm"][4] == 0.75
+        assert hotwire["namedMp4Name"] == "20261224_2200_synth_pos.mp4"
+        assert hotwire["namedMp4Path"] and Path(hotwire["namedMp4Path"]).exists()
+        assert summary["clips"][0]["namedMp4Name"] == "20261224_2200_synth_pos.mp4"
 
-    print("EXPORT_HARD_EXAMPLES_SELF_TEST_PASSED (4 categories A/B/C/D + de0591a act16/qte_cls/drop_frame_mask verified)")
+    print("EXPORT_HARD_EXAMPLES_SELF_TEST_PASSED (4 categories A/B/C/D + de0591a act16/qte_cls/drop_frame_mask + YYYYMMDD_HHMM_<meaning>.mp4 verified)")
     return 0
 
 
@@ -585,6 +739,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Export live native clips into v3.2/de0591a hard-example training patch")
     parser.add_argument("--clips-dir", type=Path, default=DEFAULT_CLIPS_NATIVE_DIR)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--exclude-file", type=Path, default=DEFAULT_EXCLUDE_FILE)
     parser.add_argument("--extract-jpegs", action="store_true", help="Dump representative keyframes via ffmpeg into <output-dir>/frames/")
     parser.add_argument("--max-jpegs-per-category", type=int, default=12)
     parser.add_argument("--self-test", action="store_true")
@@ -598,6 +753,7 @@ def main() -> int:
         output_dir=args.output_dir,
         extract_jpegs=args.extract_jpegs,
         max_jpegs_per_category=args.max_jpegs_per_category,
+        exclude_file=args.exclude_file,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0

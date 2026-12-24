@@ -8,6 +8,8 @@
     phantomL2Filter: true,
     oodCaution: true,
     throttleFloor: true,
+    blockVehicleBailout: true,
+    bumperUnstuck: true,
     doorLockpickQTE: true,
     breakWindowFallback: true,
     hotwireK3: true,
@@ -44,6 +46,10 @@
         out[k] = Boolean(nested[k]);
       } else if (c[k] !== undefined) {
         out[k] = Boolean(c[k]);
+      } else if (k === "blockVehicleBailout" && nested && nested.blockExitTriangle !== undefined) {
+        out[k] = Boolean(nested.blockExitTriangle);
+      } else if (k === "blockVehicleBailout" && c.blockExitTriangle !== undefined) {
+        out[k] = Boolean(c.blockExitTriangle);
       } else {
         out[k] = RULE_TOGGLE_DEFAULTS[k];
       }
