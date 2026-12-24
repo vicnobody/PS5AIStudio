@@ -501,6 +501,29 @@ class V32WorldModelDataset(Dataset):
         img_next_144 = cv2.resize(np.array(self.frames[i + 1]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
         img_next2_144 = cv2.resize(np.array(self.frames[i + 2]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
+        # V3.2-MH Training-Only Multi-Horizon Targets (+5f ~0.20s, +10f ~0.40s) — strictly same ep_id/split_id & zero dropped frames!
+        def _horizon_target(k_step: int):
+            j = i + k_step
+            ok = (
+                j < self.total_n
+                and self.ep_id[j] == self.ep_id[i]
+                and self.split_id[j] == self.split_id[i]
+                and not np.any(self.drop_frame_mask[i : j + 1] == 1)
+            )
+            if ok:
+                dt_k = float(self.ts[j] - self.ts[i])
+                if dt_k <= 1e-4 or dt_k > 1.5:
+                    dt_k = 0.04 * k_step
+                dt_k = float(np.clip(dt_k, 0.04, 1.20))
+                a_k = self.act16[i:j].mean(axis=0).astype(np.float32)
+                z_k = self.z[j].astype(np.float32)
+                img_k = cv2.resize(np.array(self.frames[j]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+                return z_k, a_k, dt_k, img_k, 1.0
+            return z_next.copy(), a_target.copy(), float(0.04 * k_step), img_next_144.copy(), 0.0
+
+        z_next5, a_exec5, dt_next5, img_next5_144, valid_5 = _horizon_target(5)
+        z_next10, a_exec10, dt_next10, img_next10_144, valid_10 = _horizon_target(10)
+
         traj_gt = np.zeros((5, 2), dtype=np.float32)
         ys_ref = [0.78, 0.70, 0.62, 0.55, 0.48]
         for ti in range(5):
@@ -539,9 +562,19 @@ class V32WorldModelDataset(Dataset):
             "a_next": torch.from_numpy(a_next),
             "z_next": torch.from_numpy(z_next),
             "z_next2": torch.from_numpy(z_next2),
+            "z_next5": torch.from_numpy(z_next5),
+            "z_next10": torch.from_numpy(z_next10),
+            "a_exec5": torch.from_numpy(a_exec5),
+            "a_exec10": torch.from_numpy(a_exec10),
+            "dt_next5": torch.tensor([dt_next5], dtype=torch.float32),
+            "dt_next10": torch.tensor([dt_next10], dtype=torch.float32),
+            "valid_5": torch.tensor([valid_5], dtype=torch.float32),
+            "valid_10": torch.tensor([valid_10], dtype=torch.float32),
             "img_now_144": torch.from_numpy(img_now_144).permute(2, 0, 1),
             "img_next_144": torch.from_numpy(img_next_144).permute(2, 0, 1),
             "img_next2_144": torch.from_numpy(img_next2_144).permute(2, 0, 1),
+            "img_next5_144": torch.from_numpy(img_next5_144).permute(2, 0, 1),
+            "img_next10_144": torch.from_numpy(img_next10_144).permute(2, 0, 1),
             "risk": torch.tensor([float(self.risk05[i])], dtype=torch.float32),
             "risk_soft": torch.tensor([float(self.risk_soft[i])], dtype=torch.float32),
             "stuck": torch.tensor([float(self.stuck[i])], dtype=torch.float32),
@@ -612,8 +645,18 @@ def compute_v32_wm_loss(
             batch["obj_mem_slots"], batch["obj_mem_mask"],
             depth_cue=batch["depth_cue"],
             a_exec=batch["a_target"],
+            return_h_now=True,
         )
         pred_rgb_1 = shared_decoder(out["z_next_pred"])
+
+        # V3.2-MH Training-Only Multi-Horizon (+5f & +10f) via shared `predict_future_z` (0.00 ms runtime ANE!)
+        z_now = batch["z_seq"][:, -1]
+        z_pred_5 = model.predict_future_z(out["h_now"], z_now, batch["nav_hint"], batch["a_exec5"], batch["dt_next5"])
+        z_pred_10 = model.predict_future_z(out["h_now"], z_now, batch["nav_hint"], batch["a_exec10"], batch["dt_next10"])
+        # Decode half batch during training (keeps epoch time <= 500s on L4) and full batch during Val!
+        b_mh_dec = max(1, B // 2) if model.training else B
+        pred_rgb_5 = shared_decoder(z_pred_5[:b_mh_dec])
+        pred_rgb_10 = shared_decoder(z_pred_10[:b_mh_dec])
 
         if run_rollout_and_cf:
             z_seq_2 = torch.cat([batch["z_seq"][:, 1:], out["z_next_pred"].unsqueeze(1)], dim=1)
@@ -732,11 +775,28 @@ def compute_v32_wm_loss(
     l_mem_ang = ((1.0 - cos_b) * oof_w).sum() / oof_w.sum().clamp_min(1.0)
     l_stage_done = F.binary_cross_entropy_with_logits(out["stage_done_logit"].float(), batch["stage_done_gt"].float())
 
-    # 4. Pixel-Manifold World Dynamics + 2-Step Rollout + Counterfactual Margin
+    # 4. Pixel-Manifold World Dynamics (+1f, +2f rollout, CF margin, AND V3.2-MH +5f / +10f!)
     z_next_p = out["z_next_pred"].float()
     z_next_g = batch["z_next"].float()
     l_dyn_lat = F.smooth_l1_loss(z_next_p, z_next_g, beta=0.1)
     l_dyn_px = pixel_manifold_loss(pred_rgb_1.float(), batch["img_next_144"].float(), mse_w=25.0, l1_w=4.0, grad_w=2.0)
+
+    # Multi-horizon +5f & +10f masked latent + lightweight decoded pixel loss (strictly masked by valid_5 / valid_10!)
+    v5 = batch["valid_5"].float().squeeze(-1)   # [B]
+    v10 = batch["valid_10"].float().squeeze(-1) # [B]
+    l_lat_5 = (F.smooth_l1_loss(z_pred_5.float(), batch["z_next5"].float(), beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * v5).sum() / v5.sum().clamp_min(1.0)
+    l_lat_10 = (F.smooth_l1_loss(z_pred_10.float(), batch["z_next10"].float(), beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * v10).sum() / v10.sum().clamp_min(1.0)
+
+    v5_d = v5[:b_mh_dec]
+    v10_d = v10[:b_mh_dec]
+    p5_f, g5_f = pred_rgb_5.float(), batch["img_next5_144"][:b_mh_dec].float()
+    p10_f, g10_f = pred_rgb_10.float(), batch["img_next10_144"][:b_mh_dec].float()
+    px5_per = 20.0 * ((p5_f - g5_f) ** 2).mean(dim=(1, 2, 3)) + 3.0 * (p5_f - g5_f).abs().mean(dim=(1, 2, 3))
+    px10_per = 20.0 * ((p10_f - g10_f) ** 2).mean(dim=(1, 2, 3)) + 3.0 * (p10_f - g10_f).abs().mean(dim=(1, 2, 3))
+    l_px_5 = (px5_per * v5_d).sum() / v5_d.sum().clamp_min(1.0)
+    l_px_10 = (px10_per * v10_d).sum() / v10_d.sum().clamp_min(1.0)
+    l_mh_5 = l_lat_5 + 0.8 * l_px_5
+    l_mh_10 = l_lat_10 + 0.8 * l_px_10
 
     if run_rollout_and_cf and out2 is not None and out_cf is not None:
         z_next2_p = out2["z_next_pred"].float()
@@ -780,6 +840,8 @@ def compute_v32_wm_loss(
         + 1.2 * l_dyn_px
         + 0.8 * l_roll2_lat
         + 0.6 * l_roll2_px
+        + 0.55 * l_mh_5
+        + 0.40 * l_mh_10
         + 2.0 * l_cf_margin
         + 0.35 * l_cf_sep
     )
@@ -803,6 +865,8 @@ def compute_v32_wm_loss(
         "mem_hit": float(l_mem_hit.item()),
         "dyn_lat": float(l_dyn_lat.item()),
         "dyn_px": float(l_dyn_px.item()),
+        "mh_5": float(l_mh_5.item()),
+        "mh_10": float(l_mh_10.item()),
         "roll2": float((l_roll2_lat + l_roll2_px).item()),
         "cf_margin": float(l_cf_margin.item()),
         "cf_win": cf_win,
@@ -811,7 +875,7 @@ def compute_v32_wm_loss(
         "psnr_copy": psnr_copy,
     }
     if return_preds:
-        return loss, logs, out, pred_rgb_1
+        return loss, logs, out, pred_rgb_1, pred_rgb_5, pred_rgb_10
     return loss, logs
 
 
@@ -947,14 +1011,18 @@ def main():
     )
 
     model = WorldModelV32_EgoMemory_RoPE(dropout=0.30, risk_dropout=args.risk_dropout).to(device)
-    # Dedicated stronger weight decay on risk pathway to prevent V3.1 appearance memorization
-    risk_prefixes = ("depth_cue_enc.", "risk_trunk.", "head_risk.")
-    risk_params = [p for n, p in model.named_parameters() if n.startswith(risk_prefixes)]
-    base_params = [p for n, p in model.named_parameters() if not n.startswith(risk_prefixes)]
+    # 3-Group AdamW (#273): strong WD (5e-2) on visual risk path to kill appearance memorization,
+    # gentle WD (1e-3) on physical depth_cue skip path so physical depth stays razor-sharp!
+    vis_risk_prefixes = ("vis_risk_bottleneck.", "risk_trunk.", "head_risk.")
+    depth_skip_prefixes = ("depth_cue_enc.", "head_risk_depth_skip.")
+    vis_risk_params = [p for n, p in model.named_parameters() if n.startswith(vis_risk_prefixes)]
+    depth_skip_params = [p for n, p in model.named_parameters() if n.startswith(depth_skip_prefixes)]
+    base_params = [p for n, p in model.named_parameters() if not n.startswith(vis_risk_prefixes) and not n.startswith(depth_skip_prefixes)]
     opt = torch.optim.AdamW(
         [
             {"params": base_params, "weight_decay": 2.5e-2},
-            {"params": risk_params, "weight_decay": args.risk_weight_decay},
+            {"params": vis_risk_params, "weight_decay": args.risk_weight_decay},
+            {"params": depth_skip_params, "weight_decay": 1e-3},
         ],
         lr=args.lr,
     )
@@ -1026,12 +1094,14 @@ def main():
         tri_sup_probs = []
         act_maes = []
         psnr_moving_list = []
+        psnr_5f_list, copy_5f_list = [], []
+        psnr_10f_list, copy_10f_list = [], []
         sp_v_errs, sp_c_errs = [], []
 
         with torch.no_grad():
             for batch in dl_va:
                 b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
-                _, lg, out, pred_rgb_1 = compute_v32_wm_loss(
+                _, lg, out, pred_rgb_1, pred_rgb_5, pred_rgb_10 = compute_v32_wm_loss(
                     model, shared_decoder, b, btn_pw, amp_dtype, device.type,
                     tier2_risk_w=args.tier2_risk_w, run_rollout_and_cf=True, return_preds=True,
                 )
@@ -1046,6 +1116,22 @@ def main():
                 mov_m = (px_motion > 0.025) | (act_mag > 0.15)
                 if mov_m.any():
                     psnr_moving_list.append(psnr_vec[mov_m].cpu().numpy())
+
+                # Multi-horizon +5f and +10f Val PSNR vs Copy-Last-Frame (strictly on valid horizons!)
+                v5_m = b["valid_5"].squeeze(-1) > 0.5
+                if v5_m.any():
+                    p5_c = pred_rgb_5.float().clamp(0.0, 1.0)[v5_m]
+                    g5 = b["img_next5_144"].float()[v5_m]
+                    n5 = now_144[v5_m]
+                    psnr_5f_list.append((-10.0 * torch.log10(((p5_c - g5) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8))).cpu().numpy())
+                    copy_5f_list.append((-10.0 * torch.log10(((n5 - g5) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8))).cpu().numpy())
+                v10_m = b["valid_10"].squeeze(-1) > 0.5
+                if v10_m.any():
+                    p10_c = pred_rgb_10.float().clamp(0.0, 1.0)[v10_m]
+                    g10 = b["img_next10_144"].float()[v10_m]
+                    n10 = now_144[v10_m]
+                    psnr_10f_list.append((-10.0 * torch.log10(((p10_c - g10) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8))).cpu().numpy())
+                    copy_10f_list.append((-10.0 * torch.log10(((n10 - g10) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8))).cpu().numpy())
 
                 pm = b["policy_weight"].float() > 0.05
                 if pm.any():
@@ -1099,6 +1185,12 @@ def main():
 
         val_act_mae = float(np.mean(np.concatenate(act_maes))) if act_maes else 0.0
         val_z_psnr_moving = float(np.mean(np.concatenate(psnr_moving_list))) if psnr_moving_list else vm["psnr_pred"]
+        val_psnr_5f = float(np.mean(np.concatenate(psnr_5f_list))) if psnr_5f_list else 0.0
+        val_psnr_copy_5f = float(np.mean(np.concatenate(copy_5f_list))) if copy_5f_list else 0.0
+        val_psnr_gain_5f = round(val_psnr_5f - val_psnr_copy_5f, 3)
+        val_psnr_10f = float(np.mean(np.concatenate(psnr_10f_list))) if psnr_10f_list else 0.0
+        val_psnr_copy_10f = float(np.mean(np.concatenate(copy_10f_list))) if copy_10f_list else 0.0
+        val_psnr_gain_10f = round(val_psnr_10f - val_psnr_copy_10f, 3)
         val_ego_speed_mae = float(np.mean(np.concatenate(sp_v_errs))) if sp_v_errs else 0.0
         val_closing_rate_mae = float(np.mean(np.concatenate(sp_c_errs))) if sp_c_errs else 0.0
 
@@ -1121,9 +1213,11 @@ def main():
         tri_mean_p = float(tri_arr.mean()) if len(tri_arr) > 0 else 0.0
         psnr_gain = round(vm["psnr_pred"] - vm["psnr_copy"], 3)
 
-        # V3.2 Composite Score: threshold-free Btn PR-AUC + Risk AUC/BCE + Speedometer + Dynamics + Memory!
+        # V3.2-MH Composite Score: multi-horizon gains + threshold-free Btn PR-AUC + Risk AUC/BCE + Speedometer + Memory!
         score = round(
             0.25 * vm["psnr_pred"]
+            + 0.15 * val_psnr_gain_5f
+            + 0.15 * val_psnr_gain_10f
             + 1.5 * vm["cf_win"]
             + 0.9 * r_auc
             + 0.9 * r_auc_soft
@@ -1144,6 +1238,15 @@ def main():
             "val": vm,
             "val_z_psnr": vm["psnr_pred"],
             "val_z_psnr_moving": round(val_z_psnr_moving, 3),
+            "val_psnr_1f": vm["psnr_pred"],
+            "val_psnr_copy_1f": vm["psnr_copy"],
+            "val_psnr_gain_1f": psnr_gain,
+            "val_psnr_5f": round(val_psnr_5f, 3),
+            "val_psnr_copy_5f": round(val_psnr_copy_5f, 3),
+            "val_psnr_gain_5f": val_psnr_gain_5f,
+            "val_psnr_10f": round(val_psnr_10f, 3),
+            "val_psnr_copy_10f": round(val_psnr_copy_10f, 3),
+            "val_psnr_gain_10f": val_psnr_gain_10f,
             "val_psnr_pred": vm["psnr_pred"],
             "val_psnr_copy": vm["psnr_copy"],
             "val_psnr_gain": psnr_gain,
@@ -1170,8 +1273,8 @@ def main():
         }
         history.append(row)
         print(
-            f"[Stage2 V3.2 Ep {ep:02d}/{args.epochs}] ({row['sec']}s) tr={tm_loss:.4f} score={score:.3f} | "
-            f"PredPSNR={vm['psnr_pred']:.2f}dB (Mov={val_z_psnr_moving:.2f}, {psnr_gain:+.2f}) | "
+            f"[Stage2 V3.2-MH Ep {ep:02d}/{args.epochs}] ({row['sec']}s) tr={tm_loss:.4f} score={score:.3f} | "
+            f"PSNR 1f={vm['psnr_pred']:.2f}({psnr_gain:+.2f}) 5f={val_psnr_5f:.2f}({val_psnr_gain_5f:+.2f}) 10f={val_psnr_10f:.2f}({val_psnr_gain_10f:+.2f}) Mov={val_z_psnr_moving:.2f} | "
             f"ActMAE={val_act_mae:.4f} SpMAE={val_ego_speed_mae:.4f} | CF_win={vm['cf_win']*100:.1f}% | "
             f"MemErr={mem_ang_deg:.1f}deg | "
             f"RiskBCE={val_risk_bce:.4f} AUC={r_auc:.3f}/{r_auc_soft:.3f} T2p50={val_risk_tier2_p50:.3f} | "
@@ -1184,6 +1287,7 @@ def main():
             torch.save(
                 {
                     "arch": "WorldModelV32_EgoMemory_RoPE",
+                    "variant": "v32_mh",
                     "depth_cue_dim": DEPTH_CUE_DIM,
                     "model": model.state_dict(),
                     "epoch": ep,

@@ -173,20 +173,29 @@ class WorldModelV32_EgoMemory_RoPE(nn.Module):
         self.head_act_logvar = nn.Linear(224, 6)
         nn.init.constant_(self.head_act_logvar.bias, -2.0)
 
-        # V3.2 Depth-to-Risk Direct Pathway + Stronger Dropout/Norm Regularization
+        # V3.2-MH Depth-to-Risk Direct Residual Skip + 64D Visual Bottleneck (2:1 vs 16:1!)
+        # Prevents high-dim 512D visual features from drowning out physical depth_cue [6]
         self.depth_cue_enc = nn.Sequential(
             nn.Linear(DEPTH_CUE_DIM, 32),
             nn.SiLU(inplace=True),
         )
         r_drop = max(risk_dropout, 0.40)
+        vis_r_drop = max(risk_dropout, 0.45)
+        self.vis_risk_bottleneck = nn.Sequential(
+            nn.Linear(d_model * 2, 64),
+            nn.LayerNorm(64),
+            nn.SiLU(inplace=True),
+            nn.Dropout(vis_r_drop),
+        )
         self.risk_trunk = nn.Sequential(
-            nn.Linear(d_model * 2 + 32, 128),
-            nn.LayerNorm(128),
+            nn.Linear(64 + 32, 96),
+            nn.LayerNorm(96),
             nn.SiLU(inplace=True),
             nn.Dropout(r_drop),
         )
-        self.head_risk = nn.Linear(128, 1)
-        self.head_stuck = nn.Linear(128, 1)
+        self.head_risk = nn.Linear(96, 1)
+        self.head_risk_depth_skip = nn.Linear(32, 1)
+        self.head_stuck = nn.Linear(96, 1)
 
         # V3.2 Explicit Ego Speedometer Head on `h_now` (forces `h_now` to disentangle ego speed & closing rate!)
         self.ego_speed_head = nn.Sequential(
@@ -210,6 +219,28 @@ class WorldModelV32_EgoMemory_RoPE(nn.Module):
         self.dyn_blocks = nn.ModuleList([FiLMDWSepResBlock2D(WM_CH) for _ in range(3)])
         self.dyn_out = nn.Conv2d(WM_CH, WM_CH, 1, bias=True)
 
+    def predict_future_z(
+        self,
+        h_now: torch.Tensor,
+        z_now: torch.Tensor,
+        nav_hint: torch.Tensor,
+        a_exec: torch.Tensor,
+        dt_next: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Continuous-time FiLM Residual Dynamics head predicting `z(t + dt_next)` in `(-4, 4)`.
+        Called once for `+1f` inside `forward()` (deploy CoreML path) and reused training-only
+        for `+5f` (~0.20s) and `+10f` (~0.40s) multi-horizon supervision at 0.00 ms ANE cost!
+        """
+        B = z_now.shape[0]
+        films = self.dyn_cond(torch.cat([h_now, a_exec, dt_next, nav_hint], dim=-1))
+        g0, b0, g1, b1, g2, b2 = films.chunk(6, dim=-1)
+        dz = z_now
+        dz = self.dyn_blocks[0](dz, g0.view(B, WM_CH, 1, 1), b0.view(B, WM_CH, 1, 1))
+        dz = self.dyn_blocks[1](dz, g1.view(B, WM_CH, 1, 1), b1.view(B, WM_CH, 1, 1))
+        dz = self.dyn_blocks[2](dz, g2.view(B, WM_CH, 1, 1), b2.view(B, WM_CH, 1, 1))
+        return 4.0 * torch.tanh((z_now + self.dyn_out(dz)) * 0.25)
+
     def forward(
         self,
         z_seq: torch.Tensor,
@@ -225,6 +256,7 @@ class WorldModelV32_EgoMemory_RoPE(nn.Module):
         obj_mem_mask: torch.Tensor,
         depth_cue: torch.Tensor = None,
         a_exec: torch.Tensor = None,
+        return_h_now: bool = False,
     ):
         B, T, C, H, W = z_seq.shape
         if depth_cue is None:
@@ -283,10 +315,11 @@ class WorldModelV32_EgoMemory_RoPE(nn.Module):
         act_logvar = self.head_act_logvar(ha).clamp(-4.5, 1.5)
         act_conf = torch.exp(-0.5 * torch.exp(act_logvar).mean(dim=-1, keepdim=True))
 
-        # V3.2 Depth-to-Risk Direct Wiring + Regularized Risk/Stuck Heads
+        # V3.2-MH Depth-to-Risk Residual Skip + 64D Visual Bottleneck (2:1 ratio)
         d_emb = self.depth_cue_enc(depth_cue)  # [B, 32]
-        hr = self.risk_trunk(torch.cat([h_now, ctx_risk, d_emb], dim=-1))
-        risk_05s_logit = self.head_risk(hr)
+        vis_r64 = self.vis_risk_bottleneck(torch.cat([h_now, ctx_risk], dim=-1))  # [B, 64]
+        hr = self.risk_trunk(torch.cat([vis_r64, d_emb], dim=-1))  # [B, 96]
+        risk_05s_logit = self.head_risk(hr) + self.head_risk_depth_skip(d_emb)
         stuck_logit = self.head_stuck(hr)
         risk_prob_cal = torch.sigmoid(risk_05s_logit / self.temp_risk.clamp_min(0.25))
         btn_prob_cal = torch.sigmoid(act_btn_logits / self.temp_btn.clamp_min(0.25))
@@ -308,17 +341,11 @@ class WorldModelV32_EgoMemory_RoPE(nn.Module):
         stage_done_logit = self.head_stage_done(torch.cat([h_now, ctx_mem, ip], dim=-1))
         stage_done_prob = torch.sigmoid(stage_done_logit)
 
-        # 3x FiLM Residual Dynamics CNN -> z_next_pred in (-4, 4)
+        # 3x FiLM Residual Dynamics CNN -> z_next_pred (+1f) in (-4, 4)
         a_use = a_exec if a_exec is not None else torch.cat([act_cont, btn_prob_cal], dim=-1)
-        films = self.dyn_cond(torch.cat([h_now, a_use, dt_next, nav_hint], dim=-1))
-        g0, b0, g1, b1, g2, b2 = films.chunk(6, dim=-1)
-        dz = z_now
-        dz = self.dyn_blocks[0](dz, g0.view(B, WM_CH, 1, 1), b0.view(B, WM_CH, 1, 1))
-        dz = self.dyn_blocks[1](dz, g1.view(B, WM_CH, 1, 1), b1.view(B, WM_CH, 1, 1))
-        dz = self.dyn_blocks[2](dz, g2.view(B, WM_CH, 1, 1), b2.view(B, WM_CH, 1, 1))
-        z_next_pred = 4.0 * torch.tanh((z_now + self.dyn_out(dz)) * 0.25)
+        z_next_pred = self.predict_future_z(h_now, z_now, nav_hint, a_use, dt_next)
 
-        return {
+        out = {
             "act_cont": act_cont,
             "act_logvar": act_logvar,
             "act_conf": act_conf,
@@ -336,6 +363,9 @@ class WorldModelV32_EgoMemory_RoPE(nn.Module):
             "stage_done_prob": stage_done_prob,
             "ego_speed": ego_speed,
         }
+        if return_h_now:
+            out["h_now"] = h_now
+        return out
 
 
 if __name__ == "__main__":
