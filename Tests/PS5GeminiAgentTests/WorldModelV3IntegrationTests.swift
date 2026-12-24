@@ -363,11 +363,11 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         // V3 Pure-CPU OCR QTE & Door-Menu / Sell-Car classification verification (P0 #190 fix)
         let clonerDoorLines = ["△ 複製鑰匙", "□ 破窗"]
         XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: clonerDoorLines), "key_cloner")
-        XCTAssertTrue(SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: clonerDoorLines), "Smart-key door menu must be filtered from spinning R-stick")
+        XCTAssertTrue(V3OCRPromptClassifier.isKeyClonerDoorMenu(ocrLines: clonerDoorLines), "Smart-key door menu must be filtered from spinning R-stick")
         let clonerActiveLines = ["遙控器複製訊號對齊"]
         XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: clonerActiveLines), "key_cloner")
-        XCTAssertFalse(SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: clonerActiveLines), "Active signal-alignment QTE must NOT be filtered as door menu")
-        XCTAssertTrue(MenuIntentVLMOnlyGate.isPayNSpraySellMenu(["給點顏色噴漆店", "出售載具 $4,500"]))
+        XCTAssertFalse(V3OCRPromptClassifier.isKeyClonerDoorMenu(ocrLines: clonerActiveLines), "Active signal-alignment QTE must NOT be filtered as door menu")
+        XCTAssertTrue(V3OCRPromptClassifier.isPayNSpraySellMenu(["給點顏色噴漆店", "出售載具 $4,500"]))
     }
 
     func testV3MapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard() {

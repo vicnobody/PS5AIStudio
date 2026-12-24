@@ -116,6 +116,7 @@ public enum WebControllerHelpDocs {
         | `POST /api/v3/fsm/rollback` | Roll back Slot 2 dynamic JS task to previous version |
         | `POST /api/v3/fsm/stop` | Deactivate active Minimal FSM task |
         | `POST /api/v3/fsm/match` | Run pure-CPU `cv.match(roi, sig)` on the live raw PS5 frame (0% Metal GPU) |
+        | `POST /api/v3/fsm/extract` | Extract a compact QTE/prompt feature signature JSON directly from the live `CVPixelBuffer` (~5ms CPU, 0% Metal GPU) |
         | `GET /api/v3/status` | Full V3 telemetry, S1 state, FPS, OCR, watchdog K1-K5, and `minimalFSM` status |
         | `POST /api/v3/config` | Toggle runtime config (`vlmAssistEnabled`, `vlmMapAndSellOnly`, `intentStageLockEnabled`) |
         | `GET /api/v3/rules` | Inspect V3 Rule Engine active/shadow/off modes & fire counts |
@@ -265,17 +266,54 @@ public enum WebControllerHelpDocs {
         """
         # PS5 AI Studio — Minimal Core v0.1 Dual-Slot FSM API (`GET /help/fsm`)
 
-        - **Slot 1 (`config/fsm/static_guards.js`)**: Loaded read-only at startup; immutable via HTTP (enforces K2-K5 + 30s single-state hard cap with moving exemption).
-        - **Slot 2 (`task.js`)**: Atomically hot-reloadable ES6 Generator Coroutine running in macOS `JavaScriptCore` at 60Hz (0% Metal GPU).
+        - **Slot 1 (`config/fsm/static_guards.js`)**: Loaded read-only at startup; immutable via HTTP (enforces K2–K5 + 30s single-state hard cap with moving exemption).
+        - **Slot 2 (`task.js`)**: Atomically hot-reloadable ES6 Generator Coroutine (`function* (ctx, cfg)`) running in macOS `JavaScriptCore` at 60Hz (0% Metal GPU).
 
         ## Endpoints
-        - `GET /api/v3/fsm/status` — Inspect active script, step count, guard flags, emergencyStop, and last `cv.match` result.
-        - `POST /api/v3/fsm/load` — Hot-reload Slot 2:
+        - `GET /api/v3/fsm/status` — Inspect active script, `entrySkill`, `dryRun`, step count, last `action`, `guardFlags`, `emergencyStop`, `stopReason`, and last `cv.match` diagnostics.
+        - `POST /api/v3/fsm/load` — Atomically hot-reload Slot 2:
           - Body: `{"scriptPath": "qte_lockpick.js", "entrySkill": "qte_lockpick", "entryCfg": {}, "active": true, "dryRun": false}`
-          - Or inline JS: `{"scripts": ["..."], "entrySkill": "my_skill", "active": true}`
-        - `POST /api/v3/fsm/rollback` — Roll back to previous Slot 2 script (`{"entrySkill": "...", "active": true}`).
-        - `POST /api/v3/fsm/stop` — Deactivate running Minimal FSM task.
-        - `POST /api/v3/fsm/match` — Probe pure-CPU `cv.match(roi, sig)` on the current live PS5 frame (`{"roi": [0.35,0.35,0.65,0.65], "sig": {...}}`).
+          - Or inline JS: `{"scripts": ["..."], "entrySkill": "my_skill", "active": true, "dryRun": true}`
+          - **Recommended Dry-Run Workflow**: Pass `"dryRun": true` first to validate your generator live against `obs` and inspect `/api/v3/fsm/status` without injecting controller actions, then reload with `"dryRun": false` once verified.
+        - `POST /api/v3/fsm/rollback` — Roll back Slot 2 to previous working script (`{"entrySkill": "...", "active": true}`).
+        - `POST /api/v3/fsm/stop` — Deactivate active Minimal FSM task.
+        - `POST /api/v3/fsm/match` — Probe pure-CPU `cv.match(roi, sig)` on the live raw PS5 frame (`{"roi": [0.35,0.35,0.65,0.65], "sig": {...}}`).
+        - `POST /api/v3/fsm/extract` — Extract a compact static feature signature JSON directly from the live PS5 `CVPixelBuffer` in ~5ms CPU (0% Metal GPU):
+          - Body (all optional): `{"roi": [0.35, 0.35, 0.65, 0.65], "id": "qte_square_prompt_v1"}`
+          - Response: `{"ok": true, "hasFrame": true, "sig": { "id", "version", "defaultRoi", "peakNorm", "brightCoreThreshold", "brightCoreTarget", "chromaTint", "radialContrast", "patchSize", "patchLuma", "weights", "gateBase", "weakThreshold", "matchThreshold", "lockThreshold" }}`
+
+        ## `ctx` Runtime Primitives (Passed to `function* skill(ctx, cfg)`)
+        | Primitive | Type / Signature | Description |
+        |---|---|---|
+        | `ctx.obs` | `object` | Latest 60Hz sensory & neural observation snapshot (see schema below) |
+        | `ctx.flags` | `object` | Static guard flags emitted by Slot 1 (`e.g. { k3NeedsHotwire: true }`) |
+        | `ctx.cv.match(roi, sig)` | `(number[4], object) => number` | Pure-CPU `vImage` BGRA feature matcher on the live 0%-HUD frame; returns `0.0 .. 1.0` |
+        | `yield* ctx.call(skillName, cfg)` | `generator delegation` | Compose registered skills up to max call depth `6` |
+
+        ## `obs` Observation Schema (`ctx.obs`)
+        | Field | Type | Range / Notes |
+        |---|---|---|
+        | `s1` | `string` | Primary V3 S1 state (`on_foot`, `in_vehicle`, `in_water`, `in_combat`, `menu`, `map`, `cutscene`, `loading`, `busted`, `indoors`, `unknown`) |
+        | `motion` | `number` | dt-normalized center-crop luminance motion EMA |
+        | `zDelta` | `number` | L2 latent state change between consecutive frames |
+        | `dt` | `number` | Seconds since previous tick (clamped `1/120 .. 0.1`) |
+        | `engineRunning` | `boolean` | Latched true once vehicle has moved under throttle |
+        | `upperHoodLCR` | `number[3]` | Upper-Hood 3-sector depth clearance `[uL, uC, uR]` (`y in [30%..55%]`, 85th pct, `0=blocked .. 1=open`) |
+        | `rawFrameDiff` | `number` | Raw 64×36 center-crop adjacent-frame luminance diff (`> 35.0` flags crash-cam cuts) |
+        | `actConf` | `number` | Concept C temperature-calibrated action confidence `pow(rawActConf, 12.478)` in `[0..1]` |
+        | `rawActConf` | `number` | Uncalibrated neural `act_conf` in `[0..1]` |
+        | `oodConf` | `number` | World-model latent-surprise OOD confidence in `[0..1]` |
+        | `rawNeuralRiskProb` | `number` | Raw neural `risk_prob_cal` head output in `[0..1]` |
+        | `mlAct` | `object` | Current V3 neural policy suggestion `{ lx, ly, rx, ry, r2, l2, buttons, tag }` (passthrough default) |
+
+        ## `yield action` Schema (Return Object from `yield { ... }`)
+        | Field | Type | Range / Default |
+        |---|---|---|
+        | `lx`, `ly` | `number` | `-1.0 .. +1.0` (Left stick; `ly = -1.0` forward; default `0`) |
+        | `rx`, `ry` | `number` | `-1.0 .. +1.0` (Right stick; default `0`) |
+        | `r2`, `l2` | `number` | `0.0 .. 1.0` (Analog triggers; default `0`) |
+        | `buttons` | `string[]` | Array of valid button names (`cross`, `circle`, `square`, `triangle`, `l1`, `r1`, `l3`, `r3`, `options`, `touchpad`, `dpad_*`; default `[]`) |
+        | `tag` | `string` | State label tracked by Slot 1 K5 30s single-state guard (default `"fsm"`) |
         """
     }
 
@@ -285,15 +323,46 @@ public enum WebControllerHelpDocs {
             "topic": "fsm",
             "baseUrl": "http://127.0.0.1:\(port)",
             "slots": [
-                "slot1": "config/fsm/static_guards.js (read-only at startup, K2-K5 + 30s cap)",
-                "slot2": "Hot-reloadable ES6 generator task via POST /api/v3/fsm/load"
+                "slot1": "config/fsm/static_guards.js (read-only at startup, K2-K5 + 30s single-state cap)",
+                "slot2": "Hot-reloadable ES6 generator coroutine via POST /api/v3/fsm/load (0% Metal GPU)"
+            ],
+            "ctxPrimitives": [
+                "ctx.obs": "Latest 60Hz observation object (see obsSchema)",
+                "ctx.flags": "Guard flags emitted by Slot 1 static_guards.js (e.g. k3NeedsHotwire)",
+                "ctx.cv.match(roi, sig)": "Pure-CPU vImage BGRA feature matcher on raw live frame -> score [0.0..1.0]",
+                "yield* ctx.call(skillName, cfg)": "Delegate to another registered skill (max depth 6)"
+            ],
+            "obsSchema": [
+                "s1": "string (on_foot | in_vehicle | in_water | in_combat | menu | map | cutscene | loading | busted | indoors | unknown)",
+                "motion": "number (dt-normalized motion EMA)",
+                "zDelta": "number (latent L2 delta)",
+                "dt": "number (tick delta seconds, 1/120..0.1)",
+                "engineRunning": "boolean (latched true once vehicle moves)",
+                "upperHoodLCR": "number[3] ([uL, uC, uR] upper-hood y=[30%..55%] p85 depth clearance in [0..1])",
+                "rawFrameDiff": "number (64x36 center-crop raw frame luminance diff; >35 flags crash-cam cut)",
+                "actConf": "number (Concept C calibrated pow(rawActConf, 12.478) in [0..1])",
+                "rawActConf": "number (raw neural act_conf in [0..1])",
+                "oodConf": "number (world-model latent-surprise OOD confidence in [0..1])",
+                "rawNeuralRiskProb": "number (raw neural risk_prob_cal in [0..1])",
+                "mlAct": "object { lx, ly, rx, ry, r2, l2, buttons, tag }"
+            ],
+            "yieldActionSchema": [
+                "lx": "number [-1.0..1.0], default 0",
+                "ly": "number [-1.0..1.0], -1=forward, default 0",
+                "rx": "number [-1.0..1.0], default 0",
+                "ry": "number [-1.0..1.0], default 0",
+                "r2": "number [0.0..1.0], default 0",
+                "l2": "number [0.0..1.0], default 0",
+                "buttons": "string[], default []",
+                "tag": "string (tracked by Slot 1 K5 30s single-state guard), default 'fsm'"
             ],
             "endpoints": [
-                ["method": "GET", "path": "/api/v3/fsm/status"],
-                ["method": "POST", "path": "/api/v3/fsm/load", "body": ["scriptPath": "qte_lockpick.js", "entrySkill": "qte_lockpick", "active": true, "dryRun": false]],
-                ["method": "POST", "path": "/api/v3/fsm/rollback"],
-                ["method": "POST", "path": "/api/v3/fsm/stop"],
-                ["method": "POST", "path": "/api/v3/fsm/match", "body": ["roi": [0.35, 0.35, 0.65, 0.65], "sig": ["..."]]]
+                ["method": "GET", "path": "/api/v3/fsm/status", "summary": "Inspect active skill, dryRun, step count, last action, guard flags, emergencyStop, and cv.match diagnostics"],
+                ["method": "POST", "path": "/api/v3/fsm/load", "summary": "Atomically hot-reload Slot 2 JS task; use dryRun:true first to validate safely before going live", "body": ["scriptPath": "qte_lockpick.js", "entrySkill": "qte_lockpick", "entryCfg": [:], "active": true, "dryRun": true]],
+                ["method": "POST", "path": "/api/v3/fsm/rollback", "summary": "Roll back Slot 2 to previous working script"],
+                ["method": "POST", "path": "/api/v3/fsm/stop", "summary": "Deactivate running Minimal FSM task"],
+                ["method": "POST", "path": "/api/v3/fsm/match", "summary": "Run pure-CPU cv.match(roi, sig) on live raw frame", "body": ["roi": [0.35, 0.35, 0.65, 0.65], "sig": ["..."]]],
+                ["method": "POST", "path": "/api/v3/fsm/extract", "summary": "Extract compact feature signature JSON directly from live CVPixelBuffer (~5ms CPU, 0% GPU)", "body": ["roi": [0.35, 0.35, 0.65, 0.65], "id": "qte_square_prompt_v1"]]
             ]
         ]
     }

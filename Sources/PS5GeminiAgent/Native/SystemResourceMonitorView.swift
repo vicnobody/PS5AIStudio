@@ -870,20 +870,6 @@ struct SystemResourceChartPanelView: View {
                 }
 
                 Spacer(minLength: 2)
-
-                Button {
-                    TraceDebuggerWindowController.shared.open(model: model)
-                } label: {
-                    Text("10m")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.cyan.opacity(0.16))
-                        .foregroundColor(.cyan)
-                        .cornerRadius(3.5)
-                }
-                .buttonStyle(.plain)
-                .help("開啟 10 分鐘詳細 Trace Debug 視窗")
             }
             .frame(height: 17)
 
@@ -1455,19 +1441,6 @@ struct CompactThreeBarXPUPanel: View {
                         .truncationMode(.tail)
                 }
                 Spacer(minLength: 2)
-                Button {
-                    TraceDebuggerWindowController.shared.open(model: model)
-                } label: {
-                    Text("10m")
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(Color.cyan.opacity(0.16))
-                        .foregroundColor(.cyan)
-                        .cornerRadius(3)
-                }
-                .buttonStyle(.plain)
-                .help("開啟 10 分鐘詳細 Trace Debug 視窗")
             }
             .frame(height: 15)
 

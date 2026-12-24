@@ -13,8 +13,44 @@ public struct MinimalObs {
     public let zDelta: Double
     public let dt: Double
     public let engineRunning: Bool
+    public let upperHoodLCR: [Double]
+    public let rawFrameDiff: Double
+    public let actConf: Double
+    public let rawActConf: Double
+    public let oodConf: Double
+    public let rawNeuralRiskProb: Double
     public let mlAct: MinimalAction
     public let rawFrame: CVPixelBuffer? // 0% HUD 原始幀供 cv.match 使用
+
+    public init(
+        s1: String,
+        motion: Double,
+        zDelta: Double,
+        dt: Double,
+        engineRunning: Bool,
+        upperHoodLCR: [Double] = [0.85, 0.85, 0.85],
+        rawFrameDiff: Double = 0.0,
+        actConf: Double = 1.0,
+        rawActConf: Double = 1.0,
+        oodConf: Double = 1.0,
+        rawNeuralRiskProb: Double = 0.0,
+        mlAct: MinimalAction,
+        rawFrame: CVPixelBuffer?
+    ) {
+        self.s1 = s1
+        self.motion = motion
+        self.zDelta = zDelta
+        self.dt = dt
+        self.engineRunning = engineRunning
+        self.upperHoodLCR = upperHoodLCR
+        self.rawFrameDiff = rawFrameDiff
+        self.actConf = actConf
+        self.rawActConf = rawActConf
+        self.oodConf = oodConf
+        self.rawNeuralRiskProb = rawNeuralRiskProb
+        self.mlAct = mlAct
+        self.rawFrame = rawFrame
+    }
 }
 
 public struct MinimalAction {
@@ -67,7 +103,12 @@ public final class V3MinimalFSMHost {
       finally { __depth--; }
     }
     const __ctx = {
-      obs: { s1: "unknown", motion: 0, zDelta: 1, dt: 1/60, engineRunning: false, mlAct: {} },
+      obs: {
+        s1: "unknown", motion: 0, zDelta: 1, dt: 1/60, engineRunning: false,
+        upperHoodLCR: [0.85, 0.85, 0.85], rawFrameDiff: 0,
+        actConf: 1, rawActConf: 1, oodConf: 1, rawNeuralRiskProb: 0,
+        mlAct: {}
+      },
       flags: {},
       cv: { match: (roi, sig) => __nativeMatch(roi, sig) },
       call,
@@ -167,6 +208,12 @@ public final class V3MinimalFSMHost {
             "zDelta": obs.zDelta,
             "dt": obs.dt,
             "engineRunning": obs.engineRunning,
+            "upperHoodLCR": obs.upperHoodLCR,
+            "rawFrameDiff": obs.rawFrameDiff,
+            "actConf": obs.actConf,
+            "rawActConf": obs.rawActConf,
+            "oodConf": obs.oodConf,
+            "rawNeuralRiskProb": obs.rawNeuralRiskProb,
             "mlAct": [
                 "lx": obs.mlAct.lx, "ly": obs.mlAct.ly,
                 "rx": obs.mlAct.rx, "ry": obs.mlAct.ry,

@@ -1070,3 +1070,84 @@ public enum VLMMapSearchDecisionEngine {
         )
     }
 }
+
+// MARK: - Lightweight OCR Prompt Classifiers (Migrated from Legacy CleanSellCar / Guardian)
+
+public enum V3OCRPromptClassifier {
+    public static func hasLockedDoorPrompt(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        let lower = joined.lowercased()
+        return joined.contains("複製鑰匙") || joined.contains("勾門鎖")
+            || joined.contains("門鎖") || joined.contains("破窗")
+            || lower.contains("lockpick") || lower.contains("break window")
+    }
+
+    public static func isHoodOrTrunkPrompt(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        guard !hasLockedDoorPrompt(ocrLines) else { return false }
+        return joined.contains("打開") || joined.contains("關閉") || joined.contains("引擎蓋") || joined.contains("後車廂")
+    }
+
+    public static func isPassengerSeatPrompt(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        return joined.contains("換座位") || joined.contains("switch seat") || joined.contains("change seat")
+    }
+
+    public static func isKeyClonerDoorMenu(ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        return joined.contains("複製鑰匙") && (joined.contains("破窗") || !joined.contains("訊號"))
+    }
+
+    public static func isPayNSpraySellMenu(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        let sellKeywords = [
+            "出售載具", "出售這輛載具", "賣出載具", "修理載具", "sell vehicle", "pay 'n' spray"
+        ]
+        return sellKeywords.contains { joined.contains($0) }
+    }
+
+    public static func isAccidentalMenuOverlay(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ")
+        let lower = joined.lowercased()
+        guard !hasLockedDoorPrompt(ocrLines) else { return false }
+        if isPayNSpraySellMenu(ocrLines) || joined.contains("給點顏色") || joined.contains("噴漆") {
+            return false
+        }
+        return joined.contains("攝影工坊") || joined.contains("儲存相片") || joined.contains("對焦距離")
+            || joined.contains("覆寫遊戲存檔") || joined.contains("關閉選單")
+            || joined.contains("重新置中") || joined.contains("新增標記")
+            || joined.contains("設定目的地") || joined.contains("移除目的地") || lower.contains("2d 視角")
+            || joined.contains("控制模式") || joined.contains("暫停預覽")
+            || (joined.contains("地圖") && (joined.contains("遊戲") || joined.contains("設定")))
+            || (joined.contains("選擇") && joined.contains("返回"))
+            || lower.contains("gta+") || lower.contains("gta +")
+    }
+
+    public static func isForkliftOrNonSellable(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        return joined.contains("堆高機") || joined.contains("forklift")
+            || joined.contains("推土機") || joined.contains("bulldozer")
+            || joined.contains("挖土機") || joined.contains("壓路機")
+            || joined.contains("怪手") || joined.contains("dozer")
+            || joined.contains("移動機械手臂") || joined.contains("機械手臂")
+            || joined.contains("威皮勁速") || joined.contains("勁速")
+            || joined.contains("瀾波") || joined.contains("拖曳者")
+            || joined.contains("野牛") || joined.contains("3800")
+            || joined.contains("平板") || joined.contains("貨車")
+            || joined.contains("垃圾車") || joined.contains("巴士")
+            || joined.contains("公車") || joined.contains("吊車")
+            || joined.contains("黑客") || joined.contains("speedo")
+            || joined.contains("burrito") || joined.contains("pony")
+            || joined.contains("rumpo") || joined.contains("boxville")
+            || joined.contains("bison") || joined.contains("flatbed")
+    }
+
+    public static func isPersonalVehicle(_ ocrLines: [String]) -> Bool {
+        let joined = ocrLines.joined(separator: " ").lowercased()
+        return joined.contains("傑森的") || joined.contains("露西婭的")
+            || joined.contains("艾斯創") || joined.contains("菲斯特")
+            || joined.contains("pfister") || joined.contains("astron")
+            || joined.contains("jason's") || joined.contains("lucia's")
+            || joined.contains("個人載具")
+    }
+}

@@ -588,6 +588,12 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let depthClearanceLeft: Double
     public let depthClearanceCenter: Double
     public let depthClearanceRight: Double
+    /// Upper-Hood 3-sector depth clearance (`y in [30%..55%]`, strictly above ego car roof; 85th percentile).
+    public let upperHoodClearanceLeft: Double
+    public let upperHoodClearanceCenter: Double
+    public let upperHoodClearanceRight: Double
+    /// Raw 64x36 center-crop per-frame luminance diff (useful for `rawFrameDiff > 35.0` crash-cam cut detection).
+    public let rawFrameDiff: Double
     /// Semantic segmentation road center X in [-1, 1] (-1 = far left, 0 = center, +1 = far right).
     public let roadCenterX: Double
     public let hasRoad: Bool
@@ -614,6 +620,64 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
 
     public var isWanted: Bool { stateProbs13.count > 6 && stateProbs13[6] >= 0.50 }
     public var isLowHP: Bool { stateProbs13.count > 7 && stateProbs13[7] >= 0.50 }
+
+    public init(
+        state: V3S1State,
+        stateProbs13: [Double],
+        activeStates: [String],
+        qte: V3QTEClass,
+        qteConfidence: Double,
+        depthClearanceLeft: Double,
+        depthClearanceCenter: Double,
+        depthClearanceRight: Double,
+        upperHoodClearanceLeft: Double = 0.85,
+        upperHoodClearanceCenter: Double = 0.85,
+        upperHoodClearanceRight: Double = 0.85,
+        rawFrameDiff: Double = 0.0,
+        roadCenterX: Double,
+        hasRoad: Bool,
+        roadFrac: Double,
+        vehFrac: Double,
+        lowerCenterVehFrac: Double,
+        waterFrac: Double,
+        bottomRightPromptBrightFrac: Double,
+        navSteerAux: Double,
+        hasGpsAux: Bool,
+        visionStuckProb: Double,
+        nearestVehicle: V3DetBox?,
+        detections: [V3DetBox],
+        motionEma: Double,
+        isDuplicateFrame: Bool,
+        visionMs: Double
+    ) {
+        self.state = state
+        self.stateProbs13 = stateProbs13
+        self.activeStates = activeStates
+        self.qte = qte
+        self.qteConfidence = qteConfidence
+        self.depthClearanceLeft = depthClearanceLeft
+        self.depthClearanceCenter = depthClearanceCenter
+        self.depthClearanceRight = depthClearanceRight
+        self.upperHoodClearanceLeft = upperHoodClearanceLeft
+        self.upperHoodClearanceCenter = upperHoodClearanceCenter
+        self.upperHoodClearanceRight = upperHoodClearanceRight
+        self.rawFrameDiff = rawFrameDiff
+        self.roadCenterX = roadCenterX
+        self.hasRoad = hasRoad
+        self.roadFrac = roadFrac
+        self.vehFrac = vehFrac
+        self.lowerCenterVehFrac = lowerCenterVehFrac
+        self.waterFrac = waterFrac
+        self.bottomRightPromptBrightFrac = bottomRightPromptBrightFrac
+        self.navSteerAux = navSteerAux
+        self.hasGpsAux = hasGpsAux
+        self.visionStuckProb = visionStuckProb
+        self.nearestVehicle = nearestVehicle
+        self.detections = detections
+        self.motionEma = motionEma
+        self.isDuplicateFrame = isDuplicateFrame
+        self.visionMs = visionMs
+    }
 
     public static let empty = V3S1Perception(
         state: .unknown,
@@ -1471,6 +1535,8 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
     public let btnProbs10: [Double]
     public let actConf: Double
     public let riskProbCal: Double
+    public let rawActConf: Double
+    public let rawNeuralRiskProb: Double
     public let stuckProb: Double
     public let oodConf: Double
     public let latentRmse: Double
@@ -1494,13 +1560,17 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
         memTargetBearing: [Double] = [0.0, 1.0],
         memHitProb: Double = 0.0,
         stageDoneProb: Double = 0.0,
-        camPose: [Double] = [0.0, 0.4, 0.0]
+        camPose: [Double] = [0.0, 0.4, 0.0],
+        rawActConf: Double? = nil,
+        rawNeuralRiskProb: Double? = nil
     ) {
         self.valid = valid
         self.rawLx = rawLx; self.rawLy = rawLy; self.rawRx = rawRx; self.rawRy = rawRy
         self.rawR2 = rawR2; self.rawL2 = rawL2
         self.btnProbs10 = btnProbs10
         self.actConf = actConf; self.riskProbCal = riskProbCal; self.stuckProb = stuckProb
+        self.rawActConf = rawActConf ?? actConf
+        self.rawNeuralRiskProb = rawNeuralRiskProb ?? riskProbCal
         self.oodConf = oodConf; self.latentRmse = latentRmse
         self.traj5 = traj5
         self.intentBankKey = intentBankKey; self.validFrames = validFrames; self.wmMs = wmMs
@@ -2388,6 +2458,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private static let detH = 36
     private static let detW = 64
     private static let tempStuck: Double = 0.50 // Fitted Val calibration temperature for stuck_logit
+    /// Concept C post-hoc variance temperature calibration (`T_var = 12.478`) on `act_conf`.
+    public static let actConfTempScale: Double = 12.478
 
     private let lock = NSLock()
     private var visionModel: MLModel? = nil
@@ -3064,6 +3136,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "s1ActiveStates": out.s1.activeStates,
             "s1QTE": out.s1.qte.rawValue,
             "depthClearanceLCR": [out.s1.depthClearanceLeft, out.s1.depthClearanceCenter, out.s1.depthClearanceRight],
+            "upperHoodLCR": [out.s1.upperHoodClearanceLeft, out.s1.upperHoodClearanceCenter, out.s1.upperHoodClearanceRight],
+            "rawFrameDiff": out.s1.rawFrameDiff,
             "roadCenterX": out.s1.roadCenterX,
             "roadFrac": out.s1.roadFrac,
             "vehFrac": out.s1.vehFrac,
@@ -3076,8 +3150,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 "r2": out.r2, "l2": out.l2, "buttons": out.buttons, "activeKeys": out.activeKeys
             ],
             "riskProbCal": out.s0.riskProbCal,
+            "rawNeuralRiskProb": out.s0.rawNeuralRiskProb,
             "stuckProb": out.s0.stuckProb,
             "actConf": out.s0.actConf,
+            "rawActConf": out.s0.rawActConf,
             "oodConf": out.s0.oodConf,
             "latentRmse": out.s0.latentRmse,
             "aneMs": out.totalAneMs,
@@ -3180,8 +3256,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let tStart = CFAbsoluteTimeGetCurrent()
 
-        // 1. Preprocess CVPixelBuffer -> 288x512 RGB FP16 [1,3,288,512] + dt-normalized Motion EMA + Bottom-Right HUD Prompt Frac
-        guard let (imgArray, isDup, curMotionEma, brPromptFrac) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
+        // 1. Preprocess CVPixelBuffer -> 288x512 RGB FP16 [1,3,288,512] + dt-normalized Motion EMA + Bottom-Right HUD Prompt Frac + Raw Frame Diff
+        guard let (imgArray, isDup, curMotionEma, brPromptFrac, rawFrameDiffNow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
             return .empty
         }
 
@@ -3209,6 +3285,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let s1 = parseS1Perception(
             visOut: visOut,
             motionEma: curMotionEma,
+            rawFrameDiff: rawFrameDiffNow,
             isDup: isDup,
             visionMs: visionMs,
             bottomRightPromptBrightFrac: brPromptFrac,
@@ -3531,7 +3608,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let models: (MLModel?, MLModel?) = lock.withLock { (visionModel, worldModel) }
         guard let vis = models.0, let wm = models.1 else { return latestOutput }
         let t0 = CFAbsoluteTimeGetCurrent()
-        guard let (imgArray, isDup, curMotion, brPromptFrac) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
+        guard let (imgArray, isDup, curMotion, brPromptFrac, rawDiffShadow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
               let visIn = try? MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(multiArray: imgArray)]),
               let visOut = try? vis.prediction(from: visIn),
               let zArr = visOut.featureValue(for: "z_wm")?.multiArrayValue else {
@@ -3544,6 +3621,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let s1 = parseS1Perception(
             visOut: visOut,
             motionEma: curMotion,
+            rawFrameDiff: rawDiffShadow,
             isDup: isDup,
             visionMs: visionMs,
             bottomRightPromptBrightFrac: brPromptFrac,
@@ -3659,7 +3737,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     // MARK: - Preprocessing (CVPixelBuffer -> [1, 3, 288, 512] FP16 RGB in [0, 1])
 
-    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double)? {
+    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double, Double)? {
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 1, srcH > 1 else { return nil }
@@ -3787,15 +3865,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                 }
             }
-            return (arr, isDup, motionEma, brPromptFrac)
+            return (arr, isDup, motionEma, brPromptFrac, meanDiff)
         }
     }
 
-    // MARK: - S1 Perception Parser (GameState13 + QTE4 + 3-Zone Depth + SemSeg RoadCX + Det)
+    // MARK: - S1 Perception Parser (GameState13 + QTE4 + 3-Zone Depth + Upper-Hood Depth + SemSeg RoadCX + Det)
 
     private func parseS1Perception(
         visOut: MLFeatureProvider,
         motionEma: Double,
+        rawFrameDiff: Double = 0.0,
         isDup: Bool,
         visionMs: Double,
         bottomRightPromptBrightFrac: Double,
@@ -3804,13 +3883,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         ruleHints: V3RuleHints
     ) -> V3S1Perception {
         // Compute SemSeg stats (RoadCX, roadFrac, vehFrac, lowerCenterVehFrac, waterFrac),
-        // 3-zone Depth clearance, and CenterNet Detections FIRST so S1 state guards use verified geometry & semantics!
+        // 3-zone Depth clearance, Upper-Hood clearance (`y in [30%..55%]`), and CenterNet Detections!
         let semStats = Self.computeSemSegStats(
             visOut.featureValue(for: "sem_logits")?.multiArrayValue
         )
-        let (clearL, clearC, clearR) = Self.compute3ZoneDepthClearance(
-            visOut.featureValue(for: "depth")?.multiArrayValue
-        )
+        let depthArr = visOut.featureValue(for: "depth")?.multiArrayValue
+        let (clearL, clearC, clearR) = Self.compute3ZoneDepthClearance(depthArr)
+        let (uClearL, uClearC, uClearR) = Self.computeUpperHoodDepthClearance(depthArr)
         let (detections, nearestVeh) = Self.parseDetections(
             hmArr: visOut.featureValue(for: "det_hm_logits")?.multiArrayValue,
             whArr: visOut.featureValue(for: "det_wh")?.multiArrayValue
@@ -3938,6 +4017,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             depthClearanceLeft: clearL,
             depthClearanceCenter: clearC,
             depthClearanceRight: clearR,
+            upperHoodClearanceLeft: uClearL,
+            upperHoodClearanceCenter: uClearC,
+            upperHoodClearanceRight: uClearR,
+            rawFrameDiff: rawFrameDiff,
             roadCenterX: semStats.roadCx,
             hasRoad: semStats.hasRoad,
             roadFrac: semStats.roadFrac,
@@ -4053,6 +4136,52 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             zoneClearance(xStart: xL1, xEnd: xC1),
             zoneClearance(xStart: xC1, xEnd: xR1)
         )
+    }
+
+    /// Pure-CPU Upper-Hood 3-Sector Depth Clearance (`y in [30%..55%]`, 85th percentile disparity).
+    /// Strictly above ego vehicle roof so chase-cam car bodies never contaminate forward clearance.
+    public static func computeUpperHoodDepthClearance(_ depthArr: MLMultiArray?) -> (Double, Double, Double) {
+        guard let arr = depthArr else { return (0.85, 0.85, 0.85) }
+        let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+        let sH = arr.strides.count >= 4 ? arr.strides[2].intValue : Self.semW
+        let sW = arr.strides.count >= 4 ? arr.strides[3].intValue : 1
+
+        let y0 = Int(Double(Self.semH) * 0.30) // 43
+        let y1 = Int(Double(Self.semH) * 0.55) // 79
+        func zoneP85Clearance(xStart: Int, xEnd: Int) -> Double {
+            var vals: [Double] = []
+            vals.reserveCapacity(400)
+            var y = y0
+            while y < y1 {
+                let rowBase = y * sH
+                var x = xStart
+                while x < xEnd {
+                    vals.append(max(0.0, min(1.0, Double(ptr[rowBase + x * sW]))))
+                    x += 2
+                }
+                y += 2
+            }
+            guard !vals.isEmpty else { return 0.85 }
+            vals.sort()
+            let idx = min(vals.count - 1, (vals.count * 85) / 100)
+            return max(0.0, min(1.0, 1.0 - vals[idx]))
+        }
+
+        let x0 = Int(Double(Self.semW) * 0.10)
+        let x1 = Int(Double(Self.semW) * 0.37)
+        let x2 = Int(Double(Self.semW) * 0.63)
+        let x3 = Int(Double(Self.semW) * 0.90)
+        return (
+            zoneP85Clearance(xStart: x0, xEnd: x1),
+            zoneP85Clearance(xStart: x1, xEnd: x2),
+            zoneP85Clearance(xStart: x2, xEnd: x3)
+        )
+    }
+
+    /// Concept C post-hoc variance temperature calibration (`T_var = 12.478`) on `act_conf`.
+    public static func calibrateActConf(_ rawActConf: Double) -> Double {
+        let clamped = max(1e-6, min(1.0, rawActConf))
+        return max(0.0, min(1.0, pow(clamped, Self.actConfTempScale)))
     }
 
     /// Pure-CPU (<0.03ms, 0% GPU) 7-sector horizontal driving corridor scanner combining:
@@ -4524,8 +4653,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let act6 = Self.readFloat16Array1D(wmOut.featureValue(for: "act_cont")?.multiArrayValue, count: 6)
         let btn10 = Self.readFloat16Array1D(wmOut.featureValue(for: "btn_prob_cal")?.multiArrayValue, count: 10)
             .map { max(0.0, min(1.0, $0)) }
-        let actConf = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "act_conf")?.multiArrayValue, fallback: 0.85)))
-        let riskProb = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "risk_prob_cal")?.multiArrayValue, fallback: 0.0)))
+        let rawActConf = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "act_conf")?.multiArrayValue, fallback: 0.85)))
+        let actConf = Self.calibrateActConf(rawActConf)
+        let rawNeuralRiskProb = max(0.0, min(1.0, Self.readFloat16Scalar(wmOut.featureValue(for: "risk_prob_cal")?.multiArrayValue, fallback: 0.0)))
+        let riskProb = rawNeuralRiskProb
         let stuckLogit = Self.readFloat16Scalar(wmOut.featureValue(for: "stuck_logit")?.multiArrayValue, fallback: -4.0)
         let stuckProb = Self.sigmoid(stuckLogit / Self.tempStuck)
         let memBearing = Self.readFloat16Array1D(wmOut.featureValue(for: "mem_target_bearing")?.multiArrayValue, count: 2)
@@ -4567,7 +4698,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             memTargetBearing: memBearing,
             memHitProb: memHitProb,
             stageDoneProb: stageDoneProb,
-            camPose: camPose
+            camPose: camPose,
+            rawActConf: rawActConf,
+            rawNeuralRiskProb: rawNeuralRiskProb
         )
     }
 

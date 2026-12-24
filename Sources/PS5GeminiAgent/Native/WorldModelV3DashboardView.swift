@@ -1696,12 +1696,15 @@ private struct V3VLMAndLLMOutputCard: View {
 
     var body: some View {
         let vlmActive = needsVLMMenuAssist || model.isPausedForVLM || !model.pauseForVLMStatus.isEmpty
-        let ocrPreview = model.lastANE.allOCRTexts.prefix(4).joined(separator: " | ")
+        let ocrPreview = model.v3LiveOCRLines.prefix(4).joined(separator: " | ")
+        let fsmSnap = model.minimalFSM.statusDictionary()
+        let fsmActive = (fsmSnap["active"] as? Bool) ?? false
+        let fsmSkill = (fsmSnap["entrySkill"] as? String) ?? ""
 
         V3CardContainer(accent: vlmActive ? .yellow : .purple) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Text("💬 VLM / LLM / Jev 輸出（讀選單・戰略・語意）")
+                    Text("💬 V3 狀態 / 按需本地 VLM / Minimal Core FSM")
                         .font(.system(size: 11.5, weight: .bold))
                         .foregroundColor(.purple)
                     Spacer()
@@ -1716,7 +1719,7 @@ private struct V3VLMAndLLMOutputCard: View {
                     }
                 }
 
-                // 1. VLM (Menu Reading & Scene Description)
+                // 1. On-Demand Local MLX VLM (Menu Reading & Map Search)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
                         Text("VLM")
@@ -1731,8 +1734,8 @@ private struct V3VLMAndLLMOutputCard: View {
                             .foregroundColor(.white.opacity(0.86))
                             .lineLimit(1)
                         Spacer()
-                        if let snap = model.lastMetaVLMSnapshot {
-                            Text("\(snap.timestamp) • \(snap.latencyMs)ms")
+                        if model.localMetaLatencyMs > 0 {
+                            Text("\(Int(model.localMetaLatencyMs.rounded()))ms")
                                 .font(.system(size: 8.5, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
@@ -1743,18 +1746,18 @@ private struct V3VLMAndLLMOutputCard: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.yellow)
                             .lineLimit(2)
-                    } else if let snap = model.lastMetaVLMSnapshot, !snap.rawResponseJSON.isEmpty {
-                        Text(cleanJSONSummary(snap.rawResponseJSON))
+                    } else if !model.localMetaObservation.isEmpty {
+                        Text(cleanJSONSummary(model.localMetaObservation))
                             .font(.system(size: 9.5, design: .monospaced))
                             .foregroundColor(.white.opacity(0.82))
                             .lineLimit(2)
                     } else if !ocrPreview.isEmpty {
-                        Text("OCR 選單文字：\(ocrPreview)")
+                        Text("OCR 畫面文字：\(ocrPreview)")
                             .font(.system(size: 9.5, design: .monospaced))
                             .foregroundColor(.cyan.opacity(0.88))
                             .lineLimit(2)
                     } else {
-                        Text("待機中（進入選單／地圖或觸發 VLM 協助時即時顯示讀選單結果）")
+                        Text("待機中（進入選單／地圖或賣車選單時按需喚醒本地 MLX VLM，平常 0% GPU）")
                             .font(.system(size: 9.5))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
@@ -1765,40 +1768,22 @@ private struct V3VLMAndLLMOutputCard: View {
                 .background(V3Palette.canvasWell)
                 .cornerRadius(6)
 
-                // 2. LLM / Cloud Strategy Output
+                // 2. V3 World Model Strategy / Thought
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        Text("LLM")
+                        Text("V3")
                             .font(.system(size: 8.5, weight: .black, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(Color.purple.opacity(0.28))
                             .foregroundColor(.purple)
                             .cornerRadius(3.5)
-                        if let chunk = model.latestCloudActionChunk {
-                            Text("\(chunk.sceneState) • \(chunk.skill)")
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.88))
-                                .lineLimit(1)
-                        } else {
-                            Text("策略 / 微思考")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
+                        Text("世界模型策略 / 微思考")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.secondary)
                         Spacer()
                     }
-
-                    let llmText: String = {
-                        if let chunk = model.latestCloudActionChunk, !chunk.reasonZh.isEmpty {
-                            let btns = chunk.buttons.isEmpty ? "" : " [\(chunk.buttons.joined(separator: "+"))]"
-                            return "\(chunk.reasonZh)\(btns)"
-                        }
-                        if !model.microThought.isEmpty { return model.microThought }
-                        if !model.lastPromptDecision.isEmpty { return model.lastPromptDecision }
-                        if !model.lastCloudAuditSummary.isEmpty { return model.lastCloudAuditSummary }
-                        return "純本地推論中（雲端 LLM／稽核待命）"
-                    }()
-                    Text(llmText)
+                    Text(!model.microThought.isEmpty ? model.microThought : model.v3StatusText)
                         .font(.system(size: 9.5))
                         .foregroundColor(.white.opacity(0.84))
                         .lineLimit(2)
@@ -1808,39 +1793,26 @@ private struct V3VLMAndLLMOutputCard: View {
                 .background(V3Palette.canvasWell)
                 .cornerRadius(6)
 
-                // 3. Local Jev Output
+                // 3. Minimal Core v0.1 Dual-Slot JS FSM
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        Text("Jev")
+                        Text("FSM")
                             .font(.system(size: 8.5, weight: .black, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(Color.blue.opacity(0.28))
                             .foregroundColor(.cyan)
                             .cornerRadius(3.5)
-                        Text(model.localJevHealthStatus)
+                        Text(fsmActive ? "🟢 執行中：\(fsmSkill)" : "⚪ 待命（POST /api/v3/fsm/load 熱載入）")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundColor(.white.opacity(0.86))
                             .lineLimit(1)
                         Spacer()
-                        if let jev = model.lastJev {
-                            Text(jev.routeChoice)
-                                .font(.system(size: 8.5, design: .monospaced))
-                                .foregroundColor(.cyan)
-                        }
                     }
-
-                    if let jev = model.lastJev {
-                        Text("狀況：\(jev.situationLabel) ｜ 意圖：\(jev.intentLabel) ｜ 預期：\(jev.expectedBenefitLabel)")
-                            .font(.system(size: 9.5))
-                            .foregroundColor(.white.opacity(0.84))
-                            .lineLimit(2)
-                    } else {
-                        Text("V3 單一思維鏈由世界模型主控，僅地圖標記／賣車選單按需喚醒 VLM")
-                            .font(.system(size: 9.5))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
+                    Text("Slot 1 唯讀安全護欄 (K2–K5) + Slot 2 JavaScriptCore 熱載入協程 • 0% GPU")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
                 .padding(7)
                 .frame(maxWidth: .infinity, alignment: .leading)
