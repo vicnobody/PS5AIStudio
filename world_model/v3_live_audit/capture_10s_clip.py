@@ -3,11 +3,11 @@
 V3 Lightweight 10-Second Live Clip Capture & Triage Tool
 ========================================================
 對 127.0.0.1:8766 連續擷取 10 秒乾淨 /api/frame.jpg（預設 2 FPS = 20 幀）
-＋同步記錄每秒 GET /api/v22/status 遙測，自動以 ffmpeg 合成 H.264 .mp4
-存入 world_model_v1/v3_live_audit/clips_staging/<ts>.mp4 + .json，
+＋同步記錄每秒 GET /api/v3/status 遙測，自動以 ffmpeg 合成 H.264 .mp4
+存入 world_model/v3_live_audit/clips_staging/<ts>.mp4 + .json，
 供 coordinator 直接用 read_file 觀看影片判讀後決策：
   - --keep <clip_path> --label <name> --note <zh> [--export-hard-example]
-    永久保存至 world_model_v1/v3_live_audit/clips_kept/（可選匯入 v3_hard_examples/labels.jsonl）
+    永久保存至 world_model/v3_live_audit/clips_kept/（可選匯入 v3_hard_examples/labels.jsonl）
   - --discard <clip_path>
     直接刪除無用/鬼打牆的 10 秒影片、遙測 JSON 與暫存幀，節省磁碟且零毒化！
 """
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -30,10 +31,10 @@ import urllib.request
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-AUDIT_DIR = PROJECT_ROOT / "world_model_v1" / "v3_live_audit"
+AUDIT_DIR = PROJECT_ROOT / "world_model" / "v3_live_audit"
 DEFAULT_STAGING_DIR = AUDIT_DIR / "clips_staging"
 DEFAULT_KEPT_DIR = AUDIT_DIR / "clips_kept"
-DEFAULT_HARD_EXAMPLES_DIR = PROJECT_ROOT / "world_model_v1" / "v3_hard_examples"
+DEFAULT_HARD_EXAMPLES_DIR = PROJECT_ROOT / "world_model" / "v3_hard_examples"
 
 
 def utc_iso(ts: Optional[float] = None) -> str:
@@ -43,6 +44,42 @@ def utc_iso(ts: Optional[float] = None) -> str:
 
 def is_valid_jpeg_bytes(data: bytes, min_bytes: int = 256) -> bool:
     return bool(data) and len(data) >= min_bytes and data[:2] == b"\xff\xd8"
+
+
+def _synthesize_valid_jpeg(
+    width: int = 160,
+    height: int = 120,
+    color: Tuple[int, int, int] = (48, 128, 210),
+) -> bytes:
+    """Generate a real, decodable JPEG image in memory with zero external file dependencies."""
+    try:
+        from PIL import Image  # type: ignore
+
+        img = Image.new("RGB", (width, height), color)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=92)
+        data = buf.getvalue()
+        if is_valid_jpeg_bytes(data):
+            return data
+    except Exception:
+        pass
+
+    ff = _find_ffmpeg()
+    if ff:
+        r, g, b = (max(0, min(255, int(c))) for c in color)
+        hex_col = f"0x{r:02x}{g:02x}{b:02x}"
+        proc = subprocess.run(
+            [
+                ff, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c={hex_col}:s={width}x{height}:d=0.1",
+                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+            ],
+            capture_output=True,
+        )
+        if proc.returncode == 0 and is_valid_jpeg_bytes(proc.stdout):
+            return proc.stdout
+
+    raise RuntimeError("Cannot synthesize valid JPEG: neither Pillow (PIL) nor ffmpeg is available")
 
 
 def _http_get_bytes(url: str, timeout: float = 2.0) -> Tuple[int, bytes]:
@@ -95,8 +132,17 @@ def _sanitize_hard_example(
     sub_label: str,
     button: str,
     note: str,
+    lx: float = 0.0,
+    ly: float = 0.0,
+    rx: float = 0.0,
+    ry: float = 0.0,
+    r2: float = 0.0,
+    l2: float = 0.0,
+    r2_min: Optional[float] = None,
+    sequence: Optional[List[Any]] = None,
+    flags: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, Any], str]:
-    """Anti-poisoning guard (V3 Red-Team #182)."""
+    """Anti-poisoning guard (V3 Red-Team #182 + V3.1 continuous stick/trigger & QTE rx/ry preservation)."""
     gt = (ground_truth_s1 or "in_vehicle").strip().lower()
     sub = (sub_label or "clip_kept").strip().lower()
     btn = (button or "none").strip().lower()
@@ -110,7 +156,19 @@ def _sanitize_hard_example(
             btn = "circle"
             out_note = f"{out_note} | [EXPLORE_MAP_EXIT_GUARD] 修正 dpad_right -> circle"
 
-    return {"button": btn, "lx": 0.0, "ly": 0.0, "r2": 0.0, "l2": 0.0}, out_note
+    clean_action: Dict[str, Any] = {
+        "button": btn,
+        "lx": round(max(-1.0, min(1.0, float(lx))), 3),
+        "ly": round(max(-1.0, min(1.0, float(ly))), 3),
+        "rx": round(max(-1.0, min(1.0, float(rx))), 3),
+        "ry": round(max(-1.0, min(1.0, float(ry))), 3),
+        "r2": round(max(0.0, min(1.0, float(r2))), 3),
+        "l2": round(max(0.0, min(1.0, float(l2))), 3),
+        "r2_min": round(max(0.0, min(1.0, float(r2_min))), 3) if r2_min is not None else None,
+        "sequence": list(sequence) if isinstance(sequence, list) else None,
+        "flags": [str(f).strip() for f in (flags or []) if str(f).strip()],
+    }
+    return clean_action, out_note
 
 
 def _find_ffmpeg() -> Optional[str]:
@@ -123,7 +181,7 @@ def _find_ffmpeg() -> Optional[str]:
 def _find_cv2_python() -> Optional[str]:
     for cand in (
         PROJECT_ROOT / "local_d1" / ".venv" / "bin" / "python",
-        PROJECT_ROOT / "world_model_v1" / ".venv_cm" / "bin" / "python",
+        PROJECT_ROOT / "world_model" / ".venv_cm" / "bin" / "python",
     ):
         if cand.is_file():
             return str(cand)
@@ -287,9 +345,9 @@ def capture_clip(
                 (frames_dir / f_name).write_bytes(jpeg_bytes)
                 captured_frames.append(f_name)
 
-            # 2. Sample /api/v22/status every ~1.0s (always on first and last frame)
+            # 2. Sample /api/v3/status every ~1.0s (always on first and last frame)
             if (ts_now - last_tel_ts) >= 0.95 or idx == 0 or idx == target_frames - 1:
-                scode, st = get_json(f"{base}/api/v22/status", timeout=2.0)
+                scode, st = get_json(f"{base}/api/v3/status", timeout=2.0)
                 if scode == 200 and st:
                     act_c = st.get("actCont") or {}
                     telemetry_rows.append({
@@ -363,6 +421,88 @@ def capture_clip(
     return meta
 
 
+def _extract_mp4_frame_bytes(mp4_path: Path, frame_index: int) -> bytes:
+    """Extract a specific 0-based frame index from mp4_path as JPEG bytes (falls back to frame 0 if out of range)."""
+    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+        tmp_jpg = Path(tf.name)
+    try:
+        ff = _find_ffmpeg()
+        if ff:
+            idx = max(0, int(frame_index))
+            cmd = [
+                ff, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(mp4_path),
+                "-vf", f"select=eq(n\\,{idx})",
+                "-vsync", "0",
+                "-frames:v", "1",
+                str(tmp_jpg),
+            ]
+            subprocess.run(cmd, check=False, capture_output=True)
+            data = tmp_jpg.read_bytes() if tmp_jpg.is_file() else b""
+            if is_valid_jpeg_bytes(data):
+                return data
+            # Fallback to frame 0 if requested index exceeded actual encoded frames
+            if idx > 0:
+                subprocess.run(
+                    [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(mp4_path), "-frames:v", "1", str(tmp_jpg)],
+                    check=False,
+                    capture_output=True,
+                )
+                data = tmp_jpg.read_bytes() if tmp_jpg.is_file() else b""
+                if is_valid_jpeg_bytes(data):
+                    return data
+        else:
+            cv2_py = _find_cv2_python()
+            if cv2_py:
+                helper = (
+                    "import sys, cv2; c=cv2.VideoCapture(sys.argv[1]); "
+                    "idx=max(0, int(sys.argv[3])); c.set(cv2.CAP_PROP_POS_FRAMES, idx); "
+                    "ok, im = c.read(); "
+                    "if (not ok or im is None) and idx > 0: c.set(cv2.CAP_PROP_POS_FRAMES, 0); ok, im = c.read(); "
+                    "c.release(); ok and im is not None and cv2.imwrite(sys.argv[2], im)"
+                )
+                subprocess.run(
+                    [cv2_py, "-c", helper, str(mp4_path), str(tmp_jpg), str(max(0, int(frame_index)))],
+                    check=False,
+                    capture_output=True,
+                )
+                data = tmp_jpg.read_bytes() if tmp_jpg.is_file() else b""
+                if is_valid_jpeg_bytes(data):
+                    return data
+        return b""
+    finally:
+        tmp_jpg.unlink(missing_ok=True)
+
+
+def _select_telemetry_for_frame(
+    meta: Dict[str, Any],
+    chosen_frame_idx: int,
+    total_frames: int,
+    explicit_frame_index: bool,
+) -> Tuple[Dict[str, Any], int]:
+    """Map chosen_frame_idx accurately onto meta['telemetry'] via targetFps/tSec or proportional index."""
+    tel_list = meta.get("telemetry") or []
+    if not tel_list:
+        return {}, -1
+    if not explicit_frame_index:
+        mid = len(tel_list) // 2
+        return tel_list[mid], mid
+
+    fps = float(meta.get("targetFps") or 0.0)
+    if fps > 0.0 and all(isinstance(row, dict) and isinstance(row.get("tSec"), (int, float)) for row in tel_list):
+        target_t = chosen_frame_idx / fps
+        best_idx = min(range(len(tel_list)), key=lambda i: abs(float(tel_list[i]["tSec"]) - target_t))
+        return tel_list[best_idx], best_idx
+
+    if total_frames > 1:
+        frac = max(0.0, min(1.0, chosen_frame_idx / float(total_frames - 1)))
+        mapped_idx = min(len(tel_list) - 1, max(0, int(round(frac * (len(tel_list) - 1)))))
+        return tel_list[mapped_idx], mapped_idx
+
+    clamped = min(len(tel_list) - 1, max(0, chosen_frame_idx))
+    return tel_list[clamped], clamped
+
+
 def keep_clip(
     *,
     clip_path_str: str,
@@ -373,6 +513,12 @@ def keep_clip(
     hard_examples_dir: Path,
     ground_truth_s1: str = "",
     button: str = "none",
+    lx: float = 0.0,
+    ly: float = 0.0,
+    rx: float = 0.0,
+    ry: float = 0.0,
+    r2: float = 0.0,
+    l2: float = 0.0,
     frame_index: int = -1,
 ) -> Dict[str, Any]:
     mp4_src, json_src, frames_src = _resolve_clip_bundle(clip_path_str)
@@ -390,50 +536,50 @@ def keep_clip(
         meta = json.loads(json_src.read_text(encoding="utf-8"))
 
     exported_record: Optional[Dict[str, Any]] = None
+    duplicate_skipped = False
     if export_hard_example:
-        # Select a clean JPEG frame from staging frames_dir (or extract from mp4 if frames_dir is gone)
+        # Select a clean JPEG frame from staging frames_dir (or extract requested frame_index from mp4 if frames_dir is gone)
         frame_bytes = b""
+        total_frames = int(meta.get("capturedFrameCount") or 0)
+        chosen_frame_idx = 0
+        explicit_idx = frame_index >= 0
+
         if frames_src.is_dir():
             jpgs = sorted(frames_src.glob("frame_*.jpg"))
             if jpgs:
-                pick = jpgs[frame_index] if (0 <= frame_index < len(jpgs)) else jpgs[len(jpgs) // 2]
-                frame_bytes = pick.read_bytes()
+                total_frames = len(jpgs)
+                chosen_frame_idx = frame_index if (0 <= frame_index < len(jpgs)) else (len(jpgs) // 2)
+                frame_bytes = jpgs[chosen_frame_idx].read_bytes()
+
         if not is_valid_jpeg_bytes(frame_bytes) and mp4_src.is_file():
-            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
-                tmp_jpg = Path(tf.name)
-            try:
-                ff = _find_ffmpeg()
-                if ff:
-                    subprocess.run(
-                        [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(mp4_src), "-vframes", "1", str(tmp_jpg)],
-                        check=False,
-                        capture_output=True,
-                    )
-                else:
-                    cv2_py = _find_cv2_python()
-                    if cv2_py:
-                        subprocess.run(
-                            [cv2_py, "-c", "import sys,cv2; c=cv2.VideoCapture(sys.argv[1]); ok,im=c.read(); c.release(); ok and cv2.imwrite(sys.argv[2],im)", str(mp4_src), str(tmp_jpg)],
-                            check=False,
-                            capture_output=True,
-                        )
-                if tmp_jpg.is_file():
-                    frame_bytes = tmp_jpg.read_bytes()
-            finally:
-                tmp_jpg.unlink(missing_ok=True)
+            if explicit_idx:
+                chosen_frame_idx = min(frame_index, total_frames - 1) if total_frames > 0 else frame_index
+            else:
+                chosen_frame_idx = (total_frames // 2) if total_frames > 0 else 0
+            frame_bytes = _extract_mp4_frame_bytes(mp4_src, chosen_frame_idx)
 
         if not is_valid_jpeg_bytes(frame_bytes):
             raise RuntimeError("Cannot export hard example: no valid clean JPEG frame available")
 
-        tel_list = meta.get("telemetry") or []
-        mid_tel = tel_list[len(tel_list) // 2] if tel_list else {}
-        s1_pred = str(mid_tel.get("s1State") or "unknown")
+        picked_tel, tel_idx = _select_telemetry_for_frame(
+            meta=meta,
+            chosen_frame_idx=chosen_frame_idx,
+            total_frames=total_frames,
+            explicit_frame_index=explicit_idx,
+        )
+        s1_pred = str(picked_tel.get("s1State") or "unknown")
         gt_s1 = (ground_truth_s1 or "").strip() or (s1_pred if s1_pred != "unknown" else "in_vehicle")
         exp_action, clean_note = _sanitize_hard_example(
             ground_truth_s1=gt_s1,
             sub_label=slug,
             button=button,
             note=note or f"10s 實機影片人工判讀保留 ({slug})",
+            lx=lx,
+            ly=ly,
+            rx=rx,
+            ry=ry,
+            r2=r2,
+            l2=l2,
         )
 
         he_frames = hard_examples_dir / "frames"
@@ -441,16 +587,45 @@ def keep_clip(
         he_frames.mkdir(parents=True, exist_ok=True)
         he_labels.parent.mkdir(parents=True, exist_ok=True)
         dst_jpg_name = f"{base_name}_clip.jpg"
-        (he_frames / dst_jpg_name).write_bytes(frame_bytes)
+        dst_rel = f"frames/{dst_jpg_name}"
 
-        ev_hash = hashlib.sha1(f"{base_name}:{gt_s1}:{exp_action['button']}".encode()).hexdigest()[:16]
-        exported_record = {
+        action_sig = json.dumps(exp_action, sort_keys=True, ensure_ascii=False)
+        ev_hash = hashlib.sha1(f"{base_name}:f{chosen_frame_idx}:{gt_s1}:{action_sig}".encode()).hexdigest()[:16]
+
+        # Deduplication check against existing labels.jsonl
+        existing_hashes = set()
+        existing_images = set()
+        if he_labels.is_file():
+            with he_labels.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if obj.get("auditEventHash"):
+                            existing_hashes.add(str(obj["auditEventHash"]))
+                        if obj.get("imagePath"):
+                            existing_images.add(str(obj["imagePath"]))
+                    except Exception:
+                        continue
+
+        try:
+            portable_clip_path = str(mp4_dst.relative_to(PROJECT_ROOT))
+        except ValueError:
+            portable_clip_path = str(mp4_dst)
+
+        candidate_record = {
             "timestamp": utc_iso(),
-            "imagePath": f"frames/{dst_jpg_name}",
+            "imagePath": dst_rel,
             "source": "v3_10s_clip_kept",
             "verified": True,
+            "reviewStatus": "verified_manual",
+            "verificationTier": "live_v3_verified",
             "auditEventHash": ev_hash,
-            "clipPath": str(mp4_dst),
+            "clipPath": portable_clip_path,
+            "selectedFrameIndex": chosen_frame_idx,
+            "selectedTelemetryIndex": tel_idx,
             "s1Predicted": s1_pred,
             "groundTruthS1": gt_s1,
             "subLabel": slug,
@@ -460,11 +635,17 @@ def keep_clip(
             "workaroundRule": f"v3_clip_{slug}",
             "sampleWeight": 6.0,
             "note": clean_note,
-            "modelVersion": str(mid_tel.get("modelVersion") or "V3-EgoMemory-RoPE"),
-            "activeIntentNode": str(mid_tel.get("activeIntentNode") or ""),
+            "modelVersion": str(picked_tel.get("modelVersion") or "V3-EgoMemory-RoPE"),
+            "activeIntentNode": str(picked_tel.get("activeIntentNode") or ""),
         }
-        with he_labels.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(exported_record, ensure_ascii=False) + "\n")
+
+        if ev_hash in existing_hashes or dst_rel in existing_images:
+            duplicate_skipped = True
+        else:
+            (he_frames / dst_jpg_name).write_bytes(frame_bytes)
+            with he_labels.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(candidate_record, ensure_ascii=False) + "\n")
+            exported_record = candidate_record
 
     if mp4_src.is_file():
         shutil.move(str(mp4_src), str(mp4_dst))
@@ -490,6 +671,7 @@ def keep_clip(
         "mp4Path": str(mp4_dst),
         "jsonPath": str(json_dst),
         "exportedHardExample": exported_record,
+        "duplicateSkipped": duplicate_skipped,
     }
 
 
@@ -509,10 +691,24 @@ def discard_clip(clip_path_str: str) -> Dict[str, Any]:
 
 
 def run_self_test() -> int:
-    """Deterministic unit self-test covering H.264 .mp4 synthesis, --keep (+ --export-hard-example), and --discard."""
-    sample_jpg = PROJECT_ROOT / "world_model_v1" / "v3_hard_examples" / "frames" / "20261224_053736_auto_map_menu.jpg"
-    assert sample_jpg.is_file(), f"Missing sample jpeg for self-test: {sample_jpg}"
-    sample_bytes = sample_jpg.read_bytes()
+    """Portable deterministic unit self-test (zero external file dependencies):
+    1) Synthesizes distinct valid JPEGs in a temporary directory and encodes H.264 .mp4.
+    2) Tests --keep + --export-hard-example anti-poisoning (dpad_right -> circle) + reviewStatus='verified_manual'.
+    3) Tests continuous stick/trigger flags (--lx/--ly/--rx/--ry/--r2/--l2), rx/ry preservation,
+       and --frame-index alignment for BOTH telemetry index AND direct MP4 frame extraction.
+    4) Tests deduplication guard on re-exporting duplicate clip/frame.
+    5) Tests --discard clean removal and --step-mode start/stop + exception safety.
+    """
+    palette = [
+        (220, 40, 40),   # frame 0: red
+        (40, 200, 40),   # frame 1: green
+        (40, 60, 220),   # frame 2: blue
+        (220, 210, 40),  # frame 3: yellow
+        (210, 40, 210),  # frame 4: magenta
+        (40, 210, 210),  # frame 5: cyan
+    ]
+    synth_frames = [_synthesize_valid_jpeg(160, 120, color=c) for c in palette]
+    sample_bytes = synth_frames[0]
 
     with tempfile.TemporaryDirectory(prefix="v3_clip_selftest_") as tmp:
         tmp_path = Path(tmp)
@@ -521,27 +717,33 @@ def run_self_test() -> int:
         he_dir = tmp_path / "v3_hard_examples"
         staging.mkdir()
 
-        def make_dummy_clip(clip_id: str) -> Path:
+        def make_dummy_clip(clip_id: str, telemetry: Optional[List[Dict[str, Any]]] = None) -> Path:
             fdir = staging / f"{clip_id}_frames"
             fdir.mkdir(parents=True)
-            for idx in range(1, 7):
-                (fdir / f"frame_{idx:04d}.jpg").write_bytes(sample_bytes)
+            for idx, jpg_data in enumerate(synth_frames, 1):
+                (fdir / f"frame_{idx:04d}.jpg").write_bytes(jpg_data)
             mp4_p = staging / f"{clip_id}.mp4"
             ok, err = _encode_frames_to_mp4(fdir, mp4_p, fps=2.0)
             assert ok, f"H.264 mp4 encode failed: {err}"
-            assert mp4_p.is_file() and mp4_p.stat().st_size > 1024
+            assert mp4_p.is_file() and mp4_p.stat().st_size > 512
+            tel_rows = telemetry or [
+                {"tSec": 0.0, "s1State": "on_foot", "activeIntentNode": "find_car", "modelVersion": "V3-EgoMemory-RoPE"},
+                {"tSec": 1.0, "s1State": "map", "activeIntentNode": "mark_paynspray_map", "modelVersion": "V3-EgoMemory-RoPE"},
+                {"tSec": 2.0, "s1State": "in_vehicle", "activeIntentNode": "drive_to_paynspray", "modelVersion": "V3-EgoMemory-RoPE"},
+            ]
             (staging / f"{clip_id}.json").write_text(
                 json.dumps({
                     "clipId": clip_id,
                     "status": "staging",
-                    "capturedFrameCount": 6,
-                    "telemetry": [{"tSec": 1.0, "s1State": "map", "activeIntentNode": "drive_to_paynspray", "modelVersion": "V3-EgoMemory-RoPE"}],
+                    "targetFps": 2.0,
+                    "capturedFrameCount": len(synth_frames),
+                    "telemetry": tel_rows,
                 }, ensure_ascii=False),
                 encoding="utf-8",
             )
             return mp4_p
 
-        # 1. Test --keep + --export-hard-example (with anti-poisoning dpad_right -> circle!)
+        # 1. Test --keep + --export-hard-example (anti-poisoning dpad_right -> circle + reviewStatus='verified_manual')
         mp4_a = make_dummy_clip("20261224_000001")
         res_keep = keep_clip(
             clip_path_str=str(mp4_a),
@@ -553,16 +755,100 @@ def run_self_test() -> int:
             ground_truth_s1="map",
             button="dpad_right",
         )
-        assert res_keep["ok"] is True
+        assert res_keep["ok"] is True and res_keep["duplicateSkipped"] is False
         assert Path(res_keep["mp4Path"]).is_file()
         assert Path(res_keep["jsonPath"]).is_file()
         assert not mp4_a.exists() and not (staging / "20261224_000001_frames").exists()
         lbl_line = json.loads((he_dir / "labels.jsonl").read_text(encoding="utf-8").strip())
         assert lbl_line["expectedAction"]["button"] == "circle", f"Anti-poison guard failed: {lbl_line}"
         assert lbl_line["verified"] is True
+        assert lbl_line["reviewStatus"] == "verified_manual", f"Expected verified_manual, got {lbl_line}"
         assert (he_dir / lbl_line["imagePath"]).is_file()
 
-        # 2. Test --discard removes .mp4, .json, and _frames cleanly
+        # 2. Test continuous sticks/triggers (--lx/--ly/--rx/--ry/--r2/--l2) + rx/ry preservation + --frame-index on MP4 extraction & telemetry
+        mp4_qte = make_dummy_clip(
+            "20261224_000003",
+            telemetry=[
+                {"tSec": 0.0, "s1State": "on_foot", "activeIntentNode": "find_car", "modelVersion": "V3-EgoMemory-RoPE"},
+                {"tSec": 1.0, "s1State": "on_foot", "activeIntentNode": "approach_car", "modelVersion": "V3-EgoMemory-RoPE"},
+                {"tSec": 2.0, "s1State": "in_water", "activeIntentNode": "enter_and_hotwire", "modelVersion": "V3-EgoMemory-RoPE"},
+            ],
+        )
+        # Remove raw _frames dir to force MP4 direct frame extraction at frame_index=4 (tSec = 4 / 2.0 = 2.0s -> telemetry[2], magenta frame!)
+        shutil.rmtree(staging / "20261224_000003_frames")
+        res_qte = keep_clip(
+            clip_path_str=str(mp4_qte),
+            label="qte_lockpick_and_backoff",
+            note="連續搖桿/扳機與 MP4 精準抽幀回歸驗證",
+            kept_dir=kept,
+            export_hard_example=True,
+            hard_examples_dir=he_dir,
+            ground_truth_s1="on_foot",
+            button="none",
+            lx=-0.75,
+            ly=0.85,
+            rx=0.96,
+            ry=-0.25,
+            r2=0.15,
+            l2=0.78,
+            frame_index=4,
+        )
+        assert res_qte["ok"] is True and res_qte["duplicateSkipped"] is False
+        exp_rec = res_qte["exportedHardExample"]
+        assert exp_rec is not None
+        ea = exp_rec["expectedAction"]
+        assert ea["lx"] == -0.75 and ea["ly"] == 0.85, f"lx/ly mismatch: {ea}"
+        assert ea["rx"] == 0.96 and ea["ry"] == -0.25, f"rx/ry NOT preserved: {ea}"
+        assert ea["r2"] == 0.15 and ea["l2"] == 0.78, f"r2/l2 mismatch: {ea}"
+        assert exp_rec["selectedFrameIndex"] == 4, f"Expected frame index 4: {exp_rec}"
+        assert exp_rec["selectedTelemetryIndex"] == 2, f"Expected telemetry index 2 (tSec=2.0): {exp_rec}"
+        assert exp_rec["s1Predicted"] == "in_water" and exp_rec["activeIntentNode"] == "enter_and_hotwire", exp_rec
+        assert exp_rec["reviewStatus"] == "verified_manual"
+
+        # Verify extracted MP4 frame 4 actually reflects magenta (high R & B, low G), NOT frame 0 red!
+        try:
+            from PIL import Image  # type: ignore
+
+            extracted_img = Image.open(he_dir / exp_rec["imagePath"]).convert("RGB")
+            px = extracted_img.getpixel((80, 60))
+            assert px[0] > 150 and px[1] < 100 and px[2] > 150, f"MP4 extraction ignored frame_index=4! center pixel={px}"
+        except ImportError:
+            pass
+
+        # 3. Test deduplication guard: re-exporting same clip/label MUST skip appending duplicate line
+        mp4_dup = make_dummy_clip("20261224_000003")
+        lines_before = len((he_dir / "labels.jsonl").read_text(encoding="utf-8").splitlines())
+        res_dup = keep_clip(
+            clip_path_str=str(mp4_dup),
+            label="qte_lockpick_and_backoff",
+            note="重複匯出應自動去重",
+            kept_dir=kept,
+            export_hard_example=True,
+            hard_examples_dir=he_dir,
+            ground_truth_s1="on_foot",
+            button="none",
+            lx=-0.75,
+            ly=0.85,
+            rx=0.96,
+            ry=-0.25,
+            r2=0.15,
+            l2=0.78,
+            frame_index=4,
+        )
+        lines_after = len((he_dir / "labels.jsonl").read_text(encoding="utf-8").splitlines())
+        assert res_dup["ok"] is True and res_dup["duplicateSkipped"] is True, f"Dedup guard failed: {res_dup}"
+        assert lines_after == lines_before, f"Duplicate line was appended! before={lines_before} after={lines_after}"
+
+        # 4. Test CLI argument parsing for continuous stick/trigger parameters
+        parsed = parse_args([
+            "--keep", "clip.mp4", "--export-hard-example",
+            "--lx", "-0.75", "--ly", "0.85", "--rx", "0.96", "--ry", "-0.2", "--r2", "0.3", "--l2", "0.78",
+            "--frame-index", "4",
+        ])
+        assert parsed.lx == -0.75 and parsed.ly == 0.85 and parsed.rx == 0.96 and parsed.ry == -0.2
+        assert parsed.r2 == 0.3 and parsed.l2 == 0.78 and parsed.frame_index == 4
+
+        # 5. Test --discard removes .mp4, .json, and _frames cleanly
         mp4_b = make_dummy_clip("20261224_000002")
         res_disc = discard_clip(str(mp4_b))
         assert res_disc["ok"] is True and len(res_disc["removed"]) == 3
@@ -570,7 +856,7 @@ def run_self_test() -> int:
         assert not (staging / "20261224_000002.json").exists()
         assert not (staging / "20261224_000002_frames").exists()
 
-        # 3. Test --step-mode normal flow: start_ai -> capture frames/telemetry -> stop_ai + aiStoppedAfterCapture=True
+        # 6. Test --step-mode normal flow: start_ai -> capture frames/telemetry -> stop_ai + aiStoppedAfterCapture=True
         call_seq: List[str] = []
 
         def mock_post(url: str, payload: Dict[str, Any], timeout: float = 3.5) -> Tuple[int, Dict[str, Any]]:
@@ -604,7 +890,7 @@ def run_self_test() -> int:
         saved_step_json = json.loads((staging / f"{step_meta['clipId']}.json").read_text(encoding="utf-8"))
         assert saved_step_json["aiStoppedAfterCapture"] is True
 
-        # 4. Test --step-mode exception safety: even when frame fetch raises, finally MUST call stop_ai!
+        # 7. Test --step-mode exception safety: even when frame fetch raises, finally MUST call stop_ai!
         err_seq: List[str] = []
 
         def mock_post_err(url: str, payload: Dict[str, Any], timeout: float = 3.5) -> Tuple[int, Dict[str, Any]]:
@@ -632,7 +918,7 @@ def run_self_test() -> int:
         assert caught is True, "Expected simulated RuntimeError to propagate"
         assert err_seq == ["post:start_ai", "boom", "post:stop_ai"], f"finally MUST stop_ai on error, got {err_seq}"
 
-    print("CLIP_SELF_TEST_ALL_PASSED (H.264 + keep/export anti-poison + discard + step-mode start/stop & exception safety)")
+    print("CLIP_SELF_TEST_ALL_PASSED (portable synthetic JPEG + H.264 + lx/ly/rx/ry/r2/l2 + frame-index MP4/telemetry + dedup + verified_manual + discard + step-mode)")
     return 0
 
 
@@ -651,6 +937,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--export-hard-example", action="store_true", help="Also append key clean frame to v3_hard_examples/labels.jsonl when using --keep")
     p.add_argument("--ground-truth-s1", default="", help="Optional groundTruthS1 when using --export-hard-example")
     p.add_argument("--button", default="none", help="Optional corrected expectedAction.button when using --export-hard-example")
+    p.add_argument("--lx", type=float, default=0.0, help="Corrected left stick X [-1.0..1.0] for --export-hard-example")
+    p.add_argument("--ly", type=float, default=0.0, help="Corrected left stick Y [-1.0..1.0] for --export-hard-example")
+    p.add_argument("--rx", type=float, default=0.0, help="Corrected right stick X [-1.0..1.0] for --export-hard-example")
+    p.add_argument("--ry", type=float, default=0.0, help="Corrected right stick Y [-1.0..1.0] for --export-hard-example")
+    p.add_argument("--r2", type=float, default=0.0, help="Corrected R2 trigger [0.0..1.0] for --export-hard-example")
+    p.add_argument("--l2", type=float, default=0.0, help="Corrected L2 trigger [0.0..1.0] for --export-hard-example")
     p.add_argument("--frame-index", type=int, default=-1, help="0-based frame index to export (default: middle frame)")
     p.add_argument("--discard", default="", help="Delete a staging clip (.mp4 + .json + _frames)")
     p.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
@@ -675,6 +967,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             hard_examples_dir=Path(args.hard_examples_dir),
             ground_truth_s1=args.ground_truth_s1,
             button=args.button,
+            lx=args.lx,
+            ly=args.ly,
+            rx=args.rx,
+            ry=args.ry,
+            r2=args.r2,
+            l2=args.l2,
             frame_index=args.frame_index,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))

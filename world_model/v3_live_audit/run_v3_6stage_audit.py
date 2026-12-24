@@ -5,9 +5,9 @@ V3 6-Stage Live Audit & Zero-Hallucination Evidence Verifier
 自動化實機觀察、6 階段推進／倒退追蹤、5 大卡點偵測存證、
 以及防毒化下輪訓練資料 (--export-hard-examples) 匯出腳本。
 
-- 透過 127.0.0.1:8766 全程監控 GET /api/v22/status
+- 透過 127.0.0.1:8766 全程監控 GET /api/v3/status
 - 定時抓取乾淨無遮罩原圖 GET /api/frame.jpg
-- 自動開關 POST /api/v22/record/start 與 POST /api/v22/record/stop
+- 自動開關 POST /api/v3/record/start 與 POST /api/v3/record/stop
 - 偵測 5 類卡點：同階段停滯、未點火、勾鎖/複製遙控器卡死、高動態撞牆、進錯選單
 - 內建嚴格「零幻覺逐階段證據檢核器」：每個階段必須同時具備真實狀態 + 乾淨畫面 + 位移/GPS/選單硬證據才能標 PASS
 - 純 Python 標準庫實作，零外部相依，內建 --self-test 單元自檢。
@@ -32,8 +32,8 @@ import urllib.request
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_RUNS_DIR = PROJECT_ROOT / "world_model_v1" / "v3_live_audit" / "runs"
-DEFAULT_HARD_EXAMPLES_DIR = PROJECT_ROOT / "world_model_v1" / "v3_hard_examples"
+DEFAULT_RUNS_DIR = PROJECT_ROOT / "world_model" / "v3_live_audit" / "runs"
+DEFAULT_HARD_EXAMPLES_DIR = PROJECT_ROOT / "world_model" / "v3_hard_examples"
 
 STAGES: List[Dict[str, Any]] = [
     {
@@ -179,10 +179,11 @@ def _depth_lcr(status: Dict[str, Any]) -> Tuple[float, float, float]:
 
 
 def sanitize_hard_example_record(record: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Anti-poisoning guard (V3 Red-Team #182):
+    """Anti-poisoning guard (V3 Red-Team #182 + V3.1 schema preservation):
     - Ensures expectedAction is a corrected valid action (NEVER echoes raw bad VLM actions).
     - Blocks photo_mode+triangle and non-search map_menu+dpad_right poison labels.
-    - Guarantees rawVlmAction & verified fields are explicitly populated.
+    - Preserves rx, ry, r2_min, sequence, and flags so QTE / recovery actions are never stripped.
+    - Defaults verified=False & reviewStatus='pending_review' unless explicitly verified.
     """
     rec = dict(record)
     gt_s1 = str(rec.get("groundTruthS1") or "").strip().lower()
@@ -203,16 +204,42 @@ def sanitize_hard_example_record(record: Dict[str, Any]) -> Tuple[Optional[Dict[
             exp["button"] = "circle"
             note = f"{note} | [EXPLORE_MAP_EXIT_GUARD] 修正禁止的 dpad_right -> circle"
 
+    # Preserve explicit flags list and fold legacy boolean guard keys (e.g. block_triangle) into flags
+    flags: List[str] = []
+    if isinstance(exp.get("flags"), list):
+        for item in exp["flags"]:
+            s = str(item).strip()
+            if s and s not in flags:
+                flags.append(s)
+    known_act_keys = {"button", "lx", "ly", "rx", "ry", "r2", "l2", "r2_min", "sequence", "flags"}
+    for k, v in exp.items():
+        if k not in known_act_keys and isinstance(v, bool) and v and k not in flags:
+            flags.append(k)
+
+    raw_r2_min = exp.get("r2_min")
+    r2_min = round(max(0.0, min(1.0, float(raw_r2_min))), 3) if raw_r2_min is not None else None
+    raw_seq = exp.get("sequence")
+    sequence = list(raw_seq) if isinstance(raw_seq, list) else None
+
     rec["expectedAction"] = {
         "button": str(exp.get("button") or "none").strip().lower(),
-        "lx": round(float(exp.get("lx") or 0.0), 3),
-        "ly": round(float(exp.get("ly") or 0.0), 3),
-        "r2": round(float(exp.get("r2") or 0.0), 3),
-        "l2": round(float(exp.get("l2") or 0.0), 3),
+        "lx": round(max(-1.0, min(1.0, float(exp.get("lx") or 0.0))), 3),
+        "ly": round(max(-1.0, min(1.0, float(exp.get("ly") or 0.0))), 3),
+        "rx": round(max(-1.0, min(1.0, float(exp.get("rx") or 0.0))), 3),
+        "ry": round(max(-1.0, min(1.0, float(exp.get("ry") or 0.0))), 3),
+        "r2": round(max(0.0, min(1.0, float(exp.get("r2") or 0.0))), 3),
+        "l2": round(max(0.0, min(1.0, float(exp.get("l2") or 0.0))), 3),
+        "r2_min": r2_min,
+        "sequence": sequence,
+        "flags": flags,
     }
     rec["note"] = note.strip()
     rec.setdefault("rawVlmAction", "")
-    rec["verified"] = bool(rec.get("verified", True))
+    is_verified = bool(rec.get("verified", False))
+    rec["verified"] = is_verified
+    if not rec.get("reviewStatus"):
+        rec["reviewStatus"] = "verified_manual" if is_verified else "pending_review"
+    rec.setdefault("verificationTier", "live_v3_verified" if is_verified else "pending_review")
     return rec, None
 
 
@@ -363,7 +390,12 @@ class StageEvidenceBucket:
         if s1 in ("map", "menu") or bool(status.get("needsVLMMenuAssist")):
             self.map_or_menu_samples += 1
 
-        if bool(status.get("gpsDetected")) or bool(status.get("minimapHasDest")) or bool(status.get("hasMarkedSprayShop")):
+        gps_from_cache = bool(status.get("gpsDetectedFromCache", False))
+        if not gps_from_cache and (
+            bool(status.get("gpsDetected"))
+            or bool(status.get("minimapHasDest"))
+            or bool(status.get("hasMarkedSprayShop"))
+        ):
             if s1 != "map" and s1 != "menu":
                 self.gps_true_samples += 1
         elif bool(status.get("hasGpsAux")) and s1 == "in_vehicle":
@@ -417,12 +449,38 @@ class ZeroHallucinationStageVerifier:
         self.s5_in_vehicle_gps_detected_samples: int = 0
         self.s5_in_vehicle_gps_detected_streak: int = 0
         self.max_s5_in_vehicle_gps_detected_streak: int = 0
+        self.last_counted_status_seq: Optional[int] = None
         self.post_sell_returned_gameplay: bool = False
         self.saw_sell_menu: bool = False
         self.sell_cycle_baseline: Optional[int] = None
         self.sell_cycle_incremented: bool = False
         self.current_stage_id: Optional[str] = None
         self.non_6stage_counts: Dict[str, int] = {}
+
+    def _reset_monotonic_flags_on_regression(self, to_stage_idx: int) -> None:
+        """Reset downstream monotonic completion flags & streaks when intent regresses."""
+        for st in STAGES:
+            if st["index"] >= to_stage_idx:
+                b = self.buckets[st["id"]]
+                b.exited_to_next = False
+                b.exited_to_stage = ""
+                b.completed_signal = False
+                b.cur_in_vehicle_streak = 0
+        if to_stage_idx <= 3:
+            self.s4_waypoint_confirmed = False
+            self.post_map_gps_observed = False
+            self.s5_in_vehicle_samples = 0
+            self.s5_in_vehicle_streak = 0
+            self.max_s5_in_vehicle_streak = 0
+            self.s5_in_vehicle_gps_detected_samples = 0
+            self.s5_in_vehicle_gps_detected_streak = 0
+            self.max_s5_in_vehicle_gps_detected_streak = 0
+            self.last_counted_status_seq = None
+        if to_stage_idx <= 4:
+            self.saw_sell_menu = False
+            self.post_sell_returned_gameplay = False
+            self.sell_cycle_incremented = False
+            self.sell_cycle_baseline = None
 
     def observe(self, ts: float, status: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
         raw_node = str(status.get("activeIntentNode") or "")
@@ -458,17 +516,34 @@ class ZeroHallucinationStageVerifier:
             elif direction == "regression":
                 prev_bucket.regressed_out_count += 1
                 self.regressions.append(transition_ev)
+                self._reset_monotonic_flags_on_regression(next_idx)
 
         self.current_stage_id = sid
         bucket = self.buckets[sid]
-        bucket.record_sample(ts, status)
 
-        # Cross-stage physical confirmation signals (strict zero-hallucination: NEVER trust hasGpsAux on map/menu!)
+        # Determine whether /api/status GPS fields in this poll are fresh or cached reuse
+        status_seq = status.get("status_seq")
+        if status_seq is None:
+            status_seq = status.get("appStatusSeq")
+        is_cached_gps = bool(status.get("gpsDetectedFromCache", False))
+        if status_seq is not None and self.last_counted_status_seq is not None and status_seq == self.last_counted_status_seq:
+            is_cached_gps = True
+
+        # Pass normalized cache flag to bucket so cached reads do not inflate gps_true_samples
+        if is_cached_gps and not status.get("gpsDetectedFromCache"):
+            status_for_bucket = dict(status)
+            status_for_bucket["gpsDetectedFromCache"] = True
+            bucket.record_sample(ts, status_for_bucket)
+        else:
+            bucket.record_sample(ts, status)
+
+        # Cross-stage physical confirmation signals (strict zero-hallucination: NEVER trust hasGpsAux on map/menu
+        # and NEVER double-count cached /api/status readings into gpsDetected streak!)
         s1_now = str(status.get("s1State") or "unknown").lower()
         gps_det_now = bool(status.get("gpsDetected")) or bool(status.get("minimapHasDest"))
         waypoint_ok_now = bool(status.get("waypointConfirmed")) or bool(status.get("hasMarkedSprayShop"))
 
-        if sid in ("mark_paynspray_map", "drive_to_paynspray") and waypoint_ok_now:
+        if not is_cached_gps and sid in ("mark_paynspray_map", "drive_to_paynspray") and waypoint_ok_now:
             self.s4_waypoint_confirmed = True
 
         if sid == "drive_to_paynspray":
@@ -477,18 +552,24 @@ class ZeroHallucinationStageVerifier:
                 self.s5_in_vehicle_streak += 1
                 if self.s5_in_vehicle_streak > self.max_s5_in_vehicle_streak:
                     self.max_s5_in_vehicle_streak = self.s5_in_vehicle_streak
-                if gps_det_now or waypoint_ok_now:
-                    self.s5_in_vehicle_gps_detected_samples += 1
-                    self.s5_in_vehicle_gps_detected_streak += 1
-                    if self.s5_in_vehicle_gps_detected_streak > self.max_s5_in_vehicle_gps_detected_streak:
-                        self.max_s5_in_vehicle_gps_detected_streak = self.s5_in_vehicle_gps_detected_streak
-                    if self.max_s5_in_vehicle_gps_detected_streak >= 2:
-                        self.post_map_gps_observed = True
-                else:
-                    self.s5_in_vehicle_gps_detected_streak = 0
+                if not is_cached_gps:
+                    if gps_det_now or waypoint_ok_now:
+                        self.s5_in_vehicle_gps_detected_samples += 1
+                        self.s5_in_vehicle_gps_detected_streak += 1
+                        if self.s5_in_vehicle_gps_detected_streak > self.max_s5_in_vehicle_gps_detected_streak:
+                            self.max_s5_in_vehicle_gps_detected_streak = self.s5_in_vehicle_gps_detected_streak
+                        if self.max_s5_in_vehicle_gps_detected_streak >= 2:
+                            self.post_map_gps_observed = True
+                    else:
+                        self.s5_in_vehicle_gps_detected_streak = 0
+                    if status_seq is not None:
+                        self.last_counted_status_seq = int(status_seq)
             else:
                 self.s5_in_vehicle_streak = 0
                 self.s5_in_vehicle_gps_detected_streak = 0
+        elif not is_cached_gps and status_seq is not None:
+            self.last_counted_status_seq = int(status_seq)
+
         if bucket.sell_menu_samples > 0:
             self.saw_sell_menu = True
         raw_cycle = status.get("cycleCount")
@@ -675,12 +756,13 @@ class ZeroHallucinationStageVerifier:
 
 
 class StuckPointDetector:
-    """5 類實機卡點偵測器：
-    1) same_stage_stall       同階段停滯
-    2) unignited_vehicle      未點火停滯
-    3) lockpick_qte_stuck     勾鎖/複製遙控器卡死
+    """6 類實機卡點偵測器：
+    1) same_stage_stall        同階段停滯（步行卡死改為無條件後退 LY=+0.85）
+    2) unignited_vehicle       未點火停滯
+    3) lockpick_qte_stuck      勾鎖/點火/複製遙控器卡死（含 HOTWIRE）
     4) high_dynamic_wall_crash 高動態撞牆
-    5) wrong_menu_entry       進錯選單
+    5) wrong_menu_entry        進錯選單
+    6) false_water_on_dry_land 乾地/牆角誤判水面
     """
 
     def __init__(self, cooldown_sec: float = 10.0) -> None:
@@ -691,6 +773,7 @@ class StuckPointDetector:
         self.unignited_since: Optional[float] = None
         self.qte_since: Optional[float] = None
         self.wrong_menu_since: Optional[float] = None
+        self.false_water_since: Optional[float] = None
         self.recent_high_motion_ts: Optional[float] = None
         self.recent_high_motion_val: float = 0.0
         self.drive_low_motion_since: Optional[float] = None
@@ -702,12 +785,33 @@ class StuckPointDetector:
     def _mark_fired(self, kind: str, ts: float) -> None:
         self.last_fired_at[kind] = ts
 
+    def reset_timers_on_regression(self, to_stage_id: str, ts: float) -> None:
+        """Reset all stuck timers and downstream stage entry timestamps on stage regression."""
+        self.unignited_since = None
+        self.qte_since = None
+        self.wrong_menu_since = None
+        self.false_water_since = None
+        self.drive_low_motion_since = None
+        self.recent_high_motion_ts = None
+        self.recent_high_motion_val = 0.0
+        to_idx = stage_index_of(to_stage_id)
+        if to_idx >= 0:
+            for sid in list(self.stage_enter_ts.keys()):
+                if stage_index_of(sid) > to_idx:
+                    self.stage_enter_ts.pop(sid, None)
+        self.stage_enter_ts[to_stage_id] = ts
+
     def check(self, ts: float, stage_id: str, status: Dict[str, Any]) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         if stage_id != self.cur_stage:
+            prev_idx = stage_index_of(self.cur_stage) if self.cur_stage is not None else -1
+            next_idx = stage_index_of(stage_id)
+            if self.cur_stage is not None and prev_idx >= 0 and next_idx >= 0 and next_idx < prev_idx:
+                self.reset_timers_on_regression(stage_id, ts)
+            else:
+                self.stage_enter_ts[stage_id] = ts
+                self.drive_low_motion_since = None
             self.cur_stage = stage_id
-            self.stage_enter_ts[stage_id] = ts
-            self.drive_low_motion_since = None
 
         enter_ts = self.stage_enter_ts.get(stage_id, ts)
         dwell_sec = ts - enter_ts
@@ -753,7 +857,7 @@ class StuckPointDetector:
                     "summary": f"非選單階段 ({stage_id}) 誤入 {s1}/選單持續 {ts - self.wrong_menu_since:.1f}s",
                     "groundTruthS1": gt_s1,
                     "subLabel": f"wrong_menu_{gt_s1}",
-                    "expectedAction": {"button": "circle", "lx": 0.0, "ly": 0.0, "r2": 0.0, "l2": 0.0},
+                    "expectedAction": {"button": "circle", "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0},
                     "workaroundRule": "assist.no_minimap_menu_escape",
                     "correctionInstruction": "非選單/非搜尋階段誤入地圖或暫停選單，嚴禁 dpad_right，強制按 ○ (circle) 關閉選單返回遊戲",
                 })
@@ -784,15 +888,15 @@ class StuckPointDetector:
                     "summary": f"車內未點火/零位移持續 {ts - self.unignited_since:.1f}s (R2={ctrl['r2']:.2f}, motion={motion:.2f})",
                     "groundTruthS1": "in_vehicle",
                     "subLabel": "unignited_hotwire",
-                    "expectedAction": {"button": "none", "lx": 0.0, "ly": 0.0, "r2": 0.0, "l2": 0.0},
+                    "expectedAction": {"button": "none", "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0},
                     "workaroundRule": "qte.lockpick_r_ignition",
                     "correctionInstruction": "載具尚未點火：停止無效踩 R2，改由 (R) 底部半圓 20°..160° 決定性點火 QTE 接管，期間屏蔽移動鍵與 △ 防誤下車",
                 })
         else:
             self.unignited_since = None
 
-        # 3) lockpick_qte_stuck: QTE active >= 10s without clearing
-        qte_cond = (qte != "none") or any(k in fsm for k in ("QTE", "LOCKPICK", "KEY_CLONER"))
+        # 3) lockpick_qte_stuck: QTE active >= 10s without clearing (includes HOTWIRE)
+        qte_cond = (qte != "none") or any(k in fsm for k in ("QTE", "LOCKPICK", "HOTWIRE", "KEY_CLONER"))
         if qte_cond:
             if self.qte_since is None:
                 self.qte_since = ts
@@ -803,12 +907,12 @@ class StuckPointDetector:
                     "kind": "lockpick_qte_stuck",
                     "severity": "high",
                     "stageId": stage_id,
-                    "summary": f"勾鎖/複製遙控器 QTE ({qte}/{fsm}) 卡死 {ts - self.qte_since:.1f}s",
+                    "summary": f"勾鎖/點火/複製遙控器 QTE ({qte}/{fsm}) 卡死 {ts - self.qte_since:.1f}s",
                     "groundTruthS1": gt_s1,
                     "subLabel": "lockpick_qte_stuck",
-                    "expectedAction": {"button": "circle", "lx": 0.0, "ly": 0.0, "r2": 0.0, "l2": 0.0},
+                    "expectedAction": {"button": "circle", "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0},
                     "workaroundRule": "qte.lockpick_abort_fuse",
-                    "correctionInstruction": "勾鎖/複製遙控器 QTE 超過 10s 觸發熔斷：中止過期掃描、冷卻後重試或切換鄰近目標車（嚴禁按 □ 破窗）",
+                    "correctionInstruction": "勾鎖/點火/複製遙控器 QTE 超過 10s 觸發熔斷：中止過期掃描、冷卻後重試或切換鄰近目標車（嚴禁按 □ 破窗）",
                 })
         else:
             self.qte_since = None
@@ -836,12 +940,64 @@ class StuckPointDetector:
                 "summary": f"高動態撞牆／近景深度突降 (peakMotion={self.recent_high_motion_val:.2f}→{motion:.2f}, depC={dep_c:.2f})",
                 "groundTruthS1": "in_vehicle",
                 "subLabel": "high_dynamic_wall_crash",
-                "expectedAction": {"button": "none", "lx": steer_away, "ly": 0.0, "r2": 0.0, "l2": 0.68},
+                "expectedAction": {"button": "none", "lx": steer_away, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.68},
                 "workaroundRule": "assist.sem_depth_corridor_driver",
                 "correctionInstruction": f"高動態過彎/逼近障礙前預減速：提前收 R2、輕煞 L2=0.68 並朝開闊側轉向 (LX={steer_away:+.2f})，維持鎖車尾禁 ○",
             })
 
-        # 5) same_stage_stall: stage dwell exceeds threshold OR loop breaker / badInputStall fired
+        # 5) false_water_on_dry_land: S1/FSM claims in_water while dry-land / wall-corner cues contradict water
+        water_claimed = (s1 == "in_water") or any(k in fsm for k in ("IN_WATER", "SWIM"))
+        has_water_frac = "waterFrac" in status and status.get("waterFrac") is not None
+        low_water_visual = has_water_frac and float(status.get("waterFrac") or 0.0) < 0.15
+        dry_land_cue = (
+            bool(status.get("hasRoad"))
+            or float(status.get("roadFrac") or 0.0) >= 0.05
+            or float(status.get("vehFrac") or 0.0) >= 0.05
+            or _has_vehicle_detection(status)
+            or low_water_visual
+            or (
+                stage_id in ("find_car", "approach_car", "enter_and_hotwire")
+                and motion < 0.45
+                and (
+                    bool(v3_tel.get("badInputStall"))
+                    or stuck_prob >= 0.50
+                    or min(dep_l, dep_c, dep_r) < 0.40
+                )
+            )
+        )
+        if water_claimed and dry_land_cue:
+            if self.false_water_since is None:
+                self.false_water_since = ts
+            if (ts - self.false_water_since) >= 2.0 and self._can_fire("false_water_on_dry_land", ts):
+                self._mark_fired("false_water_on_dry_land", ts)
+                steer_open = -0.75 if dep_l >= dep_r else 0.75
+                events.append({
+                    "kind": "false_water_on_dry_land",
+                    "severity": "high",
+                    "stageId": stage_id,
+                    "summary": (
+                        f"乾地/牆角誤判水面 ({s1}/{fsm}) 持續 {ts - self.false_water_since:.1f}s "
+                        f"(motion={motion:.2f}, hasRoad={bool(status.get('hasRoad'))}, vehFrac={float(status.get('vehFrac') or 0.0):.2f})"
+                    ),
+                    "groundTruthS1": "on_foot",
+                    "subLabel": "false_water_on_dry_land",
+                    "expectedAction": {
+                        "button": "none",
+                        "lx": steer_open,
+                        "ly": 0.85,
+                        "rx": 0.0,
+                        "ry": 0.35,
+                        "r2": 0.0,
+                        "l2": 0.0,
+                        "flags": ["block_square_swim"],
+                    },
+                    "workaroundRule": "perception.in_water_guard",
+                    "correctionInstruction": "乾地/牆角誤判 in_water：禁止 □ 游泳，改為無條件後退 (LY=+0.85) + 側移並下壓鏡頭 (RY=+0.35) 脫困",
+                })
+        else:
+            self.false_water_since = None
+
+        # 6) same_stage_stall: stage dwell exceeds threshold OR loop breaker / badInputStall fired
         st_cfg = STAGE_BY_ID.get(stage_id, {"stall_sec": 22.0})
         stall_limit = float(st_cfg.get("stall_sec", 22.0))
         if stage_id == "drive_to_paynspray":
@@ -859,23 +1015,24 @@ class StuckPointDetector:
             self._mark_fired("same_stage_stall", ts)
             steer_open = -0.55 if dep_l >= dep_r else 0.55
             if stage_id in ("find_car", "approach_car"):
-                exp_act = {"button": "none", "lx": steer_open, "ly": -0.85, "r2": 0.0, "l2": 0.0}
-                corr = f"步行階段 ({stage_id}) 停滯 {dwell_sec:.1f}s：朝開闊側繞障移動並旋轉視角搜尋最近載具"
+                # Blocker #3 fix: unconditional back-off (LY=+0.85) instead of pushing forward (LY=-0.85) into walls
+                exp_act = {"button": "none", "lx": steer_open, "ly": 0.85, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0}
+                corr = f"步行階段 ({stage_id}) 停滯 {dwell_sec:.1f}s：無條件後退 (LY=+0.85) 並朝開闊側側移脫困，再旋轉視角搜尋最近載具"
                 gt_s1 = "on_foot"
             elif stage_id == "drive_to_paynspray":
-                exp_act = {"button": "none", "lx": steer_open, "ly": 0.0, "r2": 0.0, "l2": 0.65}
+                exp_act = {"button": "none", "lx": steer_open, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.65}
                 corr = f"開車赴噴漆店停滯 {dwell_sec:.1f}s：先倒車/脫困並朝開闊側轉向，保持單一思維鏈無 VLM 干擾"
                 gt_s1 = "in_vehicle"
             elif stage_id == "mark_paynspray_map":
-                exp_act = {"button": "circle", "lx": 0.0, "ly": 0.0, "r2": 0.0, "l2": 0.0}
+                exp_act = {"button": "circle", "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0}
                 corr = f"設地圖點停滯 {dwell_sec:.1f}s：檢查是否停在探索清單，標記完噴漆店後按 ○ 離開地圖"
                 gt_s1 = "map"
             elif stage_id == "sell_car_menu":
-                exp_act = {"button": "cross", "lx": 0.0, "ly": 0.0, "r2": 0.0, "l2": 0.0}
+                exp_act = {"button": "cross", "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0}
                 corr = f"賣車選單停滯 {dwell_sec:.1f}s：選取「出售載具」按 ✕ 確認，若拒收則按 ○ 退場換車"
                 gt_s1 = "menu"
             else:
-                exp_act = {"button": "triangle", "lx": 0.0, "ly": 0.0, "r2": 0.0, "l2": 0.0}
+                exp_act = {"button": "triangle", "lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0}
                 corr = f"階段 {stage_id} 停滯 {dwell_sec:.1f}s：重新對齊車門長按 △ (1.1s) 或點火"
                 gt_s1 = s1 if s1 != "unknown" else "on_foot"
 
@@ -894,11 +1051,55 @@ class StuckPointDetector:
         return events
 
 
+def build_auto_stuck_event_record(
+    *,
+    fev: Dict[str, Any],
+    run_id: str,
+    idx: int,
+    now: float,
+    stage_id: str,
+    status: Dict[str, Any],
+    model_version: str,
+    frame_rel: str,
+    frame_ok: bool,
+    compact_sample: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build auto-detected stuck event record.
+    CRITICAL anti-poisoning rule: auto-detected records MUST default to
+    verified=False, reviewStatus='pending_review', exportable=False so unreviewed
+    auto detections can NEVER pollute training labels.jsonl.
+    """
+    ev_hash = hashlib.sha1(f"{run_id}:{idx}:{fev['kind']}:{stage_id}".encode()).hexdigest()[:16]
+    return {
+        **fev,
+        "eventIndex": idx,
+        "eventHash": ev_hash,
+        "timestamp": utc_iso(now),
+        "ts": round(now, 3),
+        "frameRelPath": frame_rel,
+        "frameVerified": frame_ok,
+        "exportable": False,
+        "verified": False,
+        "reviewStatus": "pending_review",
+        "verificationTier": "pending_review",
+        "s1Predicted": str(status.get("s1State") or "unknown"),
+        "rawVlmAction": "",
+        "rawModelAction": {
+            **_extract_controls(status),
+            "fsmOverride": str(status.get("fsmOverride") or ""),
+        },
+        "minimapVisible": fev["groundTruthS1"] not in ("map", "menu", "loading", "cutscene"),
+        "modelVersion": model_version,
+        "sampleWeight": 6.0,
+        "telemetrySnapshot": compact_sample,
+    }
+
+
 def export_verified_hard_examples(
     run_dir: Path,
     hard_examples_dir: Path = DEFAULT_HARD_EXAMPLES_DIR,
 ) -> Dict[str, Any]:
-    """Export verified stuck/correction events from a run dir into v3_hard_examples/labels.jsonl."""
+    """Export strictly human-verified stuck/correction events from a run dir into v3_hard_examples/labels.jsonl."""
     stuck_jsonl = run_dir / "stuck_events.jsonl"
     if not stuck_jsonl.is_file():
         return {"exported": 0, "skipped": 0, "rejected": 0, "labelsPath": str(hard_examples_dir / "labels.jsonl")}
@@ -940,7 +1141,13 @@ def export_verified_hard_examples(
                 rejected += 1
                 continue
 
-            if not ev.get("exportable", False):
+            # Strict human review gate: NEVER export unverified or pending_review auto detections
+            review_status = str(ev.get("reviewStatus") or "").strip().lower()
+            if (
+                not ev.get("exportable", False)
+                or not ev.get("verified", False)
+                or review_status in ("pending_review", "rejected", "quarantined")
+            ):
                 rejected += 1
                 continue
 
@@ -962,6 +1169,8 @@ def export_verified_hard_examples(
                 "imagePath": dst_rel,
                 "source": "v3_6stage_audit_verified",
                 "verified": True,
+                "reviewStatus": str(ev.get("reviewStatus") or "verified_manual"),
+                "verificationTier": str(ev.get("verificationTier") or "live_v3_verified"),
                 "auditEventHash": ev_hash,
                 "auditRunId": run_dir.name,
                 "stuckKind": ev.get("kind") or "unknown",
@@ -1082,13 +1291,13 @@ def run_live_audit(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _on_sig)
 
     if args.set_goal:
-        code, resp = client.post_json("/api/v22/goal", {"goal": args.set_goal})
-        print(f"[audit] POST /api/v22/goal -> HTTP {code} {resp.get('ok')}")
+        code, resp = client.post_json("/api/v3/goal", {"goal": args.set_goal})
+        print(f"[audit] POST /api/v3/goal -> HTTP {code} {resp.get('ok')}")
 
     recording_started = False
     recording_summary: Dict[str, Any] = {}
     if args.auto_record:
-        code, resp = client.post_json("/api/v22/record/start", {})
+        code, resp = client.post_json("/api/v3/record/start", {})
         if code == 200 and resp.get("ok"):
             recording_started = True
             recording_summary = dict(resp)
@@ -1101,6 +1310,7 @@ def run_live_audit(args: argparse.Namespace) -> int:
     poll_interval = 1.0 / max(0.2, float(args.poll_hz))
     last_frame_ts = 0.0
     last_app_status_ts = 0.0
+    app_status_seq = 0
     cached_app_gps: Dict[str, Any] = {"gpsDetected": False, "waypointConfirmed": False, "mapSearchRunning": False}
     sample_count = 0
     captured_frame_count = 0
@@ -1116,30 +1326,40 @@ def run_live_audit(args: argparse.Namespace) -> int:
                 if args.duration > 0 and (now - t_start) >= args.duration:
                     break
 
-                code, status = client.get_json("/api/v22/status")
+                code, status = client.get_json("/api/v3/status")
                 if code != 200 or not isinstance(status, dict) or not status.get("ok"):
-                    print(f"[audit] ⚠️ GET /api/v22/status 失敗 (HTTP {code}): {status.get('error', '')}")
+                    print(f"[audit] ⚠️ GET /api/v3/status 失敗 (HTTP {code}): {status.get('error', '')}")
                     time.sleep(min(1.0, poll_interval))
                     continue
 
                 # Periodically fetch deterministic minimapHasDest & mapSearch.waypointConfirmed from /api/status
+                # Tag cached reuses with gpsDetectedFromCache=True and status_seq so streak NEVER double-counts!
+                app_status_fresh = False
                 if (now - last_app_status_ts) >= 1.5:
                     acode, app_st = client.get_json("/api/status")
                     if acode == 200 and isinstance(app_st, dict):
                         ms = app_st.get("mapSearch") or {}
                         ts1 = ((app_st.get("tree") or {}).get("s1") or {})
+                        app_status_seq += 1
                         cached_app_gps = {
                             "gpsDetected": bool(ts1.get("minimapHasDest", False)),
                             "waypointConfirmed": bool(ms.get("waypointConfirmed", False)),
                             "mapSearchRunning": bool(ms.get("isRunning", False)),
                         }
                         last_app_status_ts = now
+                        app_status_fresh = True
+                injected_app_gps = False
                 if "gpsDetected" not in status:
                     status["gpsDetected"] = cached_app_gps["gpsDetected"]
+                    injected_app_gps = True
                 if "waypointConfirmed" not in status:
                     status["waypointConfirmed"] = cached_app_gps["waypointConfirmed"]
+                    injected_app_gps = True
                 if "mapSearchRunning" not in status:
                     status["mapSearchRunning"] = cached_app_gps["mapSearchRunning"]
+                if injected_app_gps:
+                    status["gpsDetectedFromCache"] = not app_status_fresh
+                    status["status_seq"] = app_status_seq
 
                 sample_count += 1
                 model_version = str(status.get("modelVersion") or model_version)
@@ -1172,6 +1392,8 @@ def run_live_audit(args: argparse.Namespace) -> int:
                     "hasRoad": status.get("hasRoad"),
                     "hasGpsAux": status.get("hasGpsAux"),
                     "gpsDetected": status.get("gpsDetected"),
+                    "gpsDetectedFromCache": bool(status.get("gpsDetectedFromCache", False)),
+                    "status_seq": status.get("status_seq"),
                     "hasMarkedSprayShop": status.get("hasMarkedSprayShop"),
                     "waypointConfirmed": status.get("waypointConfirmed"),
                     "mapSearchRunning": status.get("mapSearchRunning"),
@@ -1199,7 +1421,7 @@ def run_live_audit(args: argparse.Namespace) -> int:
                         captured_frame_count += 1
                         last_frame_ts = now
 
-                # Check 5 stuck-point detectors
+                # Check 6 stuck-point detectors
                 fired = detector.check(now, stage_id, status)
                 for fev in fired:
                     idx = len(stuck_events_all) + 1
@@ -1214,28 +1436,18 @@ def run_live_audit(args: argparse.Namespace) -> int:
                         verifier.attach_frame(stage_id, frame_rel)
                         captured_frame_count += 1
 
-                    ev_hash = hashlib.sha1(f"{run_id}:{idx}:{fev['kind']}:{stage_id}".encode()).hexdigest()[:16]
-                    full_ev = {
-                        **fev,
-                        "eventIndex": idx,
-                        "eventHash": ev_hash,
-                        "timestamp": utc_iso(now),
-                        "ts": round(now, 3),
-                        "frameRelPath": frame_rel,
-                        "frameVerified": frame_ok,
-                        "exportable": frame_ok,
-                        "verified": True,
-                        "s1Predicted": str(status.get("s1State") or "unknown"),
-                        "rawVlmAction": "",
-                        "rawModelAction": {
-                            **_extract_controls(status),
-                            "fsmOverride": str(status.get("fsmOverride") or ""),
-                        },
-                        "minimapVisible": fev["groundTruthS1"] not in ("map", "menu", "loading", "cutscene"),
-                        "modelVersion": model_version,
-                        "sampleWeight": 6.0,
-                        "telemetrySnapshot": compact_sample,
-                    }
+                    full_ev = build_auto_stuck_event_record(
+                        fev=fev,
+                        run_id=run_id,
+                        idx=idx,
+                        now=now,
+                        stage_id=stage_id,
+                        status=status,
+                        model_version=model_version,
+                        frame_rel=frame_rel,
+                        frame_ok=frame_ok,
+                        compact_sample=compact_sample,
+                    )
                     (stuck_dir / f"stuck_{idx:03d}_{fev['kind']}_{stage_id}.json").write_text(
                         json.dumps(full_ev, ensure_ascii=False, indent=2),
                         encoding="utf-8",
@@ -1250,7 +1462,7 @@ def run_live_audit(args: argparse.Namespace) -> int:
                 time.sleep(sleep_sec)
     finally:
         if recording_started:
-            s_code, s_resp = client.post_json("/api/v22/record/stop", {})
+            s_code, s_resp = client.post_json("/api/v3/record/stop", {})
             if s_code == 200:
                 recording_summary = dict(s_resp)
                 print(f"[audit] ⏹ 已停止資料收集錄影 ({s_resp.get('frameCount', 0)} 幀) -> {s_resp.get('runDir', '')}")
@@ -1296,9 +1508,11 @@ def run_self_test() -> int:
     """Deterministic unit self-test covering:
     1) Zero-hallucination verifier rejects missing frames / missing GPS / missing displacement.
     2) Full 6-stage run with real JPEG + real physical evidence marks all 6 PASS.
-    3) Stage regression detection accurately counts backward transitions.
-    4) All 5 stuck-point detectors fire with accurate correction instructions.
-    5) --export-hard-examples exports verified samples with anti-poisoning guard & deduplication.
+    3) Stage regression resets monotonic flags in verifier AND stuck timers in detector.
+    4) /api/status 1.5s cache reuse does NOT double-count S4 gpsDetected streak.
+    5) All 6 stuck-point detectors fire (including HOTWIRE QTE, false_water_on_dry_land, and LY=+0.85 on-foot backoff).
+    6) Auto-detected stuck events default to verified=False/pending_review/exportable=False and are blocked from export.
+    7) sanitize_hard_example_record preserves rx, ry, r2_min, sequence, flags + anti-poisoning & deduplication.
     """
     fake_jpeg = b"\xff\xd8\xff\xe0" + (b"\x00" * 1024) + b"\xff\xd9"
 
@@ -1317,7 +1531,7 @@ def run_self_test() -> int:
         map_st = [s for s in res_neg["stages"] if s["stageId"] == "mark_paynspray_map"][0]
         assert map_st["verdict"] == "FAIL" and any("GPS" in m for m in map_st["missingEvidence"]), map_st
 
-        # --- Test 2: Full 6-stage valid evidence + regression tracking ---
+        # --- Test 2: Full 6-stage valid evidence ---
         run_pos = tmp_path / "run_pos"
         (run_pos / "frames").mkdir(parents=True)
         v_pos = ZeroHallucinationStageVerifier(run_pos)
@@ -1346,23 +1560,48 @@ def run_self_test() -> int:
             v_pos.observe(22.0 + k, {
                 "valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "in_vehicle",
                 "motionEma": 3.2, "gpsDetected": True, "hasGpsAux": True, "hasRoad": True,
+                "status_seq": 100 + k, "gpsDetectedFromCache": False,
                 "actCont": {"r2": 180, "l2": 0, "lx": 0, "ly": 0},
             })
         save_frame("drive_to_paynspray", 5)
-        # Simulate one regression (drive_to_paynspray -> find_car), then re-enter drive_to_paynspray and arrive at sell_car_menu
-        v_pos.observe(29.0, {"valid": True, "activeIntentNode": "find_car", "s1State": "on_foot", "motionEma": 0.5})
-        v_pos.observe(29.5, {
-            "valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "in_vehicle",
-            "motionEma": 2.4, "gpsDetected": True, "hasGpsAux": True, "hasRoad": True,
-            "actCont": {"r2": 160, "l2": 0, "lx": 0, "ly": 0},
-        })
+        # Stage 6: sell_car_menu
         v_pos.observe(30.0, {"valid": True, "activeIntentNode": "sell_car_menu", "s1State": "menu", "needsVLMMenuAssist": True, "cycleCount": 0, "explanationZh": "噴漆店賣車出售載具"})
         v_pos.observe(32.0, {"valid": True, "activeIntentNode": "sell_car_menu", "s1State": "on_foot", "intentProgress": "done", "cycleCount": 1})
         save_frame("sell_car_menu", 6)
 
         res_pos = v_pos.evaluate_all()
         assert res_pos["allStagesPassed"] is True and res_pos["passCount"] == 6, f"Expected 6/6 PASS, got {res_pos}"
-        assert res_pos["regressionCount"] == 1, f"Expected 1 regression, got {res_pos['regressionCount']}"
+
+        # --- Test 2b: Regression MUST reset monotonic flags in ZeroHallucinationStageVerifier ---
+        v_pos.observe(35.0, {"valid": True, "activeIntentNode": "find_car", "s1State": "on_foot", "motionEma": 0.5})
+        res_after_reg = v_pos.evaluate_all()
+        assert res_after_reg["regressionCount"] == 1, f"Expected 1 regression, got {res_after_reg['regressionCount']}"
+        assert v_pos.s4_waypoint_confirmed is False, "Regression to find_car MUST reset s4_waypoint_confirmed"
+        assert v_pos.post_map_gps_observed is False, "Regression to find_car MUST reset post_map_gps_observed"
+        assert v_pos.max_s5_in_vehicle_gps_detected_streak == 0, "Regression MUST reset S5 GPS streak"
+        assert v_pos.saw_sell_menu is False and v_pos.post_sell_returned_gameplay is False, "Regression MUST reset S6 flags"
+        assert res_after_reg["allStagesPassed"] is False, "After regression without re-earning stages, allStagesPassed MUST be False"
+
+        # --- Test 2c: /api/status 1.5s cache reuse MUST NOT double-count S4 gpsDetected streak ---
+        run_cache = tmp_path / "run_cache"
+        (run_cache / "frames").mkdir(parents=True)
+        (run_cache / "frames" / "m_cache.jpg").write_bytes(fake_jpeg)
+        v_cache = ZeroHallucinationStageVerifier(run_cache)
+        v_cache.observe(1.0, {"valid": True, "activeIntentNode": "mark_paynspray_map", "s1State": "map", "gpsDetected": False, "waypointConfirmed": False, "status_seq": 1, "gpsDetectedFromCache": False})
+        v_cache.attach_frame("mark_paynspray_map", "frames/m_cache.jpg")
+        # Poll 1 in S5: fresh /api/status seq=2 returns gpsDetected=True -> streak=1
+        v_cache.observe(2.0, {"valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "in_vehicle", "gpsDetected": True, "waypointConfirmed": False, "status_seq": 2, "gpsDetectedFromCache": False})
+        # Polls 2 & 3 in S5 (within 1.5s cache window): same status_seq=2 & gpsDetectedFromCache=True -> MUST NOT increment streak!
+        v_cache.observe(2.5, {"valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "in_vehicle", "gpsDetected": True, "waypointConfirmed": False, "status_seq": 2, "gpsDetectedFromCache": True})
+        v_cache.observe(3.0, {"valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "in_vehicle", "gpsDetected": True, "waypointConfirmed": False, "status_seq": 2, "gpsDetectedFromCache": False})
+        assert v_cache.max_s5_in_vehicle_gps_detected_streak == 1, f"Cached/duplicate status_seq MUST NOT inflate streak, got {v_cache.max_s5_in_vehicle_gps_detected_streak}"
+        s4_cache_res = [s for s in v_cache.evaluate_all()["stages"] if s["stageId"] == "mark_paynspray_map"][0]
+        assert s4_cache_res["verdict"] == "FAIL", f"Single cached GPS reading MUST NOT pass S4, got {s4_cache_res}"
+        # Poll 4 in S5 (after 1.5s): fresh /api/status seq=3 returns gpsDetected=True -> streak reaches 2 -> S4 PASS!
+        v_cache.observe(3.6, {"valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "in_vehicle", "gpsDetected": True, "waypointConfirmed": False, "status_seq": 3, "gpsDetectedFromCache": False})
+        assert v_cache.max_s5_in_vehicle_gps_detected_streak == 2
+        s4_cache_res2 = [s for s in v_cache.evaluate_all()["stages"] if s["stageId"] == "mark_paynspray_map"][0]
+        assert s4_cache_res2["verdict"] == "PASS", f"Two distinct fresh /api/status GPS readings should pass S4, got {s4_cache_res2}"
 
         # Regression test for 20261224_072737 live bug:
         # S4 stuck on map -> timeout to S5 still on map with noisy hasGpsAux=True & gpsDetected=False -> S4 MUST FAIL!
@@ -1372,11 +1611,9 @@ def run_self_test() -> int:
         (run_s4_bug / "frames" / "m1.jpg").write_bytes(fake_jpeg)
         v_s4.observe(50.0, {"valid": True, "activeIntentNode": "mark_paynspray_map", "s1State": "map", "hasGpsAux": False, "gpsDetected": False, "waypointConfirmed": False})
         v_s4.attach_frame("mark_paynspray_map", "frames/m1.jpg")
-        # Timeout jumps to S5 while STILL stuck on map and noisy hasGpsAux=True
         v_s4.observe(96.0, {"valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "map", "hasGpsAux": True, "gpsDetected": False, "waypointConfirmed": False})
         s4_bug_res = [s for s in v_s4.evaluate_all()["stages"] if s["stageId"] == "mark_paynspray_map"][0]
         assert s4_bug_res["verdict"] == "FAIL", f"S4 timeout without real gpsDetected/waypointConfirmed MUST FAIL, got {s4_bug_res}"
-        # Even if returned to in_vehicle in S5, without gpsDetected=True or waypointConfirmed=True, S4 MUST STILL FAIL!
         v_s4.observe(98.0, {"valid": True, "activeIntentNode": "drive_to_paynspray", "s1State": "in_vehicle", "hasGpsAux": True, "gpsDetected": False, "waypointConfirmed": False})
         s4_bug_res2 = [s for s in v_s4.evaluate_all()["stages"] if s["stageId"] == "mark_paynspray_map"][0]
         assert s4_bug_res2["verdict"] == "FAIL", f"S4 without gpsDetected=True or waypointConfirmed=True MUST FAIL, got {s4_bug_res2}"
@@ -1391,7 +1628,7 @@ def run_self_test() -> int:
         s6_res = [s for s in v_s6.evaluate_all()["stages"] if s["stageId"] == "sell_car_menu"][0]
         assert s6_res["verdict"] != "PASS", f"Stage 6 MUST require on_foot or cycleCount increment, got {s6_res}"
 
-        # --- Test 3: All 5 Stuck Detectors ---
+        # --- Test 3: All 6 Stuck Detectors + HOTWIRE QTE + LY=+0.85 backoff + regression timer reset ---
         det = StuckPointDetector(cooldown_sec=5.0)
         fired_kinds = set()
         # 3a. wrong_menu_entry
@@ -1403,33 +1640,118 @@ def run_self_test() -> int:
         det.check(110.0, "enter_and_hotwire", {"s1State": "in_vehicle", "motionEma": 0.1, "actCont": {"r2": 200}})
         for e in det.check(118.5, "enter_and_hotwire", {"s1State": "in_vehicle", "motionEma": 0.1, "actCont": {"r2": 200}}):
             fired_kinds.add(e["kind"])
-        # 3c. lockpick_qte_stuck
-        det.check(130.0, "enter_and_hotwire", {"s1State": "on_foot", "s1QTE": "lockpick_hotwire", "motionEma": 0.1})
-        for e in det.check(141.0, "enter_and_hotwire", {"s1State": "on_foot", "s1QTE": "lockpick_hotwire", "motionEma": 0.1}):
+        # 3c. lockpick_qte_stuck triggered strictly by HOTWIRE in fsmOverride (even when s1QTE=="none"!)
+        det.check(130.0, "enter_and_hotwire", {"s1State": "on_foot", "s1QTE": "none", "fsmOverride": "HOTWIRE_SWEEP", "motionEma": 0.1})
+        for e in det.check(141.0, "enter_and_hotwire", {"s1State": "on_foot", "s1QTE": "none", "fsmOverride": "HOTWIRE_SWEEP", "motionEma": 0.1}):
             fired_kinds.add(e["kind"])
         # 3d. high_dynamic_wall_crash
         det.check(150.0, "drive_to_paynspray", {"s1State": "in_vehicle", "motionEma": 5.2, "depthClearanceLCR": [0.8, 0.8, 0.8]})
         for e in det.check(151.5, "drive_to_paynspray", {"s1State": "in_vehicle", "motionEma": 0.3, "depthClearanceLCR": [0.7, 0.22, 0.3]}):
             fired_kinds.add(e["kind"])
             assert e["expectedAction"]["l2"] > 0.5
-        # 3e. same_stage_stall
-        det.check(200.0, "find_car", {"s1State": "on_foot", "motionEma": 0.2})
-        for e in det.check(225.0, "find_car", {"s1State": "on_foot", "motionEma": 0.2}):
+        # 3e. false_water_on_dry_land (Blocker #3 wall-corner false water)
+        det.check(170.0, "find_car", {"s1State": "in_water", "motionEma": 0.1, "v3Telemetry": {"badInputStall": True}, "depthClearanceLCR": [0.6, 0.56, 0.3]})
+        for e in det.check(173.0, "find_car", {"s1State": "in_water", "motionEma": 0.1, "v3Telemetry": {"badInputStall": True}, "depthClearanceLCR": [0.6, 0.56, 0.3]}):
             fired_kinds.add(e["kind"])
+            assert e["expectedAction"]["ly"] == 0.85, f"false_water_on_dry_land MUST back off (ly=+0.85), got {e}"
+            assert "block_square_swim" in e["expectedAction"].get("flags", [])
+        # 3f. same_stage_stall on find_car/approach_car MUST emit ly=+0.85 (Blocker #3 fix!)
+        det.check(200.0, "find_car", {"s1State": "on_foot", "motionEma": 0.2})
+        stall_evs = det.check(225.0, "find_car", {"s1State": "on_foot", "motionEma": 0.2})
+        for e in stall_evs:
+            fired_kinds.add(e["kind"])
+            assert e["expectedAction"]["ly"] == 0.85, f"On-foot stall MUST back off ly=+0.85 (not -0.85), got {e['expectedAction']}"
+        det_ap = StuckPointDetector(cooldown_sec=5.0)
+        det_ap.check(300.0, "approach_car", {"s1State": "on_foot", "motionEma": 0.1})
+        ap_evs = det_ap.check(320.0, "approach_car", {"s1State": "on_foot", "motionEma": 0.1})
+        assert any(e["kind"] == "same_stage_stall" and e["expectedAction"]["ly"] == 0.85 for e in ap_evs), ap_evs
 
-        expected_5 = {"wrong_menu_entry", "unignited_vehicle", "lockpick_qte_stuck", "high_dynamic_wall_crash", "same_stage_stall"}
-        assert fired_kinds == expected_5, f"Missing stuck detectors: {expected_5 - fired_kinds}"
+        expected_6 = {
+            "wrong_menu_entry",
+            "unignited_vehicle",
+            "lockpick_qte_stuck",
+            "high_dynamic_wall_crash",
+            "false_water_on_dry_land",
+            "same_stage_stall",
+        }
+        assert fired_kinds == expected_6, f"Missing stuck detectors: {expected_6 - fired_kinds}"
 
-        # --- Test 4: --export-hard-examples + anti-poisoning guard + deduplication ---
+        # 3g. Stage regression MUST reset StuckPointDetector timers!
+        det_reg = StuckPointDetector(cooldown_sec=5.0)
+        det_reg.check(400.0, "enter_and_hotwire", {"s1State": "in_vehicle", "fsmOverride": "HOTWIRE_SWEEP", "motionEma": 0.1, "actCont": {"r2": 200}})
+        assert det_reg.qte_since == 400.0 and det_reg.unignited_since == 400.0
+        # Regress back to find_car -> all timers must clear!
+        det_reg.check(405.0, "find_car", {"s1State": "on_foot", "motionEma": 0.5})
+        assert det_reg.qte_since is None and det_reg.unignited_since is None and det_reg.false_water_since is None
+        assert "enter_and_hotwire" not in det_reg.stage_enter_ts
+
+        # --- Test 4: Auto-detected pending_review gate + sanitize_hard_example_record preservation + deduplication ---
         run_exp = tmp_path / "run_exp"
         (run_exp / "stuck_events").mkdir(parents=True)
-        (run_exp / "stuck_events" / "stuck_001_wrong_menu.jpg").write_bytes(fake_jpeg)
+        (run_exp / "stuck_events" / "stuck_001_auto_pending.jpg").write_bytes(fake_jpeg)
+        (run_exp / "stuck_events" / "stuck_002_verified_qte.jpg").write_bytes(fake_jpeg)
+        (run_exp / "stuck_events" / "stuck_003_verified_poison.jpg").write_bytes(fake_jpeg)
+
+        auto_ev = build_auto_stuck_event_record(
+            fev={
+                "kind": "same_stage_stall",
+                "severity": "medium",
+                "stageId": "find_car",
+                "summary": "auto detected",
+                "groundTruthS1": "on_foot",
+                "subLabel": "stall_find_car",
+                "expectedAction": {"button": "none", "lx": -0.55, "ly": 0.85, "rx": 0.0, "ry": 0.0, "r2": 0.0, "l2": 0.0},
+                "workaroundRule": "v3_stall_find_car",
+                "correctionInstruction": "自動偵測待審",
+            },
+            run_id="run_exp",
+            idx=1,
+            now=500.0,
+            stage_id="find_car",
+            status={"s1State": "on_foot"},
+            model_version="V3-EgoMemory-RoPE",
+            frame_rel="stuck_events/stuck_001_auto_pending.jpg",
+            frame_ok=True,
+            compact_sample={},
+        )
+        assert auto_ev["verified"] is False and auto_ev["reviewStatus"] == "pending_review" and auto_ev["exportable"] is False
+
+        verified_qte_ev = {
+            "kind": "lockpick_qte_stuck",
+            "stageId": "enter_and_hotwire",
+            "timestamp": utc_iso(),
+            "frameRelPath": "stuck_events/stuck_002_verified_qte.jpg",
+            "exportable": True,
+            "verified": True,
+            "reviewStatus": "verified_manual",
+            "eventHash": "qtepreserve01",
+            "s1Predicted": "on_foot",
+            "groundTruthS1": "on_foot",
+            "subLabel": "garage_door_r_stick_lockpick_qte_missed",
+            "expectedAction": {
+                "button": "none",
+                "lx": 0.0,
+                "ly": 0.0,
+                "rx": 0.96,
+                "ry": -0.15,
+                "r2": 0.0,
+                "l2": 0.0,
+                "r2_min": 0.65,
+                "sequence": ["hold_tri_1.15s", "sweep_r_stick"],
+                "flags": ["block_square_window"],
+            },
+            "rawVlmAction": "",
+            "correctionInstruction": "暗車庫門鎖 QTE 需保留 rx=0.96 / ry=-0.15 / sequence / flags",
+        }
+
         poison_attempt = {
             "kind": "wrong_menu_entry",
             "stageId": "drive_to_paynspray",
             "timestamp": utc_iso(),
-            "frameRelPath": "stuck_events/stuck_001_wrong_menu.jpg",
+            "frameRelPath": "stuck_events/stuck_003_verified_poison.jpg",
             "exportable": True,
+            "verified": True,
+            "reviewStatus": "verified_manual",
             "eventHash": "deadbeef01",
             "s1Predicted": "in_vehicle",
             "groundTruthS1": "map",
@@ -1438,19 +1760,32 @@ def run_self_test() -> int:
             "rawVlmAction": "dpad_right",
             "correctionInstruction": "誤入探索地圖，強制退出返回遊戲",
         }
-        (run_exp / "stuck_events.jsonl").write_text(json.dumps(poison_attempt, ensure_ascii=False) + "\n", encoding="utf-8")
+        (run_exp / "stuck_events.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in (auto_ev, verified_qte_ev, poison_attempt)) + "\n",
+            encoding="utf-8",
+        )
         he_dir = tmp_path / "hard_examples"
         ex1 = export_verified_hard_examples(run_exp, he_dir)
-        assert ex1["exported"] == 1 and ex1["rejected"] == 0, ex1
-        # Verify anti-poisoning guard flipped dpad_right -> circle!
-        written = json.loads((he_dir / "labels.jsonl").read_text(encoding="utf-8").strip())
-        assert written["expectedAction"]["button"] == "circle", f"Anti-poisoning failed: {written}"
-        assert written["verified"] is True and written["rawVlmAction"] == "dpad_right"
-        # Verify deduplication on second run
-        ex2 = export_verified_hard_examples(run_exp, he_dir)
-        assert ex2["exported"] == 0 and ex2["skipped"] == 1, ex2
+        assert ex1["exported"] == 2 and ex1["rejected"] == 1, f"Auto pending_review MUST be rejected, got {ex1}"
 
-    print("SELF_TEST_ALL_PASSED (zero-hallucination + 6-stage + regression + 5 stuck detectors + anti-poison export)")
+        written_rows = [json.loads(line) for line in (he_dir / "labels.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(written_rows) == 2
+        qte_written = [r for r in written_rows if r["auditEventHash"] == "qtepreserve01"][0]
+        assert qte_written["expectedAction"]["rx"] == 0.96, f"rx was stripped! {qte_written}"
+        assert qte_written["expectedAction"]["ry"] == -0.15, f"ry was stripped! {qte_written}"
+        assert qte_written["expectedAction"]["r2_min"] == 0.65, f"r2_min was stripped! {qte_written}"
+        assert qte_written["expectedAction"]["sequence"] == ["hold_tri_1.15s", "sweep_r_stick"], f"sequence was stripped! {qte_written}"
+        assert qte_written["expectedAction"]["flags"] == ["block_square_window"], f"flags were stripped! {qte_written}"
+
+        poison_written = [r for r in written_rows if r["auditEventHash"] == "deadbeef01"][0]
+        assert poison_written["expectedAction"]["button"] == "circle", f"Anti-poisoning failed: {poison_written}"
+        assert poison_written["verified"] is True and poison_written["rawVlmAction"] == "dpad_right"
+
+        # Verify deduplication on second run (auto_ev still rejected, 2 verified skipped)
+        ex2 = export_verified_hard_examples(run_exp, he_dir)
+        assert ex2["exported"] == 0 and ex2["skipped"] == 2 and ex2["rejected"] == 1, ex2
+
+    print("SELF_TEST_ALL_PASSED (zero-hallucination + 6-stage + regression-reset + gps-cache-dedup + 6 stuck detectors + LY=+0.85 + pending_review gate + QTE schema preservation)")
     return 0
 
 
@@ -1458,12 +1793,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="V3 6-Stage Live Audit & Zero-Hallucination Evidence Verifier")
     p.add_argument("--base-url", default="http://127.0.0.1:8766", help="PS5 AI Studio API base URL (default: http://127.0.0.1:8766)")
     p.add_argument("--duration", type=float, default=180.0, help="Observation duration in seconds (0 = until Ctrl+C)")
-    p.add_argument("--poll-hz", type=float, default=2.0, help="GET /api/v22/status polling frequency in Hz (default: 2.0)")
+    p.add_argument("--poll-hz", type=float, default=2.0, help="GET /api/v3/status polling frequency in Hz (default: 2.0)")
     p.add_argument("--frame-interval", type=float, default=3.0, help="Seconds between periodic clean /api/frame.jpg captures")
     p.add_argument("--stuck-cooldown", type=float, default=10.0, help="Minimum seconds between same-kind stuck alerts")
-    p.add_argument("--auto-record", dest="auto_record", action="store_true", default=True, help="Automatically POST /api/v22/record/start|stop (default: on)")
+    p.add_argument("--auto-record", dest="auto_record", action="store_true", default=True, help="Automatically POST /api/v3/record/start|stop (default: on)")
     p.add_argument("--no-auto-record", dest="auto_record", action="store_false", help="Disable automatic rollout recording")
-    p.add_argument("--set-goal", default="", help="Optional goal to POST to /api/v22/goal before observing (e.g. steal_and_sell_car)")
+    p.add_argument("--set-goal", default="", help="Optional goal to POST to /api/v3/goal before observing (e.g. steal_and_sell_car)")
     p.add_argument("--runs-dir", default=str(DEFAULT_RUNS_DIR), help="Directory to store audit runs")
     p.add_argument("--hard-examples-dir", default=str(DEFAULT_HARD_EXAMPLES_DIR), help="Directory for v3_hard_examples")
     p.add_argument("--export-hard-examples", action="store_true", help="Export verified stuck/correction samples to v3_hard_examples/labels.jsonl")

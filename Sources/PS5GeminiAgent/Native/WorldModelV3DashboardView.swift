@@ -8,7 +8,7 @@ import SwiftUI
 /// Hardware/ANE bar, CPU Depth + 8-class SemSeg previews + Traj5 FSD mini-canvas,
 /// S2 Intent Chain, S1 13-GameState & QTE-4 matrix, S0 dual-stick/trigger/10-button + 3-layer confidence + Hybrid FSM,
 /// and one-click RL/BC rollout video + JSONL recorder.
-public struct WorldModelV22DashboardView: View {
+public struct WorldModelV3DashboardView: View {
     @ObservedObject public var model: NativePS5StudioModel
     @State private var customGoalDraft: String = ""
 
@@ -17,94 +17,94 @@ public struct WorldModelV22DashboardView: View {
     }
 
     public var body: some View {
-        let out = model.v22Output
-        let plan = out.valid ? out.s2 : model.worldModelV22.planner.snapshot()
+        let out = model.v3Output
+        let plan = out.valid ? out.s2 : model.worldModelV3.planner.snapshot()
         let isTakeover = model.isHumanTakingOver || out.humanTakeover
 
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 10) {
-                V22HeaderHardwareBar(
-                    isV3Model: model.worldModelV22.isV3ModelLoaded,
-                    isLoaded: model.worldModelV22.isLoaded,
-                    isLoading: model.worldModelV22.isLoading,
-                    loadError: model.worldModelV22.loadError,
-                    computeUnitsLabel: model.worldModelV22.computeUnitsLabel,
+                V3HeaderHardwareBar(
+                    isV3Model: model.worldModelV3.isV3ModelLoaded,
+                    isLoaded: model.worldModelV3.isLoaded,
+                    isLoading: model.worldModelV3.isLoading,
+                    loadError: model.worldModelV3.loadError,
+                    computeUnitsLabel: model.worldModelV3.computeUnitsLabel,
                     visionMs: out.s1.visionMs,
                     wmMs: out.s0.wmMs,
                     totalAneMs: out.totalAneMs,
-                    actualFPS: model.computeProfiler.blockStat("v22_wm").hz,
+                    actualFPS: model.computeProfiler.blockStat("v3_wm").hz,
                     streamFPS: model.streamFPS,
                     isAIRunning: model.isAIRunning,
                     isMapSearchRunning: model.mapSearchState.isRunning,
-                    isVLMAssistInFlight: model.v22VLMAssistInFlight,
+                    isVLMAssistInFlight: model.v3VLMAssistInFlight,
                     isHumanTakeover: isTakeover,
-                    statusText: model.v22StatusText
+                    statusText: model.v3StatusText
                 )
 
-                V22V3StatusIndicatorsBar(
+                V3StatusIndicatorsBar(
                     v3: out.v3,
-                    k1k5: model.worldModelV22.latestWatchdogK1K5,
-                    stageRegressionCount: model.worldModelV22.planner.stageAuditSnapshot().regressionCount,
-                    liveInferenceFPS: model.worldModelV22.liveInferenceFPS,
-                    pausePhase: model.v22PausePlanPhase,
-                    invertCameraPitchY: $model.v22InvertCameraPitchY,
+                    k1k5: model.worldModelV3.latestWatchdogK1K5,
+                    stageRegressionCount: model.worldModelV3.planner.stageAuditSnapshot().regressionCount,
+                    liveInferenceFPS: model.worldModelV3.liveInferenceFPS,
+                    pausePhase: model.v3PausePlanPhase,
+                    invertCameraPitchY: $model.v3InvertCameraPitchY,
                     vlmAssistEnabled: $model.v3VLMAssistEnabled,
                     vlmMapAndSellOnly: $model.v3VLMMapAndSellOnly,
                     intentStageLockEnabled: $model.v3IntentStageLockEnabled
                 )
 
-                V22RuleEngineCard(
-                    entries: model.v22RuleEntries.isEmpty
-                        ? model.worldModelV22.ruleEngine.statusEntries()
-                        : model.v22RuleEntries,
+                V3RuleEngineCard(
+                    entries: model.v3RuleEntries.isEmpty
+                        ? model.worldModelV3.ruleEngine.statusEntries()
+                        : model.v3RuleEntries,
                     actionSource: out.ruleAudit.actionSource,
                     onSetMode: { id, mode in
-                        model.setV22RuleMode(ruleId: id, mode: mode)
+                        model.setV3RuleMode(ruleId: id, mode: mode)
                     },
                     onResetStats: {
-                        model.resetV22RuleStats()
+                        model.resetV3RuleStats()
                     }
                 )
 
-                V22S2IntentChainCard(
+                V3S2IntentChainCard(
                     plan: plan,
                     activeIntentBankKey: out.valid ? out.s0.intentBankKey : plan.activeNode.intentBankKey,
                     customGoalDraft: $customGoalDraft,
-                    pausePlanEnabled: $model.v22PausePlanEnabled,
-                    pausePlanPhase: model.v22PausePlanPhase,
-                    pausePlanGoalPrompt: $model.v22PausePlanGoalPrompt,
-                    pausePlanSteps: model.v22PausePlanSteps,
+                    pausePlanEnabled: $model.v3PausePlanEnabled,
+                    pausePlanPhase: model.v3PausePlanPhase,
+                    pausePlanGoalPrompt: $model.v3PausePlanGoalPrompt,
+                    pausePlanSteps: model.v3PausePlanSteps,
                     activePauseStepIndex: out.v3.pausePlanStepIndex,
                     onSelectGoal: { goal in
-                        model.setV22Goal(goal)
+                        model.setV3Goal(goal)
                     }
                 )
 
-                V22S1PerceptionMatrixCard(
+                V3S1PerceptionMatrixCard(
                     s1: out.s1,
                     needsVLMMenuAssist: out.needsVLMMenuAssist
                 )
 
-                V22VLMAndLLMOutputCard(
+                V3VLMAndLLMOutputCard(
                     model: model,
                     needsVLMMenuAssist: out.needsVLMMenuAssist
                 )
             }
             .padding(10)
         }
-        .background(V22Palette.rootBackground)
+        .background(V3Palette.rootBackground)
     }
 }
 
 // MARK: - Studio Palette & Shared Style Tokens
 
-private enum V22Palette {
+private enum V3Palette {
     static let rootBackground = Color(red: 0.043, green: 0.059, blue: 0.090)
     static let cardSurface = Color(red: 0.068, green: 0.090, blue: 0.142)
     static let canvasWell = Color(red: 0.036, green: 0.048, blue: 0.076)
     static let borderSubtle = Color.white.opacity(0.10)
 
-    /// Exact 8-class SemSeg colors matching `WorldModelV22Pipeline.semSegRGBLUT`.
+    /// Exact 8-class SemSeg colors matching `WorldModelV3Pipeline.semSegRGBLUT`.
     static let semClassColors: [Color] = [
         Color(red: 72.0 / 255.0, green: 76.0 / 255.0, blue: 88.0 / 255.0),   // 0: Other
         Color(red: 105.0 / 255.0, green: 188.0 / 255.0, blue: 240.0 / 255.0), // 1: Sky
@@ -121,7 +121,7 @@ private enum V22Palette {
     ]
 }
 
-private struct V22CardContainer<Content: View>: View {
+private struct V3CardContainer<Content: View>: View {
     let accent: Color
     let content: Content
 
@@ -134,7 +134,7 @@ private struct V22CardContainer<Content: View>: View {
         content
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(V22Palette.cardSurface)
+            .background(V3Palette.cardSurface)
             .cornerRadius(9)
             .overlay(
                 RoundedRectangle(cornerRadius: 9)
@@ -145,7 +145,7 @@ private struct V22CardContainer<Content: View>: View {
 
 // MARK: - 1. Header & Hardware Bar
 
-private struct V22HeaderHardwareBar: View {
+private struct V3HeaderHardwareBar: View {
     let isV3Model: Bool
     let isLoaded: Bool
     let isLoading: Bool
@@ -189,7 +189,7 @@ private struct V22HeaderHardwareBar: View {
     }
 
     var body: some View {
-        V22CardContainer(accent: isHumanTakeover ? .orange : .mint) {
+        V3CardContainer(accent: isHumanTakeover ? .orange : .mint) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -273,7 +273,7 @@ private struct V22HeaderHardwareBar: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(V22Palette.canvasWell)
+                .background(V3Palette.canvasWell)
                 .cornerRadius(6)
 
                 if let err = loadError, !err.isEmpty {
@@ -294,12 +294,12 @@ private struct V22HeaderHardwareBar: View {
 
 // MARK: - 1B. V3 Telemetry & Safety Watchdog Status Bar (Item 5)
 
-private struct V22V3StatusIndicatorsBar: View {
-    let v3: V22V3TelemetrySnapshot
+private struct V3StatusIndicatorsBar: View {
+    let v3: V3TelemetrySnapshot
     let k1k5: V3RuntimeWatchdogK1K5.Snapshot
     let stageRegressionCount: Int
     let liveInferenceFPS: Double
-    let pausePhase: V22PauseToPlanPhase
+    let pausePhase: V3PauseToPlanPhase
     @Binding var invertCameraPitchY: Bool
     @Binding var vlmAssistEnabled: Bool
     @Binding var vlmMapAndSellOnly: Bool
@@ -342,7 +342,7 @@ private struct V22V3StatusIndicatorsBar: View {
         let pt = pitchBadge
         let fpsTint: Color = liveInferenceFPS >= 45.0 ? .green : (liveInferenceFPS >= 25.0 ? .yellow : .secondary)
 
-        V22CardContainer(accent: wd.color == .green && !v3.isTopDown45 ? .cyan : wd.color) {
+        V3CardContainer(accent: wd.color == .green && !v3.isTopDown45 ? .cyan : wd.color) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text("🛡️ V3 遙測燈號 (Watchdog · Pitch · 32-Slot Mem)")
@@ -474,14 +474,14 @@ private struct V22V3StatusIndicatorsBar: View {
 
 // MARK: - 1C. Modular Pluggable Rule Engine Stack (Active / Shadow / Off Hot-Switch)
 
-private struct V22RuleEngineCard: View {
-    let entries: [V22RuleStatusEntry]
+private struct V3RuleEngineCard: View {
+    let entries: [V3RuleStatusEntry]
     let actionSource: String
-    let onSetMode: (String, V22RuleMode) -> Void
+    let onSetMode: (String, V3RuleMode) -> Void
     let onResetStats: () -> Void
     @State private var expanded: Bool = false
 
-    private func modeColor(_ mode: V22RuleMode) -> Color {
+    private func modeColor(_ mode: V3RuleMode) -> Color {
         switch mode {
         case .active: return .green
         case .shadow: return .yellow
@@ -494,7 +494,7 @@ private struct V22RuleEngineCard: View {
         let shadowCount = entries.filter { $0.mode == .shadow }.count
         let firingNow = entries.filter { $0.firedThisFrame }
 
-        V22CardContainer(accent: firingNow.isEmpty ? .indigo : .orange) {
+        V3CardContainer(accent: firingNow.isEmpty ? .indigo : .orange) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Button {
@@ -540,7 +540,7 @@ private struct V22RuleEngineCard: View {
                 }
 
                 if expanded {
-                    ForEach(V22RuleStage.allCases, id: \.rawValue) { stage in
+                    ForEach(V3RuleStage.allCases, id: \.rawValue) { stage in
                         let stageRules = entries.filter { $0.stage == stage }
                         if !stageRules.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
@@ -566,7 +566,7 @@ private struct V22RuleEngineCard: View {
                                         }
                                         Spacer(minLength: 4)
                                         HStack(spacing: 2) {
-                                            ForEach(V22RuleMode.allCases, id: \.rawValue) { m in
+                                            ForEach(V3RuleMode.allCases, id: \.rawValue) { m in
                                                 let selected = (rule.mode == m)
                                                 Button {
                                                     onSetMode(rule.id, m)
@@ -585,7 +585,7 @@ private struct V22RuleEngineCard: View {
                                     }
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 3.5)
-                                    .background(V22Palette.canvasWell)
+                                    .background(V3Palette.canvasWell)
                                     .cornerRadius(4)
                                 }
                             }
@@ -601,9 +601,9 @@ private struct V22RuleEngineCard: View {
 
 /// Direct 60 FPS CALayer image view — renders into a dedicated child `CALayer` sublayer
 /// so AppKit's layer-backed NSView never overwrites or stalls `contents` on SwiftUI redraws.
-private struct V22LiveCALayerImageView: NSViewRepresentable {
-    let relay: V22PreviewLayerRelay
-    let channel: V22PreviewLayerRelay.Channel
+private struct V3LiveCALayerImageView: NSViewRepresentable {
+    let relay: V3PreviewLayerRelay
+    let channel: V3PreviewLayerRelay.Channel
     let pixelated: Bool
 
     final class LayerHostView: NSView {
@@ -653,11 +653,11 @@ private struct V22LiveCALayerImageView: NSViewRepresentable {
     }
 }
 
-struct V22PerceptionStripView: View {
-    let previewRelay: V22PreviewLayerRelay
+struct V3PerceptionStripView: View {
+    let previewRelay: V3PreviewLayerRelay
     let depthImage: CGImage?
     let semSegImage: CGImage?
-    let s1: V22S1Perception
+    let s1: V3S1Perception
     let traj5: [[Double]]
 
     private func detColor(_ cls: Int) -> Color {
@@ -668,7 +668,7 @@ struct V22PerceptionStripView: View {
         }
     }
 
-    private func detShortZh(_ det: V22DetBox) -> String {
+    private func detShortZh(_ det: V3DetBox) -> String {
         switch det.classIndex {
         case 0: return "車"
         case 1: return "人"
@@ -708,13 +708,13 @@ struct V22PerceptionStripView: View {
 
                 ZStack {
                     RoundedRectangle(cornerRadius: 5)
-                        .fill(V22Palette.canvasWell)
+                        .fill(V3Palette.canvasWell)
                     if depthImage == nil && livePreviewFPS == 0 {
                         Text("等待深度圖...")
                             .font(.system(size: 9))
                             .foregroundColor(.secondary)
                     }
-                    V22LiveCALayerImageView(relay: previewRelay, channel: .depth, pixelated: false)
+                    V3LiveCALayerImageView(relay: previewRelay, channel: .depth, pixelated: false)
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
@@ -726,9 +726,9 @@ struct V22PerceptionStripView: View {
                 )
 
                 HStack(spacing: 4) {
-                    V22ClearanceMiniBar(tag: "左", value: s1.depthClearanceLeft)
-                    V22ClearanceMiniBar(tag: "中", value: s1.depthClearanceCenter)
-                    V22ClearanceMiniBar(tag: "右", value: s1.depthClearanceRight)
+                    V3ClearanceMiniBar(tag: "左", value: s1.depthClearanceLeft)
+                    V3ClearanceMiniBar(tag: "中", value: s1.depthClearanceCenter)
+                    V3ClearanceMiniBar(tag: "右", value: s1.depthClearanceRight)
                 }
             }
             .padding(6)
@@ -752,14 +752,14 @@ struct V22PerceptionStripView: View {
 
                 ZStack {
                     RoundedRectangle(cornerRadius: 5)
-                        .fill(V22Palette.canvasWell)
+                        .fill(V3Palette.canvasWell)
                     ZStack {
                         if semSegImage == nil && livePreviewFPS == 0 {
                             Text("等待語意分割...")
                                 .font(.system(size: 9))
                                 .foregroundColor(.secondary)
                         }
-                        V22LiveCALayerImageView(relay: previewRelay, channel: .semSeg, pixelated: true)
+                        V3LiveCALayerImageView(relay: previewRelay, channel: .semSeg, pixelated: true)
 
                         // Live CenterNet Object Detection Boxes aligned 1:1 to 16:9 SemSeg image
                         GeometryReader { geo in
@@ -796,7 +796,7 @@ struct V22PerceptionStripView: View {
                         .stroke(Color.purple.opacity(0.24), lineWidth: 1)
                 )
 
-                V22RoadCenterBar(roadCenterX: s1.roadCenterX, hasRoad: s1.hasRoad)
+                V3RoadCenterBar(roadCenterX: s1.roadCenterX, hasRoad: s1.hasRoad)
             }
             .padding(6)
             .frame(maxWidth: .infinity)
@@ -806,7 +806,7 @@ struct V22PerceptionStripView: View {
 
             // 3. FSD Traj5 Future Trajectory + Detections Canvas
             VStack(alignment: .leading, spacing: 4) {
-                V22Traj5MiniCanvasView(
+                V3Traj5MiniCanvasView(
                     traj5: traj5,
                     nearestVehicle: s1.nearestVehicle,
                     detections: s1.detections,
@@ -857,14 +857,14 @@ struct V22PerceptionStripView: View {
     }
 }
 
-private struct V22PerceptionPreviewsCard: View {
+private struct V3PerceptionPreviewsCard: View {
     let depthImage: CGImage?
     let semSegImage: CGImage?
-    let s1: V22S1Perception
+    let s1: V3S1Perception
     let traj5: [[Double]]
 
     var body: some View {
-        V22CardContainer(accent: .cyan) {
+        V3CardContainer(accent: .cyan) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("👁️ 即時 ANE 感知預覽 (144×256 CPU LUT)")
@@ -879,13 +879,13 @@ private struct V22PerceptionPreviewsCard: View {
 
                 // 2-Column Preview Grid
                 HStack(alignment: .top, spacing: 8) {
-                    V22DepthPreviewColumn(
+                    V3DepthPreviewColumn(
                         image: depthImage,
                         leftClear: s1.depthClearanceLeft,
                         centerClear: s1.depthClearanceCenter,
                         rightClear: s1.depthClearanceRight
                     )
-                    V22SemSegPreviewColumn(
+                    V3SemSegPreviewColumn(
                         image: semSegImage,
                         roadCenterX: s1.roadCenterX,
                         hasRoad: s1.hasRoad,
@@ -895,10 +895,10 @@ private struct V22PerceptionPreviewsCard: View {
                 }
 
                 // Compact 8-class SemSeg Legend
-                V22SemSegLegendRow()
+                V3SemSegLegendRow()
 
                 // Compact FSD Traj5 Future Trajectory Mini-Canvas
-                V22Traj5MiniCanvasView(
+                V3Traj5MiniCanvasView(
                     traj5: traj5,
                     nearestVehicle: s1.nearestVehicle,
                     detections: s1.detections,
@@ -912,7 +912,7 @@ private struct V22PerceptionPreviewsCard: View {
     }
 }
 
-private struct V22DepthPreviewColumn: View {
+private struct V3DepthPreviewColumn: View {
     let image: CGImage?
     let leftClear: Double
     let centerClear: Double
@@ -930,7 +930,7 @@ private struct V22DepthPreviewColumn: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(V22Palette.canvasWell)
+                    .fill(V3Palette.canvasWell)
                 if let cg = image {
                     Image(decorative: cg, scale: 1.0)
                         .resizable()
@@ -956,16 +956,16 @@ private struct V22DepthPreviewColumn: View {
 
             // 3-Zone Clearance Bars (Left / Center / Right)
             HStack(spacing: 4) {
-                V22ClearanceMiniBar(tag: "左 L", value: leftClear)
-                V22ClearanceMiniBar(tag: "中 C", value: centerClear)
-                V22ClearanceMiniBar(tag: "右 R", value: rightClear)
+                V3ClearanceMiniBar(tag: "左 L", value: leftClear)
+                V3ClearanceMiniBar(tag: "中 C", value: centerClear)
+                V3ClearanceMiniBar(tag: "右 R", value: rightClear)
             }
         }
         .frame(maxWidth: .infinity)
     }
 }
 
-private struct V22ClearanceMiniBar: View {
+private struct V3ClearanceMiniBar: View {
     let tag: String
     let value: Double
 
@@ -1003,11 +1003,11 @@ private struct V22ClearanceMiniBar: View {
     }
 }
 
-private struct V22SemSegPreviewColumn: View {
+private struct V3SemSegPreviewColumn: View {
     let image: CGImage?
     let roadCenterX: Double
     let hasRoad: Bool
-    let nearestVehicle: V22DetBox?
+    let nearestVehicle: V3DetBox?
     let centerDepth: Double
 
     var body: some View {
@@ -1022,7 +1022,7 @@ private struct V22SemSegPreviewColumn: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(V22Palette.canvasWell)
+                    .fill(V3Palette.canvasWell)
                 if let cg = image {
                     Image(decorative: cg, scale: 1.0)
                         .resizable()
@@ -1047,7 +1047,7 @@ private struct V22SemSegPreviewColumn: View {
             )
 
             // RoadCenterX bar + Nearest Vehicle confidence/depth badge
-            V22RoadCenterBar(roadCenterX: roadCenterX, hasRoad: hasRoad)
+            V3RoadCenterBar(roadCenterX: roadCenterX, hasRoad: hasRoad)
 
             HStack(spacing: 4) {
                 if let veh = nearestVehicle {
@@ -1073,7 +1073,7 @@ private struct V22SemSegPreviewColumn: View {
     }
 }
 
-private struct V22RoadCenterBar: View {
+private struct V3RoadCenterBar: View {
     let roadCenterX: Double
     let hasRoad: Bool
 
@@ -1114,21 +1114,21 @@ private struct V22RoadCenterBar: View {
     }
 }
 
-private struct V22SemSegLegendRow: View {
+private struct V3SemSegLegendRow: View {
     var body: some View {
-        let names = V22S1Perception.semClassNames8
+        let names = V3S1Perception.semClassNames8
         HStack(spacing: 4) {
-            ForEach(0..<min(names.count, V22Palette.semClassColors.count), id: \.self) { idx in
+            ForEach(0..<min(names.count, V3Palette.semClassColors.count), id: \.self) { idx in
                 HStack(spacing: 2.5) {
                     Circle()
-                        .fill(V22Palette.semClassColors[idx])
+                        .fill(V3Palette.semClassColors[idx])
                         .frame(width: 6, height: 6)
-                    Text(idx < V22Palette.semClassShortZh.count ? V22Palette.semClassShortZh[idx] : names[idx])
+                    Text(idx < V3Palette.semClassShortZh.count ? V3Palette.semClassShortZh[idx] : names[idx])
                         .font(.system(size: 8.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
-                if idx < min(names.count, V22Palette.semClassColors.count) - 1 {
+                if idx < min(names.count, V3Palette.semClassColors.count) - 1 {
                     Spacer(minLength: 1)
                 }
             }
@@ -1140,10 +1140,10 @@ private struct V22SemSegLegendRow: View {
     }
 }
 
-private struct V22Traj5MiniCanvasView: View {
+private struct V3Traj5MiniCanvasView: View {
     let traj5: [[Double]]
-    let nearestVehicle: V22DetBox?
-    let detections: [V22DetBox]
+    let nearestVehicle: V3DetBox?
+    let detections: [V3DetBox]
     let roadCenterX: Double
     let hasRoad: Bool
     let hasGpsAux: Bool
@@ -1265,7 +1265,7 @@ private struct V22Traj5MiniCanvasView: View {
                 }
             }
             .frame(height: canvasHeight)
-            .background(V22Palette.canvasWell)
+            .background(V3Palette.canvasWell)
             .cornerRadius(6)
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
@@ -1277,14 +1277,14 @@ private struct V22Traj5MiniCanvasView: View {
 
 // MARK: - 3. S2 Intent Chain Panel
 
-private struct V22S2IntentChainCard: View {
-    let plan: V22S2PlanSnapshot
+private struct V3S2IntentChainCard: View {
+    let plan: V3S2PlanSnapshot
     let activeIntentBankKey: String
     @Binding var customGoalDraft: String
     @Binding var pausePlanEnabled: Bool
-    let pausePlanPhase: V22PauseToPlanPhase
+    let pausePlanPhase: V3PauseToPlanPhase
     @Binding var pausePlanGoalPrompt: String
-    let pausePlanSteps: [V22PausePlanStep]
+    let pausePlanSteps: [V3PausePlanStep]
     let activePauseStepIndex: Int
     let onSelectGoal: (String) -> Void
 
@@ -1297,7 +1297,7 @@ private struct V22S2IntentChainCard: View {
     ]
 
     var body: some View {
-        V22CardContainer(accent: .purple) {
+        V3CardContainer(accent: .purple) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("🧭 S2 意圖鏈面板 (Intent Chain)")
@@ -1368,7 +1368,7 @@ private struct V22S2IntentChainCard: View {
                         .font(.system(size: 10.0))
                 }
                 .padding(7)
-                .background(V22Palette.canvasWell)
+                .background(V3Palette.canvasWell)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(Color.purple.opacity(0.24), lineWidth: 0.8)
@@ -1396,7 +1396,7 @@ private struct V22S2IntentChainCard: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(plan.chain.enumerated()), id: \.element.id) { idx, node in
-                            V22IntentNodeCard(
+                            V3IntentNodeCard(
                                 node: node,
                                 index: idx,
                                 activeIndex: plan.activeIndex,
@@ -1444,11 +1444,11 @@ private struct V22S2IntentChainCard: View {
     }
 }
 
-private struct V22IntentNodeCard: View {
-    let node: V22IntentNode
+private struct V3IntentNodeCard: View {
+    let node: V3IntentNode
     let index: Int
     let activeIndex: Int
-    let lastProgress: V22IntentProgress
+    let lastProgress: V3IntentProgress
     let elapsedSec: Double
     let stallSec: Double
 
@@ -1544,8 +1544,8 @@ private struct V22IntentNodeCard: View {
 
 // MARK: - 4. S1 Perception Matrix (GameState-13 & QTE-4)
 
-private struct V22S1PerceptionMatrixCard: View {
-    let s1: V22S1Perception
+private struct V3S1PerceptionMatrixCard: View {
+    let s1: V3S1Perception
     let needsVLMMenuAssist: Bool
 
     private static let stateShortLabels: [String: String] = [
@@ -1567,7 +1567,7 @@ private struct V22S1PerceptionMatrixCard: View {
     var body: some View {
         let activeSet = Set(s1.activeStates)
 
-        V22CardContainer(accent: .cyan) {
+        V3CardContainer(accent: .cyan) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Text("🎯 S1 狀態感知 Top 3 (GameState & QTE)")
@@ -1655,7 +1655,7 @@ private struct V22S1PerceptionMatrixCard: View {
                 }
 
                 // Top-3 Highest Probability Game States (clean 3-column single row!)
-                let top3 = V22S1Perception.gameStateNames13.enumerated()
+                let top3 = V3S1Perception.gameStateNames13.enumerated()
                     .map { (idx, name) -> (key: String, zh: String, prob: Double, isActive: Bool) in
                         let p = idx < s1.stateProbs13.count ? max(0.0, min(1.0, s1.stateProbs13[idx])) : 0.0
                         let act = activeSet.contains(name) || p >= 0.50
@@ -1666,7 +1666,7 @@ private struct V22S1PerceptionMatrixCard: View {
 
                 HStack(spacing: 6) {
                     ForEach(Array(top3.enumerated()), id: \.offset) { rank, item in
-                        V22GameStateChip(
+                        V3GameStateChip(
                             rawKey: item.key,
                             shortZh: "#\(rank + 1) \(item.zh)",
                             probability: item.prob,
@@ -1681,7 +1681,7 @@ private struct V22S1PerceptionMatrixCard: View {
 
 // MARK: - 4b. VLM / LLM / Jev Output Card (Menu Reading, Strategic Reasoning, Local Jev)
 
-private struct V22VLMAndLLMOutputCard: View {
+private struct V3VLMAndLLMOutputCard: View {
     @ObservedObject var model: NativePS5StudioModel
     let needsVLMMenuAssist: Bool
 
@@ -1698,7 +1698,7 @@ private struct V22VLMAndLLMOutputCard: View {
         let vlmActive = needsVLMMenuAssist || model.isPausedForVLM || !model.pauseForVLMStatus.isEmpty
         let ocrPreview = model.lastANE.allOCRTexts.prefix(4).joined(separator: " | ")
 
-        V22CardContainer(accent: vlmActive ? .yellow : .purple) {
+        V3CardContainer(accent: vlmActive ? .yellow : .purple) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Text("💬 VLM / LLM / Jev 輸出（讀選單・戰略・語意）")
@@ -1762,7 +1762,7 @@ private struct V22VLMAndLLMOutputCard: View {
                 }
                 .padding(7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(V22Palette.canvasWell)
+                .background(V3Palette.canvasWell)
                 .cornerRadius(6)
 
                 // 2. LLM / Cloud Strategy Output
@@ -1805,7 +1805,7 @@ private struct V22VLMAndLLMOutputCard: View {
                 }
                 .padding(7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(V22Palette.canvasWell)
+                .background(V3Palette.canvasWell)
                 .cornerRadius(6)
 
                 // 3. Local Jev Output
@@ -1844,14 +1844,14 @@ private struct V22VLMAndLLMOutputCard: View {
                 }
                 .padding(7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(V22Palette.canvasWell)
+                .background(V3Palette.canvasWell)
                 .cornerRadius(6)
             }
         }
     }
 }
 
-private struct V22GameStateChip: View {
+private struct V3GameStateChip: View {
     let rawKey: String
     let shortZh: String
     let probability: Double
@@ -1911,9 +1911,9 @@ private struct V22GameStateChip: View {
 
 // MARK: - 5. S0 World Model Controls + DualSense Controller + 3-Layer Confidence + Hybrid FSM
 
-private struct V22S0ControlAndFSMCard: View {
+private struct V3S0ControlAndFSMCard: View {
     @ObservedObject var model: NativePS5StudioModel
-    let output: V22PipelineOutput
+    let output: V3PipelineOutput
 
     var body: some View {
         let s0 = output.s0
@@ -1933,7 +1933,7 @@ private struct V22S0ControlAndFSMCard: View {
             return ks
         }()
 
-        V22CardContainer(accent: output.safetyBrakeActive ? .red : .orange) {
+        V3CardContainer(accent: output.safetyBrakeActive ? .red : .orange) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("🎮 S0 混合 FSM 手把 · 3 層信心")
@@ -1967,13 +1967,13 @@ private struct V22S0ControlAndFSMCard: View {
 
                 // Dedicated Analog R2 油門 & L2 煞車 Progress Bars (Raw S0 purple tick vs Final FSM fill)
                 HStack(spacing: 10) {
-                    V22SingleTriggerBar(
+                    V3SingleTriggerBar(
                         title: "R2 油門",
                         rawValue: s0.rawR2,
                         finalValue: finalR2,
                         tint: .green
                     )
-                    V22SingleTriggerBar(
+                    V3SingleTriggerBar(
                         title: "L2 煞車",
                         rawValue: s0.rawL2,
                         finalValue: finalL2,
@@ -1984,7 +1984,7 @@ private struct V22S0ControlAndFSMCard: View {
                 Divider().background(Color.white.opacity(0.08))
 
                 // 3-Layer Confidence & Safety Gauges
-                V22ThreeLayerConfidenceSection(
+                V3ThreeLayerConfidenceSection(
                     riskProbCal: s0.riskProbCal,
                     stuckProb: s0.stuckProb,
                     actConf: s0.actConf,
@@ -1995,7 +1995,7 @@ private struct V22S0ControlAndFSMCard: View {
                 )
 
                 // Prominent FSM Status / Intervention Badge + Explanation
-                V22FSMStatusBanner(
+                V3FSMStatusBanner(
                     fsmOverride: output.fsmOverride,
                     humanTakeover: output.humanTakeover,
                     safetyBrakeActive: output.safetyBrakeActive,
@@ -2007,7 +2007,7 @@ private struct V22S0ControlAndFSMCard: View {
     }
 }
 
-private struct V22StickVectorDial: View {
+private struct V3StickVectorDial: View {
     let title: String
     let rawX: Double
     let rawY: Double
@@ -2028,7 +2028,7 @@ private struct V22StickVectorDial: View {
                 // Outer & inner rings
                 let outerRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
                 let innerRect = CGRect(x: center.x - radius * 0.5, y: center.y - radius * 0.5, width: radius, height: radius)
-                ctx.fill(Path(ellipseIn: outerRect), with: .color(V22Palette.canvasWell))
+                ctx.fill(Path(ellipseIn: outerRect), with: .color(V3Palette.canvasWell))
                 ctx.stroke(Path(ellipseIn: outerRect), with: .color(.white.opacity(0.22)), lineWidth: 1)
                 ctx.stroke(Path(ellipseIn: innerRect), with: .color(.white.opacity(0.09)), lineWidth: 0.8)
 
@@ -2069,7 +2069,7 @@ private struct V22StickVectorDial: View {
     }
 }
 
-private struct V22TriggerBarsColumn: View {
+private struct V3TriggerBarsColumn: View {
     let rawR2: Double
     let finalR2: Double
     let rawL2: Double
@@ -2077,13 +2077,13 @@ private struct V22TriggerBarsColumn: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            V22SingleTriggerBar(
+            V3SingleTriggerBar(
                 title: "R2 油門",
                 rawValue: rawR2,
                 finalValue: finalR2,
                 tint: .green
             )
-            V22SingleTriggerBar(
+            V3SingleTriggerBar(
                 title: "L2 煞車",
                 rawValue: rawL2,
                 finalValue: finalL2,
@@ -2094,7 +2094,7 @@ private struct V22TriggerBarsColumn: View {
     }
 }
 
-struct V22SingleTriggerBar: View {
+struct V3SingleTriggerBar: View {
     let title: String
     let rawValue: Double
     let finalValue: Double
@@ -2118,7 +2118,7 @@ struct V22SingleTriggerBar: View {
                 let w = geo.size.width
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(V22Palette.canvasWell)
+                        .fill(V3Palette.canvasWell)
                     RoundedRectangle(cornerRadius: 4)
                         .fill(tint.opacity(0.85))
                         .frame(width: max(clampedFinal > 0.01 ? 3 : 0, w * clampedFinal))
@@ -2138,7 +2138,7 @@ struct V22SingleTriggerBar: View {
     }
 }
 
-private struct V22ButtonProbBars10View: View {
+private struct V3ButtonProbBars10View: View {
     let probs10: [Double]
     let symbols10: [String]
     let names10: [String]
@@ -2174,7 +2174,7 @@ private struct V22ButtonProbBars10View: View {
                             let h = geo.size.height
                             ZStack(alignment: .bottom) {
                                 RoundedRectangle(cornerRadius: 3)
-                                    .fill(V22Palette.canvasWell)
+                                    .fill(V3Palette.canvasWell)
                                 RoundedRectangle(cornerRadius: 3)
                                     .fill(barColor)
                                     .frame(height: max(prob > 0.02 ? 2 : 0, h * prob))
@@ -2206,7 +2206,7 @@ private struct V22ButtonProbBars10View: View {
     }
 }
 
-struct V22ThreeLayerConfidenceSection: View {
+struct V3ThreeLayerConfidenceSection: View {
     let riskProbCal: Double
     let stuckProb: Double
     let actConf: Double
@@ -2218,7 +2218,7 @@ struct V22ThreeLayerConfidenceSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             // Layer 1: Calibrated Risk05
-            V22ConfidenceGaugeRow(
+            V3ConfidenceGaugeRow(
                 title: "Calibrated Risk05",
                 value: riskProbCal,
                 valueText: String(format: "%.0f%% (卡滯 %.0f%%)", riskProbCal * 100, stuckProb * 100),
@@ -2228,7 +2228,7 @@ struct V22ThreeLayerConfidenceSection: View {
             )
 
             // Layer 2: Action Confidence
-            V22ConfidenceGaugeRow(
+            V3ConfidenceGaugeRow(
                 title: "Action Confidence",
                 value: actConf,
                 valueText: String(format: "%.0f%%", actConf * 100),
@@ -2238,7 +2238,7 @@ struct V22ThreeLayerConfidenceSection: View {
             )
 
             // Layer 3: OOD World-Model Conf + latentRmse
-            V22ConfidenceGaugeRow(
+            V3ConfidenceGaugeRow(
                 title: "OOD World-Model Conf",
                 value: oodConf,
                 valueText: String(format: "%.0f%% · RMSE %.3f", oodConf * 100, latentRmse),
@@ -2250,7 +2250,7 @@ struct V22ThreeLayerConfidenceSection: View {
     }
 }
 
-private struct V22ConfidenceGaugeRow: View {
+private struct V3ConfidenceGaugeRow: View {
     let title: String
     let value: Double
     let valueText: String
@@ -2283,7 +2283,7 @@ private struct V22ConfidenceGaugeRow: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 3.5)
-                        .fill(V22Palette.canvasWell)
+                        .fill(V3Palette.canvasWell)
                     RoundedRectangle(cornerRadius: 3.5)
                         .fill(tint)
                         .frame(width: max(clamped > 0.01 ? 3 : 0, geo.size.width * clamped))
@@ -2298,7 +2298,7 @@ private struct V22ConfidenceGaugeRow: View {
     }
 }
 
-private struct V22FSMStatusBanner: View {
+private struct V3FSMStatusBanner: View {
     let fsmOverride: String
     let humanTakeover: Bool
     let safetyBrakeActive: Bool
@@ -2362,7 +2362,7 @@ private struct V22FSMStatusBanner: View {
 
 // MARK: - 6. RL / BC Rollout Recording & Data Collection Card
 
-private struct V22RolloutRecorderCard: View {
+private struct V3RolloutRecorderCard: View {
     let isRecording: Bool
     let recordedFrames: Int
     let humanTakeoverFrames: Int
@@ -2370,12 +2370,12 @@ private struct V22RolloutRecorderCard: View {
     let safetyBrakeFrames: Int
     let liveRewardProxy: Double
     let lastRunPath: String
-    let lastSummary: V22RolloutSummary?
+    let lastSummary: V3RolloutSummary?
     let onToggleRecording: () -> Void
 
     var body: some View {
         let durationSec = Double(recordedFrames) / 30.0
-        V22CardContainer(accent: isRecording ? .red : .blue) {
+        V3CardContainer(accent: isRecording ? .red : .blue) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("🎥 RL / BC 實機試跑錄影與資料收集")
@@ -2426,16 +2426,16 @@ private struct V22RolloutRecorderCard: View {
                     ],
                     spacing: 5
                 ) {
-                    V22CounterTile(label: "總幀數", value: "\(recordedFrames)", tint: .white)
-                    V22CounterTile(label: "人工接管", value: "\(humanTakeoverFrames)", tint: humanTakeoverFrames > 0 ? .orange : .secondary)
-                    V22CounterTile(label: "低信降速", value: "\(lowConfFrames)", tint: lowConfFrames > 0 ? .yellow : .secondary)
-                    V22CounterTile(label: "安全急煞", value: "\(safetyBrakeFrames)", tint: safetyBrakeFrames > 0 ? .red : .secondary)
-                    V22CounterTile(
+                    V3CounterTile(label: "總幀數", value: "\(recordedFrames)", tint: .white)
+                    V3CounterTile(label: "人工接管", value: "\(humanTakeoverFrames)", tint: humanTakeoverFrames > 0 ? .orange : .secondary)
+                    V3CounterTile(label: "低信降速", value: "\(lowConfFrames)", tint: lowConfFrames > 0 ? .yellow : .secondary)
+                    V3CounterTile(label: "安全急煞", value: "\(safetyBrakeFrames)", tint: safetyBrakeFrames > 0 ? .red : .secondary)
+                    V3CounterTile(
                         label: "即時 Reward",
                         value: String(format: "%+.2f", liveRewardProxy),
                         tint: liveRewardProxy >= 0 ? .mint : .orange
                     )
-                    V22CounterTile(
+                    V3CounterTile(
                         label: "均 Reward",
                         value: lastSummary.map { String(format: "%+.2f", $0.meanRewardProxy) } ?? "--",
                         tint: (lastSummary?.meanRewardProxy ?? 0) >= 0 ? .cyan : .orange
@@ -2477,7 +2477,7 @@ private struct V22RolloutRecorderCard: View {
                             .truncationMode(.head)
                     }
                     .padding(7)
-                    .background(V22Palette.canvasWell)
+                    .background(V3Palette.canvasWell)
                     .cornerRadius(6)
                 }
             }
@@ -2485,7 +2485,7 @@ private struct V22RolloutRecorderCard: View {
     }
 }
 
-private struct V22CounterTile: View {
+private struct V3CounterTile: View {
     let label: String
     let value: String
     let tint: Color
@@ -2505,7 +2505,7 @@ private struct V22CounterTile: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 7)
         .padding(.vertical, 5)
-        .background(V22Palette.canvasWell)
+        .background(V3Palette.canvasWell)
         .cornerRadius(6)
         .overlay(
             RoundedRectangle(cornerRadius: 6)

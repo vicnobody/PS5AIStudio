@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: - Item 1: Pause-to-Plan Structured Contracts
 
-public enum V22PauseToPlanPhase: String, Codable, Equatable, Sendable {
+public enum V3PauseToPlanPhase: String, Codable, Equatable, Sendable {
     case idle = "idle"
     case pausingGame = "pausing_game"
     case planningWithS2 = "planning_with_s2"
@@ -24,7 +24,7 @@ public enum V22PauseToPlanPhase: String, Codable, Equatable, Sendable {
 }
 
 /// Structured step generated during Pause-to-Plan (Item 1).
-public struct V22PausePlanStep: Codable, Equatable, Sendable, Identifiable {
+public struct V3PausePlanStep: Codable, Equatable, Sendable, Identifiable {
     public var id: Int { stepId }
     public let stepId: Int
     public let label: String
@@ -67,41 +67,41 @@ public struct V22PausePlanStep: Codable, Equatable, Sendable, Identifiable {
         "離開目前受限區域，移動到大馬路尋找並發動一輛載具，保持在車道上安全巡航並避開碰撞與警察"
 
     /// Reliable structured default/fallback chain derived from a user goal string when S2 VLM is offline or returns prose.
-    public static func defaultSteps(for goalPrompt: String) -> [V22PausePlanStep] {
+    public static func defaultSteps(for goalPrompt: String) -> [V3PausePlanStep] {
         let lower = goalPrompt.lowercased()
         if goalPrompt.contains("賣車") || goalPrompt.contains("噴漆") || goalPrompt.contains("烤漆")
             || lower.contains("sell") || lower.contains("spray") || lower.contains("steal_and_sell") {
             return [
-                V22PausePlanStep(stepId: 1, label: "搜尋附近車輛", intentPrompt: "scan_surroundings", targetClass: "vehicle", doneCondition: "nearest_vehicle_detected"),
-                V22PausePlanStep(stepId: 2, label: "貼近目標車門", intentPrompt: "approach_car", targetClass: "vehicle", doneCondition: "door_prompt_or_close"),
-                V22PausePlanStep(stepId: 3, label: "上車勾鎖點火", intentPrompt: "interact_unlock", targetClass: "vehicle", doneCondition: "in_vehicle == true"),
-                V22PausePlanStep(stepId: 4, label: "地圖標記噴漆店", intentPrompt: "mark_paynspray_map", targetClass: nil, doneCondition: "gps_active == true"),
-                V22PausePlanStep(stepId: 5, label: "沿路開往噴漆店", intentPrompt: "drive_to_paynspray", targetClass: "road", doneCondition: "arrived_spray_shop"),
-                V22PausePlanStep(stepId: 6, label: "噴漆店選單賣車", intentPrompt: "sell_car_menu", targetClass: nil, doneCondition: "vehicle_sold")
+                V3PausePlanStep(stepId: 1, label: "搜尋附近車輛", intentPrompt: "scan_surroundings", targetClass: "vehicle", doneCondition: "nearest_vehicle_detected"),
+                V3PausePlanStep(stepId: 2, label: "貼近目標車門", intentPrompt: "approach_car", targetClass: "vehicle", doneCondition: "door_prompt_or_close"),
+                V3PausePlanStep(stepId: 3, label: "上車勾鎖點火", intentPrompt: "interact_unlock", targetClass: "vehicle", doneCondition: "in_vehicle == true"),
+                V3PausePlanStep(stepId: 4, label: "地圖標記噴漆店", intentPrompt: "mark_paynspray_map", targetClass: nil, doneCondition: "gps_active == true"),
+                V3PausePlanStep(stepId: 5, label: "沿路開往噴漆店", intentPrompt: "drive_to_paynspray", targetClass: "road", doneCondition: "arrived_spray_shop"),
+                V3PausePlanStep(stepId: 6, label: "噴漆店選單賣車", intentPrompt: "sell_car_menu", targetClass: nil, doneCondition: "vehicle_sold")
             ]
         }
         if goalPrompt.contains("步行") || goalPrompt.contains("散步") || lower.contains("on_foot") {
             return [
-                V22PausePlanStep(stepId: 1, label: "離開受限區域", intentPrompt: "walk_explore", targetClass: "road", doneCondition: "on_road"),
-                V22PausePlanStep(stepId: 2, label: "環顧周遭環境", intentPrompt: "scan_surroundings", targetClass: nil, doneCondition: "scan_complete")
+                V3PausePlanStep(stepId: 1, label: "離開受限區域", intentPrompt: "walk_explore", targetClass: "road", doneCondition: "on_road"),
+                V3PausePlanStep(stepId: 2, label: "環顧周遭環境", intentPrompt: "scan_surroundings", targetClass: nil, doneCondition: "scan_complete")
             ]
         }
         if goalPrompt.contains("停車") || goalPrompt.contains("待命") || lower.contains("safe_stop") {
             return [
-                V22PausePlanStep(stepId: 1, label: "減速安全煞停", intentPrompt: "brake_stop", targetClass: nil, doneCondition: "speed < 0.7"),
-                V22PausePlanStep(stepId: 2, label: "原地安全待命", intentPrompt: "hold_position", targetClass: nil, doneCondition: "stopped")
+                V3PausePlanStep(stepId: 1, label: "減速安全煞停", intentPrompt: "brake_stop", targetClass: nil, doneCondition: "speed < 0.7"),
+                V3PausePlanStep(stepId: 2, label: "原地安全待命", intentPrompt: "hold_position", targetClass: nil, doneCondition: "stopped")
             ]
         }
         return [
-            V22PausePlanStep(stepId: 1, label: "離開受限區到大馬路", intentPrompt: "walk_explore", targetClass: "road", doneCondition: "road_visible == true"),
-            V22PausePlanStep(stepId: 2, label: "尋找並靠近車輛", intentPrompt: "approach_car", targetClass: "vehicle", doneCondition: "door_prompt_or_close"),
-            V22PausePlanStep(stepId: 3, label: "上車並點火發動", intentPrompt: "interact_unlock", targetClass: "vehicle", doneCondition: "in_vehicle == true"),
-            V22PausePlanStep(stepId: 4, label: "沿道路安全巡航", intentPrompt: "drive_straight", targetClass: "road", doneCondition: "speed > threshold")
+            V3PausePlanStep(stepId: 1, label: "離開受限區到大馬路", intentPrompt: "walk_explore", targetClass: "road", doneCondition: "road_visible == true"),
+            V3PausePlanStep(stepId: 2, label: "尋找並靠近車輛", intentPrompt: "approach_car", targetClass: "vehicle", doneCondition: "door_prompt_or_close"),
+            V3PausePlanStep(stepId: 3, label: "上車並點火發動", intentPrompt: "interact_unlock", targetClass: "vehicle", doneCondition: "in_vehicle == true"),
+            V3PausePlanStep(stepId: 4, label: "沿道路安全巡航", intentPrompt: "drive_straight", targetClass: "road", doneCondition: "speed > threshold")
         ]
     }
 
     /// Parses S2 JSON array/object response (`{"steps":[...]}` or `[...]`) safely with fallback.
-    public static func parseFromJSONText(_ rawText: String, fallbackGoal: String) -> [V22PausePlanStep] {
+    public static func parseFromJSONText(_ rawText: String, fallbackGoal: String) -> [V3PausePlanStep] {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return defaultSteps(for: fallbackGoal) }
 
@@ -119,10 +119,10 @@ public struct V22PausePlanStep: Codable, Equatable, Sendable, Identifiable {
         guard let data = candidateJSON.data(using: .utf8) else {
             return defaultSteps(for: fallbackGoal)
         }
-        if let arr = try? JSONDecoder().decode([V22PausePlanStep].self, from: data), !arr.isEmpty {
+        if let arr = try? JSONDecoder().decode([V3PausePlanStep].self, from: data), !arr.isEmpty {
             return arr
         }
-        struct Wrapper: Decodable { let steps: [V22PausePlanStep]? }
+        struct Wrapper: Decodable { let steps: [V3PausePlanStep]? }
         if let wrapped = try? JSONDecoder().decode(Wrapper.self, from: data), let arr = wrapped.steps, !arr.isEmpty {
             return arr
         }
@@ -132,7 +132,7 @@ public struct V22PausePlanStep: Codable, Equatable, Sendable, Identifiable {
 
 // MARK: - Item 5: Unified V3 Telemetry Snapshot (0% GPU, <0.12ms CPU)
 
-public struct V22V3TelemetrySnapshot: Codable, Equatable, Sendable {
+public struct V3TelemetrySnapshot: Codable, Equatable, Sendable {
     public let frameId: UInt64
     public let dtSec: Double
     // Item 2: Bidirectional Latent Watchdog
@@ -167,7 +167,7 @@ public struct V22V3TelemetrySnapshot: Codable, Equatable, Sendable {
         return "OK"
     }
 
-    public static let empty = V22V3TelemetrySnapshot(
+    public static let empty = V3TelemetrySnapshot(
         frameId: 0,
         dtSec: 0.016,
         zDelta: 0.0,
@@ -192,7 +192,7 @@ public struct V22V3TelemetrySnapshot: Codable, Equatable, Sendable {
     )
 }
 
-// MARK: - Item 2: Bidirectional Latent Watchdog (`V22LatentWatchdog`, <0.04ms CPU)
+// MARK: - Item 2: Bidirectional Latent Watchdog (`V3LatentWatchdog`, <0.04ms CPU)
 
 /// Pure-CPU bidirectional latent-space watchdog operating on spatial-mean-pooled 64-D `z_wm` & `z_next_pred`:
 /// 1. `BAD_INPUT_STALL`: commanding movement (`|LY|>0.35 || |LX|>0.35 || R2>0.35`) while `zDelta` stays flat and
@@ -200,7 +200,7 @@ public struct V22V3TelemetrySnapshot: Codable, Equatable, Sendable {
 /// 2. `HIGH_SURPRISE_OOD`: one-step `zSurprise > mean + 3.0 * std` (excluding dropped frames `dt > 0.2s` & menus).
 /// 3. `LATENT_CYCLE_LOOP` (`badLoop`): 30-slot ring (0.5s stride = 15s); `cosSim > 0.96` with snapshots 3s..15s ago
 ///    accumulated > 4 hits while moving.
-public struct V22LatentWatchdog: Sendable {
+public struct V3LatentWatchdog: Sendable {
     public struct Output: Sendable {
         public let zDelta: Float
         public let zSurprise: Float
@@ -218,7 +218,7 @@ public struct V22LatentWatchdog: Sendable {
     private var prevZPool: [Float]? = nil
     private var prevPredPool: [Float]? = nil
     private var prevPredTs: TimeInterval = 0
-    private var prevS1State: V22S1State = .unknown
+    private var prevS1State: V3S1State = .unknown
 
     private var stallAccumSec: Double = 0.0
     private var highSurpriseUntilTs: TimeInterval = 0.0
@@ -283,7 +283,7 @@ public struct V22LatentWatchdog: Sendable {
         commandedLy: Double,
         commandedR2: Double,
         motionEma: Double,
-        s1State: V22S1State
+        s1State: V3S1State
     ) -> Output {
         let zPool = Self.spatialMeanPool64(from: zFlat)
         let zNorm = Self.l2Normalize(zPool)
@@ -414,7 +414,7 @@ public struct V22LatentWatchdog: Sendable {
     }
 }
 
-// MARK: - Item 3: Camera Spin Loop & Top-Down 45° Pitch Guard (`V22CameraPoseGuard`, <0.04ms CPU)
+// MARK: - Item 3: Camera Spin Loop & Top-Down 45° Pitch Guard (`V3CameraPoseGuard`, <0.04ms CPU)
 
 /// Pure-CPU geometry & camera-spin guard:
 /// 1. `CAMERA_SPIN_LOOP`: tracks 3.0s signed `∑(rx_norm * dt)`; if `|cumRX| > 1.8` without real forward progress,
@@ -425,7 +425,7 @@ public struct V22LatentWatchdog: Sendable {
 ///    - `horizonScore` (max vertical first-derivative magnitude of row-median disparity)
 ///    When `minimapVisible && skyTopFrac < 0.05 && depthVertRatio < 1.30` for >= 1.5s, injects smooth `RY` lift (0.45,
 ///    max 1.2s, cooldown 4.0s) and stops immediately once flat view returns (`skyTopFrac > 0.12 || depthVertRatio > 1.45`).
-public struct V22CameraPoseGuard: Sendable {
+public struct V3CameraPoseGuard: Sendable {
     public struct GeometryMetrics: Sendable {
         public let skyTopFrac: Float
         public let depthVertRatio: Float
@@ -583,7 +583,7 @@ public struct V22CameraPoseGuard: Sendable {
         motionEma: Double,
         badLoop: Bool,
         minimapVisible: Bool,
-        s1State: V22S1State,
+        s1State: V3S1State,
         invertPitchY: Bool,
         nowTs: TimeInterval,
         dtSec: Double
@@ -661,7 +661,7 @@ public struct V22CameraPoseGuard: Sendable {
     }
 }
 
-// MARK: - Item 4: 32-Slot Egocentric Short-Term Object Memory Pool (`V22ObjectMemoryPool32`, <0.02ms CPU)
+// MARK: - Item 4: 32-Slot Egocentric Short-Term Object Memory Pool (`V3ObjectMemoryPool32`, <0.02ms CPU)
 
 /// Pure-CPU V3-contract-aligned 32-slot egocentric object memory pool:
 /// - Each slot stores 32 Floats:
@@ -671,7 +671,7 @@ public struct V22CameraPoseGuard: Sendable {
 /// - Writes Top-3 detections (>0.35 conf, strictly excluding minimap `cx<0.24 && cy>0.72`) every 0.5s with NMS merge
 ///   (`< 12°` & `|Δdepth| < 0.15`).
 /// - Compensates camera yaw rotation (`O(32)`) every frame and expires slots > 10.0s.
-public struct V22ObjectMemoryPool32: Sendable {
+public struct V3ObjectMemoryPool32: Sendable {
     public struct QueryResult: Sendable, Equatable {
         public let found: Bool
         public let bearingDeg: Float
@@ -755,7 +755,7 @@ public struct V22ObjectMemoryPool32: Sendable {
 
     /// Writes Top-3 detections (conf > 0.35, excluding minimap `cx < 0.24 && cy > 0.72`) every 0.5s with NMS merge.
     public mutating func ingestIfDue(
-        detections: [V22DetBox],
+        detections: [V3DetBox],
         depthArr: MLMultiArray?,
         zFlat: [Float16],
         camPitchEst: Float,
@@ -1040,7 +1040,7 @@ public struct V3RuntimeWatchdogK1K5: Sendable {
         nowTs: TimeInterval,
         dtSec: Double,
         isDuplicateFrame: Bool,
-        s1State: V22S1State,
+        s1State: V3S1State,
         motionEma: Double,
         zDelta: Float,
         waterFrac: Double,

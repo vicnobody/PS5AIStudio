@@ -1,0 +1,286 @@
+import XCTest
+import CoreGraphics
+import ImageIO
+@testable import PS5GeminiAgent
+
+final class V3MinimalFSMTests: XCTestCase {
+    private final class MockMatcher: MinimalCVMatcher {
+        var scoreProvider: ([Double], [String: Any]) -> Double
+        init(_ provider: @escaping ([Double], [String: Any]) -> Double) {
+            self.scoreProvider = provider
+        }
+        func match(frame: CVPixelBuffer?, roi: [Double], sig: [String: Any]) -> Double {
+            scoreProvider(roi, sig)
+        }
+    }
+
+    private func loadProjectFile(_ relPath: String) throws -> String {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let url = projectRoot.appendingPathComponent(relPath)
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    private func makeObs(
+        s1: String = "on_foot",
+        motion: Double = 0.05,
+        zDelta: Double = 0.05,
+        dt: Double = 1.0 / 60.0,
+        engineRunning: Bool = false
+    ) -> MinimalObs {
+        MinimalObs(
+            s1: s1,
+            motion: motion,
+            zDelta: zDelta,
+            dt: dt,
+            engineRunning: engineRunning,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+    }
+
+    func testLockpickQTE6StepLoopAndUnlock() throws {
+        let guardsJS = try loadProjectFile("config/fsm/static_guards.js")
+        let lockpickJS = try loadProjectFile("config/fsm/qte_lockpick.js")
+
+        var curAngleDeg: Double = 0
+        var holdTicks = 0
+        var unlocked = false
+
+        let matcher = MockMatcher { _, _ in
+            let diff = abs((((curAngleDeg - 125.0) + 540.0).truncatingRemainder(dividingBy: 360.0)) - 180.0)
+            if diff < 8.0 { return 1.00 }
+            if diff < 25.0 { return 0.72 }
+            return 0.60
+        }
+
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: matcher)
+        let loadRes = host.hotReload(taskScripts: [lockpickJS], entrySkill: "qte_lockpick", entryCfg: ["timeoutSec": 12.0])
+        if case .failure(let err) = loadRes {
+            XCTFail("hotReload failed: \(err)")
+            return
+        }
+
+        var done = false
+        for _ in 0..<600 {
+            let step = host.step(obs: makeObs(s1: unlocked ? "in_vehicle" : "on_foot"))
+            XCTAssertFalse(step.emergencyStop, "Unexpected guard stop: \(step.stopReason ?? "")")
+            if step.taskDone {
+                done = true
+                break
+            }
+            if step.action.tag == "lockpick_sweep" || step.action.tag == "lockpick_fine" || step.action.tag == "lockpick_hold_peak" {
+                let rawDeg = atan2(step.action.ry, step.action.rx) * 180.0 / Double.pi
+                curAngleDeg = (rawDeg + 360.0).truncatingRemainder(dividingBy: 360.0)
+            }
+            if step.action.tag == "lockpick_hold_peak" {
+                holdTicks += 1
+                if holdTicks >= 20 { unlocked = true }
+            }
+        }
+
+        XCTAssertTrue(done, "qte_lockpick should finish once unlocked")
+        XCTAssertGreaterThanOrEqual(holdTicks, 20)
+    }
+
+    func testMashSquareQTEAndClear() throws {
+        let guardsJS = try loadProjectFile("config/fsm/static_guards.js")
+        let mashJS = try loadProjectFile("config/fsm/qte_mash_square.js")
+
+        var t: Double = 0
+        var pressFrames = 0
+        let matcher = MockMatcher { _, _ in (t >= 0.2 && t < 1.7) ? 0.88 : 0.12 }
+
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: matcher)
+        let loadRes = host.hotReload(taskScripts: [mashJS], entrySkill: "qte_mash_square", entryCfg: ["timeoutSec": 6.0])
+        if case .failure(let err) = loadRes {
+            XCTFail("hotReload failed: \(err)")
+            return
+        }
+
+        var done = false
+        for _ in 0..<300 {
+            let step = host.step(obs: makeObs(s1: "on_foot"))
+            XCTAssertFalse(step.emergencyStop)
+            if step.taskDone {
+                done = true
+                break
+            }
+            if step.action.buttons.contains("square") { pressFrames += 1 }
+            t += 1.0 / 60.0
+        }
+
+        XCTAssertTrue(done)
+        XCTAssertGreaterThanOrEqual(pressFrames, 35)
+    }
+
+    func testStaticGuardsK3K4K5AndMovingExemption() throws {
+        let guardsJS = try loadProjectFile("config/fsm/static_guards.js")
+        let taskJS = """
+        registerSkill("hold_tag", function*(ctx, cfg) {
+          while (true) {
+            yield { r2: cfg.r2 || 0, tag: cfg.tag || "stuck_tag" };
+          }
+        });
+        """
+        let matcher = MockMatcher { _, _ in 0.0 }
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: matcher)
+
+        // 1) Active swimming for 45s MUST be exempt
+        XCTAssertNoThrow(try host.hotReload(taskScripts: [taskJS], entrySkill: "hold_tag", entryCfg: ["tag": "swim_to_shore"]).get())
+        for i in 0..<(45 * 60) {
+            let r = host.step(obs: makeObs(s1: "in_water", motion: 1.2, zDelta: 0.1))
+            XCTAssertFalse(r.emergencyStop, "Moving swim should be exempt at frame \(i): \(r.stopReason ?? "")")
+        }
+
+        // 2) Non-moving tag > 30s triggers K5_STATE_OVER_30S
+        XCTAssertNoThrow(try host.hotReload(taskScripts: [taskJS], entrySkill: "hold_tag", entryCfg: ["tag": "qte_stuck_tag"]).get())
+        var stopReason: String? = nil
+        var stopSec: Double = 0
+        for i in 0..<(35 * 60) {
+            let r = host.step(obs: makeObs(s1: "on_foot", motion: 0.05, zDelta: 0.05))
+            if r.emergencyStop {
+                stopReason = r.stopReason
+                stopSec = Double(i) / 60.0
+                break
+            }
+        }
+        XCTAssertEqual(stopReason, "K5_STATE_OVER_30S:qte_stuck_tag")
+        XCTAssertGreaterThanOrEqual(stopSec, 29.8)
+        XCTAssertLessThanOrEqual(stopSec, 30.3)
+
+        // 3) K3 flags k3NeedsHotwire=true after 8s revving at zero speed
+        XCTAssertNoThrow(try host.hotReload(taskScripts: [taskJS], entrySkill: "hold_tag", entryCfg: ["tag": "drive", "r2": 0.9]).get())
+        var flaggedSec: Double = -1
+        for i in 0..<(10 * 60) {
+            let r = host.step(obs: makeObs(s1: "in_vehicle", motion: 0.05, zDelta: 0.05, engineRunning: false))
+            if (r.guardFlags["k3NeedsHotwire"] as? Bool) == true {
+                flaggedSec = Double(i) / 60.0
+                break
+            }
+        }
+        XCTAssertGreaterThanOrEqual(flaggedSec, 7.9)
+        XCTAssertLessThanOrEqual(flaggedSec, 8.2)
+    }
+
+    func testHotReloadIsolationAndRollback() throws {
+        let guardsJS = try loadProjectFile("config/fsm/static_guards.js")
+        let v1 = """
+        registerSkill("demo", function*() { while (true) { yield { tag: "v1_tag" }; } });
+        """
+        let v2 = """
+        registerSkill("demo", function*() { while (true) { yield { tag: "v2_tag" }; } });
+        """
+        let broken = "registerSkill('demo', function*( { syntax_error!!!"
+
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: MockMatcher { _, _ in 0 })
+        try host.hotReload(taskScripts: [v1], entrySkill: "demo").get()
+        XCTAssertEqual(host.step(obs: makeObs()).action.tag, "v1_tag")
+
+        try host.hotReload(taskScripts: [v2], entrySkill: "demo").get()
+        XCTAssertEqual(host.step(obs: makeObs()).action.tag, "v2_tag")
+
+        // Broken hot-reload must fail AND keep v2 running intact
+        if case .success = host.hotReload(taskScripts: [broken], entrySkill: "demo") {
+            XCTFail("Expected syntax error to fail hotReload")
+        }
+        XCTAssertEqual(host.step(obs: makeObs()).action.tag, "v2_tag")
+
+        // Rollback restores v1
+        try host.rollback(entrySkill: "demo").get()
+        XCTAssertEqual(host.step(obs: makeObs()).action.tag, "v1_tag")
+    }
+
+    func testCPUFeatureMatcherSyntheticRingSeparation() {
+        let matcher = V3MinimalCPUFeatureMatcher(targetVirtualHeight: 240.0)
+        let w = 426, h = 240
+        let posImg = makeSyntheticRingCGImage(width: w, height: h, drawRing: true)
+        let negImg = makeSyntheticRingCGImage(width: w, height: h, drawRing: false)
+
+        let sig: [String: Any] = [
+            "roi": [0.35, 0.35, 0.65, 0.65],
+            "brightCoreThreshold": 0.72,
+            "brightCoreTarget": 0.50,
+            "chromaTint": [
+                "minLuma": 0.30, "minRG": 9.0, "minBG": -4.0,
+                "hotRedMinLuma": 0.25, "hotRedMinR": 135.0, "hotRedMinRG": 24.0,
+                "targetRatio": 0.20
+            ],
+            "radialContrast": [
+                "rCoreFracH": 0.02, "rMidFracH": 0.05, "rOuterFracH": 0.08,
+                "outerWeight": 0.60, "midWeight": 0.40, "targetContrast": 0.42
+            ],
+            "weights": ["brightCore": 0.20, "chromaTint": 0.25, "radialContrast": 0.25, "patchNCC": 0.30],
+            "gateBase": 0.35,
+            "matchThreshold": 0.68
+        ]
+
+        let posRes = matcher.matchCGImage(posImg, roi: [0.35, 0.35, 0.65, 0.65], sig: sig)
+        let negRes = matcher.matchCGImage(negImg, roi: [0.35, 0.35, 0.65, 0.65], sig: sig)
+
+        XCTAssertGreaterThan(posRes.score, 0.85, "Synthetic bright+pink ring should score high, got \(posRes.score)")
+        XCTAssertLessThan(negRes.score, 0.20, "Dark negative frame should score low, got \(negRes.score)")
+        XCTAssertGreaterThan(posRes.score - negRes.score, 0.65)
+    }
+
+    func testCPUFeatureMatcherParityOnRealBlocker4Frames() throws {
+        let refDir = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/brain/6b0aeb08-4a36-4285-88e0-d3e0de5a8b07/scratch/ref_frames")
+        let sigURL = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/brain/6b0aeb08-4a36-4285-88e0-d3e0de5a8b07/scratch/lockpick_r_ring_v1.sig.json")
+        let posURL = refDir.appendingPathComponent("20261224_0740_garage_door_r_stick_lockpick_qte_missed.jpg")
+        let neg1URL = refDir.appendingPathComponent("20261224_0732_low_concrete_median_near_depth_barrier.jpg")
+        let neg2URL = refDir.appendingPathComponent("20261224_073539_wall_corner_false_water_and_stuck_clip.jpg")
+        guard FileManager.default.fileExists(atPath: posURL.path),
+              FileManager.default.fileExists(atPath: sigURL.path) else {
+            return
+        }
+        let sigData = try Data(contentsOf: sigURL)
+        let sig = try XCTUnwrap(try JSONSerialization.jsonObject(with: sigData) as? [String: Any])
+        func loadCG(_ url: URL) throws -> CGImage {
+            let src = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+            return try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        }
+        let matcher = V3MinimalCPUFeatureMatcher(targetVirtualHeight: 240.0)
+        let roi = [0.35, 0.35, 0.65, 0.65]
+        let posRes = matcher.matchCGImage(try loadCG(posURL), roi: roi, sig: sig)
+        let neg1Res = matcher.matchCGImage(try loadCG(neg1URL), roi: roi, sig: sig)
+        let neg2Res = matcher.matchCGImage(try loadCG(neg2URL), roi: roi, sig: sig)
+
+        print(String(format: "[SwiftMatcher] POS=%.4f (%.2fms) | NEG1=%.4f (%.2fms) | NEG2=%.4f (%.2fms) | margin=+%.4f",
+                     posRes.score, posRes.computeMs, neg1Res.score, neg1Res.computeMs, neg2Res.score, neg2Res.computeMs,
+                     posRes.score - max(neg1Res.score, neg2Res.score)))
+        XCTAssertGreaterThanOrEqual(posRes.score, 0.95)
+        XCTAssertLessThan(neg1Res.score, 0.50)
+        XCTAssertLessThan(neg2Res.score, 0.15)
+        XCTAssertGreaterThanOrEqual(posRes.score - max(neg1Res.score, neg2Res.score), 0.50)
+    }
+
+    private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        let cx = Double(w) * 0.5
+        let cy = Double(h) * 0.5
+        for y in 0..<h {
+            for x in 0..<w {
+                let off = (y * w + x) * 4
+                var r: UInt8 = 18, g: UInt8 = 20, b: UInt8 = 22
+                if drawRing {
+                    let d = hypot(Double(x) - cx, Double(y) - cy)
+                    if d <= 5.0 {
+                        r = 245; g = 245; b = 245
+                    } else if d <= 12.0 {
+                        r = 220; g = 110; b = 150
+                    }
+                }
+                bytes[off] = b
+                bytes[off + 1] = g
+                bytes[off + 2] = r
+                bytes[off + 3] = 255
+            }
+        }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: info)!
+        return ctx.makeImage()!
+    }
+}

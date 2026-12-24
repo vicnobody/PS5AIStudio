@@ -27,14 +27,12 @@ fi
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 rm -f "$APP_BUNDLE/Contents/MacOS/PS5AIStudioLauncher"
+find "$APP_BUNDLE/Contents/MacOS" -maxdepth 1 -name '*.cstemp' -delete
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/PS5GeminiAgent"
 if [[ -f "$PROJECT_DIR/assets/AppIcon.icns" ]]; then
   cp "$PROJECT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
-if [[ -f "$PROJECT_DIR/web/dashboard.html" ]]; then
-  mkdir -p "$APP_BUNDLE/Contents/Resources/web"
-  cp "$PROJECT_DIR/web/dashboard.html" "$APP_BUNDLE/Contents/Resources/web/dashboard.html"
-fi
+rm -rf "$APP_BUNDLE/Contents/Resources/web"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -81,8 +79,14 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 EOF
 
 SIGN_ID="-"
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "PS5StudioLocalSign"; then
-  SIGN_ID="PS5StudioLocalSign"
+TRUSTED_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"PS5StudioLocalSign"/{h=$2} END{print h}')"
+if [[ -n "$TRUSTED_HASH" ]]; then
+  SIGN_ID="$TRUSTED_HASH"
+else
+  LOCAL_HASH="$(security find-identity -p codesigning 2>/dev/null | awk '/"PS5StudioLocalSign"/{h=$2} END{print h}')"
+  if [[ -n "$LOCAL_HASH" ]]; then
+    SIGN_ID="$LOCAL_HASH"
+  fi
 fi
 
 codesign --force --deep --sign "$SIGN_ID" --identifier com.hsucw.ps5aistudio "$APP_BUNDLE"

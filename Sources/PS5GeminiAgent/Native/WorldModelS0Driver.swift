@@ -143,8 +143,10 @@ public final class WorldModelS0Driver: @unchecked Sendable {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let base = URL(fileURLWithPath: projectDir)
-                .appendingPathComponent("world_model_v1/phase2/coreml_p2", isDirectory: true)
+            let projURL = URL(fileURLWithPath: projectDir)
+            let preferredBase = projURL.appendingPathComponent("world_model/phase2/coreml_p2", isDirectory: true)
+            let legacyBase = projURL.appendingPathComponent("world_model_v1/phase2/coreml_p2", isDirectory: true)
+            let base = FileManager.default.fileExists(atPath: preferredBase.path) ? preferredBase : legacyBase
             let encURL = base.appendingPathComponent("phase15_exp_d_encoder.mlmodelc", isDirectory: true)
             let polURL = base.appendingPathComponent("phase2_world_model_cplus.mlmodelc", isDirectory: true)
             let bankURL = base.appendingPathComponent("intent_bank_clip512.json", isDirectory: false)

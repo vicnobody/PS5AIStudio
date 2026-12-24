@@ -1321,8 +1321,8 @@ struct CompactThreeBarXPUPanel: View {
         if lane == "ANE" {
             let segMax = summary.segments.map(\.callsPer60f).max() ?? 0.0
             if segMax >= 0.5 { return segMax }
-            let v22Hz = model.computeProfiler.blockStat("v22_wm").hz
-            if v22Hz >= 0.5 { return v22Hz }
+            let v3Hz = model.computeProfiler.blockStat("v3_wm").hz
+            if v3Hz >= 0.5 { return v3Hz }
             return sampler.snapshot.aneHz
         } else if lane == "GPU" {
             if let h264 = summary.segments.first(where: { $0.task.lowercased().contains("h.264") }) {

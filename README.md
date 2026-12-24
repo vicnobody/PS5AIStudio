@@ -1,19 +1,28 @@
 # PS5 AI Studio (`PS5AIStudio`)
 
-Native macOS (Apple Silicon) **PS5 Remote Play + Real-Time Local/Cloud AI Gameplay & BEV World-Modeling Studio** built in Swift.
+Native macOS (Apple Silicon) **PS5 Remote Play + Real-Time CoreML ANE V3 World Model + Dual-Slot JS FSM + Public Web Controller Studio** built in Swift.
 
-Directly embeds `libchiaki` + Apple `VideoToolbox` zero-copy 60 FPS H.264 decoding + `GameController.framework` DualSense passthrough, running a 3-lane **CPU / GPU / Apple Neural Engine (ANE)** perception & decision pipeline:
+Directly embeds `libchiaki` + Apple `VideoToolbox` zero-copy 60 FPS H.264 decoding + `GameController.framework` DualSense passthrough, combining neural world modeling on the Apple Neural Engine (ANE) with deterministic sub-millisecond reflex control.
 
-- **⚡ 60 Hz System 0 Reflex & BEV World Model** — Real-time Bird's-Eye-View (BEV) occupancy map, ego-compensated moving/static vehicle tracking, depth corridor steering, TTC collision avoidance, stair/vault/wall traversability, and double-tap `R3` camera recentering.
-- **🧠 Dedicated Apple Silicon ANE + GPU Perception** —
-  - `DepthAnythingV2SmallF16` on **ANE** (3D road/obstacle depth)
-  - `YOLO11n` / `YOLO26n` on **GPU** (80-class vehicle/pedestrian detection)
-  - `FastViT-T8` on **ANE** (vehicle subtype classification + Ego World Memory)
-  - `MobileCLIP-S0` on **ANE** (5-tile fixed-keyword semantic awareness)
-  - Local **MLX VLM** (`local_d1/server.py`, menu-only gated so GPU stays free during gameplay)
-- **☁️ Cloud Gemini Action Macro Planner** (`gemini-2.5-flash`) — high-level strategy & cloud debug loop.
-- **🎮 Physical DualSense Passthrough & 🎓 Manual-Stop Training Recorder** — zero-latency DualSense play, auto-takeover, 30 FPS H.264 + 19-dim DualSense recording, and LeRobot v3.0 export.
-- **🌐 Built-in Live Web Dashboard & 0-Second BEV Hot-Tuning** (`http://127.0.0.1:8766`) — real-time MJPEG stream, BEV snapshot API, live `config/bev_tuning.json` sliders, and self-test endpoints.
+---
+
+## V3 Architecture Overview
+
+1. **Native macOS Swift App (`Sources/`)**
+   - Zero-copy `libchiaki` + `VideoToolbox` 60 FPS H.264 decode & 60 Hz DualSense TX with instant physical-controller human takeover.
+   - Embedded native LAN HTTP server (`http://127.0.0.1:8766`) serving live H.264/MJPEG video, clean `/api/frame.jpg`, V3 telemetry, and controller endpoints.
+2. **CoreML ANE V3 World Model (`world_model/`)**
+   - `VisionV3_ConvNeXtFemto` (CoreML ANE): 288×512 multi-task perception (depth clearance L/C/R, road/semseg, object detection, 13-class S1 game state, QTE detection, `z_wm` latent).
+   - `WorldModelV3_EgoMemory_RoPE` (CoreML ANE): 32-frame RoPE causal memory ring + CLIP intent embedding predicting continuous DualSense actions, 5-step trajectory, calibrated collision risk, stuck probability, and OOD confidence.
+   - Training/evaluation pipeline (`world_model/v3_pipeline/`), 6-stage live audit & 10s clip triage (`world_model/v3_live_audit/`), and showcase (`world_model/v3_showcase_site/`).
+3. **Minimal Core v0.1 Dual-Slot JS FSM (`V3MinimalFSMHost` + `config/fsm/`)**
+   - `JavaScriptCore`-hosted 60 Hz hot-loadable FSM with two isolated slots: persistent static guards (`config/fsm/static_guards.js`) and dynamic QTE/task scripts (`config/fsm/qte_lockpick.js`, `config/fsm/qte_mash_square.js`).
+   - Backed by `V3MinimalCPUFeatureMatcher` (<0.3 ms CPU, 0% GPU) and offline signature extraction (`world_model/v3_live_audit/extract_feature_sig.py`).
+4. **Public Web Controller API (`/api/control` & `/help`) + Standalone Web Gateway**
+   - Self-documenting HTTP API on `http://127.0.0.1:8766`: `/help`, `/help/status`, `/help/fsm`, `/help/control`, `/api/control`, and `/api/v3/*` (`status`, `config`, `rules`, `goal`, `depth.jpg`, `semseg.jpg`, `record/start`, `record/stop`).
+   - Decoupled FastAPI Web Gateway (`scripts/ps5_web_gateway.py`, port `8767`) providing a responsive control UI, live decision tree, WebCodecs 60 FPS video, and V3 hard-example tagging.
+5. **Auxiliary Perception & Planning (Optional)**
+   - CoreML ANE/GPU perception (`DepthAnythingV2SmallF16`, `YOLO11n`/`YOLO26n`, `FastViT-T8`, `MobileCLIP-S0`), local menu-gated MLX VLM (`local_d1/server.py`), and Cloud Gemini planner.
 
 ---
 
@@ -22,19 +31,19 @@ Directly embeds `libchiaki` + Apple `VideoToolbox` zero-copy 60 FPS H.264 decodi
 - **macOS 14.0+** on **Apple Silicon (M1 / M2 / M3 / M4)**
 - **Xcode Command Line Tools** (`xcode-select --install`)
 - **Homebrew** ([brew.sh](https://brew.sh))
-- **PS5 paired once with `chiaki-ng`** on your LAN (PS5 AI Studio reads credentials automatically from Chiaki's local macOS config; no secrets are stored in this repo)
+- **PS5 paired once with `chiaki-ng`** on your LAN (PS5 AI Studio reads credentials from Chiaki's local macOS config; no secrets are stored in this repo)
 
 ---
 
 ## One-Command Quick Start（新手一鍵安裝）
 
-Clone the repository and run `./scripts/setup.sh`. It automatically installs Homebrew dependencies, compiles `libchiaki`, downloads **all CoreML + MLX AI models**, builds the **Release** app bundle, and runs diagnostics:
+Clone the repository and run `./scripts/setup.sh`. It automatically installs Homebrew dependencies, compiles `libchiaki`, downloads **CoreML + MLX AI models**, builds the **Release** app bundle, and runs diagnostics:
 
 ```bash
 git clone https://github.com/vicnobody/PS5AIStudio.git
 cd PS5AIStudio
 
-# 1. One-command full setup (Homebrew + libchiaki + ALL AI models + Release build + Doctor check)
+# 1. One-command full setup (Homebrew + libchiaki + AI models + Release build + Doctor check)
 ./scripts/setup.sh
 
 # (Optional) CoreML models only without the ~500MB local MLX VLM:
@@ -45,15 +54,17 @@ cd PS5AIStudio
 
 # 3. Launch PS5 AI Studio
 open "dist/PS5 AI Studio.app"
+
+# 4. (Optional) Start the standalone Web Gateway UI on http://127.0.0.1:8767
+./scripts/start_public_web.sh
 ```
 
-Web Dashboard & Live Tuning UI: **`http://127.0.0.1:8766`**
+- Native App HTTP & Public Controller API: **`http://127.0.0.1:8766`** (see **`/help`**)
+- Standalone Web Gateway UI: **`http://127.0.0.1:8767`**
 
 ---
 
 ## Installing / Updating Individual AI Models
-
-You can also install or re-download any AI model individually at any time:
 
 ```bash
 ./scripts/install_models.sh all          # All CoreML + Local MLX VLM
@@ -65,44 +76,38 @@ You can also install or re-download any AI model individually at any time:
 ./scripts/install_models.sh jev          # Local MLX VLM (LiquidAI/d1-omni-600M-MLX-8bit)
 ```
 
-| Model | Engine | Purpose | Source |
-|---|---|---|---|
-| `DepthAnythingV2SmallF16` | CoreML ANE | 3D depth map & obstacle corridor | `apple/coreml-depth-anything-v2-small` |
-| `yolo11n` (or `yolo26n`) | CoreML GPU | Real-time 80-class object detection | HuggingFace / Ultralytics |
-| `FastViTT8F16` | CoreML ANE | Vehicle subtype classification | `apple/coreml-fastvit-t8` |
-| `mobileclip_s0_image` | CoreML ANE | 5-tile semantic keyword matching | `apple/coreml-mobileclip` |
-| `mobileclip_s0_gta6_prompts.json` | Included in repo | Precomputed 18-concept embeddings | `models/mobileclip_s0_gta6_prompts.json` |
-| `d1-omni-600M-MLX-8bit` | Apple MLX (Menu-only) | Local VLM menu/scene reasoning | `LiquidAI/d1-omni-600M-MLX-8bit` |
-
 ---
 
-## Debugging & Self-Diagnostics（除錯與自我檢測）
+## Live API, Auditing & Self-Diagnostics（除錯與實機驗證）
 
 ### 1. One-Command Environment & Runtime Doctor
-Run this anytime something fails to build, a model is missing, or the app won't connect:
-
 ```bash
 ./scripts/doctor.sh
 ```
 
-It checks Apple Silicon/Swift, Homebrew libraries, `vendor/lib/libchiaki_all.a`, `.env`, Chiaki PS5 pairing, every CoreML/MLX model, live HTTP endpoints (`8766`), and recent macOS crash reports (`~/Library/Logs/DiagnosticReports/PS5GeminiAgent-*.ips`).
-
-### 2. Live HTTP Debug Endpoints (while App is running on port `8766`)
+### 2. Live HTTP & Public Controller API (port `8766`)
 ```bash
-# Overall runtime status (streaming FPS, Depth Hz, VLM state, active policy)
-curl -s http://127.0.0.1:8766/api/status | python3 -m json.tool
+# Self-documenting API index (status, FSM hot-reload, DualSense /api/control, V3 routes)
+curl -s http://127.0.0.1:8766/help
+curl -s http://127.0.0.1:8766/help/control
+curl -s http://127.0.0.1:8766/help/fsm
 
-# Run built-in perception & policy self-tests (Tracking/Flow, Traversability, MobileCLIP, PolicyArbiter, etc.)
-curl -s http://127.0.0.1:8766/api/perception_selftest | python3 -m json.tool
-
-# Inspect live BEV World Model snapshot
-curl -s http://127.0.0.1:8766/api/bev_snapshot | python3 -m json.tool
-
-# Hot-tune BEV parameters without restarting the app
-curl -s http://127.0.0.1:8766/api/bev_tuning | python3 -m json.tool
+# V3 World Model live status, config, rules & clean raw frame
+curl -s http://127.0.0.1:8766/api/v3/status | python3 -m json.tool
+curl -s http://127.0.0.1:8766/api/v3/rules  | python3 -m json.tool
+curl -s http://127.0.0.1:8766/api/status   | python3 -m json.tool
 ```
 
-### 3. Build, Deploy & Automated Tests
+### 3. V3 Live Audit & 10-Second Clip Triage
+```bash
+# 6-stage live audit & zero-hallucination evidence verifier
+local_d1/.venv/bin/python world_model/v3_live_audit/run_v3_6stage_audit.py --self-test
+
+# 10-second clean clip capture & hard-example triage
+local_d1/.venv/bin/python world_model/v3_live_audit/capture_10s_clip.py --self-test
+```
+
+### 4. Build, Deploy & Automated Tests
 ```bash
 # Build Release binary (always use Release for real-time 60 FPS performance)
 swift build -c release --disable-sandbox
@@ -110,48 +115,62 @@ swift build -c release --disable-sandbox
 # Package & codesign .app bundle
 ./scripts/deploy_app.sh
 
-# Run Swift unit tests
+# Run Swift unit tests (including V3 Minimal FSM tests)
 swift test --disable-sandbox
 
 # Run full offline verification suite
 ./scripts/run_all_tests.sh
 ```
 
-### 4. Common Troubleshooting
+### 5. Common Troubleshooting
 - **Build fails with missing `libchiaki_all.a` or headers**: Run `./scripts/build_chiaki_vendor.sh`.
-- **No PS5 detected on LAN**: Pair your PS5 once with `chiaki-ng` on the same Mac so Chiaki writes its local credentials plist, and allow macOS Local Network permission for `PS5 AI Studio`.
-- **Web dashboard says `dashboard.html` missing**: Ensure `web/dashboard.html` exists in the repo root (or set `PS5_STUDIO_ROOT` in `.env` if launching `.app` from outside the repo).
+- **No PS5 detected on LAN**: Pair your PS5 once with `chiaki-ng` on the same Mac so Chiaki writes its local credentials plist, and grant macOS Local Network permission to `PS5 AI Studio`.
 - **App crashed**: Run `./scripts/doctor.sh` to locate the latest `.ips` crash report in `~/Library/Logs/DiagnosticReports/`.
 
 ---
 
-## Project Structure
+## Repository Layout
 
 ```text
 ├── Package.swift
 ├── Sources/
 │   ├── CLibChiaki/                # C bridge wrapping libchiaki (WoL, 60 FPS H.264, DualSense TX)
 │   └── PS5GeminiAgent/
+│       ├── Native/                # NativeChiakiSession, WorldModelV3Pipeline, V3RuleEngine,
+│       │                          # V3MinimalFSMHost, V3MinimalCPUFeatureMatcher,
+│       │                          # NativeLANWebServer (/api/v3/*), WebControllerAPI (/api/control, /help)
 │       ├── AI/                    # Cloud Gemini Macro Planner & Decisions clients
-│       ├── Contracts/             # BEVRenderSnapshot, WorldStateSnapshot, BEVTuningStore (0s hot-reload)
-│       ├── Policies/              # CameraRecenterPolicy, PolicyArbiter
-│       ├── Native/                # NativeStudioView, NativeChiakiSession, ANEPerceptor,
-│       │                          # HorizonDepthSemBEVEngine, OccupancyBEVMapper, FSDPerceptionEngine,
-│       │                          # MultiTileVisionEncoder, VehicleLabelAndWorldMemory, TrackingAndFlow
+│       ├── Contracts/             # WorldStateSnapshot, BEVRenderSnapshot, BEVTuningStore
+│       ├── Policies/              # PolicyArbiter, CameraRecenterPolicy
 │       ├── Config/                # AppConfig, GameSkill, Keymap, TelemetryDatabase
 │       └── MCP/                   # Stdio JSON-RPC 2.0 MCP Server
-├── Tests/PS5GeminiAgentTests/     # Swift Testing unit tests
-├── web/dashboard.html             # Hot-reloadable live Web UI & BEV tuner
-├── config/                        # Game skill packs & bev_tuning.json
+├── Tests/PS5GeminiAgentTests/     # Swift unit tests (including V3MinimalFSMTests)
+├── world_model/
+│   ├── v3_pipeline/               # V3 dataset curation, training, evaluation & CoreML ANE benchmark
+│   ├── v3_live_audit/             # 6-stage live audit, 10s clip triage & QTE feature signature extractor
+│   ├── v3_showcase_site/          # Interactive V3 research showcase
+│   └── legacy_v1_v2/              # Historical Phase 1 / 1.5 / GCP V2 scripts & bundles
+├── config/
+│   ├── fsm/                       # Minimal Core v0.1 JS FSM scripts (static_guards, qte_lockpick, qte_mash_square)
+│   ├── skills/                    # Game skill packs
+│   ├── v3_rules.json              # V3 runtime rule configuration
+│   └── bev_tuning.json            # Hot-reloadable BEV tuning parameters
 ├── scripts/
+│   ├── ps5_web_gateway.py         # Standalone FastAPI Web Gateway (port 8767)
 │   ├── setup.sh                   # One-command new-user bootstrap
-│   ├── doctor.sh                  # One-command environment, model & runtime diagnostics
+│   ├── doctor.sh                  # Environment, model & runtime diagnostics
 │   ├── build_chiaki_vendor.sh     # Automated libchiaki static library builder
 │   ├── install_models.sh          # Unified CoreML + MLX AI model installer
 │   ├── deploy_app.sh              # Release .app packager & codesigner
-│   └── run_all_tests.sh           # Offline verification suite
-├── local_d1/server.py             # Local Apple MLX VLM server (menu-only gated)
-└── lerobot_ps5/act_server.py      # Apple MPS 30Hz LeRobot ACT inference server
+│   ├── start_public_web.sh        # Launch standalone Web Gateway
+│   ├── run_all_tests.sh           # Offline verification suite
+│   └── verification/              # Deterministic physics & golden-frame verification scripts
+├── local_d1/                      # Local Apple MLX VLM server (menu-only gated) & Python venv
+├── models/                        # CoreML ANE/GPU weights & MobileCLIP prompt embeddings
+├── assets/                        # App icon & UI assets
+├── data/                          # Static sample & curriculum data
+├── docs/                          # V3 research papers, design docs, worklogs & tuning roadmaps
+└── archive/                       # Legacy prototypes (e2e_driver, eval_studio, lerobot_ps5, policy_studio)
 ```
 
 ## License

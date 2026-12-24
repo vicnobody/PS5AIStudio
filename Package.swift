@@ -39,8 +39,11 @@ let package = Package(
                 .linkedFramework("GameController"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("JavaScriptCore"),
+                .linkedFramework("Accelerate"),
                 .linkedLibrary("z"),
                 .unsafeFlags([
+                    "-Xlinker", "-dead_strip",
                     "vendor/lib/libchiaki_all.a",
                     "-L/opt/homebrew/opt/openssl@3/lib",
                     "-lssl", "-lcrypto",

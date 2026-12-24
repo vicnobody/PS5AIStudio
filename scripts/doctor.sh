@@ -59,7 +59,7 @@ else
   warn "No Chiaki PS5 pairing config found (pair your PS5 once using chiaki-ng)"
 fi
 
-[[ -f "$PROJECT_DIR/web/dashboard.html" ]] && ok "web/dashboard.html present" || fail "Missing web/dashboard.html"
+[[ -f "$PROJECT_DIR/scripts/ps5_web_gateway.py" ]] && ok "scripts/ps5_web_gateway.py present" || fail "Missing scripts/ps5_web_gateway.py"
 [[ -f "$PROJECT_DIR/config/bev_tuning.json" ]] && ok "config/bev_tuning.json present" || warn "config/bev_tuning.json missing (defaults will be used)"
 
 echo ""

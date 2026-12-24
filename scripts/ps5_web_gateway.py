@@ -35,7 +35,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 HARD_EXAMPLES_DIR = Path(
     os.environ.get(
         "PS5_V3_HARD_EXAMPLES_DIR",
-        str(PROJECT_ROOT / "world_model_v1" / "v3_hard_examples"),
+        str(PROJECT_ROOT / "world_model" / "v3_hard_examples"),
     )
 )
 HARD_EXAMPLES_FRAMES_DIR = HARD_EXAMPLES_DIR / "frames"
@@ -179,21 +179,24 @@ def _build_chain(d: Dict[str, Any]) -> Dict[str, Any]:
 
 def _build_v22_tree(d: Dict[str, Any], v22: Dict[str, Any]) -> Dict[str, Any]:
     bs = d.get("blockStats") or {}
-    def bstat(key: str) -> tuple[float, int]:
-        st = bs.get(key) or {}
-        return (round(float(st.get("hz") or 0.0), 1), int(st.get("count") or 0))
+    def bstat(*keys: str) -> tuple[float, int]:
+        for key in keys:
+            st = bs.get(key)
+            if st:
+                return (round(float(st.get("hz") or 0.0), 1), int(st.get("count") or 0))
+        return (0.0, 0)
 
     vid_hz, vid_cnt = bstat("video")
     if vid_hz <= 0 and (d.get("videoFPS") or 0) > 0:
         vid_hz = float(d.get("videoFPS") or 0)
-    vis_hz, vis_cnt = bstat("v22_vision")
-    s1_hz, s1_cnt = bstat("v22_s1")
-    s2_hz, s2_cnt = bstat("v22_s2")
-    wm_hz, wm_cnt = bstat("v22_wm")
-    fsm_hz, fsm_cnt = bstat("v22_fsm")
-    qte_hz, qte_cnt = bstat("v22_qte")
-    brk_hz, brk_cnt = bstat("v22_brake")
-    vlm_hz, vlm_cnt = bstat("v22_vlm")
+    vis_hz, vis_cnt = bstat("v3_vision", "v22_vision")
+    s1_hz, s1_cnt = bstat("v3_s1", "v22_s1")
+    s2_hz, s2_cnt = bstat("v3_s2", "v22_s2")
+    wm_hz, wm_cnt = bstat("v3_wm", "v22_wm")
+    fsm_hz, fsm_cnt = bstat("v3_fsm", "v22_fsm")
+    qte_hz, qte_cnt = bstat("v3_qte", "v22_qte")
+    brk_hz, brk_cnt = bstat("v3_brake", "v22_brake")
+    vlm_hz, vlm_cnt = bstat("v3_vlm", "v22_vlm")
     drv_hz, drv_cnt = bstat("br_driving")
     foot_hz, foot_cnt = bstat("br_onfoot")
     hum_hz, hum_cnt = bstat("br_human")
@@ -829,7 +832,7 @@ async def api_tree() -> JSONResponse:
         raw = dict(_cached_raw)
     if raw.get("enginePreset") == "local-world-model-v2" and _client is not None:
         try:
-            r = await _client.get(f"{UPSTREAM}/api/v22/status", timeout=1.2)
+            r = await _client.get(f"{UPSTREAM}/api/v3/status", timeout=1.2)
             if r.status_code == 200:
                 payload = _build_v22_tree(raw, r.json())
                 return JSONResponse(payload, headers={"Cache-Control": "no-store"})
@@ -929,11 +932,12 @@ async def api_depth_jpg() -> Response:
         return Response(content=b"", status_code=204, media_type="image/jpeg")
 
 
+@app.get("/api/v3/status")
 @app.get("/api/v22/status")
-async def api_v22_status() -> Response:
+async def api_v3_status() -> Response:
     assert _client is not None
     try:
-        r = await _client.get(f"{UPSTREAM}/api/v22/status", timeout=1.8)
+        r = await _client.get(f"{UPSTREAM}/api/v3/status", timeout=1.8)
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -944,11 +948,12 @@ async def api_v22_status() -> Response:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
+@app.get("/api/v3/depth.jpg")
 @app.get("/api/v22/depth.jpg")
-async def api_v22_depth_jpg() -> Response:
+async def api_v3_depth_jpg() -> Response:
     assert _client is not None
     try:
-        r = await _client.get(f"{UPSTREAM}/api/v22/depth.jpg", timeout=1.5)
+        r = await _client.get(f"{UPSTREAM}/api/v3/depth.jpg", timeout=1.5)
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -959,11 +964,12 @@ async def api_v22_depth_jpg() -> Response:
         return Response(content=b"", status_code=204, media_type="image/jpeg")
 
 
+@app.get("/api/v3/semseg.jpg")
 @app.get("/api/v22/semseg.jpg")
-async def api_v22_semseg_jpg() -> Response:
+async def api_v3_semseg_jpg() -> Response:
     assert _client is not None
     try:
-        r = await _client.get(f"{UPSTREAM}/api/v22/semseg.jpg", timeout=1.5)
+        r = await _client.get(f"{UPSTREAM}/api/v3/semseg.jpg", timeout=1.5)
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -989,13 +995,14 @@ async def api_frame_jpg() -> Response:
         return Response(content=b"", status_code=204, media_type="image/jpeg")
 
 
+@app.post("/api/v3/goal")
 @app.post("/api/v22/goal")
-async def api_v22_goal(request: Request) -> Response:
+async def api_v3_goal(request: Request) -> Response:
     body = await request.body()
     assert _client is not None
     try:
         r = await _client.post(
-            f"{UPSTREAM}/api/v22/goal",
+            f"{UPSTREAM}/api/v3/goal",
             content=body,
             headers={"Content-Type": "application/json"},
             timeout=3.0,
@@ -1005,13 +1012,25 @@ async def api_v22_goal(request: Request) -> Response:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
+@app.get("/api/v3/config")
+@app.get("/api/v22/config")
+async def api_v3_config_get() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v3/config", timeout=2.5)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.post("/api/v3/config")
 @app.post("/api/v22/config")
-async def api_v22_config(request: Request) -> Response:
+async def api_v3_config(request: Request) -> Response:
     body = await request.body()
     assert _client is not None
     try:
         r = await _client.post(
-            f"{UPSTREAM}/api/v22/config",
+            f"{UPSTREAM}/api/v3/config",
             content=body,
             headers={"Content-Type": "application/json"},
             timeout=3.0,
@@ -1021,12 +1040,13 @@ async def api_v22_config(request: Request) -> Response:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
+@app.post("/api/v3/record/start")
 @app.post("/api/v22/record/start")
-async def api_v22_record_start() -> Response:
+async def api_v3_record_start() -> Response:
     assert _client is not None
     try:
         r = await _client.post(
-            f"{UPSTREAM}/api/v22/record/start",
+            f"{UPSTREAM}/api/v3/record/start",
             content=b"{}",
             headers={"Content-Type": "application/json"},
             timeout=5.0,
@@ -1036,12 +1056,13 @@ async def api_v22_record_start() -> Response:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
+@app.post("/api/v3/record/stop")
 @app.post("/api/v22/record/stop")
-async def api_v22_record_stop() -> Response:
+async def api_v3_record_stop() -> Response:
     assert _client is not None
     try:
         r = await _client.post(
-            f"{UPSTREAM}/api/v22/record/stop",
+            f"{UPSTREAM}/api/v3/record/stop",
             content=b"{}",
             headers={"Content-Type": "application/json"},
             timeout=8.0,
@@ -1051,23 +1072,25 @@ async def api_v22_record_stop() -> Response:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
+@app.get("/api/v3/rules")
 @app.get("/api/v22/rules")
-async def api_v22_rules_get() -> Response:
+async def api_v3_rules_get() -> Response:
     assert _client is not None
     try:
-        r = await _client.get(f"{UPSTREAM}/api/v22/rules", timeout=2.5)
+        r = await _client.get(f"{UPSTREAM}/api/v3/rules", timeout=2.5)
         return Response(content=r.content, status_code=r.status_code, media_type="application/json")
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
+@app.post("/api/v3/rules")
 @app.post("/api/v22/rules")
-async def api_v22_rules_post(request: Request) -> Response:
+async def api_v3_rules_post(request: Request) -> Response:
     body = await request.body()
     assert _client is not None
     try:
         r = await _client.post(
-            f"{UPSTREAM}/api/v22/rules",
+            f"{UPSTREAM}/api/v3/rules",
             content=body,
             headers={"Content-Type": "application/json"},
             timeout=3.0,
@@ -1139,7 +1162,7 @@ async def api_v3_hard_example(request: Request) -> JSONResponse:
     # 2. Fetch live V3 status snapshot (best-effort)
     status_snap: Dict[str, Any] = {}
     try:
-        sr = await _client.get(f"{UPSTREAM}/api/v22/status", timeout=2.0)
+        sr = await _client.get(f"{UPSTREAM}/api/v3/status", timeout=2.0)
         if sr.status_code == 200:
             status_snap = sr.json()
     except Exception:
@@ -2743,7 +2766,7 @@ async function toggleV3Config(key) {
   syncV3ConfigUI({ ...lastV22Data, [key]: nextVal });
   const msg = document.getElementById('txtV3CfgMsg');
   try {
-    const r = await fetch('/api/v22/config', {
+    const r = await fetch('/api/v3/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ [key]: nextVal })
@@ -2753,7 +2776,7 @@ async function toggleV3Config(key) {
       if (msg) { msg.textContent = `✅ ${key}=${nextVal}`; msg.style.color = '#86efac'; }
       pollV22Models();
     } else {
-      if (msg) { msg.textContent = `⚠️ /api/v22/config HTTP ${r.status}`; msg.style.color = '#fbbf24'; }
+      if (msg) { msg.textContent = `⚠️ /api/v3/config HTTP ${r.status}`; msg.style.color = '#fbbf24'; }
     }
   } catch (e) {
     if (msg) { msg.textContent = `❌ 設定失敗: ${e}`; msg.style.color = '#f87171'; }
@@ -2761,7 +2784,7 @@ async function toggleV3Config(key) {
 }
 
 async function toggleV3Recording() {
-  const ep = v3ConfigState.recording ? '/api/v22/record/stop' : '/api/v22/record/start';
+  const ep = v3ConfigState.recording ? '/api/v3/record/stop' : '/api/v3/record/start';
   const msg = document.getElementById('txtV3CfgMsg');
   try {
     const r = await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -2960,7 +2983,7 @@ function drawModelTrajCanvas(d) {
 function renderV22Models(d) {
   if (!d || !d.ok) return;
   lastV22Data = d;
-  const isV22 = d.isV22Mode !== false;
+  const isV22 = (d.isV3Mode ?? d.isV22Mode) !== false;
   const v22El = document.getElementById('v22Panel');
   const v1El = document.getElementById('v1Panel');
   if (v22El) v22El.style.display = isV22 ? 'flex' : 'none';
@@ -3166,8 +3189,8 @@ function refreshV22Img(imgId, phId, url) {
 }
 
 function startV22ImgLoops() {
-  refreshV22Img('iV22Depth', 'phV22Depth', '/api/v22/depth.jpg');
-  refreshV22Img('iV22Sem', 'phV22Sem', '/api/v22/semseg.jpg');
+  refreshV22Img('iV22Depth', 'phV22Depth', '/api/v3/depth.jpg');
+  refreshV22Img('iV22Sem', 'phV22Sem', '/api/v3/semseg.jpg');
 }
 
 function stopV22ImgLoops() {
@@ -3179,7 +3202,7 @@ async function pollV22Models() {
   if (v22Busy || document.hidden || curTab !== 'models') return;
   v22Busy = true;
   try {
-    const r = await fetch('/api/v22/status', { cache: 'no-store' });
+    const r = await fetch('/api/v3/status', { cache: 'no-store' });
     if (r.ok) renderV22Models(await r.json());
   } catch (_) {
   } finally {
@@ -4036,7 +4059,7 @@ async function saveMergedGoal() {
   const g = (document.getElementById('inGoal')?.value || '').trim();
   if (!g) return;
   if (lite.enginePreset === 'local-world-model-v2') {
-    await fetch('/api/v22/goal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ goal: g }) }).catch(() => {});
+    await fetch('/api/v3/goal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ goal: g }) }).catch(() => {});
   } else {
     await act('set_goals', { longTermGoal: g, shortTermGoal: g });
   }

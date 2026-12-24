@@ -229,8 +229,8 @@ public struct NativeStudioView: View {
 
     public var body: some View {
         let isPureTraining = (studioMode == 1)
-        let isV22Mode = (model.enginePreset == .localWorldModelV2)
-        let showLeftStage = isPureTraining || (studioMode == 0 && isV22Mode)
+        let isV3Mode = (model.enginePreset == .localWorldModelV2)
+        let showLeftStage = isPureTraining || (studioMode == 0 && isV3Mode)
         VStack(spacing: 0) {
             topBar
             Divider().background(Color.white.opacity(0.10))
@@ -245,12 +245,12 @@ public struct NativeStudioView: View {
                             .allowsHitTesting(showLeftStage)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 0)
-                                    .stroke((model.isRecordingEpisode || (isV22Mode && model.isV22RolloutRecording)) ? Color.red : Color.clear,
-                                            lineWidth: (model.isRecordingEpisode || (isV22Mode && model.isV22RolloutRecording)) ? 3 : 0)
+                                    .stroke((model.isRecordingEpisode || (isV3Mode && model.isV3RolloutRecording)) ? Color.red : Color.clear,
+                                            lineWidth: (model.isRecordingEpisode || (isV3Mode && model.isV3RolloutRecording)) ? 3 : 0)
                                     .allowsHitTesting(false)
                             )
 
-                        if studioMode == 0 && !isV22Mode {
+                        if studioMode == 0 && !isV3Mode {
                             JevDebugInspectorSheet(
                                 model: model,
                                 onExport: { _ = model.exportJevDebugToTmp() },
@@ -262,9 +262,9 @@ public struct NativeStudioView: View {
                     }
                 }
                 if !isPureTraining {
-                    if isV22Mode {
+                    if isV3Mode {
                         Divider().background(Color.white.opacity(0.14))
-                        WorldModelV22DashboardView(model: model)
+                        WorldModelV3DashboardView(model: model)
                             .frame(width: 480)
                             .transition(.move(edge: .trailing))
                     } else if isSidebarVisible {
@@ -410,7 +410,7 @@ public struct NativeStudioView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             // Status light: Cyan = VLM tuning/map search, Amber/Orange = AI playing, Green = PS5 connected idle, Gray = disconnected
-            let vlmTuningActive = model.mapSearchState.isRunning || model.v22VLMAssistInFlight
+            let vlmTuningActive = model.mapSearchState.isRunning || model.v3VLMAssistInFlight
             let aiEffectivelyActive = model.isAIRunning || vlmTuningActive
             HStack(spacing: 7) {
                 Circle()
@@ -1180,13 +1180,13 @@ public struct NativeStudioView: View {
 
     private var leftStage: some View {
         let isPureTraining = (studioMode == 1)
-        let isV22Mode = (model.enginePreset == .localWorldModelV2)
-        let isVideoActive = isPureTraining || (studioMode == 0 && isV22Mode)
+        let isV3Mode = (model.enginePreset == .localWorldModelV2)
+        let isVideoActive = isPureTraining || (studioMode == 0 && isV3Mode)
         return VStack(spacing: 0) {
             ZStack {
                 HardwareVideoLayerView(decoder: model.decoder, isActive: isVideoActive)
 
-                if !isPureTraining && !isV22Mode && showDrivingLaneHUD && model.isConnected && !model.isPausedForVLM && model.activeBranch != .menuOCR {
+                if !isPureTraining && !isV3Mode && showDrivingLaneHUD && model.isConnected && !model.isPausedForVLM && model.activeBranch != .menuOCR {
                     DrivingHUDLaneOverlayView(model: model, alwaysShowInDebug: true)
                 }
 
@@ -1262,20 +1262,20 @@ public struct NativeStudioView: View {
             if isPureTraining {
                 // Pure Training Mode: Full-width horizontal workspace dock at bottom (ZERO DualSense/Jev clutter, ZERO background AI!)
                 trainingBottomBar
-            } else if isV22Mode {
+            } else if isV3Mode {
                 // 1. Horizontal 3-Column ANE Perception Strip (Direct 60 FPS CALayer Depth | SemSeg+CenterNet Det | FSD Traj5)
-                V22PerceptionStripView(
-                    previewRelay: model.worldModelV22.previewRelay,
-                    depthImage: model.v22DepthPreview,
-                    semSegImage: model.v22SemSegPreview,
-                    s1: model.v22Output.s1,
-                    traj5: model.v22Output.s0.traj5
+                V3PerceptionStripView(
+                    previewRelay: model.worldModelV3.previewRelay,
+                    depthImage: model.v3DepthPreview,
+                    semSegImage: model.v3SemSegPreview,
+                    s1: model.v3Output.s1,
+                    traj5: model.v3Output.s0.traj5
                 )
 
                 // 2. V2.2 Cockpit Bottom Dock:
                 // Left Half  = Compact 3-Bar xPU (CPU/GPU/ANE with % @FPS) + Action Confidence (ActC / Risk05 / OOD / FSM)
                 // Right Half = Interactive DualSense Controller + R2 油門 / L2 煞車 Analog Progress Bars
-                v22BottomCockpitDock
+                v3BottomCockpitDock
             } else {
                 // DualSense Controller (with Hold-and-Drag L/R Analog Sticks + L2/R2) + Jev Probability Bar
                 // Fixed height prevents dynamic Jev text/answers from resizing the video layer above (no vertical jitter).
@@ -1300,8 +1300,8 @@ public struct NativeStudioView: View {
         }
     }
 
-    private var v22BottomCockpitDock: some View {
-        let out = model.v22Output
+    private var v3BottomCockpitDock: some View {
+        let out = model.v3Output
         let s0 = out.s0
         let finalR2 = max(Double(out.r2) / 255.0, Double(model.lastAppliedR2) / 255.0)
         let finalL2 = max(Double(out.l2) / 255.0, Double(model.lastAppliedL2) / 255.0)
@@ -1412,13 +1412,13 @@ public struct NativeStudioView: View {
                 .frame(height: 112)
 
                 HStack(spacing: 10) {
-                    V22SingleTriggerBar(
+                    V3SingleTriggerBar(
                         title: "R2 油門",
                         rawValue: s0.rawR2,
                         finalValue: finalR2,
                         tint: .green
                     )
-                    V22SingleTriggerBar(
+                    V3SingleTriggerBar(
                         title: "L2 煞車",
                         rawValue: s0.rawL2,
                         finalValue: finalL2,

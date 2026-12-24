@@ -453,7 +453,7 @@ struct LocalModelSetupSheet: View {
                     Text("🧠 V3 世界模型 (8.199M · 5.45ms)")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.mint)
-                    Text("\(model.worldModelV22.statusSummary) • \(model.worldModelV22.computeUnitsLabel)")
+                    Text("\(model.worldModelV3.statusSummary) • \(model.worldModelV3.computeUnitsLabel)")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
                         .lineLimit(1)

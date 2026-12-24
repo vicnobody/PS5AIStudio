@@ -7,7 +7,7 @@ import Foundation
 /// - `perceptionFix`: Patches S1 state misclassifications (retire as Vision V3 improves).
 /// - `policyAssist`: Nudges/assists S0 policy when stalled or spinning (retire as S0 V3 improves).
 /// - `safetyShield`: Final hardware-level action clamps & button blocks (kept as safety guardrails).
-public enum V22RuleStage: Int, Codable, CaseIterable, Sendable {
+public enum V3RuleStage: Int, Codable, CaseIterable, Sendable {
     case perceptionFix = 1
     case policyAssist = 2
     case safetyShield = 3
@@ -22,7 +22,7 @@ public enum V22RuleStage: Int, Codable, CaseIterable, Sendable {
 }
 
 /// Hot-switchable execution mode for each rule (no recompile required).
-public enum V22RuleMode: String, Codable, CaseIterable, Sendable {
+public enum V3RuleMode: String, Codable, CaseIterable, Sendable {
     case active = "active"   // Modifies perception / DualSense output + logs intervention
     case shadow = "shadow"   // Runs on a copy ONLY (graduation test: logs what it WOULD do, zero controller impact)
     case off = "off"         // Completely disabled (0 CPU)
@@ -37,7 +37,7 @@ public enum V22RuleMode: String, Codable, CaseIterable, Sendable {
 }
 
 /// Mutable action envelope flowing through Stage 2 (Policy Assist) and Stage 3 (Safety Shield).
-public struct V22ActionEnvelope: Sendable {
+public struct V3ActionEnvelope: Sendable {
     public var lx: Double
     public var ly: Double
     public var rx: Double
@@ -80,7 +80,7 @@ public struct V22ActionEnvelope: Sendable {
 }
 
 /// Read-only perception snapshot passed to Stage 1 (`perceptionFix`) rules.
-public struct V22PerceptionRuleInput: Sendable {
+public struct V3PerceptionRuleInput: Sendable {
     public let probs: [Double]
     public let roadFrac: Double
     public let vehFrac: Double
@@ -127,7 +127,7 @@ public struct V22PerceptionRuleInput: Sendable {
 }
 
 /// 7-sector horizontal driving corridor computed from VisionV2_2 `sem_logits` (Road/Vehicle/Wall/Person) + `depth` (<0.03ms CPU).
-public struct V22DrivingCorridor: Sendable, Equatable {
+public struct V3DrivingCorridor: Sendable, Equatable {
     /// Target steering aim in [-0.85, +0.85] pointing toward open road + deepest horizon corridor.
     public let aimX: Double
     /// Overall best-corridor openness score in [0, 1].
@@ -140,21 +140,21 @@ public struct V22DrivingCorridor: Sendable, Equatable {
     public let openSideSign: Double
     public let valid: Bool
 
-    public static let empty = V22DrivingCorridor(
+    public static let empty = V3DrivingCorridor(
         aimX: 0.0, bestScore: 0.5, frontImpactDisp: 0.3, frontBlocked: false, openSideSign: 1.0, valid: false
     )
 }
 
 /// Context passed into Stage 2 & Stage 3 rules.
-public struct V22RuleContext: Sendable {
+public struct V3RuleContext: Sendable {
     public let nowTs: TimeInterval
     public let dtStep: Double
-    public let s1: V22S1Perception
-    public let s2: V22S2PlanSnapshot
-    public let s0: V22S0PolicyOutput
-    public let v3: V22V3TelemetrySnapshot
-    public let corridor: V22DrivingCorridor
-    public let ruleHints: V22RuleHints
+    public let s1: V3S1Perception
+    public let s2: V3S2PlanSnapshot
+    public let s0: V3S0PolicyOutput
+    public let v3: V3TelemetrySnapshot
+    public let corridor: V3DrivingCorridor
+    public let ruleHints: V3RuleHints
     public let navHint: Double
     public let openSideSteer: Double
     public let isInVehicle: Bool
@@ -176,12 +176,12 @@ public struct V22RuleContext: Sendable {
     public init(
         nowTs: TimeInterval,
         dtStep: Double,
-        s1: V22S1Perception,
-        s2: V22S2PlanSnapshot,
-        s0: V22S0PolicyOutput,
-        v3: V22V3TelemetrySnapshot,
-        corridor: V22DrivingCorridor = .empty,
-        ruleHints: V22RuleHints,
+        s1: V3S1Perception,
+        s2: V3S2PlanSnapshot,
+        s0: V3S0PolicyOutput,
+        v3: V3TelemetrySnapshot,
+        corridor: V3DrivingCorridor = .empty,
+        ruleHints: V3RuleHints,
         navHint: Double,
         openSideSteer: Double,
         isInVehicle: Bool,
@@ -224,39 +224,39 @@ public struct V22RuleContext: Sendable {
     }
 }
 
-public struct V22RuleFireResult: Sendable {
+public struct V3RuleFireResult: Sendable {
     public let reason: String
     public init(_ reason: String) {
         self.reason = reason
     }
 }
 
-public protocol V22PolicyRule: Sendable {
+public protocol V3PolicyRule: Sendable {
     var id: String { get }
     var titleZh: String { get }
-    var stage: V22RuleStage { get }
+    var stage: V3RuleStage { get }
     var priority: Int { get }
     var retireTarget: String { get }
 
     mutating func reset()
     /// Stage 1 hook: returns `true` if this perception rule overrides state to `.inVehicle`.
-    mutating func evaluateInVehicleOverride(input: V22PerceptionRuleInput) -> V22RuleFireResult?
+    mutating func evaluateInVehicleOverride(input: V3PerceptionRuleInput) -> V3RuleFireResult?
     /// Stage 2 & Stage 3 hook: inspects/mutates `action` envelope.
-    mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult?
+    mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult?
 }
 
-public extension V22PolicyRule {
-    mutating func evaluateInVehicleOverride(input: V22PerceptionRuleInput) -> V22RuleFireResult? { nil }
-    mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? { nil }
+public extension V3PolicyRule {
+    mutating func evaluateInVehicleOverride(input: V3PerceptionRuleInput) -> V3RuleFireResult? { nil }
+    mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? { nil }
 }
 
 /// Snapshot of a single rule's live state & graduation metrics for Dashboard + LAN API.
-public struct V22RuleStatusEntry: Codable, Equatable, Sendable, Identifiable {
+public struct V3RuleStatusEntry: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let titleZh: String
-    public let stage: V22RuleStage
+    public let stage: V3RuleStage
     public let priority: Int
-    public let mode: V22RuleMode
+    public let mode: V3RuleMode
     public let retireTarget: String
     public let activeFireCount: Int
     public let shadowFireCount: Int
@@ -265,53 +265,53 @@ public struct V22RuleStatusEntry: Codable, Equatable, Sendable, Identifiable {
     public let lastReason: String
 }
 
-/// Per-frame audit result written to `V22PipelineOutput` & `rollout.jsonl` for DAgger / rule distillation.
-public struct V22RuleAuditSnapshot: Codable, Equatable, Sendable {
+/// Per-frame audit result written to `V3PipelineOutput` & `rollout.jsonl` for DAgger / rule distillation.
+public struct V3RuleAuditSnapshot: Codable, Equatable, Sendable {
     public let firedRules: [String]
     public let shadowRules: [String]
     public let actionSource: String
 
-    public static let mlOnly = V22RuleAuditSnapshot(firedRules: [], shadowRules: [], actionSource: "ml")
+    public static let mlOnly = V3RuleAuditSnapshot(firedRules: [], shadowRules: [], actionSource: "ml")
 }
 
 // MARK: - Stage 1 Rules (Perception Fixes — Retire Once Vision V3 Learns These Vehicles)
 
 /// 1. Open-top / UTV / Buggy / Motorcycle centered-bottom ego vehicle guard.
-public struct V22OpenTopVehicleGeoRule: V22PolicyRule {
+public struct V3OpenTopVehicleGeoRule: V3PolicyRule {
     public let id = "perception.open_top_vehicle_geo"
     public let titleZh = "敞篷/沙灘車下中幾何守衛"
-    public let stage: V22RuleStage = .perceptionFix
+    public let stage: V3RuleStage = .perceptionFix
     public let priority = 10
     public let retireTarget = "VisionV3 (open-top vehicles)"
 
     public init() {}
     public mutating func reset() {}
 
-    public mutating func evaluateInVehicleOverride(input: V22PerceptionRuleInput) -> V22RuleFireResult? {
+    public mutating func evaluateInVehicleOverride(input: V3PerceptionRuleInput) -> V3RuleFireResult? {
         guard input.minimapVisible, input.probs.count >= 5 else { return nil }
         guard input.probs[0] < 0.50 && input.probs[1] < 0.50 && input.probs[2] < 0.50 else { return nil }
         if input.egoVehCenteredBottom
             && input.lowerCenterVehFrac >= 0.22
             && input.probs[3] >= 0.20
             && input.probs[4] < 0.56 {
-            return V22RuleFireResult("egoVehBottom+lcVeh=\(Int(input.lowerCenterVehFrac * 100))%")
+            return V3RuleFireResult("egoVehBottom+lcVeh=\(Int(input.lowerCenterVehFrac * 100))%")
         }
         return nil
     }
 }
 
 /// 2. Night / 80° top-down dark car roof guard.
-public struct V22NightTopDownCarRule: V22PolicyRule {
+public struct V3NightTopDownCarRule: V3PolicyRule {
     public let id = "perception.night_topdown_car"
     public let titleZh = "夜景/俯瞰車頂車內守衛"
-    public let stage: V22RuleStage = .perceptionFix
+    public let stage: V3RuleStage = .perceptionFix
     public let priority = 20
     public let retireTarget = "VisionV3 (night/topdown)"
 
     public init() {}
     public mutating func reset() {}
 
-    public mutating func evaluateInVehicleOverride(input: V22PerceptionRuleInput) -> V22RuleFireResult? {
+    public mutating func evaluateInVehicleOverride(input: V3PerceptionRuleInput) -> V3RuleFireResult? {
         guard input.minimapVisible, input.probs.count >= 5 else { return nil }
         guard input.probs[0] < 0.50 && input.probs[1] < 0.50 && input.probs[2] < 0.50 else { return nil }
         let nightTopDown = input.lowerCenterVehFrac >= 0.07
@@ -322,7 +322,7 @@ public struct V22NightTopDownCarRule: V22PolicyRule {
             && input.probs[4] < 0.48
             && (input.lowerCenterVehFrac >= 0.05 || input.roadFrac >= 0.35 || input.gpsDetected)
         if nightTopDown || drivingHint {
-            return V22RuleFireResult(nightTopDown ? "nightTopDownCar" : "drivingGoalInCar")
+            return V3RuleFireResult(nightTopDown ? "nightTopDownCar" : "drivingGoalInCar")
         }
         return nil
     }
@@ -334,10 +334,10 @@ public struct V22NightTopDownCarRule: V22PolicyRule {
 ///   - If R2 doesn't move car (e.g. nose wedged against stairs) -> probe L2 reverse (1.0s); if L2 moves -> latch `.inVehicle`!
 ///   - If LY, R2, AND L2 all fail to move (`zDelta < 0.015`) -> player is trapped in trunk / passenger seat / dead car ->
 ///     authorize Triangle (`BAIL_TRUNK_OR_DEAD_SEAT`, 0.55s) + walk away 1.6s!
-public struct V22CausalInVehicleProbeRule: V22PolicyRule {
+public struct V3CausalInVehicleProbeRule: V3PolicyRule {
     public let id = "perception.causal_in_vehicle_probe"
     public let titleZh = "因果探針鎖定車內/倒車/後車廂棄車"
-    public let stage: V22RuleStage = .perceptionFix
+    public let stage: V3RuleStage = .perceptionFix
     public let priority = 30
     public let retireTarget = "VisionV3 (all-vehicle & seat S1)"
 
@@ -365,7 +365,7 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
         latchUntilTs = 0.0
     }
 
-    public mutating func evaluateInVehicleOverride(input: V22PerceptionRuleInput) -> V22RuleFireResult? {
+    public mutating func evaluateInVehicleOverride(input: V3PerceptionRuleInput) -> V3RuleFireResult? {
         guard input.minimapVisible, input.probs.count >= 5 else { return nil }
         guard input.probs[0] < 0.50 && input.probs[1] < 0.50 && input.probs[2] < 0.50 else { return nil }
         guard input.nowTs < latchUntilTs else { return nil }
@@ -376,10 +376,10 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
         if input.motionEma >= 1.4 || input.lowerCenterVehFrac >= 0.14 || input.egoVehCenteredBottom {
             latchUntilTs = max(latchUntilTs, input.nowTs + 12.0)
         }
-        return V22RuleFireResult("causalR2Latched")
+        return V3RuleFireResult("causalR2Latched")
     }
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         if action.authorizeEmergencyBail {
             latchUntilTs = 0.0
             phase = .idle
@@ -400,7 +400,7 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
                 phase = .idle
                 lyStallSec = 0.0
                 context.causalLatchTriggered = true
-                return V22RuleFireResult("probeR2Moved->latchInVehicle")
+                return V3RuleFireResult("probeR2Moved->latchInVehicle")
             }
             if context.nowTs >= phaseUntilTs {
                 // R2 failed to move (wedged nose or trunk/passenger seat) -> try L2 reverse 1.0s!
@@ -414,7 +414,7 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
                 phase = .idle
                 lyStallSec = 0.0
                 context.causalLatchTriggered = true
-                return V22RuleFireResult("probeL2Reversed->latchInVehicle")
+                return V3RuleFireResult("probeL2Reversed->latchInVehicle")
             }
             if context.nowTs >= phaseUntilTs {
                 // LY, R2, and L2 ALL failed -> trapped in trunk / passenger seat / dead car -> bail with Triangle!
@@ -467,7 +467,7 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
             action.buttonsMask = 0
             action.zeroRightStickLPF = true
             action.fsmOverride = "IN_VEHICLE_CAUSAL_PROBE"
-            return V22RuleFireResult("probingR2")
+            return V3RuleFireResult("probingR2")
 
         case .probeL2:
             action.lx = context.openSideSteer * 0.75
@@ -479,7 +479,7 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
             action.buttonsMask = 0
             action.zeroRightStickLPF = true
             action.fsmOverride = "CAUSAL_PROBE_REVERSE"
-            return V22RuleFireResult("probingL2Reverse")
+            return V3RuleFireResult("probingL2Reverse")
 
         case .bailTriangle:
             action.lx = 0.0
@@ -493,7 +493,7 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
             action.zeroRightStickLPF = true
             action.authorizeEmergencyBail = true
             action.fsmOverride = "BAIL_TRUNK_OR_DEAD_SEAT"
-            return V22RuleFireResult("trunkOrDeadSeat->bailTriangle")
+            return V3RuleFireResult("trunkOrDeadSeat->bailTriangle")
 
         case .walkAway:
             action.lx = context.openSideSteer * 0.65
@@ -505,7 +505,7 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
             action.buttonsMask = 0
             action.zeroRightStickLPF = true
             action.fsmOverride = "BAIL_WALK_AWAY"
-            return V22RuleFireResult("walkAwayFromDeadCar")
+            return V3RuleFireResult("walkAwayFromDeadCar")
 
         case .idle:
             return nil
@@ -516,17 +516,17 @@ public struct V22CausalInVehicleProbeRule: V22PolicyRule {
 // MARK: - Stage 2 Rules (Policy Assists — Retire Once S0 V3 Policy Matures)
 
 /// 4. Anti-spurious-reverse filter: drops noisy neural L2 (<0.65) or low-speed L2 during normal driving.
-public struct V22AntiSpuriousReverseRule: V22PolicyRule {
+public struct V3AntiSpuriousReverseRule: V3PolicyRule {
     public let id = "assist.anti_spurious_reverse"
     public let titleZh = "低速防誤觸 L2 倒車濾波"
-    public let stage: V22RuleStage = .policyAssist
+    public let stage: V3RuleStage = .policyAssist
     public let priority = 10
     public let retireTarget = "S0 V3 (calibrated L2 head)"
 
     public init() {}
     public mutating func reset() {}
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         guard context.isInVehicle, !context.isBlockingInteractive, !context.safetyBrakeActive else { return nil }
         guard action.fsmOverride != "STUCK_REVERSE"
             && action.fsmOverride != "NO_MINIMAP_MENU_ESCAPE"
@@ -542,24 +542,24 @@ public struct V22AntiSpuriousReverseRule: V22PolicyRule {
         if action.l2 > 0.02 && context.s1.depthClearanceCenter >= 0.20 && (action.l2 < 0.65 || context.s1.motionEma < 3.5) {
             let dropped = action.l2
             action.l2 = 0.0
-            return V22RuleFireResult(String(format: "dropSpuriousL2=%.2f", dropped))
+            return V3RuleFireResult(String(format: "dropSpuriousL2=%.2f", dropped))
         }
         return nil
     }
 }
 
 /// 5. Universal cruise & launch R2 throttle floor for any active driving step.
-public struct V22CruiseThrottleFloorRule: V22PolicyRule {
+public struct V3CruiseThrottleFloorRule: V3PolicyRule {
     public let id = "assist.cruise_throttle_floor"
     public let titleZh = "車內起步與巡航 R2 油門保底"
-    public let stage: V22RuleStage = .policyAssist
+    public let stage: V3RuleStage = .policyAssist
     public let priority = 20
     public let retireTarget = "S0 V3 (strong R2 launch)"
 
     public init() {}
     public mutating func reset() {}
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         guard context.isInVehicle, !context.isBlockingInteractive, !context.safetyBrakeActive else { return nil }
         let nid = context.s2.activeNode.id
         guard nid != "safe_stop" && nid != "hold_position" && nid != "sell_car_menu" else { return nil }
@@ -600,7 +600,7 @@ public struct V22CruiseThrottleFloorRule: V22PolicyRule {
         if action.r2 < targetFloor {
             action.l2 = 0.0
             action.r2 = targetFloor
-            return V22RuleFireResult(String(format: "floorR2=%.2f", targetFloor))
+            return V3RuleFireResult(String(format: "floorR2=%.2f", targetFloor))
         }
         return nil
     }
@@ -612,10 +612,10 @@ public struct V22CruiseThrottleFloorRule: V22PolicyRule {
 ///   1) Full Left roll torque (`LX = -1.0` for 2.5s) to unflip car in GTA physics
 ///   2) Full Right roll torque (`LX = +1.0` for 2.5s) if still stuck
 ///   3) Test drive 2.0s; if STILL stuck/flipped, authorize emergency Triangle bail (`BAIL_FLIPPED_CAR`) to find a new car!
-public struct V22FlippedCarRecoveryRule: V22PolicyRule {
+public struct V3FlippedCarRecoveryRule: V3PolicyRule {
     public let id = "assist.flipped_car_recovery"
     public let titleZh = "翻車/原地空轉翻正與棄車脫困"
-    public let stage: V22RuleStage = .policyAssist
+    public let stage: V3RuleStage = .policyAssist
     public let priority = 12
     public let retireTarget = "S0 V3 (vehicle recovery)"
 
@@ -641,7 +641,7 @@ public struct V22FlippedCarRecoveryRule: V22PolicyRule {
         cooldownUntilTs = 0.0
     }
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         guard context.isInVehicle, !context.isBlockingInteractive, context.isActiveMotionGoal else {
             spinInPlaceSec = 0.0
             phase = .idle
@@ -720,7 +720,7 @@ public struct V22FlippedCarRecoveryRule: V22PolicyRule {
             action.buttonsMask = 0
             action.zeroRightStickLPF = true
             action.fsmOverride = "FLIP_ROLL_LEFT"
-            return V22RuleFireResult("unflipRollLeft LX=-1.0")
+            return V3RuleFireResult("unflipRollLeft LX=-1.0")
 
         case .rollRight:
             action.lx = 1.0
@@ -732,7 +732,7 @@ public struct V22FlippedCarRecoveryRule: V22PolicyRule {
             action.buttonsMask = 0
             action.zeroRightStickLPF = true
             action.fsmOverride = "FLIP_ROLL_RIGHT"
-            return V22RuleFireResult("unflipRollRight LX=+1.0")
+            return V3RuleFireResult("unflipRollRight LX=+1.0")
 
         case .verifyDrive:
             action.lx = context.corridor.valid ? context.corridor.aimX : 0.0
@@ -744,7 +744,7 @@ public struct V22FlippedCarRecoveryRule: V22PolicyRule {
             action.buttonsMask = 0
             action.zeroRightStickLPF = true
             action.fsmOverride = "FLIP_VERIFY_DRIVE"
-            return V22RuleFireResult("unflipVerifyGas")
+            return V3RuleFireResult("unflipVerifyGas")
 
         case .bailOut:
             action.lx = 0.0
@@ -758,7 +758,7 @@ public struct V22FlippedCarRecoveryRule: V22PolicyRule {
             action.zeroRightStickLPF = true
             action.authorizeEmergencyBail = true
             action.fsmOverride = "BAIL_FLIPPED_CAR"
-            return V22RuleFireResult("unrecoverableFlip->bailTriangle")
+            return V3RuleFireResult("unrecoverableFlip->bailTriangle")
 
         case .idle:
             return nil
@@ -770,10 +770,10 @@ public struct V22FlippedCarRecoveryRule: V22PolicyRule {
 /// Uses VisionV2_2 8-class SemSeg (`Road` vs `Vehicle/Wall/Vegetation/Person`) + `Depth` 7-sector horizon scan
 /// to steer smoothly toward the deepest open road corridor (fused with GPS), and automatically counter-steers
 /// in reverse (`L2=0.85` for 1.5s) then pulls forward toward open road whenever the car crashes or stalls against obstacles!
-public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
+public struct V3SemDepthCorridorDriverRule: V3PolicyRule {
     public let id = "assist.sem_depth_corridor_driver"
     public let titleZh = "V3 高動態彎道預減速＋語意通道駕駛＆撞車倒退"
-    public let stage: V22RuleStage = .policyAssist
+    public let stage: V3RuleStage = .policyAssist
     public let priority = 15
     public let retireTarget = "S0 V3.1 (high-dynamic end-to-end driving)"
 
@@ -809,7 +809,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
         prevOutputSteer = 0.0
     }
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         guard context.isInVehicle, !context.isBlockingInteractive else {
             blockedStallSec = 0.0
             avoidBrakeAccumSec = 0.0
@@ -842,7 +842,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
             action.l2 = 0.86
             action.zeroRightStickLPF = true
             action.fsmOverride = "CORRIDOR_CRASH_REVERSE"
-            return V22RuleFireResult(String(format: "crashReverse LX=%+.2f", action.lx))
+            return V3RuleFireResult(String(format: "crashReverse LX=%+.2f", action.lx))
         }
 
         // Phase B: Post-Reverse Forward Pullout (0.9s smooth launch toward open corridor!)
@@ -855,7 +855,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
             action.l2 = 0.0
             action.zeroRightStickLPF = true
             action.fsmOverride = "CORRIDOR_PULLOUT"
-            return V22RuleFireResult(String(format: "pulloutFwd LX=%+.2f", action.lx))
+            return V3RuleFireResult(String(format: "pulloutFwd LX=%+.2f", action.lx))
         }
 
         // Phase A2: Committed 1.1s Counter-Steer Reverse Unstick (triggered after >= 0.6s sustained frontBlocked)
@@ -874,7 +874,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
                 action.buttonsMask &= ~UInt32(CB_BTN_CIRCLE)
             }
             action.fsmOverride = "CORRIDOR_CRASH_REVERSE"
-            return V22RuleFireResult(String(format: "avoidCrashReverse LX=%+.2f", action.lx))
+            return V3RuleFireResult(String(format: "avoidCrashReverse LX=%+.2f", action.lx))
         }
 
         // Phase B2: Committed 0.8s Forward Pullout Align (after 1.1s counter-steer reverse, straighten onto open road!)
@@ -892,7 +892,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
                 action.buttonsMask &= ~UInt32(CB_BTN_CIRCLE)
             }
             action.fsmOverride = "CORRIDOR_CRASH_PULLOUT"
-            return V22RuleFireResult(String(format: "avoidCrashPullout LX=%+.2f", action.lx))
+            return V3RuleFireResult(String(format: "avoidCrashPullout LX=%+.2f", action.lx))
         }
 
         // Detect crash / wedged bumper: either immediate front impact with low speed (>= 0.8s) OR stuck low motion (>= 1.6s)
@@ -917,7 +917,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
                 action.l2 = 0.86
                 action.zeroRightStickLPF = true
                 action.fsmOverride = "CORRIDOR_CRASH_REVERSE"
-                return V22RuleFireResult(frontStuck ? "frontImpact->reverse" : "stalled->reverse")
+                return V3RuleFireResult(frontStuck ? "frontImpact->reverse" : "stalled->reverse")
             }
         } else {
             blockedStallSec = max(0.0, blockedStallSec - context.dtStep * 2.5)
@@ -991,7 +991,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
                 action.r2 = 0.0
                 action.l2 = 0.78
                 action.fsmOverride = "CORRIDOR_CRASH_REVERSE"
-                return V22RuleFireResult(String(format: "avoidBrake>=0.6s->crashReverse LX=%+.2f", revLx))
+                return V3RuleFireResult(String(format: "avoidBrake>=0.6s->crashReverse LX=%+.2f", revLx))
             }
             // Moving fast into imminent obstacle (< 0.60s) -> brake + swerve toward open corridor!
             action.r2 = 0.0
@@ -1000,7 +1000,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
             prevOutputSteer = evadeSteer
             action.lx = evadeSteer
             action.fsmOverride = "CORRIDOR_AVOID_BRAKE"
-            return V22RuleFireResult("highSpeedAvoidBrake")
+            return V3RuleFireResult("highSpeedAvoidBrake")
         } else if !cor.frontBlocked {
             avoidBrakeAccumSec = max(0.0, avoidBrakeAccumSec - context.dtStep * 2.5)
         }
@@ -1014,7 +1014,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
             action.r2 = 0.0
             action.l2 = max(action.l2, trailBrake)
             action.fsmOverride = "HIGHSPEED_CORNER_PREBRAKE"
-            return V22RuleFireResult(String(format: "hiDynCornerPreBrake nav=%+.2f lx=%+.2f L2=%.2f", navClamped, finalSteer, action.l2))
+            return V3RuleFireResult(String(format: "hiDynCornerPreBrake nav=%+.2f lx=%+.2f L2=%.2f", navClamped, finalSteer, action.l2))
         }
         if highDynamic && cornerSignal > 0.35 {
             // Moderate bend at high speed -> cap throttle down cleanly so tires keep grip!
@@ -1022,7 +1022,7 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
             action.l2 = 0.0
             action.r2 = min(max(action.r2, 0.30), cornerGasCap)
             action.fsmOverride = "HIGHSPEED_CORNER_SLOWDOWN"
-            return V22RuleFireResult(String(format: "hiDynCornerSlow nav=%+.2f lx=%+.2f R2=%.2f", navClamped, finalSteer, action.r2))
+            return V3RuleFireResult(String(format: "hiDynCornerSlow nav=%+.2f lx=%+.2f R2=%.2f", navClamped, finalSteer, action.r2))
         }
 
         // Standard corner-aware speed control for normal/low speeds
@@ -1044,15 +1044,15 @@ public struct V22SemDepthCorridorDriverRule: V22PolicyRule {
         if action.fsmOverride == "NONE" || action.fsmOverride == "LOW_CONF_CAUTION" || action.fsmOverride == "BAD_INPUT_STALL" {
             action.fsmOverride = hasGPS ? "GPS_CORRIDOR_DRIVE" : "CORRIDOR_DRIVE"
         }
-        return V22RuleFireResult(String(format: "%@ aim=%+.2f nav=%+.2f R2=%.2f", hasGPS ? "GPS" : "COR", cor.aimX, context.navHint, action.r2))
+        return V3RuleFireResult(String(format: "%@ aim=%+.2f nav=%+.2f R2=%.2f", hasGPS ? "GPS" : "COR", cor.aimX, context.navHint, action.r2))
     }
 }
 
 /// 6. Excess R-stick spin suppression on foot -> walk forward 1.8s with RX=0 so GTA follow-cam realigns naturally.
-public struct V22WalkForwardCamAlignRule: V22PolicyRule {
+public struct V3WalkForwardCamAlignRule: V3PolicyRule {
     public let id = "assist.walk_forward_cam_align"
     public let titleZh = "步行直走自然回正視角"
-    public let stage: V22RuleStage = .policyAssist
+    public let stage: V3RuleStage = .policyAssist
     public let priority = 30
     public let retireTarget = "S0 V3 (stable on-foot RX)"
 
@@ -1066,7 +1066,7 @@ public struct V22WalkForwardCamAlignRule: V22PolicyRule {
         alignUntilTs = 0.0
     }
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         guard !context.isInVehicle, !context.isBlockingInteractive,
               action.fsmOverride != "NO_MINIMAP_MENU_ESCAPE",
               action.fsmOverride != "NO_MINIMAP_MENU_VLM",
@@ -1097,17 +1097,17 @@ public struct V22WalkForwardCamAlignRule: V22PolicyRule {
             if action.fsmOverride == "NONE" || action.fsmOverride == "ONFOOT_FIND_CAR" || action.fsmOverride == "LOW_CONF_CAUTION" {
                 action.fsmOverride = "WALK_FORWARD_CAM_ALIGN"
             }
-            return V22RuleFireResult("walkForwardAlignCam")
+            return V3RuleFireResult("walkForwardAlignCam")
         }
         return nil
     }
 }
 
 /// 7. Static scene idle nudge: when frame is frozen >= 2.0s, walk varied directions (RX=0) or launch/unwedge car!
-public struct V22StaticSceneNudgeRule: V22PolicyRule {
+public struct V3StaticSceneNudgeRule: V3PolicyRule {
     public let id = "assist.static_scene_nudge"
     public let titleZh = "畫面靜止自動走動/起步脫困"
-    public let stage: V22RuleStage = .policyAssist
+    public let stage: V3RuleStage = .policyAssist
     public let priority = 40
     public let retireTarget = "S0 V3 (zero-stall policy)"
 
@@ -1127,7 +1127,7 @@ public struct V22StaticSceneNudgeRule: V22PolicyRule {
         driveFailCount = 0
     }
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         guard !context.isBlockingInteractive, context.isActiveMotionGoal,
               action.fsmOverride != "NO_MINIMAP_MENU_ESCAPE",
               action.fsmOverride != "NO_MINIMAP_MENU_VLM",
@@ -1188,7 +1188,7 @@ public struct V22StaticSceneNudgeRule: V22PolicyRule {
                 action.l2 = 0.0
             }
             action.fsmOverride = "DRIVE_LAUNCH_NUDGE"
-            return V22RuleFireResult(needReverse ? "driveReverseUnwedge" : "driveForwardLaunch")
+            return V3RuleFireResult(needReverse ? "driveReverseUnwedge" : "driveForwardLaunch")
         } else if !context.isInVehicle && !context.isMuted("STATIC_WALK_NUDGE") {
             let walkDirs: [(Double, Double)] = [
                 (0.0, -0.88),
@@ -1211,7 +1211,7 @@ public struct V22StaticSceneNudgeRule: V22PolicyRule {
             action.r2 = 0.0
             action.l2 = 0.0
             action.fsmOverride = "STATIC_WALK_NUDGE"
-            return V22RuleFireResult("staticWalkNudge#\(stepIdx)")
+            return V3RuleFireResult("staticWalkNudge#\(stepIdx)")
         }
         return nil
     }
@@ -1221,10 +1221,10 @@ public struct V22StaticSceneNudgeRule: V22PolicyRule {
 /// In GTA 6, live driving/on-foot ALWAYS shows the bottom-left minimap. If minimap disappears for >= 2.2s
 /// (excluding loading / cutscene / busted / active map search / sell-car menu), zero all sticks/triggers
 /// (prevents L2/R2 photo-zooming!) and pulse ○ (`CIRCLE`) cleanly every 0.95s, escalating to local VLM + OPTIONS if needed.
-public struct V22NoMinimapMenuEscapeRule: V22PolicyRule {
+public struct V3NoMinimapMenuEscapeRule: V3PolicyRule {
     public let id = "assist.no_minimap_menu_escape"
     public let titleZh = "無小地圖選單/攝影工坊按○脫困"
-    public let stage: V22RuleStage = .policyAssist
+    public let stage: V3RuleStage = .policyAssist
     public let priority = 5
     public let retireTarget = "VisionV3 (photo-mode/submenu S1)"
 
@@ -1236,7 +1236,7 @@ public struct V22NoMinimapMenuEscapeRule: V22PolicyRule {
         noMinimapSec = 0.0
     }
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         let cutsceneProb = context.s1.stateProbs13.count > 9 ? context.s1.stateProbs13[9] : 0.0
         let legitimateNoMinimap = context.ruleHints.minimapVisible
             || context.ruleHints.isMapSearchRunning
@@ -1288,11 +1288,11 @@ public struct V22NoMinimapMenuEscapeRule: V22PolicyRule {
                 action.buttonsMask = 0
             }
             action.fsmOverride = "NO_MINIMAP_MENU_VLM"
-            return V22RuleFireResult(String(format: "photo/submenu %.1fs -> ○+VLM", noMinimapSec))
+            return V3RuleFireResult(String(format: "photo/submenu %.1fs -> ○+VLM", noMinimapSec))
         } else {
             action.buttonsMask = (cycle < 0.24) ? UInt32(CB_BTN_CIRCLE) : 0
             action.fsmOverride = "NO_MINIMAP_MENU_ESCAPE"
-            return V22RuleFireResult(String(format: "noMinimap %.1fs -> pulse ○", noMinimapSec))
+            return V3RuleFireResult(String(format: "noMinimap %.1fs -> pulse ○", noMinimapSec))
         }
     }
 }
@@ -1302,17 +1302,17 @@ public struct V22NoMinimapMenuEscapeRule: V22PolicyRule {
 /// 8. Lock Rear Chase Camera While Driving:
 /// Strictly zeroes RX & RY (and clears LPF residual) while driving (outside QTE hotwire) so GTA's native follow-cam
 /// locks solidly behind the rear bumper as soon as the car rolls! Also clamps idle on-foot RX noise.
-public struct V22LockRearCameraDrivingRule: V22PolicyRule {
+public struct V3LockRearCameraDrivingRule: V3PolicyRule {
     public let id = "shield.lock_rear_camera_driving"
     public let titleZh = "鎖死車尾視角（開車禁轉 R 軸）"
-    public let stage: V22RuleStage = .safetyShield
+    public let stage: V3RuleStage = .safetyShield
     public let priority = 10
     public let retireTarget = "permanent_or_v4_active_look"
 
     public init() {}
     public mutating func reset() {}
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         guard !context.isLockpickHotwire && !context.isKeyCloner else { return nil }
 
         if context.isInVehicle {
@@ -1327,9 +1327,9 @@ public struct V22LockRearCameraDrivingRule: V22PolicyRule {
             action.ry = 0.0
             action.zeroRightStickLPF = true
             if hadCircle && context.ruleHints.minimapVisible {
-                return V22RuleFireResult("lockedRearCam+blockedCinematic○")
+                return V3RuleFireResult("lockedRearCam+blockedCinematic○")
             }
-            return hadStick ? V22RuleFireResult("lockedRearCamZeroR") : nil
+            return hadStick ? V3RuleFireResult("lockedRearCamZeroR") : nil
         } else {
             // On foot: keep R-stick calm (clamp <= 0.26, kill small noise while walking forward so follow-cam stays straight!)
             let origRx = action.rx
@@ -1338,7 +1338,7 @@ public struct V22LockRearCameraDrivingRule: V22PolicyRule {
             if abs(finalRx - origRx) > 0.02 {
                 action.rx = finalRx
                 if finalRx == 0.0 { action.zeroRightStickLPF = true }
-                return V22RuleFireResult(String(format: "clampOnFootRX %.2f->%.2f", origRx, finalRx))
+                return V3RuleFireResult(String(format: "clampOnFootRX %.2f->%.2f", origRx, finalRx))
             }
         }
         return nil
@@ -1347,17 +1347,17 @@ public struct V22LockRearCameraDrivingRule: V22PolicyRule {
 
 /// 9. Lockpick / Hotwire Hardware Movement Shield:
 /// Strictly blocks left-stick movement, triggers, and △/✕/○ during lockpick/hotwire QTE so QTE is never cancelled.
-public struct V22LockpickMoveShieldRule: V22PolicyRule {
+public struct V3LockpickMoveShieldRule: V3PolicyRule {
     public let id = "shield.lockpick_block_movement"
     public let titleZh = "勾車鎖屏蔽移動鍵與干擾鍵"
-    public let stage: V22RuleStage = .safetyShield
+    public let stage: V3RuleStage = .safetyShield
     public let priority = 20
     public let retireTarget = "permanent_safety"
 
     public init() {}
     public mutating func reset() {}
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         if context.isKeyCloner {
             action.lx = 0.0
             action.ly = 0.0
@@ -1365,7 +1365,7 @@ public struct V22LockpickMoveShieldRule: V22PolicyRule {
             action.l2 = 0.0
             action.buttonsMask &= ~(UInt32(CB_BTN_TRIANGLE) | UInt32(CB_BTN_CROSS) | UInt32(CB_BTN_CIRCLE) | UInt32(CB_BTN_SQUARE))
             action.bypassStickLPF = true
-            return V22RuleFireResult("blockedMoveAndFaceBtnsDuringKeyCloner")
+            return V3RuleFireResult("blockedMoveAndFaceBtnsDuringKeyCloner")
         }
         if context.isLockpickHotwire {
             action.lx = 0.0
@@ -1374,7 +1374,7 @@ public struct V22LockpickMoveShieldRule: V22PolicyRule {
             action.l2 = 0.0
             action.buttonsMask &= ~(UInt32(CB_BTN_TRIANGLE) | UInt32(CB_BTN_CROSS) | UInt32(CB_BTN_CIRCLE) | UInt32(CB_BTN_SQUARE))
             action.bypassStickLPF = true
-            return V22RuleFireResult("blockedMoveDuringHotwireR")
+            return V3RuleFireResult("blockedMoveDuringHotwireR")
         }
         if context.isLockpickLeft {
             action.rx = 0.0
@@ -1383,7 +1383,7 @@ public struct V22LockpickMoveShieldRule: V22PolicyRule {
             action.l2 = 0.0
             action.buttonsMask &= ~(UInt32(CB_BTN_TRIANGLE) | UInt32(CB_BTN_CROSS) | UInt32(CB_BTN_CIRCLE) | UInt32(CB_BTN_SQUARE))
             action.bypassStickLPF = true
-            return V22RuleFireResult("blockedCamDuringLockpickL")
+            return V3RuleFireResult("blockedCamDuringLockpickL")
         }
         return nil
     }
@@ -1393,17 +1393,17 @@ public struct V22LockpickMoveShieldRule: V22PolicyRule {
 /// - Blocks △ while driving unless explicit destination-exit or unsellable-car bail intent.
 /// - Blocks △ during 5.0s car enter/exit transition window.
 /// - Blocks stray neural △ outside explicit `ENTER_CAR_HOLD_TRI`.
-public struct V22NoExitAndTransitionTriShieldRule: V22PolicyRule {
+public struct V3NoExitAndTransitionTriShieldRule: V3PolicyRule {
     public let id = "shield.no_exit_and_transition_tri"
     public let titleZh = "開車禁下車＋上車12秒防誤跳車△鎖"
-    public let stage: V22RuleStage = .safetyShield
+    public let stage: V3RuleStage = .safetyShield
     public let priority = 30
     public let retireTarget = "permanent_safety"
 
     public init() {}
     public mutating func reset() {}
 
-    public mutating func evaluateAction(context: inout V22RuleContext, action: inout V22ActionEnvelope) -> V22RuleFireResult? {
+    public mutating func evaluateAction(context: inout V3RuleContext, action: inout V3ActionEnvelope) -> V3RuleFireResult? {
         let triBit = UInt32(CB_BTN_TRIANGLE)
         let hadTri = (action.buttonsMask & triBit) != 0
         let authorized = (
@@ -1413,18 +1413,18 @@ public struct V22NoExitAndTransitionTriShieldRule: V22PolicyRule {
         )
         if !authorized {
             action.buttonsMask &= ~triBit
-            return hadTri ? V22RuleFireResult(context.isInVehicle ? "blockedDrivingExitTri" : "blockedStrayOrTransitionTri") : nil
+            return hadTri ? V3RuleFireResult(context.isInVehicle ? "blockedDrivingExitTri" : "blockedStrayOrTransitionTri") : nil
         }
         return nil
     }
 }
 
-// MARK: - V22RuleEngine Coordinator (Hot-Switchable Stack + Graduation Stats + JSON Persistence)
+// MARK: - V3RuleEngine Coordinator (Hot-Switchable Stack + Graduation Stats + JSON Persistence)
 
-public final class V22RuleEngine: @unchecked Sendable {
+public final class V3RuleEngine: @unchecked Sendable {
     private struct Slot {
-        var rule: any V22PolicyRule
-        var mode: V22RuleMode = .active
+        var rule: any V3PolicyRule
+        var mode: V3RuleMode = .active
         var activeFires: Int = 0
         var shadowFires: Int = 0
         var windowHits: Int = 0
@@ -1439,38 +1439,41 @@ public final class V22RuleEngine: @unchecked Sendable {
     private var configFileURL: URL? = nil
 
     public init() {
-        let initialRules: [any V22PolicyRule] = [
+        let initialRules: [any V3PolicyRule] = [
             // Stage 1: Perception Fixes
-            V22OpenTopVehicleGeoRule(),
-            V22NightTopDownCarRule(),
-            V22CausalInVehicleProbeRule(),
+            V3OpenTopVehicleGeoRule(),
+            V3NightTopDownCarRule(),
+            V3CausalInVehicleProbeRule(),
             // Stage 2: Policy Assists
-            V22NoMinimapMenuEscapeRule(),
-            V22AntiSpuriousReverseRule(),
-            V22FlippedCarRecoveryRule(),
-            V22SemDepthCorridorDriverRule(),
-            V22CruiseThrottleFloorRule(),
-            V22WalkForwardCamAlignRule(),
-            V22StaticSceneNudgeRule(),
+            V3NoMinimapMenuEscapeRule(),
+            V3AntiSpuriousReverseRule(),
+            V3FlippedCarRecoveryRule(),
+            V3SemDepthCorridorDriverRule(),
+            V3CruiseThrottleFloorRule(),
+            V3WalkForwardCamAlignRule(),
+            V3StaticSceneNudgeRule(),
             // Stage 3: Hardware Safety Shields
-            V22LockRearCameraDrivingRule(),
-            V22LockpickMoveShieldRule(),
-            V22NoExitAndTransitionTriShieldRule()
+            V3LockRearCameraDrivingRule(),
+            V3LockpickMoveShieldRule(),
+            V3NoExitAndTransitionTriShieldRule()
         ]
         self.slots = initialRules
             .sorted { ($0.stage.rawValue, $0.priority) < ($1.stage.rawValue, $1.priority) }
             .map { Slot(rule: $0, mode: .active) }
     }
 
-    /// Loads persisted rule modes (`active` / `shadow` / `off`) from `<projectDir>/config/v22_rules.json` if present.
+    /// Loads persisted rule modes (`active` / `shadow` / `off`) from `<projectDir>/config/v3_rules.json`
+    /// (falling back to legacy `config/v22_rules.json` if present).
     public func attachProjectConfig(projectDir: String) {
-        let cfgURL = URL(fileURLWithPath: projectDir)
+        let cfgDir = URL(fileURLWithPath: projectDir)
             .appendingPathComponent("config", isDirectory: true)
-            .appendingPathComponent("v22_rules.json")
+        let v3URL = cfgDir.appendingPathComponent("v3_rules.json")
+        let legacyURL = cfgDir.appendingPathComponent("v22_rules.json")
+        let loadURL = FileManager.default.fileExists(atPath: v3URL.path) ? v3URL : legacyURL
         lock.withLock {
-            configFileURL = cfgURL
-            guard let data = try? Data(contentsOf: cfgURL),
-                  let saved = try? JSONDecoder().decode([String: V22RuleMode].self, from: data) else {
+            configFileURL = v3URL
+            guard let data = try? Data(contentsOf: loadURL),
+                  let saved = try? JSONDecoder().decode([String: V3RuleMode].self, from: data) else {
                 return
             }
             for i in slots.indices {
@@ -1483,7 +1486,7 @@ public final class V22RuleEngine: @unchecked Sendable {
 
     private func persistConfigLocked() {
         guard let url = configFileURL else { return }
-        var map: [String: V22RuleMode] = [:]
+        var map: [String: V3RuleMode] = [:]
         for s in slots { map[s.rule.id] = s.mode }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1522,7 +1525,7 @@ public final class V22RuleEngine: @unchecked Sendable {
     }
 
     @discardableResult
-    public func setMode(ruleId: String, mode: V22RuleMode) -> Bool {
+    public func setMode(ruleId: String, mode: V3RuleMode) -> Bool {
         lock.withLock {
             guard let idx = slots.firstIndex(where: { $0.rule.id == ruleId }) else { return false }
             slots[idx].mode = mode
@@ -1536,7 +1539,7 @@ public final class V22RuleEngine: @unchecked Sendable {
     }
 
     /// Evaluates Stage 1 (`perceptionFix`) rules to decide whether `.inVehicle` should override uncertain S1 output.
-    public func evaluateInVehiclePerception(input: V22PerceptionRuleInput) -> (overrideInVehicle: Bool, firedIds: [String], shadowIds: [String]) {
+    public func evaluateInVehiclePerception(input: V3PerceptionRuleInput) -> (overrideInVehicle: Bool, firedIds: [String], shadowIds: [String]) {
         lock.withLock {
             var overrideActive = false
             var fired: [String] = []
@@ -1570,11 +1573,11 @@ public final class V22RuleEngine: @unchecked Sendable {
 
     /// Evaluates Stage 1 action probes (e.g. causal probe), Stage 2 (`policyAssist`), and Stage 3 (`safetyShield`) rules.
     public func evaluateActionPipeline(
-        context: inout V22RuleContext,
-        action: inout V22ActionEnvelope,
+        context: inout V3RuleContext,
+        action: inout V3ActionEnvelope,
         perceptionFired: [String] = [],
         perceptionShadowed: [String] = []
-    ) -> V22RuleAuditSnapshot {
+    ) -> V3RuleAuditSnapshot {
         lock.withLock {
             totalEvalFrames += 1
             var activeFired = perceptionFired
@@ -1629,7 +1632,7 @@ public final class V22RuleEngine: @unchecked Sendable {
                 return "ml"
             }()
 
-            return V22RuleAuditSnapshot(
+            return V3RuleAuditSnapshot(
                 firedRules: activeFired,
                 shadowRules: shadowFired,
                 actionSource: source
@@ -1637,11 +1640,11 @@ public final class V22RuleEngine: @unchecked Sendable {
         }
     }
 
-    public func statusEntries() -> [V22RuleStatusEntry] {
+    public func statusEntries() -> [V3RuleStatusEntry] {
         lock.withLock {
             slots.map { s in
                 let rate = s.windowTotal > 0 ? (Double(s.windowHits) / Double(s.windowTotal)) * 100.0 : 0.0
-                return V22RuleStatusEntry(
+                return V3RuleStatusEntry(
                     id: s.rule.id,
                     titleZh: s.rule.titleZh,
                     stage: s.rule.stage,

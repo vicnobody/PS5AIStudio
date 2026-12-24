@@ -11,7 +11,7 @@ import Foundation
 import QuartzCore
 
 /// Direct zero-SwiftUI-redraw 60 FPS `CALayer.contents` relay for V2.2 Depth & SemSeg previews.
-public final class V22PreviewLayerRelay: @unchecked Sendable {
+public final class V3PreviewLayerRelay: @unchecked Sendable {
     public enum Channel { case depth, semSeg }
     private let lock = NSLock()
     private weak var depthLayer: CALayer?
@@ -82,7 +82,7 @@ public final class V22PreviewLayerRelay: @unchecked Sendable {
 // MARK: - 1. S1 State, QTE, Detection & Perception Types
 
 /// High-level semantic gameplay state judged from V2.2-Final's 13-class GameState head with EMA hysteresis.
-public enum V22S1State: String, CaseIterable, Codable, Sendable {
+public enum V3S1State: String, CaseIterable, Codable, Sendable {
     case inVehicle = "in_vehicle"
     case onFoot = "on_foot"
     case menu = "menu"
@@ -113,7 +113,7 @@ public enum V22S1State: String, CaseIterable, Codable, Sendable {
 }
 
 /// 4-class QTE / prompt detector from V2.2-Final `qte_logits [1, 4]`.
-public enum V22QTEClass: String, CaseIterable, Codable, Sendable {
+public enum V3QTEClass: String, CaseIterable, Codable, Sendable {
     case none = "none"
     case doorPrompt = "door_prompt"
     case lockpickHotwire = "lockpick_hotwire"
@@ -130,7 +130,7 @@ public enum V22QTEClass: String, CaseIterable, Codable, Sendable {
 }
 
 /// Decoded 2D CenterNet detection box from V2.2-Final `det_hm_logits [1,6,36,64]` + `det_wh [1,2,36,64]`.
-public struct V22DetBox: Codable, Equatable, Sendable {
+public struct V3DetBox: Codable, Equatable, Sendable {
     public let label: String
     public let classIndex: Int
     public let cx: Double
@@ -150,10 +150,10 @@ public struct V22DetBox: Codable, Equatable, Sendable {
     }
 }
 
-/// Optional lightweight CPU DirectCV hints passed into `WorldModelV22Pipeline.step(...)`
+/// Optional lightweight CPU DirectCV hints passed into `WorldModelV3Pipeline.step(...)`
 /// to power deterministic QTE lockpick/hotwire, minimap anti-FP cutscene guarding, and pause-menu recovery
 /// with 0% Metal GPU overhead!
-public struct V22RuleHints: Equatable, Codable, Sendable {
+public struct V3RuleHints: Equatable, Codable, Sendable {
     public let redGlowRatio: Double
     /// Active CV/OCR QTE hint: `"lockpick_r"`, `"lockpick_l"`, `"key_cloner"`, `"mash_square"`, or `""` / `"none"`.
     public let activeQTEType: String
@@ -205,12 +205,12 @@ public struct V22RuleHints: Equatable, Codable, Sendable {
         self.isPassengerSeatPrompt = isPassengerSeatPrompt
     }
 
-    public static let empty = V22RuleHints()
+    public static let empty = V3RuleHints()
 }
 
 /// Deterministic dt-aware 4-phase circular stick QTE solver (search -> fineApproach -> backtrackToPeak -> lockedHold),
 /// matching `LockpickPrecisionController` for GTA 6 Slim-Jim door lockpicking, Key-Cloner signal alignment & `(R)` hotwire ignition!
-public struct V22CircularStickQTE: Sendable {
+public struct V3CircularStickQTE: Sendable {
     public enum Phase: String, Sendable {
         case search
         case fineApproach
@@ -375,17 +375,17 @@ public struct V22CircularStickQTE: Sendable {
     }
 }
 
-/// Meta-Watchdog Anti-Rule-Loop Guard (`V22RuleLoopBreaker`):
+/// Meta-Watchdog Anti-Rule-Loop Guard (`V3RuleLoopBreaker`):
 /// Monitors a rolling 15s window of active FSM rule overrides. If ANY rule holds control for >= 12.0s continuously
 /// OR >= 80% of the last 15.0s while scene progress stalls (`meanMotion < 2.8` or S1 state hasn't exited the trigger),
 /// blacklists/mutes that rule for 18.0s and executes a 2.5s escape perturbation (`RULE_LOOP_BREAKER:<ruleName>`),
 /// preventing any single heuristic rule from hijacking an episode!
-public struct V22RuleLoopBreaker: Sendable {
+public struct V3RuleLoopBreaker: Sendable {
     public struct Sample: Sendable {
         public let ts: TimeInterval
         public let rule: String
         public let motionEma: Double
-        public let s1State: V22S1State
+        public let s1State: V3S1State
     }
 
     public static let monitoredRules: Set<String> = [
@@ -421,7 +421,7 @@ public struct V22RuleLoopBreaker: Sendable {
     private var samples: [Sample] = []
     private var continuousRule: String = ""
     private var continuousSinceTs: TimeInterval = 0
-    private var continuousStartState: V22S1State = .unknown
+    private var continuousStartState: V3S1State = .unknown
     private var mutedRules: [String: TimeInterval] = [:]
 
     public private(set) var activeEscapeRule: String = ""
@@ -497,7 +497,7 @@ public struct V22RuleLoopBreaker: Sendable {
     public mutating func observeAndCheck(
         fsmOverride: String,
         motionEma: Double,
-        s1State: V22S1State,
+        s1State: V3S1State,
         openSteerSign: Double,
         nowTs: TimeInterval
     ) -> String? {
@@ -568,7 +568,7 @@ public struct V22RuleLoopBreaker: Sendable {
 }
 
 /// Complete S1 perception snapshot from `VisionV2_2_ConvNeXtFemto.mlmodelc` (288x512 RGB FP16 on M4 ANE).
-public struct V22S1Perception: Codable, Equatable, Sendable {
+public struct V3S1Perception: Codable, Equatable, Sendable {
     public static let semClassNames8: [String] = [
         "Other", "Sky", "Road", "Vehicle", "Wall/Bldg", "Vegetation", "Water", "Person"
     ]
@@ -579,10 +579,10 @@ public struct V22S1Perception: Codable, Equatable, Sendable {
         "is_cutscene", "is_in_combat", "is_indoors", "is_unknown"
     ]
 
-    public let state: V22S1State
+    public let state: V3S1State
     public let stateProbs13: [Double]
     public let activeStates: [String]
-    public let qte: V22QTEClass
+    public let qte: V3QTEClass
     public let qteConfidence: Double
     /// 3-zone forward depth clearance in [0, 1] (0.0 = imminent obstacle, 1.0 = wide open / far).
     public let depthClearanceLeft: Double
@@ -606,8 +606,8 @@ public struct V22S1Perception: Codable, Equatable, Sendable {
     public let hasGpsAux: Bool
     public let visionStuckProb: Double
     /// Nearest non-minimap vehicle detection box (ignoring minimap corner cx < 0.24 && cy > 0.68).
-    public let nearestVehicle: V22DetBox?
-    public let detections: [V22DetBox]
+    public let nearestVehicle: V3DetBox?
+    public let detections: [V3DetBox]
     public let motionEma: Double
     public let isDuplicateFrame: Bool
     public let visionMs: Double
@@ -615,7 +615,7 @@ public struct V22S1Perception: Codable, Equatable, Sendable {
     public var isWanted: Bool { stateProbs13.count > 6 && stateProbs13[6] >= 0.50 }
     public var isLowHP: Bool { stateProbs13.count > 7 && stateProbs13[7] >= 0.50 }
 
-    public static let empty = V22S1Perception(
+    public static let empty = V3S1Perception(
         state: .unknown,
         stateProbs13: [Double](repeating: 0.0, count: 13),
         activeStates: [],
@@ -644,13 +644,13 @@ public struct V22S1Perception: Codable, Equatable, Sendable {
 
 // MARK: - 2. S2 Intent Chain Planner
 
-public enum V22IntentProgress: String, Codable, Sendable {
+public enum V3IntentProgress: String, Codable, Sendable {
     case `continue` = "continue"
     case done = "done"
     case abandon = "abandon"
 }
 
-public struct V22IntentNode: Identifiable, Equatable, Codable, Sendable {
+public struct V3IntentNode: Identifiable, Equatable, Codable, Sendable {
     public let id: String
     public let titleZh: String
     public let intentBankKey: String
@@ -672,24 +672,24 @@ public struct V22IntentNode: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
-public struct V22S2PlanSnapshot: Equatable, Codable, Sendable {
+public struct V3S2PlanSnapshot: Equatable, Codable, Sendable {
     public let goalText: String
     public let presetKey: String
-    public let chain: [V22IntentNode]
+    public let chain: [V3IntentNode]
     public let activeIndex: Int
-    public let activeNode: V22IntentNode
+    public let activeNode: V3IntentNode
     public let elapsedInNodeSec: Double
     public let stallSec: Double
-    public let lastProgress: V22IntentProgress
+    public let lastProgress: V3IntentProgress
     public let cycleCount: Int
     public let statusNoteZh: String
 
-    public static let initial = V22S2PlanSnapshot(
+    public static let initial = V3S2PlanSnapshot(
         goalText: "steal_and_sell_car",
         presetKey: "steal_and_sell_car",
-        chain: V22S2IntentPlanner.chainForPreset("steal_and_sell_car"),
+        chain: V3S2IntentPlanner.chainForPreset("steal_and_sell_car"),
         activeIndex: 0,
-        activeNode: V22S2IntentPlanner.chainForPreset("steal_and_sell_car")[0],
+        activeNode: V3S2IntentPlanner.chainForPreset("steal_and_sell_car")[0],
         elapsedInNodeSec: 0,
         stallSec: 0,
         lastProgress: .continue,
@@ -699,7 +699,7 @@ public struct V22S2PlanSnapshot: Equatable, Codable, Sendable {
 }
 
 /// Recorded S2 stage transition event for live audit & anti-regression verification.
-public struct V22StageTransitionEvent: Codable, Equatable, Sendable {
+public struct V3StageTransitionEvent: Codable, Equatable, Sendable {
     public let ts: Double
     public let fromIndex: Int
     public let fromNode: String
@@ -724,7 +724,7 @@ public struct V22StageTransitionEvent: Codable, Equatable, Sendable {
 /// Dynamic S2 Intent Chain Planner that decomposes a user goal or preset into executable intent nodes,
 /// evaluates S1 completion / stall / abandonment criteria, enforces anti-regression stage locking,
 /// auto-skips on-foot steps when already driving, and resolves the active 512-D CLIP `intent_vec`.
-public final class V22S2IntentPlanner: @unchecked Sendable {
+public final class V3S2IntentPlanner: @unchecked Sendable {
     public static let availablePresets: [(key: String, titleZh: String)] = [
         ("steal_and_sell_car", "💰 偷車→標記噴漆店→開車→賣車 (預設 Harness)"),
         ("find_car_and_cruise", "🚗 找車上車並巡航"),
@@ -736,7 +736,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
     private let lock = NSLock()
     private var goalText: String = "steal_and_sell_car"
     private var presetKey: String = "steal_and_sell_car"
-    private var chain: [V22IntentNode] = V22S2IntentPlanner.chainForPreset("steal_and_sell_car")
+    private var chain: [V3IntentNode] = V3S2IntentPlanner.chainForPreset("steal_and_sell_car")
     private var activeIndex: Int = 0
     private var nodeEnteredTs: TimeInterval = 0
     private var lastUpdateTs: TimeInterval = 0
@@ -746,11 +746,11 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
     private var inVehicleStableSec: Double = 0
     private var sellMenuClearedSec: Double = 0
     private var cycleCount: Int = 0
-    private var lastProgress: V22IntentProgress = .continue
+    private var lastProgress: V3IntentProgress = .continue
     private var statusNoteZh: String = "準備啟動 V3 偷車賣車 Harness"
     /// Anti-regression stage lock (default `true`): requires continuous >= 4.5s confirmed on_foot before regressing from Stage 4/5!
     private var intentStageLockFlag: Bool = true
-    private var stageTransitionsLog: [V22StageTransitionEvent] = []
+    private var stageTransitionsLog: [V3StageTransitionEvent] = []
     private var stageRegressionCounter: Int = 0
 
     public var intentStageLockEnabled: Bool {
@@ -758,7 +758,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
         set { lock.withLock { intentStageLockFlag = newValue } }
     }
 
-    public func stageAuditSnapshot() -> (transitions: [V22StageTransitionEvent], regressionCount: Int) {
+    public func stageAuditSnapshot() -> (transitions: [V3StageTransitionEvent], regressionCount: Int) {
         lock.withLock { (stageTransitionsLog, stageRegressionCounter) }
     }
 
@@ -774,7 +774,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
         if isReg {
             stageRegressionCounter += 1
         }
-        let ev = V22StageTransitionEvent(
+        let ev = V3StageTransitionEvent(
             ts: nowTs,
             fromIndex: fromIdx,
             fromNode: chain[fromIdx].id,
@@ -810,39 +810,39 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
         setGoal(initialGoal)
     }
 
-    public static func chainForPreset(_ preset: String) -> [V22IntentNode] {
+    public static func chainForPreset(_ preset: String) -> [V3IntentNode] {
         switch preset {
         case "steal_and_sell_car":
             return [
-                V22IntentNode(id: "find_car", titleZh: "1. 找車", intentBankKey: "scan_surroundings", timeoutSec: 20.0, stallLimitSec: 12.0),
-                V22IntentNode(id: "approach_car", titleZh: "2. 貼近車門", intentBankKey: "approach_car", timeoutSec: 18.0, stallLimitSec: 9.0),
-                V22IntentNode(id: "enter_and_hotwire", titleZh: "3. 上車/勾鎖/點火", intentBankKey: "interact_unlock", timeoutSec: 30.0, stallLimitSec: 18.0),
-                V22IntentNode(id: "mark_paynspray_map", titleZh: "4. 地圖標記噴漆店", intentBankKey: "hold_position", timeoutSec: 75.0, stallLimitSec: 999.0),
-                V22IntentNode(id: "drive_to_paynspray", titleZh: "5. 開車赴噴漆店", intentBankKey: "drive_straight", timeoutSec: 180.0, stallLimitSec: 18.0),
-                V22IntentNode(id: "sell_car_menu", titleZh: "6. 噴漆店賣車", intentBankKey: "hold_position", timeoutSec: 30.0, stallLimitSec: 999.0)
+                V3IntentNode(id: "find_car", titleZh: "1. 找車", intentBankKey: "scan_surroundings", timeoutSec: 20.0, stallLimitSec: 12.0),
+                V3IntentNode(id: "approach_car", titleZh: "2. 貼近車門", intentBankKey: "approach_car", timeoutSec: 18.0, stallLimitSec: 9.0),
+                V3IntentNode(id: "enter_and_hotwire", titleZh: "3. 上車/勾鎖/點火", intentBankKey: "interact_unlock", timeoutSec: 30.0, stallLimitSec: 18.0),
+                V3IntentNode(id: "mark_paynspray_map", titleZh: "4. 地圖標記噴漆店", intentBankKey: "hold_position", timeoutSec: 75.0, stallLimitSec: 999.0),
+                V3IntentNode(id: "drive_to_paynspray", titleZh: "5. 開車赴噴漆店", intentBankKey: "drive_straight", timeoutSec: 180.0, stallLimitSec: 18.0),
+                V3IntentNode(id: "sell_car_menu", titleZh: "6. 噴漆店賣車", intentBankKey: "hold_position", timeoutSec: 30.0, stallLimitSec: 999.0)
             ]
         case "drive_cruise":
             return [
-                V22IntentNode(id: "drive_cruise", titleZh: "道路巡航", intentBankKey: "drive_straight", timeoutSec: 45.0, stallLimitSec: 12.0),
-                V22IntentNode(id: "explore_next", titleZh: "持續探索路段", intentBankKey: "cruise_highway", timeoutSec: 45.0, stallLimitSec: 12.0)
+                V3IntentNode(id: "drive_cruise", titleZh: "道路巡航", intentBankKey: "drive_straight", timeoutSec: 45.0, stallLimitSec: 12.0),
+                V3IntentNode(id: "explore_next", titleZh: "持續探索路段", intentBankKey: "cruise_highway", timeoutSec: 45.0, stallLimitSec: 12.0)
             ]
         case "on_foot_explore":
             return [
-                V22IntentNode(id: "on_foot_explore", titleZh: "步行街區探索", intentBankKey: "walk_explore", timeoutSec: 30.0, stallLimitSec: 10.0),
-                V22IntentNode(id: "scan_area", titleZh: "環顧周遭環境", intentBankKey: "scan_surroundings", timeoutSec: 10.0, stallLimitSec: 8.0)
+                V3IntentNode(id: "on_foot_explore", titleZh: "步行街區探索", intentBankKey: "walk_explore", timeoutSec: 30.0, stallLimitSec: 10.0),
+                V3IntentNode(id: "scan_area", titleZh: "環顧周遭環境", intentBankKey: "scan_surroundings", timeoutSec: 10.0, stallLimitSec: 8.0)
             ]
         case "safe_stop":
             return [
-                V22IntentNode(id: "safe_stop", titleZh: "減速安全煞停", intentBankKey: "brake_stop", timeoutSec: 8.0, stallLimitSec: 999.0),
-                V22IntentNode(id: "hold_position", titleZh: "原地安全待命", intentBankKey: "hold_position", timeoutSec: 999.0, stallLimitSec: 999.0)
+                V3IntentNode(id: "safe_stop", titleZh: "減速安全煞停", intentBankKey: "brake_stop", timeoutSec: 8.0, stallLimitSec: 999.0),
+                V3IntentNode(id: "hold_position", titleZh: "原地安全待命", intentBankKey: "hold_position", timeoutSec: 999.0, stallLimitSec: 999.0)
             ]
         default: // "find_car_and_cruise"
             return [
-                V22IntentNode(id: "find_car", titleZh: "搜尋附近車輛", intentBankKey: "scan_surroundings", timeoutSec: 18.0, stallLimitSec: 10.0),
-                V22IntentNode(id: "approach_car", titleZh: "靠近目標車門", intentBankKey: "approach_car", timeoutSec: 18.0, stallLimitSec: 8.0),
-                V22IntentNode(id: "enter_car", titleZh: "按△上車/開門", intentBankKey: "interact_unlock", timeoutSec: 12.0, stallLimitSec: 9.0),
-                V22IntentNode(id: "drive_cruise", titleZh: "道路巡航駕駛", intentBankKey: "drive_straight", timeoutSec: 45.0, stallLimitSec: 14.0),
-                V22IntentNode(id: "explore_next", titleZh: "探索下個路段", intentBankKey: "cruise_highway", timeoutSec: 45.0, stallLimitSec: 14.0)
+                V3IntentNode(id: "find_car", titleZh: "搜尋附近車輛", intentBankKey: "scan_surroundings", timeoutSec: 18.0, stallLimitSec: 10.0),
+                V3IntentNode(id: "approach_car", titleZh: "靠近目標車門", intentBankKey: "approach_car", timeoutSec: 18.0, stallLimitSec: 8.0),
+                V3IntentNode(id: "enter_car", titleZh: "按△上車/開門", intentBankKey: "interact_unlock", timeoutSec: 12.0, stallLimitSec: 9.0),
+                V3IntentNode(id: "drive_cruise", titleZh: "道路巡航駕駛", intentBankKey: "drive_straight", timeoutSec: 45.0, stallLimitSec: 14.0),
+                V3IntentNode(id: "explore_next", titleZh: "探索下個路段", intentBankKey: "cruise_highway", timeoutSec: 45.0, stallLimitSec: 14.0)
             ]
         }
     }
@@ -878,11 +878,11 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
     }
 
     /// Dynamically replaces the active S2 chain with Pause-to-Plan steps (Item 1) and aligns `activeIndex` to current `S1`.
-    public func applyPausePlan(goalText rawGoal: String, steps: [V22PausePlanStep], currentS1: V22S1Perception, nowTs: TimeInterval) {
+    public func applyPausePlan(goalText rawGoal: String, steps: [V3PausePlanStep], currentS1: V3S1Perception, nowTs: TimeInterval) {
         lock.withLock {
             let trimmed = rawGoal.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveGoal = trimmed.isEmpty ? V22PausePlanStep.defaultGoalPrompt : trimmed
-            let mappedNodes: [V22IntentNode] = steps.map { st in
+            let effectiveGoal = trimmed.isEmpty ? V3PausePlanStep.defaultGoalPrompt : trimmed
+            let mappedNodes: [V3IntentNode] = steps.map { st in
                 let lowerIntent = st.intentPrompt.lowercased()
                 let nodeId: String
                 let bankKey: String
@@ -905,7 +905,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
                 } else {
                     nodeId = "on_foot_explore"; bankKey = "walk_explore"
                 }
-                return V22IntentNode(
+                return V3IntentNode(
                     id: nodeId,
                     titleZh: "\(st.stepId). \(st.label)",
                     intentBankKey: bankKey,
@@ -995,11 +995,11 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
         lock.withLock { goalText }
     }
 
-    public func snapshot(nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) -> V22S2PlanSnapshot {
+    public func snapshot(nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) -> V3S2PlanSnapshot {
         lock.withLock {
             let idx = max(0, min(chain.count - 1, activeIndex))
             let elapsed = nodeEnteredTs > 0 ? max(0, nowTs - nodeEnteredTs) : 0
-            return V22S2PlanSnapshot(
+            return V3S2PlanSnapshot(
                 goalText: goalText,
                 presetKey: presetKey,
                 chain: chain,
@@ -1015,7 +1015,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
     }
 
     /// Judge S2 intent progress from S1 perception and advance/cycle/skip intent nodes automatically.
-    public func update(s1: V22S1Perception, nowTs: TimeInterval, ruleHints: V22RuleHints = .empty) -> V22S2PlanSnapshot {
+    public func update(s1: V3S1Perception, nowTs: TimeInterval, ruleHints: V3RuleHints = .empty) -> V3S2PlanSnapshot {
         lock.withLock {
             if nodeEnteredTs <= 0 {
                 nodeEnteredTs = nowTs
@@ -1028,7 +1028,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
             let isHarnessMapOrSell = (preCurId == "mark_paynspray_map" || preCurId == "sell_car_menu")
             if !isHarnessMapOrSell && (s1.state == .loading || s1.state == .cutscene || s1.state == .menu || s1.state == .map) {
                 let idx = max(0, min(chain.count - 1, activeIndex))
-                return V22S2PlanSnapshot(
+                return V3S2PlanSnapshot(
                     goalText: goalText,
                     presetKey: presetKey,
                     chain: chain,
@@ -1105,7 +1105,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
                 stallSec = max(0.0, stallSec - dt * 1.5)
             }
 
-            var progress: V22IntentProgress = .continue
+            var progress: V3IntentProgress = .continue
             var note = "執行中：\(node.titleZh)"
 
             switch node.id {
@@ -1389,8 +1389,8 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
 
     /// Resolve the best 512-D CLIP intent bank key for the active S2 node + S1 context.
     public func resolveIntentBankKey(
-        plan: V22S2PlanSnapshot,
-        s1: V22S1Perception,
+        plan: V3S2PlanSnapshot,
+        s1: V3S1Perception,
         navHint: Double,
         availableKeys: Set<String>
     ) -> String {
@@ -1435,9 +1435,9 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
         return availableKeys.contains("drive_straight") ? "drive_straight" : (availableKeys.first ?? "drive_straight")
     }
 
-    private func makeSnapshotLocked(nowTs: TimeInterval) -> V22S2PlanSnapshot {
+    private func makeSnapshotLocked(nowTs: TimeInterval) -> V3S2PlanSnapshot {
         let idx = max(0, min(chain.count - 1, activeIndex))
-        return V22S2PlanSnapshot(
+        return V3S2PlanSnapshot(
             goalText: goalText,
             presetKey: presetKey,
             chain: chain,
@@ -1454,7 +1454,7 @@ public final class V22S2IntentPlanner: @unchecked Sendable {
 
 // MARK: - 3. S0 World Model Policy Output & Unified Pipeline Output
 
-public struct V22S0PolicyOutput: Codable, Equatable, Sendable {
+public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
     /// Exact 10-button index mapping trained in V2.2-Final (`manifest.json` `button_names_10`).
     public static let buttonNames10: [String] = [
         "cross", "circle", "square", "triangle",
@@ -1510,7 +1510,7 @@ public struct V22S0PolicyOutput: Codable, Equatable, Sendable {
         self.camPose = camPose
     }
 
-    public static let empty = V22S0PolicyOutput(
+    public static let empty = V3S0PolicyOutput(
         valid: false,
         rawLx: 0, rawLy: 0, rawRx: 0, rawRy: 0, rawR2: 0, rawL2: 0,
         btnProbs10: [Double](repeating: 0.0, count: 10),
@@ -1526,9 +1526,9 @@ public struct V22S0PolicyOutput: Codable, Equatable, Sendable {
     )
 }
 
-/// Unified per-tick output of `WorldModelV22Pipeline` combining S2 Intent, S1 Perception,
+/// Unified per-tick output of `WorldModelV3Pipeline` combining S2 Intent, S1 Perception,
 /// S0 World Model Policy, Hybrid FSM Arbiter, and final DualSense command.
-public struct V22PipelineOutput: Codable, Equatable, Sendable {
+public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let valid: Bool
     public let lx: Int16
     public let ly: Int16
@@ -1538,9 +1538,9 @@ public struct V22PipelineOutput: Codable, Equatable, Sendable {
     public let l2: UInt8
     public let buttons: UInt32
     public let activeKeys: [String]
-    public let s2: V22S2PlanSnapshot
-    public let s1: V22S1Perception
-    public let s0: V22S0PolicyOutput
+    public let s2: V3S2PlanSnapshot
+    public let s1: V3S1Perception
+    public let s0: V3S0PolicyOutput
     public let fsmOverride: String
     public let safetyBrakeActive: Bool
     public let lowConfCaution: Bool
@@ -1550,8 +1550,8 @@ public struct V22PipelineOutput: Codable, Equatable, Sendable {
     public let rewardProxy: Double
     public let explanationZh: String
     public let timestampSec: Double
-    public let v3: V22V3TelemetrySnapshot
-    public let ruleAudit: V22RuleAuditSnapshot
+    public let v3: V3TelemetrySnapshot
+    public let ruleAudit: V3RuleAuditSnapshot
 
     public init(
         valid: Bool,
@@ -1559,9 +1559,9 @@ public struct V22PipelineOutput: Codable, Equatable, Sendable {
         r2: UInt8, l2: UInt8,
         buttons: UInt32,
         activeKeys: [String],
-        s2: V22S2PlanSnapshot,
-        s1: V22S1Perception,
-        s0: V22S0PolicyOutput,
+        s2: V3S2PlanSnapshot,
+        s1: V3S1Perception,
+        s0: V3S0PolicyOutput,
         fsmOverride: String,
         safetyBrakeActive: Bool,
         lowConfCaution: Bool,
@@ -1571,8 +1571,8 @@ public struct V22PipelineOutput: Codable, Equatable, Sendable {
         rewardProxy: Double,
         explanationZh: String,
         timestampSec: Double,
-        v3: V22V3TelemetrySnapshot = .empty,
-        ruleAudit: V22RuleAuditSnapshot = .mlOnly
+        v3: V3TelemetrySnapshot = .empty,
+        ruleAudit: V3RuleAuditSnapshot = .mlOnly
     ) {
         self.valid = valid
         self.lx = lx; self.ly = ly; self.rx = rx; self.ry = ry
@@ -1593,7 +1593,7 @@ public struct V22PipelineOutput: Codable, Equatable, Sendable {
         self.ruleAudit = ruleAudit
     }
 
-    public static let empty = V22PipelineOutput(
+    public static let empty = V3PipelineOutput(
         valid: false,
         lx: 0, ly: 0, rx: 0, ry: 0,
         r2: 0, l2: 0,
@@ -1615,9 +1615,9 @@ public struct V22PipelineOutput: Codable, Equatable, Sendable {
     )
 }
 
-// MARK: - 4. RL / BC Rollout & HUD Video Recorder (`V22RolloutRecorder`)
+// MARK: - 4. RL / BC Rollout & HUD Video Recorder (`V3RolloutRecorder`)
 
-public struct V22RolloutFrameRecord: Codable, Sendable {
+public struct V3RolloutFrameRecord: Codable, Sendable {
     public struct FinalCmd: Codable, Sendable {
         public let lx: Int16
         public let ly: Int16
@@ -1652,7 +1652,7 @@ public struct V22RolloutFrameRecord: Codable, Sendable {
     public let s1WaterFrac: Double
     public let s1BottomRightPromptBrightFrac: Double
     public let s1MotionEma: Double
-    public let s1NearestVehicle: V22DetBox?
+    public let s1NearestVehicle: V3DetBox?
     public let s0ActCont6: [Double]
     public let s0BtnProbs10: [Double]
     public let s0Traj5: [[Double]]
@@ -1691,7 +1691,7 @@ public struct V22RolloutFrameRecord: Codable, Sendable {
     public let actionSource: String
 }
 
-public struct V22RolloutSummary: Codable, Equatable, Sendable {
+public struct V3RolloutSummary: Codable, Equatable, Sendable {
     public let runId: String
     public let folderPath: String
     public let videoPath: String
@@ -1715,9 +1715,9 @@ public struct V22RolloutSummary: Codable, Equatable, Sendable {
 }
 
 /// Hardware-accelerated H.264 640x360 HUD Video + Offline-RL/DAgger JSONL Rollout Recorder.
-/// Writes `live_hud.mp4`, `rollout.jsonl`, and `meta.json` under `world_model_v1/v22_live_runs/<timestamp>_<id>/`.
-public final class V22RolloutRecorder: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "ps5.v22.rollout.recorder", qos: .userInitiated)
+/// Writes `live_hud.mp4`, `rollout.jsonl`, and `meta.json` under `world_model/v3_live_runs/<timestamp>_<id>/`.
+public final class V3RolloutRecorder: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "ps5.v3.rollout.recorder", qos: .userInitiated)
     private let stateLock = NSLock()
     /// Strictly software renderer so zero Metal GPU command buffers compete with MLX VLM!
     private let ciContext = CIContext(options: [.useSoftwareRenderer: true])
@@ -1762,7 +1762,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
     private var atomicLowConfFrames: Int = 0
     private var atomicSafetyBrakeFrames: Int = 0
     private var atomicRunPath: String? = nil
-    private var atomicLastSummary: V22RolloutSummary? = nil
+    private var atomicLastSummary: V3RolloutSummary? = nil
 
     public init() {}
 
@@ -1772,7 +1772,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
     public var currentLowConfFrames: Int { stateLock.withLock { atomicLowConfFrames } }
     public var currentSafetyBrakeFrames: Int { stateLock.withLock { atomicSafetyBrakeFrames } }
     public var currentRunFolderPath: String? { stateLock.withLock { atomicRunPath } }
-    public var lastSummary: V22RolloutSummary? { stateLock.withLock { atomicLastSummary } }
+    public var lastSummary: V3RolloutSummary? { stateLock.withLock { atomicLastSummary } }
 
     public func startRecording(projectDir: String, goalText: String) throws -> String {
         try queue.sync {
@@ -1780,8 +1780,11 @@ public final class V22RolloutRecorder: @unchecked Sendable {
                 return existing.path
             }
             let fm = FileManager.default
-            let runsRoot = URL(fileURLWithPath: projectDir)
-                .appendingPathComponent("world_model_v1/v22_live_runs", isDirectory: true)
+            let projURL = URL(fileURLWithPath: projectDir)
+            let wmRoot = projURL.appendingPathComponent("world_model", isDirectory: true)
+            let legacyWmRoot = projURL.appendingPathComponent("world_model_v1", isDirectory: true)
+            let chosenRoot = (fm.fileExists(atPath: wmRoot.path) || !fm.fileExists(atPath: legacyWmRoot.path)) ? wmRoot : legacyWmRoot
+            let runsRoot = chosenRoot.appendingPathComponent("v3_live_runs", isDirectory: true)
             try fm.createDirectory(at: runsRoot, withIntermediateDirectories: true)
 
             let df = DateFormatter()
@@ -1820,7 +1823,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
                 sourcePixelBufferAttributes: attrs
             )
             guard w.canAdd(vIn) else {
-                throw NSError(domain: "V22RolloutRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot attach H.264 video input to AVAssetWriter"])
+                throw NSError(domain: "V3RolloutRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot attach H.264 video input to AVAssetWriter"])
             }
             w.add(vIn)
             w.startWriting()
@@ -1863,7 +1866,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
 
     /// Record one frame + full V2.2 telemetry into `live_hud.mp4` (with HUD overlay) and `rollout.jsonl` at up to 60 FPS.
     /// Non-blocking drop-if-busy guard guarantees recorder encoding NEVER queues backpressure or stalls `step()`!
-    public func appendIfDue(pixelBuffer srcPB: CVPixelBuffer, output: V22PipelineOutput, nowTs: TimeInterval) {
+    public func appendIfDue(pixelBuffer srcPB: CVPixelBuffer, output: V3PipelineOutput, nowTs: TimeInterval) {
         let canEnqueue: Bool = stateLock.withLock {
             guard atomicIsRecording, !appendInFlight else { return false }
             appendInFlight = true
@@ -1955,12 +1958,12 @@ public final class V22RolloutRecorder: @unchecked Sendable {
             let pts = CMTime(seconds: monoSec, preferredTimescale: 600)
             guard adp.append(pb, withPresentationTime: pts) else { return }
 
-            let act16Norm = WorldModelV22Pipeline.packAct16(
+            let act16Norm = WorldModelV3Pipeline.packAct16(
                 lx: output.lx, ly: output.ly, rx: output.rx, ry: output.ry,
                 r2: output.r2, l2: output.l2, buttons: output.buttons
             ).map { Double($0) }
 
-            let rec = V22RolloutFrameRecord(
+            let rec = V3RolloutFrameRecord(
                 frameIndex: idx,
                 timestampSec: monoSec,
                 monotonicNs: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
@@ -1997,7 +2000,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
                 needsVLMMenuAssist: output.needsVLMMenuAssist,
                 fsmOverride: output.fsmOverride,
                 totalAneMs: output.totalAneMs,
-                finalCmd: V22RolloutFrameRecord.FinalCmd(
+                finalCmd: V3RolloutFrameRecord.FinalCmd(
                     lx: output.lx, ly: output.ly, rx: output.rx, ry: output.ry,
                     r2: output.r2, l2: output.l2, buttons: output.buttons,
                     activeKeys: output.activeKeys, act16Norm: act16Norm
@@ -2052,7 +2055,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
         }
     }
 
-    public func stopRecording() async -> V22RolloutSummary? {
+    public func stopRecording() async -> V3RolloutSummary? {
         struct CapturedState {
             let writer: AVAssetWriter?
             let vIn: AVAssetWriterInput?
@@ -2114,7 +2117,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
         let videoURL = runDir.appendingPathComponent("live_hud.mp4")
         let jsonlURL = runDir.appendingPathComponent("rollout.jsonl")
         let metaURL = runDir.appendingPathComponent("meta.json")
-        let summary = V22RolloutSummary(
+        let summary = V3RolloutSummary(
             runId: st.runId,
             folderPath: runDir.path,
             videoPath: videoURL.path,
@@ -2152,7 +2155,7 @@ public final class V22RolloutRecorder: @unchecked Sendable {
 
     // MARK: - HUD Overlay Rendering (Pure CoreGraphics + CoreText, Thread-Safe)
 
-    private static func drawHUDOverlay(ctx: CGContext, width: Int, height: Int, output: V22PipelineOutput) {
+    private static func drawHUDOverlay(ctx: CGContext, width: Int, height: Int, output: V3PipelineOutput) {
         let W = CGFloat(width)
         let H = CGFloat(height)
 
@@ -2357,9 +2360,9 @@ public final class V22RolloutRecorder: @unchecked Sendable {
 /// Standalone Apple M4 ANE V2.2-Final Local ML Decision Pipeline:
 /// - **VisionV2_2_ConvNeXtFemto.mlmodelc** (288x512 RGB FP16 -> z_wm, sem, depth, det, clip, game_state13, qte4, nav_aux)
 /// - **WorldModelV2_2_CalibratedConf.mlmodelc** (8-frame causal temporal transformer -> act_cont, act_conf, btn_prob_cal, risk_prob_cal, stuck_logit, traj5, z_next_pred)
-/// - **S2 Intent Chain Planner + S1 State Judge + Hybrid Rule-Based FSM Arbiter + V22RolloutRecorder**
+/// - **S2 Intent Chain Planner + S1 State Judge + Hybrid Rule-Based FSM Arbiter + V3RolloutRecorder**
 /// Zero dependency on legacy DepthAnythingV2 / YOLO / CLIP / CleanSellCarController / V1 WorldModelS0Driver!
-public final class WorldModelV22Pipeline: @unchecked Sendable {
+public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     private struct RingEntry {
         let ts: TimeInterval
@@ -2397,8 +2400,8 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     /// Strictly `.cpuAndNeuralEngine` by default so 100% of Apple M4 Metal GPU stays reserved for MLX VLM!
     private var computeUnitsConfig: MLComputeUnits = .cpuAndNeuralEngine
 
-    public let planner = V22S2IntentPlanner()
-    public let recorder = V22RolloutRecorder()
+    public let planner = V3S2IntentPlanner()
+    public let recorder = V3RolloutRecorder()
 
     // Zero-Metal-GPU image conversion & pixel-motion scratch buffers (vImage fast path + CPU CIContext fallback)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: true])
@@ -2438,15 +2441,15 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     private var inferTimestamps: [TimeInterval] = []
 
     // Background CPU-only preview renderer queue (0% Metal GPU, never blocks hot 60 FPS control tick!)
-    private let previewQueue = DispatchQueue(label: "ps5.v22.preview.cpu", qos: .userInteractive)
-    public let previewRelay = V22PreviewLayerRelay()
+    private let previewQueue = DispatchQueue(label: "ps5.v3.preview.cpu", qos: .userInteractive)
+    public let previewRelay = V3PreviewLayerRelay()
     private var previewInFlight: Bool = false
 
     // S1 EMA hysteresis state
     private var stateProbsEma = [Double](repeating: 0.0, count: 13)
     private var hasStateEma: Bool = false
-    private var currentS1State: V22S1State = .unknown
-    private var candidateS1State: V22S1State? = nil
+    private var currentS1State: V3S1State = .unknown
+    private var candidateS1State: V3S1State? = nil
     private var candidateS1Streak: Int = 0
     private var waterSustainedFrames: Int = 0
 
@@ -2455,7 +2458,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     private var lastExecAct16 = [Float](repeating: 0.0, count: 16)
     private var pendingZPreds: [PendingLatentPred] = []
     private var lastPredictTs: TimeInterval = 0
-    private var lastOutput: V22PipelineOutput = .empty
+    private var lastOutput: V3PipelineOutput = .empty
 
     // Throttled CPU-only live preview images (0% Metal GPU, updated every 3rd inference tick ~10Hz)
     private var depthPreviewImage: CGImage? = nil
@@ -2469,9 +2472,9 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     private var reverseUntilTs: TimeInterval = 0
     private var reverseSteerSign: Double = 1.0
     // Marathon-verified deterministic QTE / Key-Cloner / Hotwire / Door-Hold state
-    private var rightStickQTE = V22CircularStickQTE(searchRadPerSec: 1.75, fineRadPerSec: 0.33, stickMagnitude: 0.96)
-    private var leftStickQTE = V22CircularStickQTE(searchRadPerSec: 1.75, fineRadPerSec: 0.33, stickMagnitude: 0.96)
-    private var keyClonerQTE = V22CircularStickQTE(searchRadPerSec: 1.80, fineRadPerSec: 0.33, stickMagnitude: 0.85)
+    private var rightStickQTE = V3CircularStickQTE(searchRadPerSec: 1.75, fineRadPerSec: 0.33, stickMagnitude: 0.96)
+    private var leftStickQTE = V3CircularStickQTE(searchRadPerSec: 1.75, fineRadPerSec: 0.33, stickMagnitude: 0.96)
+    private var keyClonerQTE = V3CircularStickQTE(searchRadPerSec: 1.80, fineRadPerSec: 0.33, stickMagnitude: 0.85)
     private var keyClonerActiveLastTick: Bool = false
     private var keyClonerCooldownUntilTs: TimeInterval = 0.0
     private var hotwireActiveLastTick: Bool = false
@@ -2490,28 +2493,28 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     private var doorHoldCycleCount: Int = 0
     private var doorUnwedgeUntilTs: TimeInterval = 0.0
     private var doorUnwedgeSign: Double = 1.0
-    /// Single Chain-of-Thought purity switches (exposed via GET /api/v22/status & POST /api/v22/config)
+    /// Single Chain-of-Thought purity switches (exposed via GET /api/v3/status & POST /api/v3/config)
     private var vlmAssistEnabledFlag: Bool = true
     private var vlmMapAndSellOnlyFlag: Bool = true
     /// K1–K5 runtime hard-invariant watchdog (§6.1)
     private var watchdogK1K5 = V3RuntimeWatchdogK1K5()
-    // Car transition window state fed into modular `V22RuleEngine`
+    // Car transition window state fed into modular `V3RuleEngine`
     private var carTransitionTriBlockUntilTs: TimeInterval = 0.0
     private var prevIsInVehicleForShield: Bool = false
     private var lastInVehicleTs: TimeInterval = 0.0
     private var lastPerceptionRuleFired: [String] = []
     private var lastPerceptionRuleShadowed: [String] = []
     /// Pluggable, hot-switchable 3-stage rule stack (`active` / `shadow` / `off`) with graduation stats.
-    public let ruleEngine = V22RuleEngine()
+    public let ruleEngine = V3RuleEngine()
     // Bottom-right contextual HUD prompt (`駛離 (□)` etc.) dwell/press/cooldown timers
     private var hudPromptDwellSec: Double = 0.0
     private var hudPromptPressUntilTs: TimeInterval = 0.0
     private var hudPromptCooldownUntilTs: TimeInterval = 0.0
-    private var ruleLoopBreaker = V22RuleLoopBreaker()
-    private var latentWatchdog = V22LatentWatchdog()
-    private var cameraPoseGuard = V22CameraPoseGuard()
-    private var objectMemoryPool = V22ObjectMemoryPool32()
-    private var pausePlanSteps: [V22PausePlanStep] = []
+    private var ruleLoopBreaker = V3RuleLoopBreaker()
+    private var latentWatchdog = V3LatentWatchdog()
+    private var cameraPoseGuard = V3CameraPoseGuard()
+    private var objectMemoryPool = V3ObjectMemoryPool32()
+    private var pausePlanSteps: [V3PausePlanStep] = []
     private var invertCameraPitchYFlag: Bool = false
     private var lastVLMAssistRequestTs: TimeInterval = 0
     private var vlmAssistTriggerCount: Int = 0
@@ -2546,6 +2549,10 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         lock.withLock { isV3ModelLoadedFlag }
     }
 
+    public var isVehicleEngineConfirmedRunning: Bool {
+        lock.withLock { vehicleEngineConfirmedRunning }
+    }
+
     public var modelVersionTag: String {
         lock.withLock { isV3ModelLoadedFlag ? "V3-EgoMemory-RoPE" : "V2.2-Final" }
     }
@@ -2562,7 +2569,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         }
     }
 
-    public var latestOutput: V22PipelineOutput {
+    public var latestOutput: V3PipelineOutput {
         lock.withLock { lastOutput }
     }
 
@@ -2582,7 +2589,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         recorder.currentRunFolderPath
     }
 
-    public var lastRolloutSummary: V22RolloutSummary? {
+    public var lastRolloutSummary: V3RolloutSummary? {
         recorder.lastSummary
     }
 
@@ -2636,7 +2643,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
                     self.isLoadingFlag = false
                     self.loadErrorMsg = error.localizedDescription
                 }
-                print("[WorldModelV22Pipeline] ❌ Failed to load V3 CoreML models: \(error.localizedDescription)")
+                print("[WorldModelV3Pipeline] ❌ Failed to load V3 CoreML models: \(error.localizedDescription)")
             }
         }
     }
@@ -2662,22 +2669,26 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     }
 
     private func loadModelsInternal(projectDir: String) throws {
+        let fm = FileManager.default
         let projURL = URL(fileURLWithPath: projectDir)
-        let v3Base = projURL.appendingPathComponent("world_model_v1/v3_trained/coreml_v3", isDirectory: true)
+        let v3PreferredBase = projURL.appendingPathComponent("world_model/v3_trained/coreml_v3", isDirectory: true)
+        let v3FallbackBase = projURL.appendingPathComponent("world_model_v1/v3_trained/coreml_v3", isDirectory: true)
+        let v3Base = fm.fileExists(atPath: v3PreferredBase.path) ? v3PreferredBase : v3FallbackBase
         let v3VisURL = v3Base.appendingPathComponent("VisionV3_ConvNeXtFemto.mlmodelc", isDirectory: true)
         let v3WmURL = v3Base.appendingPathComponent("WorldModelV3_EgoMemory_RoPE.mlmodelc", isDirectory: true)
 
-        let v22Base = projURL.appendingPathComponent("world_model_v1/v2_1_trained/coreml_v2_2", isDirectory: true)
-        let v22VisURL = v22Base.appendingPathComponent("VisionV2_2_ConvNeXtFemto.mlmodelc", isDirectory: true)
-        let v22WmURL = v22Base.appendingPathComponent("WorldModelV2_2_CalibratedConf.mlmodelc", isDirectory: true)
+        let legacyPreferredBase = projURL.appendingPathComponent("world_model/v2_1_trained/coreml_v2_2", isDirectory: true)
+        let legacyFallbackBase = projURL.appendingPathComponent("world_model_v1/v2_1_trained/coreml_v2_2", isDirectory: true)
+        let legacyBase = fm.fileExists(atPath: legacyPreferredBase.path) ? legacyPreferredBase : legacyFallbackBase
+        let legacyVisURL = legacyBase.appendingPathComponent("VisionV2_2_ConvNeXtFemto.mlmodelc", isDirectory: true)
+        let legacyWmURL = legacyBase.appendingPathComponent("WorldModelV2_2_CalibratedConf.mlmodelc", isDirectory: true)
 
-        let fm = FileManager.default
         let useV3 = fm.fileExists(atPath: v3VisURL.path) && fm.fileExists(atPath: v3WmURL.path)
-        let visURL = useV3 ? v3VisURL : v22VisURL
-        let wmURL = useV3 ? v3WmURL : v22WmURL
+        let visURL = useV3 ? v3VisURL : legacyVisURL
+        let wmURL = useV3 ? v3WmURL : legacyWmURL
         let v3BankURL = v3Base.appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
-        let v22BankURL = v22Base.appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
-        let bankURL = fm.fileExists(atPath: v3BankURL.path) ? v3BankURL : v22BankURL
+        let legacyBankURL = legacyBase.appendingPathComponent("intent_bank_clip512.json", isDirectory: false)
+        let bankURL = fm.fileExists(atPath: v3BankURL.path) ? v3BankURL : legacyBankURL
 
         let cfg = MLModelConfiguration()
         let selectedUnits = lock.withLock { computeUnitsConfig }
@@ -2706,9 +2717,9 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             self.loadErrorMsg = nil
         }
         if useV3 {
-            print("[WorldModelV22Pipeline] ✅ Loaded V3 VisionV3_ConvNeXtFemto + WorldModelV3_EgoMemory_RoPE (\(computeUnitsLabel), 0% GPU, \(parsedBank.count) intents)")
+            print("[WorldModelV3Pipeline] ✅ Loaded V3 VisionV3_ConvNeXtFemto + WorldModelV3_EgoMemory_RoPE (\(computeUnitsLabel), 0% GPU, \(parsedBank.count) intents)")
         } else {
-            print("[WorldModelV22Pipeline] ✅ Loaded V2.2-Final ConvNeXtFemto + CalibratedConf WM (\(computeUnitsLabel), 0% GPU, \(parsedBank.count) intents)")
+            print("[WorldModelV3Pipeline] ✅ Loaded V2.2-Final ConvNeXtFemto + CalibratedConf WM (\(computeUnitsLabel), 0% GPU, \(parsedBank.count) intents)")
         }
     }
 
@@ -2798,7 +2809,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         try recorder.startRecording(projectDir: projectDir, goalText: planner.currentGoalText)
     }
 
-    public func stopRolloutRecording() async -> V22RolloutSummary? {
+    public func stopRolloutRecording() async -> V3RolloutSummary? {
         await recorder.stopRecording()
     }
 
@@ -2814,7 +2825,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         public let isMenuAssist: Bool
         public let brokenRule: String
         public let consecutiveBreaks: Int
-        public let s1State: V22S1State
+        public let s1State: V3S1State
         public let activeGoal: String
         public let activeNodeId: String
         public let reasonZh: String
@@ -2876,20 +2887,20 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     }
 
     /// Applies Pause-to-Plan generated steps to S2 planner and aligns immediately with current S1 state.
-    public func applyPausePlan(goalText: String, steps: [V22PausePlanStep], nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) {
-        let curS1 = lock.withLock { () -> V22S1Perception in
+    public func applyPausePlan(goalText: String, steps: [V3PausePlanStep], nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        let curS1 = lock.withLock { () -> V3S1Perception in
             pausePlanSteps = steps
             return lastOutput.s1
         }
         planner.applyPausePlan(goalText: goalText, steps: steps, currentS1: curS1, nowTs: nowTs)
     }
 
-    public func currentPausePlanSteps() -> [V22PausePlanStep] {
+    public func currentPausePlanSteps() -> [V3PausePlanStep] {
         lock.withLock { pausePlanSteps }
     }
 
     /// Exposes 32-Slot Egocentric Object Memory target query (Item 4) to S2 / FSM / UI.
-    public func queryObjectMemoryTarget(classId: Int, nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) -> V22ObjectMemoryPool32.QueryResult? {
+    public func queryObjectMemoryTarget(classId: Int, nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate) -> V3ObjectMemoryPool32.QueryResult? {
         lock.withLock { objectMemoryPool.queryTarget(classId: classId, nowTs: nowTs) }
     }
 
@@ -3001,7 +3012,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         }
     }
 
-    /// Compact JSON-serializable status dictionary ready for `GET /api/v22/status`.
+    /// Compact JSON-serializable status dictionary ready for `GET /api/v3/status`.
     public func statusDictionary() -> [String: Any] {
         let out = latestOutput
         let plan = out.valid ? out.s2 : planner.snapshot()
@@ -3147,14 +3158,14 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         navHint: Double? = nil,
         humanTakeover: Bool = false,
         projectDir: String,
-        ruleHints: V22RuleHints = .empty,
+        ruleHints: V3RuleHints = .empty,
         frameId: UInt64? = nil
-    ) -> V22PipelineOutput {
+    ) -> V3PipelineOutput {
         ensureLoadedAsync(projectDir: projectDir)
 
         // Strictly deduplicate by NEW H.264 frame (`frameId` or `CVPixelBuffer` identity) — ZERO artificial 32ms/24ms cap!
         let frameKey = frameId ?? UInt64(bitPattern: Int64(ObjectIdentifier(pixelBuffer).hashValue))
-        let cachedCheck: (MLModel?, MLModel?, V22PipelineOutput?) = lock.withLock {
+        let cachedCheck: (MLModel?, MLModel?, V3PipelineOutput?) = lock.withLock {
             if lastOutput.valid && hasProcessedFrameKey && frameKey == lastProcessedFrameKey {
                 return (nil, nil, lastOutput)
             }
@@ -3215,8 +3226,8 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         let depthArrNow = visOut.featureValue(for: "depth")?.multiArrayValue
         let semArrNow = visOut.featureValue(for: "sem_logits")?.multiArrayValue
         let drivingCorridor = Self.computeDrivingCorridor(depthArr: depthArrNow, semArr: semArrNow)
-        let camGeom = V22CameraPoseGuard.analyzeGeometry(depthArr: depthArrNow, semArr: semArrNow)
-        let (v3Snap, pitchLiftRY, camSpinRateNow, s2TargetClsNow): (V22V3TelemetrySnapshot, Double, Double, Int?) = lock.withLock {
+        let camGeom = V3CameraPoseGuard.analyzeGeometry(depthArr: depthArrNow, semArr: semArrNow)
+        let (v3Snap, pitchLiftRY, camSpinRateNow, s2TargetClsNow): (V3TelemetrySnapshot, Double, Double, Int?) = lock.withLock {
             let dtReal = lastPredictTs > 0 ? max(0.004, min(0.50, nowTs - lastPredictTs)) : 0.016
             let prevLx = Double(lastExecAct16[0])
             let prevLy = Double(lastExecAct16[1])
@@ -3247,7 +3258,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             )
 
             // Resolve active S2 target class (0 = vehicle default for find_car / approach_car / steal_and_sell_car)
-            let activePauseStep: V22PausePlanStep? = (s2.activeIndex >= 0 && s2.activeIndex < pausePlanSteps.count)
+            let activePauseStep: V3PausePlanStep? = (s2.activeIndex >= 0 && s2.activeIndex < pausePlanSteps.count)
                 ? pausePlanSteps[s2.activeIndex]
                 : nil
             let s2TargetCls: Int? = activePauseStep?.targetClassIndex
@@ -3265,7 +3276,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             let memQuery = objectMemoryPool.queryTarget(classId: s2TargetCls ?? 0, nowTs: nowTs)
             let stepCount = pausePlanSteps.isEmpty ? s2.chain.count : pausePlanSteps.count
             let stepLabel = activePauseStep?.label ?? s2.activeNode.titleZh
-            let snap = V22V3TelemetrySnapshot(
+            let snap = V3TelemetrySnapshot(
                 frameId: frameKey,
                 dtSec: dtReal,
                 zDelta: wd.zDelta,
@@ -3435,7 +3446,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             }
         }
 
-        // 7. Record into V22RolloutRecorder if recording is active (async drop-if-busy, 0ms stall!)
+        // 7. Record into V3RolloutRecorder if recording is active (async drop-if-busy, 0ms stall!)
         if recorder.isRecording {
             recorder.appendIfDue(pixelBuffer: pixelBuffer, output: output, nowTs: nowTs)
         }
@@ -3458,17 +3469,17 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         activeKeys: [String] = [],
         projectDir: String,
         frameId: UInt64? = nil
-    ) -> V22PipelineOutput {
+    ) -> V3PipelineOutput {
         // Update causal action history immediately with human's true control
         let humanAct16 = Self.packAct16(lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2, buttons: buttons)
         let frameKey = frameId ?? UInt64(bitPattern: Int64(ObjectIdentifier(pixelBuffer).hashValue))
-        let prev = lock.withLock { () -> V22PipelineOutput in
+        let prev = lock.withLock { () -> V3PipelineOutput in
             lastExecAct16 = humanAct16
             return lastOutput
         }
 
         // Run shadow perception on every NEW H.264 frame (keeps 0.5s ring & S1 fresh!)
-        let shadow: V22PipelineOutput
+        let shadow: V3PipelineOutput
         if isLoaded {
             let needsTick = lock.withLock { !hasProcessedFrameKey || frameKey != lastProcessedFrameKey }
             if needsTick {
@@ -3483,7 +3494,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
 
         let keys = activeKeys.isEmpty ? Self.buttonNamesFromBitmask(buttons) : activeKeys
         let reward = computeRewardProxy(s1: shadow.s1, s0: shadow.s0, safetyBrake: false, humanTakeover: true)
-        let out = V22PipelineOutput(
+        let out = V3PipelineOutput(
             valid: true,
             lx: lx, ly: ly, rx: rx, ry: ry,
             r2: r2, l2: l2,
@@ -3516,7 +3527,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
 
     // MARK: - Internal Shadow Tick During Human Takeover
 
-    private func stepShadowPerceptionOnly(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval, projectDir: String, frameKey: UInt64) -> V22PipelineOutput {
+    private func stepShadowPerceptionOnly(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval, projectDir: String, frameKey: UInt64) -> V3PipelineOutput {
         let models: (MLModel?, MLModel?) = lock.withLock { (visionModel, worldModel) }
         guard let vis = models.0, let wm = models.1 else { return latestOutput }
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -3602,7 +3613,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             loopAlert: false,
             s2TargetClassIndex: 0
         )
-        var s0 = V22S0PolicyOutput.empty
+        var s0 = V3S0PolicyOutput.empty
         if let wmIn,
            let wmProv = try? MLDictionaryFeatureProvider(dictionary: wmIn),
            let wmOut = try? wm.prediction(from: wmProv) {
@@ -3637,7 +3648,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
                 inferTimestamps.removeFirst(firstKeep)
             }
         }
-        return V22PipelineOutput(
+        return V3PipelineOutput(
             valid: true, lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: 0, activeKeys: [],
             s2: s2, s1: s1, s0: s0, fsmOverride: "HUMAN_TAKEOVER",
             safetyBrakeActive: false, lowConfCaution: (s0.actConf < 0.78 || s0.oodConf < 0.55),
@@ -3790,8 +3801,8 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         bottomRightPromptBrightFrac: Double,
         nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate,
         isDrivingGoalHint: Bool = false,
-        ruleHints: V22RuleHints
-    ) -> V22S1Perception {
+        ruleHints: V3RuleHints
+    ) -> V3S1Perception {
         // Compute SemSeg stats (RoadCX, roadFrac, vehFrac, lowerCenterVehFrac, waterFrac),
         // 3-zone Depth clearance, and CenterNet Detections FIRST so S1 state guards use verified geometry & semantics!
         let semStats = Self.computeSemSegStats(
@@ -3817,7 +3828,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         let rawStateLogits = Self.readFloat16Array1D(visOut.featureValue(for: "game_state_logits")?.multiArrayValue, count: 13)
         let rawProbs = rawStateLogits.map { Self.sigmoid($0) }
 
-        let (emaProbs, judgedState): ([Double], V22S1State) = lock.withLock {
+        let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
             if !hasStateEma {
                 stateProbsEma = rawProbs
                 hasStateEma = true
@@ -3834,7 +3845,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             }
 
             // Evaluate Stage 1 modular Perception Fix rules (open-top UTV, night top-down car, causal R2 latch)
-            let percInput = V22PerceptionRuleInput(
+            let percInput = V3PerceptionRuleInput(
                 probs: stateProbsEma,
                 roadFrac: semStats.roadFrac,
                 vehFrac: semStats.vehFrac,
@@ -3888,7 +3899,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
 
         var activeStates: [String] = []
         for i in 0..<13 where emaProbs[i] >= 0.48 {
-            activeStates.append(V22S1Perception.gameStateNames13[i])
+            activeStates.append(V3S1Perception.gameStateNames13[i])
         }
 
         // 2. QTE 4-class softmax: ["none", "door_prompt", "lockpick_hotwire", "menu_confirm"]
@@ -3900,7 +3911,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             bestQteProb = qteProbs[i]
             bestQteIdx = i
         }
-        let qteClass: V22QTEClass
+        let qteClass: V3QTEClass
         if bestQteIdx > 0 && bestQteProb >= 0.45 {
             switch bestQteIdx {
             case 1: qteClass = .doorPrompt
@@ -3918,7 +3929,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         let hasGpsAux = navAux[1] > 0.5
         let visionStuckProb = Self.sigmoid(navAux[3])
 
-        return V22S1Perception(
+        return V3S1Perception(
             state: judgedState,
             stateProbs13: emaProbs,
             activeStates: activeStates,
@@ -3955,8 +3966,8 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         depthClearanceCenter: Double,
         wasInVehicle: Bool = false,
         ruleEngineInVehicleOverride: Bool = false,
-        ruleHints: V22RuleHints
-    ) -> V22S1State {
+        ruleHints: V3RuleHints
+    ) -> V3S1State {
         guard probs.count >= 13 else { return .unknown }
         // Priority hierarchy: non-interactive / critical overlays first
         if probs[2] >= 0.55 { return .loading }
@@ -4047,7 +4058,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     /// Pure-CPU (<0.03ms, 0% GPU) 7-sector horizontal driving corridor scanner combining:
     /// - VisionV2_2 `sem_logits` (class 2 Road vs class 3 Vehicle / 4 Wall / 5 Vegetation / 7 Person)
     /// - VisionV2_2 `depth` (inverse disparity: lower = farther deep-horizon corridor; higher = imminent obstacle)
-    private static func computeDrivingCorridor(depthArr: MLMultiArray?, semArr: MLMultiArray?) -> V22DrivingCorridor {
+    private static func computeDrivingCorridor(depthArr: MLMultiArray?, semArr: MLMultiArray?) -> V3DrivingCorridor {
         guard let dArr = depthArr else { return .empty }
         let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
         let dSH = dArr.strides.count >= 4 ? dArr.strides[2].intValue : Self.semW
@@ -4146,7 +4157,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         let frontImpactDisp = frontSamples.isEmpty ? 0.30 : frontSamples[p85Idx]
         let frontBlocked = frontImpactDisp > 0.78
 
-        return V22DrivingCorridor(
+        return V3DrivingCorridor(
             aimX: aimX,
             bestScore: max(0.0, min(1.0, bestScore)),
             frontImpactDisp: frontImpactDisp,
@@ -4248,7 +4259,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         return SemSegStats(roadCx: normCx, hasRoad: true, roadFrac: roadFrac, vehFrac: vehFrac, lowerCenterVehFrac: lowerCenterVehFrac, waterFrac: waterFrac)
     }
 
-    private static func parseDetections(hmArr: MLMultiArray?, whArr: MLMultiArray?) -> ([V22DetBox], V22DetBox?) {
+    private static func parseDetections(hmArr: MLMultiArray?, whArr: MLMultiArray?) -> ([V3DetBox], V3DetBox?) {
         guard let hm = hmArr, let wh = whArr,
               hm.strides.count >= 4, wh.strides.count >= 4 else {
             return ([], nil)
@@ -4264,7 +4275,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
 
         let classNames = ["vehicle", "person", "prop", "door", "obstacle", "target"]
         let numClasses = min(classNames.count, hm.shape.count >= 2 ? hm.shape[1].intValue : 3)
-        var boxes: [V22DetBox] = []
+        var boxes: [V3DetBox] = []
         boxes.reserveCapacity(12)
 
         // Active CenterNet classes (V2.2: 0..2, V3: 0..5) with 3x3 local-max NMS
@@ -4301,7 +4312,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
 
                     let bw = max(0.02, min(0.95, Double(whPtr[gy * whSH + gx * whSW])))
                     let bh = max(0.02, min(0.95, Double(whPtr[whSC + gy * whSH + gx * whSW])))
-                    boxes.append(V22DetBox(
+                    boxes.append(V3DetBox(
                         label: classNames[ci],
                         classIndex: ci,
                         cx: cx, cy: cy, w: bw, h: bh,
@@ -4509,7 +4520,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         validFrames: Int,
         wmMs: Double,
         camPose: [Double] = [0.0, 0.4, 0.0]
-    ) -> V22S0PolicyOutput {
+    ) -> V3S0PolicyOutput {
         let act6 = Self.readFloat16Array1D(wmOut.featureValue(for: "act_cont")?.multiArrayValue, count: 6)
         let btn10 = Self.readFloat16Array1D(wmOut.featureValue(for: "btn_prob_cal")?.multiArrayValue, count: 10)
             .map { max(0.0, min(1.0, $0)) }
@@ -4535,7 +4546,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             }
         }
 
-        return V22S0PolicyOutput(
+        return V3S0PolicyOutput(
             valid: true,
             rawLx: max(-1.0, min(1.0, act6[0])),
             rawLy: max(-1.0, min(1.0, act6[1])),
@@ -4563,18 +4574,18 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     // MARK: - Hybrid Rule-Based FSM Arbiter + Safety Gate + Over-Damped Filter
 
     internal func arbitrateFSM(
-        s2: V22S2PlanSnapshot,
-        s1: V22S1Perception,
-        s0: V22S0PolicyOutput,
+        s2: V3S2PlanSnapshot,
+        s1: V3S1Perception,
+        s0: V3S0PolicyOutput,
         navHint: Double,
-        v3: V22V3TelemetrySnapshot,
-        corridor: V22DrivingCorridor = .empty,
+        v3: V3TelemetrySnapshot,
+        corridor: V3DrivingCorridor = .empty,
         pitchLiftRY: Double,
         nowTs: TimeInterval,
         humanTakeover: Bool,
         totalAneMs: Double,
-        ruleHints: V22RuleHints
-    ) -> V22PipelineOutput {
+        ruleHints: V3RuleHints
+    ) -> V3PipelineOutput {
         let dtStep: Double = lock.withLock {
             let d = lastFilterTs > 0 ? max(0.015, min(0.12, nowTs - lastFilterTs)) : 0.033
             lastFilterTs = nowTs
@@ -4806,13 +4817,13 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             }
         }
 
-        // Check current rule-mute state from V22RuleLoopBreaker (18s blacklist after any rule loop!)
+        // Check current rule-mute state from V3RuleLoopBreaker (18s blacklist after any rule loop!)
         let isMuted: (String) -> Bool = { rule in
             self.lock.withLock { self.ruleLoopBreaker.isMuted(rule, nowTs: nowTs) }
         }
 
         // Bottom-Right Contextual HUD Prompt (`駛離 (□)` on docked yacht/boat) detector:
-        // Triggers 0.35s `CB_BTN_SQUARE` press with 6.0s cooldown + V22RuleLoopBreaker protection!
+        // Triggers 0.35s `CB_BTN_SQUARE` press with 6.0s cooldown + V3RuleLoopBreaker protection!
         let hudPromptInBand = (s1.bottomRightPromptBrightFrac >= 0.015 && s1.bottomRightPromptBrightFrac <= 0.22)
             && (s1.motionEma < 1.5)
             && (s1.state != .cutscene && s1.state != .loading && s1.state != .busted && s1.state != .menu && s1.state != .map)
@@ -4952,7 +4963,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             fsmOverride = "QTE_LOCKPICK_L"
         }
         else if keyClonerActive && !isMuted("QTE_KEY_CLONER") {
-            let (qteOut, unlocked, aborted): ((x: Double, y: Double, phase: V22CircularStickQTE.Phase, angleDeg: Int), Bool, Bool) = lock.withLock {
+            let (qteOut, unlocked, aborted): ((x: Double, y: Double, phase: V3CircularStickQTE.Phase, angleDeg: Int), Bool, Bool) = lock.withLock {
                 let res = keyClonerQTE.step(dt: dtStep, redGlow: ruleHints.redGlowRatio)
                 let u = keyClonerQTE.unlockedNow
                 let a = keyClonerQTE.shouldAbort
@@ -4988,7 +4999,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             fsmOverride = "HUD_PROMPT_SQUARE"
         }
         else if hotwireRActive && !isMuted("QTE_HOTWIRE_R") {
-            let (qteOut, unlocked, aborted): ((x: Double, y: Double, phase: V22CircularStickQTE.Phase, angleDeg: Int), Bool, Bool) = lock.withLock {
+            let (qteOut, unlocked, aborted): ((x: Double, y: Double, phase: V3CircularStickQTE.Phase, angleDeg: Int), Bool, Bool) = lock.withLock {
                 let res = rightStickQTE.step(dt: dtStep, redGlow: ruleHints.redGlowRatio)
                 let u = rightStickQTE.unlockedNow
                 let a = rightStickQTE.shouldAbort
@@ -5255,7 +5266,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
                         tgtLx = max(-0.68, min(0.68, tgtLx + s1.roadCenterX * 0.30))
                     }
                     // Note: Spurious low-speed L2 reverse filter & R2 cruise throttle floor now live cleanly in
-                    // `V22RuleEngine` (`assist.anti_spurious_reverse` & `assist.cruise_throttle_floor`)!
+                    // `V3RuleEngine` (`assist.anti_spurious_reverse` & `assist.cruise_throttle_floor`)!
                 }
             } else {
                 // On-foot / indoors: STRICTLY lock R2 & L2 unless actively in combat (prevents shooting civilians!)
@@ -5307,7 +5318,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             }
         }
 
-        // --- Item 2 & 3 Core Watchdog Guards + Modular V22RuleEngine Stack (Stage 2 Policy Assist + Stage 3 Hardware Shields) ---
+        // --- Item 2 & 3 Core Watchdog Guards + Modular V3RuleEngine Stack (Stage 2 Policy Assist + Stage 3 Hardware Shields) ---
         let isBlockingInteractive = (fsmOverride == "CUTSCENE_HOLD" || fsmOverride == "LOADING_HOLD" || fsmOverride == "BUSTED_HOLD"
             || fsmOverride == "MENU_ESCAPE" || fsmOverride == "MENU_NEEDS_VLM" || fsmOverride == "HARNESS_MARK_SPRAY_MAP"
             || fsmOverride == "HARNESS_SELL_CAR_MENU" || fsmOverride.hasPrefix("QTE_")
@@ -5360,7 +5371,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             }
         }
 
-        // --- Meta-Watchdog Anti-Rule-Loop Guard (`V22RuleLoopBreaker`) ---
+        // --- Meta-Watchdog Anti-Rule-Loop Guard (`V3RuleLoopBreaker`) ---
         if !humanTakeover && activeEscapeBeforeArb.0 == nil {
             let newlyBroken: String? = lock.withLock {
                 ruleLoopBreaker.observeAndCheck(
@@ -5402,10 +5413,10 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
         let (prevExecLyNow, percFired, percShadowed): (Double, [String], [String]) = lock.withLock {
             (Double(lastExecAct16[1]), lastPerceptionRuleFired, lastPerceptionRuleShadowed)
         }
-        var ruleAudit: V22RuleAuditSnapshot = .mlOnly
+        var ruleAudit: V3RuleAuditSnapshot = .mlOnly
         var zeroRightStickLPF = false
         if !humanTakeover {
-            var ruleCtx = V22RuleContext(
+            var ruleCtx = V3RuleContext(
                 nowTs: nowTs,
                 dtStep: dtStep,
                 s1: s1,
@@ -5430,7 +5441,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
                 prevExecLy: prevExecLyNow,
                 isMuted: isMuted
             )
-            var envelope = V22ActionEnvelope(
+            var envelope = V3ActionEnvelope(
                 lx: tgtLx, ly: tgtLy, rx: tgtRx, ry: tgtRy,
                 r2: tgtR2, l2: tgtL2,
                 buttonsMask: buttonsMask,
@@ -5525,7 +5536,7 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
             Int((fL2 * 100).rounded())
         )
 
-        return V22PipelineOutput(
+        return V3PipelineOutput(
             valid: true,
             lx: lxInt, ly: lyInt, rx: rxInt, ry: ryInt,
             r2: r2Byte, l2: l2Byte,
@@ -5551,8 +5562,8 @@ public final class WorldModelV22Pipeline: @unchecked Sendable {
     /// Dense offline-RL reward proxy for `rollout.jsonl`:
     /// rewards forward progress & road centering; penalizes high collision risk, low clearance, stuck, or human intervention.
     private func computeRewardProxy(
-        s1: V22S1Perception,
-        s0: V22S0PolicyOutput,
+        s1: V3S1Perception,
+        s0: V3S0PolicyOutput,
         safetyBrake: Bool,
         humanTakeover: Bool
     ) -> Double {

@@ -45,11 +45,13 @@ final class WorldModelV3IntegrationTests: XCTestCase {
     }
 
     func testV3PureANECoreMLLoadAnd30FrameRollout() throws {
-        let v3Vis = URL(fileURLWithPath: projectDir)
-            .appendingPathComponent("world_model_v1/v3_trained/coreml_v3/VisionV3_ConvNeXtFemto.mlmodelc")
+        let projURL = URL(fileURLWithPath: projectDir)
+        let preferredVis = projURL.appendingPathComponent("world_model/v3_trained/coreml_v3/VisionV3_ConvNeXtFemto.mlmodelc")
+        let legacyVis = projURL.appendingPathComponent("world_model_v1/v3_trained/coreml_v3/VisionV3_ConvNeXtFemto.mlmodelc")
+        let v3Vis = FileManager.default.fileExists(atPath: preferredVis.path) ? preferredVis : legacyVis
         try XCTSkipUnless(FileManager.default.fileExists(atPath: v3Vis.path), "V3 mlmodelc not present")
 
-        let pipe = WorldModelV22Pipeline()
+        let pipe = WorldModelV3Pipeline()
         pipe.preferredComputeUnits = .cpuAndNeuralEngine
         try pipe.loadSyncIfNeeded(projectDir: projectDir)
 
@@ -59,7 +61,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         pipe.setGoal("steal_and_sell_car")
 
         var aneTimes: [Double] = []
-        var lastOut: V22PipelineOutput = .empty
+        var lastOut: V3PipelineOutput = .empty
         let t0 = Date().timeIntervalSinceReferenceDate
 
         for i in 0..<30 {
@@ -74,7 +76,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
                 navHint: 0.12,
                 humanTakeover: false,
                 projectDir: projectDir,
-                ruleHints: V22RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.12),
+                ruleHints: V3RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.12),
                 frameId: UInt64(i + 1)
             )
             XCTAssertTrue(out.valid, "Step \(i) must produce valid V3 output")
@@ -123,13 +125,13 @@ final class WorldModelV3IntegrationTests: XCTestCase {
            let k1 = wd["k1"] as? [String: Any] {
             XCTAssertEqual(k1["rawVideoAvailable"] as? Bool, false, "K1 must honestly report rawVideoAvailable=false until dual-track raw.mp4 exists")
         } else {
-            XCTFail("watchdogK1K5.k1 missing from /api/v22/status payload")
+            XCTFail("watchdogK1K5.k1 missing from /api/v3/status payload")
         }
     }
 
     func testV3KeyClonerAndLockpickQTEChainAndMovementShield() {
-        // 1. V22CircularStickQTE unlock detection + empty-sweep circuit breaker
-        var qte = V22CircularStickQTE(searchRadPerSec: 1.80, fineRadPerSec: 0.33, stickMagnitude: 0.85)
+        // 1. V3CircularStickQTE unlock detection + empty-sweep circuit breaker
+        var qte = V3CircularStickQTE(searchRadPerSec: 1.80, fineRadPerSec: 0.33, stickMagnitude: 0.85)
         qte.reset(startingAngle: 0.0)
         // Hold sweet-spot redGlow for 0.50s then drop to 0.0 for 0.25s -> unlockedNow == true
         for _ in 0..<15 { _ = qte.step(dt: 0.035, redGlow: 0.035) }
@@ -145,8 +147,8 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         XCTAssertTrue(qte.shouldAbort, "Empty >666° (1.85 rev) sweep must trip hard abort breaker")
 
         // 2. Hardware shields during key_cloner: block LX/LY/R2/L2 & △/○/□/✕, preserve RX/RY!
-        let engine = V22RuleEngine()
-        var ctx = V22RuleContext(
+        let engine = V3RuleEngine()
+        var ctx = V3RuleContext(
             nowTs: 10.0,
             dtStep: 0.033,
             s1: .empty,
@@ -154,7 +156,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             s0: .empty,
             v3: .empty,
             corridor: .empty,
-            ruleHints: V22RuleHints(activeQTEType: "key_cloner", minimapVisible: true),
+            ruleHints: V3RuleHints(activeQTEType: "key_cloner", minimapVisible: true),
             navHint: 0.0,
             openSideSteer: 1.0,
             isInVehicle: true,
@@ -171,7 +173,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             prevExecLy: 0.0,
             isMuted: { _ in false }
         )
-        var action = V22ActionEnvelope(
+        var action = V3ActionEnvelope(
             lx: 0.9, ly: -0.9, rx: 0.85, ry: 0.20,
             r2: 0.8, l2: 0.5,
             buttonsMask: 0xFFFFFFFF,
@@ -192,20 +194,20 @@ final class WorldModelV3IntegrationTests: XCTestCase {
     }
 
     func testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit() {
-        let engine = V22RuleEngine()
-        let drivingPlan = V22S2PlanSnapshot(
+        let engine = V3RuleEngine()
+        let drivingPlan = V3S2PlanSnapshot(
             goalText: "steal_and_sell_car",
             presetKey: "steal_and_sell_car",
-            chain: V22S2IntentPlanner.chainForPreset("steal_and_sell_car"),
+            chain: V3S2IntentPlanner.chainForPreset("steal_and_sell_car"),
             activeIndex: 4,
-            activeNode: V22S2IntentPlanner.chainForPreset("steal_and_sell_car")[4],
+            activeNode: V3S2IntentPlanner.chainForPreset("steal_and_sell_car")[4],
             elapsedInNodeSec: 5.0,
             stallSec: 0.0,
             lastProgress: .continue,
             cycleCount: 0,
             statusNoteZh: "drive"
         )
-        let fastS1 = V22S1Perception(
+        let fastS1 = V3S1Perception(
             state: .inVehicle,
             stateProbs13: [0, 0, 0, 0.95, 0.02, 0, 0, 0, 0, 0, 0, 0, 0],
             activeStates: ["is_in_vehicle"],
@@ -230,19 +232,19 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             isDuplicateFrame: false,
             visionMs: 3.4
         )
-        let openCorridor = V22DrivingCorridor(aimX: 0.45, bestScore: 0.8, frontImpactDisp: 0.2, frontBlocked: false, openSideSign: 1.0, valid: true)
+        let openCorridor = V3DrivingCorridor(aimX: 0.45, bestScore: 0.8, frontImpactDisp: 0.2, frontBlocked: false, openSideSign: 1.0, valid: true)
 
         // 1. Moderate high-dynamic corner (|navSteer|=0.45 > 0.35): throttle capped <= 0.45, NOT overridden by cruise floor!
-        var ctx1 = V22RuleContext(
+        var ctx1 = V3RuleContext(
             nowTs: 100.0, dtStep: 0.033, s1: fastS1, s2: drivingPlan, s0: .empty, v3: .empty,
             corridor: openCorridor,
-            ruleHints: V22RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.45),
+            ruleHints: V3RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.45),
             navHint: 0.45, openSideSteer: 1.0, isInVehicle: true, isActiveMotionGoal: true,
             isBlockingInteractive: false, isLockpickHotwire: false, isLockpickLeft: false,
             allowExitVehicleByIntent: false, triTransitionBlocked: false, recentlyInVehicle: true,
             lowConfCaution: false, safetyBrakeActive: false, prevExecLy: 0.0, isMuted: { _ in false }
         )
-        var act1 = V22ActionEnvelope(lx: 0.0, ly: 0.0, rx: 0.5, ry: 0.3, r2: 0.90, l2: 0.0, buttonsMask: 0xFFFF, fsmOverride: "NONE")
+        var act1 = V3ActionEnvelope(lx: 0.0, ly: 0.0, rx: 0.5, ry: 0.3, r2: 0.90, l2: 0.0, buttonsMask: 0xFFFF, fsmOverride: "NONE")
         _ = engine.evaluateActionPipeline(context: &ctx1, action: &act1)
         XCTAssertEqual(act1.fsmOverride, "HIGHSPEED_CORNER_SLOWDOWN")
         XCTAssertLessThanOrEqual(act1.r2, 0.45, "Cruise floor must NOT override high-dynamic corner slowdown")
@@ -252,16 +254,16 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         XCTAssertLessThan(abs(act1.lx), 0.12, "Steering slew-rate limiter must prevent 1-frame snap at high speed")
 
         // 2. Sharp high-dynamic corner (|navSteer|=0.72 > 0.58): lift gas (R2=0) + light trail-brake (L2 >= 0.28)!
-        var ctx2 = V22RuleContext(
+        var ctx2 = V3RuleContext(
             nowTs: 100.033, dtStep: 0.033, s1: fastS1, s2: drivingPlan, s0: .empty, v3: .empty,
-            corridor: V22DrivingCorridor(aimX: 0.72, bestScore: 0.7, frontImpactDisp: 0.2, frontBlocked: false, openSideSign: 1.0, valid: true),
-            ruleHints: V22RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.72),
+            corridor: V3DrivingCorridor(aimX: 0.72, bestScore: 0.7, frontImpactDisp: 0.2, frontBlocked: false, openSideSign: 1.0, valid: true),
+            ruleHints: V3RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.72),
             navHint: 0.72, openSideSteer: 1.0, isInVehicle: true, isActiveMotionGoal: true,
             isBlockingInteractive: false, isLockpickHotwire: false, isLockpickLeft: false,
             allowExitVehicleByIntent: false, triTransitionBlocked: false, recentlyInVehicle: true,
             lowConfCaution: false, safetyBrakeActive: false, prevExecLy: 0.0, isMuted: { _ in false }
         )
-        var act2 = V22ActionEnvelope(lx: 0.0, ly: 0.0, rx: 0.4, ry: -0.4, r2: 0.90, l2: 0.0, buttonsMask: 0, fsmOverride: "NONE")
+        var act2 = V3ActionEnvelope(lx: 0.0, ly: 0.0, rx: 0.4, ry: -0.4, r2: 0.90, l2: 0.0, buttonsMask: 0, fsmOverride: "NONE")
         _ = engine.evaluateActionPipeline(context: &ctx2, action: &act2)
         XCTAssertEqual(act2.fsmOverride, "HIGHSPEED_CORNER_PREBRAKE")
         XCTAssertEqual(act2.r2, 0.0, accuracy: 1e-6)
@@ -272,11 +274,11 @@ final class WorldModelV3IntegrationTests: XCTestCase {
     }
 
     func testV3StageLockAntiRegressionAndSingleCoTConfig() {
-        let planner = V22S2IntentPlanner(initialGoal: "steal_and_sell_car")
+        let planner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
         planner.intentStageLockEnabled = true
         let t0: TimeInterval = 1000.0
 
-        let inVehS1 = V22S1Perception(
+        let inVehS1 = V3S1Perception(
             state: .inVehicle,
             stateProbs13: [0, 0, 0, 0.92, 0.05, 0, 0, 0, 0, 0, 0, 0, 0],
             activeStates: ["is_in_vehicle"], qte: .none, qteConfidence: 0,
@@ -286,12 +288,12 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             visionStuckProb: 0, nearestVehicle: nil, detections: [], motionEma: 3.5, isDuplicateFrame: false, visionMs: 3.3
         )
         // Jump directly to drive_to_paynspray when inVehicle + GPS
-        let snap1 = planner.update(s1: inVehS1, nowTs: t0, ruleHints: V22RuleHints(minimapVisible: true, gpsDetected: true, hasMarkedSprayShop: true))
+        let snap1 = planner.update(s1: inVehS1, nowTs: t0, ruleHints: V3RuleHints(minimapVisible: true, gpsDetected: true, hasMarkedSprayShop: true))
         XCTAssertEqual(snap1.activeNode.id, "drive_to_paynspray")
         XCTAssertEqual(planner.stageAuditSnapshot().regressionCount, 0)
 
         // Pitfall C check: generic menu screen (NOT Pay 'n' Spray sell menu) for 8s must NOT jump to sell_car_menu!
-        let genericMenuS1 = V22S1Perception(
+        let genericMenuS1 = V3S1Perception(
             state: .menu,
             stateProbs13: [0.92, 0, 0, 0.02, 0.02, 0, 0, 0, 0, 0, 0, 0, 0],
             activeStates: ["is_menu"], qte: .none, qteConfidence: 0,
@@ -301,12 +303,12 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             visionStuckProb: 0, nearestVehicle: nil, detections: [], motionEma: 0.0, isDuplicateFrame: false, visionMs: 3.3
         )
         for step in 1...80 {
-            let s = planner.update(s1: genericMenuS1, nowTs: t0 + Double(step) * 0.1, ruleHints: V22RuleHints(isPayNSpraySellMenu: false))
+            let s = planner.update(s1: genericMenuS1, nowTs: t0 + Double(step) * 0.1, ruleHints: V3RuleHints(isPayNSpraySellMenu: false))
             XCTAssertEqual(s.activeNode.id, "drive_to_paynspray", "Generic menu must never falsely trigger sell_car_menu")
         }
 
         // Anti-regression stage lock: 3.0s of on_foot must NOT regress (< 4.5s threshold)!
-        let onFootS1 = V22S1Perception(
+        let onFootS1 = V3S1Perception(
             state: .onFoot,
             stateProbs13: [0, 0, 0, 0.05, 0.90, 0, 0, 0, 0, 0, 0, 0, 0],
             activeStates: ["is_on_foot"], qte: .none, qteConfidence: 0,
@@ -318,7 +320,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         var tCursor = t0 + 9.0
         for _ in 0..<30 {
             tCursor += 0.10
-            let s = planner.update(s1: onFootS1, nowTs: tCursor, ruleHints: V22RuleHints(minimapVisible: true))
+            let s = planner.update(s1: onFootS1, nowTs: tCursor, ruleHints: V3RuleHints(minimapVisible: true))
             XCTAssertEqual(s.activeNode.id, "drive_to_paynspray", "Stage lock must hold through <4.5s on_foot")
         }
         XCTAssertEqual(planner.stageAuditSnapshot().regressionCount, 0)
@@ -327,7 +329,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         var regressedSnap = snap1
         for _ in 0..<20 {
             tCursor += 0.10
-            regressedSnap = planner.update(s1: onFootS1, nowTs: tCursor, ruleHints: V22RuleHints(minimapVisible: true))
+            regressedSnap = planner.update(s1: onFootS1, nowTs: tCursor, ruleHints: V3RuleHints(minimapVisible: true))
         }
         XCTAssertEqual(regressedSnap.activeNode.id, "find_car")
         XCTAssertEqual(planner.stageAuditSnapshot().regressionCount, 1)
@@ -419,9 +421,9 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         XCTAssertEqual(d5.updatedRailIndex, 5)
 
         // 2. Stage 4 (`mark_paynspray_map`) timeout guard: must NOT jump to Stage 5 while `isMapSearchRunning == true`!
-        let planner = V22S2IntentPlanner(initialGoal: "steal_and_sell_car")
+        let planner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
         let t0: TimeInterval = 5000.0
-        let inVehNoGPS = V22S1Perception(
+        let inVehNoGPS = V3S1Perception(
             state: .inVehicle,
             stateProbs13: [0, 0, 0, 0.94, 0.03, 0, 0, 0, 0, 0, 0, 0, 0],
             activeStates: ["is_in_vehicle"], qte: .none, qteConfidence: 0,
@@ -430,26 +432,26 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             waterFrac: 0, bottomRightPromptBrightFrac: 0, navSteerAux: 0, hasGpsAux: false,
             visionStuckProb: 0, nearestVehicle: nil, detections: [], motionEma: 0.2, isDuplicateFrame: false, visionMs: 3.3
         )
-        let sInit = planner.update(s1: inVehNoGPS, nowTs: t0, ruleHints: V22RuleHints(minimapVisible: true, gpsDetected: false, hasMarkedSprayShop: false, isMapSearchRunning: true))
+        let sInit = planner.update(s1: inVehNoGPS, nowTs: t0, ruleHints: V3RuleHints(minimapVisible: true, gpsDetected: false, hasMarkedSprayShop: false, isMapSearchRunning: true))
         XCTAssertEqual(sInit.activeNode.id, "mark_paynspray_map")
         XCTAssertEqual(sInit.activeNode.timeoutSec, 75.0, accuracy: 0.1)
 
         // Even at elapsed = 60s and 85s while `isMapSearchRunning == true`, MUST remain on `mark_paynspray_map`!
-        let sAt85 = planner.update(s1: inVehNoGPS, nowTs: t0 + 85.0, ruleHints: V22RuleHints(minimapVisible: false, gpsDetected: false, hasMarkedSprayShop: false, isMapSearchRunning: true))
+        let sAt85 = planner.update(s1: inVehNoGPS, nowTs: t0 + 85.0, ruleHints: V3RuleHints(minimapVisible: false, gpsDetected: false, hasMarkedSprayShop: false, isMapSearchRunning: true))
         XCTAssertEqual(sAt85.activeNode.id, "mark_paynspray_map", "Stage 4 must NEVER timeout while VLM map search is still running")
     }
 
     func testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout() {
-        let engine = V22RuleEngine()
-        let planner = V22S2IntentPlanner(initialGoal: "steal_and_sell_car")
+        let engine = V3RuleEngine()
+        let planner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
         let drivingPlan = planner.snapshot()
 
         // Car nose wedged against left concrete divider; open road is on the right (openSideSign = +1.0)
-        let blockedCorridor = V22DrivingCorridor(
+        let blockedCorridor = V3DrivingCorridor(
             aimX: 0.72, bestScore: 0.65, frontImpactDisp: 0.85,
             frontBlocked: true, openSideSign: 1.0, valid: true
         )
-        let fastBlockedS1 = V22S1Perception(
+        let fastBlockedS1 = V3S1Perception(
             state: .inVehicle,
             stateProbs13: [0, 0, 0, 0.94, 0.02, 0, 0, 0, 0, 0, 0, 0, 0],
             activeStates: ["is_in_vehicle"], qte: .none, qteConfidence: 0,
@@ -458,10 +460,10 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             waterFrac: 0, bottomRightPromptBrightFrac: 0, navSteerAux: 0.2, hasGpsAux: true,
             visionStuckProb: 0.05, nearestVehicle: nil, detections: [], motionEma: 5.0, isDuplicateFrame: false, visionMs: 3.3
         )
-        let hints = V22RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.2)
+        let hints = V3RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.2)
 
-        func makeCtx(nowTs: TimeInterval, dt: TimeInterval) -> V22RuleContext {
-            V22RuleContext(
+        func makeCtx(nowTs: TimeInterval, dt: TimeInterval) -> V3RuleContext {
+            V3RuleContext(
                 nowTs: nowTs, dtStep: dt, s1: fastBlockedS1, s2: drivingPlan, s0: .empty, v3: .empty,
                 corridor: blockedCorridor, ruleHints: hints,
                 navHint: 0.2, openSideSteer: 1.0, isInVehicle: true, isActiveMotionGoal: true,
@@ -473,7 +475,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
 
         // Tick 1 (accum=0.20s < 0.60s): standard forward avoid-brake with positive openSide steer (+0.85)
         var ctx = makeCtx(nowTs: 200.0, dt: 0.20)
-        var act = V22ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
+        var act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
         _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
         XCTAssertEqual(act.fsmOverride, "CORRIDOR_AVOID_BRAKE")
         XCTAssertEqual(act.l2, 0.65, accuracy: 0.01)
@@ -482,22 +484,22 @@ final class WorldModelV3IntegrationTests: XCTestCase {
 
         // Tick 2 (accum=0.40s < 0.60s): still CORRIDOR_AVOID_BRAKE
         ctx = makeCtx(nowTs: 200.2, dt: 0.20)
-        act = V22ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
+        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
         _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
         XCTAssertEqual(act.fsmOverride, "CORRIDOR_AVOID_BRAKE")
 
         // Tick 3 (accum=0.60s >= 0.60s): commits 1.1s CORRIDOR_CRASH_REVERSE with COUNTER-STEER (-openSide * 0.85), cruise floor exempted!
         ctx = makeCtx(nowTs: 200.4, dt: 0.20)
-        act = V22ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
+        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
         _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
         XCTAssertEqual(act.fsmOverride, "CORRIDOR_CRASH_REVERSE")
         XCTAssertEqual(act.l2, 0.78, accuracy: 0.01)
-        XCTAssertEqual(act.r2, 0.0, accuracy: 0.001, "V22CruiseThrottleFloorRule must exempt CORRIDOR_CRASH_REVERSE")
+        XCTAssertEqual(act.r2, 0.0, accuracy: 0.001, "V3CruiseThrottleFloorRule must exempt CORRIDOR_CRASH_REVERSE")
         XCTAssertLessThan(act.lx, -0.80, "Crash reverse MUST counter-steer (-openSide * 0.85) so nose swings toward open road!")
 
         // Mid-reverse (200.4 + 0.50 = 200.90 < 201.50): stays committed to CORRIDOR_CRASH_REVERSE
         ctx = makeCtx(nowTs: 200.9, dt: 0.10)
-        act = V22ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
+        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
         _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
         XCTAssertEqual(act.fsmOverride, "CORRIDOR_CRASH_REVERSE")
         XCTAssertLessThan(act.lx, -0.80)
@@ -505,7 +507,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
 
         // After 1.1s reverse (200.4 + 1.15 = 201.55 < 202.30): transitions to 0.8s CORRIDOR_CRASH_PULLOUT (+openSide * 0.72)
         ctx = makeCtx(nowTs: 201.55, dt: 0.10)
-        act = V22ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.0, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
+        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.0, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
         _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
         XCTAssertEqual(act.fsmOverride, "CORRIDOR_CRASH_PULLOUT")
         XCTAssertEqual(act.r2, 0.52, accuracy: 0.01)
@@ -522,13 +524,13 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         // 2. Live `v3_door_now.jpg` scenario (#219): after 1.25s `ENTER_CAR_HOLD_TRI`, even when `s1.qte == .none`,
         // `minimapVisible == true`, `OCR == []`, `redGlowRatio == 0.0`, at +0.85s pipeline MUST emit `QTE_HOTWIRE_R`
         // with active `(RX, RY)` sweep (`LX=0, LY=0, buttons=0`)!
-        let pipeline = WorldModelV22Pipeline()
+        let pipeline = WorldModelV3Pipeline()
         pipeline.resetSession()
-        let enterPlanner = V22S2IntentPlanner(initialGoal: "steal_and_sell_car")
+        let enterPlanner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
         enterPlanner.advanceToNode(id: "enter_and_hotwire", reason: "test_door_probe", nowTs: 1000.0)
         let enterPlan = enterPlanner.snapshot()
-        let closeCarDet = V22DetBox(label: "vehicle", classIndex: 0, cx: 0.5, cy: 0.55, w: 0.55, h: 0.45, confidence: 0.90)
-        let doorS1 = V22S1Perception(
+        let closeCarDet = V3DetBox(label: "vehicle", classIndex: 0, cx: 0.5, cy: 0.55, w: 0.55, h: 0.45, confidence: 0.90)
+        let doorS1 = V3S1Perception(
             state: .onFoot,
             stateProbs13: [0, 0, 0, 0.05, 0.90, 0, 0, 0, 0, 0, 0, 0, 0],
             activeStates: ["is_on_foot"], qte: .none, qteConfidence: 0.0,
@@ -538,7 +540,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             visionStuckProb: 0.1, nearestVehicle: closeCarDet, detections: [closeCarDet],
             motionEma: 0.1, isDuplicateFrame: false, visionMs: 3.0
         )
-        let emptyHintsMinimapVisible = V22RuleHints(
+        let emptyHintsMinimapVisible = V3RuleHints(
             redGlowRatio: 0.0, activeQTEType: "", minimapVisible: true,
             isKeyClonerDoorMenu: false, isLockedDoorPrompt: false
         )
@@ -558,7 +560,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         XCTAssertTrue(sawHoldTri, "Must execute ENTER_CAR_HOLD_TRI before door lockpick probe")
 
         // Advance +0.90s after △ completion with STILL `minimapVisible=true, s1.qte=.none, OCR=[], redGlow=0.0`!
-        var probeOut: V22PipelineOutput?
+        var probeOut: V3PipelineOutput?
         for _ in 0..<12 {
             t += 0.10
             probeOut = pipeline.arbitrateFSM(
@@ -575,24 +577,24 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         XCTAssertEqual(probeOut?.buttons ?? 99, 0, "No buttons (no △/○) may be pressed during door lockpick")
 
         // 3. No-minimap lockpick immunity (#216): 5.0 seconds with `minimapVisible == false` MUST NEVER press ○ or zero RX/RY!
-        let noMinimapLockpickHints = V22RuleHints(
+        let noMinimapLockpickHints = V3RuleHints(
             redGlowRatio: 0.009, activeQTEType: "lockpick_r", minimapVisible: false
         )
         for _ in 0..<100 {
-            t += 0.05 // 5.0s total (> 2.2s V22NoMinimapMenuEscapeRule threshold!)
+            t += 0.05 // 5.0s total (> 2.2s V3NoMinimapMenuEscapeRule threshold!)
             let out = pipeline.arbitrateFSM(
                 s2: enterPlan, s1: doorS1, s0: .empty, navHint: 0, v3: .empty,
                 corridor: .empty, pitchLiftRY: 0, nowTs: t, humanTakeover: false,
                 totalAneMs: 5.0, ruleHints: noMinimapLockpickHints
             )
-            XCTAssertEqual(out.fsmOverride, "QTE_HOTWIRE_R", "V22NoMinimapMenuEscapeRule & V22StaticSceneNudgeRule must NEVER hijack lockpick QTE")
+            XCTAssertEqual(out.fsmOverride, "QTE_HOTWIRE_R", "V3NoMinimapMenuEscapeRule & V3StaticSceneNudgeRule must NEVER hijack lockpick QTE")
             XCTAssertEqual(out.buttons & UInt32(CB_BTN_CIRCLE), 0, "Must NEVER press ○ to cancel lockpick during 5s no-minimap close-up!")
             let mag = hypot(Double(out.rx), Double(out.ry)) / 32767.0
             XCTAssertGreaterThan(mag, 0.40, "Right stick (R) must never be zeroed during no-minimap lockpick QTE!")
         }
 
         // 4. `enter_and_hotwire` timeout = 30s and paused during active QTE (#216)
-        let planner = V22S2IntentPlanner(initialGoal: "steal_and_sell_car")
+        let planner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
         planner.advanceToNode(id: "enter_and_hotwire", reason: "test_lockpick_timeout", nowTs: 6000.0)
         let s3Start = planner.snapshot()
         XCTAssertEqual(s3Start.activeNode.id, "enter_and_hotwire")
@@ -607,8 +609,8 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         }
         XCTAssertEqual(s3Snap.activeNode.id, "enter_and_hotwire", "Stage 3 timeout must pause during active QTE and never drop back to find_car")
 
-        // 5. `V22CircularStickQTE` relaxed abort thresholds (#219): 1.85 rev (666°), 12.5s timeout, 0.007 approachThreshold
-        var qte = V22CircularStickQTE()
+        // 5. `V3CircularStickQTE` relaxed abort thresholds (#219): 1.85 rev (666°), 12.5s timeout, 0.007 approachThreshold
+        var qte = V3CircularStickQTE()
         _ = qte.step(dt: 0.05, redGlow: 0.008) // >= 0.007 dark-garage threshold
         XCTAssertEqual(qte.phase, .fineApproach, "Dark garage redGlow=0.008 must trigger fineApproach (>= 0.007)")
     }

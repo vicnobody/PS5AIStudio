@@ -760,6 +760,7 @@ public enum ProofVideoVisualVerifier {
         let scriptPath = projectRoot.appendingPathComponent("scripts/verify_proof_video.py").path
         let pythonCandidates = [
             projectRoot.appendingPathComponent("policy_studio/.venv/bin/python").path,
+            projectRoot.appendingPathComponent("archive/policy_studio/.venv/bin/python").path,
             projectRoot.appendingPathComponent("local_d1/.venv/bin/python").path,
             projectRoot.appendingPathComponent(".venv/bin/python").path,
             "/opt/homebrew/bin/python3",
