@@ -1,0 +1,13 @@
+=============================================================================
+=== [V3.2-MH STAGE 2 START] Thu Dec 24 15:16:18 UTC 2026 | GPU=NVIDIA L4, 23034 MiB
+=============================================================================
+[Stage2 V3.2] Reusing frozen z_wm FP16 cache: /home/hsucw/v3_work/v3_cache/z_wm_v3_64x18x32.f16 (125,403 frames)
+[Stage2 V3.2] Reusing student depth+speed cache: /home/hsucw/v3_work/v3_cache/student_depth_cue_v32.npz (125,403 frames)
+[V3.2 Stage2] WorldModelV32_EgoMemory_RoPE (2.723M) | meta=/home/hsucw/v3_work/v3_cache/v31_unified_125k_meta_clean.npz | save_prefix=wm_v32 | train=68,858 (per_ep=56,000) | val=3,500 (ALL crash=53, ALL btn_pos=267) | tier2_w=10.0 risk_drop=0.4 risk_wd=0.05
+[V3.2 Stage2] Using StratifiedCurriculumBatchSampler | buckets={'ps5_clean_drive': 11734, 'web_84k_drive': 23613, 'hard_edge': 16258, 'on_foot_qte': 12235, 'water_menu_neg': 5018} | excluded_dropped=0
+[Stage2 V3.2-MH Ep 01/14] (683.4s) tr=1.2288 score=8.964 | PSNR 1f=26.55(-7.34) 5f=21.58(-0.49) 10f=19.54(+0.01) Mov=25.44 | ActMAE=0.0843 SpMAE=0.0929 | CF_win=99.2% | MemErr=8.2deg | RiskBCE=0.4256 AUC=0.467/0.790 T2p50=0.031 | BtnAP=0.344 Top1=0.685 Cos=0.656 TriLeak=0.00%
+[Stage2 V3.2-MH Ep 02/14] (676.4s) tr=0.7066 score=9.155 | PSNR 1f=26.33(-7.55) 5f=21.70(-0.37) 10f=19.72(+0.20) Mov=25.29 | ActMAE=0.0750 SpMAE=0.1017 | CF_win=99.6% | MemErr=7.2deg | RiskBCE=0.4260 AUC=0.452/0.778 T2p50=0.075 | BtnAP=0.585 Top1=0.742 Cos=0.718 TriLeak=0.00%
+[Stage2 V3.2-MH Ep 03/14] (681.3s) tr=0.5705 score=9.235 | PSNR 1f=26.13(-7.75) 5f=21.69(-0.38) 10f=19.67(+0.15) Mov=25.18 | ActMAE=0.0773 SpMAE=0.1042 | CF_win=99.6% | MemErr=6.3deg | RiskBCE=0.4818 AUC=0.550/0.760 T2p50=0.197 | BtnAP=0.730 Top1=0.674 Cos=0.634 TriLeak=0.00%
+[Stage2 V3.2-MH Ep 04/14] (677.1s) tr=0.5038 score=9.482 | PSNR 1f=26.11(-7.78) 5f=21.82(-0.25) 10f=19.77(+0.24) Mov=25.14 | ActMAE=0.0738 SpMAE=0.1063 | CF_win=99.7% | MemErr=5.9deg | RiskBCE=0.4253 AUC=0.599/0.805 T2p50=0.194 | BtnAP=0.797 Top1=0.779 Cos=0.735 TriLeak=0.00%
+[Stage2 V3.2-MH Ep 05/14] (681.5s) tr=0.4638 score=9.277 | PSNR 1f=26.26(-7.63) 5f=21.78(-0.29) 10f=19.68(+0.15) Mov=25.30 | ActMAE=0.0775 SpMAE=0.1023 | CF_win=99.7% | MemErr=5.8deg | RiskBCE=0.4784 AUC=0.469/0.760 T2p50=0.022 | BtnAP=0.791 Top1=0.610 Cos=0.722 TriLeak=0.00%
+[Stage2 V3.2-MH Ep 06/14] (681.7s) tr=0.4056 score=9.138 | PSNR 1f=26.05(-7.84) 5f=21.82(-0.25) 10f=19.77(+0.24) Mov=25.09 | ActMAE=0.0846 SpMAE=0.1030 | CF_win=99.7% | MemErr=4.9deg | RiskBCE=0.5024 AUC=0.393/0.736 T2p50=0.015 | BtnAP=0.787 Top1=0.764 Cos=0.720 TriLeak=0.00%
