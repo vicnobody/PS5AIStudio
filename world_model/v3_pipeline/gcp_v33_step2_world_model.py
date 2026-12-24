@@ -718,8 +718,13 @@ def compute_v33_wm_loss(
                 depth_cue=batch["depth_cue"],
                 a_exec=a_cf,
             )
+            # Primary Model-Based RL Counterfactual at +5f (~170ms, where steering/throttle/brake genuinely move the car!)
+            a_cf5 = make_counterfactual_action(batch["a_exec5"])
+            flow_5f_cf, z_pred_5_cf = model.predict_future_flow_and_z(
+                out["h_now"], z_now, out["z_vel"], batch["nav_hint"], a_cf5, batch["dt_next5"]
+            )
         else:
-            out2, pred_rgb_2, out_cf = None, None, None
+            out2, pred_rgb_2, out_cf, flow_5f_cf, z_pred_5_cf = None, None, None, None, None
 
     # =========================================================================
     # ALL LOSSES COMPUTED IN FP32 OUTSIDE AUTOCAST!
@@ -823,32 +828,51 @@ def compute_v33_wm_loss(
     l_lat_5 = (F.smooth_l1_loss(z_pred_5.float(), batch["z_next5"].float(), beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * vf5).sum() / vf5.sum().clamp_min(1.0)
     l_lat_10 = (F.smooth_l1_loss(z_pred_10.float(), batch["z_next10"].float(), beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * vf10).sum() / vf10.sum().clamp_min(1.0)
 
-    if run_rollout_and_cf and out2 is not None and out_cf is not None:
+    if run_rollout_and_cf and out2 is not None and out_cf is not None and z_pred_5_cf is not None:
         z_next2_p = out2["z_next_pred"].float()
         z_next2_g = batch["z_next2"].float()
         l_roll2_lat = F.smooth_l1_loss(z_next2_p, z_next2_g, beta=0.1)
         b_half = pred_rgb_2.shape[0]
         l_roll2_px = pixel_manifold_loss(pred_rgb_2.float(), batch["img_next2_144"][:b_half].float(), mse_w=15.0, l1_w=2.5, grad_w=1.0)
 
+        # Gentle +1f CF (33ms: keeps subtle action responsiveness WITHOUT overpowering 1f optical flow!)
         z_cf_p = out_cf["z_next_pred"].float()
         f1_cf = out_cf["flow_1f"].float()
         err_gt = (z_next_p - z_next_g).abs().mean(dim=(1, 2, 3))
         err_cf = (z_cf_p - z_next_g).abs().mean(dim=(1, 2, 3))
-        l_cf_margin = F.relu(err_gt + 0.03 - err_cf).mean()
+        l_cf_margin_1 = F.relu(err_gt + 0.012 - err_cf).mean()
         scene_moved = ((z_next_g - batch["z_seq"][:, -1].float()).abs().mean(dim=(1, 2, 3)) > 0.015).float()
         cf_delta = (z_next_p - z_cf_p).abs().mean(dim=(1, 2, 3))
-        l_cf_sep = (F.relu(0.025 - cf_delta) * scene_moved).sum() / scene_moved.sum().clamp_min(1.0)
+        l_cf_sep_1 = (F.relu(0.012 - cf_delta) * scene_moved).sum() / scene_moved.sum().clamp_min(1.0)
         cf_win = float((err_gt < err_cf).float().mean().item())
         cf_delta_mean = float(cf_delta.mean().item())
         cf_flow_delta = float((f1_p - f1_cf).abs().mean().item())
+
+        # Primary +5f Model-Based RL Counterfactual (~170ms: where steering/throttle/brake genuinely curve trajectory!)
+        z5_g = batch["z_next5"].float()
+        z5_p = z_pred_5.float()
+        z5_cf = z_pred_5_cf.float()
+        f5_cf = flow_5f_cf.float()
+        err5_gt = (z5_p - z5_g).abs().mean(dim=(1, 2, 3))
+        err5_cf = (z5_cf - z5_g).abs().mean(dim=(1, 2, 3))
+        l_cf_margin_5 = (F.relu(err5_gt + 0.035 - err5_cf) * vf5).sum() / vf5.sum().clamp_min(1.0)
+        scene_moved_5 = (((z5_g - batch["z_seq"][:, -1].float()).abs().mean(dim=(1, 2, 3)) > 0.025).float()) * vf5
+        cf5_flow_d_per = (f5_p - f5_cf).abs().mean(dim=(1, 2, 3))
+        l_cf_sep_5 = (F.relu(0.020 - cf5_flow_d_per) * scene_moved_5).sum() / scene_moved_5.sum().clamp_min(1.0)
+        cf5_win = float(((err5_gt < err5_cf).float() * vf5).sum().item() / max(1.0, float(vf5.sum().item())))
+        cf5_flow_delta = float((cf5_flow_d_per * vf5).sum().item() / max(1.0, float(vf5.sum().item())))
     else:
         l_roll2_lat = torch.tensor(0.0, device=a_gt.device)
         l_roll2_px = torch.tensor(0.0, device=a_gt.device)
-        l_cf_margin = torch.tensor(0.0, device=a_gt.device)
-        l_cf_sep = torch.tensor(0.0, device=a_gt.device)
+        l_cf_margin_1 = torch.tensor(0.0, device=a_gt.device)
+        l_cf_sep_1 = torch.tensor(0.0, device=a_gt.device)
+        l_cf_margin_5 = torch.tensor(0.0, device=a_gt.device)
+        l_cf_sep_5 = torch.tensor(0.0, device=a_gt.device)
         cf_win = 0.0
         cf_delta_mean = 0.0
         cf_flow_delta = 0.0
+        cf5_win = 0.0
+        cf5_flow_delta = 0.0
 
     loss = (
         2.5 * l_act
@@ -864,20 +888,22 @@ def compute_v33_wm_loss(
         + 1.2 * l_mem_ang
         + 0.8 * l_mem_hit
         + 0.25 * l_stage_done
-        + 12.0 * l_flow_1
-        + 8.0 * l_flow_5
-        + 5.0 * l_flow_10
+        + 24.0 * l_flow_1
+        + 16.0 * l_flow_5
+        + 10.0 * l_flow_10
         + 0.20 * l_flow_tv
-        + 2.0 * l_warp_1
-        + 1.5 * l_warp_5
+        + 3.0 * l_warp_1
+        + 2.5 * l_warp_5
         + 1.5 * l_dyn_lat
         + 1.0 * l_dyn_px
         + 0.35 * l_lat_5
         + 0.20 * l_lat_10
         + 0.7 * l_roll2_lat
         + 0.5 * l_roll2_px
-        + 2.0 * l_cf_margin
-        + 0.35 * l_cf_sep
+        + 0.40 * l_cf_margin_1
+        + 0.15 * l_cf_sep_1
+        + 1.00 * l_cf_margin_5
+        + 0.35 * l_cf_sep_5
     )
 
     with torch.no_grad():
@@ -900,6 +926,8 @@ def compute_v33_wm_loss(
         "cf_win": cf_win,
         "cf_delta": cf_delta_mean,
         "cf_flow_delta": cf_flow_delta,
+        "cf5_win": cf5_win,
+        "cf5_flow_delta": cf5_flow_delta,
         "psnr_pred": psnr_pred,
         "psnr_copy": psnr_copy,
     }
@@ -1274,16 +1302,20 @@ def main():
         tri_ft = float((tri_arr > 0.5).mean()) if len(tri_arr) > 0 else 0.0
         tri_mean_p = float(tri_arr.mean()) if len(tri_arr) > 0 else 0.0
 
-        # V3.3 Uncheatable Composite Score (Flow EPE/Cos + Sharp Warp SSIM gain + Pure-Physics Risk + Policy + Memory)
+        # V3.3 Uncheatable Composite Score (#296): requires WarpSSIM1 > Copy-Last, WarpSSIM5 > max(Copy, Blur),
+        # caps CF bonus at 0.85 so blowing up CF can never override flow/warp physics!
+        ssim1_gain = sw1 - sc1
         ssim5_gain = sw5 - max(sc5, sb5)
         score = round(
             0.20 * vm["psnr_pred"]
+            + 4.0 * ssim1_gain
             + 6.0 * ssim5_gain
             - 0.35 * epe1
             - 0.25 * epe5
             + 1.0 * cos5
             + 0.6 * accel_corr
-            + 1.2 * vm["cf_win"]
+            + 0.5 * min(vm["cf_win"], 0.85)
+            + 0.5 * min(vm["cf5_win"], 0.85)
             + 1.0 * r_auc
             + 1.0 * r_auc_soft
             - 1.2 * val_risk_bce
@@ -1318,6 +1350,8 @@ def main():
             "val_accel_corr": round(accel_corr, 4),
             "val_cf_win": vm["cf_win"],
             "val_cf_flow_delta": vm["cf_flow_delta"],
+            "val_cf5_win": vm["cf5_win"],
+            "val_cf5_flow_delta": vm["cf5_flow_delta"],
             "val_act_mae": round(val_act_mae, 4),
             "val_ego_speed_mae": round(val_ego_speed_mae, 4),
             "val_closing_rate_mae": round(val_closing_rate_mae, 4),
@@ -1341,9 +1375,10 @@ def main():
         print(
             f"[Stage2 V3.3 Ep {ep:02d}/{args.epochs}] ({row['sec']}s) tr={tm_loss:.3f} score={score:.3f} | "
             f"EPE 1/5/10={epe1:.2f}/{epe5:.2f}/{epe10:.2f}px (Zero5={zepe5:.2f}) Cos5={cos5:.3f} AccR={accel_corr:.3f} | "
-            f"WarpSSIM5={sw5:.3f} (Copy={sc5:.3f} Blur={sb5:.3f}) | "
+            f"WSSIM 1f={sw1:.3f}({sw1-sc1:+.3f}) 5f={sw5:.3f}(Cp={sc5:.3f},Bl={sb5:.3f}) | "
+            f"CF1={vm['cf_win']*100:.1f}%(d={vm['cf_flow_delta']:.4f}) CF5={vm['cf5_win']*100:.1f}%(d={vm['cf5_flow_delta']:.4f}) | "
             f"ActMAE={val_act_mae:.4f} SpMAE={val_ego_speed_mae:.4f} | "
-            f"PhysRisk BCE={val_risk_bce:.4f} AUC={r_auc:.3f}/{r_auc_soft:.3f} T2p50={val_risk_tier2_p50:.3f} | "
+            f"PhysRisk11 BCE={val_risk_bce:.4f} AUC={r_auc:.3f}/{r_auc_soft:.3f} T2p50={val_risk_tier2_p50:.3f} | "
             f"BtnAP={btn_prauc:.3f} Mem={mem_ang_deg:.1f}deg TriLeak={tri_ft*100:.2f}%",
             flush=True,
         )

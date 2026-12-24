@@ -1,0 +1,64 @@
+{
+  "compute_units": "CPU_AND_NE (Strictly 0% Metal GPU)",
+  "architecture": "WorldModelV33_FlowWarp_PhysRisk (F.grid_sample Flow-Warp + 11D Exogenous Pure-Physics Risk)",
+  "vision_reused_from": "vision_v31_best.pt (frozen Stage-A + Stage 1-B, 0% drift)",
+  "wm_calibration": {
+    "temp_risk": 0.45,
+    "temp_btn": 0.75,
+    "temp_mem": 0.35,
+    "ckpt_epoch": 2,
+    "ckpt_score": 7.4593,
+    "ckpt_cal_raw": {
+      "temp_risk": 0.45,
+      "risk_nll_before_after": [
+        0.5247,
+        0.4653
+      ],
+      "temp_btn": 0.75,
+      "btn_nll_before_after": [
+        0.0157,
+        0.0135
+      ],
+      "temp_mem": 0.35,
+      "mem_nll_before_after": [
+        0.0005,
+        0.0
+      ]
+    }
+  },
+  "deploy_params_m": {
+    "vision_v31": 5.461,
+    "wm_v33": 2.781,
+    "total": 8.242
+  },
+  "vision_v31_ane_fp16": {
+    "mean_ms": 3.613,
+    "p50_ms": 3.605,
+    "p95_ms": 3.755,
+    "min_ms": 3.423
+  },
+  "wm_v33_ane_fp16": {
+    "mean_ms": 1.877,
+    "p50_ms": 1.84,
+    "p95_ms": 2.245,
+    "min_ms": 1.602
+  },
+  "total_mean_ms": 5.49,
+  "total_p50_ms": 5.445,
+  "max_ane_fps_p50": 183.7,
+  "under_7ms_pass": true,
+  "fp16_parity_mae_wm_v33": {
+    "act_cont": 0.00051,
+    "act_conf": 0.00021,
+    "btn_prob_cal": 3e-05,
+    "risk_prob_cal": 0.00078,
+    "stuck_logit": 0.00206,
+    "traj5": 0.00076,
+    "z_next_pred": 0.00242,
+    "flow_1f": 6e-05,
+    "mem_target_bearing": 0.00336,
+    "mem_hit_prob": 0.0,
+    "stage_done_prob": 0.0001,
+    "ego_speed": 0.00109
+  }
+}

@@ -14,14 +14,14 @@ Two Core Architectural Breakthroughs over V3.2:
        and inertia across `+1f / +5f / +10f`!
      - Default CoreML `forward()` outputs `+1f` `z_next_pred` AND `flow_1f [B, 2, 18, 32]` (12 deploy outputs,
        Pure-ANE FP16 < 2.0 ms on Apple M4); `+5f` and `+10f` flow/warp calls are 100% training-only (0.00 ms ANE)!
-  2. Pure-Physics Locked 17D `risk_head` (ZERO high-dim visual texture path -> 100% immune to memorizing 15 wrecks!):
-     - Takes STRICTLY 17 physical scalars:
+  2. Pure-Physics Locked 11D Exogenous `risk_head` (ZERO visual-texture & ZERO `a_last` shortcut!):
+     - Takes STRICTLY 11 exogenous scene-physics scalars:
          `depth_cue [6]` (`uL, uC, uR, duL/dt, duC/dt, duR/dt` from student `VisionV3.depth`)
        + `ego_speed [2]` (`ego_speed_norm, closing_rate_C`, detached from `h_now`!)
        + `flow_div_3band [3]` (radial optical-flow looming `-(du/dx + dv/dy)` of `flow_1f` in L/C/R upper-hood, detached!)
-       + `a_last [6]` (strictly causal `a_hist[:, -1, :6]` = `[LX, LY, RX, RY, R2, L2]`)
-     - Lightweight physics MLP (`17 -> 48 -> 24 -> 1`, ~2.1K params, `LayerNorm + SiLU + Dropout(0.20)`).
-     - ZERO connection from `512D/64D` visual texture embeddings (`h_now`, `ctx_risk`) into `risk_head`!
+     - Removes `a_last[6]` so coasting/hands-off impacts cannot be inverted by stick-activity shortcuts!
+     - Lightweight physics MLP (`11 -> 48 -> 24 -> 1`, ~1.9K params, `LayerNorm + SiLU + Dropout(0.20)`).
+     - ZERO connection from `512D/64D` visual texture embeddings (`h_now`, `ctx_risk`) or `a_hist` into `risk_head`!
 """
 import math
 import numpy as np
@@ -46,7 +46,7 @@ from models_v32 import (
     assemble_depth_cue_6d,
 )
 
-PHYS_RISK_DIM = 17  # 6 depth_cue + 2 ego_speed + 3 flow_div_3band + 6 a_last
+PHYS_RISK_DIM = 11  # 6 depth_cue + 2 ego_speed + 3 flow_div_3band (100% exogenous scene physics; zero a_last shortcut!)
 # Upper-hood [30%..55%] bands on 18x32 latent optical flow grid (matching depth_cue ROI!)
 FLOW_ROI_Y0, FLOW_ROI_Y1 = 5, 10  # 5/18=27.8% .. 10/18=55.6%
 FLOW_BANDS_X = ((5, 12), (12, 20), (20, 27))  # L [15.6..37.5%], C [37.5..62.5%], R [62.5..84.4%]
@@ -189,8 +189,8 @@ class WorldModelV33_FlowWarp_PhysRisk(nn.Module):
             nn.Linear(64, 1),
         )
 
-        # V3.3 PURE-PHYSICS LOCKED 17D RISK HEAD (ZERO visual texture features -> 0% wreck memorization!)
-        # Input: [depth_cue(6), ego_speed(2), flow_div_3band(3), a_last(6)] = 17 scalars
+        # V3.3 PURE-PHYSICS LOCKED 11D EXOGENOUS RISK HEAD (ZERO visual texture & ZERO a_last shortcut!)
+        # Input: [depth_cue(6), ego_speed(2), flow_div_3band(3)] = 11 exogenous scene-physics scalars
         self.phys_risk_net = nn.Sequential(
             nn.Linear(PHYS_RISK_DIM, 48),
             nn.LayerNorm(48),
@@ -363,12 +363,11 @@ class WorldModelV33_FlowWarp_PhysRisk(nn.Module):
         a_use = a_exec if a_exec is not None else torch.cat([act_cont, btn_prob_cal], dim=-1)
         flow_1f, z_next_pred = self.predict_future_flow_and_z(h_now, z_now, z_vel, nav_hint, a_use, dt_next)
 
-        # V3.3 Pure-Physics Locked 17D Risk Head (ZERO visual-texture gradient path!)
-        # Uses strictly: depth_cue[6] + ego_speed.detach()[2] + flow_div_3band.detach()[3] + causal a_last[6]
+        # V3.3 Pure-Physics Locked 11D Exogenous Risk Head (ZERO visual-texture & ZERO a_last shortcut!)
+        # Uses strictly: depth_cue[6] + ego_speed.detach()[2] + flow_div_3band.detach()[3]
         flow_div_3 = compute_flow_looming_3band(flow_1f)  # [B, 3]
-        a_last = a_hist[:, -1, :6] * valid_mask[:, -1].unsqueeze(-1)  # [B, 6] strictly causal a[t-1]
-        phys_feat_17 = torch.cat([depth_cue, ego_speed.detach(), flow_div_3.detach(), a_last], dim=-1)
-        risk_05s_logit = self.phys_risk_net(phys_feat_17)
+        phys_feat_11 = torch.cat([depth_cue, ego_speed.detach(), flow_div_3.detach()], dim=-1)
+        risk_05s_logit = self.phys_risk_net(phys_feat_11)
         risk_prob_cal = torch.sigmoid(risk_05s_logit / self.temp_risk.clamp_min(0.25))
         stuck_logit = self.stuck_head(torch.cat([h_now, ctx_stuck], dim=-1))
 
