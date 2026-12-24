@@ -9,6 +9,7 @@
     oodCaution: true,
     throttleFloor: true,
     doorLockpickQTE: true,
+    breakWindowFallback: true,
     hotwireK3: true,
     sellCarMenu: true,
   };

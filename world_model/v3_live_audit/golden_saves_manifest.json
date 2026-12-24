@@ -19,49 +19,54 @@
   ],
   "agentFixtures": [
     {
-      "id": "ai_slot_1",
+      "id": "ai_in_vehicle_fixture",
       "slot": 2,
       "owner": "agent",
-      "savedDate": "26/12/22 14:59",
+      "savedDate": "26/12/24 22:44",
       "title": "磚斷毒行 (65%)",
-      "scenario": "Daytime parking lot near parked brown sedan & Pay 'n' Spray (verified 2026-12-24 17:55)",
-      "recordedAtUtc": "2026-12-24T11:02:00Z"
+      "scenario": "Golden Save #2: Daytime, 0 wanted stars, seated in blue Dinka 凱渥 XS on sunny street right beside pink Pay 'n' Spray on minimap (overwrote old AI Slot 6 = 26/12/22 14:53)",
+      "screenshotRef": "world_model/v3_live_audit/save_audit/save2_list_2244.jpg",
+      "preConfirmScreenshotRef": "world_model/v3_live_audit/save_audit/save2_pre_confirm_row5_2243.jpg",
+      "hudScreenshotRef": "world_model/v3_live_audit/save_audit/save2_pre_hud_2243.jpg",
+      "recordedAtUtc": "2026-12-24T14:44:00Z"
+    },
+    {
+      "id": "ai_locked_car_door",
+      "slot": 3,
+      "owner": "agent",
+      "savedDate": "26/12/24 21:12",
+      "title": "磚斷毒行 (65%)",
+      "scenario": "Golden Save #1: Daytime, 0 wanted stars, standing right beside locked white Express Cargo box truck (305-555-0139) with △ 複製鑰匙 / ○ 破窗 prompts, Pay 'n' Spray visible on minimap (shifted from slot 2 -> 3)",
+      "screenshotRef": "world_model/v3_live_audit/save_audit/save1_list_2112.jpg",
+      "hudScreenshotRef": "world_model/v3_live_audit/save_audit/save1_pre_hud_2112.jpg",
+      "recordedAtUtc": "2026-12-24T13:12:00Z"
     },
     {
       "id": "ai_slot_2",
-      "slot": 3,
+      "slot": 4,
       "owner": "agent",
-      "savedDate": "26/12/22 14:54",
+      "savedDate": "26/12/22 14:59",
       "title": "磚斷毒行 (65%)",
-      "scenario": "AI designated test slot #2 (ready for Golden Save fixture)",
-      "recordedAtUtc": "2026-12-24T11:02:00Z"
+      "scenario": "Daytime parking lot near parked brown sedan & Pay 'n' Spray (shifted from slot 3 -> 4)",
+      "recordedAtUtc": "2026-12-24T13:12:00Z"
     },
     {
       "id": "ai_slot_3",
-      "slot": 4,
+      "slot": 5,
       "owner": "agent",
       "savedDate": "26/12/22 14:54",
       "title": "磚斷毒行 (65%)",
-      "scenario": "AI designated test slot #3 (ready for Golden Save fixture)",
-      "recordedAtUtc": "2026-12-24T11:02:00Z"
+      "scenario": "AI designated test slot (shifted from slot 4 -> 5)",
+      "recordedAtUtc": "2026-12-24T13:12:00Z"
     },
     {
       "id": "ai_slot_4",
-      "slot": 5,
-      "owner": "agent",
-      "savedDate": "26/12/22 14:53",
-      "title": "磚斷毒行 (65%)",
-      "scenario": "AI designated test slot #4 (ready for Golden Save fixture)",
-      "recordedAtUtc": "2026-12-24T11:02:00Z"
-    },
-    {
-      "id": "ai_slot_5",
       "slot": 6,
       "owner": "agent",
-      "savedDate": "26/12/22 14:52",
+      "savedDate": "26/12/22 14:54",
       "title": "磚斷毒行 (65%)",
-      "scenario": "AI designated test slot #5 (ready for Golden Save fixture)",
-      "recordedAtUtc": "2026-12-24T11:02:00Z"
+      "scenario": "Oldest remaining AI slot (shifted from slot 5 -> 6; next target for Golden Save #3)",
+      "recordedAtUtc": "2026-12-24T13:12:00Z"
     }
   ],
   "saveHistory": [
@@ -76,6 +81,30 @@
         { "slot": 6, "savedDate": "26/12/22 14:52" }
       ],
       "protectedUserSlots": [1, 7, 8, 9, 10, 11, 12, 13]
+    },
+    {
+      "event": "agent_save_recorded",
+      "id": "ai_locked_car_door",
+      "overwroteOldAiSlot": 6,
+      "overwroteOldSavedDate": "26/12/22 14:52",
+      "newSlot": 2,
+      "savedDate": "26/12/24 21:12",
+      "recordedAtLocal": "2026-12-24T21:12:00+08:00",
+      "screenshotRef": "world_model/v3_live_audit/save_audit/save1_list_2112.jpg",
+      "protectedUserSlotsUntouched": [1, 7, 8, 9, 10, 11, 12, 13]
+    },
+    {
+      "event": "agent_save_recorded",
+      "id": "ai_in_vehicle_fixture",
+      "overwroteOldAiSlot": 6,
+      "overwroteOldSavedDate": "26/12/22 14:53",
+      "newSlot": 2,
+      "savedDate": "26/12/24 22:44",
+      "recordedAtLocal": "2026-12-24T22:44:00+08:00",
+      "preConfirmScreenshotRef": "world_model/v3_live_audit/save_audit/save2_pre_confirm_row5_2243.jpg",
+      "hudScreenshotRef": "world_model/v3_live_audit/save_audit/save2_pre_hud_2243.jpg",
+      "screenshotRef": "world_model/v3_live_audit/save_audit/save2_list_2244.jpg",
+      "protectedUserSlotsUntouched": [1, 7, 8, 9, 10, 11, 12, 13]
     }
   ]
 }

@@ -144,20 +144,56 @@ function discoverDefaultTelemetry() {
   return found.sort();
 }
 
-function normalizeRow(raw, prevT) {
-  const t = Number(raw.tSec !== undefined ? raw.tSec : raw.t !== undefined ? raw.t : prevT + 0.25);
-  const dt = prevT >= 0 && t > prevT ? Math.min(Math.max(t - prevT, 1 / 120), 0.5) : 0.25;
-  const ml = raw.mlAct && typeof raw.mlAct === "object"
+function normalizeAction(act, fallbackTag = "") {
+  if (!act || typeof act !== "object") return null;
+  return {
+    lx: Number.isFinite(Number(act.lx)) ? Number(act.lx) : 0,
+    ly: Number.isFinite(Number(act.ly)) ? Number(act.ly) : 0,
+    rx: Number.isFinite(Number(act.rx)) ? Number(act.rx) : 0,
+    ry: Number.isFinite(Number(act.ry)) ? Number(act.ry) : 0,
+    r2: Number.isFinite(Number(act.r2)) ? Number(act.r2) : 0,
+    l2: Number.isFinite(Number(act.l2)) ? Number(act.l2) : 0,
+    buttons: Array.isArray(act.buttons) ? act.buttons.map(String) : [],
+    tag: act.tag !== undefined && act.tag !== null ? String(act.tag) : fallbackTag,
+  };
+}
+
+function normalizeRow(raw, prevT, rowIndex, defaultDt) {
+  const frameIdx = raw.frameIdx !== undefined
+    ? Number(raw.frameIdx)
+    : raw.frame !== undefined
+      ? Number(raw.frame)
+      : rowIndex;
+  const t = Number(raw.tSec !== undefined ? raw.tSec : raw.t !== undefined ? raw.t : (prevT >= 0 ? prevT + defaultDt : 0));
+  const dt = prevT >= 0 && t > prevT ? Math.min(Math.max(t - prevT, 1 / 120), 0.5) : defaultDt;
+  const mlRaw = raw.mlAct && typeof raw.mlAct === "object"
     ? raw.mlAct
     : raw.rawAct && typeof raw.rawAct === "object"
       ? raw.rawAct
       : {};
+  const mlAct = normalizeAction(mlRaw, "neural");
+  const fsmAction = raw.fsmAction && typeof raw.fsmAction === "object"
+    ? normalizeAction(raw.fsmAction, String(raw.fsmTag || ""))
+    : null;
+  const appliedAction = raw.appliedAction && typeof raw.appliedAction === "object"
+    ? normalizeAction(raw.appliedAction, String(raw.fsmTag || ""))
+    : null;
   const hood = Array.isArray(raw.upperHoodLCR) && raw.upperHoodLCR.length >= 3
-    ? raw.upperHoodLCR.map(Number)
+    ? raw.upperHoodLCR.slice(0, 3).map((v) => (Number.isFinite(Number(v)) ? Number(v) : 0.85))
     : [0.85, 0.85, 0.85];
+  const isNative =
+    raw.frameIdx !== undefined ||
+    raw.tSec !== undefined ||
+    raw.appliedAction !== undefined ||
+    raw.divergenceDetected !== undefined;
+  const divergenceDetected = raw.divergenceDetected !== undefined
+    ? Boolean(raw.divergenceDetected)
+    : Boolean(raw.diverged);
 
   return {
+    frameIdx,
     t,
+    isNative,
     obs: {
       s1: String(raw.s1State || raw.s1 || "unknown"),
       motion: Number(raw.motionEma !== undefined ? raw.motionEma : raw.motion || 0),
@@ -170,32 +206,101 @@ function normalizeRow(raw, prevT) {
       rawActConf: raw.rawActConf !== undefined ? Number(raw.rawActConf) : 1.0,
       oodConf: raw.oodConf !== undefined ? Number(raw.oodConf) : 1.0,
       rawNeuralRiskProb: Number(raw.rawNeuralRiskProb || 0),
-      mlAct: {
-        lx: Number(ml.lx) || 0,
-        ly: Number(ml.ly) || 0,
-        rx: Number(ml.rx) || 0,
-        ry: Number(ml.ry) || 0,
-        r2: Number(ml.r2) || 0,
-        l2: Number(ml.l2) || 0,
-        buttons: Array.isArray(ml.buttons) ? ml.buttons.slice() : [],
-        tag: ml.tag ? String(ml.tag) : "neural",
-      },
+      mlAct,
+    },
+    recorded: {
+      fsmActive: Boolean(raw.fsmActive),
+      fsmDryRun: Boolean(raw.fsmDryRun),
+      fsmTag: String(raw.fsmTag || ""),
+      fsmAction,
+      appliedAction,
+      divergenceDetected,
     },
     recordedMatchScore: Number(raw.lastMatchScore || 0),
   };
 }
 
+function resolveTelemetryPath(inputPath) {
+  if (fs.existsSync(inputPath) && fs.statSync(inputPath).isDirectory()) {
+    return path.join(inputPath, "telemetry.jsonl");
+  }
+  return inputPath;
+}
+
+function loadSiblingMeta(telemetryPath) {
+  const metaPath = path.join(path.dirname(telemetryPath), "meta.json");
+  if (!fs.existsSync(metaPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 function loadTelemetryFile(filePath) {
-  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const resolvedPath = resolveTelemetryPath(filePath);
+  const meta = loadSiblingMeta(resolvedPath);
+  const metaFps = meta && Number(meta.fps) > 0 ? Number(meta.fps) : 0;
+  const defaultDt = metaFps > 0 ? Math.min(Math.max(1 / metaFps, 1 / 120), 0.5) : 0.25;
+
+  const lines = fs.readFileSync(resolvedPath, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
   const frames = [];
   let prevT = -1;
-  for (const line of lines) {
-    const raw = JSON.parse(line);
-    const norm = normalizeRow(raw, prevT);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = JSON.parse(lines[i]);
+    const norm = normalizeRow(raw, prevT, i, defaultDt);
     prevT = norm.t;
     frames.push(norm);
   }
-  return frames;
+  return { resolvedPath, meta, frames };
+}
+
+function summarizeRecorded(frames, meta) {
+  let isNative = false;
+  let divergenceFrames = 0;
+  let fsmActiveFrames = 0;
+  let fsmDryRunFrames = 0;
+  let fsmActionNonNullFrames = 0;
+  let appliedActionFrames = 0;
+  const tagCounts = {};
+  const stateCounts = {};
+
+  for (const f of frames) {
+    if (f.isNative) isNative = true;
+    const rec = f.recorded;
+    if (rec.divergenceDetected) divergenceFrames++;
+    if (rec.fsmActive) fsmActiveFrames++;
+    if (rec.fsmDryRun) fsmDryRunFrames++;
+    if (rec.fsmAction) fsmActionNonNullFrames++;
+    if (rec.appliedAction) appliedActionFrames++;
+    const tKey = rec.fsmTag || "(none)";
+    tagCounts[tKey] = (tagCounts[tKey] || 0) + 1;
+    const sKey = f.obs.s1 || "unknown";
+    stateCounts[sKey] = (stateCounts[sKey] || 0) + 1;
+  }
+
+  return {
+    schema: isNative ? "native_swift" : "legacy_harness",
+    divergenceFrames,
+    fsmActiveFrames,
+    fsmDryRunFrames,
+    fsmActionNonNullFrames,
+    appliedActionFrames,
+    tagCounts,
+    stateCounts,
+    meta: meta ? {
+      ok: Boolean(meta.ok),
+      clipPath: meta.clipPath || "",
+      telemetryPath: meta.telemetryPath || "",
+      frameCount: Number(meta.frameCount || 0),
+      durationSec: Number(meta.durationSec || 0),
+      fps: Number(meta.fps || 0),
+      sampleMode: String(meta.sampleMode || ""),
+      stepMode: Boolean(meta.stepMode),
+      divergenceFrames: Number(meta.divergenceFrames || 0),
+      stopReason: String(meta.stopReason || ""),
+    } : null,
+  };
 }
 
 function replayOnce(frames, scriptNames, entrySkill, entryCfg) {
@@ -253,8 +358,22 @@ function replayOnce(frames, scriptNames, entrySkill, entryCfg) {
     const dr2 = Math.abs((Number(a.r2) || 0) - ml.r2);
     const dl2 = Math.abs((Number(a.l2) || 0) - ml.l2);
     const dlx = Math.abs((Number(a.lx) || 0) - ml.lx);
-    const hasBtns = Array.isArray(a.buttons) && a.buttons.length > 0;
-    const changed = dr2 >= 0.05 || dl2 >= 0.05 || dlx >= 0.05 || hasBtns || tag.startsWith("pos:");
+    const dly = Math.abs((Number(a.ly) || 0) - ml.ly);
+    const drx = Math.abs((Number(a.rx) || 0) - ml.rx);
+    const dry = Math.abs((Number(a.ry) || 0) - ml.ry);
+    const actBtns = Array.isArray(a.buttons) ? a.buttons.map(String).sort() : [];
+    const mlBtns = Array.isArray(ml.buttons) ? ml.buttons.map(String).sort() : [];
+    const hasBtns = actBtns.length > 0;
+    const btnsChanged = JSON.stringify(actBtns) !== JSON.stringify(mlBtns);
+    const changed =
+      dr2 >= 0.05 ||
+      dl2 >= 0.05 ||
+      dlx >= 0.05 ||
+      dly >= 0.05 ||
+      drx >= 0.05 ||
+      dry >= 0.05 ||
+      btnsChanged ||
+      tag.startsWith("pos:");
     if (changed) intervenedFrames++;
     if (hasBtns) btnFrames++;
     sumDr2 += dr2;
@@ -271,7 +390,17 @@ function replayOnce(frames, scriptNames, entrySkill, entryCfg) {
       completed = true;
       lastResult = res.result;
     }
-    perFrame.push({ i, tag, r2: a.r2, l2: a.l2, lx: a.lx, buttons: a.buttons || [] });
+    perFrame.push({
+      i: f.frameIdx,
+      tag,
+      r2: Number(a.r2) || 0,
+      l2: Number(a.l2) || 0,
+      lx: Number(a.lx) || 0,
+      ly: Number(a.ly) || 0,
+      rx: Number(a.rx) || 0,
+      ry: Number(a.ry) || 0,
+      buttons: actBtns,
+    });
   }
 
   const n = Math.max(1, frames.length);
@@ -305,6 +434,9 @@ function compareOnOff(onRun, offRun) {
       Math.abs((a.r2 || 0) - (b.r2 || 0)) >= 0.05 ||
       Math.abs((a.l2 || 0) - (b.l2 || 0)) >= 0.05 ||
       Math.abs((a.lx || 0) - (b.lx || 0)) >= 0.05 ||
+      Math.abs((a.ly || 0) - (b.ly || 0)) >= 0.05 ||
+      Math.abs((a.rx || 0) - (b.rx || 0)) >= 0.05 ||
+      Math.abs((a.ry || 0) - (b.ry || 0)) >= 0.05 ||
       JSON.stringify(a.buttons) !== JSON.stringify(b.buttons);
     if (diff) divergedBetweenOnAndOff++;
   }
@@ -332,8 +464,9 @@ function main() {
   let totalGuardStops = 0;
 
   for (const file of files) {
-    const frames = loadTelemetryFile(file);
+    const { resolvedPath, meta, frames } = loadTelemetryFile(file);
     if (frames.length === 0) continue;
+    const recordedSummary = summarizeRecorded(frames, meta);
     const onRun = replayOnce(frames, args.scripts, args.entry, args.onCfg);
     const offRun = replayOnce(frames, args.scripts, args.entry, args.offCfg);
     const ab = compareOnOff(onRun, offRun);
@@ -344,13 +477,14 @@ function main() {
     totalAbDivergences += ab.divergedFrames;
     totalGuardStops += onRun.guardStops;
 
-    const clipName = path.basename(path.dirname(file));
+    const clipName = path.basename(path.dirname(resolvedPath));
     const { perFrame: _a, ...onSummary } = onRun;
     const { perFrame: _b, ...offSummary } = offRun;
     reports.push({
       clip: clipName,
-      file: path.relative(REPO_ROOT, file),
+      file: path.relative(REPO_ROOT, resolvedPath),
       frames: frames.length,
+      recorded: recordedSummary,
       on: onSummary,
       off: offSummary,
       abDiff: ab,
@@ -382,7 +516,7 @@ function main() {
   for (const r of reports) {
     const onTags = Object.entries(r.on.tagCounts).map(([k, v]) => `${k}:${v}`).join(", ");
     const offTags = Object.entries(r.off.tagCounts).map(([k, v]) => `${k}:${v}`).join(", ");
-    console.log(`• ${r.clip} (${r.frames} frames)`);
+    console.log(`• ${r.clip} (${r.frames} frames, schema=${r.recorded.schema}, recDiv=${r.recorded.divergenceFrames})`);
     console.log(`    ON  : intervened=${r.on.intervenedFrames}/${r.frames} (${r.on.interventionPct}%) Δr2=${r.on.meanDeltaR2} Δl2=${r.on.meanDeltaL2} guards=${r.on.guardStops} | tags=[${onTags}]`);
     console.log(`    OFF : intervened=${r.off.intervenedFrames}/${r.frames} (${r.off.interventionPct}%) Δr2=${r.off.meanDeltaR2} Δl2=${r.off.meanDeltaL2} guards=${r.off.guardStops} | tags=[${offTags}]`);
     console.log(`    A/B : actionDiverged=${r.abDiff.divergedFrames}/${r.frames} (${r.abDiff.divergedPct}%)`);

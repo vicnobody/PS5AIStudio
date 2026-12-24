@@ -1,8 +1,9 @@
 // steal_and_sell_car.js — Composable 4-stage mission skill:
-//   Stage 1: approach_car        (on_foot neural passthrough / gentle walk until near car)
-//   Stage 2: steal_car           (ctx.call("steal_car", ...))
-//   Stage 3: drive_to_paynspray  (ctx.call("opt_a_toggle_shield", ...) in 20s slices + K3 hotwire check)
-//   Stage 4: sell_car_menu       (Pay 'n' Spray menu pulses bounded to 15s, toggleable via sellCarMenu)
+//   Stage 1a: scan_for_car       (pan camera rx=0.38 while on_foot until car spotted via vehFrac/detections/doorPrompt/hoodDrop)
+//   Stage 1b: move_to_car        (visual servo lx toward vehicle cx or mlAct + ly=-0.65 until close-to-door)
+//   Stage 2:  steal_car          (ctx.call("steal_car", ...); on miss while on_foot, retries Stage 1a->1b->2 up to maxSearchAttempts)
+//   Stage 3:  drive_to_paynspray (ctx.call("opt_a_toggle_shield", ...) in 20s slices + K3 hotwire check)
+//   Stage 4:  sell_car_menu      (Pay 'n' Spray menu pulses bounded to 15s, toggleable via sellCarMenu)
 // Obeys Slot 1 static_guards.js 30s single-state hard cap across every stage.
 
 (function () {
@@ -131,6 +132,95 @@
     };
   }
 
+  const VEHICLE_LABEL_RE = /^(car|truck|vehicle|bus|suv|van|sedan|coupe|pickup|motorcycle|bike)$/i;
+
+  function findVehicleDetection(obs) {
+    if (!obs || !Array.isArray(obs.detections) || obs.detections.length === 0) return null;
+    let best = null;
+    let bestScore = -1;
+    for (let i = 0; i < obs.detections.length; i++) {
+      const d = obs.detections[i];
+      if (!d || typeof d !== "object") continue;
+      const isVeh =
+        d.isVehicle === true ||
+        (typeof d.label === "string" && VEHICLE_LABEL_RE.test(d.label.trim()));
+      if (!isVeh) continue;
+
+      let cx = null;
+      if (d.cx !== undefined && Number.isFinite(Number(d.cx))) {
+        cx = Number(d.cx);
+      } else if (d.x !== undefined && d.w !== undefined && Number.isFinite(Number(d.x)) && Number.isFinite(Number(d.w))) {
+        cx = Number(d.x) + Number(d.w) * 0.5;
+      } else if (Array.isArray(d.bbox) && d.bbox.length >= 4) {
+        const x0 = Number(d.bbox[0]);
+        const x1 = Number(d.bbox[2]);
+        if (Number.isFinite(x0) && Number.isFinite(x1)) cx = (x0 + x1) * 0.5;
+      }
+      const area =
+        d.area !== undefined && Number.isFinite(Number(d.area))
+          ? Number(d.area)
+          : (Number(d.w) || 0.1) * (Number(d.h) || 0.1);
+      const conf = d.conf !== undefined && Number.isFinite(Number(d.conf)) ? Number(d.conf) : 1.0;
+      const score = area * conf;
+      if (!best || score > bestScore) {
+        best = { det: d, cx: cx };
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  function hasExplicitVehicleObs(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    return (
+      obs.vehFrac !== undefined ||
+      obs.lowerCenterVehFrac !== undefined ||
+      Array.isArray(obs.detections)
+    );
+  }
+
+  function spotCarReason(obs, ctx, o) {
+    if (o.doorPromptSig && Array.isArray(o.doorPromptSig.roi)) {
+      const sc = Number(ctx.cv.match(o.doorPromptSig.roi, o.doorPromptSig)) || 0;
+      if (sc >= o.doorPromptThreshold) return "door_prompt";
+    }
+    if (obs.vehFrac !== undefined && Number(obs.vehFrac) >= o.scanVehFracMin) {
+      return "veh_frac";
+    }
+    if (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= o.scanLowerVehMin) {
+      return "lower_veh_frac";
+    }
+    if (findVehicleDetection(obs)) {
+      return "detection";
+    }
+    if (!hasExplicitVehicleObs(obs)) {
+      const hood = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : null;
+      if (hood && Number.isFinite(Number(hood[1])) && Number(hood[1]) < o.scanHoodCenterMax) {
+        return "hood_drop";
+      }
+    }
+    return null;
+  }
+
+  function nearDoorReason(obs, ctx, o, elapsed) {
+    if (o.doorPromptSig && Array.isArray(o.doorPromptSig.roi)) {
+      const sc = Number(ctx.cv.match(o.doorPromptSig.roi, o.doorPromptSig)) || 0;
+      if (sc >= o.doorPromptThreshold) return "door_prompt";
+    }
+    if (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= o.nearDoorLowerVehMin) {
+      return "lower_veh_near";
+    }
+    if (obs.vehFrac !== undefined && Number(obs.vehFrac) >= o.nearDoorVehFracMin) {
+      return "veh_frac_near";
+    }
+    if (obs.vehFrac === undefined && obs.lowerCenterVehFrac === undefined) {
+      if (o.approachSec > 0 && elapsed >= o.approachSec) {
+        return "approach_timer";
+      }
+    }
+    return null;
+  }
+
   function* steal_and_sell_car(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const globalShadow =
@@ -146,13 +236,30 @@
 
     const o = Object.assign({
       assumeAtDoor: false,
+      // Stage 1a: scan_for_car
+      scanSec: 5.0,
+      scanRx: 0.38,
+      scanGentleWalk: false,
+      scanWalkLy: -0.25,
+      scanVehFracMin: 0.06,
+      scanLowerVehMin: 0.04,
+      scanHoodCenterMax: 0.45,
+      // Stage 1b: move_to_car
       approachSec: 2.0,
+      moveToCarMaxSec: 12.0,
       approachMaxSec: 24.0,
       approachWalkFallback: true,
+      nearDoorLowerVehMin: 0.16,
+      nearDoorVehFracMin: 0.22,
+      steerGain: 1.8,
       doorPromptSig: null,
       doorPromptThreshold: 0.70,
+      // Retry loop
+      maxSearchAttempts: 2,
+      // Stages 2..4
       skipWake: false,
       driveSliceSec: 20.0,
+      driveExitOnFootFrames: 25,
       maxDriveSlices: 12,
       sellMenuTimeoutSec: 15.0,
       sellMenuDownSteps: 1,
@@ -160,56 +267,119 @@
 
     const summary = {
       approached: false,
+      searchAttempts: 0,
+      lastCarSpotReason: null,
+      lastNearDoorReason: null,
       stolen: false,
       driveSlices: 0,
       hotwireCount: 0,
       sold: false,
     };
 
-    // Stage 1: approach_car (on_foot neural passthrough / gentle walk until near car)
+    // Stages 1a -> 1b -> 2: fine-grained on_foot sub-FSM with retry loop
     if (ctx.obs.s1 === "on_foot" || ctx.obs.s1 === "unknown") {
-      if (!o.assumeAtDoor) {
-        const capSec = Math.min(Math.max(Number(o.approachMaxSec) || 24.0, 0.5), 25.0);
-        const targetSec = Math.min(Math.max(Number(o.approachSec) || 0, 0), capSec);
-        let elapsed = 0;
+      const maxAttempts = o.assumeAtDoor && c.maxSearchAttempts === undefined
+        ? 1
+        : Math.min(Math.max(Math.floor(Number(o.maxSearchAttempts) || 2), 1), 5);
+      const scanCap = Math.min(Math.max(Number(o.scanSec !== undefined ? o.scanSec : 5.0), 0), 10.0);
+      const rawMoveCap = c.moveToCarMaxSec !== undefined
+        ? Number(c.moveToCarMaxSec)
+        : (c.approachMaxSec !== undefined ? Number(c.approachMaxSec) : Number(o.moveToCarMaxSec));
+      const moveCap = Math.min(Math.max(rawMoveCap || 12.0, 0.5), 24.0);
 
-        while (elapsed < capSec && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
-          if (o.doorPromptSig && Array.isArray(o.doorPromptSig.roi)) {
-            const sc = Number(ctx.cv.match(o.doorPromptSig.roi, o.doorPromptSig)) || 0;
-            if (sc >= o.doorPromptThreshold) break;
-          } else if (targetSec > 0 && elapsed >= targetSec) {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "menu") break;
+        summary.searchAttempts = attempt;
+
+        if (!o.assumeAtDoor) {
+          // Stage 1a: scan_for_car (strictly <= 10s under K5 30s single-state cap)
+          if (scanCap > 0) {
+            let scanElapsed = 0;
+            const panSign = attempt % 2 === 1 ? 1 : -1;
+            const panRx = panSign * Math.abs(Number(o.scanRx) || 0.38);
+            const scanLy = o.scanGentleWalk ? -Math.abs(Number(o.scanWalkLy) || 0.25) : 0;
+
+            while (scanElapsed < scanCap && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+              const spotReason = spotCarReason(ctx.obs, ctx, o);
+              if (spotReason) {
+                summary.lastCarSpotReason = spotReason;
+                break;
+              }
+              if (globalShadow) {
+                yield copyMlAct(ctx.obs.mlAct, { tag: "neg:neural_passthrough" });
+              } else {
+                yield {
+                  lx: 0,
+                  ly: scanLy,
+                  rx: panRx,
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [],
+                  tag: "mission_scan_for_car",
+                };
+              }
+              scanElapsed += safeDt(ctx.obs);
+            }
+          }
+
+          // Stage 1b: move_to_car (strictly <= 24s under K5 30s single-state cap)
+          let moveElapsed = 0;
+          while (moveElapsed < moveCap && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+            const near = nearDoorReason(ctx.obs, ctx, o, moveElapsed);
+            if (near) {
+              summary.lastNearDoorReason = near;
+              break;
+            }
+            const act = copyMlAct(ctx.obs.mlAct, {
+              tag: globalShadow ? "neg:neural_passthrough" : "mission_move_to_car",
+            });
+            if (!globalShadow) {
+              const vehDet = findVehicleDetection(ctx.obs);
+              if (vehDet && vehDet.cx !== null) {
+                const steer = (vehDet.cx - 0.5) * (Number(o.steerGain) || 1.8);
+                act.lx = Math.max(-0.85, Math.min(0.85, steer));
+                if (act.ly > -0.35) {
+                  // DualSense / VisionV3 left-stick Y polarity: negative ly = push UP = walk forward
+                  act.ly = -0.65;
+                }
+              } else if (o.approachWalkFallback && Math.abs(act.lx) < 0.1 && Math.abs(act.ly) < 0.1) {
+                // DualSense / VisionV3 left-stick Y polarity: negative ly = push UP = walk forward
+                act.ly = -0.65;
+              }
+            }
+            yield act;
+            moveElapsed += safeDt(ctx.obs);
+          }
+          summary.approached = true;
+        }
+
+        // Stage 2: steal_car
+        if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+          const stealRes = yield* ctx.call(
+            "steal_car",
+            Object.assign({}, passToggleCfg, c.steal || {}, { skipWake: o.skipWake })
+          );
+          summary.steal = stealRes;
+          if (stealRes && stealRes.hotwired) summary.hotwireCount++;
+          if (ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "menu" || (stealRes && stealRes.ok)) {
+            summary.stolen = true;
             break;
           }
-
-          const act = copyMlAct(ctx.obs.mlAct, {
-            tag: globalShadow ? "neg:neural_passthrough" : "mission_approach_car",
-          });
-          if (!globalShadow && o.approachWalkFallback && Math.abs(act.lx) < 0.1 && Math.abs(act.ly) < 0.1) {
-            act.ly = 0.65;
+          // Shadow/bypass mode or final attempt exhausted -> exit cleanly without retrying
+          if (globalShadow || (stealRes && stealRes.bypassed) || attempt >= maxAttempts) {
+            return {
+              ok: false,
+              stage: "steal_car",
+              reason: (stealRes && stealRes.reason) || "steal_failed",
+              summary: summary,
+            };
           }
-          yield act;
-          elapsed += safeDt(ctx.obs);
+          // Otherwise still on_foot after miss -> loop back to Stage 1a scan_for_car!
+        } else {
+          summary.stolen = true;
+          break;
         }
-        summary.approached = true;
-      }
-
-      // Stage 2: steal_car
-      if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
-        const stealRes = yield* ctx.call(
-          "steal_car",
-          Object.assign({}, passToggleCfg, c.steal || {}, { skipWake: o.skipWake })
-        );
-        summary.steal = stealRes;
-        if (stealRes && stealRes.hotwired) summary.hotwireCount++;
-        if (!stealRes || (!stealRes.ok && ctx.obs.s1 !== "in_vehicle")) {
-          return {
-            ok: false,
-            stage: "steal_car",
-            reason: (stealRes && stealRes.reason) || "steal_failed",
-            summary: summary,
-          };
-        }
-        summary.stolen = true;
       }
     }
 
@@ -223,7 +393,7 @@
 
       const driveRes = yield* ctx.call(
         "opt_a_toggle_shield",
-        Object.assign({}, passToggleCfg, c.drive || {}, {
+        Object.assign({ exitOnFootFrames: o.driveExitOnFootFrames }, passToggleCfg, c.drive || {}, {
           durationSec: sliceSec,
           exitOnStateChange: true,
           exitOnK3: true,

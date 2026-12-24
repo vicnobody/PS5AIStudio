@@ -1,10 +1,13 @@
 // steal_car.js — Composable car-theft skill for Minimal Core v0.1
 // Phases:
 //   1) steal_wake_cam (0.25s tap triangle + 1.2s wait, skippable via cfg.skipWake)
-//   2) steal_hold_tri (1.35s hold triangle + 0.6s settle)
-//   3) qte_lockpick   (via ctx.call("qte_lockpick", ...), toggleable via toggles.doorLockpickQTE)
+//   2) steal_hold_tri (1.35s hold triangle + 0.6s settle; skipped when cfg.preferBreakWindow)
+//   3) qte_lockpick   (via ctx.call("qte_lockpick", ...), toggleable via toggles.doorLockpickQTE; 4.0s no-ring cap; skipped when cfg.preferBreakWindow)
+//   3b) steal_break_window (when preferBreakWindow OR qte_lockpick exits timeout_no_ring/lockpick_timeout, gated by toggles.breakWindowFallback:
+//       if coming from qte_lockpick, first tap circle 0.2s + 0.7s settle to exit any active (R) lockpick UI,
+//       then hold square 1.4s + wait board 4.5s -> if still not seated, fast circle-mash hotwire QTE via k3_hotwire 5.0s)
 //   4) steal_wait_seated (up to 4.5s wait for s1 === "in_vehicle" or seated motion confirmation)
-//   5) steal_k3_hotwire  (if ctx.flags.k3NeedsHotwire && toggles.hotwireK3 -> 2.5s ignition sweep / r2 pulse)
+//   5) steal_k3_hotwire  (if ctx.flags.k3NeedsHotwire && toggles.hotwireK3 -> fast circle mash + ignition sweep / r2 pulse)
 
 (function () {
   function safeDt(obs) {
@@ -21,6 +24,7 @@
     const t = c.toggles && typeof c.toggles === "object" ? c.toggles : {};
     return {
       doorLockpickQTE: off ? false : (t.doorLockpickQTE !== undefined ? Boolean(t.doorLockpickQTE) : true),
+      breakWindowFallback: off ? false : (t.breakWindowFallback !== undefined ? Boolean(t.breakWindowFallback) : true),
       hotwireK3: off ? false : (t.hotwireK3 !== undefined ? Boolean(t.hotwireK3) : true),
     };
   }
@@ -58,14 +62,22 @@
   function* k3_hotwire(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const toggles = getToggles(c);
-    const durationSec = Math.min(Math.max(Number(c.hotwireSec) || 2.5, 0.5), 10.0);
+    const durationSec = Math.min(Math.max(Number(c.hotwireSec) || 2.8, 0.5), 10.0);
+    const circleOnSec = Math.max(Number(c.circleOnSec) || 0.08, 0.02);
+    const circleOffSec = Math.max(Number(c.circleOffSec) || 0.06, 0.02);
+    const circleCycleSec = circleOnSec + circleOffSec;
+    const stopOnInVehicle = Boolean(c.stopOnInVehicle);
 
     if (!toggles.hotwireK3) {
       let elapsed = 0;
       const shadowSec = Math.min(Number(c.shadowHotwireSec) || 1.5, durationSec);
       const tag = makeTag("hotwire_k3", toggles, false);
       while (elapsed < shadowSec) {
-        if (ctx.obs.engineRunning || (Number(ctx.obs.motion) || 0) >= 0.8) {
+        if (
+          (stopOnInVehicle && ctx.obs.s1 === "in_vehicle") ||
+          ctx.obs.engineRunning ||
+          (!stopOnInVehicle && (Number(ctx.obs.motion) || 0) >= 0.8)
+        ) {
           return { ok: true, reason: "hotwire_shadow_started", hotwired: false, bypassed: true, elapsed: elapsed };
         }
         yield copyMlAct(ctx.obs.mlAct, tag);
@@ -81,9 +93,17 @@
 
     while (elapsed < durationSec) {
       const dt = safeDt(ctx.obs);
-      if (elapsed > 0.25 && (ctx.obs.engineRunning || (Number(ctx.obs.motion) || 0) >= 0.8)) {
+      if (stopOnInVehicle) {
+        if (elapsed > 0.35 && (ctx.obs.s1 === "in_vehicle" || ctx.obs.engineRunning)) {
+          return { ok: true, reason: "engine_started", hotwired: true, elapsed: elapsed };
+        }
+      } else if (elapsed > 0.25 && (ctx.obs.engineRunning || (Number(ctx.obs.motion) || 0) >= 0.8)) {
         return { ok: true, reason: "engine_started", hotwired: true, elapsed: elapsed };
       }
+
+      // Interleave fast circle-mash QTE pulses (0.08s press / 0.06s release) for GTA VI hotwire ring
+      const circleOn = (elapsed % circleCycleSec) < circleOnSec;
+      const buttons = circleOn ? ["circle"] : [];
 
       if (elapsed < sweepSec) {
         angle += (240 * Math.PI / 180) * dt;
@@ -91,6 +111,7 @@
           rx: Math.cos(angle),
           ry: Math.sin(angle),
           r2: 0.35,
+          buttons: buttons,
           tag: tag,
         };
       } else {
@@ -98,6 +119,7 @@
         const pulseOn = pulsePhase < 0.25;
         yield {
           r2: pulseOn ? 0.75 : 0.0,
+          buttons: buttons,
           tag: tag,
         };
       }
@@ -123,13 +145,20 @@
 
     const o = Object.assign({
       skipWake: false,
+      preferBreakWindow: false,
       wakeTapSec: 0.25,
       wakeWaitSec: 1.2,
       holdTriSec: 1.35,
       holdSettleSec: 0.6,
+      lockpickWaitSec: 4.0,
+      cancelLockpickTapSec: 0.2,
+      cancelLockpickSettleSec: 0.7,
+      breakWindowHoldSec: 1.4,
+      breakWindowSettleSec: 4.5,
+      breakWindowHotwireSec: 5.0,
       waitSeatedSec: 4.5,
       shadowLockpickSec: 3.0,
-      hotwireSec: 2.5,
+      hotwireSec: 2.8,
       forceHotwire: false,
       lockpick: {},
     }, c);
@@ -162,7 +191,9 @@
     }
 
     // Phase 2: steal_hold_tri (1.35s hold triangle to trigger door lockpick + 0.6s settle)
-    if (!isSeated(ctx.obs)) {
+    // Skipped when preferBreakWindow === true (goes directly to □ 破窗 -> hotwire).
+    const skipLockpickForBreakWindow = Boolean(o.preferBreakWindow && toggles.breakWindowFallback);
+    if (!skipLockpickForBreakWindow && !isSeated(ctx.obs)) {
       let t = 0;
       while (t < o.holdTriSec && !isSeated(ctx.obs)) {
         yield { buttons: ["triangle"], tag: "steal_hold_tri" };
@@ -176,10 +207,16 @@
     }
 
     // Phase 3: qte_lockpick (active when doorLockpickQTE === true, shadow negative-sample mode when false)
-    let lockpickRes = { ok: true, reason: "skipped_already_seated" };
-    if (!isSeated(ctx.obs)) {
+    let lockpickRes = skipLockpickForBreakWindow
+      ? { ok: false, reason: "skipped_prefer_break_window" }
+      : { ok: true, reason: "skipped_already_seated" };
+    if (!skipLockpickForBreakWindow && !isSeated(ctx.obs)) {
       if (toggles.doorLockpickQTE) {
-        lockpickRes = yield* ctx.call("qte_lockpick", o.lockpick || {});
+        const lockpickCfg = Object.assign(
+          { waitRingTimeoutSec: o.lockpickWaitSec },
+          o.lockpick || {}
+        );
+        lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
       } else {
         let elapsed = 0;
         let maxScore = 0;
@@ -200,6 +237,59 @@
           maxScore: maxScore,
           elapsed: elapsed,
         };
+      }
+    }
+
+    // Phase 3b: steal_break_window (□ 破窗 fallback when preferBreakWindow OR qte_lockpick timed out)
+    // IMPORTANT: When triggered after qte_lockpick timeout, tap circle (0.2s) + settle (0.7s) first
+    // to exit any active (R) lockpick minigame UI back to the △/□ prompt before holding square!
+    // Followed by fast circle-mash hotwire QTE (○) if boarding triggers hotwire before s1 === "in_vehicle".
+    let brokeWindow = false;
+    let breakWindowBypassed = false;
+    let canceledLockpickUI = false;
+    let breakWindowHotwireRes = null;
+    const lockpickTimedOut = Boolean(
+      lockpickRes &&
+      !lockpickRes.ok &&
+      !lockpickRes.bypassed &&
+      (lockpickRes.reason === "timeout_no_ring" || lockpickRes.reason === "lockpick_timeout")
+    );
+    if (!isSeated(ctx.obs) && (skipLockpickForBreakWindow || lockpickTimedOut)) {
+      if (toggles.breakWindowFallback) {
+        if (lockpickTimedOut) {
+          canceledLockpickUI = true;
+          let tCancel = 0;
+          while (tCancel < o.cancelLockpickTapSec && !isSeated(ctx.obs)) {
+            yield { buttons: ["circle"], tag: "steal_cancel_lockpick" };
+            tCancel += safeDt(ctx.obs);
+          }
+          tCancel = 0;
+          while (tCancel < o.cancelLockpickSettleSec && !isSeated(ctx.obs)) {
+            yield { tag: "steal_cancel_lockpick_settle" };
+            tCancel += safeDt(ctx.obs);
+          }
+        }
+        brokeWindow = true;
+        let t = 0;
+        while (t < o.breakWindowHoldSec && !isSeated(ctx.obs)) {
+          yield { buttons: ["square"], tag: "steal_break_window" };
+          t += safeDt(ctx.obs);
+        }
+        t = 0;
+        while (t < o.breakWindowSettleSec && !isSeated(ctx.obs)) {
+          yield { tag: "steal_break_window_settle" };
+          t += safeDt(ctx.obs);
+        }
+        // Locked vehicles entered via □ 破窗 pop up a center ○ hotwire QTE ring prior to s1 === "in_vehicle"
+        if (!isSeated(ctx.obs)) {
+          breakWindowHotwireRes = yield* ctx.call("k3_hotwire", {
+            toggles: toggles,
+            hotwireSec: o.breakWindowHotwireSec,
+            stopOnInVehicle: true,
+          });
+        }
+      } else {
+        breakWindowBypassed = true;
       }
     }
 
@@ -233,7 +323,11 @@
         ok: false,
         reason: lockpickRes && lockpickRes.bypassed ? "lockpick_shadow_bypass" : "steal_not_seated",
         lockpick: lockpickRes,
-        hotwired: false,
+        canceledLockpickUI: canceledLockpickUI,
+        brokeWindow: brokeWindow,
+        breakWindowBypassed: breakWindowBypassed,
+        hotwired: Boolean(breakWindowHotwireRes && breakWindowHotwireRes.hotwired),
+        hotwire: breakWindowHotwireRes,
       };
     }
 
@@ -247,7 +341,9 @@
       return {
         ok: true,
         reason: hwRes && hwRes.bypassed ? "car_stolen_k3_shadow" : "car_stolen",
-        hotwired: Boolean(hwRes && hwRes.hotwired),
+        hotwired: Boolean((hwRes && hwRes.hotwired) || (breakWindowHotwireRes && breakWindowHotwireRes.hotwired)),
+        canceledLockpickUI: canceledLockpickUI,
+        brokeWindow: brokeWindow,
         hotwire: hwRes,
         lockpick: lockpickRes,
       };
@@ -256,7 +352,10 @@
     return {
       ok: true,
       reason: "car_stolen",
-      hotwired: false,
+      hotwired: Boolean(breakWindowHotwireRes && breakWindowHotwireRes.hotwired),
+      canceledLockpickUI: canceledLockpickUI,
+      brokeWindow: brokeWindow,
+      hotwire: breakWindowHotwireRes,
       lockpick: lockpickRes,
     };
   }

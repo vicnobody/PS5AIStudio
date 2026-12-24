@@ -41,65 +41,137 @@
     ],
     weights: { brightCore: 0.20, chromaTint: 0.25, radialContrast: 0.25, patchNCC: 0.30 },
     gateBase: 0.35,
-    weakScore: 0.58,
-    fineScore: 0.68,
+    weakScore: 0.66,
+    fineScore: 0.74,
     lockScore: 0.80,
+  };
+
+  // Dedicated pure-red/pink signature on the exact same ring ROI (100% chromaTint)
+  // Detects the hot pink/red sweet-spot glow even in bright daylight so qte_lockpick
+  // slows down early (redFineScore) and freezes/holds the exact (rx, ry) angle (redHoldScore).
+  const LOCKPICK_HOT_RED_SIG = {
+    id: "lockpick_hot_red_v1",
+    roi: [0.35, 0.35, 0.65, 0.65],
+    brightCoreThreshold: 0.72,
+    brightCoreTarget: 0.50,
+    chromaTint: {
+      minLuma: 0.30,
+      minRG: 28.0,
+      minBG: 6.0,
+      hotRedMinLuma: 0.25,
+      hotRedMinR: 135.0,
+      hotRedMinRG: 24.0,
+      targetRatio: 0.12,
+    },
+    radialContrast: {
+      rCoreFracH: 0.02,
+      rMidFracH: 0.05,
+      rOuterFracH: 0.08,
+      outerWeight: 0.60,
+      midWeight: 0.40,
+      targetContrast: 0.42,
+    },
+    weights: { brightCore: 0.0, chromaTint: 1.0, radialContrast: 0.0, patchNCC: 0.0 },
+    gateBase: 0.65,
+    redFineScore: 0.30,
+    redHoldScore: 0.55,
   };
 
   function* qte_lockpick(ctx, cfg) {
     const o = Object.assign({
       maxRounds: 3,
       timeoutSec: 12.0,
+      waitRingTimeoutSec: null,
       coarseDegPerSec: 100,
       fineDegPerSec: 19,
       holdSec: 0.90,
+      maxHotHoldSec: 3.5,
+      confirmFrames: 2,
       weakScore: LOCKPICK_RING_SIG.weakScore,
       fineScore: LOCKPICK_RING_SIG.fineScore,
       lockScore: LOCKPICK_RING_SIG.lockScore,
+      redFineScore: LOCKPICK_HOT_RED_SIG.redFineScore,
+      redHoldScore: LOCKPICK_HOT_RED_SIG.redHoldScore,
     }, cfg || {});
 
+    const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
+    const initialWaitCap =
+      o.waitRingTimeoutSec !== null && o.waitRingTimeoutSec !== undefined
+        ? Math.min(Math.max(Number(o.waitRingTimeoutSec), 0.2), o.timeoutSec)
+        : o.timeoutSec;
     let elapsed = 0;
     let angle = 0;
 
-    // 0) 先等待畫面中央出現鎖環（不消耗 maxRounds！）
-    while (elapsed < o.timeoutSec) {
+    // 0) 先等待畫面中央連續 confirmFrames 幀確認出現鎖環（防日光柏油/井蓋單幀反光誤觸，且不消耗 maxRounds！）
+    let confirmStreak = 0;
+    let sawRing = false;
+    while (elapsed < initialWaitCap) {
       if (ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
       const initScore = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-      if (initScore >= o.weakScore) break;
+      if (initScore >= o.weakScore) {
+        confirmStreak++;
+        if (confirmStreak >= needConfirm) {
+          sawRing = true;
+          break;
+        }
+      } else {
+        confirmStreak = 0;
+      }
       yield { tag: "lockpick_wait_ring" };
       elapsed += ctx.obs.dt;
     }
 
+    if (!sawRing) {
+      return { ok: false, reason: "timeout_no_ring", elapsed };
+    }
+
     for (let round = 1; round <= o.maxRounds && elapsed < o.timeoutSec; round++) {
-      // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在
+      // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在（遺失後需連續 confirmFrames 幀重新確認）
       let score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
       if (score < o.weakScore) {
         let waitSec = 0;
+        let streak = 0;
         while (waitSec < 1.5 && elapsed < o.timeoutSec) {
           score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-          if (score >= o.weakScore) break;
+          if (score >= o.weakScore) {
+            streak++;
+            if (streak >= needConfirm) break;
+          } else {
+            streak = 0;
+          }
           yield { tag: "lockpick_wait_ring" };
           waitSec += ctx.obs.dt;
           elapsed += ctx.obs.dt;
           if (ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
         }
-        if (score < o.weakScore) continue;
+        if (streak < needConfirm) continue;
       }
 
-      // 3) 進入轉圈迴圈（粗轉 → 變亮減速微調）
+      // 3) 進入轉圈迴圈（粗轉 → 變亮/泛紅減速微調 → 紅峰立刻鎖定角度按住）
       while (elapsed < o.timeoutSec) {
         score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
+        const redScore = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
 
-        // 4) 偵測紅圈/亮峰 → 停住不動
-        if (score >= o.lockScore) {
+        // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度（只要紅圈仍熱就持續按住！）
+        if (redScore >= o.redHoldScore || score >= o.lockScore) {
+          const holdAngle = angle;
+          const holdRx = Math.cos(holdAngle);
+          const holdRy = Math.sin(holdAngle);
+          const maxHold = Math.max(o.holdSec, Number(o.maxHotHoldSec) || 3.5);
           let hold = 0;
-          while (hold < o.holdSec && elapsed < o.timeoutSec) {
-            yield { rx: Math.cos(angle), ry: Math.sin(angle), tag: "lockpick_hold_peak" };
+          while (elapsed < o.timeoutSec) {
+            yield { rx: holdRx, ry: holdRy, tag: "lockpick_hold_peak" };
             hold += ctx.obs.dt;
             elapsed += ctx.obs.dt;
             // 5) 確認解鎖了嗎？
             if (ctx.obs.s1 === "in_vehicle") {
-              return { ok: true, reason: "unlocked", round, angleDeg: (angle * 180 / Math.PI) % 360 };
+              return { ok: true, reason: "unlocked", round, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+            }
+            if (hold >= o.holdSec) {
+              const curRed = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
+              if (curRed < o.redHoldScore || hold >= maxHold) {
+                break;
+              }
             }
           }
           // 6) 還沒解鎖 → 跳回步驟 2 重新比對並微調
@@ -107,9 +179,10 @@
           break;
         }
 
-        const degPerSec = score >= o.fineScore ? o.fineDegPerSec : o.coarseDegPerSec;
+        const isFine = redScore >= o.redFineScore || score >= o.fineScore;
+        const degPerSec = isFine ? o.fineDegPerSec : o.coarseDegPerSec;
         angle += (degPerSec * Math.PI / 180) * ctx.obs.dt;
-        yield { rx: Math.cos(angle), ry: Math.sin(angle), tag: score >= o.fineScore ? "lockpick_fine" : "lockpick_sweep" };
+        yield { rx: Math.cos(angle), ry: Math.sin(angle), tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += ctx.obs.dt;
 
         if (ctx.obs.s1 === "in_vehicle") {
@@ -122,5 +195,6 @@
   }
 
   globalThis.LOCKPICK_RING_SIG = LOCKPICK_RING_SIG;
+  globalThis.LOCKPICK_HOT_RED_SIG = LOCKPICK_HOT_RED_SIG;
   if (typeof registerSkill === "function") registerSkill("qte_lockpick", qte_lockpick);
 })();

@@ -76,11 +76,13 @@
     const allDrivingOff = !anyDrivingToggleOn(toggles);
     const durationSec = Math.max(Number(c.durationSec) || 28.0, 0.1);
     const exitOnStateChange = Boolean(c.exitOnStateChange);
+    const exitOnFootFrames = Math.max(0, Math.floor(Number(c.exitOnFootFrames) || 0));
     const exitOnK3 = Boolean(c.exitOnK3);
 
     let elapsed = 0;
     let sawK3 = false;
     let interventions = 0;
+    let nonVehicleStreak = 0;
 
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
@@ -99,15 +101,32 @@
         }
       }
 
-      if (exitOnStateChange && obs.s1 !== "in_vehicle") {
-        return {
-          ok: true,
-          reason: "state_changed:" + String(obs.s1 || "unknown"),
-          s1: obs.s1,
-          needsHotwire: sawK3,
-          interventions: interventions,
-          elapsed: elapsed,
-        };
+      if (exitOnStateChange) {
+        if (obs.s1 === "in_vehicle") {
+          nonVehicleStreak = 0;
+        } else if (obs.s1 === "menu") {
+          // Always exit IMMEDIATELY on menu so Stage 4 sell_car_menu triggers on frame 1
+          return {
+            ok: true,
+            reason: "state_changed:menu",
+            s1: obs.s1,
+            needsHotwire: sawK3,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        } else {
+          nonVehicleStreak++;
+          if (exitOnFootFrames <= 0 || nonVehicleStreak >= exitOnFootFrames) {
+            return {
+              ok: true,
+              reason: "state_changed:" + String(obs.s1 || "unknown"),
+              s1: obs.s1,
+              needsHotwire: sawK3,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+        }
       }
 
       // All driving toggles OFF -> clean verbatim neural passthrough with neg:neural_passthrough
