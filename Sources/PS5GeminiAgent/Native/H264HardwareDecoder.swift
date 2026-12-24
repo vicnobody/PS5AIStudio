@@ -28,6 +28,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
     private var displayLayers: [WeakDisplayLayer] = []
 
     private var latestAIImage: CGImage?
+    private var lastAIImageTime: TimeInterval = 0
     private var latestBuffer: CVPixelBuffer?
     private var decodedPixelBufferHandler: (@Sendable (CVPixelBuffer) -> Void)?
     private var lastAIDecodeTime: TimeInterval = 0
@@ -200,7 +201,21 @@ public final class H264HardwareDecoder: @unchecked Sendable {
     }
 
     public func latestCGImage() -> CGImage? {
-        lock.withLock { latestAIImage }
+        let now = Date().timeIntervalSinceReferenceDate
+        let (cached, fresh, pb): (CGImage?, Bool, CVPixelBuffer?) = lock.withLock {
+            let isFresh = (latestAIImage != nil) && (now - lastAIImageTime < 0.25)
+            return (latestAIImage, isFresh, latestBuffer)
+        }
+        if fresh, let cached { return cached }
+        guard let pb else { return cached }
+        let ciImage = CIImage(cvPixelBuffer: pb)
+        let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+        guard let cg = ciContext.createCGImage(ciImage, from: rect) else { return cached }
+        lock.withLock {
+            latestAIImage = cg
+            lastAIImageTime = now
+        }
+        return cg
     }
 
     public func latestPixelBuffer() -> CVPixelBuffer? {
@@ -422,8 +437,10 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             lastSliceTimestamp = now
             let webActive = now < webFrameLeaseUntil
             let needVT = aiExtractionEnabled || webActive
-            let effectiveCGInterval = webActive ? min(aiDecodeMinInterval, 0.025) : aiDecodeMinInterval
-            let needAI = needVT && (now - lastAIDecodeTime) >= effectiveCGInterval
+            // Only convert CVPixelBuffer -> CGImage inside VideoToolbox callback when web MJPEG/frame lease is active;
+            // V3 ANE consumes zero-copy CVPixelBuffer directly (saves CIContext/Metal overhead when idle or on H.264).
+            let effectiveCGInterval = min(aiDecodeMinInterval, 0.025)
+            let needAI = webActive && (now - lastAIDecodeTime) >= effectiveCGInterval
             if needAI {
                 lastAIDecodeTime = now
             }
@@ -577,8 +594,10 @@ public final class H264HardwareDecoder: @unchecked Sendable {
                     height: CVPixelBufferGetHeight(pixelBuffer)
                 )
                 guard let cgImage = self.ciContext.createCGImage(ciImage, from: rect) else { return }
+                let cgTs = Date().timeIntervalSinceReferenceDate
                 self.lock.withLock {
                     self.latestAIImage = cgImage
+                    self.lastAIImageTime = cgTs
                 }
             }
         }

@@ -214,7 +214,7 @@ public final class NativePS5StudioModel: ObservableObject {
     private var v3LastAutoHardExampleTs: TimeInterval = 0
     private var isRecoveringLocalVLM: Bool = false
 
-    private var isMiniTraceExpanded: Bool = true
+    private var isMiniTraceExpanded: Bool = false
     private var webComputeProfilingLeaseUntil: TimeInterval = 0
     private let v3InferQueue = DispatchQueue(label: "ps5.v3.event_infer", qos: .userInteractive)
 
@@ -227,6 +227,9 @@ public final class NativePS5StudioModel: ObservableObject {
         var latestSeq: UInt64 = 0
         var lastDispatchedSeq: UInt64 = 0
         var passivePreviewOnly: Bool = false
+        var recordingActive: Bool = false
+        var lastPassiveDispatchTs: TimeInterval = 0
+        var lastWebV3AccessTs: TimeInterval = 0
         var projDir: String = ""
         var explicitQTE: String = ""
         var mapSearchRunning: Bool = false
@@ -361,9 +364,26 @@ public final class NativePS5StudioModel: ObservableObject {
     public func touchWebComputeProfilingLease(seconds: Double = 20.0) {
         let now = Date().timeIntervalSinceReferenceDate
         let wasExpired = (now >= webComputeProfilingLeaseUntil)
-        webComputeProfilingLeaseUntil = max(webComputeProfilingLeaseUntil, now + seconds)
+        let targetUntil = max(webComputeProfilingLeaseUntil, now + seconds)
+        webComputeProfilingLeaseUntil = targetUntil
         if wasExpired || !computeProfiler.isProfilingEnabled() {
             syncTraceProfilingState()
+        }
+        // Automatically stop SystemResourceSampler once lease expires so idle headless CPU stays near 0%.
+        let delayNs = UInt64(max(1.0, (targetUntil - now) + 1.0) * 1_000_000_000)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self else { return }
+            if Date().timeIntervalSinceReferenceDate >= self.webComputeProfilingLeaseUntil {
+                self.syncTraceProfilingState()
+            }
+        }
+    }
+
+    nonisolated public func touchWebV3PreviewLease() {
+        let now = Date().timeIntervalSinceReferenceDate
+        v3FrameGate.lock.withLock {
+            v3FrameGate.lastWebV3AccessTs = now
         }
     }
 
@@ -931,6 +951,14 @@ public final class NativePS5StudioModel: ObservableObject {
             guard gate.autoRunActive, !gate.inFlight, gate.latestPB != nil, gate.latestSeq != gate.lastDispatchedSeq else {
                 return false
             }
+            if gate.passivePreviewOnly && !gate.recordingActive {
+                let now = Date().timeIntervalSinceReferenceDate
+                // Throttle idle V3 shadow inference when AI is OFF: 10 Hz if Web V3 tab is active, 2 Hz when idle!
+                let minInterval: TimeInterval = (now - gate.lastWebV3AccessTs < 4.0) ? 0.10 : 0.50
+                if (now - gate.lastPassiveDispatchTs) < minInterval {
+                    return false
+                }
+            }
             gate.inFlight = true
             return true
         }
@@ -1328,6 +1356,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 let needsReattach: Bool = v3FrameGate.lock.withLock {
                     v3FrameGate.autoRunActive = true
                     v3FrameGate.passivePreviewOnly = passivePreviewOnly
+                    v3FrameGate.recordingActive = isRecordingEpisode || isV3RolloutRecording
                     v3FrameGate.projDir = projDir
                     v3FrameGate.explicitQTE = qteSnap
                     v3FrameGate.mapSearchRunning = mapSearchNow

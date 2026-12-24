@@ -46,7 +46,8 @@ APP_BUNDLE_PATH = os.environ.get(
 )
 
 app = FastAPI(title="PS5 AI Studio Gateway")
-app.add_middleware(GZipMiddleware, minimum_size=512)
+# Avoid burning Python CPU GZip-compressing frequent small 8KB JSON polls on LAN; keep GZip for large HTML/logs (>16KB).
+app.add_middleware(GZipMiddleware, minimum_size=16384)
 
 _client: Optional[httpx.AsyncClient] = None
 _cache_lock = asyncio.Lock()
@@ -917,82 +918,80 @@ async def proxy_depth_mjpg(request: Request) -> Response:
     )
 
 
-@app.get("/api/depth.jpg")
-async def api_depth_jpg() -> Response:
+_proxy_cache: Dict[str, tuple[float, int, bytes]] = {}
+_proxy_locks: Dict[str, asyncio.Lock] = {}
+
+
+async def _cached_upstream_get(
+    key: str,
+    path: str,
+    ttl_sec: float,
+    media_type: str,
+    timeout: float = 1.5,
+    empty_204: bool = True,
+) -> Response:
     assert _client is not None
-    try:
-        r = await _client.get(f"{UPSTREAM}/api/depth.jpg", timeout=1.5)
+    now = time.monotonic()
+    hit = _proxy_cache.get(key)
+    if hit is not None and (now - hit[0]) < ttl_sec:
         return Response(
-            content=r.content,
-            status_code=r.status_code,
-            media_type="image/jpeg",
+            content=hit[2],
+            status_code=hit[1],
+            media_type=media_type,
             headers={"Cache-Control": "no-store"},
         )
-    except Exception:
-        return Response(content=b"", status_code=204, media_type="image/jpeg")
+    lock = _proxy_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        now2 = time.monotonic()
+        hit2 = _proxy_cache.get(key)
+        if hit2 is not None and (now2 - hit2[0]) < ttl_sec:
+            return Response(
+                content=hit2[2],
+                status_code=hit2[1],
+                media_type=media_type,
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            r = await _client.get(f"{UPSTREAM}{path}", timeout=timeout)
+            _proxy_cache[key] = (time.monotonic(), r.status_code, r.content)
+            return Response(
+                content=r.content,
+                status_code=r.status_code,
+                media_type=media_type,
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception as exc:
+            if empty_204:
+                return Response(content=b"", status_code=204, media_type=media_type)
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.get("/api/depth.jpg")
+async def api_depth_jpg() -> Response:
+    return await _cached_upstream_get("depth_jpg", "/api/depth.jpg", 0.050, "image/jpeg", timeout=1.5, empty_204=True)
 
 
 @app.get("/api/v3/status")
 @app.get("/api/v22/status")
 async def api_v3_status() -> Response:
-    assert _client is not None
-    try:
-        r = await _client.get(f"{UPSTREAM}/api/v3/status", timeout=1.8)
-        return Response(
-            content=r.content,
-            status_code=r.status_code,
-            media_type="application/json",
-            headers={"Cache-Control": "no-store"},
-        )
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+    return await _cached_upstream_get("v3_status", "/api/v3/status", 0.060, "application/json", timeout=1.8, empty_204=False)
 
 
 @app.get("/api/v3/depth.jpg")
 @app.get("/api/v22/depth.jpg")
 async def api_v3_depth_jpg() -> Response:
-    assert _client is not None
-    try:
-        r = await _client.get(f"{UPSTREAM}/api/v3/depth.jpg", timeout=1.5)
-        return Response(
-            content=r.content,
-            status_code=r.status_code,
-            media_type="image/jpeg",
-            headers={"Cache-Control": "no-store"},
-        )
-    except Exception:
-        return Response(content=b"", status_code=204, media_type="image/jpeg")
+    return await _cached_upstream_get("v3_depth_jpg", "/api/v3/depth.jpg", 0.050, "image/jpeg", timeout=1.5, empty_204=True)
 
 
 @app.get("/api/v3/semseg.jpg")
 @app.get("/api/v22/semseg.jpg")
 async def api_v3_semseg_jpg() -> Response:
-    assert _client is not None
-    try:
-        r = await _client.get(f"{UPSTREAM}/api/v3/semseg.jpg", timeout=1.5)
-        return Response(
-            content=r.content,
-            status_code=r.status_code,
-            media_type="image/jpeg",
-            headers={"Cache-Control": "no-store"},
-        )
-    except Exception:
-        return Response(content=b"", status_code=204, media_type="image/jpeg")
+    return await _cached_upstream_get("v3_semseg_jpg", "/api/v3/semseg.jpg", 0.050, "image/jpeg", timeout=1.5, empty_204=True)
 
 
 @app.get("/api/frame.jpg")
 async def api_frame_jpg() -> Response:
-    assert _client is not None
-    try:
-        r = await _client.get(f"{UPSTREAM}/api/frame.jpg", timeout=1.8)
-        return Response(
-            content=r.content,
-            status_code=r.status_code,
-            media_type="image/jpeg",
-            headers={"Cache-Control": "no-store"},
-        )
-    except Exception:
-        return Response(content=b"", status_code=204, media_type="image/jpeg")
+    return await _cached_upstream_get("frame_jpg", "/api/frame.jpg", 0.030, "image/jpeg", timeout=1.8, empty_204=True)
 
 
 @app.post("/api/v3/goal")
@@ -3216,7 +3215,7 @@ function renderV22Models(d) {
 let v22PreviewsReady = false;
 const v22ImgBusy = {};
 const v22ImgTimers = {};
-const V22_IMG_TARGET_MS = 33; // up to ~30 FPS (self-adapts to LAN or Cloudflare RTT without request pile-up)
+const V22_IMG_TARGET_MS = 66; // ~15 FPS preview (self-adapts to LAN or Cloudflare RTT without request pile-up)
 
 function refreshV22Img(imgId, phId, url) {
   if (v22ImgBusy[imgId] || curTab !== 'models' || document.hidden || !v22PreviewsReady) return;
@@ -3273,7 +3272,7 @@ function syncModelsPoll() {
   const want = !document.hidden && curTab === 'models';
   if (want && !v22PollTimer) {
     pollV22Models();
-    v22PollTimer = setInterval(pollV22Models, 80); // ~12.5 Hz for Traj5 / Detections / S1-S0 bars
+    v22PollTimer = setInterval(pollV22Models, 120); // ~8.3 Hz for Traj5 / Detections / S1-S0 bars
     if (v22PreviewsReady) startV22ImgLoops();
   } else if (!want && v22PollTimer) {
     clearInterval(v22PollTimer);

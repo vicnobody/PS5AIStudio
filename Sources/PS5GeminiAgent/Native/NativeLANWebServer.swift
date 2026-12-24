@@ -57,7 +57,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
     public func start() {
         guard listener == nil, let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         do {
-            let params = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             let l = try NWListener(using: params, on: nwPort)
             l.newConnectionHandler = { [weak self] conn in
@@ -90,7 +92,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             if let data, !data.isEmpty {
                 buffer.append(data)
             }
-            if error != nil {
+            if error != nil || (isComplete && buffer.isEmpty) {
                 connection.cancel()
                 return
             }
@@ -401,6 +403,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                 return
             }
+            model.touchWebV3PreviewLease()
             let wm = model.worldModelV3
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
@@ -429,6 +432,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                 return
             }
+            model.touchWebV3PreviewLease()
             let wm = model.worldModelV3
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
@@ -783,6 +787,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
         // MARK: - V3 World Model Telemetry, Config, Rules, Goals & Recording
 
         if method == "GET" && (path == "/api/v3/status" || path == "/api/v22/status") {
+            self.model?.touchWebV3PreviewLease()
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
                     self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
@@ -1523,13 +1528,18 @@ public final class NativeLANWebServer: @unchecked Sendable {
         Access-Control-Allow-Origin: *\r
         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r
         Access-Control-Allow-Headers: Content-Type\r
-        Connection: close\r
+        Connection: keep-alive\r
+        Keep-Alive: timeout=15, max=200\r
         \r\n
         """
         var responseData = Data(header.utf8)
         responseData.append(body)
-        connection.send(content: responseData, completion: .contentProcessed { _ in
-            connection.cancel()
+        connection.send(content: responseData, completion: .contentProcessed { [weak self] err in
+            guard let self, err == nil, connection.state == .ready else {
+                connection.cancel()
+                return
+            }
+            self.receiveHTTPRequest(on: connection, accumulated: Data())
         })
     }
 }
