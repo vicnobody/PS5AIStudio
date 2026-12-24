@@ -539,10 +539,16 @@ public struct V22AntiSpuriousReverseRule: V22PolicyRule {
             && !action.fsmOverride.hasPrefix("RULE_LOOP_BREAKER") else {
             return nil
         }
-        if action.l2 > 0.02 && context.s1.depthClearanceCenter >= 0.20 && (action.l2 < 0.65 || context.s1.motionEma < 3.5) {
+        // Option A: On wide-open Upper-Hood straight highways (`uC >= 0.55`, Concept A risk < 0.30, not cornering),
+        // also drop poisoned V3 phantom `L2 = 93%` self-brakes (`0802`/`2224`) at $0 GCP!
+        let openUpperHoodHighway = context.s1.upperHoodClearanceCenter >= 0.55
+            && context.s0.riskProbCal < 0.30
+            && abs(context.navHint) < 0.35
+            && !context.corridor.frontBlocked
+        if action.l2 > 0.02 && (openUpperHoodHighway || (context.s1.depthClearanceCenter >= 0.20 && (action.l2 < 0.65 || context.s1.motionEma < 3.5))) {
             let dropped = action.l2
             action.l2 = 0.0
-            return V22RuleFireResult(String(format: "dropSpuriousL2=%.2f", dropped))
+            return V22RuleFireResult(String(format: openUpperHoodHighway ? "dropPhantomHighwayL2=%.2f" : "dropSpuriousL2=%.2f", dropped))
         }
         return nil
     }
@@ -1244,8 +1250,6 @@ public struct V22NoMinimapMenuEscapeRule: V22PolicyRule {
             || context.isLockpickHotwire
             || context.isKeyCloner
             || context.isLockpickLeft
-            || context.s1.qte == .lockpickHotwire
-            || context.s1.qte == .doorPrompt
             || context.ruleHints.isKeyClonerDoorMenu
             || context.ruleHints.isLockedDoorPrompt
             || context.s1.state == .loading

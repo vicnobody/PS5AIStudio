@@ -612,4 +612,76 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         _ = qte.step(dt: 0.05, redGlow: 0.008) // >= 0.007 dark-garage threshold
         XCTAssertEqual(qte.phase, .fineApproach, "Dark garage redGlow=0.008 must trigger fineApproach (>= 0.007)")
     }
+
+    func testV3OptionAUpperHoodShieldAndConceptCCalibrationAndOpenHighwayBrakeGuard() {
+        // 1. Concept A: Tight hatchback `0802` open road (upperHood = 0.74/0.89/0.77) -> SAFE 0.0%
+        let riskOpen0802 = WorldModelV22Pipeline.computeConceptARiskScore(
+            uL: 0.74, uC: 0.89, uR: 0.77,
+            vL: 0.0, vC: 0.0, vR: 0.0,
+            oodConf: 0.91, rawFrameDiff: 4.5, driveGate: 1.0
+        )
+        XCTAssertEqual(riskOpen0802, 0.0, accuracy: 1e-6, "Open highway above ego roof must report 0% collision risk")
+
+        // 2. Concept A: Held-out T-Bone crash `t=58.32s` (upperHood = 0.09/0.02/0.36) -> COLLISION 100.0%
+        let riskTBone58 = WorldModelV22Pipeline.computeConceptARiskScore(
+            uL: 0.09, uC: 0.02, uR: 0.36,
+            vL: 0.0, vC: 0.0, vR: 0.0,
+            oodConf: 0.83, rawFrameDiff: 2.0, driveGate: 1.0
+        )
+        XCTAssertEqual(riskTBone58, 1.0, accuracy: 1e-6, "T-bone crash with Upper-Hood C=0.02 must trigger 100% collision alert")
+
+        // 3. Concept A: 1-frame cinematic crash-cam cut (`rawFrameDiff = 50.0`) -> >= 0.65 alert even if replay angle opens up
+        let riskCrashCut = WorldModelV22Pipeline.computeConceptARiskScore(
+            uL: 0.53, uC: 0.50, uR: 0.52,
+            vL: 0.0, vC: 0.0, vR: 0.0,
+            oodConf: 0.36, rawFrameDiff: 50.0, driveGate: 1.0
+        )
+        XCTAssertGreaterThanOrEqual(riskCrashCut, 0.85, "1-frame crash-cam cut (fdiff=50) + low OOD must trigger immediate alert")
+
+        // 4. Concept C: Post-hoc variance temperature `T_var = 12.478` breaks 99% saturation monotonically
+        let cal985 = WorldModelV22Pipeline.calibrateActConf(0.985)
+        let cal950 = WorldModelV22Pipeline.calibrateActConf(0.950)
+        XCTAssertEqual(cal985, 0.828, accuracy: 0.01)
+        XCTAssertEqual(cal950, 0.527, accuracy: 0.01)
+        XCTAssertLessThan(cal950, cal985)
+
+        // 5. Open-Highway Phantom L2 Brake Guard (`assist.anti_spurious_reverse` + Upper-Hood):
+        // Even if lower-center depth reads ego hatchback `0.13` and poisoned V3 outputs `L2 = 0.93`,
+        // Upper-Hood `0.89` + Concept A risk `0.00` on straight road (`navHint = 0.0`) must drop phantom L2 -> 0.0!
+        let engine = V22RuleEngine()
+        let drivingPlan = V22S2PlanSnapshot(
+            goalText: "steal_and_sell_car",
+            presetKey: "steal_and_sell_car",
+            chain: V22S2IntentPlanner.chainForPreset("steal_and_sell_car"),
+            activeIndex: 4,
+            activeNode: V22S2IntentPlanner.chainForPreset("steal_and_sell_car")[4],
+            elapsedInNodeSec: 12.0, stallSec: 0.0, lastProgress: .continue, cycleCount: 0, statusNoteZh: "drive"
+        )
+        let tightHatchS1 = V22S1Perception(
+            state: .inVehicle,
+            stateProbs13: [0, 0, 0, 0.95, 0.02, 0, 0, 0, 0, 0, 0, 0, 0],
+            activeStates: ["is_in_vehicle"],
+            qte: .none, qteConfidence: 0.0,
+            depthClearanceLeft: 0.59, depthClearanceCenter: 0.13, depthClearanceRight: 0.50,
+            upperHoodClearanceLeft: 0.74, upperHoodClearanceCenter: 0.89, upperHoodClearanceRight: 0.77,
+            rawFrameDiff: 4.0,
+            roadCenterX: 0.0, hasRoad: true, roadFrac: 0.45, vehFrac: 0.25,
+            lowerCenterVehFrac: 0.45, waterFrac: 0.0, bottomRightPromptBrightFrac: 0.0,
+            navSteerAux: 0.0, hasGpsAux: false, visionStuckProb: 0.01,
+            nearestVehicle: nil, detections: [], motionEma: 5.5, isDuplicateFrame: false, visionMs: 3.4
+        )
+        var ctx = V22RuleContext(
+            nowTs: 200.0, dtStep: 0.033, s1: tightHatchS1, s2: drivingPlan, s0: .empty, v3: .empty,
+            corridor: V22DrivingCorridor(aimX: 0.0, bestScore: 0.85, frontImpactDisp: 0.2, frontBlocked: false, openSideSign: 1.0, valid: true),
+            ruleHints: V22RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.0),
+            navHint: 0.0, openSideSteer: 1.0, isInVehicle: true, isActiveMotionGoal: true,
+            isBlockingInteractive: false, isLockpickHotwire: false, isLockpickLeft: false,
+            allowExitVehicleByIntent: false, triTransitionBlocked: false, recentlyInVehicle: true,
+            lowConfCaution: false, safetyBrakeActive: false, prevExecLy: 0.0, isMuted: { _ in false }
+        )
+        var act = V22ActionEnvelope(lx: 0.0, ly: 0.0, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.93, buttonsMask: 0, fsmOverride: "NONE")
+        _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
+        XCTAssertEqual(act.l2, 0.0, accuracy: 1e-6, "Open Upper-Hood highway guard must drop poisoned V3 phantom L2=0.93!")
+        XCTAssertGreaterThanOrEqual(act.r2, 0.40, "Cruise floor should restore forward throttle once phantom L2 is dropped")
+    }
 }
