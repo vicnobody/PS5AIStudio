@@ -130,6 +130,11 @@ def main():
         r2_sustained = 0
         t_local = 0.0
         dt_step = 0.02 * stride
+        # RT-02 fix: derive real wall-clock timestamps from `monotonicNs` when present!
+        start_ns = rows[min(i_start, n_total - 1)].get("monotonicNs", None)
+        use_mono_ns = (start_ns is not None and int(start_ns) > 0)
+        start_ns_i = int(start_ns) if use_mono_ns else 0
+        prev_t_local = -1.0
 
         for fi in range(i_end):
             ok, bgr = cap.read()
@@ -141,6 +146,11 @@ def main():
                 continue
 
             row = rows[min(fi, n_total - 1)]
+            if use_mono_ns and row.get("monotonicNs", None) is not None and int(row["monotonicNs"]) > 0:
+                t_local = (int(row["monotonicNs"]) - start_ns_i) * 1e-9
+                if prev_t_local >= 0.0 and t_local <= prev_t_local:
+                    t_local = prev_t_local + 0.005
+            prev_t_local = t_local
             a16 = action19_to_act16(row.get("action", []))
             ai16 = action19_to_act16(row.get("aiPredictedAction", []))
             # DAgger shadow divergence: L1 diff on 6 continuous axes between human and V2.2 shadow prediction
@@ -187,7 +197,8 @@ def main():
             is_cam_pose_list.append(1 if role in ("cam_pose_ry", "cam_pose_only") else 0)
             in_veh_hint_list.append(in_veh_hint)
 
-            t_local += dt_step
+            if not use_mono_ns:
+                t_local += dt_step
             kept += 1
 
         cap.release()

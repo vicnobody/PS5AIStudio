@@ -37,9 +37,10 @@ MAX_OBJ_BOXES = 6
 
 # ADE20K (150 classes) -> our 8 SEM_CLASSES:
 # ['0:Other', '1:Sky', '2:Road', '3:Vehicle', '4:Wall/Bldg', '5:Vegetation', '6:Water', '7:Person']
+# V3.1 fix: ADE20K class 11 (sidewalk) is EXCLUDED from Road (mapped to 0:Other) so road_cx stays strictly on asphalt!
 ADE20K_TO_8 = np.zeros((150,), dtype=np.uint8)
 ADE20K_TO_8[2] = 1                                         # sky -> Sky
-for c in [6, 11, 52, 54, 91]: ADE20K_TO_8[c] = 2           # road, sidewalk, path, runway, dirt track -> Road
+for c in [6, 52, 54, 91]: ADE20K_TO_8[c] = 2               # road, path, runway, dirt track -> Road (11:sidewalk -> 0:Other!)
 for c in [20, 76, 80, 83, 102, 116, 127]: ADE20K_TO_8[c] = 3  # car, boat, bus, truck, van, minibike, bike -> Vehicle
 for c in [0, 1, 25, 32, 48, 84]: ADE20K_TO_8[c] = 4        # wall, building, house, fence, skyscraper, tower -> Wall/Bldg
 for c in [4, 9, 13, 17, 29, 46, 66]: ADE20K_TO_8[c] = 5    # tree, grass, earth, plant, field, sand, flower -> Vegetation

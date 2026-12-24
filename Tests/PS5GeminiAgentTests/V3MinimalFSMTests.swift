@@ -256,6 +256,97 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(posRes.score - max(neg1Res.score, neg2Res.score), 0.50)
     }
 
+    func testOptADrivingShieldAllScenarios() throws {
+        let guardsJS = try loadProjectFile("config/fsm/static_guards.js")
+        let shieldJS = try loadProjectFile("config/fsm/opt_a_driving_shield.js")
+
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: MockMatcher { _, _ in 0.0 })
+        try host.hotReload(taskScripts: [shieldJS], entrySkill: "opt_a_driving_shield").get()
+
+        func obs(
+            s1: String = "in_vehicle",
+            motion: Double = 8.0,
+            upperHood: [Double] = [0.82, 0.85, 0.84],
+            rawFrameDiff: Double = 4.0,
+            actConf: Double = 0.88,
+            oodConf: Double = 0.90,
+            rawNeuralRisk: Double = 0.05,
+            lx: Double = 0.05,
+            r2: Double = 0.25,
+            l2: Double = 0.0,
+            buttons: [String] = []
+        ) -> MinimalObs {
+            var ml = MinimalAction()
+            ml.lx = lx
+            ml.r2 = r2
+            ml.l2 = l2
+            ml.buttons = buttons
+            ml.tag = "v3_neural"
+            return MinimalObs(
+                s1: s1,
+                motion: motion,
+                zDelta: 0.08,
+                dt: 1.0 / 60.0,
+                engineRunning: true,
+                upperHoodLCR: upperHood,
+                rawFrameDiff: rawFrameDiff,
+                actConf: actConf,
+                rawActConf: 0.99,
+                oodConf: oodConf,
+                rawNeuralRiskProb: rawNeuralRisk,
+                mlAct: ml,
+                rawFrame: nil
+            )
+        }
+
+        // 1) On-foot before ever entering vehicle -> clean passthrough preserving mlAct
+        let rFoot = host.step(obs: obs(s1: "on_foot", motion: 1.2, lx: -0.4, r2: 0.0, l2: 0.0, buttons: ["cross"]))
+        XCTAssertEqual(rFoot.action.tag, "opt_a_pass_on_foot")
+        XCTAssertEqual(rFoot.action.lx, -0.4, accuracy: 1e-6)
+        XCTAssertEqual(rFoot.action.buttons, ["cross"])
+
+        // 2) Open-highway poisoned phantom L2=0.93 -> zero L2 & restore cruise R2>=0.65
+        let rPhantom = host.step(obs: obs(s1: "in_vehicle", motion: 12.0, upperHood: [0.80, 0.88, 0.84], rawNeuralRisk: 0.92, lx: 0.04, r2: 0.12, l2: 0.93))
+        XCTAssertEqual(rPhantom.action.tag, "opt_a_drop_phantom_l2")
+        XCTAssertEqual(rPhantom.action.l2, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(rPhantom.action.r2, 0.65)
+
+        // 3) Cornering brake (|lx|>=0.35) must NOT strip legitimate L2
+        let rCorner = host.step(obs: obs(s1: "in_vehicle", motion: 9.0, upperHood: [0.75, 0.78, 0.72], lx: 0.65, r2: 0.10, l2: 0.50))
+        XCTAssertEqual(rCorner.action.tag, "opt_a_drive_pass")
+        XCTAssertEqual(rCorner.action.l2, 0.50, accuracy: 1e-6)
+
+        // 4) High-speed T-bone upper-hood collapse (uC=0.04, right more open) -> hard brake + steer right
+        let rTBone = host.step(obs: obs(s1: "in_vehicle", motion: 14.0, upperHood: [0.08, 0.04, 0.62], lx: 0.0, r2: 0.85, l2: 0.0))
+        XCTAssertEqual(rTBone.action.tag, "opt_a_upper_hood_brake")
+        XCTAssertEqual(rTBone.action.r2, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(rTBone.action.l2, 0.85)
+        XCTAssertGreaterThan(rTBone.action.lx, 0.4)
+
+        // 5) Low-speed bumper pull-out (motion=1.2, uC=0.18) -> gentle creep instead of deadlock
+        let rPullout = host.step(obs: obs(s1: "in_vehicle", motion: 1.2, upperHood: [0.16, 0.18, 0.65], lx: 0.0, r2: 0.0, l2: 0.0))
+        XCTAssertEqual(rPullout.action.tag, "opt_a_pullout_creep")
+        XCTAssertEqual(rPullout.action.l2, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(rPullout.action.r2, 0.34)
+        XCTAssertLessThanOrEqual(rPullout.action.r2, 0.42)
+
+        // 6) 1-frame crash-cam cut (rawFrameDiff=52) even when s1 flips to on_foot within 3.5s grace -> crash cut brake latch
+        let rCrash1 = host.step(obs: obs(s1: "on_foot", motion: 6.0, upperHood: [0.40, 0.38, 0.42], rawFrameDiff: 52.0, oodConf: 0.35, r2: 0.70))
+        XCTAssertEqual(rCrash1.action.tag, "opt_a_crash_cut_brake")
+        XCTAssertGreaterThanOrEqual(rCrash1.action.l2, 0.85)
+        let rCrash2 = host.step(obs: obs(s1: "on_foot", motion: 4.0, upperHood: [0.45, 0.45, 0.45], rawFrameDiff: 2.0, oodConf: 0.35, r2: 0.70))
+        XCTAssertEqual(rCrash2.action.tag, "opt_a_crash_cut_brake", "Crash-cam cut should latch across subsequent frames")
+
+        // 7) Wait out latch (>0.7s) then test OOD caution slowdown on open road
+        var lastStep: MinimalStepResult!
+        for _ in 0..<45 {
+            lastStep = host.step(obs: obs(s1: "in_vehicle", motion: 8.0, upperHood: [0.78, 0.80, 0.80], rawFrameDiff: 2.0, actConf: 0.30, oodConf: 0.40, r2: 0.80, l2: 0.0))
+        }
+        XCTAssertEqual(lastStep.action.tag, "opt_a_ood_caution")
+        XCTAssertEqual(lastStep.action.r2, 0.52, accuracy: 0.02)
+        XCTAssertFalse(lastStep.emergencyStop)
+    }
+
     private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
         let cx = Double(w) * 0.5

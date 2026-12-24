@@ -519,6 +519,10 @@ class V3WorldModelDataset(Dataset):
         self.tri_suppress = meta["tri_suppress"]
         self.is_cam_pose_clip = meta["is_cam_pose_clip"]
         self.is_water_scene = meta["is_water_scene"]
+        self.drop_frame_mask = meta["drop_frame_mask"] if "drop_frame_mask" in meta else np.zeros(total_n, dtype=np.uint8)
+        self.in_boat = meta["in_boat"] if "in_boat" in meta else np.zeros(total_n, dtype=np.uint8)
+        self.sidewalk_drift = meta["sidewalk_drift"] if "sidewalk_drift" in meta else np.zeros(total_n, dtype=np.uint8)
+        self.shadow_div = meta["shadow_div"].astype(np.float32) if "shadow_div" in meta else np.zeros(total_n, dtype=np.float32)
 
         # Strictly causal cumulative yaw + 3s rolling RX spin rate
         self.yaw_cum, self.cam_spin_rate, self.ep_start = precompute_episode_kinematics(
@@ -526,8 +530,8 @@ class V3WorldModelDataset(Dataset):
         )
         self.intent_keys, self.intent_embs, self.key_to_i = load_intent_bank(bundle_dir, cache_dir, split=split)
 
-        # Enforce BOTH ep_id AND split_id equality across [i-15 .. i+6]!
-        cand = np.where((self.split_id == split) & (self.has_action == 1))[0]
+        # Enforce BOTH ep_id AND split_id equality across [i-15 .. i+6] AND exclude RT-05 drop_frame_mask == 1!
+        cand = np.where((self.split_id == split) & (self.has_action == 1) & (self.drop_frame_mask == 0))[0]
         self.valid_idx = [
             int(i) for i in cand
             if i >= 15 and i + 6 < total_n
@@ -850,10 +854,8 @@ def compute_v3_wm_loss(
     sm_lbl = batch["has_stuck_lbl"].float()
 
     # 1. Offline RL / DAgger-AWR Policy Head (weighted by policy_weight!)
-    eff_risk = risk_gt * rm_lbl
-    target_cont = a_gt[:, :6].clone()
-    target_cont[:, 4:5] = target_cont[:, 4:5] * (1.0 - 0.85 * eff_risk)
-    target_cont[:, 5:6] = torch.maximum(target_cont[:, 5:6], 0.80 * eff_risk)
+    # V3.1 fix: NEVER overwrite human R2/L2 ground-truth actions with synthetic risk braking!
+    target_cont = a_gt[:, :6]
 
     act_c = out["act_cont"].float()
     l_stick_l = polar_stick_loss_per_sample(act_c[:, 0:2], target_cont[:, 0:2])
@@ -1090,6 +1092,7 @@ def main():
     ap.add_argument("--extract-batch-size", type=int, default=96)
     ap.add_argument("--lr", type=float, default=3.5e-4)
     ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--use-stratified-sampler", action="store_true", help="Use V3.1 StratifiedCurriculumBatchSampler")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -1135,15 +1138,33 @@ def main():
     best_ckpt_path = os.path.join(args.out_dir, "world_model_v3_best.pt")
     history = []
 
+    strat_sampler = None
+    if args.use_stratified_sampler:
+        from v31_stratified_sampler import StratifiedCurriculumBatchSampler
+        strat_sampler = StratifiedCurriculumBatchSampler(
+            dataset=ds_tr,
+            batch_size=args.batch_size,
+            samples_per_epoch=min(args.samples_per_epoch, max(len(ds_tr), args.batch_size)),
+            total_epochs=args.epochs,
+        )
+        print(f"[V3 Stage2] Using StratifiedCurriculumBatchSampler | buckets={strat_sampler.get_bucket_sizes()} | excluded_dropped={strat_sampler.excluded_dropped}", flush=True)
+
     for ep in range(1, args.epochs + 1):
         t0 = time.time()
         n_samp = min(args.samples_per_epoch, len(ds_tr))
-        samp = WeightedRandomSampler(tr_weights, num_samples=n_samp, replacement=True)
-        dl_tr = DataLoader(
-            ds_tr, batch_size=args.batch_size, sampler=samp,
-            num_workers=args.workers, pin_memory=(device.type == "cuda"),
-            drop_last=(n_samp >= args.batch_size),
-        )
+        if strat_sampler is not None:
+            strat_sampler.set_epoch(ep)
+            dl_tr = DataLoader(
+                ds_tr, batch_sampler=strat_sampler,
+                num_workers=args.workers, pin_memory=(device.type == "cuda"),
+            )
+        else:
+            samp = WeightedRandomSampler(tr_weights, num_samples=n_samp, replacement=True)
+            dl_tr = DataLoader(
+                ds_tr, batch_size=args.batch_size, sampler=samp,
+                num_workers=args.workers, pin_memory=(device.type == "cuda"),
+                drop_last=(n_samp >= args.batch_size),
+            )
 
         model.train()
         # SharedLatentDecoderV3 has NO BN/Dropout; `.train()` avoids [0,1] clamp dead-gradient while params remain frozen!
