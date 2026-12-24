@@ -4,18 +4,22 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-public final class NativeStudioWindowController {
+public final class NativeStudioWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
+    private var statusItem: NSStatusItem?
     private let model: NativePS5StudioModel
 
     public init(apiKey: String?, initialGoal: String?) {
         self.model = NativePS5StudioModel(apiKey: apiKey, initialGoal: initialGoal)
+        super.init()
     }
 
     public func runAppLoop() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
+        app.delegate = self
         setupMainMenu(for: app)
+        setupMenuBarStatusItem()
 
         let rootView = NativeStudioView(model: model)
         let hostingController = NSHostingController(rootView: rootView)
@@ -32,6 +36,8 @@ public final class NativeStudioWindowController {
         win.minSize = NSSize(width: 1200, height: 760)
         win.title = "PS5 AI Studio • Native libchiaki 60 FPS + AI Gameplay Studio"
         win.contentViewController = hostingController
+        win.isReleasedWhenClosed = false
+        win.delegate = self
         // Apply initial resolution AFTER setting contentViewController so NSHostingController never shrinks the window!
         win.setContentSize(NSSize(width: initW, height: initH))
         win.center()
@@ -40,17 +46,6 @@ public final class NativeStudioWindowController {
         self.window = win
 
         app.activate(ignoringOtherApps: true)
-
-        NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: win,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.model.disconnect()
-                NSApplication.shared.terminate(nil)
-            }
-        }
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -66,15 +61,75 @@ public final class NativeStudioWindowController {
         app.run()
     }
 
+    // MARK: - Background-Resident Lifecycle (Closing window hides UI; keeps PS5 + Web API alive!)
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        return false
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return false
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
+    }
+
+    private func setupMenuBarStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "🎮 PS5"
+        item.button?.toolTip = "PS5 AI Studio（背景常駐中）"
+
+        let menu = NSMenu(title: "PS5 AI Studio")
+        let openWin = NSMenuItem(title: "顯示主視窗", action: #selector(handleShowMainWindow), keyEquivalent: "")
+        openWin.target = self
+        menu.addItem(openWin)
+
+        let openWeb = NSMenuItem(title: "開啟 V3 網頁控制台 (:8767)", action: #selector(handleOpenWebConsole), keyEquivalent: "")
+        openWeb.target = self
+        menu.addItem(openWeb)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let quitItem = NSMenuItem(title: "完全結束 PS5 AI Studio（斷開 PS5）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quitItem)
+
+        item.menu = menu
+        self.statusItem = item
+    }
+
+    @objc private func handleShowMainWindow() {
+        showMainWindow()
+    }
+
+    @objc private func handleOpenWebConsole() {
+        if let url = URL(string: "http://127.0.0.1:8767") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func showMainWindow() {
+        guard let win = window else { return }
+        win.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
     private func setupMainMenu(for app: NSApplication) {
         let mainMenu = NSMenu()
 
         // App Menu (⌘H, ⌘Q)
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "PS5 AI Studio")
+        let showItem = NSMenuItem(title: "顯示主視窗", action: #selector(handleShowMainWindow), keyEquivalent: "1")
+        showItem.target = self
+        appMenu.addItem(showItem)
         appMenu.addItem(withTitle: "隱藏 PS5 AI Studio", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "結束 PS5 AI Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "完全結束 PS5 AI Studio（斷開 PS5）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -91,7 +146,7 @@ public final class NativeStudioWindowController {
         // Window Menu (⌘W, ⌘M)
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "視窗")
-        windowMenu.addItem(withTitle: "關閉視窗", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "隱藏視窗（背景繼續執行）", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenu.addItem(withTitle: "縮到最小", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)

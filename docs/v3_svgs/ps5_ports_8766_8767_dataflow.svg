@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 820" width="1320" height="820">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070c17"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="appGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#132038"/>
+      <stop offset="100%" stop-color="#0c1527"/>
+    </linearGradient>
+    <linearGradient id="gwGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#182238"/>
+      <stop offset="100%" stop-color="#0e1729"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+    <marker id="arrowGray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "SF Pro Display", sans-serif; font-weight: 800; fill: #f8fafc; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", sans-serif; font-weight: 500; fill: #94a3b8; }
+      .boxTitle { font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", sans-serif; font-weight: 800; font-size: 15px; fill: #f1f5f9; }
+      .boxSub { font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", sans-serif; font-size: 12px; fill: #cbd5e1; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; }
+      .badge { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 800; }
+      .edgeLbl { font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", ui-monospace, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1320" height="820" fill="url(#bgGrad)" rx="16"/>
+
+  <!-- Header -->
+  <text x="36" y="44" class="title" font-size="22">PS5 AI Studio — 為什麼還需要 :8766？完整網路與資料流架構（Dataflow）</text>
+  <text x="36" y="68" class="sub" font-size="13">核心事實：Swift App（:8766）掌握 PS5 連線、硬體解碼與 ANE 模型；Python Gateway（:8767）只是前端代理與頁面伺服器，不能脫離 :8766 單獨運作。</text>
+
+  <!-- ==================== 1. PS5 CONSOLE ==================== -->
+  <g transform="translate(36, 110)">
+    <rect width="200" height="310" rx="14" fill="#111b2e" stroke="#3b82f6" stroke-width="2"/>
+    <rect x="0" y="0" width="200" height="38" rx="14" fill="#1d4ed8" fill-opacity="0.35"/>
+    <text x="16" y="25" class="boxTitle">🎮 PS5 主機</text>
+    <text x="16" y="58" class="mono" fill="#93c5fd">192.168.50.176:9295</text>
+    <text x="16" y="78" class="boxSub">PS5-249 (LAN)</text>
+
+    <rect x="14" y="102" width="172" height="62" rx="9" fill="#0b1220" stroke="#1e3a5f"/>
+    <text x="24" y="124" class="boxSub" font-weight="700" fill="#7dd3fc">Remote Play 輸出</text>
+    <text x="24" y="142" class="mono" fill="#cbd5e1">H.264 960×540 @ 55-60fps</text>
+    <text x="24" y="157" class="mono" fill="#94a3b8">Opus 48kHz Audio</text>
+
+    <rect x="14" y="180" width="172" height="58" rx="9" fill="#0b1220" stroke="#1e3a5f"/>
+    <text x="24" y="202" class="boxSub" font-weight="700" fill="#86efac">手把輸入接收</text>
+    <text x="24" y="220" class="mono" fill="#cbd5e1">DualSense 60Hz TX</text>
+    <text x="24" y="233" class="mono" fill="#94a3b8">單一串流連線槽位</text>
+
+    <rect x="14" y="252" width="172" height="44" rx="9" fill="#1e1b4b" stroke="#6366f1" stroke-dasharray="4 3"/>
+    <text x="24" y="271" class="mono" fill="#c7d2fe">限制：同時間僅允許 1 台</text>
+    <text x="24" y="287" class="mono" fill="#a5b4fc">（App 連著時 chiaki-ng 無法連）</text>
+  </g>
+
+  <!-- ==================== 2. SWIFT NATIVE APP (:8766) ==================== -->
+  <g transform="translate(296, 95)">
+    <rect width="420" height="455" rx="16" fill="url(#appGrad)" stroke="#22d3ee" stroke-width="2.5"/>
+    <rect x="0" y="0" width="420" height="42" rx="16" fill="#0891b2" fill-opacity="0.30"/>
+    <text x="18" y="27" class="boxTitle">🍎 PS5 AI Studio.app（單一 Swift 原生行程）</text>
+    <rect x="336" y="10" width="70" height="22" rx="11" fill="#0e7490"/>
+    <text x="348" y="25" class="badge" fill="#ecfeff">資料源頭</text>
+
+    <!-- libchiaki + VideoToolbox -->
+    <rect x="16" y="56" width="388" height="74" rx="10" fill="#0a1222" stroke="#38bdf8" stroke-width="1.3"/>
+    <text x="28" y="77" class="boxSub" font-weight="800" fill="#38bdf8">1. libchiaki + VideoToolbox 硬體解碼</text>
+    <text x="28" y="96" class="mono" fill="#e2e8f0">H264HardwareDecoder → CVPixelBuffer (55 FPS)</text>
+    <text x="28" y="114" class="mono" fill="#94a3b8">直繪 Mac App 遊戲視窗（Metal/AVSampleBufferLayer, ~16ms）</text>
+
+    <!-- V3 ANE Pipeline -->
+    <rect x="16" y="144" width="388" height="92" rx="10" fill="#0a1222" stroke="#4ade80" stroke-width="1.3"/>
+    <text x="28" y="165" class="boxSub" font-weight="800" fill="#4ade80">2. WorldModel V3 管線（ANE 54 FPS · 0% GPU）</text>
+    <text x="28" y="184" class="mono" fill="#dcfce7">VisionV3_ConvNeXtFemto (3.2ms) → Depth + 8類 SemSeg + Det</text>
+    <text x="28" y="201" class="mono" fill="#dcfce7">WorldModelV3_EgoMemory_RoPE (1.1ms) → S1/S2/S0/Traj5</text>
+    <text x="28" y="219" class="mono" fill="#86efac">previewRelay → App 獨立子圖層 CALayer（54 FPS 直推）</text>
+
+    <!-- S0 FSM + Rule Engine -->
+    <rect x="16" y="250" width="388" height="62" rx="10" fill="#0a1222" stroke="#fb923c" stroke-width="1.3"/>
+    <text x="28" y="271" class="boxSub" font-weight="800" fill="#fdba74">3. S0 狀態機 (FSM) + 安全仲裁 + 60Hz 手把回寫</text>
+    <text x="28" y="291" class="mono" fill="#e2e8f0">V22RuleEngine + NativeChiakiSession → chiaki_bridge_set_controller</text>
+
+    <!-- Built-in HTTP Server :8766 -->
+    <rect x="16" y="328" width="388" height="112" rx="12" fill="#172554" stroke="#f59e0b" stroke-width="2.2"/>
+    <text x="28" y="351" class="boxTitle" fill="#fde047">⚡ 內建 HTTP API Server — Port :8766</text>
+    <text x="28" y="370" class="mono" fill="#fef08a">NativeLANWebServer.swift（App 進程內的 IPC / 資料出口）</text>
+    <text x="28" y="390" class="mono" fill="#e2e8f0">• GET /api/status, /api/v22/status, /api/compute_timeline</text>
+    <text x="28" y="406" class="mono" fill="#e2e8f0">• GET /api/stream.h264, /api/frame.jpg, /api/v22/depth.jpg</text>
+    <text x="28" y="422" class="mono" fill="#e2e8f0">• POST /api/action, /api/v22/config（遙控 / 開關 / 錄影）</text>
+    <rect x="284" y="335" width="110" height="20" rx="10" fill="#7c2d12"/>
+    <text x="293" y="349" class="badge" fill="#fed7aa">⚠️ 不能砍掉</text>
+  </g>
+
+  <!-- ==================== 3. LOCAL MLX VLM (:8787) ==================== -->
+  <g transform="translate(296, 580)">
+    <rect width="420" height="86" rx="12" fill="#1a132c" stroke="#a855f7" stroke-width="1.6"/>
+    <text x="18" y="26" class="boxTitle" fill="#e9d5ff">🧠 Local MLX VLM — Port :8787（選用慢思考）</text>
+    <text x="18" y="47" class="mono" fill="#d8b4fe">local_d1/server.py（127.0.0.1:8787 · Qwen2.5-VL / d1-omni）</text>
+    <text x="18" y="66" class="boxSub" fill="#cbd5e1">僅在地圖找噴漆店 / 賣車選單時由 Swift App 呼叫（日常駕駛 0 干擾）</text>
+  </g>
+
+  <!-- ==================== 4. PYTHON WEB GATEWAY (:8767) ==================== -->
+  <g transform="translate(790, 120)">
+    <rect width="260" height="340" rx="14" fill="url(#gwGrad)" stroke="#4ade80" stroke-width="2.2"/>
+    <rect x="0" y="0" width="260" height="40" rx="14" fill="#15803d" fill-opacity="0.35"/>
+    <text x="16" y="26" class="boxTitle" fill="#dcfce7">🌐 V3 Web Gateway :8767</text>
+
+    <text x="16" y="62" class="mono" fill="#86efac">scripts/ps5_web_gateway.py</text>
+    <text x="16" y="80" class="boxSub">FastAPI 獨立 Python 行程</text>
+
+    <rect x="14" y="96" width="232" height="72" rx="9" fill="#0a1222" stroke="#22c55e" stroke-opacity="0.6"/>
+    <text x="24" y="116" class="boxSub" font-weight="700" fill="#fde047">為什麼它需要 :8766？</text>
+    <text x="24" y="134" class="boxSub">Python 摸不到 Swift 記憶體內的</text>
+    <text x="24" y="150" class="boxSub">libchiaki / CVPixelBuffer / ANE，</text>
+    <text x="24" y="164" class="boxSub">全靠 HTTP 代理 :8766！</text>
+
+    <rect x="14" y="180" width="232" height="144" rx="9" fill="#0a1222" stroke="#334155"/>
+    <text x="24" y="200" class="boxSub" font-weight="800" fill="#7dd3fc">新版 4 分頁 V3 前端 UI</text>
+    <text x="24" y="220" class="mono" fill="#e2e8f0">1. 📊 模型輸出 (Depth/Seg/Traj同列)</text>
+    <text x="24" y="238" class="mono" fill="#e2e8f0">2. 🌳 決策與意圖 (6階段+FSM)</text>
+    <text x="24" y="256" class="mono" fill="#e2e8f0">3. ⚡ xPU佔用 (5s 效能表)</text>
+    <text x="24" y="274" class="mono" fill="#e2e8f0">4. 🎮 手把 (遠端操控)</text>
+    <text x="24" y="298" class="mono" fill="#94a3b8">重組為 /api/lite, /api/tree</text>
+    <text x="24" y="314" class="mono" fill="#94a3b8">轉送 /api/v22/depth.jpg 等</text>
+  </g>
+
+  <!-- ==================== 5. CLOUDFLARE + BROWSER ==================== -->
+  <g transform="translate(1108, 120)">
+    <rect width="176" height="145" rx="14" fill="#1c1917" stroke="#f97316" stroke-width="2"/>
+    <text x="14" y="28" class="boxTitle" fill="#fed7aa">☁️ Cloudflare</text>
+    <text x="14" y="48" class="mono" fill="#fdba74">cloudflared daemon</text>
+    <text x="14" y="72" class="boxSub">Quick Tunnel (QUIC)</text>
+    <text x="14" y="92" class="mono" fill="#fde68a">https://*.trycloudflare</text>
+    <text x="14" y="114" class="boxSub" fill="#cbd5e1">→ 轉發至 127.0.0.1:8767</text>
+    <text x="14" y="132" class="boxSub" fill="#94a3b8">解決公司代理 502 問題</text>
+  </g>
+
+  <g transform="translate(1108, 305)">
+    <rect width="176" height="155" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="2"/>
+    <text x="14" y="28" class="boxTitle" fill="#bae6fd">💻 你的瀏覽器</text>
+    <text x="14" y="54" class="boxSub" font-weight="700" fill="#4ade80">建議只開這兩個：</text>
+    <text x="14" y="76" class="mono" fill="#e2e8f0">• 區網 :8767</text>
+    <text x="14" y="96" class="mono" fill="#e2e8f0">• 外網 trycloudflare</text>
+    <line x1="14" y1="112" x2="162" y2="112" stroke="#334155"/>
+    <text x="14" y="130" class="mono" fill="#94a3b8">❌ 舊頁 :8766 不必開</text>
+    <text x="14" y="146" class="mono" fill="#64748b">（那是舊版 HTML）</text>
+  </g>
+
+  <!-- ==================== ARROWS / DATAFLOW ==================== -->
+  <!-- PS5 <-> Swift App -->
+  <path d="M 236 185 L 292 185" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrowCyan)"/>
+  <text x="242" y="176" class="edgeLbl" fill="#38bdf8">H.264</text>
+  <path d="M 296 375 L 240 375" stroke="#4ade80" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
+  <text x="242" y="366" class="edgeLbl" fill="#4ade80">60Hz TX</text>
+
+  <!-- Swift App <-> MLX VLM :8787 -->
+  <path d="M 506 550 L 506 576" stroke="#c084fc" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrowPurple)" marker-start="url(#arrowPurple)"/>
+  <text x="516" y="569" class="edgeLbl" fill="#d8b4fe">HTTP POST /v1/local_meta, /v1/vlm_menu_nav</text>
+
+  <!-- :8766 <-> :8767 -->
+  <path d="M 716 445 L 752 445 L 752 280 L 786 280" fill="none" stroke="#fbbf24" stroke-width="2.8" marker-end="url(#arrowAmber)" marker-start="url(#arrowAmber)"/>
+  <rect x="720" y="328" width="66" height="44" rx="6" fill="#0b1220" stroke="#fbbf24"/>
+  <text x="726" y="346" class="badge" fill="#fde047">127.0.0.1</text>
+  <text x="733" y="363" class="badge" fill="#fde047">:8766</text>
+
+  <!-- :8767 -> Cloudflare -> Browser -->
+  <path d="M 1050 192 L 1104 192" stroke="#4ade80" stroke-width="2.5" marker-end="url(#arrowGreen)" marker-start="url(#arrowGreen)"/>
+  <path d="M 1196 265 L 1196 301" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrowCyan)" marker-start="url(#arrowCyan)"/>
+  <text x="1204" y="288" class="edgeLbl" fill="#38bdf8">HTTPS</text>
+
+  <!-- LAN direct :8767 -> Browser -->
+  <path d="M 1050 382 L 1104 382" stroke="#38bdf8" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrowCyan)" marker-start="url(#arrowCyan)"/>
+  <text x="1055" y="373" class="edgeLbl" fill="#7dd3fc">LAN</text>
+
+  <!-- ==================== BOTTOM: TWO CLEANUP OPTIONS ==================== -->
+  <g transform="translate(36, 686)">
+    <rect width="1248" height="106" rx="14" fill="#0b1324" stroke="#334155" stroke-width="1.5"/>
+    <text x="20" y="28" class="boxTitle" fill="#fde047">💡 如果你不想要區網出現兩個 Port（8766 + 8767），有兩種解法：</text>
+
+    <rect x="20" y="42" width="595" height="50" rx="9" fill="#0f1e36" stroke="#22c55e" stroke-opacity="0.7"/>
+    <text x="34" y="63" class="boxSub" font-weight="800" fill="#86efac">做法 A（最穩、5 分鐘）：把 :8766 鎖死在 127.0.0.1（僅內部 IPC）</text>
+    <text x="34" y="81" class="boxSub" fill="#cbd5e1">對外與區網完全隱藏 :8766，只保留 :8767（與 Cloudflare）對外，改網頁時只需重啟 Python（1 秒）。</text>
+
+    <rect x="633" y="42" width="595" height="50" rx="9" fill="#1a1830" stroke="#818cf8" stroke-opacity="0.7"/>
+    <text x="647" y="63" class="boxSub" font-weight="800" fill="#c7d2fe">做法 B（單一 Port 徹底合一）：把 :8767 新 UI 搬回 Swift（砍掉 Python Gateway）</text>
+    <text x="647" y="81" class="boxSub" fill="#cbd5e1">把 ps5_web_gateway.py 的新版 4 分頁直接寫進 Swift web/dashboard.html，省一個行程、但每次改網頁都要重編 Swift。</text>
+  </g>
+</svg>

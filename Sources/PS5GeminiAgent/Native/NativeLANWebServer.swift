@@ -1160,59 +1160,57 @@ public final class NativeLANWebServer: @unchecked Sendable {
         }
 
         if method == "GET" && path == "/api/v22/depth.jpg" {
-            Task { @MainActor [weak self] in
-                guard let self, let model = self.model else {
-                    self?.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
-                    return
-                }
-                guard let img = model.worldModelV22.latestDepthPreview ?? model.v22DepthPreview else {
+            guard let model = self.model else {
+                self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                return
+            }
+            let wm = model.worldModelV22
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                guard let img = wm.latestDepthPreview else {
                     self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
                 let imgID = ObjectIdentifier(img)
                 let now = Date().timeIntervalSinceReferenceDate
-                if let cached = self.cacheLock.withLock({ self.cachedV22DepthJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.045 {
+                if let cached = self.cacheLock.withLock({ self.cachedV22DepthJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.020 {
                     self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
                     return
                 }
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    guard let self else { return }
-                    guard let jpeg = try? FrameCapturer.encodeJPEG(image: img, maxDimension: 320, quality: 0.72) else {
-                        self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
-                        return
-                    }
-                    self.cacheLock.withLock { self.cachedV22DepthJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID) }
-                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                guard let jpeg = try? FrameCapturer.encodeJPEG(image: img, maxDimension: 320, quality: 0.72) else {
+                    self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                    return
                 }
+                self.cacheLock.withLock { self.cachedV22DepthJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID) }
+                self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
             }
             return
         }
 
         if method == "GET" && path == "/api/v22/semseg.jpg" {
-            Task { @MainActor [weak self] in
-                guard let self, let model = self.model else {
-                    self?.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
-                    return
-                }
-                guard let img = model.worldModelV22.latestSemSegPreview ?? model.v22SemSegPreview else {
+            guard let model = self.model else {
+                self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                return
+            }
+            let wm = model.worldModelV22
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                guard let img = wm.latestSemSegPreview else {
                     self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
                     return
                 }
                 let imgID = ObjectIdentifier(img)
                 let now = Date().timeIntervalSinceReferenceDate
-                if let cached = self.cacheLock.withLock({ self.cachedV22SemSegJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.045 {
+                if let cached = self.cacheLock.withLock({ self.cachedV22SemSegJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.020 {
                     self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
                     return
                 }
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    guard let self else { return }
-                    guard let jpeg = try? FrameCapturer.encodeJPEG(image: img, maxDimension: 320, quality: 0.76) else {
-                        self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
-                        return
-                    }
-                    self.cacheLock.withLock { self.cachedV22SemSegJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID) }
-                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                guard let jpeg = try? FrameCapturer.encodeJPEG(image: img, maxDimension: 320, quality: 0.76) else {
+                    self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                    return
                 }
+                self.cacheLock.withLock { self.cachedV22SemSegJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID) }
+                self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
             }
             return
         }

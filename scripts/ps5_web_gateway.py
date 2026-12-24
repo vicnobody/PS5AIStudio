@@ -1675,7 +1675,7 @@ video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#00
 /* Unified All-Models Visual Dashboard (Tab 1) */
 .m-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:linear-gradient(180deg,#121c31,#0b1220);border:1px solid rgba(56,189,248,.30);border-radius:10px;padding:7px 10px;}
 .m-grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;}
-@media(max-width:860px){.m-grid3{grid-template-columns:1fr;}}
+@media(max-width:600px){.m-grid3{grid-template-columns:1fr;}}
 .m-card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;min-width:0;}
 .m-ctitle{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;font-weight:800;color:var(--cyan);}
 .m-imgbox{position:relative;width:100%;aspect-ratio:16/10;border-radius:8px;background:#050914;border:1px solid #1e293b;overflow:hidden;display:flex;align-items:center;justify-content:center;}
@@ -1693,7 +1693,7 @@ video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#00
 .s1-cell.on{border-color:#22c55e;background:rgba(34,197,94,.14);}
 .s1-cell.warn{border-color:#f97316;background:rgba(249,115,22,.16);}
 .s1-top{display:flex;justify-content:space-between;align-items:center;font-size:10.5px;font-weight:700;}
-.s0-split{display:grid;grid-template-columns:1.15fr 1fr;gap:8px;}
+.s0-split{display:grid;grid-template-columns:1fr;gap:8px;}
 @media(max-width:760px){.s0-split{grid-template-columns:1fr;}}
 .stick-pair{display:flex;align-items:center;justify-content:space-around;gap:8px;padding:4px 0;}
 .stick-scope{position:relative;width:68px;height:68px;border-radius:999px;background:#070c17;border:1.5px solid #334155;}
@@ -1774,16 +1774,6 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
             <span class="pill mono" id="mRunState" style="color:#94a3b8;">⚪ V3 模型待命中</span>
             <span class="pill mono" id="mLatPill" style="color:#bae6fd;">Vision -ms • WM -ms</span>
             <span class="pill mono" id="mRegressBadge" style="margin-left:auto;background:#0f172a;border:1px solid #22c55e;color:#86efac;font-weight:800;">🔄 意圖倒退: 0 次</span>
-          </div>
-
-          <!-- 6-Stage Steal-to-Sell Progress Bar -->
-          <div class="v3-stage6-wrap">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">
-              <span style="color:#67e8f9;font-weight:800;">🏁 V3 6 階段任務進度（找車→貼近→上車/勾鎖/點火→設地圖點→開車→賣車）</span>
-              <span class="mono" id="v3Stage6Summary" style="color:#fde047;font-size:10.5px;">階段 1/6 • 0%</span>
-            </div>
-            <div class="v3-stage6-track"><div class="v3-stage6-fill" id="v3Stage6Fill" style="width:16.7%;"></div></div>
-            <div class="v3-stage6-grid" id="v3Stage6Grid"></div>
           </div>
 
           <!-- Single-CoT Switches & Data Collection Recording -->
@@ -1898,25 +1888,6 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
             <div style="display:flex;flex-wrap:wrap;gap:5px;" id="mSafetyFlags"></div>
             <div class="mono" id="mExplainZh" style="font-size:10.5px;color:#e2e8f0;background:#0a111f;border:1px solid #1e293b;border-radius:6px;padding:5px 7px;">V3 世界模型待命中</div>
           </div>
-
-          <div class="m-card">
-            <div class="m-ctitle"><span>🎮 S0 策略動作輸出 (雙搖桿 + 10鍵機率)</span><span class="mono" id="mActKeys" style="color:#4ade80;font-size:10px;">無按鍵</span></div>
-            <div class="stick-pair">
-              <div style="text-align:center;">
-                <div class="stick-scope"><div class="stick-dot" id="dotL"></div></div>
-                <div class="mono" id="txtStickL" style="font-size:9.5px;color:#94a3b8;margin-top:3px;">L (0, 0)</div>
-              </div>
-              <div style="flex:1;display:flex;flex-direction:column;gap:5px;min-width:90px;">
-                <div class="m-brow" style="grid-template-columns:32px 1fr 34px;"><span style="color:#86efac;">R2</span><div class="m-btrack"><div class="m-bfill" id="barR2" style="width:0%;background:#22c55e;"></div></div><span id="txtR2" style="text-align:right;">0%</span></div>
-                <div class="m-brow" style="grid-template-columns:32px 1fr 34px;"><span style="color:#fca5a5;">L2</span><div class="m-btrack"><div class="m-bfill" id="barL2" style="width:0%;background:#ef4444;"></div></div><span id="txtL2" style="text-align:right;">0%</span></div>
-              </div>
-              <div style="text-align:center;">
-                <div class="stick-scope"><div class="stick-dot" id="dotR" style="background:#a855f7;box-shadow:0 0 8px #a855f7;"></div></div>
-                <div class="mono" id="txtStickR" style="font-size:9.5px;color:#94a3b8;margin-top:3px;">R (0, 0)</div>
-              </div>
-            </div>
-            <div class="btn10-grid" id="mBtn10Grid"></div>
-          </div>
         </div>
 
         <!-- Row 4: S2 Intent Chain Progress -->
@@ -1954,8 +1925,18 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     </div>
   </div>
 
-  <!-- TAB 2: MERGED COMPACT DECISION TREE (LIT TILES + COUNT + FPS) + INTENT CHAIN -->
+  <!-- TAB 2: V3 6-STAGE PROGRESS + INTENT CHAIN + STATE MACHINE (FSM ONLY, NO LEGACY TREE) -->
   <div class="panel" id="p-tree" style="padding:8px;">
+    <!-- Integrated 6-Stage Steal-to-Sell Progress Bar -->
+    <div class="v3-stage6-wrap" style="margin-bottom:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">
+        <span style="color:#67e8f9;font-weight:800;">🏁 V3 6 階段任務進度（找車→貼近→上車/勾鎖/點火→設地圖點→開車→賣車）</span>
+        <span class="mono" id="v3Stage6Summary" style="color:#fde047;font-size:10.5px;">階段 1/6 • 0%</span>
+      </div>
+      <div class="v3-stage6-track"><div class="v3-stage6-fill" id="v3Stage6Fill" style="width:16.7%;"></div></div>
+      <div class="v3-stage6-grid" id="v3Stage6Grid"></div>
+    </div>
+
     <!-- Compact Live Intent Chain & Goal Bar -->
     <div style="background:#0b1220;border:1px solid rgba(34,211,238,.30);border-radius:9px;padding:7px 9px;margin-bottom:7px;">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:5px;">
@@ -1970,15 +1951,15 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
       </div>
     </div>
 
-    <!-- Compact Lit Decision Tree Header -->
+    <!-- State Machine (FSM) Header -->
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-      <span class="mono" id="treeRoute" style="color:var(--acc);font-weight:800;">路由：-</span>
+      <span class="mono" id="treeRoute" style="color:var(--acc);font-weight:800;">狀態機路由：-</span>
       <div style="display:flex;gap:5px;">
         <button id="bActOnly" onclick="activeOnly=!activeOnly;lastTreeHash='';fetchTabData()" style="padding:3px 8px;font-size:11px;">✨ 僅看亮燈</button>
       </div>
     </div>
 
-    <!-- Compact Multi-Column Glowing Decision Tree -->
+    <!-- Live State Machine (FSM) Nodes -->
     <div id="treeList">載入中...</div>
 
     <!-- Click-to-Inspect Node Details -->
@@ -3143,26 +3124,54 @@ function renderV22Models(d) {
     }).join('');
   }
 
-  // Refresh V2.2 Depth & SemSeg preview JPEGs smoothly on every poll (~5 Hz, zero flicker double-buffer!)
-  if (d.hasDepthPreview || d.hasSemSegPreview) {
-    refreshV22Img('iV22Depth', 'phV22Depth', '/api/v22/depth.jpg');
-    refreshV22Img('iV22Sem', 'phV22Sem', '/api/v22/semseg.jpg');
+  // Keep high-FPS Depth & SemSeg preview loops active when V3 previews are available
+  v22PreviewsReady = !!(d.hasDepthPreview || d.hasSemSegPreview);
+  if (v22PreviewsReady) {
+    startV22ImgLoops();
   }
 }
 
+let v22PreviewsReady = false;
 const v22ImgBusy = {};
+const v22ImgTimers = {};
+const V22_IMG_TARGET_MS = 33; // up to ~30 FPS (self-adapts to LAN or Cloudflare RTT without request pile-up)
+
 function refreshV22Img(imgId, phId, url) {
-  if (v22ImgBusy[imgId] || curTab !== 'models' || document.hidden) return;
+  if (v22ImgBusy[imgId] || curTab !== 'models' || document.hidden || !v22PreviewsReady) return;
   v22ImgBusy[imgId] = true;
+  const startedAt = performance.now();
   const loader = new Image();
+  const scheduleNext = () => {
+    v22ImgBusy[imgId] = false;
+    if (curTab !== 'models' || document.hidden || !v22PreviewsReady) return;
+    const elapsed = performance.now() - startedAt;
+    const delay = Math.max(8, V22_IMG_TARGET_MS - elapsed);
+    clearTimeout(v22ImgTimers[imgId]);
+    v22ImgTimers[imgId] = setTimeout(() => refreshV22Img(imgId, phId, url), delay);
+  };
   loader.onload = () => {
     const el = document.getElementById(imgId), ph = document.getElementById(phId);
     if (el) { el.src = loader.src; el.style.display = 'block'; }
     if (ph) ph.style.display = 'none';
-    v22ImgBusy[imgId] = false;
+    scheduleNext();
   };
-  loader.onerror = () => { v22ImgBusy[imgId] = false; };
+  loader.onerror = () => {
+    v22ImgBusy[imgId] = false;
+    if (curTab === 'models' && !document.hidden && v22PreviewsReady) {
+      clearTimeout(v22ImgTimers[imgId]);
+      v22ImgTimers[imgId] = setTimeout(() => refreshV22Img(imgId, phId, url), 250);
+    }
+  };
   loader.src = url + '?t=' + Date.now();
+}
+
+function startV22ImgLoops() {
+  refreshV22Img('iV22Depth', 'phV22Depth', '/api/v22/depth.jpg');
+  refreshV22Img('iV22Sem', 'phV22Sem', '/api/v22/semseg.jpg');
+}
+
+function stopV22ImgLoops() {
+  Object.keys(v22ImgTimers).forEach(k => { clearTimeout(v22ImgTimers[k]); delete v22ImgTimers[k]; });
 }
 
 let v22Busy = false;
@@ -3182,10 +3191,12 @@ function syncModelsPoll() {
   const want = !document.hidden && curTab === 'models';
   if (want && !v22PollTimer) {
     pollV22Models();
-    v22PollTimer = setInterval(pollV22Models, 200);
+    v22PollTimer = setInterval(pollV22Models, 80); // ~12.5 Hz for Traj5 / Detections / S1-S0 bars
+    if (v22PreviewsReady) startV22ImgLoops();
   } else if (!want && v22PollTimer) {
     clearInterval(v22PollTimer);
     v22PollTimer = null;
+    stopV22ImgLoops();
   }
 }
 
@@ -4060,19 +4071,13 @@ function renderTreeDOM() {
     if (inG && !goalsLoaded && lastTreeData.v22Goal) { inG.value = lastTreeData.v22Goal; goalsLoaded = true; }
   }
 
+  // Show State Machine (FSM) only — traditional multi-layer decision tree removed
   const stages = lastTreeData.mode === 'v22'
     ? [
-        { id:1, idx:'01', name:'感知與狀態', tint:'#22d3ee' },
-        { id:2, idx:'02', name:'意圖與世界模型', tint:'#818cf8' },
-        { id:3, idx:'03', name:'FSM 分支與安全仲裁', tint:'#f97316' },
-        { id:4, idx:'04', name:'60Hz 手把輸出', tint:'#2dd4bf' }
+        { id:3, idx:'FSM', name:'狀態機分支與安全仲裁', tint:'#f97316' }
       ]
     : [
-        { id:1, idx:'01', name:'感知層', tint:'#22d3ee' },
-        { id:2, idx:'02', name:'思考與意圖層', tint:'#3b82f6' },
-        { id:3, idx:'03', name:'情境路由與反射層', tint:'#60a5fa' },
-        { id:4, idx:'04', name:'執行分支層', tint:'#f97316' },
-        { id:5, idx:'05', name:'安全閘與手把輸出', tint:'#2dd4bf' }
+        { id:4, idx:'FSM', name:'執行狀態機分支', tint:'#f97316' }
       ];
 
   let html = '';

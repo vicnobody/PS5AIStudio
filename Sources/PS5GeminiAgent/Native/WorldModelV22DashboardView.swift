@@ -599,41 +599,56 @@ private struct V22RuleEngineCard: View {
 
 // MARK: - 2. Live Perception Previews (Horizontal 3-Column Strip Below Game Video: Depth | SemSeg+Det | Traj5)
 
-/// Direct 60 FPS CALayer image view — updates `layer.contents` without triggering SwiftUI `body` redraws.
+/// Direct 60 FPS CALayer image view — renders into a dedicated child `CALayer` sublayer
+/// so AppKit's layer-backed NSView never overwrites or stalls `contents` on SwiftUI redraws.
 private struct V22LiveCALayerImageView: NSViewRepresentable {
     let relay: V22PreviewLayerRelay
     let channel: V22PreviewLayerRelay.Channel
     let pixelated: Bool
 
     final class LayerHostView: NSView {
+        let contentLayer = CALayer()
+
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
-            wantsLayer = true
-            layer = CALayer()
+            setupLayer()
         }
         required init?(coder: NSCoder) {
             super.init(coder: coder)
+            setupLayer()
+        }
+        private func setupLayer() {
             wantsLayer = true
-            layer = CALayer()
+            contentLayer.contentsGravity = .resizeAspectFill
+            contentLayer.masksToBounds = true
+            contentLayer.actions = [
+                "contents": NSNull(),
+                "bounds": NSNull(),
+                "position": NSNull()
+            ]
+            layer?.addSublayer(contentLayer)
+        }
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            contentLayer.frame = bounds
+            CATransaction.commit()
         }
     }
 
     func makeNSView(context: Context) -> LayerHostView {
         let v = LayerHostView()
-        if let l = v.layer {
-            l.contentsGravity = .resizeAspectFill
-            l.masksToBounds = true
-            l.magnificationFilter = pixelated ? .nearest : .linear
-            l.minificationFilter = .linear
-            relay.attach(layer: l, channel: channel)
-        }
+        v.contentLayer.magnificationFilter = pixelated ? .nearest : .linear
+        v.contentLayer.minificationFilter = .linear
+        relay.attach(layer: v.contentLayer, channel: channel)
         return v
     }
 
     func updateNSView(_ nsView: LayerHostView, context: Context) {
-        if let l = nsView.layer {
-            l.magnificationFilter = pixelated ? .nearest : .linear
-            relay.attach(layer: l, channel: channel)
+        let targetFilter: CALayerContentsFilter = pixelated ? .nearest : .linear
+        if nsView.contentLayer.magnificationFilter != targetFilter {
+            nsView.contentLayer.magnificationFilter = targetFilter
         }
     }
 }
