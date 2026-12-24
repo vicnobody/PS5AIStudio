@@ -77,7 +77,8 @@ world_model_v1/v2_arch_probe/
 world_model_v1/v2_f1_labels_backup/
 world_model_v1/v2_f1_trained/
 world_model_v1/v3_hard_examples/
-world_model_v1/v3_live_audit/
+world_model_v1/v3_live_audit/*
+!world_model_v1/v3_live_audit/*.py
 world_model_v1/v3_trained/
 world_model_v1/v3_pipeline/coreml_v3_bench/
 world_model_v1/v3_pipeline/v3_new_pack/

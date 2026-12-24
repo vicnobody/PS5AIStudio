@@ -3,10 +3,14 @@
 - **紀錄時間**：`2026-12-24 08:05 UTC+8`
 - **專案目錄**：`/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio`
 - **狀態**：所有進程（`PS5 AI Studio.app`、`ps5_web_gateway.py :8767`、`local_d1/server.py :8787`）與本輪 Swarm Workers 均已**乾淨關閉**。
+- **Google Drive 歸檔目錄**：
+  - 本次交接資料夾：[09_Live_Audit_and_Handoff_20261224](https://drive.google.com/drive/folders/1wnNMAertZSMwX90syWge6deddF4ggZkQ)
+  - 上層研究總歸檔：[GTA6_WorldModel_Portable_Research_Archive](https://drive.google.com/drive/folders/1sponmDWf1aEZHOeNjDIHvb4HCe-o-81D)
 - **核心設計依據**：
-  - V3 完訓論文：`/Users/hsucw/.gemini/antigravity/brain/2cc22245-1d8b-47a8-ae6f-68f0367b8fa0/GTA6_V3_WorldModel_Paper.md`
-  - V3 展示網站：`world_model_v1/v3_showcase_site/index.html`
-  - 完整 9 大項紅隊審計與 V3.1 演進報告：`/Users/hsucw/.gemini/antigravity/brain/76cb0f86-68a0-4b85-acfa-c38ee7002cca/V3_Live_6Stage_Audit_and_V31_Roadmap.md`
+  - V3 完訓論文：[GTA6_V3_WorldModel_Paper.md](https://drive.google.com/file/d/1TG_M6Cz8N1OKST_tMes2f9jmzP8zyw1f/view)
+  - V3 展示網站：[index.html](https://drive.google.com/file/d/1urs_44me0Q63RyqOOl2czzkD5Bn7nqT_/view)
+  - 完整 9 大項紅隊審計與 V3.1 演進報告：[V3_Live_6Stage_Audit_and_V31_Roadmap.md](https://drive.google.com/file/d/12ZNnG_3j4PSvW8ktMxwFC1u2T5zsH2nb/view)
+  - Round 1 120 秒實機稽核報告：[audit_report.md](https://drive.google.com/file/d/1EdP_J0kweWQuB0MT9kTo1mApDSo56Fqk/view)
 
 ---
 
@@ -43,7 +47,7 @@
    - 根因：貼牆時 VisionV3 誤報 `clearC = 0.56..0.67`（且誤判 `in_water`），導致 `STUCK_ONFOOT_UNSTUCK` / `BAD_INPUT_STALL` 仍推 `LY = -0.78` 頂牆。
    - 修復：步行脫困改為無條件強制後退側移（`LY = +0.85, LX = openSideSteer * 0.80`），且 `V22WalkForwardCamAlignRule` 與 `V22StaticSceneNudgeRule` 均已豁免。
 5. **卡點 #4（已修待實測）：勾車鎖解不開、香菇頭不動、2.2s 被按 `○` 取消走人**
-   - 現場實拍鐵證（`/Users/hsucw/.gemini/antigravity/brain/76cb0f86-68a0-4b85-acfa-c38ee7002cca/scratch/v3_door_now.jpg`）：暗車庫黑休旅車門已亮「白色＋淡粉紅 `(R)` 圓環」，小地圖仍在、全畫面 0 字、Vision `s1QTE = none`，系統卻在 `ENTER_CAR_WAIT_ANIM` 罰站 5 秒 `RX=0, RY=0`，且 `V22NoMinimapMenuEscapeRule` 在小地圖隱藏滿 2.2s 時直接按 `○` 取消勾車鎖。
+   - 現場實拍鐵證（[20261224_0740_garage_door_r_stick_lockpick_qte_missed.jpg](https://drive.google.com/file/d/1wW_bC4794M7r0aUr4vz6g57Ph5ec7lJZ/view)）：暗車庫黑休旅車門已亮「白色＋淡粉紅 `(R)` 圓環」，小地圖仍在、全畫面 0 字、Vision `s1QTE = none`，系統卻在 `ENTER_CAR_WAIT_ANIM` 罰站 5 秒 `RX=0, RY=0`，且 `V22NoMinimapMenuEscapeRule` 在小地圖隱藏滿 2.2s 時直接按 `○` 取消勾車鎖。
    - 修復：
      - `WorldModelV22Pipeline.swift`：完成 1.15s 長按 `△` 後 **`0.80s .. 6.50s`** 內只要人仍在車門外（`!isInVehicle`），無視小地圖/OCR/`s1QTE` 直接主動啟動 `QTE_HOTWIRE_R` 滿幅旋轉 `(R)` 掃鎖（暗車庫靈敏度降至 `0.007`、空轉熔斷放寬至 `1.85 圈 / 12.5s`）；QTE 進行中暫停 `enter_and_hotwire` 逾時（`timeoutSec = 30s`）。
      - `V22RuleEngine.swift`：`V22NoMinimapMenuEscapeRule` 與 `V22StaticSceneNudgeRule` 全面豁免所有 `QTE_*` 與 `ENTER_CAR_*`。
@@ -55,9 +59,9 @@
   - `GET /api/v22/status` 新增曝露：`modelVersion`, `isV3`, `gpsDetected`, `minimapVisible`, `hasMarkedSprayShop`, `waypointConfirmed`, `vlmTuningActive`, `v3LiveOCRCount`, `v3LiveOCRSample`, `v3LiveOCRQTEType`, `stageTransitions`, `stageRegressionCount`, `watchdogK1K5`。
 - **本地 VLM 探索地圖退出守衛**：`local_d1/server.py` 新增 `[EXPLORE_MAP_EXIT_GUARD]` + `_strip_embedded_goal_metadata`，實測真實卡點圖正確回傳 `circle (○)`。
 - **Web Debug 閘道**：`scripts/ps5_web_gateway.py` 已升級 V3 標籤、6 階段進度條、倒退計數、單一思維鏈／錄影開關與防毒化一鍵標記下輪訓練資料。
-- **10 秒步進式實機錄影→自動暫停→審閱工具**：`world_model_v1/v3_live_audit/capture_10s_clip.py`
+- **10 秒步進式實機錄影→自動暫停→審閱工具**：[capture_10s_clip.py](https://drive.google.com/file/d/1lyVKgHOkrdY_txGP0Eg21P6FpH4f5UVx/view)（本機路徑：`world_model_v1/v3_live_audit/capture_10s_clip.py`）
   - 支援 `--step-mode`（自動 `start_ai` → 錄 10s 乾淨 H.264 `.mp4`＋遙測 → `finally` 保證 `stop_ai`！）與 `--keep <clip> --label ... [--export-hard-example]` / `--discard <clip>`。
-- **零幻覺 6 階段稽核器**：`world_model_v1/v3_live_audit/run_v3_6stage_audit.py`（已收緊 S4 必須看到車內真實 `gpsDetected`、S6 必須雙重確認 `cycleCount` 或賣後下車）。
+- **零幻覺 6 階段稽核器**：[run_v3_6stage_audit.py](https://drive.google.com/file/d/1oDb6Z2oKmaUE0yf-n87gSctoOn1RFygs/view)（本機路徑：`world_model_v1/v3_live_audit/run_v3_6stage_audit.py`，已收緊 S4 必須看到車內真實 `gpsDetected`、S6 必須雙重確認 `cycleCount` 或賣後下車）。
 - **自動化單元測試 & 已部署 App**：
   - `swift test --build-system native --filter WorldModelV3IntegrationTests`：**7/7 PASS (`1.83s`)**。
   - 最終 Release arm64 已於 **`2026-12-24 07:49`** 編譯簽章部署至 `dist/PS5 AI Studio.app`（`codesign --verify` 通過）。
@@ -78,11 +82,11 @@
 
 ## 3. 下輪 V3.1 訓練資料現況（`world_model_v1/v3_hard_examples/`）
 
-- `labels.jsonl` 目前共 **25 筆**：
+- [labels.jsonl](https://drive.google.com/file/d/1v7SEH1yeV6u0oRAzARHuDnuVj4e2N8XK/view) 目前共 **25 筆**：
   - **本輪新增 3 筆 `verified: true` 高價值實機難例**：
-    - `#23`：`20261224_073539_wall_corner_false_water_and_stuck_clip.jpg`（牆角乾牆誤判 `in_water`＋深度失準，配對 10s 短片已永久存於 `world_model_v1/v3_live_audit/clips_kept/20261224_073539_wall_corner_false_water_and_stuck.mp4`）
-    - `#24`：`20261224_0732_low_concrete_median_near_depth_barrier.jpg`（腰部低矮水泥分隔島近景深度盲區）
-    - `#25`：`20261224_0740_garage_door_r_stick_lockpick_qte_missed.jpg`（暗車庫車門白/淡粉 `(R)` 勾車鎖圓環，`qte_logits` 漏判為 `none`）
+    - `#23`：[20261224_073539_wall_corner_false_water_and_stuck_clip.jpg](https://drive.google.com/file/d/1XnP_JfWHz8veISri0vBjo-UEsQJ0-LIG/view)（牆角乾牆誤判 `in_water`＋深度失準，配對 10s 短片：[20261224_073539_wall_corner_false_water_and_stuck.mp4](https://drive.google.com/file/d/1CNmRKzvE8pWeg5isQnb0GFJ7Q0dIII_L/view)）
+    - `#24`：[20261224_0732_low_concrete_median_near_depth_barrier.jpg](https://drive.google.com/file/d/1NAylvlBxLPtG5GvsZg8aOcPxN-5cR8Uo/view)（腰部低矮水泥分隔島近景深度盲區）
+    - `#25`：[20261224_0740_garage_door_r_stick_lockpick_qte_missed.jpg](https://drive.google.com/file/d/1wW_bC4794M7r0aUr4vz6g57Ph5ec7lJZ/view)（暗車庫車門白/淡粉 `(R)` 勾車鎖圓環，`qte_logits` 漏判為 `none`）
   - **⚠️ 給下一個 agent 的資料清洗提醒**：`labels.jsonl` 中舊版自動記錄的第 **8 行**（`photo_mode_studio` 標成 `triangle`）與第 **14–22 行**（9 筆 `map_menu` 標成 `dpad_right`）是舊 VLM 錯答寫入的毒化標籤，匯入 V3.1 訓練前務必先清洗或濾掉 `verified != true`！
 
 ---
@@ -115,4 +119,4 @@ cd /Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/local_d1
    - 第一步：在車門旁直接用 `--step-mode --duration 10` 驗證 `07:49` 的 **0.8s 主動 `(R)` 勾車鎖掃描**（特別留意紅隊 P2-B：暗車庫小圓環掃過熱點時 `redGlowRatio` 是否跨過 `0.007` 減速鎖峰！若峰值仍偏低，調整 `H264HardwareDecoder.swift` 的 `lockpickDonutScore` 顏色/亮度門檻）。
    - 第二步：驗證 `07:49` 的 **Stage 4 地圖收折鐵軌快速跳「載具 → 給點顏色噴漆店」**（留意紅隊 P2-A：若右下角收合時仍顯示「關閉選單」，把 `fastCollapsedRailStep` 的 `!ocrJoined.contains("關閉選單")` 拿掉可從 4s/格提速至 0.45s/格）。
    - 第三步：驗證 **Stage 5 GPS 開車赴噴漆店 + 倒車反打承諾窗** 與 **Stage 6 噴漆店 OCR「出售載具」賣車入帳**。
-5. **Rule vs Model 原則**：決定性 UI／QTE／物理幾何保護（勾車鎖、複製遙控器、點火、地圖選單、倒車反打、12s 防跳車、鎖車尾）**留在本地 Rule**，別浪費訓練算力；只將真正感知／深度／水域／QTE 視覺漏判標記進 `v3_hard_examples/labels.jsonl` 留給 V3.1 訓練（見 `V3_Live_6Stage_Audit_and_V31_Roadmap.md` §7–§8）。
+5. **Rule vs Model 原則**：決定性 UI／QTE／物理幾何保護（勾車鎖、複製遙控器、點火、地圖選單、倒車反打、12s 防跳車、鎖車尾）**留在本地 Rule**，別浪費訓練算力；只將真正感知／深度／水域／QTE 視覺漏判標記進 [labels.jsonl](https://drive.google.com/file/d/1v7SEH1yeV6u0oRAzARHuDnuVj4e2N8XK/view) 留給 V3.1 訓練（見 [V3_Live_6Stage_Audit_and_V31_Roadmap.md](https://drive.google.com/file/d/12ZNnG_3j4PSvW8ktMxwFC1u2T5zsH2nb/view) §7–§8）。
