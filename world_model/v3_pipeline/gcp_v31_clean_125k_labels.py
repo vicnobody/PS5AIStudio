@@ -209,11 +209,63 @@ def enforce_exclusive_state13(gs13: np.ndarray, domain_id: np.ndarray, act16: np
     return out, fixed_contradictions, fixed_allzero
 
 
+def clean_cam_pose_binary(
+    raw_cp: np.ndarray,
+    ep_id: np.ndarray,
+    gs13: np.ndarray,
+    drop: np.ndarray,
+    luma_mean: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Convert cached VisionV3 `cam_pose` (where col2 was raw unbounded topdown logits in [-23, +14]!)
+    into clean Stage-1-A ground-truth targets:
+      col0 = pitch_norm in [-1.0, +1.0]
+      col1 = horizon_y in [0.02, 0.95]
+      col2 = is_topdown STRICTLY binary in {0.0, 1.0} (NEVER raw logits -> prevents BCE explosion!).
+    Also filters night driving, parking garages, overpasses, and looking-up sky false positives.
+    """
+    N = len(raw_cp)
+    cp = np.zeros((N, 3), dtype=np.float32)
+    pitch = np.clip(raw_cp[:, 0].astype(np.float32), -1.0, 1.0)
+    horiz = np.clip(raw_cp[:, 1].astype(np.float32), 0.02, 0.95)
+    td_raw = raw_cp[:, 2].astype(np.float32)
+    cp[:, 0] = pitch
+    cp[:, 1] = horiz
+
+    ui_or_drop = (gs13[:, 0] == 1) | (gs13[:, 1] == 1) | (gs13[:, 2] == 1) | (drop == 1)
+    in_veh = (gs13[:, 3] == 1)
+    # Detect whether td_raw is already binary {0,1} or raw unbounded logits
+    is_logit = (float(td_raw.min()) < -0.1) or (float(td_raw.max()) > 1.1)
+    td_cond = (td_raw >= 2.5) if is_logit else (td_raw >= 0.5)
+    # Strict geometric guard against looking-up gray sky (horiz > 0.18), garages, overpasses, & dark night driving
+    geom_ok = (pitch <= -0.45) & (horiz <= 0.18) & td_cond & (~ui_or_drop)
+    if luma_mean is not None and len(luma_mean) == N:
+        lm = luma_mean.astype(np.float32)
+        # Night driving/garages typically have luma < 42; on-foot pier topdown (ep5006) has luma >= 35
+        luma_ok = np.where(in_veh, lm >= 44.0, lm >= 35.0)
+        geom_ok = geom_ok & luma_ok
+
+    # Temporal 5-frame majority filter per episode to eliminate 1-2 frame flicker
+    td_bin = np.zeros(N, dtype=np.float32)
+    for ep in np.unique(ep_id):
+        idx = np.where(ep_id == ep)[0]
+        g = geom_ok[idx].astype(np.int32)
+        M = len(idx)
+        for j in range(M):
+            w = g[max(0, j - 2) : min(M, j + 3)]
+            if int(w.sum()) >= 3 and g[j] == 1:
+                td_bin[idx[j]] = 1.0
+    td_bin[ui_or_drop] = 0.0
+    cp[:, 2] = td_bin
+    return cp
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--v2-meta", default=DEFAULT_V2_META)
     ap.add_argument("--v3-clean-meta", default=DEFAULT_V3_CLEAN)
     ap.add_argument("--dom0-clean-meta", default=DEFAULT_DOM0_CLEAN)
+    ap.add_argument("--dom3-gps-npz", default=os.path.join(os.path.dirname(DEFAULT_V3_CLEAN), "dom3_gps_nav_28k.npz"))
     ap.add_argument("--pack-summary", default=DEFAULT_PACK_SUMMARY)
     ap.add_argument("--datasets-dir", default=DEFAULT_DATASETS_DIR)
     ap.add_argument("--out-npz", default=DEFAULT_OUT_NPZ)
@@ -346,11 +398,15 @@ def main():
     # --- Bug #3 / RT-06: Scrub poisoned VLM/stutter risk_05s & stuck_flag across ALL of Domains 0, 1, 2 ---
     risk_old = np.zeros(N_old, dtype=np.uint8)
     risk_score_old = np.zeros(N_old, dtype=np.float32)
+    risk_tier_old = np.zeros(N_old, dtype=np.uint8)
+    impact_old = np.zeros(N_old, dtype=np.uint8)
     has_risk_old = np.zeros(N_old, dtype=np.uint8)
     stuck_old = np.zeros(N_old, dtype=np.uint8)
     has_stuck_old = np.zeros(N_old, dtype=np.uint8)
     tri_sup_old = np.zeros(N_old, dtype=np.uint8)
     cam_pose_old = np.zeros((N_old, 3), dtype=np.float32)
+    has_cp_old = np.zeros(N_old, dtype=np.uint8)
+    has_nav_old = ((dom_old == 0) | (dom_old == 2)).astype(np.uint8)
     is_cp_old = np.zeros(N_old, dtype=np.uint8)
     is_wat_old = (gs13_old[:, 5] > 0).astype(np.uint8)
     in_boat_old = np.zeros(N_old, dtype=np.uint8)
@@ -368,10 +424,15 @@ def main():
         gs13_old[d0_idx] = d0["game_state13_clean"].astype(np.uint8)
         risk_old[d0_idx] = d0["risk_05s_clean"].astype(np.uint8)
         risk_score_old[d0_idx] = d0["risk_score_clean"].astype(np.float32)
+        risk_tier_old[d0_idx] = d0["risk_tier"].astype(np.uint8) if "risk_tier" in d0.files else (d0["risk_05s_clean"].astype(np.uint8) * 2)
+        impact_old[d0_idx] = d0["impact_anchor"].astype(np.uint8) if "impact_anchor" in d0.files else np.zeros(len(d0_idx), dtype=np.uint8)
         has_risk_old[d0_idx] = d0["has_risk_clean"].astype(np.uint8)
         qte_old[d0_idx] = d0["qte_cls_clean"].astype(np.uint8)
         drop_old[d0_idx] = np.maximum(drop_old[d0_idx], d0["drop_frame_mask"].astype(np.uint8))
-        cam_pose_old[d0_idx] = d0["cam_pose"].astype(np.float32)
+        # NOTE: Do NOT copy noisy V3-old CoreML cam_pose predictions into local GT targets!
+        # Real geometric cam_pose [pitch_norm, horizon_y, binary is_topdown] is computed on GCP
+        # by fixed Stage-0 `compute_cam_pose_from_depth_sem(dep_144, sem_144)` (ground_top50>=0.35).
+        # Keeping has_cam_pose=0 locally prevents self-distilling old CoreML night/sky false positives.
         tri_sup_old[d0_idx] = d0["tri_suppress_clean"].astype(np.uint8)
         pw_old[d0_idx] = d0["policy_weight_clean"].astype(np.float32)
         in_boat_old[d0_idx] = d0["in_boat_clean"].astype(np.uint8)
@@ -392,8 +453,18 @@ def main():
     qte_new = v3["qte_cls_clean"].astype(np.uint8).copy()
     nav_new = np.zeros(N_new, dtype=np.float32)
     has_gps_new = np.zeros(N_new, dtype=np.uint8)
+    has_nav_new = np.zeros(N_new, dtype=np.uint8)
+    if args.dom3_gps_npz and os.path.exists(args.dom3_gps_npz):
+        g3 = np.load(args.dom3_gps_npz, allow_pickle=True)
+        assert int(g3["total_n"]) == N_new, f"dom3_gps_npz length mismatch: {int(g3['total_n'])} != {N_new}"
+        nav_new = g3["nav_hint"].astype(np.float32).copy()
+        has_gps_new = g3["has_gps"].astype(np.uint8).copy()
+        has_nav_new = np.ones(N_new, dtype=np.uint8)
+        print(f"  [Dom3-GPS] Loaded clean minimap GPS for Dom3: has_gps={int(has_gps_new.sum()):,}/{N_new:,} ({100.0*has_gps_new.mean():.1f}%)")
     risk_new = v3["risk_05s_clean"].astype(np.uint8).copy()
     risk_score_new = v3["risk_score_clean"].astype(np.float32).copy()
+    risk_tier_new = v3["risk_tier"].astype(np.uint8).copy() if "risk_tier" in v3.files else (risk_new * 2)
+    impact_new = v3["impact_anchor"].astype(np.uint8).copy() if "impact_anchor" in v3.files else np.zeros(N_new, dtype=np.uint8)
     drop_new = v3["drop_frame_mask"].astype(np.uint8).copy()
     in_boat_new = v3["in_boat_clean"].astype(np.uint8).copy()
     sw_drift_new = v3["sidewalk_drift"].astype(np.uint8).copy()
@@ -401,7 +472,13 @@ def main():
     sdiv_new = v3["shadow_div"].astype(np.float32).copy()
     is_cp_new = v3["is_cam_pose_clip"].astype(np.uint8).copy()
     is_wat_new = ((v3["in_water_clean"] > 0) | (in_boat_new > 0)).astype(np.uint8)
-    has_risk_new = ((gs13_new[:, 3] == 1) & (drop_new == 0)).astype(np.uint8)
+    # Zero road-collision risk (both Tier 1 & Tier 2 & impact_anchor) on boats, menus/maps, non-vehicles & dropped frames!
+    z_new = (in_boat_new == 1) | (drop_new == 1) | (gs13_new[:, 3] == 0)
+    risk_new[z_new] = 0
+    risk_score_new[z_new] = 0.0
+    risk_tier_new[z_new] = 0
+    impact_new[z_new] = 0
+    has_risk_new = ((gs13_new[:, 3] == 1) & (in_boat_new == 0) & (drop_new == 0)).astype(np.uint8)
     stuck_new = np.zeros(N_new, dtype=np.uint8)
     has_stuck_new = np.zeros(N_new, dtype=np.uint8)
     ts_new = v3["ts_sec"].astype(np.float32).copy()
@@ -450,17 +527,14 @@ def main():
     med_dt_s2 = float(np.median(np.diff(ts_new[ep_new == 5001]))) * 1000.0
     print(f"  [RT-02] Dec23 28K real monotonicNs applied to {rt02_dec23_eps_fixed}/18 eps | stride=1 med_dt={med_dt_s1:.2f}ms, stride=2 med_dt={med_dt_s2:.2f}ms")
 
-    # CamPose for 28K from cached VisionV3 features if available (else zeros)
+    # CamPose for 28K: left zeroed with has_cam_pose=0 locally so Stage 1-A never trains on noisy old CoreML logits;
+    # populated from real Depth-Anything-V2-Large + ADE20K when Stage 0 (`compute_cam_pose_from_depth_sem`) runs on GCP.
     cam_pose_new = np.zeros((N_new, 3), dtype=np.float32)
-    feat_cache = os.path.join(os.path.dirname(args.v3_clean_meta), "vision_v3_features_28k.npz")
-    if os.path.exists(feat_cache):
-        fc = np.load(feat_cache, allow_pickle=True)
-        if "cam_pose" in fc.files and len(fc["cam_pose"]) == N_new:
-            cam_pose_new = fc["cam_pose"].astype(np.float32)
+    has_cp_new = np.zeros(N_new, dtype=np.uint8)
 
     s0_route_new = np.full(N_new, -1, dtype=np.int8)
-    s0_act16_new = np.zeros((N_new, 16), dtype=np.float32)
-    s0_valid_new = np.zeros(N_new, dtype=np.uint8)
+    s0_act16_new = act16_new.copy()
+    s0_valid_new = ((drop_new == 0) & (pw_new > 0.0)).astype(np.uint8)
 
     # ---------------- 3. Concatenate Unified 125,603 Arrays ----------------
     ep_all = np.concatenate([ep_old, ep_new], axis=0)
@@ -473,13 +547,17 @@ def main():
     qte_all = np.concatenate([qte_old, qte_new], axis=0)
     nav_all = np.concatenate([nav_old, nav_new], axis=0)
     has_gps_all = np.concatenate([has_gps_old, has_gps_new], axis=0)
+    has_nav_all = np.concatenate([has_nav_old, has_nav_new], axis=0)
     risk_all = np.concatenate([risk_old, risk_new], axis=0)
     risk_score_all = np.concatenate([risk_score_old, risk_score_new], axis=0)
+    risk_tier_all = np.concatenate([risk_tier_old, risk_tier_new], axis=0)
+    impact_all = np.concatenate([impact_old, impact_new], axis=0)
     has_risk_all = np.concatenate([has_risk_old, has_risk_new], axis=0)
     stuck_all = np.concatenate([stuck_old, stuck_new], axis=0)
     has_stuck_all = np.concatenate([has_stuck_old, has_stuck_new], axis=0)
     ts_all = np.concatenate([ts_old, ts_new], axis=0)
     cam_pose_all = np.concatenate([cam_pose_old, cam_pose_new], axis=0)
+    has_cp_all = np.concatenate([has_cp_old, has_cp_new], axis=0)
     pw_all = np.concatenate([pw_old, pw_new], axis=0)
     tri_sup_all = np.concatenate([tri_sup_old, tri_sup_new], axis=0)
     is_cp_all = np.concatenate([is_cp_old, is_cp_new], axis=0)
@@ -489,17 +567,39 @@ def main():
     sdiv_all = np.concatenate([sdiv_old, sdiv_new], axis=0)
     drop_all = np.concatenate([drop_old, drop_new], axis=0)
     s0_route_all = np.concatenate([s0_route_old, s0_route_new], axis=0)
-    s0_act16_all = np.concatenate([s0_act16_old, s0_act16_new], axis=0)
+    # Sync s0_act16 strictly from cleaned act16 across ALL 125,603 frames (kills ep46 phantom buttons & restores ep48/Dom3!)
+    s0_act16_all = act16_all.copy()
     s0_valid_all = np.concatenate([s0_valid_old, s0_valid_new], axis=0)
 
     # Enforce 100% mutually exclusive primary game_state13 across ALL 125,603 frames!
     gs13_all, n_contra, n_allzero = enforce_exclusive_state13(gs13_raw, dom_all, act16_all)
     # Zero policy_weight on any dropped frame, UI frame, or loading screen
-    pw_all[(drop_all == 1) | (gs13_all[:, 0] == 1) | (gs13_all[:, 1] == 1) | (gs13_all[:, 2] == 1)] = 0.0
+    ui_mask_all = (gs13_all[:, 0] == 1) | (gs13_all[:, 1] == 1) | (gs13_all[:, 2] == 1)
+    pw_all[(drop_all == 1) | ui_mask_all] = 0.0
+    # Synchronize s0_act_valid strictly with clean non-dropped actionable frames (never YouTube Dom2 or UI/dropped frames)
+    s0_valid_all = ((has_act_all == 1) & (drop_all == 0) & (~ui_mask_all) & (pw_all > 0.0) & (dom_all != 2)).astype(np.uint8)
+    # Zero GPS & topdown on UI / dropped frames
+    has_gps_all[(drop_all == 1) | ui_mask_all] = 0
+    nav_all[has_gps_all == 0] = 0.0
+    has_nav_all[(drop_all == 1) | ui_mask_all] = 0
+    cam_pose_all[(drop_all == 1) | ui_mask_all, 2] = 0.0
+    has_cp_all[(drop_all == 1) | ui_mask_all] = 0
+    # Guarantee 0 road-collision risk (Tier 1 & Tier 2) on boats, menus/maps/loading, non-vehicles & dropped frames!
+    z_all = (drop_all == 1) | (in_boat_all == 1) | (gs13_all[:, 3] == 0)
+    risk_all[z_all] = 0
+    risk_score_all[z_all] = 0.0
+    risk_tier_all[z_all] = 0
+    impact_all[z_all] = 0
+    risk_score_all[impact_all == 1] = 1.0
+    risk_all[impact_all == 1] = 1
+    risk_tier_all[impact_all == 1] = 2
+    has_risk_all[(drop_all == 1) | (in_boat_all == 1)] = 0
 
     # Strict global integrity assertions before writing
     assert len(ep_all) == 125603, f"Expected 125603 frames, got {len(ep_all)}"
     assert np.all(gs13_all[:, [0, 1, 2, 3, 4, 5]].sum(axis=1) == 1), "State13 exclusivity failed!"
+    assert np.all(np.isin(cam_pose_all[:, 2], [0.0, 1.0])), "cam_pose[:,2] MUST be strictly binary {0,1} (never raw logits)!"
+    assert np.allclose(s0_act16_all[s0_valid_all == 1], act16_all[s0_valid_all == 1]), "s0_act16 out of sync with cleaned act16!"
     for e in np.unique(ep_all):
         sps = np.unique(sp_all[ep_all == e])
         assert len(sps) == 1, f"Cross-split ep_id detected: ep={e}, splits={sps}"
@@ -518,13 +618,17 @@ def main():
         qte_cls=qte_all,
         nav_hint=nav_all,
         has_gps=has_gps_all,
+        has_nav_lbl=has_nav_all,
         risk_05s=risk_all,
         risk_score_clean=risk_score_all,
+        risk_tier=risk_tier_all,
+        impact_anchor=impact_all,
         has_risk_lbl=has_risk_all,
         stuck_flag=stuck_all,
         has_stuck_lbl=has_stuck_all,
         ts_sec=ts_all,
         cam_pose=cam_pose_all,
+        has_cam_pose=has_cp_all,
         policy_weight=pw_all,
         tri_suppress=tri_sup_all,
         is_cam_pose_clip=is_cp_all,
@@ -566,7 +670,11 @@ def main():
             "dom0_pixel_audited_frames": dom0_ingested_frames,
             "rt06_dom0_unverified_and_dom1_2_risk_pos": int(risk_old[(~np.isin(ep_old, list(PRE_DEC23_EP_MAP.keys()))) | (dom_old != 0)].sum()),
             "rt06_dom0_6clips_clean_risk_pos": int(risk_old[np.isin(ep_old, list(PRE_DEC23_EP_MAP.keys())) & (dom_old == 0)].sum()),
+            "rt06_dom0_6clips_impact_anchors": int(impact_old[np.isin(ep_old, list(PRE_DEC23_EP_MAP.keys())) & (dom_old == 0)].sum()),
+            "rt06_dom0_6clips_tier1_evasion": int((risk_tier_old[np.isin(ep_old, list(PRE_DEC23_EP_MAP.keys())) & (dom_old == 0)] == 1).sum()),
             "rt06_dom3_clean_risk_pos": int(risk_new.sum()),
+            "rt06_dom3_impact_anchors": int(impact_new.sum()),
+            "rt06_dom3_tier1_evasion": int((risk_tier_new == 1).sum()),
             "rt09_84k_lx_microdrift_deadzoned": rt09_deadzoned,
             "state13_contradictions_fixed": n_contra,
             "state13_allzero_fixed": n_allzero,

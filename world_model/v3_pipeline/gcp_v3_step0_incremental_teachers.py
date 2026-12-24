@@ -81,6 +81,8 @@ def compute_cam_pose_from_depth_sem(dep_144: np.ndarray, sem_144: np.ndarray):
     sky_top50 = float((sem_144[: H // 2] == 1).mean())
     sky_all = float((sem_144 == 1).mean())
     ground_all = float(((sem_144 == 2) | (sem_144 == 6) | (sem_144 == 5)).mean())
+    ground_top50 = float(((sem_144[: H // 2] == 2) | (sem_144[: H // 2] == 6) | (sem_144[: H // 2] == 5)).mean())
+    top_is_near_surface = (top_d >= 0.30)  # excludes distant night sky / gray fog sky where top_d is low
 
     # Estimate horizon_y: lowest row where sky >= 20% OR steepest depth transition
     sky_rows = (sem_144 == 1).mean(axis=1)
@@ -98,16 +100,28 @@ def compute_cam_pose_from_depth_sem(dep_144: np.ndarray, sem_144: np.ndarray):
         # Looking up at the sky!
         pitch_norm = float(np.clip(0.35 + (sky_all - 0.50) * 1.5, 0.35, 1.0))
         is_topdown = 0.0
-    elif sky_top25 < 0.04 and depth_contrast < 0.22:
-        # Top-down 45°+ (no sky at top AND flat depth profile across vertical axis!)
-        # Stronger negative pitch when ground/water covers upper half
-        td_strength = np.clip((0.25 - depth_contrast) * 2.5 + 0.35 * ground_all, 0.35, 1.0)
+    elif (
+        sky_top25 < 0.03
+        and sky_all < 0.06
+        and depth_contrast >= 0.06
+        and depth_contrast < 0.28
+        and (ground_top50 >= 0.35 or (ground_all >= 0.45 and top_is_near_surface))
+    ):
+        # True Top-down 45°+ (no sky, near ground/floor/water dominates upper half, positive bot>top depth slope).
+        # Explicitly excludes dark night skies, gray fog sky (looking up), garages/ceilings, and overpasses!
+        td_strength = np.clip((0.28 - depth_contrast) * 2.2 + 0.35 * ground_top50, 0.40, 1.0)
         pitch_norm = float(-td_strength)
         is_topdown = 1.0
     else:
         # Smooth continuous pitch from horizon_y (0.42 = 0.0; 0.05 = -0.8; 0.80 = +0.8)
         pitch_norm = float(np.clip((horizon_y - 0.42) * 2.0, -0.95, 0.95))
-        is_topdown = 1.0 if (pitch_norm < -0.52 and sky_top25 < 0.05) else 0.0
+        is_topdown = 1.0 if (
+            pitch_norm < -0.52
+            and sky_top25 < 0.03
+            and sky_all < 0.06
+            and depth_contrast >= 0.06
+            and (ground_top50 >= 0.35 or (ground_all >= 0.45 and top_is_near_surface))
+        ) else 0.0
 
     return np.array([pitch_norm, horizon_y, is_topdown], dtype=np.float32)
 

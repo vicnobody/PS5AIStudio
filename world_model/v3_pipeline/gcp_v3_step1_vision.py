@@ -107,9 +107,11 @@ class V3VisionDataset(Dataset):
         self.s0_act16 = meta["s0_act16"]
         self.s0_act_valid = meta["s0_act_valid"]
         self.cam_pose = meta["cam_pose"]
+        self.has_cam_pose = meta["has_cam_pose"] if "has_cam_pose" in meta.files else np.ones((total_n,), dtype=np.uint8)
         self.is_cam_pose_clip = meta["is_cam_pose_clip"]
         self.is_water_scene = meta["is_water_scene"]
-        self.idxs = np.where(self.split_id == split)[0]
+        drop_mask = meta["drop_frame_mask"] if "drop_frame_mask" in meta.files else np.zeros((total_n,), dtype=np.uint8)
+        self.idxs = np.where((self.split_id == split) & (drop_mask == 0))[0]
         self.split = split
 
     def make_stageA_weights(self):
@@ -158,7 +160,8 @@ class V3VisionDataset(Dataset):
         st13 = torch.from_numpy(self.state13[i].astype(np.float32))
         return {
             "idx": i, "img": img, "sem": sem, "dep": dep, "hm": hm, "wh": wh, "clip": clip,
-            "box0": box0, "cam_pose": cp, "is_cp_clip": float(self.is_cam_pose_clip[i]),
+            "box0": box0, "cam_pose": cp, "has_cam_pose": float(self.has_cam_pose[i]),
+            "is_cp_clip": float(self.is_cam_pose_clip[i]),
             "is_water": float(self.is_water_scene[i]), "domain": int(self.domain[i]),
             "state13": st13, "qte": int(self.qte[i]),
             "nav": float(self.nav[i]), "has_gps": float(self.has_gps[i]),
@@ -431,11 +434,14 @@ def main():
             l_mat_cls = F.cross_entropy(m_cls[has_obj], box0[has_obj, 4].long().clamp(0, NUM_DET_CLASSES - 1)) if has_obj.any() else torch.tensor(0.0, device=device)
             l_matryoshka = 0.05 * (l_mat_clip + 0.5 * l_mat_cls)
 
-            # NEW CamPose loss (`pitch_norm`, `horizon_y`, `topdown_logit`)
+            # NEW CamPose loss (`pitch_norm`, `horizon_y`, `topdown_logit`) — strictly masked by has_cam_pose & 3D scenes!
             cp_p = o["cam_pose"].float()
-            l_cp_p = (F.smooth_l1_loss(cp_p[:, 0], cp_gt[:, 0], beta=0.1, reduction="none") * cp_boost).mean()
-            l_cp_h = (F.smooth_l1_loss(cp_p[:, 1], cp_gt[:, 1], beta=0.1, reduction="none") * cp_boost).mean()
-            l_cp_td = (F.binary_cross_entropy_with_logits(cp_p[:, 2], cp_gt[:, 2], pos_weight=td_pos_w, reduction="none") * cp_boost).mean()
+            cp_valid = b["has_cam_pose"].to(device, non_blocking=True) * dep_valid
+            cp_w = cp_boost * cp_valid
+            cp_den = cp_w.sum().clamp_min(1.0)
+            l_cp_p = (F.smooth_l1_loss(cp_p[:, 0], cp_gt[:, 0].clamp(-1.0, 1.0), beta=0.1, reduction="none") * cp_w).sum() / cp_den
+            l_cp_h = (F.smooth_l1_loss(cp_p[:, 1], cp_gt[:, 1].clamp(0.0, 1.0), beta=0.1, reduction="none") * cp_w).sum() / cp_den
+            l_cp_td = (F.binary_cross_entropy_with_logits(cp_p[:, 2], cp_gt[:, 2].clamp(0.0, 1.0), pos_weight=td_pos_w, reduction="none") * cp_w).sum() / cp_den
             l_cam_pose = 1.5 * (l_cp_p + l_cp_h + 0.8 * l_cp_td)
 
             loss = l_rec + l_dep + l_sem + l_det + l_wh + l_clip + l_matryoshka + l_cam_pose

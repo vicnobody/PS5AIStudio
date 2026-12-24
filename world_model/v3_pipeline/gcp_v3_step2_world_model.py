@@ -506,6 +506,7 @@ class V3WorldModelDataset(Dataset):
         self.nav = meta["nav_hint"].astype(np.float32)
         self.has_gps = meta["has_gps"]
         self.risk05 = meta["risk_05s"]
+        self.risk_soft = meta["risk_score_clean"].astype(np.float32) if "risk_score_clean" in meta else meta["risk_05s"].astype(np.float32)
         self.stuck = meta["stuck_flag"]
         self.ts = meta["ts_sec"].astype(np.float32)
         self.state13 = meta["game_state13"]
@@ -757,6 +758,7 @@ class V3WorldModelDataset(Dataset):
             "img_next_144": torch.from_numpy(img_next_144).permute(2, 0, 1),
             "img_next2_144": torch.from_numpy(img_next2_144).permute(2, 0, 1),
             "risk": torch.tensor([float(self.risk05[i])], dtype=torch.float32),
+            "risk_soft": torch.tensor([float(self.risk_soft[i])], dtype=torch.float32),
             "stuck": torch.tensor([float(self.stuck[i])], dtype=torch.float32),
             "has_risk_lbl": torch.tensor([float(self.has_risk_lbl[i])], dtype=torch.float32),
             "has_stuck_lbl": torch.tensor([float(self.has_stuck_lbl[i])], dtype=torch.float32),
@@ -903,9 +905,11 @@ def compute_v3_wm_loss(
     else:
         l_anti_climb = torch.tensor(0.0, device=a_gt.device)
 
-    # 2. Risk, Stuck, Traj5, Straight-Road Alignment
-    l_risk_raw = focal_bce_smooth(out["risk_05s_logit"].float(), risk_gt, pos_weight=torch.tensor([2.0], device=a_gt.device), gamma=1.5, eps=0.04)
-    l_risk = (l_risk_raw * rm_lbl).sum() / rm_lbl.sum().clamp_min(1.0)
+    # 2. Risk (V3.1 3-tier soft target 0.0 Safe / ~0.5 Evasion / ~0.95 Crash via soft BCE), Stuck, Traj5, Straight-Road Alignment
+    risk_soft = batch["risk_soft"].float().clamp(0.0, 1.0) if "risk_soft" in batch else risk_gt
+    risk_bce = F.binary_cross_entropy_with_logits(out["risk_05s_logit"].float(), risk_soft, reduction="none")
+    risk_w = 1.0 + 1.5 * (risk_soft > 0.35).float() + 1.5 * (risk_soft > 0.80).float()
+    l_risk = (risk_bce * risk_w * rm_lbl).sum() / rm_lbl.sum().clamp_min(1.0)
 
     l_stuck_raw = focal_bce_smooth(out["stuck_logit"].float(), batch["stuck"].float(), pos_weight=torch.tensor([3.0], device=a_gt.device), gamma=1.5, eps=0.04)
     l_stuck = (l_stuck_raw * sm_lbl).sum() / sm_lbl.sum().clamp_min(1.0)
