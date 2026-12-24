@@ -12,9 +12,13 @@ Decoupled OS process from PS5GeminiAgent:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
+import re
 import struct
+import subprocess
 import time
 from typing import Any, Dict, List, Optional
 
@@ -27,15 +31,80 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 UPSTREAM = os.environ.get("PS5_UPSTREAM", "http://127.0.0.1:8766")
 HOST = os.environ.get("PS5_GATEWAY_HOST", "0.0.0.0")
 PORT = int(os.environ.get("PS5_GATEWAY_PORT", "8767"))
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+HARD_EXAMPLES_DIR = Path(
+    os.environ.get(
+        "PS5_V3_HARD_EXAMPLES_DIR",
+        str(PROJECT_ROOT / "world_model_v1" / "v3_hard_examples"),
+    )
+)
+HARD_EXAMPLES_FRAMES_DIR = HARD_EXAMPLES_DIR / "frames"
+HARD_EXAMPLES_LABELS_PATH = HARD_EXAMPLES_DIR / "labels.jsonl"
+APP_BUNDLE_PATH = os.environ.get(
+    "PS5_APP_BUNDLE_PATH",
+    "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/dist/PS5 AI Studio.app",
+)
 
 app = FastAPI(title="PS5 AI Studio Gateway")
 app.add_middleware(GZipMiddleware, minimum_size=512)
 
 _client: Optional[httpx.AsyncClient] = None
 _cache_lock = asyncio.Lock()
+_launch_lock = asyncio.Lock()
 _cached_raw: Dict[str, Any] = {}
 _cached_ts: float = 0.0
+_upstream_online: bool = False
 _poller_task: Optional[asyncio.Task] = None
+
+
+async def _ensure_upstream_app_running(timeout_sec: float = 10.0) -> tuple[bool, bool]:
+    """Ensure PS5 AI Studio.app (port 8766) is running; auto-launches it hidden in background if closed.
+    Returns (is_online, did_launch_now).
+    """
+    global _upstream_online, _cached_raw, _cached_ts
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/status", timeout=0.9)
+        if r.status_code == 200:
+            _upstream_online = True
+            return True, False
+    except Exception:
+        pass
+
+    async with _launch_lock:
+        try:
+            r = await _client.get(f"{UPSTREAM}/api/status", timeout=0.9)
+            if r.status_code == 200:
+                _upstream_online = True
+                return True, False
+        except Exception:
+            pass
+
+        if os.path.exists(APP_BUNDLE_PATH):
+            try:
+                subprocess.Popen(
+                    ["open", "-g", "-j", APP_BUNDLE_PATH],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                return False, False
+
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            await asyncio.sleep(0.30)
+            try:
+                r = await _client.get(f"{UPSTREAM}/api/status", timeout=0.9)
+                if r.status_code == 200:
+                    data = r.json()
+                    async with _cache_lock:
+                        _cached_raw = data
+                        _cached_ts = time.time()
+                    _upstream_online = True
+                    return True, True
+            except Exception:
+                continue
+        return False, False
 
 
 def _build_lite(d: Dict[str, Any]) -> Dict[str, Any]:
@@ -45,6 +114,9 @@ def _build_lite(d: Dict[str, Any]) -> Dict[str, Any]:
     s5 = tree.get("s5") or {}
     tc = d.get("tuningCurriculum") or {}
     ac = d.get("actionChain") or {}
+    ms = d.get("mapSearch") or {}
+    map_search_running = bool(ms.get("isRunning", False))
+    vlm_tuning_active = bool(d.get("vlmTuningActive", False) or map_search_running)
     return {
         "ok": bool(d),
         "ts": round(_cached_ts, 2),
@@ -52,8 +124,13 @@ def _build_lite(d: Dict[str, Any]) -> Dict[str, Any]:
         "connecting": bool(d.get("connecting", False)),
         "webLiveEnabled": bool(d.get("webLiveEnabled", True)),
         "aiRunning": bool(d.get("aiRunning", False)),
+        "vlmTuningActive": vlm_tuning_active,
+        "mapSearchRunning": map_search_running,
+        "mapSearchPhaseZh": str(ms.get("phaseZh") or ""),
         "liveControl": bool(d.get("liveControl", False)),
         "fsdHudEnabled": bool(d.get("fsdHudEnabled", False)),
+        "enginePreset": d.get("enginePreset", ""),
+        "enginePresetTag": d.get("enginePresetTag", ""),
         "depthCompositeFPS": d.get("depthCompositeFPS", 0),
         "videoFPS": d.get("videoFPS", 0),
         "videoRes": d.get("videoRes", "-"),
@@ -100,7 +177,224 @@ def _build_chain(d: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _build_v22_tree(d: Dict[str, Any], v22: Dict[str, Any]) -> Dict[str, Any]:
+    bs = d.get("blockStats") or {}
+    def bstat(key: str) -> tuple[float, int]:
+        st = bs.get(key) or {}
+        return (round(float(st.get("hz") or 0.0), 1), int(st.get("count") or 0))
+
+    vid_hz, vid_cnt = bstat("video")
+    if vid_hz <= 0 and (d.get("videoFPS") or 0) > 0:
+        vid_hz = float(d.get("videoFPS") or 0)
+    vis_hz, vis_cnt = bstat("v22_vision")
+    s1_hz, s1_cnt = bstat("v22_s1")
+    s2_hz, s2_cnt = bstat("v22_s2")
+    wm_hz, wm_cnt = bstat("v22_wm")
+    fsm_hz, fsm_cnt = bstat("v22_fsm")
+    qte_hz, qte_cnt = bstat("v22_qte")
+    brk_hz, brk_cnt = bstat("v22_brake")
+    vlm_hz, vlm_cnt = bstat("v22_vlm")
+    drv_hz, drv_cnt = bstat("br_driving")
+    foot_hz, foot_cnt = bstat("br_onfoot")
+    hum_hz, hum_cnt = bstat("br_human")
+    ls_hz, ls_cnt = bstat("out_lstick")
+    rs_hz, rs_cnt = bstat("out_rstick")
+    tr_hz, tr_cnt = bstat("out_triggers")
+    bt_hz, bt_cnt = bstat("out_buttons")
+
+    s1_state = str(v22.get("s1State") or "unknown")
+    s1_zh = str(v22.get("s1StateZh") or "辨識中")
+    fsm_ov = str(v22.get("fsmOverride") or "IDLE")
+    vis_ms = round(float(v22.get("visionMs") or 0.0), 1)
+    wm_ms = round(float(v22.get("wmMs") or 0.0), 1)
+    act_c = v22.get("actCont") or {}
+    keys_str = ", ".join(act_c.get("activeKeys") or []) or "無"
+    goal = str(v22.get("goal") or "-")
+    active_node = str(v22.get("activeIntentTitleZh") or v22.get("activeIntentNode") or "-")
+    lcr = v22.get("depthClearanceLCR") or [0.85, 0.85, 0.85]
+    lcr_txt = f"L{round(lcr[0]*100)}/C{round(lcr[1]*100)}/R{round(lcr[2]*100)}%"
+
+    is_running = bool(v22.get("aiRunning")) or bool(v22.get("fsdHudEnabled")) or vis_hz > 0
+    is_drv = s1_state == "in_vehicle" and is_running
+    is_foot = (s1_state != "in_vehicle") and is_running
+    is_qte = str(v22.get("s1QTE") or "none") != "none" or qte_hz > 0
+    is_brk = bool(v22.get("safetyBrakeActive")) or brk_hz > 0
+    is_vlm = bool(v22.get("needsVLMMenuAssist")) or vlm_hz > 0
+    is_hum = bool(v22.get("humanTakeover")) or hum_hz > 0
+
+    nodes: List[Dict[str, Any]] = [
+        # Stage 1: Perception
+        {
+            "id": "v22_in", "code": "IN01", "stage": 1, "tint": "#22d3ee",
+            "title": "🎥 H.264 串流",
+            "active": vid_hz > 0, "hz": vid_hz, "count": vid_cnt,
+            "status": f"{d.get('videoRes', '-')} • {'在線' if d.get('connected') else '離線'}",
+            "inText": f"PS5 Remote Play 串流 ({d.get('videoRes', '-')})",
+            "outText": f"硬體解碼 {vid_hz} FPS • 累計 {vid_cnt} 幀",
+            "next": [{"to": "v22_vision", "cond": "BGR/NV12 畫面", "active": vis_hz > 0}],
+        },
+        {
+            "id": "v22_vision", "code": "VN01", "stage": 1, "tint": "#a855f7",
+            "title": "👁️ V3 Vision",
+            "active": vis_hz > 0, "hz": vis_hz, "count": vis_cnt,
+            "status": f"{vis_ms}ms ANE • {lcr_txt}",
+            "inText": "288×512 RGB FP16 (CoreML ANE)",
+            "outText": f"深度開闊 {lcr_txt} • 路心 {float(v22.get('roadCenterX') or 0):+.2f} • 偵測 {len(v22.get('detections') or [])} 件",
+            "next": [
+                {"to": "v22_s1", "cond": "13類狀態/QTE", "active": s1_hz > 0},
+                {"to": "v22_wm", "cond": "z_wm 潛在特徵", "active": wm_hz > 0},
+            ],
+        },
+        {
+            "id": "v22_s1", "code": "S101", "stage": 1, "tint": "#38bdf8",
+            "title": "🎯 S1 狀態辨識",
+            "active": s1_hz > 0, "hz": s1_hz, "count": s1_cnt,
+            "status": f"{s1_zh}",
+            "inText": "Vision S1 13類 logits + 動作能量",
+            "outText": f"主狀態: {s1_zh} ({s1_state})\n活躍: {', '.join(v22.get('s1ActiveStates') or []) or '無'}",
+            "next": [
+                {"to": "v22_s2", "cond": "更新意圖步進", "active": s2_hz > 0},
+                {"to": "v22_qte", "cond": "QTE 觸發", "active": is_qte},
+                {"to": "v22_vlm", "cond": "選單協助", "active": is_vlm},
+            ],
+        },
+        # Stage 2: Intent & World Model
+        {
+            "id": "v22_s2", "code": "S201", "stage": 2, "tint": "#60a5fa",
+            "title": "🧭 S2 意圖規劃",
+            "active": s2_hz > 0, "hz": s2_hz, "count": s2_cnt,
+            "status": active_node,
+            "inText": f"目標: {goal}",
+            "outText": f"當前節點: {active_node} ({v22.get('intentProgress', '-')})",
+            "next": [{"to": "v22_wm", "cond": "Intent Embedding", "active": wm_hz > 0}],
+        },
+        {
+            "id": "v22_wm", "code": "WM01", "stage": 2, "tint": "#818cf8",
+            "title": "🧠 WorldModel V3",
+            "active": wm_hz > 0, "hz": wm_hz, "count": wm_cnt,
+            "status": f"{wm_ms}ms • 信心 {round(float(v22.get('actConf') or 0)*100)}%",
+            "inText": "32-Frame RoPE 因果記憶環 + Intent Embedding (ANE)",
+            "outText": f"ActConf={round(float(v22.get('actConf') or 0)*100)}% • Risk={round(float(v22.get('riskProbCal') or 0)*100)}% • OOD={round(float(v22.get('oodConf') or 0)*100)}%",
+            "next": [{"to": "v22_fsm", "cond": "策略動作 + Traj5", "active": fsm_hz > 0}],
+        },
+        {
+            "id": "v22_qte", "code": "QT01", "stage": 2, "tint": "#f472b6",
+            "title": "⚡ QTE 反射",
+            "active": is_qte, "hz": qte_hz, "count": qte_cnt,
+            "status": str(v22.get("s1QTE") or "待機"),
+            "inText": "Vision QTE-4 + DirectCV 粉紅/紅光偵測",
+            "outText": f"QTE: {v22.get('s1QTE', 'none')} ({round(float(v22.get('qteConfidence') or 0)*100)}%)",
+            "next": [{"to": "v22_fsm", "cond": "QTE 搶佔", "active": is_qte}],
+        },
+        {
+            "id": "v22_vlm", "code": "VL01", "stage": 2, "tint": "#4ade80",
+            "title": "📋 VLM 選單",
+            "active": is_vlm, "hz": vlm_hz, "count": vlm_cnt,
+            "status": "協助中" if is_vlm else "待機",
+            "inText": "選單 / 地圖狀態觸發",
+            "outText": f"需要 VLM 協助: {is_vlm}",
+            "next": [{"to": "v22_fsm", "cond": "選單指令", "active": is_vlm}],
+        },
+        # Stage 3: Arbitration & Branches
+        {
+            "id": "v22_fsm", "code": "FS01", "stage": 3, "tint": "#f97316",
+            "title": "🔀 S0 Hybrid FSM",
+            "active": fsm_hz > 0, "hz": fsm_hz, "count": fsm_cnt,
+            "status": fsm_ov,
+            "inText": "WorldModel Policy + S1 + S2 + LoopBreaker",
+            "outText": f"狀態: {fsm_ov}\n說明: {v22.get('explanationZh', '-')}",
+            "next": [
+                {"to": "v22_drv", "cond": "載具駕駛", "active": is_drv},
+                {"to": "v22_foot", "cond": "步行探索", "active": is_foot},
+                {"to": "v22_brake", "cond": "高風險急煞", "active": is_brk},
+            ],
+        },
+        {
+            "id": "v22_drv", "code": "BR01", "stage": 3, "tint": "#22c55e",
+            "title": "🚗 駕車分支",
+            "active": is_drv, "hz": drv_hz, "count": drv_cnt,
+            "status": "駕駛中" if is_drv else "待機",
+            "inText": "載具內狀態",
+            "outText": f"R2={act_c.get('r2', 0)} L2={act_c.get('l2', 0)}",
+            "next": [{"to": "v22_ls", "cond": "轉向", "active": is_drv}, {"to": "v22_tr", "cond": "油門煞車", "active": is_drv}],
+        },
+        {
+            "id": "v22_foot", "code": "BR02", "stage": 3, "tint": "#2dd4bf",
+            "title": "🚶 步行分支",
+            "active": is_foot, "hz": foot_hz, "count": foot_cnt,
+            "status": "執行中" if is_foot else "待機",
+            "inText": "步行 / 找車狀態",
+            "outText": f"節點: {active_node}",
+            "next": [{"to": "v22_ls", "cond": "移動", "active": is_foot}, {"to": "v22_rs", "cond": "視角", "active": is_foot}],
+        },
+        {
+            "id": "v22_brake", "code": "SF01", "stage": 3, "tint": "#ef4444",
+            "title": "🚨 安全急煞",
+            "active": is_brk, "hz": brk_hz, "count": brk_cnt,
+            "status": "攔截中" if is_brk else "安全",
+            "inText": f"Risk={round(float(v22.get('riskProbCal') or 0)*100)}% • Stuck={round(float(v22.get('stuckProb') or 0)*100)}%",
+            "outText": f"安全煞車: {is_brk} • 破迴圈: {v22.get('ruleLoopBreakerCount', 0)}次",
+            "next": [{"to": "v22_tr", "cond": "強制煞停", "active": is_brk}],
+        },
+        {
+            "id": "v22_hum", "code": "P0", "stage": 3, "tint": "#fbbf24",
+            "title": "🎮 人類接管",
+            "active": is_hum, "hz": hum_hz, "count": hum_cnt,
+            "status": "接管中" if is_hum else "待機",
+            "inText": "實體 DualSense 最高優先",
+            "outText": "人類操作直通 + DAgger 修正",
+            "next": [{"to": "v22_ls", "cond": "直通", "active": is_hum}],
+        },
+        # Stage 4: DualSense 60Hz Outputs
+        {
+            "id": "v22_ls", "code": "KY01", "stage": 4, "tint": "#22d3ee",
+            "title": "🕹️ 左搖桿 (L)",
+            "active": ls_hz > 0, "hz": ls_hz, "count": ls_cnt,
+            "status": f"X={round(float(act_c.get('lx') or 0)/32767, 2):+.2f} Y={round(float(act_c.get('ly') or 0)/32767, 2):+.2f}",
+            "inText": "FSM / 手把左搖桿", "outText": f"累計 {ls_cnt} 次 ({ls_hz} FPS)", "next": [],
+        },
+        {
+            "id": "v22_rs", "code": "KY02", "stage": 4, "tint": "#a855f7",
+            "title": "🕹️ 右搖桿 (R)",
+            "active": rs_hz > 0, "hz": rs_hz, "count": rs_cnt,
+            "status": f"X={round(float(act_c.get('rx') or 0)/32767, 2):+.2f} Y={round(float(act_c.get('ry') or 0)/32767, 2):+.2f}",
+            "inText": "視角控制", "outText": f"累計 {rs_cnt} 次 ({rs_hz} FPS)", "next": [],
+        },
+        {
+            "id": "v22_tr", "code": "KY03", "stage": 4, "tint": "#22c55e",
+            "title": "⚡ R2/L2 扳機",
+            "active": tr_hz > 0, "hz": tr_hz, "count": tr_cnt,
+            "status": f"R2={round(float(act_c.get('r2') or 0)/2.55)}% L2={round(float(act_c.get('l2') or 0)/2.55)}%",
+            "inText": "油門與煞車", "outText": f"累計 {tr_cnt} 次 ({tr_hz} FPS)", "next": [],
+        },
+        {
+            "id": "v22_bt", "code": "KY04", "stage": 4, "tint": "#facc15",
+            "title": "🔘 功能按鍵",
+            "active": bt_hz > 0, "hz": bt_hz, "count": bt_cnt,
+            "status": keys_str,
+            "inText": "10鍵策略與互動", "outText": f"按鍵: {keys_str} • 累計 {bt_cnt} 次", "next": [],
+        },
+    ]
+    model_ver = str(v22.get("modelVersion") or "V3-EgoMemory-RoPE")
+    return {
+        "mode": "v22",
+        "modelVersion": model_ver,
+        "isV3": bool(v22.get("isV3", True)),
+        "stageRegressionCount": int(v22.get("stageRegressionCount") or 0),
+        "activeRoute": f"{model_ver} ({s1_zh} → {fsm_ov})",
+        "v22Goal": goal,
+        "v22IntentIndex": int(v22.get("activeIntentIndex") or 0),
+        "v22IntentChain": v22.get("intentChain") or [],
+        "v22Progress": str(v22.get("intentProgress") or "-"),
+        "nodes": nodes,
+    }
+
+
 def _build_tree(d: Dict[str, Any]) -> Dict[str, Any]:
+    bs = d.get("blockStats") or {}
+    def _b(key: str) -> tuple[float, int]:
+        st = bs.get(key) or {}
+        return (round(float(st.get("hz") or 0.0), 1), int(st.get("count") or 0))
     tree = d.get("tree") or {}
     s1 = tree.get("s1") or {}
     s2 = tree.get("s2") or {}
@@ -414,7 +708,17 @@ def _build_tree(d: Dict[str, Any]) -> Dict[str, Any]:
             "next": [],
         },
     ]
-    return {"activeRoute": d.get("activeRoute", "-"), "nodes": nodes}
+    bmap = {
+        "in_video": "video", "cv_yolo": "yolo", "cv_depth": "depth3d", "cv_clip": "clip", "cv_vit": "vit",
+        "ai_vlm": "localVLM", "rt_jev": "localJev", "rt_qte": "qte", "rt_wd": "watchdog",
+        "br_drive": "br_driving", "br_foot": "br_onfoot", "br_menu": "br_menu", "br_reflex": "br_reflex",
+        "out_gate": "r2Gate", "out_pad": "arbiter",
+    }
+    for n in nodes:
+        hz, cnt = _b(bmap.get(n["id"], ""))
+        n["hz"] = hz
+        n["count"] = cnt
+    return {"mode": "v1", "activeRoute": d.get("activeRoute", "-"), "nodes": nodes}
 
 
 def _build_tuning_lite(d: Dict[str, Any]) -> Dict[str, Any]:
@@ -457,18 +761,33 @@ def _build_timeline_lite(d: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def _poll_upstream_loop() -> None:
-    global _cached_raw, _cached_ts
+    global _cached_raw, _cached_ts, _upstream_online
+    fail_streak = 0
     while True:
         try:
             assert _client is not None
             r = await _client.get(f"{UPSTREAM}/api/status", timeout=2.5)
             if r.status_code == 200:
                 data = r.json()
+                fail_streak = 0
+                _upstream_online = True
                 async with _cache_lock:
                     _cached_raw = data
                     _cached_ts = time.time()
+            else:
+                fail_streak += 1
         except Exception:
-            pass
+            fail_streak += 1
+        if fail_streak >= 3:
+            _upstream_online = False
+            async with _cache_lock:
+                _cached_raw = {
+                    "connected": False,
+                    "connecting": False,
+                    "aiRunning": False,
+                    "decisionSource": "💤 PS5 AI Studio App 未啟動（點「連線」自動背景喚醒）",
+                }
+                _cached_ts = time.time()
         await asyncio.sleep(0.8)
 
 
@@ -507,7 +826,16 @@ async def api_chain() -> JSONResponse:
 @app.get("/api/tree")
 async def api_tree() -> JSONResponse:
     async with _cache_lock:
-        payload = _build_tree(_cached_raw)
+        raw = dict(_cached_raw)
+    if raw.get("enginePreset") == "local-world-model-v2" and _client is not None:
+        try:
+            r = await _client.get(f"{UPSTREAM}/api/v22/status", timeout=1.2)
+            if r.status_code == 200:
+                payload = _build_v22_tree(raw, r.json())
+                return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+        except Exception:
+            pass
+    payload = _build_tree(raw)
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
@@ -601,6 +929,332 @@ async def api_depth_jpg() -> Response:
         return Response(content=b"", status_code=204, media_type="image/jpeg")
 
 
+@app.get("/api/v22/status")
+async def api_v22_status() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v22/status", timeout=1.8)
+        return Response(
+            content=r.content,
+            status_code=r.status_code,
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.get("/api/v22/depth.jpg")
+async def api_v22_depth_jpg() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v22/depth.jpg", timeout=1.5)
+        return Response(
+            content=r.content,
+            status_code=r.status_code,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception:
+        return Response(content=b"", status_code=204, media_type="image/jpeg")
+
+
+@app.get("/api/v22/semseg.jpg")
+async def api_v22_semseg_jpg() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v22/semseg.jpg", timeout=1.5)
+        return Response(
+            content=r.content,
+            status_code=r.status_code,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception:
+        return Response(content=b"", status_code=204, media_type="image/jpeg")
+
+
+@app.get("/api/frame.jpg")
+async def api_frame_jpg() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/frame.jpg", timeout=1.8)
+        return Response(
+            content=r.content,
+            status_code=r.status_code,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception:
+        return Response(content=b"", status_code=204, media_type="image/jpeg")
+
+
+@app.post("/api/v22/goal")
+async def api_v22_goal(request: Request) -> Response:
+    body = await request.body()
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v22/goal",
+            content=body,
+            headers={"Content-Type": "application/json"},
+            timeout=3.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.post("/api/v22/config")
+async def api_v22_config(request: Request) -> Response:
+    body = await request.body()
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v22/config",
+            content=body,
+            headers={"Content-Type": "application/json"},
+            timeout=3.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.post("/api/v22/record/start")
+async def api_v22_record_start() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v22/record/start",
+            content=b"{}",
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.post("/api/v22/record/stop")
+async def api_v22_record_stop() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v22/record/stop",
+            content=b"{}",
+            headers={"Content-Type": "application/json"},
+            timeout=8.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.get("/api/v22/rules")
+async def api_v22_rules_get() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v22/rules", timeout=2.5)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.post("/api/v22/rules")
+async def api_v22_rules_post(request: Request) -> Response:
+    body = await request.body()
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v22/rules",
+            content=body,
+            headers={"Content-Type": "application/json"},
+            timeout=3.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+def _sanitize_hard_example_payload(
+    *,
+    ground_truth_s1: str,
+    sub_label: str,
+    button: str,
+    lx: float,
+    ly: float,
+    r2: float,
+    l2: float,
+    note: str,
+) -> tuple[Dict[str, Any], Optional[str]]:
+    """Anti-poisoning guard (V3 Red-Team): prevent known bad VLM answers from entering labels.jsonl."""
+    btn = (button or "none").strip().lower()
+    gt = (ground_truth_s1 or "unknown").strip().lower()
+    sub = (sub_label or "manual_stuck_mark").strip().lower()
+    note_l = (note or "").lower()
+    guard_warning: Optional[str] = None
+
+    if "photo_mode" in sub and btn == "triangle":
+        btn = "circle"
+        guard_warning = "[PHOTO_MODE_GUARD] 攝影工坊不可標記 triangle，已自動修正為 circle"
+    if (gt == "map" or "map_menu" in sub or "wrong_menu" in sub) and btn == "dpad_right":
+        if not any(k in note_l for k in ("搜尋噴漆店", "找商店", "設定目的地", "search map")):
+            btn = "circle"
+            guard_warning = "[EXPLORE_MAP_EXIT_GUARD] 非搜尋地圖卡點不可標記 dpad_right，已自動修正為 circle"
+
+    expected_action: Dict[str, Any] = {
+        "button": btn,
+        "lx": round(float(lx), 3),
+        "ly": round(float(ly), 3),
+        "r2": round(float(r2), 3),
+        "l2": round(float(l2), 3),
+    }
+    return expected_action, guard_warning
+
+
+@app.post("/api/v3/hard_example")
+@app.post("/api/v22/hard_example")
+async def api_v3_hard_example(request: Request) -> JSONResponse:
+    """Capture clean raw /api/frame.jpg + correction instruction and append to v3_hard_examples/labels.jsonl."""
+    assert _client is not None
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            payload = {}
+    except Exception:
+        payload = {}
+
+    # 1. Fetch clean raw frame directly from upstream /api/frame.jpg (ZERO HUD overlay!)
+    try:
+        fr = await _client.get(f"{UPSTREAM}/api/frame.jpg", timeout=2.5)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"無法向 8766 取得乾淨原圖: {exc}"}, status_code=502)
+    if fr.status_code != 200 or not fr.content or len(fr.content) < 512 or not fr.content.startswith(b"\xff\xd8"):
+        return JSONResponse(
+            {"ok": False, "error": f"上游 /api/frame.jpg 無可用乾淨畫面 (HTTP {fr.status_code}, {len(fr.content)}B)"},
+            status_code=503,
+        )
+
+    # 2. Fetch live V3 status snapshot (best-effort)
+    status_snap: Dict[str, Any] = {}
+    try:
+        sr = await _client.get(f"{UPSTREAM}/api/v22/status", timeout=2.0)
+        if sr.status_code == 200:
+            status_snap = sr.json()
+    except Exception:
+        pass
+
+    now_utc = datetime.now(timezone.utc)
+    ts_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    s1_pred = str(status_snap.get("s1State") or "unknown")
+    gt_s1 = str(payload.get("groundTruthS1") or "").strip() or s1_pred
+    raw_sub = str(payload.get("subLabel") or "web_stuck_mark").strip()
+    sub_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_sub).strip("_")[:48] or "web_stuck_mark"
+    note = str(payload.get("note") or payload.get("correctionInstruction") or "").strip()
+    if not note:
+        note = f"Web Debug 手動標記卡點 (階段={status_snap.get('activeIntentNode', '-')}, S1={s1_pred}→{gt_s1})"
+
+    button = str(payload.get("button") or "none").strip().lower()
+    lx = float(payload.get("lx") or 0.0)
+    ly = float(payload.get("ly") or 0.0)
+    r2 = float(payload.get("r2") or 0.0)
+    l2 = float(payload.get("l2") or 0.0)
+    if button == "r2_drive":
+        button = "none"
+        r2 = max(r2, 0.72)
+        l2 = 0.0
+    elif button == "l2_brake":
+        button = "none"
+        r2 = 0.0
+        l2 = max(l2, 0.75)
+
+    expected_action, guard_warning = _sanitize_hard_example_payload(
+        ground_truth_s1=gt_s1,
+        sub_label=sub_slug,
+        button=button,
+        lx=lx,
+        ly=ly,
+        r2=r2,
+        l2=l2,
+        note=note,
+    )
+    if guard_warning:
+        note = f"{note} | {guard_warning}"
+
+    # Extract key S1 probabilities if available
+    s1_probs = status_snap.get("s1StateProbs13") or []
+    s1_names = status_snap.get("s1StateNames13") or []
+    s1_probs_key: Dict[str, float] = {}
+    if isinstance(s1_probs, list) and isinstance(s1_names, list) and len(s1_probs) == len(s1_names):
+        for nm, pr in zip(s1_names, s1_probs):
+            try:
+                p_val = float(pr)
+                if p_val >= 0.08 or nm in (s1_pred, gt_s1):
+                    s1_probs_key[str(nm)] = round(p_val, 4)
+            except Exception:
+                pass
+
+    act_c = status_snap.get("actCont") or {}
+    raw_model_action = {
+        "activeKeys": act_c.get("activeKeys") or [],
+        "lx": round(float(act_c.get("lx") or 0) / 32767.0, 3),
+        "ly": round(float(act_c.get("ly") or 0) / 32767.0, 3),
+        "r2": round(float(act_c.get("r2") or 0) / 255.0, 3),
+        "l2": round(float(act_c.get("l2") or 0) / 255.0, 3),
+        "fsmOverride": str(status_snap.get("fsmOverride") or ""),
+    }
+
+    HARD_EXAMPLES_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+    frame_filename = f"{ts_file}_web_{sub_slug}.jpg"
+    frame_abs_path = HARD_EXAMPLES_FRAMES_DIR / frame_filename
+    frame_abs_path.write_bytes(fr.content)
+
+    minimap_vis = payload.get("minimapVisible")
+    if minimap_vis is None:
+        minimap_vis = gt_s1 not in ("menu", "map", "loading", "cutscene")
+
+    record: Dict[str, Any] = {
+        "timestamp": ts_iso,
+        "imagePath": f"frames/{frame_filename}",
+        "source": "web_debug_manual",
+        "verified": True,
+        "s1Predicted": s1_pred,
+        "s1ProbsKey": s1_probs_key,
+        "groundTruthS1": gt_s1,
+        "subLabel": sub_slug,
+        "minimapVisible": bool(minimap_vis),
+        "expectedAction": expected_action,
+        "rawVlmAction": str(payload.get("rawVlmAction") or ""),
+        "rawModelAction": raw_model_action,
+        "workaroundRule": str(payload.get("workaroundRule") or "v3_manual_stuck_tag"),
+        "sampleWeight": float(payload.get("sampleWeight") or 6.0),
+        "note": note,
+        "modelVersion": str(status_snap.get("modelVersion") or "V3-EgoMemory-RoPE"),
+        "isV3": bool(status_snap.get("isV3", True)),
+        "activeIntentNode": str(payload.get("stageId") or status_snap.get("activeIntentNode") or ""),
+        "stageRegressionCount": int(status_snap.get("stageRegressionCount") or 0),
+    }
+
+    HARD_EXAMPLES_LABELS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with HARD_EXAMPLES_LABELS_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "imagePath": record["imagePath"],
+            "frameBytes": len(fr.content),
+            "labelsPath": str(HARD_EXAMPLES_LABELS_PATH),
+            "guardWarning": guard_warning,
+            "record": record,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/status")
 async def api_status_compat() -> JSONResponse:
     async with _cache_lock:
@@ -612,13 +1266,40 @@ async def api_status_compat() -> JSONResponse:
 async def api_action(request: Request) -> Response:
     body = await request.body()
     assert _client is not None
+    action_name = ""
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+        action_name = str(parsed.get("action") or "")
+    except Exception:
+        pass
+
+    # If PS5 AI Studio.app is closed when the user taps Connect / Start AI on Web, auto-launch it hidden in background!
+    did_launch = False
+    if not _upstream_online or action_name in ("connect", "start_ai", "toggle_ai", "wake_connect"):
+        ok, did_launch = await _ensure_upstream_app_running(timeout_sec=10.0)
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "error": "無法自動啟動 PS5 AI Studio.app（Port 8766 無回應）"},
+                status_code=502,
+            )
+
     try:
         r = await _client.post(
             f"{UPSTREAM}/api/action",
             content=body,
             headers={"Content-Type": "application/json"},
-            timeout=5.0,
+            timeout=6.0,
         )
+        # Ensure live V2.2 preview & web streaming are enabled when auto-launched from Web!
+        if did_launch and action_name in ("connect", "start_ai", "toggle_ai"):
+            try:
+                await _client.post(
+                    f"{UPSTREAM}/api/action",
+                    json={"action": "set_fsd_hud", "enabled": True},
+                    timeout=2.5,
+                )
+            except Exception:
+                pass
         return Response(content=r.content, status_code=r.status_code, media_type="application/json")
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
@@ -830,7 +1511,7 @@ input{background:#0a111f;color:#fff;border:1px solid #334155;border-radius:8px;p
 
 .tabs{
   position:sticky;top:6px;z-index:40;
-  display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;
   background:rgba(13,20,34,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
   border:1px solid #24344f;border-radius:11px;padding:5px;margin-bottom:8px;
   box-shadow:0 6px 18px rgba(0,0,0,.38);
@@ -845,7 +1526,10 @@ input{background:#0a111f;color:#fff;border:1px solid #334155;border-radius:8px;p
 .tab .tico{font-size:14px;line-height:1;}
 .tab .tlbl{line-height:1.1;}
 @media(max-width:767px){
-  .wrap{padding:8px 8px calc(76px + env(safe-area-inset-bottom));}
+  .wrap{padding:6px 7px calc(68px + env(safe-area-inset-bottom));}
+  .desk-only{display:none !important;}
+  .bar{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:5px 6px;margin-bottom:6px;}
+  .bar button{width:100%;padding:7px 8px;font-size:12.5px;}
   .tabs{
     position:fixed;top:auto;left:0;right:0;bottom:0;z-index:50;
     margin:0;border-radius:0;border:0;border-top:1px solid #24344f;
@@ -859,37 +1543,57 @@ input{background:#0a111f;color:#fff;border:1px solid #334155;border-radius:8px;p
 .panel{display:none;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px;}
 .panel.active{display:block;}
 
-/* Complete Authentic DualSense Remote Controller */
-.ds-pad{background:linear-gradient(180deg,#121b2e,#0b1220);border:1px solid #263756;border-radius:16px;padding:12px;display:flex;flex-direction:column;gap:10px;transition:opacity .18s;user-select:none;-webkit-user-select:none;}
-.ds-pad.locked{opacity:.38;pointer-events:none;}
-.ds-shoulders{display:grid;grid-template-columns:1fr 1fr 1.6fr 1fr 1fr;gap:6px;align-items:stretch;}
-.ds-btn{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:1px;padding:10px 6px;font-size:12.5px;font-weight:800;color:#e2e8f0;background:#1a253b;border:1px solid #32466a;border-radius:10px;touch-action:none;cursor:pointer;transition:transform .08s,background .1s,border-color .1s,box-shadow .1s;}
-.ds-btn small{font-size:9px;font-weight:700;color:#94a3b8;}
-.ds-btn.trig{border-radius:12px 12px 6px 6px;background:#1e293b;}
-.ds-btn.touchpad{background:linear-gradient(180deg,#1b2842,#121c30);border:1.5px solid #3b527a;font-size:11px;letter-spacing:.4px;}
+/* Ultra-Compact Mobile-Ready DualSense Remote Controller (Always Unlocked!) */
+.ds-pad{background:linear-gradient(180deg,#121b2e,#0b1220);border:1px solid #263756;border-radius:12px;padding:7px 8px;display:flex;flex-direction:column;gap:6px;user-select:none;-webkit-user-select:none;}
+.ds-shoulders{display:grid;grid-template-columns:1fr 1fr 1.4fr 1fr 1fr;gap:5px;align-items:stretch;}
+.ds-btn{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:0;padding:5px 4px;font-size:11.5px;font-weight:800;color:#e2e8f0;background:#1a253b;border:1px solid #32466a;border-radius:8px;touch-action:none;cursor:pointer;transition:transform .08s,background .1s,border-color .1s,box-shadow .1s;}
+.ds-btn small{font-size:8.5px;font-weight:700;color:#94a3b8;line-height:1;}
+.ds-btn.trig{border-radius:9px 9px 5px 5px;background:#1e293b;}
+.ds-btn.touchpad{background:linear-gradient(180deg,#1b2842,#121c30);border:1.5px solid #3b527a;font-size:10px;letter-spacing:.3px;}
 .ds-btn.holding{background:#2563eb;border-color:var(--cyan);color:#fff;box-shadow:0 0 10px rgba(34,211,238,.55);transform:scale(.95);}
 .ds-btn.live-on:not(.holding){background:rgba(34,197,94,.28);border-color:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.45);}
-.ds-main{display:grid;grid-template-columns:minmax(0,1fr) minmax(112px,.72fr) minmax(0,1fr);gap:10px;align-items:center;}
-.ds-dpad,.ds-face{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,44px);gap:4px;max-width:172px;width:100%;margin:0 auto;}
-.ds-dpad .ds-btn{padding:0;font-size:15px;border-radius:8px;}
-.ds-face .ds-btn{padding:0;font-size:17px;border-radius:999px;}
-.ds-dpad-mid{background:#0f172a;border:1px solid #1e2d48;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:9px;color:#475569;font-weight:800;}
-.ds-center-col{display:flex;flex-direction:column;gap:6px;align-items:stretch;}
-.ds-sys-row{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
-.ds-btn.ps-home{border-radius:999px;padding:8px 10px;font-size:12px;background:#17223a;border-color:#60a5fa;color:#93c5fd;}
-.ds-sticks{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding-top:6px;border-top:1px dashed #243554;}
-.ds-stick-wrap{display:flex;flex-direction:column;align-items:center;gap:6px;}
-.ds-stick-zone{width:118px;height:118px;border-radius:999px;position:relative;background:radial-gradient(circle,#17233b 0%,#0b1220 75%);border:2px solid #32466a;touch-action:none;cursor:grab;box-shadow:inset 0 0 18px rgba(0,0,0,.6);}
-.ds-stick-zone.active{border-color:var(--cyan);box-shadow:0 0 12px rgba(34,211,238,.35),inset 0 0 18px rgba(0,0,0,.6);}
+.ds-main{display:grid;grid-template-columns:minmax(0,1fr) minmax(92px,.72fr) minmax(0,1fr);gap:6px;align-items:center;}
+.ds-dpad,.ds-face{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,32px);gap:3px;max-width:136px;width:100%;margin:0 auto;}
+.ds-dpad .ds-btn{padding:0;font-size:13px;border-radius:7px;}
+.ds-face .ds-btn{padding:0;font-size:14.5px;border-radius:999px;}
+.ds-dpad-mid{background:#0f172a;border:1px solid #1e2d48;border-radius:7px;display:flex;align-items:center;justify-content:center;font-size:8px;color:#475569;font-weight:800;}
+.ds-center-col{display:flex;flex-direction:column;gap:4px;align-items:stretch;}
+.ds-sys-row{display:grid;grid-template-columns:1fr 1fr;gap:4px;}
+.ds-btn.ps-home{border-radius:999px;padding:4px 6px;font-size:10.5px;background:#17223a;border-color:#60a5fa;color:#93c5fd;}
+.ds-sticks{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:4px;border-top:1px dashed #243554;}
+.ds-stick-wrap{display:flex;align-items:center;justify-content:center;gap:8px;}
+.ds-stick-zone{width:82px;height:82px;border-radius:999px;position:relative;background:radial-gradient(circle,#17233b 0%,#0b1220 75%);border:2px solid #32466a;touch-action:none;cursor:grab;box-shadow:inset 0 0 14px rgba(0,0,0,.6);flex-shrink:0;}
+.ds-stick-zone.active{border-color:var(--cyan);box-shadow:0 0 10px rgba(34,211,238,.35),inset 0 0 14px rgba(0,0,0,.6);}
 .ds-stick-ch,.ds-stick-cv{position:absolute;background:rgba(148,163,184,.16);pointer-events:none;}
-.ds-stick-ch{left:10px;right:10px;top:50%;height:1px;}
-.ds-stick-cv{top:10px;bottom:10px;left:50%;width:1px;}
-.ds-stick-knob{position:absolute;left:50%;top:50%;width:42px;height:42px;margin:-21px 0 0 -21px;border-radius:999px;pointer-events:none;background:radial-gradient(circle at 35% 30%,#475569,#1e293b);border:2px solid #94a3b8;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;color:#f8fafc;box-shadow:0 4px 10px rgba(0,0,0,.55);}
+.ds-stick-ch{left:8px;right:8px;top:50%;height:1px;}
+.ds-stick-cv{top:8px;bottom:8px;left:50%;width:1px;}
+.ds-stick-knob{position:absolute;left:50%;top:50%;width:32px;height:32px;margin:-16px 0 0 -16px;border-radius:999px;pointer-events:none;background:radial-gradient(circle at 35% 30%,#475569,#1e293b);border:2px solid #94a3b8;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#f8fafc;box-shadow:0 3px 8px rgba(0,0,0,.55);}
 .ds-stick-zone.active .ds-stick-knob{border-color:var(--cyan);background:radial-gradient(circle at 35% 30%,#2563eb,#1e3a8a);}
-.ds-stick-bar{display:flex;align-items:center;gap:6px;justify-content:center;}
+.ds-stick-bar{display:flex;flex-direction:column;align-items:center;gap:3px;}
 @media(max-width:640px){
-  .ds-shoulders{grid-template-columns:repeat(2,1fr);}
-  .ds-btn.touchpad{grid-column:1 / -1;order:3;}
+  .ds-shoulders{grid-template-columns:1fr 1fr 1.2fr 1fr 1fr;gap:3px;}
+  .ds-btn small{display:none;}
+  .ds-stick-zone{width:76px;height:76px;}
+  .ds-stick-knob{width:28px;height:28px;margin:-14px 0 0 -14px;}
+  .ds-dpad,.ds-face{grid-template-rows:repeat(3,30px);}
+}
+
+/* Compact Glowing Decision Tree Tiles (with Live FPS + Count) */
+.dt-stage{background:#0b1220;border:1px solid #1e2d48;border-radius:9px;padding:6px 8px;margin-bottom:6px;}
+.dt-shd{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;font-size:10.5px;font-weight:800;}
+.dt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(138px,1fr));gap:5px;}
+@media(max-width:560px){.dt-grid{grid-template-columns:repeat(2,minmax(0,1fr));}}
+.dt-tile{position:relative;background:#0e172a;border:1px solid #1e293b;border-radius:8px;padding:5px 7px;cursor:pointer;transition:border-color .14s,box-shadow .14s,opacity .14s;opacity:.52;}
+.dt-tile.on{opacity:1;border-color:var(--ntint,#22d3ee);background:linear-gradient(180deg,rgba(18,32,56,.96),rgba(11,18,32,.98));box-shadow:0 0 12px -4px var(--ntint,#22d3ee),inset 0 0 0 1px rgba(255,255,255,.04);}
+.dt-tile.sel{box-shadow:0 0 0 2px #fde047;}
+.dt-top{display:flex;align-items:center;gap:4px;font-size:11px;font-weight:800;color:#f1f5f9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.dt-led{width:7px;height:7px;border-radius:999px;background:#334155;flex-shrink:0;}
+.dt-tile.on .dt-led{background:var(--ntint,#4ade80);box-shadow:0 0 7px var(--ntint,#4ade80);}
+.dt-metrics{display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:3px;font-family:ui-monospace,monospace;font-size:9.5px;}
+.dt-fps{padding:1px 5px;border-radius:4px;background:#070c17;color:#64748b;font-weight:800;}
+.dt-tile.on .dt-fps{background:rgba(34,197,94,.18);color:#4ade80;}
+.dt-cnt{color:#94a3b8;}
+.dt-st{font-family:ui-monospace,monospace;font-size:9.5px;color:#cbd5e1;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
   .ds-main{grid-template-columns:1fr 1fr;}
   .ds-center-col{grid-column:1 / -1;order:3;}
   .ds-stick-zone{width:104px;height:104px;}
@@ -967,157 +1671,320 @@ input{background:#0a111f;color:#fff;border:1px solid #334155;border-radius:8px;p
 .hist{border-bottom:1px solid var(--bd);padding:7px 0;}
 .hist:last-child{border-bottom:none;}
 video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#000;}
+
+/* Unified All-Models Visual Dashboard (Tab 1) */
+.m-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:linear-gradient(180deg,#121c31,#0b1220);border:1px solid rgba(56,189,248,.30);border-radius:10px;padding:7px 10px;}
+.m-grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;}
+@media(max-width:860px){.m-grid3{grid-template-columns:1fr;}}
+.m-card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;min-width:0;}
+.m-ctitle{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;font-weight:800;color:var(--cyan);}
+.m-imgbox{position:relative;width:100%;aspect-ratio:16/10;border-radius:8px;background:#050914;border:1px solid #1e293b;overflow:hidden;display:flex;align-items:center;justify-content:center;}
+.m-imgbox img,.m-imgbox canvas{width:100%;height:100%;object-fit:contain;display:block;}
+.m-ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-family:ui-monospace,monospace;font-size:10.5px;color:#64748b;text-align:center;padding:8px;}
+.m-bars{display:flex;flex-direction:column;gap:4px;}
+.m-brow{display:grid;grid-template-columns:58px 1fr 40px;align-items:center;gap:6px;font-family:ui-monospace,monospace;font-size:10.5px;}
+.m-btrack{height:8px;border-radius:999px;background:#0a111f;border:1px solid #1e293b;overflow:hidden;}
+.m-bfill{height:100%;border-radius:999px;transition:width .16s ease;}
+.sem-leg{display:flex;flex-wrap:wrap;gap:5px;font-size:9.5px;color:#cbd5e1;font-family:ui-monospace,monospace;}
+.sem-chip{display:inline-flex;align-items:center;gap:3px;padding:1px 5px;border-radius:4px;background:#0b1220;border:1px solid #1e293b;}
+.sem-sw{width:7px;height:7px;border-radius:2px;display:inline-block;}
+.s1-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:5px;}
+.s1-cell{background:#0b1220;border:1px solid #1e293b;border-radius:7px;padding:5px 7px;display:flex;flex-direction:column;gap:3px;transition:border-color .15s,background .15s;}
+.s1-cell.on{border-color:#22c55e;background:rgba(34,197,94,.14);}
+.s1-cell.warn{border-color:#f97316;background:rgba(249,115,22,.16);}
+.s1-top{display:flex;justify-content:space-between;align-items:center;font-size:10.5px;font-weight:700;}
+.s0-split{display:grid;grid-template-columns:1.15fr 1fr;gap:8px;}
+@media(max-width:760px){.s0-split{grid-template-columns:1fr;}}
+.stick-pair{display:flex;align-items:center;justify-content:space-around;gap:8px;padding:4px 0;}
+.stick-scope{position:relative;width:68px;height:68px;border-radius:999px;background:#070c17;border:1.5px solid #334155;}
+.stick-scope::before{content:'';position:absolute;left:50%;top:4px;bottom:4px;width:1px;background:#1e293b;}
+.stick-scope::after{content:'';position:absolute;top:50%;left:4px;right:4px;height:1px;background:#1e293b;}
+.stick-dot{position:absolute;left:50%;top:50%;width:12px;height:12px;border-radius:999px;background:#22d3ee;box-shadow:0 0 8px #22d3ee;transform:translate(-50%,-50%);transition:left .08s,top .08s;}
+.btn10-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;}
+.btn10-cell{background:#0b1220;border:1px solid #1e293b;border-radius:6px;padding:3px 4px;text-align:center;font-family:ui-monospace,monospace;font-size:9.5px;}
+.btn10-cell.on{border-color:#4ade80;background:rgba(74,222,128,.18);color:#dcfce7;font-weight:800;}
+.s2-strip{display:flex;flex-wrap:wrap;align-items:center;gap:5px;}
+.s2-node{padding:4px 8px;border-radius:7px;background:#0b1220;border:1px solid #1e293b;font-size:11px;color:#94a3b8;font-weight:700;}
+.s2-node.done{border-color:rgba(34,211,238,.45);color:#67e8f9;background:rgba(34,211,238,.10);}
+.s2-node.active{border-color:#22c55e;color:#dcfce7;background:rgba(34,197,94,.20);box-shadow:0 0 10px -4px #22c55e;}
+.v3-bar-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;}
+.v3-stage6-wrap{display:flex;flex-direction:column;gap:6px;}
+.v3-stage6-track{height:8px;border-radius:999px;background:#0a111f;border:1px solid #1e2d48;overflow:hidden;}
+.v3-stage6-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#22d3ee,#22c55e);transition:width .25s ease;}
+.v3-stage6-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px;}
+@media(max-width:760px){.v3-stage6-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}
+.v3-st6{background:#0a111f;border:1px solid #1e293b;border-radius:7px;padding:5px 6px;display:flex;flex-direction:column;gap:2px;font-size:10.5px;color:#94a3b8;}
+.v3-st6.done{border-color:rgba(34,211,238,.55);background:rgba(34,211,238,.12);color:#67e8f9;}
+.v3-st6.active{border-color:#22c55e;background:rgba(34,197,94,.20);color:#dcfce7;box-shadow:0 0 10px -4px #22c55e;}
+.v3-st6-idx{font-family:ui-monospace,monospace;font-size:9.5px;font-weight:900;opacity:.85;}
+.v3-st6-name{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.v3-ctrl-btn{padding:4px 9px;font-size:11px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#cbd5e1;font-weight:800;}
+.v3-ctrl-btn.on{background:#0c4a6e;border-color:#38bdf8;color:#e0f2fe;}
+.v3-ctrl-btn.rec-on{background:#7f1d1d;border-color:#ef4444;color:#fee2e2;box-shadow:0 0 10px -3px #ef4444;}
+.v3-ctrl-btn.tag-btn{background:#581c87;border-color:#c084fc;color:#f3e8ff;}
+select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-radius:7px;padding:4px 7px;font-size:11.5px;font-weight:700;}
+.xpu-mstrip{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;padding:7px 9px;border-radius:9px;background:#0b1324;border:1px solid #1e2d48;}
+.xpu-mchip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:#111c33;border:1px solid #2a3d60;font-family:ui-monospace,monospace;font-size:10.5px;color:#e2e8f0;}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="bar">
-    <span class="pill" id="pConn">⚪ 連線中</span>
-    <span class="pill mono" id="pFps">0 FPS</span>
-    <span class="pill" id="pBranch">待命</span>
-    <span class="pill mono" id="pHud">HP - • ★0</span>
-    <div class="spacer"></div>
-    <button id="bFsd" onclick="toggleFsdHud()">🗺️ 環境模擬</button>
-    <button id="bAr" onclick="toggleVideoAr()">🎨 畫面疊層</button>
-    <button id="bMode" class="on" onclick="toggleMode()">⚡ H.264 60fps</button>
-    <button id="bVis" onclick="toggleVideo()">👁 隱藏畫面</button>
+    <span class="pill desk-only" id="pConn">⚪ 連線中</span>
+    <span class="pill mono desk-only" id="pFps">0 FPS</span>
+    <span class="pill desk-only" id="pBranch">待命</span>
+    <span class="pill mono desk-only" id="pHud">HP - • ★0</span>
+    <div class="spacer desk-only"></div>
+    <button class="desk-only" id="bFsd" onclick="toggleFsdHud()">👁️ 模型預覽</button>
+    <button class="desk-only" id="bAr" onclick="toggleVideoAr()" style="display:none;">🎨 畫面疊層</button>
+    <button class="on desk-only" id="bMode" onclick="toggleMode()">⚡ H.264 60fps</button>
+    <button class="desk-only" id="bVis" onclick="toggleVideo()">👁 隱藏畫面</button>
     <button id="bConn" class="ok" onclick="act(lite.connected?'disconnect':'connect')">⚡ 連線</button>
-    <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ AI</button>
+    <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ 開始 AI</button>
   </div>
 
   <nav class="tabs" aria-label="主導覽列">
-    <button class="tab on" data-t="tree" onclick="setTab('tree')"><span class="tico">🌳</span><span class="tlbl">決策樹</span></button>
-    <button class="tab" data-t="chain" onclick="setTab('chain')"><span class="tico">🧭</span><span class="tlbl">意圖鏈</span></button>
+    <button class="tab on" data-t="models" onclick="setTab('models')"><span class="tico">📊</span><span class="tlbl">模型輸出</span></button>
+    <button class="tab" data-t="tree" onclick="setTab('tree')"><span class="tico">🌳</span><span class="tlbl">決策與意圖</span></button>
     <button class="tab" data-t="xpu" onclick="setTab('xpu')"><span class="tico">⚡</span><span class="tlbl">xPU佔用</span></button>
     <button class="tab" data-t="pad" onclick="setTab('pad')"><span class="tico">🎮</span><span class="tlbl">手把</span></button>
-    <button class="tab" data-t="tuning" onclick="setTab('tuning')"><span class="tico">🧪</span><span class="tlbl">AI調適</span></button>
-    <button class="tab" data-t="tl" onclick="setTab('tl')"><span class="tico">📜</span><span class="tlbl">時間軸</span></button>
   </nav>
 
-  <div class="hero-grid">
+  <div class="hero-grid" style="margin-bottom:6px;">
     <div class="media-col">
       <div class="vbox" id="vbox">
-        <span class="vbadge" id="vBadge">連線串流中...</span>
+        <span class="vbadge desk-only" id="vBadge">連線串流中...</span>
         <canvas id="cVideo"></canvas>
         <img id="iVideo" alt="PS5">
         <canvas id="cFsdHud"></canvas>
       </div>
-
-      <!-- Full-width BEV Map (±3m @ 25cm/cell | 12m Memory | Road=Blank, Water=LtBlue, Obs=Red, Objects Overwrite, Green Nav, Bottom Control Sliders) -->
-      <div class="full-card" id="bevCard">
-        <div class="fc-hd">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <span class="sp-tag" style="background:#22c55e;color:#052e16;margin-right:0;">🟩 BEV ±3m (25cm/格)</span>
-            <b id="spGyro" style="color:#e0f2fe;">🧭 0°</b>
-            <span class="mono" id="spFsdInfo" style="color:#34d399;font-size:10.5px;">記憶 12m • 待命</span>
-          </div>
-          <div class="bev-legend" id="bevLegend">
-            <span class="bev-pill" id="hlRoad" onclick="toggleBevLayer('road')" style="border-color:#60a5fa;color:#bae6fd;"><span class="bev-dot" style="background:#60c8ff;"></span>🌊 水</span>
-            <span class="bev-pill" id="hlObs" onclick="toggleBevLayer('obs')" style="border-color:#ef4444;color:#fecaca;"><span class="bev-dot" style="background:#ef4444;"></span>🟥 障礙 <b id="cntObs">0</b></span>
-            <span class="bev-pill" id="hlCar" onclick="toggleBevLayer('car')" style="border-color:#38bdf8;color:#7dd3fc;"><span class="bev-dot" style="background:#38bdf8;"></span>🚗 車 <b id="cntCar">0</b></span>
-            <span class="bev-pill" id="hlPerson" onclick="toggleBevLayer('person')" style="border-color:#facc15;color:#fef08a;"><span class="bev-dot" style="background:#facc15;border-radius:999px;"></span>🚶 人/警 <b id="cntPerson">0</b></span>
-          </div>
-        </div>
-        <canvas id="cSideBev" style="width:100%;height:300px;border-radius:8px;background:#0b0f17;border:1px solid #1e293b;display:block;"></canvas>
-        <!-- Bottom Driving Control Signal Sliders Bar (轉向左右 / 油門 / 煞車 / 轉向重合度) -->
-        <div id="bevControlSliders" style="display:grid;grid-template-columns:1.35fr 1fr 1fr 0.9fr;gap:10px;margin-top:8px;padding:8px 10px;border-radius:8px;background:#0b1220;border:1px solid #1e293b;font-family:ui-monospace,monospace;">
-          <div>
-            <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#e2e8f0;margin-bottom:4px;"><span>轉向 L ◄─|─► R</span><b id="slSteerVal" style="color:#38bdf8;">+0.00</b></div>
-            <div style="position:relative;height:12px;background:#1e293b;border-radius:999px;overflow:hidden;">
-              <div style="position:absolute;left:50%;top:0;bottom:0;width:2px;background:#94a3b8;transform:translateX(-1px);"></div>
-              <div id="slSteerFill" style="position:absolute;top:2px;bottom:2px;left:50%;width:0%;background:#38bdf8;border-radius:999px;"></div>
-              <div id="slSteerThumb" style="position:absolute;top:1px;left:50%;width:10px;height:10px;background:#fff;border-radius:999px;transform:translateX(-5px);"></div>
-            </div>
-          </div>
-          <div>
-            <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#86efac;margin-bottom:4px;"><span>油門 (R2)</span><b id="slThrVal">0%</b></div>
-            <div style="position:relative;height:12px;background:#1e293b;border-radius:999px;overflow:hidden;">
-              <div id="slThrFill" style="height:100%;width:0%;background:#22c55e;border-radius:999px;"></div>
-            </div>
-          </div>
-          <div>
-            <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#fca5a5;margin-bottom:4px;"><span>煞車 (L2)</span><b id="slBrkVal">0%</b></div>
-            <div style="position:relative;height:12px;background:#1e293b;border-radius:999px;overflow:hidden;">
-              <div id="slBrkFill" style="height:100%;width:0%;background:#ef4444;border-radius:999px;"></div>
-            </div>
-          </div>
-          <div>
-            <div style="display:flex;justify-content:space-between;font-size:10.5px;color:#4ade80;margin-bottom:4px;"><span>轉向↔目標</span><b id="slAlignVal">100%</b></div>
-            <div style="position:relative;height:12px;background:#1e293b;border-radius:999px;overflow:hidden;">
-              <div id="slAlignFill" style="height:100%;width:100%;background:#22ff66;border-radius:999px;"></div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Full-width Depth 4Hz+GPU (Exact same width as Game Video!) -->
-      <div class="full-card" id="depthCard">
-        <div class="fc-hd">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <span class="sp-tag" style="background:#34d399;margin-right:0;">🧱 Depth 4Hz+GPU</span>
-            <span class="mono" id="depthFpsBadge" style="color:#34d399;font-size:10.5px;font-weight:800;">-- FPS</span>
-            <span class="mono" style="color:#94a3b8;font-size:10.5px;">4Hz ANE 錨點 ＋ Metal GPU 60fps 融合補幀</span>
-          </div>
-          <button id="btnToggleDepth" onclick="toggleWebDepth()" style="padding:2px 8px;font-size:10.5px;">關</button>
-        </div>
-        <div class="depth-full-box">
-          <img id="iDepth" alt="Depth 4Hz+GPU" style="width:100%;height:100%;object-fit:contain;display:none;">
-          <span id="depthPlaceholder" class="mono" style="color:#64748b;font-size:11px;">🧱 等待 Depth 4Hz+GPU...</span>
-        </div>
-      </div>
     </div>
+  </div>
 
-    <div class="side-perc" id="sidePerc">
-      <div class="sp-hd"><span>🎛️ ANE 視覺感知輸出 (CLIP / ViT / 目標鎖定)</span><span class="mono" id="spLat" style="color:var(--mut);">-</span></div>
-      <div class="sp-grid">
-        <div class="sp-row">
-          <div><span class="sp-tag" style="background:#22d3ee;">CLIP-S0</span><b id="spClipTop" style="color:#e0f2fe;">待命</b></div>
-          <div class="mono" id="spClipTiles" style="color:var(--mut);font-size:10px;">5切片: -</div>
+  <!-- TAB 1 (DEFAULT): UNIFIED ALL-MODEL OUTPUT VISUALIZER (FLUSH DIRECTLY INTO DEPTH!) -->
+  <div class="panel active" id="p-models" style="padding:0;background:transparent;border:none;">
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <!-- V3 ALL-MODEL VISUALIZATION -->
+      <div id="v22Panel" style="display:flex;flex-direction:column;gap:8px;">
+        <!-- Row 0: V3 Identity + Single-CoT Controls + Recording + 6-Stage Progress -->
+        <div class="m-head" style="flex-direction:column;align-items:stretch;gap:7px;">
+          <div class="v3-bar-row">
+            <span class="pill mono" id="mEngineBadge" style="background:#172554;border:1px solid #38bdf8;color:#7dd3fc;font-weight:900;">🧠 V3-EgoMemory-RoPE</span>
+            <span class="pill mono" id="mIsV3Badge" style="background:#14532d;border:1px solid #22c55e;color:#dcfce7;font-weight:800;">isV3: true</span>
+            <span class="pill mono" id="mRunState" style="color:#94a3b8;">⚪ V3 模型待命中</span>
+            <span class="pill mono" id="mLatPill" style="color:#bae6fd;">Vision -ms • WM -ms</span>
+            <span class="pill mono" id="mRegressBadge" style="margin-left:auto;background:#0f172a;border:1px solid #22c55e;color:#86efac;font-weight:800;">🔄 意圖倒退: 0 次</span>
+          </div>
+
+          <!-- 6-Stage Steal-to-Sell Progress Bar -->
+          <div class="v3-stage6-wrap">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">
+              <span style="color:#67e8f9;font-weight:800;">🏁 V3 6 階段任務進度（找車→貼近→上車/勾鎖/點火→設地圖點→開車→賣車）</span>
+              <span class="mono" id="v3Stage6Summary" style="color:#fde047;font-size:10.5px;">階段 1/6 • 0%</span>
+            </div>
+            <div class="v3-stage6-track"><div class="v3-stage6-fill" id="v3Stage6Fill" style="width:16.7%;"></div></div>
+            <div class="v3-stage6-grid" id="v3Stage6Grid"></div>
+          </div>
+
+          <!-- Single-CoT Switches & Data Collection Recording -->
+          <div class="v3-bar-row" style="padding-top:4px;border-top:1px dashed #243554;">
+            <span class="mono" style="color:#94a3b8;font-size:10.5px;font-weight:800;">🎛️ 單一思維鏈控制：</span>
+            <button class="v3-ctrl-btn on" id="btnCfgVlmAssist" onclick="toggleV3Config('vlmAssistEnabled')">🧠 VLM協助: ON</button>
+            <button class="v3-ctrl-btn on" id="btnCfgVlmMapSell" onclick="toggleV3Config('vlmMapAndSellOnly')">🗺️ 僅地圖/賣車VLM: ON</button>
+            <button class="v3-ctrl-btn on" id="btnCfgStageLock" onclick="toggleV3Config('intentStageLockEnabled')">🔒 防倒退鎖: ON</button>
+            <button class="v3-ctrl-btn" id="btnV3Record" onclick="toggleV3Recording()" style="margin-left:auto;">⏺ 開始資料收集錄影</button>
+            <span class="mono" id="txtV3CfgMsg" style="color:#94a3b8;font-size:10px;"></span>
+          </div>
+
+          <!-- Mark Stuck Frame for Next-Round V3.1 Training -->
+          <div class="v3-bar-row" style="padding-top:4px;border-top:1px dashed #243554;">
+            <span class="mono" style="color:#d8b4fe;font-size:10.5px;font-weight:800;">📌 下輪訓練標記：</span>
+            <select class="v3-sel" id="selHardGtS1" title="正確 S1 遊戲狀態">
+              <option value="map">真值: map (大地圖)</option>
+              <option value="menu">真值: menu (選單/攝影)</option>
+              <option value="in_vehicle" selected>真值: in_vehicle (車內)</option>
+              <option value="on_foot">真值: on_foot (步行)</option>
+              <option value="water">真值: water (水域)</option>
+              <option value="wanted">真值: wanted (通緝)</option>
+              <option value="indoors">真值: indoors (室內)</option>
+            </select>
+            <select class="v3-sel" id="selHardBtn" title="建議修正按鍵/動作">
+              <option value="circle">修正: ○ circle (退出/返回)</option>
+              <option value="cross">修正: ✕ cross (確認/賣車)</option>
+              <option value="triangle">修正: △ triangle (上車/勾鎖)</option>
+              <option value="square">修正: □ square (連按QTE)</option>
+              <option value="r2_drive">修正: R2 加速前進</option>
+              <option value="l2_brake">修正: L2 減速急煞</option>
+              <option value="dpad_right">修正: ▶ dpad_right (換座/展開)</option>
+              <option value="none">修正: none (僅修正狀態)</option>
+            </select>
+            <input id="inHardNote" placeholder="輸入卡點修正指令（如：探索地圖強制按○退出 / 未點火需啟動QTE / 過彎預減速）" style="padding:4px 8px;font-size:11px;min-width:180px;">
+            <button class="v3-ctrl-btn tag-btn" id="btnMarkHardEx" onclick="markV3HardExample()">📌 標記此卡點進下輪訓練資料</button>
+          </div>
+          <div class="mono" id="txtHardTagStatus" style="font-size:10px;color:#cbd5e1;display:none;"></div>
         </div>
-        <div class="sp-row">
-          <div><span class="sp-tag" style="background:#34d399;">FastViT</span><b id="spVitTop" style="color:#dcfce7;">待命</b></div>
-          <div class="mono" id="spVitObjs" style="color:#fde047;font-size:10px;">物件細分類: -</div>
+
+        <!-- Row 1: 3-Column Visual Perception Previews (Depth + 8-Class SemSeg + Traj5/Detections Canvas) -->
+        <div class="m-grid3">
+          <!-- Card 1: Depth Map + L/C/R Openness Gauges -->
+          <div class="m-card">
+            <div class="m-ctitle"><span>🌊 深度預測 (V3 Depth)</span><span class="mono" id="mDepSummary" style="color:#94a3b8;font-size:10px;">L/C/R -</span></div>
+            <div class="m-imgbox">
+              <img id="iV22Depth" alt="V3 Depth" style="display:none;">
+              <div class="m-ph" id="phV22Depth">開啟「模型預覽」或「▶ AI」顯示 V3 即時深度圖</div>
+            </div>
+            <div class="m-bars">
+              <div class="m-brow"><span style="color:#cbd5e1;">左側 L</span><div class="m-btrack"><div class="m-bfill" id="barDepL" style="width:85%;background:#22c55e;"></div></div><span id="txtDepL" style="text-align:right;color:#86efac;">85%</span></div>
+              <div class="m-brow"><span style="color:#cbd5e1;">正前 C</span><div class="m-btrack"><div class="m-bfill" id="barDepC" style="width:85%;background:#22c55e;"></div></div><span id="txtDepC" style="text-align:right;color:#86efac;">85%</span></div>
+              <div class="m-brow"><span style="color:#cbd5e1;">右側 R</span><div class="m-btrack"><div class="m-bfill" id="barDepR" style="width:85%;background:#22c55e;"></div></div><span id="txtDepR" style="text-align:right;color:#86efac;">85%</span></div>
+            </div>
+          </div>
+
+          <!-- Card 2: 8-Class SemSeg + Road Center & Water % -->
+          <div class="m-card">
+            <div class="m-ctitle"><span>🎨 V3 8類語意分割 (SemSeg)</span><span class="mono" id="mSemSummary" style="color:#bae6fd;font-size:10px;">路面 - • 水域 0%</span></div>
+            <div class="m-imgbox">
+              <img id="iV22Sem" alt="V3 SemSeg" style="display:none;">
+              <div class="m-ph" id="phV22Sem">開啟「模型預覽」或「▶ AI」顯示 V3 8 類語意分割</div>
+            </div>
+            <div class="sem-leg">
+              <span class="sem-chip"><i class="sem-sw" style="background:#69bcf0;"></i>天空</span>
+              <span class="sem-chip"><i class="sem-sw" style="background:#9252b8;"></i>道路</span>
+              <span class="sem-chip"><i class="sem-sw" style="background:#20a8f5;"></i>車輛</span>
+              <span class="sem-chip"><i class="sem-sw" style="background:#86766c;"></i>建築</span>
+              <span class="sem-chip"><i class="sem-sw" style="background:#4ab256;"></i>植栽</span>
+              <span class="sem-chip"><i class="sem-sw" style="background:#24bae0;"></i>水域</span>
+              <span class="sem-chip"><i class="sem-sw" style="background:#ee4252;"></i>行人</span>
+            </div>
+          </div>
+
+          <!-- Card 3: Traj5 Future Path + Clearance Fan + Detections Canvas -->
+          <div class="m-card">
+            <div class="m-ctitle"><span>🛣️ 軌跡預測與偵測 (Traj5)</span><span class="mono" id="mDetCnt" style="color:#fde047;font-size:10px;">偵測 0 件</span></div>
+            <div class="m-imgbox" style="background:#070c17;">
+              <canvas id="cModelTraj"></canvas>
+            </div>
+            <div class="mono" id="mTrajFoot" style="font-size:10px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">路心 +0.00 • GPS 無 • 移動量 0.00</div>
+          </div>
         </div>
-        <div class="sp-row">
-          <div><span class="sp-tag" style="background:#60a5fa;">🌊 語意</span><b id="spSemTop" style="color:#bae6fd;">ADE20K 待命</b></div>
+
+        <!-- Row 2: S1 13-Class Game State Probability Matrix + QTE -->
+        <div class="m-card">
+          <div class="m-ctitle">
+            <span>🎯 S1 13類遊戲狀態機率矩陣</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="pill mono" id="mS1State" style="padding:1px 7px;font-size:10.5px;color:#fde047;">❓ 辨識中</span>
+              <span class="pill mono" id="mS1Qte" style="padding:1px 7px;font-size:10px;color:#94a3b8;">QTE: none</span>
+              <span class="pill mono" id="mS1Vlm" style="padding:1px 7px;font-size:10px;color:#94a3b8;display:none;">🧠 VLM 選單協助</span>
+            </div>
+          </div>
+          <div class="s1-grid" id="s1Matrix13"></div>
         </div>
-        <div class="sp-row">
-          <div><span class="sp-tag" style="background:#facc15;">🎯 目標</span><b id="spTarget" style="color:#f472b6;">未鎖定（畫面出現意圖物件時自動連線）</b></div>
+
+        <!-- Row 3: S0 Decision Confidence Gauges + Dual-Stick & 10-Button Policy Visualizer -->
+        <div class="s0-split">
+          <div class="m-card">
+            <div class="m-ctitle">
+              <span>🧠 S0 決策信心與安全監控</span>
+              <span class="pill mono" id="mFsmPill" style="padding:1px 7px;font-size:10px;color:#38bdf8;">FSM: IDLE</span>
+            </div>
+            <div class="m-bars">
+              <div class="m-brow"><span style="color:#fca5a5;">風險 Risk</span><div class="m-btrack"><div class="m-bfill" id="barRisk" style="width:0%;background:#ef4444;"></div></div><span id="txtRisk" style="text-align:right;">0%</span></div>
+              <div class="m-brow"><span style="color:#86efac;">動作信心</span><div class="m-btrack"><div class="m-bfill" id="barActConf" style="width:100%;background:#22c55e;"></div></div><span id="txtActConf" style="text-align:right;">100%</span></div>
+              <div class="m-brow"><span style="color:#67e8f9;">分佈 OOD</span><div class="m-btrack"><div class="m-bfill" id="barOod" style="width:100%;background:#22d3ee;"></div></div><span id="txtOod" style="text-align:right;">100%</span></div>
+              <div class="m-brow"><span style="color:#fdba74;">卡死 Stuck</span><div class="m-btrack"><div class="m-bfill" id="barStuck" style="width:0%;background:#f97316;"></div></div><span id="txtStuck" style="text-align:right;">0%</span></div>
+              <div class="m-brow"><span style="color:#d8b4fe;">誤差 RMSE</span><div class="m-btrack"><div class="m-bfill" id="barRmse" style="width:0%;background:#a855f7;"></div></div><span id="txtRmse" style="text-align:right;">0.00</span></div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;" id="mSafetyFlags"></div>
+            <div class="mono" id="mExplainZh" style="font-size:10.5px;color:#e2e8f0;background:#0a111f;border:1px solid #1e293b;border-radius:6px;padding:5px 7px;">V3 世界模型待命中</div>
+          </div>
+
+          <div class="m-card">
+            <div class="m-ctitle"><span>🎮 S0 策略動作輸出 (雙搖桿 + 10鍵機率)</span><span class="mono" id="mActKeys" style="color:#4ade80;font-size:10px;">無按鍵</span></div>
+            <div class="stick-pair">
+              <div style="text-align:center;">
+                <div class="stick-scope"><div class="stick-dot" id="dotL"></div></div>
+                <div class="mono" id="txtStickL" style="font-size:9.5px;color:#94a3b8;margin-top:3px;">L (0, 0)</div>
+              </div>
+              <div style="flex:1;display:flex;flex-direction:column;gap:5px;min-width:90px;">
+                <div class="m-brow" style="grid-template-columns:32px 1fr 34px;"><span style="color:#86efac;">R2</span><div class="m-btrack"><div class="m-bfill" id="barR2" style="width:0%;background:#22c55e;"></div></div><span id="txtR2" style="text-align:right;">0%</span></div>
+                <div class="m-brow" style="grid-template-columns:32px 1fr 34px;"><span style="color:#fca5a5;">L2</span><div class="m-btrack"><div class="m-bfill" id="barL2" style="width:0%;background:#ef4444;"></div></div><span id="txtL2" style="text-align:right;">0%</span></div>
+              </div>
+              <div style="text-align:center;">
+                <div class="stick-scope"><div class="stick-dot" id="dotR" style="background:#a855f7;box-shadow:0 0 8px #a855f7;"></div></div>
+                <div class="mono" id="txtStickR" style="font-size:9.5px;color:#94a3b8;margin-top:3px;">R (0, 0)</div>
+              </div>
+            </div>
+            <div class="btn10-grid" id="mBtn10Grid"></div>
+          </div>
+        </div>
+
+        <!-- Row 4: S2 Intent Chain Progress -->
+        <div class="m-card">
+          <div class="m-ctitle">
+            <span>🧭 S2 意圖鏈進度</span>
+            <span class="mono" id="mS2Goal" style="color:#fde047;font-size:10.5px;">目標：-</span>
+          </div>
+          <div class="s2-strip" id="mS2Chain"></div>
+        </div>
+      </div>
+
+      <!-- V1 FALLBACK PANEL (auto-shown ONLY if engine switches back to legacy V1 preset!) -->
+      <div id="v1Panel" style="display:none;flex-direction:column;gap:8px;">
+        <div class="side-perc" id="sidePerc">
+          <div class="sp-hd"><span>🎛️ V1 ANE 視覺感知輸出 (CLIP / ViT / ADE20K / 目標鎖定)</span><span class="mono" id="spLat" style="color:var(--mut);">-</span></div>
+          <div class="sp-grid">
+            <div class="sp-row">
+              <div><span class="sp-tag" style="background:#22d3ee;">CLIP-S0</span><b id="spClipTop" style="color:#e0f2fe;">待命</b></div>
+              <div class="mono" id="spClipTiles" style="color:var(--mut);font-size:10px;">5切片: -</div>
+            </div>
+            <div class="sp-row">
+              <div><span class="sp-tag" style="background:#34d399;">FastViT</span><b id="spVitTop" style="color:#dcfce7;">待命</b></div>
+              <div class="mono" id="spVitObjs" style="color:#fde047;font-size:10px;">物件細分類: -</div>
+            </div>
+            <div class="sp-row">
+              <div><span class="sp-tag" style="background:#60a5fa;">🌊 語意</span><b id="spSemTop" style="color:#bae6fd;">ADE20K 待命</b></div>
+            </div>
+            <div class="sp-row">
+              <div><span class="sp-tag" style="background:#facc15;">🎯 目標</span><b id="spTarget" style="color:#f472b6;">未鎖定</b></div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- ALWAYS-VISIBLE LIVE GOAL -> INTENT ACTION CHAIN & PIPELINE STATUS -->
-  <div class="ac-card" id="acCard">
-    <div class="ac-head">
-      <span class="ac-mode" id="acMode">🧭 動作鏈載入中</span>
-      <span class="ac-goal" id="acGoal">🎯 目標：-</span>
-      <span class="pill mono" id="acStep" style="margin-left:auto;color:#facc15;">步進 -/-</span>
-      <button style="padding:3px 8px;font-size:11px;" onclick="setTab('chain')">🧭 切換除錯</button>
-    </div>
-    <div class="ac-steps" id="acSteps"></div>
-    <div class="ac-pipe" id="acPipe"></div>
-    <div class="ac-flash" id="acFlash"><span class="mono" style="color:var(--orange);font-weight:800;">🔄 最新意圖切換：</span><span class="mono" style="color:#94a3b8;">等待連線...</span></div>
-  </div>
-
-  <!-- TAB 1: VERTICAL DECISION TREE -->
-  <div class="panel active" id="p-tree">
-    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;">
-      <span class="mono" id="treeRoute" style="color:var(--acc)">路由：-</span>
+  <!-- TAB 2: MERGED COMPACT DECISION TREE (LIT TILES + COUNT + FPS) + INTENT CHAIN -->
+  <div class="panel" id="p-tree" style="padding:8px;">
+    <!-- Compact Live Intent Chain & Goal Bar -->
+    <div style="background:#0b1220;border:1px solid rgba(34,211,238,.30);border-radius:9px;padding:7px 9px;margin-bottom:7px;">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:5px;">
+        <span class="ac-mode" id="acMode">🧭 意圖鏈</span>
+        <span class="ac-goal" id="acGoal" style="font-size:11.5px;">🎯 目標：-</span>
+        <span class="pill mono" id="acStep" style="margin-left:auto;color:#facc15;font-size:10.5px;">步進 -/-</span>
+      </div>
+      <div class="s2-strip" id="mergedIntentSteps" style="margin-bottom:6px;"></div>
       <div style="display:flex;flex-wrap:wrap;gap:5px;">
-        <button id="bActOnly" class="on" onclick="activeOnly=!activeOnly;lastTreeHash='';fetchTabData()">✨ 只看啟用節點</button>
-        <button id="bCompact" onclick="toggleCompact()">📐 緊湊視圖</button>
-        <button id="bWires" class="on" onclick="cycleWires()">🔌 動態連線: 啟用</button>
+        <input id="inGoal" placeholder="輸入目標（如：find_car_and_cruise 或自然語言目標）" style="padding:4px 8px;font-size:11.5px;">
+        <button class="ok" style="padding:4px 10px;font-size:11.5px;" onclick="saveMergedGoal()">💾 套用目標</button>
       </div>
     </div>
-    <div class="tree-vp" id="gwTreeVp">
-      <svg id="gwTreeSvg"></svg>
-      <div id="treeList" class="tree-vflow">載入中...</div>
+
+    <!-- Compact Lit Decision Tree Header -->
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+      <span class="mono" id="treeRoute" style="color:var(--acc);font-weight:800;">路由：-</span>
+      <div style="display:flex;gap:5px;">
+        <button id="bActOnly" onclick="activeOnly=!activeOnly;lastTreeHash='';fetchTabData()" style="padding:3px 8px;font-size:11px;">✨ 僅看亮燈</button>
+      </div>
     </div>
+
+    <!-- Compact Multi-Column Glowing Decision Tree -->
+    <div id="treeList">載入中...</div>
+
+    <!-- Click-to-Inspect Node Details -->
     <div class="insp" id="gwInsp">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <strong id="gwInspTitle" style="color:var(--cyan);font-size:12.5px;">節點細節</strong>
+        <strong id="gwInspTitle" style="color:var(--cyan);font-size:12px;">節點細節</strong>
         <button style="padding:2px 8px;font-size:11px;" onclick="selNodeId=null;renderTreeDOM()">✕ 關閉</button>
       </div>
       <div class="insp-grid">
@@ -1126,85 +1993,71 @@ video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#00
         <div class="insp-box"><div class="insp-lbl">🔀 接續節點 (Next Nodes)</div><div class="insp-sc" id="gwInspNext">-</div></div>
       </div>
     </div>
-  </div>
 
-  <!-- TAB 2: GOAL EDITOR + INTENT TRANSITION CAUSAL DEBUG -->
-  <div class="panel" id="p-chain">
-    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
-      <input id="inLT" placeholder="長期目標">
-      <input id="inST" placeholder="短期目標">
-      <button class="ok" onclick="saveGoals()">💾 套用目標</button>
-    </div>
-    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:7px;">
-      <strong style="color:var(--cyan);font-size:12.5px;">🧭 即時意圖與動作切換因果紀錄</strong>
-      <span class="pill mono" id="itCnt" style="color:var(--cyan)">0 筆</span>
-      <div style="display:flex;gap:4px;margin-left:auto;">
-        <button class="on" id="itFAll" onclick="setItFilter('all')">全部</button>
-        <button id="itFMajor" onclick="setItFilter('major')">僅意圖/大類切換</button>
-        <button id="itFS005" onclick="setItFilter('s005')">僅搶佔/看門狗</button>
+    <!-- Collapsible Causal Intent Transition Log -->
+    <details style="margin-top:6px;">
+      <summary class="mono" style="cursor:pointer;color:#94a3b8;font-size:11px;padding:3px 2px;">🧭 展開意圖切換因果紀錄 (<span id="itCnt">0 筆</span>)</summary>
+      <div style="display:flex;gap:4px;margin:5px 0;">
+        <button class="on" id="itFAll" onclick="setItFilter('all')" style="padding:2px 7px;font-size:10.5px;">全部</button>
+        <button id="itFMajor" onclick="setItFilter('major')" style="padding:2px 7px;font-size:10.5px;">僅意圖切換</button>
+        <button id="itFS005" onclick="setItFilter('s005')" style="padding:2px 7px;font-size:10.5px;">僅搶佔/看門狗</button>
       </div>
-    </div>
-    <div class="mono" id="itPath" style="color:var(--mut);font-size:10.5px;margin-bottom:6px;word-break:break-all;"></div>
-    <div id="itList" style="max-height:420px;overflow-y:auto;">載入中...</div>
+      <div id="itList" style="max-height:240px;overflow-y:auto;">尚無紀錄</div>
+    </details>
   </div>
 
-  <!-- TAB 3: 60-FRAME STACKED WORKLOAD (1s/5s/10s/1m) + DYNAMIC MEMORY COMPOSITION -->
-  <div class="panel" id="p-xpu">
-    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;">
-      <strong style="color:var(--cyan);font-size:12.5px;">⚡ xPU 60 幀平均 Workload 堆疊佔比（1s / 5s / 10s / 1m）＋ 記憶體組成</strong>
-      <span class="pill mono" id="xpuAlertPill" style="color:#4ade80;">幀距 -ms • UI -ms • H264 -ms</span>
-      <button id="bXpuPause" style="margin-left:auto;" onclick="toggleXpuPause()">⏸ 暫停</button>
+  <!-- TAB 3: xPU PAST-5s TIME SHARE + ALWAYS-VISIBLE PER-MODULE TABLE -->
+  <div class="panel" id="p-xpu" style="padding:8px;">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:7px;">
+      <strong style="color:var(--cyan);font-size:12px;">⚡ xPU 過去 5s 時間佔比與模組執行統計</strong>
+      <span class="pill mono" id="xpuAlertPill" style="color:#4ade80;font-size:10.5px;">幀距 -ms • H264 -ms</span>
+      <button id="bXpuPause" style="margin-left:auto;padding:3px 8px;font-size:11px;" onclick="toggleXpuPause()">⏸ 暫停</button>
     </div>
 
-    <div class="mono" id="xpuHover" style="margin-bottom:8px;padding:6px 9px;border-radius:8px;background:#0a111f;border:1px solid #1e2d48;font-size:11px;color:#fde047;min-height:30px;display:flex;align-items:center;">滑鼠移到或點擊任一色塊，可檢視該任務每 60 幀 (1s) 佔比、單幀耗時或記憶體組成</div>
+    <div class="mono" id="xpuHover" style="margin-bottom:7px;padding:5px 8px;border-radius:7px;background:#0a111f;border:1px solid #1e2d48;font-size:10.5px;color:#fde047;min-height:26px;display:flex;align-items:center;">點擊或滑過色塊檢視過去 5s 各模組時間佔比</div>
 
-    <!-- 3 Hardware Cards: CPU / GPU / ANE each comparing 1s, 5s, 10s, 1m 60-frame stacked workload bars -->
-    <div class="stk-grid" id="xpuStackedGrid"></div>
+    <!-- Clean Single-Window (Past 5s) CPU / GPU / ANE Stacked Bars -->
+    <div class="stk-grid" id="xpuStackedGrid" style="grid-template-columns:1fr;gap:6px;margin-bottom:7px;"></div>
 
-    <!-- Dynamic Stacked Memory Composition Bar -->
-    <div class="mem-card" id="xpuMemCard">
+    <!-- Compact Dynamic Memory Bar -->
+    <div class="mem-card" id="xpuMemCard" style="margin-bottom:8px;">
       <div class="stk-hd">
-        <span style="color:#fb923c;">🧠 MEM 動態記憶體組成堆疊圖</span>
+        <span style="color:#fb923c;">🧠 MEM 記憶體組成</span>
         <span class="mono" id="xpuMemTotal" style="color:#fde047;">AI 總計 - / 系統 - GB</span>
       </div>
       <div class="mem-bar" id="xpuMemBar"></div>
       <div class="mem-legend mono" id="xpuMemLegend">載入中...</div>
     </div>
 
-    <!-- Detailed Per-Task Breakdown Table & Optional Time-Axis Trace -->
-    <details style="margin-top:6px;">
-      <summary class="mono" style="cursor:pointer;color:var(--acc);font-weight:700;padding:4px 2px;">📊 展開 Perfetto 逐時段任務塊時間軸與詳細耗時表</summary>
-      <div style="display:flex;flex-wrap:wrap;gap:4px;margin:8px 0 6px;">
-        <button class="xpu-w" data-w="2" onclick="setXpuWin(2)">2s 逐幀</button>
-        <button class="xpu-w" data-w="5" onclick="setXpuWin(5)">5s</button>
-        <button class="xpu-w on" data-w="10" onclick="setXpuWin(10)">10s</button>
-        <button class="xpu-w" data-w="30" onclick="setXpuWin(30)">30s</button>
-        <button class="xpu-w" data-w="60" onclick="setXpuWin(60)">60s</button>
-        <button class="xpu-w" data-w="120" onclick="setXpuWin(120)">2m</button>
-        <button class="xpu-w" data-w="600" onclick="setXpuWin(600)">10m</button>
-      </div>
-      <canvas id="xpuCanvas" style="width:100%;height:260px;display:block;border-radius:9px;background:#070b14;border:1px solid #1e2d48;cursor:crosshair;touch-action:none;"></canvas>
-      <div style="overflow-x:auto;">
-        <table class="xpu-tbl mono">
-          <thead><tr><th>泳道</th><th>Workload 任務</th><th>說明</th><th>次數</th><th>平均</th><th>最大</th><th>累計</th><th>佔比</th></tr></thead>
-          <tbody id="xpuTaskBody"><tr><td colspan="8" style="color:var(--mut)">載入中...</td></tr></tbody>
-        </table>
-      </div>
-    </details>
+    <!-- Always-Visible Per-Module Execution Table (Time / Share / Count / Avg FPS / Avg Latency) -->
+    <div style="overflow-x:auto;background:#0a111f;border:1px solid #1e2d48;border-radius:8px;padding:4px 6px;">
+      <table class="xpu-tbl mono" style="margin-top:0;">
+        <thead>
+          <tr>
+            <th>泳道</th>
+            <th>模組</th>
+            <th>5s 執行時間 (佔比)</th>
+            <th>次數</th>
+            <th>平均 FPS</th>
+            <th>平均耗時</th>
+          </tr>
+        </thead>
+        <tbody id="xpuTaskBody"><tr><td colspan="6" style="color:var(--mut)">載入中...</td></tr></tbody>
+      </table>
+    </div>
   </div>
 
-  <!-- TAB 4: FULL AUTHENTIC DUALSENSE REMOTE CONTROLLER -->
-  <div class="panel" id="p-pad">
-    <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-      <button id="bLock" onclick="togglePadLock()">🔒 手把已鎖定（點此解鎖）</button>
-      <button onclick="releaseAllPad()">⏹ 全部放開</button>
-      <span class="mono" id="pTx" style="color:var(--mut)">輸出：-</span>
+  <!-- TAB 4: ULTRA-COMPACT MOBILE-READY DUALSENSE CONTROLLER (NO LOCK BUTTON — ALWAYS READY!) -->
+  <div class="panel" id="p-pad" style="padding:6px;">
+    <div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
+      <button onclick="releaseAllPad()" style="padding:3px 9px;font-size:11px;">⏹ 全部放開</button>
+      <span class="mono" id="pTx" style="color:var(--mut);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">輸出：-</span>
     </div>
-    <div class="ds-pad locked" id="padArea">
+    <div class="ds-pad" id="padArea">
       <div class="ds-shoulders">
         <button class="ds-btn trig" data-key="l2">L2<small>煞車/瞄準</small></button>
         <button class="ds-btn" data-key="l1">L1<small>武器輪</small></button>
-        <button class="ds-btn touchpad" data-key="touchpad">TOUCHPAD<small>視角 / 互動選單</small></button>
+        <button class="ds-btn touchpad" data-key="touchpad">TOUCH</button>
         <button class="ds-btn" data-key="r1">R1<small>掩體/手煞</small></button>
         <button class="ds-btn trig" data-key="r2">R2<small>油門/射擊</small></button>
       </div>
@@ -1213,24 +2066,24 @@ video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#00
         <div class="ds-dpad">
           <div></div><button class="ds-btn" data-key="dpad_up">▲</button><div></div>
           <button class="ds-btn" data-key="dpad_left">◀</button>
-          <div class="ds-dpad-mid">D-PAD</div>
+          <div class="ds-dpad-mid">D</div>
           <button class="ds-btn" data-key="dpad_right">▶</button>
           <div></div><button class="ds-btn" data-key="dpad_down">▼</button><div></div>
         </div>
 
         <div class="ds-center-col">
           <div class="ds-sys-row">
-            <button class="ds-btn" data-key="share" style="padding:7px 4px;font-size:10.5px;">CREATE<small>截圖/錄影</small></button>
-            <button class="ds-btn" data-key="options" style="padding:7px 4px;font-size:10.5px;">OPTIONS<small>地圖/選單</small></button>
+            <button class="ds-btn" data-key="share" style="padding:4px 2px;font-size:9.5px;">SHARE</button>
+            <button class="ds-btn" data-key="options" style="padding:4px 2px;font-size:9.5px;">OPT</button>
           </div>
-          <button class="ds-btn ps-home" data-key="ps">PS 主頁鍵</button>
-          <button class="ds-btn" data-key="focus" style="padding:6px 4px;font-size:10.5px;border-color:#a855f7;color:#d8b4fe;">L3+R3 專注</button>
+          <button class="ds-btn ps-home" data-key="ps">PS</button>
+          <button class="ds-btn" data-key="focus" style="padding:4px 2px;font-size:9.5px;border-color:#a855f7;color:#d8b4fe;">L3+R3</button>
         </div>
 
         <div class="ds-face">
           <div></div><button class="ds-btn" data-key="triangle" style="color:#4ade80;border-color:rgba(74,222,128,.45);">△</button><div></div>
           <button class="ds-btn" data-key="square" style="color:#f472b6;border-color:rgba(244,114,182,.45);">□</button>
-          <div class="ds-dpad-mid" style="border-radius:999px;">BTN</div>
+          <div class="ds-dpad-mid" style="border-radius:999px;">●</div>
           <button class="ds-btn" data-key="circle" style="color:#f87171;border-color:rgba(248,113,113,.45);">○</button>
           <div></div><button class="ds-btn" data-key="cross" style="color:#60a5fa;border-color:rgba(96,165,250,.45);">✕</button><div></div>
         </div>
@@ -1243,8 +2096,8 @@ video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#00
             <div class="ds-stick-knob" id="stickKnobL">L</div>
           </div>
           <div class="ds-stick-bar">
-            <button class="ds-btn" data-key="l3" style="padding:5px 12px;font-size:11px;">L3 壓下</button>
-            <span class="mono" id="stickReadL" style="font-size:10px;color:var(--mut);min-width:78px;text-align:center;">中立</span>
+            <button class="ds-btn" data-key="l3" style="padding:4px 9px;font-size:10px;">L3</button>
+            <span class="mono" id="stickReadL" style="font-size:9.5px;color:var(--mut);min-width:56px;text-align:center;">中立</span>
           </div>
         </div>
         <div class="ds-stick-wrap">
@@ -1253,35 +2106,27 @@ video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#00
             <div class="ds-stick-knob" id="stickKnobR">R</div>
           </div>
           <div class="ds-stick-bar">
-            <button class="ds-btn" data-key="r3" style="padding:5px 12px;font-size:11px;">R3 壓下</button>
-            <span class="mono" id="stickReadR" style="font-size:10px;color:var(--mut);min-width:78px;text-align:center;">中立</span>
+            <button class="ds-btn" data-key="r3" style="padding:4px 9px;font-size:10px;">R3</button>
+            <span class="mono" id="stickReadR" style="font-size:9.5px;color:var(--mut);min-width:56px;text-align:center;">中立</span>
           </div>
         </div>
       </div>
     </div>
   </div>
-
-  <!-- TAB 4: AI TUNING -->
-  <div class="panel" id="p-tuning">
-    <div class="mono" id="tuneMeta" style="margin-bottom:8px;color:var(--acc)">載入中...</div>
-    <div id="tuneHist"></div>
-  </div>
-
-  <!-- TAB 5: TIMELINE -->
-  <div class="panel" id="p-tl">
-    <div id="tlList" class="mono">載入中...</div>
-  </div>
 </div>
 
 <script>
 let lite = {};
-let curTab = 'tree';
+let curTab = 'models';
+let lastV22Data = null;
+let v22PollTimer = null;
+let v22ImgTick = 0;
 let streamMode = (typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function') ? 'h264' : 'mjpg';
 let videoHidden = false;
-let padUnlocked = false;
-let activeOnly = true;
-let treeCompact = false;
-let wireMode = 'active';
+let padUnlocked = true;
+let activeOnly = false;
+let treeCompact = true;
+let wireMode = 'off';
 let selNodeId = null;
 let lastTreeData = null;
 let lastNodesById = {};
@@ -1289,8 +2134,8 @@ let itFilter = 'all';
 let lastChainData = null;
 let lastFlashSig = '';
 let goalsLoaded = false;
-let lastTreeHash = '', lastChainHash = '', lastTuneHash = '', lastTlHash = '';
-let xpuWindowSec = 10, xpuPaused = false, lastXpuData = null, lastXpuBoxes = [], xpuHoverX = -1;
+let lastTreeHash = '', lastChainHash = '';
+let xpuWindowSec = 5, xpuPaused = false, lastXpuData = null, lastXpuBoxes = [], xpuHoverX = -1;
 
 const cVideo = document.getElementById('cVideo');
 const iVideo = document.getElementById('iVideo');
@@ -1313,6 +2158,7 @@ function setTab(t) {
   curTab = t;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.t === t));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'p-' + t));
+  syncModelsPoll();
   fetchTabData();
   if (t === 'tree') requestAnimationFrame(drawWires);
   if (t === 'xpu' && lastXpuData) requestAnimationFrame(() => drawXpuCanvas(lastXpuData));
@@ -1535,36 +2381,30 @@ function setXpuHover(txt) {
 
 function renderStacked60fAndMem(ct) {
   const stacked = ct.stacked60f || {};
-  const wins = ct.windows || ['1s', '5s', '10s', '1m'];
   const grid = document.getElementById('xpuStackedGrid');
   if (grid) {
     const laneMeta = [
-      { key:'CPU', title:'CPU 處理器 (60f 堆疊)', tint:'#22d3ee' },
-      { key:'GPU', title:'GPU Metal (60f 堆疊)', tint:'#4ade80' },
-      { key:'ANE', title:'ANE 神經引擎 (60f 堆疊)', tint:'#a855f7' }
+      { key:'ANE', title:'ANE 神經引擎 (過去5s)', tint:'#a855f7' },
+      { key:'CPU', title:'CPU 處理器 (過去5s)', tint:'#22d3ee' },
+      { key:'GPU', title:'GPU Metal (過去5s)', tint:'#4ade80' }
     ];
     const html = laneMeta.map(lm => {
-      const rows = wins.map(w => {
-        const entry = (stacked[w] && stacked[w][lm.key]) ? stacked[w][lm.key] : { totalPct: 0, totalMsPer60f: 0, segments: [] };
-        const tot = Number(entry.totalPct || 0);
-        const scaleMax = Math.max(100, tot);
-        const segs = (entry.segments || []).map(seg => {
-          const wPct = Math.max(1.5, (Number(seg.pct || 0) / scaleMax) * 100);
-          const col = colorByKey(seg.colorKey);
-          const lbl = wPct >= 14 ? `${esc(seg.task)} ${Math.round(seg.pct)}%` : '';
-          return `<div class="stk-seg" style="width:${wPct.toFixed(2)}%;background:${col};" data-det="${esc(seg.detail)}" onmouseenter="setXpuHover(this.dataset.det)" onclick="setXpuHover(this.dataset.det)">${lbl}</div>`;
-        }).join('');
-        const pctCol = tot >= 95 ? '#f87171' : (tot >= 75 ? '#fb923c' : lm.tint);
-        return `<div class="stk-row">
-          <span class="stk-wlbl mono">${esc(w)}</span>
-          <div class="stk-bar">${segs || '<span class="mono" style="font-size:9.5px;color:#475569;padding:2px 6px;">待機 0%</span>'}</div>
-          <span class="stk-pct mono" style="color:${pctCol}">${tot > 0.1 ? tot.toFixed(0) + '%' : '0%'}</span>
-        </div>`;
+      const entry = (stacked['5s'] && stacked['5s'][lm.key]) ? stacked['5s'][lm.key] : { totalPct: 0, totalMsPer60f: 0, segments: [] };
+      const tot = Number(entry.totalPct || 0);
+      const scaleMax = Math.max(100, tot);
+      const segs = (entry.segments || []).map(seg => {
+        const wPct = Math.max(2, (Number(seg.pct || 0) / scaleMax) * 100);
+        const col = colorByKey(seg.colorKey);
+        const lbl = wPct >= 11 ? `${esc(seg.task)} ${Number(seg.pct || 0).toFixed(1)}%` : '';
+        return `<div class="stk-seg" style="width:${wPct.toFixed(2)}%;background:${col};" data-det="${esc(seg.detail)}" onmouseenter="setXpuHover(this.dataset.det)" onclick="setXpuHover(this.dataset.det)">${lbl}</div>`;
       }).join('');
-      const s10 = (stacked['10s'] && stacked['10s'][lm.key]) ? stacked['10s'][lm.key] : { totalMsPer60f: 0 };
-      return `<div class="stk-card">
-        <div class="stk-hd"><span style="color:${lm.tint}">${lm.title}</span><span class="mono" style="font-size:10.5px;color:var(--mut)">10s均 ${Math.round(s10.totalMsPer60f || 0)}ms/60f</span></div>
-        ${rows}
+      const pctCol = tot >= 95 ? '#f87171' : (tot >= 75 ? '#fb923c' : lm.tint);
+      return `<div class="stk-card" style="padding:6px 8px;">
+        <div class="stk-row">
+          <span class="stk-wlbl mono" style="width:40px;color:${lm.tint};font-weight:900;">${lm.key}</span>
+          <div class="stk-bar" style="height:22px;">${segs || '<span class="mono" style="font-size:10px;color:#475569;padding:3px 7px;">待機 0%</span>'}</div>
+          <span class="stk-pct mono" style="color:${pctCol};width:44px;">${tot > 0.1 ? tot.toFixed(1) + '%' : '0%'}</span>
+        </div>
       </div>`;
     }).join('');
     if (grid.dataset.h !== html) { grid.dataset.h = html; grid.innerHTML = html; }
@@ -1597,37 +2437,35 @@ function renderXpuUI(ct) {
   if (!ct) return;
   lastXpuData = ct;
   const lt = ct.latestTelemetry || {};
-  const ov = Number(ct.overlapCount || 0);
-  const sk = Number(ct.skippedCount || 0);
   const pill = document.getElementById('xpuAlertPill');
   if (pill) {
-    pill.textContent = `幀距 ${lt.gapMs || 0}ms • UI ${lt.lagMs || 0}ms • H264 ${lt.h264Ms || 0}ms • 搶佔 ${ov}次 • 略過 ${sk}次`;
-    pill.style.color = (ov > 0 || (lt.gapMs || 0) >= 40) ? '#f87171' : '#4ade80';
+    pill.textContent = `過去5s • 幀距 ${lt.gapMs || 0}ms • H264 ${lt.h264Ms || 0}ms`;
+    pill.style.color = (lt.gapMs || 0) >= 40 ? '#f87171' : '#4ade80';
   }
   renderStacked60fAndMem(ct);
 
+  const winSec = Math.max(1, Number(ct.windowSec || 5));
   const stats = ct.taskStats || [];
   const laneBg = { GPU:'#4ade80', ANE:'#a855f7', CPU:'#22d3ee', MEM:'#fb923c' };
   document.getElementById('xpuTaskBody').innerHTML = stats.length
-    ? stats.map(st => `<tr>
-        <td><span class="lane-tag" style="background:${laneBg[st.lane] || '#94a3b8'}">${esc(st.lane)}</span></td>
-        <td style="color:#f8fafc;font-weight:700;">${esc(st.task)}</td>
-        <td style="color:#94a3b8;font-size:10.5px;">${esc(st.detail || '')}</td>
-        <td>${st.count}</td>
-        <td>${st.avgMs}ms</td>
-        <td style="color:${st.maxMs > 250 ? '#fb923c' : '#cbd5e1'}">${st.maxMs}ms</td>
-        <td>${Math.round(st.totalMs)}ms</td>
-        <td><span style="color:var(--cyan);font-weight:700;">${st.sharePct}%</span></td>
-      </tr>`).join('')
-    : '<tr><td colspan="8" style="color:var(--mut)">此時間區間內無任務塊（連線 PS5 或啟動 AI 後即時顯示各時段執行的 Workload）</td></tr>';
-
-  drawXpuCanvas(ct);
+    ? stats.map(st => {
+        const fps = (Number(st.count || 0) / winSec).toFixed(1);
+        return `<tr>
+          <td><span class="lane-tag" style="background:${laneBg[st.lane] || '#94a3b8'}">${esc(st.lane)}</span></td>
+          <td style="color:#f8fafc;font-weight:700;">${esc(st.task)}</td>
+          <td><b style="color:var(--cyan);">${Math.round(st.totalMs)}ms</b> <span style="color:#94a3b8;">(${st.sharePct}%)</span></td>
+          <td>${st.count}</td>
+          <td style="color:#4ade80;font-weight:700;">${fps} FPS</td>
+          <td style="color:#fde047;">${st.avgMs}ms</td>
+        </tr>`;
+      }).join('')
+    : `<tr><td colspan="6" style="color:#fbbf24;padding:8px;">目前過去 5s 無推論模組執行 <button class="ok" style="padding:2px 8px;font-size:10.5px;margin-left:8px;" onclick="act('set_fsd_hud',{enabled:true});setTimeout(fetchXpuData,800);">👁️ 啟動模型預覽</button></td></tr>`;
 }
 
 async function fetchXpuData() {
   if (document.hidden || xpuPaused) return;
   try {
-    const r = await fetch(`/api/compute_timeline?window=${xpuWindowSec}`, { cache: 'no-store' });
+    const r = await fetch(`/api/compute_timeline?window=5`, { cache: 'no-store' });
     const ct = await r.json();
     renderXpuUI(ct);
   } catch (_) {}
@@ -1813,26 +2651,541 @@ function isFsdHudActive() {
 
 function updateFsdButton() {
   const on = isFsdHudActive();
+  const isV22 = (lite.enginePreset === 'local-world-model-v2');
   const b = document.getElementById('bFsd');
   if (b) {
-    b.textContent = on ? '🗺️ 環境模擬 ON' : '🗺️ 環境模擬';
+    b.textContent = on ? '👁️ 模型預覽 ON' : '👁️ 模型預覽';
     b.className = on ? 'ok' : '';
+  }
+  const mb = document.getElementById('mBtnPreview');
+  if (mb) {
+    mb.textContent = lite.aiRunning ? '⚡ AI 推論中' : (on ? '👁️ 模型預覽 ON' : '👁️ 開啟模型預覽');
+    mb.className = (lite.aiRunning || on) ? 'ok' : '';
   }
   const bAr = document.getElementById('bAr');
   if (bAr) {
+    bAr.style.display = isV22 ? 'none' : '';
     bAr.textContent = videoArOn ? '🎨 畫面疊層 ON' : '🎨 畫面疊層';
     bAr.className = videoArOn ? 'on' : '';
   }
-  // Keep video clean unless user explicitly turns on 畫面疊層!
-  cFsdHud.style.display = (on && videoArOn && !videoHidden && lite.connected) ? 'block' : 'none';
-  if (on && !videoHidden && !document.hidden && lite.connected) {
+  cFsdHud.style.display = (!isV22 && on && videoArOn && !videoHidden && lite.connected) ? 'block' : 'none';
+  if (!isV22 && on && !videoHidden && !document.hidden && lite.connected) {
     if (!fsdHudTimer) {
       pollFsdHud();
-      fsdHudTimer = setInterval(pollFsdHud, 110);
+      fsdHudTimer = setInterval(pollFsdHud, 160);
     }
   } else if (fsdHudTimer) {
     clearInterval(fsdHudTimer);
     fsdHudTimer = null;
+  }
+}
+
+/* Unified Tab 1: V3 All-Model Visualizer */
+const V3_SIX_STAGES = [
+  { id: 'find_car', shortZh: '找車', aliases: ['find_car', 'scan_surroundings'] },
+  { id: 'approach_car', shortZh: '貼近', aliases: ['approach_car'] },
+  { id: 'enter_and_hotwire', shortZh: '上車/勾鎖/點火', aliases: ['enter_and_hotwire', 'enter_car', 'hotwire'] },
+  { id: 'mark_paynspray_map', shortZh: '設地圖點', aliases: ['mark_paynspray_map'] },
+  { id: 'drive_to_paynspray', shortZh: '開車', aliases: ['drive_to_paynspray', 'drive_cruise'] },
+  { id: 'sell_car_menu', shortZh: '賣車', aliases: ['sell_car_menu'] }
+];
+const v3ConfigState = {
+  vlmAssistEnabled: true,
+  vlmMapAndSellOnly: true,
+  intentStageLockEnabled: true,
+  recording: false
+};
+
+function renderV3SixStageBar(d) {
+  const grid = document.getElementById('v3Stage6Grid');
+  const fill = document.getElementById('v3Stage6Fill');
+  const sum = document.getElementById('v3Stage6Summary');
+  if (!grid) return;
+  const activeId = String(d.activeIntentNode || '').toLowerCase();
+  let curIdx = V3_SIX_STAGES.findIndex(st => st.id === activeId || st.aliases.includes(activeId));
+  if (curIdx < 0) {
+    const rawIdx = Number(d.activeIntentIndex || 0);
+    curIdx = Math.max(0, Math.min(V3_SIX_STAGES.length - 1, rawIdx));
+  }
+  const prog = String(d.intentProgress || '').toLowerCase();
+  const doneAll = (curIdx === V3_SIX_STAGES.length - 1) && (prog === 'done' || prog === 'completed');
+  const pct = doneAll ? 100 : Math.round(((curIdx + 1) / V3_SIX_STAGES.length) * 100);
+  if (fill) fill.style.width = `${pct}%`;
+  if (sum) {
+    const reg = Number(d.stageRegressionCount || 0);
+    sum.textContent = `階段 ${curIdx + 1}/6 (${V3_SIX_STAGES[curIdx].shortZh}) • ${pct}% • 倒退 ${reg} 次`;
+  }
+  grid.innerHTML = V3_SIX_STAGES.map((st, idx) => {
+    const isDone = doneAll || idx < curIdx;
+    const isAct = !doneAll && idx === curIdx;
+    const cls = isDone ? 'v3-st6 done' : (isAct ? 'v3-st6 active' : 'v3-st6');
+    const ico = isDone ? '✓' : (isAct ? '▶' : '○');
+    return `<div class="${cls}" title="${esc(st.id)}">
+      <div class="v3-st6-idx">${ico} S${idx + 1}</div>
+      <div class="v3-st6-name">${esc(st.shortZh)}</div>
+    </div>`;
+  }).join('');
+}
+
+function syncV3ConfigUI(d) {
+  if (typeof d.vlmAssistEnabled === 'boolean') v3ConfigState.vlmAssistEnabled = d.vlmAssistEnabled;
+  if (typeof d.vlmMapAndSellOnly === 'boolean') v3ConfigState.vlmMapAndSellOnly = d.vlmMapAndSellOnly;
+  if (typeof d.intentStageLockEnabled === 'boolean') v3ConfigState.intentStageLockEnabled = d.intentStageLockEnabled;
+  v3ConfigState.recording = !!d.recording;
+
+  const b1 = document.getElementById('btnCfgVlmAssist');
+  if (b1) {
+    b1.textContent = `🧠 VLM協助: ${v3ConfigState.vlmAssistEnabled ? 'ON' : 'OFF'}`;
+    b1.className = `v3-ctrl-btn ${v3ConfigState.vlmAssistEnabled ? 'on' : ''}`;
+  }
+  const b2 = document.getElementById('btnCfgVlmMapSell');
+  if (b2) {
+    b2.textContent = `🗺️ 僅地圖/賣車VLM: ${v3ConfigState.vlmMapAndSellOnly ? 'ON' : 'OFF'}`;
+    b2.className = `v3-ctrl-btn ${v3ConfigState.vlmMapAndSellOnly ? 'on' : ''}`;
+  }
+  const b3 = document.getElementById('btnCfgStageLock');
+  if (b3) {
+    b3.textContent = `🔒 防倒退鎖: ${v3ConfigState.intentStageLockEnabled ? 'ON' : 'OFF'}`;
+    b3.className = `v3-ctrl-btn ${v3ConfigState.intentStageLockEnabled ? 'on' : ''}`;
+  }
+  const bRec = document.getElementById('btnV3Record');
+  if (bRec) {
+    const fCntRec = Number(d.recordedFrames || 0);
+    bRec.textContent = v3ConfigState.recording ? `⏹ 停止資料收集 (${fCntRec}幀)` : '⏺ 開始資料收集錄影';
+    bRec.className = `v3-ctrl-btn ${v3ConfigState.recording ? 'rec-on' : ''}`;
+  }
+}
+
+async function toggleV3Config(key) {
+  const nextVal = !v3ConfigState[key];
+  v3ConfigState[key] = nextVal;
+  syncV3ConfigUI({ ...lastV22Data, [key]: nextVal });
+  const msg = document.getElementById('txtV3CfgMsg');
+  try {
+    const r = await fetch('/api/v22/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ [key]: nextVal })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok !== false) {
+      if (msg) { msg.textContent = `✅ ${key}=${nextVal}`; msg.style.color = '#86efac'; }
+      pollV22Models();
+    } else {
+      if (msg) { msg.textContent = `⚠️ /api/v22/config HTTP ${r.status}`; msg.style.color = '#fbbf24'; }
+    }
+  } catch (e) {
+    if (msg) { msg.textContent = `❌ 設定失敗: ${e}`; msg.style.color = '#f87171'; }
+  }
+}
+
+async function toggleV3Recording() {
+  const ep = v3ConfigState.recording ? '/api/v22/record/stop' : '/api/v22/record/start';
+  const msg = document.getElementById('txtV3CfgMsg');
+  try {
+    const r = await fetch(ep, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok !== false) {
+      v3ConfigState.recording = !!j.recording;
+      syncV3ConfigUI({ ...lastV22Data, recording: v3ConfigState.recording, recordedFrames: j.frameCount || 0 });
+      if (msg) {
+        msg.textContent = v3ConfigState.recording
+          ? `⏺ 錄影中: ${j.runDir || 'rollout'}`
+          : `⏹ 已儲存 ${j.frameCount || 0} 幀`;
+        msg.style.color = v3ConfigState.recording ? '#fca5a5' : '#86efac';
+      }
+    } else {
+      if (msg) { msg.textContent = `⚠️ 錄影控制失敗: ${j.error || r.status}`; msg.style.color = '#fbbf24'; }
+    }
+  } catch (e) {
+    if (msg) { msg.textContent = `❌ 錄影連線錯誤: ${e}`; msg.style.color = '#f87171'; }
+  }
+}
+
+async function markV3HardExample() {
+  const btn = document.getElementById('btnMarkHardEx');
+  const st = document.getElementById('txtHardTagStatus');
+  const gtS1 = document.getElementById('selHardGtS1')?.value || 'in_vehicle';
+  const actBtn = document.getElementById('selHardBtn')?.value || 'circle';
+  const noteEl = document.getElementById('inHardNote');
+  const note = (noteEl?.value || '').trim();
+  const stageId = (lastV22Data && lastV22Data.activeIntentNode) ? String(lastV22Data.activeIntentNode) : 'unknown';
+  if (btn) btn.disabled = true;
+  if (st) { st.style.display = 'block'; st.style.color = '#7dd3fc'; st.textContent = '⏳ 正在擷取乾淨 /api/frame.jpg 原圖並寫入 labels.jsonl...'; }
+  try {
+    const r = await fetch('/api/v3/hard_example', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        groundTruthS1: gtS1,
+        subLabel: `${stageId}_${gtS1}`,
+        button: actBtn,
+        note: note || `Web Debug 標記卡點 (${stageId} / S1=${gtS1} / 修正=${actBtn})`,
+        stageId,
+        sampleWeight: 6.0
+      })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok) {
+      if (st) {
+        st.style.color = '#86efac';
+        st.textContent = `✅ 已寫入下輪訓練資料：${j.imagePath} (${j.frameBytes}B) → labels.jsonl${j.guardWarning ? ' ｜ ' + j.guardWarning : ''}`;
+      }
+      if (noteEl) noteEl.value = '';
+    } else {
+      if (st) { st.style.color = '#f87171'; st.textContent = `❌ 標記失敗：${j.error || ('HTTP ' + r.status)}`; }
+    }
+  } catch (e) {
+    if (st) { st.style.color = '#f87171'; st.textContent = `❌ 標記連線錯誤：${e}`; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+const S1_ZH_LABELS = [
+  '📋 選單', '🗺️ 地圖', '⏳ 載入', '🚗 載具內', '🚶 步行',
+  '🌊 水中', '⭐ 通緝', '❤️ 低血量', '🚨 被捕',
+  '🎬 過場', '🔫 戰鬥', '🏠 室內', '❓ 未知'
+];
+const BTN10_LABELS = ['✕', '○', '□', '△', 'R1', 'L1', '▲', '▼', '◀', '▶'];
+
+function clrBarColor(v) {
+  if (v < 0.35) return '#ef4444';
+  if (v < 0.65) return '#f59e0b';
+  return '#22c55e';
+}
+
+function setGaugeBar(barId, txtId, val01, color, suffix = '%', isRaw = false) {
+  const b = document.getElementById(barId), t = document.getElementById(txtId);
+  const clamped = Math.max(0, Math.min(1, Number(val01 || 0)));
+  if (b) { b.style.width = `${(clamped * 100).toFixed(1)}%`; if (color) b.style.background = color; }
+  if (t) t.textContent = isRaw ? Number(val01 || 0).toFixed(2) : `${Math.round(clamped * 100)}${suffix}`;
+}
+
+function drawModelTrajCanvas(d) {
+  const cv = document.getElementById('cModelTraj');
+  if (!cv || curTab !== 'models') return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const rw = Math.max(220, cv.clientWidth || 300);
+  const rh = Math.max(130, cv.clientHeight || 180);
+  if (cv.width !== Math.round(rw * dpr) || cv.height !== Math.round(rh * dpr)) {
+    cv.width = Math.round(rw * dpr); cv.height = Math.round(rh * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  ctx.save(); ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, rw, rh);
+  ctx.fillStyle = '#070c17';
+  ctx.fillRect(0, 0, rw, rh);
+
+  const cx = rw * 0.5, egoY = rh * 0.86, maxR = rh * 0.74;
+  // Subtle distance arcs
+  ctx.strokeStyle = 'rgba(148,163,184,0.16)';
+  ctx.lineWidth = 1;
+  [0.33, 0.66, 1.0].forEach(f => {
+    ctx.beginPath(); ctx.arc(cx, egoY, maxR * f, Math.PI * 1.12, Math.PI * 1.88); ctx.stroke();
+  });
+
+  // 3-zone Depth Clearance Fan (Left / Center / Right)
+  const lcr = d.depthClearanceLCR || [0.85, 0.85, 0.85];
+  const zones = [
+    { a0: Math.PI * 1.15, a1: Math.PI * 1.38, v: Number(lcr[0] ?? 0.85) },
+    { a0: Math.PI * 1.39, a1: Math.PI * 1.61, v: Number(lcr[1] ?? 0.85) },
+    { a0: Math.PI * 1.62, a1: Math.PI * 1.85, v: Number(lcr[2] ?? 0.85) }
+  ];
+  zones.forEach(z => {
+    const r = Math.max(14, maxR * Math.max(0.12, Math.min(1, z.v)));
+    ctx.beginPath();
+    ctx.moveTo(cx, egoY);
+    ctx.arc(cx, egoY, r, z.a0, z.a1);
+    ctx.closePath();
+    ctx.fillStyle = z.v < 0.35 ? 'rgba(239,68,68,0.26)' : (z.v < 0.65 ? 'rgba(245,158,11,0.22)' : 'rgba(34,197,94,0.18)');
+    ctx.fill();
+    ctx.strokeStyle = clrBarColor(z.v);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(cx, egoY, r, z.a0, z.a1); ctx.stroke();
+  });
+
+  // Road Center Guide Line
+  const rcx = Math.max(-1, Math.min(1, Number(d.roadCenterX || 0)));
+  if (d.hasRoad) {
+    ctx.strokeStyle = 'rgba(146,82,184,0.85)';
+    ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx, egoY);
+    ctx.lineTo(cx + rcx * rw * 0.36, egoY - maxR * 0.92);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // V3 5-Step Predicted Trajectory (Traj5)
+  const traj = Array.isArray(d.traj5) ? d.traj5 : [];
+  if (traj.length >= 2) {
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(cx, egoY);
+    traj.forEach((pt, idx) => {
+      const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
+      const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
+      const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * rw * 0.42;
+      const py = egoY - Math.max(0.08, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length))) * maxR * 0.90;
+      ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    traj.forEach((pt, idx) => {
+      const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
+      const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
+      const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * rw * 0.42;
+      const py = egoY - Math.max(0.08, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length))) * maxR * 0.90;
+      ctx.fillStyle = idx === traj.length - 1 ? '#4ade80' : '#67e8f9';
+      ctx.beginPath(); ctx.arc(px, py, idx === traj.length - 1 ? 4 : 2.8, 0, Math.PI * 2); ctx.fill();
+    });
+  } else {
+    // Steer arrow fallback from rawAct.lx
+    const raw = d.rawAct || {};
+    const steer = Number(raw.lx || 0);
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(cx, egoY);
+    ctx.quadraticCurveTo(cx, egoY - maxR * 0.45, cx + steer * rw * 0.34, egoY - maxR * 0.82);
+    ctx.stroke();
+  }
+
+  // Detected Objects (projected into radar space)
+  const dets = Array.isArray(d.detections) ? d.detections : [];
+  dets.forEach(det => {
+    const px = Math.max(14, Math.min(rw - 14, Number(det.cx || 0.5) * rw));
+    const py = Math.max(14, Math.min(egoY - 12, Number(det.cy || 0.5) * egoY));
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(px - 5, py - 4, 10, 8);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
+    ctx.strokeRect(px - 5, py - 4, 10, 8);
+    ctx.fillStyle = '#fde047';
+    ctx.font = 'bold 9px ui-monospace,monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${String(det.label || 'car').slice(0, 5)} ${Math.round((det.conf || 0) * 100)}%`, px, py - 6);
+  });
+
+  // Ego triangle
+  ctx.fillStyle = '#22c55e';
+  ctx.beginPath();
+  ctx.moveTo(cx, egoY - 8); ctx.lineTo(cx - 6, egoY + 5); ctx.lineTo(cx + 6, egoY + 5);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.restore();
+}
+
+function renderV22Models(d) {
+  if (!d || !d.ok) return;
+  lastV22Data = d;
+  const isV22 = d.isV22Mode !== false;
+  const v22El = document.getElementById('v22Panel');
+  const v1El = document.getElementById('v1Panel');
+  if (v22El) v22El.style.display = isV22 ? 'flex' : 'none';
+  if (v1El) v1El.style.display = isV22 ? 'none' : 'flex';
+
+  const eb = document.getElementById('mEngineBadge');
+  const modelVer = String(d.modelVersion || (d.isV3 !== false ? 'V3-EgoMemory-RoPE' : 'V3-Legacy'));
+  if (eb) eb.textContent = isV22 ? `🧠 ${modelVer} (8.199M · ANE)` : '🎛️ V1 混合感知引擎';
+  const v3b = document.getElementById('mIsV3Badge');
+  if (v3b) {
+    const isV3Flag = d.isV3 === true;
+    v3b.textContent = `isV3: ${isV3Flag ? 'true' : 'false'}`;
+    v3b.style.background = isV3Flag ? '#14532d' : '#78350f';
+    v3b.style.borderColor = isV3Flag ? '#22c55e' : '#f59e0b';
+    v3b.style.color = isV3Flag ? '#dcfce7' : '#fde68a';
+  }
+  const regBadge = document.getElementById('mRegressBadge');
+  if (regBadge) {
+    const regCnt = Number(d.stageRegressionCount || 0);
+    regBadge.textContent = `🔄 意圖倒退: ${regCnt} 次`;
+    regBadge.style.borderColor = regCnt > 0 ? '#ef4444' : '#22c55e';
+    regBadge.style.color = regCnt > 0 ? '#fecaca' : '#86efac';
+    regBadge.style.background = regCnt > 0 ? '#7f1d1d' : '#0f172a';
+  }
+  const rs = document.getElementById('mRunState');
+  const vlmTuning = !!(d.vlmTuningActive || (d.mapSearch && d.mapSearch.isRunning) || d.mapSearchRunning || (lite && (lite.vlmTuningActive || lite.mapSearchRunning)));
+  const mapRunning = !!((d.mapSearch && d.mapSearch.isRunning) || d.mapSearchRunning || (lite && lite.mapSearchRunning));
+  if (rs) {
+    if (d.humanTakeover) { rs.textContent = '🎮 手把接管'; rs.style.color = '#fb923c'; }
+    else if (vlmTuning) {
+      rs.textContent = mapRunning ? '⚡ 啟動 AI 中（VLM 調適／地圖搜尋）' : '⚡ 啟動 AI 中（VLM 調適中）';
+      rs.style.color = '#22d3ee';
+    }
+    else if (d.aiRunning) { rs.textContent = '⚡ V3 AI 推論中'; rs.style.color = '#4ade80'; }
+    else if (d.fsdHudEnabled) { rs.textContent = '👁️ V3 被動預覽中 (不動手把)'; rs.style.color = '#38bdf8'; }
+    else { rs.textContent = '⚪ V3 模型待命中'; rs.style.color = '#94a3b8'; }
+  }
+  const vMs = Number(d.visionMs || 0), wMs = Number(d.wmMs || 0), tMs = Number(d.aneMs || (vMs + wMs));
+  const hz = tMs > 0.2 ? Math.min(999, Math.round(1000 / tMs)) : 0;
+  const lp = document.getElementById('mLatPill');
+  if (lp) lp.textContent = tMs > 0.1 ? `Vision ${vMs.toFixed(1)}ms • WM ${wMs.toFixed(1)}ms • Total ${tMs.toFixed(1)}ms (${hz}Hz)` : 'Vision -ms • WM -ms（尚未啟動推論）';
+  if (!isV22) return;
+  renderV3SixStageBar(d);
+  syncV3ConfigUI(d);
+
+  // Depth L/C/R
+  const lcr = d.depthClearanceLCR || [0.85, 0.85, 0.85];
+  setGaugeBar('barDepL', 'txtDepL', lcr[0], clrBarColor(lcr[0]));
+  setGaugeBar('barDepC', 'txtDepC', lcr[1], clrBarColor(lcr[1]));
+  setGaugeBar('barDepR', 'txtDepR', lcr[2], clrBarColor(lcr[2]));
+  const ds = document.getElementById('mDepSummary');
+  if (ds) ds.textContent = `L${Math.round(lcr[0]*100)} / C${Math.round(lcr[1]*100)} / R${Math.round(lcr[2]*100)}%`;
+
+  // SemSeg summary
+  const ss = document.getElementById('mSemSummary');
+  if (ss) ss.textContent = `${d.hasRoad ? '有路' : '無路'} (${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)}) • 水域 ${Math.round(Number(d.waterFrac||0)*100)}%`;
+
+  // Traj5 + Detections
+  const dets = Array.isArray(d.detections) ? d.detections : [];
+  const dc = document.getElementById('mDetCnt');
+  if (dc) dc.textContent = `偵測 ${dets.length} 件 • 軌跡 ${(d.traj5||[]).length} 點`;
+  const tf = document.getElementById('mTrajFoot');
+  if (tf) tf.textContent = `路心 ${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)} • GPS ${d.hasGpsAux ? '導航中(' + Number(d.navSteerAux||0).toFixed(2) + ')' : '無'} • 移動量 ${Number(d.motionEma||0).toFixed(3)}`;
+  drawModelTrajCanvas(d);
+
+  // S1 13-Class Probability Matrix
+  const s1st = document.getElementById('mS1State');
+  if (s1st) s1st.textContent = d.s1StateZh || d.s1State || '❓ 辨識中';
+  const s1q = document.getElementById('mS1Qte');
+  if (s1q) {
+    const q = d.s1QTE || 'none';
+    s1q.textContent = q === 'none' ? 'QTE: 無' : `⚡ QTE: ${q} (${Math.round(Number(d.qteConfidence||0)*100)}%)`;
+    s1q.style.color = q === 'none' ? '#94a3b8' : '#f472b6';
+  }
+  const s1v = document.getElementById('mS1Vlm');
+  if (s1v) s1v.style.display = d.needsVLMMenuAssist ? 'inline-block' : 'none';
+  const probs = d.s1StateProbs13 || [];
+  const m13 = document.getElementById('s1Matrix13');
+  if (m13) {
+    const warnIdx = new Set([5, 6, 7, 8, 10]);
+    m13.innerHTML = S1_ZH_LABELS.map((lbl, i) => {
+      const p = Math.max(0, Math.min(1, Number(probs[i] || 0)));
+      const pct = Math.round(p * 100);
+      const isAct = p >= 0.50;
+      const cls = isAct ? (warnIdx.has(i) ? 's1-cell warn' : 's1-cell on') : 's1-cell';
+      const col = isAct ? (warnIdx.has(i) ? '#fb923c' : '#22c55e') : '#38bdf8';
+      return `<div class="${cls}">
+        <div class="s1-top"><span>${lbl}</span><span class="mono" style="color:${isAct ? '#fff' : '#94a3b8'}">${pct}%</span></div>
+        <div class="m-btrack" style="height:6px;"><div class="m-bfill" style="width:${pct}%;background:${col};"></div></div>
+      </div>`;
+    }).join('');
+  }
+
+  // S0 Confidence Gauges & Safety Flags
+  const fsm = document.getElementById('mFsmPill');
+  if (fsm) {
+    fsm.textContent = `FSM: ${d.fsmOverride || 'IDLE'}`;
+    fsm.style.color = (d.fsmOverride && d.fsmOverride !== 'IDLE' && d.fsmOverride !== 'POLICY') ? '#fbbf24' : '#38bdf8';
+  }
+  setGaugeBar('barRisk', 'txtRisk', d.riskProbCal, Number(d.riskProbCal||0) > 0.5 ? '#ef4444' : '#f59e0b');
+  setGaugeBar('barActConf', 'txtActConf', d.actConf, '#22c55e');
+  setGaugeBar('barOod', 'txtOod', d.oodConf, '#22d3ee');
+  setGaugeBar('barStuck', 'txtStuck', d.stuckProb, Number(d.stuckProb||0) > 0.5 ? '#f97316' : '#facc15');
+  setGaugeBar('barRmse', 'txtRmse', Math.min(1, Number(d.latentRmse||0)), '#a855f7', '', true);
+  const txtRmse = document.getElementById('txtRmse');
+  if (txtRmse) txtRmse.textContent = Number(d.latentRmse || 0).toFixed(2);
+  const sf = document.getElementById('mSafetyFlags');
+  if (sf) {
+    const flags = [];
+    if (d.safetyBrakeActive) flags.push('<span class="pill" style="background:#7f1d1d;color:#fecaca;">🚨 安全急煞</span>');
+    if (d.lowConfCaution) flags.push('<span class="pill" style="background:#78350f;color:#fde68a;">⚠️ 低信心減速</span>');
+    if (d.ruleLoopBreaker && d.ruleLoopBreaker.active) flags.push(`<span class="pill" style="background:#581c87;color:#e9d5ff;">🔁 破迴圈 (${esc(d.lastBrokenRule||'')})</span>`);
+    sf.innerHTML = flags.join('');
+  }
+  const ex = document.getElementById('mExplainZh');
+  if (ex) ex.textContent = d.explanationZh || 'V3 世界模型待命中';
+
+  // S0 Sticks, Triggers & 10-Button Probabilities
+  const actC = d.actCont || {};
+  const raw = d.rawAct || {};
+  const lx = Number(d.aiRunning ? (actC.lx || 0) / 32767 : (raw.lx || 0));
+  const ly = Number(d.aiRunning ? (actC.ly || 0) / 32767 : (raw.ly || 0));
+  const rx = Number(d.aiRunning ? (actC.rx || 0) / 32767 : (raw.rx || 0));
+  const ry = Number(d.aiRunning ? (actC.ry || 0) / 32767 : (raw.ry || 0));
+  const r2 = Number(d.aiRunning ? (actC.r2 || 0) / 255 : (raw.r2 || 0));
+  const l2 = Number(d.aiRunning ? (actC.l2 || 0) / 255 : (raw.l2 || 0));
+  const dL = document.getElementById('dotL'), dR = document.getElementById('dotR');
+  if (dL) { dL.style.left = `${(50 + Math.max(-1, Math.min(1, lx)) * 38).toFixed(1)}%`; dL.style.top = `${(50 + Math.max(-1, Math.min(1, ly)) * 38).toFixed(1)}%`; }
+  if (dR) { dR.style.left = `${(50 + Math.max(-1, Math.min(1, rx)) * 38).toFixed(1)}%`; dR.style.top = `${(50 + Math.max(-1, Math.min(1, ry)) * 38).toFixed(1)}%`; }
+  const tL = document.getElementById('txtStickL'), tR = document.getElementById('txtStickR');
+  if (tL) tL.textContent = `L (${lx.toFixed(2)}, ${ly.toFixed(2)})`;
+  if (tR) tR.textContent = `R (${rx.toFixed(2)}, ${ry.toFixed(2)})`;
+  setGaugeBar('barR2', 'txtR2', r2, '#22c55e');
+  setGaugeBar('barL2', 'txtL2', l2, '#ef4444');
+  const ak = document.getElementById('mActKeys');
+  if (ak) ak.textContent = (actC.activeKeys && actC.activeKeys.length) ? actC.activeKeys.join(' + ') : '無按鍵';
+  const bp = d.btnProbs10 || [];
+  const bg = document.getElementById('mBtn10Grid');
+  if (bg) {
+    bg.innerHTML = BTN10_LABELS.map((lbl, i) => {
+      const p = Math.max(0, Math.min(1, Number(bp[i] || 0)));
+      const pct = Math.round(p * 100);
+      return `<div class="btn10-cell ${p >= 0.45 ? 'on' : ''}">
+        <div>${lbl} <span style="color:#94a3b8">${pct}%</span></div>
+        <div class="m-btrack" style="height:4px;margin-top:2px;"><div class="m-bfill" style="width:${pct}%;background:${p>=0.45?'#4ade80':'#38bdf8'};"></div></div>
+      </div>`;
+    }).join('');
+  }
+
+  // S2 Intent Chain Strip
+  const s2g = document.getElementById('mS2Goal');
+  if (s2g) s2g.textContent = `目標：${d.goal || '-'} (${d.intentProgress || '-'})`;
+  const s2c = document.getElementById('mS2Chain');
+  if (s2c) {
+    const ch = Array.isArray(d.intentChain) ? d.intentChain : [];
+    const curIdx = Number(d.activeIntentIndex || 0);
+    s2c.innerHTML = ch.map((n, idx) => {
+      const cls = idx < curIdx ? 's2-node done' : (idx === curIdx ? 's2-node active' : 's2-node');
+      const ico = idx < curIdx ? '✓ ' : (idx === curIdx ? '▶ ' : '');
+      return `${idx > 0 ? '<span style="color:#475569;">→</span>' : ''}<span class="${cls}">${ico}${esc(n.titleZh || n.id)}</span>`;
+    }).join('');
+  }
+
+  // Refresh V2.2 Depth & SemSeg preview JPEGs smoothly on every poll (~5 Hz, zero flicker double-buffer!)
+  if (d.hasDepthPreview || d.hasSemSegPreview) {
+    refreshV22Img('iV22Depth', 'phV22Depth', '/api/v22/depth.jpg');
+    refreshV22Img('iV22Sem', 'phV22Sem', '/api/v22/semseg.jpg');
+  }
+}
+
+const v22ImgBusy = {};
+function refreshV22Img(imgId, phId, url) {
+  if (v22ImgBusy[imgId] || curTab !== 'models' || document.hidden) return;
+  v22ImgBusy[imgId] = true;
+  const loader = new Image();
+  loader.onload = () => {
+    const el = document.getElementById(imgId), ph = document.getElementById(phId);
+    if (el) { el.src = loader.src; el.style.display = 'block'; }
+    if (ph) ph.style.display = 'none';
+    v22ImgBusy[imgId] = false;
+  };
+  loader.onerror = () => { v22ImgBusy[imgId] = false; };
+  loader.src = url + '?t=' + Date.now();
+}
+
+let v22Busy = false;
+async function pollV22Models() {
+  if (v22Busy || document.hidden || curTab !== 'models') return;
+  v22Busy = true;
+  try {
+    const r = await fetch('/api/v22/status', { cache: 'no-store' });
+    if (r.ok) renderV22Models(await r.json());
+  } catch (_) {
+  } finally {
+    v22Busy = false;
+  }
+}
+
+function syncModelsPoll() {
+  const want = !document.hidden && curTab === 'models';
+  if (want && !v22PollTimer) {
+    pollV22Models();
+    v22PollTimer = setInterval(pollV22Models, 200);
+  } else if (!want && v22PollTimer) {
+    clearInterval(v22PollTimer);
+    v22PollTimer = null;
   }
 }
 
@@ -1863,7 +3216,7 @@ function syncWebDepthStream() {
   const img = document.getElementById('iDepth');
   const ph = document.getElementById('depthPlaceholder');
   if (!img) return;
-  const want = webDepthEnabled && !document.hidden && lite.connected && lite.webLiveEnabled !== false;
+  const want = curTab === 'spatial' && webDepthEnabled && !document.hidden && lite.connected && lite.webLiveEnabled !== false;
   if (!want) {
     if (webDepthStreamActive) stopWebDepthStream();
     if (ph && !webDepthEnabled) { ph.style.display = 'block'; ph.textContent = '🧱 Depth 4Hz+GPU 已暫停'; }
@@ -2159,6 +3512,7 @@ function classifyBevEntity(o) {
 
 function drawSideBev(fsd, target, payload) {
   lastBevPayload = payload || lastBevPayload;
+  if (curTab !== 'spatial') return;
   const cv = document.getElementById('cSideBev');
   if (!cv) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -2502,7 +3856,7 @@ function sendStick(side, x, y, active, force = false) {
 function bindStick(zoneId, knobId, readId, side) {
   const zone = document.getElementById(zoneId), knob = document.getElementById(knobId), read = document.getElementById(readId);
   if (!zone || !knob) return;
-  const maxR = 36;
+  const maxR = 24;
   const move = (e) => {
     const r = zone.getBoundingClientRect();
     let dx = e.clientX - (r.left + r.width / 2), dy = e.clientY - (r.top + r.height / 2);
@@ -2514,7 +3868,6 @@ function bindStick(zoneId, knobId, readId, side) {
     sendStick(side, nx, ny, true);
   };
   zone.addEventListener('pointerdown', (e) => {
-    if (!padUnlocked) return;
     e.preventDefault();
     stickDrag[side].active = true;
     zone.classList.add('active');
@@ -2553,7 +3906,7 @@ function syncLivePad(pad) {
     const k = btn.dataset.key;
     btn.classList.toggle('live-on', ks.has(k) || (k === 'focus' && ks.has('l3') && ks.has('r3')));
   });
-  const maxR = 34;
+  const maxR = 22;
   if (!stickDrag.left.active) {
     document.getElementById('stickKnobL').style.transform = `translate(${(Number(pad.lx || 0) * maxR).toFixed(1)}px,${(Number(pad.ly || 0) * maxR).toFixed(1)}px)`;
     document.getElementById('stickReadL').textContent = fmtPolar(pad.lx, -Number(pad.ly || 0));
@@ -2668,45 +4021,85 @@ function drawWires() {
   svg.innerHTML = out.join('');
 }
 
+async function saveMergedGoal() {
+  const g = (document.getElementById('inGoal')?.value || '').trim();
+  if (!g) return;
+  if (lite.enginePreset === 'local-world-model-v2') {
+    await fetch('/api/v22/goal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ goal: g }) }).catch(() => {});
+  } else {
+    await act('set_goals', { longTermGoal: g, shortTermGoal: g });
+  }
+  lastTreeHash = '';
+  fetchTabData();
+}
+
 function renderTreeDOM() {
   if (!lastTreeData) return;
   const all = lastTreeData.nodes || [];
   lastNodesById = {};
   all.forEach(n => { lastNodesById[n.id] = n; });
-  const stages = [
-    { id:1, idx:'01', name:'感知層', tint:'#22d3ee', flow:'↓ 視訊 / YOLO / Depth / HUD 匯流至大腦' },
-    { id:2, idx:'02', name:'思考與意圖層', tint:'#3b82f6', flow:'↓ 輸出 Layer A/B 原子意圖與微目標' },
-    { id:3, idx:'03', name:'情境路由與反射層', tint:'#60a5fa', flow:'↓ 鎖定專精狀態機分支（含 QTE/看門狗插隊）' },
-    { id:4, idx:'04', name:'專精執行分支層', tint:'#f97316', flow:'↓ 60Hz 控制向量進入安全閘與手把' },
-    { id:5, idx:'05', name:'安全閘與手把輸出層', tint:'#2dd4bf', flow:'' }
-  ];
+
+  // Render Merged Intent Chain right above the compact Decision Tree
+  const mis = document.getElementById('mergedIntentSteps');
+  if (lastTreeData.mode === 'v22') {
+    const ch = lastTreeData.v22IntentChain || [];
+    const curIdx = Number(lastTreeData.v22IntentIndex || 0);
+    const acM = document.getElementById('acMode'), acG = document.getElementById('acGoal'), acS = document.getElementById('acStep');
+    if (acM) acM.textContent = `🧠 ${lastTreeData.modelVersion || 'V3'} S2 意圖鏈`;
+    if (acG) acG.textContent = `🎯 ${lastTreeData.v22Goal || '-'}`;
+    const regT = Number(lastTreeData.stageRegressionCount || 0);
+    if (acS) acS.textContent = `步進 ${Math.min(curIdx + 1, Math.max(1, ch.length))}/${Math.max(1, ch.length)} • 倒退 ${regT} 次`;
+    if (mis) {
+      mis.innerHTML = ch.map((n, idx) => {
+        const cls = idx < curIdx ? 's2-node done' : (idx === curIdx ? 's2-node active' : 's2-node');
+        const ico = idx < curIdx ? '✓ ' : (idx === curIdx ? '▶ ' : '');
+        return `${idx > 0 ? '<span style="color:#475569;">→</span>' : ''}<span class="${cls}">${ico}${esc(n.titleZh || n.id)}</span>`;
+      }).join('');
+    }
+    const inG = document.getElementById('inGoal');
+    if (inG && !goalsLoaded && lastTreeData.v22Goal) { inG.value = lastTreeData.v22Goal; goalsLoaded = true; }
+  }
+
+  const stages = lastTreeData.mode === 'v22'
+    ? [
+        { id:1, idx:'01', name:'感知與狀態', tint:'#22d3ee' },
+        { id:2, idx:'02', name:'意圖與世界模型', tint:'#818cf8' },
+        { id:3, idx:'03', name:'FSM 分支與安全仲裁', tint:'#f97316' },
+        { id:4, idx:'04', name:'60Hz 手把輸出', tint:'#2dd4bf' }
+      ]
+    : [
+        { id:1, idx:'01', name:'感知層', tint:'#22d3ee' },
+        { id:2, idx:'02', name:'思考與意圖層', tint:'#3b82f6' },
+        { id:3, idx:'03', name:'情境路由與反射層', tint:'#60a5fa' },
+        { id:4, idx:'04', name:'執行分支層', tint:'#f97316' },
+        { id:5, idx:'05', name:'安全閘與手把輸出', tint:'#2dd4bf' }
+      ];
+
   let html = '';
-  stages.forEach((st, si) => {
+  stages.forEach(st => {
     const sAll = all.filter(n => n.stage === st.id);
+    if (!sAll.length) return;
     const actCnt = sAll.filter(n => n.active).length;
-    const vis = activeOnly ? sAll.filter(n => n.active || n.id === selNodeId) : sAll;
-    const list = vis.length ? vis : sAll.slice(0, 1);
-    html += `<div class="sband" style="--stint:${st.tint}">
-      <div class="shead"><span class="sidx">${st.idx}</span><span class="sname">${st.name}</span><span class="scnt ${actCnt > 0 ? 'on' : ''}">${actCnt}/${sAll.length} 啟用</span></div>
-      <div class="sgrid">`;
-    list.forEach(n => {
+    const list = activeOnly ? sAll.filter(n => n.active || n.id === selNodeId) : sAll;
+    const shown = list.length ? list : sAll.slice(0, 1);
+    html += `<div class="dt-stage">
+      <div class="dt-shd"><span style="color:${st.tint}">${st.idx} ${st.name}</span><span class="mono" style="color:${actCnt > 0 ? '#4ade80' : '#64748b'};font-size:10px;">${actCnt}/${sAll.length} 亮燈</span></div>
+      <div class="dt-grid">`;
+    shown.forEach(n => {
       const sel = selNodeId === n.id;
-      const topP = si > 0 ? '<span class="tport in"></span>' : '';
-      const botP = si < stages.length - 1 ? '<span class="tport out"></span>' : '';
-      html += `<div class="tnode ${n.active ? 'on' : ''} ${sel ? 'sel' : ''}" data-nid="${esc(n.id)}" style="--ntint:${n.tint || st.tint}" onclick="selectNode('${esc(n.id)}')">
-        ${topP}${botP}
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
-          <div style="font-weight:800;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><span class="tcode">${esc(n.code || '')}</span>${esc(n.title)}</div>
+      const hzVal = Number(n.hz || 0);
+      const cntVal = Number(n.count || 0);
+      const isLit = !!n.active || hzVal > 0;
+      html += `<div class="dt-tile ${isLit ? 'on' : ''} ${sel ? 'sel' : ''}" data-nid="${esc(n.id)}" style="--ntint:${n.tint || st.tint}" onclick="selectNode('${esc(n.id)}')">
+        <div class="dt-top"><span class="dt-led"></span><span style="color:var(--mut);font-family:ui-monospace,monospace;font-size:9.5px;">${esc(n.code || '')}</span><span>${esc(n.title)}</span></div>
+        <div class="dt-metrics">
+          <span class="dt-fps">${hzVal > 0 ? hzVal.toFixed(1) + ' FPS' : '0 FPS'}</span>
+          <span class="dt-cnt">${cntVal} 次</span>
         </div>
-        <div class="mono" style="color:${n.active ? '#86efac' : 'var(--mut)'};margin-top:2px;">${esc(n.status)}</div>
-        ${n.summary ? `<div class="tsum" style="color:#cbd5e1;margin-top:3px;font-size:11px;">${esc(n.summary)}</div>` : ''}
+        <div class="dt-st">${esc(n.status || '-')}</div>
       </div>`;
     });
     html += `</div></div>`;
-    if (si < stages.length - 1) {
-      const nextAct = all.some(n => n.stage === stages[si + 1].id && n.active);
-      html += `<div class="sconn"><span class="sconn-pill ${(actCnt > 0 && nextAct) ? 'on' : ''}" style="--ctint:${st.tint}">${esc(st.flow)}</span></div>`;
-    }
   });
   document.getElementById('treeList').innerHTML = html;
 
@@ -2715,7 +4108,7 @@ function renderTreeDOM() {
   if (!sn) {
     insp.classList.remove('open');
   } else {
-    document.getElementById('gwInspTitle').textContent = `[${sn.code || '-'}] ${sn.title}（${sn.status}）`;
+    document.getElementById('gwInspTitle').textContent = `[${sn.code || '-'}] ${sn.title}（${Number(sn.hz||0).toFixed(1)} FPS · ${Number(sn.count||0)} 次）`;
     document.getElementById('gwInspIn').innerHTML = esc(sn.inText || '-').replace(/\n/g, '<br>');
     document.getElementById('gwInspOut').innerHTML = esc(sn.outText || '-').replace(/\n/g, '<br>');
     const nxt = sn.next || [];
@@ -2727,7 +4120,6 @@ function renderTreeDOM() {
       : '<span style="color:var(--mut)">終端輸出節點（直接送至 PS5 DualSense）</span>';
     insp.classList.add('open');
   }
-  requestAnimationFrame(drawWires);
 }
 
 /* Causal Intent Trace Renderer */
@@ -2780,73 +4172,60 @@ async function pollLite() {
     lite = await r.json();
     document.getElementById('pConn').textContent = lite.connected ? '🟢 已連線' : (lite.connecting ? '🟡 連線中' : '⚪ 未連線');
     document.getElementById('pFps').textContent = `${lite.videoFPS} FPS • AI ${lite.aiFPS}`;
-    document.getElementById('pBranch').textContent = lite.branch || '待命';
+    const isVlmTuningLite = !!(lite.vlmTuningActive || lite.mapSearchRunning);
+    document.getElementById('pBranch').textContent = isVlmTuningLite
+      ? (lite.mapSearchRunning ? '⚡ 啟動 AI 中（VLM 調適／地圖搜尋）' : '⚡ 啟動 AI 中（VLM 調適中）')
+      : (lite.branch || '待命');
     const hpStr = (typeof lite.hpBars === 'number' && lite.hpBars >= 0) ? `HP ${lite.hpBars}/${lite.hpMaxBars}格` : `HP ${lite.hp >= 0 ? lite.hp + '%' : '滿血'}`;
     document.getElementById('pHud').textContent = `${hpStr} • ★${lite.wanted}`;
     document.getElementById('pTx').textContent = '輸出：' + (lite.txSummary || '-');
     document.getElementById('bConn').textContent = lite.connected ? '斷線' : '⚡ 連線';
     document.getElementById('bConn').className = lite.connected ? '' : 'ok';
-    document.getElementById('bAi').textContent = lite.aiRunning ? '⏹ 停止 AI' : '▶ 啟動 AI';
-    document.getElementById('bAi').className = lite.aiRunning ? 'err' : 'ok';
-    if (!goalsLoaded && (lite.longTermGoal || lite.shortTermGoal)) {
-      document.getElementById('inLT').value = lite.longTermGoal || '';
-      document.getElementById('inST').value = lite.shortTermGoal || '';
-      goalsLoaded = true;
+    document.getElementById('bAi').textContent = lite.aiRunning
+      ? '⏹ 停止 AI'
+      : (isVlmTuningLite ? '⚡ AI 中（VLM 調適）' : '▶ 啟動 AI');
+    document.getElementById('bAi').className = lite.aiRunning ? 'err' : (isVlmTuningLite ? 'on' : 'ok');
+    if (!goalsLoaded && lite.enginePreset !== 'local-world-model-v2' && (lite.shortTermGoal || lite.longTermGoal)) {
+      const inG = document.getElementById('inGoal');
+      if (inG) { inG.value = lite.shortTermGoal || lite.longTermGoal || ''; goalsLoaded = true; }
     }
-    renderActionChain(lite.actionChain);
+    if (lite.enginePreset !== 'local-world-model-v2') renderActionChain(lite.actionChain);
     syncLivePad(lite.pad);
     syncVideo();
-    syncWebDepthStream();
-    const dfEl = document.getElementById('depthFpsBadge');
-    if (dfEl) {
-      const df = Number(lite.depthCompositeFPS || 0);
-      dfEl.textContent = df > 0 ? `${df.toFixed(0)} FPS` : '-- FPS';
-    }
+    syncModelsPoll();
     updateFsdButton();
-    if (!isFsdHudActive()) updateSidePerception(lite.vision, lite.intentTarget, null);
+    if (lite.enginePreset !== 'local-world-model-v2' && !isFsdHudActive()) updateSidePerception(lite.vision, lite.intentTarget, null);
   } catch (_) {}
 }
 
 async function fetchTabData() {
-  if (document.hidden || curTab === 'pad') return;
+  if (document.hidden || curTab === 'pad' || curTab === 'models') return;
   try {
     if (curTab === 'tree') {
-      const d = await (await fetch('/api/tree', { cache: 'no-store' })).json();
+      const [trRes, chRes] = await Promise.all([
+        fetch('/api/tree', { cache: 'no-store' }),
+        fetch('/api/chain', { cache: 'no-store' })
+      ]);
+      const d = await trRes.json();
       const h = JSON.stringify(d) + activeOnly;
-      if (h === lastTreeHash) return;
-      lastTreeHash = h;
-      lastTreeData = d;
-      document.getElementById('treeRoute').textContent = '路由：' + (d.activeRoute || '-');
-      document.getElementById('bActOnly').className = activeOnly ? 'on' : '';
-      renderTreeDOM();
-    } else if (curTab === 'chain') {
-      const d = await (await fetch('/api/chain', { cache: 'no-store' })).json();
-      const h = JSON.stringify(d);
-      if (h === lastChainHash) return;
-      lastChainHash = h;
-      lastChainData = d;
-      renderActionChain(d.actionChain);
-      renderIntentEvents();
+      if (h !== lastTreeHash) {
+        lastTreeHash = h;
+        lastTreeData = d;
+        document.getElementById('treeRoute').textContent = '路由：' + (d.activeRoute || '-');
+        document.getElementById('bActOnly').className = activeOnly ? 'on' : '';
+        renderTreeDOM();
+      }
+      if (chRes.ok) {
+        const cd = await chRes.json();
+        const ch = JSON.stringify(cd);
+        if (ch !== lastChainHash) {
+          lastChainHash = ch;
+          lastChainData = cd;
+          renderIntentEvents();
+        }
+      }
     } else if (curTab === 'xpu') {
       await fetchXpuData();
-    } else if (curTab === 'tuning') {
-      const d = await (await fetch('/api/tuning_lite', { cache: 'no-store' })).json();
-      const h = JSON.stringify(d);
-      if (h === lastTuneHash) return;
-      lastTuneHash = h;
-      const best = Object.entries(d.bestTimeByLevel || {}).map(([k, v]) => `${k}:${v}s`).join(' | ');
-      document.getElementById('tuneMeta').textContent = `目前關卡：${d.level}（限時 ${d.timeoutSec}s）｜最佳：${best || '-'}`;
-      document.getElementById('tuneHist').innerHTML = (d.history || []).map(x =>
-        `<div class="hist"><div><b>[${esc(x.level)}] ${esc(x.status)}</b> <span class="mono" style="color:var(--mut)">${esc(x.timestamp)}</span></div><div style="color:#cbd5e1">${esc(x.result)}</div>${x.proof ? `<video controls preload="none" src="/api/proof/${encodeURIComponent(x.proof)}"></video>` : ''}</div>`
-      ).join('') || '<div style="color:var(--mut)">尚無紀錄</div>';
-    } else if (curTab === 'tl') {
-      const d = await (await fetch('/api/timeline_lite', { cache: 'no-store' })).json();
-      const h = JSON.stringify(d);
-      if (h === lastTlHash) return;
-      lastTlHash = h;
-      document.getElementById('tlList').innerHTML = (d.items || []).map(i =>
-        `<div class="hist"><span style="color:var(--acc)">${esc(i.ts)}</span> <b>${esc(i.src)}</b> ${esc(i.detail)}</div>`
-      ).join('') || '尚無時間軸紀錄';
     }
   } catch (_) {}
 }
@@ -2858,8 +4237,9 @@ window.addEventListener('resize', () => {
 if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(() => requestAnimationFrame(drawWires)).observe(document.getElementById('treeList'));
 }
-document.addEventListener('visibilitychange', () => { syncVideo(); syncWebDepthStream(); });
+document.addEventListener('visibilitychange', () => { syncVideo(); syncModelsPoll(); });
 document.getElementById('bMode').textContent = streamMode === 'h264' ? '⚡ H.264 60fps' : '🖼️ MJPEG';
+syncModelsPoll();
 pollLite();
 fetchTabData();
 setInterval(pollLite, 900);

@@ -65,6 +65,9 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let depthOpenL: Double
         public let depthOpenC: Double
         public let depthOpenR: Double
+        public let depthBins15: [Double]
+        /// Default false: pure Route + Deepest-Depth steering (ignores noisy BEV). When true, BEV feeds back into control!
+        public let enableBEVFeedback: Bool
         public let frontCollisionRisk: Bool
         public let motionEnergy: Double
         // Neon-pink / donut lockpick ring glow (immune to warm red car paint!)
@@ -89,6 +92,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let purePursuitTangentDeg: Double
         public let purePursuitCurvatureDeg: Double
         public let purePursuitArrowDeg: Double
+        public let purePursuitArrowDetected: Bool
         public let purePursuitLookaheadM: Double
         public let roadOpenL: Double
         public let roadOpenC: Double
@@ -142,6 +146,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             depthOpenL: Double,
             depthOpenC: Double,
             depthOpenR: Double,
+            depthBins15: [Double] = [],
+            enableBEVFeedback: Bool = false,
             frontCollisionRisk: Bool,
             motionEnergy: Double,
             ringGlow: Double,
@@ -163,6 +169,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             purePursuitTangentDeg: Double = 0.0,
             purePursuitCurvatureDeg: Double = 0.0,
             purePursuitArrowDeg: Double = 0.0,
+            purePursuitArrowDetected: Bool = false,
             purePursuitLookaheadM: Double = 10.5,
             roadOpenL: Double = 0.35,
             roadOpenC: Double = 0.35,
@@ -206,6 +213,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.depthOpenL = depthOpenL
             self.depthOpenC = depthOpenC
             self.depthOpenR = depthOpenR
+            self.depthBins15 = depthBins15
+            self.enableBEVFeedback = enableBEVFeedback
             self.frontCollisionRisk = frontCollisionRisk
             self.motionEnergy = motionEnergy
             self.ringGlow = ringGlow
@@ -227,6 +236,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.purePursuitTangentDeg = purePursuitTangentDeg
             self.purePursuitCurvatureDeg = purePursuitCurvatureDeg
             self.purePursuitArrowDeg = purePursuitArrowDeg
+            self.purePursuitArrowDetected = purePursuitArrowDetected
             self.purePursuitLookaheadM = purePursuitLookaheadM
             self.roadOpenL = roadOpenL
             self.roadOpenC = roadOpenC
@@ -280,6 +290,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         public let turnSignal: Int          // -1=left blinker, 0=off, +1=right blinker
         public let carGyroYawDeg: Double    // internal vehicle gyroscope heading (-180..+180 deg)
         public let rearViewAnchored: Bool   // rear-of-car reference snapped upon boarding
+        public let tailLockActive: Bool     // true when right-stick RX closed-loop rear camera lock is actively pulling
+        public let tailLockArrowDeg: Double // latest minimap arrow heading (-180..+180 deg, 0=locked behind car)
         public let phase: Phase
         public let statusZh: String
         public let requestMapDropOff: Bool
@@ -310,6 +322,8 @@ public final class CleanSellCarController: @unchecked Sendable {
             turnSignal: Int = 0,
             carGyroYawDeg: Double = 0.0,
             rearViewAnchored: Bool = false,
+            tailLockActive: Bool = false,
+            tailLockArrowDeg: Double = 0.0,
             phase: Phase,
             statusZh: String,
             requestMapDropOff: Bool = false,
@@ -326,6 +340,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             self.tapTriangle = tapTriangle; self.holdTriangle = holdTriangle; self.holdCross = holdCross; self.holdR1 = holdR1; self.tapCircle = tapCircle; self.tapSquare = tapSquare; self.tapDpadRight = tapDpadRight
             self.tapL3Horn = tapL3Horn; self.tapR3Recenter = tapR3Recenter; self.turnSignal = turnSignal
             self.carGyroYawDeg = carGyroYawDeg; self.rearViewAnchored = rearViewAnchored
+            self.tailLockActive = tailLockActive; self.tailLockArrowDeg = tailLockArrowDeg
             self.phase = phase; self.statusZh = statusZh
             self.requestMapDropOff = requestMapDropOff
             self.isInVehicle = isInVehicle; self.isLockpicking = isLockpicking
@@ -466,9 +481,118 @@ public final class CleanSellCarController: @unchecked Sendable {
     private var carGyroYawAtLastRecenter: Double = 0.0
     private var tailOffCenterAcc: Double = 0.0
     private var engineConfirmedRunning: Bool = false
+    // Right-stick (RX) closed-loop rear-camera lock (±20° hard guard using minimap player dart arrow):
+    // Verified on live GTA 6: R3 double-tap does NOT recenter sideways camera, whereas RX closed-loop
+    // pulls +90° sideways camera back behind car tail in ~0.6s (~35 frames) even while stationary!
+    private var tailLockEngaged: Bool = false
+    private var prevTailArrowDeg: Double = 0.0
+    private var hasPrevTailArrow: Bool = false
+    private var tailArrowRateFilt: Double = 0.0
+    private var tailRxFilt: Double = 0.0
     // Production OccupancyGridSnapshot-driven high-speed driving planner & controller (100/100 5-lane verified!)
     private let occupancyGridDriver = OccupancyGridDriver(maxSpeedKmh: 150.0)
     public private(set) var lastGridDriverOutput: OccupancyGridDriver.Output? = nil
+
+    /// Public helper so external driving modules (e.g. `WorldModelS0Driver`) reuse the exact same
+    /// over-damped rear-camera forward-alignment lock (`rx`) with their own smoothed steering feedforward.
+    public func stepTailLockForExternalDriver(
+        arrowDeg: Double,
+        arrowDetected: Bool,
+        dt: Double,
+        allowed: Bool,
+        steerFeedforward: Double
+    ) -> (rx: Int16, active: Bool) {
+        return computeTailLockRx(
+            arrowDeg: arrowDeg,
+            arrowDetected: arrowDetected,
+            dt: dt,
+            allowed: allowed,
+            steerFeedforward: steerFeedforward
+        )
+    }
+
+    /// Over-damped closed-loop right-stick `rx` rear-camera forward-alignment lock:
+    /// - Tight ±5° deadband (release at ±3°) + crisp gain (1/38) actively swings sideways camera back behind car tail!
+    /// - Gentle lead compensation (0.13s) + LPF (tau=0.07s) + slew limit (5.0/s) prevents ±35° opposite-side overshoot.
+    /// - Steering feedforward (0.36x) keeps camera smoothly tracking ahead through corners even if minimap dart is briefly occluded.
+    /// Sign verified on live PS5: arrowDeg > 0 (car nose points RIGHT) -> push rx > 0 -> arrowDeg -> 0°!
+    private func computeTailLockRx(arrowDeg: Double, arrowDetected: Bool, dt: Double, allowed: Bool, steerFeedforward: Double = 0.0) -> (rx: Int16, active: Bool) {
+        guard allowed else {
+            tailLockEngaged = false
+            hasPrevTailArrow = false
+            tailArrowRateFilt = 0.0
+            tailRxFilt = 0.0
+            return (0, false)
+        }
+        let alphaOut = 1.0 - exp(-dt / 0.07)
+        let maxStep = 5.0 * dt
+        let ffFollow = (abs(steerFeedforward) > 0.12) ? max(-0.36, min(0.36, steerFeedforward * 0.36)) : 0.0
+
+        guard arrowDetected else {
+            // Even when minimap dart is briefly occluded by cyan route/icons, keep smooth steering-coupled camera follow
+            // instead of dropping RX abruptly to 0!
+            tailLockEngaged = false
+            hasPrevTailArrow = false
+            tailArrowRateFilt = 0.0
+            let lpfRx = tailRxFilt + (ffFollow - tailRxFilt) * alphaOut
+            tailRxFilt += max(-maxStep, min(maxStep, lpfRx - tailRxFilt))
+            if abs(tailRxFilt) < 0.03 { tailRxFilt = 0.0 }
+            return (Int16(max(-32767, min(32767, Int((tailRxFilt * 32767.0).rounded())))), abs(tailRxFilt) >= 0.08)
+        }
+
+        var dArrow = 0.0
+        if hasPrevTailArrow {
+            dArrow = arrowDeg - prevTailArrowDeg
+            while dArrow > 180.0 { dArrow -= 360.0 }
+            while dArrow <= -180.0 { dArrow += 360.0 }
+            let rawRate = max(-320.0, min(320.0, dArrow / max(dt, 0.008)))
+            let alphaR = 1.0 - exp(-dt / 0.06)
+            tailArrowRateFilt += (rawRate - tailArrowRateFilt) * alphaR
+        } else {
+            tailArrowRateFilt = 0.0
+        }
+        prevTailArrowDeg = arrowDeg
+        hasPrevTailArrow = true
+
+        let absErr = abs(arrowDeg)
+        // Tight hysteresis band: engage above 5.0°, release once aligned inside ±3.0° so camera truly stays facing forward!
+        if !tailLockEngaged {
+            if absErr > 5.0 {
+                tailLockEngaged = true
+            } else {
+                // Smoothly blend micro proportional centering + steering follow inside ±5°
+                let microCenter = max(-0.16, min(0.16, arrowDeg / 45.0))
+                let targetIdle = max(-0.38, min(0.38, microCenter + ffFollow))
+                let lpfRx = tailRxFilt + (targetIdle - tailRxFilt) * alphaOut
+                tailRxFilt += max(-maxStep, min(maxStep, lpfRx - tailRxFilt))
+                if abs(tailRxFilt) < 0.03 { tailRxFilt = 0.0 }
+                return (Int16(max(-32767, min(32767, Int((tailRxFilt * 32767.0).rounded())))), false)
+            }
+        } else {
+            if absErr <= 3.0 && abs(tailArrowRateFilt) <= 22.0 {
+                tailLockEngaged = false
+                let lpfRx = tailRxFilt + (ffFollow - tailRxFilt) * alphaOut
+                tailRxFilt += max(-maxStep, min(maxStep, lpfRx - tailRxFilt))
+                if abs(tailRxFilt) < 0.03 { tailRxFilt = 0.0 }
+                return (Int16(max(-32767, min(32767, Int((tailRxFilt * 32767.0).rounded())))), false)
+            }
+        }
+        // Over-damped PD lead compensation tuned so camera briskly swings forward without opposite-side bounce!
+        let predErr = arrowDeg + 0.13 * tailArrowRateFilt
+        var rawRx: Double
+        if (arrowDeg > 0.0 && predErr < -2.0) || (arrowDeg < 0.0 && predErr > 2.0) {
+            // Only release when predicted trajectory actually crosses past 2° on the opposite side
+            rawRx = ffFollow * 0.5
+        } else {
+            let pdTerm = predErr / 38.0
+            let combined = pdTerm + ffFollow * 0.75
+            let cap: Double = (absErr > 25.0) ? 0.92 : 0.65
+            rawRx = max(-cap, min(cap, combined))
+        }
+        let lpfRx = tailRxFilt + (rawRx - tailRxFilt) * alphaOut
+        tailRxFilt += max(-maxStep, min(maxStep, lpfRx - tailRxFilt))
+        return (Int16(max(-32767, min(32767, Int((tailRxFilt * 32767.0).rounded())))), true)
+    }
 
     private func triggerR3ForwardRecenter(nowTs: TimeInterval) {
         r3DoubleTapStartedAt = nowTs
@@ -559,6 +683,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         carGyroYawAtLastRecenter = 0.0
         tailOffCenterAcc = 0.0
         engineConfirmedRunning = false
+        tailLockEngaged = false
+        prevTailArrowDeg = 0.0
+        hasPrevTailArrow = false
+        tailArrowRateFilt = 0.0
+        tailRxFilt = 0.0
         postReverseEscapeUntil = 0
         lastReverseEndedAt = -999.0
         noRouteSince = 0
@@ -643,7 +772,7 @@ public final class CleanSellCarController: @unchecked Sendable {
                 && v.w >= 0.22 && v.w <= 0.90
                 && v.h >= 0.16
                 && v.cx >= 0.30 && v.cx <= 0.70
-                && v.y2 >= 0.78
+                && v.y2 >= 0.72
         }
     }
 
@@ -852,10 +981,11 @@ public final class CleanSellCarController: @unchecked Sendable {
         lastSquareQTEActive = false
 
         // Initial 360° Right-Stick (R) Panoramic Environment Mapping Sweep:
-        // Calibrated against live GTA 6 yaw rate (RX=1.0 => 41.5°/s => 8.65s = full 360° circle) so the 25cm BEV
-        // maps all surrounding red walls, walkable blank space, and parked cars before moving!
+        // ONLY runs on foot! NEVER spin the camera 360° for 9 seconds when already seated in a vehicle
+        // (spinning inside a car ruins rear-view camera lock before driving even starts!).
         if enableInitScan360 && !initScan360Done {
-            if input.wantedStars > 0 || input.takingDamage || inWaterNow {
+            let alreadySeatedInCar = (phase == .driveToDropOff || phase == .startEngine) || (!standingOut && (egoCar || vlmDrv))
+            if alreadySeatedInCar || input.wantedStars > 0 || input.takingDamage || inWaterNow {
                 initScan360Done = true
             } else {
                 if initScan360StartedAt <= 0 {
@@ -990,9 +1120,23 @@ public final class CleanSellCarController: @unchecked Sendable {
             enterStartEngine(nowTs: input.nowTs, settleSec: (input.nowTs < boardingWaitUntil ? boardingSettle : (hasPoliceThreat ? 0.10 : 0.25)))
             return Output(phase: .startEngine, statusZh: hasPoliceThreat ? "🚨🚗 [Clean] 通緝急逃入座 → 立即全力踩油門脫離警察！" : "🚗 [Clean] 已確認入座車內 → 測試發動引擎", isInVehicle: true)
         }
-        // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car!
+        // Hold neutral while confirming an already-seated vehicle so tick 0 NEVER presses △ and ejects out of our own car,
+        // while ALREADY engaging RX closed-loop tail-lock on frame 1!
         if input.nowTs >= walkAwayUntil && !standingOut && (vlmDrv || egoCar) && !Self.hasLockedDoorPrompt(input.ocrLines) {
-            return Output(phase: .findCar, statusZh: "🚗 [Clean] 確認是否已在車內（暫停 △ 防誤下車）", isInVehicle: true)
+            let preLock = computeTailLockRx(
+                arrowDeg: input.purePursuitArrowDeg,
+                arrowDetected: input.purePursuitArrowDetected,
+                dt: dt,
+                allowed: true
+            )
+            return Output(
+                rx: preLock.rx,
+                tailLockActive: preLock.active,
+                tailLockArrowDeg: input.purePursuitArrowDeg,
+                phase: .findCar,
+                statusZh: "🚗 [Clean] 已在車內確認中＋預啟動鎖尾（箭頭\(Int(input.purePursuitArrowDeg))°）",
+                isInVehicle: true
+            )
         }
 
         // Seated-in-unrecognized-vehicle watchdog (e.g. yellow bulldozer whose YOLO box doesn't hit y2>=0.78!):
@@ -1293,7 +1437,7 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
             let closeToDoor = (abs(car.cx - 0.50) <= 0.25 && (car.w >= 0.30 || (car.w >= 0.22 && car.y2 >= 0.72)))
                 || (wedgedAtCarAcc >= 1.2 && car.w >= 0.28 && car.y2 >= 0.78)
-            if closeToDoor && (input.nowTs - lastTriangleAt) >= 1.8 {
+            if closeToDoor && standingOut && (input.nowTs - lastTriangleAt) >= 1.8 {
                 triangleAttemptsOnCar += 1
                 if triangleAttemptsOnCar >= 3 {
                     // Unreachable / prop vehicle -> blacklist, clear memory for this spot, roll back to explore!
@@ -1403,7 +1547,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Priority 4.6: 360° World-Memory Short-Term Goal Loop (Off-Screen Car Navigation strictly avoiding RED walls!)
         // Even when the remembered car is currently behind or beside Jason (NOT visible on screen),
         // route through BLANK 25cm BEV cells around red walls to turn toward and walk right up to that car!
-        if input.shortTermGoalActive {
+        if input.enableBEVFeedback && input.shortTermGoalActive {
             let gLat = input.shortTermGoalLatM
             let gDist = input.shortTermGoalDistM
             let totalDist = hypot(gLat, gDist)
@@ -1628,18 +1772,31 @@ public final class CleanSellCarController: @unchecked Sendable {
         // carjacked vehicles are almost always ALREADY running! Floor high-power R2=225 immediately and transition after 0.18s motion!
         let policeUrgent = input.wantedStars >= 1 || input.ocrLines.contains(where: { $0.contains("投降") })
 
-        // 3a: Wait calmly for door-closing animation (shortened to <=0.50s under police threat!)
+        // 3a: Wait calmly for door-closing animation while ALREADY locking camera behind car via RX closed-loop!
         if input.nowTs < doorSettleUntil {
+            let settleLock = computeTailLockRx(
+                arrowDeg: input.purePursuitArrowDeg,
+                arrowDetected: input.purePursuitArrowDetected,
+                dt: dt,
+                allowed: true
+            )
             if policeUrgent {
                 return Output(
-                    r2: 225, phase: .startEngine,
-                    statusZh: "🚨🚗 [Clean] 警察逼近！入座同步全油門逃離 (\(String(format: "%.1fs", doorSettleUntil - input.nowTs)))",
+                    rx: settleLock.rx,
+                    r2: 225,
+                    tailLockActive: settleLock.active,
+                    tailLockArrowDeg: input.purePursuitArrowDeg,
+                    phase: .startEngine,
+                    statusZh: "🚨🚗 [Clean] 警察逼近！入座同步全油門＋鎖尾逃離 (\(String(format: "%.1fs", doorSettleUntil - input.nowTs)))",
                     isInVehicle: true
                 )
             }
             return Output(
+                rx: settleLock.rx,
+                tailLockActive: settleLock.active,
+                tailLockArrowDeg: input.purePursuitArrowDeg,
                 phase: .startEngine,
-                statusZh: "🚗 [Clean] 等待入座關門（剩 \(String(format: "%.1fs", doorSettleUntil - input.nowTs))）",
+                statusZh: "🚗 [Clean] 等待入座關門＋預鎖尾（剩 \(String(format: "%.1fs", doorSettleUntil - input.nowTs))・箭頭\(Int(input.purePursuitArrowDeg))°）",
                 isInVehicle: true
             )
         }
@@ -1780,18 +1937,27 @@ public final class CleanSellCarController: @unchecked Sendable {
             )
         }
 
-        // Execute gentle probe (or FULL escape throttle under 1★ police threat!):
+        // Execute gentle probe (or FULL escape throttle under 1★ police threat!) while actively locking camera behind car!
         let probeSteer: Int16 = probeReverseNow ? (input.depthOpenR >= input.depthOpenL ? -22000 : 22000) : 0
         let probeR2: UInt8 = probeReverseNow ? 0 : (policeUrgent ? 225 : 135)
         let probeL2: UInt8 = probeReverseNow ? (policeUrgent ? 215 : 165) : 0
+        let startTailLock = computeTailLockRx(
+            arrowDeg: input.purePursuitArrowDeg,
+            arrowDetected: input.purePursuitArrowDetected,
+            dt: dt,
+            allowed: !probeReverseNow && !engineHotwireActive
+        )
         return Output(
             lx: probeSteer,
+            rx: startTailLock.rx,
             r2: probeR2,
             l2: probeL2,
+            tailLockActive: startTailLock.active,
+            tailLockArrowDeg: input.purePursuitArrowDeg,
             phase: .startEngine,
             statusZh: policeUrgent
                 ? (probeReverseNow ? "🚨🚗 [Clean] 警察逼近！全力倒車突圍 (\(String(format: "%.1f", probeEl))s)" : "🚨🚗 [Clean] 警察逼近！全力踩油門脫離 (\(String(format: "%.1f", probeEl))s)")
-                : (probeReverseNow ? "🚗 [Clean] 倒車測試引擎 (\(String(format: "%.1f", probeEl))s)" : "🚗 [Clean] 油門測試引擎 (\(String(format: "%.1f", probeEl))s)"),
+                : (probeReverseNow ? "🚗 [Clean] 倒車測試引擎 (\(String(format: "%.1f", probeEl))s)" : "🚗 [Clean] 油門測試引擎＋鎖尾 (\(String(format: "%.1f", probeEl))s・箭頭\(Int(input.purePursuitArrowDeg))°)"),
             isInVehicle: true
         )
     }
@@ -1881,8 +2047,17 @@ public final class CleanSellCarController: @unchecked Sendable {
         let needsSprayWaypointNow = !hasMarkedSprayShopThisVehicle || !hasRoute
         let requiredNoRouteSec: Double = hasMarkedSprayShopThisVehicle ? 12.0 : 2.5
         let requiredCooldownSec: Double = hasMarkedSprayShopThisVehicle ? 150.0 : 30.0
+        // In `city_cruise` mode: auto-detect missing GPS waypoint (or arrival <=45m) and request auto-set far waypoint!
         var needMapNow = false
-        if !cityCruiseMode && needsSprayWaypointNow && !justArrivedNearShop && input.wantedStars == 0 && safeSeatedForMap {
+        let hasCityRoute = input.purePursuitDetected || input.gpsDetected || (distNow > 45.0 && distNow < 4000.0)
+        if cityCruiseMode && !hasCityRoute && input.wantedStars == 0 && safeSeatedForMap {
+            if noRouteSince <= 0 { noRouteSince = input.nowTs }
+            if (input.nowTs - noRouteSince) >= 3.5 && (input.nowTs - lastMapRequestAt) >= 45.0 {
+                lastMapRequestAt = input.nowTs
+                noRouteSince = 0
+                needMapNow = true
+            }
+        } else if !cityCruiseMode && needsSprayWaypointNow && !justArrivedNearShop && input.wantedStars == 0 && safeSeatedForMap {
             if noRouteSince <= 0 { noRouteSince = input.nowTs }
             if (input.nowTs - noRouteSince) >= requiredNoRouteSec && (input.nowTs - lastMapRequestAt) >= requiredCooldownSec {
                 lastMapRequestAt = input.nowTs
@@ -1897,9 +2072,7 @@ public final class CleanSellCarController: @unchecked Sendable {
         // Once confirmed running, lock `engineConfirmedRunning = true` so we NEVER waste 25s re-running Stage-2 (R) hotwire!
         if !rearViewAnchored {
             rearViewAnchored = true
-            carGyroYawDeg = input.purePursuitDetected ? input.purePursuitArrowDeg : 0.0
-            // Snap GTA 6 driving camera straight forward behind the rear bumper upon entering drive!
-            triggerR3ForwardRecenter(nowTs: input.nowTs)
+            carGyroYawDeg = input.purePursuitArrowDetected ? input.purePursuitArrowDeg : 0.0
         }
         // C73: Ignore R3 camera-snap frames (within 0.45s of lastR3RecenterAt) when confirming engine running via motionEnergy!
         let notR3Snap = (input.nowTs - lastR3RecenterAt) >= 0.45
@@ -1932,16 +2105,15 @@ public final class CleanSellCarController: @unchecked Sendable {
                 && abs(input.purePursuitHeadingDeg) <= 22.0
                 && input.depthOpenC >= 0.48
                 && !input.frontCollisionRisk
-            if el >= phase2End || alignedWithGPSNow {
+            let pureCorridorSkipPhase2 = !input.enableBEVFeedback && el >= revPhaseEnd
+            if el >= phase2End || alignedWithGPSNow || pureCorridorSkipPhase2 {
                 reverseActive = false
                 driveStuckAcc = 0.0
                 if !engineConfirmedRunning { didMidDriveHotwireRecovery = false }
                 reversePeakMotion = 0.0
-                postReverseEscapeUntil = input.nowTs + (alignedWithGPSNow ? 0.5 : (input.purePursuitDetected ? 1.0 : 2.2))
+                postReverseEscapeUntil = input.nowTs + (pureCorridorSkipPhase2 ? 1.45 : (alignedWithGPSNow ? 0.5 : (input.purePursuitDetected ? 1.0 : 2.2)))
                 lastReverseEndedAt = input.nowTs
                 occupancyGridDriver.reset()
-                // Double-tap R3 right after reverse/K-turn finishes so camera immediately aligns straight forward!
-                triggerR3ForwardRecenter(nowTs: input.nowTs)
             } else if el < revPhaseEnd {
                 let revL2: UInt8 = cityCruiseMode
                     ? ((consecutiveFailedReverses >= 2) ? 235 : 210)
@@ -2216,14 +2388,13 @@ public final class CleanSellCarController: @unchecked Sendable {
             let deltaPP: Double
             let deltaStanley: Double
             if cityCruiseMode {
-                // Real-GTA6-calibrated Navigation-First S0:
-                // Minimap cyan GPS pixel quantization produces ±2..4m CTE jitter even when heading=0 deg!
-                // Therefore Pure Pursuit heading holds smooth primary authority, while Stanley CTE provides bounded
-                // gentle centering (±0.16 rad max) so straight roads NEVER snap to full-lock LX=±30000 zig-zags!
-                let ldCity = max(9.5, min(16.0, ldPred))
-                deltaPP = 0.78 * atan2(2.0 * 2.80 * sin(thetaPP), ldCity)
-                let rawStanleyCity = 0.38 * atan2(0.65 * ctePred, vPred + 8.5)
-                deltaStanley = max(-0.16, min(0.16, rawStanleyCity))
+                // Over-damped Real-GTA6 Navigation-First S0 (zero zig-zag overshoot under 220ms Remote Play latency!):
+                // Longer lookahead (12.5..18m) + softer proportional gain (0.62) + stronger yaw-rate damping (-0.26)
+                // keeps steering critically damped instead of swinging ±0.95 across lanes!
+                let ldCity = max(12.5, min(18.0, ldPred))
+                deltaPP = 0.62 * atan2(2.0 * 2.80 * sin(thetaPP), ldCity)
+                let rawStanleyCity = 0.28 * atan2(0.55 * ctePred, vPred + 10.0)
+                deltaStanley = max(-0.12, min(0.12, rawStanleyCity))
             } else {
                 deltaPP = 0.98 * atan2(2.0 * 2.80 * sin(thetaPP), ldPred)
                 deltaStanley = stanleyHsScale * atan2(1.75 * ctePred, vPred + 3.5)
@@ -2234,13 +2405,13 @@ public final class CleanSellCarController: @unchecked Sendable {
             let rawDErr = max(-5.0, min(5.0, dTheta / max(dt, 0.005)))
             dErrFilt = dErrFilt * 0.75 + rawDErr * 0.25
             prevThetaPPRad = thetaPP
-            // Yaw-inertia damping: balanced active counter-steer damping above 40 km/h (11 m/s) for crisp 60-80 km/h stability
+            // Yaw-inertia damping: stronger active counter-steer damping in cityCruiseMode (-0.26) to kill steering overshoot!
             let kappaNearSigned = (2.0 * sin(thetaPP)) / max(ldPred, 5.0)
-            let yawDampGain = (input.bevPlanValid && vPred > 11.0) ? -0.18 : -0.12
+            let yawDampGain = cityCruiseMode ? -0.26 : ((input.bevPlanValid && vPred > 11.0) ? -0.18 : -0.12)
             let yawDamp = yawDampGain * (yawRateEst - max(-1.2, min(1.2, vPred * kappaNearSigned)))
-            let wheelCmd = deltaPP + deltaStanley + yawDamp + (cityCruiseMode ? 0.015 : 0.05) * dErrFilt
-            let isRealCornerCity = (abs(input.purePursuitHeadingDeg) >= 25.0 || input.purePursuitCurvatureDeg >= 36.0)
-            let citySteerCap: Double = isRealCornerCity ? 0.78 : 0.38
+            let wheelCmd = deltaPP + deltaStanley + yawDamp + (cityCruiseMode ? 0.008 : 0.05) * dErrFilt
+            let isRealCornerCity = (abs(input.purePursuitHeadingDeg) >= 28.0 || input.purePursuitCurvatureDeg >= 40.0)
+            let citySteerCap: Double = isRealCornerCity ? 0.68 : 0.32
             let pureLawRaw = (abs(thetaPPRaw) > 1.833) ? (thetaPPRaw >= 0 ? 1.0 : -1.0) : max(-1.0, min(1.0, wheelCmd / maxWheelRad))
             let pureLaw = cityCruiseMode ? max(-citySteerCap, min(citySteerCap, pureLawRaw)) : pureLawRaw
             stanleyLineSteer = hasRichCte ? pureLaw : max(-1.0, min(1.0, input.purePursuitSteer))
@@ -2250,8 +2421,8 @@ public final class CleanSellCarController: @unchecked Sendable {
         let gpsLookahead = stanleyLineSteer
         let needUTurn = input.purePursuitDetected && abs(input.purePursuitHeadingDeg) >= (cityCruiseMode ? 100.0 : 125.0)
         let inPostReverseEscape = input.nowTs < postReverseEscapeUntil
-        let hasActiveBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet <= 44.0
-        let hasPreBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.40 && input.turnBannerFeet > 44.0 && input.turnBannerFeet <= 140.0
+        let hasActiveBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.65 && input.turnBannerFeet > 0.0 && input.turnBannerFeet <= 44.0
+        let hasPreBanner = !inPostReverseEscape && abs(input.turnBannerSteer) >= 0.55 && input.turnBannerFeet > 44.0 && input.turnBannerFeet <= 140.0
         let highCurvature = input.purePursuitDetected && (input.purePursuitCurvatureDeg >= 38.0 || abs(input.purePursuitHeadingDeg) >= 38.0)
         let sharpTurn = hasActiveBanner || needUTurn || highCurvature || (hasActiveGPS && (abs(gpsLookahead) > 0.45 || abs(input.gpsFarOffset) > 0.55))
         let tightTurn = (hasActiveBanner && input.turnBannerFeet <= 42.0) || needUTurn || (input.purePursuitDetected && input.purePursuitCurvatureDeg >= 65.0) || (hasActiveGPS && abs(gpsLookahead) > 0.65)
@@ -2383,7 +2554,15 @@ public final class CleanSellCarController: @unchecked Sendable {
             : 1.0
         let boundedTargetSteer = max(-kammSteerCap, min(kammSteerCap, targetSteer))
 
-        if directPureLawSteer {
+        if cityCruiseMode {
+            // Critically-damped steering filter for live PS5 220ms latency:
+            // First-order LPF (tau = 0.14s) + strict slew limit (2.6/s) eliminates ±0.95 bang-bang reversals!
+            let alphaSteer = 1.0 - exp(-dt / 0.14)
+            let lpfSteer = smoothedSteer + (boundedTargetSteer - smoothedSteer) * alphaSteer
+            let maxSlewRate: Double = needUTurn ? 5.0 : 2.6
+            let maxSlewStep = maxSlewRate * dt
+            smoothedSteer = max(-kammSteerCap, min(kammSteerCap, smoothedSteer + max(-maxSlewStep, min(maxSlewStep, lpfSteer - smoothedSteer))))
+        } else if directPureLawSteer {
             // Crisp slew-limited steering without extra LPF delay (responsive 5.5/s at 60-80 km/h!)
             let slewRate = (input.bevPlanValid && vPred > 11.0) ? 5.5 : (bevAvoidActive ? 8.5 : 5.0)
             let maxSlewStep = slewRate * dt
@@ -2574,12 +2753,197 @@ public final class CleanSellCarController: @unchecked Sendable {
             l2Cmd = 0
         }
 
+        // --- PURE ROUTE + DEEPEST-DEPTH-NEAR-ROUTE CONTROLLER (DEFAULT WHEN BEV FEEDBACK IS OFF!) ---
+        // Ignores noisy BEV completely: picks the deepest (most open) horizontal depth corridor closest to the GPS route,
+        // passes it through ONE critically-damped LPF + slew-rate limiter (zero multi-layer fighting, zero overshoot!),
+        // and pairs with over-damped RX closed-loop rear-camera lock!
+        // Also owns post-reverse escape so after backing out from a pole/curb, we steer directly into the widest car-width corridor!
+        if !input.enableBEVFeedback && !arriving {
+            // 1. Desired route direction normalized to horizontal screen FOV [-1.0 (left) .. +1.0 (right)]
+            let routeValid = hasActiveBanner || hasPreBanner || input.purePursuitDetected || input.gpsDetected
+            let rawRouteNorm: Double = {
+                if hasActiveBanner {
+                    return max(-1.0, min(1.0, input.turnBannerSteer))
+                }
+                if input.purePursuitDetected {
+                    return max(-1.0, min(1.0, input.purePursuitHeadingDeg / 48.0))
+                }
+                if input.gpsDetected {
+                    return max(-1.0, min(1.0, input.gpsNearOffset * 0.72 + input.gpsFarOffset * 0.28))
+                }
+                return max(-0.50, min(0.50, input.minimapRoadSteerX * 0.55))
+            }()
+
+            // 2. Build 15-bin VEHICLE-WIDTH CORRIDOR openness profile (Morphological Erosion, NOT blur!).
+            //    A car spans ~3 horizontal bins (width ~2.0m + 0.5m safety margin). Taking the 3-bin sliding minimum
+            //    plus 5-bin outer-shoulder margin immediately seals narrow gaps next to highway pillars / bus stops!
+            var rawBins = [Double](repeating: 0.5, count: 15)
+            if input.depthBins15.count == 15 {
+                rawBins = input.depthBins15
+            } else {
+                for b in 0..<15 {
+                    let u = Double(b) / 14.0
+                    rawBins[b] = u < 0.5
+                        ? (input.depthOpenL * (1.0 - u * 2.0) + input.depthOpenC * (u * 2.0))
+                        : (input.depthOpenC * (1.0 - (u - 0.5) * 2.0) + input.depthOpenR * ((u - 0.5) * 2.0))
+                }
+            }
+            let corridorBins = Self.computeVehicleCorridor15(rawBins: rawBins)
+            let frontCenterCorridor = min(corridorBins[6], min(corridorBins[7], corridorBins[8]))
+
+            // 3. Score each horizontal angle u_i in [-0.88 .. +0.88] using VEHICLE-WIDTH corridor clearance!
+            //    - At intersections/turns (hasActiveBanner, near pre-banner <=85ft, or |heading|>=38°), boost lambdaRoute to 0.88
+            //      so the car commits to the turning street instead of driving straight through the intersection toward deeper straight road!
+            //    - When the front 3-bin car-width corridor is obstructed (< 0.36), yield GPS pull (lambdaRoute -> 0.22)
+            //      so the car proactively steers around pillars/bus-stops/walls instead of forcing into them.
+            let headingMag = input.purePursuitDetected ? abs(input.purePursuitHeadingDeg) : 0.0
+            let curvMag = input.purePursuitDetected ? input.purePursuitCurvatureDeg : 0.0
+            let committingTurn = !inPostReverseEscape && !needUTurn
+                && (hasActiveBanner || (hasPreBanner && input.turnBannerFeet <= 85.0) || (headingMag >= 38.0 && headingMag < 95.0))
+            let baseLambda: Double = inPostReverseEscape
+                ? 0.18
+                : (routeValid ? (committingTurn ? 0.88 : 0.54) : 0.22)
+            let lambdaRoute: Double = (frontCenterCorridor < 0.36) ? min(baseLambda, 0.20) : baseLambda
+            var scores = [Double](repeating: -10.0, count: 15)
+            var bestIdx = 7
+            var bestScore = -1e9
+            for b in 0..<15 {
+                let u = -0.88 + Double(b) * (1.76 / 14.0)
+                let open = corridorBins[b]
+                // Hard vehicle-width block (< 0.32) + soft tight-gap warning (0.32..0.44)
+                let obsPenalty: Double
+                if open < 0.32 {
+                    obsPenalty = -0.85
+                } else if open < 0.44 {
+                    obsPenalty = -0.35 * (0.44 - open) / 0.12
+                } else {
+                    obsPenalty = 0.0
+                }
+                // Inner-wheel cut-corner protection: when aiming far left/right, penalize close obstacles on the turning inner corner
+                var innerCutPenalty = 0.0
+                if u > 0.25 {
+                    let innerMin = min(rawBins[min(14, b + 1)], rawBins[min(14, b + 2)])
+                    if innerMin < 0.32 { innerCutPenalty = -0.22 }
+                } else if u < -0.25 {
+                    let innerMin = min(rawBins[max(0, b - 1)], rawBins[max(0, b - 2)])
+                    if innerMin < 0.32 { innerCutPenalty = -0.22 }
+                }
+                let sc = open + obsPenalty + innerCutPenalty - lambdaRoute * abs(u - rawRouteNorm)
+                scores[b] = sc
+                if sc > bestScore {
+                    bestScore = sc
+                    bestIdx = b
+                }
+            }
+            // Sub-bin 3-point weighted centroid around bestIdx (strictly skipping hard-blocked neighbors < 0.32!)
+            let lo = max(0, bestIdx - 1), hi = min(14, bestIdx + 1)
+            var wSum = 0.0, uSum = 0.0
+            let minLocal = scores[lo...hi].min() ?? 0.0
+            for b in lo...hi {
+                if b != bestIdx && corridorBins[b] < 0.32 { continue }
+                let u = -0.88 + Double(b) * (1.76 / 14.0)
+                let w = max(0.05, scores[b] - minLocal + 0.12)
+                wSum += w
+                uSum += w * u
+            }
+            let deepestNearRouteNorm = (wSum > 1e-6) ? (uSum / wSum) : 0.0
+            let bestOpenDepth = corridorBins[bestIdx]
+
+            // 4. Handle post-reverse escape cleanly first (100% trust vehicle-width open corridor so we never turn back into the same pillar!),
+            //    then handle sharp turns ONLY when the turning side actually has an open street (turnSideOpen >= 0.48),
+            //    so we NEVER blind-turn early into roadside buildings/shops before reaching the real intersection!
+            let pureTargetSteer: Double
+            if inPostReverseEscape {
+                pureTargetSteer = max(-0.82, min(0.82, deepestNearRouteNorm * 0.90))
+            } else if needUTurn {
+                pureTargetSteer = (input.purePursuitHeadingDeg >= 0 ? 0.82 : -0.82)
+            } else if hasActiveBanner || headingMag >= 42.0 {
+                let turnDir = hasActiveBanner ? rawRouteNorm : (input.purePursuitHeadingDeg >= 0 ? 0.78 : -0.78)
+                let turnSideOpen: Double = (turnDir < 0)
+                    ? max(corridorBins[1], max(corridorBins[2], max(corridorBins[3], corridorBins[4])))
+                    : max(corridorBins[10], max(corridorBins[11], max(corridorBins[12], corridorBins[13])))
+                if turnSideOpen >= 0.48 && frontCenterCorridor >= 0.36 {
+                    // Turning side is genuinely an open cross-street: commit cleanly into the corner!
+                    let wTurn = 0.56
+                    pureTargetSteer = max(-0.82, min(0.82, turnDir * wTurn + deepestNearRouteNorm * (1.0 - wTurn)))
+                } else {
+                    // Turning side is still building wall / sidewalk: follow the deepest car-width road corridor until intersection opens!
+                    pureTargetSteer = max(-0.82, min(0.82, deepestNearRouteNorm * 0.88))
+                }
+            } else {
+                // Normal cruise: aim cleanly at the widest/deepest car-width corridor closest to the route
+                let steerGain = (frontCenterCorridor < 0.36) ? 0.92 : ((abs(deepestNearRouteNorm) <= 0.25) ? 0.72 : 0.86)
+                pureTargetSteer = max(-0.82, min(0.82, deepestNearRouteNorm * steerGain))
+            }
+
+            // 5. Critically-damped single-stage filter: LPF (tau = 0.16s) + strict slew limit -> ZERO overshoot!
+            let alphaPure = 1.0 - exp(-dt / 0.16)
+            let lpfPure = smoothedSteer + (pureTargetSteer - smoothedSteer) * alphaPure
+            let maxStepPure = (needUTurn ? 4.2 : ((frontCenterCorridor < 0.36 || committingTurn) ? 3.2 : 2.4)) * dt
+            smoothedSteer += max(-maxStepPure, min(maxStepPure, lpfPure - smoothedSteer))
+            let pureSteerInt = Int16(max(-32767, min(32767, Int((smoothedSteer * 32767.0).rounded()))))
+
+            // 6. Predictive corner-entry throttle + VEHICLE-WIDTH corridor speed control (ZERO L2 brake spikes!)
+            //    Slow down EARLY before real intersections (turnBannerFeet>0 && <=85ft, or headingMag>=46° / curvMag>=60°),
+            //    while keeping crisp 185-212 cruising speed on open straights (never throttled down by 0-ft "Keep Right" lane hints!).
+            let steerMag = abs(smoothedSteer)
+            let fastIntoSharpCorner = (hasActiveBanner || headingMag >= 46.0 || (hasPreBanner && input.turnBannerFeet <= 85.0) || curvMag >= 60.0)
+            let approachingCorner = hasPreBanner || headingMag >= 26.0 || curvMag >= 38.0 || steerMag >= 0.34
+            let pureR2: UInt8 = {
+                if fastIntoSharpCorner {
+                    // Gently lift throttle to engine-brake if carrying high speed into a tight 90° intersection!
+                    return (input.motionEnergy >= 0.062) ? 88 : 146
+                }
+                if frontCenterCorridor < 0.36 || bestOpenDepth < 0.40 { return 142 }
+                if needUTurn || bestOpenDepth < 0.48 || steerMag >= 0.52 { return 158 }
+                if approachingCorner || bestOpenDepth < 0.58 { return 176 }
+                if bestOpenDepth >= 0.62 && steerMag < 0.22 && headingMag < 20.0 && curvMag < 28.0 { return 212 }
+                return 192
+            }()
+            lastDriveR2 = pureR2
+            lastDriveL2 = 0
+            lastGridDriverOutput = nil
+
+            let pureTailLock = computeTailLockRx(
+                arrowDeg: input.purePursuitArrowDeg,
+                arrowDetected: input.purePursuitArrowDetected,
+                dt: dt,
+                allowed: !reverseActive,
+                steerFeedforward: smoothedSteer
+            )
+            let pureSignal = smoothedSteer <= -0.30 ? -1 : (smoothedSteer >= 0.30 ? 1 : 0)
+            let sigTag = pureSignal < 0 ? "◀" : (pureSignal > 0 ? "▶" : "")
+            let lckTag = pureTailLock.active
+                ? "🔒RX(\(Int(input.purePursuitArrowDeg))°)"
+                : (input.purePursuitArrowDetected ? "🔒穩(\(Int(input.purePursuitArrowDeg))°)" : "")
+            let routeTag = input.purePursuitDetected
+                ? "路線\(Int(input.purePursuitHeadingDeg))°"
+                : (hasActiveBanner ? "HUD(\(Int(input.turnBannerFeet))ft)" : "道路")
+
+            return Output(
+                lx: pureSteerInt, ly: 0, rx: pureTailLock.rx, ry: 0,
+                r2: pureR2, l2: 0,
+                tapL3Horn: false,
+                tapR3Recenter: false,
+                turnSignal: pureSignal,
+                carGyroYawDeg: carGyroYawDeg,
+                rearViewAnchored: rearViewAnchored,
+                tailLockActive: pureTailLock.active,
+                tailLockArrowDeg: input.purePursuitArrowDeg,
+                phase: .driveToDropOff,
+                statusZh: "🚗 [純路線+車寬Depth] \(sigTag)\(lckTag) \(routeTag)→車寬槽(\(Int(bestOpenDepth * 100))%・瞄\(String(format: "%+.2f", deepestNearRouteNorm))) LX=\(String(format: "%+.2f", smoothedSteer)) R2=\(pureR2)",
+                requestMapDropOff: needMapNow,
+                isInVehicle: true
+            )
+        }
+
         // --- PRODUCTION `OccupancyGridDriver` AUTHORITY (100/100 5-Lane Verified Pure-BEV Controller!) ---
-        // Takes primary driving authority whenever live `OccupancyGridSnapshot` has valid observed cells and we are
-        // in normal forward driving (not reversing, U-turning, arriving at bay, or executing an active turn banner).
+        // Active ONLY when `enableBEVFeedback == true` AND high-resolution BEV (`gridSize >= 100`) is provided!
         var finalSteerInt = steerInt
         var gridDriverUsed = false
+        let liveGridReliable = input.enableBEVFeedback && (input.occupancyGrid.gridSize >= 100)
         if !arriving && !needUTurn && !inPostReverseEscape && !hasActiveBanner
+            && liveGridReliable
             && OccupancyGridDriver.hasUsableMap(input.occupancyGrid) {
             let activeNavRoute: [DrivingCVCore.BEVRoutePoint] = (input.navRoutePoints.count >= 2)
                 ? input.navRoutePoints
@@ -2639,15 +3003,31 @@ public final class CleanSellCarController: @unchecked Sendable {
             }
         } else {
             lastGridDriverOutput = nil
-            // Non-grid-driver fallback (skip when arriving at Pay 'n' Spray roller door so car drives right up to wait for door!)
+            // Non-grid-driver fallback: NEVER let unfiltered `horizonAim` overwrite `smoothedSteer` by 65%
+            // (previously caused 25x ±0.95 bang-bang steering reversals & L2=185 spike pulses in 30s!).
             if !arriving && !needUTurn && !inPostReverseEscape && !hasActiveBanner && input.horizonAim.available {
-                let hWeight = input.horizonAim.evadingVehicle ? 0.65 : (hasActiveGPS ? 0.35 : 0.60)
-                let fused = max(-1.0, min(1.0, smoothedSteer * (1.0 - hWeight) + input.horizonAim.aimSteer * hWeight))
-                smoothedSteer = fused
-                finalSteerInt = Int16(max(-32767, min(32767, Int((fused * 32767.0).rounded()))))
-                if input.horizonAim.imminentCollision && vPred >= 5.5 && input.motionEnergy >= 0.032 {
-                    r2Cmd = 0
-                    l2Cmd = max(l2Cmd, 185)
+                if cityCruiseMode {
+                    // In cityCruiseMode: only allow gentle slew-limited evasion nudge when evading a real vehicle,
+                    // and NEVER trigger single-frame L2=185 brake spikes (coast R2 gently instead!).
+                    if input.horizonAim.evadingVehicle {
+                        let targetFused = max(-0.75, min(0.75, smoothedSteer * 0.78 + input.horizonAim.aimSteer * 0.22))
+                        let stepCap = 2.4 * dt
+                        smoothedSteer += max(-stepCap, min(stepCap, targetFused - smoothedSteer))
+                        finalSteerInt = Int16(max(-32767, min(32767, Int((smoothedSteer * 32767.0).rounded()))))
+                    }
+                    if input.horizonAim.imminentCollision {
+                        r2Cmd = min(r2Cmd, 118)
+                    }
+                } else {
+                    let hWeight = input.horizonAim.evadingVehicle ? 0.35 : (hasActiveGPS ? 0.18 : 0.40)
+                    let targetFused = max(-1.0, min(1.0, smoothedSteer * (1.0 - hWeight) + input.horizonAim.aimSteer * hWeight))
+                    let stepCap = 3.5 * dt
+                    smoothedSteer += max(-stepCap, min(stepCap, targetFused - smoothedSteer))
+                    finalSteerInt = Int16(max(-32767, min(32767, Int((smoothedSteer * 32767.0).rounded()))))
+                    if input.horizonAim.imminentCollision && vPred >= 5.5 && input.motionEnergy >= 0.032 {
+                        r2Cmd = 0
+                        l2Cmd = max(l2Cmd, 185)
+                    }
                 }
             }
         }
@@ -2721,39 +3101,145 @@ public final class CleanSellCarController: @unchecked Sendable {
         } else {
             guideTag = "小地圖+柏油CV"
         }
-        // Safe double-tap R3 rear-view camera lock (±20° hard guard floor paired with native GTA 6 Max Follow Speed):
-        // Keeps RX/RY strictly 0 so we never fight the game's native auto-follow, while double-tapping R3 whenever
-        // camera yaw drifts >= ±20° for >= 0.25s (1.8s cooldown, strictly mutually exclusive with L3 horn!).
-        let arrowOffCenter = input.purePursuitDetected && abs(input.purePursuitArrowDeg) >= 20.0
-        let gyroOffCenter = abs(carGyroYawDeg - carGyroYawAtLastRecenter) >= 20.0
-        if (arrowOffCenter || gyroOffCenter) && !reverseActive {
-            tailOffCenterAcc += dt
-        } else {
-            tailOffCenterAcc = max(0.0, tailOffCenterAcc - dt * 3.0)
-        }
-        if tailOffCenterAcc >= 0.25
-            && (input.nowTs - lastR3RecenterAt) >= 1.8
-            && (input.nowTs - lastHornAt) >= 1.2
-            && !reverseActive {
-            triggerR3ForwardRecenter(nowTs: input.nowTs)
-        }
-        let r3RecenterNow = !hornNow && isR3DoubleTapPulseActive(nowTs: input.nowTs)
+        // Closed-loop right-stick (RX) rear-view camera lock (±20° hard guard using minimap player dart arrow):
+        // Replaces live-proven-ineffective R3 double-tap with direct PD RX tracking that locks behind the car
+        // even when stationary or turning sharply, with zero GPS-route dependency!
+        let tailLock = computeTailLockRx(
+            arrowDeg: input.purePursuitArrowDeg,
+            arrowDetected: input.purePursuitArrowDetected,
+            dt: dt,
+            allowed: !reverseActive,
+            steerFeedforward: smoothedSteer
+        )
         let signalTag = turnSignalNow < 0 ? "◀" : (turnSignalNow > 0 ? "▶" : "")
         let hornTag = hornNow ? "📢" : ""
-        let r3Tag = r3RecenterNow ? "🎯R3回正" : ""
+        let lockTag = tailLock.active
+            ? "🔒RX鎖尾(\(Int(input.purePursuitArrowDeg))°→\(Int((Double(tailLock.rx) / 327.67).rounded()))%)"
+            : (input.purePursuitArrowDetected ? "🔒鎖尾穩(\(Int(input.purePursuitArrowDeg))°)" : "")
 
         return Output(
-            lx: finalSteerInt, ly: 0, rx: 0, ry: 0,
+            lx: finalSteerInt, ly: 0, rx: tailLock.rx, ry: 0,
             r2: r2Cmd, l2: l2Cmd,
             tapL3Horn: hornNow,
-            tapR3Recenter: r3RecenterNow,
+            tapR3Recenter: false,
             turnSignal: turnSignalNow,
             carGyroYawDeg: carGyroYawDeg,
             rearViewAnchored: rearViewAnchored,
+            tailLockActive: tailLock.active,
+            tailLockArrowDeg: input.purePursuitArrowDeg,
             phase: .driveToDropOff,
-            statusZh: "🚗 [Clean] \(signalTag)\(hornTag)\(r3Tag)駛往投放點（\(guideTag)・陀螺\(Int(carGyroYawDeg))°・油門=\(r2Cmd)）",
+            statusZh: "🚗 [Clean] \(signalTag)\(hornTag)\(lockTag)駛往投放點（\(guideTag)・油門=\(r2Cmd)）",
             requestMapDropOff: needMapNow,
             isInVehicle: true
         )
+    }
+
+    /// Shared 15-bin vehicle-width corridor guidance snapshot for both `CleanSellCarController`
+    /// and `WorldModelS0Driver` (ensures both drivers share identical car-width safety & corner slowdown signals).
+    public struct CorridorGuidance: Sendable {
+        public let corridorBins15: [Double]
+        public let aimNorm: Double
+        public let bestOpenDepth: Double
+        public let frontCenterCorridor: Double
+        public let turnSideOpen: Double
+        public let approachingCorner: Bool
+        public let fastIntoSharpCorner: Bool
+    }
+
+    public static func computeCorridorGuidance(
+        rawBins: [Double],
+        routeValid: Bool,
+        rawRouteNorm: Double,
+        headingMag: Double,
+        curvMag: Double,
+        hasActiveBanner: Bool,
+        hasPreBanner: Bool,
+        turnBannerFeet: Double,
+        inPostReverseEscape: Bool = false
+    ) -> CorridorGuidance {
+        let corridorBins = computeVehicleCorridor15(rawBins: rawBins)
+        let frontCenterCorridor = min(corridorBins[6], min(corridorBins[7], corridorBins[8]))
+        let committingTurn = !inPostReverseEscape
+            && (hasActiveBanner || (hasPreBanner && turnBannerFeet > 0.0 && turnBannerFeet <= 85.0) || (headingMag >= 38.0 && headingMag < 95.0))
+        let baseLambda: Double = inPostReverseEscape
+            ? 0.18
+            : (routeValid ? (committingTurn ? 0.88 : 0.54) : 0.22)
+        let lambdaRoute: Double = (frontCenterCorridor < 0.36) ? min(baseLambda, 0.20) : baseLambda
+
+        var scores = [Double](repeating: -10.0, count: 15)
+        var bestIdx = 7
+        var bestScore = -1e9
+        for b in 0..<15 {
+            let u = -0.88 + Double(b) * (1.76 / 14.0)
+            let open = corridorBins[b]
+            let obsPenalty: Double = (open < 0.32) ? -0.85 : ((open < 0.44) ? (-0.35 * (0.44 - open) / 0.12) : 0.0)
+            var innerCutPenalty = 0.0
+            if u > 0.25 {
+                let innerMin = min(rawBins[min(14, b + 1)], rawBins[min(14, b + 2)])
+                if innerMin < 0.32 { innerCutPenalty = -0.22 }
+            } else if u < -0.25 {
+                let innerMin = min(rawBins[max(0, b - 1)], rawBins[max(0, b - 2)])
+                if innerMin < 0.32 { innerCutPenalty = -0.22 }
+            }
+            let sc = open + obsPenalty + innerCutPenalty - lambdaRoute * abs(u - rawRouteNorm)
+            scores[b] = sc
+            if sc > bestScore {
+                bestScore = sc
+                bestIdx = b
+            }
+        }
+        let lo = max(0, bestIdx - 1), hi = min(14, bestIdx + 1)
+        var wSum = 0.0, uSum = 0.0
+        let minLocal = scores[lo...hi].min() ?? 0.0
+        for b in lo...hi {
+            if b != bestIdx && corridorBins[b] < 0.32 { continue }
+            let u = -0.88 + Double(b) * (1.76 / 14.0)
+            let w = max(0.05, scores[b] - minLocal + 0.12)
+            wSum += w
+            uSum += w * u
+        }
+        let aimNorm = (wSum > 1e-6) ? (uSum / wSum) : 0.0
+        let turnSideOpen: Double = (rawRouteNorm < 0)
+            ? max(corridorBins[1], max(corridorBins[2], max(corridorBins[3], corridorBins[4])))
+            : max(corridorBins[10], max(corridorBins[11], max(corridorBins[12], corridorBins[13])))
+        let fastIntoSharpCorner = (hasActiveBanner || headingMag >= 46.0 || (hasPreBanner && turnBannerFeet > 0.0 && turnBannerFeet <= 85.0) || curvMag >= 60.0)
+        let approachingCorner = hasPreBanner || headingMag >= 26.0 || curvMag >= 38.0
+        return CorridorGuidance(
+            corridorBins15: corridorBins,
+            aimNorm: aimNorm,
+            bestOpenDepth: corridorBins[bestIdx],
+            frontCenterCorridor: frontCenterCorridor,
+            turnSideOpen: turnSideOpen,
+            approachingCorner: approachingCorner,
+            fastIntoSharpCorner: fastIntoSharpCorner
+        )
+    }
+
+    /// Computes a 15-bin VEHICLE-WIDTH safe corridor openness profile via morphological erosion
+    /// (3-bin car-body sliding minimum + 5-bin outer-shoulder safety margin + outer edge blind-spot damping).
+    /// Seals narrow gaps next to highway pillars, bus stops, and parked cars so the car never clips its corner.
+    public static func computeVehicleCorridor15(rawBins: [Double]) -> [Double] {
+        guard rawBins.count == 15 else {
+            return [Double](repeating: 0.5, count: 15)
+        }
+        var out = [Double](repeating: 0.0, count: 15)
+        for b in 0..<15 {
+            let center = max(0.0, min(1.0, rawBins[b]))
+            // Core 3-bin car width footprint (~2.0m car + 0.5m clearance)
+            let left1 = (b > 0) ? max(0.0, min(1.0, rawBins[b - 1])) : center * 0.72
+            let right1 = (b < 14) ? max(0.0, min(1.0, rawBins[b + 1])) : center * 0.72
+            let coreMin3 = min(left1, min(center, right1))
+            // Outer 5-bin shoulder proximity damping (prevents scraping side mirrors / curbs)
+            let left2 = (b >= 2) ? max(0.0, min(1.0, rawBins[b - 2])) : center * 0.78
+            let right2 = (b <= 12) ? max(0.0, min(1.0, rawBins[b + 2])) : center * 0.78
+            let shoulderMin = min(left2, right2)
+            var val = coreMin3 * 0.82 + min(coreMin3, shoulderMin) * 0.18
+            // Suppress extreme outer screen edges (no visibility past FOV boundary)
+            if b == 0 || b == 14 {
+                val *= 0.85
+            }
+            out[b] = max(0.0, min(1.0, val))
+        }
+        return out
     }
 }

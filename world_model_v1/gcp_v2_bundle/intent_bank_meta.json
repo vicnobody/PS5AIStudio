@@ -1,0 +1,86 @@
+[
+  {
+    "id": 0,
+    "key": "drive_straight",
+    "train_text": "drive straight smoothly along the road",
+    "unseen_paraphrase": "keep going forward down the lane",
+    "pair_cos": 0.7245
+  },
+  {
+    "id": 1,
+    "key": "turn_left",
+    "train_text": "turn left smoothly following the route",
+    "unseen_paraphrase": "steer to the left along the road curve",
+    "pair_cos": 0.7843
+  },
+  {
+    "id": 2,
+    "key": "turn_right",
+    "train_text": "turn right smoothly following the route",
+    "unseen_paraphrase": "steer to the right around the corner",
+    "pair_cos": 0.7467
+  },
+  {
+    "id": 3,
+    "key": "brake_stop",
+    "train_text": "brake and slow down safely to a full stop",
+    "unseen_paraphrase": "hit the brakes immediately and stop the car",
+    "pair_cos": 0.8775
+  },
+  {
+    "id": 4,
+    "key": "overtake_avoid",
+    "train_text": "steer around obstacle or vehicle ahead safely",
+    "unseen_paraphrase": "change lane to avoid the car in front",
+    "pair_cos": 0.7439
+  },
+  {
+    "id": 5,
+    "key": "cruise_highway",
+    "train_text": "cruise fast on open highway keeping safe distance",
+    "unseen_paraphrase": "accelerate smoothly along the open highway",
+    "pair_cos": 0.8359
+  },
+  {
+    "id": 6,
+    "key": "walk_explore",
+    "train_text": "walk forward exploring the street or parking lot",
+    "unseen_paraphrase": "move ahead on foot across the pavement",
+    "pair_cos": 0.7886
+  },
+  {
+    "id": 7,
+    "key": "approach_car",
+    "train_text": "walk toward the nearest parked car door",
+    "unseen_paraphrase": "go closer to the parked vehicle to enter it",
+    "pair_cos": 0.8741
+  },
+  {
+    "id": 8,
+    "key": "scan_surroundings",
+    "train_text": "rotate camera and look around to search for a car",
+    "unseen_paraphrase": "turn the camera view left or right scanning area",
+    "pair_cos": 0.8178
+  },
+  {
+    "id": 9,
+    "key": "interact_unlock",
+    "train_text": "press triangle or square QTE to unlock and enter car",
+    "unseen_paraphrase": "open the car door and complete the unlock prompt",
+    "pair_cos": 0.7855
+  },
+  {
+    "id": 10,
+    "key": "combat_evade",
+    "train_text": "evade danger and back away quickly in combat",
+    "unseen_paraphrase": "retreat away from threat and stay safe",
+    "pair_cos": 0.686
+  },
+  {
+    "id": 11,
+    "key": "hold_position",
+    "train_text": "stay stopped and hold current position safely",
+    "unseen_paraphrase": "do not move and wait quietly in place",
+    "pair_cos": 0.6932
+  }
+]

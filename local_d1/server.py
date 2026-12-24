@@ -1097,20 +1097,127 @@ def local_meta(req: LocalMetaRequest):
     return resp_payload
 
 
+EXPLORE_MAP_EXIT_GOAL_CUES = (
+    "退出選單",
+    "關閉選單",
+    "離開地圖",
+    "離開選單",
+    "返回遊戲",
+    "回到遊戲",
+    "按鍵退出",
+    "退出返回",
+    "繼續遊玩",
+    "resume gameplay",
+    "exit menu",
+    "close menu",
+    "leave map",
+    "return to game",
+)
+
+EXPLORE_MAP_ACTIVE_SEARCH_CUES = (
+    "請在地圖",
+    "在大地圖搜尋",
+    "地圖搜尋噴漆店",
+    "搜尋噴漆店",
+    "找噴漆店",
+    "搜尋商店",
+    "找商店",
+    "找理髮",
+    "搜尋理髮",
+    "找服飾",
+    "找武器",
+    "找改車",
+    "設定目的地導航",
+    "設定目的地",
+    "search pay",
+    "find pay",
+    "set waypoint",
+    "find shop",
+    "search map",
+)
+
+EXPLORE_MAP_STRONG_EXIT_CUES = (
+    "立刻按 circle",
+    "強制按 circle",
+    "請按 circle",
+    "通常是 circle",
+    "關閉選單返回遊戲",
+    "退出選單返回遊戲",
+    "退出返回遊戲",
+    "需要按鍵退出",
+)
+
+EXPLORE_MAP_SCREEN_KEYWORDS = (
+    "探索",
+    "關閉選單",
+    "大地圖",
+    "新增標記",
+    "重新置中",
+    "設定目的地",
+    "移除目的地",
+    "2d 視角",
+    "失蹤遊客",
+    "特技點",
+    "收藏家",
+    "explore",
+    "close menu",
+    "world map",
+)
+
+
+def _strip_embedded_goal_metadata(goal_lower: str) -> str:
+    """Strip embedded parenthetical/key-value goal names like '（目標：偷車→標記噴漆店→開車→賣車）'
+    so the long-term mission title does not falsely trigger active map-search cues."""
+    cleaned = re.sub(r"[（(]\s*目標[：:=][^）)]*[）)]", " ", goal_lower)
+    cleaned = re.sub(r"目標\s*[：:=]\s*[^，,。；;）)\n]+", " ", cleaned)
+    cleaned = re.sub(r"設定完目的地標記?", " ", cleaned)
+    return cleaned
+
+
+def _is_exit_menu_goal(goal: str) -> bool:
+    """Return True when the goal explicitly asks to exit menus / return to gameplay
+    (and is NOT actively searching for a Pay 'n' Spray or shop on the big map)."""
+    g = (goal or "").strip().lower()
+    if not g:
+        return True
+    has_exit_cue = any(kw in g for kw in EXPLORE_MAP_EXIT_GOAL_CUES)
+    if not has_exit_cue:
+        return False
+    if "非搜尋" in g or "不是搜尋" in g:
+        return True
+    directive_text = _strip_embedded_goal_metadata(g)
+    has_active_search = any(kw in directive_text for kw in EXPLORE_MAP_ACTIVE_SEARCH_CUES)
+    if has_active_search:
+        return False
+    if any(kw in directive_text for kw in EXPLORE_MAP_STRONG_EXIT_CUES):
+        return True
+    return True
+
+
 def _build_vlm_menu_nav_prompt(goal: str) -> str:
     goal_text = goal.strip() or "返回遊戲或繼續遊玩 (Resume gameplay / enter game)"
+    exit_guard_banner = ""
+    if _is_exit_menu_goal(goal_text):
+        exit_guard_banner = (
+            "⚠️ [EXPLORE_MAP_EXIT_GUARD 強制規則]：目前目標是「退出選單／返回遊戲」（非搜尋噴漆店或商店）。"
+            "只要畫面是大地圖（map_menu）或出現「探索／關閉選單 ○／新增標記／設定目的地」，"
+            "嚴禁回傳 dpad_right（絕對不要進入或展開探索清單），必須立刻回傳 screen_type=\"map_menu\" 且 action=\"circle\"！\n"
+        )
     return (
         "你是 PS5 與 GTA 6 精細選單視覺導航 AI。請仔細觀察畫面，辨識目前是遊戲中、大地圖/圖例索引、店內選單（服裝店/理髮店/Pay 'n' Spray/賣車廠/Fence）、暫停選單、確認對話框、或 PS5 系統疊層，只輸出嚴格合法的 JSON 物件。\n"
         f"使用者目標：{goal_text}\n"
+        f"{exit_guard_banner}"
         "PS5 選單精準操作規則：\n"
-        "1. GTA 6 大地圖找特定商店（理髮廳=風格→美髮和美容 / 服飾店=風格 / 改車噴漆=載具→給點顏色噴漆店或改裝商店 / 武器店=武裝國度 / 便利商店=食物與飲料）：\n"
+        "0. [EXPLORE_MAP_EXIT_GUARD 最高優先]：若使用者目標明確要求退出選單／關閉地圖／返回遊戲（而非在地圖搜尋噴漆店或商店），且畫面為 map_menu 或出現「探索／關閉選單」，嚴禁回傳 dpad_right，強制回傳 circle (○) 立即關閉選單返回遊戲！\n"
+        "1. GTA 6 大地圖找特定商店（僅當目標明確要求在地圖搜尋商店／設定目的地時適用：理髮廳=風格→美髮和美容 / 服飾店=風格 / 改車噴漆=載具→給點顏色噴漆店或改裝商店 / 武器店=武裝國度 / 便利商店=食物與飲料）：\n"
         "   - 大地圖最左側有 9 大分類直排圖示列（個人、故事、搶劫、活動、探索、載具、武裝國度、風格、食物與飲料）；□ 是新增自訂標記，不是開圖例！\n"
         "   - 按 dpad_right 展開左側清單或進入有「>」箭頭的子分類（如 美髮和美容 >）；按 dpad_left 退回左側分類列；用 dpad_up / dpad_down 慢速上下切換分類或項目。\n"
         "   - 選中目標商店分店後，按 cross (✕) 設定目的地導航，確認標記後按 circle (○) 退出選單回遊戲！\n"
         "2. 店內換裝／理髮／噴漆／賣車選單（screen_type=\"shop_menu\"）：\n"
         "   - 依目標選擇分類（上衣/外套/帽子/髮型/修車/噴漆 Respray/賣出 Sell），用 dpad_up/down 選與目前不同且負擔得起的項目，按 cross (✕) 確認套用；Pay 'n' Spray 若要求先修車(Repair)請先按 cross 修車再選噴漆；完成後按 circle (○) 退出店內選單。\n"
         "3. 頁籤切換可用 l1 / r1；PS5 系統疊層（ps5_overlay）立刻按 circle (○) 關閉回遊戲。\n"
-        "4. 安全守則：僅禁止 PS5 實體金錢商店（PlayStation Store / Checkout / 買點數）與刪除遊戲（Delete Game / Uninstall），遊戲內虛擬貨幣換裝、理髮、修車噴漆、賣車完全允許確認！\n\n"
+        "4. 攝影工坊（Photo Mode）：若畫面左下角沒有小地圖，且左上角出現「鏡頭／速度／格線／翻轉／外觀比例」或右下角出現「儲存相片 ✕／返回 ○／隱藏使用者介面 △」，即使背景有車或風景，也一律是選單（screen_type=\"pause_menu\"），必須按 circle (○) 返回退出，嚴禁按 triangle (△)！\n"
+        "5. 安全守則：僅禁止 PS5 實體金錢商店（PlayStation Store / Checkout / 買點數）與刪除遊戲（Delete Game / Uninstall），遊戲內虛擬貨幣換裝、理髮、修車噴漆、賣車完全允許確認！\n\n"
         "必須包含以下 4 個鍵：\n"
         '- "screen_type": 只能選一個: "gameplay", "map_menu", "shop_menu", "wheel_menu", "pause_menu", "dialog", "game_title", "ps5_home", "ps5_overlay"\n'
         '- "highlighted": 畫面上目前反白/選取的選項文字（若在遊戲中則填 ""）\n'
@@ -1120,7 +1227,7 @@ def _build_vlm_menu_nav_prompt(goal: str) -> str:
     )
 
 
-def _parse_vlm_menu_nav_json(raw_text: str) -> Dict[str, str]:
+def _parse_vlm_menu_nav_json(raw_text: str, goal: str = "") -> Dict[str, str]:
     parsed = _extract_json_dict(raw_text)
     if parsed is None:
         return {
@@ -1141,6 +1248,39 @@ def _parse_vlm_menu_nav_json(raw_text: str) -> Dict[str, str]:
         action = "wait"
 
     reason = str(parsed.get("reason") or "").strip() or "依據視覺選單狀態決定下一步"
+
+    # Hard guard for GTA 6 Photo Mode (攝影工坊): background shows truck/scenery so 3B VLM may say "gameplay",
+    # yet highlighted/reason explicitly mentions camera speed / grid / photo UI -> ALWAYS treat as pause_menu + press circle!
+    photo_mode_haystack = f"{highlighted} {reason}".lower()
+    photo_mode_kws = ("鏡頭移動速度", "攝影工坊", "隱藏使用者介面", "儲存相片", "重設鏡頭", "外觀比例", "格線", "photo mode")
+    if any(kw in photo_mode_haystack for kw in photo_mode_kws):
+        screen_type = "pause_menu"
+        action = "circle"
+        reason = f"[PHOTO_MODE_GUARD] 偵測到攝影工坊介面 ({highlighted or 'Photo Mode'})，強制按 ○ 返回遊戲"
+
+    # Hard guard [EXPLORE_MAP_EXIT_GUARD]: when goal explicitly asks to exit menu / return to gameplay
+    # (not actively searching for Pay 'n' Spray / shops) and screen is map_menu or shows "探索 / 關閉選單",
+    # NEVER return dpad_right (or wander in map sidebar) — ALWAYS force circle (○)!
+    if _is_exit_menu_goal(goal):
+        map_haystack = f"{highlighted} {reason}".lower()
+        has_explicit_explore_or_close = ("探索" in map_haystack) or ("關閉選單" in map_haystack)
+        has_map_cue = has_explicit_explore_or_close or any(kw in map_haystack for kw in EXPLORE_MAP_SCREEN_KEYWORDS)
+        is_explore_or_map = (
+            screen_type == "map_menu"
+            or has_explicit_explore_or_close
+            or (has_map_cue and screen_type != "shop_menu")
+        )
+        if is_explore_or_map:
+            orig_action = action
+            screen_type = "map_menu"
+            action = "circle"
+            if orig_action != "circle":
+                reason = (
+                    f"[EXPLORE_MAP_EXIT_GUARD] 目標要求退出選單/返回遊戲且畫面為地圖/探索選單 "
+                    f"({highlighted or 'map_menu'})，禁止 {orig_action}，強制回傳 circle (○) 關閉選單"
+                )
+            elif "[EXPLORE_MAP_EXIT_GUARD]" not in reason:
+                reason = f"[EXPLORE_MAP_EXIT_GUARD] {reason}"
 
     # Hard safety guard: NEVER allow Store / Purchase / Checkout / Delete confirmation
     safety_haystack = f"{screen_type} {highlighted}".lower()
@@ -1211,7 +1351,7 @@ def vlm_menu_nav(req: VLMMenuNavRequest):
         _lock.release()
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    parsed = _parse_vlm_menu_nav_json(raw_text)
+    parsed = _parse_vlm_menu_nav_json(raw_text, goal=req.goal)
     return {
         "screen_type": parsed["screen_type"],
         "highlighted": parsed["highlighted"],

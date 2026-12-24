@@ -1,0 +1,1589 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GTA 6 V3 World Model — 5.45ms Zero-GPU Pure-ANE Showcase</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-alt: #f1f5f9;
+    --ink: #0f172a;
+    --ink-soft: #334155;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --accent: #2563eb;
+    --accent-dark: #1d4ed8;
+    --accent-soft: #eff6ff;
+    --teal: #0d9488;
+    --teal-soft: #f0fdfa;
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --radius: 14px;
+    --shadow: 0 1px 3px rgba(15,23,42,.06), 0 8px 24px rgba(15,23,42,.05);
+    --font-sans: "SF Pro Display", "PingFang TC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: var(--surface-alt);
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: #0f172a;
+  }
+
+  /* Sticky Top Nav */
+  .topnav {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    background: rgba(255,255,255,.92);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topnav-inner {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 10px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: nowrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 800;
+    font-size: 15.5px;
+    color: var(--ink);
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+  .brand-dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #2563eb, #0d9488);
+    box-shadow: 0 0 0 3px rgba(37,99,235,.16);
+  }
+  .nav-links {
+    display: flex;
+    gap: 14px;
+    flex-wrap: nowrap;
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .nav-links a { color: var(--ink-soft); }
+  .nav-links a:hover { color: var(--accent); text-decoration: none; }
+  .nav-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .status-pill {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--amber-soft);
+    color: #92400e;
+    border: 1px solid #fcd34d;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .lang-toggle {
+    display: inline-flex;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .lang-btn {
+    border: none;
+    background: transparent;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    color: var(--muted);
+    transition: all .15s ease;
+    font-family: var(--font-sans);
+    white-space: nowrap;
+  }
+  .lang-btn.active {
+    background: var(--ink);
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(15,23,42,.2);
+  }
+
+  /* Layout */
+  .container {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+  section {
+    padding: 52px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  section:last-of-type { border-bottom: none; }
+  .section-eyebrow {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    margin-bottom: 6px;
+  }
+  h2 {
+    margin: 0 0 10px;
+    font-size: clamp(24px, 3vw, 32px);
+    font-weight: 850;
+    letter-spacing: -0.025em;
+    line-height: 1.25;
+  }
+  .section-lead {
+    margin: 0 0 26px;
+    color: var(--ink-soft);
+    font-size: 16.5px;
+    max-width: 920px;
+  }
+
+  /* Hero */
+  .hero {
+    padding: 56px 0 46px;
+    background: radial-gradient(circle at 82% 10%, rgba(37,99,235,.08), transparent 42%),
+                radial-gradient(circle at 12% 20%, rgba(13,148,136,.07), transparent 40%),
+                #ffffff;
+    border-bottom: 1px solid var(--border);
+  }
+  .hero-badges {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+  }
+  .chip-blue { background: var(--accent-soft); color: var(--accent-dark); border: 1px solid #bfdbfe; }
+  .chip-teal { background: var(--teal-soft); color: #0f766e; border: 1px solid #99f6e4; }
+  .chip-purple { background: var(--purple-soft); color: #6d28d9; border: 1px solid #ddd6fe; }
+  .chip-amber { background: var(--amber-soft); color: #92400e; border: 1px solid #fcd34d; }
+  .chip-red { background: var(--red-soft); color: #b91c1c; border: 1px solid #fecaca; }
+  .chip-green { background: var(--green-soft); color: #047857; border: 1px solid #a7f3d0; }
+
+  .hero h1 {
+    margin: 0 0 14px;
+    font-size: clamp(30px, 4.1vw, 46px);
+    font-weight: 900;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    max-width: 1080px;
+  }
+  .hero-sub {
+    font-size: 18px;
+    color: var(--ink-soft);
+    max-width: 960px;
+    margin: 0 0 24px;
+  }
+  .notice-banner {
+    background: #fffbeb;
+    border: 1px solid #fbbf24;
+    border-left: 5px solid #d97706;
+    border-radius: 12px;
+    padding: 14px 18px;
+    font-size: 14.5px;
+    color: #78350f;
+    margin-bottom: 28px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 14px;
+  }
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 18px 16px;
+    box-shadow: var(--shadow);
+  }
+  .kpi-label {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 6px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 27px;
+    font-weight: 800;
+    color: var(--ink);
+    line-height: 1.15;
+  }
+  .kpi-val.accent { color: var(--accent-dark); }
+  .kpi-val.teal { color: var(--teal); }
+  .kpi-val.purple { color: var(--purple); }
+  .kpi-sub {
+    margin-top: 6px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  /* Cards & Grids */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 22px;
+    box-shadow: var(--shadow);
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    gap: 20px;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 20px;
+  }
+
+  /* Tabs */
+  .tabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .tab-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-soft);
+    padding: 9px 16px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all .15s ease;
+    font-family: var(--font-sans);
+  }
+  .tab-btn:hover { border-color: #94a3b8; background: var(--surface-alt); }
+  .tab-btn.active {
+    background: var(--ink);
+    color: #ffffff;
+    border-color: var(--ink);
+  }
+
+  /* SVG Viewer */
+  .svg-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .zoom-controls {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .btn-sm {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: var(--font-mono);
+  }
+  .btn-sm:hover { background: var(--surface-alt); }
+  .svg-viewport {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: #0b1120;
+    overflow: auto;
+    max-height: 760px;
+    text-align: center;
+    padding: 12px;
+  }
+  .svg-viewport.light-bg { background: #f8fafc; }
+  .svg-viewport img {
+    display: inline-block;
+    max-width: 100%;
+    height: auto;
+    transition: width .2s ease;
+    cursor: zoom-in;
+    border-radius: 8px;
+  }
+  .caption-box {
+    margin-top: 12px;
+    font-size: 14px;
+    color: var(--ink-soft);
+    background: var(--surface-alt);
+    padding: 12px 16px;
+    border-radius: 10px;
+  }
+
+  /* Tables */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+  }
+  th, td {
+    padding: 11px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    background: #f8fafc;
+    font-weight: 800;
+    color: var(--ink);
+    white-space: nowrap;
+    font-size: 13px;
+  }
+  tr:last-child td { border-bottom: none; }
+  td.mono { font-family: var(--font-mono); font-size: 13px; }
+  .sev {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 800;
+    padding: 3px 8px;
+    border-radius: 6px;
+  }
+  .sev-p0 { background: #fee2e2; color: #991b1b; }
+  .sev-p1 { background: #ffedd5; color: #9a3412; }
+  .sev-p2 { background: #fef9c3; color: #854d0e; }
+
+  /* Gallery & Video Proof Cards */
+  .gallery-stage {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+    box-shadow: var(--shadow);
+  }
+  .gallery-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .gallery-img-frame {
+    position: relative;
+    background: #0f172a;
+    border-radius: 10px;
+    overflow: hidden;
+    min-height: 220px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .gallery-img-frame img {
+    width: 100%;
+    height: auto;
+    display: block;
+    cursor: zoom-in;
+  }
+  .pending-overlay {
+    padding: 44px 24px;
+    text-align: center;
+    color: #cbd5e1;
+    width: 100%;
+  }
+  .pending-overlay h4 {
+    margin: 0 0 8px;
+    color: #f8fafc;
+    font-size: 17px;
+  }
+  .pending-overlay p {
+    margin: 0;
+    font-size: 13.5px;
+    color: #94a3b8;
+    max-width: 520px;
+    margin-inline: auto;
+  }
+
+  .video-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+  }
+  .video-header {
+    padding: 16px 18px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .video-header h3 {
+    margin: 6px 0 4px;
+    font-size: 18px;
+    font-weight: 800;
+  }
+  .video-shell {
+    position: relative;
+    background: #0b1120;
+    min-height: 220px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .video-shell video {
+    width: 100%;
+    max-height: 360px;
+    display: block;
+    background: #000;
+  }
+  .video-shell .pending-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(11,17,32,.92);
+    padding: 24px;
+  }
+  .video-shell.has-media .pending-overlay { display: none; }
+  .video-body {
+    padding: 16px 18px 18px;
+    font-size: 14px;
+    color: var(--ink-soft);
+    flex: 1;
+  }
+  .metric-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 6px 0;
+    border-bottom: 1px dashed var(--border);
+    font-size: 13.5px;
+  }
+  .metric-row:last-child { border-bottom: none; }
+
+  /* Kill Switch Grid */
+  .ks-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    margin-bottom: 24px;
+  }
+  .ks-card {
+    background: #fff;
+    border: 1px solid #fecaca;
+    border-top: 4px solid #dc2626;
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .ks-card h4 { margin: 0 0 6px; font-size: 15px; color: #991b1b; }
+  .ks-card p { margin: 0; font-size: 13.5px; color: var(--ink-soft); }
+
+  /* Lightbox */
+  .lightbox {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 999;
+    background: rgba(15,23,42,.92);
+    padding: 24px;
+    overflow: auto;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+  }
+  .lightbox.open { display: flex; }
+  .lightbox img {
+    max-width: 96vw;
+    max-height: 86vh;
+    border-radius: 10px;
+    box-shadow: 0 20px 60px rgba(0,0,0,.6);
+    background: #fff;
+  }
+  .lightbox-bar {
+    width: 100%;
+    max-width: 1200px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: #f8fafc;
+    margin-bottom: 12px;
+    font-size: 14px;
+  }
+  .lightbox-close {
+    background: #ef4444;
+    color: #fff;
+    border: none;
+    padding: 7px 14px;
+    border-radius: 8px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  footer {
+    padding: 36px 0 48px;
+    color: var(--muted);
+    font-size: 13.5px;
+    text-align: center;
+    border-top: 1px solid var(--border);
+    background: #ffffff;
+  }
+
+  @media (max-width: 720px) {
+    .nav-links { display: none; }
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Sticky Top Nav -->
+<header class="topnav">
+  <div class="topnav-inner">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span data-zh="GTA 6 V3 世界模型" data-en="GTA 6 V3 World Model">GTA 6 V3 世界模型</span>
+    </div>
+    <nav class="nav-links">
+      <a href="#overview" data-zh="研究總覽" data-en="Overview">研究總覽</a>
+      <a href="#architecture" data-zh="架構圖" data-en="Architecture">架構圖</a>
+      <a href="#ane" data-zh="M4 ANE" data-en="M4 ANE">M4 ANE</a>
+      <a href="#stage1" data-zh="Stage 1" data-en="Stage 1">Stage 1</a>
+      <a href="#stage3" data-zh="Stage 2/3 影片" data-en="Stage 2/3 Proofs">Stage 2/3 影片</a>
+      <a href="#redteam" data-zh="紅隊與路線圖" data-en="Red-Team">紅隊與路線圖</a>
+      <a href="#evolution" data-zh="演進與 V2.2 附錄" data-en="Evolution &amp; V2.2">演進與 V2.2 附錄</a>
+    </nav>
+    <div class="nav-controls">
+      <span class="status-pill" style="background:var(--green-soft);color:#047857;border-color:#6ee7b7;" data-zh="Master V2.2→V3.0 · 2026-12-24 08:05 UTC+8" data-en="Master V2.2→V3.0 · 2026-12-24 08:05 UTC+8">Master V2.2→V3.0 · 2026-12-24 08:05 UTC+8</span>
+      <div class="lang-toggle" role="group" aria-label="Language Toggle">
+        <button id="btn-zh" class="lang-btn active" onclick="setLang('zh')">繁體中文</button>
+        <button id="btn-en" class="lang-btn" onclick="setLang('en')">English</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<!-- Hero -->
+<div class="hero" id="overview">
+  <div class="container">
+    <div class="hero-badges">
+      <span class="chip chip-blue" data-zh="PS5 AI Studio · V3.0 論文展示站" data-en="PS5 AI Studio · V3.0 Research Showcase">PS5 AI Studio · V3.0 論文展示站</span>
+      <span class="chip chip-teal">Apple M4 Pure-ANE · 5.445 ms P50 (183.7 FPS · 0% GPU)</span>
+      <span class="chip chip-purple">8.199M Deploy · 32-Slot EgoMemory · RoPE</span>
+      <span class="chip chip-green" data-zh="100% 離線靜態零 CDN" data-en="100% Offline · Zero External CDN">100% 離線靜態零 CDN</span>
+    </div>
+
+    <h1 data-zh="GTA 6 V3 像素流形本地世界模型：零 GPU 純 ANE 5.45 ms 自我中心記憶與反事實因果控制系統"
+        data-en="GTA 6 V3 Pixel-Manifold Local World Model: 5.45ms Zero-GPU Pure-ANE EgoMemory & Counterfactual Control">
+      GTA 6 V3 像素流形本地世界模型：零 GPU 純 ANE 5.45 ms 自我中心記憶與反事實因果控制系統
+    </h1>
+
+    <p class="hero-sub"
+       data-zh="以單一有界 12:1 像素流形潛空間 z_wm（Stage 1 Final 無 Skip 50 幀實測達 33.59 dB）、Option 1A Matryoshka 語義對齊、32-Slot 自我中心物體恆存記憶池、Continuous-Time RoPE 與 CamPose 鏡頭姿態頭，在 Apple M4 純神經網路引擎（0% Metal GPU）上以 5.445 ms P50（183.7 FPS 上限、全有界頭 FP16 誤差 &lt;0.005）驅動 PS5 Remote Play 閉迴路控制。"
+       data-en="Uniting a zero-skip 33.59 dB shared pixel-manifold latent z_wm (50-frame unseen Val), Option 1A Matryoshka object alignment, a 32-slot ego-centric object permanence memory pool, Continuous-Time RoPE, and 3-band CamPose estimation—running end-to-end on trained Apple M4 CoreML FP16 Pure-ANE (0% Metal GPU) at 5.445 ms P50 (183.7 FPS ceiling, 100% bounded-head parity &lt;0.005 MAE).">
+      以單一有界 12:1 像素流形潛空間 z_wm（Stage 1 Final 無 Skip 50 幀實測達 33.59 dB）、Option 1A Matryoshka 語義對齊、32-Slot 自我中心物體恆存記憶池、Continuous-Time RoPE 與 CamPose 鏡頭姿態頭，在 Apple M4 純神經網路引擎（0% Metal GPU）上以 5.445 ms P50（183.7 FPS 上限、全有界頭 FP16 誤差 &lt;0.005）驅動 PS5 Remote Play 閉迴路控制。
+    </p>
+
+    <div class="notice-banner" style="background:#ecfdf5;border-color:#34d399;border-left-color:#059669;color:#065f46;"
+         data-zh="✅ <strong>100% 完訓實測終稿（全指標實填 · 2026-12-24 03:06 UTC+8）</strong>：GCP NVIDIA L4 全流程完訓落盤且 VM 已自動關機（<code>TERMINATED</code>，$0 GPU 扣款）；完訓雙模型已匯出 CoreML FP16 + ONNX 並通過 Apple M4 純 ANE 250 次基準（<code>5.445 ms P50</code>）與 32 樣本 <code>&lt;0.005</code> Parity 門檻。全站零佔位符，完整公開紅隊審計的誠實限制。"
+         data-en="✅ <strong>100% Verified Final Release (All Metrics Populated · 2026-12-24 03:06 UTC+8)</strong>: Full GCP NVIDIA L4 training is complete with VM safely <code>TERMINATED</code> ($0 GPU cost). Trained checkpoints are exported to CoreML FP16 + ONNX and verified on Apple M4 Pure-ANE (<code>5.445 ms P50</code>, 32-sample parity <code>&lt;0.005</code> MAE). Zero placeholders remain, with full Red-Team limitations disclosed.">
+      ✅ <strong>100% 完訓實測終稿（全指標實填 · 2026-12-24 03:06 UTC+8）</strong>：GCP NVIDIA L4 全流程完訓落盤且 VM 已自動關機（<code>TERMINATED</code>，$0 GPU 扣款）；完訓雙模型已匯出 CoreML FP16 + ONNX 並通過 Apple M4 純 ANE 250 次基準（<code>5.445 ms P50</code>）與 32 樣本 <code>&lt;0.005</code> Parity 門檻。全站零佔位符，完整公開紅隊審計的誠實限制。
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label" data-zh="M4 純 ANE 完訓端到端" data-en="Trained M4 Pure-ANE E2E">M4 純 ANE 完訓端到端</div>
+        <div class="kpi-val accent">5.445 ms</div>
+        <div class="kpi-sub" data-zh="P50 (min 4.693) · 183.7 FPS · 0% GPU (+1.56 ms 餘裕)" data-en="P50 (min 4.693) · 183.7 FPS · 0% GPU (+1.56 ms headroom)">P50 (min 4.693) · 183.7 FPS · 0% GPU (+1.56 ms 餘裕)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-zh="總部署參數量" data-en="Total Deployed Params">總部署參數量</div>
+        <div class="kpi-val">8.199M</div>
+        <div class="kpi-sub" data-zh="Vision 5.461M + WM 2.738M (Train-Only 3.646M=0ms)" data-en="Vision 5.461M + WM 2.738M (Train-Only 3.646M=0ms)">Vision 5.461M + WM 2.738M (Train-Only 3.646M=0ms)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-zh="Stage 1 Final 無 Skip 重建" data-en="Stage 1 Final Zero-Skip Recon">Stage 1 Final 無 Skip 重建</div>
+        <div class="kpi-val teal">33.59 dB</div>
+        <div class="kpi-sub" data-zh="Val-50 Mean (p10=30.30, min=27.50) · 2000-Val 32.41 dB" data-en="Val-50 Mean (p10=30.30, min=27.50) · 2000-Val 32.41 dB">Val-50 Mean (p10=30.30, min=27.50) · 2000-Val 32.41 dB</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-zh="動態反事實勝率 & 淨增益" data-en="Moving Counterfactual Gain">動態反事實勝率 &amp; 淨增益</div>
+        <div class="kpi-val accent">+1.260 dB</div>
+        <div class="kpi-sub" data-zh="N=800 (Copy&lt;28dB) · CF Win 99.75% · 反相光流實證" data-en="N=800 (Copy&lt;28dB) · CF Win 99.75% · Opposite Flow">N=800 (Copy&lt;28dB) · CF Win 99.75% · 反相光流實證</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-zh="32-Slot 視野外記憶 & 防跳車" data-en="32-Slot OOF Memory & Anti-Bailout">32-Slot 視野外記憶 &amp; 防跳車</div>
+        <div class="kpi-val purple">2.78° / 0%</div>
+        <div class="kpi-sub" data-zh="全體 2.78° / 純 OOF 5.29° · tri/sq 誤觸皆 0.00%" data-en="Mean 2.78° / OOF 5.29° · tri/sq false-trig 0.00%">全體 2.78° / 純 OOF 5.29° · tri/sq 誤觸皆 0.00%</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label" data-zh="Stage 1 深度 / 水域 (紅隊誠實)" data-en="Stage 1 Depth / Water (Honest)">Stage 1 深度 / 水域 (紅隊誠實)</div>
+        <div class="kpi-val" style="font-size:21px;color:#b45309;">62.89% δ&lt;1.25</div>
+        <div class="kpi-sub" data-zh="Val-50 MAE 0.0879 · Water 0.1201 (V3.1 優先升級)" data-en="Val-50 MAE 0.0879 · Water 0.1201 (V3.1 Top Priority)">Val-50 MAE 0.0879 · Water 0.1201 (V3.1 優先升級)</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Section 1: Interactive Architecture & Netron SVG Viewer -->
+<section id="architecture">
+  <div class="container">
+    <div class="section-eyebrow" data-zh="SECTION 01 · 高可讀性向量架構圖與張量契約" data-en="SECTION 01 · HIGH-LEGIBILITY ARCHITECTURE & TENSOR CONTRACT">SECTION 01 · 高可讀性向量架構圖與張量契約</div>
+    <h2 data-zh="互動式 V3 系統架構與 Netron 算子圖檢視器" data-en="Interactive V3 System Flow & Netron-Style Operator Graph Viewer">互動式 V3 系統架構與 Netron 算子圖檢視器</h2>
+    <p class="section-lead"
+       data-zh="針對 V2.2 舊版單張圖字體過小問題，V3 全數重繪為三張獨立高解析度向量圖（字體 15–32px、零標籤重疊），完整對應 models_v3.py 的每一條張量形狀與 8.199M 實測部署參數。點擊圖片或上方按鈕可縮放或全螢幕檢視。"
+       data-en="Addressing the small-font feedback from V2.2, V3 splits the architecture into three dedicated high-legibility vector diagrams (15–32px typography, zero overlapping labels) strictly matching every tensor shape and exact 8.199M deployed parameter count in models_v3.py. Click any diagram to zoom fullscreen.">
+      針對 V2.2 舊版單張圖字體過小問題，V3 全數重繪為三張獨立高解析度向量圖（字體 15–32px、零標籤重疊），完整對應 models_v3.py 的每一條張量形狀與 8.199M 實測部署參數。點擊圖片或上方按鈕可縮放或全螢幕檢視。
+    </p>
+
+    <div class="card">
+      <div class="svg-toolbar">
+        <div class="tabs" style="margin-bottom:0;" id="svg-tabs">
+          <button class="tab-btn active" data-svg="flow" onclick="selectSvg('flow')"
+                  data-zh="1. 全系統 S2→S1→S0 閉環流" data-en="1. Full S2→S1→S0 System Flow">1. 全系統 S2→S1→S0 閉環流</button>
+          <button class="tab-btn" data-svg="vision" onclick="selectSvg('vision')"
+                  data-zh="2. VisionV3 Netron (5.461M)" data-en="2. VisionV3 Netron (5.461M)">2. VisionV3 Netron (5.461M)</button>
+          <button class="tab-btn" data-svg="wm" onclick="selectSvg('wm')"
+                  data-zh="3. WorldModelV3 Netron (2.738M)" data-en="3. WorldModelV3 Netron (2.738M)">3. WorldModelV3 Netron (2.738M)</button>
+          <button class="tab-btn" data-svg="evo" onclick="selectSvg('evo')"
+                  data-zh="4. V2.0→V3.0 完整演進流程圖" data-en="4. V2.0→V3.0 Evolution Flowchart">4. V2.0→V3.0 完整演進流程圖</button>
+        </div>
+        <div class="zoom-controls">
+          <button class="btn-sm" onclick="setSvgZoom('fit')" data-zh="符合寬度" data-en="Fit">符合寬度</button>
+          <button class="btn-sm" onclick="setSvgZoom('100')">100%</button>
+          <button class="btn-sm" onclick="setSvgZoom('145')">145%</button>
+          <button class="btn-sm" onclick="openSvgLightbox()" data-zh="全螢幕放大" data-en="Fullscreen">全螢幕放大</button>
+          <a id="svg-raw-link" class="btn-sm" href="assets/svgs/v3_system_flow_large.svg" target="_blank" data-zh="開啟原檔 SVG ↗" data-en="Open SVG ↗">開啟原檔 SVG ↗</a>
+        </div>
+      </div>
+
+      <div id="svg-viewport" class="svg-viewport light-bg">
+        <img id="svg-img" src="assets/svgs/v3_system_flow_large.svg" alt="V3 Architecture Diagram" onclick="openSvgLightbox()" />
+      </div>
+
+      <div id="svg-caption" class="caption-box"></div>
+    </div>
+  </div>
+</section>
+
+<!-- Section 2: M4 Pure-ANE Latency & Parameter Budget -->
+<section id="ane">
+  <div class="container">
+    <div class="section-eyebrow" data-zh="SECTION 02 · 零 GPU 純 ANE 硬體剖析" data-en="SECTION 02 · ZERO-GPU PURE-ANE HARDWARE PROFILING">SECTION 02 · 零 GPU 純 ANE 硬體剖析</div>
+    <h2 data-zh="Apple M4 CoreML FP16 延遲預算與參數對照（250 次實測）" data-en="Apple M4 CoreML FP16 Latency Budget & Parameter Breakdown (250 Iterations)">Apple M4 CoreML FP16 延遲預算與參數對照（250 次實測）</h2>
+    <p class="section-lead"
+       data-zh="透過全靜態 4D 張量、CPU 預計算 Continuous-Time RoPE 與 32-Slot SIMD 旋轉更新，完訓 V3 雙模型在嚴格 MLComputeUnits.cpuAndNeuralEngine（0% Metal GPU）下實測僅耗時 5.445 ms P50（4.693 ms min / 183.7 FPS），保留 100% Metal GPU 給本地 S2 MLX VLM，並為 V3.1 留下 +1.555 ms 餘裕。"
+       data-en="Using strictly static 4D tensors, CPU-precomputed Continuous-Time RoPE tables, and 0.02 ms SIMD EgoMemory updates, the trained V3 dual models execute under MLComputeUnits.cpuAndNeuralEngine (0% Metal GPU) at 5.445 ms P50 (4.693 ms min / 183.7 FPS)—reserving 100% of Metal GPU for S2 MLX VLM with +1.555 ms headroom beneath our 7.0 ms ceiling.">
+      透過全靜態 4D 張量、CPU 預計算 Continuous-Time RoPE 與 32-Slot SIMD 旋轉更新，完訓 V3 雙模型在嚴格 MLComputeUnits.cpuAndNeuralEngine（0% Metal GPU）下實測僅耗時 5.445 ms P50（4.693 ms min / 183.7 FPS），保留 100% Metal GPU 給本地 S2 MLX VLM，並為 V3.1 留下 +1.555 ms 餘裕。
+    </p>
+
+    <div class="grid-2" style="margin-bottom:22px;">
+      <!-- Inline SVG Latency Budget Chart (Zero CDN) -->
+      <div class="card">
+        <h3 style="margin:0 0 12px;font-size:17px;" data-zh="7.0 ms 即時延遲預算拆解（Apple M4 Pure-ANE 完訓實測）" data-en="7.0 ms Real-Time Latency Budget (Trained Apple M4 Pure-ANE)">7.0 ms 即時延遲預算拆解（Apple M4 Pure-ANE 完訓實測）</h3>
+        <svg viewBox="0 0 600 225" width="100%" style="display:block;">
+          <rect x="0" y="0" width="600" height="225" rx="10" fill="#f8fafc"/>
+          <!-- Budget 7.0ms reference line (scale: 1ms = 74px, origin x=30 -> 7ms at x=548) -->
+          <line x1="548" y1="22" x2="548" y2="178" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4"/>
+          <text x="544" y="18" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700" fill="#dc2626">7.00 ms Budget</text>
+
+          <!-- V3 Trained Stacked Bar: 3.376*74=249.8, 2.069*74=153.1, headroom 1.555*74=115.1 -->
+          <text x="30" y="46" font-family="SF Pro Display, PingFang TC, sans-serif" font-size="13.5" font-weight="800" fill="#0f172a">GTA 6 V3 Trained (8.199M · Pure-ANE P50 = 5.445 ms · 183.7 FPS)</text>
+          <rect x="30" y="56" width="249.8" height="36" rx="6" fill="#2563eb"/>
+          <text x="155" y="79" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12.5" font-weight="700" fill="#ffffff">VisionV3 3.376ms</text>
+          <rect x="282" y="56" width="153.1" height="36" rx="6" fill="#7c3aed"/>
+          <text x="358" y="79" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700" fill="#ffffff">WM V3 2.069ms</text>
+          <rect x="437" y="56" width="111" height="36" rx="6" fill="#dcfce7" stroke="#16a34a" stroke-width="1.5" stroke-dasharray="5,3"/>
+          <text x="492" y="79" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#15803d">+1.555ms</text>
+
+          <!-- V2.2 Reference Bar -->
+          <text x="30" y="122" font-family="SF Pro Display, PingFang TC, sans-serif" font-size="13.5" font-weight="700" fill="#475569">V2.2-Final Baseline (7.752M · CPU_AND_NE = 5.160 ms · 193.8 FPS)</text>
+          <rect x="30" y="132" width="277.5" height="32" rx="6" fill="#64748b"/>
+          <text x="168" y="153" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700" fill="#ffffff">VisionV2.2 3.75ms</text>
+          <rect x="310" y="132" width="104.3" height="32" rx="6" fill="#94a3b8"/>
+          <text x="362" y="153" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">WM 1.41</text>
+
+          <!-- Axis ticks -->
+          <line x1="30" y1="184" x2="560" y2="184" stroke="#cbd5e1" stroke-width="1.5"/>
+          <text x="30" y="204" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748b">0ms</text>
+          <text x="178" y="204" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748b">2ms</text>
+          <text x="326" y="204" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748b">4ms</text>
+          <text x="474" y="204" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748b">6ms</text>
+          <text x="548" y="204" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#dc2626">7ms</text>
+        </svg>
+      </div>
+
+      <!-- Inline SVG Parameter Budget Chart -->
+      <div class="card">
+        <h3 style="margin:0 0 12px;font-size:17px;" data-zh="部署參數 vs 訓練專用零延遲模組（11.845M Total / 8.199M Deploy）" data-en="Deployed Params vs Zero-Overhead Train-Only Modules (8.199M Deploy)">部署參數 vs 訓練專用零延遲模組（11.845M Total / 8.199M Deploy）</h3>
+        <svg viewBox="0 0 600 225" width="100%" style="display:block;">
+          <rect x="0" y="0" width="600" height="225" rx="10" fill="#f8fafc"/>
+          <!-- Scale: 1M = 45px -->
+          <text x="30" y="38" font-family="SF Pro Display, PingFang TC, sans-serif" font-size="13" font-weight="800" fill="#0f172a">Deployed on Apple M4 ANE (8.199M · ~16.4 MB FP16)</text>
+          <rect x="30" y="48" width="245.7" height="32" rx="6" fill="#0d9488"/>
+          <text x="152" y="69" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700" fill="#ffffff">VisionV3 5.461M</text>
+          <rect x="278" y="48" width="123.2" height="32" rx="6" fill="#7c3aed"/>
+          <text x="339" y="69" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700" fill="#ffffff">WM V3 2.738M</text>
+
+          <text x="30" y="114" font-family="SF Pro Display, PingFang TC, sans-serif" font-size="13" font-weight="800" fill="#475569">Training-Only Modules (Stripped at Export · 0.00 ms ANE)</text>
+          <rect x="30" y="124" width="160.9" height="32" rx="6" fill="#475569"/>
+          <text x="110" y="145" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff">DecoderV3 3.576M</text>
+          <rect x="194" y="124" width="115" height="32" rx="6" fill="#6d28d9"/>
+          <text x="251" y="145" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11" font-weight="700" fill="#ffffff">Matryoshka 0.07M</text>
+
+          <text x="30" y="192" font-family="SF Mono, Menlo, monospace" font-size="12" fill="#334155">Source: models_v3.py exact params + v3_trained_coreml_m4_benchmark.json</text>
+          <text x="30" y="210" font-family="SF Mono, Menlo, monospace" font-size="12" fill="#047857">PASS: 100% bounded heads &lt; 0.005 MAE across 32 real Val samples (act_cont 0.00068!)</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th data-zh="模組名稱" data-en="Module">模組名稱</th>
+            <th data-zh="部署參數" data-en="Deploy Params">部署參數</th>
+            <th data-zh="執行裝置" data-en="Hardware">執行裝置</th>
+            <th>Mean (ms)</th>
+            <th>P50 (ms)</th>
+            <th>P95 (ms)</th>
+            <th>Min (ms)</th>
+            <th data-zh="完訓 FP16 Parity 門檻 (&lt;0.005)" data-en="Trained FP16 Parity (&lt;0.005 Gate)">完訓 FP16 Parity 門檻 (&lt;0.005)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>VisionV3_ConvNeXtFemto</strong> <span style="font-size:12px;color:#64748b;">(11.09 MB)</span></td>
+            <td class="mono">5.461M (5,460,649)</td>
+            <td><code>CPU_AND_NE</code> (0% GPU)</td>
+            <td class="mono">3.752</td>
+            <td class="mono"><strong>3.376</strong></td>
+            <td class="mono">5.147</td>
+            <td class="mono">3.212</td>
+            <td><strong style="color:#047857;" data-zh="✅ 32 幀 PASS (z_wm 0.00419, depth 0.00168, s0_act 0.00043, pitch 0.00251)" data-en="✅ 32f PASS (z_wm 0.00419, depth 0.00168, s0_act 0.00043, pitch 0.00251)">✅ 32 幀 PASS (z_wm 0.00419, depth 0.00168, s0_act 0.00043, pitch 0.00251)</strong></td>
+          </tr>
+          <tr>
+            <td><strong>WorldModelV3_EgoMemory_RoPE</strong> <span style="font-size:12px;color:#64748b;">(5.61 MB)</span></td>
+            <td class="mono">2.738M (2,738,056)</td>
+            <td><code>CPU_AND_NE</code> (0% GPU)</td>
+            <td class="mono">2.384</td>
+            <td class="mono"><strong>2.069</strong></td>
+            <td class="mono">4.062</td>
+            <td class="mono">1.481</td>
+            <td><strong style="color:#047857;" data-zh="✅ 32 幀 PASS (act_cont 0.00068 [改善36.7×!], z_next 0.00141, mem 0.00121)" data-en="✅ 32f PASS (act_cont 0.00068 [36.7× better!], z_next 0.00141, mem 0.00121)">✅ 32 幀 PASS (act_cont 0.00068 [改善36.7×!], z_next 0.00141, mem 0.00121)</strong></td>
+          </tr>
+          <tr style="background:#f0fdfa;">
+            <td><strong data-zh="V3 完訓純 ANE 端到端總計" data-en="Trained V3 Pure-ANE E2E Total">V3 完訓純 ANE 端到端總計</strong></td>
+            <td class="mono"><strong>8.199M (16.70 MB)</strong></td>
+            <td><strong><code>CPU_AND_NE</code> (0% GPU)</strong></td>
+            <td class="mono"><strong>6.136</strong></td>
+            <td class="mono"><strong>5.445 (183.7 FPS)</strong></td>
+            <td class="mono">9.209</td>
+            <td class="mono"><strong>4.693</strong></td>
+            <td><strong style="color:#047857;" data-zh="✅ 嚴格 &lt; 7.0 ms 紅線 (+1.555 ms 餘裕) · 100% 有界頭 PASS" data-en="✅ Strictly &lt; 7.0 ms (+1.555 ms headroom) · 100% Bounded Heads PASS">✅ 嚴格 &lt; 7.0 ms 紅線 (+1.555 ms 餘裕) · 100% 有界頭 PASS</strong></td>
+          </tr>
+          <tr>
+            <td data-zh="CPU 32-Slot 記憶池 + RoPE 查表 + 雙向看門狗" data-en="CPU 32-Slot EgoMemory + RoPE + Watchdog">CPU 32-Slot 記憶池 + RoPE 查表 + 雙向看門狗</td>
+            <td class="mono">—</td>
+            <td>CPU SIMD (0% GPU)</td>
+            <td class="mono">~0.10</td>
+            <td class="mono">~0.10</td>
+            <td class="mono">—</td>
+            <td class="mono">—</td>
+            <td data-zh="確定性 O(32) 旋轉矩陣 + FSM" data-en="Deterministic O(32) 2D rotation + FSM">確定性 O(32) 旋轉矩陣 + FSM</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- Section 3: Stage 1 Vision Progress & 50-Frame Unseen Val Gallery -->
+<section id="stage1">
+  <div class="container">
+    <div class="section-eyebrow" data-zh="SECTION 03 · STAGE 1 感知訓練與 50 幀未見畫廊" data-en="SECTION 03 · STAGE 1 VISION & 50-FRAME UNSEEN VAL GALLERY">SECTION 03 · STAGE 1 感知訓練與 50 幀未見畫廊</div>
+    <h2 data-zh="Stage 1 Final 無 Skip 純 z_wm 33.59 dB 突破與五大類 50 幀完訓畫廊" data-en="Stage 1 Final Zero-Skip 33.59 dB Breakthrough & 5-Category 50-Frame Gallery">Stage 1 Final 無 Skip 純 z_wm 33.59 dB 突破與五大類 50 幀完訓畫廊</h2>
+    <p class="section-lead"
+       data-zh="Stage 1 Final (vision_v3_best.pt) 完訓實測：拔除所有 s1/h0 跳接後，單靠 z_wm [1,64,18,32] 於 50 幀多元未見畫廊飆出 33.59 dB（p10=30.30 dB, min=27.50 dB；2,000-Val 32.41 dB），較 V2.2 z_wm-only 的 24.6 dB 暴增 +8.99 dB！我們亦如實公開困難 50 幀的真實取捨：Depth δ&lt;1.25 = 62.89% / MAE = 0.0879（乾淨開闊道路達 81–98%）、Water IoU 回落至 0.1201（驗證 V3.1 補跑 97K ADE20K 與 ConvNeXt-Pico 必要性）。"
+       data-en="Stage 1 Final (vision_v3_best.pt) verified results: with zero s1/h0 decoder skips, z_wm [1,64,18,32] alone achieves 33.59 dB mean / 30.30 dB p10 / 27.50 dB min across all 50 diverse unseen Val frames (32.41 dB on 2,000-Val, +8.99 dB over V2.2). We also candidly report the hard-50 tradeoffs: Depth δ&lt;1.25 = 62.89% / MAE = 0.0879 (81–98% on clean road frames) and Water IoU = 0.1201 (validating V3.1 97K ADE20K backfill + ConvNeXt-Pico).">
+      Stage 1 Final (vision_v3_best.pt) 完訓實測：拔除所有 s1/h0 跳接後，單靠 z_wm [1,64,18,32] 於 50 幀多元未見畫廊飆出 33.59 dB（p10=30.30 dB, min=27.50 dB；2,000-Val 32.41 dB），較 V2.2 z_wm-only 的 24.6 dB 暴增 +8.99 dB！我們亦如實公開困難 50 幀的真實取捨：Depth δ&lt;1.25 = 62.89% / MAE = 0.0879（乾淨開闊道路達 81–98%）、Water IoU 回落至 0.1201（驗證 V3.1 補跑 97K ADE20K 與 ConvNeXt-Pico 必要性）。
+    </p>
+
+    <!-- Stage 1 Live Training Table -->
+    <div class="table-wrap" style="margin-bottom:24px;">
+      <table>
+        <thead>
+          <tr>
+            <th data-zh="Stage 1A / Option A 檢查點" data-en="Stage 1A / Option A Checkpoint">Stage 1A / Option A 檢查點</th>
+            <th data-zh="完成時間 (UTC+8)" data-en="Completed (UTC+8)">完成時間 (UTC+8)</th>
+            <th data-zh="No-Skip Dec(z_wm) (Mean / p10 / Min)" data-en="Zero-Skip Dec(z_wm) (Mean / p10 / Min)">No-Skip Dec(z_wm) (Mean / p10 / Min)</th>
+            <th data-zh="Val Depth PSNR (3D / All)" data-en="Val Depth PSNR (3D / All)">Val Depth PSNR (3D / All)</th>
+            <th>Water IoU</th>
+            <th>CamPitch MAE</th>
+            <th>TopDown F1</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><em>V2.2 z_wm-only Baseline</em></td>
+            <td class="mono">2026-12-23</td>
+            <td class="mono">24.60 dB (no s1 skip)</td>
+            <td class="mono">27.97 dB (16-scene)</td>
+            <td class="mono">null (0 water)</td>
+            <td class="mono">N/A</td>
+            <td class="mono">N/A</td>
+          </tr>
+          <tr>
+            <td>Stage 1A Ep 02</td>
+            <td class="mono">2026-12-23 22:27</td>
+            <td class="mono">27.48 / 24.25 / 20.35 dB</td>
+            <td class="mono">23.00 dB</td>
+            <td class="mono">0.3238</td>
+            <td class="mono">0.2353</td>
+            <td class="mono">0.3369</td>
+          </tr>
+          <tr>
+            <td>Stage 1A Ep 08 (Pre-Warm Best)</td>
+            <td class="mono">2026-12-23 23:21</td>
+            <td class="mono"><strong>31.17</strong> / 28.22 / 22.88 dB</td>
+            <td class="mono">23.62 dB</td>
+            <td class="mono">0.2621</td>
+            <td class="mono">0.2411</td>
+            <td class="mono">0.2471</td>
+          </tr>
+          <tr>
+            <td>Option A Warm Ep 02/08</td>
+            <td class="mono">2026-12-23 23:47</td>
+            <td class="mono">31.41 / 28.27 / 23.28 dB</td>
+            <td class="mono">25.27 / 23.95 dB</td>
+            <td class="mono"><strong>0.3576</strong></td>
+            <td class="mono"><strong>0.2153</strong></td>
+            <td class="mono"><strong>0.3127</strong></td>
+          </tr>
+          <tr>
+            <td>Option A Warm Ep 04/08</td>
+            <td class="mono">2026-12-24 00:06</td>
+            <td class="mono">31.89 / 28.97 / 23.44 dB</td>
+            <td class="mono">25.42 / 24.10 dB</td>
+            <td class="mono">0.2551</td>
+            <td class="mono">0.2263</td>
+            <td class="mono">0.2305</td>
+          </tr>
+          <tr>
+            <td>Option A Warm Ep 06/08</td>
+            <td class="mono">2026-12-24 00:25</td>
+            <td class="mono">32.24 / 29.19 / 23.74 dB</td>
+            <td class="mono">25.76 / 24.44 dB</td>
+            <td class="mono">0.2243</td>
+            <td class="mono">0.2197</td>
+            <td class="mono">0.2572</td>
+          </tr>
+          <tr style="background:#ecfdf5;">
+            <td><strong data-zh="Stage 1 Final (vision_v3_best.pt · 2000-Val)" data-en="Stage 1 Final (vision_v3_best.pt · 2000-Val)">Stage 1 Final (vision_v3_best.pt · 2000-Val)</strong></td>
+            <td class="mono"><strong>2026-12-24 00:49</strong></td>
+            <td class="mono"><strong>32.41 / 29.34 / 23.76 dB</strong></td>
+            <td class="mono"><strong>25.83 / 24.53 dB</strong></td>
+            <td class="mono">0.2391</td>
+            <td class="mono"><strong>0.2149</strong></td>
+            <td class="mono">0.2594</td>
+          </tr>
+          <tr style="background:#eff6ff;">
+            <td><strong data-zh="Stage 1 Final 50-Frame Unseen Val (Overall N=50)" data-en="Stage 1 Final 50-Frame Unseen Val (Overall N=50)">Stage 1 Final 50-Frame Unseen Val (Overall N=50)</strong></td>
+            <td class="mono"><strong>2026-12-24 00:52</strong></td>
+            <td class="mono"><strong>33.59 / 30.30 / 27.50 dB</strong></td>
+            <td class="mono"><strong>21.13 dB (δ&lt;1.25 62.89% / MAE 0.0879)</strong></td>
+            <td class="mono" style="color:#b45309;"><strong>0.1201</strong></td>
+            <td class="mono">0.2813</td>
+            <td class="mono">0.5217</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Interactive 50-Frame Stage 1 Gallery -->
+    <div class="gallery-stage">
+      <div class="tabs" id="s1-tabs">
+        <button class="tab-btn active" data-cat="cat1_day" onclick="selectS1('cat1_day')" data-zh="Cat 1: 白天公路 (Final 33.19 dB)" data-en="Cat 1: Day Highway (Final 33.19 dB)">Cat 1: 白天公路 (Final 33.19 dB)</button>
+        <button class="tab-btn" data-cat="cat2_night" onclick="selectS1('cat2_night')" data-zh="Cat 2: 夜間駕駛 (Final 33.81 dB)" data-en="Cat 2: Night Driving (Final 33.81 dB)">Cat 2: 夜間駕駛 (Final 33.81 dB)</button>
+        <button class="tab-btn" data-cat="cat3_water" onclick="selectS1('cat3_water')" data-zh="Cat 3: 水域運河 (Final 35.17 dB)" data-en="Cat 3: Water & Canal (Final 35.17 dB)">Cat 3: 水域運河 (Final 35.17 dB)</button>
+        <button class="tab-btn" data-cat="cat4_campose" onclick="selectS1('cat4_campose')" data-zh="Cat 4: 極端視角 (Final 33.83 dB)" data-en="Cat 4: CamPose Extremes (Final 33.83 dB)">Cat 4: 極端視角 (Final 33.83 dB)</button>
+        <button class="tab-btn" data-cat="cat5_obstacles" onclick="selectS1('cat5_obstacles')" data-zh="Cat 5: 近距障礙 (Final 31.96 dB)" data-en="Cat 5: Close Obstacles (Final 31.96 dB)">Cat 5: 近距障礙 (Final 31.96 dB)</button>
+      </div>
+
+      <div class="gallery-meta">
+        <div id="s1-title" style="font-weight:800;font-size:16px;"></div>
+        <div id="s1-badges"></div>
+      </div>
+
+      <div class="gallery-img-frame">
+        <img id="s1-img" src="assets/previews/val50_final/v3_val50_cat1_day.jpg" alt="Stage 1 Final Val-50 Preview" onclick="openImgLightbox(this.src, document.getElementById('s1-title').textContent)" />
+      </div>
+
+      <div id="s1-caption" class="caption-box"></div>
+    </div>
+  </div>
+</section>
+
+<!-- Section 4: Stage 2 & Stage 3 Video Proof Theater + 3-Regime Physics + Stage 2 50-Frame Gallery -->
+<section id="stage3">
+  <div class="container">
+    <div class="section-eyebrow" data-zh="SECTION 04 · STAGE 2 & STAGE 3 因果、記憶與三態物理鐵證" data-en="SECTION 04 · STAGE 2 & STAGE 3 CAUSAL, MEMORY & 3-REGIME PHYSICS PROOFS">SECTION 04 · STAGE 2 & STAGE 3 因果、記憶與三態物理鐵證</div>
+    <h2 data-zh="四大核心 H.264 實測影片劇場與 Stage 2 50 幀動態預測畫廊" data-en="Four H.264 Proof Videos & Stage 2 50-Frame Moving Prediction Gallery">四大核心 H.264 實測影片劇場與 Stage 2 50 幀動態預測畫廊</h2>
+    <p class="section-lead"
+       data-zh="於 21,577 條嚴格未見 Val/Test 錨點上完成五大鐵證實測（嚴格過濾靜止重複幀 Copy ≥ 28 dB）。所有四支 H.264 實測影片皆已內嵌於本地 assets/videos/，支援自動循環播放與靜態接觸表放大檢視。"
+       data-en="Verified across 21,577 strict unseen Val/Test anchors with trivial static duplicates filtered out (Copy < 28 dB). All four H.264 proof videos are embedded locally from assets/videos/ with autoplay looping and full-resolution contact sheet lightboxes.">
+      於 21,577 條嚴格未見 Val/Test 錨點上完成五大鐵證實測（嚴格過濾靜止重複幀 Copy ≥ 28 dB）。所有四支 H.264 實測影片皆已內嵌於本地 assets/videos/，支援自動循環播放與靜態接觸表放大檢視。
+    </p>
+
+    <div class="grid-2" style="margin-bottom:28px;">
+      <!-- Proof 1: Counterfactual -->
+      <div class="video-card">
+        <div class="video-header">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chip chip-blue" data-zh="Proof 1 · 動態反事實動作敏感度 (N=800)" data-en="Proof 1 · Moving Counterfactual (N=800)">Proof 1 · 動態反事實動作敏感度 (N=800)</span>
+            <button class="btn-sm" onclick="openImgLightbox('assets/previews/v3_counterfactual_proof.jpg', 'Proof 1: Counterfactual Action-Sensitivity Strip')" data-zh="檢視高清長圖 ↗" data-en="HD Proof Sheet ↗">檢視高清長圖 ↗</button>
+          </div>
+          <h3 data-zh="左轉 vs 右轉 vs 真實動作像素動力學 (Copy &lt; 28 dB)" data-en="Left vs Right vs GT Action Pixel Dynamics (Copy &lt; 28 dB)">左轉 vs 右轉 vs 真實動作像素動力學 (Copy &lt; 28 dB)</h3>
+        </div>
+        <div class="video-shell" id="vid-shell-1">
+          <video id="vid-1" controls autoplay loop muted playsinline>
+            <source src="assets/videos/v3_counterfactual_proof.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-body">
+          <div class="metric-row"><span data-zh="Pred Next vs Copy-Last PSNR" data-en="Pred Next vs Copy-Last PSNR">Pred Next vs Copy-Last PSNR</span><span class="mono" style="font-weight:800;color:#047857;">23.463 vs 22.203 dB (+1.260 dB)</span></div>
+          <div class="metric-row"><span data-zh="反事實勝率 (CF Win Rate)" data-en="Counterfactual Win Rate">反事實勝率 (CF Win Rate)</span><span class="mono" style="font-weight:800;color:#1d4ed8;">99.75% (ΔRGB 0.01489 / ΔLat 0.2289)</span></div>
+          <div class="metric-row"><span data-zh="Farneback 水平光流極性 (L vs R)" data-en="Farneback Horizontal Flow (L vs R)">Farneback 水平光流極性 (L vs R)</span><span class="mono" style="color:#b45309;">+0.1054 vs -0.3262 (僅 29.1% &lt; 75% 門檻)</span></div>
+          <div class="metric-row"><span data-zh="8-Step 自迴歸滾動 (紅隊誠實註)" data-en="8-Step AR Rollout (Red-Team Note)">8-Step 自迴歸滾動 (紅隊誠實註)</span><span class="mono" style="color:#b45309;">21.56 → 15.14 dB (確定性 MSE 模糊)</span></div>
+        </div>
+      </div>
+
+      <!-- Proof 5: 3-Regime Physics -->
+      <div class="video-card">
+        <div class="video-header">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chip chip-green" data-zh="Proof 5 · 三態物理診斷 (3×300 幀)" data-en="Proof 5 · 3-Regime Physics (3×300f)">Proof 5 · 三態物理診斷 (3×300 幀)</span>
+            <button class="btn-sm" onclick="openImgLightbox('assets/previews/v3_3regime_dynamics_proof.jpg', 'Proof 5: 3-Regime Physics Diagnostic Strip')" data-zh="檢視高清長圖 ↗" data-en="HD Proof Sheet ↗">檢視高清長圖 ↗</button>
+          </div>
+          <h3 data-zh="主動操作動態 · 零輸入慣性 · 撞牆受阻防幻覺" data-en="Active Moving · Zero-Input Inertia · Blocked No-Hallucination">主動操作動態 · 零輸入慣性 · 撞牆受阻防幻覺</h3>
+        </div>
+        <div class="video-shell" id="vid-shell-4">
+          <video id="vid-4" controls autoplay loop muted playsinline>
+            <source src="assets/videos/v3_3regime_dynamics_proof.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-body">
+          <div class="metric-row"><span data-zh="Regime A (主動動態 |a|&gt;0.15)" data-en="Regime A (Active Moving)">Regime A (主動動態 |a|&gt;0.15)</span><span class="mono" style="font-weight:800;color:#047857;">+1.202 dB · CF 100% (光流反相 46.7% &lt;75%)</span></div>
+          <div class="metric-row"><span data-zh="Regime B (零輸入慣性 |a|&lt;0.05)" data-en="Regime B (Zero-Input Inertia)">Regime B (零輸入慣性 |a|&lt;0.05)</span><span class="mono" style="font-weight:800;color:#1d4ed8;">23.928 vs 23.027 dB (+0.900 dB)</span></div>
+          <div class="metric-row"><span data-zh="Regime C (撞牆靜止 · 紅隊誠實)" data-en="Regime C (Blocked · Red-Team)">Regime C (撞牆靜止 · 紅隊誠實)</span><span class="mono" style="color:#b45309;">28.58 vs Copy 52.15 dB (無幻覺 64.3%)</span></div>
+          <div class="metric-row"><span data-zh="Regime C stuck_prob (不可單用!)" data-en="Regime C stuck_prob (Not Standalone)">Regime C stuck_prob (不可單用!)</span><span class="mono" style="color:#dc2626;">僅 5.44% (證明 K2/K3 熔斷必裝!)</span></div>
+        </div>
+      </div>
+
+      <!-- Proof 2: 32-Slot Memory Compass -->
+      <div class="video-card">
+        <div class="video-header">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chip chip-purple" data-zh="Proof 2 · 32-Slot 視野外記憶雷達" data-en="Proof 2 · 32-Slot Out-of-FOV Radar">Proof 2 · 32-Slot 視野外記憶雷達</span>
+            <button class="btn-sm" onclick="openImgLightbox('assets/previews/v3_memory_compass_proof.jpg', 'Proof 2: 32-Slot EgoMemory Radar Strip')" data-zh="檢視高清長圖 ↗" data-en="HD Proof Sheet ↗">檢視高清長圖 ↗</button>
+          </div>
+          <h3 data-zh="360° 自我中心物件恆存方位追蹤 (N=799 / 246 OOF)" data-en="360° Ego-Centric Object Permanence Compass (N=799 / 246 OOF)">360° 自我中心物件恆存方位追蹤 (N=799 / 246 OOF)</h3>
+        </div>
+        <div class="video-shell" id="vid-shell-2">
+          <video id="vid-2" controls autoplay loop muted playsinline>
+            <source src="assets/videos/v3_memory_compass_proof.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-body">
+          <div class="metric-row"><span data-zh="全體 / 純視野外 (OOF) 方位誤差" data-en="Mean / Strictly OOF Bearing Error">全體 / 純視野外 (OOF) 方位誤差</span><span class="mono" style="font-weight:800;color:#6d28d9;">2.78° / 5.29° (246 OOF)</span></div>
+          <div class="metric-row"><span data-zh="mem_hit_prob AUROC / F1" data-en="mem_hit_prob AUROC / F1">mem_hit_prob AUROC / F1</span><span class="mono" style="font-weight:800;color:#047857;">1.000 / 1.000</span></div>
+          <div class="metric-row"><span data-zh="記憶查詢 ANE 延遲開銷" data-en="Memory Cross-Attn Latency">記憶查詢 ANE 延遲開銷</span><span class="mono" style="font-weight:700;color:#047857;">+0.15 ms ANE</span></div>
+          <div class="metric-row"><span data-zh="紅隊誠實界定 (slot[15] 路由)" data-en="Red-Team Scope (slot[15] Routing)">紅隊誠實界定 (slot[15] 路由)</span><span style="font-size:12px;color:#b45309;" data-zh="證實開環槽位路由，非純外觀/閉環轉向" data-en="Validates slot routing, not visual/closed-loop RX">證實開環槽位路由，非純外觀/閉環轉向</span></div>
+        </div>
+      </div>
+
+      <!-- Proof 3: CamPose + Anti-Bailout -->
+      <div class="video-card">
+        <div class="video-header">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chip chip-teal" data-zh="Proof 3 · CamPose 回復與防誤跳車" data-en="Proof 3 · CamPose & Anti-Bailout">Proof 3 · CamPose 回復與防誤跳車</span>
+            <button class="btn-sm" onclick="openImgLightbox('assets/previews/v3_campose_and_entry_proof.jpg', 'Proof 3: CamPose Recovery & Anti-Bailout Strip')" data-zh="檢視高清長圖 ↗" data-en="HD Proof Sheet ↗">檢視高清長圖 ↗</button>
+          </div>
+          <h3 data-zh="俯視鏡頭拉回平視 ＋ 高速 △ 跳車與 □ 爬斗抑制" data-en="Top-Down Camera Recovery + Anti-Bailout & Anti-Climb">俯視鏡頭拉回平視 ＋ 高速 △ 跳車與 □ 爬斗抑制</h3>
+        </div>
+        <div class="video-shell" id="vid-shell-3">
+          <video id="vid-3" controls autoplay loop muted playsinline>
+            <source src="assets/videos/v3_campose_and_entry_proof.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-body">
+          <div class="metric-row"><span data-zh="俯視→平視 RY 回復方向準確率" data-en="Top-Down→Flat RY Sign Acc">俯視→平視 RY 回復方向準確率</span><span class="mono" style="font-weight:800;color:#047857;">100.0% (RY MAE 0.1838)</span></div>
+          <div class="metric-row"><span data-zh="行車 △ / 步行 □ 誤觸 (紅隊註)" data-en="Bailout △ / Climb □ (Red-Team)">行車 △ / 步行 □ 誤觸 (紅隊註)</span><span class="mono" style="font-weight:700;color:#047857;">0.00% (0/83, 0/800 · 未測正向△Recall)</span></div>
+          <div class="metric-row"><span data-zh="Stage 2 Risk 過擬合誠實揭露" data-en="Stage 2 Risk Overfitting Note">Stage 2 Risk 過擬合誠實揭露</span><span class="mono" style="color:#b45309;">AUROC 0.6659 · Loss 0.216→0.741 (T=3.57)</span></div>
+          <div class="metric-row"><span data-zh="CamPose F1 (180f 錯標實證)" data-en="CamPose F1 (180f Noisy GT)">CamPose F1 (180f 錯標實證)</span><span class="mono" style="color:#b45309;">0.000 (GT 錯標 +0.67..+0.95 · 00:02 TD=0.92)</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Stage 2 50-Frame Prediction Gallery (5 Categories) -->
+    <div class="gallery-stage">
+      <div class="gallery-meta" style="margin-bottom:14px;">
+        <div>
+          <span class="chip chip-purple" style="margin-right:8px;">Proof 4 · 50/50 Moving (&lt;29 dB)</span>
+          <strong style="font-size:17px;" data-zh="Stage 2 世界模型 50 幀動態未來預測畫廊（5 大類全部擊敗 Copy-Last：平均 +1.09 dB）" data-en="Stage 2 World Model 50-Frame Moving Prediction Gallery (All 5 Categories Beat Copy: +1.09 dB)">Stage 2 世界模型 50 幀動態未來預測畫廊（5 大類全部擊敗 Copy-Last：平均 +1.09 dB）</strong>
+        </div>
+        <div id="s2-badges"></div>
+      </div>
+
+      <div class="tabs" id="s2-tabs">
+        <button class="tab-btn active" data-cat="cat1_day" onclick="selectS2('cat1_day')" data-zh="Cat 1: 白天公路 (+0.86 dB)" data-en="Cat 1: Day Highway (+0.86 dB)">Cat 1: 白天公路 (+0.86 dB)</button>
+        <button class="tab-btn" data-cat="cat2_night" onclick="selectS2('cat2_night')" data-zh="Cat 2: 夜間駕駛 (+1.13 dB)" data-en="Cat 2: Night Driving (+1.13 dB)">Cat 2: 夜間駕駛 (+1.13 dB)</button>
+        <button class="tab-btn" data-cat="cat3_water" onclick="selectS2('cat3_water')" data-zh="Cat 3: 水域運河 (+0.97 dB)" data-en="Cat 3: Water & Canal (+0.97 dB)">Cat 3: 水域運河 (+0.97 dB)</button>
+        <button class="tab-btn" data-cat="cat4_campose" onclick="selectS2('cat4_campose')" data-zh="Cat 4: 極端視角 (+1.35 dB)" data-en="Cat 4: CamPose (+1.35 dB)">Cat 4: 極端視角 (+1.35 dB)</button>
+        <button class="tab-btn" data-cat="cat5_obstacles" onclick="selectS2('cat5_obstacles')" data-zh="Cat 5: 近距障礙 (+1.14 dB)" data-en="Cat 5: Obstacles (+1.14 dB)">Cat 5: 近距障礙 (+1.14 dB)</button>
+      </div>
+
+      <div class="gallery-img-frame" id="s2-frame">
+        <img id="s2-img" src="assets/previews/v3_stage2_val50_cat1_day.jpg" alt="Stage 2 Val50 Moving Gallery" onclick="openImgLightbox(this.src, document.getElementById('s2-caption').textContent)" />
+      </div>
+      <div id="s2-caption" class="caption-box"></div>
+    </div>
+  </div>
+</section>
+
+<!-- Section 5: Honest Red-Team Critique, V2.2 Post-Mortem & V3.1/V4 Roadmap -->
+<section id="redteam" style="background:#ffffff;">
+  <div class="container">
+    <div class="section-eyebrow" style="color:var(--red);" data-zh="SECTION 05 · 零美化紅隊審計與演進路線圖" data-en="SECTION 05 · UNVARNISHED RED-TEAM AUDIT & ROADMAP">SECTION 05 · 零美化紅隊審計與演進路線圖</div>
+    <h2 data-zh="誠實失敗事後檢討、紅隊原始碼審計與 V3.1/V4 優先修復" data-en="Honest Failure Post-Mortem, Red-Team Code Audit & V3.1/V4 Roadmap">誠實失敗事後檢討、紅隊原始碼審計與 V3.1/V4 優先修復</h2>
+    <p class="section-lead"
+       data-zh="我們拒絕隱藏弱點。本節完整公開兩小時 V2.2 馬拉松「0 次長途馬路駕駛＋203,670 幀燒死 HUD」的系統根因，以及紅隊（@v3-red-team）、模型作者（@v3-wm-author）與 QA（@v3-qa-verifier）在訓練期間即抓出的 6 項 V3 硬技術風險與 K1–K5 必裝實機熔斷器。"
+       data-en="We refuse to sugarcoat limitations. Below is the unvarnished root-cause analysis of why the prior 2.5-hour V2.2 live marathon achieved 0 road cruises and burned HUD overlays into 203,670 frames, followed by 6 code-verified V3 technical risks identified by our Red-Team/Author/QA triad and the 5 mandatory K1–K5 runtime kill-switches.">
+      我們拒絕隱藏弱點。本節完整公開兩小時 V2.2 馬拉松「0 次長途馬路駕駛＋203,670 幀燒死 HUD」的系統根因，以及紅隊（@v3-red-team）、模型作者（@v3-wm-author）與 QA（@v3-qa-verifier）在訓練期間即抓出的 6 項 V3 硬技術風險與 K1–K5 必裝實機熔斷器。
+    </p>
+
+    <h3 style="margin:0 0 12px;font-size:18px;" data-zh="絕不再浪費 2 小時：五大強制性實機熔斷看門狗（K1–K5）" data-en="Never Waste 2 Hours Again: Five Mandatory Runtime Kill-Switches (K1–K5)">絕不再浪費 2 小時：五大強制性實機熔斷看門狗（K1–K5）</h3>
+    <div class="ks-grid">
+      <div class="ks-card">
+        <h4 data-zh="K1 · T+15s 潔淨錄影閘門" data-en="K1 · T+15s Raw-vs-HUD Gate">K1 · T+15s 潔淨錄影閘門</h4>
+        <p data-zh="啟動 15 秒內驗證 raw_clean.mp4 存在、具合法 moov atom 且邊緣無 HUD 黑條／綠框像素，否則立即中止。" data-en="Within 15s of launch, verify raw_clean.mp4 exists with valid moov atom and zero HUD bars/boxes—else abort immediately.">啟動 15 秒內驗證 raw_clean.mp4 存在、具合法 moov atom 且邊緣無 HUD 黑條／綠框像素，否則立即中止。</p>
+      </div>
+      <div class="ks-card">
+        <h4 data-zh="K2 · 60s 零位移強制中止" data-en="K2 · 60s Zero-Displacement Abort">K2 · 60s 零位移強制中止</h4>
+        <p data-zh="取代「只看 FPS 存活」監控：若光流與視覺潛空間連續 60 秒無實質位移，自動停機告警，絕不空轉頂牆。" data-en="Replaces liveness-only FPS checks: if optical flow & latent state show zero real displacement for 60s, auto-abort.">取代「只看 FPS 存活」監控：若光流與視覺潛空間連續 60 秒無實質位移，自動停機告警，絕不空轉頂牆。</p>
+      </div>
+      <div class="ks-card">
+        <h4 data-zh="K3 · 8s 車內零速接電看門狗" data-en="K3 · 8s Hotwire Watchdog">K3 · 8s 車內零速接電看門狗</h4>
+        <p data-zh="偵測 in_vehicle 且持續踩油門 R2>0.4 但車速≈0 超過 8 秒時，自動觸發 (R) 接電／脫困，根治 Ep 29 乾踩 90s 被捕。" data-en="When in_vehicle with R2>0.4 and speed≈0 for >8s, trigger hotwire (R)/recovery—eliminating the 90s un-hotwired stall.">偵測 in_vehicle 且持續踩油門 R2&gt;0.4 但車速≈0 超過 8 秒時，自動觸發 (R) 接電／脫困，根治 Ep 29 乾踩 90s 被捕。</p>
+      </div>
+      <div class="ks-card">
+        <h4 data-zh="K4 · 25s 脫水進度超時" data-en="K4 · 25s Water-Exit Timeout">K4 · 25s 脫水進度超時</h4>
+        <p data-zh="進入水域模式須同步通過 waterFrac 雙重確認，且 25 秒內無靠近岸邊進度即喚醒 S2 或強制切換脫困策略。" data-en="Requires dual waterFrac confirmation; if no shoreline progress occurs within 25s, escalate to S2 or abort.">進入水域模式須同步通過 waterFrac 雙重確認，且 25 秒內無靠近岸邊進度即喚醒 S2 或強制切換脫困策略。</p>
+      </div>
+      <div class="ks-card">
+        <h4 data-zh="K5 · >50% 單規則劫持熔斷" data-en="K5 · >50% Rule-Hijack Breaker">K5 · &gt;50% 單規則劫持熔斷</h4>
+        <p data-zh="單一 FSM 規則於單集佔比 >50% 立即拉黑熔斷並寫入 L1 黃金失敗重播 CI，杜絕 Run 1 82.32% 規則綁架重演。" data-en="If any single FSM rule hijacks >50% of an episode, trip circuit breaker & log to L1 Golden Failure Replay CI.">單一 FSM 規則於單集佔比 &gt;50% 立即拉黑熔斷並寫入 L1 黃金失敗重播 CI，杜絕 Run 1 82.32% 規則綁架重演。</p>
+      </div>
+    </div>
+
+    <h3 style="margin:0 0 12px;font-size:18px;" data-zh="V3 六大原始碼實證風險與 V3.1/V4 優先路線圖（三方共識）" data-en="Six Code-Verified V3 Technical Risks & V3.1/V4 Roadmap (Triad Consensus)">V3 六大原始碼實證風險與 V3.1/V4 優先路線圖（三方共識）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th data-zh="等級" data-en="Sev">等級</th>
+            <th data-zh="已實證風險與原始碼／圖片證據" data-en="Verified Risk & Code/Visual Evidence">已實證風險與原始碼／圖片證據</th>
+            <th data-zh="Phase B 即時防護" data-en="Phase B Mitigation">Phase B 即時防護</th>
+            <th data-zh="V3.1 / V4 根治路線" data-en="V3.1 / V4 Root Fix">V3.1 / V4 根治路線</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="sev sev-p0">P0</span></td>
+            <td data-zh="<strong>cam_pose 自動標註符號反轉</strong> (<code>step0:L64-114</code>)：Warm Ep02 Row 7 垂直俯拍黑皮卡被錯標為 <code>GT pitch=+0.95, TD=0</code>（仰天），且選單／樹叢／水下被標為 <code>TD=1</code>。"
+                data-en="<strong>cam_pose Auto-Labeler Sign Inversion</strong> (<code>step0:L64-114</code>): Warm Ep02 Row 7 straight-down pickup shot is mislabeled <code>GT pitch=+0.95, TD=0</code> (Sky-Up), while menus/foliage/underwater get <code>TD=1</code>.">
+              <strong>cam_pose 自動標註符號反轉</strong> (<code>step0:L64-114</code>)：Warm Ep02 Row 7 垂直俯拍黑皮卡被錯標為 <code>GT pitch=+0.95, TD=0</code>（仰天），且選單／樹叢／水下被標為 <code>TD=1</code>。
+            </td>
+            <td data-zh="Proof 3 採逐幀肉眼審查 RY 回復方向，不單信啟發式 F1" data-en="Audit Proof 3 frame-by-frame visually rather than trusting heuristic F1">Proof 3 採逐幀肉眼審查 RY 回復方向，不單信啟發式 F1</td>
+            <td data-zh="僅監督 <code>3D_outdoor_valid</code>；<code>sky_top50&lt;0.30</code> 禁用 <code>pitch&gt;0</code>，拔除 <code>argmax(grad)</code> 回退" data-en="Mask to <code>3D_outdoor_valid</code>; forbid <code>pitch&gt;0</code> when <code>sky_top50&lt;0.30</code>; drop <code>argmax(grad)</code>">僅監督 <code>3D_outdoor_valid</code>；<code>sky_top50&lt;0.30</code> 禁用 <code>pitch&gt;0</code>，拔除 <code>argmax(grad)</code> 回退</td>
+          </tr>
+          <tr>
+            <td><span class="sev sev-p0">P0</span></td>
+            <td data-zh="<strong>32-Slot 記憶 slot[15] 捷徑 ＋ 開環偏航漂移</strong> (<code>step2:L390-424</code>)：<code>slot[15]</code> 雖屬實機因果旗標，但常開會使 Proof 2 淪為查表複製；且固定 <code>RX×110°/s</code> 忽略開車鏡頭自動回正，5–8s 漂移可達 20°–45°。"
+                data-en="<strong>32-Slot slot[15] Shortcut + Open-Loop Yaw Drift</strong> (<code>step2:L390-424</code>): While causal at runtime, always-on <code>slot[15]</code> lets Proof 2 copy <code>slot[6:8]</code>; fixed <code>RX×110°/s</code> misses auto-recenter, drifting 20°–45° in 5–8s.">
+              <strong>32-Slot 記憶 slot[15] 捷徑 ＋ 開環偏航漂移</strong> (<code>step2:L390-424</code>)：<code>slot[15]</code> 雖屬實機因果旗標，但常開會使 Proof 2 淪為查表複製；且固定 <code>RX×110°/s</code> 忽略開車鏡頭自動回正，5–8s 漂移可達 20°–45°。
+            </td>
+            <td data-zh="論文與網站明確界定 Proof 2 驗證範圍，零誇大宣稱" data-en="Scope Proof 2 claims honestly as rotated-slot routing validation">論文與網站明確界定 Proof 2 驗證範圍，零誇大宣稱</td>
+            <td data-zh="對 <code>slot[15]</code> 施加 50–60% Dropout；融合遠景水平光流 <code>median_vx</code>；新增記憶反事實轉向測試" data-en="Apply 50–60% dropout on <code>slot[15]</code>; fuse background optical-flow yaw; add counterfactual memory-steering probe">對 <code>slot[15]</code> 施加 50–60% Dropout；融合遠景水平光流 <code>median_vx</code>；新增記憶反事實轉向測試</td>
+          </tr>
+          <tr>
+            <td><span class="sev sev-p1">P1</span></td>
+            <td data-zh="<strong>97K Cityscapes vs 28K ADE20K 水體假陰性毒化</strong> (<code>step0:L249-302</code>)：舊 97K 全標 <code>Water=0</code> 主動懲罰水體預測，使 <code>Water IoU</code> 自 Warm Ep02 峰值 <code>0.3576</code> 回落至 Final <code>0.2391</code>（Val-50 <code>0.1201</code>）。"
+                data-en="<strong>97K Cityscapes vs 28K ADE20K Water False-Negative Poisoning</strong> (<code>step0:L249-302</code>): Legacy 97K labels <code>Water=0</code> everywhere, regressing <code>Water IoU</code> from Warm Ep02 peak <code>0.3576</code> down to Final <code>0.2391</code> (Val-50 <code>0.1201</code>).">
+              <strong>97K Cityscapes vs 28K ADE20K 水體假陰性毒化</strong> (<code>step0:L249-302</code>)：舊 97K 全標 <code>Water=0</code> 主動懲罰水體預測，使 <code>Water IoU</code> 自 Warm Ep02 峰值 <code>0.3576</code> 回落至 Final <code>0.2391</code>（Val-50 <code>0.1201</code>）。
+            </td>
+            <td data-zh="✅ Phase B 已如實呈報 Final Water IoU <code>0.1201 / 0.2391</code> 回退" data-en="✅ Phase B verified &amp; disclosed Final Water IoU <code>0.1201 / 0.2391</code> regression">✅ Phase B 已如實呈報 Final Water IoU <code>0.1201 / 0.2391</code> 回退</td>
+            <td data-zh="對舊 97K 快取補跑 ADE20K SegFormer-B2（僅 ~13–15 分鐘 L4，免重跑 Depth/YOLO/CLIP）" data-en="Backfill ADE20K SegFormer-B2 on 97K cache (~13–15 min L4; no Depth/YOLO/CLIP recompute)">對舊 97K 快取補跑 ADE20K SegFormer-B2（僅 ~13–15 分鐘 L4，免重跑 Depth/YOLO/CLIP）</td>
+          </tr>
+          <tr>
+            <td><span class="sev sev-p1">P1</span></td>
+            <td data-zh="<strong>5.46M 骨幹深度天花板 vs 閒置 +1.555 ms 完訓 ANE 餘裕</strong>：單一 Femto 同時扛 Final No-Skip <code>33.59 dB</code> RGB 與 3D Depth（2,000-Val <code>25.83 dB</code>；Val-50 <code>δ&lt;1.25=62.89%</code>），尚有 +22% 完訓預算未用。"
+                data-en="<strong>5.46M Depth Capacity Ceiling vs +1.555 ms Trained ANE Headroom</strong>: Single Femto backbone shares capacity between Final <code>33.59 dB</code> RGB and 3D Depth (2,000-Val <code>25.83 dB</code>; Val-50 <code>62.89% δ&lt;1.25</code>) with +1.555 ms unused trained budget.">
+              <strong>5.46M 骨幹深度天花板 vs 閒置 +1.555 ms 完訓 ANE 餘裕</strong>：單一 Femto 同時扛 Final No-Skip <code>33.59 dB</code> RGB 與 3D Depth（2,000-Val <code>25.83 dB</code>；Val-50 <code>δ&lt;1.25=62.89%</code>），尚有 +22% 完訓預算未用。
+            </td>
+            <td data-zh="✅ Phase B 已於 Final Val-50 實測 <code>δ&lt;1.25=62.89% / MAE=0.0879</code> 對標 V2.2" data-en="✅ Phase B benchmarked Final Val-50 <code>δ&lt;1.25=62.89% / MAE=0.0879</code> vs V2.2">✅ Phase B 已於 Final Val-50 實測 <code>δ&lt;1.25=62.89% / MAE=0.0879</code> 對標 V2.2</td>
+            <td data-zh="善用 +1.555 ms 完訓 ANE 餘裕升級至 <code>ConvNeXt-Pico</code> 或早分叉雙流 Depth 頸部" data-en="Spend +1.555 ms trained ANE headroom on <code>ConvNeXt-Pico</code> or early-branch decoupled depth neck">善用 +1.555 ms 完訓 ANE 餘裕升級至 <code>ConvNeXt-Pico</code> 或早分叉雙流 Depth 頸部</td>
+          </tr>
+          <tr>
+            <td><span class="sev sev-p1">P1</span></td>
+            <td data-zh="<strong>反事實光流反相率偏低 ＋ 8-Step AR 模糊</strong>：Proof 1 反相 <code>29.1%</code> / Regime A <code>46.67%</code>（低於 75% 門檻，<code>|L-R|=0.0149</code> 偏弱）；8 步 AR 退化至 <code>15.14 dB</code> 且凍結記憶。"
+                data-en="<strong>Modest Counterfactual Flow Polarity + 8-Step AR Blur</strong>: Opposite-sign flow is <code>29.1%</code> (Proof 1) / <code>46.67%</code> (Regime A, below 75% bar); 8-step AR blurs to <code>15.14 dB</code> with frozen context.">
+              <strong>反事實光流反相率偏低 ＋ 8-Step AR 模糊</strong>：Proof 1 反相 <code>29.1%</code> / Regime A <code>46.67%</code>（低於 75% 門檻，<code>|L-R|=0.0149</code> 偏弱）；8 步 AR 退化至 <code>15.14 dB</code> 且凍結記憶。
+            </td>
+            <td data-zh="✅ Phase B 已完成 Farneback 光流實測並如實揭露 <code>29.1% / 46.67%</code> 與模糊" data-en="✅ Phase B ran Farneback flow audit &amp; disclosed <code>29.1% / 46.67%</code> + AR blur">✅ Phase B 已完成 Farneback 光流實測並如實揭露 <code>29.1% / 46.67%</code> 與模糊</td>
+            <td data-zh="強化動作光流一致性正則，實作動態更新 <code>nav_hint / obj_mem</code> 之全閉環 8-Step Rollout" data-en="Add directional flow consistency loss &amp; closed-loop 8-step rollout updating <code>nav_hint / obj_mem</code>">強化動作光流一致性正則，實作動態更新 <code>nav_hint / obj_mem</code> 之全閉環 8-Step Rollout</td>
+          </tr>
+          <tr>
+            <td><span class="sev sev-p2">P2</span></td>
+            <td data-zh="<strong>CoreML FP16 <code>act_cont</code> 極座標奇點漂移（✅ 完訓已驗證解除）</strong>：未訓練原型 <code>act_cont</code> MAE 為 <code>0.02494</code>（因 <code>l_dir≈0</code> 奇點）。"
+                data-en="<strong>CoreML FP16 <code>act_cont</code> Polar Drift (✅ Resolved on Trained Weights)</strong>: Untrained prototype showed <code>0.02494</code> MAE at random <code>l_dir≈0</code>.">
+              <strong>CoreML FP16 <code>act_cont</code> 極座標奇點漂移（✅ 完訓已驗證解除）</strong>：未訓練原型 <code>act_cont</code> MAE 為 <code>0.02494</code>（因 <code>l_dir≈0</code> 奇點）。
+            </td>
+            <td data-zh="✅ 完訓 32 樣本實測全數 PASS：<code>act_cont 0.00068</code>（改善 36.7×），全有界頭 <code>&lt;0.005</code>" data-en="✅ 32-sample trained audit PASS: <code>act_cont 0.00068</code> (36.7× cleaner), all bounded heads <code>&lt;0.005</code>">✅ 完訓 32 樣本實測全數 PASS：<code>act_cont 0.00068</code>（改善 36.7×），全有界頭 <code>&lt;0.005</code></td>
+            <td data-zh="保留自動化 32 樣本 <code>&lt;0.005</code> CoreML CI 門檻防回歸" data-en="Retain automated 32-sample <code>&lt;0.005</code> CoreML CI parity gate">保留自動化 32 樣本 <code>&lt;0.005</code> CoreML CI 門檻防回歸</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Future Work: Rule-to-Neural Flywheel + Steal & Sell Car Loop + RL Reward -->
+    <div style="margin-top:34px;">
+      <h3 style="margin:0 0 14px;font-size:20px;" data-zh="V3.1 / V4 戰略路線：規則內化神經飛輪 ×「偷車賣車」端到端閉環 × 自定義 RL 獎勵函數" data-en="V3.1 / V4 Strategic Roadmap: Rule-to-Neural Flywheel × Steal &amp; Sell Car Loop × Self-Defined RL Reward">V3.1 / V4 戰略路線：規則內化神經飛輪 ×「偷車賣車」端到端閉環 × 自定義 RL 獎勵函數</h3>
+      <div class="grid-3">
+        <div class="card" style="border-top:4px solid var(--accent);">
+          <span class="chip chip-blue" style="margin-bottom:10px;" data-zh="1. 規則內化神經飛輪" data-en="1. Rule-to-Neural Flywheel">1. 規則內化神經飛輪</span>
+          <h4 style="margin:0 0 8px;font-size:16.5px;" data-zh="「被護盾攔截的指令＝黃金訓練資料」" data-en="“Shielded / Blocked Commands = Gold Training Data”">「被護盾攔截的指令＝黃金訓練資料」</h4>
+          <p style="margin:0;font-size:14px;color:var(--ink-soft);"
+             data-zh="實機遇錯時先凍結模型並上確定性規則護盾，同時記錄每筆被擋下的 <code>(s0_raw_pred, final_safe_action, shield_reason)</code>（如上車 12s <code>△</code> 鎖、<code>□</code> 爬車斗阻擋、<code>RY</code> 俯視拉回、<code>R</code> 接電觸發）。下輪訓練將護盾觸發幀做為高權重糾正與負優勢樣本回饋，讓神經網路逐代吸收規則並淘汰外掛 workaround。"
+             data-en="Freeze weights and deploy deterministic safety shields first when live issues arise, logging every overridden command <code>(s0_raw_pred, final_safe_action, shield_reason)</code> (12s post-entry <code>△</code> lock, <code>□</code> truck-bed block, <code>RY</code> pitch override, spin dampener, hotwire trigger). Feed those exact frames back as high-weight corrective/negative-advantage training data so each generation absorbs rules into neural weights.">
+            實機遇錯時先凍結模型並上確定性規則護盾，同時記錄每筆被擋下的 <code>(s0_raw_pred, final_safe_action, shield_reason)</code>（如上車 12s <code>△</code> 鎖、<code>□</code> 爬車斗阻擋、<code>RY</code> 俯視拉回、<code>R</code> 接電觸發）。下輪訓練將護盾觸發幀做為高權重糾正與負優勢樣本回饋，讓神經網路逐代吸收規則並淘汰外掛 workaround。
+          </p>
+        </div>
+
+        <div class="card" style="border-top:4px solid var(--teal);">
+          <span class="chip chip-teal" style="margin-bottom:10px;" data-zh="2. 單點閉環突破" data-en="2. Laser-Focused E2E Loop">2. 單點閉環突破</span>
+          <h4 style="margin:0 0 8px;font-size:16.5px;" data-zh="先徹底打通「偷車 → 賣車」四段閉環" data-en="Master End-to-End “Steal &amp; Sell Car” First">先徹底打通「偷車 → 賣車」四段閉環</h4>
+          <p style="margin:0;font-size:14px;color:var(--ink-soft);"
+             data-zh="暫緩大型搶劫任務，聚焦四段端到端閉環：① 步行按 <strong><code>R1</code></strong> 掃描並鎖定高價目標車 → ② 側門上車（抑制 <code>□</code> 爬車斗）+ <code>△</code> 上車 + 12s <code>△</code> 防誤跳鎖 + <code>(R)</code> 接電發動 → ③ 零碰撞駕駛抵達賣車點 / Pay 'n' Spray → ④ 完成交易入帳並循環。"
+             data-en="Defer complex heists until Steal-and-Sell Car is solved reliably end-to-end: (1) On-foot <strong><code>R1</code></strong> scan to pick a high-value car → (2) Side-door entry (block <code>□</code> climb) + <code>△</code> enter + 12s post-entry <code>△</code> lockout + <code>(R)</code> hotwire → (3) Clean collision-free driving to Sell Point / Pay 'n' Spray → (4) Complete sale &amp; repeat.">
+            暫緩大型搶劫任務，聚焦四段端到端閉環：① 步行按 <strong><code>R1</code></strong> 掃描並鎖定高價目標車 → ② 側門上車（抑制 <code>□</code> 爬車斗）+ <code>△</code> 上車 + 12s <code>△</code> 防誤跳鎖 + <code>(R)</code> 接電發動 → ③ 零碰撞駕駛抵達賣車點 / Pay 'n' Spray → ④ 完成交易入帳並循環。
+          </p>
+        </div>
+
+        <div class="card" style="border-top:4px solid var(--purple);">
+          <span class="chip chip-purple" style="margin-bottom:10px;" data-zh="3. 自定義 RL 獎勵函數" data-en="3. Self-Defined RL Reward">3. 自定義 RL 獎勵函數</span>
+          <h4 style="margin:0 0 8px;font-size:16.5px;" data-zh="稠密進度 ＋ 稀疏賣車 ＋ 護盾負優勢" data-en="Dense Progress + Sparse Sale + Shield Penalty">稠密進度 ＋ 稀疏賣車 ＋ 護盾負優勢</h4>
+          <div style="font-size:13.5px;color:var(--ink-soft);">
+            <div class="metric-row"><code>+distance_progress</code><span data-zh="朝目標真實位移（反繞圈）" data-en="Forward travel (anti-circle)">朝目標真實位移（反繞圈）</span></div>
+            <div class="metric-row"><code>-collision_penalty</code><span data-zh="碰撞扣分（保全賣價）" data-en="Damage hurts sale value">碰撞扣分（保全賣價）</span></div>
+            <div class="metric-row"><code>+r1_high_value_scan</code><span data-zh="獎勵 R1 掃描高價車" data-en="Reward R1 high-value scan">獎勵 R1 掃描高價車</span></div>
+            <div class="metric-row"><code>+cars_sold × V_norm</code><span data-zh="核心目標：成交與車價" data-en="Primary episode sale reward">核心目標：成交與車價</span></div>
+            <div class="metric-row"><code>-time_cost_per_sec</code><span data-zh="效率壓力（反停滯）" data-en="Efficiency pressure">效率壓力（反停滯）</span></div>
+            <div class="metric-row"><code>-shield_intervention</code><span data-zh="護盾攔截即給負優勢 A&lt;0" data-en="Direct A&lt;0 on shield block">護盾攔截即給負優勢 A&lt;0</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Section 6: Evolution & V2.2 Historical Comparison Appendix -->
+<section id="evolution">
+  <div class="container">
+    <div class="section-eyebrow" style="color:var(--purple);" data-zh="SECTION 06 · 附錄：V2.0 → V2.2 → V3.0 完整演進與實機歷史影片對照" data-en="SECTION 06 · APPENDIX: V2.0 → V2.2 → V3.0 EVOLUTION &amp; HISTORICAL PROOF VIDEOS">SECTION 06 · 附錄：V2.0 → V2.2 → V3.0 完整演進與實機歷史影片對照</div>
+    <h2 data-zh="V2.0 → V2.2 馬拉松破案 → V3.0 演進流程圖與歷史實測影片庫" data-en="Complete V2.0 → V2.2 Marathon Post-Mortem → V3.0 Evolution Flowchart &amp; Historical Videos">V2.0 → V2.2 馬拉松破案 → V3.0 演進流程圖與歷史實測影片庫</h2>
+    <p class="section-lead"
+       data-zh="為確保研究成果完整可追溯，本附錄收錄 V2.0 → V2.1.1 → V2.2-Final → 2.5 小時 PS5 實機馬拉松 → V3.0 12 支新實錄策展與 3-Regime 評測之完整演進向量圖，以及三支 V2.2 關鍵離線／實機對照影片（100% 本地離線播放）。"
+       data-en="For complete scientific traceability, this appendix features the full V2.0 → V2.1.1 → V2.2-Final → 2.5-hour PS5 Marathon → V3.0 12-demo &amp; 3-Regime Evolution Flowchart alongside three core V2.2 offline/live comparison videos (100% local offline playback).">
+      為確保研究成果完整可追溯，本附錄收錄 V2.0 → V2.1.1 → V2.2-Final → 2.5 小時 PS5 實機馬拉松 → V3.0 12 支新實錄策展與 3-Regime 評測之完整演進向量圖，以及三支 V2.2 關鍵離線／實機對照影片（100% 本地離線播放）。
+    </p>
+
+    <div class="card" style="margin-bottom:26px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+        <strong style="font-size:17px;" data-zh="GTA 6 Local World Model 16 節點完整演進決策流程圖（點擊全螢幕放大）" data-en="GTA 6 Local World Model 16-Milestone Evolution &amp; Engineering Flowchart (Click to Expand)">GTA 6 Local World Model 16 節點完整演進決策流程圖（點擊全螢幕放大）</strong>
+        <a class="btn-sm" href="assets/svgs/v22_to_v30_evolution_flowchart.svg" target="_blank" data-zh="開啟原檔 SVG ↗" data-en="Open Raw SVG ↗">開啟原檔 SVG ↗</a>
+      </div>
+      <div class="svg-viewport light-bg" style="max-height:none;">
+        <img src="assets/svgs/v22_to_v30_evolution_flowchart.svg" alt="V2.0 to V3.0 Evolution Flowchart" style="width:100%;cursor:zoom-in;" onclick="openImgLightbox(this.src, 'v22_to_v30_evolution_flowchart.svg')" />
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <!-- V2.2 Held-Out Test Showcase -->
+      <div class="video-card">
+        <div class="video-header">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chip chip-blue" data-zh="V2.2 離線對照 · 9.0s (1280×540)" data-en="V2.2 Held-Out · 9.0s (1280×540)">V2.2 離線對照 · 9.0s (1280×540)</span>
+            <button class="btn-sm" onclick="openImgLightbox('assets/previews/v2_2_heldout_test_contact_sheet.jpg', 'V2.2 Held-Out Test Contact Sheet')" data-zh="接觸表 ↗" data-en="Sheet ↗">接觸表 ↗</button>
+          </div>
+          <h3 data-zh="V2.0 vs V2.2-Final 未見測試集對比" data-en="V2.0 vs V2.2-Final Held-Out Test Showcase">V2.0 vs V2.2-Final 未見測試集對比</h3>
+        </div>
+        <div class="video-shell">
+          <video controls autoplay loop muted playsinline>
+            <source src="assets/videos/v2_2_heldout_test_showcase.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-body">
+          <div class="metric-row"><span data-zh="s1-skip 還原躍升" data-en="s1-Skip Recon Jump">s1-skip 還原躍升</span><span class="mono" style="font-weight:700;color:#1d4ed8;">22.81 → 50.86 dB (Test 51.60)</span></div>
+          <div class="metric-row"><span data-zh="Depth δ&lt;1.25 / MAE" data-en="Depth δ&lt;1.25 / MAE">Depth δ&lt;1.25 / MAE</span><span class="mono">82.68% / 0.0481</span></div>
+          <div class="metric-row"><span data-zh="關鍵限制 (催生 V3)" data-en="Key Limit (Led to V3)">關鍵限制 (催生 V3)</span><span class="mono" style="color:#b45309;">z_wm-only 僅 24.6 dB</span></div>
+        </div>
+      </div>
+
+      <!-- V2.2 Live Marathon Run 1 Highlights -->
+      <div class="video-card">
+        <div class="video-header">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chip chip-red" data-zh="Run 1 馬拉松破案 · 65.5s (640×360)" data-en="Run 1 Post-Mortem · 65.5s (640×360)">Run 1 馬拉松破案 · 65.5s (640×360)</span>
+            <button class="btn-sm" onclick="openImgLightbox('assets/previews/v22_live_driving_highlights_sheet.jpg', 'Run 1 Live Marathon Highlights Sheet')" data-zh="接觸表 ↗" data-en="Sheet ↗">接觸表 ↗</button>
+          </div>
+          <h3 data-zh="Run 1 實機搶車與 Ep29 未接電被捕實錄" data-en="Run 1 Live Theft &amp; Ep29 Un-Hotwired Stall">Run 1 實機搶車與 Ep29 未接電被捕實錄</h3>
+        </div>
+        <div class="video-shell">
+          <video controls autoplay loop muted playsinline>
+            <source src="assets/videos/v22_live_driving_highlights.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-body">
+          <div class="metric-row"><span data-zh="規則綁架 / 乾牆誤判水" data-en="Rule Hijack / Dry-Wall Water">規則綁架 / 乾牆誤判水</span><span class="mono" style="color:#dc2626;">82.32% / 38.30% (58,404f)</span></div>
+          <div class="metric-row"><span data-zh="Ep 29 未接電乾踩油門" data-en="Ep 29 Un-Hotwired Stall">Ep 29 未接電乾踩油門</span><span class="mono" style="color:#dc2626;">90.1 秒原地被警拉下車</span></div>
+          <div class="metric-row"><span data-zh="催生防護 (K1–K3)" data-en="Driven Guards (K1–K3)">催生防護 (K1–K3)</span><span class="mono" style="color:#047857;">Raw+HUD 分離 ＋ 8s 接電</span></div>
+        </div>
+      </div>
+
+      <!-- V2.2 Run 2A/2B Post-Fix Proof -->
+      <div class="video-card">
+        <div class="video-header">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chip chip-amber" data-zh="Run 2A/2B 修復實證 · 39.8s (640×360)" data-en="Run 2A/2B Post-Fix · 39.8s (640×360)">Run 2A/2B 修復實證 · 39.8s (640×360)</span>
+            <button class="btn-sm" onclick="openImgLightbox('assets/previews/v22_run2b_final_sheet.jpg', 'Run 2B Post-Fix v2 Contact Sheet')" data-zh="接觸表 ↗" data-en="Sheet ↗">接觸表 ↗</button>
+          </div>
+          <h3 data-zh="Fix v1/v2 破卡死實戰與夜港俯視暴露" data-en="Fix v1/v2 RuleLoopBreaker &amp; Yacht Pitch Exposure">Fix v1/v2 破卡死實戰與夜港俯視暴露</h3>
+        </div>
+        <div class="video-shell">
+          <video controls autoplay loop muted playsinline>
+            <source src="assets/videos/v22_run2b_postfix_proof.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <div class="video-body">
+          <div class="metric-row"><span data-zh="過場誤凍 / 游泳誤判車" data-en="Cutscene FP / Swim-Car FP">過場誤凍 / 游泳誤判車</span><span class="mono" style="color:#047857;">雙雙清零 (0.00%)</span></div>
+          <div class="metric-row"><span data-zh="V22RuleLoopBreaker 開火" data-en="V22RuleLoopBreaker Fired">V22RuleLoopBreaker 開火</span><span class="mono" style="color:#7c3aed;">8.10% (1,915f 零死鎖)</span></div>
+          <div class="metric-row"><span data-zh="殘餘痛點 (催生 V3)" data-en="Residual Gap (Led to V3)">殘餘痛點 (催生 V3)</span><span class="mono" style="color:#b45309;">夜海俯視 menu 16.89%</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Lightbox Modal -->
+<div class="lightbox" id="lightbox" onclick="if(event.target===this) closeLightbox()">
+  <div class="lightbox-bar">
+    <strong id="lightbox-title">Viewer</strong>
+    <button class="lightbox-close" onclick="closeLightbox()" data-zh="關閉 (ESC)" data-en="Close (ESC)">關閉 (ESC)</button>
+  </div>
+  <img id="lightbox-img" src="" alt="Expanded View" />
+</div>
+
+<footer>
+  <div class="container">
+    <p data-zh="PS5 AI Studio · GTA 6 V2.2→V3.0 Master Research Showcase · 最後更新：2026-12-24 08:05 UTC+8（100% 本地離線靜態頁，含 4 張 SVG 與 7 支 MP4，零外部相依）"
+       data-en="PS5 AI Studio · GTA 6 V2.2→V3.0 Master Research Showcase · Updated: 2026-12-24 08:05 UTC+8 (100% Offline Static Site · 4 SVGs &amp; 7 MP4s · Zero External Dependencies)">
+      PS5 AI Studio · GTA 6 V2.2→V3.0 Master Research Showcase · 最後更新：2026-12-24 08:05 UTC+8（100% 本地離線靜態頁，含 4 張 SVG 與 7 支 MP4，零外部相依）
+    </p>
+  </div>
+</footer>
+
+<script>
+const STATE = {
+  lang: 'zh',
+  svgKey: 'flow',
+  svgZoom: 'fit',
+  s1Cat: 'cat1_day',
+  s2Cat: 'cat1_day',
+};
+
+const SVG_DATA = {
+  flow: {
+    src: 'assets/svgs/v3_system_flow_large.svg',
+    light: true,
+    zh: '<strong>v3_system_flow_large.svg</strong> — V3 三通道硬體分離架構：Lane 1 (M4 Metal GPU 獨享 S2 Pause-to-Plan VLM)、Lane 2 (M4 Pure-ANE 5.445 ms P50 / 183.7 FPS / 0% GPU 執行 VisionV3 + 32-Slot EgoMemory + WorldModelV3 RoPE + 雙向潛空間看門狗)、Lane 3 (PS5 DualSense 60Hz 閉環＋雙軌潔淨錄影＋Offline RL AWR 飛輪)。',
+    en: '<strong>v3_system_flow_large.svg</strong> — V3 Three-Lane Hardware Architecture: Lane 1 (100% M4 Metal GPU for S2 Pause-to-Plan VLM), Lane 2 (M4 Pure-ANE 5.445 ms P50 / 183.7 FPS / 0% GPU running VisionV3 + 32-Slot EgoMemory + WorldModelV3 RoPE + Bidirectional Latent Watchdog), Lane 3 (PS5 DualSense 60Hz closed-loop + Dual Raw/HUD Recording + Offline RL AWR Flywheel).'
+  },
+  vision: {
+    src: 'assets/svgs/v3_vision_netron.svg',
+    light: false,
+    zh: '<strong>v3_vision_netron.svg</strong> — Model A: VisionV3_ConvNeXtFemto（5.461M 部署參數 / 3.376 ms P50 ANE / 13 個 FP16 輸出）。展示強化三尺度 18×32 融合產生有界 z_wm [1,64,18,32]、5-Scale DPT 深度、修復 Class 6 水域之獨立 SemSeg、3-Band 垂直池化 cam_pose [1,3]，以及部署零開銷之 No-Skip SharedLatentDecoderV3 (3.576M, Val-50 33.59 dB) 與 Option 1A Matryoshka 頭 (0.070M)。',
+    en: '<strong>v3_vision_netron.svg</strong> — Model A: VisionV3_ConvNeXtFemto (5.461M deployed / 3.376 ms P50 ANE / 13 FP16 outputs). Details the strengthened 3-scale 18×32 fusion producing bounded z_wm [1,64,18,32], 5-Scale DPT depth, decoupled SemSeg with ADE20K Class 6 Water, 3-band vertical-pooling cam_pose [1,3], plus zero-overhead train-only No-Skip SharedLatentDecoderV3 (3.576M, Val-50 33.59 dB) & Option 1A Matryoshka head (0.070M).'
+  },
+  wm: {
+    src: 'assets/svgs/v3_worldmodel_netron.svg',
+    light: false,
+    zh: '<strong>v3_worldmodel_netron.svg</strong> — Model B: WorldModelV3_EgoMemory_RoPE（2.738M 部署參數 / 2.069 ms P50 ANE / 11 輸入 10 輸出；總計 5.445 ms P50）。展示 CPU 預計算 Continuous-Time RoPE、4D nav_hint FiLM 條件層、三分支 Cross-Attention（駕駛 / 碰撞逼近光流 / 32-Slot 記憶池）、3× FiLM 殘差動力學 CNN 與訓練期凍結解碼器像素流形反傳＋反事實邊際損失。',
+    en: '<strong>v3_worldmodel_netron.svg</strong> — Model B: WorldModelV3_EgoMemory_RoPE (2.738M deployed / 2.069 ms P50 ANE / 11 inputs, 10 outputs; total 5.445 ms P50). Details CPU-precomputed Continuous-Time RoPE, 4D nav_hint FiLM conditioning, 3-branch Cross-Attention (Act / Looming Risk / 32-Slot EgoMemory), 3× FiLM Residual Dynamics CNN, and training-only frozen pixel-manifold backpropagation + Counterfactual Margin Loss.'
+  },
+  evo: {
+    src: 'assets/svgs/v22_to_v30_evolution_flowchart.svg',
+    light: true,
+    zh: '<strong>v22_to_v30_evolution_flowchart.svg</strong> — 橫跨四個演進紀元（ERA 1–4）的 16 節點完整研究與除錯流程圖：從 V2.0 初版、V2.1.1 從零訓練崩潰、V2.2-Final 與 2.5 小時馬拉松破案，一路推進至 V3.0 12 支審計示範、Option A 熱切換 33.59 dB、3-Regime 物理評測、M4 Pure-ANE 5.445 ms 與 V3.1/V4 偷車賣車 RL 飛輪。',
+    en: '<strong>v22_to_v30_evolution_flowchart.svg</strong> — Complete 16-milestone evolution &amp; debugging flowchart across 4 eras: from V2.0 baseline, V2.1.1 from-scratch depth collapse, V2.2-Final &amp; 2.5h live marathon post-mortem, through V3.0 12 audited demos, Option A warm-start 33.59 dB, 3-Regime physics proofs, M4 Pure-ANE 5.445 ms, and the V3.1/V4 Steal-and-Sell RL flywheel.'
+  }
+};
+
+const S1_DATA = {
+  cat1_day: {
+    src: 'assets/previews/val50_final/v3_val50_cat1_day.jpg',
+    title_zh: 'Cat 1: 白天公路與道路駕駛 (10 幀未見 Val · Stage 1 Final vision_v3_best.pt)',
+    title_en: 'Cat 1: Day Highway & Road Driving (10 Unseen Val · Stage 1 Final vision_v3_best.pt)',
+    badges_zh: '<span class="chip chip-green">Recon 33.19 dB (min 30.14)</span> <span class="chip chip-blue">Depth 22.93 dB · δ&lt;1.25 67.02%</span> <span class="chip chip-teal">MAE 0.0643</span>',
+    badges_en: '<span class="chip chip-green">Recon 33.19 dB (min 30.14)</span> <span class="chip chip-blue">Depth 22.93 dB · δ&lt;1.25 67.02%</span> <span class="chip chip-teal">MAE 0.0643</span>',
+    cap_zh: 'Stage 1 Final 實測：每列 5 欄（原圖 / 無 Skip Dec(z_wm) / Depth Teacher-L / Depth V3 / SemSeg）。全部 10 幀無 Skip 重建皆突破 30.14 dB（最高 37.69 dB），開闊公路深度達 30.1–35.5 dB（δ<1.25 達 85.8–97.3%）。',
+    cap_en: 'Stage 1 Final verified: 5 panels/row (Original / Zero-Skip Dec(z_wm) / Depth Teacher-L / Depth V3 / SemSeg). All 10 frames exceed 30.14 dB zero-skip recon (max 37.69 dB); open highway frames reach 30.1–35.5 dB depth (85.8–97.3% δ<1.25).'
+  },
+  cat2_night: {
+    src: 'assets/previews/val50_final/v3_val50_cat2_night.jpg',
+    title_zh: 'Cat 2: 夜間與黃昏駕駛 / 偷車 (10 幀未見 Val · Stage 1 Final vision_v3_best.pt)',
+    title_en: 'Cat 2: Night & Dusk Driving / Theft (10 Unseen Val · Stage 1 Final vision_v3_best.pt)',
+    badges_zh: '<span class="chip chip-green">Recon 33.81 dB (p10 31.54)</span> <span class="chip chip-blue">Depth 22.67 dB · δ&lt;1.25 73.73%</span> <span class="chip chip-teal">MAE 0.0563</span>',
+    badges_en: '<span class="chip chip-green">Recon 33.81 dB (p10 31.54)</span> <span class="chip chip-blue">Depth 22.67 dB · δ&lt;1.25 73.73%</span> <span class="chip chip-teal">MAE 0.0563</span>',
+    cap_zh: '5 大類中深度精準度最高類別（δ<1.25 = 73.73%, MAE = 0.0563），夜路車流單幀深度達 25.3–29.6 dB（81–87%），無 Skip 重建高達 33.81 dB（最高 37.17 dB）。',
+    cap_en: 'Highest depth accuracy category (δ<1.25 = 73.73%, MAE = 0.0563), with night traffic frames hitting 25.3–29.6 dB depth (81–87%) and 33.81 dB zero-skip recon (max 37.17 dB).'
+  },
+  cat3_water: {
+    src: 'assets/previews/val50_final/v3_val50_cat3_water.jpg',
+    title_zh: 'Cat 3: 水域 / 運河 / 碼頭 / 游泳 (10 幀未見 Val · Stage 1 Final vision_v3_best.pt)',
+    title_en: 'Cat 3: Water / Canal / Harbor / Boat (10 Unseen Val · Stage 1 Final vision_v3_best.pt)',
+    badges_zh: '<span class="chip chip-green">Recon 35.17 dB (min 30.65)</span> <span class="chip chip-amber">Water IoU 0.1252 (97K 毒化回退)</span> <span class="chip chip-blue">Depth δ&lt;1.25 57.18%</span>',
+    badges_en: '<span class="chip chip-green">Recon 35.17 dB (min 30.65)</span> <span class="chip chip-amber">Water IoU 0.1252 (97K Poisoning)</span> <span class="chip chip-blue">Depth δ&lt;1.25 57.18%</span>',
+    cap_zh: '無 Skip 重建全場最高達 35.17 dB（最高 38.45 dB），夜港 (#107260) 與水下 (#107350) 清晰切出青色水面 (20.1–20.7%)；誠實檢討：舊 97K Cityscapes 假陰性使整體 Water IoU 回落至 0.1252，驗證 V3.1 補跑 97K ADE20K 的必要性。',
+    cap_en: 'Highest zero-skip recon at 35.17 dB (max 38.45 dB) with clean cyan water on night harbor (#107260) & underwater (#107350) at 20.1–20.7%. Honest note: 97K Cityscapes false negatives regressed Water IoU to 0.1252, validating V3.1 97K ADE20K backfill.'
+  },
+  cat4_campose: {
+    src: 'assets/previews/val50_final/v3_val50_cat4_campose.jpg',
+    title_zh: 'Cat 4: 極端視角 — 俯視 / 仰望 / 巷弄 (10 幀未見 Val · Stage 1 Final)',
+    title_en: 'Cat 4: CamPose Extremes — Top-Down / Sky / Alley (10 Unseen Val · Stage 1 Final)',
+    badges_zh: '<span class="chip chip-green">Recon 33.83 dB</span> <span class="chip chip-purple">TopDown F1 0.5714</span> <span class="chip chip-red">Row 8 #107996 泛化糾錯 TD=0.74!</span>',
+    badges_en: '<span class="chip chip-green">Recon 33.83 dB</span> <span class="chip chip-purple">TopDown F1 0.5714</span> <span class="chip chip-red">Row 8 #107996 Generalizes TD=0.74!</span>',
+    cap_zh: '亮點：在未見真實俯視鏡頭 Row 8 (#107996)，即使自動標註器錯標 GT P=+0.67 TD=0，VisionV3 仍成功泛化判出 Pred P=-0.15 TD=0.735！誠實備註：選單／樹叢／水下幀拉低此類 Depth 至 52.21%。',
+    cap_en: 'Highlight: on unseen real top-down Row 8 (#107996), even though step0 mislabeled GT P=+0.67 TD=0, VisionV3 generalized and fired Pred P=-0.15 TD=0.735! Honest note: menu/foliage/underwater rows pull category Depth down to 52.21%.'
+  },
+  cat5_obstacles: {
+    src: 'assets/previews/val50_final/v3_val50_cat5_obstacles.jpg',
+    title_zh: 'Cat 5: 近距離障礙物 / 碰撞救援 / 行人 (10 幀未見 Val · Stage 1 Final)',
+    title_en: 'Cat 5: Close Obstacles / Crash Recovery / Peds (10 Unseen Val · Stage 1 Final)',
+    badges_zh: '<span class="chip chip-green">Recon 31.96 dB (min 30.26)</span> <span class="chip chip-blue">Depth 21.76 dB · δ&lt;1.25 64.33%</span> <span class="chip chip-teal">MAE 0.0761</span>',
+    badges_en: '<span class="chip chip-green">Recon 31.96 dB (min 30.26)</span> <span class="chip chip-blue">Depth 21.76 dB · δ&lt;1.25 64.33%</span> <span class="chip chip-teal">MAE 0.0761</span>',
+    cap_zh: '全部 10 幀近距障礙無 Skip 重建皆 >30.26 dB；多幀障礙場景深度達 26.8–30.6 dB (84–92% δ<1.25)，極近距離牆柱 (#60743) 顯示 Femto 深度容量瓶頸（V3.1 升級 ConvNeXt-Pico 目標）。',
+    cap_en: 'All 10 close-obstacle frames exceed 30.26 dB zero-skip recon; road obstacle frames reach 26.8–30.6 dB depth (84–92% δ<1.25), while extreme pillar close-ups (#60743) highlight Femto depth capacity limits for V3.1 ConvNeXt-Pico.'
+  }
+};
+
+function setLang(lang) {
+  STATE.lang = lang;
+  try { localStorage.setItem('v3_showcase_lang', lang); } catch(e) {}
+  document.documentElement.lang = lang === 'zh' ? 'zh-Hant' : 'en';
+  document.title = lang === 'zh'
+    ? 'GTA 6 V3 世界模型 — 5.45ms 零 GPU 純 ANE 論文展示站'
+    : 'GTA 6 V3 World Model — 5.45ms Zero-GPU Pure-ANE Showcase';
+  document.getElementById('btn-zh').classList.toggle('active', lang === 'zh');
+  document.getElementById('btn-en').classList.toggle('active', lang === 'en');
+  document.querySelectorAll('[data-zh][data-en]').forEach(el => {
+    const val = el.getAttribute(lang === 'zh' ? 'data-zh' : 'data-en');
+    if (val.includes('<')) el.innerHTML = val;
+    else el.textContent = val;
+  });
+  renderSvgMeta();
+  renderS1();
+  renderS2();
+}
+
+function selectSvg(key) {
+  STATE.svgKey = key;
+  document.querySelectorAll('#svg-tabs .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.svg === key));
+  renderSvgMeta();
+}
+
+function renderSvgMeta() {
+  const item = SVG_DATA[STATE.svgKey];
+  const vp = document.getElementById('svg-viewport');
+  const img = document.getElementById('svg-img');
+  vp.classList.toggle('light-bg', item.light);
+  img.src = item.src;
+  document.getElementById('svg-raw-link').href = item.src;
+  document.getElementById('svg-caption').innerHTML = STATE.lang === 'zh' ? item.zh : item.en;
+  setSvgZoom(STATE.svgZoom);
+}
+
+function setSvgZoom(mode) {
+  STATE.svgZoom = mode;
+  const img = document.getElementById('svg-img');
+  if (mode === 'fit') { img.style.width = '100%'; img.style.maxWidth = '100%'; }
+  else if (mode === '100') { img.style.width = 'auto'; img.style.maxWidth = 'none'; }
+  else if (mode === '145') { img.style.width = '145%'; img.style.maxWidth = 'none'; }
+}
+
+function openSvgLightbox() {
+  const item = SVG_DATA[STATE.svgKey];
+  openImgLightbox(item.src, item.src.split('/').pop());
+}
+
+function selectS1(cat) {
+  STATE.s1Cat = cat;
+  document.querySelectorAll('#s1-tabs .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.cat === cat));
+  renderS1();
+}
+
+function renderS1() {
+  const d = S1_DATA[STATE.s1Cat];
+  const zh = STATE.lang === 'zh';
+  document.getElementById('s1-title').textContent = zh ? d.title_zh : d.title_en;
+  document.getElementById('s1-badges').innerHTML = zh ? d.badges_zh : d.badges_en;
+  document.getElementById('s1-img').src = d.src;
+  document.getElementById('s1-caption').textContent = zh ? d.cap_zh : d.cap_en;
+}
+
+const S2_DATA = {
+  cat1_day: {
+    src: 'assets/previews/v3_stage2_val50_cat1_day.jpg',
+    badges_zh: '<span class="chip chip-green">Pred 23.46 vs Copy 22.60 (+0.86 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    badges_en: '<span class="chip chip-green">Pred 23.46 vs Copy 22.60 (+0.86 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    cap_zh: 'Cat 1 白天公路（10/10 動態幀 <29 dB）：No-Skip Dec(z_wm) = 33.55 dB，未來預測 23.46 dB 淨勝 Copy-Last 22.60 dB (+0.86 dB)，反事實勝率 100.0%，|L-R| RGB = 0.01411。',
+    cap_en: 'Cat 1 Day Highway (10/10 moving frames <29 dB): Zero-Skip Dec(z_wm) = 33.55 dB, PredNext 23.46 dB beats Copy-Last 22.60 dB (+0.86 dB), 100.0% CF win rate, |L-R| RGB = 0.01411.'
+  },
+  cat2_night: {
+    src: 'assets/previews/v3_stage2_val50_cat2_night.jpg',
+    badges_zh: '<span class="chip chip-green">Pred 23.45 vs Copy 22.31 (+1.13 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    badges_en: '<span class="chip chip-green">Pred 23.45 vs Copy 22.31 (+1.13 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    cap_zh: 'Cat 2 夜間駕駛（10/10 動態幀 <29 dB）：Dec(z_wm) = 33.29 dB，未來預測 23.45 dB 淨勝 Copy-Last 22.31 dB (+1.13 dB)，反事實勝率 100.0%。',
+    cap_en: 'Cat 2 Night Driving (10/10 moving frames <29 dB): Dec(z_wm) = 33.29 dB, PredNext 23.45 dB beats Copy-Last 22.31 dB (+1.13 dB), 100.0% CF win rate.'
+  },
+  cat3_water: {
+    src: 'assets/previews/v3_stage2_val50_cat3_water.jpg',
+    badges_zh: '<span class="chip chip-green">Pred 22.36 vs Copy 21.39 (+0.97 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    badges_en: '<span class="chip chip-green">Pred 22.36 vs Copy 21.39 (+0.97 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    cap_zh: 'Cat 3 水域運河（10/10 動態幀 <29 dB）：Dec(z_wm) = 32.89 dB，未來預測 22.36 dB 淨勝 Copy-Last 21.39 dB (+0.97 dB)，反事實勝率 100.0%。',
+    cap_en: 'Cat 3 Water & Canal (10/10 moving frames <29 dB): Dec(z_wm) = 32.89 dB, PredNext 22.36 dB beats Copy-Last 21.39 dB (+0.97 dB), 100.0% CF win rate.'
+  },
+  cat4_campose: {
+    src: 'assets/previews/v3_stage2_val50_cat4_campose.jpg',
+    badges_zh: '<span class="chip chip-green">Pred 23.59 vs Copy 22.24 (+1.35 dB)</span> <span class="chip chip-blue">CF Win 90%</span>',
+    badges_en: '<span class="chip chip-green">Pred 23.59 vs Copy 22.24 (+1.35 dB)</span> <span class="chip chip-blue">CF Win 90%</span>',
+    cap_zh: 'Cat 4 極端視角（10/10 動態幀 <29 dB）：五類最高淨增益！未來預測 23.59 dB 淨勝 Copy-Last 22.24 dB (+1.35 dB)，反事實勝率 90.0%，|L-R| RGB = 0.01540。',
+    cap_en: 'Cat 4 CamPose Extremes (10/10 moving frames <29 dB): Highest gain across all categories! PredNext 23.59 dB beats Copy-Last 22.24 dB (+1.35 dB), 90.0% CF win rate.'
+  },
+  cat5_obstacles: {
+    src: 'assets/previews/v3_stage2_val50_cat5_obstacles.jpg',
+    badges_zh: '<span class="chip chip-green">Pred 22.06 vs Copy 20.93 (+1.14 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    badges_en: '<span class="chip chip-green">Pred 22.06 vs Copy 20.93 (+1.14 dB)</span> <span class="chip chip-blue">CF Win 100%</span>',
+    cap_zh: 'Cat 5 近距障礙（10/10 動態幀 <29 dB）：Dec(z_wm) = 32.12 dB，未來預測 22.06 dB 淨勝 Copy-Last 20.93 dB (+1.14 dB)，反事實勝率 100.0%。',
+    cap_en: 'Cat 5 Close Obstacles (10/10 moving frames <29 dB): Dec(z_wm) = 32.12 dB, PredNext 22.06 dB beats Copy-Last 20.93 dB (+1.14 dB), 100.0% CF win rate.'
+  }
+};
+
+function selectS2(cat) {
+  STATE.s2Cat = cat;
+  document.querySelectorAll('#s2-tabs .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.cat === cat));
+  renderS2();
+}
+
+function renderS2() {
+  const d = S2_DATA[STATE.s2Cat];
+  const zh = STATE.lang === 'zh';
+  document.getElementById('s2-img').src = d.src;
+  document.getElementById('s2-badges').innerHTML = zh ? d.badges_zh : d.badges_en;
+  document.getElementById('s2-caption').textContent = zh ? d.cap_zh : d.cap_en;
+}
+
+function wireVideoAvailability(vidId, shellId) {
+  const v = document.getElementById(vidId);
+  const sh = document.getElementById(shellId);
+  if (!v || !sh) return;
+  v.addEventListener('loadeddata', () => sh.classList.add('has-media'));
+  v.addEventListener('error', () => sh.classList.remove('has-media'));
+}
+
+function openImgLightbox(src, title) {
+  document.getElementById('lightbox-img').src = src;
+  document.getElementById('lightbox-title').textContent = title || 'Preview';
+  document.getElementById('lightbox').classList.add('open');
+}
+
+function closeLightbox() {
+  document.getElementById('lightbox').classList.remove('open');
+}
+
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
+
+window.addEventListener('DOMContentLoaded', () => {
+  wireVideoAvailability('vid-1', 'vid-shell-1');
+  wireVideoAvailability('vid-2', 'vid-shell-2');
+  wireVideoAvailability('vid-3', 'vid-shell-3');
+  let saved = 'zh';
+  try { saved = localStorage.getItem('v3_showcase_lang') || 'zh'; } catch(e) {}
+  setLang(saved);
+});
+</script>
+</body>
+</html>

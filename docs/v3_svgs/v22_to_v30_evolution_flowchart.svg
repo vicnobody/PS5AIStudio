@@ -1,0 +1,224 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2200" height="1450" viewBox="0 0 2200 1450">
+<defs>
+  <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+    <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.11"/>
+  </filter>
+  <marker id="ar-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/></marker>
+  <marker id="ar-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/></marker>
+  <marker id="ar-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488"/></marker>
+  <marker id="ar-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/></marker>
+  <marker id="ar-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/></marker>
+  <marker id="ar-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/></marker>
+  <marker id="ar-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/></marker>
+</defs>
+<rect width="2200" height="1450" fill="#f8fafc"/>
+<rect x="24" y="18" width="2152" height="92" rx="16" fill="#0f172a"/>
+<text x="50" y="60" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="31" font-weight="900" fill="#ffffff">GTA 6 Local World Model 完整演進與訓練決策流程圖（V2.0 → V2.2 → V3.0 → V3.1/V4）</text>
+<text x="50" y="92" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="500" fill="#94a3b8">Evolution &amp; Engineering Chronicle: 97K V2.2 (51.6 dB Skip + 2.5h Marathon Post-Mortem) → 125K V3.0 (33.59 dB No-Skip · 3-Regime · 5.445 ms Pure-ANE) → Steal-and-Sell RL Flywheel</text>
+<rect x="24" y="132" width="2152" height="288" rx="18" fill="#eff6ff" stroke="#3b82f6" stroke-width="2.4"/>
+<text x="48" y="166" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#1d4ed8">ERA 1 · V2.0 → V2.1.1 → V2.2-Final 奠基與 2.5 小時 PS5 實機馬拉松事後檢討（97,036 幀基礎集）</text>
+<g filter="url(#sh)">
+<rect x="50" y="184" width="496" height="216" rx="14" fill="#ffffff" stroke="#64748b" stroke-width="2.6"/>
+<rect x="64" y="196" width="32" height="28" rx="8" fill="#475569"/>
+<text x="80" y="216" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">1</text>
+<text x="106" y="217" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#0f172a">V2.0 (F1) 初版三大痛點</text>
+<rect x="386.0" y="362" width="146.0" height="26" rx="13" fill="#475569"/><text x="459.0" y="380" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">Baseline 5.72ms</text>
+<text x="66" y="252" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 影像還原模糊：23.39 dB（最差 17.9 dB）</text>
+<text x="66" y="279" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 單目深度失真：18.85 dB vs Depth-Large</text>
+<text x="66" y="306" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 隱性標籤洩漏：離線虛高，實車防撞 0/271</text>
+<text x="66" y="333" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 無自信度校準：低頻按鍵與風險過度自信</text>
+</g>
+<g filter="url(#sh)">
+<rect x="582" y="184" width="496" height="216" rx="14" fill="#ffffff" stroke="#2563eb" stroke-width="2.6"/>
+<rect x="596" y="196" width="32" height="28" rx="8" fill="#2563eb"/>
+<text x="612" y="216" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">2</text>
+<text x="638" y="217" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#1e3a8a">V2.1.1 消融實驗關鍵轉折</text>
+<rect x="901.2" y="362" width="162.8" height="26" rx="13" fill="#2563eb"/><text x="982.6" y="380" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">From-Scratch Fail</text>
+<text x="598" y="252" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 從零訓練自研骨幹：Recon 達 36.10 dB</text>
+<text x="598" y="279" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ 未見 Bonus 景深度暴跌 -9.58 dB!</text>
+<text x="598" y="306" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 證實從零訓死背街景，單目幾何無法泛化</text>
+<text x="598" y="333" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 確立改用 ImageNet-1K 預訓練骨幹 + 飽和損失</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1114" y="184" width="496" height="216" rx="14" fill="#dbeafe" stroke="#2563eb" stroke-width="2.6"/>
+<rect x="1128" y="196" width="32" height="28" rx="8" fill="#1d4ed8"/>
+<text x="1144" y="216" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">3</text>
+<text x="1170" y="217" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#1e3a8a">V2.2-Final 離線與 ANE 突破</text>
+<rect x="1450.0" y="362" width="146.0" height="26" rx="13" fill="#1d4ed8"/><text x="1523.0" y="380" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">4.87-5.16ms ANE</text>
+<text x="1130" y="252" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• ConvNeXt-Femto 5.315M + WM 2.437M = 7.752M</text>
+<text x="1130" y="279" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ s1-skip Recon 51.60 dB (z_wm-only 24.6 dB)</text>
+<text x="1130" y="306" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• Depth δ&lt;1.25=82.68% · SemSeg 75.5% · Det 80.9%</text>
+<text x="1130" y="333" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 無洩漏 Risk AUROC 0.836 + 3 層校準 Conf</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1646" y="184" width="496" height="216" rx="14" fill="#fee2e2" stroke="#dc2626" stroke-width="2.6"/>
+<rect x="1660" y="196" width="32" height="28" rx="8" fill="#dc2626"/>
+<text x="1676" y="216" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">4</text>
+<text x="1702" y="217" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#7f1d1d">2.5h 馬拉松實機破案 (203K 幀)</text>
+<rect x="1982.0" y="362" width="146.0" height="26" rx="13" fill="#dc2626"/><text x="2055.0" y="380" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">0 Road Cruises!</text>
+<text x="1662" y="252" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 連續 2.5h 零熱降頻 (12.6ms p50, 0% GPU)</text>
+<text x="1662" y="279" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ 誠實結論：0 次長途馬路！38.3% 乾牆水誤判</text>
+<text x="1662" y="306" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• Ep29 未接電原地踩油門 90.1s 被捕；HUD 燒死</text>
+<text x="1662" y="333" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 催生 V3：無 Skip 潛空間 + 記憶 + 水域 + 俯視</text>
+</g>
+<line x1="546" y1="292.0" x2="582" y2="292.0" stroke="#2563eb" stroke-width="3.2" marker-end="url(#ar-blue)"/>
+<line x1="1078" y1="292.0" x2="1114" y2="292.0" stroke="#2563eb" stroke-width="3.2" marker-end="url(#ar-blue)"/>
+<line x1="1610" y1="292.0" x2="1646" y2="292.0" stroke="#2563eb" stroke-width="3.2" marker-end="url(#ar-blue)"/>
+<rect x="24" y="458" width="2152" height="288" rx="18" fill="#ecfdf5" stroke="#10b981" stroke-width="2.4"/>
+<text x="48" y="492" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#047857">ERA 2 · V3.0 資料策展、開跑前 QA 攔截與 Stage 1 Option A 熱切換（125,403 幀統一快取）</text>
+<g filter="url(#sh)">
+<rect x="50" y="510" width="496" height="216" rx="14" fill="#ffffff" stroke="#059669" stroke-width="2.6"/>
+<rect x="64" y="522" width="32" height="28" rx="8" fill="#059669"/>
+<text x="80" y="542" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">5</text>
+<text x="106" y="543" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#064e3b">12 支 50fps 新實機審計切分</text>
+<rect x="402.8" y="688" width="129.2" height="26" rx="13" fill="#059669"/><text x="467.4" y="706" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">+28,367 Clean</text>
+<text x="66" y="578" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 原始 63,510 幀 → 嚴格 4 條切分保留 28,367 幀</text>
+<text x="66" y="605" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 專門覆蓋：水域/開船/游泳、com_pos 1–4 俯視</text>
+<text x="66" y="632" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 新增 tri_suppress (2,093f) 與撞車回復實錄</text>
+<text x="66" y="659" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 零時間洩漏切分 (Train 23.2K / Val 4.1K / Test 1K)</text>
+</g>
+<g filter="url(#sh)">
+<rect x="582" y="510" width="496" height="216" rx="14" fill="#ffffff" stroke="#059669" stroke-width="2.6"/>
+<rect x="596" y="522" width="32" height="28" rx="8" fill="#047857"/>
+<text x="612" y="542" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">6</text>
+<text x="638" y="543" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#064e3b">Stage 0 統一快取 &amp; QA 把關</text>
+<rect x="926.4" y="688" width="137.6" height="26" rx="13" fill="#047857"/><text x="995.2" y="706" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">125,403 Frames</text>
+<text x="598" y="578" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 97K 舊快取 (零重算) + 28K ADE20K Water + Depth-L</text>
+<text x="598" y="605" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 統一 125,403 幀 (topdown 17.4K, water 3.5K)</text>
+<text x="598" y="632" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ 開跑前 QA 攔截 5 蟲：修正 loop_alert 洩漏</text>
+<text x="598" y="659" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 300GB SSD 清理保 189G + trap EXIT 自動關機</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1114" y="510" width="496" height="216" rx="14" fill="#d1fae5" stroke="#059669" stroke-width="2.6"/>
+<rect x="1128" y="522" width="32" height="28" rx="8" fill="#047857"/>
+<text x="1144" y="542" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">7</text>
+<text x="1170" y="543" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#064e3b">Stage 1A → Option A 零浪費熱切</text>
+<rect x="1458.4" y="688" width="137.6" height="26" rx="13" fill="#047857"/><text x="1527.2" y="706" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">31.17→32.41 dB</text>
+<text x="1130" y="578" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 拿掉所有 s1/h0 跳接 + Option 1A Matryoshka</text>
+<text x="1130" y="605" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• Ep08 單靠 z_wm 衝破 30 dB 達 31.17 dB!</text>
+<text x="1130" y="632" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ 零重啟 VM 熱切 Option A 8ep (lr=2.5e-4)</text>
+<text x="1130" y="659" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 導入 V2.2 3D Depth 重權 Loss + HFlip + Stage 1B</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1646" y="510" width="496" height="216" rx="14" fill="#fef3c7" stroke="#d97706" stroke-width="2.6"/>
+<rect x="1660" y="522" width="32" height="28" rx="8" fill="#b45309"/>
+<text x="1676" y="542" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">8</text>
+<text x="1702" y="543" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#78350f">Stage 1 Final 50 幀雙面實證</text>
+<rect x="1973.6" y="688" width="154.4" height="26" rx="13" fill="#b45309"/><text x="2050.8" y="706" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">33.59 dB / 62.9%</text>
+<text x="1662" y="578" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ NO-SKIP Dec(z_wm) 飆 33.59 dB (p10=30.30)!</text>
+<text x="1662" y="605" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 較 V2.2 z_wm-only 暴漲 +8.99 dB，肉眼難辨原圖</text>
+<text x="1662" y="632" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 誠實取捨：Hard-50 Depth 62.89% (2000-Val 25.83dB)</text>
+<text x="1662" y="659" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• Water IoU 回退 0.1201 (97K Cityscapes 毒化實證)</text>
+</g>
+<line x1="546" y1="618.0" x2="582" y2="618.0" stroke="#059669" stroke-width="3.2" marker-end="url(#ar-green)"/>
+<line x1="1078" y1="618.0" x2="1114" y2="618.0" stroke="#059669" stroke-width="3.2" marker-end="url(#ar-green)"/>
+<line x1="1610" y1="618.0" x2="1646" y2="618.0" stroke="#059669" stroke-width="3.2" marker-end="url(#ar-green)"/>
+<path d="M1894.0,400 L1894.0,439 L10,439 L10,618.0 L50,618.0" fill="none" stroke="#dc2626" stroke-width="3.2" marker-end="url(#ar-red)"/>
+<rect x="925.1" y="425.0" width="349.8" height="28.0" rx="8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/><text x="1100.0" y="444.4" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="700" fill="#b91c1c">馬拉松實機痛點直接驅動 V3 資料與架構重構</text>
+<rect x="24" y="784" width="2152" height="288" rx="18" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2.4"/>
+<text x="48" y="818" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#5b21b6">ERA 3 · V3.0 Stage 2 因果世界模型、3-Regime 物理評測突破與 Apple M4 Pure-ANE 完訓終驗</text>
+<g filter="url(#sh)">
+<rect x="50" y="836" width="496" height="216" rx="14" fill="#ffffff" stroke="#7c3aed" stroke-width="2.6"/>
+<rect x="64" y="848" width="32" height="28" rx="8" fill="#7c3aed"/>
+<text x="80" y="868" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">9</text>
+<text x="106" y="869" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#4c1d95">Stage 2 WorldModelV3 (14 ep)</text>
+<rect x="436.4" y="1014" width="95.6" height="26" rx="13" fill="#7c3aed"/><text x="484.2" y="1032" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">Best Ep09</text>
+<text x="66" y="904" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 2.738M · Continuous-Time RoPE + 32-Slot EgoMemory</text>
+<text x="66" y="931" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 凍結 DecoderV3 像素流形反傳 + 2-Step 自迴歸</text>
+<text x="66" y="958" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• Counterfactual Margin + DAgger-AWR + 防誤跳車</text>
+<text x="66" y="985" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• Best Ep09 校準 temp_risk=3.57 (NLL 0.76→0.50)</text>
+</g>
+<g filter="url(#sh)">
+<rect x="582" y="836" width="496" height="216" rx="14" fill="#ede9fe" stroke="#7c3aed" stroke-width="2.6"/>
+<rect x="596" y="848" width="32" height="28" rx="8" fill="#6d28d9"/>
+<text x="612" y="868" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">10</text>
+<text x="638" y="869" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#4c1d95">踢爆靜止幀 Copy 74dB → 3-Regime</text>
+<rect x="934.8" y="1014" width="129.2" height="26" rx="13" fill="#6d28d9"/><text x="999.4" y="1032" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">3-Regime Eval</text>
+<text x="598" y="904" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 實測揭露無輸入靜止幀 Copy=52–74 dB 無評測意義</text>
+<text x="598" y="931" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ 升級 Stage 3 嚴格篩選真實動態 (Copy&lt;28 dB)</text>
+<text x="598" y="958" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 新增三態物理：A 主動動態 / B 零輸入慣性 / C 受阻</text>
+<text x="598" y="985" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 加入 Farneback 光流極性檢驗防動作模糊作弊</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1114" y="836" width="496" height="216" rx="14" fill="#ffffff" stroke="#0891b2" stroke-width="2.6"/>
+<rect x="1128" y="848" width="32" height="28" rx="8" fill="#0e7490"/>
+<text x="1144" y="868" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">11</text>
+<text x="1170" y="869" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#164e63">Stage 3 五大鐵證 &amp; 4 支 MP4</text>
+<rect x="1475.2" y="1014" width="120.8" height="26" rx="13" fill="#0e7490"/><text x="1535.6" y="1032" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">4 H.264 MP4s</text>
+<text x="1130" y="904" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• Proof1 動態 +1.260 dB (CF 99.75%) · 5 類全勝 +1.09 dB</text>
+<text x="1130" y="931" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• RegA +1.202 / RegB +0.900 / RegC 28.58 dB (stuck 5.4%)</text>
+<text x="1130" y="958" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 32-Slot 2.78° / 5.29° OOF · RY 100% · tri/sq 0.00%</text>
+<text x="1130" y="985" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 誠實註記：光流反相 29–47% · 8-Step AR 退化至 15.1 dB</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1646" y="836" width="496" height="216" rx="14" fill="#cffafe" stroke="#0891b2" stroke-width="2.6"/>
+<rect x="1660" y="848" width="32" height="28" rx="8" fill="#0e7490"/>
+<text x="1676" y="868" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">12</text>
+<text x="1702" y="869" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#164e63">M4 Pure-ANE 完訓部署 &amp; 關機</text>
+<rect x="1998.8" y="1014" width="129.2" height="26" rx="13" fill="#0e7490"/><text x="2063.4" y="1032" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">5.445 ms PASS</text>
+<text x="1662" y="904" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ Vision 3.376 + WM 2.069 = 5.445 ms P50!</text>
+<text x="1662" y="931" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 183.7 FPS 上限 (min 4.693 ms, 0% Metal GPU)</text>
+<text x="1662" y="958" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 32 筆真實 Val 全有界頭 Parity &lt;0.005 (act 0.00068)</text>
+<text x="1662" y="985" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• GCP VM 已 TERMINATED ($0 GPU · 300G SSD 保留)</text>
+</g>
+<line x1="546" y1="944.0" x2="582" y2="944.0" stroke="#7c3aed" stroke-width="3.2" marker-end="url(#ar-purple)"/>
+<line x1="1078" y1="944.0" x2="1114" y2="944.0" stroke="#7c3aed" stroke-width="3.2" marker-end="url(#ar-purple)"/>
+<line x1="1610" y1="944.0" x2="1646" y2="944.0" stroke="#7c3aed" stroke-width="3.2" marker-end="url(#ar-purple)"/>
+<path d="M1894.0,726 L1894.0,765 L10,765 L10,944.0 L50,944.0" fill="none" stroke="#059669" stroke-width="3.2" marker-end="url(#ar-green)"/>
+<rect x="759.2" y="751.0" width="681.6" height="28.0" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.8"/><text x="1100.0" y="770.4" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="700" fill="#047857">凍結 vision_v3_best.pt + 33.59 dB SharedLatentDecoderV3 進入 Stage 2</text>
+<rect x="24" y="1110" width="2152" height="312" rx="18" fill="#fefce8" stroke="#eab308" stroke-width="2.4"/>
+<text x="48" y="1144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#a16207">ERA 4 · V3.1 / V4 紅隊誠實修復 × K1–K5 實機熔斷 × 規則內化神經飛輪 ×「偷車賣車」RL 閉環</text>
+<g filter="url(#sh)">
+<rect x="50" y="1162" width="496" height="236" rx="14" fill="#ffffff" stroke="#d97706" stroke-width="2.6"/>
+<rect x="64" y="1174" width="32" height="28" rx="8" fill="#d97706"/>
+<text x="80" y="1194" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">13</text>
+<text x="106" y="1195" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#78350f">V3.1 四大紅隊優先修復</text>
+<rect x="386.0" y="1360" width="146.0" height="26" rx="13" fill="#d97706"/><text x="459.0" y="1378" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">+1.555ms Budget</text>
+<text x="66" y="1230" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 善用 +1.555 ms ANE 餘裕升級 ConvNeXt-Pico 深度</text>
+<text x="66" y="1257" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 舊 97K 補跑 ADE20K (~13m L4) 根治 Water 回退</text>
+<text x="66" y="1284" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• cam_pose 僅監督 3D_outdoor，修掉俯視仰天反轉蟲</text>
+<text x="66" y="1311" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• slot[15] 加 50–60% Dropout + 遠景光流偏航融合</text>
+<text x="66" y="1338" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 獨立補強 Risk 頭防過擬合 (AUROC 0.67 → 0.84+)</text>
+</g>
+<g filter="url(#sh)">
+<rect x="582" y="1162" width="496" height="236" rx="14" fill="#fee2e2" stroke="#dc2626" stroke-width="2.6"/>
+<rect x="596" y="1174" width="32" height="28" rx="8" fill="#dc2626"/>
+<text x="612" y="1194" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">14</text>
+<text x="638" y="1195" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#7f1d1d">K1–K5 強制實機硬熔斷 + CI</text>
+<rect x="918.0" y="1360" width="146.0" height="26" rx="13" fill="#dc2626"/><text x="991.0" y="1378" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">Hard Invariants</text>
+<text x="598" y="1230" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• K1: T+15s 驗證 raw_clean.mp4 存在且零 HUD 燒錄</text>
+<text x="598" y="1257" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• K2: 60s 零位移強制中止（取代只看 FPS 存活）</text>
+<text x="598" y="1284" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• K3: 8s 車內零速接電看門狗（根治原地踩油門）</text>
+<text x="598" y="1311" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• K4: 25s 脫水超時 · K5: &gt;50% 單規則劫持熔斷</text>
+<text x="598" y="1338" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• L1 黃金失敗片段自動重播 CI，杜絕再浪費 2 小時</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1114" y="1162" width="496" height="236" rx="14" fill="#dbeafe" stroke="#2563eb" stroke-width="2.6"/>
+<rect x="1128" y="1174" width="32" height="28" rx="8" fill="#2563eb"/>
+<text x="1144" y="1194" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">15</text>
+<text x="1170" y="1195" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#1e3a8a">Rule-to-Neural 規則內化飛輪</text>
+<rect x="1424.8" y="1360" width="171.2" height="26" rx="13" fill="#2563eb"/><text x="1510.4" y="1378" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">Shield = Gold Data</text>
+<text x="1130" y="1230" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 實機遇錯先凍結模型上規則護盾立即止血</text>
+<text x="1130" y="1257" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ 逐幀記錄 s0_raw_pred vs final_safe_action</text>
+<text x="1130" y="1284" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 標記 shield_reason (12s △鎖 / □爬斗 / RY / 接電)</text>
+<text x="1130" y="1311" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 被攔截幀作為高權重糾正 + 負優勢 A&lt;0 回饋下輪</text>
+<text x="1130" y="1338" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 每代權重逐步吸收規則，持續淘汰外掛 Workaround!</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1646" y="1162" width="496" height="236" rx="14" fill="#dcfce7" stroke="#059669" stroke-width="2.6"/>
+<rect x="1660" y="1174" width="32" height="28" rx="8" fill="#059669"/>
+<text x="1676" y="1194" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="800" fill="#ffffff">16</text>
+<text x="1702" y="1195" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="18.5" font-weight="800" fill="#064e3b">「偷車→賣車」6 項 RL 閉環</text>
+<rect x="1982.0" y="1360" width="146.0" height="26" rx="13" fill="#059669"/><text x="2055.0" y="1378" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">Steal &amp; Sell RL</text>
+<text x="1662" y="1230" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• 暫緩搶劫，先攻克四段偷車賣車端到端高穩定閉環</text>
+<text x="1662" y="1257" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• ① R1 掃高價車 → ② 側門△+12s鎖+(R)接電</text>
+<text x="1662" y="1284" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">• ③ 無撞導航賣車點 → ④ 成交入帳與循環</text>
+<text x="1662" y="1311" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="700" fill="#0f172a">• ★ 6 項獎勵：+dist -col +R1_scan +sold*V</text>
+<text x="1662" y="1338" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.8" font-weight="500" fill="#1e293b">  -time_cost -shield_intervention (反刷分防呆)</text>
+</g>
+<line x1="546" y1="1280.0" x2="582" y2="1280.0" stroke="#ca8a04" stroke-width="3.2" marker-end="url(#ar-amber)"/>
+<line x1="1078" y1="1280.0" x2="1114" y2="1280.0" stroke="#ca8a04" stroke-width="3.2" marker-end="url(#ar-amber)"/>
+<line x1="1610" y1="1280.0" x2="1646" y2="1280.0" stroke="#ca8a04" stroke-width="3.2" marker-end="url(#ar-amber)"/>
+<path d="M1894.0,1052 L1894.0,1091 L10,1091 L10,1280.0 L50,1280.0" fill="none" stroke="#7c3aed" stroke-width="3.2" marker-end="url(#ar-purple)"/>
+<rect x="801.4" y="1077.0" width="597.3" height="28.0" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/><text x="1100.0" y="1096.4" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="700" fill="#5b21b6">紅隊 6 項實證限制 ＋ 完訓剩餘 +1.555 ms ANE 算力驅動 V3.1/V4 演進</text>
+</svg>

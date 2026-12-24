@@ -13,6 +13,7 @@ struct ModelOutputsAndLayersPanel: View {
     @Binding var showDepthSidePanel: Bool
     var compactSideMode: Bool = false
     @State private var isEmbeddedXPUExpanded: Bool = true
+    @State private var isLegacyBEVExpanded: Bool = false
     @State private var depthXpuMode: Int = 0 // 0 = Depth3D + xPU 並排, 1 = 純 xPU 展開, 2 = 純 Depth3D + HUD
 
     var body: some View {
@@ -49,23 +50,26 @@ struct ModelOutputsAndLayersPanel: View {
             let intentBarH: CGFloat = 24
             let remH = max(260, innerH - intentBarH - gap)
 
-            // Row 2: Full-Width Hero BEV Bird's-Eye Simulator (+10m fwd / -3m rear, aligned 1:1 with bottom-left minimap!)
-            let bevHeroH = min(360, max(210, floor(remH * 0.44)))
+            // Row 2: Pure Route + Vehicle-Width Deepest-Depth Corridor Card (Hero, NO BEV!)
+            let bevHeroH = min(300, max(190, floor(remH * 0.36)))
 
-            // Row 3: DualSense + Integrated Perception + Detected Objects (spacious 3-column strip, Depth moved to Spatial Lab!)
-            let dataH = min(176, max(116, floor(remH * 0.22)))
+            // Row 3: DualSense + Integrated Perception + Detected Objects
+            let dataH = min(170, max(112, floor(remH * 0.21)))
             let padW = floor((innerW - gap * 2) * 0.30)
             let percW = floor((innerW - gap * 2) * 0.43)
             let objsW = max(100, innerW - padW - percW - gap * 2)
 
+            // Row 3b (Below Depth/Perception): Legacy BEV collapsible drawer (DEFAULT COLLAPSED, 22px header only!)
+            let bevDrawerH: CGFloat = isLegacyBEVExpanded ? min(240, max(155, floor(remH * 0.26))) : 22
+
             // Row 4: Full-Width xPU 60f (4 bars + wide scrollable latency table — fills all remaining height cleanly!)
-            let xpuH = max(140, remH - bevHeroH - dataH - gap * 2)
+            let xpuH = max(120, remH - bevHeroH - dataH - bevDrawerH - gap * 3)
 
             VStack(spacing: gap) {
                 // Row 1: Step-by-Step Intent LED Lights
                 compactIntentLightsBar(width: innerW, height: intentBarH)
 
-                // Row 2: Hero Full-Width BEV Bird's-Eye Radar (+10m fwd / -3m rear / ±6.5m)
+                // Row 2: Pure Route + 15-Bin Vehicle-Width Depth Corridor Card
                 compactLaneAndGyroCard(width: innerW, height: bevHeroH)
                     .frame(width: innerW, height: bevHeroH)
 
@@ -80,6 +84,10 @@ struct ModelOutputsAndLayersPanel: View {
                 }
                 .frame(width: innerW, height: dataH, alignment: .topLeading)
 
+                // Row 3b: Collapsed-by-default Legacy BEV Drawer placed BELOW Perception/Depth
+                collapsedLegacyBEVDrawer(width: innerW, height: bevDrawerH)
+                    .frame(width: innerW, height: bevDrawerH)
+
                 // Row 4: Full-Width xPU 60f Profiler + Complete Readable Task Latency Table
                 SystemResourceChartPanelView(model: model, isExpanded: $isEmbeddedXPUExpanded, fixedHeight: xpuH)
                     .frame(width: innerW, height: xpuH)
@@ -92,10 +100,98 @@ struct ModelOutputsAndLayersPanel: View {
         .clipped()
     }
 
-    /// Compact Top-Right Half-Column Card: Vehicle Gyro + Turn Signal + Lane Corridor Telemetry + Live 2D BEV 30m Radar.
+    /// Collapsible Legacy BEV Drawer placed BELOW Perception/Depth (DEFAULT COLLAPSED & OFF).
+    /// Keeps the main cockpit 100% focused on Pure Route + Vehicle-Width Depth Corridor while still allowing
+    /// manual inspection or re-enabling BEV feedback whenever desired.
+    private func collapsedLegacyBEVDrawer(width: CGFloat, height: CGFloat) -> some View {
+        let bevOn = model.moduleToggles.enableBEVFeedback
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isLegacyBEVExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isLegacyBEVExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(.secondary)
+                        Text("🗺️ 舊版 BEV（已放棄・預設收折）")
+                            .font(.system(size: 9.0, weight: .bold))
+                            .foregroundColor(bevOn ? .green : .secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Text(bevOn ? "回饋 ON" : "回饋 OFF")
+                    .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+                    .foregroundColor(bevOn ? .green : .secondary)
+                Button {
+                    let next = !model.moduleToggles.enableBEVFeedback
+                    model.moduleToggles.enableBEVFeedback = next
+                    model.saveModuleToggles()
+                    model.setFSDLiveHUDEnabled(next)
+                } label: {
+                    Text(bevOn ? "關閉回饋" : "啟用回饋")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundColor(bevOn ? .orange : .cyan)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(3)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+
+            if isLegacyBEVExpanded {
+                let occ = model.lastANE.occupancyGrid
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(bevOn
+                         ? "✅ BEV 回饋已手動啟用（紅牆 \(occ.redWallCount) • 水 \(occ.waterCellCount) • 物件 \(occ.objects.count)）"
+                         : "⏸️ BEV 已停用，不參與任何方向盤/油門/煞車控制。目前由上方「純路線 + 15槽車寬安全走廊」獨佔控車。")
+                        .font(.system(size: 9.0, design: .monospaced))
+                        .foregroundColor(bevOn ? .mint : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if bevOn && occ.gridSize > 0 && occ.cells.count == occ.gridSize * occ.gridSize {
+                        Canvas { ctx, sz in
+                            let side = min(sz.width, sz.height) - 4
+                            let ox = (sz.width - side) * 0.5
+                            let oy = (sz.height - side) * 0.5
+                            let gN = occ.gridSize
+                            let cellPx = side / CGFloat(gN)
+                            for gy in 0..<gN {
+                                for gx in 0..<gN {
+                                    let k = occ.cells[gy * gN + gx]
+                                    guard k >= 2 else { continue }
+                                    let r = CGRect(x: ox + CGFloat(gx) * cellPx, y: oy + CGFloat(gy) * cellPx, width: max(1.5, cellPx), height: max(1.5, cellPx))
+                                    let c: Color = (k == 3) ? .cyan : ((k == 6) ? .brown : .red.opacity(0.75))
+                                    ctx.fill(Path(r), with: .color(c))
+                                }
+                            }
+                            ctx.fill(Path(ellipseIn: CGRect(x: sz.width * 0.5 - 3.5, y: sz.height * 0.5 - 3.5, width: 7, height: 7)), with: .color(.green))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black.opacity(0.45))
+                        .cornerRadius(4)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+            }
+        }
+        .frame(width: width, height: height, alignment: .topLeading)
+        .background(Color(red: 0.055, green: 0.068, blue: 0.098))
+        .cornerRadius(6)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(bevOn ? Color.green.opacity(0.35) : Color.white.opacity(0.10), lineWidth: 0.8))
+    }
+
+    /// Compact Top-Right Half-Column Card: Pure Route + Vehicle-Width Depth Corridor & Control Sliders.
     private func compactLaneAndGyroCard(width: CGFloat, height: CGFloat) -> some View {
+        let bevEnabled = false // Main Row 2 card is now dedicated strictly to Pure Route + Vehicle-Width Depth Corridor; Legacy BEV lives collapsed below Depth!
         let fsd = model.lastANE.fsd
-        let hasFSD = fsd.available && !fsd.lane.ysNorm.isEmpty
+        let hasFSD = false
         let yaw = model.liveCarGyroYawDeg
         let sig = model.liveTurnSignal
         let horn = model.liveHornActive
@@ -127,11 +223,11 @@ struct ModelOutputsAndLayersPanel: View {
         }
 
         return VStack(alignment: .leading, spacing: 2) {
-            // Header: Title + Gyro Yaw + Turn Signal + Wall Alert
+            // Header: Title + Gyro Yaw + Turn Signal (BEV abandoned & collapsed below)
             HStack(spacing: 4) {
-                Text("🟩 2. BEV 鳥瞰格點 (前10m / 後3m • 小地圖對齊)")
+                Text("🧭 2. 純路線 + 車寬安全 Depth 走廊 (過阻尼)")
                     .font(.system(size: 9.2, weight: .bold))
-                    .foregroundColor(.green)
+                    .foregroundColor(.cyan)
                     .lineLimit(1)
                 Spacer(minLength: 2)
                 if sig < 0 {
@@ -176,71 +272,246 @@ struct ModelOutputsAndLayersPanel: View {
                     }
                     .frame(height: 11)
 
-                    if hasFSD {
-                        let structCnt = fsd.obstacles.filter { $0.source != "YOLO+DEPTH" }.count
+                    if bevEnabled {
+                        if hasFSD {
+                            let structCnt = fsd.obstacles.filter { $0.source != "YOLO+DEPTH" }.count
+                            denseRow(
+                                tag: "道",
+                                tagColor: fsd.s0.isFlatWall ? .red : .cyan,
+                                text: String(format: "%d%% %.1fm • 瞄%+.2f", Int((fsd.lane.laneConfidence * 100).rounded()), fsd.lane.laneWidthM, fsd.lane.laneAimOffset),
+                                valueColor: .white
+                            )
+                            denseRow(
+                                tag: "障",
+                                tagColor: fsd.s0.minCorridorDistM < 8.0 ? .red : (fsd.s0.minCorridorDistM < 16.0 ? .orange : .mint),
+                                text: String(format: "%d(3D:%d) 近%.1fm%@", fsd.obstacles.count, structCnt, min(40.0, fsd.s0.minCorridorDistM), fsd.s0.isFlatWall ? " 🚨牆!" : ""),
+                                valueColor: fsd.s0.isFlatWall || fsd.s0.minCorridorDistM < 8.0 ? .red : .white
+                            )
+                            denseRow(
+                                tag: "S0",
+                                tagColor: fsd.s0.s0Brake > 0.05 ? .red : .mint,
+                                text: fsd.s0.s0Brake > 0.05
+                                    ? String(format: "轉%+.2f • 🚨煞%d%% • %.1fms", fsd.s0.s0Steer, Int((fsd.s0.s0Brake * 100).rounded()), fsd.cvMs)
+                                    : String(format: "轉%+.2f • 油%d%% • %.1fms", fsd.s0.s0Steer, Int((fsd.s0.s0Throttle * 100).rounded()), fsd.cvMs),
+                                valueColor: fsd.s0.s0Brake > 0.05 ? .red : .mint
+                            )
+                        } else {
+                            let cv = model.lastDirectCV
+                            denseRow(
+                                tag: "道",
+                                tagColor: .cyan,
+                                text: String(format: "CV瞄%+.2f (%d%%)", cv.laneAimOffset, Int((cv.laneConfidence * 100).rounded())),
+                                valueColor: .secondary
+                            )
+                            denseRow(
+                                tag: "S0",
+                                tagColor: .gray,
+                                text: model.fsdLiveHUDEnabled ? "FSD 214×120 預熱中..." : "開啟 BEV 即顯示",
+                                valueColor: .secondary
+                            )
+                        }
+                        // Bird's-Eye VO & Unclimbable Red-Wall / Water / Stairs status row
+                        let occ = model.lastANE.occupancyGrid
                         denseRow(
-                            tag: "道",
-                            tagColor: fsd.s0.isFlatWall ? .red : .cyan,
-                            text: String(format: "%d%% %.1fm • 瞄%+.2f", Int((fsd.lane.laneConfidence * 100).rounded()), fsd.lane.laneWidthM, fsd.lane.laneAimOffset),
-                            valueColor: .white
+                            tag: occ.stairsAhead ? "🪜" : (occ.redWallCount > 0 ? "🟥" : "VO"),
+                            tagColor: occ.stairsAhead ? .green : (occ.detourActive ? .red : (occ.voValid ? .cyan : .gray)),
+                            text: occ.detourActive && !occ.detourReasonZh.isEmpty
+                                ? occ.detourReasonZh
+                                : (occ.stairsAhead
+                                    ? "🪜 偵測樓梯可通行 • " + String(format: "%.1fm/s", occ.voSpeedMps)
+                                    : String(format: "%.1fm/s • 紅牆%d 水%d 梯%d", occ.voSpeedMps, occ.redWallCount, occ.waterCellCount, occ.stairsCellCount)),
+                            valueColor: occ.stairsAhead ? .green : (occ.detourActive ? .orange : (occ.voValid ? .white : .secondary))
                         )
-                        denseRow(
-                            tag: "障",
-                            tagColor: fsd.s0.minCorridorDistM < 8.0 ? .red : (fsd.s0.minCorridorDistM < 16.0 ? .orange : .mint),
-                            text: String(format: "%d(3D:%d) 近%.1fm%@", fsd.obstacles.count, structCnt, min(40.0, fsd.s0.minCorridorDistM), fsd.s0.isFlatWall ? " 🚨牆!" : ""),
-                            valueColor: fsd.s0.isFlatWall || fsd.s0.minCorridorDistM < 8.0 ? .red : .white
-                        )
-                        denseRow(
-                            tag: "S0",
-                            tagColor: fsd.s0.s0Brake > 0.05 ? .red : .mint,
-                            text: fsd.s0.s0Brake > 0.05
-                                ? String(format: "轉%+.2f • 🚨煞%d%% • %.1fms", fsd.s0.s0Steer, Int((fsd.s0.s0Brake * 100).rounded()), fsd.cvMs)
-                                : String(format: "轉%+.2f • 油%d%% • %.1fms", fsd.s0.s0Steer, Int((fsd.s0.s0Throttle * 100).rounded()), fsd.cvMs),
-                            valueColor: fsd.s0.s0Brake > 0.05 ? .red : .mint
-                        )
+                        let hAimRow = model.lastANE.horizonAim
+                        if hAimRow.available {
+                            denseRow(
+                                tag: hAimRow.evadingVehicle ? "避車" : (hAimRow.navAligned ? "重合" : "深遠"),
+                                tagColor: hAimRow.imminentCollision ? .red : (hAimRow.evadingVehicle ? .orange : .cyan),
+                                text: hAimRow.summaryZh,
+                                valueColor: hAimRow.imminentCollision ? .red : (hAimRow.evadingVehicle ? .orange : .cyan)
+                            )
+                        }
                     } else {
                         let cv = model.lastDirectCV
+                        let ane = model.lastANE
                         denseRow(
-                            tag: "道",
+                            tag: "線",
+                            tagColor: cv.purePursuitDetected ? .green : .orange,
+                            text: cv.purePursuitDetected
+                                ? String(format: "GPS導航 瞄%+.2f • 偏%+.0f°", cv.purePursuitSteer, cv.purePursuitHeadingDeg)
+                                : "無青綠導航線 • 純追最深槽",
+                            valueColor: cv.purePursuitDetected ? .mint : .orange
+                        )
+                        denseRow(
+                            tag: "深",
+                            tagColor: ane.depthCenterOpen < 0.30 ? .red : .cyan,
+                            text: String(format: "左%d%% 中%d%% 右%d%% (15槽)", Int((ane.depthLeftOpen * 100).rounded()), Int((ane.depthCenterOpen * 100).rounded()), Int((ane.depthRightOpen * 100).rounded())),
+                            valueColor: ane.depthCenterOpen < 0.30 ? .red : .white
+                        )
+                        denseRow(
+                            tag: "尾",
+                            tagColor: abs(cv.purePursuitArrowDeg) <= 20 ? .mint : .orange,
+                            text: String(format: "箭頭%+.0f° • RX %d (%@)", cv.purePursuitArrowDeg, Int(model.liveTailLockRx), abs(cv.purePursuitArrowDeg) <= 20 ? "鎖定±20°" : "回正中"),
+                            valueColor: abs(cv.purePursuitArrowDeg) <= 20 ? .mint : .orange
+                        )
+                        denseRow(
+                            tag: "控",
                             tagColor: .cyan,
-                            text: String(format: "CV瞄%+.2f (%d%%)", cv.laneAimOffset, Int((cv.laneConfidence * 100).rounded())),
-                            valueColor: .secondary
+                            text: String(format: "過阻尼 LX%+.2f • R2 %d%% • L2 %d%%", model.leftStickX, Int((Double(model.lastAppliedR2) / 2.55).rounded()), Int((Double(model.lastAppliedL2) / 2.55).rounded())),
+                            valueColor: .white
                         )
+                        let rawB = ane.depthBins15.count == 15 ? ane.depthBins15 : [Double](repeating: ane.depthCenterOpen, count: 15)
+                        let corrB = CleanSellCarController.computeVehicleCorridor15(rawBins: rawB)
+                        let frontC3 = min(corrB[6], min(corrB[7], corrB[8]))
                         denseRow(
-                            tag: "S0",
-                            tagColor: .gray,
-                            text: model.fsdLiveHUDEnabled ? "FSD 214×120 預熱中..." : "開啟 FSD雷達 即顯示",
-                            valueColor: .secondary
-                        )
-                    }
-                    // Bird's-Eye VO & Unclimbable Red-Wall / Water / Stairs status row
-                    let occ = model.lastANE.occupancyGrid
-                    denseRow(
-                        tag: occ.stairsAhead ? "🪜" : (occ.redWallCount > 0 ? "🟥" : "VO"),
-                        tagColor: occ.stairsAhead ? .green : (occ.detourActive ? .red : (occ.voValid ? .cyan : .gray)),
-                        text: occ.detourActive && !occ.detourReasonZh.isEmpty
-                            ? occ.detourReasonZh
-                            : (occ.stairsAhead
-                                ? "🪜 偵測樓梯可通行 • " + String(format: "%.1fm/s", occ.voSpeedMps)
-                                : String(format: "%.1fm/s • 紅牆%d 水%d 梯%d", occ.voSpeedMps, occ.redWallCount, occ.waterCellCount, occ.stairsCellCount)),
-                        valueColor: occ.stairsAhead ? .green : (occ.detourActive ? .orange : (occ.voValid ? .white : .secondary))
-                    )
-                    let hAimRow = model.lastANE.horizonAim
-                    if hAimRow.available {
-                        denseRow(
-                            tag: hAimRow.evadingVehicle ? "避車" : (hAimRow.navAligned ? "重合" : "深遠"),
-                            tagColor: hAimRow.imminentCollision ? .red : (hAimRow.evadingVehicle ? .orange : .cyan),
-                            text: hAimRow.summaryZh,
-                            valueColor: hAimRow.imminentCollision ? .red : (hAimRow.evadingVehicle ? .orange : .cyan)
+                            tag: "寬",
+                            tagColor: frontC3 < 0.36 ? .red : .mint,
+                            text: String(format: "車頭3槽淨空 %d%% • 3槽車寬防撞 ON", Int((frontC3 * 100).rounded())),
+                            valueColor: frontC3 < 0.36 ? .orange : .mint
                         )
                     }
                     Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, maxHeight: bodyH, alignment: .topLeading)
 
-                // Right sub-box: 60 FPS Clean Square 3m BEV Grid (24x24 @ 25cm/cell, backed by ±12m memory!)
-                // Spec: Road=BLANK | Water=LIGHT BLUE | Obstacles=RED | Objects OVERWRITE map | NO side lanes
-                //       Green Nav Route + Short-Term Target + Own Steering Arc (expected to overlap tightly!)
+                // Right sub-box: Show BEV Grid ONLY when enableBEVFeedback is ON;
+                // otherwise show the live 15-Bin Deepest-Depth + GPS Route Aim visualizer!
+                if !bevEnabled {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color(red: 0.050, green: 0.068, blue: 0.098))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.45), lineWidth: 1.1))
+
+                        Canvas { ctx, sz in
+                            let padX: CGFloat = 10
+                            let topY: CGFloat = 22
+                            let botY: CGFloat = sz.height - 22
+                            let plotW = max(20, sz.width - padX * 2)
+                            let plotH = max(20, botY - topY)
+                            let bins = model.lastANE.depthBins15.count == 15
+                                ? model.lastANE.depthBins15
+                                : [Double](repeating: model.lastANE.depthCenterOpen, count: 15)
+                            let corr = CleanSellCarController.computeVehicleCorridor15(rawBins: bins)
+                            let frontCenterCorr = min(corr[6], min(corr[7], corr[8]))
+                            let cv = model.lastDirectCV
+                            let routeNorm: Double = cv.purePursuitDetected
+                                ? max(-0.88, min(0.88, cv.purePursuitHeadingDeg / 48.0))
+                                : (cv.gpsDetected ? max(-0.88, min(0.88, cv.nearOffset * 0.72 + cv.farOffset * 0.28)) : 0.0)
+                            let hasRoute = cv.purePursuitDetected || cv.gpsDetected
+                            let baseLambda: Double = hasRoute ? 0.52 : 0.22
+                            let lambdaRoute: Double = (frontCenterCorr < 0.36) ? min(baseLambda, 0.20) : baseLambda
+
+                            // Exact Vehicle-Width Corridor score matching CleanSellCarController!
+                            var bestIdx = 7
+                            var bestScore = -999.0
+                            for i in 0..<15 {
+                                let u = -0.88 + Double(i) * (1.76 / 14.0)
+                                let open = corr[i]
+                                let penalty: Double = open < 0.32 ? -0.85 : (open < 0.44 ? -0.35 * (0.44 - open) / 0.12 : 0.0)
+                                let sc = open + penalty - lambdaRoute * abs(u - routeNorm)
+                                if sc > bestScore { bestScore = sc; bestIdx = i }
+                            }
+
+                            // Horizontal reference lines (32% hard vehicle-width block + 50% + 80%)
+                            for pct in [0.32, 0.50, 0.80] {
+                                let y = botY - CGFloat(pct) * plotH
+                                var hl = Path()
+                                hl.move(to: CGPoint(x: padX, y: y))
+                                hl.addLine(to: CGPoint(x: padX + plotW, y: y))
+                                let c = pct < 0.35 ? Color.red.opacity(0.48) : Color.white.opacity(0.10)
+                                ctx.stroke(hl, with: .color(c), style: StrokeStyle(lineWidth: pct < 0.35 ? 1.1 : 0.6, dash: pct < 0.35 ? [4, 3] : []))
+                            }
+
+                            // 15 Raw Depth Bars (dimmed backdrop) + Vehicle-Width Corridor Bars (solid foreground)
+                            let slotW = plotW / 15.0
+                            var envPath = Path()
+                            for i in 0..<15 {
+                                let rawOpen = max(0.04, min(1.0, bins[i]))
+                                let corrOpen = max(0.04, min(1.0, corr[i]))
+                                let bx = padX + CGFloat(i) * slotW + 1.5
+                                let bw = max(3, slotW - 3.0)
+
+                                // Raw depth ghost bar (shows narrow gap blocked by vehicle width)
+                                let rbh = CGFloat(rawOpen) * plotH
+                                ctx.fill(Path(roundedRect: CGRect(x: bx, y: botY - rbh, width: bw, height: rbh), cornerRadius: 2),
+                                         with: .color(Color.white.opacity(0.11)))
+
+                                // Vehicle-width corridor bar
+                                let bh = CGFloat(corrOpen) * plotH
+                                let rect = CGRect(x: bx, y: botY - bh, width: bw, height: bh)
+                                let isChosenSpan = abs(i - bestIdx) <= 1
+                                let col: Color = (i == bestIdx)
+                                    ? Color(red: 0.12, green: 0.96, blue: 0.72)
+                                    : (corrOpen < 0.32 ? Color(red: 1.0, green: 0.28, blue: 0.28).opacity(0.80)
+                                        : (isChosenSpan ? Color(red: 0.12, green: 0.96, blue: 0.72).opacity(0.42)
+                                            : Color.cyan.opacity(0.35 + corrOpen * 0.40)))
+                                ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(col))
+                                if i == bestIdx {
+                                    ctx.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(.white), lineWidth: 1.3)
+                                }
+
+                                let ep = CGPoint(x: bx + bw * 0.5, y: botY - bh)
+                                if i == 0 { envPath.move(to: ep) } else { envPath.addLine(to: ep) }
+                            }
+                            ctx.stroke(envPath, with: .color(Color(red: 0.22, green: 0.98, blue: 0.80).opacity(0.85)), lineWidth: 1.4)
+
+                            // Green GPS Route Vertical Target Line
+                            if hasRoute {
+                                let rx = padX + CGFloat((routeNorm + 1.0) * 0.5) * plotW
+                                var rl = Path()
+                                rl.move(to: CGPoint(x: rx, y: topY - 4))
+                                rl.addLine(to: CGPoint(x: rx, y: botY + 2))
+                                ctx.stroke(rl, with: .color(Color(red: 0.16, green: 1.0, blue: 0.62)), style: StrokeStyle(lineWidth: 2.0, dash: [5, 3]))
+                                ctx.draw(
+                                    Text("GPS線").font(.system(size: 6.5, weight: .black, design: .monospaced)).foregroundColor(Color(red: 0.16, green: 1.0, blue: 0.62)),
+                                    at: CGPoint(x: max(padX + 18, min(padX + plotW - 18, rx)), y: topY - 8)
+                                )
+                            }
+
+                            // Live Steering LX Marker on Baseline
+                            let lxX = padX + CGFloat((max(-1.0, min(1.0, model.leftStickX)) + 1.0) * 0.5) * plotW
+                            var tri = Path()
+                            tri.move(to: CGPoint(x: lxX, y: botY + 2))
+                            tri.addLine(to: CGPoint(x: lxX - 5, y: botY + 10))
+                            tri.addLine(to: CGPoint(x: lxX + 5, y: botY + 10))
+                            tri.closeSubpath()
+                            ctx.fill(tri, with: .color(.yellow))
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+
+                        VStack {
+                            HStack {
+                                Text("🛣️ 15槽車寬安全走廊 × GPS路線")
+                                    .font(.system(size: 6.8, weight: .black, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.black.opacity(0.55))
+                                    .cornerRadius(3)
+                                Spacer()
+                                Text("3槽車寬卷積")
+                                    .font(.system(size: 6.4, weight: .black, design: .monospaced))
+                                    .foregroundColor(.mint)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.black.opacity(0.55))
+                                    .cornerRadius(3)
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.top, 3)
+                            Spacer()
+                            Text("🟩3槽車寬通道 🟥窄縫禁入(<32%) ┆GPS線 ▲實際LX")
+                                .font(.system(size: 6.0, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.86))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.black.opacity(0.55))
+                                .cornerRadius(3)
+                                .padding(.bottom, 3)
+                        }
+                    }
+                    .frame(width: radarD, height: radarD)
+                } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: 5)
                         .fill(Color(red: 0.055, green: 0.065, blue: 0.088))
@@ -730,11 +1001,12 @@ struct ModelOutputsAndLayersPanel: View {
                     }
                 }
                 .frame(width: radarD, height: radarD)
+                }
             }
             .padding(.horizontal, 5)
 
             // Bottom Driving Control Signal Sliders Bar (轉向左右 / 油門 / 煞車 / 轉向重合度)
-            let steerVal = max(-1.0, min(1.0, hasFSD ? (fsd.s0.s0Steer * 0.5 + model.leftStickX * 0.5) : model.leftStickX))
+            let steerVal = max(-1.0, min(1.0, (bevEnabled && hasFSD) ? (fsd.s0.s0Steer * 0.5 + model.leftStickX * 0.5) : model.leftStickX))
             let throttleVal = max(0.0, min(1.0, Double(model.lastAppliedR2) / 255.0))
             let brakeVal = max(0.0, min(1.0, Double(model.lastAppliedL2) / 255.0))
             let navRef = model.lastDirectCV.purePursuitDetected ? model.lastDirectCV.purePursuitSteer : (hasFSD ? fsd.s0.s0Steer : steerVal)

@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2120" height="1260" viewBox="0 0 2120 1260">
+<defs>
+  <filter id="sh" x="-4%" y="-4%" width="108%" height="114%">
+    <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#0f172a" flood-opacity="0.12"/>
+  </filter>
+  <marker id="ar-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a"/></marker>
+  <marker id="ar-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/></marker>
+  <marker id="ar-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/></marker>
+  <marker id="ar-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/></marker>
+  <marker id="ar-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/></marker>
+  <marker id="ar-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/></marker>
+  <marker id="ar-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488"/></marker>
+</defs>
+<rect width="2120" height="1260" fill="#f8fafc"/>
+<rect x="28" y="20" width="2064" height="96" rx="16" fill="#0f172a"/>
+<text x="54" y="64" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="32" font-weight="900" fill="#ffffff">GTA 6 V3 雙硬體世界模型與即時閉迴路系統架構（S2 → S1 → S0 Pure-ANE）</text>
+<text x="54" y="98" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="500" fill="#94a3b8">Apple M4 Pure-ANE 8.199M Deploy (5.445 ms P50 / 183.7 FPS · 0% Metal GPU)  ·  32-Slot EgoMemory  ·  Continuous-Time RoPE  ·  Bidirectional Latent Watchdog</text>
+<rect x="28" y="138" width="2064" height="248" rx="18" fill="#eff6ff" stroke="#3b82f6" stroke-width="2.8" stroke-dasharray="12,7"/>
+<text x="52" y="174" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="22" font-weight="800" fill="#1d4ed8">LANE 1 · Apple M4 Metal GPU（100% 獨享 GPU · 低頻事件觸發，絕不與 S0 搶算力）</text>
+<g filter="url(#sh)">
+<rect x="52" y="194" width="580" height="170" rx="16" fill="#dbeafe" stroke="#2563eb" stroke-width="3"/>
+<text x="72" y="232" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#1e3a8a">1. S2 Pause-to-Plan 四段式安全啟動</text>
+<rect x="494.0" y="208" width="122.0" height="28" rx="14" fill="#1d4ed8"/><text x="555.0" y="227" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">0.1–0.5 Hz</text>
+<text x="72" y="266" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 啟動時自動暫停遊戲，零風險讀取畫面與使用者任務</text>
+<text x="72" y="296" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 避免 VLM 思考期間遭到車禍撞擊、落水或警方逮捕</text>
+<text x="72" y="326" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 輸出結構化子任務目標與超時／完成終止條件</text>
+<text x="72" y="356" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 僅於開局、選單求救或雙向看門狗告警時低頻喚醒</text>
+</g>
+<g filter="url(#sh)">
+<rect x="732" y="194" width="620" height="170" rx="16" fill="#dbeafe" stroke="#2563eb" stroke-width="3"/>
+<text x="752" y="232" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#1e3a8a">2. S2 意圖鏈規劃器（MLX VLM / Intent Bank）</text>
+<rect x="1233.6" y="208" width="102.4" height="28" rx="14" fill="#2563eb"/><text x="1284.8" y="227" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">CLIP-512</text>
+<text x="752" y="266" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 拆解動態步驟鏈：找車 → 接近 → 上車 → 接電 → 巡航</text>
+<text x="752" y="296" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 輸出 512-D L2 歸一化 CLIP intent_vec 驅動底層世界模型</text>
+<text x="752" y="326" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 接收 S0 stage_done_prob [1,1] 自動推進至下一步驟</text>
+<text x="752" y="356" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="700" fill="#0f172a">• ★ 支援目標類別查詢，連動 32-Slot 記憶池召回視野外目標</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1452" y="194" width="616" height="170" rx="16" fill="#ede9fe" stroke="#7c3aed" stroke-width="3"/>
+<text x="1472" y="232" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#4c1d95">3. S1/S2 記憶查詢與任務仲裁介面</text>
+<rect x="1920.2" y="208" width="131.8" height="28" rx="14" fill="#7c3aed"/><text x="1986.1" y="227" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">0.01 ms CPU</text>
+<text x="1472" y="266" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 查詢 32-Slot EgoMemory (found, bearing_deg, dist, age)</text>
+<text x="1472" y="296" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 融合 VisionV3 cam_pose (平視 vs 45° 俯視) 與 GameState-13</text>
+<text x="1472" y="326" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 小地圖可見度防呆鎖：杜絕夜海／暗處誤觸選單與過場凍結</text>
+<text x="1472" y="356" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 即時定位當前處於 S2 步驟鏈第幾步，避免重複執行舊步驟</text>
+</g>
+<line x1="632" y1="279" x2="732" y2="279" stroke="#2563eb" stroke-width="3.5" marker-end="url(#ar-blue)"/>
+<rect x="644.4" y="264.0" width="75.2" height="30" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/><text x="682.0" y="284.4" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="700" fill="#1d4ed8">目標鏈</text>
+<line x1="1352" y1="279" x2="1452" y2="279" stroke="#7c3aed" stroke-width="3.5" marker-end="url(#ar-purple)"/>
+<rect x="1366.0" y="264.0" width="72.0" height="30" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/><text x="1402.0" y="284.4" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="700" fill="#5b21b6">查詢</text>
+<rect x="28" y="426" width="2064" height="476" rx="18" fill="#ecfdf5" stroke="#10b981" stroke-width="2.8"/>
+<text x="52" y="464" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="22" font-weight="800" fill="#047857">LANE 2 · Apple M4 Pure-ANE + CPU（嚴格 0% Metal GPU · 5.445 ms P50 / 183.7 FPS）</text>
+<g filter="url(#sh)">
+<rect x="52" y="486" width="370" height="392" rx="16" fill="#d1fae5" stroke="#059669" stroke-width="3"/>
+<text x="72" y="524" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="20" font-weight="800" fill="#064e3b">4. H.264 解碼 &amp; 前處理</text>
+<rect x="313.4" y="500" width="92.6" height="28" rx="14" fill="#059669"/><text x="359.7" y="519" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">~0.8 ms</text>
+<text x="72" y="558" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• PS5 Remote Play 55–60 FPS</text>
+<text x="72" y="588" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• VideoToolbox 硬體解碼</text>
+<text x="72" y="618" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 事件驅動 frameId 嚴格去重</text>
+<text x="72" y="648" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  (零重複幀 delta=0 誤判!)</text>
+<text x="72" y="678" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• CPU vImage 縮放 288×512</text>
+<text x="72" y="708" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• CPU DirectCV 快速輔助：</text>
+<text x="72" y="738" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  左下小地圖可見度偵測</text>
+<text x="72" y="768" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  右下 (□) 駛離亮白字偵測</text>
+<text x="72" y="798" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  高反差紅光／選單邊界</text>
+<text x="72" y="828" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 原始無疊字乾淨串流同步留存</text>
+</g>
+<g filter="url(#sh)">
+<rect x="482" y="486" width="466" height="392" rx="16" fill="#d1fae5" stroke="#059669" stroke-width="3"/>
+<text x="502" y="524" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="20" font-weight="800" fill="#064e3b">5. VisionV3_ConvNeXtFemto</text>
+<rect x="790.4" y="500" width="141.6" height="28" rx="14" fill="#047857"/><text x="861.2" y="519" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">3.376 ms ANE</text>
+<text x="502" y="558" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="700" fill="#0f172a">• ★ 5.461M Deploy · 3.376 ms P50 ANE</text>
+<text x="502" y="588" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 共用像素潛空間 z_wm [1,64,18,32]</text>
+<text x="502" y="618" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  (-4,4) 無 Skip 解碼即破 33.59 dB!</text>
+<text x="502" y="648" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• Option 1A Matryoshka (Train-Only 0ms)：</text>
+<text x="502" y="678" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  z_wm[:,0:16] 對齊物件類別與 CLIP</text>
+<text x="502" y="708" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 5-Scale DPT 深度 (144×256, 3D 精修)</text>
+<text x="502" y="738" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 8 類 SemSeg (修復 Class 6 青色 Water!)</text>
+<text x="502" y="768" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• CenterNet 6 類物件偵測 (去小地圖遮罩)</text>
+<text x="502" y="798" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="700" fill="#0f172a">• ★ NEW cam_pose [1,3] (3-Band 垂直池化)</text>
+<text x="502" y="828" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  輸出 [pitch_norm, horizon_y, topdown]</text>
+<text x="502" y="858" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• GameState-13 + QTE-4 + CLIP-512</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1012" y="486" width="514" height="392" rx="16" fill="#cffafe" stroke="#0891b2" stroke-width="3"/>
+<text x="1032" y="524" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="20" font-weight="800" fill="#164e63">6. EgoMemory + WorldModelV3</text>
+<rect x="1368.4" y="500" width="141.6" height="28" rx="14" fill="#0e7490"/><text x="1439.2" y="519" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">2.069 ms ANE</text>
+<text x="1032" y="558" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="700" fill="#0f172a">• ★ 2.738M Deploy · 2.069 ms P50 ANE</text>
+<text x="1032" y="588" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• CPU 32-Slot EgoMemory (0.02 ms SIMD)：</text>
+<text x="1032" y="618" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  Top-3 物件 + z_wm[0:16] + 2D 偏航旋轉補償</text>
+<text x="1032" y="648" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  (&lt;12° &amp; &lt;0.15 深度 NMS 合併去重)</text>
+<text x="1032" y="678" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 8 格 0.5s 重採樣池 + 嚴格因果 a[t-1]</text>
+<text x="1032" y="708" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="700" fill="#0f172a">• ★ Continuous-Time RoPE (CPU 預計算 cos/sin)</text>
+<text x="1032" y="738" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  100% ANE 原生乘加，抗不均勻掉幀與變動 FPS</text>
+<text x="1032" y="768" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 三分支 Cross-Attn：駕駛 / 碰撞 / 32-Slot 記憶</text>
+<text x="1032" y="798" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• nav_hint[4]：[gps_dx, pitch, spin, loop]</text>
+<text x="1032" y="828" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 3× FiLM ResBlock 動力學 → z_next_pred</text>
+<text x="1032" y="858" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 輸出 10 張量：含 mem_bearing / stage_done</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1588" y="486" width="480" height="392" rx="16" fill="#fef3c7" stroke="#d97706" stroke-width="3"/>
+<text x="1608" y="524" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="20" font-weight="800" fill="#78350f">7. 雙向看門狗 &amp; 混合 FSM</text>
+<rect x="1920.2" y="500" width="131.8" height="28" rx="14" fill="#b45309"/><text x="1986.1" y="519" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">0.08 ms CPU</text>
+<text x="1608" y="558" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="700" fill="#0f172a">• ★ 雙向潛空間異常偵測 (0.08 ms CPU)：</text>
+<text x="1608" y="588" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  ① 高驚訝 OOD：‖z_next_pred - z_real‖ 過大</text>
+<text x="1608" y="618" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  ② 低變化停滯：15s 記憶環 + 光流自旋偵測</text>
+<text x="1608" y="648" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• CamPose 平視拉回 &amp; Anti-Bailout 防誤跳車</text>
+<text x="1608" y="678" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">  (車內高速抑制 △ 鍵；步行近車抑制 □ 爬車斗)</text>
+<text x="1608" y="708" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 確定性 QTE 輔助：(R) 接電 · △ 上車 · □ 駛離</text>
+<text x="1608" y="738" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 三層校準安全閘門：Risk&gt;52% 急煞 · 低信心降速</text>
+<text x="1608" y="768" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 🛡️ RuleLoopBreaker：單規則卡 &gt;12s 強制破除</text>
+<text x="1608" y="798" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 🛡️ 硬性安全不變量：60s 零位移 / 異常自停告警</text>
+<text x="1608" y="828" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 無法脫困即透過回報通道喚醒 Lane 1 S2 VLM</text>
+</g>
+<line x1="422" y1="682" x2="482" y2="682" stroke="#059669" stroke-width="3.5" marker-end="url(#ar-green)"/>
+<rect x="416.0" y="635.0" width="72.0" height="30" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.8"/><text x="452.0" y="655.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#047857">FP16</text>
+<line x1="948" y1="682" x2="1012" y2="682" stroke="#0891b2" stroke-width="3.5" marker-end="url(#ar-teal)"/>
+<rect x="944.0" y="635.0" width="72.0" height="30" rx="8" fill="#ffffff" stroke="#0891b2" stroke-width="1.8"/><text x="980.0" y="655.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#0e7490">z_wm</text>
+<line x1="1526" y1="682" x2="1588" y2="682" stroke="#d97706" stroke-width="3.5" marker-end="url(#ar-amber)"/>
+<rect x="1515.2" y="635.0" width="83.7" height="30" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.8"/><text x="1557.0" y="655.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#b45309">10 Out</text>
+<path d="M1042,364 L1042,406 L1220,406 L1220,486" fill="none" stroke="#2563eb" stroke-width="3.2" marker-end="url(#ar-blue)"/>
+<rect x="1029.6" y="391.0" width="200.8" height="30" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/><text x="1130.0" y="411.4" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#1d4ed8">intent_vec [1,512]</text>
+<path d="M1590,364 L1590,406 L1420,406 L1420,486" fill="none" stroke="#7c3aed" stroke-width="3.2" marker-end="url(#ar-purple)"/>
+<rect x="1428.6" y="391.0" width="152.8" height="30" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/><text x="1505.0" y="411.4" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#5b21b6">32-Slot Query</text>
+<path d="M1850,486 L1850,406 L1760,406 L1760,364" fill="none" stroke="#dc2626" stroke-width="3.2" stroke-dasharray="8,5" marker-end="url(#ar-red)"/>
+<rect x="1742.3" y="391.0" width="187.3" height="30" rx="8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/><text x="1836.0" y="411.4" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="700" fill="#b91c1c">卡死 / 選單喚醒 S2</text>
+<rect x="28" y="952" width="2064" height="284" rx="18" fill="#fefce8" stroke="#eab308" stroke-width="2.8"/>
+<text x="52" y="990" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="22" font-weight="800" fill="#a16207">LANE 3 · PS5 DualSense 60Hz 實機閉環執行 ＋ V3 Offline RL / DAgger 持續進化飛輪</text>
+<g filter="url(#sh)">
+<rect x="52" y="1012" width="620" height="200" rx="16" fill="#fef9c3" stroke="#ca8a04" stroke-width="3"/>
+<text x="72" y="1050" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#713f12">8. PS5 60Hz DualSense 注入 ＋ P0 真人接管</text>
+<rect x="566.0" y="1026" width="90.0" height="28" rx="14" fill="#ca8a04"/><text x="611.0" y="1045" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">60 Hz</text>
+<text x="72" y="1084" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 零延遲輸出 6 類比軸 [LX,LY,RX,RY,R2,L2] + 10 數位按鍵</text>
+<text x="72" y="1114" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• P0 硬體優先權：觸動實體手把即時 100% 接管控制權</text>
+<text x="72" y="1144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 真人糾正片段自動標記 humanTakeover=true 寫入黃金池</text>
+<text x="72" y="1174" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 防止誤跳車、爬車斗與無效鏡頭旋轉進入控制指令</text>
+</g>
+<g filter="url(#sh)">
+<rect x="762" y="1012" width="620" height="200" rx="16" fill="#fef9c3" stroke="#ca8a04" stroke-width="3"/>
+<text x="782" y="1050" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#713f12">9. 雙軌潔淨錄影 &amp; Rollout 遙測審計器</text>
+<rect x="1253.8" y="1026" width="112.2" height="28" rx="14" fill="#a16207"/><text x="1309.9" y="1045" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">Raw + HUD</text>
+<text x="782" y="1084" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 嚴格分離：raw_clean.mp4 (訓練零疊字) + live_hud.mp4 (觀測)</text>
+<text x="782" y="1114" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 逐幀落盤 rollout.jsonl：紀錄 OOD 驚訝度、信心值與 FSM 狀態</text>
+<text x="782" y="1144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 自動標定低信心、急煞、破卡死與 CamPose 俯視恢復窗口</text>
+<text x="782" y="1174" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 內建像素位移與健康度檢查，杜絕 2 小時無效卡死空轉</text>
+</g>
+<g filter="url(#sh)">
+<rect x="1472" y="1012" width="596" height="200" rx="16" fill="#fee2e2" stroke="#dc2626" stroke-width="3"/>
+<text x="1492" y="1050" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="800" fill="#7f1d1d">10. V3 離線強化學習 (AWR) &amp; 反事實訓練飛輪</text>
+<rect x="1962.0" y="1026" width="90.0" height="28" rx="14" fill="#dc2626"/><text x="2007.0" y="1045" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ffffff">GCP L4</text>
+<text x="1492" y="1084" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• 125,403 幀統一 4-Teacher 快取 (含 Water / Depth-L / CamPose)</text>
+<text x="1492" y="1114" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• Frozen SharedLatentDecoderV3 像素流形反傳 + 2-Step 自迴歸</text>
+<text x="1492" y="1144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• Counterfactual Action-Sensitivity Margin 強制因果動作敏感度</text>
+<text x="1492" y="1174" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="500" fill="#1e293b">• DAgger-AWR 優勢加權：放大接管／救援，清零卡死／壞迴路</text>
+</g>
+<path d="M1828,878 L1828,926 L14,926 L14,1112 L52,1112" fill="none" stroke="#0f172a" stroke-width="3.6" marker-end="url(#ar-slate)"/>
+<rect x="851.6" y="911.0" width="416.8" height="30" rx="8" fill="#ffffff" stroke="#0f172a" stroke-width="1.8"/><text x="1060.0" y="931.8" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="700" fill="#0f172a">最終 16-DoF 手把指令 (60Hz DualSense)</text>
+<line x1="672" y1="1112" x2="762" y2="1112" stroke="#ca8a04" stroke-width="3.5" marker-end="url(#ar-amber)"/>
+<rect x="681.0" y="1097.0" width="72.0" height="30" rx="8" fill="#ffffff" stroke="#ca8a04" stroke-width="1.8"/><text x="717.0" y="1117.4" text-anchor="middle" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="700" fill="#854d0e">遙測</text>
+<line x1="1382" y1="1112" x2="1472" y2="1112" stroke="#dc2626" stroke-width="3.5" marker-end="url(#ar-red)"/>
+<rect x="1391.0" y="1097.0" width="72.0" height="30" rx="8" fill="#ffffff" stroke="#dc2626" stroke-width="1.8"/><text x="1427.0" y="1117.4" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15" font-weight="700" fill="#b91c1c">AWR</text>
+</svg>

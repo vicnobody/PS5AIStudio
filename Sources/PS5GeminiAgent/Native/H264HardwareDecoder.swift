@@ -1725,6 +1725,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
         let purePursuitTangentDeg = ppRes.tangentHeadingDeg
         let purePursuitCurvatureDeg = ppRes.curvatureAheadDeg
         let purePursuitArrowDeg = ppRes.arrowHeadingDeg
+        let purePursuitArrowDetected = ppRes.arrowDetected
         let purePursuitLookaheadM = ppRes.lookaheadDistM
         let roadOpenL = rmRes.openL
         let roadOpenC = rmRes.openC
@@ -1878,6 +1879,7 @@ public final class H264HardwareDecoder: @unchecked Sendable {
             purePursuitTangentDeg: purePursuitTangentDeg,
             purePursuitCurvatureDeg: purePursuitCurvatureDeg,
             purePursuitArrowDeg: purePursuitArrowDeg,
+            purePursuitArrowDetected: purePursuitArrowDetected,
             purePursuitLookaheadM: purePursuitLookaheadM,
             roadOpenL: roadOpenL,
             roadOpenC: roadOpenC,

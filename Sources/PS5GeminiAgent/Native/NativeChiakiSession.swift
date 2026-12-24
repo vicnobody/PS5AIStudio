@@ -21,7 +21,20 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var consoleName: String
     @Published public var availableSkills: [GameSkill]
     @Published public var selectedSkillID: String
-    @Published public var resolutionPreset: Int = 2 // 2=540p (default for fast local vision), 3=720p
+    @Published public var resolutionPreset: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "ps5_stream_resolution_preset")
+        return (1...4).contains(saved) ? saved : 2
+    }() // 1=360p, 2=540p (default for fast local vision), 3=720p, 4=1080p
+
+    public static func resolutionPresetLabel(_ preset: Int) -> String {
+        switch preset {
+        case 1: return "360p"
+        case 2: return "540p"
+        case 3: return "720p"
+        case 4: return "1080p"
+        default: return "540p"
+        }
+    }
 
     // 4-Tier Hierarchy:
     // Long-Term (User) > Short-Term (User) > Micro-Goal (Agent Thinking auto, never violates Short-Term) > Actions (Jev)
@@ -33,16 +46,18 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var pendingProposal: AIProposal?
     @Published public var isRequestingAdvice: Bool = false
 
-    /// Simplified 3-mode engine preset (default: Pure Local integrating Swift S0 + Local Jev + Local VLM).
-    @Published public var enginePreset: StudioEnginePreset = .pureLocal
+    /// Simplified 4-mode engine preset (default: Pure Local integrating Swift S0 + Local Jev + Local VLM).
+    @Published public var enginePreset: StudioEnginePreset = .localWorldModelV2
     public enum AIExecutionProfile: String, Equatable, Sendable {
         case localOnly
+        case localWorldModelV2
         case localPlusCloud
         case cloudJevAndFlash
     }
     public var aiExecutionProfile: AIExecutionProfile {
         switch enginePreset {
         case .pureLocal: return .localOnly
+        case .localWorldModelV2: return .localWorldModelV2
         case .localPlusCloud: return .localPlusCloud
         case .cloudJevFlash: return .cloudJevAndFlash
         }
@@ -116,6 +131,54 @@ public final class NativePS5StudioModel: ObservableObject {
     private var carTrappedTracker = CarTrappedCompoundTracker()
     private var drivingGPSBurnoutTracker = DrivingGPSBurnoutTracker()
     private let cleanSellCarController = CleanSellCarController()
+    public let worldModelS0Driver = WorldModelS0Driver()
+    @Published public var lastWorldModelDriverOutput: WorldModelS0Driver.Output = .empty
+    // Standalone V3 Local ML World-Model pipeline (100% isolated from .pureLocal & V1 WorldModelS0Driver)
+    public let worldModelV22 = WorldModelV22Pipeline()
+    @Published public var v22Output: V22PipelineOutput = .empty
+    @Published public var v22GoalText: String = "steal_and_sell_car"
+    @Published public var isV22RolloutRecording: Bool = false
+    @Published public var v22RecordedFrameCount: Int = 0
+    @Published public var v22LastRunPath: String = ""
+    @Published public var v22LastSummary: V22RolloutSummary? = nil
+    @Published public var v22StatusText: String = "⚪ 待命（切換至 V3 模式自動載入）"
+    @Published public var v22DepthPreview: CGImage? = nil
+    @Published public var v22SemSegPreview: CGImage? = nil
+    // V3 Single Chain-of-Thought Purity & Anti-Regression Switches (synced with GET/POST /api/v22/config)
+    @Published public var v3VLMAssistEnabled: Bool = true {
+        didSet { worldModelV22.vlmAssistEnabled = v3VLMAssistEnabled }
+    }
+    @Published public var v3VLMMapAndSellOnly: Bool = true {
+        didSet { worldModelV22.vlmMapAndSellOnly = v3VLMMapAndSellOnly }
+    }
+    @Published public var v3IntentStageLockEnabled: Bool = true {
+        didSet { worldModelV22.intentStageLockEnabled = v3IntentStageLockEnabled }
+    }
+    // Item 1 (Pause-to-Plan) & Item 3 (Top-Down 45° RY Polarity Switch)
+    // Default Pause-to-Plan OFF for instant live driving startup (user can toggle ON anytime in Dashboard!)
+    @Published public var v22PausePlanEnabled: Bool = false
+    @Published public var v22PausePlanPhase: V22PauseToPlanPhase = .idle
+    @Published public var v22PausePlanGoalPrompt: String = V22PausePlanStep.defaultGoalPrompt
+    @Published public var v22PausePlanSteps: [V22PausePlanStep] = V22PausePlanStep.defaultSteps(for: V22PausePlanStep.defaultGoalPrompt)
+    @Published public var v22InvertCameraPitchY: Bool = false {
+        didSet {
+            worldModelV22.setInvertCameraPitchY(v22InvertCameraPitchY)
+        }
+    }
+    @Published public var v22RuleEntries: [V22RuleStatusEntry] = []
+    /// Lightweight ~3Hz pure-CPU (`usesCPUOnly = true`, 0% GPU) OCR feed for V3 Stage 3 QTE / Stage 6 Pay 'n' Spray sell menu.
+    @Published public var v3LiveOCRLines: [String] = []
+    @Published public var v3LiveOCRQTEType: String = "none"
+    private var v3LiveOCRLoopTask: Task<Void, Never>? = nil
+    private var v22PausePlanTask: Task<Void, Never>? = nil
+    private var v22LastUISyncAt: TimeInterval = 0
+    // On-demand GPU MLX VLM assist for V3 (0% GPU normally; wakes ONLY on `needsVLMMenuAssist` or 2x ruleLoopBreaker!)
+    @Published public var v22VLMAssistInFlight: Bool = false
+    private var v22VLMOverrideButtonMask: UInt32 = 0
+    private var v22VLMOverrideKeyName: String = ""
+    private var v22VLMOverrideUntilTs: TimeInterval = 0
+    private var v22PrevS1WasInVehicle: Bool = false
+    private var v22LastAutoR3RecenterAt: TimeInterval = 0
     private let fastLoopGridDriver = OccupancyGridDriver(maxSpeedKmh: 150.0)
     @Published public var lastOccupancyGridDriverOutput: OccupancyGridDriver.Output? = nil
     @Published public var liveBEVLocalPlan: DrivingCVCore.BEVLocalPlan = .empty
@@ -272,7 +335,7 @@ public final class NativePS5StudioModel: ObservableObject {
         switch enginePreset {
         case .pureLocal, .localPlusCloud:
             return true
-        case .cloudJevFlash:
+        case .cloudJevFlash, .localWorldModelV2:
             return false
         }
     }
@@ -285,6 +348,8 @@ public final class NativePS5StudioModel: ObservableObject {
         switch enginePreset {
         case .pureLocal:
             return isLocalMetaVLMEnabled ? trimmed : nil
+        case .localWorldModelV2:
+            return nil
         case .localPlusCloud, .cloudJevFlash:
             return isMetaAgentEnabled ? trimmed : nil
         }
@@ -394,6 +459,189 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var isMiniTraceExpanded: Bool = true
     @Published public var isTraceDebuggerOpen: Bool = false
     @Published public var isManualTracePaused: Bool = false
+    private var webComputeProfilingLeaseUntil: TimeInterval = 0
+    private let v22InferQueue = DispatchQueue(label: "ps5.v22.infer", qos: .userInteractive)
+    private final class V22EventFrameGate: @unchecked Sendable {
+        let lock = NSLock()
+        var handlerAttached: Bool = false
+        var latestSeq: UInt64 = 0
+        var latestPB: CVPixelBuffer? = nil
+        var lastDispatchedSeq: UInt64 = 0
+        var inFlight: Bool = false
+        var autoRunActive: Bool = false
+        var passivePreviewOnly: Bool = false
+        var projDir: String = ""
+        var explicitQTE: String = ""
+        var latestMinimapVisible: Bool = false
+        var mapSearchRunning: Bool = false
+        var payNSpraySellMenu: Bool = false
+        var isKeyClonerDoorMenu: Bool = false
+        var isLockedDoorPrompt: Bool = false
+        var isHoodOrTrunkPrompt: Bool = false
+        var isPassengerSeatPrompt: Bool = false
+    }
+    private let v22FrameGate = V22EventFrameGate()
+
+    private func attachV22H264FrameHandler(force: Bool = false) {
+        let alreadyAttached = v22FrameGate.lock.withLock { () -> Bool in
+            if !force && v22FrameGate.handlerAttached { return true }
+            v22FrameGate.handlerAttached = true
+            return false
+        }
+        guard !alreadyAttached else { return }
+        let gate = v22FrameGate
+        let dec = decoder
+        let wmRef = worldModelV22
+        let profRef = computeProfiler
+        let queueRef = v22InferQueue
+        decoder.setDecodedPixelBufferHandler { pb in
+            gate.lock.withLock {
+                gate.latestSeq &+= 1
+                gate.latestPB = pb
+            }
+            Self.kickV22EventInference(gate: gate, decoder: dec, wm: wmRef, profiler: profRef, queue: queueRef)
+        }
+    }
+
+    private func detachV22H264FrameHandler() {
+        let wasAttached = v22FrameGate.lock.withLock { () -> Bool in
+            v22FrameGate.autoRunActive = false
+            v22FrameGate.latestPB = nil
+            if !v22FrameGate.handlerAttached { return false }
+            v22FrameGate.handlerAttached = false
+            return true
+        }
+        if wasAttached {
+            decoder.setDecodedPixelBufferHandler(nil)
+        }
+    }
+
+    nonisolated private static func kickV22EventInference(
+        gate: V22EventFrameGate,
+        decoder dec: H264HardwareDecoder,
+        wm wmRef: WorldModelV22Pipeline,
+        profiler profRef: ComputeTimelineProfiler,
+        queue queueRef: DispatchQueue
+    ) {
+        let shouldStart: Bool = gate.lock.withLock {
+            guard gate.autoRunActive, !gate.inFlight, gate.latestPB != nil, gate.latestSeq != gate.lastDispatchedSeq else {
+                return false
+            }
+            gate.inFlight = true
+            return true
+        }
+        guard shouldStart else { return }
+        queueRef.async {
+            while true {
+                let job: (pb: CVPixelBuffer, seq: UInt64, passive: Bool, projDir: String, explicitQTE: String, mapSearchRunning: Bool, payNSpraySellMenu: Bool, isKeyClonerDoorMenu: Bool, isLockedDoorPrompt: Bool, isHoodOrTrunkPrompt: Bool, isPassengerSeatPrompt: Bool)? = gate.lock.withLock {
+                    guard gate.autoRunActive, let pb = gate.latestPB, gate.latestSeq != gate.lastDispatchedSeq else {
+                        gate.inFlight = false
+                        return nil
+                    }
+                    let seq = gate.latestSeq
+                    gate.lastDispatchedSeq = seq
+                    return (
+                        pb, seq, gate.passivePreviewOnly, gate.projDir, gate.explicitQTE,
+                        gate.mapSearchRunning, gate.payNSpraySellMenu,
+                        gate.isKeyClonerDoorMenu, gate.isLockedDoorPrompt,
+                        gate.isHoodOrTrunkPrompt, gate.isPassengerSeatPrompt
+                    )
+                }
+                guard let job else { break }
+
+                let nowTs = Date().timeIntervalSinceReferenceDate
+                let liveCV = dec.latestDirectCV()
+                // Strictly rely ONLY on genuine minimap interior signals (white player arrow OR GPS route line)!
+                // Do NOT trust `compassHeadingDeg`/`compassCardinal` (white UI text like "8/9" or grass glare fakes them!).
+                let minimapVisible = liveCV.purePursuitArrowDetected || liveCV.gpsDetected
+                gate.lock.withLock { gate.latestMinimapVisible = minimapVisible }
+                let detectedQTE: String = {
+                    if job.explicitQTE != "none" && !job.explicitQTE.isEmpty {
+                        if job.explicitQTE == "key_cloner" && job.isKeyClonerDoorMenu {
+                            return ""
+                        }
+                        return job.explicitQTE
+                    }
+                    if liveCV.squarePinkRatio >= 0.008 {
+                        return "mash_square"
+                    }
+                    if liveCV.redGlowRatio > 0.015 {
+                        return "lockpick_r"
+                    }
+                    return ""
+                }()
+                let cvPausedMenu = !minimapVisible && liveCV.isSlowMoDesaturated && liveCV.pixelDiff < 0.001
+                let liveNavSteer: Double? = {
+                    if liveCV.purePursuitDetected {
+                        return max(-1.0, min(1.0, liveCV.purePursuitSteer))
+                    }
+                    if liveCV.gpsDetected {
+                        return max(-1.0, min(1.0, liveCV.nearOffset * 0.72 + liveCV.farOffset * 0.28))
+                    }
+                    return nil
+                }()
+                let hasMarkedSpray = wmRef.isSprayShopMarked(nowTs: nowTs)
+                let ruleHints = V22RuleHints(
+                    redGlowRatio: liveCV.redGlowRatio,
+                    activeQTEType: detectedQTE,
+                    minimapVisible: minimapVisible,
+                    cvIsPausedMenu: cvPausedMenu,
+                    gpsDetected: liveCV.purePursuitDetected || liveCV.gpsDetected,
+                    navSteer: liveNavSteer,
+                    hasMarkedSprayShop: hasMarkedSpray,
+                    isMapSearchRunning: job.mapSearchRunning,
+                    isPayNSpraySellMenu: job.payNSpraySellMenu,
+                    isKeyClonerDoorMenu: job.isKeyClonerDoorMenu,
+                    isLockedDoorPrompt: job.isLockedDoorPrompt,
+                    isHoodOrTrunkPrompt: job.isHoodOrTrunkPrompt,
+                    isPassengerSeatPrompt: job.isPassengerSeatPrompt
+                )
+
+                let stepT0 = CFAbsoluteTimeGetCurrent()
+                let stepOut = wmRef.step(
+                    pixelBuffer: job.pb,
+                    nowTs: nowTs,
+                    navHint: liveNavSteer,
+                    humanTakeover: job.passive,
+                    projectDir: job.projDir,
+                    ruleHints: ruleHints,
+                    frameId: job.seq
+                )
+                let stepWallMs = (CFAbsoluteTimeGetCurrent() - stepT0) * 1000.0
+                if stepOut.valid {
+                    let visMs = max(0.4, stepOut.s1.visionMs)
+                    let wmMs = max(0.3, stepOut.s0.wmMs)
+                    let cpuPostMs = max(0.4, min(25.0, stepWallMs - (visMs + wmMs)))
+                    profRef.record(lane: "ANE", task: "V3 Vision", durationMs: visMs)
+                    profRef.record(lane: "ANE", task: "V3 WorldModel", durationMs: wmMs)
+                    profRef.record(lane: "CPU", task: "V3 S0+FSM", durationMs: cpuPostMs)
+                    profRef.tickBlock("v22_vision")
+                    profRef.tickBlock("v22_s1")
+                    profRef.tickBlock("v22_s2")
+                    profRef.tickBlock("v22_wm")
+                    profRef.tickBlock("v22_fsm")
+                    profRef.tickBlock("arbiter")
+                    if stepOut.s1.qte != .none { profRef.tickBlock("v22_qte") }
+                    if stepOut.safetyBrakeActive { profRef.tickBlock("v22_brake") }
+                    if stepOut.needsVLMMenuAssist { profRef.tickBlock("v22_vlm") }
+                    if stepOut.s1.state == .inVehicle {
+                        profRef.tickBlock("br_driving")
+                    } else {
+                        profRef.tickBlock("br_onfoot")
+                    }
+                }
+            }
+        }
+    }
+
+    public func touchWebComputeProfilingLease(seconds: Double = 20.0) {
+        let now = Date().timeIntervalSinceReferenceDate
+        let wasExpired = (now >= webComputeProfilingLeaseUntil)
+        webComputeProfilingLeaseUntil = max(webComputeProfilingLeaseUntil, now + seconds)
+        if wasExpired || !computeProfiler.isProfilingEnabled() {
+            syncTraceProfilingState()
+        }
+    }
 
     public func setMiniTraceExpanded(_ expanded: Bool) {
         isMiniTraceExpanded = expanded
@@ -411,7 +659,9 @@ public final class NativePS5StudioModel: ObservableObject {
     }
 
     public func syncTraceProfilingState() {
-        let shouldProfile = !isManualTracePaused && (isMiniTraceExpanded || isTraceDebuggerOpen)
+        let webLeaseActive = Date().timeIntervalSinceReferenceDate < webComputeProfilingLeaseUntil
+        let v22Live = (enginePreset == .localWorldModelV2 && isConnected)
+        let shouldProfile = !isManualTracePaused && (isMiniTraceExpanded || isTraceDebuggerOpen || webLeaseActive || v22Live)
         computeProfiler.setProfilingEnabled(shouldProfile, clearHistory: false)
         if shouldProfile {
             resourceSampler.start(model: self)
@@ -546,22 +796,24 @@ public final class NativePS5StudioModel: ObservableObject {
         return VehicleSafetyGate.evaluate(gi)
     }
 
-    @Published public var fsdLiveHUDEnabled: Bool = true
+    @Published public var fsdLiveHUDEnabled: Bool = false
 
     public func setFSDLiveHUDEnabled(_ enabled: Bool) {
         if fsdLiveHUDEnabled == enabled { return }
         fsdLiveHUDEnabled = enabled
         if enabled {
             decoder.setAIExtractionEnabled(true)
-            anePerceptor.ensureModelsLoadedAsync(
-                loadDepth: moduleToggles.enableDepthAnything,
-                loadYolo: moduleToggles.enableYOLO
-            ) { [weak self] in
-                Task { @MainActor in self?.refreshLocalModelStatus() }
-            }
-            if aneLoopTask == nil {
-                aneLoopTask = Task { [weak self] in
-                    await self?.runANEPerceptionLoop()
+            if enginePreset != .localWorldModelV2 {
+                anePerceptor.ensureModelsLoadedAsync(
+                    loadDepth: moduleToggles.enableDepthAnything,
+                    loadYolo: moduleToggles.enableYOLO
+                ) { [weak self] in
+                    Task { @MainActor in self?.refreshLocalModelStatus() }
+                }
+                if aneLoopTask == nil {
+                    aneLoopTask = Task { [weak self] in
+                        await self?.runANEPerceptionLoop()
+                    }
                 }
             }
         } else if !isAIRunning && !isRecordingEpisode && !isShadowPredictionEnabled && !isHumanTakingOver && !physicalControllerConnected {
@@ -790,6 +1042,7 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var physicalControllerConnected: Bool = false
     @Published public var physicalControllerName: String = ""
     @Published public var isHumanTakingOver: Bool = false
+    @Published public var isPureTrainingMode: Bool = false
     @Published public var isRecordingEpisode: Bool = false
     @Published public var recordingFrameCount: Int = 0
     @Published public var recordingDurationSeconds: Double = 0.0
@@ -983,6 +1236,10 @@ public final class NativePS5StudioModel: ObservableObject {
     private var cameraRecoveryUntil: TimeInterval = 0
     private var manualButtonActiveUntil: TimeInterval = 0
     private var autoRecenterR3Until: TimeInterval = 0
+    @Published public var liveTailLockActive: Bool = false
+    @Published public var liveTailLockRx: Int16 = 0
+    @Published public var liveMinimapArrowDeg: Double = 0.0
+    @Published public var liveMinimapArrowDetected: Bool = false
     private var faultInjectedWantedUntil: TimeInterval = 0
     private var faultInjectedWantedStars: Int = 0
     private var faultInjectedPoliceCentroidX: Double = 0
@@ -1131,6 +1388,9 @@ public final class NativePS5StudioModel: ObservableObject {
 
         // Start 60Hz DualSense polling immediately so Bluetooth/USB controller status & HUD highlight work right away
         self.start60HzControllerLoop()
+
+        // Default startup engine preset: Local ML World Model (V2.2) with Steal-to-Sell-Car Harness ready
+        self.applyEnginePreset(.localWorldModelV2)
     }
 
     public func discoverPS5OnLAN(silent: Bool = false) {
@@ -1166,9 +1426,13 @@ public final class NativePS5StudioModel: ObservableObject {
     }
 
     public func applyEnginePreset(_ preset: StudioEnginePreset) {
+        if preset != .localWorldModelV2 {
+            detachV22H264FrameHandler()
+        }
         enginePreset = preset
         switch preset {
         case .pureLocal:
+            stopV3LightweightCPUTextLoop()
             model = "local-vlm-menu-only"
             isMetaAgentEnabled = false
             cloudActionChunkLoopTask?.cancel()
@@ -1196,7 +1460,44 @@ public final class NativePS5StudioModel: ObservableObject {
             statusMessage = isLocalMetaVLMEnabled
                 ? "🏠 已切換為「1. 精簡純本地」模式（Swift S0 + 統一 BEV + 選單專屬 VLM，零雲端費用）"
                 : "🏠 已切換為「1. 精簡純本地」模式（Swift S0 + 統一 BEV，零雲端費用）"
+        case .localWorldModelV2:
+            model = "local-world-model-v2"
+            isMetaAgentEnabled = false
+            cloudActionChunkLoopTask?.cancel()
+            cloudActionChunkLoopTask = nil
+            metaAgentLoopTask?.cancel()
+            metaAgentLoopTask = nil
+            localMetaVLMLoopTask?.cancel()
+            localMetaVLMLoopTask = nil
+            visionLoopTask?.cancel()
+            visionLoopTask = nil
+            system2LoopTask?.cancel()
+            system2LoopTask = nil
+            aiLoopTask?.cancel()
+            aiLoopTask = nil
+            aneLoopTask?.cancel()
+            aneLoopTask = nil
+            // Unload legacy Depth/YOLO/CLIP so Apple M4 ANE is 100% dedicated to V3 (8.199M · 5.45ms · 0% Metal GPU)
+            anePerceptor.unloadModels()
+            worldModelV22.resetSession()
+            worldModelV22.ensureLoadedAsync(projectDir: resolvedProjectDir())
+            attachV22H264FrameHandler()
+            startV3LightweightCPUTextLoop()
+            v22GoalText = worldModelV22.currentGoalText
+            v22StatusText = worldModelV22.statusSummary
+            activeRoute = "local_world_model_v2"
+            currentDecisionSource = "🧠 本地 ML 世界模型 V3 就緒（8.199M · 5.45ms · RoPE+32Mem · 0% GPU）"
+            statusMessage = "🧠 已切換為「2. 本地 ML 世界模型 (V3)」模式（8.199M · 5.45ms · RoPE+32Mem • 零雲端 • ANE 專屬）"
+            Task { @MainActor [weak self] in
+                for _ in 0..<20 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard let self else { return }
+                    self.v22StatusText = self.worldModelV22.statusSummary
+                    if self.worldModelV22.isLoaded || self.worldModelV22.loadError != nil { break }
+                }
+            }
         case .localPlusCloud:
+            stopV3LightweightCPUTextLoop()
             model = "local-vlm-menu-only"
             cloudActionChunkLoopTask?.cancel()
             cloudActionChunkLoopTask = nil
@@ -1223,6 +1524,7 @@ public final class NativePS5StudioModel: ObservableObject {
             }
             statusMessage = "⚡ 已切換為「2. 本地 + 雲端（糾錯）」模式（雲端上限每 \(Int(cloudMinIntervalSeconds))s 審計一次）"
         case .cloudJevFlash:
+            stopV3LightweightCPUTextLoop()
             model = "gemini-decision-2"
             isMetaAgentEnabled = true
             localMetaVLMLoopTask?.cancel()
@@ -1234,6 +1536,116 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
             }
             statusMessage = "☁️ 已切換為「3. 純雲端 Gemini Decision 2 + Flash 直控按鍵」（已停用本地 S1/S2 釋放記憶體）"
+        }
+    }
+
+    // MARK: - Standalone V3 Local ML World-Model Controls
+
+    public func setV3PipelineConfig(
+        vlmAssistEnabled: Bool? = nil,
+        vlmMapAndSellOnly: Bool? = nil,
+        intentStageLockEnabled: Bool? = nil,
+        invertCameraPitchY: Bool? = nil
+    ) {
+        if let v = vlmAssistEnabled { v3VLMAssistEnabled = v }
+        if let v = vlmMapAndSellOnly { v3VLMMapAndSellOnly = v }
+        if let v = intentStageLockEnabled { v3IntentStageLockEnabled = v }
+        if let v = invertCameraPitchY { v22InvertCameraPitchY = v }
+        worldModelV22.updateConfig(
+            vlmAssistEnabled: vlmAssistEnabled,
+            vlmMapAndSellOnly: vlmMapAndSellOnly,
+            intentStageLockEnabled: intentStageLockEnabled,
+            invertCameraPitchY: invertCameraPitchY
+        )
+        if !worldModelV22.vlmAssistEnabled {
+            localMetaVLMStatus = "🔇 已關閉（V3 單一思維鏈純 ANE · 0% GPU）"
+        } else if worldModelV22.vlmMapAndSellOnly {
+            localMetaVLMStatus = "💤 休眠中（V3 僅地圖/賣車按需喚醒 · 0% GPU）"
+        }
+        appendTimeline(
+            source: "⚙️ V3 配置",
+            detail: "vlmAssist=\(worldModelV22.vlmAssistEnabled) mapSellOnly=\(worldModelV22.vlmMapAndSellOnly) stageLock=\(worldModelV22.intentStageLockEnabled)"
+        )
+    }
+
+    public func setV22Goal(_ goal: String) {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = trimmed.isEmpty ? "find_car_and_cruise" : trimmed
+        worldModelV22.setGoal(effective)
+        v22GoalText = worldModelV22.currentGoalText
+        v22StatusText = worldModelV22.statusSummary
+        let snap = worldModelV22.planner.snapshot()
+        statusMessage = "🎯 V3 目標已設為「\(snap.goalText)」（意圖鏈：\(snap.chain.map(\.titleZh).joined(separator: " → "))）"
+        appendTimeline(source: "🧠 V3 S2目標", detail: "\(snap.goalText) [\(snap.presetKey)] → \(snap.activeNode.titleZh)")
+    }
+
+    public func setV22RuleMode(ruleId: String, mode: V22RuleMode) {
+        if worldModelV22.ruleEngine.setMode(ruleId: ruleId, mode: mode) {
+            v22RuleEntries = worldModelV22.ruleEngine.statusEntries()
+            appendTimeline(source: "🧩 規則開關", detail: "\(ruleId) → \(mode.shortLabel)")
+        }
+    }
+
+    public func resetV22RuleStats() {
+        worldModelV22.ruleEngine.resetStats()
+        v22RuleEntries = worldModelV22.ruleEngine.statusEntries()
+    }
+
+    @discardableResult
+    public func startV22RolloutRecording() -> String? {
+        if worldModelV22.isRecordingRollout, let existing = worldModelV22.currentRunFolderPath {
+            isV22RolloutRecording = true
+            v22LastRunPath = existing
+            return existing
+        }
+        decoder.setAIExtractionEnabled(true)
+        worldModelV22.ensureLoadedAsync(projectDir: resolvedProjectDir())
+        do {
+            let runDir = try worldModelV22.startRolloutRecording(projectDir: resolvedProjectDir())
+            isV22RolloutRecording = true
+            v22RecordedFrameCount = 0
+            v22LastRunPath = runDir
+            errorMessage = nil
+            statusMessage = "⏺ V3 實機試跑錄影＋RL 資料收集中：\(URL(fileURLWithPath: runDir).lastPathComponent)"
+            appendTimeline(source: "⏺ V3 錄影開始", detail: runDir)
+            return runDir
+        } catch {
+            isV22RolloutRecording = false
+            errorMessage = "無法啟動 V3 錄影：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func stopV22RolloutRecording() async -> V22RolloutSummary? {
+        let summary = await worldModelV22.stopRolloutRecording()
+        isV22RolloutRecording = false
+        if let s = summary {
+            v22LastSummary = s
+            v22LastRunPath = s.folderPath
+            v22RecordedFrameCount = s.frameCount
+            statusMessage = String(
+                format: "✅ V3 錄影已儲存：%d 幀 (%.1fs • ANE %.1fms • 人工接管 %d 幀) → %@",
+                s.frameCount, s.durationSeconds, s.meanAneMs, s.humanTakeoverFrames,
+                URL(fileURLWithPath: s.folderPath).lastPathComponent
+            )
+            appendTimeline(source: "⏹ V3 錄影完成", detail: "\(s.frameCount)幀 • \(s.videoPath)")
+        } else {
+            statusMessage = "⏹ V3 錄影已停止"
+        }
+        if !isAIRunning && !isRecordingEpisode && !fsdLiveHUDEnabled {
+            decoder.setAIExtractionEnabled(false)
+        }
+        return summary
+    }
+
+    public func toggleV22RolloutRecording() {
+        if isV22RolloutRecording || worldModelV22.isRecordingRollout {
+            Task { @MainActor [weak self] in
+                _ = await self?.stopV22RolloutRecording()
+            }
+        } else {
+            _ = startV22RolloutRecording()
         }
     }
 
@@ -1317,11 +1729,21 @@ public final class NativePS5StudioModel: ObservableObject {
     }
 
     public func applyResolutionChange(_ newPreset: Int) {
-        guard newPreset != resolutionPreset else { return }
-        resolutionPreset = newPreset
+        let clamped = max(1, min(4, newPreset))
+        guard clamped != resolutionPreset else { return }
+        resolutionPreset = clamped
+        UserDefaults.standard.set(clamped, forKey: "ps5_stream_resolution_preset")
+        let label = Self.resolutionPresetLabel(clamped)
         if isConnected || isConnecting {
             disconnect()
-            connect()
+            statusMessage = "🔄 切換串流解析度至 \(label)（60 FPS）重新連線中..."
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                guard let self, !self.isConnected, !self.isConnecting else { return }
+                self.connect(autoWake: false)
+            }
+        } else {
+            statusMessage = "📺 串流解析度已設為 \(label)（下次連線生效）"
         }
     }
 
@@ -1404,7 +1826,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
         isConnecting = true
         errorMessage = nil
-        let presetLabel = resolutionPreset == 2 ? "540p" : "720p"
+        let presetLabel = Self.resolutionPresetLabel(resolutionPreset)
         statusMessage = "⚡ 正在喚醒並直連 \(creds.nickname) (\(hostIP)) • \(presetLabel) 60 FPS..."
         decoder.reset()
 
@@ -1434,7 +1856,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         regC,
                         morningPtr,
                         creds.isPS5,
-                        Int32(resolutionPreset), // 2=540p, 3=720p
+                        Int32(resolutionPreset), // 1=360p, 2=540p, 3=720p, 4=1080p
                         60,                      // 60 FPS
                         videoCallback,
                         eventCallback,
@@ -1787,7 +2209,9 @@ public final class NativePS5StudioModel: ObservableObject {
                         isInWater: self.cleanSellCarController.lastIsInWater,
                         ladderDetected: self.cleanSellCarController.lastLadderDetected,
                         squareQTEActive: self.cleanSellCarController.lastSquareQTEActive || (self.isQTEActive && self.activeQTEType == "mash_square"),
-                        squarePinkRatio: cvSnap.squarePinkRatio
+                        squarePinkRatio: cvSnap.squarePinkRatio,
+                        enableBEVFeedback: self.moduleToggles.enableBEVFeedback,
+                        depthBins15: aneSnap.depthBins15
                     )
                     self.proofRecorder.append(cgImage: cg, overlay: overlay)
                 }
@@ -2092,12 +2516,22 @@ public final class NativePS5StudioModel: ObservableObject {
 
     public func saveModuleToggles() {
         ModuleToggleStore.save(moduleToggles, projectDir: resolvedProjectDir())
+        if moduleToggles.enableWorldModelDriving {
+            worldModelS0Driver.ensureLoadedAsync(projectDir: resolvedProjectDir())
+        }
+    }
+
+    public func preloadWorldModelDriver() {
+        worldModelS0Driver.ensureLoadedAsync(projectDir: resolvedProjectDir())
     }
 
     public func updateModuleToggles(_ patch: [String: Bool]) {
         guard !patch.isEmpty else { return }
         moduleToggles.apply(patch)
         ModuleToggleStore.save(moduleToggles, projectDir: resolvedProjectDir())
+        if moduleToggles.enableWorldModelDriving {
+            worldModelS0Driver.ensureLoadedAsync(projectDir: resolvedProjectDir())
+        }
         let summary = patch.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value ? "ON" : "OFF")" }.joined(separator: ", ")
         appendTimeline(source: "🎛️ 模組開關", detail: summary)
     }
@@ -2108,8 +2542,57 @@ public final class NativePS5StudioModel: ObservableObject {
         appendTimeline(source: "🎛️ 模組預設", detail: "已套用預設：\(name)")
     }
 
-    public func startAI() {
+    public func startAI(skipPauseToPlan: Bool = false, preserveIntentStage: Bool = false) {
         guard !isAIRunning else { return }
+        if enginePreset == .localWorldModelV2 {
+            needsAITuningAttention = false
+            errorMessage = nil
+            if !isConnected && !isConnecting {
+                connect()
+            }
+            isAIRunning = true
+            decoder.setAIExtractionEnabled(true)
+            aiLoopTask?.cancel(); aiLoopTask = nil
+            visionLoopTask?.cancel(); visionLoopTask = nil
+            aneLoopTask?.cancel(); aneLoopTask = nil
+            metaAgentLoopTask?.cancel(); metaAgentLoopTask = nil
+            localMetaVLMLoopTask?.cancel(); localMetaVLMLoopTask = nil
+            system2LoopTask?.cancel(); system2LoopTask = nil
+            cloudActionChunkLoopTask?.cancel(); cloudActionChunkLoopTask = nil
+            v22PausePlanTask?.cancel(); v22PausePlanTask = nil
+            anePerceptor.unloadModels()
+            worldModelV22.resetSession(preserveIntentStage: preserveIntentStage)
+            worldModelV22.updateConfig(
+                vlmAssistEnabled: v3VLMAssistEnabled,
+                vlmMapAndSellOnly: v3VLMMapAndSellOnly,
+                intentStageLockEnabled: v3IntentStageLockEnabled,
+                invertCameraPitchY: v22InvertCameraPitchY
+            )
+            worldModelV22.ensureLoadedAsync(projectDir: resolvedProjectDir())
+            attachV22H264FrameHandler()
+            startV3LightweightCPUTextLoop()
+            v22GoalText = worldModelV22.currentGoalText
+            v22StatusText = worldModelV22.statusSummary
+            activeRoute = "local_world_model_v2"
+            // Single-CoT gate: NEVER run Pause-to-Plan VLM if `vlmAssistEnabled == false` OR `vlmMapAndSellOnly == true`!
+            if v22PausePlanEnabled && !skipPauseToPlan && worldModelV22.vlmAssistEnabled && !worldModelV22.vlmMapAndSellOnly {
+                v22PausePlanPhase = .pausingGame
+                currentDecisionSource = "⏸️ V3 Pause-to-Plan 啟動中（暫停→S2規劃→回實況→對齊步驟）"
+                statusMessage = "⏸️ V3 執行 Pause-to-Plan 四段式啟動流程..."
+                let promptToUse = v22PausePlanGoalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? V22PausePlanStep.defaultGoalPrompt
+                    : v22PausePlanGoalPrompt
+                v22PausePlanTask = Task { @MainActor [weak self] in
+                    await self?.runV22PauseToPlanStartup(goalPrompt: promptToUse)
+                }
+            } else {
+                v22PausePlanPhase = .active
+                currentDecisionSource = "🧠 V3 本地世界模型自主運行中（8.199M · 5.45ms · RoPE+32Mem · ANE 專屬）"
+                statusMessage = "🧠 已啟動「2. 本地 ML 世界模型 (V3)」自主運行（8.199M · 5.45ms · 零 Depth/YOLO/雲端）"
+                appendTimeline(source: "🧠 V3 啟動", detail: "目標：\(v22GoalText) • \(worldModelV22.computeUnitsLabel) • vlm=\(v3VLMAssistEnabled)/mapSellOnly=\(v3VLMMapAndSellOnly)/stageLock=\(v3IntentStageLockEnabled)")
+            }
+            return
+        }
         // Required AI Tuning Gate: must have Goal, Observation, and Proposed Fix filled before starting AI!
         if !tuningState.isReadyForAI {
             let missing = tuningState.missingRequiredFields.joined(separator: "、")
@@ -2256,6 +2739,24 @@ public final class NativePS5StudioModel: ObservableObject {
 
     public func stopAI(cancelMapSearch: Bool = true) {
         isAIRunning = false
+        if enginePreset == .localWorldModelV2 {
+            stopV3LightweightCPUTextLoop()
+            v22PausePlanTask?.cancel()
+            v22PausePlanTask = nil
+            v22PausePlanPhase = .idle
+            v22FrameGate.lock.withLock {
+                v22FrameGate.autoRunActive = fsdLiveHUDEnabled
+                v22FrameGate.passivePreviewOnly = true
+            }
+            decoder.setAIExtractionEnabled(isRecordingEpisode || isV22RolloutRecording || fsdLiveHUDEnabled)
+            activeKeyExpirations.removeAll()
+            aiAnalogOutput = nil
+            aiAnalogExpiresAt = .distantPast
+            currentDecisionSource = "⏸ V3 世界模型已暫停（模型保留於 ANE 待命）"
+            statusMessage = "⏸ 已停止 V3 世界模型 AI 控制"
+            appendTimeline(source: "⏸ V3 停止", detail: "模型維持就緒，隨時可一鍵再啟動")
+            return
+        }
         if cancelMapSearch {
             mapSearchTask?.cancel()
             mapSearchTask = nil
@@ -2411,13 +2912,19 @@ public final class NativePS5StudioModel: ObservableObject {
             isConnecting = false
             isConnected = true
             errorMessage = nil
-            if isConnected && (isAIRunning || isRecordingEpisode) && aneLoopTask == nil {
+            if isConnected && !isPureTrainingMode && enginePreset != .localWorldModelV2 && (isAIRunning || isRecordingEpisode) && aneLoopTask == nil {
                 anePerceptor.ensureModelsLoadedAsync(
                     loadDepth: moduleToggles.enableDepthAnything,
                     loadYolo: moduleToggles.enableYOLO
                 )
                 aneLoopTask = Task { [weak self] in
                     await self?.runANEPerceptionLoop()
+                }
+            }
+            if isConnected && enginePreset == .localWorldModelV2 {
+                worldModelV22.ensureLoadedAsync(projectDir: resolvedProjectDir())
+                if isAIRunning || isV22RolloutRecording {
+                    decoder.setAIExtractionEnabled(true)
                 }
             }
             if isConnected && isAIRunning && isShadowPredictionEnabled {
@@ -2453,9 +2960,20 @@ public final class NativePS5StudioModel: ObservableObject {
         controlLoopTask?.cancel()
         controlLoopTask = Task { [weak self] in
             while !Task.isCancelled {
+                let tickStart = ContinuousClock.now
                 self?.tickWatchdogIfNeeded()
                 self?.syncControllerPacket60Hz()
-                try? await Task.sleep(nanoseconds: 16_666_667) // 60 Hz
+                if self?.enginePreset == .localWorldModelV2 {
+                    let elapsed = ContinuousClock.now - tickStart
+                    let remain = Duration.nanoseconds(16_666_667) - elapsed
+                    if remain > .milliseconds(1) {
+                        try? await Task.sleep(for: remain)
+                    } else {
+                        await Task.yield()
+                    }
+                } else {
+                    try? await Task.sleep(nanoseconds: 16_666_667) // 60 Hz
+                }
             }
         }
     }
@@ -2883,10 +3401,558 @@ public final class NativePS5StudioModel: ObservableObject {
         return msg
     }
 
+    /// Standalone 60Hz DualSense tick for `.localWorldModelV2`:
+    /// Completely bypasses legacy CleanSellCar / atomicS0Executor / SwiftS0 / ANEPerceptor Depth+YOLO,
+    /// runs ONLY V2.2-Final on M4 ANE (<=30Hz inference, 60Hz cached output), yields instantly to P0 DualSense,
+    /// and feeds human takeover frames into V2.2 rollout recorder for DAgger/RL collection!
+    private func syncControllerPacket60Hz_LocalWorldModelV2(now: Date) {
+        padTickCounter &+= 1
+        let nowTs = now.timeIntervalSinceReferenceDate
+        if isConnected && streamFPS > 0 && decoder.latestPixelBuffer() != nil {
+            if !computeProfiler.isProfilingEnabled() && !isManualTracePaused {
+                syncTraceProfilingState()
+            }
+            computeProfiler.tickBlock("video")
+        }
+        activeKeyExpirations = activeKeyExpirations.filter { $0.value > now }
+        var currentKeys = Set(activeKeyExpirations.keys)
+
+        var buttons: UInt32 = 0
+        var lx: Int16 = 0
+        var ly: Int16 = 0
+        var rx: Int16 = 0
+        var ry: Int16 = 0
+        var l2: UInt8 = 0
+        var r2: UInt8 = 0
+
+        // Apply manual remote buttons/sticks from Web/UI
+        if currentKeys.contains("cross") { buttons |= UInt32(CB_BTN_CROSS) }
+        if currentKeys.contains("circle") { buttons |= UInt32(CB_BTN_CIRCLE) }
+        if currentKeys.contains("square") { buttons |= UInt32(CB_BTN_SQUARE) }
+        if currentKeys.contains("triangle") { buttons |= UInt32(CB_BTN_TRIANGLE) }
+        if currentKeys.contains("l1") { buttons |= UInt32(CB_BTN_L1) }
+        if currentKeys.contains("r1") { buttons |= UInt32(CB_BTN_R1) }
+        if currentKeys.contains("l2") { l2 = 255 }
+        if currentKeys.contains("r2") { r2 = 255 }
+        if currentKeys.contains("l3") { buttons |= UInt32(CB_BTN_L3) }
+        if currentKeys.contains("r3") { buttons |= UInt32(CB_BTN_R3) }
+        if currentKeys.contains("options") { buttons |= UInt32(CB_BTN_OPTIONS) }
+        if currentKeys.contains("share") || currentKeys.contains("create") { buttons |= UInt32(CB_BTN_SHARE) }
+        if currentKeys.contains("touchpad") { buttons |= UInt32(CB_BTN_TOUCHPAD) }
+        if currentKeys.contains("ps") { buttons |= UInt32(CB_BTN_PS) }
+        if currentKeys.contains("dpad_up") { buttons |= UInt32(CB_BTN_DPAD_UP) }
+        if currentKeys.contains("dpad_down") { buttons |= UInt32(CB_BTN_DPAD_DOWN) }
+        if currentKeys.contains("dpad_left") { buttons |= UInt32(CB_BTN_DPAD_LEFT) }
+        if currentKeys.contains("dpad_right") { buttons |= UInt32(CB_BTN_DPAD_RIGHT) }
+        if let manualL = manualLeftStick {
+            lx = Int16((manualL.x * 32000).rounded())
+            ly = Int16((manualL.y * 32000).rounded())
+        }
+        if let manualR = manualRightStick {
+            rx = Int16((manualR.x * 32000).rounded())
+            ry = Int16((manualR.y * 32000).rounded())
+        }
+        let hasManualRemoteInputNow = (nowTs < manualButtonActiveUntil) || !activeKeyExpirations.isEmpty || manualLeftStick != nil || manualRightStick != nil
+
+        // Poll P0 Physical DualSense Controller (always highest priority)
+        let pad = physicalGamepad.poll()
+        latestHumanAction = ControllerActionSnapshot(
+            connected: pad.connected,
+            active: pad.isActive,
+            keys: Array(pad.activeKeyNames),
+            lx: pad.leftX,
+            ly: pad.leftY,
+            rx: pad.rightX,
+            ry: pad.rightY,
+            l2: pad.l2State,
+            r2: pad.r2State
+        )
+        if physicalControllerConnected != pad.connected || physicalControllerName != pad.controllerName {
+            physicalControllerConnected = pad.connected
+            physicalControllerName = pad.controllerName
+        }
+        if pad.shareJustPressed {
+            if isPureTrainingMode {
+                if isRecordingEpisode {
+                    stopTrainingRecording()
+                } else {
+                    startTrainingRecording(autoTriggered: false)
+                }
+            } else {
+                toggleV22RolloutRecording()
+            }
+        }
+
+        // Pure Training Recording Mode: ZERO background AI / ANE / VLM inference for silky-smooth 60 FPS video!
+        if isPureTrainingMode {
+            v22FrameGate.lock.withLock {
+                v22FrameGate.autoRunActive = false
+            }
+            decoder.setAIExtractionEnabled(isRecordingEpisode)
+            if pad.connected && pad.isActive {
+                lastHumanActiveTime = nowTs
+                if !isHumanTakingOver { isHumanTakingOver = true }
+                buttons = pad.buttons
+                l2 = pad.l2State
+                r2 = pad.r2State
+                lx = pad.leftX
+                ly = pad.leftY
+                rx = pad.rightX
+                ry = pad.rightY
+                currentKeys = pad.activeKeyNames
+                if autoRecordOnTakeover && !isRecordingEpisode && pendingRecording == nil && isConnected {
+                    startTrainingRecording(autoTriggered: true)
+                }
+            } else if isHumanTakingOver && (nowTs - lastHumanActiveTime > 0.65) {
+                isHumanTakingOver = false
+            }
+
+            if isRecordingEpisode, let pb = decoder.latestPixelBuffer() {
+                datasetRecorder.appendIfDue(
+                    pixelBuffer: pb,
+                    buttons: buttons,
+                    l2: l2,
+                    r2: r2,
+                    lx: lx,
+                    ly: ly,
+                    rx: rx,
+                    ry: ry,
+                    humanTakeover: isHumanTakingOver,
+                    scene: "training",
+                    speedProxy: 0.0,
+                    humanKeys: Array(currentKeys).sorted(),
+                    aiPredicted: shadowPredictedAction,
+                    shadowDiff: lastShadowDiff,
+                    jevRoute: "pure_training",
+                    jevActivity: "manual"
+                )
+                let cnt = datasetRecorder.currentFrameCount
+                if cnt != recordingFrameCount && (cnt % 5 == 0 || cnt < 5) {
+                    recordingFrameCount = cnt
+                    recordingDurationSeconds = Double(cnt) / Double(datasetRecorder.targetFPS)
+                }
+            }
+
+            if r2 > 0 { currentKeys.insert("r2") }
+            if l2 > 0 { currentKeys.insert("l2") }
+            if let bridge = bridgePtr, isConnected {
+                let state = ChiakiBridgeControllerState(
+                    buttons: buttons,
+                    l2_state: l2,
+                    r2_state: r2,
+                    left_x: lx,
+                    left_y: ly,
+                    right_x: rx,
+                    right_y: ry
+                )
+                _ = chiaki_bridge_set_controller(bridge, state)
+            }
+            let normLX = Double(lx) / 32767.0
+            let normLY = Double(ly) / 32767.0
+            let normRX = Double(rx) / 32767.0
+            let normRY = Double(ry) / 32767.0
+            let r2Int = Int(r2)
+            let l2Int = Int(l2)
+            if abs(leftStickX - normLX) > 0.01 { leftStickX = normLX }
+            if abs(leftStickY - normLY) > 0.01 { leftStickY = normLY }
+            if abs(rightStickX - normRX) > 0.01 { rightStickX = normRX }
+            if abs(rightStickY - normRY) > 0.01 { rightStickY = normRY }
+            if lastAppliedR2 != r2Int { lastAppliedR2 = r2Int }
+            if lastAppliedL2 != l2Int { lastAppliedL2 = l2Int }
+            if activeKeys != currentKeys { activeKeys = currentKeys }
+            return
+        }
+
+        attachV22H264FrameHandler()
+        let (gatedPB, gatedSeq): (CVPixelBuffer?, UInt64) = v22FrameGate.lock.withLock {
+            (v22FrameGate.latestPB, v22FrameGate.latestSeq)
+        }
+        let pbNow = gatedPB ?? decoder.latestPixelBuffer()
+        let curFrameId: UInt64? = {
+            if gatedSeq > 0 { return gatedSeq }
+            if let pb = pbNow { return UInt64(bitPattern: Int64(ObjectIdentifier(pb).hashValue)) }
+            return nil
+        }()
+        let projDir = resolvedProjectDir()
+        var latestV22Out: V22PipelineOutput? = nil
+
+        if pad.connected && pad.isActive {
+            // P0 Physical DualSense Takeover:
+            // - Human ALWAYS owns 100% of PS5 controller output
+            // - VLM (MLX Assist / Map Search / Pause-to-Plan) is STRICTLY BLOCKED & cancelled
+            // - ANE Vision + WorldModel KEEP RUNNING asynchronously (~50 FPS passive) so Depth/SemSeg/S1/Conf stay live!
+            lastHumanActiveTime = nowTs
+            if !isHumanTakingOver { isHumanTakingOver = true }
+            if activeBranch != .humanTakeover { activeBranch = .humanTakeover }
+            if v22PausePlanTask != nil {
+                v22PausePlanTask?.cancel()
+                v22PausePlanTask = nil
+                v22PausePlanPhase = .idle
+            }
+            if mapSearchState.isRunning {
+                mapSearchTask?.cancel()
+                mapSearchTask = nil
+                mapSearchState.isRunning = false
+                mapSearchState.phaseZh = "🎮 手把接管已停用 VLM"
+            }
+            v22VLMOverrideUntilTs = 0
+            v22VLMOverrideButtonMask = 0
+            if localMetaVLMStatus != "🎮 手把介入中（VLM 已停用 · ANE Vision+WM 持續運行）" {
+                localMetaVLMStatus = "🎮 手把介入中（VLM 已停用 · ANE Vision+WM 持續運行）"
+            }
+            buttons = pad.buttons
+            l2 = pad.l2State
+            r2 = pad.r2State
+            lx = pad.leftX
+            ly = pad.leftY
+            rx = pad.rightX
+            ry = pad.rightY
+            currentKeys = pad.activeKeyNames
+            currentDecisionSource = "🎮 P0 實體手把接管（\(pad.controllerName) • Vision+WM 持續推論 / VLM 停用）"
+            computeProfiler.tickBlock("br_human")
+
+            // Keep Vision + WorldModel running asynchronously on ANE (passive mode: never overrides human controls!)
+            decoder.setAIExtractionEnabled(true)
+            latestV22Out = worldModelV22.latestOutput
+            let qteSnap = activeQTEType
+            let needsReattach: Bool = v22FrameGate.lock.withLock {
+                v22FrameGate.autoRunActive = true
+                v22FrameGate.passivePreviewOnly = true
+                v22FrameGate.projDir = projDir
+                v22FrameGate.explicitQTE = qteSnap
+                if let pb = pbNow {
+                    if v22FrameGate.latestPB == nil || (v22FrameGate.latestPB! !== pb) {
+                        let missedCallback = (v22FrameGate.latestPB != nil)
+                        v22FrameGate.latestPB = pb
+                        v22FrameGate.latestSeq &+= 1
+                        return missedCallback
+                    }
+                }
+                return false
+            }
+            if needsReattach {
+                attachV22H264FrameHandler(force: true)
+            }
+            Self.kickV22EventInference(
+                gate: v22FrameGate,
+                decoder: decoder,
+                wm: worldModelV22,
+                profiler: computeProfiler,
+                queue: v22InferQueue
+            )
+        } else {
+            if isHumanTakingOver && (nowTs - lastHumanActiveTime > 0.65) {
+                isHumanTakingOver = false
+                if localMetaVLMStatus.hasPrefix("🎮 手把介入中") {
+                    localMetaVLMStatus = worldModelV22.vlmAssistEnabled
+                        ? "💤 休眠中（V3 按需喚醒 · 0% GPU）"
+                        : "🔇 已關閉（V3 單一思維鏈純 ANE · 0% GPU）"
+                }
+            }
+            if hasManualRemoteInputNow {
+                // UI Manual Controller Takeover: block VLM, keep ANE Vision + WorldModel running asynchronously!
+                if v22PausePlanTask != nil {
+                    v22PausePlanTask?.cancel()
+                    v22PausePlanTask = nil
+                    v22PausePlanPhase = .idle
+                }
+                v22VLMOverrideUntilTs = 0
+                v22VLMOverrideButtonMask = 0
+                decoder.setAIExtractionEnabled(true)
+                latestV22Out = worldModelV22.latestOutput
+                let qteSnap = activeQTEType
+                let needsReattach: Bool = v22FrameGate.lock.withLock {
+                    v22FrameGate.autoRunActive = true
+                    v22FrameGate.passivePreviewOnly = true
+                    v22FrameGate.projDir = projDir
+                    v22FrameGate.explicitQTE = qteSnap
+                    if let pb = pbNow {
+                        if v22FrameGate.latestPB == nil || (v22FrameGate.latestPB! !== pb) {
+                            let missedCallback = (v22FrameGate.latestPB != nil)
+                            v22FrameGate.latestPB = pb
+                            v22FrameGate.latestSeq &+= 1
+                            return missedCallback
+                        }
+                    }
+                    return false
+                }
+                if needsReattach {
+                    attachV22H264FrameHandler(force: true)
+                }
+                Self.kickV22EventInference(
+                    gate: v22FrameGate,
+                    decoder: decoder,
+                    wm: worldModelV22,
+                    profiler: computeProfiler,
+                    queue: v22InferQueue
+                )
+            } else if isAIRunning || fsdLiveHUDEnabled {
+                let inPauseToPlanHandshake: Bool = (
+                    v22PausePlanPhase == .pausingGame
+                    || v22PausePlanPhase == .planningWithS2
+                    || v22PausePlanPhase == .resumingGame
+                    || v22PausePlanPhase == .aligningStep
+                )
+                let passivePreviewOnly = (!isAIRunning) || inPauseToPlanHandshake
+                decoder.setAIExtractionEnabled(true)
+                // 1. Instantly read latest cached V2.2 output (0ms main-thread stall!) to drive 60Hz DualSense packets smoothly
+                let cachedOut = worldModelV22.latestOutput
+                latestV22Out = cachedOut
+                if cachedOut.valid {
+                    if isLiveControl && !passivePreviewOnly {
+                        if nowTs < v22VLMOverrideUntilTs && v22VLMOverrideButtonMask != 0 {
+                            // Execute short 0.24s button pulse decided by on-demand GPU MLX VLM assist!
+                            lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0
+                            buttons = v22VLMOverrideButtonMask
+                            currentKeys = v22VLMOverrideKeyName.isEmpty ? [] : [v22VLMOverrideKeyName]
+                        } else {
+                            lx = cachedOut.lx
+                            ly = cachedOut.ly
+                            rx = cachedOut.rx
+                            ry = cachedOut.ry
+                            r2 = cachedOut.r2
+                            l2 = cachedOut.l2
+                            buttons = cachedOut.buttons
+                            currentKeys = Set(cachedOut.activeKeys)
+                        }
+                    }
+                    let mappedBranch: AgentBranch = {
+                        switch cachedOut.s1.state {
+                        case .inVehicle: return .driving
+                        case .menu, .map: return .menuOCR
+                        case .cutscene, .loading: return .cutsceneDialogue
+                        case .inCombat: return .combat
+                        default: return .onFootCV
+                        }
+                    }()
+                    if activeBranch != mappedBranch { activeBranch = mappedBranch }
+                }
+                // 2. H.264 1:1 Event-Driven Dispatch (up to 60 FPS, ZERO artificial throttle, self-healing if callback was ever cleared!)
+                let ocrLinesNow = v3LiveOCRLines.isEmpty ? lastANE.allOCRTexts : v3LiveOCRLines
+                let ocrJoinedNow = ocrLinesNow.joined(separator: " ")
+                let isKeyClonerMenuNow = SellCarApproachPolicy.isKeyClonerDoorMenu(ocrLines: ocrLinesNow)
+                let isLockedDoorNow = CleanSellCarController.hasLockedDoorPrompt(ocrLinesNow)
+                let isHoodOrTrunkNow = CleanSellCarController.isHoodOrTrunkPrompt(ocrLinesNow)
+                let isPassengerSeatNow = CleanSellCarController.isPassengerSeatPrompt(ocrLinesNow)
+                let qteSnap: String = {
+                    if activeQTEType != "none" && !activeQTEType.isEmpty {
+                        return activeQTEType
+                    }
+                    let ocrQTE = (v3LiveOCRQTEType != "none") ? v3LiveOCRQTEType : lastANE.qteType
+                    if ocrQTE == "key_cloner" && isKeyClonerMenuNow {
+                        return ""
+                    }
+                    return (ocrQTE != "none") ? ocrQTE : ""
+                }()
+                let mapSearchNow = mapSearchState.isRunning
+                let payNSpraySellNow = MenuIntentVLMOnlyGate.isPayNSpraySellMenu(ocrLinesNow)
+                    || ocrJoinedNow.contains("出售載具")
+                    || ocrJoinedNow.contains("賣出載具")
+                    || ocrJoinedNow.contains("Sell Vehicle")
+                    || (ocrJoinedNow.contains("給點顏色") && (ocrJoinedNow.contains("修復") || ocrJoinedNow.contains("出售") || ocrJoinedNow.contains("噴漆")))
+                if (ocrJoinedNow.contains("沒有興趣") || ocrJoinedNow.contains("不感興趣") || ocrJoinedNow.contains("無法出售"))
+                    && worldModelV22.latestOutput.s2.presetKey == "steal_and_sell_car"
+                    && worldModelV22.latestOutput.s1.state == .inVehicle {
+                    worldModelV22.notifyUnsellableVehicle(nowTs: Date().timeIntervalSinceReferenceDate)
+                    appendTimeline(source: "🚫 V3 Harness", detail: "OCR 偵測噴漆店拒收載具 → 自動下車換偷街車")
+                }
+                let needsReattach: Bool = v22FrameGate.lock.withLock {
+                    v22FrameGate.autoRunActive = true
+                    v22FrameGate.passivePreviewOnly = passivePreviewOnly
+                    v22FrameGate.projDir = projDir
+                    v22FrameGate.explicitQTE = qteSnap
+                    v22FrameGate.mapSearchRunning = mapSearchNow
+                    v22FrameGate.payNSpraySellMenu = payNSpraySellNow
+                    v22FrameGate.isKeyClonerDoorMenu = isKeyClonerMenuNow
+                    v22FrameGate.isLockedDoorPrompt = isLockedDoorNow
+                    v22FrameGate.isHoodOrTrunkPrompt = isHoodOrTrunkNow
+                    v22FrameGate.isPassengerSeatPrompt = isPassengerSeatNow
+                    if let pb = pbNow {
+                        if v22FrameGate.latestPB == nil || (v22FrameGate.latestPB! !== pb) {
+                            let missedCallback = (v22FrameGate.latestPB != nil)
+                            v22FrameGate.latestPB = pb
+                            v22FrameGate.latestSeq &+= 1
+                            return missedCallback
+                        }
+                    }
+                    return false
+                }
+                if needsReattach {
+                    attachV22H264FrameHandler(force: true)
+                }
+                Self.kickV22EventInference(
+                    gate: v22FrameGate,
+                    decoder: decoder,
+                    wm: worldModelV22,
+                    profiler: computeProfiler,
+                    queue: v22InferQueue
+                )
+            } else if worldModelV22.isRecordingRollout, let pb = pbNow {
+                v22FrameGate.lock.withLock { v22FrameGate.autoRunActive = false }
+                // Allow recording V2.2 rollout even while AI is paused (captures human/idle shadow frames)
+                latestV22Out = worldModelV22.recordHumanTakeoverFrame(
+                    pixelBuffer: pb,
+                    nowTs: nowTs,
+                    lx: lx, ly: ly, rx: rx, ry: ry,
+                    r2: r2, l2: l2,
+                    buttons: buttons,
+                    activeKeys: Array(currentKeys).sorted(),
+                    projectDir: projDir,
+                    frameId: curFrameId
+                )
+            } else {
+                v22FrameGate.lock.withLock { v22FrameGate.autoRunActive = false }
+            }
+        }
+
+        // Throttled ~10 Hz SwiftUI telemetry sync for V2.2 live panel (zero 60Hz redraw storm)
+        if (nowTs - v22LastUISyncAt) >= 0.10 {
+            v22LastUISyncAt = nowTs
+            let recNow = worldModelV22.isRecordingRollout
+            if isV22RolloutRecording != recNow { isV22RolloutRecording = recNow }
+            let recCnt = worldModelV22.recordedFrameCount
+            if v22RecordedFrameCount != recCnt { v22RecordedFrameCount = recCnt }
+            let stText = worldModelV22.statusSummary
+            if v22StatusText != stText { v22StatusText = stText }
+            let goalNow = worldModelV22.currentGoalText
+            if v22GoalText != goalNow { v22GoalText = goalNow }
+            let rulesNow = worldModelV22.ruleEngine.statusEntries()
+            if v22RuleEntries != rulesNow { v22RuleEntries = rulesNow }
+            // Direct 60 FPS previews are rendered via worldModelV22.previewRelay (CALayer);
+            // only populate @Published fallback once so SwiftUI avoids redundant image diffing!
+            if v22DepthPreview == nil, let depthImg = worldModelV22.latestDepthPreview {
+                v22DepthPreview = depthImg
+            }
+            if v22SemSegPreview == nil, let semImg = worldModelV22.latestSemSegPreview {
+                v22SemSegPreview = semImg
+            }
+            if let out = latestV22Out, out.valid {
+                v22Output = out
+                if !isHumanTakingOver && !hasManualRemoteInputNow && isAIRunning {
+                    if currentDecisionSource != out.explanationZh {
+                        currentDecisionSource = out.explanationZh
+                    }
+                    let msInt = Int(out.totalAneMs.rounded())
+                    if fastLoopLatencyMs != msInt { fastLoopLatencyMs = msInt }
+                    let liveFPS = (worldModelV22.liveInferenceFPS * 10.0).rounded() / 10.0
+                    if abs(aiActionFPS - liveFPS) >= 0.1 { aiActionFPS = liveFPS }
+                    let summaryLine = String(
+                        format: "🧠 V3 [%@ • %@] %.1fms | Risk=%.0f%% Conf=%.0f%% OOD=%.0f%% | %@",
+                        out.s1.state.rawValue, out.s2.activeNode.id, out.totalAneMs,
+                        out.s0.riskProbCal * 100, out.s0.actConf * 100, out.s0.oodConf * 100,
+                        out.fsmOverride
+                    )
+                    if fastLoopSummary != summaryLine { fastLoopSummary = summaryLine }
+                    if activeBranchOutputSummary != summaryLine { activeBranchOutputSummary = summaryLine }
+
+                    // 1) Auto Double-Tap R3 camera recenter when newly seated in vehicle (fixes angled side-view chase cam!)
+                    let inVehNow = (out.s1.state == .inVehicle)
+                    if inVehNow && !v22PrevS1WasInVehicle && isLiveControl && (nowTs - v22LastAutoR3RecenterAt) >= 8.0 {
+                        v22LastAutoR3RecenterAt = nowTs
+                        triggerDoubleTapR3CameraRecenter(reason: "V3 上車自動雙按 R3 回正車尾鏡頭")
+                    }
+                    v22PrevS1WasInVehicle = inVehNow
+
+                    // 2) Harness Stage 4: Auto-mark nearest Pay 'n' Spray on map when `steal_and_sell_car` enters `mark_paynspray_map`!
+                    // Respects `vlmAssistEnabled` and never wakes VLM during or right after human controller input (1.5s cooldown).
+                    let humanQuiet = !isHumanTakingOver && !hasManualRemoteInputNow && (nowTs - lastHumanActiveTime) >= 1.5
+                    if worldModelV22.vlmAssistEnabled && humanQuiet && !mapSearchState.isRunning && worldModelV22.consumeMapMarkSprayShopRequest(nowTs: nowTs) {
+                        appendTimeline(source: "🗺️ V3 Harness", detail: "已上車發動 → 自動啟動 VLM 地圖搜尋並標記最近「給點顏色噴漆店」")
+                        startVLMMapSearch(query: "給點顏色噴漆店", autoCloseMap: true, resumeAIOnFinish: true)
+                    }
+
+                    // 3) On-demand GPU MLX VLM wake-up (strictly gated by `vlmAssistEnabled` & `vlmMapAndSellOnly`!).
+                    // Completely dormant (0% GPU) during normal 55-60 FPS ANE driving/on-foot play or whenever human touches controller.
+                    if worldModelV22.vlmAssistEnabled && humanQuiet && !mapSearchState.isRunning && !v22VLMAssistInFlight && isLocalMetaVLMEnabled,
+                       let vlmReq = worldModelV22.consumeVLMAssistRequest(nowTs: nowTs) {
+                        v22VLMAssistInFlight = true
+                        let liveNow = isLiveControl
+                        Task { [weak self] in
+                            await self?.runV22LocalMLXVLMAssist(request: vlmReq, isLive: liveNow)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also feed legacy TrainingDatasetRecorder if user explicitly started Training Mode recording
+        if isRecordingEpisode, let pb = pbNow {
+            datasetRecorder.appendIfDue(
+                pixelBuffer: pb,
+                buttons: buttons,
+                l2: l2,
+                r2: r2,
+                lx: lx,
+                ly: ly,
+                rx: rx,
+                ry: ry,
+                humanTakeover: isHumanTakingOver,
+                scene: v22Output.s1.state.rawValue,
+                speedProxy: v22Output.s1.motionEma,
+                humanKeys: Array(currentKeys).sorted(),
+                aiPredicted: shadowPredictedAction,
+                shadowDiff: lastShadowDiff,
+                jevRoute: "v22_world_model",
+                jevActivity: v22Output.s2.activeNode.id
+            )
+            let cnt = datasetRecorder.currentFrameCount
+            if cnt != recordingFrameCount && (cnt % 5 == 0 || cnt < 5) {
+                recordingFrameCount = cnt
+                recordingDurationSeconds = Double(cnt) / Double(datasetRecorder.targetFPS)
+            }
+        }
+
+        if r2 > 0 { currentKeys.insert("r2") }
+        if l2 > 0 { currentKeys.insert("l2") }
+
+        if let bridge = bridgePtr, isConnected {
+            let state = ChiakiBridgeControllerState(
+                buttons: buttons,
+                l2_state: l2,
+                r2_state: r2,
+                left_x: lx,
+                left_y: ly,
+                right_x: rx,
+                right_y: ry
+            )
+            _ = chiaki_bridge_set_controller(bridge, state)
+            if abs(Int(lx)) > 1000 || abs(Int(ly)) > 1000 { computeProfiler.tickBlock("out_lstick") }
+            if abs(Int(rx)) > 1000 || abs(Int(ry)) > 1000 { computeProfiler.tickBlock("out_rstick") }
+            if r2 > 5 || l2 > 5 { computeProfiler.tickBlock("out_triggers") }
+            if buttons != 0 { computeProfiler.tickBlock("out_buttons") }
+
+            if isAIRunning && (nowTs - lastControllerLogTime >= 0.50) {
+                lastControllerLogTime = nowTs
+                lastTxSummary = "R2=\(r2) L2=\(l2) L=(\(lx),\(ly)) R=(\(rx),\(ry)) btn=\(Array(currentKeys).sorted().joined(separator: "+"))"
+            }
+        }
+
+        let normLX = Double(lx) / 32767.0
+        let normLY = Double(ly) / 32767.0
+        let normRX = Double(rx) / 32767.0
+        let normRY = Double(ry) / 32767.0
+        if lastAppliedR2 != Int(r2) { lastAppliedR2 = Int(r2) }
+        if lastAppliedL2 != Int(l2) { lastAppliedL2 = Int(l2) }
+        if abs(lastAppliedLX - Int(lx)) > 400 || (lx == 0 && lastAppliedLX != 0) { lastAppliedLX = Int(lx) }
+        if abs(lastAppliedLY - Int(ly)) > 400 || (ly == 0 && lastAppliedLY != 0) { lastAppliedLY = Int(ly) }
+        if activeKeys != currentKeys { activeKeys = currentKeys }
+        if abs(leftStickX - normLX) > 0.04 || (lx == 0 && leftStickX != 0) { leftStickX = normLX }
+        if abs(leftStickY - normLY) > 0.04 || (ly == 0 && leftStickY != 0) { leftStickY = normLY }
+        if abs(rightStickX - normRX) > 0.04 || (rx == 0 && rightStickX != 0) { rightStickX = normRX }
+        if abs(rightStickY - normRY) > 0.04 || (ry == 0 && rightStickY != 0) { rightStickY = normRY }
+    }
+
     private func syncControllerPacket60Hz() {
         let now = Date()
+        if enginePreset == .localWorldModelV2 {
+            syncControllerPacket60Hz_LocalWorldModelV2(now: now)
+            return
+        }
         padTickCounter &+= 1
         if isConnected && streamFPS > 0 && decoder.latestPixelBuffer() != nil {
+            if !computeProfiler.isProfilingEnabled() && !isManualTracePaused {
+                syncTraceProfilingState()
+            }
             computeProfiler.tickBlock("video")
         }
         activeKeyExpirations = activeKeyExpirations.filter { $0.value > now }
@@ -3376,7 +4442,7 @@ public final class NativePS5StudioModel: ObservableObject {
             _ = swiftS0Engine.loadArtifact(from: s0URL)
         }
         var swiftS0RanThisTick = false
-        if isConnected && streamFPS > 0 && moduleToggles.enableSwiftS0 && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled), let pb = decoder.latestPixelBuffer() {
+        if !isPureTrainingMode && isConnected && streamFPS > 0 && moduleToggles.enableSwiftS0 && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled), let pb = decoder.latestPixelBuffer() {
             let hasProtagonistNow = lastANE.characterDetected && lastANE.characterBoxH >= 0.24
             let obsCombined = localMetaObservation + " " + microThought
             let s1VetoParkedTruck = (lastANE.cvMode == "driving")
@@ -6156,7 +7222,7 @@ public final class NativePS5StudioModel: ObservableObject {
             && activeBranch != .menuOCR
             && activeBranch != .cutsceneDialogue {
             cleanSellCarController.cityCruiseMode = (v2GoalMode == "city_cruise")
-            cleanSellCarController.enableInitScan360 = (v2GoalMode == "city_cruise")
+            cleanSellCarController.enableInitScan360 = false
             let dtClean = lastCleanSellCarTickAt > 0 ? min(0.10, max(0.005, nowTick - lastCleanSellCarTickAt)) : (1.0 / 60.0)
             lastCleanSellCarTickAt = nowTick
             // Keep 3Hz native GTA 6 Turn-by-Turn HUD Banner OCR alive while driving to drop-off!
@@ -6250,9 +7316,11 @@ public final class NativePS5StudioModel: ObservableObject {
                     ? "[driving] \(localMetaObservation)"
                     : localMetaObservation,
                 ocrLines: lastANE.allOCRTexts + freshDoorOCR,
-                depthOpenL: fsdFreshClean ? lastANE.fsd.s0.leftOpen : (lastANE.depthAvailable ? lastANE.depthLeftOpen : liveCV.forwardLeftOpen),
-                depthOpenC: fsdFreshClean ? lastANE.fsd.s0.centerOpen : (lastANE.depthAvailable ? lastANE.depthCenterOpen : liveCV.forwardCenterOpen),
-                depthOpenR: fsdFreshClean ? lastANE.fsd.s0.rightOpen : (lastANE.depthAvailable ? lastANE.depthRightOpen : liveCV.forwardRightOpen),
+                depthOpenL: (moduleToggles.enableBEVFeedback && fsdFreshClean) ? lastANE.fsd.s0.leftOpen : (lastANE.depthAvailable ? lastANE.depthLeftOpen : liveCV.forwardLeftOpen),
+                depthOpenC: (moduleToggles.enableBEVFeedback && fsdFreshClean) ? lastANE.fsd.s0.centerOpen : (lastANE.depthAvailable ? lastANE.depthCenterOpen : liveCV.forwardCenterOpen),
+                depthOpenR: (moduleToggles.enableBEVFeedback && fsdFreshClean) ? lastANE.fsd.s0.rightOpen : (lastANE.depthAvailable ? lastANE.depthRightOpen : liveCV.forwardRightOpen),
+                depthBins15: lastANE.depthBins15,
+                enableBEVFeedback: moduleToggles.enableBEVFeedback,
                 frontCollisionRisk: lastANE.frontCollisionRisk || (fsdFreshClean && (lastANE.fsd.s0.isFlatWall || lastANE.fsd.s0.minCorridorDistM < 6.0)),
                 motionEnergy: max(latestSwiftS0MotionEnergy, liveCV.pixelDiff),
                 ringGlow: liveCV.redGlowRatio,
@@ -6274,6 +7342,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 purePursuitTangentDeg: liveCV.purePursuitTangentDeg,
                 purePursuitCurvatureDeg: liveCV.purePursuitCurvatureDeg,
                 purePursuitArrowDeg: liveCV.purePursuitArrowDeg,
+                purePursuitArrowDetected: liveCV.purePursuitArrowDetected,
                 purePursuitLookaheadM: liveCV.purePursuitLookaheadM,
                 roadOpenL: liveCV.roadOpenL,
                 roadOpenC: liveCV.roadOpenC,
@@ -6282,11 +7351,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 laneAimOffset: fsdFreshClean ? lastANE.fsd.lane.laneAimOffset : liveCV.laneAimOffset,
                 laneConfidence: fsdFreshClean ? lastANE.fsd.lane.laneConfidence : liveCV.laneConfidence,
                 obstacleAvoidShift: fsdFreshClean ? lastANE.fsd.s0.obsAvoidShift : liveCV.obstacleAvoidShift,
-                bevPlanValid: bevPlanNow.valid,
-                bevPlanSteer: bevPlanNow.bevSteer,
-                bevPlanAvoidShiftM: bevPlanNow.avoidShiftM,
-                bevPlanMinClearanceM: bevPlanNow.minClearanceM,
-                bevPlanBlockedAhead: bevPlanNow.blockedAhead,
+                bevPlanValid: moduleToggles.enableBEVFeedback ? bevPlanNow.valid : false,
+                bevPlanSteer: moduleToggles.enableBEVFeedback ? bevPlanNow.bevSteer : 0.0,
+                bevPlanAvoidShiftM: moduleToggles.enableBEVFeedback ? bevPlanNow.avoidShiftM : 0.0,
+                bevPlanMinClearanceM: moduleToggles.enableBEVFeedback ? bevPlanNow.minClearanceM : 40.0,
+                bevPlanBlockedAhead: moduleToggles.enableBEVFeedback ? bevPlanNow.blockedAhead : false,
                 fsdSafeSpeedCap: fsdFreshClean ? lastANE.fsd.s0.safeSpeedCap : 1.0,
                 fsdBrake: fsdFreshClean ? lastANE.fsd.s0.s0Brake : 0.0,
                 fsdMinCorridorDistM: fsdFreshClean ? lastANE.fsd.s0.minCorridorDistM : 40.0,
@@ -6302,14 +7371,14 @@ public final class NativePS5StudioModel: ObservableObject {
                     || localMetaObservation.contains("樓梯"),
                 gpsWaypointX: lastANE.gpsWaypointX,
                 skyRatio: liveCV.skyRatio,
-                shortTermGoalActive: lastANE.occupancyGrid.shortTermGoalActive,
-                shortTermGoalLabel: lastANE.occupancyGrid.shortTermGoalLabel,
-                shortTermGoalLatM: lastANE.occupancyGrid.shortTermGoalLatM,
-                shortTermGoalDistM: lastANE.occupancyGrid.shortTermGoalDistM,
-                shortTermGoalSteerX: lastANE.occupancyGrid.shortTermGoalSteerX,
-                occupancyGrid: lastANE.occupancyGrid,
+                shortTermGoalActive: moduleToggles.enableBEVFeedback ? lastANE.occupancyGrid.shortTermGoalActive : false,
+                shortTermGoalLabel: moduleToggles.enableBEVFeedback ? lastANE.occupancyGrid.shortTermGoalLabel : "",
+                shortTermGoalLatM: moduleToggles.enableBEVFeedback ? lastANE.occupancyGrid.shortTermGoalLatM : 0.0,
+                shortTermGoalDistM: moduleToggles.enableBEVFeedback ? lastANE.occupancyGrid.shortTermGoalDistM : 0.0,
+                shortTermGoalSteerX: moduleToggles.enableBEVFeedback ? lastANE.occupancyGrid.shortTermGoalSteerX : 0.0,
+                occupancyGrid: moduleToggles.enableBEVFeedback ? lastANE.occupancyGrid : .empty,
                 navRoutePoints: bevGPSPtsNow,
-                horizonAim: lastANE.horizonAim
+                horizonAim: moduleToggles.enableBEVFeedback ? lastANE.horizonAim : .empty
             ))
             if let gdOut = cleanSellCarController.lastGridDriverOutput {
                 lastOccupancyGridDriverOutput = gdOut
@@ -6333,6 +7402,96 @@ public final class NativePS5StudioModel: ObservableObject {
             ry = cleanOut.ry
             r2 = cleanOut.r2
             l2 = cleanOut.l2
+            // Optional Native CoreML ANE World Model Driving Override (Exp D + P2-Exp C+, ~1.3ms):
+            // CleanSellCar keeps handling car-grab, QTE lockpick/hotwire, map waypoint, menu escape, and reverse unstuck.
+            // Once cruising forward on road (.driveToShop), WorldModelS0Driver takes over steering/throttle/0.5s safety brake!
+            var worldModelTookOver = false
+            let isCleanReversingUnstuck = (cleanOut.l2 >= 180 && cleanOut.r2 == 0)
+            let canWorldModelDrive = moduleToggles.enableWorldModelDriving
+                && cleanOut.intentStage == .driveToShop
+                && cleanOut.isInVehicle
+                && !cleanOut.isLockpicking
+                && !mapSearchState.isRunning
+                && !cleanOut.requestMapDropOff
+                && !isCleanReversingUnstuck
+            if canWorldModelDrive, let pbWM = decoder.latestPixelBuffer() {
+                // Build unified 15-bin vehicle-width corridor + corner slowdown guard shared with CleanSellCarController!
+                let wmBannerSteer = freshBannerClean?.steerBias ?? 0.0
+                let wmBannerFeet = freshBannerClean?.distanceFeet ?? 9999.0
+                let wmHasActiveBanner = abs(wmBannerSteer) >= 0.65 && wmBannerFeet > 0.0 && wmBannerFeet <= 44.0
+                let wmHasPreBanner = abs(wmBannerSteer) >= 0.55 && wmBannerFeet > 44.0 && wmBannerFeet <= 140.0
+                let wmRouteValid = wmHasActiveBanner || wmHasPreBanner || liveCV.purePursuitDetected || (lastANE.gpsWaypointX != nil)
+                let wmRawRouteNorm: Double = {
+                    if wmHasActiveBanner { return max(-1.0, min(1.0, wmBannerSteer)) }
+                    if liveCV.purePursuitDetected { return max(-1.0, min(1.0, liveCV.purePursuitHeadingDeg / 48.0)) }
+                    if let gx = lastANE.gpsWaypointX { return max(-1.0, min(1.0, gx)) }
+                    return max(-0.50, min(0.50, liveCV.minimapRoadSteerX * 0.55))
+                }()
+                let wmRawBins: [Double] = (lastANE.depthAvailable && lastANE.depthBins15.count == 15)
+                    ? lastANE.depthBins15
+                    : (0..<15).map { b in
+                        let u = Double(b) / 14.0
+                        return u < 0.5
+                            ? (liveCV.forwardLeftOpen * (1.0 - u * 2.0) + liveCV.forwardCenterOpen * (u * 2.0))
+                            : (liveCV.forwardCenterOpen * (1.0 - (u - 0.5) * 2.0) + liveCV.forwardRightOpen * ((u - 0.5) * 2.0))
+                    }
+                let wmCorr = CleanSellCarController.computeCorridorGuidance(
+                    rawBins: wmRawBins,
+                    routeValid: wmRouteValid,
+                    rawRouteNorm: wmRawRouteNorm,
+                    headingMag: liveCV.purePursuitDetected ? abs(liveCV.purePursuitHeadingDeg) : 0.0,
+                    curvMag: liveCV.purePursuitDetected ? liveCV.purePursuitCurvatureDeg : 0.0,
+                    hasActiveBanner: wmHasActiveBanner,
+                    hasPreBanner: wmHasPreBanner,
+                    turnBannerFeet: wmBannerFeet
+                )
+                let wmGuard = WorldModelS0Driver.ControlSignalGuard(
+                    corridorBins15: wmCorr.corridorBins15,
+                    corridorAimNorm: wmCorr.aimNorm,
+                    bestOpenDepth: wmCorr.bestOpenDepth,
+                    frontCenterCorridor: wmCorr.frontCenterCorridor,
+                    turnSideOpen: wmCorr.turnSideOpen,
+                    approachingCorner: wmCorr.approachingCorner,
+                    fastIntoSharpCorner: wmCorr.fastIntoSharpCorner,
+                    dt: max(0.016, min(0.10, nowTick - lastCleanSellCarTickAt))
+                )
+                let navHintNow = max(-1.0, min(1.0, wmCorr.aimNorm))
+                let obsCloseNow = (wmCorr.frontCenterCorridor < 0.36)
+                    || (lastANE.depthAvailable && lastANE.depthCenterOpen < 0.24)
+                    || (fsdFreshClean && lastANE.fsd.s0.minCorridorDistM < 6.5)
+                let wmOut = worldModelS0Driver.step(
+                    pixelBuffer: pbWM,
+                    nowTs: nowTick,
+                    navHint: navHintNow,
+                    obstacleClose: obsCloseNow,
+                    projectDir: resolvedProjectDir(),
+                    signalGuard: wmGuard
+                )
+                if wmOut.valid {
+                    worldModelTookOver = true
+                    lastWorldModelDriverOutput = wmOut
+                    lx = wmOut.lx
+                    r2 = wmOut.r2
+                    l2 = wmOut.l2
+                    // Sync forward-facing camera tail-lock RX with WorldModel's smoothed steering!
+                    let wmLock = cleanSellCarController.stepTailLockForExternalDriver(
+                        arrowDeg: liveCV.purePursuitArrowDeg,
+                        arrowDetected: liveCV.purePursuitArrowDetected,
+                        dt: wmGuard.dt,
+                        allowed: true,
+                        steerFeedforward: wmOut.rawSteer
+                    )
+                    rx = wmLock.rx
+                    if drivingControlExplanation != wmOut.explanationZh {
+                        drivingControlExplanation = wmOut.explanationZh
+                    }
+                }
+            } else if !cleanOut.isInVehicle || !moduleToggles.enableWorldModelDriving {
+                if lastWorldModelDriverOutput.valid {
+                    worldModelS0Driver.resetHistory()
+                    lastWorldModelDriverOutput = .empty
+                }
+            }
             buttons = 0
             currentKeys.removeAll()
             if cleanOut.tapTriangle || cleanOut.holdTriangle {
@@ -6384,6 +7543,12 @@ public final class NativePS5StudioModel: ObservableObject {
             if liveTurnSignal != cleanOut.turnSignal { liveTurnSignal = cleanOut.turnSignal }
             if liveHornActive != cleanOut.tapL3Horn { liveHornActive = cleanOut.tapL3Horn }
             if liveRearAnchored != cleanOut.rearViewAnchored { liveRearAnchored = cleanOut.rearViewAnchored }
+            if liveTailLockActive != (worldModelTookOver ? (abs(Int(rx)) >= 2500) : cleanOut.tailLockActive) {
+                liveTailLockActive = worldModelTookOver ? (abs(Int(rx)) >= 2500) : cleanOut.tailLockActive
+            }
+            if liveTailLockRx != rx { liveTailLockRx = rx }
+            if abs(liveMinimapArrowDeg - liveCV.purePursuitArrowDeg) >= 0.5 { liveMinimapArrowDeg = liveCV.purePursuitArrowDeg }
+            if liveMinimapArrowDetected != liveCV.purePursuitArrowDetected { liveMinimapArrowDetected = liveCV.purePursuitArrowDetected }
             if cleanOut.isLockpicking && activeBranch != .reflexInterrupt {
                 activeBranch = .reflexInterrupt
             }
@@ -6414,17 +7579,32 @@ public final class NativePS5StudioModel: ObservableObject {
             }()
             if activeLayerADomain != syncedDomain { activeLayerADomain = syncedDomain }
             if activeAtomicIntent != syncedIntent { activeAtomicIntent = syncedIntent }
-            if currentDecisionSource != cleanOut.statusZh {
-                currentDecisionSource = cleanOut.statusZh
+            let effectiveStatusZh = worldModelTookOver ? lastWorldModelDriverOutput.explanationZh : cleanOut.statusZh
+            if currentDecisionSource != effectiveStatusZh {
+                currentDecisionSource = effectiveStatusZh
             }
-            let nextCleanGate = cleanOut.isInVehicle
-                ? "🚗 CleanSellCar 專控載具（\(cleanOut.phase.rawValue)）"
-                : (cleanOut.isLockpicking ? "🔓 CleanSellCar 專控解鎖（\(cleanOut.phase.rawValue)）" : "🚶 CleanSellCar 專控步行（\(cleanOut.phase.rawValue)）")
+            let nextCleanGate = worldModelTookOver
+                ? "🧠 世界模型新駕駛專控（\(lastWorldModelDriverOutput.intentKey) • \(String(format: "%.1f", lastWorldModelDriverOutput.inferenceMs))ms）"
+                : (cleanOut.isInVehicle
+                    ? "🚗 CleanSellCar 專控載具（\(cleanOut.phase.rawValue)）"
+                    : (cleanOut.isLockpicking ? "🔓 CleanSellCar 專控解鎖（\(cleanOut.phase.rawValue)）" : "🚶 CleanSellCar 專控步行（\(cleanOut.phase.rawValue)）"))
             if r2GateReason != nextCleanGate { r2GateReason = nextCleanGate }
             if r2GateBlocked != !cleanOut.isInVehicle { r2GateBlocked = !cleanOut.isInVehicle }
             if cleanOut.requestMapDropOff {
-                startVLMMapSearch(query: "給點顏色噴漆店", autoCloseMap: true, resumeAIOnFinish: true)
-                appendTimeline(source: "🚗 [Clean] 自動標記最近噴漆修車廠", detail: "已發動駕車且 4s 無導航線 → 啟動 VLM 地圖搜尋最近「給點顏色噴漆店」（不糾結遠處蘭迪，完成後自動恢復 AI）")
+                if v2GoalMode == "city_cruise" {
+                    let quadrants: [(Int16, Int16, String)] = [
+                        (-22000, -20000, "西北遠距主幹道 (>1.5km)"),
+                        (22000, -20000, "東北遠距主幹道 (>1.5km)"),
+                        (22000, 18000, "東南遠距主幹道 (>1.5km)"),
+                        (-22000, 18000, "西南遠距主幹道 (>1.5km)")
+                    ]
+                    let q = quadrants[Int(Date().timeIntervalSinceReferenceDate) % quadrants.count]
+                    triggerCustomCityWaypoint(panX: q.0, panY: q.1, panSec: 2.2, label: q.2)
+                    appendTimeline(source: "🗺️ [純路線] 自動設定遠距導航點", detail: "偵測到無青綠 GPS 導航線（或已抵達）→ 自動開啟地圖設定「\(q.2)」")
+                } else {
+                    startVLMMapSearch(query: "給點顏色噴漆店", autoCloseMap: true, resumeAIOnFinish: true)
+                    appendTimeline(source: "🚗 [Clean] 自動標記最近噴漆修車廠", detail: "已發動駕車且 4s 無導航線 → 啟動 VLM 地圖搜尋最近「給點顏色噴漆店」（不糾結遠處蘭迪，完成後自動恢復 AI）")
+                }
             }
         } else {
             lastCleanSellCarTickAt = nowTick
@@ -6432,7 +7612,9 @@ public final class NativePS5StudioModel: ObservableObject {
 
         // C74: Non-intrusive automatic double-tap R3 camera recenter (works in BOTH `sell_car` and `city_cruise`,
         // strictly guarded against L3 horn overlap so L3+R3 never triggers Focus slow-mo!).
-        if nowTick < autoRecenterR3Until && (buttons & UInt32(CB_BTN_L3)) == 0 && isAIRunning && !isPausedForVLM && !isHumanTakingOver && !menuVLMOnlyNow && activeBranch != .menuOCR {
+        // Disabled in `sell_car` / `city_cruise` where RX closed-loop tail-lock owns rear camera alignment
+        // (live PS5 proved R3 double-tap does NOT recenter sideways camera!).
+        if nowTick < autoRecenterR3Until && v2GoalMode != "sell_car" && v2GoalMode != "city_cruise" && (buttons & UInt32(CB_BTN_L3)) == 0 && isAIRunning && !isPausedForVLM && !isHumanTakingOver && !menuVLMOnlyNow && activeBranch != .menuOCR {
             buttons |= UInt32(CB_BTN_R3)
             currentKeys.insert("r3")
         }
@@ -6440,7 +7622,7 @@ public final class NativePS5StudioModel: ObservableObject {
         // --- HARD MENU-INTENT STICK/TRIGGER SILENCE (VLM-Only Menu Authority) ---
         // When intent/screen is in a Menu/Map/Store, zero ALL analog sticks & triggers from S0/Jev/CleanSellCar
         // so ONLY discrete button presses issued by VLM (or manual human remote input) reach the PS5!
-        if menuVLMOnlyNow && isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow {
+        if menuVLMOnlyNow && isAIRunning && !isHumanTakingOver && !hasManualRemoteInputNow && !isSettingMapWaypoint {
             lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0
             aiAnalogOutput = nil
             aiAnalogExpiresAt = .distantPast
@@ -6907,7 +8089,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
     public func setDebugPreviewActive(_ active: Bool) {
         isDebugPreviewActive = active
-        if active && isConnected && aneLoopTask == nil {
+        if active && isConnected && enginePreset != .localWorldModelV2 && aneLoopTask == nil {
             aneLoopTask = Task { [weak self] in
                 await self?.runANEPerceptionLoop()
             }
@@ -6941,6 +8123,7 @@ public final class NativePS5StudioModel: ObservableObject {
         waypointMacroTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                self.setManualLeftStick(x: 0, y: 0, active: false)
                 self.isSettingMapWaypoint = false
                 self.waypointMacroTask = nil
             }
@@ -6974,18 +8157,11 @@ public final class NativePS5StudioModel: ObservableObject {
                 self.syncControllerPacket60Hz()
                 guard !Task.isCancelled, self.isConnected, !self.isHumanTakingOver else { return }
             }
-            let panUntil = Date().addingTimeInterval(clampedPan)
-            self.aiAnalogOutput = DrivingPhysicsGuard.AnalogControllerOutput(
-                r2State: 0, l2State: 0,
-                leftX: pick.0, leftY: pick.1,
-                rightX: 0, rightY: 0,
-                buttons: [],
-                pulseTimeout: clampedPan,
-                corneringCapped: false
-            )
-            self.aiAnalogExpiresAt = panUntil
-            self.syncControllerPacket60Hz()
+            let panXNorm = max(-1.0, min(1.0, Double(pick.0) / 32767.0))
+            let panYNorm = max(-1.0, min(1.0, Double(pick.1) / 32767.0))
+            self.setManualLeftStick(x: panXNorm, y: panYNorm, active: true)
             try? await Task.sleep(nanoseconds: UInt64((clampedPan + 0.08) * 1_000_000_000))
+            self.setManualLeftStick(x: 0, y: 0, active: false)
             self.aiAnalogOutput = nil
             self.aiAnalogExpiresAt = .distantPast
             self.syncControllerPacket60Hz()
@@ -7587,14 +8763,20 @@ public final class NativePS5StudioModel: ObservableObject {
                 if shouldAutoResumeAI && !Task.isCancelled && self.isConnected && !self.isAIRunning {
                     if detectedUnsellableVehicle {
                         self.appendTimeline(source: "🚫 自動換車", detail: "噴漆店回報「沒有興趣」→ 自動重啟 AI 並立刻下車改偷可賣轎車/休旅車")
-                        self.startAI()
-                        self.cleanSellCarController.abandonUnsellableVehicle(nowTs: stampNow)
+                        self.startAI(skipPauseToPlan: true)
+                        if self.enginePreset == .localWorldModelV2 {
+                            self.worldModelV22.notifyUnsellableVehicle(nowTs: stampNow)
+                        } else {
+                            self.cleanSellCarController.abandonUnsellableVehicle(nowTs: stampNow)
+                        }
                     } else {
                         self.appendTimeline(source: "🚀 自動恢復 AI", detail: "地圖標記「\(target.displayLabelZh)」完成 → 自動重啟 AI 執行駕駛任務（180s 內不重開地圖）")
-                        self.startAI()
-                        // MUST set cooldown & restore CleanSellCar driving phase AFTER startAI() because startAI() resets state!
+                        self.startAI(skipPauseToPlan: true, preserveIntentStage: true)
+                        // MUST set cooldown & advance Stage 4 -> Stage 5 AFTER startAI() while preserving stage audit history!
                         self.lastSellCarDropOffMapAt = stampNow
-                        if wasCleanDrivingBeforeMap {
+                        if self.enginePreset == .localWorldModelV2 {
+                            self.worldModelV22.notifySprayShopMarked(nowTs: stampNow)
+                        } else if wasCleanDrivingBeforeMap {
                             self.cleanSellCarController.resumeDrivingAfterMap(
                                 nowTs: stampNow,
                                 waypointConfirmed: self.mapSearchState.waypointConfirmed
@@ -7623,6 +8805,7 @@ public final class NativePS5StudioModel: ObservableObject {
             var enteredBranchList = false
             var waypointPressedCount = 0
             var lastActionWasOptions = false
+            var lastKnownRailIndex: Int? = nil
 
             for step in 1...34 {
                 if Task.isCancelled { return }
@@ -7678,6 +8861,15 @@ public final class NativePS5StudioModel: ObservableObject {
                 // category + white-bar highlighted item during list scrolling (cuts map search from 85s -> ~20s!).
                 // NEVER skip VLM right after pressing OPTIONS (prevents open/close pause toggle loop if OCR misses faint text!).
                 let ocrCatNow = self.menuShopCatalog.matchCategoryIndex(vlmTitle: "", ocrLines: ocrLines)
+                // Fast collapsed-rail stepping (Run 1 #196 fix): when sidebar collapsed back to the 9-icon rail
+                // and we already know `lastKnownRailIndex != target.categoryIndex`, step at 0.45s/click with 0 VLM calls!
+                let fastCollapsedRailStep = looksMapNow
+                    && !ocrJoined.contains("關閉選單")
+                    && ocrCatNow == nil
+                    && inRailMode
+                    && lastKnownRailIndex != nil
+                    && target.categoryIndex != nil
+                    && lastKnownRailIndex != target.categoryIndex
                 let fastOCRListScroll = looksMapNow
                     && phase == .selectingItem
                     && ocrJoined.contains("關閉選單")
@@ -7685,7 +8877,13 @@ public final class NativePS5StudioModel: ObservableObject {
                     && !ocrPack.highlightedItem.isEmpty
                     && !VLMMapSearchDecisionEngine.matchesTarget(ocrPack.highlightedItem, target: target)
                 let vlm: VLMMapSearchStepResult
-                if fastOCRListScroll, let catNow = ocrCatNow {
+                if fastCollapsedRailStep {
+                    vlm = VLMMapSearchStepResult(
+                        screenType: "map_menu",
+                        sidebarExpanded: false,
+                        reasonZh: "收合圖示列極速步進 [\(lastKnownRailIndex!)] → [\(target.categoryIndex!)]（零 VLM 延遲）"
+                    )
+                } else if fastOCRListScroll, let catNow = ocrCatNow {
                     vlm = VLMMapSearchStepResult(
                         screenType: "map_menu",
                         sidebarExpanded: true,
@@ -7726,7 +8924,8 @@ public final class NativePS5StudioModel: ObservableObject {
                     waypointPressedCount: waypointPressedCount,
                     autoCloseMap: autoCloseMap,
                     highlightedOCR: ocrPack.highlightedItem,
-                    detectedFocusOnRail: ocrPack.focusOnRail
+                    detectedFocusOnRail: fastCollapsedRailStep ? true : ocrPack.focusOnRail,
+                    lastKnownRailIndex: lastKnownRailIndex
                 )
 
                 let el = ((Date().timeIntervalSinceReferenceDate - t0) * 10.0).rounded() / 10.0
@@ -7763,6 +8962,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 phase = dec.nextPhase
                 inRailMode = dec.inRailMode
                 enteredBranchList = dec.enteredBranchList
+                lastKnownRailIndex = dec.updatedRailIndex
                 if dec.action == "cross" && (dec.nextPhase == .verifyingWaypoint) {
                     waypointPressedCount += 1
                 }
@@ -7772,10 +8972,12 @@ public final class NativePS5StudioModel: ObservableObject {
                     self.pressManual(dec.action, duration: holdDur)
                 }
                 lastActionWasOptions = (dec.action == "options")
-                // Deliberately wait for menu animation & map pan to settle (shorter 0.55s during fast OCR list scroll!)
-                let settleNs: UInt64 = fastOCRListScroll
-                    ? 550_000_000
-                    : ((dec.action == "options" || dec.action == "cross" || dec.action == "circle") ? 1_450_000_000 : 900_000_000)
+                // Deliberately wait for menu animation & map pan to settle (0.45s for collapsed-rail rapid steps, 0.55s for fast OCR scroll!)
+                let settleNs: UInt64 = fastCollapsedRailStep
+                    ? 450_000_000
+                    : (fastOCRListScroll
+                        ? 550_000_000
+                        : ((dec.action == "options" || dec.action == "cross" || dec.action == "circle") ? 1_450_000_000 : 900_000_000))
                 try? await Task.sleep(nanoseconds: settleNs)
             }
 
@@ -8102,7 +9304,7 @@ public final class NativePS5StudioModel: ObservableObject {
         @inline(__always) func r3f(_ v: Float) -> Double { (Double(v) * 1000.0).rounded() / 1000.0 }
         let pidSnap = minimapPID.step(cv: cv, dt: 0.033)
         let s0Pair: (SwiftSceneState, SwiftS0Output)
-        if moduleToggles.enableSwiftS0 && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled), let pb = decoder.latestPixelBuffer() {
+        if !isPureTrainingMode && moduleToggles.enableSwiftS0 && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled), let pb = decoder.latestPixelBuffer() {
             s0Pair = swiftS0Engine.step(pixelBuffer: pb, dt: 0.033)
         } else {
             s0Pair = (SwiftSceneState.empty, SwiftS0Output())
@@ -8410,6 +9612,9 @@ public final class NativePS5StudioModel: ObservableObject {
     }
 
     private func runANEPerceptionLoop() async {
+        // When running standalone V2.2-Final Local ML World-Model mode, skip ALL heavy legacy Depth/YOLO/CLIP/BEV
+        // inference so Apple M4 ANE is 100% dedicated to V2.2-Final!
+        if enginePreset == .localWorldModelV2 { return }
         let perceptor = anePerceptor
         let dec = decoder
         perceptor.setDedicatedDepthLoopActive(true)
@@ -8469,6 +9674,7 @@ public final class NativePS5StudioModel: ObservableObject {
             // when Metal GPU flow/disocclusion telemetry detects a fast camera whip-pan or scene cut!
             while !Task.isCancelled {
                 guard let self else { break }
+                if self.enginePreset == .localWorldModelV2 || self.isPureTrainingMode { break }
                 let shouldRun = self.isAIRunning || self.isRecordingEpisode || self.isShadowPredictionEnabled || self.fsdLiveHUDEnabled || self.isHumanTakingOver || self.physicalControllerConnected
                 if !shouldRun { break }
                 let blocked = self.isPausedForVLM
@@ -8518,7 +9724,9 @@ public final class NativePS5StudioModel: ObservableObject {
                 gpuBridge.enabled = false
                 gpuBridge.pendingPB = nil
             }
-            dec.setDecodedPixelBufferHandler(nil)
+            if enginePreset != .localWorldModelV2 {
+                dec.setDecodedPixelBufferHandler(nil)
+            }
             perceptor.setDedicatedDepthLoopActive(false)
         }
         var lastDepthRunTs: TimeInterval = 0
@@ -8526,7 +9734,7 @@ public final class NativePS5StudioModel: ObservableObject {
         var lastRecordedDepthTs: TimeInterval = 0
         var lastRecordedMultiTileTs: TimeInterval = 0
         var lastRecordedSemSegTs: TimeInterval = 0
-        while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled || isHumanTakingOver || physicalControllerConnected) {
+        while !Task.isCancelled && !isPureTrainingMode && enginePreset != .localWorldModelV2 && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled || isHumanTakingOver || physicalControllerConnected) {
             if isPausedForVLM || activeBranch == .menuOCR {
                 // Inside pause/menu: freeze all frame-based AI (Depth / YOLO / MobileCLIP / Flow / Traversability)
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -9031,6 +10239,48 @@ public final class NativePS5StudioModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    public func setPureTrainingMode(_ enabled: Bool) {
+        guard isPureTrainingMode != enabled else { return }
+        isPureTrainingMode = enabled
+        if enabled {
+            if isAIRunning {
+                stopAI(cancelMapSearch: true)
+            }
+            v22FrameGate.lock.withLock {
+                v22FrameGate.autoRunActive = false
+                v22FrameGate.latestPB = nil
+            }
+            isShadowPredictionEnabled = false
+            aneLoopTask?.cancel()
+            aneLoopTask = nil
+            visionLoopTask?.cancel()
+            visionLoopTask = nil
+            aiLoopTask?.cancel()
+            aiLoopTask = nil
+            localMetaVLMLoopTask?.cancel()
+            localMetaVLMLoopTask = nil
+            system2LoopTask?.cancel()
+            system2LoopTask = nil
+            cloudActionChunkLoopTask?.cancel()
+            cloudActionChunkLoopTask = nil
+            decoder.setAIExtractionEnabled(isRecordingEpisode)
+            setMiniTraceExpanded(false)
+            currentDecisionSource = "🎓 純淨訓練錄影模式（零背景 AI • 60 FPS 流暢畫面）"
+        } else {
+            decoder.setAIExtractionEnabled(isAIRunning || fsdLiveHUDEnabled || isRecordingEpisode || isV22RolloutRecording)
+            if enginePreset == .localWorldModelV2 && isConnected {
+                setMiniTraceExpanded(true)
+                if isAIRunning || fsdLiveHUDEnabled {
+                    attachV22H264FrameHandler(force: true)
+                    v22FrameGate.lock.withLock {
+                        v22FrameGate.autoRunActive = true
+                        v22FrameGate.passivePreviewOnly = !isAIRunning
+                    }
+                }
+            }
+        }
+    }
+
     public func startTrainingRecording(autoTriggered: Bool = false) {
         guard !isRecordingEpisode else { return }
         let baseURL = URL(fileURLWithPath: datasetsDirectoryPath)
@@ -9052,22 +10302,28 @@ public final class NativePS5StudioModel: ObservableObject {
             recordingFrameCount = 0
             recordingDurationSeconds = 0
             pendingRecording = nil
-            // Ensure perception + non-Live Shadow Prediction are active during training recording
-            // so every recorded frame captures BOTH human keys and AI predicted keys side-by-side!
-            if isConnected {
-                if !isShadowPredictionEnabled {
-                    isShadowPredictionEnabled = true
-                }
-                if aneLoopTask == nil {
-                    aneLoopTask = Task { [weak self] in
-                        await self?.runANEPerceptionLoop()
+            // In Pure Training Mode, NEVER start background AI / ANE / Shadow Prediction so video stays silky-smooth 60 FPS!
+            if isPureTrainingMode {
+                isShadowPredictionEnabled = false
+                trainingStatusMessage = autoTriggered
+                    ? "⚡ 手把自動接管錄製中（零背景 AI • 流暢模式）"
+                    : "⏺ 純淨錄製中（零背景 AI • 60 FPS 流暢畫面）"
+            } else {
+                if isConnected {
+                    if !isShadowPredictionEnabled {
+                        isShadowPredictionEnabled = true
                     }
+                    if aneLoopTask == nil {
+                        aneLoopTask = Task { [weak self] in
+                            await self?.runANEPerceptionLoop()
+                        }
+                    }
+                    ensureShadowPredictionRunning()
                 }
-                ensureShadowPredictionRunning()
+                trainingStatusMessage = autoTriggered
+                    ? "⚡ 偵測到手把介入！自動錄製 50 FPS 畫面 + 人類vsAI影子預測按鍵..."
+                    : "⏺ 錄製中（50 FPS 畫面 + 人類按鍵 + 👻 AI影子預測對照）..."
             }
-            trainingStatusMessage = autoTriggered
-                ? "⚡ 偵測到手把介入！自動錄製 50 FPS 畫面 + 人類vsAI影子預測按鍵..."
-                : "⏺ 錄製中（50 FPS 畫面 + 人類按鍵 + 👻 AI影子預測對照）..."
             appendTimeline(source: "🎓 訓練錄製", detail: trainingStatusMessage)
         } catch {
             trainingStatusMessage = "❌ 開始錄製失敗：\(error.localizedDescription)"
@@ -9080,7 +10336,7 @@ public final class NativePS5StudioModel: ObservableObject {
         if !isAIRunning {
             isShadowPredictionEnabled = false
         }
-        decoder.setAIExtractionEnabled(isAIRunning || isRecordingProofVideo || fsdLiveHUDEnabled)
+        decoder.setAIExtractionEnabled(isPureTrainingMode ? false : (isAIRunning || isRecordingProofVideo || fsdLiveHUDEnabled))
         recordingTriggeredByAutoTakeover = false
         Task { [weak self] in
             guard let self else { return }
@@ -9960,9 +11216,16 @@ public final class NativePS5StudioModel: ObservableObject {
 
         var lastSuccessfulMetaTs: TimeInterval = 0
         var leftMenuAt: TimeInterval = 0
-        while !Task.isCancelled && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled || isHumanTakingOver || physicalControllerConnected) {
+        while !Task.isCancelled && !isPureTrainingMode && enginePreset != .localWorldModelV2 && (isAIRunning || isRecordingEpisode || isShadowPredictionEnabled || fsdLiveHUDEnabled || isHumanTakingOver || physicalControllerConnected) {
             guard isConnected else {
                 try? await Task.sleep(nanoseconds: 300_000_000)
+                continue
+            }
+            if isHumanTakingOver || (Date().timeIntervalSinceReferenceDate - lastHumanActiveTime) < 1.5 {
+                if localMetaVLMStatus != "🎮 手把介入中（VLM 暫停）" {
+                    localMetaVLMStatus = "🎮 手把介入中（VLM 暫停）"
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
                 continue
             }
             guard shouldRunLocalMetaVLM && moduleToggles.enableLocalS2VLM else {
@@ -10503,6 +11766,404 @@ public final class NativePS5StudioModel: ObservableObject {
         } catch {
             errorMessage = "本地 VLM 選單導航重試中：\(error.localizedDescription)"
             return nil
+        }
+    }
+
+    // MARK: - V3 Lightweight ~3Hz Pure-CPU Vision OCR Loop (Strict 0% Metal GPU, Zero Depth/YOLO/CLIP)
+
+    /// Classifies QTE type from V3 pure-CPU OCR lines using the exact same keyword contract as `ANEPerceptor.detectQTEType`.
+    public nonisolated static func classifyV3OCRQTEType(from lines: [String]) -> String {
+        let allLower = lines.joined(separator: " ").lowercased()
+        guard !allLower.isEmpty else { return "none" }
+        let mashKeywords = ["mash", "tap", "struggle", "resist", "break free", "shove", "pull out", "連按", "方塊", "掙脫", "拉扯"]
+        if mashKeywords.contains(where: { allLower.contains($0) }) { return "mash_square" }
+        let clonerKeywords = [
+            "cloner", "clone key", "signal", "frequency", "align", "jammer",
+            "複製", "複製鑰匙", "遙控器", "訊號", "匹配", "對齊", "頻率"
+        ]
+        if clonerKeywords.contains(where: { allLower.contains($0) }) { return "key_cloner" }
+        let lockLKeywords = ["rotate l", "left stick", "safe dial", "turn l", "保險箱"]
+        if lockLKeywords.contains(where: { allLower.contains($0) }) { return "lockpick_l" }
+        let lockRKeywords = [
+            "rotate r", "right stick", "slim jim", "lockpick", "snap gun", "turn r",
+            "撬鎖", "開鎖", "勾門鎖", "勾車鎖", "解鎖", "鎖芯", "旋轉",
+            "找到正確", "保持不動", "微調", "接電", "點火", "轉動"
+        ]
+        if lockRKeywords.contains(where: { allLower.contains($0) }) { return "lockpick_r" }
+        return "none"
+    }
+
+    private nonisolated static func runV3PureCPUOCR(cgImage: CGImage?, pixelBuffer: CVPixelBuffer?) -> (lines: [String], qteType: String) {
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .fast
+        req.usesCPUOnly = true // Strictly 0% Metal GPU!
+        req.recognitionLanguages = ["zh-Hant", "en-US"]
+        req.usesLanguageCorrection = false
+
+        let handler: VNImageRequestHandler
+        if let cg = cgImage {
+            handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        } else if let pb = pixelBuffer {
+            handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
+        } else {
+            return ([], "none")
+        }
+
+        try? handler.perform([req])
+        let obs = req.results ?? []
+        var lines: [String] = []
+        lines.reserveCapacity(obs.count)
+        for o in obs {
+            if let s = o.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                lines.append(s)
+            }
+        }
+        return (lines, classifyV3OCRQTEType(from: lines))
+    }
+
+    private func startV3LightweightCPUTextLoop() {
+        v3LiveOCRLoopTask?.cancel()
+        v3LiveOCRLoopTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                guard self.enginePreset == .localWorldModelV2 && self.isAIRunning else { break }
+                if !self.isPureTrainingMode && !self.isHumanTakingOver && !self.mapSearchState.isRunning {
+                    let cg = self.decoder.latestCGImage()
+                    let pb = (cg == nil) ? self.decoder.latestPixelBuffer() : nil
+                    if cg != nil || pb != nil {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        let result = await Task.detached(priority: .utility) {
+                            Self.runV3PureCPUOCR(cgImage: cg, pixelBuffer: pb)
+                        }.value
+                        let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                        if !Task.isCancelled && self.enginePreset == .localWorldModelV2 && self.isAIRunning {
+                            self.v3LiveOCRLines = result.lines
+                            self.v3LiveOCRQTEType = result.qteType
+                            self.computeProfiler.record(lane: "CPU", task: "V3 PureCPU OCR", durationMs: max(0.5, ocrMs))
+                        }
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 330_000_000) // ~3Hz lightweight CPU polling
+            }
+        }
+    }
+
+    private func stopV3LightweightCPUTextLoop() {
+        v3LiveOCRLoopTask?.cancel()
+        v3LiveOCRLoopTask = nil
+        v3LiveOCRLines = []
+        v3LiveOCRQTEType = "none"
+    }
+
+    // MARK: - V2.2 Item 1: Pause-to-Plan 4-Stage Startup Protocol (100% Local 127.0.0.1:8787)
+
+    private func v22MinimapVisibleNow() -> Bool {
+        let liveCV = decoder.latestDirectCV()
+        let directVisible = liveCV.purePursuitArrowDetected || liveCV.gpsDetected
+        let gatedVisible = v22FrameGate.lock.withLock { v22FrameGate.latestMinimapVisible }
+        return directVisible || gatedVisible
+    }
+
+    @MainActor
+    private func runV22PauseToPlanStartup(goalPrompt: String) async {
+        defer {
+            if !isAIRunning || enginePreset != .localWorldModelV2 {
+                v22PausePlanPhase = .idle
+            }
+            v22PausePlanTask = nil
+        }
+
+        // Capture live gameplay frame BEFORE pausing so S2 sees the actual street/parking/interior scene
+        let prePauseCG = decoder.latestCGImage()
+        let prePauseOut = worldModelV22.latestOutput
+        let prePauseMinimap = v22MinimapVisibleNow()
+        let alreadyInMenu = (prePauseOut.valid && (prePauseOut.s1.state == .menu || prePauseOut.s1.state == .map))
+
+        // Step 1: Pause & freeze the game world via OPTIONS (timeout <= 2.5s)
+        v22PausePlanPhase = .pausingGame
+        v22StatusText = v22PausePlanPhase.displayNameZh
+        var sentOptionsToPause = false
+        if isConnected && isLiveControl && !alreadyInMenu {
+            pressManual("options", duration: 0.18)
+            sentOptionsToPause = true
+            let deadline = Date().timeIntervalSinceReferenceDate + 2.5
+            while !Task.isCancelled && isAIRunning && Date().timeIntervalSinceReferenceDate < deadline {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                let s1 = worldModelV22.latestOutput.s1
+                if worldModelV22.latestOutput.valid && (s1.state == .menu || !v22MinimapVisibleNow()) {
+                    break
+                }
+            }
+        }
+        guard !Task.isCancelled, isAIRunning, enginePreset == .localWorldModelV2 else { return }
+
+        // Step 2: While paused (0% S0 interference, 100% GPU free), call local 127.0.0.1:8787 S2 VLM to plan steps
+        v22PausePlanPhase = .planningWithS2
+        v22StatusText = v22PausePlanPhase.displayNameZh
+        var plannedSteps = V22PausePlanStep.defaultSteps(for: goalPrompt)
+        var s2SummaryNote = "套用結構化步驟鏈（\(plannedSteps.count) 步）"
+
+        if isLocalMetaVLMEnabled,
+           let cg = prePauseCG ?? decoder.latestCGImage(),
+           let jpegData = try? FrameCapturer.encodeJPEG(image: cg, maxDimension: 512, quality: 0.62),
+           let url = URL(string: "http://127.0.0.1:8787/v1/local_meta") {
+            let localModel = localMetaVLMModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let payload: [String: Any] = [
+                "image_b64": jpegData.base64EncodedString(),
+                "long_term_goal": goalPrompt,
+                "short_term_goal": "Pause-to-Plan 步驟規劃：請根據目前畫面輸出 JSON 陣列 [{\"stepId\":1,\"label\":\"...\",\"intentPrompt\":\"walk_explore|approach_car|interact_unlock|mark_paynspray_map|drive_straight|sell_car_menu\",\"targetClass\":\"vehicle|road|person\",\"doneCondition\":\"...\"}]",
+                "scene_hint": "v22_pause_to_plan s1=\(prePauseOut.s1.state.rawValue) minimap=\(prePauseMinimap ? 1 : 0)",
+                "max_tokens": 220,
+                "model_id": localModel.isEmpty ? "mlx-community/Qwen2.5-VL-3B-Instruct-6bit" : localModel
+            ]
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 6.5
+            if let body = try? JSONSerialization.data(withJSONObject: payload) {
+                req.httpBody = body
+                let t0 = Date().timeIntervalSinceReferenceDate
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let latMs = Int(((Date().timeIntervalSinceReferenceDate - t0) * 1000.0).rounded())
+                    computeProfiler.record(lane: "GPU", task: "V3 Pause-to-Plan S2", durationMs: Double(max(10, latMs)))
+                    let obs = (json["observation"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let micro = (json["microGoal"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let advice = (json["handlingAdvice"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let combinedText = [obs, micro, advice].joined(separator: "\n")
+                    let parsed = V22PausePlanStep.parseFromJSONText(combinedText, fallbackGoal: goalPrompt)
+                    if !parsed.isEmpty {
+                        plannedSteps = parsed
+                    }
+                    let shortObs = obs.isEmpty ? (micro.isEmpty ? "本地 S2 已確認場景" : micro) : String(obs.prefix(64))
+                    s2SummaryNote = "本地 S2（\(latMs)ms）：\(shortObs)"
+                }
+            }
+        }
+        guard !Task.isCancelled, isAIRunning, enginePreset == .localWorldModelV2 else { return }
+
+        // Step 3: Resume live gameplay (press CIRCLE / OPTIONS and verify minimapVisible <= 2.5s)
+        v22PausePlanPhase = .resumingGame
+        v22StatusText = v22PausePlanPhase.displayNameZh
+        let curS1BeforeResume = worldModelV22.latestOutput.s1
+        let needResume = sentOptionsToPause || (worldModelV22.latestOutput.valid && (curS1BeforeResume.state == .menu || curS1BeforeResume.state == .map || !v22MinimapVisibleNow()))
+        if isConnected && isLiveControl && needResume {
+            pressManual("circle", duration: 0.22)
+            let resumeStart = Date().timeIntervalSinceReferenceDate
+            var retriedOptions = false
+            while !Task.isCancelled && isAIRunning && (Date().timeIntervalSinceReferenceDate - resumeStart) < 2.5 {
+                try? await Task.sleep(nanoseconds: 140_000_000)
+                let s1 = worldModelV22.latestOutput.s1
+                if worldModelV22.latestOutput.valid && v22MinimapVisibleNow() && s1.state != .menu && s1.state != .map {
+                    break
+                }
+                if !retriedOptions && (Date().timeIntervalSinceReferenceDate - resumeStart) > 1.25 {
+                    retriedOptions = true
+                    pressManual("options", duration: 0.18)
+                }
+            }
+        }
+        guard !Task.isCancelled, isAIRunning, enginePreset == .localWorldModelV2 else { return }
+
+        // Step 4: Align `currentStepIndex` against live S1 GameState and launch 60Hz pure-ANE control!
+        v22PausePlanPhase = .aligningStep
+        v22StatusText = v22PausePlanPhase.displayNameZh
+        let nowTs = Date().timeIntervalSinceReferenceDate
+        worldModelV22.applyPausePlan(goalText: goalPrompt, steps: plannedSteps, nowTs: nowTs)
+        v22PausePlanSteps = plannedSteps
+        v22GoalText = worldModelV22.currentGoalText
+        let stepSnap = worldModelV22.latestOutput.v3
+        let stepIdxDisplay = max(1, stepSnap.pausePlanStepIndex + 1)
+        let stepLabelDisplay = plannedSteps.indices.contains(stepSnap.pausePlanStepIndex)
+            ? plannedSteps[stepSnap.pausePlanStepIndex].label
+            : (plannedSteps.first?.label ?? "執行中")
+
+        v22PausePlanPhase = .active
+        v22StatusText = worldModelV22.statusSummary
+        currentDecisionSource = "🧠 V3 運行中｜Step [\(stepIdxDisplay)/\(plannedSteps.count)] \(stepLabelDisplay)"
+        statusMessage = "🧠 V3 Pause-to-Plan 完成（Step \(stepIdxDisplay)/\(plannedSteps.count)：\(stepLabelDisplay)）"
+        appendTimeline(
+            source: "🧠 V3 Pause-to-Plan",
+            detail: "\(s2SummaryNote) → 對齊 Step [\(stepIdxDisplay)/\(plannedSteps.count)] \(stepLabelDisplay)（0% GPU 啟動）"
+        )
+    }
+
+    // MARK: - V2.2 On-Demand GPU Local MLX VLM Escalation (0% GPU When Idle)
+
+    private static func buttonMaskForV22VLM(_ buttonName: String) -> UInt32 {
+        switch buttonName.lowercased() {
+        case "cross": return UInt32(CB_BTN_CROSS)
+        case "circle": return UInt32(CB_BTN_CIRCLE)
+        case "square": return UInt32(CB_BTN_SQUARE)
+        case "triangle": return UInt32(CB_BTN_TRIANGLE)
+        case "options": return UInt32(CB_BTN_OPTIONS)
+        case "dpad_up", "up": return UInt32(CB_BTN_DPAD_UP)
+        case "dpad_down", "down": return UInt32(CB_BTN_DPAD_DOWN)
+        case "dpad_left", "left": return UInt32(CB_BTN_DPAD_LEFT)
+        case "dpad_right", "right": return UInt32(CB_BTN_DPAD_RIGHT)
+        case "l1": return UInt32(CB_BTN_L1)
+        case "r1": return UInt32(CB_BTN_R1)
+        default: return 0
+        }
+    }
+
+    private var v22LastAutoHardExampleTs: TimeInterval = 0
+
+    /// Automatically logs VLM-detected S1 blind spots (e.g. Photo Mode / sub-menu misclassified as driving/on-foot)
+    /// into `world_model_v1/v3_hard_examples/{frames,labels.jsonl}` for V3 training & rule graduation.
+    private func recordV3HardExampleFromVLM(
+        jpegData: Data,
+        s1Predicted: V22S1State,
+        groundTruthS1: String,
+        subLabel: String,
+        button: String,
+        vlmReason: String,
+        minimapVisible: Bool
+    ) {
+        let nowTs = Date().timeIntervalSinceReferenceDate
+        guard (nowTs - v22LastAutoHardExampleTs) >= 15.0 else { return }
+        v22LastAutoHardExampleTs = nowTs
+        let projDir = resolvedProjectDir()
+        DispatchQueue.global(qos: .utility).async {
+            let baseDir = URL(fileURLWithPath: projDir)
+                .appendingPathComponent("world_model_v1/v3_hard_examples", isDirectory: true)
+            let framesDir = baseDir.appendingPathComponent("frames", isDirectory: true)
+            try? FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
+            let df = DateFormatter()
+            df.dateFormat = "yyyyMMdd_HHmmss"
+            let stamp = df.string(from: Date())
+            let safeSub = subLabel.replacingOccurrences(of: " ", with: "_")
+            let fname = "\(stamp)_auto_\(safeSub).jpg"
+            let frameURL = framesDir.appendingPathComponent(fname)
+            try? jpegData.write(to: frameURL, options: .atomic)
+
+            let iso = ISO8601DateFormatter().string(from: Date())
+            let rec: [String: Any] = [
+                "timestamp": iso,
+                "imagePath": "frames/\(fname)",
+                "source": "vlm_teacher_auto",
+                "s1Predicted": s1Predicted.rawValue,
+                "groundTruthS1": groundTruthS1,
+                "subLabel": subLabel,
+                "minimapVisible": minimapVisible,
+                "expectedAction": ["button": button, "r2": 0.0, "l2": 0.0, "lx": 0.0, "ly": 0.0],
+                "workaroundRule": "assist.no_minimap_menu_escape",
+                "note": vlmReason,
+                "sampleWeight": 6.0
+            ]
+            if let lineData = try? JSONSerialization.data(withJSONObject: rec),
+               var line = String(data: lineData, encoding: .utf8) {
+                line.append("\n")
+                let labelsURL = baseDir.appendingPathComponent("labels.jsonl")
+                if let fh = try? FileHandle(forWritingTo: labelsURL) {
+                    fh.seekToEndOfFile()
+                    fh.write(Data(line.utf8))
+                    try? fh.close()
+                } else {
+                    try? Data(line.utf8).write(to: labelsURL, options: .atomic)
+                }
+            }
+        }
+    }
+
+    private func runV22LocalMLXVLMAssist(request: WorldModelV22Pipeline.VLMAssistRequest, isLive: Bool) async {
+        defer { v22VLMAssistInFlight = false }
+        guard enginePreset == .localWorldModelV2, isAIRunning, worldModelV22.vlmAssistEnabled, !isPureTrainingMode, !isHumanTakingOver, (Date().timeIntervalSinceReferenceDate - lastHumanActiveTime) >= 1.5 else { return }
+        guard let cg = decoder.latestCGImage(),
+              let jpegData = try? FrameCapturer.encodeJPEG(image: cg, maxDimension: 512, quality: 0.60) else {
+            return
+        }
+
+        let localModel = isLocalMetaVLMEnabled ? localMetaVLMModelID : nil
+        localMetaVLMStatus = "🧠 V3 喚醒 GPU MLX VLM：\(request.reasonZh)"
+        computeProfiler.tickBlock("v22_vlm")
+
+        let promptGoal: String
+        if request.activeNodeId == "sell_car_menu" {
+            promptGoal = "目前在給點顏色噴漆店賣車選單：請選擇「出售載具」(Sell Vehicle) 並按 cross (✕) 確認賣車賺錢；若已賣出完成請按 circle (○) 離開返回遊戲。"
+        } else if request.isMenuAssist {
+            promptGoal = "退出選單返回遊戲（非搜尋商店）：目前 V3 世界模型停在暫停選單、地圖或攝影工坊，請按 circle (○) 關閉選單返回實況遊戲。"
+        } else {
+            promptGoal = "目前 V3 世界模型因「\(request.brokenRule)」連續卡住 \(request.consecutiveBreaks) 次（S1=\(request.s1State.rawValue)，節點=\(request.activeNodeId)）。若停在選單/地圖請按 circle (○) 退出返回遊戲，若已在實戰請回報 gameplay。"
+        }
+
+        do {
+            let nav = try await System2Deliberator.requestVLMMenuNav(
+                jpegData: jpegData,
+                goal: promptGoal,
+                modelID: localModel
+            )
+            computeProfiler.record(lane: "GPU", task: "V3 MLX VLM", durationMs: Double(max(10, nav.latencyMs)))
+            computeProfiler.tickBlock("v22_vlm")
+
+            guard enginePreset == .localWorldModelV2, isAIRunning, !isHumanTakingOver else {
+                localMetaVLMStatus = "💤 休眠中（V3 按需喚醒 · 0% GPU）"
+                return
+            }
+
+            if !nav.isGameplay, let btn = nav.normalizedButton {
+                let mask = Self.buttonMaskForV22VLM(btn)
+                if isLive && mask != 0 {
+                    v22VLMOverrideButtonMask = mask
+                    v22VLMOverrideKeyName = btn
+                    v22VLMOverrideUntilTs = Date().timeIntervalSinceReferenceDate + 0.26
+                }
+                if request.activeNodeId == "sell_car_menu"
+                    && (nav.reason.contains("沒有興趣") || nav.reason.contains("無法出售") || nav.reason.contains("個人載具")) {
+                    worldModelV22.notifyUnsellableVehicle(nowTs: Date().timeIntervalSinceReferenceDate)
+                    appendTimeline(source: "🚫 V3 VLM 賣車", detail: "VLM 偵測此車無法出售（\(nav.reason)）→ 自動下車換偷街車")
+                }
+                // Auto-log V3 Hard Example whenever local VLM catches a menu/photo-mode that S1 misclassified as gameplay!
+                if request.s1State == .inVehicle || request.s1State == .onFoot || request.s1State == .indoors {
+                    let isPhoto = nav.reason.contains("攝影") || nav.highlighted.contains("鏡頭") || nav.reason.contains("PHOTO_MODE")
+                    recordV3HardExampleFromVLM(
+                        jpegData: jpegData,
+                        s1Predicted: request.s1State,
+                        groundTruthS1: nav.screenType == "map_menu" ? "map" : "menu",
+                        subLabel: isPhoto ? "photo_mode_studio" : nav.screenType,
+                        button: btn,
+                        vlmReason: nav.reason,
+                        minimapVisible: v22MinimapVisibleNow()
+                    )
+                }
+                let detail = "V3 GPU MLX VLM（\(request.reasonZh)）→ 畫面=\(nav.screenType) 按 [\(btn)]（\(nav.reason)）"
+                v22StatusText = "🧠 VLM 協助：按 [\(btn)]"
+                appendTimeline(source: "🧠 V3 MLX VLM", detail: detail, latencyMs: nav.latencyMs)
+            } else if !request.isMenuAssist {
+                // Rule loop breaker escalated during live gameplay -> pivot S2 intent chain ONLY when not in steal_and_sell_car!
+                let curPreset = worldModelV22.latestOutput.s2.presetKey
+                if curPreset == "steal_and_sell_car" {
+                    let detail = "V3 GPU MLX VLM（\(request.reasonZh)）→ 維持 steal_and_sell_car 6階段任務不降級（\(nav.reason)）"
+                    v22StatusText = "🧠 VLM 保持賣車任務"
+                    appendTimeline(source: "🧠 V3 MLX VLM", detail: detail, latencyMs: nav.latencyMs)
+                } else {
+                    let nextGoal: String = {
+                        if request.s1State == .inVehicle {
+                            return "drive_cruise"
+                        }
+                        if request.activeNodeId == "enter_car" || request.activeNodeId == "approach_car" || request.brokenRule == "ENTER_CAR_TRIANGLE" {
+                            return "on_foot_explore"
+                        }
+                        return (worldModelV22.currentGoalText == "on_foot_explore") ? "find_car_and_cruise" : "on_foot_explore"
+                    }()
+                    worldModelV22.setGoal(nextGoal)
+                    v22GoalText = worldModelV22.currentGoalText
+                    let detail = "V3 GPU MLX VLM（\(request.reasonZh)）→ 實戰脫困切換 S2 意圖鏈為「\(nextGoal)」（\(nav.reason)）"
+                    v22StatusText = "🧠 VLM 切換 S2 → \(nextGoal)"
+                    appendTimeline(source: "🧠 V3 MLX VLM", detail: detail, latencyMs: nav.latencyMs)
+                }
+            } else {
+                appendTimeline(
+                    source: "🧠 V3 MLX VLM",
+                    detail: "V3 GPU MLX VLM 確認已在實戰畫面（\(nav.reason)），交還純 ANE 控制",
+                    latencyMs: nav.latencyMs
+                )
+            }
+            localMetaVLMStatus = "💤 休眠中（上次 V3 協助 \(nav.latencyMs)ms · 0% GPU）"
+        } catch {
+            localMetaVLMStatus = "💤 休眠中（V3 MLX VLM 略過：\(error.localizedDescription)）"
         }
     }
 

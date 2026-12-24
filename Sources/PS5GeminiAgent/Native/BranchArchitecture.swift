@@ -48,9 +48,10 @@ public enum GameplaySituation: String, CaseIterable, Codable, Identifiable, Send
     }
 }
 
-/// Simplified 3-option AI Engine Mode for the Studio right sidebar.
+/// Simplified 4-option AI Engine Mode for the Studio right sidebar & engine monitor.
 public enum StudioEnginePreset: String, CaseIterable, Codable, Identifiable, Sendable {
     case pureLocal = "pure-local"
+    case localWorldModelV2 = "local-world-model-v2"
     case localPlusCloud = "local-plus-cloud"
     case cloudJevFlash = "cloud-jev-flash"
 
@@ -59,14 +60,16 @@ public enum StudioEnginePreset: String, CaseIterable, Codable, Identifiable, Sen
     public var displayNameZh: String {
         switch self {
         case .pureLocal: return "🏠 1. 純本地（S0+Jev+VLM）"
-        case .localPlusCloud: return "⚡ 2. 本地 + 雲端（糾錯）"
-        case .cloudJevFlash: return "☁️ 3. 雲端 Jev + Flash"
+        case .localWorldModelV2: return "🧠 2. 本地 ML 世界模型 (V3)"
+        case .localPlusCloud: return "⚡ 3. 本地 + 雲端（糾錯）"
+        case .cloudJevFlash: return "☁️ 4. 雲端 Jev + Flash"
         }
     }
 
     public var shortTag: String {
         switch self {
         case .pureLocal: return "純本地 S0+Jev+VLM"
+        case .localWorldModelV2: return "ML世界模型 V3"
         case .localPlusCloud: return "本地+雲端糾錯"
         case .cloudJevFlash: return "雲端 Jev+Flash"
         }

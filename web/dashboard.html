@@ -1029,10 +1029,15 @@
         <div id="ttcSummaryBox" class="mono" style="font-size:11.5px;color:#fde68a;margin-bottom:4px;">-</div>
         <div id="worldMemBox" style="display:flex;flex-wrap:wrap;gap:4px;"></div>
       </div>
-      <div style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.18);">
+      <div id="bevDisabledBanner" style="margin-top:8px;padding:8px 10px;border-top:1px solid rgba(148,163,184,0.18);display:flex;justify-content:space-between;align-items:center;background:#0a1120;border-radius:6px;">
+        <div style="font-size:11px;color:#38bdf8;font-weight:700;">🧭 BEV 已關閉（目前控制模式：純 GPS 路線 + 最深 Depth 導引）</div>
+        <button class="ghost" style="padding:2px 8px;font-size:10.5px;color:#4ade80;" onclick="toggleBEVFeedback(true)">開啟 BEV 回饋</button>
+      </div>
+      <div id="bevMonitorSection" style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.18);display:none;">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
           <div style="font-size:11px;color:#5eead4;font-weight:700;">🗺️ 即時 BEV 模型監控 &amp; 熱微調 (0 秒免編譯 · config/bev_tuning.json)</div>
           <div class="row" style="gap:4px;">
+            <button class="ghost" style="padding:2px 7px;font-size:10.5px;color:#fb923c;" onclick="toggleBEVFeedback(false)">關閉 BEV</button>
             <button class="ghost" style="padding:2px 7px;font-size:10.5px;color:#38bdf8;" onclick="saveBevTuning()">套用</button>
             <button class="ghost" style="padding:2px 7px;font-size:10.5px;color:#94a3b8;" onclick="resetBevTuning()">還原預設</button>
           </div>
@@ -1284,6 +1289,7 @@ const MODULE_TOGGLE_GROUPS = [
       ['enableLocalS1Jev', '🤖 本地 S1 Jev'],
       ['enableLocalS2VLM', '👁️ 本地 VLM(純描述)'],
       ['enableCloudS3Auditor', '☁️ 雲端 S2/S3 反思'],
+      ['enableBEVFeedback', '🗺️ BEV控制回饋'],
       ['enableDecisionTreeUI', '🌳 決策樹UI顯示']
     ]
   },
@@ -3020,11 +3026,29 @@ function renderBevModelCanvas(hud) {
     hdr.textContent = `${mode} | 物件:${objCnt} 穩定翻轉:${flipPct}% 牆:${occ.redWallCount || 0} 水:${occ.waterCellCount || 0}`;
   }
 }
+async function toggleBEVFeedback(enable) {
+  try {
+    await fetch('/api/toggles', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ enableBEVFeedback: !!enable })
+    });
+    pollLiveBevCanvas();
+  } catch (e) {}
+}
 async function pollLiveBevCanvas() {
   if (document.hidden) return;
   try {
     const r = await fetch('/api/fsd_hud');
-    if (r.ok) renderBevModelCanvas(await r.json());
+    if (r.ok) {
+      const hud = await r.json();
+      const bevOn = !!hud.enableBEVFeedback;
+      const sec = document.getElementById('bevMonitorSection');
+      const ban = document.getElementById('bevDisabledBanner');
+      if (sec) sec.style.display = bevOn ? 'block' : 'none';
+      if (ban) ban.style.display = bevOn ? 'none' : 'flex';
+      if (bevOn) renderBevModelCanvas(hud);
+    }
   } catch (e) {}
 }
 loadBevTuning();

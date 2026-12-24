@@ -153,6 +153,8 @@ struct LocalModelSetupSheet: View {
                 moduleToggleCell("👁️ 本地 VLM（純看圖描述）", keyPath: \.enableLocalS2VLM)
                 moduleToggleCell("☁️ 雲端 S3 反思閉環", keyPath: \.enableCloudS3Auditor)
                 moduleToggleCell("🌳 顯示決策樹 UI（可永久關閉）", keyPath: \.enableDecisionTreeUI)
+                moduleToggleCell("🗺️ BEV 控制回饋（預設關閉）", keyPath: \.enableBEVFeedback)
+                moduleToggleCell("🧠 世界模型新駕駛（Exp D+P2 1.3ms）", keyPath: \.enableWorldModelDriving)
             }
 
             toggleGroupCard(title: "🧭 S0 狀態機永久開關（6 • 關閉即從 Jev 選項移除）", tint: .orange, columns: cols) {
@@ -443,6 +445,31 @@ struct LocalModelSetupSheet: View {
                         .font(.system(size: 10.5))
                         .foregroundColor(.cyan)
                         .lineLimit(2)
+                }
+
+                Divider().background(Color.white.opacity(0.10))
+
+                HStack(spacing: 8) {
+                    Text("🧠 V3 世界模型 (8.199M · 5.45ms)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.mint)
+                    Text("\(model.worldModelV22.statusSummary) • \(model.worldModelV22.computeUnitsLabel)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if model.enginePreset != .localWorldModelV2 {
+                        Button("切換並載入 V3") {
+                            model.applyEnginePreset(.localWorldModelV2)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.mint)
+                        .controlSize(.mini)
+                    } else {
+                        Text("✅ V3 模式使用中")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.green)
+                    }
                 }
             }
             .padding(10)

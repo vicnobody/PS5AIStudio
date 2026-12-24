@@ -45,6 +45,8 @@ public struct ProofCompositeOverlaySnapshot: @unchecked Sendable {
     public let ladderDetected: Bool
     public let squareQTEActive: Bool
     public let squarePinkRatio: Double
+    public let enableBEVFeedback: Bool
+    public let depthBins15: [Double]
 
     public init(
         depthHeatmap: CGImage? = nil,
@@ -84,7 +86,9 @@ public struct ProofCompositeOverlaySnapshot: @unchecked Sendable {
         isInWater: Bool = false,
         ladderDetected: Bool = false,
         squareQTEActive: Bool = false,
-        squarePinkRatio: Double = 0
+        squarePinkRatio: Double = 0,
+        enableBEVFeedback: Bool = false,
+        depthBins15: [Double] = []
     ) {
         self.depthHeatmap = depthHeatmap
         self.fsd = fsd
@@ -124,6 +128,8 @@ public struct ProofCompositeOverlaySnapshot: @unchecked Sendable {
         self.ladderDetected = ladderDetected
         self.squareQTEActive = squareQTEActive
         self.squarePinkRatio = squarePinkRatio
+        self.enableBEVFeedback = enableBEVFeedback
+        self.depthBins15 = depthBins15
     }
 }
 
@@ -171,20 +177,25 @@ public enum ProofHUDCompositor {
         // 1. Draw Main Gameplay Video (un-flip locally so CGImage is upright)
         drawImageUpright(gameplay, in: gameRect, ctx: ctx)
 
-        // 2 & 3. Skip stale 3D lane/obstacle overlays when on full-screen Map / Menu (`D1_MENU_MAP`)!
-        if ov.domainTag != "D1_MENU_MAP" {
+        // 2 & 3. Draw legacy FSD lane/obstacle boxes ONLY when BEV feedback is explicitly enabled!
+        if ov.domainTag != "D1_MENU_MAP" && ov.enableBEVFeedback {
             drawLaneCorridor(ov.fsd, in: gameRect, ctx: ctx)
             drawObstaclesOnGameplay(ov, in: gameRect, ctx: ctx)
         }
 
-        // 4. Top-Left FSD Lane & SpeedCap Pill + Top-Right Cash/Stars/FPS Pill
+        // 4. Top-Left Status Pill + Top-Right Cash/Stars/FPS Pill
         drawGameplayTopPills(ov, in: gameRect, ctx: ctx)
 
         // 5. Right-Top Pane: DepthAnythingV2 (ANE) + Residual Live Heatmap
         drawDepthHeatmapPane(ov, titleRect: depthTitleRect, mapRect: depthRect, ctx: ctx)
 
-        // 6. Right-Bottom Pane: 2D BEV Corridor, GPS Route & Obstacle Radar
-        drawBEVRadarPane(ov, titleRect: bevTitleRect, radarRect: bevRect, ctx: ctx)
+        // 6. Right-Bottom Pane: When BEV is OFF (default), render 15-Bin Vehicle-Width Depth Corridor + GPS Aim;
+        //    only fall back to Legacy BEV Radar if BEV feedback is explicitly enabled!
+        if ov.enableBEVFeedback {
+            drawBEVRadarPane(ov, titleRect: bevTitleRect, radarRect: bevRect, ctx: ctx)
+        } else {
+            drawPureCorridorPane(ov, titleRect: bevTitleRect, paneRect: bevRect, ctx: ctx)
+        }
 
         // 7. Bottom-Left Pane: Live Intent Chain, Decision Reason, S0 Controls & DualSense Gauges
         drawTelemetryPanel(ov, in: teleRect, ctx: ctx)
@@ -780,6 +791,187 @@ public enum ProofHUDCompositor {
     }
 
     // MARK: - Helpers
+
+    // MARK: - Pane 6 (Default when BEV OFF): 15-Bin Vehicle-Width Depth Corridor + GPS Route + Tail Lock
+
+    private static func drawPureCorridorPane(
+        _ ov: ProofCompositeOverlaySnapshot,
+        titleRect: CGRect,
+        paneRect: CGRect,
+        ctx: CGContext
+    ) {
+        ctx.saveGState()
+        // Header bar
+        ctx.setFillColor(rgba(0.08, 0.14, 0.22, 1.0))
+        ctx.fill(titleRect)
+        drawText("15-BIN VEHICLE-WIDTH DEPTH CORRIDOR (BEV OFF)",
+                 at: CGPoint(x: titleRect.minX + 6, y: titleRect.minY + 4),
+                 size: 10, bold: true, color: rgba(0.25, 0.92, 1.0, 1.0), ctx: ctx)
+
+        // Pane background
+        ctx.setFillColor(rgba(0.045, 0.065, 0.10, 1.0))
+        ctx.fill(paneRect)
+        ctx.setStrokeColor(rgba(0.22, 0.72, 0.90, 0.45))
+        ctx.setLineWidth(1.0)
+        ctx.stroke(paneRect.insetBy(dx: 0.5, dy: 0.5))
+
+        // 1. Top 62%: 15-Bin Raw Depth (ghost) + 3-Bin Vehicle-Width Corridor Bars + Envelope + GPS Line
+        let rawBins: [Double] = ov.depthBins15.count == 15
+            ? ov.depthBins15
+            : (0..<15).map { b in
+                let u = Double(b) / 14.0
+                return u < 0.5
+                    ? (ov.depthOpenL * (1.0 - u * 2.0) + ov.depthOpenC * (u * 2.0))
+                    : (ov.depthOpenC * (1.0 - (u - 0.5) * 2.0) + ov.depthOpenR * ((u - 0.5) * 2.0))
+            }
+        let corrBins = CleanSellCarController.computeVehicleCorridor15(rawBins: rawBins)
+        let frontCenterCorr = min(corrBins[6], min(corrBins[7], corrBins[8]))
+        let routeNorm = ov.purePursuitDetected ? max(-0.88, min(0.88, ov.purePursuitHeadingDeg / 48.0)) : 0.0
+        let baseLambda: Double = ov.purePursuitDetected ? 0.52 : 0.22
+        let lambdaRoute: Double = (frontCenterCorr < 0.36) ? min(baseLambda, 0.20) : baseLambda
+
+        var bestIdx = 7
+        var bestScore = -1e9
+        for i in 0..<15 {
+            let u = -0.88 + Double(i) * (1.76 / 14.0)
+            let open = corrBins[i]
+            let pen: Double = open < 0.32 ? -0.85 : (open < 0.44 ? -0.35 * (0.44 - open) / 0.12 : 0.0)
+            let sc = open + pen - lambdaRoute * abs(u - routeNorm)
+            if sc > bestScore { bestScore = sc; bestIdx = i }
+        }
+
+        let plotX = paneRect.minX + 14
+        let plotW = paneRect.width - 28
+        let plotTop = paneRect.minY + 26
+        let plotH = paneRect.height * 0.50
+        let plotBot = plotTop + plotH
+
+        // Horizontal reference lines (32% hard vehicle-width block, 50%, 80%)
+        for (pct, isRed) in [(0.32, true), (0.50, false), (0.80, false)] {
+            let y = plotBot - CGFloat(pct) * plotH
+            ctx.setStrokeColor(isRed ? rgba(1.0, 0.30, 0.30, 0.65) : rgba(1.0, 1.0, 1.0, 0.14))
+            ctx.setLineWidth(isRed ? 1.2 : 0.7)
+            if isRed { ctx.setLineDash(phase: 0, lengths: [5, 4]) } else { ctx.setLineDash(phase: 0, lengths: []) }
+            ctx.move(to: CGPoint(x: plotX, y: y))
+            ctx.addLine(to: CGPoint(x: plotX + plotW, y: y))
+            ctx.strokePath()
+        }
+        ctx.setLineDash(phase: 0, lengths: [])
+
+        // Draw 15 bins: ghost raw depth + solid 3-bin vehicle-width corridor
+        let slotW = plotW / 15.0
+        for i in 0..<15 {
+            let rawH = CGFloat(max(0.03, min(1.0, rawBins[i]))) * plotH
+            let corrVal = max(0.03, min(1.0, corrBins[i]))
+            let corrH = CGFloat(corrVal) * plotH
+            let bx = plotX + CGFloat(i) * slotW + 2
+            let bw = max(4, slotW - 4)
+
+            ctx.setFillColor(rgba(1.0, 1.0, 1.0, 0.12))
+            ctx.fill(CGRect(x: bx, y: plotBot - rawH, width: bw, height: rawH))
+
+            let isSpan = abs(i - bestIdx) <= 1
+            if i == bestIdx {
+                ctx.setFillColor(rgba(0.14, 0.96, 0.70, 0.95))
+            } else if corrVal < 0.32 {
+                ctx.setFillColor(rgba(0.96, 0.26, 0.26, 0.85))
+            } else if isSpan {
+                ctx.setFillColor(rgba(0.14, 0.96, 0.70, 0.45))
+            } else {
+                ctx.setFillColor(rgba(0.18, 0.78, 0.95, CGFloat(0.35 + corrVal * 0.45)))
+            }
+            let r = CGRect(x: bx, y: plotBot - corrH, width: bw, height: corrH)
+            ctx.fill(r)
+            if i == bestIdx {
+                ctx.setStrokeColor(rgba(1.0, 1.0, 1.0, 0.95))
+                ctx.setLineWidth(1.5)
+                ctx.stroke(r)
+            }
+        }
+
+        // Vehicle-width envelope polyline
+        ctx.setStrokeColor(rgba(0.22, 1.0, 0.78, 0.92))
+        ctx.setLineWidth(1.8)
+        for i in 0..<15 {
+            let px = plotX + (CGFloat(i) + 0.5) * slotW
+            let py = plotBot - CGFloat(max(0.03, min(1.0, corrBins[i]))) * plotH
+            if i == 0 { ctx.move(to: CGPoint(x: px, y: py)) } else { ctx.addLine(to: CGPoint(x: px, y: py)) }
+        }
+        ctx.strokePath()
+
+        // Green GPS route vertical target line
+        if ov.purePursuitDetected {
+            let gx = plotX + CGFloat((routeNorm + 1.0) * 0.5) * plotW
+            ctx.setStrokeColor(rgba(0.16, 1.0, 0.62, 0.95))
+            ctx.setLineWidth(2.2)
+            ctx.setLineDash(phase: 0, lengths: [6, 4])
+            ctx.move(to: CGPoint(x: gx, y: plotTop - 4))
+            ctx.addLine(to: CGPoint(x: gx, y: plotBot + 4))
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+            drawText(String(format: "GPS %+.0f°", ov.purePursuitHeadingDeg),
+                     at: CGPoint(x: max(plotX, min(plotX + plotW - 64, gx - 24)), y: plotTop - 18),
+                     size: 9.5, bold: true, color: rgba(0.20, 1.0, 0.65, 1.0), ctx: ctx)
+        }
+
+        // Yellow LX steering triangle marker on baseline
+        let lxX = plotX + CGFloat((max(-1.0, min(1.0, ov.lxNorm)) + 1.0) * 0.5) * plotW
+        ctx.setFillColor(rgba(1.0, 0.88, 0.18, 0.98))
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: lxX, y: plotBot + 2))
+        ctx.addLine(to: CGPoint(x: lxX - 6, y: plotBot + 12))
+        ctx.addLine(to: CGPoint(x: lxX + 6, y: plotBot + 12))
+        ctx.closePath()
+        ctx.fillPath()
+
+        // 2. Bottom Telemetry Readouts + Tail-Lock Compass Ring
+        let infoY = plotBot + 22
+        drawText(String(format: "CAR WIDTH CORRIDOR: Best=%d%% (bin %d) | Front3=%d%%",
+                        Int((corrBins[bestIdx] * 100).rounded()), bestIdx, Int((frontCenterCorr * 100).rounded())),
+                 at: CGPoint(x: plotX, y: infoY),
+                 size: 9.5, bold: true,
+                 color: frontCenterCorr < 0.36 ? rgba(1.0, 0.45, 0.30, 1.0) : rgba(0.35, 1.0, 0.80, 1.0),
+                 ctx: ctx)
+        drawText(String(format: "CTRL: LX=%+.2f  R2=%d  L2=%d  Arrow=%+.1f°",
+                        ov.lxNorm, ov.r2, ov.l2, ov.purePursuitArrowDeg),
+                 at: CGPoint(x: plotX, y: infoY + 18),
+                 size: 9.5, bold: true, color: rgba(0.92, 0.95, 1.0, 1.0), ctx: ctx)
+
+        // Tail-lock ±20° visual dial
+        let dialCx = paneRect.midX
+        let dialCy = min(paneRect.maxY - 62, infoY + 95)
+        let dialR: CGFloat = 44
+        ctx.setStrokeColor(rgba(0.35, 0.50, 0.65, 0.55))
+        ctx.setLineWidth(1.4)
+        ctx.strokeEllipse(in: CGRect(x: dialCx - dialR, y: dialCy - dialR, width: dialR * 2, height: dialR * 2))
+
+        // ±20° green safe wedge at top
+        ctx.setFillColor(rgba(0.12, 0.92, 0.58, 0.22))
+        ctx.move(to: CGPoint(x: dialCx, y: dialCy))
+        ctx.addArc(center: CGPoint(x: dialCx, y: dialCy), radius: dialR,
+                   startAngle: -.pi / 2.0 - CGFloat(20.0 * .pi / 180.0),
+                   endAngle: -.pi / 2.0 + CGFloat(20.0 * .pi / 180.0), clockwise: false)
+        ctx.closePath()
+        ctx.fillPath()
+
+        // Arrow heading needle
+        let rad = CGFloat(ov.purePursuitArrowDeg * .pi / 180.0) - .pi / 2.0
+        let nx = dialCx + cos(rad) * (dialR - 5)
+        let ny = dialCy + sin(rad) * (dialR - 5)
+        let in20 = abs(ov.purePursuitArrowDeg) <= 20.0
+        ctx.setStrokeColor(in20 ? rgba(0.20, 1.0, 0.65, 0.98) : rgba(1.0, 0.65, 0.18, 0.98))
+        ctx.setLineWidth(2.6)
+        ctx.move(to: CGPoint(x: dialCx, y: dialCy))
+        ctx.addLine(to: CGPoint(x: nx, y: ny))
+        ctx.strokePath()
+        drawText(String(format: "TAIL LOCK %+.0f° (%@)", ov.purePursuitArrowDeg, in20 ? "OK" : "PULL"),
+                 at: CGPoint(x: dialCx - 64, y: dialCy + dialR + 6),
+                 size: 9.2, bold: true,
+                 color: in20 ? rgba(0.25, 1.0, 0.65, 1.0) : rgba(1.0, 0.68, 0.20, 1.0),
+                 ctx: ctx)
+
+        ctx.restoreGState()
+    }
 
     private static func drawImageUpright(_ image: CGImage, in rect: CGRect, ctx: CGContext) {
         ctx.saveGState()

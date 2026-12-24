@@ -112,6 +112,7 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
     public let depthCenterOpen: Double
     public let depthRightOpen: Double
     public let depthGrid3x3: [Double]         // 9-cell openness [TL,TC,TR, ML,MC,MR, BL,BC,BR]
+    public let depthBins15: [Double]          // 15 horizontal forward road-band depth openness bins (0=close obstacle .. 1=deepest open)
     public let depthSteerBias: Double         // -1.0 (steer left) ... +1.0 (steer right) toward deepest open path
     public let frontCollisionRisk: Bool
     public let depthFPS: Double               // Rolling real-time DepthAnythingV2 completion FPS
@@ -168,6 +169,7 @@ public struct ANEPerceptionResult: Codable, Equatable, Sendable {
         qteType: "none",
         depthAvailable: false, depthLeftOpen: 1, depthCenterOpen: 1, depthRightOpen: 1,
         depthGrid3x3: [1, 1, 1, 1, 1, 1, 1, 1, 1],
+        depthBins15: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         depthSteerBias: 0, frontCollisionRisk: false,
         depthFPS: 0, depthTTCSeconds: 99.0,
         detectedObjects: [], saliencyPOIs: [],
@@ -1373,6 +1375,68 @@ public final class ANEPerceptor: @unchecked Sendable {
             layoutCues: layoutCues
         )
 
+        // 4e-0. Pure 15-bin horizontal forward road-band depth openness profile (0.0=close obstacle .. 1.0=deepest far road)
+        // Computed directly from raw 214x120 DepthAnythingV2 (<0.05ms) strictly above third-person car roof (y=32%..60%)!
+        var depthBins15 = [Double](repeating: 0.5, count: 15)
+        if depthAvail, let d214 = depth214, d214.count >= FSDPerceptionEngine.gridW * FSDPerceptionEngine.gridH {
+            let gw = FSDPerceptionEngine.gridW
+            let gh = FSDPerceptionEngine.gridH
+            let y0 = Int(Double(gh) * 0.32)
+            let y1 = Int(Double(gh) * 0.60)
+            let xStart = Int(Double(gw) * 0.08)
+            let xEnd = Int(Double(gw) * 0.92)
+            let xSpan = max(15, xEnd - xStart)
+            var minF: Float = .greatestFiniteMagnitude
+            var maxF: Float = -.greatestFiniteMagnitude
+            for gy in y0...y1 {
+                let row = gy * gw
+                for gx in xStart..<xEnd {
+                    let v = d214[row + gx]
+                    if v.isFinite {
+                        if v < minF { minF = v }
+                        if v > maxF { maxF = v }
+                    }
+                }
+            }
+            let spanF = max(1e-4, maxF - minF)
+            var colVals: [Double] = []
+            colVals.reserveCapacity(180)
+            for b in 0..<15 {
+                let bx0 = xStart + (b * xSpan) / 15
+                let bx1 = max(bx0 + 1, xStart + ((b + 1) * xSpan) / 15)
+                colVals.removeAll(keepingCapacity: true)
+                for gy in stride(from: y0, through: y1, by: 2) {
+                    let row = gy * gw
+                    for gx in stride(from: bx0, to: bx1, by: 2) {
+                        let v = d214[row + gx]
+                        if v.isFinite {
+                            // DepthAnythingV2 outputs inverse depth (larger = closer obstacle) -> openness = 1 - norm
+                            let closeness = max(0.0, min(1.0, Double((v - minF) / spanF)))
+                            colVals.append(closeness)
+                        }
+                    }
+                }
+                if !colVals.isEmpty {
+                    colVals.sort()
+                    // 75th-percentile closeness catches partial lane blockers (parked car/pillar) while rejecting single-pixel noise
+                    let p75 = colVals[min(colVals.count - 1, (colVals.count * 3) / 4)]
+                    depthBins15[b] = max(0.0, min(1.0, 1.0 - p75))
+                }
+            }
+        } else {
+            // Fallback from 3-zone openness when full 214x120 depth is unavailable
+            for b in 0..<15 {
+                let u = Double(b) / 14.0
+                if u < 0.5 {
+                    let t = u * 2.0
+                    depthBins15[b] = dLeft * (1.0 - t) + dCenter * t
+                } else {
+                    let t = (u - 0.5) * 2.0
+                    depthBins15[b] = dCenter * (1.0 - t) + dRight * t
+                }
+            }
+        }
+
         // 4e. High-Precision 214x120 Depth Ground-Plane Residual Obstacles + 12-Band Perspective Lane Corridor (<2.5ms)
         // Use real Heading-Up Minimap VO speed when valid so BEV acceleration stays synchronized without jumps!
         let prevOcc = occupancyMapper.latestSnapshot()
@@ -1698,6 +1762,7 @@ public final class ANEPerceptor: @unchecked Sendable {
             depthCenterOpen: dCenter,
             depthRightOpen: dRight,
             depthGrid3x3: dGrid,
+            depthBins15: depthBins15,
             depthSteerBias: dBias,
             frontCollisionRisk: collisionRisk,
             depthFPS: liveDepthFPS,

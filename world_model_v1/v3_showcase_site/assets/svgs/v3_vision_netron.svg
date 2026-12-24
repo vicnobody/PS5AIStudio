@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1780" height="1790" viewBox="0 0 1780 1790">
+<defs>
+  <filter id="shadow" x="-5%" y="-5%" width="110%" height="114%">
+    <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000000" flood-opacity="0.45"/>
+  </filter>
+  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>
+  <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+  <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/></marker>
+</defs>
+<rect width="1780" height="1790" fill="#0b1120"/>
+<rect x="24" y="20" width="1732" height="92" rx="14" fill="#131c31" stroke="#334155" stroke-width="2"/>
+<text x="48" y="60" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="29" font-weight="900" fill="#f8fafc">MODEL A: VisionV3_ConvNeXtFemto — Netron Tensor Contract</text>
+<text x="48" y="92" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="16.5" fill="#94a3b8">Deploy: 5.461M Params (13 FP16 Outputs · 3.376 ms P50 M4 Pure-ANE · 0% GPU)  |  Train-Only: 3.576M Decoder + 0.070M Matryoshka (0.00 ms ANE)</text>
+<rect x="48" y="128" width="20" height="20" rx="5" fill="#0f766e"/>
+<text x="76" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Input / Output Tensor</text>
+<rect x="300" y="128" width="20" height="20" rx="5" fill="#2563eb"/>
+<text x="328" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Conv / Backbone</text>
+<rect x="516" y="128" width="20" height="20" rx="5" fill="#b45309"/>
+<text x="544" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Multi-Scale Fusion</text>
+<rect x="748" y="128" width="20" height="20" rx="5" fill="#15803d"/>
+<text x="776" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Deployed Task Heads (13)</text>
+<rect x="1028" y="128" width="20" height="20" rx="5" fill="#7c3aed"/>
+<text x="1056" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">NEW V3 CamPose / Option 1A</text>
+<rect x="1328" y="128" width="20" height="20" rx="5" fill="#475569"/>
+<text x="1356" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Train-Only Modules (0.00 ms)</text>
+<rect x="24" y="164" width="1732" height="1602" rx="16" fill="#0f172a" stroke="#1e3a5f" stroke-width="2.5"/>
+<g filter="url(#shadow)">
+<rect x="550" y="188" width="680" height="108" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M562,188 H1218 Q1230,188 1230,200 V230 H550 V200 Q550,188 562,188 Z" fill="#0f766e"/>
+<text x="568" y="216" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Input: image (PS5 Remote Play RGB)</text>
+<text x="568" y="256" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Shape: [1, 3, 288, 512] | FP16 in [0.0, 1.0]</text>
+<text x="568" y="282" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">Pre: CPU vImageScale 1080p -&gt; 288x512 + ImageNet Norm (0% GPU)</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="112" y="358" width="840" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M124,358 H940 Q952,358 952,370 V400 H112 V370 Q112,358 124,358 Z" fill="#2563eb"/>
+<text x="130" y="386" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Backbone: timm convnext_femto.d1_in1k (ImageNet-1K Pretrained)</text>
+<text x="130" y="426" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">4-Stage Modern ConvNeXt (7x7 DWConv + LN + MLP) | 4.83M Params</text>
+<text x="130" y="452" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">s1: [1,  48, 72, 128]   |   s2: [1,  96, 36, 64]</text>
+<text x="130" y="478" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">s3: [1, 192, 18,  32]   |   s4: [1, 384,  9, 16]</text>
+<text x="130" y="504" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">ANE-Native Static 4D Tensor Layout (Zero Dynamic Ops)</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1044" y="358" width="646" height="136" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M1056,358 H1678 Q1690,358 1690,370 V400 H1044 V370 Q1044,358 1056,358 Z" fill="#2563eb"/>
+<text x="1062" y="386" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Edge Stem (Depth Boundary Sharpening Only)</text>
+<text x="1062" y="426" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">OP: Conv3x3(3 -&gt; 24, stride=2) + BN + SiLU</text>
+<text x="1062" y="452" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: h0 [1, 24, 144, 256] FP16</text>
+<text x="1062" y="478" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">STRICT ISOLATION: Never enters z_wm or Decoder (No Skip Shortcut!)</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="112" y="594" width="840" height="188" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M124,594 H940 Q952,594 952,606 V636 H112 V606 Q112,594 124,594 Z" fill="#b45309"/>
+<text x="130" y="622" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">V3 Strengthened 3-Scale 18x32 Fusion -&gt; Shared Latent z_wm</text>
+<text x="130" y="662" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: s4[384,9,16] Up2x(128) + s3[192,18,32](128) + s2[96,36,64] s=2(128)</text>
+<text x="130" y="688" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: 2x (DWConv3x3(128) + PW1x1(128) + BN + SiLU) -&gt; g18 [1,128,18,32]</text>
+<text x="130" y="714" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Proj: Conv1x1(128 -&gt; 64) + Bounded Act: 4.0 * tanh(0.25 * x) in (-4, 4)</text>
+<text x="130" y="740" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: z_wm [1, 64, 18, 32] FP16  (12:1 Shared Pixel-Manifold Latent)</text>
+<text x="130" y="766" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">Matryoshka Split: ch[0:16] = EgoMemory Obj Desc | ch[16:64] = Fine RGB</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1044" y="594" width="646" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M1056,594 H1678 Q1690,594 1690,606 V636 H1044 V606 Q1044,594 1056,594 Z" fill="#b45309"/>
+<text x="1062" y="622" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">f=8 Spatial Feature Bridge (f8)</text>
+<text x="1062" y="662" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: s2_to_64(s2[96,36,64]) + Up2x(g3_to_64(g18[128,18,32]))</text>
+<text x="1062" y="688" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: SiLU + DWConv3x3(64) + PW1x1(64) + BN + SiLU</text>
+<text x="1062" y="714" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: f8 [1, 64, 36, 64] FP16</text>
+<text x="1062" y="740" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Feeds Decoupled SemSeg Neck &amp; CenterNet ObjDet Head</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="112" y="892" width="840" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M124,892 H940 Q952,892 952,904 V934 H112 V904 Q112,892 124,892 Z" fill="#15803d"/>
+<text x="130" y="920" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">ConvNeXt5ScaleDepthNeck (5-Scale DPT-Lite -&gt; Depth-L 335M Distill)</text>
+<text x="130" y="960" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: s4[384] -&gt; s3[192] -&gt; s2[96] -&gt; s1[48] -&gt; h0[24] (Top-Down 4x Up2x)</text>
+<text x="130" y="986" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: 1x1 Proj + BilinearUp2x + ResFuse(96-&gt;64-&gt;48-&gt;32-&gt;16) -&gt; Conv1x1(1)</text>
+<text x="130" y="1012" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Act: 1.04 * sigmoid(x) - 0.02 (Clamp [0,1] Eval; Option A 3D Depth Loss)</text>
+<text x="130" y="1038" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: depth [1, 1, 144, 256] FP16</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1044" y="892" width="646" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M1056,892 H1678 Q1690,892 1690,904 V934 H1044 V904 Q1044,892 1056,892 Z" fill="#15803d"/>
+<text x="1062" y="920" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">TrueDecoupledSemSegNeck (+ Class 6 ADE20K Water Fix!)</text>
+<text x="1062" y="960" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: f8 [1, 64, 36, 64] + s1 [1, 48, 72, 128] (Zero Depth Coupling)</text>
+<text x="1062" y="986" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: Up2x(32) + DW3x3 + PW(16) + Up2x + Conv1x1(8)</text>
+<text x="1062" y="1012" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">8 Classes: Other/Sky/Road/Veh/Wall/Veg/WATER(Cyan)/Person</text>
+<text x="1062" y="1038" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: sem_logits [1, 8, 144, 256] FP16 (Minimap Masked)</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="112" y="1130" width="366" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M124,1130 H466 Q478,1130 478,1142 V1172 H112 V1142 Q112,1130 124,1130 Z" fill="#15803d"/>
+<text x="130" y="1158" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">ObjDet Head (CenterNet)</text>
+<text x="130" y="1198" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: f8 [1, 64, 36, 64]</text>
+<text x="130" y="1224" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: DW3x3 + PW(48) + BN</text>
+<text x="130" y="1250" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: det_hm [1,6,36,64]</text>
+<text x="130" y="1276" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: det_wh [1,2,36,64]</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="504" y="1130" width="352" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M516,1130 H844 Q856,1130 856,1142 V1172 H504 V1142 Q504,1130 516,1130 Z" fill="#15803d"/>
+<text x="522" y="1158" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">CLIP-512 Semantic Head</text>
+<text x="522" y="1198" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: z_wm [1,64,18,32]</text>
+<text x="522" y="1224" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: GAP -&gt; FC(256)-&gt;512</text>
+<text x="522" y="1250" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Act: L2 Normalize</text>
+<text x="522" y="1276" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: clip [1, 512] FP16</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="882" y="1130" width="420" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M894,1130 H1290 Q1302,1130 1302,1142 V1172 H882 V1142 Q882,1130 894,1130 Z" fill="#7c3aed"/>
+<text x="900" y="1158" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">NEW: V3 CamPose Head (3-Band)</text>
+<text x="900" y="1198" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: z_wm Top/Mid/Bot 6-Row GAP</text>
+<text x="900" y="1224" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: Cat(192) -&gt; FC(96) -&gt; FC(3)</text>
+<text x="900" y="1250" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: cam_pose [1, 3] FP16</text>
+<text x="900" y="1276" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">[pitch_norm, horizon_y, topdown]</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1328" y="1130" width="362" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M1340,1130 H1678 Q1690,1130 1690,1142 V1172 H1328 V1142 Q1328,1130 1340,1130 Z" fill="#b45309"/>
+<text x="1346" y="1158" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">UI + S1 Peak Pool</text>
+<text x="1346" y="1198" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: z_wm GAP(64) +</text>
+<text x="1346" y="1224" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">    s1 MaxPool2x -&gt; Max(32)</text>
+<text x="1346" y="1250" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: Concat -&gt; ui_feat[96]</text>
+<text x="1346" y="1276" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Captures Corner HUD/QTE</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="112" y="1356" width="1578" height="138" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M124,1356 H1678 Q1690,1356 1690,1368 V1398 H112 V1368 Q112,1356 124,1356 Z" fill="#15803d"/>
+<text x="130" y="1384" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Stage B Frozen-Backbone Downstream Heads (Input: ui_feat [1, 96] FP16 · Dropout Regularized)</text>
+<text x="130" y="1424" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: game_state_logits [1,13] (menu/map/load/veh/foot/water/wanted/hp/busted/cutscene/combat/indoors/unk)  |  qte_logits [1,4]</text>
+<text x="130" y="1450" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: nav_aux [1,4]  |  s0_route_logits [1,6]  |  s0_act_cont [1,6] (UnitDiskStickHeadFP16 + triggers)  |  s0_act_btn_logits [1,10]</text>
+<text x="130" y="1476" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Total VisionV3 Deploy Contract = 13 FP16 Output Tensors  (5.461M Params · 3.376 ms P50 M4 Pure-ANE · 0% Metal GPU)</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="112" y="1568" width="900" height="166" rx="12" ry="12" fill="#161e2e" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="10,6"/>
+<path d="M124,1568 H1000 Q1012,1568 1012,1580 V1610 H112 V1580 Q112,1568 124,1568 Z" fill="#475569"/>
+<text x="130" y="1596" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Train-Only: SharedLatentDecoderV3 (3.576M · ZERO Skip Connections! · 0.00 ms ANE)</text>
+<text x="130" y="1636" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: z_wm [B, 64, 18, 32] ONLY  (OR frozen in Stage 2 for WorldModelV3 z_next_pred!)</text>
+<text x="130" y="1662" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: Stem(160)+2xEDSR -&gt; 3x [ICNR PixelShuffle2x + EDSR ResBlocks (128-&gt;80-&gt;48)] -&gt; RGB</text>
+<text x="130" y="1688" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: recon [B, 3, 144, 256] | Final Val-50: 33.59 dB (p10=30.30 dB) · 2000-Val: 32.41 dB!</text>
+<text x="130" y="1714" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Stripped completely on CoreML / ONNX export -&gt; 0.00 ms deployment overhead</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1044" y="1568" width="646" height="166" rx="12" ry="12" fill="#1a162e" stroke="#a78bfa" stroke-width="2.2" stroke-dasharray="10,6"/>
+<path d="M1056,1568 H1678 Q1690,1568 1690,1580 V1610 H1044 V1580 Q1044,1568 1056,1568 Z" fill="#6d28d9"/>
+<text x="1062" y="1596" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Train-Only: Option 1A Matryoshka Head (0.070M · 0.00 ms ANE)</text>
+<text x="1062" y="1636" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: Object ROI pooled z_wm[:, 0:16] (First 16 Channels)</text>
+<text x="1062" y="1662" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: cls_head(16-&gt;64-&gt;6) + clip_proj(16-&gt;128-&gt;512 L2)</text>
+<text x="1062" y="1688" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Gently aligns EgoMemory object identity (loss weight 0.05)</text>
+<text x="1062" y="1714" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">Preserves &gt;= 30 dB fine RGB capacity in ch[16:64]!</text>
+</g>
+<path d="M750,296 L750,326 L530,326 L530,358" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="525.7" y="311.0" width="148.6" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="600.0" y="331.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">[1,3,288,512]</text>
+<path d="M1030,296 L1030,326 L1367,326 L1367,358" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="1150.7" y="311.0" width="148.6" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="1225.0" y="331.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">[1,3,288,512]</text>
+<path d="M475,520 L475,594" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="414.6" y="541.0" width="120.8" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="475.0" y="561.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">s2, s3, s4</text>
+<path d="M845,520 L845,556 L1367,556 L1367,594" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="1026.4" y="541.0" width="167.2" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="1110.0" y="561.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">s2 [1,96,36,64]</text>
+<path d="M952,680 L1044,680" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="962.0" y="665.0" width="72.0" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="998.0" y="685.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">g18</text>
+<path d="M112,438 L68,438 L68,970 L112,970" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="27.1" y="685.0" width="81.8" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="68.0" y="705.0" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700" fill="#e2e8f0">s1..s4</text>
+<path d="M1690,426 L1722,426 L1722,804 L850,804 L850,892" fill="none" stroke="#f59e0b" stroke-width="2.6" marker-end="url(#arrow-amber)"/>
+<rect x="1126.8" y="789.0" width="306.4" height="30" rx="8" fill="#1c1917" stroke="#f59e0b" stroke-width="1.8"/><text x="1280.0" y="809.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#fde68a">h0 [1,24,144,256] (Depth Only)</text>
+<path d="M1500,756 L1500,892" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="1453.5" y="831.0" width="93.0" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="1500.0" y="851.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">f8 + s1</text>
+<path d="M1100,756 L1100,780 L1004,780 L1004,1086 L295,1086 L295,1130" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="316.4" y="1071.0" width="167.2" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="400.0" y="1091.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">f8 [1,64,36,64]</text>
+<path d="M520,782 L520,848 L978,848 L978,1108" fill="none" stroke="#38bdf8" stroke-width="2.8"/>
+<path d="M978,1108 L680,1108 L680,1130" fill="none" stroke="#38bdf8" stroke-width="2.8" marker-end="url(#arrow-cyan)"/>
+<path d="M978,1108 L1092,1108 L1092,1130" fill="none" stroke="#38bdf8" stroke-width="2.8" marker-end="url(#arrow-cyan)"/>
+<path d="M1092,1108 L1509,1108 L1509,1130" fill="none" stroke="#38bdf8" stroke-width="2.8" marker-end="url(#arrow-cyan)"/>
+<rect x="492.9" y="833.0" width="334.2" height="30" rx="8" fill="#082f49" stroke="#38bdf8" stroke-width="1.8"/><text x="660.0" y="853.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#7dd3fc">z_wm [1,64,18,32] -&gt; WorldModelV3</text>
+<path d="M1509,1292 L1509,1356" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="1430.0" y="1309.0" width="157.9" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="1509.0" y="1329.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">ui_feat [1,96]</text>
+<path d="M112,750 L88,750 L88,1530 L1367,1530" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-dasharray="9,5"/>
+<path d="M562,1530 L562,1568" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-dasharray="7,4" marker-end="url(#arrow-cyan)"/>
+<path d="M1367,1530 L1367,1568" fill="none" stroke="#a78bfa" stroke-width="2.4" stroke-dasharray="7,4" marker-end="url(#arrow)"/>
+<rect x="334.6" y="1515.0" width="454.9" height="30" rx="8" fill="#082f49" stroke="#38bdf8" stroke-width="1.8"/><text x="562.0" y="1535.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#7dd3fc">From z_wm [B,64,18,32] (Train-Only, Zero Skip)</text>
+<rect x="1199.9" y="1515.0" width="334.2" height="30" rx="8" fill="#1e1b4b" stroke="#8b5cf6" stroke-width="1.8"/><text x="1367.0" y="1535.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#ddd6fe">From z_wm[:,0:16] ROI (Option 1A)</text>
+</svg>

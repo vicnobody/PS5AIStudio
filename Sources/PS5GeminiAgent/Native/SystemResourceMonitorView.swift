@@ -630,6 +630,9 @@ final class SystemResourceSampler: ObservableObject, @unchecked Sendable {
 
     private static func describeTask(_ task: String) -> (String, String) {
         let lower = task.lowercased()
+        if lower.contains("v3 vision") || lower.contains("v2.2 vision") { return ("V3 • VisionV3 編碼器 (Depth + 8類語意 + S1-13 + 車輛偵測 CoreML ANE)", "depth") }
+        if lower.contains("v3 worldmodel") || lower.contains("v2.2 worldmodel") || lower.contains("v2.2-final") { return ("V3 • WorldModelV3 世界模型 (RoPE + 32Mem + Policy + Traj5 CoreML ANE)", "yolo") }
+        if lower.contains("v3 s0") || lower.contains("v2.2 s0") { return ("V3 • S0 Hybrid FSM + 預覽渲染 + 安全仲裁 (CPU)", "s0") }
         if lower.contains("h.264") { return ("Stage 01 • H.264 VideoToolbox 硬體解碼 (GPU)", "video") }
         if lower.contains("flowdepth") { return ("Stage 02 • Metal GPU 60fps 光流深度補幀＋RGB雙邊修邊 (GPU)", "depth") }
         if lower.contains("depth") { return ("Stage 02 • DepthAnythingV2 4Hz 絕對深度錨點 (CoreML ANE)", "depth") }
@@ -766,7 +769,7 @@ struct SystemResourceChartPanelView: View {
     @Binding var isExpanded: Bool
     let fixedHeight: CGFloat?
     @ObservedObject var sampler: SystemResourceSampler
-    @State private var selectedWindow: SystemResourceSampler.WorkloadWindow = .s10
+    @State private var selectedWindow: SystemResourceSampler.WorkloadWindow = .s5
     @State private var showAllFourWindows: Bool = false
     @State private var showTaskList: Bool = true
     @State private var hoveredDetail: String? = nil
@@ -1281,5 +1284,205 @@ struct SystemResourceChartPanelView: View {
                 .frame(width: 34, alignment: .trailing)
                 .help(String(format: "AI 總記憶體 %@ / 系統 %.0f GB", SystemResourceSampler.formatMB(totalAIMB), sysGB))
         }
+    }
+}
+
+/// Ultra-compact 3-Bar xPU Monitor (CPU / GPU / ANE only, half-width friendly, displaying `XX% @YYfps`).
+struct CompactThreeBarXPUPanel: View {
+    let model: NativePS5StudioModel
+    @ObservedObject var sampler: SystemResourceSampler
+    @State private var selectedWindow: SystemResourceSampler.WorkloadWindow = .s5
+    @State private var hoveredDetail: String? = nil
+
+    init(model: NativePS5StudioModel) {
+        self.model = model
+        self._sampler = ObservedObject(wrappedValue: model.resourceSampler)
+    }
+
+    private func blockColor(_ key: String, fallback: Color) -> Color {
+        switch key {
+        case "s0": return .cyan
+        case "rec": return .pink
+        case "web": return .teal
+        case "video": return Color(red: 0.22, green: 0.64, blue: 0.98)
+        case "jev": return .blue
+        case "vlm": return .green
+        case "s2": return .purple
+        case "depth": return Color(red: 0.68, green: 0.38, blue: 0.96)
+        case "yolo": return .indigo
+        case "ocr": return Color(red: 0.96, green: 0.32, blue: 0.48)
+        case "mem": return .orange
+        case "other": return Color(red: 0.42, green: 0.52, blue: 0.68)
+        default: return fallback
+        }
+    }
+
+    private func laneFPS(for lane: String, summary: SystemResourceSampler.LaneStackedSummary) -> Double {
+        if lane == "ANE" {
+            let segMax = summary.segments.map(\.callsPer60f).max() ?? 0.0
+            if segMax >= 0.5 { return segMax }
+            let v22Hz = model.computeProfiler.blockStat("v22_wm").hz
+            if v22Hz >= 0.5 { return v22Hz }
+            return sampler.snapshot.aneHz
+        } else if lane == "GPU" {
+            if let h264 = summary.segments.first(where: { $0.task.lowercased().contains("h.264") }) {
+                return h264.callsPer60f
+            }
+            let segMax = summary.segments.map(\.callsPer60f).max() ?? 0.0
+            if segMax >= 0.5 { return segMax }
+            return model.isConnected ? Double(model.streamFPS) : 0.0
+        } else {
+            let realSegMax = summary.segments
+                .filter { $0.task != "UI/串流" && $0.task != "Web推流" && $0.task != "錄影寫檔" }
+                .map(\.callsPer60f)
+                .max() ?? 0.0
+            if realSegMax >= 0.5 { return realSegMax }
+            return model.isConnected ? Double(model.streamFPS) : 0.0
+        }
+    }
+
+    private func formatFPS(_ fps: Double) -> String {
+        if fps >= 10.0 { return String(format: "@%.0ffps", fps) }
+        if fps >= 0.1 { return String(format: "@%.1ffps", fps) }
+        return "@0fps"
+    }
+
+    private func compactBarRow(summary: SystemResourceSampler.LaneStackedSummary, defaultTint: Color) -> some View {
+        let total = summary.totalPct
+        let scaleMax = max(100.0, total)
+        let pctTint: Color = total >= 95 ? .red : (total >= 75 ? .orange : defaultTint)
+        let fps = laneFPS(for: summary.lane, summary: summary)
+
+        return HStack(spacing: 5) {
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(total > 0.1 ? defaultTint : Color.gray.opacity(0.35))
+                    .frame(width: 5, height: 5)
+                Text(summary.lane)
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.90))
+            }
+            .frame(width: 32, alignment: .leading)
+
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let h = geo.size.height
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.white.opacity(0.06))
+                    ForEach([0.25, 0.5, 0.75], id: \.self) { frac in
+                        Rectangle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(width: 0.5, height: h)
+                            .offset(x: w * frac)
+                    }
+                    HStack(spacing: 1) {
+                        ForEach(summary.segments) { seg in
+                            let segW = max(3, w * (seg.pctOfBudget / scaleMax))
+                            let col = blockColor(seg.colorKey, fallback: defaultTint)
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(col.opacity(0.86))
+                                if segW >= 38 {
+                                    Text(String(format: "%@ %.0f%%", seg.task, seg.pctOfBudget))
+                                        .font(.system(size: 7.2, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 2)
+                                }
+                            }
+                            .frame(width: segW, height: h - 1)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering { hoveredDetail = seg.detailText }
+                                else if hoveredDetail == seg.detailText { hoveredDetail = nil }
+                            }
+                            .help(seg.detailText)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+            }
+            .frame(height: 13)
+
+            HStack(spacing: 3) {
+                Text(total > 0.1 ? String(format: "%.0f%%", total) : "0%")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(pctTint)
+                Text(formatFPS(fps))
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.white.opacity(0.76))
+            }
+            .frame(width: 82, alignment: .trailing)
+        }
+    }
+
+    var body: some View {
+        let s = sampler.snapshot
+        let wKey = selectedWindow.rawValue
+        let cpuSum = s.cpuByWindow[wKey] ?? .init(lane: "CPU", windowKey: wKey, totalPct: 0, totalMsPer60f: 0, segments: [])
+        let gpuSum = s.gpuByWindow[wKey] ?? .init(lane: "GPU", windowKey: wKey, totalPct: 0, totalMsPer60f: 0, segments: [])
+        let aneSum = s.aneByWindow[wKey] ?? .init(lane: "ANE", windowKey: wKey, totalPct: 0, totalMsPer60f: 0, segments: [])
+
+        VStack(alignment: .leading, spacing: 3.5) {
+            HStack(spacing: 4) {
+                Text("⚡ xPU")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.mint)
+                HStack(spacing: 2) {
+                    ForEach([SystemResourceSampler.WorkloadWindow.s1, .s5, .s10], id: \.self) { w in
+                        Button {
+                            selectedWindow = w
+                        } label: {
+                            Text(w.rawValue)
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(selectedWindow == w ? Color.cyan.opacity(0.28) : Color.white.opacity(0.06))
+                                .foregroundColor(selectedWindow == w ? .cyan : .secondary)
+                                .cornerRadius(3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if let hoveredDetail {
+                    Text(hoveredDetail)
+                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.yellow)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 2)
+                Button {
+                    TraceDebuggerWindowController.shared.open(model: model)
+                } label: {
+                    Text("10m")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Color.cyan.opacity(0.16))
+                        .foregroundColor(.cyan)
+                        .cornerRadius(3)
+                }
+                .buttonStyle(.plain)
+                .help("開啟 10 分鐘詳細 Trace Debug 視窗")
+            }
+            .frame(height: 15)
+
+            compactBarRow(summary: cpuSum, defaultTint: .cyan)
+            compactBarRow(summary: gpuSum, defaultTint: .mint)
+            compactBarRow(summary: aneSum, defaultTint: .purple)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color(red: 0.042, green: 0.056, blue: 0.088))
+        .cornerRadius(7)
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(Color.mint.opacity(0.22), lineWidth: 0.8)
+        )
+        .onAppear { model.setMiniTraceExpanded(true) }
     }
 }

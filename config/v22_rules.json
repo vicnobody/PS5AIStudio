@@ -1,0 +1,12 @@
+{
+  "assist.anti_spurious_reverse" : "active",
+  "assist.cruise_throttle_floor" : "active",
+  "assist.static_scene_nudge" : "active",
+  "assist.walk_forward_cam_align" : "active",
+  "perception.causal_in_vehicle_probe" : "active",
+  "perception.night_topdown_car" : "active",
+  "perception.open_top_vehicle_geo" : "active",
+  "shield.lock_rear_camera_driving" : "active",
+  "shield.lockpick_block_movement" : "active",
+  "shield.no_exit_and_transition_tri" : "active"
+}

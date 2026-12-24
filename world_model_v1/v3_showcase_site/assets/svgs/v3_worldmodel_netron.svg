@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1820" height="1830" viewBox="0 0 1820 1830">
+<defs>
+  <filter id="shadow" x="-5%" y="-5%" width="110%" height="114%">
+    <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000000" flood-opacity="0.45"/>
+  </filter>
+  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>
+  <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+  <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/></marker>
+</defs>
+<rect width="1820" height="1830" fill="#0b1120"/>
+<rect x="24" y="20" width="1772" height="92" rx="14" fill="#131c31" stroke="#334155" stroke-width="2"/>
+<text x="48" y="60" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="29" font-weight="900" fill="#f8fafc">MODEL B: WorldModelV3_EgoMemory_RoPE — Netron Tensor Contract</text>
+<text x="48" y="92" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="16.5" fill="#94a3b8">Deploy: 2.738M Params (11 FP16 In / 10 FP16 Out · 2.069 ms P50 M4 Pure-ANE)  |  Total V3 = 8.199M / 5.445 ms P50 (183.7 FPS · 0% GPU)</text>
+<rect x="48" y="128" width="20" height="20" rx="5" fill="#0f766e"/>
+<text x="76" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Input / Output Contract</text>
+<rect x="316" y="128" width="20" height="20" rx="5" fill="#2563eb"/>
+<text x="344" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Tokenizer / Spatial KV</text>
+<rect x="570" y="128" width="20" height="20" rx="5" fill="#7c3aed"/>
+<text x="598" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">RoPE / Cross-Attn / Dynamics</text>
+<rect x="880" y="128" width="20" height="20" rx="5" fill="#b45309"/>
+<text x="908" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Intent + 4D Nav FiLM</text>
+<rect x="1122" y="128" width="20" height="20" rx="5" fill="#15803d"/>
+<text x="1150" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Calibrated Policy &amp; Memory Heads</text>
+<rect x="1464" y="128" width="20" height="20" rx="5" fill="#475569"/>
+<text x="1492" y="144" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Train-Only Frozen Decoder (0ms)</text>
+<rect x="24" y="164" width="1772" height="1642" rx="16" fill="#0f172a" stroke="#3b2667" stroke-width="2.5"/>
+<g filter="url(#shadow)">
+<rect x="68" y="188" width="1684" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M80,188 H1740 Q1752,188 1752,200 V230 H68 V200 Q68,188 80,188 Z" fill="#0f766e"/>
+<text x="86" y="216" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Inputs (11 FP16 Tensors · Strictly Causal · 60Hz -&gt; 0.5s Resampled Ring + CPU EgoMemory)</text>
+<text x="86" y="256" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">1. z_seq [1,8,64,18,32]   |  2. a_hist [1,8,16] (STRICTLY past a[t-1])  |  3. dt_seq [1,8] (t_now - t_j)</text>
+<text x="86" y="282" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">4. rope_cos [1,8,32]      |  5. rope_sin [1,8,32] (NEW: 0.5–16Hz CPU Precomputed Continuous-Time RoPE!)</text>
+<text x="86" y="308" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">6. valid_mask [1,8]       |  7. intent_vec [1,512] (S2 CLIP)            |  8. nav_hint [1,4] [gps_dx,pitch,spin,loop]</text>
+<text x="86" y="334" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">9. dt_next [1,1] (0.066s) | 10. obj_mem_slots [1,32,32] (NEW: 32-Slot)  | 11. obj_mem_mask [1,32] (0/1)</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="68" y="412" width="810" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M80,412 H866 Q878,412 878,424 V454 H68 V424 Q68,412 80,412 Z" fill="#2563eb"/>
+<text x="86" y="440" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Per-Frame Multimodal Tokenizer</text>
+<text x="86" y="480" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">z_seq: DWConv3x3(64)+PW(48) -&gt; Bilinear(3x4) -&gt; Linear(576 -&gt; 256)</text>
+<text x="86" y="506" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">a_hist: Linear(16 -&gt; 64)  |  Fourier dt: [sin, cos](dt*f) -&gt; Linear(8 -&gt; 32)</text>
+<text x="86" y="532" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">tok_fuse: Cat(352) -&gt; Linear(256) + LayerNorm + SiLU + Dropout(0.30)</text>
+<text x="86" y="558" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: tok [1, 8, 256] FP16</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="942" y="412" width="810" height="162" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M954,412 H1740 Q1752,412 1752,424 V454 H942 V424 Q942,412 954,412 Z" fill="#b45309"/>
+<text x="960" y="440" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Intent + 4D CamPose / Nav FiLM Conditioning</text>
+<text x="960" y="480" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: intent_proj(intent_vec[512] -&gt; ip[128]) + nav_hint[4]</text>
+<text x="960" y="506" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">nav_hint4 = [gps_dx, cam_pitch_norm, cam_spin_rate, loop_alert]</text>
+<text x="960" y="532" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: Linear(132-&gt;128)+SiLU+Linear(128-&gt;512) -&gt; (gamma, beta)</text>
+<text x="960" y="558" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">FiLM: tok * (1 + 0.3 * tanh(gamma)) + 0.3 * beta  -&gt;  [1, 8, 256]</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="68" y="638" width="1684" height="152" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M80,638 H1740 Q1752,638 1752,650 V680 H68 V650 Q68,638 80,638 Z" fill="#7c3aed"/>
+<text x="86" y="666" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">3x CausalRoPETemporalBlock (Continuous-Time RoPE Pre-Norm Causal Self-Attention · ANE-Native)</text>
+<text x="86" y="706" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">OP (x3): LN -&gt; 4-Head QKV (d=256, d_h=64) -&gt; apply_rope_ane(Q, K, rope_cos, rope_sin) [Half-Split Mul-Add, 0 Complex Ops!]</text>
+<text x="86" y="732" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">Attention: Softmax(Q*K^T / 8 + causal_bias + (1-valid_mask)*(-1e4)) * V -&gt; Proj + Residual -&gt; LN -&gt; FFN(256-&gt;512-&gt;256)</text>
+<text x="86" y="758" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">Invariant to drop-frame jitter &amp; variable FPS (15Hz / 25Hz / 60Hz)  |  OUT: h_now = h_seq[:, -1, :] [1, 256] FP16</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="68" y="854" width="540" height="188" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M80,854 H596 Q608,854 608,866 V896 H68 V866 Q68,854 80,854 Z" fill="#2563eb"/>
+<text x="86" y="882" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">576-Cell Spatial + Looming KV</text>
+<text x="86" y="922" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: z_now[64] +</text>
+<text x="86" y="948" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">    (z_now-z_prev)*vm[64] + xy[2]</text>
+<text x="86" y="974" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: 1x1(128)+DW3x3+PW(256)+Flat</text>
+<text x="86" y="1000" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Captures looming collision cues</text>
+<text x="86" y="1026" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: kv_map [1, 576, 256] FP16</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="640" y="854" width="496" height="188" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M652,854 H1124 Q1136,854 1136,866 V896 H640 V866 Q640,854 652,854 Z" fill="#7c3aed"/>
+<text x="658" y="882" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Dual Spatial Cross-Attention</text>
+<text x="658" y="922" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Q1: q_act(h_now)  x kv_map -&gt;</text>
+<text x="658" y="948" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">    ctx_act  [1, 256] FP16</text>
+<text x="658" y="974" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Q2: q_risk(h_now) x kv_map -&gt;</text>
+<text x="658" y="1000" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">    ctx_risk [1, 256] FP16</text>
+<text x="658" y="1026" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">Decouples steering vs hazard!</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1168" y="854" width="584" height="188" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M1180,854 H1740 Q1752,854 1752,866 V896 H1168 V866 Q1168,854 1180,854 Z" fill="#7c3aed"/>
+<text x="1186" y="882" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">NEW: 32-Slot EgoMemory Cross-Attention</text>
+<text x="1186" y="922" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: obj_mem_slots[1,32,32] -&gt; mem_kv(128*2)</text>
+<text x="1186" y="948" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">Q3: q_mem(Cat(h_now[256], ip[128])) [1,1,128]</text>
+<text x="1186" y="974" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">Mask: (1-obj_mem_mask)*(-1e4) + any_mem Gate</text>
+<text x="1186" y="1000" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: ctx_mem [1, 128] FP16  (+0.15 ms ANE!)</text>
+<text x="1186" y="1026" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Recovers out-of-FOV targets after camera turn</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="68" y="1106" width="600" height="212" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M80,1106 H656 Q668,1106 668,1118 V1148 H68 V1118 Q68,1106 80,1106 Z" fill="#15803d"/>
+<text x="86" y="1134" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Control + Action Conf + 10-Btn Heads</text>
+<text x="86" y="1174" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: Cat(h_now,ctx_act,ctx_mem,nav4) [644-&gt;224]</text>
+<text x="86" y="1200" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">Sticks: UnitDiskStickHeadFP16 -&gt; LX,LY,RX,RY</text>
+<text x="86" y="1226" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">Triggers: Sigmoid(2) -&gt; R2,L2 | act_cont [1,6]</text>
+<text x="86" y="1252" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">ActConf: logvar(6)-&gt;exp(-0.5*mean(var)) [1,1]</text>
+<text x="86" y="1278" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">Buttons: logits/temp_btn -&gt; btn_prob_cal[1,10]</text>
+<text x="86" y="1304" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">V3: Anti-Bailout (tri) &amp; Anti-Climb (sq) Loss</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="698" y="1106" width="514" height="212" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M710,1106 H1200 Q1212,1106 1212,1118 V1148 H698 V1118 Q698,1106 710,1106 Z" fill="#15803d"/>
+<text x="716" y="1134" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Calibrated Risk05 + Stuck + Traj5</text>
+<text x="716" y="1174" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: Cat(h_now, ctx_risk) [512-&gt;128]</text>
+<text x="716" y="1200" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">risk_prob_cal: sig(logit/temp_risk)</text>
+<text x="716" y="1226" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">stuck_logit:   Linear(128-&gt;1) [1,1]</text>
+<text x="716" y="1252" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">traj5: Cat(h_now,ctx_act)-&gt;[1,5,2]</text>
+<text x="716" y="1278" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">Post-hoc Val Temperature Scaling</text>
+<text x="716" y="1304" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Strictly 0% Risk Label Leakage</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1242" y="1106" width="510" height="212" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M1254,1106 H1740 Q1752,1106 1752,1118 V1148 H1242 V1118 Q1242,1106 1254,1106 Z" fill="#7c3aed"/>
+<text x="1260" y="1134" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">NEW: Memory Bearing &amp; Stage-Done</text>
+<text x="1260" y="1174" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: Cat(ctx_mem[128], ip[128]) -&gt; 96</text>
+<text x="1260" y="1200" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">mem_target_bearing [1,2]: Unit (s,c)</text>
+<text x="1260" y="1226" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">mem_hit_prob [1,1]: sig(l/Tm)*any</text>
+<text x="1260" y="1252" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">stage_done_prob [1,1]:</text>
+<text x="1260" y="1278" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">  Cat(h_now,ctx_mem,ip)-&gt;96-&gt;sig(1)</text>
+<text x="1260" y="1304" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">Drives S2 Step-Chain Advancement!</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="68" y="1384" width="1020" height="200" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M80,1384 H1076 Q1088,1384 1088,1396 V1426 H68 V1396 Q68,1384 80,1384 Z" fill="#7c3aed"/>
+<text x="86" y="1412" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Upgraded 3x FiLM Residual Dynamics CNN -&gt; z_next_pred (Strictly 4D ANE-Native)</text>
+<text x="86" y="1452" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">IN: z_now [1,64,18,32]  +  dyn_cond(Cat(h_now[256], a_use[16], dt_next[1], nav_hint[4])) -&gt; 6x64 FiLM</text>
+<text x="86" y="1478" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">OP: 3x FiLMDWSepResBlock2D (DW3x3 + PW64 + BN + FiLM(gamma, beta) + SiLU + PW64 + 0.5*Res)</text>
+<text x="86" y="1504" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">Residual Manifold: z_next_pred = 4.0 * tanh(0.25 * (z_now + dyn_out(dz)))  in (-4, 4)</text>
+<text x="86" y="1530" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">OUT: z_next_pred [1, 64, 18, 32] FP16  -&gt;  Drives Bidirectional OOD Surprise &amp; Freeze Watchdog!</text>
+<text x="86" y="1556" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#cbd5e1">a_use = a_exec (Training / Counterfactual) OR Cat(act_cont, btn_prob_cal) (Deployment)</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="1128" y="1384" width="624" height="200" rx="12" ry="12" fill="#161e2e" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="10,6"/>
+<path d="M1140,1384 H1740 Q1752,1384 1752,1396 V1426 H1128 V1396 Q1128,1384 1140,1384 Z" fill="#475569"/>
+<text x="1146" y="1412" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Train-Only: Frozen Pixel-Manifold Backprop (0ms)</text>
+<text x="1146" y="1452" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#fde68a">Frozen SharedLatentDecoderV3(z_next_pred) -&gt; RGB</text>
+<text x="1146" y="1478" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">1. 1-Step Pixel Loss (MSE + L1 + MSGrad vs I_{t+1})</text>
+<text x="1146" y="1504" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">2. 2-Step Autoregressive Rollout (t+1 -&gt; t+2)</text>
+<text x="1146" y="1530" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#c4b5fd">3. Counterfactual Action-Sensitivity Margin:</text>
+<text x="1146" y="1556" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">   L1(z_gt, z_{t+1}) + 0.03 &lt; L1(z_cf, z_{t+1})</text>
+</g>
+<g filter="url(#shadow)">
+<rect x="68" y="1650" width="1684" height="134" rx="12" ry="12" fill="#1e293b" stroke="#475569" stroke-width="2.2"/>
+<path d="M80,1650 H1740 Q1752,1650 1752,1662 V1692 H68 V1662 Q68,1650 80,1650 Z" fill="#0f766e"/>
+<text x="86" y="1678" font-family="SF Pro Display, PingFang TC, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="800" fill="#ffffff">Deployed CoreML FP16 Output Contract (10 Tensors · 2.069 ms P50 M4 Pure-ANE · Total V3 = 5.445 ms P50 / 183.7 FPS)</text>
+<text x="86" y="1718" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#e2e8f0">1. act_cont [1,6]   |  2. act_conf [1,1]   |  3. btn_prob_cal [1,10]   |  4. risk_prob_cal [1,1]   |  5. stuck_logit [1,1]</text>
+<text x="86" y="1744" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#86efac">6. traj5 [1,5,2]    |  7. z_next_pred [1,64,18,32]  |  8. mem_target_bearing [1,2]  |  9. mem_hit_prob [1,1]  |  10. stage_done_prob [1,1]</text>
+<text x="86" y="1770" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="15.5" font-weight="500" fill="#93c5fd">Trained Apple M4 Pure-ANE (0% GPU): Vision 3.376 ms + WM 2.069 ms = 5.445 ms P50 (4.693 ms min · +1.555 ms headroom &lt; 7.0 ms!)</text>
+</g>
+<path d="M473,350 L473,412" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="361.6" y="366.0" width="222.9" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="473.0" y="386.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">z_seq, a_hist, dt_seq</text>
+<path d="M1347,350 L1347,412" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="1193.8" y="366.0" width="306.4" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="1347.0" y="386.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">intent_vec [512], nav_hint [4]</text>
+<path d="M878,493 L942,493" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="874.0" y="449.0" width="72.0" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="910.0" y="469.0" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700" fill="#e2e8f0">tok</text>
+<path d="M1347,574 L1347,606 L910,606 L910,638" fill="none" stroke="#c084fc" stroke-width="2.8" marker-end="url(#arrow-purple)"/>
+<rect x="920.4" y="591.0" width="399.2" height="30" rx="8" fill="#1e1b4b" stroke="#a855f7" stroke-width="1.8"/><text x="1120.0" y="611.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e9d5ff">Conditioned tok [1,8,256] + rope_cos/sin</text>
+<path d="M338,790 L338,854" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="263.7" y="807.0" width="148.6" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="338.0" y="827.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">z_now, z_prev</text>
+<path d="M888,790 L888,854" fill="none" stroke="#c084fc" stroke-width="2.6" marker-end="url(#arrow-purple)"/>
+<rect x="813.7" y="807.0" width="148.6" height="30" rx="8" fill="#1e1b4b" stroke="#a855f7" stroke-width="1.8"/><text x="888.0" y="827.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e9d5ff">h_now [1,256]</text>
+<path d="M1460,790 L1460,854" fill="none" stroke="#c084fc" stroke-width="2.6" marker-end="url(#arrow-purple)"/>
+<rect x="1292.9" y="807.0" width="334.2" height="30" rx="8" fill="#1e1b4b" stroke="#a855f7" stroke-width="1.8"/><text x="1460.0" y="827.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e9d5ff">h_now + ip + obj_mem_slots[32,32]</text>
+<path d="M608,948 L640,948" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<path d="M780,1042 L780,1072 L368,1072 L368,1106" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="467.1" y="1057.0" width="185.8" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="560.0" y="1077.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">ctx_act + ctx_mem</text>
+<path d="M955,1042 L955,1106" fill="none" stroke="#94a3b8" stroke-width="2.6" marker-end="url(#arrow)"/>
+<rect x="903.9" y="1057.0" width="102.2" height="30" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.8"/><text x="955.0" y="1077.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">ctx_risk</text>
+<path d="M1497,1042 L1497,1106" fill="none" stroke="#c084fc" stroke-width="2.6" marker-end="url(#arrow-purple)"/>
+<rect x="1413.4" y="1057.0" width="167.2" height="30" rx="8" fill="#1e1b4b" stroke="#a855f7" stroke-width="1.8"/><text x="1497.0" y="1077.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#e9d5ff">ctx_mem [1,128]</text>
+<path d="M368,1318 L368,1384" fill="none" stroke="#38bdf8" stroke-width="2.8" marker-end="url(#arrow-cyan)"/>
+<rect x="182.3" y="1336.0" width="371.4" height="30" rx="8" fill="#082f49" stroke="#38bdf8" stroke-width="1.8"/><text x="368.0" y="1356.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#7dd3fc">a_use [1,16] + h_now + dt_next + nav4</text>
+<path d="M1088,1484 L1128,1484" fill="none" stroke="#94a3b8" stroke-width="2.6" stroke-dasharray="7,4" marker-end="url(#arrow)"/>
+<path d="M578,1584 L578,1650" fill="none" stroke="#38bdf8" stroke-width="2.8" marker-end="url(#arrow-cyan)"/>
+<rect x="299.5" y="1602.0" width="557.0" height="30" rx="8" fill="#082f49" stroke="#38bdf8" stroke-width="1.8"/><text x="578.0" y="1622.2" text-anchor="middle" font-family="SF Mono, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="700" fill="#7dd3fc">z_next_pred [1,64,18,32] + Policy / Risk / Memory Outputs</text>
+</svg>

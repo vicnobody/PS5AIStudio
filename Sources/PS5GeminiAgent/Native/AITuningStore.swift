@@ -1009,12 +1009,18 @@ public struct ModuleToggleConfig: Codable, Equatable, Sendable {
     public var enableLocalS2VLM: Bool
     public var enableCloudS3Auditor: Bool
 
-    // Decision gates (5)
+    // Decision gates (6)
     public var enableP1QTE: Bool
     public var enableWatchdogUnstuck: Bool
     public var enableVehicleSafetyGate: Bool
     public var enableMenuCutsceneGate: Bool
     public var enableAutoBoardVehicle: Bool
+    /// Default OFF: ignores noisy BEV feedback in favor of pure Route + Deepest-Depth steering.
+    /// When toggled ON in UI/API, BEV (`bevPlan`, `OccupancyGridDriver`, `shortTermGoal`) feeds back into control!
+    public var enableBEVFeedback: Bool
+    /// Default OFF: optional native 60 FPS CoreML ANE World Model Driving (`Exp D` + `P2-Exp C+`, ~1.3ms).
+    /// When ON, CleanSellCar keeps handling car-grab/QTE/map-waypoint/unstuck while WorldModelS0Driver drives on road!
+    public var enableWorldModelDriving: Bool
 
     // Permanent Decision-Tree UI & Per-FSM Branch Toggles (7 — pruned dynamically from Jev choices!)
     public var enableDecisionTreeUI: Bool
@@ -1039,6 +1045,8 @@ public struct ModuleToggleConfig: Codable, Equatable, Sendable {
         enableVehicleSafetyGate: Bool = true,
         enableMenuCutsceneGate: Bool = true,
         enableAutoBoardVehicle: Bool = true,
+        enableBEVFeedback: Bool = false,
+        enableWorldModelDriving: Bool = false,
         enableDecisionTreeUI: Bool = true,
         enableFSMOnFoot: Bool = true,
         enableFSMDriving: Bool = true,
@@ -1060,6 +1068,8 @@ public struct ModuleToggleConfig: Codable, Equatable, Sendable {
         self.enableVehicleSafetyGate = enableVehicleSafetyGate
         self.enableMenuCutsceneGate = enableMenuCutsceneGate
         self.enableAutoBoardVehicle = enableAutoBoardVehicle
+        self.enableBEVFeedback = enableBEVFeedback
+        self.enableWorldModelDriving = enableWorldModelDriving
         self.enableDecisionTreeUI = enableDecisionTreeUI
         self.enableFSMOnFoot = enableFSMOnFoot
         self.enableFSMDriving = enableFSMDriving
@@ -1084,6 +1094,8 @@ public struct ModuleToggleConfig: Codable, Equatable, Sendable {
         self.enableVehicleSafetyGate = (try? c.decodeIfPresent(Bool.self, forKey: .enableVehicleSafetyGate)) ?? true
         self.enableMenuCutsceneGate = (try? c.decodeIfPresent(Bool.self, forKey: .enableMenuCutsceneGate)) ?? true
         self.enableAutoBoardVehicle = (try? c.decodeIfPresent(Bool.self, forKey: .enableAutoBoardVehicle)) ?? true
+        self.enableBEVFeedback = (try? c.decodeIfPresent(Bool.self, forKey: .enableBEVFeedback)) ?? false
+        self.enableWorldModelDriving = (try? c.decodeIfPresent(Bool.self, forKey: .enableWorldModelDriving)) ?? false
         self.enableDecisionTreeUI = (try? c.decodeIfPresent(Bool.self, forKey: .enableDecisionTreeUI)) ?? true
         self.enableFSMOnFoot = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMOnFoot)) ?? true
         self.enableFSMDriving = (try? c.decodeIfPresent(Bool.self, forKey: .enableFSMDriving)) ?? true
@@ -1131,6 +1143,8 @@ public struct ModuleToggleConfig: Codable, Equatable, Sendable {
             "enableVehicleSafetyGate": enableVehicleSafetyGate,
             "enableMenuCutsceneGate": enableMenuCutsceneGate,
             "enableAutoBoardVehicle": enableAutoBoardVehicle,
+            "enableBEVFeedback": enableBEVFeedback,
+            "enableWorldModelDriving": enableWorldModelDriving,
             "enableDecisionTreeUI": enableDecisionTreeUI,
             "enableFSMOnFoot": enableFSMOnFoot,
             "enableFSMDriving": enableFSMDriving,
@@ -1155,6 +1169,8 @@ public struct ModuleToggleConfig: Codable, Equatable, Sendable {
         if let v = patch["enableVehicleSafetyGate"] { enableVehicleSafetyGate = v }
         if let v = patch["enableMenuCutsceneGate"] { enableMenuCutsceneGate = v }
         if let v = patch["enableAutoBoardVehicle"] { enableAutoBoardVehicle = v }
+        if let v = patch["enableBEVFeedback"] { enableBEVFeedback = v }
+        if let v = patch["enableWorldModelDriving"] { enableWorldModelDriving = v }
         if let v = patch["enableDecisionTreeUI"] { enableDecisionTreeUI = v }
         if let v = patch["enableFSMOnFoot"] { enableFSMOnFoot = v }
         if let v = patch["enableFSMDriving"] { enableFSMDriving = v }

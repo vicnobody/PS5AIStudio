@@ -484,6 +484,7 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
     public let purePursuitTangentDeg: Double  // Local route tangent heading relative to car nose
     public let purePursuitCurvatureDeg: Double // Upcoming bend angle (near->far->horizon) for pre-corner braking
     public let purePursuitArrowDeg: Double    // Minimap player triangle arrow heading (-180..+180 deg, 0=UP)
+    public let purePursuitArrowDetected: Bool // True whenever minimap player arrow is detected (even without GPS!)
     public let purePursuitLookaheadM: Double  // Lookahead distance along route in meters
     public let roadOpenL: Double              // 0..1 lower-band smooth asphalt fraction (left)
     public let roadOpenC: Double              // 0..1 lower-band smooth asphalt fraction (ahead of hood)
@@ -565,6 +566,7 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         purePursuitTangentDeg: Double = 0.0,
         purePursuitCurvatureDeg: Double = 0.0,
         purePursuitArrowDeg: Double = 0.0,
+        purePursuitArrowDetected: Bool = false,
         purePursuitLookaheadM: Double = 10.5,
         roadOpenL: Double = 0.35,
         roadOpenC: Double = 0.35,
@@ -641,6 +643,7 @@ public struct DirectCVFrame: Codable, Equatable, Sendable {
         self.purePursuitTangentDeg = purePursuitTangentDeg
         self.purePursuitCurvatureDeg = purePursuitCurvatureDeg
         self.purePursuitArrowDeg = purePursuitArrowDeg
+        self.purePursuitArrowDetected = purePursuitArrowDetected
         self.purePursuitLookaheadM = purePursuitLookaheadM
         self.roadOpenL = roadOpenL
         self.roadOpenC = roadOpenC

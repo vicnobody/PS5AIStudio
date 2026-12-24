@@ -59,7 +59,7 @@ struct VisionAndDrivingTests {
         #expect(out.corneringCapped == true)
     }
 
-    @Test("Blocked wall obstacle immediately overrides gas into reverse")
+    @Test("Blocked wall obstacle cuts gas to moderate protective brake, and allows full reverse when requested")
     func obstacleOverridesGasToReverse() {
         let out = DrivingPhysicsGuard.computeOutput(
             scene: "driving",
@@ -69,8 +69,17 @@ struct VisionAndDrivingTests {
             button: "none"
         )
         #expect(out.r2State == 0)
-        #expect(out.l2State == 255)
-        #expect(out.leftX != 0)
+        #expect(out.l2State == 110)
+
+        let revOut = DrivingPhysicsGuard.computeOutput(
+            scene: "driving",
+            throttle: "reverse",
+            steer: "straight",
+            obstacle: "blocked_wall",
+            button: "none"
+        )
+        #expect(revOut.r2State == 0)
+        #expect(revOut.l2State == 255)
     }
 
     @Test("StuckWatchdog triggers reverse macro after 1.5s of low pixel diff and releases after 0.85s")
@@ -149,30 +158,32 @@ struct VisionAndDrivingTests {
         #expect(db.rowCount() == 1)
     }
 
-    @Test("LockpickPrecisionController slows down on red approach, backtracks on overshoot, and locks dead-center")
+    @Test("LockpickPrecisionController ignores faint noise, slows on warm approach, backtracks on overshoot, and locks dead-center")
     func lockpickPrecisionControllerClosedLoop() {
         var ctrl = LockpickPrecisionController()
         ctrl.reset(startingAngle: 0.0)
 
-        // 1. Search phase with zero glow advances steadily
+        // 1. Search phase with zero / sub-threshold noise (< 0.010) advances steadily
         let s1 = ctrl.step(redGlow: 0.0)
         #expect(s1.phase == .search)
         #expect(ctrl.angle > 0.01)
+        let sNoise = ctrl.step(redGlow: 0.008)
+        #expect(sNoise.phase == .search)
 
-        // 2. Faint red glow triggers 4x slowdown (fineApproach)
-        let s2 = ctrl.step(redGlow: 0.008)
+        // 2. Genuine warm red glow (>= 0.010) triggers 5x slowdown (fineApproach)
+        let s2 = ctrl.step(redGlow: 0.012)
         #expect(s2.phase == .fineApproach)
         let aBeforeClimb = ctrl.angle
-        _ = ctrl.step(redGlow: 0.015) // New peak!
+        _ = ctrl.step(redGlow: 0.020) // New peak (>= 1.4 * approachThreshold)!
         let peakAngle = ctrl.peakAngle
         #expect(ctrl.angle - aBeforeClimb < 0.01)
 
-        // 3. Glow drops after overshoot -> reverses into backtrackToPeak
-        let s3 = ctrl.step(redGlow: 0.009)
+        // 3. Glow drops below 80% of peak after overshoot -> reverses into backtrackToPeak
+        let s3 = ctrl.step(redGlow: 0.011)
         #expect(s3.phase == .backtrackToPeak)
 
         // 4. Reaches peakAngle -> locks dead-center in lockedHold with zero drift
-        let s4 = ctrl.step(redGlow: 0.014)
+        let s4 = ctrl.step(redGlow: 0.018)
         #expect(s4.phase == .lockedHold)
         #expect(abs(ctrl.angle - peakAngle) < 0.001)
     }

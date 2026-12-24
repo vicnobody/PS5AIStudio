@@ -174,6 +174,8 @@ public struct NativeStudioView: View {
 
     public var body: some View {
         let isPureTraining = (studioMode == 1)
+        let isV22Mode = (model.enginePreset == .localWorldModelV2)
+        let showLeftStage = isPureTraining || (studioMode == 0 && isV22Mode)
         VStack(spacing: 0) {
             topBar
             Divider().background(Color.white.opacity(0.10))
@@ -182,18 +184,18 @@ public struct NativeStudioView: View {
                 VStack(spacing: 0) {
                     ZStack {
                         // Keep HardwareVideoLayerView (AVSampleBufferDisplayLayer) mounted permanently
-                        // so switching between Live/Debug, Pure Training, and AI Tuning is instant with ZERO black screen!
+                        // so switching between Live/Debug, Pure Training, V2.2 Cockpit, and AI Tuning is instant with ZERO black screen!
                         leftStage
-                            .opacity(isPureTraining ? 1 : 0)
-                            .allowsHitTesting(isPureTraining)
+                            .opacity(showLeftStage ? 1 : 0)
+                            .allowsHitTesting(showLeftStage)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 0)
-                                    .stroke(model.isRecordingEpisode ? Color.red : Color.clear,
-                                            lineWidth: model.isRecordingEpisode ? 3 : 0)
+                                    .stroke((model.isRecordingEpisode || (isV22Mode && model.isV22RolloutRecording)) ? Color.red : Color.clear,
+                                            lineWidth: (model.isRecordingEpisode || (isV22Mode && model.isV22RolloutRecording)) ? 3 : 0)
                                     .allowsHitTesting(false)
                             )
 
-                        if studioMode == 0 {
+                        if studioMode == 0 && !isV22Mode {
                             JevDebugInspectorSheet(
                                 model: model,
                                 onExport: { _ = model.exportJevDebugToTmp() },
@@ -204,20 +206,25 @@ public struct NativeStudioView: View {
                         }
                     }
                 }
-                if isPureTraining {
-                    Divider().background(Color.white.opacity(0.14))
-                    trainingSidebar
-                        .frame(width: 420)
-                        .transition(.move(edge: .trailing))
-                } else if isSidebarVisible {
-                    Divider().background(Color.white.opacity(0.12))
-                    rightSidebar
-                        .frame(width: 370)
-                        .transition(.move(edge: .trailing))
+                if !isPureTraining {
+                    if isV22Mode {
+                        Divider().background(Color.white.opacity(0.14))
+                        WorldModelV22DashboardView(model: model)
+                            .frame(width: 480)
+                            .transition(.move(edge: .trailing))
+                    } else if isSidebarVisible {
+                        Divider().background(Color.white.opacity(0.12))
+                        rightSidebar
+                            .frame(width: 370)
+                            .transition(.move(edge: .trailing))
+                    }
                 }
             }
         }
         .background(Color(red: 0.043, green: 0.059, blue: 0.090))
+        .onChange(of: studioMode) { _, newMode in
+            model.setPureTrainingMode(newMode == 1)
+        }
         .onChange(of: model.needsAITuningAttention) { _, needs in
             if needs {
                 studioMode = 2
@@ -225,6 +232,7 @@ public struct NativeStudioView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            model.setPureTrainingMode(studioMode == 1)
             model.refreshLocalModelStatus()
             model.refreshAvailableLocalMetaVLMs()
             if !didCheckStartupModels {
@@ -346,15 +354,30 @@ public struct NativeStudioView: View {
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            // Status light: Amber/Orange = AI playing, Green = PS5 connected idle, Gray = disconnected
+            // Status light: Cyan = VLM tuning/map search, Amber/Orange = AI playing, Green = PS5 connected idle, Gray = disconnected
+            let vlmTuningActive = model.mapSearchState.isRunning || model.v22VLMAssistInFlight
+            let aiEffectivelyActive = model.isAIRunning || vlmTuningActive
             HStack(spacing: 7) {
                 Circle()
-                    .fill(model.isAIRunning ? Color.orange : (model.isConnected ? Color.green : Color.gray.opacity(0.55)))
+                    .fill(vlmTuningActive ? Color.cyan : (model.isAIRunning ? Color.orange : (model.isConnected ? Color.green : Color.gray.opacity(0.55))))
                     .frame(width: 9, height: 9)
-                    .shadow(color: model.isAIRunning ? Color.orange.opacity(0.75) : .clear, radius: 4)
+                    .shadow(color: vlmTuningActive ? Color.cyan.opacity(0.8) : (model.isAIRunning ? Color.orange.opacity(0.75) : .clear), radius: 4)
                 Text("PS5 AI STUDIO")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.white)
+                if vlmTuningActive {
+                    Text(model.mapSearchState.isRunning ? "⚡ 啟動 AI 中 (VLM 地圖搜尋)" : "⚡ 啟動 AI 中 (VLM 調適中)")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.cyan.opacity(0.24))
+                        .foregroundColor(.white)
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.cyan.opacity(0.85), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                }
                 if model.isConnected {
                     Text("\(model.streamFPS) / \(model.renderFPS) FPS")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -383,6 +406,20 @@ public struct NativeStudioView: View {
                 .controlSize(.small)
                 .disabled(model.isConnecting)
             }
+
+            Picker("", selection: Binding(
+                get: { model.resolutionPreset },
+                set: { model.applyResolutionChange($0) }
+            )) {
+                Text("360p").tag(1)
+                Text("540p").tag(2)
+                Text("720p").tag(3)
+                Text("1080p").tag(4)
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 78)
+            .help("調整 PS5 串流解析度（360p / 540p / 720p / 1080p，連線中切換將自動重連生效）")
 
             Button {
                 model.toggleAudio()
@@ -429,6 +466,19 @@ public struct NativeStudioView: View {
 
             Spacer(minLength: 8)
 
+            Picker("", selection: Binding(
+                get: { model.enginePreset },
+                set: { model.applyEnginePreset($0) }
+            )) {
+                ForEach(StudioEnginePreset.allCases) { preset in
+                    Text(preset.displayNameZh).tag(preset)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 215)
+            .help("快速切換 AI 引擎模式（純本地 / V3 世界模型 / 雲端）")
+
             Button {
                 showEngineMonitorSheet = true
             } label: {
@@ -469,17 +519,18 @@ public struct NativeStudioView: View {
             .controlSize(.small)
             .help("開啟全系統模型中心與 13 個模型／決策點獨立開關")
 
-            if model.isAIRunning {
-                Button("■ 停止 AI") { model.stopAI() }
+            if aiEffectivelyActive {
+                Button(vlmTuningActive && !model.isAIRunning ? "■ 停止 VLM/AI" : "■ 停止 AI") { model.stopAI() }
                     .buttonStyle(.borderedProminent)
-                    .tint(.orange)
+                    .tint(vlmTuningActive ? .cyan : .orange)
                     .controlSize(.small)
             } else {
-                Button(model.tuningState.isReadyForAI ? "▶ 開始 AI" : "填寫調適後啟動") {
+                let canStartNow = (model.enginePreset == .localWorldModelV2) || model.tuningState.isReadyForAI
+                Button(canStartNow ? "▶ 開始 AI" : "填寫調適後啟動") {
                     model.startAI()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(model.tuningState.isReadyForAI ? .blue : .orange)
+                .tint(canStartNow ? .blue : .orange)
                 .controlSize(.small)
             }
 
@@ -491,21 +542,23 @@ public struct NativeStudioView: View {
             .pickerStyle(.segmented)
             .frame(width: 260)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isSidebarVisible.toggle()
+            if model.enginePreset != .localWorldModelV2 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isSidebarVisible.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isSidebarVisible ? "sidebar.right" : "sidebar.left")
+                            .font(.system(size: 11.5))
+                        Text("節點 I/O")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: isSidebarVisible ? "sidebar.right" : "sidebar.left")
-                        .font(.system(size: 11.5))
-                    Text("節點 I/O")
-                        .font(.system(size: 10.5, weight: .semibold))
-                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(isSidebarVisible ? "收折右側決策節點輸入/輸出面板" : "展開右側決策節點輸入/輸出面板")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help(isSidebarVisible ? "收折右側決策節點輸入/輸出面板" : "展開右側決策節點輸入/輸出面板")
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
@@ -514,6 +567,289 @@ public struct NativeStudioView: View {
     }
 
     // MARK: - 🎓 Training Mode Workbench (Physical DualSense + Folder Picker + Title Save + Episodes)
+
+    private var trainingBottomBar: some View {
+        let totalFrames = model.savedEpisodes.reduce(0) { $0 + $1.frameCount }
+        return HStack(alignment: .top, spacing: 10) {
+            // Column 1: Header + Physical DualSense Status + Dataset Folder
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("🎓 訓練錄影")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.white)
+                    Text("零背景 AI • 流暢")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.mint.opacity(0.20))
+                        .foregroundColor(.mint)
+                        .cornerRadius(4)
+                    Spacer(minLength: 2)
+                    if model.isRecordingEpisode {
+                        Text("⏺ \(String(format: "%.1fs", model.recordingDurationSeconds)) • \(model.recordingFrameCount)幀")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red)
+                            .foregroundColor(.white)
+                            .cornerRadius(4)
+                    }
+                }
+
+                // Physical DualSense compact card
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(model.physicalControllerConnected ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(model.physicalControllerConnected
+                             ? "🎮 \(model.physicalControllerName)"
+                             : "⚠️ 未偵測實體手把（請接 USB-C/藍牙）")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(model.physicalControllerConnected ? .green : .orange)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        if model.isHumanTakingOver {
+                            Text("接管中")
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.green)
+                                .foregroundColor(.black)
+                                .cornerRadius(3.5)
+                        }
+                    }
+                    Text(String(format: "L(%+.2f,%+.2f) R(%+.2f,%+.2f) 鍵:%@",
+                                model.leftStickX, model.leftStickY, model.rightStickX, model.rightStickY,
+                                model.activeKeys.isEmpty ? "無" : Array(model.activeKeys).sorted().joined(separator: "+")))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(7)
+                .background(Color.white.opacity(0.05))
+                .cornerRadius(7)
+
+                // Dataset Folder compact card
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text("📁 儲存資料夾")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.cyan)
+                        Spacer()
+                        Button("選擇...") { model.chooseDatasetsDirectory() }
+                            .font(.system(size: 10))
+                            .controlSize(.small)
+                        Button("📂 Finder") { model.openDatasetsInFinder() }
+                            .font(.system(size: 10))
+                            .controlSize(.small)
+                    }
+                    Text(model.datasetsDirectoryPath)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(7)
+                .background(Color.white.opacity(0.05))
+                .cornerRadius(7)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            // Column 2: Recording Controls OR Post-Recording Title/Save Card
+            VStack(alignment: .leading, spacing: 6) {
+                if let pending = model.pendingRecording {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("✏️ 輸入標題並儲存")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundColor(.green)
+                            Spacer()
+                            Text("\(pending.frameCount) 幀 • \(String(format: "%.1fs", pending.durationSeconds))")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                        }
+
+                        TextField("輸入標題（如：市區開車左轉、搶車開鎖...）", text: $model.pendingTitleDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5))
+                            .onSubmit { model.savePendingRecording() }
+
+                        Picker("", selection: $model.pendingCategoryDraft) {
+                            Text("🚗車").tag("driving")
+                            Text("🚶步").tag("on_foot")
+                            Text("🔓鎖").tag("cracking")
+                            Text("🚁飛").tag("flying")
+                            Text("⚔️戰").tag("combat")
+                            Text("🎮綜").tag("general")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+
+                        HStack(spacing: 8) {
+                            Button(action: { model.savePendingRecording() }) {
+                                Label("💾 儲存到資料夾", systemImage: "checkmark.circle.fill")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+
+                            Button("🗑️ 捨棄") { model.discardPendingRecording() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(Color.green.opacity(0.14))
+                    .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.green, lineWidth: 1.2))
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if model.isRecordingEpisode {
+                            Button(action: { model.stopTrainingRecording() }) {
+                                Label("⏹ 停止並輸入標題儲存", systemImage: "stop.circle.fill")
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                        } else {
+                            Button(action: { model.startTrainingRecording(autoTriggered: false) }) {
+                                Label("⏺ 開始錄製訓練片段（或按手把 Share 鍵）", systemImage: "record.circle")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.blue)
+                        }
+
+                        Toggle(isOn: $model.autoRecordOnTakeover) {
+                            Text("⚡ 動實體手把自動接管並開始錄製（DAgger）")
+                                .font(.system(size: 10.5))
+                                .lineLimit(1)
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        Button(action: { model.distillSystem0FromVideos() }) {
+                            HStack(spacing: 5) {
+                                if model.isDistillingS0 {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(model.isDistillingS0 ? "🚀 蒸餾 System 0 中..." : "🚀 純 Swift 從錄影蒸餾 System 0（零Python）")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 2)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                        .disabled(model.isDistillingS0 || model.savedEpisodes.isEmpty)
+
+                        if !model.trainingStatusMessage.isEmpty {
+                            Text(model.trainingStatusMessage)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.yellow)
+                                .lineLimit(1)
+                        } else if !model.s0DistillSummary.isEmpty {
+                            Text(model.s0DistillSummary)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundColor(.mint)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(Color.white.opacity(0.05))
+                    .cornerRadius(8)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            // Column 3: Saved Episodes Library (Scrollable)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("📚 已儲存資料（\(model.savedEpisodes.count) 段 • 共 \(totalFrames) 幀）")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.orange)
+                    Spacer()
+                    Button("🔄") { model.reloadSavedEpisodes() }
+                        .font(.system(size: 10.5))
+                        .buttonStyle(.borderless)
+                }
+
+                if model.savedEpisodes.isEmpty {
+                    VStack(spacing: 3) {
+                        Text("尚無錄製片段")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
+                        Text("接上 PS5 手把按「⏺ 開始錄製」或直接推搖桿即可純淨錄影。")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(6)
+                    .background(Color.white.opacity(0.03))
+                    .cornerRadius(6)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(model.savedEpisodes) { ep in
+                                HStack(spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 1.5) {
+                                        HStack(spacing: 4) {
+                                            Text(ep.title)
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundColor(.white)
+                                                .lineLimit(1)
+                                            Text(ep.category)
+                                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 0.5)
+                                                .background(Color.orange.opacity(0.25))
+                                                .foregroundColor(.orange)
+                                                .cornerRadius(3.5)
+                                        }
+                                        Text("\(ep.frameCount) 幀 • \(String(format: "%.1fs", ep.durationSeconds)) • 介入 \(ep.interventionFrames) 幀")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("📂") {
+                                        NSWorkspace.shared.open(URL(fileURLWithPath: ep.folderPath))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    Button("🗑️") {
+                                        model.deleteSavedEpisode(ep)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                                .background(Color.white.opacity(0.05))
+                                .cornerRadius(6)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color.white.opacity(0.04))
+            .cornerRadius(8)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 172)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(red: 0.055, green: 0.075, blue: 0.115))
+    }
 
     private var trainingSidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -789,11 +1125,13 @@ public struct NativeStudioView: View {
 
     private var leftStage: some View {
         let isPureTraining = (studioMode == 1)
+        let isV22Mode = (model.enginePreset == .localWorldModelV2)
+        let isVideoActive = isPureTraining || (studioMode == 0 && isV22Mode)
         return VStack(spacing: 0) {
             ZStack {
-                HardwareVideoLayerView(decoder: model.decoder, isActive: isPureTraining)
+                HardwareVideoLayerView(decoder: model.decoder, isActive: isVideoActive)
 
-                if !isPureTraining && showDrivingLaneHUD && model.isConnected && !model.isPausedForVLM && model.activeBranch != .menuOCR {
+                if !isPureTraining && !isV22Mode && showDrivingLaneHUD && model.isConnected && !model.isPausedForVLM && model.activeBranch != .menuOCR {
                     DrivingHUDLaneOverlayView(model: model, alwaysShowInDebug: true)
                 }
 
@@ -866,26 +1204,226 @@ public struct NativeStudioView: View {
 
             Divider().background(Color.white.opacity(0.12))
 
-            // DualSense Controller (with Hold-and-Drag L/R Analog Sticks + L2/R2) + Jev Probability Bar
-            // Fixed height prevents dynamic Jev text/answers from resizing the video layer above (no vertical jitter).
-            HStack(spacing: 14) {
-                DualSenseControllerView(
-                    activeKeys: model.activeKeys,
-                    leftX: model.leftStickX,
-                    leftY: model.leftStickY,
-                    rightX: model.rightStickX,
-                    rightY: model.rightStickY,
-                    onPress: { key in model.pressManual(key) },
-                    onLeftStickDrag: { x, y, active in model.setManualLeftStick(x: x, y: y, active: active) },
-                    onRightStickDrag: { x, y, active in model.setManualRightStick(x: x, y: y, active: active) }
+            if isPureTraining {
+                // Pure Training Mode: Full-width horizontal workspace dock at bottom (ZERO DualSense/Jev clutter, ZERO background AI!)
+                trainingBottomBar
+            } else if isV22Mode {
+                // 1. Horizontal 3-Column ANE Perception Strip (Direct 60 FPS CALayer Depth | SemSeg+CenterNet Det | FSD Traj5)
+                V22PerceptionStripView(
+                    previewRelay: model.worldModelV22.previewRelay,
+                    depthImage: model.v22DepthPreview,
+                    semSegImage: model.v22SemSegPreview,
+                    s1: model.v22Output.s1,
+                    traj5: model.v22Output.s0.traj5
                 )
 
-                jevProbabilityCard
+                // 2. V2.2 Cockpit Bottom Dock:
+                // Left Half  = Compact 3-Bar xPU (CPU/GPU/ANE with % @FPS) + Action Confidence (ActC / Risk05 / OOD / FSM)
+                // Right Half = Interactive DualSense Controller + R2 油門 / L2 煞車 Analog Progress Bars
+                v22BottomCockpitDock
+            } else {
+                // DualSense Controller (with Hold-and-Drag L/R Analog Sticks + L2/R2) + Jev Probability Bar
+                // Fixed height prevents dynamic Jev text/answers from resizing the video layer above (no vertical jitter).
+                HStack(spacing: 14) {
+                    DualSenseControllerView(
+                        activeKeys: model.activeKeys,
+                        leftX: model.leftStickX,
+                        leftY: model.leftStickY,
+                        rightX: model.rightStickX,
+                        rightY: model.rightStickY,
+                        onPress: { key in model.pressManual(key) },
+                        onLeftStickDrag: { x, y, active in model.setManualLeftStick(x: x, y: y, active: active) },
+                        onRightStickDrag: { x, y, active in model.setManualRightStick(x: x, y: y, active: active) }
+                    )
+
+                    jevProbabilityCard
+                }
+                .frame(height: 156)
+                .padding(12)
+                .background(Color(red: 0.071, green: 0.094, blue: 0.149))
             }
-            .frame(height: 156)
-            .padding(12)
-            .background(Color(red: 0.071, green: 0.094, blue: 0.149))
         }
+    }
+
+    private var v22BottomCockpitDock: some View {
+        let out = model.v22Output
+        let s0 = out.s0
+        let finalR2 = max(Double(out.r2) / 255.0, Double(model.lastAppliedR2) / 255.0)
+        let finalL2 = max(Double(out.l2) / 255.0, Double(model.lastAppliedL2) / 255.0)
+        let isTakeover = model.isHumanTakingOver || out.humanTakeover
+        let stickLX = (out.valid && !isTakeover) ? Double(out.lx) / 32767.0 : model.leftStickX
+        let stickLY = (out.valid && !isTakeover) ? Double(out.ly) / 32767.0 : model.leftStickY
+        let stickRX = (out.valid && !isTakeover) ? Double(out.rx) / 32767.0 : model.rightStickX
+        let stickRY = (out.valid && !isTakeover) ? Double(out.ry) / 32767.0 : model.rightStickY
+        let displayKeys: Set<String> = {
+            var ks = model.activeKeys
+            if out.valid && !isTakeover {
+                ks.formUnion(out.activeKeys)
+            }
+            if finalR2 > 0.08 { ks.insert("r2") }
+            if finalL2 > 0.08 { ks.insert("l2") }
+            return ks
+        }()
+        let fsmText: String = {
+            if isTakeover || out.fsmOverride.contains("HUMAN") { return "🎮 HUMAN" }
+            if out.fsmOverride.isEmpty || out.fsmOverride == "NONE" { return "🧠 S0 主控" }
+            return "🛡️ \(out.fsmOverride)"
+        }()
+        let fsmColor: Color = {
+            if out.safetyBrakeActive { return .red }
+            if isTakeover { return .orange }
+            if out.fsmOverride.isEmpty || out.fsmOverride == "NONE" { return .mint }
+            return .yellow
+        }()
+
+        return HStack(alignment: .center, spacing: 10) {
+            // LEFT HALF (50%): Compact 3-Bar xPU (% @FPS) + Action Confidence / Safety
+            VStack(spacing: 6) {
+                CompactThreeBarXPUPanel(model: model)
+
+                // Compact Action Confidence + Risk05 + OOD + FSM Card
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text("🎯 Action Confidence")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.purple)
+                        Text(fsmText)
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(fsmColor.opacity(0.22))
+                            .foregroundColor(fsmColor)
+                            .cornerRadius(3.5)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Text(String(format: "WM %.1fms", s0.wmMs))
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                    }
+
+                    compactConfRow(
+                        label: "Action",
+                        value: s0.actConf,
+                        rightText: String(format: "%.0f%%", s0.actConf * 100),
+                        tint: (out.lowConfCaution || s0.actConf < 0.78) ? .orange : .purple,
+                        badge: out.lowConfCaution ? "LOW" : nil
+                    )
+                    compactConfRow(
+                        label: "Risk05",
+                        value: s0.riskProbCal,
+                        rightText: String(format: "%.0f%% (卡%.0f%%)", s0.riskProbCal * 100, s0.stuckProb * 100),
+                        tint: (out.safetyBrakeActive || s0.riskProbCal > 0.52) ? .red : (s0.riskProbCal > 0.30 ? .orange : .green),
+                        badge: out.safetyBrakeActive ? "BRAKE" : nil
+                    )
+                    compactConfRow(
+                        label: "OOD",
+                        value: s0.oodConf,
+                        rightText: String(format: "%.0f%% · %.2f", s0.oodConf * 100, s0.latentRmse),
+                        tint: s0.oodConf < 0.55 ? .orange : .cyan,
+                        badge: nil
+                    )
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(red: 0.042, green: 0.056, blue: 0.088))
+                .cornerRadius(7)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke((out.safetyBrakeActive ? Color.red : Color.purple).opacity(0.26), lineWidth: 0.8)
+                )
+            }
+            .frame(maxWidth: .infinity)
+
+            // RIGHT HALF (50%): DualSense Controller + Analog R2 油門 / L2 煞車 Bars
+            VStack(spacing: 5) {
+                HStack {
+                    Spacer(minLength: 0)
+                    DualSenseControllerView(
+                        activeKeys: displayKeys,
+                        leftX: stickLX,
+                        leftY: stickLY,
+                        rightX: stickRX,
+                        rightY: stickRY,
+                        onPress: { key in model.pressManual(key) },
+                        onLeftStickDrag: { x, y, active in model.setManualLeftStick(x: x, y: y, active: active) },
+                        onRightStickDrag: { x, y, active in model.setManualRightStick(x: x, y: y, active: active) }
+                    )
+                    .scaleEffect(0.88)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 112)
+
+                HStack(spacing: 10) {
+                    V22SingleTriggerBar(
+                        title: "R2 油門",
+                        rawValue: s0.rawR2,
+                        finalValue: finalR2,
+                        tint: .green
+                    )
+                    V22SingleTriggerBar(
+                        title: "L2 煞車",
+                        rawValue: s0.rawL2,
+                        finalValue: finalL2,
+                        tint: .red
+                    )
+                }
+                .padding(.horizontal, 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(red: 0.042, green: 0.056, blue: 0.088))
+            .cornerRadius(7)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke((out.safetyBrakeActive ? Color.red : Color.orange).opacity(0.24), lineWidth: 0.8)
+            )
+        }
+        .frame(height: 170)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(red: 0.055, green: 0.074, blue: 0.118))
+    }
+
+    private func compactConfRow(label: String, value: Double, rightText: String, tint: Color, badge: String?) -> some View {
+        let clamped = max(0.0, min(1.0, value))
+        return HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.82))
+                .frame(width: 42, alignment: .leading)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(Color.white.opacity(0.06))
+                    RoundedRectangle(cornerRadius: 2.5)
+                        .fill(tint)
+                        .frame(width: max(clamped > 0.01 ? 3 : 0, geo.size.width * clamped))
+                }
+            }
+            .frame(height: 6)
+
+            if let badge {
+                Text(badge)
+                    .font(.system(size: 7.5, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 3.5)
+                    .padding(.vertical, 0.5)
+                    .background(tint)
+                    .foregroundColor(.white)
+                    .cornerRadius(3)
+            }
+
+            Text(rightText)
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(tint)
+                .frame(width: 78, alignment: .trailing)
+        }
+        .frame(height: 13)
     }
 
     private var multiBranchRouterBar: some View {
@@ -3131,19 +3669,41 @@ private struct JevDebugInspectorSheet: View {
             panelTogglePill("🎛️ 模型/物件/CV", isOn: panelVisibilityBinding(.modelOutputs), tint: .mint)
             panelTogglePill("🧠 VLM輸出", isOn: panelVisibilityBinding(.vlmLiveIO), tint: .green)
             Button {
-                let next = !model.fsdLiveHUDEnabled
+                let next = !model.moduleToggles.enableBEVFeedback
+                model.moduleToggles.enableBEVFeedback = next
+                model.saveModuleToggles()
                 model.setFSDLiveHUDEnabled(next)
             } label: {
-                Text(model.fsdLiveHUDEnabled ? "🗺️ 環境模擬 ON" : "🗺️ 環境模擬")
+                let bevOn = model.moduleToggles.enableBEVFeedback
+                Text(bevOn ? "🗺️ BEV回饋 ON" : "🗺️ BEV回饋 OFF")
                     .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(model.fsdLiveHUDEnabled ? .black : .white.opacity(0.82))
+                    .foregroundColor(bevOn ? .black : .white.opacity(0.65))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3.5)
-                    .background(model.fsdLiveHUDEnabled ? Color(red: 0.20, green: 0.95, blue: 0.65) : Color.white.opacity(0.08))
+                    .background(bevOn ? Color(red: 0.20, green: 0.95, blue: 0.65) : Color.white.opacity(0.06))
                     .cornerRadius(6)
             }
             .buttonStyle(.plain)
-            .help("開啟/關閉右側 214×120 周邊環境與車道模擬器＋CLIP/ViT 感知（不遮擋主遊戲畫面）")
+            .help("開啟/關閉 BEV 鳥瞰圖顯示與控制回饋（預設關閉：改用純 GPS 路線 + 最深 Depth 導引）")
+            Button {
+                let next = !model.moduleToggles.enableWorldModelDriving
+                model.moduleToggles.enableWorldModelDriving = next
+                model.saveModuleToggles()
+                if next {
+                    model.preloadWorldModelDriver()
+                }
+            } label: {
+                let wmOn = model.moduleToggles.enableWorldModelDriving
+                Text(wmOn ? "🧠 新駕駛 ON" : "🧠 新駕駛 OFF")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(wmOn ? .black : .white.opacity(0.65))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(wmOn ? Color(red: 0.98, green: 0.78, blue: 0.22) : Color.white.opacity(0.06))
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+            .help("開啟/關閉原生 CoreML ANE 世界模型新駕駛（Exp D + P2-Exp C+ 1.3ms + 0.5s 碰撞前主動煞停）；找車/開鎖 QTE/設目標仍由現有系統負責")
             if showJevIOToggle {
                 panelTogglePill("📜 歷史紀錄", isOn: panelVisibilityBinding(.splitTimeline), tint: .purple)
             }

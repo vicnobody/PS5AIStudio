@@ -14,6 +14,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
     private let cacheLock = NSLock()
     private var cachedFrameJPEG: (data: Data, ts: TimeInterval, imageID: ObjectIdentifier)?
     private var cachedDepthJPEG: (data: Data, ts: TimeInterval, imageID: ObjectIdentifier)?
+    private var cachedV22DepthJPEG: (data: Data, ts: TimeInterval, imageID: ObjectIdentifier)?
+    private var cachedV22SemSegJPEG: (data: Data, ts: TimeInterval, imageID: ObjectIdentifier)?
     private let statusCacheLock = NSLock()
     private var cachedStatusJSON: (data: Data, ts: TimeInterval)?
 
@@ -323,9 +325,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
-        if method == "GET" && path.hasPrefix("/api/proof/") {
+        if (method == "GET" || method == "HEAD") && path.hasPrefix("/api/proof/") {
             let filename = String(path.dropFirst("/api/proof/".count))
             let rangeHeader = Self.parseRangeHeader(headerText)
+            let isHead = (method == "HEAD")
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model,
                       let fileURL = AITuningStore.proofFileURL(projectDir: model.resolvedProjectDir(), filename: filename),
@@ -333,7 +336,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     self?.sendResponse(connection, status: "404 Not Found", contentType: "text/plain", body: Data("Proof video not found".utf8))
                     return
                 }
-                self.sendVideoResponse(connection, data: data, rangeHeader: rangeHeader)
+                self.sendVideoResponse(connection, data: data, rangeHeader: rangeHeader, headOnly: isHead)
             }
             return
         }
@@ -425,6 +428,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{}".utf8))
                     return
                 }
+                model.touchWebComputeProfilingLease(seconds: 20.0)
                 var snap = model.computeProfiler.snapshotDictionary(windowSec: windowSec)
                 let stacked = model.resourceSampler.webStackedSummaryDictionary()
                 for (k, v) in stacked {
@@ -672,6 +676,33 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/api/tail_lock" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{}".utf8))
+                    return
+                }
+                let cv = model.decoder.latestDirectCV()
+                let payload: [String: Any] = [
+                    "ts": Date().timeIntervalSinceReferenceDate,
+                    "connected": model.isConnected,
+                    "aiRunning": model.isAIRunning,
+                    "videoFPS": model.streamFPS,
+                    "minimapArrowDeg": round(cv.purePursuitArrowDeg * 10) / 10,
+                    "minimapArrowDetected": cv.purePursuitArrowDetected,
+                    "cameraTailLockActive": model.liveTailLockActive,
+                    "cameraTailLockRx": Int(model.liveTailLockRx),
+                    "lx": round(model.leftStickX * 1000) / 1000,
+                    "r2": Int(model.lastAppliedR2),
+                    "l2": Int(model.lastAppliedL2),
+                    "decisionSource": model.currentDecisionSource
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
         if method == "GET" && path == "/api/fsd_hud" {
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
@@ -680,6 +711,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 }
                 let payload: [String: Any] = [
                     "enabled": model.fsdLiveHUDEnabled,
+                    "enableBEVFeedback": model.moduleToggles.enableBEVFeedback,
+                    "depthBins15": model.lastANE.depthBins15,
                     "driving": model.isConfirmedDriving || model.activeBranch == .driving || model.activeBranch == .wantedEvasion,
                     "aiRunning": model.isAIRunning,
                     "fsd": model.lastANE.fsd.toDictionary(),
@@ -715,6 +748,8 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 let treePayload = Self.buildTreePayload(model: model)
                 let payload: [String: Any] = [
                     "lanURL": self.lanURLString,
+                    "enginePreset": model.enginePreset.rawValue,
+                    "enginePresetTag": model.enginePreset.shortTag,
                     "webLiveEnabled": model.isWebServerLiveStreaming,
                     "fsdHudEnabled": model.fsdLiveHUDEnabled,
                     "depthCompositeFPS": round(model.anePerceptor.latestCompositeDepthFPS * 10) / 10,
@@ -740,6 +775,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "compassCardinal": !model.decoder.latestDirectCV().compassCardinal.isEmpty ? model.decoder.latestDirectCV().compassCardinal : model.lastANE.compassCardinal,
                     "compassCardinalX": round((!model.decoder.latestDirectCV().compassCardinal.isEmpty ? model.decoder.latestDirectCV().compassCardinalX : model.lastANE.compassCardinalX) * 1000) / 1000,
                     "compassHeadingDeg": round(model.decoder.latestDirectCV().compassHeadingDeg * 10) / 10,
+                    "minimapArrowDeg": round(model.decoder.latestDirectCV().purePursuitArrowDeg * 10) / 10,
+                    "minimapArrowDetected": model.decoder.latestDirectCV().purePursuitArrowDetected,
+                    "cameraTailLockActive": model.liveTailLockActive,
+                    "cameraTailLockRx": Int(model.liveTailLockRx),
                     "targetCardinalHeading": model.targetCardinalHeading,
                     "gpsDistanceMeters": model.lastANE.gpsDistanceMeters ?? -1.0,
                     "activeDomain": model.activeLayerADomain.rawValue,
@@ -846,6 +885,19 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "cvMode": model.lastANE.cvMode,
                     "tuning": model.tuningState.toDictionary(),
                     "moduleToggles": model.moduleToggles.toDictionary(),
+                    "worldModelDriving": [
+                        "enabled": model.moduleToggles.enableWorldModelDriving,
+                        "ready": model.worldModelS0Driver.isLoaded,
+                        "status": model.worldModelS0Driver.statusSummary,
+                        "active": model.moduleToggles.enableWorldModelDriving && model.lastWorldModelDriverOutput.valid,
+                        "intent": model.lastWorldModelDriverOutput.intentKey,
+                        "inferenceMs": round(model.lastWorldModelDriverOutput.inferenceMs * 100) / 100,
+                        "risk05s": round(model.lastWorldModelDriverOutput.risk05s * 1000) / 1000,
+                        "safetyBrake": model.lastWorldModelDriverOutput.safetyBrakeActive,
+                        "validFrames": model.lastWorldModelDriverOutput.validFrames,
+                        "explanation": model.lastWorldModelDriverOutput.explanationZh
+                    ] as [String: Any],
+                    "v22WorldModel": model.worldModelV22.statusDictionary(),
                     "pureCloudMode": (model.aiExecutionProfile == .cloudJevAndFlash),
                     "cloudActionChunk": model.latestCloudActionChunk?.toDictionary() ?? [:],
                     "cloudActionLatencyMs": model.cloudActionLatencyMs,
@@ -950,7 +1002,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 case "disconnect":
                     model.disconnect()
                 case "start_ai":
-                    if !model.tuningState.isReadyForAI {
+                    if model.enginePreset != .localWorldModelV2 && !model.tuningState.isReadyForAI {
                         model.startAI()
                         let resp: [String: Any] = [
                             "ok": false,
@@ -1065,6 +1117,349 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     break
                 }
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8))
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/engine_preset" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let presetRaw = ((json["preset"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                guard let preset = StudioEnginePreset(rawValue: presetRaw) else {
+                    let allowed = StudioEnginePreset.allCases.map(\.rawValue)
+                    let errObj: [String: Any] = [
+                        "ok": false,
+                        "error": "invalid preset '\(presetRaw)'",
+                        "allowed": allowed
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: errObj, options: [])) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: data)
+                    return
+                }
+                model.applyEnginePreset(preset)
+                self.statusCacheLock.withLock { self.cachedStatusJSON = nil }
+                let resp: [String: Any] = [
+                    "ok": true,
+                    "preset": preset.rawValue,
+                    "displayName": preset.displayNameZh,
+                    "shortTag": preset.shortTag,
+                    "allowsCloud": preset.allowsCloud,
+                    "usesLocalJev": preset.usesLocalJev,
+                    "v22Ready": model.worldModelV22.isLoaded,
+                    "v22Loading": model.worldModelV22.isLoading,
+                    "statusMessage": model.statusMessage
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v22/depth.jpg" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                    return
+                }
+                guard let img = model.worldModelV22.latestDepthPreview ?? model.v22DepthPreview else {
+                    self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                    return
+                }
+                let imgID = ObjectIdentifier(img)
+                let now = Date().timeIntervalSinceReferenceDate
+                if let cached = self.cacheLock.withLock({ self.cachedV22DepthJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.045 {
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    guard let jpeg = try? FrameCapturer.encodeJPEG(image: img, maxDimension: 320, quality: 0.72) else {
+                        self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                        return
+                    }
+                    self.cacheLock.withLock { self.cachedV22DepthJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID) }
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                }
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v22/semseg.jpg" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                    return
+                }
+                guard let img = model.worldModelV22.latestSemSegPreview ?? model.v22SemSegPreview else {
+                    self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                    return
+                }
+                let imgID = ObjectIdentifier(img)
+                let now = Date().timeIntervalSinceReferenceDate
+                if let cached = self.cacheLock.withLock({ self.cachedV22SemSegJPEG }), cached.imageID == imgID || (now - cached.ts) < 0.045 {
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: cached.data)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    guard let jpeg = try? FrameCapturer.encodeJPEG(image: img, maxDimension: 320, quality: 0.76) else {
+                        self.sendResponse(connection, status: "204 No Content", contentType: "image/jpeg", body: Data())
+                        return
+                    }
+                    self.cacheLock.withLock { self.cachedV22SemSegJPEG = (jpeg, Date().timeIntervalSinceReferenceDate, imgID) }
+                    self.sendResponse(connection, status: "200 OK", contentType: "image/jpeg", body: jpeg)
+                }
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v22/status" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                var payload = model.worldModelV22.statusDictionary()
+                let out = model.worldModelV22.latestOutput
+                payload["ok"] = true
+                payload["valid"] = out.valid
+                payload["enginePreset"] = model.enginePreset.rawValue
+                payload["isV22Mode"] = (model.enginePreset == .localWorldModelV2)
+                payload["isV3Mode"] = (model.enginePreset == .localWorldModelV2)
+                let nowTs = Date().timeIntervalSinceReferenceDate
+                let liveCV = model.decoder.latestDirectCV()
+                let directGpsDetected = liveCV.purePursuitDetected || liveCV.gpsDetected
+                let directMinimapVisible = liveCV.purePursuitArrowDetected || liveCV.gpsDetected
+                let vlmTuningActive = model.mapSearchState.isRunning || model.v22VLMAssistInFlight
+                payload["connected"] = model.isConnected
+                payload["aiRunning"] = model.isAIRunning
+                payload["vlmTuningActive"] = vlmTuningActive
+                payload["mapSearchRunning"] = model.mapSearchState.isRunning
+                payload["waypointConfirmed"] = model.mapSearchState.waypointConfirmed
+                payload["gpsDetected"] = directGpsDetected
+                payload["minimapVisible"] = directMinimapVisible
+                payload["hasMarkedSprayShop"] = model.worldModelV22.isSprayShopMarked(nowTs: nowTs)
+                payload["fsdHudEnabled"] = model.fsdLiveHUDEnabled
+                payload["liveControl"] = model.isLiveControl
+                payload["streamFPS"] = model.streamFPS
+                payload["s1StateProbs13"] = out.s1.stateProbs13
+                payload["s1StateNames13"] = V22S1Perception.gameStateNames13
+                payload["qteConfidence"] = out.s1.qteConfidence
+                payload["hasRoad"] = out.s1.hasRoad
+                payload["navSteerAux"] = out.s1.navSteerAux
+                payload["hasGpsAux"] = out.s1.hasGpsAux
+                payload["visionStuckProb"] = out.s1.visionStuckProb
+                payload["detections"] = out.s1.detections.prefix(8).map { d -> [String: Any] in
+                    [
+                        "label": d.label,
+                        "cx": round(d.cx * 1000) / 1000,
+                        "cy": round(d.cy * 1000) / 1000,
+                        "w": round(d.w * 1000) / 1000,
+                        "h": round(d.h * 1000) / 1000,
+                        "conf": round(d.confidence * 1000) / 1000
+                    ]
+                }
+                payload["traj5"] = out.s0.traj5
+                payload["btnProbs10"] = out.s0.btnProbs10
+                payload["btnNames10"] = V22S0PolicyOutput.buttonNames10
+                payload["rawAct"] = [
+                    "lx": round(out.s0.rawLx * 1000) / 1000,
+                    "ly": round(out.s0.rawLy * 1000) / 1000,
+                    "rx": round(out.s0.rawRx * 1000) / 1000,
+                    "ry": round(out.s0.rawRy * 1000) / 1000,
+                    "r2": round(out.s0.rawR2 * 1000) / 1000,
+                    "l2": round(out.s0.rawL2 * 1000) / 1000
+                ]
+                payload["hasDepthPreview"] = (model.worldModelV22.latestDepthPreview ?? model.v22DepthPreview) != nil
+                payload["hasSemSegPreview"] = (model.worldModelV22.latestSemSegPreview ?? model.v22SemSegPreview) != nil
+                payload["previewFPS"] = Int(model.worldModelV22.previewRelay.livePreviewFPS.rounded())
+                payload["v3LiveOCRCount"] = model.v3LiveOCRLines.count
+                payload["v3LiveOCRSample"] = Array(model.v3LiveOCRLines.prefix(3))
+                payload["v3LiveOCRQTEType"] = model.v3LiveOCRQTEType
+                if (payload["lastRunPath"] as? String ?? "").isEmpty && !model.v22LastRunPath.isEmpty {
+                    payload["lastRunPath"] = model.v22LastRunPath
+                }
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v22/config" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                var payload = model.worldModelV22.configDictionary()
+                payload["ok"] = true
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v22/config" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let vlmAssist = json["vlmAssistEnabled"] as? Bool
+            let vlmMapSellOnly = json["vlmMapAndSellOnly"] as? Bool
+            let stageLock = json["intentStageLockEnabled"] as? Bool
+            let invertPitch = json["invertCameraPitchY"] as? Bool
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                model.setV3PipelineConfig(
+                    vlmAssistEnabled: vlmAssist,
+                    vlmMapAndSellOnly: vlmMapSellOnly,
+                    intentStageLockEnabled: stageLock,
+                    invertCameraPitchY: invertPitch
+                )
+                var payload = model.worldModelV22.configDictionary()
+                payload["ok"] = true
+                payload["modelVersion"] = model.worldModelV22.modelVersionTag
+                payload["isV3"] = model.worldModelV22.isV3ModelLoaded
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v22/rules" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                var payload = model.worldModelV22.ruleEngine.statusDictionary()
+                payload["ok"] = true
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v22/rules" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let action = ((json["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let ruleId = ((json["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let modeRaw = ((json["mode"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                if action == "reset_stats" {
+                    model.resetV22RuleStats()
+                } else {
+                    guard !ruleId.isEmpty, let mode = V22RuleMode(rawValue: modeRaw) else {
+                        self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"id and valid mode (active|shadow|off) are required\"}".utf8))
+                        return
+                    }
+                    model.setV22RuleMode(ruleId: ruleId, mode: mode)
+                }
+                var payload = model.worldModelV22.ruleEngine.statusDictionary()
+                payload["ok"] = true
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v22/goal" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let goalRaw = ((json["goal"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                guard !goalRaw.isEmpty else {
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false,\"error\":\"goal is required\"}".utf8))
+                    return
+                }
+                model.setV22Goal(goalRaw)
+                let snap = model.worldModelV22.planner.snapshot()
+                let resp: [String: Any] = [
+                    "ok": true,
+                    "goal": snap.goalText,
+                    "preset": snap.presetKey,
+                    "activeIntentNode": snap.activeNode.id,
+                    "activeIntentTitleZh": snap.activeNode.titleZh,
+                    "intentChain": snap.chain.map { ["id": $0.id, "titleZh": $0.titleZh, "bankKey": $0.intentBankKey] }
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v22/record/start" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                if let runDir = model.startV22RolloutRecording() {
+                    let resp: [String: Any] = [
+                        "ok": true,
+                        "recording": true,
+                        "runDir": runDir,
+                        "videoPath": "\(runDir)/live_hud.mp4",
+                        "jsonlPath": "\(runDir)/rollout.jsonl",
+                        "frameCount": model.worldModelV22.recordedFrameCount
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                    self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                } else {
+                    let resp: [String: Any] = [
+                        "ok": false,
+                        "recording": model.isV22RolloutRecording,
+                        "error": model.errorMessage ?? "failed to start V3 rollout recording"
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: data)
+                }
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v22/record/stop" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let summary = await model.stopV22RolloutRecording()
+                var resp: [String: Any] = [
+                    "ok": true,
+                    "recording": false,
+                    "runDir": summary?.folderPath ?? model.v22LastRunPath,
+                    "videoPath": summary?.videoPath ?? "",
+                    "jsonlPath": summary?.jsonlPath ?? "",
+                    "metaPath": summary?.metaPath ?? "",
+                    "frameCount": summary?.frameCount ?? 0,
+                    "durationSeconds": summary?.durationSeconds ?? 0.0
+                ]
+                if let s = summary {
+                    resp["runId"] = s.runId
+                    resp["goalText"] = s.goalText
+                    resp["humanTakeoverFrames"] = s.humanTakeoverFrames
+                    resp["lowConfFrames"] = s.lowConfFrames
+                    resp["safetyBrakeFrames"] = s.safetyBrakeFrames
+                    resp["meanAneMs"] = round(s.meanAneMs * 100) / 100
+                    resp["meanActConf"] = round(s.meanActConf * 1000) / 1000
+                    resp["meanOodConf"] = round(s.meanOodConf * 1000) / 1000
+                    resp["meanRiskProb"] = round(s.meanRiskProb * 1000) / 1000
+                    resp["meanRewardProxy"] = round(s.meanRewardProxy * 1000) / 1000
+                }
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }
             return
         }
@@ -1311,9 +1706,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
         return nil
     }
 
-    private func sendVideoResponse(_ connection: NWConnection, data: Data, rangeHeader: String?) {
+    private func sendVideoResponse(_ connection: NWConnection, data: Data, rangeHeader: String?, headOnly: Bool = false) {
         let total = data.count
-        if let rangeHeader, rangeHeader.hasPrefix("bytes=") {
+        if !headOnly, let rangeHeader, rangeHeader.hasPrefix("bytes=") {
             let spec = rangeHeader.dropFirst("bytes=".count)
             let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
             let start = max(0, Int(parts.first ?? "0") ?? 0)
@@ -1349,7 +1744,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
         \r\n
         """
         var responseData = Data(header.utf8)
-        responseData.append(data)
+        if !headOnly {
+            responseData.append(data)
+        }
         connection.send(content: responseData, completion: .contentProcessed { _ in
             connection.cancel()
         })

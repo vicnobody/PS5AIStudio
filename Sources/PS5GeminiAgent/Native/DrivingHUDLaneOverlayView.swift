@@ -101,8 +101,8 @@ struct DrivingHUDLaneOverlayView: View {
                             legacyObstacleBoxes(size: vRect.size)
                         }
                     }
-                    // Restored `lane_aim_depth_obstacles_proof` Top-Left Lane/Clearance Pill + Bottom-Right 2D BEV Radar!
-                    if shouldRenderLane {
+                    // Show FSD Top-Left Pill & Bottom-Right 2D BEV Radar ONLY when BEV feedback is enabled!
+                    if shouldRenderLane && model.moduleToggles.enableBEVFeedback {
                         fsdTopLeftStatusPill(size: vRect.size)
                         fsdBEVRadarOverlay(size: vRect.size)
                     }

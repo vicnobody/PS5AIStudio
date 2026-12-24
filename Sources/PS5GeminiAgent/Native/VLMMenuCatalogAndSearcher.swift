@@ -707,6 +707,28 @@ public struct VLMMapSearchDecision: Equatable, Sendable {
     public let succeeded: Bool
     public let inRailMode: Bool
     public let enteredBranchList: Bool
+    /// Tracked 0-based index on the 9-category left icon rail across collapsed-sidebar moves (eliminates dpad_left <-> dpad_right loops!).
+    public let updatedRailIndex: Int?
+
+    public init(
+        action: String,
+        nextPhase: VLMMapSearchPhase,
+        reasonZh: String,
+        done: Bool,
+        succeeded: Bool,
+        inRailMode: Bool,
+        enteredBranchList: Bool,
+        updatedRailIndex: Int? = nil
+    ) {
+        self.action = action
+        self.nextPhase = nextPhase
+        self.reasonZh = reasonZh
+        self.done = done
+        self.succeeded = succeeded
+        self.inRailMode = inRailMode
+        self.enteredBranchList = enteredBranchList
+        self.updatedRailIndex = updatedRailIndex
+    }
 }
 
 public struct VLMMapSearchStepRecord: Codable, Sendable, Equatable, Identifiable {
@@ -774,7 +796,8 @@ public enum VLMMapSearchDecisionEngine {
         waypointPressedCount: Int,
         autoCloseMap: Bool,
         highlightedOCR: String = "",
-        detectedFocusOnRail: Bool? = nil
+        detectedFocusOnRail: Bool? = nil,
+        lastKnownRailIndex: Int? = nil
     ) -> VLMMapSearchDecision {
         let ocrJoined = ocrLines.joined(separator: " ")
         let ocrLower = ocrJoined.lowercased()
@@ -891,12 +914,36 @@ public enum VLMMapSearchDecisionEngine {
             )
         }
 
-        // 5. Map Menu — Sidebar NOT expanded yet -> press dpad_right to open 9-category list!
+        // 5. Map Menu — Sidebar NOT expanded!
+        // CRITICAL RULE FIX (Run 1 #196): After pressing `dpad_left` from a wrong category (e.g. 搶劫[2]),
+        // GTA 6 collapses the right sidebar back to the 9-icon rail (`!effSidebarExpanded`).
+        // If we ALREADY know `lastKnownRailIndex != wantCatIdx`, NEVER press `dpad_right` (which reopens the wrong category
+        // in an infinite dpad_left <-> dpad_right loop!) — instead step along the collapsed rail until `knownIdx == wantCatIdx`!
         if effScreen == "map_menu" && !effSidebarExpanded {
+            let totalCats = max(1, catalog.categories.count)
+            if effInRailMode,
+               let knownIdx = lastKnownRailIndex,
+               let wantCatIdx = target.categoryIndex,
+               knownIdx != wantCatIdx {
+                let move = GTA6MenuShopCatalog.shortestRailMove(from: knownIdx, to: wantCatIdx, total: totalCats)
+                let delta = (move.key == "dpad_up") ? -1 : 1
+                let nextIdx = (knownIdx + delta + totalCats) % totalCats
+                let curLabel = catalog.categories.first(where: { $0.index == knownIdx })?.titleZh ?? "#\(knownIdx)"
+                let nextLabel = catalog.categories.first(where: { $0.index == nextIdx })?.titleZh ?? "#\(nextIdx)"
+                return VLMMapSearchDecision(
+                    action: move.key, nextPhase: .navigatingCategory,
+                    reasonZh: "🧭 收合圖示列移動：\(curLabel)[\(knownIdx)] → \(nextLabel)[\(nextIdx)]，目標「\(target.categoryTitleZh)[\(wantCatIdx)]」（剩 \(move.steps) 格，禁按右防迴圈）",
+                    done: false, succeeded: false, inRailMode: true, enteredBranchList: false,
+                    updatedRailIndex: nextIdx
+                )
+            }
             return VLMMapSearchDecision(
                 action: "dpad_right", nextPhase: .expandingSidebar,
-                reasonZh: "📂 已進入大地圖，左側清單尚未展開 → 按十字鍵右 (→) 展開 9 大分類選單",
-                done: false, succeeded: false, inRailMode: false, enteredBranchList: false
+                reasonZh: lastKnownRailIndex != nil
+                    ? "📂 圖示列已對準目標「\(target.categoryTitleZh)[\(lastKnownRailIndex!)]」→ 按十字鍵右 (→) 展開清單"
+                    : "📂 已進入大地圖，左側清單尚未展開 → 按十字鍵右 (→) 展開 9 大分類選單",
+                done: false, succeeded: false, inRailMode: false, enteredBranchList: false,
+                updatedRailIndex: lastKnownRailIndex
             )
         }
 
@@ -943,30 +990,36 @@ public enum VLMMapSearchDecisionEngine {
 
             // 6b. Check current Category header via OCR + VLM
             let curCat = catalog.matchCategoryIndex(vlmTitle: vlm.categoryTitle, ocrLines: ocrLines)
+            let totalCats = max(1, catalog.categories.count)
             if let wantCatIdx = target.categoryIndex, let cur = curCat, cur.index != wantCatIdx {
-                // Wrong category! Make sure focus is on the left 9-icon rail first!
+                // Wrong category! Make sure focus is on the left 9-icon rail first and REMEMBER `cur.index`!
                 if !effInRailMode {
                     return VLMMapSearchDecision(
                         action: "dpad_left", nextPhase: .navigatingCategory,
-                        reasonZh: "⬅️ 目前在「\(cur.titleZh)」清單內，目標在「\(target.categoryTitleZh)」→ 先按左退回 9 大分類圖示列",
-                        done: false, succeeded: false, inRailMode: true, enteredBranchList: false
+                        reasonZh: "⬅️ 目前在「\(cur.titleZh)[\(cur.index)]」清單內，目標在「\(target.categoryTitleZh)[\(wantCatIdx)]」→ 按左退回圖示列並鎖定游標[\(cur.index)]",
+                        done: false, succeeded: false, inRailMode: true, enteredBranchList: false,
+                        updatedRailIndex: cur.index
                     )
                 }
-                let move = GTA6MenuShopCatalog.shortestRailMove(from: cur.index, to: wantCatIdx, total: catalog.categories.count)
+                let move = GTA6MenuShopCatalog.shortestRailMove(from: cur.index, to: wantCatIdx, total: totalCats)
+                let delta = (move.key == "dpad_up") ? -1 : 1
+                let nextIdx = (cur.index + delta + totalCats) % totalCats
                 return VLMMapSearchDecision(
                     action: move.key, nextPhase: .navigatingCategory,
-                    reasonZh: "🧭 分類列目前「\(cur.titleZh)」→ 目標「\(target.categoryTitleZh)」（最短路徑 \(move.key == "dpad_up" ? "上" : "下") 移 \(move.steps) 格）",
-                    done: false, succeeded: false, inRailMode: true, enteredBranchList: false
+                    reasonZh: "🧭 分類列目前「\(cur.titleZh)[\(cur.index)]」→ 目標「\(target.categoryTitleZh)[\(wantCatIdx)]」（最短路徑 \(move.key == "dpad_up" ? "上" : "下") 移 \(move.steps) 格）",
+                    done: false, succeeded: false, inRailMode: true, enteredBranchList: false,
+                    updatedRailIndex: nextIdx
                 )
             }
 
-            // 6c. We ARE in the target category (e.g. 「風格」)!
+            // 6c. We ARE in the target category (e.g. 「載具」)!
             // If cursor is still on the left 9-icon rail (not inside the item list yet), press dpad_right to focus the item list!
             if effInRailMode {
                 return VLMMapSearchDecision(
                     action: "dpad_right", nextPhase: .selectingItem,
                     reasonZh: "➡️ 已定位目標分類「\(curCat?.titleZh ?? target.categoryTitleZh)」→ 按右進入項目清單慢速尋找「\(target.itemNameZh)」",
-                    done: false, succeeded: false, inRailMode: false, enteredBranchList: false
+                    done: false, succeeded: false, inRailMode: false, enteredBranchList: false,
+                    updatedRailIndex: curCat?.index ?? lastKnownRailIndex
                 )
             }
 

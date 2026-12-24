@@ -309,7 +309,7 @@ struct JevDecisionFlowGraphView: View {
     private var isYoloActive: Bool { isVideoActive && (liveHz("yolo") > 0 || liveHz("vit") > 0) }
     private var isHUDActive: Bool { isVideoActive && model.moduleToggles.enableOCRHudCV && (liveHz("hud") > 0 || model.screenHUDState.hasUrgentPrompt) }
     private var isClipActive: Bool { isVideoActive && liveHz("clip") > 0 }
-    private var isBEVActive: Bool { isVideoActive && (model.liveBEVLocalPlan.valid || liveHz("bevPlan") > 0) }
+    private var isBEVActive: Bool { model.moduleToggles.enableBEVFeedback && isVideoActive && (model.liveBEVLocalPlan.valid || liveHz("bevPlan") > 0) }
     private var isWatchdogOrQTEActive: Bool { model.isQTEActive || model.isWatchdogUnstuckActive }
 
     private var isMenuVLMModeActive: Bool {
@@ -475,25 +475,31 @@ struct JevDecisionFlowGraphView: View {
 
     /// Stage 02 (Col 1): Unified BEV Spatial Fusion & Reflex Watchdog (2 nodes)
     private func buildStage2FusionNodes() -> [NodeSpec] {
+        let bevEnabled = model.moduleToggles.enableBEVFeedback
         let plan = model.liveBEVLocalPlan
         let bevBadge: String = {
+            if !bevEnabled { return "OFF" }
             if !plan.valid { return "待機" }
             if plan.blockedAhead { return "🚧受阻" }
             return String(format: "%+.1fm", plan.avoidShiftM)
         }()
-        let bevLine1 = plan.valid
-            ? String(format: "偏移 %+.1fm • 淨空 %.1fm • 轉向 %+.2f", plan.avoidShiftM, min(40.0, plan.minClearanceM), plan.bevSteer)
-            : "等待小地圖 GPS 與障礙物投影"
-        let bevLine2 = "記憶物件 \(model.lastANE.worldMemory.count) • 規劃點 \(plan.plannedPoints.count) → 直餵 S0"
+        let bevLine1 = !bevEnabled
+            ? "已關閉（不參與控制回饋）"
+            : (plan.valid
+                ? String(format: "偏移 %+.1fm • 淨空 %.1fm • 轉向 %+.2f", plan.avoidShiftM, min(40.0, plan.minClearanceM), plan.bevSteer)
+                : "等待小地圖 GPS 與障礙物投影")
+        let bevLine2 = !bevEnabled
+            ? "目前改由 GPS 路線 + 最深 Depth 直餵 S0"
+            : "記憶物件 \(model.lastANE.worldMemory.count) • 規劃點 \(plan.plannedPoints.count) → 直餵 S0"
 
         return [
             makeNode(
                 id: .bevPlan, col: 1, row: 0,
-                title: "統一 BEV 路徑規劃", icon: "map.fill",
+                title: bevEnabled ? "統一 BEV 路徑規劃" : "BEV 路徑規劃 (停用)", icon: "map.fill",
                 badge: bevBadge,
                 line1: bevLine1,
                 line2: bevLine2,
-                tint: plan.blockedAhead ? .orange : .teal,
+                tint: !bevEnabled ? .gray : (plan.blockedAhead ? .orange : .teal),
                 active: isBEVActive
             ),
             makeNode(
@@ -519,7 +525,7 @@ struct JevDecisionFlowGraphView: View {
                 badge: isS0GameplayActive ? (model.isConfirmedDriving ? "駕駛" : "步行") : (isMenuVLMModeActive ? "互斥暫停" : "待機"),
                 line1: "單一主控：\(model.activeBranch.displayNameZh) • \(String(format: "%.0fµs", model.swiftS0ExtractMicros))",
                 line2: model.activeBranchOutputSummary.isEmpty
-                    ? (model.minimapHasDestination ? "📍 \(model.minimapDestSummary)" : "尋車→勾鎖→點火→BEV巡航")
+                    ? (model.minimapHasDestination ? "📍 \(model.minimapDestSummary)" : (model.moduleToggles.enableBEVFeedback ? "尋車→勾鎖→點火→BEV巡航" : "尋車→勾鎖→點火→純路線+深度"))
                     : String(model.activeBranchOutputSummary.prefix(22)),
                 tint: .mint,
                 active: isS0GameplayActive
@@ -587,6 +593,8 @@ struct JevDecisionFlowGraphView: View {
 
             // Stage 02 Fusion -> Stage 03 60Hz S0 Single Task Controller
             WireSpec(from: .bevPlan, to: .swiftS0, color: .teal, active: isBEVActive && isS0GameplayActive, gutterIndex: 0),
+            WireSpec(from: .depth3d, to: .swiftS0, color: .cyan, active: !model.moduleToggles.enableBEVFeedback && isDepthActive && isS0GameplayActive, gutterIndex: 1),
+            WireSpec(from: .hud, to: .swiftS0, color: .green, active: !model.moduleToggles.enableBEVFeedback && isHUDActive && isS0GameplayActive, gutterIndex: 1),
             WireSpec(from: .watchdog, to: .swiftS0, color: .orange, active: isWatchdogOrQTEActive && isS0GameplayActive, gutterIndex: 0),
 
             // Stage 03 Dual-Mode Brain -> Stage 04 Safety Arbiter -> 60Hz Output

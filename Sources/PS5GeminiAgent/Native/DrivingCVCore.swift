@@ -58,6 +58,7 @@ public enum DrivingCVCore {
         public let tangentHeadingDeg: Double // Local route tangent angle relative to car nose arrow
         public let curvatureAheadDeg: Double // Max upcoming bend angle (near->far->horizon) for pre-corner braking
         public let arrowHeadingDeg: Double   // Detected minimap player-arrow heading (-180..+180 deg, 0=UP)
+        public let arrowDetected: Bool       // True whenever minimap player dart arrow is reliably detected (independent of GPS route!)
         public let lookaheadDistM: Double    // Effective lookahead distance along route in meters
         public let bevRoutePoints: [BEVRoutePoint] // Ordered car-frame (latM, distM) waypoints extracted from cyan minimap route
 
@@ -69,6 +70,7 @@ public enum DrivingCVCore {
             tangentHeadingDeg: Double = 0.0,
             curvatureAheadDeg: Double = 0.0,
             arrowHeadingDeg: Double = 0.0,
+            arrowDetected: Bool = false,
             lookaheadDistM: Double = 10.5,
             bevRoutePoints: [BEVRoutePoint] = []
         ) {
@@ -79,6 +81,7 @@ public enum DrivingCVCore {
             self.tangentHeadingDeg = tangentHeadingDeg
             self.curvatureAheadDeg = curvatureAheadDeg
             self.arrowHeadingDeg = arrowHeadingDeg
+            self.arrowDetected = arrowDetected
             self.lookaheadDistM = lookaheadDistM
             self.bevRoutePoints = bevRoutePoints
         }
@@ -306,55 +309,196 @@ public enum DrivingCVCore {
         }
         let baseDeg = (atan2(s3, c3) * 180.0 / Double.pi) / 3.0 // unique vertex in [-60, +60]
 
-        // Concave-tail dart notch disambiguation across the 3 harmonic candidates {base, base+120, base-120}:
-        // GTA 6's minimap player arrow has a subtle concave tail notch opposite the sharp nose tip.
-        // At native 720p/1080p, sampling the tip, tail-notch center, and left/right rear wings cleanly breaks 120° symmetry!
-        func sampleFg(_ fx: Double, _ fy: Double) -> Double {
-            let ix = max(0, min(pw - 1, Int(fx.rounded())))
-            let iy = max(0, min(ph - 1, Int(fy.rounded())))
-            let v = gray[iy * pw + ix]
-            let fg = isDarkDisc ? (v - vMin) / vSpan : (vMax - v) / vSpan
-            return max(0.0, min(1.0, fg))
+        // Precomputed centroid-aligned 2D dart-arrow NCC templates (72 angles @ 5° step, disc radius 5.5 -> 97 masked points).
+        // Verified on live 960x540 GTA 6 full-360° camera rotation (56 frames): 0 false 120° harmonic flips!
+        let dartTable = Self.dartArrowTemplates72
+        let sampleScale = max(0.75, rBadge / 6.2)
+        @inline(__always)
+        func sampleGrayBilinear(_ fx: Double, _ fy: Double) -> Double {
+            let cx = max(0.0, min(Double(pw - 1) - 1e-4, fx))
+            let cy = max(0.0, min(Double(ph - 1) - 1e-4, fy))
+            let x0 = Int(cx), y0 = Int(cy)
+            let dx = cx - Double(x0), dy = cy - Double(y0)
+            let row0 = y0 * pw, row1 = (y0 + 1) * pw
+            let v00 = gray[row0 + x0], v10 = gray[row0 + x0 + 1]
+            let v01 = gray[row1 + x0], v11 = gray[row1 + x0 + 1]
+            let v = v00 * (1.0 - dx) * (1.0 - dy)
+                + v10 * dx * (1.0 - dy)
+                + v01 * (1.0 - dx) * dy
+                + v11 * dx * dy
+            return isDarkDisc ? v : (255.0 - v)
         }
-        var bestCand = baseDeg
-        var bestCombined = -1e9
-        var notchScores: [Double] = []
+        let nPts = dartTable.offsets.count
+        var patchVec = [Double](repeating: 0.0, count: nPts)
+        var meanP = 0.0
+        for k in 0..<nPts {
+            let off = dartTable.offsets[k]
+            let val = sampleGrayBilinear(fcx + off.dx * sampleScale, fcy + off.dy * sampleScale)
+            patchVec[k] = val
+            meanP += val
+        }
+        meanP /= Double(max(1, nPts))
+        var varP = 0.0
+        for k in 0..<nPts {
+            let d = patchVec[k] - meanP
+            patchVec[k] = d
+            varP += d * d
+        }
+        let stdP = sqrt(varP / Double(max(1, nPts)))
+        guard stdP >= 4.0 else {
+            return ArrowHeadingResult(detected: false, headingDeg: prevArrowDeg, confidence: conf)
+        }
+        let invStdP = 1.0 / (stdP * Double(nPts))
+
         let cands = [wrapDeg(baseDeg - 120.0), wrapDeg(baseDeg), wrapDeg(baseDeg + 120.0)]
+        var bestCand = baseDeg
+        var bestNccScore = -1e9
         for cand in cands {
-            let rad = cand * Double.pi / 180.0
-            let ux = sin(rad), uy = -cos(rad) // forward unit vector in image coords (+y down)
-            let rx = cos(rad), ry = sin(rad)  // right unit vector
-            // Tip presence at +0.62*rBadge
-            let tipFg = sampleFg(fcx + ux * rBadge * 0.60, fcy + uy * rBadge * 0.60)
-            // Concave tail notch directly opposite at -0.34*rBadge (center should be LOWER than flanking rear wings!)
-            let notchFg = sampleFg(fcx - ux * rBadge * 0.34, fcy - uy * rBadge * 0.34)
-            let wingLFg = sampleFg(fcx - ux * rBadge * 0.36 - rx * rBadge * 0.30, fcy - uy * rBadge * 0.36 - ry * rBadge * 0.30)
-            let wingRFg = sampleFg(fcx - ux * rBadge * 0.36 + rx * rBadge * 0.30, fcy - uy * rBadge * 0.36 + ry * rBadge * 0.30)
-            let concaveNotch = ((wingLFg + wingRFg) * 0.5 - notchFg) + 0.35 * (tipFg - notchFg)
-            notchScores.append(concaveNotch)
-        }
-        let maxNotch = notchScores.max() ?? 0.0
-        let sortedNotch = notchScores.sorted(by: >)
-        let notchMargin = sortedNotch.count >= 2 ? (sortedNotch[0] - sortedNotch[1]) : 0.0
-        // GTA 6's rotating minimap aligns the driving chase camera upward (~0 deg).
-        // Never allow a noisy 1-frame 13px H.264 notch glitch to latch a permanent ±120° harmonic flip!
-        // Require a crisp, high-margin concave notch (notchMargin >= 0.36 && maxNotch >= 0.30) to flip away from forward `baseDeg`,
-        // and gently decay any stale rear-facing `prevArrowDeg` back toward 0° so a transient sideways camera never locks ±120°!
-        let priorRefDeg = (abs(prevArrowDeg) > 75.0 && notchMargin < 0.36) ? (prevArrowDeg * 0.35) : prevArrowDeg
-        for i in 0..<3 {
-            let cand = cands[i]
-            let temporalDiff = abs(wrapDeg(cand - priorRefDeg))
-            let forwardPriorPenalty = (abs(cand) > 75.0 && notchMargin < 0.36) ? 0.55 : 0.0
-            // Strong concave-notch signal (native 720p/1080p) overrides temporal prior; at blurry/compressed stream forward+temporal dominates!
-            let notchWeight = (notchMargin >= 0.36 && maxNotch >= 0.30) ? 2.4 : 0.45
-            let score = notchWeight * notchScores[i] - (temporalDiff / 120.0) - forwardPriorPenalty
-            if score > bestCombined {
-                bestCombined = score
+            // Map wrapped angle [-180, 180) to nearest 5° template bucket [0..71]
+            var idx = Int(((cand + 180.0) / 5.0).rounded()) % 72
+            if idx < 0 { idx += 72 }
+            let tmpl = dartTable.templates[idx]
+            var dot = 0.0
+            for k in 0..<nPts {
+                dot += patchVec[k] * tmpl[k]
+            }
+            let ncc = dot * invStdP
+            let temporalDiff = abs(wrapDeg(cand - prevArrowDeg))
+            // Pure NCC + gentle temporal continuity (0.032 per 100° jump, ZERO artificial 0° forward bias!)
+            // Allows full 360° tracking & instant cold-start lock at ±90°/180° without 120° harmonic flips!
+            let score = ncc - 0.032 * min(1.0, temporalDiff / 100.0)
+            if score > bestNccScore {
+                bestNccScore = score
                 bestCand = cand
             }
         }
         return ArrowHeadingResult(detected: true, headingDeg: bestCand, confidence: conf)
     }
+
+    private struct DartArrowTemplateTable: Sendable {
+        let offsets: [(dx: Double, dy: Double)]
+        let templates: [[Double]] // 72 unit-variance zero-mean templates (-180°, -175°, ..., +175°)
+    }
+
+    private static let dartArrowTemplates72: DartArrowTemplateTable = {
+        let size = 15
+        let half = 7
+        let rMaskSq = 5.5 * 5.5
+        var offsets: [(dx: Double, dy: Double)] = []
+        for y in 0..<size {
+            for x in 0..<size {
+                let dx = Double(x - half)
+                let dy = Double(y - half)
+                if dx * dx + dy * dy <= rMaskSq {
+                    offsets.append((dx: dx, dy: dy))
+                }
+            }
+        }
+        // GTA 6 minimap player dart polygon in local (forward, right) units normalized by R = 4.8 px:
+        // Sharp nose (+1.05, 0), Right wing (-0.72, +0.82), Concave tail notch (-0.30, 0), Left wing (-0.72, -0.82)
+        let polyLocal: [(f: Double, r: Double)] = [(1.05, 0.0), (-0.72, 0.82), (-0.30, 0.0), (-0.72, -0.82)]
+        let R = 4.8
+        let ss = 4
+        let hiSize = size * ss
+        @inline(__always)
+        func pointInQuad(_ px: Double, _ py: Double, _ poly: [(Double, Double)]) -> Bool {
+            var inside = false
+            var j = poly.count - 1
+            for i in 0..<poly.count {
+                let xi = poly[i].0, yi = poly[i].1
+                let xj = poly[j].0, yj = poly[j].1
+                let intersect = ((yi > py) != (yj > py))
+                    && (px < (xj - xi) * (py - yi) / ((yj - yi) == 0 ? 1e-9 : (yj - yi)) + xi)
+                if intersect { inside.toggle() }
+                j = i
+            }
+            return inside
+        }
+        var templates: [[Double]] = []
+        templates.reserveCapacity(72)
+        for degIdx in 0..<72 {
+            let deg = Double(-180 + degIdx * 5)
+            let rad = deg * Double.pi / 180.0
+            let ux = sin(rad), uy = -cos(rad)
+            let rx = cos(rad), ry = sin(rad)
+            var polyHi: [(Double, Double)] = []
+            for p in polyLocal {
+                let px = (Double(half) + (p.f * ux + p.r * rx) * R) * Double(ss)
+                let py = (Double(half) + (p.f * uy + p.r * ry) * R) * Double(ss)
+                polyHi.append((px, py))
+            }
+            var hi = [Double](repeating: 0.0, count: hiSize * hiSize)
+            var sumW = 0.0, sumX = 0.0, sumY = 0.0
+            for y in 0..<hiSize {
+                let py = Double(y) + 0.5
+                for x in 0..<hiSize {
+                    let px = Double(x) + 0.5
+                    if pointInQuad(px, py, polyHi) {
+                        hi[y * hiSize + x] = 1.0
+                        sumW += 1.0
+                        sumX += px
+                        sumY += py
+                    }
+                }
+            }
+            // Shift polygon so its white centroid lands exactly on template center (matches live (fcx, fcy)!)
+            let shiftX = (Double(half) + 0.5) * Double(ss) - (sumX / max(1.0, sumW))
+            let shiftY = (Double(half) + 0.5) * Double(ss) - (sumY / max(1.0, sumW))
+            var grid = [Double](repeating: 0.0, count: size * size)
+            for y in 0..<size {
+                for x in 0..<size {
+                    var acc = 0.0
+                    for sy in 0..<ss {
+                        for sx in 0..<ss {
+                            let gx = Double(x * ss + sx) + 0.5 - shiftX
+                            let gy = Double(y * ss + sy) + 0.5 - shiftY
+                            let ix = Int(floor(gx)), iy = Int(floor(gy))
+                            if ix >= 0 && ix < hiSize && iy >= 0 && iy < hiSize {
+                                acc += hi[iy * hiSize + ix]
+                            }
+                        }
+                    }
+                    grid[y * size + x] = acc / Double(ss * ss)
+                }
+            }
+            // Lightweight 3x3 Gaussian blur (sigma ~0.55) to match 960x540 stream PSF
+            var blurred = [Double](repeating: 0.0, count: size * size)
+            let kW: [Double] = [0.05, 0.12, 0.05, 0.12, 0.32, 0.12, 0.05, 0.12, 0.05]
+            for y in 0..<size {
+                for x in 0..<size {
+                    var acc = 0.0
+                    for ky in -1...1 {
+                        let sy = max(0, min(size - 1, y + ky))
+                        for kx in -1...1 {
+                            let sx = max(0, min(size - 1, x + kx))
+                            acc += grid[sy * size + sx] * kW[(ky + 1) * 3 + (kx + 1)]
+                        }
+                    }
+                    blurred[y * size + x] = acc
+                }
+            }
+            var vec = [Double](repeating: 0.0, count: offsets.count)
+            var meanT = 0.0
+            for (k, off) in offsets.enumerated() {
+                let v = blurred[(Int(off.dy) + half) * size + (Int(off.dx) + half)]
+                vec[k] = v
+                meanT += v
+            }
+            meanT /= Double(max(1, offsets.count))
+            var varT = 0.0
+            for k in 0..<offsets.count {
+                let d = vec[k] - meanT
+                vec[k] = d
+                varT += d * d
+            }
+            let invStd = 1.0 / max(1e-6, sqrt(varT / Double(max(1, offsets.count))))
+            for k in 0..<offsets.count {
+                vec[k] *= invStd
+            }
+            templates.append(vec)
+        }
+        return DartArrowTemplateTable(offsets: offsets, templates: templates)
+    }()
 
     /// Connected-component minimap BFS along GTA 6's teal GPS route (96x64 canonical grid).
     /// Filters out tiny `<28px` / `span < 12px` car/shop icons, compensates for minimap player-arrow rotation,
@@ -414,7 +558,7 @@ public enum DrivingCVCore {
             }
         }
         guard tealCount >= 28 else {
-            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0, arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg)
+            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0, arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg, arrowDetected: arrowRes.detected)
         }
         let playerX = 48, playerY = 47
         var visited = [Bool](repeating: false, count: ppW * ppH)
@@ -465,7 +609,7 @@ public enum DrivingCVCore {
             }
         }
         guard bestSeedX >= 0 && bestSeedDistSq <= 38 * 38 else {
-            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0, arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg)
+            return PurePursuitResult(detected: false, steer: 0.0, headingDeg: 0.0, arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg, arrowDetected: arrowRes.detected)
         }
         var distGrid = [Int](repeating: -1, count: ppW * ppH)
         distGrid[bestSeedY * ppW + bestSeedX] = 0
@@ -576,6 +720,7 @@ public enum DrivingCVCore {
             tangentHeadingDeg: tangentHdgDeg,
             curvatureAheadDeg: curvAheadDeg,
             arrowHeadingDeg: arrowRes.detected ? arrowRes.headingDeg : prevArrowDeg,
+            arrowDetected: arrowRes.detected,
             lookaheadDistM: lookaheadDistM,
             bevRoutePoints: bevRoutePoints
         )
