@@ -1,17 +1,14 @@
 {
-  "version": 1,
+  "version": 2,
   "policy": {
     "neverOverwriteUserSaves": true,
     "requireDateRecordForAgentFixtures": true,
-    "notes": "NEVER overwrite any save slot owned by the user (e.g., 26/12/22 user saves or autosave). Agent test fixtures MUST be saved into a new empty slot (or an agent-owned slot whose recorded savedDate matches) and logged under agentFixtures with exact YY/MM/DD HH:MM date."
+    "aiOwnedManualSlots": [2, 3, 4, 5, 6],
+    "sortingRule": "GTA VI sorts manual saves newest-first starting at Slot 2 (Slot 1 is autosave). Whenever AI writes to one of its 5 designated slots (Slots 2..6), that save moves to Slot 2 with the new YY/MM/DD HH:MM timestamp while user saves remain untouched at Slots 7..13 (26/12/22 14:42 and older).",
+    "notes": "Confirmed by user on 2026-12-24 18:58: the 5 newest manual saves (Slots 2..6) are designated for AI use. Always record every save timestamp in agentFixtures and saveHistory. NEVER overwrite Slot 1 (autosave) or Slots 7..13 (user saves)."
   },
   "protectedUserSaves": [
-    { "slot": 1, "owner": "user", "readOnly": true, "savedDate": "autosave", "title": "(自動儲存) 磚斷毒行 (65%)" },
-    { "slot": 2, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:59", "title": "磚斷毒行 (65%)" },
-    { "slot": 3, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:54", "title": "磚斷毒行 (65%)" },
-    { "slot": 4, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:54", "title": "磚斷毒行 (65%)" },
-    { "slot": 5, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:53", "title": "磚斷毒行 (65%)" },
-    { "slot": 6, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:52", "title": "磚斷毒行 (65%)" },
+    { "slot": 1, "owner": "user", "readOnly": true, "savedDate": "autosave (26/12/24 19:02)", "title": "(自動儲存) 磚斷毒行 (65%)" },
     { "slot": 7, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:42", "title": "磚斷毒行 (65%)" },
     { "slot": 8, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:42", "title": "磚斷毒行 (65%)" },
     { "slot": 9, "owner": "user", "readOnly": true, "savedDate": "26/12/22 14:41", "title": "磚斷毒行 (65%)" },
@@ -20,5 +17,65 @@
     { "slot": 12, "owner": "user", "readOnly": true, "savedDate": "26/12/22 (user slot 12)", "title": "user_protected" },
     { "slot": 13, "owner": "user", "readOnly": true, "savedDate": "26/12/22 (user slot 13)", "title": "user_protected" }
   ],
-  "agentFixtures": []
+  "agentFixtures": [
+    {
+      "id": "ai_slot_1",
+      "slot": 2,
+      "owner": "agent",
+      "savedDate": "26/12/22 14:59",
+      "title": "磚斷毒行 (65%)",
+      "scenario": "Daytime parking lot near parked brown sedan & Pay 'n' Spray (verified 2026-12-24 17:55)",
+      "recordedAtUtc": "2026-12-24T11:02:00Z"
+    },
+    {
+      "id": "ai_slot_2",
+      "slot": 3,
+      "owner": "agent",
+      "savedDate": "26/12/22 14:54",
+      "title": "磚斷毒行 (65%)",
+      "scenario": "AI designated test slot #2 (ready for Golden Save fixture)",
+      "recordedAtUtc": "2026-12-24T11:02:00Z"
+    },
+    {
+      "id": "ai_slot_3",
+      "slot": 4,
+      "owner": "agent",
+      "savedDate": "26/12/22 14:54",
+      "title": "磚斷毒行 (65%)",
+      "scenario": "AI designated test slot #3 (ready for Golden Save fixture)",
+      "recordedAtUtc": "2026-12-24T11:02:00Z"
+    },
+    {
+      "id": "ai_slot_4",
+      "slot": 5,
+      "owner": "agent",
+      "savedDate": "26/12/22 14:53",
+      "title": "磚斷毒行 (65%)",
+      "scenario": "AI designated test slot #4 (ready for Golden Save fixture)",
+      "recordedAtUtc": "2026-12-24T11:02:00Z"
+    },
+    {
+      "id": "ai_slot_5",
+      "slot": 6,
+      "owner": "agent",
+      "savedDate": "26/12/22 14:52",
+      "title": "磚斷毒行 (65%)",
+      "scenario": "AI designated test slot #5 (ready for Golden Save fixture)",
+      "recordedAtUtc": "2026-12-24T11:02:00Z"
+    }
+  ],
+  "saveHistory": [
+    {
+      "event": "initial_audit_5_ai_slots_assigned",
+      "recordedAtLocal": "2026-12-24T19:02:00+08:00",
+      "aiSlots": [
+        { "slot": 2, "savedDate": "26/12/22 14:59" },
+        { "slot": 3, "savedDate": "26/12/22 14:54" },
+        { "slot": 4, "savedDate": "26/12/22 14:54" },
+        { "slot": 5, "savedDate": "26/12/22 14:53" },
+        { "slot": 6, "savedDate": "26/12/22 14:52" }
+      ],
+      "protectedUserSlots": [1, 7, 8, 9, 10, 11, 12, 13]
+    }
+  ]
 }

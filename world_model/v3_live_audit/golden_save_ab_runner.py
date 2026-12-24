@@ -85,6 +85,16 @@ def register_agent_fixture(
     }
     fixtures.append(record)
     manifest["agentFixtures"] = fixtures
+    history = manifest.get("saveHistory", [])
+    history.append({
+        "event": "agent_save_recorded",
+        "id": fixture_id,
+        "slot": slot,
+        "savedDate": saved_date.strip(),
+        "scenario": scenario,
+        "recordedAtUtc": record["recordedAtUtc"],
+    })
+    manifest["saveHistory"] = history
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return record
 
@@ -381,18 +391,21 @@ def run_self_test() -> int:
     assert HARNESS_PATH.exists(), f"missing harness script: {HARNESS_PATH}"
     assert MANIFEST_PATH.exists(), f"missing save manifest: {MANIFEST_PATH}"
     manifest = load_save_manifest(MANIFEST_PATH)
-    # Verify user save overwrite protection blocks slots 1..13
-    for protected_slot in (1, 2, 10, 13):
+    # Verify user save overwrite protection blocks autosave (1) and user slots (7..13)
+    for protected_slot in (1, 7, 8, 10, 13):
         try:
             assert_slot_writable_for_agent(protected_slot, manifest)
             raise AssertionError(f"protected user slot {protected_slot} should have been blocked!")
         except PermissionError:
             pass
-    # Verify new empty slot (e.g. slot 14) is permitted for agent fixture registration
-    assert_slot_writable_for_agent(14, manifest)
-    info = resolve_fixture_slot(None, 2, MANIFEST_PATH)
-    assert info["owner"] == "user_read_only" and info["savedDate"] == "26/12/22 14:59"
-    print("GOLDEN_SAVE_AB_RUNNER_SELF_TEST_PASSED (including user-save overwrite guard & date tracking)")
+    # Verify AI-designated slots (2..6) and new empty slot (14) are permitted for agent fixtures
+    for ai_slot in (2, 3, 4, 5, 6, 14):
+        assert_slot_writable_for_agent(ai_slot, manifest)
+    info = resolve_fixture_slot("ai_slot_1", None, MANIFEST_PATH)
+    assert info["owner"] == "agent" and info["slot"] == 2 and info["savedDate"] == "26/12/22 14:59"
+    info_u = resolve_fixture_slot(None, 7, MANIFEST_PATH)
+    assert info_u["owner"] == "user_read_only" and info_u["savedDate"] == "26/12/22 14:42"
+    print("GOLDEN_SAVE_AB_RUNNER_SELF_TEST_PASSED (5 AI slots 2..6 + user slots 1,7..13 protected + saveHistory)")
     return 0
 
 
