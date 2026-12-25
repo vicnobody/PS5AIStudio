@@ -227,11 +227,13 @@
         cleanTag === "gps_uturn_rev" ||
         cleanTag === "paynspray_bay_settle" ||
         cleanTag === "evade_police_drive" ||
+        cleanTag === "evade_police_swerve" ||
         cleanTag === "evade_police_rev" ||
         cleanTag === "drop_phantom_l2" ||
         cleanTag === "ood_caution" ||
         cleanTag === "cruise_floor" ||
         cleanTag === "ego_stuck_rev" ||
+        cleanTag === "ego_unstuck_pullout" ||
         cleanTag === "bumper_unstuck" ||
         cleanTag === "highspeed_steer" ||
         cleanTag === "block_bailout" ||

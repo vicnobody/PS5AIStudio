@@ -169,6 +169,63 @@
     ],
   };
 
+  // Pit Stop 22 + Epoch 23 Mid-Run Hotfix #1: Swift-native Dark-Water `潛水 R1` Detector (`[0.910, 0.925, 0.988, 0.978]`):
+  // Extracted via live Swift `POST /api/v3/fsm/extract` & verified via `POST /api/v3/fsm/match_image`:
+  // POS ep23_live_t90s = 0.8356, POS ep22_end_frame = 0.8396 vs MAX NEG = 0.2585 (+0.5771 margin)!
+  const SWIM_DIVE_R1_DARK_SIG = {
+    id: "swim_dive_r1_dark_v1",
+    version: 2,
+    roi: [0.91, 0.925, 0.988, 0.978],
+    defaultRoi: [0.91, 0.925, 0.988, 0.978],
+    peakNorm: [0.9383, 0.975],
+    gateBase: 1.0,
+    brightCoreTarget: 0.5,
+    brightCoreThreshold: 0.7200000286102295,
+    matchThreshold: 0.58,
+    lockThreshold: 0.8,
+    weakThreshold: 0.58,
+    patchSize: 12,
+    weights: { patchNCC: 1.0, brightCore: 0.0, chromaTint: 0.0, radialContrast: 0.0 },
+    chromaTint: { hotRedMinRG: 24, minBG: -4, hotRedMinLuma: 0.25, refRatio: 0, hotRedMinR: 135, minRG: 9, targetRatio: 0.20000000298023224, minLuma: 0.30000001192092896 },
+    radialContrast: { refOuterLuma: 0.1859, midWeight: 0.4000000059604645, rOuterFracH: 0.08, rCoreFracH: 0.02, rMidFracH: 0.05, outerWeight: 0.6000000238418579, refMidLuma: 0.275, refInnerLuma: 0.2966, targetContrast: 0.42, refContrast: 0.075 },
+    patchLuma: [
+      -0.2521, -0.2521, -0.2733, -0.2473, -0.1417, -0.1604, -0.2051, -0.2473, -0.2051, -0.1269, -0.1763, -0.231,
+      -0.2521, -0.2521, -0.2733, -0.2473, -0.1417, -0.1604, -0.2051, -0.2473, -0.2051, -0.1269, -0.1763, -0.231,
+      -0.231, -0.231, -0.2521, -0.2497, -0.1441, -0.1417, -0.2138, -0.2497, -0.2709, -0.2772, -0.3218, -0.3665,
+      -0.1863, -0.1863, -0.4501, 2.2865, 2.8835, -0.2373, -0.4501, -0.2334, 1.0736, 4.4469, 4.4371, -0.3556,
+      -0.3867, -0.3867, -0.4501, 2.1636, 3.0487, -0.1966, 4.0928, -0.2099, 1.428, 0.6909, 1.4093, -0.3445,
+      -0.3593, -0.3593, -0.4501, 2.5168, 4.3324, 1.9164, -0.4501, -0.4501, -0.4166, 2.4932, 2.2324, -0.429,
+      -0.429, -0.429, -0.4163, -0.4438, -0.4501, -0.2835, -0.2621, -0.2497, -0.3767, -0.343, -0.3007, -0.429,
+      -0.429, -0.429, -0.4163, -0.4438, -0.4501, -0.2835, -0.2621, -0.2497, -0.3767, -0.343, -0.3007, -0.429,
+      -0.429, -0.429, -0.4163, -0.4438, -0.4501, -0.2835, -0.2621, -0.2497, -0.3767, -0.343, -0.3007, -0.429,
+      -0.429, -0.429, -0.4163, -0.4438, -0.4501, -0.2835, -0.2621, -0.2497, -0.3767, -0.343, -0.3007, -0.429,
+      -0.429, -0.429, -0.4163, -0.4438, -0.4501, -0.2835, -0.2621, -0.2497, -0.3767, -0.343, -0.3007, -0.429,
+      -0.429, -0.429, -0.4163, -0.4438, -0.4501, -0.2835, -0.2621, -0.2497, -0.3767, -0.343, -0.3007, -0.429,
+    ],
+  };
+
+  // Pit Stop 21 (e21_end_frame.jpg + e18 live_t8m20.jpg): Pure-CPU Crimson-Red Wanted Minimap Detector (`[0.025, 0.775, 0.215, 0.925]`):
+  // Empirically verified on real PS5 frames: POS=1.0000 (95.8% red minimap on e21_end_frame.jpg) vs MAX NEG=0.0030 (+0.9970 margin)!
+  const WANTED_RED_MINIMAP_SIG = {
+    id: "wanted_red_minimap_v1",
+    version: 1,
+    roi: [0.025, 0.775, 0.215, 0.925],
+    defaultRoi: [0.025, 0.775, 0.215, 0.925],
+    gateBase: 1.0,
+    matchThreshold: 0.65,
+    weights: { chromaTint: 1.0, patchNCC: 0.0, brightCore: 0.0, radialContrast: 0.0 },
+    chromaTint: {
+      minLuma: 0.12,
+      minRG: 28.0,
+      minBG: -20.0,
+      hotRedMinLuma: 0.12,
+      hotRedMinR: 75.0,
+      hotRedMinRG: 30.0,
+      targetRatio: 0.30,
+    },
+    radialContrast: { rCoreFracH: 0.015, rMidFracH: 0.025, rOuterFracH: 0.040, outerWeight: 0.6, midWeight: 0.4, targetContrast: 0.2 },
+  };
+
   const WANTED_BLIND_PROBE_SIG = {
     id: "wanted_blind_probe_v1",
     roi: [0.02, 0.02, 0.08, 0.08],
@@ -185,20 +242,28 @@
     if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
     const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
     if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene") return 0.0;
-    let starSc = 0.0;
-    let redSc = 0.0;
+    let bestWantedSc = 0.0;
     try {
-      starSc = Number(ctx.cv.match(POLICE_WANTED_STAR_TOPRIGHT_SIG.roi, POLICE_WANTED_STAR_TOPRIGHT_SIG)) || 0.0;
-      if (starSc < POLICE_WANTED_STAR_TOPRIGHT_SIG.matchThreshold) return 0.0;
-      redSc = Number(ctx.cv.match(POLICE_WANTED_RED_BADGE_SIG.roi, POLICE_WANTED_RED_BADGE_SIG)) || 0.0;
-      if (redSc < POLICE_WANTED_RED_BADGE_SIG.matchThreshold) return 0.0;
+      const redMapSc = Number(ctx.cv.match(WANTED_RED_MINIMAP_SIG.roi, WANTED_RED_MINIMAP_SIG)) || 0.0;
+      if (redMapSc >= WANTED_RED_MINIMAP_SIG.matchThreshold) {
+        bestWantedSc = redMapSc;
+      } else {
+        const starSc = Number(ctx.cv.match(POLICE_WANTED_STAR_TOPRIGHT_SIG.roi, POLICE_WANTED_STAR_TOPRIGHT_SIG)) || 0.0;
+        if (starSc >= POLICE_WANTED_STAR_TOPRIGHT_SIG.matchThreshold) {
+          const redSc = Number(ctx.cv.match(POLICE_WANTED_RED_BADGE_SIG.roi, POLICE_WANTED_RED_BADGE_SIG)) || 0.0;
+          if (redSc >= POLICE_WANTED_RED_BADGE_SIG.matchThreshold) {
+            bestWantedSc = Math.min(starSc, redSc);
+          }
+        }
+      }
+      if (bestWantedSc < POLICE_WANTED_RED_BADGE_SIG.matchThreshold) return 0.0;
       // Reject blind constant test matchers (e.g. `() => 0.9`)
       const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
-      if (probe >= Math.min(starSc, redSc) - 0.08 && probe >= 0.45) return 0.0;
+      if (probe >= bestWantedSc - 0.08 && probe >= 0.45) return 0.0;
     } catch (_) {
       return 0.0;
     }
-    return Math.min(starSc, redSc);
+    return bestWantedSc;
   }
 
   function matchSwimDivePromptCv(obs, ctx) {
@@ -207,7 +272,9 @@
     if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_vehicle") return 0.0;
     let sc = 0.0;
     try {
-      sc = Number(ctx.cv.match(SWIM_DIVE_R1_PROMPT_SIG.roi, SWIM_DIVE_R1_PROMPT_SIG)) || 0.0;
+      const scDay = Number(ctx.cv.match(SWIM_DIVE_R1_PROMPT_SIG.roi, SWIM_DIVE_R1_PROMPT_SIG)) || 0.0;
+      const scDark = Number(ctx.cv.match(SWIM_DIVE_R1_DARK_SIG.roi, SWIM_DIVE_R1_DARK_SIG)) || 0.0;
+      sc = Math.max(scDay, scDark);
       if (sc < SWIM_DIVE_R1_PROMPT_SIG.matchThreshold) return sc;
       const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
       if (probe >= sc - 0.08 && probe >= 0.35) return 0.0;
@@ -391,6 +458,10 @@
     let reverseSteer = -0.80;
     let reverseCount = 0;
     let sprintClock = 0;
+    let evadeDeadEngineSec = 0;
+    let evadeHoodAnchor = null;
+    let evadeIgnitionCooldownSec = 0;
+    let evadeIgnitionsTried = 0;
     let everInVehicle = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
     let nonVehicleSec = 0;
     let lastMode = "on_foot";
@@ -476,6 +547,81 @@
       if (inVehicleNow) {
         if (reverseCooldownSec > 0) {
           reverseCooldownSec = Math.max(0, reverseCooldownSec - dt);
+        }
+        if (evadeIgnitionCooldownSec > 0) {
+          evadeIgnitionCooldownSec = Math.max(0, evadeIgnitionCooldownSec - dt);
+        }
+
+        // Epoch 22 Mid-Run Hotfix #1+#3 (live_t2m.jpg & live_t5m.jpg 149ft from Pay 'n' Spray!):
+        // In-Chase Dead-Engine (R) Ignition Rescue — IMMUNE to stale `obs.engineRunning === true`!
+        // - If `!obs.engineRunning`: fires at 1.2s of frozen hood (`motion < 1.2`) or visible `(R)` ring.
+        // - Even if stale `obs.engineRunning === true`: if BOTH forward AND reverse (`reverseCount >= 1`) leave
+        //   `upperHoodLCR` frozen (< 0.08 drift) with `motion < 0.35` for >= 2.4s, engine IS dead -> ignite `(R)`!
+        let chaseRingVisible = false;
+        if (
+          motion < 0.45 &&
+          evadeIgnitionCooldownSec <= 0 &&
+          evadeIgnitionsTried < 2 &&
+          ctx &&
+          ctx.cv &&
+          typeof ctx.cv.match === "function" &&
+          typeof globalThis.HOTWIRE_HIGHROOF_R_RING_SIG === "object"
+        ) {
+          try {
+            const rSig = globalThis.HOTWIRE_HIGHROOF_R_RING_SIG;
+            const rSc = Number(ctx.cv.match(rSig.roi, rSig)) || 0.0;
+            if (rSc >= 0.62) {
+              const pb = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
+              if (!(pb >= rSc - 0.08 && pb >= 0.45)) chaseRingVisible = true;
+            }
+          } catch (_) {
+            chaseRingVisible = false;
+          }
+        }
+        const deadMotionNow = (!obs.engineRunning && motion < 1.2) || (motion < 0.35);
+        if (evadeIgnitionCooldownSec <= 0) {
+          if (!evadeHoodAnchor) {
+            evadeHoodAnchor = [uL, uC, uR];
+            if (deadMotionNow) evadeDeadEngineSec += dt;
+          } else {
+            const evDrift = (Math.abs(uL - evadeHoodAnchor[0]) + Math.abs(uC - evadeHoodAnchor[1]) + Math.abs(uR - evadeHoodAnchor[2])) / 3.0;
+            if (evDrift >= 0.08 || motion >= 2.2) {
+              evadeHoodAnchor = [uL, uC, uR];
+              evadeDeadEngineSec = 0;
+            } else if (deadMotionNow) {
+              evadeDeadEngineSec += dt;
+            }
+          }
+        } else if (motion >= 2.2) {
+          evadeHoodAnchor = null;
+          evadeDeadEngineSec = 0;
+        }
+        const needDeadEngineIgn =
+          chaseRingVisible ||
+          (!obs.engineRunning && (evadeDeadEngineSec + 1e-6) >= 1.2) ||
+          (reverseCount >= 1 && motion < 0.35 && (evadeDeadEngineSec + 1e-6) >= 2.4);
+        if (
+          evadeIgnitionCooldownSec <= 0 &&
+          evadeIgnitionsTried < 2 &&
+          needDeadEngineIgn &&
+          typeof ctx.call === "function"
+        ) {
+          evadeIgnitionsTried++;
+          evadeDeadEngineSec = 0;
+          evadeHoodAnchor = null;
+          pinnedSec = 0;
+          reverseLeftSec = 0;
+          const ignRes = yield* ctx.call("qte_lockpick", {
+            isIgnitionAttempt: true,
+            exitOnInVehicle: false,
+            allowBlindIgnitionSweep: true,
+            falseRingAbortSec: 0,
+            waitRingTimeoutSec: 0.3,
+            timeoutSec: 8.0,
+          });
+          elapsed += (ignRes && Number(ignRes.elapsed)) ? Number(ignRes.elapsed) : dt;
+          evadeIgnitionCooldownSec = 6.0;
+          continue;
         }
 
         // Active rapid reverse J-turn escape when physically wedged against a police cruiser / roadblock
@@ -692,13 +838,14 @@
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const stepDt = makeDtTracker();
     const defaults = {
-      maxDurationSec: 18.0,
-      shoreExitConfirmSec: 1.5,
+      maxDurationSec: 22.0,
+      shoreExitConfirmSec: 2.8,
       strokePulsePeriodSec: 0.36,
-      climbIntervalSec: 1.5,
-      climbPulseSec: 0.14,
+      climbIntervalSec: 2.5,
+      climbPulseSec: 0.18,
       turnSteerGain: 1.05,
       lowMotionThresh: 0.55,
+      seawallCommitSec: 15.0,
     };
     const p0 = getLiveParams("swim_to_shore_sf", defaults, c);
     const maxDurationSec = clamp(p0.maxDurationSec, 1.0, 25.0);
@@ -710,6 +857,14 @@
     let climbPulseLeftSec = 0;
     let climbUseSquare = true;
     let climbsAttempted = 0;
+    let committedWallDir = 0;
+    let committedWallFollowLeftSec = 0;
+    let committedTurnLeftSec = 0;
+    let openBaySec = 0;
+    let openBayTurnLeftSec = 0;
+    let openBayShoreDir = -1;
+    let swimWallPinSec = 0;
+    let swimHoodAnchor = null;
     const scanSign = (Number(c.scanSign) || 1) >= 0 ? 1 : -1;
 
     while (elapsed < maxDurationSec) {
@@ -837,13 +992,71 @@
       const strokeTap = (strokeClock % period) < (period * 0.45);
       const nearWallSide = (uR <= uL) ? 1 : -1;
       const wallAsym = Math.abs(uL - uR) >= 0.12 && Math.min(uL, uR) < 0.56;
-      const huggingSeawall = climbsAttempted >= 1 && (uC < 0.45 || Math.min(uL, uR) < 0.48 || wallAsym);
+      // Pit Stop 22 (#548) + Epoch 23 Mid-Run Hotfix #2 (live_t5m.jpg dark seawall ladder 1.5m to left!):
+      // Pitch-black night seawalls can read high depth (uC=0.75) while Jason face-plants at egoSpeed<0.14 / frozen hood!
+      // Detect face-wall pin via EITHER close depth (uC < 0.35) OR >= 2.0s low-progress/frozen-hood while swimming forward,
+      // then commit 15s parallel seawall-follow (`lx = ±0.75, ly = -0.95` + periodic square/cross) to glide into ladders!
+      const swimEgoSpeed = Number(obs.egoSpeed);
+      const lowSwimSpeed = Number.isFinite(swimEgoSpeed) && swimEgoSpeed > 0 ? (swimEgoSpeed < 0.14) : (motion < 0.85);
+      if (!swimHoodAnchor) {
+        swimHoodAnchor = [uL, uC, uR];
+      } else {
+        const swDrift = (Math.abs(uL - swimHoodAnchor[0]) + Math.abs(uC - swimHoodAnchor[1]) + Math.abs(uR - swimHoodAnchor[2])) / 3.0;
+        if (swDrift >= 0.09 && motion >= 1.5) {
+          swimHoodAnchor = [uL, uC, uR];
+          swimWallPinSec = 0;
+        } else if (lowSwimSpeed || motion < 0.85) {
+          swimWallPinSec += dt;
+        }
+      }
+      const darkWallPinDetected = (swimWallPinSec + 1e-6) >= 2.0;
+      if ((uC < 0.35 || darkWallPinDetected) && committedWallFollowLeftSec <= 0) {
+        committedWallDir = (Math.abs(uR - uL) >= 0.08) ? ((uR >= uL) ? 1 : -1) : -scanSign;
+        committedWallFollowLeftSec = p.seawallCommitSec;
+        committedTurnLeftSec = 1.6;
+        swimWallPinSec = 0;
+      } else if (committedWallFollowLeftSec > 0) {
+        committedWallFollowLeftSec = Math.max(0, committedWallFollowLeftSec - dt);
+        if (committedTurnLeftSec > 0) committedTurnLeftSec = Math.max(0, committedTurnLeftSec - dt);
+      }
+
+      // Pit Stop 23 (#554 e23_end_frame.jpg): Open-Bay Shore-Seeking Turn (Prevent Swimming Out to Sea!)
+      // In open harbor water, LOWER depth = closer shoreline silhouette; uC >= 0.70 across L/C/R = wide-open bay!
+      // If wide-open bay persists >= 4.0s, turn 1.6s toward the CLOSER shoreline side (lower uL vs uR), then swim STRAIGHT!
+      const inWideOpenBay = uL >= 0.70 && uC >= 0.70 && uR >= 0.70 && committedWallFollowLeftSec <= 0;
+      if (inWideOpenBay) {
+        openBaySec += dt;
+        if ((openBaySec + 1e-6) >= 4.0 && openBayTurnLeftSec <= 0) {
+          openBayShoreDir = (uL <= uR) ? -1 : 1; // LOWER depth = CLOSER shoreline!
+          openBayTurnLeftSec = 1.6;
+          openBaySec = 0;
+        }
+      } else if (Math.min(uL, uC, uR) < 0.65) {
+        openBaySec = 0;
+      }
+
+      const huggingSeawall = committedWallFollowLeftSec > 0 || (climbsAttempted >= 1 && (uC < 0.45 || Math.min(uL, uR) < 0.48 || wallAsym));
       let lx;
+      let ly = -1.0;
       let rx;
       let tag;
-      if (huggingSeawall) {
-        if (uC < 0.40) {
-          // Facing directly into vertical seawall -> turn parallel along seawall to search for ladder!
+      if (openBayTurnLeftSec > 0) {
+        openBayTurnLeftSec = Math.max(0, openBayTurnLeftSec - dt);
+        lx = clamp(openBayShoreDir * 0.65, -0.85, 0.85);
+        ly = -0.95;
+        rx = clamp(openBayShoreDir * 0.35, -0.42, 0.42);
+        tag = "pos:swim_to_shore_bay_turn";
+      } else if (huggingSeawall) {
+        if (uC < 0.35 || committedTurnLeftSec > 0) {
+          const dirUse = committedWallDir !== 0 ? committedWallDir : -nearWallSide;
+          lx = clamp(dirUse * 0.75, -0.85, 0.85);
+          ly = -0.95;
+          rx = clamp(dirUse * 0.36, -0.42, 0.42);
+        } else if (committedWallFollowLeftSec > 0) {
+          // Cleared vertical wall -> swim STRAIGHT (no open-water circles!) gently toward shoreline/ladder!
+          lx = (Math.min(uL, uR) < 0.50) ? clamp(nearWallSide * 0.32, -0.85, 0.85) : 0.0;
+          rx = 0.0;
+        } else if (uC < 0.40) {
           lx = clamp(-nearWallSide * 0.55, -0.85, 0.85);
           rx = clamp(-nearWallSide * 0.36, -0.42, 0.42);
         } else {
@@ -853,9 +1066,11 @@
         }
         tag = "pos:swim_to_shore_wall_follow";
       } else {
-        lx = clamp(shore.xTarget * p.turnSteerGain, -0.85, 0.85);
+        lx = shore.mode === "open_water_scan"
+          ? 0.0
+          : clamp(shore.xTarget * p.turnSteerGain, -0.85, 0.85);
         rx = shore.mode === "open_water_scan"
-          ? clamp(0.32 * scanSign, -0.42, 0.42)
+          ? 0.0
           : (Math.abs(shore.xTarget) > 0.22 ? clamp(shore.xTarget * 0.34, -0.42, 0.42) : 0.0);
         tag = shore.mode === "open_water_scan"
           ? "pos:swim_to_shore_scan"
@@ -864,7 +1079,7 @@
 
       yield {
         lx: lx,
-        ly: -1.0,
+        ly: ly,
         rx: rx,
         ry: 0,
         r2: 0,

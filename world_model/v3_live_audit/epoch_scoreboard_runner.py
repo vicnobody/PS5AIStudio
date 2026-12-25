@@ -281,6 +281,7 @@ class EpochScoreEngine:
         self._s1_in_vehicle_cont_sec: float = 0.0
         self._gps_cont_sec: float = 0.0
         self._gps_was_locked: bool = False
+        self._wp_ret_pending_t: float = -999.0
         self._was_in_vehicle: bool = False
         self._had_vehicle_in_cycle: bool = False
         self._was_on_foot: bool = False
@@ -401,6 +402,20 @@ class EpochScoreEngine:
             increment_combo=False,
         )
 
+    def record_k2_stop_incident(self, detail: str = "K2_ZERO_MOTION_STOP") -> bool:
+        """Honestly record a K2 emergencyStop / FSM halt before auto-healing MinimalFSM (resets combo, deltaB=0)."""
+        self._reset_combo("k2_emergency_stop", self.elapsed_sec)
+        return self._record_milestone(
+            "incident_k2_stop",
+            "K2 Stop (Auto-Heal)",
+            0.0,
+            self.elapsed_sec,
+            detail=detail,
+            cooldown_sec=30.0,
+            is_incident=True,
+            increment_combo=False,
+        )
+
     def step(
         self,
         v3_status: Dict[str, Any],
@@ -477,14 +492,18 @@ class EpochScoreEngine:
         veh_frac = _safe_float(v3_status.get("vehFrac"), -1.0)
         lower_veh_frac = _safe_float(v3_status.get("lowerCenterVehFrac"), -1.0)
         semseg_no_car = (veh_frac >= 0.0 and lower_veh_frac >= 0.0 and veh_frac < 0.08 and lower_veh_frac < 0.08)
-        gps_conf = _safe_float(v3_status.get("minimapGpsConf"), -1.0)
-        gps_detected = bool(
-            v3_status.get("gpsDetected")
-            or v3_status.get("hasGpsAux")
-            or gps_conf >= 0.35
-        )
+        has_minimap_gps_conf = ("minimapGpsConf" in v3_status) and (v3_status.get("minimapGpsConf") is not None)
+        gps_conf = _safe_float(v3_status.get("minimapGpsConf"), -1.0) if has_minimap_gps_conf else -1.0
+        # Anti-Ghost-GPS Gate: when native 60Hz minimapGpsConf is present, strictly trust minimapGpsConf >= 0.35
+        # (prevents legacy VisionV31 hasGpsAux/gpsDetected purple-icon blips from spoofing GPS driving or waypoint_set!).
+        if has_minimap_gps_conf:
+            gps_detected = gps_conf >= 0.35
+        else:
+            gps_detected = bool(v3_status.get("gpsDetected") or v3_status.get("hasGpsAux"))
         waypoint_confirmed = bool(
-            v3_status.get("waypointConfirmed") or v3_status.get("hasMarkedSprayShop") or gps_detected
+            gps_detected
+            if has_minimap_gps_conf
+            else (v3_status.get("waypointConfirmed") or v3_status.get("hasMarkedSprayShop") or gps_detected)
         )
         active_intent = str(v3_status.get("activeIntentNode") or "").lower()
         ocr_sample = " ".join(str(x) for x in (v3_status.get("v3LiveOCRSample") or [])).lower()
@@ -512,7 +531,7 @@ class EpochScoreEngine:
         is_busted_wasted = (
             "is_busted" in s1_active
             or s1_state in ("busted", "wasted")
-            or any(tok in ocr_sample for tok in ("wasted", "busted", "被捕", "浪費", "死亡"))
+            or any(tok in ocr_sample for tok in ("wasted", "busted", "落網", "被捕", "浪費", "死亡"))
             or any(tok in stop_reason for tok in ("busted", "wasted"))
         )
         is_in_water = (
@@ -1041,21 +1060,28 @@ class EpochScoreEngine:
                 self._mark_checklist("ignite_seat", t_sec, done=True)
         self._was_engine_running = engine_running
 
-        # 3c. waypoint_set (+400): Pay 'n' Spray GPS locked — strictly requires s1=="in_vehicle" >= 3s WITH gpsDetected
-        # OR explicit set_paynspray_waypoint ok return! Eliminates 1-frame cyan swimming pool / balcony GPS blips.
-        credible_gps_in_car = is_s1_vehicle and (not semseg_no_car) and gps_detected and (gps_conf < 0.0 or gps_conf >= 0.40)
+        # 3c. waypoint_set (+400): Pay 'n' Spray GPS locked — strictly requires s1=="in_vehicle" >= 3s WITH real minimapGpsConf >= 0.35
+        # OR explicit set_paynspray_waypoint ok return verified by minimapGpsConf >= 0.35 within 8s! Eliminates ghost GPS blips.
+        credible_gps_in_car = is_s1_vehicle and (not semseg_no_car) and gps_detected
         if credible_gps_in_car:
             self._gps_cont_sec += dt
         else:
             self._gps_cont_sec = 0.0
             self._gps_was_locked = False
         wp_ret = any(_return_succeeded(tr, ("set_paynspray_waypoint",)) for tr in new_returns)
+        if wp_ret:
+            self._wp_ret_pending_t = t_sec
+        wp_ret_verified = (
+            ((t_sec - self._wp_ret_pending_t) <= 8.0 and gps_detected)
+            if has_minimap_gps_conf
+            else (wp_ret and (gps_detected or waypoint_confirmed))
+        )
         if (
             ("waypoint_set" not in self._cycle_awarded)
             and (not semseg_no_car)
             and (
                 (credible_gps_in_car and not self._gps_was_locked and self._s1_in_vehicle_cont_sec >= 3.0 and self._gps_cont_sec >= 3.0)
-                or (wp_ret and (gps_detected or waypoint_confirmed))
+                or wp_ret_verified
             )
             and not is_dead_tick
         ):
@@ -1063,6 +1089,7 @@ class EpochScoreEngine:
                 self._cycle_awarded.add("waypoint_set")
                 self._mark_checklist("gps", t_sec, done=True)
                 self._gps_was_locked = True
+                self._wp_ret_pending_t = -999.0
 
         # 3d. Survival SF verified escape (+120): max 2x per cycle, >=25s cooldown, requires motion >= 1.5 for >= 2.0s!
         surv_ret = any(_return_succeeded(tr, SURVIVAL_SF_TOKENS) for tr in new_returns)
@@ -1541,6 +1568,7 @@ def render_epoch_chart_png(
         "incident_no_disp": ("NO_DISP", (248, 113, 113, 255)),
         "incident_approach_trap": ("TRAP", (248, 113, 113, 255)),
         "incident_empty_steal": ("AIR_STL", (248, 113, 113, 255)),
+        "incident_k2_stop": ("K2_STOP", (248, 113, 113, 255)),
         "incident_tri_leak": ("TRILEAK", (248, 113, 113, 255)),
     }
     used_label_x: List[Tuple[int, int]] = []
@@ -1791,6 +1819,53 @@ def _attempt_chiaki_reconnect(base_url: str, reason: str = "disconnected") -> Di
     }
 
 
+def _wait_for_ai_slot_load_complete(
+    base_url: str,
+    min_wait_sec: float = 14.0,
+    max_wait_sec: float = 28.0,
+    poll_interval_sec: float = 1.0,
+) -> Dict[str, Any]:
+    """Wait for async POST /api/v3/fixture/load_ai_slot macro + loading screen to finish cleanly before any circle taps."""
+    t0 = time.monotonic()
+    saw_menu_or_loading = False
+    gameplay_streak = 0
+    last_s1 = "unknown"
+    while True:
+        elapsed = time.monotonic() - t0
+        st, v3 = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        if st == 200 and isinstance(v3, dict):
+            s1 = str(v3.get("s1State") or "unknown").lower()
+            active = [str(x).lower() for x in (v3.get("s1ActiveStates") or [])]
+            last_s1 = s1
+            if s1 in ("menu", "map", "loading", "cutscene") or any(
+                k in active for k in ("is_menu", "is_map", "is_loading", "is_cutscene")
+            ):
+                saw_menu_or_loading = True
+                gameplay_streak = 0
+            elif s1 in ("on_foot", "in_vehicle"):
+                if elapsed >= min_wait_sec:
+                    gameplay_streak += 1
+                    if gameplay_streak >= 2:
+                        return {
+                            "ok": True,
+                            "settled": True,
+                            "elapsedSec": round(elapsed, 2),
+                            "s1State": last_s1,
+                            "sawMenuOrLoading": saw_menu_or_loading,
+                        }
+            else:
+                gameplay_streak = 0
+        if elapsed >= max_wait_sec:
+            return {
+                "ok": False,
+                "settled": False,
+                "elapsedSec": round(elapsed, 2),
+                "s1State": last_s1,
+                "sawMenuOrLoading": saw_menu_or_loading,
+            }
+        time.sleep(poll_interval_sec)
+
+
 def _safe_exit_pause_menu_if_needed(base_url: str, max_taps: int = 3) -> Dict[str, Any]:
     """Overnight safeguard: safely exit accidental Pause/Map menu via circle tap before epoch start (NEVER touches Save!)."""
     taps = 0
@@ -1824,13 +1899,20 @@ def run_live_epoch(args: argparse.Namespace) -> int:
         if not (2 <= args.load_ai_slot <= 6):
             print(f"[ERROR] Forbidden save slot {args.load_ai_slot}! Only read-only AI Slots 2..6 allowed.", file=sys.stderr)
             return 2
+        st_chk, v3_chk = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        if st_chk == 200 and v3_chk.get("connected") is False:
+            rc_slot = _attempt_chiaki_reconnect(base_url, reason="pre_slot_load_disconnected")
+            print(f"[epoch {epoch_id:02d}] Pre-slot Chiaki RECONN: {json.dumps(rc_slot)}")
         st_slot, res_slot = _http_json(
             f"{base_url}/api/v3/fixture/load_ai_slot",
             method="POST",
             body={"slot": int(args.load_ai_slot)},
             timeout=10.0,
         )
-        print(f"[epoch {epoch_id}] load_ai_slot({args.load_ai_slot}) -> HTTP {st_slot} ok={res_slot.get('ok')}")
+        print(f"[epoch {epoch_id:02d}] load_ai_slot({args.load_ai_slot}) -> HTTP {st_slot} ok={res_slot.get('ok')}")
+        if st_slot == 200 and res_slot.get("ok"):
+            settle_rep = _wait_for_ai_slot_load_complete(base_url, min_wait_sec=14.0, max_wait_sec=28.0)
+            print(f"[epoch {epoch_id:02d}] load_ai_slot settle: {json.dumps(settle_rep)}")
 
     engine = EpochScoreEngine(epoch_id=epoch_id, duration_sec=duration_sec)
     stop_flag = {"stop": False}
@@ -1914,6 +1996,8 @@ def run_live_epoch(args: argparse.Namespace) -> int:
     latest_minimap_diff: Optional[float] = None
     disconn_cont_sec = 0.0
     last_reconn_monotonic = -999.0
+    k2_halted_cont_sec = 0.0
+    last_k2_heal_monotonic = -999.0
 
     try:
         # Start AI inside rock-solid try/finally so AI & clip ALWAYS stop on exit!
@@ -1957,6 +2041,32 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                             fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
             elif st_v3 == 200 and v3_data.get("connected") is True:
                 disconn_cont_sec = 0.0
+
+            # Automatic K2_EMERGENCY_STOP / FSM-Halt Self-Healing Recovery:
+            # If MinimalFSM halts (emergencyStop==true or active==false while aiRunning==true) for >= 6s,
+            # honestly log incident_k2_stop AND hot-reload manifest to revive MinimalFSM (30s cooldown)!
+            fsm_is_halted = (
+                st_v3 == 200
+                and v3_data.get("connected") is True
+                and v3_data.get("aiRunning") is True
+                and isinstance(fsm_data, dict)
+                and (fsm_data.get("emergencyStop") is True or fsm_data.get("active") is False)
+            )
+            if fsm_is_halted:
+                k2_halted_cont_sec += dt
+                if k2_halted_cont_sec >= 6.0 and (now - last_k2_heal_monotonic) >= 30.0:
+                    last_k2_heal_monotonic = now
+                    stop_r = str(fsm_data.get("stopReason") or ("emergency_stop" if fsm_data.get("emergencyStop") else "fsm_inactive"))
+                    engine.record_k2_stop_incident(detail=f"{stop_r} ({k2_halted_cont_sec:.0f}s)")
+                    heal_rep = _ensure_100pct_sf_and_main_loop(base_url, hotload_manifest=(not args.no_hotload))
+                    _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
+                    print(f"[epoch {epoch_id:02d}] K2 Auto-Heal ({stop_r}): {json.dumps(heal_rep)}")
+                    k2_halted_cont_sec = 0.0
+                    st_fsm, fsm_data = _http_json(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
+                    if st_fsm != 200:
+                        fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
+            else:
+                k2_halted_cont_sec = 0.0
 
             # Sample traffic-immune bottom-left minimap odometer every 2.0s from :8766/api/frame.jpg
             if v3_data.get("connected") is False or v3_data.get("ok") is False:
@@ -2536,6 +2646,40 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         dt_sec=1.0, minimap_diff=1.5,
     )
     assert eng11.milestone_counts["car_sold"] == 1, f"Explicit car_sold return + gpsDetected=False + clean on_foot must award 1 sell: {eng11.milestone_counts}"
+
+    # Pit Stop 17 Audit (13/13): K2_EMERGENCY_STOP honest incident logging + combo reset
+    eng12 = EpochScoreEngine(epoch_id=17, duration_sec=60, started_at_iso="2026-12-25T23:15:00+08:00")
+    eng12.clean_streak = 2
+    eng12.M_combo = 1.5
+    eng12.elapsed_sec = 47.0
+    assert eng12.record_k2_stop_incident(detail="K2_ZERO_MOTION_STOP (6s)") is True
+    k2_evts = [m for m in eng12.milestones if m.get("kind") == "incident_k2_stop"]
+    assert len(k2_evts) == 1 and k2_evts[0]["isIncident"] is True and k2_evts[0]["deltaB"] == 0.0 and eng12.M_combo == 1.0
+
+    # Pit Stop 19 Anti-Ghost-GPS Audit (14/14):
+    # When minimapGpsConf is present and < 0.35 (e.g. 0.0), legacy gpsDetected=True/hasGpsAux=True MUST earn 0 gpsDrivingSec & 0 waypoint_set!
+    eng13 = EpochScoreEngine(epoch_id=19, duration_sec=60, started_at_iso="2026-12-25T23:45:00+08:00")
+    sc13 = 1300
+    tr13: List[Dict[str, Any]] = []
+    for sec in range(1, 12):
+        sc13 += 60
+        if sec == 2:
+            tr13.append({"step": sc13, "type": "return", "from": "set_paynspray_waypoint", "to": "steal_and_sell_car", "callee": "set_paynspray_waypoint", "reason": "ok"})
+        eng13.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": True, "hasGpsAux": True, "waypointConfirmed": True, "minimapGpsConf": 0.0},
+            {"ok": True, "active": True, "stepCount": sc13, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr13)},
+            dt_sec=1.0, minimap_diff=4.5,
+        )
+    assert eng13.gps_driving_sec == 0.0 and eng13.milestone_counts["waypoint_set"] == 0, f"Ghost GPS (minimapGpsConf=0.0) must earn 0 GPS: drv={eng13.gps_driving_sec}, wp={eng13.milestone_counts}"
+    # Now real Mint-Cyan GPS turns on (minimapGpsConf=0.85 for 4s) -> honestly accrues gpsDrivingSec & awards 1 waypoint_set!
+    for sec in range(12, 16):
+        sc13 += 60
+        eng13.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": True, "minimapGpsConf": 0.85},
+            {"ok": True, "active": True, "stepCount": sc13, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr13)},
+            dt_sec=1.0, minimap_diff=4.5,
+        )
+    assert eng13.gps_driving_sec == 4.0 and eng13.milestone_counts["waypoint_set"] == 1, f"Real minimapGpsConf=0.85 must accrue GPS & award 1 waypoint_set: drv={eng13.gps_driving_sec}, wp={eng13.milestone_counts}"
 
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)

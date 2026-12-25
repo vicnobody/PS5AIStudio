@@ -69,10 +69,10 @@
       "triHoldSec" : 1.45
     },
     "swim_to_shore_sf" : {
-      "climbIntervalSec" : 1.5,
-      "climbPulseSec" : 0.14000000000000001,
-      "maxDurationSec" : 18,
-      "shoreExitConfirmSec" : 1.5,
+      "climbIntervalSec" : 2.5,
+      "climbPulseSec" : 0.17999999999999999,
+      "maxDurationSec" : 22,
+      "shoreExitConfirmSec" : 2.7999999999999998,
       "strokePulsePeriodSec" : 0.35999999999999999
     },
     "switch_seat" : {

@@ -3645,9 +3645,9 @@ test("Audit Fix 1a: steal_and_sell_car & main_loop already-in-vehicle bypass ski
 });
 
 test("Audit Fix 1b: steal_and_sell_car & set_paynspray_waypoint skip opening pause map when gpsDetected===true or minimapGpsConf>=0.35", () => {
-  // 1) gpsDetected === true -> 0 map_waypoint ticks, jumps straight to driving on tick 1!
+  // 1) Active GPS (`gpsDetected: true` when minimapGpsConf omitted, or native `minimapGpsConf >= 0.35`) -> 0 map_waypoint ticks!
   for (const gpsObs of [
-    { gpsDetected: true, minimapGpsConf: 0.0 },
+    { gpsDetected: true },
     { gpsDetected: false, minimapGpsConf: 0.35 },
     { gpsDetected: false, minimapGpsConf: 0.82 },
   ]) {
@@ -4387,7 +4387,7 @@ test("Round 3 Fixes: (a) front-hood GALLIVANTER (s1=in_vehicle, engineRunning=fa
       s1: inMap ? "map" : "in_vehicle",
       motion: 0,
       gpsDetected: markCount >= 2,
-      minimapGpsConf: 0.0,
+      minimapGpsConf: markCount >= 2 ? 0.85 : 0.0,
     }));
     assert.equal(st.stop, false);
     if (st.done) {
@@ -4481,7 +4481,7 @@ test("Round 5 Order-Independent Map Navigation: 8-icon rail shift (📖 absent -
       s1: inMap ? "map" : "in_vehicle",
       motion: 0,
       gpsDetected: markedPayNSpray,
-      minimapGpsConf: 0.0,
+      minimapGpsConf: markedPayNSpray ? 0.85 : 0.0,
     }));
     assert.equal(st.stop, false);
     if (st.done) {
@@ -6866,6 +6866,639 @@ test("Epoch 17 Mid-Run Hotfix #1 (c01_start K2_ZERO_MOTION_STOP rescue): Overhea
   }
   assert.ok(sawRev, "overhead-cam trapped bus (minimapGpsConf=1.0) must attempt ego_stuck_rev");
   assert.ok(sawAbandonTri && sawSprintAway, "must bail via vehicle_trapped_zero_motion at ~12s and abandon + sprint away BEFORE K2 30s stop!");
+});
+
+test("Pit Stop 17 (#521 + c07/c08 audit): (a) abandon_stubborn_car performs 2.2s K6-clean 180° turn (rx=0.45) + 7.5s sprint + low-rail square vault with 0 K6 masks, (b) rear-bumper wall early-cut shifts ego_stuck_rev into 1.6s 3-point pullout", () => {
+  // (a) Abandon turn + 7.5s sprint + waist-high rail vault (0 K6 masked inputs!)
+  const hostAb = createHost({ matcher: () => 0.0 });
+  hostAb.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, driveSliceSec: 20.0, maxDriveSlices: 4 });
+  let exited = false;
+  let turnTicks = 0;
+  let walkTicks = 0;
+  let sawVault = false;
+  for (let i = 0; i < 320; i++) {
+    const blockedByRail = exited && walkTicks >= 5 && walkTicks < 20;
+    const step = hostAb.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      engineRunning: false,
+      modelVersion: "V3.3-FlowWarp",
+      motion: exited ? (blockedByRail ? 0.30 : 2.8) : 0.04,
+      egoSpeed: exited ? (blockedByRail ? 0.05 : 0.45) : 0.02,
+      gpsDetected: !exited,
+      minimapGpsConf: exited ? 0.0 : 1.0,
+      minimapNavSteer: exited ? 0.0 : -1.0,
+      upperHoodLCR: [0.55, 0.51, 0.68],
+      corridorDepth9: [0.55, 0.58, 0.60, 0.62, 0.65, 0.72, 0.80, 0.85, 0.78],
+      corridorRoad9:  [0.1,  0.1,  0.2,  0.3,  0.4,  0.6,  0.8,  0.9,  0.7],
+    }));
+    assert.equal(step.stop, false, `Pit 17 abandon tick ${i} must not stop (${step.stopReason})`);
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `Pit 17 abandon tick ${i} (${step.action.tag}) must have 0 K6 masked inputs`);
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") exited = true;
+    if (step.action.tag === "pos:abandon_stubborn_car_turn") {
+      turnTicks++;
+      assert.equal(step.action.rx, 0.45);
+      assert.equal(step.flags.actionMaskStage, "on_foot");
+    }
+    if (step.action.tag === "pos:abandon_stubborn_car_walk") walkTicks++;
+    if (step.action.tag === "pos:abandon_stubborn_car_vault") {
+      sawVault = true;
+      assert.deepEqual(Array.from(step.action.buttons), ["square"]);
+      assert.equal(step.flags.actionMaskStage, "qte_mash_square");
+    }
+    if (walkTicks >= 70 && sawVault) break;
+  }
+  assert.ok(turnTicks >= 20, `expected >=2.0s 180° turn before sprint, got ${turnTicks} ticks`);
+  assert.ok(walkTicks >= 70, `expected >=7.0s corridor sprint away from bus, got ${walkTicks} ticks`);
+  assert.ok(sawVault, "expected K6-clean square guardrail vault when low motion persists during abandon sprint");
+
+  // (b) Rear-bumper wall early-cut into 3-point pullout (c07_sheet.jpg):
+  //     Reverses freely for 0.8s (motion=1.8 -> egoRevMovedOnce=true), then rear hits back wall (motion=0.10) -> cuts 4.0s reverse early!
+  const hostRear = createHost({ matcher: () => 0.0 });
+  hostRear.start("opt_a_toggle_shield", { durationSec: 10.0, egoUnstuckSec: 4.0 });
+  let revTicks = 0;
+  let sawEarlyPullout = false;
+  for (let i = 0; i < 65; i++) {
+    const rollingBack = revTicks >= 1 && revTicks <= 8;
+    const step = hostRear.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      motion: rollingBack ? 1.80 : 0.10,
+      egoSpeed: rollingBack ? 0.25 : 0.02,
+      upperHoodLCR: [0.60, 0.55, 0.62],
+      corridorDepth9: [0.60, 0.60, 0.60, 0.55, 0.55, 0.55, 0.62, 0.62, 0.62],
+      corridorRoad9:  [0.2, 0.3, 0.5, 0.7, 0.8, 0.7, 0.5, 0.3, 0.2],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") revTicks++;
+    if (step.action.tag === "pos:ego_unstuck_pullout") {
+      sawEarlyPullout = true;
+      break;
+    }
+  }
+  assert.ok(sawEarlyPullout && revTicks < 25, `rear-bumper wall hit must cut 4.0s reverse early (<2.5s) into 3-point pullout, got revTicks=${revTicks}, pullout=${sawEarlyPullout}`);
+});
+
+test("Epoch 18 Mid-Run Hotfix #1 (live_t6m40.jpg): Side-fence/curb pin (uL=0.38, uC=0.81, uR=0.86) with passing-truck motion=5.5 & egoSpeed=0.11 fires 2-phase straight-back reverse at ~3.5s", () => {
+  const hostFence = createHost({ matcher: () => 0.0 });
+  hostFence.start("opt_a_toggle_shield", { durationSec: 8.0 });
+  let sawFenceRev = false;
+  let sawStraightPhase = false;
+  for (let i = 0; i < 55; i++) {
+    const step = hostFence.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      motion: (i % 10 < 5) ? 5.5 : 1.8, // passing traffic box trucks keep motion > 1.2!
+      egoSpeed: 0.11, // passing traffic inflates egoSpeed > 0.05!
+      gpsDetected: true,
+      minimapGpsConf: 1.0,
+      minimapNavSteer: -1.0,
+      upperHoodLCR: [0.38 + (i % 2) * 0.005, 0.81, 0.86], // left fender pinned on chain-link fence!
+      corridorDepth9: [0.35, 0.42, 0.65, 0.78, 0.81, 0.84, 0.86, 0.86, 0.85],
+      corridorRoad9:  [0.1,  0.2,  0.5,  0.7,  0.8,  0.85, 0.85, 0.8,  0.7],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      sawFenceRev = true;
+      assert.equal(step.action.l2, 0.85);
+      if (step.action.lx === 0) sawStraightPhase = true;
+      break;
+    }
+  }
+  assert.ok(sawFenceRev && sawStraightPhase, "side-fence pin with passing traffic motion=5.5 & egoSpeed=0.11 MUST fire 2-phase straight-back reverse at ~3.5s!");
+});
+
+test("Pit Stop 18 (#527 e18_end_frame.jpg): Tall 3m solid wall (uC=0.20, vehFrac=0.01) triggers vault at ~2.0s and IMMEDIATELY transitions into pos:railing_uturn_escape (180° turnaround) when vault yields zero clearance!", () => {
+  const hostWall = createHost({ matcher: () => 0.0 });
+  hostWall.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let sawVaultSq = false;
+  let sawUturn = false;
+  let uturnTick = -1;
+  let doneRes = null;
+  for (let i = 0; i < 90; i++) {
+    const step = hostWall.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 0.25, // slight idle sway against concrete wall
+      vehFrac: 0.01,
+      lowerCenterVehFrac: 0.0,
+      upperHoodLCR: [0.22, 0.20, 0.24], // solid 3m tan building wall right in front of nose!
+      corridorDepth9: [0.22, 0.21, 0.20, 0.20, 0.20, 0.20, 0.22, 0.23, 0.24],
+      corridorRoad9:  [0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0],
+    }));
+    assert.equal(step.stop, false, `tall-wall tick ${i} must not stop (${step.stopReason})`);
+    if (step.done) { doneRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `tall-wall tick ${i} (${step.action.tag}) must have 0 K6 masked inputs`);
+    if (step.action.tag === "pos:lock_vault_railing_square") sawVaultSq = true;
+    if (step.action.tag === "pos:railing_uturn_escape") {
+      if (!sawUturn) uturnTick = i;
+      sawUturn = true;
+    }
+  }
+  assert.ok(sawVaultSq, "must attempt square vault at ~2.0s against close wall");
+  assert.ok(sawUturn && uturnTick > 0 && uturnTick <= 45, `must IMMEDIATELY transition to pos:railing_uturn_escape right after failed tall-wall vault (<=4.5s), got uturnTick=${uturnTick}`);
+  assert.ok(doneRes && doneRes.reason === "railing_trap_escaped", `expected railing_trap_escaped, got ${JSON.stringify(doneRes)}`);
+});
+
+test("Pit Stop 19 (#531 e19_c08_gps.jpg): (a) Universal driven-car frozen-hood reverse unpins thin sapling (uL/uC/uR >= 0.65) despite passing-car motion, (b) ghost gpsDetected=true with minimapGpsConf=0.0 does NOT skip set_paynspray_waypoint or steal_car", () => {
+  // (a) Silver minivan pinned on thin roadside sapling: vehicleConfirmedDriven=true, uL=0.70, uC=0.72, uR=0.68, passing car motion=2.4, egoSpeed=0.10 -> fires 2-phase reverse at ~4.0s!
+  const hostSapling = createHost({ matcher: () => 0.0 });
+  hostSapling.start("opt_a_toggle_shield", { durationSec: 9.0, vehicleConfirmedDriven: true });
+  let sawSaplingRev = false;
+  let sawStraightPhase = false;
+  for (let i = 0; i < 65; i++) {
+    const step = hostSapling.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      motion: 2.4, // passing car inflates motion > 1.2!
+      egoSpeed: 0.10, // < 0.16!
+      gpsDetected: false,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.70 + (i % 2) * 0.004, 0.72, 0.68], // ALL >= 0.45 (thin sapling!), frozen within < 0.055!
+      corridorDepth9: [0.70, 0.72, 0.72, 0.72, 0.72, 0.70, 0.68, 0.68, 0.68],
+      corridorRoad9:  [0.6,  0.7,  0.8,  0.8,  0.7,  0.5,  0.3,  0.2,  0.1],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      sawSaplingRev = true;
+      assert.equal(step.action.l2, 0.85);
+      if (step.action.lx === 0) sawStraightPhase = true;
+      break;
+    }
+  }
+  assert.ok(sawSaplingRev && sawStraightPhase, "driven minivan pinned on thin sapling (uC=0.72) with passing-car motion=2.4 MUST fire 2-phase straight-back reverse at ~4.0s!");
+
+  // (b) Ghost legacy gpsDetected=true with native minimapGpsConf=0.0 MUST NOT skip set_paynspray_waypoint!
+  const hostGhost = createHost({ matcher: () => 0.0 });
+  hostGhost.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: true, driveSliceSec: 1.0, maxDriveSlices: 1 });
+  let sawOpenMap = false;
+  for (let i = 0; i < 20; i++) {
+    const step = hostGhost.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      gpsDetected: true, // ghost legacy purple icon/water FP!
+      minimapGpsConf: 0.0, // native 60Hz Mint-Cyan detector confirms NO real route!
+      motion: 0.5,
+    }));
+    if (step.flags.actionMaskStage === "map_waypoint" || String(step.action.tag || "").indexOf("paynspray") >= 0 || String(step.action.tag || "").indexOf("menu_atlas") >= 0) {
+      sawOpenMap = true;
+      break;
+    }
+    if (step.done) break;
+  }
+  assert.ok(sawOpenMap, "ghost gpsDetected=true with minimapGpsConf=0.0 MUST open set_paynspray_waypoint to set a REAL Mint-Cyan GPS!");
+});
+
+test("Epoch 20 Mid-Run Hotfix #1 (live_t5m30.jpg): Swaying palm fronds inflating egoSpeed=0.19 & motion=2.5 while pinned in DISTRIBU corner (uR=0.40, uC=0.68) fires 2-phase straight-back reverse at ~3.5s", () => {
+  const hostPalm = createHost({ matcher: () => 0.0 });
+  hostPalm.start("opt_a_toggle_shield", { durationSec: 8.0 });
+  let sawRev = false;
+  let sawStraight = false;
+  for (let i = 0; i < 55; i++) {
+    const step = hostPalm.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      motion: 2.5,
+      egoSpeed: 0.19, // swaying palm fronds inflate egoSpeed above 0.16 (still < 0.24!)
+      gpsDetected: false,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.70, 0.68 + (i % 2) * 0.005, 0.40], // right corner pinned against building wall!
+      corridorDepth9: [0.70, 0.70, 0.70, 0.68, 0.68, 0.60, 0.45, 0.40, 0.38],
+      corridorRoad9:  [0.2,  0.2,  0.3,  0.3,  0.3,  0.2,  0.1,  0.0,  0.0],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      sawRev = true;
+      assert.equal(step.action.l2, 0.85);
+      if (step.action.lx === 0) sawStraight = true;
+      break;
+    }
+  }
+  assert.ok(sawRev && sawStraight, "DISTRIBU corner pin with swaying-palm egoSpeed=0.19 MUST fire 2-phase straight-back reverse at ~3.5s!");
+});
+
+test("Pit Stop 20 (Epoch 20 c01/c05 audit): (a) bright daytime gameplay (s1=in_vehicle, pauseHi bright bar, NO VI logo) is classified as gameplay and presses options FIRST instead of dpad_up in gameplay, (b) closeHoodForSidePin reverses even when engineRunning=false & vehicleConfirmedDriven=false", () => {
+  // (a) Bright sunlit daytime concrete triggers pauseHi luma bar while s1="in_vehicle" and NO VI logo!
+  //     navigate_menu_atlas MUST classify screen="gameplay" and press `options` FIRST (NEVER `dpad_up` in 3D gameplay!).
+  let pressedOptionsFirst = false;
+  let pressedDpadUpInGameplay = false;
+  const hostDayMap = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (roi, sig) => {
+      if (!sig) return 0.0;
+      const id = String(sig.id || "");
+      // Simulate bright concrete wall triggering left-edge pause highlight bar probe ONLY!
+      if (id.indexOf("pause_hi") >= 0 || id.indexOf("cursor_hi") >= 0 || (roi && roi[0] <= 0.03 && roi[2] <= 0.16 && sig.weights && sig.weights.brightCore >= 0.9)) {
+        return 0.92;
+      }
+      return 0.05; // NO VI logo, NO pause prompt!
+    },
+  });
+  hostDayMap.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", useWallClock: false, maxTotalSec: 3.0 });
+  for (let i = 0; i < 15; i++) {
+    const step = hostDayMap.tick(makeObs({ dt: 0.10, s1: "in_vehicle", motion: 0.2 }));
+    if (step.done) break;
+    const btns = Array.from(step.action.buttons || []);
+    if (btns.indexOf("options") >= 0) { pressedOptionsFirst = true; break; }
+    if (btns.indexOf("dpad_up") >= 0) { pressedDpadUpInGameplay = true; break; }
+  }
+  assert.equal(pressedDpadUpInGameplay, false, "MUST NEVER press dpad_up in 3D daytime gameplay (opens smartphone & skips options!)");
+  assert.ok(pressedOptionsFirst, "bright daytime concrete triggering pauseHi bar while s1=in_vehicle MUST still press options to open Pause Menu!");
+
+  // (b) DISTRIBU corner pin right after hot-reload/state_changed (engineRunning=false, vehicleConfirmedDriven=false, uR=0.39) -> still fires 2-phase reverse at 3.5s!
+  const hostColdPin = createHost({ matcher: () => 0.0 });
+  hostColdPin.start("opt_a_toggle_shield", { durationSec: 8.0, vehicleConfirmedDriven: false });
+  let sawColdRev = false;
+  for (let i = 0; i < 55; i++) {
+    const step = hostColdPin.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: false,
+      modelVersion: "V3.3-FlowWarp",
+      motion: 2.2,
+      egoSpeed: 0.09,
+      gpsDetected: false,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.70, 0.68, 0.39],
+      corridorDepth9: [0.70, 0.70, 0.70, 0.68, 0.68, 0.58, 0.45, 0.39, 0.38],
+      corridorRoad9:  [0.2,  0.2,  0.3,  0.3,  0.3,  0.2,  0.1,  0.0,  0.0],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") { sawColdRev = true; break; }
+  }
+  assert.ok(sawColdRev, "closeHoodForSidePin (uR=0.39) MUST fire 2-phase reverse even when engineRunning=false & vehicleConfirmedDriven=false!");
+});
+
+test("Pit Stop 20b (#537): (a) >=2 consecutive no-GPS slices retry set_paynspray_waypoint with deterministic fallback (useMenuVisualAtlas=false) after atlas abort, (b) >=4 no-GPS slices + >=3 reverses in enclosed yard triggers abandon_stubborn_car", () => {
+  const wpCalls = [];
+  let driveCallNum = 0;
+  const hostYard = createHost({
+    extraScripts: [
+      `registerSkill("set_paynspray_waypoint", function* (_ctx, cfg) {
+         globalThis.__TEST_WP_CALLS__ = globalThis.__TEST_WP_CALLS__ || [];
+         globalThis.__TEST_WP_CALLS__.push({ useMenuVisualAtlas: cfg && cfg.useMenuVisualAtlas });
+         yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:test_wp_retry" };
+         return { ok: false, reason: "pause_map_row_not_locked" };
+       });
+       registerSkill("opt_a_toggle_shield", function* (_ctx, _cfg) {
+         globalThis.__TEST_DRIVE_NUM__ = (globalThis.__TEST_DRIVE_NUM__ || 0) + 1;
+         yield { r2: 0.50, lx: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:corridor_sf_drive" };
+         return {
+           ok: true,
+           reason: "slice_complete",
+           elapsed: 25.0,
+           sliceGpsRatio: 0.0,
+           sliceMovedPhysically: true,
+           vehicleConfirmedDriven: true,
+           sliceLowMotionSec: 2.0,
+           sliceSustainedDriveSec: 12.0,
+           stuckReversesInSlice: 1, // 1 reverse per slice (<2 trapped threshold), 4 slices -> 4 reverses >= 3 yard bailout!
+         };
+       });`,
+    ],
+  });
+  hostYard.start("steal_and_sell_car", {
+    continuous: true,
+    autoMarkPayNSpray: true,
+    driveSliceSec: 25.0,
+    maxDriveSlices: 8,
+  });
+  let sawYardAbandon = false;
+  for (let i = 0; i < 120; i++) {
+    const step = hostYard.tick(makeObs({
+      dt: 0.10,
+      s1: sawYardAbandon ? "on_foot" : "in_vehicle",
+      engineRunning: true,
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") {
+      sawYardAbandon = true;
+      break;
+    }
+  }
+  const recorded = hostYard.sandbox.globalThis.__TEST_WP_CALLS__ || [];
+  assert.ok(recorded.length >= 2, `must retry set_paynspray_waypoint across no-GPS slices, got ${recorded.length} call(s)`);
+  assert.equal(recorded[1].useMenuVisualAtlas, false, `retry #2 after atlas failure must fall back to deterministic rail (useMenuVisualAtlas=false), got ${JSON.stringify(recorded)}`);
+  assert.ok(sawYardAbandon, "4 consecutive no-GPS slices with >=3 total reverses in enclosed fenced yard MUST trigger abandon_stubborn_car!");
+});
+
+test("Epoch 21 Mid-Run Hotfix #1 (live_t2m.jpg 362ft from Pay 'n' Spray): Burnout/FlowWarp egoSpeed=0.28 with low motion=0.25 & r2=0.45 on driven minivan pinned by dumpster/palm (uC=0.76) fires 2-phase reverse at 3.0s", () => {
+  const host362 = createHost({ matcher: () => 0.0 });
+  host362.start("opt_a_toggle_shield", { durationSec: 8.0, vehicleConfirmedDriven: true });
+  let sawRev = false;
+  let sawStraight = false;
+  for (let i = 0; i < 45; i++) {
+    const step = host362.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      motion: 0.25, // physically stopped!
+      egoSpeed: 0.28, // tire smoke / FlowWarp jitter inflates egoSpeed > 0.24!
+      gpsDetected: false,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.75, 0.76, 0.56], // chain-link fence + thin palm tree leaves uL/uC/uR >= 0.56!
+      corridorDepth9: [0.75, 0.75, 0.76, 0.76, 0.76, 0.70, 0.62, 0.56, 0.54],
+      corridorRoad9:  [0.1,  0.1,  0.1,  0.1,  0.1,  0.1,  0.0,  0.0,  0.0], // off-road -> r2 capped at 0.45!
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      sawRev = true;
+      assert.equal(step.action.l2, 0.85);
+      if (step.action.lx === 0) sawStraight = true;
+      break;
+    }
+  }
+  assert.ok(sawRev && sawStraight, "driven minivan at 362ft with motion=0.25, egoSpeed=0.28, r2=0.45 MUST fire 2-phase straight-back reverse at 3.0s!");
+});
+
+test("Pit Stop 21 (#542 + e21_end_frame.jpg): (a) GPS-aligned 3-point pullout steers onto Mint-Cyan route when clear, (b) >=2 failed steals sprint 5.0s K6-clean toward corridorRoad9 asphalt, (c) WANTED_RED_MINIMAP_SIG triggers evade_police_sf on foot (rejecting blind matcher)", () => {
+  // (a) GPS-aligned ego_unstuck_pullout: reverse away from right wall, GPS commands LEFT (-0.85) with clear left uL=0.72 -> pullout MUST steer LEFT (-0.85)!
+  const hostGpsPull = createHost({ matcher: () => 0.0 });
+  hostGpsPull.start("opt_a_toggle_shield", { durationSec: 8.0, egoUnstuckSec: 1.2 });
+  let pullLx = null;
+  for (let i = 0; i < 45; i++) {
+    const step = hostGpsPull.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      motion: 0.10,
+      egoSpeed: 0.02,
+      minimapGpsConf: 0.90,
+      minimapNavSteer: -0.85, // Mint-Cyan route turns LEFT onto road!
+      upperHoodLCR: [0.72, 0.55, 0.25], // right wall close (uR=0.25), left clear (uL=0.72 >= 0.35)!
+      corridorDepth9: [0.72, 0.70, 0.65, 0.58, 0.55, 0.45, 0.35, 0.28, 0.25],
+      corridorRoad9:  [0.8,  0.8,  0.7,  0.5,  0.4,  0.2,  0.1,  0.0,  0.0],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_unstuck_pullout") {
+      pullLx = step.action.lx;
+      break;
+    }
+  }
+  assert.ok(pullLx !== null && pullLx <= -0.80, `GPS-aligned pullout must steer left <= -0.80 toward Mint-Cyan road, got lx=${pullLx}`);
+
+  // (b) 2 failed steals on unboardable dump truck -> 5.0s K6-clean cross sprint steered toward right-side open asphalt!
+  const hostTruck = createHost({
+    extraScripts: [
+      `registerSkill("lock_and_approach_target", function* () {
+         yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mock_dock" };
+         return { ok: true, reason: "target_docked" };
+       });
+       registerSkill("steal_car", function* () {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_steal_fail" };
+         return { ok: false, reason: "steal_not_seated" };
+       });`,
+    ],
+  });
+  hostTruck.start("steal_and_sell_car", { continuous: true, maxSearchAttempts: 3, scanSec: 2.0, useLockAndApproachSkill: true });
+  let walkawaySprintTicks = 0;
+  let sawRoadSteer = false;
+  for (let i = 0; i < 160; i++) {
+    const step = hostTruck.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 2.2,
+      vehFrac: 0.18,
+      lowerCenterVehFrac: 0.10,
+      upperHoodLCR: [0.40, 0.50, 0.85],
+      corridorDepth9: [0.30, 0.35, 0.40, 0.45, 0.50, 0.65, 0.80, 0.88, 0.82],
+      corridorRoad9:  [0.0,  0.0,  0.0,  0.1,  0.2,  0.6,  0.85, 0.95, 0.80],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `dump-truck walkaway tick ${i} must have 0 K6 masks`);
+    if (step.action.tag === "pos:steal_fail_walkaway") {
+      walkawaySprintTicks++;
+      assert.ok(Array.from(step.action.buttons).indexOf("cross") >= 0, "steal_fail_walkaway must sprint with K6-clean cross");
+      if (step.action.lx >= 0.40) sawRoadSteer = true;
+    }
+    if (walkawaySprintTicks >= 48) break;
+  }
+  assert.ok(walkawaySprintTicks >= 48 && sawRoadSteer, `expected >=4.8s K6-clean sprint toward right-side asphalt after 2 failed steals, got ticks=${walkawaySprintTicks}, roadSteer=${sawRoadSteer}`);
+
+  // (c) WANTED_RED_MINIMAP_SIG (e21_end_frame.jpg): triggers evade_police_sf after 3 ticks on crimson red minimap, rejects blind matcher!
+  const redMapCv = (_roi, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? 0.95 : 0.02);
+  const hostWanted = createHost({ matcher: redMapCv });
+  const S = hostWanted.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  const ctxW = { cv: { match: redMapCv }, stepCount: 1 };
+  assert.equal(S.isWantedNow(makeObs({ s1: "on_foot", wantedLevel: 0, isWanted: false }), ctxW), false);
+  ctxW.stepCount = 2;
+  assert.equal(S.isWantedNow(makeObs({ s1: "on_foot", wantedLevel: 0, isWanted: false }), ctxW), false);
+  ctxW.stepCount = 3;
+  assert.equal(S.isWantedNow(makeObs({ s1: "on_foot", wantedLevel: 0, isWanted: false }), ctxW), true, "crimson red minimap across 3 ticks must trigger isWantedNow=true!");
+  const blindCtx = { cv: { match: () => 0.95 }, stepCount: 4 };
+  assert.equal(S.isWantedNow(makeObs({ s1: "on_foot", wantedLevel: 0, isWanted: false }), blindCtx), false, "blind matcher must be rejected!");
+});
+
+test("Epoch 22 Mid-Run Hotfix #1 (live_t2m.jpg 149ft from Pay 'n' Spray): evade_police_sf inside un-ignited stolen truck (!engineRunning, motion=0.10) triggers K6-clean qte_lockpick ignition instead of revving dead engine forever", () => {
+  const hostEvIgn = createHost({ matcher: () => 0.0 });
+  hostEvIgn.start("evade_police_sf", { maxDurationSec: 12.0, causalVehicleLatch: true });
+  let sawIgnitionSweep = false;
+  for (let i = 0; i < 45; i++) {
+    const step = hostEvIgn.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      wantedLevel: 1,
+      isWanted: true,
+      engineRunning: false,
+      motion: 0.10,
+      egoSpeed: 0.02,
+      upperHoodLCR: [0.78, 0.84, 0.27],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.84, 0.84, 0.78, 0.60, 0.35, 0.27],
+      corridorRoad9:  [0.2,  0.3,  0.4,  0.5,  0.5,  0.4,  0.3,  0.1,  0.0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `in-chase ignition tick ${i} (${step.action.tag}) must have 0 K6 masks`);
+    if (String(step.action.tag || "").indexOf("lockpick") >= 0) {
+      sawIgnitionSweep = true;
+      assert.equal(step.flags.actionMaskStage, "qte_lockpick");
+      break;
+    }
+  }
+  assert.ok(sawIgnitionSweep, "evade_police_sf inside un-ignited stolen truck must trigger K6-clean qte_lockpick ignition!");
+
+  // Also test stale engineRunning=true (live Swift!) with motion=0.09 frozen across forward + reverse -> triggers qte_lockpick at ~2.4s inside a 4.0s slice!
+  const hostEvStale = createHost({ matcher: () => 0.0 });
+  hostEvStale.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  let sawStaleIgn = false;
+  for (let i = 0; i < 45; i++) {
+    const step = hostEvStale.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      wantedLevel: 1,
+      isWanted: true,
+      engineRunning: true, // stale true from Swift!
+      motion: 0.09,
+      egoSpeed: 0.21,
+      upperHoodLCR: [0.77, 0.84, 0.31],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.84, 0.84, 0.78, 0.60, 0.35, 0.31],
+      corridorRoad9:  [0.2,  0.3,  0.4,  0.5,  0.5,  0.4,  0.3,  0.1,  0.0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (String(step.action.tag || "").indexOf("lockpick") >= 0) {
+      sawStaleIgn = true;
+      break;
+    }
+  }
+  assert.ok(sawStaleIgn, "evade_police_sf MUST trigger qte_lockpick ignition within 4.0s slice even when Swift reports stale engineRunning=true!");
+});
+
+test("Pit Stop 22 (#548 e22_end_frame.jpg): (a) SWIM_DIVE_R1_DARK_SIG detects dark-water `潛水 R1` (rejecting blind matcher), (b) swim_to_shore_sf exit hysteresis holds >=2.8s before exiting on dark-water flicker, (c) facing vertical seawall (uC<0.35) locks ONE consistent parallel direction (+0.75/-0.75) for 15s + periodic square ladder taps", () => {
+  // (a) Dark-water prompt detection + blind matcher rejection
+  const darkSwimCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_dark_v1" ? 0.94 : 0.03);
+  const hostDark = createHost({ matcher: darkSwimCv });
+  const S = hostDark.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  assert.equal(S.isInWaterNow(makeObs({ s1: "on_foot", vehFrac: 0.0, lowerCenterVehFrac: 0.0, minimapGpsConf: 0.0 }), { cv: { match: darkSwimCv } }), true);
+  assert.equal(S.isInWaterNow(makeObs({ s1: "on_foot", vehFrac: 0.0, lowerCenterVehFrac: 0.0, minimapGpsConf: 0.0 }), { cv: { match: () => 0.94 } }), false, "blind matcher must be rejected");
+
+  // (b) + (c) Exit hysteresis (>=2.8s) + committed 15s seawall-follow direction + square ladder-climb tap
+  const hostWall = createHost({ matcher: () => 0.0 });
+  hostWall.start("swim_to_shore_sf", { maxDurationSec: 20.0 });
+  let wallDirs = new Set();
+  let sawSquareLadder = false;
+  let exitedTooEarly = false;
+  let exitedAfterHysteresis = false;
+  for (let i = 0; i < 120; i++) {
+    // Ticks 0..19: in_water facing vertical corrugated seawall (uC=0.22, uR=0.42 > uL=0.18 -> commits right +0.75)
+    // Ticks 20..39: 2.0s dark-water s1="on_foot" flicker (< 2.8s hysteresis -> MUST NOT exit early!)
+    // Ticks 40..54: back in_water facing wall with flipped uL/uR -> MUST hold SAME committed dir (+0.75)!
+    // Ticks 55..95: sustained dry land s1="on_foot" for >= 2.8s -> cleanly exits `reached_shore`!
+    const onDryFlicker = (i >= 20 && i < 40);
+    const onRealLand = (i >= 55);
+    const s1Now = (onDryFlicker || onRealLand) ? "on_foot" : "in_water";
+    const hoodNow = (i >= 40 && i < 55) ? [0.45, 0.24, 0.18] : [0.18, 0.22, 0.42];
+    const step = hostWall.tick(makeObs({
+      dt: 0.10,
+      s1: s1Now,
+      motion: 0.40,
+      upperHoodLCR: hoodNow,
+      corridorDepth9: [hoodNow[0], hoodNow[0], 0.25, 0.22, hoodNow[1], 0.25, 0.30, hoodNow[2], hoodNow[2]],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) {
+      if (i < 80) exitedTooEarly = true;
+      else exitedAfterHysteresis = (step.result && step.result.reason === "reached_shore");
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `Pit 22 swim tick ${i} must have 0 K6 masks`);
+    if (step.action.tag === "pos:swim_to_shore_wall_follow" && hoodNow[1] < 0.35) {
+      wallDirs.add(Math.sign(step.action.lx));
+      assert.equal(Math.abs(step.action.lx), 0.75);
+    }
+    if (step.action.tag === "pos:swim_to_shore_climb_square") sawSquareLadder = true;
+  }
+  assert.equal(exitedTooEarly, false, "2.0s dark-water s1=on_foot flicker MUST NOT exit swim_to_shore_sf (< 2.8s hysteresis)!");
+  assert.ok(exitedAfterHysteresis, "sustained >=2.8s dry land must exit cleanly with reached_shore!");
+  assert.equal(wallDirs.size, 1, `committed 15s seawall-follow must hold ONE consistent direction without ping-ponging, got dirs=${Array.from(wallDirs)}`);
+  assert.ok(sawSquareLadder, "seawall-follow must periodically tap K6-clean square for seawall ladders");
+
+  // (d) Epoch 23 Mid-Run Hotfix #2 (live_t5m.jpg): Pitch-black corrugated seawall reads high uC=0.75 while face-planting at egoSpeed=0.08 ->
+  //     must trigger committed parallel seawall-follow (`|lx|===0.75`) within ~2.5s to reach adjacent ladder!
+  const hostDarkWall = createHost({ matcher: () => 0.0 });
+  hostDarkWall.start("swim_to_shore_sf", { maxDurationSec: 8.0 });
+  let sawDarkWallGlide = false;
+  for (let i = 0; i < 40; i++) {
+    const step = hostDarkWall.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 0.65,
+      egoSpeed: 0.08,
+      upperHoodLCR: [0.75, 0.75, 0.76], // pitch-black seawall reads uniform 0.75!
+      corridorDepth9: [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.76, 0.76, 0.76],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_wall_follow" && Math.abs(step.action.lx) === 0.75) {
+      sawDarkWallGlide = true;
+      break;
+    }
+  }
+  assert.ok(sawDarkWallGlide, "pitch-black seawall reading uniform uC=0.75 at egoSpeed=0.08 must trigger committed parallel ladder-search glide!");
+});
+
+test("Pit Stop 23 (#554 e23_end_frame.jpg): Wide-open harbor bay (uL/uC/uR >= 0.70 for >= 4.0s) steers toward CLOSER shoreline (lower depth uL=0.72 < uR=0.88), then swims straight (rx===0) without orbiting!", () => {
+  const hostBay = createHost({ matcher: () => 0.0 });
+  hostBay.start("swim_to_shore_sf", { maxDurationSec: 12.0 });
+  let sawBayTurnLeft = false;
+  let sawStraightAfterTurn = false;
+  for (let i = 0; i < 85; i++) {
+    const afterTurnUniform = sawBayTurnLeft && i >= 60;
+    const step = hostBay.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 2.2, // actively swimming in open bay!
+      egoSpeed: 0.25,
+      upperHoodLCR: afterTurnUniform ? [0.84, 0.85, 0.84] : [0.72, 0.92, 0.88],
+      corridorDepth9: afterTurnUniform
+        ? [0.84, 0.84, 0.85, 0.85, 0.85, 0.85, 0.85, 0.84, 0.84]
+        : [0.72, 0.76, 0.82, 0.90, 0.92, 0.91, 0.90, 0.88, 0.88],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_bay_turn") {
+      assert.ok(step.action.lx <= -0.50, `open-bay turn must steer LEFT toward closer shore (uL=0.72 < uR=0.88), got lx=${step.action.lx}`);
+      sawBayTurnLeft = true;
+    } else if (sawBayTurnLeft && step.action.tag === "pos:swim_to_shore_scan") {
+      assert.equal(step.action.rx, 0.0, "after open-bay turn, must swim straight (rx=0) without orbiting in circles!");
+      sawStraightAfterTurn = true;
+      break;
+    }
+  }
+  assert.ok(sawBayTurnLeft, "wide-open harbor bay >=4.0s must turn toward closer shoreline (lower depth side)!");
+  assert.ok(sawStraightAfterTurn, "after 1.6s shore turn, must swim straight instead of spinning in open water!");
+});
+
+test("Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp 90-deg Mint-Cyan GPS intersection apex grip (a) trail-brakes r2=0/l2=0.28 at egoSpeed>=0.38, (b) caps r2<=0.34 at 0.25<=egoSpeed<0.38, (c) preserves full acceleration & ego-stuck detection at egoSpeed<0.25", () => {
+  const host = createHost({ matcher: () => 0.0 });
+  host.start("opt_a_toggle_shield", {
+    durationSec: 6.0,
+    toggles: { corridorSf: true, bumperUnstuck: true, egoStuckRecovery: true },
+  });
+  const sharpRightObs = (egoSpeed, motion) => makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    modelVersion: "V3.3",
+    egoSpeed: egoSpeed,
+    motion: motion,
+    minimapGpsConf: 0.90,
+    minimapNavSteer: 0.80,
+    upperHoodLCR: [0.82, 0.85, 0.84],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.83, 0.82],
+    corridorRoad9: [0.40, 0.55, 0.70, 0.80, 0.85, 0.85, 0.82, 0.78, 0.75],
+  });
+  // (a) High-speed approach (egoSpeed=0.42) -> light trail-brake (r2=0.0, l2=0.28)
+  const stFast = host.tick(sharpRightObs(0.42, 4.5));
+  assert.equal(stFast.flags.lastMaskedInputs.length, 0);
+  assert.equal(stFast.action.r2, 0.0, `sharp 90-deg turn at egoSpeed=0.42 must cut throttle (r2=0), got ${stFast.action.r2}`);
+  assert.ok(Math.abs(stFast.action.l2 - 0.28) < 1e-6, `sharp 90-deg turn at egoSpeed=0.42 must trail-brake l2=0.28, got ${stFast.action.l2}`);
+  assert.ok(stFast.action.lx > 0.15, `must keep steering into right turn during trail-brake, got lx=${stFast.action.lx}`);
+
+  // (b) Mid-speed cornering (egoSpeed=0.30) -> grip throttle cap (r2<=0.34, l2=0)
+  const stMid = host.tick(sharpRightObs(0.30, 3.2));
+  assert.equal(stMid.flags.lastMaskedInputs.length, 0);
+  assert.equal(stMid.action.l2, 0.0, `mid-speed cornering must release brake (l2=0), got ${stMid.action.l2}`);
+  assert.ok(stMid.action.r2 > 0.0 && stMid.action.r2 <= 0.34 + 1e-6, `mid-speed sharp turn must cap r2<=0.34, got ${stMid.action.r2}`);
+
+  // (c) Low-speed exit (egoSpeed=0.14) -> normal drive throttle (> 0.34, l2=0) so ego-stuck & exit accel stay intact
+  const stSlow = host.tick(sharpRightObs(0.14, 1.8));
+  assert.equal(stSlow.flags.lastMaskedInputs.length, 0);
+  assert.equal(stSlow.action.l2, 0.0);
+  assert.ok(stSlow.action.r2 > 0.40, `low-speed exit must restore normal throttle (>0.40), got ${stSlow.action.r2}`);
 });
 
 // ---------------------------------------------------------------------------

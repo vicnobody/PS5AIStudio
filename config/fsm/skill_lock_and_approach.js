@@ -848,7 +848,8 @@
         // Pit Stop 6 Fix: Also accumulate balcony/railing frozen timer across `acquire_target` <-> `approach_flank`
         // flickers when pushing forward (`walkLy <= -0.35`) with frozen `upperHoodLCR` and small `vehFrac < 0.14`!
         const acqVehFrac = Number((ctx.obs && ctx.obs.vehFrac) || 0);
-        if (walkLy <= -0.35 && acqVehFrac < 0.14 && acquireUnstickLeftSec <= 0.0) {
+        const tryingToClearWall = walkLy <= -0.35 || (corridor.hood[1] < 0.30 && acqVehFrac < 0.04);
+        if (tryingToClearWall && acqVehFrac < 0.14 && acquireUnstickLeftSec <= 0.0) {
           const auL = corridor.hood[0];
           const auC = corridor.hood[1];
           const auR = corridor.hood[2];
@@ -862,11 +863,15 @@
               frozenApproachSec = 0.0;
             } else {
               frozenApproachSec += dt;
-              if (frozenApproachSec >= 4.5) {
+              const tallWallNosePin = auC < 0.30 && acqVehFrac < 0.04;
+              const needFrozenWallSec = tallWallNosePin ? 2.0 : 4.5;
+              if (frozenApproachSec >= needFrozenWallSec) {
                 frozenApproachSec = 0.0;
                 approachHoodAnchor = null;
                 railingVaultAttempts++;
+                let vaultFailedTallWall = false;
                 if (railingVaultAttempts === 1) {
+                  const preVaultHood = [auL, auC, auR];
                   let vt = 0.0;
                   while (vt < 0.18 && totalElapsed < o.timeoutSec) {
                     yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:lock_vault_railing_square" };
@@ -882,13 +887,28 @@
                     totalElapsed += vdt;
                   }
                   vt = 0.0;
+                  let postVaultMoved = false;
+                  let lastVaultC = preVaultHood[1];
                   while (vt < 0.85 && totalElapsed < o.timeoutSec) {
                     yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
                     const vdt = stepDt(ctx.obs);
                     vt += vdt;
                     totalElapsed += vdt;
+                    const vObs = ctx.obs || {};
+                    const vHood = Array.isArray(vObs.upperHoodLCR) && vObs.upperHoodLCR.length >= 3 ? vObs.upperHoodLCR : preVaultHood;
+                    lastVaultC = Number(vHood[1]);
+                    const vDrift = (Math.abs(Number(vHood[0]) - preVaultHood[0]) + Math.abs(lastVaultC - preVaultHood[1]) + Math.abs(Number(vHood[2]) - preVaultHood[2])) / 3.0;
+                    if (Number(vObs.motion || 0) >= 1.5 || vDrift >= 0.09 || lastVaultC >= preVaultHood[1] + 0.12) {
+                      postVaultMoved = true;
+                    }
                   }
-                } else {
+                  // Pit Stop 18 (#527 e18_end_frame.jpg): If vaulting a tall 3m solid wall (uC < 0.35) yields no clearance/progress,
+                  // immediately transition to pos:railing_uturn_escape (180° turnaround) instead of waiting another 4.5s!
+                  if (!postVaultMoved && (preVaultHood[1] < 0.35 || lastVaultC < 0.35)) {
+                    vaultFailedTallWall = true;
+                  }
+                }
+                if (railingVaultAttempts >= 2 || vaultFailedTallWall) {
                   const escSign = (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0;
                   let bt = 0.0;
                   while (bt < 3.50 && totalElapsed < o.timeoutSec) {
@@ -1052,11 +1072,15 @@
               frozenApproachSec = 0.0;
             } else {
               frozenApproachSec += dt;
-              if (frozenApproachSec >= 4.5) {
+              const tallWallApproachPin = uCNow < 0.30 && Number((ctx.obs && ctx.obs.vehFrac) || 0) < 0.04;
+              const needFrozenAppSec = tallWallApproachPin ? 2.0 : 4.5;
+              if (frozenApproachSec >= needFrozenAppSec) {
                 frozenApproachSec = 0.0;
                 approachHoodAnchor = null;
                 railingVaultAttempts++;
+                let vaultFailedTallWallApp = false;
                 if (railingVaultAttempts === 1) {
+                  const preVaultHoodApp = [uLNow, uCNow, uRNow];
                   // Attempt #1: K6-clean □ square vault + ✕ cross climb pulse over waist-high railing / fence / hedge!
                   let vt = 0.0;
                   while (vt < 0.18 && totalElapsed < o.timeoutSec) {
@@ -1073,14 +1097,27 @@
                     totalElapsed += vdt;
                   }
                   vt = 0.0;
+                  let postVaultMovedApp = false;
+                  let lastVaultCApp = preVaultHoodApp[1];
                   while (vt < 0.85 && totalElapsed < o.timeoutSec) {
                     yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
                     const vdt = stepDt(ctx.obs);
                     vt += vdt;
                     totalElapsed += vdt;
+                    const vObs = ctx.obs || {};
+                    const vHood = Array.isArray(vObs.upperHoodLCR) && vObs.upperHoodLCR.length >= 3 ? vObs.upperHoodLCR : preVaultHoodApp;
+                    lastVaultCApp = Number(vHood[1]);
+                    const vDrift = (Math.abs(Number(vHood[0]) - preVaultHoodApp[0]) + Math.abs(lastVaultCApp - preVaultHoodApp[1]) + Math.abs(Number(vHood[2]) - preVaultHoodApp[2])) / 3.0;
+                    if (Number(vObs.motion || 0) >= 1.5 || vDrift >= 0.09 || lastVaultCApp >= preVaultHoodApp[1] + 0.12) {
+                      postVaultMovedApp = true;
+                    }
                   }
-                } else {
-                  // Attempt #2+: Unclimbable balcony railing -> mandatory 3.5s 180° U-Turn Backout ignoring distant vehDet!
+                  if (!postVaultMovedApp && (preVaultHoodApp[1] < 0.35 || lastVaultCApp < 0.35)) {
+                    vaultFailedTallWallApp = true;
+                  }
+                }
+                if (railingVaultAttempts >= 2 || vaultFailedTallWallApp) {
+                  // Unclimbable balcony railing OR tall 3m wall vault failure -> mandatory 3.5s 180° U-Turn Backout!
                   const escSign = (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0;
                   let bt = 0.0;
                   while (bt < 3.50 && totalElapsed < o.timeoutSec) {

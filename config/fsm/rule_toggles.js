@@ -629,10 +629,27 @@
       ? clamp(1.0 - 0.34 * Math.min(Math.abs(xStar), 1.0), 0.55, 0.85)
       : (1.0 - 0.15 * Math.min(Math.abs(xStar), 1.0));
     let r2 = clamp(corridorCruiseR2 * depthSpeedFactor * turnFactor, 0.20, 1.0);
-    // Pit Stop 13b (#498 1c): Safe Speed Cap Off-Road / Near Obstacle (`r2 <= 0.45`) so off-road pole impacts are never lethal!
+    // Pit Stop 13b (#498 1b): Safe Speed Cap Off-Road / Near Obstacle (`r2 <= 0.45`) so off-road pole impacts are never lethal!
     const offRoadNow = (hasRoad9 && maxRoad9 < 0.20) || (Number.isFinite(roadFracVal) && roadFracVal > 0.0 && roadFracVal < 0.20);
     if (offRoadNow || dChosen < 0.42) {
       r2 = Math.min(r2, 0.45);
+    }
+
+    // Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp-Intersection Apex Grip Control!
+    // Scrubs high entry speed before a 90-deg Mint-Cyan GPS turn (`minimapGpsConf >= 0.45 && |navSteer| >= 0.60`)
+    // via light trail-brake (`egoSpeed >= 0.38`) and mid-speed apex throttle cap (`0.25 <= egoSpeed < 0.38`)
+    // so the car carves into the Pay 'n' Spray side street without fishtailing 180 degrees!
+    let l2 = 0;
+    const rawMinimapSteer = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+      ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+      : null;
+    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.60) {
+      if (egoSpeed >= 0.38) {
+        r2 = 0.0;
+        l2 = 0.28;
+      } else if (egoSpeed >= 0.25) {
+        r2 = Math.min(r2, 0.34);
+      }
     }
 
     return {
@@ -641,7 +658,7 @@
       rx: 0,
       ry: 0,
       r2: r2,
-      l2: 0,
+      l2: l2,
       buttons: [],
       stage: "driving",
     };

@@ -368,10 +368,14 @@
     let wallWedgeTimer = 0;
     let egoUnstuckLeftSec = 0;
     let egoUnstuckElapsedSec = 0;
+    let egoRevBlockedSec = 0;
+    let egoRevMovedOnce = false;
     let egoUnstuckCooldownSec = 0;
     let egoUnstuckSteer = 0.45;
     let unstuckElapsedSec = 0;
     let hoodBlockedPinSec = 0;
+    let sidePinAnchor = null;
+    let sidePinFrozenSec = 0;
     let unstuckPulloutLeftSec = 0;
     let unstuckPulloutSteer = 0;
     let repeatStuckStreak = 0;
@@ -435,7 +439,12 @@
         }
       }
 
-      const gpsActiveNow = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      // Pit Stop 19 (#531): Trust Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.35`) whenever reported;
+      // fall back to legacy `obs.gpsDetected` ONLY when `minimapGpsConf` is omitted (legacy synthetic tests).
+      const hasMinimapConfField = obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf));
+      const gpsActiveNow = hasMinimapConfField
+        ? (Number(obs.minimapGpsConf) >= 0.35)
+        : Boolean(obs.gpsDetected);
       if (gpsActiveNow) {
         everSawGps = true;
         gpsClearedSec = 0;
@@ -1077,6 +1086,8 @@
         if (!inDrivingContext) {
           egoUnstuckLeftSec = 0;
           egoUnstuckElapsedSec = 0;
+          egoRevBlockedSec = 0;
+          egoRevMovedOnce = false;
           unstuckPulloutLeftSec = 0;
           egoStuckTimer = 0;
           wallWedgeTimer = 0;
@@ -1090,16 +1101,39 @@
           emergencyShieldActive = true;
           egoUnstuckElapsedSec += dt;
           egoUnstuckLeftSec -= dt;
-          if (egoUnstuckLeftSec <= 0) {
+          // Pit Stop 17 (c07_sheet.jpg): Rear-Bumper Wall Early-Cut into 3-Point Pullout!
+          // Once reverse has actually rolled backward (`egoRevMovedOnce`), if rear bumper hits a back wall
+          // (`motion < 0.35 && egoSpeed < 0.08` for >= 0.70s) while front is clear (`uC >= 0.30`), cut early into pullout!
+          if (motion >= 0.75 || egoInfo.egoSpeed >= 0.12) {
+            egoRevMovedOnce = true;
+            egoRevBlockedSec = 0;
+          } else if (egoRevMovedOnce && !inStraightBackPhase && motion < 0.35 && egoInfo.egoSpeed < 0.08 && uC >= 0.30) {
+            egoRevBlockedSec += dt;
+          } else {
+            egoRevBlockedSec = 0;
+          }
+          const rearWallHitCut = egoRevMovedOnce && (egoRevBlockedSec + 1e-6) >= 0.70;
+          if (egoUnstuckLeftSec <= 0 || rearWallHitCut) {
             egoUnstuckLeftSec = 0;
             egoUnstuckElapsedSec = 0;
+            egoRevBlockedSec = 0;
+            egoRevMovedOnce = false;
             egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
             stuckThrottleSec = 0;
             wallWedgeTimer = 0;
             hoodBlockedPinSec = 0;
-            // Start committed opposite-lock forward pull-out to complete a true 3-point turn out of tight garages!
-            unstuckPulloutSteer = clamp(-egoUnstuckSteer * 0.85, -0.85, 0.85);
-            unstuckPulloutLeftSec = repeatStuckStreak >= 2 ? 1.15 : 0.85;
+            // Start committed forward pull-out: Pit Stop 21 (#542 e21_c02_362ft.jpg) — align nose with
+            // active Mint-Cyan Pay 'n' Spray GPS when gpsSideClear >= 0.35, else opposite-lock 3-point turn!
+            const gpsPullConf = Number(obs.minimapGpsConf) || 0;
+            const gpsPullNav = Number(obs.minimapNavSteer) || 0;
+            const gpsPullSign = gpsPullNav >= 0 ? 1 : -1;
+            const gpsSideClear = gpsPullSign > 0 ? uR : uL;
+            if (gpsPullConf >= 0.45 && Math.abs(gpsPullNav) >= 0.25 && gpsSideClear >= 0.35) {
+              unstuckPulloutSteer = clamp(gpsPullSign * 0.85, -0.85, 0.85);
+            } else {
+              unstuckPulloutSteer = clamp(-egoUnstuckSteer * 0.85, -0.85, 0.85);
+            }
+            unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.15 : 0.85);
           }
         }
       } else if (unstuckPulloutLeftSec > 0) {
@@ -1727,11 +1761,55 @@
         motionMax: wallWedgeMotionMax,
       });
       const triggeredSustainedHoodPin = hoodBlockedPinSec >= 1.5;
-      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin) {
+      // Epoch 18 Mid-Run Hotfix #1 (live_t6m40.jpg) + Pit Stop 19 (#531 e19_c08_gps.jpg):
+      // Passing-Traffic-Immune Frozen-Hood Reverse:
+      // 1) Side-fence/curb pin (`min(uL,uR)<0.45 || uC<0.45`): drift < 0.065 for >= 3.5s -> 2-phase reverse!
+      // 2) Universal Driven-Car thin-sapling/bollard pin (`vehicleConfirmedDriven === true`, even with high uL/uC/uR >= 0.45!):
+      //    drift < 0.055 for >= 4.0s while pressing `r2 >= 0.45 && l2 < 0.15 && egoSpeed < 0.16` -> 2-phase reverse!
+      const closeHoodForSidePin = Math.min(uL, uR) < 0.45 || uC < 0.45;
+      // Pit Stop 20 (DISTRIBU corner) + Epoch 21 Mid-Run Hotfix #1 (live_t2m.jpg 362ft from Pay 'n' Spray!):
+      // 1) Passing-traffic / swaying-palm pin (motion >= 1.2): requires egoSpeed < 0.24.
+      // 2) Tire-burnout / FlowWarp-jitter low-motion pin (motion < 1.2 while pressing r2 >= 0.35):
+      //    IGNORE noisy egoSpeed completely (burnout smoke inflated egoSpeed=0.276 while motion=0.25 & hood frozen 55s!)
+      //    and fire 2-phase straight-back reverse at 3.0s! (Safe vs open-road dead-engine hotwire because it requires
+      //    closeHoodForSidePin || vehicleConfirmedDriven!)
+      const lowMotionBurnoutPin = motion < 1.2 && act.r2 >= 0.35;
+      const sideFencePinCond = Boolean(
+        !isActiveReverseNow &&
+        !suppressGarageBayReverse &&
+        inDrivingContext &&
+        Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
+        act.l2 < 0.15 &&
+        (lowMotionBurnoutPin || (act.r2 >= 0.45 && egoInfo.egoSpeed < 0.24)) &&
+        (closeHoodForSidePin || vehicleConfirmedDriven)
+      );
+      const sidePinDriftThresh = closeHoodForSidePin ? 0.065 : 0.055;
+      const sidePinNeedSec = lowMotionBurnoutPin ? 3.0 : (closeHoodForSidePin ? 3.5 : 4.0);
+      if (sideFencePinCond) {
+        if (!sidePinAnchor) {
+          sidePinAnchor = [uL, uC, uR];
+          sidePinFrozenSec = dt;
+        } else {
+          const spDrift = (Math.abs(uL - sidePinAnchor[0]) + Math.abs(uC - sidePinAnchor[1]) + Math.abs(uR - sidePinAnchor[2])) / 3.0;
+          if (spDrift >= sidePinDriftThresh) {
+            sidePinAnchor = [uL, uC, uR];
+            sidePinFrozenSec = 0;
+          } else {
+            sidePinFrozenSec += dt;
+          }
+        }
+      } else {
+        sidePinAnchor = null;
+        sidePinFrozenSec = 0;
+      }
+      const triggeredSideFencePin = (sidePinFrozenSec + 1e-6) >= sidePinNeedSec;
+      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredSideFencePin) {
         if (wallWedgeCond) wallWedgeTimer += dt;
-        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin) {
+        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredSideFencePin) {
           treeCanopyPinSec = 0;
           hoodBlockedPinSec = 0;
+          sidePinAnchor = null;
+          sidePinFrozenSec = 0;
           if (egoStuckRecoveryOn || toggles.bumperUnstuck) {
             repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
             sinceLastStuckSec = 0;

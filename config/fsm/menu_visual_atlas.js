@@ -392,6 +392,7 @@
       remWpSc >= 0.58
     );
 
+    const is3dGameplayS1 = s1 === "in_vehicle" || s1 === "on_foot" || s1 === "in_water";
     if (hasPauseGameForbidden) {
       screen = "pause_game_submenu";
       screenTitleZh = "暫停選單 → 遊戲 (含禁區儲存遊戲防護)";
@@ -401,7 +402,7 @@
     } else if (isMapVisual) {
       screen = "map_collapsed_rail";
       screenTitleZh = "全螢幕地圖 → 左側分類圖示列";
-    } else if (hasViLogo || pauseHi.valid || pausePromptSc >= 0.66 || s1 === "menu") {
+    } else if (hasViLogo || pausePromptSc >= 0.66 || s1 === "menu" || (pauseHi.valid && !is3dGameplayS1)) {
       screen = "pause_menu";
       screenTitleZh = "暫停主選單";
     }

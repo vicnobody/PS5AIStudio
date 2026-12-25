@@ -33,19 +33,25 @@
     return Boolean(obs && obs.s1 === "in_vehicle");
   }
 
-  function hasActiveGpsRoute(obs, minConf) {
+  // Pit Stop 19 (#531): Real Native 60Hz Mint-Cyan GPS check.
+  // When `obs.minimapGpsConf` is reported (always present on live Swift `:8766`), require `minimapGpsConf >= th`
+  // so noisy legacy `obs.gpsDetected === true` on purple shop icons / harbor water NEVER skips Pay 'n' Spray waypoint
+  // or false-latches "in_vehicle" on foot! Fall back to `obs.gpsDetected === true` ONLY when `minimapGpsConf` is omitted.
+  function hasRealGps(obs, minConf) {
     if (!obs || typeof obs !== "object") return false;
-    const th = (minConf !== undefined && Number.isFinite(Number(minConf))) ? Number(minConf) : 0.25;
-    return obs.gpsDetected === true || (Number(obs.minimapGpsConf) || 0) >= th;
+    const th = (minConf !== undefined && Number.isFinite(Number(minConf))) ? Number(minConf) : 0.35;
+    if (obs.minimapGpsConf !== undefined && obs.minimapGpsConf !== null && Number.isFinite(Number(obs.minimapGpsConf))) {
+      return Number(obs.minimapGpsConf) >= th;
+    }
+    return obs.gpsDetected === true;
+  }
+
+  function hasActiveGpsRoute(obs, minConf) {
+    return hasRealGps(obs, minConf !== undefined ? minConf : 0.35);
   }
 
   function hasVerifiedPurpleGpsRoute(obs, minConf) {
-    if (!obs || typeof obs !== "object") return false;
-    const th = (minConf !== undefined && Number.isFinite(Number(minConf))) ? Number(minConf) : 0.25;
-    // Round 4 (#334): GTA VI player-set destinations (`設定目的地 ✕`) draw a bright CYAN GPS line
-    // (`obs.gpsDetected === true` while purple `minimapGpsConf` stays `0.00`). Accept either cyan OR purple GPS
-    // so Attempt #1 succeeds cleanly without re-opening the Map on Attempt #2 and toggling `移除目的地 ✕`!
-    return obs.gpsDetected === true || (Number(obs.minimapGpsConf) || 0) >= th;
+    return hasRealGps(obs, minConf !== undefined ? minConf : 0.35);
   }
 
   function getToggles(cfg) {
@@ -1566,7 +1572,7 @@
 
     function hasCredibleVehicleGps(obs) {
       if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
-      const gpsRaw = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      const gpsRaw = hasRealGps(obs, 0.35);
       if (!gpsRaw) return false;
       // Reject cyan water pool / shop icon false-positive GPS when on foot with 0% vehicle pixels!
       if (obs.s1 === "on_foot") {
@@ -1726,12 +1732,14 @@
             const hasVehSeg = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
               obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0;
             const clearlyNoVehicleAround = hasVehSeg && Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08;
-            // Cyan minimap pool / shop icon guard (Epoch 5 c04_12s fix!):
-            // NEVER let `obs.gpsDetected === true` declare "in vehicle" while s1 === "on_foot" AND semseg confirms 0% vehicle pixels!
+            // Cyan minimap pool / shop icon guard (Epoch 5 c04_12s + Pit Stop 19 #531):
+            // NEVER let legacy `obs.gpsDetected` (when minimapGpsConf < 0.35) or standing outside a car door on foot
+            // falsely declare "in vehicle" and skip steal_car!
+            const realGpsHere = hasRealGps(obs, 0.35);
             if (
               obs.s1 !== "menu" &&
               !clearlyNoVehicleAround &&
-              (Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35)
+              realGpsHere
             ) {
               causalVehicleLatched = true;
               return true;
@@ -1875,7 +1883,8 @@
                     }
                   }
                 }
-                if (confirmedInVehicleDuringSearch(ctx.obs, 0)) {
+                const dockedOnFootAtDoor = Boolean(lockRes && lockRes.ok && lockRes.reason !== "already_in_vehicle" && ctx.obs.s1 === "on_foot");
+                if (!dockedOnFootAtDoor && confirmedInVehicleDuringSearch(ctx.obs, 0)) {
                   summary.alreadyInVehicle = true;
                   break;
                 }
@@ -2053,7 +2062,8 @@
               (Number(ctx.obs && ctx.obs.lowerCenterVehFrac) || 0) < 0.14 &&
               !isTopdownHotwireActive(ctx)
             );
-            if (!confirmedInVehicleDuringSearch(ctx.obs, 0) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive) {
+            const justDockedOnFoot = Boolean(summary.lastNearDoorReason === "target_docked" && ctx.obs.s1 === "on_foot");
+            if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive) {
               const vehicleConfirmed = Boolean(
                 useAssumeAtDoor ||
                 summary.lastCarSpotReason ||
@@ -2115,9 +2125,39 @@
                     bo += stepDt(ctx.obs);
                   }
                   let wa = 0;
-                  while (wa < 3.0 && ctx.obs.s1 === "on_foot") {
+                  while (wa < 5.0 && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
-                    yield { lx: 0.75 * walkSign, ly: -0.95, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_walkaway" };
+                    // Pit Stop 21 (#542 e21_end_frame.jpg): 5.0s K6-clean corridor sprint (`cross`) toward open asphalt
+                    // so Jason leaves unboardable construction dump trucks / yards and reaches street traffic!
+                    const d9w = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
+                      ? ctx.obs.corridorDepth9
+                      : null;
+                    const r9w = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
+                      ? ctx.obs.corridorRoad9
+                      : null;
+                    let sprintLx = 0.75 * walkSign;
+                    let sprintRx = 0.45 * walkSign;
+                    if (d9w) {
+                      let bestSc = -1;
+                      let bestBi = 4;
+                      for (let bi = 0; bi < 9; bi++) {
+                        const sc = (Number(d9w[bi]) || 0) * 0.45 + (r9w ? (Number(r9w[bi]) || 0) * 0.55 : 0);
+                        if (sc > bestSc) { bestSc = sc; bestBi = bi; }
+                      }
+                      sprintLx = Math.max(-0.85, Math.min(0.85, (bestBi - 4) * 0.22));
+                      sprintRx = Math.max(-0.45, Math.min(0.45, sprintLx * 0.50));
+                    }
+                    yield {
+                      lx: Number(sprintLx.toFixed(3)),
+                      ly: -0.95,
+                      rx: Number(sprintRx.toFixed(3)),
+                      ry: 0,
+                      r2: 0,
+                      l2: 0,
+                      buttons: ["cross"],
+                      stage: "on_foot",
+                      tag: "pos:steal_fail_walkaway",
+                    };
                     wa += stepDt(ctx.obs);
                   }
                 }
@@ -2227,6 +2267,8 @@
           if (gpsNow) causalVehicleLatched = true;
           return Boolean(causalVehicleLatched || ctx.obs.s1 === "in_vehicle" || gpsNow);
         };
+        let waypointAttemptsInVeh = 0;
+        let atlasFailedInVeh = false;
         if (wantAutoMark && !globalShadow && !wantedBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && effInVehNow()) {
           if (hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf)) {
             summary.payNSprayMarked = true;
@@ -2234,6 +2276,7 @@
             causalVehicleLatched = true;
           } else {
             cycleYielded = true;
+            waypointAttemptsInVeh++;
             const wpRes = yield* ctx.call("set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
@@ -2244,8 +2287,9 @@
               waypointFailCooldownSec = 0;
               if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
             } else {
-              // #435 Fix c: 40s cooldown after pause_map_row_not_locked / waypoint fail so we NEVER burn 33s retrying Pause Menu!
-              waypointFailCooldownSec = 40.0;
+              // #435 Fix c + Pit Stop 20 (#537): 45s cooldown + flip to deterministic rail fallback on next retry!
+              atlasFailedInVeh = true;
+              waypointFailCooldownSec = 45.0;
             }
           }
         }
@@ -2258,6 +2302,8 @@
         let failedIgnitionAttempts = 0;
         let consecutiveFrozenSlices = 0;
         let consecutiveTrappedSlices = 0;
+        let noGpsSlicesInVeh = 0;
+        let noGpsReversesInVeh = 0;
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
           if (ctx.flags && ctx.flags.k3NeedsHotwire) {
             cycleYielded = true;
@@ -2319,6 +2365,10 @@
             failedIgnitionAttempts = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
+            noGpsSlicesInVeh = 0;
+            noGpsReversesInVeh = 0;
+            waypointAttemptsInVeh = 0;
+            atlasFailedInVeh = false;
             if (driveRes.reason === "false_in_vehicle_on_foot" && !globalShadow) {
               // #435 Fix b: walk decisively off the shiny glass bridge / patio toward the street (K6-clean on_foot!)
               const hoodOff = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
@@ -2354,14 +2404,29 @@
             ? Math.max(0, Number(driveRes.nonVehicleSec))
             : 0;
 
-          // Post-Ignition / Missing-GPS Pay 'n' Spray Re-Lock (Epoch 4 c03_86s/c04 fix!):
-          // If we drove a full moving slice (>= 8s) with <25% GPS active AND did NOT just arrive from a strong-GPS slice
-          // (>= 50% GPS -> <=50m Pay 'n' Spray arrival!), re-lock the nearest Pay 'n' Spray waypoint!
+          // Post-Ignition / Missing-GPS Pay 'n' Spray Re-Lock (Epoch 4 + Pit Stop 20 #537):
+          // Whenever minimapGpsConf < 0.35 persists across >= 2 consecutive driving slices (40s without real GPS),
+          // retry set_paynspray_waypoint (45s cooldown, up to 5 attempts/vehicle; falling back cleanly to the
+          // deterministic MAP_CAT5_VEHICLES_RAIL_SIG path if useMenuVisualAtlas aborted once!).
           const curGpsRatio = (driveRes && Number.isFinite(Number(driveRes.sliceGpsRatio))) ? Number(driveRes.sliceGpsRatio) : 0;
+          const revCountSlicePre = (driveRes && Number(driveRes.stuckReversesInSlice)) ? Number(driveRes.stuckReversesInSlice) : 0;
+          if (driveRes && driveRes.reason === "slice_complete" && Number(driveRes.elapsed) >= 5.0) {
+            if (curGpsRatio < 0.25) {
+              noGpsSlicesInVeh++;
+              noGpsReversesInVeh += revCountSlicePre;
+            } else if (curGpsRatio >= 0.35) {
+              noGpsSlicesInVeh = 0;
+              noGpsReversesInVeh = 0;
+            }
+          }
           const wantedMidDrive = Boolean(
             globalThis.__FSM_SURVIVAL_SF__ &&
             typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
             globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)
+          );
+          const needNoGpsRelock = Boolean(
+            noGpsSlicesInVeh >= 2 ||
+            ((driveRes && (driveRes.sliceMovedPhysically || vehicleConfirmedDriven)) && sinceLastWaypointSec >= 35.0)
           );
           if (
             wantAutoMark &&
@@ -2370,17 +2435,19 @@
             driveRes &&
             driveRes.reason === "slice_complete" &&
             Number(driveRes.elapsed) >= 8.0 &&
-            (driveRes.sliceMovedPhysically || vehicleConfirmedDriven) &&
+            needNoGpsRelock &&
             curGpsRatio < 0.25 &&
             !prevSliceHadStrongGps &&
-            sinceLastWaypointSec >= 35.0 &&
             waypointFailCooldownSec <= 0 &&
+            waypointAttemptsInVeh < 5 &&
             ctx.obs.s1 !== "menu"
           ) {
             cycleYielded = true;
+            waypointAttemptsInVeh++;
             const reWp = yield* ctx.call("set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: 0.40,
               branchIndex: payNSprayBranchIndex,
+              useMenuVisualAtlas: !atlasFailedInVeh,
             }));
             sinceLastWaypointSec = 0;
             if (reWp && reWp.ok) {
@@ -2388,8 +2455,12 @@
               causalVehicleLatched = true;
               prevSliceHadStrongGps = true;
               waypointFailCooldownSec = 0;
+              noGpsSlicesInVeh = 0;
+              noGpsReversesInVeh = 0;
+              atlasFailedInVeh = false;
             } else {
-              waypointFailCooldownSec = 40.0;
+              atlasFailedInVeh = true;
+              waypointFailCooldownSec = 45.0;
             }
           } else if (driveRes && driveRes.reason === "slice_complete" && Number(driveRes.elapsed) >= 5.0) {
             prevSliceHadStrongGps = curGpsRatio >= 0.50;
@@ -2426,7 +2497,7 @@
           if (driveRes && driveRes.reason === "vehicle_trapped_zero_motion") {
             consecutiveTrappedSlices = Math.max(consecutiveTrappedSlices, 2);
           } else if (isTrappedHighCenteredSlice) {
-            consecutiveTrappedSlices += (revCountSlice >= 3 ? 2 : 1);
+            consecutiveTrappedSlices += (revCountSlice >= 3 && sustainedDriveSlice < 2.0 ? 2 : 1);
           } else if (driveRes && driveRes.reason === "slice_complete" && revCountSlice === 0 && (sliceLowRatio < 0.35 || sustainedDriveSlice >= 4.5)) {
             consecutiveTrappedSlices = 0;
           }
@@ -2463,14 +2534,10 @@
             }
           }
 
-          // #427 Fix 3 + Epoch 16 Mid-Run Hotfix #1 + Pit Stop 16 (#515):
-          // Escape stubborn un-ignitable OR high-centered trapped car:
-          // - Top-down camera on trapped bus can read s1="on_foot" while minimapGpsConf>=0.35 (still seated!).
-          // - Driver door blocked by guardrail requires up to 3 clean triangle presses (0.30s hold + 2.50s slide-to-passenger-door wait)
-          //   and MUST NOT treat exit as complete while s1==="in_vehicle" || minimapGpsConf >= 0.35!
-          // - Once truly on foot, sprint (K6-clean `cross`) AWAY along clearest depth/road corridor for 4.5s so
-          //   lock_and_approach_target does NOT immediately re-enter the same abandoned bus!
-          if (!globalShadow && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2)) {
+          // #427 Fix 3 + Epoch 16 Mid-Run Hotfix #1 + Pit Stop 16 (#515) + Pit Stop 20 (#537) + Pit Stop 21 (never abandon rolling car on road!):
+          const boxedInFencedYard = noGpsSlicesInVeh >= 4 && noGpsReversesInVeh >= 3;
+          const currentlyRollingFreely = Number(ctx.obs && ctx.obs.egoSpeed) >= 0.25 && Number(ctx.obs && ctx.obs.motion) >= 2.0;
+          if (!globalShadow && !currentlyRollingFreely && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
             summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
             const stillSeatedInVeh = () =>
               ctx.obs.s1 === "in_vehicle" || Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
@@ -2492,8 +2559,28 @@
             }
             const gpsSeatedNow = () => Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
             if (!gpsSeatedNow() && ctx.obs.s1 !== "menu") {
+              // Pit Stop 17 (#521): 180° K6-clean camera turn away (`rx=0.45` x 2.2s = 0 K6 masks in on_foot)
+              // followed by 7.5s open-corridor sprint (`cross`) + auto-vault (`square` in qte_mash_square) over low guardrails!
+              let turnT = 0;
+              while (turnT < 2.20 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
+                cycleYielded = true;
+                yield {
+                  lx: 0.30,
+                  ly: -0.65,
+                  rx: 0.45,
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [],
+                  stage: "on_foot",
+                  tag: "pos:abandon_stubborn_car_turn",
+                };
+                turnT += stepDt(ctx.obs);
+              }
               let abT = 0;
-              while (abT < 4.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
+              let railBlockedSec = 0;
+              let vaultCooldownSec = 0;
+              while (abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
                 cycleYielded = true;
                 const d9 = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
                   ? ctx.obs.corridorDepth9
@@ -2504,6 +2591,36 @@
                 const hood = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                   ? ctx.obs.upperHoodLCR
                   : [0.5, 0.5, 0.5];
+                const curMotion = Number(ctx.obs && ctx.obs.motion);
+                const hasLowMotion = Number.isFinite(curMotion) && curMotion < 0.75;
+                if (hasLowMotion && vaultCooldownSec <= 0) {
+                  railBlockedSec += 0.10;
+                } else {
+                  railBlockedSec = 0;
+                }
+                if (railBlockedSec >= 0.90) {
+                  railBlockedSec = 0;
+                  vaultCooldownSec = 2.0;
+                  let vt = 0;
+                  while (vt < 0.18 && abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
+                    cycleYielded = true;
+                    yield {
+                      lx: 0,
+                      ly: 0,
+                      rx: 0,
+                      ry: 0,
+                      r2: 0,
+                      l2: 0,
+                      buttons: ["square"],
+                      stage: "qte_mash_square",
+                      tag: "pos:abandon_stubborn_car_vault",
+                    };
+                    const vdt = stepDt(ctx.obs);
+                    vt += vdt;
+                    abT += vdt;
+                  }
+                  continue;
+                }
                 let awaySteer = Number(hood[2]) >= Number(hood[0]) ? 0.55 : -0.55;
                 if (d9) {
                   let bestScore = -1;
@@ -2528,7 +2645,9 @@
                   stage: "on_foot",
                   tag: "pos:abandon_stubborn_car_walk",
                 };
-                abT += stepDt(ctx.obs);
+                const adt = stepDt(ctx.obs);
+                abT += adt;
+                if (vaultCooldownSec > 0) vaultCooldownSec = Math.max(0, vaultCooldownSec - adt);
               }
             }
             causalVehicleLatched = false;
@@ -2539,6 +2658,10 @@
             failedIgnitionAttempts = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
+            noGpsSlicesInVeh = 0;
+            noGpsReversesInVeh = 0;
+            waypointAttemptsInVeh = 0;
+            atlasFailedInVeh = false;
             break;
           }
         }
