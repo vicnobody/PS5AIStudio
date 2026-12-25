@@ -682,6 +682,10 @@
 
     const checkConf = c.gpsAlreadyActiveConf !== undefined ? Number(c.gpsAlreadyActiveConf) : 0.30;
     const verifyConf = c.gpsVerifyConf !== undefined ? Number(c.gpsVerifyConf) : 0.30;
+    // Pit Stop 30 (#585 c08): NEVER open Pause/Map while standing on foot (GTA VI hides Pay 'n' Spray!).
+    if (!c.allowOnFoot && ctx.obs && ctx.obs.s1 === "on_foot") {
+      return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
+    }
     if (!c.force && hasActiveGpsRoute(ctx.obs, c.gpsAlreadyActiveConf !== undefined ? checkConf : 0.35)) {
       return { ok: true, reason: "gps_already_active", skipped: true, verifiedGps: true, elapsed: 0 };
     }
@@ -730,6 +734,11 @@
         maxTotalSec: maxAtlasSec,
       });
       if (!atlasRes || !atlasRes.ok) {
+        // Pit Stop 29: Ensure Map is closed cleanly via K6-clean `circle` taps before returning atlas failure!
+        for (let mc = 0; mc < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mc++) {
+          yield* atlasTap(["circle"]);
+          yield* atlasWait(0.45);
+        }
         return atlasRes || { ok: false, reason: "atlas_navigation_failed" };
       }
       if (atlasRes.reason === "waypoint_set") {
@@ -1845,9 +1854,20 @@
                     causalVehicleLatched = true;
                     break;
                   }
-                  // Still zero motion -> dismiss any accidental smartphone/overlay with 1 safe circle tap!
+                  // Still zero motion -> dismiss any accidental smartphone/overlay with 1 safe circle tap,
+                  // then tap K6-clean `triangle` in case Jason is trapped inside an upside-down flipped vehicle (ep30 live_t5m.jpg)!
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "sell_car_menu", tag: "pos:dismiss_phone_overlay" };
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:dismiss_phone_wait" };
+                  let ft = 0;
+                  while (ft < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
+                    ft += stepDt(ctx.obs);
+                  }
+                  let fw = 0;
+                  while (fw < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
+                    fw += stepDt(ctx.obs);
+                  }
                   continue;
                 }
                 if (lockRes && lockRes.ok) {
@@ -1875,7 +1895,20 @@
                       ut += stepDt(ctx.obs);
                     }
                   } else {
-                    // Timeout >= 2 (or railing_trap_escaped): Mandatory 3.5s 180° U-Turn Backout ignoring distant vehDet!
+                    // Timeout >= 2 (or railing_trap_escaped): if completely motionless (< 1.2), first tap K6-clean `triangle`
+                    // to crawl out of an upside-down flipped vehicle (ep30 live_t5m.jpg!), then 3.5s 180° U-Turn Backout!
+                    if (Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
+                      let ft2 = 0;
+                      while (ft2 < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
+                        ft2 += stepDt(ctx.obs);
+                      }
+                      let fw2 = 0;
+                      while (fw2 < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
+                        fw2 += stepDt(ctx.obs);
+                      }
+                    }
                     let ut = 0;
                     while (ut < 3.50 && ctx.obs.s1 !== "menu") {
                       yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
@@ -2124,39 +2157,70 @@
                     yield { lx: 0.65 * walkSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_backout" };
                     bo += stepDt(ctx.obs);
                   }
+                  const hoodW0 = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                    ? ctx.obs.upperHoodLCR
+                    : [0.85, 0.85, 0.85];
+                  const isPhantomWallOrCart =
+                    Number((ctx.obs && ctx.obs.qteCls) || 0) === 0 &&
+                    (Number(hoodW0[1]) < 0.35 || (ctx.obs && ctx.obs.vehFrac !== undefined && Number(ctx.obs.vehFrac) < 0.08));
+                  const escapeTag = isPhantomWallOrCart ? "pos:phantom_steal_road_escape" : "pos:steal_fail_walkaway";
+                  if (isPhantomWallOrCart) {
+                    summary.lastCarSpotReason = null;
+                    summary.lastNearDoorReason = null;
+                  }
                   let wa = 0;
                   while (wa < 5.0 && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
-                    // Pit Stop 21 (#542 e21_end_frame.jpg): 5.0s K6-clean corridor sprint (`cross`) toward open asphalt
-                    // so Jason leaves unboardable construction dump trucks / yards and reaches street traffic!
+                    // Pit Stop 21 + Pit Stop 30 (#585 c04/c06/c07 phantom cardboard-cart/wall escape):
+                    // 5.0s K6-clean corridor sprint (`cross`) steering strictly toward maxRoadScore (away from walls/hoods)!
                     const d9w = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
                       ? ctx.obs.corridorDepth9
                       : null;
                     const r9w = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
                       ? ctx.obs.corridorRoad9
                       : null;
+                    const hoodW = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                      ? ctx.obs.upperHoodLCR
+                      : [0.85, 0.85, 0.85];
                     let sprintLx = 0.75 * walkSign;
                     let sprintRx = 0.45 * walkSign;
+                    let sprintLy = -0.95;
                     if (d9w) {
                       let bestSc = -1;
                       let bestBi = 4;
+                      let maxR = 0;
                       for (let bi = 0; bi < 9; bi++) {
-                        const sc = (Number(d9w[bi]) || 0) * 0.45 + (r9w ? (Number(r9w[bi]) || 0) * 0.55 : 0);
+                        const dVal = Number(d9w[bi]) || 0;
+                        const rVal = r9w ? (Number(r9w[bi]) || 0) : 0;
+                        if (rVal > maxR) maxR = rVal;
+                        // Pit Stop 25 + 30: Road-first escape (`3.0*R + 0.5*D` when `D >= 0.30`; strict road priority on phantom escape)
+                        const sc = dVal >= 0.30
+                          ? ((isPhantomWallOrCart ? 4.0 : 3.0) * rVal + 0.5 * dVal)
+                          : (dVal * 0.25);
                         if (sc > bestSc) { bestSc = sc; bestBi = bi; }
                       }
                       sprintLx = Math.max(-0.85, Math.min(0.85, (bestBi - 4) * 0.22));
                       sprintRx = Math.max(-0.45, Math.min(0.45, sprintLx * 0.50));
+                      // If nose-pinned against an indoor wall/doorway (`uC < 0.32`), pivot/back out toward open side first!
+                      if (isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
+                        const openDir = Number(hoodW[2]) >= Number(hoodW[0]) ? 1.0 : -1.0;
+                        sprintLx = 0.85 * openDir;
+                        sprintRx = 0.45 * openDir;
+                        sprintLy = 0.55;
+                      } else if (isPhantomWallOrCart && maxR < 0.10 && Math.abs(sprintLx) < 0.35) {
+                        sprintRx = 0.45 * walkSign;
+                      }
                     }
                     yield {
                       lx: Number(sprintLx.toFixed(3)),
-                      ly: -0.95,
+                      ly: sprintLy,
                       rx: Number(sprintRx.toFixed(3)),
                       ry: 0,
                       r2: 0,
                       l2: 0,
                       buttons: ["cross"],
                       stage: "on_foot",
-                      tag: "pos:steal_fail_walkaway",
+                      tag: escapeTag,
                     };
                     wa += stepDt(ctx.obs);
                   }
@@ -2258,8 +2322,10 @@
           : Boolean(o.autoMarkPayNSpray);
         const wantedBeforeMap = Boolean(
           globalThis.__FSM_SURVIVAL_SF__ &&
-          typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
-          globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)
+          (typeof globalThis.__FSM_SURVIVAL_SF__.isWantedForMapGuard === "function"
+            ? globalThis.__FSM_SURVIVAL_SF__.isWantedForMapGuard(ctx.obs, ctx)
+            : (typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
+               globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)))
         );
         const effInVehNow = function () {
           if (!ctx.obs || ctx.obs.s1 === "menu") return false;
@@ -2269,7 +2335,7 @@
         };
         let waypointAttemptsInVeh = 0;
         let atlasFailedInVeh = false;
-        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && effInVehNow()) {
+        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && ctx.obs && ctx.obs.s1 === "in_vehicle" && effInVehNow()) {
           if (hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf)) {
             summary.payNSprayMarked = true;
             summary.payNSpraySkippedAlreadyActive = true;
@@ -2348,6 +2414,27 @@
             summary.survivalRecoveries += Number(driveRes.survivalInterrupts);
           }
 
+          if (driveRes && driveRes.reason === "state_changed:map" || ctx.obs.s1 === "map") {
+            // Pit Stop 25 (ep25 live_t6m30s.jpg): NEVER loop opt_a_toggle_shield while stuck on Map screen!
+            // Tap K6-clean `circle` (`關閉選單 ○`) up to 4x until back in gameplay.
+            for (let mc = 0; mc < 4 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mc++) {
+              let mt = 0;
+              while (mt < 0.20 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+                cycleYielded = true;
+                yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:exit_accidental_map_circle" };
+                mt += stepDt(ctx.obs);
+              }
+              mt = 0;
+              while (mt < 0.50 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+                cycleYielded = true;
+                yield { buttons: [], stage: "map_waypoint", tag: "pos:exit_accidental_map_settle" };
+                mt += stepDt(ctx.obs);
+              }
+            }
+            if (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") break;
+            continue;
+          }
+
           if (
             driveRes &&
             (driveRes.reason === "state_changed:on_foot" ||
@@ -2421,10 +2508,25 @@
           }
           const wantedMidDrive = Boolean(
             globalThis.__FSM_SURVIVAL_SF__ &&
-            typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
-            globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)
+            (typeof globalThis.__FSM_SURVIVAL_SF__.isWantedForMapGuard === "function"
+              ? globalThis.__FSM_SURVIVAL_SF__.isWantedForMapGuard(ctx.obs, ctx)
+              : (typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
+                 globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)))
           );
+          // Pit Stop 28 (#575): Once a police evasion finishes cleanly (!wantedMidDrive) with no Pay 'n' Spray GPS yet,
+          // clear cooldown & lock Pay 'n' Spray immediately instead of waiting 45s!
+          const justClearedWantedNoGps = Boolean(
+            !wantedMidDrive &&
+            !summary.payNSprayMarked &&
+            driveRes &&
+            Number(driveRes.survivalInterrupts) > 0 &&
+            curGpsRatio < 0.25
+          );
+          if (justClearedWantedNoGps) {
+            waypointFailCooldownSec = 0;
+          }
           const needNoGpsRelock = Boolean(
+            justClearedWantedNoGps ||
             noGpsSlicesInVeh >= 2 ||
             ((driveRes && (driveRes.sliceMovedPhysically || vehicleConfirmedDriven)) && sinceLastWaypointSec >= 35.0)
           );
@@ -2440,7 +2542,7 @@
             !prevSliceHadStrongGps &&
             waypointFailCooldownSec <= 0 &&
             waypointAttemptsInVeh < 5 &&
-            ctx.obs.s1 !== "menu"
+            ctx.obs.s1 === "in_vehicle"
           ) {
             cycleYielded = true;
             waypointAttemptsInVeh++;
@@ -2601,6 +2703,39 @@
                 if (railBlockedSec >= 0.90) {
                   railBlockedSec = 0;
                   vaultCooldownSec = 2.0;
+                  // Pit Stop 25 (#562 c04 waterfront railing): NEVER vault a railing when NO asphalt road lies ahead
+                  // (`maxRoad9 < 0.12`) AND open sky/water horizon lies beyond (`maxHood >= 0.60` or `s1 === "in_water"`)!
+                  let maxR9 = 0.0;
+                  if (r9) {
+                    for (let ri = 0; ri < 9; ri++) {
+                      const rv = Number(r9[ri]) || 0;
+                      if (rv > maxR9) maxR9 = rv;
+                    }
+                  }
+                  const maxHood = Math.max(Number(hood[0]) || 0, Number(hood[1]) || 0, Number(hood[2]) || 0);
+                  const waterfrontDropAhead = (ctx.obs && ctx.obs.s1 === "in_water") || (Boolean(r9) && maxR9 < 0.12 && maxHood >= 0.60);
+                  if (waterfrontDropAhead) {
+                    const utSign = Number(hood[2]) >= Number(hood[0]) ? 1.0 : -1.0;
+                    let ut = 0;
+                    while (ut < 1.80 && abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
+                      cycleYielded = true;
+                      yield {
+                        lx: Number((0.75 * utSign).toFixed(3)),
+                        ly: 0.70,
+                        rx: Number((0.45 * utSign).toFixed(3)),
+                        ry: 0,
+                        r2: 0,
+                        l2: 0,
+                        buttons: [],
+                        stage: "on_foot",
+                        tag: "pos:abandon_waterfront_uturn",
+                      };
+                      const udt = stepDt(ctx.obs);
+                      ut += udt;
+                      abT += udt;
+                    }
+                    continue;
+                  }
                   let vt = 0;
                   while (vt < 0.18 && abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
                     cycleYielded = true;
@@ -2628,7 +2763,8 @@
                   for (let bi = 0; bi < 9; bi++) {
                     const dVal = Number(d9[bi]) || 0;
                     const rVal = r9 ? (Number(r9[bi]) || 0) : 0;
-                    const sc = dVal * 0.65 + rVal * 0.35;
+                    // Pit Stop 25 (#562): Road-First Anti-Waterfront Walkaway (`3.0*R + 0.5*D` when `D >= 0.30`)!
+                    const sc = dVal >= 0.30 ? (3.0 * rVal + 0.5 * dVal) : (dVal * 0.25);
                     if (sc > bestScore) { bestScore = sc; bestIdx = bi; }
                   }
                   awaySteer = Math.max(-0.85, Math.min(0.85, (bestIdx - 4) * 0.22));

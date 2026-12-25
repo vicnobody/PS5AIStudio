@@ -7501,6 +7501,471 @@ test("Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp 90-deg Mint
   assert.ok(stSlow.action.r2 > 0.40, `low-speed exit must restore normal throttle (>0.40), got ${stSlow.action.r2}`);
 });
 
+test("Pit Stop 25 (#562 c04 waterfront railing): (a) Road-first walkaway steers toward asphalt (3*R+0.5*D) instead of D=0.98 river, (b) Waterfront railing (maxRoad9<0.12 & maxHood>=0.60) NEVER vaults square and executes immediate U-turn", () => {
+  // (a) lock_and_approach_target pinned at waterfront railing (no road ahead, open water horizon beyond uL/uR=0.85)
+  const hostRail = createHost({ matcher: () => 0.0 });
+  hostRail.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let sawSquareVault = false;
+  let sawWaterfrontUturn = false;
+  for (let i = 0; i < 60; i++) {
+    const step = hostRail.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 0.15,
+      egoSpeed: 0.02,
+      vehFrac: 0.0,
+      upperHoodLCR: [0.85, 0.22, 0.86],
+      corridorDepth9: [0.85, 0.85, 0.80, 0.30, 0.22, 0.30, 0.80, 0.86, 0.90],
+      corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // ZERO asphalt -> river/harbor drop!
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if ((step.action.buttons || []).includes("square") || step.action.tag === "pos:lock_vault_railing_square") {
+      sawSquareVault = true;
+    }
+    if (step.action.tag === "pos:railing_uturn_escape") {
+      sawWaterfrontUturn = true;
+      break;
+    }
+  }
+  assert.equal(sawSquareVault, false, "MUST NEVER vault a waterfront railing when maxRoad9 < 0.12 and open water horizon >= 0.60!");
+  assert.ok(sawWaterfrontUturn, "must immediately execute railing_uturn_escape back toward land!");
+
+  // (b) abandon_stubborn_car_walk with road asphalt on LEFT (R[1]=0.80, D[1]=0.65) vs open river on RIGHT (R[8]=0.0, D[8]=0.98)
+  const hostWalk = createHost({ matcher: () => 0.0 });
+  hostWalk.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: false,
+    useLockAndApproachSkill: true,
+    driveSliceSec: 15.0,
+    drive: { durationSec: 15.0 },
+  });
+  let inVeh = true;
+  let sawWalk = false;
+  let sawWalkLeftToRoad = false;
+  let sawWaterfrontUturnAb = false;
+  let sawSquareVaultAb = false;
+  for (let i = 0; i < 320; i++) {
+    const step = hostWalk.tick(makeObs({
+      dt: 0.10,
+      s1: inVeh ? "in_vehicle" : "on_foot",
+      engineRunning: true,
+      motion: inVeh ? 0.05 : (sawWalk ? 0.20 : 1.5),
+      egoSpeed: 0.01,
+      minimapGpsConf: inVeh ? 0.90 : 0.0,
+      upperHoodLCR: inVeh ? [0.20, 0.18, 0.20] : [0.75, 0.80, 0.96],
+      corridorDepth9: [0.60, 0.65, 0.62, 0.55, 0.50, 0.70, 0.85, 0.95, 0.98],
+      corridorRoad9: sawWalk
+        ? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] // waterfront rail after walking
+        : [0.55, 0.80, 0.65, 0.30, 0.10, 0.0, 0.0, 0.0, 0.0], // asphalt on LEFT, open river D=0.98 on RIGHT!
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") inVeh = false;
+    if (step.action.tag === "pos:abandon_stubborn_car_walk") {
+      if (!sawWalk) {
+        assert.ok(step.action.lx <= -0.35, `road-first abandon walk must steer LEFT toward asphalt (R=0.80) instead of D=0.98 river, got lx=${step.action.lx}`);
+        sawWalkLeftToRoad = true;
+      }
+      sawWalk = true;
+    }
+    if (step.action.tag === "pos:abandon_stubborn_car_vault") sawSquareVaultAb = true;
+    if (step.action.tag === "pos:abandon_waterfront_uturn") {
+      sawWaterfrontUturnAb = true;
+      break;
+    }
+  }
+  assert.ok(sawWalkLeftToRoad, "abandon_stubborn_car_walk must steer toward road asphalt (3*R + 0.5*D) over raw river depth!");
+  assert.equal(sawSquareVaultAb, false, "abandon_stubborn_car_vault must NEVER vault a waterfront railing!");
+  assert.ok(sawWaterfrontUturnAb, "abandon_stubborn_car_walk blocked at waterfront railing must execute abandon_waterfront_uturn!");
+});
+
+test("Pit Stop 25 (ep25 live_t2m.jpg red Porsche & live_t6m30s.jpg map lock): (a) Red-car paint saturation (baselineRed>=0.85) sweeps 8 sectors & ignites at 90 deg instead of locking at 0 deg forever, (b) steal_and_sell_car closes accidental s1=map with K6-clean circle taps", () => {
+  // (a) Red Porsche: HOTWIRE_TIGHT_RED_SIG = 0.93 at every angle from tick 0; true sweet spot is at 90 deg (ry > 0.85)
+  let sector90HoldSec = 0;
+  let ignited = false;
+  const hostRed = createHost({
+    matcher: (_roi, sig) => {
+      if (sig.id === "lockpick_r_ring_v1" || sig.id === "hotwire_fronthood_r_ring_v1") return 0.67;
+      if (sig.id === "lockpick_hot_red_v1" || sig.id === "hotwire_tight_red_v1") return 0.93;
+      return 0.0;
+    },
+  });
+  hostRed.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, timeoutSec: 12.0 });
+  let sawSec2 = false;
+  let finalRed = null;
+  for (let i = 0; i < 120; i++) {
+    const step = hostRed.tick(makeObs({ dt: 0.10, s1: "in_vehicle", motion: 0.15, engineRunning: ignited }));
+    assert.equal(step.stop, false);
+    if (step.done) { finalRed = step; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.ry > 0.85) {
+      sawSec2 = true;
+      sector90HoldSec += 0.10;
+      if (sector90HoldSec >= 0.65) ignited = true;
+    }
+  }
+  assert.ok(sawSec2, "red-car saturation must sweep past 0 deg to 90 deg sector (ry > 0.85)!");
+  assert.ok(finalRed && finalRed.result && finalRed.result.ok && finalRed.result.reason === "ignition_started", `expected ignition_started, got ${JSON.stringify(finalRed && finalRed.result)}`);
+
+  // (b) Accidental s1=map during driving immediately triggers K6-clean circle map-exit!
+  let s1Now = "in_vehicle";
+  let mapCircleCount = 0;
+  const hostMap = createHost({ matcher: () => 0.0 });
+  hostMap.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: false,
+    driveSliceSec: 5.0,
+    maxDriveSlices: 2,
+    drive: { durationSec: 5.0 },
+  });
+  for (let i = 0; i < 60; i++) {
+    if (i === 5) s1Now = "map";
+    const step = hostMap.tick(makeObs({ dt: 0.10, s1: s1Now, engineRunning: true, motion: 0.5, minimapGpsConf: s1Now === "in_vehicle" ? 0.9 : 0.0 }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:exit_accidental_map_circle") {
+      mapCircleCount++;
+      s1Now = "in_vehicle";
+    }
+  }
+  assert.ok(mapCircleCount >= 1, "state_changed:map in steal_and_sell_car must immediately tap K6-clean circle (pos:exit_accidental_map_circle)!");
+});
+
+test("Epoch 26 Mid-Run Hotfix #1 (live_t2m.jpg -> live_t2m30s.jpg): Active pier-approach swimming (motion=2.5, egoSpeed=0.12) NEVER false-triggers darkWallPinDetected spinout, and self-body D[4]=0.25 dip does NOT mask real left shoreline (D[1]=0.48)", () => {
+  const hostPier = createHost({ matcher: () => 0.0 });
+  hostPier.start("swim_to_shore_sf", { maxDurationSec: 6.0 });
+  let sawFalseWallSpin = false;
+  let steeredToRealShore = false;
+  for (let i = 0; i < 40; i++) {
+    const step = hostPier.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 2.5, // actively swimming toward pier!
+      egoSpeed: 0.12, // normal swim speed (< 0.14) — must NOT trigger wall pin!
+      upperHoodLCR: [0.55, 0.59, 0.62],
+      corridorDepth9: [0.52, 0.48, 0.55, 0.60, 0.25, 0.60, 0.62, 0.62, 0.61], // D[4]=0.25 is Jason's own head! Real pier is at bin 1 (0.48)!
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_wall_follow") sawFalseWallSpin = true;
+    if (step.action.tag === "pos:swim_to_shore_stroke" && step.action.lx < -0.30) steeredToRealShore = true;
+  }
+  assert.equal(sawFalseWallSpin, false, "actively swimming (motion=2.5, egoSpeed=0.12) must NEVER false-trigger darkWallPinDetected wall-follow spinout!");
+  assert.ok(steeredToRealShore, "self-body D[4]=0.25 dip must be filtered so swim_to_shore_sf steers LEFT toward real pier at bin 1 (D=0.48)!");
+});
+
+test("Pit Stop 26 (#567): (a) Flat sunlit river water (0.585..0.601, diff 0.016) swims dead straight (lx===0, rx===0) instead of drifting on wave ripples, (b) >=25s open river across slices executes 2.4s 90-deg riverbank cross-cut (pos:swim_to_shore_bank_cut) toward closer bank", () => {
+  const hostRiver = createHost({ matcher: () => 0.0 });
+  // Slice 1 (22s): swims straight across flat sunlit river water (uL=0.58, uC=0.59, uR=0.63 -> left bank closer!)
+  hostRiver.start("swim_to_shore_sf", { maxDurationSec: 22.0 });
+  let straightTicks = 0;
+  for (let i = 0; i < 230; i++) {
+    const step = hostRiver.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 2.8,
+      egoSpeed: 0.32,
+      upperHoodLCR: [0.58, 0.59, 0.63],
+      corridorDepth9: [0.585, 0.586, 0.588, 0.595, 0.22, 0.601, 0.594, 0.595, 0.594],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_scan" && step.action.lx === 0 && step.action.rx === 0) {
+      straightTicks++;
+    }
+  }
+  assert.ok(straightTicks >= 150, `flat sunlit river (0.585..0.601) must swim dead straight without ripple drift, got straightTicks=${straightTicks}`);
+
+  // Slice 2: after ~3s more (total >= 25s persistent open river!) must trigger 2.4s 90-deg riverbank cross-cut LEFT toward closer bank (uL=0.58 < uR=0.63)!
+  hostRiver.start("swim_to_shore_sf", { maxDurationSec: 10.0 });
+  let bankCutTicks = 0;
+  for (let i = 0; i < 90; i++) {
+    const step = hostRiver.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 2.8,
+      egoSpeed: 0.32,
+      upperHoodLCR: [0.58, 0.59, 0.63],
+      corridorDepth9: [0.585, 0.586, 0.588, 0.595, 0.22, 0.601, 0.594, 0.595, 0.594],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_bank_cut") {
+      assert.ok(step.action.lx <= -0.70 && step.action.rx <= -0.35, `bank cross-cut must turn 90-deg LEFT toward closer bank (uL=0.58 < uR=0.63), got lx=${step.action.lx} rx=${step.action.rx}`);
+      bankCutTicks++;
+    }
+  }
+  assert.ok(bankCutTicks >= 20, `expected ~2.4s (24 ticks) of pos:swim_to_shore_bank_cut after 25s open river, got ${bankCutTicks}`);
+});
+
+test("Pit Stop 27 (#571 ep27 c05 33.9s map zoom-out): opt_a_toggle_shield excludes s1==='map' from inDrivingContext (0 L2/R2 actuation during debounce) and returns state_changed:map after 1.0s so steal_and_sell_car closes Map via circle in <1.5s", () => {
+  const hostOpt = createHost({ matcher: () => 0.0 });
+  hostOpt.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    exitOnFootSec: 3.5,
+  });
+  let sawAnyDriveActInMap = false;
+  let mapRet = null;
+  for (let i = 0; i < 30; i++) {
+    const step = hostOpt.tick(makeObs({
+      dt: 0.10,
+      s1: i < 2 ? "in_vehicle" : "map",
+      engineRunning: true,
+      motion: 0.05,
+      egoSpeed: 0.01,
+      minimapGpsConf: i < 2 ? 0.90 : 0.0,
+      upperHoodLCR: [0.30, 0.62, 0.35],
+    }));
+    if (step.done) { mapRet = step; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (i >= 2 && (step.action.l2 > 0 || step.action.r2 > 0 || step.action.tag === "pos:ego_stuck_rev")) {
+      sawAnyDriveActInMap = true;
+    }
+  }
+  assert.equal(sawAnyDriveActInMap, false, "opt_a_toggle_shield MUST NEVER press L2/R2 or fire ego_stuck_rev while s1==='map'!");
+  assert.ok(mapRet && mapRet.result && mapRet.result.reason === "state_changed:map", `expected state_changed:map at ~1.0s, got ${JSON.stringify(mapRet && mapRet.result)}`);
+  assert.ok(mapRet.result.elapsed <= 1.35, `expected state_changed:map within ~1.2s, got elapsed=${mapRet.result.elapsed}`);
+});
+
+test("Pit Stop 28 (#575 e28_c07_78s.jpg): Red/Blue flashing police minimap (a) evade_police_sf holds >=4.0s clearHoldSec across 1.2s royal-blue flashes without exiting early, (b) isWantedForMapGuard suppresses Map opening during royal-blue flash & allows immediate Pay 'n' Spray lock once truly cleared", () => {
+  let tick = 0;
+  // Alternating 0.6s crimson-red flash (WANTED_RED_MINIMAP_SIG=0.95) <-> 1.2s royal-blue flash (0.02) for 5.0s, then 4.5s clean!
+  const flashMatcher = (_roi, sig) => {
+    if (!sig) return 0.0;
+    if (sig.id === "wanted_red_minimap_v1") {
+      if (tick >= 50) return 0.02; // wanted truly cleared at t=5.0s
+      return (tick % 18) < 6 ? 0.95 : 0.02; // 0.6s red, 1.2s blue!
+    }
+    return 0.01;
+  };
+  const hostEv = createHost({ matcher: flashMatcher });
+  hostEv.sandbox.__FSM_OVERRIDES__ = JSON.parse(readFsmFile("fsm_node_overrides.json"));
+  hostEv.start("evade_police_sf", { maxDurationSec: 15.0 });
+  let doneEv = null;
+  let exitedDuringBlueFlash = false;
+  let guardActiveInBlueFlash = false;
+  for (tick = 0; tick < 120; tick++) {
+    const step = hostEv.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: 4.0,
+      egoSpeed: 0.35,
+      upperHoodLCR: [0.82, 0.85, 0.84],
+      corridorDepth9: [0.80, 0.82, 0.85, 0.86, 0.86, 0.86, 0.84, 0.82, 0.80],
+      corridorRoad9: [0.5, 0.7, 0.8, 0.85, 0.85, 0.85, 0.8, 0.7, 0.5],
+    }));
+    if (tick === 10) {
+      // Mid royal-blue flash (t=1.0s): isWantedForMapGuard MUST stay true!
+      const S = hostEv.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+      guardActiveInBlueFlash = S.isWantedForMapGuard(makeObs({ dt: 0.10, s1: "in_vehicle" }), { stepCount: tick + 500, cv: { match: flashMatcher } });
+    }
+    if (step.done) {
+      if (tick < 50) exitedDuringBlueFlash = true;
+      doneEv = step;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(exitedDuringBlueFlash, false, "evade_police_sf MUST NOT exit early during 1.2s royal-blue minimap flash!");
+  assert.ok(guardActiveInBlueFlash, "isWantedForMapGuard MUST stay true during 1.2s royal-blue flash to prevent opening Map while wanted!");
+  assert.ok(doneEv && doneEv.result && doneEv.result.reason === "wanted_cleared" && doneEv.result.escaped === true, `expected clean wanted_cleared after >=4.0s clear, got ${JSON.stringify(doneEv && doneEv.result)}`);
+  assert.ok(doneEv.result.elapsed >= 8.0, `expected >=4.0s clear confirm after last red flash at t=4.1s (>=8.0s total), got elapsed=${doneEv.result.elapsed}`);
+});
+
+test("Epoch 29 Mid-Run Hotfix #1 (ep29 c01_sub.jpg 670ms dpad auto-repeat): navigate_menu_atlas tapBtn releases immediately once wall-clock held>=maxHold (~134ms) instead of holding 5 ticks (670ms) and double-entering Level-2 `← 改裝商店`", () => {
+  // Simulate live PS5 reporting obs.dt=1/60 while each FSM step takes 140ms real wall-clock!
+  let fakeNow = 1000000;
+  const hostAtlas = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: () => 0.0,
+  });
+  hostAtlas.sandbox.Date = { now: () => fakeNow };
+  hostAtlas.start("navigate_menu_atlas", {
+    target: "map_sub_paynspray",
+    useWallClock: true,
+    stepGapSec: 0.25,
+    maxTotalSec: 4.0,
+  });
+  let openPauseTicks = 0;
+  for (let i = 0; i < 15; i++) {
+    const step = hostAtlas.tick(makeObs({ dt: 1 / 60, s1: "in_vehicle" }));
+    fakeNow += 140; // 140ms real wall-clock per step!
+    if (step.done) break;
+    if (step.action.tag === "pos:menu_atlas_open_pause") {
+      openPauseTicks++;
+    } else if (openPauseTicks > 0) {
+      break;
+    }
+  }
+  assert.ok(openPauseTicks >= 1 && openPauseTicks <= 2, `at 140ms/step, tapBtn MUST release in 1-2 ticks (~140ms), NOT 5 ticks (700ms PS5 auto-repeat!), got openPauseTicks=${openPauseTicks}`);
+});
+
+test("Pit Stop 29 (#580 e29_end_frame.jpg 192s on-foot-beside-parked-car trap): (a) >=6.0s of s1==='on_foot' && gps<0.35 && !engineRunning unconditionally returns false_in_vehicle_on_foot even with parked car vehFrac=0.35 & punch motion=2.8, (b) >=10.0s frozen hood with egoSpeed=0.06 & noisy motion=3.2 triggers k3_needs_hotwire", () => {
+  // (a) On-foot beside parked silver minivan (vehFrac=0.35, lowerCenterVehFrac=0.45, punch motion=2.8!)
+  const hostImp = createHost({ matcher: () => 0.0 });
+  hostImp.start("opt_a_toggle_shield", {
+    durationSec: 20.0,
+    exitOnStateChange: true,
+    exitOnK3: true,
+    causalVehicleLatch: true,
+    exitOnFootSec: 3.5,
+  });
+  let impRet = null;
+  for (let i = 0; i < 80; i++) {
+    const step = hostImp.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      engineRunning: false,
+      minimapGpsConf: 0.0,
+      vehFrac: 0.35,
+      lowerCenterVehFrac: 0.45, // parked minivan fills right/lower-center!
+      motion: 2.8,
+      egoSpeed: 0.06,
+      upperHoodLCR: [0.68, 0.59, 0.88],
+    }));
+    if (step.done) { impRet = step; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(impRet && impRet.result && impRet.result.reason === "false_in_vehicle_on_foot", `expected false_in_vehicle_on_foot at ~6s despite parked car vehFrac=0.35, got ${JSON.stringify(impRet && impRet.result)}`);
+  assert.equal(impRet.result.causalVehicleLatched, false);
+  assert.ok(impRet.result.elapsed <= 6.5, `must bail within ~6.0s, got ${impRet.result.elapsed}`);
+
+  // (b) s1==='in_vehicle' with frozen hood (drift<0.06), !engineRunning, egoSpeed=0.06, noisy passing-car motion=3.2 -> triggers k3_needs_hotwire at ~10s!
+  const hostDead = createHost({ matcher: () => 0.0 });
+  hostDead.start("opt_a_toggle_shield", {
+    durationSec: 20.0,
+    exitOnStateChange: true,
+    exitOnK3: true,
+    causalVehicleLatch: true,
+  });
+  let deadRet = null;
+  for (let i = 0; i < 120; i++) {
+    const step = hostDead.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: false,
+      minimapGpsConf: 0.0,
+      vehFrac: 0.38,
+      lowerCenterVehFrac: 0.48,
+      motion: 3.2, // noisy passing traffic / punching!
+      egoSpeed: 0.06,
+      modelVersion: "V3.3",
+      upperHoodLCR: [0.68, 0.59, 0.87],
+      corridorDepth9: [0.68, 0.65, 0.62, 0.60, 0.59, 0.65, 0.78, 0.85, 0.87],
+      corridorRoad9: [0.4, 0.5, 0.6, 0.7, 0.8, 0.7, 0.6, 0.5, 0.4],
+    }));
+    if (step.done) { deadRet = step; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(deadRet && deadRet.result && deadRet.result.reason === "k3_needs_hotwire", `expected k3_needs_hotwire at ~10s despite motion=3.2, got ${JSON.stringify(deadRet && deadRet.result)}`);
+});
+
+test("Epoch 30 Mid-Run Hotfix #1 (e30_exp3.jpg & live_t5m.jpg flipped SUV): (a) navigate_menu_atlas tapBtn releases in exactly 1 tick when Swift clamps obs.dt=0.10 (maxHold=0.075 < 0.10), eliminating 574ms 2-tick auto-repeat past Pay 'n' Spray, (b) >=2 consecutive approach timeouts with low motion fires pos:escape_flipped_car_tri", () => {
+  // (a) Swift clamped dt=0.10s with mock wall clock advancing 0ms (fallback to safeDt=0.10s): MUST break in 1 single tick!
+  const hostTap = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: () => 0.0,
+  });
+  hostTap.start("navigate_menu_atlas", {
+    target: "map_sub_paynspray",
+    useWallClock: false,
+    stepGapSec: 0.25,
+    maxTotalSec: 3.0,
+  });
+  let openTicks = 0;
+  for (let i = 0; i < 10; i++) {
+    const step = hostTap.tick(makeObs({ dt: 0.10, s1: "in_vehicle" }));
+    if (step.done) break;
+    if (step.action.tag === "pos:menu_atlas_open_pause") openTicks++;
+    else if (openTicks > 0) break;
+  }
+  assert.equal(openTicks, 1, `when obs.dt=0.10s (Swift clamped slow tick), tapBtn MUST release in 1 single tick (maxHold=0.075 < 0.10), got openTicks=${openTicks}`);
+
+  // (b) Trapped inside flipped upside-down SUV reading s1="on_foot": 2 consecutive lock_and_approach_target timeouts -> pos:escape_flipped_car_tri!
+  const hostFlip = createHost({ matcher: () => 0.0 });
+  hostFlip.start("steal_and_sell_car", {
+    continuous: true,
+    autoMarkPayNSpray: false,
+    useLockAndApproachSkill: true,
+    targetApproach: { timeoutSec: 1.0, acquireTimeoutSec: 0.6 },
+  });
+  let sawFlipTri = false;
+  for (let i = 0; i < 240; i++) {
+    const step = hostFlip.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 0.10,
+      egoSpeed: 0.01,
+      vehFrac: 0.0,
+      upperHoodLCR: [0.55, 0.50, 0.55],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:escape_flipped_car_tri") {
+      assert.deepEqual(Array.from(step.action.buttons), ["triangle"]);
+      sawFlipTri = true;
+      break;
+    }
+  }
+  assert.ok(sawFlipTri, "2 consecutive low-motion approach timeouts (flipped car trap) must tap K6-clean triangle (pos:escape_flipped_car_tri)!");
+});
+
+test("Pit Stop 30 (#585 c08 on_foot map & c06/c07 phantom cardboard-cart lockpick): (a) set_paynspray_waypoint refuses to open Map when s1==='on_foot', (b) >=2 failed steals against wall/cardboard carts (qte=0, uC<0.35 or vehFrac<0.08) triggers 5.0s pos:phantom_steal_road_escape toward maxRoadScore", () => {
+  // (a) Direct set_paynspray_waypoint while s1 === "on_foot" MUST immediately refuse without opening Map!
+  const hostFootWp = createHost({ matcher: () => 0.0 });
+  hostFootWp.start("set_paynspray_waypoint", {});
+  const stWp = hostFootWp.tick(makeObs({ dt: 0.10, s1: "on_foot", minimapGpsConf: 0.0 }));
+  assert.equal(stWp.done, true, "set_paynspray_waypoint on_foot must refuse immediately on tick 0!");
+  assert.equal(stWp.result.ok, false);
+  assert.equal(stWp.result.reason, "skipped_on_foot_not_in_vehicle");
+
+  // (b) 2 failed steals in indoor cardboard-cart hallway (qteCls=0, uC=0.18, vehFrac=0.02, road visible on right R[7]=0.85) -> pos:phantom_steal_road_escape!
+  const hostPhantom = createHost({
+    extraScripts: [
+      `registerSkill("steal_car", function* () {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_phantom_steal_fail" };
+         return { ok: false, reason: "steal_not_seated" };
+       });`,
+    ],
+  });
+  hostPhantom.start("steal_and_sell_car", {
+    continuous: true,
+    assumeAtDoor: true,
+    autoMarkPayNSpray: false,
+    maxSearchAttempts: 4,
+    scanSec: 2.0,
+  });
+  let phantomEscapeTicks = 0;
+  let steeredRightOut = false;
+  for (let i = 0; i < 160; i++) {
+    const step = hostPhantom.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      qteCls: 0,
+      motion: 0.15,
+      vehFrac: 0.02,
+      upperHoodLCR: [0.22, 0.18, 0.78], // nose-pinned on cardboard cart/wall, open exit on RIGHT!
+      corridorDepth9: [0.20, 0.20, 0.18, 0.18, 0.18, 0.35, 0.65, 0.80, 0.75],
+      corridorRoad9:  [0.0,  0.0,  0.0,  0.0,  0.0,  0.2,  0.65, 0.85, 0.70],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:phantom_steal_road_escape") {
+      phantomEscapeTicks++;
+      if (step.action.lx >= 0.45 && step.action.rx >= 0.25) steeredRightOut = true;
+    }
+    if (phantomEscapeTicks >= 48) break;
+  }
+  assert.ok(phantomEscapeTicks >= 48 && steeredRightOut, `expected >=4.8s pos:phantom_steal_road_escape steering right out of wall alcove toward road, got ticks=${phantomEscapeTicks}, steeredRightOut=${steeredRightOut}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

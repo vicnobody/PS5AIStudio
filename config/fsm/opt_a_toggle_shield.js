@@ -418,6 +418,10 @@
     let recentHotwireGraceSec = Number(c.recentHotwireGraceSec) || 0;
     let gpsOnFootStreak = 0;
     let unstuckNonVehHoldSec = 0;
+    let mapStateSec = 0;
+    let onFootNoGpsNoEngineSec = 0;
+    let frozenPunchImpostorSec = 0;
+    let frozenPunchAnchor = null;
 
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
@@ -708,7 +712,7 @@
           // Decay rather than hard-zero on a single 1-frame S1 in_vehicle roof-reflection blip while on foot
           nonVehicleSec = Math.max(0, nonVehicleSec - dt * 2.0);
         }
-      } else if (activeUnstuckManeuver && causalVehicleLatched && obs.s1 !== "menu" && unstuckNonVehHoldSec < 2.2) {
+      } else if (activeUnstuckManeuver && causalVehicleLatched && obs.s1 !== "menu" && obs.s1 !== "map" && unstuckNonVehHoldSec < 2.2) {
         // Hold nonVehicleSec briefly (<=2.2s) during an active reverse / 3-point-turn unstuck maneuver in dark garages
         inVehicleConfirmSec = 0;
         unstuckNonVehHoldSec += dt;
@@ -717,9 +721,47 @@
         nonVehicleStreak++;
         nonVehicleSec += dt;
       }
+      if (obs.s1 === "map") {
+        mapStateSec += dt;
+      } else {
+        mapStateSec = 0;
+      }
+      // Pit Stop 29 (#580 e29_end_frame.jpg 192s on-foot-beside-parked-minivan impostor trap!):
+      // Standing beside a parked car gave `vehFrac=0.35`, locking `nightShadowInVeh=true` forever while punching R2!
+      // Unconditionally bail out after >= 6.0s of `s1==="on_foot" && !gpsActiveNow && !obs.engineRunning`.
+      if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning) {
+        onFootNoGpsNoEngineSec += dt;
+      } else {
+        onFootNoGpsNoEngineSec = 0;
+      }
 
       if (exitOnStateChange) {
-        if (effectiveInVeh) {
+        if (obs.s1 === "map" && (mapStateSec + 1e-6) >= 1.0) {
+          // Pit Stop 27 (#571 c05 33.9s map zoom-out): Return state_changed:map after 1.0s debounce
+          // so steal_and_sell_car immediately closes the Map with K6-clean circle taps!
+          return {
+            ok: true,
+            reason: "state_changed:map",
+            s1: "map",
+            needsHotwire: sawK3,
+            causalVehicleLatched: causalVehicleLatched,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        } else if ((onFootNoGpsNoEngineSec + 1e-6) >= 6.0) {
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          return {
+            ok: true,
+            reason: "false_in_vehicle_on_foot",
+            s1: "on_foot",
+            needsHotwire: sawK3,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        } else if (effectiveInVeh) {
           // stay in driving slice (GTA VI only draws minimap GPS route line when seated inside a vehicle!)
         } else if (obs.s1 === "menu") {
           return {
@@ -760,6 +802,13 @@
             elapsed: elapsed,
           };
         }
+      }
+
+      if (obs.s1 === "map") {
+        // Pit Stop 27 (#571): NEVER actuate driving triggers (L2 zooms map out!) while s1 === "map" is debouncing!
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:map_debounce_wait" };
+        elapsed += dt;
+        continue;
       }
 
       if (allDrivingOff) {
@@ -926,14 +975,17 @@
       }
 
       const flickerDebounceCap = exitOnFootFrames > 0 ? exitOnFootFrames : 30;
+      const notMenuOrMap = obs.s1 !== "menu" && obs.s1 !== "map";
       const inDrivingContext =
-        (Boolean(c.assumeInVehicle) && obs.s1 !== "menu") ||
-        effectiveInVeh ||
-        (causalVehicleLatched && obs.s1 !== "menu" && nonVehicleSec < latchedExitOnFootSec) ||
-        (everInVehicle && obs.s1 !== "menu" && (
-          nonVehicleStreak < flickerDebounceCap ||
-          (exitOnFootSec > 0 && nonVehicleSec < exitOnFootSec)
-        ));
+        notMenuOrMap && (
+          Boolean(c.assumeInVehicle) ||
+          effectiveInVeh ||
+          (causalVehicleLatched && nonVehicleSec < latchedExitOnFootSec) ||
+          (everInVehicle && (
+            nonVehicleStreak < flickerDebounceCap ||
+            (exitOnFootSec > 0 && nonVehicleSec < exitOnFootSec)
+          ))
+        );
 
       // Strict △ door prompt lock on foot outside driving
       if (!inDrivingContext && (obs.s1 === "on_foot" || obs.s1 === "unknown") && Number(obs.qteCls) === 1) {
@@ -1523,6 +1575,70 @@
         }
       } else {
         falseInVehImpostorSec = 0;
+      }
+
+      // Pit Stop 29 (#580 ep29 c06/c07 192s punch-motion impostor / passing-traffic dead-engine guard):
+      // Even when air-punching on foot or passing traffic inflates `motion` to 1.6..6.4, if `!engineRunning && !vehicleConfirmedDriven
+      // && !gpsActiveNow && egoSpeed < 0.12 && act.r2 >= 0.40` leaves `upperHoodLCR` frozen (< 0.06 drift) for >= 10.0s,
+      // bail out (`false_in_vehicle_on_foot` if `s1==="on_foot"`, else `k3_needs_hotwire` to ignite/abandon)!
+      const punchOrDeadFrozenNow = Boolean(
+        inDrivingContext &&
+        !obs.engineRunning &&
+        !vehicleConfirmedDriven &&
+        !gpsActiveNow &&
+        recentHotwireGraceSec <= 0 &&
+        egoInfo.hasEgoField &&
+        egoInfo.egoSpeed < 0.12 &&
+        act.r2 >= 0.40 &&
+        act.l2 < 0.10
+      );
+      if (punchOrDeadFrozenNow) {
+        if (!frozenPunchAnchor) {
+          frozenPunchAnchor = [uL, uC, uR];
+          frozenPunchImpostorSec = 0;
+        } else {
+          const pDrift = (Math.abs(uL - frozenPunchAnchor[0]) + Math.abs(uC - frozenPunchAnchor[1]) + Math.abs(uR - frozenPunchAnchor[2])) / 3.0;
+          if (pDrift >= 0.06) {
+            frozenPunchAnchor = [uL, uC, uR];
+            frozenPunchImpostorSec = 0;
+          } else {
+            frozenPunchImpostorSec += dt;
+            if ((frozenPunchImpostorSec + 1e-6) >= 10.0) {
+              frozenPunchAnchor = null;
+              frozenPunchImpostorSec = 0;
+              if (obs.s1 === "on_foot") {
+                causalVehicleLatched = false;
+                vehicleConfirmedDriven = false;
+                return {
+                  ok: true,
+                  reason: "false_in_vehicle_on_foot",
+                  s1: "on_foot",
+                  needsHotwire: sawK3,
+                  causalVehicleLatched: false,
+                  vehicleConfirmedDriven: false,
+                  interventions: interventions,
+                  elapsed: elapsed,
+                };
+              }
+              sawK3 = true;
+              if (exitOnK3) {
+                return {
+                  ok: true,
+                  reason: "k3_needs_hotwire",
+                  needsHotwire: true,
+                  openHoodDeadEngine: true,
+                  frozenSceneDeadEngine: true,
+                  causalVehicleLatched: causalVehicleLatched,
+                  interventions: interventions,
+                  elapsed: elapsed,
+                };
+              }
+            }
+          }
+        }
+      } else {
+        frozenPunchAnchor = null;
+        frozenPunchImpostorSec = 0;
       }
 
       // First-Principles Open-Hood Dead-Engine Detection (#422 1a):

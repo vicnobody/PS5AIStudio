@@ -870,7 +870,21 @@
                 approachHoodAnchor = null;
                 railingVaultAttempts++;
                 let vaultFailedTallWall = false;
-                if (railingVaultAttempts === 1) {
+                // Pit Stop 25 (#562): NEVER vault a waterfront railing when NO asphalt road lies ahead (`maxRoad9 < 0.12`)
+                // AND open sky/water horizon lies beyond (`maxHood >= 0.60` or `s1 === "in_water"`)!
+                const r9Acq = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9 ? ctx.obs.corridorRoad9 : null;
+                let maxRAcq = 0.0;
+                if (r9Acq) {
+                  for (let ri = 0; ri < 9; ri++) {
+                    const rv = Number(r9Acq[ri]) || 0;
+                    if (rv > maxRAcq) maxRAcq = rv;
+                  }
+                }
+                const waterfrontDropAcq = (ctx.obs && ctx.obs.s1 === "in_water") || (Boolean(r9Acq) && maxRAcq < 0.12 && Math.max(auL, auC, auR) >= 0.60);
+                if (waterfrontDropAcq) {
+                  vaultFailedTallWall = true;
+                }
+                if (railingVaultAttempts === 1 && !waterfrontDropAcq) {
                   const preVaultHood = [auL, auC, auR];
                   let vt = 0.0;
                   while (vt < 0.18 && totalElapsed < o.timeoutSec) {
@@ -1079,7 +1093,21 @@
                 approachHoodAnchor = null;
                 railingVaultAttempts++;
                 let vaultFailedTallWallApp = false;
-                if (railingVaultAttempts === 1) {
+                // Pit Stop 25 (#562): NEVER vault a waterfront railing when NO asphalt road lies ahead (`maxRoad9 < 0.12`)
+                // AND open sky/water horizon lies beyond (`maxHood >= 0.60` or `s1 === "in_water"`)!
+                const r9App = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9 ? ctx.obs.corridorRoad9 : null;
+                let maxRApp = 0.0;
+                if (r9App) {
+                  for (let ri = 0; ri < 9; ri++) {
+                    const rv = Number(r9App[ri]) || 0;
+                    if (rv > maxRApp) maxRApp = rv;
+                  }
+                }
+                const waterfrontDropApp = (ctx.obs && ctx.obs.s1 === "in_water") || (Boolean(r9App) && maxRApp < 0.12 && Math.max(uLNow, uCNow, uRNow) >= 0.60);
+                if (waterfrontDropApp) {
+                  vaultFailedTallWallApp = true;
+                }
+                if (railingVaultAttempts === 1 && !waterfrontDropApp) {
                   const preVaultHoodApp = [uLNow, uCNow, uRNow];
                   // Attempt #1: K6-clean □ square vault + ✕ cross climb pulse over waist-high railing / fence / hedge!
                   let vt = 0.0;

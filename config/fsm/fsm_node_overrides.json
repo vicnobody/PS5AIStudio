@@ -16,7 +16,7 @@
   ],
   "nodeParams" : {
     "evade_police_sf" : {
-      "clearHoldSec" : 1.5,
+      "clearHoldSec" : 4,
       "escapeCruiseR2" : 0.92000000000000004,
       "maxDurationSec" : 18,
       "minEscapeR2" : 0.47999999999999998,

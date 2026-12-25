@@ -558,7 +558,7 @@
     function measureDt(t0, t1) {
       if (useWallClock && t0 > 0 && t1 >= t0) {
         const w = (t1 - t0) / 1000.0;
-        if (w >= 0.045 && w <= 2.5) return w;
+        if (w >= 0.015 && w <= 2.5) return w;
       }
       return safeDt(ctx.obs);
     }
@@ -580,13 +580,15 @@
       let held = 0;
       let ticks = 0;
       const to = tapOpts && typeof tapOpts === "object" ? tapOpts : {};
+      // Epoch 30 Mid-Run Hotfix #1 (e30_exp3.jpg -> c01_after_exp.jpg 574ms 2-tick auto-repeat proof!):
+      // Swift clamps slow obs.dt to 0.10s; previous default maxHold=0.11s > 0.10s forced 2 ticks (~660ms),
+      // triggering PS5 DualSense auto-repeat past Level-1 `給點顏色噴漆店` into Level-2 `← 改裝商店`!
+      // Lowering default maxHold to 0.075s (< 0.10s) guarantees 1 single clean tick at <=10Hz (~100-320ms)
+      // while still holding 5 frames (~83ms) at true 60Hz (obs.dt=0.0167s)!
       const maxHold = to.pressSec !== undefined
         ? Math.min(0.22, Math.max(0.03, Number(to.pressSec)))
-        : (c.pressSec !== undefined ? Math.min(0.18, Math.max(0.03, Number(c.pressSec))) : 0.11);
+        : (c.pressSec !== undefined ? Math.min(0.18, Math.max(0.03, Number(c.pressSec))) : 0.075);
       const obsDtNow = safeDt(ctx.obs);
-      // Pit Stop 6 Fix (Epoch 6 c03/c04 root cause!): On live 60Hz PS5 (`obs.dt < 0.05`), a single slow cvMatch frame
-      // caused `wallDt >= 0.085` on tick #1, releasing `cross` (`enter_map`) after 1 tick (~16ms) before PS5 registered it!
-      // Require at least `minTicks` (default 5 frames = ~83ms at 60Hz) on 60Hz while preserving 1-tick break on 10Hz mocks!
       const minTicks = obsDtNow < 0.05 ? Math.max(1, Number(to.minTicks) || 5) : 1;
       const maxTicks = Math.max(minTicks + 2, Number(to.maxTicks) || 8);
       const tg = "pos:menu_atlas_" + (tagSuffix || "tap");
@@ -598,8 +600,13 @@
         const dt = measureDt(t0, t1);
         held += dt;
         elapsed += dt;
+        // Epoch 29 Mid-Run Hotfix #1 (ep29 c01_sub.jpg 670ms dpad_right auto-repeat into Level-2 `← 改裝商店`!):
+        // At 60Hz (dt=16.7ms), `held >= maxHold (110ms)` holds ~7 frames (~117ms, preserving Pit Stop 6's >=83ms fix!).
+        // At ~7.5Hz (~134ms/step), releasing immediately on `held >= maxHold` caps hold to ~134ms instead of 5*134ms=670ms,
+        // eliminating PS5 DualSense auto-repeat double-entry into `← 改裝商店` & 2-row skips on rail/sub navigation!
         if (ticks >= maxTicks) break;
-        if (ticks >= minTicks && (dt >= 0.085 || held >= maxHold)) break;
+        if (held >= maxHold) break;
+        if (ticks >= minTicks && dt >= 0.085) break;
       }
       stepsUsed++;
     }
@@ -907,6 +914,13 @@
         if (exitAfter) {
           yield* tapBtn(["options"], "exit_absent");
           yield* waitNeutral(0.85, "exit_absent_settle");
+          for (let bt = 0; bt < 4 && elapsed < maxTotalSec; bt++) {
+            const curVis = identifyVisibleMenuState(ctx);
+            const s1Now = String((ctx.obs && ctx.obs.s1) || "");
+            if (curVis.screen === "gameplay" && s1Now !== "menu" && s1Now !== "map") break;
+            yield* tapBtn(["circle"], "exit_absent_circle");
+            yield* waitNeutral(0.55, "exit_absent_circle_settle");
+          }
         }
         return {
           ok: false,
@@ -954,6 +968,13 @@
       if (exitAfter) {
         yield* tapBtn(["options"], "exit_sub_timeout");
         yield* waitNeutral(0.85, "exit_sub_timeout_settle");
+        for (let bt = 0; bt < 4 && elapsed < maxTotalSec; bt++) {
+          const curVis = identifyVisibleMenuState(ctx);
+          const s1Now = String((ctx.obs && ctx.obs.s1) || "");
+          if (curVis.screen === "gameplay" && s1Now !== "menu" && s1Now !== "map") break;
+          yield* tapBtn(["circle"], "exit_sub_circle");
+          yield* waitNeutral(0.55, "exit_sub_circle_settle");
+        }
       }
       return {
         ok: false,

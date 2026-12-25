@@ -390,6 +390,49 @@
       }
     }
 
+    // Pit Stop 25 (ep25 live_t2m.jpg red Porsche at 0.13 mi): Red-Car Paint Saturation Immunity!
+    // On bright red cars, car paint saturates `HOTWIRE_TIGHT_RED_SIG` >= 0.85 BEFORE touching `(R)` (angle 0°),
+    // which previously locked at 0° on tick 0 forever without ever sweeping the sweet spot.
+    // Execute an 8-sector 45° dwell sweep (`0°, 45°, ..., 315°`, 1.35s/sector) so every red car ignites reliably!
+    const baselineRedScore = readRedScore();
+    if (isIgnitionContext && baselineRedScore >= 0.85) {
+      const sectorHoldSec = 1.35;
+      for (let secIdx = 0; secIdx < 8 && elapsed < o.timeoutSec; secIdx++) {
+        const secAngle = (secIdx * Math.PI) / 4;
+        const secRx = Math.cos(secAngle);
+        const secRy = Math.sin(secAngle);
+        yield { rx: secRx, ry: secRy, stage: "qte_lockpick", tag: "lockpick_sweep" };
+        elapsed += stepDt(ctx.obs);
+        let sHold = 0;
+        let sRingGone = 0;
+        while (sHold < sectorHoldSec && elapsed < o.timeoutSec) {
+          if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+          const lpSec = getLiveLockpickParams(o);
+          if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
+          yield { rx: secRx, ry: secRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
+          const hdt = stepDt(ctx.obs);
+          sHold += hdt;
+          elapsed += hdt;
+          heldPeakOnce = true;
+          if (checkUnlockedInVehicle(ctx.obs, hdt)) {
+            return { ok: true, reason: "unlocked", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
+          }
+          if (sawEngineFalse && ctx.obs.engineRunning && sHold >= 0.65) {
+            return { ok: true, reason: "ignition_started", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
+          }
+          if (secIdx >= 1 && sHold >= 0.45) {
+            const hRing = readRingState(lpSec);
+            const vis = hRing.doorScore >= lpSec.weakScore || hRing.tdScore >= 0.44;
+            sRingGone = !vis ? (sRingGone + hdt) : 0;
+            if (sRingGone >= 0.65) {
+              return { ok: true, reason: "ignition_ring_cleared", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
+            }
+          }
+        }
+      }
+      return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, elapsed };
+    }
+
     for (let round = 1; round <= o.maxRounds && elapsed < o.timeoutSec; round++) {
       // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在（遺失後需連續 confirmFrames 幀重新確認）
       let lpRound = getLiveLockpickParams(o);

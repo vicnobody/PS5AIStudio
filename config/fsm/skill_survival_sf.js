@@ -237,6 +237,8 @@
 
   let wantedCvConfirmStreak = 0;
   let wantedCvLastStep = -1;
+  let wantedFlashHoldSec = 0;
+  let wantedFlashLastStep = -1;
 
   function matchWantedStarCv(obs, ctx) {
     if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
@@ -286,19 +288,26 @@
 
   function isWantedNow(obs, ctx) {
     if (!obs || typeof obs !== "object") return false;
+    const stepNum = ctx ? Number(ctx.stepCount) : NaN;
+    const isNewStep = !Number.isFinite(stepNum) || stepNum !== wantedFlashLastStep;
+    if (isNewStep) {
+      if (Number.isFinite(stepNum)) wantedFlashLastStep = stepNum;
+      wantedFlashHoldSec = Math.max(0, wantedFlashHoldSec - safeDt(obs));
+    }
     if (obs.isWanted === true || Number(obs.wantedLevel) > 0 || hasActiveState(obs, "is_wanted")) {
       wantedCvConfirmStreak = 3;
+      wantedFlashHoldSec = 3.5;
       return true;
     }
     // Pit Stop 13b (#498 2): Active gunfire / cop threat (`s1==="in_combat"` or `is_in_combat`) WHILE SEATED IN VEHICLE
     // -> trigger evade_police_sf immediately so we floor it out of danger instead of sitting still for arrest/gunfire!
     const inVehThreat = obs.s1 === "in_vehicle" || (Number(obs.vehFrac) >= 0.14 && Number(obs.lowerCenterVehFrac) >= 0.30);
     if (inVehThreat && (obs.s1 === "in_combat" || hasActiveState(obs, "is_in_combat"))) {
+      wantedFlashHoldSec = 3.5;
       return true;
     }
     if (ctx) {
       const dualSc = matchWantedStarCv(obs, ctx);
-      const stepNum = Number(ctx.stepCount);
       const isNewTick = !Number.isFinite(stepNum) || stepNum !== wantedCvLastStep;
       if (isNewTick) {
         if (Number.isFinite(stepNum)) wantedCvLastStep = stepNum;
@@ -308,9 +317,21 @@
           wantedCvConfirmStreak = 0;
         }
       }
-      return wantedCvConfirmStreak >= 3;
+      if (wantedCvConfirmStreak >= 3) {
+        wantedFlashHoldSec = 3.5;
+        return true;
+      }
     }
     return false;
+  }
+
+  // Pit Stop 28 (#575): Red/Blue Flashing Minimap Map-Guard!
+  // Police wanted minimaps alternate crimson-red <-> royal-blue every ~0.6s.
+  // Holds a 3.5s post-red-flash guard so steal_and_sell_car NEVER opens the Map during a royal-blue flash
+  // while GTA VI is hiding `給點顏色噴漆店`, yet clears immediately once evade_police_sf confirms >=4.0s clean!
+  function isWantedForMapGuard(obs, ctx) {
+    if (isWantedNow(obs, ctx)) return true;
+    return wantedFlashHoldSec > 0;
   }
 
   function isInWaterNow(obs, ctx) {
@@ -434,7 +455,7 @@
     const C = core();
     const defaults = {
       maxDurationSec: 18.0,
-      clearHoldSec: 1.5,
+      clearHoldSec: 4.0,
       escapeCruiseR2: 0.92,
       minEscapeR2: 0.48,
       steerGain: 0.95,
@@ -796,19 +817,28 @@
       };
     }
 
-    // Shallow-depth gradient: find nearest non-open-water bin (lowest depth = closest coastline/seawall/pier)
+    // Shallow-depth gradient: find nearest non-open-water bin (lowest depth = closest coastline/seawall/pier).
+    // Epoch 26 Mid-Run Hotfix #1 (live_t2m/t2m30s.jpg): Jason's own swimming head/arms sit inside center bin D[4]
+    // (`D[4]=0.25..0.38` while upper-hood `uC=0.58` and neighbors `D[3], D[5]=0.60`), falsely locking `shallowIdx=4`!
+    // Filter out self-body dip in bin 4 when both adjacent bins and uC are significantly farther away.
+    const DShore = D.slice();
+    if (DShore[4] < uC - 0.14 && Math.min(DShore[3], DShore[5]) >= uC - 0.10) {
+      DShore[4] = Math.min(uC, (DShore[3] + DShore[5]) * 0.5);
+    }
     let shallowIdx = 4;
     let minD = 1.0;
     let maxD = 0.0;
     for (let i = 0; i < 9; i++) {
-      if (D[i] < minD) {
-        minD = D[i];
+      if (DShore[i] < minD) {
+        minD = DShore[i];
         shallowIdx = i;
       }
-      if (D[i] > maxD) maxD = D[i];
+      if (DShore[i] > maxD) maxD = DShore[i];
     }
 
-    const hasGradient = (maxD - minD) >= 0.08 || minD < 0.72;
+    // Pit Stop 26 (#567): require real depth contrast (>=0.08) or actual near-shore bank (<0.50)
+    // so flat sunlit river water (`0.585..0.601`, ripple diff 0.016) swims dead straight instead of drifting on wave noise!
+    const hasGradient = (maxD - minD) >= 0.08 || minD < 0.50;
     if (hasGradient) {
       return {
         mode: "shallow_gradient",
@@ -863,6 +893,8 @@
     let openBaySec = 0;
     let openBayTurnLeftSec = 0;
     let openBayShoreDir = -1;
+    let bankCutTurnLeftSec = 0;
+    let bankCutDir = -1;
     let swimWallPinSec = 0;
     let swimHoodAnchor = null;
     const scanSign = (Number(c.scanSign) || 1) >= 0 ? 1 : -1;
@@ -886,6 +918,7 @@
       if (!isInWaterNow(obs, ctx)) {
         outOfWaterSec += dt;
         if (s1 === "in_vehicle" || outOfWaterSec >= p.shoreExitConfirmSec) {
+          globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
           return {
             ok: true,
             reason: "reached_shore",
@@ -945,9 +978,12 @@
         continue;
       }
 
-      // Trigger periodic square/cross ledge climb when approaching shoreline, seawall, pier, or stalled in water
+      // Trigger periodic square/cross ledge climb when approaching shoreline, seawall, pier, or stalled in water.
+      // Pit Stop 26: keep fast `climbIntervalSec` (2.5s) near shore/walls & first 8s, relax pure open-water scan climbs to 6.0s!
+      const pureOpenScanCruise = shore.mode === "open_water_scan" && !shore.nearShore && motion >= p.lowMotionThresh && elapsed >= 8.0;
+      const effClimbInterval = pureOpenScanCruise ? Math.max(p.climbIntervalSec, 6.0) : p.climbIntervalSec;
       const shouldClimbNow =
-        sinceLastClimbSec >= p.climbIntervalSec &&
+        sinceLastClimbSec >= effClimbInterval &&
         (shore.nearShore || motion < p.lowMotionThresh || elapsed >= 3.0);
       if (shouldClimbNow) {
         sinceLastClimbSec = 0;
@@ -997,7 +1033,12 @@
       // Detect face-wall pin via EITHER close depth (uC < 0.35) OR >= 2.0s low-progress/frozen-hood while swimming forward,
       // then commit 15s parallel seawall-follow (`lx = ±0.75, ly = -0.95` + periodic square/cross) to glide into ladders!
       const swimEgoSpeed = Number(obs.egoSpeed);
-      const lowSwimSpeed = Number.isFinite(swimEgoSpeed) && swimEgoSpeed > 0 ? (swimEgoSpeed < 0.14) : (motion < 0.85);
+      // Epoch 26 Mid-Run Hotfix #1 (live_t2m.jpg -> live_t2m30s.jpg): Normal forward swimming toward a pier has
+      // `egoSpeed=0.12` & `motion=2.5`! Previously `lowSwimSpeed || motion < 0.85` false-triggered `darkWallPinDetected`
+      // while actively swimming toward the pier 15m ahead and spun Jason 180° back out to open sea!
+      // Require BOTH low motion (< 0.85) AND low egoSpeed (< 0.10 when present) to declare a dark-wall pin.
+      const lowSwimSpeed = !Number.isFinite(swimEgoSpeed) || swimEgoSpeed <= 0 || swimEgoSpeed < 0.10;
+      const trulyPinnedSwim = motion < 0.85 && lowSwimSpeed;
       if (!swimHoodAnchor) {
         swimHoodAnchor = [uL, uC, uR];
       } else {
@@ -1005,8 +1046,10 @@
         if (swDrift >= 0.09 && motion >= 1.5) {
           swimHoodAnchor = [uL, uC, uR];
           swimWallPinSec = 0;
-        } else if (lowSwimSpeed || motion < 0.85) {
+        } else if (trulyPinnedSwim) {
           swimWallPinSec += dt;
+        } else if (motion >= 1.5) {
+          swimWallPinSec = Math.max(0, swimWallPinSec - dt * 0.5);
         }
       }
       const darkWallPinDetected = (swimWallPinSec + 1e-6) >= 2.0;
@@ -1035,12 +1078,37 @@
         openBaySec = 0;
       }
 
+      // Pit Stop 26 (#567): Persistent Open-River 90° Riverbank Cross-Cut!
+      // Tracks open-water swimming time across 22s slices (`globalThis.__SWIM_OPEN_WATER_SEC__`):
+      // if open water (`min(uL,uC,uR) >= 0.48`) persists >= 25.0s without hitting land, execute a 2.4s 90° turn
+      // toward the closer left/right bank (`pos:swim_to_shore_bank_cut`) to cut across the river instead of lengthwise!
+      const minU = Math.min(uL, uC, uR);
+      if (minU < 0.45) {
+        globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
+      } else if (minU >= 0.48 && committedWallFollowLeftSec <= 0 && openBayTurnLeftSec <= 0 && bankCutTurnLeftSec <= 0) {
+        const nextOpenSec = (Number(globalThis.__SWIM_OPEN_WATER_SEC__) || 0) + dt;
+        globalThis.__SWIM_OPEN_WATER_SEC__ = nextOpenSec;
+        if (nextOpenSec + 1e-6 >= 25.0) {
+          const cutCount = Number(globalThis.__SWIM_BANK_CUT_COUNT__) || 0;
+          globalThis.__SWIM_BANK_CUT_COUNT__ = cutCount + 1;
+          bankCutDir = (uL < uR - 0.03) ? -1 : ((uR < uL - 0.03) ? 1 : (cutCount % 2 === 0 ? -1 : 1));
+          bankCutTurnLeftSec = 2.4;
+          globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
+        }
+      }
+
       const huggingSeawall = committedWallFollowLeftSec > 0 || (climbsAttempted >= 1 && (uC < 0.45 || Math.min(uL, uR) < 0.48 || wallAsym));
       let lx;
       let ly = -1.0;
       let rx;
       let tag;
-      if (openBayTurnLeftSec > 0) {
+      if (bankCutTurnLeftSec > 0) {
+        bankCutTurnLeftSec = Math.max(0, bankCutTurnLeftSec - dt);
+        lx = clamp(bankCutDir * 0.78, -0.85, 0.85);
+        ly = -0.95;
+        rx = clamp(bankCutDir * 0.42, -0.42, 0.42);
+        tag = "pos:swim_to_shore_bank_cut";
+      } else if (openBayTurnLeftSec > 0) {
         openBayTurnLeftSec = Math.max(0, openBayTurnLeftSec - dt);
         lx = clamp(openBayShoreDir * 0.65, -0.85, 0.85);
         ly = -0.95;
@@ -1105,6 +1173,7 @@
   globalThis.SWIM_DIVE_R1_PROMPT_SIG = SWIM_DIVE_R1_PROMPT_SIG;
   globalThis.__FSM_SURVIVAL_SF__ = {
     isWantedNow: isWantedNow,
+    isWantedForMapGuard: isWantedForMapGuard,
     matchWantedStarCv: matchWantedStarCv,
     matchSwimDivePromptCv: matchSwimDivePromptCv,
     POLICE_WANTED_STAR_TOPRIGHT_SIG: POLICE_WANTED_STAR_TOPRIGHT_SIG,
