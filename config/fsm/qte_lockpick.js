@@ -77,6 +77,103 @@
     redHoldScore: 0.55,
   };
 
+  // Top-down bird's-eye in-cab (R) hotwire bullseye signature extracted from live PS5 `歐斯洛 咽喉`
+  // (`trial2d_slot2_end.jpg` & `current_live_hotwire_check.jpg`): POS=0.796..0.849 vs NEG=0.000..0.335 across all 15 non-hotwire frames!
+  const HOTWIRE_TOPDOWN_R_RING_SIG = {
+    id: "hotwire_topdown_r_ring_v1",
+    version: 1,
+    roi: [0.468, 0.455, 0.532, 0.555],
+    defaultRoi: [0.468, 0.455, 0.532, 0.555],
+    peakNorm: [0.5008, 0.5056],
+    brightCoreThreshold: 0.72,
+    brightCoreTarget: 0.18,
+    gateBase: 0.75,
+    weakThreshold: 0.58,
+    matchThreshold: 0.60,
+    lockThreshold: 0.80,
+    patchSize: 12,
+    weights: { patchNCC: 0.70, radialContrast: 0.20, brightCore: 0.10, chromaTint: 0.0 },
+    chromaTint: { minLuma: 0.30, minRG: 9.0, minBG: -4.0, hotRedMinLuma: 0.25, hotRedMinR: 135.0, hotRedMinRG: 24.0, refRatio: 0.6873, targetRatio: 0.20 },
+    radialContrast: { rCoreFracH: 0.02, rMidFracH: 0.05, rOuterFracH: 0.08, outerWeight: 0.60, midWeight: 0.40, refContrast: 0.2216, refInnerLuma: 0.7205, refMidLuma: 0.5005, refOuterLuma: 0.4979, targetContrast: 0.42 },
+    patchLuma: [
+      -1.1881, -1.1881, -1.1272, -1.0515, -1.2049, -0.5925, -0.5923, -1.2509, -1.1730, -1.1877, -1.1683, -1.1683,
+      -1.1881, -1.1881, -1.1272, -1.0515, -1.2049, -0.5925, -0.5923, -1.2509, -1.1730, -1.1877, -1.1683, -1.1683,
+      -1.1319, -1.1319, -1.1249, -1.1444, -0.4461, -0.5045, -0.4790, -0.4897, -1.1708, -1.0710, -1.0515, -1.0515,
+      -2.1286, -2.1286, -2.0622, -0.7487, -1.4548, -1.9423, -1.8917, -1.2520, -0.4872, -1.2573, -1.2493, -1.2493,
+      -0.1928, -0.1928, -0.4772, -0.5550,  0.8425,  0.0103,  0.0191,  1.0040, -0.3270, -0.4572,  0.5292,  0.5292,
+       0.8909,  0.8909,  0.1119,  0.3834,  0.5882,  2.2107,  2.3080,  0.8690,  0.1297,  0.0588, -0.3647, -0.3647,
+       0.8909,  0.8909, -0.0004, -0.3508,  1.0303,  1.9774,  1.6022,  1.0325, -0.5067, -0.2012, -0.0580, -0.0580,
+       0.9272,  0.9272, -0.1815,  0.2190,  1.0692,  0.9272,  0.9720,  1.0111,  0.2329,  0.1959,  1.1871,  1.1871,
+       0.9537,  0.9537,  0.9467, -0.5492,  0.2270, -0.3763, -0.2927,  0.2443, -0.6507,  1.0076,  1.0271,  1.0271,
+       1.0076,  1.0076,  1.0465,  1.0245,  0.6723, -0.5514, -0.5067,  0.7714,  1.0438,  1.1243,  1.1049,  1.1049,
+       1.0076,  1.0076,  1.0465,  1.0245,  0.6723, -0.5514, -0.5067,  0.7714,  1.0438,  1.1243,  1.1049,  1.1049,
+       1.0076,  1.0076,  1.0465,  1.0245,  0.6723, -0.5514, -0.5067,  0.7714,  1.0438,  1.1243,  1.1049,  1.1049,
+    ],
+  };
+
+  // Front-hood windshield in-cab (R) hotwire bullseye signature extracted from live PS5 `GALLIVANTER` SUV
+  // (`trial3c_opt2_mid.jpg` & `trial3c_opt2_end.jpg`, where S1 is already "in_vehicle" while engineRunning===false):
+  // POS=0.8319..0.8392 vs NEG=0.0000..0.1964 across all non-hotwire frames!
+  const HOTWIRE_FRONTHOOD_R_RING_SIG = {
+    id: "hotwire_fronthood_r_ring_v1",
+    version: 1,
+    roi: [0.468, 0.455, 0.532, 0.555],
+    defaultRoi: [0.468, 0.455, 0.532, 0.555],
+    peakNorm: [0.5008, 0.5056],
+    brightCoreThreshold: 0.72,
+    brightCoreTarget: 0.18,
+    gateBase: 0.75,
+    weakThreshold: 0.58,
+    matchThreshold: 0.60,
+    lockThreshold: 0.80,
+    patchSize: 12,
+    weights: { patchNCC: 0.70, radialContrast: 0.20, brightCore: 0.10, chromaTint: 0.0 },
+    chromaTint: { minLuma: 0.30, minRG: 9.0, minBG: -4.0, hotRedMinLuma: 0.25, hotRedMinR: 135.0, hotRedMinRG: 24.0, refRatio: 0.5660, targetRatio: 0.20 },
+    radialContrast: { rCoreFracH: 0.02, rMidFracH: 0.05, rOuterFracH: 0.08, outerWeight: 0.60, midWeight: 0.40, refContrast: 0.2162, refInnerLuma: 0.6581, refMidLuma: 0.4543, refOuterLuma: 0.4336, targetContrast: 0.42 },
+    patchLuma: [
+      -1.1590, -1.1590,  1.5920,  1.1560, -0.5756,  0.7064,  0.5956, -0.3171,  1.2609,  0.9218,  0.7935,  0.7935,
+      -1.1590, -1.1590,  1.5920,  1.1560, -0.5756,  0.7064,  0.5956, -0.3171,  1.2609,  0.9218,  0.7935,  0.7935,
+      -0.4422, -0.4422,  0.0311, -0.1464,  0.3454,  0.6037,  0.4570,  0.5057,  1.0803,  1.0936,  0.9954,  0.9954,
+       0.9446,  0.9446,  0.9358,  0.4813, -0.3575,  0.7787,  1.1123, -0.4695,  0.7848,  1.9683,  1.5136,  1.5136,
+       1.1640,  1.1640, -0.0617, -0.2392,  1.1616,  0.1277,  0.0725,  0.8474, -0.1270, -0.2159,  0.9246,  0.9246,
+       0.6872,  0.6872,  0.6040,  0.7345, -0.0938,  3.2469,  3.4275,  1.9229,  0.2069,  0.4974, -0.1766, -0.1766,
+      -1.6099, -1.6099, -0.2987, -0.8378, -1.3775,  3.2138,  2.7202, -1.4345, -0.9621, -0.3853, -0.6899, -0.6899,
+      -0.0193, -0.0193, -0.7961,  0.2360,  0.1593,  0.0442, -0.0596,  0.2698,  0.2398, -0.1644,  0.4367,  0.4367,
+      -0.5275, -0.5275, -0.5422, -0.6912,  0.1100, -0.4676, -0.3709,  0.0756, -0.8643, -0.3367, -0.3438, -0.3438,
+      -0.7110, -0.7110, -0.7461, -0.8307, -1.0845, -0.8686, -0.8717, -1.1454, -1.0458, -1.0680, -1.0799, -1.0799,
+      -0.7110, -0.7110, -0.7461, -0.8307, -1.0845, -0.8686, -0.8717, -1.1454, -1.0458, -1.0680, -1.0799, -1.0799,
+      -0.7110, -0.7110, -0.7461, -0.8307, -1.0845, -0.8686, -0.8717, -1.1454, -1.0458, -1.0680, -1.0799, -1.0799,
+    ],
+  };
+
+  // Tight-ROI red/pink sweet-spot detector specifically sized for the smaller top-down/front-hood hotwire (R) ring [0.44..0.56, 0.42..0.59]
+  // so white/silver car roofs outside the ring never dilute the red sweet-spot ratio!
+  const HOTWIRE_TIGHT_RED_SIG = {
+    id: "hotwire_tight_red_v1",
+    roi: [0.44, 0.42, 0.56, 0.59],
+    brightCoreThreshold: 0.72,
+    brightCoreTarget: 0.50,
+    chromaTint: {
+      minLuma: 0.30,
+      minRG: 32.0,
+      minBG: 6.0,
+      hotRedMinLuma: 0.26,
+      hotRedMinR: 150.0,
+      hotRedMinRG: 32.0,
+      targetRatio: 0.09,
+    },
+    radialContrast: {
+      rCoreFracH: 0.02,
+      rMidFracH: 0.05,
+      rOuterFracH: 0.08,
+      outerWeight: 0.60,
+      midWeight: 0.40,
+      targetContrast: 0.42,
+    },
+    weights: { brightCore: 0.0, chromaTint: 1.0, radialContrast: 0.0, patchNCC: 0.0 },
+    gateBase: 0.40,
+  };
+
   function getLiveLockpickParams(o) {
     const ovRoot = globalThis.__FSM_OVERRIDES__;
     const ov = (ovRoot && typeof ovRoot === "object" && ovRoot.nodeParams && typeof ovRoot.nodeParams === "object" && ovRoot.nodeParams.qte_lockpick && typeof ovRoot.nodeParams.qte_lockpick === "object")
@@ -104,15 +201,38 @@
     return (dt > 0 && dt <= 0.5) ? dt : 1 / 60;
   }
 
+  function makeLockpickDtTracker() {
+    const C = globalThis.__FSM_DRIVING_CORE__;
+    if (C && typeof C.createStepDtTracker === "function") {
+      return C.createStepDtTracker(0.5);
+    }
+    return safeDt;
+  }
+
+  function matchSigSafe(ctx, sig) {
+    if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function" || !sig) return 0.0;
+    try {
+      const sc = Number(ctx.cv.match(sig.roi || sig.defaultRoi, sig));
+      return Number.isFinite(sc) ? sc : 0.0;
+    } catch (_e) {
+      return 0.0;
+    }
+  }
+
   function* qte_lockpick(ctx, cfg) {
+    const stepDt = makeLockpickDtTracker();
     const o = Object.assign({
       maxRounds: 3,
       timeoutSec: 12.0,
       waitRingTimeoutSec: null,
       inVehicleWaitRingSec: 0.6, // #246: bright-sunlight white-roof fallback wait before sweeping in-vehicle (R) ignition
       exitOnInVehicle: undefined, // auto-disabled when started already s1 === "in_vehicle" (Trial #10a in-car ignition ring!)
+      isIgnitionAttempt: false, // Round 2+3: top-down / front-hood post-break-window in-cab (R) hotwire mode
+      allowBlindIgnitionSweep: undefined, // defaults to true unless started already in_vehicle without explicit ring (so ○-mash cars don't sweep 15s)
       coarseDegPerSec: 100,
+      maxCoarseStepDeg: 22, // Round 2: prevent low-Hz V3 ticks from jumping >22° over a 25° red sweet-spot!
       fineDegPerSec: 19,
+      maxFineStepDeg: 8,
       holdSec: 1.35,
       minIgnitionHoldSec: 0.85,
       maxHotHoldSec: 3.5,
@@ -122,6 +242,7 @@
       weakScore: LOCKPICK_RING_SIG.weakScore,
       fineScore: LOCKPICK_RING_SIG.fineScore,
       lockScore: LOCKPICK_RING_SIG.lockScore,
+      topdownWeakScore: HOTWIRE_TOPDOWN_R_RING_SIG.weakThreshold,
       redFineScore: LOCKPICK_HOT_RED_SIG.redFineScore,
       redHoldScore: LOCKPICK_HOT_RED_SIG.redHoldScore,
     }, cfg || {});
@@ -131,6 +252,7 @@
     const exitOnInVehicle = o.exitOnInVehicle !== undefined
       ? Boolean(o.exitOnInVehicle)
       : !startedInVehicle;
+    const isIgnitionContext = Boolean(!exitOnInVehicle || o.isIgnitionAttempt);
     const minIgnHold = Math.min(Math.max(Number(o.minIgnitionHoldSec) || 0.85, 0), o.holdSec);
     const needConfirm = Math.max(1, Number(o.confirmFrames) || 2);
     const initialWaitCap =
@@ -141,13 +263,55 @@
       initialWaitCap,
       Math.max(0.1, Number(o.inVehicleWaitRingSec) || 0.6)
     );
-    const effectiveWaitCap = !exitOnInVehicle ? inVehWaitCap : initialWaitCap;
+    const effectiveWaitCap = isIgnitionContext ? inVehWaitCap : initialWaitCap;
+    const topdownWeakTh = Number(o.topdownWeakScore) || 0.58;
+    const maxCoarseDeg = Math.max(5, Number(o.maxCoarseStepDeg) || 22);
+    const maxFineDeg = Math.max(2, Number(o.maxFineStepDeg) || 8);
+
     let elapsed = 0;
     let angle = 0;
     let heldPeakOnce = false;
+    let inVehExitSec = 0;
+    const inVehDebounceSec = o.inVehicleConfirmSec !== undefined
+      ? Math.max(0, Number(o.inVehicleConfirmSec) || 0)
+      : Math.min(0.45, Math.max(0.10, Number(o.timeoutSec || 12.0) * 0.25));
+
+    function checkUnlockedInVehicle(obs, dtStep) {
+      if (!exitOnInVehicle) return false;
+      if (obs && obs.s1 === "in_vehicle") {
+        if (Boolean(obs.engineRunning)) return true;
+        // Round 3: during an explicit in-cab ignition attempt, do NOT abort before holding a peak while an in-cab (R) hotwire ring is actively visible!
+        if (isIgnitionContext && !heldPeakOnce) {
+          const tdNow = Math.max(matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG), matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG));
+          if (tdNow >= topdownWeakTh) {
+            inVehExitSec = 0;
+            return false;
+          }
+        }
+        inVehExitSec += dtStep;
+        return (inVehExitSec + 1e-6) >= inVehDebounceSec;
+      }
+      inVehExitSec = 0;
+      return false;
+    }
+
+    function readRingState(lp) {
+      const doorScore = matchSigSafe(ctx, LOCKPICK_RING_SIG);
+      const tdScore = isIgnitionContext
+        ? Math.max(matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG), matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG))
+        : 0.0;
+      const present = doorScore >= lp.weakScore || (isIgnitionContext && tdScore >= topdownWeakTh);
+      return { doorScore: doorScore, tdScore: tdScore, present: present };
+    }
+
+    function readRedScore() {
+      const doorRed = matchSigSafe(ctx, LOCKPICK_HOT_RED_SIG);
+      const tdRed = isIgnitionContext ? matchSigSafe(ctx, HOTWIRE_TIGHT_RED_SIG) : 0.0;
+      return Math.max(doorRed, tdRed);
+    }
 
     // 0) 先等待畫面中央連續 confirmFrames 幀確認出現鎖環（防日光柏油/井蓋單幀反光誤觸，且不消耗 maxRounds！）
-    // #246: 車內點火 (!exitOnInVehicle) 遇強光銀白車頂時 LOCKPICK_RING_SIG 可能為 0.00，等待 inVehicleWaitRingSec (0.6s) 後直進 lockpick_sweep，搭配 #107 鏡頭狂轉防呆 + LOCKPICK_HOT_RED_SIG 紅峰解鎖。
+    // #246 + Round 2: 車內點火 / 俯視接電 (isIgnitionContext) 遇強光車頂時若鎖環被洗白，等待 <=0.6s 後直進 lockpick_sweep！
     let confirmStreak = 0;
     let sawRing = false;
     let inVehFallbackSweep = false;
@@ -155,9 +319,9 @@
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
-      if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
-      const initScore = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-      if (initScore >= lp.weakScore) {
+      if (checkUnlockedInVehicle(ctx.obs, safeDt(ctx.obs))) return { ok: true, reason: "already_in_vehicle" };
+      const r0 = readRingState(lp);
+      if (r0.present) {
         confirmStreak++;
         if (confirmStreak >= needConfirm) {
           sawRing = true;
@@ -167,11 +331,16 @@
         confirmStreak = 0;
       }
       yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
-      elapsed += safeDt(ctx.obs);
+      const dt0 = stepDt(ctx.obs);
+      elapsed += dt0;
+      if (checkUnlockedInVehicle(ctx.obs, dt0)) return { ok: true, reason: "already_in_vehicle" };
     }
 
+    const allowBlindSweep = o.allowBlindIgnitionSweep !== undefined
+      ? Boolean(o.allowBlindIgnitionSweep)
+      : isIgnitionContext;
     if (!sawRing) {
-      if (!exitOnInVehicle) {
+      if (isIgnitionContext && allowBlindSweep) {
         inVehFallbackSweep = true;
       } else {
         return { ok: false, reason: "timeout_no_ring", elapsed };
@@ -181,39 +350,39 @@
     for (let round = 1; round <= o.maxRounds && elapsed < o.timeoutSec; round++) {
       // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在（遺失後需連續 confirmFrames 幀重新確認）
       let lpRound = getLiveLockpickParams(o);
-      let score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-      if (score < lpRound.weakScore && !(!exitOnInVehicle && inVehFallbackSweep)) {
+      let rState = readRingState(lpRound);
+      if (!rState.present && !(isIgnitionContext && inVehFallbackSweep)) {
         let waitSec = 0;
         let streak = 0;
         while (waitSec < 1.5 && elapsed < o.timeoutSec) {
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
           lpRound = getLiveLockpickParams(o);
-          score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-          if (score >= lpRound.weakScore) {
+          rState = readRingState(lpRound);
+          if (rState.present) {
             streak++;
             if (streak >= needConfirm) break;
           } else {
             streak = 0;
           }
           yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
-          const wdt = safeDt(ctx.obs);
+          const wdt = stepDt(ctx.obs);
           waitSec += wdt;
           elapsed += wdt;
           if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
-          if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
-          if (!exitOnInVehicle && heldPeakOnce && sawEngineFalse && ctx.obs.engineRunning) {
+          if (checkUnlockedInVehicle(ctx.obs, wdt)) return { ok: true, reason: "already_in_vehicle" };
+          if (isIgnitionContext && heldPeakOnce && sawEngineFalse && ctx.obs.engineRunning) {
             return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (angle * 180 / Math.PI) % 360 };
           }
         }
         if (streak < needConfirm) {
-          if (!exitOnInVehicle && heldPeakOnce) {
+          if (isIgnitionContext && heldPeakOnce) {
             return { ok: true, reason: "ignition_ring_cleared", round, angleDeg: (angle * 180 / Math.PI) % 360 };
           }
           continue;
         }
       }
 
-      // 3) 進入轉圈迴圈（粗轉 → 變亮/泛紅減速微調 → 紅峰立刻鎖定角度按住）
+      // 3) 進入轉圈迴圈（粗轉 <=22°/tick → 變亮/泛紅減速微調 → 紅峰立刻鎖定角度按住）
       // 物理防呆：真正的 (R) 勾鎖畫面鏡頭鎖死（obs.motion 低）；若無鎖環卻誤觸，推 rx/ry 會讓 3D 鏡頭狂轉（motion >= 6.5），0.45s 立刻熔斷！
       let camSpinSec = 0;
       const spinAbortSec = Number(o.falseRingAbortSec);
@@ -221,17 +390,18 @@
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
-        score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-        const redScore = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
+        const curRingState = readRingState(lp);
+        const doorScore = curRingState.doorScore;
+        const redScore = readRedScore();
 
         // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度
-        // 步行 (exitOnInVehicle=true) 維持 score >= weakScore 防日光灌木誤觸；
-        // 車內點火 (!exitOnInVehicle) 允許純紅峰 redScore >= redHoldScore 直接鎖定（強光銀白車頂 ringScore=0.00 仍可成功點火）。
-        const redPeakConfirmed = (!exitOnInVehicle || score >= lp.weakScore) && redScore >= lp.redHoldScore;
-        if (redPeakConfirmed || score >= o.lockScore) {
+        // 步行車門 (!isIgnitionContext) 維持 curRingState.present 防日光灌木誤觸；
+        // 車內點火 / 俯視接電 (isIgnitionContext) 允許純紅峰 redScore >= redHoldScore 直接鎖定（強光車頂仍可成功點火）。
+        const redPeakConfirmed = (isIgnitionContext || curRingState.present) && redScore >= lp.redHoldScore;
+        if (redPeakConfirmed || doorScore >= o.lockScore) {
           camSpinSec = 0;
           heldPeakOnce = true;
-          const ringPresentAtHoldStart = score >= lp.weakScore;
+          const ringPresentAtHoldStart = curRingState.present;
           const holdAngle = angle;
           const holdRx = Math.cos(holdAngle);
           const holdRy = Math.sin(holdAngle);
@@ -247,32 +417,29 @@
             const maxHold = Math.max(liveHoldSec, Number(o.maxHotHoldSec) || 3.5);
             if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
             yield { rx: holdRx, ry: holdRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
-            const hdt = safeDt(ctx.obs);
+            const hdt = stepDt(ctx.obs);
             hold += hdt;
             elapsed += hdt;
             // 5) 確認解鎖了嗎？
-            if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") {
+            if (checkUnlockedInVehicle(ctx.obs, hdt)) {
               return { ok: true, reason: "unlocked", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
             }
-            if (!exitOnInVehicle) {
-              // #235 fix: ignore stale engineRunning=true latched before qte_lockpick started!
-              // Only exit on genuine false->true engineRunning edge AFTER minIgnitionHoldSec,
-              // or when the (R) ring itself clearly vanishes for >=0.45s.
+            if (isIgnitionContext) {
               if (sawEngineFalse && ctx.obs.engineRunning && hold >= liveMinIgnHold) {
                 return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
               }
               if (ringPresentAtHoldStart && hold >= 0.35) {
-                const curRing = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-                ringGoneSec = curRing < lpHold.weakScore ? (ringGoneSec + hdt) : 0;
+                const holdRing = readRingState(lpHold);
+                const stillVisible = holdRing.doorScore >= lpHold.weakScore || holdRing.tdScore >= 0.44;
+                ringGoneSec = !stillVisible ? (ringGoneSec + hdt) : 0;
                 if (ringGoneSec >= 0.45) {
                   return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
                 }
               }
             }
             if (hold >= liveHoldSec) {
-              const curRed = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
-              if (!exitOnInVehicle && !ringPresentAtHoldStart) {
-                // #246 white-roof sunlight ignition: exit cleanly once redScore drops below redFineScore for 0.45s after >= holdSec
+              const curRed = readRedScore();
+              if (isIgnitionContext && !ringPresentAtHoldStart) {
                 redClearedSec = curRed < o.redFineScore ? (redClearedSec + hdt) : 0;
                 if (redClearedSec >= 0.45) {
                   return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
@@ -293,12 +460,13 @@
           break;
         }
 
-        // 3b) 鏡頭狂轉防呆：無泛紅且連續 >= falseRingAbortSec 畫面高速旋轉 → 判定誤觸假鎖環立即中止
-        const sdt = safeDt(ctx.obs);
+        // 3b) 鏡頭狂轉防呆：無泛紅且連續 >= falseRingAbortSec 畫面高速旋轉 (且俯視接電鎖環不在畫面上) → 判定誤觸假鎖環立即中止
+        const sdt = stepDt(ctx.obs);
         if (
           spinMotionTh > 0 &&
           spinAbortSec > 0 &&
           redScore < o.redFineScore &&
+          curRingState.tdScore < topdownWeakTh &&
           (Number(ctx.obs.motion) || 0) >= spinMotionTh
         ) {
           camSpinSec += sdt;
@@ -309,13 +477,15 @@
           camSpinSec = 0;
         }
 
-        const isFine = redScore >= o.redFineScore || score >= o.fineScore;
+        const isFine = redScore >= o.redFineScore || doorScore >= o.fineScore;
         const degPerSec = isFine ? o.fineDegPerSec : o.coarseDegPerSec;
-        angle += (degPerSec * Math.PI / 180) * sdt;
+        const maxStep = isFine ? maxFineDeg : maxCoarseDeg;
+        const stepDeg = Math.min(degPerSec * sdt, maxStep);
+        angle += (stepDeg * Math.PI) / 180;
         yield { rx: Math.cos(angle), ry: Math.sin(angle), stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += sdt;
 
-        if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") {
+        if (checkUnlockedInVehicle(ctx.obs, sdt)) {
           return { ok: true, reason: "unlocked", round, heldPeakOnce: heldPeakOnce, angleDeg: (angle * 180 / Math.PI) % 360 };
         }
       }
@@ -326,5 +496,8 @@
 
   globalThis.LOCKPICK_RING_SIG = LOCKPICK_RING_SIG;
   globalThis.LOCKPICK_HOT_RED_SIG = LOCKPICK_HOT_RED_SIG;
+  globalThis.HOTWIRE_TOPDOWN_R_RING_SIG = HOTWIRE_TOPDOWN_R_RING_SIG;
+  globalThis.HOTWIRE_FRONTHOOD_R_RING_SIG = HOTWIRE_FRONTHOOD_R_RING_SIG;
+  globalThis.HOTWIRE_TIGHT_RED_SIG = HOTWIRE_TIGHT_RED_SIG;
   if (typeof registerSkill === "function") registerSkill("qte_lockpick", qte_lockpick);
 })();

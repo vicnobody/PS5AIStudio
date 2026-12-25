@@ -251,6 +251,33 @@ public final class V3MinimalFSMController {
         applyOverrides(overrides, projectDir: URL(fileURLWithPath: projectDir))
     }
 
+    private static func isFullSFTakeoverFromOverrides(_ overrides: [String: Any]) -> Bool {
+        guard let nodeParams = overrides["nodeParams"] as? [String: Any] else {
+            // Default in JS driving shields is 100% SF (takeoverActConf=1.01, takeoverOodConf=1.01)
+            return true
+        }
+        let drv = (nodeParams["opt_a_toggle_shield"] as? [String: Any])
+            ?? (nodeParams["opt_a_driving_shield"] as? [String: Any])
+        guard let drv else { return true }
+        let actTh = (drv["takeoverActConf"] as? NSNumber)?.doubleValue ?? 1.01
+        let oodTh = (drv["takeoverOodConf"] as? NSNumber)?.doubleValue ?? 1.01
+        return actTh >= 1.005 || oodTh >= 1.005
+    }
+
+    /// True when current `fsm_node_overrides.json` (or default JS config) configures 100% SF takeover (`>= 1.01`).
+    public var isFullSFTakeoverConfigured: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return Self.isFullSFTakeoverFromOverrides(_overridesDict)
+    }
+
+    /// True when MinimalFSM is actively executing live actions (not dryRun) in 100% SF takeover mode.
+    public var isActiveFullSFTakeover: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isActive && !_isDryRun && Self.isFullSFTakeoverFromOverrides(_overridesDict)
+    }
+
     public var isActive: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -531,11 +558,15 @@ public final class V3MinimalFSMController {
         lock.lock()
         let h = host
         let activeSnapshot = _isActive
+        let fullSFConfigured = Self.isFullSFTakeoverFromOverrides(_overridesDict)
+        let fullSFActive = activeSnapshot && !_isDryRun && fullSFConfigured
         let matchDiag = matcher.lastDetail
         var dict: [String: Any] = [
             "initialized": h != nil,
             "active": activeSnapshot,
             "dryRun": _isDryRun,
+            "fullSFTakeoverConfigured": fullSFConfigured,
+            "fullSFTakeover": fullSFActive,
             "entrySkill": _entrySkill,
             "hasCurrentScript": _hasCurrentScript,
             "hasPreviousScript": _hasPreviousScript,

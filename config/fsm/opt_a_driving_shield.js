@@ -50,9 +50,9 @@
       phantomL2Min: 0.05,
       cruiseRestoreR2: 0.65,
 
-      // 3. 3-in-1 Corridor Driving SF (live-tunable via __FSM_OVERRIDES__)
-      takeoverActConf: 0.80,
-      takeoverOodConf: 0.78,
+      // 3. 3-in-1 Corridor Driving SF (100% SF default; live-tunable via __FSM_OVERRIDES__)
+      takeoverActConf: 1.01,
+      takeoverOodConf: 1.01,
       wRoad: 0.40,
       wNav: 0.40,
       wCenter: 0.20,
@@ -81,6 +81,9 @@
       egoStuckSec: 2.0,
       egoUnstuckSec: 1.6,
       egoUnstuckCooldownSec: 1.2,
+      wallWedgeR2Thresh: 0.18,
+      wallWedgeMotionMax: 0.35,
+      wallWedgeSec: 1.5,
       blockExitTriangle: true,
     }, cfg || {});
 
@@ -94,10 +97,13 @@
     }
 
     let everInVeh = false;
-    let lastInVehSec = 999.0;
+    let causalVehicleLatched = Boolean(o.causalVehicleLatch || o.assumeInVehicle);
+    let lastInVehSec = causalVehicleLatched ? 0.0 : 999.0;
     let crashLatchSec = 0.0;
     let everPositiveEgoSpeed = false;
     let egoStuckTimer = 0.0;
+    let wallWedgeTimer = 0.0;
+    let unstuckCount = 0;
     let egoUnstuckLeftSec = 0.0;
     let egoUnstuckCooldownSec = 0.0;
     let egoUnstuckSteer = 0.45;
@@ -151,14 +157,21 @@
       const uC = clamp(Number(rawU[1]), 0.0, 1.0);
       const uR = clamp(Number(rawU[2]), 0.0, 1.0);
 
-      if (s1 === "in_vehicle") {
+      const gpsActiveNow = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      if (s1 === "in_vehicle" || (s1 !== "menu" && gpsActiveNow)) {
         everInVeh = true;
         lastInVehSec = 0.0;
-      } else if (everInVeh) {
+        if (gpsActiveNow) causalVehicleLatched = true;
+      } else if (everInVeh || causalVehicleLatched) {
         lastInVehSec += dt;
+        if (causalVehicleLatched && !gpsActiveNow && lastInVehSec >= 3.5) {
+          causalVehicleLatched = false;
+        }
       }
-      const inCrashGrace = everInVeh && lastInVehSec <= o.crashGraceSec;
-      const driveGate = (s1 === "in_vehicle" || inCrashGrace) ? 1.0 : 0.0;
+      const baseGraceSec = Boolean(obs.engineRunning) ? o.crashGraceSec : Math.min(o.crashGraceSec, 1.2);
+      const effCrashGraceSec = causalVehicleLatched ? Math.max(baseGraceSec, 3.5) : baseGraceSec;
+      const inCrashGrace = (everInVeh || causalVehicleLatched) && s1 !== "menu" && lastInVehSec <= effCrashGraceSec;
+      const driveGate = (s1 === "in_vehicle" || (s1 !== "menu" && gpsActiveNow) || inCrashGrace) ? 1.0 : 0.0;
 
       if (egoUnstuckCooldownSec > 0.0) {
         egoUnstuckCooldownSec = Math.max(0.0, egoUnstuckCooldownSec - dt);
@@ -198,6 +211,7 @@
       if (driveGate <= 0.0) {
         crashLatchSec = 0.0;
         egoStuckTimer = 0.0;
+        wallWedgeTimer = 0.0;
         egoUnstuckLeftSec = 0.0;
         if ((s1 === "on_foot" || s1 === "unknown") && Number(obs.qteCls) === 1) {
           yield {
@@ -265,18 +279,61 @@
       const shieldHit =
         (optARisk >= o.riskTrigger && (uC < o.closeCenterUC || Math.min(uL, uR) < o.closeSideU || crashLatchSec > 0.0)) ||
         uC < o.hardCenterUC;
+      const isStationaryPulloutHit = shieldHit && (motion < o.pulloutMotionMax && crashLatchSec <= 0.0 && uC >= 0.12);
+
+      // Active reverse unstuck takes priority over stationary pullout creep (never let forward creep cancel reverse!)
+      if (egoUnstuckLeftSec > 0.0 && (!shieldHit || isStationaryPulloutHit)) {
+        egoUnstuckLeftSec -= dt;
+        if (egoUnstuckLeftSec <= 0.0) {
+          egoUnstuckLeftSec = 0.0;
+          egoUnstuckCooldownSec = o.egoUnstuckCooldownSec;
+          wallWedgeTimer = 0.0;
+        }
+        yield finalizeDriveAction(copyML(ml, {
+          lx: egoUnstuckSteer,
+          r2: 0.0,
+          l2: 0.85,
+          tag: "opt_a_ego_stuck_rev",
+        }), true);
+        continue;
+      }
 
       // Branch 2: Upper-Hood collision shield / crash-cut latch
       if (shieldHit) {
         egoStuckTimer = 0.0;
-        if (motion < o.pulloutMotionMax && crashLatchSec <= 0.0 && uC >= 0.12) {
+        if (isStationaryPulloutHit) {
+          const pullR2 = clamp(Math.max(Number(ml.r2) || 0.0, o.pulloutR2Min), o.pulloutR2Min, o.pulloutR2Max);
+          const k3OffPull = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+          const deadIgnPull = !obs.engineRunning && motion <= 0.001 && egoInfo.egoSpeed <= 0.01;
+          if (o.egoStuckRecovery && !k3OffPull && !deadIgnPull && egoUnstuckCooldownSec <= 0.0 && pullR2 >= o.wallWedgeR2Thresh && motion < o.wallWedgeMotionMax) {
+            wallWedgeTimer += dt;
+            if (wallWedgeTimer >= o.wallWedgeSec) {
+              wallWedgeTimer = 0.0;
+              egoUnstuckSteer = C
+                ? C.computeAwayFromCloserHoodSteer(uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1)
+                : (Math.abs(uR - uL) >= 0.04 ? (uR > uL ? -0.75 : 0.75) : ((unstuckCount % 2 === 0) ? -0.75 : 0.75));
+              unstuckCount++;
+              egoUnstuckLeftSec = Math.max(0.0, o.egoUnstuckSec - dt);
+              if (egoUnstuckLeftSec <= 0.0) egoUnstuckCooldownSec = o.egoUnstuckCooldownSec;
+              yield finalizeDriveAction(copyML(ml, {
+                lx: egoUnstuckSteer,
+                r2: 0.0,
+                l2: 0.85,
+                tag: "opt_a_ego_stuck_rev",
+              }), true);
+              continue;
+            }
+          } else {
+            wallWedgeTimer = 0.0;
+          }
           yield finalizeDriveAction(copyML(ml, {
             lx: steerOpen,
-            r2: clamp(Math.max(Number(ml.r2) || 0.0, o.pulloutR2Min), o.pulloutR2Min, o.pulloutR2Max),
+            r2: pullR2,
             l2: 0.0,
             tag: "opt_a_pullout_creep",
           }), true);
         } else {
+          wallWedgeTimer = 0.0;
           yield finalizeDriveAction(copyML(ml, {
             lx: steerOpen,
             r2: 0.0,
@@ -295,9 +352,12 @@
         switchSeatProbeCooldownSec = 0.45;
         if (detectSwitchSeatPrompt(ctx, obs)) {
           egoStuckTimer = 0.0;
+          wallWedgeTimer = 0.0;
           egoUnstuckLeftSec = 0.0;
           yield* ctx.call("switch_seat", { skipInitialCheck: true });
+          causalVehicleLatched = true;
           egoStuckTimer = 0.0;
+          wallWedgeTimer = 0.0;
           egoUnstuckLeftSec = 0.0;
           switchSeatProbeCooldownSec = 1.5;
           continue;
@@ -307,30 +367,10 @@
       const k3EngineOff = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
       if (k3EngineOff) {
         egoStuckTimer = 0.0;
+        wallWedgeTimer = 0.0;
         egoUnstuckLeftSec = 0.0;
         yield finalizeDriveAction(copyML(ml, { tag: "opt_a_k3_engine_off" }), false);
         continue;
-      }
-
-      // Branch 2.2: active V3.3 egoSpeed reverse unstuck maneuver
-      if (egoUnstuckLeftSec > 0.0) {
-        if (s1 !== "in_vehicle") {
-          egoUnstuckLeftSec = 0.0;
-          egoStuckTimer = 0.0;
-        } else {
-          egoUnstuckLeftSec -= dt;
-          if (egoUnstuckLeftSec <= 0.0) {
-            egoUnstuckLeftSec = 0.0;
-            egoUnstuckCooldownSec = o.egoUnstuckCooldownSec;
-          }
-          yield finalizeDriveAction(copyML(ml, {
-            lx: egoUnstuckSteer,
-            r2: 0.0,
-            l2: 0.85,
-            tag: "opt_a_ego_stuck_rev",
-          }), true);
-          continue;
-        }
       }
 
       // Compute candidate normal driving action first so stuck check uses actual commanded act.r2 / act.l2
@@ -338,12 +378,13 @@
       const mlL2 = Number(ml.l2) || 0.0;
       const mlLX = Number(ml.lx) || 0.0;
       const hasCorridorInputs = C ? C.hasActiveCorridorSensors(obs) : false;
+      const fullCorridorNow = Boolean(C) && (forceCorridorSF || (liveCfg.fullCorridorSF && (hasCorridorInputs || liveCfg.hasExplicitTakeoverCfg)));
       const lowConfCorridorSF =
         Boolean(C) &&
         !liveCfg.corridorTakeoverDisabled &&
         (hasCorridorInputs || liveCfg.hasExplicitTakeoverCfg) &&
         (actConf < liveCfg.takeoverActConf || ood < liveCfg.takeoverOodConf);
-      const willCorridorTakeover = Boolean(C) && (forceCorridorSF || liveCfg.fullCorridorSF || lowConfCorridorSF);
+      const willCorridorTakeover = fullCorridorNow || lowConfCorridorSF;
 
       let candidateAct;
       if (willCorridorTakeover) {
@@ -404,7 +445,7 @@
       // Branch 2.3: strict V3.3 egoSpeed stuck check (ONLY when commanded candidateAct.r2 >= 0.50 && motion < 1.2)
       const egoStuckCond = o.egoStuckRecovery && (C
         ? C.isEgoStuckFrame({
-          inDriving: s1 === "in_vehicle",
+          inDriving: driveGate > 0.0,
           isV33Active: egoInfo.isV33Active,
           cooldownSec: egoUnstuckCooldownSec,
           k3EngineOff: k3EngineOff,
@@ -416,7 +457,7 @@
           egoSpeed: egoInfo.egoSpeed,
           speedMax: o.egoStuckSpeedMax,
         })
-        : (s1 === "in_vehicle" && egoInfo.isV33Active && egoUnstuckCooldownSec <= 0.0 &&
+        : (driveGate > 0.0 && egoInfo.isV33Active && egoUnstuckCooldownSec <= 0.0 &&
            candidateAct.l2 < 0.20 && candidateAct.r2 >= o.egoStuckR2Thresh &&
            motion < o.egoStuckMotionMax && egoInfo.egoSpeed < o.egoStuckSpeedMax));
 
@@ -424,6 +465,7 @@
         egoStuckTimer += dt;
         if (egoStuckTimer >= o.egoStuckSec) {
           egoStuckTimer = 0.0;
+          wallWedgeTimer = 0.0;
           egoUnstuckSteer = steerOpen;
           egoUnstuckLeftSec = Math.max(0.0, o.egoUnstuckSec - dt);
           if (egoUnstuckLeftSec <= 0.0) {
@@ -439,6 +481,49 @@
         }
       } else {
         egoStuckTimer = 0.0;
+      }
+
+      // Branch 2.4: Zero-Motion Wall-Wedge Reverse (even if passing traffic inflates egoSpeed > 0.05 or close depth lowers cmdR2 < 0.50!)
+      const wallWedgeCond = o.egoStuckRecovery && (C
+        ? C.isWallWedgeFrame({
+          inDriving: driveGate > 0.0,
+          cooldownSec: egoUnstuckCooldownSec,
+          k3EngineOff: k3EngineOff,
+          engineRunning: Boolean(obs.engineRunning),
+          egoSpeed: egoInfo.egoSpeed,
+          cmdR2: candidateAct.r2,
+          cmdL2: candidateAct.l2,
+          r2Thresh: o.wallWedgeR2Thresh,
+          motion: motion,
+          motionMax: o.wallWedgeMotionMax,
+        })
+        : (driveGate > 0.0 && egoUnstuckCooldownSec <= 0.0 && !k3EngineOff &&
+           !(!obs.engineRunning && motion <= 0.001 && egoInfo.egoSpeed <= 0.01) &&
+           candidateAct.l2 < 0.20 && candidateAct.r2 >= o.wallWedgeR2Thresh &&
+           motion < o.wallWedgeMotionMax));
+      if (wallWedgeCond) {
+        wallWedgeTimer += dt;
+        if (wallWedgeTimer >= o.wallWedgeSec) {
+          wallWedgeTimer = 0.0;
+          egoStuckTimer = 0.0;
+          egoUnstuckSteer = C
+            ? C.computeAwayFromCloserHoodSteer(uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1)
+            : (Math.abs(uR - uL) >= 0.04 ? (uR > uL ? -0.75 : 0.75) : ((unstuckCount % 2 === 0) ? -0.75 : 0.75));
+          unstuckCount++;
+          egoUnstuckLeftSec = Math.max(0.0, o.egoUnstuckSec - dt);
+          if (egoUnstuckLeftSec <= 0.0) {
+            egoUnstuckCooldownSec = o.egoUnstuckCooldownSec;
+          }
+          yield finalizeDriveAction(copyML(ml, {
+            lx: egoUnstuckSteer,
+            r2: 0.0,
+            l2: 0.85,
+            tag: "opt_a_ego_stuck_rev",
+          }), true);
+          continue;
+        }
+      } else {
+        wallWedgeTimer = 0.0;
       }
 
       yield finalizeDriveAction(candidateAct, false);

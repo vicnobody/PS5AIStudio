@@ -82,6 +82,24 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let appliedAction: V3ClipActionSnapshot
     public let divergenceDetected: Bool
 
+    public static let empty = V3ClipFrameTelemetry(
+        s1State: "unknown",
+        motionEma: 0,
+        upperHoodLCR: [0.85, 0.85, 0.85],
+        rawFrameDiff: 0,
+        actConf: 0,
+        rawActConf: 0,
+        oodConf: 0,
+        rawNeuralRiskProb: 0,
+        fsmActive: false,
+        fsmDryRun: false,
+        fsmTag: "",
+        fsmAction: nil,
+        mlAct: V3ClipActionSnapshot(),
+        appliedAction: V3ClipActionSnapshot(),
+        divergenceDetected: false
+    )
+
     public init(
         s1State: String,
         motionEma: Double,
@@ -115,6 +133,27 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.appliedAction = appliedAction
         self.divergenceDetected = divergenceDetected
     }
+
+    public func toDictionary() -> [String: Any] {
+        let lcr = upperHoodLCR.prefix(3).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
+        return [
+            "s1State": s1State,
+            "motionEma": V3LiveClipRecorder.safeRound(motionEma, decimals: 4),
+            "upperHoodLCR": lcr,
+            "rawFrameDiff": V3LiveClipRecorder.safeRound(rawFrameDiff, decimals: 4),
+            "actConf": V3LiveClipRecorder.safeRound(actConf, decimals: 4),
+            "rawActConf": V3LiveClipRecorder.safeRound(rawActConf, decimals: 4),
+            "oodConf": V3LiveClipRecorder.safeRound(oodConf, decimals: 4),
+            "rawNeuralRiskProb": V3LiveClipRecorder.safeRound(rawNeuralRiskProb, decimals: 4),
+            "fsmActive": fsmActive,
+            "fsmDryRun": fsmDryRun,
+            "fsmTag": fsmTag,
+            "fsmAction": fsmAction?.toDictionary() ?? NSNull(),
+            "mlAct": mlAct.toDictionary(),
+            "appliedAction": appliedAction.toDictionary(),
+            "divergenceDetected": divergenceDetected
+        ]
+    }
 }
 
 /// Configuration for a timed native live clip recording.
@@ -129,13 +168,13 @@ public struct V3LiveClipConfig: Sendable {
 
     public init(
         durationSec: Double = 10.0,
-        fps: Int = 6,
+        fps: Int = 60,
         label: String = "clip",
         sampleMode: String = "audit",
         stepMode: Bool = false
     ) {
-        let clampedDur = durationSec.isFinite ? max(1.0, min(60.0, durationSec)) : 10.0
-        let clampedFPS = max(2, min(30, fps))
+        let clampedDur = durationSec.isFinite ? max(1.0, min(120.0, durationSec)) : 10.0
+        let clampedFPS = max(2, min(60, fps))
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let normMode = sampleMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -236,7 +275,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
         case finalizing
     }
 
-    private let queue = DispatchQueue(label: "ps5.v3.clip.recorder", qos: .utility)
+    private let queue = DispatchQueue(label: "ps5.v3.clip.recorder", qos: .userInitiated)
     private let stateLock = NSLock()
 
     // Shared lock-protected state (fast non-blocking reads from 60Hz loop & HTTP status)
@@ -438,11 +477,12 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
             }
             guard let pb = pixelBuffer else { return .ignore }
             let interval = 1.0 / Double(activeConfig.fps)
-            if activeHasScheduledFrame && nowTs < (activeNextDueTs - 0.004) {
+            let jitterTol = min(0.0075, interval * 0.45)
+            if activeHasScheduledFrame && nowTs < (activeNextDueTs - jitterTol) {
                 return .ignore
             }
             // Backpressure guard so stalled I/O never accumulates CVPixelBuffers in RAM
-            if pendingFramesInFlight >= 8 {
+            if pendingFramesInFlight >= 20 {
                 return .ignore
             }
             activeHasScheduledFrame = true
@@ -582,7 +622,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
 
         do {
             let writer = try AVAssetWriter(outputURL: clipURL, fileType: .mp4)
-            let bitrate = max(500_000, min(6_000_000, Int(Double(w * h) * Double(config.fps) * 0.22)))
+            let bitrate = max(500_000, min(10_000_000, Int(Double(w * h) * Double(config.fps) * 0.16)))
             let videoSettings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: w,
@@ -672,10 +712,10 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
             tSec = 0.0
             pts = .zero
         } else {
-            tSec = max(0.002, nowTs - firstFrameTs)
-            pts = CMTime(seconds: tSec, preferredTimescale: 600)
+            tSec = max(0.001, nowTs - firstFrameTs)
+            pts = CMTime(seconds: tSec, preferredTimescale: 6000)
             if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
-                pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 600))
+                pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 6000))
             }
         }
 
@@ -768,7 +808,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
             input?.markAsFinished()
             let tailPad = 1.0 / Double(context.config.fps)
             let lastSec = lastPTS.isValid ? lastPTS.seconds : actualDur
-            let endPTS = CMTime(seconds: max(actualDur, lastSec + tailPad), preferredTimescale: 600)
+            let endPTS = CMTime(seconds: max(actualDur, lastSec + tailPad), preferredTimescale: 6000)
             writer.endSession(atSourceTime: endPTS)
             writer.finishWriting { [weak self] in
                 guard let self else { return }

@@ -33,6 +33,13 @@ public struct MinimalObs {
     public let navSteerAux: Double
     public let minimapNavSteer: Double
     public let minimapGpsConf: Double
+    public let nearestVeh: [Double]
+    public let vehFrac: Double
+    public let lowerCenterVehFrac: Double
+    public let liveScore: Double
+    public let liveScoreSlope10s: Double
+    public let scoreDropAlert: Bool
+    public let survivalRecommended: Bool
     public let mlAct: MinimalAction
     public let rawFrame: CVPixelBuffer? // 0% HUD 原始幀供 cv.match 使用
 
@@ -62,6 +69,13 @@ public struct MinimalObs {
         navSteerAux: Double = 0.0,
         minimapNavSteer: Double = 0.0,
         minimapGpsConf: Double = 0.0,
+        nearestVeh: [Double] = [],
+        vehFrac: Double = -1.0,
+        lowerCenterVehFrac: Double = -1.0,
+        liveScore: Double = 50.0,
+        liveScoreSlope10s: Double = 0.0,
+        scoreDropAlert: Bool = false,
+        survivalRecommended: Bool = false,
         mlAct: MinimalAction,
         rawFrame: CVPixelBuffer?
     ) {
@@ -71,6 +85,9 @@ public struct MinimalObs {
         }
         let safeRoad9: [Double] = (corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
+        }
+        let safeNearestVeh: [Double] = (nearestVeh.count >= 4 ? Array(nearestVeh.prefix(5)) : []).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
         }
         self.s1 = s1
         self.motion = safeFinite(motion)
@@ -97,6 +114,13 @@ public struct MinimalObs {
         self.navSteerAux = safeFinite(navSteerAux)
         self.minimapNavSteer = safeFinite(minimapNavSteer)
         self.minimapGpsConf = safeFinite(minimapGpsConf)
+        self.nearestVeh = safeNearestVeh
+        self.vehFrac = vehFrac.isFinite ? vehFrac : -1.0
+        self.lowerCenterVehFrac = lowerCenterVehFrac.isFinite ? lowerCenterVehFrac : -1.0
+        self.liveScore = liveScore.isFinite ? max(0.0, min(100.0, liveScore)) : 50.0
+        self.liveScoreSlope10s = safeFinite(liveScoreSlope10s)
+        self.scoreDropAlert = scoreDropAlert
+        self.survivalRecommended = survivalRecommended
         self.mlAct = mlAct
         self.rawFrame = rawFrame
     }
@@ -318,6 +342,7 @@ public final class V3MinimalFSMHost {
         corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
         roadCenterX: 0, roadFrac: 0, gpsDetected: false, navSteerAux: 0,
         minimapNavSteer: 0, minimapGpsConf: 0,
+        liveScore: 50, liveScoreSlope10s: 0, scoreDropAlert: false, survivalRecommended: false,
         mlAct: {}
       },
       flags: {},
@@ -671,7 +696,10 @@ public final class V3MinimalFSMHost {
         let safeCorridorRoad9: [Double] = (obs.corridorRoad9.count == 9 ? obs.corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
         }
-        let obsDict: [String: Any] = [
+        let safeNearestVeh: [Double] = (obs.nearestVeh.count >= 4 ? Array(obs.nearestVeh.prefix(5)) : []).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
+        }
+        var obsDict: [String: Any] = [
             "s1": obs.s1,
             "motion": safeFinite(obs.motion),
             "zDelta": safeFinite(obs.zDelta),
@@ -697,6 +725,11 @@ public final class V3MinimalFSMHost {
             "navSteerAux": safeFinite(obs.navSteerAux),
             "minimapNavSteer": safeFinite(obs.minimapNavSteer),
             "minimapGpsConf": safeFinite(obs.minimapGpsConf),
+            "nearestVeh": safeNearestVeh,
+            "liveScore": max(0.0, min(100.0, safeFinite(obs.liveScore))),
+            "liveScoreSlope10s": safeFinite(obs.liveScoreSlope10s),
+            "scoreDropAlert": obs.scoreDropAlert,
+            "survivalRecommended": obs.survivalRecommended,
             "mlAct": [
                 "lx": obs.mlAct.lx, "ly": obs.mlAct.ly,
                 "rx": obs.mlAct.rx, "ry": obs.mlAct.ry,
@@ -704,6 +737,12 @@ public final class V3MinimalFSMHost {
                 "buttons": obs.mlAct.buttons, "tag": obs.mlAct.tag,
             ],
         ]
+        if obs.vehFrac.isFinite && obs.vehFrac >= 0.0 {
+            obsDict["vehFrac"] = max(0.0, min(1.0, obs.vehFrac))
+        }
+        if obs.lowerCenterVehFrac.isFinite && obs.lowerCenterVehFrac >= 0.0 {
+            obsDict["lowerCenterVehFrac"] = max(0.0, min(1.0, obs.lowerCenterVehFrac))
+        }
         guard let res = ctx.objectForKeyedSubscript("__tick")?.call(withArguments: [obsDict])?.toDictionary() as? [String: Any] else {
             _activeCallStack = []
             return MinimalStepResult(action: obs.mlAct, emergencyStop: true, stopReason: "JS_TICK_FAILED", guardFlags: [:], taskDone: true, callStack: [])

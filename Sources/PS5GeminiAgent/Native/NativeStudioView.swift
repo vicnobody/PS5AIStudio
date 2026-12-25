@@ -222,7 +222,11 @@ public struct NativeStudioView: View {
     @State private var overlayNavOn: Bool = true
     @State private var isPerceptionRowCollapsed: Bool = false
     @State private var dashboardSelectedTab: Int = 0
-    @State private var isWideCallGraphSidebar: Bool = true
+    @State private var isWideCallGraphSidebar: Bool = false
+    @State private var customSidebarWidth: CGFloat? = nil
+    @State private var sidebarDragStartWidth: CGFloat? = nil
+    @State private var isHoveringSidebarDivider: Bool = false
+    @State private var isDraggingSidebarDivider: Bool = false
     @State private var isFullWindowCallGraphOpen: Bool = false
 
     public init(model: NativePS5StudioModel) {
@@ -236,9 +240,22 @@ public struct NativeStudioView: View {
             Divider().background(Color.white.opacity(0.10))
 
             GeometryReader { geo in
-                let rightSidebarWidth: CGFloat = (dashboardSelectedTab == 1 && isWideCallGraphSidebar)
-                    ? min(860, max(700, (geo.size.width * 0.58).rounded()))
-                    : 480
+                let defaultSidebarWidth: CGFloat = {
+                    if dashboardSelectedTab == 1 {
+                        if isWideCallGraphSidebar {
+                            return min(820, max(640, (geo.size.width * 0.52).rounded()))
+                        } else {
+                            return min(560, max(480, (geo.size.width * 0.37).rounded()))
+                        }
+                    }
+                    return 480
+                }()
+                let minSidebarW: CGFloat = 410
+                let maxSidebarW: CGFloat = max(520, min(920, geo.size.width - 360))
+                let rightSidebarWidth: CGFloat = min(
+                    maxSidebarW,
+                    max(minSidebarW, customSidebarWidth ?? defaultSidebarWidth)
+                )
 
                 ZStack {
                     HStack(spacing: 0) {
@@ -253,7 +270,11 @@ public struct NativeStudioView: View {
                             )
 
                         if !isPureTraining {
-                            Divider().background(Color.white.opacity(0.14))
+                            sidebarResizeHandle(
+                                currentWidth: rightSidebarWidth,
+                                minWidth: minSidebarW,
+                                maxWidth: maxSidebarW
+                            )
                             WorldModelV3DashboardView(
                                 model: model,
                                 selectedTabBinding: $dashboardSelectedTab,
@@ -261,7 +282,10 @@ public struct NativeStudioView: View {
                                 isFullWindowCallGraphOpen: $isFullWindowCallGraphOpen
                             )
                             .frame(width: rightSidebarWidth)
-                            .animation(.easeInOut(duration: 0.18), value: rightSidebarWidth)
+                            .animation(
+                                isDraggingSidebarDivider ? nil : .easeInOut(duration: 0.18),
+                                value: rightSidebarWidth
+                            )
                             .transition(.move(edge: .trailing))
                         }
                     }
@@ -284,6 +308,9 @@ public struct NativeStudioView: View {
             model.setPureTrainingMode(newMode == 1)
             model.setMiniTraceExpanded(newMode == 0)
         }
+        .onChange(of: isWideCallGraphSidebar) { _, _ in
+            customSidebarWidth = nil
+        }
         .preferredColorScheme(.dark)
         .onAppear {
             model.setPureTrainingMode(studioMode == 1)
@@ -296,6 +323,65 @@ public struct NativeStudioView: View {
         .sheet(isPresented: $showModelSetupSheet) {
             LocalModelSetupSheet(model: model, onDismiss: { showModelSetupSheet = false })
         }
+    }
+
+    private func sidebarResizeHandle(
+        currentWidth: CGFloat,
+        minWidth: CGFloat,
+        maxWidth: CGFloat
+    ) -> some View {
+        let highlighted = isHoveringSidebarDivider || isDraggingSidebarDivider
+        return ZStack {
+            Color.clear
+            Rectangle()
+                .fill(highlighted ? Color.cyan.opacity(0.75) : Color.white.opacity(0.14))
+                .frame(width: highlighted ? 2 : 1)
+            Capsule()
+                .fill(highlighted ? Color.cyan : Color.white.opacity(0.28))
+                .frame(width: 3, height: 34)
+        }
+        .frame(width: 7)
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            switch phase {
+            case .active:
+                isHoveringSidebarDivider = true
+                NSCursor.resizeLeftRight.set()
+            case .ended:
+                isHoveringSidebarDivider = false
+                if !isDraggingSidebarDivider {
+                    NSCursor.arrow.set()
+                }
+            }
+        }
+        .onTapGesture(count: 2) {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                customSidebarWidth = nil
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { value in
+                    if sidebarDragStartWidth == nil {
+                        sidebarDragStartWidth = currentWidth
+                    }
+                    isDraggingSidebarDivider = true
+                    NSCursor.resizeLeftRight.set()
+                    let startW = sidebarDragStartWidth ?? currentWidth
+                    let proposed = startW - value.translation.width
+                    customSidebarWidth = min(maxWidth, max(minWidth, proposed.rounded()))
+                }
+                .onEnded { _ in
+                    sidebarDragStartWidth = nil
+                    isDraggingSidebarDivider = false
+                    if isHoveringSidebarDivider {
+                        NSCursor.resizeLeftRight.set()
+                    } else {
+                        NSCursor.arrow.set()
+                    }
+                }
+        )
+        .help("拖曳調整右側面板寬度（雙擊還原預設寬度），SF 呼叫圖會隨寬度即時重新排版")
     }
 
     private var topBar: some View {

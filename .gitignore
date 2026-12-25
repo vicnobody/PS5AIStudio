@@ -120,6 +120,8 @@ world_model_v1/v3_live_audit/*
 !world_model_v1/v3_live_audit/*.py
 world_model_v1/v3_trained/
 world_model_v1/v3_pipeline/coreml_v3_bench/
+world_model/v3_pipeline/coreml_v40_bench/
+world_model/v33_trained/coreml_v33/*.tar.gz
 world_model_v1/v3_pipeline/v3_new_pack/
 world_model_v1/v3_pipeline/curated_v3_marathon_manifest.json
 world_model_v1/v3_showcase_site/assets/previews/

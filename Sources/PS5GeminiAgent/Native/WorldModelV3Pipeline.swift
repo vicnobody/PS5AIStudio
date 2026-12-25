@@ -1462,6 +1462,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public let fsmOverride: String
     public let safetyBrakeActive: Bool
     public let lowConfCaution: Bool
+    public let fullSFTakeoverActive: Bool
     public let needsVLMMenuAssist: Bool
     public let humanTakeover: Bool
     public let totalAneMs: Double
@@ -1490,6 +1491,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         fsmOverride: String,
         safetyBrakeActive: Bool,
         lowConfCaution: Bool,
+        fullSFTakeoverActive: Bool = false,
         needsVLMMenuAssist: Bool,
         humanTakeover: Bool,
         totalAneMs: Double,
@@ -1509,6 +1511,7 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
         self.fsmOverride = fsmOverride
         self.safetyBrakeActive = safetyBrakeActive
         self.lowConfCaution = lowConfCaution
+        self.fullSFTakeoverActive = fullSFTakeoverActive
         self.needsVLMMenuAssist = needsVLMMenuAssist
         self.humanTakeover = humanTakeover
         self.totalAneMs = totalAneMs
@@ -2166,7 +2169,13 @@ public final class V3RolloutRecorder: @unchecked Sendable {
                      bgColor: rgba(0.88, 0.12, 0.16, 0.92), borderColor: rgba(1.0, 0.70, 0.70, 1.0), ctx: ctx)
             badgeY += 18
         }
-        if output.lowConfCaution {
+        if output.fullSFTakeoverActive {
+            drawText("100% SF TAKEOVER (V3.3 PERCEPTION ONLY)",
+                     at: CGPoint(x: W - 252, y: badgeY),
+                     size: 9.0, bold: true, color: rgba(0.88, 0.98, 1.0, 1.0),
+                     bgColor: rgba(0.06, 0.24, 0.34, 0.92), borderColor: rgba(0.25, 0.85, 1.0, 0.90), ctx: ctx)
+            badgeY += 18
+        } else if output.lowConfCaution {
             drawText("LOW_CONF_CAUTION (0.55x R2)",
                      at: CGPoint(x: W - 188, y: badgeY),
                      size: 9.0, bold: true, color: rgba(0.10, 0.08, 0.02, 1),
@@ -2430,11 +2439,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     // Pure perception state & compile-safe retired ruleEngine facade (zero 60Hz legacy rule evaluation)
     private var vehicleEngineConfirmedRunning: Bool = false
     private var lastMinimapVisibleFlag: Bool = true
+    private var minimalFSMFullSFTakeoverActiveFlag: Bool = false
     /// Single Chain-of-Thought purity switches (exposed via GET /api/v3/status & POST /api/v3/config)
     private var vlmAssistEnabledFlag: Bool = true
     private var vlmMapAndSellOnlyFlag: Bool = true
     /// K1–K5 runtime hard-invariant watchdog (§6.1)
     private var watchdogK1K5 = V3RuntimeWatchdogK1K5()
+    /// Pure-CPU 1 Hz Live Expected-Score Sparkline tracker (`V(t) ∈ [0, 100]`, 0% GPU)
+    public let liveVitalityTracker = V3LiveVitalityScoreTracker()
+    private var liveVitalityActiveTag: String = ""
+    private var liveVitalityCallStack: [String] = []
+    private var liveVitalityIntentionalHold: Bool = false
+    private var liveVitalityHasQTEOrMenuStep: Bool = false
     /// Zero-cost compile-safe retired facade for untouched `NativeLANWebServer.swift` (`/api/v3/rules`).
     public let ruleEngine = V3RetiredRuleEngineFacade()
     private var latentWatchdog = V3LatentWatchdog()
@@ -2469,6 +2485,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     public var isVehicleEngineConfirmedRunning: Bool {
         lock.withLock { vehicleEngineConfirmedRunning }
+    }
+
+    public func setMinimalFSMFullSFTakeoverActive(_ active: Bool) {
+        lock.withLock { minimalFSMFullSFTakeoverActiveFlag = active }
+    }
+
+    public var isMinimalFSMFullSFTakeoverActive: Bool {
+        lock.withLock { minimalFSMFullSFTakeoverActiveFlag }
     }
 
     public var modelVersionTag: String {
@@ -2763,6 +2787,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             cameraPoseGuard.reset()
             objectMemoryPool.reset()
             watchdogK1K5.reset()
+            if !preserveIntentStage {
+                liveVitalityTracker.reset()
+                liveVitalityActiveTag = ""
+                liveVitalityCallStack = []
+                liveVitalityIntentionalHold = false
+                liveVitalityHasQTEOrMenuStep = false
+            }
             lastVLMAssistRequestTs = 0
             vlmAssistTriggerCount = 0
             if !preserveIntentStage {
@@ -2867,6 +2898,65 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     public var latestWatchdogK1K5: V3RuntimeWatchdogK1K5.Snapshot {
         lock.withLock { watchdogK1K5.latest }
+    }
+
+    public var latestLiveVitality: V3LiveVitalitySnapshot {
+        liveVitalityTracker.latest
+    }
+
+    /// Feeds 60 Hz session + MinimalFSM context into the 1 Hz `V3LiveVitalityScoreTracker` (<0.05 ms CPU, 0% GPU).
+    @discardableResult
+    public func updateLiveVitalityFromSession(
+        nowSec: TimeInterval = Date().timeIntervalSinceReferenceDate,
+        output: V3PipelineOutput? = nil,
+        activeTag: String,
+        activeCallStack: [String],
+        isTriLeak: Bool = false,
+        isWasted: Bool = false,
+        isBustedOCR: Bool = false,
+        isIntentionalBrakeOrMenu: Bool = false,
+        hasActiveQTEOrMenuStep: Bool = false
+    ) -> V3LiveVitalitySnapshot {
+        let out: V3PipelineOutput = lock.withLock {
+            liveVitalityActiveTag = activeTag
+            liveVitalityCallStack = activeCallStack
+            liveVitalityIntentionalHold = isIntentionalBrakeOrMenu
+            liveVitalityHasQTEOrMenuStep = hasActiveQTEOrMenuStep
+            return output ?? lastOutput
+        }
+        guard out.valid else {
+            return liveVitalityTracker.latest
+        }
+        let s1 = out.s1
+        let gpsDetected = s1.hasGpsAux || s1.minimapGpsConf >= 0.35
+        let isWanted = s1.isWanted || s1.activeStates.contains("is_wanted")
+        let isLowHP = s1.isLowHP || s1.activeStates.contains("is_low_hp")
+        let isInWater = s1.state == .inWater || s1.activeStates.contains("is_in_water")
+        let isBusted = isBustedOCR
+            || s1.state == .busted
+            || s1.activeStates.contains("is_busted")
+            || (s1.stateProbs13.count > 8 && s1.stateProbs13[8] >= 0.50)
+        let qteStep = hasActiveQTEOrMenuStep || (s1.qte != .none)
+        let resolvedTag = activeTag.isEmpty ? out.fsmOverride : activeTag
+        let input = V3VitalityTelemetryInput(
+            s1State: s1.state,
+            motion: s1.motionEma,
+            rawNeuralRiskProb: out.s0.rawNeuralRiskProb,
+            uC: s1.upperHoodClearanceCenter,
+            gpsDetected: gpsDetected,
+            activeTag: resolvedTag,
+            activeCallStack: activeCallStack,
+            isWanted: isWanted,
+            isLowHP: isLowHP,
+            isInWater: isInWater,
+            isBusted: isBusted,
+            isWasted: isWasted,
+            isTriLeak: isTriLeak,
+            isIntentionalBrakeOrMenu: isIntentionalBrakeOrMenu,
+            isUnintendedPauseMenu: (s1.state == .menu && !isIntentionalBrakeOrMenu),
+            hasActiveQTEOrMenuStep: qteStep
+        )
+        return liveVitalityTracker.tick(nowSec: nowSec, input: input)
     }
 
     /// Applies Pause-to-Plan generated steps to S2 planner and aligns immediately with current S1 state.
@@ -3072,7 +3162,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "liveInferenceFPS": liveInferenceFPS,
             "fsmOverride": out.fsmOverride,
             "safetyBrakeActive": out.safetyBrakeActive,
-            "lowConfCaution": out.lowConfCaution,
+            "lowConfCaution": (out.fullSFTakeoverActive || isMinimalFSMFullSFTakeoverActive) ? false : out.lowConfCaution,
+            "fullSFTakeover": (out.fullSFTakeoverActive || isMinimalFSMFullSFTakeoverActive),
+            "shadowLowConfDiagnostic": (out.s0.actConf < 0.78 || out.s0.oodConf < 0.55 || out.v3.highSurpriseOOD),
             "needsVLMMenuAssist": out.needsVLMMenuAssist,
             "humanTakeover": out.humanTakeover,
             "rewardProxy": out.rewardProxy,
@@ -3138,6 +3230,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             dict["lastVideoPath"] = last.videoPath
             dict["lastJsonlPath"] = last.jsonlPath
             dict["lastFrameCount"] = last.frameCount
+        }
+        for (k, v) in liveVitalityTracker.latest.toStatusFields() {
+            dict[k] = v
         }
         return dict
     }
@@ -3418,7 +3513,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             lx: output.lx, ly: output.ly, rx: output.rx, ry: output.ry,
             r2: output.r2, l2: output.l2, buttons: output.buttons
         )
-        lock.withLock {
+        let vitInputFromStep: V3VitalityTelemetryInput = lock.withLock {
             lastMinimapVisibleFlag = ruleHints.minimapVisible
             if s1.state != .inVehicle {
                 vehicleEngineConfirmedRunning = false
@@ -3444,12 +3539,47 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 fsmOverride: output.fsmOverride,
                 humanTakeover: humanTakeover
             )
+            let vitTag = liveVitalityActiveTag.isEmpty ? output.fsmOverride : liveVitalityActiveTag
+            let vitStack = liveVitalityCallStack
+            let vitIntentional = liveVitalityIntentionalHold
+                || ruleHints.isMapSearchRunning
+                || ruleHints.isPayNSpraySellMenu
+                || output.safetyBrakeActive
+            let vitQteStep = liveVitalityHasQTEOrMenuStep
+                || (s1.qte != .none)
+                || !ruleHints.activeQTEType.isEmpty
+                || ruleHints.isPayNSpraySellMenu
+                || ruleHints.isKeyClonerDoorMenu
+                || ruleHints.isPassengerSeatPrompt
+            let vitBusted = s1.state == .busted
+                || s1.activeStates.contains("is_busted")
+                || (s1.stateProbs13.count > 8 && s1.stateProbs13[8] >= 0.50)
+            let vitInput = V3VitalityTelemetryInput(
+                s1State: s1.state,
+                motion: s1.motionEma,
+                rawNeuralRiskProb: s0.rawNeuralRiskProb,
+                uC: s1.upperHoodClearanceCenter,
+                gpsDetected: s1.hasGpsAux || s1.minimapGpsConf >= 0.35,
+                activeTag: vitTag,
+                activeCallStack: vitStack,
+                isWanted: s1.isWanted || s1.activeStates.contains("is_wanted"),
+                isLowHP: s1.isLowHP || s1.activeStates.contains("is_low_hp"),
+                isInWater: s1.state == .inWater || s1.activeStates.contains("is_in_water"),
+                isBusted: vitBusted,
+                isWasted: false,
+                isTriLeak: false,
+                isIntentionalBrakeOrMenu: vitIntentional,
+                isUnintendedPauseMenu: (s1.state == .menu && !vitIntentional),
+                hasActiveQTEOrMenuStep: vitQteStep
+            )
             inferTimestamps.append(nowTs)
             let cutoff = nowTs - 1.0
             if let firstKeep = inferTimestamps.firstIndex(where: { $0 >= cutoff }), firstKeep > 0 {
                 inferTimestamps.removeFirst(firstKeep)
             }
+            return vitInput
         }
+        _ = liveVitalityTracker.tick(nowSec: nowTs, input: vitInputFromStep)
 
         // 7. Record into V3RolloutRecorder if recording is active (async drop-if-busy, 0ms stall!)
         if recorder.isRecording {
@@ -3665,10 +3795,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 inferTimestamps.removeFirst(firstKeep)
             }
         }
+        let fullSFNow = lock.withLock { minimalFSMFullSFTakeoverActiveFlag }
         return V3PipelineOutput(
             valid: true, lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: 0, activeKeys: [],
             s2: s2, s1: s1, s0: s0, fsmOverride: "HUMAN_TAKEOVER",
-            safetyBrakeActive: false, lowConfCaution: (s0.actConf < 0.78 || s0.oodConf < 0.55),
+            safetyBrakeActive: false, lowConfCaution: fullSFNow ? false : (s0.actConf < 0.78 || s0.oodConf < 0.55),
+            fullSFTakeoverActive: fullSFNow,
             needsVLMMenuAssist: false, humanTakeover: true, totalAneMs: totalMs,
             rewardProxy: 0.0, explanationZh: "shadow", timestampSec: nowTs,
             modelVersion: modelVersionTag
@@ -5635,7 +5767,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let l2Byte = UInt8(max(0.0, min(255.0, (rawL2 * 255.0).rounded())))
         let activeKeys = Self.buttonNamesFromBitmask(buttonsMask)
 
-        let lowConfCaution = (s0.actConf < 0.78 || s0.oodConf < 0.55 || v3.highSurpriseOOD)
+        let fullSFNow = lock.withLock { minimalFSMFullSFTakeoverActiveFlag }
+        let lowConfCaution = fullSFNow ? false : (s0.actConf < 0.78 || s0.oodConf < 0.55 || v3.highSurpriseOOD)
         let needsVLMMenuAssist = (s2.activeNode.id == "sell_car_menu" && (s1.state == .menu || ruleHints.isPayNSpraySellMenu))
         let verTag = modelVersionTag
         let rewardProxy = computeRewardProxy(s1: s1, s0: s0, safetyBrake: false, humanTakeover: humanTakeover)
@@ -5661,6 +5794,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             fsmOverride: "NONE",
             safetyBrakeActive: false,
             lowConfCaution: lowConfCaution,
+            fullSFTakeoverActive: fullSFNow,
             needsVLMMenuAssist: needsVLMMenuAssist,
             humanTakeover: humanTakeover,
             totalAneMs: totalAneMs,

@@ -123,3 +123,76 @@ V3.2-proto（Ep 01–04）與 V3.2-MH（Ep 01–06 提前停訓封存）以極�
 - **GitHub Code & Docs (`origin/main`)**：`https://github.com/vicnobody/PS5AIStudio`（最新 V3.3 完訓提交含 `models_v33.py`、`gcp_v33_step2_world_model.py`、`stage2_v33_history.json`、`v33_trained_coreml_m4_benchmark.json`、`v33_qa_ab_report.json` 與本論文）
 - **GitHub Pure-Model Release (`v3.3-models`)**：https://github.com/vicnobody/PS5AIStudio/releases/tag/v3.3-models （內含 `wm_v33_best.pt`、`vision_v31_best.pt`、`coreml_v33_m4_fp16.tar.gz`，與 `v3.0-coreml-models`、`v3.1-models` 並存）
 - **Google Drive (`13_V3.3_FlowWarp_PhysRisk_20261225/`)**：https://drive.google.com/drive/folders/1Q8c-Vylik05fJSy0-k3NAg_GHkVyIaiM （收錄 `checkpoints/`、`coreml_v33/`、`hud_videos_mp4/`、`logs_and_paper/`、`visual_proofs/`，嚴格保留 `01..12` 既有資料夾不動）。
+
+---
+
+## 6. V3.3 實機閉環反思：為何「過度信任模型、兩邊打架」沒有效率，與 100% SF ＋ Swarm 15 分鐘目標函數（$S_{15}$）
+
+### 6.1 實機閉環的真實教訓：過度相信 V3.3 策略輸出導致「雙系統互搶控制權」
+雖然 V3.3 在離線未見驗證集上創下 `PhysRisk11 AUC_hard = 0.7226 / 0.9733`、`Gate B = 100%` 與 `Gate C` 三視距全勝的紀錄，但在 **PS5 實機閉環測試（2026-12-25）** 中暴露了極為明確的工程效率瓶頸——核心病根在於**過度信任尚未具備完整負樣本邊界的 V3.3 策略頭（`act_cont / mlAct`）與單幀感知分類，導致神經模型與確定性狀態機（SF, Skill FSM）兩邊打架**：
+
+1. **半神經／半 SF 互搶控制權（Hybrid Policy Tug-of-War）**：
+   - 舊預設將接管門檻設為 `takeoverActConf = 0.80`：只要神經模型自評 `ActC >= 80%`，系統就把手把交還給 V3.3 `mlAct`，但模型在實機長尾情境下經常輸出 `R2 = 2%` 原地發呆、莫名煞停或低速擺盪；同時底層 Swift 管線仍在 `ActC < 78% || OOD < 55%` 時觸發 `FSM: LOW_CONF_CAUTION (⚠️ 低信心減速)`。兩套決策邏輯不斷切換拉扯，既無法穩定走完「偷車 → 設 GPS → 賣車」閉環，也讓工程團隊無法從 log 區分是 SF 規則錯還是神經網路亂按。
+2. **過度依賴單幀神經感知造成實機卡死（`2026-12-25 17:26` 高架橋卡柱實證案例）**：
+   - 實機中深色廂型車（`CORKED WINES`）已成功偷車、設好噴漆店導航並駛至距離噴漆店僅 **`484 英尺`** 處，車頭頂在夜間高架橋下的綠色水泥柱前。
+   - **失敗鏈 A（單幀狀態誤判）**：暗處黑車使 `VisionV31` 輸出 `s1State = "on_foot"`；只要小地圖青色 GPS 路徑閃斷 `0.5s`，駕駛 SF 便誤判已下車並交回步行 `lock_and_approach_target`（推步行左搖桿 `LY`，同時 GF K6 `on_foot` 遮罩將 `R2 / L2` 強制歸零），導致車輛原地鎖死。
+   - **失敗鏈 B（外來光流干擾神經時速表）**：旁邊車道的對向來車造成畫面光流變化，使 V3.3 神經車速計回報 `egoSpeed = 0.29`（大於原本卡死門檻 `0.05`），直接掩蓋了本車實際靜止（`motion = 0.05`）的事實，且又因為 V3.3 啟用而關閉了舊版 `bumperUnstuck` 後備機制，導致車輛永遠無法觸發 `L2 = 0.85` 倒車脫困。
+3. **執行調度內耗**：早期多 Agent 每 3.5 分鐘輪換搶佔單一 PS5 主機，大量時間耗損在重載存檔與交接；且未加容量上限的離線資料打包腳本曾寫出 `19 GB` 暫存檔並佔用 `377%` CPU，反向干擾實機流暢度。
+
+### 6.2 架構定錨：全面切換 **100% SF 接管**（V3.3 嚴格降格為純 60Hz 感知器 ＋ Shadow 評估器）
+為根除「兩邊打架」，自 2026-12-25 17:30 起正式確立以下原則，並作為 **V4.0 訓練前資料收集與實機驗證的標準架構**：
+- **100% SF + GF K6 控制權**：程式碼預設鎖死 `takeoverActConf = 1.01, takeoverOodConf = 1.01`，關閉實機神經 `mlAct` 直通與 `LOW_CONF_CAUTION` 假降速提示（UI 改顯示 `🤖 100% SF 接管 (V3.3 僅感知)`）。
+- **V3.3 雙重角色定位**：(1) **60Hz 純感知感測器**（提供 `depth`、`semSeg`、`qte_logits`、`PhysRisk11`、`ego_speed`）；(2) **背景 Shadow 評估器**（持續對比 `mlAct` vs `sfAct`，自動收割成 V4.0 的 `K6 Action-DPO` 與 `Corridor DAgger` 蒸餾樣本）。
+- **抗單幀感知噪聲加固**：導入 **因果載具鎖存（Causal Vehicle Latch）**（偷車／換位／設噴漆店 GPS／偵測到 GPS 後，跨過暗處 `s1="on_foot"` 閃爍）與 **零動量卡牆強制倒車**（`cmdR2 >= 0.18 && motion < 0.35` 持續 `>= 1.5s` 即倒車脫困，不再被對向來車的 `egoSpeed` 誤導）。
+- **單一 PS5 獨佔拍片＋離線平行流水線**：同一時間最多僅 1 位 Worker 持有 PS5 租約跑完目標批次，其餘 Worker 平行執行離線審片、挖掘、打包與 QA。
+
+### 6.3 Swarm 15 分鐘自檢目標函數（$S_{15}$）—— 量化防止卡死與無效空轉
+為讓多 Agent Swarm 與 Coordinator 能客觀偵測自己是否陷入無效閉環或卡死，系統正式確立每 **15 分鐘（$T_{\text{window}} = 900\text{ s}$）** 結算一次的目標函數（完整執行規範見 [`docs/SWARM_OBJECTIVE_FUNCTION.md`](SWARM_OBJECTIVE_FUNCTION.md)）：
+
+$$
+S_{15} =
+\underbrace{\max\!\left(0,\; 5 - T_{\text{dead}}\right)}_{\text{存活暴擊乘數 }(0\text{死}=5\times)}
+\times
+\left[
+  \underbrace{U_{\text{eff}}}_{\text{有效遊玩占比}}
+  \cdot
+  \underbrace{\sum_{k} W_k \left(\frac{T_{\text{ref}}}{\max(T_k,\, T_{\min})}\right)^{2}}_{\text{大目標達成} \times \text{時間平方反比}}
+  +
+  \underbrace{150 \cdot \sqrt{B_{\text{found}} \cdot B_{\text{fixed}}} \cdot \rho_{\text{proof}}}_{\text{抓蟲}\times\text{修蟲 (需前後影片驗證)}}
+\right]
+\cdot M_{\text{combo}} \cdot M_{\text{novelty}} \cdot M_{\text{sys}}
+\;-\;
+\underbrace{400 \cdot \max\!\left(0,\; T_{\text{dead}} - 5\right)^{2}}_{\text{超時死掉平方倒扣}}
+$$
+
+#### 關鍵設計與防作弊（Anti-Reward-Hacking）機制
+1. **有效遊玩占比 $U_{\text{eff}} = \dfrac{T_{\text{active\_play}}}{15\text{ min} - T_{\text{env\_interrupt}}}$**：僅計算真實移動（`motion > 0.25`）或有效 QTE／選單導航／駕駛操作時間；原地發呆與貼牆空轉不計入，主機斷線則另計 $T_{\text{env\_interrupt}}$ 不混入 AI 評分。
+2. **大目標權重 × 完成時間平方反比**（$T_{\text{ref}} = 3.0\text{ min},\, T_{\min} = 0.5\text{ min}$）：
+   - 階梯權重避免冷啟動零分梯度：偷車上車 `+150` → 換位／點火起步 `+200` → 設好噴漆店 GPS `+400` → GPS 距離每推進 100 英尺 `+50` → 入庫 1 支通過 `3×2` 縮圖驗收的 `0%-HUD` V4.0 訓練片 `+800` → **端到端賣車入帳 `+3,000`**。
+   - 時間平方反比強迫追求極致流暢度：`1.5` 分鐘內完賽倍率為 $4\times$，拖到 `9` 分鐘僅剩 $0.11\times$。
+3. **抓蟲 × 修蟲雙證據鎖（$\sqrt{B_{\text{found}} \cdot B_{\text{fixed}}} \cdot \rho_{\text{proof}}$）**：取幾何平均防止狂報假蟲灌水；$\rho_{\text{proof}} = 1$ 嚴格要求「修前失敗片 + 修後通過片 + 單元測試 PASS」，無證據直接 `× 0`。
+4. **死亡／無效耗損時間 $T_{\text{dead}}$（分鐘）與負數拆分防擺爛**：
+   - 併入 $T_{\text{dead}}$ 的全部實機失敗狀態：**角色死亡（`Wasted`）**、**被警察逮捕（`Busted`，每次另加 `+1.5 min` 固定罰時）**、**掉水受困（`>5s`）**、**卡柱／卡牆／地下室死路（`motion < 0.35` 持續 `>10s`）**、**副駕未換位或未點火空停（`>10s`）**、**誤入無關暫停選單（`>5s`）**、**行駛中誤跳車（`TriLeak > 0`）**，以及**錄出被隔離進 `TIER_D` 廢片的耗時**。
+   - **為何拆分 `(5 - T_dead)`？** 若直接拿負數乘上正向總分，當 $T_{\text{dead}} > 5$ 時會出現「越努力達成目標、負分越慘」的病態激勵而誘使系統擺爛；改為 `max(0, 5 - T_dead) × 正向得分 - 400 × max(0, T_dead - 5)²` 後，**0 死時間享 `5×` 暴擊、滿 5 分鐘正向分歸零、超過 5 分鐘平方倒扣**，始終驅動系統立即熔斷止血。
+5. **三大進階彩蛋倍率與紅牌熔斷**：
+   - **連勝倍率 $M_{\text{combo}} = 1 + 0.25 \times \text{streak}$**：連續乾淨完賽或連續驗過訓練片疊加倍率，只要出現 1 次卡牆廢片或被捕立刻歸零。
+   - **稀缺資料含金量 $M_{\text{novelty}}$**：重複開無聊直路依 $1/\sqrt{N}$ 遞減；成功捕獲 V4.0 稀缺事件（最後 0.5 秒急煞／急閃、夜間人行道邊界、完整賣車）享 **`3.0×`** 加成。
+   - **系統潔淨倍率 $M_{\text{sys}}$**：若任何背景腳本持續吃爆主機 CPU `> 200%` 或超出 `4.0 GB` 暫存硬上限，直接 `× 0.5`。
+   - **紅牌硬條款**：碰觸禁區存檔（`儲存遊戲`／Slot 1／使用者存檔 Slot 7–13）、污染訓練集（燒入 HUD 或混入廢片）、無影片證據幻覺回報，觸發即強制停機／該輪歸零。
+
+| 15 分鐘自檢指標 | 健康區間 | 預警（立即調整策略） | 紅燈（強制熔斷／重派） |
+| :--- | :--- | :--- | :--- |
+| **$T_{\text{dead}}$** | `< 1.5 min` | `1.5 – 3.5 min` | `>= 5.0 min`（存活乘數歸零） |
+| **有效遊玩占比 $U_{\text{eff}}$** | `>= 65%` | `40% – 65%` | `< 40%`（租約內耗或建置卡住） |
+| **有證據交付 $\rho_{\text{proof}}$** | 每 15m `>= 1` 支片／測試 | 連 1 輪為 `0` | 連 2 輪為 `0` |
+| **主機 CPU / 暫存硬碟** | `< 150%` / `< 4.0 GB` | `150% – 200%` | `> 200%` 或 `> 4.0 GB` |
+
+### 6.4 反向思維升級：當 $T_{\text{dead}}$ 升高時，主動觸發「活命 SF（Survival / Recovery SF）」並反哺訓練集
+與其只把 $T_{\text{dead}}$ 當成事後扣分或直接放棄重載，更積極的閉環策略是把每一個會增加 $T_{\text{dead}}$ 的危險狀態，都轉化成**可即時接管的「活命 SF（`survival_recovery`）」與高價值脫困教材（Recovery DAgger）**：
+- **高優先級自救反射表**：
+  - 卡柱／卡牆（`motion < 0.35` 持續 `>= 1.5s`）→ `unstuck_reverse`（已落地：`L2=0.85` 反向打舵脫困）
+  - 副駕未換位／未點火 → `switch_seat` / `k3_hotwire`（已落地）
+  - 誤入非任務暫停選單 → `menu_escape`（已落地：`circle` 安全退回，嚴禁觸碰 `儲存遊戲`）
+  - 觸發警星（`is_wanted`）／低血交火（`is_low_hp` / `is_in_combat`）→ 規劃 `evade_police_sf`（立刻脫離衝突點、維持車速避免靜止遭捕 `Busted`）
+  - 落水受困（`is_in_water`）→ 規劃 `swim_to_shore_sf`（朝最近岸際深度梯度游回登岸）
+- **雙重複利效應**：活命 SF 成功把角色從陷阱救出來後，不但能直接把實機 $T_{\text{dead}}$ 壓低、搶回 `(5 - T_dead)` 存活倍率，這段「從險境恢復回正常道路」的乾淨無 HUD 操作軌跡，更是一般人類平順駕駛示範中最稀缺的 **Recovery / Out-of-Distribution 自救資料**，可直接回饋給 V4.0 訓練集提升抗崩潰韌性。

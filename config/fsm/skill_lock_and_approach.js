@@ -1,0 +1,1006 @@
+// skill_lock_and_approach.js — Modular 3-Phase Closed-Loop Visual Target Lock & On-Foot Approach SF
+// Phases:
+//   1) acquire_target : Corridor-guided smooth scan along high (corridorRoad9 x corridorDepth9) asphalt
+//                       until nearestVeh[4] >= 0.45 or a localized road-edge depth-object dip is locked.
+//                       Maintains EMA target track (emaCx, emaCy, emaW, emaH, emaArea, emaVelCx) across
+//                       brief 1-2+ frame detector dropouts without losing lock or spinning camera.
+//   2) approach_flank : PD visual servoing (lx = clamp(kp*(emaCx - targetAimX) + kd*emaVelCx, -0.75, 0.75),
+//                       rx = clamp(camKp*(emaCx - 0.50), -0.35, 0.35)) with dynamic forward deceleration
+//                       from ly = -0.98 (brisk walk, area < 0.04) down to ly = -0.45 (precision dock,
+//                       area >= 0.09 or upperHoodLCR[1] < 0.26), plus automatic pillar/bollard sidestep
+//                       when corridorDepth9[4] < 0.24 while target is still small.
+//   3) dock_at_door   : Confirms arrival via obs.qteCls === 1 (triangle door prompt), DOOR_TRI_PROMPT_SIG
+//                       CPU feature match, or sustained close vehicle flank contact
+//                       (vehFrac >= 0.12 && upperHoodLCR[1] < 0.24), brakes cleanly (ly = 0, lx = 0, rx = 0)
+//                       facing the door, and returns { ok: true, reason: "target_docked", finalVehBox, ... }.
+// Compatible with macOS JavaScriptCore (V3MinimalFSMHost.swift) & Slot 1 static_guards.js (K2-K6).
+
+(function () {
+  const CORRIDOR_X = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
+
+  // Empirically extracted 0.05ms pure-CPU signature from live PS5 GTA VI door prompt (`save1_pre_hud_2112.jpg`):
+  // POS = 0.8517 on `△ 複製鑰匙` prompt vs maxNEG = 0.3131 across 9 sidewalk/vehicle/menu/hotwire frames.
+  const DOOR_TRI_PROMPT_SIG = {
+    id: "door_tri_prompt_v1",
+    version: 1,
+    roi: [0.352, 0.382, 0.412, 0.442],
+    defaultRoi: [0.352, 0.382, 0.412, 0.442],
+    peakNorm: [0.3803, 0.4333],
+    brightCoreThreshold: 0.72,
+    brightCoreTarget: 0.02,
+    gateBase: 0.90,
+    weakThreshold: 0.58,
+    matchThreshold: 0.78,
+    lockThreshold: 0.80,
+    patchSize: 12,
+    weights: { patchNCC: 0.85, chromaTint: 0.15, brightCore: 0.0, radialContrast: 0.0 },
+    chromaTint: {
+      minLuma: 0.30,
+      minRG: 9.0,
+      minBG: -4.0,
+      hotRedMinLuma: 0.25,
+      hotRedMinR: 135.0,
+      hotRedMinRG: 24.0,
+      refRatio: 0.0817,
+      targetRatio: 0.20,
+    },
+    radialContrast: {
+      rCoreFracH: 0.02,
+      rMidFracH: 0.05,
+      rOuterFracH: 0.08,
+      outerWeight: 0.60,
+      midWeight: 0.40,
+      refContrast: 0.0502,
+      refInnerLuma: 0.3270,
+      refMidLuma: 0.3335,
+      refOuterLuma: 0.2434,
+      targetContrast: 0.42,
+    },
+    patchLuma: [
+       0.2451,  0.2451,  0.1872,  0.1004,  0.1872,  0.2017,  0.3175,  0.4333, -0.0588, -0.7824, -0.9561, -0.9561,
+       0.2451,  0.2451,  0.1872,  0.1004,  0.1872,  0.2017,  0.3175,  0.4333, -0.0588, -0.7824, -0.9561, -0.9561,
+       0.4477,  0.4477,  0.3030,  0.2161, -0.0154,  0.1438,  0.2885,  0.2596, -0.3482, -0.7824, -0.6956, -0.6956,
+      -1.0574, -1.0574, -1.5784,  0.6503, -0.6522,  5.1739, -0.1909,  0.1231, -0.0505, -0.6500,  2.4019,  2.4019,
+      -0.9706, -0.9706, -1.4047,  3.6605,  3.2842,  1.1699, -0.3640,  0.0067,  0.6235,  0.0087,  2.9541,  2.9541,
+      -0.1891, -0.1891, -0.1601, -0.9127,  2.5317, -0.2468,  0.3301, -0.2846, -0.7381, -1.2845,  0.0323,  0.0323,
+      -0.1312, -0.1312, -0.0154,  0.1583,  0.0425,  0.0906,  0.3574,  0.6400,  0.5255, -0.9760, -1.3873, -1.3873,
+      -0.1312, -0.1312, -0.0154,  0.1583,  0.0425,  0.0906,  0.3574,  0.6400,  0.5255, -0.9760, -1.3873, -1.3873,
+      -0.1312, -0.1312, -0.0154,  0.1583,  0.0425,  0.0906,  0.3574,  0.6400,  0.5255, -0.9760, -1.3873, -1.3873,
+      -0.1312, -0.1312, -0.0154,  0.1583,  0.0425,  0.0906,  0.3574,  0.6400,  0.5255, -0.9760, -1.3873, -1.3873,
+      -0.1312, -0.1312, -0.0154,  0.1583,  0.0425,  0.0906,  0.3574,  0.6400,  0.5255, -0.9760, -1.3873, -1.3873,
+      -0.1312, -0.1312, -0.0154,  0.1583,  0.0425,  0.0906,  0.3574,  0.6400,  0.5255, -0.9760, -1.3873, -1.3873,
+    ],
+  };
+
+  // Rejects mock/constant cv.match stubs in unit tests that return a fixed number regardless of ROI/signature.
+  const BLIND_MATCHER_PROBE_SIG = {
+    id: "__blind_matcher_probe_lock_v1",
+    roi: [0.0, 0.0, 0.02, 0.02],
+    brightCoreThreshold: 0.98,
+    brightCoreTarget: 1.0,
+    chromaTint: {
+      minLuma: 0.10,
+      minRG: 200.0,
+      minBG: 200.0,
+      hotRedMinLuma: 0.99,
+      hotRedMinR: 255.0,
+      hotRedMinRG: 200.0,
+      targetRatio: 1.0,
+    },
+    weights: { brightCore: 0.5, chromaTint: 0.5, radialContrast: 0.0, patchNCC: 0.0 },
+    gateBase: 0.0,
+  };
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function round3(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 0;
+  }
+
+  function round4(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
+  }
+
+  function safeDt(obs) {
+    const dt = obs && Number(obs.dt);
+    return (dt > 0 && dt <= 0.5) ? dt : (1 / 60);
+  }
+
+  function makeDtTracker() {
+    const C = globalThis.__FSM_DRIVING_CORE__;
+    if (C && typeof C.createStepDtTracker === "function") {
+      return C.createStepDtTracker(0.5);
+    }
+    return safeDt;
+  }
+
+  function isShadowMode(cfg) {
+    if (typeof globalThis.isGlobalShadowMode === "function") {
+      return globalThis.isGlobalShadowMode(cfg);
+    }
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    return !!(c.allOff || c.dryRun || c.mode === "shadow" || c.mode === "off");
+  }
+
+  function copyMlAct(mlAct, tag) {
+    if (typeof globalThis.cloneMlAct === "function") {
+      return globalThis.cloneMlAct(mlAct, { tag: tag });
+    }
+    const ml = mlAct && typeof mlAct === "object" ? mlAct : {};
+    return {
+      lx: Number(ml.lx) || 0,
+      ly: Number(ml.ly) || 0,
+      rx: Number(ml.rx) || 0,
+      ry: Number(ml.ry) || 0,
+      r2: Number(ml.r2) || 0,
+      l2: Number(ml.l2) || 0,
+      buttons: Array.isArray(ml.buttons) ? ml.buttons.slice() : [],
+      tag: tag,
+    };
+  }
+
+  function getLiveParams() {
+    const ov = globalThis.__FSM_OVERRIDES__;
+    if (ov && typeof ov === "object" && ov.nodeParams && typeof ov.nodeParams === "object") {
+      const p = ov.nodeParams.lock_and_approach_target;
+      if (p && typeof p === "object") return p;
+    }
+    return null;
+  }
+
+  function readParam(liveOv, cfg, key, fallback) {
+    if (liveOv && liveOv[key] !== undefined && liveOv[key] !== null && Number.isFinite(Number(liveOv[key]))) {
+      return Number(liveOv[key]);
+    }
+    if (cfg && cfg[key] !== undefined && cfg[key] !== null && Number.isFinite(Number(cfg[key]))) {
+      return Number(cfg[key]);
+    }
+    return fallback;
+  }
+
+  function readUpperHood(obs) {
+    if (obs && Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3) {
+      return [
+        clamp(Number(obs.upperHoodLCR[0]) || 0, 0.0, 1.0),
+        clamp(Number(obs.upperHoodLCR[1]) || 0, 0.0, 1.0),
+        clamp(Number(obs.upperHoodLCR[2]) || 0, 0.0, 1.0),
+      ];
+    }
+    return [0.85, 0.85, 0.85];
+  }
+
+  function readCorridor9(obs) {
+    const hood = readUpperHood(obs);
+    const D = new Array(9);
+    const R = new Array(9);
+    const hasD = obs && Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9;
+    const hasR = obs && Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+    for (let i = 0; i < 9; i++) {
+      if (hasD && Number.isFinite(Number(obs.corridorDepth9[i]))) {
+        D[i] = clamp(Number(obs.corridorDepth9[i]), 0.0, 1.0);
+      } else {
+        const xi = CORRIDOR_X[i];
+        const t = xi <= 0.0 ? (xi + 0.88) / 0.88 : xi / 0.88;
+        D[i] = xi <= 0.0
+          ? clamp(hood[0] * (1.0 - t) + hood[1] * t, 0.0, 1.0)
+          : clamp(hood[1] * (1.0 - t) + hood[2] * t, 0.0, 1.0);
+      }
+      if (hasR && Number.isFinite(Number(obs.corridorRoad9[i]))) {
+        R[i] = clamp(Number(obs.corridorRoad9[i]), 0.0, 1.0);
+      } else {
+        R[i] = 0.50;
+      }
+    }
+    const rawD4 = D[4];
+    // Deshadow third-person ego shoulder silhouette in Bin 3 when neighbors Bin 2 & Bin 4 are open
+    if (D[2] >= 0.50 && D[4] >= 0.50 && D[3] < 0.35) {
+      D[3] = 0.5 * (D[2] + D[4]);
+      if (R[2] >= 0.35 && R[4] >= 0.35 && R[3] < 0.10) {
+        R[3] = 0.5 * (R[2] + R[4]);
+      }
+    }
+    return { D: D, R: R, rawD4: rawD4, hood: hood };
+  }
+
+  function matchDoorPromptSig(ctx, sig, thresh) {
+    if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function" || !sig) return 0.0;
+    try {
+      const roi = Array.isArray(sig.roi) ? sig.roi : (Array.isArray(sig.defaultRoi) ? sig.defaultRoi : [0.352, 0.382, 0.412, 0.442]);
+      const sc = Number(ctx.cv.match(roi, sig));
+      if (!Number.isFinite(sc) || sc < Math.min(0.35, thresh * 0.6)) return 0.0;
+      const probe = Number(ctx.cv.match(BLIND_MATCHER_PROBE_SIG.roi, BLIND_MATCHER_PROBE_SIG));
+      if (Number.isFinite(probe) && Math.abs(sc - probe) <= 0.12) return 0.0;
+      return sc;
+    } catch (_err) {
+      return 0.0;
+    }
+  }
+
+  /**
+   * Extracts high-confidence vehicle detection from `obs.nearestVeh = [cx, cy, w, h, conf]`.
+   */
+  function parseNearestVeh(obs, minConf) {
+    if (!obs || !Array.isArray(obs.nearestVeh) || obs.nearestVeh.length < 4) return null;
+    const cx = Number(obs.nearestVeh[0]);
+    const cy = Number(obs.nearestVeh[1]);
+    const w = Number(obs.nearestVeh[2]);
+    const h = Number(obs.nearestVeh[3]);
+    const conf = obs.nearestVeh.length >= 5 && Number.isFinite(Number(obs.nearestVeh[4]))
+      ? Number(obs.nearestVeh[4])
+      : 1.0;
+    if (!Number.isFinite(cx) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+    if (w < 0.018 || h < 0.018 || conf < minConf) return null;
+    // Ignore bottom-left minimap box
+    if (cx < 0.24 && Number.isFinite(cy) && cy > 0.68) return null;
+    const cleanCy = Number.isFinite(cy) ? clamp(cy, 0.0, 1.0) : 0.56;
+    const cleanW = clamp(w, 0.018, 0.98);
+    const cleanH = clamp(h, 0.018, 0.98);
+    return {
+      cx: clamp(cx, 0.0, 1.0),
+      cy: cleanCy,
+      w: cleanW,
+      h: cleanH,
+      area: cleanW * cleanH,
+      conf: clamp(conf, 0.0, 1.0),
+      box: [round4(cx), round4(cleanCy), round4(cleanW), round4(cleanH), round4(conf)],
+      source: "nearest_veh",
+    };
+  }
+
+  /**
+   * Secondary target detector: locates a localized depth-object dip sitting on or beside an open road edge
+   * (`corridorRoad9 x corridorDepth9`) when a curb-parked car has not yet crossed CenterNet's peak threshold.
+   */
+  function findRoadEdgeDepthDip(obs, corridor, opts) {
+    if (!obs || !corridor) return null;
+    const D = corridor.D;
+    const R = corridor.R;
+    const dipMinDelta = (opts && Number.isFinite(opts.dipMinDelta)) ? opts.dipMinDelta : 0.16;
+    const minDipDepth = 0.23; // closer than 0.23 is an immediate wall/pillar, not a lockable mid-range street car
+    const maxDipDepth = 0.64;
+
+    let roadDepthSum = 0;
+    let roadWeightSum = 0;
+    let hasNonDefault = false;
+    for (let i = 0; i < 9; i++) {
+      if (Math.abs(D[i] - 0.85) > 1e-4 || Math.abs(R[i] - 0.50) > 1e-4) {
+        hasNonDefault = true;
+      }
+      if (R[i] >= 0.25 && D[i] >= 0.50) {
+        roadDepthSum += D[i] * R[i];
+        roadWeightSum += R[i];
+      }
+    }
+    if (!hasNonDefault || roadWeightSum < 0.20) return null;
+    const openRoadMeanD = roadDepthSum / roadWeightSum;
+
+    let best = null;
+    for (let i = 1; i <= 7; i++) {
+      const di = D[i];
+      if (di < minDipDepth || di > maxDipDepth) continue;
+      const leftD = D[i - 1];
+      const rightD = D[i + 1];
+      const neighborOpenD = Math.max(leftD, rightD);
+      const neighborRoad = Math.max(R[i - 1], R[i], R[i + 1]);
+      if (neighborRoad < 0.28) continue;
+
+      const localContrast = neighborOpenD - di;
+      const globalContrast = openRoadMeanD - di;
+      const dipDelta = Math.max(localContrast, 0.85 * globalContrast);
+      if (localContrast < 0.11 || dipDelta < dipMinDelta) continue;
+
+      // Favor strong depth contrast near paved road edge without wildly extreme peripheral bins
+      const centerPref = 1.0 - 0.18 * Math.abs(CORRIDOR_X[i]);
+      const score = dipDelta * (0.65 + 0.35 * neighborRoad) * centerPref;
+      if (!best || score > best.score) {
+        const cx = clamp(0.50 + 0.50 * CORRIDOR_X[i], 0.06, 0.94);
+        const estW = clamp(0.11 + 0.14 * clamp((0.64 - di) / 0.40, 0.0, 1.0), 0.08, 0.26);
+        const estH = clamp(estW * 0.72, 0.06, 0.20);
+        const estConf = clamp(0.36 + 0.50 * dipDelta, 0.36, 0.68);
+        best = {
+          score: score,
+          binIdx: i,
+          dipDelta: dipDelta,
+          cx: cx,
+          cy: 0.56,
+          w: estW,
+          h: estH,
+          area: estW * estH,
+          conf: estConf,
+          box: [round4(cx), 0.56, round4(estW), round4(estH), round4(estConf)],
+          source: "road_depth_dip",
+        };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Computes high-road-score corridor direction (`corridorRoad9 x corridorDepth9`) for smooth target acquisition.
+   */
+  function computeCorridorSearchGuidance(corridor, preferredSign) {
+    const D = corridor.D;
+    const R = corridor.R;
+    const scores = new Array(9);
+    let bestIdx = 4;
+    let bestScore = -1.0;
+    let leftMass = 0.0;
+    let rightMass = 0.0;
+
+    for (let i = 0; i < 9; i++) {
+      const clear = D[i] < 0.26 ? 0.0 : D[i];
+      const sc = clear * (0.76 * R[i] + 0.24 * (1.0 - 0.22 * Math.abs(CORRIDOR_X[i])));
+      scores[i] = sc;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestIdx = i;
+      }
+      if (i <= 3) leftMass += sc;
+      if (i >= 5) rightMass += sc;
+    }
+
+    let xStar = 0.0;
+    if (bestScore > 1e-4) {
+      let wSum = scores[bestIdx];
+      let xSum = CORRIDOR_X[bestIdx] * scores[bestIdx];
+      if (bestIdx > 0 && scores[bestIdx - 1] > 0) {
+        const wl = 0.5 * scores[bestIdx - 1];
+        wSum += wl;
+        xSum += CORRIDOR_X[bestIdx - 1] * wl;
+      }
+      if (bestIdx < 8 && scores[bestIdx + 1] > 0) {
+        const wr = 0.5 * scores[bestIdx + 1];
+        wSum += wr;
+        xSum += CORRIDOR_X[bestIdx + 1] * wr;
+      }
+      xStar = wSum > 1e-6 ? (xSum / wSum) : CORRIDOR_X[bestIdx];
+    } else {
+      xStar = (preferredSign >= 0 ? 0.55 : -0.55);
+    }
+
+    const massDiff = rightMass - leftMass;
+    let panSign = preferredSign >= 0 ? 1.0 : -1.0;
+    if (Math.abs(massDiff) >= 0.16) {
+      panSign = massDiff > 0 ? 1.0 : -1.0;
+    } else if (Math.abs(xStar) >= 0.20) {
+      panSign = xStar > 0 ? 1.0 : -1.0;
+    }
+
+    const centerClear = corridor.rawD4 >= 0.45 && corridor.hood[1] >= 0.45;
+    return {
+      xStar: xStar,
+      panSign: panSign,
+      leftMass: leftMass,
+      rightMass: rightMass,
+      centerClear: centerClear,
+      bestScore: bestScore,
+    };
+  }
+
+  /**
+   * Computes PD visual-servo approach controls + dynamic deceleration + obstacle/pillar sidestep.
+   */
+  function computeApproachServoControl(obs, corridor, track, params, prevRx, snagActive) {
+    const uL = corridor.hood[0];
+    const uC = corridor.hood[1];
+    const uR = corridor.hood[2];
+    const d4 = corridor.rawD4;
+    const vehFrac = (obs && obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0) ? Number(obs.vehFrac) : 0.0;
+    const lowerVeh = (obs && obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0)
+      ? Number(obs.lowerCenterVehFrac)
+      : 0.0;
+
+    // Effective apparent size combines bounding-box area and full-frame vehicle semantic fraction
+    const effArea = Math.max(track.emaArea, vehFrac * 0.55, lowerVeh * 0.70);
+
+    // Gentle camera centering (strictly bounded within [-maxCamRx, +maxCamRx], zero wild spin, decayed during dropout)
+    const camErr = track.emaCx - 0.50;
+    let rawRx = Math.abs(camErr) < params.camDeadband
+      ? 0.0
+      : clamp(params.camKp * camErr, -params.maxCamRx, params.maxCamRx);
+    if (track.dropoutSec > 0) {
+      rawRx *= clamp(1.0 - (track.dropoutSec / Math.max(params.dropoutHoldSec, 0.10)), 0.0, 0.55);
+    }
+    const smoothRx = round4(clamp(0.62 * rawRx + 0.38 * (Number(prevRx) || 0), -params.maxCamRx, params.maxCamRx));
+
+    // Obstacle / Pillar Sidestep: center depth bin corridorDepth9[4] < 0.24 while target is still small
+    // (or physical snag against curb bollard while far from door).
+    const pillarBlocked = (d4 < params.sidestepDepthThresh) &&
+      (track.emaArea < params.sidestepMaxTargetArea) &&
+      (vehFrac < params.dockVehFracMin * 0.85);
+
+    if (pillarBlocked || snagActive) {
+      const leftClear = corridor.D[1] + corridor.D[2] + 0.65 * corridor.R[2] + 0.55 * uL;
+      const rightClear = corridor.D[6] + corridor.D[7] + 0.65 * corridor.R[6] + 0.55 * uR;
+      const targetBias = (track.emaCx - 0.50) * 0.90;
+      const sideScore = (rightClear - leftClear) + targetBias;
+      const sideSign = Math.abs(sideScore) >= 0.03
+        ? (sideScore >= 0 ? 1.0 : -1.0)
+        : (track.emaCx >= 0.50 ? 1.0 : -1.0);
+      const stepLx = clamp(sideSign * params.sidestepLx, -0.75, 0.75);
+      const stepLy = snagActive
+        ? 0.24 // brief backward-diagonal unhook from curb lip / bollard
+        : (d4 < 0.16 || uC < 0.18 ? -0.22 : -0.44);
+      return {
+        lx: round4(stepLx),
+        ly: round4(stepLy),
+        rx: smoothRx,
+        sidestepping: true,
+        effArea: effArea,
+      };
+    }
+
+    // Proportional-Derivative lateral visual servoing toward vehicle door flank
+    const errX = track.emaCx - params.targetAimX;
+    const rawLx = Math.abs(errX) < params.aimDeadband
+      ? 0.0
+      : (params.kp * errX + params.kd * track.emaVelCx);
+    const lx = round4(clamp(rawLx, -params.maxSteerLx, params.maxSteerLx));
+
+    // Smooth dynamic forward deceleration curve:
+    //   - brisk walk ly = fastWalkLy (-0.98) when effArea < slowStartArea (0.04) and uC >= 0.42
+    //   - smooth ramp down to slowDockLy (-0.45) as effArea -> slowFullArea (0.09) or uC -> dockApproachHood (0.26)
+    let ly;
+    if (effArea >= params.slowFullArea || uC < params.dockApproachHood) {
+      ly = params.slowDockLy;
+    } else if (effArea <= params.slowStartArea && uC >= 0.44) {
+      ly = params.fastWalkLy;
+    } else {
+      const areaProgress = clamp(
+        (effArea - params.slowStartArea) / Math.max(params.slowFullArea - params.slowStartArea, 0.01),
+        0.0,
+        1.0
+      );
+      const hoodProgress = clamp(
+        (0.44 - uC) / Math.max(0.44 - params.dockApproachHood, 0.02),
+        0.0,
+        1.0
+      );
+      const blend = Math.max(areaProgress, hoodProgress);
+      ly = params.fastWalkLy + blend * (params.slowDockLy - params.fastWalkLy);
+    }
+
+    // Slightly moderate forward push during steep lateral alignment right near the car
+    if (Math.abs(errX) > 0.26 && effArea >= params.slowStartArea * 1.3) {
+      ly = Math.max(ly, params.slowDockLy * 0.88);
+    }
+
+    return {
+      lx: lx,
+      ly: round4(clamp(ly, -1.0, 0.0)),
+      rx: smoothRx,
+      sidestepping: false,
+      effArea: effArea,
+    };
+  }
+
+  function* lock_and_approach_target(ctx, cfg) {
+    const stepDt = makeDtTracker();
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+
+    if (ctx.obs && ctx.obs.s1 === "menu") {
+      return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
+    }
+    if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning)) {
+      return { ok: true, reason: "already_in_vehicle", finalVehBox: null };
+    }
+
+    function resolveLiveConfig() {
+      const lv = getLiveParams();
+      return {
+        timeoutSec: clamp(readParam(lv, c, "timeoutSec", 22.0), 2.0, 28.0),
+        acquireMaxSec: clamp(readParam(lv, c, "acquireMaxSec", 8.5), 1.0, 16.0),
+        acquireConfMin: clamp(readParam(lv, c, "acquireConfMin", 0.45), 0.25, 0.90),
+        maintainConfMin: clamp(readParam(lv, c, "maintainConfMin", 0.34), 0.20, 0.85),
+        emaAlpha: clamp(readParam(lv, c, "emaAlpha", 0.40), 0.10, 1.0),
+        dropoutHoldSec: clamp(readParam(lv, c, "dropoutHoldSec", 0.55), 0.10, 2.0),
+        targetAimX: clamp(readParam(lv, c, "targetAimX", 0.48), 0.32, 0.68),
+        kp: clamp(readParam(lv, c, "kp", 1.65), 0.40, 3.20),
+        kd: clamp(readParam(lv, c, "kd", 0.16), 0.0, 0.80),
+        maxSteerLx: clamp(readParam(lv, c, "maxSteerLx", 0.75), 0.25, 0.85),
+        aimDeadband: clamp(readParam(lv, c, "aimDeadband", 0.018), 0.0, 0.08),
+        camKp: clamp(readParam(lv, c, "camKp", 0.35), 0.0, 0.45),
+        maxCamRx: clamp(readParam(lv, c, "maxCamRx", 0.35), 0.05, 0.42),
+        camDeadband: clamp(readParam(lv, c, "camDeadband", 0.032), 0.0, 0.12),
+        fastWalkLy: clamp(readParam(lv, c, "fastWalkLy", -0.98), -1.0, -0.30),
+        slowDockLy: clamp(readParam(lv, c, "slowDockLy", -0.45), -0.80, -0.20),
+        slowStartArea: clamp(readParam(lv, c, "slowStartArea", 0.04), 0.01, 0.20),
+        slowFullArea: clamp(readParam(lv, c, "slowFullArea", 0.09), 0.03, 0.35),
+        dockApproachHood: clamp(readParam(lv, c, "dockApproachHood", 0.26), 0.15, 0.45),
+        sidestepDepthThresh: clamp(readParam(lv, c, "sidestepDepthThresh", 0.24), 0.12, 0.40),
+        sidestepMaxTargetArea: clamp(readParam(lv, c, "sidestepMaxTargetArea", 0.068), 0.02, 0.18),
+        sidestepLx: clamp(readParam(lv, c, "sidestepLx", 0.72), 0.35, 0.82),
+        acquirePanRx: clamp(readParam(lv, c, "acquirePanRx", 0.28), 0.08, 0.38),
+        acquireWalkLy: clamp(readParam(lv, c, "acquireWalkLy", -0.42), -0.75, 0.0),
+        sweepHalfPeriodSec: clamp(readParam(lv, c, "sweepHalfPeriodSec", 5.8), 1.5, 9.0),
+        acquireVehFracMin: clamp(readParam(lv, c, "acquireVehFracMin", 0.065), 0.03, 0.25),
+        dipMinDelta: clamp(readParam(lv, c, "dipMinDelta", 0.16), 0.08, 0.40),
+        dipConfirmTicks: Math.max(1, Math.round(readParam(lv, c, "dipConfirmTicks", 2))),
+        dockVehFracMin: clamp(readParam(lv, c, "dockVehFracMin", 0.12), 0.06, 0.40),
+        dockLowerVehMin: clamp(readParam(lv, c, "dockLowerVehMin", 0.10), 0.05, 0.35),
+        dockHoodMax: clamp(readParam(lv, c, "dockHoodMax", 0.24), 0.12, 0.40),
+        dockBoxAreaMin: clamp(readParam(lv, c, "dockBoxAreaMin", 0.15), 0.07, 0.45),
+        dockConfirmSec: clamp(readParam(lv, c, "dockConfirmSec", 0.14), 0.0, 0.80),
+        brakeSettleSec: clamp(readParam(lv, c, "brakeSettleSec", 0.24), 0.05, 1.0),
+        doorPromptThresh: clamp(readParam(lv, c, "doorPromptThresh", DOOR_TRI_PROMPT_SIG.matchThreshold), 0.45, 0.92),
+        doorPromptSig: (c.doorPromptSig && typeof c.doorPromptSig === "object")
+          ? c.doorPromptSig
+          : (globalThis.DOOR_TRI_PROMPT_SIG || DOOR_TRI_PROMPT_SIG),
+        enableDepthDipLock: (lv && lv.enableDepthDipLock !== undefined)
+          ? Boolean(lv.enableDepthDipLock)
+          : (c.enableDepthDipLock !== undefined ? Boolean(c.enableDepthDipLock) : true),
+        maxReacquires: Math.max(0, Math.round(readParam(lv, c, "maxReacquires", 3))),
+      };
+    }
+
+    const initCfg = resolveLiveConfig();
+    if (isShadowMode(c)) {
+      let shadowElapsed = 0;
+      const cap = Math.min(initCfg.timeoutSec, 4.0);
+      while (shadowElapsed < cap) {
+        if (Number(ctx.obs && ctx.obs.qteCls) === 1) {
+          return { ok: true, reason: "shadow_target_docked", bypassed: true, elapsedSec: round3(shadowElapsed) };
+        }
+        yield Object.assign(copyMlAct(ctx.obs && ctx.obs.mlAct, "neg:lock_and_approach_target"), {
+          allowUnmaskedNegSample: true,
+        });
+        shadowElapsed += stepDt(ctx.obs);
+      }
+      return { ok: false, reason: "shadow_bypass_timeout", bypassed: true, elapsedSec: round3(shadowElapsed) };
+    }
+
+    // Smoothed EMA target tracker state
+    const track = {
+      locked: false,
+      source: "none",
+      emaCx: 0.50,
+      emaCy: 0.56,
+      emaW: 0.0,
+      emaH: 0.0,
+      emaArea: 0.0,
+      emaVelCx: 0.0,
+      peakConf: 0.0,
+      lastBox: null,
+      dropoutSec: 0.0,
+      dropoutCount: 0,
+      dipStreak: 0,
+    };
+
+    let totalElapsed = 0.0;
+    let acquireSec = 0.0;
+    let approachSec = 0.0;
+    let dockSec = 0.0;
+    let closeContactStreakSec = 0.0;
+    let snagStuckSec = 0.0;
+    let snagEscapeLeftSec = 0.0;
+    let sidestepTicks = 0;
+    let reacquires = 0;
+    let prevRx = 0.0;
+    let lastDoorSigScore = 0.0;
+    let phase = "acquire_target";
+    let dockTrigger = null;
+
+    const initCorridor = readCorridor9(ctx.obs);
+    let sweepDir = computeCorridorSearchGuidance(initCorridor, 1.0).panSign;
+    let sweepPhaseSec = 0.0;
+
+    function lockOrUpdateTrack(det, dt, alphaOverride) {
+      const alpha = !track.locked
+        ? 1.0
+        : (alphaOverride !== undefined ? alphaOverride : resolveLiveConfig().emaAlpha);
+      const prevCx = track.emaCx;
+      track.emaCx = clamp(prevCx + alpha * (det.cx - prevCx), 0.0, 1.0);
+      track.emaCy = clamp(track.emaCy + alpha * (det.cy - track.emaCy), 0.0, 1.0);
+      track.emaW = track.locked ? (track.emaW + alpha * (det.w - track.emaW)) : det.w;
+      track.emaH = track.locked ? (track.emaH + alpha * (det.h - track.emaH)) : det.h;
+      track.emaArea = track.locked ? (track.emaArea + alpha * (det.area - track.emaArea)) : det.area;
+      if (track.locked && dt > 1e-4) {
+        const instVel = clamp((track.emaCx - prevCx) / dt, -2.5, 2.5);
+        track.emaVelCx = clamp(0.55 * track.emaVelCx + 0.45 * instVel, -2.5, 2.5);
+      } else {
+        track.emaVelCx = 0.0;
+      }
+      track.locked = true;
+      track.source = det.source;
+      if (det.conf > track.peakConf) track.peakConf = det.conf;
+      track.lastBox = det.box.slice();
+      track.dropoutSec = 0.0;
+    }
+
+    function evaluateDockCondition(obs, corridor, o, dt) {
+      if (Number(obs && obs.qteCls) === 1) {
+        return "qte_door_prompt";
+      }
+      const uC = corridor.hood[1];
+      const uMin = Math.min(corridor.hood[0], corridor.hood[1], corridor.hood[2]);
+      const vehFrac = (obs && obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0) ? Number(obs.vehFrac) : -1.0;
+      const lowerVeh = (obs && obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0)
+        ? Number(obs.lowerCenterVehFrac)
+        : -1.0;
+      const snapVehNow = parseNearestVeh(obs, o.maintainConfMin);
+      const hasConfirmedVehTrack =
+        (track.locked && (track.source === "nearest_veh" || track.peakConf >= o.acquireConfMin || vehFrac >= 0.18)) ||
+        Boolean(snapVehNow && (snapVehNow.area >= 0.06 || snapVehNow.conf >= o.acquireConfMin));
+      const hasCloseDoorContext =
+        hasConfirmedVehTrack &&
+        (vehFrac >= 0.09 ||
+          lowerVeh >= 0.06 ||
+          track.emaArea >= 0.065 ||
+          (snapVehNow && snapVehNow.area >= 0.065));
+
+      lastDoorSigScore = hasCloseDoorContext
+        ? matchDoorPromptSig(ctx, o.doorPromptSig, o.doorPromptThresh)
+        : 0.0;
+      if (hasCloseDoorContext && lastDoorSigScore >= o.doorPromptThresh) {
+        return "cv_door_prompt_sig";
+      }
+
+      const semanticClose =
+        hasConfirmedVehTrack &&
+        ((vehFrac >= o.dockVehFracMin && uC < o.dockHoodMax) ||
+          (lowerVeh >= o.dockLowerVehMin && (uC < o.dockHoodMax + 0.02 || uMin < o.dockHoodMax)));
+      const boxClose =
+        track.locked &&
+        track.emaArea >= o.dockBoxAreaMin &&
+        Math.abs(track.emaCx - o.targetAimX) <= 0.24 &&
+        (uC < o.dockHoodMax + 0.02 || corridor.rawD4 < o.dockHoodMax + 0.02);
+
+      if (semanticClose || boxClose) {
+        closeContactStreakSec += dt;
+        if ((closeContactStreakSec + 1e-6) >= o.dockConfirmSec) {
+          return semanticClose ? "close_vehicle_contact" : "close_bbox_contact";
+        }
+      } else {
+        closeContactStreakSec = Math.max(0.0, closeContactStreakSec - dt * 0.5);
+      }
+      return null;
+    }
+
+    while (totalElapsed < resolveLiveConfig().timeoutSec) {
+      const o = resolveLiveConfig();
+      const obs = ctx.obs || {};
+      if (obs.s1 === "menu") {
+        return {
+          ok: false,
+          reason: "aborted_in_menu",
+          finalVehBox: track.lastBox,
+          stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+        };
+      }
+      if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning)) {
+        return {
+          ok: true,
+          reason: "already_in_vehicle",
+          finalVehBox: track.lastBox,
+          stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+        };
+      }
+
+      const dtProbe = safeDt(obs);
+      const corridor = readCorridor9(obs);
+
+      // Immediate arrival check across both acquire & approach phases
+      if (phase !== "dock_at_door") {
+        const trig = evaluateDockCondition(obs, corridor, o, dtProbe);
+        if (trig) {
+          const snapDet = parseNearestVeh(obs, 0.22);
+          if (snapDet) lockOrUpdateTrack(snapDet, dtProbe, 0.65);
+          dockTrigger = trig;
+          phase = "dock_at_door";
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // Phase 1: acquire_target
+      // ---------------------------------------------------------------------
+      if (phase === "acquire_target") {
+        const primaryVeh = parseNearestVeh(obs, o.acquireConfMin);
+        if (primaryVeh) {
+          track.dipStreak = 0;
+          lockOrUpdateTrack(primaryVeh, dtProbe, 1.0);
+          phase = "approach_flank";
+          continue;
+        }
+
+        if (o.enableDepthDipLock) {
+          const dipTarget = findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta });
+          if (dipTarget) {
+            track.dipStreak += 1;
+            if (track.dipStreak >= o.dipConfirmTicks) {
+              lockOrUpdateTrack(dipTarget, dtProbe, 1.0);
+              phase = "approach_flank";
+              continue;
+            }
+          } else if (
+            (obs.vehFrac !== undefined && Number(obs.vehFrac) >= o.acquireVehFracMin) ||
+            (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= o.acquireVehFracMin * 0.72)
+          ) {
+            track.dipStreak += 1;
+            if (track.dipStreak >= o.dipConfirmTicks) {
+              // Estimate target azimuth from minimum depth bin / hood asymmetry
+              let minIdx = 4;
+              let minD = 2.0;
+              for (let bi = 1; bi <= 7; bi++) {
+                if (corridor.D[bi] < minD) {
+                  minD = corridor.D[bi];
+                  minIdx = bi;
+                }
+              }
+              const asym = clamp((corridor.hood[0] - corridor.hood[2]) * 0.45, -0.28, 0.28);
+              const estCx = minD < 0.72
+                ? clamp(0.50 + 0.50 * CORRIDOR_X[minIdx], 0.14, 0.86)
+                : clamp(0.50 + asym, 0.22, 0.78);
+              const vf = Math.max(Number(obs.vehFrac) || 0, Number(obs.lowerCenterVehFrac) || 0);
+              const estW = clamp(Math.sqrt(vf * 1.15), 0.10, 0.42);
+              const estH = clamp(estW * 0.75, 0.08, 0.34);
+              lockOrUpdateTrack({
+                cx: estCx,
+                cy: 0.58,
+                w: estW,
+                h: estH,
+                area: estW * estH,
+                conf: clamp(0.42 + vf * 1.5, 0.42, 0.78),
+                box: [round4(estCx), 0.58, round4(estW), round4(estH), round4(clamp(0.42 + vf * 1.5, 0.42, 0.78))],
+                source: "semantic_veh_frac",
+              }, dtProbe, 1.0);
+              phase = "approach_flank";
+              continue;
+            }
+          } else {
+            track.dipStreak = 0;
+          }
+        }
+
+        if (acquireSec >= o.acquireMaxSec && reacquires === 0 && totalElapsed >= o.acquireMaxSec) {
+          // Relax vehicle confidence slightly after full corridor sweep if a faint vehicle is visible
+          const faintVeh = parseNearestVeh(obs, o.maintainConfMin);
+          if (faintVeh) {
+            lockOrUpdateTrack(faintVeh, dtProbe, 1.0);
+            phase = "approach_flank";
+            continue;
+          }
+        }
+
+        const guide = computeCorridorSearchGuidance(corridor, sweepDir);
+        if (sweepPhaseSec >= o.sweepHalfPeriodSec) {
+          sweepDir = -sweepDir;
+          sweepPhaseSec = 0.0;
+        } else if (Math.abs(guide.rightMass - guide.leftMass) >= 0.30 && sweepPhaseSec < 0.35) {
+          sweepDir = guide.panSign;
+        }
+
+        const targetRx = clamp(sweepDir * o.acquirePanRx, -o.maxCamRx, o.maxCamRx);
+        const smoothPanRx = round4(clamp(0.55 * targetRx + 0.45 * prevRx, -o.maxCamRx, o.maxCamRx));
+        prevRx = smoothPanRx;
+
+        const walkLy = guide.centerClear ? o.acquireWalkLy : 0.0;
+        const walkLx = guide.centerClear ? round4(clamp(guide.xStar * 0.55, -0.45, 0.45)) : 0.0;
+
+        yield {
+          lx: walkLx,
+          ly: round4(walkLy),
+          rx: smoothPanRx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "on_foot",
+          tag: "pos:lock_acquire_target",
+        };
+        const dt = stepDt(ctx.obs);
+        totalElapsed += dt;
+        acquireSec += dt;
+        sweepPhaseSec += dt;
+        continue;
+      }
+
+      // ---------------------------------------------------------------------
+      // Phase 2: approach_flank
+      // ---------------------------------------------------------------------
+      if (phase === "approach_flank") {
+        const vehNow = parseNearestVeh(obs, o.maintainConfMin);
+        if (vehNow) {
+          lockOrUpdateTrack(vehNow, dtProbe, o.emaAlpha);
+        } else {
+          const dipCont = (o.enableDepthDipLock && track.source === "road_depth_dip")
+            ? findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta * 0.85 })
+            : null;
+          if (dipCont && Math.abs(dipCont.cx - track.emaCx) <= 0.24) {
+            lockOrUpdateTrack(dipCont, dtProbe, o.emaAlpha * 0.7);
+          } else {
+            if (track.dropoutSec === 0.0) {
+              track.dropoutCount += 1;
+            }
+            track.dropoutSec += dtProbe;
+            track.emaVelCx *= 0.65;
+            const vehFracHold = (obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0.07) ||
+              (obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0.05);
+            if (track.dropoutSec > o.dropoutHoldSec && !vehFracHold) {
+              track.locked = false;
+              track.dropoutSec = 0.0;
+              track.dipStreak = 0;
+              snagStuckSec = 0.0;
+              snagEscapeLeftSec = 0.0;
+              if (reacquires < o.maxReacquires) {
+                reacquires += 1;
+                sweepDir = track.emaCx >= 0.50 ? 1.0 : -1.0;
+                sweepPhaseSec = 0.0;
+                phase = "acquire_target";
+                continue;
+              }
+              return {
+                ok: false,
+                reason: "target_lost",
+                finalVehBox: track.lastBox,
+                trackedTarget: {
+                  source: track.source,
+                  emaCx: round4(track.emaCx),
+                  emaCy: round4(track.emaCy),
+                  emaArea: round4(track.emaArea),
+                  peakConf: round4(track.peakConf),
+                  dropoutCount: track.dropoutCount,
+                },
+                stats: {
+                  elapsedSec: round3(totalElapsed),
+                  acquireSec: round3(acquireSec),
+                  approachSec: round3(approachSec),
+                  sidestepTicks: sidestepTicks,
+                  reacquires: reacquires,
+                },
+              };
+            }
+          }
+        }
+
+        const snagActive = snagEscapeLeftSec > 0.0;
+        const ctrl = computeApproachServoControl(obs, corridor, track, o, prevRx, snagActive);
+        prevRx = ctrl.rx;
+        if (ctrl.sidestepping) {
+          sidestepTicks += 1;
+        }
+
+        yield {
+          lx: ctrl.lx,
+          ly: ctrl.ly,
+          rx: ctrl.rx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "on_foot",
+          tag: ctrl.sidestepping ? "pos:lock_sidestep_obstacle" : "pos:lock_approach_flank",
+        };
+
+        const dt = stepDt(ctx.obs);
+        totalElapsed += dt;
+        approachSec += dt;
+
+        // Track physical snag against low bollard/curb when pushing forward without motion
+        const motionNow = Number((ctx.obs && ctx.obs.motion) || 0);
+        if (snagEscapeLeftSec > 0.0) {
+          snagEscapeLeftSec = Math.max(0.0, snagEscapeLeftSec - dt);
+          snagStuckSec = 0.0;
+        } else if (ctrl.ly <= -0.40 && motionNow < 0.22 && closeContactStreakSec < 0.04) {
+          snagStuckSec += dt;
+          if (snagStuckSec >= 1.15) {
+            snagEscapeLeftSec = 0.50;
+            snagStuckSec = 0.0;
+          }
+        } else {
+          snagStuckSec = 0.0;
+        }
+        continue;
+      }
+
+      // ---------------------------------------------------------------------
+      // Phase 3: dock_at_door
+      // ---------------------------------------------------------------------
+      if (phase === "dock_at_door") {
+        let settled = 0.0;
+        // Always yield at least 1 clean zero-velocity brake tick facing the vehicle door
+        do {
+          const snapVeh = parseNearestVeh(ctx.obs || {}, 0.20);
+          if (snapVeh) {
+            lockOrUpdateTrack(snapVeh, safeDt(ctx.obs), 0.50);
+          }
+          yield {
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:lock_dock_at_door",
+          };
+          const dt = stepDt(ctx.obs);
+          settled += dt;
+          dockSec += dt;
+          totalElapsed += dt;
+        } while (settled < o.brakeSettleSec && totalElapsed < o.timeoutSec + 0.5);
+
+        const finalObs = ctx.obs || {};
+        const finalHood = readUpperHood(finalObs);
+        const finalSig = matchDoorPromptSig(ctx, o.doorPromptSig, o.doorPromptThresh);
+        if (finalSig > lastDoorSigScore) lastDoorSigScore = finalSig;
+        const finalVeh = parseNearestVeh(finalObs, 0.20);
+        const finalBox = finalVeh
+          ? finalVeh.box
+          : (track.lastBox || [
+              round4(track.emaCx),
+              round4(track.emaCy),
+              round4(track.emaW),
+              round4(track.emaH),
+              round4(track.peakConf),
+            ]);
+
+        return {
+          ok: true,
+          reason: "target_docked",
+          dockTrigger: dockTrigger || "close_vehicle_contact",
+          qtePromptVisible: Number(finalObs.qteCls) === 1 || lastDoorSigScore >= o.doorPromptThresh,
+          doorSigScore: round4(lastDoorSigScore),
+          finalVehBox: finalBox,
+          trackedTarget: {
+            source: track.source,
+            emaCx: round4(track.emaCx),
+            emaCy: round4(track.emaCy),
+            emaArea: round4(track.emaArea),
+            peakConf: round4(track.peakConf),
+            dropoutCount: track.dropoutCount,
+          },
+          stats: {
+            elapsedSec: round3(totalElapsed),
+            acquireSec: round3(acquireSec),
+            approachSec: round3(approachSec),
+            dockSec: round3(dockSec),
+            sidestepTicks: sidestepTicks,
+            reacquires: reacquires,
+            finalVehFrac: round4(finalObs.vehFrac !== undefined ? Number(finalObs.vehFrac) : -1),
+            finalUpperHoodC: round4(finalHood[1]),
+          },
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      reason: track.locked ? "approach_timeout" : "acquire_timeout",
+      finalVehBox: track.lastBox,
+      trackedTarget: {
+        source: track.source,
+        emaCx: round4(track.emaCx),
+        emaCy: round4(track.emaCy),
+        emaArea: round4(track.emaArea),
+        peakConf: round4(track.peakConf),
+        dropoutCount: track.dropoutCount,
+      },
+      stats: {
+        elapsedSec: round3(totalElapsed),
+        acquireSec: round3(acquireSec),
+        approachSec: round3(approachSec),
+        dockSec: round3(dockSec),
+        sidestepTicks: sidestepTicks,
+        reacquires: reacquires,
+      },
+    };
+  }
+
+  globalThis.DOOR_TRI_PROMPT_SIG = DOOR_TRI_PROMPT_SIG;
+  globalThis.__FSM_TARGET_APPROACH__ = {
+    DOOR_TRI_PROMPT_SIG: DOOR_TRI_PROMPT_SIG,
+    parseNearestVeh: parseNearestVeh,
+    findRoadEdgeDepthDip: findRoadEdgeDepthDip,
+    computeCorridorSearchGuidance: computeCorridorSearchGuidance,
+    computeApproachServoControl: computeApproachServoControl,
+  };
+
+  if (typeof registerSkill === "function") {
+    registerSkill("lock_and_approach_target", lock_and_approach_target);
+  }
+})();

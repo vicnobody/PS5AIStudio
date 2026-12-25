@@ -21,8 +21,8 @@
       "egoHighSpeedThresh" : 0.34999999999999998,
       "hoodNearThresh" : 0.56000000000000005,
       "minBinClearance" : 0.34999999999999998,
-      "takeoverActConf" : 0.80000000000000004,
-      "takeoverOodConf" : 0.78000000000000003,
+      "takeoverActConf" : 1.01,
+      "takeoverOodConf" : 1.01,
       "wCenter" : 0.20000000000000001,
       "wNav" : 0.40000000000000002,
       "wRoad" : 0.40000000000000002
@@ -33,8 +33,8 @@
       "egoHighSpeedThresh" : 0.34999999999999998,
       "hoodNearThresh" : 0.56000000000000005,
       "minBinClearance" : 0.34999999999999998,
-      "takeoverActConf" : 0.80000000000000004,
-      "takeoverOodConf" : 0.78000000000000003,
+      "takeoverActConf" : 1.01,
+      "takeoverOodConf" : 1.01,
       "wCenter" : 0.20000000000000001,
       "wNav" : 0.40000000000000002,
       "wRoad" : 0.40000000000000002
@@ -46,12 +46,19 @@
       "weakScore" : 0.66000000000000003
     },
     "steal_and_sell_car" : {
+      "approachSec" : 10.5,
+      "autoMarkPayNSpray" : true,
+      "driveExitOnFootSec" : 3.5,
       "driveSliceSec" : 20,
-      "scanRx" : 0.45000000000000001
+      "moveToCarMaxSec" : 13.5,
+      "postStealGetawaySec" : 2.2000000000000002,
+      "scanRx" : 0.32000000000000001,
+      "useLockAndApproachSkill" : true,
+      "useMenuVisualAtlas" : true
     },
     "steal_car" : {
       "hotwireHz" : 7.0999999999999996,
-      "triHoldSec" : 0.65000000000000002
+      "triHoldSec" : 1.45
     },
     "switch_seat" : {
       "clearScore" : 0.41999999999999998,

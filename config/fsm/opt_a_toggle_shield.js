@@ -82,6 +82,7 @@
     const durationSec = Math.max(Number(c.durationSec) || 28.0, 0.1);
     const exitOnStateChange = Boolean(c.exitOnStateChange);
     const exitOnFootFrames = Math.max(0, Math.floor(Number(c.exitOnFootFrames) || 0));
+    const exitOnFootSec = c.exitOnFootSec !== undefined ? Math.max(0, Number(c.exitOnFootSec) || 0) : 0;
     const exitOnK3 = Boolean(c.exitOnK3);
     const bumperStuckMotionThresh = c.bumperStuckMotionThresh !== undefined ? Number(c.bumperStuckMotionThresh) : 3.0;
     const bumperStuckBlockedSec = c.bumperStuckBlockedSec !== undefined ? Number(c.bumperStuckBlockedSec) : 1.8;
@@ -110,10 +111,13 @@
     const egoStuckSec = c.egoStuckSec !== undefined ? Number(c.egoStuckSec) : 2.0;
     const egoUnstuckSec = c.egoUnstuckSec !== undefined ? Number(c.egoUnstuckSec) : 1.6;
     const egoUnstuckCooldownCfg = c.egoUnstuckCooldownSec !== undefined ? Number(c.egoUnstuckCooldownSec) : 1.2;
+    const wallWedgeR2Thresh = c.wallWedgeR2Thresh !== undefined ? Number(c.wallWedgeR2Thresh) : 0.18;
+    const wallWedgeMotionMax = c.wallWedgeMotionMax !== undefined ? Number(c.wallWedgeMotionMax) : 0.35;
+    const wallWedgeSec = c.wallWedgeSec !== undefined ? Number(c.wallWedgeSec) : 1.5;
 
     const corridorDefaults = {
-      takeoverActConf: c.takeoverActConf !== undefined ? Number(c.takeoverActConf) : 0.80,
-      takeoverOodConf: c.takeoverOodConf !== undefined ? Number(c.takeoverOodConf) : 0.78,
+      takeoverActConf: c.takeoverActConf !== undefined ? Number(c.takeoverActConf) : 1.01,
+      takeoverOodConf: c.takeoverOodConf !== undefined ? Number(c.takeoverOodConf) : 1.01,
       wRoad: c.wRoad !== undefined ? Number(c.wRoad) : 0.40,
       wNav: c.wNav !== undefined ? Number(c.wNav) : 0.40,
       wCenter: c.wCenter !== undefined ? Number(c.wCenter) : 0.20,
@@ -136,7 +140,11 @@
     let sawK3 = false;
     let interventions = 0;
     let nonVehicleStreak = 0;
+    let nonVehicleSec = Math.max(0, Number(c.initialNonVehicleSec) || 0);
+    let inVehicleConfirmSec = 0;
     let everInVehicle = false;
+    let causalVehicleLatched = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
+    const latchedExitOnFootSec = Math.max(exitOnFootSec, 3.5);
     let stuckThrottleSec = 0;
     let unstuckLeftSec = 0;
     let unstuckCooldownSec = 0;
@@ -144,6 +152,7 @@
     let unstuckCount = 0;
     let everPositiveEgoSpeed = false;
     let egoStuckTimer = 0;
+    let wallWedgeTimer = 0;
     let egoUnstuckLeftSec = 0;
     let egoUnstuckCooldownSec = 0;
     let egoUnstuckSteer = 0.45;
@@ -162,37 +171,72 @@
             ok: true,
             reason: "k3_needs_hotwire",
             needsHotwire: true,
+            causalVehicleLatched: causalVehicleLatched,
             interventions: interventions,
             elapsed: elapsed,
           };
         }
       }
 
-      if (obs.s1 === "in_vehicle") {
+      const gpsActiveNow = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      const effectiveInVeh = obs.s1 === "in_vehicle" || (obs.s1 !== "menu" && gpsActiveNow);
+      if (gpsActiveNow) {
+        causalVehicleLatched = true;
+      }
+      if (effectiveInVeh) {
         everInVehicle = true;
-        nonVehicleStreak = 0;
+        inVehicleConfirmSec += dt;
+        if (nonVehicleSec < 0.40 || inVehicleConfirmSec >= 0.25 || Boolean(obs.engineRunning) || gpsActiveNow) {
+          nonVehicleStreak = 0;
+          nonVehicleSec = 0;
+        } else {
+          // Decay rather than hard-zero on a single 1-frame S1 in_vehicle roof-reflection blip while on foot
+          nonVehicleSec = Math.max(0, nonVehicleSec - dt * 2.0);
+        }
       } else {
+        inVehicleConfirmSec = 0;
         nonVehicleStreak++;
+        nonVehicleSec += dt;
       }
 
       if (exitOnStateChange) {
-        if (obs.s1 === "in_vehicle") {
-          // stay in driving slice
+        if (effectiveInVeh) {
+          // stay in driving slice (GTA VI only draws minimap GPS route line when seated inside a vehicle!)
         } else if (obs.s1 === "menu") {
           return {
             ok: true,
             reason: "state_changed:menu",
             s1: obs.s1,
             needsHotwire: sawK3,
+            causalVehicleLatched: causalVehicleLatched,
             interventions: interventions,
             elapsed: elapsed,
           };
-        } else if (exitOnFootFrames <= 0 || nonVehicleStreak >= exitOnFootFrames) {
+        } else if (causalVehicleLatched) {
+          // Causal Vehicle Latch: dark-overpass s1="on_foot" flickers MUST persist >= 3.5s with gpsDetected === false before exiting driving!
+          if (!gpsActiveNow && (nonVehicleSec + 1e-6) >= latchedExitOnFootSec) {
+            causalVehicleLatched = false;
+            return {
+              ok: true,
+              reason: "state_changed:" + String(obs.s1 || "unknown"),
+              s1: obs.s1,
+              needsHotwire: sawK3,
+              causalVehicleLatched: false,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+        } else if (
+          (exitOnFootFrames <= 0 && exitOnFootSec <= 0) ||
+          (exitOnFootFrames > 0 && nonVehicleStreak >= exitOnFootFrames) ||
+          (exitOnFootSec > 0 && (nonVehicleSec + 1e-6) >= exitOnFootSec)
+        ) {
           return {
             ok: true,
             reason: "state_changed:" + String(obs.s1 || "unknown"),
             s1: obs.s1,
             needsHotwire: sawK3,
+            causalVehicleLatched: false,
             interventions: interventions,
             elapsed: elapsed,
           };
@@ -271,8 +315,12 @@
       const flickerDebounceCap = exitOnFootFrames > 0 ? exitOnFootFrames : 30;
       const inDrivingContext =
         (Boolean(c.assumeInVehicle) && obs.s1 !== "menu") ||
-        obs.s1 === "in_vehicle" ||
-        (everInVehicle && obs.s1 !== "menu" && nonVehicleStreak < flickerDebounceCap);
+        effectiveInVeh ||
+        (causalVehicleLatched && obs.s1 !== "menu" && nonVehicleSec < latchedExitOnFootSec) ||
+        (everInVehicle && obs.s1 !== "menu" && (
+          nonVehicleStreak < flickerDebounceCap ||
+          (exitOnFootSec > 0 && nonVehicleSec < exitOnFootSec)
+        ));
 
       // Strict △ door prompt lock on foot outside driving
       if (!inDrivingContext && (obs.s1 === "on_foot" || obs.s1 === "unknown") && Number(obs.qteCls) === 1) {
@@ -299,11 +347,14 @@
         switchSeatProbeCooldownSec = 0.45;
         if (detectSwitchSeatPrompt(ctx, obs)) {
           egoStuckTimer = 0;
+          wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
           unstuckLeftSec = 0;
           yield* ctx.call("switch_seat", { skipInitialCheck: true });
+          causalVehicleLatched = true;
           egoStuckTimer = 0;
+          wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
           unstuckLeftSec = 0;
@@ -313,7 +364,8 @@
         }
       }
 
-      // Active V3.3 egoSpeed unstuck reverse maneuver
+      // Active V3.3 / Wall-Wedge reverse unstuck maneuver (never cancelled by stationary upper_hood_pullout)
+      const activeIsStationaryPullout = activeTag === "pos:upper_hood_pullout";
       if (egoUnstuckCooldownSec > 0) {
         egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
       }
@@ -321,7 +373,8 @@
         if (!inDrivingContext) {
           egoUnstuckLeftSec = 0;
           egoStuckTimer = 0;
-        } else if (!activeTag) {
+          wallWedgeTimer = 0;
+        } else if (!activeTag || activeIsStationaryPullout) {
           act.l2 = 0.85;
           act.r2 = 0;
           act.lx = egoUnstuckSteer;
@@ -332,11 +385,12 @@
             egoUnstuckLeftSec = 0;
             egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
             stuckThrottleSec = 0;
+            wallWedgeTimer = 0;
           }
         }
       }
 
-      // Active V3.0 fallback bumper-unstuck reverse maneuver
+      // Active fallback bumper-unstuck reverse maneuver (never cancelled by stationary upper_hood_pullout)
       if (unstuckCooldownSec > 0) {
         unstuckCooldownSec = Math.max(0, unstuckCooldownSec - dt);
       }
@@ -344,7 +398,8 @@
         if (!inDrivingContext) {
           unstuckLeftSec = 0;
           stuckThrottleSec = 0;
-        } else if (!activeTag) {
+          wallWedgeTimer = 0;
+        } else if (!activeTag || activeIsStationaryPullout) {
           act.l2 = 0.85;
           act.r2 = 0;
           act.lx = unstuckSteer;
@@ -354,22 +409,28 @@
           if (unstuckLeftSec <= 0) {
             unstuckLeftSec = 0;
             unstuckCooldownSec = bumperUnstuckCooldownSec;
+            wallWedgeTimer = 0;
           }
         }
       }
+
+      const k3EngineOff = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
 
       // Normal cruise / 3-in-1 Corridor SF / stuck recovery
       if (!activeTag) {
         let oodIntervened = false;
         const hasCorridorInputs = C.hasActiveCorridorSensors(obs);
-        const k3EngineOff = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+        const fullCorridorNow = Boolean(
+          forceCorridorSF ||
+          (liveCfg.fullCorridorSF && (hasCorridorInputs || liveCfg.hasExplicitTakeoverCfg))
+        );
         const lowConfCorridorCond =
           !liveCfg.corridorTakeoverDisabled &&
           (hasCorridorInputs || liveCfg.hasExplicitTakeoverCfg) &&
           (actConf < liveCfg.takeoverActConf || oodConf < liveCfg.takeoverOodConf);
 
         let corridorTookOver = false;
-        if (inDrivingContext && !k3EngineOff && (forceCorridorSF || liveCfg.fullCorridorSF)) {
+        if (inDrivingContext && !k3EngineOff && fullCorridorNow) {
           const cAct = C.computeCorridorSteerAndThrottle(
             obs, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
           );
@@ -465,6 +526,7 @@
                 egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
               }
               egoStuckTimer = 0;
+              wallWedgeTimer = 0;
               stuckThrottleSec = 0;
               act.l2 = 0.85;
               act.r2 = 0;
@@ -504,6 +566,7 @@
               unstuckCount++;
               unstuckLeftSec = Math.max(0, bumperUnstuckSec - dt);
               stuckThrottleSec = 0;
+              wallWedgeTimer = 0;
               act.l2 = 0.85;
               act.r2 = 0;
               act.lx = unstuckSteer;
@@ -521,6 +584,55 @@
         if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
           stuckThrottleSec = 0;
         }
+      }
+
+      // Rule G1: Zero-Motion Wall-Wedge Reverse (triggers even if passing traffic inflates egoSpeed > 0.05,
+      // even if close pillar lowers corridor cmdR2 below 0.50, and even if stationary upper_hood_pullout is pushing into a pillar!)
+      const isActiveReverseNow = activeTag === "pos:ego_stuck_rev" || activeTag === "pos:bumper_unstuck";
+      const wallWedgeCond = !isActiveReverseNow && C.isWallWedgeFrame({
+        inDriving: inDrivingContext,
+        cooldownSec: Math.max(egoUnstuckCooldownSec, unstuckCooldownSec),
+        k3EngineOff: k3EngineOff,
+        engineRunning: Boolean(obs.engineRunning),
+        egoSpeed: egoInfo.egoSpeed,
+        cmdR2: act.r2,
+        cmdL2: act.l2,
+        r2Thresh: wallWedgeR2Thresh,
+        motion: motion,
+        motionMax: wallWedgeMotionMax,
+      });
+      if (wallWedgeCond) {
+        wallWedgeTimer += dt;
+        if (wallWedgeTimer >= wallWedgeSec) {
+          if (egoStuckRecoveryOn || toggles.bumperUnstuck) {
+            const awaySteer = C.computeAwayFromCloserHoodSteer(
+              uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
+            );
+            unstuckCount++;
+            wallWedgeTimer = 0;
+            egoStuckTimer = 0;
+            stuckThrottleSec = 0;
+            if (egoInfo.isV33Active && egoStuckRecoveryOn) {
+              egoUnstuckSteer = awaySteer;
+              egoUnstuckLeftSec = Math.max(0, egoUnstuckSec - dt);
+              if (egoUnstuckLeftSec <= 0) egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+              activeTag = makeTag("ego_stuck_rev", toggles, true);
+            } else {
+              unstuckSteer = awaySteer;
+              unstuckLeftSec = Math.max(0, bumperUnstuckSec - dt);
+              if (unstuckLeftSec <= 0) unstuckCooldownSec = bumperUnstuckCooldownSec;
+              activeTag = makeTag("bumper_unstuck", toggles, true);
+            }
+            act.l2 = 0.85;
+            act.r2 = 0;
+            act.lx = awaySteer;
+            emergencyShieldActive = true;
+          } else if (!shadowTag) {
+            shadowTag = makeTag(egoInfo.isV33Active ? "ego_stuck_rev" : "bumper_unstuck", toggles, false);
+          }
+        }
+      } else {
+        wallWedgeTimer = 0;
       }
 
       // Rule H (V3.3): high-speed steering clamp
@@ -586,6 +698,8 @@
       ok: true,
       reason: "slice_complete",
       needsHotwire: sawK3 || Boolean(ctx.flags && ctx.flags.k3NeedsHotwire),
+      causalVehicleLatched: causalVehicleLatched,
+      nonVehicleSec: nonVehicleSec,
       interventions: interventions,
       elapsed: elapsed,
     };

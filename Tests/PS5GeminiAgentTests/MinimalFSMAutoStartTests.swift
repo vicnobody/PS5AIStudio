@@ -257,6 +257,61 @@ final class MinimalFSMAutoStartTests: XCTestCase {
         let r1Again = try XCTUnwrap(controller.step(obs: makeObs()))
         XCTAssertEqual(r1Again.action.tag, "custom_step_1")
     }
+
+    func testFullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry() throws {
+        // 1) Controller detects 100% SF takeover from disk fsm_node_overrides.json (1.01) & live overrides
+        let controller = V3MinimalFSMController()
+        let loaded = controller.loadDefaultBundle(projectDir: projectRootURL, entrySkill: "main_loop", dryRun: false)
+        XCTAssertTrue(loaded.ok, "loadDefaultBundle failed: \(loaded.error ?? "")")
+        XCTAssertTrue(controller.isFullSFTakeoverConfigured)
+        XCTAssertTrue(controller.isActiveFullSFTakeover)
+        let stFull = controller.statusDictionary()
+        XCTAssertEqual(stFull["fullSFTakeover"] as? Bool, true)
+        XCTAssertEqual(stFull["fullSFTakeoverConfigured"] as? Bool, true)
+
+        // DryRun or stopped must report isActiveFullSFTakeover == false
+        controller.stop()
+        XCTAssertFalse(controller.isActiveFullSFTakeover)
+        XCTAssertEqual(controller.statusDictionary()["fullSFTakeover"] as? Bool, false)
+
+        // Overriding thresholds to 0.80 / 0.78 disables fullSFTakeoverConfigured in temp sandbox
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fsm_fullsf_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let applyLow = controller.applyOverrides([
+            "version": 1,
+            "nodeParams": [
+                "opt_a_toggle_shield": ["takeoverActConf": 0.80, "takeoverOodConf": 0.78]
+            ]
+        ], projectDir: tmpDir)
+        XCTAssertTrue(applyLow.ok)
+        XCTAssertFalse(controller.isFullSFTakeoverConfigured)
+        XCTAssertFalse(controller.isActiveFullSFTakeover)
+
+        let apply100 = controller.applyOverrides([
+            "version": 1,
+            "nodeParams": [
+                "opt_a_toggle_shield": ["takeoverActConf": 1.01, "takeoverOodConf": 1.01]
+            ]
+        ], projectDir: tmpDir)
+        XCTAssertTrue(apply100.ok)
+        XCTAssertTrue(controller.isFullSFTakeoverConfigured)
+
+        // 2) WorldModelV3Pipeline suppresses lowConfCaution in statusDictionary() when 100% SF is active
+        //    while keeping fullSFTakeover == true and preserving ActC/OOD telemetry fields.
+        let pipeline = WorldModelV3Pipeline()
+        pipeline.setMinimalFSMFullSFTakeoverActive(true)
+        XCTAssertTrue(pipeline.isMinimalFSMFullSFTakeoverActive)
+        let statusWithSF = pipeline.statusDictionary()
+        XCTAssertEqual(statusWithSF["fullSFTakeover"] as? Bool, true)
+        XCTAssertEqual(statusWithSF["lowConfCaution"] as? Bool, false)
+        XCTAssertNotNil(statusWithSF["actConf"])
+        XCTAssertNotNil(statusWithSF["oodConf"])
+
+        pipeline.setMinimalFSMFullSFTakeoverActive(false)
+        XCTAssertFalse(pipeline.isMinimalFSMFullSFTakeoverActive)
+        XCTAssertEqual(pipeline.statusDictionary()["fullSFTakeover"] as? Bool, false)
+    }
 }
 
 #if !canImport(XCTest)
@@ -277,6 +332,10 @@ struct MinimalFSMAutoStartSwiftTestingBridge {
     @Test func customScriptCanBeLoadedInactiveAndReactivated() throws {
         try MinimalFSMAutoStartTests().testCustomScriptCanBeLoadedInactiveAndReactivated()
     }
+
+    @Test func fullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry() throws {
+        try MinimalFSMAutoStartTests().testFullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry()
+    }
 }
 
 @_cdecl("ps5_run_minimal_fsm_autostart_tests")
@@ -293,6 +352,9 @@ public func ps5_run_minimal_fsm_autostart_tests() -> Int32 {
         }),
         ("MinimalFSMAutoStartTests.testCustomScriptCanBeLoadedInactiveAndReactivated", {
             try MinimalFSMAutoStartTests().testCustomScriptCanBeLoadedInactiveAndReactivated()
+        }),
+        ("MinimalFSMAutoStartTests.testFullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry", {
+            try MinimalFSMAutoStartTests().testFullSFTakeoverSuppressesLowConfCautionWhileKeepingShadowTelemetry()
         }),
     ]
     var failed = 0

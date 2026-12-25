@@ -282,7 +282,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     "videoFPS": model.streamFPS,
                     "aiFPS": round(model.aiActionFPS * 10) / 10,
                     "v3Status": model.v3StatusText,
-                    "minimalFSM": model.minimalFSM.statusDictionary(),
+                    "minimalFSM": model.minimalFSMStatusWithRunnerDictionary(),
                     "timeline": model.unifiedTimeline.prefix(30).map { ev in
                         ["ts": ev.timestamp, "src": ev.source, "detail": ev.detail, "ms": ev.latencyMs] as [String: Any]
                     }
@@ -640,7 +640,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                         }
                     ] as [String: Any],
                     "v3WorldModel": model.worldModelV3.statusDictionary(),
-                    "minimalFSM": model.minimalFSM.statusDictionary(),
+                    "minimalFSM": model.minimalFSMStatusWithRunnerDictionary(),
                     "blockStats": model.computeProfiler.blockStatsDictionary(),
                     "tree": [
                         "s1": [
@@ -890,7 +890,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["v3LiveOCRCount"] = model.v3LiveOCRLines.count
                 payload["v3LiveOCRSample"] = Array(model.v3LiveOCRLines.prefix(3))
                 payload["v3LiveOCRQTEType"] = model.v3LiveOCRQTEType
-                payload["minimalFSM"] = model.minimalFSM.statusDictionary()
+                payload["minimalFSM"] = model.minimalFSMStatusWithRunnerDictionary()
                 payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
                 payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill
                 payload["legacyRuleBasedEnabled"] = model.legacyRuleBasedEnabled
@@ -972,7 +972,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     return
                 }
                 model.minimalFSM.ensureInitialized(projectDir: model.resolvedProjectDir())
-                var payload = model.minimalFSM.statusDictionary()
+                var payload = model.minimalFSMStatusWithRunnerDictionary()
                 payload["ok"] = true
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
@@ -1377,6 +1377,201 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        if method == "POST" && path == "/api/v3/fsm/extract_image" {
+            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                self.sendResponse(
+                    connection,
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"ok\":false,\"error\":\"Request body must be a valid JSON object\"}".utf8)
+                )
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let matcher = model.minimalFSM.matcher
+                let projDir = model.resolvedProjectDir()
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let payload = try V3OfflineImageFeatureAPI.extractFromDisk(json: json, matcher: matcher, projectDir: projDir)
+                        let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false}".utf8)
+                        self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                    } catch let err as V3OfflineImageFeatureError {
+                        let errObj: [String: Any] = ["ok": false, "error": err.localizedDescription]
+                        let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                        self.sendResponse(connection, status: err.httpStatus, contentType: "application/json; charset=utf-8", body: data)
+                    } catch {
+                        let errObj: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                        let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                        self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: data)
+                    }
+                }
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/fsm/match_image" {
+            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                self.sendResponse(
+                    connection,
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"ok\":false,\"error\":\"Request body must be a valid JSON object\"}".utf8)
+                )
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let matcher = model.minimalFSM.matcher
+                let projDir = model.resolvedProjectDir()
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let payload = try V3OfflineImageFeatureAPI.matchOnDisk(json: json, matcher: matcher, projectDir: projDir)
+                        let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false}".utf8)
+                        self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                    } catch let err as V3OfflineImageFeatureError {
+                        let errObj: [String: Any] = ["ok": false, "error": err.localizedDescription]
+                        let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                        self.sendResponse(connection, status: err.httpStatus, contentType: "application/json; charset=utf-8", body: data)
+                    } catch {
+                        let errObj: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                        let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                        self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: data)
+                    }
+                }
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/fsm/run_skill" {
+            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                self.sendResponse(
+                    connection,
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"ok\":false,\"error\":\"Request body must be a valid JSON object\"}".utf8)
+                )
+                return
+            }
+            let skill = ((json["skill"] as? String) ?? (json["entrySkill"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cfg = (json["cfg"] as? [String: Any]) ?? (json["entryCfg"] as? [String: Any]) ?? [:]
+            let timeoutSec = (json["timeoutSec"] as? NSNumber)?.doubleValue
+                ?? (json["durationSec"] as? NSNumber)?.doubleValue
+                ?? 20.0
+            let clipLabel = (json["record60fpsLabel"] as? String) ?? (json["clipLabel"] as? String)
+            let dryRun = (json["dryRun"] as? Bool) ?? false
+            let waitUntilDone: Bool = {
+                if let w = json["wait"] as? Bool { return w }
+                if let asyncFlag = json["async"] as? Bool { return !asyncFlag }
+                return true
+            }()
+
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                do {
+                    let started = try await model.startSingleFSMSkillRun(
+                        skill: skill,
+                        cfg: cfg,
+                        timeoutSec: timeoutSec,
+                        record60fpsLabel: clipLabel,
+                        dryRun: dryRun
+                    )
+                    let respPayload: [String: Any]
+                    if waitUntilDone {
+                        respPayload = await model.awaitSingleFSMSkillRun(runId: started.runId)
+                    } else {
+                        respPayload = started.initialPayload
+                    }
+                    let data = (try? JSONSerialization.data(withJSONObject: respPayload)) ?? Data("{\"ok\":true}".utf8)
+                    self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                } catch let err as NativePS5StudioModel.SingleSkillRunError {
+                    let errObj: [String: Any] = [
+                        "ok": false,
+                        "error": err.localizedDescription,
+                        "minimalFSM": model.minimalFSMStatusWithRunnerDictionary()
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: err.httpStatus, contentType: "application/json; charset=utf-8", body: data)
+                } catch {
+                    let errObj: [String: Any] = [
+                        "ok": false,
+                        "error": error.localizedDescription,
+                        "minimalFSM": model.minimalFSMStatusWithRunnerDictionary()
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: data)
+                }
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/fixture/load_ai_slot" {
+            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                self.sendResponse(
+                    connection,
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"ok\":false,\"error\":\"Request body must be a valid JSON object\"}".utf8)
+                )
+                return
+            }
+            let validatedSlot: Int
+            do {
+                validatedSlot = try AIFixtureSlotLoader.validateJSON(json)
+            } catch let guardErr as AIFixtureSlotGuardError {
+                let errObj: [String: Any] = [
+                    "ok": false,
+                    "error": guardErr.localizedDescription,
+                    "allowedSlots": Array(AIFixtureSlotLoader.allowedSlots)
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: guardErr.httpStatus, contentType: "application/json; charset=utf-8", body: data)
+                return
+            } catch {
+                let errObj: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: data)
+                return
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                do {
+                    let payload = try model.loadAIFixtureSlot(validatedSlot)
+                    let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":true}".utf8)
+                    self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                } catch let guardErr as AIFixtureSlotGuardError {
+                    let errObj: [String: Any] = [
+                        "ok": false,
+                        "error": guardErr.localizedDescription,
+                        "allowedSlots": Array(AIFixtureSlotLoader.allowedSlots)
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: guardErr.httpStatus, contentType: "application/json; charset=utf-8", body: data)
+                } catch {
+                    let errObj: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                    let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: data)
+                }
+            }
+            return
+        }
+
         if method == "GET" && (path == "/api/v3/rules" || path == "/api/v22/rules") {
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
@@ -1531,7 +1726,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
             let durationSec = (json["durationSec"] as? NSNumber)?.doubleValue
                 ?? (json["duration"] as? NSNumber)?.doubleValue
                 ?? 10.0
-            let fps = (json["fps"] as? NSNumber)?.intValue ?? 6
+            let fps = (json["fps"] as? NSNumber)?.intValue ?? 60
             let label = (json["label"] as? String) ?? "clip"
             let sampleMode = (json["sampleMode"] as? String) ?? "audit"
             let stepMode = (json["stepMode"] as? Bool) ?? false

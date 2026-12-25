@@ -96,6 +96,7 @@ public final class NativePS5StudioModel: ObservableObject {
     // MARK: - V3 World Model State
 
     @Published public var v3Output: V3PipelineOutput = .empty
+    @Published public var v3LiveVitality: V3LiveVitalitySnapshot = .initial
     @Published public var v3GoalText: String = "找一輛車並開去噴漆店賣掉"
     @Published public var v3StatusText: String = "⏳ V3 世界模型待載入..."
     @Published public var v3DepthPreview: CGImage? = nil
@@ -250,6 +251,91 @@ public final class NativePS5StudioModel: ObservableObject {
     private var webComputeProfilingLeaseUntil: TimeInterval = 0
     private let v3InferQueue = DispatchQueue(label: "ps5.v3.event_infer", qos: .userInteractive)
 
+    private final class LiveClipTelemetryCache: @unchecked Sendable {
+        let lock = NSLock()
+        var latest: V3ClipFrameTelemetry = .empty
+        var latestDict: [String: Any] = V3ClipFrameTelemetry.empty.toDictionary()
+
+        func update(_ snap: V3ClipFrameTelemetry) {
+            let dict = snap.toDictionary()
+            lock.lock()
+            latest = snap
+            latestDict = dict
+            lock.unlock()
+        }
+
+        func updateFromV3Step(_ out: V3PipelineOutput) {
+            guard out.valid else { return }
+            let mlAct = V3ClipActionSnapshot(
+                lx: Double(out.lx) / 32767.0,
+                ly: Double(out.ly) / 32767.0,
+                rx: Double(out.rx) / 32767.0,
+                ry: Double(out.ry) / 32767.0,
+                r2: Double(out.r2) / 255.0,
+                l2: Double(out.l2) / 255.0,
+                buttons: out.activeKeys.sorted(),
+                tag: out.fsmOverride
+            )
+            lock.lock()
+            let cur = latest
+            let divergence: Bool = {
+                if let fsmAct = cur.fsmAction {
+                    return V3ClipActionSnapshot.diverges(fsmAct, mlAct)
+                }
+                return V3ClipActionSnapshot.diverges(cur.appliedAction, mlAct)
+            }()
+            let merged = V3ClipFrameTelemetry(
+                s1State: out.s1.state.rawValue,
+                motionEma: out.s1.motionEma,
+                upperHoodLCR: [
+                    out.s1.upperHoodClearanceLeft,
+                    out.s1.upperHoodClearanceCenter,
+                    out.s1.upperHoodClearanceRight
+                ],
+                rawFrameDiff: out.s1.rawFrameDiff,
+                actConf: out.s0.actConf,
+                rawActConf: out.s0.rawActConf,
+                oodConf: out.s0.oodConf,
+                rawNeuralRiskProb: out.s0.rawNeuralRiskProb,
+                fsmActive: cur.fsmActive,
+                fsmDryRun: cur.fsmDryRun,
+                fsmTag: cur.fsmTag,
+                fsmAction: cur.fsmAction,
+                mlAct: mlAct,
+                appliedAction: cur.appliedAction,
+                divergenceDetected: divergence
+            )
+            latest = merged
+            latestDict = merged.toDictionary()
+            lock.unlock()
+        }
+
+        func snapshot() -> V3ClipFrameTelemetry {
+            lock.lock()
+            defer { lock.unlock() }
+            return latest
+        }
+
+        func snapshotDictionary() -> [String: Any] {
+            lock.lock()
+            defer { lock.unlock() }
+            return latestDict
+        }
+    }
+    private let liveClipTelemetryCache = LiveClipTelemetryCache()
+
+    // Single-Skill Unit Test Runner (`POST /api/v3/fsm/run_skill`)
+    private var singleSkillRunTask: Task<Void, Never>? = nil
+    private var singleSkillRunId: UUID? = nil
+    private var isSingleSkillRunActive: Bool = false
+    private var singleSkillClipActive: Bool = false
+    private var singleSkillStartedAtTs: TimeInterval = 0
+    private var singleSkillTargetName: String = ""
+    private var singleSkillTimeoutSec: Double = 0
+    private var singleSkillCompletionWaiters: [CheckedContinuation<[String: Any], Never>] = []
+    public private(set) var lastFSMReturnValue: String? = nil
+    public private(set) var lastSkillRunSummary: [String: Any]? = nil
+
     private final class V3EventFrameGate: @unchecked Sendable {
         let lock = NSLock()
         var handlerAttached: Bool = false
@@ -344,6 +430,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 chiaki_bridge_request_idr(bridge)
             }
         }
+        self.attachV3H264FrameHandler()
 
         if startBackgroundServices {
             let server = NativeLANWebServer(port: 8766, model: self)
@@ -443,6 +530,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public func applyEnginePreset(_ preset: StudioEnginePreset) {
         enginePreset = preset
         worldModelV3.resetSession()
+        v3LiveVitality = worldModelV3.latestLiveVitality
         worldModelV3.ensureLoadedAsync(projectDir: resolvedProjectDir())
         v3GoalText = worldModelV3.currentGoalText
         v3StatusText = worldModelV3.statusSummary
@@ -572,6 +660,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public func startLiveClipRecording(config: V3LiveClipConfig) throws -> V3LiveClipStartResult {
         decoder.setAIExtractionEnabled(true)
         decoder.touchWebFrameLease(seconds: config.durationSec + 2.0)
+        attachV3H264FrameHandler(force: true)
 
         let started = try liveClipRecorder.start(
             projectDir: resolvedProjectDir(),
@@ -631,6 +720,349 @@ public final class NativePS5StudioModel: ObservableObject {
         return result
     }
 
+    // MARK: - Single-Skill Live Runner (`POST /api/v3/fsm/run_skill`) & AI Fixture Slot Loader (`POST /api/v3/fixture/load_ai_slot`)
+
+    public enum SingleSkillRunError: LocalizedError {
+        case invalidSkill(String)
+        case pureTrainingModeActive
+        case activationFailed(String)
+
+        public var httpStatus: String {
+            switch self {
+            case .invalidSkill, .activationFailed:
+                return "400 Bad Request"
+            case .pureTrainingModeActive:
+                return "409 Conflict"
+            }
+        }
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidSkill(let msg), .activationFailed(let msg):
+                return msg
+            case .pureTrainingModeActive:
+                return "Cannot run FSM skill while Pure Training Mode is enabled"
+            }
+        }
+    }
+
+    /// Extracts the latest top-level return value string from `recentTransitions` (`callee -> __entry__`) if present.
+    private static func extractLatestEntryReturnValue(from transitions: [[String: Any]], skill: String? = nil) -> (value: String?, transition: [String: Any]?) {
+        for trans in transitions.reversed() {
+            let type = (trans["type"] as? String) ?? ""
+            let to = (trans["to"] as? String) ?? ""
+            let from = (trans["from"] as? String) ?? ""
+            if type == "return" && to == "__entry__" {
+                if let skill, !skill.isEmpty, from != skill { continue }
+                let reason = (trans["reason"] as? String) ?? "done"
+                return (reason, trans)
+            }
+        }
+        return (nil, transitions.last)
+    }
+
+    /// Enriched MinimalFSM status dictionary including `lastReturnValue`, `skillRunActive`, and `lastSkillRun`.
+    public func minimalFSMStatusWithRunnerDictionary() -> [String: Any] {
+        var dict = minimalFSM.statusDictionary()
+        let transitions = (dict["recentTransitions"] as? [[String: Any]]) ?? []
+        let parsedRet = Self.extractLatestEntryReturnValue(from: transitions)
+        if let ret = parsedRet.value ?? lastFSMReturnValue {
+            dict["lastReturnValue"] = ret
+        } else {
+            dict["lastReturnValue"] = NSNull()
+        }
+        dict["skillRunActive"] = isSingleSkillRunActive
+        if isSingleSkillRunActive {
+            let elapsed = max(0.0, Date().timeIntervalSinceReferenceDate - singleSkillStartedAtTs)
+            dict["activeSkillRun"] = [
+                "skill": singleSkillTargetName,
+                "elapsedSec": V3LiveClipRecorder.safeRound(elapsed, decimals: 3),
+                "timeoutSec": V3LiveClipRecorder.safeRound(singleSkillTimeoutSec, decimals: 3),
+                "recordingClip": singleSkillClipActive
+            ]
+        }
+        if let summary = lastSkillRunSummary {
+            dict["lastSkillRun"] = summary
+        }
+        return dict
+    }
+
+    /// Starts running ONLY a single registered SF (`entrySkill = skill`) with `stepMode`-like auto-stop on `taskDone` or `timeoutSec`.
+    public func startSingleFSMSkillRun(
+        skill rawSkill: String,
+        cfg: [String: Any] = [:],
+        timeoutSec rawTimeout: Double = 20.0,
+        record60fpsLabel: String? = nil,
+        dryRun: Bool = false
+    ) async throws -> (runId: UUID, initialPayload: [String: Any]) {
+        let skill = rawSkill.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !skill.isEmpty else {
+            throw SingleSkillRunError.invalidSkill("Missing required non-empty string field 'skill'")
+        }
+        guard !isPureTrainingMode else {
+            throw SingleSkillRunError.pureTrainingModeActive
+        }
+
+        // Cancel any previous single-skill run cleanly before starting the new one
+        if isSingleSkillRunActive, let prevId = singleSkillRunId {
+            await finishSingleFSMSkillRun(expectedRunId: prevId, reason: "superseded")
+        }
+
+        let timeoutSec = rawTimeout.isFinite ? max(0.5, min(120.0, rawTimeout)) : 20.0
+        let projDir = resolvedProjectDir()
+        let projURL = URL(fileURLWithPath: projDir)
+        minimalFSM.ensureInitialized(projectDir: projDir)
+
+        if !minimalFSM.hasCurrentScript {
+            let loaded = minimalFSM.loadDefaultBundle(projectDir: projURL, entrySkill: skill, dryRun: dryRun)
+            if !loaded.ok {
+                let avail = minimalFSM.registeredSkills.joined(separator: ", ")
+                throw SingleSkillRunError.activationFailed(loaded.error ?? "Failed to load skill '\(skill)' (registered: [\(avail)])")
+            }
+            if !cfg.isEmpty {
+                let act = minimalFSM.activateCurrentScript(entrySkill: skill, entryCfg: cfg, dryRun: dryRun)
+                if !act.ok {
+                    throw SingleSkillRunError.activationFailed(act.error ?? "Failed to activate skill '\(skill)' with cfg")
+                }
+            }
+        } else {
+            let act = minimalFSM.activateCurrentScript(entrySkill: skill, entryCfg: cfg, dryRun: dryRun)
+            if !act.ok {
+                // Fallback: if a custom single-file script was previously loaded without `skill`, load the default bundle
+                let loaded = minimalFSM.loadDefaultBundle(projectDir: projURL, entrySkill: skill, dryRun: dryRun)
+                if !loaded.ok {
+                    let avail = minimalFSM.registeredSkills.joined(separator: ", ")
+                    throw SingleSkillRunError.activationFailed(act.error ?? loaded.error ?? "Skill '\(skill)' not registered (available: [\(avail)])")
+                }
+                if !cfg.isEmpty {
+                    let actCfg = minimalFSM.activateCurrentScript(entrySkill: skill, entryCfg: cfg, dryRun: dryRun)
+                    if !actCfg.ok {
+                        throw SingleSkillRunError.activationFailed(actCfg.error ?? "Failed to activate skill '\(skill)'")
+                    }
+                }
+            }
+        }
+
+        var startedClip: V3LiveClipStartResult? = nil
+        if let rawClipLabel = record60fpsLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !rawClipLabel.isEmpty {
+            if liveClipRecorder.isBusy {
+                _ = await stopLiveClipRecording(stopReason: "run_skill_restart")
+            }
+            let clipCfg = V3LiveClipConfig(
+                durationSec: min(120.0, timeoutSec + 1.0),
+                fps: 60,
+                label: rawClipLabel,
+                sampleMode: "audit",
+                stepMode: false
+            )
+            startedClip = try startLiveClipRecording(config: clipCfg)
+        }
+
+        let runId = UUID()
+        let startTs = Date().timeIntervalSinceReferenceDate
+        singleSkillRunId = runId
+        isSingleSkillRunActive = true
+        singleSkillClipActive = (startedClip != nil)
+        singleSkillStartedAtTs = startTs
+        singleSkillTargetName = skill
+        singleSkillTimeoutSec = timeoutSec
+        minimalFSMLastTickTs = 0
+        minimalFSMAutoRestartPendingAtTs = 0
+
+        if !isAIRunning {
+            startAI(skipPauseToPlan: true, preserveIntentStage: true)
+        } else {
+            decoder.setAIExtractionEnabled(true)
+            attachV3H264FrameHandler(force: true)
+            v3PausePlanPhase = .active
+        }
+        if controlLoopTask == nil {
+            start60HzControllerLoop()
+        }
+
+        currentDecisionSource = "🧪 Single-SF [\(skill)]"
+        appendTimeline(
+            source: "🧪 Single-SF 啟動",
+            detail: "skill=\(skill) timeout=\(String(format: "%.1f", timeoutSec))s clip=\(startedClip?.clipPath ?? "none")"
+        )
+
+        singleSkillRunTask?.cancel()
+        singleSkillRunTask = Task { @MainActor [weak self] in
+            let deadline = Date().timeIntervalSinceReferenceDate + timeoutSec
+            while !Task.isCancelled {
+                guard let self, self.isSingleSkillRunActive, self.singleSkillRunId == runId else { return }
+                let st = self.minimalFSM.statusDictionary()
+                let done = (st["taskDone"] as? Bool) ?? false
+                let eStop = (st["emergencyStop"] as? Bool) ?? false
+                let active = (st["active"] as? Bool) ?? false
+                if eStop {
+                    await self.finishSingleFSMSkillRun(expectedRunId: runId, reason: "emergency_stop")
+                    return
+                }
+                if done || !active {
+                    await self.finishSingleFSMSkillRun(expectedRunId: runId, reason: done ? "task_done" : "stopped")
+                    return
+                }
+                if Date().timeIntervalSinceReferenceDate >= deadline {
+                    await self.finishSingleFSMSkillRun(expectedRunId: runId, reason: "timeout")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
+
+        var initial: [String: Any] = [
+            "ok": true,
+            "running": true,
+            "skill": skill,
+            "timeoutSec": V3LiveClipRecorder.safeRound(timeoutSec, decimals: 3),
+            "dryRun": dryRun,
+            "minimalFSM": minimalFSMStatusWithRunnerDictionary()
+        ]
+        if let c = startedClip {
+            initial["clipPath"] = c.clipPath
+            initial["clipDir"] = c.clipDir
+            initial["telemetryPath"] = c.telemetryPath
+            initial["metaPath"] = c.metaPath
+            initial["clipFPS"] = c.config.fps
+        }
+        return (runId, initial)
+    }
+
+    public func awaitSingleFSMSkillRun(runId: UUID) async -> [String: Any] {
+        if !isSingleSkillRunActive || singleSkillRunId != runId {
+            return lastSkillRunSummary ?? ["ok": true, "minimalFSM": minimalFSMStatusWithRunnerDictionary()]
+        }
+        return await withCheckedContinuation { (cont: CheckedContinuation<[String: Any], Never>) in
+            if !isSingleSkillRunActive || singleSkillRunId != runId {
+                cont.resume(returning: lastSkillRunSummary ?? ["ok": true, "minimalFSM": minimalFSMStatusWithRunnerDictionary()])
+            } else {
+                singleSkillCompletionWaiters.append(cont)
+            }
+        }
+    }
+
+    private func finishSingleFSMSkillRun(expectedRunId: UUID, reason: String) async {
+        guard isSingleSkillRunActive, singleSkillRunId == expectedRunId else { return }
+        let skill = singleSkillTargetName
+        let startedAt = singleSkillStartedAtTs
+        let timeoutSec = singleSkillTimeoutSec
+        let hadClip = singleSkillClipActive
+
+        isSingleSkillRunActive = false
+        singleSkillRunId = nil
+        singleSkillClipActive = false
+        singleSkillRunTask?.cancel()
+        singleSkillRunTask = nil
+        minimalFSMAutoRestartPendingAtTs = 0
+
+        let preStopStatus = minimalFSM.statusDictionary()
+        let elapsedSec = max(0.0, Date().timeIntervalSinceReferenceDate - startedAt)
+        let transitions = (preStopStatus["recentTransitions"] as? [[String: Any]]) ?? []
+        let stepCount = (preStopStatus["stepCount"] as? Int) ?? 0
+        let taskDone = (preStopStatus["taskDone"] as? Bool) ?? (reason == "task_done")
+        let emergencyStop = (preStopStatus["emergencyStop"] as? Bool) ?? (reason == "emergency_stop")
+        let stopReason = (preStopStatus["stopReason"] as? String) ?? ""
+        let timedOut = (reason == "timeout")
+
+        let extracted = Self.extractLatestEntryReturnValue(from: transitions, skill: skill)
+        let resolvedReturnValue: String = {
+            if let v = extracted.value { return v }
+            if timedOut { return "timeout" }
+            if emergencyStop { return "emergency_stop:\(stopReason.isEmpty ? "guard" : stopReason)" }
+            return reason
+        }()
+        lastFSMReturnValue = resolvedReturnValue
+
+        // Enforce stepMode-like auto-stop of AI + MinimalFSM + DualSense controls
+        if isAIRunning {
+            stopAI()
+        } else {
+            minimalFSM.stop()
+            releaseAllManualControls()
+        }
+
+        var clipMeta: V3LiveClipMeta? = nil
+        if hadClip && liveClipRecorder.isBusy {
+            let clipStopped = await stopLiveClipRecording(stopReason: "run_skill_\(reason)")
+            clipMeta = clipStopped.meta
+        }
+
+        var summary: [String: Any] = [
+            "ok": !emergencyStop,
+            "running": false,
+            "skill": skill,
+            "finishReason": reason,
+            "taskDone": taskDone,
+            "timedOut": timedOut,
+            "emergencyStop": emergencyStop,
+            "stopReason": stopReason,
+            "stepCount": stepCount,
+            "elapsedSec": V3LiveClipRecorder.safeRound(elapsedSec, decimals: 3),
+            "timeoutSec": V3LiveClipRecorder.safeRound(timeoutSec, decimals: 3),
+            "lastReturnValue": resolvedReturnValue,
+            "recentTransitions": transitions,
+            "lastTransition": extracted.transition ?? NSNull()
+        ]
+        if let meta = clipMeta {
+            summary["clipPath"] = meta.clipPath
+            summary["telemetryPath"] = meta.telemetryPath
+            summary["metaPath"] = meta.metaPath
+            summary["clipFrameCount"] = meta.frameCount
+            summary["clipFPS"] = meta.fps
+            summary["clipMeta"] = meta.toDictionary()
+        }
+        lastSkillRunSummary = summary
+        summary["minimalFSM"] = minimalFSMStatusWithRunnerDictionary()
+
+        appendTimeline(
+            source: "🧪 Single-SF 完成",
+            detail: "skill=\(skill) reason=\(reason) ret=\(resolvedReturnValue) steps=\(stepCount) (\(String(format: "%.2f", elapsedSec))s)"
+        )
+
+        let waiters = singleSkillCompletionWaiters
+        singleSkillCompletionWaiters.removeAll()
+        for w in waiters {
+            w.resume(returning: summary)
+        }
+    }
+
+    /// Validates `slot` (`2..6` ONLY), stops any active AI/FSM, and enqueues the deterministic Pause -> Game -> Load Game sequence.
+    public func loadAIFixtureSlot(_ slot: Int) throws -> [String: Any] {
+        let steps = try AIFixtureSlotLoader.buildLoadSlotSteps(slot: slot)
+        if isSingleSkillRunActive, let rid = singleSkillRunId {
+            isSingleSkillRunActive = false
+            singleSkillRunId = nil
+            singleSkillRunTask?.cancel()
+            singleSkillRunTask = nil
+            let waiters = singleSkillCompletionWaiters
+            singleSkillCompletionWaiters.removeAll()
+            for w in waiters {
+                w.resume(returning: ["ok": false, "running": false, "finishReason": "load_ai_slot_abort", "runId": rid.uuidString])
+            }
+        }
+        if isAIRunning {
+            stopAI()
+        } else {
+            minimalFSM.stop()
+        }
+        let queued = applyWebControllerSteps(steps, replace: true)
+        statusMessage = "💾 正在載入 AI 測試存檔 Slot \(slot)（安全護欄：嚴格保護 Slot 1 與 Slots >= 7）"
+        appendTimeline(
+            source: "💾 Fixture 讀檔",
+            detail: "Load AI Slot \(slot) • \(queued.accepted) steps (\(String(format: "%.2f", queued.totalDurationSec))s)"
+        )
+        return [
+            "ok": true,
+            "slot": slot,
+            "action": "load_game_only",
+            "neverSaves": true,
+            "acceptedSteps": queued.accepted,
+            "totalDurationSec": V3LiveClipRecorder.safeRound(queued.totalDurationSec, decimals: 3),
+            "status": webControllerStatusDictionary()
+        ]
+    }
+
     // MARK: - AI Start / Stop (V3 + Minimal Core v0.1)
 
     public func startAI(skipPauseToPlan: Bool = false, preserveIntentStage: Bool = false) {
@@ -643,6 +1075,7 @@ public final class NativePS5StudioModel: ObservableObject {
         errorMessage = nil
         decoder.setAIExtractionEnabled(true)
         worldModelV3.resetSession(preserveIntentStage: preserveIntentStage)
+        v3LiveVitality = worldModelV3.latestLiveVitality
         worldModelV3.updateConfig(
             vlmAssistEnabled: v3VLMAssistEnabled,
             vlmMapAndSellOnly: v3VLMMapAndSellOnly,
@@ -729,6 +1162,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public func stopAI(cancelMapSearch: Bool = true) {
         isAIRunning = false
         minimalFSM.stop()
+        worldModelV3.setMinimalFSMFullSFTakeoverActive(false)
         minimalFSMLastTickTs = 0
         minimalFSMAutoRestartPendingAtTs = 0
         minimalFSMAutoRestartCount = 0
@@ -1079,12 +1513,21 @@ public final class NativePS5StudioModel: ObservableObject {
         let wmRef = worldModelV3
         let profRef = computeProfiler
         let queueRef = v3InferQueue
+        let clipRecRef = liveClipRecorder
+        let clipTelemRef = liveClipTelemetryCache
         decoder.setDecodedPixelBufferHandler { pb in
+            if clipRecRef.isRecording {
+                clipRecRef.appendFrameIfDue(
+                    pixelBuffer: pb,
+                    nowTs: Date().timeIntervalSinceReferenceDate,
+                    telemetry: clipTelemRef.snapshot()
+                )
+            }
             gate.lock.withLock {
                 gate.latestSeq &+= 1
                 gate.latestPB = pb
             }
-            Self.kickV3EventInference(gate: gate, wm: wmRef, profiler: profRef, queue: queueRef)
+            Self.kickV3EventInference(gate: gate, wm: wmRef, profiler: profRef, queue: queueRef, clipTelemetry: clipTelemRef)
         }
     }
 
@@ -1105,7 +1548,8 @@ public final class NativePS5StudioModel: ObservableObject {
         gate: V3EventFrameGate,
         wm wmRef: WorldModelV3Pipeline,
         profiler profRef: ComputeTimelineProfiler,
-        queue queueRef: DispatchQueue
+        queue queueRef: DispatchQueue,
+        clipTelemetry clipTelemRef: LiveClipTelemetryCache
     ) {
         let shouldStart: Bool = gate.lock.withLock {
             guard gate.autoRunActive, !gate.inFlight, gate.latestPB != nil, gate.latestSeq != gate.lastDispatchedSeq else {
@@ -1191,6 +1635,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 )
                 let stepWallMs = (CFAbsoluteTimeGetCurrent() - stepT0) * 1000.0
                 if stepOut.valid {
+                    clipTelemRef.updateFromV3Step(stepOut)
                     let visMs = max(0.4, stepOut.s1.visionMs)
                     let wmMs = max(0.3, stepOut.s0.wmMs)
                     let cpuPostMs = max(0.4, min(25.0, stepWallMs - (visMs + wmMs)))
@@ -1212,6 +1657,11 @@ public final class NativePS5StudioModel: ObservableObject {
     }
 
     // MARK: - 60 Hz Direct DualSense Packet Loop (V3 + Minimal Core v0.1 + Web Control + Pure Training)
+
+    public func stopBackgroundControlLoop() {
+        controlLoopTask?.cancel()
+        controlLoopTask = nil
+    }
 
     private func start60HzControllerLoop() {
         controlLoopTask?.cancel()
@@ -1343,21 +1793,16 @@ public final class NativePS5StudioModel: ObservableObject {
                     recordingDurationSeconds = Double(cnt) / Double(datasetRecorder.targetFPS)
                 }
             }
-            if liveClipRecorder.isRecording {
-                let pbTraining = decoder.latestPixelBuffer()
-                liveClipRecorder.appendFrameIfDue(
-                    pixelBuffer: pbTraining,
-                    nowTs: nowTs,
-                    telemetry: self.buildLiveClipTelemetry(
-                        v3Out: nil,
-                        fsmActive: false,
-                        fsmDryRun: false,
-                        fsmStepResult: nil,
-                        lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2,
-                        appliedKeys: currentKeys
-                    )
+            liveClipTelemetryCache.update(
+                self.buildLiveClipTelemetry(
+                    v3Out: nil,
+                    fsmActive: false,
+                    fsmDryRun: false,
+                    fsmStepResult: nil,
+                    lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2,
+                    appliedKeys: currentKeys
                 )
-            }
+            )
             dispatchControllerPacket(buttons: buttons, l2: l2, r2: r2, lx: lx, ly: ly, rx: rx, ry: ry, currentKeys: &currentKeys, nowTs: nowTs)
             return
         }
@@ -1415,6 +1860,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
             }
             if hasManualRemoteInputNow {
+                worldModelV3.setMinimalFSMFullSFTakeoverActive(false)
                 if v3PausePlanTask != nil {
                     v3PausePlanTask?.cancel(); v3PausePlanTask = nil; v3PausePlanPhase = .idle
                 }
@@ -1436,8 +1882,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 let cachedOut = worldModelV3.latestOutput
                 latestV3Out = cachedOut
                 let allowLegacyRuleBasedOutput = !autoStartMinimalFSM || legacyRuleBasedEnabled
+                let fullSFActiveNow = (isLiveControl || isSingleSkillRunActive) && !passivePreviewOnly && minimalFSM.isActiveFullSFTakeover
+                worldModelV3.setMinimalFSMFullSFTakeoverActive(fullSFActiveNow)
 
-                if isLiveControl && !passivePreviewOnly && minimalFSM.isActive {
+                if (isLiveControl || isSingleSkillRunActive) && !passivePreviewOnly && minimalFSM.isActive {
                     let dtNow: Double = {
                         let raw = minimalFSMLastTickTs > 0 ? (nowTs - minimalFSMLastTickTs) : (1.0 / 60.0)
                         minimalFSMLastTickTs = nowTs
@@ -1462,6 +1910,13 @@ public final class NativePS5StudioModel: ObservableObject {
                         case .menuConfirm: return 3
                         }
                     }()
+                    let nearestVehArr: [Double] = {
+                        if let v = cachedOut.s1.nearestVehicle {
+                            return [v.cx, v.cy, v.w, v.h, v.confidence]
+                        }
+                        return []
+                    }()
+                    let liveVitalityNow = worldModelV3.latestLiveVitality
                     let obs = MinimalObs(
                         s1: cachedOut.s1.state.rawValue,
                         motion: cachedOut.s1.motionEma,
@@ -1492,6 +1947,13 @@ public final class NativePS5StudioModel: ObservableObject {
                         navSteerAux: cachedOut.s1.navSteerAux,
                         minimapNavSteer: cachedOut.s1.minimapNavSteer,
                         minimapGpsConf: cachedOut.s1.minimapGpsConf,
+                        nearestVeh: nearestVehArr,
+                        vehFrac: cachedOut.s1.vehFrac,
+                        lowerCenterVehFrac: cachedOut.s1.lowerCenterVehFrac,
+                        liveScore: liveVitalityNow.liveScore,
+                        liveScoreSlope10s: liveVitalityNow.liveScoreSlope10s,
+                        scoreDropAlert: liveVitalityNow.scoreDropAlert,
+                        survivalRecommended: liveVitalityNow.survivalRecommended,
                         mlAct: mlAct,
                         rawFrame: pbNow
                     )
@@ -1513,10 +1975,22 @@ public final class NativePS5StudioModel: ObservableObject {
                                 currentDecisionSource = "🛑 MinimalFSM 急停：\(reason)"
                                 v3StatusText = "🛑 GF 急停：\(reason)"
                                 appendTimeline(source: "🛑 MinimalFSM", detail: "觸發靜態守護急停：\(reason)")
+                                if isSingleSkillRunActive, let rid = singleSkillRunId {
+                                    Task { @MainActor [weak self] in
+                                        await self?.finishSingleFSMSkillRun(expectedRunId: rid, reason: "emergency_stop")
+                                    }
+                                }
                             } else if fsmRes.taskDone {
                                 lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
                                 minimalFSMLastTickTs = 0
-                                if isAIRunning && autoStartMinimalFSM && !liveClipRecorder.currentStepMode {
+                                if isSingleSkillRunActive, let rid = singleSkillRunId {
+                                    minimalFSMAutoRestartPendingAtTs = 0
+                                    currentDecisionSource = "✅ Single-SF 完成 [\(minimalFSM.currentEntrySkill)]"
+                                    v3StatusText = "✅ Single-SF 完成 [\(minimalFSM.currentEntrySkill)]"
+                                    Task { @MainActor [weak self] in
+                                        await self?.finishSingleFSMSkillRun(expectedRunId: rid, reason: "task_done")
+                                    }
+                                } else if isAIRunning && autoStartMinimalFSM && !liveClipRecorder.currentStepMode {
                                     minimalFSMAutoRestartCount += 1
                                     minimalFSMAutoRestartPendingAtTs = nowTs + 0.35
                                     currentDecisionSource = "🔄 MinimalFSM 週期完成，0.35s 後自動重啟 [\(minimalFSM.currentEntrySkill)]"
@@ -1627,6 +2101,44 @@ public final class NativePS5StudioModel: ObservableObject {
                     appendTimeline(source: "🚫 V3 Harness", detail: "OCR 偵測噴漆店拒收載具 → 自動下車換偷街車")
                 }
 
+                // Feed live 60 Hz telemetry + FSM context into the 1 Hz Live Expected-Score Sparkline tracker (<0.05 ms CPU, 0% GPU)
+                if cachedOut.valid {
+                    let vitActiveTag = fsmStepResultThisTick?.action.tag ?? cachedOut.fsmOverride
+                    let vitStack = fsmStepResultThisTick?.callStack ?? minimalFSM.activeCallStack
+                    let vitTagLow = vitActiveTag.lowercased()
+                    let ocrLow = ocrJoinedNow.lowercased()
+                    let isWastedOCR = ocrLow.contains("wasted") || ocrJoinedNow.contains("陣亡") || ocrJoinedNow.contains("重傷昏迷")
+                    let isBustedOCR = ocrLow.contains("busted") || ocrJoinedNow.contains("被捕")
+                    let triPressedNow = (buttons & UInt32(CB_BTN_TRIANGLE)) != 0 || currentKeys.contains("triangle")
+                    let isTriLeakNow = !isHumanTakingOver
+                        && isAIRunning
+                        && cachedOut.s1.state == .inVehicle
+                        && (cachedOut.s1.motionEma >= 0.8 || cachedOut.s0.egoSpeed >= 0.25)
+                        && triPressedNow
+                        && !vitTagLow.contains("exit")
+                        && !vitTagLow.contains("bailout_allowed")
+                    let isIntentionalHoldNow = mapSearchNow
+                        || payNSpraySellNow
+                        || inPauseToPlanHandshake
+                        || (l2 >= 180 && r2 == 0 && (cachedOut.s0.rawNeuralRiskProb > 0.35 || cachedOut.safetyBrakeActive))
+                    let hasQteStepNow = !qteSnap.isEmpty
+                        || cachedOut.s1.qte != .none
+                        || payNSpraySellNow
+                        || isKeyClonerMenuNow
+                        || isPassengerSeatNow
+                    _ = worldModelV3.updateLiveVitalityFromSession(
+                        nowSec: nowTs,
+                        output: cachedOut,
+                        activeTag: vitActiveTag,
+                        activeCallStack: vitStack,
+                        isTriLeak: isTriLeakNow,
+                        isWasted: isWastedOCR,
+                        isBustedOCR: isBustedOCR,
+                        isIntentionalBrakeOrMenu: isIntentionalHoldNow,
+                        hasActiveQTEOrMenuStep: hasQteStepNow
+                    )
+                }
+
                 let needsReattach: Bool = v3FrameGate.lock.withLock {
                     v3FrameGate.autoRunActive = true
                     v3FrameGate.passivePreviewOnly = passivePreviewOnly
@@ -1650,7 +2162,7 @@ public final class NativePS5StudioModel: ObservableObject {
                     return false
                 }
                 if needsReattach { attachV3H264FrameHandler(force: true) }
-                Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue)
+                Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue, clipTelemetry: liveClipTelemetryCache)
             } else if worldModelV3.isRecordingRollout, let pb = pbNow {
                 v3FrameGate.lock.withLock { v3FrameGate.autoRunActive = false }
                 latestV3Out = worldModelV3.recordHumanTakeoverFrame(
@@ -1671,6 +2183,11 @@ public final class NativePS5StudioModel: ObservableObject {
             if isV3RolloutRecording != recNow { isV3RolloutRecording = recNow }
             let recCnt = worldModelV3.recordedFrameCount
             if v3RecordedFrameCount != recCnt { v3RecordedFrameCount = recCnt }
+            let latestVitalitySnap = worldModelV3.latestLiveVitality
+            if v3LiveVitality.sampleCount != latestVitalitySnap.sampleCount
+                || v3LiveVitality.lastTickSec != latestVitalitySnap.lastTickSec {
+                v3LiveVitality = latestVitalitySnap
+            }
             let fsmSnapForUI = minimalFSM.statusDictionary()
             let fsmStackNow: [String] = fsmStepResultThisTick?.callStack
                 ?? ((fsmSnapForUI["activeCallStack"] as? [String]) ?? [])
@@ -1712,7 +2229,10 @@ public final class NativePS5StudioModel: ObservableObject {
                         : (fsmTagNow.isEmpty ? minimalFSM.currentEntrySkill : fsmTagNow)
                     let stackLabel = fsmStackNow.isEmpty ? minimalFSM.currentEntrySkill : fsmStackNow.joined(separator: " ➔ ")
                     let guardBadge = Self.formatMinimalFSMGuardBadge(fsmFlagsNow)
-                    let syncedExplain = "SF[\(stackLabel)] \(activeTag)\(guardBadge) | \(out.explanationZh)"
+                    let isFullSFUI = minimalFSM.isFullSFTakeoverConfigured
+                    let syncedExplain = isFullSFUI
+                        ? "🤖 100% SF 接管 (V3.3 僅感知) | SF[\(stackLabel)] \(activeTag)\(guardBadge) | Shadow \(out.explanationZh)"
+                        : "SF[\(stackLabel)] \(activeTag)\(guardBadge) | \(out.explanationZh)"
                     v3Output = V3PipelineOutput(
                         valid: out.valid,
                         lx: lx, ly: ly, rx: rx, ry: ry,
@@ -1724,7 +2244,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         s0: out.s0,
                         fsmOverride: activeTag,
                         safetyBrakeActive: (l2 >= 180 && r2 == 0),
-                        lowConfCaution: out.lowConfCaution,
+                        lowConfCaution: isFullSFUI ? false : out.lowConfCaution,
+                        fullSFTakeoverActive: isFullSFUI,
                         needsVLMMenuAssist: out.needsVLMMenuAssist,
                         humanTakeover: out.humanTakeover,
                         totalAneMs: out.totalAneMs,
@@ -1790,20 +2311,16 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
-        if liveClipRecorder.isRecording {
-            liveClipRecorder.appendFrameIfDue(
-                pixelBuffer: pbNow,
-                nowTs: nowTs,
-                telemetry: self.buildLiveClipTelemetry(
-                    v3Out: latestV3Out ?? worldModelV3.latestOutput,
-                    fsmActive: fsmActiveThisTick,
-                    fsmDryRun: fsmDryRunThisTick,
-                    fsmStepResult: fsmStepResultThisTick,
-                    lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2,
-                    appliedKeys: currentKeys
-                )
+        liveClipTelemetryCache.update(
+            self.buildLiveClipTelemetry(
+                v3Out: latestV3Out ?? worldModelV3.latestOutput,
+                fsmActive: fsmActiveThisTick,
+                fsmDryRun: fsmDryRunThisTick,
+                fsmStepResult: fsmStepResultThisTick,
+                lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2,
+                appliedKeys: currentKeys
             )
-        }
+        )
 
         // Feed 30s Sliding Window Ring Buffer (~10 Hz telemetry + ~2 Hz CPU-only JPEG preview, 0% Metal GPU)
         let windowOut = latestV3Out ?? worldModelV3.latestOutput
@@ -1976,7 +2493,7 @@ public final class NativePS5StudioModel: ObservableObject {
             return false
         }
         if needsReattach { attachV3H264FrameHandler(force: true) }
-        Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue)
+        Self.kickV3EventInference(gate: v3FrameGate, wm: worldModelV3, profiler: computeProfiler, queue: v3InferQueue, clipTelemetry: liveClipTelemetryCache)
     }
 
     private func dispatchControllerPacket(
@@ -2077,7 +2594,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 v3FrameGate.autoRunActive = false
                 v3FrameGate.latestPB = nil
             }
-            decoder.setAIExtractionEnabled(isRecordingEpisode)
+            decoder.setAIExtractionEnabled(isRecordingEpisode || liveClipRecorder.isRecording)
             setMiniTraceExpanded(false)
             currentDecisionSource = "🎬 純錄影訓練模式（零背景 AI • 60 FPS）"
         } else {

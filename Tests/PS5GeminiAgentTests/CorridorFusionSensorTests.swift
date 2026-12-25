@@ -263,7 +263,10 @@ final class CorridorFusionSensorTests: XCTestCase {
                 o.corridorDepth9.length,
                 o.corridorRoad9.length,
                 o.gpsDetected ? 1 : 0,
-                Number(o.navSteerAux).toFixed(2)
+                Number(o.navSteerAux).toFixed(2),
+                Array.isArray(o.nearestVeh) ? o.nearestVeh.length : -1,
+                o.vehFrac === undefined ? "undef" : Number(o.vehFrac).toFixed(2),
+                o.lowerCenterVehFrac === undefined ? "undef" : Number(o.lowerCenterVehFrac).toFixed(2)
               ].join("|")
             };
           }
@@ -287,6 +290,9 @@ final class CorridorFusionSensorTests: XCTestCase {
             navSteerAux: -0.25,
             minimapNavSteer: 0.55,
             minimapGpsConf: 0.88,
+            nearestVeh: [0.78, 0.66, 0.28, 0.36, 0.91],
+            vehFrac: 0.14,
+            lowerCenterVehFrac: 0.09,
             mlAct: MinimalAction(),
             rawFrame: nil
         )
@@ -298,7 +304,20 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertEqual(res.action.ry, 0.42, accuracy: 1e-6)
         XCTAssertEqual(res.action.r2, 0.18, accuracy: 1e-6)
         XCTAssertEqual(res.action.l2, 0.92, accuracy: 1e-6)
-        XCTAssertEqual(res.action.tag, "9|9|1|-0.25")
+        XCTAssertEqual(res.action.tag, "9|9|1|-0.25|5|0.14|0.09")
+
+        // Default MinimalObs omits vehFrac/lowerCenterVehFrac (undefined in JS) and passes empty nearestVeh []
+        let defObs = MinimalObs(
+            s1: "on_foot",
+            motion: 0.5,
+            zDelta: 0.05,
+            dt: 1.0 / 60.0,
+            engineRunning: false,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let defRes = host.step(obs: defObs)
+        XCTAssertEqual(defRes.action.tag, "9|9|0|0.00|0|undef|undef")
     }
 
     func testApplyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset() throws {

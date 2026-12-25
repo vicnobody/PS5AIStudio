@@ -117,6 +117,33 @@
     return (dt > 0 && dt <= cap) ? dt : (1 / 60);
   }
 
+  /**
+   * Wall-clock-aware dt tracker for multi-second holds, waits, and menu gaps:
+   * - On live PS5 when V3 ticks at 2–9 Hz (0.11s..0.50s/tick) while Swift clamps obs.dt <= 0.10s,
+   *   uses actual wall-clock elapsed seconds (clamped <= 0.65s) so 3s settles never stretch to 15–22s!
+   * - In synchronous unit tests (<2ms/tick, wallDt << obsDt), falls back 100% deterministically to obsDt.
+   */
+  function createStepDtTracker(maxObsDt) {
+    let lastWallMs = 0;
+    const cap = maxObsDt !== undefined ? maxObsDt : 0.5;
+    return function stepDt(obs) {
+      const rawObsDt = obs && Number(obs.dt);
+      const obsDt = (rawObsDt > 0 && rawObsDt <= cap) ? rawObsDt : (1 / 60);
+      if (typeof Date !== "undefined" && typeof Date.now === "function") {
+        const nowMs = Date.now();
+        const prevMs = lastWallMs;
+        lastWallMs = nowMs;
+        if (prevMs > 0) {
+          const wallDt = (nowMs - prevMs) / 1000.0;
+          if (wallDt > obsDt + 0.025 && wallDt >= 0.08 && wallDt <= 1.8) {
+            return Math.min(wallDt, 0.65);
+          }
+        }
+      }
+      return obsDt;
+    };
+  }
+
   function getLiveNodeParams(skillName) {
     const ov = globalThis.__FSM_OVERRIDES__;
     if (ov && typeof ov === "object" && ov.nodeParams && typeof ov.nodeParams === "object") {
@@ -160,6 +187,173 @@
     return false;
   }
 
+  /**
+   * Returns true when real on-foot road/depth corridor perception is populated
+   * (distinguishing live PS5 / corridor test fixtures from bare MinimalObs defaults).
+   */
+  function hasActiveOnFootCorridorSensors(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (hasNonDefaultArrayValues(obs.corridorRoad9, 0.50)) return true;
+    if (hasNonDefaultArrayValues(obs.corridorDepth9, 0.85)) return true;
+    if (Math.abs(Number(obs.roadFrac) || 0) > 1e-6) return true;
+    if (Math.abs(Number(obs.roadCenterX) || 0) > 1e-6) return true;
+    return false;
+  }
+
+  /**
+   * On-foot corridor-guided walking & bush/wall pivot (corridorRoad9 + corridorDepth9 + upperHoodLCR):
+   * - Walks smoothly along paved asphalt (high corridorRoad9 & open corridorDepth9) with zero constant rx spin.
+   * - Deshadows third-person ego silhouette in Bin 3 when both neighbors Bin 2 and Bin 4 are wide open.
+   * - When center is blocked (upperHoodLCR[1] < blockThresh or corridorDepth9[4] < blockThresh) or heading off-road
+   *   into grass/bushes/fence while asphalt exists to the side, pivots cleanly toward the open paved road side.
+   */
+  function computeOnFootCorridorWalk(obs, opts) {
+    const p = opts && typeof opts === "object" ? opts : {};
+    const blockThresh = clamp(p.blockThresh !== undefined ? Number(p.blockThresh) : 0.30, 0.12, 0.65);
+    const minClearance = clamp(p.minClearance !== undefined ? Number(p.minClearance) : 0.30, 0.10, 0.70);
+    const steerGain = clamp(p.steerGain !== undefined ? Number(p.steerGain) : 1.10, 0.2, 2.0);
+    const camGain = clamp(p.camGain !== undefined ? Number(p.camGain) : 0.25, 0.0, 0.45);
+    const walkLy = p.walkLy !== undefined ? clamp(Number(p.walkLy), -1.0, 0.0) : -0.65;
+    const pivotSign = (Number(p.pivotSign) || 1) >= 0 ? 1.0 : -1.0;
+
+    const hood = Array.isArray(obs && obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
+      ? obs.upperHoodLCR
+      : [0.85, 0.85, 0.85];
+    const uL = clamp(Number(hood[0]), 0.0, 1.0);
+    const uC = clamp(Number(hood[1]), 0.0, 1.0);
+    const uR = clamp(Number(hood[2]), 0.0, 1.0);
+
+    const D = new Array(9);
+    const hasDepth9 = Array.isArray(obs && obs.corridorDepth9) && obs.corridorDepth9.length === 9;
+    for (let i = 0; i < 9; i++) {
+      if (hasDepth9 && Number.isFinite(Number(obs.corridorDepth9[i]))) {
+        D[i] = clamp(Number(obs.corridorDepth9[i]), 0.0, 1.0);
+      } else {
+        const xi = CORRIDOR_X[i];
+        const t = xi <= 0.0 ? (xi + 0.88) / 0.88 : xi / 0.88;
+        D[i] = xi <= 0.0
+          ? clamp(uL * (1.0 - t) + uC * t, 0.0, 1.0)
+          : clamp(uC * (1.0 - t) + uR * t, 0.0, 1.0);
+      }
+    }
+
+    const R = new Array(9);
+    const hasRoad9 = Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+    const hasRoadSignal = hasNonDefaultArrayValues(obs && obs.corridorRoad9, 0.50) ||
+      Math.abs(Number(obs && obs.roadFrac) || 0) > 1e-6 ||
+      Math.abs(Number(obs && obs.roadCenterX) || 0) > 1e-6;
+    const roadCx = Number.isFinite(Number(obs && obs.roadCenterX))
+      ? clamp(Number(obs.roadCenterX), -1.0, 1.0)
+      : 0.0;
+    const roadFracVal = Number(obs && obs.roadFrac);
+    const roadScale = (Number.isFinite(roadFracVal) && roadFracVal > 0.0)
+      ? clamp(roadFracVal * 2.0, 0.35, 1.0)
+      : (hasRoadSignal ? 0.65 : 0.50);
+    for (let i = 0; i < 9; i++) {
+      if (hasRoad9 && Number.isFinite(Number(obs.corridorRoad9[i]))) {
+        R[i] = clamp(Number(obs.corridorRoad9[i]), 0.0, 1.0);
+      } else {
+        const dx = CORRIDOR_X[i] - roadCx;
+        R[i] = roadScale * Math.exp(-(dx * dx) / (2.0 * 0.45 * 0.45));
+      }
+    }
+
+    // Deshadow over-the-shoulder protagonist silhouette in Bin 3 ONLY when both immediate neighbors Bin 2 & Bin 4 are wide open
+    const rawD4 = D[4];
+    if (D[2] >= 0.50 && D[4] >= 0.50 && D[3] < 0.35) {
+      D[3] = 0.5 * (D[2] + D[4]);
+      if (R[2] >= 0.35 && R[4] >= 0.35 && R[3] < 0.10) {
+        R[3] = 0.5 * (R[2] + R[4]);
+      }
+    }
+
+    const isCenterBlocked = (uC < blockThresh) || (rawD4 < blockThresh);
+    let maxR = 0.0;
+    let maxSideR = 0.0;
+    for (let i = 0; i < 9; i++) {
+      if (R[i] > maxR) maxR = R[i];
+      if ((i <= 2 || i >= 6) && R[i] > maxSideR) maxSideR = R[i];
+    }
+    const forwardMaxR = Math.max(R[3], R[4], R[5]);
+    const isOffRoadAhead = hasRoadSignal && maxSideR >= 0.14 && forwardMaxR < 0.08;
+
+    const scores = new Array(9);
+    let bestIdx = 4;
+    let bestScore = -1.0;
+    for (let i = 0; i < 9; i++) {
+      const dEff = D[i] < minClearance ? 0.0 : D[i];
+      const xi = CORRIDOR_X[i];
+      let sc = 0.0;
+      if (dEff > 0.0) {
+        if (hasRoadSignal && maxR >= 0.10) {
+          const centerBias = Math.max(0.0, 1.0 - 0.28 * Math.abs(xi - roadCx));
+          sc = dEff * (0.82 * R[i] + 0.18 * centerBias * (R[i] > 0.05 ? 1.0 : 0.15));
+        } else {
+          const centerBias = Math.max(0.0, 1.0 - 0.32 * Math.abs(xi));
+          sc = dEff * (0.75 + 0.25 * centerBias);
+        }
+      }
+      scores[i] = sc;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestIdx = i;
+      }
+    }
+
+    const leftOpenScore = (R[0] + R[1] + R[2]) + 0.65 * (D[0] + D[1] + D[2]) + 0.8 * uL;
+    const rightOpenScore = (R[6] + R[7] + R[8]) + 0.65 * (D[6] + D[7] + D[8]) + 0.8 * uR;
+
+    let xStar;
+    if (bestScore > 0.0) {
+      let wSum = scores[bestIdx];
+      let xSum = CORRIDOR_X[bestIdx] * scores[bestIdx];
+      if (bestIdx > 0 && scores[bestIdx - 1] > 0.0) {
+        const wL = scores[bestIdx - 1] * 0.5;
+        wSum += wL;
+        xSum += CORRIDOR_X[bestIdx - 1] * wL;
+      }
+      if (bestIdx < 8 && scores[bestIdx + 1] > 0.0) {
+        const wR = scores[bestIdx + 1] * 0.5;
+        wSum += wR;
+        xSum += CORRIDOR_X[bestIdx + 1] * wR;
+      }
+      xStar = wSum > 1e-6 ? (xSum / wSum) : CORRIDOR_X[bestIdx];
+    } else {
+      xStar = Math.abs(rightOpenScore - leftOpenScore) >= 0.05
+        ? (rightOpenScore >= leftOpenScore ? 0.82 : -0.82)
+        : (0.82 * pivotSign);
+    }
+
+    if (isCenterBlocked || isOffRoadAhead) {
+      let pivotDir = xStar;
+      if (Math.abs(pivotDir) < 0.22) {
+        if (Math.abs(rightOpenScore - leftOpenScore) >= 0.04) {
+          pivotDir = rightOpenScore > leftOpenScore ? 0.78 : -0.78;
+        } else {
+          pivotDir = 0.78 * pivotSign;
+        }
+      } else {
+        pivotDir = pivotDir > 0 ? Math.max(pivotDir, 0.55) : Math.min(pivotDir, -0.55);
+      }
+      const veryClose = (uC < 0.18) || (rawD4 < 0.18);
+      return {
+        lx: clamp(pivotDir * 1.15, -0.85, 0.85),
+        ly: veryClose ? -0.15 : -0.35,
+        rx: clamp(pivotDir * 0.38, -0.38, 0.38),
+        pivoting: true,
+        xStar: xStar,
+      };
+    }
+
+    return {
+      lx: clamp(xStar * steerGain, -0.80, 0.80),
+      ly: walkLy,
+      rx: Math.abs(xStar) > 0.28 ? clamp(xStar * camGain, -0.22, 0.22) : 0.0,
+      pivoting: false,
+      xStar: xStar,
+    };
+  }
+
   function readCorridorLiveConfig(skillName, defaults, explicitCfg, forceCorridorSF) {
     const liveOv = getLiveNodeParams(skillName);
     const c = explicitCfg && typeof explicitCfg === "object" ? explicitCfg : {};
@@ -191,7 +385,7 @@
       takeoverOodConf: takeoverOodConf,
       egoHighSpeedThresh: egoHighSpeedThresh,
       corridorParams: corridorParams,
-      fullCorridorSF: takeoverActConf >= 1.01,
+      fullCorridorSF: takeoverActConf >= 1.01 || takeoverOodConf >= 1.01,
       corridorTakeoverDisabled: takeoverActConf <= 0.0 && takeoverOodConf <= 0.0,
       hasExplicitTakeoverCfg: hasExplicitTakeoverCfg,
     };
@@ -208,6 +402,27 @@
     return Math.abs(lrDiff) >= 0.04
       ? clamp(lrDiff * 1.8, -0.85, 0.85)
       : clamp(Number(fallbackLx) || (uR >= uL ? 0.45 : -0.45), -0.85, 0.85);
+  }
+
+  /**
+   * Decisive reverse steering that swings the FRONT NOSE away from the closer hood obstacle
+   * (in reverse L2=0.85, steering LEFT lx<0 swings front nose RIGHT away from a left obstacle;
+   * steering RIGHT lx>0 swings front nose LEFT away from a right obstacle — matching bumper_unstuck!).
+   */
+  function computeAwayFromCloserHoodSteer(uL, uR, corridorDepth9, fallbackSign) {
+    const lrDiff = Number(uR) - Number(uL);
+    if (Number.isFinite(lrDiff) && Math.abs(lrDiff) >= 0.04) {
+      const mag = clamp(Math.max(0.65, Math.abs(lrDiff) * 1.8), 0.65, 0.85);
+      return lrDiff > 0 ? -mag : mag;
+    }
+    if (Array.isArray(corridorDepth9) && corridorDepth9.length === 9) {
+      const leftAvg = ((Number(corridorDepth9[0]) || 0) + (Number(corridorDepth9[1]) || 0) + (Number(corridorDepth9[2]) || 0)) / 3.0;
+      const rightAvg = ((Number(corridorDepth9[6]) || 0) + (Number(corridorDepth9[7]) || 0) + (Number(corridorDepth9[8]) || 0)) / 3.0;
+      if (Math.abs(rightAvg - leftAvg) >= 0.04) {
+        return rightAvg > leftAvg ? -0.75 : 0.75;
+      }
+    }
+    return (Number(fallbackSign) || 1) >= 0 ? 0.75 : -0.75;
   }
 
   function detectV33EgoSpeed(obs, prevEverPositive) {
@@ -239,10 +454,10 @@
     const hoodNearThresh = clamp(params.hoodNearThresh, 0.15, 0.95);
     const egoHighSpeedThresh = clamp(params.egoHighSpeedThresh, 0.05, 1.0);
 
-    // 1. Navigation target x_nav
+    // 1. Navigation target x_nav (#355 calibrated minimapGpsConf >= 0.25)
     const minimapConf = Number(obs.minimapGpsConf) || 0.0;
     let xNav = null;
-    if (minimapConf >= 0.35 && obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer))) {
+    if (minimapConf >= 0.25 && obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer))) {
       xNav = clamp(Number(obs.minimapNavSteer), -1.0, 1.0);
     } else if (Boolean(obs.gpsDetected) && obs.navSteerAux !== undefined && obs.navSteerAux !== null && Number.isFinite(Number(obs.navSteerAux))) {
       xNav = clamp(Number(obs.navSteerAux), -1.0, 1.0);
@@ -280,6 +495,30 @@
       }
     }
 
+    // 3b. Minimap <-> 3D Sync Feasibility Gate (#355 empirical calibration: minimap GPS bends ~1.97s before 3D cross-street opens;
+    //     attenuate wNav during TURN_PRELOAD / DESYNC while lateral 3D road bins are still closed sidewalk so car waits for actual cross-street opening!)
+    let wNavEff = wNav;
+    let syncScore = 1.0;
+    if (xNav !== null && Math.abs(xNav) >= 0.28 && (hasRoad9 || hasDepth9)) {
+      let feas = 0.0;
+      for (let j = 0; j < 9; j++) {
+        const onTurnSide = xNav < 0 ? (j <= 3) : (j >= 5);
+        if (!onTurnSide) continue;
+        const dj = D[j] >= minBinClearance ? D[j] : 0.0;
+        const rj = hasRoad9 ? clamp(R[j] * 1.6, 0.0, 1.0) : 1.0;
+        const dn = CORRIDOR_X[j] - xNav;
+        const prox = Math.exp(-(dn * dn) / (2.0 * 0.45 * 0.45));
+        const fj = dj * rj * prox;
+        if (fj > feas) feas = fj;
+      }
+      syncScore = 0.55 * clamp(1.0 - Math.abs(xNav - roadCx) / 1.10, 0.0, 1.0) + 0.45 * clamp(feas, 0.0, 1.0);
+      if (feas < 0.32 && syncScore < 0.68) {
+        wNavEff = syncScore < 0.35
+          ? Math.min(wNav, 0.10)
+          : wNav * (0.25 + 0.75 * clamp(feas / 0.32, 0.0, 1.0));
+      }
+    }
+
     // 4. Score all 9 bins with hard depth safety gate D(i) < minBinClearance => D_eff(i) = 0
     const scores = new Array(9);
     let bestIdx = 4;
@@ -300,7 +539,7 @@
           const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi));
           const dn = xi - xNav;
           const ni = Math.exp(-(dn * dn) / (2.0 * 0.35 * 0.35));
-          sc = dEff * (wRoad * R[i] + wNav * ni + wCenter * ci);
+          sc = dEff * (wRoad * R[i] + wNavEff * ni + wCenter * ci);
         } else {
           const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi - 0.08));
           sc = dEff * (wRoadNoNav * R[i] + wCenterNoNav * ci);
@@ -381,6 +620,27 @@
   }
 
   /**
+   * Zero-Motion Wall-Wedge predicate:
+   * Triggers reverse unstuck whenever a driving vehicle is pinned with zero visual displacement
+   * (`motion < 0.35`, matching static_guards K2 moveMotionThresh) while pressing forward throttle
+   * (`cmdR2 >= 0.18 && cmdL2 < 0.20`) — EVEN IF passing traffic inflates V3.3 `egoSpeed > 0.05`
+   * or close corridor depth lowers `cmdR2` below 0.50!
+   */
+  function isWallWedgeFrame(opts) {
+    if (!opts || !opts.inDriving) return false;
+    if (opts.cooldownSec > 0 || opts.k3EngineOff) return false;
+    const r2Thresh = opts.r2Thresh !== undefined ? Number(opts.r2Thresh) : 0.18;
+    const motionMax = opts.motionMax !== undefined ? Number(opts.motionMax) : 0.35;
+    if ((Number(opts.cmdL2) || 0) >= 0.20) return false;
+    if ((Number(opts.cmdR2) || 0) < r2Thresh) return false;
+    const mot = Number(opts.motion) || 0;
+    const spd = Number(opts.egoSpeed) || 0;
+    // Preserve static_guards K3 8s dead-ignition detection when engine is off AND completely dead (motion==0 && egoSpeed==0)
+    if (opts.engineRunning === false && mot <= 0.001 && spd <= 0.01) return false;
+    return mot < motionMax;
+  }
+
+  /**
    * Prevents switch_seat CV probe spam while moving or during crashGrace/flicker:
    * requires strictly obs.s1 === "in_vehicle" AND motion < 1.5 AND not in emergency/unstuck.
    */
@@ -401,16 +661,21 @@
     CORRIDOR_X: CORRIDOR_X,
     clamp: clamp,
     safeDt: safeDt,
+    createStepDtTracker: createStepDtTracker,
     getLiveNodeParams: getLiveNodeParams,
     liveNum: liveNum,
     hasActiveCorridorSensors: hasActiveCorridorSensors,
+    hasActiveOnFootCorridorSensors: hasActiveOnFootCorridorSensors,
+    computeOnFootCorridorWalk: computeOnFootCorridorWalk,
     readCorridorLiveConfig: readCorridorLiveConfig,
     computeHighSpeedLxCap: computeHighSpeedLxCap,
     computeOpenSteer: computeOpenSteer,
+    computeAwayFromCloserHoodSteer: computeAwayFromCloserHoodSteer,
     detectV33EgoSpeed: detectV33EgoSpeed,
     computeCorridorSteerAndThrottle: computeCorridorSteerAndThrottle,
     computeCorridorDriveAction: computeCorridorSteerAndThrottle,
     isEgoStuckFrame: isEgoStuckFrame,
+    isWallWedgeFrame: isWallWedgeFrame,
     canProbeSwitchSeat: canProbeSwitchSeat,
   };
 })();

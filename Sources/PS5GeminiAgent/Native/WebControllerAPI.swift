@@ -2,7 +2,10 @@
 // Supports timed button holds, analog left/right stick (x, y), analog L2/R2 trigger force (0.0..1.0),
 // non-blocking 60Hz multi-step sequences, automatic release on expiry, and P0 physical DualSense abort.
 
+import CoreGraphics
+import CoreVideo
 import Foundation
+import ImageIO
 
 public struct WebControllerStep: Sendable {
     public let lx: Double       // -1.0 (left) .. +1.0 (right)
@@ -91,6 +94,377 @@ public struct WebControllerStep: Sendable {
     }
 }
 
+// MARK: - Strict Hardware Safety Guard & Deterministic AI Fixture Slot Loader (`POST /api/v3/fixture/load_ai_slot`)
+
+public enum AIFixtureSlotGuardError: LocalizedError, Equatable, Sendable {
+    case invalidPayload(String)
+    case protectedSlot(slot: Int)
+
+    public static let protectedMessage = "Slot 1 (autosave) and Slots >= 7 (user saves) are strictly protected"
+
+    public var httpStatus: String {
+        switch self {
+        case .invalidPayload:
+            return "400 Bad Request"
+        case .protectedSlot:
+            return "403 Forbidden"
+        }
+    }
+
+    public var statusCode: Int {
+        switch self {
+        case .invalidPayload:
+            return 400
+        case .protectedSlot:
+            return 403
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPayload(let detail):
+            return detail
+        case .protectedSlot:
+            return Self.protectedMessage
+        }
+    }
+}
+
+public enum AIFixtureSlotLoader {
+    public static let allowedSlots: ClosedRange<Int> = 2...6
+
+    /// Strict hardware safety guard: rejects any `slot < 2 || slot > 6` with 403 Forbidden, and NEVER saves.
+    @discardableResult
+    public static func validateSlot(_ slot: Int) throws -> Int {
+        guard allowedSlots.contains(slot) else {
+            throw AIFixtureSlotGuardError.protectedSlot(slot: slot)
+        }
+        return slot
+    }
+
+    /// Parses and validates `{"slot": N}` from HTTP JSON payload.
+    public static func validateJSON(_ json: [String: Any]) throws -> Int {
+        guard let raw = json["slot"] else {
+            throw AIFixtureSlotGuardError.invalidPayload("Missing required integer field 'slot' (allowed AI slots: 2..6)")
+        }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                throw AIFixtureSlotGuardError.invalidPayload("Field 'slot' must be an integer in 2..6, not a boolean")
+            }
+            let d = num.doubleValue
+            guard d.isFinite, d.rounded() == d else {
+                throw AIFixtureSlotGuardError.invalidPayload("Field 'slot' must be an integer in 2..6")
+            }
+            return try validateSlot(num.intValue)
+        }
+        if let i = raw as? Int {
+            return try validateSlot(i)
+        }
+        throw AIFixtureSlotGuardError.invalidPayload("Field 'slot' must be an integer in 2..6")
+    }
+
+    /// Enqueues Pause -> Game -> Load Game -> step down `(slot - 1)` rows (0.12s taps with 0.45s gaps) -> confirm Load.
+    /// NEVER selects Row 0 (Save Game) inside the Game submenu!
+    public static func buildLoadSlotSteps(slot: Int) throws -> [WebControllerStep] {
+        let validSlot = try validateSlot(slot)
+        var steps: [WebControllerStep] = [
+            // 1. Open Pause Menu (default highlight Row 0: Map / 地圖)
+            WebControllerStep(buttons: ["options"], durationSec: 0.18),
+            WebControllerStep(buttons: [], durationSec: 1.35),
+            // 2. Step down 1 row to Row 1: Game / 遊戲 -> enter submenu
+            WebControllerStep(buttons: ["dpad_down"], durationSec: 0.12),
+            WebControllerStep(buttons: [], durationSec: 0.45),
+            WebControllerStep(buttons: ["cross"], durationSec: 0.18),
+            WebControllerStep(buttons: [], durationSec: 1.10),
+            // 3. Inside Game submenu, Row 0 is Save Game (儲存遊戲) — step down 1 row to Row 1: Load Game (載入遊戲)
+            WebControllerStep(buttons: ["dpad_down"], durationSec: 0.12),
+            WebControllerStep(buttons: [], durationSec: 0.45),
+            WebControllerStep(buttons: ["cross"], durationSec: 0.18),
+            WebControllerStep(buttons: [], durationSec: 2.00)
+        ]
+        // 4. Inside Load Game list, Row 1 is Slot 1 (Autosave). Step down (validSlot - 1) rows (0.12s taps, 0.45s gaps).
+        for _ in 0..<(validSlot - 1) {
+            steps.append(WebControllerStep(buttons: ["dpad_down"], durationSec: 0.12))
+            steps.append(WebControllerStep(buttons: [], durationSec: 0.45))
+        }
+        // 5. Select target slot -> settle confirmation modal -> confirm Load
+        steps.append(WebControllerStep(buttons: ["cross"], durationSec: 0.18))
+        steps.append(WebControllerStep(buttons: [], durationSec: 1.50))
+        steps.append(WebControllerStep(buttons: ["cross"], durationSec: 0.18))
+        steps.append(WebControllerStep(buttons: [], durationSec: 0.30))
+        return steps
+    }
+}
+
+// MARK: - Pure-CPU Offline Disk Image Feature Extraction & Batch Matching (`0% Metal GPU`)
+
+public enum V3OfflineImageFeatureError: LocalizedError, Equatable, Sendable {
+    case invalidRequest(String)
+    case fileNotFound(String)
+    case decodeFailed(String)
+
+    public var httpStatus: String {
+        switch self {
+        case .invalidRequest:
+            return "400 Bad Request"
+        case .fileNotFound:
+            return "404 Not Found"
+        case .decodeFailed:
+            return "400 Bad Request"
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRequest(let msg), .fileNotFound(let msg), .decodeFailed(let msg):
+            return msg
+        }
+    }
+}
+
+public enum V3OfflineImageFeatureAPI {
+    private static func round4(_ v: Double) -> Double {
+        guard v.isFinite else { return 0.0 }
+        return (v * 10000.0).rounded() / 10000.0
+    }
+
+    private static func round2(_ v: Double) -> Double {
+        guard v.isFinite else { return 0.0 }
+        return (v * 100.0).rounded() / 100.0
+    }
+
+    public static func parseROI(from raw: Any?, fallback: [Double] = [0.35, 0.35, 0.65, 0.65]) throws -> [Double] {
+        guard let raw else { return fallback }
+        let values: [Double]
+        if let nums = raw as? [NSNumber] {
+            values = nums.map { $0.doubleValue }
+        } else if let dbls = raw as? [Double] {
+            values = dbls
+        } else {
+            throw V3OfflineImageFeatureError.invalidRequest("'roi' must be an array of 4 numbers [x0, y0, x1, y1]")
+        }
+        guard values.count >= 4, values.prefix(4).allSatisfy({ $0.isFinite }) else {
+            throw V3OfflineImageFeatureError.invalidRequest("'roi' requires 4 finite numbers [x0, y0, x1, y1]")
+        }
+        let x0 = max(0.0, min(0.99, values[0]))
+        let y0 = max(0.0, min(0.99, values[1]))
+        let x1 = max(0.01, min(1.0, values[2]))
+        let y1 = max(0.01, min(1.0, values[3]))
+        guard x1 > x0, y1 > y0 else {
+            throw V3OfflineImageFeatureError.invalidRequest("'roi' must satisfy x1 > x0 and y1 > y0")
+        }
+        return [x0, y0, x1, y1]
+    }
+
+    /// Loads a local JPEG/PNG image via `CGImageSource` directly into a 32-bit BGRA `CVPixelBuffer` on CPU (0% Metal GPU).
+    public static func loadBGRAPixelBuffer(atPath rawPath: String, projectDir: String? = nil) throws -> CVPixelBuffer {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw V3OfflineImageFeatureError.invalidRequest("Image path cannot be empty")
+        }
+        let url: URL
+        if trimmed.hasPrefix("/") {
+            url = URL(fileURLWithPath: trimmed).standardizedFileURL
+        } else if let projectDir, !projectDir.isEmpty {
+            url = URL(fileURLWithPath: projectDir).appendingPathComponent(trimmed).standardizedFileURL
+        } else {
+            url = URL(fileURLWithPath: trimmed).standardizedFileURL
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw V3OfflineImageFeatureError.fileNotFound("Image file not found: \(url.path)")
+        }
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, srcOpts as CFDictionary) else {
+            throw V3OfflineImageFeatureError.decodeFailed("Failed to decode image via CGImageSource: \(url.path)")
+        }
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w >= 16, h >= 16 else {
+            throw V3OfflineImageFeatureError.decodeFailed("Image too small (\(w)x\(h)): \(url.path)")
+        }
+
+        var pbOut: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            w,
+            h,
+            kCVPixelFormatType_32BGRA,
+            nil,
+            &pbOut
+        )
+        guard status == kCVReturnSuccess, let pb = pbOut else {
+            throw V3OfflineImageFeatureError.decodeFailed("CVPixelBufferCreate failed (status=\(status)) for \(url.path)")
+        }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let baseAddr = CVPixelBufferGetBaseAddress(pb) else {
+            throw V3OfflineImageFeatureError.decodeFailed("CVPixelBufferGetBaseAddress returned nil for \(url.path)")
+        }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: baseAddr,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw V3OfflineImageFeatureError.decodeFailed("CGContext BGRA initialization failed for \(url.path)")
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return pb
+    }
+
+    /// Implements `POST /api/v3/fsm/extract_image` (~5ms pure CPU).
+    public static func extractFromDisk(
+        json: [String: Any],
+        matcher: V3MinimalCPUFeatureMatcher,
+        projectDir: String? = nil
+    ) throws -> [String: Any] {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let posPath = ((json["posPath"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !posPath.isEmpty else {
+            throw V3OfflineImageFeatureError.invalidRequest("Missing required string field 'posPath'")
+        }
+        var negPaths: [String] = []
+        if let arr = json["negPaths"] as? [String] {
+            negPaths = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        } else if let single = json["negPath"] as? String, !single.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            negPaths = [single.trimmingCharacters(in: .whitespacesAndNewlines)]
+        }
+        let roi = try parseROI(from: json["roi"])
+        let sigId = ((json["id"] as? String) ?? "qte_feature_v1").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let posPB = try loadBGRAPixelBuffer(atPath: posPath, projectDir: projectDir)
+        guard var sig = matcher.extractSignature(frame: posPB, roi: roi, sigId: sigId) else {
+            throw V3OfflineImageFeatureError.decodeFailed("Failed to extract feature signature from posPath: \(posPath)")
+        }
+
+        if let customWeights = json["weights"] as? [String: Any] {
+            var mergedWeights = (sig["weights"] as? [String: Double]) ?? [
+                "brightCore": 0.20,
+                "chromaTint": 0.25,
+                "radialContrast": 0.25,
+                "patchNCC": 0.30
+            ]
+            for key in ["brightCore", "chromaTint", "radialContrast", "patchNCC"] {
+                if let n = customWeights[key] as? NSNumber, n.doubleValue.isFinite, n.doubleValue >= 0 {
+                    mergedWeights[key] = round4(n.doubleValue)
+                } else if let d = customWeights[key] as? Double, d.isFinite, d >= 0 {
+                    mergedWeights[key] = round4(d)
+                }
+            }
+            sig["weights"] = mergedWeights
+        }
+
+        let posDetail = matcher.matchDetailed(frame: posPB, roi: roi, sig: sig)
+        let posScore = round4(posDetail.score)
+
+        var negScores: [Double] = []
+        var negDetails: [[String: Any]] = []
+        negScores.reserveCapacity(negPaths.count)
+        negDetails.reserveCapacity(negPaths.count)
+        for np in negPaths {
+            let negPB = try loadBGRAPixelBuffer(atPath: np, projectDir: projectDir)
+            let detail = matcher.matchDetailed(frame: negPB, roi: roi, sig: sig)
+            let s = round4(detail.score)
+            negScores.append(s)
+            var dDict = detail.toDictionary()
+            dDict["imagePath"] = np
+            negDetails.append(dDict)
+        }
+
+        let maxNegScore = negScores.max() ?? 0.0
+        let minMargin = round4(posScore - maxNegScore)
+        let totalMs = round2((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+
+        return [
+            "ok": true,
+            "posPath": posPath,
+            "negPaths": negPaths,
+            "roi": roi,
+            "sig": sig,
+            "posScore": posScore,
+            "posDetail": posDetail.toDictionary(),
+            "negScores": negScores,
+            "negDetails": negDetails,
+            "maxNegScore": round4(maxNegScore),
+            "minMargin": minMargin,
+            "suggestedThreshold": round4((posScore + maxNegScore) * 0.5),
+            "computeMs": totalMs
+        ]
+    }
+
+    /// Implements `POST /api/v3/fsm/match_image` (single `imagePath` or batch `imagePaths`, pure CPU).
+    public static func matchOnDisk(
+        json: [String: Any],
+        matcher: V3MinimalCPUFeatureMatcher,
+        projectDir: String? = nil
+    ) throws -> [String: Any] {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard let sig = json["sig"] as? [String: Any], !sig.isEmpty else {
+            throw V3OfflineImageFeatureError.invalidRequest("Missing required non-empty object field 'sig'")
+        }
+        let fallbackROI: [Double] = {
+            if let arr = sig["roi"] as? [NSNumber], arr.count >= 4 { return arr.prefix(4).map { $0.doubleValue } }
+            if let arr = sig["defaultRoi"] as? [NSNumber], arr.count >= 4 { return arr.prefix(4).map { $0.doubleValue } }
+            if let arr = sig["defaultRoi"] as? [Double], arr.count >= 4 { return Array(arr.prefix(4)) }
+            return [0.35, 0.35, 0.65, 0.65]
+        }()
+        let roi = try parseROI(from: json["roi"], fallback: fallbackROI)
+
+        if let rawBatch = json["imagePaths"] as? [String] {
+            let paths = rawBatch.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !paths.isEmpty else {
+                throw V3OfflineImageFeatureError.invalidRequest("'imagePaths' array cannot be empty")
+            }
+            var results: [[String: Any]] = []
+            var scores: [Double] = []
+            results.reserveCapacity(paths.count)
+            scores.reserveCapacity(paths.count)
+            for p in paths {
+                let pb = try loadBGRAPixelBuffer(atPath: p, projectDir: projectDir)
+                let detail = matcher.matchDetailed(frame: pb, roi: roi, sig: sig)
+                var item = detail.toDictionary()
+                item["imagePath"] = p
+                results.append(item)
+                scores.append(round4(detail.score))
+            }
+            var payload: [String: Any] = [
+                "ok": true,
+                "count": results.count,
+                "roi": roi,
+                "scores": scores,
+                "results": results,
+                "computeMs": round2((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+            ]
+            if results.count == 1, let first = results.first {
+                for (k, v) in first where payload[k] == nil {
+                    payload[k] = v
+                }
+            }
+            return payload
+        }
+
+        let singlePath = ((json["imagePath"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singlePath.isEmpty else {
+            throw V3OfflineImageFeatureError.invalidRequest("Provide either 'imagePath' (string) or 'imagePaths' (string[])")
+        }
+        let pb = try loadBGRAPixelBuffer(atPath: singlePath, projectDir: projectDir)
+        let detail = matcher.matchDetailed(frame: pb, roi: roi, sig: sig)
+        var payload = detail.toDictionary()
+        payload["ok"] = true
+        payload["imagePath"] = singlePath
+        payload["roi"] = roi
+        return payload
+    }
+}
+
 public enum WebControllerHelpDocs {
     public static func indexMarkdown(port: UInt16) -> String {
         """
@@ -121,6 +495,10 @@ public enum WebControllerHelpDocs {
         | `POST /api/v3/fsm/stop` | Deactivate active Minimal FSM task |
         | `POST /api/v3/fsm/match` | Run pure-CPU `cv.match(roi, sig)` on the live raw PS5 frame (0% Metal GPU) |
         | `POST /api/v3/fsm/extract` | Extract a compact QTE/prompt feature signature JSON directly from the live `CVPixelBuffer` (~5ms CPU, 0% Metal GPU) |
+        | `POST /api/v3/fsm/extract_image` | Extract signature from local JPEG/PNG `posPath`, score against `negPaths`, and return `sig`, `posScore`, `negScores`, `minMargin` (~5ms CPU) |
+        | `POST /api/v3/fsm/match_image` | Run exact Swift `V3MinimalCPUFeatureMatcher` on disk `imagePath` or batch `imagePaths` (`score`, `patchNCC`, `brightCoreRatio`, `radialContrast`, `chromaRatio`, `peakX`, `peakY`) |
+        | `POST /api/v3/fsm/run_skill` | Unit-test a single registered SF (`skill`, `cfg`, `timeoutSec`, `record60fpsLabel`) with `stepMode`-like auto-stop & `lastReturnValue` |
+        | `POST /api/v3/fixture/load_ai_slot` | Load AI fixture save slot `2..6` via Pause -> Game -> Load Game (`HTTP 403` guard protects Slot 1 autosave & Slots >= 7 user saves; NEVER saves) |
         | `GET /api/v3/debug/window` | Inspect live 30s sliding-window ring buffer telemetry + summary stats (`?sec=30`, 0% Metal GPU) |
         | `POST /api/v3/debug/window/dump` | Dump the past N seconds (`{"sec": 30, "reason": "..."}`) of telemetry + JPEG frames to `world_model/v3_live_audit/debug_windows/` |
         | `GET /api/v3/status` | Full V3 telemetry, S1 state, FPS, OCR, watchdog K1-K5, `autoStartMinimalFSM`, and `minimalFSM` status |
@@ -294,6 +672,18 @@ public enum WebControllerHelpDocs {
         - `POST /api/v3/fsm/extract` — Extract a compact static feature signature JSON directly from the live PS5 `CVPixelBuffer` in ~5ms CPU (0% Metal GPU):
           - Body (all optional): `{"roi": [0.35, 0.35, 0.65, 0.65], "id": "qte_square_prompt_v1"}`
           - Response: `{"ok": true, "hasFrame": true, "sig": { "id", "version", "defaultRoi", "peakNorm", "brightCoreThreshold", "brightCoreTarget", "chromaTint", "radialContrast", "patchSize", "patchLuma", "weights", "gateBase", "weakThreshold", "matchThreshold", "lockThreshold" }}`
+        - `POST /api/v3/fsm/extract_image` — Offline/local-disk feature extraction + positive/negative margin evaluation in ~5ms pure CPU (0% Metal GPU):
+          - Body: `{"posPath": "/abs/path/pos.jpg", "negPaths": ["/abs/path/neg1.jpg"], "roi": [0.35, 0.35, 0.65, 0.65], "id": "prompt_v1", "weights": {"brightCore": 0.20, "chromaTint": 0.25, "radialContrast": 0.25, "patchNCC": 0.30}}`
+          - Response: `{"ok": true, "sig": {...}, "posScore": 0.96, "negScores": [0.08], "minMargin": 0.88, "posDetail": {...}, "negDetails": [...]}`
+        - `POST /api/v3/fsm/match_image` — Run exact Swift `V3MinimalCPUFeatureMatcher` on a local JPEG/PNG (`"imagePath"`) or batch (`"imagePaths"`):
+          - Body: `{"imagePath": "/abs/path/frame.jpg", "roi": [0.35, 0.35, 0.65, 0.65], "sig": {...}}` (or `"imagePaths": [...]`)
+          - Response: detailed diagnostics `{"ok": true, "score", "matched", "patchNCC", "brightCoreRatio", "radialContrast", "chromaRatio", "peakX", "peakY", "computeMs", "frameWidth", "frameHeight"}` (or `"results": [...]` + `"scores": [...]` for batch)
+        - `POST /api/v3/fsm/run_skill` — Unit-test ONLY a single registered SF skill on live PS5 without running `main_loop`:
+          - Body: `{"skill": "set_paynspray_waypoint", "cfg": {}, "timeoutSec": 20.0, "record60fpsLabel": "optional_clip_label", "wait": true}`
+          - Runs `entrySkill = skill` with `stepMode`-like auto-stop (`stopAI()` + `minimalFSM.stop()`) when `taskDone` or `timeoutSec` expires, optionally records a 60 FPS native clip, and updates `/api/v3/fsm/status` + returns `lastReturnValue` & `recentTransitions.last`.
+        - `POST /api/v3/fixture/load_ai_slot` — Deterministic AI save-slot fixture loader (`{"slot": 2}`):
+          - **STRICT HARDWARE SAFETY GUARD**: Rejects any `slot < 2 || slot > 6` with **HTTP 403** (`"Slot 1 (autosave) and Slots >= 7 (user saves) are strictly protected"`), and **NEVER saves**.
+          - Enqueues timed `webControlQueue` sequence: Pause -> Game -> Load Game -> step down `(slot - 1)` rows (`0.12s` taps, `0.45s` gaps) -> confirm Load.
 
         ## `ctx` Runtime Primitives (Passed to `function* skill(ctx, cfg)`)
         | Primitive | Type / Signature | Description |
@@ -322,6 +712,10 @@ public enum WebControllerHelpDocs {
         | `depthCue6` | `number[6]` | V3.3 6D upper-hood inverse-depth cue `[uL, uC, uR, duL, duC, duR]`: `u*` in `[0, 1]` are stride-1 85th-pct raw inverse depth (larger = closer) on `y=[43..79)`, `x=[38..97)/[97..159)/[159..218)`; `du*` in `[-1, 1]` are causal `clamp((u - prevU)/clamp(dt, 0.015, 0.35), -3, 3)/3` (`[0,0,0]` on first frame/reset; fallback `[0,0,0,0,0,0]` on V3.0/V3.1) |
         | `flowMagMean` | `number` | V3.3 mean optical-flow magnitude across `flow_1f [1, 2, 18, 32]` (`mean(sqrt(u^2 + v^2))` over 576 cells, unitless `grid_sample [-1, 1]` displacement/step, `>= 0`; fallback `0.0` on V3.0/V3.1) |
         | `modelVersion` | `string` | Active World Model version tag (e.g. `"V3.3-FlowWarp-PhysRisk"`, `"V3.1-EgoMemory-RoPE"`, `"V3-EgoMemory-RoPE"`, or `"V2.2-Final"`) |
+        | `liveScore` | `number` | 1 Hz live expected-score vitality EMA `V(t) ∈ [0, 100]` (`>= 70` healthy, `40..69` caution, `< 40` survival zone) |
+        | `liveScoreSlope10s` | `number` | 10-second vitality trend `V(t) - V(t-10)` (`< -12` signals rapid degradation) |
+        | `scoreDropAlert` | `boolean` | `true` when `V(t) < 30` continuously for `>= 15s` |
+        | `survivalRecommended` | `boolean` | `true` when `V(t) < 40 || liveScoreSlope10s < -12` (trigger survival/unstuck SF) |
         | `mlAct` | `object` | Current V3 neural policy suggestion `{ lx, ly, rx, ry, r2, l2, buttons, tag }` (passthrough default) |
 
         ## `yield action` Schema (Return Object from `yield { ... }`)
@@ -367,6 +761,10 @@ public enum WebControllerHelpDocs {
                 "depthCue6": "number[6] (V3.3 [uL, uC, uR, duL, duC, duR]: u* in [0, 1] stride-1 p85 raw inverse depth on y=[43,79), x=[38,97)/[97,159)/[159,218) larger=closer; du* in [-1, 1] causal clamp((u-prevU)/clamp(dt,0.015,0.35), -3, 3)/3, 0 on first frame/reset; fallback [0,0,0,0,0,0] on V3.0/V3.1)",
                 "flowMagMean": "number (V3.3 mean sqrt(u^2+v^2) optical-flow magnitude across flow_1f [1,2,18,32] 576 cells, unitless normalized [-1,1] grid displacement/step >= 0; fallback 0.0 on V3.0/V3.1)",
                 "modelVersion": "string (active World Model version tag, e.g. 'V3.3-FlowWarp-PhysRisk', 'V3.1-EgoMemory-RoPE', 'V3-EgoMemory-RoPE', or 'V2.2-Final')",
+                "liveScore": "number (1 Hz live expected-score vitality EMA V(t) in [0, 100])",
+                "liveScoreSlope10s": "number (10-second vitality slope V(t) - V(t-10))",
+                "scoreDropAlert": "boolean (true when V(t) < 30 continuously for >= 15s)",
+                "survivalRecommended": "boolean (true when V(t) < 40 || liveScoreSlope10s < -12)",
                 "mlAct": "object { lx, ly, rx, ry, r2, l2, buttons, tag }"
             ],
             "yieldActionSchema": [
@@ -399,7 +797,11 @@ public enum WebControllerHelpDocs {
                 ["method": "POST", "path": "/api/v3/fsm/rollback", "summary": "Roll back Slot 2 to previous working script"],
                 ["method": "POST", "path": "/api/v3/fsm/stop", "summary": "Deactivate running Minimal FSM task"],
                 ["method": "POST", "path": "/api/v3/fsm/match", "summary": "Run pure-CPU cv.match(roi, sig) on live raw frame", "body": ["roi": [0.35, 0.35, 0.65, 0.65], "sig": ["..."]]],
-                ["method": "POST", "path": "/api/v3/fsm/extract", "summary": "Extract compact feature signature JSON directly from live CVPixelBuffer (~5ms CPU, 0% GPU)", "body": ["roi": [0.35, 0.35, 0.65, 0.65], "id": "qte_square_prompt_v1"]]
+                ["method": "POST", "path": "/api/v3/fsm/extract", "summary": "Extract compact feature signature JSON directly from live CVPixelBuffer (~5ms CPU, 0% GPU)", "body": ["roi": [0.35, 0.35, 0.65, 0.65], "id": "qte_square_prompt_v1"]],
+                ["method": "POST", "path": "/api/v3/fsm/extract_image", "summary": "Extract signature from local JPEG/PNG posPath and evaluate posScore, negScores, and minMargin (~5ms pure CPU)", "body": ["posPath": "/abs/path/pos.jpg", "negPaths": ["/abs/path/neg1.jpg"], "roi": [0.35, 0.35, 0.65, 0.65], "id": "qte_feature_v1", "weights": [:] as [String: Any]]],
+                ["method": "POST", "path": "/api/v3/fsm/match_image", "summary": "Run exact Swift V3MinimalCPUFeatureMatcher on disk imagePath or batch imagePaths and return full match diagnostics", "body": ["imagePath": "/abs/path/frame.jpg", "roi": [0.35, 0.35, 0.65, 0.65], "sig": ["..."]]],
+                ["method": "POST", "path": "/api/v3/fsm/run_skill", "summary": "Run a single registered SF skill on live PS5 with stepMode auto-stop, optional 60fps clip, and lastReturnValue", "body": ["skill": "set_paynspray_waypoint", "cfg": [:] as [String: Any], "timeoutSec": 20.0, "record60fpsLabel": "optional_clip_label"]],
+                ["method": "POST", "path": "/api/v3/fixture/load_ai_slot", "summary": "Load AI fixture save slot 2..6 (HTTP 403 rejects Slot 1 autosave and Slots >= 7 user saves; NEVER saves)", "body": ["slot": 2]]
             ]
         ]
     }
@@ -408,7 +810,7 @@ public enum WebControllerHelpDocs {
         """
         # PS5 AI Studio — Status, Vision & Session API (`GET /help/status`)
 
-        - `GET /api/v3/status` — Live V3 telemetry (`connected`, `streamFPS`, `modelVersion`, `s1State`, `motionEma`, `aneMs`, `visionMs`, `wmMs`, `egoSpeed`, `closingRateC`, `depthCue6`, `flowMagMean`, `rawNeuralRiskProb`, `vlmAssistEnabled`, `autoStartMinimalFSM`, `defaultMinimalFSMEntrySkill`, `legacyRuleBasedEnabled`, `minimalFSM`, `watchdogK1K5`, `v3LiveOCRSample`).
+        - `GET /api/v3/status` — Live V3 telemetry (`connected`, `streamFPS`, `modelVersion`, `s1State`, `motionEma`, `aneMs`, `visionMs`, `wmMs`, `egoSpeed`, `closingRateC`, `depthCue6`, `flowMagMean`, `rawNeuralRiskProb`, `liveScore`, `liveScoreRaw`, `liveScoreSlope10s`, `liveScoreHistory60`, `liveScoreReasonZh`, `scoreDropAlert`, `survivalRecommended`, `vlmAssistEnabled`, `autoStartMinimalFSM`, `defaultMinimalFSMEntrySkill`, `legacyRuleBasedEnabled`, `minimalFSM`, `watchdogK1K5`, `v3LiveOCRSample`).
         - `GET /api/v3/config` / `POST /api/v3/config` — Read/update `{"vlmAssistEnabled": false, "vlmMapAndSellOnly": true, "intentStageLockEnabled": true, "autoStartMinimalFSM": true, "defaultMinimalFSMEntrySkill": "main_loop", "legacyRuleBasedEnabled": false}`.
         - `GET /api/v3/debug/window` — Return bounded 30-second sliding-window ring buffer snapshot (`?sec=30`): `windowSec`, `sampleCount`, `frameCount`, `startTs`, `endTs`, `samples`, and `summary` (min/max/avg `egoSpeed`, `risk`, `motion`, `fsmTagHistogram`, `guardTriggers`; 0% Metal GPU).
         - `POST /api/v3/debug/window/dump` — Dump the past N seconds (`{"sec": 30, "reason": "..."}`) to `world_model/v3_live_audit/debug_windows/YYYYMMDD_HHMMSS_window30s/` containing `telemetry_window.jsonl`, `summary.json`, and `frames/frame_XXXX.jpg` (0% Metal GPU).
@@ -418,9 +820,10 @@ public enum WebControllerHelpDocs {
         - `GET /api/v3/depth.jpg` / `GET /api/v3/semseg.jpg` — Live V3 depth & semantic segmentation preview JPEGs.
         - `POST /api/v3/record/start` / `POST /api/v3/record/stop` — Start or stop V3 rollout recording.
         - `POST /api/v3/clip/record` — Start timed pure-native H.264 (0% HUD, 0% Metal GPU) clip + `telemetry.jsonl` + `meta.json` recording under `world_model/v3_live_audit/clips_native/<timestamp>_<label>/`:
-          - Body (all optional): `{"durationSec": 10.0, "fps": 6, "label": "opt_a_shield_on", "sampleMode": "positive|negative|audit", "stepMode": false}`
-          - `durationSec`: `1.0 .. 60.0` (default `10.0`); `fps`: `2 .. 30` (default `6`).
+          - Body (all optional): `{"durationSec": 10.0, "fps": 60, "label": "opt_a_shield_on", "sampleMode": "positive|negative|audit", "stepMode": false}`
+          - `durationSec`: `1.0 .. 120.0` (default `10.0`); `fps`: `2 .. 60` (default `60`, tapped directly from 60Hz `H264HardwareDecoder`).
           - `stepMode: true` automatically calls `startAI()` on start and ALWAYS calls `stopAI()` + `minimalFSM.stop()` on auto-finish or manual stop.
+        - `POST /api/v3/fixture/load_ai_slot` — Load AI fixture save slot `2..6` (`HTTP 403` protects Slot 1 autosave & Slots >= 7 user saves; NEVER saves).
         - `POST /api/v3/clip/stop` — Immediately stop active clip recording, finalize `clip.mp4` + `meta.json`, and stop AI/FSM if `stepMode` was enabled.
         - `GET /api/v3/clip/status` — Inspect clip recording progress (`ok`, `recording`, `elapsedSec`, `targetDurationSec`, `frameCount`, `label`, `sampleMode`, `lastClipPath`, `lastMeta`).
         - `GET /api/frame.jpg` — Latest raw PS5 frame (JPEG, 0% HUD).
@@ -469,8 +872,8 @@ public enum WebControllerHelpDocs {
                     "path": "/api/v3/clip/record",
                     "summary": "Start timed 0%-HUD, 0%-Metal-GPU native H.264 clip + telemetry.jsonl + meta.json recording",
                     "body": [
-                        "durationSec": "number [1.0..60.0], default 10.0",
-                        "fps": "integer [2..30], default 6",
+                        "durationSec": "number [1.0..120.0], default 10.0",
+                        "fps": "integer [2..60], default 60",
                         "label": "string tag (e.g. 'opt_a_shield_on')",
                         "sampleMode": "'positive' | 'negative' | 'audit' (default 'audit')",
                         "stepMode": "boolean (default false; auto-calls startAI on start and stopAI + minimalFSM.stop on finish/stop)"

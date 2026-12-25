@@ -105,12 +105,13 @@
 
   function* switch_seat(ctx, cfg) {
     const initParams = getLiveParams(cfg);
+    const allowStaleOnFoot = Boolean(cfg && cfg.allowStaleOnFoot);
     let attempts = 0;
 
     while (attempts < initParams.maxAttempts) {
       const obs0 = ctx.obs || {};
       const s1 = String(obs0.s1 || obs0.s1State || "unknown");
-      if (s1 !== "in_vehicle" && s1 !== "unknown") {
+      if (s1 === "menu" || (!allowStaleOnFoot && s1 !== "in_vehicle" && s1 !== "unknown")) {
         return { ok: false, reason: "left_vehicle", attempts: attempts };
       }
 
@@ -160,7 +161,7 @@
         if (curS1 === "menu") {
           return { ok: false, reason: "left_vehicle", attempts: attempts };
         }
-        if (curS1 !== "in_vehicle" && curS1 !== "unknown") {
+        if (!allowStaleOnFoot && curS1 !== "in_vehicle" && curS1 !== "unknown") {
           nonVehFrames++;
           if (nonVehFrames >= 5) {
             return { ok: false, reason: "left_vehicle", attempts: attempts };
@@ -168,8 +169,7 @@
         } else {
           nonVehFrames = 0;
         }
-        const dt = Math.max(0.005, Math.min(0.1, Number(curObs.dt) || 1 / 60));
-        settleElapsed += dt;
+        const t0 = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
         yield {
           lx: 0,
           ly: 0,
@@ -181,6 +181,12 @@
           stage: "switch_seat",
           tag: "pos:switch_seat_wait",
         };
+        const t1 = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+        const wallDt = (t0 > 0 && t1 >= t0) ? ((t1 - t0) / 1000.0) : 0;
+        const dt = (wallDt >= 0.06 && wallDt <= 2.5)
+          ? wallDt
+          : Math.max(0.005, Math.min(0.1, Number((ctx.obs && ctx.obs.dt) || 1 / 60)));
+        settleElapsed += dt;
       }
 
       const scoreAfter = matchSwitchSeatScore(ctx);

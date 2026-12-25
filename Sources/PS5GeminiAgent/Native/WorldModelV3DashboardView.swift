@@ -15,7 +15,7 @@ public struct WorldModelV3DashboardView: View {
     private var externalFullScreenGraphBinding: Binding<Bool>?
 
     @State private var internalSelectedTab: Int = 0 // 0 = 📊 模型輸出, 1 = 🌳 決策與意圖
-    @State private var internalWideCallGraph: Bool = true
+    @State private var internalWideCallGraph: Bool = false
     @State private var internalFullScreenGraph: Bool = false
     @State private var customGoalDraft: String = ""
     @State private var showAdvTools: Bool = false
@@ -75,7 +75,7 @@ public struct WorldModelV3DashboardView: View {
                     .buttonStyle(.bordered)
                     .tint(activeWideBinding.wrappedValue ? .cyan : .gray)
                     .controlSize(.small)
-                    .help("切換右側決策與呼叫圖寬欄模式 (760–860pt vs 480pt)")
+                    .help("切換右側決策與呼叫圖寬欄預設寬度（亦可直接拖曳分隔線或縮放視窗，呼叫圖將自動重新排版）")
                 }
 
                 Button {
@@ -106,8 +106,10 @@ public struct WorldModelV3DashboardView: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 10) {
+                    let liveFinalR2 = max(Double(out.r2) / 255.0, Double(model.lastAppliedR2) / 255.0)
+                    let liveFinalL2 = max(Double(out.l2) / 255.0, Double(model.lastAppliedL2) / 255.0)
                     if curTab == 0 {
-                        // TAB 1: 📊 模型輸出 (Header + Top-3 S1 | S0 + Live SF Decision & 3-in-1 Corridor + Collapsible Adv Tools)
+                        // TAB 1: 📊 模型輸出 (Header + Lease Board + AI Causal Meaning + Top-3 S1 | S0 + Live SF Decision & 3-in-1 Corridor + Collapsible Adv Tools)
                         V3HeaderHardwareBar(
                             modelVersionTag: modelVer,
                             isV3Model: model.worldModelV3.isV3ModelLoaded,
@@ -120,6 +122,11 @@ public struct WorldModelV3DashboardView: View {
                             totalAneMs: out.totalAneMs,
                             actualFPS: model.computeProfiler.blockStat("v3_wm").hz,
                             streamFPS: model.streamFPS,
+                            s1State: out.s1.state,
+                            motionEma: out.s1.motionEma,
+                            flowMagMean: out.s0.flowMagMean,
+                            finalR2: liveFinalR2,
+                            finalL2: liveFinalL2,
                             egoSpeed: out.s0.egoSpeed,
                             closingRateC: out.s0.closingRateC,
                             stageRegressionCount: stageAudit.regressionCount,
@@ -128,6 +135,25 @@ public struct WorldModelV3DashboardView: View {
                             isVLMAssistInFlight: model.v3VLMAssistInFlight,
                             isHumanTakeover: isTakeover,
                             statusText: model.v3StatusText
+                        )
+
+                        // Live Multi-Agent PS5 Sandbox Lease Queue Board
+                        V3PS5SandboxLeaseBoardCard(
+                            model: model,
+                            isHumanTakeover: isTakeover
+                        )
+
+                        // Crystal-Clear 1-2 Line Traditional Chinese Causal Explanation Banner ("Why This Action Now?")
+                        V3AICausalDecisionBanner(
+                            model: model,
+                            out: out,
+                            isHumanTakeover: isTakeover
+                        )
+
+                        // 1-Minute 1 Hz CPU-Style Live Expected-Score Sparkline (`V(t) ∈ [0, 100]`)
+                        V3LiveVitalityScoreCard(
+                            snapshot: model.v3LiveVitality,
+                            isHumanTakeover: isTakeover
                         )
 
                         // Side-by-Side: Vertical Top-3 S1 Game States | S0 Decision Confidence & Safety Monitor
@@ -141,7 +167,9 @@ public struct WorldModelV3DashboardView: View {
                             V3CompactS0SafetyCard(
                                 out: out,
                                 minimalFSMStatus: model.minimalFSM.statusDictionary(),
-                                isHumanTakeover: isTakeover
+                                isHumanTakeover: isTakeover,
+                                finalR2: liveFinalR2,
+                                finalL2: liveFinalL2
                             )
                             .frame(maxWidth: .infinity)
                         }
@@ -206,7 +234,19 @@ public struct WorldModelV3DashboardView: View {
                             }
                         }
                     } else {
-                        // TAB 2: 🌳 決策與意圖 (Unified Mission Roadmap + Native Interactive SF/GF Live Call Graph)
+                        // TAB 2: 🌳 決策與意圖 (Compact Lease Board + Causal Banner + Unified Mission Roadmap + Native Interactive SF/GF Live Call Graph)
+                        V3PS5SandboxLeaseBoardCard(
+                            model: model,
+                            isHumanTakeover: isTakeover,
+                            compact: true
+                        )
+
+                        V3AICausalDecisionBanner(
+                            model: model,
+                            out: out,
+                            isHumanTakeover: isTakeover
+                        )
+
                         V3UnifiedRoadmapAndPerceptionCard(
                             modelVersionTag: modelVer,
                             plan: plan,
@@ -319,6 +359,11 @@ private struct V3HeaderHardwareBar: View {
     let totalAneMs: Double
     let actualFPS: Double
     let streamFPS: Int
+    let s1State: V3S1State
+    let motionEma: Double
+    let flowMagMean: Double
+    let finalR2: Double
+    let finalL2: Double
     let egoSpeed: Double
     let closingRateC: Double
     let stageRegressionCount: Int
@@ -375,10 +420,22 @@ private struct V3HeaderHardwareBar: View {
                                 .cornerRadius(4)
                                 .help("CoreML Compute Units: \(computeUnitsLabel)")
 
-                            Text(String(format: "🏎️ %.2f · 逼近 %+.2f", egoSpeed, closingRateC))
+                            let spdInfo = V3MeaningInterpreter.calibratedSpeedInfo(
+                                s1State: s1State,
+                                motionEma: motionEma,
+                                egoSpeed: egoSpeed,
+                                flowMagMean: flowMagMean,
+                                finalR2: finalR2,
+                                finalL2: finalL2
+                            )
+                            Text(
+                                spdInfo.isIdle
+                                    ? spdInfo.shortBadgeZh
+                                    : String(format: "%@ · 逼近 %+.2f", spdInfo.shortBadgeZh, closingRateC)
+                            )
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundColor(.cyan)
+                                .foregroundColor(spdInfo.color)
 
                             if stageRegressionCount > 0 {
                                 Text("倒退:\(stageRegressionCount)")
@@ -1945,7 +2002,8 @@ private struct V3S0ControlAndFSMCard: View {
 
                 Divider().background(Color.white.opacity(0.08))
 
-                // 3-Layer Confidence & Safety Gauges
+                // 3-Layer Confidence & Safety Gauges (Shadow Diagnostics when 100% SF Takeover is active)
+                let isFullSFTakeoverUI = output.fullSFTakeoverActive || (model.isAIRunning && model.minimalFSM.isActiveFullSFTakeover)
                 V3ThreeLayerConfidenceSection(
                     riskProbCal: s0.riskProbCal,
                     stuckProb: s0.stuckProb,
@@ -1953,7 +2011,8 @@ private struct V3S0ControlAndFSMCard: View {
                     oodConf: s0.oodConf,
                     latentRmse: s0.latentRmse,
                     safetyBrakeActive: output.safetyBrakeActive,
-                    lowConfCaution: output.lowConfCaution
+                    lowConfCaution: isFullSFTakeoverUI ? false : output.lowConfCaution,
+                    fullSFTakeover: isFullSFTakeoverUI
                 )
 
                 // Prominent FSM Status / Intervention Badge + Explanation
@@ -1961,7 +2020,8 @@ private struct V3S0ControlAndFSMCard: View {
                     fsmOverride: output.fsmOverride,
                     humanTakeover: output.humanTakeover,
                     safetyBrakeActive: output.safetyBrakeActive,
-                    lowConfCaution: output.lowConfCaution,
+                    lowConfCaution: isFullSFTakeoverUI ? false : output.lowConfCaution,
+                    fullSFTakeover: isFullSFTakeoverUI,
                     explanationZh: output.explanationZh
                 )
             }
@@ -2176,6 +2236,7 @@ struct V3ThreeLayerConfidenceSection: View {
     let latentRmse: Double
     let safetyBrakeActive: Bool
     let lowConfCaution: Bool
+    var fullSFTakeover: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -2189,22 +2250,22 @@ struct V3ThreeLayerConfidenceSection: View {
                 alertColor: .red
             )
 
-            // Layer 2: Action Confidence
+            // Layer 2: Action Confidence (Shadow diagnostic when 100% SF Takeover is active)
             V3ConfidenceGaugeRow(
-                title: "Action Confidence",
+                title: fullSFTakeover ? "Action Confidence (Shadow)" : "Action Confidence",
                 value: actConf,
                 valueText: String(format: "%.0f%%", actConf * 100),
-                tint: (lowConfCaution || actConf < 0.78) ? .orange : .purple,
-                alertText: lowConfCaution ? "⚠️ LOW CONF 降速" : nil,
-                alertColor: .orange
+                tint: fullSFTakeover ? .cyan : ((lowConfCaution || actConf < 0.78) ? .orange : .purple),
+                alertText: fullSFTakeover ? "🤖 100% SF 接管 (V3.3 僅感知)" : (lowConfCaution ? "⚠️ LOW CONF 降速" : nil),
+                alertColor: fullSFTakeover ? .cyan : .orange
             )
 
-            // Layer 3: OOD World-Model Conf + latentRmse
+            // Layer 3: OOD World-Model Conf + latentRmse (Shadow diagnostic when 100% SF Takeover is active)
             V3ConfidenceGaugeRow(
-                title: "OOD World-Model Conf",
+                title: fullSFTakeover ? "OOD World-Model Conf (Shadow)" : "OOD World-Model Conf",
                 value: oodConf,
                 valueText: String(format: "%.0f%% · RMSE %.3f", oodConf * 100, latentRmse),
-                tint: oodConf < 0.55 ? .orange : .cyan,
+                tint: fullSFTakeover ? .cyan : (oodConf < 0.55 ? .orange : .cyan),
                 alertText: nil,
                 alertColor: .cyan
             )
@@ -2265,14 +2326,16 @@ private struct V3FSMStatusBanner: View {
     let humanTakeover: Bool
     let safetyBrakeActive: Bool
     let lowConfCaution: Bool
+    var fullSFTakeover: Bool = false
     let explanationZh: String
 
     private var isNeuralPrimary: Bool {
-        !humanTakeover && (fsmOverride.isEmpty || fsmOverride == "NONE")
+        !humanTakeover && !fullSFTakeover && (fsmOverride.isEmpty || fsmOverride == "NONE")
     }
 
     private var badgeText: String {
         if humanTakeover || fsmOverride.contains("HUMAN") { return "🎮 HUMAN_TAKEOVER" }
+        if fullSFTakeover { return "🤖 100% SF 接管 (V3.3 僅感知)" }
         if isNeuralPrimary { return "🧠 S0 神經主控" }
         return "🛡️ \(fsmOverride)"
     }
@@ -2280,6 +2343,7 @@ private struct V3FSMStatusBanner: View {
     private var badgeColor: Color {
         if humanTakeover || fsmOverride.contains("HUMAN") { return .green }
         if safetyBrakeActive || fsmOverride.contains("BRAKE") || fsmOverride.contains("STUCK") { return .red }
+        if fullSFTakeover { return .cyan }
         if lowConfCaution || fsmOverride.contains("CAUTION") { return .orange }
         if isNeuralPrimary { return .cyan }
         return .yellow

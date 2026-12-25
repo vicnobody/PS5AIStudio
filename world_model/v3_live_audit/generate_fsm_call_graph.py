@@ -29,6 +29,7 @@ import datetime as dt
 import json
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1396,6 +1397,37 @@ def generate_html(graph: Dict[str, Any]) -> str:
   .workspace { display: flex; flex: 1; min-height: 82vh; overflow: hidden; }
   .canvas-pane {
     flex: 1; min-width: 0; min-height: 82vh; position: relative; overflow: hidden;
+    display: flex; flex-direction: column;
+    background: var(--bg);
+  }
+  .cg-toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 7px 12px; background: rgba(15, 23, 42, 0.95);
+    border-bottom: 1px solid var(--border); flex-shrink: 0; z-index: 7;
+  }
+  .layout-pill-bar {
+    display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    background: rgba(9, 13, 22, 0.85); border: 1px solid var(--border-strong);
+    padding: 3px; border-radius: 9px;
+  }
+  .layout-pill {
+    background: transparent; color: var(--text-muted); border: 1px solid transparent;
+    border-radius: 6px; padding: 4px 10px; font-size: 11.5px; font-weight: 700;
+    cursor: pointer; transition: all 0.14s ease; white-space: nowrap; font-family: var(--sans);
+  }
+  .layout-pill:hover { color: var(--text); background: rgba(56, 189, 248, 0.10); }
+  .layout-pill.active {
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.34), rgba(14, 165, 233, 0.28));
+    border-color: #38bdf8; color: #e0f2fe;
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
+  }
+  .layout-meta-pill {
+    font-size: 10.5px; font-family: var(--mono); color: #7dd3fc;
+    padding: 3px 8px; border-radius: 999px; border: 1px solid rgba(56, 189, 248, 0.32);
+    background: rgba(16, 36, 56, 0.55); white-space: nowrap;
+  }
+  .svg-stage {
+    flex: 1; min-width: 0; min-height: 0; position: relative; overflow: hidden;
     background:
       radial-gradient(circle at 20% 15%, rgba(167, 139, 250, 0.06), transparent 40%),
       radial-gradient(circle at 80% 85%, rgba(56, 189, 248, 0.06), transparent 45%),
@@ -1403,42 +1435,42 @@ def generate_html(graph: Dict[str, Any]) -> str:
       linear-gradient(to bottom, rgba(38, 51, 77, 0.18) 1px, transparent 1px),
       var(--bg);
     background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px, 100% 100%;
-    cursor: grab;
+    cursor: grab; touch-action: none;
   }
-  .canvas-pane.dragging { cursor: grabbing; }
+  .svg-stage.dragging { cursor: grabbing; }
   svg#callGraphSvg { width: 100%; height: 100%; display: block; user-select: none; }
+  .stage-footer {
+    display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+    padding: 7px 12px; background: rgba(13, 19, 32, 0.96);
+    border-top: 1px solid var(--border); flex-shrink: 0; z-index: 7;
+  }
   .zoom-bar {
-    position: absolute; bottom: 14px; left: 14px; display: flex; align-items: center; gap: 6px;
-    background: rgba(13, 19, 32, 0.94); border: 1px solid var(--border-strong);
-    padding: 6px 8px; border-radius: 9px; backdrop-filter: blur(8px); z-index: 6;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    display: flex; align-items: center; gap: 5px; flex-shrink: 0;
   }
   .zoom-btn {
-    min-width: 32px; height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--border-strong);
-    background: var(--bg-card); color: var(--text); font-size: 12px; font-weight: 700;
+    min-width: 30px; height: 28px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--border-strong);
+    background: var(--bg-card); color: var(--text); font-size: 11.5px; font-weight: 700;
     font-family: var(--mono); cursor: pointer; display: flex; align-items: center; justify-content: center;
     white-space: nowrap; transition: all 0.12s ease;
   }
   .zoom-btn:hover { border-color: var(--domain); background: var(--bg-card-hover); color: #7dd3fc; }
   .zoom-btn.active { background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; color: #e0f2fe; }
   .debug-ticker {
-    position: absolute; bottom: 14px; left: 410px; right: 350px;
-    background: rgba(13, 19, 32, 0.94); border: 1px solid var(--border-strong);
-    border-radius: 9px; padding: 7px 11px; font-size: 11.5px; font-family: var(--mono);
+    flex: 1; min-width: 0;
+    background: rgba(9, 13, 22, 0.85); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; font-size: 11px; font-family: var(--mono);
     color: var(--text); display: flex; align-items: center; gap: 8px; overflow-x: auto;
-    white-space: nowrap; backdrop-filter: blur(8px); z-index: 5;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+    white-space: nowrap;
   }
-  @media (max-width: 1180px) {
-    .debug-ticker { display: none; }
+  @media (max-width: 960px) {
+    .stage-footer { flex-wrap: wrap; }
+    .debug-ticker { flex-basis: 100%; }
   }
   .legend-bar {
-    position: absolute; top: 12px; left: 14px; display: flex; gap: 10px; flex-wrap: wrap;
-    background: rgba(17, 24, 39, 0.88); border: 1px solid var(--border);
-    padding: 6px 10px; border-radius: 8px; font-size: 11px; color: var(--text-muted);
-    pointer-events: none;
+    display: flex; gap: 9px; flex-wrap: wrap; align-items: center;
+    font-size: 11px; color: var(--text-muted);
   }
-  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .swatch { width: 9px; height: 9px; border-radius: 2px; }
 
   /* Floating Live 9-Bin 3-in-1 Corridor HUD */
@@ -1840,32 +1872,46 @@ def generate_html(graph: Dict[str, Any]) -> str:
 
   <div class="workspace">
     <div class="canvas-pane" id="canvasPane">
-      <div class="legend-bar">
-        <span class="legend-item" style="color:#38bdf8;font-family:var(--mono);font-weight:700;">━━► CALL</span>
-        <span class="legend-item" style="color:#34d399;font-family:var(--mono);font-weight:700;">┈┈► RETURN</span>
-        <span class="legend-item" style="color:#c084fc;font-family:var(--mono);font-weight:700;">↺ LOOP</span>
-        <span class="legend-item" style="color:#fbbf24;font-family:var(--mono);font-weight:700;">╍╍► GF K3 Feedback</span>
-        <span class="legend-item" style="color:#22d3ee;font-family:var(--mono);font-weight:700;">🛡️ GF 60Hz Enforcement</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--orch)"></span>Orchestrator</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--domain)"></span>Domain SF</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--atomic)"></span>Atomic SF</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--gf-stop)"></span>GF K2–K6</span>
+      <div class="cg-toolbar" id="cgToolbar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="layout-pill-bar" id="layoutModeBar" role="tablist" aria-label="Call Graph 佈局模式">
+            <button type="button" class="layout-pill active" data-layout-mode="adaptive" title="依容器寬度自動折行 1–4 欄平衡階層（絕不橫向暴衝）">📐 自適應階層</button>
+            <button type="button" class="layout-pill" data-layout-mode="spine" title="左側主任務縱向流水線 + 右側水平原子技能分支 (CALL ──► 右, ◄── RETURN 左)">🧬 縱向脊柱</button>
+            <button type="button" class="layout-pill" data-layout-mode="focus" title="中央展開 activeCallStack 與直接子技能，待命 SF 收納至底部技能架">🎯 聚焦執行中</button>
+          </div>
+          <span class="layout-meta-pill" id="layoutMetaBadge">自適應 · 載入中</span>
+        </div>
+        <div class="legend-bar">
+          <span class="legend-item" style="color:#38bdf8;font-family:var(--mono);font-weight:700;">━━► CALL</span>
+          <span class="legend-item" style="color:#34d399;font-family:var(--mono);font-weight:700;">┈┈► RETURN</span>
+          <span class="legend-item" style="color:#c084fc;font-family:var(--mono);font-weight:700;">↺ LOOP</span>
+          <span class="legend-item" style="color:#fbbf24;font-family:var(--mono);font-weight:700;">╍╍► K3</span>
+          <span class="legend-item" style="color:#22d3ee;font-family:var(--mono);font-weight:700;">🛡️ GF 60Hz</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--orch)"></span>Orch</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--domain)"></span>Domain</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--atomic)"></span>Atomic</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--gf-stop)"></span>GF K2–K6</span>
+        </div>
       </div>
-      <svg id="callGraphSvg" viewBox="0 0 1860 1280" preserveAspectRatio="xMidYMid meet"></svg>
-      <div class="zoom-bar">
-        <button class="zoom-btn" id="zoomOutBtn" title="縮小 (Zoom Out)">🔍 −</button>
-        <button class="zoom-btn active" id="zoomFitBtn" data-zpct="fit" title="自動適應視窗 (Fit)">Fit</button>
-        <button class="zoom-btn" id="zoom100Btn" data-zpct="100" title="100% 比例">100%</button>
-        <button class="zoom-btn" id="zoom130Btn" data-zpct="130" title="放大至 130% 檢視細節">130%</button>
-        <button class="zoom-btn" id="zoom160Btn" data-zpct="160" title="放大至 160% 除錯模式">160%</button>
-        <button class="zoom-btn" id="zoomInBtn" title="放大 (Zoom In)">🔍 +</button>
-        <button class="zoom-btn" id="fullscreenGraphBtn" title="切換 100% 全螢幕 Call Graph">⛶ 全螢幕</button>
+      <div class="svg-stage" id="svgStage">
+        <svg id="callGraphSvg"></svg>
+        <div class="corridor-hud" id="corridorHud"></div>
       </div>
-      <div class="debug-ticker" id="liveDebugTicker">
-        <span style="color:#7dd3fc;font-weight:800;">🐞 Call Graph Debug Ticker:</span>
-        <span style="color:var(--text-muted);">點選上方 Live Poll 即時追蹤 CALL ──► / ◄── RETURN {reason} / ↺ LOOP 計數與 K6 遮罩</span>
+      <div class="stage-footer" id="stageFooter">
+        <div class="zoom-bar">
+          <button class="zoom-btn" id="zoomOutBtn" title="縮小 (Zoom Out)">🔍 −</button>
+          <button class="zoom-btn active" id="zoomFitBtn" data-zpct="fit" title="自動適應視窗 (雙擊空白畫布亦可自動適應)">🎯 Fit</button>
+          <button class="zoom-btn" id="zoom100Btn" data-zpct="100" title="100% 原始可讀比例（支援滑鼠拖曳平移）">100%</button>
+          <button class="zoom-btn" id="zoom130Btn" data-zpct="130" title="放大至 130% 檢視細節">130%</button>
+          <button class="zoom-btn" id="zoom160Btn" data-zpct="160" title="放大至 160% 除錯模式">160%</button>
+          <button class="zoom-btn" id="zoomInBtn" title="放大 (Zoom In)">🔍 +</button>
+          <button class="zoom-btn" id="fullscreenGraphBtn" title="切換 100% 全螢幕 Call Graph">⛶ 全螢幕</button>
+        </div>
+        <div class="debug-ticker" id="liveDebugTicker">
+          <span style="color:#7dd3fc;font-weight:800;">🐞 Call Graph Debug Ticker:</span>
+          <span style="color:var(--text-muted);">拖曳空白畫布平移 · 滾輪縮放 · 雙擊空白處 🎯 Fit · 點選 Live Poll 即時追蹤</span>
+        </div>
       </div>
-      <div class="corridor-hud" id="corridorHud"></div>
     </div>
 
     <aside class="inspector" id="inspectorPane">
@@ -2082,58 +2128,46 @@ function normalizeOverrides(raw) {
 }
 
 const HAS_MAIN_LOOP = GRAPH_DATA.nodes.some(n => n.id === "main_loop");
-const SVG_W = 1860;
-const SVG_H = HAS_MAIN_LOOP ? 1280 : 1190;
 
-const NODE_LAYOUT = HAS_MAIN_LOOP ? {
-  obs_input:               { x: 690, y: 58,  w: 480, h: 68 },
+function clampNum(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
 
-  main_loop:               { x: 730, y: 188, w: 400, h: 80 },
-  steal_and_sell_car:      { x: 730, y: 344, w: 400, h: 82 },
+function splitBalancedRows(items, maxCols) {
+  if (!items || !items.length) return [];
+  const cap = Math.max(1, maxCols);
+  if (items.length <= cap) return [items.slice()];
+  const numRows = Math.ceil(items.length / cap);
+  const base = Math.floor(items.length / numRows);
+  const rem = items.length % numRows;
+  const rows = [];
+  let idx = 0;
+  for (let r = 0; r < numRows; r++) {
+    const cnt = base + (r < rem ? 1 : 0);
+    rows.push(items.slice(idx, idx + cnt));
+    idx += cnt;
+  }
+  return rows;
+}
 
-  steal_car:               { x: 130, y: 536, w: 340, h: 84 },
-  opt_a_toggle_shield:     { x: 745, y: 536, w: 370, h: 84 },
-  opt_a_driving_shield:    { x: 1370,y: 536, w: 360, h: 84 },
-
-  qte_lockpick:            { x: 52,  y: 742, w: 236, h: 84 },
-  k3_hotwire:              { x: 304, y: 742, w: 236, h: 84 },
-  set_paynspray_waypoint:  { x: 556, y: 742, w: 252, h: 84 },
-  sell_car_menu:           { x: 824, y: 742, w: 232, h: 84 },
-  switch_seat:             { x: 1072,y: 742, w: 234, h: 84 },
-  qte_mash_square:         { x: 1322,y: 742, w: 234, h: 84 },
-  qte_prompt_guard:        { x: 1572,y: 742, w: 236, h: 84 },
-
-  dualsense_output:        { x: 690, y: 1172,w: 480, h: 70 },
-} : {
-  obs_input:               { x: 690, y: 58,  w: 480, h: 68 },
-
-  steal_and_sell_car:      { x: 730, y: 214, w: 400, h: 84 },
-
-  steal_car:               { x: 130, y: 420, w: 340, h: 84 },
-  opt_a_toggle_shield:     { x: 745, y: 420, w: 370, h: 84 },
-  opt_a_driving_shield:    { x: 1370,y: 420, w: 360, h: 84 },
-
-  qte_lockpick:            { x: 52,  y: 636, w: 236, h: 84 },
-  k3_hotwire:              { x: 304, y: 636, w: 236, h: 84 },
-  set_paynspray_waypoint:  { x: 556, y: 636, w: 252, h: 84 },
-  sell_car_menu:           { x: 824, y: 636, w: 232, h: 84 },
-  switch_seat:             { x: 1072,y: 636, w: 234, h: 84 },
-  qte_mash_square:         { x: 1322,y: 636, w: 234, h: 84 },
-  qte_prompt_guard:        { x: 1572,y: 636, w: 236, h: 84 },
-
-  dualsense_output:        { x: 690, y: 1086,w: 480, h: 70 },
+const NODE_LAYOUT = {};
+let CURRENT_LAYOUT = {
+  mode: "adaptive",
+  containerW: 1120,
+  containerH: 780,
+  layoutW: 1120,
+  layoutH: 1080,
+  maxCols: 4,
+  nodes: NODE_LAYOUT,
+  legendBox: { x: 24, y: 10, w: 1072, h: 32, items: [] },
+  slot2Box: { x: 24, y: 128, w: 1072, h: 640, title: "" },
+  slot1Box: { x: 24, y: 840, w: 1072, h: 160, title: "" },
+  bus: { x: 560, top: 768, bot: 834, pillW: 480, text: "" },
+  tierHeaders: [],
+  spineConnectors: [],
+  idleShelfBox: null,
+  focusHiddenNodes: new Set(),
 };
-
-(function layoutGuardNodes() {
-  const gfNodes = GRAPH_DATA.nodes.filter(n => n.kind === "gf");
-  const boxX = 76, boxW = 1690, gap = 18;
-  const count = Math.max(1, gfNodes.length);
-  const w = Math.floor((boxW - gap * (count - 1)) / count);
-  const gfY = HAS_MAIN_LOOP ? 970 : 884;
-  gfNodes.forEach((g, idx) => {
-    NODE_LAYOUT[g.id] = { x: boxX + idx * (w + gap), y: gfY, w, h: 94 };
-  });
-})();
 
 const state = {
   selectedNodeId: null,
@@ -2146,9 +2180,15 @@ const state = {
   liveOnline: false,
   liveSource: "",
   liveError: "",
-  vb: { x: 0, y: 0, w: SVG_W, h: SVG_H },
+  layoutMode: "adaptive",
+  panX: 0,
+  panY: 0,
+  zoom: 1,
+  zoomMode: "fit",
+  lastFocusSig: "",
   dragging: false,
-  dragStart: { x: 0, y: 0, vbx: 0, vby: 0 },
+  suppressBgClick: false,
+  dragSession: { active: false, moved: false, startX: 0, startY: 0, startPanX: 0, startPanY: 0 },
   overrides: normalizeOverrides(GRAPH_DATA.defaultOverrides),
   dirty: false,
   editorTab: "thresholds",
@@ -2242,150 +2282,1035 @@ function cubicPt(p0, p1, p2, p3, t) {
   return mt * mt * mt * p0 + 3 * mt * mt * t * p1 + 3 * mt * t * t * p2 + t * t * t * p3;
 }
 
-function resolveCallPairPorts(callerId, calleeId) {
-  const caller = NODE_LAYOUT[callerId];
-  const callee = NODE_LAYOUT[calleeId];
-  if (!caller || !callee) return null;
-  let sx = caller.x + caller.w / 2;
-  let tx = callee.x + callee.w / 2;
-  if (callerId === "steal_and_sell_car") {
-    const offsets = {
-      steal_car: -155,
-      k3_hotwire: -96,
-      set_paynspray_waypoint: -32,
-      opt_a_toggle_shield: 68,
-      sell_car_menu: 148,
-    };
-    sx += (offsets[calleeId] || 0);
-    if (calleeId === "k3_hotwire") tx += 36;
-    if (calleeId === "opt_a_toggle_shield") tx -= 34;
-  } else if (callerId === "steal_car") {
-    sx += (calleeId === "qte_lockpick" ? -76 : 76);
-    if (calleeId === "k3_hotwire") tx -= 32;
-  } else if (callerId === "opt_a_toggle_shield" && calleeId === "switch_seat") {
-    sx = caller.x + caller.w - 60;
-    tx = callee.x + 60;
-  } else if (callerId === "opt_a_driving_shield" && calleeId === "switch_seat") {
-    sx = caller.x + 64;
-    tx = callee.x + callee.w - 58;
+function getActiveFocusStack() {
+  const sfSet = new Set(GRAPH_DATA.nodes.filter(n => n.kind === "sf").map(n => n.id));
+  if (state.live && state.liveOnline) {
+    const raw = Array.isArray(state.live.activeCallStack) ? state.live.activeCallStack.filter(id => sfSet.has(id)) : [];
+    if (raw.length > 0) return raw;
+    if (state.live.entrySkill && sfSet.has(state.live.entrySkill)) {
+      if (state.live.entrySkill === "main_loop" && sfSet.has("steal_and_sell_car")) {
+        return ["main_loop", "steal_and_sell_car"];
+      }
+      return [state.live.entrySkill];
+    }
   }
-  return {
-    sx,
-    sy: caller.y + caller.h,
-    tx,
-    ty: callee.y,
-  };
+  if (state.selectedNodeId && sfSet.has(state.selectedNodeId)) {
+    const target = state.selectedNodeId;
+    const root = HAS_MAIN_LOOP ? "main_loop" : "steal_and_sell_car";
+    if (target === root) return [root];
+    const callAdj = {};
+    for (const e of GRAPH_DATA.edges) {
+      if (e.type === "call") (callAdj[e.from] = callAdj[e.from] || []).push(e.to);
+    }
+    const q = [[root]];
+    const seen = new Set([root]);
+    while (q.length) {
+      const path = q.shift();
+      const cur = path[path.length - 1];
+      if (cur === target) return path;
+      for (const nxt of (callAdj[cur] || [])) {
+        if (!seen.has(nxt)) {
+          seen.add(nxt);
+          q.push(path.concat(nxt));
+        }
+      }
+    }
+    return [root, target];
+  }
+  return HAS_MAIN_LOOP ? ["main_loop", "steal_and_sell_car"] : ["steal_and_sell_car"];
 }
 
-function buildEdgePath(edge) {
-  const a = NODE_LAYOUT[edge.from];
-  const b = NODE_LAYOUT[edge.to];
-  if (!a || !b) return null;
+function buildResponsiveLegend(boxX, boxW) {
+  const rawItems = [
+    ["━━► CALL (yield* ctx.call)", "#38bdf8"],
+    ["┈┈► RETURN ({reason})", "#34d399"],
+    ["↺ LOOP (自循環+計數)", "#c084fc"],
+    ["╍╍► GF K3 Feedback", "#fbbf24"],
+    ["🛡️ GF 60Hz (K2–K6)", "#22d3ee"],
+  ];
+  const perRow = boxW >= 980 ? 5 : (boxW >= 560 ? 3 : 2);
+  const rows = splitBalancedRows(rawItems, perRow);
+  const rowH = 20;
+  const h = 12 + rows.length * rowH;
+  const items = [];
+  rows.forEach((rItems, rIdx) => {
+    const colW = (boxW - 28) / rItems.length;
+    rItems.forEach(([txt, col], cIdx) => {
+      items.push({
+        x: Math.round(boxX + 16 + cIdx * colW),
+        y: 10 + 18 + rIdx * rowH,
+        text: txt,
+        color: col,
+      });
+    });
+  });
+  return { x: boxX, y: 10, w: boxW, h, items };
+}
 
-  const ax = a.x + a.w / 2, ayBot = a.y + a.h;
-  const bx = b.x + b.w / 2, byTop = b.y, byBot = b.y + b.h;
+function computeResponsiveLayout(rawContainerW, rawContainerH, mode) {
+  const containerW = Math.max(380, Math.round(rawContainerW || 1100));
+  const containerH = Math.max(360, Math.round(rawContainerH || 760));
 
-  if (edge.type === "pipeline") {
-    return {
-      d: `M ${ax} ${ayBot} C ${ax} ${ayBot + 26}, ${bx} ${byTop - 26}, ${bx} ${byTop}`,
-      lx: (ax + bx) / 2 + 165,
-      ly: (ayBot + byTop) / 2,
-    };
+  // Strict zero-overlap geometry guarantees (never squish cards below min dimensions or compress gaps!)
+  const H_GAP = 36;           // >= 28px horizontal clearance
+  const V_GAP_ROW = 68;       // >= 56px vertical clearance between sub-rows
+  const V_GAP_TIER = 108;     // spacious inter-tier corridor for CALL/RETURN curves & pills
+  const CARD_MIN_W = 228;
+  const CARD_MAX_W = 286;
+  const CARD_H = 88;
+  const IO_H = 78;
+  const IDLE_H = 58;
+  const OUTER_PAD = 24;
+  const INNER_PAD = 20;
+
+  const sfNodes = GRAPH_DATA.nodes.filter(n => n.kind === "sf");
+  const sfById = Object.fromEntries(sfNodes.map(n => [n.id, n]));
+  const gfNodes = GRAPH_DATA.nodes.filter(n => n.kind === "gf");
+
+  // Reserve explicit outer routing gutters strictly outside ALL node bounding boxes
+  const leftGutter = mode === "spine" ? 204 : 156;
+  const rightGutter = mode === "spine" ? 204 : 188;
+
+  const chromeW = (OUTER_PAD + INNER_PAD) * 2 + leftGutter + rightGutter;
+  const maxCols = containerW >= 720 ? 4 : (containerW >= 500 ? 3 : 2);
+
+  // Compute non-squishing required canvas width for the active mode (expands cleanly inside pan/zoom viewport!)
+  let requiredW = chromeW + maxCols * CARD_MIN_W + (maxCols - 1) * H_GAP;
+  if (mode === "spine") {
+    const spineMinBlock = 268 + 256 + 252; // spineW + branchGap + branchW
+    requiredW = Math.max(requiredW, chromeW + spineMinBlock);
+  }
+  const layoutW = Math.max(containerW, Math.ceil(requiredW));
+  const boxX = OUTER_PAD;
+  const boxW = layoutW - OUTER_PAD * 2;
+  const nodesLeftBound = boxX + INNER_PAD + leftGutter;
+  const nodesRightBound = boxX + boxW - INNER_PAD - rightGutter;
+  const nodesRegionW = Math.max(CARD_MIN_W, nodesRightBound - nodesLeftBound);
+  const nodesCenterX = (nodesLeftBound + nodesRightBound) / 2;
+
+  for (const k of Object.keys(NODE_LAYOUT)) delete NODE_LAYOUT[k];
+
+  const legendBox = buildResponsiveLegend(boxX, boxW);
+  let curY = legendBox.y + legendBox.h + 24;
+
+  // Top Sensor Bus: obs_input (generous 78px height so title & subtitle never touch)
+  const ioW = clampNum(Math.round(nodesRegionW * 0.56), 280, 440);
+  NODE_LAYOUT.obs_input = {
+    x: Math.round(nodesCenterX - ioW / 2),
+    y: curY,
+    w: ioW,
+    h: IO_H,
+  };
+  // Generous 68px gap above slot2Box so pipeline arrow + pill live cleanly outside Slot 2 title!
+  curY += IO_H + 68;
+
+  const slot2Y = curY;
+  const tierHeaders = [];
+  const spineConnectors = [];
+  let idleShelfBox = null;
+  const focusHiddenNodes = new Set();
+
+  function placeCenteredRow(ids, y, cardH, minW, maxW, colGap, extraProps) {
+    if (!ids.length) return y;
+    const k = ids.length;
+    const gap = Math.max(H_GAP, colGap);
+    const rawW = Math.floor((nodesRegionW - gap * (k - 1)) / k);
+    const w = clampNum(rawW, minW, maxW);
+    const totalW = k * w + (k - 1) * gap;
+    const startX = Math.round(nodesCenterX - totalW / 2);
+    ids.forEach((id, idx) => {
+      NODE_LAYOUT[id] = Object.assign({
+        x: startX + idx * (w + gap),
+        y,
+        w,
+        h: cardH,
+      }, extraProps || {});
+    });
+    return y + cardH;
   }
 
+  if (mode === "spine") {
+    // Mode 2: 🧬 縱向脊柱 (Vertical Mission Spine + Wide Right Horizontal Atomic Branch Corridor)
+    const branchGap = clampNum(Math.round(nodesRegionW * 0.30), 248, 300);
+    const cardsAvail = Math.max(516, nodesRegionW - branchGap);
+    const spineW = clampNum(Math.round(cardsAvail * 0.51), 264, 312);
+    const branchW = clampNum(cardsAvail - spineW, 248, 296);
+    const pairW = spineW + branchGap + branchW;
+    const spineX = Math.round(nodesCenterX - pairW / 2);
+    const branchX = spineX + spineW + branchGap;
+
+    // Align obs_input neatly above spine center
+    NODE_LAYOUT.obs_input.w = clampNum(spineW + 52, 290, 400);
+    NODE_LAYOUT.obs_input.x = clampNum(
+      Math.round(spineX + spineW / 2 - NODE_LAYOUT.obs_input.w / 2),
+      nodesLeftBound,
+      nodesRightBound - NODE_LAYOUT.obs_input.w
+    );
+
+    // Clear 34px Slot 2 title bar + 26px tier header margin -> ZERO overlap!
+    curY = slot2Y + 58;
+    tierHeaders.push({ x: spineX, y: curY, text: "🧬 MISSION SPINE (主任務縱向流水線)", color: "#c084fc" });
+    tierHeaders.push({ x: branchX, y: curY, text: "⚡ ATOMIC CALLEES (右側水平分支)", color: "#34d399" });
+    curY += 24;
+
+    const spineStages = [];
+    if (HAS_MAIN_LOOP && sfById.main_loop) {
+      NODE_LAYOUT.main_loop = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: "spine" };
+      spineStages.push("main_loop");
+      curY += CARD_H + 98;
+    }
+
+    if (sfById.steal_and_sell_car) {
+      NODE_LAYOUT.steal_and_sell_car = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: "spine" };
+      spineStages.push("steal_and_sell_car");
+      curY += CARD_H + 98;
+    }
+
+    // Stage 2: steal_car on spine + [qte_lockpick, k3_hotwire] stacked with >= 64px vertical gap
+    const s2Top = curY;
+    const s2SubGap = 68;
+    if (sfById.qte_lockpick) {
+      NODE_LAYOUT.qte_lockpick = { x: branchX, y: s2Top, w: branchW, h: CARD_H, zone: "branch" };
+    }
+    if (sfById.k3_hotwire) {
+      NODE_LAYOUT.k3_hotwire = { x: branchX, y: s2Top + CARD_H + s2SubGap, w: branchW, h: CARD_H, zone: "branch" };
+    }
+    const s2BandH = (sfById.qte_lockpick && sfById.k3_hotwire) ? (CARD_H * 2 + s2SubGap) : CARD_H;
+    if (sfById.steal_car) {
+      NODE_LAYOUT.steal_car = {
+        x: spineX,
+        y: Math.round(s2Top + (s2BandH - CARD_H) / 2),
+        w: spineW,
+        h: CARD_H,
+        zone: "spine",
+      };
+      spineStages.push("steal_car");
+    }
+    curY = s2Top + s2BandH + 76;
+
+    // Stage 3b: set_paynspray_waypoint on spine + navigate_menu_atlas (if present) on right branch
+    const s3bTop = curY;
+    if (sfById.set_paynspray_waypoint) {
+      NODE_LAYOUT.set_paynspray_waypoint = { x: spineX, y: s3bTop, w: spineW, h: CARD_H, zone: "spine" };
+      spineStages.push("set_paynspray_waypoint");
+    }
+    if (sfById.navigate_menu_atlas) {
+      NODE_LAYOUT.navigate_menu_atlas = { x: branchX, y: s3bTop, w: branchW, h: CARD_H, zone: "branch" };
+    }
+    curY = s3bTop + CARD_H + 76;
+
+    // Stage 3: opt_a_toggle_shield on spine + switch_seat on right branch
+    if (sfById.opt_a_toggle_shield) {
+      NODE_LAYOUT.opt_a_toggle_shield = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: "spine" };
+      spineStages.push("opt_a_toggle_shield");
+    }
+    if (sfById.switch_seat) {
+      NODE_LAYOUT.switch_seat = { x: branchX, y: curY, w: branchW, h: CARD_H, zone: "branch" };
+    }
+    curY += CARD_H + 80;
+
+    // Stage 4: sell_car_menu on spine + standalone opt_a_driving_shield on right branch
+    if (sfById.sell_car_menu) {
+      NODE_LAYOUT.sell_car_menu = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: "spine" };
+      spineStages.push("sell_car_menu");
+    }
+    if (sfById.opt_a_driving_shield) {
+      NODE_LAYOUT.opt_a_driving_shield = { x: branchX, y: curY, w: branchW, h: CARD_H, zone: "branch" };
+    }
+    curY += CARD_H;
+
+    // Auxiliary / extra registered SFs (e.g. lock_and_approach_target, qte_mash_square, qte_prompt_guard, sysid_pack_*)
+    const unplaced = sfNodes.filter(n => !NODE_LAYOUT[n.id]).map(n => n.id);
+    if (unplaced.length) {
+      curY += 72;
+      tierHeaders.push({
+        x: nodesLeftBound,
+        y: curY - 14,
+        text: `🧩 AUXILIARY & SYSID SKILLS (${unplaced.length})`,
+        color: "#7dd3fc",
+      });
+      curY += 10;
+      const auxCols = clampNum(Math.floor((nodesRegionW + H_GAP) / (CARD_MIN_W + H_GAP)), 2, 4);
+      const auxRows = splitBalancedRows(unplaced, auxCols);
+      auxRows.forEach((rowIds, rIdx) => {
+        curY = placeCenteredRow(rowIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: "branch" });
+        if (rIdx < auxRows.length - 1) curY += V_GAP_ROW;
+      });
+    }
+
+    // Sequential stage guide connectors along spine column
+    const directCallPairs = new Set(GRAPH_DATA.edges.filter(e => e.type === "call").map(e => `${e.from}->${e.to}`));
+    for (let i = 0; i < spineStages.length - 1; i++) {
+      const aId = spineStages[i], bId = spineStages[i + 1];
+      if (!directCallPairs.has(`${aId}->${bId}`)) {
+        const na = NODE_LAYOUT[aId], nb = NODE_LAYOUT[bId];
+        if (na && nb) {
+          spineConnectors.push({
+            x: Math.round(na.x + na.w / 2),
+            y1: na.y + na.h + 4,
+            y2: nb.y - 5,
+            label: "Stage ↓",
+          });
+        }
+      }
+    }
+  } else if (mode === "focus") {
+    // Mode 3: 🎯 聚焦執行中 (Focus Active Stack + Direct Callees + Compact Idle Shelf)
+    const focusStack = getActiveFocusStack();
+    const stackSet = new Set(focusStack);
+    const leafId = focusStack[focusStack.length - 1];
+    const callEdges = GRAPH_DATA.edges.filter(e => e.type === "call");
+
+    let directCallees = callEdges
+      .filter(e => e.from === leafId && !stackSet.has(e.to) && sfById[e.to])
+      .map(e => e.to);
+    if (!directCallees.length && focusStack.length >= 2) {
+      const parentId = focusStack[focusStack.length - 2];
+      directCallees = callEdges
+        .filter(e => e.from === parentId && !stackSet.has(e.to) && sfById[e.to])
+        .map(e => e.to);
+    }
+    const focusPref = [
+      "steal_car",
+      "set_paynspray_waypoint",
+      "opt_a_toggle_shield",
+      "sell_car_menu",
+      "qte_lockpick",
+      "k3_hotwire",
+      "switch_seat",
+      "lock_and_approach_target",
+      "navigate_menu_atlas",
+    ];
+    const focusRank = Object.fromEntries(focusPref.map((id, i) => [id, i]));
+    directCallees = Array.from(new Set(directCallees)).sort((a, b) => (focusRank[a] ?? 99) - (focusRank[b] ?? 99));
+    const directSet = new Set(directCallees);
+    const idleIds = sfNodes.map(n => n.id).filter(id => !stackSet.has(id) && !directSet.has(id));
+
+    curY = slot2Y + 58;
+    tierHeaders.push({
+      x: nodesLeftBound,
+      y: curY,
+      text: `🎯 ACTIVE CALL STACK (${focusStack.join(" ──► ")})`,
+      color: "#86efac",
+    });
+    curY += 22;
+
+    const stackW = clampNum(Math.round(nodesRegionW * 0.54), 280, 390);
+    focusStack.forEach((id, idx) => {
+      NODE_LAYOUT[id] = {
+        x: Math.round(nodesCenterX - stackW / 2),
+        y: curY,
+        w: stackW,
+        h: CARD_H,
+        zone: "focus_stack",
+      };
+      curY += CARD_H + (idx < focusStack.length - 1 ? 98 : 0);
+    });
+
+    if (directCallees.length) {
+      curY += V_GAP_TIER;
+      tierHeaders.push({
+        x: nodesLeftBound,
+        y: curY - 14,
+        text: `⚡ DIRECT CALLEES · 直接子技能 (${directCallees.length})`,
+        color: "#38bdf8",
+      });
+      curY += 10;
+      const calleeRows = splitBalancedRows(directCallees, maxCols);
+      calleeRows.forEach((rowIds, rIdx) => {
+        curY = placeCenteredRow(rowIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: "focus_callee" });
+        if (rIdx < calleeRows.length - 1) curY += V_GAP_ROW;
+      });
+    }
+
+    if (idleIds.length) {
+      curY += 68;
+      const shelfTop = curY;
+      const shelfCols = clampNum(Math.floor((nodesRegionW + H_GAP) / (212 + H_GAP)), 2, 4);
+      const shelfRows = splitBalancedRows(idleIds, shelfCols);
+      curY += 46;
+      shelfRows.forEach((rowIds, rIdx) => {
+        curY = placeCenteredRow(rowIds, curY, IDLE_H, 206, 256, H_GAP, { compact: true, zone: "idle_shelf" });
+        if (rIdx < shelfRows.length - 1) curY += 62; // strictly >= 56px!
+      });
+      curY += 20;
+      idleShelfBox = {
+        x: nodesLeftBound - 14,
+        y: shelfTop,
+        w: nodesRegionW + 28,
+        h: curY - shelfTop,
+        count: idleIds.length,
+      };
+      idleIds.forEach(id => focusHiddenNodes.add(id));
+    }
+  } else {
+    // Mode 1 (Default): 📐 自適應階層 (Non-overlapping 2–4 Column Balanced Hierarchy with Dedicated Gutters)
+    curY = slot2Y + 58;
+
+    if (HAS_MAIN_LOOP && sfById.main_loop) {
+      tierHeaders.push({ x: nodesLeftBound, y: curY, text: "TIER 0 · OUTER LOOP", color: "#c084fc" });
+      curY += 20;
+      curY = placeCenteredRow(["main_loop"], curY, CARD_H, 260, 360, H_GAP, { zone: "tier0" });
+      curY += V_GAP_TIER;
+    }
+
+    const orchIds = sfNodes.filter(n => n.tier === "orchestrator" && n.id !== "main_loop").map(n => n.id);
+    if (orchIds.length) {
+      tierHeaders.push({ x: nodesLeftBound, y: curY - 14, text: "TIER 1 · ORCHESTRATOR", color: "#a78bfa" });
+      curY += 10;
+      const oRows = splitBalancedRows(orchIds, maxCols);
+      oRows.forEach((rIds, rIdx) => {
+        curY = placeCenteredRow(rIds, curY, CARD_H, 260, 360, H_GAP, { zone: "tier1" });
+        if (rIdx < oRows.length - 1) curY += V_GAP_ROW;
+      });
+      curY += V_GAP_TIER;
+    }
+
+    const domainOrderPref = ["steal_car", "set_paynspray_waypoint", "opt_a_toggle_shield", "opt_a_driving_shield"];
+    const domainRank = Object.fromEntries(domainOrderPref.map((id, i) => [id, i]));
+    const domainIds = sfNodes
+      .filter(n => n.tier === "domain")
+      .map(n => n.id)
+      .sort((a, b) => (domainRank[a] ?? 99) - (domainRank[b] ?? 99));
+    if (domainIds.length) {
+      tierHeaders.push({ x: nodesLeftBound, y: curY - 14, text: "TIER 2 · DOMAIN SKILLS", color: "#38bdf8" });
+      curY += 10;
+      const dRows = splitBalancedRows(domainIds, maxCols);
+      dRows.forEach((rIds, rIdx) => {
+        curY = placeCenteredRow(rIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: "tier2" });
+        if (rIdx < dRows.length - 1) curY += V_GAP_ROW;
+      });
+      curY += V_GAP_TIER;
+    }
+
+    // Align direct callees of Domain SFs on Row 1 of Tier 3 to minimize crossings!
+    const atomicOrderPref = [
+      "qte_lockpick",
+      "k3_hotwire",
+      "navigate_menu_atlas",
+      "switch_seat",
+      "set_paynspray_waypoint",
+      "sell_car_menu",
+      "lock_and_approach_target",
+      "qte_mash_square",
+      "qte_prompt_guard",
+      "sysid_pack_a_nearmiss_brake_swerve",
+      "sysid_pack_b_scurve_accel",
+      "sysid_pack_c_curb_parallel",
+    ];
+    const atomicRank = Object.fromEntries(atomicOrderPref.map((id, i) => [id, i]));
+    const atomicIds = sfNodes
+      .filter(n => n.tier === "atomic")
+      .map(n => n.id)
+      .sort((a, b) => (atomicRank[a] ?? 99) - (atomicRank[b] ?? 99));
+    if (atomicIds.length) {
+      tierHeaders.push({
+        x: nodesLeftBound,
+        y: curY - 14,
+        text: `TIER 3 · ATOMIC / LEAF SKILLS (${maxCols} 欄平衡階層)`,
+        color: "#34d399",
+      });
+      curY += 10;
+      const aRows = splitBalancedRows(atomicIds, maxCols);
+      aRows.forEach((rIds, rIdx) => {
+        curY = placeCenteredRow(rIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: "tier3" });
+        if (rIdx < aRows.length - 1) curY += V_GAP_ROW;
+      });
+    }
+  }
+
+  const slot2H = curY - slot2Y + 34;
+  // Keep Slot 2 title cleanly left-anchored inside left half so obs_input -> main_loop pipeline arrow NEVER touches it!
+  const slot2Title = `SLOT 2 · SKILL FSM (${sfNodes.length} SFs · 60 Hz · 0% GPU)`;
+  const slot2Box = { x: boxX, y: slot2Y, w: boxW, h: slot2H, title: slot2Title };
+
+  // 60 Hz Enforcement Bus (spacious 86px vertical gap between Slot 2 & Slot 1)
+  const gfRuleIds = gfNodes.map(n => n.ruleId);
+  const gfRangeTxt = gfRuleIds.length >= 2 ? `${gfRuleIds[0]}–${gfRuleIds[gfRuleIds.length - 1]}` : gfRuleIds.join(",");
+  const busTop = slot2Y + slot2H;
+  const busBot = busTop + 86;
+  const busPillW = Math.min(540, boxW - 40);
+  const busText = `🛡️ 60 Hz Enforcement Bus · ALL ${sfNodes.length} SF → checkStaticGuards (${gfRangeTxt})`;
+  const bus = { x: Math.round(nodesCenterX), top: busTop, bot: busBot, pillW: busPillW, text: busText };
+
+  // Slot 1 Guard FSM (K2–K6) — single sleek row at wide viewports, wrapped with >= 32px H-gap & >= 68px V-gap when narrower
+  const slot1Y = busBot + 8;
+  let gfY = slot1Y + 56;
+  const gfMinW = 204;
+  const gfGap = 32; // strictly >= 28px
+  const gfCols = clampNum(Math.floor((nodesRegionW + gfGap) / (gfMinW + gfGap)), 2, 5);
+  const gfRows = splitBalancedRows(gfNodes.map(n => n.id), gfCols);
+  gfRows.forEach((rIds, rIdx) => {
+    gfY = placeCenteredRow(rIds, gfY, CARD_H, gfMinW, CARD_MAX_W, gfGap, { zone: "gf" });
+    if (rIdx < gfRows.length - 1) gfY += V_GAP_ROW;
+  });
+  const slot1H = gfY - slot1Y + 26;
+  const slot1Title = `SLOT 1 · GUARD FSM (GF ${gfRangeTxt}) — Immutable static_guards.js + 9-Stage Hard Action Masks`;
+  const slot1Box = { x: boxX, y: slot1Y, w: boxW, h: slot1H, title: slot1Title };
+
+  // Bottom DualSense Output Bus (spacious 72px gap below Slot 1)
+  const outY = slot1Y + slot1H + 72;
+  NODE_LAYOUT.dualsense_output = {
+    x: Math.round(nodesCenterX - ioW / 2),
+    y: outY,
+    w: ioW,
+    h: IO_H,
+  };
+  const layoutH = outY + IO_H + 28;
+
+  // Compute exact occupied horizontal bounds of placed nodes for gutter lane placement
+  let minNodeX = nodesLeftBound, maxNodeRight = nodesRightBound;
+  const placedVals = Object.values(NODE_LAYOUT);
+  if (placedVals.length) {
+    minNodeX = Math.min(...placedVals.map(p => p.x));
+    maxNodeRight = Math.max(...placedVals.map(p => p.x + p.w));
+  }
+
+  CURRENT_LAYOUT = {
+    mode,
+    containerW,
+    containerH,
+    layoutW,
+    layoutH,
+    maxCols,
+    nodesLeftBound: Math.min(nodesLeftBound, minNodeX),
+    nodesRightBound: Math.max(nodesRightBound, maxNodeRight),
+    nodes: NODE_LAYOUT,
+    legendBox,
+    slot2Box,
+    slot1Box,
+    bus,
+    tierHeaders,
+    spineConnectors,
+    idleShelfBox,
+    focusHiddenNodes,
+  };
+  updateLayoutMetaBadge();
+  return CURRENT_LAYOUT;
+}
+
+function updateLayoutMetaBadge() {
+  const badge = document.getElementById("layoutMetaBadge");
+  if (!badge) return;
+  const L = CURRENT_LAYOUT;
+  const modeLabel = L.mode === "spine" ? "縱向脊柱 · 左右分支" : (L.mode === "focus" ? "聚焦呼叫堆疊" : `${L.maxCols} 欄平衡階層`);
+  badge.textContent = `${modeLabel} · ${L.layoutW}×${L.layoutH}`;
+}
+
+function rectsOverlap(a, b, pad = 0) {
+  return (a.x < b.x + b.w + pad) && (a.x + a.w + pad > b.x) &&
+         (a.y < b.y + b.h + pad) && (a.y + a.h + pad > b.y);
+}
+
+function hasCloseRightNeighbor(nodeId) {
+  const a = NODE_LAYOUT[nodeId];
+  if (!a) return false;
+  if (a.x + a.w + 132 > CURRENT_LAYOUT.layoutW) return true;
+  for (const [otherId, b] of Object.entries(NODE_LAYOUT)) {
+    if (otherId === nodeId) continue;
+    const yOverlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > -18;
+    if (yOverlap && b.x >= a.x + a.w - 4 && (b.x - (a.x + a.w)) < 160) return true;
+  }
+  return false;
+}
+
+function hasNodeInVerticalBand(topY, botY, ignoreA, ignoreB) {
+  if (botY <= topY + 6) return false;
+  for (const [id, n] of Object.entries(NODE_LAYOUT)) {
+    if (id === ignoreA || id === ignoreB) continue;
+    if (n.y < botY - 4 && (n.y + n.h) > topY + 4) return true;
+  }
+  return false;
+}
+
+function findClearHorizontalCorridorY(preferredY, x1, x2, ignoreId, dir = 1) {
+  const loX = Math.min(x1, x2) + 2;
+  const hiX = Math.max(x1, x2) - 2;
+  let y = preferredY;
+  for (let iter = 0; iter < 12; iter++) {
+    let blocker = null;
+    for (const [id, n] of Object.entries(NODE_LAYOUT)) {
+      if (id === ignoreId) continue;
+      if (n.x < hiX && (n.x + n.w) > loX && y >= n.y - 6 && y <= n.y + n.h + 6) {
+        blocker = n;
+        break;
+      }
+    }
+    if (!blocker) return y;
+    y = dir >= 0 ? (blocker.y + blocker.h + 18) : (blocker.y - 18);
+  }
+  return y;
+}
+
+function hasHorizontalBlocker(nodeId, targetX) {
+  const a = NODE_LAYOUT[nodeId];
+  if (!a) return false;
+  const minX = targetX < a.x ? targetX : (a.x + a.w);
+  const maxX = targetX < a.x ? a.x : targetX;
+  for (const [id, b] of Object.entries(NODE_LAYOUT)) {
+    if (id === nodeId) continue;
+    const yOv = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > -6;
+    if (yOv && b.x < maxX - 2 && (b.x + b.w) > minX + 2) return true;
+  }
+  return false;
+}
+
+function pointsToRoundedSvgPath(pts, radius = 12) {
+  const clean = [];
+  for (const p of pts) {
+    if (!clean.length || Math.hypot(p.x - clean[clean.length - 1].x, p.y - clean[clean.length - 1].y) > 0.6) {
+      clean.push({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 });
+    }
+  }
+  if (clean.length < 2) return "";
+  let d = `M ${clean[0].x} ${clean[0].y}`;
+  for (let i = 1; i < clean.length - 1; i++) {
+    const prev = clean[i - 1], cur = clean[i], next = clean[i + 1];
+    const v1x = cur.x - prev.x, v1y = cur.y - prev.y;
+    const v2x = next.x - cur.x, v2y = next.y - cur.y;
+    const len1 = Math.hypot(v1x, v1y), len2 = Math.hypot(v2x, v2y);
+    if (len1 < 0.5 || len2 < 0.5) continue;
+    const r = Math.min(radius, len1 * 0.42, len2 * 0.42);
+    const ax = Math.round((cur.x - (v1x / len1) * r) * 10) / 10;
+    const ay = Math.round((cur.y - (v1y / len1) * r) * 10) / 10;
+    const bx = Math.round((cur.x + (v2x / len2) * r) * 10) / 10;
+    const by = Math.round((cur.y + (v2y / len2) * r) * 10) / 10;
+    d += ` L ${ax} ${ay} Q ${cur.x} ${cur.y}, ${bx} ${by}`;
+  }
+  const last = clean[clean.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
+}
+
+function compactEdgeLabel(edge) {
   if (edge.type === "loop") {
-    const sx = a.x + a.w;
-    const sy = a.y + Math.round(a.h * 0.62);
-    const tx = a.x + a.w - 44;
-    const ty = a.y;
-    const d = `M ${sx} ${sy} C ${sx + 74} ${sy + 8}, ${sx + 74} ${ty - 44}, ${tx} ${ty}`;
-    return {
-      d,
-      lx: sx + 138,
-      ly: a.y + 22,
-      isLoop: true,
-    };
+    return edge.shortLabel || edge.label || "↺ LOOP";
   }
-
-  if (edge.type === "call" || edge.type === "sf_to_sf") {
-    const ports = resolveCallPairPorts(edge.from, edge.to);
-    if (!ports) return null;
-    const sx = ports.sx - 11, sy = ports.sy;
-    const tx = ports.tx - 11, ty = ports.ty;
-    const spanY = Math.max(52, ty - sy);
-    const c1x = sx - 8, c1y = sy + spanY * 0.44;
-    const c2x = tx - 8, c2y = ty - spanY * 0.44;
-    const d = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
-    const tLbl = (edge.from === "main_loop") ? 0.46 : 0.30;
-    return {
-      d,
-      lx: cubicPt(sx, c1x, c2x, tx, tLbl) - (edge.from === "main_loop" ? 132 : 0),
-      ly: cubicPt(sy, c1y, c2y, ty, tLbl),
-    };
+  if (edge.type === "pipeline") {
+    return "60Hz obs + mlAct + cv";
   }
-
-  if (edge.type === "return") {
-    const ports = resolveCallPairPorts(edge.to, edge.from);
-    if (!ports) return null;
-    const sx = ports.tx + 12, sy = ports.ty;
-    const tx = ports.sx + 12, ty = ports.sy;
-    const spanY = Math.max(52, sy - ty);
-    const bow = (edge.to === "main_loop") ? 36 : 18;
-    const c1x = sx + bow, c1y = sy - spanY * 0.42;
-    const c2x = tx + bow, c2y = ty + spanY * 0.42;
-    const d = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
-    const tLbl = (edge.to === "main_loop") ? 0.50 : 0.30;
-    return {
-      d,
-      lx: cubicPt(sx, c1x, c2x, tx, tLbl) + (edge.to === "main_loop" ? 140 : 0),
-      ly: cubicPt(sy, c1y, c2y, ty, tLbl),
-    };
-  }
-
   if (edge.type === "gf_to_sf") {
-    const startX = a.x + a.w / 2;
-    const startY = a.y;
-    const yOff = HAS_MAIN_LOOP ? 120 : 40;
-    const gutterXMap = {
-      steal_and_sell_car: 1828,
-      opt_a_driving_shield: 1808,
-      opt_a_toggle_shield: 1788,
-      steal_car: 22,
-      k3_hotwire: 422,
-    };
-    if (edge.to === "k3_hotwire") {
-      const d = `M ${startX - 30} ${startY} C ${startX - 40} ${765 + (HAS_MAIN_LOOP ? 110 : 30)}, ${bx} ${745 + (HAS_MAIN_LOOP ? 105 : 25)}, ${bx} ${byBot}`;
-      return { d, lx: 455, ly: (startY + byBot) / 2 };
-    }
-    if (edge.to === "steal_car") {
-      const gx = gutterXMap.steal_car;
-      const targetY = b.y + b.h / 2;
-      const d = `M ${a.x + 14} ${a.y + 20} C 240 ${790 + yOff}, ${gx} ${790 + yOff}, ${gx} ${680 + yOff} L ${gx} ${targetY} C ${gx} ${targetY}, 80 ${targetY}, ${b.x} ${targetY}`;
-      return { d, lx: 84, ly: 760 + yOff };
-    }
-    const gx = gutterXMap[edge.to] || 1808;
-    const targetX = b.x + b.w;
-    const targetY = b.y + b.h / 2;
-    const d = `M ${a.x + a.w - 14} ${startY} C ${a.x + a.w + 55} ${780 + yOff}, ${gx} ${780 + yOff}, ${gx} ${700 + yOff} L ${gx} ${targetY} L ${targetX} ${targetY}`;
-    return {
-      d,
-      lx: edge.to === "steal_and_sell_car" ? 1665 : null,
-      ly: edge.to === "steal_and_sell_car" ? (targetY - 14) : null,
-    };
+    return "⚡ k3NeedsHotwire";
   }
-
-  if (edge.type === "gf_to_output") {
-    const d = `M ${ax} ${ayBot} C ${ax} ${ayBot + 52}, ${bx} ${byTop - 52}, ${bx} ${byTop}`;
-    return { d, lx: (ax + bx) / 2, ly: ayBot + 38 };
+  const raw = String(edge.label || "");
+  if (edge.type === "return") {
+    const inner = raw.replace(/^↩\s*/, "").replace(/^\{|\}$/g, "").trim();
+    const parts = inner.split("|").map(s => s.trim()).filter(Boolean);
+    const compact = parts.length > 1 ? `${parts[0]} | ${parts[1]}` : (parts[0] || "done");
+    const clipped = compact.length > 22 ? compact.slice(0, 20) + "…" : compact;
+    return `↩ {${clipped}}`;
   }
+  if (raw.length > 22) return raw.slice(0, 20) + "…";
+  return raw;
+}
 
+function buildObstacleList(L) {
+  const obs = [];
+  // 1. All placed node cards (+6px clearance margin)
+  for (const [id, n] of Object.entries(NODE_LAYOUT)) {
+    obs.push({ kind: "node", id, x: n.x - 6, y: n.y - 6, w: n.w + 12, h: n.h + 12 });
+  }
+  // 2. Legend box, Slot 2 & Slot 1 titles, Tier headers, Bus pill, Idle shelf header
+  obs.push({ kind: "hdr", x: L.legendBox.x, y: L.legendBox.y, w: L.legendBox.w, h: L.legendBox.h + 4 });
+  obs.push({ kind: "hdr", x: L.slot2Box.x + 10, y: L.slot2Box.y + 6, w: Math.min(L.slot2Box.w - 20, L.slot2Box.title.length * 8.4 + 24), h: 28 });
+  obs.push({ kind: "hdr", x: L.slot1Box.x + 10, y: L.slot1Box.y + 6, w: Math.min(L.slot1Box.w - 20, L.slot1Box.title.length * 8.4 + 24), h: 28 });
+  obs.push({ kind: "hdr", x: L.bus.x - L.bus.pillW / 2 - 4, y: L.bus.top + 22, w: L.bus.pillW + 8, h: 36 });
+  for (const th of L.tierHeaders) {
+    obs.push({ kind: "hdr", x: th.x - 4, y: th.y - 14, w: Math.max(180, th.text.length * 8.2), h: 20 });
+  }
+  if (L.idleShelfBox) {
+    obs.push({ kind: "hdr", x: L.idleShelfBox.x + 8, y: L.idleShelfBox.y + 6, w: Math.min(L.idleShelfBox.w - 16, 420), h: 24 });
+  }
+  return obs;
+}
+
+function findNonOverlappingPillRect(desiredCx, desiredCy, pw, ph, obstacles, L, maxRadius = 150) {
+  const minCx = L.slot2Box.x + pw / 2 + 10;
+  const maxCx = Math.max(minCx, L.slot2Box.x + L.slot2Box.w - pw / 2 - 10);
+  const minCy = ph / 2 + 12;
+  const maxCy = Math.max(minCy, L.layoutH - ph / 2 - 12);
+  const baseCx = clampNum(desiredCx, minCx, maxCx);
+  const baseCy = clampNum(desiredCy, minCy, maxCy);
+
+  // Deterministic concentric offset candidates sorted by distance from anchor
+  const dySteps = [0, -14, 14, -26, 26, -38, 38, -52, 52];
+  const dxSteps = [0, -28, 28, -56, 56, -88, 88, -120, 120, -150, 150];
+  const candidates = [];
+  for (const dy of dySteps) {
+    for (const dx of dxSteps) {
+      const dist = Math.hypot(dx, dy * 1.25);
+      if (dist <= maxRadius) candidates.push({ dx, dy, dist });
+    }
+  }
+  candidates.sort((a, b) => a.dist - b.dist);
+
+  for (const c of candidates) {
+    const cx = clampNum(baseCx + c.dx, minCx, maxCx);
+    const cy = clampNum(baseCy + c.dy, minCy, maxCy);
+    const box = { x: cx - pw / 2, y: cy - ph / 2, w: pw, h: ph };
+    let hit = false;
+    for (const ob of obstacles) {
+      if (rectsOverlap(box, ob, 0)) { hit = true; break; }
+    }
+    if (!hit) {
+      return { cx, cy, x: box.x, y: box.y, w: pw, h: ph };
+    }
+  }
   return null;
+}
+
+function buildAllEdgeGeometries(L) {
+  const visibleEdges = [];
+  for (const edge of GRAPH_DATA.edges) {
+    if (edge.type === "sf_to_gf") continue;
+    const a = NODE_LAYOUT[edge.from], b = NODE_LAYOUT[edge.to];
+    if (!a || !b) continue;
+    if (L.mode === "focus" && L.focusHiddenNodes.size) {
+      const aIdle = L.focusHiddenNodes.has(edge.from);
+      const bIdle = L.focusHiddenNodes.has(edge.to);
+      const isSel = state.selectedNodeId === edge.from || state.selectedNodeId === edge.to || state.selectedEdgeId === edge.id;
+      if ((aIdle || bIdle) && !isSel && (edge.type === "call" || edge.type === "return" || edge.type === "loop" || edge.type === "gf_to_sf")) {
+        continue;
+      }
+    }
+    visibleEdges.push(edge);
+  }
+
+  // Classify every call pair into: horizontal_right | vertical_direct | left_gutter | right_gutter
+  const callEdges = visibleEdges.filter(e => e.type === "call" || e.type === "sf_to_sf");
+  const pairInfo = new Map();
+  const leftGutterPairs = [];
+  const rightGutterPairs = [];
+  const directDownByCaller = {};
+  const directDownByCallee = {};
+  const rightBranchByCaller = {};
+
+  const centerX = (L.nodesLeftBound + L.nodesRightBound) / 2;
+
+  for (const ce of callEdges) {
+    const a = NODE_LAYOUT[ce.from], b = NODE_LAYOUT[ce.to];
+    const key = `${ce.from}->${ce.to}`;
+
+    // 1. Horizontal right branch in spine mode when clean corridor exists between a and b
+    const isRightBranch = (L.mode === "spine")
+      && (b.x >= a.x + a.w + 48)
+      && (Math.abs((b.y + b.h / 2) - (a.y + a.h / 2)) <= 160);
+    if (isRightBranch) {
+      pairInfo.set(key, { kind: "horizontal_right", caller: ce.from, callee: ce.to });
+      (rightBranchByCaller[ce.from] = rightBranchByCaller[ce.from] || []).push(ce.to);
+      continue;
+    }
+
+    // 2. Direct downward adjacent row (ZERO nodes anywhere in vertical band between a.bottom and b.top!)
+    const isDirectDown = (b.y >= a.y + a.h + 44) && !hasNodeInVerticalBand(a.y + a.h, b.y, ce.from, ce.to);
+    if (isDirectDown) {
+      pairInfo.set(key, { kind: "vertical_direct", caller: ce.from, callee: ce.to });
+      (directDownByCaller[ce.from] = directDownByCaller[ce.from] || []).push(ce.to);
+      (directDownByCallee[ce.to] = directDownByCallee[ce.to] || []).push(ce.from);
+      continue;
+    }
+
+    // 3. Skip-layer / upward / cross-column edge -> route cleanly through outer Left or Right Gutter!
+    let side = "left";
+    if (L.mode === "spine") {
+      side = (b.zone === "spine" && a.zone === "spine") ? "left" : "right";
+    } else {
+      const bx = b.x + b.w / 2;
+      side = bx <= centerX ? "left" : "right";
+    }
+    const info = { kind: side === "left" ? "left_gutter" : "right_gutter", caller: ce.from, callee: ce.to, side };
+    pairInfo.set(key, info);
+    if (side === "left") leftGutterPairs.push(info);
+    else rightGutterPairs.push(info);
+  }
+
+  // Sort ports left-to-right to minimize crossing inside vertical corridors
+  for (const list of Object.values(directDownByCaller)) {
+    list.sort((u, v) => (NODE_LAYOUT[u].x + NODE_LAYOUT[u].w / 2) - (NODE_LAYOUT[v].x + NODE_LAYOUT[v].w / 2));
+  }
+  for (const list of Object.values(directDownByCallee)) {
+    list.sort((u, v) => (NODE_LAYOUT[u].x + NODE_LAYOUT[u].w / 2) - (NODE_LAYOUT[v].x + NODE_LAYOUT[v].w / 2));
+  }
+  for (const list of Object.values(rightBranchByCaller)) {
+    list.sort((u, v) => NODE_LAYOUT[u].y - NODE_LAYOUT[v].y);
+  }
+  // Sort gutter lanes by target Y so nested rails stay concentric (innermost = closest vertically)
+  leftGutterPairs.sort((u, v) => Math.abs(NODE_LAYOUT[u.callee].y - NODE_LAYOUT[u.caller].y) - Math.abs(NODE_LAYOUT[v.callee].y - NODE_LAYOUT[v.caller].y));
+  rightGutterPairs.sort((u, v) => Math.abs(NODE_LAYOUT[u.callee].y - NODE_LAYOUT[u.caller].y) - Math.abs(NODE_LAYOUT[v.callee].y - NODE_LAYOUT[v.caller].y));
+  leftGutterPairs.forEach((p, idx) => { p.laneIdx = idx; });
+  rightGutterPairs.forEach((p, idx) => { p.laneIdx = idx; });
+
+  // Track which nodes have right-gutter departures so loop arcs use top-right crown instead of colliding with right departures
+  const hasRightDepart = new Set(rightGutterPairs.map(p => p.caller));
+  // Build exact geometric path + preferred pill anchor for every visible edge
+  const gfFeedbackEdges = visibleEdges.filter(e => e.type === "gf_to_sf");
+  const gfAllIds = GRAPH_DATA.nodes.filter(n => n.kind === "gf").map(n => n.id);
+  const edgeResults = [];
+
+  for (const edge of visibleEdges) {
+    const a = NODE_LAYOUT[edge.from], b = NODE_LAYOUT[edge.to];
+    const ax = a.x + a.w / 2, ayBot = a.y + a.h;
+    const bx = b.x + b.w / 2, byTop = b.y, byBot = b.y + b.h;
+    let d = "", pts = null, lx = null, ly = null, showPill = true, priority = 3;
+
+    if (edge.type === "pipeline") {
+      d = `M ${ax} ${ayBot} L ${bx} ${byTop}`;
+      pts = [{ x: ax, y: ayBot }, { x: bx, y: byTop }];
+      // Anchor strictly above slot2Box top border so pill NEVER touches SLOT 2 title!
+      lx = ax + 96;
+      ly = Math.round((ayBot + L.slot2Box.y) / 2);
+      priority = 2;
+    } else if (edge.type === "loop") {
+      priority = 1;
+      if (hasCloseRightNeighbor(edge.from) || hasRightDepart.has(edge.from)) {
+        // Top-right crown arc strictly inside the vertical corridor above this card
+        const sx = a.x + a.w - 22, sy = a.y;
+        const tx = a.x + a.w - Math.min(72, Math.round(a.w * 0.34)), ty = a.y;
+        d = `M ${sx} ${sy} C ${sx + 16} ${sy - 30}, ${tx - 16} ${ty - 30}, ${tx} ${ty}`;
+        lx = (sx + tx) / 2;
+        ly = a.y - 34;
+      } else {
+        // Right-side self-loop arc inside right gutter
+        const sx = a.x + a.w, sy = a.y + Math.round(a.h * 0.30);
+        const tx = a.x + a.w, ty = a.y + Math.round(a.h * 0.72);
+        const bulge = 34;
+        d = `M ${sx} ${sy} C ${sx + bulge} ${sy - 14}, ${sx + bulge} ${ty + 14}, ${tx} ${ty}`;
+        lx = sx + bulge + 56;
+        ly = Math.round(a.y + a.h * 0.50);
+      }
+    } else if (edge.type === "call" || edge.type === "sf_to_sf" || edge.type === "return") {
+      const isRet = edge.type === "return";
+      const callerId = isRet ? edge.to : edge.from;
+      const calleeId = isRet ? edge.from : edge.to;
+      const info = pairInfo.get(`${callerId}->${calleeId}`);
+      if (!info) continue;
+      const ca = NODE_LAYOUT[callerId], cb = NODE_LAYOUT[calleeId];
+
+      if (info.kind === "horizontal_right") {
+        const sibs = rightBranchByCaller[callerId] || [calleeId];
+        const sIdx = Math.max(0, sibs.indexOf(calleeId)), sCnt = Math.max(1, sibs.length);
+        const shift = sCnt > 1 ? (sIdx - (sCnt - 1) / 2) * 20 : 0;
+        const callSy = Math.round(ca.y + ca.h * 0.34 + shift);
+        const callTy = Math.round(cb.y + cb.h * 0.32);
+        const retSy = Math.round(cb.y + cb.h * 0.70);
+        const retTy = Math.round(ca.y + ca.h * 0.70 + shift);
+        const spanX = Math.max(80, cb.x - (ca.x + ca.w));
+        if (!isRet) {
+          const sx = ca.x + ca.w, tx = cb.x;
+          const c1x = sx + spanX * 0.44, c1y = callSy - 6;
+          const c2x = tx - spanX * 0.44, c2y = callTy - 6;
+          d = `M ${sx} ${callSy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${callTy}`;
+          lx = cubicPt(sx, c1x, c2x, tx, 0.48);
+          ly = cubicPt(callSy, c1y, c2y, callTy, 0.48) - 14;
+          priority = 2;
+        } else {
+          const sx = cb.x, tx = ca.x + ca.w;
+          const c1x = sx - spanX * 0.44, c1y = retSy + 6;
+          const c2x = tx + spanX * 0.44, c2y = retTy + 6;
+          d = `M ${sx} ${retSy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${retTy}`;
+          lx = cubicPt(sx, c1x, c2x, tx, 0.52);
+          ly = cubicPt(retSy, c1y, c2y, retTy, 0.52) + 15;
+          priority = 3;
+        }
+      } else if (info.kind === "vertical_direct") {
+        const outList = directDownByCaller[callerId] || [calleeId];
+        const outIdx = Math.max(0, outList.indexOf(calleeId)), outCnt = Math.max(1, outList.length);
+        const outSpan = Math.min(ca.w - 56, (outCnt - 1) * 52);
+        const outOff = outCnt === 1 ? 0 : (-outSpan / 2 + (outIdx / (outCnt - 1)) * outSpan);
+
+        const inList = directDownByCallee[calleeId] || [callerId];
+        const inIdx = Math.max(0, inList.indexOf(callerId)), inCnt = Math.max(1, inList.length);
+        const inSpan = Math.min(cb.w - 56, (inCnt - 1) * 46);
+        const inOff = inCnt === 1 ? 0 : (-inSpan / 2 + (inIdx / (inCnt - 1)) * inSpan);
+
+        const baseSx = Math.round(ca.x + ca.w / 2 + outOff);
+        const baseTx = Math.round(cb.x + cb.w / 2 + inOff);
+        const y0 = ca.y + ca.h, y1 = cb.y;
+        const spanY = Math.max(56, y1 - y0);
+
+        if (!isRet) {
+          const sx = baseSx - 10, tx = baseTx - 10;
+          const c1x = sx, c1y = y0 + spanY * 0.42;
+          const c2x = tx, c2y = y1 - spanY * 0.42;
+          d = `M ${sx} ${y0} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${y1}`;
+          // Upper corridor band for CALL pill (cleanly separated from RETURN pill in lower band!)
+          lx = cubicPt(sx, c1x, c2x, tx, 0.30) - (Math.abs(sx - tx) < 30 ? 78 : 0);
+          ly = y0 + Math.round(spanY * 0.28);
+          priority = 2;
+        } else {
+          const sx = baseTx + 10, tx = baseSx + 10;
+          const bow = Math.abs(sx - tx) < 30 ? 22 : 10;
+          const c1x = sx + bow, c1y = y1 - spanY * 0.42;
+          const c2x = tx + bow, c2y = y0 + spanY * 0.42;
+          d = `M ${sx} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${y0}`;
+          // Lower corridor band for RETURN pill
+          lx = cubicPt(sx, c1x, c2x, tx, 0.30) + (Math.abs(sx - tx) < 30 ? 84 : 0);
+          ly = y0 + Math.round(spanY * 0.66);
+          priority = 3;
+        }
+      } else {
+        // Orthogonal rounded gutter lane (100% outside EVERY node bounding box!)
+        const isLeft = info.side === "left";
+        const laneStep = 14;
+        const baseLaneX = isLeft
+          ? Math.max(L.slot2Box.x + 14, L.nodesLeftBound - 24 - info.laneIdx * laneStep)
+          : Math.min(L.slot2Box.x + L.slot2Box.w - 14, L.nodesRightBound + 24 + info.laneIdx * laneStep);
+        const railX = isRet ? (isLeft ? Math.max(L.slot2Box.x + 8, baseLaneX - 5) : Math.min(L.slot2Box.x + L.slot2Box.w - 8, baseLaneX + 5)) : baseLaneX;
+
+        const callerBlocked = hasHorizontalBlocker(callerId, railX);
+        const calleeBlocked = hasHorizontalBlocker(calleeId, railX);
+        const portShift = (info.laneIdx % 4) * 10;
+
+        let pathPts = [];
+        // Departure segment (caller -> railX)
+        if (!callerBlocked) {
+          const depX = isLeft ? ca.x : (ca.x + ca.w);
+          const depY = Math.round(ca.y + 22 + portShift + (isRet ? 6 : 0));
+          pathPts.push({ x: depX, y: depY }, { x: railX, y: depY });
+        } else {
+          const escX = Math.round(ca.x + ca.w * (isLeft ? 0.28 : 0.72) + (isRet ? 6 : -6));
+          const escY = Math.round(ca.y + ca.h + 16 + (info.laneIdx % 3) * 8 + (isRet ? 4 : 0));
+          pathPts.push({ x: escX, y: ca.y + ca.h }, { x: escX, y: escY }, { x: railX, y: escY });
+        }
+
+        // Arrival segment (railX -> callee)
+        if (!calleeBlocked) {
+          const arrX = isLeft ? cb.x : (cb.x + cb.w);
+          const arrY = Math.round(cb.y + (isRet ? 58 : 28) + (info.laneIdx % 2) * 8);
+          pathPts.push({ x: railX, y: arrY }, { x: arrX, y: arrY });
+        } else {
+          const entX = Math.round(cb.x + cb.w * (isLeft ? 0.28 : 0.72) + (isRet ? 6 : -6));
+          const entY = Math.round(cb.y - 18 - (info.laneIdx % 3) * 8 - (isRet ? 4 : 0));
+          pathPts.push({ x: railX, y: entY }, { x: entX, y: entY }, { x: entX, y: cb.y });
+        }
+
+        if (isRet) pathPts.reverse();
+        pts = pathPts;
+        d = pointsToRoundedSvgPath(pathPts, 10);
+
+        // Place compact pill near callee arrival corridor for CALL (or on selected/active RETURN)
+        const isHighlighted = (state.selectedEdgeId === edge.id || state.selectedNodeId === edge.from || state.selectedNodeId === edge.to);
+        if (!isRet) {
+          const targetEnd = pathPts[pathPts.length - 1];
+          lx = isLeft ? (railX + 54) : (railX - 54);
+          ly = targetEnd.y - 16;
+          priority = 4;
+        } else {
+          showPill = isHighlighted;
+          const midPt = pathPts[Math.floor(pathPts.length / 2)];
+          lx = isLeft ? (railX + 56) : (railX - 56);
+          ly = midPt.y;
+          priority = 5;
+        }
+      }
+    } else if (edge.type === "gf_to_sf") {
+      // Route ALL gf_k3 feedback edges cleanly via outermost Right Feedback Gutter (0 card crossings!)
+      const fbIdx = Math.max(0, gfFeedbackEdges.indexOf(edge));
+      const fbBaseX = Math.min(L.slot2Box.x + L.slot2Box.w - 14, L.nodesRightBound + 92 + fbIdx * 13);
+      const depX = Math.round(a.x + a.w * 0.5 + (fbIdx - 2) * 8);
+      const depCorrY = L.slot1Box.y + 40; // safely below SLOT 1 title (y+26) and above GF cards (y+56)!
+      const calleeBlocked = hasHorizontalBlocker(edge.to, fbBaseX);
+      let pathPts = [
+        { x: depX, y: a.y },
+        { x: depX, y: depCorrY },
+        { x: fbBaseX, y: depCorrY },
+      ];
+      if (!calleeBlocked) {
+        const arrY = Math.round(b.y + b.h * 0.54 + (fbIdx % 2) * 8);
+        pathPts.push({ x: fbBaseX, y: arrY }, { x: b.x + b.w, y: arrY });
+      } else {
+        const entX = Math.round(b.x + b.w * 0.72);
+        const entY = findClearHorizontalCorridorY(
+          Math.round(b.y + b.h + 16 + (fbIdx % 3) * 8),
+          entX,
+          fbBaseX,
+          edge.to,
+          1
+        );
+        pathPts.push({ x: fbBaseX, y: entY }, { x: entX, y: entY }, { x: entX, y: b.y + b.h });
+      }
+      pts = pathPts;
+      d = pointsToRoundedSvgPath(pathPts, 10);
+      // Display single clean badge for k3NeedsHotwire on the primary k3_hotwire edge (others keep tooltip!)
+      showPill = (edge.to === "k3_hotwire");
+      lx = fbBaseX - 58;
+      ly = Math.round((L.bus.top + L.bus.bot) / 2);
+      priority = 2;
+    } else if (edge.type === "gf_to_output") {
+      const gIdx = Math.max(0, gfAllIds.indexOf(edge.from)), gCnt = Math.max(1, gfAllIds.length);
+      const portSpan = Math.min(b.w - 64, (gCnt - 1) * 52);
+      const tx = Math.round(bx + (gCnt === 1 ? 0 : (-portSpan / 2 + (gIdx / (gCnt - 1)) * portSpan)));
+      const blocked = hasNodeInVerticalBand(ayBot, byTop, edge.from, edge.to);
+      if (!blocked) {
+        const spanY = Math.max(36, byTop - ayBot);
+        d = `M ${ax} ${ayBot} C ${ax} ${ayBot + spanY * 0.5}, ${tx} ${byTop - spanY * 0.5}, ${tx} ${byTop}`;
+      } else {
+        // Wrapped GF Row 0 -> DualSense Output: route around Row 1 through Slot 1 outer gutter!
+        const isLeft = ax <= centerX;
+        const gLane = isLeft
+          ? Math.max(L.slot1Box.x + 16, L.nodesLeftBound - 24 - gIdx * 12)
+          : Math.min(L.slot1Box.x + L.slot1Box.w - 16, L.nodesRightBound + 24 + gIdx * 12);
+        const corrY1 = ayBot + 22 + (gIdx % 3) * 8;
+        const corrY2 = L.slot1Box.y + L.slot1Box.h + 24 + (gIdx % 3) * 8;
+        pts = [
+          { x: ax, y: ayBot },
+          { x: ax, y: corrY1 },
+          { x: gLane, y: corrY1 },
+          { x: gLane, y: corrY2 },
+          { x: tx, y: corrY2 },
+          { x: tx, y: byTop },
+        ];
+        d = pointsToRoundedSvgPath(pts, 10);
+      }
+      showPill = false;
+    }
+
+    if (d) {
+      edgeResults.push({ edge, d, pts, lx, ly, showPill, priority });
+    }
+  }
+
+  // Deterministic AABB Collision-Free Pill Solver (0 pill-node & 0 pill-pill intersections guaranteed!)
+  const obstacles = buildObstacleList(L);
+  const pillOrder = edgeResults
+    .filter(r => r.showPill && r.lx !== null && r.ly !== null)
+    .sort((u, v) => u.priority - v.priority);
+
+  for (const r of pillOrder) {
+    const txt = compactEdgeLabel(r.edge);
+    const charW = r.edge.type === "loop" ? 7.8 : 6.9;
+    const maxW = r.edge.type === "return" ? 210 : (r.edge.type === "loop" ? 196 : 196);
+    const pw = Math.min(maxW, Math.max(76, Math.ceil(txt.length * charW + 18)));
+    const ph = 20;
+    const placed = findNonOverlappingPillRect(r.lx, r.ly, pw, ph, obstacles, L, 150);
+    if (placed) {
+      r.pill = { cx: placed.cx, cy: placed.cy, w: pw, h: ph, text: txt };
+      obstacles.push({ kind: "pill", id: r.edge.id, x: placed.x - 4, y: placed.y - 4, w: pw + 8, h: ph + 8 });
+    } else {
+      r.pill = null;
+    }
+  }
+
+  return edgeResults;
+}
+
+function applyViewportTransform() {
+  const vp = document.getElementById("cgViewport");
+  if (vp) {
+    vp.setAttribute("transform", `translate(${state.panX.toFixed(1)}, ${state.panY.toFixed(1)}) scale(${state.zoom.toFixed(4)})`);
+  }
 }
 
 function renderSVG() {
   const svg = document.getElementById("callGraphSvg");
+  if (!svg) return;
+  const stage = document.getElementById("svgStage");
+  const rect = stage ? stage.getBoundingClientRect() : { width: 1120, height: 780 };
+  const cw = rect.width >= 120 ? rect.width : 1120;
+  const ch = rect.height >= 120 ? rect.height : 780;
+  const L = computeResponsiveLayout(cw, ch, state.layoutMode);
+
   svg.innerHTML = "";
-  updateViewBox();
 
   const defs = el("defs");
   const markers = [
@@ -2409,97 +3334,90 @@ function renderSVG() {
   }
   svg.appendChild(defs);
 
+  const viewportG = el("g", {
+    id: "cgViewport",
+    transform: `translate(${state.panX.toFixed(1)}, ${state.panY.toFixed(1)}) scale(${state.zoom.toFixed(4)})`,
+  });
+
   const containersG = el("g", { id: "layer-containers" });
 
-  // Explicit SVG Header Control-Flow Legend Banner (Spacious 12.5px Font)
+  // Responsive SVG Header Control-Flow Legend Banner
   const hdrLegG = el("g", { id: "svg-header-legend" });
   hdrLegG.appendChild(el("rect", {
-    x: 34, y: 10, width: 1792, height: 34, rx: 9,
+    x: L.legendBox.x, y: L.legendBox.y, width: L.legendBox.w, height: L.legendBox.h, rx: 9,
     fill: "rgba(15, 23, 42, 0.92)", stroke: "#2b3b5a", "stroke-width": 1.3,
   }));
-  const hdrItems = [
-    [60,  "━━► CALL (yield* ctx.call)", "#38bdf8"],
-    [390, "┈┈► RETURN ({reason} 回傳結果)", "#34d399"],
-    [760, "↺ LOOP (狀態機自循環 + 實時計數)", "#c084fc"],
-    [1150,"╍╍► GF K3 Feedback (k3NeedsHotwire)", "#fbbf24"],
-    [1520,"🛡️ GF 60Hz Enforcement (K2–K6)", "#22d3ee"],
-  ];
-  for (const [hx, htxt, hcol] of hdrItems) {
+  for (const item of L.legendBox.items) {
     hdrLegG.appendChild(el("text", {
-      x: hx, y: 31, fill: hcol, "font-size": "12.5", "font-weight": "700", "font-family": "var(--mono)",
-    }, htxt));
+      x: item.x, y: item.y, fill: item.color, "font-size": "11.8", "font-weight": "700", "font-family": "var(--mono)",
+    }, item.text));
   }
   containersG.appendChild(hdrLegG);
 
-  const slot2Y = HAS_MAIN_LOOP ? 142 : 162;
-  const slot2H = HAS_MAIN_LOOP ? 704 : 580;
-  const busTop = slot2Y + slot2H;
-  const busBot = busTop + 76;
-  const slot1Y = busBot + 6;
-
+  // Slot 2 Container
   containersG.appendChild(el("rect", {
-    x: 34, y: slot2Y, width: 1792, height: slot2H, rx: 16,
+    x: L.slot2Box.x, y: L.slot2Box.y, width: L.slot2Box.w, height: L.slot2Box.h, rx: 16,
     fill: "rgba(17, 24, 39, 0.52)", stroke: "#2b3b5a", "stroke-width": 1.5, "stroke-dasharray": "7 5",
   }));
   containersG.appendChild(el("text", {
-    x: 54, y: slot2Y + 26, fill: "#7dd3fc", "font-size": "13.5", "font-weight": "700", "font-family": "var(--mono)",
-  }, "SLOT 2 · SKILL FSM (SF) — 12 Hot-Reloadable JS Generators · LOOP + CALL/RETURN · 60 Hz · 0% Metal GPU"));
+    x: L.slot2Box.x + 18, y: L.slot2Box.y + 25, fill: "#7dd3fc", "font-size": "13", "font-weight": "700", "font-family": "var(--mono)",
+  }, L.slot2Box.title));
 
-  const tierLabels = HAS_MAIN_LOOP ? [
-    [54, 232, "TIER 0 · OUTER LOOP", "#c084fc"],
-    [54, 388, "TIER 1 · ORCHESTRATOR", "#a78bfa"],
-    [54, 518, "TIER 2 · DOMAIN SKILLS", "#38bdf8"],
-    [54, 724, "TIER 3 · ATOMIC / LEAF SKILLS", "#34d399"],
-  ] : [
-    [54, 258, "TIER 1 · ORCHESTRATOR", "#a78bfa"],
-    [54, 402, "TIER 2 · DOMAIN SKILLS", "#38bdf8"],
-    [54, 618, "TIER 3 · ATOMIC / LEAF SKILLS", "#34d399"],
-  ];
-  for (const [tx, ty, txt, col] of tierLabels) {
-    containersG.appendChild(el("text", {
-      x: tx, y: ty, fill: col, "font-size": "12", "font-weight": "800",
-      "font-family": "var(--mono)", opacity: "0.85",
-    }, txt));
+  for (const sc of L.spineConnectors) {
+    containersG.appendChild(el("path", {
+      d: `M ${sc.x} ${sc.y1} L ${sc.x} ${sc.y2}`,
+      stroke: "#6366f1", "stroke-width": 1.8, "stroke-dasharray": "4 4",
+      "marker-end": "url(#arrow-pipe)", opacity: "0.62",
+    }));
   }
 
-  const gfRuleIds = GRAPH_DATA.nodes.filter(n => n.kind === "gf").map(n => n.ruleId);
-  const gfRangeTxt = gfRuleIds.length >= 2 ? `${gfRuleIds[0]}–${gfRuleIds[gfRuleIds.length - 1]}` : gfRuleIds.join(",");
+  if (L.idleShelfBox) {
+    containersG.appendChild(el("rect", {
+      x: L.idleShelfBox.x, y: L.idleShelfBox.y, width: L.idleShelfBox.w, height: L.idleShelfBox.h, rx: 12,
+      fill: "rgba(9, 13, 22, 0.62)", stroke: "#334155", "stroke-width": 1.2, "stroke-dasharray": "5 4",
+    }));
+    containersG.appendChild(el("text", {
+      x: L.idleShelfBox.x + 14, y: L.idleShelfBox.y + 20, fill: "#94a3b8",
+      "font-size": "11", "font-weight": "700", "font-family": "var(--mono)",
+    }, `📦 待命技能架 · IDLE SFs (${L.idleShelfBox.count}) — 點擊任一節點展開檢視 / 編輯`));
+  }
+
+  // 60 Hz Enforcement Bus
   const busG = el("g", { class: "svg-edge-group", "data-edge-bus": "sf_to_gf" });
   busG.appendChild(el("path", {
-    d: `M 930 ${busTop} L 930 ${busBot}`,
+    d: `M ${L.bus.x} ${L.bus.top} L ${L.bus.x} ${L.bus.bot}`,
     stroke: "#94a3b8", "stroke-width": 2.8, "marker-end": "url(#arrow-pipe)",
     class: "svg-edge-path",
   }));
-  busG.appendChild(el("path", { d: `M 930 ${busTop} L 930 ${busBot}`, class: "svg-edge-hit" }));
+  busG.appendChild(el("path", { d: `M ${L.bus.x} ${L.bus.top} L ${L.bus.x} ${L.bus.bot}`, class: "svg-edge-hit" }));
   busG.appendChild(el("rect", {
-    x: 660, y: busTop + 22, width: 540, height: 28, rx: 14,
+    x: L.bus.x - L.bus.pillW / 2, y: L.bus.top + 27, width: L.bus.pillW, height: 28, rx: 14,
     fill: "#111827", stroke: "#475569", "stroke-width": 1.4,
   }));
   busG.appendChild(el("text", {
-    x: 930, y: busTop + 40, "text-anchor": "middle", fill: "#e2e8f0",
-    "font-size": "12.2", "font-family": "var(--mono)", "font-weight": "700",
-  }, `🛡️ 60 Hz Enforcement Bus · ALL ${GRAPH_DATA.summary.skillCount} SF → checkStaticGuards (${gfRangeTxt})`));
+    x: L.bus.x, y: L.bus.top + 45, "text-anchor": "middle", fill: "#e2e8f0",
+    "font-size": "11.6", "font-family": "var(--mono)", "font-weight": "700",
+  }, L.bus.text));
   busG.addEventListener("click", (ev) => {
     ev.stopPropagation();
     selectEdge("__sf_to_gf_bus__");
   });
   containersG.appendChild(busG);
 
+  // Slot 1 Container
   containersG.appendChild(el("rect", {
-    x: 54, y: slot1Y, width: 1736, height: 180, rx: 16,
+    x: L.slot1Box.x, y: L.slot1Box.y, width: L.slot1Box.w, height: L.slot1Box.h, rx: 16,
     fill: "rgba(46, 21, 25, 0.25)", stroke: "#7f2b35", "stroke-width": 1.6,
   }));
   containersG.appendChild(el("text", {
-    x: 76, y: slot1Y + 28, fill: "#fca5a5", "font-size": "13.5", "font-weight": "700", "font-family": "var(--mono)",
-  }, `SLOT 1 · GUARD FSM (GF) ENVELOPE (${gfRangeTxt}) — Immutable static_guards.js + 9-Stage Hard Action Masks`));
-  svg.appendChild(containersG);
+    x: L.slot1Box.x + 18, y: L.slot1Box.y + 25, fill: "#fca5a5", "font-size": "13", "font-weight": "700", "font-family": "var(--mono)",
+  }, L.slot1Box.title));
+  viewportG.appendChild(containersG);
 
   const edgesG = el("g", { id: "layer-edges" });
-  for (const edge of GRAPH_DATA.edges) {
-    if (edge.type === "sf_to_gf") continue;
-    const geom = buildEdgePath(edge);
-    if (!geom) continue;
-
+  const computedEdges = buildAllEdgeGeometries(L);
+  for (const geom of computedEdges) {
+    const edge = geom.edge;
     const g = el("g", {
       class: "svg-edge-group",
       "data-edge-id": edge.id,
@@ -2507,28 +3425,29 @@ function renderSVG() {
       "data-to": edge.to,
       "data-type": edge.type,
     });
+    g.appendChild(el("title", {}, `${edge.from} → ${edge.to}: ${edge.label}${edge.condition ? " (" + edge.condition + ")" : ""}`));
 
     let stroke = "#38bdf8";
     let pillBg = "#0d1628";
-    let width = 2.4;
+    let width = 2.3;
     let dash = "";
     let markerEnd = "url(#arrow-call)";
-    let opacity = "0.94";
+    let opacity = "0.93";
 
     if (edge.type === "pipeline") {
-      stroke = "#94a3b8"; width = 2.4; markerEnd = "url(#arrow-pipe)";
+      stroke = "#94a3b8"; width = 2.35; markerEnd = "url(#arrow-pipe)";
     } else if (edge.type === "loop") {
-      stroke = "#c084fc"; pillBg = "#1b1230"; width = 2.6; markerEnd = "url(#arrow-loop)"; opacity = "0.98";
+      stroke = "#c084fc"; pillBg = "#1b1230"; width = 2.4; markerEnd = "url(#arrow-loop)"; opacity = "0.98";
     } else if (edge.type === "return") {
-      stroke = "#34d399"; pillBg = "#09221c"; width = 2.05; dash = "6 4"; markerEnd = "url(#arrow-ret)"; opacity = "0.90";
+      stroke = "#34d399"; pillBg = "#09221c"; width = 1.9; dash = "6 4"; markerEnd = "url(#arrow-ret)"; opacity = "0.88";
     } else if (edge.type === "gf_to_sf") {
-      stroke = "#fbbf24"; pillBg = "#241b0c"; width = 2.1; dash = "7 4.5"; markerEnd = "url(#arrow-fb)"; opacity = "0.88";
+      stroke = "#fbbf24"; pillBg = "#241b0c"; width = 1.95; dash = "7 4.5"; markerEnd = "url(#arrow-fb)"; opacity = "0.85";
     } else if (edge.type === "gf_to_output") {
       const srcNode = nodeById[edge.from];
       const isStop = srcNode && srcNode.action === "emergency_stop";
       const isMask = srcNode && srcNode.action === "action_mask";
       stroke = isStop ? "#f87171" : (isMask ? "#22d3ee" : "#34d399");
-      width = isMask ? 2.5 : 2.0;
+      width = isMask ? 2.4 : 1.9;
       dash = isStop ? "5 3.5" : "";
       markerEnd = isStop ? "url(#arrow-stop)" : (isMask ? "url(#arrow-mask)" : "url(#arrow-pass)");
     }
@@ -2542,22 +3461,19 @@ function renderSVG() {
     g.appendChild(el("path", pathAttrs));
     g.appendChild(el("path", { d: geom.d, class: "svg-edge-hit" }));
 
-    if (geom.lx !== null && geom.ly !== null && edge.type !== "gf_to_output") {
-      const txt = edge.label;
-      const charW = edge.type === "loop" ? 8.8 : 7.3;
-      const maxW = edge.type === "return" ? 286 : (edge.type === "loop" ? 282 : 252);
-      const pillW = Math.min(maxW, Math.max(88, txt.length * charW + 18));
+    if (geom.pill) {
+      const p = geom.pill;
       g.appendChild(el("rect", {
-        x: geom.lx - pillW / 2, y: geom.ly - 11.5, width: pillW, height: 23, rx: 11.5,
-        fill: pillBg, stroke: stroke, "stroke-width": edge.type === "loop" ? 1.4 : 1.1, opacity: "0.96",
+        x: (p.cx - p.w / 2).toFixed(1), y: (p.cy - p.h / 2).toFixed(1), width: p.w, height: p.h, rx: 10,
+        fill: pillBg, stroke: stroke, "stroke-width": edge.type === "loop" ? 1.3 : 1.05, opacity: "0.96",
         class: "edge-label-box",
       }));
       g.appendChild(el("text", {
-        x: geom.lx, y: geom.ly + 4.2, "text-anchor": "middle",
-        fill: stroke, "font-size": edge.type === "return" ? "11.5" : "12",
+        x: p.cx.toFixed(1), y: (p.cy + 3.6).toFixed(1), "text-anchor": "middle",
+        fill: stroke, "font-size": edge.type === "return" ? "10.6" : "11.0",
         "font-family": "var(--mono)", "font-weight": "700",
-        class: "edge-label-text", "data-base-label": txt,
-      }, txt));
+        class: "edge-label-text", "data-base-label": p.text,
+      }, p.text));
     }
 
     g.addEventListener("click", (ev) => {
@@ -2566,34 +3482,60 @@ function renderSVG() {
     });
     edgesG.appendChild(g);
   }
-  svg.appendChild(edgesG);
+  viewportG.appendChild(edgesG);
 
   const nodesG = el("g", { id: "layer-nodes" });
+  // Render Tier Headers above edges with crisp dark backdrop pills so edges never obscure header text
+  for (const th of L.tierHeaders) {
+    const thW = Math.max(136, Math.ceil(th.text.length * 7.6 + 16));
+    nodesG.appendChild(el("rect", {
+      x: th.x - 6, y: th.y - 13, width: thW, height: 18, rx: 5,
+      fill: "rgba(11, 15, 23, 0.90)", stroke: "rgba(56, 189, 248, 0.22)", "stroke-width": 0.9,
+    }));
+    nodesG.appendChild(el("text", {
+      x: th.x, y: th.y, fill: th.color, "font-size": "11.2", "font-weight": "800",
+      "font-family": "var(--mono)", opacity: "0.96",
+    }, th.text));
+  }
   for (const node of GRAPH_DATA.nodes) {
     const pos = NODE_LAYOUT[node.id];
     if (!pos) continue;
     const c = nodeColors(node);
+    const isCompact = Boolean(pos.compact);
     const g = el("g", {
       class: "svg-node",
       "data-node-id": node.id,
       transform: `translate(${pos.x}, ${pos.y})`,
+      opacity: isCompact ? "0.84" : "1",
     });
 
     g.appendChild(el("rect", {
-      x: 0, y: 0, width: pos.w, height: pos.h, rx: 12,
-      fill: c.fill, stroke: c.stroke, "stroke-width": 1.9, class: "node-box",
+      x: 0, y: 0, width: pos.w, height: pos.h, rx: isCompact ? 9 : 12,
+      fill: c.fill, stroke: c.stroke, "stroke-width": isCompact ? 1.5 : 1.9, class: "node-box",
     }));
     g.appendChild(el("rect", {
-      x: 1, y: 1, width: pos.w - 2, height: 4.5, rx: 2, fill: c.stroke, opacity: "0.88",
+      x: 1, y: 1, width: pos.w - 2, height: isCompact ? 3.5 : 4.5, rx: 2, fill: c.stroke, opacity: "0.88",
     }));
+
+    const maxTextW = Math.max(96, pos.w - 24);
+    const fittedTitleSz = Math.floor((maxTextW / Math.max(8, node.label.length * 0.62)) * 10) / 10;
+    const titleFontSize = isCompact
+      ? clampNum(fittedTitleSz, 10.5, 12.6)
+      : clampNum(fittedTitleSz, 11.2, node.kind === "io" ? 15.4 : 14.8);
+
+    const tagY = node.kind === "io" ? 20 : 21;
+    const titleY = isCompact ? 25 : (node.kind === "io" ? 44 : 48);
+    const subY = isCompact ? (pos.h - 10) : (node.kind === "io" ? (pos.h - 12) : (pos.h - 13));
+
+    if (!isCompact) {
+      g.appendChild(el("text", {
+        x: 12, y: tagY, fill: c.accent, "font-size": "10.2", "font-weight": "700",
+        "font-family": "var(--mono)", opacity: "0.94",
+      }, c.tag));
+    }
     g.appendChild(el("text", {
-      x: 13, y: 24, fill: c.accent, "font-size": "11", "font-weight": "700",
-      "font-family": "var(--mono)", opacity: "0.94",
-    }, c.tag));
-    const titleFontSize = node.kind === "io" ? "16.5" : (pos.w >= 320 ? "16" : (node.label.length >= 20 ? "13.8" : "15"));
-    g.appendChild(el("text", {
-      x: 13, y: 49, fill: "#f8fafc",
-      "font-size": titleFontSize,
+      x: 12, y: titleY, fill: "#f8fafc",
+      "font-size": String(titleFontSize),
       "font-weight": "800", "font-family": "var(--mono)",
     }, node.label));
 
@@ -2601,42 +3543,43 @@ function renderSVG() {
     if (node.kind === "sf") {
       const fBase = node.file.split("/").pop();
       const tCount = (node.toggles || []).length;
-      const editableTag = NODE_PARAM_SPECS[node.id] ? " · 🎛️" : "";
-      sub = `${fBase}:${node.line}${tCount ? ` · ${tCount}t` : ""}${editableTag}`;
+      const editableTag = (!isCompact && NODE_PARAM_SPECS[node.id]) ? " · 🎛️" : "";
+      sub = `${fBase}:${node.line}${(!isCompact && tCount) ? ` · ${tCount}t` : ""}${editableTag}`;
     } else if (node.kind === "gf") {
-      if (node.action === "action_mask") {
-        sub = `static_guards.js:${node.line} · 60 Hz 9-Stage 遮罩`;
-      } else {
-        sub = `static_guards.js:${node.line} · >=${node.thresholdSec}s`;
-      }
+      sub = node.action === "action_mask"
+        ? `static_guards.js:${node.line} · 9-Stage`
+        : `static_guards.js:${node.line} · >=${node.thresholdSec}s`;
     } else if (node.id === "obs_input") {
-      sub = "s1 · corridorDepth9 · corridorRoad9 · minimapGPS · mlAct";
+      sub = pos.w >= 340 ? "s1 · corridorDepth9 · corridorRoad9 · minimapGPS · mlAct" : "s1 · corridor9 · minimapGPS · mlAct";
     } else {
-      sub = "lx · ly · rx · ry · r2 · l2 · buttons · stage · emergencyStop";
+      sub = pos.w >= 340 ? "lx · ly · rx · ry · r2 · l2 · buttons · stage · eStop" : "axes · buttons · K6 stage · eStop";
     }
+    const maxSubChars = Math.max(18, Math.floor((pos.w - 24) / 6.3));
+    if (sub.length > maxSubChars) sub = sub.slice(0, maxSubChars - 1) + "…";
+
     g.appendChild(el("text", {
-      x: 13, y: pos.h - 12, fill: "#94a3b8", "font-size": "11.2", "font-family": "var(--mono)",
+      x: 12, y: subY, fill: "#94a3b8", "font-size": isCompact ? "9.8" : "10.5", "font-family": "var(--mono)",
     }, sub));
 
     const countBadge = el("g", { class: "count-pill", visibility: "hidden" });
     countBadge.appendChild(el("rect", {
-      x: pos.w - 122, y: 8, width: 54, height: 19, rx: 9,
+      x: pos.w - (isCompact ? 56 : 116), y: 7, width: 50, height: 18, rx: 9,
       fill: "#1e1636", stroke: "#c084fc", "stroke-width": 1.1,
     }));
     countBadge.appendChild(el("text", {
-      x: pos.w - 95, y: 21, "text-anchor": "middle", fill: "#e9d5ff",
-      "font-size": "10.2", "font-weight": "800", "font-family": "var(--mono)",
+      x: pos.w - (isCompact ? 31 : 91), y: 19.5, "text-anchor": "middle", fill: "#e9d5ff",
+      "font-size": "9.8", "font-weight": "800", "font-family": "var(--mono)",
       class: "count-pill-text",
     }, "×0"));
     g.appendChild(countBadge);
 
     const liveBadge = el("g", { class: "live-pill", visibility: "hidden" });
     liveBadge.appendChild(el("rect", {
-      x: pos.w - 62, y: 8, width: 54, height: 19, rx: 9, fill: "#16a34a",
+      x: pos.w - 60, y: 7, width: 52, height: 18, rx: 9, fill: "#16a34a",
     }));
     liveBadge.appendChild(el("text", {
-      x: pos.w - 35, y: 21, "text-anchor": "middle", fill: "#ffffff",
-      "font-size": "10.2", "font-weight": "800", "font-family": "var(--mono)",
+      x: pos.w - 34, y: 19.5, "text-anchor": "middle", fill: "#ffffff",
+      "font-size": "9.8", "font-weight": "800", "font-family": "var(--mono)",
     }, "ACTIVE"));
     g.appendChild(liveBadge);
 
@@ -2646,9 +3589,9 @@ function renderSVG() {
     });
     nodesG.appendChild(g);
   }
-  svg.appendChild(nodesG);
+  viewportG.appendChild(nodesG);
+  svg.appendChild(viewportG);
 
-  svg.addEventListener("click", () => clearSelection());
   applyVisualStates();
 }
 
@@ -2666,7 +3609,8 @@ function selectNode(nodeId) {
   } else if (nodeById[nodeId] && nodeById[nodeId].kind === "gf") {
     state.editorTab = "conditions";
   }
-  applyVisualStates();
+  if (state.layoutMode === "focus") renderSVG();
+  else applyVisualStates();
   renderInspector();
 }
 
@@ -2674,7 +3618,8 @@ function selectEdge(edgeId) {
   state.selectedEdgeId = edgeId;
   state.selectedNodeId = null;
   state.selectedToggle = null;
-  applyVisualStates();
+  if (state.layoutMode === "focus") renderSVG();
+  else applyVisualStates();
   renderInspector();
 }
 
@@ -2690,7 +3635,8 @@ function clearSelection() {
   state.selectedNodeId = null;
   state.selectedEdgeId = null;
   state.selectedToggle = null;
-  applyVisualStates();
+  if (state.layoutMode === "focus") renderSVG();
+  else applyVisualStates();
   renderInspector();
 }
 
@@ -3902,7 +4848,18 @@ async function pollOnce() {
       state.liveError = "";
       pollV3CorridorTelemetry();
       updateLiveBadge();
-      applyVisualStates();
+      if (state.layoutMode === "focus") {
+        const nextSig = getActiveFocusStack().join(">");
+        if (nextSig !== state.lastFocusSig) {
+          state.lastFocusSig = nextSig;
+          renderSVG();
+          if (state.zoomMode === "fit") fitToContainer();
+        } else {
+          applyVisualStates();
+        }
+      } else {
+        applyVisualStates();
+      }
       if (!state.selectedNodeId && !state.selectedEdgeId) renderInspector();
       return;
     } catch (err) {
@@ -3941,31 +4898,58 @@ function toggleLivePoll() {
   }
 }
 
-function updateViewBox() {
-  const svg = document.getElementById("callGraphSvg");
-  svg.setAttribute("viewBox", `${state.vb.x} ${state.vb.y} ${state.vb.w} ${state.vb.h}`);
-}
-
 function highlightZoomPreset(tag) {
   document.querySelectorAll(".zoom-btn[data-zpct]").forEach(b => {
     b.classList.toggle("active", b.getAttribute("data-zpct") === String(tag));
   });
 }
 
+function fitToContainer() {
+  const stage = document.getElementById("svgStage");
+  const rect = stage ? stage.getBoundingClientRect() : { width: 1120, height: 780 };
+  const cw = Math.max(320, rect.width || 1120);
+  const ch = Math.max(260, rect.height || 780);
+  const sidePad = 14;
+  const topPad = 12;
+  const bottomPad = 14;
+  const availW = Math.max(220, cw - sidePad * 2);
+  const availH = Math.max(180, ch - topPad - bottomPad);
+  const lw = Math.max(320, CURRENT_LAYOUT.layoutW);
+  const lh = Math.max(320, CURRENT_LAYOUT.layoutH);
+  const fitZoom = clampNum(Math.min(availW / lw, availH / lh), 0.12, 1.35);
+  state.zoom = fitZoom;
+  state.panX = Math.round((cw - lw * fitZoom) / 2);
+  state.panY = Math.round(topPad + (availH - lh * fitZoom) / 2);
+  state.zoomMode = "fit";
+  highlightZoomPreset("fit");
+  applyViewportTransform();
+}
+
+function setLayoutMode(mode) {
+  if (!["adaptive", "spine", "focus"].includes(mode)) return;
+  state.layoutMode = mode;
+  state.lastFocusSig = getActiveFocusStack().join(">");
+  document.querySelectorAll(".layout-pill[data-layout-mode]").forEach(b => {
+    b.classList.toggle("active", b.getAttribute("data-layout-mode") === mode);
+  });
+  renderSVG();
+  fitToContainer();
+}
+
 function setZoomPreset(mode) {
-  if (mode === "fit" || mode === "100") {
-    state.vb = { x: 0, y: 0, w: SVG_W, h: SVG_H };
-    highlightZoomPreset(mode);
-    updateViewBox();
+  if (mode === "fit") {
+    fitToContainer();
     return;
   }
+  const stage = document.getElementById("svgStage");
+  const rect = stage ? stage.getBoundingClientRect() : { width: 1120, height: 780 };
+  const cw = Math.max(320, rect.width || 1120);
+  const ch = Math.max(260, rect.height || 780);
   const pct = Number(mode) || 100;
-  const scale = 100 / pct;
-  const nw = Math.round(SVG_W * scale);
-  const nh = Math.round(SVG_H * scale);
-  // Center around active call stack leaf/orchestrator or Slot 2 center for effortless debugging!
-  let focusX = SVG_W / 2;
-  let focusY = SVG_H * 0.44;
+  const nextZoom = clampNum(pct / 100, 0.30, 2.60);
+
+  let focusX = CURRENT_LAYOUT.layoutW / 2;
+  let focusY = CURRENT_LAYOUT.layoutH * 0.38;
   if (state.selectedNodeId && NODE_LAYOUT[state.selectedNodeId]) {
     const p = NODE_LAYOUT[state.selectedNodeId];
     focusX = p.x + p.w / 2;
@@ -3977,25 +4961,30 @@ function setZoomPreset(mode) {
       focusY = NODE_LAYOUT[leaf].y + NODE_LAYOUT[leaf].h / 2;
     }
   }
-  state.vb = {
-    x: Math.max(-120, Math.min(SVG_W - nw + 120, focusX - nw / 2)),
-    y: Math.max(-60, Math.min(SVG_H - nh + 80, focusY - nh / 2)),
-    w: nw,
-    h: nh,
-  };
+  state.zoom = nextZoom;
+  state.panX = Math.round(cw / 2 - focusX * nextZoom);
+  state.panY = (pct === 100 && !state.selectedNodeId)
+    ? 14
+    : Math.round((ch - 48) / 2 - focusY * nextZoom);
+  state.zoomMode = String(pct);
   highlightZoomPreset(String(pct));
-  updateViewBox();
+  applyViewportTransform();
 }
 
-function zoomBy(factor) {
-  const cx = state.vb.x + state.vb.w / 2;
-  const cy = state.vb.y + state.vb.h / 2;
-  const nw = Math.min(3000, Math.max(580, state.vb.w * factor));
-  const nh = Math.min(2200, Math.max(400, state.vb.h * factor));
-  state.vb.w = nw; state.vb.h = nh;
-  state.vb.x = cx - nw / 2; state.vb.y = cy - nh / 2;
+function zoomAroundPoint(factor, clientX, clientY) {
+  const stage = document.getElementById("svgStage");
+  const rect = stage ? stage.getBoundingClientRect() : { left: 0, top: 0, width: 1120, height: 780 };
+  const mx = (typeof clientX === "number") ? (clientX - rect.left) : (rect.width / 2);
+  const my = (typeof clientY === "number") ? (clientY - rect.top) : ((rect.height - 48) / 2);
+  const worldX = (mx - state.panX) / state.zoom;
+  const worldY = (my - state.panY) / state.zoom;
+  const nextZoom = clampNum(state.zoom * factor, 0.12, 2.65);
+  state.panX = mx - worldX * nextZoom;
+  state.panY = my - worldY * nextZoom;
+  state.zoom = nextZoom;
+  state.zoomMode = "free";
   highlightZoomPreset("");
-  updateViewBox();
+  applyViewportTransform();
 }
 
 function toggleInspectorCollapsed(forceOpen) {
@@ -4013,35 +5002,160 @@ function toggleInspectorCollapsed(forceOpen) {
     fsBtn.textContent = nextCollapsed ? "✕ 還原側欄" : "⛶ 全螢幕";
     fsBtn.classList.toggle("active", nextCollapsed);
   }
+  requestAnimationFrame(() => {
+    renderSVG();
+    if (state.zoomMode === "fit") fitToContainer();
+  });
 }
 
-function setupPanZoom() {
-  const pane = document.getElementById("canvasPane");
-  pane.addEventListener("wheel", (ev) => {
+function isInteractiveOverlayTarget(target) {
+  if (!target || !target.closest) return false;
+  return Boolean(
+    target.closest(".svg-node")
+    || target.closest(".svg-edge-group")
+    || target.closest(".zoom-bar")
+    || target.closest(".corridor-hud")
+    || target.closest(".debug-ticker")
+    || target.closest(".cg-toolbar")
+  );
+}
+
+function setupPanZoomAndResize() {
+  const stage = document.getElementById("svgStage");
+  const DRAG_THRESHOLD_PX = 4;
+
+  stage.addEventListener("wheel", (ev) => {
+    if (ev.target.closest(".corridor-hud") || ev.target.closest(".debug-ticker")) return;
     ev.preventDefault();
-    zoomBy(ev.deltaY > 0 ? 1.1 : 0.91);
+    zoomAroundPoint(ev.deltaY > 0 ? 0.90 : 1.11, ev.clientX, ev.clientY);
   }, { passive: false });
-  pane.addEventListener("mousedown", (ev) => {
-    if (ev.target.closest(".svg-node") || ev.target.closest(".svg-edge-group") || ev.target.closest(".zoom-bar") || ev.target.closest(".corridor-hud") || ev.target.closest(".debug-ticker")) return;
-    state.dragging = true;
-    pane.classList.add("dragging");
-    state.dragStart = { x: ev.clientX, y: ev.clientY, vbx: state.vb.x, vby: state.vb.y };
+
+  stage.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0 || isInteractiveOverlayTarget(ev.target)) return;
+    state.dragSession = {
+      active: true,
+      moved: false,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      startPanX: state.panX,
+      startPanY: state.panY,
+    };
   });
+
   window.addEventListener("mousemove", (ev) => {
-    if (!state.dragging) return;
-    const rect = pane.getBoundingClientRect();
-    const dx = (ev.clientX - state.dragStart.x) * (state.vb.w / rect.width);
-    const dy = (ev.clientY - state.dragStart.y) * (state.vb.h / rect.height);
-    state.vb.x = state.dragStart.vbx - dx;
-    state.vb.y = state.dragStart.vby - dy;
-    updateViewBox();
+    if (!state.dragSession.active) return;
+    const dx = ev.clientX - state.dragSession.startX;
+    const dy = ev.clientY - state.dragSession.startY;
+    if (!state.dragSession.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+    state.dragSession.moved = true;
+    state.dragging = true;
+    stage.classList.add("dragging");
+    state.panX = state.dragSession.startPanX + dx;
+    state.panY = state.dragSession.startPanY + dy;
+    state.zoomMode = "free";
+    highlightZoomPreset("");
+    applyViewportTransform();
   });
+
   window.addEventListener("mouseup", () => {
+    if (!state.dragSession.active) return;
+    if (state.dragSession.moved) {
+      state.suppressBgClick = true;
+      setTimeout(() => { state.suppressBgClick = false; }, 60);
+    }
+    state.dragSession.active = false;
     state.dragging = false;
-    pane.classList.remove("dragging");
+    stage.classList.remove("dragging");
   });
-  document.getElementById("zoomInBtn").addEventListener("click", () => zoomBy(0.82));
-  document.getElementById("zoomOutBtn").addEventListener("click", () => zoomBy(1.20));
+
+  // Single-finger touch pan support with 4px threshold
+  stage.addEventListener("touchstart", (ev) => {
+    if (ev.touches.length !== 1 || isInteractiveOverlayTarget(ev.target)) return;
+    const t = ev.touches[0];
+    state.dragSession = {
+      active: true,
+      moved: false,
+      startX: t.clientX,
+      startY: t.clientY,
+      startPanX: state.panX,
+      startPanY: state.panY,
+    };
+  }, { passive: true });
+
+  stage.addEventListener("touchmove", (ev) => {
+    if (!state.dragSession.active || ev.touches.length !== 1) return;
+    const t = ev.touches[0];
+    const dx = t.clientX - state.dragSession.startX;
+    const dy = t.clientY - state.dragSession.startY;
+    if (!state.dragSession.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+    ev.preventDefault();
+    state.dragSession.moved = true;
+    state.panX = state.dragSession.startPanX + dx;
+    state.panY = state.dragSession.startPanY + dy;
+    state.zoomMode = "free";
+    highlightZoomPreset("");
+    applyViewportTransform();
+  }, { passive: false });
+
+  stage.addEventListener("touchend", () => {
+    state.dragSession.active = false;
+    state.dragging = false;
+    stage.classList.remove("dragging");
+  });
+
+  // Click empty background clears selection (unless just finished dragging >= 4px)
+  stage.addEventListener("click", (ev) => {
+    if (state.suppressBgClick) {
+      state.suppressBgClick = false;
+      return;
+    }
+    if (isInteractiveOverlayTarget(ev.target)) return;
+    clearSelection();
+  });
+
+  // Double-click empty background auto-fits to current container size
+  stage.addEventListener("dblclick", (ev) => {
+    if (isInteractiveOverlayTarget(ev.target)) return;
+    ev.preventDefault();
+    fitToContainer();
+  });
+
+  // Layout mode switcher pill bar
+  document.querySelectorAll(".layout-pill[data-layout-mode]").forEach(btn => {
+    btn.addEventListener("click", () => setLayoutMode(btn.getAttribute("data-layout-mode")));
+  });
+
+  // Responsive ResizeObserver on graph viewport
+  let lastObsW = 0, lastObsH = 0, resizeRaf = 0;
+  const onViewportResize = (w, h) => {
+    if (w < 120 || h < 120) return;
+    const widthChanged = Math.abs(w - lastObsW) >= 4;
+    const heightChanged = Math.abs(h - lastObsH) >= 4;
+    if (!widthChanged && !heightChanged) return;
+    lastObsW = w;
+    lastObsH = h;
+    if (widthChanged) renderSVG();
+    if (state.zoomMode === "fit") fitToContainer();
+    else applyViewportTransform();
+  };
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cr = entry.contentRect;
+        if (resizeRaf) cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => onViewportResize(Math.round(cr.width), Math.round(cr.height)));
+      }
+    });
+    ro.observe(stage);
+  } else {
+    window.addEventListener("resize", () => {
+      const r = stage.getBoundingClientRect();
+      onViewportResize(Math.round(r.width), Math.round(r.height));
+    });
+  }
+
+  document.getElementById("zoomInBtn").addEventListener("click", () => zoomAroundPoint(1.18));
+  document.getElementById("zoomOutBtn").addEventListener("click", () => zoomAroundPoint(0.84));
   document.getElementById("zoomFitBtn").addEventListener("click", () => setZoomPreset("fit"));
   document.getElementById("zoom100Btn").addEventListener("click", () => setZoomPreset("100"));
   document.getElementById("zoom130Btn").addEventListener("click", () => setZoomPreset("130"));
@@ -4060,12 +5174,22 @@ document.getElementById("resetDefaultBtn").addEventListener("click", resetOverri
 
 renderHeaderStats();
 renderSVG();
+fitToContainer();
 renderInspector();
-setupPanZoom();
+setupPanZoomAndResize();
 if (IS_SAME_ORIGIN_API) {
   loadFromLiveServer();
 }
-if (new URLSearchParams(window.location.search).get("autolive") === "1" && !state.livePolling) {
+const _initParams = new URLSearchParams(window.location.search);
+if (_initParams.get("node") && nodeById[_initParams.get("node")]) {
+  selectNode(_initParams.get("node"));
+}
+window.addEventListener("message", (ev) => {
+  if (ev && ev.data && ev.data.type === "selectFsmNode" && nodeById[ev.data.nodeId]) {
+    selectNode(ev.data.nodeId);
+  }
+});
+if (_initParams.get("autolive") === "1" && !state.livePolling) {
   toggleLivePoll();
 }
 </script>
@@ -4112,9 +5236,9 @@ def run_self_test(
     }
     sf_nodes = [n for n in graph["nodes"] if n.get("kind") == "sf"]
     actual_skills = {n["id"] for n in sf_nodes}
-    if len(sf_nodes) != len(expected_skills) or actual_skills != expected_skills:
+    if not expected_skills.issubset(actual_skills):
         errors.append(
-            f"Expected {len(expected_skills)} skills {sorted(expected_skills)}, got {len(sf_nodes)} {sorted(actual_skills)}"
+            f"Missing core expected skills {sorted(expected_skills - actual_skills)} (got {len(sf_nodes)} skills)"
         )
     for n in sf_nodes:
         if n.get("tier") not in ("orchestrator", "domain", "atomic"):
@@ -4195,8 +5319,8 @@ def run_self_test(
             errors.append(f"Return edge {dst} -> {src} missing outcomes/label metadata")
 
     sf_gf_sources = {e["from"] for e in graph["edges"] if e.get("type") == "sf_to_gf"}
-    if sf_gf_sources != expected_skills:
-        errors.append(f"SF->GF enforcement missing skills: {sorted(expected_skills - sf_gf_sources)}")
+    if sf_gf_sources != actual_skills:
+        errors.append(f"SF->GF enforcement missing skills: {sorted(actual_skills - sf_gf_sources)}")
 
     gf_sf_targets = {e["to"] for e in graph["edges"] if e.get("type") == "gf_to_sf" and e.get("from") == "gf_k3"}
     for must_target in ("steal_and_sell_car", "steal_car", "k3_hotwire"):
@@ -4222,9 +5346,18 @@ def run_self_test(
 
     if re.search(r"https?://(cdn\.|unpkg\.|cdnjs\.|fonts\.googleapis\.com)", html, re.IGNORECASE):
         errors.append("HTML viewer contains forbidden external CDN URL")
+    if 'viewBox="0 0 1860' in html or "const SVG_W = 1860" in html:
+        errors.append("HTML viewer still contains legacy static 1860px single-row layout")
     for required_token in (
         '<svg id="callGraphSvg"',
         "svg-header-legend",
+        "📐 自適應階層",
+        "🧬 縱向脊柱",
+        "🎯 聚焦執行中",
+        "ResizeObserver",
+        "panX",
+        "panY",
+        "maxCols",
         "━━► CALL",
         "┈┈► RETURN",
         "↺ LOOP",
@@ -4258,6 +5391,107 @@ def run_self_test(
         not artifact_path.is_file() or artifact_path.read_bytes() != html_path.read_bytes()
     ):
         errors.append(f"Artifact HTML copy missing or not byte-identical: {artifact_path}")
+
+    # Strict deterministic geometry overlap check via Node.js across ALL modes & viewports
+    node_bin = shutil.which("node")
+    if node_bin:
+        geom_js = r"""
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const mData = html.match(/const GRAPH_DATA = (\{[\s\S]*?\});\n/);
+if (!mData) throw new Error("GRAPH_DATA missing");
+const GRAPH_DATA = JSON.parse(mData[1]);
+const mFn = html.match(/const HAS_MAIN_LOOP =[\s\S]*?(?=function applyViewportTransform)/);
+if (!mFn) throw new Error("Layout engine section missing");
+const document = { getElementById: () => null };
+const window = { location: { protocol: "http:", port: "8766", origin: "http://127.0.0.1:8766" } };
+const ALL_STAGES = ["driving","on_foot","door_prompt_triangle","qte_lockpick","qte_mash_circle","qte_mash_square","switch_seat","map_waypoint","sell_car_menu"];
+function normalizeOverrides(x) { return x || {version:1,nodeParams:{},stageMasks:{},customConditions:[]}; }
+eval(mFn[0] + `
+function segHitsRect(p1, p2, r) {
+  const rx1 = r.x + 3, ry1 = r.y + 3, rx2 = r.x + r.w - 3, ry2 = r.y + r.h - 3;
+  for (let s = 1; s < 20; s++) {
+    const t = s / 20;
+    const x = p1.x + (p2.x - p1.x) * t;
+    const y = p1.y + (p2.y - p1.y) * t;
+    if (x > rx1 && x < rx2 && y > ry1 && y < ry2) return true;
+  }
+  return false;
+}
+const fails = [];
+for (const mode of ["adaptive", "spine", "focus"]) {
+  for (const [cw, ch] of [[420, 600], [900, 600], [1280, 800], [1600, 960]]) {
+    state.layoutMode = mode;
+    const L = computeResponsiveLayout(cw, ch, mode);
+    const edges = buildAllEdgeGeometries(L);
+    const rects = Object.entries(NODE_LAYOUT).map(([id, r]) => ({id, ...r}));
+    let nodeOv = 0, minH = Infinity, minV = Infinity;
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i], b = rects[j];
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (ox > 0 && oy > 0) nodeOv++;
+        if (oy > 0) minH = Math.min(minH, Math.max(b.x - (a.x + a.w), a.x - (b.x + b.w)));
+        if (ox > 0) minV = Math.min(minV, Math.max(b.y - (a.y + a.h), a.y - (b.y + b.h)));
+      }
+    }
+    let pillNode = 0, pillPill = 0, pathCross = 0;
+    const pills = [];
+    for (const g of edges) {
+      if (g.pill) pills.push({ id: g.edge.id, x: g.pill.cx - g.pill.w/2, y: g.pill.cy - g.pill.h/2, w: g.pill.w, h: g.pill.h });
+      let hit = null;
+      if (g.pts && g.pts.length >= 2) {
+        for (let k = 0; k < g.pts.length - 1 && !hit; k++) {
+          for (const n of rects) {
+            if (n.id === g.edge.from || n.id === g.edge.to) continue;
+            if (segHitsRect(g.pts[k], g.pts[k + 1], n)) { hit = n.id; break; }
+          }
+        }
+      } else {
+        const m = g.d.match(/M\s*([-\\d.]+)\s+([-\\d.]+)\s+C\s*([-\\d.]+)\s+([-\\d.]+),\s*([-\\d.]+)\s+([-\\d.]+),\s*([-\\d.]+)\s+([-\\d.]+)/);
+        if (m) {
+          const [,x0,y0,x1,y1,x2,y2,x3,y3] = m.map(Number);
+          for (let s = 1; s < 24 && !hit; s++) {
+            const t = s / 24;
+            const px = cubicPt(x0,x1,x2,x3,t), py = cubicPt(y0,y1,y2,y3,t);
+            for (const n of rects) {
+              if (n.id === g.edge.from || n.id === g.edge.to) continue;
+              if (px > n.x + 3 && px < n.x + n.w - 3 && py > n.y + 3 && py < n.y + n.h - 3) { hit = n.id; break; }
+            }
+          }
+        }
+      }
+      if (hit) pathCross++;
+    }
+    for (const p of pills) {
+      for (const n of rects) {
+        if (Math.min(p.x + p.w, n.x + n.w) - Math.max(p.x, n.x) > 0 && Math.min(p.y + p.h, n.y + n.h) - Math.max(p.y, n.y) > 0) pillNode++;
+      }
+    }
+    for (let i = 0; i < pills.length; i++) {
+      for (let j = i + 1; j < pills.length; j++) {
+        const a = pills[i], b = pills[j];
+        if (Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 0 && Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 0) pillPill++;
+      }
+    }
+    if (nodeOv > 0 || minH < 28 || minV < 56 || pillNode > 0 || pillPill > 0 || pathCross > 0) {
+      fails.push(mode + "@" + cw + "x" + ch + ": nodeOv=" + nodeOv + " minH=" + minH + " minV=" + minV + " pillNode=" + pillNode + " pillPill=" + pillPill + " pathCross=" + pathCross);
+    }
+  }
+}
+if (fails.length) {
+  console.error(fails.join("\\n"));
+  process.exit(1);
+}
+console.log("GEOM_ZERO_OVERLAP_PASS (3 modes x 4 viewports = 12/12, minH>=28, minV>=56, 0 node/pill/path overlaps)");
+`);
+"""
+        proc = subprocess.run([node_bin, "-e", geom_js, str(html_path)], capture_output=True, text=True)
+        if proc.returncode != 0:
+            errors.append(f"HTML geometry zero-overlap assertion failed:\n{proc.stderr.strip() or proc.stdout.strip()}")
+        else:
+            print(proc.stdout.strip())
 
     if errors:
         print("SELF-TEST FAILED:", file=sys.stderr)
@@ -4293,8 +5527,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--artifact-html",
-        type=Path,
-        default=DEFAULT_ARTIFACT_HTML,
+        type=str,
+        default=str(DEFAULT_ARTIFACT_HTML),
         help="Artifact copy path for HTML viewer (pass empty string to skip)",
     )
     parser.add_argument("--self-test", action="store_true", help="Run comprehensive self-test assertions after generation")
@@ -4304,7 +5538,7 @@ def main() -> None:
     fsm_dir = repo_root / "config" / "fsm"
     json_out = (args.json_out or (fsm_dir / "fsm_call_graph.json")).resolve()
     html_out = (args.html_out or (repo_root / "world_model" / "v3_live_audit" / "fsm_call_graph.html")).resolve()
-    artifact_html = args.artifact_html if str(args.artifact_html).strip() else None
+    artifact_html = Path(args.artifact_html).resolve() if str(args.artifact_html or "").strip() else None
 
     graph = parse_fsm_directory(fsm_dir, repo_root)
     html = generate_html(graph)

@@ -40,6 +40,12 @@ HARD_EXAMPLES_DIR = Path(
 )
 HARD_EXAMPLES_FRAMES_DIR = HARD_EXAMPLES_DIR / "frames"
 HARD_EXAMPLES_LABELS_PATH = HARD_EXAMPLES_DIR / "labels.jsonl"
+LEASE_JSON_PATH = Path(
+    os.environ.get(
+        "PS5_SANDBOX_LEASE_PATH",
+        str(PROJECT_ROOT / "world_model" / "v3_live_audit" / "ps5_sandbox_lease.json"),
+    )
+)
 APP_BUNDLE_PATH = os.environ.get(
     "PS5_APP_BUNDLE_PATH",
     "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/dist/PS5 AI Studio.app",
@@ -1008,9 +1014,510 @@ _SKILL_TITLES_ZH = {
     "sell_car_menu": "🏪 sell_car_menu (選單確認賣車)",
     "qte_mash_square": "⬜ qte_mash_square (方塊連按)",
     "qte_prompt_guard": "⚡ qte_prompt_guard (通用提示守衛)",
+    "lock_and_approach_target": "🎯 lock_and_approach_target (PD鎖車接近)",
+    "navigate_menu_atlas": "📋 navigate_menu_atlas (選單視覺圖鑑導航)",
 }
 
 _static_call_graph_cache: tuple[float, Dict[str, Any]] = (0.0, {})
+
+_AGENT_ROLE_ZH = {
+    "menu-atlas": "選單圖鑑擷取",
+    "target-approach": "步行鎖車接近",
+    "minimap-sync": "小地圖↔3D同步校準",
+    "sysid-pack": "V4.0自動SysID數據採集",
+    "live-sf-pilot": "60FPS實機任務試跑",
+    "sf-optimizer": "SF狀態機熱更新",
+    "verifier": "終端驗收稽核",
+}
+
+
+def _agent_purpose_zh(agent: str, raw_purpose: str) -> str:
+    ag_low = (agent or "").lower()
+    role = ""
+    for prefix, zh in _AGENT_ROLE_ZH.items():
+        if prefix in ag_low:
+            role = zh
+            break
+    purp = (raw_purpose or "").strip()
+    if not purp:
+        return role or "PS5 沙盒實機任務"
+    if role and role not in purp:
+        short_p = (purp[:36] + "…") if len(purp) > 36 else purp
+        return f"{role} ({short_p})"
+    return (purp[:46] + "…") if len(purp) > 46 else purp
+
+
+def _parse_any_epoch(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if f > 0 else None
+    if isinstance(val, str) and val.strip():
+        s = val.strip()
+        try:
+            f = float(s)
+            return f if f > 0 else None
+        except ValueError:
+            pass
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            return datetime.fromisoformat(iso).timestamp()
+        except Exception:
+            return None
+    return None
+
+
+def _read_ps5_lease_payload(
+    raw_status: Optional[Dict[str, Any]] = None,
+    v3: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    now = time.time()
+    raw_s = raw_status or {}
+    v3_s = v3 or {}
+    ai_on = bool(v3_s.get("aiRunning", raw_s.get("aiRunning", False)))
+    is_hum = bool(v3_s.get("humanTakeover", False))
+
+    data: Dict[str, Any] = {}
+    file_present = False
+    if LEASE_JSON_PATH.is_file():
+        try:
+            txt = LEASE_JSON_PATH.read_text(encoding="utf-8")
+            if txt.strip():
+                parsed = json.loads(txt)
+                if isinstance(parsed, dict):
+                    data = parsed
+                    file_present = True
+        except Exception:
+            pass
+
+    active_raw = data.get("activeLease") or data.get("active_lease")
+    active_out: Optional[Dict[str, Any]] = None
+    cur_active_sec = 0.0
+    if isinstance(active_raw, dict) and str(active_raw.get("agent") or "").strip():
+        ag = str(active_raw.get("agent")).strip()
+        purp = str(active_raw.get("purpose") or "")
+        ttl = max(1.0, float(active_raw.get("ttlSec") or active_raw.get("ttl") or 120.0))
+        acq_ep = _parse_any_epoch(active_raw.get("acquiredAtEpoch") or active_raw.get("acquiredAt"))
+        exp_ep = _parse_any_epoch(active_raw.get("expiresAtEpoch") or active_raw.get("expiresAt"))
+        if exp_ep is not None:
+            rem_sec = max(0.0, exp_ep - now)
+            expired = now > (exp_ep + 1.5)
+        else:
+            rem_sec = max(0.0, float(active_raw.get("remainingSec") or ttl))
+            expired = False
+        if acq_ep is not None:
+            eff_end = min(now, exp_ep) if exp_ep is not None else now
+            cur_active_sec = max(0.0, eff_end - acq_ep)
+        if not expired:
+            active_out = {
+                "agent": ag,
+                "purpose": purp,
+                "purposeZh": _agent_purpose_zh(ag, purp),
+                "ttlSec": round(ttl, 1),
+                "remainingSec": round(rem_sec, 1),
+                "elapsedSec": round(cur_active_sec, 1),
+                "acquiredAt": active_raw.get("acquiredAt"),
+                "expiresAt": active_raw.get("expiresAt"),
+            }
+
+    queue_out: List[Dict[str, Any]] = []
+    for idx, q in enumerate(data.get("queue") or []):
+        if isinstance(q, dict) and str(q.get("agent") or "").strip():
+            q_ag = str(q.get("agent")).strip()
+            q_purp = str(q.get("purpose") or "")
+            enq_ep = _parse_any_epoch(q.get("enqueuedAtEpoch") or q.get("enqueuedAt"))
+            w_sec = max(0.0, now - enq_ep) if enq_ep is not None else float(q.get("waitingSec") or 0.0)
+            queue_out.append({
+                "position": idx + 1,
+                "agent": q_ag,
+                "purpose": q_purp,
+                "purposeZh": _agent_purpose_zh(q_ag, q_purp),
+                "waitingSec": round(w_sec, 1),
+            })
+        elif isinstance(q, str) and q.strip():
+            queue_out.append({
+                "position": idx + 1,
+                "agent": q.strip(),
+                "purpose": "",
+                "purposeZh": _agent_purpose_zh(q.strip(), ""),
+                "waitingSec": 0.0,
+            })
+
+    boot_guard = data.get("bootGuard") if isinstance(data.get("bootGuard"), dict) else {}
+    boot_active = bool(boot_guard.get("active", False))
+    boot_hint = str(boot_guard.get("holderHint") or "live-sf-pilot (保護執行中)") if boot_active else ""
+
+    stats_in = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    history_in = [h for h in (data.get("history") or []) if isinstance(h, dict)]
+    total_sessions = max(len(history_in), int(stats_in.get("totalSessions") or 0))
+    completed_sec = float(stats_in.get("completedActiveSec") or 0.0)
+    started_ep = _parse_any_epoch(data.get("brokerStartedAtEpoch") or data.get("brokerStartedAt"))
+    if started_ep is not None and (now - started_ep) > 0.5 and ("completedActiveSec" in stats_in or active_out is not None):
+        uptime_sec = max(0.001, now - started_ep)
+        util_pct = min(100.0, max(0.0, ((completed_sec + cur_active_sec) / uptime_sec) * 100.0))
+        total_active_sec = completed_sec + cur_active_sec
+    else:
+        uptime_sec = float(stats_in.get("brokerUptimeSec") or 0.0)
+        total_active_sec = float(stats_in.get("totalActiveSec") or (completed_sec + cur_active_sec))
+        util_pct = min(100.0, max(0.0, float(stats_in.get("sandboxUtilizationPct") or data.get("sandboxUtilizationPct") or 0.0)))
+
+    if active_out is not None:
+        status_state = "active_lease"
+        holder_zh = f"🟢 操控中: {active_out['agent']} — {active_out['purposeZh']}, 剩餘 {int(round(active_out['remainingSec']))}s"
+    elif boot_active:
+        status_state = "boot_guard"
+        holder_zh = f"🟢 操控中: {boot_hint}"
+    elif is_hum:
+        status_state = "human_takeover"
+        holder_zh = "🎮 實體手把接管中（無外部 Agent 租約鎖）"
+    elif ai_on:
+        status_state = "unregistered_ai"
+        holder_zh = "⚡ 本地 AI 執行中（沙盒佇列隨時可接棒）"
+    else:
+        status_state = "idle"
+        holder_zh = "⚪ 沙盒空閒可租用（目前無 Agent 佔用 PS5）"
+
+    if queue_out:
+        queue_chain = " → ".join(x["agent"] for x in queue_out)
+        queue_zh = f"⏳ 排隊中 ({len(queue_out)}): {queue_chain}"
+    else:
+        queue_zh = "⏳ 排隊中: 無等待佇列 (0)"
+
+    last_hist = history_in[-1] if history_in else None
+    last_handoff_zh = ""
+    if isinstance(last_hist, dict) and last_hist.get("agent"):
+        last_handoff_zh = f"上一棒: {last_hist.get('agent')} ({round(float(last_hist.get('durationSec') or 0))}s)"
+
+    return {
+        "ok": True,
+        "ts": round(now, 3),
+        "filePresent": file_present,
+        "statusState": status_state,
+        "holderDisplayZh": holder_zh,
+        "queueDisplayZh": queue_zh,
+        "lastHandoffZh": last_handoff_zh,
+        "activeLease": active_out,
+        "queue": queue_out,
+        "history": history_in[-10:],
+        "bootGuard": boot_guard,
+        "stats": {
+            "totalSessions": total_sessions,
+            "totalActiveSec": round(total_active_sec, 2),
+            "brokerUptimeSec": round(uptime_sec, 2),
+            "sandboxUtilizationPct": round(util_pct, 1),
+        },
+    }
+
+
+def _friendly_tag_zh(raw_tag: str) -> str:
+    clean = (raw_tag or "").strip()
+    if not clean or clean == "NONE" or "neural_passthrough" in clean:
+        return "🧠 V3.3 神經直通"
+    low = clean.lower()
+    if "corridor_sf_drive" in low or "opt_a_drive_pass" in low:
+        return "🛣️ 三合一走廊巡航"
+    if "steal_getaway" in low:
+        return "🚗 點火後穩定起步"
+    if "ego_stuck_rev" in low:
+        return "⏪ 受阻倒車脫困"
+    if "side_keepout" in low:
+        return "🚧 側向防擦撞修正"
+    if "pullout_creep" in low:
+        return "🚗 起步緩行切出"
+    if "ood_caution" in low:
+        return "⚠️ 陌生場景降速"
+    if "k3_engine_off" in low or "hotwire" in low or "mash_circle" in low:
+        return "🔑 K3 接線點火"
+    if "lockpick_hold_peak" in low:
+        return "🎯 R環紅點鎖定推桿"
+    if "lockpick" in low:
+        return "🔓 掃描 R環開鎖"
+    if "switch_seat" in low:
+        return "💺 副駕換回駕駛座"
+    if "set_paynspray_waypoint_wait" in low:
+        return "🗺️ 地圖動畫穩定等待"
+    if "set_paynspray_waypoint" in low or "menu_atlas" in low:
+        return "🗺️ 噴漆店選單導航"
+    if "sell_menu" in low:
+        return "💰 噴漆店賣車確認"
+    if "hold_tri" in low or "door_prompt" in low:
+        return "🚗 長按△開門上車"
+    if "break_window" in low or "mash_square" in low:
+        return "⬜ 連按□破窗/互動"
+    if "wake_cam" in low:
+        return "🎥 喚醒視角掃描"
+    if "lock_dock_at_door" in low:
+        return "🚪 已精準停靠車門"
+    if "lock_sidestep" in low:
+        return "🚧 步行繞開障礙柱"
+    if "lock_approach_flank" in low:
+        return "🎯 PD視覺伺服貼近車門"
+    if "lock_acquire_target" in low:
+        return "🔍 走廊掃視鎖定目標車"
+    if "sysid_pack" in low:
+        return "🧪 V4.0 SysID 物理激發採集"
+    if "scan_for_car" in low or "approach" in low or "target" in low:
+        return "🎯 步行鎖車接近"
+    return "🧩 " + clean.replace("pos:", "")
+
+
+def _build_v3_meaning_summary(v3: Dict[str, Any], raw_status: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    raw_s = raw_status or {}
+    ai_on = bool(v3.get("aiRunning", raw_s.get("aiRunning", False)))
+    is_hum = bool(v3.get("humanTakeover", False))
+    s1_state = str(v3.get("s1State") or "unknown")
+    s1_zh = str(v3.get("s1StateZh") or "❓ 辨識中")
+    ego_spd = float(v3.get("egoSpeed") or 0.0)
+    motion_ema = float(v3.get("motionEma") or 0.0)
+    flow_mag = float(v3.get("flowMagMean") or 0.0)
+    act_c = v3.get("actCont") or {}
+    min_fsm = v3.get("minimalFSM") or {}
+    last_act = min_fsm.get("lastAction") or {}
+
+    r2_norm = max(float(act_c.get("r2") or 0.0) / 255.0, float(last_act.get("r2") or 0.0))
+    l2_norm = max(float(act_c.get("l2") or 0.0) / 255.0, float(last_act.get("l2") or 0.0))
+    lx_norm = float(act_c.get("lx") or 0.0) / 32767.0 if act_c.get("lx") else float(last_act.get("lx") or 0.0)
+    ly_norm = float(act_c.get("ly") or 0.0) / 32767.0 if act_c.get("ly") else float(last_act.get("ly") or 0.0)
+    rx_norm = float(act_c.get("rx") or 0.0) / 32767.0 if act_c.get("rx") else float(last_act.get("rx") or 0.0)
+    ry_norm = float(act_c.get("ry") or 0.0) / 32767.0 if act_c.get("ry") else float(last_act.get("ry") or 0.0)
+    btns = list(dict.fromkeys([*(act_c.get("activeKeys") or []), *(last_act.get("buttons") or [])]))
+
+    # 1. Honest Calibrated Speed
+    if s1_state in ("map", "menu", "loading", "cutscene"):
+        cal_spd = 0.0
+        spd_idle = True
+        spd_badge = f"⏸️ 介面靜止 (raw {ego_spd:.2f})"
+    elif (motion_ema < 0.35 and r2_norm < 0.05 and flow_mag < 0.015) or (ego_spd < 0.23 and motion_ema < 0.22 and r2_norm < 0.05):
+        cal_spd = 0.0
+        spd_idle = True
+        spd_badge = f"🛑 靜止怠速 (raw {ego_spd:.2f})"
+    elif s1_state == "on_foot":
+        cal_spd = max(0.06, min(1.0, max(ego_spd - 0.08, motion_ema * 0.26)))
+        spd_idle = False
+        spd_badge = f"🚶 步行移動 {cal_spd:.2f}"
+    elif l2_norm > 0.32 and r2_norm < 0.08:
+        cal_spd = max(0.06, min(1.0, max(0.0, ego_spd - 0.08)))
+        spd_idle = False
+        spd_badge = f"⏪ 煞車/倒車 (raw {ego_spd:.2f})"
+    else:
+        cal_spd = max(0.04, min(1.0, (ego_spd - 0.11) / 0.89))
+        spd_idle = False
+        pref = "🚗 慢行起步" if cal_spd < 0.22 else "🏎️ 行駛中"
+        spd_badge = f"{pref} {cal_spd:.2f} (raw {ego_spd:.2f})"
+
+    # 2. Dual-Color GPS & Minimap-3D Road-Center Sync
+    mn = v3.get("minimapNav") or {}
+    mm_conf = float(v3.get("minimapGpsConf") or 0.0)
+    mm_steer = float(v3.get("minimapNavSteer") or 0.0)
+    route_col = str(mn.get("gpsRouteColor") or "").lower()
+    is_cyan = ("cyan" in route_col) or ("blue" in route_col)
+    has_mm = bool(mn.get("gpsRouteDetected")) or mm_conf >= 0.25 or abs(mm_steer) > 0.015
+    has_aux = bool(v3.get("gpsDetected") or v3.get("hasGpsAux"))
+    has_any_gps = has_mm or has_aux
+    if bool(mn.get("gpsRouteDetected")):
+        nav_steer = float(mn.get("correctedNavSteer") or mm_steer)
+    elif has_mm:
+        nav_steer = mm_steer
+    elif has_aux:
+        nav_steer = float(v3.get("navSteerAux") or 0.0)
+    else:
+        nav_steer = 0.0
+    nav_steer = max(-1.0, min(1.0, nav_steer))
+
+    if has_mm and is_cyan:
+        gps_badge = f"🔵青線GPS {nav_steer:+.2f}"
+    elif has_mm:
+        gps_badge = f"🟣紫線GPS {nav_steer:+.2f}"
+    elif has_aux:
+        gps_badge = f"🧭導航GPS {nav_steer:+.2f}"
+    else:
+        gps_badge = "⚪無GPS"
+
+    has_road = bool(v3.get("hasRoad"))
+    road_frac = float(v3.get("roadFrac") or 0.0)
+    rcx = float(v3.get("roadCenterX") or 0.0)
+    lcr = v3.get("depthClearanceLCR") or [0.85, 0.85, 0.85]
+    depth9_arr = v3.get("corridorDepth9") or []
+    road9_arr = v3.get("corridorRoad9") or []
+    sync_score = 0.0
+    if not has_any_gps:
+        sync_delta = 0.0
+        sync_state = "no_gps"
+        sync_pill = "⚪ 無導航"
+    elif not has_road and road_frac < 0.05:
+        sync_delta = abs(nav_steer)
+        sync_state = "no_3d_road"
+        sync_pill = "🟠 3D無路 (依小地圖)"
+    else:
+        import math as _m
+        corr_x = (-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88)
+        has_r9 = len(road9_arr) == 9
+        has_d9 = len(depth9_arr) == 9
+        rcx_c = max(-1.0, min(1.0, rcx))
+        dr_w = []
+        for i, xi in enumerate(corr_x):
+            rv = max(0.0, min(1.0, float(road9_arr[i] or 0.0))) if has_r9 else 0.65 * _m.exp(-((xi - rcx_c) ** 2) / (2.0 * 0.45 * 0.45))
+            dv_raw = max(0.0, min(1.0, float(depth9_arr[i] or 0.0))) if has_d9 else 0.75
+            dv = 0.0 if dv_raw < 0.30 else dv_raw
+            dr_w.append(dv * rv)
+        w_tot = sum(dr_w)
+        x_3d = (sum(corr_x[i] * dr_w[i] for i in range(9)) / w_tot) if w_tot > 1e-5 else rcx_c
+        sync_delta = abs(nav_steer - x_3d)
+        nk_w = 0.0
+        nf_sum = 0.0
+        for i, xi in enumerate(corr_x):
+            kw = _m.exp(-((xi - nav_steer) ** 2) / (2.0 * 0.28 * 0.28))
+            nk_w += kw
+            nf_sum += kw * dr_w[i]
+        corr_feas = max(0.0, min(1.0, ((nf_sum / nk_w) if nk_w > 1e-6 else 0.0) / 0.42))
+        heading_agree = max(0.0, min(1.0, 1.0 - sync_delta / 1.10))
+        cam_align = 1.0
+        if mn.get("arrowDetected"):
+            raw_a = abs(float(mn.get("arrowHeadingDeg") or 0.0)) % 360.0
+            abs_arrow = (360.0 - raw_a) if raw_a > 180.0 else raw_a
+            if abs_arrow > 30.0:
+                cam_align = max(0.0, min(1.0, _m.cos(_m.radians(min(90.0, abs_arrow)))))
+        sync_score = max(0.0, min(1.0, cam_align * (0.55 * heading_agree + 0.45 * corr_feas)))
+        center_open = ((dr_w[3] + dr_w[4] + dr_w[5]) / 3.0) >= 0.24
+        sc_pct = int(round(sync_score * 100))
+        if sync_score >= 0.68:
+            sync_state = "aligned"
+            sync_pill = f"🟢 同步一致 ({sc_pct}%·Δ{sync_delta:.2f})"
+        elif sync_score >= 0.35 and abs(nav_steer) >= 0.28 and center_open:
+            sync_state = "pre_turn"
+            sync_pill = f"🟡 路口預轉彎 ({sc_pct}%·等3D缺口)"
+        else:
+            sync_state = "desync"
+            sync_pill = f"🔴 鏡頭/高架失步 ({sc_pct}%·3D主控)"
+
+    # 3. Live cv.match Visual Feature Hit Summary
+    lm = min_fsm.get("lastMatch") or {}
+    cm_score = max(0.0, min(1.0, float(lm.get("score") or 0.0)))
+    cm_has = cm_score > 0.001
+    cm_matched = bool(lm.get("matched", cm_score >= 0.65))
+    cm_ncc = float(lm.get("patchNCC") or 0.0)
+    cm_ms = float(lm.get("computeMs") or 0.0)
+    cm_pct = int(round(cm_score * 100))
+    cm_summary = (
+        f"👁️ 視覺特徵匹配: score {cm_pct}% (NCC {cm_ncc:.2f}, 耗時 {cm_ms:.2f}ms)"
+        if cm_has
+        else "👁️ 視覺特徵匹配 (cv.match): 待命（0% OCR 純 CPU 特徵引擎就緒）"
+    )
+
+    # 4. 1-2 Line Traditional Chinese Causal Decision Explanation ("Why This Action Now?")
+    fsm_active = bool(min_fsm.get("active", False))
+    emerg_stop = bool(min_fsm.get("emergencyStop", False))
+    stop_reason = str(min_fsm.get("stopReason") or "")
+    last_tag = str(min_fsm.get("lastTag") or "")
+    entry_skill = str(min_fsm.get("entrySkill") or "main_loop")
+    stack = [str(x) for x in (min_fsm.get("activeCallStack") or []) if str(x)]
+    leaf = stack[-1] if stack else (entry_skill if fsm_active else "")
+    gf = min_fsm.get("guardFlags") or {}
+    masked_inputs = [str(x) for x in (gf.get("lastMaskedInputs") or []) if str(x)]
+    k6_stage = str(gf.get("actionMaskStage") or "")
+    k6_blocked = int(gf.get("actionMaskBlockedCount") or 0)
+    k3_hotwire = bool(gf.get("k3NeedsHotwire"))
+    k6_suffix = f"（🛡️ K6 已攔截雜訊鍵: {', '.join(masked_inputs)}）" if masked_inputs else ""
+
+    depth9 = v3.get("corridorDepth9") or []
+    c_clr_pct = int(round((float(depth9[4]) if len(depth9) == 9 else float(lcr[1])) * 100))
+    if not has_road:
+        road_desc = "無明顯道路語意"
+    elif abs(rcx) <= 0.08:
+        road_desc = f"路心居中 ({rcx:+.2f})"
+    elif rcx > 0:
+        road_desc = f"路心{'偏右' if rcx > 0.24 else '微右'} ({rcx:+.2f})"
+    else:
+        road_desc = f"路心{'偏左' if rcx < -0.24 else '微左'} ({rcx:+.2f})"
+
+    chain_str = " ➔ ".join(stack) if stack else (entry_skill or "main_loop")
+    subline_zh = f"呼叫鏈: {chain_str} · 狀態: {_friendly_tag_zh(last_tag)}" + (
+        f" · 🛡️ K6[{k6_stage}] 攔截 {k6_blocked}" if k6_stage and k6_stage != "none" else ""
+    )
+
+    low_tag = last_tag.lower()
+    low_leaf = leaf.lower()
+    dets = [d for d in (v3.get("detections") or []) if isinstance(d, dict) and not d.get("isEgo")]
+    ext_veh = next((d for d in dets if d.get("classIndex") == 0 or str(d.get("label") or "").lower() == "vehicle"), None)
+
+    if emerg_stop:
+        cat_zh = "🛑 護欄急停"
+        headline_zh = f"🛑 Slot 1 安全護欄強制急停（{stop_reason or '安全守衛觸發'}）→ 已切斷全部搖桿與油門輸出"
+    elif is_hum:
+        cat_zh = "🎮 手把接管"
+        headline_zh = f"🎮 P0 實體手把接管中：玩家手動操控最高優先 → AI 暫停輸出（{s1_zh} · {spd_badge}）"
+    elif not ai_on and not fsm_active:
+        cat_zh = "⚪ 待命觀測"
+        headline_zh = f"⚪ AI 待命中：目前畫面「{s1_zh}」· {spd_badge} · 前方淨空 {c_clr_pct}% · {gps_badge}"
+        subline_zh = f"點擊「▶ 開始 AI」由 {entry_skill or 'main_loop'} 自動啟動閉迴路任務"
+    elif "lockpick" in low_leaf or "lockpick" in low_tag or str(v3.get("s1QTE") or "") == "lockpick_hotwire":
+        cat_zh = "🔑 點火/開鎖 QTE"
+        sc_txt = f"score={cm_score:.2f}" if cm_has else f"信心 {round(float(v3.get('qteConfidence') or 0)*100)}%"
+        headline_zh = f"🔑 車內點火 QTE：掃描 (R) 圓環紅區甜蜜點 ({sc_txt}) → 右搖桿推向峰值 ({rx_norm:+.2f}, {ry_norm:+.2f}){k6_suffix}"
+    elif k3_hotwire or "hotwire" in low_leaf or "hotwire" in low_tag or "k3_engine_off" in low_tag or k6_stage == "qte_mash_circle":
+        cat_zh = "🔑 K3 接線點火"
+        headline_zh = f"🔑 K3 未點火救援：偵測踩油門車速仍為 0（引擎未發動）→ 自動連按 ○ / R 搖桿脈衝接線點火{k6_suffix}"
+    elif "switch_seat" in low_leaf or "switch_seat" in low_tag or k6_stage == "switch_seat":
+        cat_zh = "💺 副駕換座"
+        m_txt = f" ({cm_pct}%)" if cm_has else ""
+        headline_zh = f"💺 副駕自動換座：右下角視覺特徵比對「換座位 ▷」{m_txt} → 點按 ▶ 方向鍵切回駕駛座{k6_suffix}"
+    elif "paynspray" in low_leaf or "menu" in low_leaf or "paynspray" in low_tag or "sell_menu" in low_tag or k6_stage in ("map_waypoint", "sell_car_menu") or s1_state in ("map", "menu"):
+        is_sell = ("sell" in low_leaf) or ("sell_menu" in low_tag) or (k6_stage == "sell_car_menu")
+        cat_zh = "💰 噴漆店賣車" if is_sell else "🗺️ 閉迴路地圖導航"
+        m_note = f"選單視覺匹配 ({cm_pct}%)" if cm_has else ("全螢幕地圖已開啟" if s1_state == "map" else "選單畫面辨識中")
+        b_note = f"點按 {', '.join(btns)}" if btns else ("等待 0.65s 選單動畫穩定" if "wait" in low_tag else "點選「🚗 載具 → 給點顏色噴漆店」")
+        headline_zh = f"{'💰 噴漆店賣車選單' if is_sell else '🗺️ 閉迴路地圖導航'}：{m_note} → {b_note}{k6_suffix}"
+    elif s1_state == "on_foot" or "steal_car" in low_leaf or "approach" in low_leaf or k6_stage == "on_foot":
+        if ext_veh:
+            cx_v = float(ext_veh.get("cx") or 0.5)
+            area_pct = max(1, int(round(float(ext_veh.get("w") or 0.1) * float(ext_veh.get("h") or 0.1) * 100)))
+            cat_zh = "🎯 步行鎖車"
+            headline_zh = f"🎯 步行鎖車接近：偵測前方車輛 (cx={cx_v:.2f}, 佔比 {area_pct}%) → 對準車門前進 (LX={round(lx_norm*100):+d}%, LY={round(ly_norm*100):+d}%){k6_suffix}"
+        else:
+            cat_zh = "🚶 步行尋車"
+            headline_zh = f"🚶 步行尋車掃描：前方淨空 {c_clr_pct}% × {road_desc} → 沿道路走廊推進搜尋目標車輛{k6_suffix}"
+    elif bool(v3.get("safetyBrakeActive")) or "stuck_rev" in low_tag or (l2_norm > 0.25 and r2_norm < 0.08):
+        cat_zh = "🚨 防撞/倒車脫困"
+        headline_zh = f"🚨 走廊防撞脫困：前方淨空 {c_clr_pct}% × 風險 {round(float(v3.get('riskProbCal') or 0)*100)}% → 煞車/倒車 L2={round(l2_norm*100)}%、方向盤 LX={round(lx_norm*100):+d}%{k6_suffix}"
+    else:
+        cat_zh = "🚗 三合一走廊巡航"
+        gps_part = gps_badge if has_any_gps else "沿路自由巡航"
+        headline_zh = f"🚗 三合一走廊巡航：前方淨空 {c_clr_pct}% × {road_desc} × {gps_part} → 方向盤 LX={round(lx_norm*100):+d}%、油門 R2={round(r2_norm*100)}%{k6_suffix}"
+
+    return {
+        "calibratedSpeed": {
+            "calibrated01": round(cal_spd, 3),
+            "rawEgoSpeed": round(ego_spd, 4),
+            "shortBadgeZh": spd_badge,
+            "isIdle": spd_idle,
+        },
+        "gpsAndSync": {
+            "hasAnyGps": has_any_gps,
+            "isCyanWaypoint": is_cyan,
+            "navSteer": round(nav_steer, 3),
+            "gpsBadgeZh": gps_badge,
+            "syncState": sync_state,
+            "syncScore": round(sync_score, 3),
+            "syncDelta": round(sync_delta, 3),
+            "syncPillZh": sync_pill,
+        },
+        "cvMatch": {
+            "hasProbe": cm_has,
+            "matched": cm_matched,
+            "score": round(cm_score, 4),
+            "scorePct": cm_pct,
+            "patchNCC": round(cm_ncc, 3),
+            "computeMs": round(cm_ms, 3),
+            "peakX": round(float(lm.get("peakX") or 0.0), 3),
+            "peakY": round(float(lm.get("peakY") or 0.0), 3),
+            "badgeZh": ("🟢 命中 HIT" if cm_matched else "⚪ 未達門檻") if cm_has else "⚪ 待命",
+            "summaryZh": cm_summary,
+        },
+        "causalBanner": {
+            "categoryZh": cat_zh,
+            "headlineZh": headline_zh,
+            "sublineZh": subline_zh,
+        },
+    }
 
 
 def _load_static_call_graph() -> Dict[str, Any]:
@@ -1266,11 +1773,15 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
             "recentTransitions": recent_transitions,
             "guardFlags": guard_flags,
             "lastTag": last_tag,
+            "lastAction": min_fsm.get("lastAction") or {},
+            "lastMatch": min_fsm.get("lastMatch") or {},
             "stepCount": step_count,
             "emergencyStop": emerg_stop,
             "stopReason": stop_reason,
             "staticGuardsLoadedFromDisk": static_loaded,
         },
+        "meaning": _build_v3_meaning_summary(v3, raw_status),
+        "lease": _read_ps5_lease_payload(raw_status, v3),
         "callGraph": {
             "summary": static_cg.get("summary") or {},
             "nodes": cg_nodes,
@@ -1359,6 +1870,21 @@ async def api_v3_fsm_overrides_post(request: Request) -> Response:
 @app.get("/api/v3/minimap_nav")
 async def api_v3_minimap_nav() -> Response:
     return await _cached_upstream_get("v3_minimap_nav", "/api/v3/minimap_nav", 0.060, "application/json", timeout=1.5, empty_204=False)
+
+
+@app.get("/api/v3/lease")
+async def api_v3_lease() -> JSONResponse:
+    v3_data: Dict[str, Any] = {}
+    hit = _proxy_cache.get("v3_status")
+    if hit is not None and hit[1] == 200:
+        try:
+            v3_data = json.loads(hit[2])
+        except Exception:
+            v3_data = {}
+    async with _cache_lock:
+        raw = dict(_cached_raw)
+    payload = _read_ps5_lease_payload(raw, v3_data)
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/v3/fsm_lamps")
@@ -2240,14 +2766,50 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
 .adv-det summary{cursor:pointer;font-size:10.5px;color:#94a3b8;font-weight:800;list-style:none;display:flex;align-items:center;gap:5px;user-select:none;}
 .adv-det summary::-webkit-details-marker{display:none;}
 
-/* Always-Visible xPU Live Strip (Default ON) */
-.xpu-live-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:linear-gradient(90deg,rgba(13,22,40,.96),rgba(10,16,30,.96));border:1px solid rgba(34,211,238,.34);border-radius:10px;padding:6px 9px;margin-bottom:7px;}
+/* Always-Visible xPU Live Strip (Default ON) & Live Agent Lease Board */
+.xpu-live-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:linear-gradient(90deg,rgba(13,22,40,.96),rgba(10,16,30,.96));border:1px solid rgba(34,211,238,.34);border-radius:10px;padding:6px 9px;margin-bottom:6px;}
 .xpu-live-bar.paused{opacity:.62;border-color:#263756;}
 .xpu-title-chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:900;color:#67e8f9;cursor:pointer;white-space:nowrap;}
 .xpu-stat-pill{display:inline-flex;align-items:center;gap:5px;padding:2.5px 8px;border-radius:7px;background:#09101f;border:1px solid #1e2d48;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;color:#e2e8f0;white-space:nowrap;cursor:pointer;}
 .xpu-stat-pill:hover{border-color:#38bdf8;}
 .xpu-mini-bar{width:34px;height:6px;border-radius:999px;background:#131d31;overflow:hidden;display:inline-block;}
 .xpu-mini-fill{height:100%;border-radius:999px;transition:width .2s ease;}
+.lease-live-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:linear-gradient(90deg,rgba(12,24,38,.96),rgba(9,16,28,.96));border:1px solid rgba(52,211,153,.36);border-radius:10px;padding:6px 10px;margin-bottom:7px;font-size:11px;}
+.lease-live-bar.idle{border-color:#243554;}
+.lease-holder-pill{display:inline-flex;align-items:center;gap:5px;padding:2.5px 9px;border-radius:7px;background:#071512;border:1px solid rgba(34,197,94,.52);font-family:ui-monospace,monospace;font-size:10.5px;font-weight:800;color:#86efac;}
+.lease-holder-pill.idle{background:#09101f;border-color:#1e2d48;color:#94a3b8;font-weight:700;}
+.lease-queue-pill{display:inline-flex;align-items:center;gap:5px;padding:2.5px 8px;border-radius:7px;background:#0b1220;border:1px solid #263756;font-family:ui-monospace,monospace;font-size:10.5px;color:#fde047;}
+.why-banner{background:linear-gradient(135deg,rgba(14,30,52,.96),rgba(9,17,31,.98));border:1px solid rgba(56,189,248,.48);border-left:4px solid #22d3ee;border-radius:10px;padding:8px 11px;display:flex;flex-direction:column;gap:4px;}
+.why-hd{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11px;font-weight:900;color:#67e8f9;}
+.why-main{font-size:12.5px;font-weight:800;color:#f8fafc;line-height:1.45;word-break:break-word;}
+.why-sub{font-family:ui-monospace,monospace;font-size:10px;color:#94a3b8;display:flex;flex-wrap:wrap;align-items:center;gap:6px;}
+
+/* 1-Minute 1 Hz CPU-Style Live Expected-Score Sparkline Card */
+.vitality-card{background:linear-gradient(180deg,#0f182c,#09101f);border:1px solid rgba(34,197,94,.42);border-radius:10px;padding:9px 11px;display:flex;flex-direction:column;gap:7px;transition:border-color .25s ease;}
+.vitality-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;}
+.vitality-title-col{display:flex;flex-direction:column;gap:4px;min-width:170px;}
+.vitality-title-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.vitality-reason{display:inline-flex;align-items:center;gap:4px;width:fit-content;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:800;color:#f8fafc;background:rgba(34,197,94,.16);border:1px solid rgba(34,197,94,.52);}
+.vitality-metrics{display:flex;align-items:center;gap:8px;margin-left:auto;}
+.vitality-slope-col{display:flex;flex-direction:column;align-items:flex-end;gap:1px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
+.vitality-score-badge{display:inline-flex;align-items:baseline;gap:2px;padding:3px 9px;border-radius:8px;background:rgba(34,197,94,.14);border:1.2px solid rgba(34,197,94,.62);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}
+.vitality-score-num{font-size:22px;font-weight:900;line-height:1.05;font-variant-numeric:tabular-nums;color:#22c55e;}
+.vitality-plot-frame{display:grid;grid-template-columns:26px 1fr;gap:4px;align-items:stretch;background:#060a14;border:1px solid #1b2842;border-radius:8px;padding:7px 8px 6px 4px;}
+.vitality-yaxis{position:relative;height:90px;font-family:ui-monospace,monospace;font-size:9px;font-weight:800;color:#64748b;user-select:none;}
+.vitality-yaxis span{position:absolute;right:2px;transform:translateY(-50%);line-height:1;}
+.vitality-svg-box{position:relative;height:90px;width:100%;}
+.vitality-svg{width:100%;height:90px;display:block;overflow:visible;}
+.vitality-now-dot{position:absolute;right:0;top:50%;width:8px;height:8px;border-radius:999px;background:#fff;border:2px solid #22c55e;box-shadow:0 0 0 4px rgba(34,197,94,.30);transform:translate(50%,-50%);pointer-events:none;transition:top .18s ease,border-color .2s ease,box-shadow .2s ease;}
+.vitality-xaxis{display:flex;justify-content:space-between;padding-left:30px;padding-right:4px;font-family:ui-monospace,monospace;font-size:9px;font-weight:700;color:#64748b;margin-top:-3px;}
+.vitality-foot{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-family:ui-monospace,monospace;font-size:10px;}
+@keyframes vitalityPulse{0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55);opacity:1;}50%{box-shadow:0 0 12px 2px rgba(239,68,68,.75);opacity:.82;}}
+.vitality-surv-pill{display:none;align-items:center;gap:5px;margin-left:auto;padding:2.5px 9px;border-radius:999px;background:rgba(239,68,68,.28);border:1px solid #ef4444;color:#fff;font-size:10.5px;font-weight:900;animation:vitalityPulse 1.5s ease-in-out infinite;}
+.vitality-alert{display:none;align-items:center;gap:7px;padding:6px 9px;border-radius:7px;background:rgba(127,29,29,.45);border:1px solid rgba(239,68,68,.78);color:#fecaca;font-size:10.5px;font-weight:800;}
+.cvmatch-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:#070c17;border:1px solid #1e293b;border-radius:7px;padding:5px 8px;min-height:28px;}
+.cvmatch-row.hit{border-color:rgba(34,197,94,.65);background:rgba(6,40,25,.42);}
+.cvmatch-badge{padding:1.5px 7px;border-radius:999px;font-family:ui-monospace,monospace;font-size:9.5px;font-weight:900;border:1px solid #334155;background:#0f172a;color:#94a3b8;}
+.cvmatch-badge.hit{border-color:#22c55e;background:rgba(34,197,94,.22);color:#86efac;}
+.sync-pill{display:inline-flex;align-items:center;gap:3px;padding:1.5px 7px;border-radius:999px;font-family:ui-monospace,monospace;font-size:9.5px;font-weight:800;border:1px solid #334155;background:#0b1220;color:#cbd5e1;}
 
 /* Tab 1 SF Decision Intent Chain & 9-Bin 3-in-1 Corridor Cockpit Card */
 .sf-intent-card{background:linear-gradient(180deg,#10192d,#0a111f);border:1px solid rgba(56,189,248,.38);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:7px;}
@@ -2269,14 +2831,19 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
 .corr9-d{flex:1;min-height:2px;border-radius:2px 2px 0 0;transition:height .14s ease;}
 .corr9-r{width:42%;min-height:2px;border-radius:2px 2px 0 0;background:rgba(56,189,248,.85);transition:height .14s ease;}
 
-/* Tab 2 Live Interactive SF/GF Call Graph (Full-Width, Tall & Fullscreen-Ready) */
+/* Tab 2 Live Interactive SF/GF Call Graph (Container-Responsive 3-Mode Layout & Smooth Drag-Pan) */
 .wrap.wide-tree{max-width:1760px;}
 .cg-sec{background:#0b1220;border:1px solid rgba(56,189,248,.38);border-radius:11px;padding:10px 12px;margin-bottom:8px;display:flex;flex-direction:column;gap:8px;}
 .cg-sec.fullscreen-overlay{position:fixed;inset:0;z-index:9999;margin:0;border-radius:0;border:none;background:#060a12;padding:12px 14px;height:100vh;width:100vw;overflow:hidden;}
-.cg-svg-wrap{position:relative;width:100%;min-height:740px;height:78vh;background:#070b14 radial-gradient(rgba(56,189,248,.07) 1px,transparent 1px);background-size:24px 24px;border:1px solid #1e2d48;border-radius:9px;overflow:hidden;cursor:grab;}
+.cg-svg-wrap{position:relative;width:100%;min-height:700px;height:76vh;background:#070b14 radial-gradient(rgba(56,189,248,.07) 1px,transparent 1px);background-size:24px 24px;border:1px solid #1e2d48;border-radius:9px;overflow:hidden;cursor:grab;touch-action:none;}
 .cg-svg-wrap.dragging{cursor:grabbing;}
 .cg-sec.fullscreen-overlay .cg-svg-wrap{flex:1;min-height:0;height:auto;}
 #webCallGraphSvg{width:100%;height:100%;display:block;user-select:none;}
+.wcg-layout-bar{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;background:#070c17;border:1px solid #263756;padding:3px;border-radius:8px;}
+.wcg-lbtn{padding:4px 9px;font-size:11px;font-weight:800;border-radius:6px;border:1px solid transparent;background:transparent;color:#94a3b8;cursor:pointer;transition:all .14s ease;white-space:nowrap;}
+.wcg-lbtn:hover{color:#e2e8f0;background:rgba(56,189,248,.10);}
+.wcg-lbtn.on{background:linear-gradient(135deg,rgba(37,99,235,.36),rgba(14,165,233,.28));border-color:#38bdf8;color:#e0f2fe;box-shadow:0 0 9px rgba(56,189,248,.24);}
+.wcg-meta-pill{font-size:10.5px;font-family:ui-monospace,monospace;color:#7dd3fc;padding:2.5px 8px;border-radius:999px;border:1px solid rgba(56,189,248,.32);background:rgba(16,36,56,.52);white-space:nowrap;}
 .wcg-zoom-bar{display:flex;flex-wrap:wrap;align-items:center;gap:4px;}
 .wcg-zbtn{padding:4px 8px;font-size:11px;font-family:ui-monospace,monospace;font-weight:800;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;cursor:pointer;}
 .wcg-zbtn:hover{border-color:#38bdf8;color:#7dd3fc;}
@@ -2346,6 +2913,14 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button id="btnXpuDefault" class="v3-ctrl-btn on" style="margin-left:auto;padding:2px 8px;font-size:10px;" onclick="toggleXpuDefaultOn()">⚡ 監控: ON</button>
   </div>
 
+  <!-- LIVE MULTI-AGENT PS5 SANDBOX LEASE QUEUE BOARD -->
+  <div class="lease-live-bar idle" id="ps5LeaseBoard">
+    <span style="font-weight:900;color:#7dd3fc;white-space:nowrap;">🎮 PS5 沙盒租約佇列</span>
+    <span class="lease-holder-pill idle" id="leaseHolderPill">⚪ 沙盒空閒可租用（讀取中...）</span>
+    <span class="lease-queue-pill" id="leaseQueuePill" style="color:#94a3b8;">⏳ 排隊中: 無等待佇列 (0)</span>
+    <span class="pill mono" id="leaseUtilPill" style="margin-left:auto;background:#09101f;border:1px solid #1e2d48;color:#67e8f9;font-size:10.5px;font-weight:800;">沙盒利用率 0% · 0 輪</span>
+  </div>
+
   <div class="hero-grid" style="margin-bottom:6px;">
     <div class="media-col">
       <div class="vbox" id="vbox">
@@ -2410,6 +2985,91 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
           </details>
         </div>
 
+        <!-- Row 0.2: Crystal-Clear Traditional Chinese Causal Decision Banner ("Why This Action Now?") -->
+        <div class="why-banner" id="aiWhyBanner">
+          <div class="why-hd">
+            <span>🧠 AI 決策因果白話解讀（Why This Action Now?）</span>
+            <span class="pill mono" id="aiWhyCatPill" style="padding:1px 8px;font-size:10px;background:#0c4a6e;border:1px solid #38bdf8;color:#e0f2fe;">⚪ 待命觀測</span>
+            <span class="sync-pill" id="aiWhySyncPill" style="margin-left:auto;">🧭 小地圖↔3D: ⚪ 無導航</span>
+          </div>
+          <div class="why-main" id="aiWhyHeadline">⚪ AI 待命中：等待 V3.3 世界模型與 Minimal FSM 即時感知資料...</div>
+          <div class="why-sub" id="aiWhySubline">呼叫鏈: main_loop · 點擊「▶ 開始 AI」自動啟動任務閉迴路</div>
+        </div>
+
+        <!-- Row 0.35: 1-Minute 1 Hz CPU-Style Live Expected-Score Sparkline Card -->
+        <div class="vitality-card" id="liveVitalityCard">
+          <div class="vitality-hd">
+            <div class="vitality-title-col">
+              <div class="vitality-title-row">
+                <span id="vitTitle" style="font-size:12px;font-weight:900;color:#22c55e;">📈 即時戰力預期曲線（60s · 1Hz）</span>
+                <span class="pill mono" style="padding:1px 6px;font-size:9.5px;background:#0b1220;border:1px solid #243554;color:#94a3b8;">V(t) ∈ [0,100]</span>
+              </div>
+              <span class="vitality-reason" id="vitReasonPill">⚪ 觀測待命中</span>
+            </div>
+            <div class="vitality-metrics">
+              <div class="vitality-slope-col">
+                <span id="vitSlopePill" style="font-size:11px;font-weight:900;color:#94a3b8;">▶ +0.0 /10s</span>
+                <span id="vitRawText" style="font-size:9.5px;color:#64748b;">raw 50</span>
+              </div>
+              <div class="vitality-score-badge" id="vitScoreBadge">
+                <span class="vitality-score-num" id="vitScoreNum">50</span>
+                <span style="font-size:10px;color:#94a3b8;font-weight:700;">/100</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="vitality-plot-frame">
+            <div class="vitality-yaxis">
+              <span style="top:0%;">100</span>
+              <span style="top:30%;color:#4ade80;">70</span>
+              <span style="top:60%;color:#f87171;">40</span>
+              <span style="top:100%;">0</span>
+            </div>
+            <div class="vitality-svg-box">
+              <svg class="vitality-svg" id="vitalitySvg" viewBox="0 0 480 90" preserveAspectRatio="none" aria-label="60s Live Vitality Score Sparkline">
+                <defs>
+                  <linearGradient id="vitAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop id="vitGradTop" offset="0%" stop-color="#22c55e" stop-opacity="0.38" />
+                    <stop id="vitGradMid" offset="65%" stop-color="#22c55e" stop-opacity="0.12" />
+                    <stop id="vitGradBot" offset="100%" stop-color="#22c55e" stop-opacity="0.02" />
+                  </linearGradient>
+                </defs>
+                <!-- Healthy (>70) & Danger (<40) subtle bands -->
+                <rect x="0" y="0" width="480" height="27" fill="rgba(34,197,94,0.05)" />
+                <rect x="0" y="54" width="480" height="36" fill="rgba(239,68,68,0.06)" />
+                <!-- Vertical 15s time grid lines -->
+                <line x1="0" y1="0" x2="0" y2="90" stroke="rgba(255,255,255,0.07)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                <line x1="120" y1="0" x2="120" y2="90" stroke="rgba(255,255,255,0.06)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                <line x1="240" y1="0" x2="240" y2="90" stroke="rgba(255,255,255,0.06)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                <line x1="360" y1="0" x2="360" y2="90" stroke="rgba(255,255,255,0.06)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                <line x1="480" y1="0" x2="480" y2="90" stroke="rgba(255,255,255,0.14)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                <!-- Horizontal bounds & dashed threshold lines (70 green, 40 red) -->
+                <line x1="0" y1="0.5" x2="480" y2="0.5" stroke="rgba(255,255,255,0.08)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                <line x1="0" y1="89.5" x2="480" y2="89.5" stroke="rgba(255,255,255,0.08)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                <line x1="0" y1="27" x2="480" y2="27" stroke="rgba(34,197,94,0.62)" stroke-width="1.2" stroke-dasharray="5 4" vector-effect="non-scaling-stroke" />
+                <line x1="0" y1="54" x2="480" y2="54" stroke="rgba(239,68,68,0.68)" stroke-width="1.2" stroke-dasharray="5 4" vector-effect="non-scaling-stroke" />
+                <!-- Area gradient + glow + crisp main stroke -->
+                <path id="vitAreaFill" d="" fill="url(#vitAreaGrad)" />
+                <path id="vitLineGlow" d="" fill="none" stroke="rgba(34,197,94,0.28)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+                <path id="vitLineMain" d="" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+              </svg>
+              <div class="vitality-now-dot" id="vitNowDot"></div>
+            </div>
+          </div>
+          <div class="vitality-xaxis">
+            <span>-60s</span><span>-45s</span><span>-30s</span><span>-15s</span><span style="color:#22d3ee;font-weight:900;">NOW</span>
+          </div>
+
+          <div class="vitality-foot">
+            <span id="vitSubScores" style="color:#94a3b8;">進度 0/60 · 安全 0/25 · 階段 0/15</span>
+            <span class="vitality-surv-pill" id="vitSurvivalPill">🛡️ 建議觸發活命 SF</span>
+          </div>
+          <div class="vitality-alert" id="vitDropAlert">
+            <span>🚨 連續低分警報</span>
+            <span id="vitDropAlertText">V(t) &lt; 30 已持續 15s · 請立即檢查卡死/落水或觸發活命 SF</span>
+          </div>
+        </div>
+
         <!-- Row 0.5: Live SF Decision Intent Chain & 9-Bin 3-in-1 Corridor Cockpit Card (High Info Density on Default View!) -->
         <div class="sf-intent-card" id="sfCockpitCard">
           <div class="sf-row">
@@ -2432,15 +3092,23 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
               <div class="sf-row" id="sfK6Row" style="background:#070c17;border:1px solid #1e293b;border-radius:7px;padding:5px 7px;min-height:28px;">
                 <span class="mono" style="color:#22d3ee;font-size:10.5px;">🛡️ GF K6 按鍵白名單待命中</span>
               </div>
+              <div class="cvmatch-row" id="sfCvMatchRow">
+                <span class="mono" id="sfCvMatchText" style="color:#94a3b8;font-size:10.5px;">👁️ 視覺特徵匹配 (cv.match): 待命（0% OCR 純 CPU 特徵引擎就緒）</span>
+                <span class="cvmatch-badge" id="sfCvMatchBadge" style="margin-left:auto;">⚪ 待命</span>
+              </div>
               <div class="sf-row mono" id="sfTransMini" style="font-size:10px;color:#94a3b8;padding:0 2px;">
                 <span>🔄 最近呼叫/回傳：尚無轉換事件</span>
               </div>
             </div>
 
             <div class="corr9-wrap">
-              <div style="display:flex;align-items:center;justify-content:space-between;font-family:ui-monospace,monospace;font-size:10px;">
-                <strong style="color:#67e8f9;">🛣️ 9-Bin 三合一走廊 (綠=深度 · 藍=道路 · 紫=GPS)</strong>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;font-family:ui-monospace,monospace;font-size:10px;">
+                <strong style="color:#67e8f9;">🛣️ 9-Bin 三合一走廊 (綠=深度 · 藍=道路 · 青/紫=GPS)</strong>
                 <span id="sfCorrMeta" style="color:#94a3b8;">路面 -% • 路心 +0.00</span>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;font-family:ui-monospace,monospace;font-size:9.5px;">
+                <span style="color:#94a3b8;">🧭 小地圖 ↔ 3D 路心同步度：</span>
+                <span class="sync-pill" id="sfCorrSyncPill">⚪ 無導航</span>
               </div>
               <div class="corr9-gps">
                 <div class="corr9-gps-mid"></div>
@@ -2533,8 +3201,8 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
             </div>
             <div class="m-bars">
               <div class="m-brow"><span style="color:#fca5a5;">風險 Risk</span><div class="m-btrack"><div class="m-bfill" id="barRisk" style="width:0%;background:#ef4444;"></div></div><span id="txtRisk" style="text-align:right;">0%</span></div>
-              <div class="m-brow"><span style="color:#86efac;">動作信心</span><div class="m-btrack"><div class="m-bfill" id="barActConf" style="width:100%;background:#22c55e;"></div></div><span id="txtActConf" style="text-align:right;">100%</span></div>
-              <div class="m-brow"><span style="color:#67e8f9;">分佈 OOD</span><div class="m-btrack"><div class="m-bfill" id="barOod" style="width:100%;background:#22d3ee;"></div></div><span id="txtOod" style="text-align:right;">100%</span></div>
+              <div class="m-brow" title="Shadow 診斷（100% SF 模式下 V3.3 僅感知）"><span id="lblActConf" style="color:#86efac;">動作信心</span><div class="m-btrack"><div class="m-bfill" id="barActConf" style="width:100%;background:#22c55e;"></div></div><span id="txtActConf" style="text-align:right;">100%</span></div>
+              <div class="m-brow" title="Shadow 診斷（100% SF 模式下 V3.3 僅感知）"><span id="lblOod" style="color:#67e8f9;">分佈 OOD</span><div class="m-btrack"><div class="m-bfill" id="barOod" style="width:100%;background:#22d3ee;"></div></div><span id="txtOod" style="text-align:right;">100%</span></div>
               <div class="m-brow"><span style="color:#fdba74;">卡死 Stuck</span><div class="m-btrack"><div class="m-bfill" id="barStuck" style="width:0%;background:#f97316;"></div></div><span id="txtStuck" style="text-align:right;">0%</span></div>
               <div class="m-brow"><span style="color:#d8b4fe;">誤差 RMSE</span><div class="m-btrack"><div class="m-bfill" id="barRmse" style="width:0%;background:#a855f7;"></div></div><span id="txtRmse" style="text-align:right;">0.00</span></div>
               <div class="m-brow"><span style="color:#38bdf8;">時速 Speed</span><div class="m-btrack"><div class="m-bfill" id="barEgoSpeed" style="width:0%;background:#38bdf8;"></div></div><span id="txtEgoSpeed" style="text-align:right;">0.00</span></div>
@@ -2585,9 +3253,17 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
         <span style="color:#38bdf8;font-weight:900;">📍 自我感知：</span>
         <span id="rmSelfState" style="color:#fde047;font-weight:800;">辨識中</span>
         <span id="rmSelfSpeed" style="color:#67e8f9;">速度 0.00</span>
+        <span class="sync-pill" id="rmSelfSync">⚪ 無導航</span>
+        <span id="rmSelfCvMatch" style="color:#94a3b8;font-size:10.5px;">👁️ cv.match 待命</span>
         <span id="rmSelfOwner" style="color:#94a3b8;">控制權: 待命</span>
         <a href="/api/v3/fsm/graph.html?autolive=1" target="_blank" style="margin-left:auto;color:#86efac;text-decoration:none;font-size:10px;border:1px solid #166534;padding:2px 7px;border-radius:5px;background:#052e16;font-weight:800;">🎛️ 完整節點編輯器 ↗</a>
         <a href="/api/v3/fsm_lamps" target="_blank" style="color:#818cf8;text-decoration:none;font-size:10px;border:1px solid #312e81;padding:2px 6px;border-radius:5px;background:#0f172a;">🔍 JSON</a>
+      </div>
+
+      <!-- Tab 2 Causal Explanation Banner -->
+      <div class="why-banner" id="rmWhyBanner" style="padding:6px 10px;">
+        <div class="why-main" id="rmWhyHeadline" style="font-size:11.8px;">🧠 AI 決策因果解讀載入中...</div>
+        <div class="why-sub" id="rmWhySubline">呼叫鏈待命中</div>
       </div>
 
       <div class="v3-stage6-track"><div class="v3-stage6-fill" id="v3Stage6Fill" style="width:16.7%;"></div></div>
@@ -2603,31 +3279,37 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <!-- True SF/GF Live Interactive Call Graph (↺ LOOP + CALL ──► + ◄── RETURN) -->
     <div class="cg-sec" id="webCgSection">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;">
-        <strong style="color:#7dd3fc;font-size:13px;">🕸️ SF / GF 即時控制流 Call Graph（12 SF + GF K2–K6）</strong>
-        <span class="mono" style="font-size:11px;color:#38bdf8;font-weight:800;">━━► CALL</span>
-        <span class="mono" style="font-size:11px;color:#34d399;font-weight:800;">┈┈► RETURN</span>
-        <span class="mono" style="font-size:11px;color:#c084fc;font-weight:800;">↺ LOOP</span>
-        <span class="mono" style="font-size:11px;color:#fbbf24;font-weight:800;">╍╍► K3 Feedback</span>
-        <span class="mono" style="font-size:11px;color:#22d3ee;font-weight:800;">🛡️ GF 60Hz 遮罩</span>
+        <strong style="color:#7dd3fc;font-size:13px;">🕸️ SF / GF 即時控制流 Call Graph</strong>
+        <div class="wcg-layout-bar" id="wcgLayoutBar" role="tablist" aria-label="Call Graph 佈局切換">
+          <button type="button" class="wcg-lbtn on" data-wlayout="adaptive" onclick="wcgSetLayoutMode('adaptive')" title="依容器寬度自動折行 1–4 欄平衡階層（預設）">📐 自適應階層</button>
+          <button type="button" class="wcg-lbtn" data-wlayout="spine" onclick="wcgSetLayoutMode('spine')" title="左側主任務縱向流水線 + 右側水平原子技能分支">🧬 縱向脊柱</button>
+          <button type="button" class="wcg-lbtn" data-wlayout="focus" onclick="wcgSetLayoutMode('focus')" title="中央展開 activeCallStack 與直接子技能，待命 SF 收納至技能架">🎯 聚焦執行中</button>
+        </div>
+        <span class="wcg-meta-pill" id="wcgMetaBadge">自適應 · 載入中</span>
+        <span class="mono" style="font-size:10.5px;color:#38bdf8;font-weight:800;">━━► CALL</span>
+        <span class="mono" style="font-size:10.5px;color:#34d399;font-weight:800;">┈┈► RETURN</span>
+        <span class="mono" style="font-size:10.5px;color:#c084fc;font-weight:800;">↺ LOOP</span>
+        <span class="mono" style="font-size:10.5px;color:#fbbf24;font-weight:800;">╍╍► K3</span>
+        <span class="mono" style="font-size:10.5px;color:#22d3ee;font-weight:800;">🛡️ K6</span>
         <span class="mono" id="skillLampSummary" style="margin-left:auto;font-size:11px;color:#94a3b8;">載入中...</span>
         <div class="wcg-zoom-bar">
-          <button type="button" class="wcg-zbtn" onclick="wcgZoomBy(1.18)" title="縮小">🔍 −</button>
-          <button type="button" class="wcg-zbtn on" data-wz="fit" onclick="wcgSetZoom('fit')" title="適應全圖">Fit</button>
+          <button type="button" class="wcg-zbtn" onclick="wcgZoomBy(0.84)" title="縮小">🔍 −</button>
+          <button type="button" class="wcg-zbtn on" data-wz="fit" onclick="wcgSetZoom('fit')" title="自動適應容器大小（雙擊空白畫布亦可自動適應）">🎯 Fit</button>
           <button type="button" class="wcg-zbtn" data-wz="100" onclick="wcgSetZoom('100')">100%</button>
           <button type="button" class="wcg-zbtn" data-wz="130" onclick="wcgSetZoom('130')">130%</button>
           <button type="button" class="wcg-zbtn" data-wz="160" onclick="wcgSetZoom('160')">160%</button>
-          <button type="button" class="wcg-zbtn" onclick="wcgZoomBy(0.84)" title="放大">🔍 +</button>
+          <button type="button" class="wcg-zbtn" onclick="wcgZoomBy(1.18)" title="放大">🔍 +</button>
           <button type="button" class="wcg-zbtn fs" id="btnWebCgFullscreen" onclick="toggleWebCgFullscreen()">⛶ 全螢幕放大 Call Graph</button>
           <button type="button" class="v3-ctrl-btn" id="btnToggleEmbedEditor" onclick="toggleEmbeddedGraphEditor()" style="border-color:#38bdf8;color:#7dd3fc;">🎛️ 展開內嵌節點編輯器</button>
         </div>
       </div>
 
       <div class="cg-svg-wrap" id="webCgSvgWrap">
-        <svg id="webCallGraphSvg" viewBox="0 0 1860 1260" preserveAspectRatio="xMidYMid meet"></svg>
+        <svg id="webCallGraphSvg"></svg>
       </div>
 
       <div id="webCgNodeDetail" class="mono" style="padding:7px 10px;background:#070c17;border:1px solid #1e2d48;border-radius:7px;font-size:11.5px;color:#cbd5e1;">
-        💡 點擊上方 Call Graph 任一 SF 或 GF 節點可檢視檔案行號、K6 允許按鍵、回傳結果 <code>{reason}</code> 與呼叫次數（支援滑鼠滾輪縮放與拖曳平移）。
+        💡 點擊任一 SF / GF 節點檢視詳情與開啟節點編輯器 · 拖曳空白畫布平滑平移 <code>(panX, panY)</code> · 滾輪縮放 · 雙擊空白處或按 <code>🎯 Fit</code> 自動適應視窗。
       </div>
 
       <!-- Recent CALL / RETURN / LOOP Transition Feed -->
@@ -2802,6 +3484,304 @@ let xpuWindowSec = 5, xpuPaused = false, xpuDefaultOn = true, lastXpuData = null
 let webFsmOverrides = null;
 let webSelectedCgNodeId = null;
 let lastFsmLampsData = null;
+let lastLeaseData = null;
+
+const WEB_QTE_ZH = {
+  none: '無提示',
+  door_prompt: '車門互動 (△)',
+  lockpick_hotwire: '開鎖/點火 (R環)',
+  menu_confirm: '選單確認 (✕/○)'
+};
+
+function webFriendlyTagZh(rawTag) {
+  const clean = String(rawTag || '').trim();
+  if (!clean || clean === 'NONE' || clean.includes('neural_passthrough')) return '🧠 V3.3 神經直通';
+  const low = clean.toLowerCase();
+  if (low.includes('corridor_sf_drive') || low.includes('opt_a_drive_pass')) return '🛣️ 三合一走廊巡航';
+  if (low.includes('steal_getaway')) return '🚗 點火後穩定起步';
+  if (low.includes('ego_stuck_rev')) return '⏪ 受阻倒車脫困';
+  if (low.includes('side_keepout')) return '🚧 側向防擦撞修正';
+  if (low.includes('pullout_creep')) return '🚗 起步緩行切出';
+  if (low.includes('ood_caution')) return '⚠️ 陌生場景降速';
+  if (low.includes('k3_engine_off') || low.includes('hotwire') || low.includes('mash_circle')) return '🔑 K3 接線點火';
+  if (low.includes('lockpick_hold_peak')) return '🎯 R環紅點鎖定推桿';
+  if (low.includes('lockpick')) return '🔓 掃描 R環開鎖';
+  if (low.includes('switch_seat')) return '💺 副駕換回駕駛座';
+  if (low.includes('set_paynspray_waypoint_wait')) return '🗺️ 地圖動畫穩定等待';
+  if (low.includes('set_paynspray_waypoint') || low.includes('menu_atlas')) return '🗺️ 噴漆店選單導航';
+  if (low.includes('sell_menu')) return '💰 噴漆店賣車確認';
+  if (low.includes('hold_tri') || low.includes('door_prompt')) return '🚗 長按△開門上車';
+  if (low.includes('break_window') || low.includes('mash_square')) return '⬜ 連按□破窗/互動';
+  if (low.includes('wake_cam')) return '🎥 喚醒視角掃描';
+  if (low.includes('lock_dock_at_door')) return '🚪 已精準停靠車門';
+  if (low.includes('lock_sidestep')) return '🚧 步行繞開障礙柱';
+  if (low.includes('lock_approach_flank')) return '🎯 PD視覺伺服貼近車門';
+  if (low.includes('lock_acquire_target')) return '🔍 走廊掃視鎖定目標車';
+  if (low.includes('sysid_pack')) return '🧪 V4.0 SysID 物理激發採集';
+  if (low.includes('scan_for_car') || low.includes('approach') || low.includes('target')) return '🎯 步行鎖車接近';
+  return '🧩 ' + clean.replace(/^pos:/, '');
+}
+
+function webComputeCalibratedSpeed(d) {
+  const s1St = String(d.s1State || 'unknown');
+  const raw = Math.max(0, Number(d.egoSpeed || 0));
+  const motion = Number(d.motionEma || 0);
+  const flow = Number(d.flowMagMean || 0);
+  const actC = d.actCont || {};
+  const lastAct = (d.minimalFSM && d.minimalFSM.lastAction) || {};
+  const r2 = Math.max(Number(actC.r2 || 0) / 255, Number(lastAct.r2 || 0));
+  const l2 = Math.max(Number(actC.l2 || 0) / 255, Number(lastAct.l2 || 0));
+
+  if (['map', 'menu', 'loading', 'cutscene'].includes(s1St)) {
+    return { cal01: 0, raw, isIdle: true, color: '#94a3b8', badgeZh: `⏸️ 介面靜止 (raw ${raw.toFixed(2)})`, gaugeZh: `靜止 (${raw.toFixed(2)})` };
+  }
+  if ((motion < 0.35 && r2 < 0.05 && flow < 0.015) || (raw < 0.23 && motion < 0.22 && r2 < 0.05)) {
+    return { cal01: 0, raw, isIdle: true, color: '#fb923c', badgeZh: `🛑 靜止怠速 (raw ${raw.toFixed(2)})`, gaugeZh: `怠速 (${raw.toFixed(2)})` };
+  }
+  if (s1St === 'on_foot') {
+    const cal = Math.max(0.06, Math.min(1, Math.max(raw - 0.08, motion * 0.26)));
+    return { cal01: cal, raw, isIdle: false, color: '#34d399', badgeZh: `🚶 步行移動 ${cal.toFixed(2)}`, gaugeZh: `${cal.toFixed(2)}` };
+  }
+  if (l2 > 0.32 && r2 < 0.08) {
+    const cal = Math.max(0.06, Math.min(1, Math.max(0, raw - 0.08)));
+    return { cal01: cal, raw, isIdle: false, color: '#facc15', badgeZh: `⏪ 煞車/倒車 (raw ${raw.toFixed(2)})`, gaugeZh: `倒車 ${raw.toFixed(2)}` };
+  }
+  const cal = Math.max(0.04, Math.min(1, (raw - 0.11) / 0.89));
+  const pref = cal < 0.22 ? '🚗 慢行起步' : '🏎️ 行駛中';
+  return { cal01: cal, raw, isIdle: false, color: '#38bdf8', badgeZh: `${pref} ${cal.toFixed(2)} (raw ${raw.toFixed(2)})`, gaugeZh: `${cal.toFixed(2)}` };
+}
+
+function webComputeGpsAndSync(d) {
+  const mn = d.minimapNav || {};
+  const mmConf = Number(d.minimapGpsConf || 0);
+  const mmSteer = Number(d.minimapNavSteer || 0);
+  const routeCol = String(mn.gpsRouteColor || '').toLowerCase();
+  const isCyan = routeCol.includes('cyan') || routeCol.includes('blue');
+  const hasMm = !!mn.gpsRouteDetected || mmConf >= 0.25 || Math.abs(mmSteer) > 0.015;
+  const hasAux = !!(d.gpsDetected || d.hasGpsAux);
+  const hasAnyGps = hasMm || hasAux;
+  let navSteer = 0;
+  if (mn.gpsRouteDetected && Number.isFinite(Number(mn.correctedNavSteer))) navSteer = Number(mn.correctedNavSteer);
+  else if (hasMm) navSteer = mmSteer;
+  else if (hasAux) navSteer = Number(d.navSteerAux || 0);
+  navSteer = Math.max(-1, Math.min(1, navSteer));
+
+  const sgn = navSteer >= 0 ? '+' : '';
+  let gpsBadgeZh = '⚪ 無GPS', gpsPinZh = '· 無 GPS 路線', gpsColor = '#64748b';
+  if (hasMm && isCyan) {
+    gpsBadgeZh = `🔵 青線GPS ${sgn}${navSteer.toFixed(2)}`;
+    gpsPinZh = `▼ 青線GPS ${sgn}${navSteer.toFixed(2)}${mmConf > 0 ? ' (' + Math.round(mmConf * 100) + '%)' : ''}`;
+    gpsColor = '#22d3ee';
+  } else if (hasMm) {
+    gpsBadgeZh = `🟣 紫線GPS ${sgn}${navSteer.toFixed(2)}`;
+    gpsPinZh = `▼ 紫線GPS ${sgn}${navSteer.toFixed(2)}${mmConf > 0 ? ' (' + Math.round(mmConf * 100) + '%)' : ''}`;
+    gpsColor = '#c084fc';
+  } else if (hasAux) {
+    gpsBadgeZh = `🧭 導航GPS ${sgn}${navSteer.toFixed(2)}`;
+    gpsPinZh = `▼ 導航GPS ${sgn}${navSteer.toFixed(2)}`;
+    gpsColor = '#38bdf8';
+  }
+
+  const hasRoad = !!d.hasRoad;
+  const roadFrac = Number(d.roadFrac || 0);
+  const rcx = Number(d.roadCenterX || 0);
+  const lcr = d.depthClearanceLCR || [0.85, 0.85, 0.85];
+  const d9 = Array.isArray(d.corridorDepth9) && d.corridorDepth9.length === 9 ? d.corridorDepth9 : null;
+  const r9 = Array.isArray(d.corridorRoad9) && d.corridorRoad9.length === 9 ? d.corridorRoad9 : null;
+  let syncPillZh = '⚪ 無導航', syncColor = '#94a3b8', syncBorder = '#334155', syncDelta = 0, syncScore = 0;
+  if (hasAnyGps) {
+    if (!hasRoad && roadFrac < 0.05) {
+      syncDelta = Math.abs(navSteer);
+      syncPillZh = '🟠 3D無路 (依小地圖)';
+      syncColor = '#fdba74'; syncBorder = '#f97316';
+    } else {
+      const corrX = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
+      const rcxC = Math.max(-1, Math.min(1, rcx));
+      const drW = corrX.map((xi, i) => {
+        const rv = r9 ? Math.max(0, Math.min(1, Number(r9[i] || 0))) : (0.65 * Math.exp(-((xi - rcxC) ** 2) / (2 * 0.45 * 0.45)));
+        const dvRaw = d9 ? Math.max(0, Math.min(1, Number(d9[i] || 0))) : 0.75;
+        const dv = dvRaw < 0.30 ? 0 : dvRaw;
+        return dv * rv;
+      });
+      const wTot = drW.reduce((a, b) => a + b, 0);
+      const x3d = wTot > 1e-5 ? corrX.reduce((acc, xi, i) => acc + xi * drW[i], 0) / wTot : rcxC;
+      syncDelta = Math.abs(navSteer - x3d);
+      let nkW = 0, nfSum = 0;
+      corrX.forEach((xi, i) => {
+        const kw = Math.exp(-((xi - navSteer) ** 2) / (2 * 0.28 * 0.28));
+        nkW += kw; nfSum += kw * drW[i];
+      });
+      const corrFeas = Math.max(0, Math.min(1, (nkW > 1e-6 ? (nfSum / nkW) : 0) / 0.42));
+      const headingAgree = Math.max(0, Math.min(1, 1 - syncDelta / 1.10));
+      let camAlign = 1.0;
+      if (mn.arrowDetected) {
+        const rawA = Math.abs(Number(mn.arrowHeadingDeg || 0)) % 360;
+        const absArrow = rawA > 180 ? (360 - rawA) : rawA;
+        if (absArrow > 30) camAlign = Math.max(0, Math.min(1, Math.cos(Math.min(90, absArrow) * Math.PI / 180)));
+      }
+      syncScore = Math.max(0, Math.min(1, camAlign * (0.55 * headingAgree + 0.45 * corrFeas)));
+      const centerOpen = ((drW[3] + drW[4] + drW[5]) / 3) >= 0.24;
+      const scPct = Math.round(syncScore * 100);
+      if (syncScore >= 0.68) {
+        syncPillZh = `🟢 同步一致 (${scPct}%·Δ${syncDelta.toFixed(2)})`;
+        syncColor = '#86efac'; syncBorder = '#22c55e';
+      } else if (syncScore >= 0.35 && Math.abs(navSteer) >= 0.28 && centerOpen) {
+        syncPillZh = `🟡 路口預轉彎 (${scPct}%·等3D缺口)`;
+        syncColor = '#fde047'; syncBorder = '#eab308';
+      } else {
+        syncPillZh = `🔴 鏡頭/高架失步 (${scPct}%·3D主控)`;
+        syncColor = '#fca5a5'; syncBorder = '#ef4444';
+      }
+    }
+  }
+  return { hasAnyGps, hasMm, isCyan, navSteer, gpsBadgeZh, gpsPinZh, gpsColor, syncDelta, syncScore, syncPillZh, syncColor, syncBorder };
+}
+
+function webBuildCausalMeaning(d) {
+  const mf = d.minimalFSM || {};
+  const gf = mf.guardFlags || {};
+  const lm = mf.lastMatch || {};
+  const actC = d.actCont || {};
+  const lastAct = mf.lastAction || {};
+  const spd = webComputeCalibratedSpeed(d);
+  const gps = webComputeGpsAndSync(d);
+
+  const r2 = Math.max(Number(actC.r2 || 0) / 255, Number(lastAct.r2 || 0));
+  const l2 = Math.max(Number(actC.l2 || 0) / 255, Number(lastAct.l2 || 0));
+  const lx = actC.lx ? (Number(actC.lx) / 32767) : Number(lastAct.lx || 0);
+  const ly = actC.ly ? (Number(actC.ly) / 32767) : Number(lastAct.ly || 0);
+  const rx = actC.rx ? (Number(actC.rx) / 32767) : Number(lastAct.rx || 0);
+  const ry = actC.ry ? (Number(actC.ry) / 32767) : Number(lastAct.ry || 0);
+  const btns = Array.from(new Set([...(actC.activeKeys || []), ...(lastAct.buttons || [])]));
+
+  const stack = Array.isArray(mf.activeCallStack) && mf.activeCallStack.length
+    ? mf.activeCallStack
+    : (mf.active && mf.entrySkill ? [mf.entrySkill] : []);
+  const leaf = stack.length ? stack[stack.length - 1] : '';
+  const lastTag = String(mf.lastTag || '');
+  const lowTag = lastTag.toLowerCase();
+  const lowLeaf = leaf.toLowerCase();
+  const k6Stage = String(gf.actionMaskStage || '');
+  const k6Blocked = Number(gf.actionMaskBlockedCount || 0);
+  const masked = Array.isArray(gf.lastMaskedInputs) ? gf.lastMaskedInputs : [];
+  const k6Suffix = masked.length ? `（🛡️ K6 已攔截雜訊鍵: ${masked.join(', ')}）` : '';
+
+  const depth9 = Array.isArray(d.corridorDepth9) && d.corridorDepth9.length === 9 ? d.corridorDepth9 : null;
+  const lcr = d.depthClearanceLCR || [0.85, 0.85, 0.85];
+  const cClrPct = Math.round((depth9 ? Number(depth9[4]) : Number(lcr[1] ?? 0.85)) * 100);
+  const rcx = Number(d.roadCenterX || 0);
+  const rcxSgn = rcx >= 0 ? '+' : '';
+  const roadDesc = !d.hasRoad
+    ? '無明顯道路語意'
+    : (Math.abs(rcx) <= 0.08 ? `路心居中 (${rcxSgn}${rcx.toFixed(2)})` : `路心${rcx > 0 ? (rcx > 0.24 ? '偏右' : '微右') : (rcx < -0.24 ? '偏左' : '微左')} (${rcxSgn}${rcx.toFixed(2)})`);
+
+  const cmScore = Math.max(0, Math.min(1, Number(lm.score || 0)));
+  const cmHas = cmScore > 0.001;
+  const cmPct = Math.round(cmScore * 100);
+  const s1St = String(d.s1State || 'unknown');
+  const s1Zh = String(d.s1StateZh || '❓ 辨識中');
+  const fmtPct = v => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}%`;
+
+  const chainStr = stack.length ? stack.join(' ➔ ') : String(mf.entrySkill || 'main_loop');
+  let sublineZh = `呼叫鏈: ${chainStr} · 狀態: ${webFriendlyTagZh(lastTag)}${(k6Stage && k6Stage !== 'none') ? ` · 🛡️ K6[${k6Stage}] 累計攔截 ${k6Blocked}` : ''}`;
+  let catZh = '🚗 三合一走廊巡航', headlineZh = '', accent = '#22d3ee';
+
+  const dets = Array.isArray(d.detections) ? d.detections : [];
+  const extVeh = dets.find(x => x && !x.isEgo && (x.classIndex === 0 || String(x.label || '').toLowerCase() === 'vehicle'));
+
+  if (mf.emergencyStop) {
+    catZh = '🛑 護欄急停'; accent = '#ef4444';
+    headlineZh = `🛑 Slot 1 安全護欄強制急停（${mf.stopReason || '安全守衛觸發'}）→ 已切斷全部搖桿與油門輸出`;
+  } else if (d.humanTakeover) {
+    catZh = '🎮 手把接管'; accent = '#fb923c';
+    headlineZh = `🎮 P0 實體手把接管中：玩家手動操控最高優先 → AI 暫停輸出（${s1Zh} · ${spd.badgeZh}）`;
+  } else if (!d.aiRunning && !mf.active) {
+    catZh = '⚪ 待命觀測'; accent = '#38bdf8';
+    headlineZh = `⚪ AI 待命中：目前畫面「${s1Zh}」· ${spd.badgeZh} · 前方淨空 ${cClrPct}% · ${gps.gpsBadgeZh}`;
+    sublineZh = `點擊「▶ 開始 AI」由 ${mf.entrySkill || 'main_loop'} 自動啟動閉迴路任務`;
+  } else if (lowLeaf.includes('lockpick') || lowTag.includes('lockpick') || d.s1QTE === 'lockpick_hotwire') {
+    catZh = '🔑 點火/開鎖 QTE'; accent = '#facc15';
+    const scTxt = cmHas ? `score=${cmScore.toFixed(2)}` : `信心 ${Math.round(Number(d.qteConfidence || 0) * 100)}%`;
+    headlineZh = `🔑 車內點火 QTE：掃描 (R) 圓環紅區甜蜜點 (${scTxt}) → 右搖桿推向峰值 (${rx >= 0 ? '+' : ''}${rx.toFixed(2)}, ${ry >= 0 ? '+' : ''}${ry.toFixed(2)})${k6Suffix}`;
+  } else if (gf.k3NeedsHotwire || lowLeaf.includes('hotwire') || lowTag.includes('hotwire') || lowTag.includes('k3_engine_off') || k6Stage === 'qte_mash_circle') {
+    catZh = '🔑 K3 接線點火'; accent = '#fb923c';
+    headlineZh = `🔑 K3 未點火救援：偵測車內踩油門仍零速（引擎未發動）→ 自動連按 ○ / R 搖桿脈衝接線點火${k6Suffix}`;
+  } else if (lowLeaf.includes('switch_seat') || lowTag.includes('switch_seat') || k6Stage === 'switch_seat') {
+    catZh = '💺 副駕換座'; accent = '#34d399';
+    headlineZh = `💺 副駕自動換座：右下角視覺特徵比對「換座位 ▷」${cmHas ? ' (' + cmPct + '%)' : ''} → 點按 ▶ 方向鍵切回駕駛座${k6Suffix}`;
+  } else if (lowLeaf.includes('mash_square') || lowTag.includes('break_window') || lowTag.includes('mash_square') || k6Stage === 'qte_mash_square') {
+    catZh = '⬜ 破窗/連按 QTE'; accent = '#f472b6';
+    headlineZh = `⬜ 方塊互動 QTE：視覺偵測 □ 提示${cmHas ? ' (' + cmPct + '%)' : ''} → 連按 □ 破窗/解鎖進入車內${k6Suffix}`;
+  } else if (lowTag.includes('hold_tri') || lowTag.includes('door_prompt') || k6Stage === 'door_prompt_triangle' || d.s1QTE === 'door_prompt') {
+    catZh = '🚗 車門上車'; accent = '#34d399';
+    headlineZh = `🚗 車門互動上車：已貼近車門觸發 △ 提示 → 長按 △ 開門入座（K6 鎖定視角防亂轉）${k6Suffix}`;
+  } else if (lowLeaf.includes('paynspray') || lowLeaf.includes('menu') || lowTag.includes('paynspray') || lowTag.includes('sell_menu') || k6Stage === 'map_waypoint' || k6Stage === 'sell_car_menu' || s1St === 'map' || s1St === 'menu') {
+    const isSell = lowLeaf.includes('sell') || lowTag.includes('sell_menu') || k6Stage === 'sell_car_menu';
+    catZh = isSell ? '💰 噴漆店賣車' : '🗺️ 閉迴路地圖導航'; accent = '#38bdf8';
+    const mNote = cmHas ? `選單視覺匹配 (${cmPct}%)` : (s1St === 'map' ? '全螢幕地圖已開啟' : '選單畫面辨識中');
+    const actNote = btns.length
+      ? (isSell ? `點按 [${btns.join('+')}] 確認賣車` : `點按 [${btns.join('+')}] 選取「🚗 載具 → 給點顏色噴漆店」`)
+      : (lowTag.includes('wait') ? '等待 0.65s 選單游標穩定後執行下一步' : '自動導航標記「給點顏色噴漆店」');
+    headlineZh = `${isSell ? '💰 噴漆店賣車選單' : '🗺️ 閉迴路地圖導航'}：${mNote} → ${actNote}${k6Suffix}`;
+  } else if (s1St === 'on_foot' || lowLeaf.includes('steal_car') || lowLeaf.includes('approach') || k6Stage === 'on_foot') {
+    if (extVeh) {
+      const areaPct = Math.max(1, Math.round(Number(extVeh.w || 0.1) * Number(extVeh.h || 0.1) * 100));
+      catZh = '🎯 步行鎖車'; accent = '#facc15';
+      headlineZh = `🎯 步行鎖車接近：偵測前方車輛 (cx=${Number(extVeh.cx || 0.5).toFixed(2)}, 佔比 ${areaPct}%) → 對準車門前進 (LX=${fmtPct(lx)}, LY=${fmtPct(ly)})${k6Suffix}`;
+    } else {
+      catZh = '🚶 步行尋車'; accent = '#22d3ee';
+      headlineZh = `🚶 步行尋車掃描：前方淨空 ${cClrPct}% × ${roadDesc} → 沿道路走廊推進搜尋可駕駛車輛 (LX=${fmtPct(lx)}, LY=${fmtPct(ly)})${k6Suffix}`;
+    }
+  } else if (d.safetyBrakeActive || lowTag.includes('stuck_rev') || (l2 > 0.25 && r2 < 0.08)) {
+    catZh = '🚨 防撞/倒車脫困'; accent = '#ef4444';
+    headlineZh = `🚨 走廊防撞脫困：前方淨空 ${cClrPct}% × 風險 ${Math.round(Number(d.riskProbCal || 0) * 100)}% → 煞車/倒車 L2=${Math.round(l2 * 100)}%、反打方向盤 LX=${fmtPct(lx)}${k6Suffix}`;
+  } else {
+    catZh = '🚗 三合一走廊巡航'; accent = '#22c55e';
+    const gpsTxt = gps.hasAnyGps ? gps.gpsBadgeZh : '無導航沿路巡航';
+    headlineZh = `🚗 三合一走廊巡航：前方淨空 ${cClrPct}% × ${roadDesc} × ${gpsTxt} → 方向盤 LX=${fmtPct(lx)}、油門 R2=${Math.round(r2 * 100)}%${k6Suffix}`;
+  }
+
+  return { catZh, headlineZh, sublineZh, accent, spd, gps };
+}
+
+function renderPs5LeaseBoard(ld) {
+  if (!ld || !ld.ok) return;
+  lastLeaseData = ld;
+  const bar = document.getElementById('ps5LeaseBoard');
+  const hEl = document.getElementById('leaseHolderPill');
+  const qEl = document.getElementById('leaseQueuePill');
+  const uEl = document.getElementById('leaseUtilPill');
+  const isAct = ld.statusState === 'active_lease' || ld.statusState === 'boot_guard';
+  if (bar) bar.classList.toggle('idle', !isAct);
+  if (hEl) {
+    hEl.textContent = ld.holderDisplayZh || '⚪ 沙盒空閒可租用';
+    hEl.classList.toggle('idle', !isAct);
+  }
+  if (qEl) {
+    const qCnt = Array.isArray(ld.queue) ? ld.queue.length : 0;
+    qEl.textContent = ld.queueDisplayZh || '⏳ 排隊中: 無等待佇列 (0)';
+    qEl.style.color = qCnt > 0 ? '#fde047' : '#94a3b8';
+    qEl.style.borderColor = qCnt > 0 ? '#eab308' : '#263756';
+  }
+  if (uEl) {
+    const st = ld.stats || {};
+    const util = Number(st.sandboxUtilizationPct || 0).toFixed(0);
+    const sess = Number(st.totalSessions || 0);
+    const handoff = ld.lastHandoffZh ? ` · ${ld.lastHandoffZh}` : '';
+    uEl.textContent = `沙盒利用率 ${util}% · 已交棒 ${sess} 輪${handoff}`;
+  }
+}
+
+async function pollPs5Lease() {
+  if (document.hidden) return;
+  try {
+    const r = await fetch('/api/v3/lease', { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      renderPs5LeaseBoard(j);
+    }
+  } catch (_) {}
+}
 
 const WEB_K6_STAGE_MASKS = {
   driving: { allowAxes: ['LX', 'R2', 'L2'], allowButtons: [] },
@@ -2841,7 +3821,15 @@ function setTab(t) {
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'p-' + t));
   syncModelsPoll();
   fetchTabData();
-  if (t === 'tree') requestAnimationFrame(drawWires);
+  if (t === 'tree') {
+    requestAnimationFrame(() => {
+      drawWires();
+      if (lastFsmLampsData) {
+        renderWebCallGraphSVG(lastFsmLampsData);
+        if (wcgState.zoomMode === 'fit') wcgFitToContainer();
+      }
+    });
+  }
   if (t === 'xpu' && lastXpuData) requestAnimationFrame(() => drawXpuCanvas(lastXpuData));
 }
 
@@ -4257,10 +5245,11 @@ function drawV3VideoOverlay(d) {
     ctx.stroke();
     ctx.restore();
 
-    // 3c. Bottom-Left Compact V3.3 Telemetry Strip
-    const spd = Number(d.egoSpeed || 0);
+    // 3c. Bottom-Left Compact V3.3 Telemetry Strip (Calibrated Speed + Friendly Tag)
+    const calSpd = webComputeCalibratedSpeed(d);
     const risk = Math.round(Number(d.riskProbCal || 0) * 100);
-    const hudTxt = `${d.s1StateZh || '-'} | 🏎️ ${spd.toFixed(2)} | ⚠️ Risk ${risk}% | FSM: ${d.fsmOverride || 'IDLE'}`;
+    const tagZh = webFriendlyTagZh((d.minimalFSM && d.minimalFSM.lastTag) || d.fsmOverride || '');
+    const hudTxt = `${d.s1StateZh || '-'} | ${calSpd.badgeZh} | ⚠️ Risk ${risk}% | ${tagZh}`;
     ctx.font = 'bold 11px ui-monospace,monospace';
     const twTxt = ctx.measureText(hudTxt).width + 16;
     ctx.fillStyle = 'rgba(7,12,23,0.72)';
@@ -4612,9 +5601,180 @@ function drawModelTrajCanvas(d) {
   ctx.restore();
 }
 
+let lastVitalitySig = '';
+let lastV22StatusAt = 0;
+
+function vitalityColorSet(score) {
+  if (score >= 70) {
+    return {
+      hex: '#22c55e',
+      glow: 'rgba(34,197,94,0.28)',
+      halo: 'rgba(34,197,94,0.32)',
+      bg: 'rgba(34,197,94,0.15)',
+      border: 'rgba(34,197,94,0.56)',
+      cardBorder: 'rgba(34,197,94,0.42)'
+    };
+  }
+  if (score >= 40) {
+    return {
+      hex: '#f59e0b',
+      glow: 'rgba(245,158,11,0.28)',
+      halo: 'rgba(245,158,11,0.32)',
+      bg: 'rgba(245,158,11,0.16)',
+      border: 'rgba(245,158,11,0.58)',
+      cardBorder: 'rgba(245,158,11,0.44)'
+    };
+  }
+  return {
+    hex: '#ef4444',
+    glow: 'rgba(239,68,68,0.32)',
+    halo: 'rgba(239,68,68,0.36)',
+    bg: 'rgba(239,68,68,0.18)',
+    border: 'rgba(239,68,68,0.68)',
+    cardBorder: 'rgba(239,68,68,0.56)'
+  };
+}
+
+function renderLiveVitalitySparkline(d) {
+  if (!d) return;
+  const score = Math.max(0, Math.min(100, Number(d.liveScore ?? 50)));
+  const raw = Math.max(0, Math.min(100, Number(d.liveScoreRaw ?? score)));
+  const slope = Number(d.liveScoreSlope10s ?? 0);
+  const histRaw = Array.isArray(d.liveScoreHistory60) ? d.liveScoreHistory60 : [];
+  const hist = histRaw.length > 0 ? histRaw.slice(-60).map(v => Math.max(0, Math.min(100, Number(v) || 0))) : [score];
+  const reasonZh = String(d.liveScoreReasonZh || '⚪ 觀測待命中');
+  const dropAlert = !!d.scoreDropAlert;
+  const consecLow = Number(d.consecutiveLowSec ?? (d.liveVitality && d.liveVitality.consecutiveLowSec) ?? 0);
+  const survRec = !!d.survivalRecommended || score < 40;
+  const lv = d.liveVitality || {};
+  const sig = `${score.toFixed(1)}|${raw.toFixed(0)}|${slope.toFixed(1)}|${reasonZh}|${dropAlert ? 1 : 0}|${consecLow}|${survRec ? 1 : 0}|${hist.length}|${hist[hist.length - 1].toFixed(1)}|${lv.sampleCount || 0}`;
+  if (sig === lastVitalitySig) return; // Zero jitter: only touch DOM on 1 Hz ticks
+  lastVitalitySig = sig;
+
+  const cs = vitalityColorSet(score);
+  const card = document.getElementById('liveVitalityCard');
+  if (card) card.style.borderColor = dropAlert ? '#ef4444' : cs.cardBorder;
+
+  const titleEl = document.getElementById('vitTitle');
+  if (titleEl) titleEl.style.color = cs.hex;
+
+  const scoreNum = document.getElementById('vitScoreNum');
+  if (scoreNum) { scoreNum.textContent = String(Math.round(score)); scoreNum.style.color = cs.hex; }
+
+  const scoreBadge = document.getElementById('vitScoreBadge');
+  if (scoreBadge) { scoreBadge.style.background = cs.bg; scoreBadge.style.borderColor = cs.border; }
+
+  const rawText = document.getElementById('vitRawText');
+  if (rawText) rawText.textContent = `raw ${Math.round(raw)}`;
+
+  const slopeEl = document.getElementById('vitSlopePill');
+  if (slopeEl) {
+    if (slope >= 1.5) {
+      slopeEl.textContent = `▲ +${slope.toFixed(1)} /10s`;
+      slopeEl.style.color = '#22c55e';
+    } else if (slope <= -1.5) {
+      slopeEl.textContent = `▼ ${slope.toFixed(1)} /10s`;
+      slopeEl.style.color = '#ef4444';
+    } else {
+      slopeEl.textContent = `▶ ${slope >= 0 ? '+' : ''}${slope.toFixed(1)} /10s`;
+      slopeEl.style.color = '#94a3b8';
+    }
+  }
+
+  const reasonEl = document.getElementById('vitReasonPill');
+  if (reasonEl) {
+    reasonEl.textContent = reasonZh;
+    reasonEl.style.background = cs.bg;
+    reasonEl.style.borderColor = cs.border;
+  }
+
+  const gTop = document.getElementById('vitGradTop');
+  const gMid = document.getElementById('vitGradMid');
+  const gBot = document.getElementById('vitGradBot');
+  if (gTop) gTop.setAttribute('stop-color', cs.hex);
+  if (gMid) gMid.setAttribute('stop-color', cs.hex);
+  if (gBot) gBot.setAttribute('stop-color', cs.hex);
+
+  // Build right-aligned 60-slot SVG path (-60s -> NOW, Y 0..100 -> SVG 90..0)
+  const W = 480, H = 90, MAX_SLOTS = 60;
+  const n = hist.length;
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const slot = (MAX_SLOTS - n) + i;
+    const x = (slot / (MAX_SLOTS - 1)) * W;
+    const y = (1 - hist[i] / 100) * H;
+    pts.push([x, y]);
+  }
+  const lineMain = document.getElementById('vitLineMain');
+  const lineGlow = document.getElementById('vitLineGlow');
+  const areaFill = document.getElementById('vitAreaFill');
+  if (pts.length >= 2) {
+    const lineD = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' ');
+    const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)} ${H} L${pts[0][0].toFixed(1)} ${H} Z`;
+    if (lineMain) { lineMain.setAttribute('d', lineD); lineMain.setAttribute('stroke', cs.hex); }
+    if (lineGlow) { lineGlow.setAttribute('d', lineD); lineGlow.setAttribute('stroke', cs.glow); }
+    if (areaFill) areaFill.setAttribute('d', areaD);
+  } else {
+    if (lineMain) lineMain.setAttribute('d', '');
+    if (lineGlow) lineGlow.setAttribute('d', '');
+    if (areaFill) areaFill.setAttribute('d', '');
+  }
+
+  const dot = document.getElementById('vitNowDot');
+  if (dot) {
+    const lastVal = hist[hist.length - 1];
+    dot.style.top = `${(100 - lastVal).toFixed(1)}%`;
+    dot.style.borderColor = cs.hex;
+    dot.style.boxShadow = `0 0 0 4px ${cs.halo}`;
+  }
+
+  const subEl = document.getElementById('vitSubScores');
+  if (subEl) {
+    const sp = Math.round(Number(lv.sProgress || 0));
+    const ss = Math.round(Number(lv.sSafety || 0));
+    const st = Math.round(Number(lv.sStage || 0));
+    const ps = Math.round(Number(lv.pStall || 0));
+    const sb = Math.round(Number(lv.survivalBounce || 0));
+    let txt = `進度 ${sp}/60 · 安全 ${ss}/25 · 階段 ${st}/15`;
+    if (ps > 0) txt += ` · 懲罰 -${ps}`;
+    if (sb > 0) txt += ` · 反彈 +${sb}`;
+    subEl.textContent = txt;
+  }
+
+  const survEl = document.getElementById('vitSurvivalPill');
+  if (survEl) survEl.style.display = survRec ? 'inline-flex' : 'none';
+
+  const alertEl = document.getElementById('vitDropAlert');
+  const alertTxt = document.getElementById('vitDropAlertText');
+  if (alertEl) alertEl.style.display = dropAlert ? 'flex' : 'none';
+  if (alertTxt && dropAlert) {
+    alertTxt.textContent = `V(t) < 30 已持續 ${consecLow}s · 疑似卡死、落水或誤開選單，建議立即觸發活命 SF`;
+  }
+}
+
+let vitality1HzBusy = false;
+async function pollLiveVitality1Hz() {
+  if (vitality1HzBusy || document.hidden || curTab !== 'models') return;
+  if (Date.now() - lastV22StatusAt < 900) return;
+  vitality1HzBusy = true;
+  try {
+    const r = await fetch('/api/v3/status', { cache: 'no-store' });
+    if (r.ok) {
+      const data = await r.json();
+      lastV22StatusAt = Date.now();
+      renderLiveVitalitySparkline(data);
+    }
+  } catch (_) {
+  } finally {
+    vitality1HzBusy = false;
+  }
+}
+
 function renderV22Models(d) {
   if (!d || !d.ok) return;
   lastV22Data = d;
+  lastV22StatusAt = Date.now();
+  renderLiveVitalitySparkline(d);
   const isV22 = (d.isV3Mode ?? d.isV22Mode) !== false;
   const v22El = document.getElementById('v22Panel');
   const v1El = document.getElementById('v1Panel');
@@ -4624,12 +5784,34 @@ function renderV22Models(d) {
   const eb = document.getElementById('mEngineBadge');
   const modelVer = String(d.modelVersion || (d.isV3 !== false ? 'V3.3-FlowWarp-PhysRisk' : 'V3-Legacy'));
   if (eb) eb.textContent = isV22 ? `🧠 ${modelVer}` : '🎛️ V1 混合感知引擎';
+  const meaning = webBuildCausalMeaning(d);
   const sp = document.getElementById('mSpeedPill');
   if (sp) {
-    const spd = Number(d.egoSpeed || 0);
     const cr = Number(d.closingRateC || 0);
-    sp.textContent = `🏎️ 時速 ${spd.toFixed(2)} • 逼近 ${cr >= 0 ? '+' : ''}${cr.toFixed(2)}`;
+    sp.textContent = meaning.spd.isIdle
+      ? meaning.spd.badgeZh
+      : `${meaning.spd.badgeZh} • 逼近 ${cr >= 0 ? '+' : ''}${cr.toFixed(2)}`;
+    sp.style.color = meaning.spd.color;
   }
+
+  // Update Causal Decision Banner ("Why This Action Now?")
+  const whyBox = document.getElementById('aiWhyBanner');
+  const whyCat = document.getElementById('aiWhyCatPill');
+  const whySync = document.getElementById('aiWhySyncPill');
+  const whyHead = document.getElementById('aiWhyHeadline');
+  const whySub = document.getElementById('aiWhySubline');
+  if (whyBox) whyBox.style.borderLeftColor = meaning.accent;
+  if (whyCat) {
+    whyCat.textContent = meaning.catZh;
+    whyCat.style.borderColor = meaning.accent;
+  }
+  if (whySync) {
+    whySync.textContent = `🧭 小地圖↔3D: ${meaning.gps.syncPillZh}`;
+    whySync.style.color = meaning.gps.syncColor;
+    whySync.style.borderColor = meaning.gps.syncBorder;
+  }
+  if (whyHead) whyHead.textContent = meaning.headlineZh;
+  if (whySub) whySub.textContent = meaning.sublineZh;
   const regBadge = document.getElementById('mRegressBadge');
   if (regBadge) {
     const regCnt = Number(d.stageRegressionCount || 0);
@@ -4665,7 +5847,7 @@ function renderV22Models(d) {
   const ds = document.getElementById('mDepSummary');
   if (ds) ds.textContent = `L${Math.round(lcr[0]*100)} / C${Math.round(lcr[1]*100)} / R${Math.round(lcr[2]*100)}%`;
   const pq = document.getElementById('mPercQuick');
-  if (pq) pq.textContent = `L${Math.round(lcr[0]*100)}/C${Math.round(lcr[1]*100)}/R${Math.round(lcr[2]*100)}% • 路心 ${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)} • GPS ${d.hasGpsAux ? 'ON' : '無'}`;
+  if (pq) pq.textContent = `L${Math.round(lcr[0]*100)}/C${Math.round(lcr[1]*100)}/R${Math.round(lcr[2]*100)}% • 路心 ${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)} • ${meaning.gps.gpsBadgeZh}`;
 
   // SemSeg summary
   const ss = document.getElementById('mSemSummary');
@@ -4676,15 +5858,16 @@ function renderV22Models(d) {
   const dc = document.getElementById('mDetCnt');
   if (dc) dc.textContent = `偵測 ${dets.length} 件 • 軌跡 ${(d.traj5||[]).length} 點`;
   const tf = document.getElementById('mTrajFoot');
-  if (tf) tf.textContent = `路心 ${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)} • GPS ${d.hasGpsAux ? '導航中(' + Number(d.navSteerAux||0).toFixed(2) + ')' : '無'} • 移動量 ${Number(d.motionEma||0).toFixed(3)}`;
+  if (tf) tf.textContent = `路心 ${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)} • ${meaning.gps.gpsBadgeZh} • ${meaning.gps.syncPillZh}`;
   if (!percRow1Collapsed) drawModelTrajCanvas(d);
   if (v3OverlayOn) drawV3VideoOverlay(d);
 
   // S1 Top-3 Vertical Column (Highest 3 Probabilities Only)
   const s1q = document.getElementById('mS1Qte');
   if (s1q) {
-    const q = d.s1QTE || 'none';
-    s1q.textContent = q === 'none' ? 'QTE: 無' : `⚡ QTE: ${q} (${Math.round(Number(d.qteConfidence||0)*100)}%)`;
+    const q = String(d.s1QTE || 'none');
+    const qZh = WEB_QTE_ZH[q] || q;
+    s1q.textContent = q === 'none' ? 'QTE: 無提示' : `⚡ QTE: ${qZh} (${Math.round(Number(d.qteConfidence||0)*100)}%)`;
     s1q.style.color = q === 'none' ? '#94a3b8' : '#f472b6';
   }
   const s1v = document.getElementById('mS1Vlm');
@@ -4715,8 +5898,9 @@ function renderV22Models(d) {
   // S0 Confidence Gauges & Safety Flags
   const fsm = document.getElementById('mFsmPill');
   if (fsm) {
-    fsm.textContent = `FSM: ${d.fsmOverride || 'IDLE'}`;
-    fsm.style.color = (d.fsmOverride && d.fsmOverride !== 'IDLE' && d.fsmOverride !== 'POLICY') ? '#fbbf24' : '#38bdf8';
+    const rawFsmTag = (d.minimalFSM && d.minimalFSM.active && d.minimalFSM.lastTag) ? d.minimalFSM.lastTag : (d.fsmOverride || 'IDLE');
+    fsm.textContent = rawFsmTag === 'IDLE' ? '⚪ 待命' : webFriendlyTagZh(rawFsmTag);
+    fsm.style.color = (rawFsmTag && rawFsmTag !== 'IDLE' && rawFsmTag !== 'NONE') ? '#86efac' : '#38bdf8';
   }
   setGaugeBar('barRisk', 'txtRisk', d.riskProbCal, Number(d.riskProbCal||0) > 0.5 ? '#ef4444' : '#f59e0b');
   setGaugeBar('barActConf', 'txtActConf', d.actConf, '#22c55e');
@@ -4725,16 +5909,31 @@ function renderV22Models(d) {
   setGaugeBar('barRmse', 'txtRmse', Math.min(1, Number(d.latentRmse||0)), '#a855f7', '', true);
   const txtRmse = document.getElementById('txtRmse');
   if (txtRmse) txtRmse.textContent = Number(d.latentRmse || 0).toFixed(2);
-  setGaugeBar('barEgoSpeed', 'txtEgoSpeed', Math.min(1, Number(d.egoSpeed||0)), '#38bdf8', '', true);
+  setGaugeBar('barEgoSpeed', 'txtEgoSpeed', meaning.spd.cal01, meaning.spd.color, '', true);
   const txtSpd = document.getElementById('txtEgoSpeed');
-  if (txtSpd) txtSpd.textContent = Number(d.egoSpeed || 0).toFixed(2);
+  if (txtSpd) {
+    txtSpd.textContent = meaning.spd.gaugeZh;
+    txtSpd.style.color = meaning.spd.color;
+  }
   const sf = document.getElementById('mSafetyFlags');
+  const mf = d.minimalFSM || {};
+  const gf = mf.guardFlags || {};
+  const npOv = (webFsmOverrides && webFsmOverrides.nodeParams) || {};
+  const drvOv = npOv.opt_a_toggle_shield || npOv.opt_a_driving_shield || {};
+  const ovFullSF = Number(drvOv.takeoverActConf ?? 1.01) >= 1.005 || Number(drvOv.takeoverOodConf ?? 1.01) >= 1.005;
+  const isFullSFNow = Boolean(d.fullSFTakeover || mf.fullSFTakeover || (mf.active && !mf.dryRun && ovFullSF));
+  const lblAct = document.getElementById('lblActConf');
+  const lblOod = document.getElementById('lblOod');
+  if (lblAct) lblAct.textContent = isFullSFNow ? '動作信心(Shadow)' : '動作信心';
+  if (lblOod) lblOod.textContent = isFullSFNow ? 'OOD(Shadow)' : '分佈 OOD';
   if (sf) {
     const flags = [];
-    const mf = d.minimalFSM || {};
-    const gf = mf.guardFlags || {};
     if (d.safetyBrakeActive) flags.push('<span class="pill" style="background:#7f1d1d;color:#fecaca;">🚨 安全急煞</span>');
-    if (d.lowConfCaution) flags.push('<span class="pill" style="background:#78350f;color:#fde68a;">⚠️ 低信心減速</span>');
+    if (isFullSFNow) {
+      flags.push('<span class="pill" style="background:#083344;color:#a5f3fc;border:1px solid #22d3ee;">🤖 100% SF 接管 (V3.3 僅感知)</span>');
+    } else if (d.lowConfCaution) {
+      flags.push('<span class="pill" style="background:#78350f;color:#fde68a;">⚠️ 低信心減速</span>');
+    }
     if (mf.emergencyStop) flags.push(`<span class="pill" style="background:#7f1d1d;color:#fecaca;">🛑 GF急停 (${esc(mf.stopReason || 'STOP')})</span>`);
     if (gf.k3NeedsHotwire) flags.push('<span class="pill" style="background:#78350f;color:#fde68a;">🔑 K3 需點火</span>');
     if (gf.actionMaskStage && gf.actionMaskStage !== 'none') {
@@ -4744,7 +5943,7 @@ function renderV22Models(d) {
     if (sf.dataset.h !== sfHtml) { sf.dataset.h = sfHtml; sf.innerHTML = sfHtml; }
   }
   const ex = document.getElementById('mExplainZh');
-  if (ex) ex.textContent = d.explanationZh || 'V3 世界模型待命中';
+  if (ex) ex.textContent = meaning.headlineZh;
 
   renderTab1SfCockpit(d);
   renderXpuLiveStrip(lastXpuData);
@@ -5876,9 +7075,9 @@ async function loadWebFsmOverrides() {
 function syncTakeoverButtonsUI() {
   const np = (webFsmOverrides && webFsmOverrides.nodeParams) || {};
   const drv = np.opt_a_toggle_shield || np.opt_a_driving_shield || {};
-  const actTh = Number(drv.takeoverActConf ?? 0.80);
-  const oodTh = Number(drv.takeoverOodConf ?? 0.78);
-  const is100 = actTh >= 1.005;
+  const actTh = Number(drv.takeoverActConf ?? 1.01);
+  const oodTh = Number(drv.takeoverOodConf ?? 1.01);
+  const is100 = actTh >= 1.005 || oodTh >= 1.005;
   const is0 = actTh <= 0.005 && oodTh <= 0.005;
   const is80 = !is100 && !is0;
 
@@ -5891,7 +7090,7 @@ function syncTakeoverButtonsUI() {
   if (b0) b0.classList.toggle('on', is0);
   if (badge) {
     badge.textContent = is100
-      ? '🚀 100% SF 走廊接管 (1.01)'
+      ? '🤖 100% SF 接管 (V3.3 僅感知)'
       : (is0 ? '🧠 純神經網路 (0.00)' : `⚖️ 低信心接管 (<${actTh.toFixed(2)})`);
   }
 }
@@ -5908,7 +7107,7 @@ async function applyWebTakeoverPreset(mode) {
     if (!base.nodeParams[sk]) base.nodeParams[sk] = {};
     if (mode === 'sf100') {
       base.nodeParams[sk].takeoverActConf = 1.01;
-      base.nodeParams[sk].takeoverOodConf = 0.78;
+      base.nodeParams[sk].takeoverOodConf = 1.01;
     } else if (mode === 'purenn') {
       base.nodeParams[sk].takeoverActConf = 0.00;
       base.nodeParams[sk].takeoverOodConf = 0.00;
@@ -5954,7 +7153,7 @@ function renderTab1SfCockpit(d) {
           + `<span class="sf-stack-chip ${isLeaf ? 'leaf' : ''}">${esc(sk)}${loopSym}${cntTxt}</span>`;
       }).join('');
       if (mf.lastTag) {
-        sHtml += `<span class="pill mono" style="margin-left:auto;padding:1px 7px;font-size:10px;background:#0c4a6e;color:#e0f2fe;">tag: ${esc(mf.lastTag)}</span>`;
+        sHtml += `<span class="pill mono" style="margin-left:auto;padding:1px 7px;font-size:10px;background:#0c4a6e;color:#e0f2fe;" title="${esc(mf.lastTag)}">${esc(webFriendlyTagZh(mf.lastTag))}</span>`;
       }
     } else {
       sHtml = `<span class="mono" style="color:#94a3b8;font-size:10.5px;">⚪ Minimal FSM 待機 (${esc(mf.entrySkill || 'main_loop')}) · 點「▶ 開始 AI」自動啟動 main_loop ↺</span>`;
@@ -5980,6 +7179,33 @@ function renderTab1SfCockpit(d) {
       + pillsHtml
       + `<span class="mono" style="margin-left:auto;font-size:10px;color:${blockedCnt > 0 ? '#fbbf24' : '#64748b'};">攔截 ${blockedCnt}</span>`;
     if (k6El.dataset.h !== k6Html) { k6El.dataset.h = k6Html; k6El.innerHTML = k6Html; }
+  }
+
+  // 2B. Live `cv.match` Pure-CPU Visual Feature Hit Card
+  const cmRow = document.getElementById('sfCvMatchRow');
+  const cmTxt = document.getElementById('sfCvMatchText');
+  const cmBdg = document.getElementById('sfCvMatchBadge');
+  if (cmRow && cmTxt && cmBdg) {
+    const lm = mf.lastMatch || {};
+    const sc = Math.max(0, Math.min(1, Number(lm.score || 0)));
+    const hasProbe = sc > 0.001;
+    const isHit = hasProbe && (lm.matched === true || sc >= 0.65);
+    cmRow.classList.toggle('hit', isHit);
+    cmBdg.classList.toggle('hit', isHit);
+    if (hasProbe) {
+      const pct = Math.round(sc * 100);
+      const ncc = Number(lm.patchNCC || 0).toFixed(2);
+      const ms = Number(lm.computeMs || 0).toFixed(2);
+      const px = Number(lm.peakX || 0).toFixed(2);
+      const py = Number(lm.peakY || 0).toFixed(2);
+      cmTxt.textContent = `👁️ 視覺特徵匹配: score ${pct}% (NCC ${ncc}, 峰值 ${px},${py}, 耗時 ${ms}ms)`;
+      cmTxt.style.color = isHit ? '#86efac' : '#e2e8f0';
+      cmBdg.textContent = isHit ? `🟢 命中 ${pct}%` : `⚪ 未達門檻 ${pct}%`;
+    } else {
+      cmTxt.textContent = '👁️ 視覺特徵匹配 (cv.match): 待命（0% OCR 純 CPU 特徵引擎就緒）';
+      cmTxt.style.color = '#94a3b8';
+      cmBdg.textContent = '⚪ 待命';
+    }
   }
 
   // 3. Latest CALL / RETURN / LOOP transition event
@@ -6011,18 +7237,19 @@ function renderTab1SfCockpit(d) {
   const thrEl = document.getElementById('sfCorrThr');
   if (thrEl) thrEl.style.bottom = `${Math.max(4, Math.min(95, minClr * 100)).toFixed(1)}%`;
 
-  const mmConf = Number(d.minimapGpsConf || 0);
-  const hasMm = mmConf >= 0.35;
-  const hasAux = !!(d.gpsDetected || d.hasGpsAux);
-  const gpsVal = hasMm ? Number(d.minimapNavSteer || 0) : (hasAux ? Number(d.navSteerAux || 0) : null);
+  const gpsInfo = webComputeGpsAndSync(d);
   const pinEl = document.getElementById('sfCorrGpsPin');
   if (pinEl) {
-    const pct = gpsVal !== null ? Math.max(6, Math.min(94, (gpsVal + 1) * 50)) : 50;
+    const pct = gpsInfo.hasAnyGps ? Math.max(6, Math.min(94, (gpsInfo.navSteer + 1) * 50)) : 50;
     pinEl.style.left = `${pct.toFixed(1)}%`;
-    pinEl.style.color = hasMm ? '#c084fc' : (hasAux ? '#38bdf8' : '#64748b');
-    pinEl.textContent = hasMm
-      ? `▼ 紫線GPS ${gpsVal >= 0 ? '+' : ''}${gpsVal.toFixed(2)} (${Math.round(mmConf * 100)}%)`
-      : (hasAux ? `▼ AuxGPS ${gpsVal >= 0 ? '+' : ''}${gpsVal.toFixed(2)}` : '· 無 GPS 路線');
+    pinEl.style.color = gpsInfo.gpsColor;
+    pinEl.textContent = gpsInfo.gpsPinZh;
+  }
+  const syncPillEl = document.getElementById('sfCorrSyncPill');
+  if (syncPillEl) {
+    syncPillEl.textContent = gpsInfo.syncPillZh;
+    syncPillEl.style.color = gpsInfo.syncColor;
+    syncPillEl.style.borderColor = gpsInfo.syncBorder;
   }
 
   const metaEl = document.getElementById('sfCorrMeta');
@@ -6048,50 +7275,109 @@ function renderTab1SfCockpit(d) {
   }
 }
 
-/* ---------- Tab 2: Spacious Full-Size Live Vector SF/GF Call Graph (LOOP + CALL ──► + ◄── RETURN) ---------- */
-const WCG_W = 1860;
-const WCG_H = 1260;
-const WCG_LAYOUT = {
-  obs_input:               { x: 690, y: 56,  w: 480, h: 66 },
-  main_loop:               { x: 730, y: 184, w: 400, h: 78 },
-  steal_and_sell_car:      { x: 730, y: 338, w: 400, h: 80 },
-  steal_car:               { x: 130, y: 528, w: 340, h: 82 },
-  opt_a_toggle_shield:     { x: 745, y: 528, w: 370, h: 82 },
-  opt_a_driving_shield:    { x: 1370,y: 528, w: 360, h: 82 },
-  qte_lockpick:            { x: 52,  y: 732, w: 236, h: 82 },
-  k3_hotwire:              { x: 304, y: 732, w: 236, h: 82 },
-  set_paynspray_waypoint:  { x: 556, y: 732, w: 252, h: 82 },
-  sell_car_menu:           { x: 824, y: 732, w: 232, h: 82 },
-  switch_seat:             { x: 1072,y: 732, w: 234, h: 82 },
-  qte_mash_square:         { x: 1322,y: 732, w: 234, h: 82 },
-  qte_prompt_guard:        { x: 1572,y: 732, w: 236, h: 82 },
-  gf_k2:                   { x: 76,  y: 954, w: 324, h: 90 },
-  gf_k3:                   { x: 418, y: 954, w: 324, h: 90 },
-  gf_k4:                   { x: 760, y: 954, w: 324, h: 90 },
-  gf_k5:                   { x: 1102,y: 954, w: 324, h: 90 },
-  gf_k6:                   { x: 1444,y: 954, w: 324, h: 90 },
-  dualsense_output:        { x: 690, y: 1152,w: 480, h: 68 }
+/* ---------- Tab 2: Container-Responsive 3-Mode Live Vector SF/GF Call Graph (ResizeObserver + panX/panY + LOOP/CALL/RETURN) ---------- */
+const WCG_LAYOUT = {};
+let wcgCurrentLayout = {
+  mode: 'adaptive',
+  containerW: 1100,
+  containerH: 720,
+  layoutW: 1100,
+  layoutH: 1060,
+  maxCols: 4,
+  nodes: WCG_LAYOUT,
+  legendBox: { x: 24, y: 10, w: 1052, h: 32, items: [] },
+  slot2Box: { x: 24, y: 126, w: 1052, h: 640, title: '' },
+  slot1Box: { x: 24, y: 836, w: 1052, h: 150, title: '' },
+  bus: { x: 550, top: 766, bot: 830, pillW: 480, text: '' },
+  tierHeaders: [],
+  spineConnectors: [],
+  idleShelfBox: null,
+  focusHiddenNodes: new Set()
 };
 
-let wcgVb = { x: 0, y: 0, w: WCG_W, h: WCG_H };
-let wcgDragging = false, wcgDragOrigin = { x: 0, y: 0, vbx: 0, vby: 0 };
+const wcgState = {
+  layoutMode: 'adaptive',
+  panX: 0,
+  panY: 0,
+  zoom: 1,
+  zoomMode: 'fit',
+  initializedFit: false,
+  lastLayoutW: 0,
+  lastFocusSig: '',
+  dragging: false,
+  suppressBgClick: false,
+  dragSession: { active: false, moved: false, startX: 0, startY: 0, startPanX: 0, startPanY: 0 }
+};
 
-function wcgUpdateViewBox() {
-  const svg = document.getElementById('webCallGraphSvg');
-  if (svg) svg.setAttribute('viewBox', `${wcgVb.x} ${wcgVb.y} ${wcgVb.w} ${wcgVb.h}`);
+function wcgClamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function wcgSplitBalancedRows(items, maxCols) {
+  if (!items || !items.length) return [];
+  const cap = Math.max(1, maxCols);
+  if (items.length <= cap) return [items.slice()];
+  const numRows = Math.ceil(items.length / cap);
+  const base = Math.floor(items.length / numRows);
+  const rem = items.length % numRows;
+  const rows = [];
+  let idx = 0;
+  for (let r = 0; r < numRows; r++) {
+    const cnt = base + (r < rem ? 1 : 0);
+    rows.push(items.slice(idx, idx + cnt));
+    idx += cnt;
+  }
+  return rows;
+}
+
+function wcgApplyTransform() {
+  const vp = document.getElementById('wcgViewport');
+  if (vp) {
+    vp.setAttribute('transform', `translate(${wcgState.panX.toFixed(1)},${wcgState.panY.toFixed(1)}) scale(${wcgState.zoom.toFixed(4)})`);
+  }
+}
+
+function wcgFitToContainer() {
+  const wrap = document.getElementById('webCgSvgWrap');
+  const rect = wrap ? wrap.getBoundingClientRect() : { width: 1100, height: 720 };
+  if (rect.width < 80 || rect.height < 80) return;
+  const cw = rect.width, ch = rect.height;
+  const padX = 14, padY = 14;
+  const availW = Math.max(220, cw - padX * 2);
+  const availH = Math.max(180, ch - padY * 2);
+  const lw = Math.max(320, wcgCurrentLayout.layoutW);
+  const lh = Math.max(320, wcgCurrentLayout.layoutH);
+  const fitZoom = wcgClamp(Math.min(availW / lw, availH / lh), 0.12, 1.35);
+  wcgState.zoom = fitZoom;
+  wcgState.panX = Math.round((cw - lw * fitZoom) / 2);
+  wcgState.panY = Math.round((ch - lh * fitZoom) / 2);
+  wcgState.zoomMode = 'fit';
+  wcgState.initializedFit = true;
+  document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.toggle('on', b.dataset.wz === 'fit'));
+  wcgApplyTransform();
+}
+
+function wcgSetLayoutMode(mode) {
+  if (!['adaptive', 'spine', 'focus'].includes(mode)) return;
+  wcgState.layoutMode = mode;
+  document.querySelectorAll('.wcg-lbtn[data-wlayout]').forEach(b => b.classList.toggle('on', b.dataset.wlayout === mode));
+  if (lastFsmLampsData) {
+    renderWebCallGraphSVG(lastFsmLampsData);
+    wcgFitToContainer();
+  }
 }
 
 function wcgSetZoom(mode) {
-  document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.toggle('on', b.dataset.wz === String(mode)));
-  if (mode === 'fit' || mode === '100') {
-    wcgVb = { x: 0, y: 0, w: WCG_W, h: WCG_H };
-    wcgUpdateViewBox();
+  if (mode === 'fit') {
+    wcgFitToContainer();
     return;
   }
+  const wrap = document.getElementById('webCgSvgWrap');
+  const rect = wrap ? wrap.getBoundingClientRect() : { width: 1100, height: 720 };
+  const cw = Math.max(320, rect.width || 1100), ch = Math.max(260, rect.height || 720);
   const pct = Number(mode) || 100;
-  const scale = 100 / pct;
-  const nw = Math.round(WCG_W * scale), nh = Math.round(WCG_H * scale);
-  let fx = WCG_W / 2, fy = WCG_H * 0.44;
+  const nextZoom = wcgClamp(pct / 100, 0.12, 2.65);
+  let fx = wcgCurrentLayout.layoutW / 2, fy = wcgCurrentLayout.layoutH * 0.38;
   if (webSelectedCgNodeId && WCG_LAYOUT[webSelectedCgNodeId]) {
     const p = WCG_LAYOUT[webSelectedCgNodeId];
     fx = p.x + p.w / 2; fy = p.y + p.h / 2;
@@ -6099,21 +7385,32 @@ function wcgSetZoom(mode) {
     const leaf = lastFsmLampsData.minimalFSM.activeCallStack[lastFsmLampsData.minimalFSM.activeCallStack.length - 1];
     if (WCG_LAYOUT[leaf]) { fx = WCG_LAYOUT[leaf].x + WCG_LAYOUT[leaf].w / 2; fy = WCG_LAYOUT[leaf].y + WCG_LAYOUT[leaf].h / 2; }
   }
-  wcgVb = {
-    x: Math.max(-100, Math.min(WCG_W - nw + 100, fx - nw / 2)),
-    y: Math.max(-60, Math.min(WCG_H - nh + 80, fy - nh / 2)),
-    w: nw, h: nh
-  };
-  wcgUpdateViewBox();
+  wcgState.zoom = nextZoom;
+  wcgState.panX = Math.round(cw / 2 - fx * nextZoom);
+  wcgState.panY = (pct === 100 && !webSelectedCgNodeId) ? 14 : Math.round(ch / 2 - fy * nextZoom);
+  wcgState.zoomMode = String(pct);
+  document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.toggle('on', b.dataset.wz === String(pct)));
+  wcgApplyTransform();
+}
+
+function wcgZoomAround(factor, clientX, clientY) {
+  const wrap = document.getElementById('webCgSvgWrap');
+  const rect = wrap ? wrap.getBoundingClientRect() : { left: 0, top: 0, width: 1100, height: 720 };
+  const mx = (typeof clientX === 'number') ? (clientX - rect.left) : (rect.width / 2);
+  const my = (typeof clientY === 'number') ? (clientY - rect.top) : (rect.height / 2);
+  const wx = (mx - wcgState.panX) / wcgState.zoom;
+  const wy = (my - wcgState.panY) / wcgState.zoom;
+  const nz = wcgClamp(wcgState.zoom * factor, 0.12, 2.65);
+  wcgState.panX = mx - wx * nz;
+  wcgState.panY = my - wy * nz;
+  wcgState.zoom = nz;
+  wcgState.zoomMode = 'free';
+  document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.remove('on'));
+  wcgApplyTransform();
 }
 
 function wcgZoomBy(factor) {
-  const cx = wcgVb.x + wcgVb.w / 2, cy = wcgVb.y + wcgVb.h / 2;
-  const nw = Math.min(2800, Math.max(580, wcgVb.w * factor));
-  const nh = Math.min(2100, Math.max(400, wcgVb.h * factor));
-  wcgVb = { x: cx - nw / 2, y: cy - nh / 2, w: nw, h: nh };
-  document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.remove('on'));
-  wcgUpdateViewBox();
+  wcgZoomAround(factor);
 }
 
 function toggleWebCgFullscreen() {
@@ -6122,34 +7419,139 @@ function toggleWebCgFullscreen() {
   if (!sec) return;
   const isFs = sec.classList.toggle('fullscreen-overlay');
   if (btn) btn.textContent = isFs ? '✕ 退出全螢幕 (ESC)' : '⛶ 全螢幕放大 Call Graph';
+  requestAnimationFrame(() => {
+    if (lastFsmLampsData) renderWebCallGraphSVG(lastFsmLampsData);
+    if (wcgState.zoomMode === 'fit') wcgFitToContainer();
+  });
 }
 
-(function bindWebCgPanZoom() {
+(function bindWebCgPanZoomAndResize() {
   const wrap = document.getElementById('webCgSvgWrap');
   if (!wrap) return;
+  const DRAG_THRESHOLD_PX = 4;
+
   wrap.addEventListener('wheel', (ev) => {
     ev.preventDefault();
-    wcgZoomBy(ev.deltaY > 0 ? 1.12 : 0.89);
+    wcgZoomAround(ev.deltaY > 0 ? 0.90 : 1.11, ev.clientX, ev.clientY);
   }, { passive: false });
+
   wrap.addEventListener('mousedown', (ev) => {
-    if (ev.target.closest('.wcg-node')) return;
-    wcgDragging = true;
-    wrap.classList.add('dragging');
-    wcgDragOrigin = { x: ev.clientX, y: ev.clientY, vbx: wcgVb.x, vby: wcgVb.y };
+    if (ev.button !== 0 || ev.target.closest('.wcg-node')) return;
+    wcgState.dragSession = {
+      active: true,
+      moved: false,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      startPanX: wcgState.panX,
+      startPanY: wcgState.panY
+    };
   });
+
   window.addEventListener('mousemove', (ev) => {
-    if (!wcgDragging) return;
-    const rect = wrap.getBoundingClientRect();
-    if (rect.width < 20 || rect.height < 20) return;
-    const dx = (ev.clientX - wcgDragOrigin.x) * (wcgVb.w / rect.width);
-    const dy = (ev.clientY - wcgDragOrigin.y) * (wcgVb.h / rect.height);
-    wcgVb.x = wcgDragOrigin.vbx - dx;
-    wcgVb.y = wcgDragOrigin.vby - dy;
-    wcgUpdateViewBox();
+    if (!wcgState.dragSession.active) return;
+    const dx = ev.clientX - wcgState.dragSession.startX;
+    const dy = ev.clientY - wcgState.dragSession.startY;
+    if (!wcgState.dragSession.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+    wcgState.dragSession.moved = true;
+    wcgState.dragging = true;
+    wrap.classList.add('dragging');
+    wcgState.panX = wcgState.dragSession.startPanX + dx;
+    wcgState.panY = wcgState.dragSession.startPanY + dy;
+    wcgState.zoomMode = 'free';
+    document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.remove('on'));
+    wcgApplyTransform();
   });
+
   window.addEventListener('mouseup', () => {
-    if (wcgDragging) { wcgDragging = false; wrap.classList.remove('dragging'); }
+    if (!wcgState.dragSession.active) return;
+    if (wcgState.dragSession.moved) {
+      wcgState.suppressBgClick = true;
+      setTimeout(() => { wcgState.suppressBgClick = false; }, 60);
+    }
+    wcgState.dragSession.active = false;
+    wcgState.dragging = false;
+    wrap.classList.remove('dragging');
   });
+
+  wrap.addEventListener('touchstart', (ev) => {
+    if (ev.touches.length !== 1 || ev.target.closest('.wcg-node')) return;
+    const t = ev.touches[0];
+    wcgState.dragSession = {
+      active: true,
+      moved: false,
+      startX: t.clientX,
+      startY: t.clientY,
+      startPanX: wcgState.panX,
+      startPanY: wcgState.panY
+    };
+  }, { passive: true });
+
+  wrap.addEventListener('touchmove', (ev) => {
+    if (!wcgState.dragSession.active || ev.touches.length !== 1) return;
+    const t = ev.touches[0];
+    const dx = t.clientX - wcgState.dragSession.startX;
+    const dy = t.clientY - wcgState.dragSession.startY;
+    if (!wcgState.dragSession.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+    ev.preventDefault();
+    wcgState.dragSession.moved = true;
+    wcgState.panX = wcgState.dragSession.startPanX + dx;
+    wcgState.panY = wcgState.dragSession.startPanY + dy;
+    wcgState.zoomMode = 'free';
+    document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.remove('on'));
+    wcgApplyTransform();
+  }, { passive: false });
+
+  wrap.addEventListener('touchend', () => {
+    wcgState.dragSession.active = false;
+    wcgState.dragging = false;
+    wrap.classList.remove('dragging');
+  });
+
+  wrap.addEventListener('click', (ev) => {
+    if (wcgState.suppressBgClick) {
+      wcgState.suppressBgClick = false;
+      return;
+    }
+    if (ev.target.closest('.wcg-node')) return;
+    if (webSelectedCgNodeId) {
+      webSelectedCgNodeId = null;
+      if (lastFsmLampsData) renderWebCallGraphSVG(lastFsmLampsData);
+    }
+  });
+
+  wrap.addEventListener('dblclick', (ev) => {
+    if (ev.target.closest('.wcg-node')) return;
+    ev.preventDefault();
+    wcgFitToContainer();
+  });
+
+  let lastW = 0, lastH = 0, rafId = 0;
+  const onResize = (w, h) => {
+    if (w < 80 || h < 80) return;
+    const wChanged = Math.abs(w - lastW) >= 4;
+    const hChanged = Math.abs(h - lastH) >= 4;
+    if (!wChanged && !hChanged) return;
+    lastW = w; lastH = h;
+    if (wChanged && lastFsmLampsData) renderWebCallGraphSVG(lastFsmLampsData);
+    if (wcgState.zoomMode === 'fit' || !wcgState.initializedFit) wcgFitToContainer();
+    else wcgApplyTransform();
+  };
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const cr = entry.contentRect;
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => onResize(Math.round(cr.width), Math.round(cr.height)));
+      }
+    });
+    ro.observe(wrap);
+  } else {
+    window.addEventListener('resize', () => {
+      const r = wrap.getBoundingClientRect();
+      onResize(Math.round(r.width), Math.round(r.height));
+    });
+  }
+
   window.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       const sec = document.getElementById('webCgSection');
@@ -6163,28 +7565,695 @@ function wcgCubic(p0, p1, p2, p3, t) {
   return m * m * m * p0 + 3 * m * m * t * p1 + 3 * m * t * t * p2 + t * t * t * p3;
 }
 
-function wcgPorts(callerId, calleeId) {
-  const a = WCG_LAYOUT[callerId], b = WCG_LAYOUT[calleeId];
-  if (!a || !b) return null;
-  let sx = a.x + a.w / 2, tx = b.x + b.w / 2;
-  if (callerId === 'steal_and_sell_car') {
-    const offs = { steal_car: -155, k3_hotwire: -96, set_paynspray_waypoint: -32, opt_a_toggle_shield: 68, sell_car_menu: 148 };
-    sx += (offs[calleeId] || 0);
-    if (calleeId === 'k3_hotwire') tx += 36;
-    if (calleeId === 'opt_a_toggle_shield') tx -= 34;
-  } else if (callerId === 'steal_car') {
-    sx += (calleeId === 'qte_lockpick' ? -76 : 76);
-    if (calleeId === 'k3_hotwire') tx -= 32;
-  } else if (callerId === 'opt_a_toggle_shield' && calleeId === 'switch_seat') {
-    sx = a.x + a.w - 60; tx = b.x + 60;
-  } else if (callerId === 'opt_a_driving_shield' && calleeId === 'switch_seat') {
-    sx = a.x + 64; tx = b.x + b.w - 58;
+function wcgResolveFocusStack(nodes, edges, cg, mf) {
+  const sfSet = new Set(nodes.filter(n => n.kind === 'sf').map(n => n.id));
+  const hasMain = sfSet.has('main_loop');
+  const rawStack = Array.isArray(cg.activeCallStack) ? cg.activeCallStack.filter(id => sfSet.has(id)) : [];
+  if (mf.active && rawStack.length > 0) return rawStack;
+  if (mf.entrySkill && sfSet.has(mf.entrySkill)) {
+    if (mf.entrySkill === 'main_loop' && sfSet.has('steal_and_sell_car')) return ['main_loop', 'steal_and_sell_car'];
+    return [mf.entrySkill];
   }
-  return { sx, sy: a.y + a.h, tx, ty: b.y };
+  if (webSelectedCgNodeId && sfSet.has(webSelectedCgNodeId)) {
+    const target = webSelectedCgNodeId;
+    const root = hasMain ? 'main_loop' : 'steal_and_sell_car';
+    if (target === root) return [root];
+    const adj = {};
+    edges.forEach(e => { if (e && e.type === 'call') (adj[e.from] = adj[e.from] || []).push(e.to); });
+    const q = [[root]], seen = new Set([root]);
+    while (q.length) {
+      const p = q.shift(), cur = p[p.length - 1];
+      if (cur === target) return p;
+      (adj[cur] || []).forEach(nxt => { if (!seen.has(nxt)) { seen.add(nxt); q.push(p.concat(nxt)); } });
+    }
+    return [root, target];
+  }
+  return hasMain ? ['main_loop', 'steal_and_sell_car'] : ['steal_and_sell_car'];
+}
+
+function wcgBuildLegend(boxX, boxW) {
+  const rawItems = [
+    ['━━► CALL (yield* ctx.call)', '#38bdf8'],
+    ['┈┈► RETURN ({reason})', '#34d399'],
+    ['↺ LOOP (自循環+計數)', '#c084fc'],
+    ['╍╍► GF K3 Feedback', '#fbbf24'],
+    ['🛡️ GF 60Hz (K2–K6)', '#22d3ee']
+  ];
+  const perRow = boxW >= 980 ? 5 : (boxW >= 560 ? 3 : 2);
+  const rows = wcgSplitBalancedRows(rawItems, perRow);
+  const rowH = 20, h = 12 + rows.length * rowH, items = [];
+  rows.forEach((rItems, rIdx) => {
+    const colW = (boxW - 28) / rItems.length;
+    rItems.forEach(([txt, col], cIdx) => {
+      items.push({ x: Math.round(boxX + 16 + cIdx * colW), y: 10 + 18 + rIdx * rowH, text: txt, color: col });
+    });
+  });
+  return { x: boxX, y: 10, w: boxW, h, items };
+}
+
+function wcgComputeLayout(rawW, rawH, mode, nodes, edges, cg, mf) {
+  const containerW = Math.max(380, Math.round(rawW || 1100));
+  const containerH = Math.max(360, Math.round(rawH || 720));
+
+  // Strict zero-overlap geometry guarantees (minH >= 28px, minV >= 56px, expand pannable canvas instead of squishing!)
+  const H_GAP = 36;
+  const V_GAP_ROW = 68;
+  const V_GAP_TIER = 108;
+  const CARD_MIN_W = 228;
+  const CARD_MAX_W = 286;
+  const CARD_H = 88;
+  const IO_H = 78;
+  const IDLE_H = 58;
+  const OUTER_PAD = 24;
+  const INNER_PAD = 20;
+
+  const sfNodes = nodes.filter(n => n.kind === 'sf');
+  const sfById = Object.fromEntries(sfNodes.map(n => [n.id, n]));
+  const gfNodes = nodes.filter(n => n.kind === 'gf');
+  const hasMain = Boolean(sfById.main_loop);
+
+  const leftGutter = mode === 'spine' ? 204 : 156;
+  const rightGutter = mode === 'spine' ? 204 : 188;
+  const chromeW = (OUTER_PAD + INNER_PAD) * 2 + leftGutter + rightGutter;
+  const maxCols = containerW >= 720 ? 4 : (containerW >= 500 ? 3 : 2);
+
+  let requiredW = chromeW + maxCols * CARD_MIN_W + (maxCols - 1) * H_GAP;
+  if (mode === 'spine') {
+    requiredW = Math.max(requiredW, chromeW + 268 + 256 + 252);
+  }
+  const layoutW = Math.max(containerW, Math.ceil(requiredW));
+  const boxX = OUTER_PAD, boxW = layoutW - OUTER_PAD * 2;
+  const nodesLeftBound = boxX + INNER_PAD + leftGutter;
+  const nodesRightBound = boxX + boxW - INNER_PAD - rightGutter;
+  const nodesRegionW = Math.max(CARD_MIN_W, nodesRightBound - nodesLeftBound);
+  const nodesCenterX = (nodesLeftBound + nodesRightBound) / 2;
+
+  Object.keys(WCG_LAYOUT).forEach(k => delete WCG_LAYOUT[k]);
+
+  const legendBox = wcgBuildLegend(boxX, boxW);
+  let curY = legendBox.y + legendBox.h + 24;
+  const ioW = wcgClamp(Math.round(nodesRegionW * 0.56), 280, 440);
+  WCG_LAYOUT.obs_input = { x: Math.round(nodesCenterX - ioW / 2), y: curY, w: ioW, h: IO_H };
+  curY += IO_H + 68;
+
+  const slot2Y = curY;
+  const tierHeaders = [], spineConnectors = [];
+  let idleShelfBox = null;
+  const focusHiddenNodes = new Set();
+
+  function placeRow(ids, y, cardH, minW, maxW, colGap, extra) {
+    if (!ids.length) return y;
+    const k = ids.length;
+    const gap = Math.max(H_GAP, colGap);
+    const raw = Math.floor((nodesRegionW - gap * (k - 1)) / k);
+    const w = wcgClamp(raw, minW, maxW);
+    const totalW = k * w + (k - 1) * gap;
+    const startX = Math.round(nodesCenterX - totalW / 2);
+    ids.forEach((id, idx) => {
+      WCG_LAYOUT[id] = Object.assign({ x: startX + idx * (w + gap), y, w, h: cardH }, extra || {});
+    });
+    return y + cardH;
+  }
+
+  if (mode === 'spine') {
+    const branchGap = wcgClamp(Math.round(nodesRegionW * 0.30), 248, 300);
+    const cardsAvail = Math.max(516, nodesRegionW - branchGap);
+    const spineW = wcgClamp(Math.round(cardsAvail * 0.51), 264, 312);
+    const branchW = wcgClamp(cardsAvail - spineW, 248, 296);
+    const pairW = spineW + branchGap + branchW;
+    const spineX = Math.round(nodesCenterX - pairW / 2);
+    const branchX = spineX + spineW + branchGap;
+
+    WCG_LAYOUT.obs_input.w = wcgClamp(spineW + 52, 290, 400);
+    WCG_LAYOUT.obs_input.x = wcgClamp(Math.round(spineX + spineW / 2 - WCG_LAYOUT.obs_input.w / 2), nodesLeftBound, nodesRightBound - WCG_LAYOUT.obs_input.w);
+
+    curY = slot2Y + 58;
+    tierHeaders.push({ x: spineX, y: curY, text: '🧬 MISSION SPINE (主任務縱向流水線)', color: '#c084fc' });
+    tierHeaders.push({ x: branchX, y: curY, text: '⚡ ATOMIC CALLEES (右側水平分支)', color: '#34d399' });
+    curY += 24;
+
+    const spineStages = [];
+    if (hasMain) {
+      WCG_LAYOUT.main_loop = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: 'spine' };
+      spineStages.push('main_loop');
+      curY += CARD_H + 98;
+    }
+    if (sfById.steal_and_sell_car) {
+      WCG_LAYOUT.steal_and_sell_car = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: 'spine' };
+      spineStages.push('steal_and_sell_car');
+      curY += CARD_H + 98;
+    }
+    const s2Top = curY, s2SubGap = 68;
+    if (sfById.qte_lockpick) WCG_LAYOUT.qte_lockpick = { x: branchX, y: s2Top, w: branchW, h: CARD_H, zone: 'branch' };
+    if (sfById.k3_hotwire) WCG_LAYOUT.k3_hotwire = { x: branchX, y: s2Top + CARD_H + s2SubGap, w: branchW, h: CARD_H, zone: 'branch' };
+    const s2BandH = (sfById.qte_lockpick && sfById.k3_hotwire) ? (CARD_H * 2 + s2SubGap) : CARD_H;
+    if (sfById.steal_car) {
+      WCG_LAYOUT.steal_car = { x: spineX, y: Math.round(s2Top + (s2BandH - CARD_H) / 2), w: spineW, h: CARD_H, zone: 'spine' };
+      spineStages.push('steal_car');
+    }
+    curY = s2Top + s2BandH + 76;
+
+    const s3bTop = curY;
+    if (sfById.set_paynspray_waypoint) {
+      WCG_LAYOUT.set_paynspray_waypoint = { x: spineX, y: s3bTop, w: spineW, h: CARD_H, zone: 'spine' };
+      spineStages.push('set_paynspray_waypoint');
+    }
+    if (sfById.navigate_menu_atlas) WCG_LAYOUT.navigate_menu_atlas = { x: branchX, y: s3bTop, w: branchW, h: CARD_H, zone: 'branch' };
+    curY = s3bTop + CARD_H + 76;
+
+    if (sfById.opt_a_toggle_shield) {
+      WCG_LAYOUT.opt_a_toggle_shield = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: 'spine' };
+      spineStages.push('opt_a_toggle_shield');
+    }
+    if (sfById.switch_seat) WCG_LAYOUT.switch_seat = { x: branchX, y: curY, w: branchW, h: CARD_H, zone: 'branch' };
+    curY += CARD_H + 80;
+
+    if (sfById.sell_car_menu) {
+      WCG_LAYOUT.sell_car_menu = { x: spineX, y: curY, w: spineW, h: CARD_H, zone: 'spine' };
+      spineStages.push('sell_car_menu');
+    }
+    if (sfById.opt_a_driving_shield) WCG_LAYOUT.opt_a_driving_shield = { x: branchX, y: curY, w: branchW, h: CARD_H, zone: 'branch' };
+    curY += CARD_H;
+
+    const unplaced = sfNodes.filter(n => !WCG_LAYOUT[n.id]).map(n => n.id);
+    if (unplaced.length) {
+      curY += 72;
+      tierHeaders.push({ x: nodesLeftBound, y: curY - 14, text: `🧩 AUXILIARY & SYSID SKILLS (${unplaced.length})`, color: '#7dd3fc' });
+      curY += 10;
+      const auxCols = wcgClamp(Math.floor((nodesRegionW + H_GAP) / (CARD_MIN_W + H_GAP)), 2, 4);
+      const auxRows = wcgSplitBalancedRows(unplaced, auxCols);
+      auxRows.forEach((rIds, rIdx) => {
+        curY = placeRow(rIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: 'branch' });
+        if (rIdx < auxRows.length - 1) curY += V_GAP_ROW;
+      });
+    }
+    const directCalls = new Set(edges.filter(e => e && e.type === 'call').map(e => `${e.from}->${e.to}`));
+    for (let i = 0; i < spineStages.length - 1; i++) {
+      const aId = spineStages[i], bId = spineStages[i + 1];
+      if (!directCalls.has(`${aId}->${bId}`) && WCG_LAYOUT[aId] && WCG_LAYOUT[bId]) {
+        spineConnectors.push({ x: Math.round(WCG_LAYOUT[aId].x + WCG_LAYOUT[aId].w / 2), y1: WCG_LAYOUT[aId].y + WCG_LAYOUT[aId].h + 4, y2: WCG_LAYOUT[bId].y - 5 });
+      }
+    }
+  } else if (mode === 'focus') {
+    const focusStack = wcgResolveFocusStack(nodes, edges, cg, mf);
+    const stackSet = new Set(focusStack);
+    const leafId = focusStack[focusStack.length - 1];
+    const callEdges = edges.filter(e => e && e.type === 'call');
+    let directCallees = callEdges.filter(e => e.from === leafId && !stackSet.has(e.to) && sfById[e.to]).map(e => e.to);
+    if (!directCallees.length && focusStack.length >= 2) {
+      const parentId = focusStack[focusStack.length - 2];
+      directCallees = callEdges.filter(e => e.from === parentId && !stackSet.has(e.to) && sfById[e.to]).map(e => e.to);
+    }
+    const focusPref = ['steal_car', 'set_paynspray_waypoint', 'opt_a_toggle_shield', 'sell_car_menu', 'qte_lockpick', 'k3_hotwire', 'switch_seat', 'lock_and_approach_target', 'navigate_menu_atlas'];
+    const focusRank = Object.fromEntries(focusPref.map((id, i) => [id, i]));
+    directCallees = Array.from(new Set(directCallees)).sort((a, b) => (focusRank[a] ?? 99) - (focusRank[b] ?? 99));
+    const directSet = new Set(directCallees);
+    const idleIds = sfNodes.map(n => n.id).filter(id => !stackSet.has(id) && !directSet.has(id));
+
+    curY = slot2Y + 58;
+    tierHeaders.push({ x: nodesLeftBound, y: curY, text: `🎯 ACTIVE CALL STACK (${focusStack.join(' ──► ')})`, color: '#86efac' });
+    curY += 22;
+    const stackW = wcgClamp(Math.round(nodesRegionW * 0.54), 280, 390);
+    focusStack.forEach((id, idx) => {
+      WCG_LAYOUT[id] = { x: Math.round(nodesCenterX - stackW / 2), y: curY, w: stackW, h: CARD_H, zone: 'focus_stack' };
+      curY += CARD_H + (idx < focusStack.length - 1 ? 98 : 0);
+    });
+    if (directCallees.length) {
+      curY += V_GAP_TIER;
+      tierHeaders.push({ x: nodesLeftBound, y: curY - 14, text: `⚡ DIRECT CALLEES · 直接子技能 (${directCallees.length})`, color: '#38bdf8' });
+      curY += 10;
+      const cRows = wcgSplitBalancedRows(directCallees, maxCols);
+      cRows.forEach((rIds, rIdx) => {
+        curY = placeRow(rIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: 'focus_callee' });
+        if (rIdx < cRows.length - 1) curY += V_GAP_ROW;
+      });
+    }
+    if (idleIds.length) {
+      curY += 68;
+      const shelfTop = curY;
+      const shelfCols = wcgClamp(Math.floor((nodesRegionW + H_GAP) / (212 + H_GAP)), 2, 4);
+      const sRows = wcgSplitBalancedRows(idleIds, shelfCols);
+      curY += 46;
+      sRows.forEach((rIds, rIdx) => {
+        curY = placeRow(rIds, curY, IDLE_H, 206, 256, H_GAP, { compact: true, zone: 'idle_shelf' });
+        if (rIdx < sRows.length - 1) curY += 62;
+      });
+      curY += 20;
+      idleShelfBox = { x: nodesLeftBound - 14, y: shelfTop, w: nodesRegionW + 28, h: curY - shelfTop, count: idleIds.length };
+      idleIds.forEach(id => focusHiddenNodes.add(id));
+    }
+  } else {
+    curY = slot2Y + 58;
+    if (hasMain) {
+      tierHeaders.push({ x: nodesLeftBound, y: curY, text: 'TIER 0 · OUTER LOOP', color: '#c084fc' });
+      curY += 20;
+      curY = placeRow(['main_loop'], curY, CARD_H, 260, 360, H_GAP, { zone: 'tier0' });
+      curY += V_GAP_TIER;
+    }
+    const orchIds = sfNodes.filter(n => n.tier === 'orchestrator' && n.id !== 'main_loop').map(n => n.id);
+    if (orchIds.length) {
+      tierHeaders.push({ x: nodesLeftBound, y: curY - 14, text: 'TIER 1 · ORCHESTRATOR', color: '#a78bfa' });
+      curY += 10;
+      const oRows = wcgSplitBalancedRows(orchIds, maxCols);
+      oRows.forEach((rIds, rIdx) => {
+        curY = placeRow(rIds, curY, CARD_H, 260, 360, H_GAP, { zone: 'tier1' });
+        if (rIdx < oRows.length - 1) curY += V_GAP_ROW;
+      });
+      curY += V_GAP_TIER;
+    }
+    const domPref = ['steal_car', 'set_paynspray_waypoint', 'opt_a_toggle_shield', 'opt_a_driving_shield'];
+    const domRank = Object.fromEntries(domPref.map((id, i) => [id, i]));
+    const domIds = sfNodes.filter(n => n.tier === 'domain').map(n => n.id).sort((a, b) => (domRank[a] ?? 99) - (domRank[b] ?? 99));
+    if (domIds.length) {
+      tierHeaders.push({ x: nodesLeftBound, y: curY - 14, text: 'TIER 2 · DOMAIN SKILLS', color: '#38bdf8' });
+      curY += 10;
+      const dRows = wcgSplitBalancedRows(domIds, maxCols);
+      dRows.forEach((rIds, rIdx) => {
+        curY = placeRow(rIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: 'tier2' });
+        if (rIdx < dRows.length - 1) curY += V_GAP_ROW;
+      });
+      curY += V_GAP_TIER;
+    }
+    const atomicPref = ['qte_lockpick', 'k3_hotwire', 'navigate_menu_atlas', 'switch_seat', 'set_paynspray_waypoint', 'sell_car_menu', 'lock_and_approach_target', 'qte_mash_square', 'qte_prompt_guard', 'sysid_pack_a_nearmiss_brake_swerve', 'sysid_pack_b_scurve_accel', 'sysid_pack_c_curb_parallel'];
+    const atomicRank = Object.fromEntries(atomicPref.map((id, i) => [id, i]));
+    const atomicIds = sfNodes.filter(n => n.tier === 'atomic').map(n => n.id).sort((a, b) => (atomicRank[a] ?? 99) - (atomicRank[b] ?? 99));
+    if (atomicIds.length) {
+      tierHeaders.push({ x: nodesLeftBound, y: curY - 14, text: `TIER 3 · ATOMIC / LEAF SKILLS (${maxCols} 欄平衡階層)`, color: '#34d399' });
+      curY += 10;
+      const aRows = wcgSplitBalancedRows(atomicIds, maxCols);
+      aRows.forEach((rIds, rIdx) => {
+        curY = placeRow(rIds, curY, CARD_H, CARD_MIN_W, CARD_MAX_W, H_GAP, { zone: 'tier3' });
+        if (rIdx < aRows.length - 1) curY += V_GAP_ROW;
+      });
+    }
+  }
+
+  const slot2H = curY - slot2Y + 34;
+  const slot2Title = `SLOT 2 · SKILL FSM (${sfNodes.length} SFs · 60 Hz · 0% GPU)`;
+  const slot2Box = { x: boxX, y: slot2Y, w: boxW, h: slot2H, title: slot2Title };
+
+  const busTop = slot2Y + slot2H, busBot = busTop + 86;
+  const busPillW = Math.min(540, boxW - 40);
+  const busText = `🛡️ 60 Hz Enforcement Bus · ALL ${sfNodes.length} SF → checkStaticGuards (K2–K6)`;
+  const bus = { x: Math.round(nodesCenterX), top: busTop, bot: busBot, pillW: busPillW, text: busText };
+
+  const slot1Y = busBot + 8;
+  let gfY = slot1Y + 56;
+  const gfMinW = 204, gfGap = 32;
+  const gfCols = wcgClamp(Math.floor((nodesRegionW + gfGap) / (gfMinW + gfGap)), 2, 5);
+  const gfRows = wcgSplitBalancedRows(gfNodes.map(n => n.id), gfCols);
+  gfRows.forEach((rIds, rIdx) => {
+    gfY = placeRow(rIds, gfY, CARD_H, gfMinW, CARD_MAX_W, gfGap, { zone: 'gf' });
+    if (rIdx < gfRows.length - 1) gfY += V_GAP_ROW;
+  });
+  const slot1H = gfY - slot1Y + 26;
+  const slot1Title = 'SLOT 1 · GUARD FSM (GF K2–K6) — Immutable static_guards.js + 9-Stage Hard Action Masks';
+  const slot1Box = { x: boxX, y: slot1Y, w: boxW, h: slot1H, title: slot1Title };
+
+  const outY = slot1Y + slot1H + 72;
+  WCG_LAYOUT.dualsense_output = { x: Math.round(nodesCenterX - ioW / 2), y: outY, w: ioW, h: IO_H };
+  const layoutH = outY + IO_H + 28;
+
+  const placedVals = Object.values(WCG_LAYOUT);
+  const minNodeX = placedVals.length ? Math.min(...placedVals.map(p => p.x)) : nodesLeftBound;
+  const maxNodeRight = placedVals.length ? Math.max(...placedVals.map(p => p.x + p.w)) : nodesRightBound;
+
+  wcgCurrentLayout = {
+    mode, containerW, containerH, layoutW, layoutH, maxCols,
+    nodesLeftBound: Math.min(nodesLeftBound, minNodeX),
+    nodesRightBound: Math.max(nodesRightBound, maxNodeRight),
+    nodes: WCG_LAYOUT, legendBox, slot2Box, slot1Box, bus,
+    tierHeaders, spineConnectors, idleShelfBox, focusHiddenNodes
+  };
+  const metaEl = document.getElementById('wcgMetaBadge');
+  if (metaEl) {
+    const ml = mode === 'spine' ? '縱向脊柱 · 左右分支' : (mode === 'focus' ? '聚焦呼叫堆疊' : `${maxCols} 欄平衡階層`);
+    metaEl.textContent = `${ml} · ${layoutW}×${layoutH}`;
+  }
+  return wcgCurrentLayout;
+}
+
+function wcgRectsOverlap(a, b, pad = 0) {
+  return (a.x < b.x + b.w + pad) && (a.x + a.w + pad > b.x) &&
+         (a.y < b.y + b.h + pad) && (a.y + a.h + pad > b.y);
+}
+
+function wcgHasCloseRightNeighbor(nodeId) {
+  const a = WCG_LAYOUT[nodeId];
+  if (!a) return false;
+  if (a.x + a.w + 132 > wcgCurrentLayout.layoutW) return true;
+  for (const [oid, b] of Object.entries(WCG_LAYOUT)) {
+    if (oid === nodeId) continue;
+    const yOv = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > -18;
+    if (yOv && b.x >= a.x + a.w - 4 && (b.x - (a.x + a.w)) < 160) return true;
+  }
+  return false;
+}
+
+function wcgHasNodeInVerticalBand(topY, botY, ignoreA, ignoreB) {
+  if (botY <= topY + 6) return false;
+  for (const [id, n] of Object.entries(WCG_LAYOUT)) {
+    if (id === ignoreA || id === ignoreB) continue;
+    if (n.y < botY - 4 && (n.y + n.h) > topY + 4) return true;
+  }
+  return false;
+}
+
+function wcgHasHorizontalBlocker(nodeId, targetX) {
+  const a = WCG_LAYOUT[nodeId];
+  if (!a) return false;
+  const minX = targetX < a.x ? targetX : (a.x + a.w);
+  const maxX = targetX < a.x ? a.x : targetX;
+  for (const [id, b] of Object.entries(WCG_LAYOUT)) {
+    if (id === nodeId) continue;
+    const yOv = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > -6;
+    if (yOv && b.x < maxX - 2 && (b.x + b.w) > minX + 2) return true;
+  }
+  return false;
+}
+
+function wcgFindClearHorizontalY(preferredY, x1, x2, ignoreId, dir = 1) {
+  const loX = Math.min(x1, x2) + 2, hiX = Math.max(x1, x2) - 2;
+  let y = preferredY;
+  for (let iter = 0; iter < 12; iter++) {
+    let blocker = null;
+    for (const [id, n] of Object.entries(WCG_LAYOUT)) {
+      if (id === ignoreId) continue;
+      if (n.x < hiX && (n.x + n.w) > loX && y >= n.y - 6 && y <= n.y + n.h + 6) { blocker = n; break; }
+    }
+    if (!blocker) return y;
+    y = dir >= 0 ? (blocker.y + blocker.h + 18) : (blocker.y - 18);
+  }
+  return y;
+}
+
+function wcgRoundedOrthoPath(pts, radius = 12) {
+  const clean = [];
+  for (const p of pts) {
+    if (!clean.length || Math.hypot(p.x - clean[clean.length - 1].x, p.y - clean[clean.length - 1].y) > 0.6) {
+      clean.push({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 });
+    }
+  }
+  if (clean.length < 2) return '';
+  let d = `M ${clean[0].x} ${clean[0].y}`;
+  for (let i = 1; i < clean.length - 1; i++) {
+    const prev = clean[i - 1], cur = clean[i], next = clean[i + 1];
+    const v1x = cur.x - prev.x, v1y = cur.y - prev.y, v2x = next.x - cur.x, v2y = next.y - cur.y;
+    const len1 = Math.hypot(v1x, v1y), len2 = Math.hypot(v2x, v2y);
+    if (len1 < 0.5 || len2 < 0.5) continue;
+    const r = Math.min(radius, len1 * 0.42, len2 * 0.42);
+    const ax = Math.round((cur.x - (v1x / len1) * r) * 10) / 10, ay = Math.round((cur.y - (v1y / len1) * r) * 10) / 10;
+    const bx = Math.round((cur.x + (v2x / len2) * r) * 10) / 10, by = Math.round((cur.y + (v2y / len2) * r) * 10) / 10;
+    d += ` L ${ax} ${ay} Q ${cur.x} ${cur.y}, ${bx} ${by}`;
+  }
+  const last = clean[clean.length - 1];
+  return d + ` L ${last.x} ${last.y}`;
+}
+
+function wcgCompactEdgeLabel(e, counts, recentReturns) {
+  if (e.type === 'loop') {
+    let base = e.shortLabel || e.label || '↺ LOOP';
+    const cVal = Number((counts && counts[e.from]) || 0);
+    return cVal > 0 ? `${base} (×${cVal})` : base;
+  }
+  if (e.type === 'pipeline') return '60Hz obs + mlAct + cv';
+  if (e.type === 'gf_to_sf') return '⚡ k3NeedsHotwire';
+  if (e.type === 'return') {
+    const liveRsn = recentReturns && recentReturns.get(`${e.from}->${e.to}`);
+    if (liveRsn) return `↩ {${liveRsn.length > 22 ? liveRsn.slice(0, 20) + '…' : liveRsn}}`;
+    const inner = String(e.label || '').replace(/^↩\s*/, '').replace(/^\{|\}$/g, '').trim();
+    const parts = inner.split('|').map(s => s.trim()).filter(Boolean);
+    const compact = parts.length > 1 ? `${parts[0]} | ${parts[1]}` : (parts[0] || 'done');
+    return `↩ {${compact.length > 22 ? compact.slice(0, 20) + '…' : compact}}`;
+  }
+  const raw = String(e.label || '');
+  return raw.length > 22 ? raw.slice(0, 20) + '…' : raw;
+}
+
+function wcgBuildObstacles(L) {
+  const obs = [];
+  for (const [id, n] of Object.entries(WCG_LAYOUT)) obs.push({ x: n.x - 6, y: n.y - 6, w: n.w + 12, h: n.h + 12 });
+  obs.push({ x: L.legendBox.x, y: L.legendBox.y, w: L.legendBox.w, h: L.legendBox.h + 4 });
+  obs.push({ x: L.slot2Box.x + 10, y: L.slot2Box.y + 6, w: Math.min(L.slot2Box.w - 20, L.slot2Box.title.length * 8.4 + 24), h: 28 });
+  obs.push({ x: L.slot1Box.x + 10, y: L.slot1Box.y + 6, w: Math.min(L.slot1Box.w - 20, L.slot1Box.title.length * 8.4 + 24), h: 28 });
+  obs.push({ x: L.bus.x - L.bus.pillW / 2 - 4, y: L.bus.top + 22, w: L.bus.pillW + 8, h: 36 });
+  L.tierHeaders.forEach(th => obs.push({ x: th.x - 4, y: th.y - 14, w: Math.max(180, th.text.length * 8.2), h: 20 }));
+  if (L.idleShelfBox) obs.push({ x: L.idleShelfBox.x + 8, y: L.idleShelfBox.y + 6, w: Math.min(L.idleShelfBox.w - 16, 420), h: 24 });
+  return obs;
+}
+
+function wcgPlacePill(desiredCx, desiredCy, pw, ph, obstacles, L, maxRadius = 150) {
+  const minCx = L.slot2Box.x + pw / 2 + 10, maxCx = Math.max(minCx, L.slot2Box.x + L.slot2Box.w - pw / 2 - 10);
+  const minCy = ph / 2 + 12, maxCy = Math.max(minCy, L.layoutH - ph / 2 - 12);
+  const baseCx = wcgClamp(desiredCx, minCx, maxCx), baseCy = wcgClamp(desiredCy, minCy, maxCy);
+  const dySteps = [0, -14, 14, -26, 26, -38, 38, -52, 52];
+  const dxSteps = [0, -28, 28, -56, 56, -88, 88, -120, 120, -150, 150];
+  const cands = [];
+  for (const dy of dySteps) for (const dx of dxSteps) {
+    const dist = Math.hypot(dx, dy * 1.25);
+    if (dist <= maxRadius) cands.push({ dx, dy, dist });
+  }
+  cands.sort((a, b) => a.dist - b.dist);
+  for (const c of cands) {
+    const cx = wcgClamp(baseCx + c.dx, minCx, maxCx), cy = wcgClamp(baseCy + c.dy, minCy, maxCy);
+    const box = { x: cx - pw / 2, y: cy - ph / 2, w: pw, h: ph };
+    let hit = false;
+    for (const ob of obstacles) { if (wcgRectsOverlap(box, ob, 0)) { hit = true; break; } }
+    if (!hit) return { cx, cy, x: box.x, y: box.y, w: pw, h: ph };
+  }
+  return null;
+}
+
+function wcgBuildAllEdgeGeometries(L, nodes, edges, counts, recentReturns) {
+  const vis = [];
+  for (const e of edges) {
+    if (!e || e.type === 'sf_to_gf') continue;
+    if (!WCG_LAYOUT[e.from] || !WCG_LAYOUT[e.to]) continue;
+    if (L.mode === 'focus' && L.focusHiddenNodes.size) {
+      const aIdle = L.focusHiddenNodes.has(e.from), bIdle = L.focusHiddenNodes.has(e.to);
+      const isSel = webSelectedCgNodeId === e.from || webSelectedCgNodeId === e.to;
+      if ((aIdle || bIdle) && !isSel && (e.type === 'call' || e.type === 'return' || e.type === 'loop' || e.type === 'gf_to_sf')) continue;
+    }
+    vis.push(e);
+  }
+  const callEdges = vis.filter(e => e.type === 'call' || e.type === 'sf_to_sf');
+  const pairInfo = new Map(), leftPairs = [], rightPairs = [];
+  const downByCaller = {}, downByCallee = {}, rightByCaller = {};
+  const centerX = (L.nodesLeftBound + L.nodesRightBound) / 2;
+
+  for (const ce of callEdges) {
+    const a = WCG_LAYOUT[ce.from], b = WCG_LAYOUT[ce.to];
+    const key = `${ce.from}->${ce.to}`;
+    const isRB = (L.mode === 'spine') && (b.x >= a.x + a.w + 48) && (Math.abs((b.y + b.h / 2) - (a.y + a.h / 2)) <= 160);
+    if (isRB) {
+      pairInfo.set(key, { kind: 'horizontal_right', caller: ce.from, callee: ce.to });
+      (rightByCaller[ce.from] = rightByCaller[ce.from] || []).push(ce.to);
+      continue;
+    }
+    const isDD = (b.y >= a.y + a.h + 44) && !wcgHasNodeInVerticalBand(a.y + a.h, b.y, ce.from, ce.to);
+    if (isDD) {
+      pairInfo.set(key, { kind: 'vertical_direct', caller: ce.from, callee: ce.to });
+      (downByCaller[ce.from] = downByCaller[ce.from] || []).push(ce.to);
+      (downByCallee[ce.to] = downByCallee[ce.to] || []).push(ce.from);
+      continue;
+    }
+    const side = (L.mode === 'spine') ? ((b.zone === 'spine' && a.zone === 'spine') ? 'left' : 'right') : ((b.x + b.w / 2) <= centerX ? 'left' : 'right');
+    const info = { kind: side === 'left' ? 'left_gutter' : 'right_gutter', caller: ce.from, callee: ce.to, side };
+    pairInfo.set(key, info);
+    if (side === 'left') leftPairs.push(info); else rightPairs.push(info);
+  }
+
+  Object.values(downByCaller).forEach(l => l.sort((u, v) => (WCG_LAYOUT[u].x + WCG_LAYOUT[u].w / 2) - (WCG_LAYOUT[v].x + WCG_LAYOUT[v].w / 2)));
+  Object.values(downByCallee).forEach(l => l.sort((u, v) => (WCG_LAYOUT[u].x + WCG_LAYOUT[u].w / 2) - (WCG_LAYOUT[v].x + WCG_LAYOUT[v].w / 2)));
+  Object.values(rightByCaller).forEach(l => l.sort((u, v) => WCG_LAYOUT[u].y - WCG_LAYOUT[v].y));
+  leftPairs.sort((u, v) => Math.abs(WCG_LAYOUT[u.callee].y - WCG_LAYOUT[u.caller].y) - Math.abs(WCG_LAYOUT[v.callee].y - WCG_LAYOUT[v.caller].y));
+  rightPairs.sort((u, v) => Math.abs(WCG_LAYOUT[u.callee].y - WCG_LAYOUT[u.caller].y) - Math.abs(WCG_LAYOUT[v.callee].y - WCG_LAYOUT[v.caller].y));
+  leftPairs.forEach((p, idx) => { p.laneIdx = idx; });
+  rightPairs.forEach((p, idx) => { p.laneIdx = idx; });
+
+  const hasRightDepart = new Set(rightPairs.map(p => p.caller));
+  const gfFbEdges = vis.filter(e => e.type === 'gf_to_sf');
+  const gfIds = nodes.filter(n => n.kind === 'gf').map(n => n.id);
+  const res = [];
+
+  for (const e of vis) {
+    const a = WCG_LAYOUT[e.from], b = WCG_LAYOUT[e.to];
+    const ax = a.x + a.w / 2, ayBot = a.y + a.h, bx = b.x + b.w / 2, byTop = b.y;
+    let d = '', pts = null, lx = null, ly = null, showPill = true, priority = 3;
+
+    if (e.type === 'pipeline') {
+      d = `M ${ax} ${ayBot} L ${bx} ${byTop}`;
+      pts = [{ x: ax, y: ayBot }, { x: bx, y: byTop }];
+      lx = ax + 96; ly = Math.round((ayBot + L.slot2Box.y) / 2); priority = 2;
+    } else if (e.type === 'loop') {
+      priority = 1;
+      if (wcgHasCloseRightNeighbor(e.from) || hasRightDepart.has(e.from)) {
+        const sx = a.x + a.w - 22, sy = a.y, tx = a.x + a.w - Math.min(72, Math.round(a.w * 0.34)), ty = a.y;
+        d = `M ${sx} ${sy} C ${sx + 16} ${sy - 30}, ${tx - 16} ${ty - 30}, ${tx} ${ty}`;
+        lx = (sx + tx) / 2; ly = a.y - 34;
+      } else {
+        const sx = a.x + a.w, sy = a.y + Math.round(a.h * 0.30), ty = a.y + Math.round(a.h * 0.72), bulge = 34;
+        d = `M ${sx} ${sy} C ${sx + bulge} ${sy - 14}, ${sx + bulge} ${ty + 14}, ${sx} ${ty}`;
+        lx = sx + bulge + 56; ly = Math.round(a.y + a.h * 0.50);
+      }
+    } else if (e.type === 'call' || e.type === 'sf_to_sf' || e.type === 'return') {
+      const isRet = e.type === 'return';
+      const callerId = isRet ? e.to : e.from, calleeId = isRet ? e.from : e.to;
+      const info = pairInfo.get(`${callerId}->${calleeId}`);
+      if (!info) continue;
+      const ca = WCG_LAYOUT[callerId], cb = WCG_LAYOUT[calleeId];
+      if (info.kind === 'horizontal_right') {
+        const sibs = rightByCaller[callerId] || [calleeId];
+        const sIdx = Math.max(0, sibs.indexOf(calleeId)), sCnt = Math.max(1, sibs.length);
+        const shift = sCnt > 1 ? (sIdx - (sCnt - 1) / 2) * 20 : 0;
+        const callSy = Math.round(ca.y + ca.h * 0.34 + shift), callTy = Math.round(cb.y + cb.h * 0.32);
+        const retSy = Math.round(cb.y + cb.h * 0.70), retTy = Math.round(ca.y + ca.h * 0.70 + shift);
+        const spanX = Math.max(80, cb.x - (ca.x + ca.w));
+        if (!isRet) {
+          const sx = ca.x + ca.w, tx = cb.x, c1x = sx + spanX * 0.44, c1y = callSy - 6, c2x = tx - spanX * 0.44, c2y = callTy - 6;
+          d = `M ${sx} ${callSy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${callTy}`;
+          lx = wcgCubic(sx, c1x, c2x, tx, 0.48); ly = wcgCubic(callSy, c1y, c2y, callTy, 0.48) - 14; priority = 2;
+        } else {
+          const sx = cb.x, tx = ca.x + ca.w, c1x = sx - spanX * 0.44, c1y = retSy + 6, c2x = tx + spanX * 0.44, c2y = retTy + 6;
+          d = `M ${sx} ${retSy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${retTy}`;
+          lx = wcgCubic(sx, c1x, c2x, tx, 0.52); ly = wcgCubic(retSy, c1y, c2y, retTy, 0.52) + 15; priority = 3;
+        }
+      } else if (info.kind === 'vertical_direct') {
+        const outL = downByCaller[callerId] || [calleeId], outIdx = Math.max(0, outL.indexOf(calleeId)), outCnt = Math.max(1, outL.length);
+        const outSpan = Math.min(ca.w - 56, (outCnt - 1) * 52), outOff = outCnt === 1 ? 0 : (-outSpan / 2 + (outIdx / (outCnt - 1)) * outSpan);
+        const inL = downByCallee[calleeId] || [callerId], inIdx = Math.max(0, inL.indexOf(callerId)), inCnt = Math.max(1, inL.length);
+        const inSpan = Math.min(cb.w - 56, (inCnt - 1) * 46), inOff = inCnt === 1 ? 0 : (-inSpan / 2 + (inIdx / (inCnt - 1)) * inSpan);
+        const baseSx = Math.round(ca.x + ca.w / 2 + outOff), baseTx = Math.round(cb.x + cb.w / 2 + inOff);
+        const y0 = ca.y + ca.h, y1 = cb.y, spanY = Math.max(56, y1 - y0);
+        if (!isRet) {
+          const sx = baseSx - 10, tx = baseTx - 10, c1y = y0 + spanY * 0.42, c2y = y1 - spanY * 0.42;
+          d = `M ${sx} ${y0} C ${sx} ${c1y}, ${tx} ${c2y}, ${tx} ${y1}`;
+          lx = wcgCubic(sx, sx, tx, tx, 0.30) - (Math.abs(sx - tx) < 30 ? 78 : 0); ly = y0 + Math.round(spanY * 0.28); priority = 2;
+        } else {
+          const sx = baseTx + 10, tx = baseSx + 10, bow = Math.abs(sx - tx) < 30 ? 22 : 10, c1y = y1 - spanY * 0.42, c2y = y0 + spanY * 0.42;
+          d = `M ${sx} ${y1} C ${sx + bow} ${c1y}, ${tx + bow} ${c2y}, ${tx} ${y0}`;
+          lx = wcgCubic(sx, sx + bow, tx + bow, tx, 0.30) + (Math.abs(sx - tx) < 30 ? 84 : 0); ly = y0 + Math.round(spanY * 0.66); priority = 3;
+        }
+      } else {
+        const isLeft = info.side === 'left', laneStep = 14;
+        const baseLaneX = isLeft
+          ? Math.max(L.slot2Box.x + 14, L.nodesLeftBound - 24 - info.laneIdx * laneStep)
+          : Math.min(L.slot2Box.x + L.slot2Box.w - 14, L.nodesRightBound + 24 + info.laneIdx * laneStep);
+        const railX = isRet ? (isLeft ? Math.max(L.slot2Box.x + 8, baseLaneX - 5) : Math.min(L.slot2Box.x + L.slot2Box.w - 8, baseLaneX + 5)) : baseLaneX;
+        const callerBlk = wcgHasHorizontalBlocker(callerId, railX), calleeBlk = wcgHasHorizontalBlocker(calleeId, railX);
+        const portShift = (info.laneIdx % 4) * 10;
+        let pathPts = [];
+        if (!callerBlk) {
+          const depX = isLeft ? ca.x : (ca.x + ca.w), depY = Math.round(ca.y + 22 + portShift + (isRet ? 6 : 0));
+          pathPts.push({ x: depX, y: depY }, { x: railX, y: depY });
+        } else {
+          const escX = Math.round(ca.x + ca.w * (isLeft ? 0.28 : 0.72) + (isRet ? 6 : -6));
+          const escY = Math.round(ca.y + ca.h + 16 + (info.laneIdx % 3) * 8 + (isRet ? 4 : 0));
+          pathPts.push({ x: escX, y: ca.y + ca.h }, { x: escX, y: escY }, { x: railX, y: escY });
+        }
+        if (!calleeBlk) {
+          const arrX = isLeft ? cb.x : (cb.x + cb.w), arrY = Math.round(cb.y + (isRet ? 58 : 28) + (info.laneIdx % 2) * 8);
+          pathPts.push({ x: railX, y: arrY }, { x: arrX, y: arrY });
+        } else {
+          const entX = Math.round(cb.x + cb.w * (isLeft ? 0.28 : 0.72) + (isRet ? 6 : -6));
+          const entY = Math.round(cb.y - 18 - (info.laneIdx % 3) * 8 - (isRet ? 4 : 0));
+          pathPts.push({ x: railX, y: entY }, { x: entX, y: entY }, { x: entX, y: cb.y });
+        }
+        if (isRet) pathPts.reverse();
+        pts = pathPts; d = wcgRoundedOrthoPath(pathPts, 10);
+        const isHl = (webSelectedCgNodeId === e.from || webSelectedCgNodeId === e.to || (isRet && recentReturns && recentReturns.has(`${e.from}->${e.to}`)));
+        if (!isRet) {
+          const endPt = pathPts[pathPts.length - 1];
+          lx = isLeft ? (railX + 54) : (railX - 54); ly = endPt.y - 16; priority = 4;
+        } else {
+          showPill = isHl;
+          const midPt = pathPts[Math.floor(pathPts.length / 2)];
+          lx = isLeft ? (railX + 56) : (railX - 56); ly = midPt.y; priority = 5;
+        }
+      }
+    } else if (e.type === 'gf_to_sf') {
+      const fbIdx = Math.max(0, gfFbEdges.indexOf(e));
+      const fbBaseX = Math.min(L.slot2Box.x + L.slot2Box.w - 14, L.nodesRightBound + 92 + fbIdx * 13);
+      const depX = Math.round(a.x + a.w * 0.5 + (fbIdx - 2) * 8), depCorrY = L.slot1Box.y + 40;
+      const calleeBlk = wcgHasHorizontalBlocker(e.to, fbBaseX);
+      let pathPts = [{ x: depX, y: a.y }, { x: depX, y: depCorrY }, { x: fbBaseX, y: depCorrY }];
+      if (!calleeBlk) {
+        const arrY = Math.round(b.y + b.h * 0.54 + (fbIdx % 2) * 8);
+        pathPts.push({ x: fbBaseX, y: arrY }, { x: b.x + b.w, y: arrY });
+      } else {
+        const entX = Math.round(b.x + b.w * 0.72);
+        const entY = wcgFindClearHorizontalY(Math.round(b.y + b.h + 16 + (fbIdx % 3) * 8), entX, fbBaseX, e.to, 1);
+        pathPts.push({ x: fbBaseX, y: entY }, { x: entX, y: entY }, { x: entX, y: b.y + b.h });
+      }
+      pts = pathPts; d = wcgRoundedOrthoPath(pathPts, 10);
+      showPill = (e.to === 'k3_hotwire');
+      lx = fbBaseX - 58; ly = Math.round((L.bus.top + L.bus.bot) / 2); priority = 2;
+    } else if (e.type === 'gf_to_output') {
+      const gIdx = Math.max(0, gfIds.indexOf(e.from)), gCnt = Math.max(1, gfIds.length);
+      const portSpan = Math.min(b.w - 64, (gCnt - 1) * 52);
+      const tx = Math.round(bx + (gCnt === 1 ? 0 : (-portSpan / 2 + (gIdx / (gCnt - 1)) * portSpan)));
+      if (!wcgHasNodeInVerticalBand(ayBot, byTop, e.from, e.to)) {
+        const spanY = Math.max(36, byTop - ayBot);
+        d = `M ${ax} ${ayBot} C ${ax} ${ayBot + spanY * 0.5}, ${tx} ${byTop - spanY * 0.5}, ${tx} ${byTop}`;
+      } else {
+        const isLeft = ax <= centerX;
+        const gLane = isLeft ? Math.max(L.slot1Box.x + 16, L.nodesLeftBound - 24 - gIdx * 12) : Math.min(L.slot1Box.x + L.slot1Box.w - 16, L.nodesRightBound + 24 + gIdx * 12);
+        const corrY1 = ayBot + 22 + (gIdx % 3) * 8, corrY2 = L.slot1Box.y + L.slot1Box.h + 24 + (gIdx % 3) * 8;
+        pts = [{ x: ax, y: ayBot }, { x: ax, y: corrY1 }, { x: gLane, y: corrY1 }, { x: gLane, y: corrY2 }, { x: tx, y: corrY2 }, { x: tx, y: byTop }];
+        d = wcgRoundedOrthoPath(pts, 10);
+      }
+      showPill = false;
+    }
+    if (d) res.push({ edge: e, d, pts, lx, ly, showPill, priority });
+  }
+
+  const obstacles = wcgBuildObstacles(L);
+  res.filter(r => r.showPill && r.lx !== null && r.ly !== null)
+    .sort((u, v) => u.priority - v.priority)
+    .forEach(r => {
+      const txt = wcgCompactEdgeLabel(r.edge, counts, recentReturns);
+      const charW = r.edge.type === 'loop' ? 7.8 : 6.9;
+      const maxW = r.edge.type === 'return' ? 210 : 196;
+      const pw = Math.min(maxW, Math.max(76, Math.ceil(txt.length * charW + 18)));
+      const ph = 20;
+      const placed = wcgPlacePill(r.lx, r.ly, pw, ph, obstacles, L, 150);
+      if (placed) {
+        r.pill = { cx: placed.cx, cy: placed.cy, w: pw, h: ph, text: txt };
+        obstacles.push({ x: placed.x - 4, y: placed.y - 4, w: pw + 8, h: ph + 8 });
+      } else {
+        r.pill = null;
+      }
+    });
+  return res;
+}
+
+function openWebCgNodeInEditor(nid) {
+  const wrap = document.getElementById('webCgEditorWrap');
+  const frame = document.getElementById('webCgEditorFrame');
+  const btn = document.getElementById('btnToggleEmbedEditor');
+  if (!wrap || !frame) return;
+  if (wrap.style.display === 'none') {
+    wrap.style.display = 'block';
+    if (btn) { btn.textContent = '▲ 收合內嵌節點編輯器'; btn.classList.add('on'); }
+  }
+  const targetSrc = `/api/v3/fsm/graph.html?autolive=1&node=${encodeURIComponent(nid)}`;
+  if (!frame.getAttribute('src')) {
+    frame.setAttribute('src', targetSrc);
+  } else if (frame.contentWindow) {
+    try { frame.contentWindow.postMessage({ type: 'selectFsmNode', nodeId: nid }, '*'); } catch (_) {}
+  }
+  wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 function selectWebCgNode(nid) {
   webSelectedCgNodeId = (webSelectedCgNodeId === nid) ? null : nid;
+  if (webSelectedCgNodeId) {
+    const frame = document.getElementById('webCgEditorFrame');
+    const wrap = document.getElementById('webCgEditorWrap');
+    if (wrap && wrap.style.display !== 'none' && frame && frame.contentWindow) {
+      try { frame.contentWindow.postMessage({ type: 'selectFsmNode', nodeId: webSelectedCgNodeId }, '*'); } catch (_) {}
+    }
+  }
   if (lastFsmLampsData) renderWebCallGraphSVG(lastFsmLampsData);
 }
 
@@ -6196,7 +8265,8 @@ function toggleEmbeddedGraphEditor() {
   const open = wrap.style.display === 'none';
   wrap.style.display = open ? 'block' : 'none';
   if (open && !frame.getAttribute('src')) {
-    frame.setAttribute('src', '/api/v3/fsm/graph.html?autolive=1');
+    const nodeParam = webSelectedCgNodeId ? `&node=${encodeURIComponent(webSelectedCgNodeId)}` : '';
+    frame.setAttribute('src', `/api/v3/fsm/graph.html?autolive=1${nodeParam}`);
   }
   if (btn) {
     btn.textContent = open ? '▲ 收合內嵌節點編輯器' : '🎛️ 展開內嵌節點編輯器';
@@ -6207,7 +8277,11 @@ function toggleEmbeddedGraphEditor() {
 function renderWebCallGraphSVG(d) {
   const svg = document.getElementById('webCallGraphSvg');
   if (!svg || !d || !d.callGraph) return;
-  wcgUpdateViewBox();
+  const wrap = document.getElementById('webCgSvgWrap');
+  const rect = wrap ? wrap.getBoundingClientRect() : { width: 1100, height: 720 };
+  const cw = rect.width >= 80 ? rect.width : (wcgState.lastLayoutW || 1100);
+  const ch = rect.height >= 80 ? rect.height : 720;
+
   const cg = d.callGraph;
   const nodes = Array.isArray(cg.nodes) ? cg.nodes : [];
   const edges = Array.isArray(cg.edges) ? cg.edges : [];
@@ -6216,6 +8290,23 @@ function renderWebCallGraphSVG(d) {
   const counts = (cg.callCounts && typeof cg.callCounts === 'object') ? cg.callCounts : {};
   const transitions = Array.isArray(cg.recentTransitions) ? cg.recentTransitions : [];
   const stack = Array.isArray(cg.activeCallStack) ? cg.activeCallStack : [];
+
+  const prevLayoutW = wcgCurrentLayout.layoutW;
+  const nextFocusSig = wcgState.layoutMode === 'focus' ? wcgResolveFocusStack(nodes, edges, cg, mf).join('>') : '';
+  const focusChanged = wcgState.layoutMode === 'focus' && nextFocusSig !== wcgState.lastFocusSig;
+  wcgState.lastFocusSig = nextFocusSig;
+
+  const L = wcgComputeLayout(cw, ch, wcgState.layoutMode, nodes, edges, cg, mf);
+  wcgState.lastLayoutW = Math.round(cw);
+  if ((!wcgState.initializedFit || Math.abs(L.layoutW - prevLayoutW) >= 8 || focusChanged) && rect.width >= 80 && wcgState.zoomMode === 'fit') {
+    const availW = Math.max(220, cw - 28), availH = Math.max(180, ch - 28);
+    const fitZoom = wcgClamp(Math.min(availW / L.layoutW, availH / L.layoutH), 0.12, 1.35);
+    wcgState.zoom = fitZoom;
+    wcgState.panX = Math.round((cw - L.layoutW * fitZoom) / 2);
+    wcgState.panY = Math.round((ch - L.layoutH * fitZoom) / 2);
+    wcgState.initializedFit = true;
+  }
+
   const activeSet = new Set(mf.active ? stack : []);
   const activeCallPairs = new Set();
   if (mf.active) {
@@ -6243,104 +8334,79 @@ function renderWebCallGraphSVG(d) {
     <marker id="wcg-pipe" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M0 1.2 L9 5 L0 8.8 z" fill="#94a3b8"/></marker>
   </defs>`);
 
-  // Spacious Header Legend + Slot Containers (12.5px–13.5px crisp fonts)
-  out.push(`<rect x="34" y="10" width="1792" height="34" rx="9" fill="rgba(15,23,42,0.92)" stroke="#263756" stroke-width="1.3"/>`);
-  out.push(`<text x="60" y="31" fill="#38bdf8" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">━━► CALL (yield* ctx.call)</text>`);
-  out.push(`<text x="390" y="31" fill="#34d399" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">┈┈► RETURN ({reason} 回傳結果)</text>`);
-  out.push(`<text x="760" y="31" fill="#c084fc" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">↺ LOOP (狀態機自循環 + 呼叫計數)</text>`);
-  out.push(`<text x="1150" y="31" fill="#fbbf24" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">╍╍► GF K3 Feedback</text>`);
-  out.push(`<text x="1480" y="31" fill="#22d3ee" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">🛡️ GF 60Hz Enforcement (K2–K6)</text>`);
+  out.push(`<g id="wcgViewport" transform="translate(${wcgState.panX.toFixed(1)},${wcgState.panY.toFixed(1)}) scale(${wcgState.zoom.toFixed(4)})">`);
 
-  out.push(`<rect x="34" y="138" width="1792" height="698" rx="15" fill="rgba(17,24,39,0.52)" stroke="#263756" stroke-width="1.4" stroke-dasharray="7 5"/>`);
-  out.push(`<text x="54" y="164" fill="#7dd3fc" font-size="13.5" font-weight="800" font-family="ui-monospace,monospace">SLOT 2 · SKILL FSM (12 SFs) — LOOP + CALL / RETURN · 60 Hz · 0% Metal GPU</text>`);
-  out.push(`<text x="54" y="226" fill="#c084fc" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 0 · OUTER LOOP</text>`);
-  out.push(`<text x="54" y="382" fill="#a78bfa" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 1 · ORCHESTRATOR</text>`);
-  out.push(`<text x="54" y="510" fill="#38bdf8" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 2 · DOMAIN SKILLS</text>`);
-  out.push(`<text x="54" y="716" fill="#34d399" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 3 · ATOMIC / LEAF SKILLS</text>`);
-
-  // 60Hz Enforcement Bus
-  out.push(`<path d="M 930 836 L 930 912" stroke="#94a3b8" stroke-width="2.8" fill="none" marker-end="url(#wcg-pipe)"/>`);
-  out.push(`<rect x="660" y="858" width="540" height="28" rx="14" fill="#111827" stroke="#475569" stroke-width="1.3"/>`);
-  out.push(`<text x="930" y="876" text-anchor="middle" fill="#e2e8f0" font-size="12.2" font-weight="700" font-family="ui-monospace,monospace">🛡️ 60 Hz Enforcement Bus · ALL 12 SF → checkStaticGuards (K2–K6)</text>`);
-
-  out.push(`<rect x="54" y="916" width="1736" height="150" rx="15" fill="rgba(46,21,25,0.26)" stroke="#7f2b35" stroke-width="1.5"/>`);
-  out.push(`<text x="76" y="942" fill="#fca5a5" font-size="13.5" font-weight="800" font-family="ui-monospace,monospace">SLOT 1 · GUARD FSM (GF) ENVELOPE (K2–K6) — Immutable static_guards.js + 9-Stage Hard Action Masks</text>`);
-
-  // Render Edges (pipeline, loop, call, return, gf_to_sf, gf_to_output) with 12px badges
-  edges.forEach(e => {
-    if (!e || e.type === 'sf_to_gf') return;
-    const a = WCG_LAYOUT[e.from], b = WCG_LAYOUT[e.to];
-    if (!a || !b) return;
-    let dPath = '', lx = null, ly = null, stroke = '#38bdf8', dash = '', marker = 'url(#wcg-call)', cls = '', lbl = String(e.label || '');
-    let pillBg = '#0d1628';
-
-    if (e.type === 'pipeline') {
-      const ax = a.x + a.w / 2, ay = a.y + a.h, bx = b.x + b.w / 2, by = b.y;
-      dPath = `M ${ax} ${ay} C ${ax} ${ay + 24}, ${bx} ${by - 24}, ${bx} ${by}`;
-      stroke = '#94a3b8'; marker = 'url(#wcg-pipe)'; lx = ax + 165; ly = (ay + by) / 2;
-    } else if (e.type === 'loop') {
-      const sx = a.x + a.w, sy = a.y + Math.round(a.h * 0.62), tx = a.x + a.w - 44, ty = a.y;
-      dPath = `M ${sx} ${sy} C ${sx + 74} ${sy + 8}, ${sx + 74} ${ty - 44}, ${tx} ${ty}`;
-      stroke = '#c084fc'; pillBg = '#1b1230'; marker = 'url(#wcg-loop)';
-      lx = sx + 138; ly = a.y + 22;
-      const cVal = Number(counts[e.from] || 0);
-      if (cVal > 0) lbl = `${lbl} (×${cVal})`;
-      if (activeSet.has(e.from) || recentLoops.has(e.from)) cls = 'wcg-loop-on';
-    } else if (e.type === 'call' || e.type === 'sf_to_sf') {
-      const p = wcgPorts(e.from, e.to);
-      if (!p) return;
-      const sx = p.sx - 11, sy = p.sy, tx = p.tx - 11, ty = p.ty, spanY = Math.max(50, ty - sy);
-      const c1x = sx - 8, c1y = sy + spanY * 0.44, c2x = tx - 8, c2y = ty - spanY * 0.44;
-      dPath = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
-      const tL = e.from === 'main_loop' ? 0.46 : 0.30;
-      lx = wcgCubic(sx, c1x, c2x, tx, tL) - (e.from === 'main_loop' ? 132 : 0);
-      ly = wcgCubic(sy, c1y, c2y, ty, tL);
-      if (activeCallPairs.has(`${e.from}->${e.to}`)) cls = 'wcg-call-on';
-    } else if (e.type === 'return') {
-      const p = wcgPorts(e.to, e.from);
-      if (!p) return;
-      const sx = p.tx + 12, sy = p.ty, tx = p.sx + 12, ty = p.sy, spanY = Math.max(50, sy - ty);
-      const bow = e.to === 'main_loop' ? 36 : 18;
-      const c1x = sx + bow, c1y = sy - spanY * 0.42, c2x = tx + bow, c2y = ty + spanY * 0.42;
-      dPath = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
-      stroke = '#34d399'; pillBg = '#09221c'; dash = '6 4'; marker = 'url(#wcg-ret)';
-      const tL = e.to === 'main_loop' ? 0.50 : 0.30;
-      lx = wcgCubic(sx, c1x, c2x, tx, tL) + (e.to === 'main_loop' ? 140 : 0);
-      ly = wcgCubic(sy, c1y, c2y, ty, tL);
-      if (recentReturns.has(`${e.from}->${e.to}`)) {
-        cls = 'wcg-ret-flash';
-        const rsn = recentReturns.get(`${e.from}->${e.to}`);
-        if (rsn) lbl = `↩ {${rsn}}`;
-      }
-    } else if (e.type === 'gf_to_sf') {
-      if (e.to !== 'k3_hotwire') return;
-      const sx = a.x + a.w / 2 - 30, sy = a.y, tx = b.x + b.w / 2, ty = b.y + b.h;
-      dPath = `M ${sx} ${sy} C ${sx - 40} 875, ${tx} 850, ${tx} ${ty}`;
-      stroke = '#fbbf24'; pillBg = '#241b0c'; dash = '7 4.5'; marker = 'url(#wcg-fb)';
-      lx = 455; ly = (sy + ty) / 2;
-      if (gf.k3NeedsHotwire) cls = 'wcg-loop-on';
-    } else if (e.type === 'gf_to_output') {
-      const ax = a.x + a.w / 2, ay = a.y + a.h, bx = b.x + b.w / 2, by = b.y;
-      dPath = `M ${ax} ${ay} C ${ax} ${ay + 48}, ${bx} ${by - 48}, ${bx} ${by}`;
-      stroke = e.from === 'gf_k6' ? '#22d3ee' : (e.from === 'gf_k3' ? '#34d399' : '#f87171');
-      if (e.from !== 'gf_k6' && e.from !== 'gf_k3') dash = '5 3.5';
-      marker = 'url(#wcg-pipe)';
-    }
-    if (!dPath) return;
-    out.push(`<path d="${dPath}" fill="none" stroke="${stroke}" stroke-width="${e.type === 'return' ? 2.05 : 2.4}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" class="${cls}" opacity="0.93"/>`);
-    if (lx !== null && ly !== null && e.type !== 'gf_to_output') {
-      const pw = Math.min(286, Math.max(88, lbl.length * (e.type === 'loop' ? 8.8 : 7.3) + 18));
-      out.push(`<rect x="${(lx - pw / 2).toFixed(1)}" y="${(ly - 11.5).toFixed(1)}" width="${pw.toFixed(1)}" height="23" rx="11.5" fill="${pillBg}" stroke="${stroke}" stroke-width="1.15" opacity="0.96"/>`);
-      out.push(`<text x="${lx.toFixed(1)}" y="${(ly + 4.2).toFixed(1)}" text-anchor="middle" fill="${stroke}" font-size="${e.type === 'return' ? '11.5' : '12'}" font-weight="700" font-family="ui-monospace,monospace">${esc(lbl)}</text>`);
-    }
+  // Responsive Header Legend + Slot Containers
+  out.push(`<rect x="${L.legendBox.x}" y="${L.legendBox.y}" width="${L.legendBox.w}" height="${L.legendBox.h}" rx="9" fill="rgba(15,23,42,0.92)" stroke="#263756" stroke-width="1.3"/>`);
+  L.legendBox.items.forEach(it => {
+    out.push(`<text x="${it.x}" y="${it.y}" fill="${it.color}" font-size="11.8" font-weight="800" font-family="ui-monospace,monospace">${esc(it.text)}</text>`);
   });
 
-  // Render Nodes with Big 14–16.5px Skill Names
+  out.push(`<rect x="${L.slot2Box.x}" y="${L.slot2Box.y}" width="${L.slot2Box.w}" height="${L.slot2Box.h}" rx="15" fill="rgba(17,24,39,0.52)" stroke="#263756" stroke-width="1.4" stroke-dasharray="7 5"/>`);
+  out.push(`<text x="${L.slot2Box.x + 18}" y="${L.slot2Box.y + 24}" fill="#7dd3fc" font-size="13" font-weight="800" font-family="ui-monospace,monospace">${esc(L.slot2Box.title)}</text>`);
+  L.spineConnectors.forEach(sc => {
+    out.push(`<path d="M ${sc.x} ${sc.y1} L ${sc.x} ${sc.y2}" stroke="#6366f1" stroke-width="1.8" stroke-dasharray="4 4" fill="none" marker-end="url(#wcg-pipe)" opacity="0.62"/>`);
+  });
+  if (L.idleShelfBox) {
+    out.push(`<rect x="${L.idleShelfBox.x}" y="${L.idleShelfBox.y}" width="${L.idleShelfBox.w}" height="${L.idleShelfBox.h}" rx="12" fill="rgba(9,13,22,0.62)" stroke="#334155" stroke-width="1.2" stroke-dasharray="5 4"/>`);
+    out.push(`<text x="${L.idleShelfBox.x + 14}" y="${L.idleShelfBox.y + 20}" fill="#94a3b8" font-size="11" font-weight="700" font-family="ui-monospace,monospace">📦 待命技能架 · IDLE SFs (${L.idleShelfBox.count}) — 點擊任一節點聚焦檢視</text>`);
+  }
+
+  // 60Hz Enforcement Bus
+  out.push(`<path d="M ${L.bus.x} ${L.bus.top} L ${L.bus.x} ${L.bus.bot}" stroke="#94a3b8" stroke-width="2.8" fill="none" marker-end="url(#wcg-pipe)"/>`);
+  out.push(`<rect x="${(L.bus.x - L.bus.pillW / 2).toFixed(1)}" y="${L.bus.top + 27}" width="${L.bus.pillW}" height="28" rx="14" fill="#111827" stroke="#475569" stroke-width="1.3"/>`);
+  out.push(`<text x="${L.bus.x}" y="${L.bus.top + 45}" text-anchor="middle" fill="#e2e8f0" font-size="11.6" font-weight="700" font-family="ui-monospace,monospace">${esc(L.bus.text)}</text>`);
+
+  out.push(`<rect x="${L.slot1Box.x}" y="${L.slot1Box.y}" width="${L.slot1Box.w}" height="${L.slot1Box.h}" rx="15" fill="rgba(46,21,25,0.26)" stroke="#7f2b35" stroke-width="1.5"/>`);
+  out.push(`<text x="${L.slot1Box.x + 18}" y="${L.slot1Box.y + 25}" fill="#fca5a5" font-size="13" font-weight="800" font-family="ui-monospace,monospace">${esc(L.slot1Box.title)}</text>`);
+
+  // Render Collision-Free Orthogonal/Gutter Edges + Non-Overlapping Pills
+  const computedEdges = wcgBuildAllEdgeGeometries(L, nodes, edges, counts, recentReturns);
+  computedEdges.forEach(geom => {
+    const e = geom.edge;
+    let stroke = '#38bdf8', pillBg = '#0d1628', dash = '', marker = 'url(#wcg-call)', cls = '', sw = 2.3;
+    if (e.type === 'pipeline') {
+      stroke = '#94a3b8'; marker = 'url(#wcg-pipe)'; sw = 2.35;
+    } else if (e.type === 'loop') {
+      stroke = '#c084fc'; pillBg = '#1b1230'; marker = 'url(#wcg-loop)'; sw = 2.4;
+      if (activeSet.has(e.from) || recentLoops.has(e.from)) cls = 'wcg-loop-on';
+    } else if (e.type === 'call' || e.type === 'sf_to_sf') {
+      if (activeCallPairs.has(`${e.from}->${e.to}`)) cls = 'wcg-call-on';
+    } else if (e.type === 'return') {
+      stroke = '#34d399'; pillBg = '#09221c'; dash = '6 4'; marker = 'url(#wcg-ret)'; sw = 1.9;
+      if (recentReturns.has(`${e.from}->${e.to}`)) cls = 'wcg-ret-flash';
+    } else if (e.type === 'gf_to_sf') {
+      stroke = '#fbbf24'; pillBg = '#241b0c'; dash = '7 4.5'; marker = 'url(#wcg-fb)'; sw = 1.95;
+      if (gf.k3NeedsHotwire) cls = 'wcg-loop-on';
+    } else if (e.type === 'gf_to_output') {
+      stroke = e.from === 'gf_k6' ? '#22d3ee' : (e.from === 'gf_k3' ? '#34d399' : '#f87171');
+      if (e.from !== 'gf_k6' && e.from !== 'gf_k3') dash = '5 3.5';
+      marker = 'url(#wcg-pipe)'; sw = e.from === 'gf_k6' ? 2.4 : 1.9;
+    }
+    out.push(`<g><title>${esc(e.from)} → ${esc(e.to)}: ${esc(e.label || '')}</title>`);
+    out.push(`<path d="${geom.d}" fill="none" stroke="${stroke}" stroke-width="${sw}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" class="${cls}" opacity="0.93"/>`);
+    if (geom.pill) {
+      const p = geom.pill;
+      out.push(`<rect x="${(p.cx - p.w / 2).toFixed(1)}" y="${(p.cy - p.h / 2).toFixed(1)}" width="${p.w.toFixed(1)}" height="${p.h}" rx="10" fill="${pillBg}" stroke="${stroke}" stroke-width="1.1" opacity="0.96"/>`);
+      out.push(`<text x="${p.cx.toFixed(1)}" y="${(p.cy + 3.6).toFixed(1)}" text-anchor="middle" fill="${stroke}" font-size="${e.type === 'return' ? '10.6' : '11.0'}" font-weight="700" font-family="ui-monospace,monospace">${esc(p.text)}</text>`);
+    }
+    out.push(`</g>`);
+  });
+
+  // Render Tier Headers above edges with crisp dark pill backdrops
+  L.tierHeaders.forEach(th => {
+    const thW = Math.max(136, Math.ceil(th.text.length * 7.6 + 16));
+    out.push(`<rect x="${th.x - 6}" y="${th.y - 13}" width="${thW}" height="18" rx="5" fill="rgba(11,15,23,0.90)" stroke="rgba(56,189,248,0.22)" stroke-width="0.9"/>`);
+    out.push(`<text x="${th.x}" y="${th.y}" fill="${th.color}" font-size="11.2" font-weight="800" font-family="ui-monospace,monospace">${esc(th.text)}</text>`);
+  });
+
+  // Render Nodes with Responsive Card Width & Crisp Fitted Typography
   const nodeMap = {};
   nodes.forEach(n => { nodeMap[n.id] = n; });
   nodes.forEach(n => {
     const pos = WCG_LAYOUT[n.id];
     if (!pos) return;
+    const isCompact = Boolean(pos.compact);
     let fill = '#182132', stroke = '#64748b', tag = 'I/O BUS', acc = '#cbd5e1';
     if (n.kind === 'sf') {
       if (n.tier === 'orchestrator') { fill = '#1e1636'; stroke = '#a78bfa'; tag = 'ORCHESTRATOR'; acc = '#c4b5fd'; }
@@ -6356,39 +8422,55 @@ function renderWebCallGraphSVG(d) {
     const cVal = Number(counts[n.id] || 0);
     const fBase = String(n.file || '').split('/').pop();
     const lblTxt = String(n.label || n.id);
-    const titleSz = n.kind === 'io' ? '16.5' : (pos.w >= 320 ? '16' : (lblTxt.length >= 20 ? '13.8' : '15'));
-    const sub = n.kind === 'sf'
-      ? `${fBase}:L${n.line || 1}${(n.stages && n.stages.length) ? ' · ' + n.stages[0] : ''}`
+    const fittedSz = Math.floor((Math.max(96, pos.w - 24) / Math.max(8, lblTxt.length * 0.62)) * 10) / 10;
+    const titleSz = isCompact ? wcgClamp(fittedSz, 10.5, 12.6) : wcgClamp(fittedSz, 11.2, n.kind === 'io' ? 15.4 : 14.8);
+    let sub = n.kind === 'sf'
+      ? `${fBase}:L${n.line || 1}${(!isCompact && n.stages && n.stages.length) ? ' · ' + n.stages[0] : ''}`
       : (n.kind === 'gf' ? `${fBase}:L${n.line || 1}${n.thresholdSec ? ' · >=' + n.thresholdSec + 's' : ' · 60Hz'}` : '60 Hz Bus');
-    out.push(`<g class="wcg-node ${isLive ? 'live-on' : ''} ${isSel ? 'sel' : ''}" transform="translate(${pos.x},${pos.y})" onclick="selectWebCgNode('${esc(n.id)}')">`);
-    out.push(`<rect x="0" y="0" width="${pos.w}" height="${pos.h}" rx="12" fill="${fill}" stroke="${stroke}" stroke-width="1.9" class="wcg-box"/>`);
-    out.push(`<rect x="1" y="1" width="${pos.w - 2}" height="4.5" rx="2" fill="${stroke}" opacity="0.88"/>`);
-    out.push(`<text x="13" y="23" fill="${acc}" font-size="11" font-weight="800" font-family="ui-monospace,monospace">${esc(tag)}</text>`);
-    out.push(`<text x="13" y="48" fill="#f8fafc" font-size="${titleSz}" font-weight="800" font-family="ui-monospace,monospace">${esc(lblTxt)}</text>`);
-    out.push(`<text x="13" y="${pos.h - 12}" fill="#94a3b8" font-size="11.2" font-family="ui-monospace,monospace">${esc(sub)}</text>`);
+    const maxSub = Math.max(18, Math.floor((pos.w - 24) / 6.3));
+    if (sub.length > maxSub) sub = sub.slice(0, maxSub - 1) + '…';
+
+    const tagY = n.kind === 'io' ? 20 : 21;
+    const titleY = isCompact ? 25 : (n.kind === 'io' ? 44 : 48);
+    const subY = isCompact ? (pos.h - 10) : (n.kind === 'io' ? (pos.h - 12) : (pos.h - 13));
+
+    out.push(`<g class="wcg-node ${isLive ? 'live-on' : ''} ${isSel ? 'sel' : ''}" transform="translate(${pos.x},${pos.y})" opacity="${isCompact ? '0.84' : '1'}" onclick="selectWebCgNode('${esc(n.id)}')">`);
+    out.push(`<rect x="0" y="0" width="${pos.w}" height="${pos.h}" rx="${isCompact ? 9 : 12}" fill="${fill}" stroke="${stroke}" stroke-width="${isCompact ? 1.5 : 1.9}" class="wcg-box"/>`);
+    out.push(`<rect x="1" y="1" width="${pos.w - 2}" height="${isCompact ? 3.5 : 4.5}" rx="2" fill="${stroke}" opacity="0.88"/>`);
+    if (!isCompact) {
+      out.push(`<text x="12" y="${tagY}" fill="${acc}" font-size="10.2" font-weight="800" font-family="ui-monospace,monospace">${esc(tag)}</text>`);
+    }
+    out.push(`<text x="12" y="${titleY}" fill="#f8fafc" font-size="${titleSz}" font-weight="800" font-family="ui-monospace,monospace">${esc(lblTxt)}</text>`);
+    out.push(`<text x="12" y="${subY}" fill="#94a3b8" font-size="${isCompact ? '9.8' : '10.5'}" font-family="ui-monospace,monospace">${esc(sub)}</text>`);
     if (cVal > 0) {
-      const cxOff = activeSet.has(n.id) ? pos.w - 122 : pos.w - 62;
-      out.push(`<rect x="${cxOff}" y="8" width="54" height="19" rx="9" fill="#1e1636" stroke="#c084fc" stroke-width="1.1"/>`);
-      out.push(`<text x="${cxOff + 27}" y="21" text-anchor="middle" fill="#e9d5ff" font-size="10.2" font-weight="800" font-family="ui-monospace,monospace">↺×${cVal}</text>`);
+      const cxOff = activeSet.has(n.id) ? pos.w - 116 : pos.w - 58;
+      out.push(`<rect x="${cxOff}" y="7" width="50" height="18" rx="9" fill="#1e1636" stroke="#c084fc" stroke-width="1.1"/>`);
+      out.push(`<text x="${cxOff + 25}" y="19.5" text-anchor="middle" fill="#e9d5ff" font-size="9.8" font-weight="800" font-family="ui-monospace,monospace">↺×${cVal}</text>`);
     }
     if (activeSet.has(n.id)) {
-      out.push(`<rect x="${pos.w - 62}" y="8" width="54" height="19" rx="9" fill="#16a34a"/>`);
-      out.push(`<text x="${pos.w - 35}" y="21" text-anchor="middle" fill="#ffffff" font-size="10.2" font-weight="900" font-family="ui-monospace,monospace">ACTIVE</text>`);
+      out.push(`<rect x="${pos.w - 60}" y="7" width="52" height="18" rx="9" fill="#16a34a"/>`);
+      out.push(`<text x="${pos.w - 34}" y="19.5" text-anchor="middle" fill="#ffffff" font-size="9.8" font-weight="900" font-family="ui-monospace,monospace">ACTIVE</text>`);
     }
     out.push(`</g>`);
   });
 
+  out.push(`</g>`);
   svg.innerHTML = out.join('');
 
-  // Selected Node Detail Strip
+  // Selected Node Detail Strip + 1-Click Open in Node Editor
   const detEl = document.getElementById('webCgNodeDetail');
   if (detEl && webSelectedCgNodeId && nodeMap[webSelectedCgNodeId]) {
     const sn = nodeMap[webSelectedCgNodeId];
     const outs = Array.isArray(sn.returnOutcomes) && sn.returnOutcomes.length ? ` · 回傳 outcomes: {${sn.returnOutcomes.slice(0, 5).join(' | ')}}` : '';
     const sts = Array.isArray(sn.stages) && sn.stages.length ? ` · K6 stages: [${sn.stages.join(', ')}]` : '';
     const cCnt = Number(counts[sn.id] || 0);
-    detEl.innerHTML = `<strong style="color:#fde047;">[${esc(sn.id)}]</strong> <span style="color:#7dd3fc;">${esc(sn.file || '')}:L${esc(sn.line || 1)}</span>`
-      + ` · 累計呼叫 <b>${cCnt}</b> 次${esc(sts)}${esc(outs)}<br/><span style="color:#94a3b8;">${esc(sn.summary || '')}</span>`;
+    detEl.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">`
+      + `<strong style="color:#fde047;">[${esc(sn.id)}]</strong> <span style="color:#7dd3fc;">${esc(sn.file || '')}:L${esc(sn.line || 1)}</span>`
+      + `<span>· 累計呼叫 <b>${cCnt}</b> 次${esc(sts)}${esc(outs)}</span>`
+      + `<button type="button" class="v3-ctrl-btn" style="margin-left:auto;padding:2px 8px;font-size:10.5px;border-color:#38bdf8;color:#7dd3fc;" onclick="openWebCgNodeInEditor('${esc(sn.id)}')">🎛️ 在節點編輯器開啟此節點</button>`
+      + `</div><div style="color:#94a3b8;margin-top:3px;">${esc(sn.summary || '')}</div>`;
+  } else if (detEl && !webSelectedCgNodeId) {
+    detEl.innerHTML = `💡 點擊任一 SF / GF 節點檢視詳情與開啟節點編輯器 · 拖曳空白畫布平滑平移 <code>(panX, panY)</code> · 滾輪縮放 · 雙擊空白處或按 <code>🎯 Fit</code> 自動適應視窗。`;
   }
 
   // Recent CALL / RETURN / LOOP Transition Feed
@@ -6429,20 +8511,45 @@ function renderFsmLamps(d) {
   const inG = document.getElementById('inGoal');
   if (inG && !goalsLoaded && rm.goal && rm.goal !== '-') { inG.value = rm.goal; goalsLoaded = true; }
 
-  // Self-Perception Location Banner
+  // Self-Perception Location Banner + Honest Speed + Dual-Color GPS + Sync + cv.match + Lease
+  if (d.lease) renderPs5LeaseBoard(d.lease);
+  const mnServer = d.meaning || {};
+  const calSpdRm = mnServer.calibratedSpeed || webComputeCalibratedSpeed(sp);
+  const gpsSyncRm = mnServer.gpsAndSync || webComputeGpsAndSync(sp);
+  const cvRm = mnServer.cvMatch || {};
+  const causalRm = mnServer.causalBanner || {};
+
   const stackStr = (mf.activeCallStack && mf.activeCallStack.length) ? mf.activeCallStack.join(' → ') : (mf.entrySkill || '-');
   const ownerMap = {
     human_takeover: '🎮 實體手把接管',
-    minimal_fsm: `🧩 SF CallStack (${stackStr})`,
+    minimal_fsm: `🧩 SF (${stackStr})`,
     v3_policy: '⚡ V3.3 純神經策略',
     idle: '⚪ 待命中'
   };
   const sEl = document.getElementById('rmSelfState');
   const spdEl = document.getElementById('rmSelfSpeed');
+  const syncEl = document.getElementById('rmSelfSync');
+  const cvEl = document.getElementById('rmSelfCvMatch');
   const ownEl = document.getElementById('rmSelfOwner');
-  if (sEl) sEl.textContent = `${sp.s1StateZh || '❓ 辨識中'}${sp.qte && sp.qte !== 'none' ? ' • ⚡QTE:' + sp.qte : ''}`;
-  if (spdEl) spdEl.textContent = `🏎️ 時速 ${Number(sp.egoSpeed || 0).toFixed(2)} • 紫線GPS ${Number(sp.minimapGpsConf || 0) >= 0.35 ? ('ON(' + Number(sp.minimapNavSteer || 0).toFixed(2) + ')') : (sp.hasGpsAux ? 'Aux' : '無')}`;
+  const qRaw = String(sp.qte || 'none');
+  const qZh = WEB_QTE_ZH[qRaw] || qRaw;
+  if (sEl) sEl.textContent = `${sp.s1StateZh || '❓ 辨識中'}${qRaw !== 'none' ? ' • ⚡' + qZh : ''}`;
+  if (spdEl) spdEl.textContent = `${calSpdRm.shortBadgeZh || calSpdRm.badgeZh || '-'} • ${gpsSyncRm.gpsBadgeZh || '⚪ 無GPS'}`;
+  if (syncEl) {
+    syncEl.textContent = `小地圖↔3D: ${gpsSyncRm.syncPillZh || '⚪ 無導航'}`;
+    syncEl.style.color = gpsSyncRm.syncState === 'aligned' ? '#86efac' : (gpsSyncRm.syncState && gpsSyncRm.syncState.startsWith('pre_turn') ? '#fde047' : '#94a3b8');
+  }
+  if (cvEl) {
+    cvEl.textContent = cvRm.hasProbe
+      ? `${cvRm.matched ? '🟢' : '👁️'} cv.match ${cvRm.scorePct}% (NCC ${Number(cvRm.patchNCC || 0).toFixed(2)}, ${Number(cvRm.computeMs || 0).toFixed(2)}ms)`
+      : '👁️ cv.match 待命';
+    cvEl.style.color = cvRm.matched ? '#86efac' : '#94a3b8';
+  }
   if (ownEl) ownEl.textContent = `主控: ${ownerMap[d.controlOwner] || d.controlOwner || '待命'}`;
+  const rmWhyH = document.getElementById('rmWhyHeadline');
+  const rmWhyS = document.getElementById('rmWhySubline');
+  if (rmWhyH && causalRm.headlineZh) rmWhyH.textContent = causalRm.headlineZh;
+  if (rmWhyS && causalRm.sublineZh) rmWhyS.textContent = causalRm.sublineZh;
 
   // Unified 6-Stage Roadmap Cards
   const grid = document.getElementById('rmStageGrid');
@@ -6556,9 +8663,12 @@ syncPercOverlayUI();
 syncModelsPoll();
 loadWebFsmOverrides();
 pollLite();
+pollPs5Lease();
 fetchXpuData(); // xPU Default ON: start collecting & rendering immediately on page load!
 fetchTabData();
 setInterval(pollLite, 1000);
+setInterval(pollLiveVitality1Hz, 1000);
+setInterval(pollPs5Lease, 1000);
 setInterval(fetchXpuData, 1500);
 setInterval(fetchTabData, 1000);
 </script>

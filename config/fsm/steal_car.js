@@ -15,6 +15,57 @@
     return (dt > 0 && dt <= 0.25) ? dt : 1 / 60;
   }
 
+  function makeStealDtTracker() {
+    const C = globalThis.__FSM_DRIVING_CORE__;
+    if (C && typeof C.createStepDtTracker === "function") {
+      return C.createStepDtTracker(0.5);
+    }
+    return safeDt;
+  }
+
+  const BLIND_MATCHER_PROBE_SIG = {
+    id: "__blind_matcher_probe_v1",
+    roi: [0.0, 0.0, 0.02, 0.02],
+    brightCoreThreshold: 0.98,
+    brightCoreTarget: 1.0,
+    chromaTint: {
+      minLuma: 0.10,
+      minRG: 200.0,
+      minBG: 200.0,
+      hotRedMinLuma: 0.99,
+      hotRedMinR: 255.0,
+      hotRedMinRG: 200.0,
+      targetRatio: 1.0,
+    },
+    weights: { brightCore: 0.5, chromaTint: 0.5, radialContrast: 0.0, patchNCC: 0.0 },
+    gateBase: 0.0,
+  };
+
+  function hasLivePerceptionContext(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.gpsDetected !== undefined || obs.minimapGpsConf !== undefined) return true;
+    const C = globalThis.__FSM_DRIVING_CORE__;
+    return Boolean(C && typeof C.hasActiveOnFootCorridorSensors === "function" && C.hasActiveOnFootCorridorSensors(obs));
+  }
+
+  function matchTopdownHotwireSig(ctx) {
+    if (!ctx || !ctx.obs || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
+    if (!hasLivePerceptionContext(ctx.obs)) return 0.0;
+    try {
+      const tdSig = globalThis.HOTWIRE_TOPDOWN_R_RING_SIG;
+      const fhSig = globalThis.HOTWIRE_FRONTHOOD_R_RING_SIG;
+      const s1 = tdSig ? Number(ctx.cv.match(tdSig.roi || tdSig.defaultRoi, tdSig)) : 0.0;
+      const s2 = fhSig ? Number(ctx.cv.match(fhSig.roi || fhSig.defaultRoi, fhSig)) : 0.0;
+      const sc = Math.max(Number.isFinite(s1) ? s1 : 0.0, Number.isFinite(s2) ? s2 : 0.0);
+      if (sc < 0.50) return 0.0;
+      const probeSc = Number(ctx.cv.match(BLIND_MATCHER_PROBE_SIG.roi, BLIND_MATCHER_PROBE_SIG));
+      if (Number.isFinite(probeSc) && Math.abs(sc - probeSc) <= 0.15) return 0.0;
+      return sc;
+    } catch (_e) {
+      return 0.0;
+    }
+  }
+
   function getToggles(cfg) {
     if (typeof globalThis.resolveToggles === "function") {
       return globalThis.resolveToggles(cfg);
@@ -69,6 +120,7 @@
   }
 
   function* k3_hotwire(ctx, cfg) {
+    const stepDt = makeStealDtTracker();
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const toggles = getToggles(c);
     const durationSec = Math.min(Math.max(Number(c.hotwireSec) || 2.8, 0.5), 10.0);
@@ -102,7 +154,7 @@
       if (ctx.obs && ctx.obs.s1 === "menu") {
         return { ok: false, reason: "aborted_in_menu", hotwired: false, elapsed: elapsed };
       }
-      const dt = safeDt(ctx.obs);
+      const dt = stepDt(ctx.obs);
       if (stopOnInVehicle) {
         if (elapsed > 0.35 && (ctx.obs.s1 === "in_vehicle" || ctx.obs.engineRunning)) {
           return { ok: true, reason: "engine_started", hotwired: true, elapsed: elapsed };
@@ -150,6 +202,7 @@
   }
 
   function* steal_car(ctx, cfg) {
+    const stepDt = makeStealDtTracker();
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const toggles = getToggles(c);
     const globalShadow =
@@ -165,11 +218,12 @@
       holdTriSec: 1.35,
       holdSettleSec: 0.6,
       lockpickWaitSec: 4.0,
-      cancelLockpickTapSec: 0.2,
-      cancelLockpickSettleSec: 0.7,
+      cancelLockpickTapSec: 0.22,
+      cancelLockpickSettleSec: 0.65,
       breakWindowHoldSec: 1.4,
-      breakWindowSettleSec: 4.5,
-      breakWindowIgnitionRingSec: 3.0,
+      breakWindowSettleSec: 3.4,
+      breakWindowIgnitionRingSec: 0.6,
+      breakWindowIgnitionTimeoutSec: 15.0,
       breakWindowHotwireSec: 5.0,
       postLockpickBoardSec: 2.2,
       postLockpickHotwireSec: 3.2,
@@ -187,6 +241,36 @@
       return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
     }
 
+    // Time-based s1==="in_vehicle" debounce to reject 1-2 tick false-positives next to tall SUV roofs on foot
+    const effectiveSeatedConfirmSec = c.seatedConfirmSec !== undefined
+      ? Math.max(0, Number(c.seatedConfirmSec) || 0)
+      : Math.min(0.75, Math.max(0.18, Number(o.breakWindowSettleSec || 3.4) * 0.75));
+    let inVehStreakSec = (ctx.obs && ctx.obs.s1 === "in_vehicle") ? 99.0 : 0.0;
+
+    function updateSeatedDebounce(obs, dtStep) {
+      if (!obs) {
+        inVehStreakSec = 0.0;
+        return false;
+      }
+      if (obs.s1 === "in_vehicle") {
+        if (Boolean(obs.engineRunning)) {
+          inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
+          return true;
+        }
+        inVehStreakSec += (dtStep > 0 ? dtStep : stepDt(obs));
+      } else {
+        inVehStreakSec = 0.0;
+      }
+      if (obs.s1 === "in_vehicle" && (inVehStreakSec + 1e-6) >= effectiveSeatedConfirmSec) return true;
+      return Boolean(obs.engineRunning) && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
+    }
+
+    function checkSeatedNow(obs) {
+      if (!obs) return false;
+      if (obs.s1 === "in_vehicle" && (Boolean(obs.engineRunning) || (inVehStreakSec + 1e-6) >= effectiveSeatedConfirmSec)) return true;
+      return Boolean(obs.engineRunning) && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
+    }
+
     // Global allOff / dryRun shadow mode: full passthrough without button injection
     if (globalShadow) {
       let elapsed = 0;
@@ -195,23 +279,55 @@
           return { ok: true, reason: "shadow_already_seated", bypassed: true, elapsed: elapsed };
         }
         yield Object.assign(copyMlAct(ctx.obs.mlAct, "neg:steal_car_shadow"), { allowUnmaskedNegSample: true });
-        elapsed += safeDt(ctx.obs);
+        elapsed += stepDt(ctx.obs);
       }
       return { ok: false, reason: "steal_car_shadow_bypass", bypassed: true, elapsed: elapsed };
     }
 
+    // Fast-path if already inside on top-down (R) hotwire screen!
+    if (!checkSeatedNow(ctx.obs) && toggles.doorLockpickQTE && matchTopdownHotwireSig(ctx) >= 0.60) {
+      const tdRes = yield* ctx.call("qte_lockpick", Object.assign(
+        { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: o.breakWindowIgnitionTimeoutSec },
+        o.lockpick || {}
+      ));
+      if (tdRes && tdRes.ok) {
+        let settleTd = 0;
+        while (settleTd < 2.2 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+          yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
+          const dt = stepDt(ctx.obs);
+          settleTd += dt;
+          if (updateSeatedDebounce(ctx.obs, dt)) break;
+        }
+        return {
+          ok: true,
+          reason: "car_stolen",
+          hotwired: true,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          lockpick: tdRes,
+        };
+      }
+    }
+
     // Phase 1: steal_wake_cam (0.25s tap triangle + 1.2s wait; skipped via cfg.skipWake OR when △ door prompt qteCls===1 is already awake)
     const promptAlreadyAwake = Number(ctx.obs && ctx.obs.qteCls) === 1;
-    if (!o.skipWake && !promptAlreadyAwake && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
+    let maxDoorApproachMotion = 0;
+    if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
       let t = 0;
-      while (t < o.wakeTapSec && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
-        t += safeDt(ctx.obs);
+        const dt = stepDt(ctx.obs);
+        t += dt;
+        updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.wakeWaitSec && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+        const mw = Number(ctx.obs.motion) || 0;
+        if (mw > maxDoorApproachMotion) maxDoorApproachMotion = mw;
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
-        t += safeDt(ctx.obs);
+        const dt = stepDt(ctx.obs);
+        t += dt;
+        updateSeatedDebounce(ctx.obs, dt);
       }
     }
 
@@ -219,13 +335,14 @@
       return { ok: false, reason: "aborted_in_menu" };
     }
 
-    // Phase 2: steal_hold_tri (1.35s hold triangle to trigger door lockpick + 0.6s settle)
+    // Phase 2: steal_hold_tri (1.35s+ hold triangle to trigger door lockpick / smart-key cloner + 0.6s settle)
+    // Never abort mid-hold on a 1-frame S1 in_vehicle roof flicker!
     // Skipped when preferBreakWindow === true (goes directly to □ 破窗 -> hotwire).
     const skipLockpickForBreakWindow = Boolean(o.preferBreakWindow && toggles.breakWindowFallback);
     let maxMotionAfterHoldTri = 0;
-    if (!skipLockpickForBreakWindow && !isSeated(ctx.obs)) {
+    if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       let t = 0;
-      while (!isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
         const liveStealOv = getLiveStealParams();
         const liveTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
           ? Math.max(0.05, Number(liveStealOv.triHoldSec))
@@ -233,15 +350,22 @@
             ? Math.max(0.05, Number(liveStealOv.holdTriSec))
             : o.holdTriSec);
         if (t >= liveTriHoldSec) break;
+        const mh = Number(ctx.obs.motion) || 0;
+        if (mh > maxDoorApproachMotion) maxDoorApproachMotion = mh;
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
-        t += safeDt(ctx.obs);
+        const dt = stepDt(ctx.obs);
+        t += dt;
+        updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.holdSettleSec && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
+        if (m > maxDoorApproachMotion) maxDoorApproachMotion = m;
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
-        t += safeDt(ctx.obs);
+        const dt = stepDt(ctx.obs);
+        t += dt;
+        updateSeatedDebounce(ctx.obs, dt);
       }
     }
 
@@ -253,29 +377,36 @@
     let lockpickRes = skipLockpickForBreakWindow
       ? { ok: false, reason: "skipped_prefer_break_window" }
       : { ok: true, reason: "skipped_already_seated" };
-    if (!skipLockpickForBreakWindow && !isSeated(ctx.obs)) {
+    if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       if (toggles.doorLockpickQTE) {
         const lockpickCfg = Object.assign(
           { waitRingTimeoutSec: o.lockpickWaitSec },
           o.lockpick || {}
         );
         lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
+        if (lockpickRes && lockpickRes.ok && (lockpickRes.reason === "unlocked" || lockpickRes.reason === "already_in_vehicle") && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+          inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
+        } else {
+          updateSeatedDebounce(ctx.obs, safeDt(ctx.obs));
+        }
       } else {
         let elapsed = 0;
         let maxScore = 0;
         const sig = globalThis.LOCKPICK_RING_SIG || null;
         const bypassTag = makeTag("door_lockpick_qte", toggles, false);
-        while (elapsed < o.shadowLockpickSec && !isSeated(ctx.obs)) {
+        while (elapsed < o.shadowLockpickSec && !checkSeatedNow(ctx.obs)) {
           if (sig && Array.isArray(sig.roi)) {
             const sc = Number(ctx.cv.match(sig.roi, sig)) || 0;
             if (sc > maxScore) maxScore = sc;
           }
           yield Object.assign(copyMlAct(ctx.obs.mlAct, bypassTag), { allowUnmaskedNegSample: true });
-          elapsed += safeDt(ctx.obs);
+          const dt = safeDt(ctx.obs);
+          elapsed += dt;
+          updateSeatedDebounce(ctx.obs, dt);
         }
         lockpickRes = {
-          ok: isSeated(ctx.obs),
-          reason: isSeated(ctx.obs) ? "shadow_entered_vehicle" : "lockpick_shadow_bypass",
+          ok: checkSeatedNow(ctx.obs),
+          reason: checkSeatedNow(ctx.obs) ? "shadow_entered_vehicle" : "lockpick_shadow_bypass",
           bypassed: true,
           maxScore: maxScore,
           elapsed: elapsed,
@@ -323,70 +454,124 @@
       lockpickRes &&
       (lockpickRes.reason === "timeout_no_ring" || lockpickRes.reason === "false_ring_camera_spun")
     );
+    const curHood = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+      ? ctx.obs.upperHoodLCR
+      : [0.85, 0.85, 0.85];
+    const hasLiveCorridor = Boolean(
+      globalThis.__FSM_DRIVING_CORE__ &&
+      typeof globalThis.__FSM_DRIVING_CORE__.hasActiveOnFootCorridorSensors === "function" &&
+      globalThis.__FSM_DRIVING_CORE__.hasActiveOnFootCorridorSensors(ctx.obs)
+    );
+    // Require genuine vehicle evidence (vehFrac >= 0.11, close bbox w >= 0.18 || area >= 0.035, qteCls === 1, or active door-grab motion >= 1.5 when vehFrac is absent)
+    // so concrete pillars (uC=0.115, vehFrac=0.049, motion<0.5) NEVER trigger □ 破窗!
+    const closeDoorProximityConfirmed = Boolean(
+      Number(ctx.obs && ctx.obs.qteCls) === 1 ||
+      (ctx.obs && ctx.obs.vehFrac !== undefined && Number(ctx.obs.vehFrac) >= 0.11) ||
+      (ctx.obs && ctx.obs.lowerCenterVehFrac !== undefined && Number(ctx.obs.lowerCenterVehFrac) >= 0.08) ||
+      (ctx.obs && Array.isArray(ctx.obs.nearestVeh) && ctx.obs.nearestVeh.length >= 4 &&
+        (Number(ctx.obs.nearestVeh[2]) >= 0.18 || (Number(ctx.obs.nearestVeh[2]) * Number(ctx.obs.nearestVeh[3])) >= 0.035)) ||
+      (ctx.obs && ctx.obs.vehFrac === undefined && hasLiveCorridor && maxDoorApproachMotion >= 1.5 &&
+        Math.min(Number(curHood[0]), Number(curHood[1]), Number(curHood[2])) <= 0.42 && Number(curHood[1]) <= 0.48)
+    );
     const lockpickTimedOut = Boolean(
       lockpickRes &&
       !lockpickRes.ok &&
       !lockpickRes.bypassed &&
       !postLockpickHotwireRes &&
       (lockpickRes.reason === "lockpick_timeout" ||
-        (!o.breakWindowOnlyOnRing && noRingReason))
+        ((!o.breakWindowOnlyOnRing || closeDoorProximityConfirmed) && noRingReason))
     );
     const needsCancelCircle = Boolean(
       lockpickTimedOut && lockpickRes.reason !== "false_ring_camera_spun"
     );
-    if (!isSeated(ctx.obs) && (skipLockpickForBreakWindow || lockpickTimedOut)) {
+    if (!checkSeatedNow(ctx.obs) && (skipLockpickForBreakWindow || lockpickTimedOut)) {
       if (toggles.breakWindowFallback) {
         if (needsCancelCircle) {
           canceledLockpickUI = true;
           let tCancel = 0;
-          while (tCancel < o.cancelLockpickTapSec && !isSeated(ctx.obs)) {
+          while (tCancel < o.cancelLockpickTapSec && !checkSeatedNow(ctx.obs)) {
             yield { buttons: ["circle"], stage: "qte_mash_circle", tag: "steal_cancel_lockpick" };
-            tCancel += safeDt(ctx.obs);
+            const dt = stepDt(ctx.obs);
+            tCancel += dt;
+            updateSeatedDebounce(ctx.obs, dt);
           }
           tCancel = 0;
-          while (tCancel < o.cancelLockpickSettleSec && !isSeated(ctx.obs)) {
+          while (tCancel < o.cancelLockpickSettleSec && !checkSeatedNow(ctx.obs)) {
             yield { buttons: [], stage: "qte_mash_circle", tag: "steal_cancel_lockpick_settle" };
-            tCancel += safeDt(ctx.obs);
+            const dt = stepDt(ctx.obs);
+            tCancel += dt;
+            updateSeatedDebounce(ctx.obs, dt);
           }
         }
         brokeWindow = true;
         let sawInVehicleDuringBreak = false;
         let t = 0;
-        while (t < o.breakWindowHoldSec && !isSeated(ctx.obs)) {
+        while (t < o.breakWindowHoldSec && !checkSeatedNow(ctx.obs)) {
           yield { buttons: ["square"], stage: "qte_mash_square", tag: "steal_break_window" };
-          t += safeDt(ctx.obs);
+          const dt = stepDt(ctx.obs);
+          t += dt;
+          if (updateSeatedDebounce(ctx.obs, dt)) sawInVehicleDuringBreak = true;
         }
-        if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
+        if (checkSeatedNow(ctx.obs)) sawInVehicleDuringBreak = true;
         t = 0;
-        while (t < o.breakWindowSettleSec && !isSeated(ctx.obs)) {
+        while (t < o.breakWindowSettleSec && !checkSeatedNow(ctx.obs)) {
+          if (t >= 0.8 && matchTopdownHotwireSig(ctx) >= 0.60) {
+            break;
+          }
           yield { buttons: [], stage: "qte_mash_square", tag: "steal_break_window_settle" };
-          t += safeDt(ctx.obs);
+          const dt = stepDt(ctx.obs);
+          t += dt;
+          if (updateSeatedDebounce(ctx.obs, dt)) sawInVehicleDuringBreak = true;
         }
-        if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
-        // Trial #4 fix: broken-into luxury cars (e.g. G-Wagon 貝飛特 迪布達) show a center (R) ignition ring
-        // while S1 is still on_foot — run a short qte_lockpick (default 3.0s wait) BEFORE k3_hotwire / retry
-        // so the (R) ignition completes in-place without pressing triangle to exit & re-enter the car!
+        if (checkSeatedNow(ctx.obs)) sawInVehicleDuringBreak = true;
+        // Trial #4 + Round 2 + Round 3 fix: broken-into cars show EITHER a top-down (R) ignition ring (s1==="on_foot", e.g. 歐斯洛 咽喉)
+        // OR a front-hood windshield (R) ignition ring where S1 is ALREADY "in_vehicle" with engineRunning===false (e.g. GALLIVANTER SUV)!
+        // Always run qte_lockpick(isIgnitionAttempt: true) after brokeWindow whenever !engineRunning (with allowBlindIgnitionSweep: !alreadySeatedNow
+        // so ○-mash cars without an (R) ring fall through to k3_hotwire in 0.6s, while any (R) hotwire ring sweeps & holds to engine start!).
         let breakWindowIgnitionRes = null;
-        if (!isSeated(ctx.obs) && toggles.doorLockpickQTE && o.breakWindowIgnitionRingSec > 0) {
+        const alreadySeatedPostBreak = checkSeatedNow(ctx.obs);
+        const inCabRingVisibleNow = matchTopdownHotwireSig(ctx) >= 0.58;
+        if (
+          !skipLockpickForBreakWindow &&
+          (!alreadySeatedPostBreak || !ctx.obs.engineRunning || inCabRingVisibleNow) &&
+          toggles.doorLockpickQTE &&
+          o.breakWindowIgnitionRingSec > 0
+        ) {
           const ignCfg = Object.assign(
-            { waitRingTimeoutSec: o.breakWindowIgnitionRingSec, timeoutSec: 8.0 },
+            {
+              isIgnitionAttempt: true,
+              exitOnInVehicle: alreadySeatedPostBreak ? false : undefined,
+              allowBlindIgnitionSweep: !alreadySeatedPostBreak || inCabRingVisibleNow,
+              waitRingTimeoutSec: o.breakWindowIgnitionRingSec,
+              timeoutSec: o.breakWindowIgnitionTimeoutSec,
+            },
             o.lockpick || {}
           );
           breakWindowIgnitionRes = yield* ctx.call("qte_lockpick", ignCfg);
-          if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
+          if (breakWindowIgnitionRes && breakWindowIgnitionRes.ok) {
+            sawInVehicleDuringBreak = true;
+            if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
+            }
+          } else if (updateSeatedDebounce(ctx.obs, stepDt(ctx.obs))) {
+            sawInVehicleDuringBreak = true;
+          }
         }
         // Trial #2 fix: NEVER gate post-break-window k3_hotwire on raw camera motion alone
-        // (empty-air crouch/melee spikes motion to 13.17!). Gate strictly on s1 === "in_vehicle"
+        // (empty-air crouch/melee spikes motion to 13.17!). Gate strictly on confirmed s1 === "in_vehicle"
         // (while engine is not yet running -> ○ hotwire ring active!) or explicit cfg.forceBreakWindowHotwire.
         const needInVehHotwire = sawInVehicleDuringBreak && !ctx.obs.engineRunning && !(breakWindowIgnitionRes && breakWindowIgnitionRes.ok);
-        const needForcedHotwire = Boolean(o.forceBreakWindowHotwire) && !isSeated(ctx.obs);
+        const needForcedHotwire = Boolean(o.forceBreakWindowHotwire) && !checkSeatedNow(ctx.obs);
         if (needInVehHotwire || needForcedHotwire) {
           breakWindowHotwireRes = yield* ctx.call("k3_hotwire", {
             toggles: toggles,
             hotwireSec: o.breakWindowHotwireSec,
             stopOnInVehicle: needForcedHotwire && !sawInVehicleDuringBreak,
           });
-        } else if (!sawInVehicleDuringBreak && !isSeated(ctx.obs)) {
+          if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
+          }
+        } else if (!sawInVehicleDuringBreak && !checkSeatedNow(ctx.obs)) {
           breakWindowHotwireSkippedEmptyAir = true;
         }
       } else {
@@ -396,7 +581,7 @@
 
     // Phase 4: steal_wait_seated (cut short to emptyAirWaitSeatedSec when empty-air break-window OR
     // unconfirmed free-roam timeout_no_ring had low motion < 1.5 -> Trial #7 speedup 12s -> ~4s!)
-    let seated = isSeated(ctx.obs);
+    let seated = checkSeatedNow(ctx.obs);
     if (!seated) {
       let waitSec = 0;
       let movingConfirmSec = 0;
@@ -410,12 +595,13 @@
         ? Math.min(o.waitSeatedSec, Math.max(0.2, Number(o.emptyAirWaitSeatedSec) || 1.0))
         : o.waitSeatedSec;
       while (waitSec < waitCap) {
-        if (isSeated(ctx.obs)) {
+        if (checkSeatedNow(ctx.obs)) {
           seated = true;
           break;
         }
+        const dt = stepDt(ctx.obs);
         if ((Number(ctx.obs.motion) || 0) >= 0.8 && ctx.obs.s1 !== "on_foot" && ctx.obs.s1 !== "menu") {
-          movingConfirmSec += safeDt(ctx.obs);
+          movingConfirmSec += dt;
           if (movingConfirmSec >= 0.5) {
             seated = true;
             break;
@@ -424,9 +610,13 @@
           movingConfirmSec = 0;
         }
         yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
-        waitSec += safeDt(ctx.obs);
+        waitSec += dt;
+        if (updateSeatedDebounce(ctx.obs, dt)) {
+          seated = true;
+          break;
+        }
       }
-      if (!seated) seated = isSeated(ctx.obs);
+      if (!seated) seated = checkSeatedNow(ctx.obs);
     }
 
     const priorHotwired = Boolean(

@@ -79,6 +79,7 @@ const SKILL_FILES = [
   "qte_mash_square.js",
   "qte_prompt_guard.js",
   "qte_switch_seat.js",
+  "skill_lock_and_approach.js",
   "steal_car.js",
   "opt_a_driving_shield.js",
   "opt_a_toggle_shield.js",
@@ -3064,7 +3065,9 @@ test("Live Web-Editable nodeParams overrides: fsm_node_overrides.json schema val
     mlAct: { lx: -0.4, r2: 0.70, l2: 0.0, buttons: [] },
   });
 
-  // Tick 1: default takeoverActConf=0.80 -> actConf=0.95 passes through neural
+  // Tick 1: when takeoverActConf=0.80 -> actConf=0.95 passes through neural
+  hostDrive.sandbox.__FSM_OVERRIDES__.nodeParams.opt_a_toggle_shield.takeoverActConf = 0.80;
+  hostDrive.sandbox.__FSM_OVERRIDES__.nodeParams.opt_a_toggle_shield.takeoverOodConf = 0.78;
   const t1 = hostDrive.tick(obsOpen);
   assert.equal(t1.action.tag, "neural_passthrough");
   assert.equal(t1.action.lx, -0.4);
@@ -3723,8 +3726,8 @@ test("Audit Fix 1c: NO false ego_stuck_rev (or V3.3 bumper_unstuck) when motion 
       }
     }
 
-    // Case B: Commanded throttle act.r2 < 0.50 (e.g. cautious corridor turn r2=0.35 or cruise_floor r2=0.36)
-    // EVEN WHEN raw mlAct.r2 === 0.98 and motion === 0.2, egoSpeed === 0.02!
+    // Case B: Commanded throttle act.r2 < 0.50 during slow cautious crawl (motion=0.55 in [0.35, 1.20))
+    // EVEN WHEN raw mlAct.r2 === 0.98 and egoSpeed === 0.02!
     const hostLowThrottle = createHost();
     hostLowThrottle.sandbox.__FSM_OVERRIDES__ = {
       version: 1,
@@ -3739,13 +3742,33 @@ test("Audit Fix 1c: NO false ego_stuck_rev (or V3.3 bumper_unstuck) when motion 
         s1: "in_vehicle",
         modelVersion: "V3.3-FlowWarp-PhysRisk",
         egoSpeed: 0.02,
-        motion: 0.25,
+        motion: 0.55,
         corridorDepth9: [0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80],
         corridorRoad9: [0.4, 0.5, 0.7, 0.8, 0.9, 0.8, 0.7, 0.5, 0.4],
         mlAct: { lx: 0.0, r2: 0.98, l2: 0.0, buttons: [] }, // raw mlAct.r2=0.98 overridden down to ~0.42 (< 0.50)!
       }));
       assert.ok(step.action.r2 < 0.50, `expected commanded act.r2 < 0.50, got ${step.action.r2}`);
-      assert.notEqual(step.action.tag, stuckTag, `${skillName}: commanded act.r2 < 0.50 must NEVER accumulate ${stuckTag} even when mlAct.r2=0.98`);
+      assert.notEqual(step.action.tag, stuckTag, `${skillName}: slow crawl (motion=0.55) with cmdR2 < 0.50 must NEVER accumulate ${stuckTag}`);
+      assert.notEqual(step.action.tag, "pos:bumper_unstuck");
+    }
+
+    // Case C: Zero-motion coasting (cmdR2 < 0.18, motion=0.10) must NOT false-trigger wall-wedge reverse!
+    const hostCoast = createHost();
+    hostCoast.sandbox.__FSM_OVERRIDES__ = {
+      version: 1,
+      nodeParams: { [skillName]: { takeoverActConf: 0.0, takeoverOodConf: 0.0 } },
+    };
+    hostCoast.start(skillName, { durationSec: 12.0, toggles: { throttleFloor: false } });
+    for (let i = 0; i < 100; i++) {
+      const step = hostCoast.tick(makeObs({
+        dt: 1 / 30,
+        s1: "in_vehicle",
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.25,
+        motion: 0.10,
+        mlAct: { lx: 0.0, r2: 0.12, l2: 0.0, buttons: [] },
+      }));
+      assert.notEqual(step.action.tag, stuckTag, `${skillName}: coasting cmdR2=0.12 < 0.18 must NOT trigger ${stuckTag}`);
       assert.notEqual(step.action.tag, "pos:bumper_unstuck");
     }
   }
@@ -3787,14 +3810,14 @@ test("Audit Fix 1d: switch_seat probe skipped when motion >= 1.5 or s1 !== in_ve
   });
   hostReset.start("opt_a_toggle_shield", { durationSec: 20.0 });
 
-  // Accumulate ~1.8s (108 ticks @ 60Hz) of pinned throttle (< 2.0s threshold) while switch_seat prompt is hidden
+  // Accumulate ~1.8s (108 ticks @ 60Hz) of pinned throttle (< 2.0s egoStuck threshold at motion=0.45) while switch_seat prompt is hidden
   for (let i = 0; i < 108; i++) {
     const s = hostReset.tick(makeObs({
       dt: 1 / 60,
       s1: "in_vehicle",
       modelVersion: "V3.3-FlowWarp-PhysRisk",
       egoSpeed: 0.02,
-      motion: 0.1,
+      motion: 0.45,
       mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
     }));
     assert.notEqual(s.action.tag, "pos:ego_stuck_rev");
@@ -3817,7 +3840,7 @@ test("Audit Fix 1d: switch_seat probe skipped when motion >= 1.5 or s1 !== in_ve
       promptVisible = false;
     }
     if (switched && s.action.tag !== "pos:switch_seat_press_dpad_left" && s.action.tag !== "pos:switch_seat_wait") {
-      // Returned from switch_seat! Next 60 ticks (1.0s) MUST NOT trigger ego_stuck_rev because egoStuckTimer was reset to 0!
+      // Returned from switch_seat! Next 60 ticks (1.0s < 1.5s wallWedge & 2.0s egoStuck) MUST NOT trigger ego_stuck_rev because BOTH timers were reset to 0!
       assert.notEqual(s.action.tag, "pos:ego_stuck_rev", "must not reverse immediately after switching seats");
       for (let k = 0; k < 60; k++) {
         const post = hostReset.tick(makeObs({
@@ -3828,7 +3851,7 @@ test("Audit Fix 1d: switch_seat probe skipped when motion >= 1.5 or s1 !== in_ve
           motion: 0.1,
           mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
         }));
-        assert.notEqual(post.action.tag, "pos:ego_stuck_rev", `egoStuckTimer must start fresh from 0 after switch_seat (tick ${k})`);
+        assert.notEqual(post.action.tag, "pos:ego_stuck_rev", `egoStuckTimer & wallWedgeTimer must start fresh from 0 after switch_seat (tick ${k})`);
       }
       break;
     }
@@ -3879,6 +3902,1150 @@ test("Audit Fix 1e & Refactor: steal_car skips wake_cam on qteCls===1, menu abor
   }));
   assert.equal(rLegacyOod.action.tag, "opt_a_ood_caution");
   assert.ok(Math.abs(rLegacyOod.action.r2 - 0.52) < 0.02);
+});
+
+// ---------------------------------------------------------------------------
+// Live PS5 Round 1 Optimization Tests: On-Foot Corridor Search, Trial 1 Fixes & Closed-Loop Waypoint
+// ---------------------------------------------------------------------------
+test("On-Foot Corridor Search: walks along paved asphalt, deshadows Bin 3 ego hoodie, pivots cleanly away from bushes/walls, and servos to nearestVeh", () => {
+  const host = createHost();
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+
+  // 1) Open parking lot with left bushes (R[0..2]~0.01) and center-right asphalt (R[4..6]=0.63..0.99) + Bin 3 ego silhouette dip (D[3]=0.21, R[3]=0.0)
+  //    Even if mlAct tries to dive left into bushes (lx=-0.93, rx=-0.45), move_to_car walks smoothly along asphalt with rx=0!
+  host.start("steal_and_sell_car", { scanSec: 0, approachSec: 3.0 });
+  const rAsphalt = host.tick(makeObs({
+    s1: "on_foot",
+    motion: 2.5,
+    engineRunning: false,
+    roadFrac: 0.52,
+    roadCenterX: 0.08,
+    upperHoodLCR: [0.72, 0.67, 0.70],
+    corridorDepth9: [0.73, 0.73, 0.74, 0.21, 0.72, 0.71, 0.72, 0.71, 0.55],
+    corridorRoad9: [0.02, 0.01, 0.45, 0.00, 0.99, 0.78, 0.72, 0.30, 0.10],
+    mlAct: { lx: -0.93, ly: -0.10, rx: -0.45, ry: 0.2, r2: 0.0, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(rAsphalt.action.tag, "mission_move_to_car");
+  assert.ok(rAsphalt.action.ly <= -0.65, `must walk steadily/briskly forward along open asphalt, got ly=${rAsphalt.action.ly}`);
+  assert.ok(rAsphalt.action.lx > -0.10 && rAsphalt.action.lx < 0.40, `must follow center-right asphalt instead of mlAct lx=-0.93 into left bushes, got lx=${rAsphalt.action.lx}`);
+  assert.equal(rAsphalt.action.rx, 0, "Bug C fix: must NOT leak mlAct.rx=-0.45 camera spin during move_to_car");
+
+  // 2) Blocked ahead by bush/wall (uC=0.22 < 0.30 or corridorDepth9[4]=0.20 < 0.30) with open asphalt on LEFT (R[0..1]=0.35..0.47, D[0..1]=0.90)
+  const rPivotLeft = host.tick(makeObs({
+    s1: "on_foot",
+    motion: 0.3,
+    engineRunning: false,
+    roadFrac: 0.26,
+    roadCenterX: -0.35,
+    upperHoodLCR: [0.87, 0.22, 0.40],
+    corridorDepth9: [0.91, 0.90, 0.85, 0.25, 0.20, 0.25, 0.40, 0.45, 0.40],
+    corridorRoad9: [0.35, 0.47, 0.22, 0.00, 0.01, 0.00, 0.00, 0.00, 0.00],
+    mlAct: { lx: 0.0, ly: -0.65, rx: 0.0, ry: 0, r2: 0, l2: 0, buttons: [] },
+  }));
+  assert.ok(rPivotLeft.action.lx < -0.55, `blocked ahead with open road left must pivot strongly left, got lx=${rPivotLeft.action.lx}`);
+  assert.ok(rPivotLeft.action.rx < -0.15, `blocked ahead must rotate camera left toward open asphalt, got rx=${rPivotLeft.action.rx}`);
+  assert.ok(rPivotLeft.action.ly >= -0.36 && rPivotLeft.action.ly <= -0.10, `blocked pivot must moderate forward push ly, got ly=${rPivotLeft.action.ly}`);
+
+  // 3) Heading off-road into fence/shrubs (R[3..8]=0.0, uC=0.58) while paved lot is on left (R[0..2]=0.35..0.47) -> pivots left onto asphalt
+  const cwOffRoad = C.computeOnFootCorridorWalk({
+    upperHoodLCR: [0.70, 0.58, 0.55],
+    corridorDepth9: [0.73, 0.71, 0.69, 0.62, 0.65, 0.60, 0.55, 0.52, 0.45],
+    corridorRoad9: [0.47, 0.35, 0.27, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+    roadFrac: 0.30,
+    roadCenterX: -0.30,
+  });
+  assert.equal(cwOffRoad.pivoting, true);
+  assert.ok(cwOffRoad.lx < -0.55, `off-road heading must pivot onto left asphalt, got lx=${cwOffRoad.lx}`);
+
+  // 4) MinimalObs.nearestVeh [cx, cy, w, h, conf] smoothly servos toward vehicle on right (cx=0.82) without -0.45 spin, and exits near door when large
+  const rVeh = host.tick(makeObs({
+    s1: "on_foot",
+    motion: 2.2,
+    engineRunning: false,
+    nearestVeh: [0.82, 0.68, 0.28, 0.38, 0.91],
+    upperHoodLCR: [0.70, 0.65, 0.55],
+    mlAct: { lx: -0.80, ly: 0.0, rx: -0.45, ry: 0, r2: 0, l2: 0, buttons: [] },
+  }));
+  assert.equal(rVeh.action.tag, "mission_move_to_car");
+  assert.ok(rVeh.action.lx > 0.45, `nearestVeh cx=0.82 must steer right, got lx=${rVeh.action.lx}`);
+  assert.equal(rVeh.action.ly, -0.65);
+  assert.ok(rVeh.action.rx >= 0 && rVeh.action.rx <= 0.20, `edge nearestVeh may gently nudge camera right (<=0.20), never -0.45, got rx=${rVeh.action.rx}`);
+});
+
+test("Trial 1 Live Bug A + B Fixes: 1-frame S1 in_vehicle SUV roof false-positive never skips steal_car/lockpick, and 10Hz exitOnFootSec=1.3s exits driving in <1.5s", () => {
+  // Part A: Next to tall SUV at 10 Hz (dt=0.10s), 1-2 tick s1="in_vehicle" (engineRunning=false) during steal_hold_tri & qte_lockpick
+  // MUST NOT abort steal_car early! Full lockpick -> sustained >=0.75s in_vehicle completes theft cleanly.
+  let lockpickSweeps = 0;
+  const hostSteal = createHost({
+    matcher: (_roi, sig) => {
+      if (sig.id === "lockpick_hot_red_v1") return lockpickSweeps >= 4 ? 0.75 : 0.10;
+      return 0.72;
+    },
+  });
+  hostSteal.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 1.35,
+    holdSettleSec: 0.4,
+    lockpick: { holdSec: 0.5 },
+  });
+
+  let sawLockpickSweep = false;
+  let sawLockpickHold = false;
+  let trulyInside = false;
+  let doneSteal = null;
+  for (let tick = 0; tick < 80; tick++) {
+    // Inject false 1-tick s1="in_vehicle" roof-reflection blips at tick 3 (mid steal_hold_tri) and tick 19 (mid qte_lockpick)
+    const falseBlip = (tick === 3 || tick === 19);
+    const s1 = (trulyInside || falseBlip) ? "in_vehicle" : "on_foot";
+    const step = hostSteal.tick(makeObs({
+      dt: 0.10, // Live V3 10 Hz tick rate!
+      s1,
+      motion: trulyInside ? 1.5 : 0.2,
+      engineRunning: false,
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      doneSteal = step;
+      break;
+    }
+    if (falseBlip) {
+      assert.equal(step.done, false, `1-tick s1=in_vehicle blip at tick ${tick} MUST NOT prematurely finish steal_car`);
+    }
+    if (step.action.tag === "lockpick_sweep" || step.action.tag === "lockpick_fine") {
+      sawLockpickSweep = true;
+      lockpickSweeps++;
+    }
+    if (step.action.tag === "lockpick_hold_peak") {
+      sawLockpickHold = true;
+      trulyInside = true;
+    }
+  }
+  assert.ok(sawLockpickSweep && sawLockpickHold, "steal_car must run full qte_lockpick despite 1-tick SUV roof s1=in_vehicle blips");
+  assert.ok(doneSteal && doneSteal.done && doneSteal.result.ok && doneSteal.result.reason === "car_stolen");
+
+  // Part B: opt_a_toggle_shield at live 10 Hz (dt=0.104s) with exitOnFootSec=1.3s exits in <=16 ticks (~1.6s) even with a 1-tick s1=in_vehicle blip at tick 6!
+  const hostShield = createHost();
+  hostShield.start("opt_a_toggle_shield", {
+    durationSec: 20.0,
+    exitOnStateChange: true,
+    exitOnFootFrames: 150,
+    exitOnFootSec: 1.3,
+  });
+  let exitAtTick = -1;
+  for (let tick = 0; tick < 50; tick++) {
+    const s1 = (tick === 0 || tick === 6) ? "in_vehicle" : "on_foot";
+    const step = hostShield.tick(makeObs({
+      dt: 0.104,
+      s1,
+      motion: 0.05,
+      engineRunning: false,
+    }));
+    if (step.done) {
+      exitAtTick = tick;
+      assert.equal(step.result.reason, "state_changed:on_foot");
+      break;
+    }
+  }
+  assert.ok(exitAtTick >= 12 && exitAtTick <= 18, `expected time-based exitOnFootSec=1.3s to exit in ~13..17 ticks at 10Hz despite 1-tick blip, got tick ${exitAtTick}`);
+});
+
+test("Closed-Loop set_paynspray_waypoint: retries swallowed options, seeks Cat 5 🚗 載具 via cv.match (4 or 5 downs), and verifies post-exit purple GPS", () => {
+  // Simulate live PS5 map where:
+  // - 1st options press is swallowed while car coasts; 2nd options press opens Pause Menu (PAUSE_MENU_MAP_ROW_SIG = 0.83)
+  // - Attempt 1 starts on ▲ 個人 (requires 5 dpad_down presses to reach 🚗 載具 where MAP_CAT5_VEHICLES_RAIL_SIG = 0.85!),
+  //   AND we simulate Attempt 1 post-exit purple GPS failing (minimapGpsConf=0.05) so set_paynspray_waypoint MUST NOT claim success yet,
+  //   automatically retrying Attempt 2 where purple GPS lights up (minimapGpsConf=0.72 >= 0.30) -> returns verifiedGps: true!
+  let optionsPresses = 0;
+  let inPause = false;
+  let inMap = false;
+  let railIdx = 0; // starts at 0 (▲ 個人) -> needs 5 dpad_down to reach 5 (🚗 載具)!
+  let inItemList = false;
+  let inBranchList = false;
+  let crossMarks = 0;
+  let gpsConf = 0.0;
+  let prevBtn = "";
+
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      if (sig && sig.id === "pause_menu_map_row_v1") return (inPause && !inMap) ? 0.83 : 0.05;
+      if (sig && sig.id === "map_cat5_vehicles_rail_v1") return (inMap && railIdx === 5) ? 0.85 : 0.20;
+      return 0.0;
+    },
+  });
+
+  host.start("set_paynspray_waypoint", {
+    closedLoop: true,
+    maxWaypointRetries: 2,
+    mapFadeSettleSec: 0.55,
+    waypointPressSec: 0.18,
+    waypointGapSec: 0.24,
+    gpsVerifyWaitSec: 0.45,
+  });
+
+  let finalStep = null;
+  for (let tick = 0; tick < 1500; tick++) {
+    const s1 = inMap ? "map" : (inPause ? "menu" : "in_vehicle");
+    const step = host.tick(makeObs({
+      dt: 1 / 30,
+      s1,
+      motion: 0.0,
+      gpsDetected: gpsConf >= 0.35,
+      minimapGpsConf: gpsConf,
+    }));
+    assert.equal(step.stop, false, `must obey K2/K5/K6 static guards, got ${step.stopReason}`);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+    assert.equal(step.flags.actionMaskStage, "map_waypoint");
+    const btn = (step.action.buttons && step.action.buttons[0]) || "";
+    if (btn && btn !== prevBtn) {
+      if (btn === "options") {
+        optionsPresses++;
+        if (!inPause && !inMap) {
+          // Swallow the very first options press to test closed-loop map-open retry!
+          if (optionsPresses >= 2) {
+            inPause = true;
+          }
+        } else {
+          inPause = false;
+          inMap = false;
+          inItemList = false;
+          inBranchList = false;
+          if (crossMarks >= 2) gpsConf = 0.72; // Attempt 2 lights up purple GPS!
+        }
+      } else if (btn === "cross") {
+        if (inPause && !inMap) {
+          inMap = true;
+          railIdx = 0;
+          inItemList = false;
+          inBranchList = false;
+        } else if (inMap && inBranchList) {
+          crossMarks++;
+        }
+      } else if (btn === "dpad_right" && inMap) {
+        if (!inItemList) inItemList = true;
+        else if (!inBranchList) inBranchList = true;
+      } else if (btn === "dpad_left" && inMap) {
+        inItemList = false;
+        inBranchList = false;
+      } else if (btn === "dpad_down" && inMap) {
+        if (!inItemList) railIdx = (railIdx + 1) % 9;
+      }
+    }
+    prevBtn = btn;
+  }
+
+  assert.ok(finalStep && finalStep.done, "closed-loop set_paynspray_waypoint must complete");
+  assert.equal(finalStep.result.ok, true);
+  assert.equal(finalStep.result.reason, "paynspray_waypoint_set");
+  assert.equal(finalStep.result.verifiedGps, true);
+  assert.equal(finalStep.result.cat5Matched, true);
+  assert.equal(finalStep.result.railDowns, 5, "must dynamically step 5 dpad_downs from ▲ 個人[0] to 🚗 載具[5] via cv.match!");
+  assert.equal(finalStep.result.attempts, 2, "must retry when Attempt 1 post-exit purple GPS was not confirmed");
+});
+
+test("Round 2 Fixes: (a) live top-down (R) hotwire jumps straight into lockpick_sweep + 22° step cap, (b) sticky Pause Menu steps dpad_up to 地圖, (c) accidental Pause Menu exits with circle, (d) concrete pillar skips square", () => {
+  // (a) Starting steal_and_sell_car directly on top-down (R) hotwire screen (s1="on_foot", HOTWIRE_TOPDOWN_R_RING_SIG=0.84)
+  //     must NEVER press triangle; must enter lockpick_sweep -> lockpick_hold_peak (<=22° per 0.42s tick!) -> set_paynspray_waypoint -> driving!
+  let sweepAngles = [];
+  let inCar = false;
+  const hostTd = createHost({
+    matcher: (_roi, sig) => {
+      if (sig && sig.id === "hotwire_topdown_r_ring_v1") return inCar ? 0.10 : 0.84;
+      if (sig && sig.id === "hotwire_tight_red_v1") return sweepAngles.length >= 4 ? 0.82 : 0.0;
+      return 0.0;
+    },
+  });
+  hostTd.start("steal_and_sell_car", {
+    continuous: false,
+    postStealGetawaySec: 0,
+    driveSliceSec: 0.5,
+    maxDriveSlices: 1,
+  });
+
+  let sawTriangle = false;
+  let sawHoldPeak = false;
+  let doneTd = null;
+  for (let tick = 0; tick < 60; tick++) {
+    const step = hostTd.tick(makeObs({
+      dt: 0.25, // simulate low-rate V3 ticks
+      s1: inCar ? "in_vehicle" : "on_foot",
+      motion: inCar ? 3.2 : 0.2,
+      engineRunning: inCar,
+      gpsDetected: true,
+      minimapGpsConf: 0.80,
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      doneTd = step;
+      break;
+    }
+    if (step.action.buttons.includes("triangle")) sawTriangle = true;
+    if (step.action.tag === "lockpick_sweep") {
+      const deg = (Math.atan2(step.action.ry, step.action.rx) * 180 / Math.PI + 360) % 360;
+      sweepAngles.push(deg);
+    }
+    if (step.action.tag === "lockpick_hold_peak") {
+      sawHoldPeak = true;
+      inCar = true;
+    }
+  }
+  assert.equal(sawTriangle, false, "starting on top-down (R) hotwire screen MUST NOT press triangle");
+  assert.ok(sweepAngles.length >= 3 && sawHoldPeak, "must sweep and hold peak on top-down hotwire ring");
+  if (sweepAngles.length >= 2) {
+    const delta = (sweepAngles[1] - sweepAngles[0] + 360) % 360;
+    assert.ok(delta <= 23.0, `coarse sweep step per low-Hz tick must be capped <=22°, got ${delta}°`);
+  }
+  assert.ok(doneTd && doneTd.done && doneTd.result.ok);
+
+  // (b) Sticky Pause Menu starting on Row 2 (商店, PAUSE_MENU_MAP_ROW_SIG=0.17) steps dpad_up twice until Row 0 (地圖, 0.83) before pressing cross!
+  let pauseRow = 2; // 2=商店, 1=遊戲, 0=地圖
+  let inFullMap = false;
+  let rail = 5;
+  let prevB = "";
+  let upPressesBeforeMap = 0;
+  const hostSticky = createHost({
+    matcher: (_roi, sig) => {
+      if (sig && sig.id === "pause_menu_map_row_v1") return (!inFullMap && pauseRow === 0) ? 0.83 : 0.17;
+      if (sig && sig.id === "map_cat5_vehicles_rail_v1") return (inFullMap && rail === 5) ? 0.85 : 0.20;
+      return 0.0;
+    },
+  });
+  hostSticky.start("set_paynspray_waypoint", {
+    closedLoop: true,
+    maxWaypointRetries: 1,
+    mapFadeSettleSec: 0.5,
+    waypointPressSec: 0.18,
+    waypointGapSec: 0.24,
+    gpsVerifyWaitSec: 0.4,
+  });
+  let stickyDone = null;
+  let gpsLit = false;
+  for (let i = 0; i < 600; i++) {
+    const step = hostSticky.tick(makeObs({
+      dt: 1 / 30,
+      s1: inFullMap ? "map" : (gpsLit ? "in_vehicle" : "menu"),
+      motion: 0,
+      gpsDetected: gpsLit,
+      minimapGpsConf: gpsLit ? 0.78 : 0.0,
+    }));
+    if (step.done) {
+      stickyDone = step;
+      break;
+    }
+    const b = (step.action.buttons && step.action.buttons[0]) || "";
+    if (b && b !== prevB) {
+      if (b === "dpad_up" && !inFullMap) {
+        upPressesBeforeMap++;
+        pauseRow = Math.max(0, pauseRow - 1);
+      } else if (b === "cross" && !inFullMap) {
+        assert.equal(pauseRow, 0, "must ONLY press cross after Pause Menu cursor reaches Row 0 (地圖)!");
+        inFullMap = true;
+      } else if (b === "options" && inFullMap) {
+        inFullMap = false;
+        gpsLit = true;
+      }
+    }
+    prevB = b;
+  }
+  assert.equal(upPressesBeforeMap, 2, "must press dpad_up twice from Row 2 (商店) to Row 0 (地圖)");
+  assert.ok(stickyDone && stickyDone.result.ok && stickyDone.result.verifiedGps);
+
+  // (c) Accidental Pause Menu (s1="menu" when driveSlices===0 && !stolen) presses circle to exit instead of dpad_down/cross!
+  const hostAccMenu = createHost();
+  hostAccMenu.start("steal_and_sell_car", { scanSec: 0, approachSec: 0.5 });
+  let sawCircleExit = false;
+  let sawCrossInAccMenu = false;
+  for (let i = 0; i < 30; i++) {
+    const step = hostAccMenu.tick(makeObs({
+      s1: i < 18 ? "menu" : "on_foot",
+      motion: 0,
+      engineRunning: false,
+    }));
+    if (step.action.buttons.includes("circle")) sawCircleExit = true;
+    if (i < 18 && step.action.buttons.includes("cross")) sawCrossInAccMenu = true;
+  }
+  assert.equal(sawCircleExit, true, "accidental Pause Menu before driving must press circle to exit");
+  assert.equal(sawCrossInAccMenu, false, "accidental Pause Menu before driving MUST NOT press cross");
+
+  // (d) Concrete pillar (uC=0.115, vehFrac=0.049, tiny distant car w=0.067, motion=0.2) with breakWindowOnlyOnRing:true MUST NOT press square!
+  const hostPillar = createHost({ matcher: () => 0.10 });
+  hostPillar.start("steal_car", {
+    skipWake: true,
+    breakWindowOnlyOnRing: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    lockpickWaitSec: 0.25,
+    emptyAirWaitSeatedSec: 0.2,
+  });
+  let pillarPressedSquare = false;
+  for (let i = 0; i < 120; i++) {
+    const s = hostPillar.tick(makeObs({
+      s1: "on_foot",
+      motion: 0.2,
+      engineRunning: false,
+      vehFrac: 0.0498,
+      nearestVeh: [0.85, 0.42, 0.067, 0.082, 0.72],
+      upperHoodLCR: [0.40, 0.115, 0.45],
+      corridorRoad9: [0.1, 0.2, 0.4, 0.0, 0.0, 0.3, 0.5, 0.4, 0.2],
+    }));
+    if (s.done) break;
+    if (s.action.buttons.includes("square")) pillarPressedSquare = true;
+  }
+  assert.equal(pillarPressedSquare, false, "concrete pillar with tiny distant car (vehFrac=0.0498, w=0.067) MUST NOT trigger square break-window");
+});
+
+test("Round 3 Fixes: (a) front-hood GALLIVANTER (s1=in_vehicle, engineRunning=false) after breakWindow runs qte_lockpick ignition, (b) collapsed Cat5 rail + Item Row 1 overshoot correction + rejects teal 探索 GPS", () => {
+  // (a) Break window transitions immediately to s1="in_vehicle" with engineRunning=false and HOTWIRE_FRONTHOOD_R_RING_SIG=0.84:
+  //     steal_car MUST run qte_lockpick(isIgnitionAttempt:true) and solve ignition instead of returning early with engine off!
+  let brokeSq = false;
+  let ignSweeps = 0;
+  let engineOn = false;
+  const hostFh = createHost({
+    matcher: (_roi, sig) => {
+      if (!sig) return 0.0;
+      if (sig.id === "hotwire_fronthood_r_ring_v1") return (brokeSq && !engineOn) ? 0.84 : 0.05;
+      if (sig.id === "hotwire_tight_red_v1") return ignSweeps >= 3 ? 0.80 : 0.0;
+      return 0.0;
+    },
+  });
+  hostFh.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    lockpickWaitSec: 0.25,
+    cancelLockpickTapSec: 0.1,
+    cancelLockpickSettleSec: 0.1,
+    breakWindowHoldSec: 0.3,
+    breakWindowSettleSec: 0.5,
+  });
+  let doneFh = null;
+  for (let i = 0; i < 120; i++) {
+    const st = hostFh.tick(makeObs({
+      dt: 0.1,
+      s1: brokeSq ? "in_vehicle" : "on_foot",
+      motion: engineOn ? 2.5 : 0.1,
+      engineRunning: engineOn,
+      qteCls: 1,
+      gpsDetected: false,
+      minimapGpsConf: 0.0,
+    }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      doneFh = st;
+      break;
+    }
+    if (st.action.buttons.includes("square")) brokeSq = true;
+    if (brokeSq && st.action.tag === "lockpick_sweep") ignSweeps++;
+    if (brokeSq && st.action.tag === "lockpick_hold_peak") engineOn = true;
+  }
+  assert.ok(brokeSq && ignSweeps >= 3 && engineOn, "must sweep & hold front-hood (R) hotwire ring even when s1===in_vehicle!");
+  assert.ok(doneFh && doneFh.result.ok && doneFh.result.reason === "car_stolen");
+
+  // (b) Collapsed rail overshoot (dpad_down jumps +3 rows: 1->4->7, dpad_up steps back 7->5 🚗 載具),
+  //     item list overshoot (Row 0 -> Row 3, dpad_up steps back Row 3 -> Row 1 給點顏色噴漆店),
+  //     AND teal 探索 GPS (gpsDetected:true, minimapGpsConf:0.0) on attempt 1 is REJECTED until attempt 2 purple GPS (minimapGpsConf:0.74)!
+  let inMap = true;
+  let inItems = false;
+  let inBranches = false;
+  let rIdx = 1; // opens on 📖 故事 (1)
+  let itemRow = 0;
+  let markCount = 0;
+  let prevB = "";
+  const hostMap3 = createHost({
+    matcher: (_roi, sig) => {
+      if (!sig || !inMap) return 0.0;
+      if (sig.id === "map_cat5_collapsed_rail_v1") return (!inItems && rIdx === 5) ? 0.92 : 0.15;
+      if (sig.id === "map_rail_above_cat5_probe_v1") return (!inItems && rIdx <= 4) ? 0.72 : 0.08;
+      if (sig.id === "map_rail_below_cat5_probe_v1") return (!inItems && rIdx >= 6) ? 0.75 : 0.08;
+      if (sig.id === "map_item_row0_probe_v1") return (inItems && !inBranches && itemRow === 0) ? 0.82 : 0.04;
+      if (sig.id === "map_item_row1_paynspray_probe_v1") return (inItems && !inBranches && itemRow === 1) ? 0.84 : 0.04;
+      if (sig.id === "map_item_row2_probe_v1") return (inItems && !inBranches && itemRow === 2) ? 0.82 : 0.04;
+      if (sig.id === "map_item_row3plus_probe_v1") return (inItems && !inBranches && itemRow >= 3) ? 0.80 : 0.04;
+      return 0.0;
+    },
+  });
+  hostMap3.start("set_paynspray_waypoint", {
+    closedLoop: true,
+    maxWaypointRetries: 2,
+    mapFadeSettleSec: 0.45,
+    waypointPressSec: 0.16,
+    waypointGapSec: 0.20,
+    gpsVerifyWaitSec: 0.35,
+  });
+  let map3Done = null;
+  let dpadRightHoldStreak = 0;
+  let maxDpadRightHoldStreak = 0;
+  for (let i = 0; i < 400; i++) {
+    // Attempt 1 simulates missed mark (gpsDetected=false); Attempt 2 simulates GTA VI CYAN player waypoint (gpsDetected=true, minimapGpsConf=0.0)!
+    const st = hostMap3.tick(makeObs({
+      dt: 0.20, // low-Hz live tick (>=0.07s): tapMapBtn MUST yield each dpad button for EXACTLY 1 tick!
+      s1: inMap ? "map" : "in_vehicle",
+      motion: 0,
+      gpsDetected: markCount >= 2,
+      minimapGpsConf: 0.0,
+    }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      map3Done = st;
+      break;
+    }
+    const b = (st.action.buttons && st.action.buttons[0]) || "";
+    if (b === "dpad_right") {
+      dpadRightHoldStreak++;
+      if (dpadRightHoldStreak > maxDpadRightHoldStreak) maxDpadRightHoldStreak = dpadRightHoldStreak;
+    } else {
+      dpadRightHoldStreak = 0;
+    }
+    if (b && b !== prevB) {
+      if (b === "options") {
+        inMap = !inMap;
+        if (inMap) { rIdx = 1; inItems = false; inBranches = false; }
+      } else if (inMap && !inItems) {
+        if (b === "dpad_down") rIdx = (rIdx + 3) % 9; // 1 -> 4 -> 7 (overshoots 5!)
+        else if (b === "dpad_up") rIdx = (rIdx - 2 + 9) % 9; // 7 -> 5 (🚗 載具!)
+        else if (b === "dpad_right") {
+          assert.equal(rIdx, 5, "must ONLY enter item list when rail is aligned on Cat 5 (🚗 載具)!");
+          inItems = true;
+          itemRow = 0;
+        }
+      } else if (inMap && inItems && !inBranches) {
+        if (b === "dpad_down") itemRow = Math.min(11, itemRow + 3); // 0 -> 3 (overshoots Row 1!)
+        else if (b === "dpad_up") itemRow = Math.max(0, itemRow - 2); // 3 -> 1 (給點顏色噴漆店!)
+        else if (b === "dpad_right") {
+          assert.equal(itemRow, 1, "must ONLY enter branch list when aligned on Row 1 (給點顏色噴漆店)!");
+          inBranches = true;
+        }
+      } else if (inMap && inBranches && b === "cross") {
+        markCount++;
+      }
+    }
+    prevB = b;
+  }
+  assert.equal(maxDpadRightHoldStreak, 1, "at low-Hz ticks (dt>=0.07s), dpad_right MUST NEVER hold across 2 ticks!");
+  assert.ok(map3Done && map3Done.done && map3Done.result.ok);
+  assert.equal(map3Done.result.cat5Matched, true);
+  assert.equal(map3Done.result.attempts, 2, "must retry missed Attempt 1 and accept GTA VI cyan player waypoint (gpsDetected=true, minimapGpsConf=0.0) on Attempt 2");
+});
+
+test("Round 5 Order-Independent Map Navigation: 8-icon rail shift (📖 absent -> 🚗 at slot 4, 🔫 at slot 5) + dynamic Pay'n'Spray row shift (row 2) + wrong-panel self-heal", () => {
+  // Simulate live Round 4 dynamic rail shift (#346):
+  // - 8-icon rail (`📖 故事` disappeared -> `rail_9icon_bottom_fork_v1 = 0.39`, `rail_9icon_pink_story_bar_v1 = 0.00`)
+  // - `🚗 載具` is at slot 4 (`map_cat_vehicles_8icon_slot4_v1 = 0.85`), while `🔫 武裝國度` shifted into slot 5 (`map_cat5_collapsed_rail_v1 = 0.88` FALSE POSITIVE at slot 5 if 9-icon sig were used!)
+  // - Inside `🚗 載具`, simulate `給點顏色噴漆店` shifted down to Row 2 (`paynspray_7char_tail_r2 = 1.00`, `r1 = 0.00`)!
+  let inMap = true;
+  let rSlot = 1; // opens on 💰 (slot 1 on 8-icon rail)
+  let inCatPanel = false;
+  let inShopBranches = false;
+  let curRow = 0;
+  let markedPayNSpray = false;
+  let prevBtn = "";
+
+  const host8 = createHost({
+    matcher: (_roi, sig) => {
+      if (!sig || !inMap) return 0.0;
+      if (sig.id === "rail_9icon_pink_story_bar_v1") return 0.0;
+      if (sig.id === "rail_9icon_bottom_fork_v1") return 0.39; // < 0.65 -> 8-icon rail!
+      // Trap: old 9-icon slot-5 sig would fire at slot 5 (🔫 武裝國度)!
+      if (sig.id === "map_cat5_collapsed_rail_v1") return (!inCatPanel && rSlot === 5) ? 0.88 : 0.15;
+      if (sig.id === "map_cat_vehicles_8icon_slot4_v1") return (!inCatPanel && rSlot === 4) ? 0.85 : 0.29;
+      if (sig.id === "panel_lower_items_v1") return (inCatPanel && rSlot === 4) ? 1.0 : 0.0;
+      if (sig.id === "panel_explore_bottom_v1") return (inCatPanel && rSlot === 3) ? 1.0 : 0.0;
+      if (sig.id === "map_item_row0_probe_v1") return (inCatPanel && !inShopBranches && curRow === 0) ? 0.85 : 0.04;
+      if (sig.id === "map_item_row1_paynspray_probe_v1") return (inCatPanel && !inShopBranches && curRow === 1) ? 0.85 : 0.04;
+      if (sig.id === "map_item_row2_probe_v1") return (inCatPanel && !inShopBranches && curRow === 2) ? 0.85 : 0.04;
+      if (sig.id === "map_item_row3plus_probe_v1") return (inCatPanel && !inShopBranches && curRow >= 3) ? 0.85 : 0.04;
+      if (sig.id === "paynspray_7char_tail_r1") return 0.0;
+      if (sig.id === "paynspray_7char_tail_r2") return (inCatPanel && !inShopBranches && rSlot === 4) ? 1.0 : 0.0; // shifted to Row 2!
+      if (sig.id === "paynspray_7char_tail_r3") return 0.0;
+      return 0.0;
+    },
+  });
+
+  host8.start("set_paynspray_waypoint", {
+    closedLoop: true,
+    maxWaypointRetries: 1,
+    mapFadeSettleSec: 0.45,
+    waypointGapSec: 0.20,
+    gpsVerifyWaitSec: 0.35,
+  });
+
+  let done8 = null;
+  for (let i = 0; i < 300; i++) {
+    const st = host8.tick(makeObs({
+      dt: 0.12,
+      s1: inMap ? "map" : "in_vehicle",
+      motion: 0,
+      gpsDetected: markedPayNSpray,
+      minimapGpsConf: 0.0,
+    }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      done8 = st;
+      break;
+    }
+    const b = (st.action.buttons && st.action.buttons[0]) || "";
+    if (b && b !== prevBtn) {
+      if (b === "options") {
+        inMap = false;
+      } else if (inMap && !inCatPanel) {
+        if (b === "dpad_down") rSlot = (rSlot + 1) % 8;
+        else if (b === "dpad_up") rSlot = (rSlot - 1 + 8) % 8;
+        else if (b === "dpad_right") {
+          assert.equal(rSlot, 4, "on 8-icon rail (`📖` absent), MUST stop at slot 4 (`🚗 載具`) and NEVER slot 5 (`🔫 武裝國度`)!");
+          inCatPanel = true;
+          curRow = 0;
+        }
+      } else if (inMap && inCatPanel && !inShopBranches) {
+        if (b === "dpad_down") curRow = Math.min(11, curRow + 1);
+        else if (b === "dpad_up") curRow = Math.max(0, curRow - 1);
+        else if (b === "dpad_left") inCatPanel = false;
+        else if (b === "dpad_right") {
+          assert.equal(curRow, 2, "must dynamically follow 7-char `給點顏色噴漆店` tail even when shifted to Row 2!");
+          inShopBranches = true;
+        }
+      } else if (inMap && inShopBranches && b === "cross") {
+        markedPayNSpray = true;
+      }
+    }
+    prevBtn = b;
+  }
+
+  assert.ok(done8 && done8.done && done8.result.ok);
+  assert.equal(markedPayNSpray, true);
+  assert.equal(done8.result.railDowns, 3, "8-icon rail starting at slot 1 (💰) must step 3 downs to slot 4 (🚗 載具)");
+});
+
+test("Swarm Specialist Integration (#350 + #355): (a) minimap3dSyncScore attenuates premature GPS turn-preload until 3D cross-street opens, (b) useLockAndApproachSkill delegates Stage 1 to lock_and_approach_target", () => {
+  // (a) Minimap GPS bends hard left (minimapNavSteer=-0.75, minimapGpsConf=0.70) 2s BEFORE the 3D cross-street opens
+  //     (left bins 0..3 are sidewalk R=0.0, center bin 4 is straight asphalt R=0.88): must NOT cut into left sidewalk (|lx| <= 0.15)!
+  //     Then once the 3D cross-street opens on the left (R[1..3]=0.75, D[1..3]=0.80), must turn cleanly left (lx < -0.25)!
+  const hostSync = createHost();
+  hostSync.start("opt_a_toggle_shield", { takeoverActConf: 1.02, durationSec: 2.0 });
+  const preloadStep = hostSync.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 5.0,
+    egoSpeed: 0.30,
+    minimapGpsConf: 0.70,
+    minimapNavSteer: -0.75,
+    roadCenterX: 0.0,
+    corridorDepth9: [0.55, 0.55, 0.60, 0.65, 0.85, 0.65, 0.60, 0.55, 0.55],
+    corridorRoad9:  [0.00, 0.00, 0.00, 0.05, 0.88, 0.05, 0.00, 0.00, 0.00], // sidewalk still closed on left!
+  }));
+  assert.ok(preloadStep.action.lx > -0.18, `must wait on 3D asphalt during TURN_PRELOAD instead of cutting into left sidewalk, got lx=${preloadStep.action.lx}`);
+
+  const openTurnStep = hostSync.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 5.0,
+    egoSpeed: 0.28,
+    minimapGpsConf: 0.70,
+    minimapNavSteer: -0.75,
+    roadCenterX: -0.35,
+    corridorDepth9: [0.75, 0.82, 0.84, 0.82, 0.80, 0.65, 0.55, 0.50, 0.45],
+    corridorRoad9:  [0.65, 0.78, 0.82, 0.75, 0.65, 0.20, 0.00, 0.00, 0.00], // 3D cross-street now open!
+  }));
+  assert.ok(openTurnStep.action.lx < -0.25, `must turn cleanly into 3D left cross-street once open, got lx=${openTurnStep.action.lx}`);
+
+  // (b) steal_and_sell_car with useLockAndApproachSkill:true calls lock_and_approach_target -> docks at door -> steals car!
+  const hostLock = createHost();
+  hostLock.start("steal_and_sell_car", {
+    continuous: false,
+    useLockAndApproachSkill: true,
+    postStealGetawaySec: 0,
+    driveSliceSec: 0.2,
+    maxDriveSlices: 1,
+  });
+  let sawApproachTag = false;
+  let sawStealTri = false;
+  let inVeh = false;
+  let doneLock = null;
+  for (let i = 0; i < 80; i++) {
+    const docked = i >= 12;
+    const st = hostLock.tick(makeObs({
+      dt: 0.05,
+      s1: inVeh ? "in_vehicle" : "on_foot",
+      motion: inVeh ? 3.0 : 1.5,
+      engineRunning: inVeh,
+      qteCls: docked && !inVeh ? 1 : 0,
+      vehFrac: docked ? 0.16 : 0.06,
+      nearestVeh: [0.54, 0.52, docked ? 0.28 : 0.14, docked ? 0.24 : 0.12, 0.82],
+      upperHoodLCR: [0.65, docked ? 0.21 : 0.72, 0.70],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.78, docked ? 0.22 : 0.80, 0.82, 0.8, 0.75, 0.7],
+      corridorRoad9:  [0.3, 0.5, 0.7, 0.8, 0.85, 0.8, 0.7, 0.5, 0.3],
+    }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      doneLock = st;
+      break;
+    }
+    if (String(st.action.tag || "").indexOf("lock_") >= 0) sawApproachTag = true;
+    if (st.action.buttons.includes("triangle")) {
+      sawStealTri = true;
+      inVeh = true;
+    }
+  }
+  assert.ok(sawApproachTag && sawStealTri && doneLock && doneLock.result.ok, "useLockAndApproachSkill must dock via lock_and_approach_target and hand off cleanly to steal_car");
+});
+
+test("set_paynspray_waypoint idempotent MAP_REMOVE_DEST skips cross when 移除目的地 is already active", () => {
+  let s1Now = "in_vehicle";
+  let inMap = false;
+  let railSlot = 0;
+  let dpadRightCount = 0;
+  let postLeafCrossCount = 0;
+
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      if (id === "blind_matcher_probe_mission_v1") return 0.0;
+      if (!inMap && s1Now === "menu" && id === "pause_menu_map_row_v1") return 0.88;
+      if (inMap && id === "rail_9icon_pink_story_bar_v1") return 0.95;
+      if (inMap && id === "rail_9icon_bottom_fork_v1") return 0.95;
+      if (inMap && railSlot === 4 && (id === "map_cat_vehicles_rail_v1" || id === "map_cat_vehicles_collapsed_rail_v1")) return 0.85;
+      if (inMap && dpadRightCount === 1 && id === "map_item_row0_probe_v1") return 0.88;
+      if (inMap && dpadRightCount === 1 && id === "panel_lower_items_v1") return 1.0;
+      if (inMap && dpadRightCount === 1 && id === "panel_explore_bottom_v1") return 0.0;
+      if (inMap && dpadRightCount === 1 && id === "paynspray_7char_tail_r1") return 1.0;
+      // Inside `給點顏色噴漆店 - 市中心` leaf screen (`dpadRightCount >= 2`): `移除目的地 ✕` is ALREADY active!
+      if (inMap && dpadRightCount >= 2 && (id === "map_remove_dest_yi_v1" || id === "map_remove_dest_chu_v1")) {
+        return 0.86;
+      }
+      return 0.05;
+    },
+  });
+
+  host.start("set_paynspray_waypoint", { closedLoop: true, stepGapSec: 0.10, maxWaypointRetries: 2 });
+  let doneSt = null;
+  for (let i = 0; i < 200; i++) {
+    const st = host.tick(makeObs({
+      dt: 0.10,
+      s1: s1Now,
+      gpsDetected: false,
+      minimapGpsConf: 0.0,
+    }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      doneSt = st;
+      break;
+    }
+    const btns = st.action.buttons || [];
+    if (btns.includes("options")) {
+      if (s1Now === "in_vehicle") {
+        s1Now = "menu";
+      } else {
+        s1Now = "in_vehicle";
+        inMap = false;
+      }
+    } else if (btns.includes("cross")) {
+      if (s1Now === "menu" && !inMap) {
+        inMap = true;
+      } else if (inMap && dpadRightCount >= 2) {
+        postLeafCrossCount++;
+      }
+    } else if (inMap && dpadRightCount === 0 && btns.includes("dpad_down")) {
+      railSlot++;
+    } else if (inMap && btns.includes("dpad_right")) {
+      dpadRightCount++;
+    }
+  }
+  assert.ok(doneSt && doneSt.result && doneSt.result.ok === true, "must succeed idempotently when 移除目的地 is already active");
+  assert.equal(postLeafCrossCount, 0, "must NOT press cross on leaf screen when 移除目的地 ✕ is already active");
+  assert.equal(doneSt.result.alreadySetOnMap, true);
+  assert.equal(doneSt.result.verifiedOnMap, true);
+  assert.equal(doneSt.result.attempts, 1);
+});
+
+test("set_paynspray_waypoint confirms verifiedOnMap after cross despite 1-star police red minimap (gpsDetected=false)", () => {
+  let s1Now = "in_vehicle";
+  let inMap = false;
+  let railSlot = 0;
+  let dpadRightCount = 0;
+  let removePromptActive = false;
+  let leafCrossCount = 0;
+
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      if (id === "blind_matcher_probe_mission_v1") return 0.0;
+      if (!inMap && s1Now === "menu" && id === "pause_menu_map_row_v1") return 0.88;
+      if (inMap && id === "rail_9icon_pink_story_bar_v1") return 0.95;
+      if (inMap && id === "rail_9icon_bottom_fork_v1") return 0.95;
+      if (inMap && railSlot === 4 && (id === "map_cat_vehicles_rail_v1" || id === "map_cat_vehicles_collapsed_rail_v1")) return 0.85;
+      if (inMap && dpadRightCount === 1 && id === "map_item_row0_probe_v1") return 0.88;
+      if (inMap && dpadRightCount === 1 && id === "panel_lower_items_v1") return 1.0;
+      if (inMap && dpadRightCount === 1 && id === "panel_explore_bottom_v1") return 0.0;
+      if (inMap && dpadRightCount === 1 && id === "paynspray_7char_tail_r1") return 1.0;
+      if (inMap && dpadRightCount >= 2 && (id === "map_remove_dest_yi_v1" || id === "map_remove_dest_chu_v1")) {
+        return removePromptActive ? 0.82 : 0.07; // 0.07 (`設定目的地 ✕`) before cross -> 0.82 (`移除目的地 ✕`) after cross!
+      }
+      return 0.05;
+    },
+  });
+
+  host.start("set_paynspray_waypoint", { closedLoop: true, stepGapSec: 0.10, maxWaypointRetries: 2 });
+  let doneSt = null;
+  for (let i = 0; i < 200; i++) {
+    // 1-star wanted police flash suppresses gameplay gpsDetected & minimapGpsConf to false / 0.0!
+    const st = host.tick(makeObs({
+      dt: 0.10,
+      s1: s1Now,
+      gpsDetected: false,
+      minimapGpsConf: 0.0,
+    }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      doneSt = st;
+      break;
+    }
+    const btns = st.action.buttons || [];
+    if (btns.includes("options")) {
+      if (s1Now === "in_vehicle") {
+        s1Now = "menu";
+      } else {
+        s1Now = "in_vehicle";
+        inMap = false;
+      }
+    } else if (btns.includes("cross")) {
+      if (s1Now === "menu" && !inMap) {
+        inMap = true;
+      } else if (inMap && dpadRightCount >= 2) {
+        leafCrossCount++;
+        removePromptActive = !removePromptActive; // toggling cross flips prompt!
+      }
+    } else if (inMap && dpadRightCount === 0 && btns.includes("dpad_down")) {
+      railSlot++;
+    } else if (inMap && btns.includes("dpad_right")) {
+      dpadRightCount++;
+    }
+  }
+  assert.ok(doneSt && doneSt.result && doneSt.result.ok === true, "must confirm waypoint via verifiedOnMap despite 1-star police red minimap");
+  assert.equal(leafCrossCount, 1, "must press cross once and NEVER trigger Attempt 2 double-toggle");
+  assert.equal(removePromptActive, true, "waypoint must remain ON at completion");
+  assert.equal(doneSt.result.verifiedOnMap, true);
+  assert.equal(doneSt.result.alreadySetOnMap, false);
+  assert.equal(doneSt.result.attempts, 1);
+});
+
+test("set_paynspray_waypoint optional useMenuVisualAtlas composable delegation + MAP_REMOVE_DEST idempotent guard", () => {
+  let crossClicks = 0;
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      if (id === "blind_matcher_probe_mission_v1") return 0.0;
+      if (id === "map_remove_dest_yi_v1" || id === "map_remove_dest_chu_v1") return 0.84; // already set (`移除目的地 ✕`)!
+      return 0.0;
+    },
+    extraScripts: [
+      readFsmFile("menu_visual_atlas.js"),
+      `registerSkill("navigate_menu_atlas", function* (_ctx, cfg) {
+         yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:atlas_open" };
+         return { ok: true, reason: "target_reached", target: cfg.target, action: cfg.action, stepsUsed: 4 };
+       });
+       globalThis.identifyVisibleMenuState = function () { return { screen: "gameplay" }; };`,
+    ],
+  });
+  assert.ok(typeof host.sandbox.MENU_VISUAL_ATLAS === "object" && host.sandbox.MENU_VISUAL_ATLAS.entryCount >= 35, "menu_visual_atlas.js must load cleanly in V3MinimalFSMHost VM");
+  host.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true, waypointGapSec: 0.10 });
+  let doneAtlas = null;
+  for (let i = 0; i < 60; i++) {
+    const st = host.tick(makeObs({ dt: 0.10, s1: "in_vehicle", gpsDetected: false, minimapGpsConf: 0.0 }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      doneAtlas = st;
+      break;
+    }
+    if ((st.action.buttons || []).includes("cross")) crossClicks++;
+  }
+  assert.ok(doneAtlas && doneAtlas.result.ok, "useMenuVisualAtlas must complete cleanly");
+  assert.equal(crossClicks, 0, "useMenuVisualAtlas wrapper must skip cross when MAP_REMOVE_DEST is already active");
+  assert.equal(doneAtlas.result.viaAtlas, true);
+  assert.equal(doneAtlas.result.alreadySetOnMap, true);
+  assert.equal(doneAtlas.result.verifiedOnMap, true);
+});
+
+test("set_paynspray_waypoint homes sticky Pause Menu Row 2 (商店) via PAUSE_VI_PINK_LOGO_SIG even when s1 stays stale in_vehicle", () => {
+  let inPause = false;
+  let inMap = false;
+  let pauseRow = 2; // Sticky on `商店` (`g1446_t2_5.jpg`)!
+  let railSlot = 0;
+  let dpadRightCount = 0;
+  let remActive = false;
+
+  const host = createHost({
+    matcher: (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      if (id === "blind_matcher_probe_mission_v1") return 0.0;
+      if (inPause && !inMap && id === "pause_vi_pink_logo_v1") return 1.0;
+      if (inPause && !inMap && id === "pause_menu_map_row_v1") return pauseRow === 0 ? 0.85 : 0.0;
+      if (inMap && (id === "rail_9icon_pink_story_bar_v1" || id === "rail_9icon_bottom_fork_v1")) return 0.95;
+      if (inMap && railSlot === 4 && (id === "map_cat_vehicles_rail_v1" || id === "map_cat_vehicles_collapsed_rail_v1")) return 0.86;
+      if (inMap && dpadRightCount >= 2 && (id === "map_remove_dest_yi_v1" || id === "map_remove_dest_chu_v1")) return remActive ? 0.84 : 0.07;
+      return 0.04;
+    },
+  });
+
+  host.start("set_paynspray_waypoint", { closedLoop: true, force: true, waypointGapSec: 0.10 });
+  let doneSt = null;
+  for (let i = 0; i < 220; i++) {
+    // Stale s1="in_vehicle" throughout standalone run_skill!
+    const st = host.tick(makeObs({ dt: 0.10, s1: "in_vehicle", gpsDetected: remActive, minimapGpsConf: remActive ? 0.50 : 0.0 }));
+    assert.equal(st.stop, false);
+    if (st.done) {
+      doneSt = st;
+      break;
+    }
+    const btns = st.action.buttons || [];
+    if (btns.includes("options")) {
+      if (!inPause && !inMap) {
+        inPause = true;
+      } else {
+        inPause = false;
+        inMap = false;
+      }
+    } else if (inPause && !inMap && btns.includes("dpad_up")) {
+      pauseRow = Math.max(0, pauseRow - 1);
+    } else if (btns.includes("cross")) {
+      if (inPause && !inMap) {
+        assert.equal(pauseRow, 0, "must align Pause Menu to Row 0 (地圖) before pressing cross!");
+        inMap = true;
+      } else if (inMap && dpadRightCount >= 2) {
+        remActive = true;
+      }
+    } else if (inMap && dpadRightCount === 0 && btns.includes("dpad_down")) {
+      railSlot++;
+    } else if (inMap && btns.includes("dpad_right")) {
+      dpadRightCount++;
+    }
+  }
+  assert.ok(doneSt && doneSt.result && doneSt.result.ok, "must recover from sticky Store row even when s1 stays stale in_vehicle");
+  assert.equal(doneSt.result.pauseUpSteps, 2);
+});
+
+// ---------------------------------------------------------------------------
+// 100% SF Enforcer + 17:26 Live Freeze Fix Tests
+// ---------------------------------------------------------------------------
+test("100% SF Default: opt_a_toggle_shield, opt_a_driving_shield, fsm_node_overrides.json & steal_and_sell_car have 0 neural mlAct passthrough", () => {
+  // 1) Disk fsm_node_overrides.json enforces takeoverActConf=1.01, takeoverOodConf=1.01, driveExitOnFootSec>=3.5
+  const diskOv = JSON.parse(readFsmFile("fsm_node_overrides.json"));
+  assert.equal(diskOv.nodeParams.opt_a_toggle_shield.takeoverActConf, 1.01);
+  assert.equal(diskOv.nodeParams.opt_a_toggle_shield.takeoverOodConf, 1.01);
+  assert.equal(diskOv.nodeParams.opt_a_driving_shield.takeoverActConf, 1.01);
+  assert.equal(diskOv.nodeParams.opt_a_driving_shield.takeoverOodConf, 1.01);
+  assert.ok(diskOv.nodeParams.steal_and_sell_car.driveExitOnFootSec >= 3.5);
+
+  // 2) Even WITHOUT __FSM_OVERRIDES__ and WITHOUT explicit cfg.takeoverActConf, both driving skills default to 100% SF at actConf=0.99, oodConf=0.99!
+  for (const [skillName, expectedTag] of [
+    ["opt_a_toggle_shield", "pos:corridor_sf_drive"],
+    ["opt_a_driving_shield", "corridor_sf_drive"],
+  ]) {
+    const host = createHost();
+    host.start(skillName, { durationSec: 5.0 });
+    const step = host.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.99,
+      oodConf: 0.99,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.4, 0.5, 0.7, 0.85, 0.95, 0.85, 0.7, 0.5, 0.4],
+      mlAct: { lx: -0.92, r2: 0.05, l2: 0.80, buttons: ["triangle"] },
+    }));
+    assert.equal(step.action.tag, expectedTag, `${skillName}: must default to 100% SF (${expectedTag}) even at actConf=0.99`);
+    assert.ok(Math.abs(step.action.lx) < 0.25, `${skillName}: must ignore mlAct.lx=-0.92, got ${step.action.lx}`);
+    assert.ok(step.action.r2 >= 0.45 && step.action.l2 === 0, `${skillName}: must ignore mlAct l2=0.80`);
+    assert.deepEqual(Array.from(step.action.buttons), []);
+  }
+
+  // 3) steal_and_sell_car pos:steal_getaway & mission_move_to_car NEVER leak mlAct.lx/mlAct.buttons!
+  let holdTicks = 0;
+  let inVeh = false;
+  const hostMission = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
+  });
+  hostMission.start("steal_and_sell_car", {
+    continuous: false,
+    assumeAtDoor: true,
+    skipWake: true,
+    postStealGetawaySec: 0.4,
+    driveSliceSec: 0.5,
+    maxDriveSlices: 1,
+    steal: { holdTriSec: 0.1, holdSettleSec: 0.05, lockpick: { holdSec: 0.1 } },
+  });
+  let checkedGetaway = false;
+  for (let i = 0; i < 200; i++) {
+    const step = hostMission.tick(makeObs({
+      s1: inVeh ? "in_vehicle" : "on_foot",
+      motion: inVeh ? 3.0 : 0.2,
+      engineRunning: inVeh,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      mlAct: { lx: -0.95, ly: 0.88, rx: 0.90, r2: 0.0, l2: 0.90, buttons: ["triangle", "cross"] },
+    }));
+    if (step.done) break;
+    if (step.action.tag === "lockpick_hold_peak") {
+      holdTicks++;
+      if (holdTicks >= 4) inVeh = true;
+    }
+    if (step.action.tag === "pos:steal_getaway") {
+      assert.equal(step.action.lx, 0, "pos:steal_getaway must NOT leak mlAct.lx=-0.95");
+      assert.equal(step.action.r2, 0.65);
+      assert.equal(step.action.l2, 0);
+      assert.deepEqual(Array.from(step.action.buttons), []);
+      checkedGetaway = true;
+    }
+  }
+  assert.ok(checkedGetaway, "expected pos:steal_getaway verification");
+});
+
+test("17:26 Dark-Overpass Causal Vehicle Latch: survives s1=on_foot + gpsDetected=false flickers (<3.5s) & slice boundary without calling lock_and_approach_target; clears >=3.5s genuinely on foot", () => {
+  const host = createHost();
+  const ov = JSON.parse(readFsmFile("fsm_node_overrides.json"));
+  ov.nodeParams.steal_and_sell_car.driveSliceSec = 1.0; // force slice boundary right inside the dark-overpass flicker!
+  host.sandbox.__FSM_OVERRIDES__ = ov;
+  host.start("steal_and_sell_car", {
+    continuous: false,
+    maxDriveRetries: 0,
+    autoMarkPayNSpray: false,
+    useLockAndApproachSkill: true,
+    driveSliceSec: 1.0,
+    maxDriveSlices: 6,
+  });
+
+  let drivingTicksDuringFlicker = 0;
+  let calledLockApproach = false;
+  let doneStep = null;
+
+  // Timeline @ 10Hz (dt=0.10s):
+  // - tick 0..2 (0.3s): dark overpass van s1="on_foot", gpsDetected=true -> latches causalVehicleLatched=true, enters Stage 3 driving immediately!
+  // - tick 3..14 (1.2s): gpsDetected flickers FALSE across slice 1->slice 2 boundary (t=1.0s)! MUST stay in driving (ZERO lock_and_approach_target, R2>0, LY=0)!
+  // - tick 15 (0.1s): gpsDetected briefly TRUE -> resets nonVehicleSec to 0!
+  // - tick 16..35 (2.0s): gpsDetected FALSE again (<3.5s, across slice 2->slice 3->slice 4!) -> MUST STILL stay in driving!
+  // - tick 36..79 (4.4s): player actually exits vehicle (s1="on_foot", gpsDetected=false continuously >=3.5s) -> MUST exit driving & clear latch cleanly!
+  for (let tick = 0; tick < 90; tick++) {
+    const gpsOn = tick <= 2 || tick === 15;
+    const step = host.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.32,
+      gpsDetected: gpsOn,
+      minimapGpsConf: gpsOn ? 0.65 : 0.0,
+      motion: 3.8,
+      engineRunning: false,
+      actConf: 0.95,
+      oodConf: 0.95,
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.85, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9: [0.3, 0.5, 0.7, 0.85, 0.90, 0.85, 0.7, 0.5, 0.3],
+      mlAct: { lx: 0, ly: -0.9, r2: 0, l2: 0, buttons: [] },
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      doneStep = step;
+      assert.ok(tick >= 50, `must NOT exit driving before 3.5s continuous on_foot after tick 15 reset (exited at tick ${tick})`);
+      break;
+    }
+    if (step.action.tag.indexOf("lock_approach") >= 0 || step.action.tag === "mission_scan_for_car") {
+      calledLockApproach = true;
+    }
+    if (tick >= 3 && tick <= 35) {
+      assert.equal(step.flags.actionMaskStage, "driving", `tick ${tick}: dark-overpass flicker must stay in driving stage`);
+      assert.equal(step.action.ly, 0, `tick ${tick}: must NOT emit walk LY stick in driving context`);
+      assert.ok(step.action.r2 >= 0.25, `tick ${tick}: must keep driving throttle R2>0 during flicker, got ${step.action.r2}`);
+      drivingTicksDuringFlicker++;
+    }
+  }
+  assert.equal(calledLockApproach, false, "dark-overpass flicker MUST NEVER drop into lock_and_approach_target");
+  assert.ok(drivingTicksDuringFlicker >= 30, `expected driving throughout flickers & slice boundary, got ${drivingTicksDuringFlicker}`);
+  assert.ok(doneStep && doneStep.done && doneStep.result.reason === "exited_vehicle_before_menu", "must exit & clear latch once genuinely on_foot for >=3.5s with gpsDetected=false");
+  assert.ok(doneStep.result.summary.driveSlices >= 3, `expected surviving across >=3 slice boundaries during flickers, got ${doneStep.result.summary.driveSlices}`);
+});
+
+test("17:26 Pillar-Wedge Zero-Motion Reverse: motion=0.05 + traffic-inflated egoSpeed=0.29 + low corridor cmdR2 (<0.50) triggers >=1.5s reverse away from closer hood", () => {
+  for (const [skillName, expectedRevTag] of [
+    ["opt_a_toggle_shield", "pos:ego_stuck_rev"],
+    ["opt_a_driving_shield", "opt_a_ego_stuck_rev"],
+  ]) {
+    // Part A: Exact 17:26 CORKED WINES van wedged against green overpass pillar at night:
+    // s1="on_foot" (latched by gpsDetected), motion=0.05, rawFrameDiff=0.02, egoSpeed=0.29 (passing traffic!),
+    // corridorDepth9[3]=0.208 lowers cmdR2 < 0.50, uL=0.56 > uR=0.42 (closer right hood -> must steer LEFT < -0.60 while reversing!)
+    const host = createHost();
+    host.sandbox.__FSM_OVERRIDES__ = JSON.parse(readFsmFile("fsm_node_overrides.json"));
+    host.start(skillName, { durationSec: 15.0, causalVehicleLatch: true });
+
+    let firstRevTick = -1;
+    let firstRevTicks = 0;
+    let lastRevTick = -1;
+    let secondRevTick = -1;
+    let sawLowCmdR2BeforeRev = false;
+    for (let i = 0; i < 60; i++) {
+      const step = host.tick(makeObs({
+        dt: 0.10, // 10Hz live V3 tick rate
+        s1: "on_foot",
+        gpsDetected: i % 5 !== 0, // flickers false every 5th tick
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.29, // passing traffic inflates egoSpeed > 0.24!
+        motion: 0.05,
+        rawFrameDiff: 0.02,
+        engineRunning: false,
+        actConf: 0.92,
+        oodConf: 0.85,
+        upperHoodLCR: [0.56, 0.42, 0.42], // right side closer to pillar/cone than left
+        corridorDepth9: [0.42, 0.40, 0.38, 0.208, 0.24, 0.30, 0.34, 0.36, 0.38],
+        corridorRoad9: [0.6, 0.6, 0.5, 0.4, 0.4, 0.3, 0.2, 0.2, 0.1],
+        mlAct: { lx: 0.0, r2: 0.0, l2: 0.0, buttons: [] },
+      }));
+      assert.equal(step.stop, false);
+      if (step.action.tag === expectedRevTag) {
+        if (firstRevTick < 0) {
+          firstRevTick = i;
+          firstRevTicks = 1;
+          lastRevTick = i;
+        } else if (i === lastRevTick + 1 && secondRevTick < 0) {
+          firstRevTicks++;
+          lastRevTick = i;
+        } else if (secondRevTick < 0) {
+          secondRevTick = i;
+        }
+        assert.equal(step.action.l2, 0.85, `${skillName}: wall-wedge reverse must apply l2=0.85`);
+        assert.equal(step.action.r2, 0, `${skillName}: wall-wedge reverse must zero r2`);
+        assert.ok(step.action.lx >= 0.65, `${skillName}: closer right hood (uR=0.42 < uL=0.56) in reverse must steer right >= +0.65 to swing nose left away from obstacle, got ${step.action.lx}`);
+      } else if (firstRevTick < 0) {
+        assert.ok(step.action.r2 >= 0.18, `${skillName}: expected forward throttle >=0.18 before reverse, got ${step.action.r2}`);
+        if (step.action.r2 < 0.50) sawLowCmdR2BeforeRev = true;
+      }
+    }
+    assert.ok(sawLowCmdR2BeforeRev, `${skillName}: expected close pillar depth to lower cmdR2 < 0.50 prior to reverse`);
+    assert.ok(firstRevTick >= 14 && firstRevTick <= 16, `${skillName}: expected wall-wedge reverse at >=1.5s (tick 14..16 @ 10Hz), got tick ${firstRevTick}`);
+    assert.ok(firstRevTicks >= 15 && firstRevTicks <= 17, `${skillName}: expected ~1.6s reverse #1 (~16 ticks @ 10Hz), got ${firstRevTicks}`);
+    assert.ok(secondRevTick > lastRevTick + 20, `${skillName}: expected clean cooldown + re-trigger reverse #2 if still wedged, got second=${secondRevTick}`);
+
+    // Part B: Nose-pinned pillar (uC=0.14 < 0.16, uL=0.25 < uR=0.68 -> left hood closer!)
+    // Stationary upper_hood_pullout / opt_a_pullout_creep MUST NOT starve wall-wedge reverse OR cancel reverse!
+    const hostNose = createHost();
+    hostNose.start(skillName, { durationSec: 10.0 });
+    let noseRevTick = -1;
+    let noseRevTicks = 0;
+    for (let i = 0; i < 45; i++) {
+      const step = hostNose.tick(makeObs({
+        dt: 0.10,
+        s1: "in_vehicle",
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.31,
+        motion: 0.04,
+        engineRunning: true,
+        upperHoodLCR: [0.25, 0.14, 0.68], // left hood closer -> must steer RIGHT >= +0.65!
+        mlAct: { lx: 0, r2: 0.5, l2: 0, buttons: [] },
+      }));
+      if (step.action.tag === expectedRevTag) {
+        if (noseRevTick < 0) noseRevTick = i;
+        noseRevTicks++;
+        assert.equal(step.action.l2, 0.85);
+        assert.equal(step.action.r2, 0);
+        assert.ok(step.action.lx <= -0.65, `${skillName}: closer left hood (uL=0.25 < uR=0.68) in reverse must steer left <= -0.65 to swing nose right away from obstacle, got ${step.action.lx}`);
+      }
+    }
+    assert.ok(noseRevTick >= 14 && noseRevTick <= 16, `${skillName}: nose-pinned pullout must reverse at 1.5s, got tick ${noseRevTick}`);
+    assert.ok(noseRevTicks >= 15, `${skillName}: stationary pullout must NOT cancel active 1.6s reverse, got ${noseRevTicks} ticks`);
+  }
 });
 
 // ---------------------------------------------------------------------------
