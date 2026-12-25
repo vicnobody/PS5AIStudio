@@ -78,6 +78,7 @@ const SKILL_FILES = [
   "qte_lockpick.js",
   "qte_mash_square.js",
   "qte_prompt_guard.js",
+  "qte_switch_seat.js",
   "steal_car.js",
   "opt_a_driving_shield.js",
   "opt_a_toggle_shield.js",
@@ -710,7 +711,8 @@ test("steal_and_sell_car: full 4-stage mission (approach -> steal -> >35s moving
   const seenTags = new Set();
 
   const host = createHost({
-    matcher: () => {
+    matcher: (_roi, sig) => {
+      if (sig && sig.id && sig.id.indexOf("switch_seat") === 0) return 0.0;
       lockpickTicks++;
       return lockpickTicks >= 10 ? 0.90 : 0.68;
     },
@@ -2622,6 +2624,7 @@ test("GF K6 STAGE_ACTION_MASKS: exports all 8 stages and hard-masks dirty button
     "qte_lockpick",
     "qte_mash_circle",
     "qte_mash_square",
+    "switch_seat",
     "driving",
     "map_waypoint",
     "sell_car_menu",
@@ -3042,7 +3045,8 @@ test("Live Web-Editable nodeParams overrides: fsm_node_overrides.json schema val
   assert.ok(diskOv.nodeParams.qte_lockpick);
   assert.ok(diskOv.nodeParams.steal_car);
   assert.ok(diskOv.nodeParams.steal_and_sell_car);
-  assert.equal(Object.keys(diskOv.stageMasks).length, 8);
+  assert.equal(Object.keys(diskOv.stageMasks).length, 9);
+  assert.ok(diskOv.nodeParams.switch_seat);
   assert.ok(Array.isArray(diskOv.customConditions) && diskOv.customConditions.length >= 1);
 
   // 2) Live hot-update on opt_a_toggle_shield without restarting coroutine
@@ -3484,6 +3488,67 @@ test("main_loop: outer loop wraps steal_and_sell_car across multiple rounds (inc
     if (step.action.tag === "main_loop_next_round") infNextRounds++;
   }
   assert.ok(infNextRounds >= 3, `expected >=3 outer loop restarts in 200 ticks, got ${infNextRounds}`);
+});
+
+test("switch_seat SF + GF K6 switch_seat mask: detects 換座位 prompt, short-taps dpad_left/dpad_right cleanly, and recovers stationary driving SF", () => {
+  // 1) K6 mask strips all axes and non-dpad buttons during switch_seat stage
+  const maskHost = createHost();
+  const dirty = {
+    lx: 0.7, ly: -0.5, rx: 0.4, ry: -0.3, r2: 0.8, l2: 0.5,
+    buttons: ["dpad_left", "triangle", "square", "cross"],
+    stage: "switch_seat",
+    tag: "pos:switch_seat_press_dpad_left",
+  };
+  const gRes = maskHost.sandbox.checkStaticGuards(makeObs({ s1: "in_vehicle" }), dirty);
+  assert.equal(gRes.stop, false);
+  assert.deepEqual(Array.from(dirty.buttons), ["dpad_left"]);
+  assert.equal(dirty.lx, 0);
+  assert.equal(dirty.r2, 0);
+  assert.equal(dirty.l2, 0);
+  assert.equal(gRes.flags.actionMaskStage, "switch_seat");
+
+  // 2) End-to-end driving SF auto-calls switch_seat when stationary in vehicle and prompt score is high (0.87),
+  //    then returns to driving once prompt clears after dpad_right attempt 2!
+  let switchScore = 0.87;
+  let sawPressLeft = false;
+  let sawPressRight = false;
+  let returnedToDrive = false;
+  const host = createHost({
+    matcher: (_roi, sig) => (sig && sig.id && sig.id.indexOf("switch_seat") === 0 ? switchScore : 0.0),
+  });
+  host.start("opt_a_toggle_shield", { durationSec: 15.0 });
+
+  for (let i = 0; i < 420; i++) {
+    const step = host.tick(makeObs({
+      s1: "in_vehicle",
+      dt: 1 / 60,
+      motion: 0.08,
+      egoSpeed: 0.18,
+      actConf: 0.72,
+      oodConf: 0.75,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+      mlAct: { lx: 0.0, r2: 0.6, l2: 0.0, buttons: [] },
+    }));
+    if (step.action.tag === "pos:switch_seat_press_dpad_left") {
+      sawPressLeft = true;
+      assert.deepEqual(Array.from(step.action.buttons), ["dpad_left"]);
+      assert.equal(step.action.r2, 0);
+    }
+    if (step.action.tag === "pos:switch_seat_press_dpad_right") {
+      sawPressRight = true;
+      assert.deepEqual(Array.from(step.action.buttons), ["dpad_right"]);
+      switchScore = 0.09; // prompt disappears after dpad_right short tap!
+    }
+    if (sawPressRight && switchScore < 0.2 && step.action.tag.indexOf("corridor_sf_drive") >= 0) {
+      returnedToDrive = true;
+      break;
+    }
+  }
+  assert.ok(sawPressLeft, "must try dpad_left short tap first");
+  assert.ok(sawPressRight, "must fall back to dpad_right short tap on attempt 2 if prompt remains");
+  assert.ok(returnedToDrive, "must resume driving immediately after seat switch clears prompt");
 });
 
 // ---------------------------------------------------------------------------

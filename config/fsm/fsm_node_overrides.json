@@ -1,66 +1,182 @@
 {
-  "version": 1,
-  "nodeParams": {
-    "opt_a_driving_shield": {
-      "takeoverActConf": 0.80,
-      "takeoverOodConf": 0.78,
-      "wRoad": 0.40,
-      "wNav": 0.40,
-      "wCenter": 0.20,
-      "corridorCruiseR2": 0.65,
-      "corridorSteerGain": 0.85,
-      "minBinClearance": 0.35,
-      "hoodNearThresh": 0.56,
-      "egoHighSpeedThresh": 0.35
-    },
-    "opt_a_toggle_shield": {
-      "takeoverActConf": 0.80,
-      "takeoverOodConf": 0.78,
-      "wRoad": 0.40,
-      "wNav": 0.40,
-      "wCenter": 0.20,
-      "corridorCruiseR2": 0.65,
-      "corridorSteerGain": 0.85,
-      "minBinClearance": 0.35,
-      "hoodNearThresh": 0.56,
-      "egoHighSpeedThresh": 0.35
-    },
-    "qte_lockpick": {
-      "weakScore": 0.66,
-      "hotRedScore": 0.48,
-      "holdSec": 1.35,
-      "spinGuardMotion": 6.5
-    },
-    "steal_car": {
-      "triHoldSec": 0.65,
-      "hotwireHz": 7.1
-    },
-    "steal_and_sell_car": {
-      "scanRx": 0.45,
-      "driveSliceSec": 20.0
-    }
-  },
-  "stageMasks": {
-    "door_prompt_triangle": { "allowAxes": [], "allowButtons": ["triangle"], "axisLimits": {} },
-    "qte_lockpick": { "allowAxes": ["rx", "ry"], "allowButtons": [], "axisLimits": {} },
-    "qte_mash_circle": { "allowAxes": [], "allowButtons": ["circle"], "axisLimits": {} },
-    "qte_mash_square": { "allowAxes": [], "allowButtons": ["square"], "axisLimits": {} },
-    "driving": { "allowAxes": ["lx", "r2", "l2"], "allowButtons": [], "axisLimits": {} },
-    "map_waypoint": { "allowAxes": [], "allowButtons": ["touchpad", "options", "dpad_down", "dpad_up", "dpad_left", "dpad_right", "cross", "circle"], "axisLimits": {} },
-    "sell_car_menu": { "allowAxes": [], "allowButtons": ["dpad_down", "dpad_up", "cross", "circle"], "axisLimits": {} },
-    "on_foot": { "allowAxes": ["lx", "ly", "rx"], "allowButtons": ["cross"], "axisLimits": { "rx": 0.45 } }
-  },
-  "customConditions": [
+  "customConditions" : [
     {
-      "id": "example_high_risk_brake",
-      "enabled": false,
-      "stage": "driving",
-      "field": "rawNeuralRiskProb",
-      "op": ">=",
-      "value": 0.85,
-      "actionType": "force_brake",
-      "actionParams": { "l2": 0.80 },
-      "note": "範例：風險 >= 85% 時強制煞車"
+      "actionParams" : {
+        "l2" : 0.80000000000000004
+      },
+      "actionType" : "force_brake",
+      "enabled" : false,
+      "field" : "rawNeuralRiskProb",
+      "id" : "example_high_risk_brake",
+      "note" : "範例：風險 >= 85% 時強制煞車",
+      "op" : ">=",
+      "stage" : "driving",
+      "value" : 0.84999999999999998
     }
-  ]
+  ],
+  "nodeParams" : {
+    "opt_a_driving_shield" : {
+      "corridorCruiseR2" : 0.65000000000000002,
+      "corridorSteerGain" : 0.84999999999999998,
+      "egoHighSpeedThresh" : 0.34999999999999998,
+      "hoodNearThresh" : 0.56000000000000005,
+      "minBinClearance" : 0.34999999999999998,
+      "takeoverActConf" : 0.80000000000000004,
+      "takeoverOodConf" : 0.78000000000000003,
+      "wCenter" : 0.20000000000000001,
+      "wNav" : 0.40000000000000002,
+      "wRoad" : 0.40000000000000002
+    },
+    "opt_a_toggle_shield" : {
+      "corridorCruiseR2" : 0.65000000000000002,
+      "corridorSteerGain" : 0.84999999999999998,
+      "egoHighSpeedThresh" : 0.34999999999999998,
+      "hoodNearThresh" : 0.56000000000000005,
+      "minBinClearance" : 0.34999999999999998,
+      "takeoverActConf" : 0.80000000000000004,
+      "takeoverOodConf" : 0.78000000000000003,
+      "wCenter" : 0.20000000000000001,
+      "wNav" : 0.40000000000000002,
+      "wRoad" : 0.40000000000000002
+    },
+    "qte_lockpick" : {
+      "holdSec" : 1.3500000000000001,
+      "hotRedScore" : 0.47999999999999998,
+      "spinGuardMotion" : 6.5,
+      "weakScore" : 0.66000000000000003
+    },
+    "steal_and_sell_car" : {
+      "driveSliceSec" : 20,
+      "scanRx" : 0.45000000000000001
+    },
+    "steal_car" : {
+      "hotwireHz" : 7.0999999999999996,
+      "triHoldSec" : 0.65000000000000002
+    },
+    "switch_seat" : {
+      "clearScore" : 0.41999999999999998,
+      "matchScore" : 0.62,
+      "maxAttempts" : 3,
+      "pressSec" : 0.12,
+      "settleSec" : 1.8
+    }
+  },
+  "stageMasks" : {
+    "door_prompt_triangle" : {
+      "allowAxes" : [
+
+      ],
+      "allowButtons" : [
+        "triangle"
+      ],
+      "axisLimits" : {
+
+      }
+    },
+    "driving" : {
+      "allowAxes" : [
+        "lx",
+        "r2",
+        "l2"
+      ],
+      "allowButtons" : [
+
+      ],
+      "axisLimits" : {
+
+      }
+    },
+    "map_waypoint" : {
+      "allowAxes" : [
+
+      ],
+      "allowButtons" : [
+        "touchpad",
+        "options",
+        "dpad_down",
+        "dpad_up",
+        "dpad_left",
+        "dpad_right",
+        "cross",
+        "circle"
+      ],
+      "axisLimits" : {
+
+      }
+    },
+    "on_foot" : {
+      "allowAxes" : [
+        "lx",
+        "ly",
+        "rx"
+      ],
+      "allowButtons" : [
+        "cross"
+      ],
+      "axisLimits" : {
+        "rx" : 0.45000000000000001
+      }
+    },
+    "qte_lockpick" : {
+      "allowAxes" : [
+        "rx",
+        "ry"
+      ],
+      "allowButtons" : [
+
+      ],
+      "axisLimits" : {
+
+      }
+    },
+    "qte_mash_circle" : {
+      "allowAxes" : [
+
+      ],
+      "allowButtons" : [
+        "circle"
+      ],
+      "axisLimits" : {
+
+      }
+    },
+    "qte_mash_square" : {
+      "allowAxes" : [
+
+      ],
+      "allowButtons" : [
+        "square"
+      ],
+      "axisLimits" : {
+
+      }
+    },
+    "sell_car_menu" : {
+      "allowAxes" : [
+
+      ],
+      "allowButtons" : [
+        "dpad_down",
+        "dpad_up",
+        "cross",
+        "circle"
+      ],
+      "axisLimits" : {
+
+      }
+    },
+    "switch_seat" : {
+      "allowAxes" : [
+
+      ],
+      "allowButtons" : [
+        "dpad_left",
+        "dpad_right"
+      ],
+      "axisLimits" : {
+
+      }
+    }
+  },
+  "version" : 1
 }

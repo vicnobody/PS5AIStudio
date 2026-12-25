@@ -1018,6 +1018,7 @@ public final class V3MinimalFSMController {
         "qte_lockpick.js",
         "qte_mash_square.js",
         "qte_prompt_guard.js",
+        "qte_switch_seat.js",
         "steal_car.js",
         "opt_a_toggle_shield.js",
         "steal_and_sell_car.js"

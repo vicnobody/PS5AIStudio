@@ -259,6 +259,7 @@
     let egoUnstuckLeftSec = 0.0;
     let egoUnstuckCooldownSec = 0.0;
     let egoUnstuckSteer = 0.45;
+    let switchSeatProbeCooldownSec = 0.0;
 
     let prevU = null;
     let accumDt = 0.0;
@@ -323,6 +324,24 @@
 
       if (egoUnstuckCooldownSec > 0.0) {
         egoUnstuckCooldownSec = Math.max(0.0, egoUnstuckCooldownSec - dt);
+      }
+      if (switchSeatProbeCooldownSec > 0.0) {
+        switchSeatProbeCooldownSec = Math.max(0.0, switchSeatProbeCooldownSec - dt);
+      }
+      if (
+        driveGate > 0.0 &&
+        motion < 2.2 &&
+        switchSeatProbeCooldownSec <= 0.0 &&
+        typeof detectSwitchSeatPrompt === "function"
+      ) {
+        switchSeatProbeCooldownSec = 0.45;
+        if (detectSwitchSeatPrompt(ctx, obs)) {
+          yield* ctx.call("switch_seat", { skipInitialCheck: true });
+          egoStuckTimer = 0.0;
+          egoUnstuckLeftSec = 0.0;
+          switchSeatProbeCooldownSec = 1.5;
+          continue;
+        }
       }
 
       // 依真實影格更新計算逼近速度（避免 60Hz tick 重複讀同一張 VisionV3 深度幀時速度歸零震盪）

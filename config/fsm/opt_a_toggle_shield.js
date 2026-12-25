@@ -310,6 +310,7 @@
     let egoUnstuckLeftSec = 0;
     let egoUnstuckCooldownSec = 0;
     let egoUnstuckSteer = 0.45;
+    let switchSeatProbeCooldownSec = 0;
 
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
@@ -483,6 +484,28 @@
       }
 
       // Active V3.3 egoSpeed unstuck reverse maneuver (1.6s reverse+steer, 1.2s cooldown)
+      if (switchSeatProbeCooldownSec > 0) {
+        switchSeatProbeCooldownSec = Math.max(0, switchSeatProbeCooldownSec - dt);
+      }
+      if (
+        inDrivingContext &&
+        motion < 2.2 &&
+        switchSeatProbeCooldownSec <= 0 &&
+        typeof detectSwitchSeatPrompt === "function"
+      ) {
+        switchSeatProbeCooldownSec = 0.45;
+        if (detectSwitchSeatPrompt(ctx, obs)) {
+          yield* ctx.call("switch_seat", { skipInitialCheck: true });
+          egoStuckTimer = 0;
+          egoUnstuckLeftSec = 0;
+          stuckThrottleSec = 0;
+          unstuckLeftSec = 0;
+          switchSeatProbeCooldownSec = 1.5;
+          elapsed += dt;
+          continue;
+        }
+      }
+
       if (egoUnstuckCooldownSec > 0) {
         egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
       }

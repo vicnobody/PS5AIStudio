@@ -37,6 +37,11 @@
       allowButtons: ["square"],
       axisLimits: {},
     },
+    switch_seat: {
+      allowAxes: [],
+      allowButtons: ["dpad_left", "dpad_right"],
+      axisLimits: {},
+    },
     driving: {
       allowAxes: ["lx", "r2", "l2"],
       allowButtons: [],
@@ -169,6 +174,11 @@
         cleanTag.indexOf("qte_mash_tri") >= 0
       ) {
         return "door_prompt_triangle";
+      }
+      if (
+        cleanTag.indexOf("switch_seat") >= 0
+      ) {
+        return "switch_seat";
       }
       if (
         cleanTag.indexOf("paynspray") >= 0 ||
