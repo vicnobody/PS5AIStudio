@@ -1599,6 +1599,14 @@
     let consecutiveApproachTimeouts = 0;
     let consecutiveStealFails = 0;
     let suppressFlankingNext = false;
+    let onFootNoVehicleSec = 0;
+    let courtyardBreakouts = 0;
+    const courtyardEscapeAfterSec = (c.courtyardEscapeAfterSec !== undefined && Number.isFinite(Number(c.courtyardEscapeAfterSec)))
+      ? Math.max(1.0, Number(c.courtyardEscapeAfterSec))
+      : 45.0;
+    const courtyardEscapeSprintSec = (c.courtyardEscapeSprintSec !== undefined && Number.isFinite(Number(c.courtyardEscapeSprintSec)))
+      ? Math.max(1.0, Number(c.courtyardEscapeSprintSec))
+      : 8.0;
     // User Game-Mechanic Insight (#494): Pay 'n' Spray shops enter cooldown after buying a car -> rotate branchIndex (0..5) on every verified sale!
     let payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.payNSprayBranchIndex !== undefined ? c.payNSprayBranchIndex : c.branchIndex) || 0)));
     summary.payNSprayBranchIndex = payNSprayBranchIndex;
@@ -1681,6 +1689,7 @@
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
           suppressFlankingNext = false;
+          onFootNoVehicleSec = 0;
           if (!globalShadow && !ctx.obs.engineRunning && isTopdownHotwireActive(ctx)) {
             cycleYielded = true;
             const fhRes = yield* ctx.call("qte_lockpick", Object.assign(
@@ -1807,6 +1816,63 @@
             summary.lastCarSpotReason = null;
             summary.lastNearDoorReason = null;
 
+            // Pit Stop 34 (#603 Fix B — Zero-Car Pedestrian Courtyard Escape):
+            // If on_foot goes > 45s without boarding any vehicle, commit to an 8.0s straight sprint toward
+            // the deepest horizon depth bin (or road bin if visible) with ZERO radar oscillation to break out
+            // of pedestrian malls / restaurants back onto open streets!
+            if (!globalShadow && !useAssumeAtDoor && onFootNoVehicleSec >= courtyardEscapeAfterSec && ctx.obs && ctx.obs.s1 === "on_foot" && hasOnFootCorridorObs(ctx.obs)) {
+              onFootNoVehicleSec = 0;
+              courtyardBreakouts++;
+              const tieSign = (courtyardBreakouts % 2 === 1) ? 1.0 : -1.0;
+              let cs = 0;
+              while (cs < courtyardEscapeSprintSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+                const vfNow = Number((ctx.obs && ctx.obs.vehFrac) || 0);
+                if (vfNow >= 0.08 || findVehicleDetection(ctx.obs)) break;
+                const d9c = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
+                  ? ctx.obs.corridorDepth9 : null;
+                const r9c = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
+                  ? ctx.obs.corridorRoad9 : null;
+                const hoodC = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                  ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+                let sprLx = 0.0;
+                let sprLy = -1.0;
+                let sprRx = 0.0;
+                if (Number(hoodC[1]) < 0.28) {
+                  const openDir = Math.abs(Number(hoodC[2]) - Number(hoodC[0])) >= 0.04
+                    ? (Number(hoodC[2]) >= Number(hoodC[0]) ? 1.0 : -1.0)
+                    : tieSign;
+                  sprLx = 0.78 * openDir;
+                  sprLy = 0.35;
+                  sprRx = 0.42 * openDir;
+                } else if (d9c) {
+                  let bestSc = -1.0;
+                  let bestBi = 4;
+                  for (let bi = 0; bi < 9; bi++) {
+                    const dv = Number(d9c[bi]) || 0;
+                    const rv = r9c ? (Number(r9c[bi]) || 0) : 0;
+                    const sc = dv + (rv >= 0.15 ? 1.5 * rv : 0.0);
+                    if (sc > bestSc) { bestSc = sc; bestBi = bi; }
+                  }
+                  const xDeep = (bestBi - 4) * 0.22;
+                  sprLx = Math.max(-0.80, Math.min(0.80, xDeep * 0.80));
+                  sprRx = Math.max(-0.35, Math.min(0.35, xDeep * 0.35));
+                }
+                cycleYielded = true;
+                yield {
+                  lx: Number(sprLx.toFixed(3)),
+                  ly: sprLy,
+                  rx: Number(sprRx.toFixed(3)),
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: ["cross"],
+                  stage: "on_foot",
+                  tag: "pos:courtyard_exit_sprint",
+                };
+                cs += stepDt(ctx.obs);
+              }
+            }
+
             if (!useAssumeAtDoor) {
               // Optional composable delegation to @target-approach's 3-phase PD visual target lock & door dock SF (`skill_lock_and_approach.js`)
               const liveOvLock = getLiveMissionParams();
@@ -1825,6 +1891,9 @@
                 suppressFlankingNext = false;
                 const lockRes = yield* ctx.call("lock_and_approach_target", lockCallCfg);
                 summary.targetApproach = lockRes;
+                if (lockRes && lockRes.stats && Number(lockRes.stats.elapsedSec) > 0) {
+                  onFootNoVehicleSec += Number(lockRes.stats.elapsedSec);
+                }
                 if (lockRes && lockRes.suspectedInVehicle) {
                   // First-Principles Seated-In-Vehicle Probe: we had zero motion on foot walk stick (e.g. dark garage
                   // S1="on_foot" while actually seated inside car!). Probe driving R2 then L2 reverse before giving up!
@@ -2079,22 +2148,58 @@
               }
             }
 
-            // Stage 2: steal_car (Skip empty-air lockpick freeze when live corridor+vehicle sensors show we are NOT near any car door!)
+            // Stage 2: steal_car (Skip empty-air / empty-brick-sidewalk lockpick freeze when live sensors show NO car!)
+            // Pit Stop 33 (#599 Fix A.2 — c04 empty brick sidewalk): NEVER enter steal_car (`steal_hold_tri`) when
+            // live vehicle segmentation confirms `vehFrac < 0.05 && lowerCenterVehFrac < 0.05 && qteCls !== 1`
+            // without an explicit door prompt! Instead lift camera off brick sidewalk (`ry = -0.85` K6-clean) & keep searching!
+            const explicitDoorPromptNow = Boolean(
+              Number(ctx.obs && ctx.obs.qteCls) === 1 ||
+              summary.lastNearDoorReason === "door_prompt" ||
+              summary.lastNearDoorReason === "cv_door_prompt_sig" ||
+              summary.lastNearDoorReason === "qte_door_prompt"
+            );
             const noVehPixelsLive = Boolean(
               hasExplicitVehicleObs(ctx.obs) &&
-              (Number(ctx.obs && ctx.obs.vehFrac) || 0) < 0.04 &&
-              (Number(ctx.obs && ctx.obs.lowerCenterVehFrac) || 0) < 0.04
+              (Number(ctx.obs && ctx.obs.vehFrac) || 0) < 0.05 &&
+              (Number(ctx.obs && ctx.obs.lowerCenterVehFrac) || 0) < 0.05
             );
-            const emptyAirNoDoorOnLive = Boolean(
+            const emptyBrickGroundNoCar = Boolean(
               !globalShadow &&
               !useAssumeAtDoor &&
               hasOnFootCorridorObs(ctx.obs) &&
-              hasExplicitVehicleObs(ctx.obs) &&
-              !summary.lastNearDoorReason &&
-              (Number(ctx.obs && ctx.obs.qteCls) !== 1 || noVehPixelsLive) &&
-              (Number(ctx.obs && ctx.obs.lowerCenterVehFrac) || 0) < 0.14 &&
+              noVehPixelsLive &&
+              !explicitDoorPromptNow &&
               !isTopdownHotwireActive(ctx)
             );
+            const emptyAirNoDoorOnLive = Boolean(
+              emptyBrickGroundNoCar ||
+              (
+                !globalShadow &&
+                !useAssumeAtDoor &&
+                hasOnFootCorridorObs(ctx.obs) &&
+                hasExplicitVehicleObs(ctx.obs) &&
+                !summary.lastNearDoorReason &&
+                (Number(ctx.obs && ctx.obs.qteCls) !== 1 || noVehPixelsLive) &&
+                (Number(ctx.obs && ctx.obs.lowerCenterVehFrac) || 0) < 0.14 &&
+                !isTopdownHotwireActive(ctx)
+              )
+            );
+            if (emptyBrickGroundNoCar && ctx.obs && ctx.obs.s1 === "on_foot") {
+              summary.lastNearDoorReason = null;
+              // Pit Stop 34 (#603 Fix A): Replace blind ry=-0.85 ceiling over-pitch with GTA native auto-horizon
+              // forward jog (`ly = -0.95, ry = 0, rx = 0` for 1.0s, K6-clean `on_foot`)!
+              let jogBrick = 0;
+              while (jogBrick < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                cycleYielded = true;
+                const hoodJ = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                  ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+                const jLx = Number(hoodJ[1]) < 0.30 ? (Number(hoodJ[2]) >= Number(hoodJ[0]) ? 0.55 : -0.55) : 0;
+                yield { lx: jLx, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                const jdt = stepDt(ctx.obs);
+                jogBrick += jdt;
+                onFootNoVehicleSec += jdt;
+              }
+            }
             const justDockedOnFoot = Boolean(summary.lastNearDoorReason === "target_docked" && ctx.obs.s1 === "on_foot");
             if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive) {
               const vehicleConfirmed = Boolean(
@@ -2123,8 +2228,14 @@
                 stoleThisCycle = true;
                 consecutiveStealFails = 0;
                 suppressFlankingNext = false;
+                onFootNoVehicleSec = 0;
                 if (stealRes && stealRes.ok) causalVehicleLatched = true;
                 break;
+              }
+              if (stealRes && Number(stealRes.elapsed) > 0) {
+                onFootNoVehicleSec += Number(stealRes.elapsed);
+              } else {
+                onFootNoVehicleSec += 2.0;
               }
               if (globalShadow || (stealRes && stealRes.bypassed)) {
                 return {
@@ -2142,11 +2253,25 @@
               consecutiveStealFails++;
               const realWorldOnFoot = hasOnFootCorridorObs(ctx.obs) || (Number(o.scanSec) >= 1.5);
               if (realWorldOnFoot && ctx.obs.s1 === "on_foot" && !globalShadow) {
+                // Pit Stop 34 (#603 Fix A): Replace 0.85s ry=-0.85 ceiling over-pitch with tiny bounded nudge
+                // (ry=-0.30, <=0.20s, <3 deg, impossible to slam into ceiling!) + GTA native auto-horizon jog!
                 let rl = 0;
-                while (rl < 0.95 && ctx.obs.s1 === "on_foot") {
+                while (rl < 0.20 && ctx.obs.s1 === "on_foot") {
                   cycleYielded = true;
-                  yield { lx: 0, ly: 0, rx: 0, ry: -0.50, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
-                  rl += stepDt(ctx.obs);
+                  yield { lx: 0, ly: 0, rx: 0, ry: -0.30, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+                  const rdt = stepDt(ctx.obs);
+                  rl += rdt;
+                  onFootNoVehicleSec += rdt;
+                }
+                if (consecutiveStealFails === 1) {
+                  let jog1 = 0;
+                  while (jog1 < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                    cycleYielded = true;
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                    const j1dt = stepDt(ctx.obs);
+                    jog1 += j1dt;
+                    onFootNoVehicleSec += j1dt;
+                  }
                 }
                 if (consecutiveStealFails >= 2) {
                   suppressFlankingNext = true;
@@ -2223,6 +2348,16 @@
                       tag: escapeTag,
                     };
                     wa += stepDt(ctx.obs);
+                  }
+                  // Pit Stop 34 (#603 Fix A): Replace blind ry=-0.85 ceiling over-pitch with GTA native auto-horizon
+                  // forward jog (`ly = -0.95, ry = 0, rx = 0` for 1.0s, K6-clean `on_foot`) after escape walkaway!
+                  let jogPost = 0;
+                  while (jogPost < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                    cycleYielded = true;
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                    const jpdt = stepDt(ctx.obs);
+                    jogPost += jpdt;
+                    onFootNoVehicleSec += jpdt;
                   }
                 }
               }

@@ -658,7 +658,7 @@
             rx: 0,
             ry: 0,
             r2: 0,
-            l2: 0.90,
+            l2: 0.95,
             buttons: [],
             stage: "driving",
             tag: "pos:evade_police_rev",
@@ -673,7 +673,14 @@
         let l2 = 0;
         let tag = "pos:evade_police_drive";
 
-        // Roadblock / siren-cruiser ahead: NEVER stop completely — swerve hard into widest open bin!
+        // Pit Stop 35 (#608 Fix B — c07 anti-bust throttle & 1.2s low-egoSpeed reverse escape):
+        // Keep brisk escape throttle (`r2 >= 0.72`) on open asphalt while preserving Pit Stop 8 dock safety off-road,
+        // and detect low-egoSpeed cruiser pins (`egoSpeed < 0.12 && motion < 2.8`) within 1.2s so cops never walk up and bust!
+        let maxRNow = 0;
+        for (let ri = 0; ri < 9; ri++) {
+          if (R[ri] > maxRNow) maxRNow = R[ri];
+        }
+        const openAsphaltAhead = (maxRNow >= 0.25 || Number(obs.roadFrac) >= 0.25) && uC >= 0.45 && target.depth >= 0.45;
         if (rawDiff > 38.0) {
           // Hard impact cut: brief stab + immediate hard steer toward open side
           l2 = 0.65;
@@ -687,13 +694,16 @@
           lx = clamp(openSide * Math.max(0.70, Math.abs(lx)), -p.maxSteer, p.maxSteer);
           r2 = clamp(Math.max(p.minEscapeR2, p.escapeCruiseR2 * 0.68), 0.45, 0.85);
           tag = "pos:evade_police_swerve";
+        } else if (openAsphaltAhead) {
+          r2 = clamp(Math.max(0.72, r2), 0.72, 1.0);
         } else if (uC < 0.60 || target.depth < 0.45) {
-          // Pit Stop 8 (#464): Keep evade throttle safe (<= 0.72) when uC < 0.60 so we never floor off a dock/pier!
+          // Pit Stop 8 (#464): Keep evade throttle safe (<= 0.72) off-road/near piers so we never floor off a dock!
           r2 = clamp(Math.min(0.72, Math.max(p.minEscapeR2, p.escapeCruiseR2 * 0.78)), 0.45, 0.72);
         }
 
         // High-speed stability cap (kept wide enough for evasive lane changes)
-        const egoSpeed = Number(obs.egoSpeed) || 0;
+        const hasEgoFieldEv = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+        const egoSpeed = hasEgoFieldEv ? Number(obs.egoSpeed) : 0;
         if (tag === "pos:evade_police_drive" && egoSpeed > 0.45) {
           const hsCap = C && typeof C.computeHighSpeedLxCap === "function"
             ? C.computeHighSpeedLxCap(egoSpeed, 0.45, 0.78, 0.62, 0.40)
@@ -701,10 +711,12 @@
           lx = clamp(lx, -hsCap, hsCap);
         }
 
-        // Detect roadblock / cruiser pin (`motion < 0.35` while pressing escape throttle) -> rapid J-turn reverse!
-        if (r2 >= 0.30 && l2 < 0.20 && motion < p.pinnedMotionMax && reverseCooldownSec <= 0) {
+        // Detect roadblock / cruiser pin: low motion (< pinnedMotionMax) OR low V3.3 egoSpeed (< 0.12 even with siren motion=1.44!)
+        const lowEgoPin = hasEgoFieldEv && egoSpeed < 0.12 && motion < 2.8;
+        const effPinnedTriggerSec = lowEgoPin ? Math.min(p.pinnedTriggerSec, 1.2) : p.pinnedTriggerSec;
+        if (r2 >= 0.30 && l2 < 0.20 && (motion < p.pinnedMotionMax || lowEgoPin) && reverseCooldownSec <= 0) {
           pinnedSec += dt;
-          if (pinnedSec >= p.pinnedTriggerSec) {
+          if (pinnedSec >= effPinnedTriggerSec) {
             pinnedSec = 0;
             reverseCount++;
             reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
@@ -718,7 +730,7 @@
               rx: 0,
               ry: 0,
               r2: 0,
-              l2: 0.90,
+              l2: 0.95,
               buttons: [],
               stage: "driving",
               tag: "pos:evade_police_rev",

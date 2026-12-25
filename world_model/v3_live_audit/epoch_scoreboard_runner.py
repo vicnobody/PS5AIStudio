@@ -261,6 +261,8 @@ class EpochScoreEngine:
         # Continuous condition trackers
         self._water_cont_sec: float = 0.0
         self._wall_pin_cont_sec: float = 0.0
+        self._burnout_pin_cont_sec: float = 0.0
+        self._burnout_pin_clear_sec: float = 0.0
         self._stationary_cont_sec: float = 0.0
         self._no_disp_cont_sec: float = 0.0
         self._no_disp_total_sec: float = 0.0
@@ -488,6 +490,7 @@ class EpochScoreEngine:
         s1_active = [str(x).lower() for x in (v3_status.get("s1ActiveStates") or [])]
         motion = _safe_float(v3_status.get("motionEma"), 0.0)
         ego_speed = _safe_float(v3_status.get("egoSpeed"), 0.0)
+        has_raw_frame_diff = ("rawFrameDiff" in v3_status) and (v3_status.get("rawFrameDiff") is not None)
         raw_frame_diff = _safe_float(v3_status.get("rawFrameDiff"), 0.0)
         veh_frac = _safe_float(v3_status.get("vehFrac"), -1.0)
         lower_veh_frac = _safe_float(v3_status.get("lowerCenterVehFrac"), -1.0)
@@ -806,6 +809,48 @@ class EpochScoreEngine:
             self._wall_pin_cont_sec = 0.0
             self._stationary_cont_sec = 0.0
 
+        # Burnout-smoke stationary wall-pin anti-cheat guard (Pit Stop #37):
+        # Tire burnout smoke + pedestrians can spoof egoSpeed (~0.18) and motionEma while rawFrameDiff stays < 2.2!
+        # Whenever in_vehicle pressing forward throttle (r2 >= 0.35) with rawFrameDiff < 2.2:
+        #   - Immediately earn ZERO driving B(t) credit (burnout_drive_blocked = True)
+        #   - Once continuous burnout pin reaches >= 8.0s, honestly charge EVERY second into wall_pin T_dead!
+        in_burnout_context = (
+            is_vehicle_latched
+            and (not is_menu_or_map)
+            and (not is_mission_sf_active)
+            and (not is_in_water)
+            and (not is_busted_wasted)
+            and (not is_idle_cutscene)
+        )
+        burnout_pin_tick = has_raw_frame_diff and in_burnout_context and (r2_val >= 0.35) and (raw_frame_diff < 2.2)
+        if not in_burnout_context:
+            self._burnout_pin_cont_sec = 0.0
+            self._burnout_pin_clear_sec = 0.0
+        elif burnout_pin_tick:
+            self._burnout_pin_cont_sec += dt
+            self._burnout_pin_clear_sec = 0.0
+            if self._burnout_pin_cont_sec >= 8.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["wall_pin"] += dt
+                dead_cause_this_tick = "wall_pin"
+                self._reset_combo("burnout_wall_pin", t_sec)
+                if self._burnout_pin_cont_sec <= 9.5:
+                    self._record_milestone(
+                        "incident_wall_pin",
+                        "Burnout Wall Pin (>=8s)",
+                        0.0,
+                        t_sec,
+                        detail=f"r2={r2_val:.2f} rawDiff={raw_frame_diff:.2f} ego={ego_speed:.2f}",
+                        cooldown_sec=20.0,
+                        is_incident=True,
+                    )
+        elif has_raw_frame_diff and raw_frame_diff >= 3.2:
+            self._burnout_pin_clear_sec += dt
+            if self._burnout_pin_clear_sec >= 1.0:
+                self._burnout_pin_cont_sec = 0.0
+        elif r2_val < 0.20 and (not has_raw_frame_diff or raw_frame_diff >= 2.2):
+            self._burnout_pin_cont_sec = max(0.0, self._burnout_pin_cont_sec - 0.5 * dt)
+            self._burnout_pin_clear_sec = 0.0
+
         # Rolling 20s zero-progress check in driving context (catches un-ignited / ping-pong loops even when reverse resets 10s timer!)
         in_driving_progress_window = (
             is_vehicle_latched
@@ -931,12 +976,13 @@ class EpochScoreEngine:
                 self._onfoot_steal_clear_sec = 0.0
 
         # ---- 2. Honest Base Value B(t) Continuous Accrual ----
-        # NEVER count dead-wall spinning, parked-in-traffic fake motion, balcony railing pinning, empty-air steal loops, idle cutscenes, or stalled frames as progress!
+        # NEVER count dead-wall spinning, burnout-smoke stationary pins, parked-in-traffic fake motion, balcony railing pinning, empty-air steal loops, idle cutscenes, or stalled frames as progress!
         is_dead_tick = dead_cause_this_tick is not None
         odom_drive_ok = (not has_odom) or (float(minimap_diff) >= 1.2)
         odom_foot_ok = (not has_odom) or (float(minimap_diff) >= 1.0)
+        burnout_drive_blocked = burnout_pin_tick or (self._burnout_pin_cont_sec >= 8.0 and has_raw_frame_diff and raw_frame_diff < 2.2)
         if not is_dead_tick and not is_idle_cutscene:
-            if is_vehicle_latched and motion >= 0.5 and odom_drive_ok and (not is_menu_or_map):
+            if is_vehicle_latched and motion >= 0.5 and odom_drive_ok and (not burnout_drive_blocked) and (not is_menu_or_map):
                 drive_gain = 2.0 * _clamp(motion / 3.0, 0.0, 1.5) * dt
                 if gps_detected:
                     drive_gain += 1.5 * dt
@@ -1098,6 +1144,8 @@ class EpochScoreEngine:
         surv_window_ok = (
             ((t_sec - self._last_survival_active_t) <= 12.0)
             and motion >= 1.5
+            and (not is_dead_tick)
+            and (not burnout_drive_blocked)
             and (not is_in_water)
             and (not is_busted_wasted)
             and (not is_unintended_pause)
@@ -2680,6 +2728,53 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             dt_sec=1.0, minimap_diff=4.5,
         )
     assert eng13.gps_driving_sec == 4.0 and eng13.milestone_counts["waypoint_set"] == 1, f"Real minimapGpsConf=0.85 must accrue GPS & award 1 waypoint_set: drv={eng13.gps_driving_sec}, wp={eng13.milestone_counts}"
+
+    # Pit Stop 37 Burnout-Smoke Stationary Wall-Pin Anti-Cheat Audit (15/15):
+    # Pressing throttle (r2>=0.35) against a palm tree with rawFrameDiff<2.2 (even when burnout smoke spoofs egoSpeed=0.18,
+    # motionEma=1.6, and minimapDiff=1.4!) MUST earn ZERO driving B(t) / drivingSec, reset combo, and charge >=8s+ into wall_pin T_dead!
+    eng14 = EpochScoreEngine(epoch_id=38, duration_sec=60, started_at_iso="2026-12-26T04:15:00+08:00")
+    eng14.clean_streak = 2
+    eng14.M_combo = 1.5
+    sc14 = 1400
+    for sec in range(1, 21):
+        sc14 += 60
+        eng14.step(
+            {
+                "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+                "s1ActiveStates": ["is_in_vehicle"], "motionEma": 1.6, "egoSpeed": 0.1816,
+                "rawFrameDiff": 0.99, "engineRunning": True, "gpsDetected": True, "minimapGpsConf": 0.85,
+            },
+            {
+                "ok": True, "active": True, "stepCount": sc14,
+                "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"],
+                "lastTag": "pos:gps_uturn_turn", "lastAction": {"r2": 0.48, "l2": 0.0},
+            },
+            dt_sec=1.0, minimap_diff=1.4,
+        )
+    assert eng14.driving_sec == 0.0 and eng14.gps_driving_sec == 0.0, f"Burnout pin must earn 0 drivingSec: drv={eng14.driving_sec}, gps={eng14.gps_driving_sec}"
+    assert eng14.dead_breakdown_sec["wall_pin"] >= 12.0, f"20s burnout pin must charge >=12s wall_pin T_dead: {eng14.dead_breakdown_sec}"
+    assert eng14.M_combo == 1.0, f"Burnout pin must reset combo to 1.0: M={eng14.M_combo}"
+    assert any(m.get("kind") == "incident_wall_pin" for m in eng14.milestones), f"Expected burnout incident_wall_pin: {eng14.milestones}"
+    # Verify breaking free cleanly (rawFrameDiff=6.5 >= 3.2 for >= 1s) resumes honest driving accrual immediately!
+    b_before_escape14 = eng14.B
+    wall_before_escape14 = eng14.dead_breakdown_sec["wall_pin"]
+    for sec in range(21, 29):
+        sc14 += 60
+        eng14.step(
+            {
+                "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+                "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "egoSpeed": 0.55,
+                "rawFrameDiff": 6.5, "engineRunning": True, "gpsDetected": True, "minimapGpsConf": 0.85,
+            },
+            {
+                "ok": True, "active": True, "stepCount": sc14,
+                "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"],
+                "lastTag": "pos:corridor_sf_drive", "lastAction": {"r2": 0.58, "l2": 0.0},
+            },
+            dt_sec=1.0, minimap_diff=4.8,
+        )
+    assert eng14.driving_sec == 8.0 and eng14.B > b_before_escape14 + 20.0, f"Clean escape (rawDiff=6.5) must resume honest driving B: drv={eng14.driving_sec}, dB={eng14.B - b_before_escape14}"
+    assert eng14.dead_breakdown_sec["wall_pin"] == wall_before_escape14, f"Clean escape must stop wall_pin T_dead: {eng14.dead_breakdown_sec}"
 
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)

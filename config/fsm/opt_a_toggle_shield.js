@@ -407,8 +407,9 @@
     let gpsUturnDir = 1;
     let gpsUturnCooldownSec = 0;
     let waterInterruptSec = 0;
-    let phoneOverlayStreak = 0;
+    let phoneOverlaySec = 0;
     let phoneDismissCooldownSec = 0;
+    let phonePostMapCooldownSec = Math.max(0, Number(c.postMapPhoneCooldownSec) || (c.hadActiveGps ? 3.0 : 0));
     let zeroMotionTrappedSec = 0;
     let overheadCamGpsSec = 0;
     const exitOnTrapped = Boolean(c.exitOnTrapped);
@@ -422,10 +423,20 @@
     let onFootNoGpsNoEngineSec = 0;
     let frozenPunchImpostorSec = 0;
     let frozenPunchAnchor = null;
+    let everIndoorsInSlice = false;
+    let nonBayLoadingSec = 0;
+    let sinceWantedSec = 999;
+    let sinceOnFootSec = 999;
+    let burnoutPinSec = 0;
+    let burnoutClearSec = 0;
+    let egoUnstuckRevL2 = 0.85;
+    // Epoch 31 Mid-Run Hotfix #1 (c07 6.3x time dilation!): use wall-clock stepDt tracker (up to 0.65s/tick)
+    // so slow live PS5 ticks (~634ms clamped to obs.dt=0.10s) never stretch 3s stuck timers to 19s or 20s slices to 132s!
+    const stepDt = (C && typeof C.createStepDtTracker === "function") ? C.createStepDtTracker(0.5) : C.safeDt;
 
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
-      const dt = C.safeDt(obs);
+      const dt = stepDt(obs);
       const forceCorridorSF = Boolean(ctx.flags && ctx.flags.forceCorridorSF);
       const liveCfg = C.readCorridorLiveConfig("opt_a_toggle_shield", corridorDefaults, c, forceCorridorSF);
 
@@ -455,6 +466,20 @@
         sliceGpsSec += dt;
       } else if (everSawGps) {
         gpsClearedSec += dt;
+      }
+      // Pit Stop 35 (#608 Fix A — c07 `落網` arrest false paynspray_bay_settle guard):
+      // Track recency of wanted state (<=20s) & on-foot state right before loading (<=3.0s) so police arrests
+      // NEVER impersonate Pay 'n' Spray garage cutscenes even if we had Mint-Cyan GPS earlier in the slice!
+      if (obs.s1 === "on_foot" || obs.s1 === "in_combat") {
+        sinceOnFootSec = 0;
+      } else if (obs.s1 !== "loading") {
+        sinceOnFootSec = Math.min(999, sinceOnFootSec + dt);
+      }
+      const S_wantedCheck = globalThis.__FSM_SURVIVAL_SF__;
+      if (S_wantedCheck && ((typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx)) || (typeof S_wantedCheck.isWantedForMapGuard === "function" && S_wantedCheck.isWantedForMapGuard(obs, ctx)))) {
+        sinceWantedSec = 0;
+      } else {
+        sinceWantedSec = Math.min(999, sinceWantedSec + dt);
       }
 
       // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf)
@@ -510,6 +535,7 @@
             maxDurationSec: 18.0,
             causalVehicleLatch: causalVehicleLatched || obs.s1 === "in_vehicle" || gpsActiveNow,
           }, c.evadePolice || {}));
+          sinceWantedSec = 0;
           elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
           if (evRes && evRes.inVehicle) {
             causalVehicleLatched = true;
@@ -520,19 +546,26 @@
         }
       }
 
-      // Pit Stop 15 (#510 Fix 1+2): Auto-dismiss accidental in-car smartphone (`返回 ○`) overlay
+      // Pit Stop 15 (#510 Fix 1+2) + Pit Stop 32 (#595 Fix B): Auto-dismiss accidental in-car smartphone (`返回 ○`)
       // when stationary (`motion < 2.0`), using dedicated K6 stage `"dismiss_phone"` (allows ONLY `["circle"]`!),
-      // up to 4 taps (0.18s hold + 0.35s settle) until phone closes & driving resumes immediately!
+      // gated by a 3.0s post-map-exit cooldown AND >= 0.35s continuous match (immune to 15Hz 2-tick Map `關閉選單 ○`
+      // fade-out false triggers!) plus a 2.5s cooldown after dismissal!
+      if (obs.s1 === "menu" || obs.s1 === "map") {
+        phonePostMapCooldownSec = 3.0;
+        phoneOverlaySec = 0;
+      } else if (phonePostMapCooldownSec > 0) {
+        phonePostMapCooldownSec = Math.max(0, phonePostMapCooldownSec - dt);
+      }
       if (phoneDismissCooldownSec > 0) {
         phoneDismissCooldownSec = Math.max(0, phoneDismissCooldownSec - dt);
       }
       const phoneMotionNow = Number(obs.motion) || 0;
-      if (!allDrivingOff && obs.s1 !== "menu" && obs.s1 !== "map" && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
+      if (!allDrivingOff && obs.s1 !== "menu" && obs.s1 !== "map" && phonePostMapCooldownSec <= 0 && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
         if (matchPhoneBackCircle(ctx, obs)) {
-          phoneOverlayStreak++;
-          if (phoneOverlayStreak >= 2) {
-            phoneOverlayStreak = 0;
-            phoneDismissCooldownSec = 0.45;
+          phoneOverlaySec += dt;
+          if (phoneOverlaySec >= 0.35) {
+            phoneOverlaySec = 0;
+            phoneDismissCooldownSec = 2.5;
             for (let pTap = 0; pTap < 4 && elapsed < durationSec; pTap++) {
               if (pTap > 0) {
                 const curObsP = ctx.obs || obs;
@@ -575,14 +608,55 @@
             continue;
           }
         } else {
-          phoneOverlayStreak = 0;
+          phoneOverlaySec = 0;
         }
+      } else {
+        phoneOverlaySec = 0;
       }
 
       // Pay 'n' Spray garage entry cutscene/loading transition guard:
+      // Pit Stop 31 (#589 c08 canal drowning -> s1=loading): ONLY enter `paynspray_bay_settle` on `s1 === "loading"`
+      // if we had a genuine Pay 'n' Spray GPS lock or indoor bay approach (`everSawGps || c.hadActiveGps || everIndoorsInSlice`).
+      // On dark-canal drowning/respawn `loading` with NO recent GPS/bay, wait neutrally (`pos:loading_transition_wait`)
+      // and clear stale vehicle latch after 2.5s so respawn on foot immediately resumes car hunting!
+      if (obs.s1 === "indoors" && (causalVehicleLatched || everInVehicle)) {
+        everIndoorsInSlice = true;
+      }
+      // Pit Stop 35 (#608 Fix A): Block `paynspray_bay_settle` on `s1 === "loading"` if wanted within last 20s
+      // OR if player was on foot within 3.0s right before loading (classic `落網` arrest pull-out -> black screen!).
+      const wasWantedRecently = sinceWantedSec <= 20.0;
+      const wasOnFootBeforeLoading = sinceOnFootSec <= 3.0;
+      const hadRecentPayNSprayContext = Boolean(
+        (everSawGps || c.hadActiveGps || everIndoorsInSlice) &&
+        !wasWantedRecently &&
+        !wasOnFootBeforeLoading
+      );
+      if (obs.s1 === "loading" && !hadRecentPayNSprayContext) {
+        nonBayLoadingSec += dt;
+        if (nonBayLoadingSec >= 2.5) {
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+        }
+        yield {
+          lx: 0,
+          ly: 0,
+          rx: 0,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "driving",
+          tag: makeTag("loading_transition_wait", toggles, true),
+        };
+        elapsed += dt;
+        continue;
+      } else {
+        nonBayLoadingSec = 0;
+      }
+
       // Bound `paynspray_bay_settle` to max 4.0s — if `cutscene` lasts > 4.0s without entering `menu`,
       // break out of GTA VI's idle cinematic camera with a decisive K6-clean wake reverse/steer pulse!
-      if ((obs.s1 === "cutscene" || obs.s1 === "loading") && (causalVehicleLatched || everInVehicle)) {
+      if ((obs.s1 === "cutscene" || (obs.s1 === "loading" && hadRecentPayNSprayContext)) && (causalVehicleLatched || everInVehicle)) {
         egoStuckTimer = 0;
         wallWedgeTimer = 0;
         stuckThrottleSec = 0;
@@ -1146,7 +1220,7 @@
           hoodBlockedPinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
           const inStraightBackPhase = egoUnstuckElapsedSec < STRAIGHT_BACK_SEC;
-          act.l2 = 0.85;
+          act.l2 = egoUnstuckRevL2;
           act.r2 = 0;
           act.lx = inStraightBackPhase ? 0.0 : egoUnstuckSteer;
           activeTag = makeTag("ego_stuck_rev", toggles, true);
@@ -1414,9 +1488,10 @@
         }
         const overheadCamGpsSeated = overheadCamGpsSec >= 1.0;
         const allowStuckReverseNow = Boolean(hoodBlockedForStuck || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSeated);
-        // Pit Stop 13 Fix (Epoch 13 c04 t=86s): sharp GPS cornering tapers corridor r2 to ~0.46-0.48 while |lx|>=0.45;
-        // accept >=0.42 when corridorCruiseR2>=0.55 & |lx|>=0.45 so sharp-turn curb/truck pins unstuck in 1.5s without affecting slow straight crawls!
-        const effEgoStuckR2Thresh = (Math.abs(act.lx) >= 0.45 && liveCfg.corridorParams.corridorCruiseR2 >= 0.55)
+        // Pit Stop 13 + Epoch 31 Mid-Run Hotfix #1 (c07 off-road wall pin at r2=0.45, |lx|=0.19):
+        // Both sharp GPS cornering (|lx|>=0.45) AND corridor off-road/near-obstacle cap (corridorTookOver, r2=0.45)
+        // lower act.r2 below 0.50 -> accept >=0.42 whenever corridorCruiseR2>=0.55 so off-road wall pins unstuck in 1.5s!
+        const effEgoStuckR2Thresh = ((corridorTookOver || Math.abs(act.lx) >= 0.45) && liveCfg.corridorParams.corridorCruiseR2 >= 0.55)
           ? Math.min(egoStuckR2Thresh, 0.42)
           : egoStuckR2Thresh;
         const egoStuckCond = allowStuckReverseNow && C.isEgoStuckFrame({
@@ -1454,6 +1529,7 @@
               stuckReversesInSlice++;
               lastRevSteerUsed = revSteer;
               egoUnstuckSteer = revSteer;
+              egoUnstuckRevL2 = 0.85;
               egoUnstuckElapsedSec = dt;
               egoUnstuckLeftSec = Math.max(0, revDur - dt);
               if (egoUnstuckLeftSec <= 0) {
@@ -1525,6 +1601,74 @@
         if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
           stuckThrottleSec = 0;
         }
+      }
+
+      // Pit Stop 37 (#621 c08/c09 3-minute burnout-smoke palm-tree pin):
+      // Tire burnout smoke + pedestrians can spoof egoSpeed=0.18 & jitter upperHoodLCR by +-0.18 while the car
+      // is physically stationary (`rawFrameDiff < 2.2`, avg 0.99 vs >= 4.0 when actually translating!).
+      // Runs OUTSIDE `if (!activeTag)` so it ALSO catches `pos:gps_uturn_turn` pins (`r2=0.38`) and does NOT reset
+      // on `gps_uturn_turn` or brief `s1==="on_foot"` flickers; only resets after >= 0.8s continuous `rawFrameDiff >= 3.2`
+      // or when reverse fires! At >= 4.0s -> immediate 2-phase straight-back reverse (`L2 = 0.90`)!
+      const hasRawFrameDiffNow = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+      const rawFrameDiffNow = hasRawFrameDiffNow ? Number(obs.rawFrameDiff) : 99.0;
+      const hoodBlockedBurnout = uC < 0.45 || Math.min(uL, uR) < 0.32;
+      const allowBurnoutRevNow = Boolean(hoodBlockedBurnout || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSec >= 1.0);
+      if (inDrivingContext && egoStuckRecoveryOn && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && egoUnstuckCooldownSec <= 0 && !k3EngineOff) {
+        if (act.r2 >= 0.35 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && allowBurnoutRevNow) {
+          burnoutClearSec = 0;
+          burnoutPinSec += dt;
+          if (burnoutPinSec >= 4.0) {
+            repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
+            sinceLastStuckSec = 0;
+            healthyDriveSec = 0;
+            let revSteerB = C.computeAwayFromCloserHoodSteer(
+              uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
+            );
+            let revDurB = Math.max(egoUnstuckSec, 2.6);
+            if (repeatStuckStreak === 2) {
+              revDurB = Math.max(revDurB, 2.8);
+              revSteerB = revSteerB >= 0 ? 0.95 : -0.95;
+            } else if (repeatStuckStreak >= 3) {
+              revDurB = Math.max(revDurB, 3.0);
+              revSteerB = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
+            }
+            unstuckCount++;
+            stuckReversesInSlice++;
+            lastRevSteerUsed = revSteerB;
+            egoUnstuckSteer = revSteerB;
+            egoUnstuckRevL2 = 0.90;
+            egoUnstuckElapsedSec = dt;
+            egoUnstuckLeftSec = Math.max(0, revDurB - dt);
+            if (egoUnstuckLeftSec <= 0) {
+              egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+              egoUnstuckElapsedSec = 0;
+            }
+            gpsUturnLeftSec = 0;
+            gpsUturnRevLeftSec = 0;
+            burnoutPinSec = 0;
+            burnoutClearSec = 0;
+            egoStuckTimer = 0;
+            wallWedgeTimer = 0;
+            hoodBlockedPinSec = 0;
+            stuckThrottleSec = 0;
+            // Phase 1 (first 0.85s): pure straight-back reverse (`lx=0, l2=0.90`), then Phase 2 full steer!
+            act.l2 = 0.90;
+            act.r2 = 0;
+            act.lx = 0.0;
+            activeTag = makeTag("ego_stuck_rev", toggles, true);
+            emergencyShieldActive = true;
+          }
+        } else if (hasRawFrameDiffNow && rawFrameDiffNow >= 3.2) {
+          burnoutClearSec += dt;
+          if (burnoutClearSec >= 0.8) {
+            burnoutPinSec = 0;
+          }
+        } else {
+          burnoutClearSec = 0;
+        }
+      } else if (egoUnstuckLeftSec > 0 || unstuckLeftSec > 0) {
+        burnoutPinSec = 0;
+        burnoutClearSec = 0;
       }
 
       // On-Foot Impostor Guard (#435 Fix b + Pit Stop 6 Sky/Hoodie Punch Fix):

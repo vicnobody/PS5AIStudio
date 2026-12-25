@@ -433,6 +433,7 @@
       return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, elapsed };
     }
 
+    let totalAccRy = 0;
     for (let round = 1; round <= o.maxRounds && elapsed < o.timeoutSec; round++) {
       // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在（遺失後需連續 confirmFrames 幀重新確認）
       let lpRound = getLiveLockpickParams(o);
@@ -579,6 +580,7 @@
         const curRy = Math.sin(angle);
         accRx += curRx * sdt;
         accRy += curRy * sdt;
+        totalAccRy += curRy * sdt;
         yield { rx: curRx, ry: curRy, stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += sdt;
 
@@ -588,12 +590,13 @@
       }
     }
 
-    // Pit Stop 7 Fix (#457): if lockpick timed out after sweeping on foot, lift camera cleanly back to eye-level!
-    if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+    // Pit Stop 34 (#603 Fix A): NEVER blindly slam ry=-0.85 on a level camera (over-pitched 90 deg at ceiling AC vents!).
+    // Only apply a tiny bounded upward nudge (ry=-0.30, <=0.20s) if THIS sweep actually accumulated downward ry (accRy > 0.35)!
+    if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && totalAccRy > 0.35) {
       let rl = 0;
-      while (rl < 0.65) {
+      while (rl < 0.20) {
         if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "in_vehicle")) break;
-        yield { rx: 0, ry: -0.50, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+        yield { rx: 0, ry: -0.30, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
         const rdt = stepDt(ctx.obs);
         rl += rdt;
         elapsed += rdt;

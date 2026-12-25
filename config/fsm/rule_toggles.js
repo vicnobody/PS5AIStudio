@@ -539,14 +539,27 @@
         // Pit Stop 9 + #482 Driving Audit: clear 3D cross-street opening (`feas >= 0.36`) gets dominant GPS authority (>= 0.72)
         wNavEff = Math.max(wNav, 0.72);
       }
+      // Pit Stop 32 (#595 Fix A — c02 0.17 mi `左轉 0 英尺 ↰` & c05 0.15 mi Pay 'n' Spray turn overshoot):
+      // When high-confidence Mint-Cyan GPS commands an active >= 0.42 intersection turn AND front is not wall-blocked
+      // (`uC >= 0.32`) AND turn-side has genuine asphalt (not a zero-asphalt chain-link fence/bush barrier),
+      // guarantee strong turn authority (`wNavEff >= 0.65`) and soften straight-ahead center pull so wide avenues
+      // cannot overpower the narrow Pay 'n' Spray turn!
+      const rawSteerUrgent = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+        ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+        : null;
+      const zeroAsphaltTurnSideUrgent = hasRoad9 && maxTurnSideR < 0.12;
+      if (minimapConf >= 0.45 && rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.42 && uC >= 0.32 && !zeroAsphaltTurnSideUrgent) {
+        wNavEff = Math.max(wNavEff, 0.65);
+      }
       if (Boolean(obs.gpsUturnNeeded) && minimapConf >= 0.35) {
         wNavEff = Math.max(wNavEff, 0.80);
       }
     }
 
-    // Pit Stop 13b (#498 1b): Road-First Adherence Guard!
-    // When `corridorRoad9` sees clear asphalt (`maxRoad >= 0.35`) but our center bin drifted onto grass/shoulder (`R[4] < 0.20`),
-    // cap `wNavEff <= 0.22` so we steer BACK onto the asphalt peak FIRST instead of letting GPS drag us into bushes/utility poles!
+    // Pit Stop 13b (#498 1b) + Pit Stop 36 (#614 c08 wet-asphalt median recovery):
+    // When `corridorRoad9` sees real asphalt right beside us (`maxRoad9 >= 0.25`) while our center bin is riding a
+    // grass palm median / sidewalk (`R[4] < 0.15`, or `R[4] < 0.20 && maxRoad9 >= 0.35`), suppress straight-median
+    // center bias & boost road-recovery weight so the car drops cleanly back onto the asphalt lane first!
     let maxRoad9 = 0.0;
     if (hasRoad9) {
       for (let i = 0; i < 9; i++) {
@@ -556,8 +569,18 @@
         wNavEff = Math.min(wNavEff, 0.22);
       }
     }
+    const medianRoadRecovery = Boolean(hasRoad9 && maxRoad9 >= 0.25 && R[4] < 0.15 && !Boolean(obs.gpsUturnNeeded));
+    if (medianRoadRecovery) {
+      wNavEff = Math.min(wNavEff, 0.18);
+    }
 
     // 4. Score all 9 bins with width-inflated depth safety gate DInfl(i) < minBinClearance => D_eff(i) = 0
+    const sharpGpsKernel = (!medianRoadRecovery && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.42);
+    const wRoadEff = medianRoadRecovery ? Math.max(wRoad, 0.78) : wRoad;
+    const wRoadNoNavEff = medianRoadRecovery ? Math.max(wRoadNoNav, 0.85) : wRoadNoNav;
+    const wCenterEff = medianRoadRecovery ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter);
+    const wCenterNoNavEff = medianRoadRecovery ? (wCenterNoNav * 0.25) : wCenterNoNav;
+    const navSigmaSq2 = sharpGpsKernel ? (2.0 * 0.24 * 0.24) : (2.0 * 0.35 * 0.35);
     const scores = new Array(9);
     let bestIdx = 4;
     let bestScore = -1.0;
@@ -576,11 +599,11 @@
         if (xNav !== null) {
           const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi));
           const dn = xi - xNav;
-          const ni = Math.exp(-(dn * dn) / (2.0 * 0.35 * 0.35));
-          sc = dEff * (wRoad * R[i] + wNavEff * ni + wCenter * ci);
+          const ni = Math.exp(-(dn * dn) / navSigmaSq2);
+          sc = dEff * (wRoadEff * R[i] + wNavEff * ni + wCenterEff * ci);
         } else {
           const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi - 0.08));
-          sc = dEff * (wRoadNoNav * R[i] + wCenterNoNav * ci);
+          sc = dEff * (wRoadNoNavEff * R[i] + wCenterNoNavEff * ci);
         }
       }
       scores[i] = sc;
@@ -635,20 +658,22 @@
       r2 = Math.min(r2, 0.45);
     }
 
-    // Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp-Intersection Apex Grip Control!
-    // Scrubs high entry speed before a 90-deg Mint-Cyan GPS turn (`minimapGpsConf >= 0.45 && |navSteer| >= 0.60`)
-    // via light trail-brake (`egoSpeed >= 0.38`) and mid-speed apex throttle cap (`0.25 <= egoSpeed < 0.38`)
-    // so the car carves into the Pay 'n' Spray side street without fishtailing 180 degrees!
+    // Pit Stop 24 (#558) + Pit Stop 32 (#595 Fix A): Sharp-Intersection Apex Grip Control!
+    // Scrubs high entry speed before a 90-deg Mint-Cyan GPS turn (`minimapGpsConf >= 0.45 && |navSteer| >= 0.42`)
+    // via trail-brake (`egoSpeed >= 0.38` -> r2=0, l2=0.28) and mid-speed apex trail-brake + throttle cap
+    // (`0.25 <= egoSpeed < 0.38` -> r2<=0.28, l2=0.25) so the car carves cleanly into narrow Pay 'n' Spray entrances
+    // without overshooting or curb-bouncing, while keeping full low-speed exit/stuck throttle at egoSpeed < 0.25!
     let l2 = 0;
     const rawMinimapSteer = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
       : null;
-    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.60) {
+    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.42) {
       if (egoSpeed >= 0.38) {
         r2 = 0.0;
         l2 = 0.28;
       } else if (egoSpeed >= 0.25) {
-        r2 = Math.min(r2, 0.34);
+        r2 = Math.min(r2, 0.28);
+        l2 = 0.25;
       }
     }
 

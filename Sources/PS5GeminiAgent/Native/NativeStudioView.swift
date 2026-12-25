@@ -35,15 +35,24 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
 
         model.refreshAvailableLocalMetaVLMs()
         model.connect()
-        // Show main window when the App is launched; closing the window (`×` / Cmd+W) destroys the window
-        // while keeping PS5 streaming + Web API (:8766/:8767) running in the menu bar (`🎮 PS5`).
-        showMainWindow()
+        // Show main window when the App is launched unless `PS5_HEADLESS=1` is set; closing the window (`×` / Cmd+W)
+        // destroys the window while keeping PS5 streaming + Web API (:8766/:8767) running in the menu bar (`🎮 PS5`).
+        let headlessEnv = ProcessInfo.processInfo.environment["PS5_HEADLESS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let startHeadless = (headlessEnv == "1" || headlessEnv == "true" || headlessEnv == "yes")
+        if !startHeadless {
+            showMainWindow()
+        } else {
+            model.isNativeWindowVisible = false
+        }
         app.run()
     }
 
     // MARK: - Headless Menu-Bar Lifecycle (Closing debug window tears down SwiftUI completely; keeps PS5 + Web API alive!)
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        model.isNativeWindowVisible = false
         sender.contentViewController = nil
         sender.orderOut(nil)
         if self.window === sender {
@@ -120,6 +129,7 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
             win.backgroundColor = NSColor(red: 0.043, green: 0.059, blue: 0.090, alpha: 1.0)
             self.window = win
         }
+        model.isNativeWindowVisible = true
         NSApplication.shared.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -157,6 +167,59 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
 
         app.mainMenu = mainMenu
         app.windowsMenu = windowMenu
+    }
+}
+
+/// Pure-SwiftUI segmented picker replacing `.pickerStyle(.segmented)` (`NSSegmentedControl` / `SystemSegmentedControl`)
+/// to avoid the macOS 26 (Tahoe) `ObservationRegistrar` leak (`+14.7 MB/min` MALLOC_SMALL & O(N) Thread-0 layout stall).
+struct ZeroLeakSegmentedPicker<SelectionValue: Hashable>: View {
+    struct Option: Identifiable {
+        let value: SelectionValue
+        let label: String
+        var id: SelectionValue { value }
+    }
+
+    @Binding var selection: SelectionValue
+    let options: [Option]
+    var accent: Color = .cyan
+    var fontSize: CGFloat = 10.5
+    var verticalPadding: CGFloat = 3.5
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options) { opt in
+                let isSelected = (selection == opt.value)
+                Button {
+                    if selection != opt.value {
+                        selection = opt.value
+                    }
+                } label: {
+                    Text(opt.label)
+                        .font(.system(size: fontSize, weight: isSelected ? .bold : .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, verticalPadding)
+                        .padding(.horizontal, 6)
+                        .background(isSelected ? accent.opacity(0.30) : Color.clear)
+                        .foregroundColor(isSelected ? .white : .white.opacity(0.74))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(isSelected ? accent.opacity(0.78) : Color.clear, lineWidth: 0.9)
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(Color.white.opacity(0.07))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color.white.opacity(0.12), lineWidth: 0.7)
+        )
     }
 }
 
@@ -522,11 +585,16 @@ public struct NativeStudioView: View {
                 .controlSize(.small)
             }
 
-            Picker("", selection: $studioMode) {
-                Text("🧠 V3 世界模型").tag(0)
-                Text("🎬 訓練錄影").tag(1)
-            }
-            .pickerStyle(.segmented)
+            ZeroLeakSegmentedPicker(
+                selection: $studioMode,
+                options: [
+                    .init(value: 0, label: "🧠 V3 世界模型"),
+                    .init(value: 1, label: "🎬 訓練錄影")
+                ],
+                accent: .blue,
+                fontSize: 10.5,
+                verticalPadding: 3.5
+            )
             .frame(width: 220)
         }
         .padding(.horizontal, 12)
@@ -785,16 +853,20 @@ public struct NativeStudioView: View {
                             .font(.system(size: 11.5))
                             .onSubmit { model.savePendingRecording() }
 
-                        Picker("", selection: $model.pendingCategoryDraft) {
-                            Text("🚗車").tag("driving")
-                            Text("🚶步").tag("on_foot")
-                            Text("🔓鎖").tag("cracking")
-                            Text("🚁飛").tag("flying")
-                            Text("⚔️戰").tag("combat")
-                            Text("🎮綜").tag("general")
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
+                        ZeroLeakSegmentedPicker(
+                            selection: $model.pendingCategoryDraft,
+                            options: [
+                                .init(value: "driving", label: "🚗車"),
+                                .init(value: "on_foot", label: "🚶步"),
+                                .init(value: "cracking", label: "🔓鎖"),
+                                .init(value: "flying", label: "🚁飛"),
+                                .init(value: "combat", label: "⚔️戰"),
+                                .init(value: "general", label: "🎮綜")
+                            ],
+                            accent: .green,
+                            fontSize: 9.5,
+                            verticalPadding: 3.0
+                        )
 
                         HStack(spacing: 8) {
                             Button(action: { model.savePendingRecording() }) {

@@ -569,6 +569,7 @@
       dropoutCount: 0,
       dipStreak: 0,
     };
+    let courtyardNoRoadSec = 0.0;
 
     let totalElapsed = 0.0;
     let acquireSec = 0.0;
@@ -649,6 +650,15 @@
         return "cv_door_prompt_sig";
       }
 
+      // Pit Stop 33 (#599 Fix A.2 — c04 empty-brick-sidewalk phantom dock guard):
+      // When live vehicle segmentation confirms ZERO car in frame (`vehFrac < 0.05 && lowerVeh < 0.05`)
+      // AND there is NO live door prompt (`qteCls !== 1` and CV door prompt not matched) AND no live bbox on this tick,
+      // STRICTLY REFUSE to enter `dock_at_door` — stay in `acquire_target` / walk toward road asphalt!
+      if (hasExplicitVehSeg && vehFrac < 0.05 && lowerVeh < 0.05 && Number(obs && obs.qteCls) !== 1 && lastDoorSigScore < o.doorPromptThresh && !snapVehNow) {
+        closeContactStreakSec = 0.0;
+        return null;
+      }
+
       // Mid-Run Hotfix #2 (Epoch 7 live_t6m30.jpg): standing parallel beside a car's driver door fills the lower-center
       // (`lowerVeh >= 0.35 && vehFrac >= 0.14`) while `upperHoodLCR` looks past the roof at 0.52..0.85 -> allow immediate dock!
       // Pit Stop 7 (#457) + Epoch 11 Mid-Run Hotfix #1: honor `suppressFlankingDockSec` (e.g. 7.0s) across ALL semantic/bbox
@@ -670,7 +680,7 @@
         !hasExplicitVehSeg ||
         vehFrac >= 0.06 ||
         lowerVeh >= 0.06 ||
-        (track.source === "nearest_veh" && track.peakConf >= o.acquireConfMin);
+        Boolean(snapVehNow && snapVehNow.area >= 0.04 && snapVehNow.conf >= o.acquireConfMin);
       const boxClose =
         allowCloseContact &&
         boxVehSupported &&
@@ -796,6 +806,27 @@
         }
 
         const guide = computeCorridorSearchGuidance(corridor, sweepDir);
+        // Pit Stop 34 (#603 Fix B — pedestrian mall / courtyard anti-orbiting):
+        // When live sensors confirm ZERO cars (`vehFrac < 0.02`) AND ZERO asphalt road (`maxRoad9 < 0.12`)
+        // for >= 6.0s inside acquire_target, stop spinning rx=±0.42 in tight circles and walk straight down
+        // the deepest open horizon depth bin until road/cars appear!
+        const acqVehCheck = (obs && obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0) ? Number(obs.vehFrac) : -1.0;
+        const r9Check = Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+        let maxRCheck = -1.0;
+        if (r9Check) {
+          maxRCheck = 0.0;
+          for (let ri = 0; ri < 9; ri++) {
+            const rv = Number(r9Check[ri]) || 0.0;
+            if (rv > maxRCheck) maxRCheck = rv;
+          }
+        }
+        const inZeroCarCourtyard = acqVehCheck >= 0 && acqVehCheck < 0.02 && maxRCheck >= 0 && maxRCheck < 0.12;
+        if (inZeroCarCourtyard) {
+          courtyardNoRoadSec += dtProbe;
+        } else if (acqVehCheck >= 0.05 || maxRCheck >= 0.22) {
+          courtyardNoRoadSec = 0.0;
+        }
+
         if (sweepPhaseSec >= o.sweepHalfPeriodSec) {
           sweepDir = -sweepDir;
           sweepPhaseSec = 0.0;
@@ -810,10 +841,26 @@
         let walkLy;
         let walkLx;
         let outRx = smoothPanRx;
+        let outButtons = [];
+        let outTag = "pos:lock_acquire_target";
         if (acquireUnstickLeftSec > 0.0) {
           walkLx = round4(clamp(sweepDir * 0.75, -0.80, 0.80));
           walkLy = 0.55; // step back & pivot away from wall/pillar
           outRx = round4(clamp(sweepDir * 0.42, -0.44, 0.44));
+        } else if (courtyardNoRoadSec >= 6.0 && guide.centerClear) {
+          // Deepest-corridor straight breakout out of pedestrian mall / courtyard (zero radar oscillation!)
+          let deepIdx = 4;
+          let deepVal = -1.0;
+          for (let di = 0; di < 9; di++) {
+            const dv = corridor.D[di];
+            if (dv > deepVal) { deepVal = dv; deepIdx = di; }
+          }
+          const xDeep = CORRIDOR_X[deepIdx];
+          walkLy = -0.95;
+          walkLx = round4(clamp(xDeep * 0.70, -0.75, 0.75));
+          outRx = round4(clamp(xDeep * 0.32, -0.35, 0.35));
+          outButtons = ["cross"];
+          outTag = "pos:courtyard_exit_sprint";
         } else if (guide.centerClear) {
           walkLy = o.acquireWalkLy;
           walkLx = round4(clamp(guide.xStar * 0.55, -0.45, 0.45));
@@ -835,9 +882,9 @@
           ry: 0,
           r2: 0,
           l2: 0,
-          buttons: [],
+          buttons: outButtons,
           stage: "on_foot",
-          tag: "pos:lock_acquire_target",
+          tag: outTag,
         };
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;

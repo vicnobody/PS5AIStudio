@@ -57,11 +57,16 @@ public struct WorldModelV3DashboardView: View {
         VStack(spacing: 0) {
             // 2-Tab Cockpit Switcher + 1-Click Wide / Full-Screen Call Graph Debug Controls
             HStack(spacing: 6) {
-                Picker("", selection: activeTabBinding) {
-                    Text("📊 模型輸出").tag(0)
-                    Text("🌳 決策與意圖").tag(1)
-                }
-                .pickerStyle(.segmented)
+                ZeroLeakSegmentedPicker(
+                    selection: activeTabBinding,
+                    options: [
+                        .init(value: 0, label: "📊 模型輸出"),
+                        .init(value: 1, label: "🌳 決策與意圖")
+                    ],
+                    accent: .cyan,
+                    fontSize: 10.5,
+                    verticalPadding: 3.5
+                )
 
                 if curTab == 1 {
                     Button {
