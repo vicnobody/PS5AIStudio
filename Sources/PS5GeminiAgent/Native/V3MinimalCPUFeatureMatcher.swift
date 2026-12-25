@@ -1000,12 +1000,28 @@ public final class V3MinimalFSMController {
     private var _previousEntrySkill: String? = nil
     private var _hasPreviousScript: Bool = false
     private var _hasCurrentScript: Bool = false
+    private var _loadedFromDefaultBundle: Bool = false
     private var _stepCount: Int = 0
     private var _lastResult: MinimalStepResult? = nil
     private var _lastError: String? = nil
     private var _lastLoadedAt: Double = 0
     private var _lastStepMs: Double = 0
     private var _lastStepAt: Double = 0
+    private var _overridesDict: [String: Any] = [:]
+    private var _overridesLoaded: Bool = false
+    private var _overridesPath: String = ""
+    private var _lastOverridesUpdatedAt: Double = 0
+
+    /// Dependency-ordered Slot 2 Skill FSM bundle in `<projectDir>/config/fsm/`.
+    public static let defaultBundleFiles: [String] = [
+        "rule_toggles.js",
+        "qte_lockpick.js",
+        "qte_mash_square.js",
+        "qte_prompt_guard.js",
+        "steal_car.js",
+        "opt_a_toggle_shield.js",
+        "steal_and_sell_car.js"
+    ]
 
     /// Embedded read-only fallback copy of `config/fsm/static_guards.js` (K2–K5 + 30s single-state hard cap).
     private static let fallbackStaticGuardsJS = """
@@ -1056,23 +1072,167 @@ public final class V3MinimalFSMController {
 
     public init() {}
 
-    /// Initializes Slot 1 (`static_guards.js`) once at startup (immutable via hot-reload API).
+    /// Initializes Slot 1 (`static_guards.js`) once at startup (immutable via hot-reload API)
+    /// and auto-loads `config/fsm/fsm_node_overrides.json` if present on disk.
     public func ensureInitialized(projectDir: String) {
+        let didInit: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard host == nil else { return false }
+
+            let guardsURL = URL(fileURLWithPath: projectDir)
+                .appendingPathComponent("config/fsm/static_guards.js")
+            if let diskSource = try? String(contentsOf: guardsURL, encoding: .utf8), !diskSource.isEmpty {
+                staticGuardsPath = guardsURL.path
+                staticGuardsLoadedFromDisk = true
+                host = V3MinimalFSMHost(staticGuardsSource: diskSource, matcher: matcher)
+            } else {
+                staticGuardsPath = "embedded_fallback"
+                staticGuardsLoadedFromDisk = false
+                host = V3MinimalFSMHost(staticGuardsSource: Self.fallbackStaticGuardsJS, matcher: matcher)
+            }
+            return true
+        }()
+        if didInit {
+            autoLoadOverridesIfPresent(projectDir: URL(fileURLWithPath: projectDir), onlyIfNotLoaded: true)
+        }
+    }
+
+    private static func overridesFileURL(projectDir: URL) -> URL {
+        projectDir
+            .appendingPathComponent("config/fsm", isDirectory: true)
+            .appendingPathComponent("fsm_node_overrides.json")
+    }
+
+    /// Recursively checks that a JSON candidate contains only finite numbers and JSON-serializable containers.
+    private static func containsNonFiniteNumber(_ value: Any) -> Bool {
+        if let d = value as? Double { return !d.isFinite }
+        if let f = value as? Float { return !f.isFinite }
+        if let n = value as? NSNumber {
+            // Skip booleans; inspect floating-point finiteness
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return false }
+            return !n.doubleValue.isFinite
+        }
+        if let dict = value as? [String: Any] {
+            for (_, v) in dict {
+                if containsNonFiniteNumber(v) { return true }
+            }
+            return false
+        }
+        if let arr = value as? [Any] {
+            for v in arr {
+                if containsNonFiniteNumber(v) { return true }
+            }
+            return false
+        }
+        return false
+    }
+
+    /// Loads `<projectDir>/config/fsm/fsm_node_overrides.json` into memory & `host.setOverridesJSON(...)` when present.
+    private func autoLoadOverridesIfPresent(projectDir: URL, onlyIfNotLoaded: Bool) {
+        let fileURL = Self.overridesFileURL(projectDir: projectDir)
+        let shouldRead: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            if onlyIfNotLoaded && _overridesLoaded {
+                return false
+            }
+            // If overrides were already applied to a different path, don't clobber unless reading same path or unloaded
+            if _overridesLoaded && !_overridesPath.isEmpty && _overridesPath != fileURL.path {
+                return false
+            }
+            return true
+        }()
+        guard shouldRead,
+              FileManager.default.fileExists(atPath: fileURL.path),
+              let data = try? Data(contentsOf: fileURL),
+              let parsed = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let h: V3MinimalFSMHost? = {
+            lock.lock()
+            defer { lock.unlock() }
+            _overridesDict = parsed
+            _overridesLoaded = true
+            _overridesPath = fileURL.path
+            return host
+        }()
+        _ = h?.setOverridesJSON(jsonStr)
+    }
+
+    /// Returns the current overrides dictionary, loading `<projectDir>/config/fsm/fsm_node_overrides.json`
+    /// from disk if not yet loaded.
+    public func currentOverridesDictionary(projectDir: URL) -> [String: Any] {
+        ensureInitialized(projectDir: projectDir.path)
+        autoLoadOverridesIfPresent(projectDir: projectDir, onlyIfNotLoaded: true)
         lock.lock()
         defer { lock.unlock() }
-        guard host == nil else { return }
+        return _overridesDict
+    }
 
-        let guardsURL = URL(fileURLWithPath: projectDir)
-            .appendingPathComponent("config/fsm/static_guards.js")
-        if let diskSource = try? String(contentsOf: guardsURL, encoding: .utf8), !diskSource.isEmpty {
-            staticGuardsPath = guardsURL.path
-            staticGuardsLoadedFromDisk = true
-            host = V3MinimalFSMHost(staticGuardsSource: diskSource, matcher: matcher)
-        } else {
-            staticGuardsPath = "embedded_fallback"
-            staticGuardsLoadedFromDisk = false
-            host = V3MinimalFSMHost(staticGuardsSource: Self.fallbackStaticGuardsJS, matcher: matcher)
+    /// Convenience String-path overload for `currentOverridesDictionary(projectDir:)`.
+    public func currentOverridesDictionary(projectDir: String) -> [String: Any] {
+        currentOverridesDictionary(projectDir: URL(fileURLWithPath: projectDir))
+    }
+
+    /// Validates, persists pretty-printed JSON to `<projectDir>/config/fsm/fsm_node_overrides.json`,
+    /// and immediately injects `globalThis.__FSM_OVERRIDES__` into the live `JSContext` without resetting the running skill.
+    @discardableResult
+    public func applyOverrides(
+        _ overrides: [String: Any],
+        projectDir: URL
+    ) -> (ok: Bool, error: String?, overrides: [String: Any]) {
+        guard !Self.containsNonFiniteNumber(overrides),
+              JSONSerialization.isValidJSONObject(overrides) else {
+            return (false, "Overrides dictionary is not valid JSON (contains non-serializable or non-finite values)", [:])
         }
+        let jsonData: Data
+        do {
+            jsonData = try JSONSerialization.data(withJSONObject: overrides, options: [.prettyPrinted, .sortedKeys])
+        } catch {
+            return (false, "Failed to serialize overrides JSON: \(error.localizedDescription)", [:])
+        }
+        guard let jsonString = String(data: jsonData, encoding: .utf8) else {
+            return (false, "Failed to UTF-8 encode overrides JSON", [:])
+        }
+
+        ensureInitialized(projectDir: projectDir.path)
+
+        let fileURL = Self.overridesFileURL(projectDir: projectDir)
+        let dirURL = fileURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            try jsonData.write(to: fileURL, options: .atomic)
+        } catch {
+            return (false, "Failed to persist overrides to \(fileURL.path): \(error.localizedDescription)", [:])
+        }
+
+        let h: V3MinimalFSMHost? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return host
+        }()
+        if let h, !h.setOverridesJSON(jsonString) {
+            return (false, "Failed to inject overrides into active JSContext", [:])
+        }
+
+        lock.lock()
+        _overridesDict = overrides
+        _overridesLoaded = true
+        _overridesPath = fileURL.path
+        _lastOverridesUpdatedAt = Date().timeIntervalSince1970
+        lock.unlock()
+        return (true, nil, overrides)
+    }
+
+    /// Convenience String-path overload for `applyOverrides(_:projectDir:)`.
+    @discardableResult
+    public func applyOverrides(
+        _ overrides: [String: Any],
+        projectDir: String
+    ) -> (ok: Bool, error: String?, overrides: [String: Any]) {
+        applyOverrides(overrides, projectDir: URL(fileURLWithPath: projectDir))
     }
 
     public var isActive: Bool {
@@ -1093,6 +1253,139 @@ public final class V3MinimalFSMController {
         return _entrySkill
     }
 
+    public var hasCurrentScript: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _hasCurrentScript
+    }
+
+    public var isDefaultBundleLoaded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadedFromDefaultBundle
+    }
+
+    public var registeredSkills: [String] {
+        lock.lock()
+        let h = host
+        lock.unlock()
+        return h?.registeredSkills ?? []
+    }
+
+    public var activeCallStack: [String] {
+        lock.lock()
+        let active = _isActive
+        let h = host
+        lock.unlock()
+        return active ? (h?.activeCallStack ?? []) : []
+    }
+
+    /// Loads and activates the dependency-ordered JS Skill FSM bundle from `<projectDir>/config/fsm/`.
+    /// Missing optional files are skipped gracefully; fails only if `entrySkill` is not registered or JS evaluation fails.
+    @discardableResult
+    public func loadDefaultBundle(
+        projectDir: URL,
+        entrySkill: String = "main_loop",
+        dryRun: Bool = false
+    ) -> (ok: Bool, error: String?) {
+        ensureInitialized(projectDir: projectDir.path)
+        autoLoadOverridesIfPresent(projectDir: projectDir, onlyIfNotLoaded: false)
+        let fsmDir = projectDir.appendingPathComponent("config/fsm", isDirectory: true)
+        var scripts: [String] = []
+        for filename in Self.defaultBundleFiles {
+            let fileURL = fsmDir.appendingPathComponent(filename)
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { continue }
+            if let src = try? String(contentsOf: fileURL, encoding: .utf8), !src.isEmpty {
+                scripts.append("// --- \(filename) ---\n" + src)
+            }
+        }
+        if scripts.isEmpty {
+            let msg = "No default FSM scripts found in \(fsmDir.path); entry skill '\(entrySkill)' not registered"
+            lock.lock()
+            _lastError = msg
+            lock.unlock()
+            return (false, msg)
+        }
+        let primaryResult = hotReload(
+            projectDir: projectDir.path,
+            taskScripts: scripts,
+            entrySkill: entrySkill,
+            entryCfg: [:],
+            activate: true,
+            dryRun: dryRun
+        )
+        let result: Result<Void, Error>
+        if case .failure(let err) = primaryResult,
+           entrySkill == "main_loop",
+           err.localizedDescription.contains("Entry skill not found") {
+            // Backward-compatible fallback if an older bundle does not yet register `main_loop`
+            result = hotReload(
+                projectDir: projectDir.path,
+                taskScripts: scripts,
+                entrySkill: "steal_and_sell_car",
+                entryCfg: [:],
+                activate: true,
+                dryRun: dryRun
+            )
+        } else {
+            result = primaryResult
+        }
+        switch result {
+        case .success:
+            lock.lock()
+            _loadedFromDefaultBundle = true
+            lock.unlock()
+            return (true, nil)
+        case .failure(let err):
+            return (false, err.localizedDescription)
+        }
+    }
+
+    /// Convenience String-path overload for `loadDefaultBundle(projectDir:entrySkill:dryRun:)`.
+    @discardableResult
+    public func loadDefaultBundle(
+        projectDir: String,
+        entrySkill: String = "main_loop",
+        dryRun: Bool = false
+    ) -> (ok: Bool, error: String?) {
+        loadDefaultBundle(projectDir: URL(fileURLWithPath: projectDir), entrySkill: entrySkill, dryRun: dryRun)
+    }
+
+    /// Re-initializes and activates the currently loaded Slot 2 script (e.g., custom script loaded via `/api/v3/fsm/load` or after `stop()`).
+    @discardableResult
+    public func activateCurrentScript(
+        entrySkill: String? = nil,
+        entryCfg: [String: Any] = [:],
+        dryRun: Bool? = nil
+    ) -> (ok: Bool, error: String?) {
+        lock.lock()
+        guard let h = host, _hasCurrentScript else {
+            lock.unlock()
+            return (false, "No current script loaded")
+        }
+        let targetSkill = (entrySkill?.isEmpty == false) ? entrySkill! : _entrySkill
+        let nextDryRun = dryRun ?? _isDryRun
+        lock.unlock()
+
+        let result = h.restartCurrent(entrySkill: targetSkill, entryCfg: entryCfg)
+        lock.lock()
+        defer { lock.unlock() }
+        switch result {
+        case .success:
+            _entrySkill = targetSkill
+            _isActive = true
+            _isDryRun = nextDryRun
+            _stepCount = 0
+            _lastResult = nil
+            _lastError = nil
+            _lastLoadedAt = Date().timeIntervalSince1970
+            return (true, nil)
+        case .failure(let err):
+            _lastError = err.localizedDescription
+            return (false, err.localizedDescription)
+        }
+    }
+
     public func hotReload(
         projectDir: String,
         taskScripts: [String],
@@ -1102,6 +1395,7 @@ public final class V3MinimalFSMController {
         dryRun: Bool = false
     ) -> Result<Void, Error> {
         ensureInitialized(projectDir: projectDir)
+        autoLoadOverridesIfPresent(projectDir: URL(fileURLWithPath: projectDir), onlyIfNotLoaded: false)
         lock.lock()
         guard let h = host else {
             lock.unlock()
@@ -1110,6 +1404,9 @@ public final class V3MinimalFSMController {
         lock.unlock()
 
         let result = h.hotReload(taskScripts: taskScripts, entrySkill: entrySkill, entryCfg: entryCfg)
+        if case .success = result, !activate {
+            h.stop()
+        }
         lock.lock()
         defer { lock.unlock() }
         switch result {
@@ -1119,6 +1416,7 @@ public final class V3MinimalFSMController {
                 _hasPreviousScript = true
             }
             _hasCurrentScript = true
+            _loadedFromDefaultBundle = false
             _entrySkill = entrySkill
             _isActive = activate
             _isDryRun = dryRun
@@ -1143,11 +1441,15 @@ public final class V3MinimalFSMController {
         lock.unlock()
 
         let result = h.rollback(entrySkill: targetSkill)
+        if case .success = result, !activate {
+            h.stop()
+        }
         lock.lock()
         defer { lock.unlock() }
         switch result {
         case .success:
             _entrySkill = targetSkill
+            _loadedFromDefaultBundle = false
             _isActive = activate
             _stepCount = 0
             _lastResult = nil
@@ -1161,9 +1463,11 @@ public final class V3MinimalFSMController {
 
     public func stop() {
         lock.lock()
+        let h = host
         _isActive = false
         _isDryRun = false
         lock.unlock()
+        h?.stop()
     }
 
     public func step(obs: MinimalObs) -> MinimalStepResult? {
@@ -1197,11 +1501,12 @@ public final class V3MinimalFSMController {
 
     public func statusDictionary() -> [String: Any] {
         lock.lock()
-        defer { lock.unlock() }
+        let h = host
+        let activeSnapshot = _isActive
         let matchDiag = matcher.lastDetail
         var dict: [String: Any] = [
-            "initialized": host != nil,
-            "active": _isActive,
+            "initialized": h != nil,
+            "active": activeSnapshot,
             "dryRun": _isDryRun,
             "entrySkill": _entrySkill,
             "hasCurrentScript": _hasCurrentScript,
@@ -1212,6 +1517,10 @@ public final class V3MinimalFSMController {
             "lastStepMs": (_lastStepMs * 1000).rounded() / 1000,
             "lastLoadedAt": _lastLoadedAt,
             "lastStepAt": _lastStepAt,
+            "overridesLoaded": _overridesLoaded,
+            "overridesUpdatedAt": _lastOverridesUpdatedAt,
+            "overridesNodeCount": (_overridesDict["nodeParams"] as? [String: Any])?.count ?? 0,
+            "overridesCustomConditionCount": (_overridesDict["customConditions"] as? [Any])?.count ?? 0,
             "lastMatch": matchDiag.toDictionary()
         ]
         if let err = _lastError {
@@ -1240,6 +1549,10 @@ public final class V3MinimalFSMController {
             dict["taskDone"] = false
             dict["guardFlags"] = [:]
         }
+        lock.unlock()
+
+        dict["registeredSkills"] = h?.registeredSkills ?? []
+        dict["activeCallStack"] = activeSnapshot ? (h?.activeCallStack ?? []) : []
         return dict
     }
 }

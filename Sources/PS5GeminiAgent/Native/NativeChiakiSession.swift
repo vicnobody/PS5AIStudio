@@ -55,6 +55,7 @@ public final class NativePS5StudioModel: ObservableObject {
     let resourceSampler = SystemResourceSampler()
     public let worldModelV3 = WorldModelV3Pipeline()
     public let minimalFSM = V3MinimalFSMController()
+    public let slidingWindowBuffer = V3SlidingWindowBuffer()
     public let liveClipRecorder = V3LiveClipRecorder()
     private let datasetRecorder = TrainingDatasetRecorder()
     private var lanServer: NativeLANWebServer?
@@ -126,6 +127,9 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var v3VLMAssistInFlight: Bool = false
     @Published public var v3LiveOCRLines: [String] = []
     @Published public var v3LiveOCRQTEType: String = "none"
+    @Published public var autoStartMinimalFSM: Bool = true
+    @Published public var legacyRuleBasedEnabled: Bool = false
+    @Published public var defaultMinimalFSMEntrySkill: String = "main_loop"
 
     // MARK: - On-Demand Local MLX VLM & Map Menu Searcher
 
@@ -206,6 +210,16 @@ public final class NativePS5StudioModel: ObservableObject {
     private var autoRecenterR3Until: TimeInterval = 0
 
     private var minimalFSMLastTickTs: TimeInterval = 0
+    private var minimalFSMAutoRestartPendingAtTs: TimeInterval = 0
+    private var minimalFSMAutoRestartCount: Int = 0
+    private var slidingWindowLastTelemetryAt: TimeInterval = 0
+    private var slidingWindowLastFrameAt: TimeInterval = 0
+    private var slidingWindowLastFrameID: ObjectIdentifier? = nil
+    private final class SlidingWindowFrameGate: @unchecked Sendable {
+        let lock = NSLock()
+        var inFlight: Bool = false
+    }
+    private let slidingWindowFrameGate = SlidingWindowFrameGate()
     private var v3LastUISyncAt: TimeInterval = 0
     private var v3PrevS1WasInVehicle: Bool = false
     private var v3LastAutoR3RecenterAt: TimeInterval = 0
@@ -622,6 +636,50 @@ public final class NativePS5StudioModel: ObservableObject {
         attachV3H264FrameHandler(force: true)
         startV3LightweightCPUTextLoop()
 
+        if autoStartMinimalFSM && !minimalFSM.isActive {
+            let projDir = resolvedProjectDir()
+            minimalFSM.ensureInitialized(projectDir: projDir)
+            minimalFSMLastTickTs = 0
+            minimalFSMAutoRestartPendingAtTs = 0
+            minimalFSMAutoRestartCount = 0
+            let trimmedEntry = defaultMinimalFSMEntrySkill.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entrySkill = trimmedEntry.isEmpty ? "main_loop" : trimmedEntry
+
+            let autoRes: (ok: Bool, error: String?)
+            let autoModeLabel: String
+            if minimalFSM.hasCurrentScript && (!minimalFSM.isDefaultBundleLoaded || minimalFSM.currentEntrySkill == entrySkill) {
+                let reactivated = minimalFSM.activateCurrentScript()
+                if reactivated.ok {
+                    autoRes = reactivated
+                    autoModeLabel = "已重新啟用已載入腳本"
+                } else {
+                    autoRes = minimalFSM.loadDefaultBundle(
+                        projectDir: URL(fileURLWithPath: projDir),
+                        entrySkill: entrySkill
+                    )
+                    autoModeLabel = "載入預設 SF Bundle"
+                }
+            } else {
+                autoRes = minimalFSM.loadDefaultBundle(
+                    projectDir: URL(fileURLWithPath: projDir),
+                    entrySkill: entrySkill
+                )
+                autoModeLabel = "載入預設 SF Bundle"
+            }
+
+            if autoRes.ok {
+                appendTimeline(
+                    source: "⚡ MinimalFSM 自動啟動",
+                    detail: "\(autoModeLabel) • entry=\(minimalFSM.currentEntrySkill) • skills=\(minimalFSM.registeredSkills.count) • stack=\(minimalFSM.activeCallStack.joined(separator: "→"))"
+                )
+            } else {
+                appendTimeline(
+                    source: "⚠️ MinimalFSM 啟動失敗",
+                    detail: "entry=\(entrySkill) • \(autoRes.error ?? "unknown")（退回 V3 內建引擎）"
+                )
+            }
+        }
+
         if v3PausePlanEnabled && !skipPauseToPlan && worldModelV3.vlmAssistEnabled && !worldModelV3.vlmMapAndSellOnly {
             let prompt = v3PausePlanGoalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? v3GoalText
@@ -642,6 +700,10 @@ public final class NativePS5StudioModel: ObservableObject {
 
     public func stopAI(cancelMapSearch: Bool = true) {
         isAIRunning = false
+        minimalFSM.stop()
+        minimalFSMLastTickTs = 0
+        minimalFSMAutoRestartPendingAtTs = 0
+        minimalFSMAutoRestartCount = 0
         v3PausePlanTask?.cancel()
         v3PausePlanTask = nil
         v3PausePlanPhase = .idle
@@ -1345,6 +1407,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
                 let cachedOut = worldModelV3.latestOutput
                 latestV3Out = cachedOut
+                let allowLegacyRuleBasedOutput = !autoStartMinimalFSM || legacyRuleBasedEnabled
 
                 if isLiveControl && !passivePreviewOnly && minimalFSM.isActive {
                     let dtNow: Double = {
@@ -1363,6 +1426,14 @@ public final class NativePS5StudioModel: ObservableObject {
                         tag: cachedOut.fsmOverride
                     )
                     let resolvedModelVersion = !cachedOut.modelVersion.isEmpty ? cachedOut.modelVersion : worldModelV3.modelVersionTag
+                    let qteClsInt: Int = {
+                        switch cachedOut.s1.qte {
+                        case .none: return 0
+                        case .doorPrompt: return 1
+                        case .lockpickHotwire: return 2
+                        case .menuConfirm: return 3
+                        }
+                    }()
                     let obs = MinimalObs(
                         s1: cachedOut.s1.state.rawValue,
                         motion: cachedOut.s1.motionEma,
@@ -1384,6 +1455,15 @@ public final class NativePS5StudioModel: ObservableObject {
                         depthCue6: cachedOut.depthCue6,
                         flowMagMean: cachedOut.flowMagMean,
                         modelVersion: resolvedModelVersion,
+                        qteCls: qteClsInt,
+                        corridorDepth9: cachedOut.s1.corridorDepth9,
+                        corridorRoad9: cachedOut.s1.corridorRoad9,
+                        roadCenterX: cachedOut.s1.roadCenterX,
+                        roadFrac: cachedOut.s1.roadFrac,
+                        gpsDetected: cachedOut.s1.hasGpsAux || cachedOut.s1.minimapGpsConf >= 0.35,
+                        navSteerAux: cachedOut.s1.navSteerAux,
+                        minimapNavSteer: cachedOut.s1.minimapNavSteer,
+                        minimapGpsConf: cachedOut.s1.minimapGpsConf,
                         mlAct: mlAct,
                         rawFrame: pbNow
                     )
@@ -1396,13 +1476,25 @@ public final class NativePS5StudioModel: ObservableObject {
                             if fsmRes.emergencyStop {
                                 lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
                                 minimalFSMLastTickTs = 0
+                                minimalFSMAutoRestartPendingAtTs = 0
                                 currentDecisionSource = "🛑 MinimalFSM 急停：\(fsmRes.stopReason ?? "guard")"
                                 appendTimeline(source: "🛑 MinimalFSM", detail: "觸發靜態守護急停：\(fsmRes.stopReason ?? "unknown")")
                             } else if fsmRes.taskDone {
                                 lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
                                 minimalFSMLastTickTs = 0
-                                currentDecisionSource = "✅ MinimalFSM 完成 [\(minimalFSM.currentEntrySkill)]"
-                                appendTimeline(source: "✅ MinimalFSM", detail: "動態腳本完成：\(minimalFSM.currentEntrySkill)")
+                                if isAIRunning && autoStartMinimalFSM && !liveClipRecorder.currentStepMode {
+                                    minimalFSMAutoRestartCount += 1
+                                    minimalFSMAutoRestartPendingAtTs = nowTs + 0.35
+                                    currentDecisionSource = "🔄 MinimalFSM 週期完成，0.35s 後自動重啟 [\(minimalFSM.currentEntrySkill)]"
+                                    appendTimeline(
+                                        source: "🔄 MinimalFSM 自動重啟排程",
+                                        detail: "動態腳本完成 [\(minimalFSM.currentEntrySkill)]（第 \(minimalFSMAutoRestartCount) 次週期），冷卻 0.35s 後自動重啟，避免退回舊版 Swift ruleEngine"
+                                    )
+                                } else {
+                                    minimalFSMAutoRestartPendingAtTs = 0
+                                    currentDecisionSource = "✅ MinimalFSM 完成 [\(minimalFSM.currentEntrySkill)]"
+                                    appendTimeline(source: "✅ MinimalFSM", detail: "動態腳本完成：\(minimalFSM.currentEntrySkill)")
+                                }
                             } else {
                                 let act = fsmRes.action
                                 lx = Int16(clamping: Int((max(-1.0, min(1.0, act.lx)) * 32767.0).rounded()))
@@ -1419,10 +1511,44 @@ public final class NativePS5StudioModel: ObservableObject {
                                 currentKeys = Set(act.buttons)
                                 currentDecisionSource = "⚡ MinimalFSM [\(act.tag)]"
                             }
-                        } else if cachedOut.valid {
+                        } else if allowLegacyRuleBasedOutput && cachedOut.valid {
                             lx = cachedOut.lx; ly = cachedOut.ly; rx = cachedOut.rx; ry = cachedOut.ry
                             r2 = cachedOut.r2; l2 = cachedOut.l2; buttons = cachedOut.buttons; currentKeys = Set(cachedOut.activeKeys)
+                        } else {
+                            lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
                         }
+                    }
+                } else if isLiveControl && !passivePreviewOnly && minimalFSMAutoRestartPendingAtTs > 0 {
+                    minimalFSMLastTickTs = 0
+                    lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
+                    if !isAIRunning || !autoStartMinimalFSM || liveClipRecorder.currentStepMode {
+                        minimalFSMAutoRestartPendingAtTs = 0
+                    } else if nowTs >= minimalFSMAutoRestartPendingAtTs {
+                        minimalFSMAutoRestartPendingAtTs = 0
+                        let restartRes = minimalFSM.activateCurrentScript()
+                        if restartRes.ok {
+                            currentDecisionSource = "🔄 MinimalFSM 已自動重啟 [\(minimalFSM.currentEntrySkill)]"
+                            appendTimeline(
+                                source: "🔄 MinimalFSM 自動重啟",
+                                detail: "entry=\(minimalFSM.currentEntrySkill) • cycle=#\(minimalFSMAutoRestartCount) • stack=\(minimalFSM.activeCallStack.joined(separator: "→"))"
+                            )
+                        } else {
+                            currentDecisionSource = "⚠️ MinimalFSM 重啟失敗：\(restartRes.error ?? "unknown")"
+                            appendTimeline(
+                                source: "⚠️ MinimalFSM 自動重啟失敗",
+                                detail: "entry=\(minimalFSM.currentEntrySkill) • \(restartRes.error ?? "unknown")"
+                            )
+                        }
+                    } else {
+                        currentDecisionSource = "🔄 MinimalFSM 自動重啟冷卻中 [\(minimalFSM.currentEntrySkill)]"
+                    }
+                } else if isLiveControl && !passivePreviewOnly && !allowLegacyRuleBasedOutput {
+                    // Legacy Swift rule-based fallback disabled while autoStartMinimalFSM == true && !legacyRuleBasedEnabled:
+                    // hold neutral zero whenever MinimalFSM is paused/stopped instead of leaking legacy ruleEngine output.
+                    minimalFSMLastTickTs = 0
+                    lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
+                    if currentDecisionSource.isEmpty || !currentDecisionSource.hasPrefix("🛑") {
+                        currentDecisionSource = "⏸ MinimalFSM 待命（舊版 Rule-Based 已關閉）"
                     }
                 } else if cachedOut.valid {
                     minimalFSMLastTickTs = 0
@@ -1518,7 +1644,7 @@ public final class NativePS5StudioModel: ObservableObject {
             if let out = latestV3Out, out.valid {
                 v3Output = out
                 if !isHumanTakingOver && !hasManualRemoteInputNow && isAIRunning {
-                    if currentDecisionSource != out.explanationZh {
+                    if (!fsmActiveThisTick || fsmDryRunThisTick) && currentDecisionSource != out.explanationZh {
                         currentDecisionSource = out.explanationZh
                     }
                     let liveFPS = (worldModelV3.liveInferenceFPS * 10.0).rounded() / 10.0
@@ -1577,6 +1703,82 @@ public final class NativePS5StudioModel: ObservableObject {
                     appliedKeys: currentKeys
                 )
             )
+        }
+
+        // Feed 30s Sliding Window Ring Buffer (~10 Hz telemetry + ~2 Hz CPU-only JPEG preview, 0% Metal GPU)
+        let windowOut = latestV3Out ?? worldModelV3.latestOutput
+        if isConnected || isAIRunning || windowOut.valid {
+            let wallTs = Date().timeIntervalSince1970
+            if (nowTs - slidingWindowLastTelemetryAt) >= 0.10 {
+                slidingWindowLastTelemetryAt = nowTs
+                let safeFinite: (Double) -> Double = { $0.isFinite ? $0 : 0.0 }
+                let fsmStatus = minimalFSM.statusDictionary()
+                let fsmLastTag: String = fsmStepResultThisTick?.action.tag ?? (fsmStatus["lastTag"] as? String ?? "")
+                let fsmCallStack: [String] = fsmStepResultThisTick?.callStack ?? minimalFSM.activeCallStack
+                let guardFlags: [String: Any] = fsmStepResultThisTick?.guardFlags ?? (fsmStatus["guardFlags"] as? [String: Any] ?? [:])
+                let telemetrySample: [String: Any] = [
+                    "ts": wallTs,
+                    "s1State": windowOut.valid ? windowOut.s1.state.rawValue : "unknown",
+                    "activeIntentNode": windowOut.s2.activeNode.id,
+                    "motionEma": safeFinite(windowOut.s1.motionEma),
+                    "rawFrameDiff": safeFinite(windowOut.s1.rawFrameDiff),
+                    "egoSpeed": safeFinite(windowOut.egoSpeed),
+                    "closingRateC": safeFinite(windowOut.closingRateC),
+                    "rawNeuralRiskProb": safeFinite(windowOut.s0.rawNeuralRiskProb),
+                    "stuckProb": safeFinite(windowOut.s0.stuckProb),
+                    "gpsDetected": windowOut.s1.hasGpsAux,
+                    "fsmActive": fsmActiveThisTick,
+                    "fsmEntrySkill": minimalFSM.currentEntrySkill,
+                    "fsmLastTag": fsmLastTag,
+                    "fsmCallStack": fsmCallStack,
+                    "guardFlags": guardFlags,
+                    "actCont": [
+                        "lx": Int(lx), "ly": Int(ly), "rx": Int(rx), "ry": Int(ry),
+                        "r2": Int(r2), "l2": Int(l2), "buttons": Int(buttons),
+                        "activeKeys": Array(currentKeys).sorted()
+                    ],
+                    "rawAct": [
+                        "lx": (safeFinite(windowOut.s0.rawLx) * 1000).rounded() / 1000,
+                        "ly": (safeFinite(windowOut.s0.rawLy) * 1000).rounded() / 1000,
+                        "rx": (safeFinite(windowOut.s0.rawRx) * 1000).rounded() / 1000,
+                        "ry": (safeFinite(windowOut.s0.rawRy) * 1000).rounded() / 1000,
+                        "r2": (safeFinite(windowOut.s0.rawR2) * 1000).rounded() / 1000,
+                        "l2": (safeFinite(windowOut.s0.rawL2) * 1000).rounded() / 1000
+                    ],
+                    "fsmOverride": windowOut.fsmOverride
+                ]
+                slidingWindowBuffer.recordTelemetry(telemetrySample, timestamp: wallTs)
+            }
+
+            if (nowTs - slidingWindowLastFrameAt) >= 0.50, let cg = decoder.latestCGImage() {
+                let cgID = ObjectIdentifier(cg)
+                if slidingWindowLastFrameID != cgID {
+                    let frameGate = slidingWindowFrameGate
+                    let canDispatch: Bool = frameGate.lock.withLock {
+                        if frameGate.inFlight { return false }
+                        frameGate.inFlight = true
+                        return true
+                    }
+                    if canDispatch {
+                        slidingWindowLastFrameAt = nowTs
+                        slidingWindowLastFrameID = cgID
+                        let frameTag: String = {
+                            let s1 = windowOut.valid ? windowOut.s1.state.rawValue : "unknown"
+                            let tag = fsmStepResultThisTick?.action.tag ?? ""
+                            return tag.isEmpty ? s1 : "\(s1):\(tag)"
+                        }()
+                        let buf = slidingWindowBuffer
+                        DispatchQueue.global(qos: .utility).async {
+                            defer {
+                                frameGate.lock.withLock { frameGate.inFlight = false }
+                            }
+                            if let jpeg = H264HardwareDecoder.encodeJPEG(image: cg, maxDimension: 426, quality: 0.45) {
+                                buf.recordJPEGFrame(jpeg, timestamp: wallTs, tag: frameTag)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         dispatchControllerPacket(buttons: buttons, l2: l2, r2: r2, lx: lx, ly: ly, rx: rx, ry: ry, currentKeys: &currentKeys, nowTs: nowTs)

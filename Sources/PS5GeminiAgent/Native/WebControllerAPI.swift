@@ -112,13 +112,19 @@ public enum WebControllerHelpDocs {
         | `POST /api/control/release` | Immediately release all buttons, sticks, triggers and cancel any queued steps |
         | `GET /api/control/status` | Inspect active Web Controller hold, remaining duration, and P0 human takeover state |
         | `GET /api/v3/fsm/status` | Inspect Minimal Core v0.1 dual-slot FSM status and last match diagnostics |
+        | `GET /api/v3/fsm/graph` | Return static SF/GF Call Graph (`config/fsm/fsm_call_graph.json`) overlaid with live `activeCallStack`, `lastTag`, and `guardFlags` |
+        | `GET /api/v3/fsm/graph.html` | Serve standalone interactive SF/GF Call Graph & Live Node Editor web UI directly from `:8766` (zero CORS) |
+        | `GET /api/v3/fsm/overrides` | Read current live FSM node overrides (`config/fsm/fsm_node_overrides.json`: `nodeParams`, `stageMasks`, `customConditions`) |
+        | `POST /api/v3/fsm/overrides` | Persist & live-inject `globalThis.__FSM_OVERRIDES__` into active 60Hz `JSContext` with zero coroutine restart (supports `OPTIONS` CORS preflight) |
         | `POST /api/v3/fsm/load` | Atomically hot-reload Slot 2 dynamic JS task (Slot 1 `static_guards.js` is immutable) |
         | `POST /api/v3/fsm/rollback` | Roll back Slot 2 dynamic JS task to previous version |
         | `POST /api/v3/fsm/stop` | Deactivate active Minimal FSM task |
         | `POST /api/v3/fsm/match` | Run pure-CPU `cv.match(roi, sig)` on the live raw PS5 frame (0% Metal GPU) |
         | `POST /api/v3/fsm/extract` | Extract a compact QTE/prompt feature signature JSON directly from the live `CVPixelBuffer` (~5ms CPU, 0% Metal GPU) |
-        | `GET /api/v3/status` | Full V3 telemetry, S1 state, FPS, OCR, watchdog K1-K5, and `minimalFSM` status |
-        | `POST /api/v3/config` | Toggle runtime config (`vlmAssistEnabled`, `vlmMapAndSellOnly`, `intentStageLockEnabled`) |
+        | `GET /api/v3/debug/window` | Inspect live 30s sliding-window ring buffer telemetry + summary stats (`?sec=30`, 0% Metal GPU) |
+        | `POST /api/v3/debug/window/dump` | Dump the past N seconds (`{"sec": 30, "reason": "..."}`) of telemetry + JPEG frames to `world_model/v3_live_audit/debug_windows/` |
+        | `GET /api/v3/status` | Full V3 telemetry, S1 state, FPS, OCR, watchdog K1-K5, `autoStartMinimalFSM`, and `minimalFSM` status |
+        | `POST /api/v3/config` | Toggle runtime config (`vlmAssistEnabled`, `vlmMapAndSellOnly`, `intentStageLockEnabled`, `autoStartMinimalFSM`, `defaultMinimalFSMEntrySkill`, `legacyRuleBasedEnabled`) |
         | `GET /api/v3/rules` | Inspect V3 Rule Engine active/shadow/off modes & fire counts |
         | `POST /api/v3/rules` | Toggle a V3 rule mode (`{"id": "...", "mode": "active|shadow|off"}`) or `{"action": "reset_stats"}` |
         | `POST /api/v3/goal` | Set S2 intent planner goal (`{"goal": "steal_and_sell_car"}`) |
@@ -274,6 +280,10 @@ public enum WebControllerHelpDocs {
 
         ## Endpoints
         - `GET /api/v3/fsm/status` — Inspect active script, `entrySkill`, `dryRun`, step count, last `action`, `guardFlags`, `emergencyStop`, `stopReason`, and last `cv.match` diagnostics.
+        - `GET /api/v3/fsm/graph` — Load static SF/GF call graph (`config/fsm/fsm_call_graph.json`, or fallback to live registered skills) overlaid with live `active`, `entrySkill`, `activeCallStack`, `lastTag`, `guardFlags`, and `emergencyStop`.
+        - `GET /api/v3/fsm/graph.html` — Serve the zero-CDN interactive SF/GF Call Graph & Live Node Editor (`world_model/v3_live_audit/fsm_call_graph.html`) directly over HTTP on `:\(port)` with zero CORS issues.
+        - `GET /api/v3/fsm/overrides` — Read current live node overrides (`config/fsm/fsm_node_overrides.json`) containing `nodeParams`, `stageMasks` (K6 button/axis allow-lists), and `customConditions`.
+        - `POST /api/v3/fsm/overrides` (with `OPTIONS` CORS preflight) — Validate, persist to `config/fsm/fsm_node_overrides.json`, and immediately hot-inject `globalThis.__FSM_OVERRIDES__` into the running 60Hz `JSContext` without restarting the coroutine. Returns `{"ok": true, "overrides": {...}, "minimalFSM": {...}}`.
         - `POST /api/v3/fsm/load` — Atomically hot-reload Slot 2:
           - Body: `{"scriptPath": "qte_lockpick.js", "entrySkill": "qte_lockpick", "entryCfg": {}, "active": true, "dryRun": false}`
           - Or inline JS: `{"scripts": ["..."], "entrySkill": "my_skill", "active": true, "dryRun": true}`
@@ -371,6 +381,20 @@ public enum WebControllerHelpDocs {
             ],
             "endpoints": [
                 ["method": "GET", "path": "/api/v3/fsm/status", "summary": "Inspect active skill, dryRun, step count, last action, guard flags, emergencyStop, and cv.match diagnostics"],
+                ["method": "GET", "path": "/api/v3/fsm/graph", "summary": "Serve static SF/GF Call Graph (config/fsm/fsm_call_graph.json or live registered skills fallback) overlaid with live activeCallStack, lastTag, guardFlags, and emergencyStop"],
+                ["method": "GET", "path": "/api/v3/fsm/graph.html", "summary": "Serve zero-CDN interactive SF/GF Call Graph & Live Node Editor HTML directly from :\(port) (zero CORS)"],
+                ["method": "GET", "path": "/api/v3/fsm/overrides", "summary": "Return current live FSM node overrides (nodeParams, stageMasks, customConditions) from config/fsm/fsm_node_overrides.json"],
+                [
+                    "method": "POST",
+                    "path": "/api/v3/fsm/overrides",
+                    "summary": "Persist to config/fsm/fsm_node_overrides.json and live-inject globalThis.__FSM_OVERRIDES__ into active 60Hz JSContext without coroutine restart (supports OPTIONS CORS preflight)",
+                    "body": [
+                        "version": 1,
+                        "nodeParams": ["opt_a_toggle_shield": ["takeoverActConf": 0.80, "takeoverOodConf": 0.78]],
+                        "stageMasks": ["driving": ["allowAxes": ["lx", "r2", "l2"], "allowButtons": [], "axisLimits": [:]]],
+                        "customConditions": [["id": "example_high_risk_brake", "enabled": false, "stage": "driving", "field": "rawNeuralRiskProb", "op": ">=", "value": 0.85, "actionType": "force_brake", "actionParams": ["l2": 0.80], "note": ""]]
+                    ]
+                ],
                 ["method": "POST", "path": "/api/v3/fsm/load", "summary": "Atomically hot-reload Slot 2 JS task; use dryRun:true first to validate safely before going live", "body": ["scriptPath": "qte_lockpick.js", "entrySkill": "qte_lockpick", "entryCfg": [:], "active": true, "dryRun": true]],
                 ["method": "POST", "path": "/api/v3/fsm/rollback", "summary": "Roll back Slot 2 to previous working script"],
                 ["method": "POST", "path": "/api/v3/fsm/stop", "summary": "Deactivate running Minimal FSM task"],
@@ -384,8 +408,11 @@ public enum WebControllerHelpDocs {
         """
         # PS5 AI Studio — Status, Vision & Session API (`GET /help/status`)
 
-        - `GET /api/v3/status` — Live V3 telemetry (`connected`, `streamFPS`, `modelVersion`, `s1State`, `motionEma`, `aneMs`, `visionMs`, `wmMs`, `egoSpeed`, `closingRateC`, `depthCue6`, `flowMagMean`, `rawNeuralRiskProb`, `vlmAssistEnabled`, `minimalFSM`, `watchdogK1K5`, `v3LiveOCRSample`).
-        - `GET /api/v3/config` / `POST /api/v3/config` — Read/update `{"vlmAssistEnabled": false, "vlmMapAndSellOnly": true, "intentStageLockEnabled": true}`.
+        - `GET /api/v3/status` — Live V3 telemetry (`connected`, `streamFPS`, `modelVersion`, `s1State`, `motionEma`, `aneMs`, `visionMs`, `wmMs`, `egoSpeed`, `closingRateC`, `depthCue6`, `flowMagMean`, `rawNeuralRiskProb`, `vlmAssistEnabled`, `autoStartMinimalFSM`, `defaultMinimalFSMEntrySkill`, `legacyRuleBasedEnabled`, `minimalFSM`, `watchdogK1K5`, `v3LiveOCRSample`).
+        - `GET /api/v3/config` / `POST /api/v3/config` — Read/update `{"vlmAssistEnabled": false, "vlmMapAndSellOnly": true, "intentStageLockEnabled": true, "autoStartMinimalFSM": true, "defaultMinimalFSMEntrySkill": "main_loop", "legacyRuleBasedEnabled": false}`.
+        - `GET /api/v3/debug/window` — Return bounded 30-second sliding-window ring buffer snapshot (`?sec=30`): `windowSec`, `sampleCount`, `frameCount`, `startTs`, `endTs`, `samples`, and `summary` (min/max/avg `egoSpeed`, `risk`, `motion`, `fsmTagHistogram`, `guardTriggers`; 0% Metal GPU).
+        - `POST /api/v3/debug/window/dump` — Dump the past N seconds (`{"sec": 30, "reason": "..."}`) to `world_model/v3_live_audit/debug_windows/YYYYMMDD_HHMMSS_window30s/` containing `telemetry_window.jsonl`, `summary.json`, and `frames/frame_XXXX.jpg` (0% Metal GPU).
+        - `GET /api/v3/fsm/graph` — Return SF/GF Call Graph JSON overlaid with live `activeCallStack`, `lastTag`, `guardFlags`, and `emergencyStop`.
         - `GET /api/v3/rules` / `POST /api/v3/rules` — Inspect or toggle V3 Rule Engine slots (`active` / `shadow` / `off`).
         - `POST /api/v3/goal` — Update S2 intent planner mission goal (`{"goal": "..."}`).
         - `GET /api/v3/depth.jpg` / `GET /api/v3/semseg.jpg` — Live V3 depth & semantic segmentation preview JPEGs.
@@ -411,6 +438,25 @@ public enum WebControllerHelpDocs {
                 ["method": "GET", "path": "/api/v3/status"],
                 ["method": "GET", "path": "/api/v3/config"],
                 ["method": "POST", "path": "/api/v3/config"],
+                [
+                    "method": "GET",
+                    "path": "/api/v3/debug/window",
+                    "summary": "Return rolling 30s sliding-window telemetry samples and summary stats (optional ?sec=30, 0% Metal GPU)"
+                ],
+                [
+                    "method": "POST",
+                    "path": "/api/v3/debug/window/dump",
+                    "summary": "Dump the last N seconds of telemetry_window.jsonl, summary.json, and frames/frame_XXXX.jpg to world_model/v3_live_audit/debug_windows/ (0% Metal GPU)",
+                    "body": [
+                        "sec": "number [0.5..30.0], default 30.0",
+                        "reason": "string (optional diagnostic label)"
+                    ]
+                ],
+                [
+                    "method": "GET",
+                    "path": "/api/v3/fsm/graph",
+                    "summary": "Return static SF/GF call graph JSON overlaid with live Minimal FSM activeCallStack, lastTag, guardFlags, and emergencyStop"
+                ],
                 ["method": "GET", "path": "/api/v3/rules"],
                 ["method": "POST", "path": "/api/v3/rules"],
                 ["method": "POST", "path": "/api/v3/goal"],

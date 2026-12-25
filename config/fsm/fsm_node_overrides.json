@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "nodeParams": {
+    "opt_a_driving_shield": {
+      "takeoverActConf": 0.80,
+      "takeoverOodConf": 0.78,
+      "wRoad": 0.40,
+      "wNav": 0.40,
+      "wCenter": 0.20,
+      "corridorCruiseR2": 0.65,
+      "corridorSteerGain": 0.85,
+      "minBinClearance": 0.35,
+      "hoodNearThresh": 0.56,
+      "egoHighSpeedThresh": 0.35
+    },
+    "opt_a_toggle_shield": {
+      "takeoverActConf": 0.80,
+      "takeoverOodConf": 0.78,
+      "wRoad": 0.40,
+      "wNav": 0.40,
+      "wCenter": 0.20,
+      "corridorCruiseR2": 0.65,
+      "corridorSteerGain": 0.85,
+      "minBinClearance": 0.35,
+      "hoodNearThresh": 0.56,
+      "egoHighSpeedThresh": 0.35
+    },
+    "qte_lockpick": {
+      "weakScore": 0.66,
+      "hotRedScore": 0.48,
+      "holdSec": 1.35,
+      "spinGuardMotion": 6.5
+    },
+    "steal_car": {
+      "triHoldSec": 0.65,
+      "hotwireHz": 7.1
+    },
+    "steal_and_sell_car": {
+      "scanRx": 0.45,
+      "driveSliceSec": 20.0
+    }
+  },
+  "stageMasks": {
+    "door_prompt_triangle": { "allowAxes": [], "allowButtons": ["triangle"], "axisLimits": {} },
+    "qte_lockpick": { "allowAxes": ["rx", "ry"], "allowButtons": [], "axisLimits": {} },
+    "qte_mash_circle": { "allowAxes": [], "allowButtons": ["circle"], "axisLimits": {} },
+    "qte_mash_square": { "allowAxes": [], "allowButtons": ["square"], "axisLimits": {} },
+    "driving": { "allowAxes": ["lx", "r2", "l2"], "allowButtons": [], "axisLimits": {} },
+    "map_waypoint": { "allowAxes": [], "allowButtons": ["touchpad", "options", "dpad_down", "dpad_up", "dpad_left", "dpad_right", "cross", "circle"], "axisLimits": {} },
+    "sell_car_menu": { "allowAxes": [], "allowButtons": ["dpad_down", "dpad_up", "cross", "circle"], "axisLimits": {} },
+    "on_foot": { "allowAxes": ["lx", "ly", "rx"], "allowButtons": ["cross"], "axisLimits": { "rx": 0.45 } }
+  },
+  "customConditions": [
+    {
+      "id": "example_high_risk_brake",
+      "enabled": false,
+      "stage": "driving",
+      "field": "rawNeuralRiskProb",
+      "op": ">=",
+      "value": 0.85,
+      "actionType": "force_brake",
+      "actionParams": { "l2": 0.80 },
+      "note": "範例：風險 >= 85% 時強制煞車"
+    }
+  ]
+}

@@ -14,8 +14,167 @@
     "bumperUnstuck",
   ];
 
+  const CORRIDOR_X = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
+
   function clamp(v, lo, hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function getLiveNodeParams(skillName) {
+    const ov = globalThis.__FSM_OVERRIDES__;
+    if (ov && typeof ov === "object" && ov.nodeParams && typeof ov.nodeParams === "object") {
+      const p = ov.nodeParams[skillName];
+      if (p && typeof p === "object") return p;
+    }
+    return null;
+  }
+
+  function liveNum(ov, key, fallback) {
+    if (ov && ov[key] !== undefined && ov[key] !== null) {
+      const n = Number(ov[key]);
+      if (Number.isFinite(n)) return n;
+    }
+    return fallback;
+  }
+
+  function computeCorridorDriveAction(obs, uL, uC, uR, params, egoSpeed, hasEgoField, highSpeedCapFn) {
+    const minBinClearance = clamp(params.minBinClearance, 0.0, 0.95);
+    const wRoad = Math.max(0.0, params.wRoad);
+    const wNav = Math.max(0.0, params.wNav);
+    const wCenter = Math.max(0.0, params.wCenter);
+    const wRoadNoNav = Math.max(0.0, params.wRoadNoNav);
+    const wCenterNoNav = Math.max(0.0, params.wCenterNoNav);
+    const corridorCruiseR2 = clamp(params.corridorCruiseR2, 0.15, 1.0);
+    const corridorSteerGain = clamp(params.corridorSteerGain, 0.1, 2.0);
+    const maxSteer = clamp(params.maxSteer, 0.2, 1.0);
+    const hoodNearThresh = clamp(params.hoodNearThresh, 0.15, 0.95);
+    const egoHighSpeedThresh = clamp(params.egoHighSpeedThresh, 0.05, 1.0);
+
+    // 1. Navigation target x_nav
+    const minimapConf = Number(obs.minimapGpsConf) || 0.0;
+    let xNav = null;
+    if (minimapConf >= 0.35 && obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer))) {
+      xNav = clamp(Number(obs.minimapNavSteer), -1.0, 1.0);
+    } else if (Boolean(obs.gpsDetected) && obs.navSteerAux !== undefined && obs.navSteerAux !== null && Number.isFinite(Number(obs.navSteerAux))) {
+      xNav = clamp(Number(obs.navSteerAux), -1.0, 1.0);
+    }
+
+    // 2. Depth 9 bins (graceful fallback from upperHoodLCR [uL, uC, uR])
+    const D = new Array(9);
+    const hasDepth9 = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9;
+    for (let i = 0; i < 9; i++) {
+      if (hasDepth9 && Number.isFinite(Number(obs.corridorDepth9[i]))) {
+        D[i] = clamp(Number(obs.corridorDepth9[i]), 0.0, 1.0);
+      } else {
+        const xi = CORRIDOR_X[i];
+        if (xi <= 0.0) {
+          const t = (xi + 0.88) / 0.88;
+          D[i] = clamp(uL * (1.0 - t) + uC * t, 0.0, 1.0);
+        } else {
+          const t = xi / 0.88;
+          D[i] = clamp(uC * (1.0 - t) + uR * t, 0.0, 1.0);
+        }
+      }
+    }
+
+    // 3. Road segmentation 9 bins (graceful fallback from roadCenterX + roadFrac)
+    const R = new Array(9);
+    const hasRoad9 = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+    const roadCx = Number.isFinite(Number(obs.roadCenterX)) ? clamp(Number(obs.roadCenterX), -1.0, 1.0) : 0.0;
+    const roadFracVal = Number(obs.roadFrac);
+    const roadScale = (Number.isFinite(roadFracVal) && roadFracVal > 0.0)
+      ? clamp(roadFracVal * 2.0, 0.35, 1.0)
+      : 0.65;
+    for (let i = 0; i < 9; i++) {
+      if (hasRoad9 && Number.isFinite(Number(obs.corridorRoad9[i]))) {
+        R[i] = clamp(Number(obs.corridorRoad9[i]), 0.0, 1.0);
+      } else {
+        const dx = CORRIDOR_X[i] - roadCx;
+        R[i] = roadScale * Math.exp(-(dx * dx) / (2.0 * 0.45 * 0.45));
+      }
+    }
+
+    // 4. Score all 9 bins with hard depth safety gate D(i) < minBinClearance => D_eff(i) = 0
+    const scores = new Array(9);
+    let bestIdx = 4;
+    let bestScore = -1.0;
+    let maxRawDepthIdx = 4;
+    let maxRawDepth = -1.0;
+
+    for (let i = 0; i < 9; i++) {
+      if (D[i] > maxRawDepth) {
+        maxRawDepth = D[i];
+        maxRawDepthIdx = i;
+      }
+      const dEff = D[i] < minBinClearance ? 0.0 : D[i];
+      const xi = CORRIDOR_X[i];
+      let sc = 0.0;
+      if (dEff > 0.0) {
+        if (xNav !== null) {
+          const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi));
+          const dn = xi - xNav;
+          const ni = Math.exp(-(dn * dn) / (2.0 * 0.35 * 0.35));
+          sc = dEff * (wRoad * R[i] + wNav * ni + wCenter * ci);
+        } else {
+          const xCenter = 0.08;
+          const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi - xCenter));
+          sc = dEff * (wRoadNoNav * R[i] + wCenterNoNav * ci);
+        }
+      }
+      scores[i] = sc;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestIdx = i;
+      }
+    }
+
+    // Smooth neighbor-weighted interpolation around bestIdx (strictly excluding 0-score obstacle bins)
+    let xStar;
+    if (bestScore > 0.0) {
+      let wSum = scores[bestIdx];
+      let xSum = CORRIDOR_X[bestIdx] * scores[bestIdx];
+      if (bestIdx > 0 && scores[bestIdx - 1] > 0.0) {
+        const wL = scores[bestIdx - 1] * 0.5;
+        wSum += wL;
+        xSum += CORRIDOR_X[bestIdx - 1] * wL;
+      }
+      if (bestIdx < 8 && scores[bestIdx + 1] > 0.0) {
+        const wR = scores[bestIdx + 1] * 0.5;
+        wSum += wR;
+        xSum += CORRIDOR_X[bestIdx + 1] * wR;
+      }
+      xStar = wSum > 1e-6 ? (xSum / wSum) : CORRIDOR_X[bestIdx];
+    } else {
+      bestIdx = maxRawDepthIdx;
+      xStar = CORRIDOR_X[bestIdx];
+    }
+
+    let lx = clamp(xStar * corridorSteerGain, -maxSteer, maxSteer);
+    if (hasEgoField && egoSpeed > egoHighSpeedThresh) {
+      const cap = highSpeedCapFn(egoSpeed, egoHighSpeedThresh);
+      lx = clamp(lx, -cap, cap);
+    }
+
+    const dChosen = D[bestIdx];
+    let depthSpeedFactor = 1.0;
+    if (bestScore <= 0.0) {
+      depthSpeedFactor = 0.30;
+    } else if (dChosen < hoodNearThresh) {
+      depthSpeedFactor = clamp(0.45 + 0.55 * (dChosen / Math.max(hoodNearThresh, 0.1)), 0.35, 1.0);
+    }
+    const turnFactor = 1.0 - 0.15 * Math.min(Math.abs(xStar), 1.0);
+    const r2 = clamp(corridorCruiseR2 * depthSpeedFactor * turnFactor, 0.20, 1.0);
+
+    return {
+      lx: lx,
+      ly: 0,
+      rx: 0,
+      ry: 0,
+      r2: r2,
+      l2: 0,
+      buttons: [],
+      stage: "driving",
+    };
   }
 
   function safeDt(obs) {
@@ -114,9 +273,25 @@
     const egoUnstuckSec = c.egoUnstuckSec !== undefined ? Number(c.egoUnstuckSec) : 1.6;
     const egoUnstuckCooldownCfg = c.egoUnstuckCooldownSec !== undefined ? Number(c.egoUnstuckCooldownSec) : 1.2;
 
-    function computeHighSpeedLxCap(spd) {
-      const span = Math.max(0.05, highSpeedSteerTightenAt - highSpeedSteerThresh);
-      const t = clamp((spd - highSpeedSteerThresh) / span, 0.0, 1.0);
+    // 3-in-1 Corridor Driving SF defaults (live-overridable via globalThis.__FSM_OVERRIDES__.nodeParams.opt_a_toggle_shield)
+    const baseTakeoverActConf = c.takeoverActConf !== undefined ? Number(c.takeoverActConf) : 0.80;
+    const baseTakeoverOodConf = c.takeoverOodConf !== undefined ? Number(c.takeoverOodConf) : 0.78;
+    const baseWRoad = c.wRoad !== undefined ? Number(c.wRoad) : 0.40;
+    const baseWNav = c.wNav !== undefined ? Number(c.wNav) : 0.40;
+    const baseWCenter = c.wCenter !== undefined ? Number(c.wCenter) : 0.20;
+    const baseWRoadNoNav = c.wRoadNoNav !== undefined ? Number(c.wRoadNoNav) : 0.60;
+    const baseWCenterNoNav = c.wCenterNoNav !== undefined ? Number(c.wCenterNoNav) : 0.40;
+    const baseCorridorCruiseR2 = c.corridorCruiseR2 !== undefined ? Number(c.corridorCruiseR2) : 0.65;
+    const baseCorridorSteerGain = c.corridorSteerGain !== undefined ? Number(c.corridorSteerGain) : 0.85;
+    const baseMaxSteer = c.maxSteer !== undefined ? Number(c.maxSteer) : 0.85;
+    const baseMinBinClearance = c.minBinClearance !== undefined ? Number(c.minBinClearance) : 0.35;
+    const baseHoodNearThresh = c.hoodNearThresh !== undefined ? Number(c.hoodNearThresh) : 0.56;
+    const baseEgoHighSpeedThresh = c.egoHighSpeedThresh !== undefined ? Number(c.egoHighSpeedThresh) : highSpeedSteerThresh;
+
+    function computeHighSpeedLxCap(spd, thresh) {
+      const th = thresh !== undefined ? thresh : highSpeedSteerThresh;
+      const span = Math.max(0.05, highSpeedSteerTightenAt - th);
+      const t = clamp((spd - th) / span, 0.0, 1.0);
       return highSpeedMaxLx - t * (highSpeedMaxLx - highSpeedMinLx);
     }
 
@@ -139,6 +314,23 @@
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
       const dt = safeDt(obs);
+      const liveOv = getLiveNodeParams("opt_a_toggle_shield");
+      const liveTakeoverActConf = liveNum(liveOv, "takeoverActConf", baseTakeoverActConf);
+      const liveTakeoverOodConf = liveNum(liveOv, "takeoverOodConf", baseTakeoverOodConf);
+      const liveEgoHighSpeedThresh = liveNum(liveOv, "egoHighSpeedThresh", baseEgoHighSpeedThresh);
+      const liveCorridorParams = {
+        wRoad: liveNum(liveOv, "wRoad", baseWRoad),
+        wNav: liveNum(liveOv, "wNav", baseWNav),
+        wCenter: liveNum(liveOv, "wCenter", baseWCenter),
+        wRoadNoNav: liveNum(liveOv, "wRoadNoNav", baseWRoadNoNav),
+        wCenterNoNav: liveNum(liveOv, "wCenterNoNav", baseWCenterNoNav),
+        corridorCruiseR2: liveNum(liveOv, "corridorCruiseR2", baseCorridorCruiseR2),
+        corridorSteerGain: liveNum(liveOv, "corridorSteerGain", baseCorridorSteerGain),
+        maxSteer: liveNum(liveOv, "maxSteer", baseMaxSteer),
+        minBinClearance: liveNum(liveOv, "minBinClearance", baseMinBinClearance),
+        hoodNearThresh: liveNum(liveOv, "hoodNearThresh", baseHoodNearThresh),
+        egoHighSpeedThresh: liveEgoHighSpeedThresh,
+      };
 
       if (ctx.flags && ctx.flags.k3NeedsHotwire) {
         sawK3 = true;
@@ -187,7 +379,7 @@
 
       // All driving toggles OFF -> clean verbatim neural passthrough with neg:neural_passthrough
       if (allDrivingOff) {
-        yield copyMlAct(obs.mlAct, { tag: "neg:neural_passthrough" });
+        yield copyMlAct(obs.mlAct, { tag: "neg:neural_passthrough", allowUnmaskedNegSample: true });
         elapsed += dt;
         continue;
       }
@@ -273,6 +465,23 @@
         obs.s1 === "in_vehicle" ||
         (everInVehicle && obs.s1 !== "menu" && nonVehicleStreak < flickerDebounceCap);
 
+      // Strict △ door prompt lock on foot: when obs.qteCls === 1 outside driving, lock straight to door_prompt_triangle
+      if (!inDrivingContext && (obs.s1 === "on_foot" || obs.s1 === "unknown") && Number(obs.qteCls) === 1) {
+        yield {
+          lx: 0,
+          ly: 0,
+          rx: 0,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: ["triangle"],
+          stage: "door_prompt_triangle",
+          tag: makeTag("door_prompt_triangle", toggles, true),
+        };
+        elapsed += dt;
+        continue;
+      }
+
       // Active V3.3 egoSpeed unstuck reverse maneuver (1.6s reverse+steer, 1.2s cooldown)
       if (egoUnstuckCooldownSec > 0) {
         egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
@@ -318,55 +527,115 @@
         }
       }
 
-      // Rules C, D, E, V3.3 egoStuck, G (normal cruise / filter / caution rules when emergency A/B or unstuck did not take over)
+      // Rules C, D / 3-in-1 Corridor SF, E, V3.3 egoStuck, G (normal cruise / filter / corridor takeover when emergency A/B or unstuck did not take over)
       if (!activeTag) {
         let oodIntervened = false;
+        const forceCorridorSF = Boolean(ctx.flags && ctx.flags.forceCorridorSF);
+        const fullCorridorSF = liveTakeoverActConf >= 1.01;
+        const corridorTakeoverDisabled = liveTakeoverActConf <= 0.0 && liveTakeoverOodConf <= 0.0;
+        const hasCorridorInputs =
+          Array.isArray(obs.corridorDepth9) ||
+          Array.isArray(obs.corridorRoad9) ||
+          obs.roadCenterX !== undefined ||
+          obs.roadFrac !== undefined ||
+          obs.navSteerAux !== undefined ||
+          obs.minimapNavSteer !== undefined ||
+          obs.minimapGpsConf !== undefined ||
+          obs.gpsDetected !== undefined;
+        const hasExplicitTakeoverCfg =
+          forceCorridorSF ||
+          c.takeoverActConf !== undefined ||
+          c.takeoverOodConf !== undefined ||
+          (liveOv !== null && Object.keys(liveOv).length > 0);
+        const k3EngineOff = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
 
-        // Rule C: phantomL2Filter
-        const phantomL2Cond =
-          uC >= 0.45 &&
-          uL >= 0.32 &&
-          uR >= 0.32 &&
-          rawDiff <= 15.0 &&
-          rawL2 >= 0.35;
-        if (phantomL2Cond) {
-          if (toggles.phantomL2Filter) {
-            act.l2 = 0;
-            act.r2 = Math.max(rawR2, 0.42);
-            activeTag = makeTag("drop_phantom_l2", toggles, true);
-          } else if (!shadowTag) {
-            shadowTag = makeTag("drop_phantom_l2", toggles, false);
-          }
-        }
+        const lowConfCorridorCond =
+          !corridorTakeoverDisabled &&
+          (hasCorridorInputs || hasExplicitTakeoverCfg) &&
+          (actConf < liveTakeoverActConf || oodConf < liveTakeoverOodConf);
 
-        // Rule D: oodCaution
-        const oodCond = oodConf < 0.55 || (actConf < 0.45 && oodConf < 0.72);
-        if (oodCond) {
+        let corridorTookOver = false;
+        if (inDrivingContext && !k3EngineOff && (forceCorridorSF || fullCorridorSF)) {
+          const cAct = computeCorridorDriveAction(
+            obs, uL, uC, uR, liveCorridorParams, egoSpeed, hasEgoField, computeHighSpeedLxCap
+          );
+          act.lx = cAct.lx;
+          act.r2 = cAct.r2;
+          act.l2 = 0;
+          act.rx = 0;
+          act.ry = 0;
+          act.ly = 0;
+          act.buttons = [];
+          activeTag = makeTag("corridor_sf_drive", toggles, true);
+          corridorTookOver = true;
+        } else if (inDrivingContext && !k3EngineOff && lowConfCorridorCond) {
           if (toggles.oodCaution) {
-            act.r2 = act.r2 * 0.65;
-            oodIntervened = true;
-            if (!activeTag) {
-              activeTag = makeTag("ood_caution", toggles, true);
-            }
+            const cAct = computeCorridorDriveAction(
+              obs, uL, uC, uR, liveCorridorParams, egoSpeed, hasEgoField, computeHighSpeedLxCap
+            );
+            act.lx = cAct.lx;
+            act.r2 = cAct.r2;
+            act.l2 = 0;
+            act.rx = 0;
+            act.ry = 0;
+            act.ly = 0;
+            act.buttons = [];
+            activeTag = makeTag("corridor_sf_drive", toggles, true);
+            corridorTookOver = true;
           } else if (!shadowTag) {
-            shadowTag = makeTag("ood_caution", toggles, false);
+            shadowTag = makeTag("corridor_sf_drive", toggles, false);
           }
         }
 
-        // Rule E: throttleFloor (in driving context on clear road, skip if OOD caution intentionally slowed down)
-        const throttleFloorCond =
-          inDrivingContext &&
-          uC >= 0.40 &&
-          act.r2 < 0.32 &&
-          act.l2 < 0.1;
-        if (throttleFloorCond && !oodIntervened) {
-          if (toggles.throttleFloor) {
-            act.r2 = 0.36;
-            if (!activeTag) {
-              activeTag = makeTag("cruise_floor", toggles, true);
+        if (!corridorTookOver) {
+          // Rule C: phantomL2Filter
+          const phantomL2Cond =
+            uC >= 0.45 &&
+            uL >= 0.32 &&
+            uR >= 0.32 &&
+            rawDiff <= 15.0 &&
+            rawL2 >= 0.35;
+          if (phantomL2Cond) {
+            if (toggles.phantomL2Filter) {
+              act.l2 = 0;
+              act.r2 = Math.max(rawR2, 0.42);
+              activeTag = makeTag("drop_phantom_l2", toggles, true);
+            } else if (!shadowTag) {
+              shadowTag = makeTag("drop_phantom_l2", toggles, false);
             }
-          } else if (!shadowTag) {
-            shadowTag = makeTag("cruise_floor", toggles, false);
+          }
+
+          // Rule D (legacy fallback only when corridor sensors & overrides are absent and takeover not explicitly disabled)
+          if (!(hasCorridorInputs || hasExplicitTakeoverCfg) && !corridorTakeoverDisabled) {
+            const oodCond = oodConf < 0.55 || (actConf < 0.45 && oodConf < 0.72);
+            if (oodCond) {
+              if (toggles.oodCaution) {
+                act.r2 = act.r2 * 0.65;
+                oodIntervened = true;
+                if (!activeTag) {
+                  activeTag = makeTag("ood_caution", toggles, true);
+                }
+              } else if (!shadowTag) {
+                shadowTag = makeTag("ood_caution", toggles, false);
+              }
+            }
+          }
+
+          // Rule E: throttleFloor (in driving context on clear road, skip if OOD caution intentionally slowed down)
+          const throttleFloorCond =
+            inDrivingContext &&
+            uC >= 0.40 &&
+            act.r2 < 0.32 &&
+            act.l2 < 0.1;
+          if (throttleFloorCond && !oodIntervened) {
+            if (toggles.throttleFloor) {
+              act.r2 = 0.36;
+              if (!activeTag) {
+                activeTag = makeTag("cruise_floor", toggles, true);
+              }
+            } else if (!shadowTag) {
+              shadowTag = makeTag("cruise_floor", toggles, false);
+            }
           }
         }
 
@@ -450,9 +719,9 @@
         }
       }
 
-      // Rule H (V3.3): high-speed steering clamp (egoSpeed > 0.35 and NOT in emergency shield braking/unstuck)
-      if (!emergencyShieldActive && inDrivingContext && hasEgoField && egoSpeed > highSpeedSteerThresh) {
-        const lxCap = computeHighSpeedLxCap(egoSpeed);
+      // Rule H (V3.3): high-speed steering clamp (egoSpeed > liveEgoHighSpeedThresh and NOT in emergency shield braking/unstuck)
+      if (!emergencyShieldActive && inDrivingContext && hasEgoField && egoSpeed > liveEgoHighSpeedThresh) {
+        const lxCap = computeHighSpeedLxCap(egoSpeed, liveEgoHighSpeedThresh);
         if (Math.abs(act.lx) > lxCap) {
           if (highSpeedSteerClampOn) {
             act.lx = clamp(act.lx, -lxCap, lxCap);
@@ -467,15 +736,35 @@
 
       // Rule F: blockVehicleBailout (Trial #24b/#25 fix — strip "triangle" mid-drive so V3 never ejects Jason
       // out of a running vehicle, even when another rule like cruise_floor or ood_caution fires on the same frame!)
-      if (inDrivingContext && Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0) {
-        if (toggles.blockVehicleBailout) {
-          act.buttons = act.buttons.filter(function (b) { return b !== "triangle"; });
-          if (!activeTag) {
-            activeTag = makeTag("block_bailout", toggles, true);
+      // Strict driving action space lock: zero rx, ry, ly and strip ALL buttons in driving mode (unless explicit negative ablation).
+      let allowUnmaskedBailoutAblation = false;
+      if (inDrivingContext) {
+        act.stage = "driving";
+        act.rx = 0;
+        act.ry = 0;
+        act.ly = 0;
+        const hasTri = Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0;
+        if (hasTri) {
+          if (toggles.blockVehicleBailout) {
+            if (!activeTag) {
+              activeTag = makeTag("block_bailout", toggles, true);
+            }
+            act.buttons = [];
+          } else {
+            allowUnmaskedBailoutAblation = true;
+            if (!shadowTag) {
+              shadowTag = makeTag("block_bailout", toggles, false);
+            }
           }
-        } else if (!shadowTag) {
-          shadowTag = makeTag("block_bailout", toggles, false);
+        } else if (toggles.blockVehicleBailout) {
+          act.buttons = [];
         }
+      } else {
+        act.stage = obs.s1 === "menu" ? "sell_car_menu" : "on_foot";
+      }
+
+      if (allowUnmaskedBailoutAblation) {
+        act.allowUnmaskedNegSample = true;
       }
 
       if (activeTag) {

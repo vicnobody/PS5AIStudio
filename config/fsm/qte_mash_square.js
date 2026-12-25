@@ -30,9 +30,9 @@
         sawPrompt = true;
         goneSec = 0;
         const press = (frame % cycle) < o.pressFrames;
-        yield { buttons: press ? ["square"] : [], tag: "qte_mash_square" };
+        yield { buttons: press ? ["square"] : [], stage: "qte_mash_square", tag: "qte_mash_square" };
       } else {
-        yield { tag: "qte_mash_square_check" };
+        yield { buttons: [], stage: "qte_mash_square", tag: "qte_mash_square_check" };
         if (sawPrompt) {
           goneSec += ctx.obs.dt;
           if (goneSec >= o.clearHoldSec) {

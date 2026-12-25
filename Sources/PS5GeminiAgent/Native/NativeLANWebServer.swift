@@ -786,6 +786,35 @@ public final class NativeLANWebServer: @unchecked Sendable {
 
         // MARK: - V3 World Model Telemetry, Config, Rules, Goals & Recording
 
+        if method == "GET" && path == "/api/v3/minimap_nav" {
+            self.model?.touchWebV3PreviewLease()
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let out = model.worldModelV3.latestOutput
+                let lcr = [out.s1.depthClearanceLeft, out.s1.depthClearanceCenter, out.s1.depthClearanceRight]
+                var resp = out.s1.minimapNav.toDictionary(depthClearanceLCR: lcr)
+                resp["ok"] = true
+                resp["s1State"] = out.s1.state.rawValue
+                resp["s1StateZh"] = out.s1.state.displayNameZh
+                resp["depthClearanceLCR"] = lcr.map { ( $0 * 1000.0 ).rounded() / 1000.0 }
+                resp["upperHoodLCR"] = [
+                    (out.s1.upperHoodClearanceLeft * 1000.0).rounded() / 1000.0,
+                    (out.s1.upperHoodClearanceCenter * 1000.0).rounded() / 1000.0,
+                    (out.s1.upperHoodClearanceRight * 1000.0).rounded() / 1000.0
+                ]
+                resp["corridorDepth9"] = out.s1.corridorDepth9.map { ($0 * 1000.0).rounded() / 1000.0 }
+                resp["corridorRoad9"] = out.s1.corridorRoad9.map { ($0 * 1000.0).rounded() / 1000.0 }
+                resp["roadCenterX"] = (out.s1.roadCenterX * 1000.0).rounded() / 1000.0
+                resp["hasRoad"] = out.s1.hasRoad
+                let data = (try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
         if method == "GET" && (path == "/api/v3/status" || path == "/api/v22/status") {
             self.model?.touchWebV3PreviewLease()
             Task { @MainActor [weak self] in
@@ -828,10 +857,15 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["hasRoad"] = out.s1.hasRoad
                 payload["navSteerAux"] = out.s1.navSteerAux
                 payload["hasGpsAux"] = out.s1.hasGpsAux
+                payload["minimapNav"] = out.s1.minimapNav.toDictionary(depthClearanceLCR: [
+                    out.s1.depthClearanceLeft, out.s1.depthClearanceCenter, out.s1.depthClearanceRight
+                ])
                 payload["visionStuckProb"] = out.s1.visionStuckProb
                 payload["detections"] = out.s1.detections.prefix(8).map { d -> [String: Any] in
                     [
                         "label": d.label,
+                        "classIndex": d.classIndex,
+                        "isEgo": d.isEgo,
                         "cx": round(d.cx * 1000) / 1000,
                         "cy": round(d.cy * 1000) / 1000,
                         "w": round(d.w * 1000) / 1000,
@@ -857,6 +891,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["v3LiveOCRSample"] = Array(model.v3LiveOCRLines.prefix(3))
                 payload["v3LiveOCRQTEType"] = model.v3LiveOCRQTEType
                 payload["minimalFSM"] = model.minimalFSM.statusDictionary()
+                payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
+                payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill
+                payload["legacyRuleBasedEnabled"] = model.legacyRuleBasedEnabled
                 if (payload["lastRunPath"] as? String ?? "").isEmpty && !model.v3LastRunPath.isEmpty {
                     payload["lastRunPath"] = model.v3LastRunPath
                 }
@@ -874,6 +911,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 }
                 var payload = model.worldModelV3.configDictionary()
                 payload["ok"] = true
+                payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
+                payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill
+                payload["legacyRuleBasedEnabled"] = model.legacyRuleBasedEnabled
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }
@@ -886,6 +926,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
             let vlmMapSellOnly = json["vlmMapAndSellOnly"] as? Bool
             let stageLock = json["intentStageLockEnabled"] as? Bool
             let invertPitch = json["invertCameraPitchY"] as? Bool
+            let autoStartMinimalFSM = json["autoStartMinimalFSM"] as? Bool
+            let defaultMinimalFSMEntrySkill = (json["defaultMinimalFSMEntrySkill"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let legacyRuleBasedEnabled = json["legacyRuleBasedEnabled"] as? Bool
             Task { @MainActor [weak self] in
                 guard let self, let model = self.model else {
                     self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
@@ -897,10 +941,22 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     intentStageLockEnabled: stageLock,
                     invertCameraPitchY: invertPitch
                 )
+                if let autoStartMinimalFSM {
+                    model.autoStartMinimalFSM = autoStartMinimalFSM
+                }
+                if let defaultMinimalFSMEntrySkill, !defaultMinimalFSMEntrySkill.isEmpty {
+                    model.defaultMinimalFSMEntrySkill = defaultMinimalFSMEntrySkill
+                }
+                if let legacyRuleBasedEnabled {
+                    model.legacyRuleBasedEnabled = legacyRuleBasedEnabled
+                }
                 var payload = model.worldModelV3.configDictionary()
                 payload["ok"] = true
                 payload["modelVersion"] = model.worldModelV3.modelVersionTag
                 payload["isV3"] = model.worldModelV3.isV3ModelLoaded
+                payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM
+                payload["defaultMinimalFSMEntrySkill"] = model.defaultMinimalFSMEntrySkill
+                payload["legacyRuleBasedEnabled"] = model.legacyRuleBasedEnabled
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }
@@ -920,6 +976,214 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["ok"] = true
                 let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
                 self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v3/fsm/graph" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let projDir = model.resolvedProjectDir()
+                model.minimalFSM.ensureInitialized(projectDir: projDir)
+                let fsmStatus = model.minimalFSM.statusDictionary()
+                let graphURL = URL(fileURLWithPath: projDir)
+                    .appendingPathComponent("config/fsm/fsm_call_graph.json")
+
+                let active = (fsmStatus["active"] as? Bool) ?? false
+                let dryRun = (fsmStatus["dryRun"] as? Bool) ?? false
+                let entrySkill = (fsmStatus["entrySkill"] as? String) ?? ""
+                let activeCallStack = (fsmStatus["activeCallStack"] as? [String]) ?? []
+                let registeredSkills = (fsmStatus["registeredSkills"] as? [String]) ?? []
+                let lastTag = (fsmStatus["lastTag"] as? String) ?? ""
+                let guardFlags = (fsmStatus["guardFlags"] as? [String: Any]) ?? [:]
+                let emergencyStop = (fsmStatus["emergencyStop"] as? Bool) ?? false
+                let stopReason = (fsmStatus["stopReason"] as? String) ?? ""
+
+                var payload: [String: Any]
+                var graphSource = "live_fallback"
+                if let fileData = try? Data(contentsOf: graphURL),
+                   let parsed = (try? JSONSerialization.jsonObject(with: fileData)) as? [String: Any] {
+                    payload = parsed
+                    graphSource = "file"
+                } else {
+                    var fallbackNodes: [[String: Any]] = [
+                        [
+                            "id": "static_guards",
+                            "name": "static_guards",
+                            "kind": "gf",
+                            "slot": 1,
+                            "file": "config/fsm/static_guards.js"
+                        ]
+                    ]
+                    var seen = Set<String>()
+                    let skillNames = registeredSkills.isEmpty ? (entrySkill.isEmpty ? [] : [entrySkill]) : registeredSkills
+                    for skill in skillNames {
+                        guard seen.insert(skill).inserted else { continue }
+                        fallbackNodes.append([
+                            "id": skill,
+                            "name": skill,
+                            "kind": "sf",
+                            "slot": 2,
+                            "tier": skill == entrySkill ? "orchestrator" : "skill"
+                        ])
+                    }
+                    payload = [
+                        "generatedAt": Date().timeIntervalSince1970,
+                        "nodes": fallbackNodes,
+                        "edges": [] as [[String: Any]],
+                        "toggles": [] as [[String: Any]]
+                    ]
+                }
+
+                let activeSet = Set(activeCallStack)
+                let triggeredGuardKeys = Set(guardFlags.compactMap { key, val -> String? in
+                    if let b = val as? Bool, b { return key }
+                    if let n = val as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue != 0 { return key }
+                    return nil
+                })
+
+                if var nodes = payload["nodes"] as? [[String: Any]] {
+                    for i in nodes.indices {
+                        let nodeId = (nodes[i]["id"] as? String) ?? (nodes[i]["name"] as? String) ?? ""
+                        let nodeName = (nodes[i]["name"] as? String) ?? nodeId
+                        let inStack = active && (activeSet.contains(nodeId) || activeSet.contains(nodeName))
+                        let isEntry = active && !entrySkill.isEmpty && (nodeId == entrySkill || nodeName == entrySkill)
+                        let isGuardTriggered = emergencyStop
+                            || (!stopReason.isEmpty && (stopReason.contains(nodeId) || stopReason.contains(nodeName)))
+                            || triggeredGuardKeys.contains(where: { $0.localizedCaseInsensitiveContains(nodeId) || nodeId.localizedCaseInsensitiveContains($0) })
+                        nodes[i]["isEntry"] = isEntry
+                        nodes[i]["inCallStack"] = inStack
+                        nodes[i]["isActive"] = inStack || isEntry
+                        nodes[i]["isGuardTriggered"] = isGuardTriggered
+                    }
+                    payload["nodes"] = nodes
+                }
+
+                let liveOverlay: [String: Any] = [
+                    "active": active,
+                    "dryRun": dryRun,
+                    "entrySkill": entrySkill,
+                    "activeCallStack": activeCallStack,
+                    "registeredSkills": registeredSkills,
+                    "lastTag": lastTag,
+                    "guardFlags": guardFlags,
+                    "emergencyStop": emergencyStop,
+                    "stopReason": stopReason,
+                    "stepCount": (fsmStatus["stepCount"] as? Int) ?? 0,
+                    "aiRunning": model.isAIRunning,
+                    "autoStartMinimalFSM": model.autoStartMinimalFSM,
+                    "defaultMinimalFSMEntrySkill": model.defaultMinimalFSMEntrySkill
+                ]
+
+                payload["ok"] = true
+                payload["graphSource"] = graphSource
+                payload["graphPath"] = graphURL.path
+                payload["live"] = liveOverlay
+                payload["active"] = active
+                payload["dryRun"] = dryRun
+                payload["entrySkill"] = entrySkill
+                payload["activeCallStack"] = activeCallStack
+                payload["registeredSkills"] = registeredSkills
+                payload["lastTag"] = lastTag
+                payload["guardFlags"] = guardFlags
+                payload["emergencyStop"] = emergencyStop
+                payload["stopReason"] = stopReason
+
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v3/fsm/graph.html" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "text/plain; charset=utf-8", body: Data("Service Unavailable".utf8))
+                    return
+                }
+                let htmlURL = URL(fileURLWithPath: model.resolvedProjectDir())
+                    .appendingPathComponent("world_model/v3_live_audit/fsm_call_graph.html")
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    if let htmlData = try? Data(contentsOf: htmlURL), !htmlData.isEmpty {
+                        self.sendResponse(connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: htmlData)
+                    } else {
+                        let msg = "fsm_call_graph.html not found at \(htmlURL.path). Run: python3 world_model/v3_live_audit/generate_fsm_call_graph.py"
+                        self.sendResponse(connection, status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data(msg.utf8))
+                    }
+                }
+            }
+            return
+        }
+
+        if method == "GET" && path == "/api/v3/fsm/overrides" {
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let projDir = model.resolvedProjectDir()
+                let projURL = URL(fileURLWithPath: projDir)
+                model.minimalFSM.ensureInitialized(projectDir: projDir)
+                let overrides = model.minimalFSM.currentOverridesDictionary(projectDir: projURL)
+                var payload = overrides
+                payload["ok"] = true
+                let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/fsm/overrides" {
+            guard let rawObj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                self.sendResponse(
+                    connection,
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"ok\":false,\"error\":\"Request body must be a valid JSON object\"}".utf8)
+                )
+                return
+            }
+            let overridesInput: [String: Any] = {
+                if let wrapped = rawObj["overrides"] as? [String: Any] {
+                    return wrapped
+                }
+                var cleaned = rawObj
+                cleaned.removeValue(forKey: "ok")
+                cleaned.removeValue(forKey: "minimalFSM")
+                return cleaned
+            }()
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let projDir = model.resolvedProjectDir()
+                let projURL = URL(fileURLWithPath: projDir)
+                model.minimalFSM.ensureInitialized(projectDir: projDir)
+                let res = model.minimalFSM.applyOverrides(overridesInput, projectDir: projURL)
+                if res.ok {
+                    model.appendTimeline(source: "🎛️ FSM Overrides", detail: "已即時熱更新節點門檻 / 動作遮罩 / 自訂條件")
+                    let payload: [String: Any] = [
+                        "ok": true,
+                        "overrides": res.overrides,
+                        "minimalFSM": model.minimalFSM.statusDictionary()
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                    self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                } else {
+                    let payload: [String: Any] = [
+                        "ok": false,
+                        "error": res.error ?? "Failed to apply FSM overrides",
+                        "overrides": res.overrides,
+                        "minimalFSM": model.minimalFSM.statusDictionary()
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "application/json; charset=utf-8", body: data)
+                }
             }
             return
         }
@@ -1361,6 +1625,65 @@ public final class NativeLANWebServer: @unchecked Sendable {
             return
         }
 
+        // MARK: - 30s Sliding-Window Debug Ring Buffer (`/api/v3/debug/window*`, 0% Metal GPU)
+
+        if method == "GET" && path == "/api/v3/debug/window" {
+            var lastSec: Double = 30.0
+            if let qIdx = rawPath.firstIndex(of: "?") {
+                let qStr = String(rawPath[rawPath.index(after: qIdx)...])
+                for pair in qStr.split(separator: "&") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    if kv.count == 2 && (kv[0] == "sec" || kv[0] == "window" || kv[0] == "lastSeconds"),
+                       let v = Double(kv[1]), v.isFinite {
+                        lastSec = max(0.5, min(300.0, v))
+                    }
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let buffer = model.slidingWindowBuffer
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    let payload = buffer.snapshotDictionary(lastSeconds: lastSec)
+                    let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{\"ok\":true}".utf8)
+                    self.sendResponse(connection, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                }
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/v3/debug/window/dump" {
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let rawSec = (json["sec"] as? NSNumber)?.doubleValue
+                ?? (json["window"] as? NSNumber)?.doubleValue
+                ?? (json["lastSeconds"] as? NSNumber)?.doubleValue
+                ?? 30.0
+            let lastSec = max(0.5, min(300.0, rawSec.isFinite ? rawSec : 30.0))
+            let reason = ((json["reason"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.model else {
+                    self?.sendResponse(connection, status: "503 Service Unavailable", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+                    return
+                }
+                let buffer = model.slidingWindowBuffer
+                let outputRoot = URL(fileURLWithPath: model.resolvedProjectDir())
+                    .appendingPathComponent("world_model/v3_live_audit/debug_windows", isDirectory: true)
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self else { return }
+                    let result = buffer.dumpToDisk(lastSeconds: lastSec, outputRoot: outputRoot, reason: reason)
+                    let ok = (result["ok"] as? Bool) ?? false
+                    let status = ok ? "200 OK" : "500 Internal Server Error"
+                    let data = (try? JSONSerialization.data(withJSONObject: result, options: [])) ?? Data("{\"ok\":false}".utf8)
+                    self.sendResponse(connection, status: status, contentType: "application/json; charset=utf-8", body: data)
+                }
+            }
+            return
+        }
+
         sendResponse(connection, status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
     }
 
@@ -1652,7 +1975,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
         Cache-Control: no-store, no-cache, must-revalidate\r
         Access-Control-Allow-Origin: *\r
         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r
-        Access-Control-Allow-Headers: Content-Type\r
+        Access-Control-Allow-Headers: Content-Type, Accept\r
         Connection: keep-alive\r
         Keep-Alive: timeout=15, max=200\r
         \r\n

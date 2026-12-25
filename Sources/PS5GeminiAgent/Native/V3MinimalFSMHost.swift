@@ -24,6 +24,15 @@ public struct MinimalObs {
     public let depthCue6: [Double]
     public let flowMagMean: Double
     public let modelVersion: String
+    public let qteCls: Int
+    public let corridorDepth9: [Double]
+    public let corridorRoad9: [Double]
+    public let roadCenterX: Double
+    public let roadFrac: Double
+    public let gpsDetected: Bool
+    public let navSteerAux: Double
+    public let minimapNavSteer: Double
+    public let minimapGpsConf: Double
     public let mlAct: MinimalAction
     public let rawFrame: CVPixelBuffer? // 0% HUD 原始幀供 cv.match 使用
 
@@ -44,10 +53,25 @@ public struct MinimalObs {
         depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         flowMagMean: Double = 0.0,
         modelVersion: String = "",
+        qteCls: Int = 0,
+        corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
+        corridorRoad9: [Double] = Array(repeating: 0.5, count: 9),
+        roadCenterX: Double = 0.0,
+        roadFrac: Double = 0.0,
+        gpsDetected: Bool = false,
+        navSteerAux: Double = 0.0,
+        minimapNavSteer: Double = 0.0,
+        minimapGpsConf: Double = 0.0,
         mlAct: MinimalAction,
         rawFrame: CVPixelBuffer?
     ) {
         let safeFinite: (Double) -> Double = { $0.isFinite ? $0 : 0.0 }
+        let safeDepth9: [Double] = (corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
+        let safeRoad9: [Double] = (corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
+        }
         self.s1 = s1
         self.motion = safeFinite(motion)
         self.zDelta = safeFinite(zDelta)
@@ -64,6 +88,15 @@ public struct MinimalObs {
         self.depthCue6 = (depthCue6.count == 6 ? depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).map(safeFinite)
         self.flowMagMean = safeFinite(flowMagMean)
         self.modelVersion = modelVersion
+        self.qteCls = qteCls
+        self.corridorDepth9 = safeDepth9
+        self.corridorRoad9 = safeRoad9
+        self.roadCenterX = safeFinite(roadCenterX)
+        self.roadFrac = safeFinite(roadFrac)
+        self.gpsDetected = gpsDetected
+        self.navSteerAux = safeFinite(navSteerAux)
+        self.minimapNavSteer = safeFinite(minimapNavSteer)
+        self.minimapGpsConf = safeFinite(minimapGpsConf)
         self.mlAct = mlAct
         self.rawFrame = rawFrame
     }
@@ -83,6 +116,23 @@ public struct MinimalStepResult {
     public let stopReason: String?
     public let guardFlags: [String: Any]
     public let taskDone: Bool
+    public let callStack: [String]
+
+    public init(
+        action: MinimalAction,
+        emergencyStop: Bool,
+        stopReason: String?,
+        guardFlags: [String: Any],
+        taskDone: Bool,
+        callStack: [String] = []
+    ) {
+        self.action = action
+        self.emergencyStop = emergencyStop
+        self.stopReason = stopReason
+        self.guardFlags = guardFlags
+        self.taskDone = taskDone
+        self.callStack = callStack
+    }
 }
 
 public protocol MinimalCVMatcher: AnyObject {
@@ -102,21 +152,48 @@ public final class V3MinimalFSMHost {
     private var previousTaskSource: String?
     private var activeFrame: CVPixelBuffer?
     private var lastError: String?
+    private var lastOverridesJSON: String?
+    private var _registeredSkills: [String] = []
+    private var _activeCallStack: [String] = []
 
     private static let preludeJS = """
+    globalThis.__FSM_OVERRIDES__ = globalThis.__FSM_OVERRIDES__ || {};
+    function __setOverridesJSON(jsonStr) {
+      try {
+        const parsed = JSON.parse(String(jsonStr || "{}"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+        globalThis.__FSM_OVERRIDES__ = parsed;
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    }
     const __skills = {};
     let __mainGen = null;
     let __depth = 0;
     const __MAX_DEPTH = 6;
+    let __callStack = [];
 
     function registerSkill(name, fn) { __skills[name] = fn; }
+    function __getRegisteredSkills() { return Object.keys(__skills).sort(); }
+    function __getActiveCallStack() { return __callStack.slice(); }
+    function __stopRun() {
+      __mainGen = null;
+      __callStack = [];
+      __depth = 0;
+    }
+
     function* call(name, cfg) {
       if (__depth >= __MAX_DEPTH) return { ok: false, reason: "max_call_depth" };
       const fn = __skills[name];
       if (!fn) return { ok: false, reason: "missing_skill:" + name };
       __depth++;
+      __callStack.push(String(name));
       try { return yield* fn(__ctx, cfg || {}); }
-      finally { __depth--; }
+      finally {
+        __callStack.pop();
+        __depth--;
+      }
     }
     const __ctx = {
       obs: {
@@ -124,7 +201,11 @@ public final class V3MinimalFSMHost {
         upperHoodLCR: [0.85, 0.85, 0.85], rawFrameDiff: 0,
         actConf: 1, rawActConf: 1, oodConf: 1, rawNeuralRiskProb: 0,
         egoSpeed: 0, closingRateC: 0, depthCue6: [0, 0, 0, 0, 0, 0],
-        flowMagMean: 0, modelVersion: "",
+        flowMagMean: 0, modelVersion: "", qteCls: 0,
+        corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        roadCenterX: 0, roadFrac: 0, gpsDetected: false, navSteerAux: 0,
+        minimapNavSteer: 0, minimapGpsConf: 0,
         mlAct: {}
       },
       flags: {},
@@ -135,22 +216,57 @@ public final class V3MinimalFSMHost {
       if (typeof resetStaticGuards === "function") resetStaticGuards();
       const fn = __skills[entryName];
       if (!fn) throw new Error("Entry skill not found: " + entryName);
-      __mainGen = fn(__ctx, cfg || {});
+      __depth = 0;
+      __callStack = [String(entryName)];
+      __mainGen = (function* () {
+        try {
+          return yield* fn(__ctx, cfg || {});
+        } finally {
+          __callStack = [];
+          __depth = 0;
+        }
+      })();
     }
     function __tick(obs) {
       __ctx.obs = obs;
       let act = Object.assign({ lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"neural" }, obs.mlAct || {});
       let done = false;
       if (__mainGen) {
-        const r = __mainGen.next();
-        done = !!r.done;
-        if (!done && r.value && typeof r.value === "object") {
-          act = Object.assign({ lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"fsm" }, r.value);
+        try {
+          const r = __mainGen.next();
+          done = !!r.done;
+          if (done) {
+            __mainGen = null;
+            __callStack = [];
+            __depth = 0;
+          } else if (r.value && typeof r.value === "object") {
+            act = Object.assign({ lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"fsm" }, r.value);
+          }
+        } catch (err) {
+          __mainGen = null;
+          __callStack = [];
+          __depth = 0;
+          throw err;
         }
       }
       const g = (typeof checkStaticGuards === "function") ? checkStaticGuards(obs, act) : { stop: false, flags: {} };
+      if (g && g.action && typeof g.action === "object") {
+        act = g.action;
+      }
       __ctx.flags = (g && g.flags) ? g.flags : {};
-      return { action: act, stop: !!(g && g.stop), stopReason: g && g.reason ? String(g.reason) : null, flags: __ctx.flags, done };
+      if (g && g.stop) {
+        __mainGen = null;
+        __callStack = [];
+        __depth = 0;
+      }
+      return {
+        action: act,
+        stop: !!(g && g.stop),
+        stopReason: g && g.reason ? String(g.reason) : null,
+        flags: __ctx.flags,
+        done,
+        callStack: __callStack.slice()
+      };
     }
     """
 
@@ -159,10 +275,58 @@ public final class V3MinimalFSMHost {
         self.matcher = matcher
     }
 
-    /// 熱載入動態腳本（Slot 2）；Slot 1 靜態守護永遠重新載入受保護原檔，無法被熱載入篡改
+    public var registeredSkills: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _registeredSkills
+    }
+
+    public var activeCallStack: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _activeCallStack
+    }
+
+    public var hasCurrentScript: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentTaskSource != nil
+    }
+
+    public func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = ctx?.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
+        _activeCallStack = []
+    }
+
+    /// Parses and injects `globalThis.__FSM_OVERRIDES__ = JSON.parse(jsonString)` live into the active `JSContext`
+    /// WITHOUT resetting the running coroutine (`__mainGen` / `__callStack`), and caches `lastOverridesJSON`
+    /// so subsequent `hotReload` / `restartCurrent` calls automatically re-inject it.
     @discardableResult
-    public func hotReload(taskScripts: [String], entrySkill: String, entryCfg: [String: Any] = [:]) -> Result<Void, Error> {
-        let combinedTask = taskScripts.joined(separator: "\n;\n")
+    public func setOverridesJSON(_ jsonString: String) -> Bool {
+        guard let data = jsonString.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+              parsed is [String: Any] else {
+            return false
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if let activeCtx = ctx {
+            let applied = activeCtx.objectForKeyedSubscript("__setOverridesJSON")?
+                .call(withArguments: [jsonString])?.toBool() ?? false
+            guard applied else { return false }
+        }
+        lastOverridesJSON = jsonString
+        return true
+    }
+
+    private func buildAndStartContext(
+        combinedTask: String,
+        entrySkill: String,
+        entryCfg: [String: Any],
+        recordAsPrevious: Bool
+    ) -> Result<Void, Error> {
         guard let newVM = JSVirtualMachine(), let newCtx = JSContext(virtualMachine: newVM) else {
             return .failure(NSError(domain: "V3MinimalFSM", code: 1, userInfo: [NSLocalizedDescriptionKey: "JSContext init failed"]))
         }
@@ -177,8 +341,17 @@ public final class V3MinimalFSMHost {
         }
         newCtx.setObject(nativeMatch, forKeyedSubscript: "__nativeMatch" as NSString)
 
-        // 依序載入：Prelude → 靜態守護(受保護) → 動態任務腳本
+        let cachedOverridesJSON: String? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return lastOverridesJSON
+        }()
+
+        // 依序載入：Prelude → Overrides 注入 → 靜態守護(受保護) → 動態任務腳本
         newCtx.evaluateScript(Self.preludeJS)
+        if let overridesJSON = cachedOverridesJSON {
+            _ = newCtx.objectForKeyedSubscript("__setOverridesJSON")?.call(withArguments: [overridesJSON])
+        }
         newCtx.evaluateScript(staticGuardsSource)
         newCtx.evaluateScript(combinedTask)
         if let err = evalErr {
@@ -190,14 +363,50 @@ public final class V3MinimalFSMHost {
             return .failure(NSError(domain: "V3MinimalFSM", code: 3, userInfo: [NSLocalizedDescriptionKey: err]))
         }
 
+        let skills = (newCtx.objectForKeyedSubscript("__getRegisteredSkills")?.call(withArguments: [])?.toArray() as? [String]) ?? []
+        let initialStack = (newCtx.objectForKeyedSubscript("__getActiveCallStack")?.call(withArguments: [])?.toArray() as? [String]) ?? [entrySkill]
+
         lock.lock()
-        previousTaskSource = currentTaskSource
+        if recordAsPrevious {
+            previousTaskSource = currentTaskSource
+        }
         currentTaskSource = combinedTask
         vm = newVM
         ctx = newCtx
+        _registeredSkills = skills
+        _activeCallStack = initialStack
         lastError = nil
         lock.unlock()
         return .success(())
+    }
+
+    /// 熱載入動態腳本（Slot 2）；Slot 1 靜態守護永遠重新載入受保護原檔，無法被熱載入篡改
+    @discardableResult
+    public func hotReload(taskScripts: [String], entrySkill: String, entryCfg: [String: Any] = [:]) -> Result<Void, Error> {
+        let combinedTask = taskScripts.joined(separator: "\n;\n")
+        return buildAndStartContext(
+            combinedTask: combinedTask,
+            entrySkill: entrySkill,
+            entryCfg: entryCfg,
+            recordAsPrevious: true
+        )
+    }
+
+    /// 重新啟動已載入的 Slot 2 腳本（保留 previousTaskSource 以便回滾）
+    @discardableResult
+    public func restartCurrent(entrySkill: String, entryCfg: [String: Any] = [:]) -> Result<Void, Error> {
+        lock.lock()
+        let cur = currentTaskSource
+        lock.unlock()
+        guard let cur else {
+            return .failure(NSError(domain: "V3MinimalFSM", code: 5, userInfo: [NSLocalizedDescriptionKey: "No current script"]))
+        }
+        return buildAndStartContext(
+            combinedTask: cur,
+            entrySkill: entrySkill,
+            entryCfg: entryCfg,
+            recordAsPrevious: false
+        )
     }
 
     public func rollback(entrySkill: String) -> Result<Void, Error> {
@@ -215,13 +424,20 @@ public final class V3MinimalFSMHost {
         lock.lock()
         defer { lock.unlock() }
         guard let ctx else {
-            return MinimalStepResult(action: obs.mlAct, emergencyStop: false, stopReason: nil, guardFlags: [:], taskDone: true)
+            _activeCallStack = []
+            return MinimalStepResult(action: obs.mlAct, emergencyStop: false, stopReason: nil, guardFlags: [:], taskDone: true, callStack: [])
         }
         activeFrame = obs.rawFrame
         defer { activeFrame = nil }
 
         let safeFinite: (Double) -> Double = { $0.isFinite ? $0 : 0.0 }
         let safeDepthCue6: [Double] = (obs.depthCue6.count == 6 ? obs.depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).map(safeFinite)
+        let safeCorridorDepth9: [Double] = (obs.corridorDepth9.count == 9 ? obs.corridorDepth9 : Array(repeating: 0.85, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
+        let safeCorridorRoad9: [Double] = (obs.corridorRoad9.count == 9 ? obs.corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
+        }
         let obsDict: [String: Any] = [
             "s1": obs.s1,
             "motion": safeFinite(obs.motion),
@@ -239,6 +455,15 @@ public final class V3MinimalFSMHost {
             "depthCue6": safeDepthCue6,
             "flowMagMean": safeFinite(obs.flowMagMean),
             "modelVersion": obs.modelVersion,
+            "qteCls": obs.qteCls,
+            "corridorDepth9": safeCorridorDepth9,
+            "corridorRoad9": safeCorridorRoad9,
+            "roadCenterX": safeFinite(obs.roadCenterX),
+            "roadFrac": safeFinite(obs.roadFrac),
+            "gpsDetected": obs.gpsDetected,
+            "navSteerAux": safeFinite(obs.navSteerAux),
+            "minimapNavSteer": safeFinite(obs.minimapNavSteer),
+            "minimapGpsConf": safeFinite(obs.minimapGpsConf),
             "mlAct": [
                 "lx": obs.mlAct.lx, "ly": obs.mlAct.ly,
                 "rx": obs.mlAct.rx, "ry": obs.mlAct.ry,
@@ -247,7 +472,8 @@ public final class V3MinimalFSMHost {
             ],
         ]
         guard let res = ctx.objectForKeyedSubscript("__tick")?.call(withArguments: [obsDict])?.toDictionary() as? [String: Any] else {
-            return MinimalStepResult(action: obs.mlAct, emergencyStop: true, stopReason: "JS_TICK_FAILED", guardFlags: [:], taskDone: true)
+            _activeCallStack = []
+            return MinimalStepResult(action: obs.mlAct, emergencyStop: true, stopReason: "JS_TICK_FAILED", guardFlags: [:], taskDone: true, callStack: [])
         }
         let a = (res["action"] as? [String: Any]) ?? [:]
         var act = MinimalAction()
@@ -264,6 +490,8 @@ public final class V3MinimalFSMHost {
         let stopReason = res["stopReason"] as? String
         let flags = (res["flags"] as? [String: Any]) ?? [:]
         let done = (res["done"] as? Bool) ?? false
-        return MinimalStepResult(action: act, emergencyStop: stop, stopReason: stopReason, guardFlags: flags, taskDone: done)
+        let rawStack = (res["callStack"] as? [String]) ?? []
+        _activeCallStack = (stop || done) ? [] : rawStack
+        return MinimalStepResult(action: act, emergencyStop: stop, stopReason: stopReason, guardFlags: flags, taskDone: done, callStack: _activeCallStack)
     }
 }

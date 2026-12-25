@@ -1,0 +1,1504 @@
+{
+  "schemaVersion": "1.2",
+  "generatedAt": "2026-12-25T00:52:31Z",
+  "sourceDir": "config/fsm",
+  "guardConfig": {
+    "k2ZeroMotionStopSec": 30.0,
+    "k3HotwireSec": 8.0,
+    "k4WaterStuckSec": 30.0,
+    "k5MaxSingleStateSec": 30.0,
+    "moveMotionThresh": 0.35,
+    "minMovedRatioToExempt": 0.08
+  },
+  "stageActionMasks": {
+    "door_prompt_triangle": {
+      "stage": "door_prompt_triangle",
+      "file": "config/fsm/static_guards.js",
+      "line": 20,
+      "allowAxes": [],
+      "allowButtons": [
+        "triangle"
+      ],
+      "axisLimits": {}
+    },
+    "qte_lockpick": {
+      "stage": "qte_lockpick",
+      "file": "config/fsm/static_guards.js",
+      "line": 25,
+      "allowAxes": [
+        "rx",
+        "ry"
+      ],
+      "allowButtons": [],
+      "axisLimits": {}
+    },
+    "qte_mash_circle": {
+      "stage": "qte_mash_circle",
+      "file": "config/fsm/static_guards.js",
+      "line": 30,
+      "allowAxes": [],
+      "allowButtons": [
+        "circle"
+      ],
+      "axisLimits": {}
+    },
+    "qte_mash_square": {
+      "stage": "qte_mash_square",
+      "file": "config/fsm/static_guards.js",
+      "line": 35,
+      "allowAxes": [],
+      "allowButtons": [
+        "square"
+      ],
+      "axisLimits": {}
+    },
+    "driving": {
+      "stage": "driving",
+      "file": "config/fsm/static_guards.js",
+      "line": 40,
+      "allowAxes": [
+        "lx",
+        "r2",
+        "l2"
+      ],
+      "allowButtons": [],
+      "axisLimits": {}
+    },
+    "map_waypoint": {
+      "stage": "map_waypoint",
+      "file": "config/fsm/static_guards.js",
+      "line": 45,
+      "allowAxes": [],
+      "allowButtons": [
+        "touchpad",
+        "options",
+        "dpad_down",
+        "dpad_up",
+        "dpad_left",
+        "dpad_right",
+        "cross",
+        "circle"
+      ],
+      "axisLimits": {}
+    },
+    "sell_car_menu": {
+      "stage": "sell_car_menu",
+      "file": "config/fsm/static_guards.js",
+      "line": 59,
+      "allowAxes": [],
+      "allowButtons": [
+        "dpad_down",
+        "dpad_up",
+        "cross",
+        "circle"
+      ],
+      "axisLimits": {}
+    },
+    "on_foot": {
+      "stage": "on_foot",
+      "file": "config/fsm/static_guards.js",
+      "line": 64,
+      "allowAxes": [
+        "lx",
+        "ly",
+        "rx"
+      ],
+      "allowButtons": [
+        "cross"
+      ],
+      "axisLimits": {
+        "rx": [
+          -0.45,
+          0.45
+        ]
+      }
+    }
+  },
+  "defaultOverrides": {
+    "version": 1,
+    "nodeParams": {
+      "opt_a_driving_shield": {
+        "takeoverActConf": 0.8,
+        "takeoverOodConf": 0.78,
+        "wRoad": 0.4,
+        "wNav": 0.4,
+        "wCenter": 0.2,
+        "corridorCruiseR2": 0.65,
+        "corridorSteerGain": 0.85,
+        "minBinClearance": 0.35,
+        "hoodNearThresh": 0.56,
+        "egoHighSpeedThresh": 0.35
+      },
+      "opt_a_toggle_shield": {
+        "takeoverActConf": 0.8,
+        "takeoverOodConf": 0.78,
+        "wRoad": 0.4,
+        "wNav": 0.4,
+        "wCenter": 0.2,
+        "corridorCruiseR2": 0.65,
+        "corridorSteerGain": 0.85,
+        "minBinClearance": 0.35,
+        "hoodNearThresh": 0.56,
+        "egoHighSpeedThresh": 0.35
+      },
+      "qte_lockpick": {
+        "weakScore": 0.66,
+        "hotRedScore": 0.48,
+        "holdSec": 1.35,
+        "spinGuardMotion": 6.5
+      },
+      "steal_car": {
+        "triHoldSec": 0.65,
+        "hotwireHz": 7.1
+      },
+      "steal_and_sell_car": {
+        "scanRx": 0.45,
+        "driveSliceSec": 20.0
+      }
+    },
+    "stageMasks": {
+      "door_prompt_triangle": {
+        "allowAxes": [],
+        "allowButtons": [
+          "triangle"
+        ],
+        "axisLimits": {}
+      },
+      "qte_lockpick": {
+        "allowAxes": [
+          "rx",
+          "ry"
+        ],
+        "allowButtons": [],
+        "axisLimits": {}
+      },
+      "qte_mash_circle": {
+        "allowAxes": [],
+        "allowButtons": [
+          "circle"
+        ],
+        "axisLimits": {}
+      },
+      "qte_mash_square": {
+        "allowAxes": [],
+        "allowButtons": [
+          "square"
+        ],
+        "axisLimits": {}
+      },
+      "driving": {
+        "allowAxes": [
+          "lx",
+          "r2",
+          "l2"
+        ],
+        "allowButtons": [],
+        "axisLimits": {}
+      },
+      "map_waypoint": {
+        "allowAxes": [],
+        "allowButtons": [
+          "touchpad",
+          "options",
+          "dpad_down",
+          "dpad_up",
+          "dpad_left",
+          "dpad_right",
+          "cross",
+          "circle"
+        ],
+        "axisLimits": {}
+      },
+      "sell_car_menu": {
+        "allowAxes": [],
+        "allowButtons": [
+          "dpad_down",
+          "dpad_up",
+          "cross",
+          "circle"
+        ],
+        "axisLimits": {}
+      },
+      "on_foot": {
+        "allowAxes": [
+          "lx",
+          "ly",
+          "rx"
+        ],
+        "allowButtons": [
+          "cross"
+        ],
+        "axisLimits": {
+          "rx": 0.45
+        }
+      }
+    },
+    "customConditions": [
+      {
+        "id": "example_high_risk_brake",
+        "enabled": false,
+        "stage": "driving",
+        "field": "rawNeuralRiskProb",
+        "op": ">=",
+        "value": 0.85,
+        "actionType": "force_brake",
+        "actionParams": {
+          "l2": 0.8
+        },
+        "note": "範例：風險 >= 85% 時強制煞車"
+      }
+    ]
+  },
+  "summary": {
+    "totalNodes": 18,
+    "skillCount": 11,
+    "guardCount": 5,
+    "stageMaskCount": 8,
+    "ioNodeCount": 2,
+    "toggleCount": 11,
+    "toggleDependencyCount": 16,
+    "totalEdges": 30,
+    "sfToSfEdgeCount": 8,
+    "sfToSfCallSiteCount": 12,
+    "sfToGfEdgeCount": 11,
+    "gfToSfEdgeCount": 5
+  },
+  "nodes": [
+    {
+      "id": "obs_input",
+      "kind": "io",
+      "slot": 0,
+      "tier": "input",
+      "label": "V3.3 Obs Input",
+      "file": "Sources/PS5GeminiAgent/Native/V3MinimalFSMHost.swift",
+      "line": 1,
+      "summary": "60 Hz sensor & neural observation bus: s1 state, motion, egoSpeed, upperHoodLCR [uL,uC,uR], rawFrameDiff, oodConf, actConf, qteCls, engineRunning, mlAct, and CPU cv.match().",
+      "fields": [
+        "s1",
+        "dt",
+        "motion",
+        "zDelta",
+        "egoSpeed",
+        "upperHoodLCR",
+        "corridorDepth9",
+        "corridorRoad9",
+        "roadCenterX",
+        "roadFrac",
+        "gpsDetected",
+        "navSteerAux",
+        "minimapNavSteer",
+        "minimapGpsConf",
+        "rawFrameDiff",
+        "oodConf",
+        "actConf",
+        "rawNeuralRiskProb",
+        "qteCls",
+        "engineRunning",
+        "mlAct",
+        "cv.match"
+      ]
+    },
+    {
+      "id": "main_loop",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "orchestrator",
+      "label": "main_loop",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 684,
+      "endLine": 725,
+      "registerLine": 731,
+      "summary": "Top-level continuous mission outer loop (while (true)): repeatedly delegates to steal_and_sell_car with a 1-tick neutral yield between rounds so Minimal FSM never drops out to legacy rule-based control (optional cfg.maxRounds for tests).",
+      "callees": [
+        "steal_and_sell_car"
+      ],
+      "toggles": [],
+      "flagsRead": [],
+      "stages": [
+        "on_foot",
+        "driving",
+        "sell_car_menu"
+      ],
+      "cvSignatures": [],
+      "yieldTags": [
+        "main_loop_next_round"
+      ]
+    },
+    {
+      "id": "steal_and_sell_car",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "orchestrator",
+      "label": "steal_and_sell_car",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 303,
+      "endLine": 675,
+      "registerLine": 730,
+      "summary": "4-stage mission orchestrator: scan_for_car -> move_to_car -> steal_car -> post-steal getaway -> optional Pay 'n' Spray waypoint -> 20s driving slices (opt_a_toggle_shield + K3 hotwire) -> sell_car_menu.",
+      "callees": [
+        "steal_car",
+        "set_paynspray_waypoint",
+        "k3_hotwire",
+        "opt_a_toggle_shield",
+        "sell_car_menu"
+      ],
+      "toggles": [
+        "hotwireK3",
+        "sellCarMenu",
+        "doorLockpickQTE",
+        "breakWindowFallback"
+      ],
+      "flagsRead": [
+        "k3NeedsHotwire"
+      ],
+      "stages": [
+        "on_foot",
+        "driving",
+        "sell_car_menu"
+      ],
+      "cvSignatures": [],
+      "yieldTags": [
+        "neg:neural_passthrough",
+        "mission_scan_for_car",
+        "pos:steal_getaway",
+        "mission_continuous_idle"
+      ]
+    },
+    {
+      "id": "steal_car",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "domain",
+      "label": "steal_car",
+      "file": "config/fsm/steal_car.js",
+      "line": 149,
+      "endLine": 462,
+      "registerLine": 466,
+      "summary": "Composable car-theft skill: wake camera, hold triangle, qte_lockpick (door), post-lockpick/break-window square fallback, wait seated, and K3 hotwire.",
+      "callees": [
+        "qte_lockpick",
+        "k3_hotwire"
+      ],
+      "toggles": [
+        "breakWindowFallback",
+        "doorLockpickQTE",
+        "hotwireK3"
+      ],
+      "flagsRead": [
+        "k3NeedsHotwire"
+      ],
+      "stages": [
+        "door_prompt_triangle",
+        "qte_lockpick",
+        "qte_mash_circle",
+        "qte_mash_square",
+        "on_foot"
+      ],
+      "cvSignatures": [
+        "LOCKPICK_RING_SIG"
+      ],
+      "yieldTags": [
+        "steal_wake_cam",
+        "steal_wake_cam_wait",
+        "steal_hold_tri",
+        "steal_hold_tri_settle",
+        "steal_post_lockpick_board",
+        "steal_cancel_lockpick",
+        "steal_cancel_lockpick_settle",
+        "steal_break_window",
+        "steal_break_window_settle",
+        "steal_wait_seated",
+        "door_lockpick_qte"
+      ]
+    },
+    {
+      "id": "opt_a_toggle_shield",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "domain",
+      "label": "opt_a_toggle_shield",
+      "file": "config/fsm/opt_a_toggle_shield.js",
+      "line": 238,
+      "endLine": 790,
+      "registerLine": 793,
+      "summary": "Toggleable Option A driving safety shield + 3-in-1 Corridor Driving SF (Navigation + 9-bin Depth + 9-bin Road SemSeg + Center bias) with live takeoverActConf/takeoverOodConf hot-tuning, crashCutBrake, upperHoodShield, phantomL2Filter, throttleFloor, bumperUnstuck, V3.3 egoSpeed steer clamp, and blockVehicleBailout.",
+      "callees": [],
+      "toggles": [
+        "bumperUnstuck",
+        "crashCutBrake",
+        "upperHoodShield",
+        "oodCaution",
+        "phantomL2Filter",
+        "throttleFloor",
+        "blockVehicleBailout"
+      ],
+      "flagsRead": [
+        "k3NeedsHotwire",
+        "forceCorridorSF"
+      ],
+      "stages": [
+        "on_foot",
+        "door_prompt_triangle",
+        "driving",
+        "sell_car_menu"
+      ],
+      "cvSignatures": [],
+      "yieldTags": [
+        "neg:neural_passthrough",
+        "crash_cut_brake",
+        "door_prompt_triangle",
+        "ego_stuck_rev",
+        "bumper_unstuck",
+        "corridor_sf_drive",
+        "drop_phantom_l2",
+        "ood_caution",
+        "cruise_floor",
+        "highspeed_steer",
+        "block_bailout",
+        "neural_passthrough"
+      ]
+    },
+    {
+      "id": "opt_a_driving_shield",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "domain",
+      "label": "opt_a_driving_shield",
+      "file": "config/fsm/opt_a_driving_shield.js",
+      "line": 187,
+      "endLine": 600,
+      "registerLine": 603,
+      "summary": "Standalone Option A continuous driving safety shield + 3-in-1 Corridor Driving SF (Navigation + 9-bin Depth + 9-bin Road SemSeg + Center bias) with live takeoverActConf/takeoverOodConf hot-tuning, upper-hood 3-sector collision shield, phantom L2 filter, V3.3 egoSpeed steer clamp & stuck recovery, and zero-TriLeak guard.",
+      "callees": [],
+      "toggles": [],
+      "flagsRead": [
+        "k3NeedsHotwire",
+        "forceCorridorSF"
+      ],
+      "stages": [
+        "on_foot",
+        "door_prompt_triangle",
+        "sell_car_menu",
+        "driving"
+      ],
+      "cvSignatures": [],
+      "yieldTags": [
+        "opt_a_door_prompt_triangle",
+        "opt_a_pass_",
+        "opt_a_pullout_creep",
+        "opt_a_k3_engine_off",
+        "opt_a_ego_stuck_rev",
+        "opt_a_side_keepout",
+        "opt_a_drop_false_reverse",
+        "opt_a_drop_phantom_l2",
+        "opt_a_drive_pass"
+      ]
+    },
+    {
+      "id": "qte_lockpick",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "atomic",
+      "label": "qte_lockpick",
+      "file": "config/fsm/qte_lockpick.js",
+      "line": 102,
+      "endLine": 313,
+      "registerLine": 317,
+      "summary": "6-step (R) lockpick/ignition QTE loop using CV ring + hot-red signatures (coarse sweep -> fine slow-down -> red peak hold -> unlock/ignition verify, with camera-spin false-ring abort).",
+      "callees": [],
+      "toggles": [],
+      "flagsRead": [],
+      "stages": [
+        "qte_lockpick"
+      ],
+      "cvSignatures": [
+        "LOCKPICK_RING_SIG",
+        "LOCKPICK_HOT_RED_SIG"
+      ],
+      "yieldTags": [
+        "lockpick_wait_ring",
+        "lockpick_hold_peak"
+      ]
+    },
+    {
+      "id": "k3_hotwire",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "atomic",
+      "label": "k3_hotwire",
+      "file": "config/fsm/steal_car.js",
+      "line": 71,
+      "endLine": 147,
+      "registerLine": 465,
+      "summary": "Vehicle ignition / hotwire QTE: interleaved circle-mash pulses with right-stick ignition sweep and R2 throttle pulses; toggleable via hotwireK3.",
+      "callees": [],
+      "toggles": [
+        "hotwireK3"
+      ],
+      "flagsRead": [],
+      "stages": [
+        "qte_mash_circle"
+      ],
+      "cvSignatures": [],
+      "yieldTags": [
+        "hotwire_k3",
+        "steal_k3_hotwire"
+      ]
+    },
+    {
+      "id": "set_paynspray_waypoint",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "atomic",
+      "label": "set_paynspray_waypoint",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 149,
+      "endLine": 196,
+      "registerLine": 729,
+      "summary": "Deterministic zero-VLM map macro that opens pause map and marks the nearest Pay 'n' Spray (給點顏色噴漆店) GPS waypoint.",
+      "callees": [],
+      "toggles": [],
+      "flagsRead": [],
+      "stages": [
+        "map_waypoint"
+      ],
+      "cvSignatures": [],
+      "yieldTags": []
+    },
+    {
+      "id": "sell_car_menu",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "atomic",
+      "label": "sell_car_menu",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 61,
+      "endLine": 142,
+      "registerLine": 728,
+      "summary": "Pay 'n' Spray menu navigator: bounded <=15s dpad_down + cross confirmation pulses until menu exits to on_foot; toggleable via sellCarMenu.",
+      "callees": [],
+      "toggles": [
+        "sellCarMenu"
+      ],
+      "flagsRead": [],
+      "stages": [
+        "sell_car_menu",
+        "on_foot"
+      ],
+      "cvSignatures": [],
+      "yieldTags": [
+        "sell_car_menu",
+        "sell_menu_nav",
+        "sell_menu_confirm",
+        "sell_menu_wait"
+      ]
+    },
+    {
+      "id": "qte_mash_square",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "atomic",
+      "label": "qte_mash_square",
+      "file": "config/fsm/qte_mash_square.js",
+      "line": 12,
+      "endLine": 49,
+      "registerLine": 52,
+      "summary": "Generic square-button mash QTE driven by SQUARE_ICON_SIG CV template match until prompt clears.",
+      "callees": [],
+      "toggles": [],
+      "flagsRead": [],
+      "stages": [
+        "qte_mash_square"
+      ],
+      "cvSignatures": [
+        "SQUARE_ICON_SIG"
+      ],
+      "yieldTags": [
+        "qte_mash_square",
+        "qte_mash_square_check"
+      ]
+    },
+    {
+      "id": "qte_prompt_guard",
+      "kind": "sf",
+      "slot": 2,
+      "tier": "atomic",
+      "label": "qte_prompt_guard",
+      "file": "config/fsm/qte_prompt_guard.js",
+      "line": 28,
+      "endLine": 190,
+      "registerLine": 192,
+      "summary": "Toggleable generic QTE & interactive prompt guard (mash or hold mode) consuming live CV signatures from /api/v3/fsm/extract with shadow bypass tagging.",
+      "callees": [],
+      "toggles": [],
+      "flagsRead": [],
+      "stages": [
+        "door_prompt_triangle",
+        "qte_mash_square",
+        "qte_mash_circle",
+        "sell_car_menu",
+        "driving",
+        "on_foot"
+      ],
+      "cvSignatures": [
+        "cfg.sig (dynamic)"
+      ],
+      "yieldTags": [
+        "qte_"
+      ]
+    },
+    {
+      "id": "gf_k2",
+      "kind": "gf",
+      "slot": 1,
+      "tier": "guard",
+      "ruleId": "K2",
+      "label": "K2 Zero Motion Stop",
+      "file": "config/fsm/static_guards.js",
+      "line": 507,
+      "thresholdSec": 30.0,
+      "condition": "!isMoving && zDelta < 0.015 (motion < 0.35) for >= 30s",
+      "action": "emergency_stop",
+      "reason": "K2_ZERO_MOTION_STOP",
+      "flag": null,
+      "summary": "連續零位移急停"
+    },
+    {
+      "id": "gf_k3",
+      "kind": "gf",
+      "slot": 1,
+      "tier": "guard",
+      "ruleId": "K3",
+      "label": "K3 Rev Zero Speed",
+      "file": "config/fsm/static_guards.js",
+      "line": 513,
+      "thresholdSec": 8.0,
+      "condition": "s1 === \"in_vehicle\" && r2 > 0.5 && !isMoving && !safeObs.engineRunning for >= 8s",
+      "action": "flag:k3NeedsHotwire",
+      "reason": "k3NeedsHotwire",
+      "flag": "k3NeedsHotwire",
+      "summary": "車內全油門零速滿 8s → 設旗標提醒動態腳本需要點火"
+    },
+    {
+      "id": "gf_k4",
+      "kind": "gf",
+      "slot": 1,
+      "tier": "guard",
+      "ruleId": "K4",
+      "label": "K4 Water Stuck Stop",
+      "file": "config/fsm/static_guards.js",
+      "line": 518,
+      "thresholdSec": 30.0,
+      "condition": "s1 === \"in_water\" && !isMoving for >= 30s",
+      "action": "emergency_stop",
+      "reason": "K4_WATER_STUCK_30S",
+      "flag": null,
+      "summary": "水中無有效游動滿 30s → 急停（真正在水中游動推進時不會誤殺）"
+    },
+    {
+      "id": "gf_k5",
+      "kind": "gf",
+      "slot": 1,
+      "tier": "guard",
+      "ruleId": "K5",
+      "label": "K5 Single-State 30s Cap",
+      "file": "config/fsm/static_guards.js",
+      "line": 525,
+      "thresholdSec": 30.0,
+      "condition": "tagDwellSec >= 30s && !(movingStates[s1] && movedRatio >= 0.08)",
+      "action": "emergency_stop",
+      "reason": "K5_STATE_OVER_30S:",
+      "flag": null,
+      "summary": "單一狀態/動作 30s 硬上限（有持續移動的走路/開車/游泳豁免；其餘超過 30s 必須切分狀態）"
+    },
+    {
+      "id": "gf_k6",
+      "kind": "gf",
+      "slot": 1,
+      "tier": "guard",
+      "ruleId": "K6",
+      "label": "K6 Stage Action Mask",
+      "file": "config/fsm/static_guards.js",
+      "line": 482,
+      "thresholdSec": null,
+      "condition": "Every 60 Hz tick: applyStageActionMask(obs, action) enforces 8-stage allow-list (strips forbidden buttons & zeros/clamps disallowed axes)",
+      "action": "action_mask",
+      "reason": "K6_STAGE_ACTION_MASK",
+      "flag": "actionMaskStage",
+      "summary": "Per-Stage Hard Action Mask（60Hz 每幀在 DualSense 輸出前強制套用；支援即時 Web UI stageMasks 覆寫）",
+      "stageCount": 8,
+      "stages": [
+        "door_prompt_triangle",
+        "qte_lockpick",
+        "qte_mash_circle",
+        "qte_mash_square",
+        "driving",
+        "map_waypoint",
+        "sell_car_menu",
+        "on_foot"
+      ]
+    },
+    {
+      "id": "dualsense_output",
+      "kind": "io",
+      "slot": 0,
+      "tier": "output",
+      "label": "DualSense 60Hz Output",
+      "file": "Sources/PS5GeminiAgent/Native/V3MinimalFSMHost.swift",
+      "line": 1,
+      "summary": "Final virtual DualSense HID action stream after Slot 1 GF envelope approval and K6 Per-Stage Hard Action Masking — or neutral emergency stop on K2/K4/K5.",
+      "fields": [
+        "lx",
+        "ly",
+        "rx",
+        "ry",
+        "r2",
+        "l2",
+        "buttons",
+        "tag",
+        "stage",
+        "emergencyStop"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_obs__main_loop",
+      "type": "pipeline",
+      "from": "obs_input",
+      "to": "main_loop",
+      "label": "60 Hz obs + mlAct + cv.match",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 684,
+      "condition": "Default entrySkill (main_loop) on Start AI (autoStartMinimalFSM)"
+    },
+    {
+      "id": "e_sf_steal_car__qte_lockpick",
+      "type": "sf_to_sf",
+      "from": "steal_car",
+      "to": "qte_lockpick",
+      "label": "Ph 3 / 3b · (R) lockpick (2×)",
+      "file": "config/fsm/steal_car.js",
+      "line": 246,
+      "lines": [
+        246,
+        358
+      ],
+      "condition": "Phase 3: qte_lockpick (active when doorLockpickQTE === true, shadow negative-samp... [toggles.doorLockpickQTE] | Trial #4 fix: broken-into luxury cars (e.g. G-Wagon 貝飛特 迪布達) show a center (R) ig... [!isSeated(ctx.obs) && toggles.doorLockpickQTE && o.breakWindowIgnitio...]",
+      "callSites": [
+        {
+          "line": 246,
+          "condition": "Phase 3: qte_lockpick (active when doorLockpickQTE === true, shadow negative-samp... [toggles.doorLockpickQTE]",
+          "snippet": "lockpickRes = yield* ctx.call(\"qte_lockpick\", lockpickCfg);"
+        },
+        {
+          "line": 358,
+          "condition": "Trial #4 fix: broken-into luxury cars (e.g. G-Wagon 貝飛特 迪布達) show a center (R) ig... [!isSeated(ctx.obs) && toggles.doorLockpickQTE && o.breakWindowIgnitio...]",
+          "snippet": "breakWindowIgnitionRes = yield* ctx.call(\"qte_lockpick\", ignCfg);"
+        }
+      ]
+    },
+    {
+      "id": "e_sf_steal_car__k3_hotwire",
+      "type": "sf_to_sf",
+      "from": "steal_car",
+      "to": "k3_hotwire",
+      "label": "Ph 3a / 3b / 5 · hotwire (3×)",
+      "file": "config/fsm/steal_car.js",
+      "line": 288,
+      "lines": [
+        288,
+        367,
+        438
+      ],
+      "condition": "Phase 3a: Trial #21 fix [!ctx.obs.engineRunning] | Trial #2 fix: NEVER gate post-break-window k3_hotwire on raw camera motion alone [needInVehHotwire || needForcedHotwire] | Phase 5: steal_k3_hotwire (if ctx.flags.k3NeedsHotwire && toggles.hotwireK3) [needsK3]",
+      "callSites": [
+        {
+          "line": 288,
+          "condition": "Phase 3a: Trial #21 fix [!ctx.obs.engineRunning]",
+          "snippet": "postLockpickHotwireRes = yield* ctx.call(\"k3_hotwire\", {"
+        },
+        {
+          "line": 367,
+          "condition": "Trial #2 fix: NEVER gate post-break-window k3_hotwire on raw camera motion alone [needInVehHotwire || needForcedHotwire]",
+          "snippet": "breakWindowHotwireRes = yield* ctx.call(\"k3_hotwire\", {"
+        },
+        {
+          "line": 438,
+          "condition": "Phase 5: steal_k3_hotwire (if ctx.flags.k3NeedsHotwire && toggles.hotwireK3) [needsK3]",
+          "snippet": "const hwRes = yield* ctx.call(\"k3_hotwire\", {"
+        }
+      ]
+    },
+    {
+      "id": "e_sf_steal_and_sell_car__steal_car",
+      "type": "sf_to_sf",
+      "from": "steal_and_sell_car",
+      "to": "steal_car",
+      "label": "Stage 2 · on_foot steal",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 511,
+      "lines": [
+        511
+      ],
+      "condition": "Trial #3 safety fix: in unconfirmed free-roam (!assumeAtDoor & no vehicle/door co... [ctx.obs.s1 !== \"in_vehicle\" && ctx.obs.s1 !== \"menu\"]",
+      "callSites": [
+        {
+          "line": 511,
+          "condition": "Trial #3 safety fix: in unconfirmed free-roam (!assumeAtDoor & no vehicle/door co... [ctx.obs.s1 !== \"in_vehicle\" && ctx.obs.s1 !== \"menu\"]",
+          "snippet": "const stealRes = yield* ctx.call(\"steal_car\", stealCallCfg);"
+        }
+      ]
+    },
+    {
+      "id": "e_sf_steal_and_sell_car__set_paynspray_waypoint",
+      "type": "sf_to_sf",
+      "from": "steal_and_sell_car",
+      "to": "set_paynspray_waypoint",
+      "label": "Stage 3b · opt-in GPS",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 584,
+      "lines": [
+        584
+      ],
+      "condition": "Stage 3b (optional, opt-in): deterministic zero-VLM Pay 'n' Spray GPS waypoint [o.autoMarkPayNSpray && !globalShadow && !summary.payNSprayMarked && c...]",
+      "callSites": [
+        {
+          "line": 584,
+          "condition": "Stage 3b (optional, opt-in): deterministic zero-VLM Pay 'n' Spray GPS waypoint [o.autoMarkPayNSpray && !globalShadow && !summary.payNSprayMarked && c...]",
+          "snippet": "const wpRes = yield* ctx.call(\"set_paynspray_waypoint\", passToggleCfg);"
+        }
+      ]
+    },
+    {
+      "id": "e_sf_steal_and_sell_car__k3_hotwire",
+      "type": "sf_to_sf",
+      "from": "steal_and_sell_car",
+      "to": "k3_hotwire",
+      "label": "Stage 3 · K3 flag (2×)",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 592,
+      "lines": [
+        592,
+        618
+      ],
+      "condition": "Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks... [ctx.flags && ctx.flags.k3NeedsHotwire] | if (needsK3 && ctx.obs.s1 === \"in_vehicle\")",
+      "callSites": [
+        {
+          "line": 592,
+          "condition": "Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks... [ctx.flags && ctx.flags.k3NeedsHotwire]",
+          "snippet": "const hwPre = yield* ctx.call(\"k3_hotwire\", Object.assign({}, passToggleCfg, c.hotwire || {}));"
+        },
+        {
+          "line": 618,
+          "condition": "if (needsK3 && ctx.obs.s1 === \"in_vehicle\")",
+          "snippet": "const hwPost = yield* ctx.call(\"k3_hotwire\", Object.assign({}, passToggleCfg, c.hotwire || {}));"
+        }
+      ]
+    },
+    {
+      "id": "e_sf_steal_and_sell_car__opt_a_toggle_shield",
+      "type": "sf_to_sf",
+      "from": "steal_and_sell_car",
+      "to": "opt_a_toggle_shield",
+      "label": "Stage 3 · 20s drive slices",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 602,
+      "lines": [
+        602
+      ],
+      "condition": "Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks... [ctx.flags && ctx.flags.k3NeedsHotwire]",
+      "callSites": [
+        {
+          "line": 602,
+          "condition": "Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks... [ctx.flags && ctx.flags.k3NeedsHotwire]",
+          "snippet": "const driveRes = yield* ctx.call("
+        }
+      ]
+    },
+    {
+      "id": "e_sf_steal_and_sell_car__sell_car_menu",
+      "type": "sf_to_sf",
+      "from": "steal_and_sell_car",
+      "to": "sell_car_menu",
+      "label": "Stage 4 · s1===menu",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 639,
+      "lines": [
+        639
+      ],
+      "condition": "Stage 4: sell_car_menu (Pay 'n' Spray menu bounded to 15s) [ctx.obs.s1 === \"menu\"]",
+      "callSites": [
+        {
+          "line": 639,
+          "condition": "Stage 4: sell_car_menu (Pay 'n' Spray menu bounded to 15s) [ctx.obs.s1 === \"menu\"]",
+          "snippet": "const sellRes = yield* ctx.call("
+        }
+      ]
+    },
+    {
+      "id": "e_sf_main_loop__steal_and_sell_car",
+      "type": "sf_to_sf",
+      "from": "main_loop",
+      "to": "steal_and_sell_car",
+      "label": "Outer while(true) mission loop",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 696,
+      "lines": [
+        696
+      ],
+      "condition": "ctx.call(\"steal_and_sell_car\")",
+      "callSites": [
+        {
+          "line": 696,
+          "condition": "ctx.call(\"steal_and_sell_car\")",
+          "snippet": "lastResult = yield* ctx.call(\"steal_and_sell_car\", c);"
+        }
+      ]
+    },
+    {
+      "id": "e_enforce_main_loop__gf",
+      "type": "sf_to_gf",
+      "from": "main_loop",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_steal_and_sell_car__gf",
+      "type": "sf_to_gf",
+      "from": "steal_and_sell_car",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_steal_car__gf",
+      "type": "sf_to_gf",
+      "from": "steal_car",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_opt_a_toggle_shield__gf",
+      "type": "sf_to_gf",
+      "from": "opt_a_toggle_shield",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_opt_a_driving_shield__gf",
+      "type": "sf_to_gf",
+      "from": "opt_a_driving_shield",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_qte_lockpick__gf",
+      "type": "sf_to_gf",
+      "from": "qte_lockpick",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_k3_hotwire__gf",
+      "type": "sf_to_gf",
+      "from": "k3_hotwire",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_set_paynspray_waypoint__gf",
+      "type": "sf_to_gf",
+      "from": "set_paynspray_waypoint",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_sell_car_menu__gf",
+      "type": "sf_to_gf",
+      "from": "sell_car_menu",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_qte_mash_square__gf",
+      "type": "sf_to_gf",
+      "from": "qte_mash_square",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_enforce_qte_prompt_guard__gf",
+      "type": "sf_to_gf",
+      "from": "qte_prompt_guard",
+      "to": "gf_k6",
+      "targetSlot": 1,
+      "targetRules": [
+        "K2",
+        "K3",
+        "K4",
+        "K5",
+        "K6"
+      ],
+      "label": "60 Hz GF envelope (K2-K6)",
+      "file": "config/fsm/static_guards.js",
+      "line": 472,
+      "condition": "Every Slot 2 yielded action is validated & masked by checkStaticGuards(obs, action) [K2-K6] at 60 Hz"
+    },
+    {
+      "id": "e_fb_gf_k3__steal_car",
+      "type": "gf_to_sf",
+      "from": "gf_k3",
+      "to": "steal_car",
+      "flag": "k3NeedsHotwire",
+      "label": "ctx.flags.k3NeedsHotwire",
+      "file": "config/fsm/steal_car.js",
+      "line": 435,
+      "lines": [
+        435,
+        436
+      ],
+      "guardLine": 513,
+      "condition": "K3 sets ctx.flags.k3NeedsHotwire=true after >= 8s zero-speed revving; read at config/fsm/steal_car.js:435,436"
+    },
+    {
+      "id": "e_fb_gf_k3__opt_a_driving_shield",
+      "type": "gf_to_sf",
+      "from": "gf_k3",
+      "to": "opt_a_driving_shield",
+      "flag": "k3NeedsHotwire",
+      "label": "ctx.flags.k3NeedsHotwire",
+      "file": "config/fsm/opt_a_driving_shield.js",
+      "line": 458,
+      "lines": [
+        458
+      ],
+      "guardLine": 513,
+      "condition": "K3 sets ctx.flags.k3NeedsHotwire=true after >= 8s zero-speed revving; read at config/fsm/opt_a_driving_shield.js:458"
+    },
+    {
+      "id": "e_fb_gf_k3__opt_a_toggle_shield",
+      "type": "gf_to_sf",
+      "from": "gf_k3",
+      "to": "opt_a_toggle_shield",
+      "flag": "k3NeedsHotwire",
+      "label": "ctx.flags.k3NeedsHotwire",
+      "file": "config/fsm/opt_a_toggle_shield.js",
+      "line": 335,
+      "lines": [
+        335,
+        550,
+        655,
+        786
+      ],
+      "guardLine": 513,
+      "condition": "K3 sets ctx.flags.k3NeedsHotwire=true after >= 8s zero-speed revving; read at config/fsm/opt_a_toggle_shield.js:335,550,655,786"
+    },
+    {
+      "id": "e_fb_gf_k3__steal_and_sell_car",
+      "type": "gf_to_sf",
+      "from": "gf_k3",
+      "to": "steal_and_sell_car",
+      "flag": "k3NeedsHotwire",
+      "label": "ctx.flags.k3NeedsHotwire",
+      "file": "config/fsm/steal_and_sell_car.js",
+      "line": 590,
+      "lines": [
+        590,
+        615
+      ],
+      "guardLine": 513,
+      "condition": "K3 sets ctx.flags.k3NeedsHotwire=true after >= 8s zero-speed revving; read at config/fsm/steal_and_sell_car.js:590,615"
+    },
+    {
+      "id": "e_fb_gf_k3__k3_hotwire",
+      "type": "gf_to_sf",
+      "from": "gf_k3",
+      "to": "k3_hotwire",
+      "flag": "k3NeedsHotwire",
+      "label": "K3 hotwire trigger",
+      "file": "config/fsm/steal_car.js",
+      "line": 71,
+      "guardLine": 513,
+      "condition": "K3 k3NeedsHotwire flag triggers hotwire recovery via steal_and_sell_car / steal_car -> k3_hotwire"
+    },
+    {
+      "id": "e_out_gf_k2__dualsense",
+      "type": "gf_to_output",
+      "from": "gf_k2",
+      "to": "dualsense_output",
+      "label": "STOP (neutral)",
+      "file": "config/fsm/static_guards.js",
+      "line": 507,
+      "condition": "!isMoving && zDelta < 0.015 (motion < 0.35) for >= 30s"
+    },
+    {
+      "id": "e_out_gf_k3__dualsense",
+      "type": "gf_to_output",
+      "from": "gf_k3",
+      "to": "dualsense_output",
+      "label": "pass + flag",
+      "file": "config/fsm/static_guards.js",
+      "line": 513,
+      "condition": "s1 === \"in_vehicle\" && r2 > 0.5 && !isMoving && !safeObs.engineRunning for >= 8s"
+    },
+    {
+      "id": "e_out_gf_k4__dualsense",
+      "type": "gf_to_output",
+      "from": "gf_k4",
+      "to": "dualsense_output",
+      "label": "STOP (neutral)",
+      "file": "config/fsm/static_guards.js",
+      "line": 518,
+      "condition": "s1 === \"in_water\" && !isMoving for >= 30s"
+    },
+    {
+      "id": "e_out_gf_k5__dualsense",
+      "type": "gf_to_output",
+      "from": "gf_k5",
+      "to": "dualsense_output",
+      "label": "STOP (neutral)",
+      "file": "config/fsm/static_guards.js",
+      "line": 525,
+      "condition": "tagDwellSec >= 30s && !(movingStates[s1] && movedRatio >= 0.08)"
+    },
+    {
+      "id": "e_out_gf_k6__dualsense",
+      "type": "gf_to_output",
+      "from": "gf_k6",
+      "to": "dualsense_output",
+      "label": "masked action",
+      "file": "config/fsm/static_guards.js",
+      "line": 482,
+      "condition": "Every 60 Hz tick: applyStageActionMask(obs, action) enforces 8-stage allow-list (strips forbidden buttons & zeros/clamps disallowed axes)"
+    }
+  ],
+  "toggles": [
+    {
+      "key": "upperHoodShield",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 6,
+      "category": "driving",
+      "usedBy": [
+        {
+          "skill": "opt_a_toggle_shield",
+          "file": "config/fsm/opt_a_toggle_shield.js",
+          "lines": [
+            441
+          ]
+        }
+      ]
+    },
+    {
+      "key": "crashCutBrake",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 7,
+      "category": "driving",
+      "usedBy": [
+        {
+          "skill": "opt_a_toggle_shield",
+          "file": "config/fsm/opt_a_toggle_shield.js",
+          "lines": [
+            420
+          ]
+        }
+      ]
+    },
+    {
+      "key": "phantomL2Filter",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 8,
+      "category": "driving",
+      "usedBy": [
+        {
+          "skill": "opt_a_toggle_shield",
+          "file": "config/fsm/opt_a_toggle_shield.js",
+          "lines": [
+            599
+          ]
+        }
+      ]
+    },
+    {
+      "key": "oodCaution",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 9,
+      "category": "driving",
+      "usedBy": [
+        {
+          "skill": "opt_a_toggle_shield",
+          "file": "config/fsm/opt_a_toggle_shield.js",
+          "lines": [
+            572,
+            612
+          ]
+        }
+      ]
+    },
+    {
+      "key": "throttleFloor",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 10,
+      "category": "driving",
+      "usedBy": [
+        {
+          "skill": "opt_a_toggle_shield",
+          "file": "config/fsm/opt_a_toggle_shield.js",
+          "lines": [
+            631
+          ]
+        }
+      ]
+    },
+    {
+      "key": "blockVehicleBailout",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 11,
+      "category": "driving",
+      "usedBy": [
+        {
+          "skill": "opt_a_toggle_shield",
+          "file": "config/fsm/opt_a_toggle_shield.js",
+          "lines": [
+            748,
+            759
+          ]
+        }
+      ]
+    },
+    {
+      "key": "bumperUnstuck",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 12,
+      "category": "driving",
+      "usedBy": [
+        {
+          "skill": "opt_a_toggle_shield",
+          "file": "config/fsm/opt_a_toggle_shield.js",
+          "lines": [
+            267,
+            694
+          ]
+        }
+      ]
+    },
+    {
+      "key": "doorLockpickQTE",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 13,
+      "category": "theft",
+      "usedBy": [
+        {
+          "skill": "steal_car",
+          "file": "config/fsm/steal_car.js",
+          "lines": [
+            241,
+            353
+          ]
+        },
+        {
+          "skill": "steal_and_sell_car",
+          "file": "config/fsm/steal_and_sell_car.js",
+          "lines": [
+            309
+          ]
+        }
+      ]
+    },
+    {
+      "key": "breakWindowFallback",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 14,
+      "category": "theft",
+      "usedBy": [
+        {
+          "skill": "steal_car",
+          "file": "config/fsm/steal_car.js",
+          "lines": [
+            212,
+            321
+          ]
+        },
+        {
+          "skill": "steal_and_sell_car",
+          "file": "config/fsm/steal_and_sell_car.js",
+          "lines": [
+            309
+          ]
+        }
+      ]
+    },
+    {
+      "key": "hotwireK3",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 15,
+      "category": "ignition",
+      "usedBy": [
+        {
+          "skill": "k3_hotwire",
+          "file": "config/fsm/steal_car.js",
+          "lines": [
+            80
+          ]
+        },
+        {
+          "skill": "steal_car",
+          "file": "config/fsm/steal_car.js",
+          "lines": [
+            280,
+            435
+          ]
+        },
+        {
+          "skill": "steal_and_sell_car",
+          "file": "config/fsm/steal_and_sell_car.js",
+          "lines": [
+            309
+          ]
+        }
+      ]
+    },
+    {
+      "key": "sellCarMenu",
+      "default": true,
+      "file": "config/fsm/rule_toggles.js",
+      "line": 16,
+      "category": "mission",
+      "usedBy": [
+        {
+          "skill": "sell_car_menu",
+          "file": "config/fsm/steal_and_sell_car.js",
+          "lines": [
+            77
+          ]
+        },
+        {
+          "skill": "steal_and_sell_car",
+          "file": "config/fsm/steal_and_sell_car.js",
+          "lines": [
+            309
+          ]
+        }
+      ]
+    }
+  ]
+}

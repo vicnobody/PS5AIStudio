@@ -12,15 +12,23 @@ import QuartzCore
 
 /// Direct zero-SwiftUI-redraw 60 FPS `CALayer.contents` relay for V2.2 Depth & SemSeg previews.
 public final class V3PreviewLayerRelay: @unchecked Sendable {
-    public enum Channel { case depth, semSeg }
+    public enum Channel { case depth, semSeg, depthFog, semSegVivid }
     private let lock = NSLock()
     private weak var depthLayer: CALayer?
     private weak var semSegLayer: CALayer?
+    private weak var depthFogLayer: CALayer?
+    private weak var semSegVividLayer: CALayer?
     private var lastDepth: CGImage?
     private var lastSemSeg: CGImage?
+    private var lastDepthFog: CGImage?
+    private var lastSemSegVivid: CGImage?
     private var previewTimestamps: [Double] = []
 
     public init() {}
+
+    public var hasOverlaySubscribers: Bool {
+        lock.withLock { depthFogLayer != nil || semSegVividLayer != nil }
+    }
 
     public func attach(layer: CALayer, channel: Channel) {
         let initial: CGImage? = lock.withLock {
@@ -31,6 +39,12 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
             case .semSeg:
                 semSegLayer = layer
                 return lastSemSeg
+            case .depthFog:
+                depthFogLayer = layer
+                return lastDepthFog
+            case .semSegVivid:
+                semSegVividLayer = layer
+                return lastSemSegVivid
             }
         }
         if let initial {
@@ -43,19 +57,37 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
         }
     }
 
-    public func publish(depth: CGImage?, semSeg: CGImage?) {
+    public func detach(channel: Channel) {
+        lock.withLock {
+            switch channel {
+            case .depth: depthLayer = nil
+            case .semSeg: semSegLayer = nil
+            case .depthFog: depthFogLayer = nil
+            case .semSegVivid: semSegVividLayer = nil
+            }
+        }
+    }
+
+    public func publish(
+        depth: CGImage?,
+        semSeg: CGImage?,
+        depthFog: CGImage? = nil,
+        semSegVivid: CGImage? = nil
+    ) {
         let now = Date().timeIntervalSinceReferenceDate
-        let targets: (CALayer?, CALayer?) = lock.withLock {
+        let targets: (CALayer?, CALayer?, CALayer?, CALayer?) = lock.withLock {
             if let depth { lastDepth = depth }
             if let semSeg { lastSemSeg = semSeg }
+            if let depthFog { lastDepthFog = depthFog }
+            if let semSegVivid { lastSemSegVivid = semSegVivid }
             previewTimestamps.append(now)
             let cutoff = now - 2.0
             if let firstValid = previewTimestamps.firstIndex(where: { $0 >= cutoff }), firstValid > 0 {
                 previewTimestamps.removeFirst(firstValid)
             }
-            return (depthLayer, semSegLayer)
+            return (depthLayer, semSegLayer, depthFogLayer, semSegVividLayer)
         }
-        guard targets.0 != nil || targets.1 != nil else { return }
+        guard targets.0 != nil || targets.1 != nil || targets.2 != nil || targets.3 != nil else { return }
         DispatchQueue.main.async {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -64,6 +96,12 @@ public final class V3PreviewLayerRelay: @unchecked Sendable {
             }
             if let semSeg, let sLayer = targets.1 {
                 sLayer.contents = semSeg
+            }
+            if let depthFog, let fLayer = targets.2 {
+                fLayer.contents = depthFog
+            }
+            if let semSegVivid, let vLayer = targets.3 {
+                vLayer.contents = semSegVivid
             }
             CATransaction.commit()
         }
@@ -129,6 +167,95 @@ public enum V3QTEClass: String, CaseIterable, Codable, Sendable {
     }
 }
 
+/// Pure-CPU bottom-left minimap navigation snapshot:
+/// 1) Player arrow heading (`arrowHeadingDeg`: 0°=UP/camera forward, +90°=right, -90°=left, ±180°=facing camera)
+/// 2) Top-down GPS route bearing (`gpsHeadingDeg`: aligned with camera Depth view)
+/// 3) Heading-corrected relative steering angle (`correctedTurnDeg = wrap180(gpsHeadingDeg - arrowHeadingDeg)`).
+public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
+    public let arrowDetected: Bool
+    public let arrowHeadingDeg: Double
+    public let arrowConfidence: Double
+    public let arrowNormX: Double
+    public let arrowNormY: Double
+    public let gpsRouteDetected: Bool
+    public let gpsRouteColor: String
+    public let gpsConf: Double
+    public let gpsHeadingDeg: Double
+    public let correctedTurnDeg: Double
+    public let correctedNavSteer: Double
+    public let depthAlignedBias: Double
+
+    public var arrowFacingCamera: Bool {
+        arrowDetected && abs(arrowHeadingDeg) > 115.0
+    }
+
+    public static let empty = V3MinimapNavSnapshot(
+        arrowDetected: false,
+        arrowHeadingDeg: 0.0,
+        arrowConfidence: 0.0,
+        arrowNormX: 0.125,
+        arrowNormY: 0.919,
+        gpsRouteDetected: false,
+        gpsRouteColor: "none",
+        gpsConf: 0.0,
+        gpsHeadingDeg: 0.0,
+        correctedTurnDeg: 0.0,
+        correctedNavSteer: 0.0,
+        depthAlignedBias: 0.0
+    )
+
+    public static func directionLabelZh(_ deg: Double) -> String {
+        let a = deg
+        let signStr = String(format: "%+.0f°", a)
+        if abs(a) <= 18 { return "↑ 正前 (\(signStr))" }
+        if a > 18 && a <= 65 { return "↗ 前偏右 (\(signStr))" }
+        if a > 65 && a <= 115 { return "→ 正右 (\(signStr))" }
+        if a > 115 && a <= 155 { return "↘ 右後/面鏡 (\(signStr))" }
+        if a < -18 && a >= -65 { return "↖ 前偏左 (\(signStr))" }
+        if a < -65 && a >= -115 { return "← 正左 (\(signStr))" }
+        if a < -115 && a >= -155 { return "↙ 左後/面鏡 (\(signStr))" }
+        return "↓ 面向鏡頭 (\(signStr))"
+    }
+
+    public static func turnInstructionZh(_ deg: Double, hasGps: Bool) -> String {
+        guard hasGps else { return "無導航路線" }
+        let s = String(format: "%+.0f°", deg)
+        if abs(deg) <= 12 { return "⬆️ 直行對齊 (\(s))" }
+        if deg > 12 && deg <= 55 { return "↗️ 右轉修正 (\(s))" }
+        if deg > 55 && deg <= 125 { return "➡️ 大幅右轉 (\(s))" }
+        if deg < -12 && deg >= -55 { return "↖️ 左轉修正 (\(s))" }
+        if deg < -55 && deg >= -125 { return "⬅️ 大幅左轉 (\(s))" }
+        return "🔄 反向需迴轉 (\(s))"
+    }
+
+    public func toDictionary(depthClearanceLCR: [Double]? = nil) -> [String: Any] {
+        let lcr = (depthClearanceLCR?.count == 3) ? depthClearanceLCR! : [0.85, 0.85, 0.85]
+        let targetSectorIdx = depthAlignedBias < -0.22 ? 0 : (depthAlignedBias > 0.22 ? 2 : 1)
+        let targetSectorClear = lcr[targetSectorIdx]
+        let conflict = gpsRouteDetected && targetSectorClear < 0.30
+        return [
+            "arrowDetected": arrowDetected,
+            "arrowHeadingDeg": (arrowHeadingDeg * 10.0).rounded() / 10.0,
+            "arrowHeadingZh": arrowDetected ? Self.directionLabelZh(arrowHeadingDeg) : "未偵測小地圖箭頭",
+            "arrowFacingCamera": arrowFacingCamera,
+            "arrowConfidence": (arrowConfidence * 1000.0).rounded() / 1000.0,
+            "arrowNormPos": [(arrowNormX * 1000.0).rounded() / 1000.0, (arrowNormY * 1000.0).rounded() / 1000.0],
+            "gpsRouteDetected": gpsRouteDetected,
+            "gpsRouteColor": gpsRouteColor,
+            "gpsConf": (gpsConf * 1000.0).rounded() / 1000.0,
+            "gpsHeadingDeg": (gpsHeadingDeg * 10.0).rounded() / 10.0,
+            "gpsHeadingZh": gpsRouteDetected ? Self.directionLabelZh(gpsHeadingDeg) : "無導航路線",
+            "correctedTurnDeg": (correctedTurnDeg * 10.0).rounded() / 10.0,
+            "correctedTurnZh": Self.turnInstructionZh(correctedTurnDeg, hasGps: gpsRouteDetected),
+            "correctedNavSteer": (correctedNavSteer * 1000.0).rounded() / 1000.0,
+            "depthAlignedBias": (depthAlignedBias * 1000.0).rounded() / 1000.0,
+            "depthTargetSector": targetSectorIdx == 0 ? "L" : (targetSectorIdx == 2 ? "R" : "C"),
+            "depthTargetClearance": (targetSectorClear * 1000.0).rounded() / 1000.0,
+            "depthGpsConflict": conflict
+        ]
+    }
+}
+
 /// Decoded 2D CenterNet detection box from V2.2-Final `det_hm_logits [1,6,36,64]` + `det_wh [1,2,36,64]`.
 public struct V3DetBox: Codable, Equatable, Sendable {
     public let label: String
@@ -138,8 +265,19 @@ public struct V3DetBox: Codable, Equatable, Sendable {
     public let w: Double
     public let h: Double
     public let confidence: Double
+    /// True when this detection corresponds to the third-person protagonist (on-foot) or chase-cam ego vehicle (in-vehicle).
+    public let isEgo: Bool
 
-    public init(label: String, classIndex: Int, cx: Double, cy: Double, w: Double, h: Double, confidence: Double) {
+    public init(
+        label: String,
+        classIndex: Int,
+        cx: Double,
+        cy: Double,
+        w: Double,
+        h: Double,
+        confidence: Double,
+        isEgo: Bool = false
+    ) {
         self.label = label
         self.classIndex = classIndex
         self.cx = cx
@@ -147,6 +285,23 @@ public struct V3DetBox: Codable, Equatable, Sendable {
         self.w = w
         self.h = h
         self.confidence = confidence
+        self.isEgo = isEgo
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label, classIndex, cx, cy, w, h, confidence, isEgo
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.classIndex = try c.decode(Int.self, forKey: .classIndex)
+        self.cx = try c.decode(Double.self, forKey: .cx)
+        self.cy = try c.decode(Double.self, forKey: .cy)
+        self.w = try c.decode(Double.self, forKey: .w)
+        self.h = try c.decode(Double.self, forKey: .h)
+        self.confidence = try c.decode(Double.self, forKey: .confidence)
+        self.isEgo = try c.decodeIfPresent(Bool.self, forKey: .isEgo) ?? false
     }
 }
 
@@ -592,6 +747,15 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let upperHoodClearanceLeft: Double
     public let upperHoodClearanceCenter: Double
     public let upperHoodClearanceRight: Double
+    /// Pure-CPU 9-bin upper-hood depth clearance (`y in [30%..55%]`, `x in [5%..95%]`, 85th percentile `1 - nearness` in [0, 1]).
+    public let corridorDepth9: [Double]
+    /// Pure-CPU 9-bin SemSeg road-minus-obstacle score (`y in [38%..78%]`, `x in [5%..95%]`, clamped to [0, 1]).
+    public let corridorRoad9: [Double]
+    /// Pure-CPU bottom-left minimap magenta/purple GPS route lookahead steer in [-1, +1] and confidence in [0, 1].
+    public let minimapNavSteer: Double
+    public let minimapGpsConf: Double
+    /// Full bottom-left minimap player arrow heading + top-down GPS direction + heading-corrected turn snapshot.
+    public let minimapNav: V3MinimapNavSnapshot
     /// Raw 64x36 center-crop per-frame luminance diff (useful for `rawFrameDiff > 35.0` crash-cam cut detection).
     public let rawFrameDiff: Double
     /// Semantic segmentation road center X in [-1, 1] (-1 = far left, 0 = center, +1 = far right).
@@ -633,6 +797,11 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         upperHoodClearanceLeft: Double = 0.85,
         upperHoodClearanceCenter: Double = 0.85,
         upperHoodClearanceRight: Double = 0.85,
+        corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
+        corridorRoad9: [Double] = Array(repeating: 0.5, count: 9),
+        minimapNavSteer: Double = 0.0,
+        minimapGpsConf: Double = 0.0,
+        minimapNav: V3MinimapNavSnapshot = .empty,
         rawFrameDiff: Double = 0.0,
         roadCenterX: Double,
         hasRoad: Bool,
@@ -661,6 +830,11 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.upperHoodClearanceLeft = upperHoodClearanceLeft
         self.upperHoodClearanceCenter = upperHoodClearanceCenter
         self.upperHoodClearanceRight = upperHoodClearanceRight
+        self.corridorDepth9 = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
+        self.corridorRoad9 = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
+        self.minimapNavSteer = minimapNavSteer.isFinite ? max(-1.0, min(1.0, minimapNavSteer)) : 0.0
+        self.minimapGpsConf = minimapGpsConf.isFinite ? max(0.0, min(1.0, minimapGpsConf)) : 0.0
+        self.minimapNav = minimapNav
         self.rawFrameDiff = rawFrameDiff
         self.roadCenterX = roadCenterX
         self.hasRoad = hasRoad
@@ -3287,6 +3461,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "s1QTE": out.s1.qte.rawValue,
             "depthClearanceLCR": [out.s1.depthClearanceLeft, out.s1.depthClearanceCenter, out.s1.depthClearanceRight],
             "upperHoodLCR": [out.s1.upperHoodClearanceLeft, out.s1.upperHoodClearanceCenter, out.s1.upperHoodClearanceRight],
+            "minimapNav": out.s1.minimapNav.toDictionary(depthClearanceLCR: [out.s1.depthClearanceLeft, out.s1.depthClearanceCenter, out.s1.depthClearanceRight]),
+            "corridorDepth9": out.s1.corridorDepth9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.85 },
+            "corridorRoad9": out.s1.corridorRoad9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.5 },
+            "minimapNavSteer": out.s1.minimapNavSteer.isFinite ? (out.s1.minimapNavSteer * 1000.0).rounded() / 1000.0 : 0.0,
+            "minimapGpsConf": out.s1.minimapGpsConf.isFinite ? (out.s1.minimapGpsConf * 1000.0).rounded() / 1000.0 : 0.0,
+            "gpsDetected": out.s1.hasGpsAux || out.s1.minimapGpsConf >= 0.35,
+            "navSteerAux": out.s1.navSteerAux.isFinite ? (out.s1.navSteerAux * 1000.0).rounded() / 1000.0 : 0.0,
             "rawFrameDiff": out.s1.rawFrameDiff,
             "roadCenterX": out.s1.roadCenterX,
             "roadFrac": out.s1.roadFrac,
@@ -3441,6 +3622,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             || prePlanSnap.activeNode.intentBankKey.hasPrefix("cruise_")
         )
 
+        let minimapNav = Self.scanMinimapNavigation(pixelBuffer)
+        let minimapNavSteer = minimapNav.gpsRouteDetected ? minimapNav.correctedNavSteer : 0.0
+        let minimapGpsConf = minimapNav.gpsConf
+
         let s1 = parseS1Perception(
             visOut: visOut,
             motionEma: curMotionEma,
@@ -3448,6 +3633,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             isDup: isDup,
             visionMs: visionMs,
             bottomRightPromptBrightFrac: brPromptFrac,
+            minimapNavSteer: minimapNavSteer,
+            minimapGpsConf: minimapGpsConf,
+            minimapNav: minimapNav,
             nowTs: nowTs,
             isDrivingGoalHint: isDrivingGoalHint,
             ruleHints: ruleHints
@@ -3502,7 +3690,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
             objectMemoryPool.stepYawAndExpire(rxNorm: prevRx, dtSec: dtReal, nowTs: nowTs)
             objectMemoryPool.ingestIfDue(
-                detections: s1.detections,
+                detections: s1.detections.filter { !$0.isEgo },
                 depthArr: depthArrNow,
                 zFlat: zVec,
                 camPitchEst: pose.camPitchEst,
@@ -3781,6 +3969,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let zVec = Self.readFloat16Array3D(zArr, d0: Self.zCh, d1: Self.zH, d2: Self.zW)
         guard zVec.count == Self.zCount else { return latestOutput }
 
+        let shadowMinimapNav = Self.scanMinimapNavigation(pixelBuffer)
+        let shadowMinimapSteer = shadowMinimapNav.gpsRouteDetected ? shadowMinimapNav.correctedNavSteer : 0.0
+        let shadowMinimapConf = shadowMinimapNav.gpsConf
         let s1 = parseS1Perception(
             visOut: visOut,
             motionEma: curMotion,
@@ -3788,6 +3979,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             isDup: isDup,
             visionMs: visionMs,
             bottomRightPromptBrightFrac: brPromptFrac,
+            minimapNavSteer: shadowMinimapSteer,
+            minimapGpsConf: shadowMinimapConf,
+            minimapNav: shadowMinimapNav,
             ruleHints: .empty
         )
         maybeUpdateCPUPreviews(visOut: visOut)
@@ -3835,7 +4029,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let prevRx = Double(lastExecAct16[2])
             objectMemoryPool.stepYawAndExpire(rxNorm: prevRx, dtSec: dtReal, nowTs: nowTs)
             objectMemoryPool.ingestIfDue(
-                detections: s1.detections,
+                detections: s1.detections.filter { !$0.isEgo },
                 depthArr: shadowDepthArr,
                 zFlat: zVec,
                 camPitchEst: 0.0,
@@ -4046,34 +4240,45 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         isDup: Bool,
         visionMs: Double,
         bottomRightPromptBrightFrac: Double,
+        minimapNavSteer: Double = 0.0,
+        minimapGpsConf: Double = 0.0,
+        minimapNav: V3MinimapNavSnapshot = .empty,
         nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate,
         isDrivingGoalHint: Bool = false,
         ruleHints: V3RuleHints
     ) -> V3S1Perception {
         // Compute SemSeg stats (RoadCX, roadFrac, vehFrac, lowerCenterVehFrac, waterFrac),
-        // 3-zone Depth clearance, Upper-Hood clearance (`y in [30%..55%]`), and CenterNet Detections!
-        let semStats = Self.computeSemSegStats(
-            visOut.featureValue(for: "sem_logits")?.multiArrayValue
-        )
+        // 3-zone Depth clearance (with 3rd-person ego-protagonist exclusion when on-foot!),
+        // Upper-Hood clearance (`y in [30%..55%]`), and CenterNet Detections!
+        let semArr = visOut.featureValue(for: "sem_logits")?.multiArrayValue
+        let semStats = Self.computeSemSegStats(semArr)
         let depthArr = visOut.featureValue(for: "depth")?.multiArrayValue
-        let (clearL, clearC, clearR) = Self.compute3ZoneDepthClearance(depthArr)
-        let (uClearL, uClearC, uClearR) = Self.computeUpperHoodDepthClearance(depthArr)
-        let (detections, nearestVeh) = Self.parseDetections(
+        let (rawDetections, nearestVeh) = Self.parseDetections(
             hmArr: visOut.featureValue(for: "det_hm_logits")?.multiArrayValue,
             whArr: visOut.featureValue(for: "det_wh")?.multiArrayValue
         )
         let nearestVehArea: Double = nearestVeh.map { $0.w * $0.h } ?? 0.0
-        let egoVehCenteredBottom: Bool = detections.contains { box in
-            box.classIndex == 0
-                && box.confidence >= 0.35
-                && box.cx >= 0.34 && box.cx <= 0.66
-                && box.cy >= 0.60
-                && (box.w * box.h) >= 0.075
-        }
+        let egoVehCenteredBottom: Bool = rawDetections.contains { Self.isChaseCamEgoVehicleBox($0) }
 
         // 1. GameState13 sigmoid + EMA hysteresis (with minimap cutscene guard, geometric water guard & lower-center vehicle guard!)
         let rawStateLogits = Self.readFloat16Array1D(visOut.featureValue(for: "game_state_logits")?.multiArrayValue, count: 13)
         let rawProbs = rawStateLogits.map { Self.sigmoid($0) }
+
+        let excludeEgoProtagonist = !egoVehCenteredBottom
+            && semStats.lowerCenterVehFrac < 0.12
+            && (rawProbs[4] >= 0.35 || rawProbs[4] >= rawProbs[3])
+        let egoProtagonistBox: V3DetBox? = excludeEgoProtagonist
+            ? rawDetections.first { Self.isThirdPersonProtagonistBox($0) }
+            : nil
+        let (clearL, clearC, clearR) = Self.compute3ZoneDepthClearance(
+            depthArr,
+            semArr: semArr,
+            excludeEgoProtagonist: excludeEgoProtagonist,
+            egoProtagonistBox: egoProtagonistBox
+        )
+        let (uClearL, uClearC, uClearR) = Self.computeUpperHoodDepthClearance(depthArr)
+        let corridorDepth9 = Self.computeCorridorDepth9(depthArr)
+        let corridorRoad9 = Self.computeCorridorRoad9(semArr)
 
         let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
             if !hasStateEma {
@@ -4176,6 +4381,23 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let hasGpsAux = navAux[1] > 0.5
         let visionStuckProb = Self.sigmoid(navAux[3])
 
+        let detections: [V3DetBox] = rawDetections.map { box in
+            let egoFlag: Bool
+            if judgedState == .inVehicle {
+                egoFlag = Self.isChaseCamEgoVehicleBox(box)
+            } else {
+                egoFlag = Self.isThirdPersonProtagonistBox(box)
+            }
+            guard egoFlag else { return box }
+            return V3DetBox(
+                label: box.label,
+                classIndex: box.classIndex,
+                cx: box.cx, cy: box.cy, w: box.w, h: box.h,
+                confidence: box.confidence,
+                isEgo: true
+            )
+        }
+
         return V3S1Perception(
             state: judgedState,
             stateProbs13: emaProbs,
@@ -4188,6 +4410,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             upperHoodClearanceLeft: uClearL,
             upperHoodClearanceCenter: uClearC,
             upperHoodClearanceRight: uClearR,
+            corridorDepth9: corridorDepth9,
+            corridorRoad9: corridorRoad9,
+            minimapNavSteer: minimapNavSteer,
+            minimapGpsConf: minimapGpsConf,
+            minimapNav: minimapNav,
             rawFrameDiff: rawFrameDiff,
             roadCenterX: semStats.roadCx,
             hasRoad: semStats.hasRoad,
@@ -4260,11 +4487,59 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return .onFoot
     }
 
-    private static func compute3ZoneDepthClearance(_ depthArr: MLMultiArray?) -> (Double, Double, Double) {
+    /// Identifies a third-person on-foot protagonist detection centered in the lower-middle frame.
+    public static func isThirdPersonProtagonistBox(_ box: V3DetBox) -> Bool {
+        box.classIndex == 1
+            && box.cx >= 0.30 && box.cx <= 0.68
+            && box.cy >= 0.42 && box.cy <= 0.92
+            && box.h >= 0.18
+    }
+
+    /// Identifies the chase-cam ego vehicle centered in the bottom frame.
+    public static func isChaseCamEgoVehicleBox(_ box: V3DetBox) -> Bool {
+        box.classIndex == 0
+            && box.confidence >= 0.35
+            && box.cx >= 0.34 && box.cx <= 0.66
+            && box.cy >= 0.60
+            && (box.w * box.h) >= 0.075
+    }
+
+    public static func compute3ZoneDepthClearance(
+        _ depthArr: MLMultiArray?,
+        semArr: MLMultiArray? = nil,
+        excludeEgoProtagonist: Bool = false,
+        egoProtagonistBox: V3DetBox? = nil
+    ) -> (Double, Double, Double) {
         guard let arr = depthArr else { return (0.85, 0.85, 0.85) }
         let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
         let sH = arr.strides.count >= 4 ? arr.strides[2].intValue : Self.semW
         let sW = arr.strides.count >= 4 ? arr.strides[3].intValue : 1
+
+        let hasSem = excludeEgoProtagonist && (semArr?.strides.count ?? 0) >= 4
+        let semPtr = hasSem ? semArr!.dataPointer.bindMemory(to: Float16.self, capacity: semArr!.count) : nil
+        let semSC = hasSem ? semArr!.strides[1].intValue : 0
+        let semSH = hasSem ? semArr!.strides[2].intValue : 0
+        let semSW = hasSem ? semArr!.strides[3].intValue : 1
+
+        // Third-person protagonist silhouette window (center-lower camera body)
+        let egoX0 = Int(Double(Self.semW) * 0.30)
+        let egoX1 = Int(Double(Self.semW) * 0.68)
+        let egoY0 = Int(Double(Self.semH) * 0.42)
+        let egoY1 = Int(Double(Self.semH) * 0.88)
+
+        // Optional CenterNet protagonist torso mask (inner 84% of detected protagonist box)
+        let boxX0: Int
+        let boxX1: Int
+        let boxY0: Int
+        let boxY1: Int
+        if excludeEgoProtagonist, let b = egoProtagonistBox {
+            boxX0 = max(egoX0, Int(Double(Self.semW) * (b.cx - b.w * 0.42)))
+            boxX1 = min(egoX1, Int(Double(Self.semW) * (b.cx + b.w * 0.42)))
+            boxY0 = max(egoY0, Int(Double(Self.semH) * (b.cy - b.h * 0.44)))
+            boxY1 = min(egoY1, Int(Double(Self.semH) * (b.cy + b.h * 0.44)))
+        } else {
+            boxX0 = 0; boxX1 = 0; boxY0 = 0; boxY1 = 0
+        }
 
         // Forward hazard band: y in [46% .. 76%] of frame (above ego hood/bumper, below sky)
         let y0 = Int(Double(Self.semH) * 0.46) // 66
@@ -4274,23 +4549,59 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             var closeSum = 0.0
             var count = 0
             var maxClose = 0.0
+            var rawSum = 0.0
+            var rawCount = 0
+            var rawMax = 0.0
             var y = y0
             while y < y1 {
                 let rowBase = y * sH
+                let sRowBase = y * semSH
                 var x = xStart
                 while x < xEnd {
                     let v = max(0.0, min(1.0, Double(ptr[rowBase + x * sW])))
-                    closeSum += v
-                    if v > maxClose { maxClose = v }
-                    count += 1
+                    rawSum += v
+                    if v > rawMax { rawMax = v }
+                    rawCount += 1
+
+                    var isEgoPixel = false
+                    if excludeEgoProtagonist && x >= egoX0 && x < egoX1 && y >= egoY0 && y < egoY1 {
+                        if boxX1 > boxX0 && x >= boxX0 && x < boxX1 && y >= boxY0 && y < boxY1 {
+                            isEgoPixel = true
+                        } else if let sp = semPtr {
+                            let pxBase = sRowBase + x * semSW
+                            var bestC = 0
+                            var bestV = sp[pxBase]
+                            for c in 1..<Self.semC {
+                                let sv = sp[c * semSC + pxBase]
+                                if sv > bestV {
+                                    bestV = sv
+                                    bestC = c
+                                }
+                            }
+                            if bestC == 7 { // Person class inside 3rd-person protagonist zone
+                                isEgoPixel = true
+                            }
+                        }
+                    }
+
+                    if !isEgoPixel {
+                        closeSum += v
+                        if v > maxClose { maxClose = v }
+                        count += 1
+                    }
                     x += 2
                 }
                 y += 2
             }
-            guard count > 0 else { return 0.85 }
-            let meanDisp = closeSum / Double(count)
-            // Blend mean & peak disparity slightly so protruding pillars/bumpers register cleanly
-            let effDisp = 0.72 * meanDisp + 0.28 * maxClose
+            // Use unmasked pixels whenever at least 15% of the zone remains outside the protagonist silhouette
+            if count >= max(8, rawCount / 7) {
+                let meanDisp = closeSum / Double(count)
+                let effDisp = 0.72 * meanDisp + 0.28 * maxClose
+                return max(0.0, min(1.0, 1.0 - effDisp))
+            }
+            guard rawCount > 0 else { return 0.85 }
+            let meanDisp = rawSum / Double(rawCount)
+            let effDisp = 0.72 * meanDisp + 0.28 * rawMax
             return max(0.0, min(1.0, 1.0 - effDisp))
         }
 
@@ -4344,6 +4655,656 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             zoneP85Clearance(xStart: x1, xEnd: x2),
             zoneP85Clearance(xStart: x2, xEnd: x3)
         )
+    }
+
+    // MARK: - 3-in-1 Corridor Fusion Sensors (Pure CPU, 0% Metal GPU)
+
+    /// Pure-CPU 9-bin upper-hood depth clearance (`y in [30%..55%]`, 9 equal horizontal bins spanning `x in [5%..95%]`).
+    /// For each bin computes 85th-percentile clearance `clamp(1.0 - p85_nearness, 0.0, 1.0)`.
+    /// Returns `9 × 0.85` when `depthArr` is nil or malformed.
+    public static func computeCorridorDepth9(_ depthArr: MLMultiArray?) -> [Double] {
+        let fallback = Array(repeating: 0.85, count: 9)
+        guard let arr = depthArr else { return fallback }
+        let rank = arr.shape.count
+        guard rank >= 2 else { return fallback }
+        let h = arr.shape[rank - 2].intValue
+        let w = arr.shape[rank - 1].intValue
+        guard h >= 8, w >= 18 else { return fallback }
+        let sH = arr.strides[rank - 2].intValue
+        let sW = arr.strides[rank - 1].intValue
+
+        let y0 = max(0, min(h - 1, Int(Double(h) * 0.30)))
+        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.55)))
+        let xMin = max(0, min(w - 9, Int(Double(w) * 0.05)))
+        let xMax = max(xMin + 9, min(w, Int(Double(w) * 0.95)))
+        let spanX = xMax - xMin
+        let stepY = h >= 64 ? 2 : 1
+        let stepX = w >= 90 ? 2 : 1
+
+        func evalBins(_ readValue: (Int) -> Double) -> [Double] {
+            var out = Array(repeating: 0.85, count: 9)
+            var vals: [Double] = []
+            vals.reserveCapacity(256)
+            for b in 0..<9 {
+                let bx0 = xMin + (b * spanX) / 9
+                let bx1 = max(bx0 + 1, xMin + ((b + 1) * spanX) / 9)
+                vals.removeAll(keepingCapacity: true)
+                var y = y0
+                while y < y1 {
+                    let rowBase = y * sH
+                    var x = bx0
+                    while x < bx1 {
+                        let raw = readValue(rowBase + x * sW)
+                        let nearness = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
+                        vals.append(nearness)
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                if !vals.isEmpty {
+                    vals.sort()
+                    let p85Idx = min(vals.count - 1, (vals.count * 85) / 100)
+                    let clearance = 1.0 - vals[p85Idx]
+                    out[b] = clearance.isFinite ? max(0.0, min(1.0, clearance)) : 0.85
+                }
+            }
+            return out
+        }
+
+        switch arr.dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            return evalBins { Double(ptr[$0]) }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            return evalBins { Double(ptr[$0]) }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+            return evalBins { ptr[$0] }
+        default:
+            return fallback
+        }
+    }
+
+    /// Pure-CPU 9-bin SemSeg road-minus-obstacle score (`y in [38%..78%]`, 9 equal horizontal bins spanning `x in [5%..95%]`).
+    /// Uses exact VisionV2_2 8-class SemSeg labels (`0=Other, 1=Sky, 2=Road, 3=Vehicle, 4=Wall/Bldg, 5=Vegetation, 6=Water, 7=Person`):
+    /// `score = clamp(roadFrac - 0.8 * (vehicleFrac + sidewalkPenalty), 0.0, 1.0)` (masking bottom-left minimap `x < 24%, y >= 68%`).
+    /// Returns `9 × 0.5` when `semArr` is nil or malformed.
+    public static func computeCorridorRoad9(_ semArr: MLMultiArray?) -> [Double] {
+        let fallback = Array(repeating: 0.5, count: 9)
+        guard let arr = semArr else { return fallback }
+        let rank = arr.shape.count
+        guard rank >= 3 else { return fallback }
+        let cCount = arr.shape[rank - 3].intValue
+        let h = arr.shape[rank - 2].intValue
+        let w = arr.shape[rank - 1].intValue
+        guard cCount >= 4, h >= 8, w >= 18 else { return fallback }
+        let numClasses = min(Self.semC, cCount)
+        let sC = arr.strides[rank - 3].intValue
+        let sH = arr.strides[rank - 2].intValue
+        let sW = arr.strides[rank - 1].intValue
+
+        let y0 = max(0, min(h - 1, Int(Double(h) * 0.38)))
+        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.78)))
+        let xMin = max(0, min(w - 9, Int(Double(w) * 0.05)))
+        let xMax = max(xMin + 9, min(w, Int(Double(w) * 0.95)))
+        let spanX = xMax - xMin
+        let miniX = Int(Double(w) * 0.24)
+        let miniY = Int(Double(h) * 0.68)
+        let stepY = h >= 64 ? 2 : 1
+        let stepX = w >= 90 ? 2 : 1
+
+        func evalBins(_ argmaxClass: (Int) -> Int) -> [Double] {
+            var out = Array(repeating: 0.5, count: 9)
+            for b in 0..<9 {
+                let bx0 = xMin + (b * spanX) / 9
+                let bx1 = max(bx0 + 1, xMin + ((b + 1) * spanX) / 9)
+                var roadHits = 0
+                var vehicleHits = 0
+                var obstacleHits = 0
+                var otherHits = 0
+                var total = 0
+                var y = y0
+                while y < y1 {
+                    let rowBase = y * sH
+                    var x = bx0
+                    while x < bx1 {
+                        if !(x < miniX && y >= miniY) {
+                            let cls = argmaxClass(rowBase + x * sW)
+                            total += 1
+                            switch cls {
+                            case 2: // Road
+                                roadHits += 1
+                            case 3: // Vehicle
+                                vehicleHits += 1
+                            case 4, 5, 6, 7: // Wall/Bldg, Vegetation, Water, Person
+                                obstacleHits += 1
+                            case 0: // Other (sidewalk/curb/median)
+                                otherHits += 1
+                            default: // 1 = Sky
+                                break
+                            }
+                        }
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                if total > 0 {
+                    let denom = Double(total)
+                    let roadFrac = Double(roadHits) / denom
+                    let vehicleFrac = Double(vehicleHits) / denom
+                    let sidewalkPenalty = (Double(obstacleHits) + 0.25 * Double(otherHits)) / denom
+                    let rawScore = roadFrac - 0.8 * (vehicleFrac + sidewalkPenalty)
+                    out[b] = rawScore.isFinite ? max(0.0, min(1.0, rawScore)) : 0.5
+                }
+            }
+            return out
+        }
+
+        switch arr.dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            return evalBins { pxBase in
+                var bestC = 0
+                var bestV = ptr[pxBase]
+                for c in 1..<numClasses {
+                    let v = ptr[c * sC + pxBase]
+                    if v > bestV { bestV = v; bestC = c }
+                }
+                return bestC
+            }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            return evalBins { pxBase in
+                var bestC = 0
+                var bestV = ptr[pxBase]
+                for c in 1..<numClasses {
+                    let v = ptr[c * sC + pxBase]
+                    if v > bestV { bestV = v; bestC = c }
+                }
+                return bestC
+            }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+            return evalBins { pxBase in
+                var bestC = 0
+                var bestV = ptr[pxBase]
+                for c in 1..<numClasses {
+                    let v = ptr[c * sC + pxBase]
+                    if v > bestV { bestV = v; bestC = c }
+                }
+                return bestC
+            }
+        default:
+            return fallback
+        }
+    }
+
+    // Precomputed 120-angle (3° step) unit vectors for blazing <0.05ms minimap arrow template matching
+    private static let minimapAngleLUT120: [(deg: Double, ux: Double, uy: Double)] = (-60..<60).map { k in
+        let deg = Double(k * 3)
+        let rad = deg * Double.pi / 180.0
+        return (deg, sin(rad), -cos(rad))
+    }
+
+    public static func wrapDegrees180(_ deg: Double) -> Double {
+        var a = deg.truncatingRemainder(dividingBy: 360.0)
+        if a > 180.0 { a -= 360.0 }
+        if a <= -180.0 { a += 360.0 }
+        return a
+    }
+
+    /// Pure-CPU bottom-left minimap navigation scanner (<0.15ms CPU, 0% Metal GPU, BGRA & YUV420 safe):
+    /// 1) Detects the player arrow inside the circular black disc at norm `(0.125, 0.919)` and estimates exact 360°
+    ///    heading `arrowHeadingDeg` (0°=UP/camera forward, +90°=right, -90°=left, ±180°=facing camera).
+    /// 2) Detects purple/magenta & yellow GPS route pixels relative to the player arrow center, returning top-down
+    ///    camera-aligned `gpsHeadingDeg` and heading-corrected `correctedTurnDeg = wrap180(gpsHeadingDeg - arrowHeadingDeg)`.
+    public static func scanMinimapNavigation(_ pixelBuffer: CVPixelBuffer?) -> V3MinimapNavSnapshot {
+        guard let pb = pixelBuffer else { return .empty }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        guard w >= 64, h >= 64 else { return .empty }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        var readRGB: ((Int, Int) -> (Int, Int, Int))? = nil
+        switch fmt {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return .empty }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rOff = (fmt == kCVPixelFormatType_32BGRA) ? 2 : ((fmt == kCVPixelFormatType_32ARGB) ? 1 : 0)
+            let gOff = (fmt == kCVPixelFormatType_32BGRA) ? 1 : ((fmt == kCVPixelFormatType_32ARGB) ? 2 : 1)
+            let bOff = (fmt == kCVPixelFormatType_32BGRA) ? 0 : ((fmt == kCVPixelFormatType_32ARGB) ? 3 : 2)
+            readRGB = { x, y in
+                let off = y * bpr + x * 4
+                return (Int(ptr[off + rOff]), Int(ptr[off + gOff]), Int(ptr[off + bOff]))
+            }
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pb) >= 2,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                  let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else { return .empty }
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let bprUV = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+            let isFull = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            readRGB = { x, y in
+                let yRaw = Double(yPtr[y * bprY + x])
+                let yf = isFull ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
+                let uvOff = (y >> 1) * bprUV + (x & ~1)
+                let cb = Double(uvPtr[uvOff]) - 128.0
+                let cr = Double(uvPtr[uvOff + 1]) - 128.0
+                let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
+                let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
+                let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
+                return (r, g, b)
+            }
+        case kCVPixelFormatType_420YpCbCr8Planar,
+             kCVPixelFormatType_420YpCbCr8PlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pb) >= 3,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                  let cbBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+                  let crBase = CVPixelBufferGetBaseAddressOfPlane(pb, 2) else { return .empty }
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let bprCb = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let bprCr = CVPixelBufferGetBytesPerRowOfPlane(pb, 2)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let cbPtr = cbBase.assumingMemoryBound(to: UInt8.self)
+            let crPtr = crBase.assumingMemoryBound(to: UInt8.self)
+            let isFull = (fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange)
+            readRGB = { x, y in
+                let yRaw = Double(yPtr[y * bprY + x])
+                let yf = isFull ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
+                let cy = y >> 1
+                let cx = x >> 1
+                let cb = Double(cbPtr[cy * bprCb + cx]) - 128.0
+                let cr = Double(crPtr[cy * bprCr + cx]) - 128.0
+                let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
+                let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
+                let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
+                return (r, g, b)
+            }
+        default:
+            return .empty
+        }
+        guard let sampleRGB = readRGB else { return .empty }
+
+        // --- 1. Player Arrow Disc Detection & 360° Template Matching (norm center ~ 0.125, 0.919) ---
+        let estCX = Int((Double(w) * 0.125).rounded())
+        let estCY = Int((Double(h) * 0.919).rounded())
+        let rMax = max(5.0, Double(h) * 0.0155)
+        let ri = Int(rMax.rounded())
+        let searchPad = max(2, ri / 3)
+        let searchR2 = (rMax * 1.18) * (rMax * 1.18)
+
+        var darkWeightSum = 0.0
+        var darkXSum = 0.0
+        var darkYSum = 0.0
+        var darkCount = 0
+        for dy in -(ri + searchPad)...(ri + searchPad) {
+            let py = estCY + dy
+            if py < 0 || py >= h { continue }
+            for dx in -(ri + searchPad)...(ri + searchPad) {
+                if Double(dx * dx + dy * dy) > searchR2 { continue }
+                let px = estCX + dx
+                if px < 0 || px >= w { continue }
+                let (r, g, b) = sampleRGB(px, py)
+                let lum = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+                if lum < 85.0 {
+                    let wt = 90.0 - lum
+                    darkXSum += Double(dx) * wt
+                    darkYSum += Double(dy) * wt
+                    darkWeightSum += wt
+                    darkCount += 1
+                }
+            }
+        }
+
+        var arrowDetected = false
+        var arrowHeadingDeg = 0.0
+        var arrowConf = 0.0
+        var discCX = Double(estCX)
+        var discCY = Double(estCY)
+
+        if darkWeightSum >= 40.0 && darkCount >= 12 {
+            let dcx = darkXSum / darkWeightSum
+            let dcy = darkYSum / darkWeightSum
+            discCX = Double(estCX) + dcx
+            discCY = Double(estCY) + dcy
+
+            let innerR2 = (rMax * 0.90) * (rMax * 0.90)
+            var samples: [(sx: Double, sy: Double, val: Double)] = []
+            samples.reserveCapacity(140)
+            var whiteCnt = 0
+            let sampleStride = (ri >= 11) ? 2 : 1
+            var dy = -ri
+            while dy <= ri {
+                let py = estCY + dy
+                if py >= 0 && py < h {
+                    var dx = -ri
+                    while dx <= ri {
+                        let px = estCX + dx
+                        if px >= 0 && px < w {
+                            let rx = Double(dx) - dcx
+                            let ry = Double(dy) - dcy
+                            if rx * rx + ry * ry <= innerR2 {
+                                let (r, g, b) = sampleRGB(px, py)
+                                let lum = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+                                let sat = Double(max(r, max(g, b)) - min(r, min(g, b)))
+                                if lum > 150.0 && sat < 45.0 { whiteCnt += 1 }
+                                let val = (sat < 45.0) ? max(-1.0, min(1.0, (lum - 115.0) / 115.0)) : -0.6
+                                samples.append((rx / rMax, ry / rMax, val))
+                            }
+                        }
+                        dx += sampleStride
+                    }
+                }
+                dy += sampleStride
+            }
+
+            let minWhite = (sampleStride == 2) ? 4 : 6
+            if whiteCnt >= minWhite && !samples.isEmpty {
+                var bestScore = -Double.greatestFiniteMagnitude
+                var secondScore = -Double.greatestFiniteMagnitude
+                var bestDeg = 0.0
+                for entry in Self.minimapAngleLUT120 {
+                    let ux = entry.ux, uy = entry.uy
+                    let vx = -uy, vy = ux
+                    var sc = 0.0
+                    for s in samples {
+                        let du = s.sx * ux + s.sy * uy
+                        let dv = abs(s.sx * vx + s.sy * vy)
+                        let inTri = (du >= -0.22 && du <= 0.66) && (dv <= 0.56 * (0.66 - du) / 0.88)
+                        let tmpl: Double = inTri ? 1.4 : (du < -0.22 ? -1.2 : -0.7)
+                        sc += s.val * tmpl
+                    }
+                    if sc > bestScore {
+                        secondScore = bestScore
+                        bestScore = sc
+                        bestDeg = entry.deg
+                    } else if sc > secondScore {
+                        secondScore = sc
+                    }
+                }
+                if bestScore > 10.0 {
+                    arrowDetected = true
+                    arrowHeadingDeg = bestDeg
+                    let margin = max(0.0, bestScore - max(0.0, secondScore))
+                    arrowConf = max(0.35, min(1.0, bestScore / max(25.0, Double(samples.count) * 0.55) + margin * 0.02))
+                }
+            }
+        }
+
+        // --- 2. Top-Down GPS Route Direction relative to Player Arrow Center `(discCX, discCY)` ---
+        let x0 = max(0, min(w - 1, Int(Double(w) * 0.017)))
+        let x1 = max(x0 + 1, min(w, Int(Double(w) * 0.235)))
+        let y0 = max(0, min(h - 1, Int(Double(h) * 0.755)))
+        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.974)))
+        let roiW = x1 - x0
+        let roiH = y1 - y0
+        guard roiW >= 8, roiH >= 8 else {
+            return V3MinimapNavSnapshot(
+                arrowDetected: arrowDetected, arrowHeadingDeg: arrowHeadingDeg, arrowConfidence: arrowConf,
+                arrowNormX: discCX / Double(w), arrowNormY: discCY / Double(h),
+                gpsRouteDetected: false, gpsRouteColor: "none", gpsConf: 0.0,
+                gpsHeadingDeg: 0.0, correctedTurnDeg: 0.0, correctedNavSteer: 0.0, depthAlignedBias: 0.0
+            )
+        }
+
+        let stridePx = (roiW >= 40 && roiH >= 40) ? 2 : 1
+        let exclR2 = (rMax * 1.45) * (rMax * 1.45)
+        let lookDistScale = max(12.0, Double(roiH) * 0.45)
+
+        var pVecX = 0.0, pVecY = 0.0, pWeight = 0.0
+        var pCount = 0
+        var yVecX = 0.0, yVecY = 0.0, yWeight = 0.0
+        var yCount = 0
+        var sampledCount = 0
+
+        var py = y0
+        while py < y1 {
+            var px = x0
+            while px < x1 {
+                sampledCount += 1
+                let dx = Double(px) - discCX
+                let dy = Double(py) - discCY
+                let r2 = dx * dx + dy * dy
+                if r2 > exclR2 {
+                    let (r, g, b) = sampleRGB(px, py)
+                    // Purple/magenta waypoint GPS route
+                    if r > 130 && b > 140 && Double(g) < Double(min(r, b)) * 0.72 && (r - g) > 45 && (b - g) > 55 {
+                        let dist = sqrt(r2)
+                        // Near-to-mid lookahead weight peaks around 15..55% of minimap height above arrow
+                        let wt = exp(-pow((dist - lookDistScale * 0.55) / (lookDistScale * 0.65), 2.0)) * (dy < 0 ? 1.5 : 0.65)
+                        pVecX += (dx / dist) * wt
+                        pVecY += (dy / dist) * wt
+                        pWeight += wt
+                        pCount += 1
+                    } else if r > 195 && g > 165 && b < 105 && (r - b) > 95 {
+                        // Yellow mission GPS route
+                        let dist = sqrt(r2)
+                        let wt = exp(-pow((dist - lookDistScale * 0.55) / (lookDistScale * 0.65), 2.0)) * (dy < 0 ? 1.5 : 0.65)
+                        yVecX += (dx / dist) * wt
+                        yVecY += (dy / dist) * wt
+                        yWeight += wt
+                        yCount += 1
+                    }
+                }
+                px += stridePx
+            }
+            py += stridePx
+        }
+
+        let minPts = max(6, Int(Double(sampledCount) * 0.0025))
+        let usePurple = pCount >= minPts && pWeight > 0.01 && (pCount >= yCount || yCount < minPts)
+        let useYellow = !usePurple && yCount >= minPts && yWeight > 0.01
+        let gpsDetected = usePurple || useYellow
+        let gpsColor = usePurple ? "purple" : (useYellow ? "yellow" : "none")
+        let matchedCnt = usePurple ? pCount : (useYellow ? yCount : 0)
+        let gpsConf = gpsDetected
+            ? max(0.0, min(1.0, Double(matchedCnt) / max(10.0, Double(sampledCount) * 0.015)))
+            : 0.0
+
+        var gpsHeadingDeg = 0.0
+        var correctedTurnDeg = 0.0
+        var correctedNavSteer = 0.0
+        var depthAlignedBias = 0.0
+
+        if gpsDetected {
+            let vx = usePurple ? pVecX : yVecX
+            let vy = usePurple ? pVecY : yVecY
+            // 0° = UP (camera forward), +90° = right, -90° = left, ±180° = behind
+            gpsHeadingDeg = atan2(vx, -vy) * 180.0 / Double.pi
+            let refArrow = arrowDetected ? arrowHeadingDeg : 0.0
+            correctedTurnDeg = Self.wrapDegrees180(gpsHeadingDeg - refArrow)
+            correctedNavSteer = max(-1.0, min(1.0, correctedTurnDeg / 55.0))
+            depthAlignedBias = max(-1.0, min(1.0, gpsHeadingDeg / 60.0))
+        }
+
+        return V3MinimapNavSnapshot(
+            arrowDetected: arrowDetected,
+            arrowHeadingDeg: arrowHeadingDeg,
+            arrowConfidence: arrowConf,
+            arrowNormX: discCX / Double(w),
+            arrowNormY: discCY / Double(h),
+            gpsRouteDetected: gpsDetected,
+            gpsRouteColor: gpsColor,
+            gpsConf: gpsConf,
+            gpsHeadingDeg: gpsHeadingDeg,
+            correctedTurnDeg: correctedTurnDeg,
+            correctedNavSteer: correctedNavSteer,
+            depthAlignedBias: depthAlignedBias
+        )
+    }
+
+    /// Pure-CPU bottom-left minimap magenta/purple GPS route scanner (<0.2ms CPU, 0% Metal GPU).
+    /// Inspects bottom-left minimap ROI (`x in [0.02..0.22], y in [0.72..0.96]`, stride 2 px, BGRA & YUV-safe).
+    /// Detects GTA VI purple/magenta route pixels (`R > 130 && B > 140 && G < min(R, B) * 0.72 && (R - G) > 45 && (B - G) > 55`)
+    /// and computes a lookahead-weighted centroid relative to the minimap center (favoring the upper half above the player arrow).
+    public static func scanMinimapPurpleGPS(_ pixelBuffer: CVPixelBuffer?) -> (steer: Double, conf: Double) {
+        guard let pb = pixelBuffer else { return (0.0, 0.0) }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        guard w >= 32, h >= 32 else { return (0.0, 0.0) }
+
+        let x0 = max(0, min(w - 1, Int(Double(w) * 0.02)))
+        let x1 = max(x0 + 1, min(w, Int(Double(w) * 0.22)))
+        let y0 = max(0, min(h - 1, Int(Double(h) * 0.72)))
+        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.96)))
+        let roiW = x1 - x0
+        let roiH = y1 - y0
+        guard roiW >= 4, roiH >= 4 else { return (0.0, 0.0) }
+
+        let anchorX = 0.5 * Double(x0 + x1)
+        let anchorY = 0.5 * Double(y0 + y1)
+        let halfW = max(1.0, 0.5 * Double(roiW))
+        let halfH = max(1.0, 0.5 * Double(roiH))
+        let stridePx = (roiW >= 24 && roiH >= 24) ? 2 : 1
+
+        var weightedUSum = 0.0
+        var weightSum = 0.0
+        var matchedCount = 0
+        var sampledCount = 0
+
+        @inline(__always)
+        func accumulate(x: Int, y: Int, r: Int, g: Int, b: Int) {
+            sampledCount &+= 1
+            if r > 130 && b > 140 && Double(g) < Double(min(r, b)) * 0.72 && (r - g) > 45 && (b - g) > 55 {
+                let u = (Double(x) - anchorX) / halfW
+                let v = (Double(y) - anchorY) / halfH
+                // Favor upper half of minimap (lookahead ahead of player arrow at center)
+                let lookaheadWeight: Double = (v < 0.0) ? (2.5 - 0.5 * max(-1.0, v)) : 0.35
+                weightedUSum += u * lookaheadWeight
+                weightSum += lookaheadWeight
+                matchedCount &+= 1
+            }
+        }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        switch fmt {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return (0.0, 0.0) }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rOff: Int
+            let gOff: Int
+            let bOff: Int
+            switch fmt {
+            case kCVPixelFormatType_32BGRA:
+                bOff = 0; gOff = 1; rOff = 2
+            case kCVPixelFormatType_32ARGB:
+                rOff = 1; gOff = 2; bOff = 3
+            default: // 32RGBA
+                rOff = 0; gOff = 1; bOff = 2
+            }
+            var y = y0
+            while y < y1 {
+                let row = y * bpr
+                var x = x0
+                while x < x1 {
+                    let off = row + x * 4
+                    accumulate(
+                        x: x,
+                        y: y,
+                        r: Int(ptr[off + rOff]),
+                        g: Int(ptr[off + gOff]),
+                        b: Int(ptr[off + bOff])
+                    )
+                    x &+= stridePx
+                }
+                y &+= stridePx
+            }
+
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pb) >= 2,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                  let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else {
+                return (0.0, 0.0)
+            }
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let bprUV = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+            let isFullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            var y = y0
+            while y < y1 {
+                let yRow = y * bprY
+                let uvRow = (y >> 1) * bprUV
+                var x = x0
+                while x < x1 {
+                    let yRaw = Double(yPtr[yRow + x])
+                    let yf = isFullRange ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
+                    let uvOff = uvRow + (x & ~1)
+                    let cb = Double(uvPtr[uvOff]) - 128.0
+                    let cr = Double(uvPtr[uvOff + 1]) - 128.0
+                    let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
+                    let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
+                    let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
+                    accumulate(x: x, y: y, r: r, g: g, b: b)
+                    x &+= stridePx
+                }
+                y &+= stridePx
+            }
+
+        case kCVPixelFormatType_420YpCbCr8Planar,
+             kCVPixelFormatType_420YpCbCr8PlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pb) >= 3,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                  let cbBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+                  let crBase = CVPixelBufferGetBaseAddressOfPlane(pb, 2) else {
+                return (0.0, 0.0)
+            }
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let bprCb = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let bprCr = CVPixelBufferGetBytesPerRowOfPlane(pb, 2)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let cbPtr = cbBase.assumingMemoryBound(to: UInt8.self)
+            let crPtr = crBase.assumingMemoryBound(to: UInt8.self)
+            let isFullRange = (fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange)
+            var y = y0
+            while y < y1 {
+                let yRow = y * bprY
+                let cRowY = y >> 1
+                let cbRow = cRowY * bprCb
+                let crRow = cRowY * bprCr
+                var x = x0
+                while x < x1 {
+                    let yRaw = Double(yPtr[yRow + x])
+                    let yf = isFullRange ? yRaw : max(0.0, (yRaw - 16.0) * 1.164)
+                    let cx = x >> 1
+                    let cb = Double(cbPtr[cbRow + cx]) - 128.0
+                    let cr = Double(crPtr[crRow + cx]) - 128.0
+                    let r = max(0, min(255, Int((yf + 1.596 * cr).rounded())))
+                    let g = max(0, min(255, Int((yf - 0.392 * cb - 0.813 * cr).rounded())))
+                    let b = max(0, min(255, Int((yf + 2.017 * cb).rounded())))
+                    accumulate(x: x, y: y, r: r, g: g, b: b)
+                    x &+= stridePx
+                }
+                y &+= stridePx
+            }
+
+        default:
+            return (0.0, 0.0)
+        }
+
+        guard matchedCount >= 4, weightSum > 1e-6, sampledCount > 0 else {
+            return (0.0, 0.0)
+        }
+        let weightedU = weightedUSum / weightSum
+        let steer = max(-1.0, min(1.0, weightedU * 1.25))
+        let purpleFrac = Double(matchedCount) / Double(sampledCount)
+        let fracConf = min(1.0, purpleFrac / 0.008)
+        let countGate = min(1.0, Double(matchedCount) / 14.0)
+        let conf = max(0.0, min(1.0, fracConf * countGate))
+        return (steer, conf)
     }
 
     // MARK: - V3.3 Exact Exogenous Depth Cue (`depth_cue [1, 6]`) & Flow Magnitude Helpers
@@ -6473,17 +7434,142 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let hasDep = (depArr != nil)
         let cs = colorSpace
+        let wantOverlay = previewRelay.hasOverlaySubscribers
+        let isInVehNow: Bool = lock.withLock { currentS1State == .inVehicle }
         previewQueue.async { [weak self] in
             guard let self else { return }
             let depImg = hasDep ? Self.buildLUTImageCPU(indices: depBytes, width: pw, height: ph, lut: Self.turboRGBLUT, colorSpace: cs) : nil
             let semImg = hasSem ? Self.buildLUTImageCPU(indices: semClasses, width: pw, height: ph, lut: Self.semSegRGBLUT, colorSpace: cs) : nil
+            let fogImg = (wantOverlay && hasDep) ? Self.buildDepthFogOverlayCPU(nearBytes: depBytes, width: pw, height: ph, colorSpace: cs) : nil
+            let vividImg = (wantOverlay && hasSem) ? Self.buildSemSegVividOverlayCPU(semClasses: semClasses, width: pw, height: ph, isInVehicle: isInVehNow, colorSpace: cs) : nil
             self.lock.withLock {
                 if let depImg { self.depthPreviewImage = depImg }
                 if let semImg { self.semSegPreviewImage = semImg }
                 self.previewInFlight = false
             }
-            self.previewRelay.publish(depth: depImg, semSeg: semImg)
+            self.previewRelay.publish(depth: depImg, semSeg: semImg, depthFog: fogImg, semSegVivid: vividImg)
         }
+    }
+
+    /// Precomputed 256-entry smoothstep Depth Fog alpha LUT (near 0..35% depth -> 0 transparent,
+    /// deeper/farther 35..100% -> smooth S-curve up to solid pure midnight navy `#071022`).
+    private static let depthFogAlphaLUT: [UInt8] = {
+        let knee = 0.35
+        return (0..<256).map { nearByte in
+            let farness = 1.0 - Double(nearByte) / 255.0
+            if farness <= knee { return 0 }
+            let u = min(1.0, (farness - knee) / (1.0 - knee))
+            let smooth = u * u * (3.0 - 2.0 * u)
+            return UInt8(min(250, Int((pow(smooth, 0.85) * 250.0).rounded())))
+        }
+    }()
+
+    private static func buildDepthFogOverlayCPU(
+        nearBytes: [UInt8],
+        width: Int,
+        height: Int,
+        colorSpace: CGColorSpace
+    ) -> CGImage? {
+        let n = width * height
+        guard nearBytes.count >= n else { return nil }
+        var rgba = Data(count: n * 4)
+        let miniX = Int(Double(width) * 0.24)
+        let miniY = Int(Double(height) * 0.68)
+        let lut = depthFogAlphaLUT
+        rgba.withUnsafeMutableBytes { rawBuf in
+            guard let dst = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            var i = 0
+            for y in 0..<height {
+                for x in 0..<width {
+                    if !(x < miniX && y >= miniY) {
+                        let a = Int(lut[Int(nearBytes[i])])
+                        if a > 0 {
+                            let off = i &* 4
+                            // Premultiplied RGBA for pure midnight navy (7, 16, 34)
+                            dst[off]     = UInt8((7  &* a) / 255)
+                            dst[off + 1] = UInt8((16 &* a) / 255)
+                            dst[off + 2] = UInt8((34 &* a) / 255)
+                            dst[off + 3] = UInt8(a)
+                        }
+                    }
+                    i &+= 1
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        return CGImage(
+            width: width, height: height,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            space: colorSpace, bitmapInfo: bitmapInfo,
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+
+    private static func buildSemSegVividOverlayCPU(
+        semClasses: [UInt8],
+        width: Int,
+        height: Int,
+        isInVehicle: Bool,
+        colorSpace: CGColorSpace
+    ) -> CGImage? {
+        let n = width * height
+        guard semClasses.count >= n else { return nil }
+        var rgba = Data(count: n * 4)
+        let miniX = Int(Double(width) * 0.24)
+        let miniY = Int(Double(height) * 0.68)
+        // Third-person protagonist / chase-cam ego car exclusion windows (keep 100% crisp original video!)
+        let egoPX0 = Int(Double(width) * 0.30), egoPX1 = Int(Double(width) * 0.68)
+        let egoPY0 = Int(Double(height) * 0.42), egoPY1 = Int(Double(height) * 0.94)
+        let egoCX0 = Int(Double(width) * 0.30), egoCX1 = Int(Double(width) * 0.70)
+        let egoCY0 = Int(Double(height) * 0.56)
+
+        // Premultiplied vivid high-separation colors matching Web Gateway `_SEM_VIVID_FILL`
+        let vividPremul: [(UInt8, UInt8, UInt8, UInt8)] = [
+            (0, 0, 0, 0),          // 0: Other (transparent)
+            (0, 0, 0, 0),          // 1: Sky (handled by Depth Fog)
+            (63, 32, 93, 96),      // 2: Road (vivid purple)
+            (8, 98, 139, 152),     // 3: Vehicle (bright sky-azure)
+            (0, 0, 0, 0),          // 4: Wall/Bldg (handled by Depth Fog)
+            (14, 80, 38, 104),     // 5: Vegetation (vivid emerald)
+            (3, 106, 123, 148),    // 6: Water (electric cyan)
+            (153, 40, 59, 160)     // 7: Person (vivid coral-rose)
+        ]
+
+        rgba.withUnsafeMutableBytes { rawBuf in
+            guard let dst = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            var i = 0
+            for y in 0..<height {
+                for x in 0..<width {
+                    if !(x < miniX && y >= miniY) {
+                        let cls = Int(semClasses[i])
+                        if cls < vividPremul.count {
+                            let isEgoProtag = !isInVehicle && cls == 7 && x >= egoPX0 && x < egoPX1 && y >= egoPY0 && y < egoPY1
+                            let isEgoCar = isInVehicle && cls == 3 && x >= egoCX0 && x < egoCX1 && y >= egoCY0
+                            if !isEgoProtag && !isEgoCar {
+                                let c = vividPremul[cls]
+                                if c.3 > 0 {
+                                    let off = i &* 4
+                                    dst[off]     = c.0
+                                    dst[off + 1] = c.1
+                                    dst[off + 2] = c.2
+                                    dst[off + 3] = c.3
+                                }
+                            }
+                        }
+                    }
+                    i &+= 1
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        return CGImage(
+            width: width, height: height,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            space: colorSpace, bitmapInfo: bitmapInfo,
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
     }
 
     private static func buildLUTImageCPU(

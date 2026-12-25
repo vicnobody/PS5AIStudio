@@ -1,5 +1,6 @@
 // static_guards.js — 啟動時靜態載入，熱載入 API 不可改寫（人機共議定版）
 // 規則原則：沒有任何非移動狀態/動作該超過 30 秒；走路/開車/游泳只要有真實移動則豁免。
+// K6 規則原則：所有 DualSense 輸出每幀（60Hz）必經 Per-Stage Hard Action Mask 白名單過濾。
 
 (function () {
   const CFG = {
@@ -12,6 +13,61 @@
     movingStates: { on_foot: true, in_vehicle: true, in_water: true },
   };
 
+  const ALL_AXES = ["lx", "ly", "rx", "ry", "l2", "r2"];
+
+  // K6: Per-Stage Strict Action Mask table (allow-list only; all other axes zeroed, all other buttons stripped)
+  const STAGE_ACTION_MASKS = {
+    door_prompt_triangle: {
+      allowAxes: [],
+      allowButtons: ["triangle"],
+      axisLimits: {},
+    },
+    qte_lockpick: {
+      allowAxes: ["rx", "ry"],
+      allowButtons: [],
+      axisLimits: {},
+    },
+    qte_mash_circle: {
+      allowAxes: [],
+      allowButtons: ["circle"],
+      axisLimits: {},
+    },
+    qte_mash_square: {
+      allowAxes: [],
+      allowButtons: ["square"],
+      axisLimits: {},
+    },
+    driving: {
+      allowAxes: ["lx", "r2", "l2"],
+      allowButtons: [],
+      axisLimits: {},
+    },
+    map_waypoint: {
+      allowAxes: [],
+      allowButtons: [
+        "touchpad",
+        "options",
+        "dpad_down",
+        "dpad_up",
+        "dpad_left",
+        "dpad_right",
+        "cross",
+        "circle",
+      ],
+      axisLimits: {},
+    },
+    sell_car_menu: {
+      allowAxes: [],
+      allowButtons: ["dpad_down", "dpad_up", "cross", "circle"],
+      axisLimits: {},
+    },
+    on_foot: {
+      allowAxes: ["lx", "ly", "rx"],
+      allowButtons: ["cross"],
+      axisLimits: { rx: [-0.45, 0.45] },
+    },
+  };
+
   const st = {
     k2Sec: 0,
     k3Sec: 0,
@@ -19,6 +75,10 @@
     currentTag: "",
     tagDwellSec: 0,
     tagMovedSec: 0,
+    k6BlockedCount: 0,
+    k6BlockedTicks: 0,
+    k6LastStage: "none",
+    k6LastMasked: [],
   };
 
   function resetStaticGuards() {
@@ -28,32 +88,438 @@
     st.currentTag = "";
     st.tagDwellSec = 0;
     st.tagMovedSec = 0;
+    st.k6BlockedCount = 0;
+    st.k6BlockedTicks = 0;
+    st.k6LastStage = "none";
+    st.k6LastMasked = [];
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function getOverridesRoot() {
+    const ov = globalThis.__FSM_OVERRIDES__;
+    return ov && typeof ov === "object" ? ov : null;
+  }
+
+  function getStageMaskSpec(stage) {
+    if (!stage) return null;
+    const ov = getOverridesRoot();
+    const ovMasks = ov && ov.stageMasks && typeof ov.stageMasks === "object" ? ov.stageMasks : null;
+    const base = STAGE_ACTION_MASKS[stage] || null;
+    const dyn = ovMasks && ovMasks[stage] && typeof ovMasks[stage] === "object" ? ovMasks[stage] : null;
+    if (!dyn) return base;
+    return {
+      allowAxes: Array.isArray(dyn.allowAxes) ? dyn.allowAxes : (base ? base.allowAxes : []),
+      allowButtons: Array.isArray(dyn.allowButtons) ? dyn.allowButtons : (base ? base.allowButtons : []),
+      axisLimits: (dyn.axisLimits && typeof dyn.axisLimits === "object") ? dyn.axisLimits : (base ? base.axisLimits : {}),
+    };
+  }
+
+  function resolveActionStage(obs, action) {
+    const safeObs = obs && typeof obs === "object" ? obs : {};
+    const safeAct = action && typeof action === "object" ? action : {};
+
+    // 1) Explicit stage set by SF takes highest priority (supports both built-in and live override stages)
+    if (typeof safeAct.stage === "string" && getStageMaskSpec(safeAct.stage)) {
+      return safeAct.stage;
+    }
+
+    const rawTag = safeAct.tag ? String(safeAct.tag) : "";
+    // Preserve synthetic V3 diagnostic telemetry probes (e.g. "V3.3-FlowWarp-PhysRisk|6|...")
+    if (rawTag.indexOf("|") >= 0 && rawTag.indexOf("V3.") === 0) {
+      return null;
+    }
+
+    const cleanTag = rawTag.replace(/^(pos|neg):/, "").toLowerCase();
+    const s1 = String(safeObs.s1 || safeObs.s1State || "unknown");
+    const qteCls = Number(safeObs.qteCls) || 0;
+
+    // 2) Tag-based inference
+    if (cleanTag) {
+      if (
+        cleanTag.indexOf("k3_hotwire") >= 0 ||
+        cleanTag.indexOf("hotwire") >= 0 ||
+        cleanTag.indexOf("mash_circle") >= 0 ||
+        cleanTag.indexOf("qte_mash_circle") >= 0 ||
+        cleanTag.indexOf("steal_cancel_lockpick") === 0
+      ) {
+        return "qte_mash_circle";
+      }
+      if (
+        cleanTag.indexOf("lockpick_") === 0 ||
+        cleanTag.indexOf("qte_lockpick") >= 0
+      ) {
+        return "qte_lockpick";
+      }
+      if (
+        cleanTag.indexOf("mash_square") >= 0 ||
+        cleanTag.indexOf("qte_mash_square") >= 0 ||
+        cleanTag.indexOf("steal_break_window") === 0 ||
+        cleanTag.indexOf("qte_hold_square") >= 0
+      ) {
+        return "qte_mash_square";
+      }
+      if (
+        cleanTag.indexOf("steal_hold_tri") === 0 ||
+        cleanTag.indexOf("steal_wake_cam") === 0 ||
+        cleanTag.indexOf("door_prompt") >= 0 ||
+        cleanTag.indexOf("qte_hold_tri") >= 0 ||
+        cleanTag.indexOf("qte_mash_tri") >= 0
+      ) {
+        return "door_prompt_triangle";
+      }
+      if (
+        cleanTag.indexOf("paynspray") >= 0 ||
+        cleanTag.indexOf("map_waypoint") >= 0 ||
+        cleanTag.indexOf("set_waypoint") >= 0
+      ) {
+        return "map_waypoint";
+      }
+      if (
+        cleanTag.indexOf("sell_car") >= 0 ||
+        cleanTag.indexOf("sell_menu") >= 0 ||
+        cleanTag === "opt_a_pass_menu"
+      ) {
+        return "sell_car_menu";
+      }
+      if (
+        cleanTag === "opt_a_pass_on_foot" ||
+        cleanTag === "opt_a_pass_unknown" ||
+        cleanTag === "opt_a_pass_in_water" ||
+        cleanTag.indexOf("scan_") >= 0 ||
+        cleanTag.indexOf("move_to_car") >= 0 ||
+        cleanTag.indexOf("steal_wait_seated") === 0
+      ) {
+        if ((s1 === "on_foot" || s1 === "unknown") && qteCls === 1) {
+          return "door_prompt_triangle";
+        }
+        return "on_foot";
+      }
+      if (cleanTag.indexOf("steal_post_lockpick_board") === 0) {
+        return "qte_mash_circle";
+      }
+      if (
+        cleanTag.indexOf("opt_a_") === 0 ||
+        cleanTag.indexOf("steal_getaway") >= 0 ||
+        cleanTag === "crash_cut_brake" ||
+        cleanTag === "upper_hood_brake" ||
+        cleanTag === "upper_hood_pullout" ||
+        cleanTag === "drop_phantom_l2" ||
+        cleanTag === "ood_caution" ||
+        cleanTag === "cruise_floor" ||
+        cleanTag === "ego_stuck_rev" ||
+        cleanTag === "bumper_unstuck" ||
+        cleanTag === "highspeed_steer" ||
+        cleanTag === "block_bailout" ||
+        cleanTag === "corridor_sf_drive" ||
+        cleanTag.indexOf("corridor_sf") >= 0 ||
+        cleanTag === "drive"
+      ) {
+        return "driving";
+      }
+    }
+
+    // 3) Fallback from obs.s1 / obs.s1State and obs.qteCls
+    if (s1 === "menu") return "sell_car_menu";
+    if ((s1 === "on_foot" || s1 === "unknown") && qteCls === 1) return "door_prompt_triangle";
+    if (s1 === "in_vehicle") return "driving";
+    if (s1 === "on_foot" || s1 === "in_water") return "on_foot";
+    return null;
+  }
+
+  function applyStageActionMask(obs, action) {
+    const stage = resolveActionStage(obs, action);
+    if (!action || typeof action !== "object") {
+      return { stage: stage || "none", masked: [], bypassed: false };
+    }
+
+    // Explicit negative-sample A/B ablation opt-out (default is ALWAYS strictly masked)
+    if (action.allowUnmaskedNegSample === true) {
+      st.k6LastStage = stage || "unmasked_neg_sample";
+      st.k6LastMasked = [];
+      return { stage: st.k6LastStage, masked: [], bypassed: true };
+    }
+
+    const spec = stage ? getStageMaskSpec(stage) : null;
+    if (!stage || !spec) {
+      st.k6LastStage = "none";
+      st.k6LastMasked = [];
+      return { stage: "none", masked: [], bypassed: false };
+    }
+    const allowAxes = {};
+    for (let i = 0; i < spec.allowAxes.length; i++) {
+      allowAxes[String(spec.allowAxes[i])] = true;
+    }
+    const allowButtons = {};
+    for (let i = 0; i < spec.allowButtons.length; i++) {
+      allowButtons[String(spec.allowButtons[i] || "").toLowerCase()] = true;
+    }
+    const limits = spec.axisLimits || {};
+    const masked = [];
+
+    // Sanitize all 6 continuous axes in-place
+    for (let i = 0; i < ALL_AXES.length; i++) {
+      const axis = ALL_AXES[i];
+      const raw = Number(action[axis]);
+      const finiteVal = Number.isFinite(raw) ? raw : 0;
+      if (!Number.isFinite(raw) && action[axis] !== undefined) {
+        action[axis] = 0;
+        masked.push("axis:" + axis);
+        continue;
+      }
+      if (!allowAxes[axis]) {
+        if (Math.abs(finiteVal) > 1e-6) {
+          masked.push("axis:" + axis);
+        }
+        action[axis] = 0;
+      } else {
+        const lim = limits[axis];
+        if (Array.isArray(lim) && lim.length === 2) {
+          const lo = Number(lim[0]);
+          const hi = Number(lim[1]);
+          if (Number.isFinite(lo) && Number.isFinite(hi)) {
+            if (finiteVal < lo) {
+              action[axis] = lo;
+              masked.push("axis:" + axis);
+            } else if (finiteVal > hi) {
+              action[axis] = hi;
+              masked.push("axis:" + axis);
+            } else {
+              action[axis] = finiteVal;
+            }
+          } else {
+            action[axis] = finiteVal;
+          }
+        } else if (typeof lim === "number" && Number.isFinite(lim) && lim >= 0) {
+          const mag = Math.abs(lim);
+          if (finiteVal < -mag) {
+            action[axis] = -mag;
+            masked.push("axis:" + axis);
+          } else if (finiteVal > mag) {
+            action[axis] = mag;
+            masked.push("axis:" + axis);
+          } else {
+            action[axis] = finiteVal;
+          }
+        } else {
+          action[axis] = finiteVal;
+        }
+      }
+    }
+
+    // Sanitize buttons allow-list in-place
+    if (Array.isArray(action.buttons)) {
+      const kept = [];
+      for (let i = 0; i < action.buttons.length; i++) {
+        const rawBtn = action.buttons[i];
+        const key = String(rawBtn || "").toLowerCase();
+        if (key && allowButtons[key]) {
+          kept.push(key);
+        } else if (key) {
+          masked.push("btn:" + key);
+        }
+      }
+      action.buttons = kept;
+    } else {
+      action.buttons = [];
+    }
+
+    if (masked.length > 0) {
+      st.k6BlockedCount += masked.length;
+      st.k6BlockedTicks += 1;
+    }
+    st.k6LastStage = stage;
+    st.k6LastMasked = masked;
+    return { stage: stage, masked: masked, bypassed: false };
+  }
+
+  function readCustomConditionField(obs, field) {
+    switch (field) {
+      case "egoSpeed":
+        return Number(obs.egoSpeed) || 0;
+      case "rawNeuralRiskProb":
+        return Number(obs.rawNeuralRiskProb) || 0;
+      case "actConf":
+        return (obs.actConf === undefined || obs.actConf === null) ? 1.0 : Number(obs.actConf);
+      case "oodConf":
+        return (obs.oodConf === undefined || obs.oodConf === null) ? 1.0 : Number(obs.oodConf);
+      case "roadFrac":
+        return Number(obs.roadFrac) || 0;
+      case "roadCenterX":
+        return Number(obs.roadCenterX) || 0;
+      case "gpsDetected":
+        return obs.gpsDetected ? 1 : 0;
+      case "motion":
+        return Number(obs.motion) || 0;
+      case "rawFrameDiff":
+        return Number(obs.rawFrameDiff) || 0;
+      case "qteCls":
+        return Number(obs.qteCls) || 0;
+      case "upperHoodC":
+        return (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 2)
+          ? Number(obs.upperHoodLCR[1])
+          : 0.85;
+      case "minimapGpsConf":
+        return Number(obs.minimapGpsConf) || 0;
+      default:
+        return NaN;
+    }
+  }
+
+  function toComparableNumber(val) {
+    if (typeof val === "boolean") return val ? 1 : 0;
+    if (typeof val === "string") {
+      const low = val.trim().toLowerCase();
+      if (low === "true") return 1;
+      if (low === "false") return 0;
+      return Number(low);
+    }
+    return Number(val);
+  }
+
+  function evalOp(lhs, op, rhs) {
+    if (!Number.isFinite(lhs) || !Number.isFinite(rhs)) return false;
+    switch (op) {
+      case "<": return lhs < rhs;
+      case "<=": return lhs <= rhs;
+      case ">": return lhs > rhs;
+      case ">=": return lhs >= rhs;
+      case "==": return Math.abs(lhs - rhs) < 1e-9;
+      case "!=": return Math.abs(lhs - rhs) >= 1e-9;
+      default: return false;
+    }
+  }
+
+  function evaluateCustomConditions(obs, action, stage, preMaskButtons) {
+    const res = {
+      triggered: [],
+      k3Hotwire: false,
+      forceCorridorSF: false,
+      emergencyStopReason: null,
+    };
+    const ov = getOverridesRoot();
+    if (!ov || !Array.isArray(ov.customConditions) || ov.customConditions.length === 0) {
+      return res;
+    }
+    const activeStage = stage || "none";
+    for (let i = 0; i < ov.customConditions.length; i++) {
+      const cond = ov.customConditions[i];
+      if (!cond || typeof cond !== "object" || cond.enabled !== true) continue;
+      const condStage = cond.stage !== undefined && cond.stage !== null ? String(cond.stage).trim() : "*";
+      const stageMatch =
+        condStage === "*" ||
+        condStage.toLowerCase() === "all" ||
+        condStage === activeStage;
+      if (!stageMatch) continue;
+
+      const lhs = readCustomConditionField(obs, String(cond.field || ""));
+      const rhs = toComparableNumber(cond.value);
+      if (!evalOp(lhs, String(cond.op || ""), rhs)) continue;
+
+      const condId = cond.id ? String(cond.id) : ("custom_" + i);
+      res.triggered.push(condId);
+
+      const actionType = String(cond.actionType || "");
+      const params = (cond.actionParams && typeof cond.actionParams === "object") ? cond.actionParams : {};
+      if (action && typeof action === "object" && action.allowUnmaskedNegSample !== true) {
+        if (actionType === "force_brake") {
+          const l2Val = params.l2 !== undefined && Number.isFinite(Number(params.l2))
+            ? clamp(Number(params.l2), 0.0, 1.0)
+            : 0.80;
+          action.r2 = 0;
+          action.l2 = Math.max(Number(action.l2) || 0, l2Val);
+        } else if (actionType === "cap_throttle") {
+          const maxR2 = params.maxR2 !== undefined && Number.isFinite(Number(params.maxR2))
+            ? clamp(Number(params.maxR2), 0.0, 1.0)
+            : 0.35;
+          if ((Number(action.r2) || 0) > maxR2) {
+            action.r2 = maxR2;
+          }
+        } else if (actionType === "allow_only_button") {
+          const btn = String(params.button || "").toLowerCase();
+          for (let a = 0; a < ALL_AXES.length; a++) {
+            action[ALL_AXES[a]] = 0;
+          }
+          const srcBtns = Array.isArray(preMaskButtons) ? preMaskButtons : (Array.isArray(action.buttons) ? action.buttons : []);
+          const kept = [];
+          if (btn) {
+            for (let b = 0; b < srcBtns.length; b++) {
+              if (String(srcBtns[b] || "").toLowerCase() === btn) {
+                kept.push(btn);
+                break;
+              }
+            }
+          }
+          action.buttons = kept;
+        }
+      }
+
+      if (actionType === "trigger_k3_hotwire") {
+        res.k3Hotwire = true;
+      } else if (actionType === "force_corridor_sf") {
+        res.forceCorridorSF = true;
+      } else if (actionType === "emergency_stop") {
+        if (!res.emergencyStopReason) {
+          res.emergencyStopReason = params.reason ? String(params.reason) : ("CUSTOM_STOP:" + condId);
+        }
+      }
+    }
+    return res;
   }
 
   function checkStaticGuards(obs, action) {
-    const dt = Number(obs.dt) > 0 ? Number(obs.dt) : 1 / 60;
-    const motion = Number(obs.motion) || 0;
-    const zDelta = obs.zDelta === undefined ? 1.0 : Number(obs.zDelta);
+    const safeObs = obs && typeof obs === "object" ? obs : {};
+    const dt = Number(safeObs.dt) > 0 ? Number(safeObs.dt) : 1 / 60;
+    const motion = Number(safeObs.motion) || 0;
+    const zDelta = safeObs.zDelta === undefined ? 1.0 : Number(safeObs.zDelta);
+    const s1 = String(safeObs.s1 || safeObs.s1State || "unknown");
     const isMoving = motion >= CFG.moveMotionThresh;
     const tag = (action && action.tag) ? String(action.tag) : "neutral";
+    const preMaskButtons = (action && Array.isArray(action.buttons)) ? action.buttons.slice() : [];
+
+    // K6: Per-Stage Hard Action Mask（60Hz 每幀在 DualSense 輸出前強制套用；支援即時 Web UI stageMasks 覆寫）
+    const maskRes = applyStageActionMask(safeObs, action);
+
+    // Live Web-Editable Custom Conditions（60Hz 每幀依 stage 評估）
+    const customRes = evaluateCustomConditions(safeObs, action, maskRes.stage, preMaskButtons);
     const r2 = (action && Number(action.r2)) || 0;
+
+    function buildFlags(k3Hotwire) {
+      const f = {
+        k3NeedsHotwire: Boolean(k3Hotwire || customRes.k3Hotwire),
+        forceCorridorSF: Boolean(customRes.forceCorridorSF),
+        triggeredCustomConditions: customRes.triggered,
+        actionMaskStage: maskRes.stage,
+        lastMaskedInputs: maskRes.masked,
+        actionMaskBlockedCount: st.k6BlockedCount,
+        actionMaskBlockedTicks: st.k6BlockedTicks,
+      };
+      if (maskRes.bypassed) f.actionMaskBypassed = true;
+      return f;
+    }
+
+    if (customRes.emergencyStopReason) {
+      return { stop: true, reason: customRes.emergencyStopReason, flags: buildFlags(false), action: action };
+    }
 
     // K2: 連續零位移急停
     st.k2Sec = (!isMoving && zDelta < 0.015) ? (st.k2Sec + dt) : 0;
     if (st.k2Sec >= CFG.k2ZeroMotionStopSec) {
-      return { stop: true, reason: "K2_ZERO_MOTION_STOP", flags: {} };
+      return { stop: true, reason: "K2_ZERO_MOTION_STOP", flags: buildFlags(false), action: action };
     }
 
     // K3: 車內全油門零速滿 8s → 設旗標提醒動態腳本需要點火
-    const revvingZero = obs.s1 === "in_vehicle" && r2 > 0.5 && !isMoving && !obs.engineRunning;
+    const revvingZero = s1 === "in_vehicle" && r2 > 0.5 && !isMoving && !safeObs.engineRunning;
     st.k3Sec = revvingZero ? (st.k3Sec + dt) : 0;
-    const flags = { k3NeedsHotwire: st.k3Sec >= CFG.k3HotwireSec };
+    const flags = buildFlags(st.k3Sec >= CFG.k3HotwireSec);
 
     // K4: 水中無有效游動滿 30s → 急停（真正在水中游動推進時不會誤殺）
-    const stuckInWater = obs.s1 === "in_water" && !isMoving;
+    const stuckInWater = s1 === "in_water" && !isMoving;
     st.k4StuckSec = stuckInWater ? (st.k4StuckSec + dt) : 0;
     if (st.k4StuckSec >= CFG.k4WaterStuckSec) {
-      return { stop: true, reason: "K4_WATER_STUCK_30S", flags };
+      return { stop: true, reason: "K4_WATER_STUCK_30S", flags: flags, action: action };
     }
 
     // K5: 單一狀態/動作 30s 硬上限（有持續移動的走路/開車/游泳豁免；其餘超過 30s 必須切分狀態）
@@ -67,19 +533,23 @@
 
     if (st.tagDwellSec >= CFG.k5MaxSingleStateSec) {
       const movedRatio = st.tagMovedSec / Math.max(st.tagDwellSec, 1e-6);
-      const exemptByMovement = !!CFG.movingStates[obs.s1] && movedRatio >= CFG.minMovedRatioToExempt;
+      const exemptByMovement = !!CFG.movingStates[s1] && movedRatio >= CFG.minMovedRatioToExempt;
       if (!exemptByMovement) {
         return {
           stop: true,
           reason: "K5_STATE_OVER_30S:" + tag,
-          flags,
+          flags: flags,
+          action: action,
         };
       }
     }
 
-    return { stop: false, reason: null, flags };
+    return { stop: false, reason: null, flags: flags, action: action };
   }
 
+  globalThis.STAGE_ACTION_MASKS = STAGE_ACTION_MASKS;
+  globalThis.resolveActionStage = resolveActionStage;
+  globalThis.applyStageActionMask = applyStageActionMask;
   globalThis.checkStaticGuards = checkStaticGuards;
   globalThis.resetStaticGuards = resetStaticGuards;
 })();

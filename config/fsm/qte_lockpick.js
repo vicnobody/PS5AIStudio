@@ -77,6 +77,28 @@
     redHoldScore: 0.55,
   };
 
+  function getLiveLockpickParams(o) {
+    const ovRoot = globalThis.__FSM_OVERRIDES__;
+    const ov = (ovRoot && typeof ovRoot === "object" && ovRoot.nodeParams && typeof ovRoot.nodeParams === "object" && ovRoot.nodeParams.qte_lockpick && typeof ovRoot.nodeParams.qte_lockpick === "object")
+      ? ovRoot.nodeParams.qte_lockpick
+      : null;
+    function pick(key, fallback, aliasKey) {
+      if (ov && ov[key] !== undefined && ov[key] !== null && Number.isFinite(Number(ov[key]))) {
+        return Number(ov[key]);
+      }
+      if (aliasKey && ov && ov[aliasKey] !== undefined && ov[aliasKey] !== null && Number.isFinite(Number(ov[aliasKey]))) {
+        return Number(ov[aliasKey]);
+      }
+      return fallback;
+    }
+    return {
+      weakScore: pick("weakScore", o.weakScore),
+      redHoldScore: pick("hotRedScore", o.redHoldScore, "redHoldScore"),
+      holdSec: Math.max(0.05, pick("holdSec", o.holdSec)),
+      spinGuardMotion: pick("spinGuardMotion", Number(o.falseRingMotionThresh), "falseRingMotionThresh"),
+    };
+  }
+
   function* qte_lockpick(ctx, cfg) {
     const o = Object.assign({
       maxRounds: 3,
@@ -125,10 +147,11 @@
     let sawRing = false;
     let inVehFallbackSweep = false;
     while (elapsed < effectiveWaitCap) {
+      const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
       const initScore = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-      if (initScore >= o.weakScore) {
+      if (initScore >= lp.weakScore) {
         confirmStreak++;
         if (confirmStreak >= needConfirm) {
           sawRing = true;
@@ -137,7 +160,7 @@
       } else {
         confirmStreak = 0;
       }
-      yield { tag: "lockpick_wait_ring" };
+      yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
       elapsed += ctx.obs.dt;
     }
 
@@ -151,19 +174,21 @@
 
     for (let round = 1; round <= o.maxRounds && elapsed < o.timeoutSec; round++) {
       // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在（遺失後需連續 confirmFrames 幀重新確認）
+      let lpRound = getLiveLockpickParams(o);
       let score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-      if (score < o.weakScore && !(!exitOnInVehicle && inVehFallbackSweep)) {
+      if (score < lpRound.weakScore && !(!exitOnInVehicle && inVehFallbackSweep)) {
         let waitSec = 0;
         let streak = 0;
         while (waitSec < 1.5 && elapsed < o.timeoutSec) {
+          lpRound = getLiveLockpickParams(o);
           score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-          if (score >= o.weakScore) {
+          if (score >= lpRound.weakScore) {
             streak++;
             if (streak >= needConfirm) break;
           } else {
             streak = 0;
           }
-          yield { tag: "lockpick_wait_ring" };
+          yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
           waitSec += ctx.obs.dt;
           elapsed += ctx.obs.dt;
           if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
@@ -183,31 +208,35 @@
       // 3) 進入轉圈迴圈（粗轉 → 變亮/泛紅減速微調 → 紅峰立刻鎖定角度按住）
       // 物理防呆：真正的 (R) 勾鎖畫面鏡頭鎖死（obs.motion 低）；若無鎖環卻誤觸，推 rx/ry 會讓 3D 鏡頭狂轉（motion >= 6.5），0.45s 立刻熔斷！
       let camSpinSec = 0;
-      const spinMotionTh = Number(o.falseRingMotionThresh);
       const spinAbortSec = Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
+        const lp = getLiveLockpickParams(o);
+        const spinMotionTh = lp.spinGuardMotion;
         score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
         const redScore = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
 
         // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度
         // 步行 (exitOnInVehicle=true) 維持 score >= weakScore 防日光灌木誤觸；
         // 車內點火 (!exitOnInVehicle) 允許純紅峰 redScore >= redHoldScore 直接鎖定（強光銀白車頂 ringScore=0.00 仍可成功點火）。
-        const redPeakConfirmed = (!exitOnInVehicle || score >= o.weakScore) && redScore >= o.redHoldScore;
+        const redPeakConfirmed = (!exitOnInVehicle || score >= lp.weakScore) && redScore >= lp.redHoldScore;
         if (redPeakConfirmed || score >= o.lockScore) {
           camSpinSec = 0;
           heldPeakOnce = true;
-          const ringPresentAtHoldStart = score >= o.weakScore;
+          const ringPresentAtHoldStart = score >= lp.weakScore;
           const holdAngle = angle;
           const holdRx = Math.cos(holdAngle);
           const holdRy = Math.sin(holdAngle);
-          const maxHold = Math.max(o.holdSec, Number(o.maxHotHoldSec) || 3.5);
           let hold = 0;
           let ringGoneSec = 0;
           let coolOffSec = 0;
           let redClearedSec = 0;
           while (elapsed < o.timeoutSec) {
+            const lpHold = getLiveLockpickParams(o);
+            const liveHoldSec = lpHold.holdSec;
+            const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);
+            const maxHold = Math.max(liveHoldSec, Number(o.maxHotHoldSec) || 3.5);
             if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
-            yield { rx: holdRx, ry: holdRy, tag: "lockpick_hold_peak" };
+            yield { rx: holdRx, ry: holdRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
             hold += ctx.obs.dt;
             elapsed += ctx.obs.dt;
             // 5) 確認解鎖了嗎？
@@ -218,18 +247,18 @@
               // #235 fix: ignore stale engineRunning=true latched before qte_lockpick started!
               // Only exit on genuine false->true engineRunning edge AFTER minIgnitionHoldSec,
               // or when the (R) ring itself clearly vanishes for >=0.45s.
-              if (sawEngineFalse && ctx.obs.engineRunning && hold >= minIgnHold) {
+              if (sawEngineFalse && ctx.obs.engineRunning && hold >= liveMinIgnHold) {
                 return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
               }
               if (ringPresentAtHoldStart && hold >= 0.35) {
                 const curRing = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-                ringGoneSec = curRing < o.weakScore ? (ringGoneSec + ctx.obs.dt) : 0;
+                ringGoneSec = curRing < lpHold.weakScore ? (ringGoneSec + ctx.obs.dt) : 0;
                 if (ringGoneSec >= 0.45) {
                   return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
                 }
               }
             }
-            if (hold >= o.holdSec) {
+            if (hold >= liveHoldSec) {
               const curRed = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
               if (!exitOnInVehicle && !ringPresentAtHoldStart) {
                 // #246 white-roof sunlight ignition: exit cleanly once redScore drops below redFineScore for 0.45s after >= holdSec
@@ -271,7 +300,7 @@
         const isFine = redScore >= o.redFineScore || score >= o.fineScore;
         const degPerSec = isFine ? o.fineDegPerSec : o.coarseDegPerSec;
         angle += (degPerSec * Math.PI / 180) * ctx.obs.dt;
-        yield { rx: Math.cos(angle), ry: Math.sin(angle), tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
+        yield { rx: Math.cos(angle), ry: Math.sin(angle), stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += ctx.obs.dt;
 
         if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") {

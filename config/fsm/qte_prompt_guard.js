@@ -38,7 +38,18 @@
       : Array.isArray(sig.roi)
         ? sig.roi
         : [0.35, 0.50, 0.65, 0.88];
-    const button = String(c.button || "square");
+    const button = String(c.button || "square").toLowerCase();
+    const promptStage =
+      c.stage ||
+      (button === "triangle"
+        ? "door_prompt_triangle"
+        : button === "square"
+          ? "qte_mash_square"
+          : button === "circle"
+            ? "qte_mash_circle"
+            : (button === "cross" || button === "dpad_down" || button === "dpad_up")
+              ? "sell_car_menu"
+              : undefined);
     const mode = c.mode === "hold" ? "hold" : "mash";
     const matchThreshold =
       c.matchThreshold !== undefined
@@ -91,7 +102,7 @@
           goneSec += dt;
         }
 
-        yield copyMlAct(ctx.obs.mlAct, bypassTag);
+        yield Object.assign(copyMlAct(ctx.obs.mlAct, bypassTag), { allowUnmaskedNegSample: true });
         elapsed += dt;
         frame++;
 
@@ -126,10 +137,10 @@
               reEdgeReleaseLeft = releaseFrames;
             }
           }
-          yield { buttons: press ? [button] : [], tag: activeTag };
+          yield { buttons: press ? [button] : [], stage: promptStage, tag: activeTag };
         } else {
           const press = (frame % cycle) < pressFrames;
-          yield { buttons: press ? [button] : [], tag: activeTag };
+          yield { buttons: press ? [button] : [], stage: promptStage, tag: activeTag };
         }
       } else {
         heldSec = 0;
@@ -149,7 +160,15 @@
             };
           }
         }
-        yield copyMlAct(ctx.obs.mlAct, "qte_prompt_watch:" + id);
+        const watchStage =
+          ctx.obs && Number(ctx.obs.qteCls) === 1 && ctx.obs.s1 !== "in_vehicle"
+            ? "door_prompt_triangle"
+            : ctx.obs && ctx.obs.s1 === "in_vehicle"
+              ? "driving"
+              : ctx.obs && ctx.obs.s1 === "menu"
+                ? "sell_car_menu"
+                : "on_foot";
+        yield Object.assign(copyMlAct(ctx.obs.mlAct, "qte_prompt_watch:" + id), { stage: watchStage });
       }
 
       elapsed += dt;

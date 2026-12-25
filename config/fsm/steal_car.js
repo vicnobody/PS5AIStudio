@@ -53,6 +53,15 @@
     };
   }
 
+  function getLiveStealParams() {
+    const ovRoot = globalThis.__FSM_OVERRIDES__;
+    if (ovRoot && typeof ovRoot === "object" && ovRoot.nodeParams && typeof ovRoot.nodeParams === "object") {
+      const p = ovRoot.nodeParams.steal_car;
+      if (p && typeof p === "object") return p;
+    }
+    return null;
+  }
+
   function isSeated(obs) {
     if (!obs) return false;
     if (obs.s1 === "in_vehicle") return true;
@@ -80,15 +89,13 @@
         ) {
           return { ok: true, reason: "hotwire_shadow_started", hotwired: false, bypassed: true, elapsed: elapsed };
         }
-        yield copyMlAct(ctx.obs.mlAct, tag);
+        yield Object.assign(copyMlAct(ctx.obs.mlAct, tag), { allowUnmaskedNegSample: true });
         elapsed += safeDt(ctx.obs);
       }
       return { ok: false, reason: "hotwire_shadow_bypass", hotwired: false, bypassed: true, elapsed: elapsed };
     }
 
     let elapsed = 0;
-    let angle = 0;
-    const sweepSec = Math.min(1.0, durationSec * 0.4);
     const tag = makeTag("steal_k3_hotwire", toggles, true);
 
     while (elapsed < durationSec) {
@@ -101,28 +108,32 @@
         return { ok: true, reason: "engine_started", hotwired: true, elapsed: elapsed };
       }
 
-      // Interleave fast circle-mash QTE pulses (0.08s press / 0.06s release) for GTA VI hotwire ring
-      const circleOn = (elapsed % circleCycleSec) < circleOnSec;
+      // Strict circle-mash QTE pulses (default 0.08s press / 0.06s release = ~7.14 Hz, live-tunable via hotwireHz)
+      // Hard action space lock: ONLY ["circle"] allowed, zero all sticks & triggers.
+      const liveStealOv = getLiveStealParams();
+      let liveCycleSec = circleCycleSec;
+      let liveOnSec = circleOnSec;
+      if (liveStealOv && liveStealOv.hotwireHz !== undefined && liveStealOv.hotwireHz !== null) {
+        const hz = Number(liveStealOv.hotwireHz);
+        if (Number.isFinite(hz) && hz > 0.2) {
+          liveCycleSec = Math.min(Math.max(1.0 / hz, 0.04), 1.0);
+          liveOnSec = liveCycleSec * (0.08 / 0.14);
+        }
+      }
+      const circleOn = (elapsed % liveCycleSec) < liveOnSec;
       const buttons = circleOn ? ["circle"] : [];
 
-      if (elapsed < sweepSec) {
-        angle += (240 * Math.PI / 180) * dt;
-        yield {
-          rx: Math.cos(angle),
-          ry: Math.sin(angle),
-          r2: 0.35,
-          buttons: buttons,
-          tag: tag,
-        };
-      } else {
-        const pulsePhase = (elapsed - sweepSec) % 0.40;
-        const pulseOn = pulsePhase < 0.25;
-        yield {
-          r2: pulseOn ? 0.75 : 0.0,
-          buttons: buttons,
-          tag: tag,
-        };
-      }
+      yield {
+        lx: 0,
+        ly: 0,
+        rx: 0,
+        ry: 0,
+        r2: 0,
+        l2: 0,
+        buttons: buttons,
+        stage: "qte_mash_circle",
+        tag: tag,
+      };
       elapsed += dt;
     }
 
@@ -176,7 +187,7 @@
         if (isSeated(ctx.obs)) {
           return { ok: true, reason: "shadow_already_seated", bypassed: true, elapsed: elapsed };
         }
-        yield copyMlAct(ctx.obs.mlAct, "neg:steal_car_shadow");
+        yield Object.assign(copyMlAct(ctx.obs.mlAct, "neg:steal_car_shadow"), { allowUnmaskedNegSample: true });
         elapsed += safeDt(ctx.obs);
       }
       return { ok: false, reason: "steal_car_shadow_bypass", bypassed: true, elapsed: elapsed };
@@ -186,12 +197,12 @@
     if (!o.skipWake && !isSeated(ctx.obs)) {
       let t = 0;
       while (t < o.wakeTapSec && !isSeated(ctx.obs)) {
-        yield { buttons: ["triangle"], tag: "steal_wake_cam" };
+        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         t += safeDt(ctx.obs);
       }
       t = 0;
       while (t < o.wakeWaitSec && !isSeated(ctx.obs)) {
-        yield { tag: "steal_wake_cam_wait" };
+        yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
         t += safeDt(ctx.obs);
       }
     }
@@ -202,15 +213,22 @@
     let maxMotionAfterHoldTri = 0;
     if (!skipLockpickForBreakWindow && !isSeated(ctx.obs)) {
       let t = 0;
-      while (t < o.holdTriSec && !isSeated(ctx.obs)) {
-        yield { buttons: ["triangle"], tag: "steal_hold_tri" };
+      while (!isSeated(ctx.obs)) {
+        const liveStealOv = getLiveStealParams();
+        const liveTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
+          ? Math.max(0.05, Number(liveStealOv.triHoldSec))
+          : ((liveStealOv && liveStealOv.holdTriSec !== undefined && Number.isFinite(Number(liveStealOv.holdTriSec)))
+            ? Math.max(0.05, Number(liveStealOv.holdTriSec))
+            : o.holdTriSec);
+        if (t >= liveTriHoldSec) break;
+        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
         t += safeDt(ctx.obs);
       }
       t = 0;
       while (t < o.holdSettleSec && !isSeated(ctx.obs)) {
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
-        yield { tag: "steal_hold_tri_settle" };
+        yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
         t += safeDt(ctx.obs);
       }
     }
@@ -236,7 +254,7 @@
             const sc = Number(ctx.cv.match(sig.roi, sig)) || 0;
             if (sc > maxScore) maxScore = sc;
           }
-          yield copyMlAct(ctx.obs.mlAct, bypassTag);
+          yield Object.assign(copyMlAct(ctx.obs.mlAct, bypassTag), { allowUnmaskedNegSample: true });
           elapsed += safeDt(ctx.obs);
         }
         lockpickRes = {
@@ -263,7 +281,7 @@
       let bt = 0;
       const boardCap = Math.max(0, Number(o.postLockpickBoardSec) || 0);
       while (bt < boardCap && !ctx.obs.engineRunning && ctx.obs.s1 !== "in_vehicle") {
-        yield { tag: "steal_post_lockpick_board" };
+        yield { buttons: [], stage: "qte_mash_circle", tag: "steal_post_lockpick_board" };
         bt += safeDt(ctx.obs);
       }
       if (!ctx.obs.engineRunning) {
@@ -305,12 +323,12 @@
           canceledLockpickUI = true;
           let tCancel = 0;
           while (tCancel < o.cancelLockpickTapSec && !isSeated(ctx.obs)) {
-            yield { buttons: ["circle"], tag: "steal_cancel_lockpick" };
+            yield { buttons: ["circle"], stage: "qte_mash_circle", tag: "steal_cancel_lockpick" };
             tCancel += safeDt(ctx.obs);
           }
           tCancel = 0;
           while (tCancel < o.cancelLockpickSettleSec && !isSeated(ctx.obs)) {
-            yield { tag: "steal_cancel_lockpick_settle" };
+            yield { buttons: [], stage: "qte_mash_circle", tag: "steal_cancel_lockpick_settle" };
             tCancel += safeDt(ctx.obs);
           }
         }
@@ -318,13 +336,13 @@
         let sawInVehicleDuringBreak = false;
         let t = 0;
         while (t < o.breakWindowHoldSec && !isSeated(ctx.obs)) {
-          yield { buttons: ["square"], tag: "steal_break_window" };
+          yield { buttons: ["square"], stage: "qte_mash_square", tag: "steal_break_window" };
           t += safeDt(ctx.obs);
         }
         if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
         t = 0;
         while (t < o.breakWindowSettleSec && !isSeated(ctx.obs)) {
-          yield { tag: "steal_break_window_settle" };
+          yield { buttons: [], stage: "qte_mash_square", tag: "steal_break_window_settle" };
           t += safeDt(ctx.obs);
         }
         if (ctx.obs.s1 === "in_vehicle") sawInVehicleDuringBreak = true;
@@ -388,7 +406,7 @@
         } else {
           movingConfirmSec = 0;
         }
-        yield { tag: "steal_wait_seated" };
+        yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
         waitSec += safeDt(ctx.obs);
       }
       if (!seated) seated = isSeated(ctx.obs);

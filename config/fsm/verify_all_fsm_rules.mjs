@@ -76,6 +76,7 @@ function __tick(obs) {
 const SKILL_FILES = [
   "rule_toggles.js",
   "qte_lockpick.js",
+  "qte_mash_square.js",
   "qte_prompt_guard.js",
   "steal_car.js",
   "opt_a_driving_shield.js",
@@ -390,7 +391,7 @@ test("steal_car: Phase 5 K3 hotwire activates when ctx.flags.k3NeedsHotwire && t
   });
 
   let sawHotwireTag = false;
-  let sawR2Pulse = false;
+  let sawCirclePulse = false;
   let finalStep = null;
 
   for (let i = 0; i < 400; i++) {
@@ -408,7 +409,13 @@ test("steal_car: Phase 5 K3 hotwire activates when ctx.flags.k3NeedsHotwire && t
     assert.equal(step.stop, false);
     if (step.action.tag === "pos:steal_k3_hotwire") {
       sawHotwireTag = true;
-      if (step.action.r2 > 0.3) sawR2Pulse = true;
+      if (step.action.buttons.includes("circle")) sawCirclePulse = true;
+      // K6 qte_mash_circle strict mask: ONLY ["circle"], zero all sticks & triggers
+      assert.equal(step.action.r2, 0);
+      assert.equal(step.action.l2, 0);
+      assert.equal(step.action.rx, 0);
+      assert.equal(step.action.ry, 0);
+      assert.equal(step.flags.actionMaskStage, "qte_mash_circle");
     }
     if (step.done) {
       finalStep = step;
@@ -417,7 +424,7 @@ test("steal_car: Phase 5 K3 hotwire activates when ctx.flags.k3NeedsHotwire && t
   }
 
   assert.ok(sawHotwireTag, "expected pos:steal_k3_hotwire tag");
-  assert.ok(sawR2Pulse, "expected r2 pulse during hotwire");
+  assert.ok(sawCirclePulse, "expected circle pulse during hotwire");
   assert.ok(finalStep && finalStep.done);
   assert.equal(finalStep.result.ok, true);
   assert.equal(finalStep.result.reason, "car_stolen");
@@ -1079,7 +1086,10 @@ test("steal_car + k3_hotwire: break-window post-boarding fast circle-mash QTE co
       else circleReleased++;
       if (hasCircle && !prevCircle) circleTransitions++;
       prevCircle = hasCircle;
-      if (step.action.r2 > 0.3) sawR2DuringHotwire = true;
+      // K6 qte_mash_circle hard lock: zero all sticks & triggers during circle-mash hotwire
+      assert.equal(step.action.r2, 0, "qte_mash_circle must zero r2");
+      assert.equal(step.action.rx, 0, "qte_mash_circle must zero rx");
+      assert.equal(step.action.ry, 0, "qte_mash_circle must zero ry");
       if (hotwireTicks >= 84) {
         engineStarted = true;
       }
@@ -1088,7 +1098,6 @@ test("steal_car + k3_hotwire: break-window post-boarding fast circle-mash QTE co
 
   assert.ok(circlePressed > 20 && circleReleased > 15, `expected fast circle oscillation, got pressed=${circlePressed} released=${circleReleased}`);
   assert.ok(circleTransitions >= 8, `expected >=8 distinct circle pulses in 1.4s, got ${circleTransitions}`);
-  assert.ok(sawR2DuringHotwire, "expected r2 ignition interleaved with circle mash");
   assert.ok(finalStep && finalStep.done);
   assert.equal(finalStep.result.ok, true);
   assert.equal(finalStep.result.reason, "car_stolen");
@@ -1196,6 +1205,7 @@ test("steal_and_sell_car: Stage 1a scan_for_car -> Stage 1b move_to_car (visual 
   });
 
   host.start("steal_and_sell_car", {
+    continuous: false,
     scanSec: 5.0,
     moveToCarMaxSec: 10.0,
     skipWake: true,
@@ -1270,7 +1280,8 @@ test("steal_and_sell_car: Stage 1a scan_for_car -> Stage 1b move_to_car (visual 
 
     if (tick < 20) {
       assert.equal(step.action.tag, "mission_scan_for_car");
-      assert.equal(step.action.rx, 0.72);
+      assert.equal(step.action.rx, 0.45);
+      assert.equal(step.flags.actionMaskStage, "on_foot");
       sawScanPan = true;
     } else if (tick >= 20 && tick < 35) {
       assert.equal(step.action.tag, "mission_move_to_car");
@@ -1304,6 +1315,7 @@ test("steal_and_sell_car: retry loop re-enters scan_for_car -> move_to_car -> st
   });
 
   host.start("steal_and_sell_car", {
+    continuous: false,
     scanSec: 0.4,
     moveToCarMaxSec: 0.4,
     approachSec: 0.3,
@@ -1481,6 +1493,7 @@ test("opt_a_toggle_shield + steal_and_sell_car: exitOnFootFrames (150) absorbs 3
   // Part B: sustained on_foot (>= 150 consecutive frames) DOES exit Stage 3 cleanly
   const hostExit = createHost();
   hostExit.start("steal_and_sell_car", {
+    continuous: false,
     driveSliceSec: 5.0,
     maxDriveSlices: 2,
   });
@@ -1505,6 +1518,7 @@ test("Trial #1+#2 anti-air-steal fixes: shadow uC=0.21 & 1-frame ml triangle do 
   // sustained 24-frame mlAct triangle exits move_to_car early; high melee/crouch motion=13.2 while on_foot MUST STILL skip k3_hotwire!
   const hostShadow = createHost({ matcher: () => 0.20 });
   hostShadow.start("steal_and_sell_car", {
+    continuous: false,
     scanSec: 0.5,
     approachSec: 7.0,
     mlDoorConfirmFrames: 24,
@@ -1563,6 +1577,7 @@ test("Trial #1+#2 anti-air-steal fixes: shadow uC=0.21 & 1-frame ml triangle do 
 test("Trial #3+#7 NPC-brawl safety & fast probe fix: unconfirmed free-roam uses triangle-only probe (ZERO square/circle) and finishes in ~4s", () => {
   const host = createHost({ matcher: () => 0.20 }); // no lockpick ring, no vehicle
   host.start("steal_and_sell_car", {
+    continuous: false,
     scanSec: 0.3,
     approachSec: 0.3,
     maxSearchAttempts: 1,
@@ -1769,6 +1784,7 @@ test("postStealGetawaySec (obstacle-gated) & set_paynspray_waypoint (zero-VLM GP
     matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
   });
   hostGetaway.start("steal_and_sell_car", {
+    continuous: false,
     assumeAtDoor: true,
     skipWake: true,
     postStealGetawaySec: 0.5,
@@ -1814,6 +1830,7 @@ test("postStealGetawaySec (obstacle-gated) & set_paynspray_waypoint (zero-VLM GP
     matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
   });
   hostObs.start("steal_and_sell_car", {
+    continuous: false,
     assumeAtDoor: true,
     skipWake: true,
     postStealGetawaySec: 1.0,
@@ -1843,6 +1860,7 @@ test("postStealGetawaySec (obstacle-gated) & set_paynspray_waypoint (zero-VLM GP
 test("Trial #8 fix: without vehFrac, attempt 1 starts directly in move_to_car (V3 ONFOOT_APPROACH_CAR), scanning only on retry attempt >= 2", () => {
   const host = createHost({ matcher: () => 0.20 });
   host.start("steal_and_sell_car", {
+    continuous: false,
     approachSec: 0.3,
     maxSearchAttempts: 2,
     skipWake: true,
@@ -2030,7 +2048,7 @@ test("Trial #21 fix: post-lockpick in-cab ○ hotwire runs k3_hotwire (circle ma
 });
 
 test("Trial #24b fix: blockVehicleBailout strips mlAct triangle mid-drive (solo pos:block_bailout & alongside pos:cruise_floor), ON vs OFF", () => {
-  // 1) Solo bailout during normal cruise (r2=0.75) -> strips triangle, preserves r1, tags pos:block_bailout
+  // 1) Solo bailout during normal cruise (r2=0.75) -> strips ALL buttons (triangle & r1) under K6 driving mask, tags pos:block_bailout
   const hostOn = createHost();
   hostOn.start("opt_a_toggle_shield", { durationSec: 5.0 });
   const rSolo = hostOn.tick(makeObs({
@@ -2040,7 +2058,8 @@ test("Trial #24b fix: blockVehicleBailout strips mlAct triangle mid-drive (solo 
     mlAct: { lx: 0.05, r2: 0.75, l2: 0.0, buttons: ["triangle", "r1"] },
   }));
   assert.equal(rSolo.action.tag, "pos:block_bailout");
-  assert.deepEqual(Array.from(rSolo.action.buttons), ["r1"]);
+  assert.deepEqual(Array.from(rSolo.action.buttons), []);
+  assert.equal(rSolo.flags.actionMaskStage, "driving");
 
   // 2) Exact Trial #24b f=356..368 scenario: r2=0.0 triggers pos:cruise_floor AND mlAct has ["triangle"]
   const rWithFloor = hostOn.tick(makeObs({
@@ -2359,27 +2378,49 @@ test("V3.0 fallback: opt_a_driving_shield & opt_a_toggle_shield do NOT false-tri
   }
 });
 
-test("Zero TriLeak: opt_a_driving_shield strips triangle whenever driveGate > 0 (blockExitTriangle: true default), preserves on_foot", () => {
+test("Zero TriLeak: opt_a_driving_shield strips triangle whenever driveGate > 0 (blockExitTriangle: true default), locks on_foot qteCls=1 to door_prompt_triangle", () => {
   const host = createHost();
   host.start("opt_a_driving_shield", {});
 
-  // 1) On foot before ever entering vehicle -> driveGate == 0 -> triangle preserved!
-  const rFoot = host.tick(makeObs({
+  // 1a) On foot WITHOUT door prompt (qteCls != 1) -> K6 on_foot strips stray triangle!
+  const rFootStray = host.tick(makeObs({
     s1: "on_foot",
     motion: 0.5,
-    mlAct: { lx: 0.0, r2: 0.0, l2: 0.0, buttons: ["triangle"] },
+    mlAct: { lx: 0.2, ly: -0.6, r2: 0.0, l2: 0.0, buttons: ["triangle", "cross"] },
   }));
-  assert.deepEqual(Array.from(rFoot.action.buttons), ["triangle"], "on_foot must preserve triangle to enter car");
+  assert.deepEqual(Array.from(rFootStray.action.buttons), ["cross"], "on_foot without door prompt must strip stray triangle while keeping cross sprint");
+  assert.equal(rFootStray.flags.actionMaskStage, "on_foot");
+  assert.ok(rFootStray.flags.lastMaskedInputs.includes("btn:triangle"));
 
-  // 2) In vehicle normal drive -> triangle stripped, other buttons preserved
+  // 1b) On foot WITH door prompt (qteCls === 1) -> locks straight to door_prompt_triangle (ONLY triangle, all axes zeroed)!
+  const rFootDoor = host.tick(makeObs({
+    s1: "on_foot",
+    qteCls: 1,
+    motion: 0.2,
+    mlAct: { lx: 0.5, ly: -0.6, rx: 0.3, ry: 0.2, r2: 0.8, l2: 0.4, buttons: ["square", "cross"] },
+  }));
+  assert.deepEqual(Array.from(rFootDoor.action.buttons), ["triangle"], "on_foot with qteCls=1 must lock to door_prompt_triangle");
+  assert.equal(rFootDoor.flags.actionMaskStage, "door_prompt_triangle");
+  assert.equal(rFootDoor.action.lx, 0);
+  assert.equal(rFootDoor.action.ly, 0);
+  assert.equal(rFootDoor.action.rx, 0);
+  assert.equal(rFootDoor.action.ry, 0);
+  assert.equal(rFootDoor.action.r2, 0);
+  assert.equal(rFootDoor.action.l2, 0);
+
+  // 2) In vehicle normal drive -> ALL buttons stripped (triangle & r1), rx/ry/ly zeroed
   const rDrive = host.tick(makeObs({
     s1: "in_vehicle",
     motion: 6.0,
     upperHoodLCR: [0.80, 0.85, 0.80],
-    mlAct: { lx: 0.1, r2: 0.75, l2: 0.0, buttons: ["triangle", "r1"] },
+    mlAct: { lx: 0.1, ly: -0.7, rx: 0.6, ry: -0.4, r2: 0.75, l2: 0.0, buttons: ["triangle", "r1"] },
   }));
-  assert.deepEqual(Array.from(rDrive.action.buttons), ["r1"], "in_vehicle must strip triangle while keeping r1");
+  assert.deepEqual(Array.from(rDrive.action.buttons), [], "in_vehicle driving mask must strip ALL buttons including triangle and r1");
   assert.equal(rDrive.action.tag, "opt_a_block_bailout");
+  assert.equal(rDrive.action.ly, 0);
+  assert.equal(rDrive.action.rx, 0);
+  assert.equal(rDrive.action.ry, 0);
+  assert.equal(rDrive.flags.actionMaskStage, "driving");
 
   // 3) In vehicle emergency brake + crash grace flicker -> triangle STILL stripped (0.000% TriLeak)
   const rEmerg = host.tick(makeObs({
@@ -2545,6 +2586,904 @@ test("#249 fix: V3.3 calibrated egoStuckSpeedMax (egoSpeed<0.24 && motion<1.8) t
       assert.notEqual(r.action.tag, expectedTag, `${skillName}: V3.0 fallback must NEVER trigger ${expectedTag}`);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// K6 Per-Stage Hard Action Mask Tests (all 8 stages + resolveActionStage + SF integration)
+// ---------------------------------------------------------------------------
+test("GF K6 STAGE_ACTION_MASKS: exports all 8 stages and hard-masks dirty buttons & axes with guardFlags telemetry", () => {
+  const host = createHost({
+    extraScripts: [
+      `registerSkill("dirty_emitter", function*(ctx, cfg) {
+        while (true) {
+          yield Object.assign({
+            lx: 0.62,
+            ly: -0.71,
+            rx: 0.85,
+            ry: -0.44,
+            l2: 0.35,
+            r2: 0.78,
+            buttons: [
+              "triangle", "square", "circle", "cross",
+              "l1", "r1", "dpad_down", "dpad_up", "dpad_right",
+              "touchpad", "options"
+            ],
+            tag: cfg.tag || "dirty_test",
+          }, cfg.stage ? { stage: cfg.stage } : {});
+        }
+      });`,
+    ],
+  });
+
+  const masks = host.sandbox.STAGE_ACTION_MASKS;
+  assert.ok(masks && typeof masks === "object", "STAGE_ACTION_MASKS must be exported on globalThis");
+  const expectedStages = [
+    "door_prompt_triangle",
+    "qte_lockpick",
+    "qte_mash_circle",
+    "qte_mash_square",
+    "driving",
+    "map_waypoint",
+    "sell_car_menu",
+    "on_foot",
+  ];
+  assert.deepEqual(Object.keys(masks).sort(), expectedStages.slice().sort());
+
+  const cases = [
+    {
+      stage: "door_prompt_triangle",
+      obs: { s1: "on_foot" },
+      expectAxes: { lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 },
+      expectButtons: ["triangle"],
+      mustBlock: ["axis:lx", "axis:ly", "axis:rx", "axis:ry", "axis:l2", "axis:r2", "btn:square", "btn:circle", "btn:cross", "btn:r1"],
+    },
+    {
+      stage: "qte_lockpick",
+      obs: { s1: "on_foot" },
+      expectAxes: { lx: 0, ly: 0, rx: 0.85, ry: -0.44, l2: 0, r2: 0 },
+      expectButtons: [],
+      mustBlock: ["axis:lx", "axis:ly", "axis:l2", "axis:r2", "btn:triangle", "btn:square", "btn:circle", "btn:cross"],
+    },
+    {
+      stage: "qte_mash_circle",
+      obs: { s1: "in_vehicle" },
+      expectAxes: { lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 },
+      expectButtons: ["circle"],
+      mustBlock: ["axis:lx", "axis:ly", "axis:rx", "axis:ry", "axis:l2", "axis:r2", "btn:triangle", "btn:square", "btn:cross"],
+    },
+    {
+      stage: "qte_mash_square",
+      obs: { s1: "on_foot" },
+      expectAxes: { lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 },
+      expectButtons: ["square"],
+      mustBlock: ["axis:lx", "axis:ly", "axis:rx", "axis:ry", "axis:l2", "axis:r2", "btn:triangle", "btn:circle", "btn:cross"],
+    },
+    {
+      stage: "driving",
+      obs: { s1: "in_vehicle" },
+      expectAxes: { lx: 0.62, ly: 0, rx: 0, ry: 0, l2: 0.35, r2: 0.78 },
+      expectButtons: [],
+      mustBlock: ["axis:ly", "axis:rx", "axis:ry", "btn:triangle", "btn:square", "btn:circle", "btn:cross", "btn:l1", "btn:r1", "btn:touchpad", "btn:options"],
+    },
+    {
+      stage: "map_waypoint",
+      obs: { s1: "in_vehicle" },
+      expectAxes: { lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 },
+      expectButtons: ["circle", "cross", "dpad_down", "dpad_up", "dpad_right", "touchpad", "options"],
+      mustBlock: ["axis:lx", "axis:ly", "axis:rx", "axis:ry", "axis:l2", "axis:r2", "btn:triangle", "btn:square", "btn:l1", "btn:r1"],
+    },
+    {
+      stage: "sell_car_menu",
+      obs: { s1: "menu" },
+      expectAxes: { lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 },
+      expectButtons: ["circle", "cross", "dpad_down", "dpad_up"],
+      mustBlock: ["axis:lx", "axis:ly", "axis:rx", "axis:ry", "axis:l2", "axis:r2", "btn:triangle", "btn:square", "btn:touchpad", "btn:options", "btn:dpad_right"],
+    },
+    {
+      stage: "on_foot",
+      obs: { s1: "on_foot" },
+      expectAxes: { lx: 0.62, ly: -0.71, rx: 0.45, ry: 0, l2: 0, r2: 0 },
+      expectButtons: ["cross"],
+      mustBlock: ["axis:rx", "axis:ry", "axis:l2", "axis:r2", "btn:triangle", "btn:square", "btn:circle", "btn:l1", "btn:r1"],
+    },
+  ];
+
+  for (const tc of cases) {
+    host.start("dirty_emitter", { stage: tc.stage });
+    const step = host.tick(makeObs(tc.obs));
+    assert.equal(step.stop, false);
+    assert.equal(step.flags.actionMaskStage, tc.stage, `stage mismatch for ${tc.stage}`);
+    for (const [axis, expectedVal] of Object.entries(tc.expectAxes)) {
+      assert.ok(
+        Math.abs(step.action[axis] - expectedVal) < 1e-6,
+        `${tc.stage}: expected ${axis}=${expectedVal}, got ${step.action[axis]}`
+      );
+    }
+    assert.deepEqual(
+      Array.from(step.action.buttons).sort(),
+      tc.expectButtons.slice().sort(),
+      `${tc.stage}: buttons mismatch`
+    );
+    const blocked = Array.from(step.flags.lastMaskedInputs || []);
+    for (const item of tc.mustBlock) {
+      assert.ok(blocked.includes(item), `${tc.stage}: expected ${item} in lastMaskedInputs (${JSON.stringify(blocked)})`);
+    }
+    assert.equal(step.flags.actionMaskBlockedCount, blocked.length);
+    assert.equal(step.flags.actionMaskBlockedTicks, 1);
+
+    // Second tick increments cumulative counters cleanly
+    const step2 = host.tick(makeObs(tc.obs));
+    assert.equal(step2.flags.actionMaskBlockedCount, blocked.length * 2);
+    assert.equal(step2.flags.actionMaskBlockedTicks, 2);
+  }
+});
+
+test("GF K6 resolveActionStage: infers stage from explicit stage, tag conventions, and obs.s1/s1State/qteCls fallback", () => {
+  const host = createHost();
+  const { resolveActionStage, checkStaticGuards, resetStaticGuards } = host.sandbox;
+
+  // 1) Explicit action.stage beats tag and obs.s1
+  assert.equal(resolveActionStage({ s1: "in_vehicle" }, { stage: "qte_lockpick", tag: "opt_a_drive_pass" }), "qte_lockpick");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { stage: "map_waypoint", tag: "neutral" }), "map_waypoint");
+
+  // 2) Tag-based inference across all 8 stages
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "lockpick_sweep" }), "qte_lockpick");
+  assert.equal(resolveActionStage({ s1: "in_vehicle" }, { tag: "pos:steal_k3_hotwire" }), "qte_mash_circle");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "steal_cancel_lockpick" }), "qte_mash_circle");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "qte_mash_square" }), "qte_mash_square");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "steal_break_window" }), "qte_mash_square");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "steal_hold_tri" }), "door_prompt_triangle");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "door_prompt_check" }), "door_prompt_triangle");
+  assert.equal(resolveActionStage({ s1: "in_vehicle" }, { tag: "pos:set_paynspray_waypoint" }), "map_waypoint");
+  assert.equal(resolveActionStage({ s1: "menu" }, { tag: "pos:sell_menu_confirm" }), "sell_car_menu");
+  assert.equal(resolveActionStage({ s1: "in_vehicle" }, { tag: "opt_a_drive_pass" }), "driving");
+  assert.equal(resolveActionStage({ s1: "in_vehicle" }, { tag: "pos:steal_getaway" }), "driving");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "mission_scan_for_car" }), "on_foot");
+  assert.equal(resolveActionStage({ s1: "on_foot" }, { tag: "mission_move_to_car" }), "on_foot");
+
+  // 3) obs.s1 / obs.s1State / obs.qteCls fallback
+  assert.equal(resolveActionStage({ s1State: "on_foot", qteCls: 1 }, { tag: "neural" }), "door_prompt_triangle");
+  assert.equal(resolveActionStage({ s1: "on_foot", qteCls: 1 }, { tag: "mission_move_to_car" }), "door_prompt_triangle");
+  assert.equal(resolveActionStage({ s1State: "in_vehicle" }, { tag: "neural" }), "driving");
+  assert.equal(resolveActionStage({ s1State: "menu" }, { tag: "neural" }), "sell_car_menu");
+  assert.equal(resolveActionStage({ s1State: "on_foot" }, { tag: "neural" }), "on_foot");
+
+  // 4) In-place mutation AND return value compatibility with V3MinimalFSMHost.swift
+  resetStaticGuards();
+  const act = { lx: 0.3, ly: -0.8, rx: -0.9, ry: 0.5, l2: 0.4, r2: 0.6, buttons: ["square", "cross", "triangle"], tag: "mission_move_to_car" };
+  const res = checkStaticGuards({ s1: "on_foot", dt: 1 / 60, motion: 1.0, zDelta: 1.0 }, act);
+  assert.equal(res.stop, false);
+  assert.strictEqual(res.action, act, "checkStaticGuards must mutate action in-place for V3MinimalFSMHost.swift");
+  assert.equal(act.lx, 0.3);
+  assert.equal(act.ly, -0.8);
+  assert.equal(act.rx, -0.45, "on_foot negative rx must clamp to -0.45");
+  assert.equal(act.ry, 0);
+  assert.equal(act.l2, 0);
+  assert.equal(act.r2, 0);
+  assert.deepEqual(Array.from(act.buttons), ["cross"]);
+  assert.equal(res.flags.actionMaskStage, "on_foot");
+  assert.ok(res.flags.lastMaskedInputs.includes("axis:rx"));
+  assert.ok(res.flags.lastMaskedInputs.includes("btn:square"));
+  assert.ok(res.flags.lastMaskedInputs.includes("btn:triangle"));
+});
+
+test("GF K6 SF integration: opt_a_toggle_shield zeros rx/ry/ly in driving & locks qteCls=1 on foot; qte_mash_square & steal_and_sell_car respect K6", () => {
+  // 1) opt_a_toggle_shield driving zeros rx/ry/ly and strips all buttons
+  const hostDrive = createHost();
+  hostDrive.start("opt_a_toggle_shield", { durationSec: 5.0 });
+  const rDrv = hostDrive.tick(makeObs({
+    s1: "in_vehicle",
+    motion: 6.0,
+    upperHoodLCR: [0.80, 0.85, 0.82],
+    mlAct: { lx: 0.25, ly: -0.8, rx: 0.7, ry: -0.5, r2: 0.65, l2: 0.0, buttons: ["square", "r1", "circle"] },
+  }));
+  assert.equal(rDrv.flags.actionMaskStage, "driving");
+  assert.equal(rDrv.action.lx, 0.25);
+  assert.equal(rDrv.action.r2, 0.65);
+  assert.equal(rDrv.action.l2, 0.0);
+  assert.equal(rDrv.action.ly, 0);
+  assert.equal(rDrv.action.rx, 0);
+  assert.equal(rDrv.action.ry, 0);
+  assert.deepEqual(Array.from(rDrv.action.buttons), []);
+
+  // 2) opt_a_toggle_shield on foot with obs.qteCls === 1 locks straight to door_prompt_triangle
+  const hostDoor = createHost();
+  hostDoor.start("opt_a_toggle_shield", { durationSec: 5.0 });
+  const rDoor = hostDoor.tick(makeObs({
+    s1: "on_foot",
+    qteCls: 1,
+    motion: 0.2,
+    mlAct: { lx: 0.5, ly: -0.7, rx: 0.4, ry: 0.3, r2: 0.8, l2: 0.2, buttons: ["square", "cross"] },
+  }));
+  assert.equal(rDoor.flags.actionMaskStage, "door_prompt_triangle");
+  assert.deepEqual(Array.from(rDoor.action.buttons), ["triangle"]);
+  assert.equal(rDoor.action.lx, 0);
+  assert.equal(rDoor.action.ly, 0);
+  assert.equal(rDoor.action.rx, 0);
+  assert.equal(rDoor.action.ry, 0);
+  assert.equal(rDoor.action.r2, 0);
+  assert.equal(rDoor.action.l2, 0);
+
+  // 3) qte_mash_square runs cleanly under K6 qte_mash_square stage mask
+  let sqTick = 0;
+  const hostSq = createHost({ matcher: () => (sqTick < 20 ? 0.90 : 0.10) });
+  hostSq.start("qte_mash_square", { timeoutSec: 4.0, clearHoldSec: 0.15 });
+  let sqPressed = 0;
+  let sqDone = false;
+  for (sqTick = 0; sqTick < 100; sqTick++) {
+    const step = hostSq.tick(makeObs({ s1: "on_foot", motion: 0.2 }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      sqDone = true;
+      break;
+    }
+    assert.equal(step.flags.actionMaskStage, "qte_mash_square");
+    assert.equal(step.action.lx, 0);
+    assert.equal(step.action.rx, 0);
+    assert.equal(step.action.r2, 0);
+    if (step.action.buttons.includes("square")) sqPressed++;
+  }
+  assert.ok(sqDone && sqPressed >= 8, `expected qte_mash_square completion with square presses, got pressed=${sqPressed}`);
+
+  // 4) steal_and_sell_car exits scan/move immediately on obs.qteCls === 1 straight into door_prompt_triangle
+  const hostMission = createHost({ matcher: () => 0.10 });
+  hostMission.start("steal_and_sell_car", {
+    scanSec: 5.0,
+    approachSec: 7.0,
+    skipWake: true,
+    maxSearchAttempts: 1,
+    steal: { holdTriSec: 0.2, holdSettleSec: 0.1, lockpickWaitSec: 0.2, emptyAirWaitSeatedSec: 0.1 },
+  });
+  const firstStep = hostMission.tick(makeObs({
+    s1: "on_foot",
+    qteCls: 1,
+    motion: 0.2,
+    engineRunning: false,
+    mlAct: { lx: 0.4, ly: -0.7, rx: 0.6, ry: 0.2, r2: 0.5, l2: 0.5, buttons: ["square"] },
+  }));
+  assert.equal(firstStep.action.tag, "steal_hold_tri", "obs.qteCls === 1 must jump straight from scan/move to steal_hold_tri");
+  assert.equal(firstStep.flags.actionMaskStage, "door_prompt_triangle");
+  assert.deepEqual(Array.from(firstStep.action.buttons), ["triangle"]);
+  assert.equal(firstStep.action.lx, 0);
+  assert.equal(firstStep.action.ly, 0);
+  assert.equal(firstStep.action.rx, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 3-in-1 Corridor Driving SF + Live Web-Editable Overrides + Custom Conditions
+// ---------------------------------------------------------------------------
+test("3-in-1 Corridor Driving SF: (a) dead-center obstacle pushes steering smoothly to open road bin, (b) GPS into obstacle vetoed by depth hard gate", () => {
+  for (const [skillName, expectedTag] of [
+    ["opt_a_driving_shield", "corridor_sf_drive"],
+    ["opt_a_toggle_shield", "pos:corridor_sf_drive"],
+  ]) {
+    const host = createHost();
+    host.start(skillName, { durationSec: 15.0 });
+
+    // (a) Obstacle dead-center (bin 4 D=0.15 < 0.35 => D_eff=0), road open on right (bins 5..7)
+    const rCenterObs = host.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.60, // < 0.80 takeoverActConf -> triggers 3-in-1 Corridor Driving SF
+      oodConf: 0.90,
+      upperHoodLCR: [0.80, 0.50, 0.85], // above emergency hardCenterUC so corridor SF steers smoothly around obstacle
+      corridorDepth9: [0.85, 0.85, 0.85, 0.80, 0.15, 0.88, 0.90, 0.85, 0.80],
+      corridorRoad9: [0.15, 0.20, 0.30, 0.35, 0.40, 0.92, 0.95, 0.80, 0.40],
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+      mlAct: { lx: -0.9, ly: -0.5, rx: 0.6, ry: -0.4, r2: 0.1, l2: 0.7, buttons: ["triangle", "square"] },
+    }));
+    assert.equal(rCenterObs.stop, false);
+    assert.equal(rCenterObs.action.tag, expectedTag, `${skillName}: expected ${expectedTag} on low actConf`);
+    assert.equal(rCenterObs.flags.actionMaskStage, "driving");
+    assert.ok(rCenterObs.action.lx > 0.15 && rCenterObs.action.lx <= 0.85, `${skillName}: dead-center obstacle + right road must steer right, got lx=${rCenterObs.action.lx}`);
+    assert.ok(rCenterObs.action.r2 >= 0.45 && rCenterObs.action.r2 <= 0.70, `${skillName}: expected corridor cruise r2, got ${rCenterObs.action.r2}`);
+    assert.equal(rCenterObs.action.l2, 0);
+    assert.equal(rCenterObs.action.rx, 0);
+    assert.equal(rCenterObs.action.ry, 0);
+    assert.equal(rCenterObs.action.ly, 0);
+    assert.deepEqual(Array.from(rCenterObs.action.buttons), []);
+
+    // (b) GPS pointing hard right (+0.75) straight into a wall blocking right bins 5..8 (D < 0.35 => D_eff = 0!)
+    // Depth hard gate MUST veto all right bins so car NEVER steers right into the wall!
+    const rGpsVeto = host.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.55,
+      oodConf: 0.85,
+      upperHoodLCR: [0.90, 0.70, 0.35],
+      corridorDepth9: [0.92, 0.90, 0.88, 0.85, 0.20, 0.12, 0.10, 0.10, 0.10],
+      corridorRoad9: [0.85, 0.85, 0.85, 0.80, 0.75, 0.95, 0.95, 0.95, 0.95],
+      minimapGpsConf: 0.90,
+      minimapNavSteer: 0.75,
+      gpsDetected: true,
+      navSteerAux: 0.80,
+      mlAct: { lx: 0.9, r2: 0.3, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rGpsVeto.action.tag, expectedTag);
+    assert.ok(rGpsVeto.action.lx < -0.10, `${skillName}: depth hard gate must veto blocked GPS right bins and steer left, got lx=${rGpsVeto.action.lx}`);
+    assert.equal(rGpsVeto.action.l2, 0);
+
+    // (b2) When right bins ARE clear, minimapGpsConf >= 0.35 steers right following minimapNavSteer (overriding navSteerAux)
+    const rGpsClear = host.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.55,
+      oodConf: 0.85,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70],
+      minimapGpsConf: 0.80,
+      minimapNavSteer: 0.66,
+      gpsDetected: true,
+      navSteerAux: -0.80, // minimapGpsConf >= 0.35 takes precedence over navSteerAux!
+      mlAct: { lx: -0.5, r2: 0.3, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rGpsClear.action.tag, expectedTag);
+    assert.ok(rGpsClear.action.lx > 0.25, `${skillName}: clear right bins + minimapNavSteer=+0.66 must steer right, got lx=${rGpsClear.action.lx}`);
+
+    // (e) Graceful fallback when corridorDepth9 / corridorRoad9 are missing (uses upperHoodLCR + roadCenterX + navSteerAux)
+    const rFallback = host.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.50,
+      oodConf: 0.85,
+      upperHoodLCR: [0.20, 0.45, 0.90], // left blocked (<0.35), right wide open
+      roadCenterX: 0.45,
+      roadFrac: 0.40,
+      gpsDetected: true,
+      navSteerAux: 0.40,
+      minimapGpsConf: 0.0,
+      mlAct: { lx: -0.7, r2: 0.2, l2: 0.4, buttons: [] },
+    }));
+    assert.equal(rFallback.action.tag, expectedTag);
+    assert.ok(rFallback.action.lx > 0.15, `${skillName}: fallback corridor must steer right toward open road/nav, got lx=${rFallback.action.lx}`);
+    assert.equal(rFallback.action.l2, 0);
+  }
+});
+
+test("3-in-1 Corridor Driving SF: (c) takeoverActConf=1.01 gives 100% SF takeover (preserving emergency brake & stuck rev), <=0 disables takeover", () => {
+  for (const [skillName, corridorTag, passTag, brakeTag, stuckTag] of [
+    ["opt_a_driving_shield", "corridor_sf_drive", "opt_a_drive_pass", "opt_a_upper_hood_brake", "opt_a_ego_stuck_rev"],
+    ["opt_a_toggle_shield", "pos:corridor_sf_drive", "neural_passthrough", "pos:upper_hood_brake", "pos:ego_stuck_rev"],
+  ]) {
+    const host = createHost();
+    host.sandbox.__FSM_OVERRIDES__ = {
+      version: 1,
+      nodeParams: {
+        [skillName]: {
+          takeoverActConf: 1.01,
+          takeoverOodConf: 0.78,
+          corridorCruiseR2: 0.65,
+        },
+      },
+    };
+    host.start(skillName, { durationSec: 15.0 });
+
+    // Even with actConf=0.99 & oodConf=0.99, takeoverActConf=1.01 forces 100% SF takeover
+    const rFull = host.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.99,
+      oodConf: 0.99,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+      mlAct: { lx: -0.8, r2: 0.9, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rFull.action.tag, corridorTag, `${skillName}: takeoverActConf=1.01 must engage corridor SF even at actConf=0.99`);
+    assert.ok(Math.abs(rFull.action.lx) < 0.25, `${skillName}: corridor SF must replace neural lx=-0.8 with centered lane steer, got ${rFull.action.lx}`);
+
+    // Emergency upper-hood collision brake MUST still take priority in 100% SF mode
+    const rEmerg = host.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.99,
+      oodConf: 0.99,
+      motion: 5.0,
+      upperHoodLCR: [0.20, 0.10, 0.80],
+      corridorDepth9: [0.20, 0.20, 0.20, 0.15, 0.10, 0.40, 0.80, 0.80, 0.80],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      mlAct: { lx: 0.0, r2: 0.8, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rEmerg.action.tag, brakeTag, `${skillName}: emergency brake must override 100% SF takeover`);
+    assert.equal(rEmerg.action.r2, 0);
+    assert.ok(rEmerg.action.l2 >= 0.80);
+
+    // Stuck reverse unstuck MUST still trigger in 100% SF mode even if mlAct.r2 === 0
+    let sawStuckRev = false;
+    for (let i = 0; i < 70; i++) {
+      const rStuck = host.tick(makeObs({
+        dt: 1 / 30,
+        s1: "in_vehicle",
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.02,
+        motion: 0.5,
+        actConf: 0.99,
+        oodConf: 0.99,
+        upperHoodLCR: [0.40, 0.75, 0.85],
+        corridorDepth9: [0.40, 0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.5, 0.5, 0.6, 0.7, 0.8, 0.8, 0.7, 0.6, 0.5],
+        mlAct: { lx: 0.0, r2: 0.0, l2: 0.0, buttons: [] },
+      }));
+      if (rStuck.action.tag === stuckTag) {
+        sawStuckRev = true;
+        assert.equal(rStuck.action.l2, 0.85);
+        assert.equal(rStuck.action.r2, 0);
+        break;
+      }
+    }
+    assert.ok(sawStuckRev, `${skillName}: stuck reverse unstuck must remain active in 100% SF mode`);
+
+    // Pure neural mode: live update takeoverActConf=0.0, takeoverOodConf=0.0 disables low-conf takeover immediately
+    const hostOff = createHost();
+    hostOff.sandbox.__FSM_OVERRIDES__ = {
+      version: 1,
+      nodeParams: {
+        [skillName]: { takeoverActConf: 0.0, takeoverOodConf: 0.0 },
+      },
+    };
+    hostOff.start(skillName, { durationSec: 10.0 });
+    const rNeural = hostOff.tick(makeObs({
+      s1: "in_vehicle",
+      actConf: 0.25,
+      oodConf: 0.25,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      mlAct: { lx: -0.33, r2: 0.72, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(rNeural.action.tag, passTag, `${skillName}: takeover<=0 must disable low-conf corridor takeover & return pure neural`);
+    assert.equal(rNeural.action.lx, -0.33);
+    assert.equal(rNeural.action.r2, 0.72);
+  }
+});
+
+test("Live Web-Editable nodeParams overrides: fsm_node_overrides.json schema valid & live mutations take effect on very next tick across all 5 skills", () => {
+  // 1) Validate config/fsm/fsm_node_overrides.json on disk
+  const diskOv = JSON.parse(readFsmFile("fsm_node_overrides.json"));
+  assert.equal(diskOv.version, 1);
+  assert.ok(diskOv.nodeParams.opt_a_driving_shield);
+  assert.ok(diskOv.nodeParams.opt_a_toggle_shield);
+  assert.ok(diskOv.nodeParams.qte_lockpick);
+  assert.ok(diskOv.nodeParams.steal_car);
+  assert.ok(diskOv.nodeParams.steal_and_sell_car);
+  assert.equal(Object.keys(diskOv.stageMasks).length, 8);
+  assert.ok(Array.isArray(diskOv.customConditions) && diskOv.customConditions.length >= 1);
+
+  // 2) Live hot-update on opt_a_toggle_shield without restarting coroutine
+  const hostDrive = createHost();
+  hostDrive.sandbox.__FSM_OVERRIDES__ = JSON.parse(JSON.stringify(diskOv));
+  hostDrive.start("opt_a_toggle_shield", { durationSec: 10.0 });
+
+  const obsOpen = makeObs({
+    s1: "in_vehicle",
+    actConf: 0.95,
+    oodConf: 0.95,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.7, 0.6, 0.5],
+    mlAct: { lx: -0.4, r2: 0.70, l2: 0.0, buttons: [] },
+  });
+
+  // Tick 1: default takeoverActConf=0.80 -> actConf=0.95 passes through neural
+  const t1 = hostDrive.tick(obsOpen);
+  assert.equal(t1.action.tag, "neural_passthrough");
+  assert.equal(t1.action.lx, -0.4);
+
+  // Tick 2: user slides takeoverActConf -> 1.01 and corridorCruiseR2 -> 0.42 LIVE!
+  hostDrive.sandbox.__FSM_OVERRIDES__.nodeParams.opt_a_toggle_shield.takeoverActConf = 1.01;
+  hostDrive.sandbox.__FSM_OVERRIDES__.nodeParams.opt_a_toggle_shield.corridorCruiseR2 = 0.42;
+  const t2 = hostDrive.tick(obsOpen);
+  assert.equal(t2.action.tag, "pos:corridor_sf_drive", "live takeoverActConf=1.01 must apply on very next tick");
+  assert.ok(t2.action.r2 <= 0.43 && t2.action.r2 >= 0.35, `live corridorCruiseR2=0.42 must apply immediately, got r2=${t2.action.r2}`);
+
+  // Tick 3: user slides corridorCruiseR2 -> 0.88 LIVE!
+  hostDrive.sandbox.__FSM_OVERRIDES__.nodeParams.opt_a_toggle_shield.corridorCruiseR2 = 0.88;
+  const t3 = hostDrive.tick(obsOpen);
+  assert.equal(t3.action.tag, "pos:corridor_sf_drive");
+  assert.ok(t3.action.r2 >= 0.80, `live corridorCruiseR2=0.88 must apply immediately, got r2=${t3.action.r2}`);
+
+  // 3) Live hot-update on qte_lockpick (weakScore lowered from 0.80 -> 0.55 mid-run)
+  const hostLp = createHost({ matcher: (_roi, sig) => (sig.id === "lockpick_r_ring_v1" ? 0.60 : 0.10) });
+  hostLp.sandbox.__FSM_OVERRIDES__ = { version: 1, nodeParams: { qte_lockpick: { weakScore: 0.80 } } };
+  hostLp.start("qte_lockpick", { timeoutSec: 5.0 });
+  const lp1 = hostLp.tick(makeObs({ s1: "on_foot", motion: 0.1 }));
+  assert.equal(lp1.action.tag, "lockpick_wait_ring");
+  hostLp.sandbox.__FSM_OVERRIDES__.nodeParams.qte_lockpick.weakScore = 0.55;
+  hostLp.tick(makeObs({ s1: "on_foot", motion: 0.1 })); // confirm frame 1
+  const lp3 = hostLp.tick(makeObs({ s1: "on_foot", motion: 0.1 })); // confirm frame 2 -> immediately enters sweep
+  assert.equal(lp3.action.tag, "lockpick_sweep", "live qte_lockpick.weakScore override must apply on next tick");
+
+  // 4) Live hot-update on steal_car (triHoldSec shortened live from 1.35 -> 0.10)
+  const hostSteal = createHost({ matcher: () => 0.10 });
+  hostSteal.sandbox.__FSM_OVERRIDES__ = { version: 1, nodeParams: { steal_car: { triHoldSec: 0.10 } } };
+  hostSteal.start("steal_car", { skipWake: true, holdSettleSec: 0.1, lockpickWaitSec: 0.1, waitSeatedSec: 0.1 });
+  let triTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const s = hostSteal.tick(makeObs({ s1: "on_foot", motion: 0.1, engineRunning: false }));
+    if (s.done) break;
+    if (s.action.tag === "steal_hold_tri") triTicks++;
+  }
+  assert.ok(triTicks >= 5 && triTicks <= 8, `live steal_car.triHoldSec=0.10 (~6 ticks) must apply immediately, got ${triTicks}`);
+
+  // 5) Live hot-update on steal_and_sell_car (scanRx changed live from 0.45 -> 0.22 on next tick)
+  const hostMission = createHost({ matcher: () => 0.10 });
+  hostMission.sandbox.__FSM_OVERRIDES__ = { version: 1, nodeParams: { steal_and_sell_car: { scanRx: 0.45 } } };
+  hostMission.start("steal_and_sell_car", { scanSec: 2.0, scanOnFirstAttempt: true });
+  const m1 = hostMission.tick(makeObs({ s1: "on_foot", motion: 0.1, engineRunning: false }));
+  assert.equal(m1.action.tag, "mission_scan_for_car");
+  assert.ok(Math.abs(m1.action.rx - 0.45) < 1e-6);
+  hostMission.sandbox.__FSM_OVERRIDES__.nodeParams.steal_and_sell_car.scanRx = 0.22;
+  const m2 = hostMission.tick(makeObs({ s1: "on_foot", motion: 0.1, engineRunning: false }));
+  assert.equal(m2.action.tag, "mission_scan_for_car");
+  assert.ok(Math.abs(m2.action.rx - 0.22) < 1e-6, `live steal_and_sell_car.scanRx=0.22 must apply on next tick, got ${m2.action.rx}`);
+});
+
+test("GF K6 dynamic stageMasks override: toggling cross allowed/blocked on driving & numeric axisLimits live", () => {
+  const host = createHost({
+    extraScripts: [
+      `registerSkill("mask_probe", function*(ctx, cfg) {
+        while (true) {
+          yield {
+            lx: 0.4, ly: -0.5, rx: 0.8, ry: 0.3, r2: 0.6, l2: 0.0,
+            buttons: ["cross", "triangle"],
+            stage: cfg.stage,
+            tag: "mask_probe_tag",
+          };
+        }
+      });`,
+    ],
+  });
+
+  // 1) Start on driving stage: default driving mask blocks cross & triangle
+  host.start("mask_probe", { stage: "driving" });
+  const rDefault = host.tick(makeObs({ s1: "in_vehicle" }));
+  assert.deepEqual(Array.from(rDefault.action.buttons), []);
+  assert.ok(rDefault.flags.lastMaskedInputs.includes("btn:cross"));
+
+  // 2) Live override: allow "cross" on driving -> takes effect on the VERY NEXT tick!
+  host.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    stageMasks: {
+      driving: { allowAxes: ["lx", "r2", "l2"], allowButtons: ["cross"], axisLimits: {} },
+      on_foot: { allowAxes: ["lx", "ly", "rx"], allowButtons: ["cross"], axisLimits: { rx: 0.25 } },
+    },
+  };
+  const rAllowed = host.tick(makeObs({ s1: "in_vehicle" }));
+  assert.deepEqual(Array.from(rAllowed.action.buttons), ["cross"], "live stageMasks.driving.allowButtons=['cross'] must pass cross");
+  assert.ok(!rAllowed.flags.lastMaskedInputs.includes("btn:cross"));
+  assert.ok(rAllowed.flags.lastMaskedInputs.includes("btn:triangle"));
+
+  // 3) Live override: remove "cross" back to [] -> blocked again on next tick!
+  host.sandbox.__FSM_OVERRIDES__.stageMasks.driving.allowButtons = [];
+  const rBlockedAgain = host.tick(makeObs({ s1: "in_vehicle" }));
+  assert.deepEqual(Array.from(rBlockedAgain.action.buttons), []);
+  assert.ok(rBlockedAgain.flags.lastMaskedInputs.includes("btn:cross"));
+
+  // 4) Numeric axisLimits ({ rx: 0.25 } format from fsm_node_overrides.json) clamps on_foot rx to 0.25
+  host.start("mask_probe", { stage: "on_foot" });
+  const rFoot = host.tick(makeObs({ s1: "on_foot" }));
+  assert.ok(Math.abs(rFoot.action.rx - 0.25) < 1e-6, `numeric axisLimits rx=0.25 must clamp rx to 0.25, got ${rFoot.action.rx}`);
+  assert.ok(rFoot.flags.lastMaskedInputs.includes("axis:rx"));
+});
+
+test("GF customConditions: force_brake, cap_throttle, force_corridor_sf, allow_only_button, trigger_k3_hotwire & emergency_stop", () => {
+  const host = createHost();
+  host.sandbox.__FSM_OVERRIDES__ = {
+    version: 1,
+    nodeParams: {
+      opt_a_toggle_shield: { takeoverActConf: 0.80, takeoverOodConf: 0.78 },
+    },
+    customConditions: [
+      {
+        id: "disabled_cond",
+        enabled: false,
+        stage: "*",
+        field: "rawNeuralRiskProb",
+        op: ">=",
+        value: 0.0,
+        actionType: "emergency_stop",
+        actionParams: { reason: "SHOULD_NOT_FIRE" },
+      },
+      {
+        id: "high_risk_brake",
+        enabled: true,
+        stage: "driving",
+        field: "rawNeuralRiskProb",
+        op: ">=",
+        value: 0.85,
+        actionType: "force_brake",
+        actionParams: { l2: 0.82 },
+      },
+      {
+        id: "fast_cap_throttle",
+        enabled: true,
+        stage: "driving",
+        field: "egoSpeed",
+        op: ">",
+        value: 0.60,
+        actionType: "cap_throttle",
+        actionParams: { maxR2: 0.35 },
+      },
+      {
+        id: "low_road_corridor",
+        enabled: true,
+        stage: "driving",
+        field: "roadFrac",
+        op: "<",
+        value: 0.20,
+        actionType: "force_corridor_sf",
+        actionParams: {},
+      },
+      {
+        id: "door_only_tri",
+        enabled: true,
+        stage: "on_foot",
+        field: "qteCls",
+        op: "==",
+        value: 2,
+        actionType: "allow_only_button",
+        actionParams: { button: "cross" },
+      },
+      {
+        id: "k3_trigger_cond",
+        enabled: true,
+        stage: "driving",
+        field: "minimapGpsConf",
+        op: ">=",
+        value: 0.99,
+        actionType: "trigger_k3_hotwire",
+        actionParams: {},
+      },
+      {
+        id: "panic_stop_cond",
+        enabled: true,
+        stage: "all",
+        field: "upperHoodC",
+        op: "<",
+        value: 0.05,
+        actionType: "emergency_stop",
+        actionParams: { reason: "CUSTOM_HOOD_PANIC" },
+      },
+    ],
+  };
+
+  host.start("opt_a_toggle_shield", { durationSec: 15.0 });
+
+  // 1) force_brake on rawNeuralRiskProb >= 0.85
+  const rBrake = host.tick(makeObs({
+    s1: "in_vehicle",
+    rawNeuralRiskProb: 0.90,
+    egoSpeed: 0.30,
+    roadFrac: 0.50,
+    mlAct: { lx: 0.1, r2: 0.80, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(rBrake.stop, false);
+  assert.equal(rBrake.action.r2, 0, "force_brake must zero r2");
+  assert.equal(rBrake.action.l2, 0.82, "force_brake must set l2=0.82");
+  assert.deepEqual(Array.from(rBrake.flags.triggeredCustomConditions), ["high_risk_brake"]);
+
+  // 2) cap_throttle on egoSpeed > 0.60
+  const rCap = host.tick(makeObs({
+    s1: "in_vehicle",
+    rawNeuralRiskProb: 0.10,
+    egoSpeed: 0.72,
+    roadFrac: 0.50,
+    mlAct: { lx: 0.05, r2: 0.85, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(rCap.action.r2, 0.35, "cap_throttle must cap r2 to 0.35");
+  assert.deepEqual(Array.from(rCap.flags.triggeredCustomConditions), ["fast_cap_throttle"]);
+
+  // 3) force_corridor_sf on roadFrac < 0.20 -> sets flags.forceCorridorSF=true -> next tick runs 3-in-1 Corridor SF even at actConf=0.98!
+  const obsLowRoad = makeObs({
+    s1: "in_vehicle",
+    actConf: 0.98,
+    oodConf: 0.98,
+    rawNeuralRiskProb: 0.10,
+    egoSpeed: 0.25,
+    roadFrac: 0.12,
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9: [0.2, 0.2, 0.3, 0.4, 0.5, 0.9, 0.9, 0.7, 0.4],
+    mlAct: { lx: -0.7, r2: 0.70, l2: 0.0, buttons: [] },
+  });
+  const rSetFlag = host.tick(obsLowRoad);
+  assert.equal(rSetFlag.flags.forceCorridorSF, true);
+  assert.deepEqual(Array.from(rSetFlag.flags.triggeredCustomConditions), ["low_road_corridor"]);
+  const rCorridorNow = host.tick(obsLowRoad);
+  assert.equal(rCorridorNow.action.tag, "pos:corridor_sf_drive", "force_corridor_sf flag must immediately engage 3-in-1 Corridor SF");
+  assert.ok(rCorridorNow.action.lx > 0.1, `expected corridor steer right, got ${rCorridorNow.action.lx}`);
+
+  // 4) trigger_k3_hotwire sets flags.k3NeedsHotwire = true
+  const rK3 = host.tick(makeObs({
+    s1: "in_vehicle",
+    roadFrac: 0.50,
+    minimapGpsConf: 1.0,
+    mlAct: { lx: 0.0, r2: 0.50, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(rK3.flags.k3NeedsHotwire, true);
+  assert.deepEqual(Array.from(rK3.flags.triggeredCustomConditions), ["k3_trigger_cond"]);
+
+  // 5) allow_only_button on on_foot when qteCls == 2 -> strips all other buttons & zeros all 6 axes
+  const hostFoot = createHost();
+  hostFoot.sandbox.__FSM_OVERRIDES__ = host.sandbox.__FSM_OVERRIDES__;
+  hostFoot.start("opt_a_driving_shield", {});
+  const rOnlyBtn = hostFoot.tick(makeObs({
+    s1: "on_foot",
+    qteCls: 2,
+    mlAct: { lx: 0.6, ly: -0.8, rx: 0.3, ry: 0.2, r2: 0.5, l2: 0.5, buttons: ["square", "cross", "triangle"] },
+  }));
+  assert.deepEqual(Array.from(rOnlyBtn.action.buttons), ["cross"]);
+  assert.equal(rOnlyBtn.action.lx, 0);
+  assert.equal(rOnlyBtn.action.ly, 0);
+  assert.equal(rOnlyBtn.action.rx, 0);
+  assert.equal(rOnlyBtn.action.ry, 0);
+  assert.equal(rOnlyBtn.action.r2, 0);
+  assert.equal(rOnlyBtn.action.l2, 0);
+  assert.deepEqual(Array.from(rOnlyBtn.flags.triggeredCustomConditions), ["door_only_tri"]);
+
+  // 6) emergency_stop on upperHoodC < 0.05 (stage: "all")
+  const rStop = host.tick(makeObs({
+    s1: "in_vehicle",
+    roadFrac: 0.50,
+    upperHoodLCR: [0.50, 0.03, 0.50],
+  }));
+  assert.equal(rStop.stop, true);
+  assert.equal(rStop.stopReason, "CUSTOM_HOOD_PANIC");
+  assert.ok(rStop.flags.triggeredCustomConditions.includes("panic_stop_cond"));
+});
+
+test("steal_and_sell_car: continuous mode (default true) loops cleanly across scan/steal misses without exiting taskDone:true, while continuous:false exits cleanly", () => {
+  // Part A: default continuous:true — even after repeated scan/approach/steal misses (maxSearchAttempts: 1),
+  // MUST NOT exit taskDone:true; keeps looping cleanly across multiple full cycles!
+  const hostCont = createHost({ matcher: () => 0.10 });
+  hostCont.start("steal_and_sell_car", {
+    scanSec: 0.2,
+    approachSec: 0.2,
+    maxSearchAttempts: 1,
+    skipWake: true,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.1, lockpickWaitSec: 0.15, emptyAirWaitSeatedSec: 0.15 },
+  });
+
+  let stealEntries = 0;
+  let scanEntries = 0;
+  let prevTag = "";
+  for (let tick = 0; tick < 300; tick++) {
+    const step = hostCont.tick(makeObs({
+      s1: "on_foot",
+      motion: 0.6,
+      engineRunning: false,
+      mlAct: { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [] },
+    }));
+    assert.equal(step.stop, false, `continuous mode must not false-trip static_guards: ${step.stopReason}`);
+    assert.equal(step.done, false, `continuous mode (default true) must NEVER exit taskDone:true on scan/steal miss (tick=${tick})`);
+    if (step.action.tag === "steal_hold_tri" && prevTag !== "steal_hold_tri") stealEntries++;
+    if (step.action.tag === "mission_scan_for_car" && prevTag !== "mission_scan_for_car") scanEntries++;
+    prevTag = step.action.tag;
+  }
+  assert.ok(stealEntries >= 3, `expected >=3 continuous steal retry cycles in 300 ticks, got ${stealEntries}`);
+  assert.ok(scanEntries >= 2, `expected continuous loop to re-enter mission_scan_for_car, got ${scanEntries}`);
+
+  // Part B: continuous:false exits cleanly after 1 miss
+  const hostSingle = createHost({ matcher: () => 0.10 });
+  hostSingle.start("steal_and_sell_car", {
+    continuous: false,
+    scanSec: 0.2,
+    approachSec: 0.2,
+    maxSearchAttempts: 1,
+    skipWake: true,
+    steal: { holdTriSec: 0.15, holdSettleSec: 0.1, lockpickWaitSec: 0.15, emptyAirWaitSeatedSec: 0.15 },
+  });
+  let singleDone = null;
+  for (let tick = 0; tick < 200; tick++) {
+    const step = hostSingle.tick(makeObs({
+      s1: "on_foot",
+      motion: 0.6,
+      engineRunning: false,
+      mlAct: { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [] },
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      singleDone = step;
+      break;
+    }
+  }
+  assert.ok(singleDone && singleDone.done && singleDone.result.ok === false, "continuous:false must exit cleanly on miss");
+});
+
+test("main_loop: outer loop wraps steal_and_sell_car across multiple rounds (including after car_sold) with 1-tick neutral yield between rounds", () => {
+  // Part A: 2 complete car_sold rounds with maxRounds: 2
+  let stage = "on_foot";
+  let holdTicks = 0;
+  let driveTicks = 0;
+  let sellConfirmTicks = 0;
+  let completedSales = 0;
+
+  const host = createHost({
+    matcher: (_roi, sig) => (sig.id === "lockpick_hot_red_v1" ? 0.10 : 0.90),
+  });
+
+  host.start("main_loop", {
+    maxRounds: 2,
+    assumeAtDoor: false,
+    scanSec: 0.15,
+    approachSec: 0.15,
+    skipWake: true,
+    postStealGetawaySec: 0,
+    driveSliceSec: 2.0,
+    maxDriveSlices: 2,
+    sellMenuDownSteps: 0,
+    steal: { holdTriSec: 0.1, holdSettleSec: 0.05, lockpick: { holdSec: 0.1 } },
+  });
+
+  let nextRoundYields = 0;
+  let finalStep = null;
+  for (let tick = 0; tick < 800; tick++) {
+    const obs = makeObs({
+      s1: stage,
+      motion: stage === "in_vehicle" ? 3.5 : 0.5,
+      engineRunning: stage === "in_vehicle",
+      mlAct: { lx: 0, ly: stage === "on_foot" ? -0.6 : 0, r2: stage === "in_vehicle" ? 0.6 : 0, l2: 0, buttons: [] },
+    });
+    const step = host.tick(obs);
+    assert.equal(step.stop, false, `unexpected static_guards stop: ${step.stopReason}`);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+
+    const tag = step.action.tag;
+    if (tag === "main_loop_next_round") {
+      nextRoundYields++;
+      assert.equal(step.action.lx, 0);
+      assert.equal(step.action.r2, 0);
+      assert.deepEqual(Array.from(step.action.buttons), []);
+    }
+    if (stage === "on_foot" && tag === "lockpick_hold_peak") {
+      holdTicks++;
+      if (holdTicks >= 4) {
+        stage = "in_vehicle";
+        holdTicks = 0;
+      }
+    } else if (stage === "in_vehicle") {
+      driveTicks++;
+      if (driveTicks >= 10) {
+        stage = "menu";
+        driveTicks = 0;
+      }
+    } else if (stage === "menu" && step.action.buttons.includes("cross")) {
+      sellConfirmTicks++;
+      if (sellConfirmTicks >= 8) {
+        completedSales++;
+        stage = "on_foot";
+        sellConfirmTicks = 0;
+      }
+    }
+  }
+
+  assert.equal(completedSales, 2, "main_loop must complete 2 full steal->drive->sell rounds");
+  assert.equal(nextRoundYields, 1, "main_loop must emit 1 neutral yield between round 1 and round 2");
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  assert.equal(finalStep.result.rounds, 2);
+  assert.equal(finalStep.result.salesCount, 2);
+
+  // Part B: default unbounded main_loop never exits taskDone:true even when inner steal_and_sell_car returns early (continuous:false)
+  const hostInf = createHost({ matcher: () => 0.10 });
+  hostInf.start("main_loop", {
+    continuous: false,
+    scanSec: 0.1,
+    approachSec: 0.1,
+    maxSearchAttempts: 1,
+    skipWake: true,
+    steal: { holdTriSec: 0.1, holdSettleSec: 0.05, lockpickWaitSec: 0.1, emptyAirWaitSeatedSec: 0.1 },
+  });
+  let infNextRounds = 0;
+  for (let tick = 0; tick < 200; tick++) {
+    const step = hostInf.tick(makeObs({
+      s1: "on_foot",
+      motion: 0.5,
+      engineRunning: false,
+      mlAct: { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [] },
+    }));
+    assert.equal(step.stop, false);
+    assert.equal(step.done, false, `unbounded main_loop must NEVER exit taskDone:true (tick=${tick})`);
+    if (step.action.tag === "main_loop_next_round") infNextRounds++;
+  }
+  assert.ok(infNextRounds >= 3, `expected >=3 outer loop restarts in 200 ticks, got ${infNextRounds}`);
 });
 
 // ---------------------------------------------------------------------------
