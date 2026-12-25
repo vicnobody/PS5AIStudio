@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "bundleVersion": "2026.12.25-sprint-v17-midrun1",
+  "description": "100% SF End-to-End Sell Car + Survival SFs (evade_police_sf, swim_to_shore_sf) dependency-ordered hot-load bundle for 0.2s pit-stop deployment via POST /api/v3/fsm/load.",
+  "loadEndpoint": "/api/v3/fsm/load",
+  "overridesEndpoint": "/api/v3/fsm/overrides",
+  "entrySkill": "main_loop",
+  "defaultEntryCfg": {},
+  "staticGuardsPath": "config/fsm/static_guards.js",
+  "overridesPath": "config/fsm/fsm_node_overrides.json",
+  "scriptPaths": [
+    "rule_toggles.js",
+    "qte_lockpick.js",
+    "qte_mash_square.js",
+    "qte_prompt_guard.js",
+    "qte_switch_seat.js",
+    "menu_visual_atlas.js",
+    "skill_lock_and_approach.js",
+    "skill_survival_sf.js",
+    "steal_car.js",
+    "opt_a_toggle_shield.js",
+    "steal_and_sell_car.js"
+  ],
+  "expectedRegisteredSkills": [
+    "qte_lockpick",
+    "qte_mash_square",
+    "qte_prompt_guard",
+    "switch_seat",
+    "navigate_menu_atlas",
+    "lock_and_approach_target",
+    "evade_police_sf",
+    "swim_to_shore_sf",
+    "k3_hotwire",
+    "steal_car",
+    "opt_a_toggle_shield",
+    "sell_car_menu",
+    "set_paynspray_waypoint",
+    "steal_and_sell_car",
+    "main_loop"
+  ],
+  "hotReloadRequestBody": {
+    "entrySkill": "main_loop",
+    "entryCfg": {},
+    "active": true,
+    "dryRun": false,
+    "scriptPaths": [
+      "rule_toggles.js",
+      "qte_lockpick.js",
+      "qte_mash_square.js",
+      "qte_prompt_guard.js",
+      "qte_switch_seat.js",
+      "menu_visual_atlas.js",
+      "skill_lock_and_approach.js",
+      "skill_survival_sf.js",
+      "steal_car.js",
+      "opt_a_toggle_shield.js",
+      "steal_and_sell_car.js"
+    ]
+  }
+}

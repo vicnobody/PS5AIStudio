@@ -184,6 +184,67 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
     public let correctedTurnDeg: Double
     public let correctedNavSteer: Double
     public let depthAlignedBias: Double
+    /// True when the detected GPS route exits exclusively behind the player arrow (wrong-way / U-turn needed).
+    public let gpsBehindVehicle: Bool
+    /// True when a U-turn is required (`gpsBehindVehicle == true`), commanding strong `±0.95` turn steer.
+    public let gpsUturnNeeded: Bool
+
+    public init(
+        arrowDetected: Bool,
+        arrowHeadingDeg: Double,
+        arrowConfidence: Double,
+        arrowNormX: Double,
+        arrowNormY: Double,
+        gpsRouteDetected: Bool,
+        gpsRouteColor: String,
+        gpsConf: Double,
+        gpsHeadingDeg: Double,
+        correctedTurnDeg: Double,
+        correctedNavSteer: Double,
+        depthAlignedBias: Double,
+        gpsBehindVehicle: Bool = false,
+        gpsUturnNeeded: Bool = false
+    ) {
+        self.arrowDetected = arrowDetected
+        self.arrowHeadingDeg = arrowHeadingDeg
+        self.arrowConfidence = arrowConfidence
+        self.arrowNormX = arrowNormX
+        self.arrowNormY = arrowNormY
+        self.gpsRouteDetected = gpsRouteDetected
+        self.gpsRouteColor = gpsRouteColor
+        self.gpsConf = gpsConf
+        self.gpsHeadingDeg = gpsHeadingDeg
+        self.correctedTurnDeg = correctedTurnDeg
+        self.correctedNavSteer = correctedNavSteer
+        self.depthAlignedBias = depthAlignedBias
+        self.gpsBehindVehicle = gpsBehindVehicle
+        self.gpsUturnNeeded = gpsUturnNeeded
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case arrowDetected, arrowHeadingDeg, arrowConfidence, arrowNormX, arrowNormY
+        case gpsRouteDetected, gpsRouteColor, gpsConf, gpsHeadingDeg
+        case correctedTurnDeg, correctedNavSteer, depthAlignedBias
+        case gpsBehindVehicle, gpsUturnNeeded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.arrowDetected = try c.decode(Bool.self, forKey: .arrowDetected)
+        self.arrowHeadingDeg = try c.decode(Double.self, forKey: .arrowHeadingDeg)
+        self.arrowConfidence = try c.decode(Double.self, forKey: .arrowConfidence)
+        self.arrowNormX = try c.decode(Double.self, forKey: .arrowNormX)
+        self.arrowNormY = try c.decode(Double.self, forKey: .arrowNormY)
+        self.gpsRouteDetected = try c.decode(Bool.self, forKey: .gpsRouteDetected)
+        self.gpsRouteColor = try c.decode(String.self, forKey: .gpsRouteColor)
+        self.gpsConf = try c.decode(Double.self, forKey: .gpsConf)
+        self.gpsHeadingDeg = try c.decode(Double.self, forKey: .gpsHeadingDeg)
+        self.correctedTurnDeg = try c.decode(Double.self, forKey: .correctedTurnDeg)
+        self.correctedNavSteer = try c.decode(Double.self, forKey: .correctedNavSteer)
+        self.depthAlignedBias = try c.decode(Double.self, forKey: .depthAlignedBias)
+        self.gpsBehindVehicle = try c.decodeIfPresent(Bool.self, forKey: .gpsBehindVehicle) ?? false
+        self.gpsUturnNeeded = try c.decodeIfPresent(Bool.self, forKey: .gpsUturnNeeded) ?? false
+    }
 
     public var arrowFacingCamera: Bool {
         arrowDetected && abs(arrowHeadingDeg) > 115.0
@@ -201,7 +262,9 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         gpsHeadingDeg: 0.0,
         correctedTurnDeg: 0.0,
         correctedNavSteer: 0.0,
-        depthAlignedBias: 0.0
+        depthAlignedBias: 0.0,
+        gpsBehindVehicle: false,
+        gpsUturnNeeded: false
     )
 
     public static func directionLabelZh(_ deg: Double) -> String {
@@ -249,6 +312,8 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
             "correctedTurnZh": Self.turnInstructionZh(correctedTurnDeg, hasGps: gpsRouteDetected),
             "correctedNavSteer": (correctedNavSteer * 1000.0).rounded() / 1000.0,
             "depthAlignedBias": (depthAlignedBias * 1000.0).rounded() / 1000.0,
+            "gpsBehindVehicle": gpsBehindVehicle,
+            "gpsUturnNeeded": gpsUturnNeeded,
             "depthTargetSector": targetSectorIdx == 0 ? "L" : (targetSectorIdx == 2 ? "R" : "C"),
             "depthTargetClearance": (targetSectorClear * 1000.0).rounded() / 1000.0,
             "depthGpsConflict": conflict
@@ -3132,6 +3197,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "minimapNavSteer": out.s1.minimapNavSteer.isFinite ? (out.s1.minimapNavSteer * 1000.0).rounded() / 1000.0 : 0.0,
             "minimapGpsConf": out.s1.minimapGpsConf.isFinite ? (out.s1.minimapGpsConf * 1000.0).rounded() / 1000.0 : 0.0,
             "gpsDetected": out.s1.hasGpsAux || out.s1.minimapGpsConf >= 0.35,
+            "gpsBehindVehicle": out.s1.minimapNav.gpsBehindVehicle,
+            "gpsUturnNeeded": out.s1.minimapNav.gpsUturnNeeded,
             "navSteerAux": out.s1.navSteerAux.isFinite ? (out.s1.navSteerAux * 1000.0).rounded() / 1000.0 : 0.0,
             "rawFrameDiff": out.s1.rawFrameDiff,
             "roadCenterX": out.s1.roadCenterX,
@@ -4541,11 +4608,253 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return a
     }
 
-    /// Pure-CPU bottom-left minimap navigation scanner (<0.15ms CPU, 0% Metal GPU, BGRA & YUV420 safe):
-    /// 1) Detects the player arrow inside the circular black disc at norm `(0.125, 0.919)` and estimates exact 360°
-    ///    heading `arrowHeadingDeg` (0°=UP/camera forward, +90°=right, -90°=left, ±180°=facing camera).
-    /// 2) Detects purple/magenta & yellow GPS route pixels relative to the player arrow center, returning top-down
-    ///    camera-aligned `gpsHeadingDeg` and heading-corrected `correctedTurnDeg = wrap180(gpsHeadingDeg - arrowHeadingDeg)`.
+    /// Pure-CPU Anti-Pool-Spoof geometric filter (`< 0.08 ms` CPU, 0% Metal GPU):
+    /// Separates thin linear GPS route ribbons (`< 12%` minimap area, small inscribed thickness) from wide solid
+    /// hotel swimming pools / ocean harbors using a 2-pass `(2, 3)` Chamfer distance transform morphological opening
+    /// plus 4-connected component solidity/aspect filtering.
+    private static func filterThinLinearGPSMask(
+        _ rawMask: [UInt8],
+        gw: Int,
+        gh: Int,
+        stridePx: Int,
+        roiH: Int,
+        minPts: Int,
+        maxAreaFrac: Double = 0.12
+    ) -> [(gx: Int, gy: Int)] {
+        let n = gw * gh
+        guard n > 0, rawMask.count == n else { return [] }
+
+        var mask = rawMask
+        let inf = 1_000_000
+
+        // 1. 2-pass (2, 3) Chamfer distance transform to nearest interior background cell.
+        //    Do NOT reset ROI boundaries to background so harbors/pools clipped by the ROI edge retain full thickness.
+        var dt = [Int](repeating: inf, count: n)
+        for i in 0..<n {
+            if mask[i] == 0 { dt[i] = 0 }
+        }
+        for y in 0..<gh {
+            let row = y * gw
+            for x in 0..<gw {
+                let idx = row + x
+                var v = dt[idx]
+                if v == 0 { continue }
+                if y > 0 {
+                    let up = dt[idx - gw] + 2
+                    if up < v { v = up }
+                    if x > 0 {
+                        let ul = dt[idx - gw - 1] + 3
+                        if ul < v { v = ul }
+                    }
+                    if x + 1 < gw {
+                        let ur = dt[idx - gw + 1] + 3
+                        if ur < v { v = ur }
+                    }
+                }
+                if x > 0 {
+                    let lf = dt[idx - 1] + 2
+                    if lf < v { v = lf }
+                }
+                dt[idx] = v
+            }
+        }
+        var yBack = gh - 1
+        while yBack >= 0 {
+            let row = yBack * gw
+            var xBack = gw - 1
+            while xBack >= 0 {
+                let idx = row + xBack
+                var v = dt[idx]
+                if v != 0 {
+                    if yBack + 1 < gh {
+                        let dn = dt[idx + gw] + 2
+                        if dn < v { v = dn }
+                        if xBack > 0 {
+                            let dl = dt[idx + gw - 1] + 3
+                            if dl < v { v = dl }
+                        }
+                        if xBack + 1 < gw {
+                            let dr = dt[idx + gw + 1] + 3
+                            if dr < v { v = dr }
+                        }
+                    }
+                    if xBack + 1 < gw {
+                        let rt = dt[idx + 1] + 2
+                        if rt < v { v = rt }
+                    }
+                    dt[idx] = v
+                }
+                xBack -= 1
+            }
+            yBack -= 1
+        }
+
+        // Maximum allowed linear ribbon inscribed width (~14.5% of minimap ROI height: ~10px @360p, ~22px @720p max zoom).
+        let coreThresh = max(5, Int((0.145 * Double(roiH) / Double(max(1, stridePx)) + 1.0).rounded()))
+        var hasBlobCore = false
+        for i in 0..<n {
+            if mask[i] != 0 && dt[i] > coreThresh {
+                hasBlobCore = true
+                break
+            }
+        }
+
+        // 2. Morphological opening blob peel: dilate blob cores back out (including 90° rectangular corners) and erase them.
+        if hasBlobCore {
+            var bd = [Int](repeating: inf, count: n)
+            for i in 0..<n {
+                if mask[i] != 0 && dt[i] > coreThresh { bd[i] = 0 }
+            }
+            for y in 0..<gh {
+                let row = y * gw
+                for x in 0..<gw {
+                    let idx = row + x
+                    var v = bd[idx]
+                    if v == 0 { continue }
+                    if y > 0 {
+                        let up = bd[idx - gw] + 2
+                        if up < v { v = up }
+                        if x > 0 {
+                            let ul = bd[idx - gw - 1] + 3
+                            if ul < v { v = ul }
+                        }
+                        if x + 1 < gw {
+                            let ur = bd[idx - gw + 1] + 3
+                            if ur < v { v = ur }
+                        }
+                    }
+                    if x > 0 {
+                        let lf = bd[idx - 1] + 2
+                        if lf < v { v = lf }
+                    }
+                    bd[idx] = v
+                }
+            }
+            var yb = gh - 1
+            while yb >= 0 {
+                let row = yb * gw
+                var xb = gw - 1
+                while xb >= 0 {
+                    let idx = row + xb
+                    var v = bd[idx]
+                    if v != 0 {
+                        if yb + 1 < gh {
+                            let dn = bd[idx + gw] + 2
+                            if dn < v { v = dn }
+                            if xb > 0 {
+                                let dl = bd[idx + gw - 1] + 3
+                                if dl < v { v = dl }
+                            }
+                            if xb + 1 < gw {
+                                let dr = bd[idx + gw + 1] + 3
+                                if dr < v { v = dr }
+                            }
+                        }
+                        if xb + 1 < gw {
+                            let rt = bd[idx + 1] + 2
+                            if rt < v { v = rt }
+                        }
+                        bd[idx] = v
+                    }
+                    xb -= 1
+                }
+                yb -= 1
+            }
+
+            let dilateR = Int(ceil(Double(coreThresh) * 1.45)) + 2
+            for i in 0..<n {
+                if mask[i] != 0 && bd[i] <= dilateR {
+                    mask[i] = 0
+                }
+            }
+        }
+
+        // 3. 4-connected component validation: drop tiny residual corner specks, huge blobs (>= 12%), and compact solid pools.
+        var visited = [UInt8](repeating: 0, count: n)
+        var queue = [Int]()
+        queue.reserveCapacity(256)
+        var compPts = [Int]()
+        compPts.reserveCapacity(256)
+        var kept = [(gx: Int, gy: Int)]()
+        kept.reserveCapacity(256)
+
+        let minCompArea = max(4, minPts / 2)
+        let minSolidDimPx = max(10, Int((0.135 * Double(roiH)).rounded()))
+
+        for i in 0..<n {
+            if mask[i] == 0 || visited[i] != 0 { continue }
+            visited[i] = 1
+            queue.removeAll(keepingCapacity: true)
+            compPts.removeAll(keepingCapacity: true)
+            queue.append(i)
+
+            var qHead = 0
+            var minX = gw, maxX = 0, minY = gh, maxY = 0
+            while qHead < queue.count {
+                let u = queue[qHead]
+                qHead += 1
+                compPts.append(u)
+                let uy = u / gw
+                let ux = u - uy * gw
+                if ux < minX { minX = ux }
+                if ux > maxX { maxX = ux }
+                if uy < minY { minY = uy }
+                if uy > maxY { maxY = uy }
+
+                if uy > 0 {
+                    let ni = u - gw
+                    if mask[ni] != 0 && visited[ni] == 0 { visited[ni] = 1; queue.append(ni) }
+                }
+                if uy + 1 < gh {
+                    let ni = u + gw
+                    if mask[ni] != 0 && visited[ni] == 0 { visited[ni] = 1; queue.append(ni) }
+                }
+                if ux > 0 {
+                    let ni = u - 1
+                    if mask[ni] != 0 && visited[ni] == 0 { visited[ni] = 1; queue.append(ni) }
+                }
+                if ux + 1 < gw {
+                    let ni = u + 1
+                    if mask[ni] != 0 && visited[ni] == 0 { visited[ni] = 1; queue.append(ni) }
+                }
+            }
+
+            let area = compPts.count
+            if area < minCompArea { continue }
+            if Double(area) / Double(n) >= maxAreaFrac { continue }
+
+            let bwCells = maxX - minX + 1
+            let bhCells = maxY - minY + 1
+            let bwPx = bwCells * stridePx
+            let bhPx = bhCells * stridePx
+            let minDimPx = min(bwPx, bhPx)
+            let maxDimPx = max(bwPx, bhPx)
+            let fillRatio = Double(area) / Double(max(1, bwCells * bhCells))
+            if fillRatio >= 0.62 && minDimPx >= minSolidDimPx && Double(maxDimPx) < Double(minDimPx) * 2.2 {
+                continue
+            }
+
+            for u in compPts {
+                let uy = u / gw
+                let ux = u - uy * gw
+                kept.append((gx: ux, gy: uy))
+            }
+        }
+
+        if Double(kept.count) / Double(n) >= maxAreaFrac {
+            return []
+        }
+        return kept
+    }
+
+    /// Pure-CPU bottom-left minimap navigation scanner (<0.25ms CPU, 0% Metal GPU, BGRA & YUV420 safe):
+    /// 1) Detects the player arrow inside the circular black disc at norm `(0.125, 0.919)` using closed-form
+    ///    `z^3 + I_2 + V-notch` 360° heading estimation (eliminating `±120°` chevron symmetry aliasing).
+    /// 2) Detects GTA VI Mint-Cyan Pay 'n' Spray (`RGB ≈ (82, 216, 206)`), legacy Purple, and Yellow GPS route
+    ///    lines relative to the player arrow center, with Chamfer morphological Anti-Pool-Spoof filtering that
+    ///    rejects wide solid swimming pools / ocean harbors (`0% FP`).
+    /// 3) Computes heading-corrected lookahead steering `correctedNavSteer ∈ [-1, +1]` and detects exclusively
+    ///    behind-arrow routes (`gpsBehindVehicle` / `gpsUturnNeeded -> ±0.95` strong U-turn steer).
     public static func scanMinimapNavigation(_ pixelBuffer: CVPixelBuffer?) -> V3MinimapNavSnapshot {
         guard let pb = pixelBuffer else { return .empty }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -4620,7 +4929,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         guard let sampleRGB = readRGB else { return .empty }
 
-        // --- 1. Player Arrow Disc Detection & 360° Template Matching (norm center ~ 0.125, 0.919) ---
+        // --- 1. Player Arrow Disc Detection & Closed-Form z^3 + I_2 + V-Notch 360° Heading ---
         let estCX = Int((Double(w) * 0.125).rounded())
         let estCY = Int((Double(h) * 0.919).rounded())
         let rMax = max(5.0, Double(h) * 0.0155)
@@ -4663,74 +4972,109 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             discCX = Double(estCX) + dcx
             discCY = Double(estCY) + dcy
 
-            let innerR2 = (rMax * 0.90) * (rMax * 0.90)
-            var samples: [(sx: Double, sy: Double, val: Double)] = []
-            samples.reserveCapacity(140)
-            var whiteCnt = 0
-            let sampleStride = (ri >= 11) ? 2 : 1
-            var dy = -ri
-            while dy <= ri {
-                let py = estCY + dy
-                if py >= 0 && py < h {
-                    var dx = -ri
-                    while dx <= ri {
-                        let px = estCX + dx
-                        if px >= 0 && px < w {
-                            let rx = Double(dx) - dcx
-                            let ry = Double(dy) - dcy
-                            if rx * rx + ry * ry <= innerR2 {
-                                let (r, g, b) = sampleRGB(px, py)
-                                let lum = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
-                                let sat = Double(max(r, max(g, b)) - min(r, min(g, b)))
-                                if lum > 150.0 && sat < 45.0 { whiteCnt += 1 }
-                                let val = (sat < 45.0) ? max(-1.0, min(1.0, (lum - 115.0) / 115.0)) : -0.6
-                                samples.append((rx / rMax, ry / rMax, val))
-                            }
+            let whiteR2 = (rMax * 0.85) * (rMax * 0.85)
+            var whitePts: [(x: Double, y: Double, wt: Double)] = []
+            whitePts.reserveCapacity(96)
+            let centerPX = Int(discCX.rounded())
+            let centerPY = Int(discCY.rounded())
+            for dy in -ri...ri {
+                let py = centerPY + dy
+                if py < 0 || py >= h { continue }
+                for dx in -ri...ri {
+                    let px = centerPX + dx
+                    if px < 0 || px >= w { continue }
+                    let rx = Double(px) - discCX
+                    let ry = Double(py) - discCY
+                    if rx * rx + ry * ry <= whiteR2 {
+                        let (r, g, b) = sampleRGB(px, py)
+                        let lum = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+                        let sat = max(r, max(g, b)) - min(r, min(g, b))
+                        if lum > 140.0 && sat < 48 {
+                            whitePts.append((Double(px), Double(py), lum - 125.0))
                         }
-                        dx += sampleStride
                     }
                 }
-                dy += sampleStride
             }
 
-            let minWhite = (sampleStride == 2) ? 4 : 6
-            if whiteCnt >= minWhite && !samples.isEmpty {
-                var bestScore = -Double.greatestFiniteMagnitude
-                var secondScore = -Double.greatestFiniteMagnitude
-                var bestDeg = 0.0
-                for entry in Self.minimapAngleLUT120 {
-                    let ux = entry.ux, uy = entry.uy
-                    let vx = -uy, vy = ux
-                    var sc = 0.0
-                    for s in samples {
-                        let du = s.sx * ux + s.sy * uy
-                        let dv = abs(s.sx * vx + s.sy * vy)
-                        let inTri = (du >= -0.22 && du <= 0.66) && (dv <= 0.56 * (0.66 - du) / 0.88)
-                        let tmpl: Double = inTri ? 1.4 : (du < -0.22 ? -1.2 : -0.7)
-                        sc += s.val * tmpl
-                    }
-                    if sc > bestScore {
-                        secondScore = bestScore
-                        bestScore = sc
-                        bestDeg = entry.deg
-                    } else if sc > secondScore {
-                        secondScore = sc
-                    }
+            if whitePts.count >= 5 {
+                var wSum = 0.0
+                var wxSum = 0.0
+                var wySum = 0.0
+                for p in whitePts {
+                    wSum += p.wt
+                    wxSum += p.x * p.wt
+                    wySum += p.y * p.wt
                 }
-                if bestScore > 10.0 {
+                if wSum > 1.0 {
+                    let wcx = wxSum / wSum
+                    let wcy = wySum / wSum
+                    var c3Re = 0.0
+                    var c3Im = 0.0
+                    for p in whitePts {
+                        let a = (p.x - wcx) / rMax
+                        let bUp = -(p.y - wcy) / rMax
+                        c3Re += p.wt * (bUp * bUp * bUp - 3.0 * bUp * a * a)
+                        c3Im += p.wt * (3.0 * bUp * bUp * a - a * a * a)
+                    }
+                    let theta0 = (atan2(c3Im, c3Re) * 180.0 / Double.pi) / 3.0
+
+                    let bilerpLum: (Double, Double) -> Double = { fx, fy in
+                        let bx0 = max(0, min(w - 2, Int(floor(fx))))
+                        let by0 = max(0, min(h - 2, Int(floor(fy))))
+                        let tx = max(0.0, min(1.0, fx - Double(bx0)))
+                        let ty = max(0.0, min(1.0, fy - Double(by0)))
+                        let pl: (Int, Int) -> Double = { qx, qy in
+                            let (r, g, b) = sampleRGB(qx, qy)
+                            return 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+                        }
+                        return (1.0 - tx) * (1.0 - ty) * pl(bx0, by0)
+                            + tx * (1.0 - ty) * pl(bx0 + 1, by0)
+                            + (1.0 - tx) * ty * pl(bx0, by0 + 1)
+                            + tx * ty * pl(bx0 + 1, by0 + 1)
+                    }
+
+                    var bestCand = theta0
+                    var bestScore = -Double.greatestFiniteMagnitude
+                    var secondScore = -Double.greatestFiniteMagnitude
+                    for offDeg in [0.0, 120.0, -120.0] {
+                        let cand = Self.wrapDegrees180(theta0 + offDeg)
+                        let rad = cand * Double.pi / 180.0
+                        let ux = sin(rad), uy = -cos(rad)
+                        let vx = -uy, vy = ux
+                        var i2Sum = 0.0
+                        for p in whitePts {
+                            let sx = (p.x - wcx) / rMax
+                            let sy = (p.y - wcy) / rMax
+                            let du = sx * ux + sy * uy
+                            let dv = sx * vx + sy * vy
+                            i2Sum += p.wt * (du * du - dv * dv)
+                        }
+                        let i2 = i2Sum / wSum
+                        let tipL = bilerpLum(wcx + 0.34 * rMax * ux, wcy + 0.34 * rMax * uy)
+                        let notchL = bilerpLum(wcx - 0.24 * rMax * ux, wcy - 0.24 * rMax * uy)
+                        let sc = i2 * 8000.0 + (tipL - 1.25 * notchL)
+                        if sc > bestScore {
+                            secondScore = bestScore
+                            bestScore = sc
+                            bestCand = cand
+                        } else if sc > secondScore {
+                            secondScore = sc
+                        }
+                    }
                     arrowDetected = true
-                    arrowHeadingDeg = bestDeg
-                    let margin = max(0.0, bestScore - max(0.0, secondScore))
-                    arrowConf = max(0.35, min(1.0, bestScore / max(25.0, Double(samples.count) * 0.55) + margin * 0.02))
+                    arrowHeadingDeg = bestCand
+                    arrowConf = max(0.35, min(1.0, 0.45 + (bestScore - secondScore) / 120.0))
                 }
             }
         }
 
-        // --- 2. Top-Down GPS Route Direction relative to Player Arrow Center `(discCX, discCY)` ---
-        let x0 = max(0, min(w - 1, Int(Double(w) * 0.017)))
-        let x1 = max(x0 + 1, min(w, Int(Double(w) * 0.235)))
-        let y0 = max(0, min(h - 1, Int(Double(h) * 0.755)))
-        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.974)))
+        // --- 2. Inner Minimap Card ROI (`x in [0.022..0.228], y in [0.758..0.972]`) ---
+        // Strictly excludes the top turn-by-turn cyan box (`y <= 0.752`) and side circular badges,
+        // while keeping room below `(0.125, 0.919)` to catch behind-arrow U-turn GPS routes.
+        let x0 = max(0, min(w - 1, Int(Double(w) * 0.022)))
+        let x1 = max(x0 + 1, min(w, Int(Double(w) * 0.228)))
+        let y0 = max(0, min(h - 1, Int(Double(h) * 0.758)))
+        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.972)))
         let roiW = x1 - x0
         let roiH = y1 - y0
         guard roiW >= 8, roiH >= 8 else {
@@ -4738,78 +5082,161 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 arrowDetected: arrowDetected, arrowHeadingDeg: arrowHeadingDeg, arrowConfidence: arrowConf,
                 arrowNormX: discCX / Double(w), arrowNormY: discCY / Double(h),
                 gpsRouteDetected: false, gpsRouteColor: "none", gpsConf: 0.0,
-                gpsHeadingDeg: 0.0, correctedTurnDeg: 0.0, correctedNavSteer: 0.0, depthAlignedBias: 0.0
+                gpsHeadingDeg: 0.0, correctedTurnDeg: 0.0, correctedNavSteer: 0.0, depthAlignedBias: 0.0,
+                gpsBehindVehicle: false, gpsUturnNeeded: false
             )
         }
 
         let stridePx = (roiW >= 40 && roiH >= 40) ? 2 : 1
-        let exclR2 = (rMax * 1.45) * (rMax * 1.45)
-        let lookDistScale = max(12.0, Double(roiH) * 0.45)
+        let gw = (roiW + stridePx - 1) / stridePx
+        let gh = (roiH + stridePx - 1) / stridePx
+        let sampledCount = gw * gh
+        let exclR2 = (rMax * 1.38) * (rMax * 1.38)
+        let minPts = max(6, Int(Double(sampledCount) * 0.0022))
 
-        var pVecX = 0.0, pVecY = 0.0, pWeight = 0.0
-        var pCount = 0
-        var yVecX = 0.0, yVecY = 0.0, yWeight = 0.0
-        var yCount = 0
-        var sampledCount = 0
+        var cyanMask = [UInt8](repeating: 0, count: sampledCount)
+        var purplePts = [(px: Int, py: Int)]()
+        var yellowPts = [(px: Int, py: Int)]()
+        purplePts.reserveCapacity(128)
+        yellowPts.reserveCapacity(128)
+        var rawCyanCount = 0
 
-        var py = y0
-        while py < y1 {
-            var px = x0
-            while px < x1 {
-                sampledCount += 1
+        for gy in 0..<gh {
+            let py = y0 + gy * stridePx
+            let dy = Double(py) - discCY
+            let gRow = gy * gw
+            for gx in 0..<gw {
+                let px = x0 + gx * stridePx
                 let dx = Double(px) - discCX
-                let dy = Double(py) - discCY
                 let r2 = dx * dx + dy * dy
-                if r2 > exclR2 {
-                    let (r, g, b) = sampleRGB(px, py)
-                    // Purple/magenta waypoint GPS route
-                    if r > 130 && b > 140 && Double(g) < Double(min(r, b)) * 0.72 && (r - g) > 45 && (b - g) > 55 {
-                        let dist = sqrt(r2)
-                        // Near-to-mid lookahead weight peaks around 15..55% of minimap height above arrow
-                        let wt = exp(-pow((dist - lookDistScale * 0.55) / (lookDistScale * 0.65), 2.0)) * (dy < 0 ? 1.5 : 0.65)
-                        pVecX += (dx / dist) * wt
-                        pVecY += (dy / dist) * wt
-                        pWeight += wt
-                        pCount += 1
-                    } else if r > 195 && g > 165 && b < 105 && (r - b) > 95 {
-                        // Yellow mission GPS route
-                        let dist = sqrt(r2)
-                        let wt = exp(-pow((dist - lookDistScale * 0.55) / (lookDistScale * 0.65), 2.0)) * (dy < 0 ? 1.5 : 0.65)
-                        yVecX += (dx / dist) * wt
-                        yVecY += (dy / dist) * wt
-                        yWeight += wt
-                        yCount += 1
-                    }
+                if r2 <= exclR2 { continue }
+                let (r, g, b) = sampleRGB(px, py)
+                // 1) Legacy Purple/Magenta mission GPS route
+                if r > 130 && b > 140 && Double(g) < Double(min(r, b)) * 0.72 && (r - g) > 45 && (b - g) > 55 {
+                    purplePts.append((px, py))
                 }
-                px += stridePx
+                // 2) Calibrated Mint-Cyan Pay 'n' Spray GPS route (`RGB ≈ (82, 216, 206)`, zero FP on slate roads/canals)
+                else if g > 170 && b > 150 && (g - r) > 55 && (b - r) > 55 && abs(g - b) <= 45 && (b - g) < 42 {
+                    cyanMask[gRow + gx] = 1
+                    rawCyanCount += 1
+                }
+                // 3) Yellow mission GPS route
+                else if r > 195 && g > 165 && b < 105 && (r - b) > 95 {
+                    yellowPts.append((px, py))
+                }
             }
-            py += stridePx
         }
 
-        let minPts = max(6, Int(Double(sampledCount) * 0.0025))
-        let usePurple = pCount >= minPts && pWeight > 0.01 && (pCount >= yCount || yCount < minPts)
-        let useYellow = !usePurple && yCount >= minPts && yWeight > 0.01
-        let gpsDetected = usePurple || useYellow
-        let gpsColor = usePurple ? "purple" : (useYellow ? "yellow" : "none")
-        let matchedCnt = usePurple ? pCount : (useYellow ? yCount : 0)
-        let gpsConf = gpsDetected
-            ? max(0.0, min(1.0, Double(matchedCnt) / max(10.0, Double(sampledCount) * 0.015)))
-            : 0.0
+        // Apply Anti-Pool-Spoof geometric filter to Mint-Cyan candidates (rejects swimming pools & ocean harbors).
+        var cyanPts = [(px: Int, py: Int)]()
+        if rawCyanCount >= minPts {
+            let keptGrid = Self.filterThinLinearGPSMask(
+                cyanMask,
+                gw: gw,
+                gh: gh,
+                stridePx: stridePx,
+                roiH: roiH,
+                minPts: minPts,
+                maxAreaFrac: 0.12
+            )
+            if !keptGrid.isEmpty {
+                cyanPts.reserveCapacity(keptGrid.count)
+                for cell in keptGrid {
+                    cyanPts.append((x0 + cell.gx * stridePx, y0 + cell.gy * stridePx))
+                }
+            }
+        }
+
+        // Guard purple/yellow against full-screen flash/map artifacts (> 14% area)
+        let pCount = (Double(purplePts.count) / Double(max(1, sampledCount)) < 0.14) ? purplePts.count : 0
+        let cCount = cyanPts.count
+        let yCount = (Double(yellowPts.count) / Double(max(1, sampledCount)) < 0.14) ? yellowPts.count : 0
+
+        let useCyan = cCount >= minPts && cCount >= pCount && cCount >= yCount
+        let usePurple = !useCyan && pCount >= minPts && pCount >= yCount
+        let useYellow = !useCyan && !usePurple && yCount >= minPts
+        let gpsDetected = useCyan || usePurple || useYellow
+        let gpsColor = useCyan ? "cyan" : (usePurple ? "purple" : (useYellow ? "yellow" : "none"))
+        let activePts: [(px: Int, py: Int)] = useCyan ? cyanPts : (usePurple ? purplePts : (useYellow ? yellowPts : []))
+        let matchedCnt = activePts.count
+        let confDenom = max(10.0, Double(sampledCount) * 0.011)
+        let gpsConf = gpsDetected ? max(0.0, min(1.0, Double(matchedCnt) / confDenom)) : 0.0
 
         var gpsHeadingDeg = 0.0
         var correctedTurnDeg = 0.0
         var correctedNavSteer = 0.0
         var depthAlignedBias = 0.0
+        var gpsBehindVehicle = false
+        var gpsUturnNeeded = false
 
-        if gpsDetected {
-            let vx = usePurple ? pVecX : yVecX
-            let vy = usePurple ? pVecY : yVecY
-            // 0° = UP (camera forward), +90° = right, -90° = left, ±180° = behind
-            gpsHeadingDeg = atan2(vx, -vy) * 180.0 / Double.pi
+        if gpsDetected && !activePts.isEmpty {
             let refArrow = arrowDetected ? arrowHeadingDeg : 0.0
-            correctedTurnDeg = Self.wrapDegrees180(gpsHeadingDeg - refArrow)
-            correctedNavSteer = max(-1.0, min(1.0, correctedTurnDeg / 55.0))
-            depthAlignedBias = max(-1.0, min(1.0, gpsHeadingDeg / 60.0))
+            let refRad = refArrow * Double.pi / 180.0
+            let fwdX = sin(refRad)
+            let fwdY = -cos(refRad)
+
+            let lookPeak = max(10.0, Double(roiH) * 0.38)
+            let lookSigma = max(14.0, Double(roiH) * 0.44)
+
+            var allVecX = 0.0, allVecY = 0.0, allWt = 0.0
+            var aheadVecX = 0.0, aheadVecY = 0.0, aheadWt = 0.0
+            var aheadCount = 0
+            var behindCount = 0
+
+            for pt in activePts {
+                let dx = Double(pt.px) - discCX
+                let dy = Double(pt.py) - discCY
+                let dist = sqrt(dx * dx + dy * dy)
+                guard dist > 1e-4 else { continue }
+                let ux = dx / dist
+                let uy = dy / dist
+                let along = dx * fwdX + dy * fwdY
+                let dWt = exp(-pow((dist - lookPeak) / lookSigma, 2.0))
+                let wt = dWt * (along >= 0.0 ? 1.5 : 0.85)
+                allVecX += ux * wt
+                allVecY += uy * wt
+                allWt += wt
+
+                if along > 0.10 * rMax {
+                    aheadVecX += ux * dWt
+                    aheadVecY += uy * dWt
+                    aheadWt += dWt
+                    aheadCount += 1
+                } else if along < -0.20 * rMax {
+                    behindCount += 1
+                }
+            }
+
+            if allWt > 1e-5 {
+                let rawGpsHeadingDeg = atan2(allVecX, -allVecY) * 180.0 / Double.pi
+                let rawTurnDeg = Self.wrapDegrees180(rawGpsHeadingDeg - refArrow)
+                let aheadFrac = Double(aheadCount) / Double(matchedCnt)
+                let behindFrac = Double(behindCount) / Double(matchedCnt)
+
+                gpsBehindVehicle = (
+                    behindCount >= max(4, minPts / 2)
+                    && aheadFrac <= 0.18
+                    && behindFrac >= 0.70
+                    && abs(rawTurnDeg) >= 115.0
+                )
+                gpsUturnNeeded = gpsBehindVehicle
+
+                if gpsUturnNeeded {
+                    gpsHeadingDeg = rawGpsHeadingDeg
+                    correctedTurnDeg = rawTurnDeg
+                    let uturnSign: Double = (correctedTurnDeg < -1.0) ? -1.0 : 1.0
+                    correctedNavSteer = uturnSign * 0.95
+                } else {
+                    if aheadCount >= max(4, minPts / 2) && aheadWt > 0.01 {
+                        gpsHeadingDeg = atan2(aheadVecX, -aheadVecY) * 180.0 / Double.pi
+                    } else {
+                        gpsHeadingDeg = rawGpsHeadingDeg
+                    }
+                    correctedTurnDeg = Self.wrapDegrees180(gpsHeadingDeg - refArrow)
+                    correctedNavSteer = max(-1.0, min(1.0, correctedTurnDeg / 55.0))
+                }
+                depthAlignedBias = max(-1.0, min(1.0, gpsHeadingDeg / 60.0))
+            }
         }
 
         return V3MinimapNavSnapshot(
@@ -4824,7 +5251,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             gpsHeadingDeg: gpsHeadingDeg,
             correctedTurnDeg: correctedTurnDeg,
             correctedNavSteer: correctedNavSteer,
-            depthAlignedBias: depthAlignedBias
+            depthAlignedBias: depthAlignedBias,
+            gpsBehindVehicle: gpsBehindVehicle,
+            gpsUturnNeeded: gpsUturnNeeded
         )
     }
 

@@ -1,0 +1,2588 @@
+#!/usr/bin/env python3
+"""
+PS5 AI Studio — 15-Minute Epoch Scoreboard Live Engine & High-DPI Process Chart Renderer.
+
+First-Principles / Zero-Cheating Rules:
+- Scores reflect ONLY real GTA VI progress from live :8766 /api/v3/status + /api/v3/fsm/status.
+- Dead-wall spinning / stationary stalls NEVER earn points and actively accumulate T_dead(t).
+- NEVER touches save slots (unless explicit --load-ai-slot 2..6 is requested; NEVER saves).
+- Writes atomic 1 Hz live telemetry to world_model/v3_live_audit/epoch_scoreboard_live.json,
+  appends finalized epochs to world_model/v3_live_audit/epoch_scoreboard_history.json,
+  and renders high-DPI dark-mode charts to world_model/v3_live_audit/epoch_charts/.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import io
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import struct
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zlib
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent.parent
+LIVE_JSON_PATH = SCRIPT_DIR / "epoch_scoreboard_live.json"
+HISTORY_JSON_PATH = SCRIPT_DIR / "epoch_scoreboard_history.json"
+CHARTS_DIR = SCRIPT_DIR / "epoch_charts"
+BUNDLE_MANIFEST_PATH = PROJECT_ROOT / "config" / "fsm" / "fsm_bundle_manifest.json"
+
+MISSION_SF_TOKENS = (
+    "lock_and_approach",
+    "qte_lockpick",
+    "switch_seat",
+    "k3_hotwire",
+    "navigate_menu_atlas",
+    "set_paynspray_waypoint",
+    "steal_car",
+    "sell_car_menu",
+    "qte_mash",
+)
+
+SURVIVAL_SF_TOKENS = (
+    "ego_stuck_rev",
+    "bumper_unstuck",
+    "evade_police",
+    "swim_to_shore",
+    "survival_recovery",
+)
+
+MISSION_MENU_TOKENS = (
+    "set_paynspray_waypoint",
+    "navigate_menu_atlas",
+    "sell_car_menu",
+    "mark_paynspray_map",
+    "menu_atlas",
+    "paynspray_waypoint",
+)
+
+VEHICLE_DRIVE_TAGS = (
+    "opt_a_toggle_shield",
+    "opt_a_driving_shield",
+    "steal_getaway",
+    "drive_to_paynspray",
+    "corridor",
+    "cruise",
+)
+
+CHECKLIST_STAGES = [
+    ("find_car", "Find Car"),
+    ("steal", "Steal"),
+    ("ignite_seat", "Ignite/Seat"),
+    ("gps", "GPS"),
+    ("drive", "Drive"),
+    ("enter_garage", "Enter Garage"),
+    ("sell", "Sell"),
+]
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    if not math.isfinite(val):
+        return lo
+    return max(lo, min(hi, val))
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except Exception:
+        return default
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _load_json_safe(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def _http_json(
+    url: str,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: float = 3.0,
+) -> Tuple[int, Dict[str, Any]]:
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body, allow_nan=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            return resp.status, parsed if isinstance(parsed, dict) else {"data": parsed}
+    except urllib.error.HTTPError as err:
+        try:
+            raw = err.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {"ok": False, "error": str(err)}
+        except Exception:
+            parsed = {"ok": False, "error": str(err)}
+        return err.code, parsed
+    except Exception as exc:
+        return 0, {"ok": False, "error": str(exc)}
+
+
+def _http_bytes(url: str, timeout: float = 1.2) -> Tuple[int, bytes]:
+    req = urllib.request.Request(url, headers={"Accept": "image/jpeg, */*"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, b""
+    except Exception:
+        return 0, b""
+
+
+class MinimapOdometer:
+    """100% traffic-immune physical odometer from bottom-left minimap [x:0.03..0.21, y:0.78..0.94]."""
+
+    ROI = (0.03, 0.78, 0.21, 0.94)  # (x0, y0, x1, y1)
+    GRID_W = 64
+    GRID_H = 36
+
+    def __init__(self) -> None:
+        self._prev_luma: Optional[bytes] = None
+        self.last_diff: Optional[float] = None
+        self.last_sample_ts: float = 0.0
+        self.sample_count: int = 0
+
+    def reset(self) -> None:
+        self._prev_luma = None
+
+    def feed_jpeg(self, jpeg_bytes: bytes, now_ts: Optional[float] = None) -> Optional[float]:
+        if not jpeg_bytes:
+            return None
+        try:
+            from PIL import Image
+            img = Image.open(io.BytesIO(jpeg_bytes))
+            w, h = img.size
+            if w < 32 or h < 32:
+                return None
+            x0 = max(0, min(w - 2, int(round(w * self.ROI[0]))))
+            y0 = max(0, min(h - 2, int(round(h * self.ROI[1]))))
+            x1 = max(x0 + 2, min(w, int(round(w * self.ROI[2]))))
+            y1 = max(y0 + 2, min(h, int(round(h * self.ROI[3]))))
+            crop = img.crop((x0, y0, x1, y1)).convert("L").resize((self.GRID_W, self.GRID_H))
+            cur_luma = crop.tobytes()
+        except Exception:
+            return None
+
+        self.sample_count += 1
+        self.last_sample_ts = now_ts if now_ts is not None else time.monotonic()
+        if self._prev_luma is None or len(self._prev_luma) != len(cur_luma):
+            self._prev_luma = cur_luma
+            return None
+
+        total_abs = sum(abs(a - b) for a, b in zip(cur_luma, self._prev_luma))
+        diff = total_abs / float(len(cur_luma))
+        self._prev_luma = cur_luma
+        self.last_diff = round(diff, 3) if math.isfinite(diff) else 0.0
+        return self.last_diff
+
+    def poll_url(self, frame_url: str, timeout: float = 1.2) -> Optional[float]:
+        st, raw = _http_bytes(frame_url, timeout=timeout)
+        if st != 200 or len(raw) < 256:
+            return None
+        return self.feed_jpeg(raw, now_ts=time.monotonic())
+
+
+class EpochScoreEngine:
+    """Honest, monotonic base-value B(t) + survival multiplier A(t) + derivative dS/dt engine."""
+
+    def __init__(self, epoch_id: int, duration_sec: int = 600, started_at_iso: Optional[str] = None) -> None:
+        self.epoch_id = int(epoch_id)
+        self.duration_sec = int(duration_sec)
+        self.started_at_iso = started_at_iso or datetime.now().astimezone().isoformat(timespec="seconds")
+        self.phase = "RUNNING"
+
+        # Cumulative state
+        self.B: float = 0.0
+        self.S: float = 0.0
+        self.dS: float = 0.0
+        self.dS_raw: float = 0.0
+        self.peak_S: float = 0.0
+        self.min_S: float = 0.0
+        self.clean_streak: int = 0
+        self.M_combo: float = 1.0
+        self.T_dead_min: float = 0.0
+        self.A: float = 5.0
+
+        # Elapsed / productive accounting
+        self.elapsed_sec: float = 0.0
+        self.productive_sec: float = 0.0
+        self.driving_sec: float = 0.0
+        self.gps_driving_sec: float = 0.0
+        self.mission_sf_sec: float = 0.0
+        self.env_interrupt_sec: float = 0.0
+
+        # Honest T_dead breakdown (seconds)
+        self.dead_breakdown_sec: Dict[str, float] = {
+            "busted_wasted": 0.0,
+            "water": 0.0,
+            "wall_pin": 0.0,
+            "stationary_stall": 0.0,
+            "unintended_pause": 0.0,
+            "tri_leak": 0.0,
+        }
+
+        # Continuous condition trackers
+        self._water_cont_sec: float = 0.0
+        self._wall_pin_cont_sec: float = 0.0
+        self._stationary_cont_sec: float = 0.0
+        self._no_disp_cont_sec: float = 0.0
+        self._no_disp_total_sec: float = 0.0
+        self._cutscene_cont_sec: float = 0.0
+        self._loading_cont_sec: float = 0.0
+        self._last_in_vehicle_t: float = -999.0
+        self._pause_cont_sec: float = 0.0
+        self._mission_menu_cont_sec: float = 0.0
+        self._last_mission_menu_t: float = -999.0
+        self._drive_motion_window: List[Tuple[float, float]] = []  # rolling 20s (t_sec, motion) in driving context
+        self._last_minimap_diff: Optional[float] = None
+        self._approach_cont_sec: float = 0.0
+        self._onfoot_steal_cont_sec: float = 0.0
+        self._onfoot_steal_clear_sec: float = 0.0
+        self._on_foot_cont_sec: float = 0.0
+        self._genuine_on_foot_walk_sec: float = 0.0
+        self._in_vehicle_cont_sec: float = 0.0
+        self._s1_in_vehicle_cont_sec: float = 0.0
+        self._gps_cont_sec: float = 0.0
+        self._gps_was_locked: bool = False
+        self._was_in_vehicle: bool = False
+        self._had_vehicle_in_cycle: bool = False
+        self._was_on_foot: bool = False
+        self._was_engine_running: bool = False
+        self._last_step_count: int = -1
+        self._last_fsm_loaded_at: float = 0.0
+        self.midrun_patches: int = 0
+        self._last_busted_incident_t: float = -999.0
+        self._last_tri_leak_t: float = -999.0
+        self._last_survival_active_t: float = -999.0
+        self._last_survival_skill: str = ""
+        self._surv_fast_motion_sec: float = 0.0
+        self._sell_menu_confirmed_t: float = -999.0
+        self._sell_return_confirmed_t: float = -999.0
+        self._cycle_start_t: float = 0.0
+        self._cycle_gps_drive_sec: float = 0.0
+
+        # Anti-inflation one-per-cycle milestone caps (re-armed ONLY on car_sold or >=25s genuine on-foot walking)
+        self._cycle_awarded: set[str] = set()
+        self._need_fresh_steal_for_waypoint: bool = False
+        self._cycle_survival_count: int = 0
+
+        # Cooldowns & deduplication for discrete milestones
+        self._milestone_last_t: Dict[str, float] = {}
+        self._seen_transition_keys: set[str] = set()
+
+        # Counts & event logs
+        self.milestones: List[Dict[str, Any]] = []
+        self.milestone_counts: Dict[str, int] = {
+            "car_stolen": 0,
+            "ignite_or_seat": 0,
+            "waypoint_set": 0,
+            "survival_escape": 0,
+            "car_sold": 0,
+        }
+        self.checklist: Dict[str, Dict[str, Any]] = {
+            key: {"id": key, "label": label, "done": False, "active": False, "tsSec": None, "count": 0}
+            for key, label in CHECKLIST_STAGES
+        }
+        self.series: List[Dict[str, Any]] = []
+        self.clips: List[Dict[str, Any]] = []
+        self.last_obs_summary: Dict[str, Any] = {}
+        self._tick_count: int = 0
+
+    def _mark_checklist(self, stage_id: str, t_sec: float, done: bool = True, active: bool = False) -> None:
+        item = self.checklist.get(stage_id)
+        if not item:
+            return
+        if done:
+            if not item["done"]:
+                item["tsSec"] = round(t_sec, 1)
+            item["done"] = True
+            item["count"] = int(item.get("count", 0)) + 1
+        item["active"] = active
+
+    def _record_milestone(
+        self,
+        kind: str,
+        label: str,
+        delta_b: float,
+        t_sec: float,
+        detail: str = "",
+        cooldown_sec: float = 20.0,
+        is_incident: bool = False,
+        increment_combo: bool = False,
+    ) -> bool:
+        last_t = self._milestone_last_t.get(kind, -999.0)
+        if (t_sec - last_t) < cooldown_sec:
+            return False
+        self._milestone_last_t[kind] = t_sec
+        if not is_incident:
+            self.B += delta_b
+            if increment_combo:
+                self.clean_streak += 1
+            if kind in self.milestone_counts:
+                self.milestone_counts[kind] += 1
+        self.milestones.append(
+            {
+                "t": round(t_sec, 1),
+                "kind": kind,
+                "label": label,
+                "deltaB": round(delta_b, 2),
+                "detail": detail,
+                "isIncident": is_incident,
+                "scoreAtEvent": round(self.S, 2),
+            }
+        )
+        return True
+
+    def _rearm_cycle_milestones(self, include_waypoint: bool = False) -> None:
+        if include_waypoint:
+            self._cycle_awarded.clear()
+            self._need_fresh_steal_for_waypoint = False
+        else:
+            # NEVER re-arm waypoint_set on on-foot walking alone — ONLY after car_sold or a fresh car_stolen!
+            if "waypoint_set" in self._cycle_awarded:
+                self._need_fresh_steal_for_waypoint = True
+            self._cycle_awarded.discard("car_stolen")
+            self._cycle_awarded.discard("ignite_or_seat")
+        self._cycle_survival_count = 0
+        self._genuine_on_foot_walk_sec = 0.0
+
+    def _reset_combo(self, reason: str, t_sec: float) -> None:
+        if self.clean_streak > 0:
+            self.clean_streak = 0
+        self.M_combo = 1.0
+
+    def record_reconnect_event(self, detail: str = "chiaki_self_heal") -> bool:
+        """Record an automatic Chiaki Remote Play self-healing reconnect (deltaB=0, does not affect combo or T_dead)."""
+        return self._record_milestone(
+            "env_reconnect",
+            "RECONN",
+            0.0,
+            self.elapsed_sec,
+            detail=detail,
+            cooldown_sec=25.0,
+            is_incident=False,
+            increment_combo=False,
+        )
+
+    def step(
+        self,
+        v3_status: Dict[str, Any],
+        fsm_status: Dict[str, Any],
+        dt_sec: float = 1.0,
+        minimap_diff: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Process one 1 Hz telemetry tick and return the instantaneous sample dict."""
+        dt = _clamp(dt_sec, 0.2, 5.0)
+        self.elapsed_sec += dt
+        t_sec = self.elapsed_sec
+        self._tick_count += 1
+
+        # Resolve traffic-immune physical minimap odometer (explicit arg > v3_status field)
+        if minimap_diff is None and "minimapDiff" in v3_status and v3_status.get("minimapDiff") is not None:
+            minimap_diff = _safe_float(v3_status.get("minimapDiff"), 0.0)
+        if minimap_diff is not None and v3_status.get("minimapVisible") is False:
+            minimap_diff = 0.0
+        if minimap_diff is not None and not math.isfinite(minimap_diff):
+            minimap_diff = 0.0
+        self._last_minimap_diff = minimap_diff
+        has_odom = minimap_diff is not None
+
+        # Extract merged FSM status (prefer explicit fsm_status, fallback to v3_status.minimalFSM)
+        fsm = fsm_status if (fsm_status and fsm_status.get("ok", True)) else (v3_status.get("minimalFSM") or {})
+        if not fsm and isinstance(v3_status.get("minimalFSM"), dict):
+            fsm = v3_status["minimalFSM"]
+
+        # Overnight Safeguard: connected == false is an env_interrupt, NEVER AI T_dead!
+        if v3_status.get("connected") is False or v3_status.get("ok") is False:
+            self.env_interrupt_sec += dt
+            self.dS_raw = 0.0
+            self.dS = 0.70 * self.dS
+            sample = {
+                "t": round(t_sec, 1),
+                "S": round(self.S, 2),
+                "dS": round(self.dS, 3),
+                "dS_raw": 0.0,
+                "B": round(self.B, 2),
+                "A": round(self.A, 4),
+                "M_combo": round(self.M_combo, 2),
+                "cleanStreak": self.clean_streak,
+                "T_dead_min": round(self.T_dead_min, 4),
+                "motion": 0.0,
+                "egoSpeed": 0.0,
+                "rawFrameDiff": 0.0,
+                "s1": "env_interrupt",
+                "gps": False,
+                "deadCause": "env_interrupt",
+                "tag": "env_interrupt:disconnected",
+                "incident": False,
+            }
+            self.series.append(sample)
+            self.last_obs_summary = {
+                "s1State": "env_interrupt",
+                "motionEma": 0.0,
+                "egoSpeed": 0.0,
+                "gpsDetected": False,
+                "activeCallStack": [],
+                "lastTag": "env_interrupt:disconnected",
+                "deadCause": "env_interrupt",
+                "fullSFTakeover": False,
+                "aiRunning": bool(v3_status.get("aiRunning", False)),
+                "connected": False,
+                "liveScore": 0.0,
+            }
+            return sample
+
+        s1_state = str(v3_status.get("s1State") or "unknown").lower()
+        s1_active = [str(x).lower() for x in (v3_status.get("s1ActiveStates") or [])]
+        motion = _safe_float(v3_status.get("motionEma"), 0.0)
+        ego_speed = _safe_float(v3_status.get("egoSpeed"), 0.0)
+        raw_frame_diff = _safe_float(v3_status.get("rawFrameDiff"), 0.0)
+        veh_frac = _safe_float(v3_status.get("vehFrac"), -1.0)
+        lower_veh_frac = _safe_float(v3_status.get("lowerCenterVehFrac"), -1.0)
+        semseg_no_car = (veh_frac >= 0.0 and lower_veh_frac >= 0.0 and veh_frac < 0.08 and lower_veh_frac < 0.08)
+        gps_conf = _safe_float(v3_status.get("minimapGpsConf"), -1.0)
+        gps_detected = bool(
+            v3_status.get("gpsDetected")
+            or v3_status.get("hasGpsAux")
+            or gps_conf >= 0.35
+        )
+        waypoint_confirmed = bool(
+            v3_status.get("waypointConfirmed") or v3_status.get("hasMarkedSprayShop") or gps_detected
+        )
+        active_intent = str(v3_status.get("activeIntentNode") or "").lower()
+        ocr_sample = " ".join(str(x) for x in (v3_status.get("v3LiveOCRSample") or [])).lower()
+
+        call_stack = [str(x).lower() for x in (fsm.get("activeCallStack") or [])]
+        last_tag = str(fsm.get("lastTag") or "").lower()
+        stop_reason = str(fsm.get("stopReason") or "").lower()
+        guard_flags = fsm.get("guardFlags") if isinstance(fsm.get("guardFlags"), dict) else {}
+        step_count = _safe_int(fsm.get("stepCount"), 0)
+        fsm_loaded_at = _safe_float(fsm.get("lastLoadedAt"), 0.0)
+        recent_transitions = fsm.get("recentTransitions") if isinstance(fsm.get("recentTransitions"), list) else []
+        last_action = fsm.get("lastAction") if isinstance(fsm.get("lastAction"), dict) else {}
+        act_cont = v3_status.get("actCont") if isinstance(v3_status.get("actCont"), dict) else {}
+        r2_val = max(_safe_float(last_action.get("r2"), 0.0), _safe_float(act_cont.get("r2"), 0.0) / 255.0)
+        engine_running = bool(
+            v3_status.get("engineRunning", False)
+            or guard_flags.get("engineRunning", False)
+            or (s1_state == "in_vehicle" and motion >= 0.6)
+        )
+
+        fsm_stack_joined = " ".join(call_stack) + " " + last_tag
+        stack_joined = fsm_stack_joined + " " + active_intent
+
+        # Context classifications
+        is_busted_wasted = (
+            "is_busted" in s1_active
+            or s1_state in ("busted", "wasted")
+            or any(tok in ocr_sample for tok in ("wasted", "busted", "被捕", "浪費", "死亡"))
+            or any(tok in stop_reason for tok in ("busted", "wasted"))
+        )
+        is_in_water = (
+            "is_in_water" in s1_active
+            or s1_state in ("in_water", "water")
+            or _safe_float(v3_status.get("waterFrac"), 0.0) >= 0.65
+        )
+        is_tri_leak = bool(
+            guard_flags.get("triLeak")
+            or guard_flags.get("tri_leak")
+            or "trileak" in stop_reason
+            or "tri_leak" in stop_reason
+            or "trileak" in last_tag
+        )
+        is_mission_menu = any(tok in fsm_stack_joined for tok in MISSION_MENU_TOKENS)
+        if is_mission_menu:
+            self._last_mission_menu_t = t_sec
+        is_menu_or_map = (
+            s1_state in ("menu", "map")
+            or "is_menu" in s1_active
+            or "is_map" in s1_active
+        )
+        # Grace window (2s) covers brief 1-tick map open/close handoffs without hiding real pauses
+        is_legit_mission_menu_frame = is_menu_or_map and (is_mission_menu or (t_sec - self._last_mission_menu_t) <= 2.0)
+        is_unintended_pause = is_menu_or_map and (not is_legit_mission_menu_frame)
+        # Strictly require live FSM sell_car_menu call stack or sell_menu_* tag (NEVER legacy Swift activeIntentNode!)
+        is_sell_menu_active = (
+            ("sell_car_menu" in call_stack or "sell_menu_" in last_tag)
+            and (not any(tok in ocr_sample for tok in ("儲存遊戲", "save game", "載入遊戲", "load game", "設定")))
+        )
+        is_cutscene_state = (s1_state == "cutscene") or ("is_cutscene" in s1_active)
+        is_idle_cutscene = (
+            is_cutscene_state
+            and (not is_sell_menu_active)
+            and ((t_sec - self._sell_menu_confirmed_t) > 6.0)
+        )
+        is_survival_sf_active = any(tok in stack_joined for tok in SURVIVAL_SF_TOKENS)
+        is_mission_sf_active = any(tok in stack_joined for tok in MISSION_SF_TOKENS)
+        is_approach_sf_active = "lock_and_approach" in stack_joined
+        is_s1_vehicle = (s1_state == "in_vehicle") or ("is_in_vehicle" in s1_active)
+        is_vehicle_latched = (
+            (not is_idle_cutscene)
+            and (not semseg_no_car)
+            and (
+                is_s1_vehicle
+                or (any(tok in stack_joined for tok in VEHICLE_DRIVE_TAGS) and not is_menu_or_map and not is_in_water)
+            )
+        )
+        is_on_foot = (s1_state == "on_foot" or "is_on_foot" in s1_active or (semseg_no_car and not is_menu_or_map and not is_in_water)) and (not is_vehicle_latched) and (not is_idle_cutscene)
+        is_onfoot_steal_qte = (not is_vehicle_latched) and (not is_menu_or_map) and any(tok in stack_joined for tok in ("steal_car", "qte_lockpick", "qte_mash"))
+        steps_advanced = (self._last_step_count >= 0 and step_count > self._last_step_count) or (
+            self._last_step_count < 0 and step_count > 0
+        )
+        self._last_step_count = step_count
+
+        # Track survival SF activation for clean-escape verification
+        if is_survival_sf_active:
+            self._last_survival_active_t = t_sec
+            for tok in SURVIVAL_SF_TOKENS:
+                if tok in stack_joined:
+                    self._last_survival_skill = tok
+                    break
+
+        # Detect live mid-run FSM hot-swap (fsm.lastLoadedAt advancing after epoch baseline) -> plot distinct PATCH marker (deltaB=0)!
+        if fsm_loaded_at > 0.0:
+            if self._last_fsm_loaded_at <= 0.0:
+                self._last_fsm_loaded_at = fsm_loaded_at
+            elif fsm_loaded_at > self._last_fsm_loaded_at + 0.05:
+                self._last_fsm_loaded_at = fsm_loaded_at
+                if self._record_milestone(
+                    "hotfix_patch",
+                    "PATCH",
+                    0.0,
+                    t_sec,
+                    detail=f"fsm_reload@{fsm_loaded_at:.0f}",
+                    cooldown_sec=5.0,
+                    is_incident=False,
+                    increment_combo=False,
+                ):
+                    self.midrun_patches += 1
+
+        # Update checklist active flags
+        for item in self.checklist.values():
+            item["active"] = False
+        if is_on_foot or "lock_and_approach" in stack_joined or "find_car" in stack_joined:
+            self.checklist["find_car"]["active"] = True
+            if motion >= 0.4 or "lock_and_approach" in stack_joined:
+                self._mark_checklist("find_car", t_sec, done=True, active=True)
+        if "steal_car" in stack_joined:
+            self.checklist["steal"]["active"] = True
+        if any(k in stack_joined for k in ("switch_seat", "k3_hotwire", "qte_lockpick")):
+            self.checklist["ignite_seat"]["active"] = True
+        if "set_paynspray_waypoint" in stack_joined or "navigate_menu_atlas" in stack_joined:
+            self.checklist["gps"]["active"] = True
+        if is_vehicle_latched and motion >= 0.5:
+            self.checklist["drive"]["active"] = True
+            if self.driving_sec >= 5.0:
+                self._mark_checklist("drive", t_sec, done=True, active=True)
+        if is_sell_menu_active or "enter_garage" in fsm_stack_joined or "paynspray_bay_settle" in last_tag:
+            self.checklist["enter_garage"]["active"] = True
+            self._mark_checklist("enter_garage", t_sec, done=True, active=True)
+            self._sell_menu_confirmed_t = t_sec
+
+        # ---- 1. Honest Dead-Time T_dead(t) Tracking ----
+        dead_cause_this_tick: Optional[str] = None
+        incident_triggered = False
+
+        if is_busted_wasted:
+            self.dead_breakdown_sec["busted_wasted"] += dt
+            dead_cause_this_tick = "busted_wasted"
+            if (t_sec - self._last_busted_incident_t) >= 15.0:
+                self._last_busted_incident_t = t_sec
+                # +1.5 min (+90s) incident surcharge per arrest/death
+                self.dead_breakdown_sec["busted_wasted"] += 90.0
+                self._reset_combo("busted_wasted", t_sec)
+                self._record_milestone(
+                    "incident_busted",
+                    "Busted/Wasted (+1.5m)",
+                    0.0,
+                    t_sec,
+                    detail=f"s1={s1_state}",
+                    cooldown_sec=15.0,
+                    is_incident=True,
+                )
+                incident_triggered = True
+
+        if is_tri_leak:
+            self.dead_breakdown_sec["tri_leak"] += dt
+            if dead_cause_this_tick is None:
+                dead_cause_this_tick = "tri_leak"
+            if (t_sec - self._last_tri_leak_t) >= 10.0:
+                self._last_tri_leak_t = t_sec
+                self._reset_combo("tri_leak", t_sec)
+                self._record_milestone(
+                    "incident_tri_leak",
+                    "TriLeak Bailout",
+                    0.0,
+                    t_sec,
+                    detail=stop_reason or last_tag,
+                    cooldown_sec=10.0,
+                    is_incident=True,
+                )
+                incident_triggered = True
+
+        # Water > 5s
+        if is_in_water:
+            self._water_cont_sec += dt
+            if self._water_cont_sec > 5.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["water"] += dt
+                dead_cause_this_tick = "water"
+                self._reset_combo("water", t_sec)
+        else:
+            self._water_cont_sec = 0.0
+
+        # Unintended non-mission pause menu > 5s, OR legitimate waypoint/mission menu stuck > 25s
+        if is_legit_mission_menu_frame:
+            self._mission_menu_cont_sec += dt
+            self._pause_cont_sec = 0.0
+            if self._mission_menu_cont_sec > 25.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["unintended_pause"] += dt
+                dead_cause_this_tick = "unintended_pause"
+                self._reset_combo("mission_menu_timeout", t_sec)
+        elif is_unintended_pause:
+            self._pause_cont_sec += dt
+            self._mission_menu_cont_sec = 0.0
+            if self._pause_cont_sec > 5.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["unintended_pause"] += dt
+                dead_cause_this_tick = "unintended_pause"
+                self._reset_combo("unintended_pause", t_sec)
+        else:
+            self._pause_cont_sec = 0.0
+            self._mission_menu_cont_sec = 0.0
+
+        # Track last credible in_vehicle timestamp for police/hospital respawn loading detection
+        if is_s1_vehicle and (not semseg_no_car) and (not is_idle_cutscene):
+            self._last_in_vehicle_t = t_sec
+
+        # Police/Hospital Respawn Loading Screen: s1 == "loading" lasting >= 5s after in_vehicle (outside sell fade & initial boot!)
+        is_respawn_loading = (
+            (s1_state == "loading" or "is_loading" in s1_active)
+            and (not is_sell_menu_active)
+            and ((t_sec - self._sell_menu_confirmed_t) > 6.0)
+            and (t_sec >= 15.0)
+            and ((t_sec - self._last_in_vehicle_t) <= 30.0)
+        )
+        if is_respawn_loading:
+            self._loading_cont_sec += dt
+            if self._loading_cont_sec >= 5.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["busted_wasted"] += dt
+                dead_cause_this_tick = "busted_wasted"
+                self._reset_combo("respawn_loading", t_sec)
+                if (t_sec - self._last_busted_incident_t) >= 25.0:
+                    self._last_busted_incident_t = t_sec
+                    self.dead_breakdown_sec["busted_wasted"] += 90.0
+                    self._rearm_cycle_milestones(include_waypoint=True)
+                    self._record_milestone(
+                        "incident_respawn",
+                        "Respawn (Busted/Wasted)",
+                        0.0,
+                        t_sec,
+                        detail=f"loading>={self._loading_cont_sec:.0f}s post-vehicle",
+                        cooldown_sec=30.0,
+                        is_incident=True,
+                    )
+                    incident_triggered = True
+        else:
+            self._loading_cont_sec = 0.0
+
+        # Idle cinematic camera / non-sell cutscene lasting > 5s -> counts honestly into stationary_stall T_dead!
+        if is_idle_cutscene:
+            self._cutscene_cont_sec += dt
+            if self._cutscene_cont_sec > 5.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["stationary_stall"] += dt
+                dead_cause_this_tick = "stationary_stall"
+                self._reset_combo("idle_cutscene_stall", t_sec)
+                if self._cutscene_cont_sec <= 6.5:
+                    self._record_milestone(
+                        "incident_idle_cutscene",
+                        "Idle Cutscene (>5s)",
+                        0.0,
+                        t_sec,
+                        detail=f"s1={s1_state} dur={self._cutscene_cont_sec:.1f}s",
+                        cooldown_sec=20.0,
+                        is_incident=True,
+                    )
+        else:
+            self._cutscene_cont_sec = 0.0
+
+        # Wall/pillar pin vs Stationary passenger/un-ignited stall (> 10s continuous motion < 0.35)
+        is_low_motion = motion < 0.35
+        in_stationary_unignited = (
+            is_vehicle_latched
+            and is_low_motion
+            and (not engine_running)
+            and (r2_val < 0.15)
+            and (not is_mission_sf_active)
+            and (not is_menu_or_map)
+        )
+        in_wall_pin = (
+            is_low_motion
+            and (not is_menu_or_map)
+            and (not is_mission_sf_active)
+            and (not in_stationary_unignited)
+            and (is_vehicle_latched or is_on_foot)
+        )
+
+        if in_stationary_unignited:
+            self._stationary_cont_sec += dt
+            self._wall_pin_cont_sec = 0.0
+            if self._stationary_cont_sec > 10.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["stationary_stall"] += dt
+                dead_cause_this_tick = "stationary_stall"
+                self._reset_combo("stationary_stall", t_sec)
+        elif in_wall_pin:
+            self._wall_pin_cont_sec += dt
+            self._stationary_cont_sec = 0.0
+            if self._wall_pin_cont_sec > 10.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["wall_pin"] += dt
+                dead_cause_this_tick = "wall_pin"
+                self._reset_combo("wall_pin", t_sec)
+                if self._wall_pin_cont_sec <= 11.5:
+                    self._record_milestone(
+                        "incident_wall_pin",
+                        "Wall/Pillar Pin (>10s)",
+                        0.0,
+                        t_sec,
+                        detail=f"motion={motion:.2f}",
+                        cooldown_sec=20.0,
+                        is_incident=True,
+                    )
+        else:
+            self._wall_pin_cont_sec = 0.0
+            self._stationary_cont_sec = 0.0
+
+        # Rolling 20s zero-progress check in driving context (catches un-ignited / ping-pong loops even when reverse resets 10s timer!)
+        in_driving_progress_window = (
+            is_vehicle_latched
+            and (not is_menu_or_map)
+            and (not is_mission_sf_active)
+            and (not is_idle_cutscene)
+            and (not is_in_water)
+            and (not is_busted_wasted)
+        )
+        if in_driving_progress_window:
+            self._drive_motion_window.append((t_sec, motion))
+            cutoff_t = t_sec - 20.0
+            self._drive_motion_window = [(ts, m) for (ts, m) in self._drive_motion_window if ts >= cutoff_t]
+            # If the car genuinely broke free (2 consecutive seconds at motion >= 1.2), clear stale pre-escape stall history
+            if len(self._drive_motion_window) >= 2 and self._drive_motion_window[-1][1] >= 1.2 and self._drive_motion_window[-2][1] >= 1.2:
+                self._drive_motion_window = self._drive_motion_window[-2:]
+            win_span = (self._drive_motion_window[-1][0] - self._drive_motion_window[0][0]) if len(self._drive_motion_window) >= 2 else 0.0
+            if len(self._drive_motion_window) >= 18 and win_span >= 19.0 and motion < 0.80:
+                sorted_m = sorted(m for (_, m) in self._drive_motion_window)
+                mid = len(sorted_m) // 2
+                med_motion = sorted_m[mid] if (len(sorted_m) % 2 == 1) else 0.5 * (sorted_m[mid - 1] + sorted_m[mid])
+                if med_motion < 0.40 and dead_cause_this_tick is None:
+                    self.dead_breakdown_sec["stationary_stall"] += dt
+                    dead_cause_this_tick = "stationary_stall"
+                    self._reset_combo("rolling_20s_zero_progress", t_sec)
+                    self._record_milestone(
+                        "incident_pingpong_stall",
+                        "Zero-Progress Loop (>20s)",
+                        0.0,
+                        t_sec,
+                        detail=f"med_motion={med_motion:.2f}<0.40",
+                        cooldown_sec=30.0,
+                        is_incident=True,
+                    )
+        else:
+            self._drive_motion_window.clear()
+
+        # Traffic-immune physical minimap odometer stall (NO_DISP) — applies to BOTH driving AND on-foot (outside QTE/menus)!
+        # If in vehicle OR on foot for >= 15s with minimapDiff < 1.0 (parked in traffic, railing pin, or screensaver!),
+        # award ZERO B(t) / U_eff and charge EVERY wasted second honestly into stationary_stall T_dead!
+        in_qte_or_menu = is_menu_or_map or any(k in stack_joined for k in ("qte_lockpick", "switch_seat", "k3_hotwire", "qte_mash"))
+        in_odom_tracked_locomotion = (
+            has_odom
+            and (is_vehicle_latched or is_on_foot)
+            and (not in_qte_or_menu)
+            and (not is_in_water)
+            and (not is_busted_wasted)
+            and (not is_idle_cutscene)
+        )
+        if in_odom_tracked_locomotion:
+            if float(minimap_diff) < 1.0:
+                self._no_disp_cont_sec += dt
+                if self._no_disp_cont_sec >= 15.0 and dead_cause_this_tick is None:
+                    self.dead_breakdown_sec["stationary_stall"] += dt
+                    self._no_disp_total_sec += dt
+                    dead_cause_this_tick = "stationary_stall"
+                    self._reset_combo("no_disp_stall", t_sec)
+                    self._record_milestone(
+                        "incident_no_disp",
+                        "NO_DISP (>15s)",
+                        0.0,
+                        t_sec,
+                        detail=f"{'veh' if is_vehicle_latched else 'foot'} mmDiff={float(minimap_diff):.2f}<1.0",
+                        cooldown_sec=30.0,
+                        is_incident=True,
+                    )
+            elif (is_vehicle_latched and float(minimap_diff) >= 1.2) or (is_on_foot and float(minimap_diff) >= 1.0):
+                self._no_disp_cont_sec = 0.0
+        else:
+            self._no_disp_cont_sec = 0.0
+
+        # Anti-farming Balcony/Railing Trap Detector for on-foot lock_and_approach:
+        # Cap productive approach credit at 30s; if stuck in lock_and_approach >45s without boarding a real car,
+        # charge excess seconds honestly into wall_pin T_dead!
+        if is_approach_sf_active and (not is_vehicle_latched) and (not is_menu_or_map):
+            self._approach_cont_sec += dt
+            if self._approach_cont_sec > 45.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["wall_pin"] += dt
+                dead_cause_this_tick = "wall_pin"
+                self._reset_combo("approach_trap", t_sec)
+                self._record_milestone(
+                    "incident_approach_trap",
+                    "Approach Trap (>45s)",
+                    0.0,
+                    t_sec,
+                    detail=f"dur={self._approach_cont_sec:.0f}s",
+                    cooldown_sec=45.0,
+                    is_incident=True,
+                )
+        elif is_vehicle_latched:
+            self._approach_cont_sec = 0.0
+
+        # Anti-farming Empty-Air steal_car / qte_lockpick loop on foot (e.g. sidewalk barricade):
+        # Cap on-foot steal/lockpick missionSfSec credit at <= 25s; after > 35s without boarding a real car,
+        # charge excess wasted seconds honestly into stationary_stall T_dead!
+        odom_foot_ok_now = (not has_odom) or (float(minimap_diff) >= 1.0)
+        if is_vehicle_latched:
+            self._onfoot_steal_cont_sec = 0.0
+            self._onfoot_steal_clear_sec = 0.0
+        elif is_onfoot_steal_qte:
+            self._onfoot_steal_cont_sec += dt
+            self._onfoot_steal_clear_sec = 0.0
+            if self._onfoot_steal_cont_sec > 35.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["stationary_stall"] += dt
+                dead_cause_this_tick = "stationary_stall"
+                self._reset_combo("empty_air_steal_loop", t_sec)
+                self._record_milestone(
+                    "incident_empty_steal",
+                    "Empty-Air Steal (>35s)",
+                    0.0,
+                    t_sec,
+                    detail=f"dur={self._onfoot_steal_cont_sec:.0f}s",
+                    cooldown_sec=40.0,
+                    is_incident=True,
+                )
+        else:
+            # Brief 2s bounces back to lock_and_approach do NOT reset the counter; only genuine >=12s walk-away resets it!
+            if is_on_foot and odom_foot_ok_now and motion >= 0.4:
+                self._onfoot_steal_clear_sec += dt
+                if self._onfoot_steal_clear_sec >= 12.0:
+                    self._onfoot_steal_cont_sec = 0.0
+            else:
+                self._onfoot_steal_clear_sec = 0.0
+
+        # ---- 2. Honest Base Value B(t) Continuous Accrual ----
+        # NEVER count dead-wall spinning, parked-in-traffic fake motion, balcony railing pinning, empty-air steal loops, idle cutscenes, or stalled frames as progress!
+        is_dead_tick = dead_cause_this_tick is not None
+        odom_drive_ok = (not has_odom) or (float(minimap_diff) >= 1.2)
+        odom_foot_ok = (not has_odom) or (float(minimap_diff) >= 1.0)
+        if not is_dead_tick and not is_idle_cutscene:
+            if is_vehicle_latched and motion >= 0.5 and odom_drive_ok and (not is_menu_or_map):
+                drive_gain = 2.0 * _clamp(motion / 3.0, 0.0, 1.5) * dt
+                if gps_detected:
+                    drive_gain += 1.5 * dt
+                    self.gps_driving_sec += dt
+                    self._cycle_gps_drive_sec += dt
+                self.B += drive_gain
+                self.driving_sec += dt
+                self.productive_sec += dt
+            elif is_mission_sf_active and (steps_advanced or motion >= 0.35 or is_mission_menu):
+                if is_approach_sf_active:
+                    if odom_foot_ok and (self._approach_cont_sec <= 30.0):
+                        self.B += 1.2 * dt
+                        self.mission_sf_sec += dt
+                        self.productive_sec += dt
+                elif is_onfoot_steal_qte:
+                    if self._onfoot_steal_cont_sec <= 25.0:
+                        self.B += 1.2 * dt
+                        self.mission_sf_sec += dt
+                        self.productive_sec += dt
+                else:
+                    self.B += 1.2 * dt
+                    self.mission_sf_sec += dt
+                    self.productive_sec += dt
+
+        # Re-arm steal/ignite/survival caps after >=25s continuous genuine on-foot walking (NEVER re-arms waypoint_set until fresh car_stolen or car_sold!)
+        if is_on_foot and motion >= 0.4 and (not is_dead_tick):
+            self._genuine_on_foot_walk_sec += dt
+            if self._genuine_on_foot_walk_sec >= 25.0 and (
+                "car_stolen" in self._cycle_awarded
+                or "ignite_or_seat" in self._cycle_awarded
+                or "waypoint_set" in self._cycle_awarded
+                or self._cycle_survival_count > 0
+            ):
+                self._rearm_cycle_milestones(include_waypoint=False)
+        else:
+            self._genuine_on_foot_walk_sec = 0.0
+
+        # ---- 3. Verified Discrete Milestones (Deduplicated + Cooldowns) ----
+        # Parse new fsm.recentTransitions first
+        new_returns: List[Dict[str, Any]] = []
+        for tr in recent_transitions:
+            if not isinstance(tr, dict):
+                continue
+            tr_key = f"{tr.get('step','')}:{tr.get('type','')}:{tr.get('from','')}:{tr.get('to','')}:{tr.get('callee','')}:{tr.get('reason','')}"
+            if tr_key in self._seen_transition_keys:
+                continue
+            self._seen_transition_keys.add(tr_key)
+            if str(tr.get("type") or "").lower() in ("return", "ret", "done", "complete"):
+                new_returns.append(tr)
+
+        # Keep dedup set bounded
+        if len(self._seen_transition_keys) > 2000:
+            self._seen_transition_keys = set(list(self._seen_transition_keys)[-1000:])
+
+        # Helper to inspect transition return success
+        def _return_succeeded(tr: Dict[str, Any], skill_tokens: Tuple[str, ...]) -> bool:
+            who = (
+                str(tr.get("from") or "")
+                + " "
+                + str(tr.get("callee") or "")
+                + " "
+                + str(tr.get("to") or "")
+            ).lower()
+            reason = str(tr.get("reason") or "").lower()
+            if not any(tok in who for tok in skill_tokens):
+                return False
+            if any(bad in reason for bad in ("throw:", "fail", "error", "timeout", "abort", "false", "cancel")):
+                return False
+            return True
+
+        # 3a. car_stolen (+150): AT MOST ONCE per unsold cycle, strictly requiring >= 4.0 consecutive sec of s1=="in_vehicle"
+        # (OR explicit FSM steal_car/car_stolen ok return) & not semseg_no_car! Eliminates 1-frame balcony blips.
+        if is_s1_vehicle and (not semseg_no_car) and (not is_idle_cutscene):
+            self._s1_in_vehicle_cont_sec += dt
+        else:
+            self._s1_in_vehicle_cont_sec = 0.0
+
+        if is_on_foot:
+            self._on_foot_cont_sec += dt
+            self._in_vehicle_cont_sec = 0.0
+            if self._on_foot_cont_sec >= 2.0:
+                self._was_on_foot = True
+        elif is_vehicle_latched:
+            self._in_vehicle_cont_sec += dt
+            self._on_foot_cont_sec = 0.0
+        steal_ret = any(_return_succeeded(tr, ("steal_car", "car_stolen")) for tr in new_returns)
+        if (
+            ("car_stolen" not in self._cycle_awarded)
+            and is_s1_vehicle
+            and (not semseg_no_car)
+            and (
+                (self._was_on_foot and self._s1_in_vehicle_cont_sec >= 4.0 and not is_dead_tick)
+                or (steal_ret and is_vehicle_latched)
+            )
+        ):
+            if self._record_milestone("car_stolen", "Steal Car", 150.0, t_sec, detail="in_vehicle>=4s" if not steal_ret else "fsm_steal_ret", cooldown_sec=25.0):
+                self._cycle_awarded.add("car_stolen")
+                # Fresh car stolen after an abandoned cycle cleanly re-arms waypoint_set for this new vehicle!
+                if self._need_fresh_steal_for_waypoint:
+                    self._cycle_awarded.discard("waypoint_set")
+                    self._need_fresh_steal_for_waypoint = False
+                self._mark_checklist("steal", t_sec, done=True)
+                self._was_on_foot = False
+
+        # 3b. switch_seat or k3_hotwire success (+200): AT MOST ONCE per unsold cycle (delta requires >=4s in_vehicle & minimap move!)
+        ignite_ret = any(_return_succeeded(tr, ("switch_seat", "k3_hotwire", "qte_lockpick")) for tr in new_returns)
+        engine_started_delta = (
+            is_s1_vehicle
+            and (not semseg_no_car)
+            and (self._s1_in_vehicle_cont_sec >= 4.0)
+            and odom_drive_ok
+            and (not self._was_engine_running)
+            and engine_running
+            and motion >= 0.8
+            and (t_sec > 3.0)
+        )
+        if ("ignite_or_seat" not in self._cycle_awarded) and ((ignite_ret and not semseg_no_car) or engine_started_delta) and not is_dead_tick:
+            src = "fsm_return" if ignite_ret else "engine_ignited"
+            if self._record_milestone("ignite_or_seat", "Ignite / Seat", 200.0, t_sec, detail=src, cooldown_sec=25.0):
+                self._cycle_awarded.add("ignite_or_seat")
+                self._mark_checklist("ignite_seat", t_sec, done=True)
+        self._was_engine_running = engine_running
+
+        # 3c. waypoint_set (+400): Pay 'n' Spray GPS locked — strictly requires s1=="in_vehicle" >= 3s WITH gpsDetected
+        # OR explicit set_paynspray_waypoint ok return! Eliminates 1-frame cyan swimming pool / balcony GPS blips.
+        credible_gps_in_car = is_s1_vehicle and (not semseg_no_car) and gps_detected and (gps_conf < 0.0 or gps_conf >= 0.40)
+        if credible_gps_in_car:
+            self._gps_cont_sec += dt
+        else:
+            self._gps_cont_sec = 0.0
+            self._gps_was_locked = False
+        wp_ret = any(_return_succeeded(tr, ("set_paynspray_waypoint",)) for tr in new_returns)
+        if (
+            ("waypoint_set" not in self._cycle_awarded)
+            and (not semseg_no_car)
+            and (
+                (credible_gps_in_car and not self._gps_was_locked and self._s1_in_vehicle_cont_sec >= 3.0 and self._gps_cont_sec >= 3.0)
+                or (wp_ret and (gps_detected or waypoint_confirmed))
+            )
+            and not is_dead_tick
+        ):
+            if self._record_milestone("waypoint_set", "GPS Locked", 400.0, t_sec, detail="Pay 'n' Spray GPS", cooldown_sec=30.0):
+                self._cycle_awarded.add("waypoint_set")
+                self._mark_checklist("gps", t_sec, done=True)
+                self._gps_was_locked = True
+
+        # 3d. Survival SF verified escape (+120): max 2x per cycle, >=25s cooldown, requires motion >= 1.5 for >= 2.0s!
+        surv_ret = any(_return_succeeded(tr, SURVIVAL_SF_TOKENS) for tr in new_returns)
+        if surv_ret:
+            self._last_survival_active_t = t_sec
+        surv_window_ok = (
+            ((t_sec - self._last_survival_active_t) <= 12.0)
+            and motion >= 1.5
+            and (not is_in_water)
+            and (not is_busted_wasted)
+            and (not is_unintended_pause)
+            and (not is_idle_cutscene)
+        )
+        if surv_window_ok:
+            self._surv_fast_motion_sec += dt
+        else:
+            self._surv_fast_motion_sec = 0.0
+
+        if self._surv_fast_motion_sec >= 2.0 and self._cycle_survival_count < 2:
+            if self._record_milestone(
+                "survival_escape",
+                "Survival Escape",
+                120.0,
+                t_sec,
+                detail=f"{self._last_survival_skill or 'survival_sf'} (m>1.5 x2s)",
+                cooldown_sec=25.0,
+            ):
+                self._cycle_survival_count += 1
+                self._last_survival_active_t = -999.0
+                self._surv_fast_motion_sec = 0.0
+
+        # 3e. End-to-end car_sold at Pay 'n' Spray (+3000 * (T_ref / max(T_cycle, 30))^2 + GPS distance bonus, fairly capped)
+        # ZERO-CHEATING IRON LAW: car_sold STRICTLY requires an EXPLICIT FSM `sell_car_menu` return with `reason == "car_sold"`
+        # AND `not gps_detected` (Pay 'n' Spray GPS clears upon sale) AND clean on-foot exit — NEVER fires on
+        # `abandon_stubborn_car`, `main_loop_next_round`, `lock_approach_*`, or legacy `activeIntentNode`!
+        if is_vehicle_latched:
+            self._had_vehicle_in_cycle = True
+
+        def _is_explicit_car_sold_return(tr: Dict[str, Any]) -> bool:
+            src_who = (str(tr.get("from") or "") + " " + str(tr.get("callee") or "")).lower()
+            if "sell_car_menu" not in src_who:
+                return False
+            reason = str(tr.get("reason") or "").strip().lower()
+            return reason == "car_sold"
+
+        sell_ret = any(_is_explicit_car_sold_return(tr) for tr in new_returns)
+        if sell_ret:
+            self._sell_menu_confirmed_t = t_sec
+            self._sell_return_confirmed_t = t_sec
+            self._mark_checklist("enter_garage", t_sec, done=True)
+
+        non_sell_tag_block = any(
+            bad in last_tag
+            for bad in ("abandon_stubborn_car", "main_loop_next_round", "lock_approach", "lock_sidestep", "lock_vault")
+        )
+        sell_confirmed_exit = (
+            (t_sec - self._sell_return_confirmed_t) <= 15.0
+            and self._had_vehicle_in_cycle
+            and is_on_foot
+            and (not gps_detected)
+            and (not non_sell_tag_block)
+            and (not is_busted_wasted)
+            and (not is_unintended_pause)
+            and (not is_in_water)
+        )
+        if sell_confirmed_exit:
+            sells_before = int(self.milestone_counts.get("car_sold", 0))
+            t_cycle = max(t_sec - self._cycle_start_t, 30.0)
+            # Pay 'n' Spray shop cooldown & distance scaling:
+            # Farther shops (2nd..6th) get higher T_ref = 180 + 45*min(sells, 5) + clean GPS distance-drive bonus!
+            t_ref = 180.0 + 45.0 * min(sells_before, 5)
+            speed_mult = (t_ref / max(t_cycle, 30.0)) ** 2
+            dist_bonus = 12.0 * min(self._cycle_gps_drive_sec, 240.0)
+            sell_bonus = min(28000.0, 3000.0 * speed_mult + dist_bonus)
+            if self._record_milestone(
+                "car_sold",
+                "CAR SOLD!",
+                sell_bonus,
+                t_sec,
+                detail=f"shop#{sells_before + 1} T={t_cycle:.0f}s/ref{t_ref:.0f}s gps={self._cycle_gps_drive_sec:.0f}s (+{sell_bonus:.0f})",
+                cooldown_sec=45.0,
+                increment_combo=True,
+            ):
+                self._mark_checklist("sell", t_sec, done=True)
+                self._cycle_start_t = t_sec
+                self._cycle_gps_drive_sec = 0.0
+                self._sell_menu_confirmed_t = -999.0
+                self._sell_return_confirmed_t = -999.0
+                self._had_vehicle_in_cycle = False
+                self._rearm_cycle_milestones(include_waypoint=True)
+
+        self._was_in_vehicle = is_vehicle_latched
+
+        # ---- 4. Exact Cumulative Score S(t) & Smoothed Derivative dS/dt ----
+        self.T_dead_min = sum(self.dead_breakdown_sec.values()) / 60.0
+        self.A = max(0.0, 5.0 - self.T_dead_min)
+        self.M_combo = 1.0 + 0.25 * self.clean_streak
+
+        prev_S = self.S
+        over_pen = 400.0 * (max(0.0, self.T_dead_min - 5.0) ** 2)
+        new_S = (self.A * self.B * self.M_combo) - over_pen
+        self.S = new_S if math.isfinite(new_S) else prev_S
+
+        if self._tick_count == 1:
+            self.dS_raw = self.S
+            self.dS = self.dS_raw
+            self.peak_S = self.S
+            self.min_S = self.S
+        else:
+            self.dS_raw = (self.S - prev_S) / dt
+            self.dS = 0.70 * self.dS + 0.30 * self.dS_raw
+            self.peak_S = max(self.peak_S, self.S)
+            self.min_S = min(self.min_S, self.S)
+
+        # Backfill exact scoreAtEvent on milestones created this tick
+        for m in reversed(self.milestones):
+            if abs(m["t"] - round(t_sec, 1)) < 0.05:
+                m["scoreAtEvent"] = round(self.S, 2)
+            else:
+                break
+
+        sample = {
+            "t": round(t_sec, 1),
+            "S": round(self.S, 2),
+            "dS": round(self.dS, 3),
+            "dS_raw": round(self.dS_raw, 3),
+            "B": round(self.B, 2),
+            "A": round(self.A, 4),
+            "M_combo": round(self.M_combo, 2),
+            "cleanStreak": self.clean_streak,
+            "T_dead_min": round(self.T_dead_min, 4),
+            "motion": round(motion, 3),
+            "minimapDiff": round(float(minimap_diff), 3) if has_odom else None,
+            "egoSpeed": round(ego_speed, 3),
+            "rawFrameDiff": round(raw_frame_diff, 2),
+            "s1": s1_state,
+            "gps": gps_detected,
+            "deadCause": dead_cause_this_tick or "",
+            "tag": last_tag[:48],
+            "incident": incident_triggered,
+        }
+        self.series.append(sample)
+        self.last_obs_summary = {
+            "s1State": s1_state,
+            "motionEma": round(motion, 3),
+            "minimapDiff": round(float(minimap_diff), 3) if has_odom else None,
+            "egoSpeed": round(ego_speed, 3),
+            "gpsDetected": gps_detected,
+            "activeCallStack": call_stack[:6],
+            "lastTag": last_tag[:64],
+            "deadCause": dead_cause_this_tick or "",
+            "fullSFTakeover": bool(fsm.get("fullSFTakeover") or v3_status.get("fullSFTakeover")),
+            "aiRunning": bool(v3_status.get("aiRunning", False)),
+            "connected": bool(v3_status.get("connected", False)),
+            "liveScore": round(_safe_float(v3_status.get("liveScore"), 0.0), 1),
+        }
+        return sample
+
+    def top_failure_cause(self) -> str:
+        nonzero = [(k, v) for k, v in self.dead_breakdown_sec.items() if v > 0.01]
+        if not nonzero:
+            return "none (clean)"
+        nonzero.sort(key=lambda kv: kv[1], reverse=True)
+        k, v = nonzero[0]
+        labels = {
+            "busted_wasted": "Busted/Wasted",
+            "water": "Water (>5s)",
+            "wall_pin": "Wall/Pillar Pin",
+            "stationary_stall": "Stationary Stall",
+            "unintended_pause": "Unintended Pause",
+            "tri_leak": "TriLeak Bailout",
+        }
+        return f"{labels.get(k, k)} ({v:.0f}s)"
+
+    def u_eff_pct(self) -> float:
+        if self.elapsed_sec <= 0:
+            return 0.0
+        return round(_clamp((self.productive_sec / self.elapsed_sec) * 100.0, 0.0, 100.0), 1)
+
+    def to_live_payload(self) -> Dict[str, Any]:
+        return {
+            "schemaVersion": 1,
+            "epochId": self.epoch_id,
+            "phase": self.phase,
+            "startedAt": self.started_at_iso,
+            "updatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "durationSec": self.duration_sec,
+            "elapsedSec": round(self.elapsed_sec, 1),
+            "remainingSec": round(max(0.0, self.duration_sec - self.elapsed_sec), 1),
+            "current": {
+                "S": round(self.S, 2),
+                "dS": round(self.dS, 3),
+                "dS_raw": round(self.dS_raw, 3),
+                "peakS": round(self.peak_S, 2),
+                "minS": round(self.min_S, 2),
+                "B": round(self.B, 2),
+                "A": round(self.A, 4),
+                "M_combo": round(self.M_combo, 2),
+                "cleanStreak": self.clean_streak,
+                "T_dead_min": round(self.T_dead_min, 4),
+                "U_eff_pct": self.u_eff_pct(),
+                "drivingSec": round(self.driving_sec, 1),
+                "gpsDrivingSec": round(self.gps_driving_sec, 1),
+                "missionSfSec": round(self.mission_sf_sec, 1),
+                "noDispSec": round(self._no_disp_total_sec, 1),
+                "minimapDiff": round(float(self._last_minimap_diff), 3) if self._last_minimap_diff is not None else None,
+                "midrunPatches": int(self.midrun_patches),
+                "envInterruptSec": round(self.env_interrupt_sec, 1),
+                "topFailureCause": self.top_failure_cause(),
+            },
+            "deadBreakdownSec": {k: round(v, 1) for k, v in self.dead_breakdown_sec.items()},
+            "milestoneCounts": dict(self.milestone_counts),
+            "checklist": [self.checklist[k] for k, _ in CHECKLIST_STAGES],
+            "milestones": self.milestones[-80:],
+            "clips": self.clips[-20:],
+            "lastObs": self.last_obs_summary,
+            "series": self.series[-650:],
+        }
+
+    def to_history_entry(self, chart_path: Optional[Path] = None) -> Dict[str, Any]:
+        return {
+            "epochId": self.epoch_id,
+            "startedAt": self.started_at_iso,
+            "endedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "durationSec": round(self.elapsed_sec, 1),
+            "finalScore": round(self.S, 2),
+            "peakScore": round(self.peak_S, 2),
+            "minScore": round(self.min_S, 2),
+            "B": round(self.B, 2),
+            "T_dead_min": round(self.T_dead_min, 3),
+            "A": round(self.A, 3),
+            "M_combo": round(self.M_combo, 2),
+            "U_eff_pct": self.u_eff_pct(),
+            "sells": int(self.milestone_counts.get("car_sold", 0)),
+            "steals": int(self.milestone_counts.get("car_stolen", 0)),
+            "gpsLocks": int(self.milestone_counts.get("waypoint_set", 0)),
+            "survivals": int(self.milestone_counts.get("survival_escape", 0)),
+            "midrunPatches": int(self.midrun_patches),
+            "clipsCount": len(self.clips),
+            "clipPaths": [c.get("clipPath", "") for c in self.clips if c.get("clipPath")],
+            "topFailureCause": self.top_failure_cause(),
+            "deadBreakdownSec": {k: round(v, 1) for k, v in self.dead_breakdown_sec.items()},
+            "chartPath": str(chart_path) if chart_path else "",
+            "chartFile": chart_path.name if chart_path else "",
+        }
+
+
+# ==============================================================================
+# High-DPI Dark-Mode Chart Renderer (PIL primary + pure-Python PNG fallback)
+# ==============================================================================
+
+def _load_pil_font(size: int, bold: bool = False, mono: bool = False):
+    from PIL import ImageFont
+
+    candidates: List[str] = []
+    if mono:
+        candidates = [
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
+        ]
+    elif bold:
+        candidates = [
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    else:
+        candidates = [
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _write_pure_python_png(path: Path, width: int, height: int, rgb_bytes: bytearray) -> None:
+    """Pure-stdlib RGB PNG encoder fallback if PIL is unavailable."""
+    raw_rows = bytearray()
+    stride = width * 3
+    for y in range(height):
+        raw_rows.append(0)  # filter type 0
+        start = y * stride
+        raw_rows.extend(rgb_bytes[start : start + stride])
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw_rows), 6)) + _chunk(b"IEND", b"")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
+def render_epoch_chart_png(
+    live_payload: Dict[str, Any],
+    history_entries: List[Dict[str, Any]],
+    output_path: Path,
+) -> Path:
+    """Render crystal-clear 1800x1320 dark-mode 3-panel Epoch Scoreboard PNG."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    W, H = 1800, 1320
+
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        # Pure stdlib minimal raster fallback (guaranteed valid PNG)
+        buf = bytearray(W * H * 3)
+        for i in range(0, len(buf), 3):
+            buf[i], buf[i + 1], buf[i + 2] = 9, 14, 26
+        _write_pure_python_png(output_path, W, H, buf)
+        return output_path
+
+    img = Image.new("RGB", (W, H), (7, 11, 20))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    f_title = _load_pil_font(30, bold=True)
+    f_sub = _load_pil_font(18, bold=False)
+    f_sec = _load_pil_font(20, bold=True)
+    f_kpi_v = _load_pil_font(28, bold=True, mono=True)
+    f_kpi_l = _load_pil_font(14, bold=True)
+    f_axis = _load_pil_font(14, mono=True)
+    f_tbl = _load_pil_font(16, mono=True)
+    f_tbl_b = _load_pil_font(16, bold=True, mono=True)
+    f_tag = _load_pil_font(13, bold=True)
+
+    cur = live_payload.get("current") or {}
+    series = live_payload.get("series") or []
+    milestones = live_payload.get("milestones") or []
+    dead_bd = live_payload.get("deadBreakdownSec") or {}
+    epoch_id = live_payload.get("epochId", 1)
+    started_at = str(live_payload.get("startedAt") or "")
+    dur_sec = max(float(live_payload.get("durationSec") or 600), max((float(p.get("t", 0)) for p in series), default=60.0), 10.0)
+
+    # Colors
+    BG_CARD = (13, 21, 38, 255)
+    BORDER = (36, 53, 84, 255)
+    GRID = (30, 44, 70, 220)
+    TXT_MAIN = (232, 240, 255, 255)
+    TXT_DIM = (148, 163, 184, 255)
+    CYAN = (34, 211, 238, 255)
+    GREEN = (34, 197, 94, 255)
+    AMBER = (250, 204, 21, 255)
+    RED = (239, 68, 68, 255)
+    PURPLE = (192, 132, 252, 255)
+
+    # Header card
+    draw.rounded_rectangle((28, 20, W - 28, 140), radius=14, fill=BG_CARD, outline=BORDER, width=2)
+    draw.text((52, 34), f"PS5 AI STUDIO  |  15-MIN EPOCH SCOREBOARD  —  EPOCH #{epoch_id:02d}", fill=TXT_MAIN, font=f_title)
+    draw.text(
+        (52, 74),
+        f"Started: {started_at}   •   Elapsed: {live_payload.get('elapsedSec', 0)}s / {int(dur_sec)}s   •   Top Failure: {cur.get('topFailureCause', 'none')}",
+        fill=TXT_DIM,
+        font=f_sub,
+    )
+
+    # KPI pills on right of header
+    def _fmt_rate(v: float) -> str:
+        if abs(v) >= 1000.0:
+            return f"{v/1000.0:+.1f}k/s"
+        return f"{v:+.1f}/s"
+
+    def _fmt_score(v: float) -> str:
+        if abs(v) >= 100000.0:
+            return f"{v/1000.0:.1f}k"
+        return f"{v:,.1f}"
+
+    kpis = [
+        ("FINAL S(t)", _fmt_score(_safe_float(cur.get("S"))), GREEN if _safe_float(cur.get("S")) >= 0 else RED),
+        ("dS/dt", _fmt_rate(_safe_float(cur.get("dS"))), GREEN if _safe_float(cur.get("dS")) >= 0 else RED),
+        ("BASE B(t)", _fmt_score(_safe_float(cur.get("B"))), CYAN),
+        ("T_dead", f"{_safe_float(cur.get('T_dead_min')):.2f}m", AMBER if _safe_float(cur.get("T_dead_min")) < 3 else RED),
+        ("MULT A(t)", f"{_safe_float(cur.get('A')):.2f}x", GREEN if _safe_float(cur.get("A")) >= 3 else AMBER),
+        ("COMBO", f"{_safe_float(cur.get('M_combo')):.2f}x", PURPLE),
+        ("U_eff", f"{_safe_float(cur.get('U_eff_pct')):.1f}%", CYAN),
+    ]
+    kx = 980
+    for lbl, val, col in kpis:
+        draw.rounded_rectangle((kx, 34, kx + 106, 126), radius=10, fill=(9, 15, 28, 255), outline=(42, 62, 98, 255), width=1)
+        draw.text((kx + 10, 44), lbl, fill=TXT_DIM, font=f_kpi_l)
+        draw.text((kx + 10, 74), val, fill=col, font=f_tbl_b)
+        kx += 112
+
+    # ---- PANEL 1: Cumulative Score S(t) Curve ----
+    p1 = (28, 158, W - 28, 560)
+    draw.rounded_rectangle(p1, radius=14, fill=BG_CARD, outline=BORDER, width=2)
+    draw.text((50, 172), "PANEL 1  •  10-MIN CUMULATIVE SCORE  S(t) = A(t) · B(t) · M_combo - 400 · max(0, T_dead - 5)^2", fill=CYAN, font=f_sec)
+
+    # Legend top-right of panel 1
+    leg_items = [
+        ("STEAL", (56, 189, 248, 255)),
+        ("IGNITE", (192, 132, 252, 255)),
+        ("GPS", (34, 211, 238, 255)),
+        ("SURV", (74, 222, 128, 255)),
+        ("SELL", (250, 204, 21, 255)),
+        ("PATCH", (244, 114, 182, 255)),
+        ("DEAD", (248, 113, 113, 255)),
+    ]
+    lx = W - 592
+    for txt, col in leg_items:
+        draw.ellipse((lx, 178, lx + 12, 190), fill=col)
+        draw.text((lx + 17, 175), txt, fill=TXT_DIM, font=f_tag)
+        lx += 80
+
+    px0, py0, px1, py1 = 116, 214, W - 64, 514
+    pw, ph = px1 - px0, py1 - py0
+    draw.rectangle((px0, py0, px1, py1), fill=(8, 13, 24, 255), outline=(30, 45, 74, 255), width=1)
+
+    s_vals = [_safe_float(p.get("S"), 0.0) for p in series] or [0.0]
+    s_min = min(0.0, min(s_vals))
+    s_max = max(100.0, max(s_vals) * 1.12)
+    if s_max - s_min < 1e-3:
+        s_max = s_min + 100.0
+
+    def _sx(t: float) -> int:
+        return int(px0 + _clamp(t / dur_sec, 0.0, 1.0) * pw)
+
+    def _sy(s: float) -> int:
+        return int(py1 - _clamp((s - s_min) / (s_max - s_min), 0.0, 1.0) * ph)
+
+    # Y gridlines
+    for gi in range(5):
+        yv = s_min + (s_max - s_min) * (gi / 4.0)
+        yy = _sy(yv)
+        draw.line((px0, yy, px1, yy), fill=GRID, width=1)
+        draw.text((38, yy - 8), f"{yv:8.0f}", fill=TXT_DIM, font=f_axis)
+
+    # X gridlines (every 60s or dur/6)
+    step_x = 60.0 if dur_sec >= 180 else max(10.0, round(dur_sec / 6.0))
+    tx = 0.0
+    while tx <= dur_sec + 0.1:
+        xx = _sx(tx)
+        draw.line((xx, py0, xx, py1), fill=GRID, width=1)
+        lbl_t = f"{int(tx//60)}:{int(tx%60):02d}"
+        draw.text((xx - 16, py1 + 8), lbl_t, fill=TXT_DIM, font=f_axis)
+        tx += step_x
+
+    # Zero line
+    y_zero = _sy(0.0)
+    draw.line((px0, y_zero, px1, y_zero), fill=(100, 116, 139, 180), width=2)
+
+    # Area fill + glowing curve
+    if len(series) >= 2:
+        pts = [(_sx(_safe_float(p.get("t"))), _sy(_safe_float(p.get("S")))) for p in series]
+        poly = [(pts[0][0], y_zero)] + pts + [(pts[-1][0], y_zero)]
+        draw.polygon(poly, fill=(34, 211, 238, 38))
+        draw.line(pts, fill=(34, 211, 238, 95), width=7)
+        draw.line(pts, fill=CYAN, width=3)
+        # End dot
+        ex, ey = pts[-1]
+        draw.ellipse((ex - 6, ey - 6, ex + 6, ey + 6), fill=GREEN if s_vals[-1] >= 0 else RED, outline=(255, 255, 255, 255), width=2)
+
+    # Milestone markers on Panel 1
+    m_styles = {
+        "car_stolen": ("STEAL", (56, 189, 248, 255)),
+        "ignite_or_seat": ("IGNITE", (192, 132, 252, 255)),
+        "waypoint_set": ("GPS", (34, 211, 238, 255)),
+        "survival_escape": ("SURV", (74, 222, 128, 255)),
+        "car_sold": ("SELL!", (250, 204, 21, 255)),
+        "hotfix_patch": ("PATCH", (244, 114, 182, 255)),
+        "env_reconnect": ("RECONN", (56, 189, 248, 255)),
+        "incident_busted": ("BUSTED", (248, 113, 113, 255)),
+        "incident_respawn": ("RESPAWN", (248, 113, 113, 255)),
+        "incident_wall_pin": ("STALL", (248, 113, 113, 255)),
+        "incident_idle_cutscene": ("IDLE", (248, 113, 113, 255)),
+        "incident_pingpong_stall": ("LOOP", (248, 113, 113, 255)),
+        "incident_no_disp": ("NO_DISP", (248, 113, 113, 255)),
+        "incident_approach_trap": ("TRAP", (248, 113, 113, 255)),
+        "incident_empty_steal": ("AIR_STL", (248, 113, 113, 255)),
+        "incident_tri_leak": ("TRILEAK", (248, 113, 113, 255)),
+    }
+    used_label_x: List[Tuple[int, int]] = []
+    for m in milestones:
+        mt = _safe_float(m.get("t"))
+        ms = _safe_float(m.get("scoreAtEvent"))
+        kind = str(m.get("kind") or "")
+        tag_txt, col = m_styles.get(kind, ("EVT", AMBER))
+        mx, my = _sx(mt), _sy(ms)
+        if kind == "hotfix_patch":
+            # Full-height dashed magenta vertical divider for mid-run SF hot-swap before/after comparison!
+            for dy in range(py0 + 4, py1 - 4, 12):
+                draw.line((mx, dy, mx, min(py1 - 2, dy + 7)), fill=(244, 114, 182, 210), width=2)
+            draw.polygon([(mx, my - 7), (mx + 7, my), (mx, my + 7), (mx - 7, my)], fill=col, outline=(255, 255, 255, 255))
+        else:
+            draw.line((mx, my, mx, py0 + 18), fill=(col[0], col[1], col[2], 95), width=1)
+            draw.ellipse((mx - 6, my - 6, mx + 6, my + 6), fill=col, outline=(7, 11, 20, 255), width=2)
+        # Avoid overlapping marker labels
+        ly = max(py0 + 6, my - 30)
+        for ux, uy in used_label_x:
+            if abs(mx - ux) < 74 and abs(ly - uy) < 22:
+                ly = min(py1 - 24, uy + 22)
+        used_label_x.append((mx, ly))
+        bx0 = max(px0 + 4, min(px1 - 74, mx - 30))
+        draw.rounded_rectangle((bx0, ly, bx0 + 68, ly + 19), radius=4, fill=(10, 16, 30, 230), outline=col, width=1)
+        draw.text((bx0 + 6, ly + 2), tag_txt, fill=col, font=f_tag)
+
+    # ---- PANEL 2: Derivative Momentum Bars dS/dt ----
+    p2 = (28, 578, W - 28, 862)
+    draw.rounded_rectangle(p2, radius=14, fill=BG_CARD, outline=BORDER, width=2)
+    draw.text((50, 592), "PANEL 2  •  DERIVATIVE MOMENTUM BARS  dS/dt  (EMA 0.70/0.30 — Green = Progress / Red = Bleeding)", fill=GREEN, font=f_sec)
+
+    m_px0, m_py0, m_px1, m_py1 = 116, 632, W - 64, 822
+    m_pw, m_ph = m_px1 - m_px0, m_py1 - m_py0
+    draw.rectangle((m_px0, m_py0, m_px1, m_py1), fill=(8, 13, 24, 255), outline=(30, 45, 74, 255), width=1)
+
+    ds_vals = [_safe_float(p.get("dS"), 0.0) for p in series] or [0.0]
+    ds_abs = max(5.0, max(abs(v) for v in ds_vals) * 1.15)
+    m_zero = m_py0 + m_ph // 2
+    draw.line((m_px0, m_zero, m_px1, m_zero), fill=(148, 163, 184, 180), width=1)
+    draw.text((38, m_py0 - 4), f"+{ds_abs:6.1f}/s", fill=GREEN, font=f_axis)
+    draw.text((38, m_zero - 7), "    0.0/s", fill=TXT_DIM, font=f_axis)
+    draw.text((38, m_py1 - 12), f"-{ds_abs:6.1f}/s", fill=RED, font=f_axis)
+
+    if series:
+        bar_w = max(2, int(m_pw / max(len(series), 1)) - 1)
+        for p in series:
+            bx = _sx(_safe_float(p.get("t")))
+            dv = _safe_float(p.get("dS"))
+            bh = int(_clamp(abs(dv) / ds_abs, 0.0, 1.0) * (m_ph / 2.0 - 4))
+            if dv >= 0:
+                draw.rectangle((bx - bar_w // 2, m_zero - bh, bx + max(1, bar_w // 2), m_zero), fill=(34, 197, 94, 210))
+            else:
+                draw.rectangle((bx - bar_w // 2, m_zero, bx + max(1, bar_w // 2), m_zero + bh), fill=(239, 68, 68, 220))
+
+    # Overlay matching dashed vertical PATCH lines onto Panel 2 (dS/dt) for instant before/after momentum comparison!
+    for m in milestones:
+        if str(m.get("kind") or "") == "hotfix_patch":
+            px_m = _sx(_safe_float(m.get("t")))
+            for dy in range(m_py0 + 4, m_py1 - 4, 10):
+                draw.line((px_m, dy, px_m, min(m_py1 - 2, dy + 6)), fill=(244, 114, 182, 200), width=2)
+
+    # ---- PANEL 3: Bottom Split — Left: Epoch Trend | Right: Honest Breakdown Table ----
+    p3l = (28, 880, 960, H - 26)
+    p3r = (978, 880, W - 28, H - 26)
+    draw.rounded_rectangle(p3l, radius=14, fill=BG_CARD, outline=BORDER, width=2)
+    draw.rounded_rectangle(p3r, radius=14, fill=BG_CARD, outline=BORDER, width=2)
+
+    draw.text((50, 896), "PANEL 3A  •  EPOCH TREND  (Slate E01–05 Legacy | Bright E06+ Strict Anti-Cheat)", fill=AMBER, font=f_sec)
+    t_px0, t_py0, t_px1, t_py1 = 104, 938, 932, H - 68
+    t_pw, t_ph = t_px1 - t_px0, t_py1 - t_py0
+    draw.rectangle((t_px0, t_py0, t_px1, t_py1), fill=(8, 13, 24, 255), outline=(30, 45, 74, 255), width=1)
+
+    LEGACY_MAX_EPOCH = 5
+    trend = list(history_entries[-16:])
+    if not trend or trend[-1].get("epochId") != epoch_id:
+        trend.append({"epochId": epoch_id, "finalScore": round(_safe_float(cur.get("S")), 2), "sells": int((live_payload.get("milestoneCounts") or {}).get("car_sold", 0))})
+    strict_scores = [_safe_float(e.get("finalScore"), 0.0) for e in trend if _safe_int(e.get("epochId"), 0) > LEGACY_MAX_EPOCH]
+    all_scores = [_safe_float(e.get("finalScore"), 0.0) for e in trend] or [0.0]
+    scale_scores = strict_scores if strict_scores else all_scores
+    t_min = min(0.0, min(scale_scores))
+    t_max = max(100.0, max(scale_scores) * 1.22)
+    if t_max - t_min < 1e-3:
+        t_max = t_min + 100.0
+    t_zero = int(t_py1 - _clamp((0.0 - t_min) / (t_max - t_min), 0.0, 1.0) * t_ph)
+    draw.line((t_px0, t_zero, t_px1, t_zero), fill=(100, 116, 139, 170), width=1)
+    draw.text((34, t_py0 - 4), f"{t_max:7.0f}", fill=TXT_DIM, font=f_axis)
+    draw.text((34, t_py1 - 12), f"{t_min:7.0f}", fill=TXT_DIM, font=f_axis)
+
+    n_ep = len(trend)
+    slot_w = t_pw / max(n_ep, 1)
+    bar_ew = max(16, min(52, int(slot_w * 0.56)))
+    strict_line_pts: List[Tuple[int, int]] = []
+    boundary_x: Optional[int] = None
+    for idx, ep in enumerate(trend):
+        eid = _safe_int(ep.get("epochId"), idx + 1)
+        is_legacy = eid <= LEGACY_MAX_EPOCH and bool(strict_scores)
+        cx = int(t_px0 + (idx + 0.5) * slot_w)
+        if boundary_x is None and eid > LEGACY_MAX_EPOCH and idx > 0 and _safe_int(trend[idx - 1].get("epochId"), 0) <= LEGACY_MAX_EPOCH:
+            boundary_x = int(t_px0 + idx * slot_w)
+        sc = _safe_float(ep.get("finalScore"), 0.0)
+        sc_clipped = _clamp(sc, t_min, t_max)
+        was_capped = is_legacy and (sc > t_max or sc < t_min)
+        cy = int(t_py1 - _clamp((sc_clipped - t_min) / (t_max - t_min), 0.0, 1.0) * t_ph)
+        if is_legacy:
+            col = (100, 116, 139, 210)
+            fill_col = (71, 85, 105, 115)
+        else:
+            col = GREEN if sc >= 0 else RED
+            fill_col = (col[0], col[1], col[2], 155)
+        y_top, y_bot = min(cy, t_zero), max(cy, t_zero)
+        draw.rounded_rectangle((cx - bar_ew // 2, y_top, cx + bar_ew // 2, max(y_top + 3, y_bot)), radius=4, fill=fill_col, outline=col, width=1)
+        if not is_legacy:
+            strict_line_pts.append((cx, cy))
+        lbl_e = f"E{eid:02d}*" if is_legacy else f"E{eid:02d}"
+        draw.text((cx - 15, t_py1 + 6), lbl_e, fill=(100, 116, 139, 220) if is_legacy else TXT_MAIN, font=f_axis)
+        sc_txt = (f"^{sc/1000.0:.0f}k" if abs(sc) >= 10000 else f"^{sc:.0f}") if was_capped else (f"{sc/1000.0:.1f}k" if abs(sc) >= 10000 else f"{sc:.0f}")
+        draw.text((cx - 20, max(t_py0 + 4, y_top - 17)), sc_txt, fill=(148, 163, 184, 210) if is_legacy else TXT_MAIN, font=f_tag)
+    if boundary_x is not None:
+        for dy in range(t_py0 + 4, t_py1 - 4, 10):
+            draw.line((boundary_x, dy, boundary_x, min(t_py1 - 2, dy + 5)), fill=(34, 211, 238, 220), width=2)
+        bx_pill = min(t_px1 - 150, boundary_x + 6)
+        draw.rounded_rectangle((bx_pill, t_py0 + 5, bx_pill + 144, t_py0 + 25), radius=5, fill=(8, 30, 48, 235), outline=CYAN, width=1)
+        draw.text((bx_pill + 8, t_py0 + 8), "Strict Anti-Cheat ->", fill=CYAN, font=f_tag)
+    if len(strict_line_pts) >= 2:
+        draw.line(strict_line_pts, fill=AMBER, width=3)
+
+    # Panel 3B: Honest Breakdown Table
+    draw.text((1000, 896), "PANEL 3B  •  HONEST EPOCH BREAKDOWN", fill=PURPLE, font=f_sec)
+    mc = live_payload.get("milestoneCounts") or {}
+    rows = [
+        ("Base Value B(t)", f"{_safe_float(cur.get('B')):,.1f} pts", CYAN),
+        ("Survival Mult A(t)", f"{_safe_float(cur.get('A')):.2f}x  (T_dead={_safe_float(cur.get('T_dead_min')):.2f}m)", GREEN if _safe_float(cur.get("A")) >= 3 else RED),
+        ("Combo M_combo", f"{_safe_float(cur.get('M_combo')):.2f}x  (streak={int(cur.get('cleanStreak', 0))})", PURPLE),
+        ("Effective Util U_eff", f"{_safe_float(cur.get('U_eff_pct')):.1f}%  (drv={_safe_float(cur.get('drivingSec')):.0f}s, gps={_safe_float(cur.get('gpsDrivingSec')):.0f}s)", CYAN),
+        ("Milestones", f"Steal:{mc.get('car_stolen',0)}  Ign:{mc.get('ignite_or_seat',0)}  GPS:{mc.get('waypoint_set',0)}  Surv:{mc.get('survival_escape',0)}  SELL:{mc.get('car_sold',0)}", AMBER),
+        ("T_dead: Busted/Wasted", f"{_safe_float(dead_bd.get('busted_wasted')):.1f}s", RED if _safe_float(dead_bd.get("busted_wasted")) > 0 else TXT_DIM),
+        ("T_dead: Wall/Pillar Pin", f"{_safe_float(dead_bd.get('wall_pin')):.1f}s", RED if _safe_float(dead_bd.get("wall_pin")) > 0 else TXT_DIM),
+        ("T_dead: Stationary Stall", f"{_safe_float(dead_bd.get('stationary_stall')):.1f}s", AMBER if _safe_float(dead_bd.get("stationary_stall")) > 0 else TXT_DIM),
+        ("T_dead: Water/Pause/Tri", f"{_safe_float(dead_bd.get('water')):.0f}s / {_safe_float(dead_bd.get('unintended_pause')):.0f}s / {_safe_float(dead_bd.get('tri_leak')):.0f}s", TXT_DIM),
+        ("Clips Recorded", f"{len(live_payload.get('clips') or [])} bounded 0%-HUD chunks", TXT_MAIN),
+        ("Top Failure Cause", f"{cur.get('topFailureCause', 'none')}", RED if "none" not in str(cur.get("topFailureCause", "")) else GREEN),
+    ]
+    ry = 938
+    for k_lbl, v_txt, v_col in rows:
+        draw.line((1000, ry + 29, W - 48, ry + 29), fill=(26, 38, 62, 220), width=1)
+        draw.text((1004, ry + 4), k_lbl, fill=TXT_DIM, font=f_tbl)
+        draw.text((1280, ry + 4), v_txt[:42], fill=v_col, font=f_tbl_b)
+        ry += 31
+
+    img.save(output_path, format="PNG", optimize=True)
+    return output_path
+
+
+# ==============================================================================
+# Live Runner (:8766 orchestration + bounded 60Hz 0%-HUD clip rotation)
+# ==============================================================================
+
+def _ensure_100pct_sf_and_main_loop(base_url: str, hotload_manifest: bool = True) -> Dict[str, Any]:
+    report: Dict[str, Any] = {"ok": True, "steps": []}
+
+    # 1. Ensure autoStartMinimalFSM + defaultMinimalFSMEntrySkill = main_loop
+    st, res = _http_json(
+        f"{base_url}/api/v3/config",
+        method="POST",
+        body={"autoStartMinimalFSM": True, "defaultMinimalFSMEntrySkill": "main_loop"},
+        timeout=3.0,
+    )
+    report["steps"].append({"step": "config", "status": st, "ok": bool(res.get("ok"))})
+
+    # 2. Merge & enforce 100% SF overrides (takeoverActConf=1.01, takeoverOodConf=1.01)
+    st_get, cur_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="GET", timeout=3.0)
+    ov_body: Dict[str, Any] = {}
+    if st_get == 200 and isinstance(cur_ov, dict):
+        ov_body = {k: v for k, v in cur_ov.items() if k not in ("ok", "minimalFSM")}
+    node_params = ov_body.setdefault("nodeParams", {})
+    if isinstance(node_params, dict):
+        for k in ("opt_a_toggle_shield", "opt_a_driving_shield"):
+            sub = node_params.setdefault(k, {})
+            if isinstance(sub, dict):
+                sub["takeoverActConf"] = 1.01
+                sub["takeoverOodConf"] = 1.01
+    st_post, res_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="POST", body=ov_body, timeout=3.0)
+    report["steps"].append({"step": "overrides_100pct_sf", "status": st_post, "ok": bool(res_ov.get("ok"))})
+
+    # 3. Optional hot-load from config/fsm/fsm_bundle_manifest.json if present
+    if hotload_manifest and BUNDLE_MANIFEST_PATH.exists():
+        manifest = _load_json_safe(BUNDLE_MANIFEST_PATH, {})
+        if isinstance(manifest, dict):
+            req_body = manifest.get("hotReloadRequestBody")
+            if isinstance(req_body, dict) and isinstance(req_body.get("scriptPaths"), list) and req_body["scriptPaths"]:
+                st_ld, res_ld = _http_json(
+                    f"{base_url}/api/v3/fsm/load",
+                    method="POST",
+                    body=req_body,
+                    timeout=4.0,
+                )
+                report["steps"].append({"step": "hotload_manifest", "status": st_ld, "ok": bool(res_ld.get("ok")), "scripts": len(req_body["scriptPaths"])})
+            elif isinstance(manifest.get("scriptPaths"), list) and manifest["scriptPaths"]:
+                entry_skill = str(manifest.get("entrySkill") or "main_loop")
+                st_ld, res_ld = _http_json(
+                    f"{base_url}/api/v3/fsm/load",
+                    method="POST",
+                    body={"entrySkill": entry_skill, "scriptPaths": manifest["scriptPaths"], "active": True, "dryRun": False},
+                    timeout=4.0,
+                )
+                report["steps"].append({"step": "hotload_manifest", "status": st_ld, "ok": bool(res_ld.get("ok")), "scripts": len(manifest["scriptPaths"])})
+
+    return report
+
+
+def _next_epoch_id(history_path: Path) -> int:
+    hist = _load_json_safe(history_path, [])
+    if isinstance(hist, dict):
+        hist = hist.get("epochs") or []
+    if not isinstance(hist, list) or not hist:
+        return 1
+    return max(_safe_int(e.get("epochId"), 0) for e in hist if isinstance(e, dict)) + 1
+
+
+def _load_history_list(history_path: Path) -> List[Dict[str, Any]]:
+    raw = _load_json_safe(history_path, [])
+    if isinstance(raw, dict):
+        raw = raw.get("epochs") or []
+    return [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+
+
+def _attempt_chiaki_reconnect(base_url: str, reason: str = "disconnected") -> Dict[str, Any]:
+    """Overnight self-healing: disconnect -> 2s -> connect to recover dropped PS5 Remote Play cleanly."""
+    t0 = time.monotonic()
+    st_d, _ = _http_json(f"{base_url}/api/action", method="POST", body={"action": "disconnect"}, timeout=4.0)
+    time.sleep(2.0)
+    st_c, _ = _http_json(f"{base_url}/api/action", method="POST", body={"action": "connect"}, timeout=5.0)
+    reconnected = False
+    for _ in range(10):
+        time.sleep(0.6)
+        st_s, v3 = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        if st_s == 200 and bool(v3.get("connected", False)):
+            reconnected = True
+            break
+    return {
+        "ok": reconnected,
+        "connected": reconnected,
+        "reason": reason,
+        "disconnectStatus": st_d,
+        "connectStatus": st_c,
+        "elapsedSec": round(time.monotonic() - t0, 2),
+    }
+
+
+def _safe_exit_pause_menu_if_needed(base_url: str, max_taps: int = 3) -> Dict[str, Any]:
+    """Overnight safeguard: safely exit accidental Pause/Map menu via circle tap before epoch start (NEVER touches Save!)."""
+    taps = 0
+    for _ in range(max_taps):
+        st, v3 = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+        if st != 200 or not v3.get("connected", False):
+            return {"checked": True, "taps": taps, "state": "disconnected"}
+        s1 = str(v3.get("s1State") or "").lower()
+        active = [str(x).lower() for x in (v3.get("s1ActiveStates") or [])]
+        if s1 not in ("menu", "map") and "is_menu" not in active and "is_map" not in active:
+            return {"checked": True, "taps": taps, "state": s1 or "clear"}
+        # Safe circle back tap only — NEVER cross/confirm so 儲存遊戲 can never be touched!
+        _http_json(
+            f"{base_url}/api/control",
+            method="POST",
+            body={"buttons": ["circle"], "duration": 0.14},
+            timeout=2.5,
+        )
+        taps += 1
+        time.sleep(0.85)
+    return {"checked": True, "taps": taps, "state": "menu_persisted"}
+
+
+def run_live_epoch(args: argparse.Namespace) -> int:
+    base_url = args.base_url.rstrip("/")
+    epoch_id = args.epoch_id if args.epoch_id > 0 else _next_epoch_id(HISTORY_JSON_PATH)
+    duration_sec = int(args.duration_sec)
+    clip_chunk_sec = max(15, min(90, int(args.clip_chunk_sec)))
+
+    if args.load_ai_slot is not None:
+        if not (2 <= args.load_ai_slot <= 6):
+            print(f"[ERROR] Forbidden save slot {args.load_ai_slot}! Only read-only AI Slots 2..6 allowed.", file=sys.stderr)
+            return 2
+        st_slot, res_slot = _http_json(
+            f"{base_url}/api/v3/fixture/load_ai_slot",
+            method="POST",
+            body={"slot": int(args.load_ai_slot)},
+            timeout=10.0,
+        )
+        print(f"[epoch {epoch_id}] load_ai_slot({args.load_ai_slot}) -> HTTP {st_slot} ok={res_slot.get('ok')}")
+
+    engine = EpochScoreEngine(epoch_id=epoch_id, duration_sec=duration_sec)
+    stop_flag = {"stop": False}
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_flag["stop"] = True
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    clip_active = False
+    clip_chunk_idx = 0
+    clip_started_monotonic = 0.0
+
+    def _start_clip_chunk(reason_tag: str) -> None:
+        nonlocal clip_active, clip_chunk_idx, clip_started_monotonic
+        if args.no_clips:
+            return
+        clip_chunk_idx += 1
+        label = f"epoch{epoch_id:02d}_c{clip_chunk_idx:02d}_{reason_tag}"
+        st_c, res_c = _http_json(
+            f"{base_url}/api/v3/clip/record",
+            method="POST",
+            body={
+                "durationSec": float(clip_chunk_sec),
+                "fps": 60,
+                "label": label,
+                "sampleMode": "epoch",
+                "stepMode": False,
+            },
+            timeout=4.0,
+        )
+        if st_c == 200 and res_c.get("ok"):
+            clip_active = True
+            clip_started_monotonic = time.monotonic()
+            engine.clips.append(
+                {
+                    "chunk": clip_chunk_idx,
+                    "label": label,
+                    "clipPath": str(res_c.get("clipPath") or ""),
+                    "startedSec": round(engine.elapsed_sec, 1),
+                    "reason": reason_tag,
+                }
+            )
+
+    def _stop_clip_chunk() -> None:
+        nonlocal clip_active
+        if args.no_clips:
+            return
+        st_s, res_s = _http_json(f"{base_url}/api/v3/clip/stop", method="POST", body={}, timeout=5.0)
+        clip_active = False
+        if st_s == 200 and engine.clips and res_s.get("clipPath"):
+            engine.clips[-1]["clipPath"] = str(res_s.get("clipPath") or engine.clips[-1].get("clipPath", ""))
+            engine.clips[-1]["durationSec"] = _safe_float(res_s.get("durationSec"), 0.0)
+            engine.clips[-1]["frameCount"] = _safe_int(res_s.get("frameCount"), 0)
+
+    print(f"[epoch {epoch_id:02d}] Configuring 100% SF + main_loop on {base_url} ...")
+    setup_rep = _ensure_100pct_sf_and_main_loop(base_url, hotload_manifest=(not args.no_hotload))
+    print(f"[epoch {epoch_id:02d}] Setup: {json.dumps(setup_rep)}")
+
+    # Pre-start Chiaki self-healing: if connected == false at launch, auto disconnect -> 2s -> connect!
+    st_pre, v3_pre = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+    if st_pre == 200 and v3_pre.get("connected") is False:
+        rc_pre = _attempt_chiaki_reconnect(base_url, reason="pre_start_disconnected")
+        print(f"[epoch {epoch_id:02d}] Pre-start Chiaki RECONN: {json.dumps(rc_pre)}")
+        engine.record_reconnect_event(detail=f"pre_start ok={rc_pre.get('connected')}")
+
+    # Overnight safeguard: exit Pause Menu safely via circle tap if currently paused
+    pause_rep = _safe_exit_pause_menu_if_needed(base_url)
+    print(f"[epoch {epoch_id:02d}] Pre-start pause check: {json.dumps(pause_rep)}")
+
+    # Ensure clean stop of any lingering clip before starting
+    if not args.no_clips:
+        _http_json(f"{base_url}/api/v3/clip/stop", method="POST", body={}, timeout=3.0)
+
+    t_start = time.monotonic()
+    last_tick = t_start
+    last_milestone_count = 0
+    odometer = MinimapOdometer()
+    last_odom_poll_t = -999.0
+    latest_minimap_diff: Optional[float] = None
+    disconn_cont_sec = 0.0
+    last_reconn_monotonic = -999.0
+
+    try:
+        # Start AI inside rock-solid try/finally so AI & clip ALWAYS stop on exit!
+        st_ai, res_ai = _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=5.0)
+        print(f"[epoch {epoch_id:02d}] start_ai -> HTTP {st_ai} ok={res_ai.get('ok')}")
+        _start_clip_chunk("start")
+
+        while not stop_flag["stop"]:
+            now = time.monotonic()
+            elapsed = now - t_start
+            if elapsed >= duration_sec:
+                break
+
+            dt = max(0.5, now - last_tick)
+            last_tick = now
+
+            st_v3, v3_data = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+            st_fsm, fsm_data = _http_json(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
+            if st_v3 != 200:
+                v3_data = {"ok": False, "s1State": "unknown", "motionEma": 0.0}
+            if st_fsm != 200:
+                fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
+
+            # Automatic Chiaki Self-Healing: if connected == false persists >= 10s mid-run (30s cooldown) -> disconnect -> 2s -> connect!
+            if st_v3 == 200 and v3_data.get("connected") is False:
+                disconn_cont_sec += dt
+                if disconn_cont_sec >= 10.0 and (now - last_reconn_monotonic) >= 30.0:
+                    last_reconn_monotonic = now
+                    rc = _attempt_chiaki_reconnect(base_url, reason=f"mid_run_disconnect_{disconn_cont_sec:.0f}s")
+                    print(f"[epoch {epoch_id:02d}] Mid-run Chiaki RECONN: {json.dumps(rc)}")
+                    engine.record_reconnect_event(detail=f"mid_run ok={rc.get('connected')} {rc.get('elapsedSec')}s")
+                    if rc.get("connected"):
+                        disconn_cont_sec = 0.0
+                        # Ensure AI resumes seamlessly if reconnect paused it
+                        _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
+                        st_v3, v3_data = _http_json(f"{base_url}/api/v3/status", method="GET", timeout=2.0)
+                        st_fsm, fsm_data = _http_json(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
+                        if st_v3 != 200:
+                            v3_data = {"ok": False, "s1State": "unknown", "motionEma": 0.0}
+                        if st_fsm != 200:
+                            fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
+            elif st_v3 == 200 and v3_data.get("connected") is True:
+                disconn_cont_sec = 0.0
+
+            # Sample traffic-immune bottom-left minimap odometer every 2.0s from :8766/api/frame.jpg
+            if v3_data.get("connected") is False or v3_data.get("ok") is False:
+                odometer.reset()
+                latest_minimap_diff = None
+            elif (now - last_odom_poll_t) >= 2.0:
+                last_odom_poll_t = now
+                polled_diff = odometer.poll_url(f"{base_url}/api/frame.jpg", timeout=1.0)
+                if polled_diff is not None:
+                    latest_minimap_diff = polled_diff
+                elif odometer.last_diff is not None and (now - odometer.last_sample_ts) <= 6.0:
+                    latest_minimap_diff = odometer.last_diff
+                else:
+                    latest_minimap_diff = None
+
+            sample = engine.step(
+                v3_data,
+                fsm_data,
+                dt_sec=1.0 if engine._tick_count == 0 else dt,
+                minimap_diff=latest_minimap_diff,
+            )
+            _atomic_write_json(LIVE_JSON_PATH, engine.to_live_payload())
+
+            # Rotate bounded 60Hz clip chunk on chunk expiry, major milestone, or failure incident
+            if not args.no_clips:
+                chunk_age = time.monotonic() - clip_started_monotonic
+                new_major = False
+                rot_reason = "rotate"
+                if len(engine.milestones) > last_milestone_count:
+                    newest = engine.milestones[-1]
+                    last_milestone_count = len(engine.milestones)
+                    if newest.get("kind") in ("car_sold", "waypoint_set", "incident_busted", "incident_wall_pin", "incident_tri_leak"):
+                        new_major = True
+                        rot_reason = str(newest.get("kind") or "event")
+                if (chunk_age >= clip_chunk_sec - 2.0) or (new_major and chunk_age >= 8.0):
+                    _stop_clip_chunk()
+                    if (duration_sec - (time.monotonic() - t_start)) >= 8.0:
+                        _start_clip_chunk(rot_reason)
+
+            # Sleep to maintain clean 1.0 Hz cadence
+            next_due = t_start + engine._tick_count * 1.0
+            sleep_s = next_due - time.monotonic()
+            if sleep_s > 0.02:
+                time.sleep(min(sleep_s, 1.0))
+    finally:
+        # Rock-solid cleanup: ALWAYS stop clip recorder + set aiRunning: false on exit!
+        try:
+            _stop_clip_chunk()
+        except Exception as exc:
+            print(f"[epoch {epoch_id:02d}] clip stop error: {exc}", file=sys.stderr)
+        try:
+            st_stop, res_stop = _http_json(f"{base_url}/api/action", method="POST", body={"action": "stop_ai"}, timeout=5.0)
+            print(f"[epoch {epoch_id:02d}] stop_ai -> HTTP {st_stop} ok={res_stop.get('ok')}")
+        except Exception as exc:
+            print(f"[epoch {epoch_id:02d}] stop_ai error: {exc}", file=sys.stderr)
+
+    engine.phase = "COMPLETED"
+    live_payload = engine.to_live_payload()
+    _atomic_write_json(LIVE_JSON_PATH, live_payload)
+
+    history = _load_history_list(HISTORY_JSON_PATH)
+    stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M")
+    chart_path = CHARTS_DIR / f"epoch_{epoch_id:02d}_{stamp}.png"
+    render_epoch_chart_png(live_payload, history, chart_path)
+
+    entry = engine.to_history_entry(chart_path=chart_path)
+    history.append(entry)
+    _atomic_write_json(HISTORY_JSON_PATH, history)
+
+    print(
+        f"[epoch {epoch_id:02d}] COMPLETE | Final S={entry['finalScore']:.1f} | Peak={entry['peakScore']:.1f} "
+        f"| B={entry['B']:.1f} | T_dead={entry['T_dead_min']:.2f}m | A={entry['A']:.2f} "
+        f"| U_eff={entry['U_eff_pct']:.1f}% | Sells={entry['sells']} | Chart={chart_path}"
+    )
+    return 0
+
+
+# ==============================================================================
+# Self-Test (Synthetic 60s Run + PNG Rendering + Strict JSON allow_nan=False)
+# ==============================================================================
+
+def run_self_test(save_chart_path: Optional[str] = None) -> int:
+    eng = EpochScoreEngine(epoch_id=1, duration_sec=60, started_at_iso="2026-12-25T18:55:00+08:00")
+    step_counter = 100
+    transitions: List[Dict[str, Any]] = []
+
+    for sec in range(1, 61):
+        step_counter += 60
+        v3: Dict[str, Any] = {
+            "ok": True,
+            "connected": True,
+            "aiRunning": True,
+            "fullSFTakeover": True,
+            "s1State": "on_foot",
+            "s1ActiveStates": ["is_on_foot"],
+            "motionEma": 1.2,
+            "egoSpeed": 0.0,
+            "rawFrameDiff": 8.0,
+            "gpsDetected": False,
+            "waypointConfirmed": False,
+            "engineRunning": False,
+            "v3LiveOCRSample": [],
+            "liveScore": 72.0,
+        }
+        fsm: Dict[str, Any] = {
+            "ok": True,
+            "active": True,
+            "fullSFTakeover": True,
+            "stepCount": step_counter,
+            "activeCallStack": ["main_loop", "steal_and_sell_car"],
+            "lastTag": "pos:search",
+            "guardFlags": {},
+            "recentTransitions": list(transitions),
+            "lastAction": {"r2": 0.0, "l2": 0.0},
+        }
+
+        if 1 <= sec <= 6:
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "lock_and_approach_target"]
+            fsm["lastTag"] = "sf:lock_and_approach"
+        elif 7 <= sec <= 10:
+            v3["s1State"] = "in_vehicle"
+            v3["s1ActiveStates"] = ["is_in_vehicle"]
+            v3["motionEma"] = 0.6
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "k3_hotwire"]
+            fsm["lastTag"] = "sf:k3_hotwire"
+            if sec == 10:
+                transitions.append({"step": step_counter, "type": "return", "from": "k3_hotwire", "to": "steal_and_sell_car", "callee": "k3_hotwire", "reason": "ok:ignited"})
+                fsm["recentTransitions"] = list(transitions)
+        elif 11 <= sec <= 14:
+            v3["s1State"] = "in_vehicle"
+            v3["s1ActiveStates"] = ["is_in_vehicle"]
+            v3["engineRunning"] = True
+            v3["motionEma"] = 0.2
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "set_paynspray_waypoint"]
+            fsm["lastTag"] = "sf:set_paynspray_waypoint"
+            if sec == 14:
+                v3["gpsDetected"] = True
+                v3["waypointConfirmed"] = True
+                transitions.append({"step": step_counter, "type": "return", "from": "set_paynspray_waypoint", "to": "steal_and_sell_car", "callee": "set_paynspray_waypoint", "reason": "ok:waypoint_locked"})
+                fsm["recentTransitions"] = list(transitions)
+        elif 15 <= sec <= 28:
+            # Active GPS corridor driving
+            v3["s1State"] = "in_vehicle"
+            v3["s1ActiveStates"] = ["is_in_vehicle"]
+            v3["engineRunning"] = True
+            v3["gpsDetected"] = True
+            v3["motionEma"] = 3.6
+            v3["egoSpeed"] = 0.72
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"]
+            fsm["lastTag"] = "sf:corridor_drive"
+            fsm["lastAction"] = {"r2": 0.65, "l2": 0.0}
+        elif 29 <= sec <= 42:
+            # 14s wall-pin stall -> triggers T_dead after 10s & combo reset + negative dS/dt
+            v3["s1State"] = "in_vehicle"
+            v3["s1ActiveStates"] = ["is_in_vehicle"]
+            v3["engineRunning"] = True
+            v3["gpsDetected"] = True
+            v3["motionEma"] = 0.08
+            v3["egoSpeed"] = 0.01
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"]
+            fsm["lastTag"] = "sf:wall_pin"
+            fsm["lastAction"] = {"r2": 0.55, "l2": 0.0}
+        elif 43 <= sec <= 46:
+            # Survival SF escape!
+            v3["s1State"] = "in_vehicle"
+            v3["s1ActiveStates"] = ["is_in_vehicle"]
+            v3["engineRunning"] = True
+            v3["gpsDetected"] = True
+            v3["motionEma"] = 1.8 if sec >= 45 else 0.7
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "ego_stuck_rev"]
+            fsm["lastTag"] = "sf:ego_stuck_rev"
+        elif 47 <= sec <= 54:
+            # Final GPS drive into Pay 'n' Spray
+            v3["s1State"] = "in_vehicle"
+            v3["s1ActiveStates"] = ["is_in_vehicle"]
+            v3["engineRunning"] = True
+            v3["gpsDetected"] = True
+            v3["motionEma"] = 3.2
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"]
+            fsm["lastTag"] = "sf:corridor_drive"
+        elif 55 <= sec <= 57:
+            # Sell Car Menu
+            v3["s1State"] = "menu"
+            v3["s1ActiveStates"] = ["is_menu"]
+            v3["motionEma"] = 0.0
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car", "sell_car_menu"]
+            fsm["lastTag"] = "sf:sell_car_menu"
+            if sec == 57:
+                transitions.append({"step": step_counter, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+                fsm["recentTransitions"] = list(transitions)
+        else:
+            # Exited to on-foot cleanly -> CAR SOLD! (GPS clears on sale)
+            v3["s1State"] = "on_foot"
+            v3["s1ActiveStates"] = ["is_on_foot"]
+            v3["gpsDetected"] = False
+            v3["motionEma"] = 1.4
+            fsm["activeCallStack"] = ["main_loop", "steal_and_sell_car"]
+            fsm["lastTag"] = "pos:post_sell_foot"
+
+        eng.step(v3, fsm, dt_sec=1.0)
+
+    eng.phase = "COMPLETED"
+    payload = eng.to_live_payload()
+
+    # Strict assertions
+    assert len(payload["series"]) == 60, f"Expected 60 samples, got {len(payload['series'])}"
+    assert payload["milestoneCounts"]["car_stolen"] == 1, f"Expected 1 steal: {payload['milestoneCounts']}"
+    assert payload["milestoneCounts"]["ignite_or_seat"] == 1, f"Expected 1 ignite: {payload['milestoneCounts']}"
+    assert payload["milestoneCounts"]["waypoint_set"] == 1, f"Expected 1 gps: {payload['milestoneCounts']}"
+    assert payload["milestoneCounts"]["survival_escape"] == 1, f"Expected 1 survival: {payload['milestoneCounts']}"
+    assert payload["milestoneCounts"]["car_sold"] == 1, f"Expected 1 sell: {payload['milestoneCounts']}"
+    assert payload["current"]["M_combo"] == 1.25, f"Expected M_combo=1.25 (ONLY from 1 real sell), got {payload['current']['M_combo']}"
+    assert payload["deadBreakdownSec"]["wall_pin"] >= 3.0, f"Expected wall_pin T_dead > 0: {payload['deadBreakdownSec']}"
+    assert payload["current"]["B"] > 3500.0, f"Expected monotonic B > 3500, got {payload['current']['B']}"
+    assert payload["current"]["S"] > 10000.0, f"Expected positive high final S, got {payload['current']['S']}"
+    # Check dead-wall tick caused negative dS_raw at stall threshold
+    stall_ds = [p["dS_raw"] for p in payload["series"] if p["deadCause"] == "wall_pin"]
+    assert stall_ds and min(stall_ds) < 0.0, f"Expected negative dS_raw during wall_pin, got {stall_ds}"
+
+    # Anti-inflation + Idle-Cutscene Zero-Cheat Audit (Sells=0 garage-loop stress test)
+    eng2 = EpochScoreEngine(epoch_id=2, duration_sec=120, started_at_iso="2026-12-25T19:15:00+08:00")
+    tr2: List[Dict[str, Any]] = []
+    sc2 = 200
+    for sec in range(1, 106):
+        sc2 += 60
+        v3_2 = {
+            "ok": True, "connected": True, "aiRunning": True, "fullSFTakeover": True,
+            "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"],
+            "motionEma": 0.8, "egoSpeed": 0.1, "rawFrameDiff": 5.0,
+            "gpsDetected": True, "waypointConfirmed": True, "engineRunning": True,
+            "v3LiveOCRSample": [], "liveScore": 50.0,
+        }
+        fsm_2 = {
+            "ok": True, "active": True, "fullSFTakeover": True, "stepCount": sc2,
+            "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"],
+            "lastTag": "sf:garage_loop", "guardFlags": {}, "recentTransitions": list(tr2),
+            "lastAction": {"r2": 0.4, "l2": 0.0},
+        }
+        # Repeated fake steal/ignite/gps returns across 90s without selling or >=25s on-foot walking
+        if sec in (5, 35, 65):
+            tr2.append({"step": sc2, "type": "return", "from": "steal_car", "to": "steal_and_sell_car", "callee": "steal_car", "reason": "ok"})
+            tr2.append({"step": sc2 + 1, "type": "return", "from": "k3_hotwire", "to": "steal_and_sell_car", "callee": "k3_hotwire", "reason": "ok"})
+            tr2.append({"step": sc2 + 2, "type": "return", "from": "set_paynspray_waypoint", "to": "steal_and_sell_car", "callee": "set_paynspray_waypoint", "reason": "ok"})
+            fsm_2["recentTransitions"] = list(tr2)
+        # 3x survival escapes with motion>=1.5 for 3s each -> MUST cap at 2x per cycle!
+        if sec in (10, 40, 70):
+            fsm_2["activeCallStack"] = ["main_loop", "steal_and_sell_car", "ego_stuck_rev"]
+            fsm_2["lastTag"] = "sf:ego_stuck_rev"
+            v3_2["motionEma"] = 0.6
+        elif sec in (11, 12, 13, 41, 42, 43, 71, 72, 73):
+            v3_2["motionEma"] = 1.8
+        # 9s idle cutscene camera (sec 95..103) -> MUST add >= 4s to stationary_stall T_dead!
+        if 95 <= sec <= 103:
+            v3_2["s1State"] = "cutscene"
+            v3_2["s1ActiveStates"] = ["is_cutscene"]
+            v3_2["motionEma"] = 2.0  # cinematic camera pan must NOT earn driving points!
+        eng2.step(v3_2, fsm_2, dt_sec=1.0)
+    p2 = eng2.to_live_payload()
+    assert p2["milestoneCounts"]["car_stolen"] == 1, f"Unsold steal must cap at 1: {p2['milestoneCounts']}"
+    assert p2["milestoneCounts"]["ignite_or_seat"] == 1, f"Unsold ignite must cap at 1: {p2['milestoneCounts']}"
+    assert p2["milestoneCounts"]["waypoint_set"] == 1, f"Unsold gps must cap at 1: {p2['milestoneCounts']}"
+    assert p2["milestoneCounts"]["survival_escape"] == 2, f"Unsold survival must cap at 2: {p2['milestoneCounts']}"
+    assert p2["milestoneCounts"]["car_sold"] == 0, f"Expected 0 sells: {p2['milestoneCounts']}"
+    assert p2["current"]["M_combo"] == 1.0, f"Sells=0 must keep M_combo==1.0, got {p2['current']['M_combo']}"
+    assert p2["deadBreakdownSec"]["stationary_stall"] >= 4.0, f"Idle cutscene >5s must hit stationary_stall: {p2['deadBreakdownSec']}"
+    assert p2["current"]["B"] < 2500.0, f"Sells=0 B(t) must stay honest (<2500), got {p2['current']['B']}"
+
+    # Pit Stop 2 Audit: (a) 20s rolling ping-pong stall (reverse twitch every 2s never hits 10s cont wall-pin)
+    #                   (b) legitimate waypoint menu <25s = 0 pause penalty; >25s = penalized; non-mission >5s = penalized
+    eng3 = EpochScoreEngine(epoch_id=3, duration_sec=90, started_at_iso="2026-12-25T19:30:00+08:00")
+    sc3 = 300
+    for sec in range(1, 29):
+        sc3 += 60
+        # Every 3rd tick brief motion=0.55 twitch (resets 10s wall-pin!), rest motion=0.10 -> 20s median == 0.10 < 0.40!
+        mot = 0.55 if (sec % 3 == 0) else 0.10
+        eng3.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": mot, "engineRunning": True, "gpsDetected": False},
+            {"ok": True, "active": True, "stepCount": sc3, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "sf:ego_stuck_rev", "lastAction": {"r2": 0.4, "l2": 0.0}},
+            dt_sec=1.0,
+        )
+    assert eng3.dead_breakdown_sec["stationary_stall"] >= 7.0, f"20s ping-pong loop must hit stationary_stall: {eng3.dead_breakdown_sec}"
+    # Legitimate 20s waypoint menu -> 0 unintended_pause
+    for sec in range(29, 49):
+        sc3 += 60
+        eng3.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "map", "s1ActiveStates": ["is_map"], "motionEma": 0.0},
+            {"ok": True, "active": True, "stepCount": sc3, "activeCallStack": ["main_loop", "steal_and_sell_car", "set_paynspray_waypoint"], "lastTag": "sf:set_paynspray_waypoint"},
+            dt_sec=1.0,
+        )
+    assert eng3.dead_breakdown_sec["unintended_pause"] == 0.0, f"Legit 20s waypoint menu must NOT incur unintended_pause: {eng3.dead_breakdown_sec}"
+    # Waypoint menu continuing past 25s (sec 49..58 -> 30s total -> >=5s over 25s)
+    for sec in range(49, 59):
+        sc3 += 60
+        eng3.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "map", "s1ActiveStates": ["is_map"], "motionEma": 0.0},
+            {"ok": True, "active": True, "stepCount": sc3, "activeCallStack": ["main_loop", "steal_and_sell_car", "set_paynspray_waypoint"], "lastTag": "sf:set_paynspray_waypoint"},
+            dt_sec=1.0,
+        )
+    assert eng3.dead_breakdown_sec["unintended_pause"] >= 4.0, f"Stuck >25s waypoint menu must incur unintended_pause: {eng3.dead_breakdown_sec}"
+
+    # Pit Stop 3 Audit: Traffic-immune physical MinimapOdometer (JPEG crop + parked-in-traffic NO_DISP check!)
+    from PIL import Image, ImageDraw
+    def _make_frame_jpeg(road_bright: int, map_shift: int) -> bytes:
+        im = Image.new("RGB", (320, 180), (road_bright, road_bright, road_bright))
+        dr = ImageDraw.Draw(im)
+        # Draw bottom-left minimap pattern inside [x:0.03..0.21, y:0.78..0.94] -> x=9..67, y=140..169
+        dr.rectangle((9, 140, 67, 169), fill=(25, 35, 45))
+        for gx in range(12, 66, 10):
+            dr.line(((gx + map_shift) % 58 + 9, 140, (gx + map_shift) % 58 + 9, 169), fill=(210, 220, 230), width=2)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    odom = MinimapOdometer()
+    assert odom.feed_jpeg(_make_frame_jpeg(40, 0), now_ts=0.0) is None  # first frame primes reference
+    # Massive passing truck changes upper road brightness 40 -> 240 while minimap stays static!
+    diff_traffic_only = odom.feed_jpeg(_make_frame_jpeg(240, 0), now_ts=2.0)
+    assert diff_traffic_only is not None and diff_traffic_only < 0.8, f"Passing traffic must NOT move minimapDiff: {diff_traffic_only}"
+    # Actual vehicle movement shifts minimap streets by 4px!
+    diff_real_move = odom.feed_jpeg(_make_frame_jpeg(240, 4), now_ts=4.0)
+    assert diff_real_move is not None and diff_real_move >= 5.0, f"Real car displacement must raise minimapDiff >= 5: {diff_real_move}"
+
+    eng4 = EpochScoreEngine(epoch_id=4, duration_sec=60, started_at_iso="2026-12-25T19:45:00+08:00")
+    sc4 = 400
+    # 25s parked in minivan while passing cars spike motionEma=3.2 (minimapDiff=0.2 < 1.0!) -> 0 driving B, >=10s NO_DISP!
+    for sec in range(1, 26):
+        sc4 += 60
+        eng4.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.2, "engineRunning": True, "gpsDetected": True},
+            {"ok": True, "active": True, "stepCount": sc4, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "lastAction": {"r2": 0.57, "l2": 0.0}},
+            dt_sec=1.0,
+            minimap_diff=0.22,
+        )
+    assert eng4.driving_sec == 0.0, f"Parked-in-traffic must earn 0.0s drivingSec: {eng4.driving_sec}"
+    assert eng4.dead_breakdown_sec["stationary_stall"] >= 10.0, f"Parked >=15s with minimapDiff<1.0 must charge NO_DISP stationary_stall: {eng4.dead_breakdown_sec}"
+    b_before_move = eng4.B
+    # 10s real displacement (minimapDiff=4.8 >= 1.2) -> earns real driving credit & resets NO_DISP!
+    for sec in range(26, 36):
+        sc4 += 60
+        eng4.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.2, "engineRunning": True, "gpsDetected": True},
+            {"ok": True, "active": True, "stepCount": sc4, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "lastAction": {"r2": 0.65, "l2": 0.0}},
+            dt_sec=1.0,
+            minimap_diff=4.8,
+        )
+    assert eng4.driving_sec == 10.0 and eng4.B > b_before_move + 25.0, f"Real minimap displacement must accrue driving B: drv={eng4.driving_sec} dB={eng4.B - b_before_move}"
+
+    # Pit Stop 4 Audit: waypoint_set MUST NOT re-arm on >=25s on-foot walk alone (only on car_sold or fresh car_stolen!)
+    eng5 = EpochScoreEngine(epoch_id=5, duration_sec=90, started_at_iso="2026-12-25T20:00:00+08:00")
+    sc5 = 500
+    # 3s in vehicle with GPS -> awards 1st waypoint_set
+    for sec in range(1, 4):
+        sc5 += 60
+        eng5.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 2.5, "engineRunning": True, "gpsDetected": True, "waypointConfirmed": True},
+            {"ok": True, "active": True, "stepCount": sc5, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0,
+            minimap_diff=4.0,
+        )
+    assert eng5.milestone_counts["waypoint_set"] == 1
+    # 28s genuine on-foot walk with NO car_stolen and NO car_sold -> followed by GPS blip 35s later MUST NOT re-award waypoint_set!
+    for sec in range(4, 38):
+        sc5 += 60
+        eng5.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.2, "gpsDetected": False},
+            {"ok": True, "active": True, "stepCount": sc5, "activeCallStack": ["main_loop", "steal_and_sell_car", "lock_and_approach_target"], "lastTag": "sf:lock_and_approach"},
+            dt_sec=1.0,
+        )
+    for sec in range(38, 42):
+        sc5 += 60
+        eng5.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.2, "gpsDetected": True, "waypointConfirmed": True},
+            {"ok": True, "active": True, "stepCount": sc5, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:search"},
+            dt_sec=1.0,
+        )
+    assert eng5.milestone_counts["waypoint_set"] == 1, f"GPS must NOT double-award without fresh car_stolen/car_sold: {eng5.milestone_counts}"
+    # Now steal a fresh car (>=4s in_vehicle + >=3s GPS) -> waypoint_set cleanly re-arms and awards 2nd GPS lock!
+    for sec in range(42, 49):
+        sc5 += 60
+        eng5.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 2.5, "engineRunning": True, "gpsDetected": True, "waypointConfirmed": True},
+            {"ok": True, "active": True, "stepCount": sc5, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0,
+            minimap_diff=4.0,
+        )
+    assert eng5.milestone_counts["car_stolen"] == 1 and eng5.milestone_counts["waypoint_set"] == 2, f"Fresh steal must re-arm waypoint_set: {eng5.milestone_counts}"
+
+    # Pit Stop 5 Audit A: On-foot balcony railing NO_DISP (minimapDiff=0.35 < 1.0 for 22s) -> 0 B, 0% U_eff, >=7s stationary_stall!
+    # Plus 2-second false in_vehicle + GPS blips MUST award 0 steals & 0 GPS!
+    eng6a = EpochScoreEngine(epoch_id=6, duration_sec=60, started_at_iso="2026-12-25T20:15:00+08:00")
+    sc6a = 600
+    for sec in range(1, 25):
+        sc6a += 60
+        # Inject a 2s false in_vehicle + gps blip at sec 10..11 (<4s steal, <3s GPS!)
+        is_blip = sec in (10, 11)
+        eng6a.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle" if is_blip else "on_foot", "s1ActiveStates": ["is_in_vehicle" if is_blip else "is_on_foot"], "motionEma": 1.8, "gpsDetected": is_blip, "waypointConfirmed": is_blip},
+            {"ok": True, "active": True, "stepCount": sc6a, "activeCallStack": ["main_loop", "steal_and_sell_car", "lock_and_approach_target"], "lastTag": "pos:lock_approach_flank"},
+            dt_sec=1.0,
+            minimap_diff=0.35,
+        )
+    assert eng6a.B == 0.0 and eng6a.u_eff_pct() == 0.0, f"On-foot NO_DISP railing pin must earn 0 B & 0% U_eff: B={eng6a.B}, U={eng6a.u_eff_pct()}"
+    assert eng6a.dead_breakdown_sec["stationary_stall"] >= 7.0, f"On-foot NO_DISP >=15s must charge stationary_stall: {eng6a.dead_breakdown_sec}"
+    assert eng6a.milestone_counts["car_stolen"] == 0 and eng6a.milestone_counts["waypoint_set"] == 0, f"2s blip must award 0 steal/GPS: {eng6a.milestone_counts}"
+
+    # Pit Stop 5 Audit B: Balcony Railing lock_and_approach camera-wiggle farming (60s) + Cyan Swimming Pool false car/GPS (vehFrac=0.05)
+    eng6 = EpochScoreEngine(epoch_id=6, duration_sec=80, started_at_iso="2026-12-25T20:15:00+08:00")
+    sc6 = 600
+    for sec in range(1, 61):
+        sc6 += 60
+        # 50s stuck behind balcony railing in lock_and_approach + 10s false corridor_sf_drive over cyan pool (vehFrac=0.04)
+        if sec <= 50:
+            eng6.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.6, "vehFrac": 0.04, "lowerCenterVehFrac": 0.02, "gpsDetected": False},
+                {"ok": True, "active": True, "stepCount": sc6, "activeCallStack": ["main_loop", "steal_and_sell_car", "lock_and_approach_target"], "lastTag": "pos:lock_approach_flank"},
+                dt_sec=1.0,
+                minimap_diff=1.8,
+            )
+        else:
+            eng6.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.6, "vehFrac": 0.05, "lowerCenterVehFrac": 0.04, "gpsDetected": True, "waypointConfirmed": True},
+                {"ok": True, "active": True, "stepCount": sc6, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+                dt_sec=1.0,
+                minimap_diff=2.0,
+            )
+    assert eng6.mission_sf_sec <= 30.0, f"Balcony lock_and_approach must cap productive credit at <=30s: {eng6.mission_sf_sec}"
+    assert eng6.dead_breakdown_sec["wall_pin"] >= 5.0, f"Balcony lock_and_approach >45s must hit wall_pin T_dead: {eng6.dead_breakdown_sec}"
+    assert eng6.milestone_counts["car_stolen"] == 0, f"Cyan pool on balcony (vehFrac=0.05) must award 0 steals: {eng6.milestone_counts}"
+    assert eng6.milestone_counts["waypoint_set"] == 0, f"Cyan pool on balcony (vehFrac=0.05) must award 0 GPS: {eng6.milestone_counts}"
+    assert eng6.driving_sec == 0.0 and eng6.B <= 40.0, f"Balcony trap must stay near-zero honest B (<=40): drv={eng6.driving_sec}, B={eng6.B}"
+
+    # Pit Stop 6 Audit: Live Mid-Run SF Hot-Patch marker via fsm.lastLoadedAt (deltaB == 0.0!)
+    #                   + Police/Hospital Respawn loading >= 5s after in_vehicle
+    eng7 = EpochScoreEngine(epoch_id=7, duration_sec=60, started_at_iso="2026-12-25T20:30:00+08:00")
+    sc7 = 700
+    for sec in range(1, 27):
+        sc7 += 60
+        loaded_ts = 1766665800.0 if sec < 12 else 1766665812.5
+        is_respawn_ld = (20 <= sec <= 25)
+        eng7.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "loading" if is_respawn_ld else "in_vehicle", "s1ActiveStates": ["is_loading" if is_respawn_ld else "is_in_vehicle"], "motionEma": 0.0 if is_respawn_ld else 2.4, "engineRunning": not is_respawn_ld, "gpsDetected": False},
+            {"ok": True, "active": True, "stepCount": sc7, "lastLoadedAt": loaded_ts, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0,
+            minimap_diff=0.0 if is_respawn_ld else 4.0,
+        )
+    patch_events = [m for m in eng7.milestones if m.get("kind") == "hotfix_patch"]
+    assert len(patch_events) == 1 and eng7.midrun_patches == 1, f"Expected exactly 1 mid-run PATCH event: {patch_events}"
+    assert patch_events[0]["label"] == "PATCH" and patch_events[0]["deltaB"] == 0.0 and eng7.M_combo == 1.0, f"PATCH marker mismatch: {patch_events[0]}"
+    respawn_events = [m for m in eng7.milestones if m.get("kind") == "incident_respawn"]
+    assert len(respawn_events) == 1 and eng7.dead_breakdown_sec["busted_wasted"] >= 90.0, f"Expected respawn incident + surcharge: {respawn_events}, dead={eng7.dead_breakdown_sec}"
+
+    # Pit Stop 7 Audit: Repeated on-foot steal_car / qte_lockpick on empty air (barricade) capped <=25s credit, >35s -> stationary_stall!
+    eng8 = EpochScoreEngine(epoch_id=8, duration_sec=70, started_at_iso="2026-12-25T20:45:00+08:00")
+    sc8 = 800
+    for cycle in range(5):
+        # Each cycle: 2s lock_and_approach (stationary) + 4s steal_car + 6s qte_lockpick = 10s steal/qte per cycle (50s total!)
+        for sub in range(12):
+            sc8 += 60
+            if sub < 2:
+                stack = ["main_loop", "steal_and_sell_car", "lock_and_approach_target"]
+                tag = "pos:lock_docked"
+            elif sub < 6:
+                stack = ["main_loop", "steal_and_sell_car", "steal_car"]
+                tag = "sf:steal_car"
+            else:
+                stack = ["main_loop", "steal_and_sell_car", "steal_car", "qte_lockpick"]
+                tag = "sf:qte_lockpick"
+            eng8.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 2.0, "vehFrac": 0.02, "lowerCenterVehFrac": 0.01},
+                {"ok": True, "active": True, "stepCount": sc8, "activeCallStack": stack, "lastTag": tag},
+                dt_sec=1.0,
+                minimap_diff=0.3,
+            )
+    assert eng8.mission_sf_sec <= 25.0, f"On-foot empty-air steal/qte must cap <=25s credit: {eng8.mission_sf_sec}"
+    assert eng8.dead_breakdown_sec["stationary_stall"] >= 14.0, f"On-foot empty-air steal/qte >35s must hit stationary_stall: {eng8.dead_breakdown_sec}"
+    assert any(m.get("kind") == "incident_empty_steal" for m in eng8.milestones), f"Expected incident_empty_steal: {eng8.milestones}"
+
+    # Pit Stop 9 Audit: env_interrupt (connected==false) charges 0 T_dead & RECONN logs cleanly with deltaB==0
+    eng9 = EpochScoreEngine(epoch_id=9, duration_sec=60, started_at_iso="2026-12-25T21:15:00+08:00")
+    for sec in range(1, 13):
+        eng9.step({"ok": True, "connected": False, "aiRunning": False, "s1State": "unknown", "motionEma": 0.0}, {}, dt_sec=1.0)
+    assert eng9.T_dead_min == 0.0 and eng9.env_interrupt_sec == 12.0, f"Disconnect must be env_interrupt not T_dead: T_dead={eng9.T_dead_min}"
+    assert eng9.record_reconnect_event(detail="mid_run ok=True 3.2s") is True
+    reconn_evts = [m for m in eng9.milestones if m.get("kind") == "env_reconnect"]
+    assert len(reconn_evts) == 1 and reconn_evts[0]["label"] == "RECONN" and reconn_evts[0]["deltaB"] == 0.0 and eng9.M_combo == 1.0
+
+    # Hour #4 Audit: Pay 'n' Spray multi-shop cooldown distance scaling (T_ref = 180 + 45*min(sells,5) + clean GPS drive bonus)
+    eng10 = EpochScoreEngine(epoch_id=10, duration_sec=600, started_at_iso="2026-12-25T22:00:00+08:00")
+    sc10 = 1000
+    tr10: List[Dict[str, Any]] = []
+    # Shop #1: 180s cycle (40s clean GPS drive -> sell)
+    for sec in range(1, 181):
+        sc10 += 60
+        if sec <= 176:
+            eng10.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": sec > 136},
+                {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr10)},
+                dt_sec=1.0, minimap_diff=4.5,
+            )
+        elif sec <= 179:
+            if sec == 179:
+                tr10.append({"step": sc10, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+            eng10.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "menu", "s1ActiveStates": ["is_menu"], "motionEma": 0.0, "gpsDetected": False},
+                {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "sf:sell_car_menu", "recentTransitions": list(tr10)},
+                dt_sec=1.0, minimap_diff=0.0,
+            )
+        else:
+            eng10.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.2, "gpsDetected": False},
+                {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell", "recentTransitions": list(tr10)},
+                dt_sec=1.0, minimap_diff=1.5,
+            )
+    # Shop #2 (farther shop!): 225s cycle (120s clean GPS drive -> sell) MUST earn strictly higher sell deltaB + M_combo == 1.50!
+    for sec in range(181, 406):
+        sc10 += 60
+        if sec <= 401:
+            eng10.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 3.0, "engineRunning": True, "gpsDetected": sec > 281},
+                {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr10)},
+                dt_sec=1.0, minimap_diff=4.5,
+            )
+        elif sec <= 404:
+            if sec == 404:
+                tr10.append({"step": sc10, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+            eng10.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "menu", "s1ActiveStates": ["is_menu"], "motionEma": 0.0, "gpsDetected": False},
+                {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "sf:sell_car_menu", "recentTransitions": list(tr10)},
+                dt_sec=1.0, minimap_diff=0.0,
+            )
+        else:
+            eng10.step(
+                {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.2, "gpsDetected": False},
+                {"ok": True, "active": True, "stepCount": sc10, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell", "recentTransitions": list(tr10)},
+                dt_sec=1.0, minimap_diff=1.5,
+            )
+    sells10 = [m for m in eng10.milestones if m.get("kind") == "car_sold"]
+    assert len(sells10) == 2 and eng10.M_combo == 1.50, f"Expected 2 sells & M_combo=1.50: {sells10}, combo={eng10.M_combo}"
+    assert sells10[1]["deltaB"] > sells10[0]["deltaB"], f"Farther Shop #2 clean GPS drive must earn > Shop #1: {sells10}"
+
+    # Pit Stop 16 Zero-Cheating Regression Audit (12/12):
+    # abandon_stubborn_car -> main_loop_next_round -> lock_approach_flank (even with legacy activeIntentNode="sell_car_menu" or non-car_sold menu_exited) MUST award 0 sells!
+    eng11 = EpochScoreEngine(epoch_id=16, duration_sec=60, started_at_iso="2026-12-25T22:45:00+08:00")
+    sc11 = 1100
+    tr11: List[Dict[str, Any]] = []
+    for sec in range(1, 10):
+        sc11 += 60
+        eng11.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 2.5, "engineRunning": True, "gpsDetected": True, "activeIntentNode": "sell_car_menu"},
+            {"ok": True, "active": True, "stepCount": sc11, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr11)},
+            dt_sec=1.0, minimap_diff=4.0,
+        )
+    # Simulate abandon_stubborn_car -> main_loop_next_round + false menu_exited return + on_foot lock_approach_flank with GPS still True
+    tr11.append({"step": sc11 + 10, "type": "return", "from": "steal_and_sell_car", "to": "main_loop", "callee": "steal_and_sell_car", "reason": "abandon_stubborn_car"})
+    tr11.append({"step": sc11 + 20, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "menu_exited"})
+    for sec in range(10, 22):
+        sc11 += 60
+        tag = "main_loop_next_round" if sec == 10 else "pos:lock_approach_flank"
+        eng11.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.2, "gpsDetected": True, "activeIntentNode": "sell_car_menu"},
+            {"ok": True, "active": True, "stepCount": sc11, "activeCallStack": ["main_loop", "steal_and_sell_car", "lock_and_approach_target"], "lastTag": tag, "recentTransitions": list(tr11)},
+            dt_sec=1.0, minimap_diff=0.5,
+        )
+    assert eng11.milestone_counts["car_sold"] == 0, f"abandon_stubborn_car / legacy activeIntentNode / menu_exited MUST award 0 sells: {eng11.milestone_counts}"
+    # Even explicit car_sold return MUST NOT fire while gpsDetected is still True!
+    tr11.append({"step": sc11 + 30, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+    eng11.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.2, "gpsDetected": True},
+        {"ok": True, "active": True, "stepCount": sc11 + 60, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot", "recentTransitions": list(tr11)},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    assert eng11.milestone_counts["car_sold"] == 0, f"car_sold MUST NOT fire while gpsDetected==True: {eng11.milestone_counts}"
+    # Only once gpsDetected clears (False) + clean post-sell on_foot -> awards 1 genuine car_sold!
+    eng11.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.2, "gpsDetected": False},
+        {"ok": True, "active": True, "stepCount": sc11 + 120, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot", "recentTransitions": list(tr11)},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    assert eng11.milestone_counts["car_sold"] == 1, f"Explicit car_sold return + gpsDetected=False + clean on_foot must award 1 sell: {eng11.milestone_counts}"
+
+    # Verify allow_nan=False strict JSON round-trip
+    raw_json = json.dumps(payload, allow_nan=False)
+    reparsed = json.loads(raw_json)
+    assert reparsed["epochId"] == 1
+
+    # Render PNG chart and verify magic bytes + dimensions
+    fake_hist = [
+        {"epochId": 0, "finalScore": 1420.5, "sells": 0},
+        eng.to_history_entry(),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        out_png = Path(save_chart_path) if save_chart_path else (Path(td) / "selftest_epoch_01.png")
+        render_epoch_chart_png(payload, fake_hist, out_png)
+        png_bytes = out_png.read_bytes()
+        assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n", "Invalid PNG header"
+        assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
+
+    print(
+        f"[SELF-TEST PASS] 60s synthetic epoch OK | B={payload['current']['B']:.1f} | "
+        f"S={payload['current']['S']:.1f} | dS={payload['current']['dS']:+.2f}/s | "
+        f"T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
+        f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
+    )
+    return 0
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="PS5 AI Studio 15-Min Epoch Scoreboard Live Runner")
+    p.add_argument("--base-url", default="http://127.0.0.1:8766", help="Upstream Swift server URL")
+    p.add_argument("--duration-sec", type=int, default=600, help="Epoch active duration in seconds (default 600 = 10 min)")
+    p.add_argument("--epoch-id", type=int, default=0, help="Explicit epoch number (0 = auto increment from history)")
+    p.add_argument("--clip-chunk-sec", type=int, default=90, help="Max bounded 60Hz clip chunk length in seconds (<= 90)")
+    p.add_argument("--no-clips", action="store_true", help="Disable 60Hz clip recording")
+    p.add_argument("--no-hotload", action="store_true", help="Skip auto hot-loading fsm_bundle_manifest.json")
+    p.add_argument("--load-ai-slot", type=int, default=None, help="Optional read-only AI fixture slot 2..6 to load before epoch (NEVER saves)")
+    p.add_argument("--self-test", action="store_true", help="Run synthetic 60s self-test + PNG render + JSON audit")
+    p.add_argument("--self-test-png", default=None, help="Optional output PNG path during --self-test for visual inspection")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test(save_chart_path=args.self_test_png)
+    return run_live_epoch(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

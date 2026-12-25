@@ -54,9 +54,15 @@
     try {
       const tdSig = globalThis.HOTWIRE_TOPDOWN_R_RING_SIG;
       const fhSig = globalThis.HOTWIRE_FRONTHOOD_R_RING_SIG;
+      const hrSig = globalThis.HOTWIRE_HIGHROOF_R_RING_SIG;
       const s1 = tdSig ? Number(ctx.cv.match(tdSig.roi || tdSig.defaultRoi, tdSig)) : 0.0;
       const s2 = fhSig ? Number(ctx.cv.match(fhSig.roi || fhSig.defaultRoi, fhSig)) : 0.0;
-      const sc = Math.max(Number.isFinite(s1) ? s1 : 0.0, Number.isFinite(s2) ? s2 : 0.0);
+      const s3 = hrSig ? Number(ctx.cv.match(hrSig.roi || hrSig.defaultRoi, hrSig)) : 0.0;
+      const sc = Math.max(
+        Number.isFinite(s1) ? s1 : 0.0,
+        Number.isFinite(s2) ? s2 : 0.0,
+        Number.isFinite(s3) ? s3 : 0.0
+      );
       if (sc < 0.50) return 0.0;
       const probeSc = Number(ctx.cv.match(BLIND_MATCHER_PROBE_SIG.roi, BLIND_MATCHER_PROBE_SIG));
       if (Number.isFinite(probeSc) && Math.abs(sc - probeSc) <= 0.15) return 0.0;

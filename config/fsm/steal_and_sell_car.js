@@ -87,6 +87,7 @@
 
   function* sell_car_menu(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
+    const stepDtSell = makeMissionDtTracker();
     const toggles = getToggles(c);
     const globalShadow =
       typeof globalThis.isGlobalShadowMode === "function"
@@ -119,21 +120,20 @@
     const confirmTag = makeTag("sell_menu_confirm", toggles, true);
     const waitTag = makeTag("sell_menu_wait", toggles, true);
 
-    // Hard safety guard: NEVER press dpad_down + cross if Pause Menu ("VI" logo / Map rail) is visible instead of Pay 'n' Spray!
-    if (isPauseOrMapUiVisible(ctx)) {
+    function* exitAccidentalPauseMenu() {
       let escSec = 0;
       while (escSec < 5.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
         let t = 0;
         while (t < pulseSec && escSec < 5.0) {
           yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_exit_pause" };
-          const dt = safeDt(ctx.obs);
+          const dt = stepDtSell(ctx.obs);
           t += dt;
           escSec += dt;
         }
         t = 0;
         while (t < settleSec && escSec < 5.0) {
           yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
-          const dt = safeDt(ctx.obs);
+          const dt = stepDtSell(ctx.obs);
           t += dt;
           escSec += dt;
         }
@@ -143,22 +143,33 @@
         reason: "aborted_pause_menu_not_paynspray",
         sold: false,
         confirms: 0,
-        elapsed: escSec,
+        elapsed: elapsed + escSec,
       };
     }
 
+    // Hard safety guard: NEVER press dpad_down + cross if Pause Menu ("VI" logo / Map rail / 儲存遊戲 Save Game) is visible!
+    if (isPauseOrMapUiVisible(ctx)) {
+      return yield* exitAccidentalPauseMenu();
+    }
+
     for (let step = 0; step < downSteps && elapsed < timeoutSec && ctx.obs.s1 === "menu"; step++) {
+      if (isPauseOrMapUiVisible(ctx)) {
+        return yield* exitAccidentalPauseMenu();
+      }
       let t = 0;
       while (t < pulseSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+        if (isPauseOrMapUiVisible(ctx)) {
+          return yield* exitAccidentalPauseMenu();
+        }
         yield { buttons: ["dpad_down"], stage: "sell_car_menu", tag: navTag };
-        const dt = safeDt(ctx.obs);
+        const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
       }
       t = 0;
       while (t < settleSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
-        const dt = safeDt(ctx.obs);
+        const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
       }
@@ -166,10 +177,16 @@
 
     let confirms = 0;
     while (elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+      if (isPauseOrMapUiVisible(ctx)) {
+        return yield* exitAccidentalPauseMenu();
+      }
       let t = 0;
       while (t < pulseSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+        if (isPauseOrMapUiVisible(ctx)) {
+          return yield* exitAccidentalPauseMenu();
+        }
         yield { buttons: ["cross"], stage: "sell_car_menu", tag: confirmTag };
-        const dt = safeDt(ctx.obs);
+        const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
       }
@@ -177,17 +194,48 @@
       t = 0;
       while (t < settleSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
-        const dt = safeDt(ctx.obs);
+        const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
       }
     }
 
+    // Pay 'n' Spray sell fade-out guard: if menu exited into cutscene/loading right after confirming Sell,
+    // wait up to 3.0s neutral for spawn outside garage (`s1 === "on_foot"`) so `sold: true` is reliably captured!
+    if (confirms > 0 && (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading")) {
+      let postFadeSec = 0;
+      while (postFadeSec < 3.0 && elapsed < timeoutSec && (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading")) {
+        yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
+        const dt = stepDtSell(ctx.obs);
+        postFadeSec += dt;
+        elapsed += dt;
+      }
+    }
+
     const exitedMenu = ctx.obs.s1 !== "menu";
+    const gpsStillSeated = Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45;
+    const pauseVisible = isPauseOrMapUiVisible(ctx);
+    const verifiedSold =
+      confirms >= 1 &&
+      ctx.obs.s1 === "on_foot" &&
+      !gpsStillSeated &&
+      !pauseVisible;
+    let sellReason = "sell_menu_timeout";
+    if (verifiedSold) {
+      sellReason = "car_sold";
+    } else if (exitedMenu) {
+      if (confirms === 0) {
+        sellReason = "menu_flicker_aborted";
+      } else if (gpsStillSeated) {
+        sellReason = "menu_exited_still_in_vehicle_gps";
+      } else {
+        sellReason = "menu_exited";
+      }
+    }
     return {
-      ok: exitedMenu,
-      reason: ctx.obs.s1 === "on_foot" ? "car_sold" : (exitedMenu ? "menu_exited" : "sell_menu_timeout"),
-      sold: ctx.obs.s1 === "on_foot",
+      ok: verifiedSold || (exitedMenu && confirms >= 1 && !gpsStillSeated && !pauseVisible),
+      reason: sellReason,
+      sold: verifiedSold,
       confirms: confirms,
       elapsed: elapsed,
     };
@@ -526,11 +574,21 @@
     if (typeof globalThis.identifyVisibleMenuState === "function") {
       try {
         const vis = globalThis.identifyVisibleMenuState(ctx);
+        if (vis && vis.forbiddenSaveVisible === true) {
+          return true;
+        }
+        const visScore = vis
+          ? (Number.isFinite(Number(vis.activeScore)) ? Number(vis.activeScore) : Number(vis.confidence))
+          : 0;
+        const hasValidMatch = (Number.isFinite(visScore) && visScore >= 0.55) || (vis && Number(vis.highlightedSlot) >= 0);
         if (
           vis &&
-          Number(vis.confidence) >= 0.62 &&
+          hasValidMatch &&
           (vis.screen === "pause_menu" ||
+            vis.screen === "pause_game_submenu" ||
             vis.screen === "pause_game_submenu_danger" ||
+            vis.screen === "map_collapsed_rail" ||
+            vis.screen === "map_expanded_list" ||
             vis.screen === "map_rail" ||
             vis.screen === "map_submenu")
         ) {
@@ -642,6 +700,8 @@
       function* atlasTap(btns) {
         let held = 0;
         let ticks = 0;
+        const obsDtNow = atlasDt(ctx.obs);
+        const minTicks = obsDtNow < 0.05 ? 5 : 1;
         while (true) {
           const t0 = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
           yield { buttons: btns, stage: "map_waypoint", tag: "pos:set_paynspray_waypoint" };
@@ -650,13 +710,16 @@
           const wallSec = (t0 > 0 && t1 >= t0) ? ((t1 - t0) / 1000.0) : 0;
           const dt = (wallSec >= 0.05 && wallSec <= 2.5) ? wallSec : atlasDt(ctx.obs);
           held += dt;
-          if (wallSec >= 0.09 || dt >= 0.09 || held >= 0.11 || ticks >= 7) break;
+          if (ticks >= 8) break;
+          if (ticks >= minTicks && (wallSec >= 0.09 || dt >= 0.09 || held >= 0.11)) break;
         }
       }
 
+      const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
       const atlasRes = yield* ctx.call("navigate_menu_atlas", {
         target: c.target || "給點顏色噴漆店",
         action: "expand",
+        branchIndex: branchIndex,
         exitAfter: false,
         maxTotalSec: maxAtlasSec,
       });
@@ -711,6 +774,7 @@
         ok: Boolean(verifiedAtlas || hasVerifiedPurpleGpsRoute(ctx.obs, verifyConf)),
         reason: alreadyMarkedAtlas ? "paynspray_waypoint_already_set_on_map" : "paynspray_waypoint_set",
         target: c.target || "給點顏色噴漆店",
+        branchIndex: branchIndex,
         verifiedGps: Boolean(verifiedAtlas || hasVerifiedPurpleGpsRoute(ctx.obs, verifyConf)),
         verifiedOnMap: verifiedAtlas,
         alreadySetOnMap: alreadyMarkedAtlas,
@@ -1400,9 +1464,11 @@
     if (!hasLiveObs) return false;
     const tdSig = globalThis.HOTWIRE_TOPDOWN_R_RING_SIG;
     const fhSig = globalThis.HOTWIRE_FRONTHOOD_R_RING_SIG;
+    const hrSig = globalThis.HOTWIRE_HIGHROOF_R_RING_SIG;
     const s1 = tdSig ? matchCvSig(ctx, tdSig) : 0.0;
     const s2 = fhSig ? matchCvSig(ctx, fhSig) : 0.0;
-    const sc = Math.max(s1, s2);
+    const s3 = hrSig ? matchCvSig(ctx, hrSig) : 0.0;
+    const sc = Math.max(s1, s2, s3);
     if (sc < 0.60) return false;
     const probeSc = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
     if (Math.abs(sc - probeSc) <= 0.15) return false;
@@ -1475,10 +1541,15 @@
       payNSpraySkippedAlreadyActive: false,
       driveSlices: 0,
       hotwireCount: 0,
+      survivalRecoveries: 0,
       sold: false,
     };
 
-    const startedOnFoot = ctx.obs.s1 === "on_foot" || ctx.obs.s1 === "unknown";
+    const startedOnFoot =
+      ctx.obs.s1 === "on_foot" ||
+      ctx.obs.s1 === "unknown" ||
+      ctx.obs.s1 === "in_combat" ||
+      ctx.obs.s1 === "indoors";
     const maxDriveRetries = o.maxDriveRetries !== undefined
       ? Math.min(Math.max(Math.floor(Number(o.maxDriveRetries) || 0), 0), 3)
       : (startedOnFoot && !globalShadow ? 1 : 0);
@@ -1493,16 +1564,60 @@
     const moveCap = Math.min(Math.max(rawMoveCap || 12.0, 0.5), 24.0);
     const sliceSec = Math.min(Math.max(Number(o.driveSliceSec) || 20.0, 1.0), 25.0);
 
-    let causalVehicleLatched = Boolean(
-      ctx.obs &&
-      ctx.obs.s1 !== "menu" &&
-      (Boolean(ctx.obs.gpsDetected) || (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35)
-    );
+    function hasCredibleVehicleGps(obs) {
+      if (!obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+      const gpsRaw = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      if (!gpsRaw) return false;
+      // Reject cyan water pool / shop icon false-positive GPS when on foot with 0% vehicle pixels!
+      if (obs.s1 === "on_foot") {
+        const hasVehSeg = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
+          obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0;
+        if (hasVehSeg && Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    let causalVehicleLatched = hasCredibleVehicleGps(ctx.obs);
+    let waypointFailCooldownSec = 0;
+    let consecutiveApproachTimeouts = 0;
+    let consecutiveStealFails = 0;
+    let suppressFlankingNext = false;
+    // User Game-Mechanic Insight (#494): Pay 'n' Spray shops enter cooldown after buying a car -> rotate branchIndex (0..5) on every verified sale!
+    let payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.payNSprayBranchIndex !== undefined ? c.payNSprayBranchIndex : c.branchIndex) || 0)));
+    summary.payNSprayBranchIndex = payNSprayBranchIndex;
 
     while (true) {
       summary.cycles++;
       let cycleYielded = false;
       let cycleMissedSteal = false;
+
+      // Epoch 8 Mid-Run Hotfix #2: Orphaned Full-Screen Map Auto-Closer (0s Unintended Pause even across mid-run hot-reloads!).
+      // If steal_and_sell_car enters a cycle while Full-Screen Map is open (`s1 === "map"`), close it cleanly via K6 `map_waypoint`
+      // (`options` then `circle` fallback) so we NEVER stall in `mission_continuous_idle` with the map open!
+      if (!globalShadow && ctx.obs && ctx.obs.s1 === "map") {
+        let mapEscTries = 0;
+        while (mapEscTries < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          const btn = mapEscTries === 0 ? "options" : "circle";
+          let pt = 0;
+          let pticks = 0;
+          const minT = stepDt(ctx.obs) < 0.05 ? 5 : 1;
+          while ((pt < 0.12 || pticks < minT) && pticks < 8) {
+            cycleYielded = true;
+            yield { buttons: [btn], stage: "map_waypoint", tag: "pos:exit_orphaned_map" };
+            pt += stepDt(ctx.obs);
+            pticks++;
+          }
+          let wt = 0;
+          while (wt < 0.85 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+            cycleYielded = true;
+            yield { buttons: [], stage: "map_waypoint", tag: "pos:exit_orphaned_map_wait" };
+            wt += stepDt(ctx.obs);
+          }
+          mapEscTries++;
+        }
+      }
 
       for (let driveCycle = 0; driveCycle <= maxDriveRetries; driveCycle++) {
         if (driveCycle > 0) {
@@ -1510,15 +1625,47 @@
           summary.payNSprayMarked = false;
         }
 
+        // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf) before any mission stage
+        const S = globalThis.__FSM_SURVIVAL_SF__;
+        if (!globalShadow && c.disableSurvivalReflex !== true && S && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+          if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
+            cycleYielded = true;
+            summary.survivalRecoveries++;
+            const swimRes = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
+            summary.lastSurvival = { skill: "swim_to_shore_sf", result: swimRes };
+            if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "in_water") {
+              causalVehicleLatched = false;
+            }
+            // Epoch 9 Mid-Run Hotfix #1: NEVER fall through to lock_and_approach_target while STILL swimming in water!
+            if (S.isInWaterNow(ctx.obs, ctx)) {
+              continue;
+            }
+          }
+          if (typeof S.isWantedNow === "function" && S.isWantedNow(ctx.obs, ctx)) {
+            cycleYielded = true;
+            summary.survivalRecoveries++;
+            const evRes = yield* ctx.call("evade_police_sf", Object.assign({
+              maxDurationSec: 18.0,
+              causalVehicleLatch: causalVehicleLatched || ctx.obs.s1 === "in_vehicle",
+            }, c.evadePolice || {}));
+            summary.lastSurvival = { skill: "evade_police_sf", result: evRes };
+            if (evRes && evRes.inVehicle) {
+              causalVehicleLatched = true;
+            }
+          }
+        }
+
         // Fast-forward bypass when already inside a vehicle (solving front-hood/top-down (R) hotwire first if engine is off & ring is active!)
         // OR when Causal Vehicle Latch confirms we are seated inside a vehicle (survives dark-overpass s1="on_foot" flickers!)
         let stoleThisCycle = false;
-        const obsGpsNow = Boolean(ctx.obs && ctx.obs.s1 !== "menu" && (Boolean(ctx.obs.gpsDetected) || (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35));
-        if (obsGpsNow) {
+        if (hasCredibleVehicleGps(ctx.obs)) {
           causalVehicleLatched = true;
         }
         if (isAlreadyInVehicle(ctx.obs)) {
           summary.alreadyInVehicle = true;
+          consecutiveApproachTimeouts = 0;
+          consecutiveStealFails = 0;
+          suppressFlankingNext = false;
           if (!globalShadow && !ctx.obs.engineRunning && isTopdownHotwireActive(ctx)) {
             cycleYielded = true;
             const fhRes = yield* ctx.call("qte_lockpick", Object.assign(
@@ -1552,9 +1699,17 @@
           }
         } else if (causalVehicleLatched && ctx.obs.s1 !== "menu") {
           summary.alreadyInVehicle = true;
-        } else if (ctx.obs.s1 === "on_foot" || ctx.obs.s1 === "unknown") {
+        } else if (
+          ctx.obs.s1 === "on_foot" ||
+          ctx.obs.s1 === "unknown" ||
+          ctx.obs.s1 === "in_combat" ||
+          ctx.obs.s1 === "indoors"
+        ) {
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
-          let sawOnFootThisSearch = ctx.obs.s1 === "on_foot";
+          let sawOnFootThisSearch =
+            ctx.obs.s1 === "on_foot" ||
+            ctx.obs.s1 === "in_combat" ||
+            ctx.obs.s1 === "indoors";
           let onFootInVehStreakSec = 0;
           const initialScanSign = computePreferredScanSign(ctx.obs);
 
@@ -1568,7 +1723,16 @@
 
           function confirmedInVehicleDuringSearch(obs, dtStep) {
             if (!obs) return false;
-            if (obs.s1 !== "menu" && (Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35)) {
+            const hasVehSeg = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
+              obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0;
+            const clearlyNoVehicleAround = hasVehSeg && Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08;
+            // Cyan minimap pool / shop icon guard (Epoch 5 c04_12s fix!):
+            // NEVER let `obs.gpsDetected === true` declare "in vehicle" while s1 === "on_foot" AND semseg confirms 0% vehicle pixels!
+            if (
+              obs.s1 !== "menu" &&
+              !clearlyNoVehicleAround &&
+              (Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35)
+            ) {
               causalVehicleLatched = true;
               return true;
             }
@@ -1621,6 +1785,10 @@
             }
 
             summary.searchAttempts++;
+            // Epoch 11 Mid-Run Hotfix #1: ALWAYS clear stale spot/dock state at start of every attempt
+            // so a failed lock_and_approach_target on attempt >= 2 NEVER inherits a previous attempt's target_docked!
+            summary.lastCarSpotReason = null;
+            summary.lastNearDoorReason = null;
 
             if (!useAssumeAtDoor) {
               // Optional composable delegation to @target-approach's 3-phase PD visual target lock & door dock SF (`skill_lock_and_approach.js`)
@@ -1630,14 +1798,82 @@
                 Boolean((liveOvLock && liveOvLock.useLockAndApproachSkill) || o.useLockAndApproachSkill);
               if (useLockSkill) {
                 cycleYielded = true;
-                const lockRes = yield* ctx.call("lock_and_approach_target", Object.assign(
-                  { timeoutSec: Math.min(24.0, scanCap + moveCap + 4.0) },
+                const lockCallCfg = Object.assign(
+                  {
+                    timeoutSec: Math.min(24.0, scanCap + moveCap + 4.0),
+                    suppressFlankingDockSec: suppressFlankingNext ? 7.0 : 0,
+                  },
                   c.targetApproach || {}
-                ));
+                );
+                suppressFlankingNext = false;
+                const lockRes = yield* ctx.call("lock_and_approach_target", lockCallCfg);
                 summary.targetApproach = lockRes;
+                if (lockRes && lockRes.suspectedInVehicle) {
+                  // First-Principles Seated-In-Vehicle Probe: we had zero motion on foot walk stick (e.g. dark garage
+                  // S1="on_foot" while actually seated inside car!). Probe driving R2 then L2 reverse before giving up!
+                  let probeMoved = false;
+                  let pt = 0;
+                  while (pt < 0.85 && ctx.obs.s1 !== "menu") {
+                    yield { lx: -0.65, ly: 0, rx: 0, ry: 0, r2: 0.72, l2: 0, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_fwd" };
+                    pt += stepDt(ctx.obs);
+                    if ((Number(ctx.obs.motion) || 0) >= 0.85 || ctx.obs.s1 === "in_vehicle") {
+                      probeMoved = true;
+                      break;
+                    }
+                  }
+                  if (!probeMoved) {
+                    pt = 0;
+                    while (pt < 0.90 && ctx.obs.s1 !== "menu") {
+                      yield { lx: 0.75, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.85, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_rev" };
+                      pt += stepDt(ctx.obs);
+                      if ((Number(ctx.obs.motion) || 0) >= 0.65 || ctx.obs.s1 === "in_vehicle") {
+                        probeMoved = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (probeMoved) {
+                    summary.alreadyInVehicle = true;
+                    causalVehicleLatched = true;
+                    break;
+                  }
+                  // Still zero motion -> dismiss any accidental smartphone/overlay with 1 safe circle tap!
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "sell_car_menu", tag: "pos:dismiss_phone_overlay" };
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:dismiss_phone_wait" };
+                  continue;
+                }
                 if (lockRes && lockRes.ok) {
+                  consecutiveApproachTimeouts = 0;
                   summary.lastCarSpotReason = (lockRes.trackedTarget && lockRes.trackedTarget.source) || "lock_and_approach";
                   summary.lastNearDoorReason = lockRes.reason || "target_docked";
+                } else if (lockRes && (lockRes.reason === "approach_timeout" || lockRes.reason === "acquire_timeout" || lockRes.reason === "railing_trap_escaped")) {
+                  consecutiveApproachTimeouts++;
+                  const turnSign = (consecutiveApproachTimeouts % 2 === 1) ? 1.0 : -1.0;
+                  if (consecutiveApproachTimeouts === 1 && lockRes.reason !== "railing_trap_escaped") {
+                    // Timeout #1: Vault/Jump (square + cross + forward) over waist-high railing/fence!
+                    let ut = 0;
+                    while (ut < 0.18 && ctx.obs.s1 !== "menu") {
+                      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:lock_vault_railing_square" };
+                      ut += stepDt(ctx.obs);
+                    }
+                    ut = 0;
+                    while (ut < 0.16 && ctx.obs.s1 !== "menu") {
+                      yield { lx: 0, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
+                      ut += stepDt(ctx.obs);
+                    }
+                    ut = 0;
+                    while (ut < 0.85 && ctx.obs.s1 !== "menu") {
+                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
+                      ut += stepDt(ctx.obs);
+                    }
+                  } else {
+                    // Timeout >= 2 (or railing_trap_escaped): Mandatory 3.5s 180° U-Turn Backout ignoring distant vehDet!
+                    let ut = 0;
+                    while (ut < 3.50 && ctx.obs.s1 !== "menu") {
+                      yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
+                      ut += stepDt(ctx.obs);
+                    }
+                  }
                 }
                 if (confirmedInVehicleDuringSearch(ctx.obs, 0)) {
                   summary.alreadyInVehicle = true;
@@ -1802,13 +2038,18 @@
             }
 
             // Stage 2: steal_car (Skip empty-air lockpick freeze when live corridor+vehicle sensors show we are NOT near any car door!)
+            const noVehPixelsLive = Boolean(
+              hasExplicitVehicleObs(ctx.obs) &&
+              (Number(ctx.obs && ctx.obs.vehFrac) || 0) < 0.04 &&
+              (Number(ctx.obs && ctx.obs.lowerCenterVehFrac) || 0) < 0.04
+            );
             const emptyAirNoDoorOnLive = Boolean(
               !globalShadow &&
               !useAssumeAtDoor &&
               hasOnFootCorridorObs(ctx.obs) &&
               hasExplicitVehicleObs(ctx.obs) &&
               !summary.lastNearDoorReason &&
-              Number(ctx.obs && ctx.obs.qteCls) !== 1 &&
+              (Number(ctx.obs && ctx.obs.qteCls) !== 1 || noVehPixelsLive) &&
               (Number(ctx.obs && ctx.obs.lowerCenterVehFrac) || 0) < 0.14 &&
               !isTopdownHotwireActive(ctx)
             );
@@ -1837,6 +2078,8 @@
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
                 summary.stolen = true;
                 stoleThisCycle = true;
+                consecutiveStealFails = 0;
+                suppressFlankingNext = false;
                 if (stealRes && stealRes.ok) causalVehicleLatched = true;
                 break;
               }
@@ -1847,6 +2090,37 @@
                   reason: (stealRes && stealRes.reason) || "steal_failed",
                   summary: summary,
                 };
+              }
+              // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1:
+              // 1) Re-level camera horizon (`ry: -0.50, rx: 0` for 0.95s inside K6-clean `qte_lockpick`) whenever steal_car fails on foot!
+              // 2) After >= 2 consecutive failed steal_car attempts (`steal_not_seated`), first BACK OUT (`ly: +1.0, lx: ±0.65, rx: 0.45` for 1.8s)
+              //    out of hotel glass-door alcoves / barricades while spinning 180° away, THEN run 3.0s walk-away (`ly: -0.95, lx: ±0.75, rx: 0.45`)
+              //    and suppress ALL semantic/flanking close-contact docks for 7.0s on the next approach!
+              consecutiveStealFails++;
+              const realWorldOnFoot = hasOnFootCorridorObs(ctx.obs) || (Number(o.scanSec) >= 1.5);
+              if (realWorldOnFoot && ctx.obs.s1 === "on_foot" && !globalShadow) {
+                let rl = 0;
+                while (rl < 0.95 && ctx.obs.s1 === "on_foot") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: -0.50, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+                  rl += stepDt(ctx.obs);
+                }
+                if (consecutiveStealFails >= 2) {
+                  suppressFlankingNext = true;
+                  const walkSign = (consecutiveStealFails % 2 === 0) ? 1.0 : -1.0;
+                  let bo = 0;
+                  while (bo < 1.8 && ctx.obs.s1 === "on_foot") {
+                    cycleYielded = true;
+                    yield { lx: 0.65 * walkSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_backout" };
+                    bo += stepDt(ctx.obs);
+                  }
+                  let wa = 0;
+                  while (wa < 3.0 && ctx.obs.s1 === "on_foot") {
+                    cycleYielded = true;
+                    yield { lx: 0.75 * walkSign, ly: -0.95, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_walkaway" };
+                    wa += stepDt(ctx.obs);
+                  }
+                }
               }
               if (attempt >= maxAttempts) {
                 if (!continuous) {
@@ -1936,18 +2210,24 @@
           }
         }
 
-        // Stage 3b: GPS check & Pay 'n' Spray waypoint (skips pause map if purple GPS route is ALREADY visible!)
+        // Stage 3b: GPS check & Pay 'n' Spray waypoint (skips pause map if purple GPS route is ALREADY visible,
+        // and NEVER opens Pause Map while actively wanted!)
         const liveOvPreDrive = getLiveMissionParams();
         const wantAutoMark = (liveOvPreDrive && liveOvPreDrive.autoMarkPayNSpray !== undefined)
           ? Boolean(liveOvPreDrive.autoMarkPayNSpray)
           : Boolean(o.autoMarkPayNSpray);
+        const wantedBeforeMap = Boolean(
+          globalThis.__FSM_SURVIVAL_SF__ &&
+          typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
+          globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)
+        );
         const effInVehNow = function () {
           if (!ctx.obs || ctx.obs.s1 === "menu") return false;
-          const gpsNow = Boolean(ctx.obs.gpsDetected) || (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35;
+          const gpsNow = hasCredibleVehicleGps(ctx.obs);
           if (gpsNow) causalVehicleLatched = true;
           return Boolean(causalVehicleLatched || ctx.obs.s1 === "in_vehicle" || gpsNow);
         };
-        if (wantAutoMark && !globalShadow && !summary.payNSprayMarked && effInVehNow()) {
+        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && effInVehNow()) {
           if (hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf)) {
             summary.payNSprayMarked = true;
             summary.payNSpraySkippedAlreadyActive = true;
@@ -1956,17 +2236,28 @@
             cycleYielded = true;
             const wpRes = yield* ctx.call("set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
+              branchIndex: payNSprayBranchIndex,
             }));
             if (wpRes && wpRes.ok) {
               summary.payNSprayMarked = true;
               causalVehicleLatched = true;
+              waypointFailCooldownSec = 0;
               if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
+            } else {
+              // #435 Fix c: 40s cooldown after pause_map_row_not_locked / waypoint fail so we NEVER burn 33s retrying Pause Menu!
+              waypointFailCooldownSec = 40.0;
             }
           }
         }
 
-        // Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks between slices)
+        // Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks + GPS re-lock + stubborn-car abandon!)
         let carryNonVehicleSec = 0;
+        let vehicleConfirmedDriven = false;
+        let prevSliceHadStrongGps = Boolean(summary.payNSpraySkippedAlreadyActive);
+        let sinceLastWaypointSec = 0;
+        let failedIgnitionAttempts = 0;
+        let consecutiveFrozenSlices = 0;
+        let consecutiveTrappedSlices = 0;
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
           if (ctx.flags && ctx.flags.k3NeedsHotwire) {
             cycleYielded = true;
@@ -1989,6 +2280,10 @@
               exitOnFootFrames: o.driveExitOnFootFrames,
               exitOnFootSec: causalVehicleLatched ? Math.max(liveExitOnFootSec, 3.5) : liveExitOnFootSec,
               causalVehicleLatch: causalVehicleLatched,
+              vehicleConfirmedDriven: vehicleConfirmedDriven,
+              exitOnTrapped: true,
+              failedIgnitionAttempts: failedIgnitionAttempts,
+              hadActiveGps: summary.payNSprayMarked,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
             }, passToggleCfg, c.drive || {}, {
               durationSec: liveDriveSliceSec,
@@ -1998,26 +2293,253 @@
           );
           summary.driveSlices++;
           summary.lastDrive = driveRes;
+          const sliceElapsedNow = (driveRes && Number(driveRes.elapsed)) ? Number(driveRes.elapsed) : 0;
+          sinceLastWaypointSec += sliceElapsedNow;
+          if (waypointFailCooldownSec > 0) {
+            waypointFailCooldownSec = Math.max(0, waypointFailCooldownSec - sliceElapsedNow);
+          }
+          if (driveRes && Number(driveRes.survivalInterrupts) > 0) {
+            summary.survivalRecoveries += Number(driveRes.survivalInterrupts);
+          }
 
-          if (driveRes && driveRes.reason === "state_changed:on_foot") {
+          if (
+            driveRes &&
+            (driveRes.reason === "state_changed:on_foot" ||
+              driveRes.reason === "survival_recovery:swim_to_shore" ||
+              driveRes.reason === "false_in_vehicle_on_foot")
+          ) {
+            // #435 Fix a: ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / false_in_vehicle_on_foot!
             causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
             carryNonVehicleSec = 0;
+            failedIgnitionAttempts = 0;
+            consecutiveFrozenSlices = 0;
+            consecutiveTrappedSlices = 0;
+            if (driveRes.reason === "false_in_vehicle_on_foot" && !globalShadow) {
+              // #435 Fix b: walk decisively off the shiny glass bridge / patio toward the street (K6-clean on_foot!)
+              const hoodOff = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                ? ctx.obs.upperHoodLCR
+                : [0.5, 0.5, 0.5];
+              const walkSign = Number(hoodOff[0]) >= Number(hoodOff[2]) ? -1.0 : 1.0;
+              let walkOffSec = 0;
+              while (walkOffSec < 2.5 && ctx.obs.s1 !== "menu") {
+                cycleYielded = true;
+                yield {
+                  lx: 0.60 * walkSign,
+                  ly: -1.0,
+                  rx: 0.30 * walkSign,
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [],
+                  stage: "on_foot",
+                  tag: "pos:walk_off_false_vehicle",
+                };
+                walkOffSec += stepDt(ctx.obs);
+              }
+            }
             break;
           }
           if (driveRes && driveRes.causalVehicleLatched) {
             causalVehicleLatched = true;
           }
+          if (driveRes && driveRes.vehicleConfirmedDriven) {
+            vehicleConfirmedDriven = true;
+          }
           carryNonVehicleSec = (driveRes && Number.isFinite(Number(driveRes.nonVehicleSec)))
             ? Math.max(0, Number(driveRes.nonVehicleSec))
             : 0;
+
+          // Post-Ignition / Missing-GPS Pay 'n' Spray Re-Lock (Epoch 4 c03_86s/c04 fix!):
+          // If we drove a full moving slice (>= 8s) with <25% GPS active AND did NOT just arrive from a strong-GPS slice
+          // (>= 50% GPS -> <=50m Pay 'n' Spray arrival!), re-lock the nearest Pay 'n' Spray waypoint!
+          const curGpsRatio = (driveRes && Number.isFinite(Number(driveRes.sliceGpsRatio))) ? Number(driveRes.sliceGpsRatio) : 0;
+          const wantedMidDrive = Boolean(
+            globalThis.__FSM_SURVIVAL_SF__ &&
+            typeof globalThis.__FSM_SURVIVAL_SF__.isWantedNow === "function" &&
+            globalThis.__FSM_SURVIVAL_SF__.isWantedNow(ctx.obs, ctx)
+          );
+          if (
+            wantAutoMark &&
+            !globalShadow &&
+            !wantedMidDrive &&
+            driveRes &&
+            driveRes.reason === "slice_complete" &&
+            Number(driveRes.elapsed) >= 8.0 &&
+            (driveRes.sliceMovedPhysically || vehicleConfirmedDriven) &&
+            curGpsRatio < 0.25 &&
+            !prevSliceHadStrongGps &&
+            sinceLastWaypointSec >= 35.0 &&
+            waypointFailCooldownSec <= 0 &&
+            ctx.obs.s1 !== "menu"
+          ) {
+            cycleYielded = true;
+            const reWp = yield* ctx.call("set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
+              gpsAlreadyActiveConf: 0.40,
+              branchIndex: payNSprayBranchIndex,
+            }));
+            sinceLastWaypointSec = 0;
+            if (reWp && reWp.ok) {
+              summary.payNSprayMarked = true;
+              causalVehicleLatched = true;
+              prevSliceHadStrongGps = true;
+              waypointFailCooldownSec = 0;
+            } else {
+              waypointFailCooldownSec = 40.0;
+            }
+          } else if (driveRes && driveRes.reason === "slice_complete" && Number(driveRes.elapsed) >= 5.0) {
+            prevSliceHadStrongGps = curGpsRatio >= 0.50;
+          }
+
+          const sliceLowRatio = (driveRes && Number(driveRes.elapsed) > 0)
+            ? ((Number(driveRes.sliceLowMotionSec) || 0) / Number(driveRes.elapsed))
+            : 0;
+          const isGenuineFrozenSlice = Boolean(
+            driveRes &&
+            !driveRes.sliceMovedPhysically &&
+            (driveRes.frozenSceneDeadEngine ||
+              (driveRes.reason === "slice_complete" && Number(driveRes.elapsed) >= 5.0 && sliceLowRatio >= 0.45))
+          );
+          if (driveRes && (driveRes.sliceMovedPhysically || (driveRes.reason === "slice_complete" && sliceLowRatio < 0.20))) {
+            failedIgnitionAttempts = 0;
+            consecutiveFrozenSlices = 0;
+          } else if (isGenuineFrozenSlice) {
+            consecutiveFrozenSlices++;
+          }
+          // Epoch 16 Mid-Run Hotfix #1 (live_t5m.jpg): High-Centered / Belly-Stranded Vehicle Auto-Abandon!
+          // A shuttle bus high-centered on a timber guardrail rocks back-and-forth during ego_stuck_rev (briefly setting
+          // sliceMovedPhysically=true!) while repeating >=2 stuck reverses per slice or >=55% low motion with <4.5s
+          // sustained non-reverse driving. Abandon cleanly after 2 trapped slices (~40s) instead of looping 250s!
+          const revCountSlice = (driveRes && Number(driveRes.stuckReversesInSlice)) ? Number(driveRes.stuckReversesInSlice) : 0;
+          const sustainedDriveSlice = (driveRes && Number(driveRes.sliceSustainedDriveSec)) ? Number(driveRes.sliceSustainedDriveSec) : 0;
+          const isTrappedHighCenteredSlice = Boolean(
+            driveRes &&
+            driveRes.reason === "slice_complete" &&
+            Number(driveRes.elapsed) >= 8.0 &&
+            sustainedDriveSlice < 4.5 &&
+            (revCountSlice >= 2 || sliceLowRatio >= 0.55)
+          );
+          if (driveRes && driveRes.reason === "vehicle_trapped_zero_motion") {
+            consecutiveTrappedSlices = Math.max(consecutiveTrappedSlices, 2);
+          } else if (isTrappedHighCenteredSlice) {
+            consecutiveTrappedSlices += (revCountSlice >= 3 ? 2 : 1);
+          } else if (driveRes && driveRes.reason === "slice_complete" && revCountSlice === 0 && (sliceLowRatio < 0.35 || sustainedDriveSlice >= 4.5)) {
+            consecutiveTrappedSlices = 0;
+          }
+          if (driveRes && driveRes.hotwireRingFailed) {
+            failedIgnitionAttempts++;
+          }
 
           if (ctx.obs.s1 === "menu") break;
 
           const needsK3 = Boolean((ctx.flags && ctx.flags.k3NeedsHotwire) || (driveRes && driveRes.needsHotwire));
           if (needsK3 && (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched)) {
             cycleYielded = true;
-            const hwPost = yield* ctx.call("k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
-            if (hwPost && hwPost.hotwired) summary.hotwireCount++;
+            // If triggered by open-hood dead engine or visible (R) hotwire ring, solve (R) ignition first, then k3_hotwire ○ fallback!
+            let solvedByRing = false;
+            if ((driveRes && driveRes.openHoodDeadEngine) || isTopdownHotwireActive(ctx)) {
+              const lpIgn = yield* ctx.call("qte_lockpick", Object.assign(
+                { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, falseRingAbortSec: 0, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
+                (c.steal && c.steal.lockpick) || {}
+              ));
+              if (lpIgn && lpIgn.ok) {
+                solvedByRing = true;
+                summary.hotwireCount++;
+              } else {
+                failedIgnitionAttempts++;
+              }
+            }
+            if (!solvedByRing && !ctx.obs.engineRunning) {
+              const hwPost = yield* ctx.call("k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
+              if (hwPost && hwPost.hotwired) {
+                summary.hotwireCount++;
+              } else {
+                failedIgnitionAttempts++;
+              }
+            }
+          }
+
+          // #427 Fix 3 + Epoch 16 Mid-Run Hotfix #1 + Pit Stop 16 (#515):
+          // Escape stubborn un-ignitable OR high-centered trapped car:
+          // - Top-down camera on trapped bus can read s1="on_foot" while minimapGpsConf>=0.35 (still seated!).
+          // - Driver door blocked by guardrail requires up to 3 clean triangle presses (0.30s hold + 2.50s slide-to-passenger-door wait)
+          //   and MUST NOT treat exit as complete while s1==="in_vehicle" || minimapGpsConf >= 0.35!
+          // - Once truly on foot, sprint (K6-clean `cross`) AWAY along clearest depth/road corridor for 4.5s so
+          //   lock_and_approach_target does NOT immediately re-enter the same abandoned bus!
+          if (!globalShadow && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2)) {
+            summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
+            const stillSeatedInVeh = () =>
+              ctx.obs.s1 === "in_vehicle" || Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
+            for (let exitTry = 1; exitTry <= 3 && ctx.obs.s1 !== "menu"; exitTry++) {
+              let abT = 0;
+              while (abT < 0.30 && ctx.obs.s1 !== "menu") {
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:abandon_stubborn_car_tri" };
+                abT += stepDt(ctx.obs);
+              }
+              abT = 0;
+              while (abT < 2.50 && ctx.obs.s1 !== "menu") {
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_exit" };
+                abT += stepDt(ctx.obs);
+                if (abT >= 1.20 && !stillSeatedInVeh()) break;
+              }
+              if (!stillSeatedInVeh()) break;
+            }
+            const gpsSeatedNow = () => Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
+            if (!gpsSeatedNow() && ctx.obs.s1 !== "menu") {
+              let abT = 0;
+              while (abT < 4.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
+                cycleYielded = true;
+                const d9 = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
+                  ? ctx.obs.corridorDepth9
+                  : null;
+                const r9 = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
+                  ? ctx.obs.corridorRoad9
+                  : null;
+                const hood = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                  ? ctx.obs.upperHoodLCR
+                  : [0.5, 0.5, 0.5];
+                let awaySteer = Number(hood[2]) >= Number(hood[0]) ? 0.55 : -0.55;
+                if (d9) {
+                  let bestScore = -1;
+                  let bestIdx = 4;
+                  for (let bi = 0; bi < 9; bi++) {
+                    const dVal = Number(d9[bi]) || 0;
+                    const rVal = r9 ? (Number(r9[bi]) || 0) : 0;
+                    const sc = dVal * 0.65 + rVal * 0.35;
+                    if (sc > bestScore) { bestScore = sc; bestIdx = bi; }
+                  }
+                  awaySteer = Math.max(-0.85, Math.min(0.85, (bestIdx - 4) * 0.22));
+                }
+                const camRx = Math.max(-0.45, Math.min(0.45, awaySteer * 0.50));
+                yield {
+                  lx: Number(awaySteer.toFixed(3)),
+                  ly: -1.0,
+                  rx: Number(camRx.toFixed(3)),
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: ["cross"],
+                  stage: "on_foot",
+                  tag: "pos:abandon_stubborn_car_walk",
+                };
+                abT += stepDt(ctx.obs);
+              }
+            }
+            causalVehicleLatched = false;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            failedIgnitionAttempts = 0;
+            consecutiveFrozenSlices = 0;
+            consecutiveTrappedSlices = 0;
+            break;
           }
         }
 
@@ -2075,15 +2597,32 @@
             })
           );
           summary.sell = sellRes;
-          summary.sold = Boolean(sellRes && sellRes.sold);
+          const verifiedSaleRes = Boolean(
+            sellRes &&
+            sellRes.ok === true &&
+            sellRes.sold === true &&
+            sellRes.reason === "car_sold" &&
+            Number(sellRes.confirms || 0) >= 1 &&
+            !(Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45)
+          );
+          summary.sold = verifiedSaleRes;
           if (summary.sold) {
             causalVehicleLatched = false;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            payNSprayBranchIndex = (payNSprayBranchIndex + 1) % 6;
+            summary.payNSprayBranchIndex = payNSprayBranchIndex;
           }
           if (summary.sold || (sellRes && sellRes.bypassed) || !continuous) {
+            const safeSellReason = summary.sold
+              ? "car_sold"
+              : ((sellRes && sellRes.reason && sellRes.reason !== "car_sold") ? sellRes.reason : "sell_menu_finished");
             return {
-              ok: Boolean(sellRes && sellRes.ok),
+              ok: Boolean(summary.sold || (sellRes && sellRes.ok && sellRes.bypassed)),
               stage: "sell_car_menu",
-              reason: (sellRes && sellRes.reason) || "sell_menu_finished",
+              reason: safeSellReason,
               summary: summary,
             };
           }
@@ -2132,13 +2671,19 @@
 
     let rounds = 0;
     let salesCount = 0;
+    let payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.payNSprayBranchIndex !== undefined ? c.payNSprayBranchIndex : c.branchIndex) || 0)));
     let lastResult = null;
 
     while (rounds < maxRounds) {
       rounds++;
-      lastResult = yield* ctx.call("steal_and_sell_car", c);
+      lastResult = yield* ctx.call("steal_and_sell_car", Object.assign({}, c, {
+        payNSprayBranchIndex: payNSprayBranchIndex,
+      }));
       if (lastResult && lastResult.summary && lastResult.summary.sold) {
         salesCount++;
+        payNSprayBranchIndex = (lastResult.summary.payNSprayBranchIndex !== undefined && Number.isFinite(Number(lastResult.summary.payNSprayBranchIndex)))
+          ? (Math.floor(Number(lastResult.summary.payNSprayBranchIndex)) % 6)
+          : ((payNSprayBranchIndex + 1) % 6);
       }
       if (rounds >= maxRounds) {
         break;
@@ -2163,6 +2708,7 @@
       reason: "main_loop_completed",
       rounds: rounds,
       salesCount: salesCount,
+      payNSprayBranchIndex: payNSprayBranchIndex,
       lastResult: lastResult,
     };
   }

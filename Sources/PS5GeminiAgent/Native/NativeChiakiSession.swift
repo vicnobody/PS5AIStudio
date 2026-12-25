@@ -1947,6 +1947,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         navSteerAux: cachedOut.s1.navSteerAux,
                         minimapNavSteer: cachedOut.s1.minimapNavSteer,
                         minimapGpsConf: cachedOut.s1.minimapGpsConf,
+                        gpsBehindVehicle: cachedOut.s1.minimapNav.gpsBehindVehicle,
+                        gpsUturnNeeded: cachedOut.s1.minimapNav.gpsUturnNeeded,
                         nearestVeh: nearestVehArr,
                         vehFrac: cachedOut.s1.vehFrac,
                         lowerCenterVehFrac: cachedOut.s1.lowerCenterVehFrac,

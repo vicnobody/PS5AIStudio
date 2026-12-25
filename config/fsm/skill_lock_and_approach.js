@@ -514,8 +514,8 @@
         sidestepDepthThresh: clamp(readParam(lv, c, "sidestepDepthThresh", 0.24), 0.12, 0.40),
         sidestepMaxTargetArea: clamp(readParam(lv, c, "sidestepMaxTargetArea", 0.068), 0.02, 0.18),
         sidestepLx: clamp(readParam(lv, c, "sidestepLx", 0.72), 0.35, 0.82),
-        acquirePanRx: clamp(readParam(lv, c, "acquirePanRx", 0.28), 0.08, 0.38),
-        acquireWalkLy: clamp(readParam(lv, c, "acquireWalkLy", -0.42), -0.75, 0.0),
+        acquirePanRx: clamp(readParam(lv, c, "acquirePanRx", 0.42), 0.08, 0.44),
+        acquireWalkLy: clamp(readParam(lv, c, "acquireWalkLy", -0.45), -0.75, 0.0),
         sweepHalfPeriodSec: clamp(readParam(lv, c, "sweepHalfPeriodSec", 5.8), 1.5, 9.0),
         acquireVehFracMin: clamp(readParam(lv, c, "acquireVehFracMin", 0.065), 0.03, 0.25),
         dipMinDelta: clamp(readParam(lv, c, "dipMinDelta", 0.16), 0.08, 0.40),
@@ -577,6 +577,12 @@
     let closeContactStreakSec = 0.0;
     let snagStuckSec = 0.0;
     let snagEscapeLeftSec = 0.0;
+    let acquireStuckSec = 0.0;
+    let acquireUnstickLeftSec = 0.0;
+    let zeroMotionWalkSec = 0.0;
+    let approachHoodAnchor = null;
+    let frozenApproachSec = 0.0;
+    let railingVaultAttempts = 0;
     let sidestepTicks = 0;
     let reacquires = 0;
     let prevRx = 0.0;
@@ -612,9 +618,6 @@
     }
 
     function evaluateDockCondition(obs, corridor, o, dt) {
-      if (Number(obs && obs.qteCls) === 1) {
-        return "qte_door_prompt";
-      }
       const uC = corridor.hood[1];
       const uMin = Math.min(corridor.hood[0], corridor.hood[1], corridor.hood[2]);
       const vehFrac = (obs && obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0) ? Number(obs.vehFrac) : -1.0;
@@ -622,6 +625,13 @@
         ? Number(obs.lowerCenterVehFrac)
         : -1.0;
       const snapVehNow = parseNearestVeh(obs, o.maintainConfMin);
+      // Epoch 11 Mid-Run Hotfix #1: NEVER let a 1-frame VisionV31 `qteCls===1` blip on a hotel glass door / pedestrian
+      // dock in 2 steps when live vehicle segmentation confirms 0% car pixels (`vehFrac<0.04 && lowerVeh<0.04`)!
+      const hasExplicitVehSeg = vehFrac >= 0 && lowerVeh >= 0;
+      const emptyAirNoCarNow = hasExplicitVehSeg && vehFrac < 0.04 && lowerVeh < 0.04 && !snapVehNow && !track.locked;
+      if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
+        return "qte_door_prompt";
+      }
       const hasConfirmedVehTrack =
         (track.locked && (track.source === "nearest_veh" || track.peakConf >= o.acquireConfMin || vehFrac >= 0.18)) ||
         Boolean(snapVehNow && (snapVehNow.area >= 0.06 || snapVehNow.conf >= o.acquireConfMin));
@@ -639,11 +649,31 @@
         return "cv_door_prompt_sig";
       }
 
+      // Mid-Run Hotfix #2 (Epoch 7 live_t6m30.jpg): standing parallel beside a car's driver door fills the lower-center
+      // (`lowerVeh >= 0.35 && vehFrac >= 0.14`) while `upperHoodLCR` looks past the roof at 0.52..0.85 -> allow immediate dock!
+      // Pit Stop 7 (#457) + Epoch 11 Mid-Run Hotfix #1: honor `suppressFlankingDockSec` (e.g. 7.0s) across ALL semantic/bbox
+      // close-contact triggers after >=2 failed steal_car attempts so false glass-door / black-doormat segmentation NEVER re-docks in 2 steps!
+      const suppressCloseSec = Number(c.suppressFlankingDockSec) || 0;
+      const allowCloseContact = totalElapsed >= suppressCloseSec;
+      const flankingDoorClose =
+        allowCloseContact &&
+        hasConfirmedVehTrack &&
+        lowerVeh >= 0.35 &&
+        vehFrac >= 0.14;
       const semanticClose =
+        allowCloseContact &&
         hasConfirmedVehTrack &&
         ((vehFrac >= o.dockVehFracMin && uC < o.dockHoodMax) ||
-          (lowerVeh >= o.dockLowerVehMin && (uC < o.dockHoodMax + 0.02 || uMin < o.dockHoodMax)));
+          (lowerVeh >= o.dockLowerVehMin && (uC < o.dockHoodMax + 0.02 || uMin < o.dockHoodMax)) ||
+          flankingDoorClose);
+      const boxVehSupported =
+        !hasExplicitVehSeg ||
+        vehFrac >= 0.06 ||
+        lowerVeh >= 0.06 ||
+        (track.source === "nearest_veh" && track.peakConf >= o.acquireConfMin);
       const boxClose =
+        allowCloseContact &&
+        boxVehSupported &&
         track.locked &&
         track.emaArea >= o.dockBoxAreaMin &&
         Math.abs(track.emaCx - o.targetAimX) <= 0.24 &&
@@ -777,13 +807,31 @@
         const smoothPanRx = round4(clamp(0.55 * targetRx + 0.45 * prevRx, -o.maxCamRx, o.maxCamRx));
         prevRx = smoothPanRx;
 
-        const walkLy = guide.centerClear ? o.acquireWalkLy : 0.0;
-        const walkLx = guide.centerClear ? round4(clamp(guide.xStar * 0.55, -0.45, 0.45)) : 0.0;
+        let walkLy;
+        let walkLx;
+        let outRx = smoothPanRx;
+        if (acquireUnstickLeftSec > 0.0) {
+          walkLx = round4(clamp(sweepDir * 0.75, -0.80, 0.80));
+          walkLy = 0.55; // step back & pivot away from wall/pillar
+          outRx = round4(clamp(sweepDir * 0.42, -0.44, 0.44));
+        } else if (guide.centerClear) {
+          walkLy = o.acquireWalkLy;
+          walkLx = round4(clamp(guide.xStar * 0.55, -0.45, 0.45));
+        } else {
+          // Facing wall/pillar in dark garage: NEVER freeze at lx=0, ly=0! Pivot smoothly toward open side!
+          const uL = corridor.hood[0];
+          const uC = corridor.hood[1];
+          const uR = corridor.hood[2];
+          const openSign = Math.abs(uR - uL) >= 0.04 ? (uR >= uL ? 1.0 : -1.0) : sweepDir;
+          walkLx = round4(clamp(openSign * 0.72, -0.78, 0.78));
+          walkLy = uC < 0.22 ? 0.35 : -0.35;
+          outRx = round4(clamp(openSign * 0.42, -0.44, 0.44));
+        }
 
         yield {
           lx: walkLx,
           ly: round4(walkLy),
-          rx: smoothPanRx,
+          rx: outRx,
           ry: 0,
           r2: 0,
           l2: 0,
@@ -795,6 +843,99 @@
         totalElapsed += dt;
         acquireSec += dt;
         sweepPhaseSec += dt;
+
+        const acqMotion = Number((ctx.obs && ctx.obs.motion) || 0);
+        // Pit Stop 6 Fix: Also accumulate balcony/railing frozen timer across `acquire_target` <-> `approach_flank`
+        // flickers when pushing forward (`walkLy <= -0.35`) with frozen `upperHoodLCR` and small `vehFrac < 0.14`!
+        const acqVehFrac = Number((ctx.obs && ctx.obs.vehFrac) || 0);
+        if (walkLy <= -0.35 && acqVehFrac < 0.14 && acquireUnstickLeftSec <= 0.0) {
+          const auL = corridor.hood[0];
+          const auC = corridor.hood[1];
+          const auR = corridor.hood[2];
+          if (!approachHoodAnchor) {
+            approachHoodAnchor = [auL, auC, auR];
+            frozenApproachSec = 0.0;
+          } else {
+            const acqDrift = (Math.abs(auL - approachHoodAnchor[0]) + Math.abs(auC - approachHoodAnchor[1]) + Math.abs(auR - approachHoodAnchor[2])) / 3.0;
+            if (acqDrift >= 0.085) {
+              approachHoodAnchor = [auL, auC, auR];
+              frozenApproachSec = 0.0;
+            } else {
+              frozenApproachSec += dt;
+              if (frozenApproachSec >= 4.5) {
+                frozenApproachSec = 0.0;
+                approachHoodAnchor = null;
+                railingVaultAttempts++;
+                if (railingVaultAttempts === 1) {
+                  let vt = 0.0;
+                  while (vt < 0.18 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:lock_vault_railing_square" };
+                    const vdt = stepDt(ctx.obs);
+                    vt += vdt;
+                    totalElapsed += vdt;
+                  }
+                  vt = 0.0;
+                  while (vt < 0.16 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
+                    const vdt = stepDt(ctx.obs);
+                    vt += vdt;
+                    totalElapsed += vdt;
+                  }
+                  vt = 0.0;
+                  while (vt < 0.85 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
+                    const vdt = stepDt(ctx.obs);
+                    vt += vdt;
+                    totalElapsed += vdt;
+                  }
+                } else {
+                  const escSign = (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0;
+                  let bt = 0.0;
+                  while (bt < 3.50 && totalElapsed < o.timeoutSec) {
+                    yield { lx: round4(0.85 * escSign), ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
+                    const bdt = stepDt(ctx.obs);
+                    bt += bdt;
+                    totalElapsed += bdt;
+                  }
+                  return {
+                    ok: false,
+                    reason: "railing_trap_escaped",
+                    escapedRailing: true,
+                    finalVehBox: track.lastBox,
+                    stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec), railingVaultAttempts: railingVaultAttempts },
+                  };
+                }
+              }
+            }
+          }
+        }
+        if (acquireUnstickLeftSec > 0.0) {
+          acquireUnstickLeftSec = Math.max(0.0, acquireUnstickLeftSec - dt);
+          acquireStuckSec = 0.0;
+        } else if (acqMotion < 0.22) {
+          acquireStuckSec += dt;
+          if (acquireStuckSec >= 2.0) {
+            acquireUnstickLeftSec = 1.2;
+            acquireStuckSec = 0.0;
+            sweepDir = -sweepDir;
+          }
+        } else {
+          acquireStuckSec = 0.0;
+        }
+        if ((Math.abs(walkLy) >= 0.30 || Math.abs(walkLx) >= 0.40) && acqMotion < 0.10) {
+          zeroMotionWalkSec += dt;
+          if (zeroMotionWalkSec >= 5.0 && obs.s1 !== "menu") {
+            return {
+              ok: false,
+              reason: "suspected_seated_in_vehicle",
+              suspectedInVehicle: true,
+              finalVehBox: track.lastBox,
+              stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+            };
+          }
+        } else if (acqMotion >= 0.25) {
+          zeroMotionWalkSec = 0.0;
+        }
         continue;
       }
 
@@ -892,6 +1033,119 @@
           }
         } else {
           snagStuckSec = 0.0;
+        }
+
+        // First-Principles Balcony/Railing Trap Detector (Epoch 5 c02/c04 fix!):
+        // Passing traffic below a waist-high balcony railing inflates `motion` (0.4..3.2), masking zero-motion snag guards,
+        // while Jason's camera stays frozen behind the railing (`upperHoodLCR` drift < 0.075 & target area stays small < 0.075)!
+        const uLNow = corridor.hood[0];
+        const uCNow = corridor.hood[1];
+        const uRNow = corridor.hood[2];
+        if (ctrl.ly <= -0.35 && track.emaArea < 0.085 && closeContactStreakSec < 0.04) {
+          if (!approachHoodAnchor) {
+            approachHoodAnchor = [uLNow, uCNow, uRNow];
+            frozenApproachSec = 0.0;
+          } else {
+            const appDrift = (Math.abs(uLNow - approachHoodAnchor[0]) + Math.abs(uCNow - approachHoodAnchor[1]) + Math.abs(uRNow - approachHoodAnchor[2])) / 3.0;
+            if (appDrift >= 0.085) {
+              approachHoodAnchor = [uLNow, uCNow, uRNow];
+              frozenApproachSec = 0.0;
+            } else {
+              frozenApproachSec += dt;
+              if (frozenApproachSec >= 4.5) {
+                frozenApproachSec = 0.0;
+                approachHoodAnchor = null;
+                railingVaultAttempts++;
+                if (railingVaultAttempts === 1) {
+                  // Attempt #1: K6-clean □ square vault + ✕ cross climb pulse over waist-high railing / fence / hedge!
+                  let vt = 0.0;
+                  while (vt < 0.18 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:lock_vault_railing_square" };
+                    const vdt = stepDt(ctx.obs);
+                    vt += vdt;
+                    totalElapsed += vdt;
+                  }
+                  vt = 0.0;
+                  while (vt < 0.16 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
+                    const vdt = stepDt(ctx.obs);
+                    vt += vdt;
+                    totalElapsed += vdt;
+                  }
+                  vt = 0.0;
+                  while (vt < 0.85 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
+                    const vdt = stepDt(ctx.obs);
+                    vt += vdt;
+                    totalElapsed += vdt;
+                  }
+                } else {
+                  // Attempt #2+: Unclimbable balcony railing -> mandatory 3.5s 180° U-Turn Backout ignoring distant vehDet!
+                  const escSign = (railingVaultAttempts % 2 === 0) ? 1.0 : -1.0;
+                  let bt = 0.0;
+                  while (bt < 3.50 && totalElapsed < o.timeoutSec) {
+                    yield {
+                      lx: round4(0.85 * escSign),
+                      ly: 1.0,
+                      rx: 0.45,
+                      ry: 0,
+                      r2: 0,
+                      l2: 0,
+                      buttons: [],
+                      stage: "on_foot",
+                      tag: "pos:railing_uturn_escape",
+                    };
+                    const bdt = stepDt(ctx.obs);
+                    bt += bdt;
+                    totalElapsed += bdt;
+                  }
+                  return {
+                    ok: false,
+                    reason: "railing_trap_escaped",
+                    escapedRailing: true,
+                    finalVehBox: track.lastBox,
+                    stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec), railingVaultAttempts: railingVaultAttempts },
+                  };
+                }
+              }
+            }
+          }
+        } else {
+          approachHoodAnchor = null;
+          frozenApproachSec = 0.0;
+        }
+
+        // First-Principles Seated-In-Car Trap Guard: if full walk stick (|ly|>=0.35 || |lx|>=0.40) yields literally
+        // zero motion (<0.10) for >=4.5s continuously, we are almost certainly STILL SEATED IN A CAR (or blocked by
+        // smartphone overlay) where on-foot LY does nothing! Abort well before 30s K2_ZERO_MOTION_STOP so caller
+        // runs a driving R2/L2 probe and re-latches driving cleanly!
+        if ((Math.abs(ctrl.ly) >= 0.35 || Math.abs(ctrl.lx) >= 0.40) && motionNow < 0.10) {
+          zeroMotionWalkSec += dt;
+          if (zeroMotionWalkSec >= 4.5 && obs.s1 !== "menu") {
+            return {
+              ok: false,
+              reason: "suspected_seated_in_vehicle",
+              suspectedInVehicle: true,
+              finalVehBox: track.lastBox,
+              trackedTarget: {
+                source: track.source,
+                emaCx: round4(track.emaCx),
+                emaCy: round4(track.emaCy),
+                emaArea: round4(track.emaArea),
+                peakConf: round4(track.peakConf),
+                dropoutCount: track.dropoutCount,
+              },
+              stats: {
+                elapsedSec: round3(totalElapsed),
+                acquireSec: round3(acquireSec),
+                approachSec: round3(approachSec),
+                sidestepTicks: sidestepTicks,
+                reacquires: reacquires,
+              },
+            };
+          }
+        } else if (motionNow >= 0.25) {
+          zeroMotionWalkSec = 0.0;
         }
         continue;
       }

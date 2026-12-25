@@ -66,6 +66,11 @@
       allowButtons: ["dpad_down", "dpad_up", "cross", "circle"],
       axisLimits: {},
     },
+    dismiss_phone: {
+      allowAxes: [],
+      allowButtons: ["circle"],
+      axisLimits: {},
+    },
     on_foot: {
       allowAxes: ["lx", "ly", "rx"],
       allowButtons: ["cross"],
@@ -215,7 +220,14 @@
         cleanTag.indexOf("steal_getaway") >= 0 ||
         cleanTag === "crash_cut_brake" ||
         cleanTag === "upper_hood_brake" ||
+        cleanTag === "upper_hood_reverse" ||
         cleanTag === "upper_hood_pullout" ||
+        cleanTag === "proactive_depth_avoid" ||
+        cleanTag === "gps_uturn_turn" ||
+        cleanTag === "gps_uturn_rev" ||
+        cleanTag === "paynspray_bay_settle" ||
+        cleanTag === "evade_police_drive" ||
+        cleanTag === "evade_police_rev" ||
         cleanTag === "drop_phantom_l2" ||
         cleanTag === "ood_caution" ||
         cleanTag === "cruise_floor" ||

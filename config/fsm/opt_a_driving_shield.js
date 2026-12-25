@@ -53,9 +53,9 @@
       // 3. 3-in-1 Corridor Driving SF (100% SF default; live-tunable via __FSM_OVERRIDES__)
       takeoverActConf: 1.01,
       takeoverOodConf: 1.01,
-      wRoad: 0.40,
-      wNav: 0.40,
-      wCenter: 0.20,
+      wRoad: 0.34,
+      wNav: 0.52,
+      wCenter: 0.14,
       wRoadNoNav: 0.60,
       wCenterNoNav: 0.40,
       corridorCruiseR2: 0.65,
@@ -466,7 +466,9 @@
         if (egoStuckTimer >= o.egoStuckSec) {
           egoStuckTimer = 0.0;
           wallWedgeTimer = 0.0;
-          egoUnstuckSteer = steerOpen;
+          egoUnstuckSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
+            ? C.computeAwayFromCloserHoodSteer(uL, uR, obs.corridorDepth9, -1)
+            : -steerOpen;
           egoUnstuckLeftSec = Math.max(0.0, o.egoUnstuckSec - dt);
           if (egoUnstuckLeftSec <= 0.0) {
             egoUnstuckCooldownSec = o.egoUnstuckCooldownSec;

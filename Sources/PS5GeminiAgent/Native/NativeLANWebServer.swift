@@ -846,8 +846,10 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["vlmTuningActive"] = vlmTuningActive
                 payload["mapSearchRunning"] = model.mapSearchState.isRunning
                 payload["waypointConfirmed"] = model.mapSearchState.waypointConfirmed
-                payload["gpsDetected"] = out.s1.hasGpsAux
-                payload["minimapVisible"] = out.s1.hasGpsAux || (out.s1.state != .menu && out.s1.state != .map)
+                payload["gpsDetected"] = out.s1.hasGpsAux || out.s1.minimapGpsConf >= 0.35
+                payload["gpsBehindVehicle"] = out.s1.minimapNav.gpsBehindVehicle
+                payload["gpsUturnNeeded"] = out.s1.minimapNav.gpsUturnNeeded
+                payload["minimapVisible"] = out.s1.hasGpsAux || out.s1.minimapGpsConf >= 0.35 || (out.s1.state != .menu && out.s1.state != .map)
                 payload["hasMarkedSprayShop"] = model.worldModelV3.isSprayShopMarked(nowTs: nowTs)
                 payload["liveControl"] = model.isLiveControl
                 payload["streamFPS"] = model.streamFPS

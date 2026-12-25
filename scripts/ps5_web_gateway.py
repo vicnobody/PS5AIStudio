@@ -46,6 +46,37 @@ LEASE_JSON_PATH = Path(
         str(PROJECT_ROOT / "world_model" / "v3_live_audit" / "ps5_sandbox_lease.json"),
     )
 )
+SCOREBOARD_LIVE_PATH = Path(
+    os.environ.get(
+        "PS5_SCOREBOARD_LIVE_PATH",
+        str(PROJECT_ROOT / "world_model" / "v3_live_audit" / "epoch_scoreboard_live.json"),
+    )
+)
+SCOREBOARD_HISTORY_PATH = Path(
+    os.environ.get(
+        "PS5_SCOREBOARD_HISTORY_PATH",
+        str(PROJECT_ROOT / "world_model" / "v3_live_audit" / "epoch_scoreboard_history.json"),
+    )
+)
+SCOREBOARD_CHARTS_DIR = Path(
+    os.environ.get(
+        "PS5_SCOREBOARD_CHARTS_DIR",
+        str(PROJECT_ROOT / "world_model" / "v3_live_audit" / "epoch_charts"),
+    )
+)
+SPRINT_DATASET_DIR = Path(
+    os.environ.get(
+        "PS5_SPRINT_DATASET_DIR",
+        str(PROJECT_ROOT / "world_model" / "v3_live_audit" / "v40_sprint_dataset"),
+    )
+)
+SPRINT_MANIFEST_PATH = SPRINT_DATASET_DIR / "sprint_dataset_manifest.json"
+ALLOWED_SCOREBOARD_CLIP_BUCKETS = (
+    "gold_sell_runs",
+    "gold_survival_recoveries",
+    "gold_corridor_and_nearmiss",
+    "evidence_before_fix",
+)
 APP_BUNDLE_PATH = os.environ.get(
     "PS5_APP_BUNDLE_PATH",
     "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio/dist/PS5 AI Studio.app",
@@ -1887,6 +1918,328 @@ async def api_v3_lease() -> JSONResponse:
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
+def _humanize_clip_title(clip: Dict[str, Any]) -> str:
+    sum_zh = str(clip.get("summaryZh") or "").strip()
+    if sum_zh:
+        return sum_zh
+    nf = str(clip.get("namedFile") or "")
+    stem = Path(nf).stem
+    stem = re.sub(r"^\d{8}_\d{4}_epoch\d+_", "", stem)
+    stem = stem.replace("_evidence10s", "").replace("_", " ").strip()
+    return stem[:52] if stem else nf[:52]
+
+
+def _load_featured_clips_by_epoch() -> tuple[Dict[int, List[Dict[str, Any]]], Dict[int, str], str]:
+    by_epoch: Dict[int, List[Dict[str, Any]]] = {}
+    chart_drive_by_epoch: Dict[int, str] = {}
+    drive_root_url = ""
+    if not SPRINT_MANIFEST_PATH.exists():
+        return by_epoch, chart_drive_by_epoch, drive_root_url
+    try:
+        manifest = json.loads(SPRINT_MANIFEST_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return by_epoch, chart_drive_by_epoch, drive_root_url
+    if not isinstance(manifest, dict):
+        return by_epoch, chart_drive_by_epoch, drive_root_url
+
+    gd = manifest.get("googleDrive") or {}
+    if isinstance(gd, dict):
+        drive_root_url = str(gd.get("rootFolderUrl") or "")
+
+    epochs_obj = manifest.get("epochs") or {}
+    if isinstance(epochs_obj, dict):
+        for ep_val in epochs_obj.values():
+            if not isinstance(ep_val, dict):
+                continue
+            ep_num = int(ep_val.get("epoch") or 0)
+            if ep_num <= 0:
+                continue
+            cdu = str(ep_val.get("chartDriveUrl") or "").strip()
+            if cdu:
+                chart_drive_by_epoch[ep_num] = cdu
+
+    raw_clips = manifest.get("clips") or []
+    grouped: Dict[int, List[Dict[str, Any]]] = {}
+    if isinstance(raw_clips, list):
+        for c in raw_clips:
+            if not isinstance(c, dict):
+                continue
+            bucket = str(c.get("bucket") or "")
+            if bucket not in ALLOWED_SCOREBOARD_CLIP_BUCKETS:
+                continue
+            ep_num = int(c.get("epoch") or 0)
+            if ep_num <= 0:
+                continue
+            grouped.setdefault(ep_num, []).append(c)
+
+    bucket_rank = {
+        "gold_sell_runs": 0,
+        "gold_survival_recoveries": 1,
+        "gold_corridor_and_nearmiss": 2,
+        "evidence_before_fix": 3,
+    }
+
+    def _serialize_clip(c: Dict[str, Any]) -> Dict[str, Any]:
+        bucket = str(c.get("bucket") or "")
+        kind_val = str(c.get("kind") or "").lower()
+        is_gold = (kind_val == "highlight") or bucket.startswith("gold_")
+        nf = str(c.get("namedFile") or "")
+        local_candidate: Optional[Path] = None
+        for raw_p in (c.get("localPath"), c.get("absPath")):
+            if raw_p:
+                p = Path(str(raw_p))
+                if p.exists() and p.is_file():
+                    local_candidate = p
+                    break
+        if local_candidate is None and c.get("relPath"):
+            p = SPRINT_DATASET_DIR / str(c.get("relPath"))
+            if p.exists() and p.is_file():
+                local_candidate = p
+        if local_candidate is None and bucket and nf:
+            p = SPRINT_DATASET_DIR / bucket / Path(nf).name
+            if p.exists() and p.is_file():
+                local_candidate = p
+
+        has_local = False
+        local_url = ""
+        if local_candidate is not None:
+            try:
+                rel = local_candidate.resolve().relative_to(SPRINT_DATASET_DIR.resolve())
+                if len(rel.parts) == 2 and rel.parts[0] in ALLOWED_SCOREBOARD_CLIP_BUCKETS:
+                    has_local = True
+                    local_url = f"/api/v3/scoreboard/clip/{rel.parts[0]}/{rel.parts[1]}"
+            except Exception:
+                pass
+
+        dur = float(c.get("retainedDurationSec") or c.get("durationSec") or 0.0)
+        badge = str(c.get("badge") or ("🎬 Highlight" if is_gold else "🔍 Evidence"))
+        return {
+            "role": "highlight" if is_gold else "evidence",
+            "badge": badge,
+            "bucket": bucket,
+            "namedFile": nf,
+            "title": _humanize_clip_title(c),
+            "durationSec": round(dur, 1),
+            "driveUrl": str(c.get("driveUrl") or ""),
+            "localUrl": local_url,
+            "hasLocal": has_local,
+        }
+
+    # Prefer curated manifest["epochs"][epoch_NN]["featuredClips"] when provided by data-steward
+    if isinstance(epochs_obj, dict):
+        for ep_val in epochs_obj.values():
+            if not isinstance(ep_val, dict):
+                continue
+            ep_num = int(ep_val.get("epoch") or 0)
+            fcs = ep_val.get("featuredClips")
+            if ep_num > 0 and isinstance(fcs, list) and fcs:
+                by_epoch[ep_num] = [_serialize_clip(c) for c in fcs[:2] if isinstance(c, dict)]
+
+    for ep_num, clist in grouped.items():
+        if ep_num in by_epoch and by_epoch[ep_num]:
+            continue
+        golds = [c for c in clist if str(c.get("bucket") or "").startswith("gold_")]
+        evids = [c for c in clist if str(c.get("bucket") or "") == "evidence_before_fix"]
+        golds.sort(key=lambda c: (bucket_rank.get(str(c.get("bucket") or ""), 9), -float(c.get("retainedDurationSec") or 0.0)))
+        evids.sort(key=lambda c: -float(c.get("retainedDurationSec") or 0.0))
+        picked: List[Dict[str, Any]] = []
+        if golds:
+            picked.append(golds[0])
+        if evids:
+            picked.append(evids[0])
+        elif len(golds) >= 2:
+            picked.append(golds[1])
+        if not picked and evids:
+            picked = evids[:2]
+        elif len(picked) == 1 and len(evids) >= 2 and not golds:
+            picked.append(evids[1])
+        by_epoch[ep_num] = [_serialize_clip(c) for c in picked[:2]]
+
+    return by_epoch, chart_drive_by_epoch, drive_root_url
+
+
+def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]) -> Dict[str, Any]:
+    now_local = datetime.now().astimezone()
+    sec_in_15m = (now_local.minute % 15) * 60 + now_local.second
+    is_run_window = sec_in_15m < 600
+    phase_label = "RUN 00–10m" if is_run_window else "PIT STOP 10–15m"
+    phase_code = "RUN" if is_run_window else "PIT_STOP"
+    rem_sec = (600 - sec_in_15m) if is_run_window else (900 - sec_in_15m)
+
+    # Compute 12h sprint slot (Epoch 1..48 starting 19:00 local)
+    mins_since_19 = ((now_local.hour - 19) % 24) * 60 + now_local.minute
+    sprint_slot = (mins_since_19 // 15) + 1 if mins_since_19 < 12 * 60 else 0
+
+    live_data: Optional[Dict[str, Any]] = None
+    if SCOREBOARD_LIVE_PATH.exists():
+        try:
+            live_data = json.loads(SCOREBOARD_LIVE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            live_data = None
+
+    history_list: List[Dict[str, Any]] = []
+    if SCOREBOARD_HISTORY_PATH.exists():
+        try:
+            parsed_h = json.loads(SCOREBOARD_HISTORY_PATH.read_text(encoding="utf-8"))
+            if isinstance(parsed_h, dict):
+                parsed_h = parsed_h.get("epochs") or []
+            if isinstance(parsed_h, list):
+                history_list = [e for e in parsed_h if isinstance(e, dict)]
+        except Exception:
+            history_list = []
+
+    charts: List[str] = []
+    if SCOREBOARD_CHARTS_DIR.exists():
+        try:
+            charts = sorted(
+                [p.name for p in SCOREBOARD_CHARTS_DIR.glob("*.png") if p.is_file()],
+                reverse=True,
+            )[:48]
+        except Exception:
+            charts = []
+
+    live_stale_sec: Optional[float] = None
+    if SCOREBOARD_LIVE_PATH.exists():
+        try:
+            live_stale_sec = round(max(0.0, time.time() - SCOREBOARD_LIVE_PATH.stat().st_mtime), 1)
+        except Exception:
+            live_stale_sec = None
+
+    featured_by_epoch, chart_drive_by_epoch, drive_root_url = _load_featured_clips_by_epoch()
+    enriched_history: List[Dict[str, Any]] = []
+    for entry in history_list[-48:]:
+        ep_copy = dict(entry)
+        ep_num = int(ep_copy.get("epochId") or 0)
+        ep_copy["featuredClips"] = featured_by_epoch.get(ep_num, [])
+        if ep_num in chart_drive_by_epoch and not ep_copy.get("chartDriveUrl"):
+            ep_copy["chartDriveUrl"] = chart_drive_by_epoch[ep_num]
+        enriched_history.append(ep_copy)
+
+    return {
+        "ok": True,
+        "serverTime": now_local.strftime("%Y-%m-%d %H:%M:%S"),
+        "clock": {
+            "phase": phase_code,
+            "phaseLabel": phase_label,
+            "secInCycle": sec_in_15m,
+            "remainingSec": rem_sec,
+            "cycleTotalSec": 900,
+            "runDurationSec": 600,
+            "sprintSlot": sprint_slot,
+            "sprintTotal": 48,
+        },
+        "upstream": {
+            "online": _upstream_online,
+            "connected": bool(v3_data.get("connected", raw_status.get("connected", False))),
+            "aiRunning": bool(v3_data.get("aiRunning", raw_status.get("aiRunning", False))),
+            "s1State": str(v3_data.get("s1State") or "-"),
+            "motionEma": round(float(v3_data.get("motionEma") or 0.0), 2),
+            "gpsDetected": bool(v3_data.get("gpsDetected", False)),
+            "fullSFTakeover": bool(v3_data.get("fullSFTakeover", False)),
+        },
+        "liveStaleSec": live_stale_sec,
+        "live": live_data,
+        "history": enriched_history,
+        "charts": charts,
+        "driveRootUrl": drive_root_url,
+    }
+
+
+@app.get("/api/v3/scoreboard")
+async def api_v3_scoreboard() -> JSONResponse:
+    v3_data: Dict[str, Any] = {}
+    hit = _proxy_cache.get("v3_status")
+    if hit is not None and hit[1] == 200:
+        try:
+            v3_data = json.loads(hit[2])
+        except Exception:
+            v3_data = {}
+    async with _cache_lock:
+        raw = dict(_cached_raw)
+    payload = _read_scoreboard_payload(raw, v3_data)
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/v3/scoreboard/chart/{filename}")
+async def api_v3_scoreboard_chart(filename: str) -> Response:
+    safe_name = Path(filename).name
+    if not safe_name.endswith(".png") or "/" in filename or "\\" in filename or ".." in filename:
+        return JSONResponse({"ok": False, "error": "Invalid chart filename"}, status_code=400)
+    fpath = SCOREBOARD_CHARTS_DIR / safe_name
+    if not fpath.exists() or not fpath.is_file():
+        return JSONResponse({"ok": False, "error": "Chart not found"}, status_code=404)
+    return Response(content=fpath.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/v3/scoreboard/clip/{bucket}/{filename}")
+async def api_v3_scoreboard_clip(bucket: str, filename: str, request: Request) -> Response:
+    if bucket not in ALLOWED_SCOREBOARD_CLIP_BUCKETS:
+        return JSONResponse({"ok": False, "error": "Invalid clip bucket"}, status_code=400)
+    safe_name = Path(filename).name
+    if not safe_name.endswith(".mp4") or "/" in filename or "\\" in filename or ".." in filename:
+        return JSONResponse({"ok": False, "error": "Invalid clip filename"}, status_code=400)
+    fpath = (SPRINT_DATASET_DIR / bucket / safe_name).resolve()
+    try:
+        fpath.relative_to(SPRINT_DATASET_DIR.resolve())
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "Path outside dataset root"}, status_code=400)
+    if not fpath.exists() or not fpath.is_file():
+        return JSONResponse({"ok": False, "error": "Local clip not found (archived on Google Drive)"}, status_code=404)
+
+    file_size = fpath.stat().st_size
+    range_hdr = request.headers.get("range")
+    if range_hdr and range_hdr.startswith("bytes="):
+        m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+        if m:
+            start = int(m.group(1)) if m.group(1) else 0
+            end = int(m.group(2)) if m.group(2) else (file_size - 1)
+            start = max(0, min(start, file_size - 1))
+            end = max(start, min(end, file_size - 1))
+            chunk_len = end - start + 1
+
+            def _iter_range():
+                with fpath.open("rb") as fh:
+                    fh.seek(start)
+                    rem = chunk_len
+                    while rem > 0:
+                        buf = fh.read(min(65536, rem))
+                        if not buf:
+                            break
+                        rem -= len(buf)
+                        yield buf
+
+            return StreamingResponse(
+                _iter_range(),
+                status_code=206,
+                media_type="video/mp4",
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(chunk_len),
+                    "Cache-Control": "no-store",
+                },
+            )
+
+    def _iter_full():
+        with fpath.open("rb") as fh:
+            while True:
+                buf = fh.read(65536)
+                if not buf:
+                    break
+                yield buf
+
+    return StreamingResponse(
+        _iter_full(),
+        status_code=200,
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.get("/api/v3/fsm_lamps")
 async def api_v3_fsm_lamps() -> JSONResponse:
     res = await _cached_upstream_get("v3_status", "/api/v3/status", 0.060, "application/json", timeout=1.8, empty_204=False)
@@ -2875,6 +3228,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button class="desk-only" id="bVis" onclick="toggleVideo()">👁 隱藏畫面</button>
     <button id="bConn" class="ok" onclick="act(lite.connected?'disconnect':'connect')">⚡ 連線</button>
     <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ 開始 AI</button>
+    <a href="/scoreboard" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#1e1b4b);border:1px solid #38bdf8;color:#e0f2fe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🏆 15分計分板 ↗</a>
   </div>
 
   <nav class="tabs" aria-label="主導覽列">
@@ -3081,6 +3435,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
               <button type="button" class="sf-preset-btn" id="btnSfPreset0" onclick="applyWebTakeoverPreset('purenn')" title="設為 takeoverActConf=0.00 (純 V3.3 神經輸出)">🧠 純神經 0%</button>
               <button type="button" class="sf-preset-btn" onclick="setTab('tree')" style="border-color:#38bdf8;color:#7dd3fc;">🌳 Call Graph 圖</button>
               <a href="/api/v3/fsm/graph.html?autolive=1" target="_blank" class="sf-preset-btn" style="text-decoration:none;border-color:#34d399;color:#86efac;">🎛️ 節點編輯器 ↗</a>
+              <a href="/scoreboard" class="sf-preset-btn" style="text-decoration:none;border-color:#facc15;color:#fde047;background:#1e1b08;">🏆 15分 Epoch 計分板 ↗</a>
             </div>
           </div>
 
@@ -8675,6 +9030,549 @@ setInterval(fetchTabData, 1000);
 </body>
 </html>
 """
+
+
+SCOREBOARD_HTML = r"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PS5 AI Studio — 15-Min Epoch Live Scoreboard</title>
+<style>
+:root{--bg:#060a14;--card:#0d1526;--card2:#090f1e;--bd:#1e2d48;--txt:#eef4ff;--mut:#94a3b8;--cyan:#22d3ee;--ok:#22c55e;--warn:#facc15;--err:#ef4444;--purple:#c084fc;}
+*{box-sizing:border-box;margin:0;padding:0;}
+body{background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang TC",sans-serif;font-size:13px;line-height:1.45;}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;}
+.wrap{max-width:1320px;margin:0 auto;padding:12px 14px 48px;display:flex;flex-direction:column;gap:10px;}
+.topbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px 14px;}
+.back-btn{text-decoration:none;background:#132038;border:1px solid #2b426a;color:#bae6fd;border-radius:8px;padding:5px 10px;font-weight:800;font-size:12px;}
+.back-btn:hover{background:#1b2d4d;}
+.title{font-size:16px;font-weight:900;letter-spacing:.2px;color:#f8fafc;}
+.pill{padding:3px 9px;border-radius:999px;font-size:11px;font-weight:800;border:1px solid #293c5e;background:#0a1222;color:#cbd5e1;white-space:nowrap;}
+.clock-banner{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center;background:linear-gradient(135deg,#0c1830,#091224);border:1px solid #28426e;border-radius:12px;padding:12px 16px;}
+.clock-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:999px;font-size:12px;font-weight:900;}
+.clock-badge.run{background:#052e16;border:1px solid #22c55e;color:#86efac;}
+.clock-badge.pit{background:#3b2504;border:1px solid #f59e0b;color:#fde68a;}
+.clock-time{font-size:34px;font-weight:900;letter-spacing:1px;line-height:1.05;color:#22d3ee;}
+.clock-bar{height:7px;background:#09101f;border-radius:999px;overflow:hidden;border:1px solid #1e2d48;margin-top:8px;}
+.clock-bar-fill{height:100%;transition:width .4s ease;}
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;}
+.kpi{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:9px 11px;display:flex;flex-direction:column;gap:3px;}
+.kpi .lbl{font-size:10.5px;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.4px;}
+.kpi .val{font-size:22px;font-weight:900;line-height:1.15;}
+.kpi .sub{font-size:10.5px;color:#64748b;}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;}
+.card-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;}
+.card-title{font-size:13px;font-weight:900;color:#7dd3fc;}
+.chart-box{width:100%;background:#070c17;border:1px solid #1c2a44;border-radius:9px;padding:6px;position:relative;}
+svg.chart-svg{width:100%;display:block;}
+.checklist{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;}
+@media (max-width:820px){.checklist{grid-template-columns:repeat(4,1fr);}}
+.chk-step{background:#09101f;border:1px solid #1e2d48;border-radius:9px;padding:8px 6px;text-align:center;display:flex;flex-direction:column;gap:3px;position:relative;}
+.chk-step.done{background:#062519;border-color:#22c55e;color:#bbf7d0;}
+.chk-step.active{background:#0c233a;border-color:#38bdf8;box-shadow:0 0 12px rgba(56,189,248,.22);}
+.chk-step .st-num{font-size:10px;color:#64748b;font-weight:800;}
+.chk-step.done .st-num{color:#4ade80;}
+.chk-step .st-lbl{font-size:12px;font-weight:900;}
+.chk-step .st-meta{font-size:10px;color:#94a3b8;}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+@media (max-width:860px){.two-col{grid-template-columns:1fr;}}
+.bd-row{display:grid;grid-template-columns:155px 1fr 62px;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid #132036;font-size:11.5px;}
+.bd-track{height:8px;background:#08101f;border-radius:999px;overflow:hidden;border:1px solid #1b2a44;}
+.bd-fill{height:100%;border-radius:999px;}
+.ev-log{max-height:210px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;}
+.ev-item{display:flex;align-items:center;gap:8px;background:#09101f;border:1px solid #1c2a44;border-radius:7px;padding:5px 8px;font-size:11.5px;}
+.ev-item.inc{border-color:#7f1d1d;background:#1f0d13;}
+.tbl-wrap{overflow-x:auto;}
+table{width:100%;border-collapse:collapse;font-size:11.5px;}
+th,td{padding:7px 8px;text-align:right;border-bottom:1px solid #16233a;white-space:nowrap;}
+th{color:#94a3b8;font-weight:800;background:#09101f;position:sticky;top:0;}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2),th:last-child,td:last-child{text-align:left;}
+tr:hover td{background:#101c33;}
+a.chart-link{color:#38bdf8;text-decoration:none;font-weight:800;}
+a.chart-link:hover{text-decoration:underline;}
+.clip-cell{display:flex;flex-wrap:wrap;gap:4px;align-items:center;}
+.clip-pill{display:inline-flex;align-items:center;gap:4px;padding:2.5px 7px;border-radius:6px;font-size:11px;font-weight:800;text-decoration:none;cursor:pointer;border:1px solid #2b426a;background:#0b172c;color:#e0f2fe;white-space:nowrap;}
+.clip-pill.gold{background:#062519;border-color:#22c55e;color:#bbf7d0;}
+.clip-pill.evid{background:#291907;border-color:#f59e0b;color:#fde68a;}
+.clip-pill:hover{filter:brightness(1.18);}
+.clip-sub{font-size:10px;padding:2px 5px;border-radius:5px;border:1px solid #334155;background:#0a1222;color:#93c5fd;text-decoration:none;font-weight:800;}
+.clip-sub:hover{background:#172554;color:#e0f2fe;}
+.vmodal-bg{position:fixed;inset:0;background:rgba(2,6,15,.84);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;z-index:999;padding:14px;}
+.vmodal-bg.open{display:flex;}
+.vmodal{width:min(960px,96vw);background:#0c1426;border:1px solid #2d4670;border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:9px;box-shadow:0 24px 60px rgba(0,0,0,.65);}
+.vmodal-hd{display:flex;align-items:center;gap:10px;}
+.vmodal video{width:100%;max-height:72vh;background:#000;border-radius:9px;border:1px solid #1e2d48;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <a class="back-btn" href="/">← 主控制台</a>
+    <span class="title">🏆 PS5 AI Studio · 15-Minute Epoch Live Scoreboard</span>
+    <span class="pill mono" id="pUpstream">⚪ 連線讀取中...</span>
+    <span class="pill mono" id="pEpochState">IDLE</span>
+    <span class="pill mono" id="pSrvTime" style="margin-left:auto;">--:--:--</span>
+  </div>
+
+  <!-- Live 15-Min Countdown Clock -->
+  <div class="clock-banner">
+    <div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+        <span class="clock-badge run" id="clkBadge">🟢 RUN 00–10m</span>
+        <span class="mono" id="clkSlot" style="color:#cbd5e1;font-weight:800;">Epoch 1 / 48</span>
+        <span class="mono" id="clkMeta" style="color:#94a3b8;font-size:11px;">10m Live Track Run + 5m F1 Pit Stop</span>
+      </div>
+      <div class="clock-bar"><div class="clock-bar-fill" id="clkBarFill" style="width:0%;background:#22c55e;"></div></div>
+    </div>
+    <div style="text-align:right;">
+      <div style="font-size:10px;color:#94a3b8;font-weight:800;letter-spacing:.6px;" id="clkRemLbl">PHASE REMAINING</div>
+      <div class="clock-time mono" id="clkCountdown">10:00</div>
+    </div>
+  </div>
+
+  <!-- Hero KPI Strip -->
+  <div class="kpi-grid">
+    <div class="kpi"><span class="lbl">Cumulative S(t)</span><span class="val mono" id="kS" style="color:#22c55e;">0.0</span><span class="sub mono" id="kPeak">Peak 0.0</span></div>
+    <div class="kpi"><span class="lbl">Momentum dS/dt</span><span class="val mono" id="kDS" style="color:#22d3ee;">+0.00/s</span><span class="sub mono" id="kDSRaw">raw +0.00/s</span></div>
+    <div class="kpi"><span class="lbl">Base Value B(t)</span><span class="val mono" id="kB" style="color:#38bdf8;">0.0</span><span class="sub mono" id="kBSub">Monotonic uncapped</span></div>
+    <div class="kpi"><span class="lbl">Survival Mult A(t)</span><span class="val mono" id="kA" style="color:#4ade80;">5.00x</span><span class="sub mono" id="kTdead">T_dead 0.00m</span></div>
+    <div class="kpi"><span class="lbl">Combo M_combo</span><span class="val mono" id="kCombo" style="color:#c084fc;">1.00x</span><span class="sub mono" id="kStreak">streak 0</span></div>
+    <div class="kpi"><span class="lbl">Effective Util U_eff</span><span class="val mono" id="kUeff" style="color:#22d3ee;">0.0%</span><span class="sub mono" id="kDrv">drv 0s • gps 0s</span></div>
+    <div class="kpi"><span class="lbl">Cars Sold</span><span class="val mono" id="kSells" style="color:#facc15;">0</span><span class="sub mono" id="kMileSub">Steal 0 • GPS 0</span></div>
+  </div>
+
+  <!-- 7-Step Milestone Checklist -->
+  <div class="card">
+    <div class="card-hd">
+      <span class="card-title">🎯 End-to-End Mission Milestone Checklist (Find Car → Steal → Ignite/Seat → GPS → Drive → Enter Garage → Sell)</span>
+      <span class="pill mono" id="pTopFail" style="color:#86efac;">Top Failure: none</span>
+    </div>
+    <div class="checklist" id="checklistRow"></div>
+  </div>
+
+  <!-- Live SVG Cumulative S(t) Line -->
+  <div class="card">
+    <div class="card-hd">
+      <span class="card-title">📈 Live 10-Min Cumulative Score Curve S(t) = A(t)·B(t)·M_combo − 400·max(0, T_dead−5)²</span>
+      <span class="mono" id="sCurveMeta" style="font-size:11px;color:#94a3b8;">1 Hz live feed</span>
+    </div>
+    <div class="chart-box">
+      <svg class="chart-svg" id="svgScore" viewBox="0 0 1160 250" preserveAspectRatio="none"></svg>
+    </div>
+  </div>
+
+  <!-- Live SVG Derivative Momentum Bars dS/dt -->
+  <div class="card">
+    <div class="card-hd">
+      <span class="card-title">⚡ Live Derivative Momentum Bars dS/dt (EMA 0.70/0.30 — Green Progress / Red Bleeding)</span>
+      <span class="mono" id="dsCurveMeta" style="font-size:11px;color:#94a3b8;">0.0/s</span>
+    </div>
+    <div class="chart-box">
+      <svg class="chart-svg" id="svgDeriv" viewBox="0 0 1160 155" preserveAspectRatio="none"></svg>
+    </div>
+  </div>
+
+  <!-- T_dead Breakdown + Milestone Event Log -->
+  <div class="two-col">
+    <div class="card">
+      <div class="card-hd">
+        <span class="card-title">🛡️ Honest T_dead(t) Breakdown (Zero-Cheating Audit)</span>
+        <span class="mono" id="bdTotal" style="font-size:11px;color:#facc15;">0.0s (0.00 min)</span>
+      </div>
+      <div id="deadBreakdownBox"></div>
+    </div>
+    <div class="card">
+      <div class="card-hd">
+        <span class="card-title">🏁 Verified Milestones &amp; Incident Log</span>
+        <span class="mono" id="evCount" style="font-size:11px;color:#94a3b8;">0 events</span>
+      </div>
+      <div class="ev-log" id="eventLogBox">
+        <div class="mono" style="color:#64748b;padding:8px;">Waiting for Epoch 1 live events...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Epoch History Table (Epoch 1..48) -->
+  <div class="card">
+    <div class="card-hd">
+      <span class="card-title">📊 Epoch History Table (Epoch 1..48)</span>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <a id="driveLibLink" class="chart-link mono" href="#" target="_blank" style="display:none;font-size:11px;color:#86efac;">📁 Drive 30FPS 影片庫 ↗</a>
+        <span class="mono" id="histSummary" style="font-size:11px;color:#94a3b8;">0 completed epochs</span>
+      </div>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Epoch</th><th>Window</th><th>Final S(t)</th><th>Peak S(t)</th><th>B(t)</th><th>T_dead</th><th>A(t)</th><th>U_eff</th><th>Sells</th><th>精選影片 (Featured Clips)</th><th>Top Failure Cause</th><th>Chart</th>
+          </tr>
+        </thead>
+        <tbody class="mono" id="histTbody">
+          <tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for 19:00 Epoch 1 launch!</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Instant Local 30FPS MP4 Preview Modal -->
+<div class="vmodal-bg" id="clipModal" onclick="if(event.target===this)closeClipModal()">
+  <div class="vmodal">
+    <div class="vmodal-hd">
+      <span id="clipModalTitle" style="font-weight:900;color:#e0f2fe;font-size:13.5px;">🎬 Featured Clip</span>
+      <a id="clipModalDrive" class="clip-sub mono" href="#" target="_blank" style="margin-left:auto;display:none;">☁️ Google Drive ↗</a>
+      <button type="button" onclick="closeClipModal()" style="background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:7px;padding:4px 10px;font-weight:800;cursor:pointer;">✕ 關閉</button>
+    </div>
+    <video id="clipModalVideo" controls playsinline preload="metadata"></video>
+  </div>
+</div>
+
+<script>
+const DEFAULT_CHECKLIST = [
+  {id:'find_car', label:'Find Car', done:false, active:false, tsSec:null, count:0},
+  {id:'steal', label:'Steal', done:false, active:false, tsSec:null, count:0},
+  {id:'ignite_seat', label:'Ignite/Seat', done:false, active:false, tsSec:null, count:0},
+  {id:'gps', label:'GPS', done:false, active:false, tsSec:null, count:0},
+  {id:'drive', label:'Drive', done:false, active:false, tsSec:null, count:0},
+  {id:'enter_garage', label:'Enter Garage', done:false, active:false, tsSec:null, count:0},
+  {id:'sell', label:'Sell', done:false, active:false, tsSec:null, count:0},
+];
+
+function fmtMMSS(sec){
+  const s = Math.max(0, Math.floor(sec || 0));
+  return String(Math.floor(s / 60)).padStart(2,'0') + ':' + String(s % 60).padStart(2,'0');
+}
+function esc(s){
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderScoreSvg(series, milestones, durSec){
+  const svg = document.getElementById('svgScore');
+  const W = 1160, H = 250, x0 = 62, x1 = W - 18, y0 = 16, y1 = H - 24;
+  const pw = x1 - x0, ph = y1 - y0;
+  const maxT = Math.max(durSec || 600, series.length ? series[series.length - 1].t : 60, 10);
+  const vals = series.length ? series.map(p => Number(p.S) || 0) : [0];
+  let sMin = Math.min(0, ...vals), sMax = Math.max(100, Math.max(...vals) * 1.12);
+  if (sMax - sMin < 1) sMax = sMin + 100;
+  const sx = t => x0 + Math.max(0, Math.min(1, t / maxT)) * pw;
+  const sy = v => y1 - Math.max(0, Math.min(1, (v - sMin) / (sMax - sMin))) * ph;
+  const yZero = sy(0);
+
+  let out = `<defs><linearGradient id="sGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee" stop-opacity="0.34"/><stop offset="100%" stop-color="#22d3ee" stop-opacity="0.02"/></linearGradient></defs>`;
+  for (let i = 0; i <= 4; i++){
+    const v = sMin + (sMax - sMin) * (i / 4);
+    const yy = sy(v).toFixed(1);
+    out += `<line x1="${x0}" y1="${yy}" x2="${x1}" y2="${yy}" stroke="#1b2a44" stroke-width="1"/>`;
+    out += `<text x="${x0 - 6}" y="${Number(yy) + 4}" text-anchor="end" fill="#64748b" font-family="ui-monospace,monospace" font-size="11">${Math.round(v)}</text>`;
+  }
+  const stepT = maxT >= 180 ? 60 : Math.max(10, Math.round(maxT / 6));
+  for (let t = 0; t <= maxT + 0.1; t += stepT){
+    const xx = sx(t).toFixed(1);
+    out += `<line x1="${xx}" y1="${y0}" x2="${xx}" y2="${y1}" stroke="#16233a" stroke-width="1"/>`;
+    out += `<text x="${xx}" y="${H - 6}" text-anchor="middle" fill="#64748b" font-family="ui-monospace,monospace" font-size="11">${fmtMMSS(t)}</text>`;
+  }
+  out += `<line x1="${x0}" y1="${yZero.toFixed(1)}" x2="${x1}" y2="${yZero.toFixed(1)}" stroke="#475569" stroke-dasharray="4 4" stroke-width="1.2"/>`;
+
+  if (series.length >= 2){
+    const pts = series.map(p => `${sx(p.t).toFixed(1)},${sy(p.S).toFixed(1)}`);
+    const area = `M ${sx(series[0].t).toFixed(1)},${yZero.toFixed(1)} L ${pts.join(' L ')} L ${sx(series[series.length - 1].t).toFixed(1)},${yZero.toFixed(1)} Z`;
+    const line = `M ${pts.join(' L ')}`;
+    out += `<path d="${area}" fill="url(#sGrad)"/>`;
+    out += `<path d="${line}" fill="none" stroke="rgba(34,211,238,0.28)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`;
+    out += `<path d="${line}" fill="none" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`;
+    const last = series[series.length - 1];
+    out += `<circle cx="${sx(last.t).toFixed(1)}" cy="${sy(last.S).toFixed(1)}" r="4.5" fill="${last.S >= 0 ? '#22c55e' : '#ef4444'}" stroke="#ffffff" stroke-width="1.5"/>`;
+  } else {
+    out += `<text x="${(x0 + x1) / 2}" y="${(y0 + y1) / 2}" text-anchor="middle" fill="#475569" font-family="ui-monospace,monospace" font-size="13">Standby — Live S(t) curve streams at 1 Hz once Epoch starts</text>`;
+  }
+
+  const colMap = {car_stolen:'#38bdf8', ignite_or_seat:'#c084fc', waypoint_set:'#22d3ee', survival_escape:'#4ade80', car_sold:'#facc15', hotfix_patch:'#f472b6', incident_busted:'#f87171', incident_respawn:'#f87171', incident_wall_pin:'#f87171', incident_idle_cutscene:'#f87171', incident_pingpong_stall:'#f87171', incident_no_disp:'#f87171', incident_approach_trap:'#f87171', incident_tri_leak:'#f87171'};
+  (milestones || []).forEach(m => {
+    const mx = sx(Number(m.t) || 0).toFixed(1);
+    const my = sy(Number(m.scoreAtEvent) || 0).toFixed(1);
+    const col = colMap[m.kind] || (m.isIncident ? '#f87171' : '#facc15');
+    if (m.kind === 'hotfix_patch'){
+      out += `<line x1="${mx}" y1="${y0}" x2="${mx}" y2="${y1}" stroke="#f472b6" stroke-dasharray="5 4" stroke-width="1.8"/>`;
+      out += `<rect x="${(Number(mx) - 22).toFixed(1)}" y="${y0 + 2}" width="44" height="15" rx="3" fill="#2a0a1e" stroke="#f472b6" stroke-width="1"/>`;
+      out += `<text x="${mx}" y="${y0 + 13}" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="9.5" font-weight="800">PATCH</text>`;
+      out += `<circle cx="${mx}" cy="${my}" r="4.5" fill="#f472b6" stroke="#ffffff" stroke-width="1.3"><title>${esc(m.label)} @ ${fmtMMSS(m.t)} (${esc(m.detail)})</title></circle>`;
+    } else {
+      out += `<line x1="${mx}" y1="${my}" x2="${mx}" y2="${y0 + 12}" stroke="${col}" stroke-opacity="0.45" stroke-width="1"/>`;
+      out += `<circle cx="${mx}" cy="${my}" r="4.5" fill="${col}" stroke="#060a14" stroke-width="1.4"><title>${esc(m.label)} @ ${fmtMMSS(m.t)} (${esc(m.detail)})</title></circle>`;
+    }
+  });
+  svg.innerHTML = out;
+}
+
+function renderDerivSvg(series, durSec, milestones){
+  const svg = document.getElementById('svgDeriv');
+  const W = 1160, H = 155, x0 = 62, x1 = W - 18, y0 = 12, y1 = H - 20;
+  const pw = x1 - x0, ph = y1 - y0, yMid = y0 + ph / 2;
+  const maxT = Math.max(durSec || 600, series.length ? series[series.length - 1].t : 60, 10);
+  const dsVals = series.length ? series.map(p => Number(p.dS) || 0) : [0];
+  const maxAbs = Math.max(5, Math.max(...dsVals.map(v => Math.abs(v))) * 1.15);
+  const sx = t => x0 + Math.max(0, Math.min(1, t / maxT)) * pw;
+
+  let out = `<line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y0}" stroke="#16233a" stroke-width="1"/>`;
+  out += `<line x1="${x0}" y1="${yMid.toFixed(1)}" x2="${x1}" y2="${yMid.toFixed(1)}" stroke="#475569" stroke-width="1.2"/>`;
+  out += `<line x1="${x0}" y1="${y1}" x2="${x1}" y2="${y1}" stroke="#16233a" stroke-width="1"/>`;
+  out += `<text x="${x0 - 6}" y="${y0 + 9}" text-anchor="end" fill="#4ade80" font-family="ui-monospace,monospace" font-size="10.5">+${maxAbs.toFixed(1)}</text>`;
+  out += `<text x="${x0 - 6}" y="${yMid + 4}" text-anchor="end" fill="#64748b" font-family="ui-monospace,monospace" font-size="10.5">0.0</text>`;
+  out += `<text x="${x0 - 6}" y="${y1}" text-anchor="end" fill="#f87171" font-family="ui-monospace,monospace" font-size="10.5">-${maxAbs.toFixed(1)}</text>`;
+
+  if (series.length){
+    const bw = Math.max(2, Math.min(12, (pw / Math.max(series.length, 30)) * 0.78));
+    series.forEach(p => {
+      const dv = Number(p.dS) || 0;
+      const bh = Math.min(1, Math.abs(dv) / maxAbs) * (ph / 2 - 2);
+      const x = sx(p.t) - bw / 2;
+      if (dv >= 0){
+        out += `<rect x="${x.toFixed(1)}" y="${(yMid - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, bh).toFixed(1)}" fill="#22c55e" fill-opacity="0.86"/>`;
+      } else {
+        out += `<rect x="${x.toFixed(1)}" y="${yMid.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, bh).toFixed(1)}" fill="#ef4444" fill-opacity="0.88"/>`;
+      }
+    });
+  } else {
+    out += `<text x="${(x0 + x1) / 2}" y="${yMid + 4}" text-anchor="middle" fill="#475569" font-family="ui-monospace,monospace" font-size="12">Momentum bars render at 1 Hz during active Epoch</text>`;
+  }
+  (milestones || []).forEach(m => {
+    if (m.kind === 'hotfix_patch'){
+      const mx = sx(Number(m.t) || 0).toFixed(1);
+      out += `<line x1="${mx}" y1="${y0}" x2="${mx}" y2="${y1}" stroke="#f472b6" stroke-dasharray="5 4" stroke-width="1.6"/>`;
+    }
+  });
+  svg.innerHTML = out;
+}
+
+function renderChecklist(list){
+  const items = (list && list.length) ? list : DEFAULT_CHECKLIST;
+  document.getElementById('checklistRow').innerHTML = items.map((it, idx) => {
+    const cls = it.done ? 'chk-step done' : (it.active ? 'chk-step active' : 'chk-step');
+    const icon = it.done ? '✅' : (it.active ? '🔵' : '⚪');
+    const meta = it.done ? (`@ ${fmtMMSS(it.tsSec)} ×${it.count || 1}`) : (it.active ? 'ACTIVE' : 'PENDING');
+    return `<div class="${cls}"><span class="st-num mono">${icon} STEP ${idx + 1}</span><span class="st-lbl">${esc(it.label)}</span><span class="st-meta mono">${esc(meta)}</span></div>`;
+  }).join('');
+}
+
+function renderBreakdown(bd, envSec){
+  const items = [
+    ['busted_wasted', '🚨 Busted / Wasted', '#ef4444'],
+    ['wall_pin', '🧱 Wall / Pillar Pin (>10s)', '#f97316'],
+    ['stationary_stall', '🅿️ Stationary Stall (>10s)', '#f59e0b'],
+    ['water', '🌊 Water (>5s)', '#38bdf8'],
+    ['unintended_pause', '⏸️ Unintended Pause (>5s)', '#c084fc'],
+    ['tri_leak', '⚠️ TriLeak Bailout', '#f43f5e'],
+  ];
+  const vals = items.map(([k]) => Number((bd || {})[k]) || 0);
+  const tot = vals.reduce((a, b) => a + b, 0);
+  const maxV = Math.max(30, ...vals);
+  document.getElementById('bdTotal').textContent = `${tot.toFixed(1)}s (${(tot / 60).toFixed(2)} min)` + (envSec > 0 ? ` · EnvInt ${envSec.toFixed(0)}s` : '');
+  document.getElementById('deadBreakdownBox').innerHTML = items.map(([k, lbl, col], i) => {
+    const v = vals[i];
+    const pct = Math.min(100, (v / maxV) * 100);
+    return `<div class="bd-row"><span>${lbl}</span><div class="bd-track"><div class="bd-fill" style="width:${pct.toFixed(1)}%;background:${col};"></div></div><span class="mono" style="text-align:right;color:${v > 0 ? col : '#64748b'};font-weight:800;">${v.toFixed(1)}s</span></div>`;
+  }).join('');
+}
+
+function renderEvents(milestones){
+  const list = (milestones || []).slice().reverse();
+  document.getElementById('evCount').textContent = `${list.length} events`;
+  if (!list.length){
+    document.getElementById('eventLogBox').innerHTML = '<div class="mono" style="color:#64748b;padding:8px;">Waiting for verified milestones...</div>';
+    return;
+  }
+  document.getElementById('eventLogBox').innerHTML = list.map(m => {
+    const inc = !!m.isIncident;
+    const isPatch = m.kind === 'hotfix_patch';
+    const badge = isPatch ? '🔧' : (inc ? '🚨' : (m.kind === 'car_sold' ? '💰' : (m.kind === 'waypoint_set' ? '📍' : (m.kind === 'survival_escape' ? '🛡️' : '🚗'))));
+    const pts = isPatch ? 'HOTFIX' : (inc ? 'PENALTY' : `+${Number(m.deltaB || 0).toFixed(0)} B`);
+    const pCol = isPatch ? '#f472b6' : (inc ? '#f87171' : '#4ade80');
+    return `<div class="ev-item ${inc ? 'inc' : ''}" style="${isPatch ? 'border-color:#831843;background:#23091a;' : ''}"><span class="mono" style="color:#94a3b8;">${fmtMMSS(m.t)}</span><span>${badge} <b>${esc(m.label)}</b></span><span class="mono" style="color:#64748b;">${esc(m.detail)}</span><span class="mono" style="margin-left:auto;font-weight:900;color:${pCol};">${pts}</span></div>`;
+  }).join('');
+}
+
+function openClipModal(localUrl, title, driveUrl){
+  const bg = document.getElementById('clipModal');
+  const vid = document.getElementById('clipModalVideo');
+  const ttl = document.getElementById('clipModalTitle');
+  const drv = document.getElementById('clipModalDrive');
+  ttl.textContent = title || '🎬 Featured Clip';
+  if (driveUrl){
+    drv.href = driveUrl;
+    drv.style.display = 'inline-block';
+  } else {
+    drv.style.display = 'none';
+  }
+  vid.src = localUrl;
+  bg.classList.add('open');
+  vid.play().catch(() => {});
+}
+function closeClipModal(){
+  const bg = document.getElementById('clipModal');
+  const vid = document.getElementById('clipModalVideo');
+  bg.classList.remove('open');
+  try { vid.pause(); vid.removeAttribute('src'); vid.load(); } catch (_) {}
+}
+window.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeClipModal(); });
+
+function renderFeaturedClipsCell(clips){
+  if (!clips || !clips.length){
+    return '<span style="color:#475569;">待整理...</span>';
+  }
+  return '<div class="clip-cell">' + clips.map(c => {
+    const isGold = c.role === 'highlight';
+    const cls = isGold ? 'clip-pill gold' : 'clip-pill evid';
+    const durTxt = c.durationSec ? ` ${Math.round(c.durationSec)}s` : '';
+    const tip = `${c.title || c.namedFile} (${c.bucket})`;
+    const label = `${c.badge}${durTxt}`;
+    if (c.hasLocal && c.localUrl){
+      const playBtn = `<button type="button" class="${cls}" title="即時播放本地 30FPS 影片: ${esc(tip)}" onclick="openClipModal(${esc(JSON.stringify(c.localUrl))}, ${esc(JSON.stringify(c.badge + ' · ' + (c.title || c.namedFile)))}, ${esc(JSON.stringify(c.driveUrl || ''))})">▶ ${esc(label)}</button>`;
+      const drv = c.driveUrl ? `<a class="clip-sub" href="${esc(c.driveUrl)}" target="_blank" title="開啟 Google Drive 備份: ${esc(tip)}">Drive↗</a>` : '';
+      return playBtn + drv;
+    }
+    if (c.driveUrl){
+      return `<a class="${cls}" href="${esc(c.driveUrl)}" target="_blank" title="開啟 Google Drive 30FPS 影片: ${esc(tip)}">${esc(label)} ↗</a>`;
+    }
+    return `<span class="${cls}" title="${esc(tip)}">${esc(label)}</span>`;
+  }).join('') + '</div>';
+}
+
+function renderHistory(hist, driveRootUrl){
+  const list = (hist || []).slice().reverse();
+  const libEl = document.getElementById('driveLibLink');
+  if (libEl && driveRootUrl){
+    libEl.href = driveRootUrl;
+    libEl.style.display = 'inline';
+  }
+  document.getElementById('histSummary').textContent = `${list.length} / 48 completed epochs`;
+  if (!list.length){
+    document.getElementById('histTbody').innerHTML = '<tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for 19:00 Epoch 1 launch!</td></tr>';
+    return;
+  }
+  let insertedDivider = false;
+  document.getElementById('histTbody').innerHTML = list.map(e => {
+    const eid = Number(e.epochId || 0);
+    const isLegacy = eid > 0 && eid <= 5;
+    let divRow = '';
+    if (isLegacy && !insertedDivider && list.some(x => Number(x.epochId || 0) >= 6)){
+      insertedDivider = true;
+      divRow = `<tr><td colspan="12" style="text-align:center;background:#081729;color:#38bdf8;font-size:10.5px;font-weight:900;letter-spacing:.4px;border-top:1px dashed #22d3ee;border-bottom:1px dashed #22d3ee;padding:5px 8px;">▲ E06+ Strict Physical-Odometer Anti-Cheat Era (Apples-to-Apples) &nbsp;|&nbsp; ▼ E01–E05 Pre-Odometer Legacy Baseline</td></tr>`;
+    }
+    const sc = Number(e.finalScore || 0);
+    const scCol = isLegacy ? '#94a3b8' : (sc >= 0 ? '#4ade80' : '#f87171');
+    const chartHref = e.chartFile ? `/api/v3/scoreboard/chart/${encodeURIComponent(e.chartFile)}` : (e.chartDriveUrl || '');
+    const chartCell = chartHref ? `<a class="chart-link" href="${esc(chartHref)}" target="_blank">PNG ↗</a>` : '-';
+    const win = String(e.startedAt || '').slice(11, 16) + '–' + String(e.endedAt || '').slice(11, 16);
+    const clipsHtml = renderFeaturedClipsCell(e.featuredClips);
+    const epBadge = isLegacy ? `<b>E${String(eid).padStart(2,'0')}</b> <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:#1e293b;color:#94a3b8;border:1px solid #334155;">LEGACY</span>` : `<b>E${String(eid).padStart(2,'0')}</b>`;
+    return divRow + `<tr style="${isLegacy ? 'opacity:0.72;' : ''}">
+      <td>${epBadge}</td>
+      <td>${esc(win)}</td>
+      <td style="color:${scCol};font-weight:900;">${sc.toFixed(1)}</td>
+      <td>${Number(e.peakScore || 0).toFixed(1)}</td>
+      <td style="color:${isLegacy ? '#94a3b8' : '#38bdf8'};">${Number(e.B || 0).toFixed(1)}</td>
+      <td style="color:${Number(e.T_dead_min || 0) > 2 ? '#f87171' : '#facc15'};">${Number(e.T_dead_min || 0).toFixed(2)}m</td>
+      <td>${Number(e.A || 0).toFixed(2)}x</td>
+      <td>${Number(e.U_eff_pct || 0).toFixed(1)}%</td>
+      <td style="color:#facc15;font-weight:900;">${e.sells || 0}</td>
+      <td style="text-align:left;">${clipsHtml}</td>
+      <td>${esc(e.topFailureCause || 'none')}</td>
+      <td>${chartCell}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function pollScoreboard(){
+  try {
+    const r = await fetch('/api/v3/scoreboard', {cache:'no-store'});
+    if (!r.ok) return;
+    const d = await r.json();
+    document.getElementById('pSrvTime').textContent = d.serverTime || '--:--:--';
+
+    // Upstream pill
+    const up = d.upstream || {};
+    const upEl = document.getElementById('pUpstream');
+    if (up.connected){
+      upEl.textContent = `🟢 PS5 在線 · ${up.aiRunning ? 'AI RUN' : 'AI IDLE'} · ${up.s1State} · SF100=${up.fullSFTakeover ? 'ON' : 'OFF'}`;
+      upEl.style.color = '#86efac';
+    } else if (up.online){
+      upEl.textContent = '🟡 :8766 在線 (PS5 未連線)';
+      upEl.style.color = '#fde047';
+    } else {
+      upEl.textContent = '⚪ :8766 待連線';
+      upEl.style.color = '#94a3b8';
+    }
+
+    // 15-Min Clock
+    const clk = d.clock || {};
+    const isRun = clk.phase === 'RUN';
+    const badge = document.getElementById('clkBadge');
+    badge.className = 'clock-badge ' + (isRun ? 'run' : 'pit');
+    badge.textContent = (isRun ? '🟢 ' : '🟡 ') + (clk.phaseLabel || 'RUN 00–10m');
+    document.getElementById('clkSlot').textContent = clk.sprintSlot ? `Sprint Slot ${clk.sprintSlot} / ${clk.sprintTotal || 48}` : 'Pre-Launch Standby (19:00 Start)';
+    document.getElementById('clkCountdown').textContent = fmtMMSS(clk.remainingSec);
+    document.getElementById('clkCountdown').style.color = isRun ? '#22d3ee' : '#facc15';
+    document.getElementById('clkRemLbl').textContent = isRun ? 'RUN TIME REMAINING' : 'PIT STOP REMAINING';
+    const pct = isRun ? ((clk.secInCycle / 600) * 100) : (((clk.secInCycle - 600) / 300) * 100);
+    const fill = document.getElementById('clkBarFill');
+    fill.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + '%';
+    fill.style.background = isRun ? '#22c55e' : '#f59e0b';
+
+    const live = d.live || null;
+    const epEl = document.getElementById('pEpochState');
+    if (live){
+      epEl.textContent = `EPOCH #${String(live.epochId || 1).padStart(2,'0')} · ${live.phase || 'RUNNING'} (${fmtMMSS(live.elapsedSec)}/${fmtMMSS(live.durationSec)})`;
+      const cur = live.current || {};
+      const mc = live.milestoneCounts || {};
+      const S = Number(cur.S || 0), dS = Number(cur.dS || 0);
+      document.getElementById('kS').textContent = S.toFixed(1);
+      document.getElementById('kS').style.color = S >= 0 ? '#22c55e' : '#ef4444';
+      document.getElementById('kPeak').textContent = `Peak ${Number(cur.peakS || 0).toFixed(1)}`;
+      document.getElementById('kDS').textContent = `${dS >= 0 ? '+' : ''}${dS.toFixed(2)}/s`;
+      document.getElementById('kDS').style.color = dS >= 0 ? '#4ade80' : '#f87171';
+      document.getElementById('kDSRaw').textContent = `raw ${Number(cur.dS_raw || 0) >= 0 ? '+' : ''}${Number(cur.dS_raw || 0).toFixed(2)}/s`;
+      document.getElementById('kB').textContent = Number(cur.B || 0).toFixed(1);
+      document.getElementById('kA').textContent = `${Number(cur.A ?? 5).toFixed(2)}x`;
+      document.getElementById('kTdead').textContent = `T_dead ${Number(cur.T_dead_min || 0).toFixed(2)}m`;
+      document.getElementById('kCombo').textContent = `${Number(cur.M_combo || 1).toFixed(2)}x`;
+      document.getElementById('kStreak').textContent = `streak ${cur.cleanStreak || 0}`;
+      document.getElementById('kUeff').textContent = `${Number(cur.U_eff_pct || 0).toFixed(1)}%`;
+      document.getElementById('kDrv').textContent = `drv ${Number(cur.drivingSec || 0).toFixed(0)}s • gps ${Number(cur.gpsDrivingSec || 0).toFixed(0)}s`;
+      document.getElementById('kSells').textContent = String(mc.car_sold || 0);
+      document.getElementById('kMileSub').textContent = `Steal ${mc.car_stolen || 0} • GPS ${mc.waypoint_set || 0} • Surv ${mc.survival_escape || 0}`;
+      document.getElementById('pTopFail').textContent = `Top Failure: ${cur.topFailureCause || 'none'}`;
+      document.getElementById('sCurveMeta').textContent = `${(live.series || []).length} pts · updated ${live.updatedAt || '-'}`;
+      document.getElementById('dsCurveMeta').textContent = `now ${dS >= 0 ? '+' : ''}${dS.toFixed(2)}/s`;
+      renderChecklist(live.checklist);
+      renderScoreSvg(live.series || [], live.milestones || [], live.durationSec || 600);
+      renderDerivSvg(live.series || [], live.durationSec || 600, live.milestones || []);
+      renderBreakdown(live.deadBreakdownSec, Number(cur.envInterruptSec || 0));
+      renderEvents(live.milestones || []);
+    } else {
+      epEl.textContent = 'STANDBY (READY FOR EPOCH 1)';
+      renderChecklist(DEFAULT_CHECKLIST);
+      renderScoreSvg([], [], 600);
+      renderDerivSvg([], 600);
+      renderBreakdown({}, 0);
+      renderEvents([]);
+    }
+    renderHistory(d.history || [], d.driveRootUrl || '');
+  } catch (_) {}
+}
+
+pollScoreboard();
+setInterval(pollScoreboard, 1000);
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/scoreboard", response_class=HTMLResponse)
+async def scoreboard_page() -> HTMLResponse:
+    return HTMLResponse(SCOREBOARD_HTML, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/", response_class=HTMLResponse)

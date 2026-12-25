@@ -263,6 +263,8 @@ final class CorridorFusionSensorTests: XCTestCase {
                 o.corridorDepth9.length,
                 o.corridorRoad9.length,
                 o.gpsDetected ? 1 : 0,
+                o.gpsUturnNeeded ? 1 : 0,
+                o.gpsBehindVehicle ? 1 : 0,
                 Number(o.navSteerAux).toFixed(2),
                 Array.isArray(o.nearestVeh) ? o.nearestVeh.length : -1,
                 o.vehFrac === undefined ? "undef" : Number(o.vehFrac).toFixed(2),
@@ -290,6 +292,8 @@ final class CorridorFusionSensorTests: XCTestCase {
             navSteerAux: -0.25,
             minimapNavSteer: 0.55,
             minimapGpsConf: 0.88,
+            gpsBehindVehicle: true,
+            gpsUturnNeeded: true,
             nearestVeh: [0.78, 0.66, 0.28, 0.36, 0.91],
             vehFrac: 0.14,
             lowerCenterVehFrac: 0.09,
@@ -304,7 +308,7 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertEqual(res.action.ry, 0.42, accuracy: 1e-6)
         XCTAssertEqual(res.action.r2, 0.18, accuracy: 1e-6)
         XCTAssertEqual(res.action.l2, 0.92, accuracy: 1e-6)
-        XCTAssertEqual(res.action.tag, "9|9|1|-0.25|5|0.14|0.09")
+        XCTAssertEqual(res.action.tag, "9|9|1|1|1|-0.25|5|0.14|0.09")
 
         // Default MinimalObs omits vehFrac/lowerCenterVehFrac (undefined in JS) and passes empty nearestVeh []
         let defObs = MinimalObs(
@@ -317,7 +321,204 @@ final class CorridorFusionSensorTests: XCTestCase {
             rawFrame: nil
         )
         let defRes = host.step(obs: defObs)
-        XCTAssertEqual(defRes.action.tag, "9|9|0|0.00|0|undef|undef")
+        XCTAssertEqual(defRes.action.tag, "9|9|0|0|0|0.00|0|undef|undef")
+    }
+
+    /// Helper to paint a line segment of half-width `halfW` in a BGRA pixel buffer.
+    private func paintBGRALine(
+        _ pb: CVPixelBuffer,
+        x0: Int, y0: Int,
+        x1: Int, y1: Int,
+        halfW: Int,
+        r: UInt8, g: UInt8, b: UInt8
+    ) {
+        let steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+        for s in 0...steps {
+            let t = Double(s) / Double(steps)
+            let cx = Int((Double(x0) + t * Double(x1 - x0)).rounded())
+            let cy = Int((Double(y0) + t * Double(y1 - y0)).rounded())
+            paintBGRARect(pb, x0: cx - halfW, y0: cy - halfW, x1: cx + halfW + 1, y1: cy + halfW + 1, r: r, g: g, b: b)
+        }
+    }
+
+    /// Helper to draw a standard GTA VI player arrow disc at `(0.125*w, 0.919*h)` pointing at `headingDeg` (0° = UP).
+    private func paintPlayerArrowDisc(_ pb: CVPixelBuffer, headingDeg: Double = 0.0) {
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let cx = Int((Double(w) * 0.125).rounded())
+        let cy = Int((Double(h) * 0.919).rounded())
+        let rMax = max(5.0, Double(h) * 0.0155)
+        let ri = Int(ceil(rMax)) + 1
+        let rad = headingDeg * Double.pi / 180.0
+        let ux = sin(rad), uy = -cos(rad)
+        let vx = -uy, vy = ux
+        for dy in -ri...ri {
+            let py = cy + dy
+            if py < 0 || py >= h { continue }
+            for dx in -ri...ri {
+                let px = cx + dx
+                if px < 0 || px >= w { continue }
+                if Double(dx * dx + dy * dy) > (rMax + 0.6) * (rMax + 0.6) { continue }
+                let du = (Double(dx) * ux + Double(dy) * uy) / rMax
+                let dv = abs(Double(dx) * vx + Double(dy) * vy) / rMax
+                let inTri = (du >= -0.22 && du <= 0.66) && (dv <= 0.56 * (0.66 - du) / 0.88)
+                let lum: UInt8 = inTri ? 245 : 28
+                let off = py * bpr + px * 4
+                ptr[off] = lum
+                ptr[off + 1] = lum
+                ptr[off + 2] = lum
+                ptr[off + 3] = 255
+            }
+        }
+    }
+
+    func testScanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn() throws {
+        // 640x360 BGRA test canvas (minimap ROI x in [14..145], y in [272..349], arrow at (80, 331))
+        let w = 640
+        let h = 360
+        let mintR: UInt8 = 82, mintG: UInt8 = 216, mintB: UInt8 = 206
+
+        // (a) Real Mint-Cyan Pay 'n' Spray route curving/turning RIGHT ahead of player arrow
+        let rightPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(rightPB, x0: 10, y0: 270, x1: 150, y1: 355, r: 120, g: 138, b: 175) // slate minimap background
+        paintBGRALine(rightPB, x0: 82, y0: 320, x1: 102, y1: 292, halfW: 2, r: mintR, g: mintG, b: mintB)
+        paintBGRALine(rightPB, x0: 102, y0: 292, x1: 138, y1: 292, halfW: 2, r: mintR, g: mintG, b: mintB)
+        paintPlayerArrowDisc(rightPB, headingDeg: 0.0)
+
+        let rightNav = WorldModelV3Pipeline.scanMinimapNavigation(rightPB)
+        XCTAssertTrue(rightNav.gpsRouteDetected, "Mint-Cyan right-turn route must be detected")
+        XCTAssertEqual(rightNav.gpsRouteColor, "cyan")
+        XCTAssertGreaterThanOrEqual(rightNav.gpsConf, 0.70, "Mint-Cyan right-turn conf should be >= 0.70, got \(rightNav.gpsConf)")
+        XCTAssertGreaterThan(rightNav.correctedNavSteer, 0.40, "Mint-Cyan right-turn steer should be > +0.40, got \(rightNav.correctedNavSteer)")
+        XCTAssertFalse(rightNav.gpsBehindVehicle)
+        XCTAssertFalse(rightNav.gpsUturnNeeded)
+
+        // (b) Real Mint-Cyan Pay 'n' Spray route turning LEFT ahead of player arrow
+        let leftPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(leftPB, x0: 10, y0: 270, x1: 150, y1: 355, r: 120, g: 138, b: 175)
+        paintBGRALine(leftPB, x0: 78, y0: 320, x1: 58, y1: 292, halfW: 2, r: mintR, g: mintG, b: mintB)
+        paintBGRALine(leftPB, x0: 58, y0: 292, x1: 22, y1: 292, halfW: 2, r: mintR, g: mintG, b: mintB)
+        paintPlayerArrowDisc(leftPB, headingDeg: 0.0)
+
+        let leftNav = WorldModelV3Pipeline.scanMinimapNavigation(leftPB)
+        XCTAssertTrue(leftNav.gpsRouteDetected, "Mint-Cyan left-turn route must be detected")
+        XCTAssertEqual(leftNav.gpsRouteColor, "cyan")
+        XCTAssertGreaterThanOrEqual(leftNav.gpsConf, 0.70, "Mint-Cyan left-turn conf should be >= 0.70, got \(leftNav.gpsConf)")
+        XCTAssertLessThan(leftNav.correctedNavSteer, -0.40, "Mint-Cyan left-turn steer should be < -0.40, got \(leftNav.correctedNavSteer)")
+        XCTAssertFalse(leftNav.gpsBehindVehicle)
+        XCTAssertFalse(leftNav.gpsUturnNeeded)
+
+        // (c1) Solid cyan hotel swimming pool (26x22px with EXACT Mint-Cyan RGB) -> MUST yield 0.0 conf (0 FP!)
+        let poolPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(poolPB, x0: 10, y0: 270, x1: 150, y1: 355, r: 120, g: 138, b: 175)
+        paintBGRARect(poolPB, x0: 96, y0: 282, x1: 122, y1: 304, r: mintR, g: mintG, b: mintB)
+        paintPlayerArrowDisc(poolPB, headingDeg: 0.0)
+
+        let poolNav = WorldModelV3Pipeline.scanMinimapNavigation(poolPB)
+        XCTAssertFalse(poolNav.gpsRouteDetected, "Solid cyan swimming pool must NOT trigger gpsRouteDetected")
+        XCTAssertEqual(poolNav.gpsConf, 0.0, accuracy: 1e-6, "Solid cyan swimming pool must yield 0.0 conf, got \(poolNav.gpsConf)")
+        XCTAssertEqual(poolNav.correctedNavSteer, 0.0, accuracy: 1e-6)
+
+        // (c2) Wide solid cyan ocean harbor blob (> 12% of minimap ROI) -> MUST yield 0.0 conf (0 FP!)
+        let harborPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(harborPB, x0: 10, y0: 270, x1: 150, y1: 355, r: 120, g: 138, b: 175)
+        paintBGRARect(harborPB, x0: 90, y0: 272, x1: 146, y1: 326, r: mintR, g: mintG, b: mintB)
+        paintPlayerArrowDisc(harborPB, headingDeg: 0.0)
+
+        let harborNav = WorldModelV3Pipeline.scanMinimapNavigation(harborPB)
+        XCTAssertFalse(harborNav.gpsRouteDetected, "Ocean harbor cyan blob must NOT trigger gpsRouteDetected")
+        XCTAssertEqual(harborNav.gpsConf, 0.0, accuracy: 1e-6, "Ocean harbor cyan blob must yield 0.0 conf, got \(harborNav.gpsConf)")
+
+        // (c3) Hotel swimming pool on RIGHT + real thin Mint-Cyan GPS route going LEFT -> pool filtered out, left route kept!
+        let mixedPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(mixedPB, x0: 10, y0: 270, x1: 150, y1: 355, r: 120, g: 138, b: 175)
+        paintBGRARect(mixedPB, x0: 104, y0: 280, x1: 136, y1: 306, r: mintR, g: mintG, b: mintB) // wide pool on right
+        paintBGRALine(mixedPB, x0: 76, y0: 320, x1: 36, y1: 286, halfW: 2, r: mintR, g: mintG, b: mintB) // thin route on left
+        paintPlayerArrowDisc(mixedPB, headingDeg: 0.0)
+
+        let mixedNav = WorldModelV3Pipeline.scanMinimapNavigation(mixedPB)
+        XCTAssertTrue(mixedNav.gpsRouteDetected, "Real thin Mint-Cyan route alongside a pool must still be detected")
+        XCTAssertEqual(mixedNav.gpsRouteColor, "cyan")
+        XCTAssertLessThan(mixedNav.correctedNavSteer, -0.40, "Pool on right must be ignored so steer follows thin left route, got \(mixedNav.correctedNavSteer)")
+
+        // (d) Behind-arrow Mint-Cyan route (exiting exclusively behind player arrow -> U-turn needed!)
+        let uturnPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(uturnPB, x0: 10, y0: 270, x1: 150, y1: 355, r: 120, g: 138, b: 175)
+        // Route exits straight behind + slightly down-left below arrow (80, 331) within y in [340..349]
+        paintBGRALine(uturnPB, x0: 78, y0: 341, x1: 58, y1: 348, halfW: 2, r: mintR, g: mintG, b: mintB)
+        paintPlayerArrowDisc(uturnPB, headingDeg: 0.0)
+
+        let uturnNav = WorldModelV3Pipeline.scanMinimapNavigation(uturnPB)
+        XCTAssertTrue(uturnNav.gpsRouteDetected, "Behind-arrow Mint-Cyan route must be detected")
+        XCTAssertEqual(uturnNav.gpsRouteColor, "cyan")
+        XCTAssertTrue(uturnNav.gpsBehindVehicle, "Behind-arrow route must flag gpsBehindVehicle == true")
+        XCTAssertTrue(uturnNav.gpsUturnNeeded, "Behind-arrow route must flag gpsUturnNeeded == true")
+        XCTAssertGreaterThanOrEqual(abs(uturnNav.correctedNavSteer), 0.90, "Behind-arrow route must command strong ±0.95 U-turn steer, got \(uturnNav.correctedNavSteer)")
+        XCTAssertEqual(uturnNav.correctedNavSteer, -0.95, accuracy: 1e-6)
+        let uturnDict = uturnNav.toDictionary()
+        XCTAssertEqual(uturnDict["gpsUturnNeeded"] as? Bool, true)
+        XCTAssertEqual(uturnDict["gpsBehindVehicle"] as? Bool, true)
+
+        // (d2) Behind-arrow Mint-Cyan route biased slightly RIGHT -> strong +0.95 U-turn steer
+        let uturnRightPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(uturnRightPB, x0: 10, y0: 270, x1: 150, y1: 355, r: 120, g: 138, b: 175)
+        paintBGRALine(uturnRightPB, x0: 82, y0: 341, x1: 102, y1: 348, halfW: 2, r: mintR, g: mintG, b: mintB)
+        paintPlayerArrowDisc(uturnRightPB, headingDeg: 0.0)
+        let uturnRightNav = WorldModelV3Pipeline.scanMinimapNavigation(uturnRightPB)
+        XCTAssertTrue(uturnRightNav.gpsRouteDetected)
+        XCTAssertTrue(uturnRightNav.gpsBehindVehicle)
+        XCTAssertTrue(uturnRightNav.gpsUturnNeeded)
+        XCTAssertEqual(uturnRightNav.correctedNavSteer, 0.95, accuracy: 1e-6)
+
+        // (e) NV12 YUV420 full-range 1280x720 (real Chiaki H.264 VideoToolbox pixel format) Mint-Cyan right-turn
+        let hdW = 1280, hdH = 720
+        var yuvPB: CVPixelBuffer?
+        let yuvStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            hdW,
+            hdH,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            nil,
+            &yuvPB
+        )
+        XCTAssertEqual(yuvStatus, kCVReturnSuccess)
+        let nv12 = try XCTUnwrap(yuvPB)
+        CVPixelBufferLockBaseAddress(nv12, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 0),
+           let uvBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 1) {
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(nv12, 0)
+            let bprUV = CVPixelBufferGetBytesPerRowOfPlane(nv12, 1)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+            memset(yBase, 130, bprY * hdH)
+            memset(uvBase, 128, bprUV * (hdH / 2))
+            // Paint thin Mint-Cyan (RGB ~(82, 216, 206) -> Y=175, Cb=146, Cr=62) diagonal route upper-right of arrow (160, 662)
+            for s in 0...90 {
+                let cx = 166 + s
+                let cy = 640 - (s * 70) / 90
+                for dy in -4...4 {
+                    for dx in -4...4 {
+                        let px = cx + dx, py = cy + dy
+                        yPtr[py * bprY + px] = 175
+                        let uvOff = (py >> 1) * bprUV + (px & ~1)
+                        uvPtr[uvOff] = 146
+                        uvPtr[uvOff + 1] = 62
+                    }
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(nv12, [])
+        let nv12Nav = WorldModelV3Pipeline.scanMinimapNavigation(nv12)
+        XCTAssertTrue(nv12Nav.gpsRouteDetected, "NV12 720p Mint-Cyan route must be detected")
+        XCTAssertEqual(nv12Nav.gpsRouteColor, "cyan")
+        XCTAssertGreaterThanOrEqual(nv12Nav.gpsConf, 0.70, "NV12 Mint-Cyan conf should be >= 0.70, got \(nv12Nav.gpsConf)")
+        XCTAssertGreaterThan(nv12Nav.correctedNavSteer, 0.40, "NV12 Mint-Cyan right-turn steer should be > +0.40, got \(nv12Nav.correctedNavSteer)")
+        XCTAssertFalse(nv12Nav.gpsUturnNeeded)
     }
 
     func testApplyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset() throws {
@@ -514,6 +715,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
         try CorridorFusionSensorTests().testScanMinimapPurpleGPSUpperRightLeftBlankAndYUV()
     }
 
+    @Test func scanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn() throws {
+        try CorridorFusionSensorTests().testScanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn()
+    }
+
     @Test func minimalObsPassesCorridorFieldsIntoJSContext() throws {
         try CorridorFusionSensorTests().testMinimalObsPassesCorridorFieldsIntoJSContext()
     }
@@ -538,6 +743,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testScanMinimapPurpleGPSUpperRightLeftBlankAndYUV", {
             try CorridorFusionSensorTests().testScanMinimapPurpleGPSUpperRightLeftBlankAndYUV()
+        }),
+        ("CorridorFusionSensorTests.testScanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn", {
+            try CorridorFusionSensorTests().testScanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn()
         }),
         ("CorridorFusionSensorTests.testMinimalObsPassesCorridorFieldsIntoJSContext", {
             try CorridorFusionSensorTests().testMinimalObsPassesCorridorFieldsIntoJSContext()

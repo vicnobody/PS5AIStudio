@@ -15,6 +15,14 @@
     }
   ],
   "nodeParams" : {
+    "evade_police_sf" : {
+      "clearHoldSec" : 1.5,
+      "escapeCruiseR2" : 0.92000000000000004,
+      "maxDurationSec" : 18,
+      "minEscapeR2" : 0.47999999999999998,
+      "pinnedReverseSec" : 1.6000000000000001,
+      "pinnedTriggerSec" : 1
+    },
     "opt_a_driving_shield" : {
       "corridorCruiseR2" : 0.65000000000000002,
       "corridorSteerGain" : 0.84999999999999998,
@@ -23,9 +31,9 @@
       "minBinClearance" : 0.34999999999999998,
       "takeoverActConf" : 1.01,
       "takeoverOodConf" : 1.01,
-      "wCenter" : 0.20000000000000001,
-      "wNav" : 0.40000000000000002,
-      "wRoad" : 0.40000000000000002
+      "wCenter" : 0.14000000000000001,
+      "wNav" : 0.52000000000000002,
+      "wRoad" : 0.34000000000000002
     },
     "opt_a_toggle_shield" : {
       "corridorCruiseR2" : 0.65000000000000002,
@@ -35,9 +43,9 @@
       "minBinClearance" : 0.34999999999999998,
       "takeoverActConf" : 1.01,
       "takeoverOodConf" : 1.01,
-      "wCenter" : 0.20000000000000001,
-      "wNav" : 0.40000000000000002,
-      "wRoad" : 0.40000000000000002
+      "wCenter" : 0.14000000000000001,
+      "wNav" : 0.52000000000000002,
+      "wRoad" : 0.34000000000000002
     },
     "qte_lockpick" : {
       "holdSec" : 1.3500000000000001,
@@ -60,6 +68,13 @@
       "hotwireHz" : 7.0999999999999996,
       "triHoldSec" : 1.45
     },
+    "swim_to_shore_sf" : {
+      "climbIntervalSec" : 1.5,
+      "climbPulseSec" : 0.14000000000000001,
+      "maxDurationSec" : 18,
+      "shoreExitConfirmSec" : 1.5,
+      "strokePulsePeriodSec" : 0.35999999999999999
+    },
     "switch_seat" : {
       "clearScore" : 0.41999999999999998,
       "matchScore" : 0.62,
@@ -69,6 +84,17 @@
     }
   },
   "stageMasks" : {
+    "dismiss_phone" : {
+      "allowAxes" : [
+
+      ],
+      "allowButtons" : [
+        "circle"
+      ],
+      "axisLimits" : {
+
+      }
+    },
     "door_prompt_triangle" : {
       "allowAxes" : [
 

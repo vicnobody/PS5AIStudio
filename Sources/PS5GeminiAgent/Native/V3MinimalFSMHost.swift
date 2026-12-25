@@ -33,6 +33,8 @@ public struct MinimalObs {
     public let navSteerAux: Double
     public let minimapNavSteer: Double
     public let minimapGpsConf: Double
+    public let gpsBehindVehicle: Bool
+    public let gpsUturnNeeded: Bool
     public let nearestVeh: [Double]
     public let vehFrac: Double
     public let lowerCenterVehFrac: Double
@@ -69,6 +71,8 @@ public struct MinimalObs {
         navSteerAux: Double = 0.0,
         minimapNavSteer: Double = 0.0,
         minimapGpsConf: Double = 0.0,
+        gpsBehindVehicle: Bool = false,
+        gpsUturnNeeded: Bool = false,
         nearestVeh: [Double] = [],
         vehFrac: Double = -1.0,
         lowerCenterVehFrac: Double = -1.0,
@@ -114,6 +118,8 @@ public struct MinimalObs {
         self.navSteerAux = safeFinite(navSteerAux)
         self.minimapNavSteer = safeFinite(minimapNavSteer)
         self.minimapGpsConf = safeFinite(minimapGpsConf)
+        self.gpsBehindVehicle = gpsBehindVehicle
+        self.gpsUturnNeeded = gpsUturnNeeded
         self.nearestVeh = safeNearestVeh
         self.vehFrac = vehFrac.isFinite ? vehFrac : -1.0
         self.lowerCenterVehFrac = lowerCenterVehFrac.isFinite ? lowerCenterVehFrac : -1.0
@@ -341,7 +347,7 @@ public final class V3MinimalFSMHost {
         corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
         corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
         roadCenterX: 0, roadFrac: 0, gpsDetected: false, navSteerAux: 0,
-        minimapNavSteer: 0, minimapGpsConf: 0,
+        minimapNavSteer: 0, minimapGpsConf: 0, gpsBehindVehicle: false, gpsUturnNeeded: false,
         liveScore: 50, liveScoreSlope10s: 0, scoreDropAlert: false, survivalRecommended: false,
         mlAct: {}
       },
@@ -725,6 +731,8 @@ public final class V3MinimalFSMHost {
             "navSteerAux": safeFinite(obs.navSteerAux),
             "minimapNavSteer": safeFinite(obs.minimapNavSteer),
             "minimapGpsConf": safeFinite(obs.minimapGpsConf),
+            "gpsBehindVehicle": obs.gpsBehindVehicle,
+            "gpsUturnNeeded": obs.gpsUturnNeeded,
             "nearestVeh": safeNearestVeh,
             "liveScore": max(0.0, min(100.0, safeFinite(obs.liveScore))),
             "liveScoreSlope10s": safeFinite(obs.liveScoreSlope10s),

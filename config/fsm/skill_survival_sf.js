@@ -1,0 +1,908 @@
+// skill_survival_sf.js — Modular, strictly K6-masked Survival Reflex SFs for Minimal Core v0.1
+// Registers:
+//   1) evade_police_sf  : High-priority wanted-level evasion (in-vehicle full corridor escape throttle,
+//                         NEVER stopping near roadblocks/sirens to prevent Busted; on-foot corridor sprint
+//                         along deepest line-of-sight break).
+//   2) swim_to_shore_sf : High-priority water survival (steers toward nearest shore/land/shallow depth gradient
+//                         + alternates K6-safe swim strokes & square/cross ledge/ladder climb taps).
+//
+// K6 Compliance (Slot 1 static_guards.js):
+//   - Vehicle escape uses stage="driving"        -> allowAxes: [lx, r2, l2], allowButtons: []
+//   - On-foot / swim uses stage="on_foot"        -> allowAxes: [lx, ly, rx(-0.45..0.45)], allowButtons: [cross]
+//   - Ledge climb tap uses stage="qte_mash_square" -> allowAxes: [], allowButtons: [square]
+//   => ZERO masked inputs on every tick, zero Swift rebuild required!
+
+(function () {
+  const CORRIDOR_X = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
+
+  function core() {
+    return globalThis.__FSM_DRIVING_CORE__ || null;
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function safeDt(obs) {
+    const dt = obs && Number(obs.dt);
+    return (dt > 0 && dt <= 0.5) ? dt : (1 / 60);
+  }
+
+  function makeDtTracker() {
+    const C = core();
+    if (C && typeof C.createStepDtTracker === "function") {
+      return C.createStepDtTracker(0.5);
+    }
+    return safeDt;
+  }
+
+  function getLiveParams(skillName, defaults, cfg) {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    const ovRoot = globalThis.__FSM_OVERRIDES__;
+    const ov = (ovRoot && typeof ovRoot === "object" && ovRoot.nodeParams && typeof ovRoot.nodeParams === "object")
+      ? ovRoot.nodeParams[skillName]
+      : null;
+    const out = {};
+    const keys = Object.keys(defaults);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (ov && typeof ov === "object" && ov[k] !== undefined && ov[k] !== null && Number.isFinite(Number(ov[k]))) {
+        out[k] = Number(ov[k]);
+      } else if (c[k] !== undefined && c[k] !== null && Number.isFinite(Number(c[k]))) {
+        out[k] = Number(c[k]);
+      } else {
+        out[k] = defaults[k];
+      }
+    }
+    return out;
+  }
+
+  function hasActiveState(obs, target) {
+    if (!obs || !Array.isArray(obs.s1ActiveStates)) return false;
+    for (let i = 0; i < obs.s1ActiveStates.length; i++) {
+      if (String(obs.s1ActiveStates[i] || "").toLowerCase() === target) return true;
+    }
+    return false;
+  }
+
+  // Pit Stop 6 Pure-CPU Police Wanted HUD Detector (`0.08ms` vImage CPU, zero Swift rebuild!):
+  // Extracted from Epoch #6 1-star wanted `/tmp/ep6_k2.jpg`, verified across 1-star alley/garage + 2-star garage:
+  //   POS: [0.9999, 0.8733, 0.6583] (min=0.6583) vs NEG: [0.0, 0.0, 0.1015, 0.1482, 0.0, 0.0] (max=0.1482) => MARGIN +0.5101!
+  const POLICE_WANTED_STAR_TOPRIGHT_SIG = {
+    id: "police_wanted_star_topright_v1",
+    version: 1,
+    roi: [0.945, 0.015, 0.992, 0.095],
+    defaultRoi: [0.945, 0.015, 0.992, 0.095],
+    gateBase: 1.0,
+    brightCoreTarget: 0.0435,
+    brightCoreThreshold: 0.7200000286102295,
+    matchThreshold: 0.74,
+    lockThreshold: 0.78,
+    weakThreshold: 0.58,
+    patchSize: 12,
+    peakNorm: [0.9734, 0.0653],
+    weights: { patchNCC: 0.72, brightCore: 0.28, chromaTint: 0.0, radialContrast: 0.0 },
+    chromaTint: { refRatio: 0.0366, hotRedMinRG: 24, minLuma: 0.30000001192092896, minBG: -4, hotRedMinLuma: 0.25, hotRedMinR: 135, targetRatio: 0.20000000298023224, minRG: 9 },
+    radialContrast: { midWeight: 0.4000000059604645, rMidFracH: 0.05, rOuterFracH: 0.08, refInnerLuma: 0.1652, rCoreFracH: 0.02, outerWeight: 0.6000000238418579, refContrast: 0.0184, targetContrast: 0.42, refMidLuma: 0.1193, refOuterLuma: 0.1656 },
+    patchLuma: [
+      0.331, 0.331, 0.3184, 0.4673, 1.1761, 1.6222, 1.1873, 0.9498, 0.9391, 0.9391, 0.9391, 0.9391,
+      0.331, 0.331, 0.3184, 0.4673, 1.1761, 1.6222, 1.1873, 0.9498, 0.9391, 0.9391, 0.9391, 0.9391,
+      0.4317, 0.4317, 0.4497, 1.0398, 1.5834, 1.4082, 0.8822, 0.9969, 0.7653, 0.7653, 0.7653, 0.7653,
+      1.8849, 1.8849, 1.828, 1.0926, 0.796, 0.9933, -0.3624, -0.1615, -0.1539, -0.1539, -0.1539, -0.1539,
+      0.3369, 0.3369, -0.0568, -0.6816, -0.9272, -1.0234, 1.658, -0.2907, -0.2662, -0.2662, -0.2662, -0.2662,
+      -0.8415, -0.8415, -0.9074, -0.9972, -0.9579, -0.9715, -0.1629, -0.2974, -0.2284, -0.2284, -0.2284, -0.2284,
+      0.9513, 0.9513, -0.5113, 1.3131, 0.8007, -0.0706, 7.21, -0.2848, -0.3291, -0.3291, -0.3291, -0.3291,
+      -0.9272, -0.9272, -0.9001, -0.7972, -0.8496, -0.7101, -0.2148, -0.3395, -0.3291, -0.3291, -0.3291, -0.3291,
+      -1.0364, -1.0364, -1.0364, -1.0053, -1.0184, -0.8689, -0.3553, -0.3422, -0.2853, -0.2853, -0.2853, -0.2853,
+      -1.0364, -1.0364, -1.0364, -1.0053, -1.0184, -0.8689, -0.3553, -0.3422, -0.2853, -0.2853, -0.2853, -0.2853,
+      -1.0364, -1.0364, -1.0364, -1.0053, -1.0184, -0.8689, -0.3553, -0.3422, -0.2853, -0.2853, -0.2853, -0.2853,
+      -1.0364, -1.0364, -1.0364, -1.0053, -1.0184, -0.8689, -0.3553, -0.3422, -0.2853, -0.2853, -0.2853, -0.2853,
+    ],
+  };
+  // Pit Stop 8 Fix 1: Red Crime Alert Badge below top-right wanted star (`[0.935, 0.055, 0.992, 0.098]`):
+  // Extracted from Epoch #6 1★ `/tmp/ep6_k2.jpg` -> POS=0.9999 (chroma=0.1267, ncc=1.0) vs NEG max=0.3301 (ep8_k2=0.0, ep4_k2=0.0, ep6_end=0.0) => MARGIN +0.6698!
+  // Requiring BOTH Star >= 0.74 AND Red Badge >= 0.58 across >= 3 consecutive ticks eliminates daytime bright-sky false triggers!
+  const POLICE_WANTED_RED_BADGE_SIG = {
+    id: "police_wanted_red_badge_v1",
+    version: 1,
+    roi: [0.935, 0.055, 0.992, 0.098],
+    defaultRoi: [0.935, 0.055, 0.992, 0.098],
+    gateBase: 1.0,
+    brightCoreTarget: 0.5,
+    brightCoreThreshold: 0.7200000286102295,
+    matchThreshold: 0.58,
+    lockThreshold: 0.8,
+    weakThreshold: 0.58,
+    patchSize: 12,
+    peakNorm: [0.9633, 0.1056],
+    weights: { patchNCC: 0.5, chromaTint: 0.5, brightCore: 0.0, radialContrast: 0.0 },
+    chromaTint: { targetRatio: 0.1267, minLuma: 0.30000001192092896, hotRedMinLuma: 0.25, hotRedMinR: 135, minBG: -4, refRatio: 0.1267, hotRedMinRG: 24, minRG: 9 },
+    radialContrast: { refInnerLuma: 0.0064, refContrast: 0, refMidLuma: 0.1402, midWeight: 0.4000000059604645, outerWeight: 0.6000000238418579, refOuterLuma: 0.102, rOuterFracH: 0.08, rMidFracH: 0.05, rCoreFracH: 0.02, targetContrast: 0.42 },
+    patchLuma: [
+      -0.4197, -0.4197, -0.4359, -0.3135, -0.282, -0.3979, -0.4201, 0.1019, 0.148, 0.1634, 0.1634, 0.1634,
+      -0.4197, -0.4197, -0.4359, -0.3135, -0.282, -0.3979, -0.4201, 0.1019, 0.148, 0.1634, 0.1634, 0.1634,
+      -0.3718, -0.3718, 0.1278, -0.3084, -0.4569, 0.1222, -0.4681, 0.4869, 0.1104, 0.1741, 0.1741, 0.1741,
+      1.6838, 1.6838, 4.5459, 1.6271, 0.9134, 5.6095, 0.1325, 8.1446, 0.2541, 0.0997, 0.0997, 0.0997,
+      -0.4381, -0.4381, -0.0975, -0.3872, -0.4013, -0.0246, -0.2395, 0.4573, 0.1036, 0.0997, 0.0997, 0.0997,
+      -0.5014, -0.5014, -0.5014, -0.5014, -0.4749, -0.4266, -0.4377, 0.0997, 0.0886, 0.1369, 0.1369, 0.1369,
+      -0.5014, -0.5014, -0.5014, -0.5014, -0.4749, -0.4266, -0.4377, 0.0997, 0.0886, 0.1369, 0.1369, 0.1369,
+      -0.5014, -0.5014, -0.5014, -0.5014, -0.4749, -0.4266, -0.4377, 0.0997, 0.0886, 0.1369, 0.1369, 0.1369,
+      -0.5014, -0.5014, -0.5014, -0.5014, -0.4749, -0.4266, -0.4377, 0.0997, 0.0886, 0.1369, 0.1369, 0.1369,
+      -0.5014, -0.5014, -0.5014, -0.5014, -0.4749, -0.4266, -0.4377, 0.0997, 0.0886, 0.1369, 0.1369, 0.1369,
+      -0.5014, -0.5014, -0.5014, -0.5014, -0.4749, -0.4266, -0.4377, 0.0997, 0.0886, 0.1369, 0.1369, 0.1369,
+      -0.5014, -0.5014, -0.5014, -0.5014, -0.4749, -0.4266, -0.4377, 0.0997, 0.0886, 0.1369, 0.1369, 0.1369,
+    ],
+  };
+
+  // Pit Stop 8 Fix 2 + Epoch 11 Mid-Run Hotfix #1: Pure-CPU `潛水 R1` Murky-Water Detector (`[0.90, 0.91, 0.99, 0.98]`):
+  // Extracted from Epoch #8 murky harbor water `/tmp/ep8_k2.jpg` -> pure patchNCC=1.0000 on murky water vs 0.1506 on bright sunlit pavement!
+  // Zero brightCore weight eliminates bright sunlit cobblestone / construction concrete false triggers (`Epoch 10 c04`, `Epoch 11 c01 t=68s`)!
+  const SWIM_DIVE_R1_PROMPT_SIG = {
+    id: "swim_dive_r1_prompt_v1",
+    version: 2,
+    roi: [0.90, 0.91, 0.99, 0.98],
+    defaultRoi: [0.90, 0.91, 0.99, 0.98],
+    gateBase: 1.0,
+    brightCoreTarget: 0.04,
+    brightCoreThreshold: 0.7200000286102295,
+    matchThreshold: 0.55,
+    lockThreshold: 0.65,
+    weakThreshold: 0.48,
+    patchSize: 12,
+    peakNorm: [0.9328, 0.9597],
+    weights: { patchNCC: 1.0, brightCore: 0.0, chromaTint: 0.0, radialContrast: 0.0 },
+    chromaTint: { minLuma: 0.30000001192092896, hotRedMinR: 135, hotRedMinRG: 24, hotRedMinLuma: 0.25, minRG: 9, minBG: -4, targetRatio: 0.20000000298023224, refRatio: 0 },
+    radialContrast: { midWeight: 0.4000000059604645, refInnerLuma: 0.4631, targetContrast: 0.42, rOuterFracH: 0.08, rCoreFracH: 0.02, refMidLuma: 0.3859, refOuterLuma: 0.4082, rMidFracH: 0.05, refContrast: 0.0638, outerWeight: 0.6000000238418579 },
+    patchLuma: [
+      -0.0045, -0.0045, -0.0092, 0.815, -0.0554, -0.0554, -0.0554, -0.0968, -0.0554, -0.0139, -0.0554, -0.0139,
+      -0.0045, -0.0045, -0.0092, 0.815, -0.0554, -0.0554, -0.0554, -0.0968, -0.0554, -0.0139, -0.0554, -0.0139,
+      -0.0045, -0.0045, -0.0459, 0.1104, -0.1383, -0.0968, -0.0554, -0.0968, -0.0554, -0.0139, -0.0554, -0.0139,
+      -0.1703, -0.1703, -0.2117, 0.9393, -0.1797, -0.1673, -0.0554, -0.1383, -0.0554, -0.0187, -0.0263, -0.487,
+      -0.6262, -0.6262, -0.4604, -0.7075, -1.3322, -1.3707, -1.3139, 0.1883, -0.0916, -0.5591, 0.1986, -0.5686,
+      -0.0459, -0.0459, 1.3632, -0.9098, 4.1123, 4.4727, 3.1973, 2.0616, -0.2574, 5.6992, -1.1698, 4.8689,
+      -0.2946, -0.2946, -0.2946, -1.0623, 1.8204, 1.5231, 2.1294, -1.0659, -0.3403, -0.2676, -1.6189, -0.1147,
+      -0.2946, -0.2946, -0.3361, -0.3011, 0.2566, -0.0408, -0.1437, -0.4433, -0.3746, -0.4989, -0.3065, -0.3775,
+      -0.2946, -0.2946, -0.3361, -0.3011, 0.2566, -0.0408, -0.1437, -0.4433, -0.3746, -0.4989, -0.3065, -0.3775,
+      -0.2946, -0.2946, -0.3361, -0.3011, 0.2566, -0.0408, -0.1437, -0.4433, -0.3746, -0.4989, -0.3065, -0.3775,
+      -0.2946, -0.2946, -0.3361, -0.3011, 0.2566, -0.0408, -0.1437, -0.4433, -0.3746, -0.4989, -0.3065, -0.3775,
+      -0.2946, -0.2946, -0.3361, -0.3011, 0.2566, -0.0408, -0.1437, -0.4433, -0.3746, -0.4989, -0.3065, -0.3775,
+    ],
+  };
+
+  const WANTED_BLIND_PROBE_SIG = {
+    id: "wanted_blind_probe_v1",
+    roi: [0.02, 0.02, 0.08, 0.08],
+    gateBase: 1.0,
+    patchSize: 4,
+    patchLuma: [1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, -1, -1, 1, -1, 1],
+    weights: { patchNCC: 1.0, brightCore: 0.0, chromaTint: 0.0, radialContrast: 0.0 },
+  };
+
+  let wantedCvConfirmStreak = 0;
+  let wantedCvLastStep = -1;
+
+  function matchWantedStarCv(obs, ctx) {
+    if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
+    const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
+    if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene") return 0.0;
+    let starSc = 0.0;
+    let redSc = 0.0;
+    try {
+      starSc = Number(ctx.cv.match(POLICE_WANTED_STAR_TOPRIGHT_SIG.roi, POLICE_WANTED_STAR_TOPRIGHT_SIG)) || 0.0;
+      if (starSc < POLICE_WANTED_STAR_TOPRIGHT_SIG.matchThreshold) return 0.0;
+      redSc = Number(ctx.cv.match(POLICE_WANTED_RED_BADGE_SIG.roi, POLICE_WANTED_RED_BADGE_SIG)) || 0.0;
+      if (redSc < POLICE_WANTED_RED_BADGE_SIG.matchThreshold) return 0.0;
+      // Reject blind constant test matchers (e.g. `() => 0.9`)
+      const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
+      if (probe >= Math.min(starSc, redSc) - 0.08 && probe >= 0.45) return 0.0;
+    } catch (_) {
+      return 0.0;
+    }
+    return Math.min(starSc, redSc);
+  }
+
+  function matchSwimDivePromptCv(obs, ctx) {
+    if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
+    const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
+    if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_vehicle") return 0.0;
+    let sc = 0.0;
+    try {
+      sc = Number(ctx.cv.match(SWIM_DIVE_R1_PROMPT_SIG.roi, SWIM_DIVE_R1_PROMPT_SIG)) || 0.0;
+      if (sc < SWIM_DIVE_R1_PROMPT_SIG.matchThreshold) return sc;
+      const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
+      if (probe >= sc - 0.08 && probe >= 0.35) return 0.0;
+    } catch (_) {
+      return 0.0;
+    }
+    return sc;
+  }
+
+  function isWantedNow(obs, ctx) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.isWanted === true || Number(obs.wantedLevel) > 0 || hasActiveState(obs, "is_wanted")) {
+      wantedCvConfirmStreak = 3;
+      return true;
+    }
+    // Pit Stop 13b (#498 2): Active gunfire / cop threat (`s1==="in_combat"` or `is_in_combat`) WHILE SEATED IN VEHICLE
+    // -> trigger evade_police_sf immediately so we floor it out of danger instead of sitting still for arrest/gunfire!
+    const inVehThreat = obs.s1 === "in_vehicle" || (Number(obs.vehFrac) >= 0.14 && Number(obs.lowerCenterVehFrac) >= 0.30);
+    if (inVehThreat && (obs.s1 === "in_combat" || hasActiveState(obs, "is_in_combat"))) {
+      return true;
+    }
+    if (ctx) {
+      const dualSc = matchWantedStarCv(obs, ctx);
+      const stepNum = Number(ctx.stepCount);
+      const isNewTick = !Number.isFinite(stepNum) || stepNum !== wantedCvLastStep;
+      if (isNewTick) {
+        if (Number.isFinite(stepNum)) wantedCvLastStep = stepNum;
+        if (dualSc >= POLICE_WANTED_RED_BADGE_SIG.matchThreshold) {
+          wantedCvConfirmStreak = Math.min(wantedCvConfirmStreak + 1, 10);
+        } else {
+          wantedCvConfirmStreak = 0;
+        }
+      }
+      return wantedCvConfirmStreak >= 3;
+    }
+    return false;
+  }
+
+  function isInWaterNow(obs, ctx) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    // Epoch 14+15 Mid-Run Hotfix: Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.45`, 0% water/pool FP!)
+    // OR our own car filling lower-center (`vehFrac >= 0.14 && lowerCenterVehFrac >= 0.35`) PROVES we are seated
+    // inside a vehicle -> NEVER let palm-frond `s1="in_water"` OR bottom-right car HUD prompts trigger `swim_to_shore_sf`!
+    if ((Number(obs.minimapGpsConf) || 0) >= 0.45) return false;
+    if (s1 !== "in_water" && Number(obs.vehFrac) >= 0.14 && Number(obs.lowerCenterVehFrac) >= 0.35) return false;
+    const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
+    if (divePromptSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold) return true;
+    if (s1 === "in_water") return true;
+    const drivingOnVisibleAsphalt = s1 === "in_vehicle" && Number(obs.roadFrac) >= 0.20;
+    if (!drivingOnVisibleAsphalt && hasActiveState(obs, "is_in_water")) return true;
+    return false;
+  }
+
+  function detectSurvivalInterrupt(obs, ctx) {
+    if (!obs || typeof obs !== "object") return null;
+    const s1 = String(obs.s1 || obs.s1State || "");
+    if (s1 === "menu" || s1 === "map") return null;
+    if (isInWaterNow(obs, ctx)) return "swim_to_shore_sf";
+    if (isWantedNow(obs, ctx)) return "evade_police_sf";
+    return null;
+  }
+
+  function extractDepth9(obs, uL, uC, uR) {
+    const D = new Array(9);
+    const hasDepth9 = Array.isArray(obs && obs.corridorDepth9) && obs.corridorDepth9.length === 9;
+    for (let i = 0; i < 9; i++) {
+      if (hasDepth9 && Number.isFinite(Number(obs.corridorDepth9[i]))) {
+        D[i] = clamp(Number(obs.corridorDepth9[i]), 0.0, 1.0);
+      } else {
+        const xi = CORRIDOR_X[i];
+        const t = xi <= 0.0 ? (xi + 0.88) / 0.88 : xi / 0.88;
+        D[i] = xi <= 0.0
+          ? clamp(uL * (1.0 - t) + uC * t, 0.0, 1.0)
+          : clamp(uC * (1.0 - t) + uR * t, 0.0, 1.0);
+      }
+    }
+    return D;
+  }
+
+  function extractRoad9(obs) {
+    const R = new Array(9);
+    const hasRoad9 = Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+    const roadCx = Number.isFinite(Number(obs && obs.roadCenterX)) ? clamp(Number(obs.roadCenterX), -1.0, 1.0) : 0.0;
+    const roadFracVal = Number(obs && obs.roadFrac);
+    const hasExplicitRoad = hasRoad9 || Math.abs(roadCx) > 1e-6 || (Number.isFinite(roadFracVal) && roadFracVal > 1e-6);
+    const roadScale = (Number.isFinite(roadFracVal) && roadFracVal > 0.0) ? clamp(roadFracVal * 2.0, 0.25, 1.0) : 0.0;
+    for (let i = 0; i < 9; i++) {
+      if (hasRoad9 && Number.isFinite(Number(obs.corridorRoad9[i]))) {
+        R[i] = clamp(Number(obs.corridorRoad9[i]), 0.0, 1.0);
+      } else if (hasExplicitRoad) {
+        const dx = CORRIDOR_X[i] - roadCx;
+        R[i] = roadScale * Math.exp(-(dx * dx) / (2.0 * 0.45 * 0.45));
+      } else {
+        R[i] = 0.0;
+      }
+    }
+    return { R: R, hasRoad9: hasRoad9 };
+  }
+
+  function pickDeepestEscapeBin(D, R, minClearance, preferRoad) {
+    let bestIdx = 4;
+    let bestScore = -1.0;
+    let fallbackIdx = 4;
+    let fallbackDepth = -1.0;
+    for (let i = 0; i < 9; i++) {
+      if (D[i] > fallbackDepth) {
+        fallbackDepth = D[i];
+        fallbackIdx = i;
+      }
+      const dEff = D[i] < minClearance ? 0.0 : D[i];
+      if (dEff <= 0.0) continue;
+      const xi = CORRIDOR_X[i];
+      const centerBias = Math.max(0.0, 1.0 - 0.22 * Math.abs(xi));
+      const sc = preferRoad
+        ? dEff * (0.52 * R[i] + 0.36 * dEff + 0.12 * centerBias)
+        : dEff * (0.65 * dEff + 0.20 * R[i] + 0.15 * centerBias);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestIdx = i;
+      }
+    }
+    if (bestScore <= 0.0) {
+      return { idx: fallbackIdx, xStar: CORRIDOR_X[fallbackIdx], depth: fallbackDepth, open: false };
+    }
+    let wSum = D[bestIdx];
+    let xSum = CORRIDOR_X[bestIdx] * D[bestIdx];
+    if (bestIdx > 0 && D[bestIdx - 1] >= minClearance) {
+      const wL = D[bestIdx - 1] * 0.45;
+      wSum += wL;
+      xSum += CORRIDOR_X[bestIdx - 1] * wL;
+    }
+    if (bestIdx < 8 && D[bestIdx + 1] >= minClearance) {
+      const wR = D[bestIdx + 1] * 0.45;
+      wSum += wR;
+      xSum += CORRIDOR_X[bestIdx + 1] * wR;
+    }
+    return {
+      idx: bestIdx,
+      xStar: wSum > 1e-6 ? (xSum / wSum) : CORRIDOR_X[bestIdx],
+      depth: D[bestIdx],
+      open: true,
+    };
+  }
+
+  /**
+   * High-priority Police Evasion SF (`evade_police_sf`).
+   * - In vehicle (`stage: "driving"`): High-throttle open-corridor escape (NEVER stops near roadblocks/sirens
+   *   so cops cannot pull the driver out for Busted!). Executes decisive swerve around front roadblocks
+   *   and rapid 1.1s J-turn reverse only when physically pinned (`motion < 0.35` for >= 1.0s).
+   * - On foot (`stage: "on_foot"`): Full sprint (`ly: -1.0` + rhythmic `cross` tap) along deepest corridor
+   *   to break police line-of-sight with zero camera spin (`rx` clamped `[-0.45, 0.45]`).
+   */
+  function* evade_police_sf(ctx, cfg) {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    const stepDt = makeDtTracker();
+    const C = core();
+    const defaults = {
+      maxDurationSec: 18.0,
+      clearHoldSec: 1.5,
+      escapeCruiseR2: 0.92,
+      minEscapeR2: 0.48,
+      steerGain: 0.95,
+      maxSteer: 0.88,
+      minBinClearance: 0.30,
+      pinnedMotionMax: 1.15,
+      pinnedTriggerSec: 1.0,
+      pinnedReverseSec: 1.6,
+      pinnedCooldownSec: 0.9,
+      sprintPulsePeriodSec: 0.30,
+    };
+
+    const p0 = getLiveParams("evade_police_sf", defaults, c);
+    const maxDurationSec = clamp(p0.maxDurationSec, 1.0, 25.0);
+
+    let elapsed = 0;
+    let clearSec = 0;
+    let pinnedSec = 0;
+    let reverseLeftSec = 0;
+    let reverseCooldownSec = 0;
+    let reverseSteer = -0.80;
+    let reverseCount = 0;
+    let sprintClock = 0;
+    let everInVehicle = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
+    let nonVehicleSec = 0;
+    let lastMode = "on_foot";
+
+    while (elapsed < maxDurationSec) {
+      const obs = ctx.obs || {};
+      const dt = stepDt(obs);
+      const p = getLiveParams("evade_police_sf", defaults, c);
+      const s1 = String(obs.s1 || obs.s1State || "unknown");
+
+      // Higher-priority exits: menu, water (hand off to swim_to_shore_sf), or busted
+      if (s1 === "menu" || s1 === "map") {
+        return {
+          ok: true,
+          reason: "state_changed:" + s1,
+          mode: lastMode,
+          escaped: false,
+          reverseEscapes: reverseCount,
+          elapsed: elapsed,
+        };
+      }
+      if (isInWaterNow(obs, ctx)) {
+        return {
+          ok: true,
+          reason: "interrupt_in_water",
+          mode: lastMode,
+          escaped: false,
+          reverseEscapes: reverseCount,
+          elapsed: elapsed,
+        };
+      }
+      if (s1 === "busted" || hasActiveState(obs, "is_busted")) {
+        return {
+          ok: false,
+          reason: "busted",
+          mode: lastMode,
+          escaped: false,
+          reverseEscapes: reverseCount,
+          elapsed: elapsed,
+        };
+      }
+
+      if (!isWantedNow(obs, ctx)) {
+        clearSec += dt;
+        if (clearSec >= p.clearHoldSec) {
+          return {
+            ok: true,
+            reason: "wanted_cleared",
+            mode: lastMode,
+            escaped: true,
+            inVehicle: everInVehicle && nonVehicleSec < 2.5,
+            reverseEscapes: reverseCount,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        clearSec = 0;
+      }
+
+      const gpsActive = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      const inVehFrame = s1 === "in_vehicle" || (s1 !== "menu" && gpsActive);
+      if (inVehFrame) {
+        everInVehicle = true;
+        nonVehicleSec = 0;
+      } else {
+        nonVehicleSec += dt;
+      }
+      const inVehicleNow = inVehFrame || (everInVehicle && nonVehicleSec < 2.5);
+      lastMode = inVehicleNow ? "vehicle" : "on_foot";
+
+      const hood = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
+        ? obs.upperHoodLCR
+        : [0.85, 0.85, 0.85];
+      const uL = clamp(Number(hood[0]), 0.0, 1.0);
+      const uC = clamp(Number(hood[1]), 0.0, 1.0);
+      const uR = clamp(Number(hood[2]), 0.0, 1.0);
+      const motion = Number(obs.motion) || 0;
+      const rawDiff = Number(obs.rawFrameDiff) || 0;
+      const D = extractDepth9(obs, uL, uC, uR);
+      const roadInfo = extractRoad9(obs);
+      const R = roadInfo.R;
+
+      if (inVehicleNow) {
+        if (reverseCooldownSec > 0) {
+          reverseCooldownSec = Math.max(0, reverseCooldownSec - dt);
+        }
+
+        // Active rapid reverse J-turn escape when physically wedged against a police cruiser / roadblock
+        if (reverseLeftSec > 0) {
+          reverseLeftSec -= dt;
+          if (reverseLeftSec <= 0) {
+            reverseLeftSec = 0;
+            reverseCooldownSec = p.pinnedCooldownSec;
+          }
+          yield {
+            lx: reverseSteer,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0.90,
+            buttons: [],
+            stage: "driving",
+            tag: "pos:evade_police_rev",
+          };
+          elapsed += dt;
+          continue;
+        }
+
+        const target = pickDeepestEscapeBin(D, R, p.minBinClearance, true);
+        let lx = clamp(target.xStar * p.steerGain, -p.maxSteer, p.maxSteer);
+        let r2 = clamp(p.escapeCruiseR2, p.minEscapeR2, 1.0);
+        let l2 = 0;
+        let tag = "pos:evade_police_drive";
+
+        // Roadblock / siren-cruiser ahead: NEVER stop completely — swerve hard into widest open bin!
+        if (rawDiff > 38.0) {
+          // Hard impact cut: brief stab + immediate hard steer toward open side
+          l2 = 0.65;
+          r2 = 0;
+          lx = uR >= uL ? 0.82 : -0.82;
+          tag = "pos:evade_police_swerve";
+        } else if (uC < 0.22 || D[4] < 0.22) {
+          const openSide = (Math.abs(target.xStar) >= 0.22)
+            ? (target.xStar >= 0 ? 1 : -1)
+            : (uR >= uL ? 1 : -1);
+          lx = clamp(openSide * Math.max(0.70, Math.abs(lx)), -p.maxSteer, p.maxSteer);
+          r2 = clamp(Math.max(p.minEscapeR2, p.escapeCruiseR2 * 0.68), 0.45, 0.85);
+          tag = "pos:evade_police_swerve";
+        } else if (uC < 0.60 || target.depth < 0.45) {
+          // Pit Stop 8 (#464): Keep evade throttle safe (<= 0.72) when uC < 0.60 so we never floor off a dock/pier!
+          r2 = clamp(Math.min(0.72, Math.max(p.minEscapeR2, p.escapeCruiseR2 * 0.78)), 0.45, 0.72);
+        }
+
+        // High-speed stability cap (kept wide enough for evasive lane changes)
+        const egoSpeed = Number(obs.egoSpeed) || 0;
+        if (tag === "pos:evade_police_drive" && egoSpeed > 0.45) {
+          const hsCap = C && typeof C.computeHighSpeedLxCap === "function"
+            ? C.computeHighSpeedLxCap(egoSpeed, 0.45, 0.78, 0.62, 0.40)
+            : 0.50;
+          lx = clamp(lx, -hsCap, hsCap);
+        }
+
+        // Detect roadblock / cruiser pin (`motion < 0.35` while pressing escape throttle) -> rapid J-turn reverse!
+        if (r2 >= 0.30 && l2 < 0.20 && motion < p.pinnedMotionMax && reverseCooldownSec <= 0) {
+          pinnedSec += dt;
+          if (pinnedSec >= p.pinnedTriggerSec) {
+            pinnedSec = 0;
+            reverseCount++;
+            reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
+              ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
+              : (uL < uR ? -0.80 : 0.80);
+            reverseLeftSec = Math.max(0, p.pinnedReverseSec - dt);
+            if (reverseLeftSec <= 0) reverseCooldownSec = p.pinnedCooldownSec;
+            yield {
+              lx: reverseSteer,
+              ly: 0,
+              rx: 0,
+              ry: 0,
+              r2: 0,
+              l2: 0.90,
+              buttons: [],
+              stage: "driving",
+              tag: "pos:evade_police_rev",
+            };
+            elapsed += dt;
+            continue;
+          }
+        } else {
+          pinnedSec = 0;
+        }
+
+        yield {
+          lx: lx,
+          ly: 0,
+          rx: 0,
+          ry: 0,
+          r2: r2,
+          l2: l2,
+          buttons: [],
+          stage: "driving",
+          tag: tag,
+        };
+      } else {
+        // On-foot evasion: sprint along deepest corridor & break line-of-sight (strictly K6 on_foot masked!)
+        sprintClock += dt;
+        const period = Math.max(0.16, p.sprintPulsePeriodSec);
+        const sprintTap = (sprintClock % period) < (period * 0.45);
+        const target = pickDeepestEscapeBin(D, R, 0.28, false);
+        let lx;
+        let ly = -1.0;
+        let rx;
+        if (uC < 0.24 || D[4] < 0.24) {
+          const turnSign = Math.abs(target.xStar) >= 0.20
+            ? (target.xStar >= 0 ? 1 : -1)
+            : (uR >= uL ? 1 : -1);
+          lx = clamp(turnSign * 0.82, -0.85, 0.85);
+          ly = -0.45;
+          rx = clamp(turnSign * 0.36, -0.45, 0.45);
+        } else {
+          lx = clamp(target.xStar * 1.15, -0.85, 0.85);
+          rx = Math.abs(target.xStar) > 0.22 ? clamp(target.xStar * 0.35, -0.42, 0.42) : 0.0;
+        }
+        yield {
+          lx: lx,
+          ly: ly,
+          rx: rx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: sprintTap ? ["cross"] : [],
+          stage: "on_foot",
+          tag: "pos:evade_police_sprint",
+        };
+      }
+
+      elapsed += dt;
+    }
+
+    return {
+      ok: true,
+      reason: "evade_slice_complete",
+      mode: lastMode,
+      escaped: !isWantedNow(ctx.obs, ctx),
+      inVehicle: everInVehicle && nonVehicleSec < 2.5,
+      reverseEscapes: reverseCount,
+      elapsed: elapsed,
+    };
+  }
+
+  /**
+   * Computes shore-seeking target direction from corridorRoad9 (land/road visible) + shallow depth gradient.
+   * Deep open ocean has high uniform depth (0.78..1.0) & zero road; shorelines, beaches, docks, and seawalls
+   * show up as either visible road/land pixels OR shallow/nearer depth bins (0.14..0.68).
+   */
+  function pickShoreDirection(D, R, uL, uC, uR, scanSign) {
+    // Pit Stop 9 Fix (Epoch 9 live_t2m.jpg canal bridge trap!):
+    // ONLY follow a `corridorRoad9` land bin if it is genuinely NEAR (`D[i] < 0.65`) — ignore far bridges down the
+    // center of a canal (`D[4] >= 0.70, R[4] = 0.95`) so Jason steers to the nearest seawall/bank & ladder instead!
+    let bestLandIdx = -1;
+    let bestLandScore = 0.0;
+    for (let i = 0; i < 9; i++) {
+      if (R[i] >= 0.06 && D[i] < 0.65) {
+        const sc = R[i] * (0.65 + 0.35 * (1.0 - Math.abs(CORRIDOR_X[i]) * 0.3)) * (1.15 - 0.5 * D[i]);
+        if (sc > bestLandScore) {
+          bestLandScore = sc;
+          bestLandIdx = i;
+        }
+      }
+    }
+    if (bestLandIdx >= 0) {
+      return {
+        mode: "land_road",
+        xTarget: CORRIDOR_X[bestLandIdx],
+        minDepth: Math.min(uC, D[bestLandIdx]),
+        nearShore: uC < 0.40 || D[bestLandIdx] < 0.40,
+      };
+    }
+
+    // Shallow-depth gradient: find nearest non-open-water bin (lowest depth = closest coastline/seawall/pier)
+    let shallowIdx = 4;
+    let minD = 1.0;
+    let maxD = 0.0;
+    for (let i = 0; i < 9; i++) {
+      if (D[i] < minD) {
+        minD = D[i];
+        shallowIdx = i;
+      }
+      if (D[i] > maxD) maxD = D[i];
+    }
+
+    const hasGradient = (maxD - minD) >= 0.08 || minD < 0.72;
+    if (hasGradient) {
+      return {
+        mode: "shallow_gradient",
+        xTarget: CORRIDOR_X[shallowIdx],
+        minDepth: Math.min(uC, minD),
+        nearShore: uC < 0.42 || minD < 0.42,
+      };
+    }
+
+    // Uniform deep open water in all 9 bins -> swim forward while smoothly sweeping toward scanSign to spot shore!
+    return {
+      mode: "open_water_scan",
+      xTarget: 0.42 * scanSign,
+      minDepth: Math.min(uC, minD),
+      nearShore: false,
+    };
+  }
+
+  /**
+   * High-priority Water Survival SF (`swim_to_shore_sf`).
+   * - Triggered when `obs.s1 === "in_water"` (or `s1ActiveStates` includes `"is_in_water"`).
+   * - Steers smoothly toward nearest shore / land / shallow depth gradient while swimming forward (`ly: -1.0`, `cross` pulse).
+   * - When near shore / seawall / ladder (`nearShore` or low forward motion), periodically executes a K6-clean
+   *   `square` climb tap (`stage: "qte_mash_square"`) + `cross` vault stroke (`stage: "on_foot"`).
+   */
+  function* swim_to_shore_sf(ctx, cfg) {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    const stepDt = makeDtTracker();
+    const defaults = {
+      maxDurationSec: 18.0,
+      shoreExitConfirmSec: 1.5,
+      strokePulsePeriodSec: 0.36,
+      climbIntervalSec: 1.5,
+      climbPulseSec: 0.14,
+      turnSteerGain: 1.05,
+      lowMotionThresh: 0.55,
+    };
+    const p0 = getLiveParams("swim_to_shore_sf", defaults, c);
+    const maxDurationSec = clamp(p0.maxDurationSec, 1.0, 25.0);
+
+    let elapsed = 0;
+    let outOfWaterSec = 0;
+    let strokeClock = 0;
+    let sinceLastClimbSec = 0;
+    let climbPulseLeftSec = 0;
+    let climbUseSquare = true;
+    let climbsAttempted = 0;
+    const scanSign = (Number(c.scanSign) || 1) >= 0 ? 1 : -1;
+
+    while (elapsed < maxDurationSec) {
+      const obs = ctx.obs || {};
+      const dt = stepDt(obs);
+      const p = getLiveParams("swim_to_shore_sf", defaults, c);
+      const s1 = String(obs.s1 || obs.s1State || "unknown");
+
+      if (s1 === "menu" || s1 === "map") {
+        return {
+          ok: true,
+          reason: "state_changed:" + s1,
+          reachedLand: false,
+          climbsAttempted: climbsAttempted,
+          elapsed: elapsed,
+        };
+      }
+
+      if (!isInWaterNow(obs, ctx)) {
+        outOfWaterSec += dt;
+        if (s1 === "in_vehicle" || outOfWaterSec >= p.shoreExitConfirmSec) {
+          return {
+            ok: true,
+            reason: "reached_shore",
+            s1: s1,
+            reachedLand: true,
+            climbsAttempted: climbsAttempted,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        outOfWaterSec = 0;
+      }
+
+      const hood = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
+        ? obs.upperHoodLCR
+        : [0.85, 0.85, 0.85];
+      const uL = clamp(Number(hood[0]), 0.0, 1.0);
+      const uC = clamp(Number(hood[1]), 0.0, 1.0);
+      const uR = clamp(Number(hood[2]), 0.0, 1.0);
+      const motion = Number(obs.motion) || 0;
+      const D = extractDepth9(obs, uL, uC, uR);
+      const R = extractRoad9(obs).R;
+
+      const shore = pickShoreDirection(D, R, uL, uC, uR, scanSign);
+      sinceLastClimbSec += dt;
+      strokeClock += dt;
+
+      // Active K6-clean ledge/ladder climb pulse
+      if (climbPulseLeftSec > 0) {
+        climbPulseLeftSec -= dt;
+        if (climbUseSquare) {
+          yield {
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: ["square"],
+            stage: "qte_mash_square",
+            tag: "pos:swim_to_shore_climb_square",
+          };
+        } else {
+          yield {
+            lx: clamp(shore.xTarget * 0.6, -0.65, 0.65),
+            ly: -1.0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: ["cross"],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_climb_cross",
+          };
+        }
+        elapsed += dt;
+        continue;
+      }
+
+      // Trigger periodic square/cross ledge climb when approaching shoreline, seawall, pier, or stalled in water
+      const shouldClimbNow =
+        sinceLastClimbSec >= p.climbIntervalSec &&
+        (shore.nearShore || motion < p.lowMotionThresh || elapsed >= 3.0);
+      if (shouldClimbNow) {
+        sinceLastClimbSec = 0;
+        climbsAttempted++;
+        climbUseSquare = (climbsAttempted % 2 === 1);
+        climbPulseLeftSec = Math.max(0, p.climbPulseSec - dt);
+        if (climbUseSquare) {
+          yield {
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: ["square"],
+            stage: "qte_mash_square",
+            tag: "pos:swim_to_shore_climb_square",
+          };
+        } else {
+          yield {
+            lx: clamp(shore.xTarget * 0.6, -0.65, 0.65),
+            ly: -1.0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: ["cross"],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_climb_cross",
+          };
+        }
+        elapsed += dt;
+        continue;
+      }
+
+      // Forward swim toward shore / shallow gradient with rhythmic cross fast-swim stroke (strictly K6 on_foot!)
+      // Epoch 9 Mid-Run Hotfix #1: Canal Vertical Seawall Ladder-Follower!
+      // Once beside a tall vertical concrete seawall (`climbsAttempted >= 1` and `min(uL,uC,uR) < 0.48`),
+      // swim PARALLEL hugging the seawall (instead of nose-bumping concrete!) while tapping square/cross
+      // so Jason glides right into the nearest seawall ladder and climbs out onto the promenade!
+      const period = Math.max(0.18, p.strokePulsePeriodSec);
+      const strokeTap = (strokeClock % period) < (period * 0.45);
+      const nearWallSide = (uR <= uL) ? 1 : -1;
+      const wallAsym = Math.abs(uL - uR) >= 0.12 && Math.min(uL, uR) < 0.56;
+      const huggingSeawall = climbsAttempted >= 1 && (uC < 0.45 || Math.min(uL, uR) < 0.48 || wallAsym);
+      let lx;
+      let rx;
+      let tag;
+      if (huggingSeawall) {
+        if (uC < 0.40) {
+          // Facing directly into vertical seawall -> turn parallel along seawall to search for ladder!
+          lx = clamp(-nearWallSide * 0.55, -0.85, 0.85);
+          rx = clamp(-nearWallSide * 0.36, -0.42, 0.42);
+        } else {
+          // Already parallel beside seawall (`uR < 0.48` or `uL < 0.48`) -> gently hug wall while swimming forward!
+          lx = clamp(nearWallSide * 0.32, -0.85, 0.85);
+          rx = 0.0;
+        }
+        tag = "pos:swim_to_shore_wall_follow";
+      } else {
+        lx = clamp(shore.xTarget * p.turnSteerGain, -0.85, 0.85);
+        rx = shore.mode === "open_water_scan"
+          ? clamp(0.32 * scanSign, -0.42, 0.42)
+          : (Math.abs(shore.xTarget) > 0.22 ? clamp(shore.xTarget * 0.34, -0.42, 0.42) : 0.0);
+        tag = shore.mode === "open_water_scan"
+          ? "pos:swim_to_shore_scan"
+          : "pos:swim_to_shore_stroke";
+      }
+
+      yield {
+        lx: lx,
+        ly: -1.0,
+        rx: rx,
+        ry: 0,
+        r2: 0,
+        l2: 0,
+        buttons: strokeTap ? ["cross"] : [],
+        stage: "on_foot",
+        tag: tag,
+      };
+      elapsed += dt;
+    }
+
+    return {
+      ok: !isInWaterNow(ctx.obs, ctx),
+      reason: isInWaterNow(ctx.obs, ctx) ? "swim_slice_complete" : "reached_shore",
+      reachedLand: !isInWaterNow(ctx.obs, ctx),
+      climbsAttempted: climbsAttempted,
+      elapsed: elapsed,
+    };
+  }
+
+  globalThis.POLICE_WANTED_STAR_TOPRIGHT_SIG = POLICE_WANTED_STAR_TOPRIGHT_SIG;
+  globalThis.POLICE_WANTED_RED_BADGE_SIG = POLICE_WANTED_RED_BADGE_SIG;
+  globalThis.SWIM_DIVE_R1_PROMPT_SIG = SWIM_DIVE_R1_PROMPT_SIG;
+  globalThis.__FSM_SURVIVAL_SF__ = {
+    isWantedNow: isWantedNow,
+    matchWantedStarCv: matchWantedStarCv,
+    matchSwimDivePromptCv: matchSwimDivePromptCv,
+    POLICE_WANTED_STAR_TOPRIGHT_SIG: POLICE_WANTED_STAR_TOPRIGHT_SIG,
+    POLICE_WANTED_RED_BADGE_SIG: POLICE_WANTED_RED_BADGE_SIG,
+    SWIM_DIVE_R1_PROMPT_SIG: SWIM_DIVE_R1_PROMPT_SIG,
+    isInWaterNow: isInWaterNow,
+    detectSurvivalInterrupt: detectSurvivalInterrupt,
+    pickDeepestEscapeBin: pickDeepestEscapeBin,
+    pickShoreDirection: pickShoreDirection,
+  };
+
+  if (typeof registerSkill === "function") {
+    registerSkill("evade_police_sf", evade_police_sf);
+    registerSkill("swim_to_shore_sf", swim_to_shore_sf);
+  }
+})();

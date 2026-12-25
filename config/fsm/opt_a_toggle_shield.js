@@ -13,6 +13,117 @@
     "bumperUnstuck",
   ];
 
+  // Epoch 10 Mid-Run Hotfix #1 — Pure-CPU Turn-by-Turn GPS Arrow HUD Reader (`0.14ms` CPU, 0 Swift rebuild!):
+  // Compensates for Swift `minimapGpsConf=0` on GTA VI's neon-cyan Pay 'n' Spray route by reading the game's
+  // own bright cyan turn-arrow box `[0.138, 0.670, 0.178, 0.752]` (`右轉 [↱]` vs `左轉 [↰]`):
+  //   RIGHT: onRight=1.0000 / onRight2=0.7773 vs onLeft=0.7503 vs maxNeg=0.1800
+  //   LEFT : onLeft =1.0000                   vs onRight=0.7503 vs maxNeg=0.2639
+  const GPS_HUD_TURN_RIGHT_SIG = {
+    id: "gps_hud_turn_right_v1",
+    version: 1,
+    roi: [0.138, 0.67, 0.178, 0.752],
+    defaultRoi: [0.138, 0.67, 0.178, 0.752],
+    gateBase: 1.0,
+    brightCoreTarget: 0.55,
+    brightCoreThreshold: 0.7200000286102295,
+    matchThreshold: 0.64,
+    lockThreshold: 0.8,
+    weakThreshold: 0.58,
+    patchSize: 12,
+    peakNorm: [0.1664, 0.7194],
+    weights: { patchNCC: 0.82, brightCore: 0.18, chromaTint: 0.0, radialContrast: 0.0 },
+    chromaTint: { minLuma: 0.30000001192092896, minRG: 9, refRatio: 0.0381, hotRedMinR: 135, hotRedMinRG: 24, hotRedMinLuma: 0.25, minBG: -4, targetRatio: 0.20000000298023224 },
+    radialContrast: { rOuterFracH: 0.08, refContrast: 0.0571, midWeight: 0.4000000059604645, targetContrast: 0.42, rCoreFracH: 0.02, refInnerLuma: 0.6848, rMidFracH: 0.05, refOuterLuma: 0.5897, outerWeight: 0.6000000238418579, refMidLuma: 0.6864 },
+    patchLuma: [
+      -0.3196, -0.3196, 0.0984, 0.0749, 0.0931, 0.0843, -0.4594, -0.5572, -0.5572, -0.5572, -0.5572, -0.5572,
+      -0.3196, -0.3196, 0.0984, 0.0749, 0.0931, 0.0843, -0.4594, -0.5572, -0.5572, -0.5572, -0.5572, -0.5572,
+      -1.8971, -1.8971, 1.0946, 1.0689, 1.047, 1.1061, 0.8016, -0.5958, -0.5958, -0.5958, -0.5958, -0.5958,
+      -2.1102, -2.1102, 1.3804, 1.0663, 1.074, 1.0964, 1.1298, -0.2208, -0.2208, -0.2208, -0.2208, -0.2208,
+      -2.1306, -2.1306, 1.3976, 1.0644, 0.8574, 1.2933, 1.0809, -0.4862, -0.4862, -0.4862, -0.4862, -0.4862,
+      -2.1481, -2.1481, 1.352, 1.106, 0.2879, 0.4308, 1.1023, -0.1756, -0.1756, -0.1756, -0.1756, -0.1756,
+      -2.1069, -2.1069, 1.3164, 1.1023, 0.3078, 1.1209, 1.0508, 0.0937, 0.0937, 0.0937, 0.0937, 0.0937,
+      -2.092, -2.092, 1.3666, 1.0873, 1.1209, 1.091, 1.1054, 0.058, 0.058, 0.058, 0.058, 0.058,
+      -1.84, -1.84, 1.2188, 1.0694, 1.0719, 1.0539, 0.7996, 0.0514, 0.0514, 0.0514, 0.0514, 0.0514,
+      -1.84, -1.84, 1.2188, 1.0694, 1.0719, 1.0539, 0.7996, 0.0514, 0.0514, 0.0514, 0.0514, 0.0514,
+      -1.84, -1.84, 1.2188, 1.0694, 1.0719, 1.0539, 0.7996, 0.0514, 0.0514, 0.0514, 0.0514, 0.0514,
+      -1.84, -1.84, 1.2188, 1.0694, 1.0719, 1.0539, 0.7996, 0.0514, 0.0514, 0.0514, 0.0514, 0.0514,
+    ],
+  };
+
+  const GPS_HUD_TURN_LEFT_SIG = {
+    id: "gps_hud_turn_left_v1",
+    version: 1,
+    roi: [0.138, 0.67, 0.178, 0.752],
+    defaultRoi: [0.138, 0.67, 0.178, 0.752],
+    gateBase: 1.0,
+    brightCoreTarget: 0.55,
+    brightCoreThreshold: 0.7200000286102295,
+    matchThreshold: 0.64,
+    lockThreshold: 0.8,
+    weakThreshold: 0.58,
+    patchSize: 12,
+    peakNorm: [0.1664, 0.7194],
+    weights: { patchNCC: 0.82, brightCore: 0.18, chromaTint: 0.0, radialContrast: 0.0 },
+    chromaTint: { minLuma: 0.30000001192092896, minRG: 9, refRatio: 0, hotRedMinR: 135, hotRedMinRG: 24, hotRedMinLuma: 0.25, minBG: -4, targetRatio: 0.20000000298023224 },
+    radialContrast: { refOuterLuma: 0.4951, refContrast: 0.0687, targetContrast: 0.42, refInnerLuma: 0.6095, rCoreFracH: 0.02, refMidLuma: 0.6553, rMidFracH: 0.05, midWeight: 0.4000000059604645, outerWeight: 0.6000000238418579, rOuterFracH: 0.08 },
+    patchLuma: [
+      -0.9622, -0.9622, -0.7013, -0.6327, -0.6184, -0.5904, -0.9085, -0.9594, -0.9594, -0.9594, -0.9594, -0.9594,
+      -0.9622, -0.9622, -0.7013, -0.6327, -0.6184, -0.5904, -0.9085, -0.9594, -0.9594, -0.9594, -0.9594, -0.9594,
+      -0.3437, -0.3437, 1.5269, 1.4493, 1.4249, 1.4233, 0.9964, -0.8794, -0.8794, -0.8794, -0.8794, -0.8794,
+      -0.5016, -0.5016, 1.5384, 1.4405, 1.4339, 1.4333, 1.5151, -0.867, -0.867, -0.867, -0.867, -0.867,
+      -0.4875, -0.4875, 1.5526, 0.7988, -0.7274, 0.6845, 1.5111, -0.923, -0.923, -0.923, -0.923, -0.923,
+      -0.454, -0.454, 1.5515, 1.4138, 1.4193, -1.063, 1.5145, -0.7494, -0.7494, -0.7494, -0.7494, -0.7494,
+      -0.4245, -0.4245, 1.5843, 1.4383, 1.4357, 0.1713, 1.5411, -0.6279, -0.6279, -0.6279, -0.6279, -0.6279,
+      -0.4167, -0.4167, 1.5512, 1.4451, 1.4413, 1.4393, 1.4988, -0.5771, -0.5771, -0.5771, -0.5771, -0.5771,
+      -0.4629, -0.4629, 1.5767, 1.4496, 1.4827, 1.4773, 1.0327, -0.6018, -0.6018, -0.6018, -0.6018, -0.6018,
+      -0.4629, -0.4629, 1.5767, 1.4496, 1.4827, 1.4773, 1.0327, -0.6018, -0.6018, -0.6018, -0.6018, -0.6018,
+      -0.4629, -0.4629, 1.5767, 1.4496, 1.4827, 1.4773, 1.0327, -0.6018, -0.6018, -0.6018, -0.6018, -0.6018,
+      -0.4629, -0.4629, 1.5767, 1.4496, 1.4827, 1.4773, 1.0327, -0.6018, -0.6018, -0.6018, -0.6018, -0.6018,
+    ],
+  };
+
+  const GPS_HUD_BLIND_PROBE_SIG = {
+    id: "gps_hud_blind_probe_v1",
+    roi: [0.02, 0.02, 0.08, 0.08],
+    gateBase: 1.0,
+    patchSize: 4,
+    patchLuma: [1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, -1, -1, 1, -1, 1],
+    weights: { patchNCC: 1.0, brightCore: 0.0, chromaTint: 0.0, radialContrast: 0.0 },
+  };
+
+  function readGpsTurnHudHint(ctx, obs) {
+    const empty = { active: false, steer: 0.0, rightScore: 0.0, leftScore: 0.0 };
+    if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return empty;
+    const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
+    if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_water") return empty;
+    let rSc = 0.0;
+    let lSc = 0.0;
+    try {
+      rSc = Number(ctx.cv.match(GPS_HUD_TURN_RIGHT_SIG.roi, GPS_HUD_TURN_RIGHT_SIG)) || 0.0;
+      lSc = Number(ctx.cv.match(GPS_HUD_TURN_LEFT_SIG.roi, GPS_HUD_TURN_LEFT_SIG)) || 0.0;
+      const topSc = Math.max(rSc, lSc);
+      if (topSc < 0.62) return { active: false, steer: 0.0, rightScore: rSc, leftScore: lSc };
+      // Reject blind constant test matchers
+      const probe = Number(ctx.cv.match(GPS_HUD_BLIND_PROBE_SIG.roi, GPS_HUD_BLIND_PROBE_SIG)) || 0.0;
+      if (probe >= topSc - 0.08 && probe >= 0.45) return empty;
+    } catch (_) {
+      return empty;
+    }
+    let steer = 0.0;
+    if (rSc >= 0.64 && rSc >= lSc + 0.08) {
+      steer = 0.78;
+    } else if (lSc >= 0.64 && lSc >= rSc + 0.08) {
+      steer = -0.78;
+    }
+    return { active: true, steer: steer, rightScore: rSc, leftScore: lSc };
+  }
+
+  globalThis.__FSM_GPS_TURN_HUD__ = {
+    GPS_HUD_TURN_RIGHT_SIG: GPS_HUD_TURN_RIGHT_SIG,
+    GPS_HUD_TURN_LEFT_SIG: GPS_HUD_TURN_LEFT_SIG,
+    readGpsTurnHudHint: readGpsTurnHudHint,
+  };
+
   function core() {
     return globalThis.__FSM_DRIVING_CORE__;
   }
@@ -74,6 +185,105 @@
     }, overrides || {});
   }
 
+  const BLIND_MATCHER_PROBE_DRIVE_SIG = {
+    id: "__blind_matcher_probe_drive_v1",
+    roi: [0.0, 0.0, 0.02, 0.02],
+    brightCoreThreshold: 0.98,
+    brightCoreTarget: 1.0,
+    chromaTint: {
+      minLuma: 0.10,
+      minRG: 200.0,
+      minBG: 200.0,
+      hotRedMinLuma: 0.99,
+      hotRedMinR: 255.0,
+      hotRedMinRG: 200.0,
+      targetRatio: 1.0,
+    },
+    weights: { brightCore: 0.5, chromaTint: 0.5, radialContrast: 0.0, patchNCC: 0.0 },
+    gateBase: 0.0,
+  };
+
+  // Epoch 15 Mid-Run Hotfix #2 (live_t7m.jpg): Pure-CPU `返回 ○` Smartphone Overlay Detector (`0.18ms` vImage CPU, 0% GPU!)
+  // Extracted live at 1280x720 -> POS patchNCC=0.9983 vs MAX NEG=0.2298 across 6 daytime/nighttime frames (MARGIN +0.7685!).
+  // Dismisses accidental in-car smartphone screens (`留言` / `瀏覽器` / `社群`) with K6-clean `circle` taps so driving resumes immediately!
+  const PHONE_BACK_CIRCLE_SIG = {
+    id: "phone_back_circle_v1",
+    version: 1,
+    roi: [0.905, 0.915, 0.988, 0.975],
+    defaultRoi: [0.905, 0.915, 0.988, 0.975],
+    gateBase: 1.0,
+    brightCoreTarget: 0.05,
+    brightCoreThreshold: 0.7200000286102295,
+    matchThreshold: 0.65,
+    lockThreshold: 0.80,
+    weakThreshold: 0.58,
+    patchSize: 12,
+    peakNorm: [0.9375, 0.9653],
+    weights: { patchNCC: 1.0, brightCore: 0.0, chromaTint: 0.0, radialContrast: 0.0 },
+    chromaTint: { hotRedMinLuma: 0.25, minRG: 9, refRatio: 0, hotRedMinR: 135, targetRatio: 0.20000000298023224, minBG: -4, hotRedMinRG: 24, minLuma: 0.30000001192092896 },
+    radialContrast: { refOuterLuma: 0.1831, midWeight: 0.4000000059604645, rOuterFracH: 0.08, rCoreFracH: 0.02, rMidFracH: 0.05, outerWeight: 0.6000000238418579, refMidLuma: 0.2601, refInnerLuma: 0.4785, targetContrast: 0.42, refContrast: 0.2646 },
+    patchLuma: [
+      -0.1958, -0.1958, -0.1697, -0.1281, -0.0913, -0.0972, -0.1694, -0.2758, -0.6321, -0.6678, -0.6678, -0.66,
+      -0.1958, -0.1958, -0.1697, -0.1281, -0.0913, -0.0972, -0.1694, -0.2758, -0.6321, -0.6678, -0.6678, -0.66,
+      -0.1958, -0.1958, -0.1697, -0.1359, -0.0913, -0.105, -0.1694, -0.2341, -0.5644, -0.6369, -0.66, -0.6678,
+      -0.2296, -0.2296, -0.1958, -0.1544, -0.0916, -0.1251, -0.0972, -0.1832, -0.6013, -0.6708, -0.7016, -0.6726,
+      -0.2634, -0.2634, -0.3279, 1.4865, 2.7782, 2.5776, 2.156, 0.626, -0.5854, 1.773, 1.3272, -0.7016,
+      -0.3185, -0.3185, -0.4641, 4.1956, 5.7586, 2.7677, 4.5711, 0.7198, -0.5929, 0.5227, 3.9612, -0.2838,
+      -0.3599, -0.3599, -0.3706, -0.6705, 0.4504, 0.0808, -0.5467, -0.1407, -0.188, -0.4793, 0.4302, -0.4159,
+      -0.3599, -0.3599, -0.3706, -0.6705, 0.4504, 0.0808, -0.5467, -0.1407, -0.188, -0.4793, 0.4302, -0.4159,
+      -0.3599, -0.3599, -0.3706, -0.6705, 0.4504, 0.0808, -0.5467, -0.1407, -0.188, -0.4793, 0.4302, -0.4159,
+      -0.3599, -0.3599, -0.3706, -0.6705, 0.4504, 0.0808, -0.5467, -0.1407, -0.188, -0.4793, 0.4302, -0.4159,
+      -0.3599, -0.3599, -0.3706, -0.6705, 0.4504, 0.0808, -0.5467, -0.1407, -0.188, -0.4793, 0.4302, -0.4159,
+      -0.3599, -0.3599, -0.3706, -0.6705, 0.4504, 0.0808, -0.5467, -0.1407, -0.188, -0.4793, 0.4302, -0.4159,
+    ],
+  };
+
+  function matchPhoneBackCircle(ctx, obs) {
+    if (!ctx || !obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+    if (!ctx.cv || typeof ctx.cv.match !== "function") return false;
+    try {
+      const sc = Number(ctx.cv.match(PHONE_BACK_CIRCLE_SIG.roi, PHONE_BACK_CIRCLE_SIG));
+      if (!Number.isFinite(sc) || sc < PHONE_BACK_CIRCLE_SIG.matchThreshold) return false;
+      const ps = Number(ctx.cv.match(BLIND_MATCHER_PROBE_DRIVE_SIG.roi, BLIND_MATCHER_PROBE_DRIVE_SIG));
+      if (Number.isFinite(ps) && Math.abs(sc - ps) <= 0.15) return false;
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function detectInCabHotwireRingDuringDrive(ctx, obs) {
+    if (!ctx || !obs || obs.s1 === "menu" || obs.s1 === "map") return false;
+    if (obs.s1 === "in_vehicle" && Number(obs.qteCls) === 2) return true;
+    if (!ctx.cv || typeof ctx.cv.match !== "function") return false;
+    const checks = [
+      { sig: globalThis.HOTWIRE_TOPDOWN_R_RING_SIG, thresh: 0.64 },
+      { sig: globalThis.HOTWIRE_FRONTHOOD_R_RING_SIG, thresh: 0.64 },
+      { sig: globalThis.HOTWIRE_HIGHROOF_R_RING_SIG, thresh: 0.72 },
+    ];
+    let best = 0.0;
+    let passed = false;
+    for (let i = 0; i < checks.length; i++) {
+      const item = checks[i];
+      if (!item.sig) continue;
+      try {
+        const sc = Number(ctx.cv.match(item.sig.roi || item.sig.defaultRoi, item.sig));
+        if (Number.isFinite(sc)) {
+          if (sc > best) best = sc;
+          if (sc >= item.thresh) passed = true;
+        }
+      } catch (_e) {}
+    }
+    if (!passed) return false;
+    let probeSc = 0.0;
+    try {
+      const ps = Number(ctx.cv.match(BLIND_MATCHER_PROBE_DRIVE_SIG.roi, BLIND_MATCHER_PROBE_DRIVE_SIG));
+      if (Number.isFinite(ps)) probeSc = ps;
+    } catch (_e) {}
+    if (Math.abs(best - probeSc) <= 0.15) return false;
+    return true;
+  }
+
   function* opt_a_toggle_shield(ctx, cfg) {
     const C = core();
     const c = cfg && typeof cfg === "object" ? cfg : {};
@@ -118,9 +328,9 @@
     const corridorDefaults = {
       takeoverActConf: c.takeoverActConf !== undefined ? Number(c.takeoverActConf) : 1.01,
       takeoverOodConf: c.takeoverOodConf !== undefined ? Number(c.takeoverOodConf) : 1.01,
-      wRoad: c.wRoad !== undefined ? Number(c.wRoad) : 0.40,
-      wNav: c.wNav !== undefined ? Number(c.wNav) : 0.40,
-      wCenter: c.wCenter !== undefined ? Number(c.wCenter) : 0.20,
+      wRoad: c.wRoad !== undefined ? Number(c.wRoad) : 0.34,
+      wNav: c.wNav !== undefined ? Number(c.wNav) : 0.52,
+      wCenter: c.wCenter !== undefined ? Number(c.wCenter) : 0.14,
       wRoadNoNav: c.wRoadNoNav !== undefined ? Number(c.wRoadNoNav) : 0.60,
       wCenterNoNav: c.wCenterNoNav !== undefined ? Number(c.wCenterNoNav) : 0.40,
       corridorCruiseR2: c.corridorCruiseR2 !== undefined ? Number(c.corridorCruiseR2) : 0.65,
@@ -139,11 +349,14 @@
     let elapsed = 0;
     let sawK3 = false;
     let interventions = 0;
+    let survivalInterrupts = 0;
     let nonVehicleStreak = 0;
     let nonVehicleSec = Math.max(0, Number(c.initialNonVehicleSec) || 0);
     let inVehicleConfirmSec = 0;
     let everInVehicle = false;
     let causalVehicleLatched = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
+    let everSawGps = Boolean(c.hadActiveGps);
+    let gpsClearedSec = 0;
     const latchedExitOnFootSec = Math.max(exitOnFootSec, 3.5);
     let stuckThrottleSec = 0;
     let unstuckLeftSec = 0;
@@ -154,9 +367,53 @@
     let egoStuckTimer = 0;
     let wallWedgeTimer = 0;
     let egoUnstuckLeftSec = 0;
+    let egoUnstuckElapsedSec = 0;
     let egoUnstuckCooldownSec = 0;
     let egoUnstuckSteer = 0.45;
+    let unstuckElapsedSec = 0;
+    let hoodBlockedPinSec = 0;
+    let unstuckPulloutLeftSec = 0;
+    let unstuckPulloutSteer = 0;
+    let repeatStuckStreak = 0;
+    let sinceLastStuckSec = 999;
+    let healthyDriveSec = 0;
+    let lastRevSteerUsed = -0.75;
+    let cutsceneSettleSec = 0;
+    let cutsceneWakeLeftSec = 0;
+    let prevCmdDrivingActuation = false;
+    let driverSeatConfirmedInSlice = Boolean(c.driverSeatConfirmed);
     let switchSeatProbeCooldownSec = 0;
+    let hotwireRingProbeCooldownSec = 0;
+    let openHoodDeadEngineSec = 0;
+    let frozenSceneAnchor = null;
+    let frozenLowMotionSec = 0;
+    let sustainedHighMotionSec = 0;
+    let sliceHoodAnchor = null;
+    let sliceMaxHoodDrift = 0;
+    let sliceSustainedMoveSec = 0;
+    let sliceSustainedDriveSec = 0;
+    let sliceLowMotionSec = 0;
+    let stuckReversesInSlice = 0;
+    let sliceGpsSec = 0;
+    let sliceMovedPhysically = false;
+    let vehicleConfirmedDriven = Boolean(c.vehicleConfirmedDriven);
+    let gpsUturnStreakSec = 0;
+    let gpsUturnLeftSec = 0;
+    let gpsUturnRevLeftSec = 0;
+    let gpsUturnDir = 1;
+    let gpsUturnCooldownSec = 0;
+    let waterInterruptSec = 0;
+    let phoneOverlayStreak = 0;
+    let phoneDismissCooldownSec = 0;
+    let zeroMotionTrappedSec = 0;
+    let overheadCamGpsSec = 0;
+    const exitOnTrapped = Boolean(c.exitOnTrapped);
+    let hotwireRingConfirmStreak = 0;
+    let treeCanopyPinSec = 0;
+    let falseInVehImpostorSec = 0;
+    let recentHotwireGraceSec = Number(c.recentHotwireGraceSec) || 0;
+    let gpsOnFootStreak = 0;
+    let unstuckNonVehHoldSec = 0;
 
     while (elapsed < durationSec) {
       const obs = ctx.obs || {};
@@ -179,20 +436,273 @@
       }
 
       const gpsActiveNow = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
-      const effectiveInVeh = obs.s1 === "in_vehicle" || (obs.s1 !== "menu" && gpsActiveNow);
       if (gpsActiveNow) {
+        everSawGps = true;
+        gpsClearedSec = 0;
+        sliceGpsSec += dt;
+      } else if (everSawGps) {
+        gpsClearedSec += dt;
+      }
+
+      // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf)
+      // Epoch 14 Mid-Run Hotfix #1: Debounce `isInWaterNow` (`>= 0.45s` while driving/latched) so a 1-frame VisionV31
+      // `is_in_water` blip on sunny concrete/silver paint NEVER aborts a Pay 'n' Spray drive and wipes `causalVehicleLatched`!
+      const S = globalThis.__FSM_SURVIVAL_SF__;
+      if (!allDrivingOff && c.disableSurvivalReflex !== true && S && obs.s1 !== "menu" && obs.s1 !== "map") {
+        const rawInWater = typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, ctx);
+        if (rawInWater) {
+          waterInterruptSec += dt;
+        } else {
+          waterInterruptSec = 0;
+        }
+        const waterConfirmedInDrive = rawInWater && (
+          waterInterruptSec >= 0.45 ||
+          (!everInVehicle && !causalVehicleLatched && obs.s1 === "in_water")
+        );
+        if (waterConfirmedInDrive) {
+          waterInterruptSec = 0;
+          survivalInterrupts++;
+          egoStuckTimer = 0;
+          wallWedgeTimer = 0;
+          egoUnstuckLeftSec = 0;
+          stuckThrottleSec = 0;
+          unstuckLeftSec = 0;
+          const swimRes = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
+          elapsed += (swimRes && Number(swimRes.elapsed)) ? Number(swimRes.elapsed) : dt;
+          if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "in_water") {
+            causalVehicleLatched = false;
+            if (exitOnStateChange) {
+              return {
+                ok: true,
+                reason: "survival_recovery:swim_to_shore",
+                s1: ctx.obs.s1,
+                needsHotwire: sawK3,
+                causalVehicleLatched: false,
+                survivalInterrupts: survivalInterrupts,
+                interventions: interventions,
+                elapsed: elapsed,
+              };
+            }
+          }
+          continue;
+        }
+        if (typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx)) {
+          survivalInterrupts++;
+          egoStuckTimer = 0;
+          wallWedgeTimer = 0;
+          egoUnstuckLeftSec = 0;
+          stuckThrottleSec = 0;
+          unstuckLeftSec = 0;
+          const evRes = yield* ctx.call("evade_police_sf", Object.assign({
+            maxDurationSec: 18.0,
+            causalVehicleLatch: causalVehicleLatched || obs.s1 === "in_vehicle" || gpsActiveNow,
+          }, c.evadePolice || {}));
+          elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
+          if (evRes && evRes.inVehicle) {
+            causalVehicleLatched = true;
+            nonVehicleSec = 0;
+            nonVehicleStreak = 0;
+          }
+          continue;
+        }
+      }
+
+      // Pit Stop 15 (#510 Fix 1+2): Auto-dismiss accidental in-car smartphone (`返回 ○`) overlay
+      // when stationary (`motion < 2.0`), using dedicated K6 stage `"dismiss_phone"` (allows ONLY `["circle"]`!),
+      // up to 4 taps (0.18s hold + 0.35s settle) until phone closes & driving resumes immediately!
+      if (phoneDismissCooldownSec > 0) {
+        phoneDismissCooldownSec = Math.max(0, phoneDismissCooldownSec - dt);
+      }
+      const phoneMotionNow = Number(obs.motion) || 0;
+      if (!allDrivingOff && obs.s1 !== "menu" && obs.s1 !== "map" && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
+        if (matchPhoneBackCircle(ctx, obs)) {
+          phoneOverlayStreak++;
+          if (phoneOverlayStreak >= 2) {
+            phoneOverlayStreak = 0;
+            phoneDismissCooldownSec = 0.45;
+            for (let pTap = 0; pTap < 4 && elapsed < durationSec; pTap++) {
+              if (pTap > 0) {
+                const curObsP = ctx.obs || obs;
+                const stillPhone = matchPhoneBackCircle(ctx, curObsP) ||
+                  (pTap === 1 && curObsP.s1 === "on_foot" && (Number(curObsP.minimapGpsConf) || 0) >= 0.45 && (Number(curObsP.motion) || 0) < 1.5);
+                if (!stillPhone || curObsP.s1 === "in_vehicle" || curObsP.s1 === "menu" || curObsP.s1 === "map") {
+                  break;
+                }
+              }
+              let pt = 0;
+              let pticks = 0;
+              const minHoldTicks = dt < 0.05 ? 5 : 1;
+              while ((pt < 0.18 || pticks < minHoldTicks) && pticks < 9 && elapsed < durationSec) {
+                yield {
+                  lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                  buttons: ["circle"],
+                  stage: "dismiss_phone",
+                  tag: makeTag("dismiss_smartphone", toggles, true),
+                };
+                const rawPdt = ctx.obs && Number(ctx.obs.dt);
+                const pdt = (rawPdt > 0 && rawPdt <= 0.5) ? rawPdt : (1 / 60);
+                pt += pdt;
+                elapsed += pdt;
+                pticks++;
+              }
+              let wt = 0;
+              while (wt < 0.35 && elapsed < durationSec) {
+                yield {
+                  lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                  buttons: [],
+                  stage: "dismiss_phone",
+                  tag: makeTag("dismiss_smartphone_wait", toggles, true),
+                };
+                const rawWdt = ctx.obs && Number(ctx.obs.dt);
+                const wdt = (rawWdt > 0 && rawWdt <= 0.5) ? rawWdt : (1 / 60);
+                wt += wdt;
+                elapsed += wdt;
+              }
+            }
+            continue;
+          }
+        } else {
+          phoneOverlayStreak = 0;
+        }
+      }
+
+      // Pay 'n' Spray garage entry cutscene/loading transition guard:
+      // Bound `paynspray_bay_settle` to max 4.0s — if `cutscene` lasts > 4.0s without entering `menu`,
+      // break out of GTA VI's idle cinematic camera with a decisive K6-clean wake reverse/steer pulse!
+      if ((obs.s1 === "cutscene" || obs.s1 === "loading") && (causalVehicleLatched || everInVehicle)) {
+        egoStuckTimer = 0;
+        wallWedgeTimer = 0;
+        stuckThrottleSec = 0;
+        if (cutsceneWakeLeftSec > 0) {
+          cutsceneWakeLeftSec = Math.max(0, cutsceneWakeLeftSec - dt);
+          const wakeSteer = (unstuckCount % 2 === 0) ? 0.85 : -0.85;
+          yield {
+            lx: wakeSteer,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0.85,
+            buttons: [],
+            stage: "driving",
+            tag: makeTag("cutscene_wake_pulse", toggles, true),
+          };
+          if (cutsceneWakeLeftSec <= 0) {
+            cutsceneSettleSec = 0;
+            unstuckCount++;
+          }
+          elapsed += dt;
+          continue;
+        }
+        cutsceneSettleSec += dt;
+        // Pit Stop 14 (#504): if GPS just cleared on Pay 'n' Spray arrival (`everSawGps && gpsClearedSec <= 8.0`),
+        // hold neutral bay settle up to 6.5s so a 4-6s garage entry animation NEVER triggers a reverse wake pulse!
+        const baySettleCap = (everSawGps && gpsClearedSec <= 8.0) ? 6.5 : 4.0;
+        if (cutsceneSettleSec >= baySettleCap) {
+          cutsceneWakeLeftSec = Math.max(0, 0.70 - dt);
+          const wakeSteer = (unstuckCount % 2 === 0) ? 0.85 : -0.85;
+          yield {
+            lx: wakeSteer,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0.85,
+            buttons: [],
+            stage: "driving",
+            tag: makeTag("cutscene_wake_pulse", toggles, true),
+          };
+          elapsed += dt;
+          continue;
+        }
+        yield {
+          lx: 0,
+          ly: 0,
+          rx: 0,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "driving",
+          tag: makeTag("paynspray_bay_settle", toggles, true),
+        };
+        elapsed += dt;
+        continue;
+      } else {
+        cutsceneSettleSec = 0;
+        cutsceneWakeLeftSec = 0;
+      }
+
+      const inGarageBayTransition = Boolean(
+        obs.s1 === "indoors" &&
+        (causalVehicleLatched || everInVehicle)
+      );
+      // Debounce 1-frame purple-shop-icon / cyan-water-pool false-positive `gpsDetected` blips while on foot
+      // (Epoch 2 c02 cafe patio + Epoch 5 c04_12s cyan pool fix!):
+      // NEVER let GPS override `s1 === "on_foot"` when semseg confirms 0% vehicle pixels (`vehFrac < 0.08 && lowerCenterVehFrac < 0.08`)!
+      const hasVehSegPre = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
+        obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0;
+      const semSegSaysNoCar = hasVehSegPre && Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08;
+      if (gpsActiveNow && !semSegSaysNoCar) {
+        gpsOnFootStreak++;
+      } else {
+        gpsOnFootStreak = 0;
+      }
+      const gpsConfirmedOnFoot = Boolean(
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        gpsActiveNow &&
+        !semSegSaysNoCar &&
+        ((Number(obs.minimapGpsConf) || 0) >= 0.40 || gpsOnFootStreak >= 3)
+      ) || Boolean(
+        // Epoch 14 Mid-Run Hotfix #2 (live_t4m_inwater.jpg): Palm fronds covering a car camera yield `s1="in_water"` & `vehFrac=0`,
+        // while Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.45`, 0% water FP) proves we are seated inside our car!
+        obs.s1 === "in_water" && (Number(obs.minimapGpsConf) || 0) >= 0.45
+      );
+      // First-Principles Physics Invariant: ONLY trust R2/L2 actuation motion when s1 is NOT "on_foot"
+      // (on foot, R2=punch & L2=aim-zoom produce motion 1.5..37.0 — NEVER let punching/zooming keep vehicle latched!)
+      const obsMotionPre = Number(obs.motion) || 0;
+      const physicsProvesInVehicle = Boolean(
+        (causalVehicleLatched || everInVehicle) &&
+        (obs.s1 === "in_vehicle" || obs.s1 === "indoors") &&
+        prevCmdDrivingActuation &&
+        obsMotionPre >= 1.2
+      );
+      if (physicsProvesInVehicle && obsMotionPre >= 2.0) {
+        driverSeatConfirmedInSlice = true;
+      }
+      // Pit Stop 7 + Epoch 8 Mid-Run Hotfix #1: At night under palm shadows OR wedged behind low road hazards
+      // (e.g. Black Sedan reading `lowerCenterVehFrac = 0.49, vehFrac = 0.16`), S1 flickers to `on_foot` while seated!
+      // Hold `effectiveInVeh = true` when already confirmed in-vehicle AND semseg still sees our own car filling lower-center!
+      const nightShadowInVeh = Boolean(
+        hasVehSegPre &&
+        (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven) &&
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        obs.s1 !== "in_water" &&
+        Number(obs.lowerCenterVehFrac) >= 0.35 &&
+        Number(obs.vehFrac) >= 0.14
+      );
+      const effectiveInVeh = obs.s1 === "in_vehicle" || gpsConfirmedOnFoot || inGarageBayTransition || physicsProvesInVehicle || nightShadowInVeh;
+      if (gpsConfirmedOnFoot || physicsProvesInVehicle) {
         causalVehicleLatched = true;
       }
+      const activeUnstuckManeuver = Boolean(egoUnstuckLeftSec > 0 || unstuckLeftSec > 0 || unstuckPulloutLeftSec > 0);
       if (effectiveInVeh) {
         everInVehicle = true;
         inVehicleConfirmSec += dt;
-        if (nonVehicleSec < 0.40 || inVehicleConfirmSec >= 0.25 || Boolean(obs.engineRunning) || gpsActiveNow) {
+        unstuckNonVehHoldSec = 0;
+        if (nonVehicleSec < 0.40 || inVehicleConfirmSec >= 0.25 || Boolean(obs.engineRunning) || gpsConfirmedOnFoot || inGarageBayTransition || physicsProvesInVehicle) {
           nonVehicleStreak = 0;
           nonVehicleSec = 0;
         } else {
           // Decay rather than hard-zero on a single 1-frame S1 in_vehicle roof-reflection blip while on foot
           nonVehicleSec = Math.max(0, nonVehicleSec - dt * 2.0);
         }
+      } else if (activeUnstuckManeuver && causalVehicleLatched && obs.s1 !== "menu" && unstuckNonVehHoldSec < 2.2) {
+        // Hold nonVehicleSec briefly (<=2.2s) during an active reverse / 3-point-turn unstuck maneuver in dark garages
+        inVehicleConfirmSec = 0;
+        unstuckNonVehHoldSec += dt;
       } else {
         inVehicleConfirmSec = 0;
         nonVehicleStreak++;
@@ -258,6 +768,41 @@
       const rawDiff = Number(obs.rawFrameDiff) || 0;
       const riskProb = Number(obs.rawNeuralRiskProb) || 0;
       const motion = Number(obs.motion) || 0;
+      const semSegSaysNoCarNow = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
+        obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0 &&
+        Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08;
+      // Pit Stop 10 Fix (Epoch 10 c06 Yellow Ryder Pickup Map-Fade Lockout Root Cause!):
+      // Anchor `sliceHoodAnchor` ONLY after `elapsed >= 0.8` (past any Map/Pause fade-out!) AND NEVER set
+      // `vehicleConfirmedDriven = true` from a hood jump while `motion < 2.2` — otherwise a Map fade-out jump
+      // at `t=0.1s` with `motion=0.03` falsely sets `vehicleConfirmedDriven = true` and locks out BOTH `(R)` ring
+      // detection (`HOTWIRE_TOPDOWN_R_RING_SIG=0.784`) AND Layer-2 Frozen-Scene Dead-Engine Backstop for 85s!
+      if (elapsed >= 0.8) {
+        if (!sliceHoodAnchor) {
+          sliceHoodAnchor = [uL, uC, uR];
+        } else {
+          const sd = (Math.abs(uL - sliceHoodAnchor[0]) + Math.abs(uC - sliceHoodAnchor[1]) + Math.abs(uR - sliceHoodAnchor[2])) / 3.0;
+          if (sd > sliceMaxHoodDrift) sliceMaxHoodDrift = sd;
+          if (sd >= 0.10 && motion >= 2.2) {
+            sliceMovedPhysically = true;
+            if (!semSegSaysNoCarNow) vehicleConfirmedDriven = true;
+          }
+        }
+      }
+      if (motion >= 2.2 && elapsed >= 0.8) {
+        sliceSustainedMoveSec += dt;
+        if (motion >= 3.5 && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0) {
+          sliceSustainedDriveSec += dt;
+        }
+        if (sliceSustainedMoveSec >= 2.5) {
+          sliceMovedPhysically = true;
+          if (!semSegSaysNoCarNow && (sliceMaxHoodDrift >= 0.06 || Boolean(obs.engineRunning))) {
+            vehicleConfirmedDriven = true;
+          }
+        }
+      } else {
+        sliceSustainedMoveSec = 0;
+        if (motion < 1.2) sliceLowMotionSec += dt;
+      }
       const oodConf = obs.oodConf === undefined ? 1.0 : Number(obs.oodConf);
       const actConf = obs.actConf === undefined ? 1.0 : Number(obs.actConf);
       const egoInfo = C.detectV33EgoSpeed(obs, everPositiveEgoSpeed);
@@ -284,7 +829,7 @@
         }
       }
 
-      // Rule B: upperHoodShield
+      // Rule B: upperHoodShield (User Feedback #508 Fix 1: NEVER push R2 forward into a uC < 0.16 wall!)
       if (!activeTag) {
         const upperHoodCond =
           uC < 0.16 ||
@@ -293,12 +838,22 @@
 
         if (upperHoodCond) {
           const isMoving = motion >= 2.2;
-          const base = isMoving ? "upper_hood_brake" : "upper_hood_pullout";
+          const frontWallReverse =
+            !isMoving &&
+            (uC < 0.16 || (uC < 0.26 && riskProb >= 0.55)) &&
+            (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven);
+          const base = isMoving
+            ? "upper_hood_brake"
+            : ((frontWallReverse && toggles.upperHoodShield) ? "upper_hood_reverse" : "upper_hood_pullout");
           if (toggles.upperHoodShield) {
             if (isMoving) {
               act.l2 = 0.84;
               act.r2 = 0;
               act.lx = uL < uR ? 0.72 : -0.72;
+            } else if (frontWallReverse) {
+              act.l2 = 0.85;
+              act.r2 = 0;
+              act.lx = 0.0;
             } else {
               act.r2 = 0.38;
               act.l2 = 0;
@@ -309,6 +864,55 @@
           } else if (!shadowTag) {
             shadowTag = makeTag(base, toggles, false);
           }
+        }
+      }
+
+      // Rule B2 (User High-Priority Driving Audit #482): Proactive Predictive Oncoming-Car Avoidance
+      // Fires 0.8s BEFORE bumper impact when moving (`motion >= 2.2`):
+      //   uC < 0.36 OR (closingRateC > 0.25 && uC < 0.48) OR (riskProb >= 0.48 && uC < 0.42)
+      // Steers decisively toward the deeper/wider side (`corridorDepth9` left vs right + `uL` vs `uR`)
+      // and tapers throttle (`r2 <= 0.25`) or applies light braking (`l2 = 0.45`)!
+      if (!activeTag && motion >= 2.2) {
+        const closingRateC = Math.max(
+          Number(obs.closingRateC) || 0,
+          (Array.isArray(obs.depthCue6) && obs.depthCue6.length >= 5 && Number(obs.depthCue6[4]) > 0)
+            ? Number(obs.depthCue6[4])
+            : 0
+        );
+        const proactiveAvoidCond =
+          uC < 0.36 ||
+          (closingRateC > 0.25 && uC < 0.48) ||
+          (riskProb >= 0.48 && uC < 0.42);
+        if (proactiveAvoidCond && toggles.upperHoodShield) {
+          let leftDepth = uL;
+          let rightDepth = uR;
+          if (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) {
+            leftDepth = 0.55 * (((Number(obs.corridorDepth9[0]) || 0) + (Number(obs.corridorDepth9[1]) || 0) + (Number(obs.corridorDepth9[2]) || 0)) / 3.0) + 0.45 * uL;
+            rightDepth = 0.55 * (((Number(obs.corridorDepth9[6]) || 0) + (Number(obs.corridorDepth9[7]) || 0) + (Number(obs.corridorDepth9[8]) || 0)) / 3.0) + 0.45 * uR;
+          }
+          // Pit Stop 14 (#504): Road-Aware Passing Side Selection (Epoch 14 c08 t=52s red box truck!)
+          // When passing slow traffic ahead, prefer a clear adjacent ASPHALT lane (`corridorRoad9`) over off-road grass aprons!
+          let leftClear = leftDepth;
+          let rightClear = rightDepth;
+          if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+            const leftRoadAvg = ((Number(obs.corridorRoad9[0]) || 0) + (Number(obs.corridorRoad9[1]) || 0) + (Number(obs.corridorRoad9[2]) || 0)) / 3.0;
+            const rightRoadAvg = ((Number(obs.corridorRoad9[6]) || 0) + (Number(obs.corridorRoad9[7]) || 0) + (Number(obs.corridorRoad9[8]) || 0)) / 3.0;
+            if (leftDepth >= 0.40) leftClear += 0.35 * leftRoadAvg;
+            if (rightDepth >= 0.40) rightClear += 0.35 * rightRoadAvg;
+          }
+          const avoidSign = (rightClear >= leftClear) ? 1.0 : -1.0;
+          const needLightBrake = (uC < 0.28) || (closingRateC > 0.35 && uC < 0.42) || (riskProb >= 0.60);
+          if (needLightBrake) {
+            act.l2 = 0.45;
+            act.r2 = 0;
+            act.lx = avoidSign * 0.78;
+          } else {
+            act.r2 = Math.min(act.r2 > 0 ? act.r2 : 0.25, 0.25);
+            act.l2 = 0;
+            act.lx = avoidSign * 0.72;
+          }
+          activeTag = makeTag("proactive_depth_avoid", toggles, true);
+          emergencyShieldActive = true;
         }
       }
 
@@ -339,82 +943,276 @@
         continue;
       }
 
-      // Stationary passenger-seat check: strictly obs.s1 === "in_vehicle" && motion < 1.5 (never during flicker/crash or while moving)
+      // Live In-Cab (R) Hotwire Ring Rescue (#427 Fix 1 + Pit Stop 4 vehicleConfirmedDriven lockout!):
+      // Once `vehicleConfirmedDriven === true`, the engine is physically verified running -> NEVER probe (R) mid-drive
+      // (prevents dappled sunlight through tree leaves from falsely firing lockpick_sweep and spinning the chase cam!).
+      // Before `vehicleConfirmedDriven`, probes unconditionally (regardless of passing-traffic motion) with 2-tick debounce
+      // AND sets falseRingMotionThresh=20.0 (passing traffic <=12 never aborts; chase-cam spin 33..55 aborts in 0.35s!).
+      if (hotwireRingProbeCooldownSec > 0) {
+        hotwireRingProbeCooldownSec = Math.max(0, hotwireRingProbeCooldownSec - dt);
+      }
+      if (recentHotwireGraceSec > 0) {
+        recentHotwireGraceSec = Math.max(0, recentHotwireGraceSec - dt);
+      }
+      if (
+        inDrivingContext &&
+        !vehicleConfirmedDriven &&
+        hotwireRingProbeCooldownSec <= 0 &&
+        !emergencyShieldActive &&
+        egoUnstuckLeftSec <= 0 &&
+        unstuckLeftSec <= 0 &&
+        typeof globalThis.HOTWIRE_HIGHROOF_R_RING_SIG === "object"
+      ) {
+        if (detectInCabHotwireRingDuringDrive(ctx, obs)) {
+          hotwireRingConfirmStreak++;
+          if (hotwireRingConfirmStreak >= 2 || Number(obs.qteCls) === 2) {
+            hotwireRingConfirmStreak = 0;
+            hotwireRingProbeCooldownSec = 0.60;
+            egoStuckTimer = 0;
+            wallWedgeTimer = 0;
+            openHoodDeadEngineSec = 0;
+            frozenLowMotionSec = 0;
+            egoUnstuckLeftSec = 0;
+            unstuckPulloutLeftSec = 0;
+            stuckThrottleSec = 0;
+            unstuckLeftSec = 0;
+            const hwRes = yield* ctx.call("qte_lockpick", {
+              isIgnitionAttempt: true,
+              exitOnInVehicle: false,
+              allowBlindIgnitionSweep: true,
+              falseRingMotionThresh: 20.0,
+              falseRingAbortSec: 0.35,
+              waitRingTimeoutSec: 0.4,
+              timeoutSec: 14.0,
+            });
+            causalVehicleLatched = true;
+            recentHotwireGraceSec = 20.0;
+            egoStuckTimer = 0;
+            wallWedgeTimer = 0;
+            openHoodDeadEngineSec = 0;
+            frozenLowMotionSec = 0;
+            egoUnstuckLeftSec = 0;
+            unstuckPulloutLeftSec = 0;
+            stuckThrottleSec = 0;
+            unstuckLeftSec = 0;
+            hotwireRingProbeCooldownSec = (hwRes && hwRes.ok) ? 3.5 : 2.0;
+            elapsed += (hwRes && Number(hwRes.elapsed)) ? Number(hwRes.elapsed) : dt;
+            if (!(hwRes && hwRes.ok) && exitOnK3) {
+              return {
+                ok: true,
+                reason: "k3_needs_hotwire",
+                needsHotwire: true,
+                hotwireRingFailed: true,
+                causalVehicleLatched: causalVehicleLatched,
+                vehicleConfirmedDriven: vehicleConfirmedDriven,
+                interventions: interventions,
+                elapsed: elapsed,
+              };
+            }
+            continue;
+          }
+        } else {
+          hotwireRingConfirmStreak = 0;
+          hotwireRingProbeCooldownSec = 0.60;
+        }
+      }
+
+      // Stationary passenger-seat check: strictly obs.s1 === "in_vehicle" && motion < 1.5
+      // AND NEVER after driverSeatConfirmedInSlice (you cannot start engine / drive from passenger seat — blocks smartphone 離開 ◯ false positives!)
       if (switchSeatProbeCooldownSec > 0) {
         switchSeatProbeCooldownSec = Math.max(0, switchSeatProbeCooldownSec - dt);
       }
-      if (C.canProbeSwitchSeat(obs, motion, switchSeatProbeCooldownSec, emergencyShieldActive || egoUnstuckLeftSec > 0 || unstuckLeftSec > 0)) {
+      if (!driverSeatConfirmedInSlice && C.canProbeSwitchSeat(obs, motion, switchSeatProbeCooldownSec, emergencyShieldActive || egoUnstuckLeftSec > 0 || unstuckLeftSec > 0 || unstuckPulloutLeftSec > 0)) {
         switchSeatProbeCooldownSec = 0.45;
         if (detectSwitchSeatPrompt(ctx, obs)) {
           egoStuckTimer = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
+          unstuckPulloutLeftSec = 0;
           stuckThrottleSec = 0;
           unstuckLeftSec = 0;
-          yield* ctx.call("switch_seat", { skipInitialCheck: true });
+          const swRes = yield* ctx.call("switch_seat", { skipInitialCheck: true });
           causalVehicleLatched = true;
           egoStuckTimer = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
+          unstuckPulloutLeftSec = 0;
           stuckThrottleSec = 0;
           unstuckLeftSec = 0;
-          switchSeatProbeCooldownSec = 1.5;
+          // If prompt failed to clear (e.g. smartphone 離開 ◯ false match!), long 25s cooldown prevents 18s dpad spam!
+          switchSeatProbeCooldownSec = (swRes && swRes.ok) ? 1.5 : 25.0;
           elapsed += dt;
           continue;
         }
       }
 
-      // Active V3.3 / Wall-Wedge reverse unstuck maneuver (never cancelled by stationary upper_hood_pullout)
-      const activeIsStationaryPullout = activeTag === "pos:upper_hood_pullout";
+      // Track 25s sliding window & sustained healthy driving for escalating 3-point-turn streak
+      sinceLastStuckSec += dt;
+      if (sinceLastStuckSec > 25.0) {
+        repeatStuckStreak = 0;
+      }
+      if (inDrivingContext && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && motion >= 2.0) {
+        healthyDriveSec += dt;
+        if (healthyDriveSec >= 10.0) {
+          repeatStuckStreak = 0;
+        }
+      } else if (motion < 0.8) {
+        healthyDriveSec = 0;
+      }
+
+      // Active V3.3 / Wall-Wedge 2-Phase Reverse Unstuck (User Feedback #508 Fix 2):
+      // Phase 1 (first 0.85s): PURE STRAIGHT REVERSE (l2=0.85, r2=0, lx=0.0) to clear walls/poles/railings!
+      // Phase 2 (after 0.85s): TURNED REVERSE (l2=0.85, r2=0, lx=egoUnstuckSteer) to swing nose into open space!
+      // Active reverse MUST NEVER be interrupted/cancelled by forward hood shields (upper_hood_brake / proactive_depth_avoid / pullout)!
+      const activeIsOverridableForReverse =
+        activeTag === "pos:upper_hood_pullout" ||
+        activeTag === "pos:upper_hood_reverse" ||
+        activeTag === "pos:upper_hood_brake" ||
+        activeTag === "pos:proactive_depth_avoid";
+      const STRAIGHT_BACK_SEC = 0.85;
       if (egoUnstuckCooldownSec > 0) {
         egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
       }
       if (egoUnstuckLeftSec > 0) {
         if (!inDrivingContext) {
           egoUnstuckLeftSec = 0;
+          egoUnstuckElapsedSec = 0;
+          unstuckPulloutLeftSec = 0;
           egoStuckTimer = 0;
           wallWedgeTimer = 0;
-        } else if (!activeTag || activeIsStationaryPullout) {
+          hoodBlockedPinSec = 0;
+        } else if (!activeTag || activeIsOverridableForReverse) {
+          const inStraightBackPhase = egoUnstuckElapsedSec < STRAIGHT_BACK_SEC;
           act.l2 = 0.85;
           act.r2 = 0;
-          act.lx = egoUnstuckSteer;
+          act.lx = inStraightBackPhase ? 0.0 : egoUnstuckSteer;
           activeTag = makeTag("ego_stuck_rev", toggles, true);
           emergencyShieldActive = true;
+          egoUnstuckElapsedSec += dt;
           egoUnstuckLeftSec -= dt;
           if (egoUnstuckLeftSec <= 0) {
             egoUnstuckLeftSec = 0;
+            egoUnstuckElapsedSec = 0;
             egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
             stuckThrottleSec = 0;
             wallWedgeTimer = 0;
+            hoodBlockedPinSec = 0;
+            // Start committed opposite-lock forward pull-out to complete a true 3-point turn out of tight garages!
+            unstuckPulloutSteer = clamp(-egoUnstuckSteer * 0.85, -0.85, 0.85);
+            unstuckPulloutLeftSec = repeatStuckStreak >= 2 ? 1.15 : 0.85;
           }
+        }
+      } else if (unstuckPulloutLeftSec > 0) {
+        if (!inDrivingContext || uC < 0.24) {
+          unstuckPulloutLeftSec = 0;
+        } else if (!activeTag) {
+          act.r2 = 0.55;
+          act.l2 = 0;
+          act.lx = unstuckPulloutSteer;
+          activeTag = makeTag("ego_unstuck_pullout", toggles, true);
+          unstuckPulloutLeftSec = Math.max(0, unstuckPulloutLeftSec - dt);
         }
       }
 
-      // Active fallback bumper-unstuck reverse maneuver (never cancelled by stationary upper_hood_pullout)
+      // Active fallback bumper-unstuck 2-phase reverse maneuver (straight back 0.85s first, then turn!)
       if (unstuckCooldownSec > 0) {
         unstuckCooldownSec = Math.max(0, unstuckCooldownSec - dt);
       }
       if (unstuckLeftSec > 0) {
         if (!inDrivingContext) {
           unstuckLeftSec = 0;
+          unstuckElapsedSec = 0;
           stuckThrottleSec = 0;
           wallWedgeTimer = 0;
-        } else if (!activeTag || activeIsStationaryPullout) {
+          hoodBlockedPinSec = 0;
+        } else if (!activeTag || activeIsOverridableForReverse) {
+          const inStraightPhaseFallback = unstuckElapsedSec < STRAIGHT_BACK_SEC;
           act.l2 = 0.85;
           act.r2 = 0;
-          act.lx = unstuckSteer;
+          act.lx = inStraightPhaseFallback ? 0.0 : unstuckSteer;
           activeTag = makeTag("bumper_unstuck", toggles, true);
           emergencyShieldActive = true;
+          unstuckElapsedSec += dt;
           unstuckLeftSec -= dt;
           if (unstuckLeftSec <= 0) {
             unstuckLeftSec = 0;
+            unstuckElapsedSec = 0;
             unstuckCooldownSec = bumperUnstuckCooldownSec;
             wallWedgeTimer = 0;
+            hoodBlockedPinSec = 0;
           }
         }
       }
 
       const k3EngineOff = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+
+      // Pit Stop 12 (#490): Native 60Hz Swift Mint-Cyan GPS Wrong-Way 3-Point U-Turn (`obs.gpsUturnNeeded`)
+      // When the Pay 'n' Spray Mint-Cyan route exits strictly BEHIND the car for >= 2.0s (clear ahead uC >= 0.40, 12s cooldown),
+      // execute a crisp 3-Point U-Turn (`pos:gps_uturn_turn` slow r2=0.38 + full lock ±0.95 for 2.2s, with automatic
+      // narrow-road 1.2s opposite-lock `pos:gps_uturn_rev` if curb uC < 0.28 approaches mid-turn!).
+      if (gpsUturnCooldownSec > 0) {
+        gpsUturnCooldownSec = Math.max(0, gpsUturnCooldownSec - dt);
+      }
+      if (!inDrivingContext || k3EngineOff) {
+        gpsUturnStreakSec = 0;
+        gpsUturnLeftSec = 0;
+        gpsUturnRevLeftSec = 0;
+      } else if (!activeTag) {
+        if (gpsUturnRevLeftSec > 0) {
+          act.l2 = 0.85;
+          act.r2 = 0;
+          act.lx = clamp(-gpsUturnDir * 0.95, -0.95, 0.95);
+          activeTag = makeTag("gps_uturn_rev", toggles, true);
+          emergencyShieldActive = true;
+          gpsUturnRevLeftSec = Math.max(0, gpsUturnRevLeftSec - dt);
+          if (!obs.gpsUturnNeeded && gpsUturnRevLeftSec <= 0.30) {
+            gpsUturnRevLeftSec = 0;
+            gpsUturnLeftSec = 0;
+            gpsUturnCooldownSec = 8.0;
+          }
+        } else if (gpsUturnLeftSec > 0) {
+          if (!obs.gpsUturnNeeded && gpsUturnLeftSec < 1.65) {
+            gpsUturnLeftSec = 0;
+            gpsUturnCooldownSec = 8.0;
+          } else if (uC < 0.28) {
+            gpsUturnRevLeftSec = 1.2;
+            act.l2 = 0.85;
+            act.r2 = 0;
+            act.lx = clamp(-gpsUturnDir * 0.95, -0.95, 0.95);
+            activeTag = makeTag("gps_uturn_rev", toggles, true);
+            emergencyShieldActive = true;
+          } else {
+            act.r2 = (egoInfo.egoSpeed > 0.38) ? 0.0 : 0.38;
+            act.l2 = (egoInfo.egoSpeed > 0.42) ? 0.35 : 0.0;
+            act.lx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
+            activeTag = makeTag("gps_uturn_turn", toggles, true);
+            gpsUturnLeftSec = Math.max(0, gpsUturnLeftSec - dt);
+            if (gpsUturnLeftSec <= 0) {
+              gpsUturnCooldownSec = 12.0;
+            }
+          }
+        } else {
+          const uturnWantedNow = Boolean(obs.gpsUturnNeeded) && (Number(obs.minimapGpsConf) || 0) >= 0.35;
+          if (uturnWantedNow && gpsUturnCooldownSec <= 0) {
+            gpsUturnStreakSec += dt;
+            if ((gpsUturnStreakSec + 1e-6) >= 2.0 && uC >= 0.40 && toggles.oodCaution !== false) {
+              if (Math.abs(uR - uL) >= 0.20) {
+                gpsUturnDir = uR > uL ? 1 : -1;
+              } else {
+                gpsUturnDir = (Number(obs.minimapNavSteer) || 0) >= 0 ? 1 : -1;
+              }
+              gpsUturnStreakSec = 0;
+              gpsUturnLeftSec = Math.max(0, 2.2 - dt);
+              act.r2 = (egoInfo.egoSpeed > 0.38) ? 0.0 : 0.38;
+              act.l2 = (egoInfo.egoSpeed > 0.42) ? 0.35 : 0.0;
+              act.lx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
+              activeTag = makeTag("gps_uturn_turn", toggles, true);
+            }
+          } else {
+            gpsUturnStreakSec = Math.max(0, gpsUturnStreakSec - dt * 2.0);
+          }
+        }
+      }
 
       // Normal cruise / 3-in-1 Corridor SF / stuck recovery
       if (!activeTag) {
@@ -430,9 +1228,25 @@
           (actConf < liveCfg.takeoverActConf || oodConf < liveCfg.takeoverOodConf);
 
         let corridorTookOver = false;
+        let obsForCorridor = obs;
+        if (inDrivingContext && !k3EngineOff && (fullCorridorNow || lowConfCorridorCond)) {
+          if ((Number(obs.minimapGpsConf) || 0) < 0.25) {
+            const hudTurn = readGpsTurnHudHint(ctx, obs);
+            if (hudTurn.active) {
+              if (!gpsActiveNow) sliceGpsSec += dt;
+              if (hudTurn.steer !== 0.0) {
+                obsForCorridor = Object.assign({}, obs, {
+                  gpsDetected: true,
+                  minimapGpsConf: 0.90,
+                  minimapNavSteer: hudTurn.steer,
+                });
+              }
+            }
+          }
+        }
         if (inDrivingContext && !k3EngineOff && fullCorridorNow) {
           const cAct = C.computeCorridorSteerAndThrottle(
-            obs, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
+            obsForCorridor, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
           );
           Object.assign(act, cAct);
           activeTag = makeTag("corridor_sf_drive", toggles, true);
@@ -440,7 +1254,7 @@
         } else if (inDrivingContext && !k3EngineOff && lowConfCorridorCond) {
           if (toggles.oodCaution) {
             const cAct = C.computeCorridorSteerAndThrottle(
-              obs, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
+              obsForCorridor, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
             );
             Object.assign(act, cAct);
             activeTag = makeTag("corridor_sf_drive", toggles, true);
@@ -503,14 +1317,30 @@
         }
 
         // Rule G0 (V3.3): strict egoSpeed stuck recovery (ONLY when commanded act.r2 >= 0.50 && act.l2 < 0.20 && motion < 1.2)
-        const egoStuckCond = C.isEgoStuckFrame({
+        // Gated on open-hood un-ignited cars (uC >= 0.45 && !obs.engineRunning && recentHotwireGraceSec <= 0 -> hotwire instead of reverse!)
+        const hoodBlockedForStuck = uC < 0.45 || Math.min(uL, uR) < 0.32;
+        // Pit Stop 13 Fix + Epoch 17 Mid-Run Hotfix #1: once `vehicleConfirmedDriven` OR `gpsConfirmedOnFoot`
+        // (overhead camera hiding engineRunning while minimapGpsConf>=0.45) is true, NEVER block reverse unstuck!
+        if (obs.s1 !== "in_vehicle" && Number(obs.minimapGpsConf) >= 0.45) {
+          overheadCamGpsSec += dt;
+        } else if (obs.s1 === "in_vehicle") {
+          overheadCamGpsSec = 0;
+        }
+        const overheadCamGpsSeated = overheadCamGpsSec >= 1.0;
+        const allowStuckReverseNow = Boolean(hoodBlockedForStuck || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSeated);
+        // Pit Stop 13 Fix (Epoch 13 c04 t=86s): sharp GPS cornering tapers corridor r2 to ~0.46-0.48 while |lx|>=0.45;
+        // accept >=0.42 when corridorCruiseR2>=0.55 & |lx|>=0.45 so sharp-turn curb/truck pins unstuck in 1.5s without affecting slow straight crawls!
+        const effEgoStuckR2Thresh = (Math.abs(act.lx) >= 0.45 && liveCfg.corridorParams.corridorCruiseR2 >= 0.55)
+          ? Math.min(egoStuckR2Thresh, 0.42)
+          : egoStuckR2Thresh;
+        const egoStuckCond = allowStuckReverseNow && C.isEgoStuckFrame({
           inDriving: inDrivingContext,
           isV33Active: egoInfo.isV33Active,
           cooldownSec: egoUnstuckCooldownSec,
           k3EngineOff: k3EngineOff,
           cmdR2: act.r2,
           cmdL2: act.l2,
-          r2Thresh: egoStuckR2Thresh,
+          r2Thresh: effEgoStuckR2Thresh,
           motion: motion,
           motionMax: egoStuckMotionMax,
           egoSpeed: egoInfo.egoSpeed,
@@ -520,17 +1350,38 @@
           egoStuckTimer += dt;
           if (egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
-              egoUnstuckSteer = steerOpen;
-              egoUnstuckLeftSec = Math.max(0, egoUnstuckSec - dt);
+              repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
+              sinceLastStuckSec = 0;
+              healthyDriveSec = 0;
+              let revSteer = C.computeAwayFromCloserHoodSteer(
+                uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
+              );
+              let revDur = egoUnstuckSec;
+              if (repeatStuckStreak === 2) {
+                revDur = Math.max(egoUnstuckSec, 2.8);
+                revSteer = revSteer >= 0 ? 0.95 : -0.95;
+              } else if (repeatStuckStreak >= 3) {
+                revDur = Math.max(egoUnstuckSec, 3.0);
+                revSteer = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
+              }
+              unstuckCount++;
+              stuckReversesInSlice++;
+              lastRevSteerUsed = revSteer;
+              egoUnstuckSteer = revSteer;
+              egoUnstuckElapsedSec = dt;
+              egoUnstuckLeftSec = Math.max(0, revDur - dt);
               if (egoUnstuckLeftSec <= 0) {
                 egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+                egoUnstuckElapsedSec = 0;
               }
               egoStuckTimer = 0;
               wallWedgeTimer = 0;
+              hoodBlockedPinSec = 0;
               stuckThrottleSec = 0;
+              // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
               act.l2 = 0.85;
               act.r2 = 0;
-              act.lx = egoUnstuckSteer;
+              act.lx = 0.0;
               activeTag = makeTag("ego_stuck_rev", toggles, true);
               emergencyShieldActive = true;
             } else if (!shadowTag) {
@@ -564,12 +1415,16 @@
                 unstuckSteer = (unstuckCount % 2 === 0) ? -0.75 : 0.75;
               }
               unstuckCount++;
+              stuckReversesInSlice++;
+              unstuckElapsedSec = dt;
               unstuckLeftSec = Math.max(0, bumperUnstuckSec - dt);
               stuckThrottleSec = 0;
               wallWedgeTimer = 0;
+              hoodBlockedPinSec = 0;
+              // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
               act.l2 = 0.85;
               act.r2 = 0;
-              act.lx = unstuckSteer;
+              act.lx = 0.0;
               activeTag = makeTag("bumper_unstuck", toggles, true);
               emergencyShieldActive = true;
             } else if (!shadowTag) {
@@ -586,10 +1441,280 @@
         }
       }
 
+      // On-Foot Impostor Guard (#435 Fix b + Pit Stop 6 Sky/Hoodie Punch Fix):
+      // Case A (glass bridge / patio): `lowerCenterVehFrac < 0.08 && vehFrac < 0.08 && motion < 0.60` for >= 4.0s.
+      // Case B (Epoch 6 c03/c04 sky/hoodie R2-punching trap): `lowerCenterVehFrac < 0.05 && vehFrac < 0.05 && max(corridorRoad9) < 0.05 && !gpsDetected`
+      //   for >= 5.0s REGARDLESS of `motion` (on-foot R2 punching creates motion=1.5..7.5 while ZERO car & ZERO road exist on screen!).
+      const hasVehSemSeg = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
+        obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0;
+      const hasRoadSemSeg = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+      let maxRoad9 = 0.0;
+      if (hasRoadSemSeg) {
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(obs.corridorRoad9[ri]);
+          if (Number.isFinite(rv) && rv > maxRoad9) maxRoad9 = rv;
+        }
+      }
+      const noCarOnScreen = hasVehSemSeg &&
+        inDrivingContext &&
+        !vehicleConfirmedDriven &&
+        (act.r2 >= 0.30 || act.l2 >= 0.40) &&
+        Number(obs.lowerCenterVehFrac) < 0.08 &&
+        Number(obs.vehFrac) < 0.08;
+      const lowMotionImpostor = Boolean(noCarOnScreen && motion < 0.60);
+      const skyPunchImpostor = Boolean(
+        noCarOnScreen &&
+        hasRoadSemSeg &&
+        Number(obs.lowerCenterVehFrac) < 0.05 &&
+        Number(obs.vehFrac) < 0.05 &&
+        maxRoad9 < 0.05 &&
+        !obs.gpsDetected
+      );
+      if (lowMotionImpostor || skyPunchImpostor) {
+        falseInVehImpostorSec += dt;
+        const impostorNeedSec = lowMotionImpostor ? 4.0 : 5.0;
+        if ((falseInVehImpostorSec + 1e-6) >= impostorNeedSec) {
+          causalVehicleLatched = false;
+          return {
+            ok: true,
+            reason: "false_in_vehicle_on_foot",
+            s1: "on_foot",
+            needsHotwire: false,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
+            skyPunchImpostor: skyPunchImpostor,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        falseInVehImpostorSec = 0;
+      }
+
+      // First-Principles Open-Hood Dead-Engine Detection (#422 1a):
+      // If pressing forward throttle (`act.r2 >= 0.18 && act.l2 < 0.20`) yields zero motion (`motion < 0.25`)
+      // for >= 2.0s while the road ahead is WIDE OPEN (`uC >= 0.45 && Math.min(uL, uR) >= 0.32`) AND `!obs.engineRunning`,
+      // the car is UN-IGNITED (NOT wall-wedged!). Trigger `k3_needs_hotwire` immediately instead of reversing!
+      const hoodBlockedByObstacle = uC < 0.45 || Math.min(uL, uR) < 0.32;
+      const openHoodDeadEngineNow = Boolean(
+        inDrivingContext &&
+        obs.s1 === "in_vehicle" &&
+        !hoodBlockedByObstacle &&
+        !obs.engineRunning &&
+        recentHotwireGraceSec <= 0 &&
+        act.r2 >= 0.18 &&
+        act.l2 < 0.20 &&
+        motion < 0.25
+      );
+      if (openHoodDeadEngineNow) {
+        openHoodDeadEngineSec += dt;
+        if ((openHoodDeadEngineSec + 1e-6) >= 2.0) {
+          openHoodDeadEngineSec = 0;
+          wallWedgeTimer = 0;
+          egoStuckTimer = 0;
+          sawK3 = true;
+          if (exitOnK3) {
+            return {
+              ok: true,
+              reason: "k3_needs_hotwire",
+              needsHotwire: true,
+              openHoodDeadEngine: true,
+              causalVehicleLatched: causalVehicleLatched,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+          // Standalone opt_a_toggle_shield (exitOnK3=false): solve (R) ignition directly!
+          const ignRes = yield* ctx.call("qte_lockpick", {
+            isIgnitionAttempt: true,
+            exitOnInVehicle: false,
+            allowBlindIgnitionSweep: true,
+            falseRingAbortSec: 0,
+            waitRingTimeoutSec: 0.4,
+            timeoutSec: 12.0,
+          });
+          recentHotwireGraceSec = 20.0;
+          elapsed += (ignRes && Number(ignRes.elapsed)) ? Number(ignRes.elapsed) : dt;
+          continue;
+        }
+      } else {
+        openHoodDeadEngineSec = 0;
+      }
+
+      // Layer 2 — First-Principles Universal Frozen-Scene Dead-Engine Backstop (Epoch 3 open-road + Epoch 7 nose-in parked SUV fix!):
+      // Immune to moving tree shadows, car roof colors, night lighting, passing traffic spikes, AND stale `obs.engineRunning === true`!
+      // - Open road (`!hoodBlockedByObstacle`): pressing R2 >= 0.35 with frozen hood & motion < 1.2 for >= 5.0s -> `(R)` ignition!
+      // - Nose-in parked stall (`0.32 <= uC < 0.45 && min(uL,uR) >= 0.28`, e.g. Epoch 7 Maroon SUV uC=0.40 facing parking curb):
+      //   if BOTH forward (R2) AND reverse (L2) leave `upperHoodLCR` frozen (`meanAbsDiff < 0.085`) with `motion < 1.2` for >= 4.5s
+      //   AND >= 1 unstuck reverse failed (`unstuckCount >= 1`), engine is DEAD -> `(R)` ignition immediately!
+      //   (Deep pillar wedges `uC < 0.32` still keep full 3-stage escalating reverse!)
+      const d4Frozen = (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9 && Number.isFinite(Number(obs.corridorDepth9[4])))
+        ? Number(obs.corridorDepth9[4])
+        : uC;
+      const stallFacingCurb = hoodBlockedByObstacle && uC >= 0.35 && Math.min(uL, uR) >= 0.35 && d4Frozen >= 0.30;
+      // Pit Stop 10 Fix (Epoch 10 c06 Orange Ryder Pickup root cause!):
+      // When `exitOnK3 && obs.s1 === "in_vehicle" && motion < 0.28`, NEVER drop `frozenEligible` during
+      // `pos:ego_stuck_rev` (`l2=0.85`) or `pos:ego_unstuck_pullout` (`r2=0.55`) on an open hood (`!hoodBlockedByObstacle`)
+      // or parking stall (`stallFacingCurb`)! Otherwise Rule G0/G1 firing every 1.5s wipes `frozenLowMotionSec` back to 0
+      // forever when `obs.engineRunning` is stale `true`. On a genuinely running car, reverse moves the car & resets via
+      // hoodDrift/motion; on a dead engine, BOTH forward & reverse stay frozen -> triggers `(R)` hotwire cleanly at ~5s!
+      const allowRevFrozen = Boolean(
+        exitOnK3 &&
+        inDrivingContext &&
+        motion < 0.28 &&
+        (act.r2 >= 0.30 || act.l2 >= 0.45)
+      );
+      const overheadCamGpsNow = overheadCamGpsSec >= 1.0;
+      const frozenEligible = Boolean(
+        inDrivingContext &&
+        !overheadCamGpsNow &&
+        !vehicleConfirmedDriven &&
+        recentHotwireGraceSec <= 0 &&
+        (
+          (!hoodBlockedByObstacle && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && act.r2 >= 0.35 && act.l2 < 0.10) ||
+          ((!hoodBlockedByObstacle || stallFacingCurb) && allowRevFrozen)
+        )
+      );
+      if (frozenEligible) {
+        if (!frozenSceneAnchor) {
+          frozenSceneAnchor = [uL, uC, uR];
+          frozenLowMotionSec = 0;
+          sustainedHighMotionSec = 0;
+        } else {
+          const hoodDrift = (Math.abs(uL - frozenSceneAnchor[0]) + Math.abs(uC - frozenSceneAnchor[1]) + Math.abs(uR - frozenSceneAnchor[2])) / 3.0;
+          if (hoodDrift >= 0.085) {
+            frozenSceneAnchor = [uL, uC, uR];
+            frozenLowMotionSec = 0;
+            sustainedHighMotionSec = 0;
+          } else if (motion >= 2.2) {
+            sustainedHighMotionSec += dt;
+            if (sustainedHighMotionSec >= 2.5) {
+              frozenSceneAnchor = [uL, uC, uR];
+              frozenLowMotionSec = 0;
+              sustainedHighMotionSec = 0;
+            }
+          } else if (motion < 1.2) {
+            sustainedHighMotionSec = 0;
+            frozenLowMotionSec += dt;
+            const needFrozenSec = hoodBlockedByObstacle ? 4.5 : 5.0;
+            if ((frozenLowMotionSec + 1e-6) >= needFrozenSec && (!hoodBlockedByObstacle || unstuckCount >= 1)) {
+              frozenSceneAnchor = null;
+              frozenLowMotionSec = 0;
+              sustainedHighMotionSec = 0;
+              egoStuckTimer = 0;
+              wallWedgeTimer = 0;
+              sawK3 = true;
+              if (exitOnK3) {
+                return {
+                  ok: true,
+                  reason: "k3_needs_hotwire",
+                  needsHotwire: true,
+                  openHoodDeadEngine: true,
+                  frozenSceneDeadEngine: true,
+                  causalVehicleLatched: causalVehicleLatched,
+                  interventions: interventions,
+                  elapsed: elapsed,
+                };
+              }
+              const fIgnRes = yield* ctx.call("qte_lockpick", {
+                isIgnitionAttempt: true,
+                exitOnInVehicle: false,
+                allowBlindIgnitionSweep: true,
+                falseRingAbortSec: 0,
+                waitRingTimeoutSec: 0.3,
+                timeoutSec: 12.0,
+              });
+              recentHotwireGraceSec = 18.0;
+              elapsed += (fIgnRes && Number(fIgnRes.elapsed)) ? Number(fIgnRes.elapsed) : dt;
+              continue;
+            }
+          }
+        }
+      } else {
+        frozenSceneAnchor = null;
+        frozenLowMotionSec = 0;
+        sustainedHighMotionSec = 0;
+      }
+
       // Rule G1: Zero-Motion Wall-Wedge Reverse (triggers even if passing traffic inflates egoSpeed > 0.05,
       // even if close pillar lowers corridor cmdR2 below 0.50, and even if stationary upper_hood_pullout is pushing into a pillar!)
+      // Gated (#422 1a): when engineRunning !== true and no recent hotwire ran, ONLY accumulate wall-wedge when
+      // an actual obstacle blocks the hood (`uC < 0.45 || Math.min(uL, uR) < 0.32`) so un-ignited cars never reverse-loop!
+      // Suppressed briefly during confirmed Pay 'n' Spray indoor bay pull-in right after arrival GPS clears.
+      const suppressGarageBayReverse = Boolean(inGarageBayTransition && everSawGps && gpsClearedSec <= 4.0);
+      const allowWallWedgeOnHood = Boolean(hoodBlockedByObstacle || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsNow);
       const isActiveReverseNow = activeTag === "pos:ego_stuck_rev" || activeTag === "pos:bumper_unstuck";
-      const wallWedgeCond = !isActiveReverseNow && C.isWallWedgeFrame({
+      // Tree-Canopy / Sidewalk Trunk Pin (Epoch 4 c04_35s fix!): rustling leaves give motion 1.2..2.5 while
+      // egoSpeed < 0.08 and nose is buried (uC < 0.35) -> escalate to 3-point turn reverse after 2.5s!
+      const treeCanopyPinCond = Boolean(
+        !isActiveReverseNow &&
+        !suppressGarageBayReverse &&
+        inDrivingContext &&
+        egoInfo.isV33Active &&
+        Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
+        act.r2 >= 0.45 &&
+        act.l2 < 0.15 &&
+        uC < 0.35 &&
+        egoInfo.egoSpeed < 0.08 &&
+        motion < 2.8
+      );
+      if (treeCanopyPinCond) {
+        treeCanopyPinSec += dt;
+      } else {
+        treeCanopyPinSec = 0;
+      }
+      // User Feedback #508 Fix 3: Sustained Hood-Blocked Reverse Trigger (High-Motion Wall-Pin Blindspot!)
+      // Fires even when wheelspin/traffic/bushes give motion=2.5..15.0 OR upper_hood_brake/proactive_depth_avoid oscillates:
+      // uC < 0.28 && egoSpeed < 0.14 persisting >= 1.5s while seated & running -> full 2.5s 2-phase straight-back-first reverse!
+      const sustainedHoodPinCond = Boolean(
+        !isActiveReverseNow &&
+        !suppressGarageBayReverse &&
+        inDrivingContext &&
+        (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven) &&
+        Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
+        uC < 0.28 &&
+        egoInfo.egoSpeed < 0.14
+      );
+      if (sustainedHoodPinCond) {
+        hoodBlockedPinSec += dt;
+      } else {
+        hoodBlockedPinSec = 0;
+      }
+      // Epoch 17 Mid-Run Hotfix #1: Pre-K2 Zero-Motion Trapped-Vehicle Bailout (12.0s < 30.0s K2_ZERO_MOTION_STOP!)
+      // When pressing gas/reverse yields zero motion (<0.25) for >=12.0s (e.g., high-centered shuttle bus under
+      // overhead top-down camera reading s1="on_foot" with minimapGpsConf=1.0), exit opt_a_toggle_shield EARLY so
+      // steal_and_sell_car immediately runs 3x triangle abandon + sprint BEFORE K2 can permanently kill the FSM!
+      if (
+        exitOnTrapped &&
+        inDrivingContext &&
+        (act.r2 >= 0.30 || act.l2 >= 0.45) &&
+        motion < 0.25 &&
+        obs.s1 !== "cutscene" &&
+        obs.s1 !== "loading"
+      ) {
+        zeroMotionTrappedSec += dt;
+        const zeroMotionBailSec = (overheadCamGpsNow || Number(c.failedIgnitionAttempts) >= 1) ? 10.0 : 12.0;
+        if ((zeroMotionTrappedSec + 1e-6) >= zeroMotionBailSec) {
+          return {
+            ok: true,
+            reason: "vehicle_trapped_zero_motion",
+            vehicleTrapped: true,
+            causalVehicleLatched: causalVehicleLatched,
+            vehicleConfirmedDriven: vehicleConfirmedDriven,
+            sliceMovedPhysically: sliceMovedPhysically,
+            sliceLowMotionSec: sliceLowMotionSec,
+            sliceSustainedDriveSec: sliceSustainedDriveSec,
+            stuckReversesInSlice: stuckReversesInSlice,
+            sliceGpsSec: sliceGpsSec,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
+      } else if (motion >= 0.80) {
+        zeroMotionTrappedSec = 0;
+      }
+
+      const wallWedgeCond = !isActiveReverseNow && !suppressGarageBayReverse && allowWallWedgeOnHood && C.isWallWedgeFrame({
         inDriving: inDrivingContext,
         cooldownSec: Math.max(egoUnstuckCooldownSec, unstuckCooldownSec),
         k3EngineOff: k3EngineOff,
@@ -601,31 +1726,56 @@
         motion: motion,
         motionMax: wallWedgeMotionMax,
       });
-      if (wallWedgeCond) {
-        wallWedgeTimer += dt;
-        if (wallWedgeTimer >= wallWedgeSec) {
+      const triggeredSustainedHoodPin = hoodBlockedPinSec >= 1.5;
+      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin) {
+        if (wallWedgeCond) wallWedgeTimer += dt;
+        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin) {
+          treeCanopyPinSec = 0;
+          hoodBlockedPinSec = 0;
           if (egoStuckRecoveryOn || toggles.bumperUnstuck) {
-            const awaySteer = C.computeAwayFromCloserHoodSteer(
+            repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
+            sinceLastStuckSec = 0;
+            healthyDriveSec = 0;
+            let awaySteer = C.computeAwayFromCloserHoodSteer(
               uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
             );
+            let revDur = triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec;
+            if (repeatStuckStreak === 2) {
+              revDur = Math.max(revDur, 2.8);
+              awaySteer = awaySteer >= 0 ? 0.95 : -0.95;
+            } else if (repeatStuckStreak >= 3) {
+              revDur = Math.max(revDur, 3.0);
+              awaySteer = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
+            }
             unstuckCount++;
+            stuckReversesInSlice++;
+            lastRevSteerUsed = awaySteer;
             wallWedgeTimer = 0;
             egoStuckTimer = 0;
             stuckThrottleSec = 0;
             if (egoInfo.isV33Active && egoStuckRecoveryOn) {
               egoUnstuckSteer = awaySteer;
-              egoUnstuckLeftSec = Math.max(0, egoUnstuckSec - dt);
-              if (egoUnstuckLeftSec <= 0) egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+              egoUnstuckElapsedSec = dt;
+              egoUnstuckLeftSec = Math.max(0, revDur - dt);
+              if (egoUnstuckLeftSec <= 0) {
+                egoUnstuckCooldownSec = egoUnstuckCooldownCfg;
+                egoUnstuckElapsedSec = 0;
+              }
               activeTag = makeTag("ego_stuck_rev", toggles, true);
             } else {
               unstuckSteer = awaySteer;
-              unstuckLeftSec = Math.max(0, bumperUnstuckSec - dt);
-              if (unstuckLeftSec <= 0) unstuckCooldownSec = bumperUnstuckCooldownSec;
+              unstuckElapsedSec = dt;
+              unstuckLeftSec = Math.max(0, Math.max(bumperUnstuckSec, revDur) - dt);
+              if (unstuckLeftSec <= 0) {
+                unstuckCooldownSec = bumperUnstuckCooldownSec;
+                unstuckElapsedSec = 0;
+              }
               activeTag = makeTag("bumper_unstuck", toggles, true);
             }
+            // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
             act.l2 = 0.85;
             act.r2 = 0;
-            act.lx = awaySteer;
+            act.lx = 0.0;
             emergencyShieldActive = true;
           } else if (!shadowTag) {
             shadowTag = makeTag(egoInfo.isV33Active ? "ego_stuck_rev" : "bumper_unstuck", toggles, false);
@@ -690,6 +1840,10 @@
         act.tag = makeTag("neural_passthrough", toggles, false);
       }
 
+      prevCmdDrivingActuation = Boolean(
+        act.stage === "driving" &&
+        (Number(act.r2) >= 0.25 || Number(act.l2) >= 0.40)
+      );
       yield act;
       elapsed += dt;
     }
@@ -699,12 +1853,23 @@
       reason: "slice_complete",
       needsHotwire: sawK3 || Boolean(ctx.flags && ctx.flags.k3NeedsHotwire),
       causalVehicleLatched: causalVehicleLatched,
+      vehicleConfirmedDriven: vehicleConfirmedDriven,
       nonVehicleSec: nonVehicleSec,
+      sliceMovedPhysically: sliceMovedPhysically,
+      sliceMaxHoodDrift: sliceMaxHoodDrift,
+      sliceLowMotionSec: sliceLowMotionSec,
+      sliceSustainedDriveSec: sliceSustainedDriveSec,
+      stuckReversesInSlice: stuckReversesInSlice,
+      sliceGpsSec: sliceGpsSec,
+      sliceGpsRatio: elapsed > 0 ? (sliceGpsSec / elapsed) : 0,
+      survivalInterrupts: survivalInterrupts,
       interventions: interventions,
       elapsed: elapsed,
     };
   }
 
+  globalThis.PHONE_BACK_CIRCLE_SIG = PHONE_BACK_CIRCLE_SIG;
+  globalThis.matchPhoneBackCircle = matchPhoneBackCircle;
   if (typeof registerSkill === "function") {
     registerSkill("opt_a_toggle_shield", opt_a_toggle_shield);
   }

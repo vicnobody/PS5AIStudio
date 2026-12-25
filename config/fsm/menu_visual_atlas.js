@@ -575,10 +575,19 @@
       }
     }
 
-    function* tapBtn(btns, tagSuffix) {
+    function* tapBtn(btns, tagSuffix, tapOpts) {
       let held = 0;
       let ticks = 0;
-      const maxHold = c.pressSec !== undefined ? Math.min(0.18, Math.max(0.03, Number(c.pressSec))) : 0.10;
+      const to = tapOpts && typeof tapOpts === "object" ? tapOpts : {};
+      const maxHold = to.pressSec !== undefined
+        ? Math.min(0.22, Math.max(0.03, Number(to.pressSec)))
+        : (c.pressSec !== undefined ? Math.min(0.18, Math.max(0.03, Number(c.pressSec))) : 0.11);
+      const obsDtNow = safeDt(ctx.obs);
+      // Pit Stop 6 Fix (Epoch 6 c03/c04 root cause!): On live 60Hz PS5 (`obs.dt < 0.05`), a single slow cvMatch frame
+      // caused `wallDt >= 0.085` on tick #1, releasing `cross` (`enter_map`) after 1 tick (~16ms) before PS5 registered it!
+      // Require at least `minTicks` (default 5 frames = ~83ms at 60Hz) on 60Hz while preserving 1-tick break on 10Hz mocks!
+      const minTicks = obsDtNow < 0.05 ? Math.max(1, Number(to.minTicks) || 5) : 1;
+      const maxTicks = Math.max(minTicks + 2, Number(to.maxTicks) || 8);
       const tg = "pos:menu_atlas_" + (tagSuffix || "tap");
       while (elapsed < maxTotalSec) {
         const t0 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
@@ -588,7 +597,8 @@
         const dt = measureDt(t0, t1);
         held += dt;
         elapsed += dt;
-        if (dt >= 0.085 || held >= maxHold || ticks >= 6) break;
+        if (ticks >= maxTicks) break;
+        if (ticks >= minTicks && (dt >= 0.085 || held >= maxHold)) break;
       }
       stepsUsed++;
     }
@@ -649,7 +659,7 @@
     // STAGE 1: Open Menu / Navigate Pause Menu
     // =========================================================================
     let vis = identifyVisibleMenuState(ctx);
-    if (vis.screen === "gameplay") {
+    for (let openTry = 0; openTry < 2 && vis.screen === "gameplay" && elapsed < maxTotalSec - 2.0; openTry++) {
       trace.push("open_options_from_gameplay");
       yield* tapBtn(["options"], "open_pause");
       let w = 0;
@@ -661,6 +671,20 @@
       }
       yield* waitNeutral(0.25, "open_settle");
       vis = identifyVisibleMenuState(ctx);
+    }
+
+    // Hard Anti-Smartphone Guard: NEVER press dpad_up/dpad_down if Pause Menu failed to open and we are still in 3D gameplay!
+    // (Pressing dpad_up in 3D gameplay pops up the GTA VI smartphone, blocking vision and false-triggering switch_seat!)
+    const s1AfterOpen = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+    if (vis.screen === "gameplay" && s1AfterOpen !== "menu" && s1AfterOpen !== "map") {
+      trace.push("abort_pause_did_not_open_gameplay");
+      return {
+        ok: false,
+        reason: "pause_menu_did_not_open",
+        stepsUsed: stepsUsed,
+        trace: trace,
+        elapsed: elapsed,
+      };
     }
 
     yield* guardAgainstForbiddenSave();
@@ -696,16 +720,42 @@
 
     // Target is on Full-Screen Map (`map_category` or `map_subitem`):
     // If currently on Pause Menu, order-independently seek `pause_map` (`地圖`) and press `cross`!
+    // Pit Stop 6 Fix: Closed-loop verify that Pause Menu ACTUALLY transitioned to Map (retry up to 3x);
+    // NEVER blindly run Stage 2 (`rail_nav`) / Stage 3 (`sub_nav`) while still on the Pause Menu!
     if (vis.screen === "pause_menu" || vis.screen === "pause_game_submenu") {
       const mapTab = byId["pause_map"];
-      const pMap = yield* seekPauseTab(mapTab, 7);
-      if (!pMap.ok) {
-        return { ok: false, reason: "pause_map_row_not_locked", stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+      let enteredMap = false;
+      for (let enterTry = 0; enterTry < 3 && elapsed < maxTotalSec - 2.0; enterTry++) {
+        const pMap = yield* seekPauseTab(mapTab, 7);
+        if (!pMap.ok) {
+          // #435 Fix c: NEVER leave Pause Menu open on failure! Back out cleanly with circle to gameplay (0s Unintended Pause!)
+          for (let b = 0; b < 2 && elapsed < maxTotalSec; b++) {
+            const curV = identifyVisibleMenuState(ctx);
+            if (curV.screen === "gameplay" && String((ctx.obs && ctx.obs.s1) || "") !== "menu") break;
+            yield* tapBtn(["circle"], "abort_exit_pause");
+            yield* waitNeutral(0.55, "abort_exit_settle");
+          }
+          return { ok: false, reason: "pause_map_row_not_locked", stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+        }
+        trace.push("enter_full_map_try" + (enterTry + 1));
+        yield* tapBtn(["cross"], "enter_map", { minTicks: 6, pressSec: 0.14 });
+        yield* waitNeutral(enterTry === 0 ? mapOpenSettleSec : Math.min(mapOpenSettleSec, 1.15), "map_fade_settle");
+        vis = identifyVisibleMenuState(ctx);
+        if (vis.screen !== "pause_menu" && vis.screen !== "pause_game_submenu") {
+          enteredMap = true;
+          break;
+        }
       }
-      trace.push("enter_full_map");
-      yield* tapBtn(["cross"], "enter_map");
-      yield* waitNeutral(mapOpenSettleSec, "map_fade_settle");
-      vis = identifyVisibleMenuState(ctx);
+      if (!enteredMap) {
+        trace.push("abort_map_did_not_open_from_pause");
+        for (let b = 0; b < 2 && elapsed < maxTotalSec; b++) {
+          const curV = identifyVisibleMenuState(ctx);
+          if (curV.screen === "gameplay" && String((ctx.obs && ctx.obs.s1) || "") !== "menu") break;
+          yield* tapBtn(["circle"], "abort_exit_pause");
+          yield* waitNeutral(0.55, "abort_exit_settle");
+        }
+        return { ok: false, reason: "map_did_not_open_from_pause", stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+      }
     }
 
     // =========================================================================
@@ -876,6 +926,24 @@
         dir = "dpad_up";
       }
       prevSubHiY = subHi.y;
+      // Pit Stop 15 (#510 Fix 3): Anti-Smartphone Guard inside sub_nav!
+      // NEVER send dpad_up if Pause/Map UI already closed to 3D gameplay (dpad_up opens GTA VI smartphone!).
+      if (dir === "dpad_up") {
+        const visSub = identifyVisibleMenuState(ctx);
+        const s1Sub = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+        if (visSub.screen === "gameplay" && s1Sub !== "menu" && s1Sub !== "map") {
+          trace.push("abort_sub_nav_dpad_up_in_gameplay");
+          return {
+            ok: false,
+            reason: "aborted_exited_to_gameplay_prevent_phone",
+            targetId: targetEntry.id,
+            titleZh: targetEntry.titleZh,
+            stepsUsed: stepsUsed,
+            trace: trace,
+            elapsed: elapsed,
+          };
+        }
+      }
       trace.push("sub_step:" + dir + "(hi=" + subHi.slot + ",tgt=" + lockedSubSlot + ",sc=" + lastSubSc.toFixed(2) + ")");
       yield* tapBtn([dir], "sub_nav");
       yield* waitNeutral(stepGapSec, "sub_settle");
@@ -930,6 +998,12 @@
     } else if (action === "expand" || action === "dpad_right") {
       yield* tapBtn(["dpad_right"], "expand_sub");
       yield* waitNeutral(stepGapSec, "expand_sub_settle");
+      const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
+      for (let b = 0; b < branchIndex && elapsed < maxTotalSec - 1.2; b++) {
+        trace.push("branch_down#" + (b + 1));
+        yield* tapBtn(["dpad_down"], "branch_down");
+        yield* waitNeutral(stepGapSec, "branch_down_settle");
+      }
     }
 
     let verifiedGps = waypointAlreadySet;

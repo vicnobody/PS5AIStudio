@@ -146,11 +146,46 @@
     ],
   };
 
-  // Tight-ROI red/pink sweet-spot detector specifically sized for the smaller top-down/front-hood hotwire (R) ring [0.44..0.56, 0.42..0.59]
+  // Shadow-invariant tight high-roof minivan / SUV in-cab (R) badge signature extracted via Swift V3MinimalCPUFeatureMatcher
+  // (`/api/v3/fsm/extract`, roi=[0.475, 0.480, 0.525, 0.545], gateBase=1.0 -> excludes moving tree shadows on car roof!):
+  // Live Swift match verified on shaded white minivan: score = 0.8702 (patchNCC = 1.0000)!
+  const HOTWIRE_HIGHROOF_R_RING_SIG = {
+    id: "hotwire_highroof_r_ring_v1",
+    version: 3,
+    roi: [0.475, 0.480, 0.525, 0.545],
+    defaultRoi: [0.475, 0.480, 0.525, 0.545],
+    peakNorm: [0.5031, 0.5306],
+    brightCoreThreshold: 0.72,
+    brightCoreTarget: 0.25,
+    gateBase: 1.0,
+    weakThreshold: 0.62,
+    matchThreshold: 0.66,
+    lockThreshold: 0.80,
+    patchSize: 12,
+    weights: { patchNCC: 0.80, brightCore: 0.20, radialContrast: 0.0, chromaTint: 0.0 },
+    chromaTint: { minLuma: 0.30, minRG: 9.0, minBG: -4.0, hotRedMinLuma: 0.25, hotRedMinR: 135.0, hotRedMinRG: 24.0, refRatio: 0.2615, targetRatio: 0.20 },
+    radialContrast: { rCoreFracH: 0.02, rMidFracH: 0.05, rOuterFracH: 0.08, outerWeight: 0.60, midWeight: 0.40, refContrast: 0.0, refInnerLuma: 0.3006, refMidLuma: 0.4081, refOuterLuma: 0.4079, targetContrast: 0.42 },
+    patchLuma: [
+       0.2917,  0.2917,  0.3573, -0.0208,  0.1028,  0.3881,  3.0386,  0.2311,  0.2384,  0.2384,  0.2384,  0.2384,
+       0.2917,  0.2917,  0.3573, -0.0208,  0.1028,  0.3881,  3.0386,  0.2311,  0.2384,  0.2384,  0.2384,  0.2384,
+       0.2291,  0.2291,  0.1941,  0.0546,  0.2967,  0.0827,  2.1572,  0.6139,  0.3604,  0.3604,  0.3604,  0.3604,
+      -0.3172, -0.3172, -0.1902,  0.0908, -0.9437,  2.4354,  1.9234,  0.0737, -0.2746, -0.2746, -0.2746, -0.2746,
+       0.1724,  0.1724,  0.2801, -0.5905,  0.2626, -0.2827,  4.2586, -1.5720,  0.1164,  0.1164,  0.1164,  0.1164,
+      -0.9096, -0.9096,  0.1385, -1.1253, -1.3965, -0.0277, -1.7642, -1.6394,  0.1374,  0.1374,  0.1374,  0.1374,
+       0.4026,  0.4026,  0.6110,  0.4779,  0.7189,  0.2765,  0.7270,  0.4176, -1.6046, -1.6046, -1.6046, -1.6046,
+       0.4026,  0.4026,  0.6110,  0.4779,  0.7189,  0.2765,  0.7270,  0.4176, -1.6046, -1.6046, -1.6046, -1.6046,
+       0.4026,  0.4026,  0.6110,  0.4779,  0.7189,  0.2765,  0.7270,  0.4176, -1.6046, -1.6046, -1.6046, -1.6046,
+       0.4026,  0.4026,  0.6110,  0.4779,  0.7189,  0.2765,  0.7270,  0.4176, -1.6046, -1.6046, -1.6046, -1.6046,
+       0.4026,  0.4026,  0.6110,  0.4779,  0.7189,  0.2765,  0.7270,  0.4176, -1.6046, -1.6046, -1.6046, -1.6046,
+       0.4026,  0.4026,  0.6110,  0.4779,  0.7189,  0.2765,  0.7270,  0.4176, -1.6046, -1.6046, -1.6046, -1.6046,
+    ],
+  };
+
+  // Tight-ROI red/pink sweet-spot detector specifically sized for the smaller top-down/front-hood/high-roof hotwire (R) ring [0.44..0.56, 0.42..0.60]
   // so white/silver car roofs outside the ring never dilute the red sweet-spot ratio!
   const HOTWIRE_TIGHT_RED_SIG = {
     id: "hotwire_tight_red_v1",
-    roi: [0.44, 0.42, 0.56, 0.59],
+    roi: [0.44, 0.42, 0.56, 0.60],
     brightCoreThreshold: 0.72,
     brightCoreTarget: 0.50,
     chromaTint: {
@@ -282,7 +317,11 @@
         if (Boolean(obs.engineRunning)) return true;
         // Round 3: during an explicit in-cab ignition attempt, do NOT abort before holding a peak while an in-cab (R) hotwire ring is actively visible!
         if (isIgnitionContext && !heldPeakOnce) {
-          const tdNow = Math.max(matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG), matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG));
+          const tdNow = Math.max(
+            matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG),
+            matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG),
+            matchSigSafe(ctx, HOTWIRE_HIGHROOF_R_RING_SIG)
+          );
           if (tdNow >= topdownWeakTh) {
             inVehExitSec = 0;
             return false;
@@ -298,7 +337,11 @@
     function readRingState(lp) {
       const doorScore = matchSigSafe(ctx, LOCKPICK_RING_SIG);
       const tdScore = isIgnitionContext
-        ? Math.max(matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG), matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG))
+        ? Math.max(
+            matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG),
+            matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG),
+            matchSigSafe(ctx, HOTWIRE_HIGHROOF_R_RING_SIG)
+          )
         : 0.0;
       const present = doorScore >= lp.weakScore || (isIgnitionContext && tdScore >= topdownWeakTh);
       return { doorScore: doorScore, tdScore: tdScore, present: present };
@@ -385,6 +428,8 @@
       // 3) 進入轉圈迴圈（粗轉 <=22°/tick → 變亮/泛紅減速微調 → 紅峰立刻鎖定角度按住）
       // 物理防呆：真正的 (R) 勾鎖畫面鏡頭鎖死（obs.motion 低）；若無鎖環卻誤觸，推 rx/ry 會讓 3D 鏡頭狂轉（motion >= 6.5），0.45s 立刻熔斷！
       let camSpinSec = 0;
+      let accRx = 0;
+      let accRy = 0;
       const spinAbortSec = Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
@@ -460,18 +505,23 @@
           break;
         }
 
-        // 3b) 鏡頭狂轉防呆：無泛紅且連續 >= falseRingAbortSec 畫面高速旋轉 (且俯視接電鎖環不在畫面上) → 判定誤觸假鎖環立即中止
+        // 3b) 鏡頭狂轉防呆：
+        // - 步行車門或空揮 (!suppressSpinGuard)：motion >= 6.5 滿 0.45s 熔斷；
+        // - 車內點火 (isIgnitionAttempt)：放行路過街車 motion <= 12，但若誤觸導致 3D 鏡頭狂轉 (>= 20.0 滿 0.35s)，立刻熔斷防鏡頭翻上樹頂！
         const sdt = stepDt(ctx.obs);
+        const inCabHardSpinThresh = Math.max(spinMotionTh, 20.0);
+        const effSpinThresh = (o.isIgnitionAttempt && ctx.obs && ctx.obs.s1 === "in_vehicle") || curRingState.tdScore >= topdownWeakTh
+          ? inCabHardSpinThresh
+          : spinMotionTh;
         if (
-          spinMotionTh > 0 &&
+          effSpinThresh > 0 &&
           spinAbortSec > 0 &&
           redScore < o.redFineScore &&
-          curRingState.tdScore < topdownWeakTh &&
-          (Number(ctx.obs.motion) || 0) >= spinMotionTh
+          (Number(ctx.obs.motion) || 0) >= effSpinThresh
         ) {
           camSpinSec += sdt;
           if (camSpinSec >= spinAbortSec) {
-            return { ok: false, reason: "false_ring_camera_spun", elapsed };
+            return { ok: false, reason: "false_ring_camera_spun", accRx: accRx, accRy: accRy, elapsed };
           }
         } else {
           camSpinSec = 0;
@@ -482,7 +532,11 @@
         const maxStep = isFine ? maxFineDeg : maxCoarseDeg;
         const stepDeg = Math.min(degPerSec * sdt, maxStep);
         angle += (stepDeg * Math.PI) / 180;
-        yield { rx: Math.cos(angle), ry: Math.sin(angle), stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
+        const curRx = Math.cos(angle);
+        const curRy = Math.sin(angle);
+        accRx += curRx * sdt;
+        accRy += curRy * sdt;
+        yield { rx: curRx, ry: curRy, stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += sdt;
 
         if (checkUnlockedInVehicle(ctx.obs, sdt)) {
@@ -491,6 +545,17 @@
       }
     }
 
+    // Pit Stop 7 Fix (#457): if lockpick timed out after sweeping on foot, lift camera cleanly back to eye-level!
+    if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+      let rl = 0;
+      while (rl < 0.65) {
+        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "in_vehicle")) break;
+        yield { rx: 0, ry: -0.50, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+        const rdt = stepDt(ctx.obs);
+        rl += rdt;
+        elapsed += rdt;
+      }
+    }
     return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, elapsed };
   }
 
@@ -498,6 +563,7 @@
   globalThis.LOCKPICK_HOT_RED_SIG = LOCKPICK_HOT_RED_SIG;
   globalThis.HOTWIRE_TOPDOWN_R_RING_SIG = HOTWIRE_TOPDOWN_R_RING_SIG;
   globalThis.HOTWIRE_FRONTHOOD_R_RING_SIG = HOTWIRE_FRONTHOOD_R_RING_SIG;
+  globalThis.HOTWIRE_HIGHROOF_R_RING_SIG = HOTWIRE_HIGHROOF_R_RING_SIG;
   globalThis.HOTWIRE_TIGHT_RED_SIG = HOTWIRE_TIGHT_RED_SIG;
   if (typeof registerSkill === "function") registerSkill("qte_lockpick", qte_lockpick);
 })();

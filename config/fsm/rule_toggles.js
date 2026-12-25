@@ -478,6 +478,17 @@
       }
     }
 
+    // 2b. User High-Priority Driving Audit (#482): 1-Bin Vehicle-Width Depth Safety Inflation
+    //     Any close oncoming vehicle/pillar bin (D[j] < 0.45) casts a +0.12 lateral buffer onto immediate neighbors j-1 & j+1
+    //     so the corridor planner steers a FULL lane width around oncoming cars instead of aiming at bin j±1 and sideswiping!
+    const DInfl = new Array(9);
+    for (let i = 0; i < 9; i++) {
+      let di = D[i];
+      if (i > 0 && D[i - 1] < 0.45) di = Math.min(di, D[i - 1] + 0.12);
+      if (i < 8 && D[i + 1] < 0.45) di = Math.min(di, D[i + 1] + 0.12);
+      DInfl[i] = di;
+    }
+
     // 3. Road segmentation 9 bins (graceful fallback from roadCenterX + roadFrac)
     const R = new Array(9);
     const hasRoad9 = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
@@ -495,15 +506,18 @@
       }
     }
 
-    // 3b. Minimap <-> 3D Sync Feasibility Gate (#355 empirical calibration: minimap GPS bends ~1.97s before 3D cross-street opens;
-    //     attenuate wNav during TURN_PRELOAD / DESYNC while lateral 3D road bins are still closed sidewalk so car waits for actual cross-street opening!)
+    // 3b. Minimap <-> 3D Sync Feasibility Gate (#355 empirical calibration + #482 User Driving Audit):
+    //     Softened sync-gate floor (0.25) prevents a single passing car on the turn side from wiping out GPS turn authority,
+    //     while clear 3D cross-streets (`feas >= 0.36`) elevate nav authority to `>= 0.72`!
     let wNavEff = wNav;
     let syncScore = 1.0;
     if (xNav !== null && Math.abs(xNav) >= 0.28 && (hasRoad9 || hasDepth9)) {
       let feas = 0.0;
+      let maxTurnSideR = 0.0;
       for (let j = 0; j < 9; j++) {
         const onTurnSide = xNav < 0 ? (j <= 3) : (j >= 5);
         if (!onTurnSide) continue;
+        if (hasRoad9 && R[j] > maxTurnSideR) maxTurnSideR = R[j];
         const dj = D[j] >= minBinClearance ? D[j] : 0.0;
         const rj = hasRoad9 ? clamp(R[j] * 1.6, 0.0, 1.0) : 1.0;
         const dn = CORRIDOR_X[j] - xNav;
@@ -513,13 +527,37 @@
       }
       syncScore = 0.55 * clamp(1.0 - Math.abs(xNav - roadCx) / 1.10, 0.0, 1.0) + 0.45 * clamp(feas, 0.0, 1.0);
       if (feas < 0.32 && syncScore < 0.68) {
-        wNavEff = syncScore < 0.35
-          ? Math.min(wNav, 0.10)
-          : wNav * (0.25 + 0.75 * clamp(feas / 0.32, 0.0, 1.0));
+        // Pit Stop 13 Fix (Epoch 13 c04 t=30s/45s fence & bush off-road drift):
+        // When `corridorRoad9` proves ZERO asphalt on the turn side (`maxTurnSideR < 0.12`), keep TURN_PRELOAD strict
+        // (`0.12`) so the car stays on the highway instead of cutting into chain-link fences/palm bushes!
+        // When real cross-street asphalt IS visible (`maxTurnSideR >= 0.12`), keep the softened `0.25` floor!
+        const zeroAsphaltTurnSide = hasRoad9 && maxTurnSideR < 0.12;
+        wNavEff = (zeroAsphaltTurnSide || syncScore < 0.35)
+          ? Math.min(wNav, zeroAsphaltTurnSide ? 0.12 : 0.25)
+          : wNav * (0.35 + 0.65 * clamp(feas / 0.32, 0.0, 1.0));
+      } else if (feas >= 0.36 && Math.abs(xNav) >= 0.38) {
+        // Pit Stop 9 + #482 Driving Audit: clear 3D cross-street opening (`feas >= 0.36`) gets dominant GPS authority (>= 0.72)
+        wNavEff = Math.max(wNav, 0.72);
+      }
+      if (Boolean(obs.gpsUturnNeeded) && minimapConf >= 0.35) {
+        wNavEff = Math.max(wNavEff, 0.80);
       }
     }
 
-    // 4. Score all 9 bins with hard depth safety gate D(i) < minBinClearance => D_eff(i) = 0
+    // Pit Stop 13b (#498 1b): Road-First Adherence Guard!
+    // When `corridorRoad9` sees clear asphalt (`maxRoad >= 0.35`) but our center bin drifted onto grass/shoulder (`R[4] < 0.20`),
+    // cap `wNavEff <= 0.22` so we steer BACK onto the asphalt peak FIRST instead of letting GPS drag us into bushes/utility poles!
+    let maxRoad9 = 0.0;
+    if (hasRoad9) {
+      for (let i = 0; i < 9; i++) {
+        if (R[i] > maxRoad9) maxRoad9 = R[i];
+      }
+      if (maxRoad9 >= 0.35 && R[4] < 0.20 && !Boolean(obs.gpsUturnNeeded)) {
+        wNavEff = Math.min(wNavEff, 0.22);
+      }
+    }
+
+    // 4. Score all 9 bins with width-inflated depth safety gate DInfl(i) < minBinClearance => D_eff(i) = 0
     const scores = new Array(9);
     let bestIdx = 4;
     let bestScore = -1.0;
@@ -527,11 +565,11 @@
     let maxRawDepth = -1.0;
 
     for (let i = 0; i < 9; i++) {
-      if (D[i] > maxRawDepth) {
-        maxRawDepth = D[i];
+      if (DInfl[i] > maxRawDepth) {
+        maxRawDepth = DInfl[i];
         maxRawDepthIdx = i;
       }
-      const dEff = D[i] < minBinClearance ? 0.0 : D[i];
+      const dEff = DInfl[i] < minBinClearance ? 0.0 : DInfl[i];
       const xi = CORRIDOR_X[i];
       let sc = 0.0;
       if (dEff > 0.0) {
@@ -579,15 +617,23 @@
       lx = clamp(lx, -cap, cap);
     }
 
-    const dChosen = D[bestIdx];
+    const dChosen = DInfl[bestIdx];
     let depthSpeedFactor = 1.0;
     if (bestScore <= 0.0) {
       depthSpeedFactor = 0.30;
     } else if (dChosen < hoodNearThresh) {
       depthSpeedFactor = clamp(0.45 + 0.55 * (dChosen / Math.max(hoodNearThresh, 0.1)), 0.35, 1.0);
     }
-    const turnFactor = 1.0 - 0.15 * Math.min(Math.abs(xStar), 1.0);
-    const r2 = clamp(corridorCruiseR2 * depthSpeedFactor * turnFactor, 0.20, 1.0);
+    const sharpNavTurn = xNav !== null && Math.abs(xNav) >= 0.38 && Math.abs(xStar) >= 0.35 && (xNav * xStar > 0);
+    const turnFactor = sharpNavTurn
+      ? clamp(1.0 - 0.34 * Math.min(Math.abs(xStar), 1.0), 0.55, 0.85)
+      : (1.0 - 0.15 * Math.min(Math.abs(xStar), 1.0));
+    let r2 = clamp(corridorCruiseR2 * depthSpeedFactor * turnFactor, 0.20, 1.0);
+    // Pit Stop 13b (#498 1c): Safe Speed Cap Off-Road / Near Obstacle (`r2 <= 0.45`) so off-road pole impacts are never lethal!
+    const offRoadNow = (hasRoad9 && maxRoad9 < 0.20) || (Number.isFinite(roadFracVal) && roadFracVal > 0.0 && roadFracVal < 0.20);
+    if (offRoadNow || dChosen < 0.42) {
+      r2 = Math.min(r2, 0.45);
+    }
 
     return {
       lx: lx,
