@@ -5148,7 +5148,7 @@ test("Survival SF: evade_police_sf (vehicle roadblock swerve + pinned J-turn rev
 });
 
 test("Survival SF: swim_to_shore_sf steers toward shore/shallow gradient, taps square/cross climbs with 0 K6 masked inputs, and exits cleanly on land", () => {
-  const host = createHost();
+  const host = createHost({ matcher: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.02) });
   host.sandbox.__FSM_OVERRIDES__ = JSON.parse(readFsmFile("fsm_node_overrides.json"));
   host.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false });
 
@@ -6529,29 +6529,31 @@ test("Pit Stop 13b (#498): (a) Road-First Adherence caps wNav<=0.22 when driftin
   }));
   assert.ok(rOff.action.r2 <= 0.45, `off-road driving must cap r2 <= 0.45, got r2=${rOff.action.r2}`);
 
-  // (c) Gunfire/cop threat (`is_in_combat` while `s1="in_vehicle"`) triggers evade_police_sf immediately!
+  // (c) Genuine wanted alert (`is_wanted` while `s1="in_vehicle"`) triggers evade_police_sf immediately!
   const hostCbt = createHost();
   hostCbt.start("opt_a_toggle_shield", { durationSec: 5.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
   const rCbt = hostCbt.tick(makeObs({
     s1: "in_vehicle",
-    s1ActiveStates: ["is_in_vehicle", "is_in_combat"],
+    s1ActiveStates: ["is_in_vehicle", "is_wanted"],
     engineRunning: true,
     motion: 2.0,
     upperHoodLCR: [0.80, 0.80, 0.80],
   }));
-  assert.ok(String(rCbt.action.tag || "").indexOf("evade_police") >= 0, `in_combat while in_vehicle must trigger evade_police_sf, got ${rCbt.action.tag}`);
+  assert.ok(String(rCbt.action.tag || "").indexOf("evade_police") >= 0, `is_wanted while in_vehicle must trigger evade_police_sf, got ${rCbt.action.tag}`);
 });
 
 test("Epoch 14 Mid-Run Hotfix #1: 1-frame is_in_water blip while driving on dry asphalt NEVER aborts opt_a_toggle_shield, while >=0.45s real submersion still triggers swim_to_shore_sf", () => {
-  const hostBlip = createHost();
+  let submergeActive = false;
+  const hostBlip = createHost({ matcher: (_r, sig) => (submergeActive && sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.02) });
   hostBlip.start("opt_a_toggle_shield", { durationSec: 8.0, exitOnStateChange: true, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
   let sawFalseSwim = false;
   let sawRealSwim = false;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 40; i++) {
     // Ticks 0..10: driving smoothly with 2-frame (0.20s < 0.45s) is_in_water blip on ticks 4..5 -> must NOT interrupt driving!
-    // Ticks 15..24: genuine submersion (s1="in_water" for 1.0s >= 0.45s) -> MUST trigger swim_to_shore_sf!
+    // Ticks 15..39: genuine submersion (s1="in_water" + 潛水 R1 & roadFrac=0) -> MUST trigger swim_to_shore_sf!
     const blip = (i === 4 || i === 5);
     const realSubmerge = (i >= 15);
+    submergeActive = realSubmerge;
     const step = hostBlip.tick(makeObs({
       dt: 0.10,
       s1: realSubmerge ? "in_water" : (blip ? "on_foot" : "in_vehicle"),
@@ -6559,6 +6561,7 @@ test("Epoch 14 Mid-Run Hotfix #1: 1-frame is_in_water blip while driving on dry 
       engineRunning: !realSubmerge,
       motion: 5.0,
       roadFrac: realSubmerge ? 0.0 : 0.45,
+      corridorRoad9: realSubmerge ? [0, 0, 0, 0, 0, 0, 0, 0, 0] : [0.2, 0.3, 0.4, 0.5, 0.6, 0.5, 0.4, 0.3, 0.2],
       upperHoodLCR: [0.80, 0.80, 0.80],
     }));
     if (i < 12 && String(step.action.tag || "").indexOf("swim_to_shore") >= 0) sawFalseSwim = true;
@@ -6730,7 +6733,7 @@ test("Epoch 16 Mid-Run Hotfix #1 (live_t5m.jpg): High-centered shuttle bus rocki
   const hostBus = createHost({ matcher: () => 0.0 });
   hostBus.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, driveSliceSec: 10.0, maxDriveSlices: 5 });
   let sawAbandonTri = false;
-  for (let i = 0; i < 240; i++) {
+  for (let i = 0; i < 360; i++) {
     // High-centered bus: low motion (0.4) punctuated by brief rocking spikes (motion=2.4 during reverse),
     // uC=0.45, engineRunning=true, egoSpeed=0.05 -> fires >=2 stuck reverses per 10s slice!
     const rockSpike = (i % 25 >= 16 && i % 25 <= 19);
@@ -6790,7 +6793,7 @@ test("Pit Stop 16 (#515 Zero-Cheating + Guardrail-Blocked Bus Exit): (a) sell_ca
   let inTriBatch = false;
   let sawSprintAway = false;
   let sawClearCorridor = false;
-  for (let i = 0; i < 340; i++) {
+  for (let i = 0; i < 450; i++) {
     const rockSpike = (i % 25 >= 16 && i % 25 <= 19);
     // Stay seated (minimapGpsConf=1.0, top-down s1="on_foot" once exit starts!) through triangle attempt #1, then exit on attempt #2!
     const exitedBus = triBatches >= 2;
@@ -7657,7 +7660,9 @@ test("Epoch 26 Mid-Run Hotfix #1 (live_t2m.jpg -> live_t2m30s.jpg): Active pier-
 });
 
 test("Pit Stop 26 (#567): (a) Flat sunlit river water (0.585..0.601, diff 0.016) swims dead straight (lx===0, rx===0) instead of drifting on wave ripples, (b) >=25s open river across slices executes 2.4s 90-deg riverbank cross-cut (pos:swim_to_shore_bank_cut) toward closer bank", () => {
-  const hostRiver = createHost({ matcher: () => 0.0 });
+  const hostRiver = createHost({
+    matcher: (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.02),
+  });
   // Slice 1 (22s): swims straight across flat sunlit river water (uL=0.58, uC=0.59, uR=0.63 -> left bank closer!)
   hostRiver.start("swim_to_shore_sf", { maxDurationSec: 22.0 });
   let straightTicks = 0;
@@ -8429,7 +8434,7 @@ test("Pit Stop 37 (#621 c08/c09 3-min burnout-smoke palm-tree pin): Smoke-proof 
   assert.ok(sawStraightRev90 && revTriggerTick >= 38 && revTriggerTick <= 44, `burnout-smoke pin must fire straight-back L2=0.90 pos:ego_stuck_rev at ~4.0s (tick 39..43), got tick=${revTriggerTick}`);
   assert.ok(sawPhase2TurnRev, "burnout-smoke reverse must transition cleanly into Phase 2 L2=0.90 steering turn out!");
 
-  // Verify normal driving (`rawFrameDiff = 4.5 >= 3.2`) NEVER triggers false burnout reverse!
+  // Verify 30fps-in-54Hz active driving (alternating duplicate frames rawFrameDiff=0.11 and real deltas=5.5) NEVER false-triggers burnout reverse!
   const hostClean = createHost({ matcher: () => 0.0 });
   hostClean.start("opt_a_toggle_shield", {
     durationSec: 8.0,
@@ -8437,22 +8442,510 @@ test("Pit Stop 37 (#621 c08/c09 3-min burnout-smoke palm-tree pin): Smoke-proof 
     takeoverOodConf: 1.01,
   });
   let sawFalseRev = false;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 120; i++) {
     const step = hostClean.tick(makeObs({
-      dt: 0.10,
+      dt: 0.02, // 50Hz sampling of a 30fps game -> 60% duplicate frames (diff=0.11) + 40% real frames (diff=5.5)!
       s1: "in_vehicle",
       engineRunning: true,
       modelVersion: "V3.3-FlowWarp",
       egoSpeed: 0.25,
-      motion: 4.5,
-      rawFrameDiff: 4.5,
+      motion: (i % 5 === 0) ? 6.5 : 2.8,
+      rawFrameDiff: (i % 3 === 0) ? 5.5 : 0.11,
       upperHoodLCR: [0.80, 0.85, 0.82],
       corridorDepth9: [0.75, 0.80, 0.82, 0.85, 0.85, 0.85, 0.82, 0.80, 0.75],
       corridorRoad9:  [0.30, 0.50, 0.70, 0.85, 0.90, 0.85, 0.70, 0.50, 0.30],
     }));
     if (step.action.tag === "pos:ego_stuck_rev") sawFalseRev = true;
   }
-  assert.equal(sawFalseRev, false, "normal driving (rawFrameDiff=4.5) must NEVER false-trigger burnout-pin reverse!");
+  assert.equal(sawFalseRev, false, "30fps-in-54Hz alternating duplicate frames (0.11 / 5.5) must NEVER false-trigger burnout-pin reverse!");
+});
+
+test("Pit Stop 38 (#628 c06/c07 Biscayne Bay sailboat hijack): (a) evade_police_sprint uses road-first (3.0*R+0.5*D) steering to sprint down city road instead of leaping off seawall into bay, (b) opt_a_toggle_shield abandons boat/yacht (s1=on_foot, maxRoad9<0.02, gpsConf>=0.35 for >=15s) via K6-clean beach steer + triangle (`pos:abandon_boat_for_land`)", () => {
+  // (a) On-foot police evasion beside waterfront: city road on LEFT (R[1]=0.75, D[1]=0.65) vs open Biscayne Bay on RIGHT (R[8]=0.0, D[8]=0.98) ->
+  //     MUST sprint LEFT down asphalt road (lx <= -0.35) instead of leaping right into the bay!
+  const hostEvRoad = createHost({ matcher: () => 0.0 });
+  hostEvRoad.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: false });
+  const stEv = hostEvRoad.tick(makeObs({
+    dt: 0.10,
+    s1: "on_foot",
+    wantedLevel: 1,
+    isWanted: true,
+    motion: 3.0,
+    upperHoodLCR: [0.65, 0.75, 0.98],
+    corridorDepth9: [0.55, 0.65, 0.68, 0.72, 0.75, 0.85, 0.92, 0.96, 0.98],
+    corridorRoad9:  [0.50, 0.75, 0.70, 0.30, 0.05, 0.0,  0.0,  0.0,  0.0],
+  }));
+  assert.equal(stEv.flags.lastMaskedInputs.length, 0);
+  assert.equal(stEv.action.tag, "pos:evade_police_sprint");
+  assert.ok(stEv.action.lx <= -0.35, `road-first police sprint must steer left onto city road (R[1]=0.75) instead of right into bay (D[8]=0.98), got lx=${stEv.action.lx}`);
+
+  // (b) Sailing a hijacked 40ft yacht on Biscayne Bay (`s1="on_foot"`, `minimapGpsConf=0.95`, `maxRoad9=0.0`, shore on LEFT D[1]=0.35):
+  //     After boatAbandonSec (>=15s, tested at 2.0s) -> steers toward left shore (`pos:beach_boat_toward_shore`) then taps K6-clean triangle (`pos:abandon_boat_for_land`)!
+  const hostBoat = createHost({ matcher: () => 0.0 });
+  hostBoat.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    hadActiveGps: true,
+    causalVehicleLatch: true,
+    boatAbandonSec: 2.0,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let sawBeachSteer = false;
+  let sawAbandonBoatTri = false;
+  let boatResult = null;
+  for (let i = 0; i < 60; i++) {
+    const step = hostBoat.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      gpsDetected: true,
+      minimapGpsConf: 0.95,
+      minimapNavSteer: 0.05,
+      motion: 4.0,
+      rawFrameDiff: 4.5,
+      vehFrac: 0.18,
+      lowerCenterVehFrac: 0.25,
+      upperHoodLCR: [0.38, 0.92, 0.96],
+      corridorDepth9: [0.42, 0.35, 0.55, 0.85, 0.92, 0.95, 0.96, 0.96, 0.96],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    if (step.done) {
+      boatResult = step.result;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `boat abandon tick ${i} must have 0 K6 masked inputs`);
+    if (step.action.tag === "pos:beach_boat_toward_shore") {
+      assert.ok(step.action.lx < -0.25, `must steer boat left toward shallow shore D[1]=0.35, got lx=${step.action.lx}`);
+      sawBeachSteer = true;
+    }
+    if (step.action.tag === "pos:abandon_boat_for_land") {
+      assert.deepEqual(Array.from(step.action.buttons), ["triangle"]);
+      assert.equal(step.flags.actionMaskStage, "door_prompt_triangle");
+      sawAbandonBoatTri = true;
+    }
+  }
+  assert.ok(sawBeachSteer, "must beach boat toward shallowest shore bin before abandoning!");
+  assert.ok(sawAbandonBoatTri, "must tap K6-clean triangle (pos:abandon_boat_for_land) to exit hijacked sailboat!");
+  assert.ok(boatResult && boatResult.reason === "abandoned_watercraft" && boatResult.causalVehicleLatched === false);
+});
+
+test("Epoch 39 Mid-Run Hotfix #1 (live_t2m.jpg & live_t5m.jpg): Dry-land `返回 ○` (`望尻` scanner overlay) or visible city road (`roadFrac>=0.08`/`maxRoad9>=0.15`) vetoes false SWIM_DIVE_R1 `swim_to_shore_sf` and dismisses `返回 ○` via K6-clean circle tap", () => {
+  let backOverlayOpen = true;
+  const hostDry = createHost({
+    matcher: (_roi, sig) => {
+      if (!sig) return 0.0;
+      if (sig.id === "__blind_matcher_probe_drive_v1" || sig.id === "wanted_blind_probe_v1") return 0.02;
+      if (sig.id === "phone_back_circle_v1") return backOverlayOpen ? 0.96 : 0.05;
+      // False-positive SWIM_DIVE_R1 match on the same bottom-right `返回 ○` corner!
+      if (sig.id === "swim_dive_r1_prompt_v1" || sig.id === "swim_dive_r1_dark_v1") return backOverlayOpen ? 0.86 : 0.05;
+      return 0.05;
+    },
+  });
+  hostDry.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, autoMarkPayNSpray: false });
+  let sawFalseSwim = false;
+  let sawDismissBack = false;
+  let resumedAcquire = false;
+  for (let i = 0; i < 30; i++) {
+    const step = hostDry.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 1.0,
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      roadFrac: 0.14,
+      upperHoodLCR: [0.65, 0.70, 0.72],
+      corridorDepth9: [0.60, 0.65, 0.70, 0.72, 0.70, 0.70, 0.72, 0.68, 0.65],
+      corridorRoad9:  [0.10, 0.25, 0.35, 0.25, 0.15, 0.05, 0.0, 0.0, 0.0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `dry-land back-circle dismiss tick ${i} must have 0 K6 masks`);
+    if (String(step.action.tag || "").indexOf("swim_to_shore") >= 0) sawFalseSwim = true;
+    if (step.action.tag === "pos:dismiss_onfoot_back_circle") {
+      assert.deepEqual(Array.from(step.action.buttons), ["circle"]);
+      assert.equal(step.flags.actionMaskStage, "dismiss_phone");
+      sawDismissBack = true;
+      backOverlayOpen = false;
+    }
+    if (sawDismissBack && step.action.tag === "pos:lock_acquire_target") {
+      resumedAcquire = true;
+      break;
+    }
+  }
+  assert.equal(sawFalseSwim, false, "dry-land `返回 ○` overlay MUST NEVER false-trigger swim_to_shore_sf!");
+  assert.ok(sawDismissBack, "on-foot `返回 ○` scanner/phone overlay must be dismissed with K6-clean circle tap!");
+  assert.ok(resumedAcquire, "must immediately resume pos:lock_acquire_target after dismissing `返回 ○`!");
+});
+
+test("Pit Stop 39 (#635 c07 GPS-locked Escalade patience & reverse polarity): (a) Healthy GPS-locked car does NOT abandon after 3 reverses in 1 slice (~10s), waiting until >=5 failed reverses or >=28s zero-progress, (b) Consecutive ego_stuck_rev retries cycle Phase-2 steer polarity (`away -> opposite -> straight 0.0`)", () => {
+  // (a) Healthy GPS-locked SUV (`minimapGpsConf=0.92`) triggers 3 reverses in a 10s slice (briefly rubbing a box truck):
+  //     MUST NOT bail out via pos:abandon_stubborn_car_tri after slice #1 (only after >=5 failed reverses or >=28s)!
+  const hostPat = createHost({ matcher: () => 0.0 });
+  hostPat.start("steal_and_sell_car", {
+    continuous: true,
+    autoMarkPayNSpray: false,
+    driveSliceSec: 10.0,
+    maxDriveSlices: 5,
+  });
+  let sawEarlyAbandon = false;
+  let sawEventuallyAbandon = false;
+  let slice1DoneTick = 105; // ~10.5s
+  for (let i = 0; i < 360; i++) {
+    // Rocking against box truck on right (3 reverses per 10s slice, motion spikes on rev so zeroMotionTrappedSec stays <12s)
+    const rockMotion = (i % 15 === 0) ? 1.5 : 0.4;
+    const step = hostPat.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      gpsDetected: true,
+      minimapGpsConf: 0.92,
+      minimapNavSteer: 0.10,
+      egoSpeed: 0.04,
+      motion: rockMotion,
+      rawFrameDiff: 4.0,
+      upperHoodLCR: [0.75, 0.55, 0.28],
+      corridorDepth9: [0.75, 0.72, 0.68, 0.60, 0.55, 0.45, 0.35, 0.28, 0.25],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.80, 0.75, 0.60, 0.40, 0.20, 0.10],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") {
+      if (i < slice1DoneTick + 15) sawEarlyAbandon = true;
+      else { sawEventuallyAbandon = true; break; }
+    }
+  }
+  assert.equal(sawEarlyAbandon, false, "healthy GPS-locked SUV MUST NOT abandon after just 1 slice (~10s / 3 reverses)!");
+  assert.ok(sawEventuallyAbandon, "genuinely stuck vehicle MUST still abandon once >=5 failed reverses or >=28s zero-progress accumulate!");
+
+  // (b) Consecutive ego_stuck_rev retries cycle Phase-2 steer polarity: attempt #1 (away) -> #2 (opposite) -> #3 (straight 0.0)!
+  const hostPol = createHost({ matcher: () => 0.0 });
+  hostPol.start("opt_a_toggle_shield", {
+    durationSec: 25.0,
+    hadActiveGps: true,
+    causalVehicleLatch: true,
+    egoStuckSec: 1.0,
+    egoUnstuckSec: 1.4,
+    egoUnstuckCooldownSec: 0.4,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  const phase2Steers = [];
+  let inRev = false;
+  let lastRevLx = null;
+  for (let i = 0; i < 200; i++) {
+    const step = hostPol.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      egoSpeed: 0.02,
+      motion: 0.35,
+      rawFrameDiff: 4.0,
+      upperHoodLCR: [0.80, 0.55, 0.25],
+      corridorDepth9: [0.80, 0.75, 0.70, 0.60, 0.55, 0.45, 0.35, 0.28, 0.25],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.80, 0.75, 0.60, 0.40, 0.20, 0.10],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      inRev = true;
+      lastRevLx = step.action.lx;
+    } else if (inRev) {
+      phase2Steers.push(lastRevLx);
+      inRev = false;
+      if (phase2Steers.length >= 3) break;
+    }
+  }
+  assert.ok(phase2Steers.length >= 3, `expected >=3 consecutive reverse attempts, got ${phase2Steers.length}`);
+  assert.ok(phase2Steers[0] * phase2Steers[1] < 0, `attempt #2 must flip opposite polarity from #1, got [${phase2Steers}]`);
+  assert.equal(phase2Steers[2], 0.0, `attempt #3 must back pure straight (lx=0.0), got [${phase2Steers}]`);
+});
+
+test("Pit Stop 40 (#640 c06 dark palm bush false-water & c02..c05 escalated road walkaway): (a) swim_to_shore_sf aborts at 8.0s with ZERO `潛水 R1` hits, backs out (`ly=+0.95`) + steers to road (`pos:foliage_false_water_escape`) and enforces 15s cooldown against raw s1=in_water, (b) >=2nd failed-steal walkaway escalates from 5.0s -> 10.0s road-seeking sprint (`ly=-1.0`, `cross`)", () => {
+  // (a) Dark palm fronds spoofing `s1="in_water"` with ZERO `潛水 R1` prompt (`matcher: () => 0.0`):
+  //     At 8.0s -> emits pos:foliage_false_water_escape (first backout ly=+0.95, then road-sprint toward right R[7]=0.85),
+  //     returns foliage_false_water_escaped, AND isInWaterNow stays FALSE during the 15s cooldown (while real `潛水 R1` still overrides)!
+  const hostBush = createHost({ matcher: () => 0.0 });
+  hostBush.start("swim_to_shore_sf", { maxDurationSec: 22.0 });
+  let sawBackout = false;
+  let sawRoadSprint = false;
+  let bushRes = null;
+  for (let i = 0; i < 140; i++) {
+    const step = hostBush.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 0.4,
+      rawFrameDiff: 0.05,
+      upperHoodLCR: [0.30, 0.25, 0.65],
+      corridorDepth9: [0.30, 0.30, 0.28, 0.25, 0.25, 0.45, 0.70, 0.80, 0.75],
+      corridorRoad9:  [0.0,  0.0,  0.0,  0.0,  0.0,  0.20, 0.65, 0.85, 0.70],
+    }));
+    if (step.done) { bushRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:foliage_false_water_escape") {
+      if (step.action.ly >= 0.90) sawBackout = true;
+      if (step.action.ly <= -0.95 && step.action.lx > 0.30 && (step.action.buttons || []).includes("cross")) {
+        sawRoadSprint = true;
+      }
+    }
+  }
+  assert.ok(sawBackout, "dark palm bush false-water must back out (ly=+0.95) via pos:foliage_false_water_escape!");
+  assert.ok(sawRoadSprint, "dark palm bush escape must sprint 2.0s toward maxRoad9 (R[7]=0.85)!");
+  assert.ok(bushRes && bushRes.reason === "foliage_false_water_escaped");
+  const S = hostBush.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  assert.equal(S.isInWaterNow(makeObs({ s1: "in_water", dt: 0.10 }), { stepCount: 999, cv: { match: () => 0.0 } }), false, "15s cooldown must ignore raw s1=in_water without `潛水 R1`!");
+  assert.equal(S.isInWaterNow(makeObs({ s1: "in_water", dt: 0.10 }), { stepCount: 1000, cv: { match: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.92 : 0.02) } }), true, "genuine `潛水 R1` prompt must still override foliage cooldown immediately!");
+
+  // (b) Escalating walkaway: 1st walkaway runs 5.0s (`ly=-0.95`), 2nd walkaway escalates to 10.0s (`ly=-1.0`, `cross`, toward road)!
+  const hostEsc = createHost({ matcher: () => 0.0 });
+  hostEsc.start("steal_and_sell_car", {
+    continuous: true,
+    assumeAtDoor: true,
+    maxSearchAttempts: 6,
+    autoMarkPayNSpray: false,
+    steal: { skipWake: true, holdTriSec: 0.1, holdSettleSec: 0.05, lockpickWaitSec: 0.1, breakWindowHoldSec: 0.1, breakWindowSettleSec: 0.1, breakWindowIgnitionRingSec: 0.0, waitSeatedSec: 0.1 },
+  });
+  let escalatedWalkTicks = 0;
+  for (let i = 0; i < 320; i++) {
+    const step = hostEsc.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 2.0,
+      qteCls: 0,
+      vehFrac: 0.18,
+      lowerCenterVehFrac: 0.25,
+      upperHoodLCR: [0.65, 0.70, 0.85],
+      corridorDepth9: [0.60, 0.65, 0.70, 0.72, 0.70, 0.75, 0.85, 0.88, 0.80],
+      corridorRoad9:  [0.05, 0.10, 0.15, 0.20, 0.25, 0.50, 0.80, 0.90, 0.70],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:steal_fail_walkaway" && step.action.ly === -1.0) {
+      assert.ok((step.action.buttons || []).includes("cross"));
+      assert.ok(step.action.lx > 0.30, `escalated 10s walkaway must steer toward right road R[7]=0.90, got lx=${step.action.lx}`);
+      escalatedWalkTicks++;
+    }
+  }
+  assert.ok(escalatedWalkTicks >= 85, `>=2nd failed walkaway must escalate to 10.0s (~100 ticks at dt=0.10), got ${escalatedWalkTicks} ticks`);
+});
+
+test("Pit Stop 41 (#644 Fix A+B + Ep41 Bonus): (a) Traffic-immune nose-pin reverse fires pos:ego_stuck_rev L2=0.90 at 2.2s despite taxi motion>=5.5 & uC>=0.70, (b) Green-glass/palm-bush false s1=in_water is vetoed immediately when maxRoad9>=0.03 and requires >=4.0s continuous when maxRoad9<0.03 without 潛水 R1, (c) evade_police_sf burnout-pin reverses at 2.2s even with spoofed egoSpeed=0.43", () => {
+  // (a) Fix A: Audi Tailgater nose-pinned on palm trunk (`uC=0.83`, `egoSpeed=0.11`, `r2>=0.35`) while passing taxis spoof `motion=8.5` & jitter `upperHoodLCR`:
+  const hostNose = createHost();
+  hostNose.start("opt_a_toggle_shield", {
+    maxDurationSec: 12.0,
+    engineRunning: true,
+    causalVehicleLatch: true,
+  });
+  let sawNosePinRev = false;
+  let nosePinRevTick = -1;
+  for (let i = 0; i < 45; i++) {
+    const jitter = (i % 2 === 0) ? 0.04 : -0.04;
+    const step = hostNose.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      engineRunning: true,
+      egoSpeed: 0.11,
+      motion: 8.5,
+      rawFrameDiff: 4.2,
+      minimapGpsConf: 0.85,
+      minimapNavSteer: 0.0,
+      upperHoodLCR: [0.80 + jitter, 0.82 - jitter, 0.80 + jitter],
+      corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.30, 0.65, 0.65, 0.80],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev" && step.action.l2 >= 0.85) {
+      sawNosePinRev = true;
+      nosePinRevTick = i;
+      break;
+    }
+  }
+  assert.ok(sawNosePinRev && nosePinRevTick <= 26, `traffic-immune nose-pin must fire pos:ego_stuck_rev within ~2.2s despite taxi motion=8.5, got tick=${nosePinRevTick}`);
+
+  // (b) Fix B: Green skyscraper glass / street palm bush (`s1=in_water`, `0` 潛水 R1):
+  const hostWater = createHost({ matcher: () => 0.0 });
+  const S = hostWater.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  // Case B1: Visible street asphalt (`maxRoad9=0.25 >= 0.03`) -> NEVER triggers even after 6.0s!
+  for (let i = 0; i < 65; i++) {
+    const res = S.isInWaterNow(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      corridorRoad9: [0.0, 0.0, 0.0, 0.05, 0.25, 0.15, 0.0, 0.0, 0.0],
+    }), { stepCount: 100 + i, cv: { match: () => 0.0 } });
+    assert.equal(res, false, `green-glass false water with maxRoad9>=0.03 must NEVER trigger (tick ${i})`);
+  }
+  // Case B2: Zero road (`maxRoad9=0.0 < 0.03`), no `潛水 R1` -> stays false for <4.0s, becomes true at >=4.0s!
+  let trueAtTick = -1;
+  for (let i = 0; i < 50; i++) {
+    const res = S.isInWaterNow(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      roadFrac: 0.0,
+    }), { stepCount: 300 + i, cv: { match: () => 0.0 } });
+    if (res) { trueAtTick = i; break; }
+  }
+  assert.ok(trueAtTick >= 39 && trueAtTick <= 41, `zero-road raw s1=in_water without 潛水 R1 must require >=4.0s continuous (~tick 39..40), got ${trueAtTick}`);
+  // Case B3: Genuine `潛水 R1` CV match -> immediate true at tick 0 even with canal seawall `maxRoad9=0.45`!
+  assert.equal(
+    S.isInWaterNow(makeObs({ dt: 0.10, s1: "on_foot", corridorRoad9: [0, 0, 0, 0.45, 0.45, 0, 0, 0, 0] }),
+      { stepCount: 500, cv: { match: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.02) } }),
+    true,
+    "genuine 潛水 R1 CV match must trigger immediately even beside concrete canal seawall!"
+  );
+
+  // (c) Bonus: evade_police_sf burnout-pin reverses at 2.2s even with spoofed egoSpeed=0.43 & rawFrameDiff=0.10!
+  const hostEvPin = createHost();
+  hostEvPin.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+  let sawEvBurnoutRev = false;
+  for (let i = 0; i < 35; i++) {
+    const step = hostEvPin.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      isWanted: true,
+      engineRunning: true,
+      egoSpeed: 0.43,
+      motion: 3.2,
+      rawFrameDiff: 0.10,
+      upperHoodLCR: [0.55, 0.65, 0.70],
+      corridorRoad9: [0, 0, 0.1, 0.3, 0.5, 0.4, 0.2, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:evade_police_rev" && step.action.l2 >= 0.90) { sawEvBurnoutRev = true; break; }
+  }
+  assert.ok(sawEvBurnoutRev, "evade_police_sf must reverse at 2.2s on Jersey-barrier burnout pin (rawDiff=0.10, spoofed egoSpeed=0.43)!");
+});
+
+test("Pit Stop 42 (#648 Epoch 42 c03..c06 0-star false evade_police_drive): (a) 0-star s1=in_combat traffic sideswipes NEVER hijack active Mint-Cyan GPS driving into evade_police_drive, (b) warm 0.44 minimap & <=3-frame red-icon spikes NEVER trigger WANTED_RED_MINIMAP_SIG while 4-frame 1.0 crimson wanted minimap triggers cleanly", () => {
+  // (a) 0-star traffic sideswipe (`is_in_combat` + `s1=in_combat` while driving with Mint-Cyan GPS): MUST stay in corridor_sf_drive!
+  const hostClean = createHost({ matcher: (_r, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? 0.44 : 0.02) });
+  hostClean.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  for (let i = 0; i < 30; i++) {
+    const bump = (i >= 5 && i <= 15);
+    const step = hostClean.tick(makeObs({
+      dt: 0.10,
+      s1: bump ? "in_combat" : "in_vehicle",
+      s1ActiveStates: bump ? ["is_in_vehicle", "is_in_combat"] : ["is_in_vehicle"],
+      engineRunning: true,
+      egoSpeed: 0.42,
+      motion: 9.0,
+      minimapGpsConf: 0.85,
+      minimapNavSteer: 0.55,
+      upperHoodLCR: [0.85, 0.88, 0.85],
+      corridorDepth9: [0.80, 0.85, 0.88, 0.90, 0.90, 0.90, 0.88, 0.85, 0.80],
+      corridorRoad9:  [0.10, 0.30, 0.60, 0.80, 0.90, 0.85, 0.70, 0.45, 0.20],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.equal(String(step.action.tag || "").includes("evade_police"), false, `0-star traffic sideswipe (tick ${i}) must NEVER hijack into evade_police_drive, got ${step.action.tag}`);
+  }
+
+  // (b) 2-frame red-icon spike (`wanted_red_minimap_v1 = 0.95` for 2 ticks) & sub-threshold 0.68 must NOT trigger; 3rd consecutive tick DOES trigger!
+  let redScore = 0.0;
+  const hostRed = createHost({ matcher: (_r, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? redScore : 0.02) });
+  const S = hostRed.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  redScore = 0.68; // below new 0.72 threshold!
+  const cvMock = { match: (_r, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? redScore : 0.02) };
+  for (let i = 0; i < 6; i++) {
+    assert.equal(S.isWantedNow(makeObs({ s1: "in_vehicle", dt: 0.05 }), { stepCount: 10 + i, cv: cvMock }), false, "score 0.68 < 0.72 must not trigger");
+  }
+  redScore = 0.95;
+  for (let i = 0; i < 2; i++) {
+    assert.equal(S.isWantedNow(makeObs({ s1: "in_vehicle", dt: 0.05 }), { stepCount: 100 + i, cv: cvMock }), false, `spike tick ${i + 1}/2 must NOT trigger before 3-tick confirmation`);
+  }
+  assert.equal(S.isWantedNow(makeObs({ s1: "in_vehicle", dt: 0.05 }), { stepCount: 102, cv: cvMock }), true, "3 consecutive genuine wanted_red_minimap_v1 >= 0.72 ticks MUST trigger evade_police_sf!");
+});
+
+test("Pit Stop 43 (#652 Fix A+B): (a) Curving Mint-Cyan GPS (|navSteer|>=0.28, egoSpeed>=0.35) caps cruise throttle r2<=0.46 & grass/median recovery caps r2<=0.38, (b) set_paynspray_waypoint NEVER opens Map while in_water or showing 潛水 R1", () => {
+  // (a1) Curving Mint-Cyan GPS at high speed (|navSteer|=0.34, egoSpeed=0.42): r2 <= 0.46!
+  const hostCurve = createHost();
+  hostCurve.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rCurve = hostCurve.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.42,
+    motion: 8.0,
+    minimapGpsConf: 0.85,
+    minimapNavSteer: 0.34,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.82, 0.85, 0.88, 0.90, 0.90, 0.90, 0.88, 0.85, 0.82],
+    corridorRoad9:  [0.20, 0.40, 0.65, 0.80, 0.85, 0.80, 0.70, 0.50, 0.30],
+  }));
+  assert.equal(rCurve.flags.lastMaskedInputs.length, 0);
+  assert.ok(rCurve.action.r2 <= 0.46, `curving Mint-Cyan GPS at egoSpeed>=0.35 must cap r2 <= 0.46, got r2=${rCurve.action.r2}`);
+
+  // (a2) Grass/median road recovery (`R[4]=0.05`, `maxRoad9=0.70`): gentle throttle `r2 <= 0.38`!
+  const hostMed = createHost();
+  hostMed.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rMed = hostMed.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.22,
+    motion: 4.0,
+    minimapGpsConf: 0.80,
+    minimapNavSteer: -0.10,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80],
+    corridorRoad9:  [0.0, 0.0, 0.0, 0.02, 0.05, 0.15, 0.45, 0.70, 0.60],
+  }));
+  assert.equal(rMed.flags.lastMaskedInputs.length, 0);
+  assert.ok(rMed.action.r2 <= 0.38, `grass/median recovery must cap r2 <= 0.38, got r2=${rMed.action.r2}`);
+
+  // (b) Fix B: set_paynspray_waypoint MUST refuse to open Map when s1==='in_water' OR `潛水 R1` prompt is active!
+  const hostW1 = createHost();
+  hostW1.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  const stepW1 = hostW1.tick(makeObs({ dt: 0.10, s1: "in_water", s1ActiveStates: ["is_in_water"] }));
+  assert.equal(stepW1.done, true);
+  assert.equal(stepW1.result.reason, "skipped_in_water_not_in_vehicle");
+  assert.equal((stepW1.action.buttons || []).includes("options"), false, "must NOT press options while in_water!");
+
+  const hostW2 = createHost({ matcher: (_r, sig) => (sig && sig.id === "swim_dive_r1_dark_v1" ? 0.88 : 0.02) });
+  hostW2.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  const stepW2 = hostW2.tick(makeObs({ dt: 0.10, s1: "unknown", vehFrac: 0.0, lowerCenterVehFrac: 0.0 }));
+  assert.equal(stepW2.done, true);
+  assert.equal(stepW2.result.reason, "skipped_in_water_not_in_vehicle");
+});
+
+test("Pit Stop 44 (#657 c04_20s.jpg `換座位 ✛` false-match): SWIM_DIVE_R1 rejects `換座位 ✛` (0.6004) & vetoes vehFrac>=0.12 or dry-road sub-lock (<0.82) when s1!==in_water, while genuine `潛水 R1` (0.788/0.841) still triggers immediately", () => {
+  // (a) Exact c04_20s.jpg / live_t5m.jpg empirical scores: swim_day=0.6004, swim_dark=0.3893, s1=on_foot -> MUST NOT trigger swim!
+  const hostSeat = createHost({
+    matcher: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.6004 : (sig && sig.id === "swim_dive_r1_dark_v1" ? 0.3893 : 0.02)),
+  });
+  const S = hostSeat.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  const cvSeat = { match: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.6004 : (sig && sig.id === "swim_dive_r1_dark_v1" ? 0.3893 : 0.02)) };
+  assert.equal(
+    S.isInWaterNow(makeObs({ s1: "on_foot", vehFrac: 0.05, corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0] }), { stepCount: 1, cv: cvSeat }),
+    false,
+    "換座位 ✛ score 0.6004 must be rejected by tightened SWIM_DIVE_R1 threshold (0.68)!"
+  );
+
+  // (b) Even with a high 0.85 prompt match, visible vehicle (`vehFrac=0.18 >= 0.12`) when s1!==in_water MUST veto swim!
+  const cvHigh = { match: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.85 : 0.02) };
+  assert.equal(
+    S.isInWaterNow(makeObs({ s1: "on_foot", vehFrac: 0.18, lowerCenterVehFrac: 0.10, corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0] }), { stepCount: 2, cv: cvHigh }),
+    false,
+    "visible vehicle (vehFrac>=0.12) while s1!==in_water must veto SWIM_DIVE_R1!"
+  );
+
+  // (c) Dry-road sub-lock (`maxRoad9=0.35 >= 0.15`, score=0.74 < 0.82) while s1!==in_water MUST veto swim!
+  const cvSubLock = { match: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.74 : 0.02) };
+  assert.equal(
+    S.isInWaterNow(makeObs({ s1: "on_foot", vehFrac: 0.0, corridorRoad9: [0, 0, 0.1, 0.35, 0.30, 0, 0, 0, 0] }), { stepCount: 3, cv: cvSubLock }),
+    false,
+    "dry-road sub-lock (<0.82) while s1!==in_water must veto SWIM_DIVE_R1!"
+  );
+
+  // (d) Genuine canal/harbor `潛水 R1` (empirical live_t8m55s.jpg: day=0.7879, dark=0.8409, vehFrac=0, maxRoad9=0) triggers immediately!
+  const cvReal = { match: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.7879 : (sig && sig.id === "swim_dive_r1_dark_v1" ? 0.8409 : 0.02)) };
+  assert.equal(
+    S.isInWaterNow(makeObs({ s1: "on_foot", vehFrac: 0.0, corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0] }), { stepCount: 4, cv: cvReal }),
+    true,
+    "genuine 潛水 R1 (0.7879/0.8409) in open water must still trigger swim_to_shore_sf immediately!"
+  );
 });
 
 // ---------------------------------------------------------------------------

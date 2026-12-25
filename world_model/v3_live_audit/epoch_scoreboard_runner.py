@@ -293,6 +293,7 @@ class EpochScoreEngine:
         self.midrun_patches: int = 0
         self._last_busted_incident_t: float = -999.0
         self._last_tri_leak_t: float = -999.0
+        self._last_real_water_t: float = -999.0
         self._last_survival_active_t: float = -999.0
         self._last_survival_skill: str = ""
         self._surv_fast_motion_sec: float = 0.0
@@ -377,13 +378,13 @@ class EpochScoreEngine:
         if include_waypoint:
             self._cycle_awarded.clear()
             self._need_fresh_steal_for_waypoint = False
+            self._cycle_survival_count = 0
         else:
-            # NEVER re-arm waypoint_set on on-foot walking alone — ONLY after car_sold or a fresh car_stolen!
+            # NEVER re-arm waypoint_set or survival_escape on on-foot walking alone — ONLY after car_sold or a fresh car_stolen!
             if "waypoint_set" in self._cycle_awarded:
                 self._need_fresh_steal_for_waypoint = True
             self._cycle_awarded.discard("car_stolen")
             self._cycle_awarded.discard("ignite_or_seat")
-        self._cycle_survival_count = 0
         self._genuine_on_foot_walk_sec = 0.0
 
     def _reset_combo(self, reason: str, t_sec: float) -> None:
@@ -679,8 +680,9 @@ class EpochScoreEngine:
                 )
                 incident_triggered = True
 
-        # Water > 5s
+        # Water > 5s (also track last real water immersion timestamp for honest swim_to_shore escape verification)
         if is_in_water:
+            self._last_real_water_t = t_sec
             self._water_cont_sec += dt
             if self._water_cont_sec > 5.0 and dead_cause_this_tick is None:
                 self.dead_breakdown_sec["water"] += dt
@@ -809,11 +811,15 @@ class EpochScoreEngine:
             self._wall_pin_cont_sec = 0.0
             self._stationary_cont_sec = 0.0
 
-        # Burnout-smoke stationary wall-pin anti-cheat guard (Pit Stop #37):
-        # Tire burnout smoke + pedestrians can spoof egoSpeed (~0.18) and motionEma while rawFrameDiff stays < 2.2!
-        # Whenever in_vehicle pressing forward throttle (r2 >= 0.35) with rawFrameDiff < 2.2:
-        #   - Immediately earn ZERO driving B(t) credit (burnout_drive_blocked = True)
-        #   - Once continuous burnout pin reaches >= 8.0s, honestly charge EVERY second into wall_pin T_dead!
+        # Burnout-smoke stationary wall-pin anti-cheat guard (Pit Stop #37 + 30fps-in-54Hz fix Pit Stop #38):
+        # Tire burnout smoke + pedestrians can spoof egoSpeed (~0.18) and low motionEma while rawFrameDiff stays < 2.2!
+        # IMPORTANT (Zero-Leak 54Hz vs 30fps GTA VI): ~50% of 1Hz samples land on a duplicate 30fps video frame
+        # (rawFrameDiff=0.04..0.47) while actually driving at full speed (motionEma>=3.5 or 2s minimapDiff>=3.0)!
+        # Therefore:
+        #   - Any real translation signal (minimapDiff>=3.0 OR motionEma>=3.5 OR rawFrameDiff>=3.2) immediately resets
+        #     the burnout pin counter to 0.0 (ZERO false penalties on 30fps-in-54Hz active driving!).
+        #   - Require >= 4.0s continuous burnout-pin ticks (r2>=0.35, rawFrameDiff<2.2, motion<3.5, minimapDiff<3.0)
+        #     before blocking driving B(t), and >= 8.0s before charging EVERY second honestly into wall_pin T_dead!
         in_burnout_context = (
             is_vehicle_latched
             and (not is_menu_or_map)
@@ -822,8 +828,21 @@ class EpochScoreEngine:
             and (not is_busted_wasted)
             and (not is_idle_cutscene)
         )
-        burnout_pin_tick = has_raw_frame_diff and in_burnout_context and (r2_val >= 0.35) and (raw_frame_diff < 2.2)
+        minimap_clearly_moving = has_odom and (float(minimap_diff) >= 3.0)
+        ema_clearly_moving = motion >= 3.5
+        frame_clearly_moving = has_raw_frame_diff and (raw_frame_diff >= 3.2)
+        burnout_pin_tick = (
+            has_raw_frame_diff
+            and in_burnout_context
+            and (r2_val >= 0.35)
+            and (raw_frame_diff < 2.2)
+            and (not ema_clearly_moving)
+            and (not minimap_clearly_moving)
+        )
         if not in_burnout_context:
+            self._burnout_pin_cont_sec = 0.0
+            self._burnout_pin_clear_sec = 0.0
+        elif minimap_clearly_moving or ema_clearly_moving or frame_clearly_moving:
             self._burnout_pin_cont_sec = 0.0
             self._burnout_pin_clear_sec = 0.0
         elif burnout_pin_tick:
@@ -843,10 +862,6 @@ class EpochScoreEngine:
                         cooldown_sec=20.0,
                         is_incident=True,
                     )
-        elif has_raw_frame_diff and raw_frame_diff >= 3.2:
-            self._burnout_pin_clear_sec += dt
-            if self._burnout_pin_clear_sec >= 1.0:
-                self._burnout_pin_cont_sec = 0.0
         elif r2_val < 0.20 and (not has_raw_frame_diff or raw_frame_diff >= 2.2):
             self._burnout_pin_cont_sec = max(0.0, self._burnout_pin_cont_sec - 0.5 * dt)
             self._burnout_pin_clear_sec = 0.0
@@ -980,7 +995,13 @@ class EpochScoreEngine:
         is_dead_tick = dead_cause_this_tick is not None
         odom_drive_ok = (not has_odom) or (float(minimap_diff) >= 1.2)
         odom_foot_ok = (not has_odom) or (float(minimap_diff) >= 1.0)
-        burnout_drive_blocked = burnout_pin_tick or (self._burnout_pin_cont_sec >= 8.0 and has_raw_frame_diff and raw_frame_diff < 2.2)
+        burnout_drive_blocked = (
+            (self._burnout_pin_cont_sec >= 4.0)
+            and has_raw_frame_diff
+            and (raw_frame_diff < 2.2)
+            and (not ema_clearly_moving)
+            and (not minimap_clearly_moving)
+        )
         if not is_dead_tick and not is_idle_cutscene:
             if is_vehicle_latched and motion >= 0.5 and odom_drive_ok and (not burnout_drive_blocked) and (not is_menu_or_map):
                 drive_gain = 2.0 * _clamp(motion / 3.0, 0.0, 1.5) * dt
@@ -1007,14 +1028,13 @@ class EpochScoreEngine:
                     self.mission_sf_sec += dt
                     self.productive_sec += dt
 
-        # Re-arm steal/ignite/survival caps after >=25s continuous genuine on-foot walking (NEVER re-arms waypoint_set until fresh car_stolen or car_sold!)
+        # Re-arm steal/ignite caps after >=25s continuous genuine on-foot walking (NEVER re-arms waypoint_set or survival_escape until fresh car_stolen or car_sold!)
         if is_on_foot and motion >= 0.4 and (not is_dead_tick):
             self._genuine_on_foot_walk_sec += dt
             if self._genuine_on_foot_walk_sec >= 25.0 and (
                 "car_stolen" in self._cycle_awarded
                 or "ignite_or_seat" in self._cycle_awarded
                 or "waypoint_set" in self._cycle_awarded
-                or self._cycle_survival_count > 0
             ):
                 self._rearm_cycle_milestones(include_waypoint=False)
         else:
@@ -1080,6 +1100,7 @@ class EpochScoreEngine:
         ):
             if self._record_milestone("car_stolen", "Steal Car", 150.0, t_sec, detail="in_vehicle>=4s" if not steal_ret else "fsm_steal_ret", cooldown_sec=25.0):
                 self._cycle_awarded.add("car_stolen")
+                self._cycle_survival_count = 0
                 # Fresh car stolen after an abandoned cycle cleanly re-arms waypoint_set for this new vehicle!
                 if self._need_fresh_steal_for_waypoint:
                     self._cycle_awarded.discard("waypoint_set")
@@ -1137,12 +1158,15 @@ class EpochScoreEngine:
                 self._gps_was_locked = True
                 self._wp_ret_pending_t = -999.0
 
-        # 3d. Survival SF verified escape (+120): max 2x per cycle, >=25s cooldown, requires motion >= 1.5 for >= 2.0s!
+        # 3d. Survival SF verified escape (+120): max 2x per vehicle cycle, >=25s cooldown, requires motion >= 1.5 for >= 2.0s!
+        # Honest swim_to_shore precondition: NEVER credit dry-land swim_to_shore false triggers (must have been in real water within 25s)!
         surv_ret = any(_return_succeeded(tr, SURVIVAL_SF_TOKENS) for tr in new_returns)
         if surv_ret:
             self._last_survival_active_t = t_sec
+        swim_water_ok = (self._last_survival_skill != "swim_to_shore") or ((t_sec - self._last_real_water_t) <= 25.0)
         surv_window_ok = (
             ((t_sec - self._last_survival_active_t) <= 12.0)
+            and swim_water_ok
             and motion >= 1.5
             and (not is_dead_tick)
             and (not burnout_drive_blocked)
@@ -2729,9 +2753,10 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         )
     assert eng13.gps_driving_sec == 4.0 and eng13.milestone_counts["waypoint_set"] == 1, f"Real minimapGpsConf=0.85 must accrue GPS & award 1 waypoint_set: drv={eng13.gps_driving_sec}, wp={eng13.milestone_counts}"
 
-    # Pit Stop 37 Burnout-Smoke Stationary Wall-Pin Anti-Cheat Audit (15/15):
-    # Pressing throttle (r2>=0.35) against a palm tree with rawFrameDiff<2.2 (even when burnout smoke spoofs egoSpeed=0.18,
-    # motionEma=1.6, and minimapDiff=1.4!) MUST earn ZERO driving B(t) / drivingSec, reset combo, and charge >=8s+ into wall_pin T_dead!
+    # Pit Stop 37/38 Burnout-Smoke Stationary Wall-Pin Anti-Cheat Audit (15/16):
+    # Pressing throttle (r2>=0.35) against a palm tree with rawFrameDiff<2.2, motion<3.5, minimapDiff<3.0
+    # (even when burnout smoke spoofs egoSpeed=0.18, motionEma=1.6, and minimapDiff=1.4!) MUST block driving after
+    # 3s debounce (<=3s total), reset combo, and charge >=12s into wall_pin T_dead over 20s!
     eng14 = EpochScoreEngine(epoch_id=38, duration_sec=60, started_at_iso="2026-12-26T04:15:00+08:00")
     eng14.clean_streak = 2
     eng14.M_combo = 1.5
@@ -2751,11 +2776,12 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             },
             dt_sec=1.0, minimap_diff=1.4,
         )
-    assert eng14.driving_sec == 0.0 and eng14.gps_driving_sec == 0.0, f"Burnout pin must earn 0 drivingSec: drv={eng14.driving_sec}, gps={eng14.gps_driving_sec}"
+    assert eng14.driving_sec <= 3.0 and eng14.gps_driving_sec <= 3.0, f"Burnout pin must block driving after 3s debounce: drv={eng14.driving_sec}, gps={eng14.gps_driving_sec}"
     assert eng14.dead_breakdown_sec["wall_pin"] >= 12.0, f"20s burnout pin must charge >=12s wall_pin T_dead: {eng14.dead_breakdown_sec}"
     assert eng14.M_combo == 1.0, f"Burnout pin must reset combo to 1.0: M={eng14.M_combo}"
     assert any(m.get("kind") == "incident_wall_pin" for m in eng14.milestones), f"Expected burnout incident_wall_pin: {eng14.milestones}"
-    # Verify breaking free cleanly (rawFrameDiff=6.5 >= 3.2 for >= 1s) resumes honest driving accrual immediately!
+    # Verify breaking free cleanly (rawFrameDiff=6.5 >= 3.2) resumes honest driving accrual immediately!
+    drv_before_escape14 = eng14.driving_sec
     b_before_escape14 = eng14.B
     wall_before_escape14 = eng14.dead_breakdown_sec["wall_pin"]
     for sec in range(21, 29):
@@ -2773,8 +2799,76 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             },
             dt_sec=1.0, minimap_diff=4.8,
         )
-    assert eng14.driving_sec == 8.0 and eng14.B > b_before_escape14 + 20.0, f"Clean escape (rawDiff=6.5) must resume honest driving B: drv={eng14.driving_sec}, dB={eng14.B - b_before_escape14}"
+    assert (eng14.driving_sec - drv_before_escape14) == 8.0 and eng14.B > b_before_escape14 + 20.0, f"Clean escape (rawDiff=6.5) must resume honest driving B: drv={eng14.driving_sec - drv_before_escape14}, dB={eng14.B - b_before_escape14}"
     assert eng14.dead_breakdown_sec["wall_pin"] == wall_before_escape14, f"Clean escape must stop wall_pin T_dead: {eng14.dead_breakdown_sec}"
+
+    # Pit Stop 38 30fps-in-54Hz Duplicate-Frame Driving Immunity Audit (16/16):
+    # At 54 Hz sampling on 30 FPS GTA VI, >50% of 1Hz ticks land on duplicate frames (rawFrameDiff=0.04..0.47)
+    # while actively driving (minimapDiff=9.5..15.3 OR motionEma>=3.5 OR alternating rawFrameDiff>=3.2)!
+    # MUST earn 100% honest drivingSec (20/20s) and ZERO false wall_pin T_dead!
+    eng15 = EpochScoreEngine(epoch_id=39, duration_sec=60, started_at_iso="2026-12-26T04:30:00+08:00")
+    sc15 = 1500
+    for sec in range(1, 21):
+        sc15 += 60
+        if sec <= 12:
+            # High-speed driving with 75% duplicate 30fps rawFrameDiff samples (0.04..0.47) & real minimapDiff=10.2!
+            raw_d = 0.11 if (sec % 4 != 0) else 6.4
+            mot = 1.3 if (sec % 3 == 0) else 9.5
+            mm_d = 10.2
+        else:
+            # Slow-speed driving (motion=2.1, minimapDiff=2.2) alternating 1 duplicate (0.11) + 1 real frame (4.4)
+            raw_d = 0.11 if (sec % 2 == 1) else 4.4
+            mot = 2.1
+            mm_d = 2.2
+        eng15.step(
+            {
+                "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+                "s1ActiveStates": ["is_in_vehicle"], "motionEma": mot, "egoSpeed": 0.35,
+                "rawFrameDiff": raw_d, "engineRunning": True, "gpsDetected": True, "minimapGpsConf": 0.85,
+            },
+            {
+                "ok": True, "active": True, "stepCount": sc15,
+                "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"],
+                "lastTag": "pos:corridor_sf_drive", "lastAction": {"r2": 0.58, "l2": 0.0},
+            },
+            dt_sec=1.0, minimap_diff=mm_d,
+        )
+    assert eng15.driving_sec == 20.0, f"30fps-in-54Hz active driving must earn 20/20s honest drivingSec: drv={eng15.driving_sec}"
+    assert eng15.dead_breakdown_sec["wall_pin"] == 0.0, f"30fps-in-54Hz active driving must incur 0.0s wall_pin: {eng15.dead_breakdown_sec}"
+
+    # Pit Stop 39 Dry-Land Swim Farming & On-Foot Survival Re-Arm Audit (17/17):
+    # Dry-land swim_to_shore_sf false trigger (never actually in_water) MUST award 0 survival_escape,
+    # AND on-foot walking >=25s MUST NEVER re-arm _cycle_survival_count without a fresh car_stolen/car_sold!
+    eng16 = EpochScoreEngine(epoch_id=40, duration_sec=120, started_at_iso="2026-12-26T04:45:00+08:00")
+    sc16 = 1600
+    for sec in range(1, 61):
+        sc16 += 60
+        is_swim_call = (sec % 10 in (1, 2, 3))
+        eng16.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 2.2, "waterFrac": 0.0},
+            {"ok": True, "active": True, "stepCount": sc16, "activeCallStack": ["main_loop", "swim_to_shore_sf" if is_swim_call else "steal_and_sell_car"], "lastTag": "pos:swim_to_shore" if is_swim_call else "pos:search"},
+            dt_sec=1.0, minimap_diff=1.5,
+        )
+    assert eng16.milestone_counts["survival_escape"] == 0, f"Dry-land swim_to_shore must award 0 survival_escape: {eng16.milestone_counts}"
+    # Now real water immersion (3s) -> genuine swim_to_shore escape onto shore (3s) -> earns exactly 1 honest survival_escape!
+    for sec in range(61, 67):
+        sc16 += 60
+        in_w = (sec <= 63)
+        eng16.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_water" if in_w else "on_foot", "s1ActiveStates": ["is_in_water" if in_w else "is_on_foot"], "motionEma": 2.0, "waterFrac": 0.85 if in_w else 0.0},
+            {"ok": True, "active": True, "stepCount": sc16, "activeCallStack": ["main_loop", "swim_to_shore_sf"], "lastTag": "pos:swim_to_shore"},
+            dt_sec=1.0, minimap_diff=1.5,
+        )
+    assert eng16.milestone_counts["survival_escape"] == 1, f"Real water -> shore escape must earn 1 survival_escape: {eng16.milestone_counts}"
+    # 30s on-foot walk must NOT reset _cycle_survival_count!
+    for sec in range(67, 97):
+        sc16 += 60
+        eng16.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.4, "waterFrac": 0.0},
+            {"ok": True, "active": True, "stepCount": sc16, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:search"},
+            dt_sec=1.0, minimap_diff=1.5,
+        )
+    assert eng16._cycle_survival_count == 1, f"On-foot walking alone must NOT reset _cycle_survival_count: {eng16._cycle_survival_count}"
 
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)

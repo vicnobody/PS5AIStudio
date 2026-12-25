@@ -686,6 +686,19 @@
     if (!c.allowOnFoot && ctx.obs && ctx.obs.s1 === "on_foot") {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
     }
+    // Pit Stop 43 (#652 Fix B — c08 t=53s Map opening while swimming under dark bridge):
+    // NEVER open Pause/Map while in water (`s1 === "in_water"`, `is_in_water`, or `isInWaterNow(obs, ctx)` / `潛水 R1`)!
+    const S_wp = globalThis.__FSM_SURVIVAL_SF__;
+    const inWaterForMap = Boolean(
+      ctx.obs && (
+        ctx.obs.s1 === "in_water" ||
+        (Array.isArray(ctx.obs.s1ActiveStates) && ctx.obs.s1ActiveStates.indexOf("is_in_water") >= 0) ||
+        (S_wp && typeof S_wp.isInWaterNow === "function" && S_wp.isInWaterNow(ctx.obs, ctx))
+      )
+    );
+    if (inWaterForMap) {
+      return { ok: false, reason: "skipped_in_water_not_in_vehicle", skipped: true, elapsed: 0 };
+    }
     if (!c.force && hasActiveGpsRoute(ctx.obs, c.gpsAlreadyActiveConf !== undefined ? checkConf : 0.35)) {
       return { ok: true, reason: "gps_already_active", skipped: true, verifiedGps: true, elapsed: 0 };
     }
@@ -1598,6 +1611,7 @@
     let waypointFailCooldownSec = 0;
     let consecutiveApproachTimeouts = 0;
     let consecutiveStealFails = 0;
+    let failedWalkawayCount = 0;
     let suppressFlankingNext = false;
     let onFootNoVehicleSec = 0;
     let courtyardBreakouts = 0;
@@ -1648,6 +1662,25 @@
           summary.payNSprayMarked = false;
         }
 
+        // Epoch 39 Mid-Run Hotfix #1 (live_t2m.jpg & live_t5m.jpg): Auto-dismiss accidental on-foot `返回 ○`
+        // (`望尻` collectible scanner / smartphone overlay) using K6-clean `dismiss_phone` circle tap!
+        if (!globalShadow && ctx.obs && ctx.obs.s1 === "on_foot" && typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, ctx.obs)) {
+          let dtP = 0;
+          let pticks = 0;
+          while ((dtP < 0.16 || pticks < 3) && pticks < 9 && ctx.obs && ctx.obs.s1 === "on_foot") {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:dismiss_onfoot_back_circle" };
+            dtP += stepDt(ctx.obs);
+            pticks++;
+          }
+          let wtP = 0;
+          while (wtP < 0.35 && ctx.obs && ctx.obs.s1 === "on_foot") {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:dismiss_onfoot_back_wait" };
+            wtP += stepDt(ctx.obs);
+          }
+        }
+
         // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf) before any mission stage
         const S = globalThis.__FSM_SURVIVAL_SF__;
         if (!globalShadow && c.disableSurvivalReflex !== true && S && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
@@ -1688,6 +1721,7 @@
           summary.alreadyInVehicle = true;
           consecutiveApproachTimeouts = 0;
           consecutiveStealFails = 0;
+          failedWalkawayCount = 0;
           suppressFlankingNext = false;
           onFootNoVehicleSec = 0;
           if (!globalShadow && !ctx.obs.engineRunning && isTopdownHotwireActive(ctx)) {
@@ -2227,6 +2261,7 @@
                 summary.stolen = true;
                 stoleThisCycle = true;
                 consecutiveStealFails = 0;
+                failedWalkawayCount = 0;
                 suppressFlankingNext = false;
                 onFootNoVehicleSec = 0;
                 if (stealRes && stealRes.ok) causalVehicleLatched = true;
@@ -2275,6 +2310,7 @@
                 }
                 if (consecutiveStealFails >= 2) {
                   suppressFlankingNext = true;
+                  failedWalkawayCount++;
                   const walkSign = (consecutiveStealFails % 2 === 0) ? 1.0 : -1.0;
                   let bo = 0;
                   while (bo < 1.8 && ctx.obs.s1 === "on_foot") {
@@ -2293,11 +2329,16 @@
                     summary.lastCarSpotReason = null;
                     summary.lastNearDoorReason = null;
                   }
+                  // Pit Stop 40 (#640 Fix B — c02..c05 jammed plaza car loop):
+                  // When walkaway fires >= 2 times without a successful drive, escalate road-seeking sprint from 5.0s -> 10.0s
+                  // (`ly = -1.0`, `cross`, strictly toward `maxRoad9`) so Jason leaves the jammed plaza car 25m behind!
+                  const escalatedWalkaway = failedWalkawayCount >= 2;
+                  const walkawayDurSec = escalatedWalkaway ? 10.0 : 5.0;
                   let wa = 0;
-                  while (wa < 5.0 && ctx.obs.s1 === "on_foot") {
+                  while (wa < walkawayDurSec && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
-                    // Pit Stop 21 + Pit Stop 30 (#585 c04/c06/c07 phantom cardboard-cart/wall escape):
-                    // 5.0s K6-clean corridor sprint (`cross`) steering strictly toward maxRoadScore (away from walls/hoods)!
+                    // Pit Stop 21 + Pit Stop 30 (#585) + Pit Stop 40 (#640):
+                    // 5.0s (or escalated 10.0s) K6-clean corridor sprint (`cross`) steering strictly toward maxRoadScore!
                     const d9w = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
                       ? ctx.obs.corridorDepth9
                       : null;
@@ -2309,7 +2350,7 @@
                       : [0.85, 0.85, 0.85];
                     let sprintLx = 0.75 * walkSign;
                     let sprintRx = 0.45 * walkSign;
-                    let sprintLy = -0.95;
+                    let sprintLy = escalatedWalkaway ? -1.0 : -0.95;
                     if (d9w) {
                       let bestSc = -1;
                       let bestBi = 4;
@@ -2470,7 +2511,14 @@
         };
         let waypointAttemptsInVeh = 0;
         let atlasFailedInVeh = false;
-        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && ctx.obs && ctx.obs.s1 === "in_vehicle" && effInVehNow()) {
+        const inWaterBeforeMap = Boolean(
+          ctx.obs && (
+            ctx.obs.s1 === "in_water" ||
+            (Array.isArray(ctx.obs.s1ActiveStates) && ctx.obs.s1ActiveStates.indexOf("is_in_water") >= 0) ||
+            (globalThis.__FSM_SURVIVAL_SF__ && typeof globalThis.__FSM_SURVIVAL_SF__.isInWaterNow === "function" && globalThis.__FSM_SURVIVAL_SF__.isInWaterNow(ctx.obs, ctx))
+          )
+        );
+        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && ctx.obs && ctx.obs.s1 === "in_vehicle" && effInVehNow()) {
           if (hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf)) {
             summary.payNSprayMarked = true;
             summary.payNSpraySkippedAlreadyActive = true;
@@ -2503,6 +2551,8 @@
         let failedIgnitionAttempts = 0;
         let consecutiveFrozenSlices = 0;
         let consecutiveTrappedSlices = 0;
+        let gpsLockedFailedRevTotal = 0;
+        let gpsLockedZeroProgressSec = 0;
         let noGpsSlicesInVeh = 0;
         let noGpsReversesInVeh = 0;
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
@@ -2587,6 +2637,8 @@
             failedIgnitionAttempts = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
+            gpsLockedFailedRevTotal = 0;
+            gpsLockedZeroProgressSec = 0;
             noGpsSlicesInVeh = 0;
             noGpsReversesInVeh = 0;
             waypointAttemptsInVeh = 0;
@@ -2677,7 +2729,8 @@
             !prevSliceHadStrongGps &&
             waypointFailCooldownSec <= 0 &&
             waypointAttemptsInVeh < 5 &&
-            ctx.obs.s1 === "in_vehicle"
+            ctx.obs.s1 === "in_vehicle" &&
+            !(globalThis.__FSM_SURVIVAL_SF__ && typeof globalThis.__FSM_SURVIVAL_SF__.isInWaterNow === "function" && globalThis.__FSM_SURVIVAL_SF__.isInWaterNow(ctx.obs, ctx))
           ) {
             cycleYielded = true;
             waypointAttemptsInVeh++;
@@ -2731,12 +2784,36 @@
             sustainedDriveSlice < 4.5 &&
             (revCountSlice >= 2 || sliceLowRatio >= 0.55)
           );
+          // Pit Stop 39 (#635 c07 0.39 mi white Escalade premature abandon):
+          // Whenever we have a healthy GPS-locked vehicle (`hasRealGps || summary.payNSprayMarked || prevSliceHadStrongGps`,
+          // not in water, ignition working), require `>= 5` consecutive failed reverses OR `>= 28s` zero-progress before
+          // abandoning — never bail out of a GPS-locked SUV after a brief ~8.5s bumper rub against a box truck!
+          const gpsLockedHealthyCar = Boolean(
+            (hasRealGps(ctx.obs, 0.35) || summary.payNSprayMarked || prevSliceHadStrongGps) &&
+            ctx.obs.s1 !== "in_water" &&
+            failedIgnitionAttempts < 3
+          );
           if (driveRes && driveRes.reason === "vehicle_trapped_zero_motion") {
             consecutiveTrappedSlices = Math.max(consecutiveTrappedSlices, 2);
+            gpsLockedZeroProgressSec += Math.max(sliceElapsedNow, 12.0);
           } else if (isTrappedHighCenteredSlice) {
-            consecutiveTrappedSlices += (revCountSlice >= 3 && sustainedDriveSlice < 2.0 ? 2 : 1);
+            gpsLockedFailedRevTotal += revCountSlice;
+            gpsLockedZeroProgressSec += sliceElapsedNow;
+            if (!gpsLockedHealthyCar) {
+              consecutiveTrappedSlices += (revCountSlice >= 3 && sustainedDriveSlice < 2.0 ? 2 : 1);
+            } else if (gpsLockedFailedRevTotal >= 5 || gpsLockedZeroProgressSec >= 28.0) {
+              consecutiveTrappedSlices = 2;
+            }
           } else if (driveRes && driveRes.reason === "slice_complete" && revCountSlice === 0 && (sliceLowRatio < 0.35 || sustainedDriveSlice >= 4.5)) {
             consecutiveTrappedSlices = 0;
+            gpsLockedFailedRevTotal = 0;
+            gpsLockedZeroProgressSec = 0;
+          } else if (gpsLockedHealthyCar && revCountSlice > 0 && sustainedDriveSlice < 4.5) {
+            gpsLockedFailedRevTotal += revCountSlice;
+            gpsLockedZeroProgressSec += sliceElapsedNow;
+            if (gpsLockedFailedRevTotal >= 5 || gpsLockedZeroProgressSec >= 28.0) {
+              consecutiveTrappedSlices = 2;
+            }
           }
           if (driveRes && driveRes.hotwireRingFailed) {
             failedIgnitionAttempts++;
@@ -2891,28 +2968,43 @@
                   }
                   continue;
                 }
+                if (ctx.obs && ctx.obs.s1 === "in_water") break;
                 let awaySteer = Number(hood[2]) >= Number(hood[0]) ? 0.55 : -0.55;
+                let walkLyAb = -1.0;
+                let walkBtnsAb = ["cross"];
                 if (d9) {
                   let bestScore = -1;
                   let bestIdx = 4;
+                  let maxRWalk = 0;
                   for (let bi = 0; bi < 9; bi++) {
                     const dVal = Number(d9[bi]) || 0;
                     const rVal = r9 ? (Number(r9[bi]) || 0) : 0;
-                    // Pit Stop 25 (#562): Road-First Anti-Waterfront Walkaway (`3.0*R + 0.5*D` when `D >= 0.30`)!
+                    if (rVal > maxRWalk) maxRWalk = rVal;
+                    // Pit Stop 25 (#562) + Pit Stop 39 (#635): Road-First Anti-Waterfront Walkaway (`3.0*R + 0.5*D` when `D >= 0.30`)!
                     const sc = dVal >= 0.30 ? (3.0 * rVal + 0.5 * dVal) : (dVal * 0.25);
                     if (sc > bestScore) { bestScore = sc; bestIdx = bi; }
                   }
                   awaySteer = Math.max(-0.85, Math.min(0.85, (bestIdx - 4) * 0.22));
+                  // Waterfront embankment cliff guard: if zero road visible (`maxRWalk < 0.08`) & wide-open water ahead (`uC >= 0.72`),
+                  // back-turn away from the river instead of sprinting straight off the embankment!
+                  if (r9 && maxRWalk < 0.08 && Number(hood[1]) >= 0.72) {
+                    const turnSignW = Number(hood[2]) >= Number(hood[0]) ? 1.0 : -1.0;
+                    awaySteer = 0.75 * turnSignW;
+                    walkLyAb = 0.65;
+                    walkBtnsAb = [];
+                  }
                 }
-                const camRx = Math.max(-0.45, Math.min(0.45, awaySteer * 0.50));
+                const camRx = walkLyAb > 0
+                  ? (awaySteer >= 0 ? 0.45 : -0.45)
+                  : Math.max(-0.45, Math.min(0.45, awaySteer * 0.50));
                 yield {
                   lx: Number(awaySteer.toFixed(3)),
-                  ly: -1.0,
+                  ly: walkLyAb,
                   rx: Number(camRx.toFixed(3)),
                   ry: 0,
                   r2: 0,
                   l2: 0,
-                  buttons: ["cross"],
+                  buttons: walkBtnsAb,
                   stage: "on_foot",
                   tag: "pos:abandon_stubborn_car_walk",
                 };
@@ -2929,6 +3021,8 @@
             failedIgnitionAttempts = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
+            gpsLockedFailedRevTotal = 0;
+            gpsLockedZeroProgressSec = 0;
             noGpsSlicesInVeh = 0;
             noGpsReversesInVeh = 0;
             waypointAttemptsInVeh = 0;

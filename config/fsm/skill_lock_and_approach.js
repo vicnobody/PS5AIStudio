@@ -711,6 +711,16 @@
           stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
         };
       }
+      // Pit Stop 38 (#628): Never lock onto passing sailboats/jet-skis while swimming in water!
+      const S_wat = globalThis.__FSM_SURVIVAL_SF__;
+      if (S_wat && typeof S_wat.isInWaterNow === "function" && S_wat.isInWaterNow(obs, ctx)) {
+        return {
+          ok: false,
+          reason: "interrupt_in_water",
+          finalVehBox: track.lastBox,
+          stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+        };
+      }
       if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning)) {
         return {
           ok: true,

@@ -110,7 +110,7 @@
     gateBase: 1.0,
     brightCoreTarget: 0.5,
     brightCoreThreshold: 0.7200000286102295,
-    matchThreshold: 0.58,
+    matchThreshold: 0.66,
     lockThreshold: 0.8,
     weakThreshold: 0.58,
     patchSize: 12,
@@ -145,9 +145,9 @@
     gateBase: 1.0,
     brightCoreTarget: 0.04,
     brightCoreThreshold: 0.7200000286102295,
-    matchThreshold: 0.55,
-    lockThreshold: 0.65,
-    weakThreshold: 0.48,
+    matchThreshold: 0.68,
+    lockThreshold: 0.78,
+    weakThreshold: 0.58,
     patchSize: 12,
     peakNorm: [0.9328, 0.9597],
     weights: { patchNCC: 1.0, brightCore: 0.0, chromaTint: 0.0, radialContrast: 0.0 },
@@ -181,7 +181,7 @@
     gateBase: 1.0,
     brightCoreTarget: 0.5,
     brightCoreThreshold: 0.7200000286102295,
-    matchThreshold: 0.58,
+    matchThreshold: 0.66,
     lockThreshold: 0.8,
     weakThreshold: 0.58,
     patchSize: 12,
@@ -212,7 +212,7 @@
     roi: [0.025, 0.775, 0.215, 0.925],
     defaultRoi: [0.025, 0.775, 0.215, 0.925],
     gateBase: 1.0,
-    matchThreshold: 0.65,
+    matchThreshold: 0.72,
     weights: { chromaTint: 1.0, patchNCC: 0.0, brightCore: 0.0, radialContrast: 0.0 },
     chromaTint: {
       minLuma: 0.12,
@@ -239,6 +239,10 @@
   let wantedCvLastStep = -1;
   let wantedFlashHoldSec = 0;
   let wantedFlashLastStep = -1;
+  let foliageFalseWaterCooldownSec = 0;
+  let foliageCooldownLastStep = -1;
+  let rawInWaterHoldSec = 0;
+  let rawInWaterLastStep = -1;
 
   function matchWantedStarCv(obs, ctx) {
     if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
@@ -272,12 +276,46 @@
     if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
     const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
     if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_vehicle") return 0.0;
+    // Epoch 39 Mid-Run Hotfix #1 + Pit Stop 44 (#657 c04_20s.jpg `換座位 ✛` false-match):
+    // Bottom-right prompts (`返回 ○` & `換座位 ✛` passenger seat under tree, empirical `swim_day=0.6004` vs genuine
+    // `潛水 R1` `0.7879..0.8409`) occupy the exact bottom-right ROI! When `s1 !== "in_water"`:
+    //   1) Veto if `PHONE_BACK_CIRCLE_SIG` (`返回 ○`) matches,
+    //   2) Veto if a vehicle is visibly present (`vehFrac >= 0.12`),
+    //   3) Tightened threshold (`0.68`/`0.66`) rejects `換座位 ✛` (`0.6004`), and dry-road `maxRoad9 >= 0.15`
+    //      vetoes sub-lock scores (`< 0.82`) while preserving ultra-high `>= 0.82` canal seawall `潛水 R1` locks!
+    if (s1 !== "in_water") {
+      if (typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, obs)) {
+        return 0.0;
+      }
+      if ((Number(obs && obs.vehFrac) || 0) >= 0.12) {
+        return 0.0;
+      }
+    }
     let sc = 0.0;
     try {
       const scDay = Number(ctx.cv.match(SWIM_DIVE_R1_PROMPT_SIG.roi, SWIM_DIVE_R1_PROMPT_SIG)) || 0.0;
       const scDark = Number(ctx.cv.match(SWIM_DIVE_R1_DARK_SIG.roi, SWIM_DIVE_R1_DARK_SIG)) || 0.0;
-      sc = Math.max(scDay, scDark);
-      if (sc < SWIM_DIVE_R1_PROMPT_SIG.matchThreshold) return sc;
+      const dayHit = scDay >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold ? scDay : 0.0;
+      const darkHit = scDark >= SWIM_DIVE_R1_DARK_SIG.matchThreshold ? scDark : 0.0;
+      sc = Math.max(dayHit, darkHit);
+      if (sc <= 0.0) return 0.0;
+      if (s1 !== "in_water" && sc < 0.82) {
+        let maxR9 = Number(obs && obs.roadFrac) || 0.0;
+        if (Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+          let nonDef = false;
+          for (let ri = 0; ri < 9; ri++) {
+            const rv = Number(obs.corridorRoad9[ri]);
+            if (Number.isFinite(rv) && Math.abs(rv - 0.50) > 1e-6) nonDef = true;
+          }
+          if (nonDef) {
+            for (let ri = 0; ri < 9; ri++) {
+              const rv = Number(obs.corridorRoad9[ri]);
+              if (Number.isFinite(rv) && rv > maxR9) maxR9 = rv;
+            }
+          }
+        }
+        if (maxR9 >= 0.15) return 0.0;
+      }
       const probe = Number(ctx.cv.match(WANTED_BLIND_PROBE_SIG.roi, WANTED_BLIND_PROBE_SIG)) || 0.0;
       if (probe >= sc - 0.08 && probe >= 0.35) return 0.0;
     } catch (_) {
@@ -299,13 +337,10 @@
       wantedFlashHoldSec = 3.5;
       return true;
     }
-    // Pit Stop 13b (#498 2): Active gunfire / cop threat (`s1==="in_combat"` or `is_in_combat`) WHILE SEATED IN VEHICLE
-    // -> trigger evade_police_sf immediately so we floor it out of danger instead of sitting still for arrest/gunfire!
-    const inVehThreat = obs.s1 === "in_vehicle" || (Number(obs.vehFrac) >= 0.14 && Number(obs.lowerCenterVehFrac) >= 0.30);
-    if (inVehThreat && (obs.s1 === "in_combat" || hasActiveState(obs, "is_in_combat"))) {
-      wantedFlashHoldSec = 3.5;
-      return true;
-    }
+    // Pit Stop 42 (#648 Epoch 42 c03..c06 0-star false evade_police_drive):
+    // NEVER let `s1 === "in_combat"` / `is_in_combat` traffic sideswipes (0★!) hijack active Mint-Cyan GPS
+    // or clean driving into `evade_police_drive`! Genuine police pursuit ALWAYS sets `is_wanted` OR triggers
+    // `WANTED_RED_MINIMAP_SIG` (>= 0.72, empirical POS=1.000 vs clean highway MAX=0.439) for >= 3 consecutive ticks!
     if (ctx) {
       const dualSc = matchWantedStarCv(obs, ctx);
       const isNewTick = !Number.isFinite(stepNum) || stepNum !== wantedCvLastStep;
@@ -334,8 +369,17 @@
     return wantedFlashHoldSec > 0;
   }
 
-  function isInWaterNow(obs, ctx) {
+  function isInWaterNow(obs, ctx, opts) {
     if (!obs || typeof obs !== "object") return false;
+    const alreadyInSwim = Boolean(opts && opts.alreadyInSwim);
+    const stepNumW = ctx ? Number(ctx.stepCount) : NaN;
+    const isNewStepW = !Number.isFinite(stepNumW) || stepNumW !== foliageCooldownLastStep;
+    if (isNewStepW) {
+      if (Number.isFinite(stepNumW)) foliageCooldownLastStep = stepNumW;
+      if (foliageFalseWaterCooldownSec > 0) {
+        foliageFalseWaterCooldownSec = Math.max(0, foliageFalseWaterCooldownSec - safeDt(obs));
+      }
+    }
     const s1 = String(obs.s1 || obs.s1State || "");
     // Epoch 14+15 Mid-Run Hotfix: Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.45`, 0% water/pool FP!)
     // OR our own car filling lower-center (`vehFrac >= 0.14 && lowerCenterVehFrac >= 0.35`) PROVES we are seated
@@ -343,11 +387,59 @@
     if ((Number(obs.minimapGpsConf) || 0) >= 0.45) return false;
     if (s1 !== "in_water" && Number(obs.vehFrac) >= 0.14 && Number(obs.lowerCenterVehFrac) >= 0.35) return false;
     const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
-    if (divePromptSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold) return true;
-    if (s1 === "in_water") return true;
+    if (divePromptSc >= SWIM_DIVE_R1_DARK_SIG.matchThreshold) {
+      foliageFalseWaterCooldownSec = 0;
+      rawInWaterHoldSec = 4.0;
+      return true;
+    }
+    // Pit Stop 40 (#640 c06_60s.jpg dark-palm-bush false `s1="in_water"`):
+    // During the 15s cooldown after aborting a zero-`潛水 R1` palm-bush false swim, ignore raw `s1="in_water"`!
+    if (foliageFalseWaterCooldownSec > 0) {
+      rawInWaterHoldSec = 0;
+      return false;
+    }
     const drivingOnVisibleAsphalt = s1 === "in_vehicle" && Number(obs.roadFrac) >= 0.20;
-    if (!drivingOnVisibleAsphalt && hasActiveState(obs, "is_in_water")) return true;
-    return false;
+    const rawWaterFrame = (s1 === "in_water") || (!drivingOnVisibleAsphalt && hasActiveState(obs, "is_in_water"));
+    if (!rawWaterFrame) {
+      if (!alreadyInSwim) rawInWaterHoldSec = 0;
+      return false;
+    }
+    if (alreadyInSwim) return true;
+    // Pit Stop 41 (#644 Fix B — c01_20s.jpg reflective green skyscraper glass & palm-bush false `s1="in_water"`):
+    // Without genuine `潛水 R1` CV match, require BOTH:
+    //   1) ZERO visible street asphalt (`maxRoad9 < 0.03`), AND
+    //   2) In live CV environments (`ctx.cv.match` active), continuous `s1 === "in_water"` for >= 4.0s!
+    let maxRoad9W = 0.0;
+    if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+      let nonDefaultRoad9 = false;
+      for (let ri = 0; ri < 9; ri++) {
+        const rv = Number(obs.corridorRoad9[ri]);
+        if (Number.isFinite(rv) && Math.abs(rv - 0.50) > 1e-6) nonDefaultRoad9 = true;
+      }
+      if (nonDefaultRoad9) {
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(obs.corridorRoad9[ri]);
+          if (Number.isFinite(rv) && rv > maxRoad9W) maxRoad9W = rv;
+        }
+      }
+    }
+    if (Number.isFinite(Number(obs.roadFrac)) && Number(obs.roadFrac) > maxRoad9W) {
+      maxRoad9W = Number(obs.roadFrac);
+    }
+    if (maxRoad9W >= 0.03) {
+      rawInWaterHoldSec = 0;
+      return false;
+    }
+    const hasLiveCvW = Boolean(ctx && ctx.cv && typeof ctx.cv.match === "function");
+    if (hasLiveCvW) {
+      const isNewRawWaterStep = !Number.isFinite(stepNumW) || stepNumW !== rawInWaterLastStep;
+      if (isNewRawWaterStep) {
+        if (Number.isFinite(stepNumW)) rawInWaterLastStep = stepNumW;
+        rawInWaterHoldSec += safeDt(obs);
+      }
+      return (rawInWaterHoldSec + 1e-6) >= 4.0;
+    }
+    return true;
   }
 
   function detectSurvivalInterrupt(obs, ctx) {
@@ -474,6 +566,8 @@
     let elapsed = 0;
     let clearSec = 0;
     let pinnedSec = 0;
+    let evadeBurnoutPinSec = 0;
+    let evadeMoveGraceSec = 0;
     let reverseLeftSec = 0;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
@@ -711,13 +805,30 @@
           lx = clamp(lx, -hsCap, hsCap);
         }
 
-        // Detect roadblock / cruiser pin: low motion (< pinnedMotionMax) OR low V3.3 egoSpeed (< 0.12 even with siren motion=1.44!)
+        // Detect roadblock / cruiser pin: low motion (< pinnedMotionMax), low V3.3 egoSpeed (< 0.12 even with siren motion=1.44!),
+        // OR Pit Stop 41 Bonus (Epoch 41 live_t7m35s.jpg -> 死亡 Jersey-barrier burnout pin):
+        // smoke-proof 30fps-in-54Hz-safe `evadeBurnoutPinSec` (`rawDiff < 2.2 && motion < 4.5` at `r2 >= 0.35`, reset with 0.65s grace
+        // on any single moving frame `rawDiff >= 3.2 || motion >= 5.5` -> fires L2=0.95 reverse at 2.2s even if wheelspin spoofs egoSpeed=0.43!).
+        const hasRawDiffFieldEv = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+        if (hasRawDiffFieldEv && (rawDiff >= 3.2 || motion >= 5.5)) {
+          evadeBurnoutPinSec = 0;
+          evadeMoveGraceSec = 0.65;
+        } else if (evadeMoveGraceSec > 0) {
+          evadeMoveGraceSec = Math.max(0, evadeMoveGraceSec - dt);
+        }
+        if (hasRawDiffFieldEv && r2 >= 0.35 && l2 < 0.20 && rawDiff < 2.2 && motion < 4.5 && evadeMoveGraceSec <= 0 && reverseCooldownSec <= 0) {
+          evadeBurnoutPinSec += dt;
+        } else if (r2 < 0.35 || l2 >= 0.20 || reverseCooldownSec > 0) {
+          evadeBurnoutPinSec = 0;
+        }
         const lowEgoPin = hasEgoFieldEv && egoSpeed < 0.12 && motion < 2.8;
         const effPinnedTriggerSec = lowEgoPin ? Math.min(p.pinnedTriggerSec, 1.2) : p.pinnedTriggerSec;
-        if (r2 >= 0.30 && l2 < 0.20 && (motion < p.pinnedMotionMax || lowEgoPin) && reverseCooldownSec <= 0) {
-          pinnedSec += dt;
-          if (pinnedSec >= effPinnedTriggerSec) {
+        const burnoutTriggeredEv = (evadeBurnoutPinSec + 1e-6) >= 2.2;
+        if (r2 >= 0.30 && l2 < 0.20 && (motion < p.pinnedMotionMax || lowEgoPin || burnoutTriggeredEv) && reverseCooldownSec <= 0) {
+          if (motion < p.pinnedMotionMax || lowEgoPin) pinnedSec += dt;
+          if (pinnedSec >= effPinnedTriggerSec || burnoutTriggeredEv) {
             pinnedSec = 0;
+            evadeBurnoutPinSec = 0;
             reverseCount++;
             reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
               ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
@@ -754,11 +865,28 @@
           tag: tag,
         };
       } else {
-        // On-foot evasion: sprint along deepest corridor & break line-of-sight (strictly K6 on_foot masked!)
+        // On-foot evasion: Pit Stop 38 (#628 Fix A — c06 Biscayne Bay seawall plunge):
+        // Use road-first steering (`3.0 * R + 0.5 * D` whenever `D[i] >= 0.30` and any road `R[i] >= 0.12` is visible)
+        // so `evade_police_sprint` sprints down city asphalt instead of leaping over seawalls into open bay water!
         sprintClock += dt;
         const period = Math.max(0.16, p.sprintPulsePeriodSec);
         const sprintTap = (sprintClock % period) < (period * 0.45);
-        const target = pickDeepestEscapeBin(D, R, 0.28, false);
+        let maxROnFoot = 0.0;
+        let bestRoadScore = -1.0;
+        let bestRoadIdx = 4;
+        for (let bi = 0; bi < 9; bi++) {
+          if (R[bi] > maxROnFoot) maxROnFoot = R[bi];
+          if (D[bi] >= 0.30) {
+            const rSc = 3.0 * R[bi] + 0.5 * D[bi];
+            if (rSc > bestRoadScore) {
+              bestRoadScore = rSc;
+              bestRoadIdx = bi;
+            }
+          }
+        }
+        const target = (maxROnFoot >= 0.12 && bestRoadScore > 0.0)
+          ? { idx: bestRoadIdx, xStar: CORRIDOR_X[bestRoadIdx], depth: D[bestRoadIdx], score: bestRoadScore }
+          : pickDeepestEscapeBin(D, R, 0.28, false);
         let lx;
         let ly = -1.0;
         let rx;
@@ -909,6 +1037,11 @@
     let bankCutDir = -1;
     let swimWallPinSec = 0;
     let swimHoodAnchor = null;
+    let noDivePromptSec = 0;
+    let everSawDivePrompt = false;
+    const foliageNoDiveAbortSec = (c.foliageNoDiveAbortSec !== undefined && Number.isFinite(Number(c.foliageNoDiveAbortSec)))
+      ? Math.max(1.0, Number(c.foliageNoDiveAbortSec))
+      : 8.0;
     const scanSign = (Number(c.scanSign) || 1) >= 0 ? 1 : -1;
 
     while (elapsed < maxDurationSec) {
@@ -927,7 +1060,97 @@
         };
       }
 
-      if (!isInWaterNow(obs, ctx)) {
+      // Pit Stop 40 (#640 Fix A — c06_60s.jpg & c07_20s.jpg dark-palm-bush false `s1="in_water"`):
+      // Real water ALWAYS displays the bottom-right `潛水 R1` prompt. If `swim_to_shore_sf` runs >= 8.0s
+      // with ZERO `潛水 R1` hits, Jason is occluded by dark palm fronds on dry land! Immediately abort swim,
+      // back out of the bush (`ly=+0.95` for 1.5s), steer 2.0s toward `maxRoad9`, and apply a 15s cooldown!
+      const diveNowSc = matchSwimDivePromptCv(obs, ctx);
+      if (diveNowSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold) {
+        everSawDivePrompt = true;
+        noDivePromptSec = 0;
+      } else if (!everSawDivePrompt && (s1 === "in_water" || hasActiveState(obs, "is_in_water") || outOfWaterSec < 0.5)) {
+        noDivePromptSec += dt;
+        if (noDivePromptSec >= foliageNoDiveAbortSec) {
+          foliageFalseWaterCooldownSec = 15.0;
+          globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
+          // Epoch 41 Mid-Run Hotfix #1 (live_t2m40s/t3m15s.jpg V-shaped palm-tree planter pocket):
+          // Back out toward the WIDER OPEN DEPTH side (`uL >= uR ? -1 : +1`, NOT into the close teal wall!),
+          // vault low planter lip (`square`), then sprint 3.5s strictly toward deep open exit (`D >= 0.55` gate on R
+          // so close walls misclassified as road `r9=0.38` at `D=0.25..0.39` NEVER pull Jason back into the wall)!
+          const hoodF0 = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : [0.5, 0.5, 0.5];
+          const openSideSign = (Number(hoodF0[0]) || 0) >= (Number(hoodF0[2]) || 0) ? -1.0 : 1.0;
+          let bt = 0;
+          while (bt < 2.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            yield {
+              lx: 0.85 * openSideSign,
+              ly: 1.0,
+              rx: 0.45 * openSideSign,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:foliage_false_water_escape",
+            };
+            const bdt = stepDt(ctx.obs);
+            bt += bdt;
+            elapsed += bdt;
+          }
+          let vt = 0;
+          while (vt < 0.18 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+              buttons: ["square"],
+              stage: "qte_mash_square",
+              tag: "pos:foliage_false_water_escape",
+            };
+            const vdt = stepDt(ctx.obs);
+            vt += vdt;
+            elapsed += vdt;
+          }
+          let rt = 0;
+          while (rt < 3.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            const curO = ctx.obs || {};
+            const r9f = Array.isArray(curO.corridorRoad9) && curO.corridorRoad9.length === 9 ? curO.corridorRoad9 : null;
+            const d9f = Array.isArray(curO.corridorDepth9) && curO.corridorDepth9.length === 9 ? curO.corridorDepth9 : null;
+            let bestBi = 4;
+            let bestSc = -1;
+            if (r9f || d9f) {
+              for (let bi = 0; bi < 9; bi++) {
+                const rv = r9f ? (Number(r9f[bi]) || 0) : 0;
+                const dv = d9f ? (Number(d9f[bi]) || 0.5) : 0.5;
+                // Only add road bonus when bin is genuinely OPEN (`dv >= 0.55`) — never steer into a 0.25m wall!
+                const sc = dv >= 0.55 ? (2.5 * rv + 1.0 * dv) : (dv * 0.6);
+                if (sc > bestSc) { bestSc = sc; bestBi = bi; }
+              }
+            }
+            const xTgt = CORRIDOR_X[bestBi];
+            yield {
+              lx: clamp(xTgt * 0.85, -0.85, 0.85),
+              ly: -1.0,
+              rx: clamp(xTgt * 0.40, -0.42, 0.42),
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: ["cross"],
+              stage: "on_foot",
+              tag: "pos:foliage_false_water_escape",
+            };
+            const rdt = stepDt(ctx.obs);
+            rt += rdt;
+            elapsed += rdt;
+          }
+          return {
+            ok: true,
+            reason: "foliage_false_water_escaped",
+            reachedLand: true,
+            climbsAttempted: climbsAttempted,
+            elapsed: elapsed,
+          };
+        }
+      }
+
+      if (!isInWaterNow(obs, ctx, { alreadyInSwim: true })) {
         outOfWaterSec += dt;
         if (s1 === "in_vehicle" || outOfWaterSec >= p.shoreExitConfirmSec) {
           globalThis.__SWIM_OPEN_WATER_SEC__ = 0;

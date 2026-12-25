@@ -511,6 +511,8 @@
     //     while clear 3D cross-streets (`feas >= 0.36`) elevate nav authority to `>= 0.72`!
     let wNavEff = wNav;
     let syncScore = 1.0;
+    let turnSideFeas = 1.0;
+    let turnSideZeroAsphalt = false;
     if (xNav !== null && Math.abs(xNav) >= 0.28 && (hasRoad9 || hasDepth9)) {
       let feas = 0.0;
       let maxTurnSideR = 0.0;
@@ -525,6 +527,8 @@
         const fj = dj * rj * prox;
         if (fj > feas) feas = fj;
       }
+      turnSideFeas = feas;
+      turnSideZeroAsphalt = Boolean(hasRoad9 && maxTurnSideR < 0.12);
       syncScore = 0.55 * clamp(1.0 - Math.abs(xNav - roadCx) / 1.10, 0.0, 1.0) + 0.45 * clamp(feas, 0.0, 1.0);
       if (feas < 0.32 && syncScore < 0.68) {
         // Pit Stop 13 Fix (Epoch 13 c04 t=30s/45s fence & bush off-road drift):
@@ -549,7 +553,7 @@
         : null;
       const zeroAsphaltTurnSideUrgent = hasRoad9 && maxTurnSideR < 0.12;
       if (minimapConf >= 0.45 && rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.42 && uC >= 0.32 && !zeroAsphaltTurnSideUrgent) {
-        wNavEff = Math.max(wNavEff, 0.65);
+        wNavEff = Math.max(wNavEff, Math.abs(rawSteerUrgent) >= 0.60 ? 0.75 : 0.65);
       }
       if (Boolean(obs.gpsUturnNeeded) && minimapConf >= 0.35) {
         wNavEff = Math.max(wNavEff, 0.80);
@@ -635,8 +639,19 @@
     }
 
     let lx = clamp(xStar * corridorSteerGain, -maxSteer, maxSteer);
+    const rawMinimapSteerForCap = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+      ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+      : null;
+    const urgent90TurnCapRelax = Boolean(
+      minimapConf >= 0.45 &&
+      rawMinimapSteerForCap !== null &&
+      Math.abs(rawMinimapSteerForCap) >= 0.60 &&
+      uC >= 0.32 &&
+      egoSpeed < 0.48
+    );
     if (hasEgoField && egoSpeed > egoHighSpeedThresh && typeof highSpeedCapFn === "function") {
-      const cap = highSpeedCapFn(egoSpeed, egoHighSpeedThresh);
+      const baseCap = highSpeedCapFn(egoSpeed, egoHighSpeedThresh);
+      const cap = urgent90TurnCapRelax ? Math.max(baseCap, 0.72) : baseCap;
       lx = clamp(lx, -cap, cap);
     }
 
@@ -652,22 +667,36 @@
       ? clamp(1.0 - 0.34 * Math.min(Math.abs(xStar), 1.0), 0.55, 0.85)
       : (1.0 - 0.15 * Math.min(Math.abs(xStar), 1.0));
     let r2 = clamp(corridorCruiseR2 * depthSpeedFactor * turnFactor, 0.20, 1.0);
-    // Pit Stop 13b (#498 1b): Safe Speed Cap Off-Road / Near Obstacle (`r2 <= 0.45`) so off-road pole impacts are never lethal!
+    // Pit Stop 13b (#498 1b) + Pit Stop 43 (#652 Fix A): Gentle Grass/Off-Road Recovery Cap (`r2 <= 0.38` during
+    // median road recovery OR while rolling off-road `motion >= 1.2` so vehicles climb cleanly back onto asphalt
+    // without fishtailing; keep `r2 <= 0.45` when stalled off-road `motion < 1.2` so curb climbs & `wallWedge` trigger cleanly!).
     const offRoadNow = (hasRoad9 && maxRoad9 < 0.20) || (Number.isFinite(roadFracVal) && roadFracVal > 0.0 && roadFracVal < 0.20);
-    if (offRoadNow || dChosen < 0.42) {
+    const obsMotionNow = Number(obs.motion) || 0;
+    if (medianRoadRecovery || (offRoadNow && obsMotionNow >= 1.2)) {
+      r2 = Math.min(r2, 0.38);
+    } else if (offRoadNow || dChosen < 0.42) {
       r2 = Math.min(r2, 0.45);
     }
 
-    // Pit Stop 24 (#558) + Pit Stop 32 (#595 Fix A): Sharp-Intersection Apex Grip Control!
-    // Scrubs high entry speed before a 90-deg Mint-Cyan GPS turn (`minimapGpsConf >= 0.45 && |navSteer| >= 0.42`)
-    // via trail-brake (`egoSpeed >= 0.38` -> r2=0, l2=0.28) and mid-speed apex trail-brake + throttle cap
-    // (`0.25 <= egoSpeed < 0.38` -> r2<=0.28, l2=0.25) so the car carves cleanly into narrow Pay 'n' Spray entrances
-    // without overshooting or curb-bouncing, while keeping full low-speed exit/stuck throttle at egoSpeed < 0.25!
+    // Pit Stop 24 (#558) + Pit Stop 32 (#595 Fix A) + Pit Stop 43 (#652 Fix A):
+    // 1) Curving-GPS Anti-Fishtail Speed Cap: when Mint-Cyan GPS is curving (`minimapGpsConf >= 0.45 && |navSteer| >= 0.28`)
+    //    AND `egoSpeed >= 0.35`, cap cruise throttle to `r2 <= 0.46` (stops high-speed oversteer jumps onto medians
+    //    at 0.12 mi & into waterfront canals at 0.20 mi!).
+    // 2) Sharp-Intersection Apex Grip Control (`|navSteer| >= 0.42` with feasible cross-street opening):
+    //    trail-brake (`egoSpeed >= 0.38` -> r2=0, l2=0.28; `0.25 <= egoSpeed < 0.38` -> r2<=0.28, l2=0.25).
     let l2 = 0;
     const rawMinimapSteer = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
       : null;
-    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.42) {
+    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.28 && egoSpeed >= 0.35) {
+      r2 = Math.min(r2, 0.46);
+    }
+    // Pit Stop 42 Bonus (Ep42 live_t7m30s.jpg divided-highway parallel Mint-Cyan strand):
+    // Only apply sharp-intersection apex braking when the turn side actually has a feasible cross-street opening
+    // (`!turnSideZeroAsphalt && turnSideFeas >= 0.25`) so parallel opposite-carriageway GPS strands behind concrete
+    // interstate barriers never continuously drag the brake on a straight highway!
+    const feasibleApexTurn = !turnSideZeroAsphalt && turnSideFeas >= 0.25;
+    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.42 && feasibleApexTurn) {
       if (egoSpeed >= 0.38) {
         r2 = 0.0;
         l2 = 0.28;

@@ -251,6 +251,8 @@
       return false;
     }
   }
+  globalThis.PHONE_BACK_CIRCLE_SIG = PHONE_BACK_CIRCLE_SIG;
+  globalThis.matchPhoneBackCircle = matchPhoneBackCircle;
 
   function detectInCabHotwireRingDuringDrive(ctx, obs) {
     if (!ctx || !obs || obs.s1 === "menu" || obs.s1 === "map") return false;
@@ -374,6 +376,7 @@
     let egoUnstuckSteer = 0.45;
     let unstuckElapsedSec = 0;
     let hoodBlockedPinSec = 0;
+    let trafficImmuneNosePinSec = 0;
     let sidePinAnchor = null;
     let sidePinFrozenSec = 0;
     let unstuckPulloutLeftSec = 0;
@@ -428,7 +431,11 @@
     let sinceWantedSec = 999;
     let sinceOnFootSec = 999;
     let burnoutPinSec = 0;
-    let burnoutClearSec = 0;
+    let burnoutHighDiffGraceSec = 0;
+    let boatOnWaterSec = 0;
+    const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
+      ? Math.max(1.0, Number(c.boatAbandonSec))
+      : 15.0;
     let egoUnstuckRevL2 = 0.85;
     // Epoch 31 Mid-Run Hotfix #1 (c07 6.3x time dilation!): use wall-clock stepDt tracker (up to 0.65s/tick)
     // so slow live PS5 ticks (~634ms clamped to obs.dt=0.10s) never stretch 3s stuck timers to 19s or 20s slices to 132s!
@@ -1218,6 +1225,7 @@
           egoStuckTimer = 0;
           wallWedgeTimer = 0;
           hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
           const inStraightBackPhase = egoUnstuckElapsedSec < STRAIGHT_BACK_SEC;
           act.l2 = egoUnstuckRevL2;
@@ -1248,6 +1256,7 @@
             stuckThrottleSec = 0;
             wallWedgeTimer = 0;
             hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
             // Start committed forward pull-out: Pit Stop 21 (#542 e21_c02_362ft.jpg) — align nose with
             // active Mint-Cyan Pay 'n' Spray GPS when gpsSideClear >= 0.35, else opposite-lock 3-point turn!
             const gpsPullConf = Number(obs.minimapGpsConf) || 0;
@@ -1285,6 +1294,7 @@
           stuckThrottleSec = 0;
           wallWedgeTimer = 0;
           hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
           const inStraightPhaseFallback = unstuckElapsedSec < STRAIGHT_BACK_SEC;
           act.l2 = 0.85;
@@ -1300,6 +1310,7 @@
             unstuckCooldownSec = bumperUnstuckCooldownSec;
             wallWedgeTimer = 0;
             hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
           }
         }
       }
@@ -1518,12 +1529,17 @@
                 uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
               );
               let revDur = egoUnstuckSec;
-              if (repeatStuckStreak === 2) {
+              // Pit Stop 39 (#635): Cycle Phase-2 steer polarity across consecutive retries (`away/left -> opposite -> straight`)
+              // so a minor bumper rub against a box truck never repeats the same wedging angle!
+              const polSlot = ((repeatStuckStreak - 1) % 3);
+              if (polSlot === 1) {
                 revDur = Math.max(egoUnstuckSec, 2.8);
-                revSteer = revSteer >= 0 ? 0.95 : -0.95;
-              } else if (repeatStuckStreak >= 3) {
+                revSteer = everSawGps
+                  ? (lastRevSteerUsed >= 0 ? -0.92 : 0.92)
+                  : (revSteer >= 0 ? 0.95 : -0.95);
+              } else if (polSlot === 2) {
                 revDur = Math.max(egoUnstuckSec, 3.0);
-                revSteer = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
+                revSteer = 0.0;
               }
               unstuckCount++;
               stuckReversesInSlice++;
@@ -1539,6 +1555,7 @@
               egoStuckTimer = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
               stuckThrottleSec = 0;
               // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
               act.l2 = 0.85;
@@ -1583,6 +1600,7 @@
               stuckThrottleSec = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
               // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
               act.l2 = 0.85;
               act.r2 = 0;
@@ -1603,19 +1621,25 @@
         }
       }
 
-      // Pit Stop 37 (#621 c08/c09 3-minute burnout-smoke palm-tree pin):
-      // Tire burnout smoke + pedestrians can spoof egoSpeed=0.18 & jitter upperHoodLCR by +-0.18 while the car
-      // is physically stationary (`rawFrameDiff < 2.2`, avg 0.99 vs >= 4.0 when actually translating!).
-      // Runs OUTSIDE `if (!activeTag)` so it ALSO catches `pos:gps_uturn_turn` pins (`r2=0.38`) and does NOT reset
-      // on `gps_uturn_turn` or brief `s1==="on_foot"` flickers; only resets after >= 0.8s continuous `rawFrameDiff >= 3.2`
-      // or when reverse fires! At >= 4.0s -> immediate 2-phase straight-back reverse (`L2 = 0.90`)!
+      // Pit Stop 37 (#621) + Epoch 38 Mid-Run Hotfix #1 (30fps-in-54Hz duplicate-frame immunity!):
+      // At Zero-Leak 54Hz on a 30fps PS5 game, ~50% of frames are duplicate frames with `rawFrameDiff = 0.07..0.25`
+      // while the alternate frames show real world motion (`rawFrameDiff = 5.5..8.5`, `motion = 4..18`).
+      // Therefore: ANY single tick with `rawFrameDiff >= 3.2` OR `motion >= 5.5` grants a 0.65s movement grace window
+      // and IMMEDIATELY resets `burnoutPinSec = 0`! Only when BOTH `rawFrameDiff < 2.2` AND `motion < 3.5` stay low
+      // continuously for 4.0s (no real 30fps delta >= 3.2 in 4.0s, exact c08 palm-tree burnout pin signature!)
+      // do we trigger 2-phase straight-back `L2 = 0.90` `pos:ego_stuck_rev`!
       const hasRawFrameDiffNow = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
       const rawFrameDiffNow = hasRawFrameDiffNow ? Number(obs.rawFrameDiff) : 99.0;
       const hoodBlockedBurnout = uC < 0.45 || Math.min(uL, uR) < 0.32;
       const allowBurnoutRevNow = Boolean(hoodBlockedBurnout || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSec >= 1.0);
+      if (hasRawFrameDiffNow && (rawFrameDiffNow >= 3.2 || motion >= 5.5)) {
+        burnoutHighDiffGraceSec = 0.65;
+        burnoutPinSec = 0;
+      } else if (burnoutHighDiffGraceSec > 0) {
+        burnoutHighDiffGraceSec = Math.max(0, burnoutHighDiffGraceSec - dt);
+      }
       if (inDrivingContext && egoStuckRecoveryOn && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && egoUnstuckCooldownSec <= 0 && !k3EngineOff) {
-        if (act.r2 >= 0.35 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && allowBurnoutRevNow) {
-          burnoutClearSec = 0;
+        if (burnoutHighDiffGraceSec <= 0 && act.r2 >= 0.35 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && motion < 3.5 && allowBurnoutRevNow) {
           burnoutPinSec += dt;
           if (burnoutPinSec >= 4.0) {
             repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
@@ -1625,12 +1649,14 @@
               uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
             );
             let revDurB = Math.max(egoUnstuckSec, 2.6);
-            if (repeatStuckStreak === 2) {
+            // Pit Stop 39 (#635): Cycle Phase-2 polarity (`away/left -> opposite -> straight`) on burnout-pin retries too!
+            const polSlotB = ((repeatStuckStreak - 1) % 3);
+            if (polSlotB === 1) {
               revDurB = Math.max(revDurB, 2.8);
-              revSteerB = revSteerB >= 0 ? 0.95 : -0.95;
-            } else if (repeatStuckStreak >= 3) {
+              revSteerB = lastRevSteerUsed >= 0 ? -0.92 : 0.92;
+            } else if (polSlotB === 2) {
               revDurB = Math.max(revDurB, 3.0);
-              revSteerB = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
+              revSteerB = 0.0;
             }
             unstuckCount++;
             stuckReversesInSlice++;
@@ -1646,10 +1672,11 @@
             gpsUturnLeftSec = 0;
             gpsUturnRevLeftSec = 0;
             burnoutPinSec = 0;
-            burnoutClearSec = 0;
+            burnoutHighDiffGraceSec = 0;
             egoStuckTimer = 0;
             wallWedgeTimer = 0;
             hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
             stuckThrottleSec = 0;
             // Phase 1 (first 0.85s): pure straight-back reverse (`lx=0, l2=0.90`), then Phase 2 full steer!
             act.l2 = 0.90;
@@ -1658,17 +1685,9 @@
             activeTag = makeTag("ego_stuck_rev", toggles, true);
             emergencyShieldActive = true;
           }
-        } else if (hasRawFrameDiffNow && rawFrameDiffNow >= 3.2) {
-          burnoutClearSec += dt;
-          if (burnoutClearSec >= 0.8) {
-            burnoutPinSec = 0;
-          }
-        } else {
-          burnoutClearSec = 0;
         }
       } else if (egoUnstuckLeftSec > 0 || unstuckLeftSec > 0) {
         burnoutPinSec = 0;
-        burnoutClearSec = 0;
       }
 
       // On-Foot Impostor Guard (#435 Fix b + Pit Stop 6 Sky/Hoodie Punch Fix):
@@ -1684,6 +1703,68 @@
           const rv = Number(obs.corridorRoad9[ri]);
           if (Number.isFinite(rv) && rv > maxRoad9) maxRoad9 = rv;
         }
+      }
+      // Pit Stop 38 (#628 Fix B — c07 40ft sailboat hijack guard):
+      // Sailing a boat/yacht on Biscayne Bay reads `s1 === "on_foot"` + `minimapGpsConf >= 0.35` (or active driving)
+      // with ZERO road pixels (`maxRoad9 < 0.02`)! After >= 15.0s on open water, steer briefly toward shallowest
+      // shoreline bin and tap K6-clean `triangle` (`pos:abandon_boat_for_land`) instead of trying to sail to Pay 'n' Spray!
+      const onWaterCraftNow = Boolean(
+        inDrivingContext &&
+        obs.s1 === "on_foot" &&
+        hasRoadSemSeg &&
+        maxRoad9 < 0.02 &&
+        (gpsActiveNow || (Number(obs.minimapGpsConf) || 0) >= 0.35 || (Number(obs.vehFrac) || 0) >= 0.08)
+      );
+      if (onWaterCraftNow) {
+        boatOnWaterSec += dt;
+        if (boatOnWaterSec >= boatAbandonSec) {
+          boatOnWaterSec = 0;
+          // Brief 1.2s beach steer toward shallowest shore bin (K6-clean driving)
+          let bt = 0;
+          while (bt < 1.2 && elapsed < durationSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            const d9b = Array.isArray(ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length === 9
+              ? ctx.obs.corridorDepth9 : [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8];
+            let shIdx = 4;
+            let shDepth = 2.0;
+            for (let bi = 0; bi < 9; bi++) {
+              const dv = Number(d9b[bi]);
+              if (Number.isFinite(dv) && dv > 0.12 && dv < shDepth) { shDepth = dv; shIdx = bi; }
+            }
+            const shoreLx = Math.max(-0.85, Math.min(0.85, (shIdx - 4) * 0.22));
+            yield { lx: Number(shoreLx.toFixed(3)), ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: makeTag("beach_boat_toward_shore", toggles, true) };
+            const bdt = stepDt(ctx.obs);
+            bt += bdt;
+            elapsed += bdt;
+          }
+          // K6-clean triangle exit off watercraft (`door_prompt_triangle`)
+          let tt = 0;
+          while (tt < 0.30 && elapsed < durationSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: makeTag("abandon_boat_for_land", toggles, true) };
+            const tdt = stepDt(ctx.obs);
+            tt += tdt;
+            elapsed += tdt;
+          }
+          let sw = 0;
+          while (sw < 0.45 && elapsed < durationSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: makeTag("abandon_boat_wait", toggles, true) };
+            const wdt = stepDt(ctx.obs);
+            sw += wdt;
+            elapsed += wdt;
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          return {
+            ok: true,
+            reason: "abandoned_watercraft",
+            s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+            needsHotwire: false,
+            causalVehicleLatched: false,
+            interventions: interventions + 1,
+            elapsed: elapsed,
+          };
+        }
+      } else if (obs.s1 === "in_vehicle" || maxRoad9 >= 0.10) {
+        boatOnWaterSec = 0;
       }
       const noCarOnScreen = hasVehSemSeg &&
         inDrivingContext &&
@@ -1974,6 +2055,35 @@
       } else {
         hoodBlockedPinSec = 0;
       }
+      // Pit Stop 41 (#644 Fix A — c05 68s..76s median palm-trunk nose-pin with passing downtown taxis):
+      // Passing taxis spoof `motion >= 5.5` & jitter `upperHoodLCR`, defeating burnoutPinSec & sideFencePin!
+      // When pressing forward (`act.r2 >= 0.35 && act.l2 < 0.20`) with `egoSpeed < 0.16` AND
+      // (`uC >= 0.70 || Math.max(uL, uC, uR) >= 0.78 || uC < 0.35`) continuously for >= 2.2s
+      // (100% immune to background traffic `motion`!), immediately fire 2-phase `pos:ego_stuck_rev` (L2 = 0.90)!
+      const r4Now = (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9 && Number.isFinite(Number(obs.corridorRoad9[4])))
+        ? Number(obs.corridorRoad9[4])
+        : 0.50;
+      const offRoadOrTrafficMotion = (r4Now < 0.25 || uC < 0.35 || motion >= 4.0);
+      const trafficImmuneNosePinCond = Boolean(
+        !isActiveReverseNow &&
+        !suppressGarageBayReverse &&
+        inDrivingContext &&
+        !k3EngineOff &&
+        egoInfo.isV33Active &&
+        (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven) &&
+        Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
+        act.r2 >= 0.35 &&
+        act.l2 < 0.20 &&
+        egoInfo.egoSpeed < 0.16 &&
+        offRoadOrTrafficMotion &&
+        (uC >= 0.70 || Math.max(uL, uC, uR) >= 0.78 || uC < 0.35)
+      );
+      if (trafficImmuneNosePinCond) {
+        trafficImmuneNosePinSec += dt;
+      } else {
+        trafficImmuneNosePinSec = 0;
+      }
+      const triggeredTrafficImmuneNosePin = (trafficImmuneNosePinSec + 1e-6) >= 2.2;
       // Epoch 17 Mid-Run Hotfix #1: Pre-K2 Zero-Motion Trapped-Vehicle Bailout (12.0s < 30.0s K2_ZERO_MOTION_STOP!)
       // When pressing gas/reverse yields zero motion (<0.25) for >=12.0s (e.g., high-centered shuttle bus under
       // overhead top-down camera reading s1="on_foot" with minimapGpsConf=1.0), exit opt_a_toggle_shield EARLY so
@@ -2063,11 +2173,13 @@
         sidePinFrozenSec = 0;
       }
       const triggeredSideFencePin = (sidePinFrozenSec + 1e-6) >= sidePinNeedSec;
-      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredSideFencePin) {
+      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin) {
         if (wallWedgeCond) wallWedgeTimer += dt;
-        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredSideFencePin) {
+        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin) {
           treeCanopyPinSec = 0;
           hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
+          trafficImmuneNosePinSec = 0;
           sidePinAnchor = null;
           sidePinFrozenSec = 0;
           if (egoStuckRecoveryOn || toggles.bumperUnstuck) {
@@ -2123,9 +2235,14 @@
         wallWedgeTimer = 0;
       }
 
-      // Rule H (V3.3): high-speed steering clamp
+      // Rule H (V3.3): high-speed steering clamp (relaxed to >=0.72 during urgent 90-deg Mint-Cyan GPS intersection turns while trail-braking!)
       if (!emergencyShieldActive && inDrivingContext && egoInfo.hasEgoField && egoInfo.egoSpeed > liveCfg.egoHighSpeedThresh) {
-        const lxCap = capHighSpeedLx(egoInfo.egoSpeed, liveCfg.egoHighSpeedThresh);
+        const urgentNavSteerH = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+          ? Math.abs(Number(obs.minimapNavSteer))
+          : 0.0;
+        const urgent90TurnH = (Number(obs.minimapGpsConf) || 0) >= 0.45 && urgentNavSteerH >= 0.60 && egoInfo.egoSpeed < 0.48 && uC >= 0.32;
+        const rawLxCap = capHighSpeedLx(egoInfo.egoSpeed, liveCfg.egoHighSpeedThresh);
+        const lxCap = urgent90TurnH ? Math.max(rawLxCap, 0.72) : rawLxCap;
         if (Math.abs(act.lx) > lxCap) {
           if (highSpeedSteerClampOn) {
             act.lx = clamp(act.lx, -lxCap, lxCap);
