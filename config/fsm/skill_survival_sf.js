@@ -488,40 +488,69 @@
     return { R: R, hasRoad9: hasRoad9 };
   }
 
-  function pickDeepestEscapeBin(D, R, minClearance, preferRoad) {
+  function pickDeepestEscapeBin(D, R, minClearance, preferRoad, obs) {
+    // Pit Stop 48 (#678 Fix B — c06_60s.jpg curb palm trunk during evade_police_drive):
+    // Apply Stage-2 Swift `obs.poleProx9` (>= 0.65) + `obs.pillarCenterProx` (>= 0.68) 3-bin car-width pole repulsion!
+    const poleRisk = new Array(9).fill(0.0);
+    const hasPoleProx9 = Boolean(obs && Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9);
+    for (let i = 0; i < 9; i++) {
+      if (hasPoleProx9 && Number.isFinite(Number(obs.poleProx9[i])) && Number(obs.poleProx9[i]) >= 0.65) {
+        poleRisk[i] = clamp((Number(obs.poleProx9[i]) - 0.55) / 0.35, 0.65, 1.0);
+      }
+    }
+    if (obs && obs.pillarCenterProx !== undefined && obs.pillarCenterProx !== null && Number.isFinite(Number(obs.pillarCenterProx)) && Number(obs.pillarCenterProx) >= 0.68) {
+      poleRisk[4] = Math.max(poleRisk[4], clamp((Number(obs.pillarCenterProx) - 0.55) / 0.35, 0.70, 1.0));
+    }
+    const polePenaltyMult = new Array(9).fill(1.0);
+    let hasPolePenalty = false;
+    for (let i = 0; i < 9; i++) {
+      if (poleRisk[i] >= 0.65) {
+        hasPolePenalty = true;
+        polePenaltyMult[i] = Math.min(polePenaltyMult[i], Math.max(0.05, 1.0 - 0.88 * poleRisk[i]));
+        const nbrMult = Math.max(0.32, 1.0 - 0.55 * poleRisk[i]);
+        if (i > 0) polePenaltyMult[i - 1] = Math.min(polePenaltyMult[i - 1], nbrMult);
+        if (i < 8) polePenaltyMult[i + 1] = Math.min(polePenaltyMult[i + 1], nbrMult);
+      }
+    }
+
+    const scores = new Array(9).fill(0.0);
     let bestIdx = 4;
     let bestScore = -1.0;
     let fallbackIdx = 4;
     let fallbackDepth = -1.0;
     for (let i = 0; i < 9; i++) {
-      if (D[i] > fallbackDepth) {
-        fallbackDepth = D[i];
+      const effFallback = D[i] * polePenaltyMult[i];
+      if (effFallback > fallbackDepth) {
+        fallbackDepth = effFallback;
         fallbackIdx = i;
       }
       const dEff = D[i] < minClearance ? 0.0 : D[i];
       if (dEff <= 0.0) continue;
       const xi = CORRIDOR_X[i];
       const centerBias = Math.max(0.0, 1.0 - 0.22 * Math.abs(xi));
-      const sc = preferRoad
+      const baseSc = preferRoad
         ? dEff * (0.52 * R[i] + 0.36 * dEff + 0.12 * centerBias)
         : dEff * (0.65 * dEff + 0.20 * R[i] + 0.15 * centerBias);
+      const sc = baseSc * polePenaltyMult[i];
+      scores[i] = sc;
       if (sc > bestScore) {
         bestScore = sc;
         bestIdx = i;
       }
     }
     if (bestScore <= 0.0) {
-      return { idx: fallbackIdx, xStar: CORRIDOR_X[fallbackIdx], depth: fallbackDepth, open: false };
+      return { idx: fallbackIdx, xStar: CORRIDOR_X[fallbackIdx], depth: D[fallbackIdx], open: false };
     }
-    let wSum = D[bestIdx];
-    let xSum = CORRIDOR_X[bestIdx] * D[bestIdx];
-    if (bestIdx > 0 && D[bestIdx - 1] >= minClearance) {
-      const wL = D[bestIdx - 1] * 0.45;
+    const wCenter = hasPolePenalty ? scores[bestIdx] : D[bestIdx];
+    let wSum = wCenter;
+    let xSum = CORRIDOR_X[bestIdx] * wCenter;
+    if (bestIdx > 0 && D[bestIdx - 1] >= minClearance && (!hasPolePenalty || polePenaltyMult[bestIdx - 1] > 0.30)) {
+      const wL = (hasPolePenalty ? scores[bestIdx - 1] : D[bestIdx - 1]) * 0.45;
       wSum += wL;
       xSum += CORRIDOR_X[bestIdx - 1] * wL;
     }
-    if (bestIdx < 8 && D[bestIdx + 1] >= minClearance) {
-      const wR = D[bestIdx + 1] * 0.45;
+    if (bestIdx < 8 && D[bestIdx + 1] >= minClearance && (!hasPolePenalty || polePenaltyMult[bestIdx + 1] > 0.30)) {
+      const wR = (hasPolePenalty ? scores[bestIdx + 1] : D[bestIdx + 1]) * 0.45;
       wSum += wR;
       xSum += CORRIDOR_X[bestIdx + 1] * wR;
     }
@@ -761,7 +790,7 @@
           continue;
         }
 
-        const target = pickDeepestEscapeBin(D, R, p.minBinClearance, true);
+        const target = pickDeepestEscapeBin(D, R, p.minBinClearance, true, obs);
         let lx = clamp(target.xStar * p.steerGain, -p.maxSteer, p.maxSteer);
         let r2 = clamp(p.escapeCruiseR2, p.minEscapeR2, 1.0);
         let l2 = 0;

@@ -377,6 +377,10 @@
     let unstuckElapsedSec = 0;
     let hoodBlockedPinSec = 0;
     let trafficImmuneNosePinSec = 0;
+    let qte2HoldSec = 0;
+    let blindHotwireDeadSec = 0;
+    let blindHotwireCooldownSec = 0;
+    let blindHotwireAttempts = 0;
     let sidePinAnchor = null;
     let sidePinFrozenSec = 0;
     let unstuckPulloutLeftSec = 0;
@@ -1085,6 +1089,34 @@
         continue;
       }
 
+      // Pit Stop 48 (#678 Fix A — c02_20s.jpg post-GPS `(R)` hotwire ring persisting 24s!):
+      // Whenever `obs.s1 === "in_vehicle"` AND `Number(obs.qteCls) === 2` persists >= 0.25s with `egoSpeed < 0.08`
+      // (EVEN AFTER `waypoint_set` / regardless of `vehicleConfirmedDriven`!), immediately return `k3_needs_hotwire`
+      // so `qte_lockpick` hotwires the engine in ~2s instead of pressing R2 into a dead engine for 24s!
+      const isQte2DeadEngineNow = Boolean(
+        obs.s1 === "in_vehicle" &&
+        Number(obs.qteCls) === 2 &&
+        (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.08)
+      );
+      if (isQte2DeadEngineNow) {
+        qte2HoldSec += dt;
+        if ((qte2HoldSec + 1e-6) >= 0.25 && exitOnK3) {
+          sawK3 = true;
+          return {
+            ok: true,
+            reason: "k3_needs_hotwire",
+            needsHotwire: true,
+            qte2DirectHotwire: true,
+            causalVehicleLatched: causalVehicleLatched,
+            vehicleConfirmedDriven: vehicleConfirmedDriven,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        qte2HoldSec = 0;
+      }
+
       // Live In-Cab (R) Hotwire Ring Rescue (#427 Fix 1 + Pit Stop 4 vehicleConfirmedDriven lockout!):
       // Once `vehicleConfirmedDriven === true`, the engine is physically verified running -> NEVER probe (R) mid-drive
       // (prevents dappled sunlight through tree leaves from falsely firing lockpick_sweep and spinning the chase cam!).
@@ -1099,6 +1131,7 @@
       if (
         inDrivingContext &&
         !vehicleConfirmedDriven &&
+        !(isQte2DeadEngineNow && exitOnK3) &&
         hotwireRingProbeCooldownSec <= 0 &&
         !emergencyShieldActive &&
         egoUnstuckLeftSec <= 0 &&
@@ -2173,6 +2206,103 @@
         sidePinFrozenSec = 0;
       }
       const triggeredSideFencePin = (sidePinFrozenSec + 1e-6) >= sidePinNeedSec;
+      // Pit Stop 51 (#690 Epoch 51 c05/c06 40s unignited 0.25mi white sedan with bright daytime `(R)` ring):
+      // When real visual motion is dead (`motion < 0.9 && rawFrameDiff < 1.2 && minimapDiff < 1.5`) for >= 3.0s
+      // while commanding driving throttle (`r2 >= 0.25 || l2 >= 0.25`) — REGARDLESS of `qteCls` and REGARDLESS
+      // of hallucinated `egoSpeed` (`0.22..0.25`) — execute a bounded 3.0s K6-clean clockwise `(R)` ignition sweep
+      // (`pos:blind_hotwire_probe`, `stage: "qte_lockpick"`, cooldown 15s, max 2 attempts/car, with 0.35s chase-cam spin abort)!
+      if (blindHotwireCooldownSec > 0) {
+        blindHotwireCooldownSec = Math.max(0, blindHotwireCooldownSec - dt);
+      }
+      const hasRawDiffBlind = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+      const rawDiffBlind = hasRawDiffBlind ? Number(obs.rawFrameDiff) : 99.0;
+      const hasMmDiffBlind = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmDiffBlind = hasMmDiffBlind ? Number(obs.minimapDiff) : 0.0;
+      const blindMovingNow = (motion >= 1.5) || (hasRawDiffBlind && rawDiffBlind >= 2.2) || (hasMmDiffBlind && mmDiffBlind >= 2.0);
+      if (blindMovingNow) {
+        blindHotwireDeadSec = 0;
+      }
+      const blindDeadFrame = Boolean(
+        inDrivingContext &&
+        !suppressGarageBayReverse &&
+        obs.s1 === "in_vehicle" &&
+        blindHotwireCooldownSec <= 0 &&
+        blindHotwireAttempts < 2 &&
+        (act.r2 >= 0.25 || act.l2 >= 0.25) &&
+        motion < 0.9 &&
+        hasRawDiffBlind && rawDiffBlind < 1.2 &&
+        mmDiffBlind < 1.5
+      );
+      if (blindDeadFrame) {
+        blindHotwireDeadSec += dt;
+        if ((blindHotwireDeadSec + 1e-6) >= 3.0) {
+          blindHotwireDeadSec = 0;
+          blindHotwireAttempts++;
+          blindHotwireCooldownSec = 15.0;
+          egoStuckTimer = 0;
+          wallWedgeTimer = 0;
+          burnoutPinSec = 0;
+          sidePinFrozenSec = 0;
+          trafficImmuneNosePinSec = 0;
+          hoodBlockedPinSec = 0;
+          let probeElapsed = 0;
+          let probeSpinSec = 0;
+          let probeHoldLeft = 0;
+          let probeHoldAngle = 0;
+          const probeMaxSec = 3.0;
+          while (probeElapsed < probeMaxSec && elapsed < durationSec) {
+            const pObs = ctx.obs || {};
+            if (pObs.s1 === "menu" || pObs.s1 === "map") break;
+            const pMot = Number(pObs.motion) || 0;
+            // If touching (R) spins the 3D chase cam (engine IS already running on a real wall pin!), abort in 0.35s!
+            if (pMot >= 18.0) {
+              probeSpinSec += stepDt(pObs);
+              if (probeSpinSec >= 0.35) break;
+            } else {
+              probeSpinSec = 0;
+            }
+            // Check red sweet spot if CV matcher is available
+            let redHit = false;
+            if (probeHoldLeft <= 0 && ctx && ctx.cv && typeof ctx.cv.match === "function" && typeof globalThis.HOTWIRE_TIGHT_RED_SIG === "object") {
+              try {
+                const rSigP = globalThis.HOTWIRE_TIGHT_RED_SIG;
+                const rScP = Number(ctx.cv.match(rSigP.roi || rSigP.defaultRoi, rSigP)) || 0.0;
+                if (rScP >= 0.65) redHit = true;
+              } catch (_) {}
+            }
+            let ang;
+            if (probeHoldLeft > 0) {
+              ang = probeHoldAngle;
+            } else {
+              ang = (probeElapsed / 2.4) * 2.0 * Math.PI;
+              if (redHit) {
+                probeHoldAngle = ang;
+                probeHoldLeft = 1.2;
+              }
+            }
+            yield {
+              lx: 0,
+              ly: 0,
+              rx: Number(Math.cos(ang).toFixed(4)),
+              ry: Number(Math.sin(ang).toFixed(4)),
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "qte_lockpick",
+              tag: "pos:blind_hotwire_probe",
+            };
+            const pdt = stepDt(ctx.obs);
+            probeElapsed += pdt;
+            elapsed += pdt;
+            if (probeHoldLeft > 0) probeHoldLeft = Math.max(0, probeHoldLeft - pdt);
+          }
+          recentHotwireGraceSec = 10.0;
+          continue;
+        }
+      } else if (!(act.r2 >= 0.25 || act.l2 >= 0.25)) {
+        blindHotwireDeadSec = 0;
+      }
+
       if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin) {
         if (wallWedgeCond) wallWedgeTimer += dt;
         if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin) {
@@ -2235,14 +2365,21 @@
         wallWedgeTimer = 0;
       }
 
-      // Rule H (V3.3): high-speed steering clamp (relaxed to >=0.72 during urgent 90-deg Mint-Cyan GPS intersection turns while trail-braking!)
+      // Rule H (V3.3): high-speed steering clamp (relaxed to >=0.72..0.85 during urgent / FOV-blind 90-deg Mint-Cyan GPS intersection turns!)
       if (!emergencyShieldActive && inDrivingContext && egoInfo.hasEgoField && egoInfo.egoSpeed > liveCfg.egoHighSpeedThresh) {
         const urgentNavSteerH = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
           ? Math.abs(Number(obs.minimapNavSteer))
           : 0.0;
+        const farSteerH = (obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer)))
+          ? Math.abs(Number(obs.minimapFarSteer))
+          : 0.0;
+        const turnAheadH = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
+          ? Number(obs.minimapTurnAhead)
+          : 0.0;
+        const fovBlind90H = (Number(obs.minimapGpsConf) || 0) >= 0.55 && turnAheadH >= 0.65 && (urgentNavSteerH >= 0.50 || farSteerH >= 0.55) && egoInfo.egoSpeed < 0.48 && uC >= 0.30;
         const urgent90TurnH = (Number(obs.minimapGpsConf) || 0) >= 0.45 && urgentNavSteerH >= 0.60 && egoInfo.egoSpeed < 0.48 && uC >= 0.32;
         const rawLxCap = capHighSpeedLx(egoInfo.egoSpeed, liveCfg.egoHighSpeedThresh);
-        const lxCap = urgent90TurnH ? Math.max(rawLxCap, 0.72) : rawLxCap;
+        const lxCap = fovBlind90H ? Math.max(rawLxCap, 0.85) : (urgent90TurnH ? Math.max(rawLxCap, 0.72) : rawLxCap);
         if (Math.abs(act.lx) > lxCap) {
           if (highSpeedSteerClampOn) {
             act.lx = clamp(act.lx, -lxCap, lxCap);

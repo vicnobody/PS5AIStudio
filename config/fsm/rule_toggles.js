@@ -612,15 +612,49 @@
         ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
         : null;
       const zeroAsphaltTurnSideUrgent = hasRoad9 && maxTurnSideR < 0.12;
-      if (minimapConf >= 0.45 && rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.38 && uC >= 0.32 && !zeroAsphaltTurnSideUrgent) {
-        wNavEff = Math.max(wNavEff, Math.abs(rawSteerUrgent) >= 0.55 ? 0.75 : 0.65);
+      // Pit Stop 50 (#686 c05_70s 215ft/0.10mi `左轉 0 英尺 ↰` FOV-blind 90° cross-street breakthrough!):
+      // A 90° cross-street lies outside the camera's ±35° horizontal FOV until the car swings its nose!
+      // When Stage-2 Dual-Band Mint-Cyan GPS confirms a rock-solid 90° turn (`minimapGpsConf >= 0.55`,
+      // `minimapTurnAhead >= 0.65`, and `|navSteer| >= 0.50 || |farSteer| >= 0.55`) with open front (`uC >= 0.30`)
+      // and NO concrete highway barrier / close pole on the turn side (`turnSidePoleMax < 0.78 && turnSideMaxD >= 0.38`),
+      // bypass `zeroAsphaltTurnSide` so the car swings cleanly into the 90° Pay 'n' Spray street!
+      const turnDir90 = (rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.35)
+        ? rawSteerUrgent
+        : (farSteer !== null ? farSteer : xNav);
+      let turnSidePoleMax = 0.0;
+      let turnSideMaxD = 0.0;
+      for (let j = 0; j < 9; j++) {
+        const onTurn = turnDir90 < 0 ? (j <= 2) : (j >= 6);
+        if (!onTurn) continue;
+        if (hasPoleProx9 && Number.isFinite(Number(obs.poleProx9[j])) && Number(obs.poleProx9[j]) > turnSidePoleMax) {
+          turnSidePoleMax = Number(obs.poleProx9[j]);
+        }
+        if (D[j] > turnSideMaxD) turnSideMaxD = D[j];
       }
-      if (earlyFarTurnActive && !zeroAsphaltTurnSideUrgent && uC >= 0.32) {
+      const fovBlind90TurnOverride = Boolean(
+        minimapConf >= 0.55 &&
+        turnAhead >= 0.65 &&
+        ((rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.50) || (farSteer !== null && Math.abs(farSteer) >= 0.55)) &&
+        uC >= 0.30 &&
+        turnSidePoleMax < 0.78 &&
+        turnSideMaxD >= 0.38
+      );
+      if (fovBlind90TurnOverride) {
+        turnSideZeroAsphalt = false;
+        wNavEff = Math.max(wNavEff, 0.85);
+      } else if (minimapConf >= 0.45 && rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.38 && uC >= 0.32 && !zeroAsphaltTurnSideUrgent) {
+        const highUrgentW = (Math.abs(rawSteerUrgent) >= 0.55 && turnAhead >= 0.70) ? 0.80 : (Math.abs(rawSteerUrgent) >= 0.55 ? 0.75 : 0.65);
+        wNavEff = Math.max(wNavEff, highUrgentW);
+      }
+      if (earlyFarTurnActive && !turnSideZeroAsphalt && uC >= 0.32) {
         wNavEff = Math.max(wNavEff, 0.60);
       }
       if (Boolean(obs.gpsUturnNeeded) && minimapConf >= 0.35) {
         wNavEff = Math.max(wNavEff, 0.80);
       }
+      // Expose flag to scoring & apex steering below
+      obs._fovBlind90TurnOverride = fovBlind90TurnOverride;
+      obs._fovBlind90TurnDir = turnDir90;
     }
 
     // Pit Stop 13b (#498 1b) + Pit Stop 36 (#614 c08 wet-asphalt median recovery):
@@ -643,10 +677,14 @@
 
     // 4. Score all 9 bins with width-inflated depth safety gate DInfl(i) < minBinClearance => D_eff(i) = 0
     //    and Pit Stop 46 car-width pole/pillar repulsion (`polePenaltyMult[i]`).
+    const fovBlind90Active = Boolean(obs._fovBlind90TurnOverride);
+    const fovBlind90Dir = Number(obs._fovBlind90TurnDir) || 0.0;
+    delete obs._fovBlind90TurnOverride;
+    delete obs._fovBlind90TurnDir;
     const sharpGpsKernel = (!medianRoadRecovery && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.38);
-    const wRoadEff = medianRoadRecovery ? Math.max(wRoad, 0.78) : wRoad;
+    const wRoadEff = fovBlind90Active ? (wRoad * 0.30) : (medianRoadRecovery ? Math.max(wRoad, 0.78) : wRoad);
     const wRoadNoNavEff = medianRoadRecovery ? Math.max(wRoadNoNav, 0.85) : wRoadNoNav;
-    const wCenterEff = medianRoadRecovery ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter);
+    const wCenterEff = fovBlind90Active ? (wCenter * 0.20) : (medianRoadRecovery ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter));
     const wCenterNoNavEff = medianRoadRecovery ? (wCenterNoNav * 0.25) : wCenterNoNav;
     const navSigmaSq2 = sharpGpsKernel ? (2.0 * 0.24 * 0.24) : (2.0 * 0.35 * 0.35);
     const scores = new Array(9);
@@ -704,19 +742,28 @@
     }
 
     let lx = clamp(xStar * corridorSteerGain, -maxSteer, maxSteer);
+    // Pit Stop 50 (#686): When FOV-blind 90° Mint-Cyan turn override is active, commit decisive steering lock
+    // (`|lx| in [0.68..0.88]`) in the GPS turn direction so the nose swings into the 90° Pay 'n' Spray cross-street!
+    if (fovBlind90Active && Math.abs(fovBlind90Dir) >= 0.35) {
+      const turnSign90 = fovBlind90Dir >= 0 ? 1.0 : -1.0;
+      const targetLock = clamp(Math.max(Math.abs(lx), 0.72), 0.68, Math.min(maxSteer, 0.88));
+      lx = turnSign90 * targetLock;
+    }
     const rawMinimapSteerForCap = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
       : null;
     const urgent90TurnCapRelax = Boolean(
-      minimapConf >= 0.45 &&
-      rawMinimapSteerForCap !== null &&
-      Math.abs(rawMinimapSteerForCap) >= 0.60 &&
-      uC >= 0.32 &&
-      egoSpeed < 0.48
+      fovBlind90Active || (
+        minimapConf >= 0.45 &&
+        rawMinimapSteerForCap !== null &&
+        Math.abs(rawMinimapSteerForCap) >= 0.60 &&
+        uC >= 0.32 &&
+        egoSpeed < 0.48
+      )
     );
     if (hasEgoField && egoSpeed > egoHighSpeedThresh && typeof highSpeedCapFn === "function") {
       const baseCap = highSpeedCapFn(egoSpeed, egoHighSpeedThresh);
-      const cap = urgent90TurnCapRelax ? Math.max(baseCap, 0.72) : baseCap;
+      const cap = urgent90TurnCapRelax ? Math.max(baseCap, fovBlind90Active ? 0.85 : 0.72) : baseCap;
       lx = clamp(lx, -cap, cap);
     }
 
@@ -809,6 +856,29 @@
         // Side/rear obstacle (e.g. parking booth at uR=0.045) with wide-open front (uC>=0.65): crawl forward away from it, NEVER reverse into it!
         r2 = Math.max(r2, 0.28);
       }
+    }
+
+    // Pit Stop 49 (#682 Epoch 49 c06 60ft->53ft smooth pre-turn roll-through):
+    // Prevent stacking `minimapTurnAhead` pre-brake + side-cone `poleProx9` cap + moderate `rawNeuralRiskProb` slowdown
+    // from creeping to a halt before the corner! Once pre-braked below `egoSpeed < 0.22` with clear front (`uC >= 0.42`),
+    // no close center pillar (`pillarCenterProx < 0.68`), and non-emergency risk (`riskProb < 0.48 && closingC < 0.22`),
+    // hold a smooth apex glide floor (`r2 >= 0.30, l2 = 0`) around the 90° turn!
+    const inPreTurnZone = Boolean(
+      earlyFarTurnActive ||
+      (minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.35)
+    );
+    const centerPillarClearForGlide = (Number(obs.pillarCenterProx) || 0) < 0.68 && maxCenterPoleRisk < 0.68;
+    if (
+      hasEgoField &&
+      (inPreTurnZone || fovBlind90Active) &&
+      egoSpeed < (fovBlind90Active ? 0.28 : 0.22) &&
+      uC >= (fovBlind90Active ? 0.30 : 0.42) &&
+      centerPillarClearForGlide &&
+      riskProb < 0.48 &&
+      closingC < 0.22
+    ) {
+      r2 = clamp(Math.max(r2, 0.30), 0.30, fovBlind90Active ? 0.40 : 1.0);
+      l2 = 0;
     }
 
     return {

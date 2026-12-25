@@ -9137,6 +9137,215 @@ test("Pit Stop 46 Risk Addendum (#666 `有risk就儘量減速`): Continuous coll
   assert.equal(r6Act.action.l2, 0.0, `low-speed risk=0.62 (egoSpeed=0.14 < 0.18) must coast l2=0 (no Reverse Gear!), got l2=${r6Act.action.l2}`);
 });
 
+test("Pit Stop 48 (#678 Fix A+B): (a) Post-GPS qteCls===2 with egoSpeed<0.08 immediately returns k3_needs_hotwire at >=0.25s (even after waypoint_set / vehicleConfirmedDriven), (b) evade_police_drive consumes Stage-2 Swift poleProx9 to dodge curb palm trunks", () => {
+  // (a) White van right after waypoint_set (`minimapGpsConf=0.90`) still showing `(R)` ring (`qteCls=2`, `egoSpeed=0.02`):
+  const hostQte2 = createHost();
+  hostQte2.start("opt_a_toggle_shield", {
+    durationSec: 10.0,
+    exitOnK3: true,
+    causalVehicleLatch: true,
+  });
+  let k3Ret = null;
+  for (let i = 0; i < 8; i++) {
+    const step = hostQte2.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      qteCls: 2,
+      egoSpeed: 0.02,
+      motion: 0.2,
+      minimapGpsConf: 0.90,
+      upperHoodLCR: [0.85, 0.85, 0.85],
+    }));
+    if (step.done) { k3Ret = step.result; break; }
+  }
+  assert.ok(k3Ret && k3Ret.reason === "k3_needs_hotwire" && k3Ret.needsHotwire === true, `qteCls===2 with egoSpeed<0.08 must return k3_needs_hotwire within ~0.25s, got ${JSON.stringify(k3Ret)}`);
+
+  // (b) evade_police_drive with Stage-2 Swift `poleProx9` curb palm trunk at bins 4..5 (0.90): MUST steer cleanly left onto open road!
+  const hostEvPole = createHost();
+  hostEvPole.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  const rEvPole = hostEvPole.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    isWanted: true,
+    engineRunning: true,
+    egoSpeed: 0.32,
+    motion: 7.5,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.82, 0.85, 0.88, 0.88, 0.82, 0.85, 0.85, 0.82, 0.80],
+    corridorRoad9:  [0.50, 0.80, 0.85, 0.85, 0.80, 0.70, 0.40, 0.20, 0.10],
+    poleProx9:      [0.05, 0.05, 0.05, 0.10, 0.90, 0.88, 0.20, 0.10, 0.05],
+  }));
+  assert.equal(rEvPole.flags.lastMaskedInputs.length, 0);
+  assert.ok(rEvPole.action.lx <= -0.35, `evade_police_drive with poleProx9[4..5]=0.90 must steer left onto open road, got lx=${rEvPole.action.lx}`);
+});
+
+test("Pit Stop 49 (#682 Epoch 49 c06 60ft->53ft smooth pre-turn apex roll-through): Once pre-braked below egoSpeed<0.22 with clear front (uC>=0.42), pillarCenterProx<0.68, and riskProb<0.48, holds smooth apex glide floor r2>=0.30, l2=0 while preserving emergency brake at riskProb>=0.52", () => {
+  const baseCorner = {
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: 4.5,
+    minimapGpsConf: 0.90,
+    minimapNavSteer: 0.36,
+    minimapFarSteer: 0.85,
+    minimapTurnAhead: 1.0,
+    upperHoodLCR: [0.80, 0.82, 0.65],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.80, 0.72, 0.68, 0.60],
+    corridorRoad9:  [0.30, 0.55, 0.75, 0.85, 0.85, 0.75, 0.55, 0.40, 0.25],
+    poleProx9:      [0.05, 0.05, 0.05, 0.10, 0.18, 0.25, 0.72, 0.78, 0.65],
+    pillarCenterProx: 0.18,
+  };
+  // (a) Slowed to egoSpeed=0.19 with moderate risk=0.38 & right construction cones: glides smoothly (r2>=0.30, l2=0)!
+  const hGlide = createHost();
+  hGlide.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rGlide = hGlide.tick(makeObs(Object.assign({}, baseCorner, { egoSpeed: 0.19, rawNeuralRiskProb: 0.38 })));
+  assert.equal(rGlide.flags.lastMaskedInputs.length, 0);
+  assert.ok(rGlide.action.r2 >= 0.30 && rGlide.action.l2 === 0, `pre-braked apex (egoSpeed=0.19, risk=0.38, uC=0.82) must glide cleanly r2>=0.30 l2=0, got r2=${rGlide.action.r2} l2=${rGlide.action.l2}`);
+
+  // (b) High-speed approach (egoSpeed=0.40, risk=0.35): STILL pre-brakes briskly BEFORE corner!
+  const hFast = createHost();
+  hFast.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rFast = hFast.tick(makeObs(Object.assign({}, baseCorner, { egoSpeed: 0.40, rawNeuralRiskProb: 0.35 })));
+  assert.ok(rFast.action.l2 >= 0.20 && rFast.action.r2 === 0, `high-speed pre-turn (egoSpeed=0.40) must still pre-brake briskly, got r2=${rFast.action.r2} l2=${rFast.action.l2}`);
+
+  // (c) Emergency risk (risk=0.58) even at egoSpeed=0.19: STILL cuts throttle!
+  const hEmerg = createHost();
+  hEmerg.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rEmerg = hEmerg.tick(makeObs(Object.assign({}, baseCorner, { egoSpeed: 0.19, rawNeuralRiskProb: 0.58 })));
+  assert.equal(rEmerg.action.r2, 0.0, `emergency risk=0.58 must still cut throttle r2=0, got ${rEmerg.action.r2}`);
+});
+
+test("Pit Stop 50 (#686 c05_70s 215ft/0.10mi dark 90° cross-street FOV breakthrough): Strong Stage-2 Mint-Cyan 90° turn (gpsConf>=0.55, turnAhead>=0.65, |navSteer|>=0.50) bypasses FOV-blind zeroAsphaltTurnSide & swings decisively (|lx|>=0.68, r2 in 0.30..0.40) while highway barrier (poleProx9>=0.82) STILL blocks turn", () => {
+  // (a) c05_70s dark night 90° left turn into Pay 'n' Spray (`R[0..2]=0.02`, straight `R[4..6]=0.85`, `turnAhead=1.0`, `navSteer=-0.75`, `poleProx9` clear):
+  const hostDark90 = createHost();
+  hostDark90.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rDark = hostDark90.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.24,
+    motion: 5.5,
+    minimapGpsConf: 0.92,
+    minimapNavSteer: -0.75,
+    minimapFarSteer: -0.95,
+    minimapTurnAhead: 1.0,
+    upperHoodLCR: [0.65, 0.82, 0.80],
+    corridorDepth9: [0.58, 0.62, 0.66, 0.72, 0.85, 0.85, 0.82, 0.75, 0.65],
+    corridorRoad9:  [0.02, 0.03, 0.05, 0.10, 0.85, 0.88, 0.82, 0.40, 0.15],
+    poleProx9:      [0.25, 0.30, 0.28, 0.15, 0.12, 0.10, 0.15, 0.25, 0.35],
+    pillarCenterProx: 0.12,
+  }));
+  assert.equal(rDark.flags.lastMaskedInputs.length, 0);
+  assert.ok(rDark.action.lx <= -0.68, `FOV-blind dark 90° Pay 'n' Spray left turn must commit decisive steering lock lx<=-0.68, got lx=${rDark.action.lx}`);
+  assert.ok(rDark.action.r2 >= 0.30 && rDark.action.r2 <= 0.40 && rDark.action.l2 === 0, `controlled apex glide must hold r2 in [0.30,0.40] l2=0, got r2=${rDark.action.r2} l2=${rDark.action.l2}`);
+
+  // (b) Concrete highway barrier on left (`poleProx9[0..2]=0.85 >= 0.78`, `R[0..2]=0.0`): MUST NOT cut into highway barrier!
+  const hostBarrier = createHost();
+  hostBarrier.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rBar = hostBarrier.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.30,
+    motion: 7.0,
+    minimapGpsConf: 0.92,
+    minimapNavSteer: -0.75,
+    minimapFarSteer: -0.85,
+    minimapTurnAhead: 0.85,
+    upperHoodLCR: [0.40, 0.85, 0.85],
+    corridorDepth9: [0.40, 0.45, 0.50, 0.72, 0.88, 0.90, 0.88, 0.80, 0.70],
+    corridorRoad9:  [0.00, 0.00, 0.02, 0.10, 0.88, 0.92, 0.88, 0.60, 0.20],
+    poleProx9:      [0.88, 0.85, 0.82, 0.20, 0.10, 0.10, 0.10, 0.15, 0.20],
+    pillarCenterProx: 0.10,
+  }));
+  assert.equal(rBar.flags.lastMaskedInputs.length, 0);
+  assert.ok(rBar.action.lx > -0.25, `concrete highway barrier (poleProx9>=0.82) must still block 90° turn override, got lx=${rBar.action.lx}`);
+});
+
+test("Pit Stop 51 (#690 Epoch 51 c05/c06 40s unignited 0.25mi white sedan): Dead visual motion (motion<0.9, rawDiff<1.2, mmDiff<1.5) for >=3.0s while commanding throttle fires bounded 3.0s K6-clean clockwise (R) pos:blind_hotwire_probe REGARDLESS of qteCls=0 & hallucinated egoSpeed=0.24, with 15s cooldown & 0.35s chase-cam spin abort", () => {
+  // (a) Unignited white sedan (`qteCls=0`, spoofed `egoSpeed=0.24`, `motion=0.25`, `rawFrameDiff=0.15`, `minimapDiff=0.0`):
+  const hostBlind = createHost({ matcher: () => 0.0 });
+  hostBlind.start("opt_a_toggle_shield", {
+    durationSec: 25.0,
+    engineRunning: true,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+  });
+  let probeTicks = 0;
+  let sawRxPos = false;
+  let sawRxNeg = false;
+  let sawRyPos = false;
+  let sawRyNeg = false;
+  let firstProbeTick = -1;
+  for (let i = 0; i < 85; i++) {
+    const step = hostBlind.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      qteCls: 0,
+      engineRunning: true,
+      egoSpeed: 0.24,
+      motion: 0.25,
+      rawFrameDiff: 0.15,
+      minimapDiff: 0.0,
+      minimapGpsConf: 0.90,
+      minimapNavSteer: -0.35,
+      upperHoodLCR: [0.85, 0.86, 0.50],
+      corridorDepth9: [0.80, 0.85, 0.85, 0.86, 0.86, 0.80, 0.65, 0.55, 0.50],
+      corridorRoad9:  [0.20, 0.50, 0.70, 0.80, 0.85, 0.70, 0.40, 0.15, 0.05],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `blind_hotwire_probe tick ${i} must have 0 K6 masked inputs!`);
+    if (step.action.tag === "pos:blind_hotwire_probe") {
+      if (firstProbeTick < 0) firstProbeTick = i;
+      probeTicks++;
+      assert.equal(step.flags.actionMaskStage, "qte_lockpick");
+      if (step.action.rx > 0.5) sawRxPos = true;
+      if (step.action.rx < -0.5) sawRxNeg = true;
+      if (step.action.ry > 0.5) sawRyPos = true;
+      if (step.action.ry < -0.5) sawRyNeg = true;
+    }
+  }
+  assert.ok(firstProbeTick >= 28 && firstProbeTick <= 33, `pos:blind_hotwire_probe must fire right at ~3.0s (~tick 29..30), got tick=${firstProbeTick}`);
+  assert.ok(probeTicks >= 25 && probeTicks <= 32, `pos:blind_hotwire_probe must be bounded to ~3.0s (~30 ticks) & enforce 15s cooldown, got ${probeTicks} ticks`);
+  assert.ok(sawRxPos && sawRxNeg && sawRyPos && sawRyNeg, "pos:blind_hotwire_probe must sweep a full 360° clockwise (R) circle!");
+
+  // (b) True wall pin where engine IS running: touching (R) spins chase cam (`motion=25.0`) -> aborts probe in <=0.4s!
+  const hostSpin = createHost({ matcher: () => 0.0 });
+  hostSpin.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    engineRunning: true,
+    causalVehicleLatch: true,
+  });
+  let spinProbeTicks = 0;
+  let inProbe = false;
+  for (let i = 0; i < 60; i++) {
+    const step = hostSpin.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      qteCls: 0,
+      engineRunning: true,
+      egoSpeed: 0.24,
+      motion: inProbe ? 25.0 : 0.25,
+      rawFrameDiff: 0.15,
+      minimapDiff: 0.0,
+      minimapGpsConf: 0.90,
+      upperHoodLCR: [0.85, 0.86, 0.50],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:blind_hotwire_probe") {
+      inProbe = true;
+      spinProbeTicks++;
+    } else if (inProbe) {
+      break;
+    }
+  }
+  assert.ok(spinProbeTicks >= 1 && spinProbeTicks <= 6, `running car chase-cam spin (motion=25) must abort pos:blind_hotwire_probe in <=0.4s, got ${spinProbeTicks} ticks`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
