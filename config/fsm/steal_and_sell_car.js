@@ -1,8 +1,8 @@
 // steal_and_sell_car.js — Composable 4-stage mission skill:
-//   Stage 1a: scan_for_car       (pan camera rx=0.38 while on_foot until car spotted via vehFrac/detections/doorPrompt/hoodDrop)
+//   Stage 1a: scan_for_car       (pan camera while on_foot until car spotted via vehFrac/detections/doorPrompt)
 //   Stage 1b: move_to_car        (visual servo lx toward vehicle cx or mlAct + ly=-0.65 until close-to-door)
-//   Stage 2:  steal_car          (ctx.call("steal_car", ...); on miss while on_foot, retries Stage 1a->1b->2 up to maxSearchAttempts)
-//   Stage 3:  drive_to_paynspray (ctx.call("opt_a_toggle_shield", ...) in 20s slices + K3 hotwire check)
+//   Stage 2:  steal_car          (ctx.call("steal_car", ...); skipped completely when already s1 === "in_vehicle")
+//   Stage 3:  drive_to_paynspray (optional GPS check skipping set_paynspray_waypoint if purple GPS already active + 20s driving slices)
 //   Stage 4:  sell_car_menu      (Pay 'n' Spray menu pulses bounded to 15s, toggleable via sellCarMenu)
 // Obeys Slot 1 static_guards.js 30s single-state hard cap across every stage.
 
@@ -18,7 +18,17 @@
 
   function safeDt(obs) {
     const dt = obs && Number(obs.dt);
-    return dt > 0 ? dt : 1 / 60;
+    return (dt > 0 && dt <= 0.5) ? dt : 1 / 60;
+  }
+
+  function isAlreadyInVehicle(obs) {
+    return Boolean(obs && obs.s1 === "in_vehicle");
+  }
+
+  function hasActiveGpsRoute(obs, minConf) {
+    if (!obs || typeof obs !== "object") return false;
+    const th = (minConf !== undefined && Number.isFinite(Number(minConf))) ? Number(minConf) : 0.35;
+    return obs.gpsDetected === true || (Number(obs.minimapGpsConf) || 0) >= th;
   }
 
   function getToggles(cfg) {
@@ -66,7 +76,6 @@
         ? globalThis.isGlobalShadowMode(c)
         : !!(c.allOff || c.dryRun || c.mode === "shadow" || c.mode === "off");
 
-    // Strictly bounded <= 15s (well under static_guards 30s single-state hard cap)
     const timeoutSec = Math.min(Math.max(Number(c.sellMenuTimeoutSec) || 15.0, 1.0), 25.0);
     const downSteps = c.sellMenuDownSteps !== undefined ? Math.max(0, Number(c.sellMenuDownSteps)) : 1;
     const pulseSec = 0.20;
@@ -93,7 +102,6 @@
     const confirmTag = makeTag("sell_menu_confirm", toggles, true);
     const waitTag = makeTag("sell_menu_wait", toggles, true);
 
-    // Optional dpad_down navigation steps to highlight Sell option
     for (let step = 0; step < downSteps && elapsed < timeoutSec && ctx.obs.s1 === "menu"; step++) {
       let t = 0;
       while (t < pulseSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
@@ -111,7 +119,6 @@
       }
     }
 
-    // Pulse cross carefully until vehicle sold (exits menu -> on_foot) or 15s cap
     let confirms = 0;
     while (elapsed < timeoutSec && ctx.obs.s1 === "menu") {
       let t = 0;
@@ -142,9 +149,8 @@
   }
 
   /**
-   * Deterministic zero-VLM GPS waypoint skill for the nearest `給點顏色噴漆店` (Pay 'n' Spray, sorted nearest-first):
-   *   options -> cross (地圖, settle 2.00s past black fade) -> dpad_down×4 (default 🗺 -> 💰 -> 🏋 -> 🔍 -> 🚗 載具)
-   *   -> dpad_right -> dpad_down (給點顏色噴漆店, 2/12) -> dpad_right (#1 nearest) -> cross (設定目的地) -> options (exit map).
+   * Deterministic zero-VLM GPS waypoint skill for the nearest `給點顏色噴漆店` (Pay 'n' Spray).
+   * Skips opening the pause map when a purple GPS route is already visible unless cfg.force === true.
    */
   function* set_paynspray_waypoint(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
@@ -155,27 +161,30 @@
     if (globalShadow) {
       return { ok: false, reason: "waypoint_shadow_bypass", bypassed: true };
     }
+    if (!c.force && hasActiveGpsRoute(ctx.obs, c.gpsAlreadyActiveConf)) {
+      return { ok: true, reason: "gps_already_active", skipped: true, elapsed: 0 };
+    }
 
     const seq = [
       { buttons: ["options"], sec: 0.22 },
       { buttons: [], sec: 1.10 },
       { buttons: ["cross"], sec: 0.20 },
-      { buttons: [], sec: 2.00 }, // Wait past GTA VI map fade-in (visually verified in map_09_car_list.jpg + Trial #12)
-      { buttons: ["dpad_down"], sec: 0.16 }, // -> 💰
+      { buttons: [], sec: 2.00 },
+      { buttons: ["dpad_down"], sec: 0.16 },
       { buttons: [], sec: 0.22 },
-      { buttons: ["dpad_down"], sec: 0.16 }, // -> 🏋
+      { buttons: ["dpad_down"], sec: 0.16 },
       { buttons: [], sec: 0.22 },
-      { buttons: ["dpad_down"], sec: 0.16 }, // -> 🔍 探索
+      { buttons: ["dpad_down"], sec: 0.16 },
       { buttons: [], sec: 0.22 },
-      { buttons: ["dpad_down"], sec: 0.16 }, // -> 🚗 載具 (4× down from default 🗺!)
+      { buttons: ["dpad_down"], sec: 0.16 },
       { buttons: [], sec: 0.22 },
       { buttons: ["dpad_right"], sec: 0.18 },
       { buttons: [], sec: 0.30 },
-      { buttons: ["dpad_down"], sec: 0.18 }, // -> 給點顏色噴漆店 (2/12)
+      { buttons: ["dpad_down"], sec: 0.18 },
       { buttons: [], sec: 0.30 },
-      { buttons: ["dpad_right"], sec: 0.18 }, // -> #1 nearest shop
+      { buttons: ["dpad_right"], sec: 0.18 },
       { buttons: [], sec: 0.35 },
-      { buttons: ["cross"], sec: 0.22 },     // -> 設定目的地
+      { buttons: ["cross"], sec: 0.22 },
       { buttons: [], sec: 0.50 },
       { buttons: ["options"], sec: 0.22 },
     ];
@@ -269,8 +278,6 @@
     if (findVehicleDetection(obs)) {
       return "detection";
     }
-    // NOTE: Do NOT trigger car-spotted from upperHoodLCR[1] < 0.45 (building shadows, Trial #1)
-    // or 1-frame mlAct triangle hallucinations (empty courtyard/bushes, Trial #2).
     return null;
   }
 
@@ -288,7 +295,6 @@
     if (obs.vehFrac !== undefined && Number(obs.vehFrac) >= o.nearDoorVehFracMin) {
       return "veh_frac_near";
     }
-    // Require >= mlDoorConfirmFrames (default 24 consecutive frames) to ignore V3 1-frame triangle hallucinations (Trial #2)
     if (o.mlDoorConfirmFrames > 0 && mlDoorStreak >= o.mlDoorConfirmFrames) {
       return "ml_door_button";
     }
@@ -316,9 +322,6 @@
     const o = Object.assign({
       continuous: true,
       assumeAtDoor: false,
-      // Stage 1a: scan_for_car (rx=0.72 overcomes GTA VI right-stick deadzone/curve for ~180deg sweep)
-      // Trial #8 insight: when explicit vehFrac/detections are absent, let V3 neural ONFOOT_APPROACH_CAR
-      // lead attempt 1 via move_to_car without spinning away from visible cars; scan on retry attempt >= 2.
       scanSec: 3.5,
       scanOnFirstAttempt: undefined,
       scanRx: 0.45,
@@ -326,7 +329,6 @@
       scanWalkLy: -0.25,
       scanVehFracMin: 0.06,
       scanLowerVehMin: 0.04,
-      // Stage 1b: move_to_car (walk 7s via mlAct / ly=-0.65 fallback when vehFrac absent, or exit early on sustained >=24f ml triangle)
       approachSec: 7.0,
       moveToCarMaxSec: 12.0,
       approachMaxSec: 24.0,
@@ -337,14 +339,13 @@
       steerGain: 1.8,
       doorPromptSig: null,
       doorPromptThreshold: 0.70,
-      // Retry loop
       maxSearchAttempts: 2,
-      maxDriveRetries: undefined, // defaults to 1 when mission started on_foot (NPC pullout recovery), 0 if started in_vehicle
-      // Stages 2..4
+      maxDriveRetries: undefined,
       skipWake: false,
       postStealGetawaySec: 1.2,
       postStealGetawayR2: 0.65,
       autoMarkPayNSpray: false,
+      gpsAlreadyActiveConf: 0.35,
       driveSliceSec: 20.0,
       driveExitOnFootFrames: 150,
       maxDriveSlices: 12,
@@ -356,6 +357,7 @@
 
     const summary = {
       cycles: 0,
+      alreadyInVehicle: isAlreadyInVehicle(ctx.obs),
       approached: false,
       searchAttempts: 0,
       driveRetries: 0,
@@ -363,6 +365,7 @@
       lastNearDoorReason: null,
       stolen: false,
       payNSprayMarked: false,
+      payNSpraySkippedAlreadyActive: false,
       driveSlices: 0,
       hotwireCount: 0,
       sold: false,
@@ -391,19 +394,26 @@
       for (let driveCycle = 0; driveCycle <= maxDriveRetries; driveCycle++) {
         if (driveCycle > 0) {
           summary.driveRetries++;
+          summary.payNSprayMarked = false;
         }
 
-        // Stages 1a -> 1b -> 2: fine-grained on_foot sub-FSM with retry loop
+        // Fast-forward bypass when already inside a vehicle: skip scan_for_car / move_to_car / steal_car / postStealGetaway!
         let stoleThisCycle = false;
-        if (ctx.obs.s1 === "on_foot" || ctx.obs.s1 === "unknown") {
+        if (isAlreadyInVehicle(ctx.obs)) {
+          summary.alreadyInVehicle = true;
+        } else if (ctx.obs.s1 === "on_foot" || ctx.obs.s1 === "unknown") {
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            if (ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "menu") break;
+            if (isAlreadyInVehicle(ctx.obs)) {
+              summary.alreadyInVehicle = true;
+              break;
+            }
+            if (ctx.obs.s1 === "menu") break;
             summary.searchAttempts++;
 
             if (!useAssumeAtDoor) {
-              // Stage 1a: scan_for_car (strictly <= 10s under K5 30s single-state cap)
+              // Stage 1a: scan_for_car
               const shouldScanThisAttempt =
                 scanCap > 0 &&
                 (summary.searchAttempts > 1 ||
@@ -415,7 +425,7 @@
                 const panSign = summary.searchAttempts % 2 === 1 ? 1 : -1;
                 const scanLy = o.scanGentleWalk ? -Math.abs(Number(o.scanWalkLy) || 0.25) : 0;
 
-                while (scanElapsed < scanCap && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+                while (scanElapsed < scanCap && !isAlreadyInVehicle(ctx.obs) && ctx.obs.s1 !== "menu") {
                   const spotReason = spotCarReason(ctx.obs, ctx, o);
                   if (spotReason) {
                     summary.lastCarSpotReason = spotReason;
@@ -446,10 +456,17 @@
                 }
               }
 
-              // Stage 1b: move_to_car (strictly <= 24s under K5 30s single-state cap)
+              // If S1 resolved to in_vehicle mid-scan (e.g. cold-boot unknown -> in_vehicle), jump straight to driving!
+              if (isAlreadyInVehicle(ctx.obs)) {
+                summary.alreadyInVehicle = true;
+                break;
+              }
+              if (ctx.obs.s1 === "menu") break;
+
+              // Stage 1b: move_to_car
               let moveElapsed = 0;
               let mlDoorStreak = 0;
-              while (moveElapsed < moveCap && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+              while (moveElapsed < moveCap && !isAlreadyInVehicle(ctx.obs) && ctx.obs.s1 !== "menu") {
                 mlDoorStreak = mlHasDoorButton(ctx.obs) ? (mlDoorStreak + 1) : 0;
                 const near = nearDoorReason(ctx.obs, ctx, o, moveElapsed, mlDoorStreak);
                 if (near) {
@@ -475,11 +492,9 @@
                     const steer = (vehDet.cx - 0.5) * (Number(o.steerGain) || 1.8);
                     act.lx = Math.max(-0.85, Math.min(0.85, steer));
                     if (act.ly > -0.35) {
-                      // DualSense / VisionV3 left-stick Y polarity: negative ly = push UP = walk forward
                       act.ly = -0.65;
                     }
                   } else if (o.approachWalkFallback && Math.abs(act.lx) < 0.1 && Math.abs(act.ly) < 0.1) {
-                    // DualSense / VisionV3 left-stick Y polarity: negative ly = push UP = walk forward
                     act.ly = -0.65;
                   }
                 }
@@ -487,36 +502,43 @@
                 yield act;
                 moveElapsed += safeDt(ctx.obs);
               }
+
+              if (isAlreadyInVehicle(ctx.obs)) {
+                summary.alreadyInVehicle = true;
+                break;
+              }
+              if (ctx.obs.s1 === "menu") break;
               summary.approached = true;
             }
 
             // Stage 2: steal_car
-            // Trial #3 safety fix: in unconfirmed free-roam (!assumeAtDoor & no vehicle/door confirmation),
-            // pass breakWindowOnlyOnRing: true so square/circle melee buttons NEVER fire on NPCs/empty park grass!
-            if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+            if (!isAlreadyInVehicle(ctx.obs) && ctx.obs.s1 !== "menu") {
               const vehicleConfirmed = Boolean(
                 useAssumeAtDoor ||
                 summary.lastCarSpotReason ||
                 (summary.lastNearDoorReason && summary.lastNearDoorReason !== "approach_timer")
               );
+              const doorPromptAwake =
+                Number(ctx.obs && ctx.obs.qteCls) === 1 ||
+                summary.lastNearDoorReason === "door_prompt" ||
+                summary.lastCarSpotReason === "door_prompt";
               const stealCallCfg = Object.assign(
                 vehicleConfirmed
                   ? { breakWindowOnlyOnRing: false }
                   : { breakWindowOnlyOnRing: true, lockpickWaitSec: 1.8, emptyAirWaitSeatedSec: 1.0 },
                 passToggleCfg,
                 c.steal || {},
-                { skipWake: o.skipWake }
+                { skipWake: Boolean(o.skipWake || doorPromptAwake) }
               );
               cycleYielded = true;
               const stealRes = yield* ctx.call("steal_car", stealCallCfg);
               summary.steal = stealRes;
               if (stealRes && stealRes.hotwired) summary.hotwireCount++;
-              if (ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "menu" || (stealRes && stealRes.ok)) {
+              if (isAlreadyInVehicle(ctx.obs) || ctx.obs.s1 === "menu" || (stealRes && stealRes.ok)) {
                 summary.stolen = true;
                 stoleThisCycle = true;
                 break;
               }
-              // Shadow/bypass mode or final attempt exhausted
               if (globalShadow || (stealRes && stealRes.bypassed)) {
                 return {
                   ok: false,
@@ -534,21 +556,18 @@
                     summary: summary,
                   };
                 }
-                // Continuous mode: loop cleanly back to top of mission instead of exiting taskDone:true!
                 cycleMissedSteal = true;
                 break;
               }
-              // Otherwise still on_foot after miss -> loop back to Stage 1a scan_for_car!
             } else {
-              summary.stolen = true;
+              summary.alreadyInVehicle = isAlreadyInVehicle(ctx.obs);
               break;
             }
           }
           if (cycleMissedSteal) break;
         }
 
-        // Stage 3a: post-steal getaway burst (1.2s r2=0.65 right after a fresh steal so an angry NPC
-        // cannot yank Jason back out while stationary; skipped in shadow mode or if obstacle uC < 0.25)
+        // Stage 3a: post-steal getaway burst (ONLY after a fresh steal, never when already in_vehicle)
         if (
           stoleThisCycle &&
           !globalShadow &&
@@ -578,11 +597,25 @@
           }
         }
 
-        // Stage 3b (optional, opt-in): deterministic zero-VLM Pay 'n' Spray GPS waypoint
-        if (o.autoMarkPayNSpray && !globalShadow && !summary.payNSprayMarked && ctx.obs.s1 === "in_vehicle") {
-          cycleYielded = true;
-          const wpRes = yield* ctx.call("set_paynspray_waypoint", passToggleCfg);
-          if (wpRes && wpRes.ok) summary.payNSprayMarked = true;
+        // Stage 3b: GPS check & Pay 'n' Spray waypoint (skips pause map if purple GPS route is ALREADY visible!)
+        const liveOvPreDrive = getLiveMissionParams();
+        const wantAutoMark = (liveOvPreDrive && liveOvPreDrive.autoMarkPayNSpray !== undefined)
+          ? Boolean(liveOvPreDrive.autoMarkPayNSpray)
+          : Boolean(o.autoMarkPayNSpray);
+        if (wantAutoMark && !globalShadow && !summary.payNSprayMarked && ctx.obs.s1 === "in_vehicle") {
+          if (hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf)) {
+            summary.payNSprayMarked = true;
+            summary.payNSpraySkippedAlreadyActive = true;
+          } else {
+            cycleYielded = true;
+            const wpRes = yield* ctx.call("set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
+              gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
+            }));
+            if (wpRes && wpRes.ok) {
+              summary.payNSprayMarked = true;
+              if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
+            }
+          }
         }
 
         // Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks between slices)
@@ -620,12 +653,9 @@
           }
         }
 
-        // If we reached Stage 4 menu OR still in_vehicle (slices completed cleanly), stop retrying
         if (ctx.obs.s1 === "menu" || ctx.obs.s1 === "in_vehicle") {
           break;
         }
-        // Trial #5 fix: if NPC yanked Jason out (exited_vehicle_before_menu while on_foot),
-        // loop back to Stage 1a->1b->2 if driveCycle < maxDriveRetries!
         if (globalShadow || driveCycle >= maxDriveRetries) {
           break;
         }
@@ -664,22 +694,20 @@
         };
       }
 
-      // Continuous mode: reset transient search state and loop cleanly back to the top
-      // (yield 1 safe tick if no sub-stage yielded to prevent any tight loop on unexpected s1)
       summary.lastCarSpotReason = null;
       summary.lastNearDoorReason = null;
+      if (!isAlreadyInVehicle(ctx.obs)) {
+        summary.payNSprayMarked = false;
+      }
       if (!cycleYielded) {
-        yield copyMlAct(ctx.obs.mlAct, { stage: "on_foot", tag: "mission_continuous_idle" });
+        const idleStage = ctx.obs.s1 === "in_vehicle" ? "driving" : (ctx.obs.s1 === "menu" ? "sell_car_menu" : "on_foot");
+        yield copyMlAct(ctx.obs.mlAct, { stage: idleStage, tag: "mission_continuous_idle" });
       }
     }
   }
 
   /**
    * Top-level continuous outer intent loop (`main_loop`).
-   * Currently wraps only the `steal_and_sell_car` intent chain; loops indefinitely
-   * across completed sales (`car_sold`) or any early returns with a 1-tick neutral yield
-   * between rounds so it can never spin synchronously or drop out of MinimalFSM.
-   * Pass `cfg.maxRounds` (> 0) for bounded unit tests.
    */
   function* main_loop(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};

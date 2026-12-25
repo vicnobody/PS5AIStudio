@@ -127,9 +127,26 @@ public final class NativePS5StudioModel: ObservableObject {
     @Published public var v3VLMAssistInFlight: Bool = false
     @Published public var v3LiveOCRLines: [String] = []
     @Published public var v3LiveOCRQTEType: String = "none"
+    /// Continuous ~3Hz background Vision OCR is OFF by default (0% idle CPU); QTE/prompts use ROI + CPU feature signatures, with optional `runOneShotV3OCR()`.
+    @Published public var v3ContinuousOCREnabled: Bool = false {
+        didSet {
+            if v3ContinuousOCREnabled {
+                if isAIRunning {
+                    startV3LightweightCPUTextLoop()
+                }
+            } else {
+                stopV3LightweightCPUTextLoop()
+            }
+        }
+    }
     @Published public var autoStartMinimalFSM: Bool = true
     @Published public var legacyRuleBasedEnabled: Bool = false
     @Published public var defaultMinimalFSMEntrySkill: String = "main_loop"
+
+    /// Exposes whether the background continuous Vision OCR polling task is currently active (expected `false` by default).
+    public var isV3ContinuousOCRLoopActive: Bool {
+        v3LiveOCRLoopTask != nil
+    }
 
     // MARK: - On-Demand Local MLX VLM & Map Menu Searcher
 
@@ -264,7 +281,7 @@ public final class NativePS5StudioModel: ObservableObject {
 
     // MARK: - Init
 
-    public init(initialGoal: String? = nil) {
+    public init(initialGoal: String? = nil, startBackgroundServices: Bool = true) {
         let creds = ChiakiHostCredentials.loadFromChiakiPlist()
         self.credentials = creds
         self.hostIP = creds?.hostIP ?? "192.168.100.128"
@@ -328,15 +345,17 @@ public final class NativePS5StudioModel: ObservableObject {
             }
         }
 
-        let server = NativeLANWebServer(port: 8766, model: self)
-        self.lanServer = server
-        self.lanWebURL = server.lanURLString
-        server.start()
+        if startBackgroundServices {
+            let server = NativeLANWebServer(port: 8766, model: self)
+            self.lanServer = server
+            self.lanWebURL = server.lanURLString
+            server.start()
 
-        self.syncTraceProfilingState()
-        self.start60HzControllerLoop()
-        self.applyEnginePreset(.localWorldModelV2)
-        self.discoverPS5OnLAN(silent: true)
+            self.syncTraceProfilingState()
+            self.start60HzControllerLoop()
+            self.applyEnginePreset(.localWorldModelV2)
+            self.discoverPS5OnLAN(silent: true)
+        }
     }
 
     // MARK: - Helpers & Project Paths
@@ -634,7 +653,11 @@ public final class NativePS5StudioModel: ObservableObject {
         v3GoalText = worldModelV3.currentGoalText
         v3StatusText = worldModelV3.statusSummary
         attachV3H264FrameHandler(force: true)
-        startV3LightweightCPUTextLoop()
+        if v3ContinuousOCREnabled {
+            startV3LightweightCPUTextLoop()
+        } else {
+            stopV3LightweightCPUTextLoop()
+        }
 
         if autoStartMinimalFSM && !minimalFSM.isActive {
             let projDir = resolvedProjectDir()
@@ -668,6 +691,11 @@ public final class NativePS5StudioModel: ObservableObject {
             }
 
             if autoRes.ok {
+                let stackPreview = minimalFSM.activeCallStack.isEmpty
+                    ? minimalFSM.currentEntrySkill
+                    : minimalFSM.activeCallStack.joined(separator: " ➔ ")
+                v3StatusText = "⚡ SF: \(stackPreview) • 待步進"
+                currentDecisionSource = "⚡ MinimalFSM [\(stackPreview)]"
                 appendTimeline(
                     source: "⚡ MinimalFSM 自動啟動",
                     detail: "\(autoModeLabel) • entry=\(minimalFSM.currentEntrySkill) • skills=\(minimalFSM.registeredSkills.count) • stack=\(minimalFSM.activeCallStack.joined(separator: "→"))"
@@ -675,7 +703,7 @@ public final class NativePS5StudioModel: ObservableObject {
             } else {
                 appendTimeline(
                     source: "⚠️ MinimalFSM 啟動失敗",
-                    detail: "entry=\(entrySkill) • \(autoRes.error ?? "unknown")（退回 V3 內建引擎）"
+                    detail: "entry=\(entrySkill) • \(autoRes.error ?? "unknown")（退回 V3 純神經網路待命）"
                 )
             }
         }
@@ -1472,13 +1500,19 @@ public final class NativePS5StudioModel: ObservableObject {
                     fsmDryRunThisTick = dryRunNow
                     if let fsmRes = minimalFSM.step(obs: obs) {
                         fsmStepResultThisTick = fsmRes
+                        let stackStr = fsmRes.callStack.isEmpty
+                            ? minimalFSM.currentEntrySkill
+                            : fsmRes.callStack.joined(separator: " ➔ ")
+                        let guardNote = Self.formatMinimalFSMGuardBadge(fsmRes.guardFlags)
                         if !dryRunNow {
                             if fsmRes.emergencyStop {
                                 lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
                                 minimalFSMLastTickTs = 0
                                 minimalFSMAutoRestartPendingAtTs = 0
-                                currentDecisionSource = "🛑 MinimalFSM 急停：\(fsmRes.stopReason ?? "guard")"
-                                appendTimeline(source: "🛑 MinimalFSM", detail: "觸發靜態守護急停：\(fsmRes.stopReason ?? "unknown")")
+                                let reason = fsmRes.stopReason ?? "guard"
+                                currentDecisionSource = "🛑 MinimalFSM 急停：\(reason)"
+                                v3StatusText = "🛑 GF 急停：\(reason)"
+                                appendTimeline(source: "🛑 MinimalFSM", detail: "觸發靜態守護急停：\(reason)")
                             } else if fsmRes.taskDone {
                                 lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
                                 minimalFSMLastTickTs = 0
@@ -1486,6 +1520,7 @@ public final class NativePS5StudioModel: ObservableObject {
                                     minimalFSMAutoRestartCount += 1
                                     minimalFSMAutoRestartPendingAtTs = nowTs + 0.35
                                     currentDecisionSource = "🔄 MinimalFSM 週期完成，0.35s 後自動重啟 [\(minimalFSM.currentEntrySkill)]"
+                                    v3StatusText = "🔄 SF 週期重啟排程 [\(minimalFSM.currentEntrySkill)] #\(minimalFSMAutoRestartCount)"
                                     appendTimeline(
                                         source: "🔄 MinimalFSM 自動重啟排程",
                                         detail: "動態腳本完成 [\(minimalFSM.currentEntrySkill)]（第 \(minimalFSMAutoRestartCount) 次週期），冷卻 0.35s 後自動重啟，避免退回舊版 Swift ruleEngine"
@@ -1493,6 +1528,7 @@ public final class NativePS5StudioModel: ObservableObject {
                                 } else {
                                     minimalFSMAutoRestartPendingAtTs = 0
                                     currentDecisionSource = "✅ MinimalFSM 完成 [\(minimalFSM.currentEntrySkill)]"
+                                    v3StatusText = "✅ SF 完成 [\(minimalFSM.currentEntrySkill)]"
                                     appendTimeline(source: "✅ MinimalFSM", detail: "動態腳本完成：\(minimalFSM.currentEntrySkill)")
                                 }
                             } else {
@@ -1509,13 +1545,19 @@ public final class NativePS5StudioModel: ObservableObject {
                                 }
                                 buttons = mask
                                 currentKeys = Set(act.buttons)
-                                currentDecisionSource = "⚡ MinimalFSM [\(act.tag)]"
+                                currentDecisionSource = "⚡ MinimalFSM [\(stackStr)] • \(act.tag)\(guardNote)"
                             }
+                            worldModelV3.recordExecutedAction(
+                                lx: lx, ly: ly, rx: rx, ry: ry,
+                                r2: r2, l2: l2, buttons: buttons
+                            )
                         } else if allowLegacyRuleBasedOutput && cachedOut.valid {
                             lx = cachedOut.lx; ly = cachedOut.ly; rx = cachedOut.rx; ry = cachedOut.ry
                             r2 = cachedOut.r2; l2 = cachedOut.l2; buttons = cachedOut.buttons; currentKeys = Set(cachedOut.activeKeys)
+                            currentDecisionSource = "👁️ MinimalFSM DryRun [\(stackStr)] • \(fsmRes.action.tag)\(guardNote)"
                         } else {
                             lx = 0; ly = 0; rx = 0; ry = 0; r2 = 0; l2 = 0; buttons = 0; currentKeys = []
+                            currentDecisionSource = "👁️ MinimalFSM DryRun [\(stackStr)] • \(fsmRes.action.tag)\(guardNote)"
                         }
                     }
                 } else if isLiveControl && !passivePreviewOnly && minimalFSMAutoRestartPendingAtTs > 0 {
@@ -1629,7 +1671,29 @@ public final class NativePS5StudioModel: ObservableObject {
             if isV3RolloutRecording != recNow { isV3RolloutRecording = recNow }
             let recCnt = worldModelV3.recordedFrameCount
             if v3RecordedFrameCount != recCnt { v3RecordedFrameCount = recCnt }
-            let stText = worldModelV3.statusSummary
+            let fsmSnapForUI = minimalFSM.statusDictionary()
+            let fsmStackNow: [String] = fsmStepResultThisTick?.callStack
+                ?? ((fsmSnapForUI["activeCallStack"] as? [String]) ?? [])
+            let fsmTagNow: String = fsmStepResultThisTick?.action.tag
+                ?? ((fsmSnapForUI["lastTag"] as? String) ?? "")
+            let fsmFlagsNow: [String: Any] = fsmStepResultThisTick?.guardFlags
+                ?? ((fsmSnapForUI["guardFlags"] as? [String: Any]) ?? [:])
+            let fsmStopNow: Bool = fsmStepResultThisTick?.emergencyStop
+                ?? ((fsmSnapForUI["emergencyStop"] as? Bool) ?? false)
+            let fsmStopReasonNow: String = fsmStepResultThisTick?.stopReason
+                ?? ((fsmSnapForUI["stopReason"] as? String) ?? "")
+            let stText: String = {
+                if isAIRunning && fsmStopNow {
+                    return "🛑 GF 急停：\(fsmStopReasonNow.isEmpty ? "guard" : fsmStopReasonNow)"
+                }
+                if isAIRunning && (fsmActiveThisTick || minimalFSM.isActive), (!fsmStackNow.isEmpty || !fsmTagNow.isEmpty) {
+                    let stackLabel = fsmStackNow.isEmpty ? minimalFSM.currentEntrySkill : fsmStackNow.joined(separator: " ➔ ")
+                    let tagLabel = fsmTagNow.isEmpty ? "fsm" : fsmTagNow
+                    let guardBadge = Self.formatMinimalFSMGuardBadge(fsmFlagsNow)
+                    return "⚡ SF: \(stackLabel) • \(tagLabel)\(guardBadge)"
+                }
+                return worldModelV3.statusSummary
+            }()
             if v3StatusText != stText { v3StatusText = stText }
             let goalNow = worldModelV3.currentGoalText
             if v3GoalText != goalNow { v3GoalText = goalNow }
@@ -1642,9 +1706,45 @@ public final class NativePS5StudioModel: ObservableObject {
                 v3SemSegPreview = semImg
             }
             if let out = latestV3Out, out.valid {
-                v3Output = out
+                if !isHumanTakingOver && !hasManualRemoteInputNow && isAIRunning && fsmActiveThisTick && !fsmDryRunThisTick {
+                    let activeTag = fsmStopNow
+                        ? "GF_STOP:\(fsmStopReasonNow.isEmpty ? "guard" : fsmStopReasonNow)"
+                        : (fsmTagNow.isEmpty ? minimalFSM.currentEntrySkill : fsmTagNow)
+                    let stackLabel = fsmStackNow.isEmpty ? minimalFSM.currentEntrySkill : fsmStackNow.joined(separator: " ➔ ")
+                    let guardBadge = Self.formatMinimalFSMGuardBadge(fsmFlagsNow)
+                    let syncedExplain = "SF[\(stackLabel)] \(activeTag)\(guardBadge) | \(out.explanationZh)"
+                    v3Output = V3PipelineOutput(
+                        valid: out.valid,
+                        lx: lx, ly: ly, rx: rx, ry: ry,
+                        r2: r2, l2: l2,
+                        buttons: buttons,
+                        activeKeys: Array(currentKeys).sorted(),
+                        s2: out.s2,
+                        s1: out.s1,
+                        s0: out.s0,
+                        fsmOverride: activeTag,
+                        safetyBrakeActive: (l2 >= 180 && r2 == 0),
+                        lowConfCaution: out.lowConfCaution,
+                        needsVLMMenuAssist: out.needsVLMMenuAssist,
+                        humanTakeover: out.humanTakeover,
+                        totalAneMs: out.totalAneMs,
+                        rewardProxy: out.rewardProxy,
+                        explanationZh: syncedExplain,
+                        timestampSec: out.timestampSec,
+                        v3: out.v3,
+                        ruleAudit: V3RuleAuditSnapshot(
+                            firedRules: fsmStackNow,
+                            shadowRules: [],
+                            actionSource: "sf:\(activeTag)"
+                        ),
+                        modelVersion: out.modelVersion
+                    )
+                } else {
+                    v3Output = out
+                }
                 if !isHumanTakingOver && !hasManualRemoteInputNow && isAIRunning {
-                    if (!fsmActiveThisTick || fsmDryRunThisTick) && currentDecisionSource != out.explanationZh {
+                    let allowPureNeuralFallback = !autoStartMinimalFSM || legacyRuleBasedEnabled
+                    if !fsmActiveThisTick && minimalFSMAutoRestartPendingAtTs <= 0 && allowPureNeuralFallback && currentDecisionSource != out.explanationZh {
                         currentDecisionSource = out.explanationZh
                     }
                     let liveFPS = (worldModelV3.liveInferenceFPS * 10.0).rounded() / 10.0
@@ -2070,7 +2170,24 @@ public final class NativePS5StudioModel: ObservableObject {
         }
     }
 
-    // MARK: - V3 Lightweight ~3Hz Pure-CPU Vision OCR Loop (Strict 0% Metal GPU)
+    private static func formatMinimalFSMGuardBadge(_ flags: [String: Any]) -> String {
+        var badges: [String] = []
+        if let stage = flags["actionMaskStage"] as? String, !stage.isEmpty {
+            if let blocked = flags["actionMaskBlockedCount"] as? Int, blocked > 0 {
+                badges.append("K6:\(stage)·擋\(blocked)")
+            } else if let blockedNum = flags["actionMaskBlockedCount"] as? NSNumber, blockedNum.intValue > 0 {
+                badges.append("K6:\(stage)·擋\(blockedNum.intValue)")
+            } else {
+                badges.append("K6:\(stage)")
+            }
+        }
+        if (flags["k3NeedsHotwire"] as? Bool) == true {
+            badges.append("K3:需點火")
+        }
+        return badges.isEmpty ? "" : " [" + badges.joined(separator: " | ") + "]"
+    }
+
+    // MARK: - V3 On-Demand One-Shot Pure-CPU Vision OCR (Continuous Polling Default OFF, 0% Idle CPU)
 
     public nonisolated static func classifyV3OCRQTEType(from lines: [String]) -> String {
         let allLower = lines.joined(separator: " ").lowercased()
@@ -2121,11 +2238,36 @@ public final class NativePS5StudioModel: ObservableObject {
         return (lines, classifyV3OCRQTEType(from: lines))
     }
 
+    /// Runs a single on-demand pure-CPU OCR pass on the current frame (0% idle CPU, no continuous background polling).
+    @discardableResult
+    public func runOneShotV3OCR(cgImage: CGImage? = nil, pixelBuffer: CVPixelBuffer? = nil) async -> (lines: [String], qteType: String) {
+        let cg = cgImage ?? decoder.latestCGImage()
+        let pb = (cg == nil) ? (pixelBuffer ?? decoder.latestPixelBuffer()) : nil
+        guard cg != nil || pb != nil else {
+            v3LiveOCRLines = []
+            v3LiveOCRQTEType = "none"
+            return ([], "none")
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let result = await Task.detached(priority: .utility) {
+            Self.runV3PureCPUOCR(cgImage: cg, pixelBuffer: pb)
+        }.value
+        let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        v3LiveOCRLines = result.lines
+        v3LiveOCRQTEType = result.qteType
+        computeProfiler.record(lane: "CPU", task: "V3 OneShot OCR", durationMs: max(0.5, ocrMs))
+        return result
+    }
+
     private func startV3LightweightCPUTextLoop() {
+        guard v3ContinuousOCREnabled else {
+            stopV3LightweightCPUTextLoop()
+            return
+        }
         v3LiveOCRLoopTask?.cancel()
         v3LiveOCRLoopTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self, self.isAIRunning else { break }
+                guard let self, self.isAIRunning, self.v3ContinuousOCREnabled else { break }
                 if !self.isPureTrainingMode && !self.isHumanTakingOver && !self.mapSearchState.isRunning {
                     let cg = self.decoder.latestCGImage()
                     let pb = (cg == nil) ? self.decoder.latestPixelBuffer() : nil
@@ -2135,7 +2277,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             Self.runV3PureCPUOCR(cgImage: cg, pixelBuffer: pb)
                         }.value
                         let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-                        if !Task.isCancelled && self.isAIRunning {
+                        if !Task.isCancelled && self.isAIRunning && self.v3ContinuousOCREnabled {
                             self.v3LiveOCRLines = result.lines
                             self.v3LiveOCRQTEType = result.qteType
                             self.computeProfiler.record(lane: "CPU", task: "V3 PureCPU OCR", durationMs: max(0.5, ocrMs))

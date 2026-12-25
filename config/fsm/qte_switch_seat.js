@@ -1,6 +1,6 @@
-// qte_switch_seat.js — 「換座位 ▷ (dpad_right)」純 CPU 視覺偵測與換座技能 SF
+// qte_switch_seat.js — 「換座位 ◁/▷ (dpad_left / dpad_right)」純 CPU 視覺偵測與換座技能 SF
 // 實機擷取來源：2026-12-25 09:06 PS5 實機副駕駛座卡死畫面（POS score=0.8724 / NCC=0.9990 vs NEG 0.0005–0.0510）
-// 搭配 GF K6 `switch_seat_dpad_right` 硬性動作遮罩：換座期間只允許 `dpad_right`，屏蔽全部搖桿與其他按鍵。
+// 搭配 GF K6 `switch_seat` 硬性動作遮罩：換座期間只允許 `dpad_left` / `dpad_right`，屏蔽全部搖桿與其他按鍵。
 
 (function () {
   const SWITCH_SEAT_ROI = [0.87, 0.91, 0.99, 0.99];
@@ -68,12 +68,13 @@
       globalThis.__FSM_OVERRIDES__.nodeParams &&
       globalThis.__FSM_OVERRIDES__.nodeParams.switch_seat;
     const p = ov && typeof ov === "object" ? ov : {};
-    const num = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
+    const num = function (v, fb) { return (typeof v === "number" && Number.isFinite(v)) ? v : fb; };
     return {
       matchScore: num(p.matchScore, num(c.matchScore, 0.62)),
       clearScore: num(p.clearScore, num(c.clearScore, 0.42)),
       pressSec: num(p.pressSec, num(c.pressSec, 0.12)),
       settleSec: num(p.settleSec, num(c.settleSec, 1.80)),
+      maxMotion: num(p.maxMotion, num(c.maxMotion, 1.50)),
       maxAttempts: Math.max(1, Math.min(5, Math.round(num(p.maxAttempts, num(c.maxAttempts, 3))))),
     };
   }
@@ -88,10 +89,16 @@
     }
   }
 
+  /**
+   * Only probes CV template when truly stationary inside a vehicle:
+   * obs.s1 === "in_vehicle" AND motion < 1.5 (never while moving or during crash-grace on_foot flicker).
+   */
   function detectSwitchSeatPrompt(ctx, obs, minScore) {
     const s1 = obs ? String(obs.s1 || obs.s1State || "") : "";
-    if (s1 && s1 !== "in_vehicle") return false;
+    if (s1 !== "in_vehicle") return false;
     const params = getLiveParams(null);
+    const motion = obs ? (Number(obs.motion) || 0) : 0;
+    if (motion >= params.maxMotion) return false;
     const thresh = typeof minScore === "number" && Number.isFinite(minScore) ? minScore : params.matchScore;
     return matchSwitchSeatScore(ctx) >= thresh;
   }
@@ -117,14 +124,19 @@
       }
 
       attempts += 1;
-      // Live PS5 finding (2026-12-25): GTA VI requires a crisp short tap (~0.12s, NOT long hold);
-      // alternate dpad_left -> dpad_right -> dpad_left to cover both passenger-to-driver and RHD/backseat layouts.
+      // GTA VI requires a crisp short tap (~0.12s, NOT long hold);
+      // alternate dpad_left -> dpad_right -> dpad_left to cover passenger-to-driver and RHD/backseat layouts.
       const btn = attempts === 2 ? "dpad_right" : "dpad_left";
 
-      // Step 1: Hold dpad_left cleanly (GF K6 switch_seat masks all other inputs)
+      // Step 1: Crisp tap (GF K6 switch_seat masks all other inputs)
       let pressElapsed = 0;
       while (pressElapsed < params.pressSec) {
-        const dt = Math.max(0.005, Math.min(0.1, Number((ctx.obs || {}).dt) || 1 / 60));
+        const curObs = ctx.obs || {};
+        const curS1 = String(curObs.s1 || curObs.s1State || "unknown");
+        if (curS1 === "menu") {
+          return { ok: false, reason: "left_vehicle", attempts: attempts };
+        }
+        const dt = Math.max(0.005, Math.min(0.1, Number(curObs.dt) || 1 / 60));
         pressElapsed += dt;
         yield {
           lx: 0,
@@ -141,8 +153,22 @@
 
       // Step 2: Neutral wait for seat-shuffle animation to finish
       let settleElapsed = 0;
+      let nonVehFrames = 0;
       while (settleElapsed < params.settleSec) {
-        const dt = Math.max(0.005, Math.min(0.1, Number((ctx.obs || {}).dt) || 1 / 60));
+        const curObs = ctx.obs || {};
+        const curS1 = String(curObs.s1 || curObs.s1State || "unknown");
+        if (curS1 === "menu") {
+          return { ok: false, reason: "left_vehicle", attempts: attempts };
+        }
+        if (curS1 !== "in_vehicle" && curS1 !== "unknown") {
+          nonVehFrames++;
+          if (nonVehFrames >= 5) {
+            return { ok: false, reason: "left_vehicle", attempts: attempts };
+          }
+        } else {
+          nonVehFrames = 0;
+        }
+        const dt = Math.max(0.005, Math.min(0.1, Number(curObs.dt) || 1 / 60));
         settleElapsed += dt;
         yield {
           lx: 0,

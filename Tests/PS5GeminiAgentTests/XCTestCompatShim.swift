@@ -189,28 +189,25 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func v33_helpFSMDocsIncludeV33ObsFields() throws {
         try runSkipping { try WorldModelV33Tests().testHelpFSMDocsIncludeV33ObsFields() }
     }
+    @Test func v33_thirdPersonProtagonistEgoExclusionFromDepthClearance() throws {
+        try runSkipping { try WorldModelV33Tests().testThirdPersonProtagonistEgoExclusionFromDepthClearance() }
+    }
+    @Test func v33_minimapNavigationArrowAndCorrectedTurn() throws {
+        try runSkipping { try WorldModelV33Tests().testMinimapNavigationArrowAndCorrectedTurn() }
+    }
 
     // WorldModelV3IntegrationTests
     @Test func v3_pureANECoreMLLoadAnd30FrameRollout() throws {
         try runSkipping { try WorldModelV3IntegrationTests().testV3PureANECoreMLLoadAnd30FrameRollout() }
     }
-    @Test func v3_keyClonerAndLockpickQTEChainAndMovementShield() {
-        WorldModelV3IntegrationTests().testV3KeyClonerAndLockpickQTEChainAndMovementShield()
-    }
-    @Test func v3_highDynamicCorridorCornerPreBrakeAndSlewRateLimit() {
-        WorldModelV3IntegrationTests().testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit()
+    @Test func v3_pureV33PipelineZeroLegacyRulesAndContinuousOCRDefaultOff() throws {
+        try runSkipping { try WorldModelV3IntegrationTests().testPureV33PipelineZeroLegacyRulesAndContinuousOCRDefaultOff() }
     }
     @Test func v3_stageLockAntiRegressionAndSingleCoTConfig() {
         WorldModelV3IntegrationTests().testV3StageLockAntiRegressionAndSingleCoTConfig()
     }
     @Test func v3_mapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard() {
         WorldModelV3IntegrationTests().testV3MapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard()
-    }
-    @Test func v3_corridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout() {
-        WorldModelV3IntegrationTests().testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout()
-    }
-    @Test func v3_doorLockpickPostTriProbeAndNoMinimapCircleImmunity() {
-        WorldModelV3IntegrationTests().testV3DoorLockpickPostTriProbeAndNoMinimapCircleImmunity()
     }
 
     // V3MinimalFSMTests
@@ -235,6 +232,9 @@ struct PS5GeminiAgentSwiftTestingBridge {
     @Test func fsm_optADrivingShieldAllScenarios() throws {
         try runSkipping { try V3MinimalFSMTests().testOptADrivingShieldAllScenarios() }
     }
+    @Test func fsm_callCountsAndRecentTransitionsTrackCallReturnAndLoops() throws {
+        try runSkipping { try V3MinimalFSMTests().testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() }
+    }
 }
 
 @_cdecl("ps5_run_all_tests")
@@ -244,13 +244,12 @@ public func ps5_run_all_tests() -> Int32 {
         ("WorldModelV33Tests.testModelLoadingFallbackPriorityAndV30Defaults", { try WorldModelV33Tests().testModelLoadingFallbackPriorityAndV30Defaults() }),
         ("WorldModelV33Tests.testMinimalFSMHostPassesV33ObsFieldsToJavaScriptCore", { try WorldModelV33Tests().testMinimalFSMHostPassesV33ObsFieldsToJavaScriptCore() }),
         ("WorldModelV33Tests.testHelpFSMDocsIncludeV33ObsFields", { try WorldModelV33Tests().testHelpFSMDocsIncludeV33ObsFields() }),
+        ("WorldModelV33Tests.testThirdPersonProtagonistEgoExclusionFromDepthClearance", { try WorldModelV33Tests().testThirdPersonProtagonistEgoExclusionFromDepthClearance() }),
+        ("WorldModelV33Tests.testMinimapNavigationArrowAndCorrectedTurn", { try WorldModelV33Tests().testMinimapNavigationArrowAndCorrectedTurn() }),
         ("WorldModelV3IntegrationTests.testV3PureANECoreMLLoadAnd30FrameRollout", { try WorldModelV3IntegrationTests().testV3PureANECoreMLLoadAnd30FrameRollout() }),
-        ("WorldModelV3IntegrationTests.testV3KeyClonerAndLockpickQTEChainAndMovementShield", { WorldModelV3IntegrationTests().testV3KeyClonerAndLockpickQTEChainAndMovementShield() }),
-        ("WorldModelV3IntegrationTests.testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit", { WorldModelV3IntegrationTests().testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit() }),
+        ("WorldModelV3IntegrationTests.testPureV33PipelineZeroLegacyRulesAndContinuousOCRDefaultOff", { try WorldModelV3IntegrationTests().testPureV33PipelineZeroLegacyRulesAndContinuousOCRDefaultOff() }),
         ("WorldModelV3IntegrationTests.testV3StageLockAntiRegressionAndSingleCoTConfig", { WorldModelV3IntegrationTests().testV3StageLockAntiRegressionAndSingleCoTConfig() }),
         ("WorldModelV3IntegrationTests.testV3MapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard", { WorldModelV3IntegrationTests().testV3MapSearchCollapsedRailZeroLoopAndStage4TimeoutGuard() }),
-        ("WorldModelV3IntegrationTests.testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout", { WorldModelV3IntegrationTests().testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout() }),
-        ("WorldModelV3IntegrationTests.testV3DoorLockpickPostTriProbeAndNoMinimapCircleImmunity", { WorldModelV3IntegrationTests().testV3DoorLockpickPostTriProbeAndNoMinimapCircleImmunity() }),
         ("V3MinimalFSMTests.testLockpickQTE6StepLoopAndUnlock", { try V3MinimalFSMTests().testLockpickQTE6StepLoopAndUnlock() }),
         ("V3MinimalFSMTests.testMashSquareQTEAndClear", { try V3MinimalFSMTests().testMashSquareQTEAndClear() }),
         ("V3MinimalFSMTests.testStaticGuardsK3K4K5AndMovingExemption", { try V3MinimalFSMTests().testStaticGuardsK3K4K5AndMovingExemption() }),
@@ -258,6 +257,7 @@ public func ps5_run_all_tests() -> Int32 {
         ("V3MinimalFSMTests.testCPUFeatureMatcherSyntheticRingSeparation", { V3MinimalFSMTests().testCPUFeatureMatcherSyntheticRingSeparation() }),
         ("V3MinimalFSMTests.testCPUFeatureMatcherParityOnRealBlocker4Frames", { try V3MinimalFSMTests().testCPUFeatureMatcherParityOnRealBlocker4Frames() }),
         ("V3MinimalFSMTests.testOptADrivingShieldAllScenarios", { try V3MinimalFSMTests().testOptADrivingShieldAllScenarios() }),
+        ("V3MinimalFSMTests.testCallCountsAndRecentTransitionsTrackCallReturnAndLoops", { try V3MinimalFSMTests().testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
     var passed = 0

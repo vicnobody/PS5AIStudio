@@ -338,4 +338,123 @@ final class WorldModelV33Tests: XCTestCase {
             XCTAssertTrue(md.contains("`\(key)`"), "Missing `\(key)` in /help/fsm markdown docs")
         }
     }
+
+    // MARK: - 5. Third-Person Protagonist Ego Exclusion
+
+    func testThirdPersonProtagonistEgoExclusionFromDepthClearance() throws {
+        // Real live protagonist detection vs distant sidewalk pedestrian
+        let protagonist = V3DetBox(label: "person", classIndex: 1, cx: 0.398, cy: 0.625, w: 0.146, h: 0.389, confidence: 0.674)
+        let distantPed = V3DetBox(label: "person", classIndex: 1, cx: 0.78, cy: 0.54, w: 0.05, h: 0.12, confidence: 0.72)
+        let frontCar = V3DetBox(label: "vehicle", classIndex: 0, cx: 0.50, cy: 0.52, w: 0.16, h: 0.14, confidence: 0.85)
+        XCTAssertTrue(WorldModelV3Pipeline.isThirdPersonProtagonistBox(protagonist))
+        XCTAssertFalse(WorldModelV3Pipeline.isThirdPersonProtagonistBox(distantPed))
+        XCTAssertFalse(WorldModelV3Pipeline.isThirdPersonProtagonistBox(frontCar))
+
+        // Build synthetic [1, 1, 144, 256] Float16 depth map: open street (disp=0.20) everywhere
+        // EXCEPT a close protagonist silhouette (disp=0.88) in center-lower frame
+        let depArr = try MLMultiArray(shape: [1, 1, 144, 256], dataType: .float16)
+        let dPtr = depArr.dataPointer.bindMemory(to: Float16.self, capacity: depArr.count)
+        let dSH = depArr.strides[2].intValue
+        let dSW = depArr.strides[3].intValue
+        for y in 0..<144 {
+            for x in 0..<256 {
+                let inProtag = (x >= 100 && x < 142 && y >= 62 && y < 120)
+                dPtr[y * dSH + x * dSW] = Float16(inProtag ? 0.88 : 0.20)
+            }
+        }
+
+        // SemSeg [1, 8, 144, 256] Float16: road (class 2) everywhere except Person (class 7) on protagonist silhouette
+        let semArr = try MLMultiArray(shape: [1, 8, 144, 256], dataType: .float16)
+        let sPtr = semArr.dataPointer.bindMemory(to: Float16.self, capacity: semArr.count)
+        let sSC = semArr.strides[1].intValue
+        let sSH = semArr.strides[2].intValue
+        let sSW = semArr.strides[3].intValue
+        for i in 0..<semArr.count { sPtr[i] = Float16(0.0) }
+        for y in 0..<144 {
+            for x in 0..<256 {
+                let inProtag = (x >= 100 && x < 142 && y >= 62 && y < 120)
+                let cls = inProtag ? 7 : 2
+                sPtr[cls * sSC + y * sSH + x * sSW] = Float16(5.0)
+            }
+        }
+
+        // Without exclusion: protagonist fools center clearance into dropping low (~0.34)
+        let (_, rawCenter, _) = WorldModelV3Pipeline.compute3ZoneDepthClearance(depArr)
+        XCTAssertLessThan(rawCenter, 0.45)
+
+        // With exclusion (on-foot): center clearance recovers true open street (~0.80)!
+        let (_, cleanCenter, _) = WorldModelV3Pipeline.compute3ZoneDepthClearance(
+            depArr,
+            semArr: semArr,
+            excludeEgoProtagonist: true,
+            egoProtagonistBox: protagonist
+        )
+        XCTAssertGreaterThan(cleanCenter, 0.75)
+    }
+
+    // MARK: - 6. Minimap Player Arrow Heading & Heading-Corrected GPS Turn
+
+    func testMinimapNavigationArrowAndCorrectedTurn() throws {
+        // Create synthetic 720x405 BGRA CVPixelBuffer with:
+        // - Black disc at (0.125*720=90, 0.919*405=372) containing a white arrow pointing +30° (right of UP)
+        // - Purple GPS route line going straight UP from arrow (0° -> relative turn MUST be -30° LEFT!)
+        let w = 720, h = 405
+        var pbOpt: CVPixelBuffer? = nil
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, nil, &pbOpt)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pb = try XCTUnwrap(pbOpt)
+        CVPixelBufferLockBaseAddress(pb, [])
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        // Fill neutral grey road background
+        for y in 0..<h {
+            let row = y * bpr
+            for x in 0..<w {
+                base[row + x * 4 + 0] = 120
+                base[row + x * 4 + 1] = 120
+                base[row + x * 4 + 2] = 120
+                base[row + x * 4 + 3] = 255
+            }
+        }
+        // Draw purple GPS route straight UP from (90, 355) to (90, 315) (x=88..92)
+        for y in 315..<356 {
+            let row = y * bpr
+            for x in 88...92 {
+                base[row + x * 4 + 0] = 210 // B
+                base[row + x * 4 + 1] = 50  // G
+                base[row + x * 4 + 2] = 190 // R
+            }
+        }
+        // Draw circular black disc at (90, 372), radius 7, with white arrow pointing +30°
+        let cx = 90.0, cy = 372.0, rMax = 6.3
+        let rad = 30.0 * Double.pi / 180.0
+        let ux = sin(rad), uy = -cos(rad)
+        let vx = -uy, vy = ux
+        for dy in -7...7 {
+            for dx in -7...7 {
+                let d2 = Double(dx * dx + dy * dy)
+                if d2 > 49.0 { continue }
+                let px = Int(cx) + dx, py = Int(cy) + dy
+                let off = py * bpr + px * 4
+                let du = (Double(dx) * ux + Double(dy) * uy) / rMax
+                let dv = abs(Double(dx) * vx + Double(dy) * vy) / rMax
+                let inTri = (du >= -0.22 && du <= 0.66) && (dv <= 0.56 * (0.66 - du) / 0.88)
+                let lum: UInt8 = inTri ? 245 : 30
+                base[off + 0] = lum
+                base[off + 1] = lum
+                base[off + 2] = lum
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+
+        let nav = WorldModelV3Pipeline.scanMinimapNavigation(pb)
+        XCTAssertTrue(nav.arrowDetected)
+        XCTAssertLessThan(abs(WorldModelV3Pipeline.wrapDegrees180(nav.arrowHeadingDeg - 30.0)), 6.0)
+        XCTAssertTrue(nav.gpsRouteDetected)
+        XCTAssertEqual(nav.gpsRouteColor, "purple")
+        XCTAssertLessThan(abs(nav.gpsHeadingDeg), 6.0)
+        // Arrow is +30°, GPS is 0° -> heading-corrected turn MUST be ~ -30° (steer LEFT!)
+        XCTAssertLessThan(abs(nav.correctedTurnDeg - (-30.0)), 8.0)
+        XCTAssertLessThan(nav.correctedNavSteer, -0.35)
+    }
 }

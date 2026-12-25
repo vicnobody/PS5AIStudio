@@ -10,89 +10,251 @@ import SwiftUI
 /// and one-click RL/BC rollout video + JSONL recorder.
 public struct WorldModelV3DashboardView: View {
     @ObservedObject public var model: NativePS5StudioModel
-    @State private var customGoalDraft: String = ""
+    private var externalTabBinding: Binding<Int>?
+    private var externalWideBinding: Binding<Bool>?
+    private var externalFullScreenGraphBinding: Binding<Bool>?
 
-    public init(model: NativePS5StudioModel) {
+    @State private var internalSelectedTab: Int = 0 // 0 = 📊 模型輸出, 1 = 🌳 決策與意圖
+    @State private var internalWideCallGraph: Bool = true
+    @State private var internalFullScreenGraph: Bool = false
+    @State private var customGoalDraft: String = ""
+    @State private var showAdvTools: Bool = false
+    @State private var showOnlyLitLamps: Bool = false
+    @State private var showVLMDiagnostics: Bool = false
+
+    public init(
+        model: NativePS5StudioModel,
+        selectedTabBinding: Binding<Int>? = nil,
+        isWideCallGraphPanel: Binding<Bool>? = nil,
+        isFullWindowCallGraphOpen: Binding<Bool>? = nil
+    ) {
         self.model = model
+        self.externalTabBinding = selectedTabBinding
+        self.externalWideBinding = isWideCallGraphPanel
+        self.externalFullScreenGraphBinding = isFullWindowCallGraphOpen
+    }
+
+    private var activeTabBinding: Binding<Int> {
+        externalTabBinding ?? $internalSelectedTab
+    }
+
+    private var activeWideBinding: Binding<Bool> {
+        externalWideBinding ?? $internalWideCallGraph
+    }
+
+    private var activeFullScreenGraphBinding: Binding<Bool> {
+        externalFullScreenGraphBinding ?? $internalFullScreenGraph
     }
 
     public var body: some View {
         let out = model.v3Output
         let plan = out.valid ? out.s2 : model.worldModelV3.planner.snapshot()
         let isTakeover = model.isHumanTakingOver || out.humanTakeover
+        let stageAudit = model.worldModelV3.planner.stageAuditSnapshot()
+        let modelVer = !out.modelVersion.isEmpty ? out.modelVersion : model.worldModelV3.modelVersionTag
+        let curTab = activeTabBinding.wrappedValue
 
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 10) {
-                V3HeaderHardwareBar(
-                    isV3Model: model.worldModelV3.isV3ModelLoaded,
-                    isLoaded: model.worldModelV3.isLoaded,
-                    isLoading: model.worldModelV3.isLoading,
-                    loadError: model.worldModelV3.loadError,
-                    computeUnitsLabel: model.worldModelV3.computeUnitsLabel,
-                    visionMs: out.s1.visionMs,
-                    wmMs: out.s0.wmMs,
-                    totalAneMs: out.totalAneMs,
-                    actualFPS: model.computeProfiler.blockStat("v3_wm").hz,
-                    streamFPS: model.streamFPS,
-                    isAIRunning: model.isAIRunning,
-                    isMapSearchRunning: model.mapSearchState.isRunning,
-                    isVLMAssistInFlight: model.v3VLMAssistInFlight,
-                    isHumanTakeover: isTakeover,
-                    statusText: model.v3StatusText
-                )
+        VStack(spacing: 0) {
+            // 2-Tab Cockpit Switcher + 1-Click Wide / Full-Screen Call Graph Debug Controls
+            HStack(spacing: 6) {
+                Picker("", selection: activeTabBinding) {
+                    Text("📊 模型輸出").tag(0)
+                    Text("🌳 決策與意圖").tag(1)
+                }
+                .pickerStyle(.segmented)
 
-                V3StatusIndicatorsBar(
-                    v3: out.v3,
-                    k1k5: model.worldModelV3.latestWatchdogK1K5,
-                    stageRegressionCount: model.worldModelV3.planner.stageAuditSnapshot().regressionCount,
-                    liveInferenceFPS: model.worldModelV3.liveInferenceFPS,
-                    pausePhase: model.v3PausePlanPhase,
-                    invertCameraPitchY: $model.v3InvertCameraPitchY,
-                    vlmAssistEnabled: $model.v3VLMAssistEnabled,
-                    vlmMapAndSellOnly: $model.v3VLMMapAndSellOnly,
-                    intentStageLockEnabled: $model.v3IntentStageLockEnabled
-                )
-
-                V3RuleEngineCard(
-                    entries: model.v3RuleEntries.isEmpty
-                        ? model.worldModelV3.ruleEngine.statusEntries()
-                        : model.v3RuleEntries,
-                    actionSource: out.ruleAudit.actionSource,
-                    onSetMode: { id, mode in
-                        model.setV3RuleMode(ruleId: id, mode: mode)
-                    },
-                    onResetStats: {
-                        model.resetV3RuleStats()
+                if curTab == 1 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            activeWideBinding.wrappedValue.toggle()
+                        }
+                    } label: {
+                        Text(activeWideBinding.wrappedValue ? "⇄ 寬版:ON" : "⇄ 寬版")
+                            .font(.system(size: 10, weight: .bold))
                     }
-                )
+                    .buttonStyle(.bordered)
+                    .tint(activeWideBinding.wrappedValue ? .cyan : .gray)
+                    .controlSize(.small)
+                    .help("切換右側決策與呼叫圖寬欄模式 (760–860pt vs 480pt)")
+                }
 
-                V3S2IntentChainCard(
-                    plan: plan,
-                    activeIntentBankKey: out.valid ? out.s0.intentBankKey : plan.activeNode.intentBankKey,
-                    customGoalDraft: $customGoalDraft,
-                    pausePlanEnabled: $model.v3PausePlanEnabled,
-                    pausePlanPhase: model.v3PausePlanPhase,
-                    pausePlanGoalPrompt: $model.v3PausePlanGoalPrompt,
-                    pausePlanSteps: model.v3PausePlanSteps,
-                    activePauseStepIndex: out.v3.pausePlanStepIndex,
-                    onSelectGoal: { goal in
-                        model.setV3Goal(goal)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        activeFullScreenGraphBinding.wrappedValue = true
                     }
-                )
-
-                V3S1PerceptionMatrixCard(
-                    s1: out.s1,
-                    needsVLMMenuAssist: out.needsVLMMenuAssist
-                )
-
-                V3VLMAndLLMOutputCard(
-                    model: model,
-                    needsVLMMenuAssist: out.needsVLMMenuAssist
-                )
+                } label: {
+                    Text("🔍 全畫面呼叫圖")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .controlSize(.small)
+                .help("開啟大尺寸全畫面 SF/GF Call Graph 即時除錯工作台")
             }
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 5)
+            .background(Color(red: 0.052, green: 0.070, blue: 0.112))
+
+            // Always-Visible Compact ⚡ xPU Live Strip (Default ON at startup — no hidden toggle needed)
+            V3LiveXPUStripView(model: model, out: out)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+                .background(Color(red: 0.052, green: 0.070, blue: 0.112))
+
+            Divider().background(Color.white.opacity(0.10))
+
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if curTab == 0 {
+                        // TAB 1: 📊 模型輸出 (Header + Top-3 S1 | S0 + Live SF Decision & 3-in-1 Corridor + Collapsible Adv Tools)
+                        V3HeaderHardwareBar(
+                            modelVersionTag: modelVer,
+                            isV3Model: model.worldModelV3.isV3ModelLoaded,
+                            isLoaded: model.worldModelV3.isLoaded,
+                            isLoading: model.worldModelV3.isLoading,
+                            loadError: model.worldModelV3.loadError,
+                            computeUnitsLabel: model.worldModelV3.computeUnitsLabel,
+                            visionMs: out.s1.visionMs,
+                            wmMs: out.s0.wmMs,
+                            totalAneMs: out.totalAneMs,
+                            actualFPS: model.computeProfiler.blockStat("v3_wm").hz,
+                            streamFPS: model.streamFPS,
+                            egoSpeed: out.s0.egoSpeed,
+                            closingRateC: out.s0.closingRateC,
+                            stageRegressionCount: stageAudit.regressionCount,
+                            isAIRunning: model.isAIRunning,
+                            isMapSearchRunning: model.mapSearchState.isRunning,
+                            isVLMAssistInFlight: model.v3VLMAssistInFlight,
+                            isHumanTakeover: isTakeover,
+                            statusText: model.v3StatusText
+                        )
+
+                        // Side-by-Side: Vertical Top-3 S1 Game States | S0 Decision Confidence & Safety Monitor
+                        HStack(alignment: .top, spacing: 8) {
+                            V3Top3VerticalS1Card(
+                                s1: out.s1,
+                                needsVLMMenuAssist: out.needsVLMMenuAssist
+                            )
+                            .frame(maxWidth: .infinity)
+
+                            V3CompactS0SafetyCard(
+                                out: out,
+                                minimalFSMStatus: model.minimalFSM.statusDictionary(),
+                                isHumanTakeover: isTakeover
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+
+                        // Live Web-Synced SF Decision Chain, K6 Mask, 1-Click Takeover & 9-Bin 3-in-1 Driving Corridor Card
+                        V3LiveSFDecisionAndCorridorSummaryCard(
+                            model: model,
+                            out: out,
+                            isHumanTakeover: isTakeover,
+                            onOpenCallGraphTab: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    activeTabBinding.wrappedValue = 1
+                                }
+                            },
+                            onOpenFullScreenCallGraph: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    activeFullScreenGraphBinding.wrappedValue = true
+                                }
+                            }
+                        )
+
+                        // Collapsible Advanced Engineering Controls (matches Web `🛠️ 進階工程控制`, folded by default)
+                        V3CardContainer(accent: .purple.opacity(0.55)) {
+                            DisclosureGroup(isExpanded: $showAdvTools) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    V3StatusIndicatorsBar(
+                                        v3: out.v3,
+                                        k1k5: model.worldModelV3.latestWatchdogK1K5,
+                                        stageRegressionCount: stageAudit.regressionCount,
+                                        liveInferenceFPS: model.worldModelV3.liveInferenceFPS,
+                                        pausePhase: model.v3PausePlanPhase,
+                                        invertCameraPitchY: $model.v3InvertCameraPitchY,
+                                        vlmAssistEnabled: $model.v3VLMAssistEnabled,
+                                        vlmMapAndSellOnly: $model.v3VLMMapAndSellOnly,
+                                        intentStageLockEnabled: $model.v3IntentStageLockEnabled
+                                    )
+                                    V3RolloutRecorderCard(
+                                        isRecording: model.isV3RolloutRecording,
+                                        recordedFrames: model.worldModelV3.recorder.currentFrameCount,
+                                        humanTakeoverFrames: model.worldModelV3.recorder.currentHumanTakeoverFrames,
+                                        lowConfFrames: model.worldModelV3.recorder.currentLowConfFrames,
+                                        safetyBrakeFrames: model.worldModelV3.recorder.currentSafetyBrakeFrames,
+                                        liveRewardProxy: out.rewardProxy,
+                                        lastRunPath: model.worldModelV3.lastRolloutSummary?.folderPath ?? "",
+                                        lastSummary: model.worldModelV3.lastRolloutSummary,
+                                        onToggleRecording: {
+                                            model.toggleV3RolloutRecording()
+                                        }
+                                    )
+                                }
+                                .padding(.top, 6)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text("🛠️ 進階工程控制")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.88))
+                                    Text("(單一思維鏈 / VLM / 錄影收集)")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                }
+                            }
+                        }
+                    } else {
+                        // TAB 2: 🌳 決策與意圖 (Unified Mission Roadmap + Native Interactive SF/GF Live Call Graph)
+                        V3UnifiedRoadmapAndPerceptionCard(
+                            modelVersionTag: modelVer,
+                            plan: plan,
+                            out: out,
+                            stageRegressionCount: stageAudit.regressionCount,
+                            minimalFSMStatus: model.minimalFSM.statusDictionary(),
+                            isHumanTakeover: isTakeover,
+                            customGoalDraft: $customGoalDraft,
+                            onlyLitFilter: $showOnlyLitLamps,
+                            onSelectGoal: { goal in
+                                model.setV3Goal(goal)
+                            }
+                        )
+
+                        V3MinimalFSMCallGraphCard(
+                            model: model,
+                            out: out,
+                            isHumanTakeover: isTakeover,
+                            onlyLitFilter: showOnlyLitLamps,
+                            onOpenFullScreenDebug: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    activeFullScreenGraphBinding.wrappedValue = true
+                                }
+                            }
+                        )
+
+                        V3CardContainer(accent: .purple.opacity(0.4)) {
+                            DisclosureGroup(isExpanded: $showVLMDiagnostics) {
+                                V3VLMAndLLMOutputCard(
+                                    model: model,
+                                    needsVLMMenuAssist: out.needsVLMMenuAssist
+                                )
+                                .padding(.top, 6)
+                            } label: {
+                                Text("🧪 VLM / Minimal Core FSM 進階除錯面板")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+            }
         }
         .background(V3Palette.rootBackground)
+        .onAppear {
+            model.setMiniTraceExpanded(true)
+        }
     }
 }
 
@@ -146,6 +308,7 @@ private struct V3CardContainer<Content: View>: View {
 // MARK: - 1. Header & Hardware Bar
 
 private struct V3HeaderHardwareBar: View {
+    let modelVersionTag: String
     let isV3Model: Bool
     let isLoaded: Bool
     let isLoading: Bool
@@ -156,6 +319,9 @@ private struct V3HeaderHardwareBar: View {
     let totalAneMs: Double
     let actualFPS: Double
     let streamFPS: Int
+    let egoSpeed: Double
+    let closingRateC: Double
+    let stageRegressionCount: Int
     let isAIRunning: Bool
     let isMapSearchRunning: Bool
     let isVLMAssistInFlight: Bool
@@ -194,30 +360,31 @@ private struct V3HeaderHardwareBar: View {
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
-                            Text((isV3Model || !isLoaded) ? "🧠 V3-EgoMemory" : "🧠 V3 (Fallback)")
-                                .font(.system(size: 13.5, weight: .bold))
+                            Text("🧠 \(modelVersionTag.isEmpty ? (isV3Model ? "V3.3-FlowWarp-PhysRisk" : "V3 (Fallback)") : modelVersionTag)")
+                                .font(.system(size: 12.5, weight: .bold))
                                 .foregroundColor(.white)
-                            Text((isV3Model || !isLoaded) ? "(8.199M · 5.45ms · RoPE+32Mem)" : "(Fallback)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.mint.opacity(0.92))
+                                .lineLimit(1)
                         }
                         HStack(spacing: 5) {
                             Text("ANE-Only (0% GPU)")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
                                 .background(Color.green.opacity(0.22))
                                 .foregroundColor(.green)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .stroke(Color.green.opacity(0.55), lineWidth: 0.8)
-                                )
                                 .cornerRadius(4)
                                 .help("CoreML Compute Units: \(computeUnitsLabel)")
 
-                            Text(isLoaded ? "🟢 模型就緒" : (isLoading ? "⏳ 載入中" : "⚪ 未載入"))
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundColor(isLoaded ? .mint : (isLoading ? .yellow : .secondary))
+                            Text(String(format: "🏎️ %.2f · 逼近 %+.2f", egoSpeed, closingRateC))
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(.cyan)
+
+                            if stageRegressionCount > 0 {
+                                Text("倒退:\(stageRegressionCount)")
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.orange)
+                            }
                         }
                     }
 
@@ -472,186 +639,8 @@ private struct V3StatusIndicatorsBar: View {
     }
 }
 
-// MARK: - 1C. Modular Pluggable Rule Engine Stack (Active / Shadow / Off Hot-Switch)
-
-private struct V3RuleEngineCard: View {
-    let entries: [V3RuleStatusEntry]
-    let actionSource: String
-    let onSetMode: (String, V3RuleMode) -> Void
-    let onResetStats: () -> Void
-    @State private var expanded: Bool = false
-
-    private func modeColor(_ mode: V3RuleMode) -> Color {
-        switch mode {
-        case .active: return .green
-        case .shadow: return .yellow
-        case .off: return .secondary
-        }
-    }
-
-    var body: some View {
-        let activeCount = entries.filter { $0.mode == .active }.count
-        let shadowCount = entries.filter { $0.mode == .shadow }.count
-        let firingNow = entries.filter { $0.firedThisFrame }
-
-        V3CardContainer(accent: firingNow.isEmpty ? .indigo : .orange) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.indigo)
-                            Text("🧩 Rule Stack (\(activeCount) 開 / \(shadowCount) 影 / \(entries.count) 總)")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundColor(.white.opacity(0.92))
-                        }
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 4)
-
-                    Text("控制源: \(actionSource)")
-                        .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
-                        .foregroundColor(actionSource == "ml" ? .green : .orange)
-                        .lineLimit(1)
-
-                    if expanded {
-                        Button("歸零統計") {
-                            onResetStats()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                }
-
-                if !expanded && !firingNow.isEmpty {
-                    HStack(spacing: 4) {
-                        Text("⚡ 介入中:")
-                            .font(.system(size: 9.0, weight: .bold))
-                            .foregroundColor(.orange)
-                        Text(firingNow.map { $0.titleZh }.joined(separator: " · "))
-                            .font(.system(size: 9.0, weight: .medium))
-                            .foregroundColor(.white.opacity(0.86))
-                            .lineLimit(1)
-                    }
-                }
-
-                if expanded {
-                    ForEach(V3RuleStage.allCases, id: \.rawValue) { stage in
-                        let stageRules = entries.filter { $0.stage == stage }
-                        if !stageRules.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(stage.labelZh)
-                                    .font(.system(size: 9.0, weight: .bold))
-                                    .foregroundColor(.cyan.opacity(0.85))
-                                    .padding(.top, 2)
-
-                                ForEach(stageRules) { rule in
-                                    HStack(spacing: 6) {
-                                        Circle()
-                                            .fill(rule.firedThisFrame ? Color.orange : modeColor(rule.mode).opacity(0.65))
-                                            .frame(width: 6, height: 6)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(rule.titleZh)
-                                                .font(.system(size: 9.5, weight: .semibold))
-                                                .foregroundColor(rule.mode == .off ? .secondary : .white.opacity(0.92))
-                                                .lineLimit(1)
-                                            Text(String(format: "%@ · 介入 %.1f%% (實:%d 影:%d)", rule.id, rule.interventionRatePct, rule.activeFireCount, rule.shadowFireCount))
-                                                .font(.system(size: 8.2, design: .monospaced))
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer(minLength: 4)
-                                        HStack(spacing: 2) {
-                                            ForEach(V3RuleMode.allCases, id: \.rawValue) { m in
-                                                let selected = (rule.mode == m)
-                                                Button {
-                                                    onSetMode(rule.id, m)
-                                                } label: {
-                                                    Text(m == .active ? "開" : (m == .shadow ? "影" : "關"))
-                                                        .font(.system(size: 8.5, weight: selected ? .bold : .medium))
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 2)
-                                                        .background(selected ? modeColor(m).opacity(0.32) : Color.white.opacity(0.05))
-                                                        .foregroundColor(selected ? modeColor(m) : .secondary)
-                                                        .cornerRadius(3)
-                                                }
-                                                .buttonStyle(.plain)
-                                            }
-                                        }
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3.5)
-                                    .background(V3Palette.canvasWell)
-                                    .cornerRadius(4)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 // MARK: - 2. Live Perception Previews (Horizontal 3-Column Strip Below Game Video: Depth | SemSeg+Det | Traj5)
-
-/// Direct 60 FPS CALayer image view — renders into a dedicated child `CALayer` sublayer
-/// so AppKit's layer-backed NSView never overwrites or stalls `contents` on SwiftUI redraws.
-private struct V3LiveCALayerImageView: NSViewRepresentable {
-    let relay: V3PreviewLayerRelay
-    let channel: V3PreviewLayerRelay.Channel
-    let pixelated: Bool
-
-    final class LayerHostView: NSView {
-        let contentLayer = CALayer()
-
-        override init(frame frameRect: NSRect) {
-            super.init(frame: frameRect)
-            setupLayer()
-        }
-        required init?(coder: NSCoder) {
-            super.init(coder: coder)
-            setupLayer()
-        }
-        private func setupLayer() {
-            wantsLayer = true
-            contentLayer.contentsGravity = .resizeAspectFill
-            contentLayer.masksToBounds = true
-            contentLayer.actions = [
-                "contents": NSNull(),
-                "bounds": NSNull(),
-                "position": NSNull()
-            ]
-            layer?.addSublayer(contentLayer)
-        }
-        override func layout() {
-            super.layout()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            contentLayer.frame = bounds
-            CATransaction.commit()
-        }
-    }
-
-    func makeNSView(context: Context) -> LayerHostView {
-        let v = LayerHostView()
-        v.contentLayer.magnificationFilter = pixelated ? .nearest : .linear
-        v.contentLayer.minificationFilter = .linear
-        relay.attach(layer: v.contentLayer, channel: channel)
-        return v
-    }
-
-    func updateNSView(_ nsView: LayerHostView, context: Context) {
-        let targetFilter: CALayerContentsFilter = pixelated ? .nearest : .linear
-        if nsView.contentLayer.magnificationFilter != targetFilter {
-            nsView.contentLayer.magnificationFilter = targetFilter
-        }
-    }
-}
+// `V3LiveCALayerImageView` now lives in `V3NativeVideoOverlayView.swift` so both the strip & AR video overlay share it.
 
 struct V3PerceptionStripView: View {
     let previewRelay: V3PreviewLayerRelay
@@ -1203,8 +1192,8 @@ private struct V3Traj5MiniCanvasView: View {
                     )
                 }
 
-                // Secondary detections
-                for det in detections {
+                // External detections only (exclude third-person protagonist / chase-cam ego car!)
+                for det in detections where !det.isEgo {
                     if let nv = nearestVehicle, det == nv { continue }
                     let rect = CGRect(
                         x: CGFloat(det.cx - det.w * 0.5) * w,
@@ -1215,8 +1204,8 @@ private struct V3Traj5MiniCanvasView: View {
                     ctx.stroke(Path(rect), with: .color(.cyan.opacity(0.42)), lineWidth: 1)
                 }
 
-                // Nearest vehicle box
-                if let veh = nearestVehicle {
+                // Nearest external vehicle box
+                if let veh = nearestVehicle, !veh.isEgo {
                     let rect = CGRect(
                         x: max(2, CGFloat(veh.cx - veh.w * 0.5) * w),
                         y: max(2, CGFloat(veh.cy - veh.h * 0.5) * h),
@@ -1236,11 +1225,12 @@ private struct V3Traj5MiniCanvasView: View {
                 egoTri.closeSubpath()
                 ctx.fill(egoTri, with: .color(.white.opacity(0.90)))
 
-                // 5-Point Future Trajectory Polyline
+                // 5-Point Future Trajectory Polyline (forward mapped: pt[1] from +0.78 bottom -> -0.35 horizon)
                 let pts: [CGPoint] = traj5.compactMap { p in
                     guard p.count >= 2 else { return nil }
-                    let px = CGFloat(max(0.05, min(0.95, p[0] * 0.5 + 0.5))) * w
-                    let py = CGFloat(max(0.10, min(0.90, p[1] * 0.5 + 0.5))) * h
+                    let px = CGFloat(max(0.08, min(0.92, p[0] * 0.42 + 0.5))) * w
+                    let fwd = max(0.08, min(1.0, (0.78 - p[1]) / 1.12))
+                    let py = (h - 10) - CGFloat(fwd) * (h - 18)
                     return CGPoint(x: px, y: py)
                 }
 

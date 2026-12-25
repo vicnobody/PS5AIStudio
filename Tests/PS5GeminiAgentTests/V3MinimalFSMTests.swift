@@ -53,11 +53,17 @@ final class V3MinimalFSMTests: XCTestCase {
         var holdTicks = 0
         var unlocked = false
 
-        let matcher = MockMatcher { _, _ in
+        let matcher = MockMatcher { _, sig in
             let diff = abs((((curAngleDeg - 125.0) + 540.0).truncatingRemainder(dividingBy: 360.0)) - 180.0)
+            let isHotRed = (sig["id"] as? String) == "lockpick_hot_red_v1"
+            if isHotRed {
+                if diff < 8.0 { return 0.88 }
+                if diff < 25.0 { return 0.36 }
+                return 0.08
+            }
             if diff < 8.0 { return 1.00 }
-            if diff < 25.0 { return 0.72 }
-            return 0.60
+            if diff < 25.0 { return 0.76 }
+            return 0.70
         }
 
         let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: matcher)
@@ -349,6 +355,108 @@ final class V3MinimalFSMTests: XCTestCase {
         XCTAssertEqual(lastStep.action.tag, "opt_a_ood_caution")
         XCTAssertEqual(lastStep.action.r2, 0.52, accuracy: 0.02)
         XCTAssertFalse(lastStep.emergencyStop)
+    }
+
+    func testCallCountsAndRecentTransitionsTrackCallReturnAndLoops() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function() { return { stop: false, flags: {} }; };
+        """
+        let callGraphJS = """
+        registerSkill("qte_lockpick", function*(ctx, cfg) {
+          yield { tag: "lockpick_sweep" };
+          return { ok: true, reason: "unlocked" };
+        });
+        registerSkill("steal_car", function*(ctx, cfg) {
+          yield { tag: "steal_hold_tri" };
+          const r = yield* ctx.call("qte_lockpick", {});
+          return { ok: r.ok, reason: "car_stolen" };
+        });
+        registerSkill("steal_and_sell_car", function*(ctx, cfg) {
+          const st = yield* ctx.call("steal_car", {});
+          yield { tag: "corridor_sf_drive" };
+          return { ok: st.ok, reason: "car_sold" };
+        });
+        registerSkill("main_loop", function*(ctx, cfg) {
+          for (let round = 0; round < 3; round++) {
+            yield* ctx.call("steal_and_sell_car", {});
+            if (round < 2) {
+              yield { tag: "main_loop_next_round" };
+            }
+          }
+          return { ok: true, reason: "main_loop_completed" };
+        });
+        """
+
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let controller = V3MinimalFSMController()
+        try controller.hotReload(
+            projectDir: projectRoot.path,
+            taskScripts: [guardsJS, callGraphJS],
+            entrySkill: "main_loop",
+            activate: true
+        ).get()
+
+        // Initial start records main_loop callCount = 1
+        XCTAssertEqual(controller.callCounts["main_loop"], 1)
+
+        // Step through all 3 rounds of main_loop -> steal_and_sell_car -> steal_car -> qte_lockpick
+        var ticks = 0
+        while controller.isActive && ticks < 40 {
+            let res = try XCTUnwrap(controller.step(obs: makeObs()))
+            XCTAssertFalse(res.emergencyStop)
+            ticks += 1
+        }
+        XCTAssertFalse(controller.isActive, "main_loop (3 bounded rounds) should finish cleanly")
+
+        let counts = controller.callCounts
+        XCTAssertEqual(counts["main_loop"], 3, "main_loop should count 3 total loop rounds")
+        XCTAssertEqual(counts["steal_and_sell_car"], 3)
+        XCTAssertEqual(counts["steal_car"], 3)
+        XCTAssertEqual(counts["qte_lockpick"], 3)
+
+        let status = controller.statusDictionary()
+        let encoded = try JSONSerialization.data(withJSONObject: status, options: [])
+        XCTAssertGreaterThan(encoded.count, 64)
+
+        let statusCounts = try XCTUnwrap(status["callCounts"] as? [String: Int])
+        XCTAssertEqual(statusCounts["qte_lockpick"], 3)
+        XCTAssertEqual(statusCounts["main_loop"], 3)
+
+        let transitions = try XCTUnwrap(status["recentTransitions"] as? [[String: Any]])
+        XCTAssertLessThanOrEqual(transitions.count, 12, "recentTransitions ring buffer must be bounded to <= 12 events")
+        XCTAssertEqual(transitions.count, 12, "3 rounds (>12 events) should fill the 12-event ring buffer")
+
+        let hasCall = transitions.contains {
+            ($0["type"] as? String) == "call"
+                && ($0["from"] as? String) == "steal_car"
+                && ($0["to"] as? String) == "qte_lockpick"
+        }
+        let hasLockpickReturn = transitions.contains {
+            ($0["type"] as? String) == "return"
+                && ($0["from"] as? String) == "qte_lockpick"
+                && ($0["to"] as? String) == "steal_car"
+                && ($0["reason"] as? String) == "unlocked"
+        }
+        let hasSoldReturn = transitions.contains {
+            ($0["type"] as? String) == "return"
+                && ($0["from"] as? String) == "steal_and_sell_car"
+                && ($0["to"] as? String) == "main_loop"
+                && ($0["reason"] as? String) == "car_sold"
+        }
+        let hasLoop = transitions.contains {
+            ($0["type"] as? String) == "loop"
+                && ($0["from"] as? String) == "main_loop"
+                && ($0["to"] as? String) == "main_loop"
+        }
+        XCTAssertTrue(hasCall, "Expected CALL transition steal_car -> qte_lockpick in \(transitions)")
+        XCTAssertTrue(hasLockpickReturn, "Expected RETURN transition qte_lockpick -> steal_car (reason=unlocked) in \(transitions)")
+        XCTAssertTrue(hasSoldReturn, "Expected RETURN transition steal_and_sell_car -> main_loop (reason=car_sold) in \(transitions)")
+        XCTAssertTrue(hasLoop, "Expected LOOP transition on main_loop in \(transitions)")
     }
 
     private func makeSyntheticRingCGImage(width w: Int, height h: Int, drawRing: Bool) -> CGImage {

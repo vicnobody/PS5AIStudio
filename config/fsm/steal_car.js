@@ -12,7 +12,7 @@
 (function () {
   function safeDt(obs) {
     const dt = obs && Number(obs.dt);
-    return dt > 0 ? dt : 1 / 60;
+    return (dt > 0 && dt <= 0.25) ? dt : 1 / 60;
   }
 
   function getToggles(cfg) {
@@ -99,6 +99,9 @@
     const tag = makeTag("steal_k3_hotwire", toggles, true);
 
     while (elapsed < durationSec) {
+      if (ctx.obs && ctx.obs.s1 === "menu") {
+        return { ok: false, reason: "aborted_in_menu", hotwired: false, elapsed: elapsed };
+      }
       const dt = safeDt(ctx.obs);
       if (stopOnInVehicle) {
         if (elapsed > 0.35 && (ctx.obs.s1 === "in_vehicle" || ctx.obs.engineRunning)) {
@@ -180,6 +183,10 @@
       lockpick: {},
     }, c);
 
+    if (ctx.obs && ctx.obs.s1 === "menu") {
+      return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
+    }
+
     // Global allOff / dryRun shadow mode: full passthrough without button injection
     if (globalShadow) {
       let elapsed = 0;
@@ -193,18 +200,23 @@
       return { ok: false, reason: "steal_car_shadow_bypass", bypassed: true, elapsed: elapsed };
     }
 
-    // Phase 1: steal_wake_cam (0.25s tap triangle + 1.2s wait, skippable via cfg.skipWake)
-    if (!o.skipWake && !isSeated(ctx.obs)) {
+    // Phase 1: steal_wake_cam (0.25s tap triangle + 1.2s wait; skipped via cfg.skipWake OR when △ door prompt qteCls===1 is already awake)
+    const promptAlreadyAwake = Number(ctx.obs && ctx.obs.qteCls) === 1;
+    if (!o.skipWake && !promptAlreadyAwake && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
       let t = 0;
-      while (t < o.wakeTapSec && !isSeated(ctx.obs)) {
+      while (t < o.wakeTapSec && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         t += safeDt(ctx.obs);
       }
       t = 0;
-      while (t < o.wakeWaitSec && !isSeated(ctx.obs)) {
+      while (t < o.wakeWaitSec && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
         t += safeDt(ctx.obs);
       }
+    }
+
+    if (ctx.obs && ctx.obs.s1 === "menu") {
+      return { ok: false, reason: "aborted_in_menu" };
     }
 
     // Phase 2: steal_hold_tri (1.35s hold triangle to trigger door lockpick + 0.6s settle)
@@ -213,7 +225,7 @@
     let maxMotionAfterHoldTri = 0;
     if (!skipLockpickForBreakWindow && !isSeated(ctx.obs)) {
       let t = 0;
-      while (!isSeated(ctx.obs)) {
+      while (!isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
         const liveStealOv = getLiveStealParams();
         const liveTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
           ? Math.max(0.05, Number(liveStealOv.triHoldSec))
@@ -225,12 +237,16 @@
         t += safeDt(ctx.obs);
       }
       t = 0;
-      while (t < o.holdSettleSec && !isSeated(ctx.obs)) {
+      while (t < o.holdSettleSec && !isSeated(ctx.obs) && ctx.obs.s1 !== "menu") {
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
         t += safeDt(ctx.obs);
       }
+    }
+
+    if (ctx.obs && ctx.obs.s1 === "menu") {
+      return { ok: false, reason: "aborted_in_menu" };
     }
 
     // Phase 3: qte_lockpick (active when doorLockpickQTE === true, shadow negative-sample mode when false)
@@ -280,11 +296,12 @@
     if (lockpickConfirmedPeak && !ctx.obs.engineRunning && toggles.hotwireK3) {
       let bt = 0;
       const boardCap = Math.max(0, Number(o.postLockpickBoardSec) || 0);
-      while (bt < boardCap && !ctx.obs.engineRunning && ctx.obs.s1 !== "in_vehicle") {
+      while (bt < boardCap && !ctx.obs.engineRunning && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
         yield { buttons: [], stage: "qte_mash_circle", tag: "steal_post_lockpick_board" };
         bt += safeDt(ctx.obs);
       }
-      if (!ctx.obs.engineRunning) {
+      const alreadyDriving = ctx.obs.s1 === "in_vehicle" && (Number(ctx.obs.motion) || 0) >= 1.2;
+      if (!ctx.obs.engineRunning && !alreadyDriving && ctx.obs.s1 !== "menu") {
         postLockpickHotwireRes = yield* ctx.call("k3_hotwire", {
           toggles: toggles,
           hotwireSec: o.postLockpickHotwireSec,

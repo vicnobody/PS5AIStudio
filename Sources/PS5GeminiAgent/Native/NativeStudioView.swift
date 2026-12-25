@@ -35,6 +35,9 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
 
         model.refreshAvailableLocalMetaVLMs()
         model.connect()
+        // Show main window when the App is launched; closing the window (`×` / Cmd+W) destroys the window
+        // while keeping PS5 streaming + Web API (:8766/:8767) running in the menu bar (`🎮 PS5`).
+        showMainWindow()
         app.run()
     }
 
@@ -55,7 +58,10 @@ public final class NativeStudioWindowController: NSObject, NSApplicationDelegate
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        return false
+        if !flag {
+            showMainWindow()
+        }
+        return true
     }
 
     private func setupMenuBarStatusItem() {
@@ -210,6 +216,14 @@ public struct NativeStudioView: View {
     @State private var studioMode: Int = 0 // 0 = 🧠 V3 世界模型, 1 = 🎬 純錄影訓練模式
     @State private var showModelSetupSheet: Bool = false
     @State private var isResourceChartExpanded: Bool = true
+    @State private var isVideoOverlayOn: Bool = false
+    @State private var overlayDepthOn: Bool = true
+    @State private var overlaySemOn: Bool = true
+    @State private var overlayNavOn: Bool = true
+    @State private var isPerceptionRowCollapsed: Bool = false
+    @State private var dashboardSelectedTab: Int = 0
+    @State private var isWideCallGraphSidebar: Bool = true
+    @State private var isFullWindowCallGraphOpen: Bool = false
 
     public init(model: NativePS5StudioModel) {
         self.model = model
@@ -221,33 +235,63 @@ public struct NativeStudioView: View {
             topBar
             Divider().background(Color.white.opacity(0.10))
 
-            HStack(spacing: 0) {
-                leftStage
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 0)
-                            .stroke(
-                                (model.isRecordingEpisode || model.isV3RolloutRecording) ? Color.red : Color.clear,
-                                lineWidth: (model.isRecordingEpisode || model.isV3RolloutRecording) ? 3 : 0
-                            )
-                            .allowsHitTesting(false)
-                    )
+            GeometryReader { geo in
+                let rightSidebarWidth: CGFloat = (dashboardSelectedTab == 1 && isWideCallGraphSidebar)
+                    ? min(860, max(700, (geo.size.width * 0.58).rounded()))
+                    : 480
 
-                if !isPureTraining {
-                    Divider().background(Color.white.opacity(0.14))
-                    WorldModelV3DashboardView(model: model)
-                        .frame(width: 480)
-                        .transition(.move(edge: .trailing))
+                ZStack {
+                    HStack(spacing: 0) {
+                        leftStage
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 0)
+                                    .stroke(
+                                        (model.isRecordingEpisode || model.isV3RolloutRecording) ? Color.red : Color.clear,
+                                        lineWidth: (model.isRecordingEpisode || model.isV3RolloutRecording) ? 3 : 0
+                                    )
+                                    .allowsHitTesting(false)
+                            )
+
+                        if !isPureTraining {
+                            Divider().background(Color.white.opacity(0.14))
+                            WorldModelV3DashboardView(
+                                model: model,
+                                selectedTabBinding: $dashboardSelectedTab,
+                                isWideCallGraphPanel: $isWideCallGraphSidebar,
+                                isFullWindowCallGraphOpen: $isFullWindowCallGraphOpen
+                            )
+                            .frame(width: rightSidebarWidth)
+                            .animation(.easeInOut(duration: 0.18), value: rightSidebarWidth)
+                            .transition(.move(edge: .trailing))
+                        }
+                    }
+
+                    if !isPureTraining && isFullWindowCallGraphOpen {
+                        V3FullWindowCallGraphDebugView(
+                            model: model,
+                            out: model.v3Output,
+                            isHumanTakeover: model.isHumanTakingOver || model.v3Output.humanTakeover,
+                            isPresented: $isFullWindowCallGraphOpen
+                        )
+                        .transition(.opacity)
+                        .zIndex(20)
+                    }
                 }
             }
         }
         .background(Color(red: 0.043, green: 0.059, blue: 0.090))
         .onChange(of: studioMode) { _, newMode in
             model.setPureTrainingMode(newMode == 1)
+            model.setMiniTraceExpanded(newMode == 0)
         }
         .preferredColorScheme(.dark)
         .onAppear {
             model.setPureTrainingMode(studioMode == 1)
+            model.setMiniTraceExpanded(studioMode == 0)
             model.refreshAvailableLocalMetaVLMs()
+        }
+        .onDisappear {
+            model.setMiniTraceExpanded(false)
         }
         .sheet(isPresented: $showModelSetupSheet) {
             LocalModelSetupSheet(model: model, onDismiss: { showModelSetupSheet = false })
@@ -407,9 +451,21 @@ public struct NativeStudioView: View {
 
     private var leftStage: some View {
         let isPureTraining = (studioMode == 1)
+        let out = model.v3Output
+        let s1 = out.s1
         return VStack(spacing: 0) {
             ZStack {
                 HardwareVideoLayerView(decoder: model.decoder, isActive: true)
+
+                if !isPureTraining && isVideoOverlayOn && model.isConnected {
+                    V3NativeVideoOverlayView(
+                        previewRelay: model.worldModelV3.previewRelay,
+                        output: out,
+                        showDepthFog: overlayDepthOn,
+                        showSemSeg: overlaySemOn,
+                        showNavCorridor: overlayNavOn
+                    )
+                }
 
                 if !model.isConnected {
                     VStack(spacing: 10) {
@@ -442,9 +498,95 @@ public struct NativeStudioView: View {
                 trainingBottomBar
             } else {
                 Divider().background(Color.white.opacity(0.10))
-                SystemResourceChartPanelView(model: model, isExpanded: $isResourceChartExpanded, fixedHeight: 162)
+                // Perception Strip Control Bar (synced with Web UI: 🎨 疊加到圖層 auto-collapses the 3-card strip!)
+                HStack(spacing: 6) {
+                    Text("🌊 視覺感知圖層")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(.cyan)
+                    Text(String(
+                        format: "L%.0f/C%.0f/R%.0f%% · 路心 %+.2f · %@",
+                        s1.depthClearanceLeft * 100,
+                        s1.depthClearanceCenter * 100,
+                        s1.depthClearanceRight * 100,
+                        s1.roadCenterX,
+                        s1.hasGpsAux ? String(format: "GPS %+.2f", s1.navSteerAux) : "GPS 無"
+                    ))
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if isVideoOverlayOn {
+                        Button(action: { overlayDepthOn.toggle() }) {
+                            Text("🌊 Depth")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(overlayDepthOn ? .cyan : .gray)
+                        .controlSize(.mini)
+
+                        Button(action: { overlaySemOn.toggle() }) {
+                            Text("🎨 SemSeg")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(overlaySemOn ? .purple : .gray)
+                        .controlSize(.mini)
+
+                        Button(action: { overlayNavOn.toggle() }) {
+                            Text("🧭 方位")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(overlayNavOn ? .mint : .gray)
+                        .controlSize(.mini)
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isVideoOverlayOn.toggle()
+                            if isVideoOverlayOn {
+                                isPerceptionRowCollapsed = true
+                            }
+                        }
+                    } label: {
+                        Text(isVideoOverlayOn ? "🎨 疊加到圖層: ON" : "🎨 疊加到圖層")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isVideoOverlayOn ? .cyan : .blue.opacity(0.75))
+                    .controlSize(.mini)
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isPerceptionRowCollapsed.toggle()
+                        }
+                    } label: {
+                        Text(isPerceptionRowCollapsed ? "▼ 展開" : "▲ 收合")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(red: 0.052, green: 0.070, blue: 0.112))
+
+                if !isPerceptionRowCollapsed {
+                    V3PerceptionStripView(
+                        previewRelay: model.worldModelV3.previewRelay,
+                        depthImage: model.worldModelV3.latestDepthPreview,
+                        semSegImage: model.worldModelV3.latestSemSegPreview,
+                        s1: s1,
+                        traj5: out.s0.traj5
+                    )
+                }
+
+                Divider().background(Color.white.opacity(0.10))
+                SystemResourceChartPanelView(model: model, isExpanded: $isResourceChartExpanded, fixedHeight: 168)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 5)
                     .background(Color(red: 0.048, green: 0.064, blue: 0.102))
             }
         }

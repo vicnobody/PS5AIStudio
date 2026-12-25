@@ -363,362 +363,21 @@ public struct V3RuleHints: Equatable, Codable, Sendable {
     public static let empty = V3RuleHints()
 }
 
-/// Deterministic dt-aware 4-phase circular stick QTE solver (search -> fineApproach -> backtrackToPeak -> lockedHold),
-/// matching `LockpickPrecisionController` for GTA 6 Slim-Jim door lockpicking, Key-Cloner signal alignment & `(R)` hotwire ignition!
-public struct V3CircularStickQTE: Sendable {
-    public enum Phase: String, Sendable {
-        case search
-        case fineApproach
-        case backtrackToPeak
-        case lockedHold
-    }
-
-    public private(set) var phase: Phase = .search
-    public private(set) var angle: Double = 0.0
-    public private(set) var peakAngle: Double = 0.0
-    public private(set) var peakGlow: Double = 0.0
-    public private(set) var noGlowSweepRad: Double = 0.0
-    public private(set) var sweetSpotHoldSec: Double = 0.0
-    public private(set) var postGlowDropSec: Double = 0.0
-    public private(set) var elapsedSec: Double = 0.0
-    private var lostGlowSec: Double = 0.0
-    private var direction: Double = 1.0
-
-    // ~100°/s fast sweep -> instant 5x brake to ~19°/s on warm red/pink glow -> exact peak lock!
-    private let searchRadPerSec: Double
-    private let fineRadPerSec: Double
-    private let stickMagnitude: Double
-    private let approachThreshold: Double = 0.007
-    private let lockThreshold: Double = 0.024
-    private let lostSecToResume: Double = 0.40
-
-    public init(searchRadPerSec: Double = 1.75, fineRadPerSec: Double = 0.33, stickMagnitude: Double = 0.96) {
-        self.searchRadPerSec = searchRadPerSec
-        self.fineRadPerSec = fineRadPerSec
-        self.stickMagnitude = stickMagnitude
-    }
-
-    /// True when sweet spot was locked >= 0.40s and ring glow cleanly disappeared for >= 0.22s (unlock/ignition success!).
-    public var unlockedNow: Bool {
-        sweetSpotHoldSec >= 0.40 && postGlowDropSec >= 0.22
-    }
-
-    /// Hard circuit breaker: empty >666° (1.85 rev) sweep OR stuck false glow >= 4.2s OR total duration >= 12.5s.
-    public var shouldAbort: Bool {
-        noGlowSweepRad > (Double.pi * 2.0 * 1.85) || sweetSpotHoldSec >= 4.2 || elapsedSec >= 12.5
-    }
-
-    public mutating func reset(startingAngle: Double = 0.0) {
-        phase = .search
-        angle = Self.normalizeAngle(startingAngle)
-        peakAngle = angle
-        peakGlow = 0.0
-        noGlowSweepRad = 0.0
-        sweetSpotHoldSec = 0.0
-        postGlowDropSec = 0.0
-        elapsedSec = 0.0
-        lostGlowSec = 0.0
-        direction = 1.0
-    }
-
-    public mutating func step(dt: Double, redGlow: Double) -> (x: Double, y: Double, phase: Phase, angleDeg: Int) {
-        let clampedDt = max(0.010, min(0.10, dt))
-        elapsedSec += clampedDt
-        let searchStep = searchRadPerSec * clampedDt
-        let fineStep = fineRadPerSec * clampedDt
-
-        if redGlow >= 0.015 {
-            sweetSpotHoldSec += clampedDt
-            postGlowDropSec = 0.0
-        } else if sweetSpotHoldSec >= 0.40 && redGlow < 0.005 {
-            postGlowDropSec += clampedDt
-        }
-
-        switch phase {
-        case .search:
-            if redGlow >= lockThreshold {
-                peakGlow = redGlow
-                peakAngle = angle
-                lostGlowSec = 0.0
-                noGlowSweepRad = 0.0
-                phase = .lockedHold
-            } else if redGlow >= approachThreshold {
-                peakGlow = redGlow
-                peakAngle = angle
-                lostGlowSec = 0.0
-                noGlowSweepRad = 0.0
-                phase = .fineApproach
-                angle = Self.normalizeAngle(angle + direction * fineStep)
-            } else {
-                if redGlow < 0.004 {
-                    noGlowSweepRad += searchStep
-                }
-                angle = Self.normalizeAngle(angle + direction * searchStep)
-            }
-
-        case .fineApproach:
-            if redGlow >= peakGlow {
-                peakGlow = redGlow
-                peakAngle = angle
-                lostGlowSec = 0.0
-                if redGlow >= lockThreshold {
-                    phase = .lockedHold
-                } else {
-                    angle = Self.normalizeAngle(angle + direction * fineStep)
-                }
-            } else if peakGlow >= approachThreshold * 1.4 && redGlow < peakGlow * 0.80 {
-                phase = .backtrackToPeak
-            } else if redGlow < approachThreshold * 0.5 {
-                lostGlowSec += clampedDt
-                if lostGlowSec >= 0.18 {
-                    peakGlow = 0.0
-                    lostGlowSec = 0.0
-                    phase = .search
-                } else {
-                    angle = Self.normalizeAngle(angle + direction * fineStep)
-                }
-            } else {
-                angle = Self.normalizeAngle(angle + direction * fineStep)
-            }
-
-        case .backtrackToPeak:
-            let diff = Self.shortestSignedAngleDiff(from: angle, to: peakAngle)
-            if abs(diff) <= fineStep * 1.5 || redGlow >= lockThreshold {
-                angle = peakAngle
-                if redGlow > peakGlow { peakGlow = redGlow }
-                lostGlowSec = 0.0
-                phase = .lockedHold
-            } else {
-                let delta = diff > 0 ? fineStep : -fineStep
-                angle = Self.normalizeAngle(angle + delta)
-            }
-
-        case .lockedHold:
-            angle = peakAngle
-            if redGlow >= approachThreshold * 0.8 {
-                lostGlowSec = 0.0
-                if redGlow > peakGlow { peakGlow = redGlow }
-            } else {
-                lostGlowSec += clampedDt
-                if lostGlowSec >= lostSecToResume {
-                    peakGlow = 0.0
-                    lostGlowSec = 0.0
-                    phase = .search
-                    angle = Self.normalizeAngle(angle + direction * searchStep)
-                }
-            }
-        }
-
-        let x = cos(angle) * stickMagnitude
-        let y = sin(angle) * stickMagnitude
-        let deg = Int(((angle * 180.0 / .pi).rounded()).truncatingRemainder(dividingBy: 360.0))
-        return (x, y, phase, deg < 0 ? deg + 360 : deg)
-    }
-
-    private static func normalizeAngle(_ a: Double) -> Double {
-        let twoPi = Double.pi * 2.0
-        var v = a.truncatingRemainder(dividingBy: twoPi)
-        if v < 0 { v += twoPi }
-        return v
-    }
-
-    private static func shortestSignedAngleDiff(from a: Double, to b: Double) -> Double {
-        var diff = (b - a).truncatingRemainder(dividingBy: Double.pi * 2.0)
-        if diff > Double.pi { diff -= Double.pi * 2.0 }
-        if diff < -Double.pi { diff += Double.pi * 2.0 }
-        return diff
-    }
-}
-
-/// Meta-Watchdog Anti-Rule-Loop Guard (`V3RuleLoopBreaker`):
-/// Monitors a rolling 15s window of active FSM rule overrides. If ANY rule holds control for >= 12.0s continuously
-/// OR >= 80% of the last 15.0s while scene progress stalls (`meanMotion < 2.8` or S1 state hasn't exited the trigger),
-/// blacklists/mutes that rule for 18.0s and executes a 2.5s escape perturbation (`RULE_LOOP_BREAKER:<ruleName>`),
-/// preventing any single heuristic rule from hijacking an episode!
-public struct V3RuleLoopBreaker: Sendable {
-    public struct Sample: Sendable {
-        public let ts: TimeInterval
-        public let rule: String
-        public let motionEma: Double
-        public let s1State: V3S1State
-    }
-
-    public static let monitoredRules: Set<String> = [
-        "IN_WATER_SWIM",
-        "MENU_ESCAPE",
-        "MENU_NEEDS_VLM",
-        "ENTER_CAR_TRIANGLE",
-        "QTE_HOTWIRE_R",
-        "QTE_KEY_CLONER",
-        "QTE_LOCKPICK_L",
-        "QTE_MASH_SQUARE",
-        "STUCK_REVERSE",
-        "STUCK_ONFOOT_UNSTUCK",
-        "CUTSCENE_HOLD",
-        "RISK_BRAKE_GATE",
-        "DEPTH_BRAKE_GATE",
-        "PULLOUT_CREEP_GUARD",
-        "HUD_PROMPT_SQUARE",
-        "CAMERA_SPIN_LOOP",
-        "CAM_PITCH_TOPDOWN",
-        "BAD_INPUT_STALL",
-        "WALK_FORWARD_CAM_ALIGN",
-        "STATIC_WALK_NUDGE",
-        "DRIVE_LAUNCH_NUDGE"
-    ]
-
-    public let windowSec: Double = 15.0
-    public let continuousLimitSec: Double = 12.0
-    public let occupancyRatioLimit: Double = 0.80
-    public let muteDurationSec: Double = 18.0
-    public let escapeDurationSec: Double = 2.5
-
-    private var samples: [Sample] = []
-    private var continuousRule: String = ""
-    private var continuousSinceTs: TimeInterval = 0
-    private var continuousStartState: V3S1State = .unknown
-    private var mutedRules: [String: TimeInterval] = [:]
-
-    public private(set) var activeEscapeRule: String = ""
-    public private(set) var escapeUntilTs: TimeInterval = 0
-    public private(set) var escapeStartedTs: TimeInterval = 0
-    public private(set) var escapeOpenSteerSign: Double = 1.0
-    public private(set) var breakCount: Int = 0
-    public private(set) var consecutiveBreakCount: Int = 0
-    public private(set) var lastBrokenRule: String = ""
-    private var lastBreakTs: TimeInterval = 0
-
+/// Compile-safe zero-cost retired facade for the legacy 13-rule S0 engine (all policy & safety rules now execute in MinimalFSM GF/SF).
+public struct V3RetiredRuleEngineFacade: Sendable {
     public init() {}
-
-    public mutating func reset() {
-        samples.removeAll(keepingCapacity: true)
-        continuousRule = ""
-        continuousSinceTs = 0
-        continuousStartState = .unknown
-        mutedRules.removeAll(keepingCapacity: true)
-        activeEscapeRule = ""
-        escapeUntilTs = 0
-        escapeStartedTs = 0
-        escapeOpenSteerSign = 1.0
-        breakCount = 0
-        consecutiveBreakCount = 0
-        lastBrokenRule = ""
-        lastBreakTs = 0
-    }
-
-    public mutating func acknowledgeVLMEscalation() {
-        consecutiveBreakCount = 0
-    }
-
-    /// Normalize sub-phase FSM names into canonical monitored rule buckets so alternating sub-phases
-    /// (e.g. `ENTER_CAR_HOLD_TRI` / `ENTER_CAR_RELEASE_TRI` or `MENU_ESCAPE` / `MENU_NEEDS_VLM`) cannot evade detection!
-    public static func canonicalRule(_ fsmOverride: String) -> String? {
-        switch fsmOverride {
-        case "ENTER_CAR_TRIANGLE", "ENTER_CAR_HOLD_TRI", "ENTER_CAR_RELEASE_TRI", "ENTER_CAR_UNWEDGE", "ENTER_CAR_CLOSE_GAP":
-            return "ENTER_CAR_TRIANGLE"
-        case "MENU_ESCAPE", "MENU_NEEDS_VLM", "MENU_OBSERVE", "NO_MINIMAP_MENU_ESCAPE", "NO_MINIMAP_MENU_VLM":
-            return "MENU_ESCAPE"
-        default:
-            return monitoredRules.contains(fsmOverride) ? fsmOverride : nil
-        }
-    }
-
-    public mutating func pruneExpiredMutes(nowTs: TimeInterval) {
-        mutedRules = mutedRules.filter { $0.value > nowTs }
-    }
-
-    public func isMuted(_ rule: String, nowTs: TimeInterval) -> Bool {
-        let key = Self.canonicalRule(rule) ?? rule
-        if let until = mutedRules[key], nowTs < until {
-            return true
-        }
-        return false
-    }
-
-    public func activeMutedRemaining(nowTs: TimeInterval) -> [String: Double] {
-        var out: [String: Double] = [:]
-        for (k, until) in mutedRules where until > nowTs {
-            out[k] = ((until - nowTs) * 10.0).rounded() / 10.0
-        }
-        return out
-    }
-
-    public func isEscapeActive(nowTs: TimeInterval) -> Bool {
-        !activeEscapeRule.isEmpty && nowTs < escapeUntilTs
-    }
-
-    /// Record the chosen rule for this tick and check whether it has looped/stalled.
-    /// Returns the rule name if a new loop-break was just triggered (or is currently in its 2.5s escape perturbation).
-    public mutating func observeAndCheck(
-        fsmOverride: String,
-        motionEma: Double,
-        s1State: V3S1State,
-        openSteerSign: Double,
-        nowTs: TimeInterval
-    ) -> String? {
-        pruneExpiredMutes(nowTs: nowTs)
-
-        // If already executing a 2.5s escape perturbation, keep running it to completion!
-        if isEscapeActive(nowTs: nowTs) {
-            return activeEscapeRule
-        } else if !activeEscapeRule.isEmpty {
-            activeEscapeRule = ""
-        }
-
-        // Ignore NONE, HUMAN_TAKEOVER, S2_SAFE_STOP, LOW_CONF_CAUTION, etc.
-        let canon = Self.canonicalRule(fsmOverride)
-        samples.append(Sample(ts: nowTs, rule: canon ?? "OTHER", motionEma: motionEma, s1State: s1State))
-        let cutoff = nowTs - windowSec
-        if let firstKeep = samples.firstIndex(where: { $0.ts >= cutoff }), firstKeep > 0 {
-            samples.removeFirst(firstKeep)
-        }
-
-        guard let rule = canon else {
-            continuousRule = ""
-            continuousSinceTs = 0
-            return nil
-        }
-
-        if rule == continuousRule {
-            // keep accumulating
-        } else {
-            continuousRule = rule
-            continuousSinceTs = nowTs
-            continuousStartState = s1State
-        }
-
-        let contSec = max(0.0, nowTs - continuousSinceTs)
-        let windowSpan = samples.count >= 2 ? (samples.last!.ts - samples.first!.ts) : 0.0
-        let ruleCount = samples.reduce(0) { $0 + ($1.rule == rule ? 1 : 0) }
-        let occRatio = samples.isEmpty ? 0.0 : Double(ruleCount) / Double(samples.count)
-        let meanMotion = samples.isEmpty ? motionEma : (samples.reduce(0.0) { $0 + $1.motionEma } / Double(samples.count))
-        let stateUnchanged = (s1State == continuousStartState)
-
-        let triggeredByContinuous = (contSec >= continuousLimitSec)
-        let triggeredByOccupancy = (windowSpan >= continuousLimitSec && occRatio >= occupancyRatioLimit)
-        let stalledProgress = (meanMotion < 2.8) || stateUnchanged
-
-        if (triggeredByContinuous || triggeredByOccupancy) && stalledProgress {
-            // Blacklist this rule for 18.0s and launch a 2.5s escape perturbation!
-            mutedRules[rule] = nowTs + muteDurationSec
-            activeEscapeRule = rule
-            escapeStartedTs = nowTs
-            escapeUntilTs = nowTs + escapeDurationSec
-            escapeOpenSteerSign = (openSteerSign >= 0) ? 1.0 : -1.0
-            breakCount += 1
-            if lastBreakTs > 0 && (nowTs - lastBreakTs) <= 60.0 {
-                consecutiveBreakCount += 1
-            } else {
-                consecutiveBreakCount = 1
-            }
-            lastBreakTs = nowTs
-            lastBrokenRule = rule
-            continuousRule = ""
-            continuousSinceTs = 0
-            samples.removeAll(keepingCapacity: true)
-            return rule
-        }
-        return nil
+    public func attachProjectConfig(projectDir: String) {}
+    public func resetSession() {}
+    public func resetStats() {}
+    @discardableResult
+    public func setMode(ruleId: String, mode: V3RuleMode) -> Bool { false }
+    public func statusEntries() -> [V3RuleStatusEntry] { [] }
+    public func statusDictionary() -> [String: Any] {
+        [
+            "rules": [] as [[String: Any]],
+            "totalEvalFrames": 0,
+            "retiredToMinimalFSM": true
+        ]
     }
 }
 
@@ -2768,52 +2427,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var semSegPreviewImage: CGImage? = nil
     private var previewTickCounter: Int = 0
 
-    // Hybrid FSM Arbiter state & over-damped control filter
-    private var riskStreak: Int = 0
-    private var menuEnteredTs: TimeInterval = 0
-    private var stuckLowMotionSec: Double = 0
-    private var reverseUntilTs: TimeInterval = 0
-    private var reverseSteerSign: Double = 1.0
-    // Marathon-verified deterministic QTE / Key-Cloner / Hotwire / Door-Hold state
-    private var rightStickQTE = V3CircularStickQTE(searchRadPerSec: 1.75, fineRadPerSec: 0.33, stickMagnitude: 0.96)
-    private var leftStickQTE = V3CircularStickQTE(searchRadPerSec: 1.75, fineRadPerSec: 0.33, stickMagnitude: 0.96)
-    private var keyClonerQTE = V3CircularStickQTE(searchRadPerSec: 1.80, fineRadPerSec: 0.33, stickMagnitude: 0.85)
-    private var keyClonerActiveLastTick: Bool = false
-    private var keyClonerCooldownUntilTs: TimeInterval = 0.0
-    private var hotwireActiveLastTick: Bool = false
-    private var hotwireCameraLiftUntilTs: TimeInterval = 0.0
-    private var seatSlideUntilTs: TimeInterval = 0.0
-    private var seatSlideCooldownUntilTs: TimeInterval = 0.0
-    private var unignitedLowMotionSec: Double = 0.0
-    private var hotwireUntilTs: TimeInterval = 0.0
-    private var hotwireCooldownUntilTs: TimeInterval = 0.0
+    // Pure perception state & compile-safe retired ruleEngine facade (zero 60Hz legacy rule evaluation)
     private var vehicleEngineConfirmedRunning: Bool = false
     private var lastMinimapVisibleFlag: Bool = true
-    private var mashSquareTickToggle: Bool = false
-    private var doorHoldElapsedSec: Double = 0.0
-    private var doorHoldSawPrompt: Bool = false
-    private var doorTriCompletedTs: TimeInterval = 0.0
-    private var doorHoldCycleCount: Int = 0
-    private var doorUnwedgeUntilTs: TimeInterval = 0.0
-    private var doorUnwedgeSign: Double = 1.0
     /// Single Chain-of-Thought purity switches (exposed via GET /api/v3/status & POST /api/v3/config)
     private var vlmAssistEnabledFlag: Bool = true
     private var vlmMapAndSellOnlyFlag: Bool = true
     /// K1–K5 runtime hard-invariant watchdog (§6.1)
     private var watchdogK1K5 = V3RuntimeWatchdogK1K5()
-    // Car transition window state fed into modular `V3RuleEngine`
-    private var carTransitionTriBlockUntilTs: TimeInterval = 0.0
-    private var prevIsInVehicleForShield: Bool = false
-    private var lastInVehicleTs: TimeInterval = 0.0
-    private var lastPerceptionRuleFired: [String] = []
-    private var lastPerceptionRuleShadowed: [String] = []
-    /// Pluggable, hot-switchable 3-stage rule stack (`active` / `shadow` / `off`) with graduation stats.
-    public let ruleEngine = V3RuleEngine()
-    // Bottom-right contextual HUD prompt (`駛離 (□)` etc.) dwell/press/cooldown timers
-    private var hudPromptDwellSec: Double = 0.0
-    private var hudPromptPressUntilTs: TimeInterval = 0.0
-    private var hudPromptCooldownUntilTs: TimeInterval = 0.0
-    private var ruleLoopBreaker = V3RuleLoopBreaker()
+    /// Zero-cost compile-safe retired facade for untouched `NativeLANWebServer.swift` (`/api/v3/rules`).
+    public let ruleEngine = V3RetiredRuleEngineFacade()
     private var latentWatchdog = V3LatentWatchdog()
     private var cameraPoseGuard = V3CameraPoseGuard()
     private var objectMemoryPool = V3ObjectMemoryPool32()
@@ -2823,14 +2446,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var vlmAssistTriggerCount: Int = 0
     private var lastMapMarkRequestTs: TimeInterval = 0
     private var sprayShopMarkedUntilTs: TimeInterval = 0
-    private var bailUnsellableUntilTs: TimeInterval = 0
-    private var lastFilterTs: TimeInterval = 0
-    private var smoothedLx: Double = 0.0
-    private var smoothedLy: Double = 0.0
-    private var smoothedRx: Double = 0.0
-    private var smoothedRy: Double = 0.0
-    private var smoothedR2: Double = 0.0
-    private var smoothedL2: Double = 0.0
 
     public init() {}
 
@@ -3141,41 +2756,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             candidateS1State = nil
             candidateS1Streak = 0
             waterSustainedFrames = 0
-            riskStreak = 0
-            menuEnteredTs = 0
-            stuckLowMotionSec = 0
-            reverseUntilTs = 0
-            rightStickQTE.reset()
-            leftStickQTE.reset()
-            keyClonerQTE.reset()
-            keyClonerActiveLastTick = false
-            keyClonerCooldownUntilTs = 0
-            hotwireActiveLastTick = false
-            hotwireCameraLiftUntilTs = 0
-            seatSlideUntilTs = 0
-            seatSlideCooldownUntilTs = 0
-            unignitedLowMotionSec = 0
-            hotwireUntilTs = 0
-            hotwireCooldownUntilTs = 0
             vehicleEngineConfirmedRunning = false
             lastMinimapVisibleFlag = true
-            mashSquareTickToggle = false
-            doorHoldElapsedSec = 0
-            doorHoldSawPrompt = false
-            doorTriCompletedTs = 0
-            doorHoldCycleCount = 0
-            doorUnwedgeUntilTs = 0
-            doorUnwedgeSign = 1.0
-            carTransitionTriBlockUntilTs = 0
-            prevIsInVehicleForShield = false
-            lastInVehicleTs = 0
-            lastPerceptionRuleFired = []
-            lastPerceptionRuleShadowed = []
             ruleEngine.resetSession()
-            hudPromptDwellSec = 0
-            hudPromptPressUntilTs = 0
-            hudPromptCooldownUntilTs = 0
-            ruleLoopBreaker.reset()
             latentWatchdog.reset()
             cameraPoseGuard.reset()
             objectMemoryPool.reset()
@@ -3185,14 +2768,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             if !preserveIntentStage {
                 lastMapMarkRequestTs = 0
             }
-            bailUnsellableUntilTs = 0
-            lastFilterTs = 0
-            smoothedLx = 0
-            smoothedLy = 0
-            smoothedRx = 0
-            smoothedRy = 0
-            smoothedR2 = 0
-            smoothedL2 = 0
             lastPredictTs = 0
             lastOutput = .empty
             depthPreviewImage = nil
@@ -3209,12 +2784,24 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         await recorder.stopRecording()
     }
 
-    public var ruleLoopBreakerCount: Int {
-        lock.withLock { ruleLoopBreaker.breakCount }
-    }
+    public var ruleLoopBreakerCount: Int { 0 }
 
-    public var lastBrokenRule: String {
-        lock.withLock { ruleLoopBreaker.lastBrokenRule }
+    public var lastBrokenRule: String { "" }
+
+    /// Feeds the actual DualSense packet executed by MinimalFSM back into `lastExecAct16` so V3.3 `a_hist` stays strictly causal.
+    public func recordExecutedAction(
+        lx: Int16,
+        ly: Int16,
+        rx: Int16,
+        ry: Int16,
+        r2: UInt8,
+        l2: UInt8,
+        buttons: UInt32
+    ) {
+        let act16 = Self.packAct16(lx: lx, ly: ly, rx: rx, ry: ry, r2: r2, l2: l2, buttons: buttons)
+        lock.withLock {
+            lastExecAct16 = act16
+        }
     }
 
     public struct VLMAssistRequest: Sendable, Equatable {
@@ -3328,14 +2915,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let effectiveCooldown = (menuNeed || frozenStall) ? 4.5 : cooldownSec
             guard (nowTs - lastVLMAssistRequestTs) >= effectiveCooldown else { return nil }
 
-            let consecBreaks = vlmMapAndSellOnlyFlag ? 0 : ruleLoopBreaker.consecutiveBreakCount
+            let consecBreaks = 0
             let latentBadLoop = vlmMapAndSellOnlyFlag ? false : lastOutput.v3.badLoop
-            guard menuNeed || frozenStall || consecBreaks >= 2 || latentBadLoop else { return nil }
+            guard menuNeed || frozenStall || latentBadLoop else { return nil }
 
-            let broken = frozenStall ? "FROZEN_STALL_CHECK_MENU" : (latentBadLoop ? "LATENT_CYCLE_LOOP" : ruleLoopBreaker.lastBrokenRule)
-            if !menuNeed && !frozenStall {
-                ruleLoopBreaker.acknowledgeVLMEscalation()
-            }
+            let broken = frozenStall ? "FROZEN_STALL_CHECK_MENU" : (latentBadLoop ? "LATENT_CYCLE_LOOP" : "MENU_ASSIST")
             lastVLMAssistRequestTs = nowTs
             vlmAssistTriggerCount += 1
             let reasonZh = menuNeed
@@ -3385,7 +2969,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     public func notifyUnsellableVehicle(nowTs: TimeInterval) {
         lock.withLock {
             sprayShopMarkedUntilTs = 0
-            bailUnsellableUntilTs = nowTs + 1.4
         }
         planner.setGoal("steal_and_sell_car")
     }
@@ -3412,17 +2995,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     public func statusDictionary() -> [String: Any] {
         let out = latestOutput
         let plan = out.valid ? out.s2 : planner.snapshot()
-        let nowTs = Date().timeIntervalSinceReferenceDate
-        let (lbInfo, cfgTuple, wdK1K5): ((Int, Int, String, [String: Double], Bool, Int), (Bool, Bool, Bool), V3RuntimeWatchdogK1K5.Snapshot) = lock.withLock {
+        let (vlmTrigCnt, cfgTuple, wdK1K5): (Int, (Bool, Bool, Bool), V3RuntimeWatchdogK1K5.Snapshot) = lock.withLock {
             (
-                (
-                    ruleLoopBreaker.breakCount,
-                    ruleLoopBreaker.consecutiveBreakCount,
-                    ruleLoopBreaker.lastBrokenRule,
-                    ruleLoopBreaker.activeMutedRemaining(nowTs: nowTs),
-                    ruleLoopBreaker.isEscapeActive(nowTs: nowTs),
-                    vlmAssistTriggerCount
-                ),
+                vlmAssistTriggerCount,
                 (vlmAssistEnabledFlag, vlmMapAndSellOnlyFlag, invertCameraPitchYFlag),
                 watchdogK1K5.latest
             )
@@ -3502,18 +3077,19 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "humanTakeover": out.humanTakeover,
             "rewardProxy": out.rewardProxy,
             "explanationZh": out.explanationZh,
-            "ruleLoopBreakerCount": lbInfo.0,
-            "consecutiveBreakCount": lbInfo.1,
-            "lastBrokenRule": lbInfo.2,
-            "mutedRules": lbInfo.3,
-            "vlmAssistTriggerCount": lbInfo.5,
+            "ruleLoopBreakerCount": 0,
+            "consecutiveBreakCount": 0,
+            "lastBrokenRule": "",
+            "mutedRules": [:] as [String: Double],
+            "vlmAssistTriggerCount": vlmTrigCnt,
             "ruleLoopBreaker": [
-                "enabled": true,
-                "active": lbInfo.4,
-                "count": lbInfo.0,
-                "consecutiveCount": lbInfo.1,
-                "lastBrokenRule": lbInfo.2,
-                "mutedRules": lbInfo.3
+                "enabled": false,
+                "retiredToMinimalFSM": true,
+                "active": false,
+                "count": 0,
+                "consecutiveCount": 0,
+                "lastBrokenRule": "",
+                "mutedRules": [:] as [String: Double]
             ],
             "recording": isRecordingRollout,
             "recordedFrames": recordedFrameCount,
@@ -3646,12 +3222,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let s2 = planner.update(s1: s1, nowTs: nowTs, ruleHints: ruleHints)
         let effectiveNavHint = max(-1.0, min(1.0, navHint ?? ruleHints.navSteer ?? (s1.hasGpsAux ? s1.navSteerAux : (s1.hasRoad ? s1.roadCenterX * 0.65 : 0.0))))
 
-        // 3b. Pure-CPU (<0.12ms, 0% GPU) Items 2, 3, 4 + 7-Sector Road/Depth Driving Corridor Scan!
+        // 3b. Pure-CPU (<0.10ms, 0% GPU) Latent Watchdog, Camera Geometry & 32-Slot Ego Object Memory
         let depthArrNow = visOut.featureValue(for: "depth")?.multiArrayValue
         let semArrNow = visOut.featureValue(for: "sem_logits")?.multiArrayValue
-        let drivingCorridor = Self.computeDrivingCorridor(depthArr: depthArrNow, semArr: semArrNow)
         let camGeom = V3CameraPoseGuard.analyzeGeometry(depthArr: depthArrNow, semArr: semArrNow)
-        let (v3Snap, pitchLiftRY, camSpinRateNow, s2TargetClsNow): (V3TelemetrySnapshot, Double, Double, Int?) = lock.withLock {
+        let (v3Snap, _, camSpinRateNow, s2TargetClsNow): (V3TelemetrySnapshot, Double, Double, Int?) = lock.withLock {
             let dtReal = lastPredictTs > 0 ? max(0.004, min(0.50, nowTs - lastPredictTs)) : 0.016
             let prevLx = Double(lastExecAct16[0])
             let prevLy = Double(lastExecAct16[1])
@@ -3825,28 +3400,31 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
-        // 6. Hybrid Rule-Based FSM Arbiter & Over-Damped DualSense Shaping
+        // 6. Pure V3.3 CoreML Neural Policy Output + Pure 60 Hz Perception (0 legacy S0 rules; SF/GF runs in MinimalFSM)
         let totalAneMs = (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
-        let output = arbitrateFSM(
+        let output = buildPureNeuralOutput(
             s2: s2,
             s1: s1,
             s0: s0,
-            navHint: effectiveNavHint,
             v3: v3Snap,
-            corridor: drivingCorridor,
-            pitchLiftRY: pitchLiftRY,
             nowTs: nowTs,
             humanTakeover: humanTakeover,
             totalAneMs: totalAneMs,
             ruleHints: ruleHints
         )
 
-        // Commit strictly causal executed action `a[t]` + frameKey + rolling FPS meter
+        // Commit pure perception state + default causal action `a[t]` (overwritten by MinimalFSM live execution) + rolling FPS meter
         let execAct16 = Self.packAct16(
             lx: output.lx, ly: output.ly, rx: output.rx, ry: output.ry,
             r2: output.r2, l2: output.l2, buttons: output.buttons
         )
         lock.withLock {
+            lastMinimapVisibleFlag = ruleHints.minimapVisible
+            if s1.state != .inVehicle {
+                vehicleEngineConfirmedRunning = false
+            } else if s1.motionEma >= 2.8 || s0.egoSpeed >= 0.35 {
+                vehicleEngineConfirmedRunning = true
+            }
             lastExecAct16 = execAct16
             lastPredictTs = nowTs
             lastProcessedFrameKey = frameKey
@@ -4296,26 +3874,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 waterSustainedFrames = 0
             }
 
-            // Evaluate Stage 1 modular Perception Fix rules (open-top UTV, night top-down car, causal R2 latch)
-            let percInput = V3PerceptionRuleInput(
-                probs: stateProbsEma,
-                roadFrac: semStats.roadFrac,
-                vehFrac: semStats.vehFrac,
-                lowerCenterVehFrac: semStats.lowerCenterVehFrac,
-                nearestVehArea: nearestVehArea,
-                depthClearanceCenter: clearC,
-                wasInVehicle: (currentS1State == .inVehicle),
-                isDrivingGoalHint: isDrivingGoalHint,
-                egoVehCenteredBottom: egoVehCenteredBottom,
-                gpsDetected: ruleHints.gpsDetected,
-                minimapVisible: ruleHints.minimapVisible,
-                motionEma: motionEma,
-                nowTs: nowTs
-            )
-            let percEval = ruleEngine.evaluateInVehiclePerception(input: percInput)
-            lastPerceptionRuleFired = percEval.firedIds
-            lastPerceptionRuleShadowed = percEval.shadowIds
-
             let candidate = Self.classifyPrimaryS1State(
                 probs: stateProbsEma,
                 waterSustainedFrames: waterSustainedFrames,
@@ -4325,7 +3883,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 nearestVehArea: nearestVehArea,
                 depthClearanceCenter: clearC,
                 wasInVehicle: (currentS1State == .inVehicle),
-                ruleEngineInVehicleOverride: percEval.overrideInVehicle,
                 ruleHints: ruleHints
             )
             if candidate == currentS1State {
@@ -4443,7 +4000,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         nearestVehArea: Double,
         depthClearanceCenter: Double,
         wasInVehicle: Bool = false,
-        ruleEngineInVehicleOverride: Bool = false,
         ruleHints: V3RuleHints
     ) -> V3S1State {
         guard probs.count >= 13 else { return .unknown }
@@ -4466,8 +4022,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         // Require `minimapVisible` (or strong neural `in_vehicle >= 0.65`) so Photo Mode / sub-menus with a car in the background NEVER hijack as driving!
         let strongLowerEgoCar = ruleHints.minimapVisible && (lowerCenterVehFrac >= 0.22 && roadFrac >= 0.25 && probs[3] >= 0.42 && probs[3] >= probs[4])
         let stayInVehicleHysteresis = ruleHints.minimapVisible && wasInVehicle && (probs[3] >= 0.28 || lowerCenterVehFrac >= 0.08) && probs[4] < 0.65
-        let verifiedInVehicle = ruleEngineInVehicleOverride
-            || strongLowerEgoCar
+        let verifiedInVehicle = strongLowerEgoCar
             || stayInVehicleHysteresis
             || (ruleHints.minimapVisible && (probs[3] >= 0.52) && (probs[3] >= probs[4]) && (lowerCenterVehFrac >= 0.08 || nearestVehArea >= 0.04))
         if verifiedInVehicle { return .inVehicle }
@@ -5568,118 +5123,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return max(0.0, min(1.0, pow(clamped, Self.actConfTempScale)))
     }
 
-    /// Pure-CPU (<0.03ms, 0% GPU) 7-sector horizontal driving corridor scanner combining:
-    /// - VisionV2_2 `sem_logits` (class 2 Road vs class 3 Vehicle / 4 Wall / 5 Vegetation / 7 Person)
-    /// - VisionV2_2 `depth` (inverse disparity: lower = farther deep-horizon corridor; higher = imminent obstacle)
-    private static func computeDrivingCorridor(depthArr: MLMultiArray?, semArr: MLMultiArray?) -> V3DrivingCorridor {
-        guard let dArr = depthArr else { return .empty }
-        let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
-        let dSH = dArr.strides.count >= 4 ? dArr.strides[2].intValue : Self.semW
-        let dSW = dArr.strides.count >= 4 ? dArr.strides[3].intValue : 1
-
-        let hasSem = (semArr != nil && (semArr?.strides.count ?? 0) >= 4)
-        let sPtr = hasSem ? semArr!.dataPointer.bindMemory(to: Float16.self, capacity: semArr!.count) : nil
-        let sSC = hasSem ? semArr!.strides[1].intValue : 0
-        let sSH = hasSem ? semArr!.strides[2].intValue : 0
-        let sSW = hasSem ? semArr!.strides[3].intValue : 1
-
-        // 7 horizontal steering sectors across x in [10%..90%]
-        let nBins = 7
-        let binAngles: [Double] = [-0.84, -0.56, -0.28, 0.0, 0.28, 0.56, 0.84]
-        let xMin = Int(Double(Self.semW) * 0.10) // 25
-        let xMax = Int(Double(Self.semW) * 0.90) // 230
-        let y0 = Int(Double(Self.semH) * 0.42)   // 60 (below sky)
-        let y1 = Int(Double(Self.semH) * 0.74)   // 106 (above ego hood)
-        let binW = max(1, (xMax - xMin) / nBins)
-
-        var scores = [Double](repeating: 0.0, count: nBins)
-        var frontSamples: [Double] = []
-        frontSamples.reserveCapacity(64)
-
-        for b in 0..<nBins {
-            let bx0 = xMin + b * binW
-            let bx1 = (b == nBins - 1) ? xMax : (bx0 + binW)
-            var farSum = 0.0
-            var roadHits = 0
-            var hazHits = 0
-            var cnt = 0
-            var y = y0
-            while y < y1 {
-                let dRow = y * dSH
-                let sRow = y * sSH
-                var x = bx0
-                while x < bx1 {
-                    // Exclude bottom-left minimap box
-                    if !(x < 64 && y >= 96) {
-                        let disp = max(0.0, min(1.0, Double(dPtr[dRow + x * dSW])))
-                        farSum += (1.0 - disp)
-                        cnt += 1
-                        if b >= 2 && b <= 4 && y >= 78 {
-                            frontSamples.append(disp)
-                        }
-                        if let sp = sPtr {
-                            let base = sRow + x * sSW
-                            var bestC = 0
-                            var bestV = sp[base]
-                            for c in 1..<8 {
-                                let v = sp[c * sSC + base]
-                                if v > bestV { bestV = v; bestC = c }
-                            }
-                            if bestC == 2 {
-                                roadHits += 1
-                            } else if (bestC == 3 || bestC == 4 || bestC == 5 || bestC == 7) && disp > 0.52 {
-                                hazHits += 1
-                            }
-                        }
-                    }
-                    x += 4
-                }
-                y += 4
-            }
-            if cnt > 0 {
-                let farScore = farSum / Double(cnt)
-                let roadFrac = Double(roadHits) / Double(cnt)
-                let hazFrac = Double(hazHits) / Double(cnt)
-                scores[b] = 0.54 * farScore + 0.46 * roadFrac - 0.90 * hazFrac - 0.05 * abs(binAngles[b])
-            }
-        }
-
-        var bestBin = 3
-        var bestScore = scores[3]
-        for b in 0..<nBins where scores[b] > bestScore {
-            bestScore = scores[b]
-            bestBin = b
-        }
-        // Smooth sub-bin aim using winning bin + immediate neighbors
-        let lo = max(0, bestBin - 1)
-        let hi = min(nBins - 1, bestBin + 1)
-        var wSum = 0.0
-        var aSum = 0.0
-        for b in lo...hi {
-            let w = max(0.01, scores[b] + 0.5)
-            wSum += w
-            aSum += w * binAngles[b]
-        }
-        let aimX = max(-0.85, min(0.85, aSum / max(1e-6, wSum)))
-        let leftAvg = (scores[0] + scores[1] + scores[2]) / 3.0
-        let rightAvg = (scores[4] + scores[5] + scores[6]) / 3.0
-        let openSideSign: Double = (leftAvg >= rightAvg) ? -1.0 : 1.0
-
-        frontSamples.sort()
-        let p85Idx = frontSamples.isEmpty ? 0 : min(frontSamples.count - 1, (frontSamples.count * 85) / 100)
-        let frontImpactDisp = frontSamples.isEmpty ? 0.30 : frontSamples[p85Idx]
-        let frontBlocked = frontImpactDisp > 0.78
-
-        return V3DrivingCorridor(
-            aimX: aimX,
-            bestScore: max(0.0, min(1.0, bestScore)),
-            frontImpactDisp: frontImpactDisp,
-            frontBlocked: frontBlocked,
-            openSideSign: openSideSign,
-            valid: true
-        )
-    }
-
     private struct SemSegStats {
         let roadCx: Double
         let hasRoad: Bool
@@ -6145,190 +5588,18 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         )
     }
 
-    // MARK: - Hybrid Rule-Based FSM Arbiter + Safety Gate + Over-Damped Filter
+    // MARK: - Pure V3.3 Neural Policy Output Builder (Zero Legacy 60Hz Rule Evaluation)
 
-    internal func arbitrateFSM(
+    private func buildPureNeuralOutput(
         s2: V3S2PlanSnapshot,
         s1: V3S1Perception,
         s0: V3S0PolicyOutput,
-        navHint: Double,
         v3: V3TelemetrySnapshot,
-        corridor: V3DrivingCorridor = .empty,
-        pitchLiftRY: Double,
         nowTs: TimeInterval,
         humanTakeover: Bool,
         totalAneMs: Double,
         ruleHints: V3RuleHints
     ) -> V3PipelineOutput {
-        let dtStep: Double = lock.withLock {
-            let d = lastFilterTs > 0 ? max(0.015, min(0.12, nowTs - lastFilterTs)) : 0.033
-            lastFilterTs = nowTs
-            return d
-        }
-
-        // Open side direction from 3-zone forward depth clearance: -1.0 = left more open, +1.0 = right more open
-        let openSideSteer: Double = (s1.depthClearanceLeft >= s1.depthClearanceRight) ? -0.78 : 0.78
-        // Strictly use verified S1 `.inVehicle` (already gated by lowerCenterVehFrac >= 8% or det area >= 4%!)
-        let isInVehicle = (s1.state == .inVehicle)
-        let isActiveMotionGoal = (s2.activeNode.id != "hold_position" && s2.activeNode.id != "safe_stop")
-            && (isInVehicle || s1.state == .onFoot)
-
-        // Track menu/map dwell duration
-        let menuDwellSec: Double = lock.withLock {
-            if s1.state == .menu || s1.state == .map {
-                if menuEnteredTs <= 0 { menuEnteredTs = nowTs }
-                return max(0.0, nowTs - menuEnteredTs)
-            } else {
-                menuEnteredTs = 0
-                return 0.0
-            }
-        }
-
-        // Track 2-frame high-risk streak
-        let riskStreakNow: Int = lock.withLock {
-            if s0.riskProbCal > 0.52 {
-                riskStreak = min(10, riskStreak + 1)
-            } else {
-                riskStreak = 0
-            }
-            return riskStreak
-        }
-
-        // Deterministic QTE Activation:
-        // 1) Key Cloner signal alignment (`activeQTEType == "key_cloner"` AND strictly NOT door menu `isKeyClonerDoorMenu`!)
-        // 2) Stage-1 Door Lockpick (`0.0 rad`) & Stage-2 In-Vehicle Ignition Hotwire (`0.35 rad ≈ 20°` bottom half-moon)
-        //    Once the vehicle has moved (`motionEma >= 2.8`), latch `vehicleEngineConfirmedRunning = true` so bumping a curb
-        //    later NEVER triggers a fake hotwire sweep that locks R2/L2=0!
-        let explicitKeyCloner = (ruleHints.activeQTEType == "key_cloner") && !ruleHints.isKeyClonerDoorMenu
-        let explicitHotwireR = !explicitKeyCloner && (
-            (ruleHints.activeQTEType == "lockpick_r")
-            || (ruleHints.redGlowRatio > 0.015)
-            || (s1.qte == .lockpickHotwire)
-        )
-        let (keyClonerActive, hotwireRActive, seatSlideActive, hotwireCamLiftActive): (Bool, Bool, Bool, Bool) = lock.withLock {
-            lastMinimapVisibleFlag = ruleHints.minimapVisible
-            if !isInVehicle {
-                vehicleEngineConfirmedRunning = false
-            } else {
-                doorTriCompletedTs = 0.0
-                if s1.motionEma >= 2.8 {
-                    vehicleEngineConfirmedRunning = true
-                }
-            }
-
-            // Passenger-seat auto-slide ("換座位 →"): pulse dpad_right to move into driver's seat!
-            var seatNow = (nowTs < seatSlideUntilTs)
-            if !seatNow && isInVehicle && ruleHints.isPassengerSeatPrompt && nowTs >= seatSlideCooldownUntilTs {
-                seatSlideUntilTs = nowTs + 0.24
-                seatSlideCooldownUntilTs = nowTs + 2.0
-                seatNow = true
-            }
-
-            // Key Cloner QTE state + circuit breaker reset on entry
-            var clonerNow = false
-            if explicitKeyCloner && nowTs >= keyClonerCooldownUntilTs {
-                if !keyClonerActiveLastTick {
-                    keyClonerQTE.reset(startingAngle: 0.0)
-                }
-                clonerNow = true
-            }
-            keyClonerActiveLastTick = clonerNow
-
-            // Causal post-△ door-lockpick probe (#219):
-            // Even when minimap stays visible, OCR is empty, and Vision s1.qte == .none (e.g. dark garage `(R)` ring on door),
-            // 0.80s..6.50s after completing `ENTER_CAR_HOLD_TRI` (or immediately if minimap hides!), sweep `(R)` clockwise at
-            // full radius with LX=0/LY=0/buttons=0! Does NOT interrupt normal unlocked-car entry, and automatically locks on
-            // as soon as `redGlowRatio >= 0.007`.
-            let sinceDoorTri = (doorTriCompletedTs > 0 && nowTs >= doorTriCompletedTs) ? (nowTs - doorTriCompletedTs) : -1.0
-            let recentVehNow = isInVehicle || (lastInVehicleTs > 0 && (nowTs - lastInVehicleTs) <= 2.5)
-            let safeNonMenuOnFoot = !isInVehicle && !recentVehNow
-                && s1.state != .menu && s1.state != .map && s1.state != .loading && s1.state != .cutscene
-            let doorPromptStillVisible = ruleHints.isLockedDoorPrompt || ruleHints.isKeyClonerDoorMenu
-            let postTriDoorLockpickProbe = safeNonMenuOnFoot && !doorPromptStillVisible && (
-                (sinceDoorTri >= 0.80 && sinceDoorTri <= 6.50)
-                || (sinceDoorTri >= 0.0 && sinceDoorTri < 0.80 && !ruleHints.minimapVisible)
-                || (hotwireActiveLastTick && sinceDoorTri > 6.50 && sinceDoorTri <= 13.5
-                    && (rightStickQTE.phase != .search || ruleHints.redGlowRatio >= 0.007 || !ruleHints.minimapVisible))
-            )
-
-            // Stage-1 / Stage-2 (R) Lockpick / Hotwire state
-            var hotwireNow = false
-            if !clonerNow {
-                if (explicitHotwireR || postTriDoorLockpickProbe) && nowTs >= hotwireCooldownUntilTs {
-                    if !hotwireActiveLastTick {
-                        // Stage-2 in-vehicle ignition starts on bottom half-moon `0.35 rad (≈20°)`; Stage-1 door starts at `0.0 rad`!
-                        rightStickQTE.reset(startingAngle: isInVehicle ? 0.35 : 0.0)
-                    }
-                    unignitedLowMotionSec = 0.0
-                    hotwireNow = true
-                } else if nowTs < hotwireUntilTs {
-                    if s1.motionEma >= 2.0 {
-                        hotwireUntilTs = 0.0
-                        unignitedLowMotionSec = 0.0
-                        vehicleEngineConfirmedRunning = true
-                        hotwireNow = false
-                    } else {
-                        hotwireNow = true
-                    }
-                } else if isInVehicle && !vehicleEngineConfirmedRunning && isActiveMotionGoal && s1.motionEma < 1.0 && nowTs >= hotwireCooldownUntilTs {
-                    unignitedLowMotionSec += dtStep
-                    let k3Triggered = watchdogK1K5.latest.k3UnignitedSec >= 8.0
-                    if unignitedLowMotionSec > 2.5 || k3Triggered {
-                        unignitedLowMotionSec = 0.0
-                        hotwireUntilTs = nowTs + 4.5
-                        hotwireCooldownUntilTs = nowTs + 4.5 + 12.0
-                        rightStickQTE.reset(startingAngle: 0.35) // Bottom half-moon 20°..160°!
-                        stuckLowMotionSec = 0.0
-                        hotwireNow = true
-                    }
-                } else {
-                    unignitedLowMotionSec = max(0.0, unignitedLowMotionSec - dtStep * 2.0)
-                }
-            }
-            if hotwireActiveLastTick && !hotwireNow && !isInVehicle && !recentVehNow {
-                hotwireCameraLiftUntilTs = max(hotwireCameraLiftUntilTs, nowTs + 0.65)
-            }
-            hotwireActiveLastTick = hotwireNow
-            let liftNow = (!isInVehicle && nowTs < hotwireCameraLiftUntilTs)
-            return (clonerNow, hotwireNow, seatNow, liftNow)
-        }
-
-        // Track stuck duration (>2.5s low motion while trying to move; paused during QTE!)
-        let (reverseActive, revSteer): (Bool, Double) = lock.withLock {
-            if keyClonerActive || hotwireRActive || seatSlideActive || ruleHints.activeQTEType == "lockpick_l" || ruleHints.activeQTEType == "mash_square" {
-                return (false, openSideSteer)
-            }
-            if nowTs < reverseUntilTs {
-                return (true, reverseSteerSign)
-            }
-            if isActiveMotionGoal && (s1.motionEma < 0.75 || s0.stuckProb > 0.75) {
-                stuckLowMotionSec += dtStep
-            } else {
-                stuckLowMotionSec = max(0.0, stuckLowMotionSec - dtStep * 2.0)
-            }
-            if stuckLowMotionSec > 2.5 {
-                stuckLowMotionSec = 0.0
-                reverseUntilTs = nowTs + 1.8
-                reverseSteerSign = openSideSteer
-                return (true, reverseSteerSign)
-            }
-            return (false, openSideSteer)
-        }
-
-        var tgtLx = s0.rawLx
-        var tgtLy = s0.rawLy
-        var tgtRx = s0.rawRx
-        var tgtRy = s0.rawRy
-        var tgtR2 = s0.rawR2
-        var tgtL2 = s0.rawL2
-        var buttonsMask: UInt32 = 0
-        var fsmOverride = "NONE"
-        var safetyBrakeActive = false
-        var lowConfCaution = false
-        var needsVLMMenuAssist = false
-        var bypassStickLPF = false
-
-        // Map neural calibrated button probabilities (>0.58 threshold) first; FSM rules refine/gate below
         let neuralBtnMasks: [UInt32] = [
             UInt32(CB_BTN_CROSS),
             UInt32(CB_BTN_CIRCLE),
@@ -6341,773 +5612,41 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             UInt32(CB_BTN_DPAD_LEFT),
             UInt32(CB_BTN_DPAD_RIGHT)
         ]
+        var buttonsMask: UInt32 = 0
         for i in 0..<min(10, s0.btnProbs10.count) where s0.btnProbs10[i] >= 0.58 {
             buttonsMask |= neuralBtnMasks[i]
         }
 
-        // Track vehicle entry/exit transitions for the 12.0s Anti-Bailout Triangle Shield (§6.3)!
-        // Boarding a vehicle (`false -> true`) immediately locks out △ for 12.0s (emergency flipped/trunk bail still authorized!).
-        let (triTransitionBlocked, recentlyInVehicle): (Bool, Bool) = lock.withLock {
-            if isInVehicle != prevIsInVehicleForShield {
-                let shieldSec: Double = isInVehicle ? 12.0 : 3.5
-                carTransitionTriBlockUntilTs = max(carTransitionTriBlockUntilTs, nowTs + shieldSec)
-                prevIsInVehicleForShield = isInVehicle
-            }
-            if isInVehicle {
-                lastInVehicleTs = nowTs
-            }
-            let recentVeh = isInVehicle || (lastInVehicleTs > 0 && (nowTs - lastInVehicleTs) <= 2.5)
-            return (nowTs < carTransitionTriBlockUntilTs, recentVeh)
+        let safeClamp: (Double, Double, Double) -> Double = { v, lo, hi in
+            v.isFinite ? max(lo, min(hi, v)) : 0.0
         }
+        let rawLx = safeClamp(s0.rawLx, -1.0, 1.0)
+        let rawLy = safeClamp(s0.rawLy, -1.0, 1.0)
+        let rawRx = safeClamp(s0.rawRx, -1.0, 1.0)
+        let rawRy = safeClamp(s0.rawRy, -1.0, 1.0)
+        let rawR2 = safeClamp(s0.rawR2, 0.0, 1.0)
+        let rawL2 = safeClamp(s0.rawL2, 0.0, 1.0)
 
-        let bailingUnsellableCar = lock.withLock { nowTs < bailUnsellableUntilTs } && isInVehicle
-
-        // Strict "No-Exit While Driving" intent check (Rule 4):
-        // ONLY allow Triangle inside a vehicle if explicitly bailing unsellable car OR explicit exit_vehicle/arrived destination node!
-        let allowExitVehicleByIntent: Bool = {
-            if bailingUnsellableCar { return true }
-            let nid = s2.activeNode.id.lowercased()
-            let lbl = s2.activeNode.titleZh
-            if nid == "exit_vehicle" || nid == "arrived_destination" || lbl.contains("下車") {
-                return true
-            }
-            return false
-        }()
-
-        // Reset door-hold cycle state whenever we are inside a vehicle or no longer attempting car entry
-        let tryingCarEntry = (s1.qte == .doorPrompt
-            || ruleHints.isKeyClonerDoorMenu
-            || ruleHints.isLockedDoorPrompt
-            || s2.activeNode.id == "enter_car"
-            || s2.activeNode.id == "enter_and_hotwire")
-            && !isInVehicle
-            && !recentlyInVehicle
-        if !tryingCarEntry {
-            lock.withLock {
-                doorHoldElapsedSec = 0.0
-                doorHoldSawPrompt = false
-                doorHoldCycleCount = 0
-                doorUnwedgeUntilTs = 0.0
-            }
-        }
-
-        // Check current rule-mute state from V3RuleLoopBreaker (18s blacklist after any rule loop!)
-        let isMuted: (String) -> Bool = { rule in
-            self.lock.withLock { self.ruleLoopBreaker.isMuted(rule, nowTs: nowTs) }
-        }
-
-        // Bottom-Right Contextual HUD Prompt (`駛離 (□)` on docked yacht/boat) detector:
-        // Triggers 0.35s `CB_BTN_SQUARE` press with 6.0s cooldown + V3RuleLoopBreaker protection!
-        let hudPromptInBand = (s1.bottomRightPromptBrightFrac >= 0.015 && s1.bottomRightPromptBrightFrac <= 0.22)
-            && (s1.motionEma < 1.5)
-            && (s1.state != .cutscene && s1.state != .loading && s1.state != .busted && s1.state != .menu && s1.state != .map)
-        let hudPromptSquareActive: Bool = lock.withLock {
-            if ruleLoopBreaker.isMuted("HUD_PROMPT_SQUARE", nowTs: nowTs) {
-                hudPromptDwellSec = 0.0
-                hudPromptPressUntilTs = 0.0
-                return false
-            }
-            if nowTs < hudPromptPressUntilTs {
-                return true
-            }
-            if hudPromptInBand && nowTs >= hudPromptCooldownUntilTs {
-                hudPromptDwellSec += dtStep
-                if hudPromptDwellSec >= 2.0 {
-                    hudPromptDwellSec = 0.0
-                    hudPromptPressUntilTs = nowTs + 0.35
-                    hudPromptCooldownUntilTs = nowTs + 0.35 + 6.0 // 6.0s cooldown after press!
-                    return true
-                }
-            } else {
-                hudPromptDwellSec = max(0.0, hudPromptDwellSec - dtStep * 2.0)
-            }
-            return false
-        }
-
-        let activeEscapeBeforeArb: (String?, Double, Double) = lock.withLock {
-            if ruleLoopBreaker.isEscapeActive(nowTs: nowTs) {
-                return (
-                    ruleLoopBreaker.activeEscapeRule,
-                    ruleLoopBreaker.escapeOpenSteerSign,
-                    max(0.0, nowTs - ruleLoopBreaker.escapeStartedTs)
-                )
-            }
-            return (nil, openSideSteer >= 0 ? 1.0 : -1.0, 0.0)
-        }
-
-        // --- Priority 0: Active 2.5s Rule-Loop Breaker Escape Perturbation ---
-        if let brokenRule = activeEscapeBeforeArb.0 {
-            let escSign = activeEscapeBeforeArb.1
-            let escElapsed = activeEscapeBeforeArb.2
-            buttonsMask = 0 // Release ALL buttons immediately!
-            if isInVehicle {
-                tgtLx = escSign * 0.85
-                tgtLy = 0.0
-                tgtRx = escSign * 0.45
-                tgtRy = 0.0
-                if s1.depthClearanceCenter < 0.30 && escElapsed < 1.25 {
-                    tgtR2 = 0.0
-                    tgtL2 = 0.62 // gentle reverse out of pocket
-                } else {
-                    tgtR2 = 0.42
-                    tgtL2 = 0.0
-                }
-            } else {
-                tgtLx = escSign * 0.78
-                tgtLy = (s1.depthClearanceCenter < 0.22 && escElapsed < 1.2) ? 0.55 : -0.82
-                tgtRx = 0.0 // Let GTA follow-cam align naturally by walking instead of spinning R-stick!
-                tgtRy = 0.0
-                tgtR2 = 0.0
-                tgtL2 = 0.0
-            }
-            fsmOverride = "RULE_LOOP_BREAKER:\(brokenRule)"
-        }
-        // --- Priority 1: Cutscene (with minimap Anti-FP Guard & mute check!) / Loading / Busted -> STRICT ZERO OUTPUTS ---
-        else if (s1.state == .cutscene && !ruleHints.minimapVisible && !isMuted("CUTSCENE_HOLD")) || s1.state == .loading || s1.state == .busted {
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = 0
-            fsmOverride = s1.state == .cutscene ? "CUTSCENE_HOLD" : (s1.state == .loading ? "LOADING_HOLD" : "BUSTED_HOLD")
-        }
-        // --- Priority 2: Menu / Map (>0.6s, guarded by !minimapVisible unless cvIsPausedMenu!) OR Harness Sell-Car Menu ---
-        else if s2.activeNode.id == "sell_car_menu" && (s1.state == .menu || ruleHints.isPayNSpraySellMenu) {
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = 0
-            needsVLMMenuAssist = true
-            fsmOverride = "HARNESS_SELL_CAR_MENU"
-        }
-        else if s2.activeNode.id == "mark_paynspray_map" && isInVehicle && (ruleHints.isMapSearchRunning || s2.elapsedInNodeSec < 4.0) {
-            // Pause throttle ONLY while VLM map search is actively running (or initial 4s handshake); never deadlock car!
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = (s1.motionEma > 1.2) ? 0.55 : 0.0
-            buttonsMask = 0
-            fsmOverride = "HARNESS_MARK_SPRAY_MAP"
-        }
-        else if bailingUnsellableCar {
-            // Unsellable vehicle rejected by Pay 'n' Spray -> tap Triangle to exit and steal another car!
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0.6
-            buttonsMask = UInt32(CB_BTN_TRIANGLE)
-            bypassStickLPF = true
-            fsmOverride = "HARNESS_BAIL_UNSELLABLE"
-        }
-        else if (s1.state == .menu || s1.state == .map)
-            && (!(ruleHints.minimapVisible && !ruleHints.cvIsPausedMenu)
-                || (s1.stateProbs13.count >= 5 && (s1.stateProbs13[0] >= 0.88 || s1.stateProbs13[1] >= 0.88) && s1.stateProbs13[3] < 0.15 && s1.stateProbs13[4] < 0.15))
-            && !isMuted("MENU_ESCAPE") {
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = 0
-            if menuDwellSec > 3.5 {
-                needsVLMMenuAssist = true
-                fsmOverride = "MENU_NEEDS_VLM"
-                // Deterministic 3.0s multi-key escape cycle: 0.4s ○ -> Options tap -> ○ tap
-                let phase = (menuDwellSec - 3.5).truncatingRemainder(dividingBy: 3.0)
-                if phase < 0.40 {
-                    buttonsMask |= UInt32(CB_BTN_CIRCLE)
-                } else if phase >= 1.10 && phase < 1.35 {
-                    buttonsMask |= UInt32(CB_BTN_OPTIONS)
-                } else if phase >= 2.10 && phase < 2.35 {
-                    buttonsMask |= UInt32(CB_BTN_CIRCLE)
-                }
-            } else if menuDwellSec > 0.6 {
-                let phase = menuDwellSec.truncatingRemainder(dividingBy: 0.80)
-                if phase < 0.25 {
-                    buttonsMask |= UInt32(CB_BTN_CIRCLE)
-                }
-                fsmOverride = "MENU_ESCAPE"
-            } else {
-                fsmOverride = "MENU_OBSERVE"
-            }
-        }
-        // --- Priority 3: Deterministic QTE Solvers (`mash_square` / `lockpick_l` / `key_cloner` / `seat_slide` / `HUD_PROMPT_SQUARE` / `QTE_HOTWIRE_R`) ---
-        else if ruleHints.activeQTEType == "mash_square" && !isMuted("QTE_MASH_SQUARE") {
-            let pressNow: Bool = lock.withLock {
-                mashSquareTickToggle.toggle()
-                return mashSquareTickToggle
-            }
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = pressNow ? UInt32(CB_BTN_SQUARE) : 0
-            bypassStickLPF = true
-            fsmOverride = "QTE_MASH_SQUARE"
-        }
-        else if ruleHints.activeQTEType == "lockpick_l" && !isMuted("QTE_LOCKPICK_L") {
-            let qteOut = lock.withLock { leftStickQTE.step(dt: dtStep, redGlow: ruleHints.redGlowRatio) }
-            tgtLx = qteOut.x
-            tgtLy = qteOut.y
-            tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = 0
-            bypassStickLPF = true
-            fsmOverride = "QTE_LOCKPICK_L"
-        }
-        else if keyClonerActive && !isMuted("QTE_KEY_CLONER") {
-            let (qteOut, unlocked, aborted): ((x: Double, y: Double, phase: V3CircularStickQTE.Phase, angleDeg: Int), Bool, Bool) = lock.withLock {
-                let res = keyClonerQTE.step(dt: dtStep, redGlow: ruleHints.redGlowRatio)
-                let u = keyClonerQTE.unlockedNow
-                let a = keyClonerQTE.shouldAbort
-                if u || a {
-                    keyClonerCooldownUntilTs = nowTs + (u ? 4.0 : 12.0)
-                    keyClonerActiveLastTick = false
-                    if a && !isInVehicle {
-                        hotwireCameraLiftUntilTs = nowTs + 0.55
-                    }
-                    keyClonerQTE.reset(startingAngle: 0.0)
-                }
-                return (res, u, a)
-            }
-            tgtLx = 0; tgtLy = 0; tgtR2 = 0; tgtL2 = 0
-            tgtRx = (unlocked || aborted) ? 0.0 : qteOut.x
-            tgtRy = (unlocked || aborted) ? 0.0 : qteOut.y
-            buttonsMask = 0 // Strictly block △ / ○ / □ / ✕ during key-cloner signal alignment!
-            bypassStickLPF = true
-            fsmOverride = "QTE_KEY_CLONER"
-        }
-        else if seatSlideActive {
-            // Passenger-seat "換座位 →": tap D-Pad Right cleanly to slide into driver's seat!
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = UInt32(CB_BTN_DPAD_RIGHT)
-            bypassStickLPF = true
-            fsmOverride = "QTE_SEAT_SLIDE"
-        }
-        else if hudPromptSquareActive {
-            // Docked boat/yacht bottom-right `駛離 (□)` contextual action prompt -> clean 0.35s □ press (6s cooldown!)
-            tgtLx = 0; tgtLy = 0; tgtRx = 0; tgtRy = 0; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = UInt32(CB_BTN_SQUARE)
-            bypassStickLPF = true
-            fsmOverride = "HUD_PROMPT_SQUARE"
-        }
-        else if hotwireRActive && !isMuted("QTE_HOTWIRE_R") {
-            let (qteOut, unlocked, aborted): ((x: Double, y: Double, phase: V3CircularStickQTE.Phase, angleDeg: Int), Bool, Bool) = lock.withLock {
-                let res = rightStickQTE.step(dt: dtStep, redGlow: ruleHints.redGlowRatio)
-                let u = rightStickQTE.unlockedNow
-                let a = rightStickQTE.shouldAbort
-                if u || a {
-                    hotwireUntilTs = 0.0
-                    doorTriCompletedTs = 0.0
-                    hotwireActiveLastTick = false
-                    if u {
-                        hotwireCooldownUntilTs = nowTs + (isInVehicle ? 15.0 : 3.2)
-                        if isInVehicle { vehicleEngineConfirmedRunning = true }
-                    } else {
-                        hotwireCooldownUntilTs = nowTs + 12.0
-                        if !isInVehicle {
-                            hotwireCameraLiftUntilTs = nowTs + 0.55
-                        }
-                    }
-                    rightStickQTE.reset(startingAngle: isInVehicle ? 0.35 : 0.0)
-                }
-                return (res, u, a)
-            }
-            tgtLx = 0; tgtLy = 0; tgtR2 = 0; tgtL2 = 0
-            tgtRx = (unlocked || aborted) ? 0.0 : qteOut.x
-            tgtRy = (unlocked || aborted) ? 0.0 : qteOut.y
-            buttonsMask = 0 // Strictly block △ / ○ / □ / ✕ during lockpick / hotwire!
-            bypassStickLPF = true
-            fsmOverride = "QTE_HOTWIRE_R"
-        }
-        else if hotwireCamLiftActive {
-            // Post-abort on-foot camera recovery: lift pitch back toward eye-level horizon!
-            let liftSign: Double = lock.withLock { invertCameraPitchYFlag ? 1.0 : -1.0 }
-            tgtLx = 0; tgtLy = -0.55; tgtRx = 0; tgtRy = liftSign * 0.72; tgtR2 = 0; tgtL2 = 0
-            buttonsMask = 0
-            fsmOverride = "QTE_ABORT_CAM_LIFT"
-        }
-        // --- Priority 4: In Water (Geometric/Semantic Guard: !inVehicle, roadFrac<6%, vehFrac<8%, open water >28%, !muted!) ---
-        else if s1.state == .inWater
-            && !isInVehicle
-            && s1.roadFrac < 0.06
-            && s1.vehFrac < 0.08
-            && s1.depthClearanceCenter > 0.28
-            && !isMuted("IN_WATER_SWIM") {
-            // Swim forward toward LOWER depth clearance (nearest pier / seawall / shoreline to climb out!)
-            let pierSteer: Double
-            if s1.depthClearanceLeft < s1.depthClearanceRight - 0.04 {
-                pierSteer = -0.42
-            } else if s1.depthClearanceRight < s1.depthClearanceLeft - 0.04 {
-                pierSteer = 0.42
-            } else {
-                pierSteer = 0.0
-            }
-            tgtLx = pierSteer
-            tgtLy = -0.95 // sprint-swim forward toward nearest shoreline/pier
-            tgtRx = pierSteer * 0.40
-            tgtRy = 0.0
-            tgtR2 = 0.0; tgtL2 = 0.0
-            // Hold Cross (sprint-swim) continuously + tap Square every 1.2s to climb ladders/seawalls!
-            let phase = nowTs.truncatingRemainder(dividingBy: 1.2)
-            buttonsMask = UInt32(CB_BTN_CROSS) | ((phase < 0.25) ? UInt32(CB_BTN_SQUARE) : 0)
-            fsmOverride = "IN_WATER_SWIM"
-        }
-        // --- Priority 5: Rule-Based Car Entry (`△` 1.15s–1.25s Continuous Hold for Normal/Locked/Key-Cloner Door Menu) ---
-        // Tightened distance gate + hood/trunk sidestep guard + zero □ window smash!
-        else if tryingCarEntry && !isMuted("ENTER_CAR_TRIANGLE") {
-            tgtR2 = 0.0; tgtL2 = 0.0
-            let nearestArea = s1.nearestVehicle.map { $0.w * $0.h } ?? 0.0
-            let centerNearDepth = 1.0 - s1.depthClearanceCenter
-            let isLockedDoorMenuNow = ruleHints.isKeyClonerDoorMenu || ruleHints.isLockedDoorPrompt
-            let holdAlreadyActive = lock.withLock { doorHoldElapsedSec > 0.10 }
-            let vehClose = (s1.qte == .doorPrompt)
-                || isLockedDoorMenuNow
-                || (nearestArea >= 0.28 && centerNearDepth >= 0.78)
-                || holdAlreadyActive
-            if ruleHints.isHoodOrTrunkPrompt && !isLockedDoorMenuNow && !holdAlreadyActive {
-                // Standing at hood/trunk ("打開"/"關閉") -> sidestep laterally to side door instead of popping hood!
-                lock.withLock {
-                    doorHoldElapsedSec = 0.0
-                    doorHoldSawPrompt = false
-                }
-                tgtLx = openSideSteer * 0.72
-                tgtLy = -0.35
-                tgtRx = 0.0; tgtRy = 0.0
-                buttonsMask = 0
-                fsmOverride = "ENTER_CAR_SIDESTEP_HOOD"
-            } else if vehClose {
-                let (holdTri, waitingAnim, unwedgeNow, unwedgeSign): (Bool, Bool, Bool, Double) = lock.withLock {
-                    // Rule 2B: While inside the car-entry animation / 12s shield, NEVER re-press △ (prevents get-in -> get-out loop!).
-                    // Exception: if `△ 勾門鎖` is STILL visibly on screen >=1.2s after our previous △ release, the prior hold missed!
-                    let promptStillWaitingRetry = isLockedDoorMenuNow && (doorTriCompletedTs > 0 && (nowTs - doorTriCompletedTs) >= 1.2)
-                    if promptStillWaitingRetry {
-                        carTransitionTriBlockUntilTs = 0.0
-                        doorTriCompletedTs = 0.0
-                    }
-                    if nowTs < carTransitionTriBlockUntilTs {
-                        doorHoldElapsedSec = 0.0
-                        doorHoldSawPrompt = false
-                        return (false, true, false, doorUnwedgeSign)
-                    }
-                    if nowTs < doorUnwedgeUntilTs {
-                        return (false, false, true, doorUnwedgeSign)
-                    }
-                    doorHoldElapsedSec += dtStep
-                    if isLockedDoorMenuNow || s1.qte == .doorPrompt {
-                        doorHoldSawPrompt = true
-                    }
-                    let ringAppearedEarly = (doorHoldElapsedSec >= 0.25 && ruleHints.redGlowRatio >= 0.010)
-                    // When GTA 6 accepts `△ 勾門鎖` (~0.50-0.85s), the prompt text vanishes as Slim-Jim pull-out begins!
-                    // Only trigger early completion if we ACTUALLY saw the door prompt during this hold.
-                    let rawPromptGoneAfterHold = doorHoldSawPrompt && (doorHoldElapsedSec >= 0.50)
-                        && !isLockedDoorMenuNow && (s1.qte != .doorPrompt)
-                    let targetHoldSec: Double = isLockedDoorMenuNow ? 1.15 : 1.25
-                    if doorHoldElapsedSec < targetHoldSec && !ringAppearedEarly && !rawPromptGoneAfterHold {
-                        return (true, false, false, doorUnwedgeSign)
-                    } else {
-                        // Completed full △ hold -> record `doorTriCompletedTs` & arm 6.5s guard window (#219):
-                        // 0.80s later (or immediately if minimap hides), `QTE_HOTWIRE_R` proactively probes `(R)`!
-                        doorHoldElapsedSec = 0.0
-                        doorHoldSawPrompt = false
-                        doorTriCompletedTs = nowTs
-                        hotwireCooldownUntilTs = 0.0
-                        carTransitionTriBlockUntilTs = max(carTransitionTriBlockUntilTs, nowTs + 6.5)
-                        doorHoldCycleCount += 1
-                        if doorHoldCycleCount >= 2 {
-                            doorHoldCycleCount = 0
-                            doorUnwedgeSign = -doorUnwedgeSign
-                            doorUnwedgeUntilTs = nowTs + 6.5 + 0.60
-                        }
-                        return (false, true, false, doorUnwedgeSign)
-                    }
-                }
-                if waitingAnim {
-                    // Wait calmly with ZERO movement & ZERO △ during GTA car-door entry animation!
-                    tgtLx = 0.0; tgtLy = 0.0
-                    tgtRx = 0.0; tgtRy = 0.0
-                    buttonsMask = 0
-                    bypassStickLPF = true
-                    fsmOverride = "ENTER_CAR_WAIT_ANIM"
-                } else if unwedgeNow {
-                    // Short 0.6s lateral step to clear open car doors before next hold cycle!
-                    tgtLx = unwedgeSign * 0.60
-                    tgtLy = -0.40
-                    tgtRx = 0.0; tgtRy = 0.0
-                    buttonsMask = 0
-                    fsmOverride = "ENTER_CAR_UNWEDGE"
-                } else {
-                    // Freeze LX=0, LY=0, RX=0, RY=0 & NEVER press □ so GTA 6 radial △ hold completes cleanly!
-                    tgtLx = 0.0; tgtLy = 0.0
-                    tgtRx = 0.0; tgtRy = 0.0
-                    buttonsMask = holdTri ? UInt32(CB_BTN_TRIANGLE) : 0
-                    bypassStickLPF = true
-                    fsmOverride = holdTri ? "ENTER_CAR_HOLD_TRI" : "ENTER_CAR_RELEASE_TRI"
-                }
-            } else {
-                // Vehicle is still too far (~15m) -> reset △ hold timer and sprint closer (`ONFOOT_APPROACH_CAR`)!
-                lock.withLock {
-                    doorHoldElapsedSec = 0.0
-                }
-                if let veh = s1.nearestVehicle {
-                    let aimErr = max(-1.0, min(1.0, (veh.cx - 0.5) * 2.0))
-                    tgtLx = max(-0.80, min(0.80, aimErr * 0.80))
-                    tgtRx = max(-0.28, min(0.28, aimErr * 0.28))
-                    tgtLy = -0.92
-                    buttonsMask = UInt32(CB_BTN_CROSS) // Sprint toward car door!
-                } else {
-                    tgtLx = (s1.depthClearanceCenter < 0.26) ? openSideSteer * 0.65 : 0.0
-                    tgtRx = 0.0 // Walk forward so follow-cam naturally aligns instead of spinning R-stick!
-                    tgtLy = -0.84
-                    buttonsMask = 0
-                }
-                fsmOverride = "ONFOOT_APPROACH_CAR"
-            }
-        }
-        // --- Priority 6: Stuck Recovery (>2.5s low motion) -> Launch Forward if Clear, else Reverse L2 + Steer Open ---
-        else if reverseActive && !isMuted(isInVehicle ? "STUCK_REVERSE" : "STUCK_ONFOOT_UNSTUCK") {
-            if isInVehicle {
-                let liftSign: Double = lock.withLock { invertCameraPitchYFlag ? 1.0 : -1.0 }
-                if s1.depthClearanceCenter >= 0.26 {
-                    // Forward path is clear (e.g. parked on road/shoulder with top-down camera) -> press R2 gas to roll & auto-align chase cam!
-                    tgtLx = ruleHints.gpsDetected ? max(-0.85, min(0.85, navHint)) : (revSteer * 0.45)
-                    tgtLy = 0.0
-                    tgtRx = 0.0
-                    tgtRy = liftSign * 0.45
-                    tgtR2 = 0.78
-                    tgtL2 = 0.0
-                } else {
-                    tgtLx = revSteer
-                    tgtLy = 0.0
-                    tgtRx = 0.0
-                    tgtRy = 0.0
-                    tgtR2 = 0.0
-                    tgtL2 = 0.86 // reverse out of front obstacle
-                }
-                buttonsMask = 0
-                fsmOverride = "STUCK_REVERSE"
-            } else {
-                // On foot stuck/wedged at wall corner (#208): NEVER trust near-depth `clearC < 0.22` (low-contrast wall false clearC=0.56..0.67);
-                // unconditionally walk backward + strafe + turn camera toward open side to break free within 1.2s!
-                tgtLx = openSideSteer * 0.80
-                tgtLy = 0.85
-                tgtRx = openSideSteer * 0.35
-                tgtRy = 0.0
-                tgtR2 = 0.0
-                tgtL2 = 0.0
-                buttonsMask = 0
-                fsmOverride = "STUCK_ONFOOT_UNSTUCK"
-            }
-        }
-        // --- Priority 7: Safe Stop / Hold Position S2 Goal ---
-        else if s2.activeNode.id == "safe_stop" || s2.activeNode.id == "hold_position" {
-            tgtLx = 0.0; tgtLy = 0.0; tgtRx = 0.0; tgtRy = 0.0
-            tgtR2 = 0.0
-            tgtL2 = (s2.activeNode.id == "safe_stop" && isInVehicle && s1.motionEma > 0.9) ? 0.72 : 0.0
-            buttonsMask = 0
-            fsmOverride = "S2_SAFE_STOP"
-        }
-        // --- Priority 8: Normal S0 Neural Policy + Safety Gates + Mode Guards ---
-        else {
-            if isInVehicle {
-                // Rule 4: ALWAYS block Triangle inside a vehicle unless explicit destination-exit/bail intent!
-                if !allowExitVehicleByIntent {
-                    buttonsMask &= ~UInt32(CB_BTN_TRIANGLE)
-                }
-                // Never fire weapon (R1) while cruising
-                if s1.state != .inCombat {
-                    buttonsMask &= ~UInt32(CB_BTN_R1)
-                }
-
-                // Confidence & Risk Safety Gate (Driving) with Upgrade #5: 0-mph Pull-Out Brake Guard!
-                // V3 Red-Team calibration: Risk head showed Val overfit (AUROC 0.666); require corroborating near depth
-                // (`<0.45`) or extreme risk (`>0.72`) so open highways never suffer phantom hard-brakes!
-                let riskGateTriggered = (riskStreakNow >= 3)
-                    && (s1.depthClearanceCenter < 0.45 || s0.riskProbCal > 0.72)
-                    && !isMuted("RISK_BRAKE_GATE")
-                let depthGateTriggered = (s1.depthClearanceCenter < 0.15) && !isMuted("DEPTH_BRAKE_GATE")
-                if riskGateTriggered || depthGateTriggered {
-                    if s1.motionEma < 2.6 {
-                        if !isMuted("PULLOUT_CREEP_GUARD") {
-                            // Parked / pulling out of stall: NEVER freeze car with L2! Gently creep & steer open!
-                            tgtR2 = min(max(tgtR2, 0.34), 0.42)
-                            tgtL2 = 0.0
-                            tgtLx = max(-0.92, min(0.92, tgtLx * 0.30 + openSideSteer * 0.70))
-                            safetyBrakeActive = false
-                            fsmOverride = "PULLOUT_CREEP_GUARD"
-                        }
-                    } else {
-                        // Actively moving vehicle: engage hard L2 >= 210 collision brake!
-                        tgtR2 = 0.0
-                        tgtL2 = max(tgtL2, 215.0 / 255.0)
-                        tgtLx = max(-0.92, min(0.92, tgtLx * 0.35 + openSideSteer * 0.65))
-                        safetyBrakeActive = true
-                        fsmOverride = riskGateTriggered ? "RISK_BRAKE_GATE" : "DEPTH_BRAKE_GATE"
-                    }
-                } else {
-                    // Low-confidence / High-Surprise OOD caution gate: scale throttle 0.65x & tag high-value RL sample!
-                    if s0.actConf < 0.78 || s0.oodConf < 0.55 || v3.highSurpriseOOD {
-                        tgtR2 *= 0.65
-                        lowConfCaution = true
-                        fsmOverride = v3.highSurpriseOOD ? "HIGH_SURPRISE_OOD" : "LOW_CONF_CAUTION"
-                    }
-                    // Fuse live 60Hz GPS navigation steering (`navHint`) with S0 world-model steering when driving!
-                    if ruleHints.gpsDetected {
-                        let navSteerClamped = max(-0.92, min(0.92, navHint))
-                        tgtLx = max(-0.92, min(0.92, tgtLx * 0.42 + navSteerClamped * 0.58))
-                    } else if s1.hasRoad && abs(tgtLx) < 0.14 && abs(s1.roadCenterX) > 0.22 {
-                        tgtLx = max(-0.68, min(0.68, tgtLx + s1.roadCenterX * 0.30))
-                    }
-                    // Note: Spurious low-speed L2 reverse filter & R2 cruise throttle floor now live cleanly in
-                    // `V3RuleEngine` (`assist.anti_spurious_reverse` & `assist.cruise_throttle_floor`)!
-                }
-            } else {
-                // On-foot / indoors: STRICTLY lock R2 & L2 unless actively in combat (prevents shooting civilians!)
-                if s1.state != .inCombat {
-                    tgtR2 = 0.0
-                    tgtL2 = 0.0
-                    buttonsMask &= ~UInt32(CB_BTN_R1)
-                }
-                // Assist on-foot find_car / approach_car goals using S1 vehicle box + S0 neural sticks
-                if s2.activeNode.id == "approach_car", let veh = s1.nearestVehicle {
-                    let aimErr = max(-1.0, min(1.0, (veh.cx - 0.5) * 2.0))
-                    tgtLx = max(-0.80, min(0.80, tgtLx * 0.35 + aimErr * 0.65))
-                    tgtLy = -0.86
-                    tgtRx = max(-0.26, min(0.26, aimErr * 0.26))
-                    fsmOverride = "ONFOOT_APPROACH_CAR"
-                } else if s2.activeNode.id == "find_car" {
-                    // Use V3 Neural Memory Bearing (`mem_hit_prob >= 0.55`) or CPU 32-Slot Object Memory to steer toward remembered car!
-                    let v3NeuralBearingDeg: Double? = {
-                        guard s0.memHitProb >= 0.55, s0.memTargetBearing.count == 2 else { return nil }
-                        return atan2(s0.memTargetBearing[0], s0.memTargetBearing[1]) * 180.0 / Double.pi
-                    }()
-                    let bestBearingDeg: Double? = v3NeuralBearingDeg
-                        ?? ((v3.objMemTargetAgeSec ?? 99) <= 8.0 ? v3.objMemTargetBearingDeg.map(Double.init) : nil)
-                    if let bearingDeg = bestBearingDeg {
-                        let turnDir = max(-0.75, min(0.75, bearingDeg / 45.0))
-                        tgtLx = (s1.depthClearanceCenter < 0.26) ? openSideSteer * 0.65 : turnDir * 0.65
-                        tgtLy = (s1.depthClearanceCenter < 0.22) ? 0.0 : -0.82
-                        tgtRx = max(-0.28, min(0.28, turnDir * 0.35))
-                        fsmOverride = (v3NeuralBearingDeg != nil) ? "ONFOOT_FIND_CAR_V3MEM" : "ONFOOT_FIND_CAR_MEM"
-                    } else {
-                        // Rule 1: Walk forward 2.6s (RX=0 -> natural follow-cam alignment) + brief gentle 0.8s glance!
-                        let cycle = nowTs.truncatingRemainder(dividingBy: 3.4)
-                        let glanceSign: Double = (Int(nowTs / 3.4) % 2 == 0) ? 1.0 : -1.0
-                        tgtLx = (s1.depthClearanceCenter < 0.26) ? openSideSteer * 0.70 : 0.0
-                        tgtLy = (s1.depthClearanceCenter < 0.20) ? -0.35 : -0.86
-                        tgtRx = (cycle >= 2.6) ? (glanceSign * 0.26) : 0.0
-                        fsmOverride = "ONFOOT_FIND_CAR"
-                    }
-                } else if s1.depthClearanceCenter < 0.16 {
-                    tgtLx = openSideSteer * 0.72
-                    tgtLy = -0.35
-                    tgtRx = 0.0
-                    fsmOverride = "DEPTH_AVOID_ONFOOT"
-                } else if s0.actConf < 0.78 || s0.oodConf < 0.55 || v3.highSurpriseOOD {
-                    tgtLy *= 0.75
-                    lowConfCaution = true
-                    fsmOverride = v3.highSurpriseOOD ? "HIGH_SURPRISE_OOD" : "LOW_CONF_CAUTION"
-                }
-            }
-        }
-
-        // --- Item 2 & 3 Core Watchdog Guards + Modular V3RuleEngine Stack (Stage 2 Policy Assist + Stage 3 Hardware Shields) ---
-        let isBlockingInteractive = (fsmOverride == "CUTSCENE_HOLD" || fsmOverride == "LOADING_HOLD" || fsmOverride == "BUSTED_HOLD"
-            || fsmOverride == "MENU_ESCAPE" || fsmOverride == "MENU_NEEDS_VLM" || fsmOverride == "HARNESS_MARK_SPRAY_MAP"
-            || fsmOverride == "HARNESS_SELL_CAR_MENU" || fsmOverride.hasPrefix("QTE_")
-            || fsmOverride == "ENTER_CAR_HOLD_TRI" || fsmOverride == "ENTER_CAR_WAIT_ANIM"
-            || fsmOverride == "S2_SAFE_STOP")
-
-        if !humanTakeover && !isBlockingInteractive {
-            // Item 2a: BAD_INPUT_STALL (pushing against wall / dead input >= 2.5s) -> launch forward if clear, else reverse!
-            if v3.badInputStall && !isMuted("BAD_INPUT_STALL") && activeEscapeBeforeArb.0 == nil {
-                if isInVehicle {
-                    tgtRx = 0.0
-                    tgtRy = 0.0
-                    if s1.depthClearanceCenter >= 0.24 {
-                        tgtLx = ruleHints.gpsDetected ? max(-0.85, min(0.85, navHint)) : (openSideSteer * 0.45)
-                        tgtR2 = 0.78
-                        tgtL2 = 0.0
-                    } else {
-                        tgtLx = openSideSteer
-                        tgtR2 = 0.0
-                        tgtL2 = 0.80
-                    }
-                } else {
-                    // On foot bad-input stall (#208): NEVER trust near-depth `clearC < 0.22`; unconditionally back out + strafe + turn!
-                    tgtLx = openSideSteer * 0.80
-                    tgtLy = 0.85
-                    tgtRx = openSideSteer * 0.35
-                    tgtRy = 0.0
-                    tgtR2 = 0.0
-                    tgtL2 = 0.0
-                    buttonsMask = 0
-                }
-                fsmOverride = "BAD_INPUT_STALL"
-            }
-            // Item 3a: CAMERA_SPIN_LOOP fallback if walk-align rule is turned off
-            if v3.cameraSpinLoop && !isMuted("CAMERA_SPIN_LOOP") {
-                tgtRx = 0.0
-                if !isInVehicle && s1.depthClearanceCenter > 0.22 {
-                    tgtLy = -0.84
-                }
-                if fsmOverride == "NONE" || fsmOverride == "ONFOOT_FIND_CAR" {
-                    fsmOverride = "CAMERA_SPIN_LOOP"
-                }
-            }
-            // Item 3b: CAM_PITCH_TOPDOWN -> smooth RY lift back to flat horizon (on-foot only if driving rear-cam lock active)
-            if v3.pitchCorrecting && !isMuted("CAM_PITCH_TOPDOWN") {
-                tgtRy = pitchLiftRY
-                if fsmOverride == "NONE" {
-                    fsmOverride = "CAM_PITCH_TOPDOWN"
-                }
-            }
-        }
-
-        // --- Meta-Watchdog Anti-Rule-Loop Guard (`V3RuleLoopBreaker`) ---
-        if !humanTakeover && activeEscapeBeforeArb.0 == nil {
-            let newlyBroken: String? = lock.withLock {
-                ruleLoopBreaker.observeAndCheck(
-                    fsmOverride: fsmOverride,
-                    motionEma: s1.motionEma,
-                    s1State: s1.state,
-                    openSteerSign: openSideSteer,
-                    nowTs: nowTs
-                )
-            }
-            if let broken = newlyBroken {
-                let escSign = openSideSteer >= 0 ? 1.0 : -1.0
-                buttonsMask = 0
-                safetyBrakeActive = false
-                bypassStickLPF = false
-                if isInVehicle {
-                    tgtLx = escSign * 0.85
-                    tgtLy = 0.0
-                    tgtRx = 0.0
-                    tgtRy = 0.0
-                    tgtR2 = (s1.depthClearanceCenter < 0.30) ? 0.0 : 0.55
-                    tgtL2 = (s1.depthClearanceCenter < 0.30) ? 0.68 : 0.0
-                } else {
-                    tgtLx = escSign * 0.78
-                    tgtLy = (s1.depthClearanceCenter < 0.22) ? 0.55 : -0.82
-                    tgtRx = 0.0
-                    tgtRy = 0.0
-                    tgtR2 = 0.0
-                    tgtL2 = 0.0
-                }
-                fsmOverride = "RULE_LOOP_BREAKER:\(broken)"
-            }
-        }
-
-        // --- MODULAR PLUGGABLE RULE ENGINE (Stage 1 Action Probes + Stage 2 Policy Assists + Stage 3 Hardware Shields) ---
-        let isKeyClonerNow = (fsmOverride == "QTE_KEY_CLONER" || keyClonerActive)
-        let isLockpickRightNow = !isKeyClonerNow && (fsmOverride == "QTE_HOTWIRE_R" || hotwireRActive
-            || s1.qte == .lockpickHotwire || ruleHints.activeQTEType == "lockpick_r" || ruleHints.redGlowRatio > 0.015)
-        let (prevExecLyNow, percFired, percShadowed): (Double, [String], [String]) = lock.withLock {
-            (Double(lastExecAct16[1]), lastPerceptionRuleFired, lastPerceptionRuleShadowed)
-        }
-        var ruleAudit: V3RuleAuditSnapshot = .mlOnly
-        var zeroRightStickLPF = false
-        if !humanTakeover {
-            var ruleCtx = V3RuleContext(
-                nowTs: nowTs,
-                dtStep: dtStep,
-                s1: s1,
-                s2: s2,
-                s0: s0,
-                v3: v3,
-                corridor: corridor,
-                ruleHints: ruleHints,
-                navHint: navHint,
-                openSideSteer: openSideSteer,
-                isInVehicle: isInVehicle,
-                isActiveMotionGoal: isActiveMotionGoal,
-                isBlockingInteractive: isBlockingInteractive,
-                isLockpickHotwire: isLockpickRightNow,
-                isLockpickLeft: (fsmOverride == "QTE_LOCKPICK_L"),
-                isKeyCloner: isKeyClonerNow,
-                allowExitVehicleByIntent: allowExitVehicleByIntent,
-                triTransitionBlocked: triTransitionBlocked,
-                recentlyInVehicle: recentlyInVehicle,
-                lowConfCaution: lowConfCaution,
-                safetyBrakeActive: safetyBrakeActive,
-                prevExecLy: prevExecLyNow,
-                isMuted: isMuted
-            )
-            var envelope = V3ActionEnvelope(
-                lx: tgtLx, ly: tgtLy, rx: tgtRx, ry: tgtRy,
-                r2: tgtR2, l2: tgtL2,
-                buttonsMask: buttonsMask,
-                fsmOverride: fsmOverride,
-                bypassStickLPF: bypassStickLPF,
-                zeroRightStickLPF: false,
-                needsVLMMenuAssist: needsVLMMenuAssist
-            )
-            ruleAudit = ruleEngine.evaluateActionPipeline(
-                context: &ruleCtx,
-                action: &envelope,
-                perceptionFired: percFired,
-                perceptionShadowed: percShadowed
-            )
-            tgtLx = envelope.lx
-            tgtLy = envelope.ly
-            tgtRx = envelope.rx
-            tgtRy = envelope.ry
-            tgtR2 = envelope.r2
-            tgtL2 = envelope.l2
-            buttonsMask = envelope.buttonsMask
-            fsmOverride = envelope.fsmOverride
-            bypassStickLPF = envelope.bypassStickLPF
-            zeroRightStickLPF = envelope.zeroRightStickLPF
-            needsVLMMenuAssist = needsVLMMenuAssist || envelope.needsVLMMenuAssist
-        }
-
-        // --- Over-Damped Steering / Stick / Trigger Low-Pass Filter ---
-        let (fLx, fLy, fRx, fRy, fR2, fL2): (Double, Double, Double, Double, Double, Double) = lock.withLock {
-            // Bypass LPF for immediate zero-hold!
-            if fsmOverride == "CUTSCENE_HOLD" || fsmOverride == "LOADING_HOLD" || fsmOverride == "BUSTED_HOLD" || fsmOverride == "MENU_ESCAPE" || fsmOverride == "MENU_NEEDS_VLM" {
-                smoothedLx = 0; smoothedLy = 0; smoothedRx = 0; smoothedRy = 0; smoothedR2 = 0; smoothedL2 = 0
-                return (0, 0, 0, 0, 0, 0)
-            }
-            // Bypass LPF for precision QTE circular lockpick / hotwire / zero-drift door hold!
-            if bypassStickLPF {
-                smoothedLx = tgtLx; smoothedLy = tgtLy; smoothedRx = tgtRx; smoothedRy = tgtRy
-                smoothedR2 = tgtR2; smoothedL2 = tgtL2
-                return (tgtLx, tgtLy, tgtRx, tgtRy, tgtR2, tgtL2)
-            }
-            let alphaStick = 1.0 - exp(-dtStep / 0.14)
-            let slewStick = (safetyBrakeActive ? 4.2 : 2.8) * dtStep
-            func stepStick(_ cur: inout Double, _ tgt: Double) -> Double {
-                let lpf = cur + (tgt - cur) * alphaStick
-                cur += max(-slewStick, min(slewStick, lpf - cur))
-                return max(-1.0, min(1.0, cur))
-            }
-            let outLx = stepStick(&smoothedLx, tgtLx)
-            let outLy = stepStick(&smoothedLy, tgtLy)
-            let outRx: Double
-            let outRy: Double
-            if zeroRightStickLPF {
-                smoothedRx = 0.0
-                smoothedRy = 0.0
-                outRx = 0.0
-                outRy = 0.0
-            } else {
-                outRx = stepStick(&smoothedRx, tgtRx)
-                outRy = stepStick(&smoothedRy, tgtRy)
-            }
-
-            if safetyBrakeActive {
-                smoothedR2 = 0.0
-                smoothedL2 = max(smoothedL2, tgtL2) // instant brake engagement!
-            } else {
-                let alphaT = 1.0 - exp(-dtStep / 0.10)
-                smoothedR2 += (tgtR2 - smoothedR2) * alphaT
-                let maxBrakeStep = (tgtL2 > smoothedL2 ? 5.5 : 8.5) * dtStep
-                smoothedL2 += max(-maxBrakeStep, min(maxBrakeStep, tgtL2 - smoothedL2))
-                if smoothedL2 < 0.04 { smoothedL2 = 0.0 }
-                if smoothedL2 > 0.08 { smoothedR2 = 0.0 }
-            }
-            return (outLx, outLy, outRx, outRy, max(0.0, min(1.0, smoothedR2)), max(0.0, min(1.0, smoothedL2)))
-        }
-
-        let lxInt = Int16(max(-32767.0, min(32767.0, (fLx * 32767.0).rounded())))
-        let lyInt = Int16(max(-32767.0, min(32767.0, (fLy * 32767.0).rounded())))
-        let rxInt = Int16(max(-32767.0, min(32767.0, (fRx * 32767.0).rounded())))
-        let ryInt = Int16(max(-32767.0, min(32767.0, (fRy * 32767.0).rounded())))
-        let r2Byte = UInt8(max(0.0, min(255.0, (fR2 * 255.0).rounded())))
-        let l2Byte = UInt8(max(0.0, min(255.0, (fL2 * 255.0).rounded())))
+        let lxInt = Int16(max(-32767.0, min(32767.0, (rawLx * 32767.0).rounded())))
+        let lyInt = Int16(max(-32767.0, min(32767.0, (rawLy * 32767.0).rounded())))
+        let rxInt = Int16(max(-32767.0, min(32767.0, (rawRx * 32767.0).rounded())))
+        let ryInt = Int16(max(-32767.0, min(32767.0, (rawRy * 32767.0).rounded())))
+        let r2Byte = UInt8(max(0.0, min(255.0, (rawR2 * 255.0).rounded())))
+        let l2Byte = UInt8(max(0.0, min(255.0, (rawL2 * 255.0).rounded())))
         let activeKeys = Self.buttonNamesFromBitmask(buttonsMask)
-        let rewardProxy = computeRewardProxy(s1: s1, s0: s0, safetyBrake: safetyBrakeActive, humanTakeover: humanTakeover)
+
+        let lowConfCaution = (s0.actConf < 0.78 || s0.oodConf < 0.55 || v3.highSurpriseOOD)
+        let needsVLMMenuAssist = (s2.activeNode.id == "sell_car_menu" && (s1.state == .menu || ruleHints.isPayNSpraySellMenu))
+        let verTag = modelVersionTag
+        let rewardProxy = computeRewardProxy(s1: s1, s0: s0, safetyBrake: false, humanTakeover: humanTakeover)
 
         let explain = String(
-            format: "V3[%@|%@] %.1fms | Risk=%.0f%% ActC=%.0f%% OOD=%.0f%% | FSM=%@ → LX=%+d%% R2=%d%% L2=%d%%",
-            s2.activeNode.id, s1.state.rawValue, totalAneMs,
-            s0.riskProbCal * 100, s0.actConf * 100, s0.oodConf * 100,
-            fsmOverride,
-            Int((fLx * 100).rounded()),
-            Int((fR2 * 100).rounded()),
-            Int((fL2 * 100).rounded())
+            format: "%@[%@] %.1fms | Ego=%.2f Risk=%.0f%% ActC=%.0f%% OOD=%.0f%% → LX=%+d%% R2=%d%% L2=%d%%",
+            verTag, s1.state.rawValue, totalAneMs,
+            s0.egoSpeed, s0.rawNeuralRiskProb * 100, s0.actConf * 100, s0.oodConf * 100,
+            Int((rawLx * 100).rounded()),
+            Int((rawR2 * 100).rounded()),
+            Int((rawL2 * 100).rounded())
         )
 
         return V3PipelineOutput(
@@ -7119,8 +5658,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             s2: s2,
             s1: s1,
             s0: s0,
-            fsmOverride: fsmOverride,
-            safetyBrakeActive: safetyBrakeActive,
+            fsmOverride: "NONE",
+            safetyBrakeActive: false,
             lowConfCaution: lowConfCaution,
             needsVLMMenuAssist: needsVLMMenuAssist,
             humanTakeover: humanTakeover,
@@ -7129,8 +5668,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             explanationZh: explain,
             timestampSec: nowTs,
             v3: v3,
-            ruleAudit: ruleAudit,
-            modelVersion: modelVersionTag
+            ruleAudit: .mlOnly,
+            modelVersion: verTag
         )
     }
 

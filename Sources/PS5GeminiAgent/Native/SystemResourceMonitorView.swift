@@ -789,7 +789,7 @@ struct SystemResourceChartPanelView: View {
         let aneSum = s.aneByWindow[wKey] ?? .init(lane: "ANE", windowKey: wKey, totalPct: 0, totalMsPer60f: 0, segments: [])
         let taskRows = s.tasksByWindow[wKey] ?? []
         let baseExpandedH: CGFloat = showAllFourWindows ? 204 : 114
-        let panelHeight: CGFloat = fixedHeight ?? (!isExpanded ? 24 : (baseExpandedH + (showTaskList ? 116 : 0)))
+        let panelHeight: CGFloat = !isExpanded ? 24 : (fixedHeight ?? (baseExpandedH + (showTaskList ? 116 : 0)))
 
         VStack(alignment: .leading, spacing: 3) {
             // Header: Title + 1s/5s/10s/1m Window Picker + 4-Window Compare + 10m Trace Button
@@ -797,7 +797,9 @@ struct SystemResourceChartPanelView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         isExpanded.toggle()
-                        model.setMiniTraceExpanded(isExpanded)
+                        if isExpanded {
+                            model.setMiniTraceExpanded(true)
+                        }
                         if !isExpanded { hoveredDetail = nil }
                     }
                 } label: {
@@ -863,10 +865,17 @@ struct SystemResourceChartPanelView: View {
                         .help("條列此區間所有工作與平均延遲 (avg / P95 / Hz)")
                     }
                 } else {
-                    Text("已收折（停用 Profile）")
-                        .font(.system(size: 8.5, design: .monospaced))
-                        .foregroundColor(.secondary.opacity(0.7))
-                        .lineLimit(1)
+                    let memMB = s.aiStackTotalMB > 1 ? s.aiStackTotalMB : s.appFootprintMB
+                    Text(String(
+                        format: "即時監控中 · CPU %.0f%% · GPU 0%% · ANE %.0f%% · MEM %@",
+                        cpuSum.totalPct,
+                        aneSum.totalPct,
+                        SystemResourceSampler.formatMBCompact(memMB)
+                    ))
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.mint.opacity(0.88))
+                    .lineLimit(1)
                 }
 
                 Spacer(minLength: 2)
@@ -875,8 +884,8 @@ struct SystemResourceChartPanelView: View {
 
             if isExpanded {
                 if let fixedH = fixedHeight {
-                    let barsBudget: CGFloat = showAllFourWindows ? 186 : 92
-                    let tableH = max(68, fixedH - barsBudget - 38)
+                    let barsBudget: CGFloat = showAllFourWindows ? 156 : 70
+                    let tableH = max(56, fixedH - barsBudget - 38)
                     if showAllFourWindows {
                         multiWindowLaneBlock(lane: "CPU", map: s.cpuByWindow, tint: .cyan)
                         multiWindowLaneBlock(lane: "GPU", map: s.gpuByWindow, tint: .mint)
@@ -954,8 +963,7 @@ struct SystemResourceChartPanelView: View {
                 .stroke(Color.mint.opacity(fixedHeight != nil ? 0.22 : 0.0), lineWidth: 0.7)
         )
         .clipped()
-        .onAppear { model.setMiniTraceExpanded(isExpanded) }
-        .onDisappear { model.setMiniTraceExpanded(false) }
+        .onAppear { model.setMiniTraceExpanded(true) }
     }
 
     private func laneBadgeColor(_ lane: String) -> Color {
@@ -1457,5 +1465,167 @@ struct CompactThreeBarXPUPanel: View {
                 .stroke(Color.mint.opacity(0.22), lineWidth: 0.8)
         )
         .onAppear { model.setMiniTraceExpanded(true) }
+    }
+}
+
+/// Always-visible compact ⚡ xPU Live Strip pinned in the main V3 cockpit header:
+/// Displays CPU %, AI Metal GPU % (0% in pure ANE/CPU pipeline), ANE ms + FPS, Stream FPS, and Memory footprint.
+struct V3LiveXPUStripView: View {
+    @ObservedObject var model: NativePS5StudioModel
+    let out: V3PipelineOutput
+    @ObservedObject var sampler: SystemResourceSampler
+
+    init(model: NativePS5StudioModel, out: V3PipelineOutput) {
+        self.model = model
+        self.out = out
+        self._sampler = ObservedObject(wrappedValue: model.resourceSampler)
+    }
+
+    private func metricPill(
+        label: String,
+        value: String,
+        tint: Color,
+        fillFrac: Double? = nil,
+        helpText: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 3) {
+                Text(label)
+                    .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+                    .foregroundColor(.secondary)
+                Spacer(minLength: 1)
+                Text(value)
+                    .font(.system(size: 8.8, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(tint)
+                    .lineLimit(1)
+            }
+            if let frac = fillFrac {
+                GeometryReader { geo in
+                    let clamped = max(0.0, min(1.0, frac))
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.white.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(tint.opacity(0.88))
+                            .frame(width: clamped > 0.005 ? max(2, geo.size.width * CGFloat(clamped)) : 0)
+                    }
+                }
+                .frame(height: 3)
+            }
+        }
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 3.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(red: 0.036, green: 0.048, blue: 0.076))
+        .cornerRadius(5)
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .stroke(tint.opacity(0.26), lineWidth: 0.7)
+        )
+        .help(helpText)
+    }
+
+    var body: some View {
+        let s = sampler.snapshot
+        let cpuSum = s.cpuByWindow["5s"] ?? s.cpuByWindow["1s"]
+        let cpuPct: Double = {
+            if let c = cpuSum, c.totalPct > 0.1 { return c.totalPct }
+            let cores = max(1.0, Double(ProcessInfo.processInfo.processorCount))
+            return min(100.0, s.appCPUPct / max(1.0, min(4.0, cores * 0.25)))
+        }()
+
+        // AI Metal GPU share (excludes dedicated VideoToolbox H.264 media decoder engine)
+        let gpuSum = s.gpuByWindow["5s"] ?? s.gpuByWindow["1s"]
+        let aiGpuPct: Double = (gpuSum?.segments ?? [])
+            .filter { !$0.task.lowercased().contains("h.264") }
+            .reduce(0.0) { $0 + $1.pctOfBudget }
+
+        let aneMsRaw = out.totalAneMs > 0.01 ? out.totalAneMs : (out.s1.visionMs + out.s0.wmMs)
+        let wmHz = model.computeProfiler.blockStat("v3_wm").hz
+        let aneFPS: Double = {
+            if wmHz > 0.1 { return wmHz }
+            if model.worldModelV3.liveInferenceFPS > 0.1 { return model.worldModelV3.liveInferenceFPS }
+            if aneMsRaw > 0.1 { return min(60.0, 1000.0 / aneMsRaw) }
+            return 0.0
+        }()
+        let aneSum = s.aneByWindow["5s"] ?? s.aneByWindow["1s"]
+        let aneBudgetFrac = (aneSum?.totalPct ?? (aneMsRaw * aneFPS / 10.0)) / 100.0
+
+        let memMB = s.aiStackTotalMB > 1.0 ? s.aiStackTotalMB : s.appFootprintMB
+        let sysTotalMB = max(1024.0, s.memTotalGB * 1024.0)
+
+        HStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 8.5, weight: .black))
+                    .foregroundColor(.mint)
+                Text("xPU")
+                    .font(.system(size: 9.0, weight: .black, design: .monospaced))
+                    .foregroundColor(.mint)
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .background(Color.mint.opacity(0.16))
+            .cornerRadius(5)
+            .help("xPU 即時硬體佔用條（預設常駐開啟）")
+
+            metricPill(
+                label: "CPU",
+                value: String(format: "%.0f%%", cpuPct),
+                tint: cpuPct >= 80 ? .orange : .cyan,
+                fillFrac: cpuPct / 100.0,
+                helpText: String(format: "60f 單核預算 CPU 佔用 %.1f%%（進程總 CPU %.1f%%）", cpuPct, s.appCPUPct)
+            )
+
+            metricPill(
+                label: "GPU",
+                value: aiGpuPct < 0.5 ? "0%" : String(format: "%.0f%%", aiGpuPct),
+                tint: aiGpuPct < 0.5 ? .green : .yellow,
+                fillFrac: aiGpuPct / 100.0,
+                helpText: String(
+                    format: "AI Metal GPU 佔用 %.1f%%（V3 純 ANE+CPU 0%% GPU；VideoToolbox 硬體解碼 %.1fms/幀）",
+                    aiGpuPct,
+                    s.h264DecodeMs
+                )
+            )
+
+            metricPill(
+                label: "ANE",
+                value: aneMsRaw > 0.05
+                    ? String(format: "%.1fms·%.0ff", aneMsRaw, aneFPS)
+                    : "待命",
+                tint: .purple,
+                fillFrac: aneBudgetFrac,
+                helpText: String(
+                    format: "CoreML ANE 推論延遲 %.2fms (Vision %.1fms + WM %.1fms) @ %.1f FPS",
+                    aneMsRaw, out.s1.visionMs, out.s0.wmMs, aneFPS
+                )
+            )
+
+            metricPill(
+                label: "FPS",
+                value: model.isConnected ? "\(model.streamFPS)" : "--",
+                tint: model.streamFPS >= 50 ? .mint : (model.streamFPS >= 25 ? .yellow : .secondary),
+                fillFrac: Double(min(60, max(0, model.streamFPS))) / 60.0,
+                helpText: "PS5 libchiaki 串流收包 FPS: \(model.streamFPS) / 畫面渲染 FPS: \(model.renderFPS)"
+            )
+
+            metricPill(
+                label: "RAM",
+                value: memMB > 1 ? SystemResourceSampler.formatMBCompact(memMB) : "--",
+                tint: .orange,
+                fillFrac: min(1.0, memMB / max(4096.0, sysTotalMB * 0.25)),
+                helpText: String(
+                    format: "AI 總記憶體 %@（App 本體 %@ / 系統 %.0f GB）",
+                    SystemResourceSampler.formatMB(memMB),
+                    SystemResourceSampler.formatMB(s.appFootprintMB),
+                    s.memTotalGB
+                )
+            )
+        }
+        .onAppear {
+            model.setMiniTraceExpanded(true)
+        }
     }
 }

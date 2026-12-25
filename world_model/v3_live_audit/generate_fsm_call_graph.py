@@ -45,6 +45,7 @@ FSM_JS_ORDER = [
     "qte_lockpick.js",
     "qte_mash_square.js",
     "qte_prompt_guard.js",
+    "qte_switch_seat.js",
     "steal_car.js",
     "opt_a_driving_shield.js",
     "opt_a_toggle_shield.js",
@@ -70,14 +71,15 @@ SKILL_SUMMARY_FALLBACKS: Dict[str, str] = {
         "Toggleable Option A driving safety shield + 3-in-1 Corridor Driving SF "
         "(Navigation + 9-bin Depth + 9-bin Road SemSeg + Center bias) with live "
         "takeoverActConf/takeoverOodConf hot-tuning, crashCutBrake, upperHoodShield, "
-        "phantomL2Filter, throttleFloor, bumperUnstuck, V3.3 egoSpeed steer clamp, "
-        "and blockVehicleBailout."
+        "phantomL2Filter, throttleFloor, bumperUnstuck, switch_seat recovery, V3.3 egoSpeed "
+        "steer clamp, and blockVehicleBailout."
     ),
     "opt_a_driving_shield": (
         "Standalone Option A continuous driving safety shield + 3-in-1 Corridor Driving SF "
         "(Navigation + 9-bin Depth + 9-bin Road SemSeg + Center bias) with live "
         "takeoverActConf/takeoverOodConf hot-tuning, upper-hood 3-sector collision shield, "
-        "phantom L2 filter, V3.3 egoSpeed steer clamp & stuck recovery, and zero-TriLeak guard."
+        "phantom L2 filter, switch_seat recovery, V3.3 egoSpeed steer clamp & stuck recovery, "
+        "and zero-TriLeak guard."
     ),
     "qte_lockpick": (
         "6-step (R) lockpick/ignition QTE loop using CV ring + hot-red signatures "
@@ -87,6 +89,11 @@ SKILL_SUMMARY_FALLBACKS: Dict[str, str] = {
     "k3_hotwire": (
         "Vehicle ignition / hotwire QTE: interleaved circle-mash pulses with right-stick "
         "ignition sweep and R2 throttle pulses; toggleable via hotwireK3."
+    ),
+    "switch_seat": (
+        "Pure-CPU CV passenger-to-driver seat-switch QTE skill: detects bottom-right "
+        "switch-seat prompt (SWITCH_SEAT_SIG) while stationary in_vehicle and pulses crisp "
+        "dpad_left / dpad_right taps under GF K6 switch_seat hard action mask until prompt clears."
     ),
     "set_paynspray_waypoint": (
         "Deterministic zero-VLM map macro that opens pause map and marks the nearest "
@@ -161,12 +168,20 @@ BUILTIN_DEFAULT_OVERRIDES: Dict[str, Any] = {
             "scanRx": 0.45,
             "driveSliceSec": 20.0,
         },
+        "switch_seat": {
+            "matchScore": 0.62,
+            "clearScore": 0.42,
+            "pressSec": 0.12,
+            "settleSec": 1.80,
+            "maxAttempts": 3,
+        },
     },
     "stageMasks": {
         "door_prompt_triangle": {"allowAxes": [], "allowButtons": ["triangle"], "axisLimits": {}},
         "qte_lockpick": {"allowAxes": ["rx", "ry"], "allowButtons": [], "axisLimits": {}},
         "qte_mash_circle": {"allowAxes": [], "allowButtons": ["circle"], "axisLimits": {}},
         "qte_mash_square": {"allowAxes": [], "allowButtons": ["square"], "axisLimits": {}},
+        "switch_seat": {"allowAxes": [], "allowButtons": ["dpad_left", "dpad_right"], "axisLimits": {}},
         "driving": {"allowAxes": ["lx", "r2", "l2"], "allowButtons": [], "axisLimits": {}},
         "map_waypoint": {
             "allowAxes": [],
@@ -592,18 +607,117 @@ def _infer_call_context(src_lines: List[str], call_line_1based: int, target: str
 def _short_edge_label(source: str, target: str, call_sites: List[Dict[str, Any]]) -> str:
     pair = (source, target)
     custom = {
-        ("main_loop", "steal_and_sell_car"): "Outer while(true) mission loop",
-        ("steal_and_sell_car", "steal_car"): "Stage 2 · on_foot steal",
-        ("steal_and_sell_car", "set_paynspray_waypoint"): "Stage 3b · opt-in GPS",
-        ("steal_and_sell_car", "opt_a_toggle_shield"): "Stage 3 · 20s drive slices",
-        ("steal_and_sell_car", "k3_hotwire"): f"Stage 3 · K3 flag ({len(call_sites)}×)",
-        ("steal_and_sell_car", "sell_car_menu"): "Stage 4 · s1===menu",
-        ("steal_car", "qte_lockpick"): f"Ph 3 / 3b · (R) lockpick ({len(call_sites)}×)",
-        ("steal_car", "k3_hotwire"): f"Ph 3a / 3b / 5 · hotwire ({len(call_sites)}×)",
+        ("main_loop", "steal_and_sell_car"): "CALL · while(true) round",
+        ("steal_and_sell_car", "steal_car"): "CALL · Stage 2 steal",
+        ("steal_and_sell_car", "set_paynspray_waypoint"): "CALL · Stage 3b GPS",
+        ("steal_and_sell_car", "opt_a_toggle_shield"): "CALL · Stage 3 20s slice",
+        ("steal_and_sell_car", "k3_hotwire"): f"CALL · K3 hotwire ({len(call_sites)}×)",
+        ("steal_and_sell_car", "sell_car_menu"): "CALL · Stage 4 menu",
+        ("steal_car", "qte_lockpick"): f"CALL · (R) lockpick ({len(call_sites)}×)",
+        ("steal_car", "k3_hotwire"): f"CALL · hotwire ({len(call_sites)}×)",
+        ("opt_a_toggle_shield", "switch_seat"): "CALL · 副駕換座 ▷",
+        ("opt_a_driving_shield", "switch_seat"): "CALL · 副駕換座 ▷",
     }
     if pair in custom:
         return custom[pair]
-    return f"ctx.call ({len(call_sites)}×)" if len(call_sites) > 1 else "ctx.call"
+    return f"CALL ({len(call_sites)}×)" if len(call_sites) > 1 else "CALL"
+
+
+def _extract_return_outcomes(body: str) -> List[str]:
+    """Statically extract return outcome / reason tokens from `return { ... }` blocks."""
+    outcomes: List[str] = []
+    seen = set()
+    for rm in re.finditer(r"\breturn\s*\{([^}]{1,360})\}", body, re.DOTALL):
+        chunk = rm.group(1)
+        for field in ("reason", "outcome", "status"):
+            fm = re.search(rf"\b{field}\s*:\s*([^,\n}}]+)", chunk)
+            if fm:
+                for lit in re.findall(r'["\']([A-Za-z0-9_:\-]+)["\']', fm.group(1)):
+                    clean = lit.rstrip(":")
+                    if clean and clean not in seen:
+                        seen.add(clean)
+                        outcomes.append(clean)
+        if re.search(r"\bcompleted\s*:\s*true\b", chunk):
+            if "slice_complete" not in seen:
+                seen.add("slice_complete")
+                outcomes.append("slice_complete")
+        if re.search(r"\bsold\s*:\s*true\b", chunk):
+            if "car_sold" not in seen:
+                seen.add("car_sold")
+                outcomes.append("car_sold")
+    return outcomes
+
+
+def _short_return_label(callee: str, caller: str, outcomes: List[str]) -> str:
+    """Format concise `◄── RETURN` outcome annotation matching actual JS return contracts."""
+    pair = (callee, caller)
+    custom = {
+        ("qte_lockpick", "steal_car"): "{unlocked | false_ring | timeout}",
+        ("k3_hotwire", "steal_car"): "{engine_started | hotwire_done}",
+        ("k3_hotwire", "steal_and_sell_car"): "{engine_started | hotwire_done}",
+        ("switch_seat", "opt_a_toggle_shield"): "{seat_switched | max_attempts}",
+        ("switch_seat", "opt_a_driving_shield"): "{seat_switched | max_attempts}",
+        ("steal_car", "steal_and_sell_car"): "{car_stolen | timeout}",
+        ("set_paynspray_waypoint", "steal_and_sell_car"): "{paynspray_marked}",
+        ("opt_a_toggle_shield", "steal_and_sell_car"): "{slice_complete | menu | k3}",
+        ("sell_car_menu", "steal_and_sell_car"): "{car_sold | menu_timeout}",
+        ("steal_and_sell_car", "main_loop"): "{car_sold | round_done}",
+    }
+    if pair in custom:
+        return custom[pair]
+    if outcomes:
+        shown = " | ".join(outcomes[:3])
+        return "{" + shown + "}"
+    return "{done}"
+
+
+def _extract_self_loop_spec(
+    skill_name: str, body: str, fn_start_line: int
+) -> Optional[Dict[str, Any]]:
+    """Detect outer/continuous self-cycle loop semantics for looping SFs."""
+    loop_defs = {
+        "main_loop": {
+            "pattern": r"\bwhile\s*\(\s*true\s*\)",
+            "loopKind": "while_true_mission",
+            "badge": "↺ while(true) 任務大迴圈",
+            "shortBadge": "↺ while(true)",
+            "condition": "Outer while (true) continuous mission loop (1-tick yield between rounds; never drops to legacy rules)",
+        },
+        "steal_and_sell_car": {
+            "pattern": r"\bwhile\s*\(\s*(?:continuous|attempt|searchAttempt)",
+            "loopKind": "continuous_retry",
+            "badge": "↺ continuous 失敗重試迴圈",
+            "shortBadge": "↺ continuous",
+            "condition": "Continuous mission retry & 20s driving-slice loop until car_sold",
+        },
+        "opt_a_toggle_shield": {
+            "pattern": r"\bwhile\s*\(\s*elapsed\s*<",
+            "loopKind": "corridor_60hz",
+            "badge": "↺ 60Hz 走廊駕駛迴圈",
+            "shortBadge": "↺ 60Hz 走廊",
+            "condition": "60 Hz 3-in-1 corridor fusion + collision shield + switch_seat probe tick loop",
+        },
+        "opt_a_driving_shield": {
+            "pattern": r"\bwhile\s*\(\s*elapsed\s*<",
+            "loopKind": "shield_60hz",
+            "badge": "↺ 60Hz 護盾迴圈",
+            "shortBadge": "↺ 60Hz 護盾",
+            "condition": "60 Hz standalone corridor driving shield tick loop",
+        },
+    }
+    spec = loop_defs.get(skill_name)
+    if not spec:
+        return None
+    m = re.search(spec["pattern"], body) or re.search(r"\bwhile\s*\(", body)
+    loop_line = fn_start_line + (body[: m.start()].count("\n") if m else 0)
+    return {
+        "hasSelfLoop": True,
+        "loopKind": spec["loopKind"],
+        "badge": spec["badge"],
+        "shortBadge": spec["shortBadge"],
+        "line": loop_line,
+        "condition": spec["condition"],
+    }
 
 
 def _extract_yield_tags(body: str) -> List[str]:
@@ -702,10 +816,14 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
     toggles = parse_rule_toggles(toggles_path, rel(toggles_path))
     toggle_by_key = {t["key"]: t for t in toggles}
 
-    # 3) Parse all registered SF skills, call sites, flags, toggles, stages, tags
+    # 3) Parse all registered SF skills, helper generators, call sites, flags, toggles, stages, tags, loops, returns
     skill_records: Dict[str, Dict[str, Any]] = {}
     raw_call_sites: List[Dict[str, Any]] = []
     k3_flag_readers: List[Dict[str, Any]] = []
+
+    parsed_files: List[Tuple[Path, str, str, List[str], Dict[str, Dict[str, Any]]]] = []
+    registered_fn_names = set()
+    helper_generators: Dict[str, Tuple[str, str, List[str], Dict[str, Any]]] = {}
 
     for js_path in js_files:
         if js_path.name in ("static_guards.js", "rule_toggles.js"):
@@ -714,7 +832,20 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
         src_lines = src.splitlines()
         rel_path = rel(js_path)
         generators = extract_generator_functions(src)
+        parsed_files.append((js_path, rel_path, src, src_lines, generators))
+        for rm in re.finditer(
+            r'registerSkill\(\s*["\']([^"\']+)["\']\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)',
+            src,
+        ):
+            registered_fn_names.add(rm.group(2))
+            registered_fn_names.add(rm.group(1))
 
+    for _js_path, rel_path, src, src_lines, generators in parsed_files:
+        for gname, ginfo in generators.items():
+            if gname not in registered_fn_names:
+                helper_generators[gname] = (rel_path, src, src_lines, ginfo)
+
+    for js_path, rel_path, src, src_lines, generators in parsed_files:
         for rm in re.finditer(
             r'registerSkill\(\s*["\']([^"\']+)["\']\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)',
             src,
@@ -731,34 +862,51 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
             body = gen["body"]
             body_start_offset = gen["startOffset"]
 
+            # Collect scan scopes: primary generator + any delegated non-skill helper `function*`
+            scan_scopes: List[Tuple[str, str, List[str], str, int]] = [
+                (rel_path, src, src_lines, body, body_start_offset)
+            ]
+            visited_helpers = set()
+            for dm in re.finditer(r"yield\s*\*\s*(?:[A-Za-z0-9_$.]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(", body):
+                hname = dm.group(1)
+                if hname != "call" and hname in helper_generators and hname not in visited_helpers:
+                    visited_helpers.add(hname)
+                    h_rel, h_src, h_lines, h_gen = helper_generators[hname]
+                    scan_scopes.append((h_rel, h_src, h_lines, h_gen["body"], h_gen["startOffset"]))
+
+            combined_body = "\n".join(sc[3] for sc in scan_scopes)
+
             callees: List[str] = []
-            for cm in re.finditer(r'ctx\.call\(\s*["\']([^"\']+)["\']', body):
-                target = cm.group(1)
-                abs_line = offset_to_line(src, body_start_offset + cm.start())
-                snippet = src_lines[abs_line - 1].strip()
-                context = _infer_call_context(src_lines, abs_line, target)
-                raw_call_sites.append(
-                    {
-                        "source": skill_name,
-                        "target": target,
-                        "file": rel_path,
-                        "line": abs_line,
-                        "condition": context,
-                        "snippet": snippet,
-                    }
-                )
-                if target not in callees:
-                    callees.append(target)
+            for s_rel, s_src, s_lines, s_body, s_off in scan_scopes:
+                for cm in re.finditer(r'ctx\.call\(\s*["\']([^"\']+)["\']', s_body):
+                    target = cm.group(1)
+                    abs_line = offset_to_line(s_src, s_off + cm.start())
+                    snippet = s_lines[abs_line - 1].strip()
+                    context = _infer_call_context(s_lines, abs_line, target)
+                    raw_call_sites.append(
+                        {
+                            "source": skill_name,
+                            "target": target,
+                            "file": s_rel,
+                            "line": abs_line,
+                            "condition": context,
+                            "snippet": snippet,
+                        }
+                    )
+                    if target not in callees:
+                        callees.append(target)
 
             skill_toggles: List[str] = []
             toggle_lines_map: Dict[str, List[int]] = {}
-            for tm in re.finditer(r"\btoggles\.([A-Za-z0-9_]+)\b", body):
-                tkey = tm.group(1)
-                if tkey in toggle_by_key:
-                    tline = offset_to_line(src, body_start_offset + tm.start())
-                    toggle_lines_map.setdefault(tkey, []).append(tline)
-                    if tkey not in skill_toggles:
-                        skill_toggles.append(tkey)
+            for s_rel, s_src, _s_lines, s_body, s_off in scan_scopes:
+                for tm in re.finditer(r"\btoggles\.([A-Za-z0-9_]+)\b", s_body):
+                    tkey = tm.group(1)
+                    if tkey in toggle_by_key:
+                        if s_rel == rel_path:
+                            tline = offset_to_line(s_src, s_off + tm.start())
+                            toggle_lines_map.setdefault(tkey, []).append(tline)
+                        if tkey not in skill_toggles:
+                            skill_toggles.append(tkey)
 
             if "DRIVING_TOGGLE_KEYS" in src and skill_name == "opt_a_toggle_shield":
                 dm = re.search(r"DRIVING_TOGGLE_KEYS\s*=\s*\[(.*?)\]", src, re.DOTALL)
@@ -787,23 +935,31 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
 
             flags_read: List[str] = []
             k3_lines: List[int] = []
-            for fm in re.finditer(r"flags\.([A-Za-z0-9_]+)", body):
-                fname = fm.group(1)
-                fline = offset_to_line(src, body_start_offset + fm.start())
-                if fname not in flags_read:
-                    flags_read.append(fname)
-                if fname == "k3NeedsHotwire":
-                    k3_lines.append(fline)
+            k3_file = rel_path
+            for s_rel, s_src, _s_lines, s_body, s_off in scan_scopes:
+                for fm in re.finditer(r"flags\.([A-Za-z0-9_]+)", s_body):
+                    fname = fm.group(1)
+                    fline = offset_to_line(s_src, s_off + fm.start())
+                    if fname not in flags_read:
+                        flags_read.append(fname)
+                    if fname == "k3NeedsHotwire":
+                        if not k3_lines:
+                            k3_file = s_rel
+                        if s_rel == k3_file:
+                            k3_lines.append(fline)
             if k3_lines:
                 k3_flag_readers.append(
                     {
                         "skill": skill_name,
-                        "file": rel_path,
+                        "file": k3_file,
                         "lines": sorted(set(k3_lines)),
                     }
                 )
 
-            skill_records[skill_name] = {
+            return_outcomes = _extract_return_outcomes(combined_body)
+            loop_spec = _extract_self_loop_spec(skill_name, combined_body, gen["startLine"])
+
+            rec_entry: Dict[str, Any] = {
                 "id": skill_name,
                 "kind": "sf",
                 "slot": 2,
@@ -817,18 +973,29 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
                 "callees": callees,
                 "toggles": skill_toggles,
                 "flagsRead": flags_read,
-                "stages": _extract_explicit_stages(body, stage_masks),
-                "cvSignatures": _extract_cv_signatures(body),
-                "yieldTags": _extract_yield_tags(body),
+                "stages": _extract_explicit_stages(combined_body, stage_masks),
+                "cvSignatures": _extract_cv_signatures(combined_body if " _SIG" in combined_body else src),
+                "yieldTags": _extract_yield_tags(combined_body),
+                "returnOutcomes": return_outcomes,
+                "hasSelfLoop": bool(loop_spec),
             }
+            if loop_spec:
+                rec_entry["loopBadge"] = loop_spec["badge"]
+                rec_entry["loopShortBadge"] = loop_spec["shortBadge"]
+                rec_entry["loopKind"] = loop_spec["loopKind"]
+                rec_entry["loopLine"] = loop_spec["line"]
+                rec_entry["loopCondition"] = loop_spec["condition"]
+            skill_records[skill_name] = rec_entry
 
     # 4) Classify SF tiers (orchestrator / domain / atomic)
     for name, rec in skill_records.items():
         callees = rec["callees"]
         calls_a_caller = any(bool(skill_records.get(c, {}).get("callees")) for c in callees)
-        if calls_a_caller or len(callees) >= 3:
+        if "shield" in name:
+            rec["tier"] = "domain"
+        elif calls_a_caller or len(callees) >= 3:
             rec["tier"] = "orchestrator"
-        elif callees or "shield" in name:
+        elif callees:
             rec["tier"] = "domain"
         else:
             rec["tier"] = "atomic"
@@ -844,6 +1011,7 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
         "k3_hotwire",
         "set_paynspray_waypoint",
         "sell_car_menu",
+        "switch_seat",
         "qte_mash_square",
         "qte_prompt_guard",
     ]
@@ -927,19 +1095,46 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
         }
     )
 
+    # 6a) Explicit ↺ LOOP self-cycle edges on looping SFs (main_loop, steal_and_sell_car, opt_a_toggle_shield, opt_a_driving_shield)
+    for sk in ordered_skills:
+        if sk.get("hasSelfLoop"):
+            edges.append(
+                {
+                    "id": f"e_loop_{sk['id']}",
+                    "type": "loop",
+                    "relation": "loop",
+                    "from": sk["id"],
+                    "to": sk["id"],
+                    "label": sk.get("loopBadge", f"↺ {sk['id']} loop"),
+                    "shortLabel": sk.get("loopShortBadge", "↺ LOOP"),
+                    "loopKind": sk.get("loopKind", "self_loop"),
+                    "file": sk["file"],
+                    "line": sk.get("loopLine", sk["line"]),
+                    "condition": sk.get("loopCondition", f"Self-cycle generator loop inside {sk['id']}"),
+                }
+            )
+
+    # 6b) Paired CALL ──► and ◄── RETURN edges for every SF -> SF `yield* ctx.call(...)` relationship
     grouped_calls: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for cs in raw_call_sites:
         grouped_calls.setdefault((cs["source"], cs["target"]), []).append(cs)
 
     for (src_skill, dst_skill), sites in grouped_calls.items():
         sites_sorted = sorted(sites, key=lambda x: x["line"])
+        callee_rec = skill_records.get(dst_skill, {})
+        callee_outcomes = list(callee_rec.get("returnOutcomes", []))
+        ret_label = _short_return_label(dst_skill, src_skill, callee_outcomes)
+
         edges.append(
             {
-                "id": f"e_sf_{src_skill}__{dst_skill}",
-                "type": "sf_to_sf",
+                "id": f"e_call_{src_skill}__{dst_skill}",
+                "type": "call",
+                "relation": "call",
+                "category": "sf_to_sf",
                 "from": src_skill,
                 "to": dst_skill,
                 "label": _short_edge_label(src_skill, dst_skill, sites_sorted),
+                "returnEdgeId": f"e_ret_{dst_skill}__{src_skill}",
                 "file": sites_sorted[0]["file"],
                 "line": sites_sorted[0]["line"],
                 "lines": [s["line"] for s in sites_sorted],
@@ -952,6 +1147,24 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
                     }
                     for s in sites_sorted
                 ],
+            }
+        )
+
+        edges.append(
+            {
+                "id": f"e_ret_{dst_skill}__{src_skill}",
+                "type": "return",
+                "relation": "return",
+                "category": "sf_return",
+                "from": dst_skill,
+                "to": src_skill,
+                "label": f"↩ {ret_label}",
+                "outcomesLabel": ret_label,
+                "outcomes": callee_outcomes if callee_outcomes else [ret_label.strip("{}")],
+                "callEdgeId": f"e_call_{src_skill}__{dst_skill}",
+                "file": callee_rec.get("file", sites_sorted[0]["file"]),
+                "line": callee_rec.get("endLine", sites_sorted[0]["line"]),
+                "condition": f"Generator return from {dst_skill} back to caller {src_skill} with outcome {ret_label}",
             }
         )
 
@@ -1033,7 +1246,9 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
             }
         )
 
-    sf_to_sf_edges = [e for e in edges if e["type"] == "sf_to_sf"]
+    loop_edges = [e for e in edges if e["type"] == "loop"]
+    call_edges = [e for e in edges if e["type"] == "call"]
+    return_edges = [e for e in edges if e["type"] == "return"]
     sf_to_gf_edges = [e for e in edges if e["type"] == "sf_to_gf"]
     gf_to_sf_edges = [e for e in edges if e["type"] == "gf_to_sf"]
     toggle_dep_count = sum(len(t["usedBy"]) for t in toggles)
@@ -1041,7 +1256,7 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
     default_overrides = load_default_overrides(fsm_dir)
 
     graph = {
-        "schemaVersion": "1.2",
+        "schemaVersion": "1.3",
         "generatedAt": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "sourceDir": rel(fsm_dir),
         "guardConfig": guard_cfg,
@@ -1056,7 +1271,10 @@ def parse_fsm_directory(fsm_dir: Path, repo_root: Path) -> Dict[str, Any]:
             "toggleCount": len(toggles),
             "toggleDependencyCount": toggle_dep_count,
             "totalEdges": len(edges),
-            "sfToSfEdgeCount": len(sf_to_sf_edges),
+            "loopEdgeCount": len(loop_edges),
+            "callEdgeCount": len(call_edges),
+            "returnEdgeCount": len(return_edges),
+            "sfToSfEdgeCount": len(call_edges),
             "sfToSfCallSiteCount": len(raw_call_sites),
             "sfToGfEdgeCount": len(sf_to_gf_edges),
             "gfToSfEdgeCount": len(gf_to_sf_edges),
@@ -1175,9 +1393,9 @@ def generate_html(graph: Dict[str, Any]) -> str:
   .status-badge.estop { border-color: rgba(248, 113, 113, 0.65); color: #fecaca; background: rgba(248, 113, 113, 0.14); }
   .status-badge.estop .status-dot { background: var(--gf-stop); box-shadow: 0 0 8px var(--gf-stop); }
 
-  .workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+  .workspace { display: flex; flex: 1; min-height: 82vh; overflow: hidden; }
   .canvas-pane {
-    flex: 1; position: relative; overflow: hidden;
+    flex: 1; min-width: 0; min-height: 82vh; position: relative; overflow: hidden;
     background:
       radial-gradient(circle at 20% 15%, rgba(167, 139, 250, 0.06), transparent 40%),
       radial-gradient(circle at 80% 85%, rgba(56, 189, 248, 0.06), transparent 45%),
@@ -1190,16 +1408,30 @@ def generate_html(graph: Dict[str, Any]) -> str:
   .canvas-pane.dragging { cursor: grabbing; }
   svg#callGraphSvg { width: 100%; height: 100%; display: block; user-select: none; }
   .zoom-bar {
-    position: absolute; bottom: 14px; left: 14px; display: flex; gap: 6px;
-    background: rgba(17, 24, 39, 0.92); border: 1px solid var(--border);
-    padding: 5px; border-radius: 8px; backdrop-filter: blur(6px);
+    position: absolute; bottom: 14px; left: 14px; display: flex; align-items: center; gap: 6px;
+    background: rgba(13, 19, 32, 0.94); border: 1px solid var(--border-strong);
+    padding: 6px 8px; border-radius: 9px; backdrop-filter: blur(8px); z-index: 6;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
   }
   .zoom-btn {
-    width: 28px; height: 26px; border-radius: 5px; border: 1px solid var(--border);
-    background: var(--bg-card); color: var(--text); font-size: 13px; font-weight: 600;
-    cursor: pointer; display: flex; align-items: center; justify-content: center;
+    min-width: 32px; height: 30px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--border-strong);
+    background: var(--bg-card); color: var(--text); font-size: 12px; font-weight: 700;
+    font-family: var(--mono); cursor: pointer; display: flex; align-items: center; justify-content: center;
+    white-space: nowrap; transition: all 0.12s ease;
   }
-  .zoom-btn:hover { border-color: var(--domain); background: var(--bg-card-hover); }
+  .zoom-btn:hover { border-color: var(--domain); background: var(--bg-card-hover); color: #7dd3fc; }
+  .zoom-btn.active { background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; color: #e0f2fe; }
+  .debug-ticker {
+    position: absolute; bottom: 14px; left: 410px; right: 350px;
+    background: rgba(13, 19, 32, 0.94); border: 1px solid var(--border-strong);
+    border-radius: 9px; padding: 7px 11px; font-size: 11.5px; font-family: var(--mono);
+    color: var(--text); display: flex; align-items: center; gap: 8px; overflow-x: auto;
+    white-space: nowrap; backdrop-filter: blur(8px); z-index: 5;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  }
+  @media (max-width: 1180px) {
+    .debug-ticker { display: none; }
+  }
   .legend-bar {
     position: absolute; top: 12px; left: 14px; display: flex; gap: 10px; flex-wrap: wrap;
     background: rgba(17, 24, 39, 0.88); border: 1px solid var(--border);
@@ -1268,12 +1500,13 @@ def generate_html(graph: Dict[str, Any]) -> str:
     background: var(--bg); border: 1px solid var(--border); padding: 1px 5px; border-radius: 4px;
   }
 
-  /* Right Inspector + Sticky Action Bar */
+  /* Right Inspector + Sticky Action Bar (~25% width by default so Call Graph gets ~75%+, collapsible to 100% Fullscreen!) */
   .inspector {
-    width: 460px; max-width: 46vw; background: var(--bg-panel);
+    width: 390px; max-width: 26vw; min-width: 340px; background: var(--bg-panel);
     border-left: 1px solid var(--border); display: flex; flex-direction: column;
-    min-height: 0; flex-shrink: 0;
+    min-height: 0; flex-shrink: 0; transition: width 0.16s ease;
   }
+  .inspector.collapsed { display: none !important; }
   .inspector-head {
     padding: 11px 14px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
@@ -1558,10 +1791,22 @@ def generate_html(graph: Dict[str, Any]) -> str:
   .svg-edge-path { fill: none; transition: stroke-width 0.15s ease, opacity 0.15s ease; }
   .svg-edge-group:hover .svg-edge-path { stroke-width: 3.0 !important; opacity: 1 !important; }
   .svg-edge-group.selected .svg-edge-path { stroke: #ffffff !important; stroke-width: 3.2 !important; opacity: 1 !important; }
-  .svg-edge-group.dimmed { opacity: 0.16; }
-  .svg-edge-group.live-active .svg-edge-path {
-    stroke: #22c55e !important; stroke-width: 3.2 !important;
-    stroke-dasharray: 8 5; animation: dashFlow 0.7s linear infinite;
+  .svg-edge-group.dimmed { opacity: 0.14; }
+  .svg-edge-group.live-active .svg-edge-path,
+  .svg-edge-group.live-call-active .svg-edge-path {
+    stroke: #22d3ee !important; stroke-width: 3.3 !important; opacity: 1 !important;
+    filter: drop-shadow(0 0 8px rgba(34, 211, 238, 0.85));
+    stroke-dasharray: 9 5; animation: dashFlow 0.65s linear infinite;
+  }
+  .svg-edge-group.live-loop-active .svg-edge-path {
+    stroke: #f59e0b !important; stroke-width: 3.2 !important; opacity: 1 !important;
+    filter: drop-shadow(0 0 9px rgba(245, 158, 11, 0.85));
+    stroke-dasharray: 7 4; animation: dashFlow 0.7s linear infinite;
+  }
+  .svg-edge-group.live-return-flash .svg-edge-path {
+    stroke: #10b981 !important; stroke-width: 3.3 !important; opacity: 1 !important;
+    filter: drop-shadow(0 0 10px rgba(16, 185, 129, 0.95));
+    stroke-dasharray: 7 4 !important; animation: dashFlow 0.55s linear infinite;
   }
   .svg-edge-group.live-k3 .svg-edge-path {
     stroke: #fbbf24 !important; stroke-width: 3.0 !important;
@@ -1588,6 +1833,7 @@ def generate_html(graph: Dict[str, Any]) -> str:
     <div class="controls">
       <input id="baseUrlInput" class="url-input" type="text" value="http://127.0.0.1:8766" title="PS5AIStudio LAN Web API Base URL" />
       <button id="livePollBtn" class="btn" type="button">Live Poll (127.0.0.1:8766)</button>
+      <button id="toggleInspectorBtn" class="btn" type="button" title="收合右側編輯器，將 Call Graph 放大至 100% 全畫面除錯">⇥ 收合編輯器 / ⛶ 全螢幕圖譜</button>
       <span id="liveStatusBadge" class="status-badge"><span class="status-dot"></span><span id="liveStatusText">Static Mode</span></span>
     </div>
   </header>
@@ -1595,23 +1841,34 @@ def generate_html(graph: Dict[str, Any]) -> str:
   <div class="workspace">
     <div class="canvas-pane" id="canvasPane">
       <div class="legend-bar">
+        <span class="legend-item" style="color:#38bdf8;font-family:var(--mono);font-weight:700;">━━► CALL</span>
+        <span class="legend-item" style="color:#34d399;font-family:var(--mono);font-weight:700;">┈┈► RETURN</span>
+        <span class="legend-item" style="color:#c084fc;font-family:var(--mono);font-weight:700;">↺ LOOP</span>
+        <span class="legend-item" style="color:#fbbf24;font-family:var(--mono);font-weight:700;">╍╍► GF K3 Feedback</span>
+        <span class="legend-item" style="color:#22d3ee;font-family:var(--mono);font-weight:700;">🛡️ GF 60Hz Enforcement</span>
         <span class="legend-item"><span class="swatch" style="background:var(--orch)"></span>Orchestrator</span>
         <span class="legend-item"><span class="swatch" style="background:var(--domain)"></span>Domain SF</span>
         <span class="legend-item"><span class="swatch" style="background:var(--atomic)"></span>Atomic SF</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--gf-stop)"></span>GF Stop (K2/K4/K5)</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--gf-flag)"></span>GF Feedback (K3)</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--gf-mask)"></span>GF Action Mask (K6)</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--gf-stop)"></span>GF K2–K6</span>
       </div>
-      <svg id="callGraphSvg" viewBox="0 0 1320 960" preserveAspectRatio="xMidYMid meet"></svg>
+      <svg id="callGraphSvg" viewBox="0 0 1860 1280" preserveAspectRatio="xMidYMid meet"></svg>
       <div class="zoom-bar">
-        <button class="zoom-btn" id="zoomInBtn" title="Zoom In">+</button>
-        <button class="zoom-btn" id="zoomOutBtn" title="Zoom Out">−</button>
-        <button class="zoom-btn" id="zoomResetBtn" title="Reset View" style="width:auto;padding:0 8px;font-size:11px;">Reset</button>
+        <button class="zoom-btn" id="zoomOutBtn" title="縮小 (Zoom Out)">🔍 −</button>
+        <button class="zoom-btn active" id="zoomFitBtn" data-zpct="fit" title="自動適應視窗 (Fit)">Fit</button>
+        <button class="zoom-btn" id="zoom100Btn" data-zpct="100" title="100% 比例">100%</button>
+        <button class="zoom-btn" id="zoom130Btn" data-zpct="130" title="放大至 130% 檢視細節">130%</button>
+        <button class="zoom-btn" id="zoom160Btn" data-zpct="160" title="放大至 160% 除錯模式">160%</button>
+        <button class="zoom-btn" id="zoomInBtn" title="放大 (Zoom In)">🔍 +</button>
+        <button class="zoom-btn" id="fullscreenGraphBtn" title="切換 100% 全螢幕 Call Graph">⛶ 全螢幕</button>
+      </div>
+      <div class="debug-ticker" id="liveDebugTicker">
+        <span style="color:#7dd3fc;font-weight:800;">🐞 Call Graph Debug Ticker:</span>
+        <span style="color:var(--text-muted);">點選上方 Live Poll 即時追蹤 CALL ──► / ◄── RETURN {reason} / ↺ LOOP 計數與 K6 遮罩</span>
       </div>
       <div class="corridor-hud" id="corridorHud"></div>
     </div>
 
-    <aside class="inspector">
+    <aside class="inspector" id="inspectorPane">
       <div class="inspector-head">
         <div class="inspector-head-left">
           <h2 id="inspectorTitle">Architecture Overview</h2>
@@ -1638,9 +1895,9 @@ def generate_html(graph: Dict[str, Any]) -> str:
 <script>
 const GRAPH_DATA = __GRAPH_JSON__;
 
-// Smart API base URL: when served directly from :8766/api/v3/fsm/graph.html use same-origin (zero CORS)
+// Smart API base URL: when served directly from :8766 or :8767 use same-origin (zero CORS)
 const IS_SAME_ORIGIN_API = (window.location.protocol === "http:" || window.location.protocol === "https:")
-  && String(window.location.port) === "8766";
+  && (String(window.location.port) === "8766" || String(window.location.port) === "8767");
 const DEFAULT_API_BASE = IS_SAME_ORIGIN_API ? window.location.origin : "http://127.0.0.1:8766";
 
 const ALL_BUTTONS = [
@@ -1674,6 +1931,7 @@ const ALL_STAGES = [
   "qte_lockpick",
   "qte_mash_circle",
   "qte_mash_square",
+  "switch_seat",
   "map_waypoint",
   "sell_car_menu",
 ];
@@ -1684,6 +1942,7 @@ const NODE_PRIMARY_STAGE = {
   opt_a_toggle_shield: "driving",
   qte_lockpick: "qte_lockpick",
   k3_hotwire: "qte_mash_circle",
+  switch_seat: "switch_seat",
   qte_mash_square: "qte_mash_square",
   qte_prompt_guard: "qte_mash_square",
   set_paynspray_waypoint: "map_waypoint",
@@ -1718,6 +1977,13 @@ const NODE_PARAM_SPECS = {
     { key: "hotRedScore", label: "紅圈鎖定門檻", group: "開鎖 QTE 參數", min: 0.20, max: 0.90, step: 0.01 },
     { key: "holdSec", label: "鎖定維持秒數 (s)", group: "開鎖 QTE 參數", min: 0.30, max: 3.00, step: 0.05 },
     { key: "spinGuardMotion", label: "鏡頭旋轉防呆門檻", group: "開鎖 QTE 參數", min: 1.0, max: 15.0, step: 0.1 },
+  ],
+  switch_seat: [
+    { key: "matchScore", label: "換座提示觸發門檻", group: "換座位 QTE 參數 (Switch Seat)", min: 0.35, max: 0.90, step: 0.01 },
+    { key: "clearScore", label: "換座完成消失門檻", group: "換座位 QTE 參數 (Switch Seat)", min: 0.15, max: 0.75, step: 0.01 },
+    { key: "pressSec", label: "方向鍵短按秒數 (s)", group: "換座位 QTE 參數 (Switch Seat)", min: 0.05, max: 0.50, step: 0.01 },
+    { key: "settleSec", label: "換座動畫等待秒數 (s)", group: "換座位 QTE 參數 (Switch Seat)", min: 0.50, max: 3.50, step: 0.05 },
+    { key: "maxAttempts", label: "最大嘗試次數", group: "換座位 QTE 參數 (Switch Seat)", min: 1, max: 5, step: 1 },
   ],
   steal_car: [
     { key: "triHoldSec", label: "長按 △ 開門秒數 (s)", group: "偷車流程參數", min: 0.20, max: 2.50, step: 0.05 },
@@ -1816,52 +2082,56 @@ function normalizeOverrides(raw) {
 }
 
 const HAS_MAIN_LOOP = GRAPH_DATA.nodes.some(n => n.id === "main_loop");
+const SVG_W = 1860;
+const SVG_H = HAS_MAIN_LOOP ? 1280 : 1190;
 
 const NODE_LAYOUT = HAS_MAIN_LOOP ? {
-  obs_input:               { x: 430, y: 14,  w: 380, h: 52 },
+  obs_input:               { x: 690, y: 58,  w: 480, h: 68 },
 
-  main_loop:               { x: 470, y: 120, w: 300, h: 60 },
-  steal_and_sell_car:      { x: 470, y: 222, w: 300, h: 64 },
+  main_loop:               { x: 730, y: 188, w: 400, h: 80 },
+  steal_and_sell_car:      { x: 730, y: 344, w: 400, h: 82 },
 
-  steal_car:               { x: 130, y: 354, w: 250, h: 64 },
-  opt_a_toggle_shield:     { x: 495, y: 354, w: 255, h: 64 },
-  opt_a_driving_shield:    { x: 855, y: 354, w: 255, h: 64 },
+  steal_car:               { x: 130, y: 536, w: 340, h: 84 },
+  opt_a_toggle_shield:     { x: 745, y: 536, w: 370, h: 84 },
+  opt_a_driving_shield:    { x: 1370,y: 536, w: 360, h: 84 },
 
-  qte_lockpick:            { x: 52,  y: 498, w: 182, h: 64 },
-  k3_hotwire:              { x: 252, y: 498, w: 182, h: 64 },
-  set_paynspray_waypoint:  { x: 452, y: 498, w: 196, h: 64 },
-  sell_car_menu:           { x: 666, y: 498, w: 180, h: 64 },
-  qte_mash_square:         { x: 864, y: 498, w: 180, h: 64 },
-  qte_prompt_guard:        { x: 1062,y: 498, w: 180, h: 64 },
+  qte_lockpick:            { x: 52,  y: 742, w: 236, h: 84 },
+  k3_hotwire:              { x: 304, y: 742, w: 236, h: 84 },
+  set_paynspray_waypoint:  { x: 556, y: 742, w: 252, h: 84 },
+  sell_car_menu:           { x: 824, y: 742, w: 232, h: 84 },
+  switch_seat:             { x: 1072,y: 742, w: 234, h: 84 },
+  qte_mash_square:         { x: 1322,y: 742, w: 234, h: 84 },
+  qte_prompt_guard:        { x: 1572,y: 742, w: 236, h: 84 },
 
-  dualsense_output:        { x: 430, y: 882, w: 380, h: 56 },
+  dualsense_output:        { x: 690, y: 1172,w: 480, h: 70 },
 } : {
-  obs_input:               { x: 430, y: 24,  w: 380, h: 58 },
+  obs_input:               { x: 690, y: 58,  w: 480, h: 68 },
 
-  steal_and_sell_car:      { x: 470, y: 146, w: 300, h: 68 },
+  steal_and_sell_car:      { x: 730, y: 214, w: 400, h: 84 },
 
-  steal_car:               { x: 130, y: 294, w: 250, h: 66 },
-  opt_a_toggle_shield:     { x: 495, y: 294, w: 255, h: 66 },
-  opt_a_driving_shield:    { x: 855, y: 294, w: 255, h: 66 },
+  steal_car:               { x: 130, y: 420, w: 340, h: 84 },
+  opt_a_toggle_shield:     { x: 745, y: 420, w: 370, h: 84 },
+  opt_a_driving_shield:    { x: 1370,y: 420, w: 360, h: 84 },
 
-  qte_lockpick:            { x: 52,  y: 446, w: 182, h: 66 },
-  k3_hotwire:              { x: 252, y: 446, w: 182, h: 66 },
-  set_paynspray_waypoint:  { x: 452, y: 446, w: 196, h: 66 },
-  sell_car_menu:           { x: 666, y: 446, w: 180, h: 66 },
-  qte_mash_square:         { x: 864, y: 446, w: 180, h: 66 },
-  qte_prompt_guard:        { x: 1062,y: 446, w: 180, h: 66 },
+  qte_lockpick:            { x: 52,  y: 636, w: 236, h: 84 },
+  k3_hotwire:              { x: 304, y: 636, w: 236, h: 84 },
+  set_paynspray_waypoint:  { x: 556, y: 636, w: 252, h: 84 },
+  sell_car_menu:           { x: 824, y: 636, w: 232, h: 84 },
+  switch_seat:             { x: 1072,y: 636, w: 234, h: 84 },
+  qte_mash_square:         { x: 1322,y: 636, w: 234, h: 84 },
+  qte_prompt_guard:        { x: 1572,y: 636, w: 236, h: 84 },
 
-  dualsense_output:        { x: 430, y: 822, w: 380, h: 58 },
+  dualsense_output:        { x: 690, y: 1086,w: 480, h: 70 },
 };
 
 (function layoutGuardNodes() {
   const gfNodes = GRAPH_DATA.nodes.filter(n => n.kind === "gf");
-  const boxX = 76, boxW = 1110, gap = 14;
+  const boxX = 76, boxW = 1690, gap = 18;
   const count = Math.max(1, gfNodes.length);
   const w = Math.floor((boxW - gap * (count - 1)) / count);
-  const gfY = HAS_MAIN_LOOP ? 710 : 650;
+  const gfY = HAS_MAIN_LOOP ? 970 : 884;
   gfNodes.forEach((g, idx) => {
-    NODE_LAYOUT[g.id] = { x: boxX + idx * (w + gap), y: gfY, w, h: 74 };
+    NODE_LAYOUT[g.id] = { x: boxX + idx * (w + gap), y: gfY, w, h: 94 };
   });
 })();
 
@@ -1876,7 +2146,7 @@ const state = {
   liveOnline: false,
   liveSource: "",
   liveError: "",
-  vb: { x: 0, y: 0, w: 1320, h: HAS_MAIN_LOOP ? 960 : 910 },
+  vb: { x: 0, y: 0, w: SVG_W, h: SVG_H },
   dragging: false,
   dragStart: { x: 0, y: 0, vbx: 0, vby: 0 },
   overrides: normalizeOverrides(GRAPH_DATA.defaultOverrides),
@@ -1947,7 +2217,8 @@ function renderHeaderStats() {
     <span class="pill"><strong>${s.skillCount}</strong> SF Skills</span>
     <span class="pill"><strong>${s.guardCount}</strong> GF Rules</span>
     ${s.stageMaskCount ? `<span class="pill"><strong>${s.stageMaskCount}</strong> K6 Masks</span>` : ""}
-    <span class="pill"><strong>${s.sfToSfEdgeCount}</strong> SF→SF (${s.sfToSfCallSiteCount} sites)</span>
+    <span class="pill"><strong>${s.loopEdgeCount || 0}</strong> ↺ LOOP</span>
+    <span class="pill"><strong>${s.callEdgeCount || s.sfToSfEdgeCount}</strong> CALL / <strong>${s.returnEdgeCount || 0}</strong> RETURN</span>
     <span class="pill"><strong>${s.toggleCount}</strong> Toggles</span>
   `;
 }
@@ -1960,10 +2231,50 @@ function nodeColors(n) {
   }
   if (n.kind === "gf") {
     if (n.action === "emergency_stop") return { fill: "#2e1519", stroke: "#f87171", tag: "EMERGENCY STOP", accent: "#fca5a5" };
-    if (n.action === "action_mask") return { fill: "#0d2b35", stroke: "#22d3ee", tag: `HARD MASK · ${n.stageCount || 8} STAGES`, accent: "#67e8f9" };
+    if (n.action === "action_mask") return { fill: "#0d2b35", stroke: "#22d3ee", tag: `HARD MASK · ${n.stageCount || 9} STAGES`, accent: "#67e8f9" };
     return { fill: "#2e2412", stroke: "#fbbf24", tag: "FLAG · k3NeedsHotwire", accent: "#fde68a" };
   }
   return { fill: "#182132", stroke: "#64748b", tag: n.tier === "input" ? "V3.3 SENSORS" : "60 HZ HID", accent: "#cbd5e1" };
+}
+
+function cubicPt(p0, p1, p2, p3, t) {
+  const mt = 1 - t;
+  return mt * mt * mt * p0 + 3 * mt * mt * t * p1 + 3 * mt * t * t * p2 + t * t * t * p3;
+}
+
+function resolveCallPairPorts(callerId, calleeId) {
+  const caller = NODE_LAYOUT[callerId];
+  const callee = NODE_LAYOUT[calleeId];
+  if (!caller || !callee) return null;
+  let sx = caller.x + caller.w / 2;
+  let tx = callee.x + callee.w / 2;
+  if (callerId === "steal_and_sell_car") {
+    const offsets = {
+      steal_car: -155,
+      k3_hotwire: -96,
+      set_paynspray_waypoint: -32,
+      opt_a_toggle_shield: 68,
+      sell_car_menu: 148,
+    };
+    sx += (offsets[calleeId] || 0);
+    if (calleeId === "k3_hotwire") tx += 36;
+    if (calleeId === "opt_a_toggle_shield") tx -= 34;
+  } else if (callerId === "steal_car") {
+    sx += (calleeId === "qte_lockpick" ? -76 : 76);
+    if (calleeId === "k3_hotwire") tx -= 32;
+  } else if (callerId === "opt_a_toggle_shield" && calleeId === "switch_seat") {
+    sx = caller.x + caller.w - 60;
+    tx = callee.x + 60;
+  } else if (callerId === "opt_a_driving_shield" && calleeId === "switch_seat") {
+    sx = caller.x + 64;
+    tx = callee.x + callee.w - 58;
+  }
+  return {
+    sx,
+    sy: caller.y + caller.h,
+    tx,
+    ty: callee.y,
+  };
 }
 
 function buildEdgePath(edge) {
@@ -1976,84 +2287,96 @@ function buildEdgePath(edge) {
 
   if (edge.type === "pipeline") {
     return {
-      d: `M ${ax} ${ayBot} C ${ax} ${ayBot + 24}, ${bx} ${byTop - 24}, ${bx} ${byTop}`,
-      lx: (ax + bx) / 2,
+      d: `M ${ax} ${ayBot} C ${ax} ${ayBot + 26}, ${bx} ${byTop - 26}, ${bx} ${byTop}`,
+      lx: (ax + bx) / 2 + 165,
       ly: (ayBot + byTop) / 2,
     };
   }
 
-  if (edge.type === "sf_to_sf") {
-    let sx = ax, sy = ayBot, tx = bx, ty = byTop;
-    if (edge.from === "steal_and_sell_car") {
-      const offsets = {
-        steal_car: -105,
-        k3_hotwire: -45,
-        set_paynspray_waypoint: 5,
-        opt_a_toggle_shield: 50,
-        sell_car_menu: 105,
-      };
-      sx = ax + (offsets[edge.to] || 0);
-    } else if (edge.from === "steal_car") {
-      sx = ax + (edge.to === "qte_lockpick" ? -48 : 48);
-    }
+  if (edge.type === "loop") {
+    const sx = a.x + a.w;
+    const sy = a.y + Math.round(a.h * 0.62);
+    const tx = a.x + a.w - 44;
+    const ty = a.y;
+    const d = `M ${sx} ${sy} C ${sx + 74} ${sy + 8}, ${sx + 74} ${ty - 44}, ${tx} ${ty}`;
+    return {
+      d,
+      lx: sx + 138,
+      ly: a.y + 22,
+      isLoop: true,
+    };
+  }
 
-    const yOff = HAS_MAIN_LOOP ? 60 : 0;
-    if (edge.from === "steal_and_sell_car" && edge.to === "k3_hotwire") {
-      const midX = 434;
-      const d = `M ${sx} ${sy} C ${sx - 10} ${sy + 50}, ${midX} ${sy + 75}, ${midX} ${340 + yOff} S ${tx + 35} ${ty - 55}, ${tx + 18} ${ty}`;
-      return { d, lx: midX - 24, ly: 392 + yOff };
-    }
-    if (edge.from === "steal_and_sell_car" && edge.to === "set_paynspray_waypoint") {
-      const midX = 468;
-      const d = `M ${sx} ${sy} C ${sx - 40} ${sy + 48}, ${midX} ${sy + 95}, ${midX} ${360 + yOff} S ${tx - 15} ${ty - 42}, ${tx - 8} ${ty}`;
-      return { d, lx: 506, ly: 404 + yOff };
-    }
-    if (edge.from === "steal_and_sell_car" && edge.to === "sell_car_menu") {
-      const midX = 796;
-      const d = `M ${sx} ${sy} C ${sx + 65} ${sy + 35}, ${midX} ${sy + 85}, ${midX} ${345 + yOff} S ${tx + 12} ${ty - 48}, ${tx} ${ty}`;
-      return { d, lx: 794, ly: 394 + yOff };
-    }
+  if (edge.type === "call" || edge.type === "sf_to_sf") {
+    const ports = resolveCallPairPorts(edge.from, edge.to);
+    if (!ports) return null;
+    const sx = ports.sx - 11, sy = ports.sy;
+    const tx = ports.tx - 11, ty = ports.ty;
+    const spanY = Math.max(52, ty - sy);
+    const c1x = sx - 8, c1y = sy + spanY * 0.44;
+    const c2x = tx - 8, c2y = ty - spanY * 0.44;
+    const d = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
+    const tLbl = (edge.from === "main_loop") ? 0.46 : 0.30;
+    return {
+      d,
+      lx: cubicPt(sx, c1x, c2x, tx, tLbl) - (edge.from === "main_loop" ? 132 : 0),
+      ly: cubicPt(sy, c1y, c2y, ty, tLbl),
+    };
+  }
 
-    const dy = Math.max(24, (ty - sy) * 0.48);
-    const d = `M ${sx} ${sy} C ${sx} ${sy + dy}, ${tx} ${ty - dy}, ${tx} ${ty}`;
-    return { d, lx: (sx + tx) / 2, ly: (sy + ty) / 2 - 4 };
+  if (edge.type === "return") {
+    const ports = resolveCallPairPorts(edge.to, edge.from);
+    if (!ports) return null;
+    const sx = ports.tx + 12, sy = ports.ty;
+    const tx = ports.sx + 12, ty = ports.sy;
+    const spanY = Math.max(52, sy - ty);
+    const bow = (edge.to === "main_loop") ? 36 : 18;
+    const c1x = sx + bow, c1y = sy - spanY * 0.42;
+    const c2x = tx + bow, c2y = ty + spanY * 0.42;
+    const d = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
+    const tLbl = (edge.to === "main_loop") ? 0.50 : 0.30;
+    return {
+      d,
+      lx: cubicPt(sx, c1x, c2x, tx, tLbl) + (edge.to === "main_loop" ? 140 : 0),
+      ly: cubicPt(sy, c1y, c2y, ty, tLbl),
+    };
   }
 
   if (edge.type === "gf_to_sf") {
     const startX = a.x + a.w / 2;
     const startY = a.y;
-    const yOff = HAS_MAIN_LOOP ? 60 : 0;
+    const yOff = HAS_MAIN_LOOP ? 120 : 40;
     const gutterXMap = {
-      steal_and_sell_car: 1280,
-      opt_a_driving_shield: 1260,
-      opt_a_toggle_shield: 1240,
+      steal_and_sell_car: 1828,
+      opt_a_driving_shield: 1808,
+      opt_a_toggle_shield: 1788,
       steal_car: 22,
-      k3_hotwire: 343,
+      k3_hotwire: 422,
     };
     if (edge.to === "k3_hotwire") {
-      const d = `M ${startX - 30} ${startY} C ${startX - 40} ${592 + yOff}, ${bx} ${565 + yOff}, ${bx} ${byBot}`;
-      return { d, lx: 382, ly: 576 + yOff };
+      const d = `M ${startX - 30} ${startY} C ${startX - 40} ${765 + (HAS_MAIN_LOOP ? 110 : 30)}, ${bx} ${745 + (HAS_MAIN_LOOP ? 105 : 25)}, ${bx} ${byBot}`;
+      return { d, lx: 455, ly: (startY + byBot) / 2 };
     }
     if (edge.to === "steal_car") {
       const gx = gutterXMap.steal_car;
       const targetY = b.y + b.h / 2;
-      const d = `M ${a.x + 12} ${a.y + 18} C 210 ${622 + yOff}, ${gx} ${622 + yOff}, ${gx} ${520 + yOff} L ${gx} ${targetY} C ${gx} ${targetY}, 70 ${targetY}, ${b.x} ${targetY}`;
-      return { d, lx: 64, ly: 590 + yOff };
+      const d = `M ${a.x + 14} ${a.y + 20} C 240 ${790 + yOff}, ${gx} ${790 + yOff}, ${gx} ${680 + yOff} L ${gx} ${targetY} C ${gx} ${targetY}, 80 ${targetY}, ${b.x} ${targetY}`;
+      return { d, lx: 84, ly: 760 + yOff };
     }
-    const gx = gutterXMap[edge.to] || 1265;
+    const gx = gutterXMap[edge.to] || 1808;
     const targetX = b.x + b.w;
     const targetY = b.y + b.h / 2;
-    const d = `M ${a.x + a.w - 14} ${startY} C ${a.x + a.w + 45} ${608 + yOff}, ${gx} ${608 + yOff}, ${gx} ${552 + yOff} L ${gx} ${targetY} L ${targetX} ${targetY}`;
+    const d = `M ${a.x + a.w - 14} ${startY} C ${a.x + a.w + 55} ${780 + yOff}, ${gx} ${780 + yOff}, ${gx} ${700 + yOff} L ${gx} ${targetY} L ${targetX} ${targetY}`;
     return {
       d,
-      lx: edge.to === "steal_and_sell_car" ? 1205 : null,
-      ly: edge.to === "steal_and_sell_car" ? (targetY - 6) : null,
+      lx: edge.to === "steal_and_sell_car" ? 1665 : null,
+      ly: edge.to === "steal_and_sell_car" ? (targetY - 14) : null,
     };
   }
 
   if (edge.type === "gf_to_output") {
-    const d = `M ${ax} ${ayBot} C ${ax} ${ayBot + 42}, ${bx} ${byTop - 42}, ${bx} ${byTop}`;
-    return { d, lx: (ax + bx) / 2, ly: ayBot + 32 };
+    const d = `M ${ax} ${ayBot} C ${ax} ${ayBot + 52}, ${bx} ${byTop - 52}, ${bx} ${byTop}`;
+    return { d, lx: (ax + bx) / 2, ly: ayBot + 38 };
   }
 
   return null;
@@ -2066,7 +2389,9 @@ function renderSVG() {
 
   const defs = el("defs");
   const markers = [
-    ["arrow-sf", "#60a5fa"],
+    ["arrow-call", "#38bdf8"],
+    ["arrow-ret", "#34d399"],
+    ["arrow-loop", "#c084fc"],
     ["arrow-pipe", "#94a3b8"],
     ["arrow-fb", "#fbbf24"],
     ["arrow-stop", "#f87171"],
@@ -2077,7 +2402,7 @@ function renderSVG() {
   for (const [id, color] of markers) {
     const m = el("marker", {
       id, viewBox: "0 0 10 10", refX: "8.5", refY: "5",
-      markerWidth: "6.5", markerHeight: "6.5", orient: "auto-start-reverse",
+      markerWidth: "7.5", markerHeight: "7.5", orient: "auto-start-reverse",
     });
     m.appendChild(el("path", { d: "M 0 1.2 L 9 5 L 0 8.8 z", fill: color }));
     defs.appendChild(m);
@@ -2086,34 +2411,54 @@ function renderSVG() {
 
   const containersG = el("g", { id: "layer-containers" });
 
-  const slot2Y = HAS_MAIN_LOOP ? 86 : 108;
-  const slot2H = HAS_MAIN_LOOP ? 500 : 426;
+  // Explicit SVG Header Control-Flow Legend Banner (Spacious 12.5px Font)
+  const hdrLegG = el("g", { id: "svg-header-legend" });
+  hdrLegG.appendChild(el("rect", {
+    x: 34, y: 10, width: 1792, height: 34, rx: 9,
+    fill: "rgba(15, 23, 42, 0.92)", stroke: "#2b3b5a", "stroke-width": 1.3,
+  }));
+  const hdrItems = [
+    [60,  "━━► CALL (yield* ctx.call)", "#38bdf8"],
+    [390, "┈┈► RETURN ({reason} 回傳結果)", "#34d399"],
+    [760, "↺ LOOP (狀態機自循環 + 實時計數)", "#c084fc"],
+    [1150,"╍╍► GF K3 Feedback (k3NeedsHotwire)", "#fbbf24"],
+    [1520,"🛡️ GF 60Hz Enforcement (K2–K6)", "#22d3ee"],
+  ];
+  for (const [hx, htxt, hcol] of hdrItems) {
+    hdrLegG.appendChild(el("text", {
+      x: hx, y: 31, fill: hcol, "font-size": "12.5", "font-weight": "700", "font-family": "var(--mono)",
+    }, htxt));
+  }
+  containersG.appendChild(hdrLegG);
+
+  const slot2Y = HAS_MAIN_LOOP ? 142 : 162;
+  const slot2H = HAS_MAIN_LOOP ? 704 : 580;
   const busTop = slot2Y + slot2H;
-  const busBot = busTop + 66;
-  const slot1Y = busBot + 4;
+  const busBot = busTop + 76;
+  const slot1Y = busBot + 6;
 
   containersG.appendChild(el("rect", {
-    x: 34, y: slot2Y, width: 1226, height: slot2H, rx: 14,
-    fill: "rgba(17, 24, 39, 0.52)", stroke: "#2b3b5a", "stroke-width": 1.4, "stroke-dasharray": "6 4",
+    x: 34, y: slot2Y, width: 1792, height: slot2H, rx: 16,
+    fill: "rgba(17, 24, 39, 0.52)", stroke: "#2b3b5a", "stroke-width": 1.5, "stroke-dasharray": "7 5",
   }));
   containersG.appendChild(el("text", {
-    x: 50, y: slot2Y + 20, fill: "#7dd3fc", "font-size": "11.5", "font-weight": "700", "font-family": "var(--mono)",
-  }, "SLOT 2 · SKILL FSM (SF) — Hot-Reloadable JS Generators · 3-in-1 Corridor SF · 60 Hz · 0% Metal GPU"));
+    x: 54, y: slot2Y + 26, fill: "#7dd3fc", "font-size": "13.5", "font-weight": "700", "font-family": "var(--mono)",
+  }, "SLOT 2 · SKILL FSM (SF) — 12 Hot-Reloadable JS Generators · LOOP + CALL/RETURN · 60 Hz · 0% Metal GPU"));
 
   const tierLabels = HAS_MAIN_LOOP ? [
-    [50, 154, "TIER 0 · OUTER LOOP", "#c084fc"],
-    [50, 256, "TIER 1 · ORCHESTRATOR", "#a78bfa"],
-    [50, 342, "TIER 2 · DOMAIN SKILLS", "#38bdf8"],
-    [50, 486, "TIER 3 · ATOMIC / LEAF SKILLS", "#34d399"],
+    [54, 232, "TIER 0 · OUTER LOOP", "#c084fc"],
+    [54, 388, "TIER 1 · ORCHESTRATOR", "#a78bfa"],
+    [54, 518, "TIER 2 · DOMAIN SKILLS", "#38bdf8"],
+    [54, 724, "TIER 3 · ATOMIC / LEAF SKILLS", "#34d399"],
   ] : [
-    [50, 184, "TIER 1 · ORCHESTRATOR", "#a78bfa"],
-    [50, 282, "TIER 2 · DOMAIN SKILLS", "#38bdf8"],
-    [50, 434, "TIER 3 · ATOMIC / LEAF SKILLS", "#34d399"],
+    [54, 258, "TIER 1 · ORCHESTRATOR", "#a78bfa"],
+    [54, 402, "TIER 2 · DOMAIN SKILLS", "#38bdf8"],
+    [54, 618, "TIER 3 · ATOMIC / LEAF SKILLS", "#34d399"],
   ];
   for (const [tx, ty, txt, col] of tierLabels) {
     containersG.appendChild(el("text", {
-      x: tx, y: ty, fill: col, "font-size": "10", "font-weight": "700",
-      "font-family": "var(--mono)", opacity: "0.78",
+      x: tx, y: ty, fill: col, "font-size": "12", "font-weight": "800",
+      "font-family": "var(--mono)", opacity: "0.85",
     }, txt));
   }
 
@@ -2121,19 +2466,19 @@ function renderSVG() {
   const gfRangeTxt = gfRuleIds.length >= 2 ? `${gfRuleIds[0]}–${gfRuleIds[gfRuleIds.length - 1]}` : gfRuleIds.join(",");
   const busG = el("g", { class: "svg-edge-group", "data-edge-bus": "sf_to_gf" });
   busG.appendChild(el("path", {
-    d: `M 620 ${busTop} L 620 ${busBot}`,
-    stroke: "#94a3b8", "stroke-width": 2.4, "marker-end": "url(#arrow-pipe)",
+    d: `M 930 ${busTop} L 930 ${busBot}`,
+    stroke: "#94a3b8", "stroke-width": 2.8, "marker-end": "url(#arrow-pipe)",
     class: "svg-edge-path",
   }));
-  busG.appendChild(el("path", { d: `M 620 ${busTop} L 620 ${busBot}`, class: "svg-edge-hit" }));
+  busG.appendChild(el("path", { d: `M 930 ${busTop} L 930 ${busBot}`, class: "svg-edge-hit" }));
   busG.appendChild(el("rect", {
-    x: 432, y: busTop + 18, width: 376, height: 22, rx: 11,
-    fill: "#111827", stroke: "#475569", "stroke-width": 1.1,
+    x: 660, y: busTop + 22, width: 540, height: 28, rx: 14,
+    fill: "#111827", stroke: "#475569", "stroke-width": 1.4,
   }));
   busG.appendChild(el("text", {
-    x: 620, y: busTop + 33, "text-anchor": "middle", fill: "#cbd5e1",
-    "font-size": "10.5", "font-family": "var(--mono)", "font-weight": "600",
-  }, `60 Hz Enforcement Bus · ALL ${GRAPH_DATA.summary.skillCount} SF → checkStaticGuards (${gfRangeTxt})`));
+    x: 930, y: busTop + 40, "text-anchor": "middle", fill: "#e2e8f0",
+    "font-size": "12.2", "font-family": "var(--mono)", "font-weight": "700",
+  }, `🛡️ 60 Hz Enforcement Bus · ALL ${GRAPH_DATA.summary.skillCount} SF → checkStaticGuards (${gfRangeTxt})`));
   busG.addEventListener("click", (ev) => {
     ev.stopPropagation();
     selectEdge("__sf_to_gf_bus__");
@@ -2141,12 +2486,12 @@ function renderSVG() {
   containersG.appendChild(busG);
 
   containersG.appendChild(el("rect", {
-    x: 58, y: slot1Y, width: 1146, height: 142, rx: 14,
-    fill: "rgba(46, 21, 25, 0.25)", stroke: "#7f2b35", "stroke-width": 1.5,
+    x: 54, y: slot1Y, width: 1736, height: 180, rx: 16,
+    fill: "rgba(46, 21, 25, 0.25)", stroke: "#7f2b35", "stroke-width": 1.6,
   }));
   containersG.appendChild(el("text", {
-    x: 76, y: slot1Y + 24, fill: "#fca5a5", "font-size": "11.5", "font-weight": "700", "font-family": "var(--mono)",
-  }, `SLOT 1 · GUARD FSM (GF) ENVELOPE (${gfRangeTxt}) — Immutable static_guards.js + Dynamic stageMasks & customConditions`));
+    x: 76, y: slot1Y + 28, fill: "#fca5a5", "font-size": "13.5", "font-weight": "700", "font-family": "var(--mono)",
+  }, `SLOT 1 · GUARD FSM (GF) ENVELOPE (${gfRangeTxt}) — Immutable static_guards.js + 9-Stage Hard Action Masks`));
   svg.appendChild(containersG);
 
   const edgesG = el("g", { id: "layer-edges" });
@@ -2163,28 +2508,34 @@ function renderSVG() {
       "data-type": edge.type,
     });
 
-    let stroke = "#60a5fa";
-    let width = 1.9;
+    let stroke = "#38bdf8";
+    let pillBg = "#0d1628";
+    let width = 2.4;
     let dash = "";
-    let markerEnd = "url(#arrow-sf)";
+    let markerEnd = "url(#arrow-call)";
+    let opacity = "0.94";
 
     if (edge.type === "pipeline") {
-      stroke = "#94a3b8"; width = 2.0; markerEnd = "url(#arrow-pipe)";
+      stroke = "#94a3b8"; width = 2.4; markerEnd = "url(#arrow-pipe)";
+    } else if (edge.type === "loop") {
+      stroke = "#c084fc"; pillBg = "#1b1230"; width = 2.6; markerEnd = "url(#arrow-loop)"; opacity = "0.98";
+    } else if (edge.type === "return") {
+      stroke = "#34d399"; pillBg = "#09221c"; width = 2.05; dash = "6 4"; markerEnd = "url(#arrow-ret)"; opacity = "0.90";
     } else if (edge.type === "gf_to_sf") {
-      stroke = "#fbbf24"; width = 1.8; dash = "6 4"; markerEnd = "url(#arrow-fb)";
+      stroke = "#fbbf24"; pillBg = "#241b0c"; width = 2.1; dash = "7 4.5"; markerEnd = "url(#arrow-fb)"; opacity = "0.88";
     } else if (edge.type === "gf_to_output") {
       const srcNode = nodeById[edge.from];
       const isStop = srcNode && srcNode.action === "emergency_stop";
       const isMask = srcNode && srcNode.action === "action_mask";
       stroke = isStop ? "#f87171" : (isMask ? "#22d3ee" : "#34d399");
-      width = isMask ? 2.1 : 1.6;
-      dash = isStop ? "4 3" : "";
+      width = isMask ? 2.5 : 2.0;
+      dash = isStop ? "5 3.5" : "";
       markerEnd = isStop ? "url(#arrow-stop)" : (isMask ? "url(#arrow-mask)" : "url(#arrow-pass)");
     }
 
     const pathAttrs = {
       d: geom.d, stroke, "stroke-width": width, "marker-end": markerEnd,
-      class: "svg-edge-path", opacity: edge.type === "gf_to_sf" ? "0.85" : "0.9",
+      class: "svg-edge-path", opacity,
     };
     if (dash) pathAttrs["stroke-dasharray"] = dash;
 
@@ -2193,14 +2544,19 @@ function renderSVG() {
 
     if (geom.lx !== null && geom.ly !== null && edge.type !== "gf_to_output") {
       const txt = edge.label;
-      const pillW = Math.min(185, Math.max(66, txt.length * 6.2 + 14));
+      const charW = edge.type === "loop" ? 8.8 : 7.3;
+      const maxW = edge.type === "return" ? 286 : (edge.type === "loop" ? 282 : 252);
+      const pillW = Math.min(maxW, Math.max(88, txt.length * charW + 18));
       g.appendChild(el("rect", {
-        x: geom.lx - pillW / 2, y: geom.ly - 9, width: pillW, height: 17, rx: 8,
-        fill: "#0d1320", stroke: stroke, "stroke-width": 0.9, opacity: "0.95",
+        x: geom.lx - pillW / 2, y: geom.ly - 11.5, width: pillW, height: 23, rx: 11.5,
+        fill: pillBg, stroke: stroke, "stroke-width": edge.type === "loop" ? 1.4 : 1.1, opacity: "0.96",
+        class: "edge-label-box",
       }));
       g.appendChild(el("text", {
-        x: geom.lx, y: geom.ly + 3, "text-anchor": "middle",
-        fill: stroke, "font-size": "9.5", "font-family": "var(--mono)", "font-weight": "600",
+        x: geom.lx, y: geom.ly + 4.2, "text-anchor": "middle",
+        fill: stroke, "font-size": edge.type === "return" ? "11.5" : "12",
+        "font-family": "var(--mono)", "font-weight": "700",
+        class: "edge-label-text", "data-base-label": txt,
       }, txt));
     }
 
@@ -2224,20 +2580,21 @@ function renderSVG() {
     });
 
     g.appendChild(el("rect", {
-      x: 0, y: 0, width: pos.w, height: pos.h, rx: 10,
-      fill: c.fill, stroke: c.stroke, "stroke-width": 1.6, class: "node-box",
+      x: 0, y: 0, width: pos.w, height: pos.h, rx: 12,
+      fill: c.fill, stroke: c.stroke, "stroke-width": 1.9, class: "node-box",
     }));
     g.appendChild(el("rect", {
-      x: 1, y: 1, width: pos.w - 2, height: 4, rx: 2, fill: c.stroke, opacity: "0.85",
+      x: 1, y: 1, width: pos.w - 2, height: 4.5, rx: 2, fill: c.stroke, opacity: "0.88",
     }));
     g.appendChild(el("text", {
-      x: 10, y: 19, fill: c.accent, "font-size": "9.0", "font-weight": "700",
-      "font-family": "var(--mono)", opacity: "0.92",
+      x: 13, y: 24, fill: c.accent, "font-size": "11", "font-weight": "700",
+      "font-family": "var(--mono)", opacity: "0.94",
     }, c.tag));
+    const titleFontSize = node.kind === "io" ? "16.5" : (pos.w >= 320 ? "16" : (node.label.length >= 20 ? "13.8" : "15"));
     g.appendChild(el("text", {
-      x: 10, y: 37, fill: "#f8fafc",
-      "font-size": node.kind === "io" ? "13.5" : (pos.w < 220 ? "11.5" : "12.5"),
-      "font-weight": "700", "font-family": "var(--mono)",
+      x: 13, y: 49, fill: "#f8fafc",
+      "font-size": titleFontSize,
+      "font-weight": "800", "font-family": "var(--mono)",
     }, node.label));
 
     let sub = "";
@@ -2248,7 +2605,7 @@ function renderSVG() {
       sub = `${fBase}:${node.line}${tCount ? ` · ${tCount}t` : ""}${editableTag}`;
     } else if (node.kind === "gf") {
       if (node.action === "action_mask") {
-        sub = `static_guards.js:${node.line} · 60 Hz 可編輯遮罩`;
+        sub = `static_guards.js:${node.line} · 60 Hz 9-Stage 遮罩`;
       } else {
         sub = `static_guards.js:${node.line} · >=${node.thresholdSec}s`;
       }
@@ -2258,16 +2615,28 @@ function renderSVG() {
       sub = "lx · ly · rx · ry · r2 · l2 · buttons · stage · emergencyStop";
     }
     g.appendChild(el("text", {
-      x: 10, y: pos.h - 10, fill: "#94a3b8", "font-size": "9.3", "font-family": "var(--mono)",
+      x: 13, y: pos.h - 12, fill: "#94a3b8", "font-size": "11.2", "font-family": "var(--mono)",
     }, sub));
+
+    const countBadge = el("g", { class: "count-pill", visibility: "hidden" });
+    countBadge.appendChild(el("rect", {
+      x: pos.w - 122, y: 8, width: 54, height: 19, rx: 9,
+      fill: "#1e1636", stroke: "#c084fc", "stroke-width": 1.1,
+    }));
+    countBadge.appendChild(el("text", {
+      x: pos.w - 95, y: 21, "text-anchor": "middle", fill: "#e9d5ff",
+      "font-size": "10.2", "font-weight": "800", "font-family": "var(--mono)",
+      class: "count-pill-text",
+    }, "×0"));
+    g.appendChild(countBadge);
 
     const liveBadge = el("g", { class: "live-pill", visibility: "hidden" });
     liveBadge.appendChild(el("rect", {
-      x: pos.w - 54, y: 7, width: 46, height: 15, rx: 7, fill: "#16a34a",
+      x: pos.w - 62, y: 8, width: 54, height: 19, rx: 9, fill: "#16a34a",
     }));
     liveBadge.appendChild(el("text", {
-      x: pos.w - 31, y: 17.5, "text-anchor": "middle", fill: "#ffffff",
-      "font-size": "8.6", "font-weight": "800", "font-family": "var(--mono)",
+      x: pos.w - 35, y: 21, "text-anchor": "middle", fill: "#ffffff",
+      "font-size": "10.2", "font-weight": "800", "font-family": "var(--mono)",
     }, "ACTIVE"));
     g.appendChild(liveBadge);
 
@@ -2654,23 +3023,42 @@ function applyVisualStates() {
   const allEdges = document.querySelectorAll(".svg-edge-group");
 
   const activeSet = new Set();
-  const activeEdges = new Set();
+  const activeCallEdges = new Set();
+  const recentReturnEdges = new Map();
+  const recentLoopNodes = new Set();
+  let callCounts = {};
   let k3FlagActive = false;
   let k6MaskActive = false;
   let estopRuleId = null;
 
   if (state.live && state.liveOnline) {
+    callCounts = (state.live.callCounts && typeof state.live.callCounts === "object") ? state.live.callCounts : {};
     const stack = Array.isArray(state.live.activeCallStack) ? state.live.activeCallStack : [];
     if (state.live.active) {
       if (stack.length > 0) {
         stack.forEach(s => activeSet.add(s));
         for (let i = 0; i < stack.length - 1; i++) {
-          activeEdges.add(`${stack[i]}->${stack[i + 1]}`);
+          activeCallEdges.add(`${stack[i]}->${stack[i + 1]}`);
         }
       } else if (state.live.entrySkill) {
         activeSet.add(state.live.entrySkill);
       }
     }
+    const transitions = Array.isArray(state.live.recentTransitions) ? state.live.recentTransitions : [];
+    const curStep = Number(state.live.stepCount) || 0;
+    const tail = transitions.slice(-5);
+    tail.forEach((tr, idx) => {
+      if (!tr || typeof tr !== "object") return;
+      const trStep = Number(tr.step) || 0;
+      const isRecent = (idx >= tail.length - 3) || (curStep > 0 && trStep > 0 && (curStep - trStep) <= 240);
+      if (!isRecent) return;
+      const tType = String(tr.type || "").toLowerCase();
+      if (tType === "return" && tr.from && tr.to) {
+        recentReturnEdges.set(`${tr.from}->${tr.to}`, String(tr.reason || ""));
+      } else if (tType === "loop" && (tr.from || tr.to)) {
+        recentLoopNodes.add(String(tr.from || tr.to));
+      }
+    });
     if (state.live.guardFlags && state.live.guardFlags.k3NeedsHotwire) k3FlagActive = true;
     if (state.live.guardFlags && state.live.guardFlags.actionMaskStage && state.live.guardFlags.actionMaskStage !== "none") {
       k6MaskActive = true;
@@ -2712,6 +3100,17 @@ function applyVisualStates() {
     elNode.classList.remove("selected", "toggle-hl", "dimmed", "live-active", "live-k3", "live-k6", "live-estop");
     const pill = elNode.querySelector(".live-pill");
     if (pill) pill.setAttribute("visibility", "hidden");
+    const cntPill = elNode.querySelector(".count-pill");
+    const cntTxt = elNode.querySelector(".count-pill-text");
+    const cVal = Number(callCounts[id] || 0);
+    if (cntPill && cntTxt) {
+      if (state.liveOnline && cVal > 0) {
+        cntTxt.textContent = `↺×${cVal}`;
+        cntPill.setAttribute("visibility", "visible");
+      } else {
+        cntPill.setAttribute("visibility", "hidden");
+      }
+    }
 
     if (id === state.selectedNodeId) elNode.classList.add("selected");
     if (state.selectedToggle && focusNodes && focusNodes.has(id)) elNode.classList.add("toggle-hl");
@@ -2731,11 +3130,34 @@ function applyVisualStates() {
     const fr = elEdge.getAttribute("data-from");
     const to = elEdge.getAttribute("data-to");
     const tp = elEdge.getAttribute("data-type");
-    elEdge.classList.remove("selected", "dimmed", "live-active", "live-k3");
+    elEdge.classList.remove("selected", "dimmed", "live-active", "live-call-active", "live-loop-active", "live-return-flash", "live-k3");
+
+    const lblEl = elEdge.querySelector(".edge-label-text");
+    const baseLbl = lblEl ? lblEl.getAttribute("data-base-label") : null;
+    if (lblEl && baseLbl) lblEl.textContent = baseLbl;
 
     if (eid && eid === state.selectedEdgeId) elEdge.classList.add("selected");
     if (focusEdges && eid && !focusEdges.has(eid)) elEdge.classList.add("dimmed");
-    if (fr && to && activeEdges.has(`${fr}->${to}`)) elEdge.classList.add("live-active");
+
+    if ((tp === "call" || tp === "sf_to_sf") && fr && to && activeCallEdges.has(`${fr}->${to}`)) {
+      elEdge.classList.add("live-call-active");
+    }
+    if (tp === "loop" && fr) {
+      const cVal = Number(callCounts[fr] || 0);
+      if (lblEl && baseLbl && state.liveOnline && cVal > 0) {
+        lblEl.textContent = `${baseLbl} (×${cVal})`;
+      }
+      if (activeSet.has(fr) || recentLoopNodes.has(fr)) {
+        elEdge.classList.add("live-loop-active");
+      }
+    }
+    if (tp === "return" && fr && to && recentReturnEdges.has(`${fr}->${to}`)) {
+      elEdge.classList.add("live-return-flash");
+      const liveReason = recentReturnEdges.get(`${fr}->${to}`);
+      if (lblEl && liveReason) {
+        lblEl.textContent = `↩ {${liveReason}}`;
+      }
+    }
     if (k3FlagActive && tp === "gf_to_sf") elEdge.classList.add("live-k3");
   });
 }
@@ -3072,10 +3494,24 @@ function renderLiveCardHTML() {
   const L = state.live || {};
   const stack = Array.isArray(L.activeCallStack) ? L.activeCallStack : (L.active && L.entrySkill ? [L.entrySkill] : []);
   const gf = L.guardFlags || {};
+  const counts = (L.callCounts && typeof L.callCounts === "object") ? L.callCounts : {};
+  const transitions = Array.isArray(L.recentTransitions) ? L.recentTransitions : [];
   const flagsStr = Object.keys(gf).length ? JSON.stringify(gf) : "{}";
   const stackHtml = stack.length
-    ? stack.map(s => `<span class="chip active" onclick="selectNode('${esc(s)}')">${esc(s)}</span>`).join('<span class="stack-arrow">→</span>')
+    ? stack.map(s => {
+        const cnt = Number(counts[s] || 0);
+        return `<span class="chip active" onclick="selectNode('${esc(s)}')">${esc(s)}${cnt > 0 ? ` ↺×${cnt}` : ""}</span>`;
+      }).join('<span class="stack-arrow">──►</span>')
     : '<span style="color:var(--text-dim);font-size:11px;">(idle)</span>';
+  const transHtml = transitions.length
+    ? transitions.slice(-6).reverse().map(tr => {
+        const tp = String(tr.type || "call").toLowerCase();
+        const col = tp === "return" ? "#34d399" : (tp === "loop" ? "#c084fc" : "#38bdf8");
+        const sym = tp === "return" ? "◄── RETURN" : (tp === "loop" ? "↺ LOOP" : "CALL ──►");
+        const rsn = tr.reason ? ` {${esc(tr.reason)}}` : "";
+        return `<div style="font-size:10.5px;font-family:var(--mono);color:${col};padding:2px 0;border-bottom:1px dashed rgba(38,51,77,0.5);">#${esc(tr.step ?? "·")} <strong>${sym}</strong> ${esc(tr.from || "")} → ${esc(tr.to || "")}${rsn}</div>`;
+      }).join("")
+    : "";
   const corridorInline = state.liveV3 ? buildCorridorBarHTML(state.liveV3) : "";
 
   return `
@@ -3091,9 +3527,10 @@ function renderLiveCardHTML() {
         <div class="k">emergencyStop</div><div class="v" style="color:${L.emergencyStop ? "var(--gf-stop)" : "var(--text)"}">${L.emergencyStop ? "TRUE (" + esc(L.stopReason || "") + ")" : "false"}</div>
       </div>
       <div style="margin-top:8px;">
-        <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">Active Call Stack</div>
+        <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">Active Call Stack (CALL ──►)</div>
         <div class="live-stack">${stackHtml}</div>
       </div>
+      ${transHtml ? `<div style="margin-top:8px;"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">Recent CALL / RETURN / LOOP Transitions</div>${transHtml}</div>` : ""}
       ${corridorInline ? `<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">${corridorInline}</div>` : ""}
     </div>
   `;
@@ -3315,6 +3752,7 @@ function renderInspector() {
         </p>
         <div class="chip-wrap">
           <span class="chip active" onclick="selectNode('opt_a_toggle_shield')">🚗 編輯駕駛走廊門檻</span>
+          <span class="chip" onclick="selectNode('switch_seat')">💺 編輯換座 QTE</span>
           <span class="chip" onclick="selectNode('gf_k6')">🎮 編輯 K6 按鍵白名單</span>
           <span class="chip" onclick="selectNode('qte_lockpick')">🔓 編輯開鎖 QTE</span>
           <span class="chip" onclick="selectNode('steal_car')">🔑 編輯偷車參數</span>
@@ -3356,6 +3794,12 @@ function normalizeLivePayload(data) {
     dryRun: Boolean(src.dryRun),
     entrySkill: src.entrySkill || "",
     activeCallStack: Array.isArray(src.activeCallStack) ? src.activeCallStack : [],
+    callCounts: (src.callCounts && typeof src.callCounts === "object")
+      ? src.callCounts
+      : ((data.callCounts && typeof data.callCounts === "object") ? data.callCounts : {}),
+    recentTransitions: Array.isArray(src.recentTransitions)
+      ? src.recentTransitions
+      : (Array.isArray(data.recentTransitions) ? data.recentTransitions : []),
     lastTag: src.lastTag || "",
     guardFlags: (src.guardFlags && typeof src.guardFlags === "object") ? src.guardFlags : {},
     emergencyStop: Boolean(src.emergencyStop),
@@ -3364,7 +3808,41 @@ function normalizeLivePayload(data) {
   };
 }
 
+function renderLiveDebugTicker() {
+  const ticker = document.getElementById("liveDebugTicker");
+  if (!ticker) return;
+  if (!state.liveOnline || !state.live) {
+    ticker.innerHTML = `<span style="color:#7dd3fc;font-weight:800;">🐞 Call Graph Debug Ticker:</span>`
+      + `<span style="color:var(--text-muted);">點選上方 Live Poll 即時追蹤 CALL ──► / ◄── RETURN {reason} / ↺ LOOP 計數與 K6 遮罩</span>`;
+    return;
+  }
+  const L = state.live;
+  const stack = Array.isArray(L.activeCallStack) && L.activeCallStack.length
+    ? L.activeCallStack
+    : (L.active && L.entrySkill ? [L.entrySkill] : []);
+  const counts = (L.callCounts && typeof L.callCounts === "object") ? L.callCounts : {};
+  const gf = L.guardFlags || {};
+  const trs = Array.isArray(L.recentTransitions) ? L.recentTransitions : [];
+  const stackPart = stack.length
+    ? stack.map(s => `<span style="color:#86efac;font-weight:800;">${esc(s)}${counts[s] ? `↺×${counts[s]}` : ""}</span>`).join('<span style="color:#38bdf8;"> ──► </span>')
+    : '<span style="color:#64748b;">(idle)</span>';
+  const k6Part = gf.actionMaskStage
+    ? `<span style="color:#22d3ee;">🛡️ K6=${esc(gf.actionMaskStage)} (攔截:${esc(gf.actionMaskBlockedCount ?? 0)})</span>`
+    : "";
+  const trPart = trs.slice(-3).reverse().map(tr => {
+    const tp = String(tr.type || "call").toLowerCase();
+    const col = tp === "return" ? "#34d399" : (tp === "loop" ? "#c084fc" : "#38bdf8");
+    const sym = tp === "return" ? "◄──RET" : (tp === "loop" ? "↺LOOP" : "CALL──►");
+    const rsn = tr.reason ? `{${esc(tr.reason)}}` : "";
+    return `<span style="color:${col};">[#${esc(tr.step ?? "·")} ${sym} ${esc(tr.from || "")}→${esc(tr.to || "")}${rsn}]</span>`;
+  }).join(" ");
+  ticker.innerHTML = `<span style="color:#7dd3fc;font-weight:800;">🐞 STACK:</span> ${stackPart}`
+    + (k6Part ? ` <span style="color:#475569;">|</span> ${k6Part}` : "")
+    + (trPart ? ` <span style="color:#475569;">|</span> ${trPart}` : "");
+}
+
 function updateLiveBadge() {
+  renderLiveDebugTicker();
   const badge = document.getElementById("liveStatusBadge");
   const txt = document.getElementById("liveStatusText");
   badge.className = "status-badge";
@@ -3403,7 +3881,8 @@ async function pollV3CorridorTelemetry() {
 }
 
 async function pollOnce() {
-  const endpoints = ["/api/v3/fsm/graph", "/api/v3/fsm/status"];
+  // Query /api/v3/fsm/status first so full statusDictionary() fields (callCounts, recentTransitions) are included!
+  const endpoints = ["/api/v3/fsm/status", "/api/v3/fsm/graph"];
   let lastErr = "unreachable";
 
   for (const ep of endpoints) {
@@ -3467,14 +3946,73 @@ function updateViewBox() {
   svg.setAttribute("viewBox", `${state.vb.x} ${state.vb.y} ${state.vb.w} ${state.vb.h}`);
 }
 
+function highlightZoomPreset(tag) {
+  document.querySelectorAll(".zoom-btn[data-zpct]").forEach(b => {
+    b.classList.toggle("active", b.getAttribute("data-zpct") === String(tag));
+  });
+}
+
+function setZoomPreset(mode) {
+  if (mode === "fit" || mode === "100") {
+    state.vb = { x: 0, y: 0, w: SVG_W, h: SVG_H };
+    highlightZoomPreset(mode);
+    updateViewBox();
+    return;
+  }
+  const pct = Number(mode) || 100;
+  const scale = 100 / pct;
+  const nw = Math.round(SVG_W * scale);
+  const nh = Math.round(SVG_H * scale);
+  // Center around active call stack leaf/orchestrator or Slot 2 center for effortless debugging!
+  let focusX = SVG_W / 2;
+  let focusY = SVG_H * 0.44;
+  if (state.selectedNodeId && NODE_LAYOUT[state.selectedNodeId]) {
+    const p = NODE_LAYOUT[state.selectedNodeId];
+    focusX = p.x + p.w / 2;
+    focusY = p.y + p.h / 2;
+  } else if (state.live && Array.isArray(state.live.activeCallStack) && state.live.activeCallStack.length) {
+    const leaf = state.live.activeCallStack[state.live.activeCallStack.length - 1];
+    if (NODE_LAYOUT[leaf]) {
+      focusX = NODE_LAYOUT[leaf].x + NODE_LAYOUT[leaf].w / 2;
+      focusY = NODE_LAYOUT[leaf].y + NODE_LAYOUT[leaf].h / 2;
+    }
+  }
+  state.vb = {
+    x: Math.max(-120, Math.min(SVG_W - nw + 120, focusX - nw / 2)),
+    y: Math.max(-60, Math.min(SVG_H - nh + 80, focusY - nh / 2)),
+    w: nw,
+    h: nh,
+  };
+  highlightZoomPreset(String(pct));
+  updateViewBox();
+}
+
 function zoomBy(factor) {
   const cx = state.vb.x + state.vb.w / 2;
   const cy = state.vb.y + state.vb.h / 2;
-  const nw = Math.min(2400, Math.max(520, state.vb.w * factor));
-  const nh = Math.min(1700, Math.max(360, state.vb.h * factor));
+  const nw = Math.min(3000, Math.max(580, state.vb.w * factor));
+  const nh = Math.min(2200, Math.max(400, state.vb.h * factor));
   state.vb.w = nw; state.vb.h = nh;
   state.vb.x = cx - nw / 2; state.vb.y = cy - nh / 2;
+  highlightZoomPreset("");
   updateViewBox();
+}
+
+function toggleInspectorCollapsed(forceOpen) {
+  const insp = document.getElementById("inspectorPane");
+  const btn = document.getElementById("toggleInspectorBtn");
+  const fsBtn = document.getElementById("fullscreenGraphBtn");
+  if (!insp) return;
+  const nextCollapsed = (typeof forceOpen === "boolean") ? !forceOpen : !insp.classList.contains("collapsed");
+  insp.classList.toggle("collapsed", nextCollapsed);
+  if (btn) {
+    btn.textContent = nextCollapsed ? "⇤ 展開節點編輯器" : "⇥ 收合編輯器 / ⛶ 全螢幕圖譜";
+    btn.classList.toggle("live-on", nextCollapsed);
+  }
+  if (fsBtn) {
+    fsBtn.textContent = nextCollapsed ? "✕ 還原側欄" : "⛶ 全螢幕";
+    fsBtn.classList.toggle("active", nextCollapsed);
+  }
 }
 
 function setupPanZoom() {
@@ -3484,7 +4022,7 @@ function setupPanZoom() {
     zoomBy(ev.deltaY > 0 ? 1.1 : 0.91);
   }, { passive: false });
   pane.addEventListener("mousedown", (ev) => {
-    if (ev.target.closest(".svg-node") || ev.target.closest(".svg-edge-group") || ev.target.closest(".zoom-bar") || ev.target.closest(".corridor-hud")) return;
+    if (ev.target.closest(".svg-node") || ev.target.closest(".svg-edge-group") || ev.target.closest(".zoom-bar") || ev.target.closest(".corridor-hud") || ev.target.closest(".debug-ticker")) return;
     state.dragging = true;
     pane.classList.add("dragging");
     state.dragStart = { x: ev.clientX, y: ev.clientY, vbx: state.vb.x, vby: state.vb.y };
@@ -3502,12 +4040,14 @@ function setupPanZoom() {
     state.dragging = false;
     pane.classList.remove("dragging");
   });
-  document.getElementById("zoomInBtn").addEventListener("click", () => zoomBy(0.84));
-  document.getElementById("zoomOutBtn").addEventListener("click", () => zoomBy(1.18));
-  document.getElementById("zoomResetBtn").addEventListener("click", () => {
-    state.vb = { x: 0, y: 0, w: 1320, h: HAS_MAIN_LOOP ? 960 : 910 };
-    updateViewBox();
-  });
+  document.getElementById("zoomInBtn").addEventListener("click", () => zoomBy(0.82));
+  document.getElementById("zoomOutBtn").addEventListener("click", () => zoomBy(1.20));
+  document.getElementById("zoomFitBtn").addEventListener("click", () => setZoomPreset("fit"));
+  document.getElementById("zoom100Btn").addEventListener("click", () => setZoomPreset("100"));
+  document.getElementById("zoom130Btn").addEventListener("click", () => setZoomPreset("130"));
+  document.getElementById("zoom160Btn").addEventListener("click", () => setZoomPreset("160"));
+  document.getElementById("toggleInspectorBtn").addEventListener("click", () => toggleInspectorCollapsed());
+  document.getElementById("fullscreenGraphBtn").addEventListener("click", () => toggleInspectorCollapsed());
 }
 
 document.getElementById("baseUrlInput").value = DEFAULT_API_BASE;
@@ -3525,6 +4065,9 @@ setupPanZoom();
 if (IS_SAME_ORIGIN_API) {
   loadFromLiveServer();
 }
+if (new URLSearchParams(window.location.search).get("autolive") === "1" && !state.livePolling) {
+  toggleLivePoll();
+}
 </script>
 </body>
 </html>
@@ -3539,7 +4082,7 @@ def run_self_test(
     html_path: Path,
     artifact_path: Optional[Path],
 ) -> None:
-    """Validate all 10 registered skills, GF rules K2-K5 (+ K6 if present), ctx.call edges, toggles, and HTML Node Editor."""
+    """Validate all 12 registered skills, GF rules K2-K6, 9 K6 stage masks, loop + call + return edges, toggles, and HTML Node Editor."""
     errors: List[str] = []
 
     for key in ("generatedAt", "nodes", "edges", "toggles", "defaultOverrides"):
@@ -3550,6 +4093,8 @@ def run_self_test(
     for ov_key in ("version", "nodeParams", "stageMasks", "customConditions"):
         if ov_key not in ov:
             errors.append(f"defaultOverrides missing key: {ov_key}")
+    if "switch_seat" not in (ov.get("nodeParams") or {}):
+        errors.append("defaultOverrides.nodeParams missing 'switch_seat'")
 
     expected_skills = {
         "main_loop",
@@ -3559,6 +4104,7 @@ def run_self_test(
         "opt_a_driving_shield",
         "qte_lockpick",
         "k3_hotwire",
+        "switch_seat",
         "set_paynspray_waypoint",
         "sell_car_menu",
         "qte_mash_square",
@@ -3581,6 +4127,7 @@ def run_self_test(
         "K3": "flag:k3NeedsHotwire",
         "K4": "emergency_stop",
         "K5": "emergency_stop",
+        "K6": "action_mask",
     }
     gf_nodes = [n for n in graph["nodes"] if n.get("kind") == "gf"]
     gf_by_rule = {n.get("ruleId"): n for n in gf_nodes}
@@ -3594,25 +4141,35 @@ def run_self_test(
         if not gn.get("condition") or not isinstance(gn.get("line"), int) or gn["line"] <= 0:
             errors.append(f"GF rule {rid}: missing condition or valid line number")
 
-    if "K6" in gf_by_rule:
-        k6 = gf_by_rule["K6"]
-        if k6.get("action") != "action_mask":
-            errors.append(f"GF rule K6: expected action 'action_mask', got '{k6.get('action')}'")
-        masks = graph.get("stageActionMasks", {})
-        for req_stage in (
-            "door_prompt_triangle",
-            "qte_lockpick",
-            "qte_mash_circle",
-            "qte_mash_square",
-            "driving",
-            "map_waypoint",
-            "sell_car_menu",
-            "on_foot",
-        ):
-            if req_stage not in masks:
-                errors.append(f"GF K6 missing stage action mask '{req_stage}'")
+    masks = graph.get("stageActionMasks", {})
+    expected_stages = (
+        "door_prompt_triangle",
+        "qte_lockpick",
+        "qte_mash_circle",
+        "qte_mash_square",
+        "switch_seat",
+        "driving",
+        "map_waypoint",
+        "sell_car_menu",
+        "on_foot",
+    )
+    for req_stage in expected_stages:
+        if req_stage not in masks:
+            errors.append(f"GF K6 missing stage action mask '{req_stage}'")
+    if "switch_seat" in masks:
+        ss_btns = set(masks["switch_seat"].get("allowButtons") or [])
+        if not ({"dpad_left", "dpad_right"} <= ss_btns):
+            errors.append(f"GF K6 switch_seat stage mask expected dpad_left/dpad_right, got {sorted(ss_btns)}")
 
-    sf_sf_pairs = {(e["from"], e["to"]): e for e in graph["edges"] if e.get("type") == "sf_to_sf"}
+    # Verify explicit LOOP edges
+    loop_by_node = {e["from"]: e for e in graph["edges"] if e.get("type") == "loop" and e.get("from") == e.get("to")}
+    for must_loop in ("main_loop", "steal_and_sell_car", "opt_a_toggle_shield"):
+        if must_loop not in loop_by_node:
+            errors.append(f"Missing self-cycle 'loop' edge on '{must_loop}'")
+
+    # Verify explicit CALL and paired RETURN edges
+    call_pairs = {(e["from"], e["to"]): e for e in graph["edges"] if e.get("type") == "call"}
+    ret_pairs = {(e["from"], e["to"]): e for e in graph["edges"] if e.get("type") == "return"}
     expected_calls = [
         ("main_loop", "steal_and_sell_car"),
         ("steal_and_sell_car", "steal_car"),
@@ -3622,13 +4179,20 @@ def run_self_test(
         ("steal_and_sell_car", "opt_a_toggle_shield"),
         ("steal_and_sell_car", "sell_car_menu"),
         ("steal_and_sell_car", "k3_hotwire"),
+        ("opt_a_toggle_shield", "switch_seat"),
+        ("opt_a_driving_shield", "switch_seat"),
     ]
     for src, dst in expected_calls:
-        e = sf_sf_pairs.get((src, dst))
-        if not e:
-            errors.append(f"Missing SF->SF call edge: {src} -> {dst}")
-        elif not e.get("callSites") or not e.get("line"):
-            errors.append(f"Edge {src} -> {dst} missing line/callSites metadata")
+        ce = call_pairs.get((src, dst))
+        if not ce:
+            errors.append(f"Missing SF->SF 'call' edge: {src} -> {dst}")
+        elif not ce.get("callSites") or not ce.get("line"):
+            errors.append(f"Call edge {src} -> {dst} missing line/callSites metadata")
+        re_edge = ret_pairs.get((dst, src))
+        if not re_edge:
+            errors.append(f"Missing paired SF 'return' edge: {dst} -> {src}")
+        elif not re_edge.get("outcomes") or not re_edge.get("label"):
+            errors.append(f"Return edge {dst} -> {src} missing outcomes/label metadata")
 
     sf_gf_sources = {e["from"] for e in graph["edges"] if e.get("type") == "sf_to_gf"}
     if sf_gf_sources != expected_skills:
@@ -3660,9 +4224,17 @@ def run_self_test(
         errors.append("HTML viewer contains forbidden external CDN URL")
     for required_token in (
         '<svg id="callGraphSvg"',
+        "svg-header-legend",
+        "━━► CALL",
+        "┈┈► RETURN",
+        "↺ LOOP",
         "/api/v3/fsm/status",
         "/api/v3/fsm/graph",
         "/api/v3/fsm/overrides",
+        "switch_seat",
+        "matchScore",
+        "recentTransitions",
+        "callCounts",
         "takeoverActConf",
         "100% SF 接管",
         "stageMasks",
@@ -3682,8 +4254,10 @@ def run_self_test(
             errors.append("On-disk JSON node count mismatch")
     if not html_path.is_file() or html_path.stat().st_size < 10000:
         errors.append(f"HTML file missing or unexpectedly small: {html_path}")
-    if artifact_path is not None and (not artifact_path.is_file() or artifact_path.stat().st_size != html_path.stat().st_size):
-        errors.append(f"Artifact HTML copy missing or mismatched: {artifact_path}")
+    if artifact_path is not None and (
+        not artifact_path.is_file() or artifact_path.read_bytes() != html_path.read_bytes()
+    ):
+        errors.append(f"Artifact HTML copy missing or not byte-identical: {artifact_path}")
 
     if errors:
         print("SELF-TEST FAILED:", file=sys.stderr)
@@ -3695,9 +4269,11 @@ def run_self_test(
     rules_str = ",".join(n["ruleId"] for n in gf_nodes)
     print(
         f"SELF-TEST PASS: {s['skillCount']} SF skills, {s['guardCount']} GF rules ({rules_str}), "
-        f"{s['stageMaskCount']} K6 stage masks, {s['sfToSfEdgeCount']} SF->SF edges ({s['sfToSfCallSiteCount']} call sites), "
-        f"{s['sfToGfEdgeCount']} SF->GF enforcement edges, {s['gfToSfEdgeCount']} GF->SF feedback edges, "
-        f"{s['toggleCount']} toggles, {s['totalNodes']} total nodes, {s['totalEdges']} total edges, Node Editor OK."
+        f"{s['stageMaskCount']} K6 stage masks, {s['loopEdgeCount']} LOOP edges, "
+        f"{s['callEdgeCount']} CALL edges ({s['sfToSfCallSiteCount']} call sites), "
+        f"{s['returnEdgeCount']} RETURN edges, {s['sfToGfEdgeCount']} SF->GF enforcement edges, "
+        f"{s['gfToSfEdgeCount']} GF->SF feedback edges, {s['toggleCount']} toggles, "
+        f"{s['totalNodes']} total nodes, {s['totalEdges']} total edges, Node Editor OK."
     )
 
 def main() -> None:

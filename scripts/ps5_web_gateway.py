@@ -859,18 +859,18 @@ async def api_timeline_lite() -> JSONResponse:
 
 @app.get("/api/compute_timeline")
 async def api_compute_timeline(window: float = 10.0) -> Response:
-    assert _client is not None
     w = max(2.0, min(600.0, float(window)))
-    try:
-        r = await _client.get(f"{UPSTREAM}/api/compute_timeline?window={w:g}", timeout=4.0)
-        return Response(
-            content=r.content,
-            status_code=r.status_code,
-            media_type="application/json",
-            headers={"Cache-Control": "no-store"},
-        )
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc), "spans": [], "taskStats": []}, status_code=502)
+    res = await _cached_upstream_get(
+        f"compute_timeline_{w:g}",
+        f"/api/compute_timeline?window={w:g}",
+        0.450,
+        "application/json",
+        timeout=4.0,
+        empty_204=False,
+    )
+    if res.status_code == 502:
+        return JSONResponse({"ok": False, "error": "upstream unreachable", "spans": [], "taskStats": []}, status_code=502)
+    return res
 
 
 @app.get("/api/fsd_hud")
@@ -996,22 +996,44 @@ _S1_LABELS_ZH = [
     "🎬 過場", "🔫 戰鬥", "🏠 室內", "❓ 未知",
 ]
 _SKILL_TITLES_ZH = {
-    "opt_a_driving_shield": "🛡️ 駕車深度護盾 (opt_a)",
-    "opt_a_toggle_shield": "🎛️ 可切換護盾 (toggle)",
-    "steal_and_sell_car": "💰 偷車賣車完整技能",
-    "steal_car": "🚗 偷車技能",
-    "qte_lockpick": "🔓 勾鎖/點火 R環 QTE",
-    "qte_mash_square": "⬜ 方塊連按 QTE",
-    "qte_prompt_guard": "⚡ 互動提示守衛",
+    "main_loop": "🔄 main_loop (任務大迴圈)",
+    "steal_and_sell_car": "💰 steal_and_sell_car (偷車賣車編排)",
+    "steal_car": "🚗 steal_car (偷車組合技能)",
+    "opt_a_toggle_shield": "🛣️ opt_a_toggle_shield (三合一走廊駕駛)",
+    "opt_a_driving_shield": "🛡️ opt_a_driving_shield (獨立駕駛護盾)",
+    "qte_lockpick": "🔓 qte_lockpick (R環開鎖/點火)",
+    "k3_hotwire": "🔑 k3_hotwire (K3未點火救援)",
+    "switch_seat": "💺 switch_seat (副駕換座 ▷)",
+    "set_paynspray_waypoint": "🗺️ set_paynspray_waypoint (地圖噴漆店)",
+    "sell_car_menu": "🏪 sell_car_menu (選單確認賣車)",
+    "qte_mash_square": "⬜ qte_mash_square (方塊連按)",
+    "qte_prompt_guard": "⚡ qte_prompt_guard (通用提示守衛)",
 }
+
+_static_call_graph_cache: tuple[float, Dict[str, Any]] = (0.0, {})
+
+
+def _load_static_call_graph() -> Dict[str, Any]:
+    """Load config/fsm/fsm_call_graph.json cached by mtime so Tab 2 & /api/v3/fsm_lamps serve the full SF/GF Call Graph."""
+    global _static_call_graph_cache
+    cg_path = PROJECT_ROOT / "config" / "fsm" / "fsm_call_graph.json"
+    try:
+        st = cg_path.stat()
+    except OSError:
+        return _static_call_graph_cache[1] or {}
+    if _static_call_graph_cache[1] and st.st_mtime == _static_call_graph_cache[0]:
+        return _static_call_graph_cache[1]
+    try:
+        parsed = json.loads(cg_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            _static_call_graph_cache = (st.st_mtime, parsed)
+            return parsed
+    except Exception:
+        pass
+    return _static_call_graph_cache[1] or {}
 
 
 def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> Dict[str, Any]:
-    bs = raw_status.get("blockStats") or {}
-    def _b(key: str) -> tuple[float, int]:
-        st = bs.get(key) or {}
-        return (round(float(st.get("hz") or 0.0), 1), int(st.get("count") or 0))
-
     ai_on = bool(v3.get("aiRunning", raw_status.get("aiRunning", False)))
     is_hum = bool(v3.get("humanTakeover", False))
     min_fsm = v3.get("minimalFSM") or {}
@@ -1022,7 +1044,21 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
     emerg_stop = bool(min_fsm.get("emergencyStop", False))
     stop_reason = str(min_fsm.get("stopReason") or "")
     guard_flags = min_fsm.get("guardFlags") or {}
-    static_loaded = bool(min_fsm.get("staticGuardsLoadedFromDisk", False))
+    static_loaded = bool(min_fsm.get("staticGuardsLoadedFromDisk", True))
+    active_stack: List[str] = [
+        str(x) for x in (min_fsm.get("activeCallStack") or []) if str(x)
+    ]
+    if min_active and not active_stack and entry_skill:
+        active_stack = [entry_skill]
+    active_stack_set = set(active_stack)
+    raw_counts = min_fsm.get("callCounts") or {}
+    call_counts: Dict[str, int] = {
+        str(k): int(v) for k, v in raw_counts.items() if isinstance(v, (int, float))
+    } if isinstance(raw_counts, dict) else {}
+    raw_transitions = min_fsm.get("recentTransitions") or []
+    recent_transitions: List[Dict[str, Any]] = [
+        t for t in raw_transitions if isinstance(t, dict)
+    ] if isinstance(raw_transitions, list) else []
 
     if is_hum:
         control_owner = "human_takeover"
@@ -1068,126 +1104,120 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
     cur_stage = stages_out[cur_idx] if stages_out else {"id": "-", "titleZh": "-"}
     progress_pct = 100 if done_all else (int(round(((cur_idx + 1) / len(stages_out)) * 100)) if stages_out else 0)
 
-    # 1. Skill FSM Lamps (JS Skills + Native S0 Branches)
+    static_cg = _load_static_call_graph()
+    cg_nodes = static_cg.get("nodes") or []
+    cg_edges = static_cg.get("edges") or []
+    stage_masks = static_cg.get("stageActionMasks") or {}
+    sf_nodes_static = [n for n in cg_nodes if isinstance(n, dict) and n.get("kind") == "sf"]
+    if not sf_nodes_static:
+        sf_nodes_static = [{"id": k, "kind": "sf", "tier": "atomic", "label": k} for k in _SKILL_TITLES_ZH]
+
+    # 1. True Slot 2 SF Skill Nodes (all 12 SFs — legacy S0 13-rule engine retired!)
     skill_lamps: List[Dict[str, Any]] = []
-    discovered = _list_fsm_skill_scripts()
-    if entry_skill and entry_skill not in discovered:
-        discovered = [entry_skill] + discovered
-    for stem in discovered:
-        is_loaded = (entry_skill == stem)
-        tag_matches = bool(last_tag) and (
-            last_tag.startswith(stem)
-            or (stem == "opt_a_driving_shield" and last_tag.startswith("opt_a_"))
-            or (stem == "qte_lockpick" and "lockpick" in last_tag.lower())
-            or (stem == "qte_mash_square" and "mash" in last_tag.lower())
-            or (stem == "qte_prompt_guard" and "prompt" in last_tag.lower())
-        )
-        is_lit = bool(min_active and (is_loaded or tag_matches))
+    leaf_skill = active_stack[-1] if active_stack else ""
+    for sf in sf_nodes_static:
+        sid = str(sf.get("id") or "")
+        in_stack = bool(min_active and sid in active_stack_set)
+        stack_depth = active_stack.index(sid) if in_stack and sid in active_stack else -1
+        c_cnt = int(call_counts.get(sid, 0))
+        is_entry = (entry_skill == sid)
+        is_leaf = (in_stack and leaf_skill == sid)
+        loop_badge = str(sf.get("loopShortBadge") or sf.get("loopBadge") or "")
+        if in_stack:
+            role_txt = f"⚡ 執行中 (深度#{stack_depth + 1})" + (f" · {last_tag}" if is_leaf and last_tag else "")
+        elif c_cnt > 0:
+            role_txt = f"↩ 已呼叫 {c_cnt} 次 · 待命"
+        elif is_entry:
+            role_txt = "🟡 入口就緒"
+        else:
+            role_txt = "⚪ 已註冊就緒"
         skill_lamps.append({
-            "id": stem,
+            "id": sid,
             "kind": "js_skill",
-            "title": _SKILL_TITLES_ZH.get(stem, f"🧩 {stem}"),
-            "loaded": is_loaded,
-            "lit": is_lit,
-            "lastTag": last_tag if (is_loaded or tag_matches) else "",
-            "count": step_count if is_loaded else 0,
-            "status": (f"⚡ 作用中 · {last_tag or 'running'}" if is_lit else (f"🟡 已載入待命 ({step_count}步)" if is_loaded else "⚪ 磁碟就緒")),
+            "tier": str(sf.get("tier") or "atomic"),
+            "title": _SKILL_TITLES_ZH.get(sid, f"🧩 {sid}"),
+            "loaded": True,
+            "lit": in_stack,
+            "inCallStack": in_stack,
+            "isLeaf": is_leaf,
+            "stackDepth": stack_depth,
+            "callCount": c_cnt,
+            "hasSelfLoop": bool(sf.get("hasSelfLoop")),
+            "loopBadge": loop_badge,
+            "stages": sf.get("stages") or [],
+            "returnOutcomes": sf.get("returnOutcomes") or [],
+            "file": str(sf.get("file") or ""),
+            "line": int(sf.get("line") or 0),
+            "lastTag": last_tag if is_leaf else "",
+            "count": c_cnt,
+            "status": role_txt,
         })
 
-    s1_raw = str(v3.get("s1State") or "unknown")
-    fsm_ov = str(v3.get("fsmOverride") or "NONE")
-    is_qte = (str(v3.get("s1QTE") or "none") != "none") or ("QTE" in fsm_ov)
-    is_vlm = bool(v3.get("needsVLMMenuAssist") or v3.get("vlmTuningActive") or v3.get("mapSearchRunning"))
-    is_drv = (s1_raw == "in_vehicle") and not is_hum
-    is_foot = (s1_raw in ("on_foot", "water", "indoors")) and not is_hum
-    drv_hz, drv_cnt = _b("br_drive")
-    foot_hz, foot_cnt = _b("br_onfoot")
-    qte_hz, qte_cnt = _b("qte")
-    vlm_hz, vlm_cnt = _b("br_menu")
-    hum_hz, hum_cnt = _b("br_reflex")
+    # 2. True Slot 1 GF Envelope Rules (K2, K3, K4, K5, K6 — dead legacy S0 ruleEngine retired!)
+    guard_lamps: List[Dict[str, Any]] = []
+    wd = v3.get("watchdogK1K5") or {}
+    k3_wd = wd.get("k3") or {}
+    k4_wd = wd.get("k4") or {}
+    k5_wd = wd.get("k5") or {}
+    k2_trig = bool(emerg_stop and "K2" in stop_reason)
+    k3_trig = bool(guard_flags.get("k3NeedsHotwire") or k3_wd.get("alert"))
+    k4_trig = bool(k4_wd.get("alert") or (emerg_stop and "K4" in stop_reason))
+    k5_trig = bool(k5_wd.get("alert") or (emerg_stop and "K5" in stop_reason))
+    k6_stage = str(guard_flags.get("actionMaskStage") or "none")
+    k6_blocked = int(guard_flags.get("actionMaskBlockedCount") or 0)
+    k6_active = bool(k6_stage and k6_stage != "none")
+    k6_mask_spec = stage_masks.get(k6_stage) or {}
+    k6_allow_summary = ", ".join(
+        [a.upper() for a in (k6_mask_spec.get("allowAxes") or [])]
+        + list(k6_mask_spec.get("allowButtons") or [])
+    ) or "無"
 
-    for bid, title, lit, hz, cnt, st_txt in [
-        ("s0_drive", "🚗 S0 駕車分支", ai_on and is_drv, drv_hz, drv_cnt, "控車中" if (ai_on and is_drv) else ("車內待機" if is_drv else "待機")),
-        ("s0_onfoot", "🚶 S0 步行分支", ai_on and is_foot, foot_hz, foot_cnt, "步行控制" if (ai_on and is_foot) else ("步行待機" if is_foot else "待機")),
-        ("s0_qte", "⚡ S0 QTE 反射", is_qte, qte_hz, qte_cnt, f"觸發: {v3.get('s1QTE','none')}" if is_qte else "待命"),
-        ("s0_vlm_menu", "📋 VLM 選單/地圖", is_vlm, vlm_hz, vlm_cnt, "VLM 接手中" if is_vlm else "休眠"),
-        ("s0_human", "🎮 人類手把接管", is_hum, hum_hz, hum_cnt, "實體手把接管中" if is_hum else "待命"),
+    for gid, rule_id, title, armed, trig, lit, cnt, st_txt in [
+        (
+            "gf_k2", "K2", "🛑 K2 零位移急停 (30s)",
+            static_loaded, k2_trig, k2_trig, 1 if k2_trig else 0,
+            stop_reason if k2_trig else "60Hz 監控中 (>=30s 零位移急停)",
+        ),
+        (
+            "gf_k3", "K3", "🔑 K3 未點火回授 (8s)",
+            static_loaded, k3_trig, k3_trig, 1 if k3_trig else 0,
+            f"╍╍► k3NeedsHotwire=true ({k3_wd.get('unignitedSec', 8)}s)" if k3_trig else f"60Hz 監控中 ({k3_wd.get('unignitedSec', 0)}s / 8s)",
+        ),
+        (
+            "gf_k4", "K4", "🌊 K4 水中卡死守衛 (30s)",
+            static_loaded, k4_trig, k4_trig, 1 if k4_trig else 0,
+            stop_reason if k4_trig else f"60Hz 監控中 ({k4_wd.get('waterStallSec', 0)}s / 30s)",
+        ),
+        (
+            "gf_k5", "K5", "⏱️ K5 單態逾時上限 (30s)",
+            static_loaded, k5_trig, k5_trig, 1 if k5_trig else 0,
+            stop_reason if k5_trig else f"60Hz 監控中 ({k5_wd.get('dwellSec', 0)}s / 30s)",
+        ),
+        (
+            "gf_k6", "K6", "🛡️ K6 9階段按鍵硬遮罩 (60Hz)",
+            static_loaded, k6_blocked > 0 and k6_active, k6_active, k6_blocked,
+            f"階段={k6_stage} [允許: {k6_allow_summary}] · 已攔截 {k6_blocked}" if k6_active else f"9 階段白名單待命 · 累計攔截 {k6_blocked}",
+        ),
     ]:
-        skill_lamps.append({
-            "id": bid,
-            "kind": "s0_branch",
+        guard_lamps.append({
+            "id": gid,
+            "ruleId": rule_id,
+            "kind": "static_guard",
             "title": title,
-            "loaded": True,
-            "lit": bool(lit),
-            "hz": hz,
+            "armed": armed,
+            "triggered": trig,
+            "lit": lit,
             "count": cnt,
             "status": st_txt,
         })
 
-    # 2. Guard FSM Lamps (Static JS Guards K2-K5 + V3 Native Safety + Rule Engine)
-    guard_lamps: List[Dict[str, Any]] = []
-    wd = v3.get("watchdogK1K5") or {}
-    k3 = wd.get("k3") or {}
-    k4 = wd.get("k4") or {}
-    k5 = wd.get("k5") or {}
-    k2_trig = bool(emerg_stop and "K2" in stop_reason)
-    k3_trig = bool(guard_flags.get("k3NeedsHotwire") or k3.get("alert"))
-    k4_trig = bool(k4.get("alert") or (emerg_stop and "K4" in stop_reason))
-    k5_trig = bool(k5.get("alert") or (emerg_stop and "K5" in stop_reason))
-
-    for gid, title, armed, trig, st_txt in [
-        ("guard_k2_zero_motion", "🛑 K2 零位移急停", static_loaded, k2_trig, stop_reason if k2_trig else ("監控中 (30s)" if static_loaded else "未載入")),
-        ("guard_k3_unignited", "🔑 K3 未點火偵測", static_loaded, k3_trig, f"需點火 ({k3.get('unignitedSec',0)}s)" if k3_trig else f"監控中 ({k3.get('unignitedSec',0)}s)"),
-        ("guard_k4_water_stuck", "🌊 K4 水中卡死守衛", static_loaded, k4_trig, f"水中停滯 ({k4.get('waterStallSec',0)}s)" if k4_trig else f"監控中 ({k4.get('waterStallSec',0)}s)"),
-        ("guard_k5_single_state", "⏱️ K5 單態逾時鎖", static_loaded, k5_trig, f"逾時警報 ({k5.get('dwellSec',0)}s)" if k5_trig else f"監控中 ({k5.get('dwellSec',0)}s)"),
-    ]:
-        guard_lamps.append({
-            "id": gid, "kind": "static_guard", "title": title,
-            "armed": armed, "triggered": trig, "lit": trig, "count": 1 if trig else 0, "status": st_txt,
-        })
-
-    is_brk = bool(v3.get("safetyBrakeActive"))
-    is_lowc = bool(v3.get("lowConfCaution"))
-    rlb = v3.get("ruleLoopBreaker") or {}
-    is_rlb = bool(rlb.get("active"))
-    stage_lock_on = bool(v3.get("intentStageLockEnabled", True))
-    brk_hz, brk_cnt = _b("v3_brake")
-
-    for gid, title, armed, trig, cnt, st_txt in [
-        ("guard_safety_brake", "🚨 V3 安全急煞", True, is_brk, brk_cnt, f"急煞介入! risk={round(float(v3.get('riskProbCal') or 0)*100)}%" if is_brk else f"警戒中 risk={round(float(v3.get('riskProbCal') or 0)*100)}%"),
-        ("guard_low_conf", "⚠️ 低信心減速", True, is_lowc, 0, f"減速保護 conf={round(float(v3.get('actConf') or 0)*100)}%" if is_lowc else f"正常 conf={round(float(v3.get('actConf') or 0)*100)}%"),
-        ("guard_loop_breaker", "🔁 規則破迴圈", True, is_rlb, int(v3.get("ruleLoopBreakerCount") or 0), f"破迴圈中 ({v3.get('lastBrokenRule','')})" if is_rlb else f"待命 (累計 {int(v3.get('ruleLoopBreakerCount') or 0)} 次)"),
-        ("guard_stage_lock", "🔒 階段防倒退鎖", stage_lock_on, False, int(v3.get("stageRegressionCount") or 0), f"鎖定中 (倒退 {int(v3.get('stageRegressionCount') or 0)} 次)" if stage_lock_on else "已關閉"),
-    ]:
-        guard_lamps.append({
-            "id": gid, "kind": "v3_safety", "title": title,
-            "armed": armed, "triggered": trig, "lit": trig or (gid == "guard_stage_lock" and stage_lock_on),
-            "count": cnt, "status": st_txt,
-        })
-
-    # V3 Rule Engine per-rule lamps
-    re_rules = ((v3.get("ruleEngine") or {}).get("rules")) or []
-    for r in re_rules:
-        mode = str(r.get("mode") or "off")
-        fired = bool(r.get("firedThisFrame", False))
-        fcnt = int(r.get("activeFireCount") or 0)
-        reason = str(r.get("lastReason") or "")
-        guard_lamps.append({
-            "id": str(r.get("id") or "rule"),
-            "kind": "rule_engine",
-            "stageLabel": str(r.get("stageLabel") or ""),
-            "title": f"⚖️ {r.get('titleZh') or r.get('id')}",
-            "mode": mode,
-            "armed": mode == "active",
-            "triggered": fired,
-            "lit": fired,
-            "count": fcnt,
-            "status": (f"⚡ 介入! {reason[:40]}" if fired else f"{mode} · 累計 {fcnt} 次"),
-        })
+    s1_raw = str(v3.get("s1State") or "unknown")
+    fsm_ov = str(v3.get("fsmOverride") or "NONE")
 
     return {
         "ok": True,
         "ts": round(time.time(), 3),
+        "retiredLegacyS0Rules": True,
         "modelVersion": str(v3.get("modelVersion") or "V3.3-FlowWarp-PhysRisk"),
         "connected": bool(v3.get("connected", raw_status.get("connected", False))),
         "aiRunning": ai_on,
@@ -1205,10 +1235,16 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
             "flowMagMean": round(float(v3.get("flowMagMean") or 0.0), 5),
             "hasGpsAux": bool(v3.get("hasGpsAux", False)),
             "navSteerAux": round(float(v3.get("navSteerAux") or 0.0), 3),
+            "minimapNavSteer": round(float(v3.get("minimapNavSteer") or 0.0), 3),
+            "minimapGpsConf": round(float(v3.get("minimapGpsConf") or 0.0), 3),
+            "corridorDepth9": v3.get("corridorDepth9") or [],
+            "corridorRoad9": v3.get("corridorRoad9") or [],
+            "roadFrac": round(float(v3.get("roadFrac") or 0.0), 3),
             "minimapVisible": bool(v3.get("minimapVisible", True)),
             "hasRoad": bool(v3.get("hasRoad", False)),
             "roadCenterX": round(float(v3.get("roadCenterX") or 0.0), 3),
             "motionEma": round(float(v3.get("motionEma") or 0.0), 4),
+            "minimapNav": v3.get("minimapNav") or {},
         },
         "roadmap": {
             "goal": str(v3.get("goal") or "-"),
@@ -1225,11 +1261,25 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
             "active": min_active,
             "initialized": bool(min_fsm.get("initialized", False)),
             "entrySkill": entry_skill,
+            "activeCallStack": active_stack,
+            "callCounts": call_counts,
+            "recentTransitions": recent_transitions,
+            "guardFlags": guard_flags,
             "lastTag": last_tag,
             "stepCount": step_count,
             "emergencyStop": emerg_stop,
             "stopReason": stop_reason,
             "staticGuardsLoadedFromDisk": static_loaded,
+        },
+        "callGraph": {
+            "summary": static_cg.get("summary") or {},
+            "nodes": cg_nodes,
+            "edges": cg_edges,
+            "stageActionMasks": stage_masks,
+            "activeCallStack": active_stack,
+            "callCounts": call_counts,
+            "recentTransitions": recent_transitions,
+            "editorUrl": "/api/v3/fsm/graph.html?autolive=1",
         },
         "skillFsmLamps": skill_lamps,
         "guardFsmLamps": guard_lamps,
@@ -1237,6 +1287,78 @@ def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> 
         "litGuards": [x["id"] for x in guard_lamps if x["triggered"]],
         "armedGuards": [x["id"] for x in guard_lamps if x["armed"]],
     }
+
+
+@app.get("/api/v3/fsm/status")
+async def api_v3_fsm_status() -> Response:
+    return await _cached_upstream_get("v3_fsm_status", "/api/v3/fsm/status", 0.060, "application/json", timeout=1.5, empty_204=False)
+
+
+@app.get("/api/v3/fsm/graph")
+async def api_v3_fsm_graph() -> Response:
+    res = await _cached_upstream_get("v3_fsm_graph", "/api/v3/fsm/graph", 0.120, "application/json", timeout=1.8, empty_204=False)
+    if res.status_code == 200:
+        return res
+    cg = _load_static_call_graph()
+    if cg:
+        out = dict(cg)
+        out["ok"] = True
+        out["graphSource"] = "gateway_disk_fallback"
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+    return res
+
+
+@app.get("/api/v3/fsm/graph.html")
+async def api_v3_fsm_graph_html() -> Response:
+    html_path = PROJECT_ROOT / "world_model" / "v3_live_audit" / "fsm_call_graph.html"
+    if html_path.is_file():
+        return HTMLResponse(html_path.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v3/fsm/graph.html", timeout=2.0)
+        return Response(content=r.content, status_code=r.status_code, media_type="text/html; charset=utf-8")
+    except Exception as exc:
+        return Response(content=f"fsm_call_graph.html unavailable: {exc}", status_code=502, media_type="text/plain")
+
+
+@app.get("/api/v3/fsm/overrides")
+async def api_v3_fsm_overrides_get() -> Response:
+    assert _client is not None
+    try:
+        r = await _client.get(f"{UPSTREAM}/api/v3/fsm/overrides", timeout=2.0)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers={"Cache-Control": "no-store"})
+    except Exception:
+        ov_path = PROJECT_ROOT / "config" / "fsm" / "fsm_node_overrides.json"
+        if ov_path.is_file():
+            try:
+                data = json.loads(ov_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data["ok"] = True
+                    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+            except Exception:
+                pass
+        return JSONResponse({"ok": False, "error": "upstream unreachable"}, status_code=502)
+
+
+@app.post("/api/v3/fsm/overrides")
+async def api_v3_fsm_overrides_post(request: Request) -> Response:
+    body = await request.body()
+    assert _client is not None
+    try:
+        r = await _client.post(
+            f"{UPSTREAM}/api/v3/fsm/overrides",
+            content=body,
+            headers={"Content-Type": "application/json"},
+            timeout=3.0,
+        )
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+
+
+@app.get("/api/v3/minimap_nav")
+async def api_v3_minimap_nav() -> Response:
+    return await _cached_upstream_get("v3_minimap_nav", "/api/v3/minimap_nav", 0.060, "application/json", timeout=1.5, empty_204=False)
 
 
 @app.get("/api/v3/fsm_lamps")
@@ -2117,6 +2239,59 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
 .adv-det{border-top:1px dashed #243554;padding-top:4px;}
 .adv-det summary{cursor:pointer;font-size:10.5px;color:#94a3b8;font-weight:800;list-style:none;display:flex;align-items:center;gap:5px;user-select:none;}
 .adv-det summary::-webkit-details-marker{display:none;}
+
+/* Always-Visible xPU Live Strip (Default ON) */
+.xpu-live-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:linear-gradient(90deg,rgba(13,22,40,.96),rgba(10,16,30,.96));border:1px solid rgba(34,211,238,.34);border-radius:10px;padding:6px 9px;margin-bottom:7px;}
+.xpu-live-bar.paused{opacity:.62;border-color:#263756;}
+.xpu-title-chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:900;color:#67e8f9;cursor:pointer;white-space:nowrap;}
+.xpu-stat-pill{display:inline-flex;align-items:center;gap:5px;padding:2.5px 8px;border-radius:7px;background:#09101f;border:1px solid #1e2d48;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;color:#e2e8f0;white-space:nowrap;cursor:pointer;}
+.xpu-stat-pill:hover{border-color:#38bdf8;}
+.xpu-mini-bar{width:34px;height:6px;border-radius:999px;background:#131d31;overflow:hidden;display:inline-block;}
+.xpu-mini-fill{height:100%;border-radius:999px;transition:width .2s ease;}
+
+/* Tab 1 SF Decision Intent Chain & 9-Bin 3-in-1 Corridor Cockpit Card */
+.sf-intent-card{background:linear-gradient(180deg,#10192d,#0a111f);border:1px solid rgba(56,189,248,.38);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:7px;}
+.sf-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;}
+.sf-stack-chip{display:inline-flex;align-items:center;gap:4px;padding:2.5px 8px;border-radius:6px;font-family:ui-monospace,monospace;font-size:10.5px;font-weight:800;background:rgba(167,139,250,.18);border:1px solid rgba(167,139,250,.55);color:#e9d5ff;}
+.sf-stack-chip.leaf{background:rgba(34,197,94,.20);border-color:#22c55e;color:#dcfce7;box-shadow:0 0 8px -2px rgba(34,197,94,.6);}
+.sf-k6-pill{display:inline-flex;align-items:center;gap:3px;padding:1.5px 6px;border-radius:5px;font-family:ui-monospace,monospace;font-size:10px;font-weight:800;background:rgba(34,197,94,.16);border:1px solid rgba(34,197,94,.5);color:#86efac;}
+.sf-preset-btn{padding:3px 8px;font-size:10.5px;border-radius:6px;border:1px solid #334155;background:#0d1526;color:#cbd5e1;font-weight:800;cursor:pointer;}
+.sf-preset-btn.on{background:rgba(168,85,247,.25);border-color:#c084fc;color:#f3e8ff;box-shadow:0 0 8px -2px #a855f7;}
+.sf-corridor-grid{display:grid;grid-template-columns:minmax(220px,1.15fr) minmax(200px,1fr);gap:8px;align-items:stretch;}
+@media(max-width:760px){.sf-corridor-grid{grid-template-columns:1fr;}}
+.corr9-wrap{background:#070c17;border:1px solid #1e2d48;border-radius:8px;padding:6px 8px;display:flex;flex-direction:column;gap:4px;}
+.corr9-gps{position:relative;height:14px;background:#0c1424;border:1px solid #1e293b;border-radius:4px;}
+.corr9-gps-mid{position:absolute;left:50%;top:1px;bottom:1px;width:1px;background:rgba(148,163,184,.35);}
+.corr9-gps-pin{position:absolute;top:1px;transform:translateX(-50%);font-family:ui-monospace,monospace;font-size:9.5px;line-height:11px;font-weight:900;white-space:nowrap;}
+.corr9-bins{position:relative;display:grid;grid-template-columns:repeat(9,1fr);gap:4px;height:52px;align-items:end;padding:3px 4px 1px;background:#090f1d;border:1px solid #1a263d;border-radius:5px;}
+.corr9-thr{position:absolute;left:3px;right:3px;height:1px;border-top:1px dashed rgba(248,113,113,.78);pointer-events:none;z-index:2;}
+.corr9-col{height:100%;display:flex;align-items:flex-end;gap:1px;}
+.corr9-d{flex:1;min-height:2px;border-radius:2px 2px 0 0;transition:height .14s ease;}
+.corr9-r{width:42%;min-height:2px;border-radius:2px 2px 0 0;background:rgba(56,189,248,.85);transition:height .14s ease;}
+
+/* Tab 2 Live Interactive SF/GF Call Graph (Full-Width, Tall & Fullscreen-Ready) */
+.wrap.wide-tree{max-width:1760px;}
+.cg-sec{background:#0b1220;border:1px solid rgba(56,189,248,.38);border-radius:11px;padding:10px 12px;margin-bottom:8px;display:flex;flex-direction:column;gap:8px;}
+.cg-sec.fullscreen-overlay{position:fixed;inset:0;z-index:9999;margin:0;border-radius:0;border:none;background:#060a12;padding:12px 14px;height:100vh;width:100vw;overflow:hidden;}
+.cg-svg-wrap{position:relative;width:100%;min-height:740px;height:78vh;background:#070b14 radial-gradient(rgba(56,189,248,.07) 1px,transparent 1px);background-size:24px 24px;border:1px solid #1e2d48;border-radius:9px;overflow:hidden;cursor:grab;}
+.cg-svg-wrap.dragging{cursor:grabbing;}
+.cg-sec.fullscreen-overlay .cg-svg-wrap{flex:1;min-height:0;height:auto;}
+#webCallGraphSvg{width:100%;height:100%;display:block;user-select:none;}
+.wcg-zoom-bar{display:flex;flex-wrap:wrap;align-items:center;gap:4px;}
+.wcg-zbtn{padding:4px 8px;font-size:11px;font-family:ui-monospace,monospace;font-weight:800;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;cursor:pointer;}
+.wcg-zbtn:hover{border-color:#38bdf8;color:#7dd3fc;}
+.wcg-zbtn.on{background:#0c4a6e;border-color:#38bdf8;color:#e0f2fe;}
+.wcg-zbtn.fs{background:#14532d;border-color:#22c55e;color:#dcfce7;}
+.wcg-node{cursor:pointer;}
+.wcg-node:hover .wcg-box{filter:brightness(1.18);stroke-width:2.5;}
+.wcg-node.live-on .wcg-box{stroke:#22c55e !important;stroke-width:3.2 !important;filter:drop-shadow(0 0 12px rgba(34,197,94,.85));}
+.wcg-node.sel .wcg-box{stroke:#fde047 !important;stroke-width:3 !important;}
+@keyframes wcgDash{to{stroke-dashoffset:-28;}}
+.wcg-call-on{stroke:#22d3ee !important;stroke-width:3.5 !important;stroke-dasharray:10 5;animation:wcgDash .65s linear infinite;filter:drop-shadow(0 0 8px rgba(34,211,238,.88));}
+.wcg-loop-on{stroke:#f59e0b !important;stroke-width:3.4 !important;stroke-dasharray:8 4;animation:wcgDash .7s linear infinite;filter:drop-shadow(0 0 9px rgba(245,158,11,.88));}
+.wcg-ret-flash{stroke:#10b981 !important;stroke-width:3.4 !important;stroke-dasharray:8 4 !important;animation:wcgDash .55s linear infinite;filter:drop-shadow(0 0 10px rgba(16,185,129,.95));}
+.cg-trans-strip{display:flex;flex-wrap:wrap;gap:6px;padding:6px 9px;background:#070c17;border:1px solid #1e293b;border-radius:7px;min-height:32px;align-items:center;}
+.cg-tr-pill{padding:2.5px 8px;border-radius:5px;font-family:ui-monospace,monospace;font-size:11px;font-weight:700;border:1px solid #243554;background:#0d1526;}
 </style>
 </head>
 <body>
@@ -2141,6 +2316,35 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button class="tab" data-t="xpu" onclick="setTab('xpu')"><span class="tico">⚡</span><span class="tlbl">xPU佔用</span></button>
     <button class="tab" data-t="pad" onclick="setTab('pad')"><span class="tico">🎮</span><span class="tlbl">手把</span></button>
   </nav>
+
+  <!-- ALWAYS-VISIBLE xPU LIVE STRIP (DEFAULT ON AT STARTUP!) -->
+  <div class="xpu-live-bar" id="xpuAlwaysStrip">
+    <span class="xpu-title-chip" onclick="setTab('xpu')" title="點擊開啟完整 xPU 5s 模組統計">⚡ xPU 即時佔用</span>
+    <span class="xpu-stat-pill" onclick="setTab('xpu')" title="CPU 即時佔用">
+      <b style="color:#22d3ee;">CPU</b>
+      <span class="xpu-mini-bar"><span class="xpu-mini-fill" id="xpuBarCpu" style="width:0%;background:#22d3ee;"></span></span>
+      <span id="xpuStripCpu">--%</span>
+    </span>
+    <span class="xpu-stat-pill" onclick="setTab('xpu')" title="Metal GPU 即時佔用 (Minimal Core 0% GPU)">
+      <b style="color:#4ade80;">GPU</b>
+      <span class="xpu-mini-bar"><span class="xpu-mini-fill" id="xpuBarGpu" style="width:0%;background:#4ade80;"></span></span>
+      <span id="xpuStripGpu" style="color:#86efac;">0%</span>
+    </span>
+    <span class="xpu-stat-pill" onclick="setTab('xpu')" title="Apple Neural Engine V3.3 推論耗時與佔比">
+      <b style="color:#c084fc;">ANE</b>
+      <span class="xpu-mini-bar"><span class="xpu-mini-fill" id="xpuBarAne" style="width:0%;background:#a855f7;"></span></span>
+      <span id="xpuStripAne">--ms</span>
+    </span>
+    <span class="xpu-stat-pill" onclick="setTab('xpu')" title="串流與 AI 控制迴圈幀率">
+      <b style="color:#38bdf8;">FPS</b>
+      <span id="xpuStripFps">0 / AI 0</span>
+    </span>
+    <span class="xpu-stat-pill" onclick="setTab('xpu')" title="AI 記憶體佔用">
+      <b style="color:#fb923c;">RAM</b>
+      <span id="xpuStripRam">-- MB</span>
+    </span>
+    <button id="btnXpuDefault" class="v3-ctrl-btn on" style="margin-left:auto;padding:2px 8px;font-size:10px;" onclick="toggleXpuDefaultOn()">⚡ 監控: ON</button>
+  </div>
 
   <div class="hero-grid" style="margin-bottom:6px;">
     <div class="media-col">
@@ -2204,6 +2408,49 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
             </div>
             <div class="mono" id="txtHardTagStatus" style="font-size:10px;color:#cbd5e1;display:none;margin-top:4px;"></div>
           </details>
+        </div>
+
+        <!-- Row 0.5: Live SF Decision Intent Chain & 9-Bin 3-in-1 Corridor Cockpit Card (High Info Density on Default View!) -->
+        <div class="sf-intent-card" id="sfCockpitCard">
+          <div class="sf-row">
+            <span style="font-size:12px;font-weight:900;color:#7dd3fc;">🌳 SF 決策意圖鏈 &amp; 9 格三合一走廊</span>
+            <span class="pill mono" id="sfTakeoverBadge" style="padding:1px 7px;font-size:10px;background:#1e1636;border:1px solid #a78bfa;color:#ddd6fe;">接管模式讀取中...</span>
+            <div style="display:flex;flex-wrap:wrap;gap:4px;margin-left:auto;">
+              <button type="button" class="sf-preset-btn" id="btnSfPreset100" onclick="applyWebTakeoverPreset('sf100')" title="設為 takeoverActConf=1.01 (100% 由三合一走廊 SF 控制駕駛)">🚀 100% SF 接管</button>
+              <button type="button" class="sf-preset-btn" id="btnSfPreset80" onclick="applyWebTakeoverPreset('lowconf')" title="設為 takeoverActConf=0.80 / OOD=0.78">⚖️ 低信心 80%</button>
+              <button type="button" class="sf-preset-btn" id="btnSfPreset0" onclick="applyWebTakeoverPreset('purenn')" title="設為 takeoverActConf=0.00 (純 V3.3 神經輸出)">🧠 純神經 0%</button>
+              <button type="button" class="sf-preset-btn" onclick="setTab('tree')" style="border-color:#38bdf8;color:#7dd3fc;">🌳 Call Graph 圖</button>
+              <a href="/api/v3/fsm/graph.html?autolive=1" target="_blank" class="sf-preset-btn" style="text-decoration:none;border-color:#34d399;color:#86efac;">🎛️ 節點編輯器 ↗</a>
+            </div>
+          </div>
+
+          <div class="sf-corridor-grid">
+            <div style="display:flex;flex-direction:column;gap:5px;justify-content:space-between;">
+              <div class="sf-row" id="sfStackRow" style="background:#070c17;border:1px solid #1e293b;border-radius:7px;padding:5px 7px;min-height:30px;">
+                <span class="mono" style="color:#64748b;font-size:10.5px;">等待 Minimal FSM 呼叫堆疊...</span>
+              </div>
+              <div class="sf-row" id="sfK6Row" style="background:#070c17;border:1px solid #1e293b;border-radius:7px;padding:5px 7px;min-height:28px;">
+                <span class="mono" style="color:#22d3ee;font-size:10.5px;">🛡️ GF K6 按鍵白名單待命中</span>
+              </div>
+              <div class="sf-row mono" id="sfTransMini" style="font-size:10px;color:#94a3b8;padding:0 2px;">
+                <span>🔄 最近呼叫/回傳：尚無轉換事件</span>
+              </div>
+            </div>
+
+            <div class="corr9-wrap">
+              <div style="display:flex;align-items:center;justify-content:space-between;font-family:ui-monospace,monospace;font-size:10px;">
+                <strong style="color:#67e8f9;">🛣️ 9-Bin 三合一走廊 (綠=深度 · 藍=道路 · 紫=GPS)</strong>
+                <span id="sfCorrMeta" style="color:#94a3b8;">路面 -% • 路心 +0.00</span>
+              </div>
+              <div class="corr9-gps">
+                <div class="corr9-gps-mid"></div>
+                <div class="corr9-gps-pin" id="sfCorrGpsPin" style="left:50%;color:#64748b;">· 無 GPS</div>
+              </div>
+              <div class="corr9-bins" id="sfCorrBins">
+                <div class="corr9-thr" id="sfCorrThr" style="bottom:35%;"></div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Row 1: Collapsible Depth / SemSeg / Traj5 Strip + "疊加到圖層" Overlay Control -->
@@ -2323,12 +2570,12 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     </div>
   </div>
 
-  <!-- TAB 2: UNIFIED MISSION ROADMAP + SELF-PERCEPTION + SKILL FSM & GUARD FSM LAMPS -->
+  <!-- TAB 2: UNIFIED MISSION ROADMAP + LIVE SF/GF CALL GRAPH (LOOP + CALL/RETURN) + NODE EDITOR -->
   <div class="panel" id="p-tree" style="padding:8px;">
     <!-- Unified Mission Roadmap & S2 Intent Progress -->
     <div class="rm-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
-        <span class="ac-mode" id="acMode">🗺️ V3.3 任務路線圖 & S2 意識</span>
+        <span class="ac-mode" id="acMode">🗺️ V3.3 任務路線圖 &amp; SF/GF 狀態機</span>
         <span class="ac-goal" id="acGoal" style="font-size:11.5px;">🎯 目標：-</span>
         <span class="pill mono" id="v3Stage6Summary" style="margin-left:auto;color:#fde047;font-size:10.5px;">階段 1/6 • 0%</span>
       </div>
@@ -2339,7 +2586,8 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
         <span id="rmSelfState" style="color:#fde047;font-weight:800;">辨識中</span>
         <span id="rmSelfSpeed" style="color:#67e8f9;">速度 0.00</span>
         <span id="rmSelfOwner" style="color:#94a3b8;">控制權: 待命</span>
-        <a href="/api/v3/fsm_lamps" target="_blank" style="margin-left:auto;color:#818cf8;text-decoration:none;font-size:10px;border:1px solid #312e81;padding:2px 6px;border-radius:5px;background:#0f172a;">🔍 API /api/v3/fsm_lamps</a>
+        <a href="/api/v3/fsm/graph.html?autolive=1" target="_blank" style="margin-left:auto;color:#86efac;text-decoration:none;font-size:10px;border:1px solid #166534;padding:2px 7px;border-radius:5px;background:#052e16;font-weight:800;">🎛️ 完整節點編輯器 ↗</a>
+        <a href="/api/v3/fsm_lamps" target="_blank" style="color:#818cf8;text-decoration:none;font-size:10px;border:1px solid #312e81;padding:2px 6px;border-radius:5px;background:#0f172a;">🔍 JSON</a>
       </div>
 
       <div class="v3-stage6-track"><div class="v3-stage6-fill" id="v3Stage6Fill" style="width:16.7%;"></div></div>
@@ -2348,27 +2596,65 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
       <div style="display:flex;flex-wrap:wrap;gap:5px;">
         <input id="inGoal" placeholder="輸入目標（如：steal_and_sell_car 或自然語言目標）" style="padding:4px 8px;font-size:11.5px;">
         <button class="ok" style="padding:4px 10px;font-size:11.5px;" onclick="saveMergedGoal()">💾 套用目標</button>
-        <button id="bActOnly" onclick="activeOnly=!activeOnly;lastLampsHash='';fetchTabData()" style="padding:4px 9px;font-size:11px;">✨ 僅看亮燈</button>
+        <button id="bActOnly" onclick="activeOnly=!activeOnly;lastLampsHash='';fetchTabData()" style="padding:4px 9px;font-size:11px;">✨ 僅看執行中</button>
       </div>
     </div>
 
-    <!-- Skill FSM Live Lamp Board -->
-    <div class="lamp-sec">
-      <div class="lamp-hd">
-        <span style="color:#4ade80;">🧩 Skill FSM 技能狀態機（作用中亮綠燈）</span>
-        <span class="mono" id="skillLampSummary" style="font-size:10.5px;color:#94a3b8;">0 亮燈</span>
+    <!-- True SF/GF Live Interactive Call Graph (↺ LOOP + CALL ──► + ◄── RETURN) -->
+    <div class="cg-sec" id="webCgSection">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;">
+        <strong style="color:#7dd3fc;font-size:13px;">🕸️ SF / GF 即時控制流 Call Graph（12 SF + GF K2–K6）</strong>
+        <span class="mono" style="font-size:11px;color:#38bdf8;font-weight:800;">━━► CALL</span>
+        <span class="mono" style="font-size:11px;color:#34d399;font-weight:800;">┈┈► RETURN</span>
+        <span class="mono" style="font-size:11px;color:#c084fc;font-weight:800;">↺ LOOP</span>
+        <span class="mono" style="font-size:11px;color:#fbbf24;font-weight:800;">╍╍► K3 Feedback</span>
+        <span class="mono" style="font-size:11px;color:#22d3ee;font-weight:800;">🛡️ GF 60Hz 遮罩</span>
+        <span class="mono" id="skillLampSummary" style="margin-left:auto;font-size:11px;color:#94a3b8;">載入中...</span>
+        <div class="wcg-zoom-bar">
+          <button type="button" class="wcg-zbtn" onclick="wcgZoomBy(1.18)" title="縮小">🔍 −</button>
+          <button type="button" class="wcg-zbtn on" data-wz="fit" onclick="wcgSetZoom('fit')" title="適應全圖">Fit</button>
+          <button type="button" class="wcg-zbtn" data-wz="100" onclick="wcgSetZoom('100')">100%</button>
+          <button type="button" class="wcg-zbtn" data-wz="130" onclick="wcgSetZoom('130')">130%</button>
+          <button type="button" class="wcg-zbtn" data-wz="160" onclick="wcgSetZoom('160')">160%</button>
+          <button type="button" class="wcg-zbtn" onclick="wcgZoomBy(0.84)" title="放大">🔍 +</button>
+          <button type="button" class="wcg-zbtn fs" id="btnWebCgFullscreen" onclick="toggleWebCgFullscreen()">⛶ 全螢幕放大 Call Graph</button>
+          <button type="button" class="v3-ctrl-btn" id="btnToggleEmbedEditor" onclick="toggleEmbeddedGraphEditor()" style="border-color:#38bdf8;color:#7dd3fc;">🎛️ 展開內嵌節點編輯器</button>
+        </div>
       </div>
-      <div class="lamp-grid" id="skillLampGrid">載入中...</div>
+
+      <div class="cg-svg-wrap" id="webCgSvgWrap">
+        <svg id="webCallGraphSvg" viewBox="0 0 1860 1260" preserveAspectRatio="xMidYMid meet"></svg>
+      </div>
+
+      <div id="webCgNodeDetail" class="mono" style="padding:7px 10px;background:#070c17;border:1px solid #1e2d48;border-radius:7px;font-size:11.5px;color:#cbd5e1;">
+        💡 點擊上方 Call Graph 任一 SF 或 GF 節點可檢視檔案行號、K6 允許按鍵、回傳結果 <code>{reason}</code> 與呼叫次數（支援滑鼠滾輪縮放與拖曳平移）。
+      </div>
+
+      <!-- Recent CALL / RETURN / LOOP Transition Feed -->
+      <div class="cg-trans-strip" id="webCgTransitions">
+        <span class="mono" style="font-size:11px;color:#64748b;">🔄 即時 CALL / RETURN / LOOP 轉換流：等待 Minimal FSM 事件...</span>
+      </div>
+
+      <!-- Optional Embedded Zero-CDN Full Node Editor (/api/v3/fsm/graph.html) -->
+      <div id="webCgEditorWrap" style="display:none;border:1px solid #38bdf8;border-radius:9px;overflow:hidden;background:#0b0f17;">
+        <iframe id="webCgEditorFrame" title="FSM Call Graph Live Node Editor" style="width:100%;height:780px;border:0;display:block;"></iframe>
+      </div>
     </div>
 
-    <!-- Guard FSM Live Lamp Board -->
+    <!-- Slot 1 Guard FSM K2–K6 Status Strip (Legacy 13 S0 Rules Retired) -->
     <div class="lamp-sec">
       <div class="lamp-hd">
-        <span style="color:#fb923c;">🛡️ Guard FSM 安全守衛（觸發/攔截亮橘紅燈・武裝亮藍點）</span>
-        <span class="mono" id="guardLampSummary" style="font-size:10.5px;color:#94a3b8;">0 觸發</span>
+        <span style="color:#fb923c;">🛡️ Slot 1 Guard FSM 硬性安全邊界（K2–K5 30s/8s 守衛 + K6 9 階段按鍵硬遮罩）</span>
+        <span class="mono" id="guardLampSummary" style="font-size:10.5px;color:#94a3b8;">5 守衛監控中</span>
       </div>
       <div class="lamp-grid" id="guardLampGrid">載入中...</div>
     </div>
+
+    <!-- Compact 12 SF Status Cards -->
+    <details style="margin-bottom:6px;">
+      <summary class="mono" style="cursor:pointer;color:#86efac;font-size:11px;padding:3px 2px;">🧩 展開 12 個 Slot 2 Skill FSM 節點清單與呼叫計數</summary>
+      <div class="lamp-grid" id="skillLampGrid" style="margin-top:6px;">載入中...</div>
+    </details>
 
     <!-- Collapsible Causal Intent Transition Log -->
     <details style="margin-top:4px;">
@@ -2512,7 +2798,23 @@ let lastChainData = null;
 let lastFlashSig = '';
 let goalsLoaded = false;
 let lastTreeHash = '', lastChainHash = '';
-let xpuWindowSec = 5, xpuPaused = false, lastXpuData = null, lastXpuBoxes = [], xpuHoverX = -1;
+let xpuWindowSec = 5, xpuPaused = false, xpuDefaultOn = true, lastXpuData = null, lastXpuBoxes = [], xpuHoverX = -1;
+let webFsmOverrides = null;
+let webSelectedCgNodeId = null;
+let lastFsmLampsData = null;
+
+const WEB_K6_STAGE_MASKS = {
+  driving: { allowAxes: ['LX', 'R2', 'L2'], allowButtons: [] },
+  on_foot: { allowAxes: ['LX', 'LY', 'RX≤0.45'], allowButtons: ['✕ cross'] },
+  door_prompt_triangle: { allowAxes: [], allowButtons: ['△ triangle'] },
+  qte_lockpick: { allowAxes: ['RX', 'RY'], allowButtons: [] },
+  qte_mash_circle: { allowAxes: [], allowButtons: ['○ circle'] },
+  qte_mash_square: { allowAxes: [], allowButtons: ['□ square'] },
+  switch_seat: { allowAxes: [], allowButtons: ['◀ dpad_left', '▶ dpad_right'] },
+  map_waypoint: { allowAxes: [], allowButtons: ['OPT', 'TOUCH', '▲▼◀▶', '✕', '○'] },
+  sell_car_menu: { allowAxes: [], allowButtons: ['▼', '▲', '✕ cross', '○ circle'] }
+};
+const WEB_LOOPING_SFS = new Set(['main_loop', 'steal_and_sell_car', 'opt_a_toggle_shield', 'opt_a_driving_shield']);
 
 const cVideo = document.getElementById('cVideo');
 const iVideo = document.getElementById('iVideo');
@@ -2533,6 +2835,8 @@ function fmtPolar(x, y) {
 
 function setTab(t) {
   curTab = t;
+  const wrapEl = document.querySelector('.wrap');
+  if (wrapEl) wrapEl.classList.toggle('wide-tree', t === 'tree');
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.t === t));
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'p-' + t));
   syncModelsPoll();
@@ -2810,9 +3114,77 @@ function renderStacked60fAndMem(ct) {
   }
 }
 
+function renderXpuLiveStrip(ct) {
+  const bar = document.getElementById('xpuAlwaysStrip');
+  if (!bar) return;
+  bar.classList.toggle('paused', !xpuDefaultOn || xpuPaused);
+  const lt = (ct && ct.latestTelemetry) || {};
+  const u = (ct && ct.utilizationPct) || {};
+  const stk5 = (ct && ct.stacked60f && ct.stacked60f['5s']) || {};
+  const mc = (ct && ct.memoryComposition) || {};
+
+  const cpuPct = Math.max(0, Math.min(100, Number(lt.cpu >= 0 ? lt.cpu : ((stk5.CPU && stk5.CPU.totalPct) || u.CPU || 0))));
+  const gpuRaw = Number(lt.gpu >= 0 ? lt.gpu : ((stk5.GPU && stk5.GPU.totalPct) || u.GPU || 0));
+  const gpuPct = Math.max(0, Math.min(100, gpuRaw));
+  const anePct = Math.max(0, Math.min(100, Number((stk5.ANE && stk5.ANE.totalPct) || u.ANE || 0)));
+
+  const vMs = lastV22Data ? Number(lastV22Data.visionMs || 0) : 0;
+  const wMs = lastV22Data ? Number(lastV22Data.wmMs || 0) : 0;
+  const aneMs = lastV22Data ? Number(lastV22Data.aneMs || (vMs + wMs)) : 0;
+  const aneHz = Number(lt.aneHz || (aneMs > 0.2 ? (1000 / aneMs) : 0));
+
+  const elCpu = document.getElementById('xpuStripCpu');
+  const bCpu = document.getElementById('xpuBarCpu');
+  if (elCpu) elCpu.textContent = `${Math.round(cpuPct)}%`;
+  if (bCpu) bCpu.style.width = `${cpuPct.toFixed(0)}%`;
+
+  const elGpu = document.getElementById('xpuStripGpu');
+  const bGpu = document.getElementById('xpuBarGpu');
+  if (elGpu) elGpu.textContent = `${Math.round(gpuPct)}%`;
+  if (bGpu) bGpu.style.width = `${gpuPct.toFixed(0)}%`;
+
+  const elAne = document.getElementById('xpuStripAne');
+  const bAne = document.getElementById('xpuBarAne');
+  if (elAne) {
+    elAne.textContent = aneMs > 0.1
+      ? `${aneMs.toFixed(1)}ms (${Math.round(aneHz)}Hz)`
+      : (aneHz >= 0.1 ? `${aneHz.toFixed(1)}Hz (${anePct.toFixed(0)}%)` : `${anePct.toFixed(0)}%`);
+  }
+  if (bAne) bAne.style.width = `${Math.max(anePct, aneMs > 0.1 ? Math.min(100, aneMs * 5) : 0).toFixed(0)}%`;
+
+  const elFps = document.getElementById('xpuStripFps');
+  if (elFps) {
+    const vFps = Number(lite.videoFPS || 0);
+    const aFps = Number(lite.aiFPS || 0);
+    const gapTxt = lt.gapMs ? ` · ${lt.gapMs}ms` : '';
+    elFps.textContent = `${vFps} / AI ${aFps}${gapTxt}`;
+  }
+
+  const elRam = document.getElementById('xpuStripRam');
+  if (elRam) {
+    const aiMb = Number(mc.aiStackTotalMB || lt.memMB || 0);
+    const sysGb = Number(mc.systemTotalGB || 0);
+    elRam.textContent = aiMb > 0
+      ? (sysGb > 0 ? `${fmtMB(aiMb)} / ${sysGb.toFixed(0)}G` : fmtMB(aiMb))
+      : '-- MB';
+  }
+}
+
+function toggleXpuDefaultOn() {
+  xpuDefaultOn = !xpuDefaultOn;
+  const btn = document.getElementById('btnXpuDefault');
+  if (btn) {
+    btn.textContent = xpuDefaultOn ? '⚡ 監控: ON' : '⏸ 監控: 暫停';
+    btn.classList.toggle('on', xpuDefaultOn);
+  }
+  renderXpuLiveStrip(lastXpuData);
+  if (xpuDefaultOn) fetchXpuData();
+}
+
 function renderXpuUI(ct) {
   if (!ct) return;
   lastXpuData = ct;
+  renderXpuLiveStrip(ct);
   const lt = ct.latestTelemetry || {};
   const pill = document.getElementById('xpuAlertPill');
   if (pill) {
@@ -2839,13 +3211,21 @@ function renderXpuUI(ct) {
     : `<tr><td colspan="6" style="color:#fbbf24;padding:8px;">目前過去 5s 無推論模組執行 <button class="ok" style="padding:2px 8px;font-size:10.5px;margin-left:8px;" onclick="act('set_fsd_hud',{enabled:true});setTimeout(fetchXpuData,800);">👁️ 啟動模型預覽</button></td></tr>`;
 }
 
+let xpuFetchBusy = false;
 async function fetchXpuData() {
-  if (document.hidden || xpuPaused) return;
+  if (xpuFetchBusy || document.hidden || xpuPaused) return;
+  if (!xpuDefaultOn && curTab !== 'xpu') return;
+  xpuFetchBusy = true;
   try {
     const r = await fetch(`/api/compute_timeline?window=5`, { cache: 'no-store' });
-    const ct = await r.json();
-    renderXpuUI(ct);
-  } catch (_) {}
+    if (r.ok) {
+      const ct = await r.json();
+      renderXpuUI(ct);
+    }
+  } catch (_) {
+  } finally {
+    xpuFetchBusy = false;
+  }
 }
 
 (function bindXpuInspect() {
@@ -3148,6 +3528,484 @@ function syncPercOverlayUI() {
   if (cn) cn.classList.toggle('on', v3OverlayLayers.nav);
 }
 
+// Zero-allocation reusable offscreen canvases for 128x72 depth-fog & borderless semantic color layers
+const _SEG_W = 128, _SEG_H = 72;
+const _segReadCv = document.createElement('canvas');
+_segReadCv.width = _SEG_W; _segReadCv.height = _SEG_H;
+const _segReadCtx = _segReadCv.getContext('2d', { willReadFrequently: true });
+const _segMaskCv = document.createElement('canvas');
+_segMaskCv.width = _SEG_W; _segMaskCv.height = _SEG_H;
+const _segMaskCtx = _segMaskCv.getContext('2d');
+const _depReadCv = document.createElement('canvas');
+_depReadCv.width = _SEG_W; _depReadCv.height = _SEG_H;
+const _depReadCtx = _depReadCv.getContext('2d', { willReadFrequently: true });
+const _depFogCv = document.createElement('canvas');
+_depFogCv.width = _SEG_W; _depFogCv.height = _SEG_H;
+const _depFogCtx = _depFogCv.getContext('2d');
+const _segClsBuf = new Uint8Array(_SEG_W * _SEG_H);
+const _segCompBuf = new Int16Array(_SEG_W * _SEG_H);
+const _segQueue = new Int32Array(_SEG_W * _SEG_H);
+const _depNearBuf = new Float32Array(_SEG_W * _SEG_H); // 1.0 = nearest, 0.0 = deepest/farthest
+
+// Exact 8-class SemSeg RGB LUT from WorldModelV3Pipeline.swift
+const _SEM_LUT = [
+  [72, 76, 88],     // 0: other
+  [105, 188, 240],  // 1: sky
+  [146, 82, 184],   // 2: road
+  [32, 168, 245],   // 3: vehicle
+  [134, 118, 108],  // 4: wall/bldg
+  [74, 178, 86],    // 5: vegetation
+  [36, 186, 224],   // 6: water
+  [238, 66, 82]     // 7: person
+];
+
+// High-separation vivid fill colors (borderless pixel fills — zero outline clutter)
+const _SEM_VIVID_FILL = {
+  2: [168,  85, 247,  96], // Road: vivid violet
+  3: [ 14, 165, 233, 152], // Vehicle: bright sky-azure
+  5: [ 34, 197,  94, 104], // Vegetation: vivid emerald
+  6: [  6, 182, 212, 148], // Water: electric cyan
+  7: [244,  63,  94, 160]  // Person: vivid coral-rose
+};
+
+// Exact 32-step Turbo LUT matching WorldModelV3Pipeline.swift::turboRGBLUT (t=0 far/deep -> t=1 near)
+const _TURBO_32 = (() => {
+  const stops = [
+    [0.000,  48,  18,  59],
+    [0.125,  70,  98, 216],
+    [0.250,  53, 171, 248],
+    [0.375,  27, 229, 181],
+    [0.500, 116, 254,  93],
+    [0.625, 201, 239,  52],
+    [0.750, 251, 185,  56],
+    [0.875, 245, 105,  24],
+    [1.000, 122,   4,   3]
+  ];
+  const out = [];
+  for (let i = 0; i < 32; i++) {
+    const t = i / 31;
+    let lo = stops[0], hi = stops[stops.length - 1];
+    for (let s = 0; s < stops.length - 1; s++) {
+      if (t >= stops[s][0] && t <= stops[s + 1][0]) { lo = stops[s]; hi = stops[s + 1]; break; }
+    }
+    const f = Math.max(0, Math.min(1, (t - lo[0]) / Math.max(1e-6, hi[0] - lo[0])));
+    out.push([
+      Math.round(lo[1] + (hi[1] - lo[1]) * f),
+      Math.round(lo[2] + (hi[2] - lo[2]) * f),
+      Math.round(lo[3] + (hi[3] - lo[3]) * f)
+    ]);
+  }
+  return out;
+})();
+
+const _DET_ZH = {
+  vehicle: { name: '🚗 車輛', rgb: [14, 165, 233], hex: '#0ea5e9', semCls: 3 },
+  person:  { name: '🚶 行人', rgb: [244, 63, 94],  hex: '#f43f5e', semCls: 7 },
+  prop:    { name: '📦 物件', rgb: [250, 204, 21], hex: '#facc15', semCls: -1 },
+  door:    { name: '🚪 車門', rgb: [16, 185, 129], hex: '#10b981', semCls: -1 },
+  obstacle:{ name: '🚧 障礙', rgb: [249, 115, 22], hex: '#f97316', semCls: -1 },
+  target:  { name: '🎯 目標', rgb: [192, 132, 252], hex: '#c084fc', semCls: -1 }
+};
+
+function _isDetEgo(det, s1State) {
+  if (!det) return false;
+  if (det.isEgo) return true;
+  const lbl = String(det.label || '').toLowerCase();
+  const cx = Number(det.cx || 0.5), cy = Number(det.cy || 0.5);
+  const w = Number(det.w || 0), h = Number(det.h || 0);
+  if (s1State === 'in_vehicle') {
+    return lbl === 'vehicle' && cx >= 0.34 && cx <= 0.66 && cy >= 0.60 && (w * h) >= 0.075;
+  }
+  return lbl === 'person' && cx >= 0.30 && cx <= 0.68 && cy >= 0.42 && cy <= 0.92 && h >= 0.18;
+}
+
+// Decode live 128x72 Turbo Depth JPEG into exact per-pixel nearness [0..1] (1=near, 0=deep/far)
+function _decodeDepthNearness() {
+  if (!ovDepthBmp) return false;
+  _depReadCtx.drawImage(ovDepthBmp, 0, 0, _SEG_W, _SEG_H);
+  const dPx = _depReadCtx.getImageData(0, 0, _SEG_W, _SEG_H).data;
+  const total = _SEG_W * _SEG_H;
+  for (let i = 0; i < total; i++) {
+    const p = i << 2;
+    const r = dPx[p], g = dPx[p + 1], b = dPx[p + 2];
+    let bestK = 0, bestD = 1e9;
+    for (let k = 0; k < 32; k++) {
+      const dr = r - _TURBO_32[k][0];
+      const dg = g - _TURBO_32[k][1];
+      const db = b - _TURBO_32[k][2];
+      const dist = dr * dr + dg * dg + db * db;
+      if (dist < bestD) { bestD = dist; bestK = k; }
+    }
+    _depNearBuf[i] = bestK / 31.0;
+  }
+  return true;
+}
+
+// Per-pixel Depth Fog layer: near (0..35% depth) = 100% transparent original game frame;
+// deeper/farther (35%..100%) = smoothstep curve ramping to solid pure midnight-navy (#071022).
+function _drawDepthFogLayer(ctx, bw, bh) {
+  const fogImg = _depFogCtx.createImageData(_SEG_W, _SEG_H);
+  const fData = fogImg.data;
+  const total = _SEG_W * _SEG_H;
+  const miniX = Math.floor(_SEG_W * 0.24);
+  const miniY = Math.floor(_SEG_H * 0.68);
+  const KNEE = 0.35; // Near 0..35% stays 100% transparent original video
+  for (let i = 0; i < total; i++) {
+    const y = (i / _SEG_W) | 0;
+    const x = i - y * _SEG_W;
+    if (x < miniX && y >= miniY) continue; // Keep minimap 100% crisp
+    const farness = 1.0 - _depNearBuf[i];  // 0.0 = near, 1.0 = deepest/far
+    if (farness <= KNEE) continue;
+    const u = Math.min(1.0, (farness - KNEE) / (1.0 - KNEE));
+    const smooth = u * u * (3.0 - 2.0 * u); // Smoothstep S-curve
+    const a = Math.min(250, Math.round(Math.pow(smooth, 0.85) * 250));
+    const p = i << 2;
+    fData[p] = 7;       // Pure deep midnight navy (#071022)
+    fData[p + 1] = 16;
+    fData[p + 2] = 34;
+    fData[p + 3] = a;
+  }
+  _depFogCtx.putImageData(fogImg, 0, 0);
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(_depFogCv, 0, 0, bw, bh);
+  ctx.restore();
+}
+
+// Borderless high-contrast semantic pixel color layers + Chinese object name pills (zero outlines!)
+function _drawPixelShapeLayers(ctx, d, bw, bh, hasDepth) {
+  const s1State = String(d.s1State || '');
+  const dets = Array.isArray(d.detections) ? d.detections : [];
+  const matchedDetIdx = new Set();
+  const labelsToDraw = [];
+  const wantSemBg = !!v3OverlayLayers.sem;
+  const wantObjLabels = !!v3OverlayLayers.nav;
+
+  const maskImg = _segMaskCtx.createImageData(_SEG_W, _SEG_H);
+  const mData = maskImg.data;
+  let hasMaskPixels = false;
+
+  // 1. Classify 128x72 SemSeg pixels into vivid, borderless color layers
+  if (ovSemBmp) {
+    _segReadCtx.drawImage(ovSemBmp, 0, 0, _SEG_W, _SEG_H);
+    const sPx = _segReadCtx.getImageData(0, 0, _SEG_W, _SEG_H).data;
+    const total = _SEG_W * _SEG_H;
+    const miniX = Math.floor(_SEG_W * 0.24);
+    const miniY = Math.floor(_SEG_H * 0.68);
+
+    for (let i = 0; i < total; i++) {
+      const y = (i / _SEG_W) | 0;
+      const x = i - y * _SEG_W;
+      if (x < miniX && y >= miniY) { _segClsBuf[i] = 0; continue; }
+      const p = i << 2;
+      const r = sPx[p], g = sPx[p + 1], b = sPx[p + 2];
+      let bestC = 0, bestD = 1e9;
+      for (let c = 0; c < 8; c++) {
+        const dr = r - _SEM_LUT[c][0];
+        const dg = g - _SEM_LUT[c][1];
+        const db = b - _SEM_LUT[c][2];
+        const dist = dr * dr + dg * dg + db * db;
+        if (dist < bestD) { bestD = dist; bestC = c; }
+      }
+      _segClsBuf[i] = bestC;
+    }
+
+    // 4-connected BFS for foreground semantic objects (3=Vehicle, 7=Person, 6=Water)
+    _segCompBuf.fill(-1);
+    const comps = [];
+    for (let i = 0; i < total; i++) {
+      const cls = _segClsBuf[i];
+      if ((cls !== 3 && cls !== 7 && cls !== 6) || _segCompBuf[i] !== -1) continue;
+      const cid = comps.length;
+      let qHead = 0, qTail = 0;
+      _segQueue[qTail++] = i;
+      _segCompBuf[i] = cid;
+      let area = 0, sumX = 0, sumY = 0;
+      let minX = _SEG_W, maxX = 0, minY = _SEG_H, maxY = 0;
+      let topXSum = 0, topXCnt = 0;
+      while (qHead < qTail) {
+        const cur = _segQueue[qHead++];
+        const cy = (cur / _SEG_W) | 0;
+        const cx = cur - cy * _SEG_W;
+        area++;
+        sumX += cx; sumY += cy;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) { minY = cy; topXSum = cx; topXCnt = 1; }
+        else if (cy <= minY + 2) { topXSum += cx; topXCnt++; }
+        if (cy > maxY) maxY = cy;
+        if (cx > 0 && _segCompBuf[cur - 1] === -1 && _segClsBuf[cur - 1] === cls) { _segCompBuf[cur - 1] = cid; _segQueue[qTail++] = cur - 1; }
+        if (cx + 1 < _SEG_W && _segCompBuf[cur + 1] === -1 && _segClsBuf[cur + 1] === cls) { _segCompBuf[cur + 1] = cid; _segQueue[qTail++] = cur + 1; }
+        if (cy > 0 && _segCompBuf[cur - _SEG_W] === -1 && _segClsBuf[cur - _SEG_W] === cls) { _segCompBuf[cur - _SEG_W] = cid; _segQueue[qTail++] = cur - _SEG_W; }
+        if (cy + 1 < _SEG_H && _segCompBuf[cur + _SEG_W] === -1 && _segClsBuf[cur + _SEG_W] === cls) { _segCompBuf[cur + _SEG_W] = cid; _segQueue[qTail++] = cur + _SEG_W; }
+      }
+      const minArea = (cls === 6) ? 55 : 14;
+      comps.push({
+        cid, cls, area, keep: area >= minArea,
+        cxNorm: (sumX / Math.max(1, area)) / _SEG_W,
+        cyNorm: (sumY / Math.max(1, area)) / _SEG_H,
+        wNorm: (maxX - minX + 1) / _SEG_W,
+        hNorm: (maxY - minY + 1) / _SEG_H,
+        topXNorm: (topXSum / Math.max(1, topXCnt)) / _SEG_W,
+        minYNorm: minY / _SEG_H,
+        isEgo: false, label: '', fillRgba: [14, 165, 233, 150], badgeHex: '#0ea5e9'
+      });
+    }
+
+    const kept = comps.filter(c => c.keep).sort((a, b) => b.area - a.area).slice(0, 10);
+    // Only tag the SINGLE closest-to-center protagonist/ego-car component so nearby NPCs keep their true label!
+    let bestEgoCid = -1, bestEgoDist = 1e9;
+    kept.forEach(c => {
+      if (s1State !== 'in_vehicle' && c.cls === 7
+          && c.cxNorm >= 0.30 && c.cxNorm <= 0.68 && c.cyNorm >= 0.42 && c.cyNorm <= 0.92 && c.hNorm >= 0.16) {
+        const dd = Math.hypot(c.cxNorm - 0.48, c.cyNorm - 0.65);
+        if (dd < bestEgoDist) { bestEgoDist = dd; bestEgoCid = c.cid; }
+      } else if (s1State === 'in_vehicle' && c.cls === 3
+          && c.cxNorm >= 0.30 && c.cxNorm <= 0.70 && c.cyNorm >= 0.56 && (c.wNorm * c.hNorm) >= 0.06) {
+        const dd = Math.hypot(c.cxNorm - 0.50, c.cyNorm - 0.76);
+        if (dd < bestEgoDist) { bestEgoDist = dd; bestEgoCid = c.cid; }
+      }
+    });
+    const keptMap = new Map();
+    kept.forEach(c => {
+      let bestDet = null, bestDist = 0.24, bestIdx = -1;
+      dets.forEach((det, idx) => {
+        if (matchedDetIdx.has(idx)) return;
+        const info = _DET_ZH[String(det.label || '').toLowerCase()];
+        if (!info || info.semCls !== c.cls) return;
+        const dist = Math.hypot(Number(det.cx || 0.5) - c.cxNorm, Number(det.cy || 0.5) - c.cyNorm);
+        if (dist < bestDist) { bestDist = dist; bestDet = det; bestIdx = idx; }
+      });
+      if (bestIdx >= 0) matchedDetIdx.add(bestIdx);
+
+      const isEgoProtag = (s1State !== 'in_vehicle') && c.cls === 7 && (c.cid === bestEgoCid || (bestEgoCid < 0 && bestDet && _isDetEgo(bestDet, s1State)));
+      const isEgoCar = (s1State === 'in_vehicle') && c.cls === 3 && (c.cid === bestEgoCid || (bestEgoCid < 0 && bestDet && _isDetEgo(bestDet, s1State)));
+      c.isEgo = isEgoProtag || isEgoCar;
+
+      const confTxt = bestDet ? ` ${Math.round((bestDet.conf || 0) * 100)}%` : '';
+      if (isEgoProtag) {
+        c.label = '👤 主角 (已排除)';
+        c.fillRgba = [0, 0, 0, 0]; // Keep protagonist 100% crisp original video!
+        c.badgeHex = '#94a3b8';
+      } else if (isEgoCar) {
+        c.label = '🚗 自車 (自身)';
+        c.fillRgba = [0, 0, 0, 0]; // Keep ego car 100% crisp original video!
+        c.badgeHex = '#2dd4bf';
+      } else if (c.cls === 3) {
+        c.label = `🚗 車輛${confTxt}`;
+        c.fillRgba = _SEM_VIVID_FILL[3];
+        c.badgeHex = '#0ea5e9';
+      } else if (c.cls === 7) {
+        c.label = `🚶 行人${confTxt}`;
+        c.fillRgba = _SEM_VIVID_FILL[7];
+        c.badgeHex = '#f43f5e';
+      } else if (c.cls === 6) {
+        c.label = '💧 水域';
+        c.fillRgba = _SEM_VIVID_FILL[6];
+        c.badgeHex = '#06b6d4';
+      }
+      keptMap.set(c.cid, c);
+      if (wantObjLabels) {
+        labelsToDraw.push({
+          x: c.topXNorm * bw,
+          y: Math.max(48, c.minYNorm * bh - 6),
+          text: c.label,
+          color: c.badgeHex,
+          isEgo: c.isEgo
+        });
+      }
+    });
+
+    // Paint clean, borderless vivid pixel fills (ZERO outline/border strokes!)
+    for (let i = 0; i < total; i++) {
+      const cls = _segClsBuf[i];
+      const cid = _segCompBuf[i];
+      let fill = null;
+      if (cid >= 0) {
+        const comp = keptMap.get(cid);
+        if (comp && comp.fillRgba[3] > 0 && (wantSemBg || wantObjLabels)) {
+          fill = comp.fillRgba;
+        }
+      } else if (wantSemBg && (cls === 2 || cls === 5)) {
+        // Distinct road (vivid purple) & vegetation (vivid green) layers when SemSeg toggle is ON
+        fill = _SEM_VIVID_FILL[cls];
+      }
+      if (!fill) continue;
+      const p = i << 2;
+      mData[p] = fill[0];
+      mData[p + 1] = fill[1];
+      mData[p + 2] = fill[2];
+      mData[p + 3] = fill[3];
+      hasMaskPixels = true;
+    }
+  }
+
+  // 2. Unmatched CenterNet detections (door/prop/obstacle/target): borderless foreground pixel fill from Depth + label
+  if (wantObjLabels) {
+    dets.forEach((det, idx) => {
+      if (matchedDetIdx.has(idx)) return;
+      const isEgo = _isDetEgo(det, s1State);
+      const lblKey = String(det.label || 'prop').toLowerCase();
+      const meta = _DET_ZH[lblKey] || { name: `📦 ${lblKey}`, rgb: [250, 204, 21], hex: '#facc15' };
+      const text = isEgo
+        ? (s1State === 'in_vehicle' ? '🚗 自車 (自身)' : '👤 主角 (已排除)')
+        : `${meta.name} ${Math.round((det.conf || 0) * 100)}%`;
+
+      const cxN = Number(det.cx || 0.5), cyN = Number(det.cy || 0.5);
+      const wN = Math.max(0.04, Number(det.w || 0.08)), hN = Math.max(0.05, Number(det.h || 0.08));
+
+      // Ego protagonist/car stays 100% original crisp video (no color wash!)
+      if (!isEgo && hasDepth) {
+        const x0 = Math.max(0, Math.floor((cxN - wN * 0.5) * _SEG_W));
+        const x1 = Math.min(_SEG_W - 1, Math.ceil((cxN + wN * 0.5) * _SEG_W));
+        const y0 = Math.max(0, Math.floor((cyN - hN * 0.5) * _SEG_H));
+        const y1 = Math.min(_SEG_H - 1, Math.ceil((cyN + hN * 0.5) * _SEG_H));
+        const rx = Math.max(1, (x1 - x0) * 0.5), ry = Math.max(1, (y1 - y0) * 0.5);
+        const midX = (x0 + x1) * 0.5, midY = (y0 + y1) * 0.5;
+        const vals = [];
+        for (let y = y0; y <= y1; y++) {
+          for (let x = x0; x <= x1; x++) {
+            const dx = (x - midX) / rx, dy = (y - midY) / ry;
+            if (dx * dx + dy * dy > 1.15) continue;
+            vals.push(_depNearBuf[y * _SEG_W + x]);
+          }
+        }
+        vals.sort((a, b) => a - b);
+        const thr = vals.length ? vals[Math.floor(vals.length * 0.45)] : 0.3;
+        for (let y = y0; y <= y1; y++) {
+          for (let x = x0; x <= x1; x++) {
+            const dx = (x - midX) / rx, dy = (y - midY) / ry;
+            if (dx * dx + dy * dy > 1.10) continue;
+            const ii = y * _SEG_W + x;
+            if (_depNearBuf[ii] < thr) continue;
+            const p = ii << 2;
+            if (mData[p + 3] < 120) {
+              mData[p] = meta.rgb[0];
+              mData[p + 1] = meta.rgb[1];
+              mData[p + 2] = meta.rgb[2];
+              mData[p + 3] = 150;
+              hasMaskPixels = true;
+            }
+          }
+        }
+      }
+      labelsToDraw.push({
+        x: cxN * bw,
+        y: Math.max(48, (cyN - hN * 0.5) * bh - 6),
+        text, color: isEgo ? '#94a3b8' : meta.hex, isEgo
+      });
+    });
+  }
+
+  // Composite borderless vivid color regions smoothly onto live video
+  if (hasMaskPixels) {
+    _segMaskCtx.putImageData(maskImg, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(_segMaskCv, 0, 0, bw, bh);
+    ctx.restore();
+  }
+
+  // Draw crisp object-name pill labels (no outlines around objects!)
+  if (labelsToDraw.length) {
+    ctx.save();
+    ctx.font = 'bold 11px -apple-system,BlinkMacSystemFont,ui-monospace,sans-serif';
+    ctx.textAlign = 'center';
+    labelsToDraw.forEach(lb => {
+      const padX = 8;
+      const tw = ctx.measureText(lb.text).width + padX * 2;
+      const bx = Math.max(6, Math.min(bw - tw - 6, lb.x - tw * 0.5));
+      const by = Math.max(46, Math.min(bh - 52, lb.y - 16));
+      ctx.fillStyle = lb.isEgo ? 'rgba(15,23,42,0.68)' : 'rgba(7,12,23,0.84)';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, 19, 9.5);
+      ctx.fill();
+      ctx.fillStyle = lb.color;
+      ctx.beginPath();
+      ctx.arc(bx + 7, by + 9.5, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = lb.isEgo ? '#cbd5e1' : '#f8fafc';
+      ctx.textAlign = 'left';
+      ctx.fillText(lb.text, bx + 13, by + 13);
+    });
+    ctx.restore();
+  }
+}
+
+// Continuous screen-ground facing tracker for 3rd-person protagonist:
+// (0, -1) = facing away from camera (normal forward), (0, +1) = facing TOWARD camera (left/right mirrored!)
+const _egoFacing = { fx: 0.0, fy: -1.0, lastMs: 0 };
+
+function _normStickVal(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-1, Math.min(1, Math.abs(n) > 1.5 ? n / 32767.0 : n));
+}
+
+function _updateEgoFacing(d) {
+  const now = performance.now();
+  const dt = _egoFacing.lastMs ? Math.max(0.01, Math.min(0.25, (now - _egoFacing.lastMs) / 1000.0)) : 0.05;
+  _egoFacing.lastMs = now;
+
+  const s1State = String(d.s1State || '');
+  const ac = d.actCont || d.rawAct || {};
+  const lx = _normStickVal(ac.lx);
+  const ly = _normStickVal(ac.ly);
+  const rx = _normStickVal(ac.rx);
+  const mn = d.minimapNav || {};
+
+  // Prefer ground-truth 360° player arrow heading from bottom-left minimap when detected!
+  if (mn.arrowDetected && Number.isFinite(Number(mn.arrowHeadingDeg))) {
+    const rad = Number(mn.arrowHeadingDeg) * Math.PI / 180.0;
+    const tx = Math.sin(rad);
+    const ty = -Math.cos(rad); // 0° = UP (away from camera), ±180° = DOWN (facing camera!)
+    const a = Math.min(0.65, dt * 10.0);
+    _egoFacing.fx += (tx - _egoFacing.fx) * a;
+    _egoFacing.fy += (ty - _egoFacing.fy) * a;
+  } else if (s1State === 'in_vehicle') {
+    // Chase camera sits behind the vehicle -> facing away from camera (0, -1)
+    const a = Math.min(0.35, dt * 5.0);
+    _egoFacing.fx += (0 - _egoFacing.fx) * a;
+    _egoFacing.fy += (-1 - _egoFacing.fy) * a;
+  } else {
+    const mag = Math.hypot(lx, ly);
+    if (mag >= 0.14) {
+      // In GTA 3rd-person on-foot, pushing left stick rotates protagonist to face (lx, ly) in camera-ground space
+      // ly < 0 = away from camera, ly > 0 = toward camera!
+      const tx = lx / mag;
+      const ty = ly / mag;
+      const a = Math.min(0.45, dt * 6.5);
+      _egoFacing.fx += (tx - _egoFacing.fx) * a;
+      _egoFacing.fy += (ty - _egoFacing.fy) * a;
+    } else if (Math.abs(rx) >= 0.12) {
+      // Orbiting camera around stationary protagonist rotates facing vector counter to camera yaw
+      const dAng = -rx * dt * 2.1;
+      const ca = Math.cos(dAng), sa = Math.sin(dAng);
+      const nfx = _egoFacing.fx * ca - _egoFacing.fy * sa;
+      const nfy = _egoFacing.fx * sa + _egoFacing.fy * ca;
+      _egoFacing.fx = nfx;
+      _egoFacing.fy = nfy;
+    }
+  }
+  const norm = Math.hypot(_egoFacing.fx, _egoFacing.fy);
+  if (norm > 1e-4) { _egoFacing.fx /= norm; _egoFacing.fy /= norm; }
+  else { _egoFacing.fx = 0; _egoFacing.fy = -1; }
+
+  const facingCamera = (s1State !== 'in_vehicle') && (_egoFacing.fy > 0.22);
+  const facingSide = (s1State !== 'in_vehicle') && !facingCamera && (Math.abs(_egoFacing.fx) > 0.62);
+  return {
+    fx: _egoFacing.fx,
+    fy: _egoFacing.fy,
+    lx, ly, rx,
+    facingCamera,
+    facingSide,
+    mirrorSign: facingCamera ? -1 : 1,
+    badgeZh: facingCamera
+      ? '👤 面向鏡頭(鏡像)'
+      : (facingSide ? (_egoFacing.fx < 0 ? '👤 側向左' : '👤 側向右') : '')
+  };
+}
+
 function drawV3VideoOverlay(d) {
   if (!v3OverlayOn || !cFsdHud || !d || videoHidden || !lite.connected) return;
   const vbox = document.getElementById('vbox');
@@ -3164,34 +4022,36 @@ function drawV3VideoOverlay(d) {
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, bw, bh);
 
-  // 1. Optional translucent Depth & SemSeg blended directly onto live PS5 video
-  if (v3OverlayLayers.depth && ovDepthBmp) {
-    ctx.save();
-    ctx.globalAlpha = 0.24;
-    ctx.drawImage(ovDepthBmp, 0, 0, bw, bh);
-    ctx.restore();
-  }
-  if (v3OverlayLayers.sem && ovSemBmp) {
-    ctx.save();
-    ctx.globalAlpha = 0.22;
-    ctx.drawImage(ovSemBmp, 0, 0, bw, bh);
-    ctx.restore();
+  // 1. Per-pixel Depth Fog Layer (near = 100% original video, deeper/farther = smoothstep solid #071022)
+  const hasDepth = (v3OverlayLayers.depth || v3OverlayLayers.nav) ? _decodeDepthNearness() : false;
+  if (v3OverlayLayers.depth && hasDepth) {
+    _drawDepthFogLayer(ctx, bw, bh);
   }
 
-  // 2. Fused Bearing / Compass / Road-Center / Traj5 / Depth Clearance Arc / Detections
+  // 2. Borderless Vivid Semantic Color Layers + Object Name Labels (protagonist/ego untouched!)
+  if (v3OverlayLayers.sem || v3OverlayLayers.nav) {
+    _drawPixelShapeLayers(ctx, d, bw, bh, hasDepth);
+  }
+
+  // 3. Facing-Aware Bearing / Compass / Perspective Sightline Corridor & Triangle
   if (v3OverlayLayers.nav) {
     const cx = bw * 0.5;
     const lcr = d.depthClearanceLCR || [0.85, 0.85, 0.85];
     const rcx = Math.max(-1, Math.min(1, Number(d.roadCenterX || 0)));
     const navSteer = Math.max(-1, Math.min(1, Number(d.navSteerAux || 0)));
-    const hasGps = !!d.hasGpsAux;
+    const hasGps = !!d.hasGpsAux || !!(d.minimapNav && d.minimapNav.gpsRouteDetected);
+    const mn = d.minimapNav || {};
+    const effNavSteer = (mn.gpsRouteDetected && Number.isFinite(Number(mn.correctedNavSteer)))
+      ? Number(mn.correctedNavSteer) : navSteer;
+    const face = _updateEgoFacing(d);
+    const s1St = String(d.s1State || '');
 
-    // 2a. Top-Center Fused Heading & Compass Bearing Bar
-    const compW = Math.min(340, bw * 0.44);
-    const compY = 14;
-    ctx.fillStyle = 'rgba(7,12,23,0.62)';
-    ctx.strokeStyle = 'rgba(56,189,248,0.45)';
-    ctx.lineWidth = 1;
+    // 3a. Top-Center Fused Heading & Compass Bearing Bar (+ Minimap Arrow + Corrected GPS + Depth LCR)
+    const compW = Math.min(480, bw * 0.62);
+    const compY = 12;
+    ctx.fillStyle = 'rgba(7,12,23,0.74)';
+    ctx.strokeStyle = face.facingCamera ? 'rgba(250,204,21,0.75)' : (mn.depthGpsConflict ? 'rgba(239,68,68,0.75)' : 'rgba(56,189,248,0.45)');
+    ctx.lineWidth = (face.facingCamera || mn.depthGpsConflict) ? 1.4 : 1;
     ctx.beginPath();
     ctx.roundRect(cx - compW / 2, compY, compW, 28, 7);
     ctx.fill(); ctx.stroke();
@@ -3199,21 +4059,23 @@ function drawV3VideoOverlay(d) {
     // Bearing ticks + center reference
     ctx.strokeStyle = 'rgba(148,163,184,0.45)';
     for (let t = -4; t <= 4; t++) {
-      const tx = cx + (t / 4) * (compW * 0.42);
+      const tx = cx + (t / 4) * (compW * 0.30);
       const thh = (t === 0) ? 10 : 5;
       ctx.beginPath(); ctx.moveTo(tx, compY + 26 - thh); ctx.lineTo(tx, compY + 26); ctx.stroke();
     }
     // Road center marker (purple diamond)
     if (d.hasRoad) {
-      const rx = cx + rcx * (compW * 0.42);
+      const rx = cx + rcx * (compW * 0.30);
       ctx.fillStyle = '#c084fc';
       ctx.beginPath();
       ctx.moveTo(rx, compY + 4); ctx.lineTo(rx + 5, compY + 11); ctx.lineTo(rx, compY + 18); ctx.lineTo(rx - 5, compY + 11);
       ctx.closePath(); ctx.fill();
     }
-    // GPS bearing chevron (bright yellow/green arrow)
-    const targetX = cx + (hasGps ? navSteer : rcx) * (compW * 0.42);
-    ctx.fillStyle = hasGps ? '#facc15' : '#22d3ee';
+    // Bearing chevron (mirrored when protagonist faces camera!)
+    const rawTargetSteer = hasGps ? effNavSteer : rcx;
+    const dispTargetSteer = rawTargetSteer * face.mirrorSign;
+    const targetX = cx + Math.max(-1, Math.min(1, dispTargetSteer)) * (compW * 0.30);
+    ctx.fillStyle = face.facingCamera ? '#facc15' : (hasGps ? '#4ade80' : '#22d3ee');
     ctx.beginPath();
     ctx.moveTo(targetX, compY + 24);
     ctx.lineTo(targetX - 6, compY + 13);
@@ -3221,79 +4083,181 @@ function drawV3VideoOverlay(d) {
     ctx.closePath(); ctx.fill();
     ctx.font = 'bold 10px ui-monospace,monospace';
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#e2e8f0';
-    ctx.fillText(hasGps ? `🧭 GPS ${navSteer >= 0 ? '+' : ''}${navSteer.toFixed(2)}` : `🛣️ 路心 ${rcx >= 0 ? '+' : ''}${rcx.toFixed(2)}`, cx - compW / 2 + 8, compY + 17);
+    ctx.fillStyle = face.facingCamera ? '#fde047' : '#e2e8f0';
+    const arrPart = mn.arrowDetected
+      ? `🧭箭頭${Number(mn.arrowHeadingDeg) >= 0 ? '+' : ''}${Math.round(Number(mn.arrowHeadingDeg))}°${face.facingCamera ? '(鏡)' : ''}`
+      : (face.badgeZh || '🧭--');
+    const gpsPart = mn.gpsRouteDetected
+      ? ` 🗺️修${Number(mn.correctedTurnDeg) >= 0 ? '+' : ''}${Math.round(Number(mn.correctedTurnDeg))}°`
+      : (hasGps ? ` GPS${effNavSteer >= 0 ? '+' : ''}${effNavSteer.toFixed(2)}` : ` 路心${rcx >= 0 ? '+' : ''}${rcx.toFixed(2)}`);
+    ctx.fillText(arrPart + gpsPart, cx - compW / 2 + 8, compY + 17);
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#7dd3fc';
+    ctx.fillStyle = mn.depthGpsConflict ? '#f87171' : '#7dd3fc';
     ctx.fillText(`L${Math.round(lcr[0]*100)} C${Math.round(lcr[1]*100)} R${Math.round(lcr[2]*100)}%`, cx + compW / 2 - 8, compY + 17);
 
-    // 2b. Bottom-Center 3-Sector Depth Clearance Fan + Perspective Traj5 Path
-    const egoY = bh * 0.92;
-    const fanR = Math.min(130, bh * 0.28);
-    const zones = [
-      { a0: Math.PI * 1.15, a1: Math.PI * 1.38, v: Number(lcr[0] ?? 0.85), lbl: 'L' },
-      { a0: Math.PI * 1.39, a1: Math.PI * 1.61, v: Number(lcr[1] ?? 0.85), lbl: 'C' },
-      { a0: Math.PI * 1.62, a1: Math.PI * 1.85, v: Number(lcr[2] ?? 0.85), lbl: 'R' }
-    ];
-    zones.forEach(z => {
-      const r = Math.max(24, fanR * Math.max(0.18, Math.min(1, z.v)));
-      ctx.beginPath();
-      ctx.moveTo(cx, egoY);
-      ctx.arc(cx, egoY, r, z.a0, z.a1);
-      ctx.closePath();
-      ctx.fillStyle = z.v < 0.35 ? 'rgba(239,68,68,0.28)' : (z.v < 0.65 ? 'rgba(245,158,11,0.20)' : 'rgba(34,197,94,0.16)');
-      ctx.fill();
-      ctx.strokeStyle = clrBarColor(z.v);
-      ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.arc(cx, egoY, r, z.a0, z.a1); ctx.stroke();
-    });
-
-    // Perspective Traj5 path projected forward on road
+    // 3b. Facing-Aware Classic Perspective Sightline Corridor (twin rails + sightline triangle)
+    const minClr = Math.min(Number(lcr[0] ?? 0.85), Number(lcr[1] ?? 0.85), Number(lcr[2] ?? 0.85));
+    const centerClr = Number(lcr[1] ?? 0.85);
+    const riskVal = Number(d.riskProbCal || 0);
     const traj = Array.isArray(d.traj5) ? d.traj5 : [];
-    if (traj.length >= 2) {
-      ctx.strokeStyle = 'rgba(34,211,238,0.92)';
-      ctx.lineWidth = 3.2;
-      ctx.beginPath();
-      ctx.moveTo(cx, egoY);
-      traj.forEach((pt, idx) => {
-        const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
-        const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
-        const tFrac = Math.max(0.1, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length)));
-        const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * bw * 0.30;
-        const py = egoY - tFrac * bh * 0.38;
-        ctx.lineTo(px, py);
-      });
-      ctx.stroke();
-      traj.forEach((pt, idx) => {
-        const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
-        const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
-        const tFrac = Math.max(0.1, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length)));
-        const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * bw * 0.30;
-        const py = egoY - tFrac * bh * 0.38;
-        ctx.fillStyle = idx === traj.length - 1 ? '#4ade80' : '#67e8f9';
-        ctx.beginPath(); ctx.arc(px, py, idx === traj.length - 1 ? 5 : 3.2, 0, Math.PI * 2); ctx.fill();
-      });
+    const trajAim = traj.length ? Math.max(-0.85, Math.min(0.85, Number((traj[traj.length - 1] || [])[0] || 0))) : 0;
+    const egoIntendedSteer = hasGps ? effNavSteer : (d.hasRoad ? rcx * 0.80 : trajAim * 0.70);
+
+    // Anchor at protagonist's feet when on-foot (if ego detection present)
+    const egoDet = (s1St !== 'in_vehicle' && Array.isArray(d.detections))
+      ? d.detections.find(det => _isDetEgo(det, s1St))
+      : null;
+    const anchorX = egoDet ? Math.max(bw * 0.28, Math.min(bw * 0.72, Number(egoDet.cx || 0.5) * bw)) : cx;
+    const anchorY = egoDet ? Math.max(bh * 0.62, Math.min(bh * 0.94, (Number(egoDet.cy || 0.65) + Number(egoDet.h || 0.35) * 0.42) * bh)) : (bh * 0.95);
+
+    const isRed = riskVal > 0.60 || centerClr < 0.25 || !!d.safetyBrakeActive;
+    const isOrg = !isRed && (riskVal > 0.35 || centerClr < 0.45 || minClr < 0.28);
+    const railRgb = isRed ? '239,68,68' : (isOrg ? '249,115,22' : '34,225,155');
+    const railHex = isRed ? '#ef4444' : (isOrg ? '#f97316' : '#22e19b');
+
+    const steps = 10;
+    const leftPts = [], rightPts = [], midPts = [];
+    let gradY0 = bh * 0.56, gradY1 = bh * 0.96;
+
+    if (face.facingCamera) {
+      // Protagonist facing TOWARD camera:
+      // Ego-left (-steer) mirrors to SCREEN RIGHT (+x), ego-right (+steer) mirrors to SCREEN LEFT (-x)!
+      // Corridor projects outward from protagonist's feet toward foreground, widening in 3D perspective.
+      const stickActive = Math.hypot(face.lx, face.ly) >= 0.14;
+      const mirroredEgoSteer = -egoIntendedSteer; // Character wants LEFT -> mask sweeps RIGHT!
+      const screenBias = Math.max(-0.92, Math.min(0.92,
+        stickActive ? (face.lx * 0.55 + mirroredEgoSteer * 0.45) : (mirroredEgoSteer * 0.85 + face.fx * 0.35)
+      ));
+      const yStart = Math.max(bh * 0.60, Math.min(bh * 0.76, anchorY - bh * 0.08));
+      const yEnd = bh * 0.97;
+      const halfNearBody = bw * 0.055;
+      const halfCamFront = bw * 0.21;
+      gradY0 = yStart; gradY1 = yEnd;
+
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps; // 0 = at protagonist, 1 = extending outward toward camera
+        const y = yStart + (yEnd - yStart) * t;
+        const halfW = halfNearBody * (1 - t) + halfCamFront * Math.pow(t, 0.92);
+        const curveX = anchorX + screenBias * bw * 0.26 * (t * t);
+        midPts.push({ x: curveX, y });
+        leftPts.push({ x: curveX - halfW, y });
+        rightPts.push({ x: curveX + halfW, y });
+      }
+    } else if (face.facingSide) {
+      // Protagonist facing sideways (left or right across screen): sweep corridor smoothly laterally
+      const sideSign = face.fx >= 0 ? 1 : -1;
+      const xStart = anchorX;
+      const xEnd = Math.max(bw * 0.10, Math.min(bw * 0.90, anchorX + sideSign * bw * 0.30));
+      const yStart = Math.min(bh * 0.92, anchorY);
+      const yEnd = Math.max(bh * 0.58, yStart - bh * 0.16 + face.fy * bh * 0.10);
+      gradY0 = Math.min(yStart, yEnd); gradY1 = Math.max(yStart, yEnd);
+
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const mx = xStart + (xEnd - xStart) * t;
+        const my = yStart + (yEnd - yStart) * t;
+        const halfH = bh * (0.095 * (1 - t) + 0.032 * t);
+        midPts.push({ x: mx, y: my });
+        leftPts.push({ x: mx, y: my - halfH });
+        rightPts.push({ x: mx, y: my + halfH });
+      }
+    } else {
+      // Normal forward view (facing away from camera): classic converging rails into horizon
+      const aimBias = Math.max(-0.85, Math.min(0.85, egoIntendedSteer + face.fx * 0.25));
+      const yBot = bh * 0.96;
+      const yTop = bh * 0.56;
+      const halfBot = bw * 0.23;
+      const halfTop = bw * 0.048;
+      gradY0 = yTop; gradY1 = yBot;
+
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps; // 0 = bottom (near), 1 = horizon (far)
+        const y = yBot + (yTop - yBot) * t;
+        const halfW = halfBot * Math.pow(1 - t, 1.15) + halfTop * t;
+        const curveX = cx + aimBias * bw * 0.24 * (t * t);
+        midPts.push({ x: curveX, y });
+        leftPts.push({ x: curveX - halfW, y });
+        rightPts.push({ x: curveX + halfW, y });
+      }
     }
 
-    // 2c. Detected Object Bounding Boxes on Live Game Video
-    const dets = Array.isArray(d.detections) ? d.detections : [];
-    dets.forEach(det => {
-      const dw = Math.max(24, Number(det.w || 0.08) * bw);
-      const dh = Math.max(20, Number(det.h || 0.08) * bh);
-      const bx = Number(det.cx || 0.5) * bw - dw / 2;
-      const by = Number(det.cy || 0.5) * bh - dh / 2;
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(bx, by, dw, dh);
-      ctx.fillStyle = 'rgba(7,12,23,0.75)';
-      ctx.fillRect(bx, Math.max(0, by - 15), Math.min(110, Math.max(58, dw)), 15);
-      ctx.fillStyle = '#fde047';
-      ctx.font = 'bold 10px ui-monospace,monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(`${String(det.label || 'obj').slice(0, 6)} ${Math.round((det.conf || 0) * 100)}%`, bx + 3, Math.max(11, by - 4));
-    });
+    // Translucent perspective corridor ribbon
+    ctx.beginPath();
+    ctx.moveTo(leftPts[0].x, leftPts[0].y);
+    for (let i = 1; i <= steps; i++) ctx.lineTo(leftPts[i].x, leftPts[i].y);
+    for (let i = steps; i >= 0; i--) ctx.lineTo(rightPts[i].x, rightPts[i].y);
+    ctx.closePath();
+    const corrGrad = ctx.createLinearGradient(0, gradY0, 0, gradY1);
+    corrGrad.addColorStop(0, `rgba(${railRgb},0.06)`);
+    corrGrad.addColorStop(0.55, `rgba(${railRgb},0.15)`);
+    corrGrad.addColorStop(1, `rgba(${railRgb},0.26)`);
+    ctx.fillStyle = corrGrad;
+    ctx.fill();
 
-    // 2d. Bottom-Left Compact V3.3 Telemetry Strip
+    // Subtle perspective depth rungs
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+    ctx.lineWidth = 1;
+    for (let i = 2; i < steps; i += 2) {
+      ctx.beginPath();
+      ctx.moveTo(leftPts[i].x, leftPts[i].y);
+      ctx.lineTo(rightPts[i].x, rightPts[i].y);
+      ctx.stroke();
+    }
+
+    // Twin converging perspective rails (left + right)
+    const drawRail = (pts) => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i <= steps; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.strokeStyle = `rgba(${railRgb},0.35)`;
+      ctx.lineWidth = 6.5;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.strokeStyle = railHex;
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+    };
+    drawRail(leftPts);
+    drawRail(rightPts);
+
+    // Center dashed sightline axis
+    ctx.save();
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath();
+    ctx.moveTo(midPts[0].x, midPts[0].y);
+    for (let i = 1; i <= steps; i++) ctx.lineTo(midPts[i].x, midPts[i].y);
+    ctx.strokeStyle = 'rgba(255,255,255,0.42)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
+
+    // Forward Sightline Extension Triangle pointing in protagonist's true heading!
+    const pTip = midPts[steps];
+    const pPrev = midPts[steps - 2];
+    const ang = Math.atan2(pTip.y - pPrev.y, pTip.x - pPrev.x);
+    const triLen = 18;
+    const triHalf = 11;
+    const tipX = pTip.x + Math.cos(ang) * triLen;
+    const tipY = pTip.y + Math.sin(ang) * triLen;
+    const baseLX = pTip.x + Math.cos(ang + Math.PI * 0.5) * triHalf;
+    const baseLY = pTip.y + Math.sin(ang + Math.PI * 0.5) * triHalf;
+    const baseRX = pTip.x + Math.cos(ang - Math.PI * 0.5) * triHalf;
+    const baseRY = pTip.y + Math.sin(ang - Math.PI * 0.5) * triHalf;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(baseLX, baseLY);
+    ctx.lineTo(baseRX, baseRY);
+    ctx.closePath();
+    ctx.fillStyle = (face.facingCamera || hasGps) ? 'rgba(250,204,21,0.90)' : `rgba(${railRgb},0.85)`;
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
+
+    // 3c. Bottom-Left Compact V3.3 Telemetry Strip
     const spd = Number(d.egoSpeed || 0);
     const risk = Math.round(Number(d.riskProbCal || 0) * 100);
     const hudTxt = `${d.s1StateZh || '-'} | 🏎️ ${spd.toFixed(2)} | ⚠️ Risk ${risk}% | FSM: ${d.fsmOverride || 'IDLE'}`;
@@ -3587,28 +4551,27 @@ function drawModelTrajCanvas(d) {
     ctx.setLineDash([]);
   }
 
-  // V3 5-Step Predicted Trajectory (Traj5)
+  // V3 5-Step Predicted Trajectory (Traj5: pt[0] in [-1,1] horiz, pt[1] in [+0.75 bottom -> -0.35 horizon])
   const traj = Array.isArray(d.traj5) ? d.traj5 : [];
   if (traj.length >= 2) {
     ctx.strokeStyle = '#22d3ee';
     ctx.lineWidth = 2.6;
     ctx.beginPath();
     ctx.moveTo(cx, egoY);
-    traj.forEach((pt, idx) => {
-      const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
-      const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
-      const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * rw * 0.42;
-      const py = egoY - Math.max(0.08, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length))) * maxR * 0.90;
-      ctx.lineTo(px, py);
+    const rPts = traj.map((pt, idx) => {
+      const u = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
+      const v = Array.isArray(pt) ? Number(pt[1] || (0.6 - idx * 0.14)) : (0.6 - idx * 0.14);
+      const fwd = Math.max(0.08, Math.min(1.0, (0.78 - v) / 1.12));
+      return {
+        x: cx + Math.max(-0.9, Math.min(0.9, u)) * rw * 0.42,
+        y: egoY - fwd * maxR * 0.90
+      };
     });
+    rPts.forEach(p => ctx.lineTo(p.x, p.y));
     ctx.stroke();
-    traj.forEach((pt, idx) => {
-      const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
-      const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
-      const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * rw * 0.42;
-      const py = egoY - Math.max(0.08, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length))) * maxR * 0.90;
-      ctx.fillStyle = idx === traj.length - 1 ? '#4ade80' : '#67e8f9';
-      ctx.beginPath(); ctx.arc(px, py, idx === traj.length - 1 ? 4 : 2.8, 0, Math.PI * 2); ctx.fill();
+    rPts.forEach((p, idx) => {
+      ctx.fillStyle = idx === rPts.length - 1 ? '#4ade80' : '#67e8f9';
+      ctx.beginPath(); ctx.arc(p.x, p.y, idx === rPts.length - 1 ? 4 : 2.8, 0, Math.PI * 2); ctx.fill();
     });
   } else {
     // Steer arrow fallback from rawAct.lx
@@ -3622,19 +4585,22 @@ function drawModelTrajCanvas(d) {
     ctx.stroke();
   }
 
-  // Detected Objects (projected into radar space)
+  // Detected External Objects (exclude third-person protagonist / chase-cam ego vehicle from radar!)
   const dets = Array.isArray(d.detections) ? d.detections : [];
+  const s1St = String(d.s1State || '');
   dets.forEach(det => {
+    if (_isDetEgo(det, s1St)) return;
+    const meta = _DET_ZH[String(det.label || '').toLowerCase()] || { name: String(det.label || '物'), hex: '#38bdf8' };
     const px = Math.max(14, Math.min(rw - 14, Number(det.cx || 0.5) * rw));
     const py = Math.max(14, Math.min(egoY - 12, Number(det.cy || 0.5) * egoY));
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillRect(px - 5, py - 4, 10, 8);
+    ctx.fillStyle = meta.hex;
+    ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
-    ctx.strokeRect(px - 5, py - 4, 10, 8);
+    ctx.stroke();
     ctx.fillStyle = '#fde047';
     ctx.font = 'bold 9px ui-monospace,monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(`${String(det.label || 'car').slice(0, 5)} ${Math.round((det.conf || 0) * 100)}%`, px, py - 6);
+    ctx.fillText(`${meta.name} ${Math.round((det.conf || 0) * 100)}%`, px, py - 8);
   });
 
   // Ego triangle
@@ -3765,18 +4731,27 @@ function renderV22Models(d) {
   const sf = document.getElementById('mSafetyFlags');
   if (sf) {
     const flags = [];
+    const mf = d.minimalFSM || {};
+    const gf = mf.guardFlags || {};
     if (d.safetyBrakeActive) flags.push('<span class="pill" style="background:#7f1d1d;color:#fecaca;">🚨 安全急煞</span>');
     if (d.lowConfCaution) flags.push('<span class="pill" style="background:#78350f;color:#fde68a;">⚠️ 低信心減速</span>');
-    if (d.ruleLoopBreaker && d.ruleLoopBreaker.active) flags.push(`<span class="pill" style="background:#581c87;color:#e9d5ff;">🔁 破迴圈 (${esc(d.lastBrokenRule||'')})</span>`);
+    if (mf.emergencyStop) flags.push(`<span class="pill" style="background:#7f1d1d;color:#fecaca;">🛑 GF急停 (${esc(mf.stopReason || 'STOP')})</span>`);
+    if (gf.k3NeedsHotwire) flags.push('<span class="pill" style="background:#78350f;color:#fde68a;">🔑 K3 需點火</span>');
+    if (gf.actionMaskStage && gf.actionMaskStage !== 'none') {
+      flags.push(`<span class="pill" style="background:#083344;color:#a5f3fc;border:1px solid #22d3ee;">🛡️ K6:${esc(gf.actionMaskStage)}</span>`);
+    }
     const sfHtml = flags.join('');
     if (sf.dataset.h !== sfHtml) { sf.dataset.h = sfHtml; sf.innerHTML = sfHtml; }
   }
   const ex = document.getElementById('mExplainZh');
   if (ex) ex.textContent = d.explanationZh || 'V3 世界模型待命中';
 
-  // Keep zero-leak Depth & SemSeg canvas loops active ONLY when row1 is expanded OR overlay needs them
+  renderTab1SfCockpit(d);
+  renderXpuLiveStrip(lastXpuData);
+
+  // Keep zero-leak Depth & SemSeg canvas loops active when row1 is expanded OR overlay needs them (including nav pixel contours!)
   v22PreviewsReady = !!(d.hasDepthPreview || d.hasSemSegPreview);
-  if (v22PreviewsReady && (!percRow1Collapsed || (v3OverlayOn && (v3OverlayLayers.depth || v3OverlayLayers.sem)))) {
+  if (v22PreviewsReady && (!percRow1Collapsed || (v3OverlayOn && (v3OverlayLayers.depth || v3OverlayLayers.sem || v3OverlayLayers.nav)))) {
     startV22ImgLoops();
   }
 }
@@ -3789,7 +4764,10 @@ const V22_IMG_TARGET_MS = 90; // ~11 FPS zero-leak fetch+ImageBitmap loop (zero 
 function shouldRunV22Canvas(overlaySlot) {
   if (document.hidden || h264PausedByOcclusion || !v22PreviewsReady) return false;
   const needCard = (curTab === 'models' && !percRow1Collapsed);
-  const needOverlay = (v3OverlayOn && !videoHidden && ((overlaySlot === 'depth' && v3OverlayLayers.depth) || (overlaySlot === 'sem' && v3OverlayLayers.sem)));
+  const needOverlay = (v3OverlayOn && !videoHidden && (
+    (overlaySlot === 'depth' && (v3OverlayLayers.depth || v3OverlayLayers.nav))
+    || (overlaySlot === 'sem' && (v3OverlayLayers.sem || v3OverlayLayers.nav))
+  ));
   return needCard || needOverlay;
 }
 
@@ -4877,6 +5855,7 @@ async function pollLite() {
     }
     if (lite.enginePreset !== 'local-world-model-v2') renderActionChain(lite.actionChain);
     syncLivePad(lite.pad);
+    renderXpuLiveStrip(lastXpuData);
     syncVideo();
     syncModelsPoll();
     updateFsdButton();
@@ -4884,9 +5863,556 @@ async function pollLite() {
   } catch (_) {}
 }
 
+async function loadWebFsmOverrides() {
+  try {
+    const r = await fetch('/api/v3/fsm/overrides', { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    webFsmOverrides = (j && j.overrides && typeof j.overrides === 'object') ? j.overrides : j;
+    syncTakeoverButtonsUI();
+  } catch (_) {}
+}
+
+function syncTakeoverButtonsUI() {
+  const np = (webFsmOverrides && webFsmOverrides.nodeParams) || {};
+  const drv = np.opt_a_toggle_shield || np.opt_a_driving_shield || {};
+  const actTh = Number(drv.takeoverActConf ?? 0.80);
+  const oodTh = Number(drv.takeoverOodConf ?? 0.78);
+  const is100 = actTh >= 1.005;
+  const is0 = actTh <= 0.005 && oodTh <= 0.005;
+  const is80 = !is100 && !is0;
+
+  const b100 = document.getElementById('btnSfPreset100');
+  const b80 = document.getElementById('btnSfPreset80');
+  const b0 = document.getElementById('btnSfPreset0');
+  const badge = document.getElementById('sfTakeoverBadge');
+  if (b100) b100.classList.toggle('on', is100);
+  if (b80) b80.classList.toggle('on', is80);
+  if (b0) b0.classList.toggle('on', is0);
+  if (badge) {
+    badge.textContent = is100
+      ? '🚀 100% SF 走廊接管 (1.01)'
+      : (is0 ? '🧠 純神經網路 (0.00)' : `⚖️ 低信心接管 (<${actTh.toFixed(2)})`);
+  }
+}
+
+async function applyWebTakeoverPreset(mode) {
+  if (!webFsmOverrides || typeof webFsmOverrides !== 'object') {
+    await loadWebFsmOverrides();
+  }
+  const base = (webFsmOverrides && typeof webFsmOverrides === 'object')
+    ? JSON.parse(JSON.stringify(webFsmOverrides))
+    : { version: 1, nodeParams: {}, stageMasks: {}, customConditions: [] };
+  if (!base.nodeParams) base.nodeParams = {};
+  for (const sk of ['opt_a_toggle_shield', 'opt_a_driving_shield']) {
+    if (!base.nodeParams[sk]) base.nodeParams[sk] = {};
+    if (mode === 'sf100') {
+      base.nodeParams[sk].takeoverActConf = 1.01;
+      base.nodeParams[sk].takeoverOodConf = 0.78;
+    } else if (mode === 'purenn') {
+      base.nodeParams[sk].takeoverActConf = 0.00;
+      base.nodeParams[sk].takeoverOodConf = 0.00;
+    } else {
+      base.nodeParams[sk].takeoverActConf = 0.80;
+      base.nodeParams[sk].takeoverOodConf = 0.78;
+    }
+  }
+  try {
+    const r = await fetch('/api/v3/fsm/overrides', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(base)
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok !== false) {
+      webFsmOverrides = (j && j.overrides) ? j.overrides : base;
+      syncTakeoverButtonsUI();
+    }
+  } catch (_) {}
+}
+
+function renderTab1SfCockpit(d) {
+  if (!d) return;
+  const mf = d.minimalFSM || {};
+  const gf = mf.guardFlags || {};
+  const counts = (mf.callCounts && typeof mf.callCounts === 'object') ? mf.callCounts : {};
+  const transitions = Array.isArray(mf.recentTransitions) ? mf.recentTransitions : [];
+  let stack = Array.isArray(mf.activeCallStack) ? mf.activeCallStack.slice() : [];
+  if (!stack.length && mf.active && mf.entrySkill) stack = [mf.entrySkill];
+
+  // 1. Active Call Stack breadcrumb with ↺ LOOP & ×N counts
+  const stackEl = document.getElementById('sfStackRow');
+  if (stackEl) {
+    let sHtml = '';
+    if (stack.length) {
+      sHtml = stack.map((sk, idx) => {
+        const isLeaf = idx === stack.length - 1;
+        const loopSym = WEB_LOOPING_SFS.has(sk) ? ' ↺' : '';
+        const cnt = Number(counts[sk] || 0);
+        const cntTxt = cnt > 0 ? `<span style="opacity:.85;font-size:9.5px;">×${cnt}</span>` : '';
+        return `${idx > 0 ? '<span class="mono" style="color:#38bdf8;font-weight:900;">──►</span>' : ''}`
+          + `<span class="sf-stack-chip ${isLeaf ? 'leaf' : ''}">${esc(sk)}${loopSym}${cntTxt}</span>`;
+      }).join('');
+      if (mf.lastTag) {
+        sHtml += `<span class="pill mono" style="margin-left:auto;padding:1px 7px;font-size:10px;background:#0c4a6e;color:#e0f2fe;">tag: ${esc(mf.lastTag)}</span>`;
+      }
+    } else {
+      sHtml = `<span class="mono" style="color:#94a3b8;font-size:10.5px;">⚪ Minimal FSM 待機 (${esc(mf.entrySkill || 'main_loop')}) · 點「▶ 開始 AI」自動啟動 main_loop ↺</span>`;
+    }
+    if (stackEl.dataset.h !== sHtml) { stackEl.dataset.h = sHtml; stackEl.innerHTML = sHtml; }
+  }
+
+  // 2. K6 Stage Action Mask live allowed keys
+  const k6El = document.getElementById('sfK6Row');
+  if (k6El) {
+    const stName = String(gf.actionMaskStage || (d.s1State === 'in_vehicle' ? 'driving' : 'on_foot'));
+    const ovMasks = (webFsmOverrides && webFsmOverrides.stageMasks) || {};
+    const ovSpec = ovMasks[stName];
+    const fbSpec = WEB_K6_STAGE_MASKS[stName] || { allowAxes: [], allowButtons: [] };
+    const allowList = ovSpec
+      ? [...(ovSpec.allowAxes || []).map(a => String(a).toUpperCase()), ...(ovSpec.allowButtons || [])]
+      : [...fbSpec.allowAxes, ...fbSpec.allowButtons];
+    const blockedCnt = Number(gf.actionMaskBlockedCount || 0);
+    const pillsHtml = allowList.length
+      ? allowList.map(k => `<span class="sf-k6-pill">✓ ${esc(k)}</span>`).join('')
+      : '<span class="mono" style="color:#94a3b8;font-size:10px;">(全屏蔽/中立)</span>';
+    const k6Html = `<span class="mono" style="color:#22d3ee;font-weight:900;font-size:10.5px;">🛡️ K6 [${esc(stName)}]：</span>`
+      + pillsHtml
+      + `<span class="mono" style="margin-left:auto;font-size:10px;color:${blockedCnt > 0 ? '#fbbf24' : '#64748b'};">攔截 ${blockedCnt}</span>`;
+    if (k6El.dataset.h !== k6Html) { k6El.dataset.h = k6Html; k6El.innerHTML = k6Html; }
+  }
+
+  // 3. Latest CALL / RETURN / LOOP transition event
+  const trEl = document.getElementById('sfTransMini');
+  if (trEl) {
+    if (transitions.length) {
+      const lastTr = transitions[transitions.length - 1];
+      const tp = String(lastTr.type || 'call').toLowerCase();
+      const sym = tp === 'return' ? '◄── RETURN' : (tp === 'loop' ? '↺ LOOP' : 'CALL ──►');
+      const col = tp === 'return' ? '#34d399' : (tp === 'loop' ? '#c084fc' : '#38bdf8');
+      const rsn = lastTr.reason ? ` {${esc(lastTr.reason)}}` : '';
+      const trHtml = `<span style="color:${col};font-weight:800;">${sym}</span>`
+        + `<span>${esc(lastTr.from || '')} → ${esc(lastTr.to || '')}${rsn}</span>`
+        + `<span style="margin-left:auto;color:#64748b;">step #${esc(lastTr.step ?? mf.stepCount ?? 0)}</span>`;
+      if (trEl.dataset.h !== trHtml) { trEl.dataset.h = trHtml; trEl.innerHTML = trHtml; }
+    }
+  }
+
+  // 4. 9-Bin 3-in-1 Driving Corridor Bar (corridorDepth9 + corridorRoad9 + minimapNavSteer)
+  const depth9 = Array.isArray(d.corridorDepth9) && d.corridorDepth9.length === 9
+    ? d.corridorDepth9
+    : [0.8, 0.8, 0.8, 0.85, 0.85, 0.85, 0.8, 0.8, 0.8];
+  const road9 = Array.isArray(d.corridorRoad9) && d.corridorRoad9.length === 9
+    ? d.corridorRoad9
+    : [0.3, 0.45, 0.6, 0.75, 0.8, 0.75, 0.6, 0.45, 0.3];
+  const np = (webFsmOverrides && webFsmOverrides.nodeParams && webFsmOverrides.nodeParams.opt_a_toggle_shield) || {};
+  const minClr = Number(np.minBinClearance ?? 0.35);
+
+  const thrEl = document.getElementById('sfCorrThr');
+  if (thrEl) thrEl.style.bottom = `${Math.max(4, Math.min(95, minClr * 100)).toFixed(1)}%`;
+
+  const mmConf = Number(d.minimapGpsConf || 0);
+  const hasMm = mmConf >= 0.35;
+  const hasAux = !!(d.gpsDetected || d.hasGpsAux);
+  const gpsVal = hasMm ? Number(d.minimapNavSteer || 0) : (hasAux ? Number(d.navSteerAux || 0) : null);
+  const pinEl = document.getElementById('sfCorrGpsPin');
+  if (pinEl) {
+    const pct = gpsVal !== null ? Math.max(6, Math.min(94, (gpsVal + 1) * 50)) : 50;
+    pinEl.style.left = `${pct.toFixed(1)}%`;
+    pinEl.style.color = hasMm ? '#c084fc' : (hasAux ? '#38bdf8' : '#64748b');
+    pinEl.textContent = hasMm
+      ? `▼ 紫線GPS ${gpsVal >= 0 ? '+' : ''}${gpsVal.toFixed(2)} (${Math.round(mmConf * 100)}%)`
+      : (hasAux ? `▼ AuxGPS ${gpsVal >= 0 ? '+' : ''}${gpsVal.toFixed(2)}` : '· 無 GPS 路線');
+  }
+
+  const metaEl = document.getElementById('sfCorrMeta');
+  if (metaEl) {
+    const rFrac = Math.round(Number(d.roadFrac || 0) * 100);
+    const rCx = Number(d.roadCenterX || 0);
+    metaEl.textContent = `路面 ${rFrac}% • 路心 ${rCx >= 0 ? '+' : ''}${rCx.toFixed(2)}`;
+  }
+
+  const binsEl = document.getElementById('sfCorrBins');
+  if (binsEl) {
+    const colsHtml = `<div class="corr9-thr" id="sfCorrThr" style="bottom:${Math.max(4, Math.min(95, minClr * 100)).toFixed(1)}%;"></div>`
+      + depth9.map((dv, idx) => {
+          const dClamped = Math.max(0, Math.min(1, Number(dv) || 0));
+          const rClamped = Math.max(0, Math.min(1, Number(road9[idx]) || 0));
+          const dCol = dClamped >= minClr ? '#34d399' : '#f87171';
+          return `<div class="corr9-col" title="Bin ${idx + 1}/9: 深度=${dClamped.toFixed(2)} / 道路=${rClamped.toFixed(2)}">`
+            + `<div class="corr9-d" style="height:${(dClamped * 100).toFixed(0)}%;background:${dCol};"></div>`
+            + `<div class="corr9-r" style="height:${(rClamped * 100).toFixed(0)}%;"></div>`
+            + `</div>`;
+        }).join('');
+    if (binsEl.dataset.h !== colsHtml) { binsEl.dataset.h = colsHtml; binsEl.innerHTML = colsHtml; }
+  }
+}
+
+/* ---------- Tab 2: Spacious Full-Size Live Vector SF/GF Call Graph (LOOP + CALL ──► + ◄── RETURN) ---------- */
+const WCG_W = 1860;
+const WCG_H = 1260;
+const WCG_LAYOUT = {
+  obs_input:               { x: 690, y: 56,  w: 480, h: 66 },
+  main_loop:               { x: 730, y: 184, w: 400, h: 78 },
+  steal_and_sell_car:      { x: 730, y: 338, w: 400, h: 80 },
+  steal_car:               { x: 130, y: 528, w: 340, h: 82 },
+  opt_a_toggle_shield:     { x: 745, y: 528, w: 370, h: 82 },
+  opt_a_driving_shield:    { x: 1370,y: 528, w: 360, h: 82 },
+  qte_lockpick:            { x: 52,  y: 732, w: 236, h: 82 },
+  k3_hotwire:              { x: 304, y: 732, w: 236, h: 82 },
+  set_paynspray_waypoint:  { x: 556, y: 732, w: 252, h: 82 },
+  sell_car_menu:           { x: 824, y: 732, w: 232, h: 82 },
+  switch_seat:             { x: 1072,y: 732, w: 234, h: 82 },
+  qte_mash_square:         { x: 1322,y: 732, w: 234, h: 82 },
+  qte_prompt_guard:        { x: 1572,y: 732, w: 236, h: 82 },
+  gf_k2:                   { x: 76,  y: 954, w: 324, h: 90 },
+  gf_k3:                   { x: 418, y: 954, w: 324, h: 90 },
+  gf_k4:                   { x: 760, y: 954, w: 324, h: 90 },
+  gf_k5:                   { x: 1102,y: 954, w: 324, h: 90 },
+  gf_k6:                   { x: 1444,y: 954, w: 324, h: 90 },
+  dualsense_output:        { x: 690, y: 1152,w: 480, h: 68 }
+};
+
+let wcgVb = { x: 0, y: 0, w: WCG_W, h: WCG_H };
+let wcgDragging = false, wcgDragOrigin = { x: 0, y: 0, vbx: 0, vby: 0 };
+
+function wcgUpdateViewBox() {
+  const svg = document.getElementById('webCallGraphSvg');
+  if (svg) svg.setAttribute('viewBox', `${wcgVb.x} ${wcgVb.y} ${wcgVb.w} ${wcgVb.h}`);
+}
+
+function wcgSetZoom(mode) {
+  document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.toggle('on', b.dataset.wz === String(mode)));
+  if (mode === 'fit' || mode === '100') {
+    wcgVb = { x: 0, y: 0, w: WCG_W, h: WCG_H };
+    wcgUpdateViewBox();
+    return;
+  }
+  const pct = Number(mode) || 100;
+  const scale = 100 / pct;
+  const nw = Math.round(WCG_W * scale), nh = Math.round(WCG_H * scale);
+  let fx = WCG_W / 2, fy = WCG_H * 0.44;
+  if (webSelectedCgNodeId && WCG_LAYOUT[webSelectedCgNodeId]) {
+    const p = WCG_LAYOUT[webSelectedCgNodeId];
+    fx = p.x + p.w / 2; fy = p.y + p.h / 2;
+  } else if (lastFsmLampsData && lastFsmLampsData.minimalFSM && Array.isArray(lastFsmLampsData.minimalFSM.activeCallStack) && lastFsmLampsData.minimalFSM.activeCallStack.length) {
+    const leaf = lastFsmLampsData.minimalFSM.activeCallStack[lastFsmLampsData.minimalFSM.activeCallStack.length - 1];
+    if (WCG_LAYOUT[leaf]) { fx = WCG_LAYOUT[leaf].x + WCG_LAYOUT[leaf].w / 2; fy = WCG_LAYOUT[leaf].y + WCG_LAYOUT[leaf].h / 2; }
+  }
+  wcgVb = {
+    x: Math.max(-100, Math.min(WCG_W - nw + 100, fx - nw / 2)),
+    y: Math.max(-60, Math.min(WCG_H - nh + 80, fy - nh / 2)),
+    w: nw, h: nh
+  };
+  wcgUpdateViewBox();
+}
+
+function wcgZoomBy(factor) {
+  const cx = wcgVb.x + wcgVb.w / 2, cy = wcgVb.y + wcgVb.h / 2;
+  const nw = Math.min(2800, Math.max(580, wcgVb.w * factor));
+  const nh = Math.min(2100, Math.max(400, wcgVb.h * factor));
+  wcgVb = { x: cx - nw / 2, y: cy - nh / 2, w: nw, h: nh };
+  document.querySelectorAll('.wcg-zbtn[data-wz]').forEach(b => b.classList.remove('on'));
+  wcgUpdateViewBox();
+}
+
+function toggleWebCgFullscreen() {
+  const sec = document.getElementById('webCgSection');
+  const btn = document.getElementById('btnWebCgFullscreen');
+  if (!sec) return;
+  const isFs = sec.classList.toggle('fullscreen-overlay');
+  if (btn) btn.textContent = isFs ? '✕ 退出全螢幕 (ESC)' : '⛶ 全螢幕放大 Call Graph';
+}
+
+(function bindWebCgPanZoom() {
+  const wrap = document.getElementById('webCgSvgWrap');
+  if (!wrap) return;
+  wrap.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    wcgZoomBy(ev.deltaY > 0 ? 1.12 : 0.89);
+  }, { passive: false });
+  wrap.addEventListener('mousedown', (ev) => {
+    if (ev.target.closest('.wcg-node')) return;
+    wcgDragging = true;
+    wrap.classList.add('dragging');
+    wcgDragOrigin = { x: ev.clientX, y: ev.clientY, vbx: wcgVb.x, vby: wcgVb.y };
+  });
+  window.addEventListener('mousemove', (ev) => {
+    if (!wcgDragging) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 20) return;
+    const dx = (ev.clientX - wcgDragOrigin.x) * (wcgVb.w / rect.width);
+    const dy = (ev.clientY - wcgDragOrigin.y) * (wcgVb.h / rect.height);
+    wcgVb.x = wcgDragOrigin.vbx - dx;
+    wcgVb.y = wcgDragOrigin.vby - dy;
+    wcgUpdateViewBox();
+  });
+  window.addEventListener('mouseup', () => {
+    if (wcgDragging) { wcgDragging = false; wrap.classList.remove('dragging'); }
+  });
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      const sec = document.getElementById('webCgSection');
+      if (sec && sec.classList.contains('fullscreen-overlay')) toggleWebCgFullscreen();
+    }
+  });
+})();
+
+function wcgCubic(p0, p1, p2, p3, t) {
+  const m = 1 - t;
+  return m * m * m * p0 + 3 * m * m * t * p1 + 3 * m * t * t * p2 + t * t * t * p3;
+}
+
+function wcgPorts(callerId, calleeId) {
+  const a = WCG_LAYOUT[callerId], b = WCG_LAYOUT[calleeId];
+  if (!a || !b) return null;
+  let sx = a.x + a.w / 2, tx = b.x + b.w / 2;
+  if (callerId === 'steal_and_sell_car') {
+    const offs = { steal_car: -155, k3_hotwire: -96, set_paynspray_waypoint: -32, opt_a_toggle_shield: 68, sell_car_menu: 148 };
+    sx += (offs[calleeId] || 0);
+    if (calleeId === 'k3_hotwire') tx += 36;
+    if (calleeId === 'opt_a_toggle_shield') tx -= 34;
+  } else if (callerId === 'steal_car') {
+    sx += (calleeId === 'qte_lockpick' ? -76 : 76);
+    if (calleeId === 'k3_hotwire') tx -= 32;
+  } else if (callerId === 'opt_a_toggle_shield' && calleeId === 'switch_seat') {
+    sx = a.x + a.w - 60; tx = b.x + 60;
+  } else if (callerId === 'opt_a_driving_shield' && calleeId === 'switch_seat') {
+    sx = a.x + 64; tx = b.x + b.w - 58;
+  }
+  return { sx, sy: a.y + a.h, tx, ty: b.y };
+}
+
+function selectWebCgNode(nid) {
+  webSelectedCgNodeId = (webSelectedCgNodeId === nid) ? null : nid;
+  if (lastFsmLampsData) renderWebCallGraphSVG(lastFsmLampsData);
+}
+
+function toggleEmbeddedGraphEditor() {
+  const wrap = document.getElementById('webCgEditorWrap');
+  const frame = document.getElementById('webCgEditorFrame');
+  const btn = document.getElementById('btnToggleEmbedEditor');
+  if (!wrap || !frame) return;
+  const open = wrap.style.display === 'none';
+  wrap.style.display = open ? 'block' : 'none';
+  if (open && !frame.getAttribute('src')) {
+    frame.setAttribute('src', '/api/v3/fsm/graph.html?autolive=1');
+  }
+  if (btn) {
+    btn.textContent = open ? '▲ 收合內嵌節點編輯器' : '🎛️ 展開內嵌節點編輯器';
+    btn.classList.toggle('on', open);
+  }
+}
+
+function renderWebCallGraphSVG(d) {
+  const svg = document.getElementById('webCallGraphSvg');
+  if (!svg || !d || !d.callGraph) return;
+  wcgUpdateViewBox();
+  const cg = d.callGraph;
+  const nodes = Array.isArray(cg.nodes) ? cg.nodes : [];
+  const edges = Array.isArray(cg.edges) ? cg.edges : [];
+  const mf = d.minimalFSM || {};
+  const gf = mf.guardFlags || {};
+  const counts = (cg.callCounts && typeof cg.callCounts === 'object') ? cg.callCounts : {};
+  const transitions = Array.isArray(cg.recentTransitions) ? cg.recentTransitions : [];
+  const stack = Array.isArray(cg.activeCallStack) ? cg.activeCallStack : [];
+  const activeSet = new Set(mf.active ? stack : []);
+  const activeCallPairs = new Set();
+  if (mf.active) {
+    for (let i = 0; i < stack.length - 1; i++) activeCallPairs.add(`${stack[i]}->${stack[i + 1]}`);
+  }
+  const recentReturns = new Map();
+  const recentLoops = new Set();
+  const curStep = Number(mf.stepCount || 0);
+  transitions.slice(-5).forEach((tr, idx, arr) => {
+    if (!tr) return;
+    const trStep = Number(tr.step || 0);
+    const recent = (idx >= arr.length - 3) || (curStep > 0 && trStep > 0 && (curStep - trStep) <= 240);
+    if (!recent) return;
+    const tp = String(tr.type || '').toLowerCase();
+    if (tp === 'return' && tr.from && tr.to) recentReturns.set(`${tr.from}->${tr.to}`, String(tr.reason || ''));
+    if (tp === 'loop' && (tr.from || tr.to)) recentLoops.add(String(tr.from || tr.to));
+  });
+
+  const out = [];
+  out.push(`<defs>
+    <marker id="wcg-call" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M0 1.2 L9 5 L0 8.8 z" fill="#38bdf8"/></marker>
+    <marker id="wcg-ret" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M0 1.2 L9 5 L0 8.8 z" fill="#34d399"/></marker>
+    <marker id="wcg-loop" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M0 1.2 L9 5 L0 8.8 z" fill="#c084fc"/></marker>
+    <marker id="wcg-fb" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M0 1.2 L9 5 L0 8.8 z" fill="#fbbf24"/></marker>
+    <marker id="wcg-pipe" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse"><path d="M0 1.2 L9 5 L0 8.8 z" fill="#94a3b8"/></marker>
+  </defs>`);
+
+  // Spacious Header Legend + Slot Containers (12.5px–13.5px crisp fonts)
+  out.push(`<rect x="34" y="10" width="1792" height="34" rx="9" fill="rgba(15,23,42,0.92)" stroke="#263756" stroke-width="1.3"/>`);
+  out.push(`<text x="60" y="31" fill="#38bdf8" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">━━► CALL (yield* ctx.call)</text>`);
+  out.push(`<text x="390" y="31" fill="#34d399" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">┈┈► RETURN ({reason} 回傳結果)</text>`);
+  out.push(`<text x="760" y="31" fill="#c084fc" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">↺ LOOP (狀態機自循環 + 呼叫計數)</text>`);
+  out.push(`<text x="1150" y="31" fill="#fbbf24" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">╍╍► GF K3 Feedback</text>`);
+  out.push(`<text x="1480" y="31" fill="#22d3ee" font-size="12.5" font-weight="800" font-family="ui-monospace,monospace">🛡️ GF 60Hz Enforcement (K2–K6)</text>`);
+
+  out.push(`<rect x="34" y="138" width="1792" height="698" rx="15" fill="rgba(17,24,39,0.52)" stroke="#263756" stroke-width="1.4" stroke-dasharray="7 5"/>`);
+  out.push(`<text x="54" y="164" fill="#7dd3fc" font-size="13.5" font-weight="800" font-family="ui-monospace,monospace">SLOT 2 · SKILL FSM (12 SFs) — LOOP + CALL / RETURN · 60 Hz · 0% Metal GPU</text>`);
+  out.push(`<text x="54" y="226" fill="#c084fc" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 0 · OUTER LOOP</text>`);
+  out.push(`<text x="54" y="382" fill="#a78bfa" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 1 · ORCHESTRATOR</text>`);
+  out.push(`<text x="54" y="510" fill="#38bdf8" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 2 · DOMAIN SKILLS</text>`);
+  out.push(`<text x="54" y="716" fill="#34d399" font-size="12" font-weight="800" font-family="ui-monospace,monospace">TIER 3 · ATOMIC / LEAF SKILLS</text>`);
+
+  // 60Hz Enforcement Bus
+  out.push(`<path d="M 930 836 L 930 912" stroke="#94a3b8" stroke-width="2.8" fill="none" marker-end="url(#wcg-pipe)"/>`);
+  out.push(`<rect x="660" y="858" width="540" height="28" rx="14" fill="#111827" stroke="#475569" stroke-width="1.3"/>`);
+  out.push(`<text x="930" y="876" text-anchor="middle" fill="#e2e8f0" font-size="12.2" font-weight="700" font-family="ui-monospace,monospace">🛡️ 60 Hz Enforcement Bus · ALL 12 SF → checkStaticGuards (K2–K6)</text>`);
+
+  out.push(`<rect x="54" y="916" width="1736" height="150" rx="15" fill="rgba(46,21,25,0.26)" stroke="#7f2b35" stroke-width="1.5"/>`);
+  out.push(`<text x="76" y="942" fill="#fca5a5" font-size="13.5" font-weight="800" font-family="ui-monospace,monospace">SLOT 1 · GUARD FSM (GF) ENVELOPE (K2–K6) — Immutable static_guards.js + 9-Stage Hard Action Masks</text>`);
+
+  // Render Edges (pipeline, loop, call, return, gf_to_sf, gf_to_output) with 12px badges
+  edges.forEach(e => {
+    if (!e || e.type === 'sf_to_gf') return;
+    const a = WCG_LAYOUT[e.from], b = WCG_LAYOUT[e.to];
+    if (!a || !b) return;
+    let dPath = '', lx = null, ly = null, stroke = '#38bdf8', dash = '', marker = 'url(#wcg-call)', cls = '', lbl = String(e.label || '');
+    let pillBg = '#0d1628';
+
+    if (e.type === 'pipeline') {
+      const ax = a.x + a.w / 2, ay = a.y + a.h, bx = b.x + b.w / 2, by = b.y;
+      dPath = `M ${ax} ${ay} C ${ax} ${ay + 24}, ${bx} ${by - 24}, ${bx} ${by}`;
+      stroke = '#94a3b8'; marker = 'url(#wcg-pipe)'; lx = ax + 165; ly = (ay + by) / 2;
+    } else if (e.type === 'loop') {
+      const sx = a.x + a.w, sy = a.y + Math.round(a.h * 0.62), tx = a.x + a.w - 44, ty = a.y;
+      dPath = `M ${sx} ${sy} C ${sx + 74} ${sy + 8}, ${sx + 74} ${ty - 44}, ${tx} ${ty}`;
+      stroke = '#c084fc'; pillBg = '#1b1230'; marker = 'url(#wcg-loop)';
+      lx = sx + 138; ly = a.y + 22;
+      const cVal = Number(counts[e.from] || 0);
+      if (cVal > 0) lbl = `${lbl} (×${cVal})`;
+      if (activeSet.has(e.from) || recentLoops.has(e.from)) cls = 'wcg-loop-on';
+    } else if (e.type === 'call' || e.type === 'sf_to_sf') {
+      const p = wcgPorts(e.from, e.to);
+      if (!p) return;
+      const sx = p.sx - 11, sy = p.sy, tx = p.tx - 11, ty = p.ty, spanY = Math.max(50, ty - sy);
+      const c1x = sx - 8, c1y = sy + spanY * 0.44, c2x = tx - 8, c2y = ty - spanY * 0.44;
+      dPath = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
+      const tL = e.from === 'main_loop' ? 0.46 : 0.30;
+      lx = wcgCubic(sx, c1x, c2x, tx, tL) - (e.from === 'main_loop' ? 132 : 0);
+      ly = wcgCubic(sy, c1y, c2y, ty, tL);
+      if (activeCallPairs.has(`${e.from}->${e.to}`)) cls = 'wcg-call-on';
+    } else if (e.type === 'return') {
+      const p = wcgPorts(e.to, e.from);
+      if (!p) return;
+      const sx = p.tx + 12, sy = p.ty, tx = p.sx + 12, ty = p.sy, spanY = Math.max(50, sy - ty);
+      const bow = e.to === 'main_loop' ? 36 : 18;
+      const c1x = sx + bow, c1y = sy - spanY * 0.42, c2x = tx + bow, c2y = ty + spanY * 0.42;
+      dPath = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
+      stroke = '#34d399'; pillBg = '#09221c'; dash = '6 4'; marker = 'url(#wcg-ret)';
+      const tL = e.to === 'main_loop' ? 0.50 : 0.30;
+      lx = wcgCubic(sx, c1x, c2x, tx, tL) + (e.to === 'main_loop' ? 140 : 0);
+      ly = wcgCubic(sy, c1y, c2y, ty, tL);
+      if (recentReturns.has(`${e.from}->${e.to}`)) {
+        cls = 'wcg-ret-flash';
+        const rsn = recentReturns.get(`${e.from}->${e.to}`);
+        if (rsn) lbl = `↩ {${rsn}}`;
+      }
+    } else if (e.type === 'gf_to_sf') {
+      if (e.to !== 'k3_hotwire') return;
+      const sx = a.x + a.w / 2 - 30, sy = a.y, tx = b.x + b.w / 2, ty = b.y + b.h;
+      dPath = `M ${sx} ${sy} C ${sx - 40} 875, ${tx} 850, ${tx} ${ty}`;
+      stroke = '#fbbf24'; pillBg = '#241b0c'; dash = '7 4.5'; marker = 'url(#wcg-fb)';
+      lx = 455; ly = (sy + ty) / 2;
+      if (gf.k3NeedsHotwire) cls = 'wcg-loop-on';
+    } else if (e.type === 'gf_to_output') {
+      const ax = a.x + a.w / 2, ay = a.y + a.h, bx = b.x + b.w / 2, by = b.y;
+      dPath = `M ${ax} ${ay} C ${ax} ${ay + 48}, ${bx} ${by - 48}, ${bx} ${by}`;
+      stroke = e.from === 'gf_k6' ? '#22d3ee' : (e.from === 'gf_k3' ? '#34d399' : '#f87171');
+      if (e.from !== 'gf_k6' && e.from !== 'gf_k3') dash = '5 3.5';
+      marker = 'url(#wcg-pipe)';
+    }
+    if (!dPath) return;
+    out.push(`<path d="${dPath}" fill="none" stroke="${stroke}" stroke-width="${e.type === 'return' ? 2.05 : 2.4}" ${dash ? `stroke-dasharray="${dash}"` : ''} marker-end="${marker}" class="${cls}" opacity="0.93"/>`);
+    if (lx !== null && ly !== null && e.type !== 'gf_to_output') {
+      const pw = Math.min(286, Math.max(88, lbl.length * (e.type === 'loop' ? 8.8 : 7.3) + 18));
+      out.push(`<rect x="${(lx - pw / 2).toFixed(1)}" y="${(ly - 11.5).toFixed(1)}" width="${pw.toFixed(1)}" height="23" rx="11.5" fill="${pillBg}" stroke="${stroke}" stroke-width="1.15" opacity="0.96"/>`);
+      out.push(`<text x="${lx.toFixed(1)}" y="${(ly + 4.2).toFixed(1)}" text-anchor="middle" fill="${stroke}" font-size="${e.type === 'return' ? '11.5' : '12'}" font-weight="700" font-family="ui-monospace,monospace">${esc(lbl)}</text>`);
+    }
+  });
+
+  // Render Nodes with Big 14–16.5px Skill Names
+  const nodeMap = {};
+  nodes.forEach(n => { nodeMap[n.id] = n; });
+  nodes.forEach(n => {
+    const pos = WCG_LAYOUT[n.id];
+    if (!pos) return;
+    let fill = '#182132', stroke = '#64748b', tag = 'I/O BUS', acc = '#cbd5e1';
+    if (n.kind === 'sf') {
+      if (n.tier === 'orchestrator') { fill = '#1e1636'; stroke = '#a78bfa'; tag = 'ORCHESTRATOR'; acc = '#c4b5fd'; }
+      else if (n.tier === 'domain') { fill = '#102438'; stroke = '#38bdf8'; tag = 'DOMAIN SF'; acc = '#7dd3fc'; }
+      else { fill = '#0f2924'; stroke = '#34d399'; tag = 'ATOMIC SF'; acc = '#6ee7b7'; }
+    } else if (n.kind === 'gf') {
+      if (n.action === 'action_mask') { fill = '#0d2b35'; stroke = '#22d3ee'; tag = 'HARD MASK · 9 STAGES'; acc = '#67e8f9'; }
+      else if (n.action === 'emergency_stop') { fill = '#2e1519'; stroke = '#f87171'; tag = 'EMERGENCY STOP'; acc = '#fca5a5'; }
+      else { fill = '#2e2412'; stroke = '#fbbf24'; tag = 'FLAG · k3NeedsHotwire'; acc = '#fde68a'; }
+    }
+    const isLive = activeSet.has(n.id) || (n.id === 'gf_k6' && gf.actionMaskStage && gf.actionMaskStage !== 'none') || (n.id === 'gf_k3' && gf.k3NeedsHotwire);
+    const isSel = webSelectedCgNodeId === n.id;
+    const cVal = Number(counts[n.id] || 0);
+    const fBase = String(n.file || '').split('/').pop();
+    const lblTxt = String(n.label || n.id);
+    const titleSz = n.kind === 'io' ? '16.5' : (pos.w >= 320 ? '16' : (lblTxt.length >= 20 ? '13.8' : '15'));
+    const sub = n.kind === 'sf'
+      ? `${fBase}:L${n.line || 1}${(n.stages && n.stages.length) ? ' · ' + n.stages[0] : ''}`
+      : (n.kind === 'gf' ? `${fBase}:L${n.line || 1}${n.thresholdSec ? ' · >=' + n.thresholdSec + 's' : ' · 60Hz'}` : '60 Hz Bus');
+    out.push(`<g class="wcg-node ${isLive ? 'live-on' : ''} ${isSel ? 'sel' : ''}" transform="translate(${pos.x},${pos.y})" onclick="selectWebCgNode('${esc(n.id)}')">`);
+    out.push(`<rect x="0" y="0" width="${pos.w}" height="${pos.h}" rx="12" fill="${fill}" stroke="${stroke}" stroke-width="1.9" class="wcg-box"/>`);
+    out.push(`<rect x="1" y="1" width="${pos.w - 2}" height="4.5" rx="2" fill="${stroke}" opacity="0.88"/>`);
+    out.push(`<text x="13" y="23" fill="${acc}" font-size="11" font-weight="800" font-family="ui-monospace,monospace">${esc(tag)}</text>`);
+    out.push(`<text x="13" y="48" fill="#f8fafc" font-size="${titleSz}" font-weight="800" font-family="ui-monospace,monospace">${esc(lblTxt)}</text>`);
+    out.push(`<text x="13" y="${pos.h - 12}" fill="#94a3b8" font-size="11.2" font-family="ui-monospace,monospace">${esc(sub)}</text>`);
+    if (cVal > 0) {
+      const cxOff = activeSet.has(n.id) ? pos.w - 122 : pos.w - 62;
+      out.push(`<rect x="${cxOff}" y="8" width="54" height="19" rx="9" fill="#1e1636" stroke="#c084fc" stroke-width="1.1"/>`);
+      out.push(`<text x="${cxOff + 27}" y="21" text-anchor="middle" fill="#e9d5ff" font-size="10.2" font-weight="800" font-family="ui-monospace,monospace">↺×${cVal}</text>`);
+    }
+    if (activeSet.has(n.id)) {
+      out.push(`<rect x="${pos.w - 62}" y="8" width="54" height="19" rx="9" fill="#16a34a"/>`);
+      out.push(`<text x="${pos.w - 35}" y="21" text-anchor="middle" fill="#ffffff" font-size="10.2" font-weight="900" font-family="ui-monospace,monospace">ACTIVE</text>`);
+    }
+    out.push(`</g>`);
+  });
+
+  svg.innerHTML = out.join('');
+
+  // Selected Node Detail Strip
+  const detEl = document.getElementById('webCgNodeDetail');
+  if (detEl && webSelectedCgNodeId && nodeMap[webSelectedCgNodeId]) {
+    const sn = nodeMap[webSelectedCgNodeId];
+    const outs = Array.isArray(sn.returnOutcomes) && sn.returnOutcomes.length ? ` · 回傳 outcomes: {${sn.returnOutcomes.slice(0, 5).join(' | ')}}` : '';
+    const sts = Array.isArray(sn.stages) && sn.stages.length ? ` · K6 stages: [${sn.stages.join(', ')}]` : '';
+    const cCnt = Number(counts[sn.id] || 0);
+    detEl.innerHTML = `<strong style="color:#fde047;">[${esc(sn.id)}]</strong> <span style="color:#7dd3fc;">${esc(sn.file || '')}:L${esc(sn.line || 1)}</span>`
+      + ` · 累計呼叫 <b>${cCnt}</b> 次${esc(sts)}${esc(outs)}<br/><span style="color:#94a3b8;">${esc(sn.summary || '')}</span>`;
+  }
+
+  // Recent CALL / RETURN / LOOP Transition Feed
+  const trStrip = document.getElementById('webCgTransitions');
+  if (trStrip) {
+    if (transitions.length) {
+      trStrip.innerHTML = `<span class="mono" style="font-size:11px;color:#94a3b8;font-weight:800;">🔄 即時控制流事件：</span>`
+        + transitions.slice(-7).reverse().map(tr => {
+            const tp = String(tr.type || 'call').toLowerCase();
+            const col = tp === 'return' ? '#34d399' : (tp === 'loop' ? '#c084fc' : '#38bdf8');
+            const sym = tp === 'return' ? '◄── RETURN' : (tp === 'loop' ? '↺ LOOP' : 'CALL ──►');
+            const rsn = tr.reason ? ` {${esc(tr.reason)}}` : '';
+            return `<span class="cg-tr-pill" style="color:${col};border-color:${col}55;">#${esc(tr.step ?? '·')} <b>${sym}</b> ${esc(tr.from || '')}→${esc(tr.to || '')}${rsn}</span>`;
+          }).join('');
+    } else if (stack.length) {
+      trStrip.innerHTML = `<span class="mono" style="font-size:11px;color:#86efac;">⚡ 當前呼叫鏈 (CALL ──►)：<b>${stack.map(esc).join(' ──► ')}</b>${mf.lastTag ? ' · tag=' + esc(mf.lastTag) : ''}</span>`;
+    }
+  }
+}
+
 let lastLampsHash = '';
 function renderFsmLamps(d) {
   if (!d || !d.ok) return;
+  lastFsmLampsData = d;
   const rm = d.roadmap || {};
   const sp = d.selfPerception || {};
   const mf = d.minimalFSM || {};
@@ -4895,7 +6421,7 @@ function renderFsmLamps(d) {
   const acG = document.getElementById('acGoal');
   const sum = document.getElementById('v3Stage6Summary');
   const fill = document.getElementById('v3Stage6Fill');
-  if (acM) acM.textContent = `🗺️ ${d.modelVersion || 'V3.3'} 任務路線圖 & S2 意識`;
+  if (acM) acM.textContent = `🗺️ ${d.modelVersion || 'V3.3'} 任務路線圖 & SF/GF Call Graph`;
   if (acG) acG.textContent = `🎯 ${rm.goal || '-'}`;
   if (sum) sum.textContent = `階段 ${rm.currentStageNum || 1}/${rm.totalStages || 6} (${rm.currentStageTitleZh || '-'}) • ${rm.progressPct || 0}% • 倒退 ${rm.stageRegressionCount || 0} 次`;
   if (fill) fill.style.width = `${rm.progressPct || 0}%`;
@@ -4904,17 +6430,18 @@ function renderFsmLamps(d) {
   if (inG && !goalsLoaded && rm.goal && rm.goal !== '-') { inG.value = rm.goal; goalsLoaded = true; }
 
   // Self-Perception Location Banner
+  const stackStr = (mf.activeCallStack && mf.activeCallStack.length) ? mf.activeCallStack.join(' → ') : (mf.entrySkill || '-');
   const ownerMap = {
     human_takeover: '🎮 實體手把接管',
-    minimal_fsm: `🧩 JS Skill (${mf.entrySkill || '-'})`,
-    v3_policy: '⚡ V3 策略主控',
+    minimal_fsm: `🧩 SF CallStack (${stackStr})`,
+    v3_policy: '⚡ V3.3 純神經策略',
     idle: '⚪ 待命中'
   };
   const sEl = document.getElementById('rmSelfState');
   const spdEl = document.getElementById('rmSelfSpeed');
   const ownEl = document.getElementById('rmSelfOwner');
   if (sEl) sEl.textContent = `${sp.s1StateZh || '❓ 辨識中'}${sp.qte && sp.qte !== 'none' ? ' • ⚡QTE:' + sp.qte : ''}`;
-  if (spdEl) spdEl.textContent = `🏎️ 時速 ${Number(sp.egoSpeed || 0).toFixed(2)} • GPS ${sp.hasGpsAux ? 'ON(' + Number(sp.navSteerAux || 0).toFixed(2) + ')' : '無'}`;
+  if (spdEl) spdEl.textContent = `🏎️ 時速 ${Number(sp.egoSpeed || 0).toFixed(2)} • 紫線GPS ${Number(sp.minimapGpsConf || 0) >= 0.35 ? ('ON(' + Number(sp.minimapNavSteer || 0).toFixed(2) + ')') : (sp.hasGpsAux ? 'Aux' : '無')}`;
   if (ownEl) ownEl.textContent = `主控: ${ownerMap[d.controlOwner] || d.controlOwner || '待命'}`;
 
   // Unified 6-Stage Roadmap Cards
@@ -4933,42 +6460,44 @@ function renderFsmLamps(d) {
     if (grid.dataset.h !== rmHtml) { grid.dataset.h = rmHtml; grid.innerHTML = rmHtml; }
   }
 
-  // Skill FSM Lamp Board
+  // Render Live Vector SF/GF Call Graph SVG (↺ LOOP + CALL ──► + ◄── RETURN)
+  renderWebCallGraphSVG(d);
+
+  // 12 SF Skill Cards Summary
   const skills = d.skillFsmLamps || [];
   const litSkillCnt = skills.filter(x => x.lit).length;
   const sSum = document.getElementById('skillLampSummary');
-  if (sSum) sSum.textContent = `${litSkillCnt}/${skills.length} 亮燈 • JS FSM: ${mf.active ? ('⚡ ON (' + (mf.entrySkill || '-') + ')') : ('⚪ 待機 (' + (mf.entrySkill || '未掛載') + ')')}`;
+  if (sSum) sSum.textContent = `呼叫鏈深度 ${litSkillCnt} / ${skills.length} SF • step #${mf.stepCount || 0}`;
   const sGrid = document.getElementById('skillLampGrid');
   if (sGrid) {
-    const shown = activeOnly ? skills.filter(x => x.lit || x.loaded) : skills;
-    const list = shown.length ? shown : skills.slice(0, 2);
+    const shown = activeOnly ? skills.filter(x => x.lit || (x.callCount || 0) > 0) : skills;
+    const list = shown.length ? shown : skills;
     const sHtml = list.map(x => {
-      const cls = x.lit ? 'lamp-card lit' : (x.loaded ? 'lamp-card armed' : 'lamp-card');
-      const kindTag = x.kind === 'js_skill' ? 'JS' : 'S0';
-      return `<div class="${cls}" title="${esc(x.id)}">
-        <div class="lamp-top"><span class="lamp-dot"></span><span class="mono" style="font-size:9px;color:#94a3b8;">[${kindTag}]</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.title)}</span></div>
+      const cls = x.lit ? 'lamp-card lit' : ((x.callCount || 0) > 0 ? 'lamp-card armed' : 'lamp-card');
+      const loopTag = x.hasSelfLoop ? ' ↺' : '';
+      return `<div class="${cls}" title="${esc(x.id)}" onclick="selectWebCgNode('${esc(x.id)}')" style="cursor:pointer;">
+        <div class="lamp-top"><span class="lamp-dot"></span><span class="mono" style="font-size:9px;color:#94a3b8;">[${esc((x.tier || 'sf').slice(0, 4).toUpperCase())}${loopTag}]</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.title)}</span></div>
         <div class="lamp-sub">${esc(x.status || '-')}</div>
       </div>`;
     }).join('');
     if (sGrid.dataset.h !== sHtml) { sGrid.dataset.h = sHtml; sGrid.innerHTML = sHtml; }
   }
 
-  // Guard FSM Lamp Board
+  // Slot 1 GF K2–K6 Status Cards
   const guards = d.guardFsmLamps || [];
   const trigCnt = guards.filter(x => x.triggered).length;
   const armedCnt = guards.filter(x => x.armed).length;
   const gSum = document.getElementById('guardLampSummary');
-  if (gSum) gSum.textContent = `${trigCnt} 觸發攔截 • ${armedCnt}/${guards.length} 武裝監控`;
+  if (gSum) gSum.textContent = `${trigCnt} 觸發攔截 • ${armedCnt}/${guards.length} 硬性守衛 60Hz 監控中`;
   const gGrid = document.getElementById('guardLampGrid');
   if (gGrid) {
     const shown = activeOnly ? guards.filter(x => x.triggered || x.lit) : guards;
-    const list = shown.length ? shown : guards.slice(0, 4);
+    const list = shown.length ? shown : guards;
     const gHtml = list.map(x => {
-      const isDanger = x.triggered && (x.kind === 'static_guard' || x.id === 'guard_safety_brake');
+      const isDanger = x.triggered && (x.ruleId === 'K2' || x.ruleId === 'K4' || x.ruleId === 'K5');
       const cls = isDanger ? 'lamp-card danger' : (x.triggered ? 'lamp-card trig' : (x.lit ? 'lamp-card lit' : (x.armed ? 'lamp-card armed' : 'lamp-card')));
-      const kindTag = x.kind === 'static_guard' ? 'JS守衛' : (x.kind === 'v3_safety' ? 'V3安全' : '規則');
-      return `<div class="${cls}" title="${esc(x.id)}">
-        <div class="lamp-top"><span class="lamp-dot"></span><span class="mono" style="font-size:9px;color:#94a3b8;">[${kindTag}]</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.title)}</span></div>
+      return `<div class="${cls}" title="${esc(x.id)}" onclick="selectWebCgNode('${esc(x.id)}')" style="cursor:pointer;">
+        <div class="lamp-top"><span class="lamp-dot"></span><span class="mono" style="font-size:9px;color:#22d3ee;">[GF·${esc(x.ruleId || '')}]</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.title)}</span></div>
         <div class="lamp-sub">${esc(x.status || '-')}</div>
       </div>`;
     }).join('');
@@ -5025,9 +6554,12 @@ document.addEventListener('visibilitychange', () => {
 document.getElementById('bMode').textContent = streamMode === 'h264' ? '⚡ H.264 60fps' : '🖼️ MJPEG';
 syncPercOverlayUI();
 syncModelsPoll();
+loadWebFsmOverrides();
 pollLite();
+fetchXpuData(); // xPU Default ON: start collecting & rendering immediately on page load!
 fetchTabData();
 setInterval(pollLite, 1000);
+setInterval(fetchXpuData, 1500);
 setInterval(fetchTabData, 1000);
 </script>
 </body>

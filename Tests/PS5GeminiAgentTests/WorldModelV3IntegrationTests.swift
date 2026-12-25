@@ -11,6 +11,17 @@ import XCTest
 final class WorldModelV3IntegrationTests: XCTestCase {
     private let projectDir = "/Users/hsucw/.gemini/antigravity/scratch/PS5AIStudio"
 
+    private func runOnMainActorSync<T: Sendable>(_ body: @MainActor @Sendable () throws -> T) throws -> T {
+        if Thread.isMainThread {
+            return try MainActor.assumeIsolated(body)
+        }
+        var box: Result<T, Error>?
+        DispatchQueue.main.sync {
+            box = Result { try MainActor.assumeIsolated(body) }
+        }
+        return try box!.get()
+    }
+
     private func makeTestPixelBuffer(width: Int = 512, height: Int = 288, seed: Int = 0) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?
         let attrs: [CFString: Any] = [
@@ -83,11 +94,16 @@ final class WorldModelV3IntegrationTests: XCTestCase {
                 frameId: UInt64(i + 1)
             )
             XCTAssertTrue(out.valid, "Step \(i) must produce valid V3 output")
+            XCTAssertEqual(out.fsmOverride, "NONE", "Pure V3.3 pipeline must emit fsmOverride=NONE with zero legacy rules")
+            XCTAssertTrue(out.ruleAudit.firedRules.isEmpty, "Zero legacy rules may fire in WorldModelV3Pipeline")
+            XCTAssertEqual(out.ruleAudit.actionSource, "ml")
             XCTAssertFalse(out.s0.rawLx.isNaN || out.s0.rawR2.isNaN, "S0 controls must be finite")
             XCTAssertFalse(out.s0.memHitProb.isNaN || out.s0.stageDoneProb.isNaN, "V3 memory/stage heads must be finite")
             XCTAssertTrue(out.egoSpeed.isFinite && out.closingRateC.isFinite && out.flowMagMean.isFinite, "V3.3 egoSpeed/closingRateC/flowMagMean must be finite")
             XCTAssertEqual(out.depthCue6.count, 6, "depthCue6 must always have 6 elements")
             XCTAssertTrue(out.depthCue6.allSatisfy(\.isFinite), "depthCue6 elements must all be finite")
+            XCTAssertEqual(out.s1.corridorDepth9.count, 9)
+            XCTAssertEqual(out.s1.corridorRoad9.count, 9)
             XCTAssertEqual(out.modelVersion, expectedBundle.modelVersion)
             XCTAssertEqual(out.s0.memTargetBearing.count, 2)
             XCTAssertEqual(out.s0.camPose.count, 3)
@@ -97,7 +113,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
             lastOut = out
         }
 
-        // Also test shadow perception path (P0 human takeover) under V3 11-tensor contract
+        // Also test shadow perception path (P0 human takeover) under V3/V3.3 contract
         if let pbShadow = makeTestPixelBuffer(seed: 999) {
             let shadowOut = pipe.recordHumanTakeoverFrame(
                 pixelBuffer: pbShadow,
@@ -133,6 +149,10 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         XCTAssertEqual(status["vlmAssistEnabled"] as? Bool, true)
         XCTAssertEqual(status["vlmMapAndSellOnly"] as? Bool, true)
         XCTAssertEqual(status["intentStageLockEnabled"] as? Bool, true)
+        let ruleEngineDict = try XCTUnwrap(status["ruleEngine"] as? [String: Any])
+        XCTAssertEqual(ruleEngineDict["retiredToMinimalFSM"] as? Bool, true)
+        XCTAssertEqual((ruleEngineDict["rules"] as? [Any])?.count, 0)
+        XCTAssertEqual(ruleEngineDict["totalEvalFrames"] as? Int, 0)
         XCTAssertNotNil(status["watchdogK1K5"] as? [String: Any])
         XCTAssertNotNil(status["stageTransitions"] as? [[String: Any]])
         XCTAssertNotNil(status["stageRegressionCount"] as? Int)
@@ -144,148 +164,40 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         }
     }
 
-    func testV3KeyClonerAndLockpickQTEChainAndMovementShield() {
-        // 1. V3CircularStickQTE unlock detection + empty-sweep circuit breaker
-        var qte = V3CircularStickQTE(searchRadPerSec: 1.80, fineRadPerSec: 0.33, stickMagnitude: 0.85)
-        qte.reset(startingAngle: 0.0)
-        // Hold sweet-spot redGlow for 0.50s then drop to 0.0 for 0.25s -> unlockedNow == true
-        for _ in 0..<15 { _ = qte.step(dt: 0.035, redGlow: 0.035) }
-        XCTAssertEqual(qte.phase, .lockedHold)
-        for _ in 0..<8 { _ = qte.step(dt: 0.035, redGlow: 0.0) }
-        XCTAssertTrue(qte.unlockedNow, "QTE must detect sweet-spot lock followed by glow drop as unlocked")
+    func testPureV33PipelineZeroLegacyRulesAndContinuousOCRDefaultOff() throws {
+        // 1. Verify retired ruleEngine facade has 0 legacy rules and 0 eval frames
+        let pipe = WorldModelV3Pipeline()
+        XCTAssertTrue(pipe.ruleEngine.statusEntries().isEmpty)
+        XCTAssertFalse(pipe.ruleEngine.setMode(ruleId: "assist.sem_depth_corridor", mode: .active))
+        let reStatus = pipe.ruleEngine.statusDictionary()
+        XCTAssertEqual(reStatus["retiredToMinimalFSM"] as? Bool, true)
+        XCTAssertEqual(reStatus["totalEvalFrames"] as? Int, 0)
+        XCTAssertEqual((reStatus["rules"] as? [Any])?.count, 0)
+        XCTAssertEqual(pipe.ruleLoopBreakerCount, 0)
+        XCTAssertEqual(pipe.lastBrokenRule, "")
 
-        // Relaxed #219 circuit breaker: 1.32 rev (~476°) must NOT prematurely abort; >1.85 rev (666°) trips hard abort breaker!
-        qte.reset(startingAngle: 0.0)
-        for _ in 0..<140 { _ = qte.step(dt: 0.033, redGlow: 0.0) }
-        XCTAssertFalse(qte.shouldAbort, "1.32 rev sweep must NOT prematurely abort under #219 relaxed 1.85-rev limit")
-        for _ in 0..<80 { _ = qte.step(dt: 0.033, redGlow: 0.0) }
-        XCTAssertTrue(qte.shouldAbort, "Empty >666° (1.85 rev) sweep must trip hard abort breaker")
-
-        // 2. Hardware shields during key_cloner: block LX/LY/R2/L2 & △/○/□/✕, preserve RX/RY!
-        let engine = V3RuleEngine()
-        var ctx = V3RuleContext(
-            nowTs: 10.0,
-            dtStep: 0.033,
-            s1: .empty,
-            s2: .initial,
-            s0: .empty,
-            v3: .empty,
-            corridor: .empty,
-            ruleHints: V3RuleHints(activeQTEType: "key_cloner", minimapVisible: true),
-            navHint: 0.0,
-            openSideSteer: 1.0,
-            isInVehicle: true,
-            isActiveMotionGoal: true,
-            isBlockingInteractive: true,
-            isLockpickHotwire: false,
-            isLockpickLeft: false,
-            isKeyCloner: true,
-            allowExitVehicleByIntent: false,
-            triTransitionBlocked: true,
-            recentlyInVehicle: true,
-            lowConfCaution: false,
-            safetyBrakeActive: false,
-            prevExecLy: 0.0,
-            isMuted: { _ in false }
-        )
-        var action = V3ActionEnvelope(
-            lx: 0.9, ly: -0.9, rx: 0.85, ry: 0.20,
-            r2: 0.8, l2: 0.5,
-            buttonsMask: 0xFFFFFFFF,
-            fsmOverride: "QTE_KEY_CLONER"
-        )
-        _ = engine.evaluateActionPipeline(context: &ctx, action: &action)
-        XCTAssertEqual(action.lx, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(action.ly, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(action.r2, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(action.l2, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(action.rx, 0.85, accuracy: 1e-6, "Rear-cam lock must NOT zero RX during QTE_KEY_CLONER")
-        XCTAssertEqual(action.ry, 0.20, accuracy: 1e-6, "Rear-cam lock must NOT zero RY during QTE_KEY_CLONER")
-        XCTAssertTrue(action.bypassStickLPF)
-        XCTAssertEqual(action.buttonsMask & UInt32(CB_BTN_TRIANGLE), 0, "△ must be strictly masked during QTE_KEY_CLONER")
-        XCTAssertEqual(action.buttonsMask & UInt32(CB_BTN_CIRCLE), 0, "○ must be strictly masked during QTE_KEY_CLONER")
-        XCTAssertEqual(action.buttonsMask & UInt32(CB_BTN_SQUARE), 0, "□ must be strictly masked during QTE_KEY_CLONER")
-        XCTAssertEqual(action.buttonsMask & UInt32(CB_BTN_CROSS), 0, "✕ must be strictly masked during QTE_KEY_CLONER")
-    }
-
-    func testV3HighDynamicCorridorCornerPreBrakeAndSlewRateLimit() {
-        let engine = V3RuleEngine()
-        let drivingPlan = V3S2PlanSnapshot(
-            goalText: "steal_and_sell_car",
-            presetKey: "steal_and_sell_car",
-            chain: V3S2IntentPlanner.chainForPreset("steal_and_sell_car"),
-            activeIndex: 4,
-            activeNode: V3S2IntentPlanner.chainForPreset("steal_and_sell_car")[4],
-            elapsedInNodeSec: 5.0,
-            stallSec: 0.0,
-            lastProgress: .continue,
-            cycleCount: 0,
-            statusNoteZh: "drive"
-        )
-        let fastS1 = V3S1Perception(
-            state: .inVehicle,
-            stateProbs13: [0, 0, 0, 0.95, 0.02, 0, 0, 0, 0, 0, 0, 0, 0],
-            activeStates: ["is_in_vehicle"],
-            qte: .none,
-            qteConfidence: 0.0,
-            depthClearanceLeft: 0.70,
-            depthClearanceCenter: 0.65,
-            depthClearanceRight: 0.70,
-            roadCenterX: 0.0,
-            hasRoad: true,
-            roadFrac: 0.45,
-            vehFrac: 0.15,
-            lowerCenterVehFrac: 0.25,
-            waterFrac: 0.0,
-            bottomRightPromptBrightFrac: 0.0,
-            navSteerAux: 0.45,
-            hasGpsAux: true,
-            visionStuckProb: 0.05,
-            nearestVehicle: nil,
-            detections: [],
-            motionEma: 5.6,
-            isDuplicateFrame: false,
-            visionMs: 3.4
-        )
-        let openCorridor = V3DrivingCorridor(aimX: 0.45, bestScore: 0.8, frontImpactDisp: 0.2, frontBlocked: false, openSideSign: 1.0, valid: true)
-
-        // 1. Moderate high-dynamic corner (|navSteer|=0.45 > 0.35): throttle capped <= 0.45, NOT overridden by cruise floor!
-        var ctx1 = V3RuleContext(
-            nowTs: 100.0, dtStep: 0.033, s1: fastS1, s2: drivingPlan, s0: .empty, v3: .empty,
-            corridor: openCorridor,
-            ruleHints: V3RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.45),
-            navHint: 0.45, openSideSteer: 1.0, isInVehicle: true, isActiveMotionGoal: true,
-            isBlockingInteractive: false, isLockpickHotwire: false, isLockpickLeft: false,
-            allowExitVehicleByIntent: false, triTransitionBlocked: false, recentlyInVehicle: true,
-            lowConfCaution: false, safetyBrakeActive: false, prevExecLy: 0.0, isMuted: { _ in false }
-        )
-        var act1 = V3ActionEnvelope(lx: 0.0, ly: 0.0, rx: 0.5, ry: 0.3, r2: 0.90, l2: 0.0, buttonsMask: 0xFFFF, fsmOverride: "NONE")
-        _ = engine.evaluateActionPipeline(context: &ctx1, action: &act1)
-        XCTAssertEqual(act1.fsmOverride, "HIGHSPEED_CORNER_SLOWDOWN")
-        XCTAssertLessThanOrEqual(act1.r2, 0.45, "Cruise floor must NOT override high-dynamic corner slowdown")
-        XCTAssertEqual(act1.rx, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(act1.ry, 0.0, accuracy: 1e-6)
-        // Slew-rate limit from 0.0 -> 0.45 at dt=0.033 (maxDelta = 1.85 * 0.033 ~= 0.061)
-        XCTAssertLessThan(abs(act1.lx), 0.12, "Steering slew-rate limiter must prevent 1-frame snap at high speed")
-
-        // 2. Sharp high-dynamic corner (|navSteer|=0.72 > 0.58): lift gas (R2=0) + light trail-brake (L2 >= 0.28)!
-        var ctx2 = V3RuleContext(
-            nowTs: 100.033, dtStep: 0.033, s1: fastS1, s2: drivingPlan, s0: .empty, v3: .empty,
-            corridor: V3DrivingCorridor(aimX: 0.72, bestScore: 0.7, frontImpactDisp: 0.2, frontBlocked: false, openSideSign: 1.0, valid: true),
-            ruleHints: V3RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.72),
-            navHint: 0.72, openSideSteer: 1.0, isInVehicle: true, isActiveMotionGoal: true,
-            isBlockingInteractive: false, isLockpickHotwire: false, isLockpickLeft: false,
-            allowExitVehicleByIntent: false, triTransitionBlocked: false, recentlyInVehicle: true,
-            lowConfCaution: false, safetyBrakeActive: false, prevExecLy: 0.0, isMuted: { _ in false }
-        )
-        var act2 = V3ActionEnvelope(lx: 0.0, ly: 0.0, rx: 0.4, ry: -0.4, r2: 0.90, l2: 0.0, buttonsMask: 0, fsmOverride: "NONE")
-        _ = engine.evaluateActionPipeline(context: &ctx2, action: &act2)
-        XCTAssertEqual(act2.fsmOverride, "HIGHSPEED_CORNER_PREBRAKE")
-        XCTAssertEqual(act2.r2, 0.0, accuracy: 1e-6)
-        XCTAssertGreaterThanOrEqual(act2.l2, 0.28)
-        XCTAssertLessThanOrEqual(act2.l2, 0.55)
-        XCTAssertEqual(act2.rx, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(act2.ry, 0.0, accuracy: 1e-6)
+        // 2. Verify continuous background OCR defaults strictly to OFF (`v3ContinuousOCREnabled == false`)
+        //    and `startAI()` does NOT spawn continuous `VNRecognizeTextRequest` polling!
+        let projDir = self.projectDir
+        let ocrSnapshot = try runOnMainActorSync { () -> (defaultEnabled: Bool, loopBeforeStart: Bool, loopAfterStart: Bool, legacyEnabled: Bool, fsmActiveAfterStart: Bool) in
+            let model = NativePS5StudioModel(initialGoal: "steal_and_sell_car", startBackgroundServices: false)
+            let defaultEnabled = model.v3ContinuousOCREnabled
+            let loopBefore = model.isV3ContinuousOCRLoopActive
+            let legacyEnabled = model.legacyRuleBasedEnabled
+            // Ensure MinimalFSM initializes against repo config/fsm before startAI
+            model.minimalFSM.ensureInitialized(projectDir: projDir)
+            _ = model.minimalFSM.loadDefaultBundle(projectDir: projDir, entrySkill: "main_loop", dryRun: false)
+            model.startAI(skipPauseToPlan: true)
+            let loopAfterStart = model.isV3ContinuousOCRLoopActive
+            let fsmActive = model.minimalFSM.isActive
+            model.stopAI(cancelMapSearch: true)
+            return (defaultEnabled, loopBefore, loopAfterStart, legacyEnabled, fsmActive)
+        }
+        XCTAssertFalse(ocrSnapshot.defaultEnabled, "v3ContinuousOCREnabled must default to false (0% background OCR CPU)")
+        XCTAssertFalse(ocrSnapshot.loopBeforeStart, "OCR loop must be inactive before startAI")
+        XCTAssertFalse(ocrSnapshot.loopAfterStart, "startAI() must NOT start continuous background OCR while v3ContinuousOCREnabled == false")
+        XCTAssertFalse(ocrSnapshot.legacyEnabled, "legacyRuleBasedEnabled must default to false")
+        XCTAssertTrue(ocrSnapshot.fsmActiveAfterStart, "MinimalFSM should be active during AI run")
     }
 
     func testV3StageLockAntiRegressionAndSingleCoTConfig() {
@@ -375,7 +287,7 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         }
         XCTAssertTrue(wd.latest.k4Alert, "K4 must fire after >=25s in water")
 
-        // V3 Pure-CPU OCR QTE & Door-Menu / Sell-Car classification verification (P0 #190 fix)
+        // One-shot OCR classifier helper verification
         let clonerDoorLines = ["△ 複製鑰匙", "□ 破窗"]
         XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: clonerDoorLines), "key_cloner")
         XCTAssertTrue(V3OCRPromptClassifier.isKeyClonerDoorMenu(ocrLines: clonerDoorLines), "Smart-key door menu must be filtered from spinning R-stick")
@@ -454,179 +366,5 @@ final class WorldModelV3IntegrationTests: XCTestCase {
         // Even at elapsed = 60s and 85s while `isMapSearchRunning == true`, MUST remain on `mark_paynspray_map`!
         let sAt85 = planner.update(s1: inVehNoGPS, nowTs: t0 + 85.0, ruleHints: V3RuleHints(minimapVisible: false, gpsDetected: false, hasMarkedSprayShop: false, isMapSearchRunning: true))
         XCTAssertEqual(sAt85.activeNode.id, "mark_paynspray_map", "Stage 4 must NEVER timeout while VLM map search is still running")
-    }
-
-    func testV3CorridorAvoidBrakeEscalatesToCounterSteerReverseAndPullout() {
-        let engine = V3RuleEngine()
-        let planner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
-        let drivingPlan = planner.snapshot()
-
-        // Car nose wedged against left concrete divider; open road is on the right (openSideSign = +1.0)
-        let blockedCorridor = V3DrivingCorridor(
-            aimX: 0.72, bestScore: 0.65, frontImpactDisp: 0.85,
-            frontBlocked: true, openSideSign: 1.0, valid: true
-        )
-        let fastBlockedS1 = V3S1Perception(
-            state: .inVehicle,
-            stateProbs13: [0, 0, 0, 0.94, 0.02, 0, 0, 0, 0, 0, 0, 0, 0],
-            activeStates: ["is_in_vehicle"], qte: .none, qteConfidence: 0,
-            depthClearanceLeft: 0.12, depthClearanceCenter: 0.14, depthClearanceRight: 0.65,
-            roadCenterX: 0.6, hasRoad: true, roadFrac: 0.35, vehFrac: 0.25, lowerCenterVehFrac: 0.28,
-            waterFrac: 0, bottomRightPromptBrightFrac: 0, navSteerAux: 0.2, hasGpsAux: true,
-            visionStuckProb: 0.05, nearestVehicle: nil, detections: [], motionEma: 5.0, isDuplicateFrame: false, visionMs: 3.3
-        )
-        let hints = V3RuleHints(minimapVisible: true, gpsDetected: true, navSteer: 0.2)
-
-        func makeCtx(nowTs: TimeInterval, dt: TimeInterval) -> V3RuleContext {
-            V3RuleContext(
-                nowTs: nowTs, dtStep: dt, s1: fastBlockedS1, s2: drivingPlan, s0: .empty, v3: .empty,
-                corridor: blockedCorridor, ruleHints: hints,
-                navHint: 0.2, openSideSteer: 1.0, isInVehicle: true, isActiveMotionGoal: true,
-                isBlockingInteractive: false, isLockpickHotwire: false, isLockpickLeft: false,
-                allowExitVehicleByIntent: false, triTransitionBlocked: false, recentlyInVehicle: true,
-                lowConfCaution: false, safetyBrakeActive: false, prevExecLy: 0.0, isMuted: { _ in false }
-            )
-        }
-
-        // Tick 1 (accum=0.20s < 0.60s): standard forward avoid-brake with positive openSide steer (+0.85)
-        var ctx = makeCtx(nowTs: 200.0, dt: 0.20)
-        var act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
-        _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
-        XCTAssertEqual(act.fsmOverride, "CORRIDOR_AVOID_BRAKE")
-        XCTAssertEqual(act.l2, 0.65, accuracy: 0.01)
-        XCTAssertEqual(act.r2, 0.0, accuracy: 0.001)
-        XCTAssertGreaterThan(act.lx, 0.80, "Under 0.6s should brake & swerve toward openSide (+0.85)")
-
-        // Tick 2 (accum=0.40s < 0.60s): still CORRIDOR_AVOID_BRAKE
-        ctx = makeCtx(nowTs: 200.2, dt: 0.20)
-        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
-        _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
-        XCTAssertEqual(act.fsmOverride, "CORRIDOR_AVOID_BRAKE")
-
-        // Tick 3 (accum=0.60s >= 0.60s): commits 1.1s CORRIDOR_CRASH_REVERSE with COUNTER-STEER (-openSide * 0.85), cruise floor exempted!
-        ctx = makeCtx(nowTs: 200.4, dt: 0.20)
-        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
-        _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
-        XCTAssertEqual(act.fsmOverride, "CORRIDOR_CRASH_REVERSE")
-        XCTAssertEqual(act.l2, 0.78, accuracy: 0.01)
-        XCTAssertEqual(act.r2, 0.0, accuracy: 0.001, "V3CruiseThrottleFloorRule must exempt CORRIDOR_CRASH_REVERSE")
-        XCTAssertLessThan(act.lx, -0.80, "Crash reverse MUST counter-steer (-openSide * 0.85) so nose swings toward open road!")
-
-        // Mid-reverse (200.4 + 0.50 = 200.90 < 201.50): stays committed to CORRIDOR_CRASH_REVERSE
-        ctx = makeCtx(nowTs: 200.9, dt: 0.10)
-        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.8, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
-        _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
-        XCTAssertEqual(act.fsmOverride, "CORRIDOR_CRASH_REVERSE")
-        XCTAssertLessThan(act.lx, -0.80)
-        XCTAssertEqual(act.r2, 0.0, accuracy: 0.001)
-
-        // After 1.1s reverse (200.4 + 1.15 = 201.55 < 202.30): transitions to 0.8s CORRIDOR_CRASH_PULLOUT (+openSide * 0.72)
-        ctx = makeCtx(nowTs: 201.55, dt: 0.10)
-        act = V3ActionEnvelope(lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.0, l2: 0, buttonsMask: 0, fsmOverride: "NONE")
-        _ = engine.evaluateActionPipeline(context: &ctx, action: &act)
-        XCTAssertEqual(act.fsmOverride, "CORRIDOR_CRASH_PULLOUT")
-        XCTAssertEqual(act.r2, 0.52, accuracy: 0.01)
-        XCTAssertEqual(act.l2, 0.0, accuracy: 0.001)
-        XCTAssertGreaterThan(act.lx, 0.70, "Pullout align must steer forward toward open road (+openSide * 0.72)")
-    }
-
-    func testV3DoorLockpickPostTriProbeAndNoMinimapCircleImmunity() {
-        // 1. OCR Traditional Chinese keyword coverage (#216)
-        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["勾門鎖", "旋轉找正確位置"]), "lockpick_r")
-        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["保持不動", "鎖芯微調"]), "lockpick_r")
-        XCTAssertEqual(NativePS5StudioModel.classifyV3OCRQTEType(from: ["複製鑰匙", "對齊頻率"]), "key_cloner")
-
-        // 2. Live `v3_door_now.jpg` scenario (#219): after 1.25s `ENTER_CAR_HOLD_TRI`, even when `s1.qte == .none`,
-        // `minimapVisible == true`, `OCR == []`, `redGlowRatio == 0.0`, at +0.85s pipeline MUST emit `QTE_HOTWIRE_R`
-        // with active `(RX, RY)` sweep (`LX=0, LY=0, buttons=0`)!
-        let pipeline = WorldModelV3Pipeline()
-        pipeline.resetSession()
-        let enterPlanner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
-        enterPlanner.advanceToNode(id: "enter_and_hotwire", reason: "test_door_probe", nowTs: 1000.0)
-        let enterPlan = enterPlanner.snapshot()
-        let closeCarDet = V3DetBox(label: "vehicle", classIndex: 0, cx: 0.5, cy: 0.55, w: 0.55, h: 0.45, confidence: 0.90)
-        let doorS1 = V3S1Perception(
-            state: .onFoot,
-            stateProbs13: [0, 0, 0, 0.05, 0.90, 0, 0, 0, 0, 0, 0, 0, 0],
-            activeStates: ["is_on_foot"], qte: .none, qteConfidence: 0.0,
-            depthClearanceLeft: 0.6, depthClearanceCenter: 0.20, depthClearanceRight: 0.6,
-            roadCenterX: 0, hasRoad: true, roadFrac: 0.25, vehFrac: 0.35, lowerCenterVehFrac: 0.04,
-            waterFrac: 0, bottomRightPromptBrightFrac: 0, navSteerAux: 0, hasGpsAux: false,
-            visionStuckProb: 0.1, nearestVehicle: closeCarDet, detections: [closeCarDet],
-            motionEma: 0.1, isDuplicateFrame: false, visionMs: 3.0
-        )
-        let emptyHintsMinimapVisible = V3RuleHints(
-            redGlowRatio: 0.0, activeQTEType: "", minimapVisible: true,
-            isKeyClonerDoorMenu: false, isLockedDoorPrompt: false
-        )
-
-        // Hold △ across 1.30s (13 ticks of 0.10s) to complete `ENTER_CAR_HOLD_TRI`
-        var t: TimeInterval = 1000.0
-        var sawHoldTri = false
-        for _ in 0..<14 {
-            t += 0.10
-            let out = pipeline.arbitrateFSM(
-                s2: enterPlan, s1: doorS1, s0: .empty, navHint: 0, v3: .empty,
-                corridor: .empty, pitchLiftRY: 0, nowTs: t, humanTakeover: false,
-                totalAneMs: 5.0, ruleHints: emptyHintsMinimapVisible
-            )
-            if out.fsmOverride == "ENTER_CAR_HOLD_TRI" { sawHoldTri = true }
-        }
-        XCTAssertTrue(sawHoldTri, "Must execute ENTER_CAR_HOLD_TRI before door lockpick probe")
-
-        // Advance +0.90s after △ completion with STILL `minimapVisible=true, s1.qte=.none, OCR=[], redGlow=0.0`!
-        var probeOut: V3PipelineOutput?
-        for _ in 0..<12 {
-            t += 0.10
-            probeOut = pipeline.arbitrateFSM(
-                s2: enterPlan, s1: doorS1, s0: .empty, navHint: 0, v3: .empty,
-                corridor: .empty, pitchLiftRY: 0, nowTs: t, humanTakeover: false,
-                totalAneMs: 5.0, ruleHints: emptyHintsMinimapVisible
-            )
-        }
-        XCTAssertEqual(probeOut?.fsmOverride, "QTE_HOTWIRE_R", "0.8s after △ hold MUST proactively start QTE_HOTWIRE_R even when minimap is visible & s1.qte==none!")
-        let rMag = hypot(Double(probeOut?.rx ?? 0), Double(probeOut?.ry ?? 0)) / 32767.0
-        XCTAssertGreaterThan(rMag, 0.50, "Right stick (R) MUST actively sweep during door lockpick!")
-        XCTAssertEqual(probeOut?.lx ?? 99, 0, "Left stick LX must be 0 during door lockpick")
-        XCTAssertEqual(probeOut?.ly ?? 99, 0, "Left stick LY must be 0 during door lockpick")
-        XCTAssertEqual(probeOut?.buttons ?? 99, 0, "No buttons (no △/○) may be pressed during door lockpick")
-
-        // 3. No-minimap lockpick immunity (#216): 5.0 seconds with `minimapVisible == false` MUST NEVER press ○ or zero RX/RY!
-        let noMinimapLockpickHints = V3RuleHints(
-            redGlowRatio: 0.009, activeQTEType: "lockpick_r", minimapVisible: false
-        )
-        for _ in 0..<100 {
-            t += 0.05 // 5.0s total (> 2.2s V3NoMinimapMenuEscapeRule threshold!)
-            let out = pipeline.arbitrateFSM(
-                s2: enterPlan, s1: doorS1, s0: .empty, navHint: 0, v3: .empty,
-                corridor: .empty, pitchLiftRY: 0, nowTs: t, humanTakeover: false,
-                totalAneMs: 5.0, ruleHints: noMinimapLockpickHints
-            )
-            XCTAssertEqual(out.fsmOverride, "QTE_HOTWIRE_R", "V3NoMinimapMenuEscapeRule & V3StaticSceneNudgeRule must NEVER hijack lockpick QTE")
-            XCTAssertEqual(out.buttons & UInt32(CB_BTN_CIRCLE), 0, "Must NEVER press ○ to cancel lockpick during 5s no-minimap close-up!")
-            let mag = hypot(Double(out.rx), Double(out.ry)) / 32767.0
-            XCTAssertGreaterThan(mag, 0.40, "Right stick (R) must never be zeroed during no-minimap lockpick QTE!")
-        }
-
-        // 4. `enter_and_hotwire` timeout = 30s and paused during active QTE (#216)
-        let planner = V3S2IntentPlanner(initialGoal: "steal_and_sell_car")
-        planner.advanceToNode(id: "enter_and_hotwire", reason: "test_lockpick_timeout", nowTs: 6000.0)
-        let s3Start = planner.snapshot()
-        XCTAssertEqual(s3Start.activeNode.id, "enter_and_hotwire")
-        XCTAssertEqual(s3Start.activeNode.timeoutSec, 30.0, accuracy: 0.1)
-        var s3Snap = s3Start
-        for step in 1...400 {
-            s3Snap = planner.update(
-                s1: doorS1,
-                nowTs: 6000.0 + Double(step) * 0.1, // 40.0s elapsed > 30s timeout!
-                ruleHints: noMinimapLockpickHints
-            )
-        }
-        XCTAssertEqual(s3Snap.activeNode.id, "enter_and_hotwire", "Stage 3 timeout must pause during active QTE and never drop back to find_car")
-
-        // 5. `V3CircularStickQTE` relaxed abort thresholds (#219): 1.85 rev (666°), 12.5s timeout, 0.007 approachThreshold
-        var qte = V3CircularStickQTE()
-        _ = qte.step(dt: 0.05, redGlow: 0.008) // >= 0.007 dark-garage threshold
-        XCTAssertEqual(qte.phase, .fineApproach, "Dark garage redGlow=0.008 must trigger fineApproach (>= 0.007)")
     }
 }

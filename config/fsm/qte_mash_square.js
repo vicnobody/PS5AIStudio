@@ -24,6 +24,10 @@
     const cycle = o.pressFrames + o.releaseFrames;
 
     while (elapsed < o.timeoutSec) {
+      if (ctx.obs && ctx.obs.s1 === "menu") {
+        return { ok: false, reason: "aborted_in_menu", elapsed };
+      }
+      const dt = (ctx.obs && Number(ctx.obs.dt) > 0 && Number(ctx.obs.dt) <= 0.5) ? Number(ctx.obs.dt) : 1 / 60;
       const score = ctx.cv.match(SQUARE_ICON_SIG.roi, SQUARE_ICON_SIG);
 
       if (score >= SQUARE_ICON_SIG.matchScore) {
@@ -34,14 +38,14 @@
       } else {
         yield { buttons: [], stage: "qte_mash_square", tag: "qte_mash_square_check" };
         if (sawPrompt) {
-          goneSec += ctx.obs.dt;
+          goneSec += dt;
           if (goneSec >= o.clearHoldSec) {
             return { ok: true, reason: "square_qte_cleared", elapsed };
           }
         }
       }
 
-      elapsed += ctx.obs.dt;
+      elapsed += dt;
       frame++;
     }
 

@@ -99,6 +99,11 @@
     };
   }
 
+  function safeDt(obs) {
+    const dt = obs && Number(obs.dt);
+    return (dt > 0 && dt <= 0.5) ? dt : 1 / 60;
+  }
+
   function* qte_lockpick(ctx, cfg) {
     const o = Object.assign({
       maxRounds: 3,
@@ -147,6 +152,7 @@
     let sawRing = false;
     let inVehFallbackSweep = false;
     while (elapsed < effectiveWaitCap) {
+      if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
@@ -161,7 +167,7 @@
         confirmStreak = 0;
       }
       yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
-      elapsed += ctx.obs.dt;
+      elapsed += safeDt(ctx.obs);
     }
 
     if (!sawRing) {
@@ -180,6 +186,7 @@
         let waitSec = 0;
         let streak = 0;
         while (waitSec < 1.5 && elapsed < o.timeoutSec) {
+          if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
           lpRound = getLiveLockpickParams(o);
           score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
           if (score >= lpRound.weakScore) {
@@ -189,8 +196,9 @@
             streak = 0;
           }
           yield { stage: "qte_lockpick", tag: "lockpick_wait_ring" };
-          waitSec += ctx.obs.dt;
-          elapsed += ctx.obs.dt;
+          const wdt = safeDt(ctx.obs);
+          waitSec += wdt;
+          elapsed += wdt;
           if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
           if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") return { ok: true, reason: "already_in_vehicle" };
           if (!exitOnInVehicle && heldPeakOnce && sawEngineFalse && ctx.obs.engineRunning) {
@@ -210,6 +218,7 @@
       let camSpinSec = 0;
       const spinAbortSec = Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
+        if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
         score = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
@@ -231,14 +240,16 @@
           let coolOffSec = 0;
           let redClearedSec = 0;
           while (elapsed < o.timeoutSec) {
+            if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
             const lpHold = getLiveLockpickParams(o);
             const liveHoldSec = lpHold.holdSec;
             const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);
             const maxHold = Math.max(liveHoldSec, Number(o.maxHotHoldSec) || 3.5);
             if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
             yield { rx: holdRx, ry: holdRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
-            hold += ctx.obs.dt;
-            elapsed += ctx.obs.dt;
+            const hdt = safeDt(ctx.obs);
+            hold += hdt;
+            elapsed += hdt;
             // 5) 確認解鎖了嗎？
             if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") {
               return { ok: true, reason: "unlocked", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
@@ -252,7 +263,7 @@
               }
               if (ringPresentAtHoldStart && hold >= 0.35) {
                 const curRing = ctx.cv.match(LOCKPICK_RING_SIG.roi, LOCKPICK_RING_SIG);
-                ringGoneSec = curRing < lpHold.weakScore ? (ringGoneSec + ctx.obs.dt) : 0;
+                ringGoneSec = curRing < lpHold.weakScore ? (ringGoneSec + hdt) : 0;
                 if (ringGoneSec >= 0.45) {
                   return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
                 }
@@ -262,7 +273,7 @@
               const curRed = ctx.cv.match(LOCKPICK_HOT_RED_SIG.roi, LOCKPICK_HOT_RED_SIG);
               if (!exitOnInVehicle && !ringPresentAtHoldStart) {
                 // #246 white-roof sunlight ignition: exit cleanly once redScore drops below redFineScore for 0.45s after >= holdSec
-                redClearedSec = curRed < o.redFineScore ? (redClearedSec + ctx.obs.dt) : 0;
+                redClearedSec = curRed < o.redFineScore ? (redClearedSec + hdt) : 0;
                 if (redClearedSec >= 0.45) {
                   return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
                 }
@@ -270,7 +281,7 @@
                   break;
                 }
               } else {
-                coolOffSec = curRed < o.redFineScore ? (coolOffSec + ctx.obs.dt) : 0;
+                coolOffSec = curRed < o.redFineScore ? (coolOffSec + hdt) : 0;
                 if (coolOffSec >= 0.25 || hold >= maxHold) {
                   break;
                 }
@@ -283,13 +294,14 @@
         }
 
         // 3b) 鏡頭狂轉防呆：無泛紅且連續 >= falseRingAbortSec 畫面高速旋轉 → 判定誤觸假鎖環立即中止
+        const sdt = safeDt(ctx.obs);
         if (
           spinMotionTh > 0 &&
           spinAbortSec > 0 &&
           redScore < o.redFineScore &&
           (Number(ctx.obs.motion) || 0) >= spinMotionTh
         ) {
-          camSpinSec += ctx.obs.dt;
+          camSpinSec += sdt;
           if (camSpinSec >= spinAbortSec) {
             return { ok: false, reason: "false_ring_camera_spun", elapsed };
           }
@@ -299,9 +311,9 @@
 
         const isFine = redScore >= o.redFineScore || score >= o.fineScore;
         const degPerSec = isFine ? o.fineDegPerSec : o.coarseDegPerSec;
-        angle += (degPerSec * Math.PI / 180) * ctx.obs.dt;
+        angle += (degPerSec * Math.PI / 180) * sdt;
         yield { rx: Math.cos(angle), ry: Math.sin(angle), stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
-        elapsed += ctx.obs.dt;
+        elapsed += sdt;
 
         if (exitOnInVehicle && ctx.obs.s1 === "in_vehicle") {
           return { ok: true, reason: "unlocked", round, heldPeakOnce: heldPeakOnce, angleDeg: (angle * 180 / Math.PI) % 360 };

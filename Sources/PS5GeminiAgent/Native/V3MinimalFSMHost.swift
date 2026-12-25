@@ -1,6 +1,6 @@
-// V3MinimalFSMHost.swift — 極簡 60Hz 動態 FSM 宿主（~220 行，零外部依賴，嚴格 0% Metal GPU）
+// V3MinimalFSMHost.swift — 極簡 60Hz 動態 FSM 宿主（零外部依賴，嚴格 0% Metal GPU）
 // 雙插槽架構：
-//   Slot 1 (static_guards.js)：啟動靜態載入，熱載入 API 不可改寫（K2–K5 與 30s 單狀態上限）
+//   Slot 1 (static_guards.js)：啟動靜態載入，熱載入 API 不可改寫（K2–K6 與 30s 單狀態上限）
 //   Slot 2 (task.js)         ：可隨時透過 POST /api/v3/fsm/load 原子熱載入，免重編 Swift
 
 import Foundation
@@ -108,6 +108,26 @@ public struct MinimalAction {
     public var r2: Double = 0, l2: Double = 0
     public var buttons: [String] = []
     public var tag: String = "neural_passthrough"
+
+    public init(
+        lx: Double = 0,
+        ly: Double = 0,
+        rx: Double = 0,
+        ry: Double = 0,
+        r2: Double = 0,
+        l2: Double = 0,
+        buttons: [String] = [],
+        tag: String = "neural_passthrough"
+    ) {
+        self.lx = lx
+        self.ly = ly
+        self.rx = rx
+        self.ry = ry
+        self.r2 = r2
+        self.l2 = l2
+        self.buttons = buttons
+        self.tag = tag
+    }
 }
 
 public struct MinimalStepResult {
@@ -155,6 +175,8 @@ public final class V3MinimalFSMHost {
     private var lastOverridesJSON: String?
     private var _registeredSkills: [String] = []
     private var _activeCallStack: [String] = []
+    private var _callCounts: [String: Int] = [:]
+    private var _recentTransitions: [[String: Any]] = []
 
     private static let preludeJS = """
     globalThis.__FSM_OVERRIDES__ = globalThis.__FSM_OVERRIDES__ || {};
@@ -172,29 +194,119 @@ public final class V3MinimalFSMHost {
     let __mainGen = null;
     let __depth = 0;
     const __MAX_DEPTH = 6;
+    const __MAX_RECENT_TRANSITIONS = 12;
     let __callStack = [];
+    let __frameStack = [];
+    let __callCounts = {};
+    let __recentTransitions = [];
+    let __stepCount = 0;
+    let __stoppingRun = false;
+    let __lastLoopTag = "";
+
+    function __incCallCount(name) {
+      const k = String(name || "");
+      if (!k) return 0;
+      __callCounts[k] = (__callCounts[k] || 0) + 1;
+      return __callCounts[k];
+    }
+
+    function __pushTransition(type, from, to, caller, callee, reason) {
+      __recentTransitions.push({
+        type: String(type || "call"),
+        from: String(from || ""),
+        to: String(to || ""),
+        caller: String(caller || ""),
+        callee: String(callee || ""),
+        reason: String(reason || ""),
+        step: __stepCount
+      });
+      if (__recentTransitions.length > __MAX_RECENT_TRANSITIONS) {
+        __recentTransitions.splice(0, __recentTransitions.length - __MAX_RECENT_TRANSITIONS);
+      }
+    }
+
+    function __summarizeReturn(retVal, threwErr) {
+      if (threwErr) {
+        return "throw:" + String(threwErr && threwErr.message ? threwErr.message : threwErr);
+      }
+      if (retVal && typeof retVal === "object") {
+        if (retVal.reason) return String(retVal.reason);
+        if (retVal.outcome) return String(retVal.outcome);
+        if (typeof retVal.ok === "boolean") return retVal.ok ? "ok" : "failed";
+      }
+      if (typeof retVal === "string" && retVal.length > 0) return retVal;
+      return "done";
+    }
 
     function registerSkill(name, fn) { __skills[name] = fn; }
     function __getRegisteredSkills() { return Object.keys(__skills).sort(); }
     function __getActiveCallStack() { return __callStack.slice(); }
+    function __getCallCounts() { return Object.assign({}, __callCounts); }
+    function __getRecentTransitions() { return __recentTransitions.slice(); }
     function __stopRun() {
+      __stoppingRun = true;
       __mainGen = null;
       __callStack = [];
+      __frameStack = [];
       __depth = 0;
+      __stoppingRun = false;
     }
 
     function* call(name, cfg) {
-      if (__depth >= __MAX_DEPTH) return { ok: false, reason: "max_call_depth" };
-      const fn = __skills[name];
-      if (!fn) return { ok: false, reason: "missing_skill:" + name };
+      const callee = String(name || "");
+      const parentFrame = __frameStack.length > 0 ? __frameStack[__frameStack.length - 1] : null;
+      const caller = parentFrame ? parentFrame.name : (__callStack.length > 0 ? __callStack[__callStack.length - 1] : "");
+      if (__depth >= __MAX_DEPTH) {
+        __pushTransition("return", callee, caller, caller, callee, "max_call_depth");
+        return { ok: false, reason: "max_call_depth" };
+      }
+      const fn = __skills[callee];
+      if (!fn) {
+        __pushTransition("return", callee, caller, caller, callee, "missing_skill:" + callee);
+        return { ok: false, reason: "missing_skill:" + callee };
+      }
+      if (parentFrame) {
+        parentFrame.childCalls[callee] = (parentFrame.childCalls[callee] || 0) + 1;
+        if (parentFrame.childCalls[callee] >= 2) {
+          if (parentFrame.pendingLoopRecorded) {
+            parentFrame.pendingLoopRecorded = false;
+          } else {
+            const parentCycle = __incCallCount(caller);
+            __pushTransition("loop", caller, caller, caller, callee, "cycle#" + parentCycle);
+          }
+        }
+      }
+      const cnt = __incCallCount(callee);
+      __pushTransition("call", caller, callee, caller, callee, "call#" + cnt);
       __depth++;
-      __callStack.push(String(name));
-      try { return yield* fn(__ctx, cfg || {}); }
-      finally {
+      __callStack.push(callee);
+      __frameStack.push({ name: callee, childCalls: {}, pendingLoopRecorded: false });
+      let __retVal = undefined;
+      let __threw = null;
+      try {
+        __retVal = yield* fn(__ctx, cfg || {});
+        return __retVal;
+      } catch (err) {
+        __threw = err;
+        throw err;
+      } finally {
         __callStack.pop();
+        __frameStack.pop();
         __depth--;
+        if (!__stoppingRun) {
+          __pushTransition("return", callee, caller, caller, callee, __summarizeReturn(__retVal, __threw));
+        }
       }
     }
+
+    function __recordLoop(reason) {
+      const topFrame = __frameStack.length > 0 ? __frameStack[__frameStack.length - 1] : null;
+      if (!topFrame) return;
+      topFrame.pendingLoopRecorded = true;
+      const cyc = __incCallCount(topFrame.name);
+      __pushTransition("loop", topFrame.name, topFrame.name, topFrame.name, topFrame.name, String(reason || ("cycle#" + cyc)));
+    }
+
     const __ctx = {
       obs: {
         s1: "unknown", motion: 0, zDelta: 1, dt: 1/60, engineRunning: false,
@@ -211,23 +323,43 @@ public final class V3MinimalFSMHost {
       flags: {},
       cv: { match: (roi, sig) => __nativeMatch(roi, sig) },
       call,
+      recordLoop: __recordLoop,
     };
     function __start(entryName, cfg) {
       if (typeof resetStaticGuards === "function") resetStaticGuards();
       const fn = __skills[entryName];
       if (!fn) throw new Error("Entry skill not found: " + entryName);
+      const entry = String(entryName);
       __depth = 0;
-      __callStack = [String(entryName)];
+      __stepCount = 0;
+      __callCounts = {};
+      __recentTransitions = [];
+      __lastLoopTag = "";
+      __callStack = [entry];
+      __frameStack = [{ name: entry, childCalls: {}, pendingLoopRecorded: false }];
+      __incCallCount(entry);
+      __pushTransition("call", "__entry__", entry, "__entry__", entry, "start");
       __mainGen = (function* () {
+        let __entryRet = undefined;
+        let __entryErr = null;
         try {
-          return yield* fn(__ctx, cfg || {});
+          __entryRet = yield* fn(__ctx, cfg || {});
+          return __entryRet;
+        } catch (err) {
+          __entryErr = err;
+          throw err;
         } finally {
+          if (!__stoppingRun) {
+            __pushTransition("return", entry, "__entry__", "__entry__", entry, __summarizeReturn(__entryRet, __entryErr));
+          }
           __callStack = [];
+          __frameStack = [];
           __depth = 0;
         }
       })();
     }
     function __tick(obs) {
+      __stepCount++;
       __ctx.obs = obs;
       let act = Object.assign({ lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"neural" }, obs.mlAct || {});
       let done = false;
@@ -238,13 +370,25 @@ public final class V3MinimalFSMHost {
           if (done) {
             __mainGen = null;
             __callStack = [];
+            __frameStack = [];
             __depth = 0;
           } else if (r.value && typeof r.value === "object") {
             act = Object.assign({ lx:0, ly:0, rx:0, ry:0, r2:0, l2:0, buttons:[], tag:"fsm" }, r.value);
+            const tagStr = act.tag ? String(act.tag) : "";
+            const topFrame = __frameStack.length > 0 ? __frameStack[__frameStack.length - 1] : null;
+            if (topFrame && (tagStr === "main_loop_next_round" || tagStr === "mission_continuous_idle")) {
+              if (__lastLoopTag !== tagStr && !topFrame.pendingLoopRecorded) {
+                topFrame.pendingLoopRecorded = true;
+                const cyc = __incCallCount(topFrame.name);
+                __pushTransition("loop", topFrame.name, topFrame.name, topFrame.name, topFrame.name, tagStr + "#" + cyc);
+              }
+            }
+            __lastLoopTag = tagStr;
           }
         } catch (err) {
           __mainGen = null;
           __callStack = [];
+          __frameStack = [];
           __depth = 0;
           throw err;
         }
@@ -255,9 +399,12 @@ public final class V3MinimalFSMHost {
       }
       __ctx.flags = (g && g.flags) ? g.flags : {};
       if (g && g.stop) {
+        __stoppingRun = true;
         __mainGen = null;
         __callStack = [];
+        __frameStack = [];
         __depth = 0;
+        __stoppingRun = false;
       }
       return {
         action: act,
@@ -265,7 +412,9 @@ public final class V3MinimalFSMHost {
         stopReason: g && g.reason ? String(g.reason) : null,
         flags: __ctx.flags,
         done,
-        callStack: __callStack.slice()
+        callStack: __callStack.slice(),
+        callCounts: Object.assign({}, __callCounts),
+        recentTransitions: __recentTransitions.slice()
       };
     }
     """
@@ -287,6 +436,18 @@ public final class V3MinimalFSMHost {
         return _activeCallStack
     }
 
+    public var callCounts: [String: Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _callCounts
+    }
+
+    public var recentTransitions: [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _recentTransitions
+    }
+
     public var hasCurrentScript: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -298,6 +459,51 @@ public final class V3MinimalFSMHost {
         defer { lock.unlock() }
         _ = ctx?.objectForKeyedSubscript("__stopRun")?.call(withArguments: [])
         _activeCallStack = []
+    }
+
+    private static func normalizeCallCounts(_ raw: Any?) -> [String: Int] {
+        guard let dict = raw as? [AnyHashable: Any] else { return [:] }
+        var out: [String: Int] = [:]
+        out.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            guard let key = k as? String, !key.isEmpty else { continue }
+            if let i = v as? Int {
+                out[key] = i
+            } else if let n = v as? NSNumber {
+                out[key] = n.intValue
+            }
+        }
+        return out
+    }
+
+    private static func normalizeTransitions(_ raw: Any?) -> [[String: Any]] {
+        guard let arr = raw as? [Any] else { return [] }
+        var out: [[String: Any]] = []
+        out.reserveCapacity(min(12, arr.count))
+        for item in arr.suffix(12) {
+            guard let d = item as? [AnyHashable: Any] else { continue }
+            let type = (d["type"] as? String) ?? "call"
+            let from = (d["from"] as? String) ?? ""
+            let to = (d["to"] as? String) ?? ""
+            let caller = (d["caller"] as? String) ?? from
+            let callee = (d["callee"] as? String) ?? to
+            let reason = (d["reason"] as? String) ?? ""
+            let step: Int = {
+                if let i = d["step"] as? Int { return i }
+                if let n = d["step"] as? NSNumber { return n.intValue }
+                return 0
+            }()
+            out.append([
+                "type": type,
+                "from": from,
+                "to": to,
+                "caller": caller,
+                "callee": callee,
+                "reason": reason,
+                "step": step
+            ])
+        }
+        return out
     }
 
     /// Parses and injects `globalThis.__FSM_OVERRIDES__ = JSON.parse(jsonString)` live into the active `JSContext`
@@ -365,6 +571,12 @@ public final class V3MinimalFSMHost {
 
         let skills = (newCtx.objectForKeyedSubscript("__getRegisteredSkills")?.call(withArguments: [])?.toArray() as? [String]) ?? []
         let initialStack = (newCtx.objectForKeyedSubscript("__getActiveCallStack")?.call(withArguments: [])?.toArray() as? [String]) ?? [entrySkill]
+        let initialCounts = Self.normalizeCallCounts(
+            newCtx.objectForKeyedSubscript("__getCallCounts")?.call(withArguments: [])?.toDictionary()
+        )
+        let initialTransitions = Self.normalizeTransitions(
+            newCtx.objectForKeyedSubscript("__getRecentTransitions")?.call(withArguments: [])?.toArray()
+        )
 
         lock.lock()
         if recordAsPrevious {
@@ -375,6 +587,8 @@ public final class V3MinimalFSMHost {
         ctx = newCtx
         _registeredSkills = skills
         _activeCallStack = initialStack
+        _callCounts = initialCounts
+        _recentTransitions = initialTransitions
         lastError = nil
         lock.unlock()
         return .success(())
@@ -417,6 +631,25 @@ public final class V3MinimalFSMHost {
             return .failure(NSError(domain: "V3MinimalFSM", code: 4, userInfo: [NSLocalizedDescriptionKey: "No previous script"]))
         }
         return hotReload(taskScripts: [prev], entrySkill: entrySkill)
+    }
+
+    /// Read-only status snapshot exposing `registeredSkills`, `activeCallStack`, `callCounts`, and `recentTransitions`.
+    public func statusDictionary() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        var dict: [String: Any] = [
+            "initialized": ctx != nil,
+            "hasCurrentScript": currentTaskSource != nil,
+            "hasPreviousScript": previousTaskSource != nil,
+            "registeredSkills": _registeredSkills,
+            "activeCallStack": _activeCallStack,
+            "callCounts": _callCounts,
+            "recentTransitions": _recentTransitions
+        ]
+        if let err = lastError {
+            dict["lastError"] = err
+        }
+        return dict
     }
 
     /// 60Hz 每幀步進（<0.2ms CPU，0% Metal GPU）
@@ -492,6 +725,8 @@ public final class V3MinimalFSMHost {
         let done = (res["done"] as? Bool) ?? false
         let rawStack = (res["callStack"] as? [String]) ?? []
         _activeCallStack = (stop || done) ? [] : rawStack
+        _callCounts = Self.normalizeCallCounts(res["callCounts"])
+        _recentTransitions = Self.normalizeTransitions(res["recentTransitions"])
         return MinimalStepResult(action: act, emergencyStop: stop, stopReason: stopReason, guardFlags: flags, taskDone: done, callStack: _activeCallStack)
     }
 }

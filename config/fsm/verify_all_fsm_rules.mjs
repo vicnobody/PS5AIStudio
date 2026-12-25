@@ -2300,7 +2300,7 @@ test("V3.3 opt_a_driving_shield & opt_a_toggle_shield: high-speed |lx| clamp (eg
   }
 });
 
-test("V3.3 opt_a_driving_shield & opt_a_toggle_shield: R2>0.5 && egoSpeed<0.05 for 2.0s triggers 1.6s reverse+steer with 1.2s cooldown", () => {
+test("V3.3 opt_a_driving_shield & opt_a_toggle_shield: R2>=0.50 && motion<1.2 && egoSpeed<0.05 for 2.0s triggers 1.6s reverse+steer with 1.2s cooldown", () => {
   for (const [skillName, expectedTag] of [
     ["opt_a_driving_shield", "opt_a_ego_stuck_rev"],
     ["opt_a_toggle_shield", "pos:ego_stuck_rev"],
@@ -2320,7 +2320,7 @@ test("V3.3 opt_a_driving_shield & opt_a_toggle_shield: R2>0.5 && egoSpeed<0.05 f
       const r = host.tick(makeObs({
         dt,
         s1: "in_vehicle",
-        motion: 5.5, // High noisy pixel-motion (e.g. tire smoke/rain) must NOT block V3.3 egoSpeed stuck detection!
+        motion: 0.4, // Genuinely pinned against obstacle (< 1.2 motion gate)
         modelVersion: "V3.3-FlowWarp-PhysRisk",
         egoSpeed: 0.02,
         upperHoodLCR: [0.35, 0.70, 0.85], // uR - uL = 0.50 -> steerOpen = clamp(0.90, -0.85, 0.85) = 0.85
@@ -3549,6 +3549,336 @@ test("switch_seat SF + GF K6 switch_seat mask: detects 換座位 prompt, short-t
   assert.ok(sawPressLeft, "must try dpad_left short tap first");
   assert.ok(sawPressRight, "must fall back to dpad_right short tap on attempt 2 if prompt remains");
   assert.ok(returnedToDrive, "must resume driving immediately after seat switch clears prompt");
+});
+
+// ---------------------------------------------------------------------------
+// Live Audit SF Judgement Fixes & Shared __FSM_DRIVING_CORE__ Tests
+// ---------------------------------------------------------------------------
+test("Audit Fix 1a: steal_and_sell_car & main_loop already-in-vehicle bypass skips scan/move/steal/getaway directly into Stage 3 driving", () => {
+  // Part A: main_loop -> steal_and_sell_car started directly while obs.s1 === "in_vehicle"
+  const host = createHost();
+  host.start("main_loop", {
+    maxRounds: 1,
+    continuous: false,
+    scanSec: 5.0,
+    scanOnFirstAttempt: true,
+    approachSec: 7.0,
+    postStealGetawaySec: 1.5,
+    driveSliceSec: 1.0,
+    maxDriveSlices: 1,
+  });
+
+  const seenTags = new Set();
+  let firstStep = null;
+  let finalStep = null;
+  for (let tick = 0; tick < 120; tick++) {
+    const step = host.tick(makeObs({
+      s1: "in_vehicle",
+      motion: 3.2,
+      egoSpeed: 0.28,
+      actConf: 0.70,
+      oodConf: 0.85,
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.4, 0.5, 0.6, 0.8, 0.9, 0.8, 0.6, 0.5, 0.4],
+      mlAct: { lx: 0.0, r2: 0.60, l2: 0.0, buttons: [] },
+    }));
+    assert.equal(step.stop, false);
+    if (!firstStep) firstStep = step;
+    seenTags.add(step.action.tag);
+    if (step.done) {
+      finalStep = step;
+      break;
+    }
+  }
+
+  assert.equal(firstStep.action.tag, "pos:corridor_sf_drive", "tick 1 must enter Stage 3 driving immediately when already in_vehicle");
+  assert.equal(seenTags.has("mission_scan_for_car"), false, "must NOT scan_for_car when already in_vehicle");
+  assert.equal(seenTags.has("mission_move_to_car"), false, "must NOT move_to_car when already in_vehicle");
+  assert.equal(seenTags.has("steal_wake_cam"), false, "must NOT run steal_car when already in_vehicle");
+  assert.equal(seenTags.has("steal_hold_tri"), false, "must NOT press triangle when already in_vehicle");
+  assert.equal(seenTags.has("pos:steal_getaway"), false, "must NOT run blind postStealGetaway burst when already in_vehicle");
+  assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+  const sumA = finalStep.result.lastResult.summary;
+  assert.equal(sumA.alreadyInVehicle, true);
+  assert.equal(sumA.searchAttempts, 0);
+  assert.equal(sumA.approached, false);
+  assert.equal(sumA.stolen, false);
+  assert.equal(sumA.driveSlices, 1);
+
+  // Part B: Cold-boot unknown -> in_vehicle on tick 2 aborts scan immediately into Stage 3 driving without false approached/stolen/getaway
+  const hostCold = createHost();
+  hostCold.start("steal_and_sell_car", {
+    continuous: false,
+    scanSec: 4.0,
+    scanOnFirstAttempt: true,
+    postStealGetawaySec: 1.5,
+    driveSliceSec: 0.5,
+    maxDriveSlices: 1,
+  });
+  const tagsB = [];
+  let doneB = null;
+  for (let tick = 0; tick < 80; tick++) {
+    const step = hostCold.tick(makeObs({
+      s1: tick < 2 ? "unknown" : "in_vehicle",
+      motion: tick < 2 ? 0.1 : 3.0,
+      actConf: 0.65,
+      corridorRoad9: [0.4, 0.5, 0.7, 0.8, 0.9, 0.8, 0.7, 0.5, 0.4],
+    }));
+    if (step.done) {
+      doneB = step;
+      break;
+    }
+    tagsB.push(step.action.tag);
+  }
+  assert.equal(tagsB[2], "pos:corridor_sf_drive", "must jump straight from cold-boot scan to Stage 3 driving as soon as s1===in_vehicle");
+  assert.ok(!tagsB.includes("mission_move_to_car") && !tagsB.includes("steal_hold_tri") && !tagsB.includes("pos:steal_getaway"));
+  assert.ok(doneB && doneB.result.ok);
+  assert.equal(doneB.result.summary.alreadyInVehicle, true);
+  assert.equal(doneB.result.summary.approached, false);
+  assert.equal(doneB.result.summary.stolen, false);
+});
+
+test("Audit Fix 1b: steal_and_sell_car & set_paynspray_waypoint skip opening pause map when gpsDetected===true or minimapGpsConf>=0.35", () => {
+  // 1) gpsDetected === true -> 0 map_waypoint ticks, jumps straight to driving on tick 1!
+  for (const gpsObs of [
+    { gpsDetected: true, minimapGpsConf: 0.0 },
+    { gpsDetected: false, minimapGpsConf: 0.35 },
+    { gpsDetected: false, minimapGpsConf: 0.82 },
+  ]) {
+    const host = createHost();
+    host.start("steal_and_sell_car", {
+      continuous: false,
+      autoMarkPayNSpray: true,
+      driveSliceSec: 0.5,
+      maxDriveSlices: 1,
+    });
+    let sawWaypoint = false;
+    let finalStep = null;
+    for (let i = 0; i < 80; i++) {
+      const step = host.tick(makeObs(Object.assign({
+        s1: "in_vehicle",
+        motion: 3.5,
+        actConf: 0.65,
+        corridorRoad9: [0.4, 0.5, 0.7, 0.8, 0.9, 0.8, 0.7, 0.5, 0.4],
+      }, gpsObs)));
+      if (step.action.tag.indexOf("paynspray_waypoint") >= 0 || step.flags.actionMaskStage === "map_waypoint") {
+        sawWaypoint = true;
+      }
+      if (step.done) {
+        finalStep = step;
+        break;
+      }
+    }
+    assert.equal(sawWaypoint, false, `must skip pause map when GPS already active (${JSON.stringify(gpsObs)})`);
+    assert.ok(finalStep && finalStep.done && finalStep.result.ok);
+    assert.equal(finalStep.result.summary.payNSprayMarked, true);
+    assert.equal(finalStep.result.summary.payNSpraySkippedAlreadyActive, true);
+  }
+
+  // 2) Direct set_paynspray_waypoint call also skips immediately when minimapGpsConf >= 0.35 (unless force: true)
+  const hostDirect = createHost();
+  hostDirect.start("set_paynspray_waypoint", {});
+  const directStep = hostDirect.tick(makeObs({ s1: "in_vehicle", gpsDetected: false, minimapGpsConf: 0.40 }));
+  assert.equal(directStep.done, true);
+  assert.equal(directStep.result.ok, true);
+  assert.equal(directStep.result.skipped, true);
+  assert.equal(directStep.result.reason, "gps_already_active");
+
+  // 3) When gpsDetected === false && minimapGpsConf < 0.35 (0.12), autoMarkPayNSpray DOES invoke set_paynspray_waypoint
+  const hostNeedWp = createHost();
+  hostNeedWp.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: true,
+    driveSliceSec: 0.3,
+    maxDriveSlices: 1,
+  });
+  const firstNeedWp = hostNeedWp.tick(makeObs({ s1: "in_vehicle", gpsDetected: false, minimapGpsConf: 0.12 }));
+  assert.equal(firstNeedWp.action.tag, "pos:set_paynspray_waypoint");
+  assert.deepEqual(Array.from(firstNeedWp.action.buttons), ["options"]);
+});
+
+test("Audit Fix 1c: NO false ego_stuck_rev (or V3.3 bumper_unstuck) when motion >= 1.2 or commanded act.r2 < 0.50", () => {
+  for (const [skillName, stuckTag] of [
+    ["opt_a_driving_shield", "opt_a_ego_stuck_rev"],
+    ["opt_a_toggle_shield", "pos:ego_stuck_rev"],
+  ]) {
+    // Case A: 09:06 dump scenario — moving / slow turn (motion = 1.20..2.80) with under-reported V3.3 egoSpeed (0.02..0.16) & high r2=0.80
+    for (const mot of [1.2, 1.45, 2.8]) {
+      const hostMoving = createHost();
+      hostMoving.start(skillName, { durationSec: 12.0 });
+      for (let i = 0; i < 150; i++) {
+        const step = hostMoving.tick(makeObs({
+          dt: 1 / 30,
+          s1: "in_vehicle",
+          modelVersion: "V3.3-FlowWarp-PhysRisk",
+          egoSpeed: 0.02,
+          motion: mot,
+          actConf: 0.70,
+          corridorRoad9: [0.4, 0.5, 0.7, 0.8, 0.9, 0.8, 0.7, 0.5, 0.4],
+          mlAct: { lx: 0.25, r2: 0.95, l2: 0.0, buttons: [] },
+        }));
+        assert.notEqual(step.action.tag, stuckTag, `${skillName}: motion=${mot} >= 1.2 must NEVER trigger ${stuckTag}`);
+        assert.notEqual(step.action.tag, "pos:bumper_unstuck", `${skillName}: V3.3 slow turn motion=${mot} must NOT fall through to bumper_unstuck`);
+        assert.equal(step.action.l2, 0, `${skillName}: moving turn motion=${mot} must not slam reverse`);
+      }
+    }
+
+    // Case B: Commanded throttle act.r2 < 0.50 (e.g. cautious corridor turn r2=0.35 or cruise_floor r2=0.36)
+    // EVEN WHEN raw mlAct.r2 === 0.98 and motion === 0.2, egoSpeed === 0.02!
+    const hostLowThrottle = createHost();
+    hostLowThrottle.sandbox.__FSM_OVERRIDES__ = {
+      version: 1,
+      nodeParams: {
+        [skillName]: { takeoverActConf: 1.01, corridorCruiseR2: 0.42 },
+      },
+    };
+    hostLowThrottle.start(skillName, { durationSec: 12.0 });
+    for (let i = 0; i < 150; i++) {
+      const step = hostLowThrottle.tick(makeObs({
+        dt: 1 / 30,
+        s1: "in_vehicle",
+        modelVersion: "V3.3-FlowWarp-PhysRisk",
+        egoSpeed: 0.02,
+        motion: 0.25,
+        corridorDepth9: [0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80],
+        corridorRoad9: [0.4, 0.5, 0.7, 0.8, 0.9, 0.8, 0.7, 0.5, 0.4],
+        mlAct: { lx: 0.0, r2: 0.98, l2: 0.0, buttons: [] }, // raw mlAct.r2=0.98 overridden down to ~0.42 (< 0.50)!
+      }));
+      assert.ok(step.action.r2 < 0.50, `expected commanded act.r2 < 0.50, got ${step.action.r2}`);
+      assert.notEqual(step.action.tag, stuckTag, `${skillName}: commanded act.r2 < 0.50 must NEVER accumulate ${stuckTag} even when mlAct.r2=0.98`);
+      assert.notEqual(step.action.tag, "pos:bumper_unstuck");
+    }
+  }
+});
+
+test("Audit Fix 1d: switch_seat probe skipped when motion >= 1.5 or s1 !== in_vehicle (crashGrace/flicker), and resets stuck timers", () => {
+  for (const skillName of ["opt_a_toggle_shield", "opt_a_driving_shield"]) {
+    let switchMatchCalls = 0;
+    const host = createHost({
+      matcher: (_roi, sig) => {
+        if (sig && sig.id && sig.id.indexOf("switch_seat") === 0) {
+          switchMatchCalls++;
+          return 0.92;
+        }
+        return 0.0;
+      },
+    });
+    host.start(skillName, { durationSec: 15.0, exitOnStateChange: false });
+
+    // 1) Moving at motion = 1.55 (>= 1.5) in_vehicle -> ZERO switch_seat CV probes!
+    for (let i = 0; i < 40; i++) {
+      const step = host.tick(makeObs({ s1: "in_vehicle", motion: 1.55 }));
+      assert.ok(step.action.tag.indexOf("switch_seat") < 0);
+    }
+    assert.equal(switchMatchCalls, 0, `${skillName}: must NEVER probe switch_seat when motion >= 1.5`);
+
+    // 2) Crash-grace / S1 flicker to on_foot even when stationary (motion = 0.1) -> ZERO switch_seat CV probes!
+    for (let i = 0; i < 20; i++) {
+      const step = host.tick(makeObs({ s1: "on_foot", motion: 0.1 }));
+      assert.ok(step.action.tag.indexOf("switch_seat") < 0);
+    }
+    assert.equal(switchMatchCalls, 0, `${skillName}: must NEVER probe switch_seat during s1 !== in_vehicle crashGrace/flicker`);
+  }
+
+  // 3) Pre-accumulated 1.9s of egoStuckTimer before switch_seat MUST reset to 0 so car drives forward (not reverse!) right after seat switch
+  let promptVisible = false;
+  const hostReset = createHost({
+    matcher: (_roi, sig) => (promptVisible && sig && sig.id && sig.id.indexOf("switch_seat") === 0 ? 0.88 : 0.05),
+  });
+  hostReset.start("opt_a_toggle_shield", { durationSec: 20.0 });
+
+  // Accumulate ~1.8s (108 ticks @ 60Hz) of pinned throttle (< 2.0s threshold) while switch_seat prompt is hidden
+  for (let i = 0; i < 108; i++) {
+    const s = hostReset.tick(makeObs({
+      dt: 1 / 60,
+      s1: "in_vehicle",
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.02,
+      motion: 0.1,
+      mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
+    }));
+    assert.notEqual(s.action.tag, "pos:ego_stuck_rev");
+  }
+
+  // Now passenger prompt appears -> switch_seat runs and clears prompt
+  promptVisible = true;
+  let switched = false;
+  for (let i = 0; i < 200; i++) {
+    const s = hostReset.tick(makeObs({
+      dt: 1 / 60,
+      s1: "in_vehicle",
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.02,
+      motion: 0.1,
+      mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
+    }));
+    if (s.action.tag === "pos:switch_seat_press_dpad_left") {
+      switched = true;
+      promptVisible = false;
+    }
+    if (switched && s.action.tag !== "pos:switch_seat_press_dpad_left" && s.action.tag !== "pos:switch_seat_wait") {
+      // Returned from switch_seat! Next 60 ticks (1.0s) MUST NOT trigger ego_stuck_rev because egoStuckTimer was reset to 0!
+      assert.notEqual(s.action.tag, "pos:ego_stuck_rev", "must not reverse immediately after switching seats");
+      for (let k = 0; k < 60; k++) {
+        const post = hostReset.tick(makeObs({
+          dt: 1 / 60,
+          s1: "in_vehicle",
+          modelVersion: "V3.3-FlowWarp-PhysRisk",
+          egoSpeed: 0.02,
+          motion: 0.1,
+          mlAct: { lx: 0.0, r2: 0.80, l2: 0.0, buttons: [] },
+        }));
+        assert.notEqual(post.action.tag, "pos:ego_stuck_rev", `egoStuckTimer must start fresh from 0 after switch_seat (tick ${k})`);
+      }
+      break;
+    }
+  }
+  assert.ok(switched, "expected switch_seat to run");
+});
+
+test("Audit Fix 1e & Refactor: steal_car skips wake_cam on qteCls===1, menu aborts theft QTEs, and standalone opt_a_driving_shield preserves legacy OOD caution", () => {
+  // 1) steal_car with qteCls === 1 (door △ prompt already visible) skips 1.45s steal_wake_cam even when skipWake is false!
+  const hostWake = createHost({ matcher: () => 0.10 });
+  hostWake.start("steal_car", { skipWake: false, holdTriSec: 0.2, lockpickWaitSec: 0.2, waitSeatedSec: 0.1 });
+  const w1 = hostWake.tick(makeObs({ s1: "on_foot", qteCls: 1, motion: 0.1, engineRunning: false }));
+  assert.equal(w1.action.tag, "steal_hold_tri", "qteCls===1 must skip redundant steal_wake_cam straight to steal_hold_tri");
+
+  // 2) s1 === "menu" aborts steal_car, k3_hotwire, qte_lockpick, and qte_mash_square immediately without pressing theft buttons
+  for (const skill of ["steal_car", "k3_hotwire", "qte_lockpick", "qte_mash_square"]) {
+    const h = createHost({ matcher: () => 0.95 });
+    h.start(skill, {});
+    const step = h.tick(makeObs({ s1: "menu", motion: 0.0, engineRunning: false }));
+    assert.equal(step.done, true, `${skill} must abort immediately when s1 === 'menu'`);
+    assert.equal(step.result.ok, false);
+    assert.equal(step.result.reason, "aborted_in_menu");
+  }
+
+  // 3) Shared __FSM_DRIVING_CORE__ exported cleanly AND standalone opt_a_driving_shield (without rule_toggles.js) still works 100%
+  const fullHost = createHost();
+  assert.equal(typeof fullHost.sandbox.__FSM_DRIVING_CORE__.computeCorridorSteerAndThrottle, "function");
+  assert.equal(typeof fullHost.sandbox.__FSM_DRIVING_CORE__.computeHighSpeedLxCap, "function");
+  assert.equal(typeof fullHost.sandbox.__FSM_DRIVING_CORE__.isEgoStuckFrame, "function");
+
+  const standaloneSandbox = { console, Math, Number, String, Boolean, Object, Array, Error, __nativeMatch: () => 0 };
+  standaloneSandbox.globalThis = standaloneSandbox;
+  const standaloneCtx = vm.createContext(standaloneSandbox);
+  vm.runInContext(HOST_PRELUDE_JS, standaloneCtx);
+  vm.runInContext(readFsmFile("static_guards.js"), standaloneCtx);
+  vm.runInContext(readFsmFile("opt_a_driving_shield.js"), standaloneCtx);
+  standaloneSandbox.__start("opt_a_driving_shield", {});
+  const rLegacyOod = standaloneSandbox.__tick(makeObs({
+    s1: "in_vehicle",
+    motion: 8.0,
+    upperHoodLCR: [0.78, 0.80, 0.80],
+    rawFrameDiff: 2.0,
+    actConf: 0.30,
+    oodConf: 0.40,
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    mlAct: { lx: 0.05, r2: 0.80, l2: 0.0, buttons: [] },
+  }));
+  assert.equal(rLegacyOod.action.tag, "opt_a_ood_caution");
+  assert.ok(Math.abs(rLegacyOod.action.r2 - 0.52) < 0.02);
 });
 
 // ---------------------------------------------------------------------------
