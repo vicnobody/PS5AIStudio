@@ -188,6 +188,12 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
     public let gpsBehindVehicle: Bool
     /// True when a U-turn is required (`gpsBehindVehicle == true`), commanding strong `±0.95` turn steer.
     public let gpsUturnNeeded: Bool
+    /// Dual-band Mint-Cyan GPS lookahead: NEAR band (`~6..19 px` @ 360p / `~15..38 px` @ 720p) steer in `[-1, +1]`.
+    public let minimapNearSteer: Double
+    /// Dual-band Mint-Cyan GPS lookahead: FAR band (`80–200 ft` upcoming turn) steer in `[-1, +1]`.
+    public let minimapFarSteer: Double
+    /// Upcoming turn severity in `[0, 1]` (`>= 0.35` signals an upcoming turn 2–3s early for pre-braking & lane pre-positioning).
+    public let minimapTurnAhead: Double
 
     public init(
         arrowDetected: Bool,
@@ -203,7 +209,10 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         correctedNavSteer: Double,
         depthAlignedBias: Double,
         gpsBehindVehicle: Bool = false,
-        gpsUturnNeeded: Bool = false
+        gpsUturnNeeded: Bool = false,
+        minimapNearSteer: Double = 0.0,
+        minimapFarSteer: Double = 0.0,
+        minimapTurnAhead: Double = 0.0
     ) {
         self.arrowDetected = arrowDetected
         self.arrowHeadingDeg = arrowHeadingDeg
@@ -219,6 +228,9 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.depthAlignedBias = depthAlignedBias
         self.gpsBehindVehicle = gpsBehindVehicle
         self.gpsUturnNeeded = gpsUturnNeeded
+        self.minimapNearSteer = minimapNearSteer.isFinite ? max(-1.0, min(1.0, minimapNearSteer)) : 0.0
+        self.minimapFarSteer = minimapFarSteer.isFinite ? max(-1.0, min(1.0, minimapFarSteer)) : 0.0
+        self.minimapTurnAhead = minimapTurnAhead.isFinite ? max(0.0, min(1.0, minimapTurnAhead)) : 0.0
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -226,6 +238,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         case gpsRouteDetected, gpsRouteColor, gpsConf, gpsHeadingDeg
         case correctedTurnDeg, correctedNavSteer, depthAlignedBias
         case gpsBehindVehicle, gpsUturnNeeded
+        case minimapNearSteer, minimapFarSteer, minimapTurnAhead
     }
 
     public init(from decoder: Decoder) throws {
@@ -244,6 +257,9 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.depthAlignedBias = try c.decode(Double.self, forKey: .depthAlignedBias)
         self.gpsBehindVehicle = try c.decodeIfPresent(Bool.self, forKey: .gpsBehindVehicle) ?? false
         self.gpsUturnNeeded = try c.decodeIfPresent(Bool.self, forKey: .gpsUturnNeeded) ?? false
+        self.minimapNearSteer = try c.decodeIfPresent(Double.self, forKey: .minimapNearSteer) ?? 0.0
+        self.minimapFarSteer = try c.decodeIfPresent(Double.self, forKey: .minimapFarSteer) ?? 0.0
+        self.minimapTurnAhead = try c.decodeIfPresent(Double.self, forKey: .minimapTurnAhead) ?? 0.0
     }
 
     public var arrowFacingCamera: Bool {
@@ -314,6 +330,9 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
             "depthAlignedBias": (depthAlignedBias * 1000.0).rounded() / 1000.0,
             "gpsBehindVehicle": gpsBehindVehicle,
             "gpsUturnNeeded": gpsUturnNeeded,
+            "minimapNearSteer": (minimapNearSteer * 1000.0).rounded() / 1000.0,
+            "minimapFarSteer": (minimapFarSteer * 1000.0).rounded() / 1000.0,
+            "minimapTurnAhead": (minimapTurnAhead * 1000.0).rounded() / 1000.0,
             "depthTargetSector": targetSectorIdx == 0 ? "L" : (targetSectorIdx == 2 ? "R" : "C"),
             "depthTargetClearance": (targetSectorClear * 1000.0).rounded() / 1000.0,
             "depthGpsConflict": conflict
@@ -475,6 +494,10 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let corridorDepth9: [Double]
     /// Pure-CPU 9-bin SemSeg road-minus-obstacle score (`y in [38%..78%]`, `x in [5%..95%]`, clamped to [0, 1]).
     public let corridorRoad9: [Double]
+    /// Pure-CPU 9-bin thin-pole / concrete-pillar detector (`y in [28%..62%]`, `x in [10%..90%]`, 95th-pct nearness of `!roadSeg` pixels in [0, 1]).
+    public let poleProx9: [Double]
+    /// Central-strip (`x in [42%..58%]`) thin-pole / concrete-pillar near-depth proximity in [0, 1].
+    public let pillarCenterProx: Double
     /// Pure-CPU bottom-left minimap magenta/purple GPS route lookahead steer in [-1, +1] and confidence in [0, 1].
     public let minimapNavSteer: Double
     public let minimapGpsConf: Double
@@ -523,6 +546,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         upperHoodClearanceRight: Double = 0.85,
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
         corridorRoad9: [Double] = Array(repeating: 0.5, count: 9),
+        poleProx9: [Double] = Array(repeating: 0.0, count: 9),
+        pillarCenterProx: Double = 0.0,
         minimapNavSteer: Double = 0.0,
         minimapGpsConf: Double = 0.0,
         minimapNav: V3MinimapNavSnapshot = .empty,
@@ -556,6 +581,10 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.upperHoodClearanceRight = upperHoodClearanceRight
         self.corridorDepth9 = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
         self.corridorRoad9 = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
+        self.poleProx9 = (poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
+        }
+        self.pillarCenterProx = pillarCenterProx.isFinite ? max(0.0, min(1.0, pillarCenterProx)) : 0.0
         self.minimapNavSteer = minimapNavSteer.isFinite ? max(-1.0, min(1.0, minimapNavSteer)) : 0.0
         self.minimapGpsConf = minimapGpsConf.isFinite ? max(0.0, min(1.0, minimapGpsConf)) : 0.0
         self.minimapNav = minimapNav
@@ -3194,7 +3223,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "minimapNav": out.s1.minimapNav.toDictionary(depthClearanceLCR: [out.s1.depthClearanceLeft, out.s1.depthClearanceCenter, out.s1.depthClearanceRight]),
             "corridorDepth9": out.s1.corridorDepth9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.85 },
             "corridorRoad9": out.s1.corridorRoad9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.5 },
+            "poleProx9": out.s1.poleProx9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.0 },
+            "pillarCenterProx": out.s1.pillarCenterProx.isFinite ? (out.s1.pillarCenterProx * 1000.0).rounded() / 1000.0 : 0.0,
             "minimapNavSteer": out.s1.minimapNavSteer.isFinite ? (out.s1.minimapNavSteer * 1000.0).rounded() / 1000.0 : 0.0,
+            "minimapNearSteer": out.s1.minimapNav.minimapNearSteer.isFinite ? (out.s1.minimapNav.minimapNearSteer * 1000.0).rounded() / 1000.0 : 0.0,
+            "minimapFarSteer": out.s1.minimapNav.minimapFarSteer.isFinite ? (out.s1.minimapNav.minimapFarSteer * 1000.0).rounded() / 1000.0 : 0.0,
+            "minimapTurnAhead": out.s1.minimapNav.minimapTurnAhead.isFinite ? (out.s1.minimapNav.minimapTurnAhead * 1000.0).rounded() / 1000.0 : 0.0,
             "minimapGpsConf": out.s1.minimapGpsConf.isFinite ? (out.s1.minimapGpsConf * 1000.0).rounded() / 1000.0 : 0.0,
             "gpsDetected": out.s1.hasGpsAux || out.s1.minimapGpsConf >= 0.35,
             "gpsBehindVehicle": out.s1.minimapNav.gpsBehindVehicle,
@@ -4056,6 +4090,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let (uClearL, uClearC, uClearR) = Self.computeUpperHoodDepthClearance(depthArr)
         let corridorDepth9 = Self.computeCorridorDepth9(depthArr)
         let corridorRoad9 = Self.computeCorridorRoad9(semArr)
+        let (poleProx9, pillarCenterProx) = Self.computePoleProx9(
+            depthArr,
+            semArr: semArr,
+            excludeEgoProtagonist: excludeEgoProtagonist
+        )
 
         let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
             if !hasStateEma {
@@ -4168,6 +4207,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             upperHoodClearanceRight: uClearR,
             corridorDepth9: corridorDepth9,
             corridorRoad9: corridorRoad9,
+            poleProx9: poleProx9,
+            pillarCenterProx: pillarCenterProx,
             minimapNavSteer: minimapNavSteer,
             minimapGpsConf: minimapGpsConf,
             minimapNav: minimapNav,
@@ -4592,6 +4633,174 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         default:
             return fallback
         }
+    }
+
+    /// Pure-CPU 9-bin thin-pole / concrete-pillar depth+roadSeg detector (`< 0.05 ms` CPU, 0% Metal GPU):
+    /// Scans the windshield corridor (`y in [28%..62%]`, `x in [10%..90%]`) at full horizontal resolution (`stepX = 1`, `stepY = 2`)
+    /// so thin 12px utility poles (`2..3 px` wide on `[144×256]` depth) are never skipped.
+    /// Computes per-bin 95th-percentile near-depth proximity of NON-ROAD pixels (`softmax(sem)[2] < 0.35`, excluding ego SUV roof
+    /// `class 3` at `y >= 54%, x in [34%..66%]` and on-foot protagonist torso `class 7`), plus `pillarCenterProx` across `[42%..58%]`.
+    /// Returns `(9 × 0.0, 0.0)` when `depthArr` or `semArr` is nil or malformed.
+    public static func computePoleProx9(
+        _ depthArr: MLMultiArray?,
+        semArr: MLMultiArray?,
+        excludeEgoProtagonist: Bool = false
+    ) -> (poleProx9: [Double], pillarCenterProx: Double) {
+        let fallback = (Array(repeating: 0.0, count: 9), 0.0)
+        guard let dArr = depthArr, let sArr = semArr else { return fallback }
+        let dRank = dArr.shape.count
+        let sRank = sArr.shape.count
+        guard dRank >= 2, sRank >= 3 else { return fallback }
+
+        let dH = dArr.shape[dRank - 2].intValue
+        let dW = dArr.shape[dRank - 1].intValue
+        let sC = sArr.shape[sRank - 3].intValue
+        let sH = sArr.shape[sRank - 2].intValue
+        let sW = sArr.shape[sRank - 1].intValue
+        guard dH >= 8, dW >= 18, sC >= 4, sH >= 8, sW >= 18 else { return fallback }
+
+        let numClasses = min(Self.semC, sC)
+        let dSH = dArr.strides[dRank - 2].intValue
+        let dSW = dArr.strides[dRank - 1].intValue
+        let sSC = sArr.strides[sRank - 3].intValue
+        let sSH = sArr.strides[sRank - 2].intValue
+        let sSW = sArr.strides[sRank - 1].intValue
+        let sameDims = (dH == sH && dW == sW)
+
+        let y0 = max(0, min(dH - 1, Int(Double(dH) * 0.28)))
+        let y1 = max(y0 + 1, min(dH, Int(Double(dH) * 0.62)))
+        let xMin = max(0, min(dW - 9, Int(Double(dW) * 0.10)))
+        let xMax = max(xMin + 9, min(dW, Int(Double(dW) * 0.90)))
+        let spanX = xMax - xMin
+        let stepY = dH >= 64 ? 2 : 1
+        let stepX = 1 // Full horizontal resolution so thin 2px utility poles are never aliased out
+
+        // Ego SUV roof mask (`class 3 = Vehicle` at bottom-center `y >= 54%, x in [34%..66%]`)
+        let roofY0 = Int(Double(dH) * 0.54)
+        let roofX0 = Int(Double(dW) * 0.34)
+        let roofX1 = Int(Double(dW) * 0.66)
+        // On-foot protagonist head/torso mask (`class 7 = Person` at `y >= 42%, x in [30%..68%]`)
+        let egoPY0 = Int(Double(dH) * 0.42)
+        let egoPX0 = Int(Double(dW) * 0.30)
+        let egoPX1 = Int(Double(dW) * 0.68)
+        // Central pillar strip (`x in [42%..58%]`)
+        let centerStripX0 = Int(Double(dW) * 0.42)
+        let centerStripX1 = Int(Double(dW) * 0.58)
+        let minNonRoadHits = 3
+
+        let readDepth: (Int) -> Double
+        switch dArr.dataType {
+        case .float16:
+            let p = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+            readDepth = { Double(p[$0]) }
+        case .float32:
+            let p = dArr.dataPointer.bindMemory(to: Float.self, capacity: dArr.count)
+            readDepth = { Double(p[$0]) }
+        case .double:
+            let p = dArr.dataPointer.bindMemory(to: Double.self, capacity: dArr.count)
+            readDepth = { p[$0] }
+        default:
+            return fallback
+        }
+
+        // Exact softmax roadProb < 0.35 check (`sum_{c != 2} exp(L_c - L_2) > 1.857142857`), with fast bounds skipping exp() on >95% of pixels!
+        // Also returns argmax class for ego SUV roof / ego protagonist filtering.
+        let readSemClassAndIsNonRoad: (Int) -> (cls: Int, isNonRoad: Bool)
+        let makeSemEval: (@escaping (Int) -> Double) -> ((Int) -> (Int, Bool)) = { readLogit in
+            let roadThresholdSum = (1.0 - 0.35) / 0.35 // 1.857142857
+            let fastHighDiff = log(roadThresholdSum) // +0.61904
+            let fastLowDiff = log(roadThresholdSum / Double(max(1, numClasses - 1))) // ~ -1.327
+            return { pxBase in
+                let roadL = readLogit(2 * sSC + pxBase)
+                var bestC = 2
+                var bestL = roadL
+                var maxOtherDiff = -Double.greatestFiniteMagnitude
+                for c in 0..<numClasses where c != 2 {
+                    let v = readLogit(c * sSC + pxBase)
+                    if v > bestL { bestL = v; bestC = c }
+                    let diff = v - roadL
+                    if diff > maxOtherDiff { maxOtherDiff = diff }
+                }
+                if maxOtherDiff > fastHighDiff {
+                    return (bestC, true)
+                }
+                if maxOtherDiff < fastLowDiff {
+                    return (bestC, false)
+                }
+                var sumExp = 0.0
+                for c in 0..<numClasses where c != 2 {
+                    sumExp += exp(readLogit(c * sSC + pxBase) - roadL)
+                }
+                return (bestC, sumExp > roadThresholdSum)
+            }
+        }
+
+        switch sArr.dataType {
+        case .float16:
+            let p = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+            readSemClassAndIsNonRoad = makeSemEval { Double(p[$0]) }
+        case .float32:
+            let p = sArr.dataPointer.bindMemory(to: Float.self, capacity: sArr.count)
+            readSemClassAndIsNonRoad = makeSemEval { Double(p[$0]) }
+        case .double:
+            let p = sArr.dataPointer.bindMemory(to: Double.self, capacity: sArr.count)
+            readSemClassAndIsNonRoad = makeSemEval { p[$0] }
+        default:
+            return fallback
+        }
+
+        var poleProx9 = Array(repeating: 0.0, count: 9)
+        var binVals: [Double] = []
+        binVals.reserveCapacity(768)
+        var centerVals: [Double] = []
+        centerVals.reserveCapacity(1024)
+
+        for b in 0..<9 {
+            let bx0 = xMin + (b * spanX) / 9
+            let bx1 = max(bx0 + 1, xMin + ((b + 1) * spanX) / 9)
+            binVals.removeAll(keepingCapacity: true)
+            var y = y0
+            while y < y1 {
+                let dRow = y * dSH
+                let sy = sameDims ? y : min(sH - 1, (y * sH) / dH)
+                let sRow = sy * sSH
+                var x = bx0
+                while x < bx1 {
+                    let sx = sameDims ? x : min(sW - 1, (x * sW) / dW)
+                    let (cls, isNonRoad) = readSemClassAndIsNonRoad(sRow + sx * sSW)
+                    if isNonRoad {
+                        let isEgoRoof = (cls == 3 && y >= roofY0 && x >= roofX0 && x < roofX1)
+                        let isEgoPerson = (excludeEgoProtagonist && cls == 7 && y >= egoPY0 && x >= egoPX0 && x < egoPX1)
+                        if !isEgoRoof && !isEgoPerson {
+                            let raw = readDepth(dRow + x * dSW)
+                            let nearness = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
+                            binVals.append(nearness)
+                            if x >= centerStripX0 && x < centerStripX1 {
+                                centerVals.append(nearness)
+                            }
+                        }
+                    }
+                    x += stepX
+                }
+                y += stepY
+            }
+            if binVals.count >= minNonRoadHits {
+                binVals.sort()
+                let p95Idx = min(binVals.count - 1, (binVals.count * 95) / 100)
+                let v = binVals[p95Idx]
+                poleProx9[b] = v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+            }
+        }
+
+        var centerStripProx = 0.0
+        if centerVals.count >= minNonRoadHits {
+            centerVals.sort()
+            let p95Idx = min(centerVals.count - 1, (centerVals.count * 95) / 100)
+            let v = centerVals[p95Idx]
+            centerStripProx = v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+        }
+        let pillarCenterProx = max(poleProx9[4], centerStripProx)
+        return (poleProx9, pillarCenterProx)
     }
 
     // Precomputed 120-angle (3° step) unit vectors for blazing <0.05ms minimap arrow template matching
@@ -5168,6 +5377,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var depthAlignedBias = 0.0
         var gpsBehindVehicle = false
         var gpsUturnNeeded = false
+        var minimapNearSteer = 0.0
+        var minimapFarSteer = 0.0
+        var minimapTurnAhead = 0.0
 
         if gpsDetected && !activePts.isEmpty {
             let refArrow = arrowDetected ? arrowHeadingDeg : 0.0
@@ -5178,10 +5390,26 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             let lookPeak = max(10.0, Double(roiH) * 0.38)
             let lookSigma = max(14.0, Double(roiH) * 0.44)
 
+            // Resolution-scaled Dual-Band Mint-Cyan Lookahead:
+            // At 360p (fwdSpan≈58px): NEAR ≈ [6..19px], FAR ≈ [19..67px]
+            // At 720p (fwdSpan≈116px): NEAR ≈ [12..38px], FAR ≈ [38..133px] (80–200+ ft upcoming intersection!)
+            let fwdSpan = max(24.0, Double(h) * 0.161)
+            let nearMaxDist = fwdSpan * 0.33
+            let farMaxDist = fwdSpan * 1.15
+            let farPeakDist = fwdSpan * 0.58
+            let farSigmaDist = max(12.0, fwdSpan * 0.42)
+
             var allVecX = 0.0, allVecY = 0.0, allWt = 0.0
             var aheadVecX = 0.0, aheadVecY = 0.0, aheadWt = 0.0
             var aheadCount = 0
             var behindCount = 0
+
+            var nearVecX = 0.0, nearVecY = 0.0, nearWt = 0.0
+            var nearPosX = 0.0, nearPosY = 0.0
+            var nearCount = 0
+            var farVecX = 0.0, farVecY = 0.0, farWt = 0.0
+            var farPosX = 0.0, farPosY = 0.0
+            var farCount = 0
 
             for pt in activePts {
                 let dx = Double(pt.px) - discCX
@@ -5202,6 +5430,23 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     aheadVecY += uy * dWt
                     aheadWt += dWt
                     aheadCount += 1
+
+                    if dist <= nearMaxDist {
+                        nearVecX += ux
+                        nearVecY += uy
+                        nearPosX += dx
+                        nearPosY += dy
+                        nearWt += 1.0
+                        nearCount += 1
+                    } else if dist <= farMaxDist {
+                        let fWt = exp(-pow((dist - farPeakDist) / farSigmaDist, 2.0))
+                        farVecX += ux * fWt
+                        farVecY += uy * fWt
+                        farPosX += dx * fWt
+                        farPosY += dy * fWt
+                        farWt += fWt
+                        farCount += 1
+                    }
                 } else if along < -0.20 * rMax {
                     behindCount += 1
                 }
@@ -5226,6 +5471,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     correctedTurnDeg = rawTurnDeg
                     let uturnSign: Double = (correctedTurnDeg < -1.0) ? -1.0 : 1.0
                     correctedNavSteer = uturnSign * 0.95
+                    minimapNearSteer = correctedNavSteer
+                    minimapFarSteer = correctedNavSteer
+                    minimapTurnAhead = 1.0
                 } else {
                     if aheadCount >= max(4, minPts / 2) && aheadWt > 0.01 {
                         gpsHeadingDeg = atan2(aheadVecX, -aheadVecY) * 180.0 / Double.pi
@@ -5234,6 +5482,50 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                     correctedTurnDeg = Self.wrapDegrees180(gpsHeadingDeg - refArrow)
                     correctedNavSteer = max(-1.0, min(1.0, correctedTurnDeg / 55.0))
+
+                    let minBandPts = max(3, minPts / 3)
+                    let hasNear = nearCount >= minBandPts && nearWt > 0.01
+                    let hasFar = farCount >= minBandPts && farWt > 0.01
+
+                    var nearHeadingDeg = gpsHeadingDeg
+                    if hasNear {
+                        nearHeadingDeg = atan2(nearVecX, -nearVecY) * 180.0 / Double.pi
+                        let nearTurnDeg = Self.wrapDegrees180(nearHeadingDeg - refArrow)
+                        minimapNearSteer = max(-1.0, min(1.0, nearTurnDeg / 55.0))
+                    } else {
+                        minimapNearSteer = correctedNavSteer
+                    }
+
+                    if hasFar {
+                        let farOriginHeadingDeg = atan2(farVecX, -farVecY) * 180.0 / Double.pi
+                        let farOriginTurnDeg = Self.wrapDegrees180(farOriginHeadingDeg - refArrow)
+                        if hasNear {
+                            let ncx = nearPosX / nearWt
+                            let ncy = nearPosY / nearWt
+                            let fcx = farPosX / farWt
+                            let fcy = farPosY / farWt
+                            let bdx = fcx - ncx
+                            let bdy = fcy - ncy
+                            let bendDist = sqrt(bdx * bdx + bdy * bdy)
+                            if bendDist >= fwdSpan * 0.10 {
+                                let bendHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
+                                let bendTurnDeg = Self.wrapDegrees180(bendHeadingDeg - refArrow)
+                                let bendDeltaDeg = Self.wrapDegrees180(bendHeadingDeg - nearHeadingDeg)
+                                let farEffDeg = 0.45 * farOriginTurnDeg + 0.55 * bendTurnDeg
+                                minimapFarSteer = max(-1.0, min(1.0, farEffDeg / 55.0))
+                                minimapTurnAhead = max(0.0, min(1.0, max(abs(bendDeltaDeg) / 45.0, abs(farEffDeg) / 50.0)))
+                            } else {
+                                minimapFarSteer = max(-1.0, min(1.0, farOriginTurnDeg / 55.0))
+                                minimapTurnAhead = max(0.0, min(1.0, abs(farOriginTurnDeg) / 50.0))
+                            }
+                        } else {
+                            minimapFarSteer = max(-1.0, min(1.0, farOriginTurnDeg / 55.0))
+                            minimapTurnAhead = max(0.0, min(1.0, abs(farOriginTurnDeg) / 50.0))
+                        }
+                    } else if hasNear {
+                        minimapFarSteer = minimapNearSteer
+                        minimapTurnAhead = max(0.0, min(1.0, abs(minimapNearSteer)))
+                    }
                 }
                 depthAlignedBias = max(-1.0, min(1.0, gpsHeadingDeg / 60.0))
             }
@@ -5253,7 +5545,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             correctedNavSteer: correctedNavSteer,
             depthAlignedBias: depthAlignedBias,
             gpsBehindVehicle: gpsBehindVehicle,
-            gpsUturnNeeded: gpsUturnNeeded
+            gpsUturnNeeded: gpsUturnNeeded,
+            minimapNearSteer: minimapNearSteer,
+            minimapFarSteer: minimapFarSteer,
+            minimapTurnAhead: minimapTurnAhead
         )
     }
 

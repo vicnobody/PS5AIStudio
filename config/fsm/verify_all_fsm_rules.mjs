@@ -8948,6 +8948,195 @@ test("Pit Stop 44 (#657 c04_20s.jpg `換座位 ✛` false-match): SWIM_DIVE_R1 r
   );
 });
 
+test("Pit Stop 45 (#661 e45_end_frame.jpg): Dry-street sidewalk guardrail vault fires K6-clean ly=-1 + square (0.16s) + sprint onto asphalt after >=2 railing_uturn_escape events when maxRoad9>=0.15 & vehFrac>=0.04 & !in_water, and NEVER fires on waterfront seawall (maxRoad9=0)", () => {
+  // (a) Dry busy street (`maxRoad9=0.65 >= 0.15`, `vehFrac=0.10 >= 0.04`, `s1=on_foot`):
+  const hostDry = createHost({ matcher: () => 0.0 });
+  hostDry.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: true,
+    autoMarkPayNSpray: false,
+    targetApproach: { timeoutSec: 1.5, acquireTimeoutSec: 0.5 },
+  });
+  let sawVaultForward = false;
+  let sawVaultSquare = false;
+  let sawVaultSprint = false;
+  for (let i = 0; i < 160; i++) {
+    const step = hostDry.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 1.6,
+      vehFrac: 0.10,
+      lowerCenterVehFrac: 0.02,
+      upperHoodLCR: [0.50, 0.55, 0.60],
+      corridorDepth9: [0.55, 0.55, 0.55, 0.55, 0.55, 0.65, 0.70, 0.70, 0.65],
+      corridorRoad9:  [0.0, 0.0, 0.05, 0.15, 0.30, 0.55, 0.65, 0.50, 0.35],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `guardrail vault tick ${i} must have 0 K6 masked inputs!`);
+    if (step.action.tag === "pos:dry_street_guardrail_vault") {
+      if (step.action.ly === -1.0 && step.action.buttons.length === 0) sawVaultForward = true;
+      if (step.flags.actionMaskStage === "qte_mash_square" && step.action.buttons.includes("square")) sawVaultSquare = true;
+      if (step.action.ly === -1.0 && step.action.buttons.includes("cross")) sawVaultSprint = true;
+    }
+  }
+  assert.ok(sawVaultForward && sawVaultSquare && sawVaultSprint, "dry-street sidewalk guardrail vault must execute K6-clean jog -> square (0.16s) -> cross sprint!");
+
+  // (b) Waterfront seawall (`maxRoad9=0.0`, `vehFrac=0.0`): MUST NEVER vault into water!
+  const hostSea = createHost({ matcher: () => 0.0 });
+  hostSea.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: true,
+    autoMarkPayNSpray: false,
+    targetApproach: { timeoutSec: 1.5, acquireTimeoutSec: 0.5 },
+  });
+  let sawSeaVault = false;
+  for (let i = 0; i < 140; i++) {
+    const step = hostSea.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 1.6,
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      upperHoodLCR: [0.50, 0.55, 0.60],
+      corridorDepth9: [0.55, 0.55, 0.55, 0.55, 0.55, 0.65, 0.70, 0.70, 0.65],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:dry_street_guardrail_vault") sawSeaVault = true;
+  }
+  assert.equal(sawSeaVault, false, "waterfront seawall (maxRoad9=0, vehFrac=0) must NEVER trigger dry_street_guardrail_vault!");
+});
+
+test("Pit Stop 46 (#665 User Directive): (a) Pole/pillar depth-notch + Swift poleProx9 repels center & car-width neighbors onto clean asphalt lane, (b) Early GPS pre-turn lookahead (minimapFarSteer + minimapTurnAhead>=0.35) pre-positions inside lane & pre-brakes BEFORE intersection", () => {
+  // (a1) Depth-notch + non-road utility pole dead-center (bin 4: D=0.44, R=0.10) with clear asphalt right (bins 6..7: R=0.85, D=0.88):
+  const hostPole = createHost();
+  hostPole.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rPole = hostPole.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.28,
+    motion: 6.0,
+    minimapGpsConf: 0.80,
+    minimapNavSteer: 0.0,
+    upperHoodLCR: [0.80, 0.75, 0.88],
+    corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.44, 0.85, 0.88, 0.88, 0.80],
+    corridorRoad9:  [0.10, 0.20, 0.30, 0.45, 0.10, 0.55, 0.85, 0.85, 0.60],
+  }));
+  assert.equal(rPole.flags.lastMaskedInputs.length, 0);
+  assert.ok(rPole.action.lx >= 0.35, `dead-center utility pole depth-notch must steer a full car width right onto clean asphalt, got lx=${rPole.action.lx}`);
+
+  // (a2) Pre-wired Swift `poleProx9` spike at bin 4 (0.90) even when coarse D[4]=0.78 misses the thin pole!
+  const hostSwPole = createHost();
+  hostSwPole.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rSwPole = hostSwPole.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.30,
+    motion: 7.0,
+    minimapGpsConf: 0.80,
+    minimapNavSteer: 0.0,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.80, 0.85, 0.88, 0.88, 0.78, 0.88, 0.88, 0.85, 0.80],
+    corridorRoad9:  [0.60, 0.80, 0.85, 0.85, 0.80, 0.60, 0.30, 0.10, 0.05],
+    poleProx9:      [0.05, 0.05, 0.05, 0.10, 0.92, 0.15, 0.05, 0.05, 0.05],
+  }));
+  assert.equal(rSwPole.flags.lastMaskedInputs.length, 0);
+  assert.ok(rSwPole.action.lx <= -0.35, `Swift poleProx9[4]=0.92 must repel car left onto open asphalt (R[1..2]=0.85), got lx=${rSwPole.action.lx}`);
+  assert.ok(rSwPole.action.r2 <= 0.45, `close center poleProx9 must cap speed r2 <= 0.45, got r2=${rSwPole.action.r2}`);
+
+  // (b) Pre-wired Swift dual-band lookahead (`minimapFarSteer=-0.85`, `minimapTurnAhead=0.75`) BEFORE intersection (`minimapNavSteer=-0.05`):
+  const hostFar = createHost();
+  hostFar.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rFar = hostFar.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.38,
+    motion: 8.5,
+    minimapGpsConf: 0.85,
+    minimapNavSteer: -0.05,
+    minimapFarSteer: -0.85,
+    minimapTurnAhead: 0.75,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.82, 0.85, 0.88, 0.90, 0.90, 0.90, 0.88, 0.85, 0.82],
+    corridorRoad9:  [0.50, 0.75, 0.85, 0.85, 0.85, 0.80, 0.60, 0.40, 0.20],
+  }));
+  assert.equal(rFar.flags.lastMaskedInputs.length, 0);
+  assert.ok(rFar.action.lx <= -0.18, `minimapFarSteer=-0.85 + turnAhead=0.75 must pre-position into inside left lane, got lx=${rFar.action.lx}`);
+  assert.ok(rFar.action.l2 >= 0.20 && rFar.action.r2 === 0.0, `early turnAhead>=0.35 at egoSpeed=0.38 must pre-brake (r2=0, l2>=0.20), got r2=${rFar.action.r2} l2=${rFar.action.l2}`);
+});
+
+test("Pit Stop 46 Risk Addendum (#666 `有risk就儘量減速`): Continuous collision-risk deceleration scales down r2 at risk>=0.22, applies preventive brake at risk>=0.42 (r2=0 at >=0.55), and never blocks stationary pullouts (egoSpeed=0.04)", () => {
+  const baseRoad = {
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: 6.0,
+    minimapGpsConf: 0.80,
+    minimapNavSteer: 0.0,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.82, 0.85, 0.88, 0.90, 0.90, 0.90, 0.88, 0.85, 0.82],
+    corridorRoad9:  [0.20, 0.50, 0.75, 0.85, 0.90, 0.85, 0.75, 0.50, 0.20],
+  };
+  // Baseline (risk=0.0, egoSpeed=0.35): full cruise r2
+  const h0 = createHost();
+  h0.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const r0 = h0.tick(makeObs(Object.assign({}, baseRoad, { egoSpeed: 0.35, rawNeuralRiskProb: 0.0 })));
+
+  // Moderate risk (risk=0.35, egoSpeed=0.35): smoothly scaled down r2 < baseline
+  const h1 = createHost();
+  h1.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const r1 = h1.tick(makeObs(Object.assign({}, baseRoad, { egoSpeed: 0.35, rawNeuralRiskProb: 0.35 })));
+  assert.equal(r1.flags.lastMaskedInputs.length, 0);
+  assert.ok(r1.action.r2 < r0.action.r2 * 0.88 && r1.action.r2 >= 0.15, `risk=0.35 must smoothly scale r2 down vs baseline (${r0.action.r2}), got r2=${r1.action.r2}`);
+
+  // Elevated risk (risk=0.52, egoSpeed=0.35): r2 <= 0.12 + smooth preventive brake l2 >= 0.16!
+  const h2 = createHost();
+  h2.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const r2Act = h2.tick(makeObs(Object.assign({}, baseRoad, { egoSpeed: 0.35, rawNeuralRiskProb: 0.52 })));
+  assert.equal(r2Act.flags.lastMaskedInputs.length, 0);
+  assert.ok(r2Act.action.r2 <= 0.12 && r2Act.action.l2 >= 0.16, `risk=0.52 must cap r2<=0.12 & apply preventive brake l2>=0.16, got r2=${r2Act.action.r2} l2=${r2Act.action.l2}`);
+
+  // High risk (risk=0.62, egoSpeed=0.35): r2 === 0.0 + stronger preventive brake!
+  const h3 = createHost();
+  h3.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const r3Act = h3.tick(makeObs(Object.assign({}, baseRoad, { egoSpeed: 0.35, rawNeuralRiskProb: 0.62 })));
+  assert.equal(r3Act.action.r2, 0.0, `risk=0.62 (>=0.55) must cut throttle r2=0, got ${r3Act.action.r2}`);
+  assert.ok(r3Act.action.l2 >= 0.25, `risk=0.62 must apply strong preventive brake l2>=0.25, got ${r3Act.action.l2}`);
+
+  // Stationary pullout (egoSpeed=0.04, risk=0.52): MUST NOT block pullout!
+  const h4 = createHost();
+  h4.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const r4Act = h4.tick(makeObs(Object.assign({}, baseRoad, { egoSpeed: 0.04, rawNeuralRiskProb: 0.52 })));
+  assert.ok(r4Act.action.r2 >= 0.50 && r4Act.action.l2 === 0, `stationary pullout (egoSpeed=0.04) must NOT be blocked by risk deceleration, got r2=${r4Act.action.r2} l2=${r4Act.action.l2}`);
+
+  // Epoch 47 Mid-Run Hotfix #1 (live_t4m45s.jpg 0.19mi parking-booth reverse-burnout deadlock):
+  // Rear/side booth (`uR=0.045`, `uC=0.84` wide open ahead!) with spoofed `egoSpeed=0.43`, `risk=0.735`, `rawFrameDiff=0.04`:
+  // MUST NOT hold `l2>0` (reverse gear!), MUST release into forward crawl `r2>=0.28, l2===0`!
+  const h5 = createHost();
+  h5.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const r5Act = h5.tick(makeObs(Object.assign({}, baseRoad, {
+    egoSpeed: 0.43,
+    motion: 3.0,
+    rawFrameDiff: 0.04,
+    rawNeuralRiskProb: 0.735,
+    closingRateC: 0.01,
+    upperHoodLCR: [0.80, 0.84, 0.045],
+  })));
+  assert.equal(r5Act.action.l2, 0, `booth reverse-burnout (rawDiff=0.04, uC=0.84, uR=0.045) must NEVER hold l2 reverse gear, got l2=${r5Act.action.l2}`);
+  assert.ok(r5Act.action.r2 >= 0.28, `booth reverse-burnout with wide-open front (uC=0.84) must pull forward away from booth, got r2=${r5Act.action.r2}`);
+
+  // Pit Stop 47 (#673): Low-speed risk coast (`egoSpeed=0.14 < 0.18`, `risk=0.62`): MUST coast (`r2=0, l2=0`), NEVER shift into GTA Reverse Gear!
+  const h6 = createHost();
+  h6.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const r6Act = h6.tick(makeObs(Object.assign({}, baseRoad, { egoSpeed: 0.14, rawNeuralRiskProb: 0.62 })));
+  assert.equal(r6Act.action.r2, 0.0, `low-speed risk=0.62 must cut throttle r2=0, got ${r6Act.action.r2}`);
+  assert.equal(r6Act.action.l2, 0.0, `low-speed risk=0.62 (egoSpeed=0.14 < 0.18) must coast l2=0 (no Reverse Gear!), got l2=${r6Act.action.l2}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

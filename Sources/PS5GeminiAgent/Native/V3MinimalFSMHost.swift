@@ -27,11 +27,16 @@ public struct MinimalObs {
     public let qteCls: Int
     public let corridorDepth9: [Double]
     public let corridorRoad9: [Double]
+    public let poleProx9: [Double]
+    public let pillarCenterProx: Double
     public let roadCenterX: Double
     public let roadFrac: Double
     public let gpsDetected: Bool
     public let navSteerAux: Double
     public let minimapNavSteer: Double
+    public let minimapNearSteer: Double
+    public let minimapFarSteer: Double
+    public let minimapTurnAhead: Double
     public let minimapGpsConf: Double
     public let gpsBehindVehicle: Bool
     public let gpsUturnNeeded: Bool
@@ -65,11 +70,16 @@ public struct MinimalObs {
         qteCls: Int = 0,
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
         corridorRoad9: [Double] = Array(repeating: 0.5, count: 9),
+        poleProx9: [Double] = Array(repeating: 0.0, count: 9),
+        pillarCenterProx: Double = 0.0,
         roadCenterX: Double = 0.0,
         roadFrac: Double = 0.0,
         gpsDetected: Bool = false,
         navSteerAux: Double = 0.0,
         minimapNavSteer: Double = 0.0,
+        minimapNearSteer: Double = 0.0,
+        minimapFarSteer: Double = 0.0,
+        minimapTurnAhead: Double = 0.0,
         minimapGpsConf: Double = 0.0,
         gpsBehindVehicle: Bool = false,
         gpsUturnNeeded: Bool = false,
@@ -89,6 +99,9 @@ public struct MinimalObs {
         }
         let safeRoad9: [Double] = (corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
+        }
+        let safePoleProx9: [Double] = (poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
         }
         let safeNearestVeh: [Double] = (nearestVeh.count >= 4 ? Array(nearestVeh.prefix(5)) : []).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
@@ -112,11 +125,16 @@ public struct MinimalObs {
         self.qteCls = qteCls
         self.corridorDepth9 = safeDepth9
         self.corridorRoad9 = safeRoad9
+        self.poleProx9 = safePoleProx9
+        self.pillarCenterProx = pillarCenterProx.isFinite ? max(0.0, min(1.0, pillarCenterProx)) : 0.0
         self.roadCenterX = safeFinite(roadCenterX)
         self.roadFrac = safeFinite(roadFrac)
         self.gpsDetected = gpsDetected
         self.navSteerAux = safeFinite(navSteerAux)
         self.minimapNavSteer = safeFinite(minimapNavSteer)
+        self.minimapNearSteer = minimapNearSteer.isFinite ? max(-1.0, min(1.0, minimapNearSteer)) : 0.0
+        self.minimapFarSteer = minimapFarSteer.isFinite ? max(-1.0, min(1.0, minimapFarSteer)) : 0.0
+        self.minimapTurnAhead = minimapTurnAhead.isFinite ? max(0.0, min(1.0, minimapTurnAhead)) : 0.0
         self.minimapGpsConf = safeFinite(minimapGpsConf)
         self.gpsBehindVehicle = gpsBehindVehicle
         self.gpsUturnNeeded = gpsUturnNeeded
@@ -346,8 +364,11 @@ public final class V3MinimalFSMHost {
         flowMagMean: 0, modelVersion: "", qteCls: 0,
         corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
         corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        poleProx9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        pillarCenterProx: 0,
         roadCenterX: 0, roadFrac: 0, gpsDetected: false, navSteerAux: 0,
-        minimapNavSteer: 0, minimapGpsConf: 0, gpsBehindVehicle: false, gpsUturnNeeded: false,
+        minimapNavSteer: 0, minimapNearSteer: 0, minimapFarSteer: 0, minimapTurnAhead: 0,
+        minimapGpsConf: 0, gpsBehindVehicle: false, gpsUturnNeeded: false,
         liveScore: 50, liveScoreSlope10s: 0, scoreDropAlert: false, survivalRecommended: false,
         mlAct: {}
       },
@@ -702,6 +723,9 @@ public final class V3MinimalFSMHost {
         let safeCorridorRoad9: [Double] = (obs.corridorRoad9.count == 9 ? obs.corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
         }
+        let safePoleProx9: [Double] = (obs.poleProx9.count == 9 ? obs.poleProx9 : Array(repeating: 0.0, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
+        }
         let safeNearestVeh: [Double] = (obs.nearestVeh.count >= 4 ? Array(obs.nearestVeh.prefix(5)) : []).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
         }
@@ -725,11 +749,16 @@ public final class V3MinimalFSMHost {
             "qteCls": obs.qteCls,
             "corridorDepth9": safeCorridorDepth9,
             "corridorRoad9": safeCorridorRoad9,
+            "poleProx9": safePoleProx9,
+            "pillarCenterProx": max(0.0, min(1.0, safeFinite(obs.pillarCenterProx))),
             "roadCenterX": safeFinite(obs.roadCenterX),
             "roadFrac": safeFinite(obs.roadFrac),
             "gpsDetected": obs.gpsDetected,
             "navSteerAux": safeFinite(obs.navSteerAux),
             "minimapNavSteer": safeFinite(obs.minimapNavSteer),
+            "minimapNearSteer": max(-1.0, min(1.0, safeFinite(obs.minimapNearSteer))),
+            "minimapFarSteer": max(-1.0, min(1.0, safeFinite(obs.minimapFarSteer))),
+            "minimapTurnAhead": max(0.0, min(1.0, safeFinite(obs.minimapTurnAhead))),
             "minimapGpsConf": safeFinite(obs.minimapGpsConf),
             "gpsBehindVehicle": obs.gpsBehindVehicle,
             "gpsUturnNeeded": obs.gpsUturnNeeded,

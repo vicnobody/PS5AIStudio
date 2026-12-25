@@ -455,12 +455,26 @@
     const egoHighSpeedThresh = clamp(params.egoHighSpeedThresh, 0.05, 1.0);
 
     // 1. Navigation target x_nav (#355 calibrated minimapGpsConf >= 0.25)
+    //    + Pit Stop 46 (#665 User Directive `提早轉彎`): pre-wired Stage-2 Swift dual-band lookahead
+    //      (`obs.minimapFarSteer`, `obs.minimapTurnAhead`) biases xNav into the inside turn lane BEFORE the intersection!
     const minimapConf = Number(obs.minimapGpsConf) || 0.0;
     let xNav = null;
     if (minimapConf >= 0.25 && obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer))) {
       xNav = clamp(Number(obs.minimapNavSteer), -1.0, 1.0);
     } else if (Boolean(obs.gpsDetected) && obs.navSteerAux !== undefined && obs.navSteerAux !== null && Number.isFinite(Number(obs.navSteerAux))) {
       xNav = clamp(Number(obs.navSteerAux), -1.0, 1.0);
+    }
+    const hasFarSteer = obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer));
+    const farSteer = hasFarSteer ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0) : null;
+    const turnAhead = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
+      ? clamp(Number(obs.minimapTurnAhead), 0.0, 1.0)
+      : 0.0;
+    const earlyFarTurnActive = Boolean(minimapConf >= 0.40 && farSteer !== null && turnAhead >= 0.35 && Math.abs(farSteer) >= 0.25);
+    if (earlyFarTurnActive) {
+      const farBlend = clamp(turnAhead * 0.55, 0.22, 0.55);
+      xNav = xNav !== null
+        ? clamp(xNav * (1.0 - farBlend) + farSteer * farBlend, -1.0, 1.0)
+        : clamp(farSteer * farBlend, -1.0, 1.0);
     }
 
     // 2. Depth 9 bins (graceful fallback from upperHoodLCR [uL, uC, uR])
@@ -503,6 +517,52 @@
       } else {
         const dx = CORRIDOR_X[i] - roadCx;
         R[i] = roadScale * Math.exp(-(dx * dx) / (2.0 * 0.45 * 0.45));
+      }
+    }
+
+    // 3a. Pit Stop 46 (#665 User Directive — Thin-Pole / Concrete-Pillar Depth + RoadSeg Repulsion):
+    //     Detects utility poles & concrete pillars via:
+    //       (1) Localized depth-notch vs immediate neighbors (`nbrD - D[i] >= 0.14 && D[i] < 0.62 && (!hasRoad9 || R[i] < 0.35)`),
+    //       (2) Non-road close obstacle bin adjacent to paved asphalt (`hasRoad9 && R[i] < 0.25 && D[i] < 0.58`),
+    //       (3) Stage-2 native Swift `obs.poleProx9` (95th-pct `!roadSeg` near-depth spike `>= 0.65`) & `obs.pillarCenterProx` (`>= 0.68`).
+    //     Repels bin `i` AND its car-width neighbors `i±1` so the car steers a full vehicle width clear of poles & pillars!
+    const poleRisk = new Array(9).fill(0.0);
+    const hasPoleProx9 = Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9;
+    for (let i = 0; i < 9; i++) {
+      let pr = 0.0;
+      if (hasDepth9) {
+        const leftD = i > 0 ? D[i - 1] : D[i];
+        const rightD = i < 8 ? D[i + 1] : D[i];
+        const nbrMaxD = Math.max(leftD, rightD);
+        const nonRoadBin = !hasRoad9 || R[i] < 0.35;
+        if (nonRoadBin && D[i] < 0.62 && (nbrMaxD - D[i]) >= 0.14) {
+          pr = Math.max(pr, clamp((0.68 - D[i]) / 0.35, 0.55, 1.0));
+        }
+      }
+      if (hasRoad9 && R[i] < 0.25 && D[i] < 0.58) {
+        const adjAsphalt = (i > 0 && R[i - 1] >= 0.35) || (i < 8 && R[i + 1] >= 0.35);
+        if (adjAsphalt) {
+          pr = Math.max(pr, clamp((0.62 - D[i]) / 0.32, 0.45, 0.90));
+        }
+      }
+      if (hasPoleProx9 && Number.isFinite(Number(obs.poleProx9[i])) && Number(obs.poleProx9[i]) >= 0.65) {
+        pr = Math.max(pr, clamp((Number(obs.poleProx9[i]) - 0.55) / 0.35, 0.65, 1.0));
+      }
+      poleRisk[i] = pr;
+    }
+    if (obs.pillarCenterProx !== undefined && obs.pillarCenterProx !== null && Number.isFinite(Number(obs.pillarCenterProx)) && Number(obs.pillarCenterProx) >= 0.68) {
+      poleRisk[4] = Math.max(poleRisk[4], clamp((Number(obs.pillarCenterProx) - 0.55) / 0.35, 0.70, 1.0));
+    }
+    const polePenaltyMult = new Array(9).fill(1.0);
+    let maxCenterPoleRisk = Math.max(poleRisk[3], poleRisk[4], poleRisk[5]);
+    for (let i = 0; i < 9; i++) {
+      if (poleRisk[i] >= 0.45) {
+        polePenaltyMult[i] = Math.min(polePenaltyMult[i], Math.max(0.05, 1.0 - 0.88 * poleRisk[i]));
+        if (poleRisk[i] >= 0.65) {
+          const nbrMult = Math.max(0.32, 1.0 - 0.55 * poleRisk[i]);
+          if (i > 0) polePenaltyMult[i - 1] = Math.min(polePenaltyMult[i - 1], nbrMult);
+          if (i < 8) polePenaltyMult[i + 1] = Math.min(polePenaltyMult[i + 1], nbrMult);
+        }
       }
     }
 
@@ -552,8 +612,11 @@
         ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
         : null;
       const zeroAsphaltTurnSideUrgent = hasRoad9 && maxTurnSideR < 0.12;
-      if (minimapConf >= 0.45 && rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.42 && uC >= 0.32 && !zeroAsphaltTurnSideUrgent) {
-        wNavEff = Math.max(wNavEff, Math.abs(rawSteerUrgent) >= 0.60 ? 0.75 : 0.65);
+      if (minimapConf >= 0.45 && rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.38 && uC >= 0.32 && !zeroAsphaltTurnSideUrgent) {
+        wNavEff = Math.max(wNavEff, Math.abs(rawSteerUrgent) >= 0.55 ? 0.75 : 0.65);
+      }
+      if (earlyFarTurnActive && !zeroAsphaltTurnSideUrgent && uC >= 0.32) {
+        wNavEff = Math.max(wNavEff, 0.60);
       }
       if (Boolean(obs.gpsUturnNeeded) && minimapConf >= 0.35) {
         wNavEff = Math.max(wNavEff, 0.80);
@@ -579,7 +642,8 @@
     }
 
     // 4. Score all 9 bins with width-inflated depth safety gate DInfl(i) < minBinClearance => D_eff(i) = 0
-    const sharpGpsKernel = (!medianRoadRecovery && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.42);
+    //    and Pit Stop 46 car-width pole/pillar repulsion (`polePenaltyMult[i]`).
+    const sharpGpsKernel = (!medianRoadRecovery && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.38);
     const wRoadEff = medianRoadRecovery ? Math.max(wRoad, 0.78) : wRoad;
     const wRoadNoNavEff = medianRoadRecovery ? Math.max(wRoadNoNav, 0.85) : wRoadNoNav;
     const wCenterEff = medianRoadRecovery ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter);
@@ -609,6 +673,7 @@
           const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi - 0.08));
           sc = dEff * (wRoadNoNavEff * R[i] + wCenterNoNavEff * ci);
         }
+        sc *= polePenaltyMult[i];
       }
       scores[i] = sc;
       if (sc > bestScore) {
@@ -674,35 +739,75 @@
     const obsMotionNow = Number(obs.motion) || 0;
     if (medianRoadRecovery || (offRoadNow && obsMotionNow >= 1.2)) {
       r2 = Math.min(r2, 0.38);
-    } else if (offRoadNow || dChosen < 0.42) {
+    } else if (offRoadNow || dChosen < 0.42 || maxCenterPoleRisk >= 0.65) {
       r2 = Math.min(r2, 0.45);
     }
 
-    // Pit Stop 24 (#558) + Pit Stop 32 (#595 Fix A) + Pit Stop 43 (#652 Fix A):
-    // 1) Curving-GPS Anti-Fishtail Speed Cap: when Mint-Cyan GPS is curving (`minimapGpsConf >= 0.45 && |navSteer| >= 0.28`)
-    //    AND `egoSpeed >= 0.35`, cap cruise throttle to `r2 <= 0.46` (stops high-speed oversteer jumps onto medians
-    //    at 0.12 mi & into waterfront canals at 0.20 mi!).
-    // 2) Sharp-Intersection Apex Grip Control (`|navSteer| >= 0.42` with feasible cross-street opening):
-    //    trail-brake (`egoSpeed >= 0.38` -> r2=0, l2=0.28; `0.25 <= egoSpeed < 0.38` -> r2<=0.28, l2=0.25).
+    // Pit Stop 24 (#558) + Pit Stop 32 (#595) + Pit Stop 43 (#652) + Pit Stop 46 (#665 `提早轉彎`):
+    // 1) Earlier Curving-GPS Anti-Fishtail Cap: starts at `|navSteer| >= 0.22` (`r2 <= 0.46` at `egoSpeed >= 0.35`).
+    // 2) Pre-Wired Stage-2 Early Turn-Ahead Pre-Brake (`minimapTurnAhead >= 0.35`): scrubs `egoSpeed -> 0.24..0.28`
+    //    BEFORE entering the intersection (`egoSpeed >= 0.34 -> r2=0, l2=0.22`; `egoSpeed >= 0.26 -> r2<=0.32`).
+    // 3) Sharp-Intersection Apex Grip Control: starts earlier at `|navSteer| >= 0.38` when feasible cross-street opens!
     let l2 = 0;
     const rawMinimapSteer = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
       : null;
-    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.28 && egoSpeed >= 0.35) {
+    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.22 && egoSpeed >= 0.35) {
       r2 = Math.min(r2, 0.46);
     }
-    // Pit Stop 42 Bonus (Ep42 live_t7m30s.jpg divided-highway parallel Mint-Cyan strand):
-    // Only apply sharp-intersection apex braking when the turn side actually has a feasible cross-street opening
-    // (`!turnSideZeroAsphalt && turnSideFeas >= 0.25`) so parallel opposite-carriageway GPS strands behind concrete
-    // interstate barriers never continuously drag the brake on a straight highway!
     const feasibleApexTurn = !turnSideZeroAsphalt && turnSideFeas >= 0.25;
-    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.42 && feasibleApexTurn) {
+    if (hasEgoField && earlyFarTurnActive && feasibleApexTurn) {
+      if (egoSpeed >= 0.34) {
+        r2 = 0.0;
+        l2 = Math.max(l2, 0.22);
+      } else if (egoSpeed >= 0.26) {
+        r2 = Math.min(r2, 0.32);
+      }
+    }
+    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38 && feasibleApexTurn) {
       if (egoSpeed >= 0.38) {
         r2 = 0.0;
-        l2 = 0.28;
+        l2 = Math.max(l2, 0.28);
       } else if (egoSpeed >= 0.25) {
         r2 = Math.min(r2, 0.28);
-        l2 = 0.25;
+        l2 = Math.max(l2, 0.25);
+      }
+    }
+
+    // Pit Stop 46 Addendum (#666 User Directive — `有risk就儘量減速`) + Epoch 47 Mid-Run Hotfix #1 (live_t4m45s.jpg 0.19mi booth reverse-burnout deadlock):
+    // Continuous risk-proportional deceleration using `rawNeuralRiskProb` + `closingRateC` (or `depthCue6[4]`).
+    // CRITICAL GTA VI PHYSICS GUARD: Holding `L2` past 0 mph shifts into REVERSE GEAR! And tire-smoke reverse burnout
+    // against a rear booth spoofs `egoSpeed=0.43` & `rawNeuralRiskProb=0.73` while `uC=0.84` is wide open ahead!
+    // Therefore:
+    //   1) Throttle scaling (`riskProb >= 0.22`) runs whenever rolling (`egoSpeed >= 0.10`), keeping gentle crawl floor `>= 0.22` when front is wide open (`uC >= 0.65 && closingC < 0.08`)!
+    //   2) Preventive `L2` brake (`riskProb >= 0.42`) ONLY fires when ACTUALLY MOVING FORWARD (`motion >= 3.5` or no motion field, AND not a zero-diff burnout `!(hasRawDiff && rawDiff < 2.0 && motion < 4.5)`)
+    //      AND either front obstacle/closing exists (`uC < 0.65 || dChosen < 0.55 || closingC >= 0.14`) OR `egoSpeed >= 0.30` with live motion — NEVER shifting a stopped car into reverse gear!
+    const riskProb = Number(obs.rawNeuralRiskProb) || 0.0;
+    const depthCueCloseC = (Array.isArray(obs.depthCue6) && Number(obs.depthCue6[4]) > 0) ? Number(obs.depthCue6[4]) : 0.0;
+    const closingC = Math.max(Number(obs.closingRateC) || 0.0, depthCueCloseC);
+    const hasMotionFieldRisk = obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion));
+    const hasRawDiffRisk = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+    const motionValRisk = hasMotionFieldRisk ? Number(obs.motion) : 6.0;
+    const rawDiffValRisk = hasRawDiffRisk ? Number(obs.rawFrameDiff) : 6.0;
+    const burnoutStationaryRisk = (hasRawDiffRisk && rawDiffValRisk < 2.0 && motionValRisk < 4.5) || (hasMotionFieldRisk && motionValRisk < 2.8);
+    const rollingForRisk = (!hasEgoField || egoSpeed >= 0.10) && !burnoutStationaryRisk;
+    const frontClearSideObstacleOnly = (uC >= 0.65 && dChosen >= 0.55 && closingC < 0.08 && Math.min(uL, uR) < 0.25);
+    if (rollingForRisk) {
+      if (riskProb >= 0.22 || closingC >= 0.14) {
+        const riskExcess = Math.max((riskProb - 0.22) * 1.45, (closingC - 0.14) * 1.2);
+        const riskScale = clamp(1.0 - riskExcess, 0.22, 1.0);
+        r2 = r2 * riskScale;
+      }
+      if (!frontClearSideObstacleOnly && (riskProb >= 0.42 || (closingC >= 0.26 && (!hasEgoField || egoSpeed >= 0.20)))) {
+        r2 = riskProb >= 0.55 ? 0.0 : Math.min(r2, 0.12);
+        // Pit Stop 47 (#673): Below egoSpeed < 0.18, coast (`l2 = 0`) instead of braking so GTA VI NEVER shifts into Reverse Gear!
+        if (!hasEgoField || egoSpeed >= 0.18) {
+          const effRiskForBrake = Math.max(riskProb, closingC >= 0.26 ? (0.38 + (closingC - 0.20)) : 0.0);
+          l2 = Math.max(l2, clamp((effRiskForBrake - 0.38) * 1.25, 0.16, 0.55));
+        }
+      } else if (frontClearSideObstacleOnly && riskProb >= 0.42) {
+        // Side/rear obstacle (e.g. parking booth at uR=0.045) with wide-open front (uC>=0.65): crawl forward away from it, NEVER reverse into it!
+        r2 = Math.max(r2, 0.28);
       }
     }
 

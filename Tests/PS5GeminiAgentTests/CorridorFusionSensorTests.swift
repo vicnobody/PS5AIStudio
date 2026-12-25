@@ -698,6 +698,260 @@ final class CorridorFusionSensorTests: XCTestCase {
         let fbStep = try XCTUnwrap(fallbackController.step(obs: obs))
         XCTAssertEqual(fbStep.action.tag, "legacy_steal_and_sell_car_tick")
     }
+
+    func testComputePoleProx9ThinUtilityPolePillarRoadExclusionAndEgoRoofMask() throws {
+        // (a) Nil inputs must return safe 9x0.0 + 0.0 default
+        let nilRes = WorldModelV3Pipeline.computePoleProx9(nil, semArr: nil)
+        XCTAssertEqual(nilRes.poleProx9.count, 9)
+        XCTAssertEqual(nilRes.pillarCenterProx, 0.0, accuracy: 1e-6)
+        for v in nilRes.poleProx9 {
+            XCTAssertEqual(v, 0.0, accuracy: 1e-6)
+        }
+
+        let h = 144
+        let w = 256
+        func makeArrays() throws -> (MLMultiArray, MLMultiArray, UnsafeMutablePointer<Float16>, UnsafeMutablePointer<Float16>, Int, Int, Int, Int, Int) {
+            let dArr = try MLMultiArray(shape: [1, 1, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+            let sArr = try MLMultiArray(shape: [1, 8, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+            let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+            let sPtr = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+            for i in 0..<dArr.count { dPtr[i] = Float16(0.08) } // far sky background
+            for i in 0..<sArr.count { sPtr[i] = Float16(0.0) }
+            let dSH = dArr.strides[2].intValue
+            let dSW = dArr.strides[3].intValue
+            let sSC = sArr.strides[1].intValue
+            let sSH = sArr.strides[2].intValue
+            let sSW = sArr.strides[3].intValue
+            // Top half y < 44%: Sky (class 1, nearness = 0.08); Bottom half y >= 44%: Close Asphalt Road (class 2, nearness = 0.85!)
+            let horizonY = Int(Double(h) * 0.44)
+            for y in 0..<h {
+                let dRow = y * dSH
+                let sRow = y * sSH
+                for x in 0..<w {
+                    if y < horizonY {
+                        dPtr[dRow + x * dSW] = Float16(0.08)
+                        sPtr[1 * sSC + sRow + x * sSW] = Float16(5.0) // Sky
+                    } else {
+                        dPtr[dRow + x * dSW] = Float16(0.85) // close road surface MUST be excluded!
+                        sPtr[2 * sSC + sRow + x * sSW] = Float16(5.0) // Road (roadProb > 0.95)
+                    }
+                }
+            }
+            return (dArr, sArr, dPtr, sPtr, dSH, dSW, sSC, sSH, sSW)
+        }
+
+        // (b) Pure open close road + far sky -> ZERO false pole triggers across all 9 bins!
+        let (dOpen, sOpen, _, _, _, _, _, _, _) = try makeArrays()
+        let openRes = WorldModelV3Pipeline.computePoleProx9(dOpen, semArr: sOpen)
+        XCTAssertEqual(openRes.poleProx9.count, 9)
+        XCTAssertLessThanOrEqual(openRes.pillarCenterProx, 0.15, "Open road must not trigger pillarCenterProx, got \(openRes.pillarCenterProx)")
+        for b in 0..<9 {
+            XCTAssertLessThanOrEqual(openRes.poleProx9[b], 0.15, "Open road bin \(b) must stay <= 0.15, got \(openRes.poleProx9[b])")
+        }
+
+        // (c) Thin 2px-wide utility pole dead-center (x=127..128 in bin 4, y in [28%..62%], class 0 Other, nearness=0.93)
+        let (dPole, sPole, dPPtr, sPPtr, dSH, dSW, sSC, sSH, sSW) = try makeArrays()
+        let y0 = Int(Double(h) * 0.28)
+        let y1 = Int(Double(h) * 0.62)
+        for y in y0..<y1 {
+            for x in 127...128 {
+                dPPtr[y * dSH + x * dSW] = Float16(0.93)
+                for c in 0..<8 { sPPtr[c * sSC + y * sSH + x * sSW] = Float16(0.0) }
+                sPPtr[0 * sSC + y * sSH + x * sSW] = Float16(5.0) // Other (utility pole)
+            }
+        }
+        let poleRes = WorldModelV3Pipeline.computePoleProx9(dPole, semArr: sPole)
+        XCTAssertGreaterThanOrEqual(poleRes.poleProx9[4], 0.88, "Thin 2px utility pole must spike bin 4 >= 0.88, got \(poleRes.poleProx9[4])")
+        XCTAssertGreaterThanOrEqual(poleRes.pillarCenterProx, 0.88, "Thin center pole must spike pillarCenterProx >= 0.88, got \(poleRes.pillarCenterProx)")
+        for b in [0, 1, 2, 3, 5, 6, 7, 8] {
+            XCTAssertLessThanOrEqual(poleRes.poleProx9[b], 0.15, "Non-pole bin \(b) must stay <= 0.15, got \(poleRes.poleProx9[b])")
+        }
+
+        // (d) Concrete pillar in bin 6 (class 4 Wall/Bldg, nearness=0.90) + ego SUV roof (class 3 Vehicle, y>=54%, center x in [38%..62%], nearness=0.96)
+        let (dMix, sMix, dMPtr, sMPtr, _, _, _, _, _) = try makeArrays()
+        let xMin = Int(Double(w) * 0.10)
+        let spanX = Int(Double(w) * 0.90) - xMin
+        let bin6X0 = xMin + (6 * spanX) / 9 + 4
+        let bin6X1 = bin6X0 + 4
+        for y in y0..<y1 {
+            for x in bin6X0..<bin6X1 {
+                dMPtr[y * dSH + x * dSW] = Float16(0.90)
+                for c in 0..<8 { sMPtr[c * sSC + y * sSH + x * sSW] = Float16(0.0) }
+                sMPtr[4 * sSC + y * sSH + x * sSW] = Float16(5.0) // Wall/Bldg pillar
+            }
+        }
+        let roofY0 = Int(Double(h) * 0.54)
+        for y in roofY0..<y1 {
+            for x in Int(Double(w) * 0.38)..<Int(Double(w) * 0.62) {
+                dMPtr[y * dSH + x * dSW] = Float16(0.96)
+                for c in 0..<8 { sMPtr[c * sSC + y * sSH + x * sSW] = Float16(0.0) }
+                sMPtr[3 * sSC + y * sSH + x * sSW] = Float16(5.0) // Ego SUV roof
+            }
+        }
+        let mixRes = WorldModelV3Pipeline.computePoleProx9(dMix, semArr: sMix)
+        XCTAssertGreaterThanOrEqual(mixRes.poleProx9[6], 0.85, "Concrete pillar in bin 6 must spike >= 0.85, got \(mixRes.poleProx9[6])")
+        XCTAssertLessThanOrEqual(mixRes.poleProx9[4], 0.15, "Ego SUV roof must NOT false-trigger bin 4, got \(mixRes.poleProx9[4])")
+        XCTAssertLessThanOrEqual(mixRes.pillarCenterProx, 0.15, "Ego SUV roof must NOT false-trigger pillarCenterProx, got \(mixRes.pillarCenterProx)")
+    }
+
+    func testScanMinimapDualBandLookaheadEarlyLeftRightStraightAndUturn() throws {
+        // 1280x720 BGRA canvas matching live PS5 Remote Play geometry:
+        // Minimap ROI x in [28..291], y in [545..699], player arrow disc at (160, 662)
+        let w = 1280
+        let h = 720
+        let mintR: UInt8 = 82, mintG: UInt8 = 216, mintB: UInt8 = 206
+
+        func paintGTA6ChevronDisc(_ pb: CVPixelBuffer, headingDeg: Double) {
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let cx = Int((Double(w) * 0.125).rounded())
+            let cy = Int((Double(h) * 0.919).rounded())
+            let rMax = max(5.0, Double(h) * 0.0155)
+            let ri = Int(ceil(rMax)) + 1
+            let rad = headingDeg * Double.pi / 180.0
+            let ux = sin(rad), uy = -cos(rad)
+            let vx = -uy, vy = ux
+            for dy in -ri...ri {
+                let py = cy + dy
+                if py < 0 || py >= h { continue }
+                for dx in -ri...ri {
+                    let px = cx + dx
+                    if px < 0 || px >= w { continue }
+                    if Double(dx * dx + dy * dy) > (rMax + 0.6) * (rMax + 0.6) { continue }
+                    let du = (Double(dx) * ux + Double(dy) * uy) / rMax
+                    let dv = abs(Double(dx) * vx + Double(dy) * vy) / rMax
+                    // Real GTA VI tall V-notched white chevron inside dark circular disc
+                    let inOuter = (du >= -0.40 && du <= 0.72) && (dv <= 0.46 * (0.72 - du) / 1.12)
+                    let inNotch = (du < -0.02) && (dv < 0.36 * (-0.02 - du) / 0.38)
+                    let lum: UInt8 = (inOuter && !inNotch) ? 245 : 26
+                    let off = py * bpr + px * 4
+                    ptr[off] = lum
+                    ptr[off + 1] = lum
+                    ptr[off + 2] = lum
+                    ptr[off + 3] = 255
+                }
+            }
+        }
+
+        func makeBaseMinimap(arrowDeg: Double = 0.0) throws -> CVPixelBuffer {
+            let pb = try makeBGRAPixelBuffer(width: w, height: h)
+            paintBGRARect(pb, x0: 20, y0: 540, x1: 300, y1: 710, r: 120, g: 138, b: 175)
+            paintGTA6ChevronDisc(pb, headingDeg: arrowDeg)
+            return pb
+        }
+
+        // (a) Straight road ahead -> near ≈ 0, far ≈ 0, minimapTurnAhead < 0.15 (ZERO false highway braking!)
+        let straightPB = try makeBaseMinimap(arrowDeg: 0.0)
+        paintBGRALine(straightPB, x0: 160, y0: 644, x1: 160, y1: 562, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintGTA6ChevronDisc(straightPB, headingDeg: 0.0)
+        let straightNav = WorldModelV3Pipeline.scanMinimapNavigation(straightPB)
+        XCTAssertTrue(straightNav.arrowDetected)
+        XCTAssertLessThan(abs(WorldModelV3Pipeline.wrapDegrees180(straightNav.arrowHeadingDeg - 0.0)), 6.0)
+        XCTAssertTrue(straightNav.gpsRouteDetected)
+        XCTAssertLessThan(abs(straightNav.minimapNearSteer), 0.15, "Straight nearSteer must be ~0, got \(straightNav.minimapNearSteer)")
+        XCTAssertLessThan(abs(straightNav.minimapFarSteer), 0.15, "Straight farSteer must be ~0, got \(straightNav.minimapFarSteer)")
+        XCTAssertLessThan(straightNav.minimapTurnAhead, 0.15, "Straight highway turnAhead must be < 0.15, got \(straightNav.minimapTurnAhead)")
+
+        // (b) Upcoming 90° LEFT turn 117 ft ahead (`左轉 117 英尺 ↰`): straight stem (644->608) + sharp left arm (160->86, y=608)
+        let leftAheadPB = try makeBaseMinimap(arrowDeg: 0.0)
+        paintBGRALine(leftAheadPB, x0: 160, y0: 644, x1: 160, y1: 608, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintBGRALine(leftAheadPB, x0: 160, y0: 608, x1: 86, y1: 608, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintGTA6ChevronDisc(leftAheadPB, headingDeg: 0.0)
+        let leftAheadNav = WorldModelV3Pipeline.scanMinimapNavigation(leftAheadPB)
+        XCTAssertTrue(leftAheadNav.gpsRouteDetected)
+        XCTAssertLessThan(abs(leftAheadNav.minimapNearSteer), 0.22, "Straight approach nearSteer should stay near 0, got \(leftAheadNav.minimapNearSteer)")
+        XCTAssertLessThan(leftAheadNav.minimapFarSteer, -0.45, "Upcoming 90° left turn must drive farSteer < -0.45, got \(leftAheadNav.minimapFarSteer)")
+        XCTAssertGreaterThanOrEqual(leftAheadNav.minimapTurnAhead, 0.55, "Upcoming 90° left turn must flag turnAhead >= 0.55, got \(leftAheadNav.minimapTurnAhead)")
+
+        // (c) Upcoming 90° RIGHT turn 117 ft ahead: straight stem (644->608) + sharp right arm (160->234, y=608)
+        let rightAheadPB = try makeBaseMinimap(arrowDeg: 0.0)
+        paintBGRALine(rightAheadPB, x0: 160, y0: 644, x1: 160, y1: 608, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintBGRALine(rightAheadPB, x0: 160, y0: 608, x1: 234, y1: 608, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintGTA6ChevronDisc(rightAheadPB, headingDeg: 0.0)
+        let rightAheadNav = WorldModelV3Pipeline.scanMinimapNavigation(rightAheadPB)
+        XCTAssertTrue(rightAheadNav.gpsRouteDetected)
+        XCTAssertLessThan(abs(rightAheadNav.minimapNearSteer), 0.22, "Straight approach nearSteer should stay near 0, got \(rightAheadNav.minimapNearSteer)")
+        XCTAssertGreaterThan(rightAheadNav.minimapFarSteer, 0.45, "Upcoming 90° right turn must drive farSteer > +0.45, got \(rightAheadNav.minimapFarSteer)")
+        XCTAssertGreaterThanOrEqual(rightAheadNav.minimapTurnAhead, 0.55, "Upcoming 90° right turn must flag turnAhead >= 0.55, got \(rightAheadNav.minimapTurnAhead)")
+
+        // (d) Rotation invariance: arrow heading +35° NE on straight +35° NE route -> turnAhead < 0.25
+        let rotPB = try makeBaseMinimap(arrowDeg: 35.0)
+        let rad35 = 35.0 * Double.pi / 180.0
+        let sx = 160 + Int((18.0 * sin(rad35)).rounded())
+        let sy = 662 - Int((18.0 * cos(rad35)).rounded())
+        let ex = 160 + Int((96.0 * sin(rad35)).rounded())
+        let ey = 662 - Int((96.0 * cos(rad35)).rounded())
+        paintBGRALine(rotPB, x0: sx, y0: sy, x1: ex, y1: ey, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintGTA6ChevronDisc(rotPB, headingDeg: 35.0)
+        let rotNav = WorldModelV3Pipeline.scanMinimapNavigation(rotPB)
+        XCTAssertTrue(rotNav.arrowDetected)
+        XCTAssertLessThan(abs(WorldModelV3Pipeline.wrapDegrees180(rotNav.arrowHeadingDeg - 35.0)), 6.0)
+        XCTAssertTrue(rotNav.gpsRouteDetected)
+        XCTAssertLessThan(abs(rotNav.minimapFarSteer), 0.25, "Aligned +35° straight route farSteer should stay near 0, got \(rotNav.minimapFarSteer)")
+        XCTAssertLessThan(rotNav.minimapTurnAhead, 0.25, "Aligned +35° straight route turnAhead should stay < 0.25, got \(rotNav.minimapTurnAhead)")
+
+        // (e) Codable + toDictionary export verification
+        let dict = leftAheadNav.toDictionary()
+        XCTAssertNotNil(dict["minimapNearSteer"] as? Double)
+        XCTAssertNotNil(dict["minimapFarSteer"] as? Double)
+        XCTAssertNotNil(dict["minimapTurnAhead"] as? Double)
+        let encoded = try JSONEncoder().encode(leftAheadNav)
+        let decoded = try JSONDecoder().decode(V3MinimapNavSnapshot.self, from: encoded)
+        XCTAssertEqual(decoded.minimapFarSteer, leftAheadNav.minimapFarSteer, accuracy: 1e-6)
+        XCTAssertEqual(decoded.minimapTurnAhead, leftAheadNav.minimapTurnAhead, accuracy: 1e-6)
+    }
+
+    func testMinimalObsPassesDualBandGPSAndPoleProx9IntoJSContext() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_v48_sensors", function*(ctx, cfg) {
+          while (true) {
+            const o = ctx.obs;
+            const p4 = Array.isArray(o.poleProx9) ? Number(o.poleProx9[4]) : -1;
+            yield {
+              lx: Number(o.minimapFarSteer),
+              ly: Number(o.minimapNearSteer),
+              r2: Number(o.minimapTurnAhead),
+              l2: Number(o.pillarCenterProx),
+              rx: p4,
+              tag: "v48:" + (Array.isArray(o.poleProx9) ? o.poleProx9.length : 0)
+            };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_v48_sensors").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle",
+            motion: 6.0,
+            zDelta: 0.2,
+            dt: 1.0 / 60.0,
+            engineRunning: true,
+            poleProx9: [0.05, 0.08, 0.10, 0.12, 0.91, 0.14, 0.09, 0.06, 0.04],
+            pillarCenterProx: 0.91,
+            gpsDetected: true,
+            minimapNavSteer: -0.05,
+            minimapNearSteer: -0.04,
+            minimapFarSteer: -0.78,
+            minimapTurnAhead: 0.86,
+            minimapGpsConf: 0.90,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.tag, "v48:9")
+        XCTAssertEqual(res.action.lx, -0.78, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ly, -0.04, accuracy: 1e-4)
+        XCTAssertEqual(res.action.r2, 0.86, accuracy: 1e-4)
+        XCTAssertEqual(res.action.l2, 0.91, accuracy: 1e-4)
+        XCTAssertEqual(res.action.rx, 0.91, accuracy: 1e-4)
+    }
 }
 
 #if !canImport(XCTest)
@@ -711,6 +965,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
         try CorridorFusionSensorTests().testComputeCorridorRoad9RoadOnRightAndObstaclePenalty()
     }
 
+    @Test func computePoleProx9ThinUtilityPolePillarRoadExclusionAndEgoRoofMask() throws {
+        try CorridorFusionSensorTests().testComputePoleProx9ThinUtilityPolePillarRoadExclusionAndEgoRoofMask()
+    }
+
     @Test func scanMinimapPurpleGPSUpperRightLeftBlankAndYUV() throws {
         try CorridorFusionSensorTests().testScanMinimapPurpleGPSUpperRightLeftBlankAndYUV()
     }
@@ -719,8 +977,16 @@ struct CorridorFusionSensorSwiftTestingBridge {
         try CorridorFusionSensorTests().testScanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn()
     }
 
+    @Test func scanMinimapDualBandLookaheadEarlyLeftRightStraightAndUturn() throws {
+        try CorridorFusionSensorTests().testScanMinimapDualBandLookaheadEarlyLeftRightStraightAndUturn()
+    }
+
     @Test func minimalObsPassesCorridorFieldsIntoJSContext() throws {
         try CorridorFusionSensorTests().testMinimalObsPassesCorridorFieldsIntoJSContext()
+    }
+
+    @Test func minimalObsPassesDualBandGPSAndPoleProx9IntoJSContext() throws {
+        try CorridorFusionSensorTests().testMinimalObsPassesDualBandGPSAndPoleProx9IntoJSContext()
     }
 
     @Test func applyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset() throws {
@@ -741,14 +1007,23 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         ("CorridorFusionSensorTests.testComputeCorridorRoad9RoadOnRightAndObstaclePenalty", {
             try CorridorFusionSensorTests().testComputeCorridorRoad9RoadOnRightAndObstaclePenalty()
         }),
+        ("CorridorFusionSensorTests.testComputePoleProx9ThinUtilityPolePillarRoadExclusionAndEgoRoofMask", {
+            try CorridorFusionSensorTests().testComputePoleProx9ThinUtilityPolePillarRoadExclusionAndEgoRoofMask()
+        }),
         ("CorridorFusionSensorTests.testScanMinimapPurpleGPSUpperRightLeftBlankAndYUV", {
             try CorridorFusionSensorTests().testScanMinimapPurpleGPSUpperRightLeftBlankAndYUV()
         }),
         ("CorridorFusionSensorTests.testScanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn", {
             try CorridorFusionSensorTests().testScanMinimapMintCyanGPSRightTurnLeftTurnAntiPoolAndUturn()
         }),
+        ("CorridorFusionSensorTests.testScanMinimapDualBandLookaheadEarlyLeftRightStraightAndUturn", {
+            try CorridorFusionSensorTests().testScanMinimapDualBandLookaheadEarlyLeftRightStraightAndUturn()
+        }),
         ("CorridorFusionSensorTests.testMinimalObsPassesCorridorFieldsIntoJSContext", {
             try CorridorFusionSensorTests().testMinimalObsPassesCorridorFieldsIntoJSContext()
+        }),
+        ("CorridorFusionSensorTests.testMinimalObsPassesDualBandGPSAndPoleProx9IntoJSContext", {
+            try CorridorFusionSensorTests().testMinimalObsPassesDualBandGPSAndPoleProx9IntoJSContext()
         }),
         ("CorridorFusionSensorTests.testApplyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset", {
             try CorridorFusionSensorTests().testApplyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset()
@@ -757,16 +1032,25 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
             try CorridorFusionSensorTests().testDefaultBundleDefaultsToMainLoopWithFallbackToStealAndSellCar()
         }),
     ]
+    DirectTestRecorder.shared.failures.removeAll()
     var failed = 0
     for (name, fn) in cases {
+        let before = DirectTestRecorder.shared.failures.count
+        DirectTestRecorder.shared.currentTest = name
         do {
             try fn()
-            print("✅ PASS \(name)")
+            if DirectTestRecorder.shared.failures.count == before {
+                print("✅ PASS \(name)")
+            } else {
+                print("❌ FAIL \(name)")
+                failed += 1
+            }
         } catch {
             print("❌ FAIL \(name): \(error)")
             failed += 1
         }
     }
+    print("=== CORRIDOR SUMMARY: \(cases.count - failed) passed, \(failed) failed (total \(cases.count)) ===")
     fflush(stdout)
     return failed == 0 ? 0 : 1
 }

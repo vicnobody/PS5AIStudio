@@ -1610,6 +1610,7 @@
     let causalVehicleLatched = hasCredibleVehicleGps(ctx.obs);
     let waypointFailCooldownSec = 0;
     let consecutiveApproachTimeouts = 0;
+    let railingUturnCount = 0;
     let consecutiveStealFails = 0;
     let failedWalkawayCount = 0;
     let suppressFlankingNext = false;
@@ -1975,6 +1976,7 @@
                 }
                 if (lockRes && lockRes.ok) {
                   consecutiveApproachTimeouts = 0;
+                  railingUturnCount = 0;
                   summary.lastCarSpotReason = (lockRes.trackedTarget && lockRes.trackedTarget.source) || "lock_and_approach";
                   summary.lastNearDoorReason = lockRes.reason || "target_docked";
                 } else if (lockRes && (lockRes.reason === "approach_timeout" || lockRes.reason === "acquire_timeout" || lockRes.reason === "railing_trap_escaped")) {
@@ -1998,24 +2000,82 @@
                       ut += stepDt(ctx.obs);
                     }
                   } else {
-                    // Timeout >= 2 (or railing_trap_escaped): if completely motionless (< 1.2), first tap K6-clean `triangle`
-                    // to crawl out of an upside-down flipped vehicle (ep30 live_t5m.jpg!), then 3.5s 180° U-Turn Backout!
-                    if (Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
-                      let ft2 = 0;
-                      while (ft2 < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
-                        ft2 += stepDt(ctx.obs);
+                    // Pit Stop 45 (#661 e45_end_frame.jpg): Dry-Street Guardrail Vault!
+                    // When `railing_uturn_escape` has fired >= 2 times (note: `railing_trap_escaped` already executed
+                    // one `railing_uturn_escape` inside `skill_lock_and_approach`!) on a sunny dry downtown sidewalk
+                    // separated from busy traffic by a waist-high guardrail (`maxRoad9 >= 0.15 && vehFrac >= 0.04 && !isInWaterNow`),
+                    // execute a K6-clean forward jog -> `square` (0.16s) vault -> sprint onto the asphalt avenue!
+                    railingUturnCount += (lockRes.reason === "railing_trap_escaped") ? 2 : 1;
+                    const obsV = ctx.obs || {};
+                    const S_v = globalThis.__FSM_SURVIVAL_SF__;
+                    const inWaterV = Boolean(
+                      obsV.s1 === "in_water" ||
+                      (Array.isArray(obsV.s1ActiveStates) && obsV.s1ActiveStates.indexOf("is_in_water") >= 0) ||
+                      (S_v && typeof S_v.isInWaterNow === "function" && S_v.isInWaterNow(obsV, ctx))
+                    );
+                    let maxRoad9V = 0.0;
+                    let bestRoadIdxV = 4;
+                    if (Array.isArray(obsV.corridorRoad9) && obsV.corridorRoad9.length === 9) {
+                      let nonDefR9 = false;
+                      for (let ri = 0; ri < 9; ri++) {
+                        const rv = Number(obsV.corridorRoad9[ri]);
+                        if (Number.isFinite(rv) && Math.abs(rv - 0.50) > 1e-6) nonDefR9 = true;
                       }
-                      let fw2 = 0;
-                      while (fw2 < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
-                        fw2 += stepDt(ctx.obs);
+                      if (nonDefR9) {
+                        for (let ri = 0; ri < 9; ri++) {
+                          const rv = Number(obsV.corridorRoad9[ri]);
+                          if (Number.isFinite(rv) && rv > maxRoad9V) {
+                            maxRoad9V = rv;
+                            bestRoadIdxV = ri;
+                          }
+                        }
                       }
                     }
-                    let ut = 0;
-                    while (ut < 3.50 && ctx.obs.s1 !== "menu") {
-                      yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
-                      ut += stepDt(ctx.obs);
+                    const canDryStreetVault = Boolean(
+                      railingUturnCount >= 2 &&
+                      !inWaterV &&
+                      maxRoad9V >= 0.15 &&
+                      (Number(obsV.vehFrac) || 0) >= 0.04
+                    );
+                    if (canDryStreetVault) {
+                      railingUturnCount = 0;
+                      const CORR_X_V = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
+                      const roadLxV = Math.max(-0.75, Math.min(0.75, CORR_X_V[bestRoadIdxV] * 0.85));
+                      let vt = 0;
+                      while (vt < 0.25 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: roadLxV, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:dry_street_guardrail_vault" };
+                        vt += stepDt(ctx.obs);
+                      }
+                      vt = 0;
+                      while (vt < 0.16 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:dry_street_guardrail_vault" };
+                        vt += stepDt(ctx.obs);
+                      }
+                      vt = 0;
+                      while (vt < 0.85 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: roadLxV * 0.5, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:dry_street_guardrail_vault" };
+                        vt += stepDt(ctx.obs);
+                      }
+                    } else {
+                      // Timeout >= 2 (or railing_trap_escaped): if completely motionless (< 1.2), first tap K6-clean `triangle`
+                      // to crawl out of an upside-down flipped vehicle (ep30 live_t5m.jpg!), then 3.5s 180° U-Turn Backout!
+                      if (Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
+                        let ft2 = 0;
+                        while (ft2 < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
+                          ft2 += stepDt(ctx.obs);
+                        }
+                        let fw2 = 0;
+                        while (fw2 < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
+                          fw2 += stepDt(ctx.obs);
+                        }
+                      }
+                      let ut = 0;
+                      while (ut < 3.50 && ctx.obs.s1 !== "menu") {
+                        yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
+                        ut += stepDt(ctx.obs);
+                      }
                     }
                   }
                 }

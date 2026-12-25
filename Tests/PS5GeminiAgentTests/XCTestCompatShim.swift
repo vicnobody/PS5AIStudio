@@ -2,7 +2,7 @@
 import Foundation
 import Testing
 
-private final class DirectTestRecorder: @unchecked Sendable {
+internal final class DirectTestRecorder: @unchecked Sendable {
     static let shared = DirectTestRecorder()
     var failures: [String] = []
     var currentTest: String = ""
