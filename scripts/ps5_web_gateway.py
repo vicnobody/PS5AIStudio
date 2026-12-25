@@ -971,6 +971,289 @@ async def api_depth_jpg() -> Response:
     return await _cached_upstream_get("depth_jpg", "/api/depth.jpg", 0.050, "image/jpeg", timeout=1.5, empty_204=True)
 
 
+_fsm_script_cache: tuple[float, List[str]] = (0.0, [])
+
+
+def _list_fsm_skill_scripts() -> List[str]:
+    global _fsm_script_cache
+    now = time.monotonic()
+    if now - _fsm_script_cache[0] < 5.0 and _fsm_script_cache[1]:
+        return _fsm_script_cache[1]
+    fsm_dir = PROJECT_ROOT / "config" / "fsm"
+    exclude = {"static_guards", "rule_toggles"}
+    names: List[str] = []
+    if fsm_dir.is_dir():
+        for p in sorted(fsm_dir.glob("*.js")):
+            if p.stem not in exclude:
+                names.append(p.stem)
+    _fsm_script_cache = (now, names)
+    return names
+
+
+_S1_LABELS_ZH = [
+    "📋 選單", "🗺️ 地圖", "⏳ 載入", "🚗 載具內", "🚶 步行",
+    "🌊 水中", "⭐ 通緝", "❤️ 低血量", "🚨 被捕",
+    "🎬 過場", "🔫 戰鬥", "🏠 室內", "❓ 未知",
+]
+_SKILL_TITLES_ZH = {
+    "opt_a_driving_shield": "🛡️ 駕車深度護盾 (opt_a)",
+    "opt_a_toggle_shield": "🎛️ 可切換護盾 (toggle)",
+    "steal_and_sell_car": "💰 偷車賣車完整技能",
+    "steal_car": "🚗 偷車技能",
+    "qte_lockpick": "🔓 勾鎖/點火 R環 QTE",
+    "qte_mash_square": "⬜ 方塊連按 QTE",
+    "qte_prompt_guard": "⚡ 互動提示守衛",
+}
+
+
+def _build_fsm_lamps_payload(raw_status: Dict[str, Any], v3: Dict[str, Any]) -> Dict[str, Any]:
+    bs = raw_status.get("blockStats") or {}
+    def _b(key: str) -> tuple[float, int]:
+        st = bs.get(key) or {}
+        return (round(float(st.get("hz") or 0.0), 1), int(st.get("count") or 0))
+
+    ai_on = bool(v3.get("aiRunning", raw_status.get("aiRunning", False)))
+    is_hum = bool(v3.get("humanTakeover", False))
+    min_fsm = v3.get("minimalFSM") or {}
+    min_active = bool(min_fsm.get("active", False))
+    entry_skill = str(min_fsm.get("entrySkill") or "")
+    last_tag = str(min_fsm.get("lastTag") or "")
+    step_count = int(min_fsm.get("stepCount") or 0)
+    emerg_stop = bool(min_fsm.get("emergencyStop", False))
+    stop_reason = str(min_fsm.get("stopReason") or "")
+    guard_flags = min_fsm.get("guardFlags") or {}
+    static_loaded = bool(min_fsm.get("staticGuardsLoadedFromDisk", False))
+
+    if is_hum:
+        control_owner = "human_takeover"
+    elif ai_on and min_active:
+        control_owner = "minimal_fsm"
+    elif ai_on:
+        control_owner = "v3_policy"
+    else:
+        control_owner = "idle"
+
+    # Top-3 S1 self-perception probabilities
+    probs = v3.get("s1StateProbs13") or []
+    scored = []
+    for i, lbl in enumerate(_S1_LABELS_ZH):
+        p = max(0.0, min(1.0, float(probs[i]) if i < len(probs) else 0.0))
+        scored.append({"idx": i, "label": lbl, "pct": int(round(p * 100)), "prob": round(p, 4)})
+    scored.sort(key=lambda x: x["prob"], reverse=True)
+
+    # Unified 6-Stage Roadmap (merges 6-stage progress + S2 intentChain)
+    chain = v3.get("intentChain") or [
+        {"id": "find_car", "titleZh": "1. 找車", "bankKey": "scan_surroundings"},
+        {"id": "approach_car", "titleZh": "2. 貼近車門", "bankKey": "approach_car"},
+        {"id": "enter_and_hotwire", "titleZh": "3. 上車/勾鎖/點火", "bankKey": "interact_unlock"},
+        {"id": "mark_paynspray_map", "titleZh": "4. 地圖標記噴漆店", "bankKey": "hold_position"},
+        {"id": "drive_to_paynspray", "titleZh": "5. 開車赴噴漆店", "bankKey": "drive_straight"},
+        {"id": "sell_car_menu", "titleZh": "6. 噴漆店賣車", "bankKey": "hold_position"},
+    ]
+    cur_idx = max(0, min(max(0, len(chain) - 1), int(v3.get("activeIntentIndex") or 0)))
+    prog_str = str(v3.get("intentProgress") or "").lower()
+    done_all = (len(chain) > 0 and cur_idx == len(chain) - 1 and prog_str in ("done", "completed"))
+    stages_out = []
+    for idx, node in enumerate(chain):
+        state = "done" if (done_all or idx < cur_idx) else ("active" if idx == cur_idx else "pending")
+        stages_out.append({
+            "index": idx,
+            "stageNum": idx + 1,
+            "id": str(node.get("id") or f"stage_{idx+1}"),
+            "titleZh": str(node.get("titleZh") or node.get("id") or f"階段 {idx+1}"),
+            "bankKey": str(node.get("bankKey") or ""),
+            "state": state,
+            "lit": state == "active",
+        })
+    cur_stage = stages_out[cur_idx] if stages_out else {"id": "-", "titleZh": "-"}
+    progress_pct = 100 if done_all else (int(round(((cur_idx + 1) / len(stages_out)) * 100)) if stages_out else 0)
+
+    # 1. Skill FSM Lamps (JS Skills + Native S0 Branches)
+    skill_lamps: List[Dict[str, Any]] = []
+    discovered = _list_fsm_skill_scripts()
+    if entry_skill and entry_skill not in discovered:
+        discovered = [entry_skill] + discovered
+    for stem in discovered:
+        is_loaded = (entry_skill == stem)
+        tag_matches = bool(last_tag) and (
+            last_tag.startswith(stem)
+            or (stem == "opt_a_driving_shield" and last_tag.startswith("opt_a_"))
+            or (stem == "qte_lockpick" and "lockpick" in last_tag.lower())
+            or (stem == "qte_mash_square" and "mash" in last_tag.lower())
+            or (stem == "qte_prompt_guard" and "prompt" in last_tag.lower())
+        )
+        is_lit = bool(min_active and (is_loaded or tag_matches))
+        skill_lamps.append({
+            "id": stem,
+            "kind": "js_skill",
+            "title": _SKILL_TITLES_ZH.get(stem, f"🧩 {stem}"),
+            "loaded": is_loaded,
+            "lit": is_lit,
+            "lastTag": last_tag if (is_loaded or tag_matches) else "",
+            "count": step_count if is_loaded else 0,
+            "status": (f"⚡ 作用中 · {last_tag or 'running'}" if is_lit else (f"🟡 已載入待命 ({step_count}步)" if is_loaded else "⚪ 磁碟就緒")),
+        })
+
+    s1_raw = str(v3.get("s1State") or "unknown")
+    fsm_ov = str(v3.get("fsmOverride") or "NONE")
+    is_qte = (str(v3.get("s1QTE") or "none") != "none") or ("QTE" in fsm_ov)
+    is_vlm = bool(v3.get("needsVLMMenuAssist") or v3.get("vlmTuningActive") or v3.get("mapSearchRunning"))
+    is_drv = (s1_raw == "in_vehicle") and not is_hum
+    is_foot = (s1_raw in ("on_foot", "water", "indoors")) and not is_hum
+    drv_hz, drv_cnt = _b("br_drive")
+    foot_hz, foot_cnt = _b("br_onfoot")
+    qte_hz, qte_cnt = _b("qte")
+    vlm_hz, vlm_cnt = _b("br_menu")
+    hum_hz, hum_cnt = _b("br_reflex")
+
+    for bid, title, lit, hz, cnt, st_txt in [
+        ("s0_drive", "🚗 S0 駕車分支", ai_on and is_drv, drv_hz, drv_cnt, "控車中" if (ai_on and is_drv) else ("車內待機" if is_drv else "待機")),
+        ("s0_onfoot", "🚶 S0 步行分支", ai_on and is_foot, foot_hz, foot_cnt, "步行控制" if (ai_on and is_foot) else ("步行待機" if is_foot else "待機")),
+        ("s0_qte", "⚡ S0 QTE 反射", is_qte, qte_hz, qte_cnt, f"觸發: {v3.get('s1QTE','none')}" if is_qte else "待命"),
+        ("s0_vlm_menu", "📋 VLM 選單/地圖", is_vlm, vlm_hz, vlm_cnt, "VLM 接手中" if is_vlm else "休眠"),
+        ("s0_human", "🎮 人類手把接管", is_hum, hum_hz, hum_cnt, "實體手把接管中" if is_hum else "待命"),
+    ]:
+        skill_lamps.append({
+            "id": bid,
+            "kind": "s0_branch",
+            "title": title,
+            "loaded": True,
+            "lit": bool(lit),
+            "hz": hz,
+            "count": cnt,
+            "status": st_txt,
+        })
+
+    # 2. Guard FSM Lamps (Static JS Guards K2-K5 + V3 Native Safety + Rule Engine)
+    guard_lamps: List[Dict[str, Any]] = []
+    wd = v3.get("watchdogK1K5") or {}
+    k3 = wd.get("k3") or {}
+    k4 = wd.get("k4") or {}
+    k5 = wd.get("k5") or {}
+    k2_trig = bool(emerg_stop and "K2" in stop_reason)
+    k3_trig = bool(guard_flags.get("k3NeedsHotwire") or k3.get("alert"))
+    k4_trig = bool(k4.get("alert") or (emerg_stop and "K4" in stop_reason))
+    k5_trig = bool(k5.get("alert") or (emerg_stop and "K5" in stop_reason))
+
+    for gid, title, armed, trig, st_txt in [
+        ("guard_k2_zero_motion", "🛑 K2 零位移急停", static_loaded, k2_trig, stop_reason if k2_trig else ("監控中 (30s)" if static_loaded else "未載入")),
+        ("guard_k3_unignited", "🔑 K3 未點火偵測", static_loaded, k3_trig, f"需點火 ({k3.get('unignitedSec',0)}s)" if k3_trig else f"監控中 ({k3.get('unignitedSec',0)}s)"),
+        ("guard_k4_water_stuck", "🌊 K4 水中卡死守衛", static_loaded, k4_trig, f"水中停滯 ({k4.get('waterStallSec',0)}s)" if k4_trig else f"監控中 ({k4.get('waterStallSec',0)}s)"),
+        ("guard_k5_single_state", "⏱️ K5 單態逾時鎖", static_loaded, k5_trig, f"逾時警報 ({k5.get('dwellSec',0)}s)" if k5_trig else f"監控中 ({k5.get('dwellSec',0)}s)"),
+    ]:
+        guard_lamps.append({
+            "id": gid, "kind": "static_guard", "title": title,
+            "armed": armed, "triggered": trig, "lit": trig, "count": 1 if trig else 0, "status": st_txt,
+        })
+
+    is_brk = bool(v3.get("safetyBrakeActive"))
+    is_lowc = bool(v3.get("lowConfCaution"))
+    rlb = v3.get("ruleLoopBreaker") or {}
+    is_rlb = bool(rlb.get("active"))
+    stage_lock_on = bool(v3.get("intentStageLockEnabled", True))
+    brk_hz, brk_cnt = _b("v3_brake")
+
+    for gid, title, armed, trig, cnt, st_txt in [
+        ("guard_safety_brake", "🚨 V3 安全急煞", True, is_brk, brk_cnt, f"急煞介入! risk={round(float(v3.get('riskProbCal') or 0)*100)}%" if is_brk else f"警戒中 risk={round(float(v3.get('riskProbCal') or 0)*100)}%"),
+        ("guard_low_conf", "⚠️ 低信心減速", True, is_lowc, 0, f"減速保護 conf={round(float(v3.get('actConf') or 0)*100)}%" if is_lowc else f"正常 conf={round(float(v3.get('actConf') or 0)*100)}%"),
+        ("guard_loop_breaker", "🔁 規則破迴圈", True, is_rlb, int(v3.get("ruleLoopBreakerCount") or 0), f"破迴圈中 ({v3.get('lastBrokenRule','')})" if is_rlb else f"待命 (累計 {int(v3.get('ruleLoopBreakerCount') or 0)} 次)"),
+        ("guard_stage_lock", "🔒 階段防倒退鎖", stage_lock_on, False, int(v3.get("stageRegressionCount") or 0), f"鎖定中 (倒退 {int(v3.get('stageRegressionCount') or 0)} 次)" if stage_lock_on else "已關閉"),
+    ]:
+        guard_lamps.append({
+            "id": gid, "kind": "v3_safety", "title": title,
+            "armed": armed, "triggered": trig, "lit": trig or (gid == "guard_stage_lock" and stage_lock_on),
+            "count": cnt, "status": st_txt,
+        })
+
+    # V3 Rule Engine per-rule lamps
+    re_rules = ((v3.get("ruleEngine") or {}).get("rules")) or []
+    for r in re_rules:
+        mode = str(r.get("mode") or "off")
+        fired = bool(r.get("firedThisFrame", False))
+        fcnt = int(r.get("activeFireCount") or 0)
+        reason = str(r.get("lastReason") or "")
+        guard_lamps.append({
+            "id": str(r.get("id") or "rule"),
+            "kind": "rule_engine",
+            "stageLabel": str(r.get("stageLabel") or ""),
+            "title": f"⚖️ {r.get('titleZh') or r.get('id')}",
+            "mode": mode,
+            "armed": mode == "active",
+            "triggered": fired,
+            "lit": fired,
+            "count": fcnt,
+            "status": (f"⚡ 介入! {reason[:40]}" if fired else f"{mode} · 累計 {fcnt} 次"),
+        })
+
+    return {
+        "ok": True,
+        "ts": round(time.time(), 3),
+        "modelVersion": str(v3.get("modelVersion") or "V3.3-FlowWarp-PhysRisk"),
+        "connected": bool(v3.get("connected", raw_status.get("connected", False))),
+        "aiRunning": ai_on,
+        "controlOwner": control_owner,
+        "fsmOverride": fsm_ov,
+        "selfPerception": {
+            "s1State": s1_raw,
+            "s1StateZh": str(v3.get("s1StateZh") or "❓ 辨識中"),
+            "top3States": scored[:3],
+            "qte": str(v3.get("s1QTE") or "none"),
+            "qteConfidence": round(float(v3.get("qteConfidence") or 0.0), 3),
+            "egoSpeed": round(float(v3.get("egoSpeed") or 0.0), 4),
+            "closingRateC": round(float(v3.get("closingRateC") or 0.0), 4),
+            "depthCue6": v3.get("depthCue6") or [0, 0, 0, 0, 0, 0],
+            "flowMagMean": round(float(v3.get("flowMagMean") or 0.0), 5),
+            "hasGpsAux": bool(v3.get("hasGpsAux", False)),
+            "navSteerAux": round(float(v3.get("navSteerAux") or 0.0), 3),
+            "minimapVisible": bool(v3.get("minimapVisible", True)),
+            "hasRoad": bool(v3.get("hasRoad", False)),
+            "roadCenterX": round(float(v3.get("roadCenterX") or 0.0), 3),
+            "motionEma": round(float(v3.get("motionEma") or 0.0), 4),
+        },
+        "roadmap": {
+            "goal": str(v3.get("goal") or "-"),
+            "currentStageIndex": cur_idx,
+            "currentStageNum": cur_idx + 1,
+            "totalStages": len(stages_out),
+            "currentStageId": cur_stage["id"],
+            "currentStageTitleZh": cur_stage["titleZh"],
+            "progressPct": progress_pct,
+            "stageRegressionCount": int(v3.get("stageRegressionCount") or 0),
+            "stages": stages_out,
+        },
+        "minimalFSM": {
+            "active": min_active,
+            "initialized": bool(min_fsm.get("initialized", False)),
+            "entrySkill": entry_skill,
+            "lastTag": last_tag,
+            "stepCount": step_count,
+            "emergencyStop": emerg_stop,
+            "stopReason": stop_reason,
+            "staticGuardsLoadedFromDisk": static_loaded,
+        },
+        "skillFsmLamps": skill_lamps,
+        "guardFsmLamps": guard_lamps,
+        "litSkills": [x["id"] for x in skill_lamps if x["lit"]],
+        "litGuards": [x["id"] for x in guard_lamps if x["triggered"]],
+        "armedGuards": [x["id"] for x in guard_lamps if x["armed"]],
+    }
+
+
+@app.get("/api/v3/fsm_lamps")
+async def api_v3_fsm_lamps() -> JSONResponse:
+    res = await _cached_upstream_get("v3_status", "/api/v3/status", 0.060, "application/json", timeout=1.8, empty_204=False)
+    if res.status_code != 200:
+        return JSONResponse({"ok": False, "error": f"upstream status {res.status_code}"}, status_code=502)
+    try:
+        v3_data = json.loads(res.body)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+    async with _cache_lock:
+        raw = dict(_cached_raw)
+    payload = _build_fsm_lamps_payload(raw, v3_data)
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/v3/status")
 @app.get("/api/v22/status")
 async def api_v3_status() -> Response:
@@ -1796,6 +2079,44 @@ video{width:100%;max-width:420px;border-radius:8px;margin-top:6px;background:#00
 select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-radius:7px;padding:4px 7px;font-size:11.5px;font-weight:700;}
 .xpu-mstrip{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;padding:7px 9px;border-radius:9px;background:#0b1324;border:1px solid #1e2d48;}
 .xpu-mchip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:#111c33;border:1px solid #2a3d60;font-family:ui-monospace,monospace;font-size:10.5px;color:#e2e8f0;}
+.s1s0-grid{display:grid;grid-template-columns:minmax(220px,0.9fr) minmax(300px,1.35fr);gap:8px;}
+@media(max-width:760px){.s1s0-grid{grid-template-columns:1fr;}}
+.s1-top3-col{display:flex;flex-direction:column;gap:6px;flex:1;justify-content:center;}
+.s1-t3-row{background:#0b1220;border:1px solid #1e293b;border-radius:8px;padding:7px 9px;display:flex;flex-direction:column;gap:4px;}
+.s1-t3-row.rank1{border-color:#22c55e;background:rgba(34,197,94,.14);box-shadow:0 0 12px -5px #22c55e;}
+.s1-t3-row.warn{border-color:#f97316;background:rgba(249,115,22,.16);}
+.s1-t3-hd{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;font-weight:800;}
+.perc-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 9px;border-radius:9px;background:#0b1220;border:1px solid rgba(56,189,248,.28);}
+.ov-chip{padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:800;border:1px solid #334155;background:#0f172a;color:#94a3b8;cursor:pointer;}
+.ov-chip.on{border-color:#38bdf8;background:#0c4a6e;color:#e0f2fe;}
+.rm-card{background:linear-gradient(180deg,#0f192e,#0a111f);border:1px solid rgba(34,211,238,.32);border-radius:11px;padding:9px 10px;margin-bottom:8px;display:flex;flex-direction:column;gap:8px;}
+.rm-self{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;background:#070d1a;border:1px solid #1e2d48;font-size:11px;}
+.rm-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;}
+@media(max-width:780px){.rm-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}
+.rm-step{position:relative;background:#0b1220;border:1px solid #1e293b;border-radius:8px;padding:6px 7px;display:flex;flex-direction:column;gap:3px;transition:border-color .18s,box-shadow .18s;}
+.rm-step.done{border-color:rgba(34,211,238,.55);background:rgba(34,211,238,.10);color:#67e8f9;}
+.rm-step.active{border-color:#22c55e;background:rgba(34,197,94,.20);color:#dcfce7;box-shadow:0 0 14px -4px #22c55e;}
+.rm-step-top{display:flex;align-items:center;justify-content:space-between;font-family:ui-monospace,monospace;font-size:9.5px;font-weight:900;}
+.rm-step-name{font-size:11px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.rm-step-key{font-family:ui-monospace,monospace;font-size:9px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.lamp-sec{background:#0b1220;border:1px solid #1e2d48;border-radius:10px;padding:8px 9px;margin-bottom:8px;}
+.lamp-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;font-size:11.5px;font-weight:800;}
+.lamp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:6px;}
+.lamp-card{background:#0e172a;border:1px solid #1e293b;border-radius:8px;padding:6px 8px;display:flex;flex-direction:column;gap:3px;opacity:.62;transition:all .15s;}
+.lamp-card.armed{opacity:.82;border-color:#2c4166;}
+.lamp-card.lit{opacity:1;border-color:#22c55e;background:rgba(34,197,94,.16);box-shadow:0 0 12px -4px #22c55e;}
+.lamp-card.trig{opacity:1;border-color:#f97316;background:rgba(249,115,22,.18);box-shadow:0 0 12px -4px #f97316;}
+.lamp-card.danger{opacity:1;border-color:#ef4444;background:rgba(239,68,68,.20);box-shadow:0 0 12px -4px #ef4444;}
+.lamp-top{display:flex;align-items:center;gap:5px;font-size:11px;font-weight:800;color:#f1f5f9;}
+.lamp-dot{width:8px;height:8px;border-radius:999px;background:#334155;flex-shrink:0;}
+.lamp-card.armed .lamp-dot{background:#38bdf8;}
+.lamp-card.lit .lamp-dot{background:#4ade80;box-shadow:0 0 8px #4ade80;}
+.lamp-card.trig .lamp-dot{background:#fb923c;box-shadow:0 0 8px #fb923c;}
+.lamp-card.danger .lamp-dot{background:#ef4444;box-shadow:0 0 8px #ef4444;}
+.lamp-sub{font-family:ui-monospace,monospace;font-size:9.5px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.adv-det{border-top:1px dashed #243554;padding-top:4px;}
+.adv-det summary{cursor:pointer;font-size:10.5px;color:#94a3b8;font-weight:800;list-style:none;display:flex;align-items:center;gap:5px;user-select:none;}
+.adv-det summary::-webkit-details-marker{display:none;}
 </style>
 </head>
 <body>
@@ -1837,113 +2158,127 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <div style="display:flex;flex-direction:column;gap:8px;">
       <!-- V3 ALL-MODEL VISUALIZATION -->
       <div id="v22Panel" style="display:flex;flex-direction:column;gap:8px;">
-        <!-- Row 0: V3 Identity + Single-CoT Controls + Recording + 6-Stage Progress -->
-        <div class="m-head" style="flex-direction:column;align-items:stretch;gap:7px;">
+        <!-- Row 0: Compact V3 Status + Collapsible Advanced Engineering Controls -->
+        <div class="m-head" style="flex-direction:column;align-items:stretch;gap:5px;">
           <div class="v3-bar-row">
-            <span class="pill mono" id="mEngineBadge" style="background:#172554;border:1px solid #38bdf8;color:#7dd3fc;font-weight:900;">🧠 V3-EgoMemory-RoPE</span>
-            <span class="pill mono" id="mIsV3Badge" style="background:#14532d;border:1px solid #22c55e;color:#dcfce7;font-weight:800;">isV3: true</span>
+            <span class="pill mono" id="mEngineBadge" style="background:#172554;border:1px solid #38bdf8;color:#7dd3fc;font-weight:900;">🧠 V3.3-FlowWarp-PhysRisk</span>
             <span class="pill mono" id="mRunState" style="color:#94a3b8;">⚪ V3 模型待命中</span>
             <span class="pill mono" id="mLatPill" style="color:#bae6fd;">Vision -ms • WM -ms</span>
-            <span class="pill mono" id="mRegressBadge" style="margin-left:auto;background:#0f172a;border:1px solid #22c55e;color:#86efac;font-weight:800;">🔄 意圖倒退: 0 次</span>
+            <span class="pill mono" id="mSpeedPill" style="color:#67e8f9;">🏎️ 時速 0.00</span>
+            <span class="pill mono" id="mRegressBadge" style="margin-left:auto;background:#0f172a;border:1px solid #22c55e;color:#86efac;font-weight:800;">🔄 倒退: 0</span>
           </div>
 
-          <!-- Single-CoT Switches & Data Collection Recording -->
-          <div class="v3-bar-row" style="padding-top:4px;border-top:1px dashed #243554;">
-            <span class="mono" style="color:#94a3b8;font-size:10.5px;font-weight:800;">🎛️ 單一思維鏈控制：</span>
-            <button class="v3-ctrl-btn on" id="btnCfgVlmAssist" onclick="toggleV3Config('vlmAssistEnabled')">🧠 VLM協助: ON</button>
-            <button class="v3-ctrl-btn on" id="btnCfgVlmMapSell" onclick="toggleV3Config('vlmMapAndSellOnly')">🗺️ 僅地圖/賣車VLM: ON</button>
-            <button class="v3-ctrl-btn on" id="btnCfgStageLock" onclick="toggleV3Config('intentStageLockEnabled')">🔒 防倒退鎖: ON</button>
-            <button class="v3-ctrl-btn" id="btnV3Record" onclick="toggleV3Recording()" style="margin-left:auto;">⏺ 開始資料收集錄影</button>
-            <span class="mono" id="txtV3CfgMsg" style="color:#94a3b8;font-size:10px;"></span>
-          </div>
-
-          <!-- Mark Stuck Frame for Next-Round V3.1 Training -->
-          <div class="v3-bar-row" style="padding-top:4px;border-top:1px dashed #243554;">
-            <span class="mono" style="color:#d8b4fe;font-size:10.5px;font-weight:800;">📌 下輪訓練標記：</span>
-            <select class="v3-sel" id="selHardGtS1" title="正確 S1 遊戲狀態">
-              <option value="map">真值: map (大地圖)</option>
-              <option value="menu">真值: menu (選單/攝影)</option>
-              <option value="in_vehicle" selected>真值: in_vehicle (車內)</option>
-              <option value="on_foot">真值: on_foot (步行)</option>
-              <option value="water">真值: water (水域)</option>
-              <option value="wanted">真值: wanted (通緝)</option>
-              <option value="indoors">真值: indoors (室內)</option>
-            </select>
-            <select class="v3-sel" id="selHardBtn" title="建議修正按鍵/動作">
-              <option value="circle">修正: ○ circle (退出/返回)</option>
-              <option value="cross">修正: ✕ cross (確認/賣車)</option>
-              <option value="triangle">修正: △ triangle (上車/勾鎖)</option>
-              <option value="square">修正: □ square (連按QTE)</option>
-              <option value="r2_drive">修正: R2 加速前進</option>
-              <option value="l2_brake">修正: L2 減速急煞</option>
-              <option value="dpad_right">修正: ▶ dpad_right (換座/展開)</option>
-              <option value="none">修正: none (僅修正狀態)</option>
-            </select>
-            <input id="inHardNote" placeholder="輸入卡點修正指令（如：探索地圖強制按○退出 / 未點火需啟動QTE / 過彎預減速）" style="padding:4px 8px;font-size:11px;min-width:180px;">
-            <button class="v3-ctrl-btn tag-btn" id="btnMarkHardEx" onclick="markV3HardExample()">📌 標記此卡點進下輪訓練資料</button>
-          </div>
-          <div class="mono" id="txtHardTagStatus" style="font-size:10px;color:#cbd5e1;display:none;"></div>
+          <details class="adv-det" id="v3AdvTools">
+            <summary class="mono">🛠️ 進階工程控制（單一思維鏈開關・資料錄影・下輪訓練卡點標記）▾</summary>
+            <div class="v3-bar-row" style="margin-top:6px;">
+              <span class="mono" style="color:#94a3b8;font-size:10.5px;font-weight:800;">🎛️ 單一思維鏈控制：</span>
+              <button class="v3-ctrl-btn on" id="btnCfgVlmAssist" onclick="toggleV3Config('vlmAssistEnabled')">🧠 VLM協助: ON</button>
+              <button class="v3-ctrl-btn on" id="btnCfgVlmMapSell" onclick="toggleV3Config('vlmMapAndSellOnly')">🗺️ 僅地圖/賣車VLM: ON</button>
+              <button class="v3-ctrl-btn on" id="btnCfgStageLock" onclick="toggleV3Config('intentStageLockEnabled')">🔒 防倒退鎖: ON</button>
+              <button class="v3-ctrl-btn" id="btnV3Record" onclick="toggleV3Recording()" style="margin-left:auto;">⏺ 開始資料收集錄影</button>
+              <span class="mono" id="txtV3CfgMsg" style="color:#94a3b8;font-size:10px;"></span>
+            </div>
+            <div class="v3-bar-row" style="margin-top:6px;padding-top:5px;border-top:1px dashed #243554;">
+              <span class="mono" style="color:#d8b4fe;font-size:10.5px;font-weight:800;">📌 下輪訓練標記：</span>
+              <select class="v3-sel" id="selHardGtS1" title="正確 S1 遊戲狀態">
+                <option value="map">真值: map (大地圖)</option>
+                <option value="menu">真值: menu (選單/攝影)</option>
+                <option value="in_vehicle" selected>真值: in_vehicle (車內)</option>
+                <option value="on_foot">真值: on_foot (步行)</option>
+                <option value="water">真值: water (水域)</option>
+                <option value="wanted">真值: wanted (通緝)</option>
+                <option value="indoors">真值: indoors (室內)</option>
+              </select>
+              <select class="v3-sel" id="selHardBtn" title="建議修正按鍵/動作">
+                <option value="circle">修正: ○ circle (退出/返回)</option>
+                <option value="cross">修正: ✕ cross (確認/賣車)</option>
+                <option value="triangle">修正: △ triangle (上車/勾鎖)</option>
+                <option value="square">修正: □ square (連按QTE)</option>
+                <option value="r2_drive">修正: R2 加速前進</option>
+                <option value="l2_brake">修正: L2 減速急煞</option>
+                <option value="dpad_right">修正: ▶ dpad_right (換座/展開)</option>
+                <option value="none">修正: none (僅修正狀態)</option>
+              </select>
+              <input id="inHardNote" placeholder="輸入卡點修正指令（如：探索地圖強制按○退出 / 未點火需啟動QTE / 過彎預減速）" style="padding:4px 8px;font-size:11px;min-width:180px;">
+              <button class="v3-ctrl-btn tag-btn" id="btnMarkHardEx" onclick="markV3HardExample()">📌 標記此卡點進下輪訓練資料</button>
+            </div>
+            <div class="mono" id="txtHardTagStatus" style="font-size:10px;color:#cbd5e1;display:none;margin-top:4px;"></div>
+          </details>
         </div>
 
-        <!-- Row 1: 3-Column Visual Perception Previews (Depth + 8-Class SemSeg + Traj5/Detections Canvas) -->
-        <div class="m-grid3">
-          <!-- Card 1: Depth Map + L/C/R Openness Gauges -->
-          <div class="m-card">
-            <div class="m-ctitle"><span>🌊 深度預測 (V3 Depth)</span><span class="mono" id="mDepSummary" style="color:#94a3b8;font-size:10px;">L/C/R -</span></div>
-            <div class="m-imgbox">
-              <img id="iV22Depth" alt="V3 Depth" style="display:none;">
-              <div class="m-ph" id="phV22Depth">開啟「模型預覽」或「▶ AI」顯示 V3 即時深度圖</div>
-            </div>
-            <div class="m-bars">
-              <div class="m-brow"><span style="color:#cbd5e1;">左側 L</span><div class="m-btrack"><div class="m-bfill" id="barDepL" style="width:85%;background:#22c55e;"></div></div><span id="txtDepL" style="text-align:right;color:#86efac;">85%</span></div>
-              <div class="m-brow"><span style="color:#cbd5e1;">正前 C</span><div class="m-btrack"><div class="m-bfill" id="barDepC" style="width:85%;background:#22c55e;"></div></div><span id="txtDepC" style="text-align:right;color:#86efac;">85%</span></div>
-              <div class="m-brow"><span style="color:#cbd5e1;">右側 R</span><div class="m-btrack"><div class="m-bfill" id="barDepR" style="width:85%;background:#22c55e;"></div></div><span id="txtDepR" style="text-align:right;color:#86efac;">85%</span></div>
-            </div>
-          </div>
-
-          <!-- Card 2: 8-Class SemSeg + Road Center & Water % -->
-          <div class="m-card">
-            <div class="m-ctitle"><span>🎨 V3 8類語意分割 (SemSeg)</span><span class="mono" id="mSemSummary" style="color:#bae6fd;font-size:10px;">路面 - • 水域 0%</span></div>
-            <div class="m-imgbox">
-              <img id="iV22Sem" alt="V3 SemSeg" style="display:none;">
-              <div class="m-ph" id="phV22Sem">開啟「模型預覽」或「▶ AI」顯示 V3 8 類語意分割</div>
-            </div>
-            <div class="sem-leg">
-              <span class="sem-chip"><i class="sem-sw" style="background:#69bcf0;"></i>天空</span>
-              <span class="sem-chip"><i class="sem-sw" style="background:#9252b8;"></i>道路</span>
-              <span class="sem-chip"><i class="sem-sw" style="background:#20a8f5;"></i>車輛</span>
-              <span class="sem-chip"><i class="sem-sw" style="background:#86766c;"></i>建築</span>
-              <span class="sem-chip"><i class="sem-sw" style="background:#4ab256;"></i>植栽</span>
-              <span class="sem-chip"><i class="sem-sw" style="background:#24bae0;"></i>水域</span>
-              <span class="sem-chip"><i class="sem-sw" style="background:#ee4252;"></i>行人</span>
+        <!-- Row 1: Collapsible Depth / SemSeg / Traj5 Strip + "疊加到圖層" Overlay Control -->
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <div class="perc-bar">
+            <span style="font-size:11.5px;font-weight:800;color:var(--cyan);">🌊 視覺感知圖層 (Depth / SemSeg / 軌跡方位)</span>
+            <span class="mono" id="mPercQuick" style="font-size:10px;color:#94a3b8;">L/C/R - • 路心 -</span>
+            <div style="display:flex;align-items:center;gap:5px;margin-left:auto;flex-wrap:wrap;">
+              <span id="ovLayerChips" style="display:none;align-items:center;gap:4px;">
+                <button class="ov-chip on" id="chipOvDepth" onclick="toggleV3OverlayLayer('depth')">🌊 Depth</button>
+                <button class="ov-chip on" id="chipOvSem" onclick="toggleV3OverlayLayer('sem')">🎨 SemSeg</button>
+                <button class="ov-chip on" id="chipOvNav" onclick="toggleV3OverlayLayer('nav')">🧭 方位/軌跡</button>
+              </span>
+              <button class="v3-ctrl-btn" id="btnOverlayV3" onclick="toggleV3Overlay()" style="border-color:#38bdf8;color:#7dd3fc;">🎨 疊加到圖層</button>
+              <button class="v3-ctrl-btn" id="btnToggleRow1" onclick="togglePercRow1()" style="padding:4px 8px;">▲ 收合</button>
             </div>
           </div>
 
-          <!-- Card 3: Traj5 Future Path + Clearance Fan + Detections Canvas -->
-          <div class="m-card">
-            <div class="m-ctitle"><span>🛣️ 軌跡預測與偵測 (Traj5)</span><span class="mono" id="mDetCnt" style="color:#fde047;font-size:10px;">偵測 0 件</span></div>
-            <div class="m-imgbox" style="background:#070c17;">
-              <canvas id="cModelTraj"></canvas>
+          <div class="m-grid3" id="mPercRow1">
+            <!-- Card 1: Depth Map + L/C/R Openness Gauges (Zero-Leak Canvas) -->
+            <div class="m-card">
+              <div class="m-ctitle"><span>🌊 深度預測 (V3 Depth)</span><span class="mono" id="mDepSummary" style="color:#94a3b8;font-size:10px;">L/C/R -</span></div>
+              <div class="m-imgbox">
+                <canvas id="cV22Depth" style="display:none;"></canvas>
+                <div class="m-ph" id="phV22Depth">等待 V3 即時深度圖...</div>
+              </div>
+              <div class="m-bars">
+                <div class="m-brow"><span style="color:#cbd5e1;">左側 L</span><div class="m-btrack"><div class="m-bfill" id="barDepL" style="width:85%;background:#22c55e;"></div></div><span id="txtDepL" style="text-align:right;color:#86efac;">85%</span></div>
+                <div class="m-brow"><span style="color:#cbd5e1;">正前 C</span><div class="m-btrack"><div class="m-bfill" id="barDepC" style="width:85%;background:#22c55e;"></div></div><span id="txtDepC" style="text-align:right;color:#86efac;">85%</span></div>
+                <div class="m-brow"><span style="color:#cbd5e1;">右側 R</span><div class="m-btrack"><div class="m-bfill" id="barDepR" style="width:85%;background:#22c55e;"></div></div><span id="txtDepR" style="text-align:right;color:#86efac;">85%</span></div>
+              </div>
             </div>
-            <div class="mono" id="mTrajFoot" style="font-size:10px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">路心 +0.00 • GPS 無 • 移動量 0.00</div>
+
+            <!-- Card 2: 8-Class SemSeg + Road Center & Water % (Zero-Leak Canvas) -->
+            <div class="m-card">
+              <div class="m-ctitle"><span>🎨 V3 8類語意分割 (SemSeg)</span><span class="mono" id="mSemSummary" style="color:#bae6fd;font-size:10px;">路面 - • 水域 0%</span></div>
+              <div class="m-imgbox">
+                <canvas id="cV22Sem" style="display:none;"></canvas>
+                <div class="m-ph" id="phV22Sem">等待 V3 8 類語意分割...</div>
+              </div>
+              <div class="sem-leg">
+                <span class="sem-chip"><i class="sem-sw" style="background:#69bcf0;"></i>天空</span>
+                <span class="sem-chip"><i class="sem-sw" style="background:#9252b8;"></i>道路</span>
+                <span class="sem-chip"><i class="sem-sw" style="background:#20a8f5;"></i>車輛</span>
+                <span class="sem-chip"><i class="sem-sw" style="background:#86766c;"></i>建築</span>
+                <span class="sem-chip"><i class="sem-sw" style="background:#4ab256;"></i>植栽</span>
+                <span class="sem-chip"><i class="sem-sw" style="background:#24bae0;"></i>水域</span>
+                <span class="sem-chip"><i class="sem-sw" style="background:#ee4252;"></i>行人</span>
+              </div>
+            </div>
+
+            <!-- Card 3: Traj5 Future Path + Clearance Fan + Detections Canvas -->
+            <div class="m-card">
+              <div class="m-ctitle"><span>🛣️ 軌跡預測與偵測 (Traj5)</span><span class="mono" id="mDetCnt" style="color:#fde047;font-size:10px;">偵測 0 件</span></div>
+              <div class="m-imgbox" style="background:#070c17;">
+                <canvas id="cModelTraj"></canvas>
+              </div>
+              <div class="mono" id="mTrajFoot" style="font-size:10px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">路心 +0.00 • GPS 無 • 移動量 0.00</div>
+            </div>
           </div>
         </div>
 
-        <!-- Row 2: S1 13-Class Game State Probability Matrix + QTE -->
-        <div class="m-card">
-          <div class="m-ctitle">
-            <span>🎯 S1 13類遊戲狀態機率矩陣</span>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <span class="pill mono" id="mS1State" style="padding:1px 7px;font-size:10.5px;color:#fde047;">❓ 辨識中</span>
-              <span class="pill mono" id="mS1Qte" style="padding:1px 7px;font-size:10px;color:#94a3b8;">QTE: none</span>
-              <span class="pill mono" id="mS1Vlm" style="padding:1px 7px;font-size:10px;color:#94a3b8;display:none;">🧠 VLM 選單協助</span>
+        <!-- Row 2: Side-by-Side Top-3 S1 Game State (Vertical Col) + S0 Decision Confidence & Safety Monitor -->
+        <div class="s1s0-grid">
+          <div class="m-card">
+            <div class="m-ctitle">
+              <span>🎯 遊戲狀態 Top-3</span>
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                <span class="pill mono" id="mS1Qte" style="padding:1px 7px;font-size:10px;color:#94a3b8;">QTE: 無</span>
+                <span class="pill mono" id="mS1Vlm" style="padding:1px 7px;font-size:10px;color:#22d3ee;display:none;">🧠 VLM</span>
+              </div>
             </div>
+            <div class="s1-top3-col" id="s1Top3Col"></div>
           </div>
-          <div class="s1-grid" id="s1Matrix13"></div>
-        </div>
 
-        <!-- Row 3: S0 Decision Confidence Gauges + Dual-Stick & 10-Button Policy Visualizer -->
-        <div class="s0-split">
           <div class="m-card">
             <div class="m-ctitle">
               <span>🧠 S0 決策信心與安全監控</span>
@@ -1955,19 +2290,11 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
               <div class="m-brow"><span style="color:#67e8f9;">分佈 OOD</span><div class="m-btrack"><div class="m-bfill" id="barOod" style="width:100%;background:#22d3ee;"></div></div><span id="txtOod" style="text-align:right;">100%</span></div>
               <div class="m-brow"><span style="color:#fdba74;">卡死 Stuck</span><div class="m-btrack"><div class="m-bfill" id="barStuck" style="width:0%;background:#f97316;"></div></div><span id="txtStuck" style="text-align:right;">0%</span></div>
               <div class="m-brow"><span style="color:#d8b4fe;">誤差 RMSE</span><div class="m-btrack"><div class="m-bfill" id="barRmse" style="width:0%;background:#a855f7;"></div></div><span id="txtRmse" style="text-align:right;">0.00</span></div>
+              <div class="m-brow"><span style="color:#38bdf8;">時速 Speed</span><div class="m-btrack"><div class="m-bfill" id="barEgoSpeed" style="width:0%;background:#38bdf8;"></div></div><span id="txtEgoSpeed" style="text-align:right;">0.00</span></div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:5px;" id="mSafetyFlags"></div>
             <div class="mono" id="mExplainZh" style="font-size:10.5px;color:#e2e8f0;background:#0a111f;border:1px solid #1e293b;border-radius:6px;padding:5px 7px;">V3 世界模型待命中</div>
           </div>
-        </div>
-
-        <!-- Row 4: S2 Intent Chain Progress -->
-        <div class="m-card">
-          <div class="m-ctitle">
-            <span>🧭 S2 意圖鏈進度</span>
-            <span class="mono" id="mS2Goal" style="color:#fde047;font-size:10.5px;">目標：-</span>
-          </div>
-          <div class="s2-strip" id="mS2Chain"></div>
         </div>
       </div>
 
@@ -1996,59 +2323,57 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     </div>
   </div>
 
-  <!-- TAB 2: V3 6-STAGE PROGRESS + INTENT CHAIN + STATE MACHINE (FSM ONLY, NO LEGACY TREE) -->
+  <!-- TAB 2: UNIFIED MISSION ROADMAP + SELF-PERCEPTION + SKILL FSM & GUARD FSM LAMPS -->
   <div class="panel" id="p-tree" style="padding:8px;">
-    <!-- Integrated 6-Stage Steal-to-Sell Progress Bar -->
-    <div class="v3-stage6-wrap" style="margin-bottom:8px;">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;">
-        <span style="color:#67e8f9;font-weight:800;">🏁 V3 6 階段任務進度（找車→貼近→上車/勾鎖/點火→設地圖點→開車→賣車）</span>
-        <span class="mono" id="v3Stage6Summary" style="color:#fde047;font-size:10.5px;">階段 1/6 • 0%</span>
-      </div>
-      <div class="v3-stage6-track"><div class="v3-stage6-fill" id="v3Stage6Fill" style="width:16.7%;"></div></div>
-      <div class="v3-stage6-grid" id="v3Stage6Grid"></div>
-    </div>
-
-    <!-- Compact Live Intent Chain & Goal Bar -->
-    <div style="background:#0b1220;border:1px solid rgba(34,211,238,.30);border-radius:9px;padding:7px 9px;margin-bottom:7px;">
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:5px;">
-        <span class="ac-mode" id="acMode">🧭 意圖鏈</span>
+    <!-- Unified Mission Roadmap & S2 Intent Progress -->
+    <div class="rm-card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+        <span class="ac-mode" id="acMode">🗺️ V3.3 任務路線圖 & S2 意識</span>
         <span class="ac-goal" id="acGoal" style="font-size:11.5px;">🎯 目標：-</span>
-        <span class="pill mono" id="acStep" style="margin-left:auto;color:#facc15;font-size:10.5px;">步進 -/-</span>
+        <span class="pill mono" id="v3Stage6Summary" style="margin-left:auto;color:#fde047;font-size:10.5px;">階段 1/6 • 0%</span>
       </div>
-      <div class="s2-strip" id="mergedIntentSteps" style="margin-bottom:6px;"></div>
+
+      <!-- Self-Perception Location Banner -->
+      <div class="rm-self mono" id="rmSelfBanner">
+        <span style="color:#38bdf8;font-weight:900;">📍 自我感知：</span>
+        <span id="rmSelfState" style="color:#fde047;font-weight:800;">辨識中</span>
+        <span id="rmSelfSpeed" style="color:#67e8f9;">速度 0.00</span>
+        <span id="rmSelfOwner" style="color:#94a3b8;">控制權: 待命</span>
+        <a href="/api/v3/fsm_lamps" target="_blank" style="margin-left:auto;color:#818cf8;text-decoration:none;font-size:10px;border:1px solid #312e81;padding:2px 6px;border-radius:5px;background:#0f172a;">🔍 API /api/v3/fsm_lamps</a>
+      </div>
+
+      <div class="v3-stage6-track"><div class="v3-stage6-fill" id="v3Stage6Fill" style="width:16.7%;"></div></div>
+      <div class="rm-grid" id="rmStageGrid"></div>
+
       <div style="display:flex;flex-wrap:wrap;gap:5px;">
-        <input id="inGoal" placeholder="輸入目標（如：find_car_and_cruise 或自然語言目標）" style="padding:4px 8px;font-size:11.5px;">
+        <input id="inGoal" placeholder="輸入目標（如：steal_and_sell_car 或自然語言目標）" style="padding:4px 8px;font-size:11.5px;">
         <button class="ok" style="padding:4px 10px;font-size:11.5px;" onclick="saveMergedGoal()">💾 套用目標</button>
+        <button id="bActOnly" onclick="activeOnly=!activeOnly;lastLampsHash='';fetchTabData()" style="padding:4px 9px;font-size:11px;">✨ 僅看亮燈</button>
       </div>
     </div>
 
-    <!-- State Machine (FSM) Header -->
-    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-      <span class="mono" id="treeRoute" style="color:var(--acc);font-weight:800;">狀態機路由：-</span>
-      <div style="display:flex;gap:5px;">
-        <button id="bActOnly" onclick="activeOnly=!activeOnly;lastTreeHash='';fetchTabData()" style="padding:3px 8px;font-size:11px;">✨ 僅看亮燈</button>
+    <!-- Skill FSM Live Lamp Board -->
+    <div class="lamp-sec">
+      <div class="lamp-hd">
+        <span style="color:#4ade80;">🧩 Skill FSM 技能狀態機（作用中亮綠燈）</span>
+        <span class="mono" id="skillLampSummary" style="font-size:10.5px;color:#94a3b8;">0 亮燈</span>
       </div>
+      <div class="lamp-grid" id="skillLampGrid">載入中...</div>
     </div>
 
-    <!-- Live State Machine (FSM) Nodes -->
-    <div id="treeList">載入中...</div>
-
-    <!-- Click-to-Inspect Node Details -->
-    <div class="insp" id="gwInsp">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <strong id="gwInspTitle" style="color:var(--cyan);font-size:12px;">節點細節</strong>
-        <button style="padding:2px 8px;font-size:11px;" onclick="selNodeId=null;renderTreeDOM()">✕ 關閉</button>
+    <!-- Guard FSM Live Lamp Board -->
+    <div class="lamp-sec">
+      <div class="lamp-hd">
+        <span style="color:#fb923c;">🛡️ Guard FSM 安全守衛（觸發/攔截亮橘紅燈・武裝亮藍點）</span>
+        <span class="mono" id="guardLampSummary" style="font-size:10.5px;color:#94a3b8;">0 觸發</span>
       </div>
-      <div class="insp-grid">
-        <div class="insp-box"><div class="insp-lbl">📥 輸入 (Input)</div><div class="insp-sc mono" id="gwInspIn">-</div></div>
-        <div class="insp-box"><div class="insp-lbl">📤 輸出 (Output)</div><div class="insp-sc mono" id="gwInspOut">-</div></div>
-        <div class="insp-box"><div class="insp-lbl">🔀 接續節點 (Next Nodes)</div><div class="insp-sc" id="gwInspNext">-</div></div>
-      </div>
+      <div class="lamp-grid" id="guardLampGrid">載入中...</div>
     </div>
 
     <!-- Collapsible Causal Intent Transition Log -->
-    <details style="margin-top:6px;">
+    <details style="margin-top:4px;">
       <summary class="mono" style="cursor:pointer;color:#94a3b8;font-size:11px;padding:3px 2px;">🧭 展開意圖切換因果紀錄 (<span id="itCnt">0 筆</span>)</summary>
+      <div id="itPath" class="mono" style="font-size:10px;color:#64748b;margin:3px 0;"></div>
       <div style="display:flex;gap:4px;margin:5px 0;">
         <button class="on" id="itFAll" onclick="setItFilter('all')" style="padding:2px 7px;font-size:10.5px;">全部</button>
         <button id="itFMajor" onclick="setItFilter('major')" style="padding:2px 7px;font-size:10.5px;">僅意圖切換</button>
@@ -2588,11 +2913,36 @@ function toggleMode() {
 }
 
 const frameQueue = [];
+let rafPendingSince = 0;
+let h264PausedByOcclusion = false;
+let ovDepthBmp = null;
+let ovSemBmp = null;
+
+function closeOverlayBitmaps() {
+  if (ovDepthBmp) { try { ovDepthBmp.close(); } catch (_) {} ovDepthBmp = null; }
+  if (ovSemBmp) { try { ovSemBmp.close(); } catch (_) {} ovSemBmp = null; }
+}
+
 function stopAllVideo() {
-  if (h264Ac) { try { if (h264Ac.close) h264Ac.close(); else if (h264Ac.abort) h264Ac.abort(); } catch (_) {} h264Ac = null; }
-  if (h264Dec) { try { h264Dec.close(); } catch (_) {} h264Dec = null; }
+  if (h264Ac) {
+    try {
+      h264Ac.onmessage = null;
+      h264Ac.onerror = null;
+      h264Ac.onclose = null;
+      if (h264Ac.close) h264Ac.close();
+      else if (h264Ac.abort) h264Ac.abort();
+    } catch (_) {}
+    h264Ac = null;
+  }
+  if (h264Dec) {
+    try { if (h264Dec.state !== 'closed') h264Dec.reset(); } catch (_) {}
+    try { if (h264Dec.state !== 'closed') h264Dec.close(); } catch (_) {}
+    h264Dec = null;
+  }
   if (pendingFrame) { try { pendingFrame.close(); } catch (_) {} pendingFrame = null; }
   while (frameQueue.length) { try { frameQueue.shift().close(); } catch (_) {} }
+  rafOn = false;
+  rafPendingSince = 0;
   iVideo.removeAttribute('src');
   iVideo.style.display = 'none';
   cVideo.style.display = 'none';
@@ -2601,8 +2951,10 @@ function stopAllVideo() {
 let cVideoCtx = null;
 function paintFrame() {
   rafOn = false;
+  rafPendingSince = 0;
   const f = frameQueue.shift();
   if (!f) return;
+  if (document.hidden || videoHidden) { try { f.close(); } catch (_) {} return; }
   if (cVideo.width !== f.displayWidth || cVideo.height !== f.displayHeight) {
     cVideo.width = f.displayWidth;
     cVideo.height = f.displayHeight;
@@ -2621,11 +2973,22 @@ function paintFrame() {
     vBadge.textContent = `⚡ H.264 ${Math.round(fCnt * 1000 / (now - fTs))} fps`;
     fCnt = 0; fTs = now;
   }
-  if (frameQueue.length > 0 && !rafOn) { rafOn = true; requestAnimationFrame(paintFrame); }
+  if (frameQueue.length > 0 && !rafOn) {
+    rafOn = true;
+    rafPendingSince = now;
+    requestAnimationFrame(paintFrame);
+  }
+}
+
+function wakeFromOcclusion() {
+  if (!h264PausedByOcclusion) return;
+  h264PausedByOcclusion = false;
+  syncVideo();
+  syncModelsPoll();
 }
 
 async function startH264() {
-  if (h264Ac) return;
+  if (h264Ac || h264PausedByOcclusion) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws/h264`);
   ws.binaryType = 'arraybuffer';
@@ -2635,11 +2998,22 @@ async function startH264() {
   let lastPaintTs = performance.now();
   const stallWatch = setInterval(() => {
     if (h264Ac !== ws) { clearInterval(stallWatch); return; }
-    if (!document.hidden && !videoHidden && lite.connected && (performance.now() - lastPaintTs) > 3000) {
+    const now = performance.now();
+    // Guard against Electron/Chromium occluded-window rAF suspension (prevents VideoDecoder/Mach-port leak storm!)
+    if (rafOn && rafPendingSince > 0 && (now - rafPendingSince) > 500) {
+      clearInterval(stallWatch);
+      h264PausedByOcclusion = true;
+      stopAllVideo();
+      stopV22ImgLoops();
+      vBadge.textContent = '⏸ 背景省電休眠中';
+      requestAnimationFrame(wakeFromOcclusion);
+      return;
+    }
+    if (!document.hidden && !videoHidden && lite.connected && (now - lastPaintTs) > 3500) {
       clearInterval(stallWatch);
       vBadge.textContent = '⚡ 重連 H.264 關鍵幀...';
       stopAllVideo();
-      setTimeout(syncVideo, 150);
+      setTimeout(syncVideo, 250);
     }
   }, 1500);
 
@@ -2650,10 +3024,23 @@ async function startH264() {
         const meta = JSON.parse(ev.data);
         const dec = new VideoDecoder({
           output: (f) => {
-            lastPaintTs = performance.now();
+            if (document.hidden || videoHidden || h264Ac !== ws) {
+              try { f.close(); } catch (_) {}
+              return;
+            }
+            const now = performance.now();
+            lastPaintTs = now;
+            if (rafOn && rafPendingSince > 0 && (now - rafPendingSince) > 450) {
+              try { f.close(); } catch (_) {}
+              return;
+            }
             while (frameQueue.length >= 2) { try { frameQueue.shift().close(); } catch (_) {} }
             frameQueue.push(f);
-            if (!rafOn) { rafOn = true; requestAnimationFrame(paintFrame); }
+            if (!rafOn) {
+              rafOn = true;
+              rafPendingSince = now;
+              requestAnimationFrame(paintFrame);
+            }
           },
           error: () => { clearInterval(stallWatch); streamMode = 'mjpg'; stopAllVideo(); syncVideo(); }
         });
@@ -2671,7 +3058,7 @@ async function startH264() {
     if (h264Dec.decodeQueueSize > 30 && !isKey) {
       clearInterval(stallWatch);
       stopAllVideo();
-      setTimeout(syncVideo, 100);
+      setTimeout(syncVideo, 150);
       return;
     }
     tsUs += 16667;
@@ -2682,8 +3069,12 @@ async function startH264() {
 }
 
 function syncVideo() {
-  const want = !document.hidden && !videoHidden && lite.connected && lite.webLiveEnabled !== false;
-  if (!want) { stopAllVideo(); vBadge.textContent = lite.connected ? '畫面已隱藏' : '等待 PS5 連線'; return; }
+  const want = !document.hidden && !videoHidden && !h264PausedByOcclusion && lite.connected && lite.webLiveEnabled !== false;
+  if (!want) {
+    stopAllVideo();
+    if (!h264PausedByOcclusion) vBadge.textContent = lite.connected ? '畫面已隱藏' : '等待 PS5 連線';
+    return;
+  }
   if (streamMode === 'h264') {
     startH264();
   } else if (!iVideo.src) {
@@ -2694,16 +3085,231 @@ function syncVideo() {
   }
 }
 
-/* High-Precision Live FSD 214x120 HUD + 2D BEV Radar Overlay */
+/* High-Precision Live FSD / V3 AR Overlay on Game Screen */
 const cFsdHud = document.getElementById('cFsdHud');
 let fsdHudUserPref = null;
 let videoArOn = false;
+let v3OverlayOn = false;
+let percRow1Collapsed = false;
+const v3OverlayLayers = { depth: true, sem: true, nav: true };
 let fsdHudTimer = null;
 let fsdBusy = false;
 
 function toggleVideoAr() {
   videoArOn = !videoArOn;
   updateFsdButton();
+}
+
+function toggleV3Overlay() {
+  v3OverlayOn = !v3OverlayOn;
+  if (v3OverlayOn) {
+    percRow1Collapsed = true; // Auto-collapse Depth/SemSeg/Traj row when fusing onto game screen!
+  }
+  syncPercOverlayUI();
+  updateFsdButton();
+  syncModelsPoll();
+  if (v3OverlayOn && lastV22Data) drawV3VideoOverlay(lastV22Data);
+  if (!v3OverlayOn) {
+    closeOverlayBitmaps();
+    const ctx = cFsdHud ? cFsdHud.getContext('2d') : null;
+    if (ctx) ctx.clearRect(0, 0, cFsdHud.width, cFsdHud.height);
+  }
+}
+
+function toggleV3OverlayLayer(k) {
+  v3OverlayLayers[k] = !v3OverlayLayers[k];
+  syncPercOverlayUI();
+  if (v3OverlayOn && lastV22Data) drawV3VideoOverlay(lastV22Data);
+}
+
+function togglePercRow1() {
+  percRow1Collapsed = !percRow1Collapsed;
+  syncPercOverlayUI();
+  syncModelsPoll();
+}
+
+function syncPercOverlayUI() {
+  const row1 = document.getElementById('mPercRow1');
+  if (row1) row1.style.display = percRow1Collapsed ? 'none' : 'grid';
+  const btnT = document.getElementById('btnToggleRow1');
+  if (btnT) btnT.textContent = percRow1Collapsed ? '▼ 展開' : '▲ 收合';
+  const btnO = document.getElementById('btnOverlayV3');
+  if (btnO) {
+    btnO.textContent = v3OverlayOn ? '🎨 疊加到圖層: ON' : '🎨 疊加到圖層';
+    btnO.classList.toggle('on', v3OverlayOn);
+  }
+  const chips = document.getElementById('ovLayerChips');
+  if (chips) chips.style.display = v3OverlayOn ? 'inline-flex' : 'none';
+  const cd = document.getElementById('chipOvDepth');
+  const cs = document.getElementById('chipOvSem');
+  const cn = document.getElementById('chipOvNav');
+  if (cd) cd.classList.toggle('on', v3OverlayLayers.depth);
+  if (cs) cs.classList.toggle('on', v3OverlayLayers.sem);
+  if (cn) cn.classList.toggle('on', v3OverlayLayers.nav);
+}
+
+function drawV3VideoOverlay(d) {
+  if (!v3OverlayOn || !cFsdHud || !d || videoHidden || !lite.connected) return;
+  const vbox = document.getElementById('vbox');
+  const bw = vbox ? vbox.clientWidth : 960;
+  const bh = vbox ? vbox.clientHeight : 540;
+  if (bw < 60 || bh < 60) return;
+  const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+  const tw = Math.round(bw * dpr), th = Math.round(bh * dpr);
+  if (cFsdHud.width !== tw || cFsdHud.height !== th) {
+    cFsdHud.width = tw; cFsdHud.height = th;
+  }
+  const ctx = cFsdHud.getContext('2d');
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, bw, bh);
+
+  // 1. Optional translucent Depth & SemSeg blended directly onto live PS5 video
+  if (v3OverlayLayers.depth && ovDepthBmp) {
+    ctx.save();
+    ctx.globalAlpha = 0.24;
+    ctx.drawImage(ovDepthBmp, 0, 0, bw, bh);
+    ctx.restore();
+  }
+  if (v3OverlayLayers.sem && ovSemBmp) {
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.drawImage(ovSemBmp, 0, 0, bw, bh);
+    ctx.restore();
+  }
+
+  // 2. Fused Bearing / Compass / Road-Center / Traj5 / Depth Clearance Arc / Detections
+  if (v3OverlayLayers.nav) {
+    const cx = bw * 0.5;
+    const lcr = d.depthClearanceLCR || [0.85, 0.85, 0.85];
+    const rcx = Math.max(-1, Math.min(1, Number(d.roadCenterX || 0)));
+    const navSteer = Math.max(-1, Math.min(1, Number(d.navSteerAux || 0)));
+    const hasGps = !!d.hasGpsAux;
+
+    // 2a. Top-Center Fused Heading & Compass Bearing Bar
+    const compW = Math.min(340, bw * 0.44);
+    const compY = 14;
+    ctx.fillStyle = 'rgba(7,12,23,0.62)';
+    ctx.strokeStyle = 'rgba(56,189,248,0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(cx - compW / 2, compY, compW, 28, 7);
+    ctx.fill(); ctx.stroke();
+
+    // Bearing ticks + center reference
+    ctx.strokeStyle = 'rgba(148,163,184,0.45)';
+    for (let t = -4; t <= 4; t++) {
+      const tx = cx + (t / 4) * (compW * 0.42);
+      const thh = (t === 0) ? 10 : 5;
+      ctx.beginPath(); ctx.moveTo(tx, compY + 26 - thh); ctx.lineTo(tx, compY + 26); ctx.stroke();
+    }
+    // Road center marker (purple diamond)
+    if (d.hasRoad) {
+      const rx = cx + rcx * (compW * 0.42);
+      ctx.fillStyle = '#c084fc';
+      ctx.beginPath();
+      ctx.moveTo(rx, compY + 4); ctx.lineTo(rx + 5, compY + 11); ctx.lineTo(rx, compY + 18); ctx.lineTo(rx - 5, compY + 11);
+      ctx.closePath(); ctx.fill();
+    }
+    // GPS bearing chevron (bright yellow/green arrow)
+    const targetX = cx + (hasGps ? navSteer : rcx) * (compW * 0.42);
+    ctx.fillStyle = hasGps ? '#facc15' : '#22d3ee';
+    ctx.beginPath();
+    ctx.moveTo(targetX, compY + 24);
+    ctx.lineTo(targetX - 6, compY + 13);
+    ctx.lineTo(targetX + 6, compY + 13);
+    ctx.closePath(); ctx.fill();
+    ctx.font = 'bold 10px ui-monospace,monospace';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillText(hasGps ? `🧭 GPS ${navSteer >= 0 ? '+' : ''}${navSteer.toFixed(2)}` : `🛣️ 路心 ${rcx >= 0 ? '+' : ''}${rcx.toFixed(2)}`, cx - compW / 2 + 8, compY + 17);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#7dd3fc';
+    ctx.fillText(`L${Math.round(lcr[0]*100)} C${Math.round(lcr[1]*100)} R${Math.round(lcr[2]*100)}%`, cx + compW / 2 - 8, compY + 17);
+
+    // 2b. Bottom-Center 3-Sector Depth Clearance Fan + Perspective Traj5 Path
+    const egoY = bh * 0.92;
+    const fanR = Math.min(130, bh * 0.28);
+    const zones = [
+      { a0: Math.PI * 1.15, a1: Math.PI * 1.38, v: Number(lcr[0] ?? 0.85), lbl: 'L' },
+      { a0: Math.PI * 1.39, a1: Math.PI * 1.61, v: Number(lcr[1] ?? 0.85), lbl: 'C' },
+      { a0: Math.PI * 1.62, a1: Math.PI * 1.85, v: Number(lcr[2] ?? 0.85), lbl: 'R' }
+    ];
+    zones.forEach(z => {
+      const r = Math.max(24, fanR * Math.max(0.18, Math.min(1, z.v)));
+      ctx.beginPath();
+      ctx.moveTo(cx, egoY);
+      ctx.arc(cx, egoY, r, z.a0, z.a1);
+      ctx.closePath();
+      ctx.fillStyle = z.v < 0.35 ? 'rgba(239,68,68,0.28)' : (z.v < 0.65 ? 'rgba(245,158,11,0.20)' : 'rgba(34,197,94,0.16)');
+      ctx.fill();
+      ctx.strokeStyle = clrBarColor(z.v);
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, egoY, r, z.a0, z.a1); ctx.stroke();
+    });
+
+    // Perspective Traj5 path projected forward on road
+    const traj = Array.isArray(d.traj5) ? d.traj5 : [];
+    if (traj.length >= 2) {
+      ctx.strokeStyle = 'rgba(34,211,238,0.92)';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(cx, egoY);
+      traj.forEach((pt, idx) => {
+        const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
+        const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
+        const tFrac = Math.max(0.1, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length)));
+        const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * bw * 0.30;
+        const py = egoY - tFrac * bh * 0.38;
+        ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      traj.forEach((pt, idx) => {
+        const dx = Array.isArray(pt) ? Number(pt[0] || 0) : 0;
+        const dy = Array.isArray(pt) ? Number(pt[1] || (idx + 1) * 0.18) : (idx + 1) * 0.18;
+        const tFrac = Math.max(0.1, Math.min(1.0, Math.abs(dy) || ((idx + 1) / traj.length)));
+        const px = cx + Math.max(-0.9, Math.min(0.9, dx)) * bw * 0.30;
+        const py = egoY - tFrac * bh * 0.38;
+        ctx.fillStyle = idx === traj.length - 1 ? '#4ade80' : '#67e8f9';
+        ctx.beginPath(); ctx.arc(px, py, idx === traj.length - 1 ? 5 : 3.2, 0, Math.PI * 2); ctx.fill();
+      });
+    }
+
+    // 2c. Detected Object Bounding Boxes on Live Game Video
+    const dets = Array.isArray(d.detections) ? d.detections : [];
+    dets.forEach(det => {
+      const dw = Math.max(24, Number(det.w || 0.08) * bw);
+      const dh = Math.max(20, Number(det.h || 0.08) * bh);
+      const bx = Number(det.cx || 0.5) * bw - dw / 2;
+      const by = Number(det.cy || 0.5) * bh - dh / 2;
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx, by, dw, dh);
+      ctx.fillStyle = 'rgba(7,12,23,0.75)';
+      ctx.fillRect(bx, Math.max(0, by - 15), Math.min(110, Math.max(58, dw)), 15);
+      ctx.fillStyle = '#fde047';
+      ctx.font = 'bold 10px ui-monospace,monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${String(det.label || 'obj').slice(0, 6)} ${Math.round((det.conf || 0) * 100)}%`, bx + 3, Math.max(11, by - 4));
+    });
+
+    // 2d. Bottom-Left Compact V3.3 Telemetry Strip
+    const spd = Number(d.egoSpeed || 0);
+    const risk = Math.round(Number(d.riskProbCal || 0) * 100);
+    const hudTxt = `${d.s1StateZh || '-'} | 🏎️ ${spd.toFixed(2)} | ⚠️ Risk ${risk}% | FSM: ${d.fsmOverride || 'IDLE'}`;
+    ctx.font = 'bold 11px ui-monospace,monospace';
+    const twTxt = ctx.measureText(hudTxt).width + 16;
+    ctx.fillStyle = 'rgba(7,12,23,0.72)';
+    ctx.strokeStyle = risk > 50 ? '#ef4444' : 'rgba(34,211,238,0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(10, bh - 32, twTxt, 22, 6);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'left';
+    ctx.fillText(hudTxt, 18, bh - 17);
+  }
+  ctx.restore();
 }
 
 function isFsdHudActive() {
@@ -2730,7 +3336,9 @@ function updateFsdButton() {
     bAr.textContent = videoArOn ? '🎨 畫面疊層 ON' : '🎨 畫面疊層';
     bAr.className = videoArOn ? 'on' : '';
   }
-  cFsdHud.style.display = (!isV22 && on && videoArOn && !videoHidden && lite.connected) ? 'block' : 'none';
+  const showV3Ov = isV22 && v3OverlayOn && !videoHidden && lite.connected;
+  const showV1Ov = !isV22 && on && videoArOn && !videoHidden && lite.connected;
+  cFsdHud.style.display = (showV3Ov || showV1Ov) ? 'block' : 'none';
   if (!isV22 && on && !videoHidden && !document.hidden && lite.connected) {
     if (!fsdHudTimer) {
       pollFsdHud();
@@ -3048,20 +3656,18 @@ function renderV22Models(d) {
   if (v1El) v1El.style.display = isV22 ? 'none' : 'flex';
 
   const eb = document.getElementById('mEngineBadge');
-  const modelVer = String(d.modelVersion || (d.isV3 !== false ? 'V3-EgoMemory-RoPE' : 'V3-Legacy'));
-  if (eb) eb.textContent = isV22 ? `🧠 ${modelVer} (8.199M · ANE)` : '🎛️ V1 混合感知引擎';
-  const v3b = document.getElementById('mIsV3Badge');
-  if (v3b) {
-    const isV3Flag = d.isV3 === true;
-    v3b.textContent = `isV3: ${isV3Flag ? 'true' : 'false'}`;
-    v3b.style.background = isV3Flag ? '#14532d' : '#78350f';
-    v3b.style.borderColor = isV3Flag ? '#22c55e' : '#f59e0b';
-    v3b.style.color = isV3Flag ? '#dcfce7' : '#fde68a';
+  const modelVer = String(d.modelVersion || (d.isV3 !== false ? 'V3.3-FlowWarp-PhysRisk' : 'V3-Legacy'));
+  if (eb) eb.textContent = isV22 ? `🧠 ${modelVer}` : '🎛️ V1 混合感知引擎';
+  const sp = document.getElementById('mSpeedPill');
+  if (sp) {
+    const spd = Number(d.egoSpeed || 0);
+    const cr = Number(d.closingRateC || 0);
+    sp.textContent = `🏎️ 時速 ${spd.toFixed(2)} • 逼近 ${cr >= 0 ? '+' : ''}${cr.toFixed(2)}`;
   }
   const regBadge = document.getElementById('mRegressBadge');
   if (regBadge) {
     const regCnt = Number(d.stageRegressionCount || 0);
-    regBadge.textContent = `🔄 意圖倒退: ${regCnt} 次`;
+    regBadge.textContent = `🔄 倒退: ${regCnt}`;
     regBadge.style.borderColor = regCnt > 0 ? '#ef4444' : '#22c55e';
     regBadge.style.color = regCnt > 0 ? '#fecaca' : '#86efac';
     regBadge.style.background = regCnt > 0 ? '#7f1d1d' : '#0f172a';
@@ -3072,19 +3678,17 @@ function renderV22Models(d) {
   if (rs) {
     if (d.humanTakeover) { rs.textContent = '🎮 手把接管'; rs.style.color = '#fb923c'; }
     else if (vlmTuning) {
-      rs.textContent = mapRunning ? '⚡ 啟動 AI 中（VLM 調適／地圖搜尋）' : '⚡ 啟動 AI 中（VLM 調適中）';
+      rs.textContent = mapRunning ? '⚡ VLM 地圖搜尋' : '⚡ VLM 調適中';
       rs.style.color = '#22d3ee';
     }
     else if (d.aiRunning) { rs.textContent = '⚡ V3 AI 推論中'; rs.style.color = '#4ade80'; }
-    else if (d.fsdHudEnabled) { rs.textContent = '👁️ V3 被動預覽中 (不動手把)'; rs.style.color = '#38bdf8'; }
-    else { rs.textContent = '⚪ V3 模型待命中'; rs.style.color = '#94a3b8'; }
+    else { rs.textContent = '⚪ V3 待命中'; rs.style.color = '#94a3b8'; }
   }
   const vMs = Number(d.visionMs || 0), wMs = Number(d.wmMs || 0), tMs = Number(d.aneMs || (vMs + wMs));
   const hz = tMs > 0.2 ? Math.min(999, Math.round(1000 / tMs)) : 0;
   const lp = document.getElementById('mLatPill');
-  if (lp) lp.textContent = tMs > 0.1 ? `Vision ${vMs.toFixed(1)}ms • WM ${wMs.toFixed(1)}ms • Total ${tMs.toFixed(1)}ms (${hz}Hz)` : 'Vision -ms • WM -ms（尚未啟動推論）';
+  if (lp) lp.textContent = tMs > 0.1 ? `Vision ${vMs.toFixed(1)}ms • WM ${wMs.toFixed(1)}ms (${hz}Hz)` : 'Vision -ms • WM -ms';
   if (!isV22) return;
-  renderV3SixStageBar(d);
   syncV3ConfigUI(d);
 
   // Depth L/C/R
@@ -3094,6 +3698,8 @@ function renderV22Models(d) {
   setGaugeBar('barDepR', 'txtDepR', lcr[2], clrBarColor(lcr[2]));
   const ds = document.getElementById('mDepSummary');
   if (ds) ds.textContent = `L${Math.round(lcr[0]*100)} / C${Math.round(lcr[1]*100)} / R${Math.round(lcr[2]*100)}%`;
+  const pq = document.getElementById('mPercQuick');
+  if (pq) pq.textContent = `L${Math.round(lcr[0]*100)}/C${Math.round(lcr[1]*100)}/R${Math.round(lcr[2]*100)}% • 路心 ${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)} • GPS ${d.hasGpsAux ? 'ON' : '無'}`;
 
   // SemSeg summary
   const ss = document.getElementById('mSemSummary');
@@ -3105,11 +3711,10 @@ function renderV22Models(d) {
   if (dc) dc.textContent = `偵測 ${dets.length} 件 • 軌跡 ${(d.traj5||[]).length} 點`;
   const tf = document.getElementById('mTrajFoot');
   if (tf) tf.textContent = `路心 ${Number(d.roadCenterX||0)>=0?'+':''}${Number(d.roadCenterX||0).toFixed(2)} • GPS ${d.hasGpsAux ? '導航中(' + Number(d.navSteerAux||0).toFixed(2) + ')' : '無'} • 移動量 ${Number(d.motionEma||0).toFixed(3)}`;
-  drawModelTrajCanvas(d);
+  if (!percRow1Collapsed) drawModelTrajCanvas(d);
+  if (v3OverlayOn) drawV3VideoOverlay(d);
 
-  // S1 13-Class Probability Matrix
-  const s1st = document.getElementById('mS1State');
-  if (s1st) s1st.textContent = d.s1StateZh || d.s1State || '❓ 辨識中';
+  // S1 Top-3 Vertical Column (Highest 3 Probabilities Only)
   const s1q = document.getElementById('mS1Qte');
   if (s1q) {
     const q = d.s1QTE || 'none';
@@ -3119,20 +3724,26 @@ function renderV22Models(d) {
   const s1v = document.getElementById('mS1Vlm');
   if (s1v) s1v.style.display = d.needsVLMMenuAssist ? 'inline-block' : 'none';
   const probs = d.s1StateProbs13 || [];
-  const m13 = document.getElementById('s1Matrix13');
-  if (m13) {
+  const t3El = document.getElementById('s1Top3Col');
+  if (t3El) {
     const warnIdx = new Set([5, 6, 7, 8, 10]);
-    m13.innerHTML = S1_ZH_LABELS.map((lbl, i) => {
-      const p = Math.max(0, Math.min(1, Number(probs[i] || 0)));
-      const pct = Math.round(p * 100);
-      const isAct = p >= 0.50;
-      const cls = isAct ? (warnIdx.has(i) ? 's1-cell warn' : 's1-cell on') : 's1-cell';
-      const col = isAct ? (warnIdx.has(i) ? '#fb923c' : '#22c55e') : '#38bdf8';
+    const ranked = S1_ZH_LABELS.map((lbl, i) => ({
+      i, lbl, p: Math.max(0, Math.min(1, Number(probs[i] || 0)))
+    })).sort((a, b) => b.p - a.p).slice(0, 3);
+    const t3Html = ranked.map((item, rank) => {
+      const pct = Math.round(item.p * 100);
+      const isWarn = warnIdx.has(item.i) && item.p >= 0.40;
+      const cls = rank === 0 ? (isWarn ? 's1-t3-row warn' : 's1-t3-row rank1') : 's1-t3-row';
+      const col = rank === 0 ? (isWarn ? '#fb923c' : '#22c55e') : '#38bdf8';
       return `<div class="${cls}">
-        <div class="s1-top"><span>${lbl}</span><span class="mono" style="color:${isAct ? '#fff' : '#94a3b8'}">${pct}%</span></div>
-        <div class="m-btrack" style="height:6px;"><div class="m-bfill" style="width:${pct}%;background:${col};"></div></div>
+        <div class="s1-t3-hd">
+          <span><span class="mono" style="color:#94a3b8;font-size:10px;margin-right:4px;">#${rank + 1}</span>${item.lbl}</span>
+          <span class="mono" style="color:${rank === 0 ? '#fff' : '#cbd5e1'}">${pct}%</span>
+        </div>
+        <div class="m-btrack" style="height:${rank === 0 ? 8 : 6}px;"><div class="m-bfill" style="width:${pct}%;background:${col};"></div></div>
       </div>`;
     }).join('');
+    if (t3El.dataset.h !== t3Html) { t3El.dataset.h = t3Html; t3El.innerHTML = t3Html; }
   }
 
   // S0 Confidence Gauges & Safety Flags
@@ -3148,66 +3759,24 @@ function renderV22Models(d) {
   setGaugeBar('barRmse', 'txtRmse', Math.min(1, Number(d.latentRmse||0)), '#a855f7', '', true);
   const txtRmse = document.getElementById('txtRmse');
   if (txtRmse) txtRmse.textContent = Number(d.latentRmse || 0).toFixed(2);
+  setGaugeBar('barEgoSpeed', 'txtEgoSpeed', Math.min(1, Number(d.egoSpeed||0)), '#38bdf8', '', true);
+  const txtSpd = document.getElementById('txtEgoSpeed');
+  if (txtSpd) txtSpd.textContent = Number(d.egoSpeed || 0).toFixed(2);
   const sf = document.getElementById('mSafetyFlags');
   if (sf) {
     const flags = [];
     if (d.safetyBrakeActive) flags.push('<span class="pill" style="background:#7f1d1d;color:#fecaca;">🚨 安全急煞</span>');
     if (d.lowConfCaution) flags.push('<span class="pill" style="background:#78350f;color:#fde68a;">⚠️ 低信心減速</span>');
     if (d.ruleLoopBreaker && d.ruleLoopBreaker.active) flags.push(`<span class="pill" style="background:#581c87;color:#e9d5ff;">🔁 破迴圈 (${esc(d.lastBrokenRule||'')})</span>`);
-    sf.innerHTML = flags.join('');
+    const sfHtml = flags.join('');
+    if (sf.dataset.h !== sfHtml) { sf.dataset.h = sfHtml; sf.innerHTML = sfHtml; }
   }
   const ex = document.getElementById('mExplainZh');
   if (ex) ex.textContent = d.explanationZh || 'V3 世界模型待命中';
 
-  // S0 Sticks, Triggers & 10-Button Probabilities
-  const actC = d.actCont || {};
-  const raw = d.rawAct || {};
-  const lx = Number(d.aiRunning ? (actC.lx || 0) / 32767 : (raw.lx || 0));
-  const ly = Number(d.aiRunning ? (actC.ly || 0) / 32767 : (raw.ly || 0));
-  const rx = Number(d.aiRunning ? (actC.rx || 0) / 32767 : (raw.rx || 0));
-  const ry = Number(d.aiRunning ? (actC.ry || 0) / 32767 : (raw.ry || 0));
-  const r2 = Number(d.aiRunning ? (actC.r2 || 0) / 255 : (raw.r2 || 0));
-  const l2 = Number(d.aiRunning ? (actC.l2 || 0) / 255 : (raw.l2 || 0));
-  const dL = document.getElementById('dotL'), dR = document.getElementById('dotR');
-  if (dL) { dL.style.left = `${(50 + Math.max(-1, Math.min(1, lx)) * 38).toFixed(1)}%`; dL.style.top = `${(50 + Math.max(-1, Math.min(1, ly)) * 38).toFixed(1)}%`; }
-  if (dR) { dR.style.left = `${(50 + Math.max(-1, Math.min(1, rx)) * 38).toFixed(1)}%`; dR.style.top = `${(50 + Math.max(-1, Math.min(1, ry)) * 38).toFixed(1)}%`; }
-  const tL = document.getElementById('txtStickL'), tR = document.getElementById('txtStickR');
-  if (tL) tL.textContent = `L (${lx.toFixed(2)}, ${ly.toFixed(2)})`;
-  if (tR) tR.textContent = `R (${rx.toFixed(2)}, ${ry.toFixed(2)})`;
-  setGaugeBar('barR2', 'txtR2', r2, '#22c55e');
-  setGaugeBar('barL2', 'txtL2', l2, '#ef4444');
-  const ak = document.getElementById('mActKeys');
-  if (ak) ak.textContent = (actC.activeKeys && actC.activeKeys.length) ? actC.activeKeys.join(' + ') : '無按鍵';
-  const bp = d.btnProbs10 || [];
-  const bg = document.getElementById('mBtn10Grid');
-  if (bg) {
-    bg.innerHTML = BTN10_LABELS.map((lbl, i) => {
-      const p = Math.max(0, Math.min(1, Number(bp[i] || 0)));
-      const pct = Math.round(p * 100);
-      return `<div class="btn10-cell ${p >= 0.45 ? 'on' : ''}">
-        <div>${lbl} <span style="color:#94a3b8">${pct}%</span></div>
-        <div class="m-btrack" style="height:4px;margin-top:2px;"><div class="m-bfill" style="width:${pct}%;background:${p>=0.45?'#4ade80':'#38bdf8'};"></div></div>
-      </div>`;
-    }).join('');
-  }
-
-  // S2 Intent Chain Strip
-  const s2g = document.getElementById('mS2Goal');
-  if (s2g) s2g.textContent = `目標：${d.goal || '-'} (${d.intentProgress || '-'})`;
-  const s2c = document.getElementById('mS2Chain');
-  if (s2c) {
-    const ch = Array.isArray(d.intentChain) ? d.intentChain : [];
-    const curIdx = Number(d.activeIntentIndex || 0);
-    s2c.innerHTML = ch.map((n, idx) => {
-      const cls = idx < curIdx ? 's2-node done' : (idx === curIdx ? 's2-node active' : 's2-node');
-      const ico = idx < curIdx ? '✓ ' : (idx === curIdx ? '▶ ' : '');
-      return `${idx > 0 ? '<span style="color:#475569;">→</span>' : ''}<span class="${cls}">${ico}${esc(n.titleZh || n.id)}</span>`;
-    }).join('');
-  }
-
-  // Keep high-FPS Depth & SemSeg preview loops active when V3 previews are available
+  // Keep zero-leak Depth & SemSeg canvas loops active ONLY when row1 is expanded OR overlay needs them
   v22PreviewsReady = !!(d.hasDepthPreview || d.hasSemSegPreview);
-  if (v22PreviewsReady) {
+  if (v22PreviewsReady && (!percRow1Collapsed || (v3OverlayOn && (v3OverlayLayers.depth || v3OverlayLayers.sem)))) {
     startV22ImgLoops();
   }
 }
@@ -3215,40 +3784,70 @@ function renderV22Models(d) {
 let v22PreviewsReady = false;
 const v22ImgBusy = {};
 const v22ImgTimers = {};
-const V22_IMG_TARGET_MS = 66; // ~15 FPS preview (self-adapts to LAN or Cloudflare RTT without request pile-up)
+const V22_IMG_TARGET_MS = 90; // ~11 FPS zero-leak fetch+ImageBitmap loop (zero Blink MemoryCache growth!)
 
-function refreshV22Img(imgId, phId, url) {
-  if (v22ImgBusy[imgId] || curTab !== 'models' || document.hidden || !v22PreviewsReady) return;
-  v22ImgBusy[imgId] = true;
+function shouldRunV22Canvas(overlaySlot) {
+  if (document.hidden || h264PausedByOcclusion || !v22PreviewsReady) return false;
+  const needCard = (curTab === 'models' && !percRow1Collapsed);
+  const needOverlay = (v3OverlayOn && !videoHidden && ((overlaySlot === 'depth' && v3OverlayLayers.depth) || (overlaySlot === 'sem' && v3OverlayLayers.sem)));
+  return needCard || needOverlay;
+}
+
+async function refreshV22Canvas(canvasId, phId, url, overlaySlot) {
+  if (v22ImgBusy[canvasId] || !shouldRunV22Canvas(overlaySlot)) return;
+  v22ImgBusy[canvasId] = true;
   const startedAt = performance.now();
-  const loader = new Image();
-  const scheduleNext = () => {
-    v22ImgBusy[imgId] = false;
-    if (curTab !== 'models' || document.hidden || !v22PreviewsReady) return;
-    const elapsed = performance.now() - startedAt;
-    const delay = Math.max(8, V22_IMG_TARGET_MS - elapsed);
-    clearTimeout(v22ImgTimers[imgId]);
-    v22ImgTimers[imgId] = setTimeout(() => refreshV22Img(imgId, phId, url), delay);
-  };
-  loader.onload = () => {
-    const el = document.getElementById(imgId), ph = document.getElementById(phId);
-    if (el) { el.src = loader.src; el.style.display = 'block'; }
-    if (ph) ph.style.display = 'none';
-    scheduleNext();
-  };
-  loader.onerror = () => {
-    v22ImgBusy[imgId] = false;
-    if (curTab === 'models' && !document.hidden && v22PreviewsReady) {
-      clearTimeout(v22ImgTimers[imgId]);
-      v22ImgTimers[imgId] = setTimeout(() => refreshV22Img(imgId, phId, url), 250);
+  let bmp = null;
+  try {
+    const r = await fetch(url, { cache: 'no-store' });
+    if (r.ok && r.status === 200) {
+      const blob = await r.blob();
+      if (blob.size > 64) {
+        bmp = await createImageBitmap(blob);
+        // Draw into card canvas if visible
+        if (curTab === 'models' && !percRow1Collapsed) {
+          const cv = document.getElementById(canvasId);
+          const ph = document.getElementById(phId);
+          if (cv) {
+            if (cv.width !== bmp.width || cv.height !== bmp.height) {
+              cv.width = bmp.width; cv.height = bmp.height;
+            }
+            cv.getContext('2d').drawImage(bmp, 0, 0);
+            if (cv.style.display !== 'block') cv.style.display = 'block';
+          }
+          if (ph && ph.style.display !== 'none') ph.style.display = 'none';
+        }
+        // Keep single deterministic bitmap for AR overlay (immediately closing previous bitmap -> ZERO leak!)
+        if (v3OverlayOn && !videoHidden) {
+          if (overlaySlot === 'depth') {
+            if (ovDepthBmp) { try { ovDepthBmp.close(); } catch (_) {} }
+            ovDepthBmp = bmp;
+            bmp = null;
+          } else if (overlaySlot === 'sem') {
+            if (ovSemBmp) { try { ovSemBmp.close(); } catch (_) {} }
+            ovSemBmp = bmp;
+            bmp = null;
+          }
+          if (lastV22Data) drawV3VideoOverlay(lastV22Data);
+        }
+      }
     }
-  };
-  loader.src = url + '?t=' + Date.now();
+  } catch (_) {
+  } finally {
+    if (bmp) { try { bmp.close(); } catch (_) {} }
+    v22ImgBusy[canvasId] = false;
+    if (shouldRunV22Canvas(overlaySlot)) {
+      const elapsed = performance.now() - startedAt;
+      const delay = Math.max(20, V22_IMG_TARGET_MS - elapsed);
+      clearTimeout(v22ImgTimers[canvasId]);
+      v22ImgTimers[canvasId] = setTimeout(() => refreshV22Canvas(canvasId, phId, url, overlaySlot), delay);
+    }
+  }
 }
 
 function startV22ImgLoops() {
-  refreshV22Img('iV22Depth', 'phV22Depth', '/api/v3/depth.jpg');
-  refreshV22Img('iV22Sem', 'phV22Sem', '/api/v3/semseg.jpg');
+  refreshV22Canvas('cV22Depth', 'phV22Depth', '/api/v3/depth.jpg', 'depth');
+  refreshV22Canvas('cV22Sem', 'phV22Sem', '/api/v3/semseg.jpg', 'sem');
 }
 
 function stopV22ImgLoops() {
@@ -3257,7 +3856,8 @@ function stopV22ImgLoops() {
 
 let v22Busy = false;
 async function pollV22Models() {
-  if (v22Busy || document.hidden || curTab !== 'models') return;
+  const want = !document.hidden && !h264PausedByOcclusion && (curTab === 'models' || v3OverlayOn);
+  if (v22Busy || !want) return;
   v22Busy = true;
   try {
     const r = await fetch('/api/v3/status', { cache: 'no-store' });
@@ -3269,10 +3869,10 @@ async function pollV22Models() {
 }
 
 function syncModelsPoll() {
-  const want = !document.hidden && curTab === 'models';
+  const want = !document.hidden && !h264PausedByOcclusion && (curTab === 'models' || v3OverlayOn);
   if (want && !v22PollTimer) {
     pollV22Models();
-    v22PollTimer = setInterval(pollV22Models, 120); // ~8.3 Hz for Traj5 / Detections / S1-S0 bars
+    v22PollTimer = setInterval(pollV22Models, 140); // ~7 Hz steady telemetry & overlay
     if (v22PreviewsReady) startV22ImgLoops();
   } else if (!want && v22PollTimer) {
     clearInterval(v22PollTimer);
@@ -4284,22 +4884,115 @@ async function pollLite() {
   } catch (_) {}
 }
 
+let lastLampsHash = '';
+function renderFsmLamps(d) {
+  if (!d || !d.ok) return;
+  const rm = d.roadmap || {};
+  const sp = d.selfPerception || {};
+  const mf = d.minimalFSM || {};
+
+  const acM = document.getElementById('acMode');
+  const acG = document.getElementById('acGoal');
+  const sum = document.getElementById('v3Stage6Summary');
+  const fill = document.getElementById('v3Stage6Fill');
+  if (acM) acM.textContent = `🗺️ ${d.modelVersion || 'V3.3'} 任務路線圖 & S2 意識`;
+  if (acG) acG.textContent = `🎯 ${rm.goal || '-'}`;
+  if (sum) sum.textContent = `階段 ${rm.currentStageNum || 1}/${rm.totalStages || 6} (${rm.currentStageTitleZh || '-'}) • ${rm.progressPct || 0}% • 倒退 ${rm.stageRegressionCount || 0} 次`;
+  if (fill) fill.style.width = `${rm.progressPct || 0}%`;
+
+  const inG = document.getElementById('inGoal');
+  if (inG && !goalsLoaded && rm.goal && rm.goal !== '-') { inG.value = rm.goal; goalsLoaded = true; }
+
+  // Self-Perception Location Banner
+  const ownerMap = {
+    human_takeover: '🎮 實體手把接管',
+    minimal_fsm: `🧩 JS Skill (${mf.entrySkill || '-'})`,
+    v3_policy: '⚡ V3 策略主控',
+    idle: '⚪ 待命中'
+  };
+  const sEl = document.getElementById('rmSelfState');
+  const spdEl = document.getElementById('rmSelfSpeed');
+  const ownEl = document.getElementById('rmSelfOwner');
+  if (sEl) sEl.textContent = `${sp.s1StateZh || '❓ 辨識中'}${sp.qte && sp.qte !== 'none' ? ' • ⚡QTE:' + sp.qte : ''}`;
+  if (spdEl) spdEl.textContent = `🏎️ 時速 ${Number(sp.egoSpeed || 0).toFixed(2)} • GPS ${sp.hasGpsAux ? 'ON(' + Number(sp.navSteerAux || 0).toFixed(2) + ')' : '無'}`;
+  if (ownEl) ownEl.textContent = `主控: ${ownerMap[d.controlOwner] || d.controlOwner || '待命'}`;
+
+  // Unified 6-Stage Roadmap Cards
+  const grid = document.getElementById('rmStageGrid');
+  if (grid) {
+    const stages = rm.stages || [];
+    const rmHtml = stages.map(st => {
+      const ico = st.state === 'done' ? '✓' : (st.state === 'active' ? '▶' : '○');
+      const led = st.lit ? '<span style="color:#4ade80;">● 進行中</span>' : (st.state === 'done' ? '<span style="color:#67e8f9;">完成</span>' : '<span style="color:#64748b;">待命</span>');
+      return `<div class="rm-step ${st.state}" title="${esc(st.id)} (${esc(st.bankKey || '')})">
+        <div class="rm-step-top"><span>${ico} S${st.stageNum}</span>${led}</div>
+        <div class="rm-step-name">${esc(st.titleZh)}</div>
+        <div class="rm-step-key">${esc(st.bankKey || st.id)}</div>
+      </div>`;
+    }).join('');
+    if (grid.dataset.h !== rmHtml) { grid.dataset.h = rmHtml; grid.innerHTML = rmHtml; }
+  }
+
+  // Skill FSM Lamp Board
+  const skills = d.skillFsmLamps || [];
+  const litSkillCnt = skills.filter(x => x.lit).length;
+  const sSum = document.getElementById('skillLampSummary');
+  if (sSum) sSum.textContent = `${litSkillCnt}/${skills.length} 亮燈 • JS FSM: ${mf.active ? ('⚡ ON (' + (mf.entrySkill || '-') + ')') : ('⚪ 待機 (' + (mf.entrySkill || '未掛載') + ')')}`;
+  const sGrid = document.getElementById('skillLampGrid');
+  if (sGrid) {
+    const shown = activeOnly ? skills.filter(x => x.lit || x.loaded) : skills;
+    const list = shown.length ? shown : skills.slice(0, 2);
+    const sHtml = list.map(x => {
+      const cls = x.lit ? 'lamp-card lit' : (x.loaded ? 'lamp-card armed' : 'lamp-card');
+      const kindTag = x.kind === 'js_skill' ? 'JS' : 'S0';
+      return `<div class="${cls}" title="${esc(x.id)}">
+        <div class="lamp-top"><span class="lamp-dot"></span><span class="mono" style="font-size:9px;color:#94a3b8;">[${kindTag}]</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.title)}</span></div>
+        <div class="lamp-sub">${esc(x.status || '-')}</div>
+      </div>`;
+    }).join('');
+    if (sGrid.dataset.h !== sHtml) { sGrid.dataset.h = sHtml; sGrid.innerHTML = sHtml; }
+  }
+
+  // Guard FSM Lamp Board
+  const guards = d.guardFsmLamps || [];
+  const trigCnt = guards.filter(x => x.triggered).length;
+  const armedCnt = guards.filter(x => x.armed).length;
+  const gSum = document.getElementById('guardLampSummary');
+  if (gSum) gSum.textContent = `${trigCnt} 觸發攔截 • ${armedCnt}/${guards.length} 武裝監控`;
+  const gGrid = document.getElementById('guardLampGrid');
+  if (gGrid) {
+    const shown = activeOnly ? guards.filter(x => x.triggered || x.lit) : guards;
+    const list = shown.length ? shown : guards.slice(0, 4);
+    const gHtml = list.map(x => {
+      const isDanger = x.triggered && (x.kind === 'static_guard' || x.id === 'guard_safety_brake');
+      const cls = isDanger ? 'lamp-card danger' : (x.triggered ? 'lamp-card trig' : (x.lit ? 'lamp-card lit' : (x.armed ? 'lamp-card armed' : 'lamp-card')));
+      const kindTag = x.kind === 'static_guard' ? 'JS守衛' : (x.kind === 'v3_safety' ? 'V3安全' : '規則');
+      return `<div class="${cls}" title="${esc(x.id)}">
+        <div class="lamp-top"><span class="lamp-dot"></span><span class="mono" style="font-size:9px;color:#94a3b8;">[${kindTag}]</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.title)}</span></div>
+        <div class="lamp-sub">${esc(x.status || '-')}</div>
+      </div>`;
+    }).join('');
+    if (gGrid.dataset.h !== gHtml) { gGrid.dataset.h = gHtml; gGrid.innerHTML = gHtml; }
+  }
+}
+
 async function fetchTabData() {
-  if (document.hidden || curTab === 'pad' || curTab === 'models') return;
+  if (document.hidden || h264PausedByOcclusion || curTab === 'pad' || curTab === 'models') return;
   try {
     if (curTab === 'tree') {
-      const [trRes, chRes] = await Promise.all([
-        fetch('/api/tree', { cache: 'no-store' }),
+      const [lmRes, chRes] = await Promise.all([
+        fetch('/api/v3/fsm_lamps', { cache: 'no-store' }),
         fetch('/api/chain', { cache: 'no-store' })
       ]);
-      const d = await trRes.json();
-      const h = JSON.stringify(d) + activeOnly;
-      if (h !== lastTreeHash) {
-        lastTreeHash = h;
-        lastTreeData = d;
-        document.getElementById('treeRoute').textContent = '路由：' + (d.activeRoute || '-');
-        document.getElementById('bActOnly').className = activeOnly ? 'on' : '';
-        renderTreeDOM();
+      if (lmRes.ok) {
+        const lm = await lmRes.json();
+        const lh = JSON.stringify(lm) + activeOnly;
+        if (lh !== lastLampsHash) {
+          lastLampsHash = lh;
+          const bAct = document.getElementById('bActOnly');
+          if (bAct) bAct.className = activeOnly ? 'on' : '';
+          renderFsmLamps(lm);
+        }
       }
       if (chRes.ok) {
         const cd = await chRes.json();
@@ -4317,19 +5010,25 @@ async function fetchTabData() {
 }
 
 window.addEventListener('resize', () => {
-  requestAnimationFrame(drawWires);
+  if (v3OverlayOn && lastV22Data) requestAnimationFrame(() => drawV3VideoOverlay(lastV22Data));
   if (curTab === 'xpu' && lastXpuData) requestAnimationFrame(() => drawXpuCanvas(lastXpuData));
 });
-if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver(() => requestAnimationFrame(drawWires)).observe(document.getElementById('treeList'));
-}
-document.addEventListener('visibilitychange', () => { syncVideo(); syncModelsPoll(); });
+window.addEventListener('focus', wakeFromOcclusion);
+window.addEventListener('pointerdown', wakeFromOcclusion);
+window.addEventListener('pagehide', () => { stopAllVideo(); stopV22ImgLoops(); closeOverlayBitmaps(); });
+window.addEventListener('beforeunload', () => { stopAllVideo(); stopV22ImgLoops(); closeOverlayBitmaps(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) wakeFromOcclusion();
+  syncVideo();
+  syncModelsPoll();
+});
 document.getElementById('bMode').textContent = streamMode === 'h264' ? '⚡ H.264 60fps' : '🖼️ MJPEG';
+syncPercOverlayUI();
 syncModelsPoll();
 pollLite();
 fetchTabData();
-setInterval(pollLite, 900);
-setInterval(fetchTabData, 1200);
+setInterval(pollLite, 1000);
+setInterval(fetchTabData, 1000);
 </script>
 </body>
 </html>
