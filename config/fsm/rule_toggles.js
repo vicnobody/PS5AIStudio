@@ -1632,12 +1632,23 @@
     if (!ev && !trailerDetachPrompt) {
       return { hasField: false, ownRedSuv: false, unsellableCommercial: false };
     }
-    const ownRedSuv = Boolean(ev && ev.egoOwnRedSuvRisk === true);
+    // Pit Stop 92 (#876 E92 c04..c07 black Maibatsu Penumbra sedan `egoHeightFrac=0.403, egoTopY=0.542, egoTallBoxy=false`!):
+    // Normal sedans span `y=0.54..0.95` (`egoHeightFrac ~ 0.40`)! NEVER bail on `egoHeightFrac >= 0.34`!
+    // Only bail for commercial height on true towering silhouette (`egoTallBoxy === true || egoTopY <= 0.36`),
+    // plus `egoYellowHeavy`, `鬆開` semi-trailer prompt, and `egoOwnRedSuvRisk` (guarded against brake-light FPs
+    // when `egoRedFrac` / `egoHeightFrac` are reported)!
+    const hasRedFracEv = Boolean(ev && ev.egoRedFrac !== undefined && ev.egoRedFrac !== null && Number.isFinite(Number(ev.egoRedFrac)));
+    const hasHFracEv = Boolean(ev && ev.egoHeightFrac !== undefined && ev.egoHeightFrac !== null && Number.isFinite(Number(ev.egoHeightFrac)));
+    const redSuvSuppressedByLowRed = Boolean(
+      (hasRedFracEv && Number(ev.egoRedFrac) < 0.22) ||
+      (hasHFracEv && Number(ev.egoHeightFrac) < 0.35)
+    );
+    const ownRedSuv = Boolean(ev && ev.egoOwnRedSuvRisk === true && !redSuvSuppressedByLowRed);
     const tallSilhouette = Boolean(
-      ev && (
-        (Number(ev.egoHeightFrac) || 0) >= 0.34 ||
-        (Number.isFinite(Number(ev.egoTopY)) && Number(ev.egoTopY) > 0 && Number(ev.egoTopY) <= 0.34)
-      )
+      ev &&
+      Number.isFinite(Number(ev.egoTopY)) &&
+      Number(ev.egoTopY) > 0 &&
+      Number(ev.egoTopY) <= 0.36
     );
     const unsellableCommercial = Boolean(
       trailerDetachPrompt ||
@@ -1682,15 +1693,25 @@
     const raw = lines.join(" ");
     const compact = raw.replace(/\s+/g, "");
     const low = raw.toLowerCase();
-    const hasCard = Boolean(
-      compact.indexOf("給點顏色噴漆店") >= 0 ||
-      compact.indexOf("噴漆店") >= 0 ||
-      compact.indexOf("出售價值") >= 0 ||
-      compact.indexOf("註冊費") >= 0
+    // Pit Stop 92 (#876 E92 c01 t=34.6s `$1,360` silver sedan!):
+    // HARD EXCLUDE left-hand top-level category menu (`改裝商店`/`加油站`/`洗車中心`/`充電站`/`投放點`)!
+    // Never abort a sellable sedan before the right-side branch detail card loads!
+    const isLeftCategoryMenu = Boolean(
+      compact.indexOf("加油站") >= 0 ||
+      compact.indexOf("洗車中心") >= 0 ||
+      compact.indexOf("充電站") >= 0 ||
+      compact.indexOf("改裝商店") >= 0 ||
+      compact.indexOf("投放點") >= 0
     );
-    if (!hasCard) return empty;
+    if (isLeftCategoryMenu) return empty;
+
     const hasSellVal = Boolean(compact.indexOf("出售價值") >= 0 || low.indexOf("sell value") >= 0);
     const hasRegFee = Boolean(compact.indexOf("註冊費") >= 0 || low.indexOf("registration") >= 0);
+    const hasDetailBody = Boolean(
+      compact.indexOf("提供載具維修") >= 0 ||
+      compact.indexOf("有興趣") >= 0 ||
+      compact.indexOf("收購並登記") >= 0
+    );
     const ownText = Boolean(
       compact.indexOf("已登記") >= 0 ||
       compact.indexOf("個人載具") >= 0 ||
@@ -1700,16 +1721,20 @@
     const unsellableText = Boolean(
       compact.indexOf("無法") >= 0 ||
       compact.indexOf("不接受") >= 0 ||
+      compact.indexOf("不收購") >= 0 ||
+      compact.indexOf("無法替此載具") >= 0 ||
       compact.indexOf("過大") >= 0 ||
       compact.indexOf("提供服務") >= 0 ||
       low.indexOf("too big") >= 0 ||
       low.indexOf("cannot sell") >= 0
     );
-    const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && lines.length >= 4));
-    // Pit Stop 91 (#872): If the Pay 'n' Spray card is loaded (`給點顏色噴漆店`, `>= 4` OCR lines)
-    // and `出售價值` is COMPLETELY MISSING (e.g., 18-wheeler semi, box truck, bus, police car), abort immediately!
-    const missingSellValOnLoadedCard = Boolean(!hasSellVal && lines.length >= 4 && (compact.indexOf("給點顏色噴漆店") >= 0 || compact.indexOf("噴漆店") >= 0));
-    const abortUnsellable = Boolean(!abortOwnCar && (unsellableText || missingSellValOnLoadedCard));
+    const hasCard = Boolean(hasDetailBody || hasSellVal || hasRegFee || ownText || unsellableText);
+    if (!hasCard) return empty;
+    const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && (hasDetailBody || lines.length >= 4)));
+    // Pit Stop 92 (#876): Require full detail card (`提供載具維修` with `>= 6` lines and NO `出售價值`)
+    // OR explicit `無法`/`不接受`/`不收購` text — NEVER abort on the branch name list!
+    const missingSellValOnFullDetailCard = Boolean(!hasSellVal && compact.indexOf("提供載具維修") >= 0 && lines.length >= 6);
+    const abortUnsellable = Boolean(!abortOwnCar && (unsellableText || missingSellValOnFullDetailCard));
     const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable);
     return {
       hasCard: true,

@@ -12195,8 +12195,8 @@ test("Pit Stop 91 (v92-pit91 — 1/2 0.95s Map-Card OCR Read Window + Missing �
   let sawAbortCircle = false;
   let mcRes = null;
   for (let i = 0; i < 40; i++) {
-    // Simulate 1.6Hz OCR latency: card text lands at tick 7 (~0.7s) showing 給點顏色噴漆店 WITHOUT 出售價值 (semi-truck!):
-    const ocrLines = i >= 7 ? ["給點顏色噴漆店", "Delgado & Sons", "修復與噴漆", "免費改裝"] : [];
+    // Simulate 1.6Hz OCR latency: full detail card text lands at tick 7 (~0.7s) with 提供載具維修 (>=6 lines) WITHOUT 出售價值 (semi-truck!):
+    const ocrLines = i >= 7 ? ["給點顏色噴漆店 - 巴爾塞羅", "能提供載具維修與重新噴漆以降", "低辨識度的車廠", "服務時間 24小時", "重新置中", "4:35 下午"] : [];
     const step = hMc.tick(makeObs({
       dt: 0.10,
       s1: i < 12 ? "map" : "in_vehicle",
@@ -12242,6 +12242,60 @@ test("Pit Stop 91 (v92-pit91 — 2/2 Semi-Trailer 鬆開 Prompt & Stage-5.6.1 eg
     if (step.done) { sedanRes = step.result; break; }
   }
   assert.equal(sedanRes && sedanRes.reason, "slice_complete", `normal street sedan (egoCov=0.55, egoHeightFrac=0.20) MUST NOT bail out! got ${JSON.stringify(sedanRes)}`);
+});
+
+test("Pit Stop 92 (v93-pit92 — 1/2 E92 c01 Left-Category Menu & Branch-List Anti-False-Abort): NEVER aborts $1,360 silver sedan on left category menu ('載具/改裝商店/給點顏色噴漆店/加油站/洗車中心/車庫') OR branch list, and confirms real detail card ('對威皮低調強者有興趣 / 出售價值 $1,360 / 註冊費 $4,750')!", () => {
+  const hCat = createHost({ matcher: () => 0.0 });
+  const C_cat = hCat.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  // Exact E92 c01 t=34.6s left category list:
+  const leftCatRes = C_cat.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["重新置［", "載具", "④、改裝商店", "給點顏色噴漆店", "國 加油站", "洗車中心", "充電站", "自 車庫", "投放點"],
+  });
+  assert.equal(leftCatRes.hasCard, false, "left-hand category list MUST NEVER be mistaken for Pay 'n' Spray detail card!");
+  assert.equal(leftCatRes.abortUnsellable, false);
+  assert.equal(leftCatRes.abortOwnCar, false);
+
+  // Exact E92 c01 t=35.3s branch list (before detail card pops):
+  const branchListRes = C_cat.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["載具", "給點顏色噴漆店", "日 給點顏色噴漆店- 巴爾", "給點顏色噴漆店 - 珍珠", "日 給點顏色噴漆店-市中", "給點顏色噴漆店-索爾"],
+  });
+  assert.equal(branchListRes.abortUnsellable, false, "branch list MUST NOT abort before right-side detail card loads!");
+
+  // Exact E92 c01 t=35.9s real $1,360 silver sedan detail card:
+  const silverSedanCard = C_cat.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "$ 對威皮低調強者有興趣", "能提供載具維修與重新噴漆以降", "低辨識度 日 的車廠。店家也會", "收購並登記裝有標準追蹤器的載", "具", "出售價值", "註冊費", "$1,360", "$4,750"],
+  });
+  assert.equal(silverSedanCard.confirmedStolenSedan, true, "real $1,360 silver sedan detail card MUST confirm stolen sedan!");
+  assert.equal(silverSedanCard.abortUnsellable, false);
+  assert.equal(silverSedanCard.abortOwnCar, false);
+});
+
+test("Pit Stop 92 (v93-pit92 — 2/2 E92 c04..c07 Normal Sedan egoHeightFrac=0.403 Safe vs Towering Commercial egoTopY<=0.36 Bailout): black Maibatsu Penumbra sports sedan (egoHeightFrac=0.403, egoTopY=0.542, egoTallBoxy=false) NEVER bails out, while towering box truck (egoTopY=0.31) & genuine Red SUV (egoRedFrac=0.41, egoHeightFrac=0.42, egoOwnRedSuvRisk=true) STILL bail out in 0.5s!", () => {
+  // (a) Exact E92 c04..c07 black Maibatsu Penumbra sports sedan (`egoHeightFrac=0.403, egoTopY=0.542, egoTallBoxy=false`):
+  const hPen = createHost({ matcher: () => 0.0 });
+  hPen.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true });
+  let penRes = null;
+  for (let i = 0; i < 25; i++) {
+    const step = hPen.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 6.0, minimapDiff: 8.0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.52, egoVehicle: { egoHeightFrac: 0.403, egoOwnRedSuvRisk: false, egoRedFrac: 0.006, egoTallBoxy: false, egoTopY: 0.542, egoYellowFrac: 0.0, egoYellowHeavy: false } },
+    }));
+    if (step.done) { penRes = step.result; break; }
+  }
+  assert.equal(penRes && penRes.reason, "slice_complete", `Maibatsu Penumbra sports sedan (egoHeightFrac=0.403, egoTopY=0.542) MUST NEVER bail out! got ${JSON.stringify(penRes)}`);
+
+  // (b) Towering box truck (`egoTopY=0.31 <= 0.36`, `egoTallBoxy=true`) -> STILL bails in 0.5s!
+  const hBox = createHost({ matcher: () => 0.0 });
+  hBox.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+  let boxRes = null;
+  for (let i = 0; i < 15; i++) {
+    const step = hBox.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 4.0, minimapDiff: 5.0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45, egoVehicle: { egoHeightFrac: 0.62, egoTopY: 0.31, egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0.01, egoYellowHeavy: false } },
+    }));
+    if (step.done) { boxRes = step.result; break; }
+  }
+  assert.equal(boxRes && boxRes.reason, "own_car_or_nonsedan_bailout", "towering box truck (egoTopY=0.31, egoTallBoxy=true) must still bail in 0.5s!");
 });
 
 // ---------------------------------------------------------------------------
