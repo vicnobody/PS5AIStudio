@@ -703,6 +703,18 @@
       return { ok: true, reason: "gps_already_active", skipped: true, verifiedGps: true, elapsed: 0 };
     }
 
+    // Pit Stop 52 (#694 Fix #2 — Epoch 52 c06 opening Map at egoSpeed=0.34 on waterfront bridge):
+    // When cruising fast in a vehicle (`egoSpeed > 0.28`), apply a clean 0.40s straight preventive brake/coast
+    // (`stage: "driving"`, `l2: 0.45, lx: 0, r2: 0`) BEFORE pressing `options` so the car doesn't careen off a bridge!
+    if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Number(ctx.obs.egoSpeed) > 0.28) {
+      const preBrakeDt = makeMissionDtTracker();
+      let pb = 0;
+      while (pb < 0.40 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.45, buttons: [], stage: "driving", tag: "pos:pre_map_speed_brake" };
+        pb += preBrakeDt(ctx.obs);
+      }
+    }
+
     // Optional composable delegation to `@menu-atlas`'s 38-entry pure-CPU visual menu atlas navigator (`menu_visual_atlas.js`)
     // paired with our 260-frame AUC=1.0000 `MAP_REMOVE_DEST` idempotent `cross` & 1-star red minimap guard:
     const useAtlas = c.useMenuVisualAtlas !== undefined ? Boolean(c.useMenuVisualAtlas) : Boolean(liveOv && liveOv.useMenuVisualAtlas);

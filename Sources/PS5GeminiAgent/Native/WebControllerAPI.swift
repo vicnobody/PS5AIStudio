@@ -703,6 +703,12 @@ public enum WebControllerHelpDocs {
         | `engineRunning` | `boolean` | Latched true once vehicle has moved under throttle |
         | `upperHoodLCR` | `number[3]` | Upper-Hood 3-sector depth clearance `[uL, uC, uR]` (`y in [30%..55%]`, 85th pct, `0=blocked .. 1=open`) |
         | `rawFrameDiff` | `number` | Raw 64×36 center-crop adjacent-frame luminance diff (`> 35.0` flags crash-cam cuts) |
+        | `minimapDiff` | `number` | Traffic-immune bottom-left minimap pixel odometer (`32×18` ROI `[0.03..0.21, 0.78..0.94]` L1 diff; rolling `0.5s` max-of-nonzero-frame + `0.5s` anchor so 30fps-in-54Hz duplicates never alias to `0`; `< 1.2` flags wedged/stationary vehicle) |
+        | `poleProx9` | `number[9]` | Windshield corridor (`y=[28%..62%], x=[10%..90%]`) per-bin 95th-pct near-depth proximity of `!roadSeg` pixels (`>= 0.65` flags thin utility poles / concrete pillars) |
+        | `pillarCenterProx` | `number` | Central `[42%..58%]` strip non-road near-depth pillar proximity in `[0..1]` |
+        | `minimapNearSteer` | `number` | Dual-band Mint-Cyan GPS NEAR-band lookahead steer in `[-1..+1]` |
+        | `minimapFarSteer` | `number` | Dual-band Mint-Cyan GPS FAR-band (`80–200 ft` upcoming turn) lookahead steer in `[-1..+1]` |
+        | `minimapTurnAhead` | `number` | Upcoming intersection turn severity in `[0..1]` (`>= 0.35` triggers early pre-braking & inside-lane positioning) |
         | `actConf` | `number` | Concept C temperature-calibrated action confidence `pow(rawActConf, 12.478)` in `[0..1]` |
         | `rawActConf` | `number` | Uncalibrated neural `act_conf` in `[0..1]` |
         | `oodConf` | `number` | World-model latent-surprise OOD confidence in `[0..1]` |
@@ -752,6 +758,12 @@ public enum WebControllerHelpDocs {
                 "engineRunning": "boolean (latched true once vehicle moves)",
                 "upperHoodLCR": "number[3] ([uL, uC, uR] upper-hood y=[30%..55%] p85 depth clearance in [0..1])",
                 "rawFrameDiff": "number (64x36 center-crop raw frame luminance diff; >35 flags crash-cam cut)",
+                "minimapDiff": "number (traffic-immune bottom-left minimap 32x18 ROI [0.03..0.21, 0.78..0.94] L1 pixel odometer; rolling 0.5s max-of-nonzero + 0.5s anchor so 30fps-in-54Hz duplicates never alias to 0; <1.2 flags wedged/stationary vehicle)",
+                "poleProx9": "number[9] (windshield corridor y=[28%..62%], x=[10%..90%] per-bin 95th-pct !roadSeg near-depth proximity in [0..1]; >=0.65 flags thin poles/pillars)",
+                "pillarCenterProx": "number (central [42%..58%] strip !roadSeg near-depth pillar proximity in [0..1])",
+                "minimapNearSteer": "number (dual-band Mint-Cyan GPS NEAR lookahead steer in [-1..1])",
+                "minimapFarSteer": "number (dual-band Mint-Cyan GPS FAR 80-200ft upcoming-turn lookahead steer in [-1..1])",
+                "minimapTurnAhead": "number (upcoming turn severity in [0..1]; >=0.35 triggers early pre-brake & inside-lane pre-positioning)",
                 "actConf": "number (Concept C calibrated pow(rawActConf, 12.478) in [0..1])",
                 "rawActConf": "number (raw neural act_conf in [0..1])",
                 "oodConf": "number (world-model latent-surprise OOD confidence in [0..1])",

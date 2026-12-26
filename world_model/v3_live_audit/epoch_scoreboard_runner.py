@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -1465,6 +1466,37 @@ def _write_pure_python_png(path: Path, width: int, height: int, rgb_bytes: bytea
     path.write_bytes(png)
 
 
+def _find_pil_python() -> Optional[Path]:
+    """Return the first workspace virtualenv Python interpreter that has Pillow (PIL) installed."""
+    candidates = [
+        PROJECT_ROOT / "world_model" / ".venv_v40" / "bin" / "python",
+        PROJECT_ROOT / "local_d1" / ".venv" / "bin" / "python",
+        PROJECT_ROOT / ".venv" / "bin" / "python",
+    ]
+    cur_real = os.path.realpath(sys.executable) if sys.executable else ""
+    for cand in candidates:
+        if cand.exists() and os.access(cand, os.X_OK):
+            if os.path.realpath(str(cand)) != cur_real:
+                return cand
+    return None
+
+
+def _ensure_pil_interpreter() -> None:
+    """Auto-reexec into workspace venv Python when invoked via system python3 without Pillow (fixes both MinimapOdometer & PNG charts!)."""
+    try:
+        from PIL import Image, ImageDraw  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if os.environ.get("PS5_SCOREBOARD_REEXEC") == "1":
+        return
+    venv_py = _find_pil_python()
+    if venv_py is None:
+        return
+    os.environ["PS5_SCOREBOARD_REEXEC"] = "1"
+    os.execv(str(venv_py), [str(venv_py), *sys.argv])
+
+
 def render_epoch_chart_png(
     live_payload: Dict[str, Any],
     history_entries: List[Dict[str, Any]],
@@ -1477,6 +1509,37 @@ def render_epoch_chart_png(
     try:
         from PIL import Image, ImageDraw
     except ImportError:
+        # Subprocess handoff to workspace Pillow venv if imported directly from system python3
+        venv_py = _find_pil_python()
+        if venv_py is not None and os.environ.get("PS5_SCOREBOARD_CHART_SUBPROC") != "1":
+            with tempfile.TemporaryDirectory() as td:
+                bundle_path = Path(td) / "chart_bundle.json"
+                bundle_path.write_text(
+                    json.dumps({"live": live_payload, "history": history_entries}, allow_nan=False),
+                    encoding="utf-8",
+                )
+                env = dict(os.environ)
+                env["PS5_SCOREBOARD_CHART_SUBPROC"] = "1"
+                res = subprocess.run(
+                    [
+                        str(venv_py),
+                        str(Path(__file__).resolve()),
+                        "--render-bundle",
+                        str(bundle_path),
+                        "--rerender-chart",
+                        str(output_path),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 20000:
+                    return output_path
+        print(
+            "[epoch_scoreboard_runner] WARNING: Pillow (PIL) unavailable in interpreter and no venv fallback succeeded; writing blank placeholder PNG!",
+            file=sys.stderr,
+        )
         # Pure stdlib minimal raster fallback (guaranteed valid PNG)
         buf = bytearray(W * H * 3)
         for i in range(0, len(buf), 3):
@@ -2907,11 +2970,27 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--load-ai-slot", type=int, default=None, help="Optional read-only AI fixture slot 2..6 to load before epoch (NEVER saves)")
     p.add_argument("--self-test", action="store_true", help="Run synthetic 60s self-test + PNG render + JSON audit")
     p.add_argument("--self-test-png", default=None, help="Optional output PNG path during --self-test for visual inspection")
+    p.add_argument("--rerender-chart", default=None, help="Re-render chart PNG from live+history JSON (or --render-bundle) and exit")
+    p.add_argument("--render-bundle", default=None, help="Optional JSON bundle {live, history} for --rerender-chart")
     return p.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if argv is None:
+        _ensure_pil_interpreter()
     args = parse_args(argv)
+    if args.rerender_chart:
+        out_p = Path(args.rerender_chart)
+        if args.render_bundle:
+            bundle = _load_json_safe(Path(args.render_bundle), {})
+            live = bundle.get("live") or {}
+            hist = bundle.get("history") or []
+        else:
+            live = _load_json_safe(LIVE_JSON_PATH, {})
+            hist = _load_history_list(HISTORY_JSON_PATH)
+        render_epoch_chart_png(live, hist, out_p)
+        print(f"[RERENDER OK] {out_p} ({out_p.stat().st_size} bytes)")
+        return 0
     if args.self_test:
         return run_self_test(save_chart_path=args.self_test_png)
     return run_live_epoch(args)

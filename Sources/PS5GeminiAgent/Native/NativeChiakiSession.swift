@@ -1947,6 +1947,7 @@ public final class NativePS5StudioModel: ObservableObject {
                             cachedOut.s1.upperHoodClearanceRight
                         ],
                         rawFrameDiff: cachedOut.s1.rawFrameDiff,
+                        minimapDiff: cachedOut.s1.minimapDiff,
                         actConf: cachedOut.s0.actConf,
                         rawActConf: cachedOut.s0.rawActConf,
                         oodConf: cachedOut.s0.oodConf,

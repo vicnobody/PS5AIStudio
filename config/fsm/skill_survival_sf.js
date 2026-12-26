@@ -299,7 +299,7 @@
       const darkHit = scDark >= SWIM_DIVE_R1_DARK_SIG.matchThreshold ? scDark : 0.0;
       sc = Math.max(dayHit, darkHit);
       if (sc <= 0.0) return 0.0;
-      if (s1 !== "in_water" && sc < 0.82) {
+      if (s1 !== "in_water" && sc < 0.78) {
         let maxR9 = Number(obs && obs.roadFrac) || 0.0;
         if (Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
           let nonDef = false;
@@ -381,12 +381,19 @@
       }
     }
     const s1 = String(obs.s1 || obs.s1State || "");
+    // Pit Stop 52 (#694 Epoch 52 c06 sinking Ferrari with active GPS):
+    // Genuine `潛水 R1` CV match (`>= 0.72` while NOT `s1 === "in_vehicle"`) ALWAYS overrides stale GPS on a submerged car!
+    const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
+    if (s1 !== "in_vehicle" && divePromptSc >= 0.72) {
+      foliageFalseWaterCooldownSec = 0;
+      rawInWaterHoldSec = 4.0;
+      return true;
+    }
     // Epoch 14+15 Mid-Run Hotfix: Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.45`, 0% water/pool FP!)
     // OR our own car filling lower-center (`vehFrac >= 0.14 && lowerCenterVehFrac >= 0.35`) PROVES we are seated
     // inside a vehicle -> NEVER let palm-frond `s1="in_water"` OR bottom-right car HUD prompts trigger `swim_to_shore_sf`!
     if ((Number(obs.minimapGpsConf) || 0) >= 0.45) return false;
     if (s1 !== "in_water" && Number(obs.vehFrac) >= 0.14 && Number(obs.lowerCenterVehFrac) >= 0.35) return false;
-    const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
     if (divePromptSc >= SWIM_DIVE_R1_DARK_SIG.matchThreshold) {
       foliageFalseWaterCooldownSec = 0;
       rawInWaterHoldSec = 4.0;
@@ -608,6 +615,8 @@
     let evadeIgnitionsTried = 0;
     let everInVehicle = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
     let nonVehicleSec = 0;
+    let rawOnFootStreakSec = 0;
+    let sinkingWaterSec = 0;
     let lastMode = "on_foot";
 
     while (elapsed < maxDurationSec) {
@@ -616,7 +625,7 @@
       const p = getLiveParams("evade_police_sf", defaults, c);
       const s1 = String(obs.s1 || obs.s1State || "unknown");
 
-      // Higher-priority exits: menu, water (hand off to swim_to_shore_sf), or busted
+      // Higher-priority exits: menu, water (with sinking-car △ bailout -> swim_to_shore_sf), or busted
       if (s1 === "menu" || s1 === "map") {
         return {
           ok: true,
@@ -627,12 +636,61 @@
           elapsed: elapsed,
         };
       }
-      if (isInWaterNow(obs, ctx)) {
+      // Pit Stop 52 (#694 Fix #1a — Epoch 52 c06 sinking Ferrari in 加泰蘭灣):
+      // Detect real water immersion even when GPS is still active on a sinking car (`s1 === "in_water"` / `is_in_water`
+      // with zero asphalt `maxRoad9 < 0.03` for >= 1.5s, OR `isInWaterNow(obs, ctx)`). If still seated in a vehicle,
+      // execute a K6-clean △ bailout (`pos:sinking_car_bailout_tri`) BEFORE handing off to `swim_to_shore_sf`!
+      const roadInfoPre = extractRoad9(obs);
+      let maxRoadPre = Number(obs.roadFrac) || 0.0;
+      if (roadInfoPre.hasRoad9) {
+        let nonDefPre = false;
+        for (let ri = 0; ri < 9; ri++) {
+          if (Math.abs(Number(obs.corridorRoad9[ri]) - 0.50) > 1e-6) nonDefPre = true;
+        }
+        if (nonDefPre) {
+          for (let ri = 0; ri < 9; ri++) {
+            if (roadInfoPre.R[ri] > maxRoadPre) maxRoadPre = roadInfoPre.R[ri];
+          }
+        }
+      }
+      const rawWaterEv = (s1 === "in_water" || hasActiveState(obs, "is_in_water")) && maxRoadPre < 0.03;
+      if (rawWaterEv) {
+        sinkingWaterSec += dt;
+      } else {
+        sinkingWaterSec = 0;
+      }
+      const inWaterInterruptEv = isInWaterNow(obs, ctx) || (sinkingWaterSec >= 1.5);
+      if (inWaterInterruptEv) {
+        let bailedSinkingCar = false;
+        const seatedInSinkingVeh = (s1 === "in_vehicle" || (everInVehicle && nonVehicleSec < 2.5 && rawOnFootStreakSec < 2.0));
+        if (seatedInSinkingVeh) {
+          bailedSinkingCar = true;
+          let bt = 0;
+          while (bt < 0.30 && elapsed < maxDurationSec) {
+            const bObs = ctx.obs || {};
+            if (bObs.s1 === "menu" || bObs.s1 === "map") break;
+            yield {
+              lx: 0,
+              ly: 0,
+              rx: 0,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: ["triangle"],
+              stage: "door_prompt_triangle",
+              tag: "pos:sinking_car_bailout_tri",
+            };
+            const bdt = stepDt(ctx.obs);
+            bt += bdt;
+            elapsed += bdt;
+          }
+        }
         return {
           ok: true,
           reason: "interrupt_in_water",
           mode: lastMode,
           escaped: false,
+          bailedSinkingCar: bailedSinkingCar,
           reverseEscapes: reverseCount,
           elapsed: elapsed,
         };
@@ -665,15 +723,25 @@
         clearSec = 0;
       }
 
+      // Pit Stop 52 (#694 Fix #1b — Epoch 52 c06 40s evade_police_drive trap after s1 flipped to on_foot!):
+      // Track raw `s1 === "on_foot"` duration independently of stale `gpsActive`! Once `s1 === "on_foot"` persists
+      // >= 2.0s (ejected / bailed / swam out of wrecked/sinking car), IMMEDIATELY drop out of `evade_police_drive`
+      // into `evade_police_sprint` (or `swim_to_shore_sf` if in water) instead of pressing R2 on foot for 40s!
+      if (s1 === "on_foot") {
+        rawOnFootStreakSec += dt;
+      } else if (s1 === "in_vehicle") {
+        rawOnFootStreakSec = 0;
+      }
+      const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= 2.0;
       const gpsActive = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
-      const inVehFrame = s1 === "in_vehicle" || (s1 !== "menu" && gpsActive);
+      const inVehFrame = s1 === "in_vehicle" || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;
         nonVehicleSec = 0;
       } else {
         nonVehicleSec += dt;
       }
-      const inVehicleNow = inVehFrame || (everInVehicle && nonVehicleSec < 2.5);
+      const inVehicleNow = !confirmedEjectedOnFoot && (inVehFrame || (everInVehicle && nonVehicleSec < 2.5));
       lastMode = inVehicleNow ? "vehicle" : "on_foot";
 
       const hood = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3
@@ -1065,6 +1133,8 @@
     let bankCutTurnLeftSec = 0;
     let bankCutDir = -1;
     let swimWallPinSec = 0;
+    let swimMmStuckSec = 0;
+    let seawallSweepPhase = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
     let everSawDivePrompt = false;
@@ -1183,6 +1253,7 @@
         outOfWaterSec += dt;
         if (s1 === "in_vehicle" || outOfWaterSec >= p.shoreExitConfirmSec) {
           globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
+          globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = 0;
           return {
             ok: true,
             reason: "reached_shore",
@@ -1207,6 +1278,18 @@
       const R = extractRoad9(obs).R;
 
       const shore = pickShoreDirection(D, R, uL, uC, uR, scanSign);
+      const pillarCenterSwim = Number(obs.pillarCenterProx) || 0;
+      const hasMmDiffSwim = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmDiffSwim = hasMmDiffSwim ? Number(obs.minimapDiff) : 99.0;
+      if (hasMmDiffSwim) {
+        if (mmDiffSwim < 2.0) swimMmStuckSec += dt;
+        else if (mmDiffSwim >= 2.2) swimMmStuckSec = 0;
+      } else {
+        swimMmStuckSec = 0;
+      }
+      const mmSeawallPin = hasMmDiffSwim && (swimMmStuckSec + 1e-6) >= 1.5;
+      // NOTE: Do NOT use D[4] here — Jason's own swimming head/back dips D[4] to 0.22..0.25 in open water!
+      const frontWallClose = (uC < 0.35) || (pillarCenterSwim >= 0.72) || mmSeawallPin;
       sinceLastClimbSec += dt;
       strokeClock += dt;
 
@@ -1244,15 +1327,20 @@
 
       // Trigger periodic square/cross ledge climb when approaching shoreline, seawall, pier, or stalled in water.
       // Pit Stop 26: keep fast `climbIntervalSec` (2.5s) near shore/walls & first 8s, relax pure open-water scan climbs to 6.0s!
-      const pureOpenScanCruise = shore.mode === "open_water_scan" && !shore.nearShore && motion >= p.lowMotionThresh && elapsed >= 8.0;
-      const effClimbInterval = pureOpenScanCruise ? Math.max(p.climbIntervalSec, 6.0) : p.climbIntervalSec;
+      // Pit Stop 54 (#703 ep54_pitwall/live_t6m30s.jpg): When sweeping a vertical seawall (`frontWallClose || committedWallFollowLeftSec > 0`),
+      // tighten climb cadence to 1.2s and ALWAYS pulse K6-clean `square` (`□` ladder/ledge grab) so Jason never swims past a seawall ladder!
+      const nearSeawallClimbNow = frontWallClose || committedWallFollowLeftSec > 0;
+      const pureOpenScanCruise = shore.mode === "open_water_scan" && !shore.nearShore && !nearSeawallClimbNow && motion >= p.lowMotionThresh && elapsed >= 8.0;
+      const effClimbInterval = nearSeawallClimbNow
+        ? Math.min(p.climbIntervalSec, 1.2)
+        : (pureOpenScanCruise ? Math.max(p.climbIntervalSec, 6.0) : p.climbIntervalSec);
       const shouldClimbNow =
         sinceLastClimbSec >= effClimbInterval &&
-        (shore.nearShore || motion < p.lowMotionThresh || elapsed >= 3.0);
+        (shore.nearShore || nearSeawallClimbNow || motion < p.lowMotionThresh || elapsed >= 3.0);
       if (shouldClimbNow) {
         sinceLastClimbSec = 0;
         climbsAttempted++;
-        climbUseSquare = (climbsAttempted % 2 === 1);
+        climbUseSquare = nearSeawallClimbNow ? true : (climbsAttempted % 2 === 1);
         climbPulseLeftSec = Math.max(0, p.climbPulseSec - dt);
         if (climbUseSquare) {
           yield {
@@ -1317,11 +1405,24 @@
         }
       }
       const darkWallPinDetected = (swimWallPinSec + 1e-6) >= 2.0;
-      if ((uC < 0.35 || darkWallPinDetected) && committedWallFollowLeftSec <= 0) {
-        committedWallDir = (Math.abs(uR - uL) >= 0.08) ? ((uR >= uL) ? 1 : -1) : -scanSign;
-        committedWallFollowLeftSec = p.seawallCommitSec;
+      const seawallTriggerNow = frontWallClose || darkWallPinDetected;
+      if (seawallTriggerNow && committedWallFollowLeftSec <= 0) {
+        if (committedWallDir !== 0) {
+          // Pit Stop 54: Alternate parallel seawall sweep (right 12s <-> left 18s) if previous sweep hit dead end!
+          committedWallDir = -committedWallDir;
+          seawallSweepPhase = (seawallSweepPhase + 1) % 2;
+        } else if (Math.abs(uR - uL) >= 0.08) {
+          committedWallDir = (uR >= uL) ? 1 : -1;
+          seawallSweepPhase = (committedWallDir > 0) ? 0 : 1;
+        } else {
+          committedWallDir = (seawallSweepPhase % 2 === 0) ? 1 : -1;
+          seawallSweepPhase = (seawallSweepPhase + 1) % 2;
+        }
+        globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = seawallSweepPhase;
+        committedWallFollowLeftSec = (committedWallDir > 0) ? 12.0 : Math.max(18.0, p.seawallCommitSec);
         committedTurnLeftSec = 1.6;
         swimWallPinSec = 0;
+        swimMmStuckSec = 0;
       } else if (committedWallFollowLeftSec > 0) {
         committedWallFollowLeftSec = Math.max(0, committedWallFollowLeftSec - dt);
         if (committedTurnLeftSec > 0) committedTurnLeftSec = Math.max(0, committedTurnLeftSec - dt);
@@ -1379,10 +1480,10 @@
         rx = clamp(openBayShoreDir * 0.35, -0.42, 0.42);
         tag = "pos:swim_to_shore_bay_turn";
       } else if (huggingSeawall) {
-        if (uC < 0.35 || committedTurnLeftSec > 0) {
+        if (frontWallClose || committedTurnLeftSec > 0) {
           const dirUse = committedWallDir !== 0 ? committedWallDir : -nearWallSide;
           lx = clamp(dirUse * 0.75, -0.85, 0.85);
-          ly = -0.95;
+          ly = (pillarCenterSwim >= 0.72 || mmSeawallPin) ? -0.55 : -0.95;
           rx = clamp(dirUse * 0.36, -0.42, 0.42);
         } else if (committedWallFollowLeftSec > 0) {
           // Cleared vertical wall -> swim STRAIGHT (no open-water circles!) gently toward shoreline/ladder!

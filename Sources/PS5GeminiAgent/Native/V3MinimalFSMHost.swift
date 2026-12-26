@@ -15,6 +15,7 @@ public struct MinimalObs {
     public let engineRunning: Bool
     public let upperHoodLCR: [Double]
     public let rawFrameDiff: Double
+    public let minimapDiff: Double
     public let actConf: Double
     public let rawActConf: Double
     public let oodConf: Double
@@ -58,6 +59,7 @@ public struct MinimalObs {
         engineRunning: Bool,
         upperHoodLCR: [Double] = [0.85, 0.85, 0.85],
         rawFrameDiff: Double = 0.0,
+        minimapDiff: Double = 0.0,
         actConf: Double = 1.0,
         rawActConf: Double = 1.0,
         oodConf: Double = 1.0,
@@ -113,6 +115,7 @@ public struct MinimalObs {
         self.engineRunning = engineRunning
         self.upperHoodLCR = upperHoodLCR.map(safeFinite)
         self.rawFrameDiff = safeFinite(rawFrameDiff)
+        self.minimapDiff = minimapDiff.isFinite ? max(0.0, min(100.0, minimapDiff)) : 0.0
         self.actConf = safeFinite(actConf)
         self.rawActConf = safeFinite(rawActConf)
         self.oodConf = safeFinite(oodConf)
@@ -358,7 +361,7 @@ public final class V3MinimalFSMHost {
     const __ctx = {
       obs: {
         s1: "unknown", motion: 0, zDelta: 1, dt: 1/60, engineRunning: false,
-        upperHoodLCR: [0.85, 0.85, 0.85], rawFrameDiff: 0,
+        upperHoodLCR: [0.85, 0.85, 0.85], rawFrameDiff: 0, minimapDiff: 0,
         actConf: 1, rawActConf: 1, oodConf: 1, rawNeuralRiskProb: 0,
         egoSpeed: 0, closingRateC: 0, depthCue6: [0, 0, 0, 0, 0, 0],
         flowMagMean: 0, modelVersion: "", qteCls: 0,
@@ -737,6 +740,7 @@ public final class V3MinimalFSMHost {
             "engineRunning": obs.engineRunning,
             "upperHoodLCR": obs.upperHoodLCR.map(safeFinite),
             "rawFrameDiff": safeFinite(obs.rawFrameDiff),
+            "minimapDiff": max(0.0, min(100.0, safeFinite(obs.minimapDiff))),
             "actConf": safeFinite(obs.actConf),
             "rawActConf": safeFinite(obs.rawActConf),
             "oodConf": safeFinite(obs.oodConf),

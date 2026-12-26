@@ -807,6 +807,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 ]
                 resp["corridorDepth9"] = out.s1.corridorDepth9.map { ($0 * 1000.0).rounded() / 1000.0 }
                 resp["corridorRoad9"] = out.s1.corridorRoad9.map { ($0 * 1000.0).rounded() / 1000.0 }
+                resp["poleProx9"] = out.s1.poleProx9.map { ($0 * 1000.0).rounded() / 1000.0 }
+                resp["pillarCenterProx"] = (out.s1.pillarCenterProx * 1000.0).rounded() / 1000.0
+                resp["minimapDiff"] = (out.s1.minimapDiff * 1000.0).rounded() / 1000.0
                 resp["roadCenterX"] = (out.s1.roadCenterX * 1000.0).rounded() / 1000.0
                 resp["hasRoad"] = out.s1.hasRoad
                 let data = (try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)

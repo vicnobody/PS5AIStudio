@@ -465,6 +465,210 @@ public struct V3RetiredRuleEngineFacade: Sendable {
     }
 }
 
+/// Traffic-immune pure-CPU bottom-left minimap pixel odometer (`< 0.005 ms` CPU, 0% Metal GPU):
+/// Samples a `32×18` (`576`-pixel) luminance grid inside the bottom-left minimap ROI (`x in [0.03..0.21], y in [0.78..0.94]`),
+/// matching `epoch_scoreboard_runner.py`'s `MinimapOdometer`.
+/// Exposes `max(rolling05sMaxNonZeroAdjDiff, anchor05sL1Diff)` so:
+///   1) 30fps-in-54Hz duplicate ticks NEVER alias `minimapDiff` to `0.0` while driving,
+///   2) Slow creeping integrates cleanly over `0.5s`,
+///   3) Shimmering ocean waves, passing street traffic, and tire smoke outside the minimap yield `0.0`,
+///   4) Wedged/parked vehicles drop cleanly to `< 0.5` within `0.55s` of stopping!
+public struct V3MinimapOdometer: Sendable {
+    public static let gridW: Int = 32
+    public static let gridH: Int = 18
+    public static let gridCount: Int = 32 * 18
+    public static let roiX0: Double = 0.03
+    public static let roiY0: Double = 0.78
+    public static let roiX1: Double = 0.21
+    public static let roiY1: Double = 0.94
+
+    private var prevGrid = [Float](repeating: 0, count: 32 * 18)
+    private var curGrid = [Float](repeating: 0, count: 32 * 18)
+    private var hasPrev: Bool = false
+    private var lastTs: TimeInterval = 0.0
+    private var nonzeroWindow: [(ts: TimeInterval, diff: Double)] = []
+    private var anchorRing: [(ts: TimeInterval, grid: [Float])] = []
+    public private(set) var latestDiff: Double = 0.0
+
+    public init() {}
+
+    public mutating func reset() {
+        hasPrev = false
+        lastTs = 0.0
+        nonzeroWindow.removeAll(keepingCapacity: true)
+        anchorRing.removeAll(keepingCapacity: true)
+        latestDiff = 0.0
+    }
+
+    public mutating func updateFromBGRA(
+        _ bgra: [UInt8],
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        nowTs: TimeInterval
+    ) -> Double {
+        guard width >= 32, height >= 32, bytesPerRow >= width * 4, bgra.count >= bytesPerRow * height else {
+            return latestDiff
+        }
+        let x0 = max(0, min(width - 2, Int((Double(width) * Self.roiX0).rounded())))
+        let y0 = max(0, min(height - 2, Int((Double(height) * Self.roiY0).rounded())))
+        let x1 = max(x0 + 2, min(width, Int((Double(width) * Self.roiX1).rounded())))
+        let y1 = max(y0 + 2, min(height, Int((Double(height) * Self.roiY1).rounded())))
+        let spanW = x1 - x0
+        let spanH = y1 - y0
+        bgra.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            var idx = 0
+            for gy in 0..<Self.gridH {
+                let py = y0 + (gy * spanH) / Self.gridH
+                let rowOff = py * bytesPerRow
+                for gx in 0..<Self.gridW {
+                    let px = x0 + (gx * spanW) / Self.gridW
+                    let off = rowOff + px * 4
+                    let b = Float(ptr[off])
+                    let g = Float(ptr[off + 1])
+                    let r = Float(ptr[off + 2])
+                    curGrid[idx] = 0.299 * r + 0.587 * g + 0.114 * b
+                    idx &+= 1
+                }
+            }
+        }
+        return finishStep(nowTs: nowTs)
+    }
+
+    public mutating func updateFromPixelBuffer(_ pixelBuffer: CVPixelBuffer?, nowTs: TimeInterval) -> Double {
+        guard let pb = pixelBuffer else { return latestDiff }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let width = CVPixelBufferGetWidth(pb)
+        let height = CVPixelBufferGetHeight(pb)
+        guard width >= 32, height >= 32 else { return latestDiff }
+        let x0 = max(0, min(width - 2, Int((Double(width) * Self.roiX0).rounded())))
+        let y0 = max(0, min(height - 2, Int((Double(height) * Self.roiY0).rounded())))
+        let x1 = max(x0 + 2, min(width, Int((Double(width) * Self.roiX1).rounded())))
+        let y1 = max(y0 + 2, min(height, Int((Double(height) * Self.roiY1).rounded())))
+        let spanW = x1 - x0
+        let spanH = y1 - y0
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+
+        switch fmt {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return latestDiff }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rOff = (fmt == kCVPixelFormatType_32BGRA) ? 2 : ((fmt == kCVPixelFormatType_32ARGB) ? 1 : 0)
+            let gOff = (fmt == kCVPixelFormatType_32BGRA) ? 1 : ((fmt == kCVPixelFormatType_32ARGB) ? 2 : 1)
+            let bOff = (fmt == kCVPixelFormatType_32BGRA) ? 0 : ((fmt == kCVPixelFormatType_32ARGB) ? 3 : 2)
+            var idx = 0
+            for gy in 0..<Self.gridH {
+                let py = y0 + (gy * spanH) / Self.gridH
+                let rowOff = py * bpr
+                for gx in 0..<Self.gridW {
+                    let px = x0 + (gx * spanW) / Self.gridW
+                    let off = rowOff + px * 4
+                    curGrid[idx] = 0.299 * Float(ptr[off + rOff]) + 0.587 * Float(ptr[off + gOff]) + 0.114 * Float(ptr[off + bOff])
+                    idx &+= 1
+                }
+            }
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+             kCVPixelFormatType_420YpCbCr8Planar,
+             kCVPixelFormatType_420YpCbCr8PlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pb) >= 1,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return latestDiff }
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            var idx = 0
+            for gy in 0..<Self.gridH {
+                let py = y0 + (gy * spanH) / Self.gridH
+                let rowOff = py * bprY
+                for gx in 0..<Self.gridW {
+                    let px = x0 + (gx * spanW) / Self.gridW
+                    curGrid[idx] = Float(yPtr[rowOff + px])
+                    idx &+= 1
+                }
+            }
+        default:
+            return latestDiff
+        }
+        return finishStep(nowTs: nowTs)
+    }
+
+    private mutating func finishStep(nowTs: TimeInterval) -> Double {
+        let ts = nowTs.isFinite ? nowTs : (lastTs + 0.0167)
+        if hasPrev && ts < lastTs - 1.0 {
+            reset()
+        }
+        lastTs = ts
+
+        var adjDiff = 0.0
+        if hasPrev {
+            var sum: Float = 0
+            for i in 0..<Self.gridCount {
+                sum += abs(curGrid[i] - prevGrid[i])
+            }
+            adjDiff = Double(sum) / Double(Self.gridCount)
+        }
+        for i in 0..<Self.gridCount {
+            prevGrid[i] = curGrid[i]
+        }
+
+        // 1. Rolling 0.50s max of non-duplicate adjacent frame L1 diffs (30fps-in-54Hz duplicate immune!)
+        let windowCutoff = ts - 0.50
+        if !nonzeroWindow.isEmpty {
+            nonzeroWindow.removeAll { $0.ts < windowCutoff }
+        }
+        if hasPrev && adjDiff >= 0.05 {
+            nonzeroWindow.append((ts: ts, diff: adjDiff))
+            if nonzeroWindow.count > 64 {
+                nonzeroWindow.removeFirst(nonzeroWindow.count - 64)
+            }
+        }
+        var rollingMax05s = 0.0
+        for item in nonzeroWindow where item.diff > rollingMax05s {
+            rollingMax05s = item.diff
+        }
+
+        // 2. Rolling 0.50s temporal anchor L1 diff (matches Python MinimapOdometer scale & catches slow creeping!)
+        var anchorDiff05s = 0.0
+        if !anchorRing.isEmpty {
+            var bestIdx: Int? = nil
+            var bestErr = Double.greatestFiniteMagnitude
+            for (idx, snap) in anchorRing.enumerated() {
+                let age = ts - snap.ts
+                if age >= 0.40 && age <= 0.90 {
+                    let err = abs(age - 0.55)
+                    if err < bestErr {
+                        bestErr = err
+                        bestIdx = idx
+                    }
+                }
+            }
+            if let bi = bestIdx {
+                let ref = anchorRing[bi].grid
+                var sum: Float = 0
+                for i in 0..<Self.gridCount {
+                    sum += abs(curGrid[i] - ref[i])
+                }
+                anchorDiff05s = Double(sum) / Double(Self.gridCount)
+            }
+        }
+        if anchorRing.isEmpty || (ts - anchorRing[anchorRing.count - 1].ts) >= 0.25 {
+            anchorRing.append((ts: ts, grid: curGrid))
+            let anchorCutoff = ts - 1.25
+            anchorRing.removeAll { $0.ts < anchorCutoff }
+            if anchorRing.count > 8 {
+                anchorRing.removeFirst(anchorRing.count - 8)
+            }
+        }
+
+        hasPrev = true
+        let combined = max(rollingMax05s, anchorDiff05s)
+        latestDiff = combined.isFinite ? max(0.0, min(100.0, combined)) : 0.0
+        return latestDiff
+    }
+}
+
 /// Complete S1 perception snapshot from `VisionV2_2_ConvNeXtFemto.mlmodelc` (288x512 RGB FP16 on M4 ANE).
 public struct V3S1Perception: Codable, Equatable, Sendable {
     public static let semClassNames8: [String] = [
@@ -505,6 +709,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let minimapNav: V3MinimapNavSnapshot
     /// Raw 64x36 center-crop per-frame luminance diff (useful for `rawFrameDiff > 35.0` crash-cam cut detection).
     public let rawFrameDiff: Double
+    /// Traffic-immune bottom-left minimap pixel odometer (`32×18` L1 diff, rolling 0.5s max-of-nonzero + 0.5s anchor; 30fps-in-54Hz duplicate immune).
+    public let minimapDiff: Double
     /// Semantic segmentation road center X in [-1, 1] (-1 = far left, 0 = center, +1 = far right).
     public let roadCenterX: Double
     public let hasRoad: Bool
@@ -552,6 +758,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         minimapGpsConf: Double = 0.0,
         minimapNav: V3MinimapNavSnapshot = .empty,
         rawFrameDiff: Double = 0.0,
+        minimapDiff: Double = 0.0,
         roadCenterX: Double,
         hasRoad: Bool,
         roadFrac: Double,
@@ -589,6 +796,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.minimapGpsConf = minimapGpsConf.isFinite ? max(0.0, min(1.0, minimapGpsConf)) : 0.0
         self.minimapNav = minimapNav
         self.rawFrameDiff = rawFrameDiff
+        self.minimapDiff = minimapDiff.isFinite ? max(0.0, min(100.0, minimapDiff)) : 0.0
         self.roadCenterX = roadCenterX
         self.hasRoad = hasRoad
         self.roadFrac = roadFrac
@@ -2472,6 +2680,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var hasPrevGray: Bool = false
     private var prevMotionTs: TimeInterval = 0.0
     private var motionEma: Double = 0.0
+    private var minimapOdometer = V3MinimapOdometer()
 
     // Preallocated reusable CoreML Float16 input buffers (eliminates ~1.5 MB/frame heap allocation!)
     private var cachedImgArray: MLMultiArray? = nil
@@ -2865,6 +3074,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             hasPrevGray = false
             prevMotionTs = 0.0
             motionEma = 0.0
+            minimapOdometer.reset()
             lastProcessedFrameKey = 0
             hasProcessedFrameKey = false
             inferTimestamps.removeAll(keepingCapacity: true)
@@ -3235,6 +3445,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "gpsUturnNeeded": out.s1.minimapNav.gpsUturnNeeded,
             "navSteerAux": out.s1.navSteerAux.isFinite ? (out.s1.navSteerAux * 1000.0).rounded() / 1000.0 : 0.0,
             "rawFrameDiff": out.s1.rawFrameDiff,
+            "minimapDiff": out.s1.minimapDiff.isFinite ? (out.s1.minimapDiff * 1000.0).rounded() / 1000.0 : 0.0,
             "roadCenterX": out.s1.roadCenterX,
             "roadFrac": out.s1.roadFrac,
             "vehFrac": out.s1.vehFrac,
@@ -3368,8 +3579,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let tStart = CFAbsoluteTimeGetCurrent()
 
-        // 1. Preprocess CVPixelBuffer -> 288x512 RGB FP16 [1,3,288,512] + dt-normalized Motion EMA + Bottom-Right HUD Prompt Frac + Raw Frame Diff
-        guard let (imgArray, isDup, curMotionEma, brPromptFrac, rawFrameDiffNow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
+        // 1. Preprocess CVPixelBuffer -> 288x512 RGB FP16 [1,3,288,512] + dt-normalized Motion EMA + Bottom-Right HUD Prompt Frac + Raw Frame Diff + Minimap Odometer
+        guard let (imgArray, isDup, curMotionEma, brPromptFrac, rawFrameDiffNow, minimapDiffNow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
             return .empty
         }
 
@@ -3402,6 +3613,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             visOut: visOut,
             motionEma: curMotionEma,
             rawFrameDiff: rawFrameDiffNow,
+            minimapDiff: minimapDiffNow,
             isDup: isDup,
             visionMs: visionMs,
             bottomRightPromptBrightFrac: brPromptFrac,
@@ -3768,7 +3980,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let models: (MLModel?, MLModel?) = lock.withLock { (visionModel, worldModel) }
         guard let vis = models.0, let wm = models.1 else { return latestOutput }
         let t0 = CFAbsoluteTimeGetCurrent()
-        guard let (imgArray, isDup, curMotion, brPromptFrac, rawDiffShadow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
+        guard let (imgArray, isDup, curMotion, brPromptFrac, rawDiffShadow, minimapDiffShadow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
               let visIn = try? MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(multiArray: imgArray)]),
               let visOut = try? vis.prediction(from: visIn),
               let zArr = visOut.featureValue(for: "z_wm")?.multiArrayValue else {
@@ -3785,6 +3997,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             visOut: visOut,
             motionEma: curMotion,
             rawFrameDiff: rawDiffShadow,
+            minimapDiff: minimapDiffShadow,
             isDup: isDup,
             visionMs: visionMs,
             bottomRightPromptBrightFrac: brPromptFrac,
@@ -3910,7 +4123,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     // MARK: - Preprocessing (CVPixelBuffer -> [1, 3, 288, 512] FP16 RGB in [0, 1])
 
-    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double, Double)? {
+    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double, Double, Double)? {
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 1, srcH > 1 else { return nil }
@@ -4012,6 +4225,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
             let brPromptFrac = brTotal > 0 ? Double(brWhite) / Double(brTotal) : 0.0
 
+            // Traffic-immune bottom-left minimap pixel odometer (< 0.005 ms CPU straight from L1-cached 512x288 BGRA)
+            let minimapDiffNow = minimapOdometer.updateFromBGRA(
+                bgraScratch,
+                width: Self.imgW,
+                height: Self.imgH,
+                bytesPerRow: Self.imgW * 4,
+                nowTs: nowTs
+            )
+
             // Reusable preallocated [1,3,288,512] FP16 buffer + L1-cached UInt8->Float16 LUT (~0.12ms CPU, 0% GPU!)
             let arr: MLMultiArray
             if let existing = cachedImgArray {
@@ -4038,7 +4260,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                 }
             }
-            return (arr, isDup, motionEma, brPromptFrac, meanDiff)
+            return (arr, isDup, motionEma, brPromptFrac, meanDiff, minimapDiffNow)
         }
     }
 
@@ -4048,6 +4270,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         visOut: MLFeatureProvider,
         motionEma: Double,
         rawFrameDiff: Double = 0.0,
+        minimapDiff: Double = 0.0,
         isDup: Bool,
         visionMs: Double,
         bottomRightPromptBrightFrac: Double,
@@ -4213,6 +4436,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapGpsConf: minimapGpsConf,
             minimapNav: minimapNav,
             rawFrameDiff: rawFrameDiff,
+            minimapDiff: minimapDiff,
             roadCenterX: semStats.roadCx,
             hasRoad: semStats.hasRoad,
             roadFrac: semStats.roadFrac,

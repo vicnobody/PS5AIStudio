@@ -9346,6 +9346,243 @@ test("Pit Stop 51 (#690 Epoch 51 c05/c06 40s unignited 0.25mi white sedan): Dead
   assert.ok(spinProbeTicks >= 1 && spinProbeTicks <= 6, `running car chase-cam spin (motion=25) must abort pos:blind_hotwire_probe in <=0.4s, got ${spinProbeTicks} ticks`);
 });
 
+test("Pit Stop 52 (#694 Epoch 52 c06 sinking Ferrari & 40s evade_police_drive on_foot trap): (a) Sinking car in water fires K6-clean △ pos:sinking_car_bailout_tri & exits interrupt_in_water even with active GPS, (b) >=2.0s of s1=on_foot inside evade_police_sf immediately drops evade_police_drive into evade_police_sprint despite stale gpsDetected=true, (c) set_paynspray_waypoint brakes 0.4s before opening Map when egoSpeed>0.28", () => {
+  // (a) Wanted sinking Ferrari (`s1=in_water`, `maxRoad9=0.0`, stale `minimapGpsConf=0.80`) -> △ bailout + interrupt_in_water!
+  const hostSink = createHost({ matcher: () => 0.0 });
+  hostSink.start("evade_police_sf", { maxDurationSec: 10.0, causalVehicleLatch: true });
+  let sawBailTri = false;
+  let sinkRes = null;
+  for (let i = 0; i < 40; i++) {
+    const step = hostSink.tick(makeObs({
+      dt: 0.10,
+      s1: i < 2 ? "in_vehicle" : "in_water",
+      s1ActiveStates: i < 2 ? ["is_in_vehicle", "is_wanted"] : ["is_in_water", "is_wanted"],
+      isWanted: true,
+      minimapGpsConf: 0.80,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      roadFrac: 0.0,
+    }));
+    if (step.done) { sinkRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `sinking car bailout tick ${i} must have 0 K6 masked inputs!`);
+    if (step.action.tag === "pos:sinking_car_bailout_tri") {
+      sawBailTri = true;
+      assert.equal(step.flags.actionMaskStage, "door_prompt_triangle");
+      assert.deepEqual(Array.from(step.action.buttons), ["triangle"]);
+    }
+  }
+  assert.ok(sawBailTri, "sinking wanted car in water must press K6-clean triangle (pos:sinking_car_bailout_tri)!");
+  assert.ok(sinkRes && sinkRes.reason === "interrupt_in_water" && sinkRes.bailedSinkingCar === true, `must exit interrupt_in_water with bailedSinkingCar=true, got ${JSON.stringify(sinkRes)}`);
+
+  // (b) Ejected onto `s1=on_foot` while stale `minimapGpsConf=0.85` persists: MUST exit evade_police_drive into evade_police_sprint at >=2.0s!
+  const hostEject = createHost({ matcher: () => 0.0 });
+  hostEject.start("evade_police_sf", { maxDurationSec: 10.0, causalVehicleLatch: true });
+  let firstSprintTick = -1;
+  for (let i = 0; i < 35; i++) {
+    const step = hostEject.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      s1ActiveStates: ["is_on_foot", "is_wanted"],
+      isWanted: true,
+      gpsDetected: true,
+      minimapGpsConf: 0.85,
+      corridorRoad9: [0.1, 0.3, 0.5, 0.7, 0.8, 0.7, 0.5, 0.3, 0.1],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:evade_police_sprint") { firstSprintTick = i; break; }
+  }
+  assert.ok(firstSprintTick >= 18 && firstSprintTick <= 24, `>=2.0s of s1=on_foot must drop evade_police_drive into evade_police_sprint even with stale GPS, got tick=${firstSprintTick}`);
+
+  // (c) Fix #2: set_paynspray_waypoint brakes 0.4s (`pos:pre_map_speed_brake`) before pressing `options` when egoSpeed>0.28!
+  const hostMapBrk = createHost({ matcher: () => 0.0 });
+  hostMapBrk.start("set_paynspray_waypoint", { useMenuVisualAtlas: false });
+  const firstStepBrk = hostMapBrk.tick(makeObs({ dt: 0.10, s1: "in_vehicle", egoSpeed: 0.38, minimapGpsConf: 0.0 }));
+  assert.equal(firstStepBrk.flags.lastMaskedInputs.length, 0);
+  assert.equal(firstStepBrk.action.tag, "pos:pre_map_speed_brake");
+  assert.ok(firstStepBrk.action.l2 >= 0.40 && firstStepBrk.action.r2 === 0 && firstStepBrk.action.lx === 0);
+});
+
+test("Pit Stop 53 (#698 Epoch 53 c07/c08 70s sideways-wedged box truck): (a) Pre-Stage-3 flowMagMean<0.015 + stuckProb>=0.40 + frozen heading triggers ego_stuck_rev at 7.0s even with low r2=0.13 & passing traffic motion=8.8/egoSpeed=0.18, (b) Stage-3 Swift obs.minimapDiff<1.2 triggers ego_stuck_rev at 6.0s and executes K6-clean △ pos:abandon_stubborn_car_exit after 2 failed unstuck attempts", () => {
+  // (a) Pre-Stage-3: `obs.minimapDiff` omitted, `flowMagMean=0.0037`, `stuckProb=0.54`, `arrowHeadingDeg=90.0`,
+  //     water shimmer + passing bridge cars give `motion=8.8`, `egoSpeed=0.18`, risk clamps `r2~0.13`:
+  const hostFlow = createHost({ matcher: () => 0.0 });
+  hostFlow.start("opt_a_toggle_shield", { durationSec: 15.0, engineRunning: true, causalVehicleLatch: true });
+  let flowRevTick = -1;
+  for (let i = 0; i < 90; i++) {
+    const step = hostFlow.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.18,
+      motion: 8.8,
+      rawFrameDiff: 6.5,
+      rawNeuralRiskProb: 0.45, // clamps r2 to ~0.12 (still >= 0.10!)
+      flowMagMean: 0.0037,
+      stuckProb: 0.54,
+      arrowHeadingDeg: 90.0 + (i % 2) * 1.2, // < 4° jitter
+      minimapGpsConf: 0.85,
+      minimapNavSteer: 0.0,
+      upperHoodLCR: [0.85, 0.88, 0.87],
+      corridorDepth9: [0.80, 0.85, 0.88, 0.88, 0.88, 0.88, 0.85, 0.82, 0.80],
+      corridorRoad9:  [0.20, 0.50, 0.70, 0.85, 0.85, 0.85, 0.70, 0.50, 0.20],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") { flowRevTick = i; break; }
+  }
+  assert.ok(flowRevTick >= 68 && flowRevTick <= 74, `flowMagMean<0.015 + stuckProb>=0.40 must trigger pos:ego_stuck_rev at ~7.0s despite low r2=0.12 & motion=8.8, got tick=${flowRevTick}`);
+
+  // (b) Stage-3 Native Swift `obs.minimapDiff=0.4 < 1.2`: fires 2 unstuck reverses at 6.0s each, then on 3rd 6.0s zero-disp window
+  //     executes K6-clean △ `pos:abandon_stubborn_car_exit` and returns `vehicle_wedged_abandoned`!
+  const hostMm = createHost({ matcher: () => 0.0 });
+  hostMm.start("opt_a_toggle_shield", {
+    durationSec: 40.0,
+    engineRunning: true,
+    causalVehicleLatch: true,
+    egoUnstuckSec: 1.0,
+    egoUnstuckCooldownSec: 0.5,
+  });
+  let revEvents = 0;
+  let prevWasRev = false;
+  let sawAbandonTri = false;
+  let abandonRes = null;
+  for (let i = 0; i < 320; i++) {
+    const step = hostMm.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.18,
+      motion: 7.5,
+      rawFrameDiff: 5.0,
+      minimapDiff: 0.4,
+      minimapGpsConf: 0.85,
+      minimapNavSteer: 0.0,
+      upperHoodLCR: [0.85, 0.88, 0.87],
+      corridorDepth9: [0.80, 0.85, 0.88, 0.88, 0.88, 0.88, 0.85, 0.82, 0.80],
+      corridorRoad9:  [0.20, 0.50, 0.70, 0.85, 0.85, 0.85, 0.70, 0.50, 0.20],
+    }));
+    if (step.done) { abandonRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `wedged abandon tick ${i} must have 0 K6 masked inputs!`);
+    const isRev = step.action.tag === "pos:ego_stuck_rev";
+    if (isRev && !prevWasRev) revEvents++;
+    prevWasRev = isRev;
+    if (step.action.tag === "pos:abandon_stubborn_car_exit") {
+      sawAbandonTri = true;
+      assert.equal(step.flags.actionMaskStage, "door_prompt_triangle");
+      assert.deepEqual(Array.from(step.action.buttons), ["triangle"]);
+    }
+  }
+  assert.ok(revEvents >= 2, `must try >=2 ego_stuck_rev unstucks before abandoning, got ${revEvents}`);
+  assert.ok(sawAbandonTri && abandonRes && abandonRes.reason === "vehicle_wedged_abandoned", `must fire K6-clean △ abandon after 2 failed zero-disp reverses, got res=${JSON.stringify(abandonRes)}`);
+
+  // (c) Epoch 54 Mid-Run Hotfix #1 (live_t2m.jpg passenger seat `換座位 ⇨` behind palm fronds):
+  //     Even when palm fronds keep `stuckProb=0.25 < 0.40`, `flowMagMean=0.004 < 0.012 && egoSpeed=0.07 < 0.12`
+  //     triggers K6-clean `dpad_left` + `dpad_right` (`pos:blind_switch_seat_probe`, `stage: "switch_seat"`) at 7.0s!
+  const hostSeat = createHost({ matcher: () => 0.0 });
+  hostSeat.start("opt_a_toggle_shield", { durationSec: 15.0, engineRunning: true, causalVehicleLatch: true });
+  let sawSeatLeft = false;
+  let sawSeatRight = false;
+  for (let i = 0; i < 85; i++) {
+    const step = hostSeat.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      engineRunning: true,
+      egoSpeed: 0.07,
+      motion: 3.5,
+      rawFrameDiff: 0.18,
+      flowMagMean: 0.004,
+      stuckProb: 0.25,
+      minimapGpsConf: 0.90,
+      minimapNavSteer: -0.95,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `blind_switch_seat_probe tick ${i} must have 0 K6 masked inputs!`);
+    if (step.action.tag === "pos:blind_switch_seat_probe") {
+      assert.equal(step.flags.actionMaskStage, "switch_seat");
+      if (step.action.buttons.includes("dpad_left")) sawSeatLeft = true;
+      if (step.action.buttons.includes("dpad_right")) sawSeatRight = true;
+    }
+  }
+  assert.ok(sawSeatLeft && sawSeatRight, "un-moved zero-flow vehicle (flowMagMean=0.004, egoSpeed=0.07, stuckProb=0.25) must tap K6-clean dpad_left + dpad_right (pos:blind_switch_seat_probe)!");
+});
+
+test("Pit Stop 54 (#703 ep54_pitwall/live_t6m30s.jpg): (a) canal seawall swim_day=0.8093 passes lowered 0.78 dry-road ceiling while 0.74 stays vetoed, (b) Stage-3 minimapDiff<2.0 + pillarCenterProx>=0.72 triggers parallel seawall sweep alternating right 12s -> left 18s with 1.2s K6-clean square ladder taps, (c) live Stage-3 minimapDiff<1.2 fires blind_switch_seat_probe at 6.0s", () => {
+  // (a) Canal concrete seawall (`roadFrac=0.34`, `swim_day=0.8093`) passes `0.78` ceiling; dry road `0.74` vetoed
+  const canalCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.8093 : 0.03);
+  const hostCv = createHost({ matcher: canalCv });
+  const S = hostCv.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  assert.equal(S.isInWaterNow(makeObs({ s1: "on_foot", vehFrac: 0.0, roadFrac: 0.34, corridorRoad9: [0.34, 0.34, 0.34, 0.34, 0.34, 0.34, 0.34, 0.34, 0.34] }), { cv: { match: canalCv } }), true, "canal seawall swim_day=0.8093 must pass 0.78 ceiling!");
+
+  // (b) Stage-3 `minimapDiff=0.4` + `pillarCenterProx=0.80` -> parallel sweep right (+0.75, 12s) then flips left (-0.75) + 1.2s K6-clean `square` ladder grab!
+  const hostSea = createHost({ matcher: canalCv });
+  hostSea.start("swim_to_shore_sf", { maxDurationSec: 20.0 });
+  let sawRightSweep = false;
+  let sawLeftSweepAfter12s = false;
+  let squareTapCount = 0;
+  let prevWasSq = false;
+  for (let i = 0; i < 165; i++) {
+    const step = hostSea.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 2.8,
+      egoSpeed: 0.16,
+      minimapDiff: 0.4,
+      pillarCenterProx: 0.80,
+      upperHoodLCR: [0.60, 0.58, 0.60],
+      corridorDepth9: [0.60, 0.60, 0.60, 0.58, 0.58, 0.58, 0.60, 0.60, 0.60],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `Pit 54 seawall tick ${i} must have 0 K6 masked inputs!`);
+    const isSq = step.action.tag === "pos:swim_to_shore_climb_square";
+    if (isSq && !prevWasSq) {
+      squareTapCount++;
+      assert.equal(step.flags.actionMaskStage, "qte_mash_square");
+      assert.deepEqual(Array.from(step.action.buttons), ["square"]);
+    }
+    prevWasSq = isSq;
+    if (step.action.tag === "pos:swim_to_shore_wall_follow") {
+      if (i < 115 && step.action.lx === 0.75) sawRightSweep = true;
+      if (i >= 120 && step.action.lx === -0.75) sawLeftSweepAfter12s = true;
+    }
+  }
+  assert.ok(sawRightSweep, "seawall pin must sweep RIGHT (+0.75) first for 12s!");
+  assert.ok(sawLeftSweepAfter12s, "after 12s right sweep without ladder, must flip LEFT (-0.75) for 18s!");
+  assert.ok(squareTapCount >= 10, `must pulse K6-clean square every ~1.2s during seawall sweep (>=10 taps in 16.5s), got ${squareTapCount}`);
+
+  // (c) Live Stage-3 `obs.minimapDiff=0.5 < 1.2` fires K6-clean `pos:blind_switch_seat_probe` at 6.0s on never-displaced car!
+  const hostMmSeat = createHost({ matcher: () => 0.0 });
+  hostMmSeat.start("opt_a_toggle_shield", { durationSec: 12.0, engineRunning: true, causalVehicleLatch: true });
+  let sawMmSeatProbe = false;
+  for (let i = 0; i < 72; i++) {
+    const step = hostMmSeat.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      s1ActiveStates: ["is_in_vehicle"],
+      engineRunning: true,
+      egoSpeed: 0.15,
+      motion: 5.0,
+      minimapDiff: 0.5,
+      minimapGpsConf: 0.85,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:blind_switch_seat_probe") {
+      sawMmSeatProbe = true;
+      assert.equal(step.flags.actionMaskStage, "switch_seat");
+      break;
+    }
+  }
+  assert.ok(sawMmSeatProbe, "Stage-3 minimapDiff=0.5 < 1.2 must fire pos:blind_switch_seat_probe at 6.0s on never-displaced vehicle!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

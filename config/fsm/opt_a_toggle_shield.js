@@ -381,6 +381,11 @@
     let blindHotwireDeadSec = 0;
     let blindHotwireCooldownSec = 0;
     let blindHotwireAttempts = 0;
+    let zeroDispWedgedSec = 0;
+    let zeroDispUnstuckFails = 0;
+    let zeroDispMoveConfirmSec = 0;
+    let everDisplacedInSlice = false;
+    let wedgedHeadingAnchor = null;
     let sidePinAnchor = null;
     let sidePinFrozenSec = 0;
     let unstuckPulloutLeftSec = 0;
@@ -2303,9 +2308,139 @@
         blindHotwireDeadSec = 0;
       }
 
-      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin) {
+      // Pit Stop 53 (#698 Epoch 53 c07/c08 70s sideways-wedged box truck on bridge pier):
+      // Water shimmer + passing bridge traffic fooled `motion` (2.2..11.1) & `egoSpeed` (0.17..0.18), while risk clamping
+      // lowered `act.r2` to `0.132`. Detect true zero-displacement wedged vehicles at `act.r2 >= 0.10`:
+      //   - Native Stage-3 Swift `obs.minimapDiff` (`< 1.2` for >= 6.0s), OR
+      //   - Pre-Stage-3 optical flow + stuckProb + frozen arrow heading (`flowMagMean < 0.015 && stuckProb >= 0.40 && hdgDelta < 4°` for >= 7.0s).
+      // Triggers `ego_stuck_rev` (L2=0.85), and if >= 2 consecutive unstuck attempts still show zero progress,
+      // executes K6-clean △ exit (`pos:abandon_stubborn_car_exit`) so Jason leaves a tipped/wedged vehicle cleanly!
+      const hasMmDiffWedged = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmDiffWedged = hasMmDiffWedged ? Number(obs.minimapDiff) : 99.0;
+      const hasFlowWedged = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowMagWedged = hasFlowWedged ? Number(obs.flowMagMean) : 99.0;
+      const stuckProbWedged = Math.max(Number(obs.stuckProb) || 0, Number(obs.visionStuckProb) || 0);
+      const rawHeadingWedged = (obs.minimapNav && obs.minimapNav.arrowHeadingDeg !== undefined && Number.isFinite(Number(obs.minimapNav.arrowHeadingDeg)))
+        ? Number(obs.minimapNav.arrowHeadingDeg)
+        : ((obs.arrowHeadingDeg !== undefined && obs.arrowHeadingDeg !== null && Number.isFinite(Number(obs.arrowHeadingDeg)))
+          ? Number(obs.arrowHeadingDeg)
+          : null);
+      let hdgDeltaWedged = 0.0;
+      if (rawHeadingWedged !== null) {
+        if (wedgedHeadingAnchor === null) {
+          wedgedHeadingAnchor = rawHeadingWedged;
+        } else {
+          let diffDeg = Math.abs(rawHeadingWedged - wedgedHeadingAnchor) % 360.0;
+          if (diffDeg > 180.0) diffDeg = 360.0 - diffDeg;
+          hdgDeltaWedged = diffDeg;
+        }
+      }
+      const genuineDispMoved = (hasMmDiffWedged && mmDiffWedged >= 2.2) ||
+        (!hasMmDiffWedged && hasFlowWedged && flowMagWedged >= 0.035 && stuckProbWedged < 0.30);
+      if (genuineDispMoved) {
+        everDisplacedInSlice = true;
+        zeroDispWedgedSec = 0;
+        wedgedHeadingAnchor = rawHeadingWedged;
+        zeroDispMoveConfirmSec += dt;
+        if (zeroDispMoveConfirmSec >= 2.0) {
+          zeroDispUnstuckFails = 0;
+        }
+      } else {
+        zeroDispMoveConfirmSec = 0;
+      }
+      const cmdForwardLowGate = (act.r2 >= 0.10 && act.l2 < 0.20);
+      const mmWedgedCond = Boolean(
+        hasMmDiffWedged && mmDiffWedged < 1.2 &&
+        inDrivingContext && !suppressGarageBayReverse && !k3EngineOff &&
+        (cmdForwardLowGate || isActiveReverseNow)
+      );
+      const severeZeroFlowPin = (flowMagWedged < 0.012 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.12));
+      const flowWedgedCond = Boolean(
+        !hasMmDiffWedged && hasFlowWedged &&
+        ((flowMagWedged < 0.015 && stuckProbWedged >= 0.40) || severeZeroFlowPin) &&
+        (rawHeadingWedged === null || hdgDeltaWedged < 4.0) &&
+        inDrivingContext && !suppressGarageBayReverse && !k3EngineOff &&
+        (cmdForwardLowGate || isActiveReverseNow)
+      );
+      let triggeredZeroDispWedged = false;
+      if (mmWedgedCond || flowWedgedCond) {
+        zeroDispWedgedSec += dt;
+        const needWedgedSec = mmWedgedCond ? 6.0 : 7.0;
+        if ((zeroDispWedgedSec + 1e-6) >= needWedgedSec && !isActiveReverseNow) {
+          zeroDispWedgedSec = 0;
+          wedgedHeadingAnchor = rawHeadingWedged;
+          if (zeroDispUnstuckFails === 0 && !everDisplacedInSlice && obs.s1 === "in_vehicle") {
+            // Epoch 54 Mid-Run Hotfix #1 (live_t2m.jpg passenger seat `換座位 ⇨` behind palm fronds):
+            // Before reversing/abandoning a never-displaced vehicle, tap K6-clean dpad_right + dpad_left (`stage: "switch_seat"`)
+            // so a protagonist seated in the passenger seat immediately hops into the driver's seat!
+            for (const seatBtn of ["dpad_right", "dpad_left"]) {
+              let st = 0;
+              while (st < 0.14 && elapsed < durationSec) {
+                const sObs = ctx.obs || {};
+                if (sObs.s1 === "menu" || sObs.s1 === "map") break;
+                yield {
+                  lx: 0,
+                  ly: 0,
+                  rx: 0,
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: [seatBtn],
+                  stage: "switch_seat",
+                  tag: "pos:blind_switch_seat_probe",
+                };
+                const sdt = stepDt(ctx.obs);
+                st += sdt;
+                elapsed += sdt;
+              }
+            }
+          }
+          if (zeroDispUnstuckFails >= 2) {
+            // 2 consecutive unstuck attempts failed with zero displacement -> K6-clean △ abandon tipped/wedged vehicle!
+            let abt = 0;
+            while (abt < 0.35 && elapsed < durationSec) {
+              const aObs = ctx.obs || {};
+              if (aObs.s1 === "menu" || aObs.s1 === "map") break;
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: ["triangle"],
+                stage: "door_prompt_triangle",
+                tag: "pos:abandon_stubborn_car_exit",
+              };
+              const adt = stepDt(ctx.obs);
+              abt += adt;
+              elapsed += adt;
+            }
+            return {
+              ok: true,
+              reason: "vehicle_wedged_abandoned",
+              vehicleTrapped: true,
+              abandonedWedgedCar: true,
+              causalVehicleLatched: false,
+              vehicleConfirmedDriven: false,
+              stuckReversesInSlice: stuckReversesInSlice,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+          zeroDispUnstuckFails++;
+          triggeredZeroDispWedged = true;
+        }
+      } else if (rawHeadingWedged !== null && hdgDeltaWedged >= 4.0) {
+        wedgedHeadingAnchor = rawHeadingWedged;
+        zeroDispWedgedSec = 0;
+      } else if (!cmdForwardLowGate && !isActiveReverseNow) {
+        zeroDispWedgedSec = 0;
+      }
+
+      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged) {
         if (wallWedgeCond) wallWedgeTimer += dt;
-        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin) {
+        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged) {
           treeCanopyPinSec = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;

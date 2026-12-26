@@ -952,6 +952,89 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertEqual(res.action.l2, 0.91, accuracy: 1e-4)
         XCTAssertEqual(res.action.rx, 0.91, accuracy: 1e-4)
     }
+
+    func testMinimapOdometerRolling05sDupImmunityTrafficImmunityAndHelpFSM() throws {
+        let w = 512, h = 288
+        let bpr = w * 4
+        func makeFrame(roadBright: UInt8, mapShiftX: Int) -> [UInt8] {
+            var buf = [UInt8](repeating: roadBright, count: bpr * h)
+            // Paint bottom-left minimap ROI [x: 0.03..0.21 -> 15..108, y: 0.78..0.94 -> 225..271] with crisp street bars
+            for y in 220..<276 {
+                let row = y * bpr
+                for x in 10..<112 {
+                    let stripe = ((x + mapShiftX) / 6) % 2 == 0
+                    let lum: UInt8 = stripe ? 220 : 30
+                    let off = row + x * 4
+                    buf[off] = lum
+                    buf[off + 1] = lum
+                    buf[off + 2] = lum
+                    buf[off + 3] = 255
+                }
+            }
+            return buf
+        }
+
+        var odom = V3MinimapOdometer()
+
+        // (a) First frame primes reference -> 0.0
+        let f0 = makeFrame(roadBright: 40, mapShiftX: 0)
+        XCTAssertEqual(odom.updateFromBGRA(f0, width: w, height: h, bytesPerRow: bpr, nowTs: 1.00), 0.0, accuracy: 1e-6)
+
+        // (b) Huge passing truck + shimmering ocean waves OUTSIDE minimap (bright 40 -> 240) while minimap stays static -> 0.0!
+        let fTraffic = makeFrame(roadBright: 240, mapShiftX: 0)
+        let dTraffic = odom.updateFromBGRA(fTraffic, width: w, height: h, bytesPerRow: bpr, nowTs: 1.02)
+        XCTAssertEqual(dTraffic, 0.0, accuracy: 1e-6, "Traffic/ocean changes outside minimap must yield 0.0, got \(dTraffic)")
+
+        // (c) 30fps-in-54Hz driving: alternating moved frame (t=1.04) and EXACT duplicate frame (t=1.06)
+        //     -> duplicate tick MUST NOT alias minimapDiff to 0.0!
+        let fMove1 = makeFrame(roadBright: 240, mapShiftX: 3)
+        let dMove1 = odom.updateFromBGRA(fMove1, width: w, height: h, bytesPerRow: bpr, nowTs: 1.04)
+        XCTAssertGreaterThan(dMove1, 15.0, "Moved minimap frame must raise minimapDiff > 15, got \(dMove1)")
+        let dDupTick = odom.updateFromBGRA(fMove1, width: w, height: h, bytesPerRow: bpr, nowTs: 1.06)
+        XCTAssertGreaterThan(dDupTick, 15.0, "30fps-in-54Hz duplicate frame within 0.5s must retain rolling max > 15, got \(dDupTick)")
+
+        // (d) Sudden dead stop against bridge pier: after >0.55s of identical frames, minimapDiff MUST decay to 0.0!
+        var dStopped = dDupTick
+        for step in 1...40 {
+            let ts = 1.06 + Double(step) * 0.02 // reaches t=1.86 (+0.80s static)
+            dStopped = odom.updateFromBGRA(fMove1, width: w, height: h, bytesPerRow: bpr, nowTs: ts)
+        }
+        XCTAssertEqual(dStopped, 0.0, accuracy: 1e-6, "Wedged stationary car after >0.55s must decay to 0.0, got \(dStopped)")
+
+        // (e) MinimalObs -> JS ctx.obs.minimapDiff pass-through + /help/fsm JSON documentation check
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_minimap_diff", function*(ctx, cfg) {
+          while (true) {
+            yield { r2: Number(ctx.obs.minimapDiff), tag: "mm:" + Number(ctx.obs.minimapDiff).toFixed(2) };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_minimap_diff").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle",
+            motion: 3.5,
+            zDelta: 0.1,
+            dt: 1.0 / 60.0,
+            engineRunning: true,
+            minimapDiff: 0.42,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.tag, "mm:0.42")
+        XCTAssertEqual(res.action.r2, 0.42, accuracy: 1e-4)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertNotNil(obsSchema?["minimapDiff"], "/help/fsm?format=json obsSchema must document minimapDiff")
+        XCTAssertNotNil(obsSchema?["poleProx9"], "/help/fsm?format=json obsSchema must document poleProx9")
+        XCTAssertNotNil(obsSchema?["minimapFarSteer"], "/help/fsm?format=json obsSchema must document minimapFarSteer")
+    }
 }
 
 #if !canImport(XCTest)
@@ -989,6 +1072,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
         try CorridorFusionSensorTests().testMinimalObsPassesDualBandGPSAndPoleProx9IntoJSContext()
     }
 
+    @Test func minimapOdometerRolling05sDupImmunityTrafficImmunityAndHelpFSM() throws {
+        try CorridorFusionSensorTests().testMinimapOdometerRolling05sDupImmunityTrafficImmunityAndHelpFSM()
+    }
+
     @Test func applyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset() throws {
         try CorridorFusionSensorTests().testApplyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset()
     }
@@ -1024,6 +1111,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testMinimalObsPassesDualBandGPSAndPoleProx9IntoJSContext", {
             try CorridorFusionSensorTests().testMinimalObsPassesDualBandGPSAndPoleProx9IntoJSContext()
+        }),
+        ("CorridorFusionSensorTests.testMinimapOdometerRolling05sDupImmunityTrafficImmunityAndHelpFSM", {
+            try CorridorFusionSensorTests().testMinimapOdometerRolling05sDupImmunityTrafficImmunityAndHelpFSM()
         }),
         ("CorridorFusionSensorTests.testApplyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset", {
             try CorridorFusionSensorTests().testApplyOverridesPersistsJSONAndUpdatesLiveJSContextWithoutReset()
