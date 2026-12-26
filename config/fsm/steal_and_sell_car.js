@@ -892,15 +892,33 @@
    *      retrying up to `maxWaypointRetries` (bounded under 24s total to obey GF K2 30s zero-motion guard).
    * - Preserves deterministic 11-step fallback when invoked in bare open-loop unit tests (`cv.match === 0` and no GPS fields).
    */
-  // Pit Stop 43 (#652) + Pit Stop 121 (#981 v114-pit121 E121 c06..c08 canal swim Pause Map veto):
+  // Pit Stop 43 (#652) + Pit Stop 121 (#981 v114) + Pit Stop 137 (#1028 v123-pit137 E137 c02..c05 night water!):
   // Hard-veto opening Pause Map / `set_paynspray_waypoint` whenever swimming (`s1 === "in_water"`, `is_in_water`,
-  // `潛水`/`上浮`/`游泳`/`dive`/`surface` OCR, `waterFrac >= 0.18`, or `isInWaterNow`), EVEN if dark pier reflection
-  // flickers `s1 === "in_vehicle"`!
-  function isInWaterForMapVeto(obs, ctx) {
+  // `潛水`/`上浮`/`游泳`/`dive`/`surface` OCR, `waterFrac >= 0.18`, `isInWaterNow`), OR surrounded by water on
+  // `minimapGeo` (`wA + wL + wR >= 1.35 && landConf >= 0.50 && roadAhead < 0.30` — immune to pitch-black night water!),
+  // OR within the post-water-exit window (`__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0`) before stealing a sedan!
+  function isInWaterForMapVeto(obs, ctx, opts) {
     if (!obs || typeof obs !== "object") return false;
     if (obs.s1 === "in_water") return true;
     if (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_in_water") >= 0) return true;
     if (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)) && Number(obs.waterFrac) >= 0.18) {
+      return true;
+    }
+    const mgW = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+    if (mgW) {
+      const wConf = Number(mgW.landConf) || 0;
+      const wSum = (Number(mgW.waterAhead) || 0) + (Number(mgW.waterLeft) || 0) + (Number(mgW.waterRight) || 0);
+      const wRoad = Number(mgW.roadAhead) || 0;
+      if (wConf >= 0.50 && wSum >= 1.35 && wRoad < 0.30) {
+        return true;
+      }
+    }
+    const confirmedSedanNow = Boolean(opts && opts.confirmedStolenSedan);
+    if (
+      !confirmedSedanNow &&
+      Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) &&
+      globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0
+    ) {
       return true;
     }
     const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
@@ -942,9 +960,9 @@
     if (!c.allowOnFoot && ctx.obs && ctx.obs.s1 === "on_foot") {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
     }
-    // Pit Stop 43 (#652 Fix B) + Pit Stop 121 (#981 v114-pit121):
-    // Hard-veto Pause Map whenever `s1 === "in_water"`, `潛水` OCR, `waterFrac >= 0.18`, or `isInWaterNow`!
-    if (isInWaterForMapVeto(ctx.obs, ctx)) {
+    // Pit Stop 43 (#652 Fix B) + Pit Stop 121 (#981 v114) + Pit Stop 137 (#1028 v123-pit137):
+    // Hard-veto Pause Map whenever `s1 === "in_water"`, `潛水` OCR, `waterFrac >= 0.18`, `minimapGeo` waterSum>=1.35, or recent-water-exit!
+    if (isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(c.confirmedStolenSedan) })) {
       return { ok: false, reason: "skipped_in_water_not_in_vehicle", skipped: true, elapsed: 0 };
     }
     // Pit Stop 73 (#801 Epoch 73 c08 NPC pullout -> unintended Map re-open):
@@ -3333,7 +3351,10 @@
                 failedWalkawayCount = 0;
                 suppressFlankingNext = false;
                 onFootNoVehicleSec = 0;
-                if (stealRes && stealRes.ok) causalVehicleLatched = true;
+                if (stealRes && stealRes.ok) {
+                  causalVehicleLatched = true;
+                  globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 0;
+                }
                 break;
               }
               if (stealRes && Number(stealRes.elapsed) > 0) {
@@ -3674,7 +3695,7 @@
         };
         let waypointAttemptsInVeh = 0;
         let atlasFailedInVeh = false;
-        const inWaterBeforeMap = isInWaterForMapVeto(ctx.obs, ctx);
+        const inWaterBeforeMap = isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(stoleThisCycle) });
         // Pit Stop 97 (#893 E97 c06 t=66.4s `$ 無載具可出售`):
         // STRICTLY require `s1 === "in_vehicle"` before opening Pay 'n' Spray map pre-drive so standing beside
         // a giant box truck on foot (`egoCarVisible=true`) NEVER wastes 12s opening the map on foot!

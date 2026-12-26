@@ -14943,6 +14943,47 @@ test("Pit Stop 134 (#1021 v122-pit134 — 2/2 E134 c06 61s Pause Map Loop Cure):
   assert.ok(resSame && resSame.abortVehicle === true && resSame.reason === "mapcard_unsellable_vehicle_abort", `same branch repeating 沒有興趣 twice MUST abort immediately, got ${JSON.stringify(resSame)}`);
 });
 
+test("Pit Stop 137 (#1028 v123-pit137 — 1/2 Pitch-Black Night Water minimapGeo Pause-Map Veto): even when night water dips waterFrac=0.05<0.18 and flickers s1='in_vehicle', minimapGeo waterSum>=1.35 && landConf>=0.50 immediately vetoes set_paynspray_waypoint on tick 0 (0 options presses, 0 K6 masks), while dry causeway bridge (roadAhead>=0.30) stays allowed!", () => {
+  const hNight = createHost({ matcher: () => 0.0 });
+  hNight.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: true });
+  const rNight = hNight.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", waterFrac: 0.05,
+    minimapGeo: { waterAhead: 0.55, waterLeft: 0.50, waterRight: 0.45, roadAhead: 0.0, landBearing: -0.60, landConf: 0.85 },
+  }));
+  assert.equal(rNight.done, true, "pitch-black night water (waterSum=1.50>=1.35, landConf=0.85) MUST abort set_paynspray_waypoint on tick 0!");
+  assert.equal(rNight.result && rNight.result.reason, "skipped_in_water_not_in_vehicle");
+
+  // Dry narrow bridge (`roadAhead=0.65 >= 0.30`) is NOT falsely vetoed:
+  const hBridge = createHost({ matcher: () => 0.0 });
+  hBridge.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: false });
+  const rBridge = hBridge.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", waterFrac: 0.02,
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.75, waterRight: 0.75, roadAhead: 0.65, landBearing: 0.0, landConf: 0.90 },
+  }));
+  assert.equal(rBridge.done, false, "car driving on dry narrow bridge (roadAhead=0.65) MUST NOT be falsely vetoed by waterSum!");
+});
+
+test("Pit Stop 137 (#1028 v123-pit137 — 2/2 Post-Water-Exit Pause-Map Veto Until Confirmed Sedan): while __FSM_RECENT_WATER_EXIT_REMAIN_SEC__>0 and !confirmedStolenSedan, set_paynspray_waypoint immediately aborts on tick 0 even if s1 flickers 'in_vehicle'; once confirmedStolenSedan=true, allows opening Pause Map!", () => {
+  const hPost = createHost({ matcher: () => 0.0 });
+  hPost.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 8.0;
+  hPost.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: true });
+  const rPost = hPost.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", waterFrac: 0.04,
+    minimapGeo: { waterAhead: 0.10, waterLeft: 0.20, waterRight: 0.10, roadAhead: 0.10, landBearing: 0.5, landConf: 0.80 },
+  }));
+  assert.equal(rPost.done, true, "recent-water-exit window without confirmed sedan MUST veto Pause Map on tick 0!");
+  assert.equal(rPost.result && rPost.result.reason, "skipped_in_water_not_in_vehicle");
+
+  const hConf = createHost({ matcher: () => 0.0 });
+  hConf.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 8.0;
+  hConf.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: false, confirmedStolenSedan: true });
+  const rConf = hConf.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", waterFrac: 0.0,
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.1, waterRight: 0.1, roadAhead: 0.6, landBearing: 0.0, landConf: 0.9 },
+  }));
+  assert.equal(rConf.done, false, "confirmed stolen sedan MUST be allowed to open Pause Map cleanly!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
