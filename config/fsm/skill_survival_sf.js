@@ -1944,6 +1944,9 @@
           globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
           globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
           globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
+          if (s1 !== "in_vehicle") {
+            globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 15.0;
+          }
           return {
             ok: true,
             reason: "reached_shore",

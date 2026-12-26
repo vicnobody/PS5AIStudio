@@ -687,6 +687,8 @@
     let nadirCameraCooldownSec = 0.0;
     let marinaPierSec = 0.0;
     let marinaPierActive = false;
+    let seawallLadderStallSec = 0.0;
+    let seawallLadderClimbLeftSec = 0.0;
     let fastTrafficOnlySec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
@@ -841,12 +843,77 @@
       const dtProbe = safeDt(obs);
       const corridor = readCorridor9(obs);
 
+      // Pit Stop 125 (#996 + #997 v117-pit125 E125 c05..c07 Seawall Ladder Straight-Up Climb!):
+      // When Jason climbs onto a vertical seawall ladder (`s1 === "on_foot"`, `wA <= 0.05`, `wL >= 0.45`, `wR >= 0.45`,
+      // `landConf >= 0.80`, `|landBearing| <= 0.35`) with low progress (`motion < 1.2` for `>= 1.5s`) OR within `15s`
+      // of exiting `in_water`, emit 4.0s pure vertical climb (`lx=0, ly=-0.95, rx=0, buttons=[]` — NO `cross` which
+      // drops off the ladder in GTA VI, NO `lx`/`rx`, NO `triangle`!). Tag includes `swim_to_shore` so even live Slot 1
+      // static_guards.js bypasses sideways promenade deflection immediately on 0.2s hot-load!
+      const mgPier = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
+        globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0.0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - dtProbe);
+      }
+      if (obs.s1 === "on_foot" && mgPier) {
+        const lConf = Number(mgPier.landConf) || 0.0;
+        const lWA = Number(mgPier.waterAhead) || 0.0;
+        const lWL = Number(mgPier.waterLeft) || 0.0;
+        const lWR = Number(mgPier.waterRight) || 0.0;
+        const lBear = Number.isFinite(Number(mgPier.landBearing)) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
+        const onSeawallLadderNow = Boolean(
+          lWA <= 0.05 && lWL >= 0.45 && lWR >= 0.45 && lConf >= 0.80 && Math.abs(lBear) <= 0.35
+        );
+        const motLad = Number(obs.motionEma !== undefined && obs.motionEma !== null ? obs.motionEma : obs.motion) || 0.0;
+        const recentWaterExitNow = Boolean(
+          c.recentlyExitedWater ||
+          (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0)
+        );
+        if (onSeawallLadderNow) {
+          if (motLad < 1.2 || recentWaterExitNow) {
+            seawallLadderStallSec += dtProbe;
+          } else {
+            seawallLadderStallSec = Math.max(0.0, seawallLadderStallSec - dtProbe);
+          }
+          if (seawallLadderClimbLeftSec <= 0 && ((seawallLadderStallSec + 1e-6) >= 1.5 || recentWaterExitNow)) {
+            seawallLadderClimbLeftSec = 4.0;
+            seawallLadderStallSec = 0.0;
+          }
+        } else {
+          seawallLadderStallSec = 0.0;
+          seawallLadderClimbLeftSec = 0.0;
+        }
+        if (seawallLadderClimbLeftSec > 0) {
+          seawallLadderClimbLeftSec = Math.max(0.0, seawallLadderClimbLeftSec - dtProbe);
+          track.locked = false;
+          track.dipStreak = 0;
+          closeContactStreakSec = 0.0;
+          marinaPierActive = false;
+          marinaPierSec = 0.0;
+          phase = "acquire_target";
+          yield {
+            lx: 0,
+            ly: -0.95,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:swim_to_shore_seawall_ladder_climb_up",
+          };
+          const ldt = stepDt(ctx.obs);
+          totalElapsed += ldt;
+          continue;
+        }
+      } else {
+        seawallLadderStallSec = 0.0;
+        seawallLadderClimbLeftSec = 0.0;
+      }
+
       // Pit Stop 100 (#903 E100 c04..c08 Yacht Marina Pier & Jet-Ski Trap Cure!):
       // When `s1 === "on_foot"` on a marina pier / waterfront promenade surrounded by boats/yachts (`roadAhead < 0.08`,
       // `waterAhead + waterLeft + waterRight >= 0.45`, `landConf >= 0.25`), VETO vehicle lock (`track.locked = false`)
       // and sprint strictly inland toward `landBearing` (`pos:marina_pier_escape`, automatically guarded by
       // `static_guards.js` water-cliff shield!) until `roadAhead >= 0.20`!
-      const mgPier = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
       if (obs.s1 === "on_foot" && mgPier) {
         const pConf = Number(mgPier.landConf) || 0.0;
         const pRoad = Number(mgPier.roadAhead) || 0.0;

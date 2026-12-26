@@ -551,7 +551,7 @@
       return;
     }
     const rawTag = action.tag ? String(action.tag).toLowerCase() : "";
-    if (rawTag.indexOf("swim_to_shore") >= 0) return;
+    if (rawTag.indexOf("swim_to_shore") >= 0 || rawTag.indexOf("seawall_ladder_climb") >= 0) return;
     const g = obs && obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
     if (!g) return;
     const landConf = Number(g.landConf);
@@ -632,8 +632,12 @@
     // 2) Pit Stop 79 (#821 Epoch 79 c03 `pos:steal_fail_backout` backward pier walk-off `ly=+1.00, wL=0.97`):
     //    Universal Waterfront Back-Step Ban: whenever near water (`wA>=0.30 || wL>=0.35 || wR>=0.35`),
     //    NEVER allow blind full-backward `ly >= 0.55` off a pier behind the player! Pivot along `safeSign` instead!
+    // Pit Stop 125 (#996 + #997 v117-pit125): Never deflect straight-up vertical seawall ladder climbs sideways!
     const curLx = Number(action.lx) || 0.0;
     const curLy = Number(action.ly) || 0.0;
+    if (wA <= 0.05 && wL >= 0.45 && wR >= 0.45 && landConf >= 0.80 && Math.abs(lB) <= 0.35 && Math.abs(curLx) <= 0.15 && curLy <= -0.50) {
+      return;
+    }
     if (curLy >= 0.55 && (wA >= 0.30 || wL >= 0.35 || wR >= 0.35)) {
       action.lx = safeSign * 0.85;
       action.ly = 0.0;

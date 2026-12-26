@@ -2419,13 +2419,20 @@
             //      is active and cooldown expired (3.0s), tap K6-clean `circle` (`stage: "dismiss_phone"`) once to close shelf UI.
             //   2) Navigate along deepest open `corridorDepth9` bin + doorway wall-turn sweep until outdoors (`roadFrac >= 0.05`)!
             const obsInPre = ctx.obs || {};
+            const mgInPre = (obsInPre.minimapGeo && typeof obsInPre.minimapGeo === "object") ? obsInPre.minimapGeo : null;
+            const onWaterfrontSeawallPre = Boolean(
+              obsInPre.s1 === "on_foot" && mgInPre &&
+              (Number(mgInPre.waterLeft) || 0) >= 0.40 && (Number(mgInPre.waterRight) || 0) >= 0.40
+            );
             const hoodInPre = Array.isArray(obsInPre.upperHoodLCR) && obsInPre.upperHoodLCR.length >= 3
               ? obsInPre.upperHoodLCR : [0.85, 0.85, 0.85];
             const enclosedOrStoreUi = Boolean(
               obsInPre.s1 === "indoors" ||
-              (Number(obsInPre.bottomRightPromptBrightFrac) || 0) >= 0.03 ||
-              (typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, obsInPre)) ||
-              Math.min(Number(hoodInPre[0]) || 0.85, Number(hoodInPre[1]) || 0.85, Number(hoodInPre[2]) || 0.85) < 0.60
+              (!onWaterfrontSeawallPre && (
+                (Number(obsInPre.bottomRightPromptBrightFrac) || 0) >= 0.03 ||
+                (typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, obsInPre)) ||
+                Math.min(Number(hoodInPre[0]) || 0.85, Number(hoodInPre[1]) || 0.85, Number(hoodInPre[2]) || 0.85) < 0.60
+              ))
             );
             if (!globalShadow && !useAssumeAtDoor && hasOnFootCorridorObs(ctx.obs) && isIndoorZeroCarContext(ctx.obs) && enclosedOrStoreUi) {
               const obsIn0 = ctx.obs || {};
@@ -2609,17 +2616,41 @@
                   sprRx = Math.max(-0.35, Math.min(0.35, xDeep * 0.35));
                 }
                 cycleYielded = true;
-                yield {
-                  lx: Number(sprLx.toFixed(3)),
-                  ly: sprLy,
-                  rx: Number(sprRx.toFixed(3)),
-                  ry: 0,
-                  r2: 0,
-                  l2: 0,
-                  buttons: ["cross"],
-                  stage: "on_foot",
-                  tag: "pos:courtyard_exit_sprint",
-                };
+                // Pit Stop 125 (#996 + #997 v117-pit125): On vertical seawall ladder, climb straight up with buttons=[]!
+                const mgCs = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                const onLadderCs = Boolean(
+                  ctx.obs && ctx.obs.s1 === "on_foot" && mgCs &&
+                  (Number(mgCs.waterAhead) || 0) <= 0.05 &&
+                  (Number(mgCs.waterLeft) || 0) >= 0.45 &&
+                  (Number(mgCs.waterRight) || 0) >= 0.45 &&
+                  (Number(mgCs.landConf) || 0) >= 0.80 &&
+                  Math.abs(Number(mgCs.landBearing) || 0) <= 0.35
+                );
+                if (onLadderCs) {
+                  yield {
+                    lx: 0,
+                    ly: -0.95,
+                    rx: 0,
+                    ry: 0,
+                    r2: 0,
+                    l2: 0,
+                    buttons: [],
+                    stage: "on_foot",
+                    tag: "pos:swim_to_shore_seawall_ladder_climb_up",
+                  };
+                } else {
+                  yield {
+                    lx: Number(sprLx.toFixed(3)),
+                    ly: sprLy,
+                    rx: Number(sprRx.toFixed(3)),
+                    ry: 0,
+                    r2: 0,
+                    l2: 0,
+                    buttons: ["cross"],
+                    stage: "on_foot",
+                    tag: "pos:courtyard_exit_sprint",
+                  };
+                }
                 cs += stepDt(ctx.obs);
               }
             }
@@ -2675,7 +2706,20 @@
                     break;
                   }
                   // Still zero motion -> dismiss any accidental smartphone/overlay with 1 safe circle tap,
-                  // then tap K6-clean `triangle` in case Jason is trapped inside an upside-down flipped vehicle (ep30 live_t5m.jpg)!
+                  // then tap K6-clean `triangle` ONLY when NOT on a seawall ladder/pier (`wL>=0.40 && wR>=0.40`, Pit Stop 125 #996)!
+                  const mgTri1 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                  const vetoTriOnWaterfront1 = Boolean(
+                    ctx.obs && ctx.obs.s1 === "on_foot" && mgTri1 &&
+                    (Number(mgTri1.waterLeft) || 0) >= 0.40 && (Number(mgTri1.waterRight) || 0) >= 0.40
+                  );
+                  if (vetoTriOnWaterfront1) {
+                    let lt1 = 0;
+                    while (lt1 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up" };
+                      lt1 += stepDt(ctx.obs);
+                    }
+                    continue;
+                  }
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "sell_car_menu", tag: "pos:dismiss_phone_overlay" };
                   yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:dismiss_phone_wait" };
                   let ft = 0;
@@ -2768,24 +2812,37 @@
                         vt += stepDt(ctx.obs);
                       }
                     } else {
-                      // Timeout >= 2 (or railing_trap_escaped): if completely motionless (< 1.2), first tap K6-clean `triangle`
-                      // to crawl out of an upside-down flipped vehicle (ep30 live_t5m.jpg!), then 3.5s 180° U-Turn Backout!
-                      if (Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
-                        let ft2 = 0;
-                        while (ft2 < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
-                          ft2 += stepDt(ctx.obs);
+                      // Timeout >= 2 (or railing_trap_escaped): if completely motionless (< 1.2) and NOT on a seawall ladder/pier
+                      // (`wL >= 0.40 && wR >= 0.40`, Pit Stop 125 #996), first tap K6-clean `triangle` to crawl out of a flipped car!
+                      const mgTri2 = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                      const vetoTriOnWaterfront2 = Boolean(
+                        ctx.obs && ctx.obs.s1 === "on_foot" && mgTri2 &&
+                        (Number(mgTri2.waterLeft) || 0) >= 0.40 && (Number(mgTri2.waterRight) || 0) >= 0.40
+                      );
+                      if (vetoTriOnWaterfront2 && (Number(mgTri2.waterAhead) || 0) <= 0.05 && (Number(mgTri2.landConf) || 0) >= 0.80 && Math.abs(Number(mgTri2.landBearing) || 0) <= 0.35) {
+                        let lt2 = 0;
+                        while (lt2 < 4.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                          yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up" };
+                          lt2 += stepDt(ctx.obs);
                         }
-                        let fw2 = 0;
-                        while (fw2 < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
-                          fw2 += stepDt(ctx.obs);
+                      } else {
+                        if (!vetoTriOnWaterfront2 && Number((ctx.obs && ctx.obs.motion) || 0) < 1.2) {
+                          let ft2 = 0;
+                          while (ft2 < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:escape_flipped_car_tri" };
+                            ft2 += stepDt(ctx.obs);
+                          }
+                          let fw2 = 0;
+                          while (fw2 < 1.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:escape_flipped_car_wait" };
+                            fw2 += stepDt(ctx.obs);
+                          }
                         }
-                      }
-                      let ut = 0;
-                      while (ut < 3.50 && ctx.obs.s1 !== "menu") {
-                        yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
-                        ut += stepDt(ctx.obs);
+                        let ut = 0;
+                        while (ut < 3.50 && ctx.obs.s1 !== "menu") {
+                          yield { lx: 0.85 * turnSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:railing_uturn_escape" };
+                          ut += stepDt(ctx.obs);
+                        }
                       }
                     }
                   }

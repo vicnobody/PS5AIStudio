@@ -14455,6 +14455,82 @@ test("Pit Stop 123 (#989 v116-pit123 — 2/2 E123 c01 Body-Arrow-Inverted minima
   assert.ok(flippedToRightTick >= 7 && flippedToRightTick <= 12, `closed-loop water-cliff divergence guard must flip sign within 0.8..1.2s (ticks 7..12), got ${flippedToRightTick}`);
 });
 
+test("Pit Stop 125 (#996 + #997 v117-pit125 — 1/2 E125 c06 f=600 Seawall Ladder Straight-Up Climb): on_foot on vertical ladder (wA=0, wL=0.65, wR=0.50, lB=+0.15, lC=0.98, motion=0.70) enters pure vertical climb {lx:0, ly:-0.95, rx:0, buttons:[]} (ZERO cross/triangle, bypasses static_guards sideways deflection!) for 4.0s after 1.5s stall OR immediately after exiting in_water!", () => {
+  // (a) Exact E125 c06 f=600 telemetry inside lock_and_approach_target (stalls 1.5s -> 4.0s pure vertical climb):
+  const hLad = createHost({ matcher: () => 0.0 });
+  hLad.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let climbTicks = 0;
+  let firstClimbTick = -1;
+  for (let i = 0; i < 60; i++) {
+    const step = hLad.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.70, motionEma: 0.70, flowMagMean: 0.006,
+      upperHoodLCR: [0.36, 0.20, 0.53],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.65, waterRight: 0.50, roadAhead: 0.0, landBearing: 0.15, landConf: 0.98 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") {
+      if (firstClimbTick < 0) firstClimbTick = i;
+      climbTicks++;
+      assert.equal(step.action.lx, 0, `ladder climb MUST have lx=0, got ${step.action.lx}`);
+      assert.equal(step.action.ly, -0.95, `ladder climb MUST hold ly=-0.95, got ${step.action.ly}`);
+      assert.equal(step.action.rx, 0, `ladder climb MUST have rx=0, got ${step.action.rx}`);
+      assert.deepEqual(Array.from(step.action.buttons), [], "CRITICAL #997: ladder climb MUST use buttons:[] (NEVER cross or triangle!)");
+    }
+  }
+  assert.ok(firstClimbTick >= 14 && firstClimbTick <= 18, `ladder climb must trigger at ~1.5s (ticks 14..18), got ${firstClimbTick}`);
+  assert.ok(climbTicks >= 38, `ladder climb must hold ~4.0s (>=38 ticks @ 10Hz), got ${climbTicks}`);
+
+  // (b) Immediate tick-0 trigger right after swim_to_shore_sf exits in_water (`recentlyExitedWater: true`):
+  const hImm = createHost({ matcher: () => 0.0 });
+  hImm.start("lock_and_approach_target", { timeoutSec: 6.0, recentlyExitedWater: true });
+  const rImm = hImm.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 1.5, motionEma: 1.5,
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.65, waterRight: 0.50, roadAhead: 0.0, landBearing: 0.15, landConf: 0.98 },
+  }));
+  assert.equal(rImm.flags.lastMaskedInputs.length, 0);
+  assert.equal(rImm.action.tag, "pos:swim_to_shore_seawall_ladder_climb_up");
+  assert.equal(rImm.action.lx, 0);
+  assert.equal(rImm.action.ly, -0.95);
+  assert.deepEqual(Array.from(rImm.action.buttons), []);
+});
+
+test("Pit Stop 125 (#996 + #997 v117-pit125 — 2/2 Never Press triangle pos:escape_flipped_car_tri on Seawall Ladder/Pier): motionless on_foot with wL>=0.40 && wR>=0.40 NEVER emits triangle/cross and climbs straight up {lx:0, ly:-0.95, buttons:[]} (0 K6 masks)!", () => {
+  const hNoTri = createHost({ matcher: () => 0.0 });
+  hNoTri.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: true,
+    autoMarkPayNSpray: false,
+    lockApproach: { timeoutSec: 2.5 },
+  });
+  let sawTriOnLadder = false;
+  let sawCrossOnLadder = false;
+  let sawPureClimb = false;
+  for (let i = 0; i < 80; i++) {
+    const step = hNoTri.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.20, motionEma: 0.20, flowMagMean: 0.005,
+      vehFrac: 0.0, roadFrac: 0.0, qteCls: 0,
+      upperHoodLCR: [0.35, 0.22, 0.52],
+      corridorDepth9: [0.35, 0.30, 0.25, 0.22, 0.20, 0.22, 0.30, 0.45, 0.52],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.65, waterRight: 0.50, roadAhead: 0.0, landBearing: 0.12, landConf: 0.98 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from(step.action.buttons || []);
+    if (step.action.tag === "pos:escape_flipped_car_tri" || btns.includes("triangle")) sawTriOnLadder = true;
+    if (step.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") {
+      if (btns.includes("cross")) sawCrossOnLadder = true;
+      if (step.action.lx === 0 && step.action.ly === -0.95 && step.action.rx === 0 && btns.length === 0) {
+        sawPureClimb = true;
+      }
+    }
+  }
+  assert.equal(sawTriOnLadder, false, "MUST NEVER press triangle (pos:escape_flipped_car_tri) while on a seawall ladder/pier!");
+  assert.equal(sawCrossOnLadder, false, "MUST NEVER press cross while climbing a seawall ladder!");
+  assert.equal(sawPureClimb, true, "must emit pure vertical seawall ladder climb {lx:0, ly:-0.95, rx:0, buttons:[]}!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
