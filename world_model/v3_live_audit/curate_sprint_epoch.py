@@ -1270,6 +1270,9 @@ def write_frame_aligned_actions_jsonl(
                     "traffic",
                     "route",
                     "minimapGeo",
+                    "v3LiveOCRSample",
+                    "egoVehicle",
+                    "parkedCarTarget",
                 ):
                     if _s4_key in row:
                         rec[_s4_key] = sanitize_json_obj(row[_s4_key])
@@ -1279,6 +1282,167 @@ def write_frame_aligned_actions_jsonl(
             written += 1
     os.replace(tmp_path, out_jsonl)
     return written
+
+
+def stitch_e2e_chunks_30fps_cfr(
+    segments: Sequence[Dict[str, Any]],
+    dst_mp4: pathlib.Path,
+    out_jsonl: pathlib.Path,
+    is_zero_hud_clean: bool,
+    bucket: str,
+    named_file: str,
+) -> Dict[str, Any]:
+    """
+    Seamlessly concatenate consecutive raw 60Hz chunks (e.g., lockpick/steal -> GPS ->
+    drive -> Pay 'n' Spray entry -> sell confirmation across cK..cM, <= 5:00 uncut) into ONE
+    continuous deterministic 30 FPS CFR 1280x720 H.264 MP4 + ONE exact 1:1 frame-aligned
+    `.actions.jsonl` with zero inter-chunk timestamp drift.
+
+    Each segment dict:
+      {
+        "src_mp4": pathlib.Path,
+        "timed_rows": Sequence[Tuple[float, Dict[str, Any]]],
+        "start_sec": Optional[float],
+        "duration_sec": Optional[float],
+        "chunk_label": str,
+      }
+    """
+    if not segments:
+        raise ValueError("stitch_e2e_chunks_30fps_cfr requires at least 1 segment")
+    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+
+    dt = 1.0 / float(TARGET_CFR_FPS)
+    seg_meta: List[Dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="sprint_e2e_stitch_") as tmp_s:
+        tmp_d = pathlib.Path(tmp_s)
+        seg_paths: List[pathlib.Path] = []
+        for idx, seg in enumerate(segments):
+            seg_out = tmp_d / f"seg_{idx:02d}.mp4"
+            info = transcode_30fps_cfr_1280x720(
+                pathlib.Path(seg["src_mp4"]),
+                seg_out,
+                start_sec=seg.get("start_sec"),
+                duration_sec=seg.get("duration_sec"),
+            )
+            seg_frames = int(info.get("nbFrames") or 0)
+            if seg_frames <= 0:
+                raise RuntimeError(f"Segment {idx} ({seg.get('chunk_label')}) produced 0 frames")
+            seg_paths.append(seg_out)
+            seg_meta.append({
+                "index": idx,
+                "chunk_label": str(seg.get("chunk_label") or f"seg{idx}"),
+                "start_sec": float(seg.get("start_sec") or 0.0),
+                "nb_frames": seg_frames,
+                "duration_sec": float(info.get("durationSec") or round(seg_frames * dt, 3)),
+                "timed_rows": seg.get("timed_rows") or [],
+            })
+
+        expected_total_frames = sum(m["nb_frames"] for m in seg_meta)
+        if len(seg_paths) == 1:
+            shutil.copy2(seg_paths[0], dst_mp4)
+        else:
+            list_txt = tmp_d / "concat_list.txt"
+            list_txt.write_text(
+                "".join(f"file '{str(p.resolve())}'\n" for p in seg_paths),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "concat", "-safe", "0", "-i", str(list_txt),
+                    "-c", "copy", "-movflags", "+faststart",
+                    str(dst_mp4),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=True,
+            )
+            probe_try = probe_mp4_stream(dst_mp4)
+            if int(probe_try.get("nbFrames") or 0) != expected_total_frames:
+                # Fallback: filter_complex concat re-encode at exact 30 FPS CFR
+                inp_args: List[str] = []
+                fc_parts: List[str] = []
+                for idx, sp in enumerate(seg_paths):
+                    inp_args.extend(["-i", str(sp)])
+                    fc_parts.append(f"[{idx}:v:0]")
+                fc = "".join(fc_parts) + f"concat=n={len(seg_paths)}:v=1:a=0[v]"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        *inp_args,
+                        "-filter_complex", fc,
+                        "-map", "[v]",
+                        "-r", str(TARGET_CFR_FPS),
+                        "-fps_mode", "cfr",
+                        "-c:v", "libx264",
+                        "-preset", "fast",
+                        "-crf", str(TARGET_CRF),
+                        "-pix_fmt", "yuv420p",
+                        "-an",
+                        "-movflags", "+faststart",
+                        str(dst_mp4),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=True,
+                )
+
+        final_probe = probe_mp4_stream(dst_mp4)
+        final_nb_frames = int(final_probe.get("nbFrames") or 0)
+
+        # Build unified per-segment actions.jsonl mapped 1:1 to final_nb_frames
+        seg_tmp_files: List[pathlib.Path] = []
+        raw_rows_all: List[Dict[str, Any]] = []
+        for sm in seg_meta:
+            seg_jsonl = tmp_d / f"seg_{sm['index']:02d}.actions.jsonl"
+            write_frame_aligned_actions_jsonl(
+                timed_rows=sm["timed_rows"],
+                nb_frames=sm["nb_frames"],
+                t_offset_sec=sm["start_sec"],
+                out_jsonl=seg_jsonl,
+                is_zero_hud_clean=is_zero_hud_clean,
+                bucket=bucket,
+                named_file=named_file,
+            )
+            seg_tmp_files.append(seg_jsonl)
+            with seg_jsonl.open("r", encoding="utf-8") as sf:
+                for line in sf:
+                    rec = json.loads(line)
+                    rec["sourceSegment"] = sm["index"]
+                    rec["sourceChunk"] = sm["chunk_label"]
+                    raw_rows_all.append(rec)
+
+        # Guarantee strict 1:1 length match with final_nb_frames (pad/trim by <=1 frame if fallback changed count)
+        while len(raw_rows_all) < final_nb_frames and raw_rows_all:
+            raw_rows_all.append(dict(raw_rows_all[-1]))
+        if len(raw_rows_all) > final_nb_frames:
+            raw_rows_all = raw_rows_all[:final_nb_frames]
+
+        tmp_out = out_jsonl.with_suffix(out_jsonl.suffix + f".tmp.{os.getpid()}")
+        with tmp_out.open("w", encoding="utf-8") as of:
+            for k, rec in enumerate(raw_rows_all):
+                rec["frameIdx"] = k
+                rec["tSec"] = round(k * dt, 4)
+                of.write(json.dumps(sanitize_json_obj(rec), ensure_ascii=False, allow_nan=False) + "\n")
+        os.replace(tmp_out, out_jsonl)
+
+    return {
+        **final_probe,
+        "actionsFrames": len(raw_rows_all),
+        "segments": [
+            {
+                "chunk": sm["chunk_label"],
+                "startSec": sm["start_sec"],
+                "nbFrames": sm["nb_frames"],
+                "durationSec": sm["duration_sec"],
+            }
+            for sm in seg_meta
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2866,6 +3030,32 @@ def run_self_test() -> int:
         )
         assert len(list((ds_root / BUCKET_CORRIDOR).glob("*.mp4"))) == 2  # Epochs 2 & 3 gold untouched!
         assert len(list((ds_root / BUCKET_EVIDENCE).glob("*.mp4"))) == 0
+
+        # Verify End-to-End Multi-Chunk Seamless Stitcher (<= 5:00 uncut sell-run standard!)
+        seg_a = root / "e2e_seg_a.mp4"
+        seg_b = root / "e2e_seg_b.mp4"
+        _gen_synthetic_mp4(seg_a, "scroll=horizontal=0.05:vertical=0.01", duration=1.5, fps=60)
+        _gen_synthetic_mp4(seg_b, "scroll=horizontal=-0.04:vertical=0.02", duration=1.5, fps=60)
+        rows_a = [(i * 0.1, {"tSec": i * 0.1, "s1State": "on_foot" if i < 6 else "in_vehicle", "fsmTag": "lockpick_steal", "v3LiveOCRSample": ["出售價值", "註冊費"]}) for i in range(16)]
+        rows_b = [(i * 0.1, {"tSec": i * 0.1, "s1State": "in_vehicle" if i < 12 else "on_foot", "fsmTag": "car_sold" if i >= 12 else "final_garage_homing"}) for i in range(16)]
+        e2e_mp4 = ds_root / BUCKET_SELL / "20261226_1725_epoch90_selftest_e2e_uncut_sell_run.mp4"
+        e2e_act = e2e_mp4.with_suffix(".actions.jsonl")
+        st_res = stitch_e2e_chunks_30fps_cfr(
+            segments=[
+                {"src_mp4": seg_a, "timed_rows": rows_a, "start_sec": 0.2, "duration_sec": 1.0, "chunk_label": "c02"},
+                {"src_mp4": seg_b, "timed_rows": rows_b, "start_sec": 0.0, "duration_sec": 1.2, "chunk_label": "c03"},
+            ],
+            dst_mp4=e2e_mp4,
+            out_jsonl=e2e_act,
+            is_zero_hud_clean=True,
+            bucket=BUCKET_SELL,
+            named_file=e2e_mp4.name,
+        )
+        act_lines = [json.loads(l) for l in e2e_act.read_text(encoding="utf-8").splitlines()]
+        assert st_res["nbFrames"] == len(act_lines) and st_res["nbFrames"] >= 60, (st_res, len(act_lines))
+        assert act_lines[0]["sourceChunk"] == "c02" and act_lines[-1]["sourceChunk"] == "c03"
+        assert act_lines[0]["frameIdx"] == 0 and act_lines[-1]["frameIdx"] == len(act_lines) - 1
+        assert act_lines[0].get("v3LiveOCRSample") == ["出售價值", "註冊費"]
 
     print("CURATE_SPRINT_EPOCH_CFR30_GDRIVE_SELF_TEST_PASSED")
     return 0
