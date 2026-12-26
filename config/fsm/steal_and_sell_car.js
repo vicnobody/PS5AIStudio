@@ -2393,20 +2393,15 @@
                   consecutiveApproachTimeouts++;
                   const turnSign = (consecutiveApproachTimeouts % 2 === 1) ? 1.0 : -1.0;
                   if (consecutiveApproachTimeouts === 1 && lockRes.reason !== "railing_trap_escaped") {
-                    // Timeout #1: Vault/Jump (square + cross + forward) over waist-high railing/fence!
+                    // Pit Stop 107b (#930 Direct User Teaching): Vault/Jump via ✕ (`cross`, 0.22s, ly=-0.95) over waist-high railing/planter!
                     let ut = 0;
-                    while (ut < 0.18 && ctx.obs.s1 !== "menu") {
-                      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:lock_vault_railing_square" };
+                    while (ut < 0.22 && ctx.obs.s1 !== "menu") {
+                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
                       ut += stepDt(ctx.obs);
                     }
                     ut = 0;
-                    while (ut < 0.16 && ctx.obs.s1 !== "menu") {
-                      yield { lx: 0, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
-                      ut += stepDt(ctx.obs);
-                    }
-                    ut = 0;
-                    while (ut < 0.85 && ctx.obs.s1 !== "menu") {
-                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
+                    while (ut < 0.70 && ctx.obs.s1 !== "menu") {
+                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ut < 0.22 ? ["cross"] : [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
                       ut += stepDt(ctx.obs);
                     }
                   } else {
@@ -2457,8 +2452,8 @@
                         vt += stepDt(ctx.obs);
                       }
                       vt = 0;
-                      while (vt < 0.16 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:dry_street_guardrail_vault" };
+                      while (vt < 0.22 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        yield { lx: roadLxV * 0.5, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:dry_street_guardrail_vault" };
                         vt += stepDt(ctx.obs);
                       }
                       vt = 0;
@@ -3892,17 +3887,17 @@
                     continue;
                   }
                   let vt = 0;
-                  while (vt < 0.18 && abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
+                  while (vt < 0.22 && abT < 7.50 && ctx.obs.s1 !== "menu" && !gpsSeatedNow()) {
                     cycleYielded = true;
                     yield {
                       lx: 0,
-                      ly: 0,
+                      ly: -0.95,
                       rx: 0,
                       ry: 0,
                       r2: 0,
                       l2: 0,
-                      buttons: ["square"],
-                      stage: "qte_mash_square",
+                      buttons: ["cross"],
+                      stage: "on_foot",
                       tag: "pos:abandon_stubborn_car_vault",
                     };
                     const vdt = stepDt(ctx.obs);

@@ -1328,17 +1328,12 @@
                   vaultFailedTallWall = true;
                 }
                 if (railingVaultAttempts === 1 && !waterfrontDropAcq) {
+                  // Pit Stop 107b (#930 Direct User Teaching: 「要跨過一般障礙物，按下 X 就可以了。」):
+                  // Crisp 0.22s `cross` vault tap (`ly=-0.95`, `stage="on_foot"`, 0 K6 masks) over planters/low walls/railings!
                   const preVaultHood = [auL, auC, auR];
                   let vt = 0.0;
-                  while (vt < 0.18 && totalElapsed < o.timeoutSec) {
-                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:lock_vault_railing_square" };
-                    const vdt = stepDt(ctx.obs);
-                    vt += vdt;
-                    totalElapsed += vdt;
-                  }
-                  vt = 0.0;
-                  while (vt < 0.16 && totalElapsed < o.timeoutSec) {
-                    yield { lx: 0, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
+                  while (vt < 0.22 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
                     const vdt = stepDt(ctx.obs);
                     vt += vdt;
                     totalElapsed += vdt;
@@ -1346,8 +1341,8 @@
                   vt = 0.0;
                   let postVaultMoved = false;
                   let lastVaultC = preVaultHood[1];
-                  while (vt < 0.85 && totalElapsed < o.timeoutSec) {
-                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
+                  while (vt < 0.70 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: vt < 0.22 ? ["cross"] : [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
                     const vdt = stepDt(ctx.obs);
                     vt += vdt;
                     totalElapsed += vdt;
@@ -1669,17 +1664,10 @@
                 }
                 if (railingVaultAttempts === 1 && !waterfrontDropApp) {
                   const preVaultHoodApp = [uLNow, uCNow, uRNow];
-                  // Attempt #1: K6-clean □ square vault + ✕ cross climb pulse over waist-high railing / fence / hedge!
+                  // Pit Stop 107b (#930 Direct User Teaching): K6-clean ✕ cross vault (`0.22s`, `ly=-0.95`) over waist-high railing/planter/fence!
                   let vt = 0.0;
-                  while (vt < 0.18 && totalElapsed < o.timeoutSec) {
-                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:lock_vault_railing_square" };
-                    const vdt = stepDt(ctx.obs);
-                    vt += vdt;
-                    totalElapsed += vdt;
-                  }
-                  vt = 0.0;
-                  while (vt < 0.16 && totalElapsed < o.timeoutSec) {
-                    yield { lx: 0, ly: -1.0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
+                  while (vt < 0.22 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_vault_railing_cross" };
                     const vdt = stepDt(ctx.obs);
                     vt += vdt;
                     totalElapsed += vdt;
@@ -1687,8 +1675,8 @@
                   vt = 0.0;
                   let postVaultMovedApp = false;
                   let lastVaultCApp = preVaultHoodApp[1];
-                  while (vt < 0.85 && totalElapsed < o.timeoutSec) {
-                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
+                  while (vt < 0.70 && totalElapsed < o.timeoutSec) {
+                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: vt < 0.22 ? ["cross"] : [], stage: "on_foot", tag: "pos:lock_vault_railing_step" };
                     const vdt = stepDt(ctx.obs);
                     vt += vdt;
                     totalElapsed += vdt;

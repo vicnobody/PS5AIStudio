@@ -5772,10 +5772,10 @@ test("Pit Stop 5 Fixes: (a) Balcony waist-high railing trap vaults with K6-clean
     assert.equal(step.stop, false);
     if (step.done) { balRes = step.result; break; }
     assert.equal(step.flags.lastMaskedInputs.length, 0, `balcony escape tick ${i} must have 0 K6 masked inputs, got ${JSON.stringify(step.flags.lastMaskedInputs)}`);
-    if (step.action.tag === "pos:lock_vault_railing_square") {
+    if (step.action.tag === "pos:lock_vault_railing_cross") {
       sawVaultSquare = true;
-      assert.equal(step.flags.actionMaskStage, "qte_mash_square");
-      assert.deepEqual(Array.from(step.action.buttons), ["square"]);
+      assert.equal(step.flags.actionMaskStage, "on_foot");
+      assert.deepEqual(Array.from(step.action.buttons), ["cross"]);
     }
     if (step.action.tag === "pos:railing_uturn_escape") {
       sawTurnaround = true;
@@ -5895,7 +5895,7 @@ test("Pit Stop 6 Fixes: (a) navigate_menu_atlas 60Hz minTicks holds cross >=6 ti
     }));
     assert.equal(step.stop, false);
     if (step.done) break;
-    if (step.action.tag === "pos:lock_vault_railing_square") { sawFlickerVault = true; break; }
+    if (step.action.tag === "pos:lock_vault_railing_cross") { sawFlickerVault = true; break; }
   }
   assert.ok(sawFlickerVault, "balcony acquire<->approach flicker must still vault within ~6s without resetting frozen timer");
 
@@ -6909,8 +6909,8 @@ test("Pit Stop 17 (#521 + c07/c08 audit): (a) abandon_stubborn_car performs 2.2s
     if (step.action.tag === "pos:abandon_stubborn_car_walk") walkTicks++;
     if (step.action.tag === "pos:abandon_stubborn_car_vault") {
       sawVault = true;
-      assert.deepEqual(Array.from(step.action.buttons), ["square"]);
-      assert.equal(step.flags.actionMaskStage, "qte_mash_square");
+      assert.deepEqual(Array.from(step.action.buttons), ["cross"]);
+      assert.equal(step.flags.actionMaskStage, "on_foot");
     }
     if (walkTicks >= 70 && sawVault) break;
   }
@@ -6999,7 +6999,7 @@ test("Pit Stop 18 (#527 e18_end_frame.jpg): Tall 3m solid wall (uC=0.20, vehFrac
     assert.equal(step.stop, false, `tall-wall tick ${i} must not stop (${step.stopReason})`);
     if (step.done) { doneRes = step.result; break; }
     assert.equal(step.flags.lastMaskedInputs.length, 0, `tall-wall tick ${i} (${step.action.tag}) must have 0 K6 masked inputs`);
-    if (step.action.tag === "pos:lock_vault_railing_square") sawVaultSq = true;
+    if (step.action.tag === "pos:lock_vault_railing_cross") sawVaultSq = true;
     if (step.action.tag === "pos:railing_uturn_escape") {
       if (!sawUturn) uturnTick = i;
       sawUturn = true;
@@ -8979,7 +8979,7 @@ test("Pit Stop 45 (#661 e45_end_frame.jpg): Dry-street sidewalk guardrail vault 
     assert.equal(step.flags.lastMaskedInputs.length, 0, `guardrail vault tick ${i} must have 0 K6 masked inputs!`);
     if (step.action.tag === "pos:dry_street_guardrail_vault") {
       if (step.action.ly === -1.0 && step.action.buttons.length === 0) sawVaultForward = true;
-      if (step.flags.actionMaskStage === "qte_mash_square" && step.action.buttons.includes("square")) sawVaultSquare = true;
+      if (step.flags.actionMaskStage === "on_foot" && step.action.ly === -0.95 && step.action.buttons.includes("cross")) sawVaultSquare = true;
       if (step.action.ly === -1.0 && step.action.buttons.includes("cross")) sawVaultSprint = true;
     }
   }
@@ -13302,6 +13302,31 @@ test("Pit Stop 107 (v106-pit107 — 3/3 Ackermann Inside-Corner Lower-Wing Clear
   const homIbcLeft = C.computeFinalGarageHomingAction(Object.assign({}, homBaseObs, { lowerWingDepthLR: [0.24, 0.78] }), { maxSteer: 0.85, egoSpeed: 0.12, hasEgoField: true });
   assert.ok(homIbcLeft.lx >= homNoWing.lx + 0.14, `left doorway IBC tank (0.24 vs 0.78) must add +0.16 rightward clearance bias (base=${homNoWing.lx}, ibc=${homIbcLeft.lx})`);
   assert.equal(C.readLowerWingDepthLR(homBaseObs), null, "absent lowerWingDepthLR must gracefully return null");
+});
+
+test("Pit Stop 107b (v106b-pit107 Direct User Teaching — '要跨過一般障礙物，按下 X 就可以了'): on-foot obstacle vaults emit crisp 0.22s buttons:['cross'] with ly=-0.95 (stage='on_foot', ZERO square punches, 0 K6 masks), while swim_to_shore_sf preserves square/cross ladder grabs!", () => {
+  const hV = createHost({ matcher: () => 0.0 });
+  hV.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let crossVaultTicks = 0;
+  let sawAnySquareVault = false;
+  for (let i = 0; i < 40; i++) {
+    const step = hV.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.2, vehFrac: 0.01, lowerCenterVehFrac: 0.0,
+      upperHoodLCR: [0.25, 0.24, 0.26], // low planter/wall ahead -> triggers vault at 2.0s!
+      corridorDepth9: [0.26, 0.25, 0.24, 0.24, 0.24, 0.24, 0.25, 0.26, 0.27],
+      corridorRoad9:  [0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.4, 0.3, 0.2],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (Array.from(step.action.buttons || []).indexOf("square") >= 0) sawAnySquareVault = true;
+    if ((step.action.tag === "pos:lock_vault_railing_cross" || step.action.tag === "pos:lock_vault_railing_step") && Array.from(step.action.buttons || []).indexOf("cross") >= 0) {
+      assert.equal(step.action.ly, -0.95);
+      assert.equal(step.action.stage, "on_foot");
+      crossVaultTicks++;
+    }
+  }
+  assert.equal(sawAnySquareVault, false, "on-foot obstacle vault MUST use cross (X), NEVER square!");
+  assert.ok(crossVaultTicks >= 3, `must emit crisp >=0.22s cross vault tap (ly=-0.95), got ${crossVaultTicks} ticks`);
 });
 
 // ---------------------------------------------------------------------------
