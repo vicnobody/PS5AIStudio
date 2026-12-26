@@ -1546,6 +1546,213 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertEqual(metalSky.onSidewalkRisk, 0.0, accuracy: 1e-6, "Sky-tilted camera with roadFrac==0 must yield 0.0 onSidewalkRisk on Metal, got \(metalSky.onSidewalkRisk)")
         XCTAssertEqual(cpuSky.onSidewalkRisk, 0.0, accuracy: 1e-6, "Sky-tilted camera with roadFrac==0 must yield 0.0 onSidewalkRisk on CPU, got \(cpuSky.onSidewalkRisk)")
     }
+
+    func testStage52SunlitNoonAsphaltYellowLineAndRoadSemSegSidewalkSuppression() throws {
+        // Reproduces E60 f0437_014.6s bright noon Miami sunlit asphalt (V ≈ 0.63..0.68, RGB=(168,162,150)):
+        // 1) Must classify sunlit asphalt as ASPHALT (NOT Sidewalk!), yielding onSidewalkRisk < 0.20
+        // 2) Double-yellow centerline painted on sunlit V=0.65 asphalt MUST pass dual-flank check (yellowConf >= 0.55)
+        // 3) Even brighter glare (V=0.79) with ANE RoadSemSeg sectorRoadFrac=[0.7, 0.8, 0.7] MUST stay suppressed (< 0.30),
+        //    while genuine off-road bright concrete sidewalk (V=0.86, sectorRoadFrac=[0.5, 0.05, 0.0]) MUST trigger >= 0.65!
+        let w = 1280, h = 720
+        let metalSensor = V3MetalLaneCurbSensor(preferMetal: true)
+        let cpuSensor = V3MetalLaneCurbSensor(preferMetal: false)
+
+        // (a) Sunlit V=0.65 asphalt + double-yellow centerline at xNorm=0.38
+        let noonPB = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(noonPB, x0: 0, y0: 0, x1: w, y1: h, r: 166, g: 162, b: 152) // V=0.651, S=0.084 sunlit asphalt!
+        paintBGRARect(noonPB, x0: 480, y0: Int(Double(h) * 0.44), x1: 486, y1: Int(Double(h) * 0.84), r: 238, g: 194, b: 38)
+        paintBGRARect(noonPB, x0: 490, y0: Int(Double(h) * 0.44), x1: 496, y1: Int(Double(h) * 0.84), r: 238, g: 194, b: 38)
+
+        let openRoad9: [Double] = [0.6, 0.7, 0.75, 0.8, 0.8, 0.75, 0.7, 0.6, 0.5]
+        let metalNoon = metalSensor.analyze(pixelBuffer: noonPB, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.50, sectorRoadFrac: [0.75, 0.82, 0.70])
+        let cpuNoon = cpuSensor.analyze(pixelBuffer: noonPB, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.50, sectorRoadFrac: [0.75, 0.82, 0.70])
+        XCTAssertLessThan(metalNoon.onSidewalkRisk, 0.20, "Noon sunlit asphalt must NOT trigger onSidewalkRisk, got \(metalNoon.onSidewalkRisk)")
+        XCTAssertLessThan(cpuNoon.onSidewalkRisk, 0.20)
+        XCTAssertGreaterThanOrEqual(metalNoon.yellowConf, 0.55, "Double-yellow line on V=0.65 sunlit asphalt must be detected on Metal, got \(metalNoon.yellowConf)")
+        XCTAssertGreaterThanOrEqual(cpuNoon.yellowConf, 0.55, "Double-yellow line on V=0.65 sunlit asphalt must be detected on CPU, got \(cpuNoon.yellowConf)")
+        XCTAssertLessThan(metalNoon.yellowLineX, -0.15)
+
+        // (b) Extreme noon glare (V=0.80) confirmed as ROAD by ANE VisionV31 (sectorRoadFrac[1]=0.78) -> suppressed < 0.30!
+        let glarePB = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(glarePB, x0: 0, y0: 0, x1: w, y1: h, r: 204, g: 200, b: 194)
+        let glareRoad = metalSensor.analyze(pixelBuffer: glarePB, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.55, sectorRoadFrac: [0.68, 0.78, 0.65])
+        XCTAssertLessThan(glareRoad.onSidewalkRisk, 0.30, "ANE RoadSemSeg-confirmed road must suppress glare sidewalk FP, got \(glareRoad.onSidewalkRisk)")
+
+        // (c) Real bright concrete sidewalk (V=0.86, E60 f0715) with ANE off-road (sectorRoadFrac[1]=0.05) -> MUST spike >= 0.65!
+        let realSwPB = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(realSwPB, x0: 0, y0: 0, x1: w, y1: h, r: 222, g: 218, b: 210) // V=0.87 bright sidewalk concrete
+        paintBGRARect(realSwPB, x0: 0, y0: Int(Double(h) * 0.44), x1: Int(Double(w) * 0.22), y1: h, r: 72, g: 74, b: 78) // street far left
+        let offRoad9: [Double] = [0.6, 0.4, 0.1, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0]
+        let realSw = metalSensor.analyze(pixelBuffer: realSwPB, corridorRoad9: offRoad9, roadCenterX: -0.60, roadFrac: 0.18, sectorRoadFrac: [0.45, 0.05, 0.0])
+        XCTAssertGreaterThanOrEqual(realSw.onSidewalkRisk, 0.65, "True off-road bright concrete sidewalk must spike onSidewalkRisk >= 0.65, got \(realSw.onSidewalkRisk)")
+    }
+
+    func testStage52MinimapGeoWaterAheadLeftRightLandBearingAndRotationInvariance() throws {
+        // 1280x720 minimap ROI [x: 28..291, y: 545..699], player arrow disc at (160, 662)
+        let w = 1280, h = 720
+        // Calibrated real GTA VI minimap RGBs measured from E65/E63/E59:
+        let waterR: UInt8 = 126, waterG: UInt8 = 171, waterB: UInt8 = 178
+        let roadR: UInt8 = 178, roadG: UInt8 = 176, roadB: UInt8 = 174
+        let parkR: UInt8 = 114, parkG: UInt8 = 145, parkB: UInt8 = 126
+
+        func paintChevron(_ pb: CVPixelBuffer, headingDeg: Double) {
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let cx = Int((Double(w) * 0.125).rounded())
+            let cy = Int((Double(h) * 0.919).rounded())
+            let rMax = max(5.0, Double(h) * 0.0155)
+            let ri = Int(ceil(rMax)) + 1
+            let rad = headingDeg * Double.pi / 180.0
+            let ux = sin(rad), uy = -cos(rad)
+            let vx = -uy, vy = ux
+            for dy in -ri...ri {
+                let py = cy + dy
+                if py < 0 || py >= h { continue }
+                for dx in -ri...ri {
+                    let px = cx + dx
+                    if px < 0 || px >= w { continue }
+                    if Double(dx * dx + dy * dy) > (rMax + 0.6) * (rMax + 0.6) { continue }
+                    let du = (Double(dx) * ux + Double(dy) * uy) / rMax
+                    let dv = abs(Double(dx) * vx + Double(dy) * vy) / rMax
+                    let inOuter = (du >= -0.40 && du <= 0.72) && (dv <= 0.46 * (0.72 - du) / 1.12)
+                    let inNotch = (du < -0.02) && (dv < 0.36 * (-0.02 - du) / 0.38)
+                    let lum: UInt8 = (inOuter && !inNotch) ? 245 : 26
+                    let off = py * bpr + px * 4
+                    ptr[off] = lum; ptr[off + 1] = lum; ptr[off + 2] = lum; ptr[off + 3] = 255
+                }
+            }
+        }
+
+        // (a) River directly AHEAD & LEFT of Jason (x < 175), dry gray road/shore to the RIGHT (x >= 175)
+        let riverLeftPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(riverLeftPB, x0: 20, y0: 540, x1: 175, y1: 710, r: waterR, g: waterG, b: waterB)
+        paintBGRARect(riverLeftPB, x0: 175, y0: 540, x1: 300, y1: 710, r: roadR, g: roadG, b: roadB)
+        paintChevron(riverLeftPB, headingDeg: 0.0)
+
+        let geoA = WorldModelV3Pipeline.scanMinimapNavigation(riverLeftPB).minimapGeo
+        XCTAssertGreaterThanOrEqual(geoA.landConf, 0.70, "Clear minimap must yield high landConf, got \(geoA.landConf)")
+        XCTAssertGreaterThanOrEqual(geoA.waterAhead, 0.45, "River ahead must raise waterAhead >= 0.45, got \(geoA.waterAhead)")
+        XCTAssertGreaterThanOrEqual(geoA.waterLeft, 0.80, "River on left must raise waterLeft >= 0.80, got \(geoA.waterLeft)")
+        XCTAssertLessThan(geoA.waterRight, 0.20, "Dry road on right must keep waterRight < 0.20, got \(geoA.waterRight)")
+        XCTAssertGreaterThan(geoA.landBearing, 0.50, "Dry shore on right must steer landBearing > +0.50, got \(geoA.landBearing)")
+
+        // (b) Pure dry gray road + green park -> waterAhead/Left/Right == 0.0, roadAhead >= 0.70 (green park != water!)
+        let dryParkPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(dryParkPB, x0: 20, y0: 540, x1: 115, y1: 710, r: parkR, g: parkG, b: parkB) // green park left
+        paintBGRARect(dryParkPB, x0: 115, y0: 540, x1: 300, y1: 710, r: roadR, g: roadG, b: roadB) // light-gray road ahead & right
+        paintChevron(dryParkPB, headingDeg: 0.0)
+
+        let geoB = WorldModelV3Pipeline.scanMinimapNavigation(dryParkPB).minimapGeo
+        XCTAssertGreaterThanOrEqual(geoB.landConf, 0.70)
+        XCTAssertEqual(geoB.waterAhead, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(geoB.waterLeft, 0.0, accuracy: 1e-6, "Green park must NOT false-trigger waterLeft, got \(geoB.waterLeft)")
+        XCTAssertEqual(geoB.waterRight, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(geoB.roadAhead, 0.70, "Gray road ahead must yield roadAhead >= 0.70, got \(geoB.roadAhead)")
+
+        // (c) Rotation invariance: water on TOP half (y < 660), dry road on BOTTOM half (y >= 660), arrow facing RIGHT (+90°)
+        //     -> water is now strictly on ego's LEFT (waterLeft >= 0.80) and dry shore is on ego's RIGHT (landBearing > +0.50)!
+        let rotPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(rotPB, x0: 20, y0: 540, x1: 300, y1: 660, r: waterR, g: waterG, b: waterB)
+        paintBGRARect(rotPB, x0: 20, y0: 660, x1: 300, y1: 710, r: roadR, g: roadG, b: roadB)
+        paintChevron(rotPB, headingDeg: 90.0)
+
+        let navRot = WorldModelV3Pipeline.scanMinimapNavigation(rotPB)
+        XCTAssertLessThan(abs(WorldModelV3Pipeline.wrapDegrees180(navRot.arrowHeadingDeg - 90.0)), 8.0)
+        XCTAssertGreaterThanOrEqual(navRot.minimapGeo.waterLeft, 0.75, "With arrow at +90° and water north, waterLeft must be >= 0.75, got \(navRot.minimapGeo.waterLeft)")
+        XCTAssertGreaterThan(navRot.minimapGeo.landBearing, 0.45, "With arrow at +90° and dry road south, landBearing must steer right (> +0.45), got \(navRot.minimapGeo.landBearing)")
+    }
+
+    func testStage52MinimapGeoPoliceRedBlueFlashZerosLandConf() throws {
+        let w = 1280, h = 720
+        // (a) Bright RED police wanted minimap flash -> landConf MUST drop to 0.0!
+        let redFlashPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(redFlashPB, x0: 20, y0: 540, x1: 300, y1: 710, r: 215, g: 55, b: 58)
+        let redGeo = WorldModelV3Pipeline.scanMinimapNavigation(redFlashPB).minimapGeo
+        XCTAssertEqual(redGeo.landConf, 0.0, accuracy: 1e-6, "Police red flash must zero landConf, got \(redGeo.landConf)")
+        XCTAssertEqual(redGeo.waterAhead, 0.0, accuracy: 1e-6)
+
+        // (b) Bright ROYAL BLUE police wanted minimap flash -> landConf MUST drop to 0.0 (never confuse with water!)
+        let blueFlashPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(blueFlashPB, x0: 20, y0: 540, x1: 300, y1: 710, r: 45, g: 92, b: 225)
+        let blueGeo = WorldModelV3Pipeline.scanMinimapNavigation(blueFlashPB).minimapGeo
+        XCTAssertEqual(blueGeo.landConf, 0.0, accuracy: 1e-6, "Police blue flash must zero landConf, got \(blueGeo.landConf)")
+        XCTAssertEqual(blueGeo.waterAhead, 0.0, accuracy: 1e-6)
+    }
+
+    func testStage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_stage52_geo", function*(ctx, cfg) {
+          while (true) {
+            const g = ctx.obs.minimapGeo;
+            yield {
+              lx: Number(g.landBearing),
+              ly: Number(g.landConf),
+              rx: Number(g.waterAhead),
+              ry: Number(g.roadAhead),
+              r2: Number(g.waterLeft),
+              l2: Number(g.waterRight),
+              tag: "geo:" + Number(g.waterAhead).toFixed(2) + "|" + Number(g.landBearing).toFixed(2)
+            };
+          }
+        });
+        """
+        let geo = V3MinimapGeoSnapshot(waterAhead: 0.72, waterLeft: 0.85, waterRight: 0.10, roadAhead: 0.15, landBearing: 0.78, landConf: 0.91)
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage52_geo").get()
+        let obs = MinimalObs(
+            s1: "in_water",
+            motion: 2.0,
+            zDelta: 0.08,
+            dt: 1.0 / 60.0,
+            engineRunning: false,
+            minimapGeo: geo,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.lx, 0.78, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ly, 0.91, accuracy: 1e-4)
+        XCTAssertEqual(res.action.rx, 0.72, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ry, 0.15, accuracy: 1e-4)
+        XCTAssertEqual(res.action.r2, 0.85, accuracy: 1e-4)
+        XCTAssertEqual(res.action.l2, 0.10, accuracy: 1e-4)
+        XCTAssertEqual(res.action.tag, "geo:0.72|0.78")
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_water",
+            motionEma: 2.0,
+            upperHoodLCR: [0.8, 0.8, 0.8],
+            rawFrameDiff: 2.0,
+            actConf: 0.8,
+            rawActConf: 0.9,
+            oodConf: 0.9,
+            rawNeuralRiskProb: 0.1,
+            fsmActive: true,
+            fsmDryRun: false,
+            fsmTag: "pos:swim_to_shore_stroke",
+            fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(),
+            appliedAction: V3ClipActionSnapshot(),
+            divergenceDetected: false,
+            minimapGeo: geo
+        )
+        let telDict = tel.toDictionary()
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(telDict))
+        let geoDict = try XCTUnwrap(telDict["minimapGeo"] as? [String: Any])
+        XCTAssertEqual((geoDict["landBearing"] as? Double) ?? 0.0, 0.78, accuracy: 1e-4)
+        XCTAssertEqual((geoDict["waterAhead"] as? Double) ?? 0.0, 0.72, accuracy: 1e-4)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertNotNil(obsSchema?["minimapGeo"], "/help/fsm?format=json obsSchema must document minimapGeo")
+    }
 }
 
 #if !canImport(XCTest)
@@ -1622,6 +1829,22 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad() throws {
         try CorridorFusionSensorTests().testStage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad()
     }
+
+    @Test func stage52SunlitNoonAsphaltYellowLineAndRoadSemSegSidewalkSuppression() throws {
+        try CorridorFusionSensorTests().testStage52SunlitNoonAsphaltYellowLineAndRoadSemSegSidewalkSuppression()
+    }
+
+    @Test func stage52MinimapGeoWaterAheadLeftRightLandBearingAndRotationInvariance() throws {
+        try CorridorFusionSensorTests().testStage52MinimapGeoWaterAheadLeftRightLandBearingAndRotationInvariance()
+    }
+
+    @Test func stage52MinimapGeoPoliceRedBlueFlashZerosLandConf() throws {
+        try CorridorFusionSensorTests().testStage52MinimapGeoPoliceRedBlueFlashZerosLandConf()
+    }
+
+    @Test func stage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM() throws {
+        try CorridorFusionSensorTests().testStage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -1680,6 +1903,18 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad", {
             try CorridorFusionSensorTests().testStage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad()
+        }),
+        ("CorridorFusionSensorTests.testStage52SunlitNoonAsphaltYellowLineAndRoadSemSegSidewalkSuppression", {
+            try CorridorFusionSensorTests().testStage52SunlitNoonAsphaltYellowLineAndRoadSemSegSidewalkSuppression()
+        }),
+        ("CorridorFusionSensorTests.testStage52MinimapGeoWaterAheadLeftRightLandBearingAndRotationInvariance", {
+            try CorridorFusionSensorTests().testStage52MinimapGeoWaterAheadLeftRightLandBearingAndRotationInvariance()
+        }),
+        ("CorridorFusionSensorTests.testStage52MinimapGeoPoliceRedBlueFlashZerosLandConf", {
+            try CorridorFusionSensorTests().testStage52MinimapGeoPoliceRedBlueFlashZerosLandConf()
+        }),
+        ("CorridorFusionSensorTests.testStage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM", {
+            try CorridorFusionSensorTests().testStage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

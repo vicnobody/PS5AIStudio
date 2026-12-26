@@ -813,6 +813,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 resp["lane"] = out.s1.lane.toDictionary()
                 resp["traffic"] = out.s1.traffic.toDictionary()
                 resp["route"] = out.s1.route.toDictionary()
+                resp["minimapGeo"] = out.s1.minimapGeo.toDictionary()
                 resp["roadCenterX"] = (out.s1.roadCenterX * 1000.0).rounded() / 1000.0
                 resp["hasRoad"] = out.s1.hasRoad
                 let data = (try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)

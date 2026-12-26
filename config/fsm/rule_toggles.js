@@ -729,7 +729,7 @@
     const hasVehProx9S5 = Boolean(trafficS5Pre && Array.isArray(trafficS5Pre.vehProx9) && trafficS5Pre.vehProx9.length === 9);
     const yellowActivePre = Boolean(
       laneS5Pre &&
-      (Number(laneS5Pre.yellowConf) || 0) >= 0.45 &&
+      (Number(laneS5Pre.yellowConf) || 0) >= 0.18 &&
       laneS5Pre.yellowLineX !== undefined && laneS5Pre.yellowLineX !== null && Number.isFinite(Number(laneS5Pre.yellowLineX))
     );
     const yellowXPre = yellowActivePre ? clamp(Number(laneS5Pre.yellowLineX), -1.0, 1.0) : -1.0;
@@ -1063,7 +1063,7 @@
         }
         r2 = Math.min(r2, mode === "evade" ? 0.52 : 0.38);
       } else {
-        if (yellowConf >= 0.45 && hasYellowX && yellowLineX > -0.10 && !intentionalLeftTurn && maxRightPole < 0.78) {
+        if (yellowConf >= 0.18 && hasYellowX && yellowLineX > -0.10 && !intentionalLeftTurn && maxRightPole < 0.78) {
           const keepRightMin = clamp((yellowLineX + 0.24) * 0.85, 0.18, 0.46);
           if (lx < keepRightMin) lx = clamp(keepRightMin, -maxSteer, maxSteer);
         } else if (laneConf >= 0.45 && hasRightLaneX && uC >= 0.48 && (xNav === null || Math.abs(xNav) < 0.35)) {
@@ -1100,7 +1100,7 @@
         }
       } else if (dist <= 0.48 || closing > 0.12) {
         const rightSafe = Boolean(rightFreeRaw && maxRightPole < 0.72 && onSidewalkRisk < 0.55);
-        const yellowBlocksLeft = Boolean(yellowConf >= 0.45 && hasYellowX && yellowLineX > -0.22);
+        const yellowBlocksLeft = Boolean(yellowConf >= 0.18 && hasYellowX && yellowLineX > -0.22);
         const leftSafe = Boolean(leftFreeRaw && maxLeftPole < 0.72 && !yellowBlocksLeft);
 
         if (!garageEntryMode && (rightSafe || leftSafe)) {
@@ -1215,6 +1215,38 @@
   }
 
   /**
+   * Stage-5.2 Minimap Water & Road Radar (`obs.minimapGeo`, #762):
+   * Feature-detected helper returning water-cliff & land-bearing guidance whenever `landConf >= 0.35`
+   * (zeroed automatically by Swift when red/blue police minimap flashes wash out colors!).
+   * Returns null when `obs.minimapGeo` is absent -> 100% backward-compatible on Stage-5.1!
+   */
+  function readMinimapGeoShield(obs) {
+    if (!obs || !obs.minimapGeo || typeof obs.minimapGeo !== "object") return null;
+    const g = obs.minimapGeo;
+    const landConf = clamp(Number(g.landConf) || 0.0, 0.0, 1.0);
+    if (landConf < 0.35) return null;
+    const waterAhead = clamp(Number(g.waterAhead) || 0.0, 0.0, 1.0);
+    const waterLeft = clamp(Number(g.waterLeft) || 0.0, 0.0, 1.0);
+    const waterRight = clamp(Number(g.waterRight) || 0.0, 0.0, 1.0);
+    const roadAhead = clamp(Number(g.roadAhead) || 0.0, 0.0, 1.0);
+    const landBearing = clamp(Number(g.landBearing) || 0.0, -1.0, 1.0);
+    const cliffActive = waterAhead >= 0.30;
+    const safeTurn = Math.abs(landBearing) >= 0.22
+      ? landBearing
+      : (waterRight >= waterLeft ? -0.82 : 0.82);
+    return {
+      waterAhead: waterAhead,
+      waterLeft: waterLeft,
+      waterRight: waterRight,
+      roadAhead: roadAhead,
+      landBearing: landBearing,
+      landConf: landConf,
+      cliffActive: cliffActive,
+      safeTurn: clamp(safeTurn, -1.0, 1.0),
+    };
+  }
+
+  /**
    * Prevents switch_seat CV probe spam while moving or during crashGrace/flicker:
    * requires strictly obs.s1 === "in_vehicle" AND motion < 1.5 AND not in emergency/unstuck.
    */
@@ -1250,6 +1282,7 @@
     computeCorridorDriveAction: computeCorridorSteerAndThrottle,
     hasStage5Chassis: hasStage5Chassis,
     applyStage5DrivingChassis: applyStage5DrivingChassis,
+    readMinimapGeoShield: readMinimapGeoShield,
     isEgoStuckFrame: isEgoStuckFrame,
     isWallWedgeFrame: isWallWedgeFrame,
     canProbeSwitchSeat: canProbeSwitchSeat,

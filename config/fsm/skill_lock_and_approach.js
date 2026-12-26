@@ -885,6 +885,16 @@
           outRx = round4(clamp(openSign * 0.42, -0.44, 0.44));
         }
 
+        // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER walk off seawalls/riverbanks during lock_acquire_target!
+        const C_geoAcq = globalThis.__FSM_DRIVING_CORE__;
+        const geoAcq = (C_geoAcq && typeof C_geoAcq.readMinimapGeoShield === "function") ? C_geoAcq.readMinimapGeoShield(obs) : null;
+        if (geoAcq && geoAcq.cliffActive) {
+          walkLx = round4(clamp(geoAcq.safeTurn * 0.90, -0.85, 0.85));
+          walkLy = geoAcq.waterAhead >= 0.60 ? -0.25 : -0.70;
+          outRx = round4(clamp(geoAcq.safeTurn * 0.42, -0.42, 0.42));
+          outButtons = [];
+        }
+
         yield {
           lx: walkLx,
           ly: round4(walkLy),
@@ -1090,6 +1100,14 @@
 
         const snagActive = snagEscapeLeftSec > 0.0;
         const ctrl = computeApproachServoControl(obs, corridor, track, o, prevRx, snagActive);
+        // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER walk off a waterfront seawall during lock_approach_flank!
+        const C_geoApp = globalThis.__FSM_DRIVING_CORE__;
+        const geoApp = (C_geoApp && typeof C_geoApp.readMinimapGeoShield === "function") ? C_geoApp.readMinimapGeoShield(obs) : null;
+        if (geoApp && geoApp.cliffActive) {
+          ctrl.lx = round4(clamp(geoApp.safeTurn * 0.90, -0.85, 0.85));
+          ctrl.ly = geoApp.waterAhead >= 0.60 ? -0.25 : -0.65;
+          ctrl.rx = round4(clamp(geoApp.safeTurn * 0.42, -0.42, 0.42));
+        }
         prevRx = ctrl.rx;
         if (ctrl.sidestepping) {
           sidestepTicks += 1;

@@ -177,6 +177,49 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// Stage-5.2 Minimap Water & Road Radar (`ctx.obs.minimapGeo`, `< 0.03 ms` CPU):
+/// Classifies cyan-blue river/ocean water vs neutral light-gray drivable roads/land around the player arrow,
+/// suppressing `landConf` to `0.0` during red/blue police minimap flashes.
+public struct V3MinimapGeoSnapshot: Codable, Equatable, Sendable {
+    public let waterAhead: Double
+    public let waterLeft: Double
+    public let waterRight: Double
+    public let roadAhead: Double
+    /// Heading-corrected steer in `[-1, +1]` pointing toward nearest/strongest dry land & road away from water.
+    public let landBearing: Double
+    /// Overall minimap water/land radar confidence in `[0, 1]` (`0.0` during police red/blue flash or non-minimap screens).
+    public let landConf: Double
+
+    public init(
+        waterAhead: Double = 0.0,
+        waterLeft: Double = 0.0,
+        waterRight: Double = 0.0,
+        roadAhead: Double = 0.0,
+        landBearing: Double = 0.0,
+        landConf: Double = 0.0
+    ) {
+        self.waterAhead = waterAhead.isFinite ? max(0.0, min(1.0, waterAhead)) : 0.0
+        self.waterLeft = waterLeft.isFinite ? max(0.0, min(1.0, waterLeft)) : 0.0
+        self.waterRight = waterRight.isFinite ? max(0.0, min(1.0, waterRight)) : 0.0
+        self.roadAhead = roadAhead.isFinite ? max(0.0, min(1.0, roadAhead)) : 0.0
+        self.landBearing = landBearing.isFinite ? max(-1.0, min(1.0, landBearing)) : 0.0
+        self.landConf = landConf.isFinite ? max(0.0, min(1.0, landConf)) : 0.0
+    }
+
+    public static let empty = V3MinimapGeoSnapshot()
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "waterAhead": (waterAhead * 1000.0).rounded() / 1000.0,
+            "waterLeft": (waterLeft * 1000.0).rounded() / 1000.0,
+            "waterRight": (waterRight * 1000.0).rounded() / 1000.0,
+            "roadAhead": (roadAhead * 1000.0).rounded() / 1000.0,
+            "landBearing": (landBearing * 1000.0).rounded() / 1000.0,
+            "landConf": (landConf * 1000.0).rounded() / 1000.0
+        ]
+    }
+}
+
 // MARK: - Stateful Causal Traffic Tracker (< 0.04 ms CPU)
 
 /// Stateful causal lead-vehicle tracker computing `V3TrafficSnapshot` from `VisionV31` `sem_logits` (`class 3 = Vehicle`),
@@ -187,6 +230,8 @@ public struct V3TrafficTracker: Sendable {
     private var prevLeadCx: Double = 0.0
     private var prevTs: TimeInterval = 0.0
     private var closingRateEma: Double = 0.0
+    /// Stage-5.2: latest lower-band `[left, center, right]` raw SemSeg `Road` fractions for sunlit sidewalk fusion.
+    public private(set) var lastSectorRoadFrac: [Double] = [0.0, 0.0, 0.0]
 
     public init() {}
 
@@ -196,9 +241,10 @@ public struct V3TrafficTracker: Sendable {
         prevLeadCx = 0.0
         prevTs = 0.0
         closingRateEma = 0.0
+        lastSectorRoadFrac = [0.0, 0.0, 0.0]
     }
 
-    /// Computes stateless `vehProx9`, lead car geometry (`cx`, `width`, `dist`), and `openLaneMask` from `depth` + `sem_logits`.
+    /// Computes stateless `vehProx9`, lead car geometry (`cx`, `width`, `dist`), `openLaneMask`, and lower-band `sectorRoadFrac`.
     public static func computeTrafficFrame(
         depthArr: MLMultiArray?,
         semArr: MLMultiArray?,
@@ -206,7 +252,7 @@ public struct V3TrafficTracker: Sendable {
         corridorDepth9: [Double],
         corridorRoad9: [Double],
         maskEgoVehicle: Bool = true
-    ) -> (vehProx9: [Double], leadPresent: Bool, leadCx: Double, leadWidth: Double, leadDist: Double, openLaneMask: [Bool]) {
+    ) -> (vehProx9: [Double], leadPresent: Bool, leadCx: Double, leadWidth: Double, leadDist: Double, openLaneMask: [Bool], sectorRoadFrac: [Double]) {
         let safePole = poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)
         let safeDepth = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
         let safeRoad = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
@@ -242,13 +288,14 @@ public struct V3TrafficTracker: Sendable {
         }
 
         let emptyVeh9 = Array(repeating: 0.0, count: 9)
+        let emptySecRoad = [0.0, 0.0, 0.0]
         guard let dArr = depthArr, let sArr = semArr else {
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil), emptySecRoad)
         }
         let dRank = dArr.shape.count
         let sRank = sArr.shape.count
         guard dRank >= 2, sRank >= 3 else {
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil), emptySecRoad)
         }
         let dH = dArr.shape[dRank - 2].intValue
         let dW = dArr.shape[dRank - 1].intValue
@@ -256,7 +303,7 @@ public struct V3TrafficTracker: Sendable {
         let sH = sArr.shape[sRank - 2].intValue
         let sW = sArr.shape[sRank - 1].intValue
         guard dH >= 8, dW >= 18, sC >= 4, sH >= 8, sW >= 18 else {
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil), emptySecRoad)
         }
 
         let numClasses = min(8, sC)
@@ -279,7 +326,7 @@ public struct V3TrafficTracker: Sendable {
             let p = dArr.dataPointer.bindMemory(to: Double.self, capacity: dArr.count)
             readDepth = { p[$0] }
         default:
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil), emptySecRoad)
         }
 
         let readSemClass: (Int) -> Int
@@ -318,7 +365,7 @@ public struct V3TrafficTracker: Sendable {
                 return bestC
             }
         default:
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil), emptySecRoad)
         }
 
         let y0 = max(0, min(dH - 1, Int(Double(dH) * 0.28)))
@@ -449,7 +496,7 @@ public struct V3TrafficTracker: Sendable {
             leadDist = max(0.0, min(1.0, 1.0 - bestProx))
         }
 
-        return (vehProx9, leadPresent, leadCx, leadWidth, leadDist, buildOpenMask(vehProx9, sectorRoadFrac: sectorRoadFrac))
+        return (vehProx9, leadPresent, leadCx, leadWidth, leadDist, buildOpenMask(vehProx9, sectorRoadFrac: sectorRoadFrac), sectorRoadFrac)
     }
 
     /// Updates causal lead-vehicle closingRate and returns the complete `V3TrafficSnapshot`.
@@ -470,6 +517,7 @@ public struct V3TrafficTracker: Sendable {
             corridorRoad9: corridorRoad9,
             maskEgoVehicle: maskEgoVehicle
         )
+        lastSectorRoadFrac = frame.sectorRoadFrac
         let ts = nowTs.isFinite ? nowTs : (prevTs + 0.0167)
         let dtRaw = prevTs > 0 ? (ts - prevTs) : 0.0
         var closingRate = 0.0
@@ -630,18 +678,19 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
 
         bool isYellowColor = (hsv.x >= 30.0f && hsv.x <= 66.0f && hsv.y >= 0.30f && hsv.z >= 0.36f
                               && (c.r - c.b) >= 0.22f && c.g >= 0.26f);
-        // Stage-5.1: require neutral asphalt on BOTH flanks (±24px @ 720p) to reject golden canal water & warm building walls
-        bool leftNeutral = (hsvL.y < 0.24f && hsvL.z >= 0.08f && hsvL.z < 0.58f);
-        bool rightNeutral = (hsvR.y < 0.24f && hsvR.z >= 0.08f && hsvR.z < 0.58f);
+        // Stage-5.2: allow bright noon-sunlit asphalt flanks (V < 0.78) while keeping dual-flank low-sat rejection of canal water & warm stucco walls
+        bool leftNeutral = (hsvL.y < 0.26f && hsvL.z >= 0.08f && hsvL.z < 0.78f);
+        bool rightNeutral = (hsvR.y < 0.26f && hsvR.z >= 0.08f && hsvR.z < 0.78f);
         bool isYellowLine = isYellowColor && leftNeutral && rightNeutral;
 
         float minFlankV = min(hsvL.z, hsvR.z);
-        bool isWhiteLine = (!isYellowLine) && (hsv.z >= 0.70f && hsv.y <= 0.16f)
-                           && ((hsv.z - minFlankV) >= 0.16f) && (minFlankV <= 0.56f);
+        bool isWhiteLine = (!isYellowLine) && (hsv.z >= 0.78f && hsv.y <= 0.16f)
+                           && ((hsv.z - minFlankV) >= 0.14f) && (minFlankV <= 0.72f);
 
-        bool isAsphalt = (!isYellowLine && !isWhiteLine) && (hsv.y <= 0.22f && hsv.z >= 0.10f && hsv.z <= 0.52f);
-        bool isSidewalk = (!isYellowLine && !isWhiteLine) && (hsv.y <= 0.20f && hsv.z >= 0.56f
-                          && hsvL.z >= 0.48f && hsvR.z >= 0.48f);
+        // Stage-5.2: sunlit Miami noon asphalt spans V in [0.10..0.73] (S <= 0.25); bright concrete sidewalk starts at V >= 0.74
+        bool isAsphalt = (!isYellowLine && !isWhiteLine) && (hsv.y <= 0.25f && hsv.z >= 0.10f && hsv.z <= 0.73f);
+        bool isSidewalk = (!isYellowLine && !isWhiteLine) && (hsv.y <= 0.20f && hsv.z >= 0.74f
+                          && hsvL.z >= 0.64f && hsvR.z >= 0.64f);
 
         if (isYellowLine) {
             atomic_fetch_add_explicit(&tgBins[base + 0u], 1u, memory_order_relaxed);
@@ -815,7 +864,8 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         corridorRoad9: [Double],
         roadCenterX: Double,
         roadFrac: Double,
-        maskEgoCar: Bool = true
+        maskEgoCar: Bool = true,
+        sectorRoadFrac: [Double] = []
     ) -> V3LaneSnapshot {
         guard let pb = pixelBuffer else { return .empty }
         let w = CVPixelBufferGetWidth(pb)
@@ -992,7 +1042,8 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
             corridorRoad9: corridorRoad9,
             roadCenterX: roadCenterX,
             roadFrac: roadFrac,
-            gpuMs: gpuMs
+            gpuMs: gpuMs,
+            sectorRoadFrac: sectorRoadFrac
         )
     }
 
@@ -1107,18 +1158,18 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
 
                 let isYellowColor = (hsv.h >= 30.0 && hsv.h <= 66.0 && hsv.s >= 0.30 && hsv.v >= 0.36
                                      && (c.0 - c.2) >= 0.22 && c.1 >= 0.26)
-                // Stage-5.1: require neutral asphalt on BOTH flanks (±24px @ 720p) to reject golden canal water & warm building walls
-                let leftNeutral = (hsvL.s < 0.24 && hsvL.v >= 0.08 && hsvL.v < 0.58)
-                let rightNeutral = (hsvR.s < 0.24 && hsvR.v >= 0.08 && hsvR.v < 0.58)
+                // Stage-5.2: allow bright noon-sunlit asphalt flanks (V < 0.78) while keeping dual-flank low-sat rejection of canal water & warm stucco walls
+                let leftNeutral = (hsvL.s < 0.26 && hsvL.v >= 0.08 && hsvL.v < 0.78)
+                let rightNeutral = (hsvR.s < 0.26 && hsvR.v >= 0.08 && hsvR.v < 0.78)
                 let isYellowLine = isYellowColor && leftNeutral && rightNeutral
 
                 let minFlankV = min(hsvL.v, hsvR.v)
-                let isWhiteLine = !isYellowLine && (hsv.v >= 0.70 && hsv.s <= 0.16)
-                                  && ((hsv.v - minFlankV) >= 0.16) && (minFlankV <= 0.56)
+                let isWhiteLine = !isYellowLine && (hsv.v >= 0.78 && hsv.s <= 0.16)
+                                  && ((hsv.v - minFlankV) >= 0.14) && (minFlankV <= 0.72)
 
-                let isAsphalt = !isYellowLine && !isWhiteLine && (hsv.s <= 0.22 && hsv.v >= 0.10 && hsv.v <= 0.52)
-                let isSidewalk = !isYellowLine && !isWhiteLine && (hsv.s <= 0.20 && hsv.v >= 0.56
-                                 && hsvL.v >= 0.48 && hsvR.v >= 0.48)
+                let isAsphalt = !isYellowLine && !isWhiteLine && (hsv.s <= 0.25 && hsv.v >= 0.10 && hsv.v <= 0.73)
+                let isSidewalk = !isYellowLine && !isWhiteLine && (hsv.s <= 0.20 && hsv.v >= 0.74
+                                 && hsvL.v >= 0.64 && hsvR.v >= 0.64)
 
                 let b = max(0, min(63, Int(((xNorm - 0.04) / 0.92) * 64.0)))
                 let base = b * 6
@@ -1145,7 +1196,8 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         corridorRoad9: [Double],
         roadCenterX: Double,
         roadFrac: Double,
-        gpuMs: Double
+        gpuMs: Double,
+        sectorRoadFrac: [Double] = []
     ) -> V3LaneSnapshot {
         guard bins.count == Self.totalCounters else { return V3LaneSnapshot(gpuMs: gpuMs) }
         let safeRoad9 = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
@@ -1334,9 +1386,11 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         let laneConf = max(0.0, min(1.0, max(yellowConf, max(whiteBoundConf * 0.85, asphaltConf * (bestBandLen >= 6 ? 0.80 : 0.45)))))
 
         // 4. Sidewalk Intrusion Risk (`onSidewalkRisk`)
-        // Stage-5.1: require street context (`roadFrac >= 0.04 || totalAsphaltBins >= 4`) so sky-tilted cloud cameras never false-trigger!
+        // Stage-5.2: require street context (`roadFrac >= 0.04 || totalAsphaltBins >= 4`) AND suppress false sidewalk
+        // risk on bright noon-sunlit asphalt when ANE VisionV31 `RoadSemSeg` confirms drivable road in the center lane!
         let minSidewalkHits = max(18.0, denom * 1.4)
         let centerRoadScore = (safeRoad9[3] + safeRoad9[4] + safeRoad9[5]) / 3.0
+        let centerRawRoad = sectorRoadFrac.count == 3 ? sectorRoadFrac[1] : 0.0
         let hasStreetForSidewalk = (roadFrac >= 0.04 || totalAsphaltBins >= 4)
         var onSidewalkRisk = 0.0
         if hasStreetForSidewalk && nearSidewalkFlank >= minSidewalkHits {
@@ -1344,7 +1398,10 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
             let flankRatio = nearSidewalkFlank / max(1.0, flankTotal)
             let coverageScale = min(1.0, nearSidewalkFlank / (minSidewalkHits * 2.5))
             var risk = flankRatio * (0.65 + 0.35 * coverageScale)
-            if centerRoadScore < 0.25 {
+            if centerRawRoad >= 0.45 {
+                // ANE VisionV31 confirms center driving lane is real road asphalt -> suppress sunlit glare FP!
+                risk *= 0.25
+            } else if centerRoadScore < 0.25 && centerRawRoad < 0.22 {
                 risk += 0.22 * flankRatio
             } else if centerRoadScore >= 0.55 && nearAsphaltFlank >= nearSidewalkFlank {
                 risk *= 0.45

@@ -9972,12 +9972,16 @@ test("Stage-5 Chassis (1/4 — obs.lane): (a) yellowConf>=0.45 keeps ego strictl
     poleProx9:      [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.12, 0.15, 0.18],
   }, overrides));
 
-  // (a) Yellow centerline creeping right (`yellowLineX=+0.05, yellowConf=0.80`): keep right (`lx >= +0.18`)
+  // (a) Yellow centerline creeping right (`yellowLineX=+0.05, yellowConf=0.80` AND Stage-5.2 calibrated `yellowConf=0.208 >= 0.18`): keep right (`lx >= +0.18`)
   const rYel = hostL.tick(baseLaneObs({
     lane: { rightLaneX: 0.35, yellowLineX: 0.05, yellowConf: 0.80, laneWidth: 0.45, laneConf: 0.75, onSidewalkRisk: 0.05, gpuMs: 0.22 },
   }));
   assert.equal(rYel.flags.lastMaskedInputs.length, 0);
   assert.ok(rYel.action.lx >= 0.18, `yellowLineX=+0.05 must keep ego strictly right of yellow centerline (lx>=0.18), got lx=${rYel.action.lx}`);
+  const rYelS52 = hostL.tick(baseLaneObs({
+    lane: { rightLaneX: 0.388, yellowLineX: -0.05, yellowConf: 0.208, laneWidth: 0.35, laneConf: 0.85, onSidewalkRisk: 0.0, gpuMs: 0.50 },
+  }));
+  assert.ok(rYelS52.action.lx >= 0.18, `Stage-5.2 calibrated yellowConf=0.208 (>=0.18) must keep ego strictly right of yellowLineX, got lx=${rYelS52.action.lx}`);
 
   // (b) Gentle right-lane centering (`rightLaneX=+0.30, laneConf=0.85`, yellow safely on left `-0.45`)
   const rCen = hostL.tick(baseLaneObs({
@@ -10247,6 +10251,95 @@ test("Pit Stop 64 (#754 Epoch 64 c04 barnacle bridge piling trap): minimapDiff=2
   assert.ok(cameraTurnTicks >= 16, `must execute ~2.4s K6-clean 90° camera rotation (|rx|=0.42), got ${cameraTurnTicks} ticks`);
   assert.ok(straightParallelTicks >= 80, `after 90° camera turn, must commit straight parallel swim (ly=-0.90, rx=0) along seawall instead of turning back into concrete, got ${straightParallelTicks} ticks`);
   assert.ok(squareGrabs >= 10, `must pulse K6-clean square every ~1.2s during 20s parallel seawall swim, got ${squareGrabs}`);
+});
+
+test("Stage-5.2 Minimap Water & Road Radar (1/2 — On-Foot Water Cliff Shield): waterAhead>=0.30 && landConf>=0.35 overrides evade_police_sprint, lock_acquire_target, lock_approach_flank, & phantom_steal_road_escape toward landBearing (0 K6 masks), while low landConf<0.35 (police flash) cleanly falls back", () => {
+  const cliffGeo = { waterAhead: 0.65, waterLeft: 0.55, waterRight: 0.05, roadAhead: 0.0, landBearing: 0.78, landConf: 0.85 };
+  const baseCliffObs = (extra) => makeObs(Object.assign({
+    dt: 0.10, s1: "on_foot", motion: 2.5,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.90, 0.90, 0.88, 0.88, 0.88, 0.85, 0.75, 0.70, 0.65], // river ahead looks deep!
+    corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    minimapGeo: cliffGeo,
+  }, extra));
+
+  // (a) evade_police_sprint turns RIGHT onto land instead of sprinting into deep left/ahead river!
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 4.0 });
+  const rEv = hEv.tick(baseCliffObs({ isWanted: true, s1ActiveStates: ["is_on_foot", "is_wanted"] }));
+  assert.equal(rEv.flags.lastMaskedInputs.length, 0);
+  assert.equal(rEv.action.tag, "pos:evade_police_sprint");
+  assert.ok(rEv.action.lx >= 0.55 && rEv.action.rx >= 0.25, `evade_police_sprint must turn RIGHT toward landBearing=+0.78, got lx=${rEv.action.lx} rx=${rEv.action.rx}`);
+
+  // (b) lock_acquire_target turns RIGHT away from water cliff
+  const hAcq = createHost({ matcher: () => 0.0 });
+  hAcq.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  const rAcq = hAcq.tick(baseCliffObs({ vehFrac: 0.0, lowerCenterVehFrac: 0.0 }));
+  assert.equal(rAcq.flags.lastMaskedInputs.length, 0);
+  assert.equal(rAcq.action.tag, "pos:lock_acquire_target");
+  assert.ok(rAcq.action.lx >= 0.55 && rAcq.action.rx >= 0.25, `lock_acquire_target must turn RIGHT toward landBearing=+0.78, got lx=${rAcq.action.lx} rx=${rAcq.action.rx}`);
+
+  // (c) lock_approach_flank turns RIGHT away from water cliff even if a distant car is across the water on left (cx=0.22)!
+  const hApp = createHost({ matcher: () => 0.0 });
+  hApp.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  const rApp = hApp.tick(baseCliffObs({ nearestVeh: [0.22, 0.55, 0.14, 0.14, 0.85], vehFrac: 0.05 }));
+  assert.equal(rApp.flags.lastMaskedInputs.length, 0);
+  assert.equal(rApp.action.tag, "pos:lock_approach_flank");
+  assert.ok(rApp.action.lx >= 0.55 && rApp.action.rx >= 0.25, `lock_approach_flank must obey Water Cliff Shield toward landBearing=+0.78, got lx=${rApp.action.lx}`);
+
+  // (d) phantom_steal_road_escape steers RIGHT toward landBearing=+0.78 on waterfront plaza
+  const hPh = createHost({ matcher: () => 0.0 });
+  hPh.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: false, scanSec: 0.1, moveToCarMaxSec: 0.1, approachSec: 0.1, autoMarkPayNSpray: false });
+  let sawPhantomGeoRight = false;
+  for (let i = 0; i < 35; i++) {
+    const step = hPh.tick(baseCliffObs({ vehFrac: 0.0, lowerCenterVehFrac: 0.0, roadFrac: 0.0, qteCls: 0 }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:phantom_steal_road_escape") {
+      assert.ok(step.action.lx >= 0.55 && step.action.rx >= 0.25, `phantom_steal_road_escape must turn RIGHT toward landBearing=+0.78, got lx=${step.action.lx}`);
+      sawPhantomGeoRight = true;
+      break;
+    }
+  }
+  assert.ok(sawPhantomGeoRight, "phantom_steal_road_escape must engage Water Cliff Shield!");
+
+  // (e) Police-flash washed-out minimap (`landConf=0.15 < 0.35`) cleanly returns null
+  const C = hEv.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  assert.equal(C.readMinimapGeoShield(makeObs({ minimapGeo: Object.assign({}, cliffGeo, { landConf: 0.15 }) })), null);
+});
+
+test("Stage-5.2 Minimap Water & Road Radar (2/2 — Smart Shore-Directed Swimming): swim_to_shore_sf steers directly along landBearing in open water AND still triggers v65 90° seawall camera-turn + 1.2s square climb when blocked by vertical concrete", () => {
+  const swimCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.03);
+  const hSwim = createHost({ matcher: swimCv });
+  hSwim.start("swim_to_shore_sf", { maxDurationSec: 12.0 });
+  let sawGeoLeftStroke = false;
+  let sawSeawallFollowAfterPin = false;
+  for (let i = 0; i < 45; i++) {
+    const hitConcreteWall = i >= 12;
+    const step = hSwim.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 3.0,
+      egoSpeed: 0.20,
+      minimapDiff: hitConcreteWall ? 0.8 : 5.5,
+      pillarCenterProx: hitConcreteWall ? 0.82 : 0.10,
+      upperHoodLCR: hitConcreteWall ? [0.60, 0.25, 0.62] : [0.82, 0.85, 0.82],
+      corridorDepth9: [0.80, 0.82, 0.82, 0.84, 0.85, 0.84, 0.82, 0.82, 0.80],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.70, waterLeft: 0.10, waterRight: 0.85, roadAhead: 0.0, landBearing: -0.75, landConf: 0.88 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (i < 10 && step.action.tag === "pos:swim_to_shore_stroke" && step.action.lx <= -0.55 && step.action.rx <= -0.25) {
+      sawGeoLeftStroke = true;
+    }
+    if (i >= 12 && step.action.tag === "pos:swim_to_shore_wall_follow" && Math.abs(step.action.rx) >= 0.40) {
+      sawSeawallFollowAfterPin = true;
+      break;
+    }
+  }
+  assert.ok(sawGeoLeftStroke, "open-water swim_to_shore_sf must steer directly LEFT along minimapGeo.landBearing=-0.75!");
+  assert.ok(sawSeawallFollowAfterPin, "when blocked by vertical concrete seawall, must still trigger v65 90° camera-turn ladder search!");
 });
 
 // ---------------------------------------------------------------------------

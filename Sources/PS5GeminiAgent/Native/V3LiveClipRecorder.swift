@@ -103,10 +103,11 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let roadFrac: Double
     public let vehFrac: Double
     public let waterFrac: Double
-    // Stage-5 Metal GPU 720p Lane/Curb + SemSeg Traffic + 4-Point Minimap Route
+    // Stage-5 Metal GPU 720p Lane/Curb + SemSeg Traffic + 4-Point Minimap Route + Stage-5.2 Minimap Water/Road Radar
     public let lane: V3LaneSnapshot
     public let traffic: V3TrafficSnapshot
     public let route: V3RouteSnapshot
+    public let minimapGeo: V3MinimapGeoSnapshot
 
     public static let empty = V3ClipFrameTelemetry(
         s1State: "unknown",
@@ -165,7 +166,8 @@ public struct V3ClipFrameTelemetry: Sendable {
         waterFrac: Double = 0.0,
         lane: V3LaneSnapshot = .empty,
         traffic: V3TrafficSnapshot = .empty,
-        route: V3RouteSnapshot = .empty
+        route: V3RouteSnapshot = .empty,
+        minimapGeo: V3MinimapGeoSnapshot = .empty
     ) {
         self.s1State = s1State
         self.motionEma = motionEma
@@ -206,6 +208,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.lane = lane
         self.traffic = traffic
         self.route = route
+        self.minimapGeo = minimapGeo
     }
 
     public func toDictionary() -> [String: Any] {
@@ -248,6 +251,7 @@ public struct V3ClipFrameTelemetry: Sendable {
             "lane": lane.toDictionary(),
             "traffic": traffic.toDictionary(),
             "route": route.toDictionary(),
+            "minimapGeo": minimapGeo.toDictionary(),
             "fsmActive": fsmActive,
             "fsmDryRun": fsmDryRun,
             "fsmTag": fsmTag,

@@ -196,6 +196,8 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
     public let minimapTurnAhead: Double
     /// Stage-5 4-point lookahead + destination lock (`obs.route`).
     public let route: V3RouteSnapshot
+    /// Stage-5.2 minimap water & road radar (`obs.minimapGeo`).
+    public let minimapGeo: V3MinimapGeoSnapshot
 
     public init(
         arrowDetected: Bool,
@@ -215,7 +217,8 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         minimapNearSteer: Double = 0.0,
         minimapFarSteer: Double = 0.0,
         minimapTurnAhead: Double = 0.0,
-        route: V3RouteSnapshot = .empty
+        route: V3RouteSnapshot = .empty,
+        minimapGeo: V3MinimapGeoSnapshot = .empty
     ) {
         self.arrowDetected = arrowDetected
         self.arrowHeadingDeg = arrowHeadingDeg
@@ -235,6 +238,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.minimapFarSteer = minimapFarSteer.isFinite ? max(-1.0, min(1.0, minimapFarSteer)) : 0.0
         self.minimapTurnAhead = minimapTurnAhead.isFinite ? max(0.0, min(1.0, minimapTurnAhead)) : 0.0
         self.route = route
+        self.minimapGeo = minimapGeo
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -243,7 +247,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         case correctedTurnDeg, correctedNavSteer, depthAlignedBias
         case gpsBehindVehicle, gpsUturnNeeded
         case minimapNearSteer, minimapFarSteer, minimapTurnAhead
-        case route
+        case route, minimapGeo
     }
 
     public init(from decoder: Decoder) throws {
@@ -266,6 +270,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.minimapFarSteer = try c.decodeIfPresent(Double.self, forKey: .minimapFarSteer) ?? 0.0
         self.minimapTurnAhead = try c.decodeIfPresent(Double.self, forKey: .minimapTurnAhead) ?? 0.0
         self.route = try c.decodeIfPresent(V3RouteSnapshot.self, forKey: .route) ?? .empty
+        self.minimapGeo = try c.decodeIfPresent(V3MinimapGeoSnapshot.self, forKey: .minimapGeo) ?? .empty
     }
 
     public var arrowFacingCamera: Bool {
@@ -340,6 +345,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
             "minimapFarSteer": (minimapFarSteer * 1000.0).rounded() / 1000.0,
             "minimapTurnAhead": (minimapTurnAhead * 1000.0).rounded() / 1000.0,
             "route": route.toDictionary(),
+            "minimapGeo": minimapGeo.toDictionary(),
             "depthTargetSector": targetSectorIdx == 0 ? "L" : (targetSectorIdx == 2 ? "R" : "C"),
             "depthTargetClearance": (targetSectorClear * 1000.0).rounded() / 1000.0,
             "depthGpsConflict": conflict
@@ -724,6 +730,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let traffic: V3TrafficSnapshot
     /// Stage-5 Minimap 4-Point Lookahead + Destination Lock (`obs.route`).
     public let route: V3RouteSnapshot
+    /// Stage-5.2 Minimap Water & Road Radar (`obs.minimapGeo`).
+    public let minimapGeo: V3MinimapGeoSnapshot
     /// Semantic segmentation road center X in [-1, 1] (-1 = far left, 0 = center, +1 = far right).
     public let roadCenterX: Double
     public let hasRoad: Bool
@@ -775,6 +783,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         lane: V3LaneSnapshot = .empty,
         traffic: V3TrafficSnapshot = .empty,
         route: V3RouteSnapshot = .empty,
+        minimapGeo: V3MinimapGeoSnapshot = .empty,
         roadCenterX: Double,
         hasRoad: Bool,
         roadFrac: Double,
@@ -816,6 +825,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.lane = lane
         self.traffic = traffic
         self.route = route
+        self.minimapGeo = minimapGeo
         self.roadCenterX = roadCenterX
         self.hasRoad = hasRoad
         self.roadFrac = roadFrac
@@ -3472,6 +3482,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "lane": out.s1.lane.toDictionary(),
             "traffic": out.s1.traffic.toDictionary(),
             "route": out.s1.route.toDictionary(),
+            "minimapGeo": out.s1.minimapGeo.toDictionary(),
             "roadCenterX": out.s1.roadCenterX,
             "roadFrac": out.s1.roadFrac,
             "vehFrac": out.s1.vehFrac,
@@ -4348,8 +4359,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             semArr: semArr,
             excludeEgoProtagonist: excludeEgoProtagonist
         )
-        let trafficSnap: V3TrafficSnapshot = lock.withLock {
-            trafficTracker.update(
+        let (trafficSnap, sectorRoadFrac): (V3TrafficSnapshot, [Double]) = lock.withLock {
+            let snap = trafficTracker.update(
                 depthArr: depthArr,
                 semArr: semArr,
                 poleProx9: poleProx9,
@@ -4358,13 +4369,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 nowTs: nowTs,
                 maskEgoVehicle: !excludeEgoProtagonist
             )
+            return (snap, trafficTracker.lastSectorRoadFrac)
         }
         let laneSnap: V3LaneSnapshot = metalLaneSensor.analyze(
             pixelBuffer: pixelBuffer,
             corridorRoad9: corridorRoad9,
             roadCenterX: semStats.roadCx,
             roadFrac: semStats.roadFrac,
-            maskEgoCar: !excludeEgoProtagonist
+            maskEgoCar: !excludeEgoProtagonist,
+            sectorRoadFrac: sectorRoadFrac
         )
 
         let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
@@ -4488,6 +4501,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             lane: laneSnap,
             traffic: trafficSnap,
             route: minimapNav.route,
+            minimapGeo: minimapNav.minimapGeo,
             roadCenterX: semStats.roadCx,
             hasRoad: semStats.hasRoad,
             roadFrac: semStats.roadFrac,
@@ -6018,6 +6032,130 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
+        // Stage-5.2 Minimap Water & Road Radar (< 0.02 ms CPU, 24 rays x 5 radii around player arrow):
+        // Separates GTA VI cyan-blue water vs neutral light-gray roads & dry land, zeroing landConf on police red/blue flashes!
+        let minimapGeoSnap: V3MinimapGeoSnapshot = {
+            let scale = max(0.45, Double(h) / 720.0)
+            let radii: [Double] = [16.0, 24.0, 32.0, 40.0, 48.0].map { max(rMax * 1.40, $0 * scale) }
+            let nRays = 24
+            var totalSamples = 0
+            var flashSamples = 0
+            var validGeo = 0
+            var frontValid = 0, frontWater = 0, frontRoad = 0
+            var leftValid = 0, leftWater = 0
+            var rightValid = 0, rightWater = 0
+            var landVecX = 0.0, landVecY = 0.0
+            var totalWater = 0, totalLand = 0
+
+            for ri in 0..<nRays {
+                let relDeg = -180.0 + (Double(ri) + 0.5) * (360.0 / Double(nRays))
+                let absDeg = refArrowAll + relDeg
+                let absRad = absDeg * Double.pi / 180.0
+                let uxAbs = sin(absRad)
+                let uyAbs = -cos(absRad)
+                let relRad = relDeg * Double.pi / 180.0
+                let uxRel = sin(relRad)
+                let uyRel = -cos(relRad)
+
+                for (rIdx, rad) in radii.enumerated() {
+                    let px = Int((discCX + uxAbs * rad).rounded())
+                    let py = Int((discCY + uyAbs * rad).rounded())
+                    if px < x0 || px >= x1 || py < y0 || py >= y1 { continue }
+                    totalSamples += 1
+                    let (r, g, b) = sampleRGB(px, py)
+
+                    // 1) Police red / royal-blue siren flash detection
+                    let isPoliceFlash = (r >= 150 && (r - g) >= 48 && (r - b) >= 48)
+                        || (b >= 165 && (b - r) >= 60 && (b - g) >= 35)
+                    if isPoliceFlash {
+                        flashSamples += 1
+                        continue
+                    }
+
+                    // 2) Skip active GPS route lines (bright Mint-Cyan / Purple / Yellow) so GPS never aliases as water/land
+                    let isCyanGPS = (g > 170 && b > 150 && (g - r) > 55 && (b - r) > 55 && abs(g - b) <= 45 && (b - g) < 42)
+                    let isPurpleGPS = (r > 130 && b > 140 && Double(g) < Double(min(r, b)) * 0.72 && (r - g) > 45 && (b - g) > 55)
+                    let isYellowGPS = (r > 195 && g > 165 && b < 105 && (r - b) > 95)
+                    if isCyanGPS || isPurpleGPS || isYellowGPS { continue }
+
+                    let cmax = max(r, max(g, b))
+                    let cmin = min(r, min(g, b))
+                    let lum = (r + g + b) / 3
+                    let rFrac = Double(rIdx) / Double(max(1, radii.count - 1))
+                    let proxWt = 1.35 - 0.50 * rFrac
+
+                    // 3) Calibrated GTA VI minimap cyan-blue water (Vice River / Canal / Biscayne Bay)
+                    //    Excludes green parks (where g - b >= 10 -> b - g <= -10) and bright Mint-Cyan GPS!
+                    let isWater = (g - r) >= 22 && (b - r) >= 26 && (b - g) >= -8 && (b - g) <= 34
+                        && r <= 150 && g >= 75 && g <= 192 && b >= 85 && b <= 212
+                    // 4) Calibrated GTA VI neutral light-gray drivable road vs broader dry land/buildings/parks
+                    let isRoad = !isWater && lum >= 105 && lum <= 225 && (cmax - cmin) <= 24
+                    let isPark = !isWater && lum >= 70 && (g - r) >= 10 && (g - b) >= 8
+                    let isLand = isRoad || isPark || (!isWater && lum >= 70 && (b - r) < 20 && (cmax - cmin) <= 32)
+
+                    if isWater || isLand {
+                        validGeo += 1
+                        if abs(relDeg) <= 45.0 {
+                            frontValid += 1
+                            if isWater { frontWater += 1 }
+                            if isRoad { frontRoad += 1 }
+                        } else if relDeg < -45.0 && relDeg >= -135.0 {
+                            leftValid += 1
+                            if isWater { leftWater += 1 }
+                        } else if relDeg > 45.0 && relDeg <= 135.0 {
+                            rightValid += 1
+                            if isWater { rightWater += 1 }
+                        }
+
+                        if isWater {
+                            totalWater += 1
+                            landVecX -= uxRel * 1.20 * proxWt
+                            landVecY -= uyRel * 1.20 * proxWt
+                        } else {
+                            totalLand += 1
+                            let lw = isRoad ? 1.40 : 1.00
+                            landVecX += uxRel * lw * proxWt
+                            landVecY += uyRel * lw * proxWt
+                        }
+                    }
+                }
+            }
+
+            let flashFrac = Double(flashSamples) / Double(max(1, totalSamples))
+            if totalSamples < 24 || validGeo < 20 || flashFrac >= 0.14 {
+                return .empty
+            }
+
+            let waterAhead = frontValid > 0 ? Double(frontWater) / Double(frontValid) : 0.0
+            let waterLeft = leftValid > 0 ? Double(leftWater) / Double(leftValid) : 0.0
+            let waterRight = rightValid > 0 ? Double(rightWater) / Double(rightValid) : 0.0
+            let roadAhead = frontValid > 0 ? Double(frontRoad) / Double(frontValid) : 0.0
+
+            var landBearing = 0.0
+            let vecMag = sqrt(landVecX * landVecX + landVecY * landVecY)
+            if vecMag > 1e-4 && (totalWater > 0 || totalLand > 0) {
+                let relDeg = atan2(landVecX, -landVecY) * 180.0 / Double.pi
+                if abs(relDeg) > 115.0 {
+                    landBearing = (relDeg < -1.0) ? -0.95 : 0.95
+                } else {
+                    landBearing = max(-1.0, min(1.0, relDeg / 60.0))
+                }
+            }
+
+            let knownFrac = Double(validGeo) / Double(max(1, totalSamples))
+            let flashPenalty = max(0.0, min(1.0, 1.0 - flashFrac / 0.14))
+            let landConf = max(0.0, min(1.0, knownFrac * flashPenalty))
+
+            return V3MinimapGeoSnapshot(
+                waterAhead: waterAhead,
+                waterLeft: waterLeft,
+                waterRight: waterRight,
+                roadAhead: roadAhead,
+                landBearing: landBearing,
+                landConf: landConf
+            )
+        }()
+
         let routeSnap = V3RouteSnapshot(
             active: gpsDetected,
             steer4: routeSteer4,
@@ -6045,7 +6183,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapNearSteer: minimapNearSteer,
             minimapFarSteer: minimapFarSteer,
             minimapTurnAhead: minimapTurnAhead,
-            route: routeSnap
+            route: routeSnap,
+            minimapGeo: minimapGeoSnap
         )
     }
 

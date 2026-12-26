@@ -712,6 +712,7 @@ public enum WebControllerHelpDocs {
         | `lane` | `object` | Stage-5 M4 Metal GPU 720p lane & curb sensor (`< 0.35 ms`, CPU fallback): `{ rightLaneX [-1..1], yellowLineX [-1..1], yellowConf [0..1], laneWidth [0..1], laneConf [0..1], onSidewalkRisk [0..1], gpuMs }` |
         | `traffic` | `object` | Stage-5 SemSeg `Vehicle` + Depth traffic sensor (`< 0.04 ms` CPU, ego car masked): `{ vehProx9: number[9], leadCar: { present, cx [-1..1], width [0..1], dist [0..1], closingRate [-1..1] }, openLaneMask: [leftFree, centerFree, rightFree] }` |
         | `route` | `object` | Stage-5 minimap 4-point lookahead & destination lock (`< 0.03 ms` CPU): `{ active, steer4: [s10, s25, s50, s80], turnAheadDeg [-180..180], destInMinimap, destBearing [-1..1], destDistNorm [0..1] }` |
+        | `minimapGeo` | `object` | Stage-5.2 minimap water & road radar (`< 0.02 ms` CPU, police-flash suppressed): `{ waterAhead [0..1], waterLeft [0..1], waterRight [0..1], roadAhead [0..1], landBearing [-1..1], landConf [0..1] }` |
         | `actConf` | `number` | Concept C temperature-calibrated action confidence `pow(rawActConf, 12.478)` in `[0..1]` |
         | `rawActConf` | `number` | Uncalibrated neural `act_conf` in `[0..1]` |
         | `oodConf` | `number` | World-model latent-surprise OOD confidence in `[0..1]` |
@@ -770,6 +771,7 @@ public enum WebControllerHelpDocs {
                 "lane": "object (Stage-5 M4 Metal GPU 720p lane & curb sensor <0.35ms, CPU fallback: { rightLaneX [-1..1], yellowLineX [-1..1], yellowConf [0..1], laneWidth [0..1], laneConf [0..1], onSidewalkRisk [0..1], gpuMs })",
                 "traffic": "object (Stage-5 SemSeg Vehicle + Depth traffic sensor <0.04ms CPU, ego car masked: { vehProx9: number[9], leadCar: { present, cx [-1..1], width [0..1], dist [0..1], closingRate [-1..1] }, openLaneMask: [leftFree, centerFree, rightFree] })",
                 "route": "object (Stage-5 minimap 4-point lookahead & destination lock <0.03ms CPU: { active, steer4: [s10, s25, s50, s80], turnAheadDeg [-180..180], destInMinimap, destBearing [-1..1], destDistNorm [0..1] })",
+                "minimapGeo": "object (Stage-5.2 minimap water & road radar <0.02ms CPU, police-flash suppressed: { waterAhead [0..1], waterLeft [0..1], waterRight [0..1], roadAhead [0..1], landBearing [-1..1], landConf [0..1] })",
                 "actConf": "number (Concept C calibrated pow(rawActConf, 12.478) in [0..1])",
                 "rawActConf": "number (raw neural act_conf in [0..1])",
                 "oodConf": "number (world-model latent-surprise OOD confidence in [0..1])",

@@ -1093,7 +1093,13 @@
         let lx;
         let ly = -1.0;
         let rx;
-        if (uC < 0.24 || D[4] < 0.24) {
+        // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER sprint off seawalls/riverbanks into water!
+        const geoSprint = (C && typeof C.readMinimapGeoShield === "function") ? C.readMinimapGeoShield(obs) : null;
+        if (geoSprint && geoSprint.cliffActive) {
+          lx = clamp(geoSprint.safeTurn * 0.90, -0.85, 0.85);
+          ly = geoSprint.waterAhead >= 0.60 ? -0.35 : -0.85;
+          rx = clamp(geoSprint.safeTurn * 0.42, -0.42, 0.42);
+        } else if (uC < 0.24 || D[4] < 0.24) {
           const turnSign = Math.abs(target.xStar) >= 0.20
             ? (target.xStar >= 0 ? 1 : -1)
             : (uR >= uL ? 1 : -1);
@@ -1621,15 +1627,25 @@
         }
         tag = "pos:swim_to_shore_wall_follow";
       } else {
-        lx = shore.mode === "open_water_scan"
-          ? 0.0
-          : clamp(shore.xTarget * p.turnSteerGain, -0.85, 0.85);
-        rx = shore.mode === "open_water_scan"
-          ? 0.0
-          : (Math.abs(shore.xTarget) > 0.22 ? clamp(shore.xTarget * 0.34, -0.42, 0.42) : 0.0);
-        tag = shore.mode === "open_water_scan"
-          ? "pos:swim_to_shore_scan"
-          : "pos:swim_to_shore_stroke";
+        // Stage-5.2 Smart Shore-Directed Swimming (#762): When minimap water/road radar sees nearest land/road
+        // (`landConf >= 0.35`), swim directly along `landBearing` (combining cleanly with v65 seawall ladder-search!).
+        const C_swim = core();
+        const geoSwim = (C_swim && typeof C_swim.readMinimapGeoShield === "function") ? C_swim.readMinimapGeoShield(obs) : null;
+        if (geoSwim) {
+          lx = clamp(geoSwim.landBearing * 0.90, -0.85, 0.85);
+          rx = Math.abs(geoSwim.landBearing) > 0.18 ? clamp(geoSwim.landBearing * 0.42, -0.42, 0.42) : 0.0;
+          tag = "pos:swim_to_shore_stroke";
+        } else {
+          lx = shore.mode === "open_water_scan"
+            ? 0.0
+            : clamp(shore.xTarget * p.turnSteerGain, -0.85, 0.85);
+          rx = shore.mode === "open_water_scan"
+            ? 0.0
+            : (Math.abs(shore.xTarget) > 0.22 ? clamp(shore.xTarget * 0.34, -0.42, 0.42) : 0.0);
+          tag = shore.mode === "open_water_scan"
+            ? "pos:swim_to_shore_scan"
+            : "pos:swim_to_shore_stroke";
+        }
       }
 
       yield {

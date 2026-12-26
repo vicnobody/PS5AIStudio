@@ -51,6 +51,7 @@ public struct MinimalObs {
     public let lane: V3LaneSnapshot
     public let traffic: V3TrafficSnapshot
     public let route: V3RouteSnapshot
+    public let minimapGeo: V3MinimapGeoSnapshot
     public let mlAct: MinimalAction
     public let rawFrame: CVPixelBuffer? // 0% HUD 原始幀供 cv.match 使用
 
@@ -98,6 +99,7 @@ public struct MinimalObs {
         lane: V3LaneSnapshot = .empty,
         traffic: V3TrafficSnapshot = .empty,
         route: V3RouteSnapshot = .empty,
+        minimapGeo: V3MinimapGeoSnapshot = .empty,
         mlAct: MinimalAction,
         rawFrame: CVPixelBuffer?
     ) {
@@ -157,6 +159,7 @@ public struct MinimalObs {
         self.lane = lane
         self.traffic = traffic
         self.route = route
+        self.minimapGeo = minimapGeo
         self.mlAct = mlAct
         self.rawFrame = rawFrame
     }
@@ -783,6 +786,7 @@ public final class V3MinimalFSMHost {
             "lane": obs.lane.toDictionary(),
             "traffic": obs.traffic.toDictionary(),
             "route": obs.route.toDictionary(),
+            "minimapGeo": obs.minimapGeo.toDictionary(),
             "mlAct": [
                 "lx": obs.mlAct.lx, "ly": obs.mlAct.ly,
                 "rx": obs.mlAct.rx, "ry": obs.mlAct.ry,

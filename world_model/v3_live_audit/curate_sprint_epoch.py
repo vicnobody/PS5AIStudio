@@ -1269,6 +1269,7 @@ def write_frame_aligned_actions_jsonl(
                     "lane",
                     "traffic",
                     "route",
+                    "minimapGeo",
                 ):
                     if _s4_key in row:
                         rec[_s4_key] = sanitize_json_obj(row[_s4_key])

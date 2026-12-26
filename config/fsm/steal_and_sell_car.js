@@ -2495,7 +2495,13 @@
                     pLx = Math.max(-0.85, Math.min(0.85, (bestPBi - 4) * 0.22));
                     pRx = Math.max(-0.42, Math.min(0.42, pLx * 0.50));
                   }
-                  if (Number(hoodP[1]) < 0.32) {
+                  const C_geoPl = globalThis.__FSM_DRIVING_CORE__;
+                  const geoPl = (C_geoPl && typeof C_geoPl.readMinimapGeoShield === "function") ? C_geoPl.readMinimapGeoShield(ctx.obs) : null;
+                  if (geoPl && geoPl.cliffActive) {
+                    pLx = Math.max(-0.85, Math.min(0.85, geoPl.safeTurn * 0.90));
+                    pRx = Math.max(-0.42, Math.min(0.42, geoPl.safeTurn * 0.42));
+                    pLy = geoPl.waterAhead >= 0.60 ? -0.35 : -0.85;
+                  } else if (Number(hoodP[1]) < 0.32) {
                     const openP = Number(hoodP[2]) >= Number(hoodP[0]) ? 1.0 : -1.0;
                     pLx = 0.85 * openP;
                     pRx = 0.42 * openP;
@@ -2667,8 +2673,14 @@
                       }
                       sprintLx = Math.max(-0.85, Math.min(0.85, (bestBi - 4) * 0.22));
                       sprintRx = Math.max(-0.45, Math.min(0.45, sprintLx * 0.50));
-                      // If nose-pinned against an indoor wall/doorway (`uC < 0.32`), pivot/back out toward open side first!
-                      if (isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
+                      // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER sprint off seawalls during phantom/walkaway escape!
+                      const C_geoWa = globalThis.__FSM_DRIVING_CORE__;
+                      const geoWa = (C_geoWa && typeof C_geoWa.readMinimapGeoShield === "function") ? C_geoWa.readMinimapGeoShield(ctx.obs) : null;
+                      if (geoWa && geoWa.cliffActive) {
+                        sprintLx = Math.max(-0.85, Math.min(0.85, geoWa.safeTurn * 0.90));
+                        sprintRx = Math.max(-0.42, Math.min(0.42, geoWa.safeTurn * 0.42));
+                        sprintLy = geoWa.waterAhead >= 0.60 ? -0.35 : -0.85;
+                      } else if (isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
                         const openDir = Number(hoodW[2]) >= Number(hoodW[0]) ? 1.0 : -1.0;
                         sprintLx = 0.85 * openDir;
                         sprintRx = 0.45 * openDir;

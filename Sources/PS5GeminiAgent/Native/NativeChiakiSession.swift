@@ -337,7 +337,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 waterFrac: out.s1.waterFrac,
                 lane: out.s1.lane,
                 traffic: out.s1.traffic,
-                route: out.s1.route
+                route: out.s1.route,
+                minimapGeo: out.s1.minimapGeo
             )
             latest = merged
             latestDict = merged.toDictionary()
@@ -2015,6 +2016,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         lane: cachedOut.s1.lane,
                         traffic: cachedOut.s1.traffic,
                         route: cachedOut.s1.route,
+                        minimapGeo: cachedOut.s1.minimapGeo,
                         mlAct: mlAct,
                         rawFrame: pbNow
                     )
@@ -2578,7 +2580,8 @@ public final class NativePS5StudioModel: ObservableObject {
             waterFrac: out.s1.waterFrac,
             lane: out.s1.lane,
             traffic: out.s1.traffic,
-            route: out.s1.route
+            route: out.s1.route,
+            minimapGeo: out.s1.minimapGeo
         )
     }
 
