@@ -6584,20 +6584,36 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
-        // Stage-5.2 Minimap Water & Road Radar (< 0.02 ms CPU, 24 rays x 5 radii around player arrow):
-        // Separates GTA VI cyan-blue water vs neutral light-gray roads & dry land, zeroing landConf on police red/blue flashes!
+        // Stage-5.2 + Stage-5.6.4 Minimap Water & Road Radar (< 0.03 ms CPU, 24 rays x 5 radii around player arrow):
+        // Separates GTA VI cyan-blue water vs neutral light-gray roads & dry land in BOTH normal mode AND during
+        // 1★+ semi-transparent red wanted overlays (linear alpha un-mixing against C_red=(235,35,45) + uniform
+        // dark-maroon river detection), while still zeroing landConf on extreme solid neon-red/royal-blue siren flashes!
         let minimapGeoSnap: V3MinimapGeoSnapshot = {
             let scale = max(0.45, Double(h) / 720.0)
             let radii: [Double] = [16.0, 24.0, 32.0, 40.0, 48.0].map { max(rMax * 1.40, $0 * scale) }
             let nRays = 24
             var totalSamples = 0
             var flashSamples = 0
-            var validGeo = 0
-            var frontValid = 0, frontWater = 0, frontRoad = 0
-            var leftValid = 0, leftWater = 0
-            var rightValid = 0, rightWater = 0
-            var landVecX = 0.0, landVecY = 0.0
-            var totalWater = 0, totalLand = 0
+            var redTintVotes = 0
+
+            struct GeoProbe {
+                let relDeg: Double
+                let uxRel: Double
+                let uyRel: Double
+                let proxWt: Double
+                let r: Int
+                let g: Int
+                let b: Int
+                let lum: Int
+            }
+            var probes: [GeoProbe] = []
+            probes.reserveCapacity(nRays * radii.count)
+            var rgVals: [Int] = []
+            var rbVals: [Int] = []
+            var lumVals: [Int] = []
+            rgVals.reserveCapacity(nRays * radii.count)
+            rbVals.reserveCapacity(nRays * radii.count)
+            lumVals.reserveCapacity(nRays * radii.count)
 
             for ri in 0..<nRays {
                 let relDeg = -180.0 + (Double(ri) + 0.5) * (360.0 / Double(nRays))
@@ -6616,10 +6632,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     totalSamples += 1
                     let (r, g, b) = sampleRGB(px, py)
 
-                    // 1) Police red / royal-blue siren flash detection
-                    let isPoliceFlash = (r >= 150 && (r - g) >= 48 && (r - b) >= 48)
+                    // 1) Extreme solid neon-red / royal-blue police siren flash detection (still zeros landConf!)
+                    let isExtremePoliceFlash = (r >= 195 && (r - g) >= 105 && (r - b) >= 105)
                         || (b >= 165 && (b - r) >= 60 && (b - g) >= 35)
-                    if isPoliceFlash {
+                    if isExtremePoliceFlash {
                         flashSamples += 1
                         continue
                     }
@@ -6630,51 +6646,109 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let isYellowGPS = (r > 195 && g > 165 && b < 105 && (r - b) > 95)
                     if isCyanGPS || isPurpleGPS || isYellowGPS { continue }
 
-                    let cmax = max(r, max(g, b))
-                    let cmin = min(r, min(g, b))
                     let lum = (r + g + b) / 3
+                    if lum < 45 { continue } // skip dark icon borders / arrow edges
+                    let rg = r - g
+                    let rb = r - b
+                    if rg >= 22 && rb >= 18 {
+                        redTintVotes += 1
+                    }
+                    rgVals.append(rg)
+                    rbVals.append(rb)
+                    lumVals.append(lum)
                     let rFrac = Double(rIdx) / Double(max(1, radii.count - 1))
                     let proxWt = 1.35 - 0.50 * rFrac
-
-                    // 3) Calibrated GTA VI minimap cyan-blue water (Vice River / Canal / Biscayne Bay)
-                    //    Excludes green parks (where g - b >= 10 -> b - g <= -10) and bright Mint-Cyan GPS!
-                    let isWater = (g - r) >= 22 && (b - r) >= 26 && (b - g) >= -8 && (b - g) <= 34
-                        && r <= 150 && g >= 75 && g <= 192 && b >= 85 && b <= 212
-                    // 4) Calibrated GTA VI neutral light-gray drivable road vs broader dry land/buildings/parks
-                    let isRoad = !isWater && lum >= 105 && lum <= 225 && (cmax - cmin) <= 24
-                    let isPark = !isWater && lum >= 70 && (g - r) >= 10 && (g - b) >= 8
-                    let isLand = isRoad || isPark || (!isWater && lum >= 70 && (b - r) < 20 && (cmax - cmin) <= 32)
-
-                    if isWater || isLand {
-                        validGeo += 1
-                        if abs(relDeg) <= 45.0 {
-                            frontValid += 1
-                            if isWater { frontWater += 1 }
-                            if isRoad { frontRoad += 1 }
-                        } else if relDeg < -45.0 && relDeg >= -135.0 {
-                            leftValid += 1
-                            if isWater { leftWater += 1 }
-                        } else if relDeg > 45.0 && relDeg <= 135.0 {
-                            rightValid += 1
-                            if isWater { rightWater += 1 }
-                        }
-
-                        if isWater {
-                            totalWater += 1
-                            landVecX -= uxRel * 1.20 * proxWt
-                            landVecY -= uyRel * 1.20 * proxWt
-                        } else {
-                            totalLand += 1
-                            let lw = isRoad ? 1.40 : 1.00
-                            landVecX += uxRel * lw * proxWt
-                            landVecY += uyRel * lw * proxWt
-                        }
-                    }
+                    probes.append(GeoProbe(relDeg: relDeg, uxRel: uxRel, uyRel: uyRel, proxWt: proxWt, r: r, g: g, b: b, lum: lum))
                 }
             }
 
             let flashFrac = Double(flashSamples) / Double(max(1, totalSamples))
-            if totalSamples < 24 || validGeo < 20 || flashFrac >= 0.14 {
+            if totalSamples < 24 || probes.count < 20 || flashFrac >= 0.14 {
+                return .empty
+            }
+
+            rgVals.sort()
+            rbVals.sort()
+            lumVals.sort()
+            let nP = probes.count
+            let medRG = rgVals[nP / 2]
+            let medRB = rbVals[nP / 2]
+            let p85RG = rgVals[min(nP - 1, (nP * 85) / 100)]
+            let p15Lum = lumVals[(nP * 15) / 100]
+            let p85Lum = lumVals[min(nP - 1, (nP * 85) / 100)]
+            let redTintFrac = Double(redTintVotes) / Double(nP)
+            let isRedWantedMode = (redTintFrac >= 0.55 && medRG >= 22 && medRB >= 18)
+            let redAlpha = isRedWantedMode ? max(0.10, min(0.55, Double(p85RG) / 200.0)) : 0.0
+            let invOneMinusAlpha = 1.0 / max(0.35, 1.0 - redAlpha)
+            let isAllDarkMaroonWater = (isRedWantedMode && p85Lum <= 98 && (p85Lum - p15Lum) <= 14 && medRG >= 36)
+
+            var validGeo = 0
+            var frontValid = 0, frontWater = 0, frontRoad = 0
+            var leftValid = 0, leftWater = 0
+            var rightValid = 0, rightWater = 0
+            var landVecX = 0.0, landVecY = 0.0
+            var totalWater = 0, totalLand = 0
+
+            for p in probes {
+                let r = p.r, g = p.g, b = p.b, lum = p.lum
+                let isWater: Bool
+                let isRoad: Bool
+                let isLand: Bool
+                if !isRedWantedMode {
+                    let cmax = max(r, max(g, b))
+                    let cmin = min(r, min(g, b))
+                    // 3) Calibrated GTA VI minimap cyan-blue water (Vice River / Canal / Biscayne Bay)
+                    isWater = (g - r) >= 22 && (b - r) >= 26 && (b - g) >= -8 && (b - g) <= 34
+                        && r <= 150 && g >= 75 && g <= 192 && b >= 85 && b <= 212
+                    // 4) Calibrated GTA VI neutral light-gray drivable road vs broader dry land/buildings/parks
+                    isRoad = !isWater && lum >= 105 && lum <= 225 && (cmax - cmin) <= 24
+                    let isPark = !isWater && lum >= 70 && (g - r) >= 10 && (g - b) >= 8
+                    isLand = isRoad || isPark || (!isWater && lum >= 70 && (b - r) < 20 && (cmax - cmin) <= 32)
+                } else {
+                    // Stage-5.6.4: Linear red-wanted alpha un-mixing (`C_orig = (C_obs - alpha * C_red) / (1 - alpha)`)
+                    // Require raw red-tint `(r-g)>=22 && (r-b)>=16` on water pixels so HUD icons drawn ON TOP of the
+                    // wanted tint can never un-mix into false cyan water!
+                    let r0 = max(0.0, min(255.0, (Double(r) - redAlpha * 235.0) * invOneMinusAlpha))
+                    let g0 = max(0.0, min(255.0, (Double(g) - redAlpha * 35.0) * invOneMinusAlpha))
+                    let b0 = max(0.0, min(255.0, (Double(b) - redAlpha * 45.0) * invOneMinusAlpha))
+                    let lum0 = (r0 + g0 + b0) / 3.0
+                    let hasRawRedTint = ((r - g) >= 22 && (r - b) >= 16)
+                    isWater = hasRawRedTint && (
+                        (b0 >= r0 + 20.0 && g0 >= r0 + 10.0 && b0 >= g0 + 1.0 && lum0 <= 125.0)
+                        || (isAllDarkMaroonWater && lum <= 98 && (r - g) >= 36)
+                    )
+                    isRoad = !isWater && lum0 >= 122.0 && abs(g0 - r0) <= 24.0
+                    isLand = isRoad || (!isWater && lum0 >= 55.0 && abs(g0 - r0) <= 32.0)
+                }
+
+                if isWater || isLand {
+                    validGeo += 1
+                    if abs(p.relDeg) <= 45.0 {
+                        frontValid += 1
+                        if isWater { frontWater += 1 }
+                        if isRoad { frontRoad += 1 }
+                    } else if p.relDeg < -45.0 && p.relDeg >= -135.0 {
+                        leftValid += 1
+                        if isWater { leftWater += 1 }
+                    } else if p.relDeg > 45.0 && p.relDeg <= 135.0 {
+                        rightValid += 1
+                        if isWater { rightWater += 1 }
+                    }
+
+                    if isWater {
+                        totalWater += 1
+                        landVecX -= p.uxRel * 1.20 * p.proxWt
+                        landVecY -= p.uyRel * 1.20 * p.proxWt
+                    } else {
+                        totalLand += 1
+                        let lw = isRoad ? 1.40 : 1.00
+                        landVecX += p.uxRel * lw * p.proxWt
+                        landVecY += p.uyRel * lw * p.proxWt
+                    }
+                }
+            }
+
+            if validGeo < 20 {
                 return .empty
             }
 

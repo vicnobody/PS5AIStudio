@@ -2840,6 +2840,72 @@ final class CorridorFusionSensorTests: XCTestCase {
         let obsSchema = helpDict["obsSchema"] as? [String: String]
         XCTAssertTrue((obsSchema?["lowerWingDepthLR"] ?? "").contains("leftFenderClearance"))
     }
+
+    func testStage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP() throws {
+        let w = 1280, h = 720
+        func blendRedWanted(_ r0: Double, _ g0: Double, _ b0: Double, alpha: Double) -> (UInt8, UInt8, UInt8) {
+            let r = UInt8(max(0, min(255, Int(((1.0 - alpha) * r0 + alpha * 235.0).rounded()))))
+            let g = UInt8(max(0, min(255, Int(((1.0 - alpha) * g0 + alpha * 35.0).rounded()))))
+            let b = UInt8(max(0, min(255, Int(((1.0 - alpha) * b0 + alpha * 45.0).rounded()))))
+            return (r, g, b)
+        }
+        func paintNorthArrow(_ pb: CVPixelBuffer) {
+            paintBGRARect(pb, x0: 149, y0: 651, x1: 171, y1: 673, r: 15, g: 15, b: 18)
+            for dy in -8...5 {
+                let halfW = Int((Double(dy + 8) * 0.45).rounded())
+                for dx in -halfW...halfW {
+                    if dy >= 2 && abs(dx) <= (dy - 1) { continue }
+                    paintBGRARect(pb, x0: 160 + dx, y0: 662 + dy, x1: 161 + dx, y1: 663 + dy, r: 245, g: 245, b: 245)
+                }
+            }
+        }
+
+        // 1) Synthetic 1★ red-wanted waterfront (alpha=0.35): cyan water (68, 92, 106) ahead + dry land (152, 152, 154) behind!
+        let pbWantedWater = try makeBGRAPixelBuffer(width: w, height: h)
+        let (wr, wg, wb) = blendRedWanted(68, 92, 106, alpha: 0.35)
+        let (lr, lg, lb) = blendRedWanted(152, 152, 154, alpha: 0.35)
+        paintBGRARect(pbWantedWater, x0: 20, y0: 540, x1: 300, y1: 660, r: wr, g: wg, b: wb)
+        paintBGRARect(pbWantedWater, x0: 20, y0: 660, x1: 300, y1: 710, r: lr, g: lg, b: lb)
+        paintNorthArrow(pbWantedWater)
+        let geoWantedWater = WorldModelV3Pipeline.scanMinimapNavigation(pbWantedWater).minimapGeo
+        XCTAssertGreaterThanOrEqual(geoWantedWater.waterAhead, 0.85, "Red-wanted water ahead must be >= 0.85, got \(geoWantedWater.waterAhead)")
+        XCTAssertGreaterThan(geoWantedWater.landConf, 0.70, "Red-wanted waterfront must retain high landConf, got \(geoWantedWater.landConf)")
+        XCTAssertGreaterThanOrEqual(abs(geoWantedWater.landBearing), 0.75, "Water ahead must steer back inland, got \(geoWantedWater.landBearing)")
+
+        // 2) Synthetic 1★ red-wanted 100% DRY downtown (alpha=0.37): road (168,168,172) + buildings (102,102,108) -> ZERO false water!
+        let pbWantedDry = try makeBGRAPixelBuffer(width: w, height: h)
+        let (rr, rg, rb) = blendRedWanted(168, 168, 172, alpha: 0.37)
+        let (br, bg, bb) = blendRedWanted(102, 102, 108, alpha: 0.37)
+        paintBGRARect(pbWantedDry, x0: 20, y0: 540, x1: 160, y1: 710, r: rr, g: rg, b: rb)
+        paintBGRARect(pbWantedDry, x0: 160, y0: 540, x1: 300, y1: 710, r: br, g: bg, b: bb)
+        paintNorthArrow(pbWantedDry)
+        let geoWantedDry = WorldModelV3Pipeline.scanMinimapNavigation(pbWantedDry).minimapGeo
+        XCTAssertEqual(geoWantedDry.waterAhead, 0.0, accuracy: 1e-6, "Dry red-wanted street must have 0% waterAhead, got \(geoWantedDry.waterAhead)")
+        XCTAssertEqual(geoWantedDry.waterLeft, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(geoWantedDry.waterRight, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThan(geoWantedDry.landConf, 0.80)
+
+        // 3) Real 720p GTA VI 1★/2★ red-wanted frames (when present on disk):
+        //    - Positive wanted-water frames: c02_04 (pre-plunge dock), e108_c02_redwater & redwater2 (swimming in river)
+        for posPath in ["/tmp/e108_calib/c02_04.png", "/tmp/e108_c02_redwater.jpg", "/tmp/e108_c02_redwater2.jpg"] {
+            if let realPB = loadPNGAsBGRAPixelBuffer(path: posPath) {
+                let g = WorldModelV3Pipeline.scanMinimapNavigation(realPB).minimapGeo
+                print("[Stage5.6.4 Real POS RedWater] \(URL(fileURLWithPath: posPath).lastPathComponent): wA=\(String(format: "%.2f", g.waterAhead)) wL=\(String(format: "%.2f", g.waterLeft)) wR=\(String(format: "%.2f", g.waterRight)) brg=\(String(format: "%+.2f", g.landBearing)) conf=\(String(format: "%.2f", g.landConf))")
+                XCTAssertGreaterThanOrEqual(g.waterAhead, 0.80, "Real red-wanted water frame \(posPath) must yield waterAhead >= 0.80, got \(g.waterAhead)")
+                XCTAssertGreaterThan(g.landConf, 0.75)
+            }
+        }
+        //    - Negative wanted-dry-street frames: e103_c06 (heavy red wanted street!), e90_c04_03s, e90_c04_15s -> 0% FP!
+        for negPath in ["/tmp/e103_c06.jpg", "/tmp/stage561_real/e90_c04_03s.png", "/tmp/stage561_real/e90_c04_15s.png"] {
+            if let realPB = loadPNGAsBGRAPixelBuffer(path: negPath) {
+                let g = WorldModelV3Pipeline.scanMinimapNavigation(realPB).minimapGeo
+                print("[Stage5.6.4 Real NEG RedDry] \(URL(fileURLWithPath: negPath).lastPathComponent): wA=\(String(format: "%.2f", g.waterAhead)) wL=\(String(format: "%.2f", g.waterLeft)) wR=\(String(format: "%.2f", g.waterRight)) rA=\(String(format: "%.2f", g.roadAhead)) conf=\(String(format: "%.2f", g.landConf))")
+                XCTAssertLessThanOrEqual(g.waterAhead, 0.05, "Dry red-wanted street \(negPath) must NOT false-positive waterAhead, got \(g.waterAhead)")
+                XCTAssertLessThanOrEqual(g.waterLeft, 0.05, "Dry red-wanted street \(negPath) must NOT false-positive waterLeft, got \(g.waterLeft)")
+                XCTAssertLessThanOrEqual(g.waterRight, 0.05, "Dry red-wanted street \(negPath) must NOT false-positive waterRight, got \(g.waterRight)")
+            }
+        }
+    }
 }
 
 #if !canImport(XCTest)
@@ -2984,6 +3050,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry() throws {
         try CorridorFusionSensorTests().testStage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry()
     }
+
+    @Test func stage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP() throws {
+        try CorridorFusionSensorTests().testStage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -3093,6 +3163,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry", {
             try CorridorFusionSensorTests().testStage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry()
+        }),
+        ("CorridorFusionSensorTests.testStage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP", {
+            try CorridorFusionSensorTests().testStage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
