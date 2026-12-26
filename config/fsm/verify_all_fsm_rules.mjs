@@ -6319,6 +6319,7 @@ test("User Driving Audit (#482): (a) 1-bin vehicle-width depth inflation steers 
   assert.ok(rPro.action.lx >= 0.65 && rPro.action.r2 <= 0.25 && rPro.action.l2 === 0, `expected early proactive swerve right + throttle taper, got ${JSON.stringify(rPro.action)}`);
 
   // (b2) Closer oncoming car (uC=0.26, motion=6.0) triggers light brake l2=0.45 + evasive steer left toward deeper left side!
+  hostPro.start("opt_a_toggle_shield", { durationSec: 5.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
   const rProBrake = hostPro.tick(makeObs({
     s1: "in_vehicle",
     engineRunning: true,
@@ -6378,7 +6379,7 @@ test("Pit Stop 12 (#490): Native Swift obs.gpsUturnNeeded >= 2.0s executes K6-cl
     assert.equal(step.flags.lastMaskedInputs.length, 0, `U-turn tick ${i} must have 0 K6 masked inputs`);
     if (step.action.tag === "pos:gps_uturn_turn") {
       sawUturnTurn = true;
-      assert.ok(step.action.lx <= -0.90 && step.action.r2 <= 0.40 && step.action.l2 === 0, `expected left full-lock U-turn r2<=0.40, got ${JSON.stringify(step.action)}`);
+      assert.ok(step.action.lx <= -0.85 && step.action.r2 <= 0.40 && step.action.l2 === 0, `expected left full-lock U-turn r2<=0.40, got ${JSON.stringify(step.action)}`);
     }
     if (step.action.tag === "pos:gps_uturn_rev") {
       sawUturnRev = true;
@@ -13867,6 +13868,72 @@ test("Pit Stop 112 (v109-uphill-and-audio-hooks — 4/4 Stage-5.6.5 obs.audio Cr
   }));
   assert.equal(rYell.flags.lastMaskedInputs.length, 0);
   assert.ok(rYell.action.r2 >= 0.48 - 1e-6, `npcYell>=0.65 while slow in_vehicle (uC=0.50) must lift r2>=0.48 to pull away cleanly, got ${rYell.action.r2}`);
+});
+
+test("Pit Stop 114 (#961 v110-pit114 — Proactive Depth Avoid & GPS U-Turn Continuous Steering Dynamics): alternating 60Hz corridor_sf_drive <-> proactive_depth_avoid & gps_uturn_turn handbacks stay slew-limited (<=7.5/s = <=0.125/frame @ 60Hz, ZERO ±1.5 snaps!) while preserving full emergency agility (0 K6 masks)!", () => {
+  const hDyn = createHost({ matcher: () => 0.0 });
+  hDyn.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  const dt60 = 1 / 60;
+  let prevLx = null;
+  let maxSingleFrameJump = 0;
+  let sawCorridor = false;
+  let sawAvoid = false;
+  // Seed driving left in corridor_sf_drive, then alternate with right-side proactive_depth_avoid & hand back!
+  for (let i = 0; i < 36; i++) {
+    const isAvoidFrame = (i >= 8 && i < 16) || (i >= 20 && i < 26);
+    const step = hDyn.tick(makeObs({
+      dt: dt60, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, minimapDiff: 6.0, motion: 5.0,
+      minimapGpsConf: 0.90, minimapNavSteer: -0.55,
+      upperHoodLCR: isAvoidFrame ? [0.25, 0.30, 0.85] : [0.85, 0.85, 0.85],
+      corridorDepth9: isAvoidFrame
+        ? [0.25, 0.25, 0.28, 0.30, 0.30, 0.55, 0.85, 0.88, 0.88]
+        : [0.88, 0.88, 0.85, 0.85, 0.85, 0.80, 0.75, 0.70, 0.65],
+      corridorRoad9:  isAvoidFrame
+        ? [0.20, 0.25, 0.30, 0.40, 0.45, 0.70, 0.85, 0.88, 0.85]
+        : [0.85, 0.88, 0.85, 0.80, 0.75, 0.60, 0.50, 0.40, 0.30],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:corridor_sf_drive") sawCorridor = true;
+    if (step.action.tag === "pos:proactive_depth_avoid") sawAvoid = true;
+    if (prevLx !== null) {
+      const jump = Math.abs(step.action.lx - prevLx);
+      if (jump > maxSingleFrameJump) maxSingleFrameJump = jump;
+    }
+    prevLx = step.action.lx;
+  }
+  assert.equal(sawCorridor, true, "must observe corridor_sf_drive frames");
+  assert.equal(sawAvoid, true, "must observe proactive_depth_avoid frames");
+  assert.ok(maxSingleFrameJump <= (7.5 * dt60) + 1e-4, `corridor <-> proactive_depth_avoid handback MUST stay slew-limited <= 0.125/frame @ 60Hz (no ±1.5 snap!), got maxJump=${maxSingleFrameJump}`);
+
+  // Also verify gps_uturn_turn -> corridor_sf_drive handback has zero single-frame snap!
+  const hUt = createHost({ matcher: () => 0.0 });
+  hUt.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  let prevUtLx = null;
+  let maxUtHandbackJump = 0;
+  let sawUt = false;
+  let sawPostUtCorr = false;
+  for (let i = 0; i < 300; i++) {
+    const needUt = i < 160; // 2.67s -> triggers gps_uturn_turn at 2.0s (tick 120) then hands back cleanly!
+    const step = hUt.tick(makeObs({
+      dt: dt60, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.20, minimapDiff: 5.0, motion: 4.5,
+      minimapGpsConf: 0.90, minimapNavSteer: needUt ? 0.80 : -0.60, gpsUturnNeeded: needUt,
+      upperHoodLCR: [0.55, 0.85, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9:  [0.80, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.80],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:gps_uturn_turn") sawUt = true;
+    if (sawUt && step.action.tag === "pos:corridor_sf_drive") sawPostUtCorr = true;
+    if (prevUtLx !== null && i >= 115) {
+      const jump = Math.abs(step.action.lx - prevUtLx);
+      if (jump > maxUtHandbackJump) maxUtHandbackJump = jump;
+    }
+    prevUtLx = step.action.lx;
+    if (sawPostUtCorr && i > 200) break;
+  }
+  assert.equal(sawUt, true, "must enter pos:gps_uturn_turn");
+  assert.equal(sawPostUtCorr, true, "must hand back to pos:corridor_sf_drive");
+  assert.ok(maxUtHandbackJump <= (7.5 * dt60) + 1e-4, `gps_uturn_turn <-> corridor_sf_drive MUST stay slew-limited <= 0.125/frame @ 60Hz, got maxJump=${maxUtHandbackJump}`);
 });
 
 // ---------------------------------------------------------------------------

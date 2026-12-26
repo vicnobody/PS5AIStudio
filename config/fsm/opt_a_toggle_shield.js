@@ -1396,15 +1396,27 @@
           }
           const avoidSign = (rightClear >= leftClear) ? 1.0 : -1.0;
           const needLightBrake = ((uC < 0.28) || (closingRateC > 0.35 && uC < 0.42) || (riskProb >= 0.60)) && C.canBrakeForward(obs);
+          let rawAvoidLx = 0.0;
           if (needLightBrake) {
             act.l2 = 0.45;
             act.r2 = 0;
-            act.lx = avoidSign * 0.78;
+            rawAvoidLx = avoidSign * 0.78;
           } else {
             act.r2 = Math.min(act.r2 > 0 ? act.r2 : 0.25, 0.25);
             act.l2 = 0;
-            act.lx = avoidSign * 0.72;
+            rawAvoidLx = avoidSign * 0.72;
           }
+          // Pit Stop 114 (#961 v110-pit114): Route `proactive_depth_avoid` through `applySteeringDynamics` (`emergency: true`, `7.5/s`!)
+          // so alternating `proactive_depth_avoid <-> corridor_sf_drive` NEVER causes `±1.5` 1-frame snaps while keeping full emergency agility!
+          act.lx = (steerDynState && typeof C.applySteeringDynamics === "function")
+            ? C.applySteeringDynamics(steerDynState, rawAvoidLx, egoInfo.egoSpeed, dt, {
+              isHoming: false,
+              emergency: true,
+              intentionalSharpTurn: true,
+              mode: "avoid",
+              maxSteer: 0.85,
+            })
+            : rawAvoidLx;
           activeTag = makeTag("proactive_depth_avoid", toggles, true);
           emergencyShieldActive = true;
         }
@@ -1838,7 +1850,16 @@
           } else {
             act.r2 = (egoInfo.egoSpeed > 0.38 && C.canBrakeForward(obs)) ? 0.0 : 0.38;
             act.l2 = (egoInfo.egoSpeed > 0.42 && C.canBrakeForward(obs)) ? 0.35 : 0.0;
-            act.lx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
+            const rawUturnLx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
+            act.lx = (steerDynState && typeof C.applySteeringDynamics === "function")
+              ? C.applySteeringDynamics(steerDynState, rawUturnLx, egoInfo.egoSpeed, dt, {
+                isHoming: false,
+                emergency: true,
+                intentionalSharpTurn: true,
+                mode: "uturn",
+                maxSteer: 0.95,
+              })
+              : rawUturnLx;
             activeTag = makeTag("gps_uturn_turn", toggles, true);
             gpsUturnLeftSec = Math.max(0, gpsUturnLeftSec - dt);
             if (gpsUturnLeftSec <= 0) {
@@ -1859,7 +1880,16 @@
               gpsUturnLeftSec = Math.max(0, 2.2 - dt);
               act.r2 = (egoInfo.egoSpeed > 0.38) ? 0.0 : 0.38;
               act.l2 = (egoInfo.egoSpeed > 0.42) ? 0.35 : 0.0;
-              act.lx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
+              const rawUturnInitLx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
+              act.lx = (steerDynState && typeof C.applySteeringDynamics === "function")
+                ? C.applySteeringDynamics(steerDynState, rawUturnInitLx, egoInfo.egoSpeed, dt, {
+                  isHoming: false,
+                  emergency: true,
+                  intentionalSharpTurn: true,
+                  mode: "uturn",
+                  maxSteer: 0.95,
+                })
+                : rawUturnInitLx;
               activeTag = makeTag("gps_uturn_turn", toggles, true);
             }
           } else {
@@ -3556,12 +3586,15 @@
         act.ry = 0;
         act.ly = 0;
         if (activeTag) {
-          // Pit Stop 107 (#926): Reset steering dynamics cleanly on mode/reverse transitions so reverses stay snappy!
+          // Pit Stop 107 (#926) + Pit Stop 114 (#961 v110-pit114): Keep steering dynamics state continuous across
+          // `corridor_sf_drive`, `final_garage_homing`, `proactive_depth_avoid`, and `gps_uturn_turn` — reset ONLY on reverses/other modes!
           if (
             steerDynState &&
             typeof C.resetSteeringDynamics === "function" &&
             activeTag.indexOf("corridor_sf_drive") < 0 &&
-            activeTag.indexOf("final_garage_homing") < 0
+            activeTag.indexOf("final_garage_homing") < 0 &&
+            activeTag.indexOf("proactive_depth_avoid") < 0 &&
+            activeTag.indexOf("gps_uturn_turn") < 0
           ) {
             C.resetSteeringDynamics(steerDynState);
           }
