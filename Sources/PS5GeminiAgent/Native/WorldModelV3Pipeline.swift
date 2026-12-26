@@ -5856,7 +5856,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let cCount = cyanPts.count
         let yCount = (Double(yellowPts.count) / Double(max(1, sampledCount)) < 0.14) ? yellowPts.count : 0
 
-        let useCyan = cCount >= minPts && cCount >= pCount && cCount >= yCount
+        // Stage-5.5.3: Thin-linear Mint-Cyan Pay 'n' Spray GPS (already geometrically filtered by filterThinLinearGPSMask)
+        // ALWAYS takes priority over unfiltered yellow/purple side-mission icons (e.g. YJ$, rooster badges on minimap border)!
+        let useCyan = cCount >= minPts
         let usePurple = !useCyan && pCount >= minPts && pCount >= yCount
         let useYellow = !useCyan && !usePurple && yCount >= minPts
         let gpsDetected = useCyan || usePurple || useYellow
@@ -5906,7 +5908,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
         let maxAllowedEdgeTouches = max(2, activePts.count / 14)
-        let longRouteExitingEdge = gpsDetected && !activePts.isEmpty && preEdgeTouches > maxAllowedEdgeTouches
+        // Stage-5.5.3: Border yellow/purple side-mission icons must NOT suppress close-range Mint-Cyan curb-stub lock!
+        let longRouteExitingEdge = useCyan && !activePts.isEmpty && preEdgeTouches > maxAllowedEdgeTouches
         let arrowProbeExclR2 = (rMax * 1.15) * (rMax * 1.15)
 
         // Stage-5.5.1: Coarse 6x4 minimap police-flash probe (< 0.001 ms CPU) detecting 1★+ red/blue siren

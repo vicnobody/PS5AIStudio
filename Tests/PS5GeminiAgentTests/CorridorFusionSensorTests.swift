@@ -2353,6 +2353,54 @@ final class CorridorFusionSensorTests: XCTestCase {
         }
         print("[Stage5.5.2 Real Frames Verified] \(realVerified)/\(realCases.count)")
     }
+
+    func testStage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons() throws {
+        let w = 1280, h = 720
+        let mintR: UInt8 = 82, mintG: UInt8 = 216, mintB: UInt8 = 206
+        let cx = Int((Double(w) * 0.125).rounded()) // 160
+        let cy = Int((Double(h) * 0.919).rounded()) // 662
+
+        let pb = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pb, x0: 20, y0: 540, x1: 300, y1: 710, r: 90, g: 96, b: 108)
+
+        // Thin Mint-Cyan Pay 'n' Spray GPS route going UP-LEFT (negative steer)
+        paintBGRALine(pb, x0: cx, y0: cy, x1: cx - 44, y1: 548, halfW: 3, r: mintR, g: mintG, b: mintB)
+
+        // Large YELLOW and PURPLE side-mission badges on the RIGHT edge (many more raw pixels than the thin cyan line!)
+        paintBGRARect(pb, x0: 232, y0: 560, x1: 274, y1: 602, r: 240, g: 205, b: 40)
+        paintBGRARect(pb, x0: 232, y0: 620, x1: 274, y1: 662, r: 245, g: 210, b: 35)
+        paintBGRARect(pb, x0: 200, y0: 560, x1: 230, y1: 590, r: 190, g: 45, b: 220)
+
+        // Paint player chevron facing straight up (0°)
+        CVPixelBufferLockBaseAddress(pb, [])
+        if let base = CVPixelBufferGetBaseAddress(pb) {
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rMax = max(5.0, Double(h) * 0.0155)
+            let ri = Int(ceil(rMax)) + 1
+            for dy in -ri...ri {
+                let py = cy + dy
+                for dx in -ri...ri {
+                    let px = cx + dx
+                    if Double(dx * dx + dy * dy) > (rMax + 0.6) * (rMax + 0.6) { continue }
+                    let du = -Double(dy) / rMax
+                    let dv = abs(Double(dx)) / rMax
+                    let inOuter = (du >= -0.40 && du <= 0.72) && (dv <= 0.46 * (0.72 - du) / 1.12)
+                    let inNotch = (du < -0.02) && (dv < 0.36 * (-0.02 - du) / 0.38)
+                    let lum: UInt8 = (inOuter && !inNotch) ? 245 : 26
+                    let off = py * bpr + px * 4
+                    ptr[off] = lum; ptr[off + 1] = lum; ptr[off + 2] = lum; ptr[off + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+
+        let nav = WorldModelV3Pipeline.scanMinimapNavigation(pb)
+        XCTAssertTrue(nav.gpsRouteDetected, "Mint-Cyan GPS route must be detected")
+        XCTAssertEqual(nav.gpsRouteColor, "cyan", "Stage-5.5.3 Mint-Cyan GPS MUST beat larger yellow/purple mission icons, got \(nav.gpsRouteColor)")
+        XCTAssertLessThan(nav.correctedNavSteer, -0.20, "Must steer LEFT along Mint-Cyan GPS, not right toward yellow badges: \(nav.correctedNavSteer)")
+        XCTAssertLessThan(nav.route.steer4[0], -0.15, "steer4[0] must follow Mint-Cyan route left, got \(nav.route.steer4)")
+    }
 }
 
 #if !canImport(XCTest)
@@ -2477,6 +2525,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage552RealE86PayNSpray4ArcTargetingRingAndZeroFP() throws {
         try CorridorFusionSensorTests().testStage552RealE86PayNSpray4ArcTargetingRingAndZeroFP()
     }
+
+    @Test func stage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons() throws {
+        try CorridorFusionSensorTests().testStage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2571,6 +2623,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage552RealE86PayNSpray4ArcTargetingRingAndZeroFP", {
             try CorridorFusionSensorTests().testStage552RealE86PayNSpray4ArcTargetingRingAndZeroFP()
+        }),
+        ("CorridorFusionSensorTests.testStage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons", {
+            try CorridorFusionSensorTests().testStage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
