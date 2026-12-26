@@ -3,6 +3,7 @@ import XCTest
 #else
 import Testing
 #endif
+import AVFoundation
 import CoreGraphics
 import CoreVideo
 import Foundation
@@ -555,6 +556,110 @@ final class LiveClip60FPSAndOptAPITests: XCTestCase {
         }
         throw Clip60OptAPITestFailure(message: "Timed out running HTTP integration test")
     }
+
+    // MARK: - 5. Stage-5.6.5 Stereo AAC Audio Track in V3LiveClipRecorder + Pre-Video / Post-Stop Drop Safety
+
+    func testStage565LiveClipRecorderStereoAACAudioTrackAndPreVideoSafety() throws {
+        let tmpProj = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clip_aac_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpProj, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpProj) }
+
+        let recorder = V3LiveClipRecorder()
+        let startRes = try recorder.start(
+            projectDir: tmpProj.path,
+            config: V3LiveClipConfig(durationSec: 5.0, fps: 30, label: "stage565_aac", sampleMode: "audit", stepMode: false)
+        )
+
+        // Generate a 48kHz stereo 440Hz sine packet (1600 samples = 33.3ms)
+        let samplesPerPkt = 1600
+        var pcm = [Int16](repeating: 0, count: samplesPerPkt * 2)
+        for i in 0..<samplesPerPkt {
+            let v = Int16((0.30 * sin(2.0 * .pi * 440.0 * Double(i) / 48_000.0) * 32760.0).rounded())
+            pcm[i * 2] = v
+            pcm[i * 2 + 1] = v
+        }
+
+        let t0 = Date().timeIntervalSinceReferenceDate
+        // 1) Pre-video audio packets must drop safely without corrupting AVAssetWriter
+        for p in 0..<4 {
+            pcm.withUnsafeBufferPointer { ptr in
+                recorder.appendAudioPCM(
+                    pcm: ptr.baseAddress!, samplesPerChannel: samplesPerPkt,
+                    channels: 2, sampleRate: 48_000, nowTs: t0 + Double(p) * 0.01
+                )
+            }
+        }
+
+        // 2) Interleave 18 video frames (~0.60s @ 30fps) with 48kHz stereo PCM packets & obs.audio telemetry
+        let audioSnap = V3AudioSnapshot(active: true, rmsDb: -16.5, engineRpm: 0.42, tireScreech: 0.88, topEvent: "tire_screech")
+        for f in 0..<18 {
+            let pb = try Self.makeSyntheticQTEPixelBuffer(width: 320, height: 240, includePromptRing: false, frameIndex: f)
+            let ts = t0 + 0.05 + Double(f) * (1.0 / 30.0)
+            let tel = V3ClipFrameTelemetry(
+                s1State: "in_vehicle", motionEma: 4.5, upperHoodLCR: [0.85, 0.85, 0.85], rawFrameDiff: 2.0,
+                actConf: 0.9, rawActConf: 0.98, oodConf: 0.95, rawNeuralRiskProb: 0.05,
+                fsmActive: true, fsmDryRun: false, fsmTag: "pos:aac_test", fsmAction: nil,
+                mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(), divergenceDetected: false,
+                audio: audioSnap
+            )
+            recorder.appendFrameIfDue(pixelBuffer: pb, nowTs: ts, telemetry: tel)
+            pcm.withUnsafeBufferPointer { ptr in
+                recorder.appendAudioPCM(
+                    pcm: ptr.baseAddress!, samplesPerChannel: samplesPerPkt,
+                    channels: 2, sampleRate: 48_000, nowTs: ts + 0.005
+                )
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+
+        // 3) Finalize clip cleanly and verify post-stop PCM drop safety
+        final class StopBox: @unchecked Sendable {
+            let lock = NSLock()
+            var meta: V3LiveClipMeta?
+            var done = false
+        }
+        let box = StopBox()
+        Task.detached {
+            let res = await recorder.stop(stopReason: "test_complete")
+            box.lock.withLock {
+                box.meta = res.meta
+                box.done = true
+            }
+        }
+        let deadline = Date().addingTimeInterval(10.0)
+        while Date() < deadline {
+            if box.lock.withLock({ box.done }) { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        // Post-stop audio packets must be safely ignored
+        pcm.withUnsafeBufferPointer { ptr in
+            recorder.appendAudioPCM(pcm: ptr.baseAddress!, samplesPerChannel: samplesPerPkt, channels: 2, sampleRate: 48_000)
+        }
+
+        let meta = box.lock.withLock { box.meta }
+        try requireTrue(meta != nil && meta!.ok, "Expected finalized clip meta.ok == true, got \(String(describing: meta?.error))")
+        try requireTrue(meta!.frameCount == 18, "Expected 18 video frames, got \(meta!.frameCount)")
+        try requireTrue(meta!.hasAudio, "Expected meta.hasAudio == true for clip with stereo PCM packets")
+
+        // 4) Inspect finalized MP4 with AVURLAsset -> MUST contain BOTH .video AND .audio AAC tracks!
+        let asset = AVURLAsset(url: URL(fileURLWithPath: startRes.clipPath))
+        let videoTracks = asset.tracks(withMediaType: .video)
+        let audioTracks = asset.tracks(withMediaType: .audio)
+        try requireTrue(videoTracks.count == 1, "Expected 1 video track in clip.mp4, got \(videoTracks.count)")
+        try requireTrue(audioTracks.count == 1, "Expected 1 AAC audio track in clip.mp4, got \(audioTracks.count)")
+        let audioDur = CMTimeGetSeconds(audioTracks[0].timeRange.duration)
+        print("[Stage5.6.5 ClipAAC] video=\(videoTracks.count) audio=\(audioTracks.count) audioDur=\(String(format: "%.3f", audioDur))s")
+        try requireTrue(audioDur >= 0.25, "Expected AAC audio track duration >= 0.25s, got \(audioDur)s")
+
+        // 5) Verify telemetry.jsonl includes serialized obs.audio
+        let telText = try String(contentsOfFile: startRes.telemetryPath, encoding: .utf8)
+        let firstLine = telText.split(separator: "\n").first.map(String.init) ?? ""
+        let obj = try JSONSerialization.jsonObject(with: Data(firstLine.utf8)) as? [String: Any]
+        let aud = obj?["audio"] as? [String: Any]
+        try requireTrue((aud?["topEvent"] as? String) == "tire_screech", "telemetry.jsonl missing audio.topEvent == tire_screech")
+        try requireTrue(((aud?["tireScreech"] as? Double) ?? 0.0) >= 0.85, "telemetry.jsonl missing audio.tireScreech >= 0.85")
+    }
 }
 
 #if !canImport(XCTest)
@@ -579,6 +684,10 @@ struct LiveClip60FPSAndOptAPISwiftTestingBridge {
     @Test func httpServerEndToEndOptAPIsRunSkillAndHelpDocs() throws {
         try LiveClip60FPSAndOptAPITests().testHTTPServerEndToEndOptAPIsRunSkillAndHelpDocs()
     }
+
+    @Test func stage565LiveClipRecorderStereoAACAudioTrackAndPreVideoSafety() throws {
+        try LiveClip60FPSAndOptAPITests().testStage565LiveClipRecorderStereoAACAudioTrackAndPreVideoSafety()
+    }
 }
 #endif
 
@@ -599,6 +708,9 @@ public func ps5_run_clip60_and_opt_api_tests() -> Int32 {
         }),
         ("LiveClip60FPSAndOptAPITests.testHTTPServerEndToEndOptAPIsRunSkillAndHelpDocs", {
             try LiveClip60FPSAndOptAPITests().testHTTPServerEndToEndOptAPIsRunSkillAndHelpDocs()
+        }),
+        ("LiveClip60FPSAndOptAPITests.testStage565LiveClipRecorderStereoAACAudioTrackAndPreVideoSafety", {
+            try LiveClip60FPSAndOptAPITests().testStage565LiveClipRecorderStereoAACAudioTrackAndPreVideoSafety()
         })
     ]
     var failed = 0

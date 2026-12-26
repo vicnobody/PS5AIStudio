@@ -3020,6 +3020,210 @@ final class CorridorFusionSensorTests: XCTestCase {
             XCTAssertTrue(joined.contains("2,230") || joined.contains("已元交您") || joined.contains("已轉交您"), "Bottom-right payout ROI must read payout amount/toast, got: \(joined)")
         }
     }
+
+    func testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() throws {
+        let sr: UInt32 = 48_000
+        let srD = Double(sr)
+        func feedStereo(_ analyzer: V3AudioEventAnalyzer, mono: [Double], ts: TimeInterval) -> V3AudioSnapshot {
+            var pcm = [Int16](repeating: 0, count: mono.count * 2)
+            for i in 0..<mono.count {
+                let s = max(-1.0, min(1.0, mono[i]))
+                let v = Int16((s * 32760.0).rounded())
+                pcm[i * 2] = v
+                pcm[i * 2 + 1] = v
+            }
+            // Feed in realistic Chiaki 480-sample (10ms) packets
+            var offset = 0
+            var curTs = ts
+            while offset < mono.count {
+                let chunk = min(480, mono.count - offset)
+                pcm.withUnsafeBufferPointer { ptr in
+                    analyzer.appendPCM(
+                        pcm: ptr.baseAddress! + offset * 2,
+                        samplesPerChannel: chunk,
+                        channels: 2,
+                        sampleRate: sr,
+                        nowTs: curTs
+                    )
+                }
+                offset += chunk
+                curTs += Double(chunk) / srD
+            }
+            return analyzer.currentSnapshot(nowTs: curTs)
+        }
+
+        // 1) Silence -> 0% FP across all 7 scores & topEvent == "none"
+        let silenceAn = V3AudioEventAnalyzer()
+        let silSnap = feedStereo(silenceAn, mono: [Double](repeating: 0.0, count: 24_000), ts: 100.0)
+        print("[Stage5.6.5 Silence] rms=\(String(format: "%.1f", silSnap.rmsDb))dB top=\(silSnap.topEvent)")
+        XCTAssertTrue(silSnap.active)
+        XCTAssertLessThanOrEqual(silSnap.rmsDb, -60.0)
+        XCTAssertEqual(silSnap.engineRpm, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(silSnap.tireScreech, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(silSnap.siren, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(silSnap.crashImpact, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(silSnap.scrape, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(silSnap.horn, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(silSnap.npcYell, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(silSnap.topEvent, "none")
+        // Stale timeout check (> 1.0s without PCM -> active == false)
+        XCTAssertFalse(silenceAn.currentSnapshot(nowTs: 103.0).active)
+
+        // 2) Continuous Engine RPM (`85Hz + 170Hz + 235Hz`)
+        let engAn = V3AudioEventAnalyzer()
+        let engWave = (0..<24_000).map { i -> Double in
+            let t = Double(i) / srD
+            return 0.24 * sin(2 * .pi * 85 * t) + 0.14 * sin(2 * .pi * 170 * t) + 0.08 * sin(2 * .pi * 235 * t)
+        }
+        let engSnap = feedStereo(engAn, mono: engWave, ts: 200.0)
+        print("[Stage5.6.5 Engine] rpm=\(String(format: "%.2f", engSnap.engineRpm)) top=\(engSnap.topEvent)")
+        XCTAssertGreaterThanOrEqual(engSnap.engineRpm, 0.45)
+        XCTAssertEqual(engSnap.topEvent, "none")
+
+        // 3) Crash Impact (quiet pre-roll + sudden broadband + 95Hz bass impulse decay)
+        let crashAn = V3AudioEventAnalyzer()
+        _ = feedStereo(crashAn, mono: [Double](repeating: 0.005, count: 9_600), ts: 300.0)
+        var rng: UInt64 = 0x1234_5678_9ABC_DEF0
+        func nextNoise() -> Double {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let u = Double((rng >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+            return u * 2.0 - 1.0
+        }
+        var crashWave = [Double](repeating: 0.0, count: 2_400)
+        for i in 0..<2_400 {
+            let t = Double(i) / srD
+            if i >= 600 && i < 1_800 {
+                let dt = Double(i - 600) / srD
+                let env = exp(-dt / 0.007)
+                crashWave[i] = env * (0.55 * sin(2 * .pi * 95 * t) + 0.35 * sin(2 * .pi * 180 * t) + 0.45 * nextNoise())
+            }
+        }
+        let crashSnap = feedStereo(crashAn, mono: crashWave, ts: 300.2)
+        print("[Stage5.6.5 Crash] crash=\(String(format: "%.2f", crashSnap.crashImpact)) top=\(crashSnap.topEvent)")
+        XCTAssertGreaterThanOrEqual(crashSnap.crashImpact, 0.55)
+        XCTAssertEqual(crashSnap.topEvent, "crash")
+
+        // 4) Tire Screech (`2.8 kHz` narrowband high-Q tonal squeal)
+        let screechAn = V3AudioEventAnalyzer()
+        let screechWave = (0..<14_400).map { i -> Double in
+            let t = Double(i) / srD
+            return 0.32 * sin(2 * .pi * 2800 * t) + 0.08 * sin(2 * .pi * 2840 * t)
+        }
+        let screechSnap = feedStereo(screechAn, mono: screechWave, ts: 400.0)
+        print("[Stage5.6.5 TireScreech] screech=\(String(format: "%.2f", screechSnap.tireScreech)) top=\(screechSnap.topEvent)")
+        XCTAssertGreaterThanOrEqual(screechSnap.tireScreech, 0.65)
+        XCTAssertEqual(screechSnap.topEvent, "tire_screech")
+
+        // 5) Police Siren (`700 <-> 1,400 Hz` periodic FM wail sweep over 1.0s)
+        let sirenAn = V3AudioEventAnalyzer()
+        var phase = 0.0
+        var sirenPCM = [Int16](repeating: 0, count: 48_000 * 2)
+        for i in 0..<48_000 {
+            let t = Double(i) / srD
+            let freq = 1050.0 + 350.0 * sin(2 * .pi * 1.3 * t)
+            phase += 2 * .pi * freq / srD
+            let v = Int16((0.35 * sin(phase) * 32760.0).rounded())
+            sirenPCM[i * 2] = v
+            sirenPCM[i * 2 + 1] = v
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var sirenTs = 500.0
+        sirenPCM.withUnsafeBufferPointer { ptr in
+            var off = 0
+            while off < 48_000 {
+                let chunk = min(480, 48_000 - off)
+                sirenAn.appendPCM(pcm: ptr.baseAddress! + off * 2, samplesPerChannel: chunk, channels: 2, sampleRate: sr, nowTs: sirenTs)
+                off += chunk
+                sirenTs += Double(chunk) / srD
+            }
+        }
+        let sirenSnap = sirenAn.currentSnapshot(nowTs: sirenTs)
+        let sirenMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let msPerHop = sirenMs / (48_000.0 / 2048.0)
+        print("[Stage5.6.5 Siren] siren=\(String(format: "%.2f", sirenSnap.siren)) top=\(sirenSnap.topEvent) cpu=\(String(format: "%.3f", msPerHop))ms/hop")
+        XCTAssertGreaterThanOrEqual(sirenSnap.siren, 0.55)
+        XCTAssertEqual(sirenSnap.topEvent, "siren")
+        XCTAssertLessThan(msPerHop, 1.5, "vDSP hop must run well under 1.5 ms/hop, got \(msPerHop)")
+
+        // 6) Sustained Broadband Metallic/Concrete Scrape (`800–4,500 Hz` high flatness)
+        let scrapeAn = V3AudioEventAnalyzer()
+        // Band-limit deterministic noise into ~1.0–4.2 kHz via 1-pole HP + 1-pole LP
+        var hpY = 0.0, lpY = 0.0, prevX = 0.0
+        var scrapeWave = [Double](repeating: 0.0, count: 19_200)
+        for i in 0..<19_200 {
+            let x = nextNoise()
+            hpY = 0.88 * (hpY + x - prevX)
+            prevX = x
+            lpY = lpY + 0.38 * (hpY - lpY)
+            scrapeWave[i] = 0.45 * lpY
+        }
+        let scrapeSnap = feedStereo(scrapeAn, mono: scrapeWave, ts: 600.0)
+        print("[Stage5.6.5 Scrape] scrape=\(String(format: "%.2f", scrapeSnap.scrape)) top=\(scrapeSnap.topEvent)")
+        XCTAssertGreaterThanOrEqual(scrapeSnap.scrape, 0.50)
+        XCTAssertEqual(scrapeSnap.topEvent, "scrape")
+
+        // 7) Steady Car Horn (`440 Hz + 554 Hz` dual-tone harmonic)
+        let hornAn = V3AudioEventAnalyzer()
+        let hornWave = (0..<19_200).map { i -> Double in
+            let t = Double(i) / srD
+            return 0.25 * sin(2 * .pi * 440 * t) + 0.22 * sin(2 * .pi * 554 * t) + 0.08 * sin(2 * .pi * 880 * t)
+        }
+        let hornSnap = feedStereo(hornAn, mono: hornWave, ts: 700.0)
+        print("[Stage5.6.5 Horn] horn=\(String(format: "%.2f", hornSnap.horn)) top=\(hornSnap.topEvent)")
+        XCTAssertGreaterThanOrEqual(hornSnap.horn, 0.50)
+        XCTAssertEqual(hornSnap.topEvent, "horn")
+
+        // 8) Sudden NPC Yell (vocal formant burst at F1=720Hz, F2=1440Hz, F3=2340Hz on top of quiet floor)
+        let yellAn = V3AudioEventAnalyzer()
+        _ = feedStereo(yellAn, mono: [Double](repeating: 0.004, count: 9_600), ts: 800.0)
+        var yellWave = [Double](repeating: 0.0, count: 4_800)
+        for i in 0..<4_800 {
+            let t = Double(i) / srD
+            let syllEnv = 0.5 + 0.5 * sin(2 * .pi * 12.0 * t)
+            let v = 0.16 * sin(2 * .pi * 540 * t) + 0.22 * sin(2 * .pi * 720 * t)
+                + 0.14 * sin(2 * .pi * 1080 * t) + 0.20 * sin(2 * .pi * 1440 * t)
+                + 0.12 * sin(2 * .pi * 1800 * t) + 0.16 * sin(2 * .pi * 2340 * t)
+                + 0.10 * sin(2 * .pi * 2700 * t)
+            yellWave[i] = syllEnv * v
+        }
+        let yellSnap = feedStereo(yellAn, mono: yellWave, ts: 800.2)
+        print("[Stage5.6.5 NPCYell] yell=\(String(format: "%.2f", yellSnap.npcYell)) top=\(yellSnap.topEvent)")
+        XCTAssertGreaterThanOrEqual(yellSnap.npcYell, 0.45)
+        XCTAssertEqual(yellSnap.topEvent, "npc_yell")
+
+        // 9) MinimalObs -> JS ctx.obs.audio + V3ClipFrameTelemetry + /help/fsm?format=json
+        let guardsJS = "function applyStaticGuards(obs, act) { return { action: act, flags: {} }; }"
+        let probeJS = """
+        registerSkill("probe_stage565_audio", function*(ctx, cfg) {
+          while (true) {
+            const a = ctx.obs.audio || {};
+            yield { lx: Number(a.siren || 0), ly: Number(a.tireScreech || 0), tag: String(a.topEvent || "none") };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage565_audio").get()
+        let obs = MinimalObs(s1: "in_vehicle", motion: 3.0, zDelta: 0.1, dt: 1.0 / 60.0, engineRunning: true, audio: sirenSnap, mlAct: MinimalAction(), rawFrame: nil)
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.tag, "siren")
+        XCTAssertGreaterThanOrEqual(res.action.lx, 0.55)
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_vehicle", motionEma: 3.0, upperHoodLCR: [0.8, 0.8, 0.8], rawFrameDiff: 2.0,
+            actConf: 0.9, rawActConf: 0.98, oodConf: 0.95, rawNeuralRiskProb: 0.05,
+            fsmActive: true, fsmDryRun: false, fsmTag: "siren", fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(), divergenceDetected: false,
+            audio: sirenSnap
+        )
+        let audioDict = try XCTUnwrap(tel.toDictionary()["audio"] as? [String: Any])
+        XCTAssertEqual(audioDict["topEvent"] as? String, "siren")
+        XCTAssertEqual(audioDict["active"] as? Bool, true)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertTrue((obsSchema?["audio"] ?? "").contains("tireScreech"))
+        XCTAssertTrue((obsSchema?["audio"] ?? "").contains("crashImpact"))
+    }
 }
 
 #if !canImport(XCTest)
@@ -3172,6 +3376,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout() throws {
         try CorridorFusionSensorTests().testStage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout()
     }
+
+    @Test func stage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() throws {
+        try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -3287,6 +3495,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout", {
             try CorridorFusionSensorTests().testStage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout()
+        }),
+        ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", {
+            try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

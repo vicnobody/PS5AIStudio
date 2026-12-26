@@ -57,6 +57,7 @@ public final class NativePS5StudioModel: ObservableObject {
     public let minimalFSM = V3MinimalFSMController()
     public let slidingWindowBuffer = V3SlidingWindowBuffer()
     public let liveClipRecorder = V3LiveClipRecorder()
+    public let audioEventAnalyzer = V3AudioEventAnalyzer()
     private let datasetRecorder = TrainingDatasetRecorder()
     private var lanServer: NativeLANWebServer?
 
@@ -346,6 +347,7 @@ public final class NativePS5StudioModel: ObservableObject {
                 traffic: out.s1.traffic,
                 route: out.s1.route,
                 minimapGeo: out.s1.minimapGeo,
+                audio: cur.audio,
                 v3LiveOCRSample: cur.v3LiveOCRSample
             )
             latest = merged
@@ -1357,6 +1359,14 @@ public final class NativePS5StudioModel: ObservableObject {
                 pcm: pcm, samplesPerChannel: samplesPerChannel,
                 channels: channels, sampleRate: sampleRate
             )
+            model.liveClipRecorder.appendAudioPCM(
+                pcm: pcm, samplesPerChannel: samplesPerChannel,
+                channels: channels, sampleRate: sampleRate
+            )
+            model.audioEventAnalyzer.appendPCM(
+                pcm: pcm, samplesPerChannel: samplesPerChannel,
+                channels: channels, sampleRate: sampleRate
+            )
         }
         chiaki_bridge_set_audio_cb(bridge, audioCallback)
         guard chiaki_bridge_start(bridge) else {
@@ -1383,6 +1393,7 @@ public final class NativePS5StudioModel: ObservableObject {
         }
         stopAI()
         audioPlayer.stop()
+        audioEventAnalyzer.reset()
 
         if let bridge = bridgePtr {
             bridgePtr = nil
@@ -2077,6 +2088,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         traffic: cachedOut.s1.traffic,
                         route: cachedOut.s1.route,
                         minimapGeo: cachedOut.s1.minimapGeo,
+                        audio: audioEventAnalyzer.currentSnapshot(nowTs: nowTs),
                         v3LiveOCRSample: ocrSampleForObs,
                         mlAct: mlAct,
                         rawFrame: pbNow
@@ -2644,6 +2656,7 @@ public final class NativePS5StudioModel: ObservableObject {
             traffic: out.s1.traffic,
             route: out.s1.route,
             minimapGeo: out.s1.minimapGeo,
+            audio: audioEventAnalyzer.currentSnapshot(),
             v3LiveOCRSample: Array(v3LiveOCRLines.prefix(20))
         )
     }

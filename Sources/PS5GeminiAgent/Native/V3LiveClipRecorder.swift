@@ -109,6 +109,8 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let traffic: V3TrafficSnapshot
     public let route: V3RouteSnapshot
     public let minimapGeo: V3MinimapGeoSnapshot
+    // Stage-5.6.5: Real-time acoustic event snapshot (`obs.audio`) logged into telemetry.jsonl
+    public let audio: V3AudioSnapshot
     // Stage-5.6.1: Event-gated ROI-only CPU Vision OCR lines logged into telemetry.jsonl for live auditability
     public let v3LiveOCRSample: [String]
 
@@ -172,6 +174,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         traffic: V3TrafficSnapshot = .empty,
         route: V3RouteSnapshot = .empty,
         minimapGeo: V3MinimapGeoSnapshot = .empty,
+        audio: V3AudioSnapshot = .empty,
         v3LiveOCRSample: [String] = []
     ) {
         self.s1State = s1State
@@ -217,6 +220,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.traffic = traffic
         self.route = route
         self.minimapGeo = minimapGeo
+        self.audio = audio
         self.v3LiveOCRSample = Array(v3LiveOCRSample.prefix(20))
     }
 
@@ -263,6 +267,7 @@ public struct V3ClipFrameTelemetry: Sendable {
             "traffic": traffic.toDictionary(),
             "route": route.toDictionary(),
             "minimapGeo": minimapGeo.toDictionary(),
+            "audio": audio.toDictionary(),
             "v3LiveOCRSample": Array(v3LiveOCRSample.prefix(20)),
             "fsmActive": fsmActive,
             "fsmDryRun": fsmDryRun,
@@ -342,7 +347,52 @@ public struct V3LiveClipMeta: Sendable {
     public let stateCounts: [String: Int]
     public let stopReason: String
     public let createdAtISO: String
+    public let hasAudio: Bool
     public let error: String?
+
+    public init(
+        ok: Bool,
+        clipPath: String,
+        telemetryPath: String,
+        metaPath: String,
+        folderPath: String,
+        frameCount: Int,
+        durationSec: Double,
+        targetDurationSec: Double,
+        fps: Int,
+        width: Int,
+        height: Int,
+        label: String,
+        sampleMode: String,
+        stepMode: Bool,
+        divergenceFrames: Int,
+        stateCounts: [String: Int],
+        stopReason: String,
+        createdAtISO: String,
+        hasAudio: Bool = false,
+        error: String?
+    ) {
+        self.ok = ok
+        self.clipPath = clipPath
+        self.telemetryPath = telemetryPath
+        self.metaPath = metaPath
+        self.folderPath = folderPath
+        self.frameCount = frameCount
+        self.durationSec = durationSec
+        self.targetDurationSec = targetDurationSec
+        self.fps = fps
+        self.width = width
+        self.height = height
+        self.label = label
+        self.sampleMode = sampleMode
+        self.stepMode = stepMode
+        self.divergenceFrames = divergenceFrames
+        self.stateCounts = stateCounts
+        self.stopReason = stopReason
+        self.createdAtISO = createdAtISO
+        self.hasAudio = hasAudio
+        self.error = error
+    }
 
     public func toDictionary() -> [String: Any] {
         var dict: [String: Any] = [
@@ -363,7 +413,8 @@ public struct V3LiveClipMeta: Sendable {
             "divergenceFrames": divergenceFrames,
             "stateCounts": stateCounts,
             "stopReason": stopReason,
-            "createdAtISO": createdAtISO
+            "createdAtISO": createdAtISO,
+            "hasAudio": hasAudio
         ]
         if let err = error, !err.isEmpty {
             dict["error"] = err
@@ -409,6 +460,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
     private var activeNextDueTs: TimeInterval = 0
     private var activeHasScheduledFrame: Bool = false
     private var pendingFramesInFlight: Int = 0
+    private var pendingAudioPacketsInFlight: Int = 0
     private var atomicFrameCount: Int = 0
     private var atomicDivergenceFrames: Int = 0
     private var timeoutWorkItem: DispatchWorkItem?
@@ -421,6 +473,12 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
     // Serial queue-only AVFoundation & file writer state (accessed exclusively on `queue`)
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
+    private var audioInput: AVAssetWriterInput?
+    private var audioFormatDescription: CMAudioFormatDescription?
+    private var audioStartOffsetPTS: CMTime = .zero
+    private var audioSampleIndex: Int64 = 0
+    private var audioPacketCount: Int = 0
+    private var lastAudioPTS: CMTime = .invalid
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var telemetryHandle: FileHandle?
     private var encodedWidth: Int = 0
@@ -517,6 +575,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
                 activeNextDueTs = nowTs
                 activeHasScheduledFrame = false
                 pendingFramesInFlight = 0
+                pendingAudioPacketsInFlight = 0
                 atomicFrameCount = 0
                 atomicDivergenceFrames = 0
                 self.onDurationExpired = onDurationExpired
@@ -535,6 +594,12 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
             }
             self.assetWriter = nil
             self.videoInput = nil
+            self.audioInput = nil
+            self.audioFormatDescription = nil
+            self.audioStartOffsetPTS = .zero
+            self.audioSampleIndex = 0
+            self.audioPacketCount = 0
+            self.lastAudioPTS = .invalid
             self.pixelBufferAdaptor = nil
             self.telemetryHandle = fh
             self.encodedWidth = 0
@@ -626,6 +691,150 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
             let snap = telemetry()
             queue.async { [weak self] in
                 self?.encodeFrameOnQueue(expectedToken: token, pixelBuffer: pb, nowTs: nowTs, telemetry: snap)
+            }
+        }
+    }
+
+    /// Stage-5.6.5 non-blocking stereo PCM audio hook fed from `chiaki_bridge_set_audio_cb`.
+    /// Safely drops packets arriving before first video frame or after stop; never blocks or fails video recording.
+    public func appendAudioPCM(
+        pcm: UnsafePointer<Int16>,
+        samplesPerChannel: Int,
+        channels: UInt32,
+        sampleRate: UInt32,
+        nowTs: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) {
+        guard samplesPerChannel > 0, channels > 0, sampleRate > 0 else { return }
+        let tokenOpt: UInt64? = stateLock.withLock {
+            guard state == .recording, pendingAudioPacketsInFlight < 48 else { return nil }
+            pendingAudioPacketsInFlight += 1
+            return sessionToken
+        }
+        guard let token = tokenOpt else { return }
+
+        let byteCount = samplesPerChannel * Int(channels) * MemoryLayout<Int16>.size
+        let pcmCopy = Data(bytes: pcm, count: byteCount)
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.withLock {
+                    if self.pendingAudioPacketsInFlight > 0 { self.pendingAudioPacketsInFlight -= 1 }
+                }
+            }
+            let stillActive: Bool = self.stateLock.withLock {
+                self.sessionToken == token && self.state == .recording
+            }
+            // Drop pre-video / post-stop audio safely so video AVAssetWriter session is NEVER disturbed!
+            guard stillActive,
+                  let writer = self.assetWriter,
+                  let aInput = self.audioInput,
+                  self.encodedFrameCount > 0,
+                  self.firstFrameTs > 0,
+                  writer.status == .writing,
+                  aInput.isReadyForMoreMediaData else {
+                return
+            }
+
+            if self.audioFormatDescription == nil {
+                var asbd = AudioStreamBasicDescription(
+                    mSampleRate: Float64(sampleRate),
+                    mFormatID: kAudioFormatLinearPCM,
+                    mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+                    mBytesPerPacket: channels * 2,
+                    mFramesPerPacket: 1,
+                    mBytesPerFrame: channels * 2,
+                    mChannelsPerFrame: channels,
+                    mBitsPerChannel: 16,
+                    mReserved: 0
+                )
+                var fmt: CMAudioFormatDescription?
+                if CMAudioFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault,
+                    asbd: &asbd,
+                    layoutSize: 0,
+                    layout: nil,
+                    magicCookieSize: 0,
+                    magicCookie: nil,
+                    extensions: nil,
+                    formatDescriptionOut: &fmt
+                ) == noErr {
+                    self.audioFormatDescription = fmt
+                }
+            }
+            guard let fmtDesc = self.audioFormatDescription else { return }
+
+            var blockBuffer: CMBlockBuffer?
+            let st1 = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0,
+                blockBufferOut: &blockBuffer
+            )
+            guard st1 == kCMBlockBufferNoErr, let bb = blockBuffer else { return }
+
+            let st2 = pcmCopy.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return OSStatus(-1) }
+                return CMBlockBufferReplaceDataBytes(
+                    with: base,
+                    blockBuffer: bb,
+                    offsetIntoDestination: 0,
+                    dataLength: byteCount
+                )
+            }
+            guard st2 == kCMBlockBufferNoErr else { return }
+
+            let srScale = CMTimeScale(sampleRate)
+            let wallSec = max(0.0, nowTs - self.firstFrameTs)
+            if self.audioPacketCount == 0 {
+                self.audioStartOffsetPTS = CMTime(seconds: wallSec, preferredTimescale: srScale)
+                self.audioSampleIndex = 0
+            }
+            var pts = CMTimeAdd(self.audioStartOffsetPTS, CMTime(value: self.audioSampleIndex, timescale: srScale))
+            // Keep monotonic and gently resync if wall-clock jumps forward > 0.25s (e.g. packet pause)
+            if wallSec > pts.seconds + 0.25 {
+                let resynced = CMTime(seconds: wallSec, preferredTimescale: srScale)
+                if !self.lastAudioPTS.isValid || CMTimeCompare(resynced, self.lastAudioPTS) > 0 {
+                    self.audioStartOffsetPTS = resynced
+                    self.audioSampleIndex = 0
+                    pts = resynced
+                }
+            }
+            if self.lastAudioPTS.isValid && CMTimeCompare(pts, self.lastAudioPTS) <= 0 {
+                pts = CMTimeAdd(self.lastAudioPTS, CMTime(value: 1, timescale: srScale))
+            }
+
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: srScale),
+                presentationTimeStamp: pts,
+                decodeTimeStamp: .invalid
+            )
+            var sampleBuffer: CMSampleBuffer?
+            let st3 = CMSampleBufferCreate(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: bb,
+                dataReady: true,
+                makeDataReadyCallback: nil,
+                refcon: nil,
+                formatDescription: fmtDesc,
+                sampleCount: samplesPerChannel,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timing,
+                sampleSizeEntryCount: 0,
+                sampleSizeArray: nil,
+                sampleBufferOut: &sampleBuffer
+            )
+            guard st3 == noErr, let sb = sampleBuffer else { return }
+
+            if aInput.append(sb) {
+                self.audioSampleIndex += Int64(samplesPerChannel)
+                self.audioPacketCount += 1
+                self.lastAudioPTS = CMTimeAdd(pts, CMTime(value: Int64(samplesPerChannel), timescale: srScale))
             }
         }
     }
@@ -771,6 +980,28 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
                 return false
             }
             writer.add(input)
+
+            // Stage-5.6.5: Stereo AAC 48kHz 128kbps audio track (non-fatal if audio input cannot be added)
+            let audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 128_000
+            ]
+            let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            aInput.expectsMediaDataInRealTime = true
+            if writer.canAdd(aInput) {
+                writer.add(aInput)
+                self.audioInput = aInput
+            } else {
+                self.audioInput = nil
+            }
+            self.audioFormatDescription = nil
+            self.audioStartOffsetPTS = .zero
+            self.audioSampleIndex = 0
+            self.audioPacketCount = 0
+            self.lastAudioPTS = .invalid
+
             guard writer.startWriting() else {
                 writerInitError = writer.error?.localizedDescription ?? "AVAssetWriter startWriting failed"
                 return false
@@ -902,12 +1133,17 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
 
         let writer = assetWriter
         let input = videoInput
+        let aInput = audioInput
+        let hadAudioPackets = (audioPacketCount > 0)
         assetWriter = nil
         videoInput = nil
+        audioInput = nil
+        audioFormatDescription = nil
         pixelBufferAdaptor = nil
 
         if let writer, writer.status == .writing, frameCount > 0 {
             input?.markAsFinished()
+            aInput?.markAsFinished()
             let tailPad = 1.0 / Double(context.config.fps)
             let lastSec = lastPTS.isValid ? lastPTS.seconds : actualDur
             let endPTS = CMTime(seconds: max(actualDur, lastSec + tailPad), preferredTimescale: 6000)
@@ -928,6 +1164,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
                         frameCount: frameCount,
                         durationSec: actualDur,
                         stopReason: stopReason,
+                        hasAudio: hadAudioPackets,
                         error: finishErr
                     )
                 }
@@ -945,6 +1182,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
                 frameCount: frameCount,
                 durationSec: actualDur,
                 stopReason: stopReason,
+                hasAudio: false,
                 error: errText
             )
         }
@@ -960,6 +1198,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
         frameCount: Int,
         durationSec: Double,
         stopReason: String,
+        hasAudio: Bool,
         error: String?
     ) {
         let clipPath = clipURL?.path ?? ""
@@ -987,6 +1226,7 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
             stateCounts: stateCounts,
             stopReason: stopReason,
             createdAtISO: ISO8601DateFormatter().string(from: Date()),
+            hasAudio: hasAudio,
             error: error
         )
 
