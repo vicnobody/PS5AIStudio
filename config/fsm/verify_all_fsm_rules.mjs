@@ -14614,6 +14614,90 @@ test("Pit Stop 127 (#1004 v118-pit127 — 2/2 Exact E127 c09 t=11..21s Tequesta 
   assert.ok(c09ClimbTicks >= 34, `E127 c09 must hold >=3.5s (>=34 ticks) pure vertical ladder climb, got ${c09ClimbTicks}`);
 });
 
+test("Pit Stop 128 (#1006 v119-pit128 — 1/2 E128 c04 Pay 'n' Spray Dest-On-Minimap Cap & Homing Handoff): under <=1★ with open destInMinimap (destOnCooldown=false, siren<0.55), evade_police_drive caps r2<=0.40 immediately and yields reason='paynspray_dest_homing_handoff' at >=0.50s -> opt_a_toggle_shield smoothly enters pos:final_garage_homing (cancelling immediately on 2★, siren>=0.55, or police-blocked toast!)", () => {
+  // (a) Direct evade_police_sf test: caps r2<=0.40 on ticks 0..3 and hands off at 0.50s (tick 4):
+  const hEvD = createHost({ matcher: () => 0.0 });
+  hEvD.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let handoffRes = null;
+  for (let i = 0; i < 8; i++) {
+    const step = hEvD.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+      isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.25, motion: 5.0, minimapDiff: 6.0, minimapGpsConf: 1.0,
+      audio: { active: true, siren: 0.0 },
+      upperHoodLCR: [0.78, 0.82, 0.80],
+      corridorDepth9: [0.75, 0.78, 0.82, 0.84, 0.85, 0.84, 0.80, 0.76, 0.72],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+      route: { active: true, steer4: [0.20, 0.25, 0.30, 0.30], turnAheadDeg: 20, destInMinimap: true, destOnCooldown: false, destBearing: 0.35, destDistNorm: 0.45 },
+    }));
+    if (step.done) {
+      handoffRes = step.result;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(step.action.r2 <= 0.40 + 1e-6, `destInMinimap under 1★ MUST cap r2<=0.40 (never 0.92!), got r2=${step.action.r2}`);
+  }
+  assert.ok(handoffRes && handoffRes.reason === "paynspray_dest_homing_handoff", `expected paynspray_dest_homing_handoff after >=0.50s, got ${JSON.stringify(handoffRes)}`);
+
+  // (b) End-to-end opt_a_toggle_shield handoff -> pos:final_garage_homing, then immediate re-evade on police-blocked toast:
+  const hOptH = createHost({ matcher: () => 0.0 });
+  hOptH.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true });
+  let sawHomingAfterHandoff = false;
+  let sawReEvadeOnBlockedToast = false;
+  for (let i = 0; i < 20; i++) {
+    const blockedNow = i >= 12;
+    const step = hOptH.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+      isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.22, motion: 5.0, minimapDiff: 5.5, minimapGpsConf: 0.85,
+      audio: { active: true, siren: 0.0 },
+      v3LiveOCRSample: blockedNow ? ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"] : [],
+      upperHoodLCR: [0.75, 0.80, 0.78],
+      corridorDepth9: [0.55, 0.65, 0.80, 0.88, 0.90, 0.88, 0.80, 0.65, 0.55],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.75, 0.80, 0.75, 0.70, 0.60, 0.50],
+      route: { active: true, steer4: [0.25, 0.30, 0.30, 0.30], turnAheadDeg: 20, destInMinimap: true, destOnCooldown: false, destBearing: 0.35, destDistNorm: 0.40 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (!blockedNow && step.action.tag === "pos:final_garage_homing") sawHomingAfterHandoff = true;
+    if (blockedNow && step.action.tag === "pos:evade_police_drive") sawReEvadeOnBlockedToast = true;
+  }
+  assert.equal(sawHomingAfterHandoff, true, "opt_a_toggle_shield MUST smoothly enter pos:final_garage_homing after paynspray_dest_homing_handoff!");
+  assert.equal(sawReEvadeOnBlockedToast, true, "police-blocked Pay 'n' Spray toast MUST immediately cancel suppression and resume evade_police_drive!");
+
+  // (c) Cooldown branch (`destOnCooldown: true`) MUST NOT hand off!
+  const hCd = createHost({ matcher: () => 0.0 });
+  hCd.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let handedOffOnCooldown = false;
+  for (let i = 0; i < 8; i++) {
+    const step = hCd.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.25, motion: 5.0, minimapDiff: 6.0, minimapGpsConf: 1.0,
+      route: { active: true, destInMinimap: true, destOnCooldown: true, destBearing: 0.20, destDistNorm: 0.40 },
+    }));
+    if (step.done && step.result && step.result.reason === "paynspray_dest_homing_handoff") handedOffOnCooldown = true;
+  }
+  assert.equal(handedOffOnCooldown, false, "cooldown Pay 'n' Spray branch MUST NOT trigger paynspray_dest_homing_handoff!");
+});
+
+test("Pit Stop 128 (#1006 v119-pit128 — 2/2 Pre-Dest Corner Throttle Taper in evade_police_drive): even before destInMinimap=true, minimapTurnAhead>=0.45 (exact E128 c04 t=62.2s tA=0.63) tapers evade_police_drive throttle to r2<=0.52 instead of blasting r2=0.92!", () => {
+  const hTurn = createHost({ matcher: () => 0.0 });
+  hTurn.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  const rTurn = hTurn.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+    isWanted: true, wantedLevel: 1, engineRunning: true,
+    egoSpeed: 0.28, motion: 6.0, minimapDiff: 6.7,
+    minimapGpsConf: 1.0, minimapNearSteer: -0.24, minimapNavSteer: -0.24, minimapFarSteer: 0.12, minimapTurnAhead: 0.63,
+    upperHoodLCR: [0.80, 0.85, 0.82],
+    corridorDepth9: [0.75, 0.80, 0.84, 0.85, 0.86, 0.85, 0.82, 0.78, 0.74],
+    corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    route: { active: true, steer4: [-0.24, -0.10, 0.05, 0.12], turnAheadDeg: 35, destInMinimap: false, destOnCooldown: false, destDistNorm: 1.0 },
+  }));
+  assert.equal(rTurn.flags.lastMaskedInputs.length, 0);
+  assert.equal(rTurn.action.tag, "pos:evade_police_drive");
+  assert.ok(rTurn.action.r2 <= 0.52 + 1e-6, `minimapTurnAhead=0.63>=0.45 MUST taper evade_police_drive to r2<=0.52 (never 0.92!), got r2=${rTurn.action.r2}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -514,6 +514,10 @@
     let passengerProbeStallSec = 0;
     let passengerSeatProbesUsed = 0;
     let passengerSeatProbeCooldownSec = 0;
+    // Pit Stop 128 (#1006 v119-pit128): Brief evade-reentry suppression after `paynspray_dest_homing_handoff`
+    // so `final_garage_homing` glides calmly into the open Pay 'n' Spray bay (cancelled immediately on 2★+,
+    // nearby siren >= 0.55, leaving destInMinimap, or GTA VI's police-locked-shop toast!).
+    let destHomingEvadeSuppressSec = 0;
 
     function* executePassengerSlideToDriver(tagName) {
       let pt = 0;
@@ -707,7 +711,21 @@
           }
           continue;
         }
-        if (typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx)) {
+        if (destHomingEvadeSuppressSec > 0) {
+          destHomingEvadeSuppressSec = Math.max(0, destHomingEvadeSuppressSec - dt);
+          const rtSup = (obs.route && typeof obs.route === "object") ? obs.route : null;
+          const sirenSup = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
+          const shopSup = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+          if (
+            !(rtSup && rtSup.destInMinimap === true && rtSup.destOnCooldown !== true) ||
+            (Number(obs.wantedLevel) || 0) >= 2 ||
+            sirenSup >= 0.55 ||
+            Boolean(shopSup && shopSup.policeBlocked === true)
+          ) {
+            destHomingEvadeSuppressSec = 0;
+          }
+        }
+        if (destHomingEvadeSuppressSec <= 0 && typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx)) {
           survivalInterrupts++;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
@@ -722,6 +740,9 @@
           }, c.evadePolice || {}));
           sinceWantedSec = 0;
           elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
+          if (evRes && evRes.reason === "paynspray_dest_homing_handoff") {
+            destHomingEvadeSuppressSec = 10.0;
+          }
           if (evRes && evRes.inVehicle) {
             causalVehicleLatched = true;
             nonVehicleSec = 0;

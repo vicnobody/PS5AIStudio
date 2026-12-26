@@ -749,6 +749,7 @@
     let evadePassengerStallSec = 0;
     let evadePassengerProbesUsed = 0;
     let evadePassengerCooldownSec = 0;
+    let destInMinimapHoldSec = 0;
     const evadeSteerDynState = (C && typeof C.createSteeringDynamicsState === "function")
       ? C.createSteeringDynamicsState()
       : null;
@@ -909,6 +910,42 @@
         }
         if (evadeIgnitionCooldownSec > 0) {
           evadeIgnitionCooldownSec = Math.max(0, evadeIgnitionCooldownSec - dt);
+        }
+
+        // Pit Stop 128 (#1006 v119-pit128 E128 c04 `78 ft` outside 索爾頓 Pay 'n' Spray!):
+        // When an open Pay 'n' Spray is live on our minimap (`destInMinimap && !destOnCooldown`) under `<= 1★`
+        // with low police threat (`siren < 0.55` & no police-blocked shop toast):
+        //   1) Immediately cap `evade_police_drive` throttle (`r2 <= 0.40`) so we NEVER blast 70+ mph past the bay!
+        //   2) Once held `>= 0.50s` in vehicle, yield cleanly (`reason: "paynspray_dest_homing_handoff"`) back to
+        //      `opt_a_toggle_shield` so `final_garage_homing` glides calmly into the open bay!
+        const routeEvPre = (obs.route && typeof obs.route === "object") ? obs.route : null;
+        const wantedLvEvPre = Number(obs.wantedLevel) || 0;
+        const sirenEvPre = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
+        const shopEvOcrPre = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+        const policeBlockedToastEv = Boolean(shopEvOcrPre && shopEvOcrPre.policeBlocked === true);
+        const nearOpenPayNSprayEv = Boolean(
+          routeEvPre &&
+          routeEvPre.destInMinimap === true &&
+          routeEvPre.destOnCooldown !== true &&
+          wantedLvEvPre <= 1 &&
+          !policeBlockedToastEv &&
+          sirenEvPre < 0.55
+        );
+        if (nearOpenPayNSprayEv && (s1 === "in_vehicle" || inVehicleNow)) {
+          destInMinimapHoldSec += dt;
+          if ((destInMinimapHoldSec + 1e-6) >= 0.50) {
+            return {
+              ok: true,
+              reason: "paynspray_dest_homing_handoff",
+              mode: "vehicle",
+              escaped: false,
+              inVehicle: true,
+              reverseEscapes: reverseCount,
+              elapsed: elapsed,
+            };
+          }
+        } else {
+          destInMinimapHoldSec = 0;
         }
 
         // Epoch 22 Mid-Run Hotfix #1+#3 (live_t2m.jpg & live_t5m.jpg 149ft from Pay 'n' Spray!):
@@ -1212,12 +1249,20 @@
           if (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.42 && egoSpeed >= 0.36) {
             r2 = Math.min(r2, 0.52);
           }
+          // Pit Stop 128 (#1006 v119-pit128): Taper evade_police_drive throttle cleanly on upcoming turns
+          // (`minimapTurnAhead >= 0.45` -> `r2 <= 0.52`) so 1★ chases NEVER blast `r2=0.92` past corners!
+          if (gpsConfEv >= 0.45 && turnAheadEv >= 0.45) {
+            r2 = Math.min(r2, 0.52);
+          }
           // v62-stage5 (#735 Epoch 60 c06 276ft corner pole fix):
           // Even when opposite-sign nearSteer (+0.40) and farSteer (-1.00) cancel out |gpsSteerEv|,
           // strong lookahead (`minimapTurnAhead >= 0.80 && |minimapFarSteer| >= 0.65 && egoSpeed >= 0.34`)
           // tapers evade throttle to r2 <= 0.48 BEFORE entering the 90° intersection!
           if (gpsConfEv >= 0.45 && turnAheadEv >= 0.80 && rawFarSteerEv !== null && Math.abs(rawFarSteerEv) >= 0.65 && egoSpeed >= 0.34) {
             r2 = Math.min(r2, 0.48);
+          }
+          if (nearOpenPayNSprayEv) {
+            r2 = Math.min(r2, 0.40);
           }
           if (riskProbEv >= 0.45 && egoSpeed >= 0.28) {
             r2 = Math.min(r2, 0.48);
@@ -1251,7 +1296,7 @@
             R: R,
           });
           lx = s5Ev.lx;
-          r2 = s5Ev.r2;
+          r2 = nearOpenPayNSprayEv ? Math.min(s5Ev.r2, 0.40) : s5Ev.r2;
           l2 = s5Ev.l2;
         }
 
@@ -1285,7 +1330,7 @@
         if (l2 > 0.0 && C && typeof C.canBrakeForward === "function" && !C.canBrakeForward(obs)) {
           l2 = 0.0;
           const isSharpGpsTurnEv = gpsConfEv >= 0.45 && Math.abs(nearOrS4Ev) >= 0.65;
-          r2 = Math.max(r2, (tag === "pos:final_garage_homing" || isSharpGpsTurnEv) ? 0.34 : 0.48);
+          r2 = Math.max(r2, (tag === "pos:final_garage_homing" || isSharpGpsTurnEv || nearOpenPayNSprayEv) ? 0.34 : 0.48);
         }
 
         // Pit Stop 93 Addendum (#880 E93 c07/c08 `Albany V-STR` Anti-Theft Autopilot Trap Car under 1★!):
