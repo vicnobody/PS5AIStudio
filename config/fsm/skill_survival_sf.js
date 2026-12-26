@@ -1073,8 +1073,28 @@
           }
         }
 
-        // Stage-5 Reusable Driving Chassis integration inside evade_police_drive (feature-detected on obs.lane/traffic/route!)
-        if (tag === "pos:evade_police_drive" && C && typeof C.hasStage5Chassis === "function" && C.hasStage5Chassis(obs) && typeof C.applyStage5DrivingChassis === "function") {
+        // Pit Stop 84 (#837 E84 c02 `destIn=1,029` under `1★`!):
+        // Wire dedicated `pos:final_garage_homing` directly inside `evade_police_drive` when `obs.route?.destInMinimap`
+        // && `destDistNorm <= 0.45` (entering Pay 'n' Spray clears `1★` AND opens Sell/Repair!).
+        const routeEvHom = (obs.route && typeof obs.route === "object") ? obs.route : null;
+        const evadeFinalGarageHoming = Boolean(
+          tag === "pos:evade_police_drive" &&
+          routeEvHom && routeEvHom.destInMinimap === true &&
+          (Number(routeEvHom.destDistNorm) <= 0.45 || !Number.isFinite(Number(routeEvHom.destDistNorm))) &&
+          uC >= 0.22 && D[4] >= 0.22 &&
+          C && typeof C.computeFinalGarageHomingAction === "function"
+        );
+        if (evadeFinalGarageHoming) {
+          const homEv = C.computeFinalGarageHomingAction(obs, {
+            maxSteer: p.maxSteer,
+            egoSpeed: egoSpeed,
+            hasEgoField: hasEgoFieldEv,
+          });
+          lx = homEv.lx;
+          r2 = homEv.r2;
+          l2 = homEv.l2;
+          tag = "pos:final_garage_homing";
+        } else if (tag === "pos:evade_police_drive" && C && typeof C.hasStage5Chassis === "function" && C.hasStage5Chassis(obs) && typeof C.applyStage5DrivingChassis === "function") {
           const s5Ev = C.applyStage5DrivingChassis(obs, { lx: lx, r2: r2, l2: l2 }, {
             mode: "evade",
             maxSteer: p.maxSteer,
@@ -1094,7 +1114,7 @@
         // Pit Stop 71 (#794 Fix #1): Real-Odometer Brake Gate inside evade_police_drive too!
         if (l2 > 0.0 && C && typeof C.canBrakeForward === "function" && !C.canBrakeForward(obs)) {
           l2 = 0.0;
-          r2 = Math.max(r2, 0.48);
+          r2 = Math.max(r2, tag === "pos:final_garage_homing" ? 0.34 : 0.48);
         }
 
         // Pit Stop 71 + Pit Stop 72 (#798 Fix #2 — Faster Smoking/Boxed-In Car Bailout):

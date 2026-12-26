@@ -1833,6 +1833,8 @@
           const initialScanSign = computePreferredScanSign(ctx.obs);
           let indoorCircleCooldownSec = 0;
           let indoorExitSweeps = 0;
+          let indoorZeroMmSec = 0;
+          let indoorFoliageRevTried = false;
 
           function isIndoorZeroCarContext(obs) {
             if (!obs || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_vehicle") return false;
@@ -2066,6 +2068,50 @@
                 onFootNoVehicleSec += idt;
                 if (indoorCircleCooldownSec > 0) indoorCircleCooldownSec = Math.max(0, indoorCircleCooldownSec - idt);
                 if (inTurnLeftSec > 0) inTurnLeftSec = Math.max(0, inTurnLeftSec - idt);
+                // Pit Stop 84 (#837 E84 c07 `63s` palm-frond-buried box truck stall in indoor_exit_corridor_walk):
+                // When `minimapDiff < 0.5` persists >= 6.0s (especially while `minimapGpsConf >= 0.15` = seated in a car
+                // buried in palm fronds so `egoCarVisible=0, s1="on_foot"`!), try 2.0s K6-clean reverse (`l2=0.72, lx=0.35`,
+                // `pos:foliage_car_escape`); if still `mm < 0.5` after 3.5s more (or gps < 0.15), tap K6-clean `△` (`pos:foliage_car_exit`)!
+                const hasMmInNow = curIn.minimapDiff !== undefined && curIn.minimapDiff !== null && Number.isFinite(Number(curIn.minimapDiff));
+                const mmInNow = hasMmInNow ? Number(curIn.minimapDiff) : 99.0;
+                if (hasMmInNow && mmInNow < 0.5) {
+                  indoorZeroMmSec += idt;
+                  if ((indoorZeroMmSec + 1e-6) >= 6.0) {
+                    if (!indoorFoliageRevTried && (Number(curIn.minimapGpsConf) || 0) >= 0.15) {
+                      indoorFoliageRevTried = true;
+                      indoorZeroMmSec = 2.5; // 3.5s more at mm < 0.5 triggers △ exit inside this same sweep!
+                      let frt = 0;
+                      while (frt < 2.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        cycleYielded = true;
+                        yield {
+                          lx: 0.35, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.72,
+                          buttons: [], stage: "driving", tag: "pos:foliage_car_escape",
+                        };
+                        const frdt = stepDt(ctx.obs);
+                        frt += frdt;
+                      }
+                      inNav = Math.min(inNav, 1.5);
+                    } else {
+                      indoorZeroMmSec = 0;
+                      indoorFoliageRevTried = false;
+                      let fxt = 0;
+                      while (fxt < 0.30 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                        cycleYielded = true;
+                        yield {
+                          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                          buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:foliage_car_exit",
+                        };
+                        const fxdt = stepDt(ctx.obs);
+                        fxt += fxdt;
+                        inNav += fxdt;
+                      }
+                      break;
+                    }
+                  }
+                } else if (hasMmInNow && mmInNow >= 1.5) {
+                  indoorZeroMmSec = 0;
+                  indoorFoliageRevTried = false;
+                }
               }
               if (ctx.obs && isIndoorZeroCarContext(ctx.obs)) {
                 continue;

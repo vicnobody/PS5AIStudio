@@ -176,7 +176,8 @@
         cleanTag.indexOf("steal_wake_cam") === 0 ||
         cleanTag.indexOf("door_prompt") >= 0 ||
         cleanTag.indexOf("qte_hold_tri") >= 0 ||
-        cleanTag.indexOf("qte_mash_tri") >= 0
+        cleanTag.indexOf("qte_mash_tri") >= 0 ||
+        cleanTag === "foliage_car_exit"
       ) {
         return "door_prompt_triangle";
       }
@@ -227,6 +228,7 @@
         cleanTag === "gps_uturn_rev" ||
         cleanTag === "paynspray_bay_settle" ||
         cleanTag === "final_garage_homing" ||
+        cleanTag === "foliage_car_escape" ||
         cleanTag === "evade_police_drive" ||
         cleanTag === "evade_police_swerve" ||
         cleanTag === "evade_police_rev" ||

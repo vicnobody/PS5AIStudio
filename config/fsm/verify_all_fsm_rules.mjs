@@ -10100,9 +10100,9 @@ test("Stage-5 Chassis (4/4 — evade_police_drive integration & backward compati
     route: { active: true, steer4: [0.55, 0.65, 0.70, 0.70], turnAheadDeg: 55, destInMinimap: true, destBearing: 0.70, destDistNorm: 0.20 },
   }));
   assert.equal(rEvBay.flags.lastMaskedInputs.length, 0);
-  assert.equal(rEvBay.action.tag, "pos:evade_police_drive");
+  assert.equal(rEvBay.action.tag, "pos:final_garage_homing");
   assert.ok(rEvBay.action.lx >= 0.40, `evade_police_drive with destInMinimap must align into garage bay, got lx=${rEvBay.action.lx}`);
-  assert.ok(rEvBay.action.r2 <= 0.32 + 1e-6 && rEvBay.action.l2 === 0, `garage entry inside evade_police_drive must control entry speed r2<=0.32 l2=0, got r2=${rEvBay.action.r2} l2=${rEvBay.action.l2}`);
+  assert.ok(rEvBay.action.r2 <= 0.34 + 1e-6 && rEvBay.action.l2 === 0, `garage entry inside evade_police_drive must control entry speed r2<=0.34 l2=0, got r2=${rEvBay.action.r2} l2=${rEvBay.action.l2}`);
 
   // Backward compatibility check when obs.lane/traffic/route are all undefined
   const C = hostEv5.sandbox.globalThis.__FSM_DRIVING_CORE__;
@@ -11657,6 +11657,54 @@ test("Pit Stop 83 (v84-pit83 — 2/2 sell_car_menu Entry Protection): within 15s
   }
   assert.equal(sawCirclePress, false, "MUST NEVER press circle (dismiss_smartphone) near Pay 'n' Spray garage!");
   assert.ok(exitRes && exitRes.reason === "state_changed:menu" && exitRes.nearPayNSprayDest === true, `must exit immediately on first s1='menu' frame, got ${JSON.stringify(exitRes)}`);
+});
+
+test("Pit Stop 84 (v85-pit84 — 1/2 1★ Police Evasion Final Garage Bay Homing): evade_police_sf fires dedicated pos:final_garage_homing directly when destInMinimap && destDistNorm<=0.45 on zero-asphalt forecourt (0.65*destBearing + 0.35*openDoorwayDepthBias, r2=0.32..0.36, l2=0, 0 K6 masks)", () => {
+  const hostEvHom = createHost({ matcher: () => 0.0 });
+  hostEvHom.start("evade_police_sf", { maxDurationSec: 5.0 });
+  const rEvH = hostEvHom.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.18, motion: 3.5, minimapDiff: 2.5, minimapGpsConf: 0.65,
+    upperHoodLCR: [0.55, 0.72, 0.80],
+    corridorDepth9: [0.35, 0.40, 0.45, 0.55, 0.60, 0.85, 0.92, 0.90, 0.45],
+    corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0], // concrete forecourt!
+    poleProx9:      [0, 0, 0, 0, 0, 0.85, 0, 0, 0],
+    route: { active: true, steer4: [0.35, 0.45, 0.50, 0.50], turnAheadDeg: 25, destInMinimap: true, destBearing: 0.50, destDistNorm: 0.38 },
+  }));
+  assert.equal(rEvH.flags.lastMaskedInputs.length, 0);
+  assert.equal(rEvH.action.tag, "pos:final_garage_homing");
+  assert.ok(rEvH.action.lx >= 0.42, `1★ evade_police_sf garage homing must steer into right doorway, got lx=${rEvH.action.lx}`);
+  assert.ok(rEvH.action.r2 >= 0.32 && rEvH.action.r2 <= 0.36 + 1e-6 && rEvH.action.l2 === 0, `expected smooth 1★ bay entry r2=0.32..0.36 l2=0, got r2=${rEvH.action.r2} l2=${rEvH.action.l2}`);
+});
+
+test("Pit Stop 84 (v85-pit84 — 2/2 Palm-Frond-Buried Car Foliage Escape): indoor_exit_corridor_walk with minimapDiff<0.5 for >=6.0s & minimapGpsConf>=0.15 fires 2.0s reverse pos:foliage_car_escape (l2=0.72, lx=0.35), then K6-clean △ pos:foliage_car_exit if still stalled 3.5s later!", () => {
+  const hostFol = createHost({ matcher: () => 0.0 });
+  hostFol.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false });
+  let revTicks = 0;
+  let sawTriExit = false;
+  for (let i = 0; i < 140; i++) {
+    const step = hostFol.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.2, egoSpeed: 0.0, minimapDiff: 0.1,
+      minimapGpsConf: 0.30, // GPS still visible while buried in palm fronds!
+      roadFrac: 0.0, vehFrac: 0.0, lowerCenterVehFrac: 0.0,
+      upperHoodLCR: [0.35, 0.30, 0.35],
+      corridorDepth9: [0.35, 0.35, 0.35, 0.32, 0.30, 0.32, 0.35, 0.35, 0.35],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:foliage_car_escape") {
+      assert.equal(step.action.l2, 0.72);
+      assert.equal(step.action.lx, 0.35);
+      revTicks++;
+    }
+    if (step.action.tag === "pos:foliage_car_exit" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) {
+      sawTriExit = true;
+      break;
+    }
+  }
+  assert.ok(revTicks >= 18, `expected ~2.0s (~20 ticks) foliage_car_escape reverse, got ${revTicks}`);
+  assert.equal(sawTriExit, true, "if still mm<0.5 after 3.5s post-reverse, must tap K6-clean △ pos:foliage_car_exit!");
 });
 
 // ---------------------------------------------------------------------------
