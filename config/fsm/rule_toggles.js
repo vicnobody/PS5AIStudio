@@ -1133,10 +1133,39 @@
       }
     }
 
-    // 3) obs.route: 4-point early turn pre-braking + precision Pay 'n' Spray garage entry (`destInMinimap && destDistNorm < 0.35`)
+    // 3) obs.route: 4-point early turn pre-braking + Final 0.15mi (`destInMinimap`) Early-Brake & High-Authority Turn Guard
+    //    + precision Pay 'n' Spray garage entry (`destInMinimap && destDistNorm < 0.35`)
     if (route && route.active !== false) {
       const turnDeg = Math.abs(Number(route.turnAheadDeg) || 0.0);
-      if (!garageEntryMode && turnDeg >= 45.0) {
+      const mmTurnAhead = Number.isFinite(Number(obs.minimapTurnAhead)) ? Number(obs.minimapTurnAhead) : 0.0;
+      const mmFarSteer = Number.isFinite(Number(obs.minimapFarSteer)) ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0) : 0.0;
+      const mmNearSteer = Number.isFinite(Number(obs.minimapNearSteer))
+        ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0)
+        : (Number.isFinite(Number(obs.minimapNavSteer)) ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0) : 0.0);
+      // Pit Stop 69 (#787 Epoch 69 c07 0.11mi destInMinimap final-turn overpass overshoot!):
+      // When `destInMinimap === true` and a final-block turn is ahead (`minimapTurnAhead >= 0.45` || `|minimapFarSteer| >= 0.55`),
+      // smoothly pre-brake if `egoSpeed >= 0.28` (strict anti-reverse-gear >= 0.18!), cap `r2 <= 0.42`, and commit hard to GPS steer!
+      const destFinalTurnGuard = Boolean(
+        destInMinimap && !garageEntryMode &&
+        (mmTurnAhead >= 0.45 || Math.abs(mmFarSteer) >= 0.55)
+      );
+      if (destFinalTurnGuard) {
+        const turnTargetSteer = Math.abs(mmNearSteer) >= 0.28
+          ? mmNearSteer
+          : (Math.abs(mmFarSteer) >= 0.28 ? mmFarSteer : clamp(Number(route.destBearing) || 0.0, -1.0, 1.0));
+        if (Math.abs(turnTargetSteer) >= 0.22 && uC >= 0.26) {
+          const turnSign = turnTargetSteer >= 0 ? 1.0 : -1.0;
+          const commitMag = clamp(Math.max(Math.abs(turnTargetSteer) * 0.92, 0.62), 0.62, maxSteer);
+          lx = clamp(0.20 * lx + 0.80 * (turnSign * commitMag), -maxSteer, maxSteer);
+        }
+        if (hasEgoField && egoSpeed >= 0.28) {
+          r2 = 0.0;
+          l2 = Math.max(l2, clamp(0.22 + (egoSpeed - 0.28) * 0.80, 0.22, 0.42));
+        } else {
+          r2 = Math.min(r2, 0.42);
+          if (hasEgoField && egoSpeed < 0.18) l2 = 0.0;
+        }
+      } else if (!garageEntryMode && turnDeg >= 45.0) {
         if (turnDeg >= 70.0 && (!hasEgoField || egoSpeed >= 0.30)) {
           if (!hasEgoField || egoSpeed >= 0.18) {
             r2 = 0.0;

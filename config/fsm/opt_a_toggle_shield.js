@@ -2367,10 +2367,13 @@
         blindHotwireDeadSec = 0;
       }
 
-      // Pit Stop 53 (#698 Epoch 53 c07/c08 70s sideways-wedged box truck on bridge pier):
-      // Water shimmer + passing bridge traffic fooled `motion` (2.2..11.1) & `egoSpeed` (0.17..0.18), while risk clamping
-      // lowered `act.r2` to `0.132`. Detect true zero-displacement wedged vehicles at `act.r2 >= 0.10`:
+      // Pit Stop 53 (#698 Epoch 53 c07/c08 70s sideways-wedged box truck on bridge pier)
+      // + Pit Stop 68 (#783 Epoch 68 c05/c06/c07 3.5m planter-wedged van with 1★ flashing minimap spoofing mmDiff=2.1..5.3):
+      // Water shimmer + passing bridge traffic fooled `motion` & `egoSpeed`, while 1★ blue/red police minimap flashes
+      // made `obs.minimapDiff` oscillate `2.1..5.3` while stationary (`flowMagMean=0.0026..0.0129`, `minimapGeo.landConf=0`).
+      // Detect true zero-displacement wedged vehicles at `act.r2 >= 0.10`:
       //   - Native Stage-3 Swift `obs.minimapDiff` (`< 1.2` for >= 6.0s), OR
+      //   - Police-flash-immune (`minimapGeo.landConf === 0 || isWanted`): `flowMagMean < 0.016 && (minimapDiff < 6.0 || rawFrameDiff < 2.2)` for >= 6.0s, OR
       //   - Pre-Stage-3 optical flow + stuckProb + frozen arrow heading (`flowMagMean < 0.015 && stuckProb >= 0.40 && hdgDelta < 4°` for >= 7.0s).
       // Triggers `ego_stuck_rev` (L2=0.85), and if >= 2 consecutive unstuck attempts still show zero progress,
       // executes K6-clean △ exit (`pos:abandon_stubborn_car_exit`) so Jason leaves a tipped/wedged vehicle cleanly!
@@ -2379,6 +2382,19 @@
       const hasFlowWedged = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
       const flowMagWedged = hasFlowWedged ? Number(obs.flowMagMean) : 99.0;
       const stuckProbWedged = Math.max(Number(obs.stuckProb) || 0, Number(obs.visionStuckProb) || 0);
+      const hasMinimapGeoField = Boolean(
+        obs.minimapGeo && typeof obs.minimapGeo === "object" &&
+        obs.minimapGeo.landConf !== undefined && obs.minimapGeo.landConf !== null &&
+        Number.isFinite(Number(obs.minimapGeo.landConf))
+      );
+      const minimapGeoFlashing = hasMinimapGeoField && Number(obs.minimapGeo.landConf) === 0;
+      const isWantedWedgedNow = Boolean(
+        (Number(obs.wantedLevel) || 0) > 0 ||
+        (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.some(st => String(st || "").toLowerCase() === "is_wanted")) ||
+        sinceWantedSec <= 4.0 ||
+        (S_wantedCheck && typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx))
+      );
+      const policeFlashActive = minimapGeoFlashing || isWantedWedgedNow;
       const rawHeadingWedged = (obs.minimapNav && obs.minimapNav.arrowHeadingDeg !== undefined && Number.isFinite(Number(obs.minimapNav.arrowHeadingDeg)))
         ? Number(obs.minimapNav.arrowHeadingDeg)
         : ((obs.arrowHeadingDeg !== undefined && obs.arrowHeadingDeg !== null && Number.isFinite(Number(obs.arrowHeadingDeg)))
@@ -2394,8 +2410,15 @@
           hdgDeltaWedged = diffDeg;
         }
       }
-      const genuineDispMoved = (hasMmDiffWedged && mmDiffWedged >= 2.2) ||
-        (!hasMmDiffWedged && hasFlowWedged && flowMagWedged >= 0.035 && stuckProbWedged < 0.30);
+      const genuineDispMoved = policeFlashActive
+        ? Boolean(
+            (hasFlowWedged && flowMagWedged >= 0.025) ||
+            (hasMmDiffWedged && mmDiffWedged >= 6.5 && (!hasFlowWedged || flowMagWedged >= 0.016))
+          )
+        : Boolean(
+            (hasMmDiffWedged && mmDiffWedged >= 2.2) ||
+            (!hasMmDiffWedged && hasFlowWedged && flowMagWedged >= 0.035 && stuckProbWedged < 0.30)
+          );
       if (genuineDispMoved) {
         everDisplacedInSlice = true;
         zeroDispWedgedSec = 0;
@@ -2413,6 +2436,14 @@
         inDrivingContext && !suppressGarageBayReverse && !k3EngineOff &&
         (cmdForwardLowGate || isActiveReverseNow)
       );
+      const policeFlashWedgedCond = Boolean(
+        policeFlashActive &&
+        hasFlowWedged &&
+        flowMagWedged < 0.016 &&
+        ((hasMmDiffWedged && mmDiffWedged < 6.0) || (hasRawFrameDiffNow && rawFrameDiffNow < 2.2)) &&
+        inDrivingContext && !suppressGarageBayReverse && !k3EngineOff &&
+        (cmdForwardLowGate || isActiveReverseNow)
+      );
       const severeZeroFlowPin = (flowMagWedged < 0.012 && (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.12));
       const flowWedgedCond = Boolean(
         !hasMmDiffWedged && hasFlowWedged &&
@@ -2422,9 +2453,9 @@
         (cmdForwardLowGate || isActiveReverseNow)
       );
       let triggeredZeroDispWedged = false;
-      if (mmWedgedCond || flowWedgedCond) {
+      if (mmWedgedCond || flowWedgedCond || policeFlashWedgedCond) {
         zeroDispWedgedSec += dt;
-        const needWedgedSec = mmWedgedCond ? 6.0 : 7.0;
+        const needWedgedSec = (mmWedgedCond || policeFlashWedgedCond) ? 6.0 : 7.0;
         if ((zeroDispWedgedSec + 1e-6) >= needWedgedSec && !isActiveReverseNow) {
           zeroDispWedgedSec = 0;
           wedgedHeadingAnchor = rawHeadingWedged;
@@ -2645,8 +2676,11 @@
         const stage5GarageTurnH = Boolean(
           obs.route && typeof obs.route === "object" &&
           obs.route.destInMinimap === true &&
-          Number.isFinite(Number(obs.route.destDistNorm)) &&
-          Number(obs.route.destDistNorm) < 0.35
+          (
+            (Number.isFinite(Number(obs.route.destDistNorm)) && Number(obs.route.destDistNorm) < 0.35) ||
+            turnAheadH >= 0.45 ||
+            farSteerH >= 0.55
+          )
         );
         const rawLxCap = capHighSpeedLx(egoInfo.egoSpeed, liveCfg.egoHighSpeedThresh);
         const lxCap = (fovBlind90H || stage5GarageTurnH) ? Math.max(rawLxCap, 0.85) : (urgent90TurnH ? Math.max(rawLxCap, 0.72) : rawLxCap);

@@ -10453,6 +10453,178 @@ test("Stage-5.3 Multi-Car Blob (3/3 — Ego Vehicle Cross-Modal Latch): egoCarVi
   assert.ok(sawDriveCount >= 65, `must stay in pos:corridor_sf_drive via egoCarCrossModalLatch, got ${sawDriveCount}/70`);
 });
 
+test("Pit Stop 68 (v69-pit68 — Police-Flash-Immune Wedged Vehicle Unstuck): 1★ flashing minimap (minimapGeo.landConf=0) spoofing minimapDiff=2.1..5.3 with flowMagMean=0.008 still fires ego_stuck_rev x2 -> K6-clean △ abandon_stubborn_car_exit (while real moving 1★ flow=0.06 never false-triggers)", () => {
+  // (a) Planter-wedged van during 1★ flashing minimap (`landConf=0`, `minimapDiff` oscillating 2.4..5.2, `flowMagMean=0.008`, `rawFrameDiff=0.18`):
+  //     Even with motion=3.5 & egoSpeed=0.30 (passing traffic/burnout spoofing), `zeroDispWedgedSec` fires `ego_stuck_rev` x2 then K6-clean `pos:abandon_stubborn_car_exit`!
+  const hostWedge = createHost({ matcher: () => 0.0 });
+  hostWedge.start("opt_a_toggle_shield", {
+    durationSec: 40.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    disableSurvivalReflex: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let revEntries = 0;
+  let prevWasRev = false;
+  let sawAbandonTri = false;
+  let finalResult = null;
+  for (let i = 0; i < 350; i++) {
+    const spoofMm = 2.4 + (i % 5) * 0.7; // 2.4..5.2 flashing minimap!
+    const step = hostWedge.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: 3.6,
+      egoSpeed: 0.30,
+      rawFrameDiff: 0.18,
+      minimapDiff: spoofMm,
+      flowMagMean: 0.008,
+      minimapGpsConf: 0.90,
+      minimapNearSteer: 0.0,
+      minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0.5, landBearing: 0, landConf: 0.0 },
+      upperHoodLCR: [0.65, 0.70, 0.65],
+      corridorDepth9: [0.65, 0.70, 0.72, 0.74, 0.75, 0.74, 0.72, 0.70, 0.65],
+      corridorRoad9:  [0.40, 0.50, 0.60, 0.70, 0.70, 0.70, 0.60, 0.50, 0.40],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0, "must stay 100% K6-clean during police-flash unstuck & abandon");
+    if (step.action && step.action.tag === "pos:ego_stuck_rev") {
+      if (!prevWasRev) revEntries++;
+      prevWasRev = true;
+    } else {
+      prevWasRev = false;
+    }
+    if (step.action && step.action.tag === "pos:abandon_stubborn_car_exit") {
+      sawAbandonTri = true;
+      assert.equal(step.action.stage, "door_prompt_triangle");
+      assert.deepEqual(Array.from(step.action.buttons), ["triangle"]);
+    }
+    if (step.done) { finalResult = step.result; break; }
+  }
+  assert.ok(revEntries >= 2, `planter-wedged van under flashing minimap must trigger >=2 ego_stuck_rev before abandon, got ${revEntries}`);
+  assert.equal(sawAbandonTri, true, "after 2 failed reverses with flowMagMean=0.008 under flashing minimap, must fire pos:abandon_stubborn_car_exit!");
+  assert.equal(finalResult && finalResult.reason, "vehicle_wedged_abandoned");
+
+  // (b) Healthy moving 1★ vehicle (`landConf=0`, `minimapDiff=3.8`, `flowMagMean=0.06`, `rawFrameDiff=4.5`):
+  //     NEVER false-triggers `ego_stuck_rev` or `abandon_stubborn_car_exit`!
+  const hostMove = createHost({ matcher: () => 0.0 });
+  hostMove.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    disableSurvivalReflex: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  for (let i = 0; i < 100; i++) {
+    const step = hostMove.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: 5.5,
+      egoSpeed: 0.40,
+      rawFrameDiff: 4.5,
+      minimapDiff: 3.8,
+      flowMagMean: 0.06,
+      minimapGpsConf: 0.90,
+      minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0.8, landBearing: 0, landConf: 0.0 },
+      upperHoodLCR: [0.75, 0.80, 0.75],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.84, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.88, 0.85, 0.75, 0.65, 0.50],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.notEqual(step.action && step.action.tag, "pos:ego_stuck_rev", "moving 1★ car (flow=0.06) must NOT false-trigger reverse");
+    assert.notEqual(step.action && step.action.tag, "pos:abandon_stubborn_car_exit", "moving 1★ car must NOT abandon");
+  }
+});
+
+test("Pit Stop 69 (v70-pit69 — Final 0.15mi destInMinimap Early-Brake & High-Authority Turn + On-Foot Fenced-Car Abort): commits hard turn & pre-brakes >=0.28 (never reverse <0.18) on final Pay 'n' Spray turn, and aborts fenced parkedCarTarget at 6s onto open road", () => {
+  // (a) Final 0.11mi `destInMinimap=true` turn (`destDistNorm=0.52`, `minimapTurnAhead=0.60`, `minimapFarSteer=-0.75`):
+  //     At egoSpeed=0.36 -> pre-brakes smoothly (`r2=0, l2>=0.22`) & commits hard left turn (`lx <= -0.55`)!
+  const hostTurn = createHost({ matcher: () => 0.0 });
+  hostTurn.start("opt_a_toggle_shield", {
+    durationSec: 2.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  const rFastTurn = hostTurn.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: 6.0,
+    egoSpeed: 0.36,
+    minimapGpsConf: 0.90,
+    minimapNearSteer: -0.65,
+    minimapFarSteer: -0.75,
+    minimapTurnAhead: 0.60,
+    upperHoodLCR: [0.75, 0.80, 0.75],
+    corridorDepth9: [0.70, 0.72, 0.76, 0.80, 0.82, 0.80, 0.76, 0.72, 0.70],
+    corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.85, 0.80, 0.70, 0.60, 0.50],
+    route: { active: true, steer4: [-0.4, -0.6, -0.75, -0.8], turnAheadDeg: -75, destInMinimap: true, destBearing: -0.70, destDistNorm: 0.52 },
+  }));
+  assert.equal(rFastTurn.flags.lastMaskedInputs.length, 0);
+  assert.ok(rFastTurn.action.lx <= -0.55, `destInMinimap final turn must commit hard left steer, got lx=${rFastTurn.action.lx}`);
+  assert.equal(rFastTurn.action.r2, 0, "at egoSpeed=0.36 on destInMinimap final turn must cut throttle");
+  assert.ok(rFastTurn.action.l2 >= 0.22, `at egoSpeed=0.36 on destInMinimap final turn must smoothly pre-brake, got l2=${rFastTurn.action.l2}`);
+
+  // Slow apex (<0.18) -> NEVER reverse (`l2 === 0`), cap `r2 <= 0.42`, commit steer!
+  const rSlowTurn = hostTurn.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: 3.0,
+    egoSpeed: 0.14,
+    minimapGpsConf: 0.90,
+    minimapNearSteer: -0.65,
+    minimapFarSteer: -0.75,
+    minimapTurnAhead: 0.60,
+    upperHoodLCR: [0.75, 0.80, 0.75],
+    corridorDepth9: [0.70, 0.72, 0.76, 0.80, 0.82, 0.80, 0.76, 0.72, 0.70],
+    corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.85, 0.80, 0.70, 0.60, 0.50],
+    route: { active: true, steer4: [-0.4, -0.6, -0.75, -0.8], turnAheadDeg: -75, destInMinimap: true, destBearing: -0.70, destDistNorm: 0.52 },
+  }));
+  assert.equal(rSlowTurn.action.l2, 0, "below egoSpeed=0.18 must NEVER brake into reverse gear!");
+  assert.ok(rSlowTurn.action.r2 <= 0.42 + 1e-6, `destInMinimap final turn must cap r2<=0.42, got r2=${rSlowTurn.action.r2}`);
+
+  // (b) On-foot fenced parkedCarTarget (`cx=+0.40` on RIGHT behind fence, open road on LEFT bins 0..2, `flowMagMean=0.006`):
+  //     After 6.0s stalled behind chain-link fence -> aborts & pivots 90-120 deg LEFT onto open road (`pos:fenced_car_abort_pivot`, 0 K6 masks)!
+  const hostFence = createHost({ matcher: () => 0.0 });
+  hostFence.start("lock_and_approach_target", { timeoutSec: 16.0 });
+  let sawPivot = false;
+  let pivotLx = 0;
+  let fenceRes = null;
+  for (let i = 0; i < 120; i++) {
+    const uDrift = (i % 2 === 0) ? 0.50 : 0.85; // parallax jitter (>=0.085) defeating frozenHood alone!
+    const step = hostFence.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 1.8,
+      flowMagMean: 0.006,
+      minimapDiff: 1.1,
+      pillarCenterProx: 0.65,
+      vehFrac: 0.06,
+      upperHoodLCR: [0.70, uDrift, 0.50],
+      corridorDepth9: [0.80, 0.82, 0.78, 0.65, 0.48, 0.42, 0.35, 0.32, 0.30],
+      corridorRoad9:  [0.85, 0.80, 0.72, 0.40, 0.10, 0.05, 0.02, 0.02, 0.02],
+      traffic: { parkedCarTarget: { present: true, cx: 0.40, dist: 0.45, area: 0.04, isMovingFast: false } },
+    }));
+    if (step.done) { fenceRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `fenced-car abort pivot must be 100% K6-clean (i=${i}, tag=${step.action?.tag}, masked=${JSON.stringify(step.flags.lastMaskedInputs)})`);
+    if (step.action && step.action.tag === "pos:fenced_car_abort_pivot") {
+      sawPivot = true;
+      pivotLx = step.action.lx;
+      assert.ok(Math.abs(step.action.rx) <= 0.45 + 1e-6);
+    }
+  }
+  assert.equal(sawPivot, true, "fenced parkedCarTarget with flowMagMean=0.006 for 6s must fire pos:fenced_car_abort_pivot!");
+  assert.ok(pivotLx <= -0.50, `fenced car on RIGHT with open road on LEFT must pivot LEFT, got lx=${pivotLx}`);
+  assert.equal(fenceRes && fenceRes.reason, "fenced_car_aborted");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

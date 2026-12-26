@@ -628,7 +628,8 @@
 
     // Helper: Closed-loop multi-slot seek on Pause Menu (6 wrapping rows)
     function* seekPauseTab(pauseEntry, maxSteps) {
-      const cap = maxSteps || 7;
+      const isPauseMap = pauseEntry && pauseEntry.id === "pause_map";
+      const cap = isPauseMap ? Math.min(maxSteps || 5, 5) : (maxSteps || 7);
       let lockedY = -1;
       for (let step = 0; step < cap && elapsed < maxTotalSec - 1.0; step++) {
         yield* guardAgainstForbiddenSave();
@@ -637,23 +638,30 @@
           trace.push("pause_locked:" + pauseEntry.id + "@slot" + scan.targetSlot);
           return { ok: true, scan: scan };
         }
+        // Pit Stop 69 (#787 c01 `攝影工坊/協助` drift guard): GTA VI Pause Menu opens on row 0 (`地圖`).
+        // If highlight bar is ALREADY at row 0 and activeScore is reasonable (>= 0.42), confirm `地圖`
+        // directly instead of stepping down into `遊戲 / 商店 / 協助 / 攝影工坊`!
+        if (isPauseMap && scan.highlightedSlot === 0 && (scan.activeScore >= 0.42 || step >= 1)) {
+          trace.push("pause_map_row0_fast_lock(sc=" + scan.activeScore.toFixed(2) + ")");
+          return { ok: true, scan: scan };
+        }
         if (lockedY > 0 && scan.highlightedY > 0 && Math.abs(scan.highlightedY - lockedY) <= 0.030) {
           trace.push("pause_converged_y:" + pauseEntry.id);
           return { ok: true, scan: scan };
         }
-        let dir = "dpad_down";
+        let dir = isPauseMap ? "dpad_up" : "dpad_down";
         if (scan.found && scan.highlightedSlot >= 0) {
           lockedY = scan.targetY;
           // 6-row modular shortest wrap path on GTA VI Pause Menu!
           const n = 6;
           const downDist = ((scan.targetSlot - scan.highlightedSlot) % n + n) % n;
           const upDist = ((scan.highlightedSlot - scan.targetSlot) % n + n) % n;
-          dir = (upDist < downDist) ? "dpad_up" : "dpad_down";
+          dir = (upDist <= downDist) ? "dpad_up" : "dpad_down";
         } else if (pauseEntry.defaultSlotIndex !== undefined && scan.highlightedSlot >= 0) {
           const n = 6;
           const downDist = ((pauseEntry.defaultSlotIndex - scan.highlightedSlot) % n + n) % n;
           const upDist = ((scan.highlightedSlot - pauseEntry.defaultSlotIndex) % n + n) % n;
-          dir = (upDist < downDist) ? "dpad_up" : "dpad_down";
+          dir = (upDist <= downDist) ? "dpad_up" : "dpad_down";
         }
         trace.push("pause_step:" + dir + "(hi=" + scan.highlightedSlot + "->tgt=" + scan.targetSlot + ")");
         yield* tapBtn([dir], "pause_nav");

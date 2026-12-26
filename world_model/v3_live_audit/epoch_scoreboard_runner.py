@@ -168,20 +168,44 @@ def _http_bytes(url: str, timeout: float = 1.2) -> Tuple[int, bytes]:
 
 
 class MinimapOdometer:
-    """100% traffic-immune physical odometer from bottom-left minimap [x:0.03..0.21, y:0.78..0.94]."""
+    """100% traffic-immune AND 1★+ police-flash-immune physical odometer from bottom-left minimap [x:0.03..0.21, y:0.78..0.94].
+
+    Uses zero-mean per-frame luminance L1 diff gated by spatial street-edge gradient correlation:
+      - Uniform additive flash (L' = L + c): zero-mean L1 diff == 0.0.
+      - Non-uniform alpha-blended red/blue 1★+ siren tint & translucent lightbar vignette:
+        street-edge gradient correlation stays ~0.990..1.000 -> structural gate <= 0.125 -> diff < 0.4 (< 1.0 NO_DISP!).
+      - Genuine vehicle/foot translation (>= 0.5px on 64x36 grid, even WITH 1★+ siren flash active):
+        edge correlation drops < 0.85 -> structural gate == 1.0 -> full zero-mean L1 displacement reported!
+    """
 
     ROI = (0.03, 0.78, 0.21, 0.94)  # (x0, y0, x1, y1)
     GRID_W = 64
     GRID_H = 36
 
     def __init__(self) -> None:
-        self._prev_luma: Optional[bytes] = None
+        self._prev_luma: Optional[List[float]] = None
+        self._prev_grad: Optional[List[float]] = None
         self.last_diff: Optional[float] = None
+        self.last_edge_corr: Optional[float] = None
         self.last_sample_ts: float = 0.0
         self.sample_count: int = 0
 
     def reset(self) -> None:
         self._prev_luma = None
+        self._prev_grad = None
+
+    @classmethod
+    def _compute_grad_mag(cls, luma: List[float]) -> List[float]:
+        w = cls.GRID_W
+        h = cls.GRID_H
+        grad: List[float] = []
+        for y in range(h - 1):
+            row = y * w
+            next_row = (y + 1) * w
+            for x in range(w - 1):
+                c = luma[row + x]
+                grad.append(abs(luma[row + x + 1] - c) + abs(luma[next_row + x] - c))
+        return grad
 
     def feed_jpeg(self, jpeg_bytes: bytes, now_ts: Optional[float] = None) -> Optional[float]:
         if not jpeg_bytes:
@@ -197,19 +221,56 @@ class MinimapOdometer:
             x1 = max(x0 + 2, min(w, int(round(w * self.ROI[2]))))
             y1 = max(y0 + 2, min(h, int(round(h * self.ROI[3]))))
             crop = img.crop((x0, y0, x1, y1)).convert("L").resize((self.GRID_W, self.GRID_H))
-            cur_luma = crop.tobytes()
+            raw_bytes = crop.tobytes()
+            cur_luma = [float(v) for v in raw_bytes]
         except Exception:
             return None
 
+        cur_grad = self._compute_grad_mag(cur_luma)
         self.sample_count += 1
         self.last_sample_ts = now_ts if now_ts is not None else time.monotonic()
-        if self._prev_luma is None or len(self._prev_luma) != len(cur_luma):
+        if (
+            self._prev_luma is None
+            or self._prev_grad is None
+            or len(self._prev_luma) != len(cur_luma)
+            or len(self._prev_grad) != len(cur_grad)
+        ):
             self._prev_luma = cur_luma
+            self._prev_grad = cur_grad
             return None
 
-        total_abs = sum(abs(a - b) for a, b in zip(cur_luma, self._prev_luma))
-        diff = total_abs / float(len(cur_luma))
+        n_px = float(len(cur_luma))
+        mean_cur = sum(cur_luma) / n_px
+        mean_prv = sum(self._prev_luma) / n_px
+        zm_abs = sum(abs((a - mean_cur) - (b - mean_prv)) for a, b in zip(cur_luma, self._prev_luma))
+        zm_diff = zm_abs / n_px
+
+        # Zero-mean Pearson correlation of spatial street-edge gradient magnitude
+        n_g = float(len(cur_grad))
+        mg_cur = sum(cur_grad) / n_g
+        mg_prv = sum(self._prev_grad) / n_g
+        cov = 0.0
+        var_c = 0.0
+        var_p = 0.0
+        for ga, gb in zip(cur_grad, self._prev_grad):
+            da = ga - mg_cur
+            db = gb - mg_prv
+            cov += da * db
+            var_c += da * da
+            var_p += db * db
+        if var_c <= 1e-6 and var_p <= 1e-6:
+            edge_corr = 1.0
+        elif var_c <= 1e-6 or var_p <= 1e-6:
+            edge_corr = 0.0
+        else:
+            edge_corr = _clamp(cov / math.sqrt(var_c * var_p), -1.0, 1.0)
+
+        struct_gate = _clamp((1.0 - edge_corr - 0.020) / 0.080, 0.0, 1.0)
+        diff = zm_diff * struct_gate
+
         self._prev_luma = cur_luma
+        self._prev_grad = cur_grad
+        self.last_edge_corr = round(edge_corr, 4) if math.isfinite(edge_corr) else 1.0
         self.last_diff = round(diff, 3) if math.isfinite(diff) else 0.0
         return self.last_diff
 
@@ -559,8 +620,14 @@ class EpochScoreEngine:
             or "is_menu" in s1_active
             or "is_map" in s1_active
         )
-        # Grace window (2s) covers brief 1-tick map open/close handoffs without hiding real pauses
-        is_legit_mission_menu_frame = is_menu_or_map and (is_mission_menu or (t_sec - self._last_mission_menu_t) <= 2.0)
+        is_loading_state = (s1_state == "loading") or ("is_loading" in s1_active)
+        is_mission_menu_tag = any(tok in last_tag for tok in ("menu_atlas", "waypoint", "paynspray_map", "pause_menu"))
+        # Grace window (2s) covers brief 1-tick map open/close handoffs without hiding real pauses.
+        # Also cover dark Pause/Map screens that S1 transiently tags as "loading" while intentionally inside menu_atlas/waypoint!
+        is_legit_mission_menu_frame = (
+            (is_menu_or_map and (is_mission_menu or is_mission_menu_tag or (t_sec - self._last_mission_menu_t) <= 2.0))
+            or (is_loading_state and (is_mission_menu or is_mission_menu_tag))
+        )
         is_unintended_pause = is_menu_or_map and (not is_legit_mission_menu_frame)
         # Strictly require live FSM sell_car_menu call stack or sell_menu_* tag (NEVER legacy Swift activeIntentNode!)
         is_sell_menu_active = (
@@ -715,10 +782,14 @@ class EpochScoreEngine:
         if is_s1_vehicle and (not semseg_no_car) and (not is_idle_cutscene):
             self._last_in_vehicle_t = t_sec
 
-        # Police/Hospital Respawn Loading Screen: s1 == "loading" lasting >= 5s after in_vehicle (outside sell fade & initial boot!)
+        # Police/Hospital Respawn Loading Screen: s1 == "loading" lasting >= 5s after in_vehicle
+        # (strictly outside sell fade, initial boot, AND intentional Pause/Map menu_atlas / set_paynspray_waypoint skills!)
         is_respawn_loading = (
-            (s1_state == "loading" or "is_loading" in s1_active)
+            is_loading_state
             and (not is_sell_menu_active)
+            and (not is_mission_menu)
+            and (not is_mission_menu_tag)
+            and ((t_sec - self._last_mission_menu_t) > 3.0)
             and ((t_sec - self._sell_menu_confirmed_t) > 6.0)
             and (t_sec >= 15.0)
             and ((t_sec - self._last_in_vehicle_t) <= 30.0)
@@ -2932,6 +3003,120 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             dt_sec=1.0, minimap_diff=1.5,
         )
     assert eng16._cycle_survival_count == 1, f"On-foot walking alone must NOT reset _cycle_survival_count: {eng16._cycle_survival_count}"
+
+    # Pit Stop 68 Police-Flash Stationary Spoof Immunity Audit (18/18):
+    # 1★+ blue/red flashing minimap (both uniform additive AND spatial alpha-tinted red/blue vignette!)
+    # while stationary MUST keep MinimapOdometer diff < 0.6 (< 1.0 NO_DISP), award 0 drivingSec, and charge >= 10s stationary_stall!
+    # Real vehicle displacement WITH 1★+ flash active MUST still report diff >= 5.0!
+    def _make_flash_frame_jpeg(map_shift: int, flash_mode: str = "none") -> bytes:
+        im = Image.new("RGB", (320, 180), (45, 48, 55))
+        dr = ImageDraw.Draw(im)
+        # Draw crisp bottom-left minimap inside [x:0.03..0.21, y:0.78..0.94] -> x=9..67, y=140..169
+        dr.rectangle((9, 140, 67, 169), fill=(30, 38, 48))
+        for gx in range(12, 66, 10):
+            xx = (gx + map_shift) % 58 + 9
+            dr.line((xx, 140, xx, 169), fill=(180, 188, 195), width=2)
+        for gy in (146, 155, 164):
+            dr.line((9, gy, 67, gy), fill=(175, 182, 190), width=2)
+        if flash_mode != "none":
+            px = im.load()
+            for yy in range(140, 170):
+                for xx in range(9, 68):
+                    r, g, b = px[xx, yy]
+                    if flash_mode == "uniform_add":
+                        px[xx, yy] = (min(255, r + 45), min(255, g + 45), min(255, b + 45))
+                    elif flash_mode == "police_red":
+                        # Spatial alpha-blended red siren tint (stronger on left half)
+                        a = 0.30 + 0.12 * ((67 - xx) / 58.0)
+                        px[xx, yy] = (int(r * (1 - a) + 235 * a), int(g * (1 - a) + 24 * a), int(b * (1 - a) + 28 * a))
+                    elif flash_mode == "police_blue":
+                        # Spatial alpha-blended blue siren tint (stronger on right half)
+                        a = 0.30 + 0.12 * ((xx - 9) / 58.0)
+                        px[xx, yy] = (int(r * (1 - a) + 24 * a), int(g * (1 - a) + 60 * a), int(b * (1 - a) + 245 * a))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    odom_pf = MinimapOdometer()
+    assert odom_pf.feed_jpeg(_make_flash_frame_jpeg(0, "none"), now_ts=0.0) is None
+    diff_uni = odom_pf.feed_jpeg(_make_flash_frame_jpeg(0, "uniform_add"), now_ts=2.0)
+    assert diff_uni is not None and diff_uni < 0.25, f"Uniform additive flash must yield ~0 diff: {diff_uni}"
+    diff_red = odom_pf.feed_jpeg(_make_flash_frame_jpeg(0, "police_red"), now_ts=4.0)
+    assert diff_red is not None and diff_red < 0.60, f"1★ red siren tint while stationary must yield < 0.60: {diff_red}"
+    diff_blue = odom_pf.feed_jpeg(_make_flash_frame_jpeg(0, "police_blue"), now_ts=6.0)
+    assert diff_blue is not None and diff_blue < 0.60, f"1★ red->blue siren flash while stationary must yield < 0.60: {diff_blue}"
+    diff_move_flash = odom_pf.feed_jpeg(_make_flash_frame_jpeg(4, "police_red"), now_ts=8.0)
+    assert diff_move_flash is not None and diff_move_flash >= 5.0, f"Real displacement WITH 1★ flash must still yield >= 5.0: {diff_move_flash}"
+
+    eng17 = EpochScoreEngine(epoch_id=69, duration_sec=60, started_at_iso="2026-12-26T12:00:00+08:00")
+    eng17.clean_streak = 2
+    eng17.M_combo = 1.5
+    odom_e17 = MinimapOdometer()
+    odom_e17.feed_jpeg(_make_flash_frame_jpeg(0, "police_red"), now_ts=0.0)
+    sc17 = 1700
+    for sec in range(1, 26):
+        sc17 += 60
+        mode = "police_blue" if (sec % 2 == 1) else "police_red"
+        mm_d = odom_e17.feed_jpeg(_make_flash_frame_jpeg(0, mode), now_ts=float(sec))
+        assert mm_d is not None and mm_d < 0.60, f"E68 c06 replay stationary flash diff too high: {mm_d}"
+        eng17.step(
+            {
+                "ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle",
+                "s1ActiveStates": ["is_in_vehicle"], "motionEma": 2.4, "engineRunning": True,
+                "gpsDetected": True, "minimapGpsConf": 0.85,
+            },
+            {
+                "ok": True, "active": True, "stepCount": sc17,
+                "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"],
+                "lastTag": "pos:corridor_sf_drive", "lastAction": {"r2": 0.55, "l2": 0.0},
+            },
+            dt_sec=1.0,
+            minimap_diff=mm_d,
+        )
+    assert eng17.driving_sec == 0.0, f"1★ flashing stationary planter-wedged van must earn 0.0s drivingSec: {eng17.driving_sec}"
+    assert eng17.dead_breakdown_sec["stationary_stall"] >= 10.0, f"1★ flashing stationary van >=15s must charge NO_DISP stationary_stall: {eng17.dead_breakdown_sec}"
+    assert eng17.M_combo == 1.0, f"1★ flashing stationary van must reset combo to 1.0: {eng17.M_combo}"
+
+    # Pit Stop 69 False Respawn-Loading Guard Audit (19/19):
+    # Intentional Pause/Map waypoint skills (menu_atlas / set_paynspray_waypoint) where S1 briefly tags dark pause screen
+    # as s1=="loading" >= 5s MUST NOT false-charge busted_wasted or incident_respawn!
+    # Real post-vehicle death/arrest loading (outside mission menu) MUST still charge >= 90s busted_wasted!
+    eng18 = EpochScoreEngine(epoch_id=70, duration_sec=90, started_at_iso="2026-12-26T12:15:00+08:00")
+    sc18 = 1800
+    for sec in range(1, 20):
+        sc18 += 60
+        eng18.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 2.6, "engineRunning": True, "gpsDetected": False},
+            {"ok": True, "active": True, "stepCount": sc18, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0, minimap_diff=4.0,
+        )
+    # 8s dark Pause/Map menu misclassified by S1 as "loading" while inside set_paynspray_waypoint / navigate_menu_atlas -> 0 busted_wasted!
+    for sec in range(20, 28):
+        sc18 += 60
+        eng18.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "loading", "s1ActiveStates": ["is_loading"], "motionEma": 0.0, "engineRunning": False},
+            {"ok": True, "active": True, "stepCount": sc18, "activeCallStack": ["main_loop", "steal_and_sell_car", "set_paynspray_waypoint", "navigate_menu_atlas"], "lastTag": "menu_atlas:pause_map"},
+            dt_sec=1.0, minimap_diff=0.0,
+        )
+    assert eng18.dead_breakdown_sec["busted_wasted"] == 0.0, f"Intentional menu_atlas loading must NOT false-charge busted_wasted: {eng18.dead_breakdown_sec}"
+    assert not any(m.get("kind") == "incident_respawn" for m in eng18.milestones), f"Intentional menu_atlas must NOT log incident_respawn: {eng18.milestones}"
+    # Resume driving 6s, then real post-vehicle crash/arrest respawn loading (6s, NO mission menu!) -> MUST charge >= 90s busted_wasted!
+    for sec in range(28, 34):
+        sc18 += 60
+        eng18.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 2.4, "engineRunning": True},
+            {"ok": True, "active": True, "stepCount": sc18, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0, minimap_diff=4.0,
+        )
+    for sec in range(34, 41):
+        sc18 += 60
+        eng18.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "loading", "s1ActiveStates": ["is_loading"], "motionEma": 0.0, "engineRunning": False},
+            {"ok": True, "active": True, "stepCount": sc18, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:wait_respawn"},
+            dt_sec=1.0, minimap_diff=0.0,
+        )
+    assert eng18.dead_breakdown_sec["busted_wasted"] >= 90.0, f"Real post-vehicle respawn loading must charge >=90s busted_wasted: {eng18.dead_breakdown_sec}"
+    assert any(m.get("kind") == "incident_respawn" for m in eng18.milestones), f"Real post-vehicle respawn must log incident_respawn: {eng18.milestones}"
 
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)

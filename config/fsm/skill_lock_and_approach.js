@@ -616,6 +616,7 @@
     let acquireStuckSec = 0.0;
     let acquireUnstickLeftSec = 0.0;
     let zeroMotionWalkSec = 0.0;
+    let fencedCarTrapSec = 0.0;
     let approachHoodAnchor = null;
     let frozenApproachSec = 0.0;
     let railingVaultAttempts = 0;
@@ -1179,6 +1180,82 @@
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;
         approachSec += dt;
+
+        // Pit Stop 69 (#787 Epoch 69 c08 441ft chain-link fence parked-car trap):
+        // When approaching a locked target (esp. `parkedCarTarget` behind a chain-link fence!) stalls with
+        // `flowMagMean < 0.012` OR (`minimapDiff < 2.0` + high `pillarCenterProx >= 0.55` / near-wall center depth)
+        // for >= 6.0s, immediately abort/blacklist that fenced side and pivot 90-120° back onto the open road sector!
+        const curObsFence = ctx.obs || obs || {};
+        const hasFlowFence = curObsFence.flowMagMean !== undefined && curObsFence.flowMagMean !== null && Number.isFinite(Number(curObsFence.flowMagMean));
+        const flowFence = hasFlowFence ? Number(curObsFence.flowMagMean) : 99.0;
+        const hasMmFence = curObsFence.minimapDiff !== undefined && curObsFence.minimapDiff !== null && Number.isFinite(Number(curObsFence.minimapDiff));
+        const mmFence = hasMmFence ? Number(curObsFence.minimapDiff) : 99.0;
+        const pilCenterFence = Number(curObsFence.pillarCenterProx) || 0.0;
+        const fencedWallBlocked = pilCenterFence >= 0.55 || corridor.rawD4 < 0.36 || corridor.hood[1] < 0.36;
+        const fencedCarStallNow = Boolean(
+          ctrl.ly <= -0.25 &&
+          closeContactStreakSec < 0.04 &&
+          (
+            (hasFlowFence && flowFence < 0.012) ||
+            (hasMmFence && mmFence < 2.0 && fencedWallBlocked)
+          )
+        );
+        if (fencedCarStallNow) {
+          fencedCarTrapSec += dt;
+          if ((fencedCarTrapSec + 1e-6) >= 6.0) {
+            fencedCarTrapSec = 0.0;
+            const fencedSide = track.emaCx >= 0.50 ? 1.0 : -1.0;
+            // Pick open road sector from corridorRoad9 away from the fenced side (90-120 deg pivot!)
+            let bestRoadIdxF = -1;
+            let bestRoadValF = 0.15;
+            for (let ri = 0; ri < 9; ri++) {
+              const rxSign = CORRIDOR_X[ri];
+              if (fencedSide > 0 && rxSign > 0.15) continue;
+              if (fencedSide < 0 && rxSign < -0.15) continue;
+              const rScoreF = corridor.R[ri] * (0.40 + 0.60 * corridor.D[ri]);
+              if (rScoreF > bestRoadValF) {
+                bestRoadValF = rScoreF;
+                bestRoadIdxF = ri;
+              }
+            }
+            const pivotSign = bestRoadIdxF >= 0
+              ? (CORRIDOR_X[bestRoadIdxF] >= 0 ? 1.0 : -1.0)
+              : -fencedSide;
+            let ptF = 0.0;
+            while (ptF < 2.60 && totalElapsed < o.timeoutSec) {
+              yield {
+                lx: round4(clamp(pivotSign * 0.78, -0.85, 0.85)),
+                ly: -0.65,
+                rx: round4(clamp(pivotSign * 0.42, -0.45, 0.45)),
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "on_foot",
+                tag: "pos:fenced_car_abort_pivot",
+              };
+              const pdtF = stepDt(ctx.obs);
+              ptF += pdtF;
+              totalElapsed += pdtF;
+            }
+            return {
+              ok: false,
+              reason: "fenced_car_aborted",
+              fencedCarAborted: true,
+              escapedRailing: true,
+              finalVehBox: track.lastBox,
+              stats: {
+                elapsedSec: round3(totalElapsed),
+                acquireSec: round3(acquireSec),
+                approachSec: round3(approachSec),
+                fencedSide: fencedSide,
+                pivotSign: pivotSign,
+              },
+            };
+          }
+        } else if ((hasFlowFence && flowFence >= 0.022) || (hasMmFence && mmFence >= 3.5)) {
+          fencedCarTrapSec = 0.0;
+        }
 
         // Track physical snag against low bollard/curb when pushing forward without motion
         const motionNow = Number((ctx.obs && ctx.obs.motion) || 0);

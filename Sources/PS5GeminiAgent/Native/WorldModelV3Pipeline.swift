@@ -478,29 +478,54 @@ public struct V3RetiredRuleEngineFacade: Sendable {
     }
 }
 
-/// Traffic-immune pure-CPU bottom-left minimap pixel odometer (`< 0.005 ms` CPU, 0% Metal GPU):
-/// Samples a `32×18` (`576`-pixel) luminance grid inside the bottom-left minimap ROI (`x in [0.03..0.21], y in [0.78..0.94]`),
-/// matching `epoch_scoreboard_runner.py`'s `MinimapOdometer`.
-/// Exposes `max(rolling05sMaxNonZeroAdjDiff, anchor05sL1Diff)` so:
+/// Traffic-immune AND 1★+ police-flash-immune pure-CPU bottom-left minimap pixel odometer (`< 0.008 ms` CPU, 0% Metal GPU):
+/// Samples a 4-tap `2×2`-averaged `32×18` (`576`-cell) luminance + police-flash chroma grid inside the bottom-left minimap ROI
+/// (`x in [0.03..0.21], y in [0.78..0.94]`), matching `epoch_scoreboard_runner.py`'s `MinimapOdometer`.
+/// Uses zero-mean per-frame luminance L1 diff (`abs((cur - mean_cur) - (ref - mean_ref))`) plus a street-edge gradient
+/// correlation gate (`structGate = clamp((1 - edgeCorr - 0.025) / 0.080, 0, 1)`) whenever `1★+` police red/blue siren OR
+/// `1★` dark-blue pulsing search-zone wave is detected (`flashFrac >= 0.10 || |Δ(meanR - meanB)| >= 12.0`).
+/// Exposes `max(rolling05sMaxNonZeroAdjDiff, anchor05sDiff)` so:
 ///   1) 30fps-in-54Hz duplicate ticks NEVER alias `minimapDiff` to `0.0` while driving,
-///   2) Slow creeping integrates cleanly over `0.5s`,
-///   3) Shimmering ocean waves, passing street traffic, and tire smoke outside the minimap yield `0.0`,
-///   4) Wedged/parked vehicles drop cleanly to `< 0.5` within `0.55s` of stopping!
+///   2) Slow creeping and straight-highway `0★` driving preserve full zero-mean L1 displacement,
+///   3) Shimmering ocean waves, passing street traffic, tire smoke, uniform brightness flashes, AND `1★+` pulsing blue/red
+///      police minimap overlays on a stationary wedged vehicle drop cleanly to `< 0.2` (`~0.0`),
+///   4) Genuine `1★+` police evasion driving retains full displacement (`8..30+`)!
 public struct V3MinimapOdometer: Sendable {
     public static let gridW: Int = 32
     public static let gridH: Int = 18
     public static let gridCount: Int = 32 * 18
+    public static let gradCount: Int = (32 - 1) * (18 - 1)
     public static let roiX0: Double = 0.03
     public static let roiY0: Double = 0.78
     public static let roiX1: Double = 0.21
     public static let roiY1: Double = 0.94
 
+    private struct AnchorSnapshot: Sendable {
+        let ts: TimeInterval
+        let grid: [Float]
+        let mean: Float
+        let grad: [Float]
+        let gradMean: Float
+        let flashFrac: Double
+        let rbBias: Double
+    }
+
     private var prevGrid = [Float](repeating: 0, count: 32 * 18)
+    private var prevMean: Float = 0.0
+    private var prevGrad = [Float](repeating: 0, count: (32 - 1) * (18 - 1))
+    private var prevGradMean: Float = 0.0
+    private var prevFlashFrac: Double = 0.0
+    private var prevRBBias: Double = 0.0
+
     private var curGrid = [Float](repeating: 0, count: 32 * 18)
+    private var curGrad = [Float](repeating: 0, count: (32 - 1) * (18 - 1))
+    private var curFlashFrac: Double = 0.0
+    private var curRBBias: Double = 0.0
+
     private var hasPrev: Bool = false
     private var lastTs: TimeInterval = 0.0
     private var nonzeroWindow: [(ts: TimeInterval, diff: Double)] = []
-    private var anchorRing: [(ts: TimeInterval, grid: [Float])] = []
+    private var anchorRing: [AnchorSnapshot] = []
     public private(set) var latestDiff: Double = 0.0
 
     public init() {}
@@ -508,9 +533,24 @@ public struct V3MinimapOdometer: Sendable {
     public mutating func reset() {
         hasPrev = false
         lastTs = 0.0
+        prevMean = 0.0
+        prevGradMean = 0.0
+        prevFlashFrac = 0.0
+        prevRBBias = 0.0
+        curFlashFrac = 0.0
+        curRBBias = 0.0
         nonzeroWindow.removeAll(keepingCapacity: true)
         anchorRing.removeAll(keepingCapacity: true)
         latestDiff = 0.0
+    }
+
+    /// Unified GTA VI police red/blue active siren + `1★` pulsing dark-blue search-zone predicate
+    /// (strictly disjoint from Stage-5.2 cyan-teal ocean water where `b - g <= 34`).
+    @inline(__always)
+    private static func isPoliceTintRGB(r: Float, g: Float, b: Float) -> Bool {
+        if r >= 130.0 && (r - g) >= 40.0 && (r - b) >= 40.0 { return true }
+        if b >= 70.0 && (b - r) >= 40.0 && (b - g) >= 26.0 && (b - g) > (g - r) * 0.90 { return true }
+        return false
     }
 
     public mutating func updateFromBGRA(
@@ -529,23 +569,35 @@ public struct V3MinimapOdometer: Sendable {
         let y1 = max(y0 + 2, min(height, Int((Double(height) * Self.roiY1).rounded())))
         let spanW = x1 - x0
         let spanH = y1 - y0
+        var flashCount = 0
+        var rbSum: Float = 0.0
         bgra.withUnsafeBufferPointer { buf in
             guard let ptr = buf.baseAddress else { return }
             var idx = 0
             for gy in 0..<Self.gridH {
-                let py = y0 + (gy * spanH) / Self.gridH
-                let rowOff = py * bytesPerRow
+                let py0 = min(height - 1, y0 + ((gy * 4 + 1) * spanH) / (Self.gridH * 4))
+                let py1 = min(height - 1, y0 + ((gy * 4 + 3) * spanH) / (Self.gridH * 4))
+                let row0 = py0 * bytesPerRow
+                let row1 = py1 * bytesPerRow
                 for gx in 0..<Self.gridW {
-                    let px = x0 + (gx * spanW) / Self.gridW
-                    let off = rowOff + px * 4
-                    let b = Float(ptr[off])
-                    let g = Float(ptr[off + 1])
-                    let r = Float(ptr[off + 2])
+                    let px0 = min(width - 1, x0 + ((gx * 4 + 1) * spanW) / (Self.gridW * 4))
+                    let px1 = min(width - 1, x0 + ((gx * 4 + 3) * spanW) / (Self.gridW * 4))
+                    let o00 = row0 + px0 * 4
+                    let o01 = row0 + px1 * 4
+                    let o10 = row1 + px0 * 4
+                    let o11 = row1 + px1 * 4
+                    let b = 0.25 * (Float(ptr[o00]) + Float(ptr[o01]) + Float(ptr[o10]) + Float(ptr[o11]))
+                    let g = 0.25 * (Float(ptr[o00 + 1]) + Float(ptr[o01 + 1]) + Float(ptr[o10 + 1]) + Float(ptr[o11 + 1]))
+                    let r = 0.25 * (Float(ptr[o00 + 2]) + Float(ptr[o01 + 2]) + Float(ptr[o10 + 2]) + Float(ptr[o11 + 2]))
                     curGrid[idx] = 0.299 * r + 0.587 * g + 0.114 * b
+                    if Self.isPoliceTintRGB(r: r, g: g, b: b) { flashCount &+= 1 }
+                    rbSum += (r - b)
                     idx &+= 1
                 }
             }
         }
+        curFlashFrac = Double(flashCount) / Double(Self.gridCount)
+        curRBBias = Double(rbSum) / Double(Self.gridCount)
         return finishStep(nowTs: nowTs)
     }
 
@@ -563,6 +615,8 @@ public struct V3MinimapOdometer: Sendable {
         let spanW = x1 - x0
         let spanH = y1 - y0
         let fmt = CVPixelBufferGetPixelFormatType(pb)
+        var flashCount = 0
+        var rbSum: Float = 0.0
 
         switch fmt {
         case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
@@ -574,12 +628,23 @@ public struct V3MinimapOdometer: Sendable {
             let bOff = (fmt == kCVPixelFormatType_32BGRA) ? 0 : ((fmt == kCVPixelFormatType_32ARGB) ? 3 : 2)
             var idx = 0
             for gy in 0..<Self.gridH {
-                let py = y0 + (gy * spanH) / Self.gridH
-                let rowOff = py * bpr
+                let py0 = min(height - 1, y0 + ((gy * 4 + 1) * spanH) / (Self.gridH * 4))
+                let py1 = min(height - 1, y0 + ((gy * 4 + 3) * spanH) / (Self.gridH * 4))
+                let row0 = py0 * bpr
+                let row1 = py1 * bpr
                 for gx in 0..<Self.gridW {
-                    let px = x0 + (gx * spanW) / Self.gridW
-                    let off = rowOff + px * 4
-                    curGrid[idx] = 0.299 * Float(ptr[off + rOff]) + 0.587 * Float(ptr[off + gOff]) + 0.114 * Float(ptr[off + bOff])
+                    let px0 = min(width - 1, x0 + ((gx * 4 + 1) * spanW) / (Self.gridW * 4))
+                    let px1 = min(width - 1, x0 + ((gx * 4 + 3) * spanW) / (Self.gridW * 4))
+                    let o00 = row0 + px0 * 4
+                    let o01 = row0 + px1 * 4
+                    let o10 = row1 + px0 * 4
+                    let o11 = row1 + px1 * 4
+                    let r = 0.25 * (Float(ptr[o00 + rOff]) + Float(ptr[o01 + rOff]) + Float(ptr[o10 + rOff]) + Float(ptr[o11 + rOff]))
+                    let g = 0.25 * (Float(ptr[o00 + gOff]) + Float(ptr[o01 + gOff]) + Float(ptr[o10 + gOff]) + Float(ptr[o11 + gOff]))
+                    let b = 0.25 * (Float(ptr[o00 + bOff]) + Float(ptr[o01 + bOff]) + Float(ptr[o10 + bOff]) + Float(ptr[o11 + bOff]))
+                    curGrid[idx] = 0.299 * r + 0.587 * g + 0.114 * b
+                    if Self.isPoliceTintRGB(r: r, g: g, b: b) { flashCount &+= 1 }
+                    rbSum += (r - b)
                     idx &+= 1
                 }
             }
@@ -591,20 +656,90 @@ public struct V3MinimapOdometer: Sendable {
                   let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return latestDiff }
             let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
             let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let isBiPlanar = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            let isVideoRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8Planar)
+            var uvPtr: UnsafePointer<UInt8>? = nil
+            if isBiPlanar && CVPixelBufferGetPlaneCount(pb) >= 2,
+               let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
+                uvPtr = UnsafePointer<UInt8>(uvBase.assumingMemoryBound(to: UInt8.self))
+            }
+            let bprUV = uvPtr != nil ? CVPixelBufferGetBytesPerRowOfPlane(pb, 1) : 0
+            let uvW = uvPtr != nil ? CVPixelBufferGetWidthOfPlane(pb, 1) : 0
+            let uvH = uvPtr != nil ? CVPixelBufferGetHeightOfPlane(pb, 1) : 0
             var idx = 0
             for gy in 0..<Self.gridH {
-                let py = y0 + (gy * spanH) / Self.gridH
-                let rowOff = py * bprY
+                let py0 = min(height - 1, y0 + ((gy * 4 + 1) * spanH) / (Self.gridH * 4))
+                let py1 = min(height - 1, y0 + ((gy * 4 + 3) * spanH) / (Self.gridH * 4))
+                let row0 = py0 * bprY
+                let row1 = py1 * bprY
                 for gx in 0..<Self.gridW {
-                    let px = x0 + (gx * spanW) / Self.gridW
-                    curGrid[idx] = Float(yPtr[rowOff + px])
+                    let px0 = min(width - 1, x0 + ((gx * 4 + 1) * spanW) / (Self.gridW * 4))
+                    let px1 = min(width - 1, x0 + ((gx * 4 + 3) * spanW) / (Self.gridW * 4))
+                    let yRaw = 0.25 * (Float(yPtr[row0 + px0]) + Float(yPtr[row0 + px1]) + Float(yPtr[row1 + px0]) + Float(yPtr[row1 + px1]))
+                    let yVal = isVideoRange ? max(0.0, min(255.0, (yRaw - 16.0) * 1.1643835)) : yRaw
+                    curGrid[idx] = yVal
+                    if let uvp = uvPtr, uvW > 0, uvH > 0 {
+                        let cx = min(uvW - 1, ((px0 + px1) >> 2))
+                        let cy = min(uvH - 1, ((py0 + py1) >> 2))
+                        let uvOff = cy * bprUV + cx * 2
+                        let cb = Float(uvp[uvOff]) - 128.0
+                        let cr = Float(uvp[uvOff + 1]) - 128.0
+                        let r = max(0.0, min(255.0, yVal + 1.5748 * cr))
+                        let g = max(0.0, min(255.0, yVal - 0.1873 * cb - 0.4681 * cr))
+                        let b = max(0.0, min(255.0, yVal + 1.8556 * cb))
+                        if Self.isPoliceTintRGB(r: r, g: g, b: b) { flashCount &+= 1 }
+                        rbSum += (r - b)
+                    }
                     idx &+= 1
                 }
             }
         default:
             return latestDiff
         }
+        curFlashFrac = Double(flashCount) / Double(Self.gridCount)
+        curRBBias = Double(rbSum) / Double(Self.gridCount)
         return finishStep(nowTs: nowTs)
+    }
+
+    /// Zero-mean per-frame luminance L1 diff, gated by street-edge gradient correlation during `1★+` police siren/search-zone flashes.
+    private static func computePairDiff(
+        cur: [Float], curMean: Float, curGrad: [Float], curGradMean: Float, curFlash: Double, curRB: Double,
+        ref: [Float], refMean: Float, refGrad: [Float], refGradMean: Float, refFlash: Double, refRB: Double
+    ) -> Double {
+        var zmSum: Float = 0.0
+        for i in 0..<Self.gridCount {
+            zmSum += abs((cur[i] - curMean) - (ref[i] - refMean))
+        }
+        let zmDiff = Double(zmSum) / Double(Self.gridCount)
+
+        let isPoliceFlash = (curFlash >= 0.10)
+            || (refFlash >= 0.10)
+            || (abs(curRB - refRB) >= 12.0)
+            || (abs(Double(curMean - refMean)) >= 12.0)
+        if !isPoliceFlash {
+            return zmDiff
+        }
+
+        var cov: Double = 0.0
+        var varC: Double = 0.0
+        var varR: Double = 0.0
+        for i in 0..<Self.gradCount {
+            let dc = Double(curGrad[i] - curGradMean)
+            let dr = Double(refGrad[i] - refGradMean)
+            cov += dc * dr
+            varC += dc * dc
+            varR += dr * dr
+        }
+        let edgeCorr: Double
+        if varC <= 1e-6 && varR <= 1e-6 {
+            edgeCorr = 1.0
+        } else if varC <= 1e-6 || varR <= 1e-6 {
+            edgeCorr = 0.0
+        } else {
+            edgeCorr = max(-1.0, min(1.0, cov / sqrt(varC * varR)))
+        }
+        let structGate = max(0.0, min(1.0, (1.0 - edgeCorr - 0.025) / 0.080))
+        return zmDiff * structGate
     }
 
     private mutating func finishStep(nowTs: TimeInterval) -> Double {
@@ -614,19 +749,46 @@ public struct V3MinimapOdometer: Sendable {
         }
         lastTs = ts
 
+        var meanSum: Float = 0.0
+        for i in 0..<Self.gridCount {
+            meanSum += curGrid[i]
+        }
+        let curMean = meanSum / Float(Self.gridCount)
+
+        var gradSum: Float = 0.0
+        var gIdx = 0
+        for y in 0..<(Self.gridH - 1) {
+            let row = y * Self.gridW
+            let nextRow = (y + 1) * Self.gridW
+            for x in 0..<(Self.gridW - 1) {
+                let c = curGrid[row + x]
+                let gm = abs(curGrid[row + x + 1] - c) + abs(curGrid[nextRow + x] - c)
+                curGrad[gIdx] = gm
+                gradSum += gm
+                gIdx &+= 1
+            }
+        }
+        let curGradMean = gradSum / Float(Self.gradCount)
+
         var adjDiff = 0.0
         if hasPrev {
-            var sum: Float = 0
-            for i in 0..<Self.gridCount {
-                sum += abs(curGrid[i] - prevGrid[i])
-            }
-            adjDiff = Double(sum) / Double(Self.gridCount)
+            adjDiff = Self.computePairDiff(
+                cur: curGrid, curMean: curMean, curGrad: curGrad, curGradMean: curGradMean, curFlash: curFlashFrac, curRB: curRBBias,
+                ref: prevGrid, refMean: prevMean, refGrad: prevGrad, refGradMean: prevGradMean, refFlash: prevFlashFrac, refRB: prevRBBias
+            )
         }
         for i in 0..<Self.gridCount {
             prevGrid[i] = curGrid[i]
         }
+        for i in 0..<Self.gradCount {
+            prevGrad[i] = curGrad[i]
+        }
+        prevMean = curMean
+        prevGradMean = curGradMean
+        prevFlashFrac = curFlashFrac
+        prevRBBias = curRBBias
 
-        // 1. Rolling 0.50s max of non-duplicate adjacent frame L1 diffs (30fps-in-54Hz duplicate immune!)
+        // 1. Rolling 0.50s max of non-duplicate adjacent frame zero-mean diffs (30fps-in-54Hz duplicate immune!)
         let windowCutoff = ts - 0.50
         if !nonzeroWindow.isEmpty {
             nonzeroWindow.removeAll { $0.ts < windowCutoff }
@@ -642,7 +804,7 @@ public struct V3MinimapOdometer: Sendable {
             rollingMax05s = item.diff
         }
 
-        // 2. Rolling 0.50s temporal anchor L1 diff (matches Python MinimapOdometer scale & catches slow creeping!)
+        // 2. Rolling 0.50s temporal anchor zero-mean diff (matches Python MinimapOdometer scale & catches slow creeping!)
         var anchorDiff05s = 0.0
         if !anchorRing.isEmpty {
             var bestIdx: Int? = nil
@@ -658,16 +820,23 @@ public struct V3MinimapOdometer: Sendable {
                 }
             }
             if let bi = bestIdx {
-                let ref = anchorRing[bi].grid
-                var sum: Float = 0
-                for i in 0..<Self.gridCount {
-                    sum += abs(curGrid[i] - ref[i])
-                }
-                anchorDiff05s = Double(sum) / Double(Self.gridCount)
+                let ref = anchorRing[bi]
+                anchorDiff05s = Self.computePairDiff(
+                    cur: curGrid, curMean: curMean, curGrad: curGrad, curGradMean: curGradMean, curFlash: curFlashFrac, curRB: curRBBias,
+                    ref: ref.grid, refMean: ref.mean, refGrad: ref.grad, refGradMean: ref.gradMean, refFlash: ref.flashFrac, refRB: ref.rbBias
+                )
             }
         }
         if anchorRing.isEmpty || (ts - anchorRing[anchorRing.count - 1].ts) >= 0.25 {
-            anchorRing.append((ts: ts, grid: curGrid))
+            anchorRing.append(AnchorSnapshot(
+                ts: ts,
+                grid: curGrid,
+                mean: curMean,
+                grad: curGrad,
+                gradMean: curGradMean,
+                flashFrac: curFlashFrac,
+                rbBias: curRBBias
+            ))
             let anchorCutoff = ts - 1.25
             anchorRing.removeAll { $0.ts < anchorCutoff }
             if anchorRing.count > 8 {

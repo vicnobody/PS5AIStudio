@@ -1964,6 +1964,109 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertTrue((obsSchema?["traffic"] ?? "").contains("blindSpotRight"))
         XCTAssertTrue((obsSchema?["traffic"] ?? "").contains("parkedCarTarget"))
     }
+
+    func testStage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion() throws {
+        let w = 512, h = 288
+        let bpr = w * 4
+
+        enum FlashMode { case none, uniformAdd, searchBlueWave(Float), policeRed, policeBlue }
+
+        func makeMinimapFrame(mapShiftX: Int, mode: FlashMode) -> [UInt8] {
+            var buf = [UInt8](repeating: 40, count: bpr * h)
+            for y in 220..<276 {
+                let row = y * bpr
+                let yf = Float(y - 220) / 56.0
+                for x in 10..<112 {
+                    let xf = Float(x - 10) / 102.0
+                    let vRoad = ((x + mapShiftX) % 16) < 4
+                    let hRoad = (y % 18) < 3
+                    var r: Float = (vRoad || hRoad) ? 175.0 : 38.0
+                    var g: Float = (vRoad || hRoad) ? 180.0 : 42.0
+                    var b: Float = (vRoad || hRoad) ? 185.0 : 46.0
+                    // Bright mint-cyan GPS route line that stays stationary unless car moves
+                    if abs(((x + mapShiftX) % 40) - 20) <= 1 && y >= 230 && y <= 262 {
+                        r = 45.0; g = 235.0; b = 220.0
+                    }
+                    switch mode {
+                    case .none:
+                        break
+                    case .uniformAdd:
+                        r = min(255.0, r + 45.0)
+                        g = min(255.0, g + 45.0)
+                        b = min(255.0, b + 45.0)
+                    case .searchBlueWave(let phase):
+                        // Exact E68 c06 1★ dark-blue pulsing search-zone wave (RGB ≈ 38,71,119 ± diagonal wave!)
+                        let a: Float = 0.62 + 0.08 * sin(phase + xf * 1.4 + yf * 1.1)
+                        let baseR: Float = 32.0 + 10.0 * sin(phase)
+                        let baseG: Float = 66.0 + 12.0 * sin(phase + 0.5)
+                        let baseB: Float = 118.0 + 16.0 * sin(phase + 0.9)
+                        r = r * (1.0 - a) + baseR * a
+                        g = g * (1.0 - a) + baseG * a
+                        b = b * (1.0 - a) + baseB * a
+                    case .policeRed:
+                        let a: Float = 0.34 + 0.12 * (1.0 - xf)
+                        r = r * (1.0 - a) + 235.0 * a
+                        g = g * (1.0 - a) + 24.0 * a
+                        b = b * (1.0 - a) + 28.0 * a
+                    case .policeBlue:
+                        let a: Float = 0.34 + 0.12 * xf
+                        r = r * (1.0 - a) + 24.0 * a
+                        g = g * (1.0 - a) + 60.0 * a
+                        b = b * (1.0 - a) + 245.0 * a
+                    }
+                    let off = row + x * 4
+                    buf[off] = UInt8(max(0, min(255, Int(b.rounded()))))
+                    buf[off + 1] = UInt8(max(0, min(255, Int(g.rounded()))))
+                    buf[off + 2] = UInt8(max(0, min(255, Int(r.rounded()))))
+                    buf[off + 3] = 255
+                }
+            }
+            return buf
+        }
+
+        var odom = V3MinimapOdometer()
+
+        // 1) Uniform additive flash while stationary -> exact ~0.0 (< 0.10)
+        _ = odom.updateFromBGRA(makeMinimapFrame(mapShiftX: 0, mode: .none), width: w, height: h, bytesPerRow: bpr, nowTs: 1.00)
+        let dUni = odom.updateFromBGRA(makeMinimapFrame(mapShiftX: 0, mode: .uniformAdd), width: w, height: h, bytesPerRow: bpr, nowTs: 1.04)
+        XCTAssertLessThan(dUni, 0.25, "Uniform additive flash while stationary must yield < 0.25, got \(dUni)")
+
+        // 2) Exact E68 c06 1★ pulsing dark-blue search-zone wave over 2.0s while wedged stationary -> MUST stay < 0.50!
+        var maxSearchBlue = 0.0
+        for step in 1...40 {
+            let ts = 2.00 + Double(step) * 0.05
+            let frame = makeMinimapFrame(mapShiftX: 0, mode: .searchBlueWave(Float(step) * 0.45))
+            let d = odom.updateFromBGRA(frame, width: w, height: h, bytesPerRow: bpr, nowTs: ts)
+            if step >= 15 { maxSearchBlue = max(maxSearchBlue, d) }
+        }
+        XCTAssertLessThan(maxSearchBlue, 0.50, "1★ pulsing dark-blue search-zone wave while stationary must stay < 0.50, got \(maxSearchBlue)")
+
+        // 3) Active 1★/2★ red <-> blue alternating spatial siren flash while stationary -> MUST stay < 0.50!
+        odom.reset()
+        var maxRedBlue = 0.0
+        for step in 0..<30 {
+            let ts = 5.00 + Double(step) * 0.06
+            let mode: FlashMode = (step % 4 < 2) ? .policeRed : .policeBlue
+            let d = odom.updateFromBGRA(makeMinimapFrame(mapShiftX: 0, mode: mode), width: w, height: h, bytesPerRow: bpr, nowTs: ts)
+            maxRedBlue = max(maxRedBlue, d)
+        }
+        XCTAssertLessThan(maxRedBlue, 0.50, "Alternating red<->blue siren flash while stationary must stay < 0.50, got \(maxRedBlue)")
+
+        // 4) Real 1★ police evasion DRIVING (map shifts WITH alternating red<->blue flash active) -> MUST report >= 10.0!
+        var maxMovingFlash = 0.0
+        for step in 1...12 {
+            let ts = 7.00 + Double(step) * 0.05
+            let mode: FlashMode = (step % 2 == 0) ? .policeRed : .policeBlue
+            let d = odom.updateFromBGRA(makeMinimapFrame(mapShiftX: step * 3, mode: mode), width: w, height: h, bytesPerRow: bpr, nowTs: ts)
+            maxMovingFlash = max(maxMovingFlash, d)
+        }
+        XCTAssertGreaterThan(maxMovingFlash, 10.0, "Real driving WITH 1★ red<->blue siren flash must still report > 10.0, got \(maxMovingFlash)")
+
+        // 5) Help doc documents police-flash immunity
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertTrue((obsSchema?["minimapDiff"] ?? "").contains("zero-mean"), "obsSchema.minimapDiff should document zero-mean police-flash immunity")
+    }
 }
 
 #if !canImport(XCTest)
@@ -2072,6 +2175,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage53MinimalObsJSContextTelemetryAndHelpFSM() throws {
         try CorridorFusionSensorTests().testStage53MinimalObsJSContextTelemetryAndHelpFSM()
     }
+
+    @Test func stage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion() throws {
+        try CorridorFusionSensorTests().testStage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2154,6 +2261,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage53MinimalObsJSContextTelemetryAndHelpFSM", {
             try CorridorFusionSensorTests().testStage53MinimalObsJSContextTelemetryAndHelpFSM()
+        }),
+        ("CorridorFusionSensorTests.testStage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion", {
+            try CorridorFusionSensorTests().testStage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

@@ -617,6 +617,9 @@
     let pinnedSec = 0;
     let evadeBurnoutPinSec = 0;
     let evadeMoveGraceSec = 0;
+    let evadeFlashWedgedSec = 0;
+    let evadeWedgedMoveSec = 0;
+    let evadeWedgedFails = 0;
     let reverseLeftSec = 0;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
@@ -1024,15 +1027,75 @@
         } else if (r2 < 0.35 || l2 >= 0.20 || reverseCooldownSec > 0) {
           evadeBurnoutPinSec = 0;
         }
+        // Pit Stop 68 (#783): Police-Flash-Immune Wedged Vehicle Unstuck & Abandon inside evade_police_sf too!
+        // When 1★ blue/red flashing minimap spoofs minimapDiff=2.1..5.3 while flowMagMean < 0.016 for >= 6.0s
+        // (and after >= 2 failed reverse escapes), K6-clean △ exit (`pos:abandon_stubborn_car_exit`) so Jason leaves
+        // a planter-wedged vehicle instead of looping evade_police_rev for minutes!
+        const hasFlowEv = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowEv = hasFlowEv ? Number(obs.flowMagMean) : 99.0;
+        const hasMmEv = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmEv = hasMmEv ? Number(obs.minimapDiff) : 99.0;
+        if (hasFlowEv && flowEv >= 0.025) {
+          evadeFlashWedgedSec = 0;
+          evadeWedgedMoveSec += dt;
+          if (evadeWedgedMoveSec >= 2.0) evadeWedgedFails = 0;
+        } else {
+          evadeWedgedMoveSec = 0;
+        }
+        const evadeFlashWedgedCond = Boolean(
+          hasFlowEv && flowEv < 0.016 &&
+          ((hasMmEv && mmEv < 6.0) || (hasRawDiffFieldEv && rawDiff < 2.2)) &&
+          r2 >= 0.10 && l2 < 0.20
+        );
+        let evadeFlashWedgedTrig = false;
+        if (evadeFlashWedgedCond) {
+          evadeFlashWedgedSec += dt;
+          if ((evadeFlashWedgedSec + 1e-6) >= 6.0) {
+            evadeFlashWedgedSec = 0;
+            if (evadeWedgedFails >= 2) {
+              let abtEv = 0;
+              while (abtEv < 0.35 && elapsed < maxDurationSec) {
+                const aObsEv = ctx.obs || {};
+                if (aObsEv.s1 === "menu" || aObsEv.s1 === "map") break;
+                yield {
+                  lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                  buttons: ["triangle"],
+                  stage: "door_prompt_triangle",
+                  tag: "pos:abandon_stubborn_car_exit",
+                };
+                const adtEv = stepDt(ctx.obs);
+                abtEv += adtEv;
+                elapsed += adtEv;
+              }
+              everInVehicle = false;
+              return {
+                ok: true,
+                reason: "vehicle_wedged_abandoned",
+                abandonedWedgedCar: true,
+                mode: "on_foot",
+                escaped: false,
+                inVehicle: false,
+                reverseEscapes: reverseCount,
+                elapsed: elapsed,
+              };
+            }
+            evadeWedgedFails++;
+            evadeFlashWedgedTrig = true;
+          }
+        } else if (!evadeFlashWedgedCond && (!hasFlowEv || flowEv >= 0.020)) {
+          evadeFlashWedgedSec = 0;
+        }
+
         const lowEgoPin = hasEgoFieldEv && egoSpeed < 0.12 && motion < 2.8;
         const effPinnedTriggerSec = lowEgoPin ? Math.min(p.pinnedTriggerSec, 1.2) : p.pinnedTriggerSec;
         const burnoutTriggeredEv = (evadeBurnoutPinSec + 1e-6) >= 2.2;
-        if (r2 >= 0.30 && l2 < 0.20 && (motion < p.pinnedMotionMax || lowEgoPin || burnoutTriggeredEv) && reverseCooldownSec <= 0) {
+        if ((evadeFlashWedgedTrig || (r2 >= 0.30 && l2 < 0.20 && (motion < p.pinnedMotionMax || lowEgoPin || burnoutTriggeredEv))) && reverseCooldownSec <= 0) {
           if (motion < p.pinnedMotionMax || lowEgoPin) pinnedSec += dt;
-          if (pinnedSec >= effPinnedTriggerSec || burnoutTriggeredEv) {
+          if (pinnedSec >= effPinnedTriggerSec || burnoutTriggeredEv || evadeFlashWedgedTrig) {
             pinnedSec = 0;
             evadeBurnoutPinSec = 0;
             reverseCount++;
+            if (evadeFlashWedgedCond && !evadeFlashWedgedTrig) evadeWedgedFails++;
             reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
               ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
               : (uL < uR ? -0.80 : 0.80);
