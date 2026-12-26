@@ -226,6 +226,7 @@
         cleanTag === "gps_uturn_turn" ||
         cleanTag === "gps_uturn_rev" ||
         cleanTag === "paynspray_bay_settle" ||
+        cleanTag === "final_garage_homing" ||
         cleanTag === "evade_police_drive" ||
         cleanTag === "evade_police_swerve" ||
         cleanTag === "evade_police_rev" ||

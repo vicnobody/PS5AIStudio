@@ -394,6 +394,9 @@
     let unstuckPulloutSteer = 0;
     let unstuckPulloutR2 = 0.55;
     let sinceDestInMinimapSec = 999;
+    let lastDestBearing = 0.0;
+    let lastDestDistNorm = 1.0;
+    let garageHomingStuckSec = 0;
     let repeatStuckStreak = 0;
     let sinceLastStuckSec = 999;
     let healthyDriveSec = 0;
@@ -501,6 +504,12 @@
       }
       if (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true) {
         sinceDestInMinimapSec = 0;
+        if (Number.isFinite(Number(obs.route.destBearing))) {
+          lastDestBearing = clamp(Number(obs.route.destBearing), -1.0, 1.0);
+        }
+        if (Number.isFinite(Number(obs.route.destDistNorm))) {
+          lastDestDistNorm = clamp(Number(obs.route.destDistNorm), 0.0, 1.0);
+        }
       } else {
         sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
       }
@@ -689,7 +698,9 @@
         phoneDismissCooldownSec = Math.max(0, phoneDismissCooldownSec - dt);
       }
       const phoneMotionNow = Number(obs.motion) || 0;
-      if (!allDrivingOff && wreckedFrozenSec < 2.0 && obs.s1 !== "menu" && obs.s1 !== "map" && phonePostMapCooldownSec <= 0 && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
+      // Pit Stop 83 (#833 Fix #2): NEVER press `◯` (`dismiss_smartphone`) within 15s of Pay 'n' Spray `destInMinimap`
+      // so a garage shop menu's `返回 ○` prompt is NEVER closed before `sell_car_menu` takes over!
+      if (!allDrivingOff && sinceDestInMinimapSec > 15.0 && wreckedFrozenSec < 2.0 && obs.s1 !== "menu" && obs.s1 !== "map" && phonePostMapCooldownSec <= 0 && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
         if (matchPhoneBackCircle(ctx, obs)) {
           phoneOverlaySec += dt;
           if (phoneOverlaySec >= 0.35) {
@@ -1020,18 +1031,21 @@
             interventions: interventions,
             elapsed: elapsed,
           };
-        } else if (effectiveInVeh) {
-          // stay in driving slice (GTA VI only draws minimap GPS route line when seated inside a vehicle!)
         } else if (obs.s1 === "menu") {
+          // Pit Stop 83 (#833 Fix #2): Exit IMMEDIATELY on `s1 === "menu"` (BEFORE `effectiveInVeh`!) so Pay 'n' Spray
+          // shop menu hands straight off to `sell_car_menu` with zero extra frames and zero accidental `◯`!
           return {
             ok: true,
             reason: "state_changed:menu",
             s1: obs.s1,
+            nearPayNSprayDest: sinceDestInMinimapSec <= 15.0,
             needsHotwire: sawK3,
             causalVehicleLatched: causalVehicleLatched,
             interventions: interventions,
             elapsed: elapsed,
           };
+        } else if (effectiveInVeh) {
+          // stay in driving slice (GTA VI only draws minimap GPS route line when seated inside a vehicle!)
         } else if (causalVehicleLatched) {
           // Causal Vehicle Latch: dark-overpass s1="on_foot" flickers MUST persist >= 3.5s with gpsDetected === false before exiting driving!
           // Pit Stop 78 (#818): If frozen wrecked car (`wreckedFrozenSec >= 2.5`) is arming △/touchpad escape, do NOT exit early!
@@ -1619,6 +1633,61 @@
             gpsUturnStreakSec = Math.max(0, gpsUturnStreakSec - dt * 2.0);
           }
         }
+      }
+
+      // Pit Stop 83 (#833 v84-pit83 — Final-50m Pay 'n' Spray Garage Bay Homing `pos:final_garage_homing`):
+      // When inside the final Pay 'n' Spray forecourt (`destInMinimap && destDistNorm <= 0.40`, OR within 10s of
+      // `destInMinimap` when the cyan GPS line disappears right outside the bay!), disable RoadSemSeg asphalt-pull,
+      // steer cleanly by `0.65 * destBearing + 0.35 * openDoorwayDepthBias`, and hold `r2 = 0.32..0.36, l2 = 0`.
+      // On doorway-frame bump (`mm < 1.2` for >= 2.0s), crisp 1.2s reverse -> realign to open doorway -> roll back in!
+      const routeHoming = (obs.route && typeof obs.route === "object") ? obs.route : null;
+      const liveDestInH = Boolean(routeHoming && routeHoming.destInMinimap === true);
+      const liveDestDistH = (routeHoming && Number.isFinite(Number(routeHoming.destDistNorm)))
+        ? Number(routeHoming.destDistNorm)
+        : 1.0;
+      const inFinalGarageHoming = Boolean(
+        !activeTag &&
+        inDrivingContext &&
+        !k3EngineOff &&
+        !allDrivingOff &&
+        C && typeof C.computeFinalGarageHomingAction === "function" && (
+          (liveDestInH && liveDestDistH <= 0.40) ||
+          (sinceDestInMinimapSec <= 10.0 && (Number(obs.minimapGpsConf) || 0) < 0.15 && lastDestDistNorm <= 0.55)
+        )
+      );
+      if (inFinalGarageHoming) {
+        const hasMmHom = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmHom = hasMmHom ? Number(obs.minimapDiff) : 99.0;
+        if (hasMmHom && mmHom < 1.2) {
+          garageHomingStuckSec += dt;
+        } else {
+          garageHomingStuckSec = 0;
+        }
+        if ((garageHomingStuckSec + 1e-6) >= 2.0 && egoUnstuckCooldownSec <= 0) {
+          garageHomingStuckSec = 0;
+          unstuckCount++;
+          stuckReversesInSlice++;
+          egoUnstuckSteer = clamp(-lastDestBearing * 0.75, -0.75, 0.75);
+          egoUnstuckRevL2 = 0.85;
+          egoUnstuckElapsedSec = dt;
+          egoUnstuckLeftSec = Math.max(0, 1.2 - dt);
+          act.l2 = 0.85;
+          act.r2 = 0;
+          act.lx = 0.0;
+          activeTag = makeTag("ego_stuck_rev", toggles, true);
+          emergencyShieldActive = true;
+        } else {
+          const homAct = C.computeFinalGarageHomingAction(obs, {
+            maxSteer: 0.85,
+            fallbackDestBearing: lastDestBearing,
+            egoSpeed: egoInfo.egoSpeed,
+            hasEgoField: egoInfo.hasEgoField,
+          });
+          Object.assign(act, homAct);
+          activeTag = makeTag("final_garage_homing", toggles, true);
+        }
+      } else {
+        garageHomingStuckSec = 0;
       }
 
       // Normal cruise / 3-in-1 Corridor SF / stuck recovery

@@ -5760,9 +5760,14 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let gh = (roiH + stridePx - 1) / stridePx
         let sampledCount = gw * gh
         let exclR2 = (rMax * 1.38) * (rMax * 1.38)
+        // Stage-5.5: Mint-Cyan cannot alias neutral black/white player arrow pixels (g-r > 55 && b-r > 55),
+        // so tightening cyan's inner radius preserves final 6..15px (5-20m) curb stubs right into the Pay 'n' Spray apron!
+        let cyanExclR2 = (rMax * 0.55) * (rMax * 0.55)
         let minPts = max(6, Int(Double(sampledCount) * 0.0022))
 
         var cyanMask = [UInt8](repeating: 0, count: sampledCount)
+        var rawCyanPts = [(px: Int, py: Int)]()
+        rawCyanPts.reserveCapacity(128)
         var purplePts = [(px: Int, py: Int)]()
         var yellowPts = [(px: Int, py: Int)]()
         purplePts.reserveCapacity(128)
@@ -5777,20 +5782,22 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 let px = x0 + gx * stridePx
                 let dx = Double(px) - discCX
                 let r2 = dx * dx + dy * dy
-                if r2 <= exclR2 { continue }
+                if r2 <= cyanExclR2 { continue }
                 let (r, g, b) = sampleRGB(px, py)
-                // 1) Legacy Purple/Magenta mission GPS route
-                if r > 130 && b > 140 && Double(g) < Double(min(r, b)) * 0.72 && (r - g) > 45 && (b - g) > 55 {
-                    purplePts.append((px, py))
-                }
                 // 2) Calibrated Mint-Cyan Pay 'n' Spray GPS route (`RGB ≈ (82, 216, 206)`, zero FP on slate roads/canals)
-                else if g > 170 && b > 150 && (g - r) > 55 && (b - r) > 55 && abs(g - b) <= 45 && (b - g) < 42 {
+                if g > 170 && b > 150 && (g - r) > 55 && (b - r) > 55 && abs(g - b) <= 45 && (b - g) < 42 {
                     cyanMask[gRow + gx] = 1
+                    rawCyanPts.append((px, py))
                     rawCyanCount += 1
-                }
-                // 3) Yellow mission GPS route
-                else if r > 195 && g > 165 && b < 105 && (r - b) > 95 {
-                    yellowPts.append((px, py))
+                } else if r2 > exclR2 {
+                    // 1) Legacy Purple/Magenta mission GPS route
+                    if r > 130 && b > 140 && Double(g) < Double(min(r, b)) * 0.72 && (r - g) > 45 && (b - g) > 55 {
+                        purplePts.append((px, py))
+                    }
+                    // 3) Yellow mission GPS route
+                    else if r > 195 && g > 165 && b < 105 && (r - b) > 95 {
+                        yellowPts.append((px, py))
+                    }
                 }
             }
         }
@@ -5847,9 +5854,35 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let refArrowAll = arrowDetected ? arrowHeadingDeg : 0.0
         let fwdSpanAll = max(24.0, Double(h) * 0.161)
+        // Stage-5.5: Lower final-approach inner cutoff from rMax*1.25 (~14px / 10-25m blind spot!) down to max(2.5, rMax*0.25)
+        // and keep destInMinimap=true (destDistNorm=0.0, destBearing=0.0) when directly on top of the Pay 'n' Spray icon!
+        let minDestDist = max(2.5, rMax * 0.25)
+        let onTopBadgeDist = max(minDestDist, rMax * 0.38)
 
-        // Stage-5 Destination Lock Priority 1: Interior Pay 'n' Spray Mint-Emerald/Cyan Icon Badge
-        // Locks onto the exact center of the Pay 'n' Spray badge (both with and without trailing GPS line!).
+        // Precompute strict-interior minimap bounds & whether an active GPS route exits the minimap border
+        let edgeMarginX = max(6.0, Double(roiW) * 0.085)
+        let edgeMarginY = max(6.0, Double(roiH) * 0.095)
+        let innerX0 = Double(x0) + edgeMarginX
+        let innerX1 = Double(x1) - edgeMarginX
+        let innerY0 = Double(y0) + edgeMarginY
+        let innerY1 = Double(y1) - edgeMarginY
+        var preEdgeTouches = 0
+        if gpsDetected && !activePts.isEmpty {
+            for pt in activePts {
+                let pxd = Double(pt.px)
+                let pyd = Double(pt.py)
+                if pxd <= innerX0 || pxd >= innerX1 || pyd <= innerY0 || pyd >= innerY1 {
+                    preEdgeTouches += 1
+                }
+            }
+        }
+        let maxAllowedEdgeTouches = max(2, activePts.count / 14)
+        let longRouteExitingEdge = gpsDetected && !activePts.isEmpty && preEdgeTouches > maxAllowedEdgeTouches
+        let arrowProbeExclR2 = (rMax * 1.15) * (rMax * 1.15)
+
+        // Stage-5.5 Destination Lock Priority 1: Interior Pay 'n' Spray Mint-Emerald/Cyan Icon Badge
+        // Locks onto the exact center of the Pay 'n' Spray badge continuously from 25m -> 10m -> 5m -> 0m (on top of icon!),
+        // while guarding probes against the player arrow disc whenever a long highway route exits the minimap edge.
         do {
             let marginX = max(6, Int(Double(roiW) * 0.10))
             let marginY = max(6, Int(Double(roiH) * 0.10))
@@ -5870,7 +5903,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     var px = ix0
                     while px < ix1 {
                         let dx = Double(px) - discCX
-                        if (dx * dx + dy * dy) > exclR2 {
+                        let pR2 = dx * dx + dy * dy
+                        if !longRouteExitingEdge || pR2 > exclR2 {
                             let (r, g, b) = sampleRGB(px, py)
                             if g > 180 && (g - r) > 55 && b >= 105 && b <= 235 {
                                 var hasWhite = false
@@ -5882,6 +5916,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                                 ]
                                 for (qx, qy) in probes {
                                     if qx >= x0 && qx < x1 && qy >= y0 && qy < y1 {
+                                        if longRouteExitingEdge {
+                                            let qdx = Double(qx) - discCX
+                                            let qdy = Double(qy) - discCY
+                                            if (qdx * qdx + qdy * qdy) <= arrowProbeExclR2 { continue }
+                                        }
                                         let (qr, qg, qb) = sampleRGB(qx, qy)
                                         if qr > 215 && qg > 215 && qb > 215 { hasWhite = true }
                                         if qr < 65 && qg < 65 && qb < 65 { hasDark = true }
@@ -5907,17 +5946,21 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 if badgeHits >= 4 && badgeHits <= 80
                     && Double(spanW) <= Double(roiW) * 0.24
                     && Double(spanH) <= Double(roiH) * 0.28 {
-                    let bcx = badgeXSum / Double(badgeHits)
-                    let bcy = badgeYSum / Double(badgeHits)
+                    let bcx = 0.5 * (badgeXSum / Double(badgeHits) + 0.5 * Double(minBX + maxBX))
+                    let bcy = 0.5 * (badgeYSum / Double(badgeHits) + 0.5 * Double(minBY + maxBY))
                     let bdx = bcx - discCX
                     let bdy = bcy - discCY
                     let bDist = sqrt(bdx * bdx + bdy * bdy)
-                    if bDist >= rMax * 1.25 {
+                    destInMinimap = true
+                    if bDist >= onTopBadgeDist {
                         let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
                         let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
-                        destInMinimap = true
                         destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
                         destDistNorm = max(0.0, min(1.0, bDist / fwdSpanAll))
+                    } else {
+                        // Directly on top of the Pay 'n' Spray icon (< ~4px / < 3m) -> hold arrival lock!
+                        destBearing = 0.0
+                        destDistNorm = 0.0
                     }
                 }
             }
@@ -5951,12 +5994,6 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             var ringCount = [0, 0, 0, 0]
 
             // Edge touch counter & farthest points for strict-interior destination terminus detection
-            let edgeMarginX = max(6.0, Double(roiW) * 0.085)
-            let edgeMarginY = max(6.0, Double(roiH) * 0.095)
-            let innerX0 = Double(x0) + edgeMarginX
-            let innerX1 = Double(x1) - edgeMarginX
-            let innerY0 = Double(y0) + edgeMarginY
-            let innerY1 = Double(y1) - edgeMarginY
             var edgeTouches = 0
             var distPts: [(dist: Double, px: Double, py: Double)] = []
             distPts.reserveCapacity(activePts.count)
@@ -6173,8 +6210,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     routeTurnAheadDeg = max(-180.0, min(180.0, bestSignedDeg))
                 }
 
-                // Stage-5 Destination Lock Priority 2: Active GPS route terminates strictly inside the minimap card
-                let maxAllowedEdgeTouches = max(2, activePts.count / 14)
+                // Stage-5.5 Destination Lock Priority 2: Active GPS route terminates strictly inside the minimap card
+                // Keeps destInMinimap & destBearing continuous all the way down to the shop curb (< 10-25m)!
                 if !destInMinimap && edgeTouches <= maxAllowedEdgeTouches && !distPts.isEmpty {
                     distPts.sort { $0.dist > $1.dist }
                     let topK = max(1, min(6, distPts.count / 12))
@@ -6190,15 +6227,81 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let tdy = tipY - discCY
                     let tipDist = sqrt(tdx * tdx + tdy * tdy)
                     let strictlyInside = (tipX > innerX0 && tipX < innerX1 && tipY > innerY0 && tipY < innerY1)
-                    if strictlyInside && tipDist >= rMax * 1.25 && tipDist <= fwdSpan * 0.85 {
-                        let destHeadingDeg = atan2(tdx, -tdy) * 180.0 / Double.pi
-                        let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrow)
+                    if strictlyInside && tipDist <= fwdSpan * 0.85 {
                         destInMinimap = true
-                        destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
-                        destDistNorm = max(0.0, min(1.0, tipDist / fwdSpan))
+                        if tipDist >= minDestDist {
+                            let destHeadingDeg = atan2(tdx, -tdy) * 180.0 / Double.pi
+                            let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrow)
+                            destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
+                            destDistNorm = max(0.0, min(1.0, tipDist / fwdSpan))
+                        } else {
+                            destBearing = 0.0
+                            destDistNorm = 0.0
+                        }
                     }
                 }
                 depthAlignedBias = max(-1.0, min(1.0, gpsHeadingDeg / 60.0))
+            }
+        }
+
+        // Stage-5.5 Destination Lock Priority 3 (Close-Range 5-25m Curb-Stub Fallback):
+        // Within ~25m of the Pay 'n' Spray curb, the trailing Mint-Cyan GPS stub shrinks below full-route `minPts` (~22 cells at 720p),
+        // dropping `gpsDetected` to false. If 4..48 strictly-interior, zero-edge-touch Mint-Cyan cells remain clustered within 0.40*fwdSpan,
+        // keep `destInMinimap` & `destBearing` locked smoothly all the way into the garage bay!
+        if !destInMinimap && !longRouteExitingEdge && rawCyanPts.count >= 4 && rawCyanPts.count <= 48 {
+            var stubEdgeTouches = 0
+            var minSX = Int.max, maxSX = 0, minSY = Int.max, maxSY = 0
+            var stubDistPts: [(dist: Double, px: Double, py: Double)] = []
+            stubDistPts.reserveCapacity(rawCyanPts.count)
+            var maxStubDist = 0.0
+            for pt in rawCyanPts {
+                let pxd = Double(pt.px)
+                let pyd = Double(pt.py)
+                if pxd <= innerX0 || pxd >= innerX1 || pyd <= innerY0 || pyd >= innerY1 {
+                    stubEdgeTouches += 1
+                    break
+                }
+                let dx = pxd - discCX
+                let dy = pyd - discCY
+                let d = sqrt(dx * dx + dy * dy)
+                if d > maxStubDist { maxStubDist = d }
+                if pt.px < minSX { minSX = pt.px }
+                if pt.px > maxSX { maxSX = pt.px }
+                if pt.py < minSY { minSY = pt.py }
+                if pt.py > maxSY { maxSY = pt.py }
+                stubDistPts.append((dist: d, px: pxd, py: pyd))
+            }
+            let stubW = maxSX >= minSX ? (maxSX - minSX) : 0
+            let stubH = maxSY >= minSY ? (maxSY - minSY) : 0
+            let maxStubSpan = max(24.0, Double(roiH) * 0.28)
+            if stubEdgeTouches == 0
+                && !stubDistPts.isEmpty
+                && maxStubDist <= fwdSpanAll * 0.42
+                && Double(stubW) <= maxStubSpan
+                && Double(stubH) <= maxStubSpan {
+                stubDistPts.sort { $0.dist > $1.dist }
+                let topK = max(1, min(4, stubDistPts.count / 2))
+                var tipX = 0.0
+                var tipY = 0.0
+                for i in 0..<topK {
+                    tipX += stubDistPts[i].px
+                    tipY += stubDistPts[i].py
+                }
+                tipX /= Double(topK)
+                tipY /= Double(topK)
+                let tdx = tipX - discCX
+                let tdy = tipY - discCY
+                let tipDist = sqrt(tdx * tdx + tdy * tdy)
+                destInMinimap = true
+                if tipDist >= minDestDist {
+                    let destHeadingDeg = atan2(tdx, -tdy) * 180.0 / Double.pi
+                    let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
+                    destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
+                    destDistNorm = max(0.0, min(1.0, tipDist / fwdSpanAll))
+                } else {
+                    destBearing = 0.0
+                    destDistNorm = 0.0
+                }
             }
         }
 

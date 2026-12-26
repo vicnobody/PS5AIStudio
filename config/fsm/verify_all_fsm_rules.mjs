@@ -11570,6 +11570,95 @@ test("Pit Stop 82 (v83-pit82 — E82 c05 192ft Sidewalk-Curb Turn Guard): (a) co
   assert.ok(rNoSidewalk.action.lx < 0.50, `zero-asphalt right curb with road on left must NOT slam +0.72 onto sidewalk, got lx=${rNoSidewalk.action.lx}`);
 });
 
+test("Pit Stop 83 (v84-pit83 — 1/2 Final-50m Garage Bay Homing): on zero-asphalt Pay 'n' Spray forecourt, fires pos:final_garage_homing steering by 0.65*destBearing + 0.35*openDoorwayDepthBias (avoiding poleProx9>=0.70) at r2=0.32..0.36 l2=0, bridges faded GPS<=10s, and executes crisp 1.2s doorway-bump reverse!", () => {
+  const hostHom = createHost({ matcher: () => 0.0 });
+  hostHom.start("opt_a_toggle_shield", {
+    durationSec: 8.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+  });
+  // (a) Concrete forecourt (corridorRoad9 = ALL 0!), destInMinimap=true, destDistNorm=0.25, destBearing=+0.45,
+  //     open doorway depth on right (bins 6-7 = 0.92), pole pillar at bin 5 (0.85):
+  const rFore = hostHom.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, egoSpeed: 0.18, minimapDiff: 2.2,
+    minimapGpsConf: 0.40,
+    upperHoodLCR: [0.55, 0.72, 0.80],
+    corridorDepth9: [0.35, 0.40, 0.45, 0.55, 0.60, 0.85, 0.92, 0.90, 0.45],
+    corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0], // concrete garage forecourt (0 asphalt)!
+    poleProx9:      [0, 0, 0, 0, 0, 0.85, 0, 0, 0], // doorway pillar at bin 5!
+    route: { active: true, steer4: [0.3, 0.4, 0.45, 0.45], turnAheadDeg: 20, destInMinimap: true, destBearing: 0.45, destDistNorm: 0.25 },
+  }));
+  assert.equal(rFore.flags.lastMaskedInputs.length, 0);
+  assert.equal(rFore.action.tag, "pos:final_garage_homing");
+  assert.ok(rFore.action.lx >= 0.40, `homing must align into open right doorway + destBearing=+0.45, got lx=${rFore.action.lx}`);
+  assert.ok(rFore.action.r2 >= 0.32 && rFore.action.r2 <= 0.38 && rFore.action.l2 === 0, `expected smooth forecourt roll r2=0.32..0.38 l2=0, got r2=${rFore.action.r2} l2=${rFore.action.l2}`);
+
+  // (b) Final 10m blind spot (destInMinimap drops to false & gps fades < 0.15) -> STILL homed via lastDestBearing!
+  const rBlind = hostHom.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 2.5, egoSpeed: 0.16, minimapDiff: 2.0,
+    minimapGpsConf: 0.05,
+    upperHoodLCR: [0.55, 0.72, 0.80],
+    corridorDepth9: [0.35, 0.40, 0.45, 0.55, 0.60, 0.85, 0.92, 0.90, 0.45],
+    corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    route: { active: false, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: false, destBearing: 0, destDistNorm: 1.0 },
+  }));
+  assert.equal(rBlind.flags.lastMaskedInputs.length, 0);
+  assert.equal(rBlind.action.tag, "pos:final_garage_homing");
+  assert.ok(rBlind.action.lx >= 0.40 && rBlind.action.r2 >= 0.32 && rBlind.action.l2 === 0);
+
+  // (c) Doorway frame bump (mm=0.4 for >=2.0s) -> fires crisp 1.2s pos:ego_stuck_rev -> realigned pullout!
+  let sawBumpRev = false;
+  let sawPullout = false;
+  for (let i = 0; i < 42; i++) {
+    const s = hostHom.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.5, egoSpeed: 0.04, minimapDiff: 0.4,
+      minimapGpsConf: 0.05,
+      upperHoodLCR: [0.45, 0.55, 0.75],
+      corridorDepth9: [0.35, 0.40, 0.45, 0.55, 0.60, 0.85, 0.92, 0.90, 0.45],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (s.done) break;
+    assert.equal(s.flags.lastMaskedInputs.length, 0);
+    if (s.action.tag === "pos:ego_stuck_rev") sawBumpRev = true;
+    if (sawBumpRev && s.action.tag === "pos:ego_unstuck_pullout") { sawPullout = true; break; }
+  }
+  assert.ok(sawBumpRev && sawPullout, `doorway bump must trigger crisp 1.2s ego_stuck_rev -> pullout, rev=${sawBumpRev} pull=${sawPullout}`);
+});
+
+test("Pit Stop 83 (v84-pit83 — 2/2 sell_car_menu Entry Protection): within 15s of destInMinimap, NEVER presses ○ (dismiss_smartphone suppressed even when PHONE_BACK_CIRCLE_SIG=0.95!) AND exits IMMEDIATELY into sell_car_menu on first s1='menu' frame", () => {
+  const backCircleCv = (_roi, sig) => (sig && sig.id && String(sig.id).indexOf("phone_back") >= 0 ? 0.95 : 0.0);
+  const hostSell = createHost({ matcher: backCircleCv });
+  hostSell.start("opt_a_toggle_shield", {
+    durationSec: 6.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+  });
+  let sawCirclePress = false;
+  let exitRes = null;
+  for (let i = 0; i < 20; i++) {
+    const isMenuTick = i >= 12;
+    const step = hostSell.tick(makeObs({
+      dt: 0.10,
+      s1: isMenuTick ? "menu" : "in_vehicle",
+      engineRunning: true,
+      motion: 0.2,
+      egoSpeed: 0.02,
+      minimapDiff: 0.3,
+      minimapGpsConf: 0.10,
+      upperHoodLCR: [0.65, 0.68, 0.65],
+      corridorDepth9: [0.65, 0.66, 0.68, 0.70, 0.72, 0.70, 0.68, 0.66, 0.65],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: { active: i < 4, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: i < 4, destBearing: 0.1, destDistNorm: 0.15 },
+    }));
+    if (step.done) { exitRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (Array.from(step.action.buttons || []).indexOf("circle") >= 0) sawCirclePress = true;
+  }
+  assert.equal(sawCirclePress, false, "MUST NEVER press circle (dismiss_smartphone) near Pay 'n' Spray garage!");
+  assert.ok(exitRes && exitRes.reason === "state_changed:menu" && exitRes.nearPayNSprayDest === true, `must exit immediately on first s1='menu' frame, got ${JSON.stringify(exitRes)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -1501,6 +1501,82 @@
     return typeof globalThis.detectSwitchSeatPrompt === "function";
   }
 
+  /**
+   * Pit Stop 83 (#833 v84-pit83 — Final-50m Pay 'n' Spray Garage Bay Homing):
+   * On concrete Pay 'n' Spray forecourts where `RoadSemSeg` drops (`corridorRoad9 ~ 0`) and cyan GPS fades,
+   * disable asphalt-pull back onto the main street and steer cleanly by:
+   *   `0.65 * destBearing + 0.35 * openDoorwayDepthBias`
+   * (deepest `corridorDepth9` bay doorway sector avoiding `poleProx9 >= 0.70`), holding gentle confident roll
+   * `r2 = 0.32..0.36, l2 = 0` straight into the open garage bay!
+   */
+  function computeFinalGarageHomingAction(obs, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const maxSteer = clamp(Number(o.maxSteer) || 0.85, 0.35, 1.0);
+    const route = (obs && obs.route && typeof obs.route === "object") ? obs.route : null;
+    const hasLiveBearing = Boolean(route && route.destInMinimap === true && Number.isFinite(Number(route.destBearing)));
+    const destBearing = clamp(
+      hasLiveBearing ? Number(route.destBearing) : (Number.isFinite(Number(o.fallbackDestBearing)) ? Number(o.fallbackDestBearing) : 0.0),
+      -1.0,
+      1.0
+    );
+
+    const d9 = (obs && Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) ? obs.corridorDepth9 : null;
+    const pole9 = (obs && Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9) ? obs.poleProx9 : null;
+    let openDoorwayDepthBias = destBearing;
+    if (d9) {
+      const binScores = new Array(9).fill(0.0);
+      let bestIdx = 4;
+      let bestSc = -1.0;
+      for (let i = 0; i < 9; i++) {
+        const dv = clamp(Number(d9[i]) || 0.0, 0.0, 1.0);
+        const pv = pole9 ? clamp(Number(pole9[i]) || 0.0, 0.0, 1.0) : 0.0;
+        const poleMult = pv >= 0.70 ? 0.15 : (pv >= 0.55 ? 0.55 : 1.0);
+        const bearBonus = 0.18 * Math.max(0.0, 1.0 - Math.abs(CORRIDOR_X[i] - destBearing));
+        const sc = (dv + bearBonus) * poleMult;
+        binScores[i] = sc;
+        if (sc > bestSc) {
+          bestSc = sc;
+          bestIdx = i;
+        }
+      }
+      let wSum = binScores[bestIdx];
+      let xSum = CORRIDOR_X[bestIdx] * wSum;
+      if (bestIdx > 0 && binScores[bestIdx - 1] > 0.20) {
+        const wL = binScores[bestIdx - 1] * 0.45;
+        wSum += wL;
+        xSum += CORRIDOR_X[bestIdx - 1] * wL;
+      }
+      if (bestIdx < 8 && binScores[bestIdx + 1] > 0.20) {
+        const wR = binScores[bestIdx + 1] * 0.45;
+        wSum += wR;
+        xSum += CORRIDOR_X[bestIdx + 1] * wR;
+      }
+      openDoorwayDepthBias = wSum > 1e-6 ? clamp(xSum / wSum, -1.0, 1.0) : CORRIDOR_X[bestIdx];
+    }
+
+    const lx = clamp(0.65 * destBearing + 0.35 * openDoorwayDepthBias, -maxSteer, maxSteer);
+    const hasEgo = Boolean(o.hasEgoField);
+    const egoSpd = Number.isFinite(Number(o.egoSpeed)) ? Number(o.egoSpeed) : 0.0;
+    const hasMm = obs && obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+    const mm = hasMm ? Number(obs.minimapDiff) : 99.0;
+    let r2 = (hasMm && mm < 3.0) ? 0.36 : 0.32;
+    let l2 = 0.0;
+    if (hasEgo && egoSpd >= 0.32 && canPreTurnBrake(obs)) {
+      r2 = 0.0;
+      l2 = 0.22;
+    }
+    return {
+      lx: lx,
+      ly: 0,
+      rx: 0,
+      ry: 0,
+      r2: r2,
+      l2: l2,
+      buttons: [],
+      stage: "driving",
+    };
+  }
+
   globalThis.RULE_TOGGLE_DEFAULTS = RULE_TOGGLE_DEFAULTS;
   globalThis.isGlobalShadowMode = isGlobalShadowMode;
   globalThis.resolveToggles = resolveToggles;
@@ -1526,6 +1602,7 @@
     computeCorridorDriveAction: computeCorridorSteerAndThrottle,
     hasStage5Chassis: hasStage5Chassis,
     applyStage5DrivingChassis: applyStage5DrivingChassis,
+    computeFinalGarageHomingAction: computeFinalGarageHomingAction,
     readMinimapGeoShield: readMinimapGeoShield,
     canBrakeForward: canBrakeForward,
     isEgoStuckFrame: isEgoStuckFrame,

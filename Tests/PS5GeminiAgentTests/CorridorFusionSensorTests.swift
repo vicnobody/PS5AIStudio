@@ -2067,6 +2067,91 @@ final class CorridorFusionSensorTests: XCTestCase {
         let obsSchema = helpDict["obsSchema"] as? [String: String]
         XCTAssertTrue((obsSchema?["minimapDiff"] ?? "").contains("zero-mean"), "obsSchema.minimapDiff should document zero-mean police-flash immunity")
     }
+
+    func testStage55DestInMinimapFinal25mBadgeOverlapAndCloseCurbTerminus() throws {
+        let w = 1280, h = 720
+        let mintR: UInt8 = 82, mintG: UInt8 = 216, mintB: UInt8 = 206
+        let cx = Int((Double(w) * 0.125).rounded()) // 160
+        let cy = Int((Double(h) * 0.919).rounded()) // 662
+
+        func paintChevron(_ pb: CVPixelBuffer, headingDeg: Double) {
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rMax = max(5.0, Double(h) * 0.0155)
+            let ri = Int(ceil(rMax)) + 1
+            let rad = headingDeg * Double.pi / 180.0
+            let ux = sin(rad), uy = -cos(rad)
+            let vx = -uy, vy = ux
+            for dy in -ri...ri {
+                let py = cy + dy
+                if py < 0 || py >= h { continue }
+                for dx in -ri...ri {
+                    let px = cx + dx
+                    if px < 0 || px >= w { continue }
+                    if Double(dx * dx + dy * dy) > (rMax + 0.6) * (rMax + 0.6) { continue }
+                    let du = (Double(dx) * ux + Double(dy) * uy) / rMax
+                    let dv = abs(Double(dx) * vx + Double(dy) * vy) / rMax
+                    let inOuter = (du >= -0.40 && du <= 0.72) && (dv <= 0.46 * (0.72 - du) / 1.12)
+                    let inNotch = (du < -0.02) && (dv < 0.36 * (-0.02 - du) / 0.38)
+                    let lum: UInt8 = (inOuter && !inNotch) ? 245 : 26
+                    let off = py * bpr + px * 4
+                    ptr[off] = lum; ptr[off + 1] = lum; ptr[off + 2] = lum; ptr[off + 3] = 255
+                }
+            }
+        }
+
+        func makeMinimap() throws -> CVPixelBuffer {
+            let pb = try makeBGRAPixelBuffer(width: w, height: h)
+            paintBGRARect(pb, x0: 20, y0: 540, x1: 300, y1: 710, r: 120, g: 138, b: 175)
+            paintChevron(pb, headingDeg: 0.0)
+            return pb
+        }
+
+        func paintBadge(_ pb: CVPixelBuffer, bx: Int, by: Int) {
+            // 18x18 Pay 'n' Spray mint-cyan badge + dark silhouette + white car highlight
+            paintBGRARect(pb, x0: bx - 9, y0: by - 9, x1: bx + 9, y1: by + 9, r: 72, g: 224, b: 190)
+            paintBGRARect(pb, x0: bx - 5, y0: by - 5, x1: bx + 5, y1: by + 5, r: 24, g: 24, b: 24)
+            paintBGRARect(pb, x0: bx - 3, y0: by - 3, x1: bx + 3, y1: by + 1, r: 245, g: 245, b: 245)
+        }
+
+        // (a) Final 10-20m Pay 'n' Spray badge at (-6, -8) -> bDist ≈ 10px (< old rMax*1.25 = 13.95px blind spot!)
+        // Player arrow renders on top of map icons (real GTA VI minimap layer order).
+        let nearBadgePB = try makeMinimap()
+        paintBadge(nearBadgePB, bx: cx - 6, by: cy - 8)
+        paintChevron(nearBadgePB, headingDeg: 0.0)
+        let nearBadgeRoute = WorldModelV3Pipeline.scanMinimapNavigation(nearBadgePB).route
+        XCTAssertTrue(nearBadgeRoute.destInMinimap, "Stage-5.5 badge at 10px (< rMax*1.25) MUST keep destInMinimap == true")
+        XCTAssertLessThan(nearBadgeRoute.destDistNorm, 0.18, "Stage-5.5 badge at 10px must yield destDistNorm < 0.18, got \(nearBadgeRoute.destDistNorm)")
+        XCTAssertLessThan(nearBadgeRoute.destBearing, -0.25, "Left-ahead 10px badge must yield negative destBearing, got \(nearBadgeRoute.destBearing)")
+
+        // (b) Directly ON TOP of the Pay 'n' Spray shop icon (bDist < onTopBadgeDist) -> arrival lock!
+        let onTopPB = try makeMinimap()
+        paintBadge(onTopPB, bx: cx, by: cy)
+        let onTopRoute = WorldModelV3Pipeline.scanMinimapNavigation(onTopPB).route
+        XCTAssertTrue(onTopRoute.destInMinimap, "Stage-5.5 badge directly on top of player arrow MUST keep destInMinimap == true")
+        XCTAssertEqual(onTopRoute.destDistNorm, 0.0, accuracy: 1e-6, "On-top badge must report destDistNorm == 0.0, got \(onTopRoute.destDistNorm)")
+        XCTAssertEqual(onTopRoute.destBearing, 0.0, accuracy: 1e-6, "On-top badge must report destBearing == 0.0, got \(onTopRoute.destBearing)")
+
+        // (c) Short cyan GPS curb stub terminating 16px ahead-right (below full-route minPts=22 cells!) with NO badge -> continuous lock!
+        let curbStubPB = try makeMinimap()
+        paintBGRALine(curbStubPB, x0: cx + 2, y0: cy - 2, x1: cx + 10, y1: cy - 13, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintChevron(curbStubPB, headingDeg: 0.0)
+        let curbStubRoute = WorldModelV3Pipeline.scanMinimapNavigation(curbStubPB).route
+        XCTAssertTrue(curbStubRoute.destInMinimap, "Stage-5.5 close cyan GPS curb stub (< minPts) MUST keep destInMinimap == true")
+        XCTAssertLessThan(curbStubRoute.destDistNorm, 0.18, "Close curb stub must yield destDistNorm < 0.18, got \(curbStubRoute.destDistNorm)")
+        XCTAssertGreaterThan(curbStubRoute.destBearing, 0.25, "Right-ahead close curb stub must yield positive destBearing, got \(curbStubRoute.destBearing)")
+
+        // (d) Non-regression: Long straight highway exiting top border touching player arrow MUST keep destInMinimap == false!
+        let longHwyPB = try makeMinimap()
+        paintBGRALine(longHwyPB, x0: cx, y0: cy, x1: cx, y1: 546, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintChevron(longHwyPB, headingDeg: 0.0)
+        let longHwyRoute = WorldModelV3Pipeline.scanMinimapNavigation(longHwyPB).route
+        XCTAssertTrue(longHwyRoute.active)
+        XCTAssertFalse(longHwyRoute.destInMinimap, "Long highway exiting top minimap border must NEVER false-trigger destInMinimap")
+    }
 }
 
 #if !canImport(XCTest)
@@ -2179,6 +2264,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion() throws {
         try CorridorFusionSensorTests().testStage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion()
     }
+
+    @Test func stage55DestInMinimapFinal25mBadgeOverlapAndCloseCurbTerminus() throws {
+        try CorridorFusionSensorTests().testStage55DestInMinimapFinal25mBadgeOverlapAndCloseCurbTerminus()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2264,6 +2353,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion", {
             try CorridorFusionSensorTests().testStage54MinimapOdometerZeroMeanPoliceFlashImmunityAndMovingEvasion()
+        }),
+        ("CorridorFusionSensorTests.testStage55DestInMinimapFinal25mBadgeOverlapAndCloseCurbTerminus", {
+            try CorridorFusionSensorTests().testStage55DestInMinimapFinal25mBadgeOverlapAndCloseCurbTerminus()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
