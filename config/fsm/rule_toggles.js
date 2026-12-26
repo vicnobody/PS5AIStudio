@@ -844,12 +844,35 @@
         lx = clamp(chuteAsphaltSign * 0.48, -maxSteer, maxSteer);
       }
     }
-    // Pit Stop 50 (#686): When FOV-blind 90° Mint-Cyan turn override is active, commit decisive steering lock
-    // (`|lx| in [0.68..0.88]`) in the GPS turn direction so the nose swings into the 90° Pay 'n' Spray cross-street!
-    if (fovBlind90Active && Math.abs(fovBlind90Dir) >= 0.35) {
+    // Pit Stop 50 (#686) + Pit Stop 82 (#830 E82 c05 t=65.5s `192 ft` DOWNTOWN CITY CAFE sidewalk drift cure):
+    // When FOV-blind 90° Mint-Cyan turn override is active, commit decisive steering lock (`|lx| in [0.68..0.88]`),
+    // EXCEPT NEVER slam onto a zero-asphalt sidewalk curb when ALL visible asphalt lies on the opposite side
+    // (`rightRoadMax < 0.05 && leftRoadMax >= 0.35 && centerRoadAvg < 0.25 && !destInMinimap`)!
+    const destInMinimapPre = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+    const fov90BlockedByZeroAsphaltCurb = Boolean(
+      fovBlind90Active && !destInMinimapPre && centerRoadAvg < 0.25 && (
+        (fovBlind90Dir > 0 && rightRoadMax < 0.05 && leftRoadMax >= 0.35) ||
+        (fovBlind90Dir < 0 && leftRoadMax < 0.05 && rightRoadMax >= 0.35)
+      )
+    );
+    if (fovBlind90Active && !fov90BlockedByZeroAsphaltCurb && Math.abs(fovBlind90Dir) >= 0.35) {
       const turnSign90 = fovBlind90Dir >= 0 ? 1.0 : -1.0;
       const targetLock = clamp(Math.max(Math.abs(lx), 0.72), 0.68, Math.min(maxSteer, 0.88));
       lx = turnSign90 * targetLock;
+    }
+    // Pit Stop 82 (#830 E82 c05 t=58.0..59.1s `左轉 82 ft`): When GPS demands a strong near turn (`|nearSteer| >= 0.50`)
+    // toward open asphalt while the opposite curb edge has zero asphalt (or `onSidewalkRisk >= 0.30`), commit decisive
+    // turn authority (`|lx| >= 0.58`) instead of timid `-0.38..-0.40` so we hit the cross-street on pass #1!
+    const nearSteerCommit = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+      ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0)
+      : 0.0;
+    const swRiskCommit = (obs.lane && typeof obs.lane === "object") ? (Number(obs.lane.onSidewalkRisk) || 0.0) : 0.0;
+    if (minimapConf >= 0.45 && nearSteerCommit <= -0.50 && uL >= 0.45 && ((leftRoadMax >= 0.35 && rightRoadMax < 0.12) || swRiskCommit >= 0.30)) {
+      const leftCommit = clamp(Math.abs(nearSteerCommit) * 0.90, 0.58, maxSteer);
+      lx = Math.min(lx, -leftCommit);
+    } else if (minimapConf >= 0.45 && nearSteerCommit >= 0.50 && uR >= 0.45 && ((rightRoadMax >= 0.35 && leftRoadMax < 0.12) || swRiskCommit >= 0.30)) {
+      const rightCommit = clamp(Math.abs(nearSteerCommit) * 0.90, 0.58, maxSteer);
+      lx = Math.max(lx, rightCommit);
     }
     // Pit Stop 76 (#811): When road right ahead is straight (`farOnlyStraightNear`) and turn-side is closed/risky,
     // strictly cap any early pull toward the upcoming turn side (`<= 0.14` open, `<= 0.08` closed sidewalk/curb)!

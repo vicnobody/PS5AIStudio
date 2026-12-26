@@ -11537,6 +11537,39 @@ test("Pit Stop 81 (v82-pit81 — 2/2 Zero-Speed Sharp-Turn Launch Floor): exact 
   assert.ok(sFast.action.r2 <= 0.28 + 1e-6, `moving sharp turn (mm=11.0, egoSpeed=0.30) must keep smooth apex cap r2<=0.28, got r2=${sFast.action.r2}`);
 });
 
+test("Pit Stop 82 (v83-pit82 — E82 c05 192ft Sidewalk-Curb Turn Guard): (a) commits strong left turn lx<=-0.58 when GPS calls LEFT (nS=-0.65) and right edge has 0 asphalt, (b) blocks FOV-blind right slam onto zero-asphalt right sidewalk when all asphalt is on the left", () => {
+  const hostSw = createHost({ matcher: () => 0.0 });
+  hostSw.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  // (a) Exact E82 c05 t=58.8s: nS=-0.70, all asphalt on left (r9[1..2]=0.46..0.67), 0 asphalt on right!
+  const rLeft = hostSw.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 7.0, egoSpeed: 0.28, minimapDiff: 7.0,
+    minimapGpsConf: 1.0, minimapNavSteer: -0.70, minimapNearSteer: -0.70, minimapFarSteer: 0.0,
+    upperHoodLCR: [0.85, 0.78, 0.54],
+    corridorDepth9: [0.84, 0.86, 0.85, 0.79, 0.77, 0.77, 0.71, 0.53, 0.47],
+    corridorRoad9:  [0.0, 0.46, 0.67, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
+  }));
+  assert.equal(rLeft.flags.lastMaskedInputs.length, 0);
+  assert.ok(rLeft.action.lx <= -0.58 + 1e-6, `strong left GPS with 0 right asphalt must commit lx<=-0.58, got lx=${rLeft.action.lx}`);
+
+  // (b) Exact E82 c05 t=65.5s: right edge has 0 asphalt (r9[4..8]=0), all asphalt on left (r9[2..3]=0.48,0.44),
+  //     must NEVER slam +0.72 onto the right sidewalk via fovBlind90!
+  const rNoSidewalk = hostSw.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 7.0, egoSpeed: 0.26, minimapDiff: 9.7,
+    minimapGpsConf: 1.0, minimapNavSteer: 0.68, minimapNearSteer: 0.59, minimapFarSteer: 1.0, minimapTurnAhead: 0.85,
+    upperHoodLCR: [0.82, 0.70, 0.51],
+    corridorDepth9: [0.68, 0.82, 0.85, 0.89, 0.84, 0.62, 0.49, 0.72, 0.25],
+    corridorRoad9:  [0.0, 0.0, 0.48, 0.44, 0.0, 0.0, 0.0, 0.0, 0.0],
+  }));
+  assert.equal(rNoSidewalk.flags.lastMaskedInputs.length, 0);
+  assert.ok(rNoSidewalk.action.lx < 0.50, `zero-asphalt right curb with road on left must NOT slam +0.72 onto sidewalk, got lx=${rNoSidewalk.action.lx}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
