@@ -2151,7 +2151,8 @@
         )
       );
       if (ownOrNonSedanNow) {
-        ownOrNonSedanEgoSec += dt;
+        // Pit Stop 94 (#883): Instant bailout on explicit forklift (`移動貨叉`) / bulldozer (`移動機械手臂`) OCR!
+        ownOrNonSedanEgoSec += (egoClsNow && egoClsNow.heavyWorkPrompt) ? Math.max(dt, 0.50) : dt;
         if ((ownOrNonSedanEgoSec + 1e-6) >= 0.50) {
           ownOrNonSedanEgoSec = 0;
           personalCarNearOnFootSec = 0;

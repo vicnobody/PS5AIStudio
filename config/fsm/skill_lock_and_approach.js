@@ -683,6 +683,8 @@
     let zeroMotionWalkSec = 0.0;
     let fencedCarTrapSec = 0.0;
     let wallHugEscapeSec = 0.0;
+    let nadirFloorStareSec = 0.0;
+    let nadirCameraCooldownSec = 0.0;
     let fastTrafficOnlySec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
@@ -836,6 +838,84 @@
 
       const dtProbe = safeDt(obs);
       const corridor = readCorridor9(obs);
+
+      // Pit Stop 94 (#883 E94 c07..c09 / e94_end_frame.png Top-Down Nadir Floor-Stare Camera Recovery!):
+      // While `s1 === "on_foot"` (not in water/menu/dock), whenever ALL 9 forward depth sectors read uniformly
+      // close/ground (`Math.max(...D) < 0.42`, excluding nose-pinned 3m wall `uC < 0.25 && motion < 0.35`)
+      // OR live overhead top-down floor stare (`vehFrac < 0.01 && maxRoad9 < 0.15` with Jason's head spike
+      // `uL >= 0.58 && uR >= 0.58 && uC <= 0.28` or flat floor depth spread `maxD9 - minD9 < 0.18`) persists
+      // for `>= 1.5s`, immediately pitch camera UP (`ry = -0.80` for `1.2s`, K6-clean `stage: "qte_lockpick"`,
+      // `pos:relevel_nadir_camera_up`, with `4.0s` cooldown) to restore street horizon on Frame #1!
+      if (nadirCameraCooldownSec > 0.0) {
+        nadirCameraCooldownSec = Math.max(0.0, nadirCameraCooldownSec - dtProbe);
+        nadirFloorStareSec = 0.0;
+      } else if (
+        obs.s1 === "on_foot" &&
+        phase !== "dock_at_door" &&
+        Array.isArray(obs.corridorDepth9) &&
+        obs.corridorDepth9.length >= 9
+      ) {
+        let maxD9Nadir = 0.0;
+        let minD9Nadir = 1.0;
+        for (let di = 0; di < 9; di++) {
+          const dv = Number(corridor.D[di]);
+          if (Number.isFinite(dv)) {
+            if (dv > maxD9Nadir) maxD9Nadir = dv;
+            if (dv < minD9Nadir) minD9Nadir = dv;
+          }
+        }
+        const motNadir = (obs.motion !== undefined && obs.motion !== null && Number.isFinite(Number(obs.motion)))
+          ? Number(obs.motion) : 1.0;
+        const nosePinnedSolidWall = Boolean(corridor.hood[1] < 0.25 && motNadir < 0.35);
+        const nadirCloseFloor = Boolean(maxD9Nadir < 0.42 && !nosePinnedSolidWall);
+        const vehNadir = (obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)))
+          ? Number(obs.vehFrac) : 1.0;
+        let maxR9Nadir = 1.0;
+        if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9) {
+          maxR9Nadir = 0.0;
+          for (let ri = 0; ri < 9; ri++) {
+            const rv = Number(obs.corridorRoad9[ri]) || 0.0;
+            if (rv > maxR9Nadir) maxR9Nadir = rv;
+          }
+        }
+        const overheadHeadNadir = Boolean(
+          !track.locked &&
+          vehNadir < 0.01 &&
+          maxR9Nadir < 0.15 &&
+          corridor.hood[0] >= 0.58 &&
+          corridor.hood[2] >= 0.58 &&
+          corridor.hood[1] <= 0.28
+        );
+        if (nadirCloseFloor || overheadHeadNadir) {
+          nadirFloorStareSec += dtProbe;
+          if ((nadirFloorStareSec + 1e-6) >= 1.5) {
+            nadirFloorStareSec = 0.0;
+            nadirCameraCooldownSec = 4.0;
+            let nrt = 0.0;
+            while (nrt < 1.2 - 1e-6 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: -0.80,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "qte_lockpick",
+                tag: "pos:relevel_nadir_camera_up",
+              };
+              const ndt = stepDt(ctx.obs);
+              nrt += ndt;
+              totalElapsed += ndt;
+            }
+            continue;
+          }
+        } else {
+          nadirFloorStareSec = 0.0;
+        }
+      } else {
+        nadirFloorStareSec = 0.0;
+      }
 
       // Pit Stop 76 (#811 Epoch 76 c01 54s beige-building wall-hug escape):
       // Across BOTH acquire_target & approach_flank, if on-foot wall proximity (`pillarCenterProx >= 0.55 || rawD4 < 0.32 || uC < 0.32`)

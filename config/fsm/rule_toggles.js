@@ -1646,30 +1646,44 @@
   function inspectEgoVehicleClass(obs) {
     const tr = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
     const ev = (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") ? tr.egoVehicle : null;
-    // Pit Stop 91 (#872 E91 c08 18-wheeler boat-hauler semi-truck!):
-    // Also detect GTA VI semi-trailer detach prompt (`鬆開` / `detach`) in Stage-5.6.1 `v3LiveOCRSample`!
+    // Pit Stop 91 (#872 E91 c08 18-wheeler boat-hauler semi-truck!) + Pit Stop 94 (#883 E94 forklift/bulldozer!):
+    // Detect GTA VI semi-trailer detach (`鬆開`) AND forklift (`移動貨叉`/`堆高機`) / bulldozer (`移動機械手臂`/`推土機`) prompts!
     let trailerDetachPrompt = false;
+    let heavyWorkPrompt = false;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
         const v = flds[i];
         if (!v) continue;
         const txt = Array.isArray(v) ? v.join(" ") : String(v);
+        const compactTxt = txt.replace(/\s+/g, "");
         const low = txt.toLowerCase();
-        if (txt.indexOf("鬆開") >= 0 || low.indexOf("detach") >= 0) {
+        if (compactTxt.indexOf("鬆開") >= 0 || low.indexOf("detach") >= 0) {
           trailerDetachPrompt = true;
-          break;
+        }
+        if (
+          compactTxt.indexOf("移動貨叉") >= 0 ||
+          compactTxt.indexOf("貨叉") >= 0 ||
+          compactTxt.indexOf("堆高機") >= 0 ||
+          compactTxt.indexOf("移動機械手臂") >= 0 ||
+          compactTxt.indexOf("機械手臂") >= 0 ||
+          compactTxt.indexOf("推土機") >= 0 ||
+          compactTxt.indexOf("鏟斗") >= 0 ||
+          low.indexOf("move forks") >= 0 ||
+          low.indexOf("forklift") >= 0 ||
+          low.indexOf("bulldozer") >= 0
+        ) {
+          heavyWorkPrompt = true;
         }
       }
     }
-    if (!ev && !trailerDetachPrompt) {
-      return { hasField: false, ownRedSuv: false, unsellableCommercial: false };
+    if (!ev && !trailerDetachPrompt && !heavyWorkPrompt) {
+      return { hasField: false, ownRedSuv: false, unsellableCommercial: false, heavyWorkPrompt: false };
     }
     // Pit Stop 92 (#876 E92 c04..c07 black Maibatsu Penumbra sedan `egoHeightFrac=0.403, egoTopY=0.542, egoTallBoxy=false`!):
     // Normal sedans span `y=0.54..0.95` (`egoHeightFrac ~ 0.40`)! NEVER bail on `egoHeightFrac >= 0.34`!
     // Only bail for commercial height on true towering silhouette (`egoTallBoxy === true || egoTopY <= 0.36`),
-    // plus `egoYellowHeavy`, `鬆開` semi-trailer prompt, and `egoOwnRedSuvRisk` (guarded against brake-light FPs
-    // when `egoRedFrac` / `egoHeightFrac` are reported)!
+    // plus `egoYellowHeavy`, `鬆開` semi-trailer prompt, `移動貨叉`/`移動機械手臂` heavy work prompts, and `egoOwnRedSuvRisk`!
     const hasRedFracEv = Boolean(ev && ev.egoRedFrac !== undefined && ev.egoRedFrac !== null && Number.isFinite(Number(ev.egoRedFrac)));
     const hasHFracEv = Boolean(ev && ev.egoHeightFrac !== undefined && ev.egoHeightFrac !== null && Number.isFinite(Number(ev.egoHeightFrac)));
     const redSuvSuppressedByLowRed = Boolean(
@@ -1685,6 +1699,7 @@
     );
     const unsellableCommercial = Boolean(
       trailerDetachPrompt ||
+      heavyWorkPrompt ||
       tallSilhouette ||
       (ev && (
         ev.egoTallBoxy === true ||
@@ -1698,12 +1713,14 @@
       ownRedSuv: ownRedSuv,
       unsellableCommercial: unsellableCommercial,
       trailerDetachPrompt: trailerDetachPrompt,
+      heavyWorkPrompt: heavyWorkPrompt,
     };
   }
 
   function inspectPayNSprayMapCardOcr(obs) {
     const empty = {
       hasCard: false,
+      hasInterest: false,
       abortOwnCar: false,
       abortUnsellable: false,
       confirmedStolenSedan: false,
@@ -1738,20 +1755,18 @@
     );
     if (isLeftCategoryMenu) return empty;
 
-    const hasSellVal = Boolean(compact.indexOf("出售價值") >= 0 || low.indexOf("sell value") >= 0);
-    const hasRegFee = Boolean(compact.indexOf("註冊費") >= 0 || low.indexOf("registration") >= 0);
-    const hasDetailBody = Boolean(
-      compact.indexOf("提供載具維修") >= 0 ||
-      compact.indexOf("有興趣") >= 0 ||
-      compact.indexOf("收購並登記") >= 0
-    );
-    const ownText = Boolean(
-      compact.indexOf("已登記") >= 0 ||
-      compact.indexOf("個人載具") >= 0 ||
-      compact.indexOf("你的載具") >= 0 ||
-      low.indexOf("personal vehicle") >= 0
+    // Pit Stop 94 (#883 E94 c01 `「對HVY 堆高機沒有興趣」` substring bug!):
+    // MUST check negative rejection phrases STRICTLY FIRST so `'沒有興趣'.includes('有興趣')` NEVER tricks `hasInterest`!
+    const noInterestText = Boolean(
+      compact.indexOf("沒有興趣") >= 0 ||
+      compact.indexOf("沒興趣") >= 0 ||
+      compact.indexOf("無興趣") >= 0 ||
+      compact.indexOf("不感興趣") >= 0 ||
+      low.indexOf("not interested") >= 0 ||
+      low.indexOf("no interest") >= 0
     );
     const unsellableText = Boolean(
+      noInterestText ||
       compact.indexOf("無法") >= 0 ||
       compact.indexOf("不接受") >= 0 ||
       compact.indexOf("不收購") >= 0 ||
@@ -1761,16 +1776,33 @@
       low.indexOf("too big") >= 0 ||
       low.indexOf("cannot sell") >= 0
     );
+    const hasInterest = Boolean(!unsellableText && compact.indexOf("有興趣") >= 0);
+
+    const hasSellVal = Boolean(compact.indexOf("出售價值") >= 0 || low.indexOf("sell value") >= 0);
+    const hasRegFee = Boolean(compact.indexOf("註冊費") >= 0 || low.indexOf("registration") >= 0);
+    const hasDetailBody = Boolean(
+      compact.indexOf("提供載具維修") >= 0 ||
+      hasInterest ||
+      noInterestText ||
+      compact.indexOf("收購並登記") >= 0
+    );
+    const ownText = Boolean(
+      compact.indexOf("已登記") >= 0 ||
+      compact.indexOf("個人載具") >= 0 ||
+      compact.indexOf("你的載具") >= 0 ||
+      low.indexOf("personal vehicle") >= 0
+    );
     const hasCard = Boolean(hasDetailBody || hasSellVal || hasRegFee || ownText || unsellableText);
     if (!hasCard) return empty;
     const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && (hasDetailBody || lines.length >= 4)));
-    // Pit Stop 92 (#876): Require full detail card (`提供載具維修` with `>= 6` lines and NO `出售價值`)
-    // OR explicit `無法`/`不接受`/`不收購` text — NEVER abort on the branch name list!
+    // Pit Stop 92 (#876) + Pit Stop 94 (#883): Any explicit negative/unsellable text (`沒有興趣`/`沒興趣`/`無興趣`/
+    // `不感興趣`/`無法`/`不接受`/`不收購`) OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
     const missingSellValOnFullDetailCard = Boolean(!hasSellVal && compact.indexOf("提供載具維修") >= 0 && lines.length >= 6);
     const abortUnsellable = Boolean(!abortOwnCar && (unsellableText || missingSellValOnFullDetailCard));
     const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable);
     return {
       hasCard: true,
+      hasInterest: hasInterest,
       abortOwnCar: abortOwnCar,
       abortUnsellable: abortUnsellable,
       confirmedStolenSedan: confirmedStolenSedan,

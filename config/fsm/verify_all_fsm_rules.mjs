@@ -12409,6 +12409,108 @@ test("Pit Stop 93 Addendum (#880 E93 Albany V-STR Anti-Theft Autopilot Trap Car)
   assert.equal(optTrapRes && optTrapRes.reason, "anti_theft_trap_escaped");
 });
 
+test("Pit Stop 94 (v95-pit94 — 1/3 E94 c01 '對HVY 堆高機沒有興趣' Substring Guard): negative phrases (沒有興趣/沒興趣/無興趣/不感興趣/無法/不接受/不收購) checked STRICTLY FIRST -> abortUnsellable=true & hasInterest=false, while genuine stolen sedan detail card STILL confirms!", () => {
+  const host = createHost();
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  // Exact E94 c01 forklift map card OCR:
+  const forkCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "對HVY 堆高機沒有興趣", "能提供載具維修與重新噴漆"],
+  });
+  assert.equal(forkCard.hasCard, true, "must recognize detail card");
+  assert.equal(forkCard.abortUnsellable, true, "'對HVY 堆高機沒有興趣' MUST set abortUnsellable=true!");
+  assert.equal(forkCard.hasInterest, false, "'沒有興趣' MUST NEVER match '有興趣' (hasInterest must be false)!");
+  assert.equal(forkCard.confirmedStolenSedan, false);
+
+  for (const negPhrase of ["對此載具沒興趣", "店家對此車無興趣", "不感興趣", "不接受此載具", "不收購重型機具", "無法提供服務"]) {
+    const r = C.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店", negPhrase] });
+    assert.equal(r.abortUnsellable, true, `negative phrase '${negPhrase}' must set abortUnsellable=true`);
+    assert.equal(r.hasInterest, false, `negative phrase '${negPhrase}' must force hasInterest=false`);
+  }
+
+  // Genuine stolen sedan card still works identically:
+  const goodSedan = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "$ 對威皮低調強者有興趣", "能提供載具維修與重新噴漆", "出售價值", "註冊費", "$1,360", "$4,750"],
+  });
+  assert.equal(goodSedan.hasInterest, true, "genuine positive '有興趣' must remain true");
+  assert.equal(goodSedan.abortUnsellable, false);
+  assert.equal(goodSedan.confirmedStolenSedan, true);
+});
+
+test("Pit Stop 94 (v95-pit94 — 2/3 Forklift '移動貨叉' & Bulldozer '移動機械手臂' Instant Bailout): opt_a_toggle_shield immediately bails out with reason='own_car_or_nonsedan_bailout' & 0 K6 masked inputs!", () => {
+  for (const ocrLines of [["使用 L 移動貨叉"], ["使用 L 移動機械手臂"]]) {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+    let res = null;
+    for (let i = 0; i < 10; i++) {
+      const step = h.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 2.0, minimapDiff: 2.5,
+        v3LiveOCRSample: ocrLines,
+      }));
+      assert.equal(step.flags.lastMaskedInputs.length, 0);
+      if (step.done) { res = step.result; break; }
+    }
+    assert.equal(res && res.reason, "own_car_or_nonsedan_bailout", `OCR ${JSON.stringify(ocrLines)} must immediately trigger own_car_or_nonsedan_bailout!`);
+    assert.equal(res && res.unsellableCommercial, true);
+  }
+});
+
+test("Pit Stop 94 (v95-pit94 — 3/3 Top-Down Floor-Stare Horizon Recovery): on_foot Math.max(...D)<0.42 OR live e94_end_frame overhead head spike (uL>=0.58,uR>=0.58,uC<=0.28,vehFrac=0,maxRoad9<0.15) for >=1.5s pitches camera UP (ry=-0.80 for 1.2s, pos:relevel_nadir_camera_up, 0 K6 masks) & honors 4.0s cooldown!", () => {
+  // (a) Uniform close-ground depth (`Math.max(...D) < 0.42`) -> 2 pulses across 9.8s with 4.0s cooldown!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let relevelTicks = 0;
+  let firstRelevelTick = -1;
+  let secondRelevelTick = -1;
+  let prevWasRelevel = false;
+  for (let i = 0; i < 110; i++) {
+    const step = h.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 1.5,
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      upperHoodLCR: [0.36, 0.38, 0.36],
+      corridorDepth9: [0.36, 0.37, 0.38, 0.39, 0.40, 0.39, 0.38, 0.37, 0.36],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `tick ${i}: must have 0 K6 masked inputs, got ${JSON.stringify(step.flags.lastMaskedInputs)}`);
+    const isRel = step.action.tag === "pos:relevel_nadir_camera_up";
+    if (isRel) {
+      assert.equal(step.action.ry, -0.80, "must pitch camera UP with ry=-0.80");
+      assert.equal(step.action.stage, "qte_lockpick");
+      relevelTicks++;
+      if (firstRelevelTick < 0) firstRelevelTick = i;
+      else if (!prevWasRelevel && secondRelevelTick < 0) secondRelevelTick = i;
+    }
+    prevWasRelevel = isRel;
+  }
+  assert.ok(firstRelevelTick >= 14 && firstRelevelTick <= 16, `expected first nadir relevel at ~1.5s (tick 14..16), got ${firstRelevelTick}`);
+  assert.ok(relevelTicks >= 24, `expected ~1.2s (12 ticks) x 2 pulses across 9.8s, got ${relevelTicks}`);
+  assert.ok(secondRelevelTick >= firstRelevelTick + 12 + 40 + 14, `must honor 4.0s cooldown + 1.5s re-accumulate before pulse #2 (first=${firstRelevelTick}, second=${secondRelevelTick})`);
+
+  // (b) Exact LIVE `e94_end_frame.png` overhead top-down camera signature (`uH=[0.806,0.190,0.820], D9[3]=0.044, vehFrac=0, maxRoad9=0.102`):
+  const hLive = createHost({ matcher: () => 0.0 });
+  hLive.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  let liveRelTicks = 0;
+  for (let i = 0; i < 35; i++) {
+    const step = hLive.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 0.5,
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      upperHoodLCR: [0.806, 0.190, 0.820],
+      corridorDepth9: [0.845, 0.825, 0.802, 0.044, 0.857, 0.864, 0.838, 0.822, 0.809],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.036, 0.102, 0.066, 0.016, 0.0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:relevel_nadir_camera_up" && step.action.ry === -0.80) liveRelTicks++;
+  }
+  assert.ok(liveRelTicks >= 12, `exact live e94_end_frame overhead floor stare MUST trigger 1.2s ry=-0.80 pitch-up, got ${liveRelTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

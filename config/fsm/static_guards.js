@@ -159,7 +159,8 @@
       }
       if (
         cleanTag.indexOf("lockpick_") === 0 ||
-        cleanTag.indexOf("qte_lockpick") >= 0
+        cleanTag.indexOf("qte_lockpick") >= 0 ||
+        cleanTag === "relevel_nadir_camera_up"
       ) {
         return "qte_lockpick";
       }
