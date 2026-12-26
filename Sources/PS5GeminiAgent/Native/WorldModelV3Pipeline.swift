@@ -3829,9 +3829,22 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let allowPostArrivalUnringed: Bool = lock.withLock {
             lastRingedDestAtTs > 0 && (nowTs - lastRingedDestAtTs) <= 45.0
         }
+        // Stage-5.6.6: When on-foot / swimming / non-vehicle, PS5 Left Stick (lx, ly) is 100% camera-relative
+        // (minimap rotates with camera so camera-forward = minimap UP 0°), so scan minimapGeo in camera-up frame!
+        let preGeoCameraUp: Bool = {
+            let logits = Self.readFloat16Array1D(visOut.featureValue(for: "game_state_logits")?.multiArrayValue, count: 13)
+            if logits.count >= 6 {
+                let pVeh = Self.sigmoid(logits[3])
+                let pFoot = Self.sigmoid(logits[4])
+                let pWater = Self.sigmoid(logits[5])
+                return !(pVeh >= 0.50 && pVeh > pFoot && pVeh > pWater)
+            }
+            return latestOutput.s1.state != .inVehicle
+        }()
         let minimapNav = Self.scanMinimapNavigation(
             pixelBuffer,
-            allowPostArrivalUnringedPayNSpray: allowPostArrivalUnringed
+            allowPostArrivalUnringedPayNSpray: allowPostArrivalUnringed,
+            minimapGeoCameraUp: preGeoCameraUp
         )
         if minimapNav.route.destInMinimap && !minimapNav.destFromPostArrivalUnringed {
             lock.withLock { lastRingedDestAtTs = nowTs }
@@ -4224,9 +4237,20 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let allowShadowUnringed: Bool = lock.withLock {
             lastRingedDestAtTs > 0 && (nowTs - lastRingedDestAtTs) <= 45.0
         }
+        let preShadowGeoCameraUp: Bool = {
+            let logits = Self.readFloat16Array1D(visOut.featureValue(for: "game_state_logits")?.multiArrayValue, count: 13)
+            if logits.count >= 6 {
+                let pVeh = Self.sigmoid(logits[3])
+                let pFoot = Self.sigmoid(logits[4])
+                let pWater = Self.sigmoid(logits[5])
+                return !(pVeh >= 0.50 && pVeh > pFoot && pVeh > pWater)
+            }
+            return latestOutput.s1.state != .inVehicle
+        }()
         let shadowMinimapNav = Self.scanMinimapNavigation(
             pixelBuffer,
-            allowPostArrivalUnringedPayNSpray: allowShadowUnringed
+            allowPostArrivalUnringedPayNSpray: allowShadowUnringed,
+            minimapGeoCameraUp: preShadowGeoCameraUp
         )
         if shadowMinimapNav.route.destInMinimap && !shadowMinimapNav.destFromPostArrivalUnringed {
             lock.withLock { lastRingedDestAtTs = nowTs }
@@ -5629,7 +5653,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     ///    behind-arrow routes (`gpsBehindVehicle` / `gpsUturnNeeded -> ±0.95` strong U-turn steer).
     public static func scanMinimapNavigation(
         _ pixelBuffer: CVPixelBuffer?,
-        allowPostArrivalUnringedPayNSpray: Bool = false
+        allowPostArrivalUnringedPayNSpray: Bool = false,
+        minimapGeoCameraUp: Bool = false
     ) -> V3MinimapNavSnapshot {
         guard let pb = pixelBuffer else { return .empty }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -6618,9 +6643,13 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             rbVals.reserveCapacity(nRays * radii.count)
             lumVals.reserveCapacity(nRays * radii.count)
 
+            // Stage-5.6.6: When on-foot (`minimapGeoCameraUp == true`), use camera-up (`0°`) instead of Jason's
+            // sideways body chevron (`refArrowAll`) so `waterAhead/Left/Right` & `landBearing` match PS5 camera-space Left Stick 1:1!
+            let geoRefHeading = minimapGeoCameraUp ? 0.0 : refArrowAll
+
             for ri in 0..<nRays {
                 let relDeg = -180.0 + (Double(ri) + 0.5) * (360.0 / Double(nRays))
-                let absDeg = refArrowAll + relDeg
+                let absDeg = geoRefHeading + relDeg
                 let absRad = absDeg * Double.pi / 180.0
                 let uxAbs = sin(absRad)
                 let uyAbs = -cos(absRad)

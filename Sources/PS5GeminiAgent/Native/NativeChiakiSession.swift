@@ -1996,21 +1996,32 @@ public final class NativePS5StudioModel: ObservableObject {
                     let isShopOrMapSkillNow = activeStackForOCR.contains("sell_car_menu") || activeStackForOCR.contains("set_paynspray_waypoint")
                     let isMenuForOCR = (cachedOut.s1.state == .menu)
                     let isMapForOCR = (cachedOut.s1.state == .map)
-                    let shouldRunEventOCR = !v3ContinuousOCREnabled && (nearDestOCRWindow || isMenuForOCR || isMapForOCR || isShopOrMapSkillNow)
+                    // Stage-5.6.6: When stationary in_vehicle (incl. passenger seat `換座位 ⇨` / `觀看 R3`, immune to 1★ minimapDiff spikes via flowMagMean!),
+                    // run GPU/ANE bottom-right-only ROI OCR so `v115` detects `換座位` immediately with 0% open-cruise overhead!
+                    let inVehicleContextForOCR = (cachedOut.s1.state == .inVehicle)
+                        || activeStackForOCR.contains("opt_a_toggle_shield")
+                        || activeStackForOCR.contains("evade_police")
+                    let isStationaryVehicleForOCR = inVehicleContextForOCR
+                        && (cachedOut.flowMagMean < 0.025 || (cachedOut.egoSpeed < 0.12 && cachedOut.s1.motionEma < 1.2))
+                    let fullEventOCRTrigger = nearDestOCRWindow || isMenuForOCR || isMapForOCR || isShopOrMapSkillNow
+                    let shouldRunEventOCR = !v3ContinuousOCREnabled && (fullEventOCRTrigger || isStationaryVehicleForOCR)
                     if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= 0.60, let pbForOCR = pbNow {
                         v3EventOCRInFlight = true
                         v3EventOCRLastStartTs = nowTs
-                        // Stage-5.6.1 / 5.6.4b: GTA VI pause map often classifies as s1 == .menu while left legend is open -> trigger map-card OCR whenever set_paynspray_waypoint / navigate_menu_atlas / .map is active!
-                        // Stage-5.6.4b: Always include bottom-left shop row desc (`出售載具賺錢`/`可出售`/`更換車牌`) & bottom-right payout toast (`已元交您 $2,230`) when menu/map/near-PayNSpray/shop-skill!
+                        // Stage-5.6.1 / 5.6.4b / 5.6.6: GTA VI pause map often classifies as s1 == .menu while left legend is open -> trigger map-card OCR whenever set_paynspray_waypoint / navigate_menu_atlas / .map is active!
+                        // Stage-5.6.4b: Always include bottom-left shop row desc (`出售載具賺錢`/`可出售`/`更換車牌`) & bottom-right payout/prompt (`已元交您 $2,230`, `換座位`, `觀看`) when menu/map/near-PayNSpray/shop-skill!
+                        // Stage-5.6.6: When triggered solely by stationary in_vehicle, scan ONLY the tight bottom-right ROI (`換座位` / `觀看`).
                         let scanMapCardNow = isMapForOCR || activeStackForOCR.contains("set_paynspray_waypoint") || activeStackForOCR.contains("navigate_menu_atlas")
-                        let scanShopPayoutNow = isMenuForOCR || isMapForOCR || nearDestOCRWindow || isShopOrMapSkillNow
+                        let scanShopPayoutNow = fullEventOCRTrigger || isStationaryVehicleForOCR
+                        let scanBottomRightOnlyNow = (!fullEventOCRTrigger) && isStationaryVehicleForOCR
                         Task { @MainActor [weak self] in
                             let t0 = CFAbsoluteTimeGetCurrent()
                             let lines = await Task.detached(priority: .utility) {
                                 Self.runV3EventGatedROIOCR(
                                     pixelBuffer: pbForOCR,
                                     includeMapCard: scanMapCardNow,
-                                    includeShopAndPayout: scanShopPayoutNow
+                                    includeShopAndPayout: scanShopPayoutNow,
+                                    bottomRightOnly: scanBottomRightOnlyNow
                                 )
                             }.value
                             let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -2939,17 +2950,19 @@ public final class NativePS5StudioModel: ObservableObject {
         return (lines, classifyV3OCRQTEType(from: lines))
     }
 
-    /// Stage-5.6 / 5.6.1 / 5.6.4b Event-Gated ROI-only GPU/ANE-Offloaded Vision OCR (`usesCPUOnly = false`, `0%` idle CPU during open cruising).
+    /// Stage-5.6 / 5.6.1 / 5.6.4b / 5.6.6 Event-Gated ROI-only GPU/ANE-Offloaded Vision OCR (`usesCPUOnly = false`, `0%` idle CPU during open cruising).
     /// Scans ONLY targeted ROIs (Vision bottom-up normalized coordinates):
-    ///   1) Optional right-center Pay 'n' Spray map card FIRST when `includeMapCard == true`
-    ///      (`x:[0.49..0.94], y:[0.25..0.72]` -> `給點顏色噴漆店`, `出售價值`, `註冊費`)
-    ///   2) Top-left help toast + left Pay 'n' Spray shop menu column (`x:[0.00..0.44], y:[0.35..1.00]`)
-    ///   3) Optional bottom-left shop row description (`x:[0.00..0.38], y:[0.01..0.25]` -> `出售載具賺錢`, `可出售`, `更換車牌...`, `修復引擎...`)
-    ///      + bottom-right payout toast (`x:[0.74..0.99], y:[0.01..0.17]` -> `給點顏色噴漆店`, `已元交您 $2,230`) when `includeShopAndPayout == true`.
+    ///   - When `bottomRightOnly == true` (stationary `in_vehicle` passenger-seat check): scans ONLY bottom-right prompt ROI
+    ///     (`x:[0.74..1.00], y:[0.005..0.185]` -> `換座位 ⇨`, `觀看 R3`, `給點顏色噴漆店`, `已元交您 $2,230`).
+    ///   - Otherwise:
+    ///     1) Optional right-center Pay 'n' Spray map card FIRST when `includeMapCard == true` (`x:[0.49..0.94], y:[0.25..0.72]`)
+    ///     2) Top-left help toast + left Pay 'n' Spray shop menu column (`x:[0.00..0.44], y:[0.35..1.00]`)
+    ///     3) Optional bottom-left shop row description (`x:[0.00..0.38], y:[0.01..0.25]`) + bottom-right prompt/payout (`x:[0.74..1.00], y:[0.005..0.185]`).
     public nonisolated static func runV3EventGatedROIOCR(
         pixelBuffer: CVPixelBuffer?,
         includeMapCard: Bool = false,
-        includeShopAndPayout: Bool = true
+        includeShopAndPayout: Bool = true,
+        bottomRightOnly: Bool = false
     ) -> [String] {
         guard let pb = pixelBuffer else { return [] }
         let makeReq: (CGRect) -> VNRecognizeTextRequest = { roi in
@@ -2964,16 +2977,21 @@ public final class NativePS5StudioModel: ObservableObject {
             return req
         }
         var reqs: [VNRecognizeTextRequest] = []
-        if includeMapCard {
-            // Put right-center Pay 'n' Spray popup card FIRST so 出售價值 & 註冊費 always appear at front of v3LiveOCRSample!
-            reqs.append(makeReq(CGRect(x: 0.49, y: 0.25, width: 0.45, height: 0.47)))
-        }
-        reqs.append(makeReq(CGRect(x: 0.00, y: 0.35, width: 0.44, height: 0.65)))
-        if includeShopAndPayout {
-            // Stage-5.6.4b: Bottom-left shop row description (`出售載具賺錢` / `可出售` / `更換車牌...`)
-            reqs.append(makeReq(CGRect(x: 0.00, y: 0.01, width: 0.38, height: 0.24)))
-            // Stage-5.6.4b: Bottom-right Pay 'n' Spray payout toast (`給點顏色噴漆店` / `已元交您 $2,230`)
-            reqs.append(makeReq(CGRect(x: 0.74, y: 0.01, width: 0.25, height: 0.16)))
+        if bottomRightOnly {
+            // Stage-5.6.6: Tight bottom-right prompt ROI (`換座位 ⇨` / `觀看 R3` / payout toast) for stationary in_vehicle!
+            reqs.append(makeReq(CGRect(x: 0.74, y: 0.005, width: 0.26, height: 0.18)))
+        } else {
+            if includeMapCard {
+                // Put right-center Pay 'n' Spray popup card FIRST so 出售價值 & 註冊費 always appear at front of v3LiveOCRSample!
+                reqs.append(makeReq(CGRect(x: 0.49, y: 0.25, width: 0.45, height: 0.47)))
+            }
+            reqs.append(makeReq(CGRect(x: 0.00, y: 0.35, width: 0.44, height: 0.65)))
+            if includeShopAndPayout {
+                // Stage-5.6.4b: Bottom-left shop row description (`出售載具賺錢` / `可出售` / `更換車牌...`)
+                reqs.append(makeReq(CGRect(x: 0.00, y: 0.01, width: 0.38, height: 0.24)))
+                // Stage-5.6.4b / 5.6.6: Bottom-right Pay 'n' Spray payout toast & passenger-seat prompt (`已元交您 $2,230`, `換座位`, `觀看`)
+                reqs.append(makeReq(CGRect(x: 0.74, y: 0.005, width: 0.26, height: 0.18)))
+            }
         }
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
         try? handler.perform(reqs)

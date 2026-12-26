@@ -3224,6 +3224,84 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertTrue((obsSchema?["audio"] ?? "").contains("tireScreech"))
         XCTAssertTrue((obsSchema?["audio"] ?? "").contains("crashImpact"))
     }
+
+    func testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR() throws {
+        // 1) Stage-5.6.6 On-Foot Camera-Up `0°` minimapGeo proof (E123 c01 sideways body-arrow seawall bug!):
+        //    Canal water strictly on camera-LEFT (x < 170), dry promenade strictly on camera-RIGHT (x >= 170).
+        //    Rotate Jason's body chevron across 0°, -90° (facing canal), -120° (SW), and +90° (facing road):
+        //    With `minimapGeoCameraUp: true`, EVERY body angle MUST keep `waterLeft >= 0.80`, `waterRight <= 0.15`,
+        //    and `landBearing > +0.50` (camera-RIGHT toward dry land — NEVER inverted off the seawall!).
+        let w = 1280, h = 720
+        let waterR: UInt8 = 68, waterG: UInt8 = 128, waterB: UInt8 = 148
+        let roadR: UInt8 = 166, roadG: UInt8 = 166, roadB: UInt8 = 168
+        func paintArrow(_ pb: CVPixelBuffer, headingDeg: Double) {
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+            let cx = 160.0, cy = 668.0
+            let rad = headingDeg * Double.pi / 180.0
+            let fwdX = sin(rad), fwdY = -cos(rad)
+            let sideX = cos(rad), sideY = sin(rad)
+            for py in 652...684 {
+                for px in 144...176 {
+                    let dx = Double(px) - cx, dy = Double(py) - cy
+                    let r2 = dx * dx + dy * dy
+                    guard r2 <= 13.0 * 13.0 else { continue }
+                    let uF = dx * fwdX + dy * fwdY
+                    let uS = abs(dx * sideX + dy * sideY)
+                    let inTri = (uF >= -5.0 && uF <= 8.5 && uS <= max(0.0, (8.5 - uF) * 0.48))
+                    let lum: UInt8 = inTri ? 245 : 18
+                    let off = py * bpr + px * 4
+                    ptr[off] = lum; ptr[off + 1] = lum; ptr[off + 2] = lum; ptr[off + 3] = 255
+                }
+            }
+        }
+
+        for bodyDeg in [0.0, -90.0, -120.0, 90.0] {
+            let pb = try makeBGRAPixelBuffer(width: w, height: h)
+            paintBGRARect(pb, x0: 20, y0: 540, x1: 170, y1: 710, r: waterR, g: waterG, b: waterB)
+            paintBGRARect(pb, x0: 170, y0: 540, x1: 300, y1: 710, r: roadR, g: roadG, b: roadB)
+            paintArrow(pb, headingDeg: bodyDeg)
+
+            let camUpGeo = WorldModelV3Pipeline.scanMinimapNavigation(pb, minimapGeoCameraUp: true).minimapGeo
+            print("[Stage5.6.6 OnFootCamUp] bodyDeg=\(Int(bodyDeg)) wL=\(String(format: "%.2f", camUpGeo.waterLeft)) wR=\(String(format: "%.2f", camUpGeo.waterRight)) brg=\(String(format: "%+.2f", camUpGeo.landBearing)) conf=\(String(format: "%.2f", camUpGeo.landConf))")
+            XCTAssertGreaterThanOrEqual(camUpGeo.landConf, 0.70)
+            XCTAssertGreaterThanOrEqual(camUpGeo.waterLeft, 0.80, "On-foot camera-up bodyDeg=\(bodyDeg) must keep canal on camera-LEFT (>=0.80), got \(camUpGeo.waterLeft)")
+            XCTAssertLessThanOrEqual(camUpGeo.waterRight, 0.15, "On-foot camera-up bodyDeg=\(bodyDeg) must keep promenade on camera-RIGHT (<=0.15), got \(camUpGeo.waterRight)")
+            XCTAssertGreaterThan(camUpGeo.landBearing, 0.50, "On-foot camera-up bodyDeg=\(bodyDeg) must steer camera-RIGHT (>+0.50), got \(camUpGeo.landBearing)")
+        }
+
+        // Verify in-vehicle (`minimapGeoCameraUp: false`) STILL honors vehicle heading rotation:
+        // bodyDeg = -90° facing WEST into canal -> waterAhead >= 0.80 (different from camera-up!)
+        let vehPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(vehPB, x0: 20, y0: 540, x1: 170, y1: 710, r: waterR, g: waterG, b: waterB)
+        paintBGRARect(vehPB, x0: 170, y0: 540, x1: 300, y1: 710, r: roadR, g: roadG, b: roadB)
+        paintArrow(vehPB, headingDeg: -90.0)
+        let vehGeo = WorldModelV3Pipeline.scanMinimapNavigation(vehPB, minimapGeoCameraUp: false).minimapGeo
+        XCTAssertGreaterThanOrEqual(vehGeo.waterAhead, 0.80, "In-vehicle mode must preserve vehicle-heading waterAhead when pointing into canal")
+
+        // 2) Stage-5.6.6 Real E122 Passenger-Seat GPU/ANE Bottom-Right-Only ROI OCR (`換座位 ⇨`)
+        if let seatPB = loadPNGAsBGRAPixelBuffer(path: "/tmp/e122_passenger_seat_720p.png") {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let lines = NativePS5StudioModel.runV3EventGatedROIOCR(
+                pixelBuffer: seatPB,
+                includeMapCard: false,
+                includeShopAndPayout: true,
+                bottomRightOnly: true
+            )
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let joined = lines.joined(separator: " | ")
+            print("[Stage5.6.6 GPU BottomRight OCR PassengerSeat] \(String(format: "%.1f", ms))ms (\(lines.count) lines): \(joined)")
+            XCTAssertTrue(joined.contains("換座位") || joined.contains("座位"), "Bottom-right stationary vehicle ROI must read 換座位 from real E122 frame, got: \(joined)")
+        }
+
+        // 3) /help/fsm?format=json schema check
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertTrue((obsSchema?["minimapGeo"] ?? "").contains("camera-up"))
+        XCTAssertTrue((obsSchema?["v3LiveOCRSample"] ?? "").contains("換座位"))
+    }
 }
 
 #if !canImport(XCTest)
@@ -3380,6 +3458,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage565AudioEventAnalyzerDetectorsAndZeroSilenceFP() throws {
         try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP()
     }
+
+    @Test func stage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR() throws {
+        try CorridorFusionSensorTests().testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -3498,6 +3580,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP", {
             try CorridorFusionSensorTests().testStage565AudioEventAnalyzerDetectorsAndZeroSilenceFP()
+        }),
+        ("CorridorFusionSensorTests.testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR", {
+            try CorridorFusionSensorTests().testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
