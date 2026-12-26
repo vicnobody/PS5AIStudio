@@ -1722,12 +1722,28 @@
         (Number(ev.egoYellowFrac) || 0) >= 0.18
       ))
     );
+    const egoRedFracNum = hasRedFracEv ? Number(ev.egoRedFrac) : null;
+    const redEvidenceForPersonalCar = Boolean(
+      ownRedSuv ||
+      (ev && ev.egoOwnRedSuvRisk === true) ||
+      (egoRedFracNum !== null && egoRedFracNum >= 0.12)
+    );
+    const isConfirmedNonRedSedan = Boolean(
+      egoRedFracNum !== null &&
+      egoRedFracNum < 0.12 &&
+      !ownRedSuv &&
+      !(ev && ev.egoOwnRedSuvRisk === true) &&
+      !unsellableCommercial
+    );
     return {
       hasField: true,
       ownRedSuv: ownRedSuv,
       unsellableCommercial: unsellableCommercial,
       trailerDetachPrompt: trailerDetachPrompt,
       heavyWorkPrompt: heavyWorkPrompt,
+      egoRedFrac: egoRedFracNum,
+      redEvidenceForPersonalCar: redEvidenceForPersonalCar,
+      isConfirmedNonRedSedan: isConfirmedNonRedSedan,
     };
   }
 

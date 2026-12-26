@@ -454,6 +454,7 @@
     let boatMinimapGeoSec = 0;
     // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2): Instant 0.5s in-seat own-Red-SUV & non-sedan bailout!
     let ownOrNonSedanEgoSec = 0;
+    let sustainedOnFootSec = 0;
     let personalCarNearOnFootSec = Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) > 0 ? 3.0 : 0.0;
     let personalCarVanishedOnBoard = false;
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
@@ -2119,29 +2120,37 @@
         };
       }
 
-      // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2):
-      // Track cyan-green personal car minimap icon transition (`on_foot <0.35 -> in_vehicle vanished`)
-      // AND Stage-5.6.1 `obs.traffic.egoVehicle` (`egoOwnRedSuvRisk || egoTallBoxy || egoYellowHeavy`)!
-      // If we sat in our OWN registered Red SUV OR an unsellable commercial truck/bus/bulldozer for >= 0.50s,
-      // IMMEDIATELY return `reason: "own_car_or_nonsedan_bailout"` -> `△` exit + 4.0s street walkaway!
+      // Pit Stop 90 (#865/#867/#868) + Pit Stop 96 (#890 E96 c03/c06 Blue Ocelot & Dark Sedan False-Bailout Fix!):
+      // Gate the `personalCarVisible` `true -> false` drop bailout so it ONLY fires when:
+      //  (a) `egoRedFrac >= 0.12 || egoOwnRedSuvRisk === true` (actually a red vehicle — NEVER eject a blue/black/silver/white sedan!), AND
+      //  (b) `personalCarNearOnFootSec` was armed during a genuine sustained `on_foot` period (`>= 2.0s` `on_foot`, NOT a `0.5s` `s1` flicker mid-drive!).
+      // Immediately clear stale `__PERSONAL_CAR_NEAR_TICKS__` once seated in a confirmed non-red sedan!
       const pcDriveNow = (C && typeof C.readPersonalCarMinimap === "function") ? C.readPersonalCarMinimap(obs) : null;
       const egoClsNow = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
       if (obs.s1 === "on_foot") {
-        if (pcDriveNow && pcDriveNow.visible && pcDriveNow.distNorm < 0.35) {
+        sustainedOnFootSec += dt;
+        if (sustainedOnFootSec >= 2.0 && pcDriveNow && pcDriveNow.visible && pcDriveNow.distNorm < 0.35) {
           personalCarNearOnFootSec = 3.0;
         } else if (personalCarNearOnFootSec > 0) {
           personalCarNearOnFootSec = Math.max(0, personalCarNearOnFootSec - dt);
         }
         personalCarVanishedOnBoard = false;
       } else if (obs.s1 === "in_vehicle") {
-        if (personalCarNearOnFootSec > 0 && pcDriveNow && pcDriveNow.hasField) {
-          if (!pcDriveNow.visible) {
+        sustainedOnFootSec = 0;
+        if (egoClsNow && egoClsNow.isConfirmedNonRedSedan) {
+          personalCarNearOnFootSec = 0;
+          personalCarVanishedOnBoard = false;
+          globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
+        } else if (personalCarNearOnFootSec > 0 && pcDriveNow && pcDriveNow.hasField) {
+          if (!pcDriveNow.visible && egoClsNow && egoClsNow.redEvidenceForPersonalCar) {
             personalCarVanishedOnBoard = true;
           } else {
             personalCarNearOnFootSec = 0;
             personalCarVanishedOnBoard = false;
           }
         }
+      } else {
+        sustainedOnFootSec = 0;
       }
       const ownOrNonSedanNow = Boolean(
         !allDrivingOff &&

@@ -3335,6 +3335,15 @@
             }
             let ocWalk = 0;
             while (ocWalk < 4.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              // Pit Stop 96 (#890 E96 c06): Clear walkaway immediately if seated & running in a new confirmed non-red sedan!
+              if (ocWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
+                const C_wk = globalThis.__FSM_DRIVING_CORE__;
+                const clsWk = (C_wk && typeof C_wk.inspectEgoVehicleClass === "function") ? C_wk.inspectEgoVehicleClass(ctx.obs) : null;
+                if (clsWk && clsWk.isConfirmedNonRedSedan) {
+                  globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
+                  break;
+                }
+              }
               cycleYielded = true;
               yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
               ocWalk += stepDt(ctx.obs);

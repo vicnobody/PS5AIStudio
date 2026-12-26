@@ -12571,6 +12571,73 @@ test("Pit Stop 95 (v96-pit95 — 2/2 Shake 1★ FIRST -> Instant 0★ Final Gara
   assert.equal(sClear.action.tag, "pos:final_garage_homing", "once 0★ clears, opt_a_toggle_shield MUST immediately home straight into the open garage bay!");
 });
 
+test("Pit Stop 96 (v97-pit96 — 1/2 E96 c03 Blue Ocelot Sedan Protection vs Genuine Red SUV Bailout): (a) 0.5s s1=on_foot flicker + personalCarVisible drop + stale __PERSONAL_CAR_NEAR_TICKS__ NEVER ejects blue/dark sedan (egoRedFrac=0.001 < 0.12), (b) genuine Red SUV (egoRedFrac=0.30, >=2.0s on_foot near personalCarVisible<0.35 -> in_vehicle drop) STILL bails out in 0.5s!", () => {
+  // (a) Exact E96 c03 blue Ocelot sports sedan (`egoRedFrac=0.001`) with mid-drive 0.5s on_foot flicker & stale near-ticks:
+  const hBlue = createHost({ matcher: () => 0.0 });
+  hBlue.sandbox.__PERSONAL_CAR_NEAR_TICKS__ = 30;
+  hBlue.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+  let blueRes = null;
+  for (let i = 0; i < 35; i++) {
+    const flickerFoot = i >= 5 && i < 10; // 0.5s mid-drive s1 flicker!
+    const step = hBlue.tick(makeObs({
+      dt: 0.10,
+      s1: flickerFoot ? "on_foot" : "in_vehicle",
+      engineRunning: true,
+      motion: 6.0,
+      minimapDiff: 7.0,
+      route: { active: true, personalCarVisible: flickerFoot, personalCarDistNorm: flickerFoot ? 0.22 : 1.0, personalCarBearing: 0.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.48, egoVehicle: { egoRedFrac: 0.001, egoHeightFrac: 0.39, egoTopY: 0.55, egoTallBoxy: false, egoYellowHeavy: false, egoOwnRedSuvRisk: false } },
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.done) { blueRes = step.result; break; }
+  }
+  assert.equal(blueRes && blueRes.reason, "slice_complete", `blue Ocelot sedan (egoRedFrac=0.001) MUST NEVER bail out on personalCarVisible flicker! got ${JSON.stringify(blueRes)}`);
+  assert.equal(hBlue.sandbox.__PERSONAL_CAR_NEAR_TICKS__, 0, "confirmed non-red sedan must clear stale __PERSONAL_CAR_NEAR_TICKS__!");
+
+  // (b) Genuine Red SUV (`egoRedFrac=0.30`) after sustained >=2.0s on_foot near personalCarVisible<0.35 -> in_vehicle drop:
+  const hRed = createHost({ matcher: () => 0.0 });
+  hRed.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true });
+  let redRes = null;
+  for (let i = 0; i < 40; i++) {
+    const onFootNear = i < 23; // 2.3s sustained on_foot next to own Red SUV!
+    const step = hRed.tick(makeObs({
+      dt: 0.10,
+      s1: onFootNear ? "on_foot" : "in_vehicle",
+      engineRunning: !onFootNear,
+      motion: 2.0,
+      minimapDiff: 1.5,
+      route: { active: true, personalCarVisible: onFootNear, personalCarDistNorm: onFootNear ? 0.18 : 1.0, personalCarBearing: 0.0 },
+      traffic: { egoCarVisible: !onFootNear, egoCarCoverage: 0.48, egoVehicle: { egoRedFrac: 0.30, egoHeightFrac: 0.42, egoTopY: 0.48, egoTallBoxy: false, egoYellowHeavy: false, egoOwnRedSuvRisk: false } },
+    }));
+    if (step.done) { redRes = step.result; break; }
+  }
+  assert.equal(redRes && redRes.reason, "own_car_or_nonsedan_bailout", `genuine Red SUV (egoRedFrac=0.30) after >=2.0s sustained on_foot personalCar drop MUST bail out in 0.5s! got ${JSON.stringify(redRes)}`);
+  assert.equal(redRes && redRes.ownCarProtected, true);
+});
+
+test("Pit Stop 96 (v97-pit96 — 2/2 E96 c06 Dark Sedan Stale Walkaway Abort): if own_car_or_nonsedan_walkaway is active while Jason is already seated & running in a confirmed non-red sedan (egoRedFrac=0.02), breaks out immediately instead of burning 4.0s!", () => {
+  const hWk = createHost({ matcher: () => 0.0 });
+  hWk.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.4, l2: 0, buttons: [], stage: "driving", tag: "pos:mock_bail" };
+    return { ok: true, reason: "own_car_or_nonsedan_bailout", ownCarProtected: true, elapsed: 0.5 };
+  });
+  hWk.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 1 });
+  let walkTicks = 0;
+  for (let i = 0; i < 45; i++) {
+    const step = hWk.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: 3.0,
+      minimapDiff: 4.0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.50, egoVehicle: { egoRedFrac: 0.02, egoHeightFrac: 0.40, egoTopY: 0.54, egoTallBoxy: false, egoYellowHeavy: false, egoOwnRedSuvRisk: false } },
+    }));
+    if (step.done) break;
+    if (step.action.tag === "pos:own_car_or_nonsedan_walkaway") walkTicks++;
+  }
+  assert.ok(walkTicks <= 15, `stale walkaway must break out quickly (<1.5s) once seated in confirmed dark sedan (egoRedFrac=0.02), got ${walkTicks} ticks`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
