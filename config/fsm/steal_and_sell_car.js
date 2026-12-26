@@ -891,8 +891,8 @@
       const C_mc = globalThis.__FSM_DRIVING_CORE__;
       let mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
         ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
-        : { hasCard: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
-      const isCardDecisive = (r) => Boolean(r && (r.abortOwnCar || r.abortUnsellable || r.confirmedStolenSedan));
+        : { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
+      const isCardDecisive = (r) => Boolean(r && (r.noVehicleOnFoot || r.abortOwnCar || r.abortUnsellable || r.confirmedStolenSedan));
       if (!isCardDecisive(mapCardRes) && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
         let mcWaitT = 0;
         const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 0.95;
@@ -908,7 +908,7 @@
           }
         }
       }
-      if (mapCardRes.abortOwnCar || mapCardRes.abortUnsellable) {
+      if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || mapCardRes.abortUnsellable) {
         for (let mcA = 0; mcA < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcA++) {
           let at = 0;
           while (at < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
@@ -916,6 +916,14 @@
             at += atlasDt(ctx.obs);
           }
           yield* atlasWait(0.40);
+        }
+        if (mapCardRes.noVehicleOnFoot) {
+          return {
+            ok: false,
+            reason: "mapcard_no_vehicle_on_foot",
+            noVehicleOnFoot: true,
+            abortVehicle: false,
+          };
         }
         return {
           ok: false,
@@ -3175,12 +3183,10 @@
             (globalThis.__FSM_SURVIVAL_SF__ && typeof globalThis.__FSM_SURVIVAL_SF__.isInWaterNow === "function" && globalThis.__FSM_SURVIVAL_SF__.isInWaterNow(ctx.obs, ctx))
           )
         );
-        const seatedVisualPreMap = Boolean(
-          ctx.obs && (
-            ctx.obs.s1 === "in_vehicle" ||
-            (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.22 && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water")
-          )
-        );
+        // Pit Stop 97 (#893 E97 c06 t=66.4s `$ 無載具可出售`):
+        // STRICTLY require `s1 === "in_vehicle"` before opening Pay 'n' Spray map pre-drive so standing beside
+        // a giant box truck on foot (`egoCarVisible=true`) NEVER wastes 12s opening the map on foot!
+        const seatedVisualPreMap = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
         const alreadyAtPayNSprayPreMap = Boolean(
           ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
           ctx.obs.route.destInMinimap === true &&
@@ -3204,8 +3210,17 @@
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
             }));
+        if (wpRes && wpRes.noVehicleOnFoot) {
+          // Pit Stop 97 (#893): Map card confirmed `$ 無載具可出售` (on foot!) -> return straight to sedan search (NO △ exit!).
+          causalVehicleLatched = false;
+          summary.payNSprayMarked = false;
+          summary.alreadyInVehicle = false;
+          summary.stolen = false;
+          continue;
+        }
         if (wpRes && wpRes.abortVehicle) {
-          // Pit Stop 90 (#868): Map card proved own registered Red SUV or unsellable vehicle -> exit & walk away 4s!
+          // Pit Stop 90 (#868) + Pit Stop 97 (#893): Map card proved own registered Red SUV or unsellable vehicle ->
+          // exit via △ & sprint away 7.5s (25+ m clear!) so Jason NEVER re-boards the exact same rejected truck!
           let mcTri = 0;
           while (mcTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
             cycleYielded = true;
@@ -3213,7 +3228,15 @@
             mcTri += stepDt(ctx.obs);
           }
           let mcWalk = 0;
-          while (mcWalk < 4.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+          while (mcWalk < 7.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+            if (mcWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
+              const C_mwk = globalThis.__FSM_DRIVING_CORE__;
+              const clsMwk = (C_mwk && typeof C_mwk.inspectEgoVehicleClass === "function") ? C_mwk.inspectEgoVehicleClass(ctx.obs) : null;
+              if (clsMwk && clsMwk.isConfirmedNonRedSedan) {
+                globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
+                break;
+              }
+            }
             cycleYielded = true;
             yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
             mcWalk += stepDt(ctx.obs);
@@ -3334,7 +3357,7 @@
               ocWait += stepDt(ctx.obs);
             }
             let ocWalk = 0;
-            while (ocWalk < 4.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+            while (ocWalk < 7.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
               // Pit Stop 96 (#890 E96 c06): Clear walkaway immediately if seated & running in a new confirmed non-red sedan!
               if (ocWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
                 const C_wk = globalThis.__FSM_DRIVING_CORE__;
@@ -3587,6 +3610,34 @@
               useMenuVisualAtlas: !atlasFailedInVeh,
             }));
             sinceLastWaypointSec = 0;
+            if (reWp && reWp.noVehicleOnFoot) {
+              causalVehicleLatched = false;
+              vehicleConfirmedDriven = false;
+              summary.payNSprayMarked = false;
+              summary.alreadyInVehicle = false;
+              summary.stolen = false;
+              break;
+            }
+            if (reWp && reWp.abortVehicle) {
+              let rTri = 0;
+              while (rTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+                rTri += stepDt(ctx.obs);
+              }
+              let rWalk = 0;
+              while (rWalk < 7.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                cycleYielded = true;
+                yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+                rWalk += stepDt(ctx.obs);
+              }
+              causalVehicleLatched = false;
+              vehicleConfirmedDriven = false;
+              summary.payNSprayMarked = false;
+              summary.alreadyInVehicle = false;
+              summary.stolen = false;
+              break;
+            }
             if (reWp && reWp.ok) {
               summary.payNSprayMarked = true;
               causalVehicleLatched = true;

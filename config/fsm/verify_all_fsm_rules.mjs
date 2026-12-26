@@ -12638,6 +12638,94 @@ test("Pit Stop 96 (v97-pit96 — 2/2 E96 c06 Dark Sedan Stale Walkaway Abort): i
   assert.ok(walkTicks <= 15, `stale walkaway must break out quickly (<1.5s) once seated in confirmed dark sedan (egoRedFrac=0.02), got ${walkTicks} ticks`);
 });
 
+test("Pit Stop 97 (v98-pit97 — 1/2 E97 c06 '$ 無載具可出售' & Never Open Map On Foot): (a) inspectPayNSprayMapCardOcr sets noVehicleOnFoot=true on '無載具可出售' and closes map via ○ with ZERO △ exit, (b) steal_and_sell_car NEVER opens set_paynspray_waypoint when s1==='on_foot' even if egoCarVisible=true beside a parked box truck!", () => {
+  // (a) Direct OCR + set_paynspray_waypoint on-foot card check:
+  const hOcr = createHost({ matcher: () => 0.0 });
+  const C = hOcr.sandbox.__FSM_DRIVING_CORE__;
+  const noVehRes = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "$ 無載具可出售", "能提供載具維修與重新噴漆"],
+  });
+  assert.equal(noVehRes.noVehicleOnFoot, true, "'$ 無載具可出售' MUST set noVehicleOnFoot=true!");
+  assert.equal(noVehRes.abortOwnCar, false);
+  assert.equal(noVehRes.abortUnsellable, false);
+
+  const mockNav = function* () {
+    yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:mock_open_map" };
+    return { ok: true, reason: "target_reached" };
+  };
+  hOcr.sandbox.registerSkill("navigate_menu_atlas", mockNav);
+  hOcr.sandbox.globalThis.navigate_menu_atlas = mockNav;
+  hOcr.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true });
+  let sawCircleAbort = false;
+  let sawTri = false;
+  let wpDone = null;
+  for (let i = 0; i < 40; i++) {
+    const step = hOcr.tick(makeObs({
+      dt: 0.10,
+      s1: i < 12 ? "map" : "on_foot",
+      v3LiveOCRSample: ["給點顏色噴漆店", "$ 無載具可出售"],
+    }));
+    if (step.done) { wpDone = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (Array.from(step.action.buttons || []).indexOf("circle") >= 0) sawCircleAbort = true;
+    if (Array.from(step.action.buttons || []).indexOf("triangle") >= 0) sawTri = true;
+  }
+  assert.equal(sawCircleAbort, true, "must close map cleanly via ○ on '$ 無載具可出售'");
+  assert.equal(sawTri, false, "must NEVER press △ when already on foot!");
+  assert.equal(wpDone && wpDone.noVehicleOnFoot, true);
+  assert.equal(wpDone && wpDone.abortVehicle, false);
+
+  // (b) steal_and_sell_car pre-drive map guard: s1==='on_foot' beside giant box truck (egoCarVisible=true) MUST NOT call set_paynspray_waypoint!
+  const hFoot = createHost({ matcher: () => 0.0 });
+  let mapOpenedOnFoot = false;
+  hFoot.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    mapOpenedOnFoot = true;
+    yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:should_not_open" };
+    return { ok: false, reason: "should_not_open" };
+  });
+  hFoot.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+  for (let i = 0; i < 15; i++) {
+    const step = hFoot.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      engineRunning: false,
+      motion: 1.5,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+    }));
+    if (step.done) break;
+  }
+  assert.equal(mapOpenedOnFoot, false, "steal_and_sell_car MUST NOT open Pay 'n' Spray map while s1==='on_foot'!");
+});
+
+test("Pit Stop 97 (v98-pit97 — 2/2 E97 c06 Longer 7.5s Walkaway After Rejected Box Truck): after mapcard_unsellable_vehicle_abort ('對威皮守護者TX2沒有興趣'), exits via △ and walks away >=7.5s (>=70 ticks @ 10Hz, 0 K6 masks) to clear 25+m past the rejected truck!", () => {
+  const hRej = createHost({ matcher: () => 0.0 });
+  hRej.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+    return { ok: false, reason: "mapcard_unsellable_vehicle_abort", abortVehicle: true, unsellableVehicle: true };
+  });
+  hRej.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+  let sawTri = false;
+  let walkTicks = 0;
+  for (let i = 0; i < 90; i++) {
+    const step = hRej.tick(makeObs({
+      dt: 0.10,
+      s1: i < 5 ? "in_vehicle" : "on_foot",
+      engineRunning: i < 5,
+      motion: 2.0,
+      minimapDiff: 2.5,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:own_car_or_nonsedan_bailout" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) sawTri = true;
+    if (step.action.tag === "pos:own_car_or_nonsedan_walkaway") walkTicks++;
+  }
+  assert.equal(sawTri, true, "must exit rejected box truck via △");
+  assert.ok(walkTicks >= 70, `must walk away 7.5s (>=70 ticks @ 10Hz) to clear 25+m past rejected box truck, got ${walkTicks} ticks`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

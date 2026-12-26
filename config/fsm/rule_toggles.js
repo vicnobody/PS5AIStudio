@@ -1751,6 +1751,7 @@
     const empty = {
       hasCard: false,
       hasInterest: false,
+      noVehicleOnFoot: false,
       abortOwnCar: false,
       abortUnsellable: false,
       confirmedStolenSedan: false,
@@ -1784,6 +1785,25 @@
       compact.indexOf("投放點") >= 0
     );
     if (isLeftCategoryMenu) return empty;
+
+    // Pit Stop 97 (#893 E97 c06 t=66.4s `「$ 無載具可出售」` on foot!):
+    // Immediately detect on-foot map card -> close map (◯) & return straight to sedan search (NO △ exit needed!).
+    const noVehicleOnFoot = Boolean(
+      compact.indexOf("無載具可出售") >= 0 ||
+      compact.indexOf("沒有載具可出售") >= 0 ||
+      low.indexOf("no vehicle to sell") >= 0 ||
+      low.indexOf("no vehicle available") >= 0
+    );
+    if (noVehicleOnFoot) {
+      return {
+        hasCard: true,
+        hasInterest: false,
+        noVehicleOnFoot: true,
+        abortOwnCar: false,
+        abortUnsellable: false,
+        confirmedStolenSedan: false,
+      };
+    }
 
     // Pit Stop 94 (#883 E94 c01 `「對HVY 堆高機沒有興趣」` substring bug!):
     // MUST check negative rejection phrases STRICTLY FIRST so `'沒有興趣'.includes('有興趣')` NEVER tricks `hasInterest`!
@@ -1833,6 +1853,7 @@
     return {
       hasCard: true,
       hasInterest: hasInterest,
+      noVehicleOnFoot: false,
       abortOwnCar: abortOwnCar,
       abortUnsellable: abortUnsellable,
       confirmedStolenSedan: confirmedStolenSedan,
