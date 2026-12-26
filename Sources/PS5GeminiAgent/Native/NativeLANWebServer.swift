@@ -897,7 +897,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["hasSemSegPreview"] = (model.worldModelV3.latestSemSegPreview ?? model.v3SemSegPreview) != nil
                 payload["previewFPS"] = Int(model.worldModelV3.previewRelay.livePreviewFPS.rounded())
                 payload["v3LiveOCRCount"] = model.v3LiveOCRLines.count
-                payload["v3LiveOCRSample"] = Array(model.v3LiveOCRLines.prefix(6))
+                payload["v3LiveOCRSample"] = Array(model.v3LiveOCRLines.prefix(12))
                 payload["v3LiveOCRQTEType"] = model.v3LiveOCRQTEType
                 payload["minimalFSM"] = model.minimalFSMStatusWithRunnerDictionary()
                 payload["autoStartMinimalFSM"] = model.autoStartMinimalFSM

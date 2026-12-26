@@ -4537,7 +4537,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 corridorDepth9: corridorDepth9,
                 corridorRoad9: corridorRoad9,
                 nowTs: nowTs,
-                maskEgoVehicle: maskEgoCarForTraffic
+                maskEgoVehicle: maskEgoCarForTraffic,
+                pixelBuffer: pixelBuffer
             )
             return (snap, trafficTracker.lastSectorRoadFrac)
         }
@@ -6601,13 +6602,166 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             )
         }()
 
+        // --- 4B. Stage-5.6.1 Personal Vehicle Minimap Icon Radar (`< 0.03 ms` CPU) ---
+        // Detects BOTH:
+        //   (A) Real GTA VI unframed black-outlined personal vehicle glyph (`🚗`, 25x21 / 31x24 at 720p,
+        //       calibrated on real E90 `e90_c04_03s/15s/45s.png` with 0% FP on square Car Wash / Shop / Pay 'n' Spray badges!)
+        //   (B) Cyan-green (`青綠色`) personal vehicle glyph variant (excluding Pay 'n' Spray 4-arc targeting ring & GPS line).
+        var personalCarVisible = false
+        var personalCarDistNorm = 1.0
+        var personalCarBearing = 0.0
+        if roiW >= 48 && roiH >= 32 {
+            let pX0 = max(0, x0 - max(2, Int((Double(roiW) * 0.04).rounded())))
+            let pX1 = min(w, x1 + max(2, Int((Double(roiW) * 0.05).rounded())))
+            let pY0 = max(0, y0 - max(2, Int((Double(roiH) * 0.04).rounded())))
+            let pY1 = min(h, y1 + max(2, Int((Double(roiH) * 0.06).rounded())))
+            let pw = pX1 - pX0
+            let ph = pY1 - pY0
+            if pw >= 24 && ph >= 24 {
+                let strideW = pw + 1
+                var iDark = [Int32](repeating: 0, count: (ph + 1) * strideW)
+                var iHood = [Int32](repeating: 0, count: (ph + 1) * strideW)
+                var iCyan = [Int32](repeating: 0, count: (ph + 1) * strideW)
+                var iBad = [Int32](repeating: 0, count: (ph + 1) * strideW)
+
+                for ry in 0..<ph {
+                    let rowBase = (ry + 1) * strideW
+                    let prevBase = ry * strideW
+                    var rowD: Int32 = 0
+                    var rowH: Int32 = 0
+                    var rowC: Int32 = 0
+                    var rowB: Int32 = 0
+                    let py = pY0 + ry
+                    for rx in 0..<pw {
+                        let (r, g, b) = sampleRGB(pX0 + rx, py)
+                        let lum = (r * 77 + g * 150 + b * 29) >> 8
+                        let isDark = lum < 65
+                        // Only vivid neon pink/purple side-mission badges (NOT muted 1★ red minimap flash!)
+                        let isPP = ((r - g >= 72) && (r >= 180)) || ((b - g >= 30) && (r - g >= 20) && (b >= 150))
+                        let isYel = (r - b >= 55) && (g - b >= 42) && (r >= 145)
+                        let isCG = (g >= 120) && (b >= 105) && (g - r >= 24)
+                        let isHood = ((lum >= 125) && !isPP && !isYel) || isCG
+                        if isDark { rowD &+= 1 }
+                        if isHood { rowH &+= 1 }
+                        if isCG { rowC &+= 1 }
+                        if isPP || isYel { rowB &+= 1 }
+                        let idx = rowBase + rx + 1
+                        let prevIdx = prevBase + rx + 1
+                        iDark[idx] = iDark[prevIdx] &+ rowD
+                        iHood[idx] = iHood[prevIdx] &+ rowH
+                        iCyan[idx] = iCyan[prevIdx] &+ rowC
+                        iBad[idx] = iBad[prevIdx] &+ rowB
+                    }
+                }
+
+                @inline(__always)
+                func boxMean(_ tbl: [Int32], _ bx0: Int, _ by0: Int, _ bx1: Int, _ by1: Int) -> Double {
+                    let cx0 = max(0, min(pw, bx0))
+                    let cx1 = max(cx0, min(pw, bx1))
+                    let cy0 = max(0, min(ph, by0))
+                    let cy1 = max(cy0, min(ph, by1))
+                    let area = (cx1 - cx0) * (cy1 - cy0)
+                    guard area > 0 else { return 0.0 }
+                    let s = tbl[cy1 * strideW + cx1] - tbl[cy0 * strideW + cx1] - tbl[cy1 * strideW + cx0] + tbl[cy0 * strideW + cx0]
+                    return Double(s) / Double(area)
+                }
+
+                let scaleX = Double(w) / 1280.0
+                let scaleY = Double(h) / 720.0
+                let scales: [(Int, Int)] = [
+                    (max(12, Int((25.0 * scaleX).rounded())), max(10, Int((21.0 * scaleY).rounded()))),
+                    (max(15, Int((31.0 * scaleX).rounded())), max(13, Int((26.0 * scaleY).rounded())))
+                ]
+                let stepX = max(1, Int((2.0 * scaleX).rounded()))
+                let stepY = 1
+                let arrowMinDist2 = (rMax * 0.85) * (rMax * 0.85)
+
+                var bestScore = 0.0
+                var bestCX = 0.0
+                var bestCY = 0.0
+                for (bw, bh) in scales {
+                    guard bw + 4 < pw && bh + 4 < ph else { continue }
+                    let maxY = ph - bh - 2
+                    let maxX = pw - bw - 2
+                    var ry = 2
+                    while ry <= maxY {
+                        var rx = 2
+                        while rx <= maxX {
+                            // 0) Reject purple/pink/yellow side-mission badges immediately
+                            if boxMean(iBad, rx, ry, rx + bw, ry + bh) <= 0.12 {
+                                // 1) Top roof center border must be dark
+                                let roofD = boxMean(iDark, rx + (bw * 24) / 100, ry, rx + (bw * 76) / 100, ry + max(2, (bh * 16) / 100))
+                                if roofD >= 0.28 {
+                                    // 2) Unframed sloped roof: top-left & top-right corners must NOT both be square-badge borders!
+                                    let tlD = boxMean(iDark, rx, ry, rx + max(2, (bw * 18) / 100), ry + max(2, (bh * 18) / 100))
+                                    let trD = boxMean(iDark, rx + (bw * 82) / 100, ry, rx + bw, ry + max(2, (bh * 18) / 100))
+                                    if min(tlD, trD) <= 0.14 && (tlD + trD) <= 0.40 {
+                                        // 3) Dark trapezoid windshield block (upper-center)
+                                        let windD = boxMean(iDark, rx + (bw * 24) / 100, ry + (bh * 20) / 100, rx + (bw * 76) / 100, ry + (bh * 42) / 100)
+                                        if windD >= 0.45 {
+                                            // 4) Bright neutral OR cyan-green hood fill
+                                            let hoodB = boxMean(iHood, rx + (bw * 16) / 100, ry + (bh * 45) / 100, rx + (bw * 84) / 100, ry + (bh * 76) / 100)
+                                            let cyanB = boxMean(iCyan, rx + (bw * 16) / 100, ry + (bh * 45) / 100, rx + (bw * 84) / 100, ry + (bh * 76) / 100)
+                                            if hoodB >= 0.45 || cyanB >= 0.30 {
+                                                // 5) Open bottom-center axle gap (rejects solid bottom borders of Car Wash / Shop square badges!)
+                                                let gapD = boxMean(iDark, rx + (bw * 32) / 100, ry + (bh * 88) / 100, rx + (bw * 68) / 100, ry + bh)
+                                                if gapD <= 0.22 {
+                                                    // 6) Left & right bottom tire nubs
+                                                    let ltD = boxMean(iDark, rx, ry + (bh * 84) / 100, rx + max(2, (bw * 26) / 100), ry + bh)
+                                                    let rtD = boxMean(iDark, rx + (bw * 74) / 100, ry + (bh * 84) / 100, rx + bw, ry + bh)
+                                                    if ltD >= 0.22 && rtD >= 0.22 {
+                                                        // 7) Dark horizontal bumper bar right above the axle gap
+                                                        let bumpD = boxMean(iDark, rx + (bw * 28) / 100, ry + (bh * 78) / 100, rx + (bw * 72) / 100, ry + (bh * 91) / 100)
+                                                        if bumpD >= 0.22 {
+                                                            let candCX = Double(pX0 + rx) + Double(bw) * 0.5
+                                                            let candCY = Double(pY0 + ry) + Double(bh) * 0.5
+                                                            let adx = candCX - discCX
+                                                            let ady = candCY - discCY
+                                                            if (adx * adx + ady * ady) >= arrowMinDist2 {
+                                                                let sc = windD + max(hoodB, cyanB * 1.35) + 0.5 * (ltD + rtD) + 0.5 * roofD - (tlD + trD + gapD)
+                                                                if sc > bestScore {
+                                                                    bestScore = sc
+                                                                    bestCX = candCX
+                                                                    bestCY = candCY
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            rx += stepX
+                        }
+                        ry += stepY
+                    }
+                }
+
+                if bestScore >= 1.85 {
+                    personalCarVisible = true
+                    let pdx = bestCX - discCX
+                    let pdy = bestCY - discCY
+                    let pDist = sqrt(pdx * pdx + pdy * pdy)
+                    personalCarDistNorm = max(0.0, min(1.0, pDist / fwdSpanAll))
+                    let pHeadingDeg = atan2(pdx, -pdy) * 180.0 / Double.pi
+                    let pRelDeg = Self.wrapDegrees180(pHeadingDeg - refArrowAll)
+                    personalCarBearing = max(-1.0, min(1.0, pRelDeg / 55.0))
+                }
+            }
+        }
+
         let routeSnap = V3RouteSnapshot(
             active: gpsDetected,
             steer4: routeSteer4,
             turnAheadDeg: routeTurnAheadDeg,
             destInMinimap: destInMinimap,
             destBearing: destBearing,
-            destDistNorm: destDistNorm
+            destDistNorm: destDistNorm,
+            personalCarVisible: personalCarVisible,
+            personalCarDistNorm: personalCarDistNorm,
+            personalCarBearing: personalCarBearing
         )
 
         return V3MinimapNavSnapshot(

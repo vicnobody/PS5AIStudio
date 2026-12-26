@@ -108,6 +108,8 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let traffic: V3TrafficSnapshot
     public let route: V3RouteSnapshot
     public let minimapGeo: V3MinimapGeoSnapshot
+    // Stage-5.6.1: Event-gated ROI-only CPU Vision OCR lines logged into telemetry.jsonl for live auditability
+    public let v3LiveOCRSample: [String]
 
     public static let empty = V3ClipFrameTelemetry(
         s1State: "unknown",
@@ -167,7 +169,8 @@ public struct V3ClipFrameTelemetry: Sendable {
         lane: V3LaneSnapshot = .empty,
         traffic: V3TrafficSnapshot = .empty,
         route: V3RouteSnapshot = .empty,
-        minimapGeo: V3MinimapGeoSnapshot = .empty
+        minimapGeo: V3MinimapGeoSnapshot = .empty,
+        v3LiveOCRSample: [String] = []
     ) {
         self.s1State = s1State
         self.motionEma = motionEma
@@ -209,6 +212,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.traffic = traffic
         self.route = route
         self.minimapGeo = minimapGeo
+        self.v3LiveOCRSample = Array(v3LiveOCRSample.prefix(12))
     }
 
     public func toDictionary() -> [String: Any] {
@@ -252,6 +256,7 @@ public struct V3ClipFrameTelemetry: Sendable {
             "traffic": traffic.toDictionary(),
             "route": route.toDictionary(),
             "minimapGeo": minimapGeo.toDictionary(),
+            "v3LiveOCRSample": Array(v3LiveOCRSample.prefix(12)),
             "fsmActive": fsmActive,
             "fsmDryRun": fsmDryRun,
             "fsmTag": fsmTag,

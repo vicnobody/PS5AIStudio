@@ -2451,6 +2451,199 @@ final class CorridorFusionSensorTests: XCTestCase {
             XCTAssertTrue(matched, "Stage-5.6 ROI OCR must read real 720p E89 Pay 'n' Spray rejection toast, got \(lines)")
         }
     }
+
+    func testStage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR() throws {
+        var tracker = V3TrafficTracker()
+        let z9 = Array(repeating: 0.0, count: 9)
+        let d9 = Array(repeating: 0.85, count: 9)
+        let r9 = Array(repeating: 0.70, count: 9)
+
+        // 1) Pre-steal Sedan-Only classifier: 4 stationary vehicles in one 720p frame:
+        //    - Left white Box Truck (tall, topY=0.26, h=0.36) -> isOversizedCommercial == true
+        //    - Mid-left Yellow Bulldozer (RGB 220,185,30) -> isYellowHeavyEquip == true
+        //    - Mid-right Crimson Red SUV (real E90 RGB 95,20,24, h=0.24) -> isOwnRedSuvRisk == true
+        //    - Far-right Silver Street Sedan (RGB 175,180,188, h=0.14, w=0.18) -> isSedanCandidate == true!
+        let w = 1280, h = 720
+        let pb = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pb, x0: 0, y0: 0, x1: w, y1: h, r: 90, g: 92, b: 95)
+        paintBGRARect(pb, x0: Int(0.05 * Double(w)), y0: Int(0.26 * Double(h)), x1: Int(0.24 * Double(w)), y1: Int(0.62 * Double(h)), r: 230, g: 232, b: 235)
+        paintBGRARect(pb, x0: Int(0.28 * Double(w)), y0: Int(0.44 * Double(h)), x1: Int(0.44 * Double(w)), y1: Int(0.62 * Double(h)), r: 220, g: 185, b: 30)
+        paintBGRARect(pb, x0: Int(0.48 * Double(w)), y0: Int(0.42 * Double(h)), x1: Int(0.64 * Double(w)), y1: Int(0.66 * Double(h)), r: 95, g: 20, b: 24)
+        paintBGRARect(pb, x0: Int(0.72 * Double(w)), y0: Int(0.48 * Double(h)), x1: Int(0.90 * Double(w)), y1: Int(0.62 * Double(h)), r: 175, g: 180, b: 188)
+
+        let (dArr, sArr) = try makeStage53SemDepth(rects: [
+            (0.05, 0.26, 0.24, 0.62, 3, 0.85), // Box truck (closest & biggest!)
+            (0.28, 0.44, 0.44, 0.62, 3, 0.78), // Yellow bulldozer
+            (0.48, 0.42, 0.64, 0.66, 3, 0.80), // User's Crimson Red SUV
+            (0.72, 0.48, 0.90, 0.62, 3, 0.62)  // Silver street sedan (smaller & slightly farther)
+        ])
+        let snap = tracker.update(
+            depthArr: dArr, semArr: sArr, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 1.0, maskEgoVehicle: false, pixelBuffer: pb
+        )
+        XCTAssertEqual(snap.cars.count, 4, "Expected all 4 non-ego vehicle blobs, got \(snap.cars.count)")
+        let truck = try XCTUnwrap(snap.cars.first { $0.cx < -0.55 })
+        let dozer = try XCTUnwrap(snap.cars.first { $0.cx > -0.45 && $0.cx < -0.05 })
+        let redSuv = try XCTUnwrap(snap.cars.first { $0.cx > 0.0 && $0.cx < 0.35 })
+        let sedan = try XCTUnwrap(snap.cars.first { $0.cx > 0.45 })
+
+        XCTAssertTrue(truck.isOversizedCommercial && !truck.isSedanCandidate, "Box truck must be rejected: \(truck)")
+        XCTAssertTrue(dozer.isYellowHeavyEquip && !dozer.isSedanCandidate, "Yellow bulldozer must be rejected: \(dozer)")
+        XCTAssertTrue(redSuv.isOwnRedSuvRisk && !redSuv.isSedanCandidate, "Crimson Red SUV must be protected: \(redSuv)")
+        XCTAssertTrue(sedan.isSedanCandidate && !sedan.isOversizedCommercial && !sedan.isYellowHeavyEquip && !sedan.isOwnRedSuvRisk, "Silver sedan must pass: \(sedan)")
+        XCTAssertTrue(snap.parkedCarTarget.present, "parkedCarTarget must lock onto the silver sedan")
+        XCTAssertTrue(snap.parkedCarTarget.isSedanCandidate)
+        XCTAssertGreaterThan(snap.parkedCarTarget.cx, 0.45, "parkedCarTarget must HARD-SKIP truck/dozer/RedSUV and select silver sedan, got cx=\(snap.parkedCarTarget.cx)")
+
+        // When ONLY Red SUV + Box Truck + Bulldozer are present -> parkedCarTarget.present MUST be false!
+        tracker.reset()
+        let (dNoSedan, sNoSedan) = try makeStage53SemDepth(rects: [
+            (0.05, 0.26, 0.24, 0.62, 3, 0.85),
+            (0.28, 0.44, 0.44, 0.62, 3, 0.78),
+            (0.48, 0.42, 0.64, 0.66, 3, 0.80)
+        ])
+        let snapNoSedan = tracker.update(
+            depthArr: dNoSedan, semArr: sNoSedan, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9,
+            nowTs: 2.0, maskEgoVehicle: false, pixelBuffer: pb
+        )
+        XCTAssertFalse(snapNoSedan.parkedCarTarget.present, "Must NOT target truck, bulldozer, or own Red SUV when no sedan is visible")
+
+        // 2) Seated egoVehicle classifier: Crimson Red SUV vs Tall Box Truck vs Silver Sedan
+        tracker.reset()
+        let pbRedEgo = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pbRedEgo, x0: 0, y0: 0, x1: w, y1: h, r: 90, g: 92, b: 95)
+        paintBGRARect(pbRedEgo, x0: Int(0.34 * Double(w)), y0: Int(0.54 * Double(h)), x1: Int(0.66 * Double(w)), y1: Int(0.90 * Double(h)), r: 95, g: 20, b: 24)
+        let (dRedEgo, sRedEgo) = try makeStage53SemDepth(rects: [(0.34, 0.54, 0.66, 0.90, 3, 0.92)])
+        let snapRedEgo = tracker.update(depthArr: dRedEgo, semArr: sRedEgo, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 3.0, maskEgoVehicle: true, pixelBuffer: pbRedEgo)
+        XCTAssertTrue(snapRedEgo.egoVehicle.egoOwnRedSuvRisk, "Seated crimson Red SUV must trigger egoOwnRedSuvRisk")
+        XCTAssertGreaterThan(snapRedEgo.egoVehicle.egoRedFrac, 0.40)
+
+        let pbBoxEgo = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pbBoxEgo, x0: 0, y0: 0, x1: w, y1: h, r: 210, g: 212, b: 215)
+        let (dBoxEgo, sBoxEgo) = try makeStage53SemDepth(rects: [(0.34, 0.36, 0.66, 0.90, 3, 0.92)])
+        let snapBoxEgo = tracker.update(depthArr: dBoxEgo, semArr: sBoxEgo, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 3.1, maskEgoVehicle: true, pixelBuffer: pbBoxEgo)
+        XCTAssertTrue(snapBoxEgo.egoVehicle.egoTallBoxy, "Seated box truck reaching topY=0.36 must trigger egoTallBoxy")
+        XCTAssertFalse(snapBoxEgo.egoVehicle.egoOwnRedSuvRisk)
+
+        let pbSedanEgo = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pbSedanEgo, x0: 0, y0: 0, x1: w, y1: h, r: 165, g: 170, b: 178)
+        let (dSedanEgo, sSedanEgo) = try makeStage53SemDepth(rects: [(0.36, 0.58, 0.64, 0.88, 3, 0.92)])
+        let snapSedanEgo = tracker.update(depthArr: dSedanEgo, semArr: sSedanEgo, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 3.2, maskEgoVehicle: true, pixelBuffer: pbSedanEgo)
+        XCTAssertFalse(snapSedanEgo.egoVehicle.egoTallBoxy, "Regular silver sedan must NOT trigger egoTallBoxy")
+        XCTAssertFalse(snapSedanEgo.egoVehicle.egoOwnRedSuvRisk, "Regular silver sedan must NOT trigger egoOwnRedSuvRisk")
+        XCTAssertFalse(snapSedanEgo.egoVehicle.egoYellowHeavy, "Regular silver sedan must NOT trigger egoYellowHeavy")
+
+        // 3) Personal Vehicle Minimap Icon Radar:
+        //    (a) Synthetic cyan-green (青綠色) personal car glyph on minimap (to upper-left of player arrow)
+        let pbCyanCar = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pbCyanCar, x0: 20, y0: 540, x1: 300, y1: 710, r: 135, g: 135, b: 140)
+        // Paint dark-disc white-chevron player arrow at (160, 662) pointing North (0 deg)
+        paintBGRARect(pbCyanCar, x0: 149, y0: 651, x1: 171, y1: 673, r: 15, g: 15, b: 18)
+        // Proper upward triangle chevron (tip at y=654, wide base with V-notch at y=667)
+        for dy in -8...5 {
+            let halfW = Int((Double(dy + 8) * 0.45).rounded())
+            for dx in -halfW...halfW {
+                if dy >= 2 && abs(dx) <= (dy - 1) { continue } // bottom V-notch
+                paintBGRARect(pbCyanCar, x0: 160 + dx, y0: 662 + dy, x1: 161 + dx, y1: 663 + dy, r: 245, g: 245, b: 245)
+            }
+        }
+        // Paint crisp 25x21 cyan-green unframed car silhouette at (x=90..115, y=600..621)
+        let cx0 = 90, cy0 = 600
+        paintBGRARect(pbCyanCar, x0: cx0 + 6, y0: cy0, x1: cx0 + 19, y1: cy0 + 3, r: 15, g: 15, b: 15)          // roof border
+        paintBGRARect(pbCyanCar, x0: cx0 + 5, y0: cy0 + 4, x1: cx0 + 20, y1: cy0 + 9, r: 18, g: 18, b: 18)      // dark windshield
+        paintBGRARect(pbCyanCar, x0: cx0 + 2, y0: cy0 + 9, x1: cx0 + 23, y1: cy0 + 17, r: 80, g: 205, b: 185)   // cyan-green hood!
+        paintBGRARect(pbCyanCar, x0: cx0 + 6, y0: cy0 + 17, x1: cx0 + 19, y1: cy0 + 19, r: 15, g: 15, b: 15)    // bumper bar
+        paintBGRARect(pbCyanCar, x0: cx0, y0: cy0 + 17, x1: cx0 + 6, y1: cy0 + 21, r: 15, g: 15, b: 15)         // left tire
+        paintBGRARect(pbCyanCar, x0: cx0 + 19, y0: cy0 + 17, x1: cx0 + 25, y1: cy0 + 21, r: 15, g: 15, b: 15)   // right tire
+        let navCyan = WorldModelV3Pipeline.scanMinimapNavigation(pbCyanCar)
+        XCTAssertTrue(navCyan.route.personalCarVisible, "Cyan-green personal vehicle icon on minimap must set personalCarVisible == true")
+        XCTAssertLessThan(navCyan.route.personalCarDistNorm, 0.85)
+        XCTAssertLessThan(navCyan.route.personalCarBearing, -0.20, "Upper-left personal car must yield negative bearing, got \(navCyan.route.personalCarBearing)")
+
+        //    (b) Real 720p E90 ground-truth frames (when present on disk): 3/3 POS & 0 FP on NEG (incl. Car Wash badge & Pay 'n' Spray 4-arc!)
+        for posPath in ["/tmp/stage561_real/e90_c04_03s.png", "/tmp/stage561_real/e90_c04_15s.png", "/tmp/stage561_real/e90_c04_45s.png"] {
+            if let realPB = loadPNGAsBGRAPixelBuffer(path: posPath) {
+                let nav = WorldModelV3Pipeline.scanMinimapNavigation(realPB)
+                print("[Stage5.6.1 Real POS PersonalCar] \(posPath): vis=\(nav.route.personalCarVisible) dist=\(String(format: "%.2f", nav.route.personalCarDistNorm)) brg=\(String(format: "%.2f", nav.route.personalCarBearing))")
+                XCTAssertTrue(nav.route.personalCarVisible, "Real E90 personal car icon must be detected on \(posPath)")
+                XCTAssertLessThan(nav.route.personalCarDistNorm, 0.75)
+            }
+        }
+        for negPath in ["/tmp/e90_inside_own_red_suv.png", "/tmp/e90_cyan_personal_car_minimap.png", "/tmp/stage561_real/red_suv_e90.png", "/tmp/e86_pns_28s.png"] {
+            if let realPB = loadPNGAsBGRAPixelBuffer(path: negPath) {
+                let nav = WorldModelV3Pipeline.scanMinimapNavigation(realPB)
+                print("[Stage5.6.1 Real NEG PersonalCar] \(negPath): vis=\(nav.route.personalCarVisible)")
+                XCTAssertFalse(nav.route.personalCarVisible, "Must NOT false-positive personalCarVisible on \(negPath)")
+            }
+        }
+
+        // 4) JS MinimalObs + V3ClipFrameTelemetry v3LiveOCRSample (12+ items) + /help/fsm?format=json
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_stage561", function*(ctx, cfg) {
+          while (true) {
+            const o = ctx.obs;
+            const c0 = (o.traffic && o.traffic.cars && o.traffic.cars[0]) || {};
+            const ego = (o.traffic && o.traffic.egoVehicle) || {};
+            const rt = o.route || {};
+            const ocr = Array.isArray(o.v3LiveOCRSample) ? o.v3LiveOCRSample : [];
+            const hasBoth = ocr.some(s => s.includes("出售價值")) && ocr.some(s => s.includes("註冊費"));
+            yield {
+              lx: Number(rt.personalCarBearing || 0),
+              ly: Number(rt.personalCarDistNorm || 1),
+              tag: [
+                c0.isSedanCandidate ? "sedan" : "nosdn",
+                ego.egoOwnRedSuvRisk ? "ownred" : "ok",
+                rt.personalCarVisible ? "pcar" : "nopcar",
+                hasBoth ? ("ocr" + ocr.length) : "noocr"
+              ].join(":")
+            };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage561").get()
+        let twelveOCR = [
+            "給點顏色噴漆店 - 索爾頓", "出售價值 $4,200", "註冊費 $1,500", "維修與噴漆",
+            "line5", "line6", "line7", "line8", "line9", "line10", "line11", "line12"
+        ]
+        let obs = MinimalObs(
+            s1: "in_vehicle", motion: 0.0, zDelta: 0.0, dt: 1.0 / 60.0, engineRunning: true,
+            traffic: V3TrafficSnapshot(
+                cars: [V3CarBlobSnapshot(cx: 0.2, cy: 0.5, w: 0.18, h: 0.14, dist: 0.4, area: 0.02, isParked: true)],
+                egoCarVisible: true, egoCarCoverage: 0.55,
+                egoVehicle: V3EgoVehicleSnapshot(egoTallBoxy: false, egoRedFrac: 0.42, egoOwnRedSuvRisk: true, egoHeightFrac: 0.34, egoTopY: 0.54)
+            ),
+            route: V3RouteSnapshot(active: true, personalCarVisible: true, personalCarDistNorm: 0.28, personalCarBearing: -0.62),
+            v3LiveOCRSample: twelveOCR,
+            mlAct: MinimalAction(), rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.tag, "sedan:ownred:pcar:ocr12")
+        XCTAssertEqual(res.action.lx, -0.62, accuracy: 1e-3)
+        XCTAssertEqual(res.action.ly, 0.28, accuracy: 1e-3)
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "map", motionEma: 0, upperHoodLCR: [0.8, 0.8, 0.8], rawFrameDiff: 0,
+            actConf: 0.8, rawActConf: 0.9, oodConf: 0.9, rawNeuralRiskProb: 0.1,
+            fsmActive: true, fsmDryRun: false, fsmTag: "pos:map_verify", fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(), divergenceDetected: false,
+            traffic: obs.traffic, route: obs.route, v3LiveOCRSample: twelveOCR
+        )
+        let telDict = tel.toDictionary()
+        let loggedOCR = try XCTUnwrap(telDict["v3LiveOCRSample"] as? [String])
+        XCTAssertEqual(loggedOCR.count, 12, "V3ClipFrameTelemetry must log up to 12 v3LiveOCRSample lines into telemetry.jsonl")
+        XCTAssertTrue(loggedOCR.contains(where: { $0.contains("出售價值") }) && loggedOCR.contains(where: { $0.contains("註冊費") }))
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertTrue((obsSchema?["traffic"] ?? "").contains("isSedanCandidate"))
+        XCTAssertTrue((obsSchema?["traffic"] ?? "").contains("egoOwnRedSuvRisk"))
+        XCTAssertTrue((obsSchema?["route"] ?? "").contains("personalCarVisible"))
+    }
 }
 
 #if !canImport(XCTest)
@@ -2583,6 +2776,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast() throws {
         try CorridorFusionSensorTests().testStage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast()
     }
+
+    @Test func stage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR() throws {
+        try CorridorFusionSensorTests().testStage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2683,6 +2880,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast", {
             try CorridorFusionSensorTests().testStage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast()
+        }),
+        ("CorridorFusionSensorTests.testStage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR", {
+            try CorridorFusionSensorTests().testStage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

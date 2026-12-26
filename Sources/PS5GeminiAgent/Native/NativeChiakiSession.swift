@@ -344,7 +344,8 @@ public final class NativePS5StudioModel: ObservableObject {
                 lane: out.s1.lane,
                 traffic: out.s1.traffic,
                 route: out.s1.route,
-                minimapGeo: out.s1.minimapGeo
+                minimapGeo: out.s1.minimapGeo,
+                v3LiveOCRSample: cur.v3LiveOCRSample
             )
             latest = merged
             latestDict = merged.toDictionary()
@@ -1983,11 +1984,12 @@ public final class NativePS5StudioModel: ObservableObject {
                     let isShopOrMapSkillNow = activeStackForOCR.contains("sell_car_menu") || activeStackForOCR.contains("set_paynspray_waypoint")
                     let isMenuForOCR = (cachedOut.s1.state == .menu)
                     let isMapForOCR = (cachedOut.s1.state == .map)
-                    let shouldRunEventOCR = !v3ContinuousOCREnabled && (nearDestOCRWindow || isMenuForOCR || isShopOrMapSkillNow)
+                    let shouldRunEventOCR = !v3ContinuousOCREnabled && (nearDestOCRWindow || isMenuForOCR || isMapForOCR || isShopOrMapSkillNow)
                     if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= 0.60, let pbForOCR = pbNow {
                         v3EventOCRInFlight = true
                         v3EventOCRLastStartTs = nowTs
-                        let scanMapCardNow = isMapForOCR
+                        // Stage-5.6.1: GTA VI pause map often classifies as s1 == .menu while left legend is open -> trigger map-card OCR whenever set_paynspray_waypoint / navigate_menu_atlas / .map is active!
+                        let scanMapCardNow = isMapForOCR || activeStackForOCR.contains("set_paynspray_waypoint") || activeStackForOCR.contains("navigate_menu_atlas")
                         Task { @MainActor [weak self] in
                             let t0 = CFAbsoluteTimeGetCurrent()
                             let lines = await Task.detached(priority: .utility) {
@@ -2016,8 +2018,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         v3LiveOCRLines = []
                     }
                     let ocrSampleForObs: [String] = v3ContinuousOCREnabled
-                        ? Array(v3LiveOCRLines.prefix(8))
-                        : (nowTs <= v3EventOCRCacheExpiresAtTs ? Array(v3EventOCRCachedLines.prefix(8)) : [])
+                        ? Array(v3LiveOCRLines.prefix(14))
+                        : (nowTs <= v3EventOCRCacheExpiresAtTs ? Array(v3EventOCRCachedLines.prefix(14)) : [])
                     let obs = MinimalObs(
                         s1: cachedOut.s1.state.rawValue,
                         motion: cachedOut.s1.motionEma,
@@ -2632,7 +2634,8 @@ public final class NativePS5StudioModel: ObservableObject {
             lane: out.s1.lane,
             traffic: out.s1.traffic,
             route: out.s1.route,
-            minimapGeo: out.s1.minimapGeo
+            minimapGeo: out.s1.minimapGeo,
+            v3LiveOCRSample: Array(v3LiveOCRLines.prefix(12))
         )
     }
 
@@ -2914,10 +2917,11 @@ public final class NativePS5StudioModel: ObservableObject {
         return (lines, classifyV3OCRQTEType(from: lines))
     }
 
-    /// Stage-5.6 Event-Gated ROI-only CPU Vision OCR (`0%` Metal GPU, `0%` idle CPU during open cruising).
+    /// Stage-5.6 / 5.6.1 Event-Gated ROI-only CPU Vision OCR (`0%` Metal GPU, `0%` idle CPU during open cruising).
     /// Scans ONLY:
-    ///   1) Top-left help toast + left Pay 'n' Spray shop menu column (`screen x:[0.00..0.44], y_top:[0.00..0.65]` -> Vision `y:[0.35..1.00]`)
-    ///   2) Optional right-center map card (`screen x:[0.55..0.96], y_top:[0.22..0.68]` -> Vision `y:[0.32..0.78]`, only when `includeMapCard == true`).
+    ///   1) Optional right-center Pay 'n' Spray map card FIRST when `includeMapCard == true`
+    ///      (`screen x:[0.49..0.94], y_top:[0.28..0.75]` -> Vision `y:[0.25..0.72]`, calibrated on real `map_pns_desc.jpg` / `day_pns_waypoint_map.jpg` so `給點顏色噴漆店`, `出售價值`, `註冊費` are NEVER clipped or truncated!)
+    ///   2) Top-left help toast + left Pay 'n' Spray shop menu column (`screen x:[0.00..0.44], y_top:[0.00..0.65]` -> Vision `y:[0.35..1.00]`).
     public nonisolated static func runV3EventGatedROIOCR(pixelBuffer: CVPixelBuffer?, includeMapCard: Bool = false) -> [String] {
         guard let pb = pixelBuffer else { return [] }
         let makeReq: (CGRect) -> VNRecognizeTextRequest = { roi in
@@ -2930,12 +2934,12 @@ public final class NativePS5StudioModel: ObservableObject {
             req.regionOfInterest = roi
             return req
         }
-        var reqs: [VNRecognizeTextRequest] = [
-            makeReq(CGRect(x: 0.00, y: 0.35, width: 0.44, height: 0.65))
-        ]
+        var reqs: [VNRecognizeTextRequest] = []
         if includeMapCard {
-            reqs.append(makeReq(CGRect(x: 0.55, y: 0.32, width: 0.41, height: 0.46)))
+            // Put right-center Pay 'n' Spray popup card FIRST so 出售價值 & 註冊費 always appear at front of v3LiveOCRSample!
+            reqs.append(makeReq(CGRect(x: 0.49, y: 0.25, width: 0.45, height: 0.47)))
         }
+        reqs.append(makeReq(CGRect(x: 0.00, y: 0.35, width: 0.44, height: 0.65)))
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
         try? handler.perform(reqs)
         var out: [String] = []
@@ -2946,7 +2950,7 @@ public final class NativePS5StudioModel: ObservableObject {
                    !s.isEmpty, !seen.contains(s) {
                     seen.insert(s)
                     out.append(s)
-                    if out.count >= 10 { return out }
+                    if out.count >= 16 { return out }
                 }
             }
         }

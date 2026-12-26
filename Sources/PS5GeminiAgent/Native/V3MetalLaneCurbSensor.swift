@@ -118,6 +118,24 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
     public let relVx: Double
     /// True when `|relVx| < 0.18 && area >= 0.008` (stationary / parked vehicle).
     public let isParked: Bool
+    /// Stage-5.6.1: Normalized bbox height (`= h`) in `[0, 1]`.
+    public let heightFrac: Double
+    /// Stage-5.6.1: Normalized top edge (`minY / gh`) in `[0, 1]` (smaller = taller roof reaching higher).
+    public let topY: Double
+    /// Stage-5.6.1: Pixel-corrected 16:9 aspect ratio `(w * 16) / (h * 9)`.
+    public let aspectRatio: Double
+    /// Stage-5.6.1: Fraction of this vehicle blob's `SemSeg Vehicle` pixels matching crimson/red body paint.
+    public let redFrac: Double
+    /// Stage-5.6.1: Fraction of this vehicle blob's `SemSeg Vehicle` pixels matching yellow heavy-equipment paint.
+    public let yellowFrac: Double
+    /// Stage-5.6.1: True for box trucks, semis, buses, heavy vans (`heightFrac >= 0.30 || topY <= 0.34 || (area >= 0.08 && aspectRatio < 1.05)`).
+    public let isOversizedCommercial: Bool
+    /// Stage-5.6.1: True for yellow bulldozers, forklifts, yellow tour boats (`yellowFrac >= 0.18`).
+    public let isYellowHeavyEquip: Bool
+    /// Stage-5.6.1: True when crimson/red SUV profile threatens the user's own registered Red SUV (`redFrac >= 0.18 && (aspectRatio < 1.45 || heightFrac >= 0.20)`).
+    public let isOwnRedSuvRisk: Bool
+    /// Stage-5.6.1: True ONLY for stealable street sedan candidates (`!isOversizedCommercial && !isYellowHeavyEquip && !isOwnRedSuvRisk`).
+    public let isSedanCandidate: Bool
 
     public init(
         cx: Double = 0.0,
@@ -127,7 +145,16 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
         dist: Double = 1.0,
         area: Double = 0.0,
         relVx: Double = 0.0,
-        isParked: Bool = false
+        isParked: Bool = false,
+        heightFrac: Double? = nil,
+        topY: Double? = nil,
+        aspectRatio: Double? = nil,
+        redFrac: Double = 0.0,
+        yellowFrac: Double = 0.0,
+        isOversizedCommercial: Bool? = nil,
+        isYellowHeavyEquip: Bool? = nil,
+        isOwnRedSuvRisk: Bool? = nil,
+        isSedanCandidate: Bool? = nil
     ) {
         self.cx = cx.isFinite ? max(-1.0, min(1.0, cx)) : 0.0
         self.cy = cy.isFinite ? max(0.0, min(1.0, cy)) : 0.5
@@ -137,6 +164,53 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
         self.area = area.isFinite ? max(0.0, min(1.0, area)) : 0.0
         self.relVx = relVx.isFinite ? max(-2.0, min(2.0, relVx)) : 0.0
         self.isParked = isParked
+        let hf = (heightFrac ?? self.h)
+        self.heightFrac = hf.isFinite ? max(0.0, min(1.0, hf)) : 0.0
+        let ty = topY ?? max(0.0, min(1.0, self.cy - self.h * 0.5))
+        self.topY = ty.isFinite ? max(0.0, min(1.0, ty)) : 1.0
+        let ar = aspectRatio ?? (self.h > 1e-4 ? (self.w * 16.0) / (self.h * 9.0) : 1.5)
+        self.aspectRatio = ar.isFinite ? max(0.0, min(10.0, ar)) : 1.5
+        self.redFrac = redFrac.isFinite ? max(0.0, min(1.0, redFrac)) : 0.0
+        self.yellowFrac = yellowFrac.isFinite ? max(0.0, min(1.0, yellowFrac)) : 0.0
+        let oversized = isOversizedCommercial ?? (self.heightFrac >= 0.30 || self.topY <= 0.34 || (self.area >= 0.08 && self.aspectRatio < 1.05))
+        let yellowEq = isYellowHeavyEquip ?? (self.yellowFrac >= 0.18)
+        let ownRed = isOwnRedSuvRisk ?? (self.redFrac >= 0.18 && (self.aspectRatio < 1.45 || self.heightFrac >= 0.20))
+        self.isOversizedCommercial = oversized
+        self.isYellowHeavyEquip = yellowEq
+        self.isOwnRedSuvRisk = ownRed
+        self.isSedanCandidate = isSedanCandidate ?? (!oversized && !yellowEq && !ownRed)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case cx, cy, w, h, dist, area, relVx, isParked
+        case heightFrac, topY, aspectRatio, redFrac, yellowFrac
+        case isOversizedCommercial, isYellowHeavyEquip, isOwnRedSuvRisk, isSedanCandidate
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let cx = try c.decodeIfPresent(Double.self, forKey: .cx) ?? 0.0
+        let cy = try c.decodeIfPresent(Double.self, forKey: .cy) ?? 0.5
+        let w = try c.decodeIfPresent(Double.self, forKey: .w) ?? 0.0
+        let h = try c.decodeIfPresent(Double.self, forKey: .h) ?? 0.0
+        let dist = try c.decodeIfPresent(Double.self, forKey: .dist) ?? 1.0
+        let area = try c.decodeIfPresent(Double.self, forKey: .area) ?? 0.0
+        let relVx = try c.decodeIfPresent(Double.self, forKey: .relVx) ?? 0.0
+        let isParked = try c.decodeIfPresent(Bool.self, forKey: .isParked) ?? false
+        let heightFrac = try c.decodeIfPresent(Double.self, forKey: .heightFrac)
+        let topY = try c.decodeIfPresent(Double.self, forKey: .topY)
+        let aspectRatio = try c.decodeIfPresent(Double.self, forKey: .aspectRatio)
+        let redFrac = try c.decodeIfPresent(Double.self, forKey: .redFrac) ?? 0.0
+        let yellowFrac = try c.decodeIfPresent(Double.self, forKey: .yellowFrac) ?? 0.0
+        let oversized = try c.decodeIfPresent(Bool.self, forKey: .isOversizedCommercial)
+        let yellowEq = try c.decodeIfPresent(Bool.self, forKey: .isYellowHeavyEquip)
+        let ownRed = try c.decodeIfPresent(Bool.self, forKey: .isOwnRedSuvRisk)
+        let sedan = try c.decodeIfPresent(Bool.self, forKey: .isSedanCandidate)
+        self.init(
+            cx: cx, cy: cy, w: w, h: h, dist: dist, area: area, relVx: relVx, isParked: isParked,
+            heightFrac: heightFrac, topY: topY, aspectRatio: aspectRatio, redFrac: redFrac, yellowFrac: yellowFrac,
+            isOversizedCommercial: oversized, isYellowHeavyEquip: yellowEq, isOwnRedSuvRisk: ownRed, isSedanCandidate: sedan
+        )
     }
 
     public func toDictionary() -> [String: Any] {
@@ -148,12 +222,65 @@ public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
             "dist": (dist * 1000.0).rounded() / 1000.0,
             "area": (area * 10000.0).rounded() / 10000.0,
             "relVx": (relVx * 1000.0).rounded() / 1000.0,
-            "isParked": isParked
+            "isParked": isParked,
+            "heightFrac": (heightFrac * 1000.0).rounded() / 1000.0,
+            "topY": (topY * 1000.0).rounded() / 1000.0,
+            "aspectRatio": (aspectRatio * 1000.0).rounded() / 1000.0,
+            "redFrac": (redFrac * 1000.0).rounded() / 1000.0,
+            "yellowFrac": (yellowFrac * 1000.0).rounded() / 1000.0,
+            "isOversizedCommercial": isOversizedCommercial,
+            "isYellowHeavyEquip": isYellowHeavyEquip,
+            "isOwnRedSuvRisk": isOwnRedSuvRisk,
+            "isSedanCandidate": isSedanCandidate
         ]
     }
 }
 
-/// Stage-5.3 On-Foot Stealable Parked-Car Target (`ctx.obs.traffic.parkedCarTarget`).
+/// Stage-5.6.1 Seated Chase-Cam Ego Vehicle Profile (`ctx.obs.traffic.egoVehicle`).
+/// Enables instant (`< 0.5s`) bailout if the agent accidentally boards a box truck, bulldozer, or the user's registered Red SUV.
+public struct V3EgoVehicleSnapshot: Codable, Equatable, Sendable {
+    public let egoTallBoxy: Bool
+    public let egoRedFrac: Double
+    public let egoYellowFrac: Double
+    public let egoYellowHeavy: Bool
+    public let egoOwnRedSuvRisk: Bool
+    public let egoHeightFrac: Double
+    public let egoTopY: Double
+
+    public init(
+        egoTallBoxy: Bool = false,
+        egoRedFrac: Double = 0.0,
+        egoYellowFrac: Double = 0.0,
+        egoYellowHeavy: Bool? = nil,
+        egoOwnRedSuvRisk: Bool = false,
+        egoHeightFrac: Double = 0.0,
+        egoTopY: Double = 1.0
+    ) {
+        self.egoTallBoxy = egoTallBoxy
+        self.egoRedFrac = egoRedFrac.isFinite ? max(0.0, min(1.0, egoRedFrac)) : 0.0
+        self.egoYellowFrac = egoYellowFrac.isFinite ? max(0.0, min(1.0, egoYellowFrac)) : 0.0
+        self.egoYellowHeavy = egoYellowHeavy ?? (self.egoYellowFrac >= 0.16)
+        self.egoOwnRedSuvRisk = egoOwnRedSuvRisk
+        self.egoHeightFrac = egoHeightFrac.isFinite ? max(0.0, min(1.0, egoHeightFrac)) : 0.0
+        self.egoTopY = egoTopY.isFinite ? max(0.0, min(1.0, egoTopY)) : 1.0
+    }
+
+    public static let empty = V3EgoVehicleSnapshot()
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "egoTallBoxy": egoTallBoxy,
+            "egoRedFrac": (egoRedFrac * 1000.0).rounded() / 1000.0,
+            "egoYellowFrac": (egoYellowFrac * 1000.0).rounded() / 1000.0,
+            "egoYellowHeavy": egoYellowHeavy,
+            "egoOwnRedSuvRisk": egoOwnRedSuvRisk,
+            "egoHeightFrac": (egoHeightFrac * 1000.0).rounded() / 1000.0,
+            "egoTopY": (egoTopY * 1000.0).rounded() / 1000.0
+        ]
+    }
+}
+
+/// Stage-5.3 / 5.6.1 On-Foot Stealable Parked-Sedan Target (`ctx.obs.traffic.parkedCarTarget`).
 public struct V3ParkedCarTargetSnapshot: Codable, Equatable, Sendable {
     public let present: Bool
     public let cx: Double
@@ -161,19 +288,60 @@ public struct V3ParkedCarTargetSnapshot: Codable, Equatable, Sendable {
     public let area: Double
     /// True when ONLY fast horizontal pass-by vehicles (`|relVx| >= 0.30`) are visible (avoid sprinting into traffic!).
     public let isMovingFast: Bool
+    /// Stage-5.6.1 Sedan-only & own-Red-SUV protection metadata.
+    public let isSedanCandidate: Bool
+    public let isOversizedCommercial: Bool
+    public let isYellowHeavyEquip: Bool
+    public let isOwnRedSuvRisk: Bool
+    public let redFrac: Double
+    public let yellowFrac: Double
 
     public init(
         present: Bool = false,
         cx: Double = 0.0,
         dist: Double = 1.0,
         area: Double = 0.0,
-        isMovingFast: Bool = false
+        isMovingFast: Bool = false,
+        isSedanCandidate: Bool = false,
+        isOversizedCommercial: Bool = false,
+        isYellowHeavyEquip: Bool = false,
+        isOwnRedSuvRisk: Bool = false,
+        redFrac: Double = 0.0,
+        yellowFrac: Double = 0.0
     ) {
         self.present = present
         self.cx = cx.isFinite ? max(-1.0, min(1.0, cx)) : 0.0
         self.dist = dist.isFinite ? max(0.0, min(1.0, dist)) : 1.0
         self.area = area.isFinite ? max(0.0, min(1.0, area)) : 0.0
         self.isMovingFast = isMovingFast
+        self.isSedanCandidate = isSedanCandidate
+        self.isOversizedCommercial = isOversizedCommercial
+        self.isYellowHeavyEquip = isYellowHeavyEquip
+        self.isOwnRedSuvRisk = isOwnRedSuvRisk
+        self.redFrac = redFrac.isFinite ? max(0.0, min(1.0, redFrac)) : 0.0
+        self.yellowFrac = yellowFrac.isFinite ? max(0.0, min(1.0, yellowFrac)) : 0.0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case present, cx, dist, area, isMovingFast
+        case isSedanCandidate, isOversizedCommercial, isYellowHeavyEquip, isOwnRedSuvRisk, redFrac, yellowFrac
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            present: try c.decodeIfPresent(Bool.self, forKey: .present) ?? false,
+            cx: try c.decodeIfPresent(Double.self, forKey: .cx) ?? 0.0,
+            dist: try c.decodeIfPresent(Double.self, forKey: .dist) ?? 1.0,
+            area: try c.decodeIfPresent(Double.self, forKey: .area) ?? 0.0,
+            isMovingFast: try c.decodeIfPresent(Bool.self, forKey: .isMovingFast) ?? false,
+            isSedanCandidate: try c.decodeIfPresent(Bool.self, forKey: .isSedanCandidate) ?? false,
+            isOversizedCommercial: try c.decodeIfPresent(Bool.self, forKey: .isOversizedCommercial) ?? false,
+            isYellowHeavyEquip: try c.decodeIfPresent(Bool.self, forKey: .isYellowHeavyEquip) ?? false,
+            isOwnRedSuvRisk: try c.decodeIfPresent(Bool.self, forKey: .isOwnRedSuvRisk) ?? false,
+            redFrac: try c.decodeIfPresent(Double.self, forKey: .redFrac) ?? 0.0,
+            yellowFrac: try c.decodeIfPresent(Double.self, forKey: .yellowFrac) ?? 0.0
+        )
     }
 
     public static let empty = V3ParkedCarTargetSnapshot()
@@ -184,30 +352,38 @@ public struct V3ParkedCarTargetSnapshot: Codable, Equatable, Sendable {
             "cx": (cx * 1000.0).rounded() / 1000.0,
             "dist": (dist * 1000.0).rounded() / 1000.0,
             "area": (area * 10000.0).rounded() / 10000.0,
-            "isMovingFast": isMovingFast
+            "isMovingFast": isMovingFast,
+            "isSedanCandidate": isSedanCandidate,
+            "isOversizedCommercial": isOversizedCommercial,
+            "isYellowHeavyEquip": isYellowHeavyEquip,
+            "isOwnRedSuvRisk": isOwnRedSuvRisk,
+            "redFrac": (redFrac * 1000.0).rounded() / 1000.0,
+            "yellowFrac": (yellowFrac * 1000.0).rounded() / 1000.0
         ]
     }
 }
 
-/// Stage-5 + Stage-5.3 SemSeg `Vehicle` + Depth Traffic Sensor (`ctx.obs.traffic`).
+/// Stage-5 + Stage-5.3 + Stage-5.6.1 SemSeg `Vehicle` + Depth Traffic & Sedan Classifier (`ctx.obs.traffic`).
 public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
     /// 9 horizontal windshield bins (`x in [10%..90%]`, `y in [28%..68%]`), p90 nearness of non-ego `Vehicle` pixels in `[0, 1]`.
     public let vehProx9: [Double]
     public let leadCar: V3LeadCarSnapshot
     /// `[leftFree, centerFree, rightFree]` fused from `vehProx9`, `poleProx9`, `corridorDepth9`, `corridorRoad9` + lower-band Road SemSeg.
     public let openLaneMask: [Bool]
-    /// Stage-5.3: up to Top-6 non-ego `SemSeg Vehicle` connected-component blobs with causal `relVx` & `isParked`.
+    /// Stage-5.3/5.6.1: up to Top-6 non-ego `SemSeg Vehicle` connected-component blobs with causal `relVx`, `isParked` & sedan/own-SUV classification.
     public let cars: [V3CarBlobSnapshot]
     /// Stage-5.3: lower-left (`x:[0..24%], y:[54..94%]`, excl. minimap) blind-spot collision proximity in `[0, 1]`.
     public let blindSpotLeft: Double
     /// Stage-5.3: lower-right (`x:[76..100%], y:[54..94%]`) blind-spot collision proximity in `[0, 1]`.
     public let blindSpotRight: Double
-    /// Stage-5.3: best slow/stationary stealable vehicle target for `on_foot` approach (flags `isMovingFast` on fast pass-bys).
+    /// Stage-5.3/5.6.1: best slow/stationary stealable SEDAN target for `on_foot` approach (hard-skips box trucks, bulldozers & own Red SUV!).
     public let parkedCarTarget: V3ParkedCarTargetSnapshot
     /// Stage-5.3: true when `egoCarCoverage >= 0.25` (cross-modal seated-vehicle latch reinforcing `s1`).
     public let egoCarVisible: Bool
     /// Stage-5.3: `SemSeg Vehicle` fraction inside chase-cam ego box (`x:[34..66%], y:[58..92%]`) in `[0, 1]`.
     public let egoCarCoverage: Double
+    /// Stage-5.6.1: Seated chase-cam ego vehicle classification (`egoTallBoxy`, `egoRedFrac`, `egoYellowFrac`, `egoYellowHeavy`, `egoOwnRedSuvRisk`).
+    public let egoVehicle: V3EgoVehicleSnapshot
 
     public init(
         vehProx9: [Double] = Array(repeating: 0.0, count: 9),
@@ -218,7 +394,8 @@ public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
         blindSpotRight: Double = 0.0,
         parkedCarTarget: V3ParkedCarTargetSnapshot = .empty,
         egoCarVisible: Bool = false,
-        egoCarCoverage: Double = 0.0
+        egoCarCoverage: Double = 0.0,
+        egoVehicle: V3EgoVehicleSnapshot = .empty
     ) {
         self.vehProx9 = (vehProx9.count == 9 ? vehProx9 : Array(repeating: 0.0, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
@@ -231,11 +408,12 @@ public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
         self.parkedCarTarget = parkedCarTarget
         self.egoCarVisible = egoCarVisible
         self.egoCarCoverage = egoCarCoverage.isFinite ? max(0.0, min(1.0, egoCarCoverage)) : 0.0
+        self.egoVehicle = egoVehicle
     }
 
     private enum CodingKeys: String, CodingKey {
         case vehProx9, leadCar, openLaneMask
-        case cars, blindSpotLeft, blindSpotRight, parkedCarTarget, egoCarVisible, egoCarCoverage
+        case cars, blindSpotLeft, blindSpotRight, parkedCarTarget, egoCarVisible, egoCarCoverage, egoVehicle
     }
 
     public init(from decoder: Decoder) throws {
@@ -249,10 +427,11 @@ public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
         let pct = try c.decodeIfPresent(V3ParkedCarTargetSnapshot.self, forKey: .parkedCarTarget) ?? .empty
         let eVis = try c.decodeIfPresent(Bool.self, forKey: .egoCarVisible) ?? false
         let eCov = try c.decodeIfPresent(Double.self, forKey: .egoCarCoverage) ?? 0.0
+        let eVeh = try c.decodeIfPresent(V3EgoVehicleSnapshot.self, forKey: .egoVehicle) ?? .empty
         self.init(
             vehProx9: vp9, leadCar: lc, openLaneMask: olm,
             cars: cars, blindSpotLeft: bsL, blindSpotRight: bsR,
-            parkedCarTarget: pct, egoCarVisible: eVis, egoCarCoverage: eCov
+            parkedCarTarget: pct, egoCarVisible: eVis, egoCarCoverage: eCov, egoVehicle: eVeh
         )
     }
 
@@ -268,12 +447,13 @@ public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
             "blindSpotRight": (blindSpotRight * 1000.0).rounded() / 1000.0,
             "parkedCarTarget": parkedCarTarget.toDictionary(),
             "egoCarVisible": egoCarVisible,
-            "egoCarCoverage": (egoCarCoverage * 1000.0).rounded() / 1000.0
+            "egoCarCoverage": (egoCarCoverage * 1000.0).rounded() / 1000.0,
+            "egoVehicle": egoVehicle.toDictionary()
         ]
     }
 }
 
-/// Stage-5 Minimap 4-Point Lookahead + Destination Lock (`ctx.obs.route`).
+/// Stage-5 / 5.6.1 Minimap 4-Point Lookahead + Destination Lock + Personal Vehicle Icon Radar (`ctx.obs.route`).
 public struct V3RouteSnapshot: Codable, Equatable, Sendable {
     public let active: Bool
     /// 4 radial lookahead steers `[s10, s25, s50, s80]` in `[-1, +1]` at ~10%, 25%, 50%, 80% of forward minimap span.
@@ -286,6 +466,12 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
     public let destBearing: Double
     /// Normalized distance from player arrow to destination in `[0, 1]` (`< 0.35` = garage entry zone; `1.0` when absent).
     public let destDistNorm: Double
+    /// Stage-5.6.1: True when the player's own registered personal vehicle icon (`🚗` / cyan-green car glyph) is visible on the minimap.
+    public let personalCarVisible: Bool
+    /// Stage-5.6.1: Normalized distance from player arrow to the personal vehicle icon in `[0, 1]` (`1.0` when absent).
+    public let personalCarDistNorm: Double
+    /// Stage-5.6.1: Heading-corrected normalized bearing `[-1, +1]` toward the personal vehicle icon (`0.0` when absent).
+    public let personalCarBearing: Double
 
     public init(
         active: Bool = false,
@@ -293,7 +479,10 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
         turnAheadDeg: Double = 0.0,
         destInMinimap: Bool = false,
         destBearing: Double = 0.0,
-        destDistNorm: Double = 1.0
+        destDistNorm: Double = 1.0,
+        personalCarVisible: Bool = false,
+        personalCarDistNorm: Double = 1.0,
+        personalCarBearing: Double = 0.0
     ) {
         self.active = active
         self.steer4 = (steer4.count == 4 ? steer4 : [0.0, 0.0, 0.0, 0.0]).map {
@@ -303,6 +492,29 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
         self.destInMinimap = destInMinimap
         self.destBearing = destBearing.isFinite ? max(-1.0, min(1.0, destBearing)) : 0.0
         self.destDistNorm = destDistNorm.isFinite ? max(0.0, min(1.0, destDistNorm)) : 1.0
+        self.personalCarVisible = personalCarVisible
+        self.personalCarDistNorm = personalCarDistNorm.isFinite ? max(0.0, min(1.0, personalCarDistNorm)) : 1.0
+        self.personalCarBearing = personalCarBearing.isFinite ? max(-1.0, min(1.0, personalCarBearing)) : 0.0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case active, steer4, turnAheadDeg, destInMinimap, destBearing, destDistNorm
+        case personalCarVisible, personalCarDistNorm, personalCarBearing
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            active: try c.decodeIfPresent(Bool.self, forKey: .active) ?? false,
+            steer4: try c.decodeIfPresent([Double].self, forKey: .steer4) ?? [0.0, 0.0, 0.0, 0.0],
+            turnAheadDeg: try c.decodeIfPresent(Double.self, forKey: .turnAheadDeg) ?? 0.0,
+            destInMinimap: try c.decodeIfPresent(Bool.self, forKey: .destInMinimap) ?? false,
+            destBearing: try c.decodeIfPresent(Double.self, forKey: .destBearing) ?? 0.0,
+            destDistNorm: try c.decodeIfPresent(Double.self, forKey: .destDistNorm) ?? 1.0,
+            personalCarVisible: try c.decodeIfPresent(Bool.self, forKey: .personalCarVisible) ?? false,
+            personalCarDistNorm: try c.decodeIfPresent(Double.self, forKey: .personalCarDistNorm) ?? 1.0,
+            personalCarBearing: try c.decodeIfPresent(Double.self, forKey: .personalCarBearing) ?? 0.0
+        )
     }
 
     public static let empty = V3RouteSnapshot()
@@ -314,7 +526,10 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
             "turnAheadDeg": (turnAheadDeg * 10.0).rounded() / 10.0,
             "destInMinimap": destInMinimap,
             "destBearing": (destBearing * 1000.0).rounded() / 1000.0,
-            "destDistNorm": (destDistNorm * 1000.0).rounded() / 1000.0
+            "destDistNorm": (destDistNorm * 1000.0).rounded() / 1000.0,
+            "personalCarVisible": personalCarVisible,
+            "personalCarDistNorm": (personalCarDistNorm * 1000.0).rounded() / 1000.0,
+            "personalCarBearing": (personalCarBearing * 1000.0).rounded() / 1000.0
         ]
     }
 }
@@ -666,7 +881,8 @@ public struct V3TrafficTracker: Sendable {
         corridorDepth9: [Double],
         corridorRoad9: [Double],
         nowTs: TimeInterval,
-        maskEgoVehicle: Bool = true
+        maskEgoVehicle: Bool = true,
+        pixelBuffer: CVPixelBuffer? = nil
     ) -> V3TrafficSnapshot {
         let frame = Self.computeTrafficFrame(
             depthArr: depthArr,
@@ -713,12 +929,14 @@ public struct V3TrafficTracker: Sendable {
             closingRate: closingRate
         )
 
-        // Stage-5.3: Zero-extra-model 72x128 SemSeg Vehicle multi-car blob tracker, blind-spot guard, parkedCarTarget & egoCarCoverage (< 0.05 ms CPU)
+        // Stage-5.3 + Stage-5.6.1: Zero-extra-model 72x128 SemSeg Vehicle multi-car blob tracker,
+        // sedan-only & own-Red-SUV pixel classifier, blind-spot guard, parkedCarTarget & egoVehicle (< 0.06 ms CPU)
         let s53 = extractStage53BlobsAndBlindSpots(
             depthArr: depthArr,
             semArr: semArr,
             dtRaw: dtRaw,
-            maskEgoVehicle: maskEgoVehicle
+            maskEgoVehicle: maskEgoVehicle,
+            pixelBuffer: pixelBuffer
         )
 
         return V3TrafficSnapshot(
@@ -730,7 +948,8 @@ public struct V3TrafficTracker: Sendable {
             blindSpotRight: s53.blindSpotRight,
             parkedCarTarget: s53.parkedCarTarget,
             egoCarVisible: s53.egoCarVisible,
-            egoCarCoverage: s53.egoCarCoverage
+            egoCarCoverage: s53.egoCarCoverage,
+            egoVehicle: s53.egoVehicle
         )
     }
 
@@ -738,24 +957,26 @@ public struct V3TrafficTracker: Sendable {
         depthArr: MLMultiArray?,
         semArr: MLMultiArray?,
         dtRaw: TimeInterval,
-        maskEgoVehicle: Bool
+        maskEgoVehicle: Bool,
+        pixelBuffer: CVPixelBuffer? = nil
     ) -> (
         cars: [V3CarBlobSnapshot],
         blindSpotLeft: Double,
         blindSpotRight: Double,
         parkedCarTarget: V3ParkedCarTargetSnapshot,
         egoCarVisible: Bool,
-        egoCarCoverage: Double
+        egoCarCoverage: Double,
+        egoVehicle: V3EgoVehicleSnapshot
     ) {
         guard let dArr = depthArr, let sArr = semArr else {
             priorBlobs.removeAll(keepingCapacity: true)
-            return ([], 0.0, 0.0, .empty, false, 0.0)
+            return ([], 0.0, 0.0, .empty, false, 0.0, .empty)
         }
         let dRank = dArr.shape.count
         let sRank = sArr.shape.count
         guard dRank >= 2, sRank >= 3 else {
             priorBlobs.removeAll(keepingCapacity: true)
-            return ([], 0.0, 0.0, .empty, false, 0.0)
+            return ([], 0.0, 0.0, .empty, false, 0.0, .empty)
         }
         let dH = dArr.shape[dRank - 2].intValue
         let dW = dArr.shape[dRank - 1].intValue
@@ -764,7 +985,7 @@ public struct V3TrafficTracker: Sendable {
         let sW = sArr.shape[sRank - 1].intValue
         guard dH >= 8, dW >= 18, sC >= 4, sH >= 8, sW >= 18 else {
             priorBlobs.removeAll(keepingCapacity: true)
-            return ([], 0.0, 0.0, .empty, false, 0.0)
+            return ([], 0.0, 0.0, .empty, false, 0.0, .empty)
         }
 
         let numClasses = min(8, sC)
@@ -787,7 +1008,7 @@ public struct V3TrafficTracker: Sendable {
             readDepth = { Float(p[$0]) }
         default:
             priorBlobs.removeAll(keepingCapacity: true)
-            return ([], 0.0, 0.0, .empty, false, 0.0)
+            return ([], 0.0, 0.0, .empty, false, 0.0, .empty)
         }
 
         let isVehClass: (Int) -> Bool
@@ -821,7 +1042,86 @@ public struct V3TrafficTracker: Sendable {
             }
         default:
             priorBlobs.removeAll(keepingCapacity: true)
-            return ([], 0.0, 0.0, .empty, false, 0.0)
+            return ([], 0.0, 0.0, .empty, false, 0.0, .empty)
+        }
+
+        // Stage-5.6.1: Optional zero-alloc NV12 / BGRA color sampler for Sedan-Only + Own-Red-SUV pixel classification (< 0.02 ms)
+        var pbLocked = false
+        var pbW = 0
+        var pbH = 0
+        var readRGBNorm: ((Double, Double) -> (Int, Int, Int))? = nil
+        if let pb = pixelBuffer {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            pbLocked = true
+            pbW = CVPixelBufferGetWidth(pb)
+            pbH = CVPixelBufferGetHeight(pb)
+            let fmt = CVPixelBufferGetPixelFormatType(pb)
+            if pbW >= 16 && pbH >= 16 {
+                switch fmt {
+                case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA, kCVPixelFormatType_32ARGB:
+                    if let base = CVPixelBufferGetBaseAddress(pb) {
+                        let bpr = CVPixelBufferGetBytesPerRow(pb)
+                        let ptr = base.assumingMemoryBound(to: UInt8.self)
+                        let wMax = pbW - 1
+                        let hMax = pbH - 1
+                        let f = fmt
+                        readRGBNorm = { xn, yn in
+                            let px = max(0, min(wMax, Int(xn * Double(wMax + 1))))
+                            let py = max(0, min(hMax, Int(yn * Double(hMax + 1))))
+                            let off = py * bpr + px * 4
+                            if f == kCVPixelFormatType_32BGRA {
+                                return (Int(ptr[off + 2]), Int(ptr[off + 1]), Int(ptr[off]))
+                            } else if f == kCVPixelFormatType_32RGBA {
+                                return (Int(ptr[off]), Int(ptr[off + 1]), Int(ptr[off + 2]))
+                            } else {
+                                return (Int(ptr[off + 1]), Int(ptr[off + 2]), Int(ptr[off + 3]))
+                            }
+                        }
+                    }
+                case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+                    if CVPixelBufferGetPlaneCount(pb) >= 2,
+                       let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                       let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
+                        let yBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+                        let uvBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+                        let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+                        let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+                        let wMax = pbW - 1
+                        let hMax = pbH - 1
+                        let isFull = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                        readRGBNorm = { xn, yn in
+                            let px = max(0, min(wMax, Int(xn * Double(wMax + 1))))
+                            let py = max(0, min(hMax, Int(yn * Double(hMax + 1))))
+                            let yRaw = Double(yPtr[py * yBpr + px])
+                            let uvOff = (py >> 1) * uvBpr + ((px >> 1) << 1)
+                            let cb = Double(uvPtr[uvOff]) - 128.0
+                            let cr = Double(uvPtr[uvOff + 1]) - 128.0
+                            let yVal = isFull ? yRaw : max(0.0, (yRaw - 16.0) * 1.164383)
+                            let r = max(0, min(255, Int(yVal + 1.402 * cr)))
+                            let g = max(0, min(255, Int(yVal - 0.344136 * cb - 0.714136 * cr)))
+                            let b = max(0, min(255, Int(yVal + 1.772 * cb)))
+                            return (r, g, b)
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        defer {
+            if pbLocked, let pb = pixelBuffer {
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            }
+        }
+
+        // Calibrated on real 720p GTA VI frames (`red_suv_e90.png` crimson median RGB=[82,17,21], `e90_c03_15s.png` vs dark SUV=0.000)
+        @inline(__always)
+        func isCrimsonRed(_ r: Int, _ g: Int, _ b: Int) -> Bool {
+            return r >= 55 && (r - g) >= 24 && (r - b) >= 20 && Double(r) > Double(max(g, b)) * 1.40
+        }
+        @inline(__always)
+        func isYellowEquip(_ r: Int, _ g: Int, _ b: Int) -> Bool {
+            return r >= 130 && g >= 100 && (r - b) >= 55 && (g - b) >= 40 && abs(r - g) <= 55
         }
 
         let gw = Self.blobGridW // 128
@@ -831,6 +1131,11 @@ public struct V3TrafficTracker: Sendable {
 
         var egoBoxTotal = 0
         var egoBoxVeh = 0
+        var egoTrapVehTotal = 0
+        var egoTrapRedHits = 0
+        var egoTrapYellowHits = 0
+        var egoMinY = gh
+        var egoMaxY = -1
         var bsLeftTotal = 0
         var bsLeftVeh = 0
         var bsLeftNearSum = 0.0
@@ -838,7 +1143,7 @@ public struct V3TrafficTracker: Sendable {
         var bsRightVeh = 0
         var bsRightNearSum = 0.0
 
-        // Pass 1: single 72x128 scan filling blobMask, blobDepth, egoCarCoverage & blindSpotLeft/Right
+        // Pass 1: single 72x128 scan filling blobMask, blobDepth, egoCarCoverage, egoVehicle & blindSpotLeft/Right
         for gy in 0..<gh {
             let yNorm = (Double(gy) + 0.5) * invGH
             let sy = min(sH - 1, (gy * sH) / gh)
@@ -848,6 +1153,7 @@ public struct V3TrafficTracker: Sendable {
             let gRow = gy * gw
 
             let inEgoY = (yNorm >= 0.58 && yNorm <= 0.92)
+            let inEgoProfileY = (yNorm >= 0.34 && yNorm <= 0.94)
             let inBlindY = (yNorm >= 0.54 && yNorm <= 0.94)
             let inEgoTrapY = (maskEgoVehicle && yNorm >= 0.52)
             let egoHalfW = inEgoTrapY ? (0.16 + 0.12 * min(1.0, (yNorm - 0.52) / 0.16)) : 0.0
@@ -866,6 +1172,22 @@ public struct V3TrafficTracker: Sendable {
                 if inEgoY && xNorm >= 0.34 && xNorm <= 0.66 {
                     egoBoxTotal &+= 1
                     if veh { egoBoxVeh &+= 1 }
+                }
+
+                // Stage-5.6.1 Ego Vehicle profile (height/tallBoxy + crimson Red SUV + yellow heavy equip)
+                if veh && inEgoProfileY && xNorm >= 0.32 && xNorm <= 0.68 {
+                    let dxEgo = min(dW - 1, (gx * dW) / gw)
+                    let dEgo = readDepth(dRow + dxEgo * dSW)
+                    if yNorm >= 0.54 || (dEgo.isFinite && dEgo >= 0.68) {
+                        egoTrapVehTotal &+= 1
+                        if gy < egoMinY { egoMinY = gy }
+                        if gy > egoMaxY { egoMaxY = gy }
+                        if let rgbFn = readRGBNorm {
+                            let (r, g, b) = rgbFn(xNorm, yNorm)
+                            if isCrimsonRed(r, g, b) { egoTrapRedHits &+= 1 }
+                            if isYellowEquip(r, g, b) { egoTrapYellowHits &+= 1 }
+                        }
+                    }
                 }
 
                 let inEgoTrap = inEgoTrapY && (abs(xNorm - 0.50) <= egoHalfW)
@@ -904,6 +1226,25 @@ public struct V3TrafficTracker: Sendable {
 
         let egoCarCoverage = egoBoxTotal > 0 ? max(0.0, min(1.0, Double(egoBoxVeh) / Double(egoBoxTotal))) : 0.0
         let egoCarVisible = egoCarCoverage >= 0.25
+        let egoVehicleSnap: V3EgoVehicleSnapshot = {
+            guard egoCarVisible || egoTrapVehTotal >= 80 else { return .empty }
+            let egoTopY = (egoMinY <= egoMaxY) ? (Double(egoMinY) * invGH) : 1.0
+            let egoHeightFrac = (egoMinY <= egoMaxY) ? (Double(egoMaxY - egoMinY + 1) * invGH) : 0.0
+            let egoRedFrac = egoTrapVehTotal > 0 ? (Double(egoTrapRedHits) / Double(egoTrapVehTotal)) : 0.0
+            let egoYellowFrac = egoTrapVehTotal > 0 ? (Double(egoTrapYellowHits) / Double(egoTrapVehTotal)) : 0.0
+            let egoTallBoxy = (egoCarCoverage >= 0.30) && (egoTopY <= 0.44 || egoHeightFrac >= 0.46)
+            let egoYellowHeavy = (egoYellowFrac >= 0.16)
+            let egoOwnRedSuvRisk = (egoRedFrac >= 0.18) && (egoCarCoverage >= 0.22 || egoHeightFrac >= 0.22)
+            return V3EgoVehicleSnapshot(
+                egoTallBoxy: egoTallBoxy,
+                egoRedFrac: egoRedFrac,
+                egoYellowFrac: egoYellowFrac,
+                egoYellowHeavy: egoYellowHeavy,
+                egoOwnRedSuvRisk: egoOwnRedSuvRisk,
+                egoHeightFrac: egoHeightFrac,
+                egoTopY: egoTopY
+            )
+        }()
 
         let bsLeftCov = bsLeftTotal > 0 ? Double(bsLeftVeh) / Double(bsLeftTotal) : 0.0
         let bsLeftMeanNear = bsLeftVeh > 0 ? (bsLeftNearSum / Double(bsLeftVeh)) : 0.0
@@ -919,8 +1260,11 @@ public struct V3TrafficTracker: Sendable {
             let cy: Double
             let w: Double
             let h: Double
+            let topY: Double
             let dist: Double
             let area: Double
+            let redFrac: Double
+            let yellowFrac: Double
         }
         var rawBlobs: [RawBlob] = []
         rawBlobs.reserveCapacity(12)
@@ -936,6 +1280,7 @@ public struct V3TrafficTracker: Sendable {
 
             var minX = gw, maxX = 0, minY = gh, maxY = 0
             var sumX = 0, sumY = 0, count = 0
+            var redHits = 0, yellowHits = 0
             for i in 0..<16 { depthHist[i] = 0 }
 
             while qHead < qTail {
@@ -952,6 +1297,11 @@ public struct V3TrafficTracker: Sendable {
                 count &+= 1
                 let db = max(0, min(15, Int((blobDepth[cur] * 15.999))))
                 depthHist[db] &+= 1
+                if let rgbFn = readRGBNorm {
+                    let (r, g, b) = rgbFn((Double(cx) + 0.5) * invGW, (Double(cy) + 0.5) * invGH)
+                    if isCrimsonRed(r, g, b) { redHits &+= 1 }
+                    if isYellowEquip(r, g, b) { yellowHits &+= 1 }
+                }
 
                 if cx > 0 && blobMask[cur - 1] == 1 {
                     blobMask[cur - 1] = 2
@@ -994,12 +1344,15 @@ public struct V3TrafficTracker: Sendable {
                 cy: max(0.0, min(1.0, meanYNorm)),
                 w: max(0.0, min(1.0, Double(maxX - minX + 1) * invGW)),
                 h: max(0.0, min(1.0, Double(maxY - minY + 1) * invGH)),
+                topY: max(0.0, min(1.0, Double(minY) * invGH)),
                 dist: max(0.0, min(1.0, 1.0 - p85Near)),
-                area: max(0.0, min(1.0, Double(count) / Double(Self.blobGridCount)))
+                area: max(0.0, min(1.0, Double(count) / Double(Self.blobGridCount))),
+                redFrac: Double(redHits) / Double(count),
+                yellowFrac: Double(yellowHits) / Double(count)
             ))
         }
 
-        // Pass 3: Causal relVx matching against nearest prior blob + Top-6 selection + parkedCarTarget
+        // Pass 3: Causal relVx matching against nearest prior blob + Top-6 selection + Sedan-Only parkedCarTarget
         let validDt = (dtRaw > 0.002 && dtRaw <= 0.65)
         let dtClamped = validDt ? max(0.015, min(0.35, dtRaw)) : 0.033
         var usedPrior = [Bool](repeating: false, count: priorBlobs.count)
@@ -1036,36 +1389,59 @@ public struct V3TrafficTracker: Sendable {
                 }
             }
             let isParked = (abs(relVx) < 0.18 && rb.area >= 0.008)
+            let aspectRatio = rb.h > 1e-4 ? (rb.w * 16.0) / (rb.h * 9.0) : 1.5
+            let isOversizedCommercial = (rb.h >= 0.30 || rb.topY <= 0.34 || (rb.area >= 0.08 && aspectRatio < 1.05))
+            let isYellowHeavyEquip = (rb.yellowFrac >= 0.18)
+            let isOwnRedSuvRisk = (rb.redFrac >= 0.18 && (aspectRatio < 1.45 || rb.h >= 0.20))
+            let isSedanCandidate = !isOversizedCommercial && !isYellowHeavyEquip && !isOwnRedSuvRisk
             tracked.append(V3CarBlobSnapshot(
                 cx: rb.cx, cy: rb.cy, w: rb.w, h: rb.h,
-                dist: rb.dist, area: rb.area, relVx: relVx, isParked: isParked
+                dist: rb.dist, area: rb.area, relVx: relVx, isParked: isParked,
+                heightFrac: rb.h, topY: rb.topY, aspectRatio: aspectRatio,
+                redFrac: rb.redFrac, yellowFrac: rb.yellowFrac,
+                isOversizedCommercial: isOversizedCommercial,
+                isYellowHeavyEquip: isYellowHeavyEquip,
+                isOwnRedSuvRisk: isOwnRedSuvRisk,
+                isSedanCandidate: isSedanCandidate
             ))
             nextPrior.append(PriorCarBlob(cx: rb.cx, cy: rb.cy, dist: rb.dist, emaVx: relVx))
         }
         priorBlobs = nextPrior
 
-        // Parked-car target for on-foot stealing: prefer closest/largest slow car (`|relVx| < 0.30`);
-        // flag `isMovingFast = true, present = false` if ONLY fast pass-by traffic is visible!
+        // Stage-5.6.1 Sedan-Only Parked-Car Target:
+        // STRONGLY prefer `isSedanCandidate == true` & HARD-SKIP oversized commercial trucks, yellow heavy equipment, and own Red SUV!
         var parkedTarget = V3ParkedCarTargetSnapshot.empty
-        if let slowBest = tracked.first(where: { abs($0.relVx) < 0.30 && $0.area >= 0.006 && $0.dist <= 0.85 }) {
+        if let slowBest = tracked.first(where: { $0.isSedanCandidate && abs($0.relVx) < 0.30 && $0.area >= 0.006 && $0.dist <= 0.85 }) {
             parkedTarget = V3ParkedCarTargetSnapshot(
                 present: true,
                 cx: slowBest.cx,
                 dist: slowBest.dist,
                 area: slowBest.area,
-                isMovingFast: false
+                isMovingFast: false,
+                isSedanCandidate: true,
+                isOversizedCommercial: false,
+                isYellowHeavyEquip: false,
+                isOwnRedSuvRisk: false,
+                redFrac: slowBest.redFrac,
+                yellowFrac: slowBest.yellowFrac
             )
-        } else if let fastCar = tracked.first(where: { abs($0.relVx) >= 0.30 && $0.area >= 0.006 }) {
+        } else if let fastCar = tracked.first(where: { $0.isSedanCandidate && abs($0.relVx) >= 0.30 && $0.area >= 0.006 }) {
             parkedTarget = V3ParkedCarTargetSnapshot(
                 present: false,
                 cx: fastCar.cx,
                 dist: fastCar.dist,
                 area: fastCar.area,
-                isMovingFast: true
+                isMovingFast: true,
+                isSedanCandidate: true,
+                isOversizedCommercial: false,
+                isYellowHeavyEquip: false,
+                isOwnRedSuvRisk: false,
+                redFrac: fastCar.redFrac,
+                yellowFrac: fastCar.yellowFrac
             )
         }
 
-        return (tracked, blindSpotLeft, blindSpotRight, parkedTarget, egoCarVisible, egoCarCoverage)
+        return (tracked, blindSpotLeft, blindSpotRight, parkedTarget, egoCarVisible, egoCarCoverage, egoVehicleSnap)
     }
 }
 
