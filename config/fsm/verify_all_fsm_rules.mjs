@@ -13735,6 +13735,140 @@ test("Pit Stop 110 Addendum (#945 v108-addendum-cooldown-mapcard — 2/2 Branch-
   assert.ok(cdRes && cdRes.reason === "paynspray_branch_on_cooldown" && cdRes.branchOnCooldown === true, `expected paynspray_branch_on_cooldown exit, got ${JSON.stringify(cdRes)}`);
 });
 
+test("Pit Stop 112 (v109-uphill-and-audio-hooks — 1/4 E111 c07/c08 Hill-Climb Torque Boost): open uphill ramp (uC>=0.55, no close leadCar, egoSpeed=0.07<0.15, curved lx) lifts throttle smoothly up to r2=0.58, stays calm (<=0.44/0.34) at egoSpeed>=0.22, and NEVER boosts into a close leadCar!", () => {
+  const hHill = createHost({ matcher: () => 0.0 });
+  hHill.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  // (a) Slow uphill curved ramp (`egoSpeed=0.07`, `uC=0.75`, `minimapNavSteer=0.40`):
+  const rClimb = hHill.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.07, minimapDiff: 0.60, motion: 1.5,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.40,
+    upperHoodLCR: [0.68, 0.75, 0.77],
+    corridorDepth9: [0.70, 0.72, 0.75, 0.75, 0.75, 0.75, 0.78, 0.78, 0.75],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.85, 0.85, 0.80, 0.70, 0.55],
+  }));
+  assert.equal(rClimb.flags.lastMaskedInputs.length, 0);
+  assert.ok(rClimb.action.r2 >= 0.56 && rClimb.action.r2 <= 0.58 + 1e-6, `slow uphill open ramp (v=0.07) must lift r2 up to ~0.58, got ${rClimb.action.r2}`);
+
+  // (b) Same curved ramp at normal cruise (`egoSpeed=0.25`): stays calmed `<= 0.34`!
+  const hNorm = createHost({ matcher: () => 0.0 });
+  hNorm.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rNorm = hNorm.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, minimapDiff: 6.0, motion: 5.0,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.40,
+    upperHoodLCR: [0.68, 0.75, 0.77],
+    corridorDepth9: [0.70, 0.72, 0.75, 0.75, 0.75, 0.75, 0.78, 0.78, 0.75],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.85, 0.85, 0.80, 0.70, 0.55],
+  }));
+  assert.ok(rNorm.action.r2 <= 0.34 + 1e-6, `normal cruise speed (v=0.25) turning must stay calmed <=0.34, got ${rNorm.action.r2}`);
+
+  // (c) Slow speed with close leadCar (`dist=0.30 < 0.40`): NEVER applies hill-climb boost!
+  const hBlk = createHost({ matcher: () => 0.0 });
+  hBlk.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rBlk = hBlk.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.07, minimapDiff: 0.60, motion: 1.0,
+    upperHoodLCR: [0.75, 0.70, 0.75],
+    corridorDepth9: [0.75, 0.75, 0.75, 0.70, 0.70, 0.70, 0.75, 0.75, 0.75],
+    corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    traffic: { leadCar: { present: true, cx: 0.0, width: 0.25, dist: 0.30, closingRate: 0.05 }, openLaneMask: [false, false, false] },
+  }));
+  assert.equal(rBlk.action.r2, 0.0, `close leadCar (dist=0.30) must NEVER get hill-climb boost, got r2=${rBlk.action.r2}`);
+});
+
+test("Pit Stop 112 (v109-uphill-and-audio-hooks — 2/4 Open-Road Fast-Stuck Guard): rolling uphill on wide-open ramp (uC=0.75, mmDiff=0.40>=0.35) NEVER triggers ego_stuck_rev over 3.0s; genuinely dead-stopped on open road (mmDiff=0.12<0.20) waits >=1.6s instead of 0.85s (0 K6 masks)!", () => {
+  // (a) Rolling forward slowly on wide-open uphill ramp (`mmDiff = 0.40 >= 0.35`) -> ZERO false reverses!
+  const hOpen = createHost({ matcher: () => 0.0 });
+  hOpen.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  for (let i = 0; i < 32; i++) {
+    const step = hOpen.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.04, minimapDiff: 0.40, motion: 0.60,
+      upperHoodLCR: [0.68, 0.75, 0.77],
+      corridorDepth9: [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.notEqual(step.action.tag, "pos:ego_stuck_rev", `rolling open uphill ramp (mmDiff=0.40) must NEVER reverse at tick ${i}`);
+  }
+
+  // (b) Genuinely dead-stopped on open road (`uC=0.75, mmDiff=0.12 < 0.20`): waits until >=1.6s (NOT 0.85s)!
+  const hDead = createHost({ matcher: () => 0.0 });
+  hDead.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  let deadRevTick = -1;
+  for (let i = 0; i < 25; i++) {
+    const step = hDead.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.02, minimapDiff: 0.12, motion: 0.50,
+      upperHoodLCR: [0.68, 0.75, 0.77],
+      corridorDepth9: [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") { deadRevTick = i; break; }
+  }
+  assert.ok(deadRevTick >= 15 && deadRevTick <= 18, `open-road dead-stop (mmDiff<0.20) must wait >=1.6s (ticks 15..18, NOT 0.85s), got tick=${deadRevTick}`);
+});
+
+test("Pit Stop 112 (v109-uphill-and-audio-hooks — 3/4 Stage-5.6.5 obs.audio Tire Screech Traction Control & Wall Scrape Clearance): tireScreech>=0.55 cuts r2*0.78, scrape>=0.55 nudges ±0.14 away from closer lowerWingDepthLR wall, and absent/inactive obs.audio is a clean no-op!", () => {
+  const hostA = createHost();
+  const C = hostA.sandbox.__FSM_DRIVING_CORE__;
+  const p = {
+    minBinClearance: 0.35, wRoad: 0.34, wNav: 0.52, wCenter: 0.14, wRoadNoNav: 0.60, wCenterNoNav: 0.40,
+    corridorCruiseR2: 0.44, corridorSteerGain: 0.85, maxSteer: 0.85, hoodNearThresh: 0.56, egoHighSpeedThresh: 0.35,
+  };
+  const baseAudioObs = makeObs({
+    s1: "in_vehicle", egoSpeed: 0.25,
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.85, 0.90, 0.85, 0.80, 0.75, 0.70],
+    lowerWingDepthLR: [0.22, 0.78],
+  });
+  const silent = C.computeCorridorSteerAndThrottle(baseAudioObs, 0.85, 0.85, 0.85, p, 0.25, true, null);
+  const inactive = C.computeCorridorSteerAndThrottle(Object.assign({}, baseAudioObs, { audio: { active: false, tireScreech: 0.95, scrape: 0.95 } }), 0.85, 0.85, 0.85, p, 0.25, true, null);
+  assert.equal(inactive.r2, silent.r2, "inactive obs.audio must be exact no-op");
+  assert.equal(inactive.lx, silent.lx, "inactive obs.audio must be exact no-op");
+
+  const screech = C.computeCorridorSteerAndThrottle(Object.assign({}, baseAudioObs, { audio: { active: true, tireScreech: 0.72 } }), 0.85, 0.85, 0.85, p, 0.25, true, null);
+  assert.ok(Math.abs(screech.r2 - silent.r2 * 0.78) < 1e-4, `tireScreech>=0.55 must apply 0.78x traction control (base=${silent.r2}, screech=${screech.r2})`);
+
+  const scrapeL = C.computeCorridorSteerAndThrottle(Object.assign({}, baseAudioObs, { audio: { active: true, scrape: 0.75 } }), 0.85, 0.85, 0.85, p, 0.25, true, null);
+  assert.ok(scrapeL.lx >= silent.lx + 0.13, `scrape>=0.55 with tight left wall [0.22,0.78] must nudge +0.14 right (base=${silent.lx}, scrape=${scrapeL.lx})`);
+
+  const scrapeR = C.computeCorridorSteerAndThrottle(Object.assign({}, baseAudioObs, { lowerWingDepthLR: [0.78, 0.22], audio: { active: true, scrape: 0.75 } }), 0.85, 0.85, 0.85, p, 0.25, true, null);
+  assert.ok(scrapeR.lx <= silent.lx - 0.13, `scrape>=0.55 with tight right wall [0.78,0.22] must nudge -0.14 left (base=${silent.lx}, scrape=${scrapeR.lx})`);
+});
+
+test("Pit Stop 112 (v109-uphill-and-audio-hooks — 4/4 Stage-5.6.5 obs.audio Crash Impact 0.65s Fast-Reverse & NPC Yell Anti-Carjack Pullaway): crashImpact>=0.55 triggers pos:ego_stuck_rev in 0.65s when stalled, and npcYell>=0.65 lifts slow in-vehicle pullaway throttle >=0.48 (0 K6 masks)!", () => {
+  // (a) `crashImpact = 0.75` arms fast 0.65s reverse even on open-looking hood (`uC=0.68`) when stalled (`mmDiff=0.15`):
+  const hCr = createHost({ matcher: () => 0.0 });
+  hCr.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  let crashRevTick = -1;
+  for (let i = 0; i < 15; i++) {
+    const step = hCr.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.02, minimapDiff: 0.15, motion: 0.25,
+      upperHoodLCR: [0.68, 0.68, 0.68],
+      corridorDepth9: [0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+      audio: { active: true, crashImpact: i === 0 ? 0.75 : 0.10 },
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") { crashRevTick = i; break; }
+  }
+  assert.ok(crashRevTick >= 5 && crashRevTick <= 8, `crashImpact>=0.55 must arm 0.65s fast post-crash reverse (ticks 5..8), got tick=${crashRevTick}`);
+
+  // (b) `npcYell = 0.80 >= 0.65` while slow (`egoSpeed=0.04 < 0.10`) with clear front (`uC=0.50 >= 0.45`, tight lane) lifts r2 >= 0.48!
+  const hYell = createHost({ matcher: () => 0.0 });
+  hYell.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rYell = hYell.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.04, motion: 0.5,
+    upperHoodLCR: [0.50, 0.50, 0.50], // < 0.55 so hill-climb boost doesn't mask npcYell lift!
+    corridorDepth9: [0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50],
+    corridorRoad9:  [0.35, 0.40, 0.45, 0.48, 0.50, 0.48, 0.45, 0.40, 0.35],
+    audio: { active: true, npcYell: 0.80 },
+  }));
+  assert.equal(rYell.flags.lastMaskedInputs.length, 0);
+  assert.ok(rYell.action.r2 >= 0.48 - 1e-6, `npcYell>=0.65 while slow in_vehicle (uC=0.50) must lift r2>=0.48 to pull away cleanly, got ${rYell.action.r2}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

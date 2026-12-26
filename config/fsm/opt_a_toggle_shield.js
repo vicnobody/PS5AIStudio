@@ -486,6 +486,8 @@
     // - `fastCrashStuckSec`: faster 0.85s post-crash reverse-first trigger (`r2 >= 0.25 && egoSpeed < 0.055 && minimapDiff < 0.45`) backing up >= 1.35s cleanly before steering forward!
     // - `hornPulseLeftSec` / `hornCooldownSec`: crisp 0.25s `l3` horn pulse (3.0s cooldown) when closing on a blocking NPC car!
     let fastCrashStuckSec = 0;
+    let openRoadDeadStopSec = 0;
+    let recentCrashAudioSec = 999;
     let hornPulseLeftSec = 0;
     let hornCooldownSec = 0;
     let destCooldownBadgeSec = 0;
@@ -606,6 +608,7 @@
           survivalInterrupts++;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
@@ -638,6 +641,7 @@
           survivalInterrupts++;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
@@ -1561,6 +1565,7 @@
         if (detectSwitchSeatPrompt(ctx, obs)) {
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           unstuckPulloutLeftSec = 0;
@@ -1570,6 +1575,7 @@
           causalVehicleLatched = true;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           unstuckPulloutLeftSec = 0;
@@ -1633,6 +1639,7 @@
           emergencyShieldActive = true;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
@@ -1679,6 +1686,7 @@
           unstuckPulloutLeftSec = 0;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
@@ -1921,6 +1929,7 @@
           garageHomingStuckSec = 0;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           unstuckCount++;
           stuckReversesInSlice++;
@@ -2207,12 +2216,32 @@
           egoSpeed: egoInfo.egoSpeed,
           speedMax: egoStuckSpeedMax,
         });
-        // v108-user-driving-polish (#941 Item 2 — Faster Post-Crash Reverse-First -> Then Steer):
-        // When pressing throttle (`r2 >= 0.25`) with near-zero true movement (`egoSpeed < 0.055 && minimapDiff < 0.45`),
-        // trigger `pos:ego_stuck_rev` in `0.85s` (instead of `1.4s..2.0s`), backing up cleanly `>= 1.35s` BEFORE turning forward!
+        // v108 + v109-uphill-and-audio-hooks (#952 Open-Road Fast-Stuck Guard & Stage-5.6.5 Crash Audio Awareness):
+        // - Track `obs.audio.crashImpact >= 0.50` (`0.55+` arms crisp `0.65s` post-crash fast-reverse if stalled!).
+        // - Require EITHER obstacle ahead (`uC < 0.48 || Math.min(uL, uR) < 0.38 || (leadCar.present && dist < 0.30)`)
+        //   OR `crashImpact >= 0.50` for fast `0.65s`/`0.85s` reverse, OR genuinely dead-stopped (`mmDiff < 0.20` for `>= 1.6s`)
+        //   on open road — NEVER reverse down a wide-open uphill highway ramp while still rolling (`mmDiff >= 0.35`)!
+        const audioStuckNow = (C && typeof C.readAudioEvents === "function") ? C.readAudioEvents(obs) : null;
+        if (audioStuckNow && audioStuckNow.crashImpact >= 0.50) {
+          recentCrashAudioSec = 0;
+        } else {
+          recentCrashAudioSec = Math.min(999, recentCrashAudioSec + dt);
+        }
         const hasMmFastPin = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
         const mmFastPin = hasMmFastPin ? Number(obs.minimapDiff) : 99.0;
-        const fastCrashPinCond = Boolean(
+        const leadFastC = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
+        const leadFastBlocked = Boolean(
+          leadFastC &&
+          leadFastC.present === true &&
+          Math.abs(Number(leadFastC.cx) || 0.0) <= 0.52 &&
+          Number(leadFastC.dist !== undefined ? leadFastC.dist : 1.0) < 0.30
+        );
+        const audioCrashArmed = Boolean((audioStuckNow && audioStuckNow.crashImpact >= 0.50) || recentCrashAudioSec <= 3.0);
+        const audioCrashHard = Boolean((audioStuckNow && audioStuckNow.crashImpact >= 0.55) || recentCrashAudioSec <= 2.5);
+        const obstacleAheadForFast = Boolean(uC < 0.48 || Math.min(uL, uR) < 0.38 || leadFastBlocked || audioCrashArmed);
+        const openRoadRollingUphill = Boolean(!obstacleAheadForFast && uC >= 0.55 && hasMmFastPin && mmFastPin >= 0.35);
+
+        const fastCrashBaseCond = Boolean(
           inDrivingContext &&
           egoStuckRecoveryOn &&
           egoUnstuckCooldownSec <= 0 &&
@@ -2223,17 +2252,25 @@
           act.l2 < 0.20 &&
           egoInfo.isV33Active &&
           egoInfo.egoSpeed < 0.055 &&
-          hasMmFastPin &&
-          mmFastPin < 0.45
+          hasMmFastPin
         );
-        if (fastCrashPinCond) {
+        if (fastCrashBaseCond && obstacleAheadForFast && mmFastPin < 0.45) {
           fastCrashStuckSec += dt;
         } else {
           fastCrashStuckSec = 0;
         }
-        const fastCrashTriggered = Boolean(fastCrashPinCond && (fastCrashStuckSec + 1e-6) >= 0.85);
-        if (fastCrashTriggered || (egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
-          if (egoStuckCond && !fastCrashTriggered) egoStuckTimer += dt;
+        if (fastCrashBaseCond && !obstacleAheadForFast && mmFastPin < 0.20) {
+          openRoadDeadStopSec += dt;
+        } else {
+          openRoadDeadStopSec = 0;
+        }
+        const needFastObstacleSec = audioCrashHard ? 0.65 : 0.85;
+        const fastCrashTriggered = Boolean(
+          (fastCrashBaseCond && obstacleAheadForFast && mmFastPin < 0.45 && (fastCrashStuckSec + 1e-6) >= needFastObstacleSec) ||
+          (fastCrashBaseCond && !obstacleAheadForFast && mmFastPin < 0.20 && (openRoadDeadStopSec + 1e-6) >= 1.60)
+        );
+        if (fastCrashTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
+          if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered) egoStuckTimer += dt;
           if (fastCrashTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
               repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
@@ -2270,6 +2307,7 @@
               }
               egoStuckTimer = 0;
               fastCrashStuckSec = 0;
+              openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
@@ -2287,6 +2325,7 @@
         } else {
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
         }
 
         // Rule G: bumperUnstuck (V3.0 fallback ONLY when V3.3 egoStuckRecovery is not active — prevents false reverse at motion 1.2..3.0!)
@@ -2335,6 +2374,7 @@
       } else {
         egoStuckTimer = 0;
         fastCrashStuckSec = 0;
+        openRoadDeadStopSec = 0;
         if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
           stuckThrottleSec = 0;
         }
@@ -2870,6 +2910,7 @@
               sustainedHighMotionSec = 0;
               egoStuckTimer = 0;
               fastCrashStuckSec = 0;
+              openRoadDeadStopSec = 0;
               wallWedgeTimer = 0;
               sawK3 = true;
               if (exitOnK3) {
@@ -3110,6 +3151,7 @@
           blindHotwireCooldownSec = 15.0;
           egoStuckTimer = 0;
           fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
           wallWedgeTimer = 0;
           burnoutPinSec = 0;
           sidePinFrozenSec = 0;

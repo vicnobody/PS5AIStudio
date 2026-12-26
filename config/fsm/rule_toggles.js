@@ -1121,7 +1121,99 @@
     if (wingLR) {
       finalOut.lx = applyLowerWingCornerGuard(finalOut.lx, wingLR, maxSteer);
     }
+
+    // v109-uphill-and-audio-hooks (#952 Item 1 — Hill-Climb Torque Boost):
+    // Cures E111 c07/c08 Sisyphus uphill ramp stall: on open asphalt (`uC >= 0.55`, no close leadCar/center vehicle,
+    // not braking, not off-road, not garage entry) while climbing slowly (`egoSpeed < 0.15`), smoothly lift throttle
+    // floor up to `0.58` (at `v <= 0.07`, tapering cleanly to `0.42` at `v = 0.15`) while staying calm (`<= 0.44`) at normal speed!
+    const trafficHill = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+    const leadHill = (trafficHill && trafficHill.leadCar && typeof trafficHill.leadCar === "object") ? trafficHill.leadCar : null;
+    const closeLeadHill = Boolean(
+      leadHill &&
+      leadHill.present === true &&
+      Math.abs(Number(leadHill.cx) || 0.0) <= 0.52 &&
+      Number(leadHill.dist !== undefined ? leadHill.dist : 1.0) < 0.40
+    );
+    const centerVpHill = (trafficHill && Array.isArray(trafficHill.vehProx9) && trafficHill.vehProx9.length === 9)
+      ? Math.max(Number(trafficHill.vehProx9[3]) || 0, Number(trafficHill.vehProx9[4]) || 0, Number(trafficHill.vehProx9[5]) || 0)
+      : 0.0;
+    if (
+      hasEgoField &&
+      egoSpeed < 0.15 &&
+      corridorCruiseR2 >= 0.43 &&
+      uC >= 0.55 &&
+      !closeLeadHill &&
+      centerVpHill < 0.48 &&
+      !offRoadNow &&
+      !finalOut._stage5GarageEntry &&
+      finalOut.l2 <= 0.05 &&
+      centerPillarClearForGlide &&
+      riskProb < 0.45 &&
+      closingC < 0.18
+    ) {
+      const climbBlend = clamp((0.15 - egoSpeed) / 0.08, 0.0, 1.0);
+      const hillFloor = 0.42 + 0.16 * climbBlend; // 0.58 at v<=0.07 -> 0.42 at v=0.15
+      finalOut.r2 = clamp(Math.max(finalOut.r2, hillFloor), 0.0, 1.0);
+    }
+
+    // v109-uphill-and-audio-hooks (#952 Item 2 — Stage-5.6.5 Real-Time Acoustic Reflexes `obs.audio`, gracefully optional!):
+    const audioS565 = readAudioEvents(obs);
+    if (audioS565) {
+      // (a) Tire Screech Traction Control (`tireScreech >= 0.55`): cut throttle x0.78 to stop spinouts / burning rubber!
+      if (audioS565.tireScreech >= 0.55 && finalOut.r2 > 0.05) {
+        finalOut.r2 = clamp(finalOut.r2 * 0.78, 0.18, 1.0);
+      }
+      // (b) Metallic/Concrete Wall Scrape Avoidance (`scrape >= 0.55`): gentle ±0.14 clearance nudge away from closer fender wall!
+      if (audioS565.scrape >= 0.55) {
+        const leftWallClear = wingLR ? wingLR[0] : uL;
+        const rightWallClear = wingLR ? wingLR[1] : uR;
+        if (leftWallClear < rightWallClear - 0.03) {
+          finalOut.lx = clamp(finalOut.lx + 0.14, -maxSteer, maxSteer);
+        } else if (rightWallClear < leftWallClear - 0.03) {
+          finalOut.lx = clamp(finalOut.lx - 0.14, -maxSteer, maxSteer);
+        }
+      }
+      // (c) Angry NPC Yell Anti-Carjack Pullaway (`npcYell >= 0.65`): lift throttle >= 0.48 while slow in-vehicle with clear front!
+      const closeLeadYell = Boolean(
+        leadHill &&
+        leadHill.present === true &&
+        Math.abs(Number(leadHill.cx) || 0.0) <= 0.52 &&
+        Number(leadHill.dist !== undefined ? leadHill.dist : 1.0) < 0.25
+      );
+      if (
+        audioS565.npcYell >= 0.65 &&
+        obs.s1 === "in_vehicle" &&
+        hasEgoField &&
+        egoSpeed < 0.10 &&
+        uC >= 0.45 &&
+        !closeLeadYell &&
+        finalOut.l2 <= 0.05
+      ) {
+        finalOut.r2 = clamp(Math.max(finalOut.r2, 0.48), 0.0, 1.0);
+      }
+    }
     return finalOut;
+  }
+
+  /**
+   * v109-uphill-and-audio-hooks (#952 — Stage-5.6.5 Real-Time Acoustic Event Snapshot `obs.audio`):
+   * Gracefully optional when `obs.audio` is absent or `active === false` (returns null -> zero impact on legacy obs!).
+   */
+  function readAudioEvents(obs) {
+    if (!obs || !obs.audio || typeof obs.audio !== "object") return null;
+    if (obs.audio.active === false) return null;
+    const a = obs.audio;
+    return {
+      rmsDb: Number.isFinite(Number(a.rmsDb)) ? Number(a.rmsDb) : -80.0,
+      engineRpm: clamp(Number(a.engineRpm) || 0.0, 0.0, 1.0),
+      tireScreech: clamp(Number(a.tireScreech) || 0.0, 0.0, 1.0),
+      siren: clamp(Number(a.siren) || 0.0, 0.0, 1.0),
+      crashImpact: clamp(Number(a.crashImpact) || 0.0, 0.0, 1.0),
+      scrape: clamp(Number(a.scrape) || 0.0, 0.0, 1.0),
+      horn: clamp(Number(a.horn) || 0.0, 0.0, 1.0),
+      npcYell: clamp(Number(a.npcYell) || 0.0, 0.0, 1.0),
+      topEvent: a.topEvent ? String(a.topEvent) : "none",
+    };
   }
 
   /**
@@ -2353,6 +2445,7 @@
     computeFinalGarageHomingAction: computeFinalGarageHomingAction,
     readLowerWingDepthLR: readLowerWingDepthLR,
     applyLowerWingCornerGuard: applyLowerWingCornerGuard,
+    readAudioEvents: readAudioEvents,
     createSteeringDynamicsState: createSteeringDynamicsState,
     resetSteeringDynamics: resetSteeringDynamics,
     applySteeringDynamics: applySteeringDynamics,
