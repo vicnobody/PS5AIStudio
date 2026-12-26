@@ -3563,6 +3563,25 @@
             summary.survivalRecoveries += Number(driveRes.survivalInterrupts);
           }
 
+          if (driveRes && driveRes.reason === "vehicle_wedged_abandoned") {
+            // Pit Stop 119 (#974 v112-pit119): Upside-down / wedged car already exited cleanly via △ after roll-rock ->
+            // increment abandonedStubbornCars, walk away cleanly (`pos:abandon_stubborn_car_walk`), & find a fresh sellable sedan!
+            summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
+            let fWalk = 0;
+            while (fWalk < 2.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              cycleYielded = true;
+              yield { lx: 0.35, ly: -0.95, rx: 0.18, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
+              fWalk += stepDt(ctx.obs);
+            }
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            summary.payNSprayMarked = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+            break;
+          }
+
           if (driveRes && driveRes.reason === "paynspray_branch_on_cooldown") {
             // v108-addendum (#945 + Stage-5.6.4b `obs.route.destOnCooldown`): Targeted Pay 'n' Spray branch has 🕒 cooldown badge!
             // Rotate immediately to the NEXT open branch `(payNSprayBranchIndex + 1) % 6` without abandoning the sedan!

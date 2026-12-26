@@ -13983,6 +13983,102 @@ test("Pit Stop 118 (#970 v111-pit118 E117 c04 Passing-Bus Side-Livery OCR Fix): 
   assert.equal(ctrlRes.unsellableCommercial, true, "explicit vehicle control prompt 舉起 must always bail");
 });
 
+test("Pit Stop 119 (#974 v112-pit119 — 1/2 Upside-Down Car Roll-Rock & Clean Triangle Abandon): >=2 consecutive zero-displacement (<0.4) ego_stuck_rev + ego_unstuck_pullout cycles execute GTA roll-back (lx=+1.0 1.4s -> lx=-1.0 1.4s, pos:flipped_car_roll_rock), then cleanly exit via pos:abandon_stubborn_car_tri if still dead-stopped (or resume driving if righted, 0 K6 masks)!", () => {
+  // (a) Still dead-stopped after roll-rock -> clean △ exit (`pos:abandon_stubborn_car_tri`, `flippedCarAbandoned: true`):
+  const hFlp = createHost({ matcher: () => 0.0 });
+  hFlp.start("opt_a_toggle_shield", { durationSec: 25.0, engineRunning: true, causalVehicleLatch: true });
+  let rollPosTicks = 0;
+  let rollNegTicks = 0;
+  let sawTriExit = false;
+  let flpRes = null;
+  for (let i = 0; i < 240; i++) {
+    const step = hFlp.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.01, minimapDiff: 0.08, motion: 0.15,
+      upperHoodLCR: [0.35, 0.35, 0.35],
+      corridorDepth9: [0.40, 0.40, 0.40, 0.35, 0.35, 0.35, 0.40, 0.40, 0.40],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+    }));
+    if (step.done) { flpRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:flipped_car_roll_rock") {
+      if (step.action.lx >= 0.99 && step.action.r2 === 0 && step.action.l2 === 0) rollPosTicks++;
+      if (step.action.lx <= -0.99 && step.action.r2 === 0 && step.action.l2 === 0) rollNegTicks++;
+    }
+    if (step.action.tag === "pos:abandon_stubborn_car_tri" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) {
+      sawTriExit = true;
+    }
+  }
+  assert.ok(rollPosTicks >= 13 && rollPosTicks <= 15, `expected ~1.4s (13..15 ticks @ 10Hz) of lx=+1.0 roll-rock, got ${rollPosTicks}`);
+  assert.ok(rollNegTicks >= 13 && rollNegTicks <= 15, `expected ~1.4s (13..15 ticks @ 10Hz) of lx=-1.0 roll-rock, got ${rollNegTicks}`);
+  assert.equal(sawTriExit, true, "must exit via K6-clean triangle (pos:abandon_stubborn_car_tri) when still dead-stopped after roll-rock");
+  assert.ok(flpRes && flpRes.reason === "vehicle_wedged_abandoned" && flpRes.flippedCarAbandoned === true, `expected flippedCarAbandoned exit, got ${JSON.stringify(flpRes)}`);
+
+  // (b) Car rolls back onto its wheels right after Phase 2 -> resumes driving cleanly WITHOUT pressing triangle!
+  const hRec = createHost({ matcher: () => 0.0 });
+  hRec.start("opt_a_toggle_shield", { durationSec: 25.0, engineRunning: true, causalVehicleLatch: true });
+  let sawNegPhase = false;
+  let resumedDrive = false;
+  let recTri = false;
+  for (let i = 0; i < 240; i++) {
+    const rightedNow = sawNegPhase && i > 110;
+    const step = hRec.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: rightedNow ? 0.24 : 0.01,
+      minimapDiff: rightedNow ? 3.5 : 0.08,
+      motion: rightedNow ? 4.5 : 0.15,
+      upperHoodLCR: rightedNow ? [0.85, 0.85, 0.85] : [0.35, 0.35, 0.35],
+      corridorDepth9: rightedNow
+        ? [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85]
+        : [0.40, 0.40, 0.40, 0.35, 0.35, 0.35, 0.40, 0.40, 0.40],
+      corridorRoad9: [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:flipped_car_roll_rock" && step.action.lx <= -0.99) sawNegPhase = true;
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") recTri = true;
+    if (rightedNow && step.action.tag === "pos:corridor_sf_drive") { resumedDrive = true; break; }
+  }
+  assert.equal(sawNegPhase, true, "must run roll-rock first");
+  assert.equal(recTri, false, "must NOT press triangle if car successfully rolled back onto its wheels!");
+  assert.equal(resumedDrive, true, "must smoothly resume corridor_sf_drive once righted");
+});
+
+test("Pit Stop 119 (#974 v112-pit119 — 2/2 Repeated Dead-Stopped In-Cab lockpick_sweep Breaks 68s Upside-Down Loop): after >=2 dead-stopped qte_lockpick runs (<0.4 displacement), stops firing lockpick_sweep, executes pos:flipped_car_roll_rock (+1.0 -> -1.0), and exits cleanly via pos:abandon_stubborn_car_tri (0 K6 masks)!", () => {
+  const hLp = createHost({ matcher: () => 0.0 });
+  // Mock qte_lockpick returning quickly as an unsuccessful sweep while car sits upside-down dead-stopped!
+  let lockpickCalls = 0;
+  const mockDeadLp = function* () {
+    lockpickCalls++;
+    yield { rx: 0.8, ry: 0.0, stage: "qte_lockpick", tag: "pos:lockpick_sweep" };
+    return { ok: true, elapsed: 0.2 };
+  };
+  hLp.sandbox.registerSkill("qte_lockpick", mockDeadLp);
+  hLp.start("opt_a_toggle_shield", { durationSec: 20.0, exitOnK3: false, causalVehicleLatch: true });
+  let sawRollPos = false;
+  let sawRollNeg = false;
+  let sawTri = false;
+  let lpRes = null;
+  for (let i = 0; i < 120; i++) {
+    const step = hLp.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: false, qteCls: 2, modelVersion: "V3.3",
+      egoSpeed: 0.0, minimapDiff: 0.05, motion: 0.10,
+      upperHoodLCR: [0.60, 0.60, 0.60],
+      corridorDepth9: [0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+    }));
+    if (step.done) { lpRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:flipped_car_roll_rock" && step.action.lx >= 0.99) sawRollPos = true;
+    if (step.action.tag === "pos:flipped_car_roll_rock" && step.action.lx <= -0.99) sawRollNeg = true;
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") sawTri = true;
+  }
+  assert.equal(lockpickCalls, 2, `must stop firing qte_lockpick after 2 dead-stopped attempts instead of looping 68s, got ${lockpickCalls}`);
+  assert.equal(sawRollPos && sawRollNeg, true, "must run both +1.0 and -1.0 roll-rock phases");
+  assert.equal(sawTri, true, "must exit via pos:abandon_stubborn_car_tri if still dead-stopped");
+  assert.ok(lpRes && lpRes.flippedCarAbandoned === true, `expected flippedCarAbandoned exit, got ${JSON.stringify(lpRes)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

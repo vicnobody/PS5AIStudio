@@ -491,6 +491,16 @@
     let hornPulseLeftSec = 0;
     let hornCooldownSec = 0;
     let destCooldownBadgeSec = 0;
+    // Pit Stop 119 (#974 v112-pit119 E118 c04..c05 68s upside-down SUV escape):
+    // Track zero-displacement (<0.4) rev+pullout cycles & repeated dead-stopped in-cab lockpick sweeps;
+    // execute GTA's native upside-down roll-back (`lx = +1.0` 1.4s -> `lx = -1.0` 1.4s, `pos:flipped_car_roll_rock`),
+    // then exit cleanly via `triangle` (`pos:abandon_stubborn_car_tri`) if still dead-stopped!
+    let flippedRollCycleCount = 0;
+    let cycleHadDisplacement = false;
+    let deadStoppedLockpickCount = 0;
+    let flippedRollPhase1LeftSec = 0;
+    let flippedRollPhase2LeftSec = 0;
+    let flippedRollPostCheckSec = 0;
     // Pit Stop 81 (#827 E81 c08 89s GPS-less blue Lexus cruise): track clean moving time with gps=0 & !wanted!
     let cleanDriveNoGpsSec = Math.max(0, Number(c.initialCleanDriveNoGpsSec) || 0);
     const retryGpsThresholdSec = (c.retryGpsNoGpsSec !== undefined && Number.isFinite(Number(c.retryGpsNoGpsSec)))
@@ -670,6 +680,7 @@
       const motWreckPre = Number(obs.motion) || 0;
       if (
         !allDrivingOff &&
+        !(flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 || flippedRollPostCheckSec > 0) &&
         hasMmWreckPre &&
         mmWreckPre < 0.35 &&
         motWreckPre < 0.50 &&
@@ -1501,6 +1512,14 @@
         sinceCloseBaySec <= 25.0 ||
         (obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destDistNorm)) && Number(obs.route.destDistNorm) <= 0.65)
       );
+      // Reset cross-slice dead-stopped lockpick counter once vehicle moves physically or exits to on_foot
+      const hasMmRollTrack = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmRollTrack = hasMmRollTrack ? Number(obs.minimapDiff) : 99.0;
+      if ((hasMmRollTrack && mmRollTrack >= 1.5) || egoInfo.egoSpeed >= 0.16 || obs.s1 === "on_foot") {
+        deadStoppedLockpickCount = 0;
+        flippedRollCycleCount = 0;
+        globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+      }
       if (
         inDrivingContext &&
         !vehicleConfirmedDriven &&
@@ -1511,55 +1530,93 @@
         !emergencyShieldActive &&
         egoUnstuckLeftSec <= 0 &&
         unstuckLeftSec <= 0 &&
+        flippedRollPhase1LeftSec <= 0 &&
+        flippedRollPhase2LeftSec <= 0 &&
+        flippedRollPostCheckSec <= 0 &&
         typeof globalThis.HOTWIRE_HIGHROOF_R_RING_SIG === "object"
       ) {
         if (detectInCabHotwireRingDuringDrive(ctx, obs)) {
           hotwireRingConfirmStreak++;
           if (hotwireRingConfirmStreak >= 2 || Number(obs.qteCls) === 2) {
             hotwireRingConfirmStreak = 0;
-            hotwireRingProbeCooldownSec = 0.60;
-            egoStuckTimer = 0;
-            wallWedgeTimer = 0;
-            openHoodDeadEngineSec = 0;
-            frozenLowMotionSec = 0;
-            egoUnstuckLeftSec = 0;
-            unstuckPulloutLeftSec = 0;
-            stuckThrottleSec = 0;
-            unstuckLeftSec = 0;
-            const hwRes = yield* ctx.call("qte_lockpick", {
-              isIgnitionAttempt: true,
-              exitOnInVehicle: false,
-              allowBlindIgnitionSweep: true,
-              falseRingMotionThresh: 20.0,
-              falseRingAbortSec: 0.35,
-              waitRingTimeoutSec: 0.4,
-              timeoutSec: 14.0,
-            });
-            causalVehicleLatched = true;
-            recentHotwireGraceSec = 20.0;
-            egoStuckTimer = 0;
-            wallWedgeTimer = 0;
-            openHoodDeadEngineSec = 0;
-            frozenLowMotionSec = 0;
-            egoUnstuckLeftSec = 0;
-            unstuckPulloutLeftSec = 0;
-            stuckThrottleSec = 0;
-            unstuckLeftSec = 0;
-            hotwireRingProbeCooldownSec = (hwRes && hwRes.ok) ? 3.5 : 2.0;
-            elapsed += (hwRes && Number(hwRes.elapsed)) ? Number(hwRes.elapsed) : dt;
-            if (!(hwRes && hwRes.ok) && exitOnK3) {
-              return {
-                ok: true,
-                reason: "k3_needs_hotwire",
-                needsHotwire: true,
-                hotwireRingFailed: true,
-                causalVehicleLatched: causalVehicleLatched,
-                vehicleConfirmedDriven: vehicleConfirmedDriven,
-                interventions: interventions,
-                elapsed: elapsed,
-              };
+            // v112-pit119 (#974): If in-cab lockpick already fired >= 2x while dead-stopped (< 0.4 displacement),
+            // STOP burning 68s on upside-down `lockpick_sweep` — rock the car (`+1.0` 1.4s -> `-1.0` 1.4s) then abandon via △!
+            const priorDeadLockpicks = Math.max(deadStoppedLockpickCount, Number(globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__) || 0);
+            const deadStoppedBeforeHw = Boolean(
+              (hasMmRollTrack && mmRollTrack < 0.4) ||
+              (!hasMmRollTrack && motion < 1.0 && egoInfo.egoSpeed < 0.08)
+            );
+            if (deadStoppedBeforeHw && priorDeadLockpicks >= 2) {
+              flippedRollPhase1LeftSec = 1.4;
+              flippedRollPhase2LeftSec = 1.4;
+              flippedRollPostCheckSec = 0.45;
+              hotwireRingProbeCooldownSec = 6.0;
+            } else {
+              hotwireRingProbeCooldownSec = 0.60;
+              egoStuckTimer = 0;
+              fastCrashStuckSec = 0;
+              openRoadDeadStopSec = 0;
+              wallWedgeTimer = 0;
+              openHoodDeadEngineSec = 0;
+              frozenLowMotionSec = 0;
+              egoUnstuckLeftSec = 0;
+              unstuckPulloutLeftSec = 0;
+              stuckThrottleSec = 0;
+              unstuckLeftSec = 0;
+              const hwRes = yield* ctx.call("qte_lockpick", {
+                isIgnitionAttempt: true,
+                exitOnInVehicle: false,
+                allowBlindIgnitionSweep: true,
+                falseRingMotionThresh: 20.0,
+                falseRingAbortSec: 0.35,
+                waitRingTimeoutSec: 0.4,
+                timeoutSec: 14.0,
+              });
+              causalVehicleLatched = true;
+              recentHotwireGraceSec = 20.0;
+              egoStuckTimer = 0;
+              fastCrashStuckSec = 0;
+              openRoadDeadStopSec = 0;
+              wallWedgeTimer = 0;
+              openHoodDeadEngineSec = 0;
+              frozenLowMotionSec = 0;
+              egoUnstuckLeftSec = 0;
+              unstuckPulloutLeftSec = 0;
+              stuckThrottleSec = 0;
+              unstuckLeftSec = 0;
+              hotwireRingProbeCooldownSec = (hwRes && hwRes.ok) ? 3.5 : 2.0;
+              elapsed += (hwRes && Number(hwRes.elapsed)) ? Number(hwRes.elapsed) : dt;
+              const postHwObs = ctx.obs || obs;
+              const hasPostMm = postHwObs.minimapDiff !== undefined && postHwObs.minimapDiff !== null && Number.isFinite(Number(postHwObs.minimapDiff));
+              const postDeadStopped = Boolean(
+                (hasPostMm && Number(postHwObs.minimapDiff) < 0.4) ||
+                (!hasPostMm && Number(postHwObs.motion || 0) < 1.0 && Number(postHwObs.egoSpeed || 0) < 0.08)
+              );
+              if (postDeadStopped) {
+                deadStoppedLockpickCount++;
+                globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = (Number(globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__) || 0) + 1;
+                if (deadStoppedLockpickCount >= 2 || Number(globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__) >= 2) {
+                  flippedRollPhase1LeftSec = 1.4;
+                  flippedRollPhase2LeftSec = 1.4;
+                  flippedRollPostCheckSec = 0.45;
+                  hotwireRingProbeCooldownSec = 6.0;
+                  continue;
+                }
+              }
+              if (!(hwRes && hwRes.ok) && exitOnK3) {
+                return {
+                  ok: true,
+                  reason: "k3_needs_hotwire",
+                  needsHotwire: true,
+                  hotwireRingFailed: true,
+                  causalVehicleLatched: causalVehicleLatched,
+                  vehicleConfirmedDriven: vehicleConfirmedDriven,
+                  interventions: interventions,
+                  elapsed: elapsed,
+                };
+              }
+              continue;
             }
-            continue;
           }
         } else {
           hotwireRingConfirmStreak = 0;
@@ -1686,6 +1743,103 @@
           }
         }
       }
+      // Pit Stop 119 (#974 v112-pit119 E118 c04..c05 Upside-Down Car Roll-Back & Escape!):
+      // Phase 1 (1.4s): hold `lx = +1.0, r2 = 0, l2 = 0` (`pos:flipped_car_roll_rock`)
+      // Phase 2 (1.4s): hold `lx = -1.0, r2 = 0, l2 = 0` (`pos:flipped_car_roll_rock`)
+      // Phase 3 (0.45s): test forward throttle — if STILL dead-stopped, tap K6-clean `triangle` (`pos:abandon_stubborn_car_tri`)!
+      if (flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 || flippedRollPostCheckSec > 0) {
+        if (!inDrivingContext || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_water") {
+          flippedRollPhase1LeftSec = 0;
+          flippedRollPhase2LeftSec = 0;
+          flippedRollPostCheckSec = 0;
+        } else {
+          egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
+          openRoadDeadStopSec = 0;
+          wallWedgeTimer = 0;
+          mmDeadStopSec = 0;
+          zeroDispWedgedSec = 0;
+          sidePinFrozenSec = 0;
+          hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
+          if (flippedRollPhase1LeftSec > 0) {
+            act.lx = 1.0;
+            act.ly = 0;
+            act.r2 = 0;
+            act.l2 = 0;
+            act.buttons = [];
+            activeTag = makeTag("flipped_car_roll_rock", toggles, true);
+            emergencyShieldActive = true;
+            flippedRollPhase1LeftSec = Math.max(0, flippedRollPhase1LeftSec - dt);
+          } else if (flippedRollPhase2LeftSec > 0) {
+            act.lx = -1.0;
+            act.ly = 0;
+            act.r2 = 0;
+            act.l2 = 0;
+            act.buttons = [];
+            activeTag = makeTag("flipped_car_roll_rock", toggles, true);
+            emergencyShieldActive = true;
+            flippedRollPhase2LeftSec = Math.max(0, flippedRollPhase2LeftSec - dt);
+          } else if (flippedRollPostCheckSec > 0) {
+            const recoveredFromFlip = Boolean(
+              (hasMmRollTrack && mmRollTrack >= 0.6) ||
+              (!hasMmRollTrack && (egoInfo.egoSpeed >= 0.14 || motion >= 2.0))
+            );
+            if (recoveredFromFlip) {
+              flippedRollPostCheckSec = 0;
+              flippedRollCycleCount = 0;
+              deadStoppedLockpickCount = 0;
+              globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+            } else {
+              flippedRollPostCheckSec = Math.max(0, flippedRollPostCheckSec - dt);
+              if (flippedRollPostCheckSec <= 0) {
+                // Still dead-stopped after full ±1.0 roll-rock -> exit cleanly via K6 `door_prompt_triangle`!
+                let flpTri = 0;
+                while (flpTri < 0.35 && elapsed < durationSec) {
+                  const fObs = ctx.obs || {};
+                  if (fObs.s1 === "menu" || fObs.s1 === "map") break;
+                  yield {
+                    lx: 0,
+                    ly: 0,
+                    rx: 0,
+                    ry: 0,
+                    r2: 0,
+                    l2: 0,
+                    buttons: ["triangle"],
+                    stage: "door_prompt_triangle",
+                    tag: "pos:abandon_stubborn_car_tri",
+                  };
+                  const fdt = stepDt(ctx.obs);
+                  flpTri += fdt;
+                  elapsed += fdt;
+                }
+                deadStoppedLockpickCount = 0;
+                globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+                return {
+                  ok: true,
+                  reason: "vehicle_wedged_abandoned",
+                  vehicleTrapped: true,
+                  abandonedWedgedCar: true,
+                  flippedCarAbandoned: true,
+                  causalVehicleLatched: false,
+                  vehicleConfirmedDriven: false,
+                  stuckReversesInSlice: stuckReversesInSlice,
+                  interventions: interventions,
+                  elapsed: elapsed,
+                };
+              }
+              act.lx = 0;
+              act.ly = 0;
+              act.r2 = 0.42;
+              act.l2 = 0;
+              act.buttons = [];
+              activeTag = makeTag("flipped_car_roll_rock", toggles, true);
+              emergencyShieldActive = true;
+            }
+          }
+        }
+      }
+
       if (egoUnstuckCooldownSec > 0) {
         egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
       }
@@ -1711,6 +1865,9 @@
           emergencyShieldActive = true;
           egoUnstuckElapsedSec += dt;
           egoUnstuckLeftSec -= dt;
+          if ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12)) {
+            cycleHadDisplacement = true;
+          }
           // Pit Stop 17 (c07_sheet.jpg): Rear-Bumper Wall Early-Cut into 3-Point Pullout!
           // Once reverse has actually rolled backward (`egoRevMovedOnce`), if rear bumper hits a back wall
           // (`motion < 0.35 && egoSpeed < 0.08` for >= 0.70s) while front is clear (`uC >= 0.30`), cut early into pullout!
@@ -1769,12 +1926,41 @@
       } else if (unstuckPulloutLeftSec > 0) {
         if (!inDrivingContext || uC < 0.24) {
           unstuckPulloutLeftSec = 0;
+          if (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement) {
+            flippedRollCycleCount++;
+            if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)) {
+              flippedRollPhase1LeftSec = 1.4;
+              flippedRollPhase2LeftSec = 1.4;
+              flippedRollPostCheckSec = 0.45;
+              flippedRollCycleCount = 0;
+            }
+          } else if (cycleHadDisplacement) {
+            flippedRollCycleCount = 0;
+          }
+          cycleHadDisplacement = false;
         } else if (!activeTag) {
           act.r2 = unstuckPulloutR2;
           act.l2 = 0;
           act.lx = unstuckPulloutSteer;
           activeTag = makeTag("ego_unstuck_pullout", toggles, true);
+          if ((hasMmRollTrack && mmRollTrack >= 0.4) || (!hasMmRollTrack && egoInfo.egoSpeed >= 0.12)) {
+            cycleHadDisplacement = true;
+          }
           unstuckPulloutLeftSec = Math.max(0, unstuckPulloutLeftSec - dt);
+          if (unstuckPulloutLeftSec <= 0) {
+            if (hasMmRollTrack && mmRollTrack < 0.4 && !cycleHadDisplacement) {
+              flippedRollCycleCount++;
+              if (flippedRollCycleCount >= 2 && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)) {
+                flippedRollPhase1LeftSec = 1.4;
+                flippedRollPhase2LeftSec = 1.4;
+                flippedRollPostCheckSec = 0.45;
+                flippedRollCycleCount = 0;
+              }
+            } else if (cycleHadDisplacement) {
+              flippedRollCycleCount = 0;
+            }
+            cycleHadDisplacement = false;
+          }
         }
       }
 
@@ -3309,9 +3495,15 @@
         zeroDispMoveConfirmSec = 0;
       }
       const cmdForwardLowGate = (act.r2 >= 0.10 && act.l2 < 0.20);
+      const isActiveRollRockNow = Boolean(
+        activeTag === "pos:flipped_car_roll_rock" ||
+        flippedRollPhase1LeftSec > 0 ||
+        flippedRollPhase2LeftSec > 0 ||
+        flippedRollPostCheckSec > 0
+      );
       const mmWedgedCond = Boolean(
         hasMmDiffWedged && mmDiffWedged < 1.2 &&
-        inDrivingContext && !suppressGarageBayReverse && !k3EngineOff &&
+        inDrivingContext && !suppressGarageBayReverse && !k3EngineOff && !isActiveRollRockNow &&
         (cmdForwardLowGate || isActiveReverseNow)
       );
       const policeFlashWedgedCond = Boolean(
@@ -3445,6 +3637,7 @@
       const mmDeadStopCond = Boolean(
         drivingOrGpsContext &&
         !isActiveReverseNow &&
+        !isActiveRollRockNow &&
         !suppressGarageBayReverse &&
         !k3EngineOff &&
         obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene" &&
