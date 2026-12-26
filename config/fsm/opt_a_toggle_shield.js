@@ -1646,6 +1646,10 @@
       const liveDestDistH = (routeHoming && Number.isFinite(Number(routeHoming.destDistNorm)))
         ? Number(routeHoming.destDistNorm)
         : 1.0;
+      // Pit Stop 86 (#846 E86 c04 t=82.8..88.3s stale homing latch cure):
+      // When `destInMinimap === false`, allow at most `1.2s` coasting latch (or `2.5s` ONLY if `lastDestDistNorm <= 0.25`),
+      // NEVER holding stale `lx=-0.60` for `5.5s` into a bridge guardrail after losing `destInMinimap`!
+      const maxHomingCoastSec = lastDestDistNorm <= 0.25 ? 2.5 : 1.2;
       const inFinalGarageHoming = Boolean(
         !activeTag &&
         inDrivingContext &&
@@ -1653,7 +1657,7 @@
         !allDrivingOff &&
         C && typeof C.computeFinalGarageHomingAction === "function" && (
           (liveDestInH && liveDestDistH <= 0.40) ||
-          (sinceDestInMinimapSec <= 10.0 && (Number(obs.minimapGpsConf) || 0) < 0.15 && lastDestDistNorm <= 0.55)
+          (sinceDestInMinimapSec <= maxHomingCoastSec && (Number(obs.minimapGpsConf) || 0) < 0.15 && lastDestDistNorm <= 0.40)
         )
       );
       if (inFinalGarageHoming) {

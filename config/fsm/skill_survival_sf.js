@@ -236,6 +236,7 @@
   };
 
   let wantedCvConfirmStreak = 0;
+  let wantedCvConfirmSec = 0;
   let wantedCvLastStep = -1;
   let wantedFlashHoldSec = 0;
   let wantedFlashLastStep = -1;
@@ -344,19 +345,24 @@
       wantedFlashHoldSec = 3.5;
       return true;
     }
-    // Pit Stop 42 (#648 Epoch 42 c03..c06 0-star false evade_police_drive):
-    // NEVER let `s1 === "in_combat"` / `is_in_combat` traffic sideswipes (0★!) hijack active Mint-Cyan GPS
-    // or clean driving into `evade_police_drive`! Genuine police pursuit ALWAYS sets `is_wanted` OR triggers
-    // `WANTED_RED_MINIMAP_SIG` (>= 0.72, empirical POS=1.000 vs clean highway MAX=0.439) for >= 3 consecutive ticks!
+    // Pit Stop 42 (#648) + Pit Stop 86 (#846 E86 c04 t=31.07s `0★` false evade_police_drive at 123ft!):
+    // At 60Hz, 3 ticks is only 50ms — red awnings/taillights briefly hitting `redMapSc=0.72..0.82` hijacked active
+    // Pay 'n' Spray GPS into `r2=0.92`! Require BOTH `>= 3` ticks AND `>= 0.25s` sustained CV confirmation, AND
+    // when strong Mint-Cyan Pay 'n' Spray GPS (`minimapGpsConf >= 0.50`) is active, require strict `>= 0.85`
+    // (real crimson police minimap = 1.000 vs red storefront bleed = 0.72..0.82)!
     if (ctx) {
       const dualSc = matchWantedStarCv(obs, ctx);
+      const gpsActiveStrongW = (Number(obs.minimapGpsConf) || 0) >= 0.50;
+      const effCvThresh = gpsActiveStrongW ? 0.85 : POLICE_WANTED_RED_BADGE_SIG.matchThreshold;
       const isNewTick = !Number.isFinite(stepNum) || stepNum !== wantedCvLastStep;
       if (isNewTick) {
         if (Number.isFinite(stepNum)) wantedCvLastStep = stepNum;
-        if (dualSc >= POLICE_WANTED_RED_BADGE_SIG.matchThreshold) {
-          wantedCvConfirmStreak = Math.min(wantedCvConfirmStreak + 1, 10);
+        if (dualSc >= effCvThresh) {
+          wantedCvConfirmStreak = Math.min(wantedCvConfirmStreak + 1, 20);
+          wantedCvConfirmSec = Math.min(wantedCvConfirmSec + safeDt(obs), 5.0);
         } else {
           wantedCvConfirmStreak = 0;
+          wantedCvConfirmSec = 0;
         }
       }
       if (wantedCvConfirmStreak >= 3) {
@@ -988,12 +994,12 @@
         );
         let gpsSteerEv = rawNearSteerEv;
         let gpsAlignedActiveEv = false;
+        let turnSideBlockedEv = false;
         if (gpsConfEv >= 0.45 && rawNearSteerEv !== null && uC >= 0.42 && D[4] >= 0.35 && centerPoleMaxEv < 0.65) {
           if (rawFarSteerEv !== null && turnAheadEv >= 0.35 && Math.abs(rawFarSteerEv) >= 0.25) {
             const farBlendEv = clamp(turnAheadEv * 0.50, 0.20, 0.50);
             gpsSteerEv = clamp(rawNearSteerEv * (1.0 - farBlendEv) + rawFarSteerEv * farBlendEv, -1.0, 1.0);
           }
-          let turnSideBlockedEv = false;
           if (Math.abs(gpsSteerEv) >= 0.22) {
             let sidePoleMax = 0.0;
             let sideDepthMax = 0.0;
@@ -1112,10 +1118,37 @@
           l2 = s5Ev.l2;
         }
 
+        // Pit Stop 86 (#846 E86 c04 t=31..35s `123 ft -> 36 ft` past open Delgado & Sons Pay 'n' Spray bay!):
+        // NEVER blast past a 90° GPS turn (`|nearSteer| >= 0.65` or `|route.steer4[0]| >= 0.65`) at `r2=0.92` (`mm>=11`)!
+        // Cap `r2 <= 0.36` (and brake briefly `l2=0.32, r2=0` when `mm >= 11.0 && canBrakeForward`) + commit decisive
+        // turn lock (`|lx| >= 0.62` when turn side is open `uSide >= 0.35`)!
+        const s4ZeroEv = (obs.route && Array.isArray(obs.route.steer4) && obs.route.steer4.length > 0 && Number.isFinite(Number(obs.route.steer4[0])))
+          ? clamp(Number(obs.route.steer4[0]), -1.0, 1.0)
+          : 0.0;
+        const nearOrS4Ev = (rawNearSteerEv !== null && Math.abs(rawNearSteerEv) >= Math.abs(s4ZeroEv))
+          ? rawNearSteerEv
+          : s4ZeroEv;
+        if (tag === "pos:evade_police_drive" && gpsConfEv >= 0.45 && Math.abs(nearOrS4Ev) >= 0.65) {
+          const turnSignEv90 = nearOrS4Ev >= 0 ? 1.0 : -1.0;
+          const turnSideOpenEv = turnSignEv90 > 0 ? uR : uL;
+          if (turnSideOpenEv >= 0.35 && uC >= 0.25 && !turnSideBlockedEv) {
+            const commitMagEv = clamp(Math.max(Math.abs(lx), 0.62), 0.62, p.maxSteer);
+            lx = turnSignEv90 * commitMagEv;
+          }
+          if (hasMmEvPre && mmEvPre >= 11.0 && C && typeof C.canBrakeForward === "function" && C.canBrakeForward(obs)) {
+            r2 = 0.0;
+            l2 = Math.max(l2, 0.32);
+          } else {
+            r2 = Math.min(r2, 0.36);
+            l2 = 0.0;
+          }
+        }
+
         // Pit Stop 71 (#794 Fix #1): Real-Odometer Brake Gate inside evade_police_drive too!
         if (l2 > 0.0 && C && typeof C.canBrakeForward === "function" && !C.canBrakeForward(obs)) {
           l2 = 0.0;
-          r2 = Math.max(r2, tag === "pos:final_garage_homing" ? 0.34 : 0.48);
+          const isSharpGpsTurnEv = gpsConfEv >= 0.45 && Math.abs(nearOrS4Ev) >= 0.65;
+          r2 = Math.max(r2, (tag === "pos:final_garage_homing" || isSharpGpsTurnEv) ? 0.34 : 0.48);
         }
 
         // Pit Stop 85 (#842 Fix 1 — Boat Rejection via minimapGeo inside evade_police_drive!):

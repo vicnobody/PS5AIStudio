@@ -11787,6 +11787,71 @@ test("Pit Stop 85 (v86-pit85 — 2/2 1★ Anti-Bust Cruiser-Ram Persistence): un
   assert.equal(sawHighTorqueRev85, true, "must escalate to high-torque full-lock reverse ram (l2=0.85, |lx|=0.95) on cycle >=2!");
 });
 
+test("Pit Stop 86 (v87-pit86 — 1/2 E86 c04 36ft 0★ False-Evade & 90° Turn Speed Cap): (a) brief 60Hz red storefront bleed (redMapSc=0.78 while gps=1.0) does NOT trigger 0★ evade_police_sf, (b) inside evade_police_drive, |nearSteer|>=0.65 / s4=-1.00 caps r2<=0.36 (or brakes l2=0.32 at mm>=11.0) & commits left steer lx<=-0.62!", () => {
+  // (a) 60Hz brief red storefront bleed (`0.78 < 0.85` while `minimapGpsConf=1.00` active!) must NOT false-trigger isWantedNow:
+  const bleedCv = (_roi, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? 0.78 : 0.05);
+  const hostBleed = createHost({ matcher: bleedCv });
+  const S_w = hostBleed.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  let falseWanted = false;
+  for (let i = 0; i < 10; i++) {
+    const obsB = makeObs({ dt: 1 / 60, s1: "in_vehicle", wantedLevel: 0, isWanted: false, minimapGpsConf: 1.0 });
+    if (S_w.isWantedNow(obsB, { stepCount: i + 1, cv: { match: bleedCv } })) falseWanted = true;
+  }
+  assert.equal(falseWanted, false, "0★ brief red storefront bleed (0.78) with active GPS MUST NOT trigger evade_police_drive!");
+
+  // (b) Exact E86 c04 t=34.5s (`123ft -> 36ft` open Delgado & Sons bay, `s4=[-1,-1,-1,-1]`, `nS=-1.00`):
+  const host90 = createHost({ matcher: () => 0.0 });
+  host90.start("evade_police_sf", { maxDurationSec: 4.0 });
+  const rFast90 = host90.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.42, motion: 12.0, minimapDiff: 13.7, minimapGpsConf: 1.0,
+    minimapNearSteer: -1.0, minimapFarSteer: -1.0,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.80, 0.80, 0.75, 0.70, 0.65, 0.60],
+    route: { active: true, steer4: [-1.0, -1.0, -1.0, -1.0], turnAheadDeg: -90, destInMinimap: false, destBearing: 0, destDistNorm: 1.0 },
+  }));
+  assert.equal(rFast90.flags.lastMaskedInputs.length, 0);
+  assert.equal(rFast90.action.r2, 0, "at mm=13.7 with 90° left GPS, evade_police_drive MUST cut throttle & brake!");
+  assert.ok(rFast90.action.l2 >= 0.30, `expected brief pre-turn brake l2>=0.30 at mm=13.7, got l2=${rFast90.action.l2}`);
+  assert.ok(rFast90.action.lx <= -0.62 + 1e-6, `must commit strong left turn lx<=-0.62, got lx=${rFast90.action.lx}`);
+
+  const rMid90 = host90.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.28, motion: 6.5, minimapDiff: 7.5, minimapGpsConf: 1.0,
+    minimapNearSteer: -0.95, minimapFarSteer: -0.95,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.80, 0.80, 0.75, 0.70, 0.65, 0.60],
+    route: { active: true, steer4: [-0.95, -0.95, -0.95, -0.95], turnAheadDeg: -85, destInMinimap: false, destBearing: 0, destDistNorm: 1.0 },
+  }));
+  assert.ok(rMid90.action.r2 <= 0.36 + 1e-6 && rMid90.action.l2 === 0, `at mm=7.5 with 90° GPS, evade_police_drive must cap r2<=0.36 l2=0, got r2=${rMid90.action.r2} l2=${rMid90.action.l2}`);
+});
+
+test("Pit Stop 86 (v87-pit86 — 2/2 Final Garage Homing Stale-Latch Cap): after losing destInMinimap (lastDestDistNorm=0.36 > 0.25), final_garage_homing drops cleanly after <=1.2s instead of latching 5.5s into a guardrail!", () => {
+  const hostLatch = createHost({ matcher: () => 0.0 });
+  hostLatch.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let homingTicksAfterDrop = 0;
+  let sawCorridorResume = false;
+  for (let i = 0; i < 30; i++) {
+    const hasDst = i < 3;
+    const step = hostLatch.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 6.0, egoSpeed: 0.24, minimapDiff: 6.5,
+      minimapGpsConf: hasDst ? 1.0 : 0.0,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+      route: { active: hasDst, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: hasDst, destBearing: hasDst ? -0.60 : 0.0, destDistNorm: hasDst ? 0.36 : 1.0 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (!hasDst && step.action.tag === "pos:final_garage_homing") homingTicksAfterDrop++;
+    if (!hasDst && step.action.tag === "pos:corridor_sf_drive") sawCorridorResume = true;
+  }
+  assert.ok(homingTicksAfterDrop <= 13, `after losing destInMinimap at dD=0.36, must release homing <=1.2s (~12 ticks), got ${homingTicksAfterDrop}`);
+  assert.equal(sawCorridorResume, true, "must resume pos:corridor_sf_drive cleanly once 1.2s coast expires!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
