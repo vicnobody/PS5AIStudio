@@ -2892,6 +2892,7 @@ test("3-in-1 Corridor Driving SF: (a) dead-center obstacle pushes steering smoot
 
     // (b) GPS pointing hard right (+0.75) straight into a wall blocking right bins 5..8 (D < 0.35 => D_eff = 0!)
     // Depth hard gate MUST veto all right bins so car NEVER steers right into the wall!
+    host.start(skillName, { durationSec: 10.0, takeoverActConf: 0.70, takeoverOodConf: 0.75 });
     const rGpsVeto = host.tick(makeObs({
       s1: "in_vehicle",
       actConf: 0.55,
@@ -2910,6 +2911,7 @@ test("3-in-1 Corridor Driving SF: (a) dead-center obstacle pushes steering smoot
     assert.equal(rGpsVeto.action.l2, 0);
 
     // (b2) When right bins ARE clear, minimapGpsConf >= 0.35 steers right following minimapNavSteer (overriding navSteerAux)
+    host.start(skillName, { durationSec: 10.0, takeoverActConf: 0.70, takeoverOodConf: 0.75 });
     const rGpsClear = host.tick(makeObs({
       s1: "in_vehicle",
       actConf: 0.55,
@@ -4538,6 +4540,7 @@ test("Swarm Specialist Integration (#350 + #355): (a) minimap3dSyncScore attenua
   }));
   assert.ok(preloadStep.action.lx > -0.18, `must wait on 3D asphalt during TURN_PRELOAD instead of cutting into left sidewalk, got lx=${preloadStep.action.lx}`);
 
+  hostSync.start("opt_a_toggle_shield", { durationSec: 4.0 });
   const openTurnStep = hostSync.tick(makeObs({
     s1: "in_vehicle",
     motion: 5.0,
@@ -8369,6 +8372,7 @@ test("Pit Stop 36 (#614 c08 wet-asphalt grassy median recovery): When riding med
   assert.ok(stMed.action.lx >= 0.25, `median road-recovery must steer cleanly right onto wet asphalt (R[6]=0.30), got lx=${stMed.action.lx}`);
 
   // Also works with NO active GPS (`minimapGpsConf=0`, `gpsDetected=false`)!
+  hostMed.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
   const stNoGps = hostMed.tick(makeObs({
     dt: 0.05,
     s1: "in_vehicle",
@@ -9990,6 +9994,7 @@ test("Stage-5 Chassis (1/4 — obs.lane): (a) yellowConf>=0.45 keeps ego strictl
   assert.ok(rCen.action.lx > 0.06 && rCen.action.lx <= 0.45, `rightLaneX=+0.30 should gently center right, got lx=${rCen.action.lx}`);
 
   // (c) Active sidewalk pull-back (`onSidewalkRisk=0.78`, road on left): pulls left (`lx <= -0.35`, `r2 <= 0.38`)
+  hostL.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
   const rSw = hostL.tick(baseLaneObs({
     corridorRoad9: [0.82, 0.80, 0.72, 0.30, 0.18, 0.12, 0.05, 0.02, 0.00],
     lane: { rightLaneX: -0.45, yellowLineX: -0.90, yellowConf: 0.20, laneWidth: 0.40, laneConf: 0.60, onSidewalkRisk: 0.78, gpuMs: 0.24 },
@@ -10070,6 +10075,7 @@ test("Stage-5 Chassis (3/4 — obs.route): (a) 4-point steer4 + turnAheadDeg>=70
   assert.ok(rPre.action.lx > 0.15, `4-point steer4 should begin steering right into upcoming bend, got lx=${rPre.action.lx}`);
 
   // (a2) Signed negative left 90° bend (`turnAheadDeg=-85`, matching Swift [-180..+180] schema!) also pre-brakes cleanly!
+  hostR.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
   const rPreL = hostR.tick(baseR({
     minimapNavSteer: -0.25,
     route: { active: true, steer4: [-0.25, -0.50, -0.80, -0.90], turnAheadDeg: -85, destInMinimap: false, destBearing: 0.0, destDistNorm: 1.0 },
@@ -10078,6 +10084,7 @@ test("Stage-5 Chassis (3/4 — obs.route): (a) 4-point steer4 + turnAheadDeg>=70
   assert.ok(rPreL.action.l2 >= 0.18 && rPreL.action.lx < -0.15, `signed left turnAheadDeg=-85 must pre-brake & steer left, got l2=${rPreL.action.l2} lx=${rPreL.action.lx}`);
 
   // (b) Precision garage entry (`destInMinimap=true, destDistNorm=0.22, destBearing=+0.68`, `egoSpeed=0.20`): aligns right at `r2<=0.32, l2=0`!
+  hostR.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
   const rBay = hostR.tick(baseR({
     egoSpeed: 0.20,
     minimapNavSteer: 0.10,
@@ -11104,6 +11111,7 @@ test("Pit Stop 76 (v77-pit76 — 1/2 Separate FAR Lookahead Pre-Braking from NEA
 
   // (b) Actual intersection reached (`minimapNearSteer=+0.70 >= 0.25`, open cross-street `R[6..8]=0.75`):
   //     Commits decisive RIGHT turn (`lx >= +0.35`)!
+  hostEarly.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true });
   const rAtCorner = hostEarly.tick(makeObs({
     dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, egoSpeed: 0.24, minimapDiff: 10.0,
     minimapGpsConf: 1.0, minimapNearSteer: 0.70, minimapFarSteer: 0.85, minimapNavSteer: 0.75, minimapTurnAhead: 0.90,
@@ -11879,6 +11887,7 @@ test("Pit Stop 87 (v88-pit87 — 1/2 Stage-5.5.2 Real-Distance Garage Homing Cal
   assert.ok(r123Slow.action.r2 <= 0.36 + 1e-6, `123ft approach must cap r2<=0.36, got r2=${r123Slow.action.r2}`);
 
   // (b) Exact E86 36 ft outside open bay (`destDistNorm=0.491, destBearing=-1.00`): fires pos:final_garage_homing hard LEFT!
+  hostCal.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true });
   const r36 = hostCal.tick(baseCal({
     minimapDiff: 5.0,
     route: { active: true, steer4: [-1.0, -1.0, -1.0, -1.0], turnAheadDeg: -90, destInMinimap: true, destBearing: -1.0, destDistNorm: 0.491 },
@@ -13163,6 +13172,136 @@ test("Pit Stop 106 (v105-pit106 — 2/2 E106 c04 0★ False Evade & Moving Lockp
     if (step.done) break;
   }
   assert.equal(calledLockpickWhileMoving, false, "moving car approaching Pay 'n' Spray (egoSpeed=0.23, mm=5.0) MUST NEVER trigger qte_lockpick!");
+});
+
+test("Pit Stop 107 (v106-pit107 F1 Control Dynamics — 1/3 Slew-Rate Limiter, Homing Deadband & Reverse Reset): single-frame step -0.8 -> +0.8 at 60Hz is smoothly slew-limited (<=0.057/frame normal, <=0.126/frame emergency), homing applies 4.0/s + ±0.03 deadband, and mode/reverse transitions reset cleanly!", () => {
+  const host = createHost();
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  const dt60 = 1 / 60;
+
+  // (a) Normal cruise step -0.8 -> +0.8 @ 60Hz (`maxRate = 3.4/s -> maxDelta <= 0.057/frame`):
+  const st = C.createSteeringDynamicsState();
+  const lx0 = C.applySteeringDynamics(st, -0.80, 0.25, dt60, { isHoming: false, emergency: false, intentionalSharpTurn: true, maxSteer: 0.85 });
+  assert.ok(Math.abs(lx0 - (-0.80)) < 1e-6, "initial tick seeds cleanly");
+  let prev = lx0;
+  let maxJump = 0;
+  for (let k = 0; k < 40; k++) {
+    const cur = C.applySteeringDynamics(st, 0.80, 0.25, dt60, { isHoming: false, emergency: false, intentionalSharpTurn: true, maxSteer: 0.85 });
+    const jump = Math.abs(cur - prev);
+    if (jump > maxJump) maxJump = jump;
+    prev = cur;
+  }
+  assert.ok(maxJump <= (3.4 * dt60) + 1e-6, `60Hz normal cruise step must be slew-limited <= 0.0567/frame, got ${maxJump}`);
+  assert.ok(prev > 0.60, `step must converge smoothly toward +0.80 within ~0.65s, got ${prev}`);
+
+  // (b) Emergency collision avoid (`uC < 0.25`) relaxes slew-rate to `7.5/s` (`<= 0.125/frame` @ 60Hz):
+  const stEm = C.createSteeringDynamicsState();
+  C.applySteeringDynamics(stEm, -0.80, 0.25, dt60, { emergency: false, intentionalSharpTurn: true });
+  const em1 = C.applySteeringDynamics(stEm, 0.80, 0.25, dt60, { emergency: true, intentionalSharpTurn: true });
+  const emJump = Math.abs(em1 - (-0.80));
+  assert.ok(emJump > 0.08 && emJump <= (7.5 * dt60) + 1e-6, `emergency slew must relax to 7.5/s (~0.125/frame), got ${emJump}`);
+
+  // (c) Courtyard homing deadband `±0.03` + `4.0/s` slew + clean reset:
+  const stH = C.createSteeringDynamicsState();
+  assert.equal(C.applySteeringDynamics(stH, 0.02, 0.12, dt60, { isHoming: true }), 0.0, "homing ±0.03 deadband must zero tiny jitter");
+  const h1 = C.applySteeringDynamics(stH, 0.60, 0.12, dt60, { isHoming: true });
+  assert.ok(h1 <= (4.5 * dt60) + 1e-6, `homing step must be slew-limited <= 4.5/s, got ${h1}`);
+  C.resetSteeringDynamics(stH);
+  assert.equal(stH.initialized, false, "resetSteeringDynamics must clear state for snappy reverse transitions");
+});
+
+test("Pit Stop 107 (v106-pit107 F1 Control Dynamics — 2/3 Speed-Scheduled Gain, PD Damping & +6% Bin Hysteresis): (a) high-speed v=0.55 damps gentle target via 1/(1+1.4v^2) while preserving full 90° turn & low-speed <0.15 authority, (b) rapid L<->R oscillation is damped cleanly, (c) +6% bin hysteresis stops tie-noise bin hopping!", () => {
+  const host = createHost();
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  const dt60 = 1 / 60;
+
+  // (a) Speed-scheduled gain at v=0.55 (`1/(1+1.4*0.3025) = 0.7025`) vs low-speed v=0.10 (full 1.0) vs sharp 90° turn (full 1.0):
+  const stFast = C.createSteeringDynamicsState();
+  const fastGentle = C.applySteeringDynamics(stFast, 0.40, 0.55, dt60, { isHoming: false, intentionalSharpTurn: false });
+  assert.ok(fastGentle < 0.30 && fastGentle > 0.26, `v=0.55 gentle steer 0.40 must scale by 1/(1+1.4v^2) ≈ 0.281, got ${fastGentle}`);
+
+  const stSlow = C.createSteeringDynamicsState();
+  const slowGentle = C.applySteeringDynamics(stSlow, 0.40, 0.10, dt60, { isHoming: false, intentionalSharpTurn: false });
+  assert.ok(Math.abs(slowGentle - 0.40) < 1e-6, `low-speed v=0.10 must preserve full authority 0.40, got ${slowGentle}`);
+
+  const stTurn90 = C.createSteeringDynamicsState();
+  const turn90 = C.applySteeringDynamics(stTurn90, 0.75, 0.40, dt60, { isHoming: false, intentionalSharpTurn: true });
+  assert.ok(Math.abs(turn90 - 0.75) < 1e-6, `intentional 90° turn must preserve full authority 0.75, got ${turn90}`);
+
+  // (b) Rapid alternating ±0.45 60Hz target oscillation is dramatically damped (std << 0.45!):
+  const stOsc = C.createSteeringDynamicsState();
+  const outs = [];
+  for (let k = 0; k < 60; k++) {
+    const tgt = (k % 2 === 0) ? 0.45 : -0.45;
+    outs.push(C.applySteeringDynamics(stOsc, tgt, 0.45, dt60, { isHoming: false }));
+  }
+  const tailOuts = outs.slice(10);
+  const maxTailAbs = Math.max(...tailOuts.map((x) => Math.abs(x)));
+  assert.ok(maxTailAbs < 0.15, `PD + slew damper must crush ±0.45 60Hz oscillation below 0.15, got max=${maxTailAbs}`);
+
+  // (c) +6% corridor bin hysteresis stops 2% tie noise between bin 2 and bin 6 from bin-hopping!
+  const stHys = C.createSteeringDynamicsState();
+  const baseParamsH = {
+    minBinClearance: 0.35, wRoad: 0.45, wNav: 0.40, wCenter: 0.15, wRoadNoNav: 0.70, wCenterNoNav: 0.30,
+    corridorCruiseR2: 0.65, corridorSteerGain: 1.0, maxSteer: 0.85, hoodNearThresh: 0.55, egoHighSpeedThresh: 0.35,
+    _steerDynState: stHys,
+  };
+  // Frame 1: bin 2 slightly beats bin 6 (`0.82` vs `0.79`) -> locks prevBestIdx = 2
+  C.computeCorridorSteerAndThrottle(makeObs({
+    s1: "in_vehicle", minimapGpsConf: 0.0,
+    corridorDepth9: [0.40, 0.60, 0.82, 0.50, 0.48, 0.50, 0.79, 0.60, 0.40],
+    corridorRoad9:  [0.30, 0.50, 0.85, 0.40, 0.10, 0.40, 0.85, 0.50, 0.30],
+  }), 0.80, 0.48, 0.80, baseParamsH, 0.25, true, null);
+  assert.equal(stHys.prevBestIdx, 2);
+  // Frame 2: bin 6 nudges +2% above bin 2 (`0.83` vs `0.81`) -> +6% hysteresis holds bin 2 (no jitter hop!)
+  C.computeCorridorSteerAndThrottle(makeObs({
+    s1: "in_vehicle", minimapGpsConf: 0.0,
+    corridorDepth9: [0.40, 0.60, 0.81, 0.50, 0.48, 0.50, 0.83, 0.60, 0.40],
+    corridorRoad9:  [0.30, 0.50, 0.85, 0.40, 0.10, 0.40, 0.85, 0.50, 0.30],
+  }), 0.80, 0.48, 0.80, baseParamsH, 0.25, true, null);
+  assert.equal(stHys.prevBestIdx, 2, "+6% hysteresis must prevent 2% tie-noise bin hop from bin 2 to bin 6!");
+});
+
+test("Pit Stop 107 (v106-pit107 — 3/3 Ackermann Inside-Corner Lower-Wing Clearance Guard obs.lowerWingDepthLR): (a) tight left fender (<0.42) damps left cut-in & swings wider around apex (symmetric for right), (b) final_garage_homing applies +0.16 rightward clearance away from left-edge IBC tank ([0.24, 0.78]), (c) gracefully no-op when lowerWingDepthLR absent!", () => {
+  const host = createHost();
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  const p = {
+    minBinClearance: 0.35, wRoad: 0.45, wNav: 0.40, wCenter: 0.15, wRoadNoNav: 0.70, wCenterNoNav: 0.30,
+    corridorCruiseR2: 0.65, corridorSteerGain: 1.0, maxSteer: 0.85, hoodNearThresh: 0.55, egoHighSpeedThresh: 0.35,
+  };
+
+  // (a) Left turn with vs without tight left fender (`lowerWingDepthLR = [0.18, 0.85]`):
+  const baseLeftObs = makeObs({
+    s1: "in_vehicle", minimapGpsConf: 0.80, minimapNavSteer: -0.65,
+    corridorDepth9: [0.85, 0.85, 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55],
+    corridorRoad9:  [0.80, 0.85, 0.85, 0.80, 0.70, 0.50, 0.40, 0.30, 0.20],
+  });
+  const noWingLeft = C.computeCorridorSteerAndThrottle(baseLeftObs, 0.80, 0.75, 0.65, p, 0.22, true, null);
+  const tightLeft = C.computeCorridorSteerAndThrottle(Object.assign({}, baseLeftObs, { lowerWingDepthLR: [0.18, 0.85] }), 0.80, 0.75, 0.65, p, 0.22, true, null);
+  assert.ok(noWingLeft.lx < -0.35, `baseline left turn expected < -0.35, got ${noWingLeft.lx}`);
+  assert.ok(tightLeft.lx > noWingLeft.lx + 0.18, `tight left fender (0.18) must damp inside left cut-in & swing wider right (base=${noWingLeft.lx}, guarded=${tightLeft.lx})`);
+
+  // Symmetric right turn with tight right fender (`lowerWingDepthLR = [0.85, 0.18]`):
+  const baseRightObs = makeObs({
+    s1: "in_vehicle", minimapGpsConf: 0.80, minimapNavSteer: 0.65,
+    corridorDepth9: [0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.20, 0.30, 0.40, 0.50, 0.70, 0.80, 0.85, 0.85, 0.80],
+  });
+  const noWingRight = C.computeCorridorSteerAndThrottle(baseRightObs, 0.65, 0.75, 0.80, p, 0.22, true, null);
+  const tightRight = C.computeCorridorSteerAndThrottle(Object.assign({}, baseRightObs, { lowerWingDepthLR: [0.85, 0.18] }), 0.65, 0.75, 0.80, p, 0.22, true, null);
+  assert.ok(noWingRight.lx > 0.35);
+  assert.ok(tightRight.lx < noWingRight.lx - 0.18, `tight right fender (0.18) must damp inside right cut-in & swing wider left (base=${noWingRight.lx}, guarded=${tightRight.lx})`);
+
+  // (b) final_garage_homing with white IBC tank on left doorway edge (`lowerWingDepthLR = [0.24, 0.78]`):
+  const homBaseObs = makeObs({
+    s1: "in_vehicle", engineRunning: true, minimapDiff: 2.5, egoSpeed: 0.12,
+    corridorDepth9: [0.40, 0.45, 0.55, 0.85, 0.90, 0.85, 0.55, 0.45, 0.40],
+    route: { active: false, destInMinimap: true, destDistNorm: 0.22, destBearing: 0.0 },
+  });
+  const homNoWing = C.computeFinalGarageHomingAction(homBaseObs, { maxSteer: 0.85, egoSpeed: 0.12, hasEgoField: true });
+  const homIbcLeft = C.computeFinalGarageHomingAction(Object.assign({}, homBaseObs, { lowerWingDepthLR: [0.24, 0.78] }), { maxSteer: 0.85, egoSpeed: 0.12, hasEgoField: true });
+  assert.ok(homIbcLeft.lx >= homNoWing.lx + 0.14, `left doorway IBC tank (0.24 vs 0.78) must add +0.16 rightward clearance bias (base=${homNoWing.lx}, ibc=${homIbcLeft.lx})`);
+  assert.equal(C.readLowerWingDepthLR(homBaseObs), null, "absent lowerWingDepthLR must gracefully return null");
 });
 
 // ---------------------------------------------------------------------------

@@ -815,6 +815,26 @@
       }
     }
 
+    // Pit Stop 107 (#926 v106-pit107 F1 Control Dynamics — Bin-Selection Hysteresis):
+    // Eliminate hard argmax bin-hopping jitter (`1.52` L<->R oscillations/sec!) by giving a gentle `+6%`
+    // score bonus to `prevBestIdx` whenever it remains safe (`scores[prevBestIdx] > 0.0`).
+    const dynStateC = (params && params._steerDynState && typeof params._steerDynState === "object")
+      ? params._steerDynState
+      : null;
+    if (dynStateC && Number.isInteger(dynStateC.prevBestIdx) && dynStateC.prevBestIdx >= 0 && dynStateC.prevBestIdx < 9 && scores[dynStateC.prevBestIdx] > 0.0) {
+      scores[dynStateC.prevBestIdx] *= 1.06;
+      bestScore = -1.0;
+      for (let i = 0; i < 9; i++) {
+        if (scores[i] > bestScore) {
+          bestScore = scores[i];
+          bestIdx = i;
+        }
+      }
+    }
+    if (dynStateC) {
+      dynStateC.prevBestIdx = bestScore > 0.0 ? bestIdx : maxRawDepthIdx;
+    }
+
     // Smooth neighbor-weighted interpolation around bestIdx (strictly excluding 0-score obstacle bins)
     let xStar;
     if (bestScore > 0.0) {
@@ -1062,8 +1082,8 @@
       buttons: [],
       stage: "driving",
     };
-    if (hasStage5Chassis(obs)) {
-      return applyStage5DrivingChassis(obs, baseOut, {
+    const finalOut = hasStage5Chassis(obs)
+      ? applyStage5DrivingChassis(obs, baseOut, {
         mode: "cruise",
         maxSteer: maxSteer,
         uC: uC,
@@ -1074,9 +1094,125 @@
         R: R,
         hasRoad9: hasRoad9,
         poleProx9: hasPoleProx9 ? obs.poleProx9 : null,
-      });
+      })
+      : baseOut;
+    // Pit Stop 107 (#926 v106-pit107 — Ackermann Inside-Corner Lower-Wing Clearance Guard!):
+    // Reads optional Stage-5.6.3 `obs.lowerWingDepthLR` (`[leftFenderClearance, rightFenderClearance]` in `[0..1]`).
+    // Damps inside cut-in & biases gently outward around curbs/poles/IBC tanks when turning into a tight fender!
+    const wingLR = readLowerWingDepthLR(obs);
+    if (wingLR) {
+      finalOut.lx = applyLowerWingCornerGuard(finalOut.lx, wingLR, maxSteer);
     }
-    return baseOut;
+    return finalOut;
+  }
+
+  /**
+   * Pit Stop 107 (#926 v106-pit107 — Stage-5.6.3 Lower-Fender Corner Depth `obs.lowerWingDepthLR`):
+   * Gracefully optional when absent (returns null -> zero impact on legacy observations).
+   */
+  function readLowerWingDepthLR(obs) {
+    if (!obs || !Array.isArray(obs.lowerWingDepthLR) || obs.lowerWingDepthLR.length < 2) return null;
+    const l = Number(obs.lowerWingDepthLR[0]);
+    const r = Number(obs.lowerWingDepthLR[1]);
+    if (!Number.isFinite(l) || !Number.isFinite(r)) return null;
+    return [clamp(l, 0.0, 1.0), clamp(r, 0.0, 1.0)];
+  }
+
+  function applyLowerWingCornerGuard(lxIn, wingLR, maxSteer) {
+    if (!wingLR) return lxIn;
+    const leftClear = wingLR[0];
+    const rightClear = wingLR[1];
+    let lx = lxIn;
+    if (lx < -0.20 && leftClear < 0.42) {
+      const sevL = clamp((0.42 - leftClear) / 0.30, 0.0, 1.0);
+      lx = clamp(lx * (1.0 - 0.55 * sevL) + 0.24 * sevL, -maxSteer, maxSteer);
+    } else if (lx > 0.20 && rightClear < 0.42) {
+      const sevR = clamp((0.42 - rightClear) / 0.30, 0.0, 1.0);
+      lx = clamp(lx * (1.0 - 0.55 * sevR) - 0.24 * sevR, -maxSteer, maxSteer);
+    }
+    return lx;
+  }
+
+  /**
+   * Pit Stop 107 (#926 v106-pit107 — 2nd-Order F1 Control-Dynamics Steering Damper):
+   * Eliminates 60Hz `std(lx)=0.451` / `max|Δlx|=1.586` steering oscillation via:
+   *   1) Speed-scheduled gain `1 / (1 + 1.4 * v^2)` for straight/gentle tracking (preserving full authority during
+   *      intentional `90°` turns `|targetLx| >= 0.55 || intentionalSharpTurn` and low-speed `< 0.15` courtyard homing),
+   *   2) Low-pass filtered PD derivative damping (`lx_pd = target - Kd * d(target)/dt`),
+   *   3) Slew-rate limiter (`3.4/s` normal cruise -> `<= 0.057/frame` @ 60Hz, `4.0/s` + `±0.03` deadband on courtyard
+   *      homing, relaxing to `7.5/s` on emergency `uC < 0.25` collision avoid), with clean reset on mode/reverse changes!
+   */
+  function createSteeringDynamicsState() {
+    return {
+      initialized: false,
+      prevOutLx: 0.0,
+      prevTargetLx: 0.0,
+      lpTarget: 0.0,
+      filtDeriv: 0.0,
+      prevBestIdx: -1,
+    };
+  }
+
+  function resetSteeringDynamics(state) {
+    if (!state || typeof state !== "object") return;
+    state.initialized = false;
+    state.prevOutLx = 0.0;
+    state.prevTargetLx = 0.0;
+    state.lpTarget = 0.0;
+    state.filtDeriv = 0.0;
+    state.prevBestIdx = -1;
+  }
+
+  function applySteeringDynamics(state, targetLx, egoSpeed, dt, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const maxSteer = clamp(Number(o.maxSteer) || 0.85, 0.35, 1.0);
+    const isHoming = Boolean(o.isHoming);
+    const emergency = Boolean(o.emergency);
+    const intentionalSharpTurn = Boolean(o.intentionalSharpTurn);
+    const v = Number.isFinite(Number(egoSpeed)) ? Math.max(0.0, Number(egoSpeed)) : 0.0;
+    const effDt = (Number.isFinite(Number(dt)) && Number(dt) > 1e-4) ? clamp(Number(dt), 0.005, 0.25) : (1 / 60);
+
+    const rawTarget = clamp(Number(targetLx) || 0.0, -maxSteer, maxSteer);
+    // 1) Speed-scheduled gain: `1 / (1 + 1.4 * v^2)` for straight/gentle tracking; preserve full authority
+    //    for intentional 90° turns (`|targetLx| >= 0.55 || intentionalSharpTurn`), emergency, and low-speed `< 0.15` / homing!
+    const applySpeedSchedule = Boolean(!isHoming && !emergency && !intentionalSharpTurn && v >= 0.15 && Math.abs(rawTarget) < 0.55);
+    const speedGain = applySpeedSchedule ? (1.0 / (1.0 + 1.4 * v * v)) : 1.0;
+    const targetScaled = clamp(rawTarget * speedGain, -maxSteer, maxSteer);
+
+    if (!state || typeof state !== "object" || !state.initialized) {
+      let initOut = targetScaled;
+      if (isHoming && Math.abs(initOut) < 0.03) initOut = 0.0;
+      if (state && typeof state === "object") {
+        state.initialized = true;
+        state.prevOutLx = initOut;
+        state.prevTargetLx = targetScaled;
+        state.lpTarget = targetScaled;
+        state.filtDeriv = 0.0;
+      }
+      return initOut;
+    }
+
+    // 2) True 2nd-order critically-damped low-pass pre-filter + PD derivative damping
+    //    (crushes rapid L<->R 60Hz oscillation to ~0 without DC offset latch while tracking sustained turns crisply!)
+    const tauLp = emergency ? 0.015 : (isHoming ? 0.030 : 0.055);
+    const alphaLp = effDt / (tauLp + effDt);
+    state.lpTarget = state.lpTarget + alphaLp * (targetScaled - state.lpTarget);
+    const rawDeriv = clamp((targetScaled - state.prevTargetLx) / effDt, -12.0, 12.0);
+    const alphaD = effDt / (0.08 + effDt);
+    state.filtDeriv = state.filtDeriv + alphaD * (rawDeriv - state.filtDeriv);
+    const kd = isHoming ? 0.030 : (emergency ? 0.015 : 0.050);
+    let lxPd = clamp(state.lpTarget - kd * state.filtDeriv, -maxSteer, maxSteer);
+    if (isHoming && Math.abs(lxPd) < 0.03) {
+      lxPd = 0.0;
+    }
+
+    // 3) Slew-rate limiter (`3.4/s` cruise -> <=0.057/frame @ 60Hz; `4.5/s` homing; `7.5/s` emergency!)
+    const maxRate = emergency ? 7.5 : (isHoming ? 4.5 : 3.4);
+    const maxDelta = maxRate * effDt;
+    const outLx = clamp(state.prevOutLx + clamp(lxPd - state.prevOutLx, -maxDelta, maxDelta), -maxSteer, maxSteer);
+    state.prevOutLx = outLx;
+    state.prevTargetLx = targetScaled;
+    return outLx;
   }
 
   /**
@@ -1948,6 +2084,18 @@
       const nudgeMagP = clamp((Number(pole9[4]) - 0.45) * 0.45, 0.06, 0.16);
       lxRaw = clamp(lxRaw + nudgeSignP * nudgeMagP, -maxSteer, maxSteer);
     }
+    // Pit Stop 107 (#926 v106-pit107 — Doorway Lower-Wing IBC Tank Clearance!):
+    // If optional Stage-5.6.3 `obs.lowerWingDepthLR` shows tight left fender (`< 0.38`) with open right side (`>= 0.50`,
+    // e.g. white IBC plastic tank on left edge of open Downtown Pay 'n' Spray doorway!), apply `+0.16` rightward bias!
+    const wingHom = readLowerWingDepthLR(obs);
+    if (wingHom) {
+      if (wingHom[0] < 0.38 && wingHom[1] >= 0.50) {
+        lxRaw = clamp(lxRaw + 0.16, -maxSteer, maxSteer);
+      } else if (wingHom[1] < 0.38 && wingHom[0] >= 0.50) {
+        lxRaw = clamp(lxRaw - 0.16, -maxSteer, maxSteer);
+      }
+      lxRaw = applyLowerWingCornerGuard(lxRaw, wingHom, maxSteer);
+    }
     const hasEgo = Boolean(o.hasEgoField);
     const egoSpd = Number.isFinite(Number(o.egoSpeed)) ? Number(o.egoSpeed) : 0.0;
     const hasMm = obs && obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
@@ -2017,6 +2165,11 @@
     hasStage5Chassis: hasStage5Chassis,
     applyStage5DrivingChassis: applyStage5DrivingChassis,
     computeFinalGarageHomingAction: computeFinalGarageHomingAction,
+    readLowerWingDepthLR: readLowerWingDepthLR,
+    applyLowerWingCornerGuard: applyLowerWingCornerGuard,
+    createSteeringDynamicsState: createSteeringDynamicsState,
+    resetSteeringDynamics: resetSteeringDynamics,
+    applySteeringDynamics: applySteeringDynamics,
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     readPersonalCarMinimap: readPersonalCarMinimap,

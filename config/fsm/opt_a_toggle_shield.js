@@ -410,6 +410,10 @@
     let closeBayOffsetPhase2LeftSec = 0;
     let closeBayOffsetActiveAttempt = 0;
     globalThis.__CLOSE_BAY_SINCE_SEC__ = sinceCloseBaySec;
+    // Pit Stop 107 (#926 v106-pit107 F1 Control Dynamics): Per-slice 2nd-order steering damper + bin hysteresis!
+    const steerDynState = (C && typeof C.createSteeringDynamicsState === "function")
+      ? C.createSteeringDynamicsState()
+      : null;
     let repeatStuckStreak = 0;
     let sinceLastStuckSec = 999;
     let healthyDriveSec = 0;
@@ -1950,6 +1954,13 @@
             hasEgoField: egoInfo.hasEgoField,
           });
           Object.assign(act, homAct);
+          if (steerDynState && typeof C.applySteeringDynamics === "function") {
+            act.lx = C.applySteeringDynamics(steerDynState, act.lx, egoInfo.egoSpeed, dt, {
+              isHoming: true,
+              emergency: uC < 0.25,
+              maxSteer: 0.85,
+            });
+          }
           activeTag = makeTag("final_garage_homing", toggles, true);
         }
       } else {
@@ -1987,11 +1998,33 @@
             }
           }
         }
+        const corridorParamsWithDyn = steerDynState
+          ? Object.assign({}, liveCfg.corridorParams, { _steerDynState: steerDynState })
+          : liveCfg.corridorParams;
         if (inDrivingContext && !k3EngineOff && fullCorridorNow) {
           const cAct = C.computeCorridorSteerAndThrottle(
-            obsForCorridor, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
+            obsForCorridor, uL, uC, uR, corridorParamsWithDyn, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
           );
           Object.assign(act, cAct);
+          if (steerDynState && typeof C.applySteeringDynamics === "function") {
+            const sharpIntentNow = Boolean(
+              Math.abs(act.lx) >= 0.55 ||
+              (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.65 ||
+              Boolean(obsForCorridor.gpsUturnNeeded)
+            );
+            const urgentAvoidDyn = Boolean(
+              uC < 0.25 ||
+              (Array.isArray(obsForCorridor.poleProx9) && Number(obsForCorridor.poleProx9[4]) >= 0.65) ||
+              (Number(obsForCorridor.pillarCenterProx) || 0) >= 0.68 ||
+              (obsForCorridor.lane && Number(obsForCorridor.lane.onSidewalkRisk) >= 0.45)
+            );
+            act.lx = C.applySteeringDynamics(steerDynState, act.lx, egoInfo.egoSpeed, dt, {
+              isHoming: false,
+              emergency: urgentAvoidDyn,
+              intentionalSharpTurn: sharpIntentNow,
+              maxSteer: liveCfg.corridorParams.maxSteer,
+            });
+          }
           // Pit Stop 87 (#850 Stage-5.5.2 Early Approach Slowdown `193ft -> 123ft`, `destDistNorm <= 0.90`):
           if (liveDestInH && liveDestDistH <= 0.90) {
             const hasMmEarlyH = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
@@ -2008,9 +2041,17 @@
         } else if (inDrivingContext && !k3EngineOff && lowConfCorridorCond) {
           if (toggles.oodCaution) {
             const cAct = C.computeCorridorSteerAndThrottle(
-              obsForCorridor, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
+              obsForCorridor, uL, uC, uR, corridorParamsWithDyn, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
             );
             Object.assign(act, cAct);
+            if (steerDynState && typeof C.applySteeringDynamics === "function") {
+              act.lx = C.applySteeringDynamics(steerDynState, act.lx, egoInfo.egoSpeed, dt, {
+                isHoming: false,
+                emergency: uC < 0.25,
+                intentionalSharpTurn: Math.abs(act.lx) >= 0.55,
+                maxSteer: liveCfg.corridorParams.maxSteer,
+              });
+            }
             activeTag = makeTag("corridor_sf_drive", toggles, true);
             corridorTookOver = true;
           } else if (!shadowTag) {
@@ -3374,6 +3415,15 @@
         act.ry = 0;
         act.ly = 0;
         if (activeTag) {
+          // Pit Stop 107 (#926): Reset steering dynamics cleanly on mode/reverse transitions so reverses stay snappy!
+          if (
+            steerDynState &&
+            typeof C.resetSteeringDynamics === "function" &&
+            activeTag.indexOf("corridor_sf_drive") < 0 &&
+            activeTag.indexOf("final_garage_homing") < 0
+          ) {
+            C.resetSteeringDynamics(steerDynState);
+          }
           // Pit Stop 77 (#815): Hard `maxBrakePulseSec = 0.65s` + `1.20s` cooldown on ALL non-unstuck forward braking
           // (`corridor_sf_drive`, `proactive_depth_avoid`, `gps_uturn_turn`, etc.) so `L2` NEVER engages Reverse Gear!
           const isIntentionalReverseTag = Boolean(
