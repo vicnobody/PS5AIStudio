@@ -12789,6 +12789,57 @@ test("Pit Stop 98 (v99-pit98 — 2/2 Courtyard Bay Edge Reverse-Realign): when d
   assert.equal(resumedHomingAfter, true, "must immediately resume pos:final_garage_homing straight into open bay after 1.4s realign!");
 });
 
+test("Pit Stop 99 (v100-pit99 Century Edition — 1/2 Stage-5.6.2 Unringed Courtyard Lock Tight Weighting): at destDistNorm<=0.35 (e98_openbay_32s dist=0.30, bear=-0.01 & 26s dist=0.24, bear=+0.86), gives destBearing 0.82 weight (0.18 depth bias) + smooth creep r2=0.28..0.32 (0 K6 masks)!", () => {
+  const host = createHost();
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  // Exact Stage-5.6.2 e98_openbay_26s (`dist=0.236, bear=+0.863`) while moving smoothly (`mm=4.2`):
+  const act26 = C.computeFinalGarageHomingAction(makeObs({
+    s1: "in_vehicle", engineRunning: true, minimapDiff: 4.2, egoSpeed: 0.18,
+    corridorDepth9: [0.85, 0.85, 0.85, 0.55, 0.50, 0.55, 0.60, 0.65, 0.60], // open street on left, bay on right!
+    route: { active: false, destInMinimap: true, destDistNorm: 0.236, destBearing: 0.863 },
+  }), { maxSteer: 0.85, egoSpeed: 0.18, hasEgoField: true });
+  assert.ok(act26.lx >= 0.55, `0.82 destBearing weight at dist=0.236 bear=+0.863 must pivot sharply RIGHT toward bay even with open street on left, got lx=${act26.lx}`);
+  assert.ok(act26.r2 >= 0.28 - 1e-6 && act26.r2 <= 0.32 + 1e-6 && act26.l2 === 0, `tight Stage-5.6.2 creep throttle must be 0.28..0.32 l2=0, got r2=${act26.r2} l2=${act26.l2}`);
+
+  // Exact Stage-5.6.2 e98_openbay_32s (`dist=0.304, bear=-0.013` — dead-straight into open bay!):
+  const act32 = C.computeFinalGarageHomingAction(makeObs({
+    s1: "in_vehicle", engineRunning: true, minimapDiff: 3.5, egoSpeed: 0.16,
+    corridorDepth9: [0.40, 0.45, 0.55, 0.85, 0.92, 0.85, 0.55, 0.45, 0.40],
+    route: { active: false, destInMinimap: true, destDistNorm: 0.304, destBearing: -0.013 },
+  }), { maxSteer: 0.85, egoSpeed: 0.16, hasEgoField: true });
+  assert.ok(Math.abs(act32.lx) <= 0.10, `dead-straight open bay (bear=-0.013) must roll straight in, got lx=${act32.lx}`);
+  assert.ok(act32.r2 >= 0.28 - 1e-6 && act32.r2 <= 0.32 + 1e-6 && act32.l2 === 0);
+});
+
+test("Pit Stop 99 (v100-pit99 Century Edition — 2/2 Stage-5.6.2 Parallel-to-Bay-Wall Reverse Swing): on e98_openbay_34s..38s (dist=0.08..0.22, bear=-1.00 while slowly rolling mm=2.5), fires 1.4s pos:courtyard_bay_realign (l2=0.72, lx=+0.65, 0 K6 masks) at >=1.2s to swing nose directly into the open dark doorway!", () => {
+  const hPar = createHost({ matcher: () => 0.0 });
+  hPar.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+  let realignTicks = 0;
+  for (let i = 0; i < 32; i++) {
+    const step = hPar.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: 2.5,
+      minimapDiff: 2.5, // rolling slowly past open bay without stalling!
+      egoSpeed: 0.14,
+      upperHoodLCR: [0.60, 0.72, 0.75],
+      corridorDepth9: [0.50, 0.55, 0.65, 0.70, 0.72, 0.65, 0.55, 0.50, 0.45],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: { active: false, destInMinimap: true, destDistNorm: 0.107, destBearing: -1.00 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:courtyard_bay_realign") {
+      assert.equal(step.action.l2, 0.72);
+      assert.equal(step.action.r2, 0);
+      assert.equal(step.action.lx, 0.65);
+      realignTicks++;
+    }
+  }
+  assert.ok(realignTicks >= 13 && realignTicks <= 15, `parallel-to-bay-wall (dist=0.107, bear=-1.00) must trigger 1.4s pos:courtyard_bay_realign swing, got ${realignTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

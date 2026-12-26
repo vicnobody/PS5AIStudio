@@ -397,6 +397,7 @@
     let lastDestBearing = 0.0;
     let lastDestDistNorm = 1.0;
     let garageHomingStuckSec = 0;
+    let courtyardParallelBaySec = 0;
     let courtyardBayRealignLeftSec = 0;
     let courtyardBayRealignLx = 0;
     let courtyardBayRealignCooldownSec = 0;
@@ -1776,17 +1777,34 @@
         } else {
           garageHomingStuckSec = 0;
         }
-        if (inTightCourtyardBay && (garageHomingStuckSec + 1e-6) >= 1.8 && courtyardBayRealignCooldownSec <= 0) {
-          // Pit Stop 98 (#896 Fix 2): Crisp 1.4s reverse turning tail OPPOSITE `destBearing`
+        // Pit Stop 99 (#900 v100-pit99 — Stage-5.6.2 Parallel-to-Bay-Wall Realign `e98_openbay_34s..38s`!):
+        // When right beside the open bay (`destDistNorm <= 0.30`) at steep lateral bearing (`|destBearing| >= 0.70`)
+        // for `>= 1.2s`, fire crisp 1.4s `pos:courtyard_bay_realign` turning tail OPPOSITE `destBearing` so nose
+        // swings straight into the open dark doorway even before hitting the far courtyard wall!
+        const liveBearCourtyard = (routeHoming && Number.isFinite(Number(routeHoming.destBearing)))
+          ? Number(routeHoming.destBearing)
+          : lastDestBearing;
+        if (inTightCourtyardBay && liveDestDistH <= 0.30 && Math.abs(liveBearCourtyard) >= 0.70) {
+          courtyardParallelBaySec += dt;
+        } else {
+          courtyardParallelBaySec = 0;
+        }
+        const needBayRealignNow = Boolean(
+          inTightCourtyardBay &&
+          courtyardBayRealignCooldownSec <= 0 && (
+            (garageHomingStuckSec + 1e-6) >= 1.8 ||
+            (courtyardParallelBaySec + 1e-6) >= 1.2
+          )
+        );
+        if (needBayRealignNow) {
+          // Pit Stop 98 (#896 Fix 2) + Pit Stop 99 (#900): Crisp 1.4s reverse turning tail OPPOSITE `destBearing`
           // (`l2=0.72, lx = -sign(destBearing)*0.65`, `pos:courtyard_bay_realign`) so nose swings
           // straight at the open garage bay (`destBearing -> 0`) instead of spinning out of the courtyard!
-          const bearRealign = (routeHoming && Number.isFinite(Number(routeHoming.destBearing)))
-            ? Number(routeHoming.destBearing)
-            : lastDestBearing;
-          const tailOppSign = bearRealign >= 0 ? -1.0 : 1.0;
+          const tailOppSign = liveBearCourtyard >= 0 ? -1.0 : 1.0;
           courtyardBayRealignLx = Number((tailOppSign * 0.65).toFixed(4));
           courtyardBayRealignLeftSec = Math.max(0, 1.4 - dt);
           garageHomingStuckSec = 0;
+          courtyardParallelBaySec = 0;
           unstuckCount++;
           stuckReversesInSlice++;
           act.l2 = 0.72;
@@ -1821,6 +1839,7 @@
         }
       } else {
         garageHomingStuckSec = 0;
+        courtyardParallelBaySec = 0;
       }
 
       // Normal cruise / 3-in-1 Corridor SF / stuck recovery

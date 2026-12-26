@@ -1913,7 +1913,17 @@
       openDoorwayDepthBias = wSum > 1e-6 ? clamp(xSum / wSum, -1.0, 1.0) : CORRIDOR_X[bestIdx];
     }
 
-    let lxRaw = clamp(0.68 * destBearing + 0.32 * openDoorwayDepthBias, -maxSteer, maxSteer);
+    const liveDistH = (route && route.destInMinimap === true && Number.isFinite(Number(route.destDistNorm)))
+      ? Number(route.destDistNorm)
+      : (Number.isFinite(Number(o.fallbackDestDistNorm)) ? Number(o.fallbackDestDistNorm) : 0.30);
+    // Pit Stop 99 (#900 v100-pit99 — Stage-5.6.2 Unringed `[spray]` Courtyard Lock Pairing!):
+    // Inside tight courtyard (`destInMinimap && destDistNorm <= 0.35`, e.g. `e98_openbay_32s..38s` `dist=0.08..0.30`),
+    // give `destBearing` 0.82 steering weight (0.18 doorway depth bias) + smooth creeping throttle `r2 = 0.28..0.32`
+    // so the car pivots crisply straight through the open doorway instead of drifting 2m wide!
+    const inStage562TightBay = Boolean(route && route.destInMinimap === true && liveDistH <= 0.35);
+    const bearWeight = inStage562TightBay ? 0.82 : 0.68;
+    const depthWeight = inStage562TightBay ? 0.18 : 0.32;
+    let lxRaw = clamp(bearWeight * destBearing + depthWeight * openDoorwayDepthBias, -maxSteer, maxSteer);
     // Pit Stop 88 (#856 E88 c08 48ft bay-corner wooden utility pole `poleProx9[4] >= 0.50`):
     // Gently nudge away from a center bay-corner pole toward the wider/cleaner doorway side without altering homing!
     if (d9 && pole9 && Number(pole9[4]) >= 0.50) {
@@ -1927,13 +1937,14 @@
     const egoSpd = Number.isFinite(Number(o.egoSpeed)) ? Number(o.egoSpeed) : 0.0;
     const hasMm = obs && obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
     const mm = hasMm ? Number(obs.minimapDiff) : 99.0;
-    const liveDistH = (route && route.destInMinimap === true && Number.isFinite(Number(route.destDistNorm)))
-      ? Number(route.destDistNorm)
-      : (Number.isFinite(Number(o.fallbackDestDistNorm)) ? Number(o.fallbackDestDistNorm) : 0.30);
     const laneH = (obs && obs.lane && typeof obs.lane === "object") ? obs.lane : null;
     const swRiskH = laneH ? clamp(Number(laneH.onSidewalkRisk) || 0.0, 0.0, 1.0) : 0.0;
     let lx = lxRaw;
-    let r2 = o.isCoasting === true ? 0.32 : ((hasMm && mm < 3.0) ? 0.35 : 0.32);
+    let r2 = o.isCoasting === true
+      ? 0.32
+      : (inStage562TightBay
+        ? ((hasMm && mm < 3.0) ? 0.32 : 0.28)
+        : ((hasMm && mm < 3.0) ? 0.35 : 0.32));
     let l2 = 0.0;
     // Preserve Pit Stop 77 sidewalk-curb nudge when still at outer approach edge (`destDistNorm > 0.52 && onSidewalkRisk >= 0.35`):
     if (liveDistH > 0.52 && swRiskH >= 0.35 && hasMm && mm < 4.5) {
