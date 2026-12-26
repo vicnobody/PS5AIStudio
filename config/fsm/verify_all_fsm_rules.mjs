@@ -10625,6 +10625,224 @@ test("Pit Stop 69 (v70-pit69 — Final 0.15mi destInMinimap Early-Brake & High-A
   assert.equal(fenceRes && fenceRes.reason, "fenced_car_aborted");
 });
 
+test("Pit Stop 70 (v71-pit70 — 1/3 Zero-Forward-On-Cliff Water Shield): waterAhead>=0.65 actively steps BACKWARD (ly=+0.45) & pivots toward landBearing, 0.45<=waterAhead<0.65 pivots strictly in-place (ly=0.0), and stays latched (ly>=0) until waterAhead<0.25 across lock_and_approach & evade_police_sprint", () => {
+  // (a) Harbor pier cliff `waterAhead=1.00, landBearing=-0.95, landConf=0.88` -> steps BACKWARD (`ly=+0.45`, `lx=-0.85`, `rx=-0.42`)!
+  const hPier = createHost({ matcher: () => 0.0 });
+  hPier.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  const rBack = hPier.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.85, 0.82, 0.80],
+    corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    minimapGeo: { waterAhead: 1.00, waterLeft: 0.10, waterRight: 0.90, roadAhead: 0.00, landBearing: -0.95, landConf: 0.88 },
+  }));
+  assert.equal(rBack.flags.lastMaskedInputs.length, 0);
+  assert.ok(rBack.action.ly >= 0.44, `waterAhead=1.00 MUST step BACKWARD (ly>=+0.45, NEVER forward!), got ly=${rBack.action.ly}`);
+  assert.ok(rBack.action.lx <= -0.80 && rBack.action.rx <= -0.40, `must pivot LEFT along landBearing=-0.95, got lx=${rBack.action.lx}, rx=${rBack.action.rx}`);
+
+  // (b) `waterAhead=0.52` (mid cliff): pivots strictly in-place (`ly === 0.0`)!
+  const rMid = hPier.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    minimapGeo: { waterAhead: 0.52, waterLeft: 0.10, waterRight: 0.80, roadAhead: 0.00, landBearing: -0.90, landConf: 0.88 },
+  }));
+  assert.equal(rMid.action.ly, 0.0, `0.45<=waterAhead<0.65 must pivot in-place (ly=0.0), got ly=${rMid.action.ly}`);
+
+  // (c) Hysteresis latch at `waterAhead=0.32` (still >= 0.25): refuses forward (`ly >= 0.0`) until `waterAhead < 0.25`!
+  const rHold = hPier.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    minimapGeo: { waterAhead: 0.32, waterLeft: 0.05, waterRight: 0.60, roadAhead: 0.20, landBearing: -0.85, landConf: 0.88 },
+  }));
+  assert.ok(rHold.action.ly >= 0.0, `hysteresis must forbid forward walk until waterAhead<0.25, got ly=${rHold.action.ly}`);
+
+  // (d) evade_police_sprint at `waterAhead=0.90`: steps BACKWARD (`ly=+0.45`) with NO sprint button (`buttons=[]`)!
+  const hEvC = createHost({ matcher: () => 0.0 });
+  hEvC.start("evade_police_sf", { maxDurationSec: 4.0 });
+  const rEvC = hEvC.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0, isWanted: true, s1ActiveStates: ["is_on_foot", "is_wanted"],
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    minimapGeo: { waterAhead: 0.90, waterLeft: 0.85, waterRight: 0.10, roadAhead: 0.0, landBearing: 0.90, landConf: 0.88 },
+  }));
+  assert.equal(rEvC.flags.lastMaskedInputs.length, 0);
+  assert.ok(rEvC.action.ly >= 0.44, `evade_police_sprint at pier edge must step BACKWARD, got ly=${rEvC.action.ly}`);
+  assert.deepEqual(Array.from(rEvC.action.buttons), [], "must NOT press cross sprint on pier cliff!");
+});
+
+test("Pit Stop 70 (v71-pit70 — 2/3 Final 5m Garage Doorway Alignment on destInMinimap Bump): backs up 1.4s cleanly and aligns ego_unstuck_pullout directly toward deepest open bay doorway bin at gentle r2=0.32", () => {
+  const hostBay = createHost({ matcher: () => 0.0 });
+  hostBay.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let revTicks = 0;
+  let sawBayPullout = false;
+  let bayPulloutLx = 0;
+  let bayPulloutR2 = 0;
+  for (let i = 0; i < 65; i++) {
+    // First 20 ticks: grazing wall right of open Delgado & Sons doorway (open doorway is on LEFT bin 1, D[1]=0.92!)
+    const inBump = i < 22;
+    const step = hostBay.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: inBump ? 0.15 : 2.5,
+      egoSpeed: inBump ? 0.02 : 0.14,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: inBump ? [0.65, 0.22, 0.18] : [0.78, 0.55, 0.35],
+      corridorDepth9: [0.72, 0.92, 0.84, 0.50, 0.30, 0.24, 0.20, 0.18, 0.18], // open garage bay clearly on LEFT bin 1!
+      corridorRoad9:  [0.40, 0.50, 0.45, 0.30, 0.20, 0.10, 0.05, 0.05, 0.05],
+      route: { active: true, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: true, destBearing: -0.60, destDistNorm: 0.28 },
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action && step.action.tag === "pos:ego_stuck_rev") revTicks++;
+    if (step.action && step.action.tag === "pos:ego_unstuck_pullout") {
+      sawBayPullout = true;
+      bayPulloutLx = step.action.lx;
+      bayPulloutR2 = step.action.r2;
+      break;
+    }
+  }
+  assert.ok(revTicks >= 12 && revTicks <= 16, `destInMinimap 5m bump should back up cleanly ~1.4s (12..16 ticks), got ${revTicks}`);
+  assert.equal(sawBayPullout, true, "after 1.4s destInMinimap bump reverse, must fire pos:ego_unstuck_pullout into open doorway!");
+  assert.ok(bayPulloutLx <= -0.45, `must steer LEFT into open bay bin 1 (CORRIDOR_X[1]=-0.66), got lx=${bayPulloutLx}`);
+  assert.ok(Math.abs(bayPulloutR2 - 0.32) <= 0.02, `garage doorway pullout must use gentle r2=0.32, got r2=${bayPulloutR2}`);
+});
+
+test("Pit Stop 70 (v71-pit70 — 3/3 Watercraft Boat Rejection): in_vehicle with minimapGeo waterAhead>=0.50 && roadAhead<0.05 steers directly toward landBearing instead of driving deeper into open water", () => {
+  const hostBoat = createHost({ matcher: () => 0.0 });
+  hostBoat.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  const rBoat = hostBoat.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: 4.0,
+    egoSpeed: 0.25,
+    upperHoodLCR: [0.90, 0.92, 0.90],
+    corridorDepth9: [0.90, 0.92, 0.94, 0.95, 0.95, 0.94, 0.90, 0.85, 0.80],
+    corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    lane: { rightLaneX: 0.0, yellowLineX: -1.0, yellowConf: 0.0, laneWidth: 0.0, laneConf: 0.0, onSidewalkRisk: 0.0 },
+    minimapGeo: { waterAhead: 0.92, waterLeft: 0.85, waterRight: 0.15, roadAhead: 0.00, landBearing: 0.82, landConf: 0.90 },
+  }));
+  assert.equal(rBoat.flags.lastMaskedInputs.length, 0);
+  assert.ok(rBoat.action.lx >= 0.65, `boat in open water must steer decisively RIGHT toward landBearing=+0.82, got lx=${rBoat.action.lx}`);
+  assert.equal(rBoat.action.l2, 0);
+  assert.ok(rBoat.action.r2 >= 0.30 && rBoat.action.r2 <= 0.45, `boat shore steer should hold controlled throttle 0.30..0.45, got r2=${rBoat.action.r2}`);
+});
+
+test("Pit Stop 71 (v72-pit71 — 1/3 Real-Odometer Brake Gate): blocks l2>0 pre-turn/risk/speed-cap braking whenever Stage-5.4 minimapDiff<3.0 (preventing c08 reverse-gear deadlock on hallucinated egoSpeed=0.50!), while allowing normal braking at minimapDiff>=3.0", () => {
+  const hostBrk = createHost({ matcher: () => 0.0 });
+  hostBrk.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  // (a) Stopped car (`minimapDiff=0.12 < 3.0`) with hallucinated `egoSpeed=0.50` + sharp 85° turn + moderate risk -> MUST NOT press L2!
+  const rStopped = hostBrk.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 4.5, egoSpeed: 0.50,
+    minimapDiff: 0.12, rawNeuralRiskProb: 0.45, minimapGpsConf: 0.90, minimapNearSteer: -0.60, minimapFarSteer: -0.75, minimapTurnAhead: 0.70,
+    upperHoodLCR: [0.75, 0.78, 0.75],
+    corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.84, 0.82, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.82, 0.85, 0.82, 0.75, 0.65, 0.50],
+    route: { active: true, steer4: [-0.4, -0.6, -0.8, -0.85], turnAheadDeg: -85, destInMinimap: true, destBearing: -0.70, destDistNorm: 0.50 },
+  }));
+  assert.equal(rStopped.flags.lastMaskedInputs.length, 0);
+  assert.equal(rStopped.action.l2, 0, `at minimapDiff=0.12 (<3.0), MUST NOT brake into reverse gear even with egoSpeed=0.50, got l2=${rStopped.action.l2}`);
+  assert.ok(rStopped.action.r2 >= 0.25, `at minimapDiff=0.12 (<3.0) with clear hood, should hold gentle forward creep, got r2=${rStopped.action.r2}`);
+
+  // (b) Actually moving fast (`minimapDiff=12.5 >= 3.0`, `egoSpeed=0.42`) approaching 85° turn -> smoothly brakes (`l2 >= 0.18, r2 === 0`)!
+  const rMoving = hostBrk.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 6.5, egoSpeed: 0.42,
+    minimapDiff: 12.5, rawNeuralRiskProb: 0.10, minimapGpsConf: 0.90, minimapNearSteer: -0.60, minimapFarSteer: -0.75, minimapTurnAhead: 0.70,
+    upperHoodLCR: [0.75, 0.78, 0.75],
+    corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.84, 0.82, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.82, 0.85, 0.82, 0.75, 0.65, 0.50],
+    route: { active: true, steer4: [-0.4, -0.6, -0.8, -0.85], turnAheadDeg: -85, destInMinimap: true, destBearing: -0.70, destDistNorm: 0.50 },
+  }));
+  assert.equal(rMoving.action.r2, 0);
+  assert.ok(rMoving.action.l2 >= 0.18, `at minimapDiff=12.5 (>=3.0), must still pre-brake smoothly, got l2=${rMoving.action.l2}`);
+});
+
+test("Pit Stop 71 (v72-pit71 — 2/3 Unconditional Stage-5.4 minimapDiff<1.2 Stuck Recovery in evade_police_drive): triggers 2.2s reverse (l2=0.72) when nose-pinned (c02), 2.2s forward surge (r2=0.75) when reverse-pinned, and K6-clean △ abandon_stubborn_car_exit after 2 failed cycles (~9.5s)", () => {
+  const hEvMm = createHost({ matcher: () => 0.0 });
+  hEvMm.start("evade_police_sf", { maxDurationSec: 22.0, causalVehicleLatch: true });
+  let sawRev72 = false;
+  let sawSurgeFwd = false;
+  let sawAbandonTri = false;
+  let evRes = null;
+  for (let i = 0; i < 160; i++) {
+    const step = hEvMm.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, isWanted: true, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+      motion: 4.5, egoSpeed: 0.45, rawFrameDiff: 4.0, // wheelspin/traffic spoofing motion & egoSpeed!
+      minimapDiff: 0.11, // Stage-5.4 true odometer proves dead stop!
+      upperHoodLCR: [0.65, 0.70, 0.65],
+      corridorDepth9: [0.70, 0.74, 0.78, 0.80, 0.80, 0.78, 0.74, 0.70, 0.68],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.75, 0.65, 0.55, 0.45],
+    }));
+    if (step.done) { evRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:evade_police_rev" && Math.abs(step.action.l2 - 0.72) < 0.02) sawRev72 = true;
+    if (step.action.tag === "pos:evade_police_surge_fwd" && step.action.r2 >= 0.74 && step.action.l2 === 0) sawSurgeFwd = true;
+    if (step.action.tag === "pos:abandon_stubborn_car_exit") {
+      sawAbandonTri = true;
+      assert.equal(step.action.stage, "door_prompt_triangle");
+      assert.deepEqual(Array.from(step.action.buttons), ["triangle"]);
+    }
+  }
+  assert.equal(sawRev72, true, "nose-pinned evade_police_drive with mmDiff=0.11 for 3.2s must trigger 2.2s reverse (l2=0.72)!");
+  assert.equal(sawSurgeFwd, true, "after failed reverse with mmDiff=0.11 still stuck, next cycle must surge FORWARD (r2=0.75, l2=0)!");
+  assert.equal(sawAbandonTri, true, "after 2 failed cycles (~9.5s mmDiff<1.2), must trigger K6-clean △ pos:abandon_stubborn_car_exit!");
+  assert.equal(evRes && evRes.reason, "vehicle_wedged_abandoned");
+});
+
+test("Pit Stop 71 (v72-pit71 — 3/3 Top-Down Camera relevel_horizon_jog Escape): caps relevel_horizon_jog <=4.0s, alternates ry=±0.38 pitch on repeats (never slamming ceiling <-0.40!), and breaks away cleanly (pos:relevel_cap_breakaway, 0 K6 masks) instead of looping into K2", () => {
+  const hRel = createHost({ matcher: () => 0.0 });
+  hRel.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: false,
+    scanSec: 0.1,
+    approachSec: 0.1,
+    moveToCarMaxSec: 0.1,
+  });
+  let jogTicks = 0;
+  let sawNegPitch = false;
+  let sawPosPitch = false;
+  let sawBreakaway = false;
+  for (let i = 0; i < 160; i++) {
+    const step = hRel.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.5, vehFrac: 0.01, lowerCenterVehFrac: 0.0, roadFrac: 0.25, qteCls: 0,
+      upperHoodLCR: [0.60, 0.62, 0.60],
+      corridorDepth9: [0.60, 0.62, 0.62, 0.62, 0.62, 0.62, 0.62, 0.60, 0.60],
+      corridorRoad9:  [0.20, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.20, 0.20],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `relevel escape tick ${i} must have 0 K6 masks`);
+    if (step.action.tag === "pos:relevel_horizon_jog") jogTicks++;
+    if (step.action.tag === "pos:relevel_alt_pitch") {
+      if (step.action.ry <= -0.35) sawNegPitch = true;
+      if (step.action.ry >= 0.35) sawPosPitch = true;
+    }
+    if (step.action.tag === "pos:relevel_cap_breakaway") {
+      sawBreakaway = true;
+      break;
+    }
+  }
+  assert.ok(jogTicks <= 42, `relevel_horizon_jog must cap <=4.0s (~40 ticks), got ${jogTicks}`);
+  assert.ok(sawNegPitch && sawPosPitch, `must alternate both ry=-0.38 and ry=+0.38 pitch on repeats, got neg=${sawNegPitch}, pos=${sawPosPitch}`);
+  assert.equal(sawBreakaway, true, "once 4.0s cap reached, must fire pos:relevel_cap_breakaway!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

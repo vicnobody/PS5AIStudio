@@ -617,6 +617,7 @@
     let acquireUnstickLeftSec = 0.0;
     let zeroMotionWalkSec = 0.0;
     let fencedCarTrapSec = 0.0;
+    let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
     let frozenApproachSec = 0.0;
     let railingVaultAttempts = 0;
@@ -936,13 +937,21 @@
           outButtons = [];
         }
 
-        // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER walk off seawalls/riverbanks during lock_acquire_target!
+        // Stage-5.2 + Pit Stop 70 (#791) Zero-Forward-On-Cliff Water Shield:
+        // NEVER command negative `ly` (forward) when `waterAhead >= 0.45`! Step backward (`+0.45`) at >=0.65,
+        // pivot strictly in place (`0.0`) at 0.45..0.65, and stay latched (no forward) until `waterAhead < 0.25`!
         const C_geoAcq = globalThis.__FSM_DRIVING_CORE__;
         const geoAcq = (C_geoAcq && typeof C_geoAcq.readMinimapGeoShield === "function") ? C_geoAcq.readMinimapGeoShield(obs) : null;
-        if (geoAcq && geoAcq.cliffActive) {
-          walkLx = round4(clamp(geoAcq.safeTurn * 0.90, -0.85, 0.85));
-          walkLy = geoAcq.waterAhead >= 0.60 ? -0.25 : -0.70;
-          outRx = round4(clamp(geoAcq.safeTurn * 0.42, -0.42, 0.42));
+        if (geoAcq) {
+          if (geoAcq.waterAhead >= 0.45) waterCliffBackoutLatched = true;
+          else if (geoAcq.waterAhead < 0.25) waterCliffBackoutLatched = false;
+        } else {
+          waterCliffBackoutLatched = false;
+        }
+        if (geoAcq && (geoAcq.cliffActive || waterCliffBackoutLatched)) {
+          walkLx = round4(geoAcq.cliffLx);
+          walkLy = round4(waterCliffBackoutLatched ? Math.max(0.0, geoAcq.cliffLy) : geoAcq.cliffLy);
+          outRx = round4(geoAcq.cliffRx);
           outButtons = [];
         }
 
@@ -1152,13 +1161,19 @@
 
         const snagActive = snagEscapeLeftSec > 0.0;
         const ctrl = computeApproachServoControl(obs, corridor, track, o, prevRx, snagActive);
-        // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER walk off a waterfront seawall during lock_approach_flank!
+        // Stage-5.2 + Pit Stop 70 (#791) Zero-Forward-On-Cliff Water Shield: NEVER walk off piers during lock_approach_flank!
         const C_geoApp = globalThis.__FSM_DRIVING_CORE__;
         const geoApp = (C_geoApp && typeof C_geoApp.readMinimapGeoShield === "function") ? C_geoApp.readMinimapGeoShield(obs) : null;
-        if (geoApp && geoApp.cliffActive) {
-          ctrl.lx = round4(clamp(geoApp.safeTurn * 0.90, -0.85, 0.85));
-          ctrl.ly = geoApp.waterAhead >= 0.60 ? -0.25 : -0.65;
-          ctrl.rx = round4(clamp(geoApp.safeTurn * 0.42, -0.42, 0.42));
+        if (geoApp) {
+          if (geoApp.waterAhead >= 0.45) waterCliffBackoutLatched = true;
+          else if (geoApp.waterAhead < 0.25) waterCliffBackoutLatched = false;
+        } else {
+          waterCliffBackoutLatched = false;
+        }
+        if (geoApp && (geoApp.cliffActive || waterCliffBackoutLatched)) {
+          ctrl.lx = round4(geoApp.cliffLx);
+          ctrl.ly = round4(waterCliffBackoutLatched ? Math.max(0.0, geoApp.cliffLy) : geoApp.cliffLy);
+          ctrl.rx = round4(geoApp.cliffRx);
         }
         prevRx = ctrl.rx;
         if (ctrl.sidestepping) {

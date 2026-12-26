@@ -944,6 +944,16 @@
       l2 = 0;
     }
 
+    // Pit Stop 71 (#794 Epoch 71 c08 reverse-brake deadlock with Stage-5.4 minimapDiff=0.03..0.19):
+    // NEVER output `l2 > 0` for pre-turn braking, risk braking, or speed capping unless `minimapDiff >= 3.0`
+    // (or `minimapDiff` unavailable). Braking while stationary only shifts GTA VI into Reverse Gear!
+    if (l2 > 0.0 && !canBrakeForward(obs)) {
+      l2 = 0.0;
+      if (r2 < 0.15 && uC >= 0.35 && riskProb < 0.50) {
+        r2 = 0.28;
+      }
+    }
+
     const baseOut = {
       lx: lx,
       ly: 0,
@@ -1209,6 +1219,33 @@
       }
     }
 
+    // 3c) Pit Stop 70 (#791 Epoch 70 c06/c07 cabin cruiser boat rejection):
+    // When `in_vehicle` has `minimapGeo.waterAhead >= 0.50 && minimapGeo.roadAhead < 0.05` (with `landConf >= 0.35`),
+    // we are piloting a watercraft! NEVER drive deeper into open water — steer directly toward `landBearing`!
+    const geoDrive = readMinimapGeoShield(obs);
+    if (geoDrive && geoDrive.waterAhead >= 0.50 && geoDrive.roadAhead < 0.05) {
+      const landSign = Math.abs(geoDrive.landBearing) >= 0.15
+        ? (geoDrive.landBearing >= 0 ? 1.0 : -1.0)
+        : (geoDrive.waterRight >= geoDrive.waterLeft ? -1.0 : 1.0);
+      lx = clamp(
+        Math.abs(geoDrive.landBearing) >= 0.25 ? (geoDrive.landBearing * 0.95) : (landSign * 0.78),
+        -maxSteer,
+        maxSteer
+      );
+      r2 = clamp(Math.min(r2 > 0 ? r2 : 0.42, 0.45), 0.30, 0.45);
+      l2 = 0.0;
+    }
+
+    // Pit Stop 71 (#794 Epoch 71 c08): Real-Odometer Brake Gate (`canBrakeForward`) inside Stage-5 chassis too!
+    // NEVER output `l2 > 0` for pre-turn/ACC/speed-cap braking when Stage-5.4 `minimapDiff < 3.0`!
+    if (l2 > 0.0 && !canBrakeForward(obs)) {
+      l2 = 0.0;
+      const closeLeadNow = Boolean(leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.38 && Number(leadCar.dist) < 0.20);
+      if (r2 < 0.15 && !closeLeadNow && uC >= 0.35) {
+        r2 = mode === "evade" ? 0.48 : 0.28;
+      }
+    }
+
     // Strict r2 vs l2 mutual exclusion (Pit Stop 59 invariant!)
     if (l2 > 0.05) {
       r2 = 0.0;
@@ -1285,6 +1322,15 @@
     const safeTurn = Math.abs(landBearing) >= 0.22
       ? landBearing
       : (waterRight >= waterLeft ? -0.82 : 0.82);
+    const safeSign = safeTurn >= 0 ? 1.0 : -1.0;
+    // Pit Stop 70 (#791 Epoch 70 c03 harbor pier walk-off `ly=-0.25` smoking gun!):
+    // When `waterAhead >= 0.45`: NEVER command negative `ly` (forward on DualSense)!
+    //   - `waterAhead >= 0.65`: actively step BACKWARD (`ly = +0.45`) + pivot along `landBearing` (`lx=sign*0.85, rx=sign*0.42`)!
+    //   - `0.45 <= waterAhead < 0.65`: pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
+    //   - `0.30 <= waterAhead < 0.45`: gentle lateral veer (`ly = -0.45`)!
+    const cliffLy = waterAhead >= 0.65 ? 0.45 : (waterAhead >= 0.45 ? 0.0 : -0.45);
+    const cliffLx = waterAhead >= 0.45 ? clamp(safeSign * 0.85, -0.85, 0.85) : clamp(safeTurn * 0.90, -0.85, 0.85);
+    const cliffRx = clamp(safeSign * 0.42, -0.42, 0.42);
     return {
       waterAhead: waterAhead,
       waterLeft: waterLeft,
@@ -1293,8 +1339,26 @@
       landBearing: landBearing,
       landConf: landConf,
       cliffActive: cliffActive,
+      hardCliff: waterAhead >= 0.45,
       safeTurn: clamp(safeTurn, -1.0, 1.0),
+      safeSign: safeSign,
+      cliffLx: cliffLx,
+      cliffLy: cliffLy,
+      cliffRx: cliffRx,
     };
+  }
+
+  /**
+   * Pit Stop 71 (#794): Real-Odometer Forward Brake Gate.
+   * Returns true ONLY when Stage-5.4 `obs.minimapDiff >= 3.0` (confirmed genuine forward velocity)
+   * OR when `obs.minimapDiff` is unavailable (backward-compatible with legacy tests).
+   * Prevents hallucinated `egoSpeed` while stopped (`minimapDiff < 3.0`) from pressing `L2` into Reverse Gear!
+   */
+  function canBrakeForward(obs) {
+    if (!obs || obs.minimapDiff === undefined || obs.minimapDiff === null || !Number.isFinite(Number(obs.minimapDiff))) {
+      return true;
+    }
+    return Number(obs.minimapDiff) >= 3.0;
   }
 
   /**
@@ -1334,6 +1398,7 @@
     hasStage5Chassis: hasStage5Chassis,
     applyStage5DrivingChassis: applyStage5DrivingChassis,
     readMinimapGeoShield: readMinimapGeoShield,
+    canBrakeForward: canBrakeForward,
     isEgoStuckFrame: isEgoStuckFrame,
     isWallWedgeFrame: isWallWedgeFrame,
     canProbeSwitchSeat: canProbeSwitchSeat,

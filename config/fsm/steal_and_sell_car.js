@@ -1641,6 +1641,8 @@
     let consecutiveStealFails = 0;
     let failedWalkawayCount = 0;
     let suppressFlankingNext = false;
+    let relevelHorizonTotalSec = 0;
+    let relevelAltPitchSign = -1.0;
     let onFootNoVehicleSec = 0;
     let courtyardBreakouts = 0;
     const courtyardEscapeAfterSec = (c.courtyardEscapeAfterSec !== undefined && Number.isFinite(Number(c.courtyardEscapeAfterSec)))
@@ -1751,6 +1753,7 @@
           consecutiveStealFails = 0;
           failedWalkawayCount = 0;
           suppressFlankingNext = false;
+          relevelHorizonTotalSec = 0;
           onFootNoVehicleSec = 0;
           if (!globalShadow && !ctx.obs.engineRunning && isTopdownHotwireActive(ctx)) {
             cycleYielded = true;
@@ -2430,18 +2433,59 @@
             );
             if (emptyBrickGroundNoCar && ctx.obs && ctx.obs.s1 === "on_foot") {
               summary.lastNearDoorReason = null;
-              // Pit Stop 34 (#603 Fix A): Replace blind ry=-0.85 ceiling over-pitch with GTA native auto-horizon
-              // forward jog (`ly = -0.95, ry = 0, rx = 0` for 1.0s, K6-clean `on_foot`)!
-              let jogBrick = 0;
-              while (jogBrick < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
-                cycleYielded = true;
-                const hoodJ = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
-                  ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
-                const jLx = Number(hoodJ[1]) < 0.30 ? (Number(hoodJ[2]) >= Number(hoodJ[0]) ? 0.55 : -0.55) : 0;
-                yield { lx: jLx, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
-                const jdt = stepDt(ctx.obs);
-                jogBrick += jdt;
-                onFootNoVehicleSec += jdt;
+              // Pit Stop 71 (#794 Epoch 71 c03/c04 1,782-frame top-down `relevel_horizon_jog` loop fix!):
+              // 1) If a car is already right beside/under player (`vehFrac >= 0.20`), tap K6-clean △ to board & auto-reset GTA camera!
+              // 2) Cap total `relevel_horizon_jog` to <= 4.0s; on repeats (`relevelHorizonTotalSec >= 1.0`), emit alternating
+              //    pitch pulse (`ry = ±0.55`, K6-clean `qte_lockpick`) so both normal & inverted camera pitch axes recover!
+              // 3) Once cap (>= 4.0s) reached, break away cleanly (`pos:relevel_cap_breakaway`) instead of looping into K2!
+              if (relevelHorizonTotalSec >= 1.0 && (Number(ctx.obs && ctx.obs.vehFrac) || 0) >= 0.20) {
+                let btri = 0;
+                while (btri < 0.28 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:relevel_car_board_tri" };
+                  const bdt = stepDt(ctx.obs);
+                  btri += bdt;
+                  onFootNoVehicleSec += bdt;
+                }
+                relevelHorizonTotalSec = 0;
+              } else if (relevelHorizonTotalSec >= 4.0) {
+                const brkSign = relevelAltPitchSign;
+                relevelAltPitchSign = -relevelAltPitchSign;
+                relevelHorizonTotalSec = 0;
+                let brk = 0;
+                while (brk < 1.6 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  cycleYielded = true;
+                  yield { lx: Number((0.80 * brkSign).toFixed(2)), ly: 0.55, rx: Number((0.42 * brkSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_cap_breakaway" };
+                  const bkdt = stepDt(ctx.obs);
+                  brk += bkdt;
+                  onFootNoVehicleSec += bkdt;
+                }
+              } else {
+                if (relevelHorizonTotalSec >= 1.0) {
+                  const pitchRy = Number((0.38 * relevelAltPitchSign).toFixed(2));
+                  relevelAltPitchSign = -relevelAltPitchSign;
+                  let pr = 0;
+                  while (pr < 0.45 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                    cycleYielded = true;
+                    yield { lx: 0, ly: 0, rx: 0, ry: pitchRy, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:relevel_alt_pitch" };
+                    const prdt = stepDt(ctx.obs);
+                    pr += prdt;
+                    onFootNoVehicleSec += prdt;
+                  }
+                }
+                // Pit Stop 34 (#603 Fix A): GTA native auto-horizon forward jog (`ly = -0.95, ry = 0, rx = 0` for 1.0s, K6-clean `on_foot`)!
+                let jogBrick = 0;
+                while (jogBrick < 1.0 - 1e-6 && relevelHorizonTotalSec < 4.0 - 1e-6 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  cycleYielded = true;
+                  const hoodJ = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                    ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+                  const jLx = Number(hoodJ[1]) < 0.30 ? (Number(hoodJ[2]) >= Number(hoodJ[0]) ? 0.55 : -0.55) : 0;
+                  yield { lx: jLx, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                  const jdt = stepDt(ctx.obs);
+                  jogBrick += jdt;
+                  relevelHorizonTotalSec += jdt;
+                  onFootNoVehicleSec += jdt;
+                }
               }
               // Pit Stop 56 (#712 Epoch 56 c05/c06 metro turnstile brick-tile plaza `3x AIR_STL` fix):
               // When still inside a zero-vehicle, zero-road brick-tile plaza (`vehFrac < 0.03 && roadFrac < 0.05
@@ -2498,9 +2542,9 @@
                   const C_geoPl = globalThis.__FSM_DRIVING_CORE__;
                   const geoPl = (C_geoPl && typeof C_geoPl.readMinimapGeoShield === "function") ? C_geoPl.readMinimapGeoShield(ctx.obs) : null;
                   if (geoPl && geoPl.cliffActive) {
-                    pLx = Math.max(-0.85, Math.min(0.85, geoPl.safeTurn * 0.90));
-                    pRx = Math.max(-0.42, Math.min(0.42, geoPl.safeTurn * 0.42));
-                    pLy = geoPl.waterAhead >= 0.60 ? -0.35 : -0.85;
+                    pLx = geoPl.cliffLx;
+                    pRx = geoPl.cliffRx;
+                    pLy = geoPl.cliffLy;
                   } else if (Number(hoodP[1]) < 0.32) {
                     const openP = Number(hoodP[2]) >= Number(hoodP[0]) ? 1.0 : -1.0;
                     pLx = 0.85 * openP;
@@ -2595,13 +2639,14 @@
                   rl += rdt;
                   onFootNoVehicleSec += rdt;
                 }
-                if (consecutiveStealFails === 1) {
+                if (consecutiveStealFails === 1 && relevelHorizonTotalSec < 4.0) {
                   let jog1 = 0;
                   while (jog1 < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
                     yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
                     const j1dt = stepDt(ctx.obs);
                     jog1 += j1dt;
+                    relevelHorizonTotalSec += j1dt;
                     onFootNoVehicleSec += j1dt;
                   }
                 }
@@ -2704,13 +2749,16 @@
                   }
                   // Pit Stop 34 (#603 Fix A): Replace blind ry=-0.85 ceiling over-pitch with GTA native auto-horizon
                   // forward jog (`ly = -0.95, ry = 0, rx = 0` for 1.0s, K6-clean `on_foot`) after escape walkaway!
-                  let jogPost = 0;
-                  while (jogPost < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
-                    cycleYielded = true;
-                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
-                    const jpdt = stepDt(ctx.obs);
-                    jogPost += jpdt;
-                    onFootNoVehicleSec += jpdt;
+                  if (relevelHorizonTotalSec < 4.0) {
+                    let jogPost = 0;
+                    while (jogPost < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                      cycleYielded = true;
+                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                      const jpdt = stepDt(ctx.obs);
+                      jogPost += jpdt;
+                      relevelHorizonTotalSec += jpdt;
+                      onFootNoVehicleSec += jpdt;
+                    }
                   }
                 }
               }

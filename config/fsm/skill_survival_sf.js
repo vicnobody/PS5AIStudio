@@ -620,7 +620,15 @@
     let evadeFlashWedgedSec = 0;
     let evadeWedgedMoveSec = 0;
     let evadeWedgedFails = 0;
+    let evadeMmWedgedSec = 0;
+    let evadeMmTotalStallSec = 0;
+    let evadeMmMoveSec = 0;
+    let evadeMmCycles = 0;
+    let evadeMmSurgeLeftSec = 0;
+    let evadeMmSurgeSteer = 0;
+    let evadePrevWasBrake = false;
     let reverseLeftSec = 0;
+    let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
     let reverseCount = 0;
@@ -633,6 +641,7 @@
     let nonVehicleSec = 0;
     let rawOnFootStreakSec = 0;
     let sinkingWaterSec = 0;
+    let sprintCliffLatched = false;
     let lastMode = "on_foot";
 
     while (elapsed < maxDurationSec) {
@@ -852,20 +861,60 @@
           continue;
         }
 
+        // Pit Stop 71 (#794 Epoch 71 c08/c02): Track Stage-5.4 `minimapDiff < 1.2` continuously across active evade maneuvers!
+        const hasMmEvPre = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmEvPre = hasMmEvPre ? Number(obs.minimapDiff) : 99.0;
+        if (hasMmEvPre && mmEvPre >= 2.2) {
+          evadeMmWedgedSec = 0;
+          evadeMmTotalStallSec = 0;
+          evadeMmMoveSec += dt;
+          if (evadeMmMoveSec >= 1.5) evadeMmCycles = 0;
+        } else if (hasMmEvPre && mmEvPre < 1.2) {
+          evadeMmMoveSec = 0;
+          evadeMmTotalStallSec += dt;
+        } else {
+          evadeMmMoveSec = 0;
+        }
+
+        // Active forward surge escape (when Stage-5.4 minimapDiff < 1.2 caught a reverse-brake pin like c08!)
+        if (evadeMmSurgeLeftSec > 0) {
+          evadeMmSurgeLeftSec -= dt;
+          if (evadeMmSurgeLeftSec <= 0) {
+            evadeMmSurgeLeftSec = 0;
+            reverseCooldownSec = p.pinnedCooldownSec;
+          }
+          evadePrevWasBrake = false;
+          yield {
+            lx: evadeMmSurgeSteer,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0.75,
+            l2: 0,
+            buttons: [],
+            stage: "driving",
+            tag: "pos:evade_police_surge_fwd",
+          };
+          elapsed += dt;
+          continue;
+        }
+
         // Active rapid reverse J-turn escape when physically wedged against a police cruiser / roadblock
         if (reverseLeftSec > 0) {
           reverseLeftSec -= dt;
           if (reverseLeftSec <= 0) {
             reverseLeftSec = 0;
+            reverseL2Mag = 0.95;
             reverseCooldownSec = p.pinnedCooldownSec;
           }
+          evadePrevWasBrake = true;
           yield {
             lx: reverseSteer,
             ly: 0,
             rx: 0,
             ry: 0,
             r2: 0,
-            l2: 0.95,
+            l2: reverseL2Mag,
             buttons: [],
             stage: "driving",
             tag: "pos:evade_police_rev",
@@ -1011,6 +1060,98 @@
           l2 = s5Ev.l2;
         }
 
+        // Pit Stop 71 (#794 Fix #1): Real-Odometer Brake Gate inside evade_police_drive too!
+        if (l2 > 0.0 && C && typeof C.canBrakeForward === "function" && !C.canBrakeForward(obs)) {
+          l2 = 0.0;
+          r2 = Math.max(r2, 0.48);
+        }
+
+        // Pit Stop 71 (#794 Fix #2 — Unconditional Stage-5.4 `minimapDiff < 1.2` Stuck Recovery inside evade_police_drive):
+        // Works regardless of whether `r2` OR `l2` was commanded!
+        //   - After >= 3.2s with `minimapDiff < 1.2`:
+        //     * If previous command had `l2 > 0.05` (reverse-pinned like c08!) -> surge FORWARD (`r2=0.75, l2=0`) for 2.2s!
+        //     * Else (nose-pinned like c02!) -> REVERSE (`l2=0.72, r2=0`, counter-steer) for 2.2s!
+        //   - After 2 failed cycles (`>= 9.5s` continuous `mm < 1.2`) -> K6-clean △ `pos:abandon_stubborn_car_exit`!
+        if (hasMmEvPre && mmEvPre < 1.2) {
+          evadeMmWedgedSec += dt;
+          const mmNeedAbandon = (evadeMmCycles >= 2 && evadeMmTotalStallSec >= 9.5) || (evadeMmCycles >= 2 && (evadeMmWedgedSec + 1e-6) >= 3.2);
+          if (mmNeedAbandon) {
+            evadeMmWedgedSec = 0;
+            evadeMmTotalStallSec = 0;
+            let abtMm = 0;
+            while (abtMm < 0.35 && elapsed < maxDurationSec) {
+              const aObsMm = ctx.obs || {};
+              if (aObsMm.s1 === "menu" || aObsMm.s1 === "map") break;
+              yield {
+                lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                buttons: ["triangle"],
+                stage: "door_prompt_triangle",
+                tag: "pos:abandon_stubborn_car_exit",
+              };
+              const adtMm = stepDt(ctx.obs);
+              abtMm += adtMm;
+              elapsed += adtMm;
+            }
+            everInVehicle = false;
+            return {
+              ok: true,
+              reason: "vehicle_wedged_abandoned",
+              abandonedWedgedCar: true,
+              mode: "on_foot",
+              escaped: false,
+              inVehicle: false,
+              reverseEscapes: reverseCount,
+              elapsed: elapsed,
+            };
+          }
+          if ((evadeMmWedgedSec + 1e-6) >= 3.2) {
+            evadeMmWedgedSec = 0;
+            evadeMmCycles++;
+            const doFwdSurgeMm = evadePrevWasBrake || l2 > 0.05 || (evadeMmCycles % 2 === 0);
+            if (doFwdSurgeMm) {
+              evadeMmSurgeSteer = clamp(target.xStar * p.steerGain, -p.maxSteer, p.maxSteer);
+              evadeMmSurgeLeftSec = Math.max(0, 2.2 - dt);
+              evadePrevWasBrake = false;
+              yield {
+                lx: evadeMmSurgeSteer,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0.75,
+                l2: 0,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:evade_police_surge_fwd",
+              };
+              elapsed += dt;
+              continue;
+            } else {
+              reverseCount++;
+              reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
+                ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
+                : (uL < uR ? -0.80 : 0.80);
+              reverseL2Mag = 0.72;
+              reverseLeftSec = Math.max(0, 2.2 - dt);
+              evadePrevWasBrake = true;
+              yield {
+                lx: reverseSteer,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: 0.72,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:evade_police_rev",
+              };
+              elapsed += dt;
+              continue;
+            }
+          }
+        } else {
+          evadeMmWedgedSec = 0;
+        }
+
         // Detect roadblock / cruiser pin: low motion (< pinnedMotionMax), low V3.3 egoSpeed (< 0.12 even with siren motion=1.44!),
         // OR Pit Stop 41 Bonus (Epoch 41 live_t7m35s.jpg -> 死亡 Jersey-barrier burnout pin):
         // smoke-proof 30fps-in-54Hz-safe `evadeBurnoutPinSec` (`rawDiff < 2.2 && motion < 4.5` at `r2 >= 0.35`, reset with 0.65s grace
@@ -1099,8 +1240,10 @@
             reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
               ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
               : (uL < uR ? -0.80 : 0.80);
+            reverseL2Mag = 0.95;
             reverseLeftSec = Math.max(0, p.pinnedReverseSec - dt);
             if (reverseLeftSec <= 0) reverseCooldownSec = p.pinnedCooldownSec;
+            evadePrevWasBrake = true;
             yield {
               lx: reverseSteer,
               ly: 0,
@@ -1119,6 +1262,7 @@
           pinnedSec = 0;
         }
 
+        evadePrevWasBrake = (l2 > 0.05);
         yield {
           lx: lx,
           ly: 0,
@@ -1156,12 +1300,20 @@
         let lx;
         let ly = -1.0;
         let rx;
-        // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER sprint off seawalls/riverbanks into water!
+        // Stage-5.2 + Pit Stop 70 (#791) Zero-Forward-On-Cliff Water Shield: NEVER sprint off seawalls/piers into water!
         const geoSprint = (C && typeof C.readMinimapGeoShield === "function") ? C.readMinimapGeoShield(obs) : null;
-        if (geoSprint && geoSprint.cliffActive) {
-          lx = clamp(geoSprint.safeTurn * 0.90, -0.85, 0.85);
-          ly = geoSprint.waterAhead >= 0.60 ? -0.35 : -0.85;
-          rx = clamp(geoSprint.safeTurn * 0.42, -0.42, 0.42);
+        if (geoSprint) {
+          if (geoSprint.waterAhead >= 0.45) sprintCliffLatched = true;
+          else if (geoSprint.waterAhead < 0.25) sprintCliffLatched = false;
+        } else {
+          sprintCliffLatched = false;
+        }
+        let suppressCliffSprintBtn = false;
+        if (geoSprint && (geoSprint.cliffActive || sprintCliffLatched)) {
+          lx = geoSprint.cliffLx;
+          ly = sprintCliffLatched ? Math.max(0.0, geoSprint.cliffLy) : geoSprint.cliffLy;
+          rx = geoSprint.cliffRx;
+          if (geoSprint.hardCliff || sprintCliffLatched) suppressCliffSprintBtn = true;
         } else if (uC < 0.24 || D[4] < 0.24) {
           const turnSign = Math.abs(target.xStar) >= 0.20
             ? (target.xStar >= 0 ? 1 : -1)
@@ -1180,7 +1332,7 @@
           ry: 0,
           r2: 0,
           l2: 0,
-          buttons: sprintTap ? ["cross"] : [],
+          buttons: (sprintTap && !suppressCliffSprintBtn) ? ["cross"] : [],
           stage: "on_foot",
           tag: "pos:evade_police_sprint",
         };

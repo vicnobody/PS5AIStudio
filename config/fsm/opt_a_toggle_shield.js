@@ -392,6 +392,8 @@
     let sidePinFrozenSec = 0;
     let unstuckPulloutLeftSec = 0;
     let unstuckPulloutSteer = 0;
+    let unstuckPulloutR2 = 0.55;
+    let sinceDestInMinimapSec = 999;
     let repeatStuckStreak = 0;
     let sinceLastStuckSec = 999;
     let healthyDriveSec = 0;
@@ -484,6 +486,11 @@
         sliceGpsSec += dt;
       } else if (everSawGps) {
         gpsClearedSec += dt;
+      }
+      if (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true) {
+        sinceDestInMinimapSec = 0;
+      } else {
+        sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
       }
       // Pit Stop 35 (#608 Fix A — c07 `落網` arrest false paynspray_bay_settle guard):
       // Track recency of wanted state (<=20s) & on-foot state right before loading (<=3.0s) so police arrests
@@ -1100,7 +1107,7 @@
             if (rightDepth >= 0.40) rightClear += 0.35 * rightRoadAvg;
           }
           const avoidSign = (rightClear >= leftClear) ? 1.0 : -1.0;
-          const needLightBrake = (uC < 0.28) || (closingRateC > 0.35 && uC < 0.42) || (riskProb >= 0.60);
+          const needLightBrake = ((uC < 0.28) || (closingRateC > 0.35 && uC < 0.42) || (riskProb >= 0.60)) && C.canBrakeForward(obs);
           if (needLightBrake) {
             act.l2 = 0.45;
             act.r2 = 0;
@@ -1347,25 +1354,44 @@
             wallWedgeTimer = 0;
             hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
-            // Start committed forward pull-out: Pit Stop 21 (#542 e21_c02_362ft.jpg) — align nose with
-            // active Mint-Cyan Pay 'n' Spray GPS when gpsSideClear >= 0.35, else opposite-lock 3-point turn!
+            // Pit Stop 70 (#791 Epoch 70 c02 5m `DELGADO & SONS` garage doorway bump alignment):
+            // When `destInMinimap` was true within the last 12s and we just backed off the wall beside the Pay 'n' Spray bay,
+            // align `ego_unstuck_pullout` directly into the deepest open doorway sector (`corridorDepth9` max bin!) at gentle `r2 = 0.32`!
             const gpsPullConf = Number(obs.minimapGpsConf) || 0;
             const gpsPullNav = Number(obs.minimapNavSteer) || 0;
             const gpsPullSign = gpsPullNav >= 0 ? 1 : -1;
             const gpsSideClear = gpsPullSign > 0 ? uR : uL;
-            if (gpsPullConf >= 0.45 && Math.abs(gpsPullNav) >= 0.25 && gpsSideClear >= 0.35) {
+            if (sinceDestInMinimapSec <= 12.0 && Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) {
+              const destBearBay = (obs.route && Number.isFinite(Number(obs.route.destBearing)))
+                ? clamp(Number(obs.route.destBearing), -1.0, 1.0)
+                : null;
+              let bestBayIdx = 4;
+              let bestBayScore = -1.0;
+              for (let bi = 0; bi < 9; bi++) {
+                const dv = Number(obs.corridorDepth9[bi]) || 0.0;
+                const bBias = destBearBay !== null ? (0.12 * Math.max(0.0, 1.0 - Math.abs(C.CORRIDOR_X[bi] - destBearBay))) : 0.0;
+                const sc = dv + bBias;
+                if (sc > bestBayScore) { bestBayScore = sc; bestBayIdx = bi; }
+              }
+              unstuckPulloutSteer = clamp(C.CORRIDOR_X[bestBayIdx] * 0.92, -0.85, 0.85);
+              unstuckPulloutR2 = 0.32;
+              unstuckPulloutLeftSec = 1.45;
+            } else if (gpsPullConf >= 0.45 && Math.abs(gpsPullNav) >= 0.25 && gpsSideClear >= 0.35) {
               unstuckPulloutSteer = clamp(gpsPullSign * 0.85, -0.85, 0.85);
+              unstuckPulloutR2 = 0.55;
+              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.15 : 0.85);
             } else {
               unstuckPulloutSteer = clamp(-egoUnstuckSteer * 0.85, -0.85, 0.85);
+              unstuckPulloutR2 = 0.55;
+              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.15 : 0.85);
             }
-            unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : (repeatStuckStreak >= 2 ? 1.15 : 0.85);
           }
         }
       } else if (unstuckPulloutLeftSec > 0) {
         if (!inDrivingContext || uC < 0.24) {
           unstuckPulloutLeftSec = 0;
         } else if (!activeTag) {
-          act.r2 = 0.55;
+          act.r2 = unstuckPulloutR2;
           act.l2 = 0;
           act.lx = unstuckPulloutSteer;
           activeTag = makeTag("ego_unstuck_pullout", toggles, true);
@@ -1443,8 +1469,8 @@
             activeTag = makeTag("gps_uturn_rev", toggles, true);
             emergencyShieldActive = true;
           } else {
-            act.r2 = (egoInfo.egoSpeed > 0.38) ? 0.0 : 0.38;
-            act.l2 = (egoInfo.egoSpeed > 0.42) ? 0.35 : 0.0;
+            act.r2 = (egoInfo.egoSpeed > 0.38 && C.canBrakeForward(obs)) ? 0.0 : 0.38;
+            act.l2 = (egoInfo.egoSpeed > 0.42 && C.canBrakeForward(obs)) ? 0.35 : 0.0;
             act.lx = clamp(gpsUturnDir * 0.95, -0.95, 0.95);
             activeTag = makeTag("gps_uturn_turn", toggles, true);
             gpsUturnLeftSec = Math.max(0, gpsUturnLeftSec - dt);
@@ -1618,16 +1644,16 @@
               let revSteer = C.computeAwayFromCloserHoodSteer(
                 uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
               );
-              let revDur = egoUnstuckSec;
+              let revDur = sinceDestInMinimapSec <= 12.0 ? 1.4 : egoUnstuckSec;
               // Pit Stop 39 (#635): Cycle Phase-2 steer polarity across consecutive retries (`away/left -> opposite -> straight`)
               // so a minor bumper rub against a box truck never repeats the same wedging angle!
               const polSlot = ((repeatStuckStreak - 1) % 3);
-              if (polSlot === 1) {
+              if (sinceDestInMinimapSec > 12.0 && polSlot === 1) {
                 revDur = Math.max(egoUnstuckSec, 2.8);
                 revSteer = everSawGps
                   ? (lastRevSteerUsed >= 0 ? -0.92 : 0.92)
                   : (revSteer >= 0 ? 0.95 : -0.95);
-              } else if (polSlot === 2) {
+              } else if (sinceDestInMinimapSec > 12.0 && polSlot === 2) {
                 revDur = Math.max(egoUnstuckSec, 3.0);
                 revSteer = 0.0;
               }
@@ -2614,11 +2640,13 @@
                 awaySteer = Number(obs.minimapNearSteer) > 0 ? -0.78 : 0.78;
               }
             }
-            let revDur = triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec);
-            if (repeatStuckStreak === 2) {
+            let revDur = sinceDestInMinimapSec <= 12.0
+              ? 1.4
+              : (triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec));
+            if (sinceDestInMinimapSec > 12.0 && repeatStuckStreak === 2) {
               revDur = Math.max(revDur, 2.8);
               awaySteer = awaySteer >= 0 ? 0.95 : -0.95;
-            } else if (repeatStuckStreak >= 3) {
+            } else if (sinceDestInMinimapSec > 12.0 && repeatStuckStreak >= 3) {
               revDur = Math.max(revDur, 3.0);
               awaySteer = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
             }
