@@ -1077,6 +1077,10 @@
     //    Pit Stop 62 (#744 Epoch 62 c05/c06 parking garage): Gate ACC/close-range/overtake strictly to IN-LANE
     //    lead vehicles (`|leadCar.cx| <= 0.38`) so side-parked cars (`|cx| = 0.55..0.70`) NEVER cut throttle or
     //    trigger false brakes (`vehProx9` bin repulsion handles side clearance cleanly!).
+    //    Stage-5.3 (#774): Blind-Spot Side-Collision Guard (`blindSpotLeft`, `blindSpotRight >= 0.45`) blocks
+    //    unsafe lane-change overtakes AND deflects steer away from adjacent side vehicles!
+    const blindSpotLeft = traffic ? clamp(Number(traffic.blindSpotLeft) || 0.0, 0.0, 1.0) : 0.0;
+    const blindSpotRight = traffic ? clamp(Number(traffic.blindSpotRight) || 0.0, 0.0, 1.0) : 0.0;
     const leadCar = (traffic && traffic.leadCar && typeof traffic.leadCar === "object") ? traffic.leadCar : null;
     const leadCx = (leadCar && leadCar.cx !== undefined && leadCar.cx !== null && Number.isFinite(Number(leadCar.cx)))
       ? Number(leadCar.cx)
@@ -1099,9 +1103,9 @@
           l2 = 0.0;
         }
       } else if (dist <= 0.48 || closing > 0.12) {
-        const rightSafe = Boolean(rightFreeRaw && maxRightPole < 0.72 && onSidewalkRisk < 0.55);
+        const rightSafe = Boolean(rightFreeRaw && maxRightPole < 0.72 && onSidewalkRisk < 0.55 && blindSpotRight < 0.45);
         const yellowBlocksLeft = Boolean(yellowConf >= 0.18 && hasYellowX && yellowLineX > -0.22);
-        const leftSafe = Boolean(leftFreeRaw && maxLeftPole < 0.72 && !yellowBlocksLeft);
+        const leftSafe = Boolean(leftFreeRaw && maxLeftPole < 0.72 && !yellowBlocksLeft && blindSpotLeft < 0.45);
 
         if (!garageEntryMode && (rightSafe || leftSafe)) {
           let passDir = 0;
@@ -1155,6 +1159,24 @@
           r2 = clamp(Math.min(r2 > 0 ? r2 : 0.30, 0.32), 0.22, 0.32);
           l2 = 0.0;
         }
+      }
+    }
+
+    // 3b) Stage-5.3 Blind-Spot Side-Collision Steering Deflection (`blindSpotLeft/Right >= 0.45`):
+    if (blindSpotLeft >= 0.45 && blindSpotRight >= 0.45) {
+      // Squeezed between cars on BOTH sides -> hold steady straight lane!
+      lx = clamp(lx, -0.10, 0.10);
+    } else if (blindSpotRight >= 0.45) {
+      const dampR = clamp(1.0 - (blindSpotRight - 0.45) / 0.45, 0.0, 1.0);
+      if (lx > 0.08 * dampR) lx = 0.08 * dampR;
+      if (blindSpotRight >= 0.70 && maxLeftPole < 0.72 && lx > -0.14) {
+        lx = -0.14;
+      }
+    } else if (blindSpotLeft >= 0.45) {
+      const dampL = clamp(1.0 - (blindSpotLeft - 0.45) / 0.45, 0.0, 1.0);
+      if (lx < -0.08 * dampL) lx = -0.08 * dampL;
+      if (blindSpotLeft >= 0.70 && maxRightPole < 0.72 && lx < 0.14) {
+        lx = 0.14;
       }
     }
 

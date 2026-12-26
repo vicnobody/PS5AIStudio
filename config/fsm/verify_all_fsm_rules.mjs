@@ -10342,6 +10342,117 @@ test("Stage-5.2 Minimap Water & Road Radar (2/2 — Smart Shore-Directed Swimmin
   assert.ok(sawSeawallFollowAfterPin, "when blocked by vertical concrete seawall, must still trigger v65 90° camera-turn ladder search!");
 });
 
+test("Stage-5.3 Multi-Car Blob (1/3 — Blind-Spot Side-Collision Guard): blindSpotRight>=0.45 blocks right overtake & dampens/deflects right steer away from side car (symmetric for blindSpotLeft>=0.45)", () => {
+  const hostBs = createHost({ matcher: () => 0.0 });
+  hostBs.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  const baseBs = (overrides) => makeObs(Object.assign({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.28, motion: 5.0,
+    upperHoodLCR: [0.85, 0.72, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.72, 0.72, 0.72, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.75, 0.80, 0.82, 0.85, 0.85, 0.85, 0.82, 0.80, 0.75],
+    poleProx9:      [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.12, 0.15],
+  }, overrides));
+
+  // (a) Right overtake blocked when `blindSpotRight=0.75 >= 0.45` -> refuses right lane-change & nudges safely left (lx <= 0.0)!
+  const rBsR = hostBs.tick(baseBs({
+    traffic: {
+      vehProx9: [0, 0, 0, 0.4, 0.65, 0.4, 0, 0, 0],
+      leadCar: { present: true, cx: 0.0, width: 0.22, dist: 0.34, closingRate: 0.14 },
+      openLaneMask: [false, false, true],
+      blindSpotLeft: 0.0,
+      blindSpotRight: 0.75,
+    },
+  }));
+  assert.equal(rBsR.flags.lastMaskedInputs.length, 0);
+  assert.ok(rBsR.action.lx <= 0.0, `blindSpotRight=0.75 must block right overtake & deflect away from right side car, got lx=${rBsR.action.lx}`);
+
+  // (b) Symmetric `blindSpotLeft=0.75 >= 0.45` blocks left overtake & deflects away from left side car (`lx >= 0.0`)!
+  const rBsL = hostBs.tick(baseBs({
+    traffic: {
+      vehProx9: [0, 0, 0, 0.4, 0.65, 0.4, 0, 0, 0],
+      leadCar: { present: true, cx: 0.0, width: 0.22, dist: 0.34, closingRate: 0.14 },
+      openLaneMask: [true, false, false],
+      blindSpotLeft: 0.75,
+      blindSpotRight: 0.0,
+    },
+  }));
+  assert.equal(rBsL.flags.lastMaskedInputs.length, 0);
+  assert.ok(rBsL.action.lx >= 0.0, `blindSpotLeft=0.75 must block left overtake & deflect away from left side car, got lx=${rBsL.action.lx}`);
+});
+
+test("Stage-5.3 Multi-Car Blob (2/3 — On-Foot Parked-Car Blob Target Lock): prefers parkedCarTarget.cx when present && !isMovingFast, and refuses to chase fast pass-by traffic when isMovingFast && !present", () => {
+  // (a) Parked car on right (`cx=+0.60 -> screenCx=0.80`): locks straight into `pos:lock_approach_flank` steering right!
+  const hostPark = createHost({ matcher: () => 0.0 });
+  hostPark.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  const rPark = hostPark.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.08,
+    upperHoodLCR: [0.80, 0.82, 0.75],
+    corridorDepth9: [0.80, 0.80, 0.82, 0.82, 0.82, 0.78, 0.72, 0.68, 0.75],
+    corridorRoad9:  [0.50, 0.60, 0.65, 0.70, 0.70, 0.65, 0.60, 0.55, 0.40],
+    traffic: {
+      parkedCarTarget: { present: true, cx: 0.60, dist: 0.42, area: 0.06, isMovingFast: false },
+    },
+  }));
+  assert.equal(rPark.flags.lastMaskedInputs.length, 0);
+  assert.equal(rPark.action.tag, "pos:lock_approach_flank");
+  assert.ok(rPark.action.lx >= 0.35, `parkedCarTarget cx=+0.60 must lock and steer RIGHT toward parked car, got lx=${rPark.action.lx}`);
+
+  // (b) ONLY fast horizontal pass-by traffic (`present=false, isMovingFast=true`) even with a `nearestVeh` box:
+  //     stays calmly in `pos:lock_acquire_target` (`ly >= -0.25`, no sprint!) instead of running into traffic!
+  const hostFast = createHost({ matcher: () => 0.0 });
+  hostFast.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  const rFast = hostFast.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.10,
+    nearestVeh: [0.20, 0.55, 0.18, 0.16, 0.90],
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    traffic: {
+      parkedCarTarget: { present: false, cx: -0.60, dist: 0.40, area: 0.05, isMovingFast: true },
+    },
+  }));
+  assert.equal(rFast.flags.lastMaskedInputs.length, 0);
+  assert.equal(rFast.action.tag, "pos:lock_acquire_target");
+  assert.ok(rFast.action.ly >= -0.25 - 1e-6, `fast pass-by traffic must stay cautious on sidewalk (ly>=-0.25), got ly=${rFast.action.ly}`);
+});
+
+test("Stage-5.3 Multi-Car Blob (3/3 — Ego Vehicle Cross-Modal Latch): egoCarVisible===true && egoCarCoverage>=0.25 holds seated driving control through 7s of foliage/pole s1=on_foot flicker even with gps=0 (0 neural_passthrough, 0 premature exit)", () => {
+  const hostLatch = createHost({ matcher: () => 0.0 });
+  hostLatch.start("opt_a_toggle_shield", {
+    durationSec: 8.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let exitedEarly = false;
+  let sawDriveCount = 0;
+  for (let i = 0; i < 70; i++) {
+    const step = hostLatch.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot", // pole/foliage flicker!
+      engineRunning: false,
+      motion: 3.5,
+      minimapGpsConf: 0.0,
+      minimapDiff: 8.5,
+      vehFrac: 0.05, // low global vehFrac, but ego chase-cam box confirms our car!
+      lowerCenterVehFrac: 0.05,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.82, 0.85, 0.82, 0.75, 0.65, 0.50],
+      traffic: {
+        egoCarVisible: true,
+        egoCarCoverage: 0.34,
+        blindSpotLeft: 0.0,
+        blindSpotRight: 0.0,
+      },
+    }));
+    if (step.done) { exitedEarly = true; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:corridor_sf_drive") sawDriveCount++;
+  }
+  assert.equal(exitedEarly, false, "egoCarVisible=true && egoCarCoverage=0.34 must hold driving latch through 7s s1=on_foot flicker!");
+  assert.ok(sawDriveCount >= 65, `must stay in pos:corridor_sf_drive via egoCarCrossModalLatch, got ${sawDriveCount}/70`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -221,6 +221,41 @@
   }
 
   /**
+   * Stage-5.3 SemSeg Vehicle Multi-Car Blob Parked-Car Target (`obs.traffic.parkedCarTarget`, #774):
+   * Converts `cx in [-1..+1]` -> `[0..1]` screen coordinate and returns a high-confidence target when
+   * `present === true && !isMovingFast`. Also exposes `onlyFastPassBy` when `isMovingFast && !present`
+   * so on-foot SF avoids sprinting blindly into oncoming traffic after fast pass-by vehicles!
+   */
+  function parseStage53ParkedCar(obs) {
+    const pt = obs && obs.traffic && typeof obs.traffic === "object" ? obs.traffic.parkedCarTarget : null;
+    if (!pt || typeof pt !== "object") return { target: null, onlyFastPassBy: false };
+    const isMovingFast = Boolean(pt.isMovingFast === true);
+    if (pt.present === true && !isMovingFast) {
+      const rawCx = Number.isFinite(Number(pt.cx)) ? clamp(Number(pt.cx), -1.0, 1.0) : 0.0;
+      const screenCx = clamp(0.50 + 0.50 * rawCx, 0.06, 0.94);
+      const area = clamp(Number(pt.area) || 0.035, 0.008, 0.65);
+      const dist = clamp(Number(pt.dist !== undefined ? pt.dist : 0.50), 0.0, 1.0);
+      const estW = clamp(Math.sqrt(area * 1.25), 0.09, 0.55);
+      const estH = clamp(estW * 0.72, 0.07, 0.42);
+      const conf = clamp(0.72 + (1.0 - dist) * 0.24, 0.72, 0.96);
+      return {
+        target: {
+          cx: screenCx,
+          cy: 0.58,
+          w: estW,
+          h: estH,
+          area: area,
+          conf: conf,
+          box: [round4(screenCx), 0.58, round4(estW), round4(estH), round4(conf)],
+          source: "stage53_parked_car",
+        },
+        onlyFastPassBy: false,
+      };
+    }
+    return { target: null, onlyFastPassBy: Boolean(isMovingFast && pt.present !== true) };
+  }
+
+  /**
    * Extracts high-confidence vehicle detection from `obs.nearestVeh = [cx, cy, w, h, conf]`.
    */
   function parseNearestVeh(obs, minConf) {
@@ -748,7 +783,16 @@
       // Phase 1: acquire_target
       // ---------------------------------------------------------------------
       if (phase === "acquire_target") {
-        const primaryVeh = parseNearestVeh(obs, o.acquireConfMin);
+        // Stage-5.3 (#774): Prefer stationary parked-car blob target (`obs.traffic.parkedCarTarget`),
+        // and NEVER sprint into oncoming traffic when ONLY fast horizontal pass-bys (`isMovingFast && !present`) are seen!
+        const s53Acq = parseStage53ParkedCar(obs);
+        if (s53Acq.target) {
+          track.dipStreak = 0;
+          lockOrUpdateTrack(s53Acq.target, dtProbe, 1.0);
+          phase = "approach_flank";
+          continue;
+        }
+        const primaryVeh = s53Acq.onlyFastPassBy ? null : parseNearestVeh(obs, o.acquireConfMin);
         if (primaryVeh) {
           track.dipStreak = 0;
           lockOrUpdateTrack(primaryVeh, dtProbe, 1.0);
@@ -756,7 +800,7 @@
           continue;
         }
 
-        if (o.enableDepthDipLock) {
+        if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy) {
           const dipTarget = findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta });
           if (dipTarget) {
             track.dipStreak += 1;
@@ -805,7 +849,7 @@
           }
         }
 
-        if (acquireSec >= o.acquireMaxSec && reacquires === 0 && totalElapsed >= o.acquireMaxSec) {
+        if (acquireSec >= o.acquireMaxSec && reacquires === 0 && totalElapsed >= o.acquireMaxSec && !s53Acq.onlyFastPassBy) {
           // Relax vehicle confidence slightly after full corridor sweep if a faint vehicle is visible
           const faintVeh = parseNearestVeh(obs, o.maintainConfMin);
           if (faintVeh) {
@@ -883,6 +927,12 @@
           walkLx = round4(clamp(openSign * 0.72, -0.78, 0.78));
           walkLy = uC < 0.22 ? 0.35 : -0.35;
           outRx = round4(clamp(openSign * 0.42, -0.44, 0.44));
+        }
+
+        // Stage-5.3 Fast Pass-By Caution: keep calm sidewalk crawl instead of sprinting into moving lane!
+        if (s53Acq.onlyFastPassBy && walkLy < -0.25) {
+          walkLy = -0.25;
+          outButtons = [];
         }
 
         // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER walk off seawalls/riverbanks during lock_acquire_target!
@@ -1044,7 +1094,8 @@
       // Phase 2: approach_flank
       // ---------------------------------------------------------------------
       if (phase === "approach_flank") {
-        const vehNow = parseNearestVeh(obs, o.maintainConfMin);
+        const s53App = parseStage53ParkedCar(obs);
+        const vehNow = s53App.target || (s53App.onlyFastPassBy ? null : parseNearestVeh(obs, o.maintainConfMin));
         if (vehNow) {
           lockOrUpdateTrack(vehNow, dtProbe, o.emaAlpha);
         } else {

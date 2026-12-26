@@ -813,7 +813,19 @@
         Number(obs.lowerCenterVehFrac) >= 0.35 &&
         Number(obs.vehFrac) >= 0.14
       );
-      const effectiveInVeh = obs.s1 === "in_vehicle" || gpsConfirmedOnFoot || inGarageBayTransition || physicsProvesInVehicle || nightShadowInVeh;
+      // Stage-5.3 (#774): Ego Vehicle Cross-Modal Latch (`obs.traffic.egoCarVisible && egoCarCoverage >= 0.25`)
+      // Reinforces seated vehicle-context stability when our own ego car fills >= 25% of the chase-cam box
+      // so pole/foliage/overpass `s1="on_foot"` flickers NEVER drop driving control even before GPS is set!
+      const egoCarCrossModalLatch = Boolean(
+        obs.traffic && typeof obs.traffic === "object" &&
+        obs.traffic.egoCarVisible === true &&
+        (Number(obs.traffic.egoCarCoverage) || 0) >= 0.25 &&
+        (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven) &&
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        obs.s1 !== "in_water"
+      );
+      const effectiveInVeh = obs.s1 === "in_vehicle" || gpsConfirmedOnFoot || inGarageBayTransition || physicsProvesInVehicle || nightShadowInVeh || egoCarCrossModalLatch;
       if (gpsConfirmedOnFoot || physicsProvesInVehicle) {
         causalVehicleLatched = true;
       }
@@ -846,7 +858,11 @@
       // Pit Stop 29 (#580 e29_end_frame.jpg 192s on-foot-beside-parked-minivan impostor trap!):
       // Standing beside a parked car gave `vehFrac=0.35`, locking `nightShadowInVeh=true` forever while punching R2!
       // Unconditionally bail out after >= 6.0s of `s1==="on_foot" && !gpsActiveNow && !obs.engineRunning`.
-      if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning) {
+      const egoCarActivelyDriving = Boolean(
+        egoCarCrossModalLatch &&
+        (obsMotionPre >= 1.2 || (Number(obs.minimapDiff) || 0) >= 1.5 || Boolean(obs.engineRunning))
+      );
+      if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning && !egoCarActivelyDriving) {
         onFootNoGpsNoEngineSec += dt;
       } else {
         onFootNoGpsNoEngineSec = 0;

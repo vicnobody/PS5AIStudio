@@ -1753,6 +1753,217 @@ final class CorridorFusionSensorTests: XCTestCase {
         let obsSchema = helpDict["obsSchema"] as? [String: String]
         XCTAssertNotNil(obsSchema?["minimapGeo"], "/help/fsm?format=json obsSchema must document minimapGeo")
     }
+
+    private func makeStage53SemDepth(
+        rects: [(x0: Double, y0: Double, x1: Double, y1: Double, cls: Int, near: Double)]
+    ) throws -> (MLMultiArray, MLMultiArray) {
+        let h = 144, w = 256
+        let dArr = try MLMultiArray(shape: [1, 1, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+        let sArr = try MLMultiArray(shape: [1, 8, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+        let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+        let sPtr = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+        let dSH = dArr.strides[2].intValue, dSW = dArr.strides[3].intValue
+        let sSC = sArr.strides[1].intValue, sSH = sArr.strides[2].intValue, sSW = sArr.strides[3].intValue
+        for i in 0..<dArr.count { dPtr[i] = Float16(0.12) }
+        for i in 0..<sArr.count { sPtr[i] = Float16(0.0) }
+        for y in 0..<h {
+            for x in 0..<w {
+                sPtr[2 * sSC + y * sSH + x * sSW] = Float16(4.0) // default Road
+            }
+        }
+        for r in rects {
+            let ix0 = max(0, min(w, Int((r.x0 * Double(w)).rounded())))
+            let ix1 = max(ix0, min(w, Int((r.x1 * Double(w)).rounded())))
+            let iy0 = max(0, min(h, Int((r.y0 * Double(h)).rounded())))
+            let iy1 = max(iy0, min(h, Int((r.y1 * Double(h)).rounded())))
+            for y in iy0..<iy1 {
+                for x in ix0..<ix1 {
+                    dPtr[y * dSH + x * dSW] = Float16(r.near)
+                    for c in 0..<8 { sPtr[c * sSC + y * sSH + x * sSW] = Float16(0.0) }
+                    sPtr[r.cls * sSC + y * sSH + x * sSW] = Float16(6.0)
+                }
+            }
+        }
+        return (dArr, sArr)
+    }
+
+    func testStage53MultiCarBlobsCausalRelVxAndEgoCarCoverage() throws {
+        var tracker = V3TrafficTracker()
+        let z9 = Array(repeating: 0.0, count: 9)
+        let d9 = Array(repeating: 0.85, count: 9)
+        let r9 = Array(repeating: 0.70, count: 9)
+
+        // Frame 1 (t=1.00): Ego SUV in [0.36..0.64, 0.60..0.90] + Car A stationary left [0.18..0.32, 0.36..0.52] + Car B moving right [0.58..0.70, 0.34..0.48]
+        let (d1, s1) = try makeStage53SemDepth(rects: [
+            (0.36, 0.60, 0.64, 0.90, 3, 0.95),
+            (0.18, 0.36, 0.32, 0.52, 3, 0.56),
+            (0.58, 0.34, 0.70, 0.48, 3, 0.68)
+        ])
+        let snap1 = tracker.update(depthArr: d1, semArr: s1, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 1.00, maskEgoVehicle: true)
+        XCTAssertTrue(snap1.egoCarVisible, "Ego SUV inside [34..66%, 58..92%] must set egoCarVisible == true")
+        XCTAssertGreaterThanOrEqual(snap1.egoCarCoverage, 0.60, "Expected egoCarCoverage >= 0.60, got \(snap1.egoCarCoverage)")
+        XCTAssertEqual(snap1.cars.count, 2, "Ego SUV must be masked out, leaving exactly 2 non-ego car blobs, got \(snap1.cars.count)")
+        for car in snap1.cars {
+            XCTAssertEqual(car.relVx, 0.0, accuracy: 1e-6, "First frame of blobs must have causal relVx == 0")
+        }
+
+        // Frame 2 (t=1.10) & Frame 3 (t=1.20): Car A stays stationary, Car B shifts right (+0.05 norm X = +0.10 signed cx per 0.10s => +1.0/s!)
+        let (d2, s2) = try makeStage53SemDepth(rects: [
+            (0.36, 0.60, 0.64, 0.90, 3, 0.95),
+            (0.18, 0.36, 0.32, 0.52, 3, 0.56),
+            (0.63, 0.34, 0.75, 0.48, 3, 0.68)
+        ])
+        _ = tracker.update(depthArr: d2, semArr: s2, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 1.10, maskEgoVehicle: true)
+
+        let (d3, s3) = try makeStage53SemDepth(rects: [
+            (0.36, 0.60, 0.64, 0.90, 3, 0.95),
+            (0.18, 0.36, 0.32, 0.52, 3, 0.56),
+            (0.68, 0.34, 0.80, 0.48, 3, 0.68)
+        ])
+        let snap3 = tracker.update(depthArr: d3, semArr: s3, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 1.20, maskEgoVehicle: true)
+        XCTAssertEqual(snap3.cars.count, 2)
+        let carA = try XCTUnwrap(snap3.cars.first { $0.cx < 0.0 })
+        let carB = try XCTUnwrap(snap3.cars.first { $0.cx > 0.0 })
+        XCTAssertLessThan(abs(carA.relVx), 0.05, "Stationary Car A must have |relVx| < 0.05, got \(carA.relVx)")
+        XCTAssertTrue(carA.isParked, "Stationary Car A must have isParked == true")
+        XCTAssertGreaterThan(carB.relVx, 0.55, "Fast-moving Car B must have causal relVx > +0.55, got \(carB.relVx)")
+        XCTAssertFalse(carB.isParked, "Fast-moving Car B must have isParked == false")
+    }
+
+    func testStage53BlindSpotLeftAndRightGuardsAndMinimapExclusion() throws {
+        var tracker = V3TrafficTracker()
+        let z9 = Array(repeating: 0.0, count: 9)
+        let d9 = Array(repeating: 0.85, count: 9)
+        let r9 = Array(repeating: 0.70, count: 9)
+
+        // (a) Right blind-spot passing sedan (matching E60 f0437 white sedan at x:[0.78..0.98], y:[0.56..0.90], near=0.88)
+        let (dR, sR) = try makeStage53SemDepth(rects: [(0.78, 0.56, 0.98, 0.90, 3, 0.88)])
+        let snapR = tracker.update(depthArr: dR, semArr: sR, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 1.0, maskEgoVehicle: true)
+        XCTAssertGreaterThanOrEqual(snapR.blindSpotRight, 0.70, "Close right side car must spike blindSpotRight >= 0.70, got \(snapR.blindSpotRight)")
+        XCTAssertEqual(snapR.blindSpotLeft, 0.0, accuracy: 1e-6)
+
+        // (b) Left blind-spot side car above minimap (x:[0.02..0.22], y:[0.56..0.74], near=0.82)
+        let (dL, sL) = try makeStage53SemDepth(rects: [(0.02, 0.56, 0.22, 0.74, 3, 0.82)])
+        let snapL = tracker.update(depthArr: dL, semArr: sL, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 1.1, maskEgoVehicle: true)
+        XCTAssertGreaterThanOrEqual(snapL.blindSpotLeft, 0.65, "Close left side car must spike blindSpotLeft >= 0.65, got \(snapL.blindSpotLeft)")
+        XCTAssertEqual(snapL.blindSpotRight, 0.0, accuracy: 1e-6)
+
+        // (c) Vehicle pixels strictly inside bottom-left minimap card (x:[0.02..0.20], y:[0.78..0.94]) -> MUST be 0.0!
+        let (dM, sM) = try makeStage53SemDepth(rects: [(0.02, 0.78, 0.20, 0.94, 3, 0.92)])
+        let snapM = tracker.update(depthArr: dM, semArr: sM, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 1.2, maskEgoVehicle: true)
+        XCTAssertEqual(snapM.blindSpotLeft, 0.0, accuracy: 1e-6, "Minimap pixels must NOT trigger blindSpotLeft")
+    }
+
+    func testStage53OnFootParkedCarTargetVsFastPassByCar() throws {
+        var tracker = V3TrafficTracker()
+        let z9 = Array(repeating: 0.0, count: 9)
+        let d9 = Array(repeating: 0.85, count: 9)
+        let r9 = Array(repeating: 0.70, count: 9)
+
+        // (a) On-foot (maskEgoVehicle: false): stationary parked sedan left (x:[0.22..0.38]) + fast passing car right (shifting +0.06/0.1s)
+        let (d1, s1) = try makeStage53SemDepth(rects: [
+            (0.22, 0.42, 0.38, 0.62, 3, 0.62),
+            (0.54, 0.40, 0.68, 0.58, 3, 0.78)
+        ])
+        _ = tracker.update(depthArr: d1, semArr: s1, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 2.00, maskEgoVehicle: false)
+
+        let (d2, s2) = try makeStage53SemDepth(rects: [
+            (0.22, 0.42, 0.38, 0.62, 3, 0.62),
+            (0.60, 0.40, 0.74, 0.58, 3, 0.78)
+        ])
+        let snapParked = tracker.update(depthArr: d2, semArr: s2, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 2.10, maskEgoVehicle: false)
+        XCTAssertTrue(snapParked.parkedCarTarget.present, "Stationary parked car must lock parkedCarTarget.present == true")
+        XCTAssertFalse(snapParked.parkedCarTarget.isMovingFast)
+        XCTAssertLessThan(snapParked.parkedCarTarget.cx, -0.25, "Must pick stationary parked car on left over faster right car, got cx=\(snapParked.parkedCarTarget.cx)")
+
+        // (b) ONLY fast horizontal pass-by traffic (no parked car!) -> present == false && isMovingFast == true!
+        tracker.reset()
+        let (df1, sf1) = try makeStage53SemDepth(rects: [(0.30, 0.40, 0.46, 0.58, 3, 0.72)])
+        _ = tracker.update(depthArr: df1, semArr: sf1, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 3.00, maskEgoVehicle: false)
+        let (df2, sf2) = try makeStage53SemDepth(rects: [(0.36, 0.40, 0.52, 0.58, 3, 0.72)])
+        let snapFastOnly = tracker.update(depthArr: df2, semArr: sf2, poleProx9: z9, corridorDepth9: d9, corridorRoad9: r9, nowTs: 3.10, maskEgoVehicle: false)
+        XCTAssertFalse(snapFastOnly.parkedCarTarget.present, "Fast pass-by traffic only must NOT set parkedCarTarget.present")
+        XCTAssertTrue(snapFastOnly.parkedCarTarget.isMovingFast, "Fast pass-by traffic only must flag parkedCarTarget.isMovingFast == true")
+    }
+
+    func testStage53MinimalObsJSContextTelemetryAndHelpFSM() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_stage53_traffic", function*(ctx, cfg) {
+          while (true) {
+            const t = ctx.obs.traffic;
+            yield {
+              lx: Number(t.blindSpotLeft),
+              ly: Number(t.blindSpotRight),
+              rx: Number(t.parkedCarTarget.cx),
+              ry: Number(t.egoCarCoverage),
+              r2: Number(t.cars.length),
+              l2: Number(t.cars[0] ? t.cars[0].relVx : 0),
+              tag: [
+                t.egoCarVisible ? 1 : 0,
+                t.parkedCarTarget.present ? 1 : 0,
+                t.parkedCarTarget.isMovingFast ? 1 : 0,
+                t.cars[0] && t.cars[0].isParked ? 1 : 0
+              ].join("|")
+            };
+          }
+        });
+        """
+        let traffic = V3TrafficSnapshot(
+            vehProx9: [0, 0, 0.5, 0, 0, 0, 0, 0.8, 0],
+            leadCar: .empty,
+            openLaneMask: [true, true, false],
+            cars: [V3CarBlobSnapshot(cx: -0.35, cy: 0.48, w: 0.16, h: 0.20, dist: 0.42, area: 0.032, relVx: 0.05, isParked: true)],
+            blindSpotLeft: 0.12,
+            blindSpotRight: 0.84,
+            parkedCarTarget: V3ParkedCarTargetSnapshot(present: true, cx: -0.35, dist: 0.42, area: 0.032, isMovingFast: false),
+            egoCarVisible: true,
+            egoCarCoverage: 0.64
+        )
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage53_traffic").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle",
+            motion: 4.0,
+            zDelta: 0.1,
+            dt: 1.0 / 60.0,
+            engineRunning: true,
+            traffic: traffic,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.lx, 0.12, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ly, 0.84, accuracy: 1e-4)
+        XCTAssertEqual(res.action.rx, -0.35, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ry, 0.64, accuracy: 1e-4)
+        XCTAssertEqual(res.action.r2, 1.0, accuracy: 1e-4)
+        XCTAssertEqual(res.action.l2, 0.05, accuracy: 1e-4)
+        XCTAssertEqual(res.action.tag, "1|1|0|1")
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_vehicle", motionEma: 4.0, upperHoodLCR: [0.8, 0.8, 0.8], rawFrameDiff: 3.0,
+            actConf: 0.9, rawActConf: 0.98, oodConf: 0.95, rawNeuralRiskProb: 0.1,
+            fsmActive: true, fsmDryRun: false, fsmTag: "pos:s53", fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(), divergenceDetected: false,
+            traffic: traffic
+        )
+        let telDict = tel.toDictionary()
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(telDict))
+        let td = try XCTUnwrap(telDict["traffic"] as? [String: Any])
+        XCTAssertEqual((td["blindSpotRight"] as? Double) ?? 0.0, 0.84, accuracy: 1e-4)
+        XCTAssertEqual(td["egoCarVisible"] as? Bool, true)
+        XCTAssertNotNil(td["parkedCarTarget"] as? [String: Any])
+        XCTAssertEqual((td["cars"] as? [[String: Any]])?.count, 1)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertTrue((obsSchema?["traffic"] ?? "").contains("blindSpotRight"))
+        XCTAssertTrue((obsSchema?["traffic"] ?? "").contains("parkedCarTarget"))
+    }
 }
 
 #if !canImport(XCTest)
@@ -1845,6 +2056,22 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM() throws {
         try CorridorFusionSensorTests().testStage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM()
     }
+
+    @Test func stage53MultiCarBlobsCausalRelVxAndEgoCarCoverage() throws {
+        try CorridorFusionSensorTests().testStage53MultiCarBlobsCausalRelVxAndEgoCarCoverage()
+    }
+
+    @Test func stage53BlindSpotLeftAndRightGuardsAndMinimapExclusion() throws {
+        try CorridorFusionSensorTests().testStage53BlindSpotLeftAndRightGuardsAndMinimapExclusion()
+    }
+
+    @Test func stage53OnFootParkedCarTargetVsFastPassByCar() throws {
+        try CorridorFusionSensorTests().testStage53OnFootParkedCarTargetVsFastPassByCar()
+    }
+
+    @Test func stage53MinimalObsJSContextTelemetryAndHelpFSM() throws {
+        try CorridorFusionSensorTests().testStage53MinimalObsJSContextTelemetryAndHelpFSM()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -1915,6 +2142,18 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM", {
             try CorridorFusionSensorTests().testStage52MinimapGeoMinimalObsJSContextTelemetryAndHelpFSM()
+        }),
+        ("CorridorFusionSensorTests.testStage53MultiCarBlobsCausalRelVxAndEgoCarCoverage", {
+            try CorridorFusionSensorTests().testStage53MultiCarBlobsCausalRelVxAndEgoCarCoverage()
+        }),
+        ("CorridorFusionSensorTests.testStage53BlindSpotLeftAndRightGuardsAndMinimapExclusion", {
+            try CorridorFusionSensorTests().testStage53BlindSpotLeftAndRightGuardsAndMinimapExclusion()
+        }),
+        ("CorridorFusionSensorTests.testStage53OnFootParkedCarTargetVsFastPassByCar", {
+            try CorridorFusionSensorTests().testStage53OnFootParkedCarTargetVsFastPassByCar()
+        }),
+        ("CorridorFusionSensorTests.testStage53MinimalObsJSContextTelemetryAndHelpFSM", {
+            try CorridorFusionSensorTests().testStage53MinimalObsJSContextTelemetryAndHelpFSM()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

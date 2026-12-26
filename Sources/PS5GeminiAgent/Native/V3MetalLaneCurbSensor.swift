@@ -100,24 +100,160 @@ public struct V3LeadCarSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-/// Stage-5 SemSeg `Vehicle` + Depth Traffic Sensor (`ctx.obs.traffic`).
+/// Stage-5.3 Individual Non-Ego Vehicle Blob (`ctx.obs.traffic.cars[i]`).
+public struct V3CarBlobSnapshot: Codable, Equatable, Sendable {
+    /// Signed horizontal center in `[-1, +1]` (`0 = screen center`).
+    public let cx: Double
+    /// Normalized vertical center in `[0, 1]` (`0 = top, 1 = bottom`).
+    public let cy: Double
+    /// Normalized bounding box width in `[0, 1]`.
+    public let w: Double
+    /// Normalized bounding box height in `[0, 1]`.
+    public let h: Double
+    /// Clearance distance in `[0, 1]` (`1 - p85_nearness`: `0 = imminent, 1 = far`).
+    public let dist: Double
+    /// Fraction of `72x128` grid occupied by this vehicle blob in `[0, 1]`.
+    public let area: Double
+    /// Causal horizontal velocity `d(cx)/dt` in `[-2, +2]` via nearest prior blob (`0.0` on first appearance).
+    public let relVx: Double
+    /// True when `|relVx| < 0.18 && area >= 0.008` (stationary / parked vehicle).
+    public let isParked: Bool
+
+    public init(
+        cx: Double = 0.0,
+        cy: Double = 0.5,
+        w: Double = 0.0,
+        h: Double = 0.0,
+        dist: Double = 1.0,
+        area: Double = 0.0,
+        relVx: Double = 0.0,
+        isParked: Bool = false
+    ) {
+        self.cx = cx.isFinite ? max(-1.0, min(1.0, cx)) : 0.0
+        self.cy = cy.isFinite ? max(0.0, min(1.0, cy)) : 0.5
+        self.w = w.isFinite ? max(0.0, min(1.0, w)) : 0.0
+        self.h = h.isFinite ? max(0.0, min(1.0, h)) : 0.0
+        self.dist = dist.isFinite ? max(0.0, min(1.0, dist)) : 1.0
+        self.area = area.isFinite ? max(0.0, min(1.0, area)) : 0.0
+        self.relVx = relVx.isFinite ? max(-2.0, min(2.0, relVx)) : 0.0
+        self.isParked = isParked
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "cx": (cx * 1000.0).rounded() / 1000.0,
+            "cy": (cy * 1000.0).rounded() / 1000.0,
+            "w": (w * 1000.0).rounded() / 1000.0,
+            "h": (h * 1000.0).rounded() / 1000.0,
+            "dist": (dist * 1000.0).rounded() / 1000.0,
+            "area": (area * 10000.0).rounded() / 10000.0,
+            "relVx": (relVx * 1000.0).rounded() / 1000.0,
+            "isParked": isParked
+        ]
+    }
+}
+
+/// Stage-5.3 On-Foot Stealable Parked-Car Target (`ctx.obs.traffic.parkedCarTarget`).
+public struct V3ParkedCarTargetSnapshot: Codable, Equatable, Sendable {
+    public let present: Bool
+    public let cx: Double
+    public let dist: Double
+    public let area: Double
+    /// True when ONLY fast horizontal pass-by vehicles (`|relVx| >= 0.30`) are visible (avoid sprinting into traffic!).
+    public let isMovingFast: Bool
+
+    public init(
+        present: Bool = false,
+        cx: Double = 0.0,
+        dist: Double = 1.0,
+        area: Double = 0.0,
+        isMovingFast: Bool = false
+    ) {
+        self.present = present
+        self.cx = cx.isFinite ? max(-1.0, min(1.0, cx)) : 0.0
+        self.dist = dist.isFinite ? max(0.0, min(1.0, dist)) : 1.0
+        self.area = area.isFinite ? max(0.0, min(1.0, area)) : 0.0
+        self.isMovingFast = isMovingFast
+    }
+
+    public static let empty = V3ParkedCarTargetSnapshot()
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "present": present,
+            "cx": (cx * 1000.0).rounded() / 1000.0,
+            "dist": (dist * 1000.0).rounded() / 1000.0,
+            "area": (area * 10000.0).rounded() / 10000.0,
+            "isMovingFast": isMovingFast
+        ]
+    }
+}
+
+/// Stage-5 + Stage-5.3 SemSeg `Vehicle` + Depth Traffic Sensor (`ctx.obs.traffic`).
 public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
     /// 9 horizontal windshield bins (`x in [10%..90%]`, `y in [28%..68%]`), p90 nearness of non-ego `Vehicle` pixels in `[0, 1]`.
     public let vehProx9: [Double]
     public let leadCar: V3LeadCarSnapshot
-    /// `[leftFree, centerFree, rightFree]` fused from `vehProx9`, `poleProx9`, `corridorDepth9`, `corridorRoad9`.
+    /// `[leftFree, centerFree, rightFree]` fused from `vehProx9`, `poleProx9`, `corridorDepth9`, `corridorRoad9` + lower-band Road SemSeg.
     public let openLaneMask: [Bool]
+    /// Stage-5.3: up to Top-6 non-ego `SemSeg Vehicle` connected-component blobs with causal `relVx` & `isParked`.
+    public let cars: [V3CarBlobSnapshot]
+    /// Stage-5.3: lower-left (`x:[0..24%], y:[54..94%]`, excl. minimap) blind-spot collision proximity in `[0, 1]`.
+    public let blindSpotLeft: Double
+    /// Stage-5.3: lower-right (`x:[76..100%], y:[54..94%]`) blind-spot collision proximity in `[0, 1]`.
+    public let blindSpotRight: Double
+    /// Stage-5.3: best slow/stationary stealable vehicle target for `on_foot` approach (flags `isMovingFast` on fast pass-bys).
+    public let parkedCarTarget: V3ParkedCarTargetSnapshot
+    /// Stage-5.3: true when `egoCarCoverage >= 0.25` (cross-modal seated-vehicle latch reinforcing `s1`).
+    public let egoCarVisible: Bool
+    /// Stage-5.3: `SemSeg Vehicle` fraction inside chase-cam ego box (`x:[34..66%], y:[58..92%]`) in `[0, 1]`.
+    public let egoCarCoverage: Double
 
     public init(
         vehProx9: [Double] = Array(repeating: 0.0, count: 9),
         leadCar: V3LeadCarSnapshot = .empty,
-        openLaneMask: [Bool] = [true, true, true]
+        openLaneMask: [Bool] = [true, true, true],
+        cars: [V3CarBlobSnapshot] = [],
+        blindSpotLeft: Double = 0.0,
+        blindSpotRight: Double = 0.0,
+        parkedCarTarget: V3ParkedCarTargetSnapshot = .empty,
+        egoCarVisible: Bool = false,
+        egoCarCoverage: Double = 0.0
     ) {
         self.vehProx9 = (vehProx9.count == 9 ? vehProx9 : Array(repeating: 0.0, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
         }
         self.leadCar = leadCar
         self.openLaneMask = openLaneMask.count == 3 ? openLaneMask : [true, true, true]
+        self.cars = Array(cars.prefix(6))
+        self.blindSpotLeft = blindSpotLeft.isFinite ? max(0.0, min(1.0, blindSpotLeft)) : 0.0
+        self.blindSpotRight = blindSpotRight.isFinite ? max(0.0, min(1.0, blindSpotRight)) : 0.0
+        self.parkedCarTarget = parkedCarTarget
+        self.egoCarVisible = egoCarVisible
+        self.egoCarCoverage = egoCarCoverage.isFinite ? max(0.0, min(1.0, egoCarCoverage)) : 0.0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vehProx9, leadCar, openLaneMask
+        case cars, blindSpotLeft, blindSpotRight, parkedCarTarget, egoCarVisible, egoCarCoverage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let vp9 = try c.decodeIfPresent([Double].self, forKey: .vehProx9) ?? Array(repeating: 0.0, count: 9)
+        let lc = try c.decodeIfPresent(V3LeadCarSnapshot.self, forKey: .leadCar) ?? .empty
+        let olm = try c.decodeIfPresent([Bool].self, forKey: .openLaneMask) ?? [true, true, true]
+        let cars = try c.decodeIfPresent([V3CarBlobSnapshot].self, forKey: .cars) ?? []
+        let bsL = try c.decodeIfPresent(Double.self, forKey: .blindSpotLeft) ?? 0.0
+        let bsR = try c.decodeIfPresent(Double.self, forKey: .blindSpotRight) ?? 0.0
+        let pct = try c.decodeIfPresent(V3ParkedCarTargetSnapshot.self, forKey: .parkedCarTarget) ?? .empty
+        let eVis = try c.decodeIfPresent(Bool.self, forKey: .egoCarVisible) ?? false
+        let eCov = try c.decodeIfPresent(Double.self, forKey: .egoCarCoverage) ?? 0.0
+        self.init(
+            vehProx9: vp9, leadCar: lc, openLaneMask: olm,
+            cars: cars, blindSpotLeft: bsL, blindSpotRight: bsR,
+            parkedCarTarget: pct, egoCarVisible: eVis, egoCarCoverage: eCov
+        )
     }
 
     public static let empty = V3TrafficSnapshot()
@@ -126,7 +262,13 @@ public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
         [
             "vehProx9": vehProx9.map { ($0 * 1000.0).rounded() / 1000.0 },
             "leadCar": leadCar.toDictionary(),
-            "openLaneMask": openLaneMask
+            "openLaneMask": openLaneMask,
+            "cars": cars.map { $0.toDictionary() },
+            "blindSpotLeft": (blindSpotLeft * 1000.0).rounded() / 1000.0,
+            "blindSpotRight": (blindSpotRight * 1000.0).rounded() / 1000.0,
+            "parkedCarTarget": parkedCarTarget.toDictionary(),
+            "egoCarVisible": egoCarVisible,
+            "egoCarCoverage": (egoCarCoverage * 1000.0).rounded() / 1000.0
         ]
     }
 }
@@ -225,6 +367,17 @@ public struct V3MinimapGeoSnapshot: Codable, Equatable, Sendable {
 /// Stateful causal lead-vehicle tracker computing `V3TrafficSnapshot` from `VisionV31` `sem_logits` (`class 3 = Vehicle`),
 /// `depth`, `poleProx9`, `corridorDepth9`, and `corridorRoad9` in `< 0.04 ms` CPU.
 public struct V3TrafficTracker: Sendable {
+    private struct PriorCarBlob: Sendable {
+        let cx: Double
+        let cy: Double
+        let dist: Double
+        let emaVx: Double
+    }
+
+    private static let blobGridW: Int = 128
+    private static let blobGridH: Int = 72
+    private static let blobGridCount: Int = 128 * 72
+
     private var hasPrevLead: Bool = false
     private var prevLeadDist: Double = 1.0
     private var prevLeadCx: Double = 0.0
@@ -232,6 +385,11 @@ public struct V3TrafficTracker: Sendable {
     private var closingRateEma: Double = 0.0
     /// Stage-5.2: latest lower-band `[left, center, right]` raw SemSeg `Road` fractions for sunlit sidewalk fusion.
     public private(set) var lastSectorRoadFrac: [Double] = [0.0, 0.0, 0.0]
+    /// Stage-5.3: preallocated `72x128` scratch buffers (zero per-frame heap allocation) & causal blob history.
+    private var blobMask = [UInt8](repeating: 0, count: 128 * 72)
+    private var blobDepth = [Float](repeating: 0.0, count: 128 * 72)
+    private var bfsQueue = [Int32](repeating: 0, count: 128 * 72)
+    private var priorBlobs: [PriorCarBlob] = []
 
     public init() {}
 
@@ -242,6 +400,7 @@ public struct V3TrafficTracker: Sendable {
         prevTs = 0.0
         closingRateEma = 0.0
         lastSectorRoadFrac = [0.0, 0.0, 0.0]
+        priorBlobs.removeAll(keepingCapacity: true)
     }
 
     /// Computes stateless `vehProx9`, lead car geometry (`cx`, `width`, `dist`), `openLaneMask`, and lower-band `sectorRoadFrac`.
@@ -553,11 +712,360 @@ public struct V3TrafficTracker: Sendable {
             dist: frame.leadDist,
             closingRate: closingRate
         )
+
+        // Stage-5.3: Zero-extra-model 72x128 SemSeg Vehicle multi-car blob tracker, blind-spot guard, parkedCarTarget & egoCarCoverage (< 0.05 ms CPU)
+        let s53 = extractStage53BlobsAndBlindSpots(
+            depthArr: depthArr,
+            semArr: semArr,
+            dtRaw: dtRaw,
+            maskEgoVehicle: maskEgoVehicle
+        )
+
         return V3TrafficSnapshot(
             vehProx9: frame.vehProx9,
             leadCar: lead,
-            openLaneMask: frame.openLaneMask
+            openLaneMask: frame.openLaneMask,
+            cars: s53.cars,
+            blindSpotLeft: s53.blindSpotLeft,
+            blindSpotRight: s53.blindSpotRight,
+            parkedCarTarget: s53.parkedCarTarget,
+            egoCarVisible: s53.egoCarVisible,
+            egoCarCoverage: s53.egoCarCoverage
         )
+    }
+
+    private mutating func extractStage53BlobsAndBlindSpots(
+        depthArr: MLMultiArray?,
+        semArr: MLMultiArray?,
+        dtRaw: TimeInterval,
+        maskEgoVehicle: Bool
+    ) -> (
+        cars: [V3CarBlobSnapshot],
+        blindSpotLeft: Double,
+        blindSpotRight: Double,
+        parkedCarTarget: V3ParkedCarTargetSnapshot,
+        egoCarVisible: Bool,
+        egoCarCoverage: Double
+    ) {
+        guard let dArr = depthArr, let sArr = semArr else {
+            priorBlobs.removeAll(keepingCapacity: true)
+            return ([], 0.0, 0.0, .empty, false, 0.0)
+        }
+        let dRank = dArr.shape.count
+        let sRank = sArr.shape.count
+        guard dRank >= 2, sRank >= 3 else {
+            priorBlobs.removeAll(keepingCapacity: true)
+            return ([], 0.0, 0.0, .empty, false, 0.0)
+        }
+        let dH = dArr.shape[dRank - 2].intValue
+        let dW = dArr.shape[dRank - 1].intValue
+        let sC = sArr.shape[sRank - 3].intValue
+        let sH = sArr.shape[sRank - 2].intValue
+        let sW = sArr.shape[sRank - 1].intValue
+        guard dH >= 8, dW >= 18, sC >= 4, sH >= 8, sW >= 18 else {
+            priorBlobs.removeAll(keepingCapacity: true)
+            return ([], 0.0, 0.0, .empty, false, 0.0)
+        }
+
+        let numClasses = min(8, sC)
+        let dSH = dArr.strides[dRank - 2].intValue
+        let dSW = dArr.strides[dRank - 1].intValue
+        let sSC = sArr.strides[sRank - 3].intValue
+        let sSH = sArr.strides[sRank - 2].intValue
+        let sSW = sArr.strides[sRank - 1].intValue
+
+        let readDepth: (Int) -> Float
+        switch dArr.dataType {
+        case .float16:
+            let p = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+            readDepth = { Float(p[$0]) }
+        case .float32:
+            let p = dArr.dataPointer.bindMemory(to: Float.self, capacity: dArr.count)
+            readDepth = { p[$0] }
+        case .double:
+            let p = dArr.dataPointer.bindMemory(to: Double.self, capacity: dArr.count)
+            readDepth = { Float(p[$0]) }
+        default:
+            priorBlobs.removeAll(keepingCapacity: true)
+            return ([], 0.0, 0.0, .empty, false, 0.0)
+        }
+
+        let isVehClass: (Int) -> Bool
+        switch sArr.dataType {
+        case .float16:
+            let p = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+            isVehClass = { pxBase in
+                let vehL = p[3 * sSC + pxBase]
+                for c in 0..<numClasses where c != 3 {
+                    if p[c * sSC + pxBase] >= vehL { return false }
+                }
+                return true
+            }
+        case .float32:
+            let p = sArr.dataPointer.bindMemory(to: Float.self, capacity: sArr.count)
+            isVehClass = { pxBase in
+                let vehL = p[3 * sSC + pxBase]
+                for c in 0..<numClasses where c != 3 {
+                    if p[c * sSC + pxBase] >= vehL { return false }
+                }
+                return true
+            }
+        case .double:
+            let p = sArr.dataPointer.bindMemory(to: Double.self, capacity: sArr.count)
+            isVehClass = { pxBase in
+                let vehL = p[3 * sSC + pxBase]
+                for c in 0..<numClasses where c != 3 {
+                    if p[c * sSC + pxBase] >= vehL { return false }
+                }
+                return true
+            }
+        default:
+            priorBlobs.removeAll(keepingCapacity: true)
+            return ([], 0.0, 0.0, .empty, false, 0.0)
+        }
+
+        let gw = Self.blobGridW // 128
+        let gh = Self.blobGridH // 72
+        let invGW = 1.0 / Double(gw)
+        let invGH = 1.0 / Double(gh)
+
+        var egoBoxTotal = 0
+        var egoBoxVeh = 0
+        var bsLeftTotal = 0
+        var bsLeftVeh = 0
+        var bsLeftNearSum = 0.0
+        var bsRightTotal = 0
+        var bsRightVeh = 0
+        var bsRightNearSum = 0.0
+
+        // Pass 1: single 72x128 scan filling blobMask, blobDepth, egoCarCoverage & blindSpotLeft/Right
+        for gy in 0..<gh {
+            let yNorm = (Double(gy) + 0.5) * invGH
+            let sy = min(sH - 1, (gy * sH) / gh)
+            let dy = min(dH - 1, (gy * dH) / gh)
+            let sRow = sy * sSH
+            let dRow = dy * dSH
+            let gRow = gy * gw
+
+            let inEgoY = (yNorm >= 0.58 && yNorm <= 0.92)
+            let inBlindY = (yNorm >= 0.54 && yNorm <= 0.94)
+            let inEgoTrapY = (maskEgoVehicle && yNorm >= 0.52)
+            let egoHalfW = inEgoTrapY ? (0.16 + 0.12 * min(1.0, (yNorm - 0.52) / 0.16)) : 0.0
+
+            for gx in 0..<gw {
+                let idx = gRow + gx
+                let xNorm = (Double(gx) + 0.5) * invGW
+                let inMinimap = (xNorm < 0.228 && yNorm >= 0.758)
+                if inMinimap {
+                    blobMask[idx] = 0
+                    continue
+                }
+                let sx = min(sW - 1, (gx * sW) / gw)
+                let veh = isVehClass(sRow + sx * sSW)
+
+                if inEgoY && xNorm >= 0.34 && xNorm <= 0.66 {
+                    egoBoxTotal &+= 1
+                    if veh { egoBoxVeh &+= 1 }
+                }
+
+                let inEgoTrap = inEgoTrapY && (abs(xNorm - 0.50) <= egoHalfW)
+                if inBlindY {
+                    if xNorm < 0.24 {
+                        bsLeftTotal &+= 1
+                        if veh && !inEgoTrap {
+                            let dx = min(dW - 1, (gx * dW) / gw)
+                            let rawD = readDepth(dRow + dx * dSW)
+                            let near = rawD.isFinite ? max(0.0, min(1.0, Double(rawD))) : 0.0
+                            bsLeftVeh &+= 1
+                            bsLeftNearSum += near
+                        }
+                    } else if xNorm >= 0.76 {
+                        bsRightTotal &+= 1
+                        if veh && !inEgoTrap {
+                            let dx = min(dW - 1, (gx * dW) / gw)
+                            let rawD = readDepth(dRow + dx * dSW)
+                            let near = rawD.isFinite ? max(0.0, min(1.0, Double(rawD))) : 0.0
+                            bsRightVeh &+= 1
+                            bsRightNearSum += near
+                        }
+                    }
+                }
+
+                if veh && !inEgoTrap {
+                    let dx = min(dW - 1, (gx * dW) / gw)
+                    let rawD = readDepth(dRow + dx * dSW)
+                    blobMask[idx] = 1
+                    blobDepth[idx] = rawD.isFinite ? max(0.0, min(1.0, rawD)) : 0.0
+                } else {
+                    blobMask[idx] = 0
+                }
+            }
+        }
+
+        let egoCarCoverage = egoBoxTotal > 0 ? max(0.0, min(1.0, Double(egoBoxVeh) / Double(egoBoxTotal))) : 0.0
+        let egoCarVisible = egoCarCoverage >= 0.25
+
+        let bsLeftCov = bsLeftTotal > 0 ? Double(bsLeftVeh) / Double(bsLeftTotal) : 0.0
+        let bsLeftMeanNear = bsLeftVeh > 0 ? (bsLeftNearSum / Double(bsLeftVeh)) : 0.0
+        let blindSpotLeft = (bsLeftVeh >= 8) ? max(0.0, min(1.0, bsLeftMeanNear * min(1.0, bsLeftCov / 0.22))) : 0.0
+
+        let bsRightCov = bsRightTotal > 0 ? Double(bsRightVeh) / Double(bsRightTotal) : 0.0
+        let bsRightMeanNear = bsRightVeh > 0 ? (bsRightNearSum / Double(bsRightVeh)) : 0.0
+        let blindSpotRight = (bsRightVeh >= 8) ? max(0.0, min(1.0, bsRightMeanNear * min(1.0, bsRightCov / 0.22))) : 0.0
+
+        // Pass 2: 4-connected BFS flood-fill on non-ego Vehicle pixels in 72x128 grid (zero heap alloc!)
+        struct RawBlob {
+            let cx: Double
+            let cy: Double
+            let w: Double
+            let h: Double
+            let dist: Double
+            let area: Double
+        }
+        var rawBlobs: [RawBlob] = []
+        rawBlobs.reserveCapacity(12)
+        var depthHist = [Int](repeating: 0, count: 16)
+
+        for startIdx in 0..<Self.blobGridCount {
+            if blobMask[startIdx] != 1 { continue }
+            blobMask[startIdx] = 2
+            var qHead = 0
+            var qTail = 0
+            bfsQueue[qTail] = Int32(startIdx)
+            qTail &+= 1
+
+            var minX = gw, maxX = 0, minY = gh, maxY = 0
+            var sumX = 0, sumY = 0, count = 0
+            for i in 0..<16 { depthHist[i] = 0 }
+
+            while qHead < qTail {
+                let cur = Int(bfsQueue[qHead])
+                qHead &+= 1
+                let cy = cur / gw
+                let cx = cur - cy * gw
+                if cx < minX { minX = cx }
+                if cx > maxX { maxX = cx }
+                if cy < minY { minY = cy }
+                if cy > maxY { maxY = cy }
+                sumX &+= cx
+                sumY &+= cy
+                count &+= 1
+                let db = max(0, min(15, Int((blobDepth[cur] * 15.999))))
+                depthHist[db] &+= 1
+
+                if cx > 0 && blobMask[cur - 1] == 1 {
+                    blobMask[cur - 1] = 2
+                    bfsQueue[qTail] = Int32(cur - 1)
+                    qTail &+= 1
+                }
+                if cx + 1 < gw && blobMask[cur + 1] == 1 {
+                    blobMask[cur + 1] = 2
+                    bfsQueue[qTail] = Int32(cur + 1)
+                    qTail &+= 1
+                }
+                if cy > 0 && blobMask[cur - gw] == 1 {
+                    blobMask[cur - gw] = 2
+                    bfsQueue[qTail] = Int32(cur - gw)
+                    qTail &+= 1
+                }
+                if cy + 1 < gh && blobMask[cur + gw] == 1 {
+                    blobMask[cur + gw] = 2
+                    bfsQueue[qTail] = Int32(cur + gw)
+                    qTail &+= 1
+                }
+            }
+
+            if count < 10 { continue } // ignore tiny <0.11% noise specks
+            // Fast O(16) p85 nearness from 16-bin histogram
+            let target85 = max(1, (count * 85) / 100)
+            var acc = 0
+            var p85Near = 0.0
+            for b in 0..<16 {
+                acc &+= depthHist[b]
+                if acc >= target85 {
+                    p85Near = (Double(b) + 0.5) / 16.0
+                    break
+                }
+            }
+            let meanXNorm = (Double(sumX) / Double(count) + 0.5) * invGW
+            let meanYNorm = (Double(sumY) / Double(count) + 0.5) * invGH
+            rawBlobs.append(RawBlob(
+                cx: max(-1.0, min(1.0, (meanXNorm - 0.5) * 2.0)),
+                cy: max(0.0, min(1.0, meanYNorm)),
+                w: max(0.0, min(1.0, Double(maxX - minX + 1) * invGW)),
+                h: max(0.0, min(1.0, Double(maxY - minY + 1) * invGH)),
+                dist: max(0.0, min(1.0, 1.0 - p85Near)),
+                area: max(0.0, min(1.0, Double(count) / Double(Self.blobGridCount)))
+            ))
+        }
+
+        // Pass 3: Causal relVx matching against nearest prior blob + Top-6 selection + parkedCarTarget
+        let validDt = (dtRaw > 0.002 && dtRaw <= 0.65)
+        let dtClamped = validDt ? max(0.015, min(0.35, dtRaw)) : 0.033
+        var usedPrior = [Bool](repeating: false, count: priorBlobs.count)
+        var tracked: [V3CarBlobSnapshot] = []
+        tracked.reserveCapacity(rawBlobs.count)
+        var nextPrior: [PriorCarBlob] = []
+        nextPrior.reserveCapacity(min(8, rawBlobs.count))
+
+        // Sort raw blobs by priority (largest / closest first) so dominant cars match first
+        rawBlobs.sort { ($0.area / max(0.12, $0.dist)) > ($1.area / max(0.12, $1.dist)) }
+        let capped = rawBlobs.prefix(6)
+        for rb in capped {
+            var relVx = 0.0
+            if validDt && !priorBlobs.isEmpty {
+                var bestIdx = -1
+                var bestCost = Double.greatestFiniteMagnitude
+                for (pi, pb) in priorBlobs.enumerated() where !usedPrior[pi] {
+                    let dcx = abs(rb.cx - pb.cx)
+                    let dcy = abs(rb.cy - pb.cy)
+                    let dd = abs(rb.dist - pb.dist)
+                    if dcx <= 0.28 && dcy <= 0.18 && dd <= 0.25 {
+                        let cost = dcx + dcy * 1.2 + dd * 0.8
+                        if cost < bestCost {
+                            bestCost = cost
+                            bestIdx = pi
+                        }
+                    }
+                }
+                if bestIdx >= 0 {
+                    usedPrior[bestIdx] = true
+                    let prev = priorBlobs[bestIdx]
+                    let rawVx = max(-2.0, min(2.0, (rb.cx - prev.cx) / dtClamped))
+                    relVx = max(-2.0, min(2.0, 0.45 * prev.emaVx + 0.55 * rawVx))
+                }
+            }
+            let isParked = (abs(relVx) < 0.18 && rb.area >= 0.008)
+            tracked.append(V3CarBlobSnapshot(
+                cx: rb.cx, cy: rb.cy, w: rb.w, h: rb.h,
+                dist: rb.dist, area: rb.area, relVx: relVx, isParked: isParked
+            ))
+            nextPrior.append(PriorCarBlob(cx: rb.cx, cy: rb.cy, dist: rb.dist, emaVx: relVx))
+        }
+        priorBlobs = nextPrior
+
+        // Parked-car target for on-foot stealing: prefer closest/largest slow car (`|relVx| < 0.30`);
+        // flag `isMovingFast = true, present = false` if ONLY fast pass-by traffic is visible!
+        var parkedTarget = V3ParkedCarTargetSnapshot.empty
+        if let slowBest = tracked.first(where: { abs($0.relVx) < 0.30 && $0.area >= 0.006 && $0.dist <= 0.85 }) {
+            parkedTarget = V3ParkedCarTargetSnapshot(
+                present: true,
+                cx: slowBest.cx,
+                dist: slowBest.dist,
+                area: slowBest.area,
+                isMovingFast: false
+            )
+        } else if let fastCar = tracked.first(where: { abs($0.relVx) >= 0.30 && $0.area >= 0.006 }) {
+            parkedTarget = V3ParkedCarTargetSnapshot(
+                present: false,
+                cx: fastCar.cx,
+                dist: fastCar.dist,
+                area: fastCar.area,
+                isMovingFast: true
+            )
+        }
+
+        return (tracked, blindSpotLeft, blindSpotRight, parkedTarget, egoCarVisible, egoCarCoverage)
     }
 }
 

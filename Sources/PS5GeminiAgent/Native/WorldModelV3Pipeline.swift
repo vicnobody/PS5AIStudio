@@ -4359,6 +4359,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             semArr: semArr,
             excludeEgoProtagonist: excludeEgoProtagonist
         )
+        let maskEgoCarForTraffic = !excludeEgoProtagonist || (minimapGpsConf >= 0.45)
         let (trafficSnap, sectorRoadFrac): (V3TrafficSnapshot, [Double]) = lock.withLock {
             let snap = trafficTracker.update(
                 depthArr: depthArr,
@@ -4367,7 +4368,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 corridorDepth9: corridorDepth9,
                 corridorRoad9: corridorRoad9,
                 nowTs: nowTs,
-                maskEgoVehicle: !excludeEgoProtagonist
+                maskEgoVehicle: maskEgoCarForTraffic
             )
             return (snap, trafficTracker.lastSectorRoadFrac)
         }
