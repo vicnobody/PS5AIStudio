@@ -748,18 +748,25 @@
         clearSec = 0;
       }
 
-      // Pit Stop 52 (#694 Fix #1b — Epoch 52 c06 40s evade_police_drive trap after s1 flipped to on_foot!):
-      // Track raw `s1 === "on_foot"` duration independently of stale `gpsActive`! Once `s1 === "on_foot"` persists
-      // >= 2.0s (ejected / bailed / swam out of wrecked/sinking car), IMMEDIATELY drop out of `evade_police_drive`
-      // into `evade_police_sprint` (or `swim_to_shore_sf` if in water) instead of pressing R2 on foot for 40s!
-      if (s1 === "on_foot") {
+      // Pit Stop 52 (#694) + Pit Stop 72 (#798 Epoch 72 c03 t=20..38s `egoCarVisible=True(0.76)` smoking SUV shootout!):
+      // Stage-5.3 Ego Vehicle Cross-Modal Latch inside evade_police_sf: when `obs.traffic.egoCarVisible === true &&
+      // egoCarCoverage >= 0.25` (chase-cam proves we are STILL seated in our smoking SUV!), NEVER drop to `evade_police_sprint`
+      // on gunfire/smoke `s1="on_foot"` flickers! Only eject to sprint when NOT in-vehicle AND `!egoCarCrossModalEv` for >= 2.0s!
+      const egoCarCrossModalEv = Boolean(
+        obs.traffic && typeof obs.traffic === "object" &&
+        obs.traffic.egoCarVisible === true &&
+        (Number(obs.traffic.egoCarCoverage) || 0) >= 0.25 &&
+        everInVehicle &&
+        s1 !== "menu" && s1 !== "map" && s1 !== "in_water"
+      );
+      if (s1 === "on_foot" && !egoCarCrossModalEv) {
         rawOnFootStreakSec += dt;
-      } else if (s1 === "in_vehicle") {
+      } else if (s1 === "in_vehicle" || egoCarCrossModalEv) {
         rawOnFootStreakSec = 0;
       }
       const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= 2.0;
       const gpsActive = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
-      const inVehFrame = s1 === "in_vehicle" || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
+      const inVehFrame = s1 === "in_vehicle" || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;
         nonVehicleSec = 0;
@@ -1066,15 +1073,13 @@
           r2 = Math.max(r2, 0.48);
         }
 
-        // Pit Stop 71 (#794 Fix #2 — Unconditional Stage-5.4 `minimapDiff < 1.2` Stuck Recovery inside evade_police_drive):
-        // Works regardless of whether `r2` OR `l2` was commanded!
-        //   - After >= 3.2s with `minimapDiff < 1.2`:
-        //     * If previous command had `l2 > 0.05` (reverse-pinned like c08!) -> surge FORWARD (`r2=0.75, l2=0`) for 2.2s!
-        //     * Else (nose-pinned like c02!) -> REVERSE (`l2=0.72, r2=0`, counter-steer) for 2.2s!
-        //   - After 2 failed cycles (`>= 9.5s` continuous `mm < 1.2`) -> K6-clean △ `pos:abandon_stubborn_car_exit`!
+        // Pit Stop 71 + Pit Stop 72 (#798 Fix #2 — Faster Smoking/Boxed-In Car Bailout):
+        // Under 1★/2★ fire (`evade_police_drive`), Stage-5.4 `minimapDiff < 1.2` triggers faster 1.8s reverse/surge
+        // at `2.4s`, and after 2 failed cycles (`>= 5.5s` continuous `mm < 1.2`) immediately bails out via K6-clean △
+        // (`pos:abandon_stubborn_car_exit`) so Jason NEVER sits in a disabled smoking SUV getting shot!
         if (hasMmEvPre && mmEvPre < 1.2) {
           evadeMmWedgedSec += dt;
-          const mmNeedAbandon = (evadeMmCycles >= 2 && evadeMmTotalStallSec >= 9.5) || (evadeMmCycles >= 2 && (evadeMmWedgedSec + 1e-6) >= 3.2);
+          const mmNeedAbandon = (evadeMmCycles >= 2 && evadeMmTotalStallSec >= 5.5) || (evadeMmCycles >= 2 && (evadeMmWedgedSec + 1e-6) >= 2.4);
           if (mmNeedAbandon) {
             evadeMmWedgedSec = 0;
             evadeMmTotalStallSec = 0;
@@ -1104,13 +1109,13 @@
               elapsed: elapsed,
             };
           }
-          if ((evadeMmWedgedSec + 1e-6) >= 3.2) {
+          if ((evadeMmWedgedSec + 1e-6) >= 2.4) {
             evadeMmWedgedSec = 0;
             evadeMmCycles++;
             const doFwdSurgeMm = evadePrevWasBrake || l2 > 0.05 || (evadeMmCycles % 2 === 0);
             if (doFwdSurgeMm) {
               evadeMmSurgeSteer = clamp(target.xStar * p.steerGain, -p.maxSteer, p.maxSteer);
-              evadeMmSurgeLeftSec = Math.max(0, 2.2 - dt);
+              evadeMmSurgeLeftSec = Math.max(0, 1.8 - dt);
               evadePrevWasBrake = false;
               yield {
                 lx: evadeMmSurgeSteer,
@@ -1131,7 +1136,7 @@
                 ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
                 : (uL < uR ? -0.80 : 0.80);
               reverseL2Mag = 0.72;
-              reverseLeftSec = Math.max(0, 2.2 - dt);
+              reverseLeftSec = Math.max(0, 1.8 - dt);
               evadePrevWasBrake = true;
               yield {
                 lx: reverseSteer,

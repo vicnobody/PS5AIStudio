@@ -1312,24 +1312,22 @@
     if (!obs || !obs.minimapGeo || typeof obs.minimapGeo !== "object") return null;
     const g = obs.minimapGeo;
     const landConf = clamp(Number(g.landConf) || 0.0, 0.0, 1.0);
-    if (landConf < 0.35) return null;
+    if (landConf < 0.30) return null;
     const waterAhead = clamp(Number(g.waterAhead) || 0.0, 0.0, 1.0);
     const waterLeft = clamp(Number(g.waterLeft) || 0.0, 0.0, 1.0);
     const waterRight = clamp(Number(g.waterRight) || 0.0, 0.0, 1.0);
     const roadAhead = clamp(Number(g.roadAhead) || 0.0, 0.0, 1.0);
     const landBearing = clamp(Number(g.landBearing) || 0.0, -1.0, 1.0);
-    const cliffActive = waterAhead >= 0.30;
-    const safeTurn = Math.abs(landBearing) >= 0.22
+    const cliffActive = waterAhead >= 0.32;
+    const safeTurn = Math.abs(landBearing) >= 0.15
       ? landBearing
       : (waterRight >= waterLeft ? -0.82 : 0.82);
     const safeSign = safeTurn >= 0 ? 1.0 : -1.0;
-    // Pit Stop 70 (#791 Epoch 70 c03 harbor pier walk-off `ly=-0.25` smoking gun!):
-    // When `waterAhead >= 0.45`: NEVER command negative `ly` (forward on DualSense)!
-    //   - `waterAhead >= 0.65`: actively step BACKWARD (`ly = +0.45`) + pivot along `landBearing` (`lx=sign*0.85, rx=sign*0.42`)!
-    //   - `0.45 <= waterAhead < 0.65`: pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
-    //   - `0.30 <= waterAhead < 0.45`: gentle lateral veer (`ly = -0.45`)!
-    const cliffLy = waterAhead >= 0.65 ? 0.45 : (waterAhead >= 0.45 ? 0.0 : -0.45);
-    const cliffLx = waterAhead >= 0.45 ? clamp(safeSign * 0.85, -0.85, 0.85) : clamp(safeTurn * 0.90, -0.85, 0.85);
+    // Pit Stop 70 + Pit Stop 72 (#798): Zero-Forward-On-Cliff Water Shield!
+    //   - `waterAhead >= 0.50`: actively step BACKWARD (`ly = +0.50`) + pivot along `landBearing`!
+    //   - `0.32 <= waterAhead < 0.50`: pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
+    const cliffLy = waterAhead >= 0.50 ? 0.50 : (waterAhead >= 0.32 ? 0.0 : -0.45);
+    const cliffLx = waterAhead >= 0.32 ? clamp(safeSign * 0.85, -0.85, 0.85) : clamp(safeTurn * 0.90, -0.85, 0.85);
     const cliffRx = clamp(safeSign * 0.42, -0.42, 0.42);
     return {
       waterAhead: waterAhead,
@@ -1339,7 +1337,7 @@
       landBearing: landBearing,
       landConf: landConf,
       cliffActive: cliffActive,
-      hardCliff: waterAhead >= 0.45,
+      hardCliff: waterAhead >= 0.32,
       safeTurn: clamp(safeTurn, -1.0, 1.0),
       safeSign: safeSign,
       cliffLx: cliffLx,

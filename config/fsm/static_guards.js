@@ -493,6 +493,54 @@
     return res;
   }
 
+  // Pit Stop 72 (#798 Epoch 72 c03 riverfront promenade plunge):
+  // UNIVERSAL Single-Point On-Foot Water-Cliff Interceptor running inside checkStaticGuards on EVERY on_foot tick!
+  // Protects ALL skills (lock_and_approach, steal_and_sell_car, evade_police_sprint, relevel_horizon_jog, etc.)
+  // without per-tag opt-ins, strictly preserving K6 on_foot limits (lx in [-0.85,0.85], ly in [0,+0.50], rx in [-0.42,0.42], buttons=[]).
+  function applyUniversalOnFootWaterCliffGuard(obs, action, stage) {
+    if (stage !== "on_foot" || !action || typeof action !== "object" || action.allowUnmaskedNegSample === true) return;
+    const s1 = String((obs && (obs.s1 || obs.s1State)) || "unknown");
+    if (s1 === "in_water" || s1 === "menu" || s1 === "map") return;
+    const rawTag = action.tag ? String(action.tag).toLowerCase() : "";
+    if (rawTag.indexOf("swim_to_shore") >= 0) return;
+    const g = obs && obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
+    if (!g) return;
+    const landConf = Number(g.landConf);
+    if (!Number.isFinite(landConf) || landConf < 0.30) return;
+    const wA = Number(g.waterAhead) || 0.0;
+    const wL = Number(g.waterLeft) || 0.0;
+    const wR = Number(g.waterRight) || 0.0;
+    const lB = Number.isFinite(Number(g.landBearing)) ? Number(g.landBearing) : 0.0;
+    const safeSign = Math.abs(lB) >= 0.15 ? (lB >= 0 ? 1.0 : -1.0) : (wR >= wL ? -1.0 : 1.0);
+
+    // 1) Forward Water Cliff (`waterAhead >= 0.32`): NEVER emit `ly < 0`!
+    //    `waterAhead >= 0.50` -> actively step BACKWARD (`ly = +0.50`) + pivot along `landBearing`!
+    //    `0.32 <= waterAhead < 0.50` -> pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
+    if (wA >= 0.32) {
+      action.lx = safeSign * 0.85;
+      action.ly = wA >= 0.50 ? 0.50 : Math.max(0.0, Number(action.ly) || 0.0);
+      action.rx = safeSign * 0.42;
+      action.buttons = [];
+      return;
+    }
+
+    // 2) Side Water Bank Guard (`waterRight >= 0.40 && lx > 0.15` OR `waterLeft >= 0.40 && lx < -0.15`):
+    //    Blocks walking diagonally sideways off a riverfront promenade into the river (e72 c03 t=71s/73.5s)!
+    const curLx = Number(action.lx) || 0.0;
+    const curLy = Number(action.ly) || 0.0;
+    if (wR >= 0.40 && curLx > 0.15) {
+      action.lx = -0.65;
+      action.ly = wR >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
+      action.rx = -0.35;
+      action.buttons = [];
+    } else if (wL >= 0.40 && curLx < -0.15) {
+      action.lx = 0.65;
+      action.ly = wL >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
+      action.rx = 0.35;
+      action.buttons = [];
+    }
+  }
+
   function checkStaticGuards(obs, action) {
     const safeObs = obs && typeof obs === "object" ? obs : {};
     const dt = Number(safeObs.dt) > 0 ? Number(safeObs.dt) : 1 / 60;
@@ -505,6 +553,9 @@
 
     // K6: Per-Stage Hard Action Mask（60Hz 每幀在 DualSense 輸出前強制套用；支援即時 Web UI stageMasks 覆寫）
     const maskRes = applyStageActionMask(safeObs, action);
+
+    // Universal Single-Point On-Foot Water-Cliff Interceptor (Pit Stop 72)
+    applyUniversalOnFootWaterCliffGuard(safeObs, action, maskRes.stage);
 
     // Live Web-Editable Custom Conditions（60Hz 每幀依 stage 評估）
     const customRes = evaluateCustomConditions(safeObs, action, maskRes.stage, preMaskButtons);

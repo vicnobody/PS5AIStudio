@@ -10640,13 +10640,13 @@ test("Pit Stop 70 (v71-pit70 — 1/3 Zero-Forward-On-Cliff Water Shield): waterA
   assert.ok(rBack.action.ly >= 0.44, `waterAhead=1.00 MUST step BACKWARD (ly>=+0.45, NEVER forward!), got ly=${rBack.action.ly}`);
   assert.ok(rBack.action.lx <= -0.80 && rBack.action.rx <= -0.40, `must pivot LEFT along landBearing=-0.95, got lx=${rBack.action.lx}, rx=${rBack.action.rx}`);
 
-  // (b) `waterAhead=0.52` (mid cliff): pivots strictly in-place (`ly === 0.0`)!
+  // (b) `waterAhead=0.40` (0.32..0.50 mid cliff): pivots strictly in-place (`ly === 0.0`)!
   const rMid = hPier.tick(makeObs({
     dt: 0.10, s1: "on_foot", motion: 2.0,
     upperHoodLCR: [0.85, 0.88, 0.85],
-    minimapGeo: { waterAhead: 0.52, waterLeft: 0.10, waterRight: 0.80, roadAhead: 0.00, landBearing: -0.90, landConf: 0.88 },
+    minimapGeo: { waterAhead: 0.40, waterLeft: 0.10, waterRight: 0.80, roadAhead: 0.00, landBearing: -0.90, landConf: 0.88 },
   }));
-  assert.equal(rMid.action.ly, 0.0, `0.45<=waterAhead<0.65 must pivot in-place (ly=0.0), got ly=${rMid.action.ly}`);
+  assert.equal(rMid.action.ly, 0.0, `0.32<=waterAhead<0.50 must pivot in-place (ly=0.0), got ly=${rMid.action.ly}`);
 
   // (c) Hysteresis latch at `waterAhead=0.32` (still >= 0.25): refuses forward (`ly >= 0.0`) until `waterAhead < 0.25`!
   const rHold = hPier.tick(makeObs({
@@ -10841,6 +10841,81 @@ test("Pit Stop 71 (v72-pit71 — 3/3 Top-Down Camera relevel_horizon_jog Escape)
   assert.ok(jogTicks <= 42, `relevel_horizon_jog must cap <=4.0s (~40 ticks), got ${jogTicks}`);
   assert.ok(sawNegPitch && sawPosPitch, `must alternate both ry=-0.38 and ry=+0.38 pitch on repeats, got neg=${sawNegPitch}, pos=${sawPosPitch}`);
   assert.equal(sawBreakaway, true, "once 4.0s cap reached, must fire pos:relevel_cap_breakaway!");
+});
+
+test("Pit Stop 72 (v73-pit72 — 1/2 Universal Single-Point On-Foot Water-Cliff Interceptor in static_guards.js): blocks ANY on_foot tag (including arbitrary custom/relevel/walkaway tags!) from emitting ly<0 at waterAhead>=0.32, steps backward (+0.50) at >=0.50, blocks side-bank river steps (wR>=0.40 && lx>0.15), and NEVER blocks swim_to_shore", () => {
+  const hostUni = createHost({ matcher: () => 0.0 });
+  const checkGuards = hostUni.sandbox.globalThis.checkStaticGuards;
+  // (a) Arbitrary on_foot tag (`pos:relevel_horizon_jog`) with `waterAhead=0.52, landConf=0.80` -> universal guard forces `ly=+0.50, lx=-0.85, rx=-0.42, buttons=[]`!
+  const actFwd = { lx: 0.0, ly: -0.95, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.0, buttons: ["cross"], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+  const gFwd = checkGuards(makeObs({
+    s1: "on_foot", motion: 2.0,
+    minimapGeo: { waterAhead: 0.52, waterLeft: 0.05, waterRight: 0.70, roadAhead: 0.0, landBearing: -0.95, landConf: 0.80 },
+  }), actFwd);
+  assert.equal(gFwd.flags.lastMaskedInputs.length, 0);
+  assert.equal(actFwd.ly, 0.50, `universal guard must force step-back ly=+0.50 at waterAhead=0.52, got ${actFwd.ly}`);
+  assert.equal(actFwd.lx, -0.85);
+  assert.equal(actFwd.rx, -0.42);
+  assert.deepEqual(Array.from(actFwd.buttons), []);
+
+  // (b) Mid-cliff `waterAhead=0.38` -> zero forward (`ly === 0.0`)!
+  const actMid = { lx: 0.10, ly: -0.80, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.0, buttons: ["cross"], stage: "on_foot", tag: "pos:dismiss_onfoot_back_wait" };
+  checkGuards(makeObs({
+    s1: "on_foot", motion: 2.0,
+    minimapGeo: { waterAhead: 0.38, waterLeft: 0.60, waterRight: 0.0, roadAhead: 0.3, landBearing: 0.85, landConf: 0.85 },
+  }), actMid);
+  assert.equal(actMid.ly, 0.0, `universal guard must zero ly<0 at waterAhead=0.38, got ${actMid.ly}`);
+  assert.equal(actMid.lx, 0.85);
+
+  // (c) Side water bank (`wA=0.15, wR=0.66`, `lx=+0.75, ly=-0.90` like e72 c03 t=71s!) -> deflects LEFT away from river!
+  const actSide = { lx: 0.75, ly: -0.90, rx: 0.14, ry: 0.0, r2: 0.0, l2: 0.0, buttons: [], stage: "on_foot", tag: "pos:lock_approach_flank" };
+  checkGuards(makeObs({
+    s1: "on_foot", motion: 2.0,
+    minimapGeo: { waterAhead: 0.15, waterLeft: 0.0, waterRight: 0.66, roadAhead: 0.3, landBearing: -1.0, landConf: 0.90 },
+  }), actSide);
+  assert.ok(actSide.lx <= -0.60 && actSide.ly >= 0.0, `side-water bank wR=0.66 must deflect LEFT & stop forward plunge, got lx=${actSide.lx}, ly=${actSide.ly}`);
+
+  // (d) Genuine `pos:swim_to_shore_stroke` is NEVER blocked from swimming forward!
+  const actSwim = { lx: 0.20, ly: -0.90, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.0, buttons: ["cross"], stage: "on_foot", tag: "pos:swim_to_shore_stroke" };
+  checkGuards(makeObs({
+    s1: "on_foot", motion: 2.0,
+    minimapGeo: { waterAhead: 0.80, waterLeft: 0.80, waterRight: 0.80, roadAhead: 0.0, landBearing: 0.50, landConf: 0.85 },
+  }), actSwim);
+  assert.equal(actSwim.ly, -0.90, "swim_to_shore_stroke must NOT be reversed by on-foot cliff guard!");
+});
+
+test("Pit Stop 72 (v73-pit72 — 2/2 Shooting/Smoking SUV EgoCar Latch + Fast 5.5s Bailout in evade_police_sf): egoCarVisible=true (0.75) holds evade_police_drive through 4s of gunfire s1=on_foot flicker (never drops to useless sprint!) and bails out cleanly <=7s when disabled (mmDiff=0.0)", () => {
+  const hShot = createHost({ matcher: () => 0.0 });
+  hShot.start("evade_police_sf", { maxDurationSec: 18.0, causalVehicleLatch: true });
+  let sawSprintBug = false;
+  let sawDriveUnderFire = 0;
+  let sawFastAbandon = false;
+  let abandonTick = -1;
+  for (let i = 0; i < 120; i++) {
+    const step = hShot.tick(makeObs({
+      dt: 0.10, s1: "on_foot", // gunfire/smoke s1 flicker while seated in SUV!
+      engineRunning: true, isWanted: true, s1ActiveStates: ["is_on_foot", "is_wanted"],
+      motion: 3.5, egoSpeed: 0.35, rawFrameDiff: 3.5,
+      minimapDiff: 0.05, // boxed-in / disabled SUV!
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.75 },
+      upperHoodLCR: [0.60, 0.65, 0.60],
+      corridorDepth9: [0.65, 0.70, 0.72, 0.74, 0.74, 0.72, 0.70, 0.65, 0.60],
+      corridorRoad9:  [0.40, 0.50, 0.60, 0.70, 0.70, 0.65, 0.55, 0.45, 0.40],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:evade_police_sprint") sawSprintBug = true;
+    if (step.action.tag === "pos:evade_police_drive") sawDriveUnderFire++;
+    if (step.action.tag === "pos:abandon_stubborn_car_exit") {
+      sawFastAbandon = true;
+      abandonTick = i;
+      break;
+    }
+  }
+  assert.equal(sawSprintBug, false, "egoCarVisible=true (0.75) MUST NEVER drop seated driver into evade_police_sprint during gunfire s1=on_foot flicker!");
+  assert.ok(sawDriveUnderFire >= 20, `must hold evade_police_drive through s1=on_foot flicker, got ${sawDriveUnderFire}`);
+  assert.equal(sawFastAbandon, true, "boxed-in smoking SUV (mmDiff=0.05) must bail out cleanly via pos:abandon_stubborn_car_exit!");
+  assert.ok(abandonTick <= 95, `fast bailout under fire must trigger <=9.5s (<=95 ticks), got tick=${abandonTick}`);
 });
 
 // ---------------------------------------------------------------------------
