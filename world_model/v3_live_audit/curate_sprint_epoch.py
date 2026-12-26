@@ -1231,10 +1231,49 @@ def write_frame_aligned_actions_jsonl(
                     rec["appliedAction"] = sanitize_json_obj(row["appliedAction"])
                 elif isinstance(row.get("fsmAction"), dict):
                     rec["appliedAction"] = sanitize_json_obj(row["fsmAction"])
+                if isinstance(row.get("fsmAction"), dict):
+                    rec["fsmAction"] = sanitize_json_obj(row["fsmAction"])
                 if isinstance(row.get("mlAct"), dict):
                     rec["mlAct"] = sanitize_json_obj(row["mlAct"])
                 if isinstance(row.get("upperHoodLCR"), list):
                     rec["upperHoodLCR"] = sanitize_json_obj(row["upperHoodLCR"])
+                # Stage-4 full per-frame telemetry passthrough (zero data loss for V4.0 training & HD diagnostic overlays)
+                for _s4_key in (
+                    "actConf",
+                    "rawActConf",
+                    "oodConf",
+                    "fsmActive",
+                    "fsmDryRun",
+                    "egoSpeed",
+                    "closingRateC",
+                    "depthCue6",
+                    "corridorDepth9",
+                    "corridorRoad9",
+                    "roadSeg9",
+                    "poleProx9",
+                    "pillarCenterProx",
+                    "minimapGpsConf",
+                    "minimapNavSteer",
+                    "minimapNearSteer",
+                    "minimapFarSteer",
+                    "minimapTurnAhead",
+                    "minimapDiff",
+                    "stuckProb",
+                    "visionStuckProb",
+                    "flowMagMean",
+                    "qteCls",
+                    "qteProb",
+                    "roadFrac",
+                    "vehFrac",
+                    "waterFrac",
+                    "lane",
+                    "traffic",
+                    "route",
+                ):
+                    if _s4_key in row:
+                        rec[_s4_key] = sanitize_json_obj(row[_s4_key])
+                    elif _s4_key in obs_sub:
+                        rec[_s4_key] = sanitize_json_obj(obs_sub[_s4_key])
             f.write(json.dumps(sanitize_json_obj(rec), ensure_ascii=False, allow_nan=False) + "\n")
             written += 1
     os.replace(tmp_path, out_jsonl)
@@ -2857,6 +2896,7 @@ def main() -> int:
     ap.add_argument("--keep-local-epochs", type=int, default=DEFAULT_KEEP_LOCAL_EPOCHS, help="Keep local MP4s for latest N uploaded epochs (default 2)")
     ap.add_argument("--epoch-chart-png", type=pathlib.Path, default=None, help="Explicit epoch chart PNG to upload")
     ap.add_argument("--epoch-charts-dir", type=pathlib.Path, default=DEFAULT_EPOCH_CHARTS_DIR)
+    ap.add_argument("--insights", type=str, default=None, help="Pipe-separated Traditional Chinese insight bullets for scoreboard (e.g. '重點1|重點2|重點3')")
     args = ap.parse_args()
 
     if args.self_test:
@@ -2916,6 +2956,25 @@ def main() -> int:
         epoch_charts_dir=args.epoch_charts_dir,
         scoreboard_report_out=args.scoreboard_report_out,
     )
+    if args.insights and not args.dry_run:
+        ins_list = [s.strip() for s in args.insights.split("|") if s.strip()][:3]
+        if ins_list:
+            m_path = args.dataset_root / "sprint_dataset_manifest.json"
+            if m_path.exists():
+                m_doc = json.loads(m_path.read_text(encoding="utf-8"))
+                ep_key = f"epoch_{args.epoch:02d}"
+                if isinstance(m_doc.get("epochs"), dict) and ep_key in m_doc["epochs"]:
+                    m_doc["epochs"][ep_key]["insights"] = ins_list
+                    atomic_write_json(m_path, m_doc)
+            hist_path = args.dataset_root.parent / "epoch_scoreboard_history.json"
+            if hist_path.exists():
+                h_doc = json.loads(hist_path.read_text(encoding="utf-8"))
+                if isinstance(h_doc, list):
+                    for h_ep in h_doc:
+                        if isinstance(h_ep, dict) and int(h_ep.get("epochId") or 0) == args.epoch:
+                            h_ep["insights"] = ins_list
+                    atomic_write_json(hist_path, h_doc)
+            res["insights"] = ins_list
     print(json.dumps(res, indent=2, ensure_ascii=False, allow_nan=False))
     return 0
 

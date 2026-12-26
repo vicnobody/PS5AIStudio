@@ -7491,11 +7491,11 @@ test("Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp 90-deg Mint
   assert.ok(Math.abs(stFast.action.l2 - 0.28) < 1e-6, `sharp 90-deg turn at egoSpeed=0.42 must trail-brake l2=0.28, got ${stFast.action.l2}`);
   assert.ok(stFast.action.lx > 0.15, `must keep steering into right turn during trail-brake, got lx=${stFast.action.lx}`);
 
-  // (b) Mid-speed cornering (egoSpeed=0.30) -> Pit Stop 32 tighter apex grip (r2<=0.28, light trail-brake l2=0.25)
+  // (b) Mid-speed cornering (egoSpeed=0.30) -> Pit Stop 59 strict r2/l2 mutual exclusion (r2<=0.28, l2===0 — NEVER brake+gas together!)
   const stMid = host.tick(sharpRightObs(0.30, 3.2));
   assert.equal(stMid.flags.lastMaskedInputs.length, 0);
-  assert.ok(Math.abs(stMid.action.l2 - 0.25) < 1e-6, `mid-speed sharp turn must apply light trail-brake l2=0.25, got ${stMid.action.l2}`);
-  assert.ok(stMid.action.r2 > 0.0 && stMid.action.r2 <= 0.28 + 1e-6, `mid-speed sharp turn must cap r2<=0.28, got ${stMid.action.r2}`);
+  assert.equal(stMid.action.l2, 0.0, `mid-speed sharp turn must NEVER simultaneously apply brake & gas (Pit 59 mutual exclusion), got l2=${stMid.action.l2}`);
+  assert.ok(stMid.action.r2 > 0.0 && stMid.action.r2 <= 0.28 + 1e-6, `mid-speed sharp turn must cap r2<=0.28, got r2=${stMid.action.r2}`);
 
   // (c) Low-speed exit (egoSpeed=0.14) -> normal drive throttle (> 0.34, l2=0) so ego-stuck & exit accel stay intact
   const stSlow = host.tick(sharpRightObs(0.14, 1.8));
@@ -8082,7 +8082,7 @@ test("Pit Stop 32 (#595 c02/c05 0.15-0.18mi Pay 'n' Spray): (a) Urgent 90-deg Mi
   assert.equal(stTurn.action.tag, "pos:corridor_sf_drive");
   assert.ok(stTurn.action.lx <= -0.25, `urgent Pay 'n' Spray left turn (navSteer=-0.52) must overpower straight avenue (lx <= -0.25), got lx=${stTurn.action.lx}`);
   assert.ok(stTurn.action.r2 <= 0.28 + 1e-6, `urgent sharp turn at egoSpeed=0.28 must cap r2 <= 0.28, got r2=${stTurn.action.r2}`);
-  assert.ok(Math.abs(stTurn.action.l2 - 0.25) < 1e-6, `urgent sharp turn at egoSpeed=0.28 must trail-brake l2=0.25, got l2=${stTurn.action.l2}`);
+  assert.equal(stTurn.action.l2, 0.0, `urgent sharp turn at egoSpeed=0.28 must obey Pit 59 r2/l2 mutual exclusion (l2=0), got l2=${stTurn.action.l2}`);
 
   // (b) Right after Pay 'n' Spray Map close (hadActiveGps=true), 15Hz transient Map `關閉選單 ○` false matches
   //     during the first 3.0s (or brief 2-tick 0.13s blips) MUST NOT fire pos:dismiss_smartphone!
@@ -9742,6 +9742,393 @@ test("Pit Stop 56 (#712 HD Diagnostic f2257 GPS-Aligned 1★ Evasion & c06 Metro
   }
   assert.equal(sawAirStealTri, false, "zero-vehicle brick plaza must NEVER call steal_hold_tri air-steal!");
   assert.ok(sawPlazaEscape, "zero-vehicle brick-tile plaza must immediately fire K6-clean pos:phantom_steal_road_escape sprint!");
+});
+
+test("Pit Stop 57 (#717 Stage-4 c04 Clinkers alley ramming & c08 turquoise mural false swim): (a) rawNeuralRiskProb>=0.62 && minimapDiff<3.0 while s1=on_foot+gps=1.0 damps r2<=0.22 and fires pos:ego_stuck_rev at 2.0s, (b) waterFrac<0.02 && s1!==in_water vetoes non-CV is_in_water & sub-0.74 graffiti mural CV hits while preserving genuine >=0.74 潛水 R1", () => {
+  // (a) Exact c04 f=1045..1170 Clinkers dead-end alley (`s1=on_foot`, `gps=1.0`, `rsk=0.69`, `ego=0.46`, `mmDiff=1.3`, `uH=[0.62,0.75,0.16]`):
+  const hostAlley = createHost({ matcher: () => 0.0 });
+  hostAlley.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  let dampedOk = false;
+  let revTickAlley = -1;
+  for (let i = 0; i < 30; i++) {
+    const step = hostAlley.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.46,
+      motion: 1.5,
+      rawFrameDiff: 0.45,
+      rawNeuralRiskProb: 0.69,
+      minimapDiff: 1.3,
+      minimapGpsConf: 1.0,
+      minimapNearSteer: 1.0,
+      minimapNavSteer: 1.0,
+      minimapFarSteer: 1.0,
+      minimapTurnAhead: 1.0,
+      roadFrac: 0.12,
+      vehFrac: 0.13,
+      lowerCenterVehFrac: 0.12,
+      upperHoodLCR: [0.62, 0.75, 0.16],
+      corridorDepth9: [0.62, 0.64, 0.68, 0.72, 0.75, 0.60, 0.35, 0.20, 0.16],
+      corridorRoad9:  [0.10, 0.12, 0.14, 0.12, 0.11, 0.08, 0.04, 0.02, 0.01],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (i < 18 && step.action.tag === "pos:corridor_sf_drive" && step.action.r2 <= 0.22 + 1e-6) {
+      dampedOk = true;
+    }
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      assert.equal(step.action.r2, 0);
+      assert.ok(step.action.l2 >= 0.85);
+      revTickAlley = i;
+      break;
+    }
+  }
+  assert.ok(dampedOk, "high-risk alley ramming (rsk>=0.62, mmDiff<3.0) must immediately damp forward r2<=0.22!");
+  assert.ok(revTickAlley >= 18 && revTickAlley <= 22, `must fire pos:ego_stuck_rev at ~2.0s instead of ramming alley wall for 10s, got tick=${revTickAlley}`);
+
+  // (b) Turquoise graffiti mural (`waterFrac=0.00`, `s1=on_foot`): vetoes non-CV `is_in_water` AND sub-0.74 dark CV hit (`0.70`),
+  //     while genuine `潛水 R1` (`0.82 >= 0.74`) still triggers immediately!
+  const muralWeakCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_dark_v1" ? 0.70 : 0.03);
+  const hostMural = createHost({ matcher: muralWeakCv });
+  const S = hostMural.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  assert.equal(
+    S.isInWaterNow(makeObs({ s1: "on_foot", s1ActiveStates: ["is_in_water"], waterFrac: 0.0, roadFrac: 0.01, vehFrac: 0.0 }), { cv: { match: muralWeakCv } }),
+    false,
+    "waterFrac=0.00 && s1=on_foot must veto non-CV is_in_water & sub-0.74 graffiti mural CV false hits!"
+  );
+  const realDiveCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_dark_v1" ? 0.82 : 0.03);
+  assert.equal(
+    S.isInWaterNow(makeObs({ s1: "on_foot", waterFrac: 0.0, roadFrac: 0.01, vehFrac: 0.0 }), { cv: { match: realDiveCv } }),
+    true,
+    "genuine 潛水 R1 (>=0.74) must still trigger even if murky water reads waterFrac=0.00!"
+  );
+});
+
+test("Pit Stop 58 (#721 Epoch 58 c04/c06/c07 24/7 convenience store candy-rack lockpick & indoor back-room trap): (a) steal_car HARD VETOES entering lockpick/tri when s1==='indoors' OR (roadFrac<0.02 && vehFrac<0.02), (b) steal_and_sell_car taps K6-clean circle (3s cooldown) to exit store shelf `返回 ◯` and navigates deepest corridorDepth9 until outdoors (roadFrac>=0.05) with ZERO steal/lockpick calls", () => {
+  // (a) Direct steal_car veto on `s1 === "indoors"` AND on `roadFrac=0.005, vehFrac=0.004, qteCls=1` (store shelf prompt!)
+  const hostInd1 = createHost({ matcher: () => 0.0 });
+  hostInd1.start("steal_car", {});
+  const rInd1 = hostInd1.tick(makeObs({ dt: 0.10, s1: "indoors", qteCls: 1, roadFrac: 0.0, vehFrac: 0.0 }));
+  assert.equal(rInd1.done, true);
+  assert.equal(rInd1.result.ok, false);
+  assert.equal(rInd1.result.reason, "indoor_steal_vetoed");
+
+  const hostInd2 = createHost({ matcher: () => 0.0 });
+  hostInd2.start("steal_car", {});
+  const rInd2 = hostInd2.tick(makeObs({ dt: 0.10, s1: "on_foot", qteCls: 1, roadFrac: 0.005, vehFrac: 0.004 }));
+  assert.equal(rInd2.done, true);
+  assert.equal(rInd2.result.ok, false);
+  assert.equal(rInd2.result.reason, "zero_road_veh_steal_vetoed");
+
+  // (b) steal_and_sell_car in 24/7 store candy-rack (`roadFrac=0.002, vehFrac=0.003, bottomRightPromptBrightFrac=0.05, qteCls=1`):
+  //     taps K6-clean circle (`pos:indoor_store_back_circle`, `stage: "dismiss_phone"`), then walks deepest corridor (`D[7]=0.88` right doorway)
+  //     and exits indoor navigation cleanly once outdoors (`roadFrac=0.25`) with ZERO `steal_hold_tri`/`lockpick_*` ticks!
+  const hostStore = createHost({ matcher: () => 0.0 });
+  hostStore.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false });
+  let sawStoreCircle = false;
+  let circleCount = 0;
+  let prevCircle = false;
+  let sawCorridorExitRight = false;
+  let sawForbiddenStealOrLockpick = false;
+  for (let i = 0; i < 45; i++) {
+    const nowOutdoors = i >= 28;
+    const step = hostStore.tick(makeObs({
+      dt: 0.10,
+      s1: nowOutdoors ? "on_foot" : (i < 15 ? "indoors" : "on_foot"),
+      qteCls: nowOutdoors ? 0 : 1,
+      roadFrac: nowOutdoors ? 0.25 : 0.002,
+      vehFrac: nowOutdoors ? 0.10 : 0.003,
+      lowerCenterVehFrac: 0.0,
+      bottomRightPromptBrightFrac: nowOutdoors ? 0.0 : 0.05,
+      motion: 1.5,
+      upperHoodLCR: [0.40, 0.55, 0.78],
+      corridorDepth9: [0.35, 0.40, 0.45, 0.50, 0.55, 0.65, 0.78, 0.88, 0.72],
+      corridorRoad9:  nowOutdoors ? [0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.4, 0.3, 0.2] : [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `Pit 58 indoor tick ${i} must have 0 K6 masks!`);
+    const tag = String(step.action.tag || "");
+    if (tag.indexOf("lockpick") >= 0 || tag === "steal_hold_tri") sawForbiddenStealOrLockpick = true;
+    const isCirc = tag === "pos:indoor_store_back_circle";
+    if (isCirc && !prevCircle) {
+      sawStoreCircle = true;
+      circleCount++;
+      assert.equal(step.flags.actionMaskStage, "dismiss_phone");
+      assert.deepEqual(Array.from(step.action.buttons), ["circle"]);
+    }
+    prevCircle = isCirc;
+    if (tag === "pos:indoor_exit_corridor_walk" && step.action.lx > 0.30) {
+      sawCorridorExitRight = true;
+    }
+    if (nowOutdoors && tag.indexOf("indoor_") < 0 && sawCorridorExitRight) break;
+  }
+  assert.equal(sawForbiddenStealOrLockpick, false, "indoor store/candy rack must NEVER enter steal_hold_tri or lockpick!");
+  assert.ok(sawStoreCircle && circleCount === 1, `must tap K6-clean circle once with 3s cooldown, got count=${circleCount}`);
+  assert.ok(sawCorridorExitRight, "must navigate deepest corridorDepth9 bin right (D[7]=0.88) toward store exit!");
+});
+
+test("Pit Stop 59 (#724 Epoch 59 c07/c08 0.14mi G-Wagon pole deadlock): (a) s1=on_foot + vehFrac=0 + gps=1.0 behind streetlight pole NEVER leaks neural_passthrough or r2=0/l2=0 coast, (b) strict r2 vs l2 mutual exclusion (NEVER r2>0.05 && l2>0.05), (c) Stage-3 minimapDiff<1.2 dead-stop triggers 2.2s pos:ego_stuck_rev at 4.5s even when r2===0, followed by clean forward pullout", () => {
+  // (a) + (b) Exact c07/c08 G-Wagon behind streetlight pole (`s1=on_foot`, `vehFrac=0`, `gps=1.0`, `pil=0.88`, `uH=[0.71,0.16,0.66]`):
+  const hostPole = createHost({ matcher: () => 0.0 });
+  hostPole.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let sawPassthroughLeak = false;
+  let sawBothR2L2 = false;
+  let sawActiveReverseOnPole = false;
+  for (let i = 0; i < 65; i++) {
+    const step = hostPole.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.30,
+      motion: 0.05,
+      minimapGpsConf: 1.0,
+      minimapNearSteer: -1.0,
+      minimapNavSteer: -1.0,
+      minimapFarSteer: -1.0,
+      minimapTurnAhead: 1.0,
+      minimapDiff: 0.15,
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      pillarCenterProx: 0.88,
+      poleProx9: [0.10, 0.12, 0.15, 0.40, 0.88, 0.45, 0.18, 0.15, 0.12],
+      upperHoodLCR: [0.71, 0.16, 0.66],
+      corridorDepth9: [0.70, 0.71, 0.72, 0.40, 0.16, 0.42, 0.66, 0.68, 0.67],
+      corridorRoad9:  [0.55, 0.60, 0.55, 0.25, 0.10, 0.25, 0.50, 0.45, 0.40],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `Pit 59 pole tick ${i} must have 0 K6 masks!`);
+    if (String(step.action.tag || "").indexOf("neural_passthrough") >= 0) sawPassthroughLeak = true;
+    if (step.action.r2 > 0.05 && step.action.l2 > 0.05) sawBothR2L2 = true;
+    if (step.action.l2 >= 0.75 && step.action.r2 === 0) sawActiveReverseOnPole = true;
+  }
+  assert.equal(sawPassthroughLeak, false, "seated G-Wagon with gps=1.0 behind pole must NEVER fall through to neural_passthrough!");
+  assert.equal(sawBothR2L2, false, "driving SF must enforce strict r2 vs l2 mutual exclusion!");
+  assert.ok(sawActiveReverseOnPole, "close center pole pin (uC=0.16, pil=0.88) must actively command reverse (l2>=0.75, r2=0) instead of r2=0/l2=0 coast!");
+
+  // (c) Zero-throttle dead-stop (`r2=0` from high-risk clamp, `mmDiff=0.2 < 1.2`) triggers `pos:ego_stuck_rev` at 4.5s -> `pos:ego_unstuck_pullout`!
+  const hostDead = createHost({ matcher: () => 0.0 });
+  hostDead.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    engineRunning: true,
+    causalVehicleLatch: true,
+    egoUnstuckSec: 2.2,
+  });
+  let deadRevTick = -1;
+  let sawDeadPullout = false;
+  for (let i = 0; i < 90; i++) {
+    const step = hostDead.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp-PhysRisk",
+      egoSpeed: 0.36, // forces risk clamp r2=0 / apex trail-brake r2=0!
+      motion: 4.0,
+      rawFrameDiff: 4.0,
+      rawNeuralRiskProb: 0.58, // < 0.62 alley timer, >= 0.55 so rule_toggles clamps r2=0!
+      minimapDiff: 0.2,
+      minimapGpsConf: 1.0,
+      minimapNearSteer: -0.90,
+      minimapNavSteer: -0.90,
+      upperHoodLCR: [0.75, 0.72, 0.70],
+      corridorDepth9: [0.75, 0.75, 0.75, 0.72, 0.72, 0.72, 0.70, 0.70, 0.70],
+      corridorRoad9:  [0.50, 0.60, 0.65, 0.70, 0.70, 0.65, 0.55, 0.50, 0.40],
+      poleProx9:      [0.10, 0.10, 0.15, 0.15, 0.15, 0.15, 0.20, 0.75, 0.80],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(step.action.r2 > 0.05 && step.action.l2 > 0.05), "must maintain strict r2/l2 mutual exclusion!");
+    if (deadRevTick < 0 && step.action.tag === "pos:ego_stuck_rev") {
+      deadRevTick = i;
+      assert.equal(step.action.r2, 0);
+      assert.ok(step.action.l2 >= 0.85);
+    }
+    if (deadRevTick >= 0 && step.action.tag === "pos:ego_unstuck_pullout") {
+      assert.ok(step.action.r2 >= 0.45 && step.action.l2 === 0);
+      sawDeadPullout = true;
+      break;
+    }
+  }
+  assert.ok(deadRevTick >= 43 && deadRevTick <= 48, `zero-throttle minimapDiff<1.2 dead-stop must fire pos:ego_stuck_rev at ~4.5s, got tick=${deadRevTick}`);
+  assert.ok(sawDeadPullout, "after 2.2s dead-stop reverse, must execute clean forward pos:ego_unstuck_pullout (r2>=0.45, l2=0)!");
+});
+
+test("Stage-5 Chassis (1/4 — obs.lane): (a) yellowConf>=0.45 keeps ego strictly right of yellowLineX, (b) laneConf>=0.45 centers gently on rightLaneX, (c) onSidewalkRisk>=0.55 pulls decisively back to asphalt (r2<=0.38), (d) intentional sharp left GPS turn cleanly crosses yellowLineX", () => {
+  const hostL = createHost({ matcher: () => 0.0 });
+  hostL.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  const baseLaneObs = (overrides) => makeObs(Object.assign({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.26, motion: 4.5,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.85, 0.86, 0.88, 0.88, 0.88, 0.88, 0.86, 0.85, 0.82],
+    corridorRoad9:  [0.75, 0.80, 0.82, 0.85, 0.85, 0.85, 0.82, 0.78, 0.72],
+    poleProx9:      [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.12, 0.15, 0.18],
+  }, overrides));
+
+  // (a) Yellow centerline creeping right (`yellowLineX=+0.05, yellowConf=0.80`): keep right (`lx >= +0.18`)
+  const rYel = hostL.tick(baseLaneObs({
+    lane: { rightLaneX: 0.35, yellowLineX: 0.05, yellowConf: 0.80, laneWidth: 0.45, laneConf: 0.75, onSidewalkRisk: 0.05, gpuMs: 0.22 },
+  }));
+  assert.equal(rYel.flags.lastMaskedInputs.length, 0);
+  assert.ok(rYel.action.lx >= 0.18, `yellowLineX=+0.05 must keep ego strictly right of yellow centerline (lx>=0.18), got lx=${rYel.action.lx}`);
+
+  // (b) Gentle right-lane centering (`rightLaneX=+0.30, laneConf=0.85`, yellow safely on left `-0.45`)
+  const rCen = hostL.tick(baseLaneObs({
+    lane: { rightLaneX: 0.30, yellowLineX: -0.45, yellowConf: 0.80, laneWidth: 0.45, laneConf: 0.85, onSidewalkRisk: 0.05, gpuMs: 0.21 },
+  }));
+  assert.ok(rCen.action.lx > 0.06 && rCen.action.lx <= 0.45, `rightLaneX=+0.30 should gently center right, got lx=${rCen.action.lx}`);
+
+  // (c) Active sidewalk pull-back (`onSidewalkRisk=0.78`, road on left): pulls left (`lx <= -0.35`, `r2 <= 0.38`)
+  const rSw = hostL.tick(baseLaneObs({
+    corridorRoad9: [0.82, 0.80, 0.72, 0.30, 0.18, 0.12, 0.05, 0.02, 0.00],
+    lane: { rightLaneX: -0.45, yellowLineX: -0.90, yellowConf: 0.20, laneWidth: 0.40, laneConf: 0.60, onSidewalkRisk: 0.78, gpuMs: 0.24 },
+  }));
+  assert.ok(rSw.action.lx <= -0.35, `onSidewalkRisk=0.78 must pull decisively left onto asphalt (lx<=-0.35), got lx=${rSw.action.lx}`);
+  assert.ok(rSw.action.r2 <= 0.38 + 1e-6, `onSidewalkRisk=0.78 must cap r2<=0.38, got r2=${rSw.action.r2}`);
+
+  // (d) Intentional sharp left Mint-Cyan GPS turn (`minimapNavSteer=-0.75`): allowed to cross yellowLineX!
+  const rLeft = hostL.tick(baseLaneObs({
+    minimapGpsConf: 0.90, minimapNavSteer: -0.75,
+    lane: { rightLaneX: 0.25, yellowLineX: 0.02, yellowConf: 0.85, laneWidth: 0.45, laneConf: 0.80, onSidewalkRisk: 0.0, gpuMs: 0.20 },
+  }));
+  assert.ok(rLeft.action.lx <= -0.25, `intentional sharp left GPS turn must override yellow keep-right, got lx=${rLeft.action.lx}`);
+});
+
+test("Stage-5 Chassis (2/4 — obs.traffic): (a) leadCar mid-range + open right lane executes smooth +0.32 overtake (r2<=0.48), (b) yellowLineX blocks oncoming left overtake -> smooth ACC speed-matching (r2<=0.36), (c) close-range dist<0.20 brakes at egoSpeed>=0.18 & pure-coasts at egoSpeed<0.18", () => {
+  const hostT = createHost({ matcher: () => 0.0 });
+  hostT.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  const baseT = (overrides) => makeObs(Object.assign({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.28, motion: 5.0,
+    upperHoodLCR: [0.85, 0.70, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.72, 0.70, 0.72, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.75, 0.80, 0.82, 0.85, 0.85, 0.85, 0.82, 0.80, 0.75],
+    poleProx9:      [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.12, 0.15],
+  }, overrides));
+
+  // (a) Smooth right overtake (`openLaneMask: [false, false, true]`, `leadCar.dist=0.34`)
+  const rPass = hostT.tick(baseT({
+    traffic: { vehProx9: [0,0,0,0.4,0.65,0.4,0,0,0], leadCar: { present: true, cx: 0.0, width: 0.20, dist: 0.34, closingRate: 0.14 }, openLaneMask: [false, false, true] },
+  }));
+  assert.equal(rPass.flags.lastMaskedInputs.length, 0);
+  assert.ok(rPass.action.lx >= 0.25, `smooth right overtake must shift right (lx>=0.25), got lx=${rPass.action.lx}`);
+  assert.ok(rPass.action.r2 <= 0.48 + 1e-6 && rPass.action.l2 === 0, `overtake must cap r2<=0.48 with l2=0, got r2=${rPass.action.r2} l2=${rPass.action.l2}`);
+
+  // (b) Left lane open ONLY across double-yellow (`yellowLineX=-0.10, yellowConf=0.80`) -> refuses oncoming pass & uses ACC speed-match!
+  const rAcc = hostT.tick(baseT({
+    lane: { rightLaneX: 0.12, yellowLineX: -0.10, yellowConf: 0.80, laneWidth: 0.42, laneConf: 0.80, onSidewalkRisk: 0.0, gpuMs: 0.21 },
+    traffic: { vehProx9: [0,0,0,0.4,0.65,0.4,0,0,0], leadCar: { present: true, cx: 0.0, width: 0.20, dist: 0.30, closingRate: 0.15 }, openLaneMask: [true, false, false] },
+  }));
+  assert.ok(rAcc.action.lx >= 0.0, `yellow centerline must block oncoming left overtake, got lx=${rAcc.action.lx}`);
+  assert.ok(rAcc.action.r2 <= 0.36 + 1e-6, `ACC speed-matching behind leadCar must cap r2<=0.36, got r2=${rAcc.action.r2}`);
+
+  // (c1) Close-range `dist=0.14 < 0.20` at `egoSpeed=0.30 >= 0.18`: brakes cleanly (`r2=0, l2>=0.22`)
+  const rBrk = hostT.tick(baseT({
+    egoSpeed: 0.30,
+    traffic: { vehProx9: [0,0,0,0.5,0.88,0.5,0,0,0], leadCar: { present: true, cx: 0.0, width: 0.32, dist: 0.14, closingRate: 0.20 }, openLaneMask: [false, false, false] },
+  }));
+  assert.equal(rBrk.action.r2, 0.0);
+  assert.ok(rBrk.action.l2 >= 0.22, `close leadCar (dist=0.14) at egoSpeed=0.30 must brake l2>=0.22, got l2=${rBrk.action.l2}`);
+
+  // (c2) Close-range `dist=0.14 < 0.20` at `egoSpeed=0.12 < 0.18`: pure coast (`r2=0, l2=0`) — NEVER shift into reverse!
+  const rCoast = hostT.tick(baseT({
+    egoSpeed: 0.12,
+    traffic: { vehProx9: [0,0,0,0.5,0.88,0.5,0,0,0], leadCar: { present: true, cx: 0.0, width: 0.32, dist: 0.14, closingRate: 0.05 }, openLaneMask: [false, false, false] },
+  }));
+  assert.equal(rCoast.action.r2, 0.0);
+  assert.equal(rCoast.action.l2, 0.0, `close leadCar at egoSpeed=0.12 < 0.18 must coast l2=0 (anti-reverse-gear guard!), got l2=${rCoast.action.l2}`);
+});
+
+test("Stage-5 Chassis (3/4 — obs.route): (a) 4-point steer4 + turnAheadDeg>=70 early pre-brakes cleanly (r2=0, l2>=0.18), (b) destInMinimap && destDistNorm<0.35 enters precision Pay 'n' Spray garage entry aligning to destBearing at controlled r2<=0.32", () => {
+  const hostR = createHost({ matcher: () => 0.0 });
+  hostR.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  const baseR = (overrides) => makeObs(Object.assign({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.35, motion: 6.0,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.20,
+    upperHoodLCR: [0.85, 0.88, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.88, 0.88, 0.88, 0.88, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.65, 0.72, 0.78, 0.85, 0.85, 0.85, 0.78, 0.72, 0.65],
+  }, overrides));
+
+  // (a) 90° bend ahead (`turnAheadDeg=85`, `steer4=[0.20, 0.45, 0.80, 0.90]`, `egoSpeed=0.35`): early pre-brake (`r2=0, l2>=0.18`)
+  const rPre = hostR.tick(baseR({
+    route: { active: true, steer4: [0.20, 0.45, 0.80, 0.90], turnAheadDeg: 85, destInMinimap: false, destBearing: 0.0, destDistNorm: 1.0 },
+  }));
+  assert.equal(rPre.flags.lastMaskedInputs.length, 0);
+  assert.equal(rPre.action.r2, 0.0, "turnAheadDeg=85 at egoSpeed=0.35 must cut r2=0 during early pre-brake!");
+  assert.ok(rPre.action.l2 >= 0.18, `turnAheadDeg=85 at egoSpeed=0.35 must pre-brake l2>=0.18, got l2=${rPre.action.l2}`);
+  assert.ok(rPre.action.lx > 0.15, `4-point steer4 should begin steering right into upcoming bend, got lx=${rPre.action.lx}`);
+
+  // (a2) Signed negative left 90° bend (`turnAheadDeg=-85`, matching Swift [-180..+180] schema!) also pre-brakes cleanly!
+  const rPreL = hostR.tick(baseR({
+    minimapNavSteer: -0.25,
+    route: { active: true, steer4: [-0.25, -0.50, -0.80, -0.90], turnAheadDeg: -85, destInMinimap: false, destBearing: 0.0, destDistNorm: 1.0 },
+  }));
+  assert.equal(rPreL.action.r2, 0.0, "signed left turnAheadDeg=-85 must also pre-brake r2=0!");
+  assert.ok(rPreL.action.l2 >= 0.18 && rPreL.action.lx < -0.15, `signed left turnAheadDeg=-85 must pre-brake & steer left, got l2=${rPreL.action.l2} lx=${rPreL.action.lx}`);
+
+  // (b) Precision garage entry (`destInMinimap=true, destDistNorm=0.22, destBearing=+0.68`, `egoSpeed=0.20`): aligns right at `r2<=0.32, l2=0`!
+  const rBay = hostR.tick(baseR({
+    egoSpeed: 0.20,
+    minimapNavSteer: 0.10,
+    route: { active: true, steer4: [0.40, 0.60, 0.65, 0.68], turnAheadDeg: 40, destInMinimap: true, destBearing: 0.68, destDistNorm: 0.22 },
+  }));
+  assert.equal(rBay.flags.lastMaskedInputs.length, 0);
+  assert.ok(rBay.action.lx >= 0.35, `precision garage entry (destBearing=+0.68) must align strongly toward bay, got lx=${rBay.action.lx}`);
+  assert.ok(rBay.action.r2 >= 0.22 && rBay.action.r2 <= 0.32 + 1e-6 && rBay.action.l2 === 0, `garage entry must glide at r2 in 0.22..0.32 l2=0, got r2=${rBay.action.r2} l2=${rBay.action.l2}`);
+});
+
+test("Stage-5 Chassis (4/4 — evade_police_drive integration & backward compatibility): (a) evade_police_drive aligns into Pay 'n' Spray bay on destInMinimap && smoothly overtakes leadCar, (b) omitting Stage-5 structs preserves 0 K6 masks & legacy behavior", () => {
+  const hostEv5 = createHost({ matcher: () => 0.0 });
+  hostEv5.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  const rEvBay = hostEv5.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, engineRunning: true,
+    egoSpeed: 0.22, motion: 5.0, minimapGpsConf: 0.88, minimapNearSteer: 0.45,
+    upperHoodLCR: [0.80, 0.78, 0.78],
+    corridorDepth9: [0.85, 0.86, 0.85, 0.80, 0.78, 0.78, 0.78, 0.76, 0.72],
+    corridorRoad9:  [0.75, 0.80, 0.80, 0.78, 0.75, 0.72, 0.70, 0.65, 0.55],
+    route: { active: true, steer4: [0.55, 0.65, 0.70, 0.70], turnAheadDeg: 55, destInMinimap: true, destBearing: 0.70, destDistNorm: 0.20 },
+  }));
+  assert.equal(rEvBay.flags.lastMaskedInputs.length, 0);
+  assert.equal(rEvBay.action.tag, "pos:evade_police_drive");
+  assert.ok(rEvBay.action.lx >= 0.40, `evade_police_drive with destInMinimap must align into garage bay, got lx=${rEvBay.action.lx}`);
+  assert.ok(rEvBay.action.r2 <= 0.32 + 1e-6 && rEvBay.action.l2 === 0, `garage entry inside evade_police_drive must control entry speed r2<=0.32 l2=0, got r2=${rEvBay.action.r2} l2=${rEvBay.action.l2}`);
+
+  // Backward compatibility check when obs.lane/traffic/route are all undefined
+  const C = hostEv5.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  assert.equal(C.hasStage5Chassis(makeObs({ s1: "in_vehicle" })), false, "legacy obs without lane/traffic/route must have hasStage5Chassis===false");
+});
+
+test("v62-stage5 (#735 Epoch 60 c06 276ft corner pole fix): evade_police_drive tapers r2<=0.48 on strong far lookahead (turnAhead>=0.80, |farSteer|>=0.65, egoSpeed>=0.34) EVEN when opposite-sign nearSteer (+0.40) cancels blended gpsSteerEv", () => {
+  const hostCorner = createHost({ matcher: () => 0.0 });
+  hostCorner.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  // Exact c06 f=720 snapshot: nSt=+0.40, fSt=-1.00, tA=1.00, ego=0.43 (previously stayed at r2=0.92!)
+  const rHot = hostCorner.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+    isWanted: true,
+    engineRunning: true,
+    egoSpeed: 0.43,
+    motion: 12.0,
+    minimapGpsConf: 1.0,
+    minimapNearSteer: 0.40,
+    minimapNavSteer: 0.40,
+    minimapFarSteer: -1.0,
+    minimapTurnAhead: 1.0,
+    upperHoodLCR: [0.84, 0.88, 0.86],
+    corridorDepth9: [0.84, 0.86, 0.88, 0.88, 0.88, 0.88, 0.86, 0.86, 0.84],
+    corridorRoad9:  [0.70, 0.78, 0.82, 0.85, 0.85, 0.82, 0.78, 0.72, 0.65],
+  }));
+  assert.equal(rHot.flags.lastMaskedInputs.length, 0);
+  assert.equal(rHot.action.tag, "pos:evade_police_drive");
+  assert.ok(rHot.action.r2 <= 0.48 + 1e-6 && rHot.action.r2 >= 0.45, `evade_police_drive must pre-taper to r2<=0.48 (anti-bust >=0.45) on tA=1.0, fSt=-1.0, ego=0.43, got r2=${rHot.action.r2}`);
 });
 
 // ---------------------------------------------------------------------------

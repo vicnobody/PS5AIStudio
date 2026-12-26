@@ -299,6 +299,13 @@
       const darkHit = scDark >= SWIM_DIVE_R1_DARK_SIG.matchThreshold ? scDark : 0.0;
       sc = Math.max(dayHit, darkHit);
       if (sc <= 0.0) return 0.0;
+      // Pit Stop 57 (#717 Epoch 57 c08 20s turquoise graffiti mural false swim with `waterFrac = 0.00` & `s1 = on_foot`):
+      // When Stage-4 water segmentation explicitly proves ZERO water pixels (`waterFrac < 0.02`) and `s1 !== "in_water"`,
+      // require ultra-high genuine `潛水 R1` CV score (`>= 0.74`) so graffiti walls / trash cans never false-trigger swimming!
+      const hasWaterFracCv = Boolean(obs && obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)));
+      if (hasWaterFracCv && Number(obs.waterFrac) < 0.02 && s1 !== "in_water" && sc < 0.74) {
+        return 0.0;
+      }
       if (s1 !== "in_water" && sc < 0.78) {
         let maxR9 = Number(obs && obs.roadFrac) || 0.0;
         if (Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
@@ -406,6 +413,12 @@
       return false;
     }
     const drivingOnVisibleAsphalt = s1 === "in_vehicle" && Number(obs.roadFrac) >= 0.20;
+    const hasWaterFracW = Boolean(obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)));
+    const zeroWaterNonSwimVeto = Boolean(!alreadyInSwim && hasWaterFracW && Number(obs.waterFrac) < 0.02 && s1 !== "in_water");
+    if (zeroWaterNonSwimVeto) {
+      rawInWaterHoldSec = 0;
+      return false;
+    }
     const rawWaterFrame = (s1 === "in_water") || (!drivingOnVisibleAsphalt && hasActiveState(obs, "is_in_water"));
     if (!rawWaterFrame) {
       if (!alreadyInSwim) rawInWaterHoldSec = 0;
@@ -956,6 +969,13 @@
           if (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.42 && egoSpeed >= 0.36) {
             r2 = Math.min(r2, 0.52);
           }
+          // v62-stage5 (#735 Epoch 60 c06 276ft corner pole fix):
+          // Even when opposite-sign nearSteer (+0.40) and farSteer (-1.00) cancel out |gpsSteerEv|,
+          // strong lookahead (`minimapTurnAhead >= 0.80 && |minimapFarSteer| >= 0.65 && egoSpeed >= 0.34`)
+          // tapers evade throttle to r2 <= 0.48 BEFORE entering the 90° intersection!
+          if (gpsConfEv >= 0.45 && turnAheadEv >= 0.80 && rawFarSteerEv !== null && Math.abs(rawFarSteerEv) >= 0.65 && egoSpeed >= 0.34) {
+            r2 = Math.min(r2, 0.48);
+          }
           if (riskProbEv >= 0.45 && egoSpeed >= 0.28) {
             r2 = Math.min(r2, 0.48);
           }
@@ -968,6 +988,24 @@
               : hsCap;
             lx = clamp(lx, -effHsCap, effHsCap);
           }
+        }
+
+        // Stage-5 Reusable Driving Chassis integration inside evade_police_drive (feature-detected on obs.lane/traffic/route!)
+        if (tag === "pos:evade_police_drive" && C && typeof C.hasStage5Chassis === "function" && C.hasStage5Chassis(obs) && typeof C.applyStage5DrivingChassis === "function") {
+          const s5Ev = C.applyStage5DrivingChassis(obs, { lx: lx, r2: r2, l2: l2 }, {
+            mode: "evade",
+            maxSteer: p.maxSteer,
+            uC: uC,
+            egoSpeed: egoSpeed,
+            hasEgoField: hasEgoFieldEv,
+            xNav: gpsSteerEv,
+            minimapConf: gpsConfEv,
+            poleProx9: hasPole9Ev ? obs.poleProx9 : null,
+            R: R,
+          });
+          lx = s5Ev.lx;
+          r2 = s5Ev.r2;
+          l2 = s5Ev.l2;
         }
 
         // Detect roadblock / cruiser pin: low motion (< pinnedMotionMax), low V3.3 egoSpeed (< 0.12 even with siren motion=1.44!),

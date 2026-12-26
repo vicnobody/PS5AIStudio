@@ -382,6 +382,8 @@
     let blindHotwireCooldownSec = 0;
     let blindHotwireAttempts = 0;
     let zeroDispWedgedSec = 0;
+    let highRiskAlleyPinSec = 0;
+    let mmDeadStopSec = 0;
     let zeroDispUnstuckFails = 0;
     let zeroDispMoveConfirmSec = 0;
     let everDisplacedInSlice = false;
@@ -778,9 +780,14 @@
         !semSegSaysNoCar &&
         ((Number(obs.minimapGpsConf) || 0) >= 0.40 || gpsOnFootStreak >= 3)
       ) || Boolean(
-        // Epoch 14 Mid-Run Hotfix #2 (live_t4m_inwater.jpg): Palm fronds covering a car camera yield `s1="in_water"` & `vehFrac=0`,
-        // while Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.45`, 0% water FP) proves we are seated inside our car!
-        obs.s1 === "in_water" && (Number(obs.minimapGpsConf) || 0) >= 0.45
+        // Pit Stop 59 (#724 Epoch 59 c07/c08 0.14mi G-Wagon behind streetlight pole):
+        // Native 60Hz Swift Mint-Cyan GPS (`minimapGpsConf >= 0.45`, 0% water/patio FP!) while seated/latched
+        // PROVES we are still inside our vehicle even when a giant pole/overpass occludes the car (`vehFrac < 0.08`)
+        // or palm fronds flip `s1="in_water"` — NEVER fall through to `neural_passthrough` or `stage="on_foot"`!
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        (Number(obs.minimapGpsConf) || 0) >= 0.45 &&
+        (obs.s1 === "in_water" || causalVehicleLatched || everInVehicle)
       );
       // First-Principles Physics Invariant: ONLY trust R2/L2 actuation motion when s1 is NOT "on_foot"
       // (on foot, R2=punch & L2=aim-zoom produce motion 1.5..37.0 — NEVER let punching/zooming keep vehicle latched!)
@@ -997,8 +1004,9 @@
         }
       }
 
-      // Rule B: upperHoodShield (User Feedback #508 Fix 1: NEVER push R2 forward into a uC < 0.16 wall!)
+      // Rule B: upperHoodShield (User Feedback #508 Fix 1 + Pit Stop 59 #724 active reverse on close pole/center pin)
       if (!activeTag) {
+        const pilCenterNow = Number(obs.pillarCenterProx) || 0;
         const upperHoodCond =
           uC < 0.16 ||
           (uC < 0.26 && riskProb >= 0.55) ||
@@ -1008,8 +1016,8 @@
           const isMoving = motion >= 2.2;
           const frontWallReverse =
             !isMoving &&
-            (uC < 0.16 || (uC < 0.26 && riskProb >= 0.55)) &&
-            (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven);
+            (uC < 0.16 || (uC < 0.26 && riskProb >= 0.55) || uC < 0.28 || pilCenterNow >= 0.75) &&
+            (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || (Number(obs.minimapGpsConf) || 0) >= 0.45);
           const base = isMoving
             ? "upper_hood_brake"
             : ((frontWallReverse && toggles.upperHoodShield) ? "upper_hood_reverse" : "upper_hood_pullout");
@@ -1019,13 +1027,20 @@
               act.r2 = 0;
               act.lx = uL < uR ? 0.72 : -0.72;
             } else if (frontWallReverse) {
-              act.l2 = 0.85;
+              act.l2 = (uC < 0.16 || (uC < 0.26 && riskProb >= 0.55)) ? 0.85 : 0.78;
               act.r2 = 0;
-              act.lx = 0.0;
+              act.lx = (uC < 0.16) ? 0.0 : (uL < uR ? -0.65 : 0.65);
             } else {
-              act.r2 = 0.38;
-              act.l2 = 0;
-              act.lx = uL < uR ? 0.65 : -0.65;
+              // Active pullout / reverse when center-blocked (`uC < 0.28 || pil >= 0.75`): NEVER coast at r2=0, l2=0!
+              if (uC < 0.28 || pilCenterNow >= 0.75) {
+                act.l2 = 0.78;
+                act.r2 = 0;
+                act.lx = uL < uR ? -0.65 : 0.65;
+              } else {
+                act.r2 = 0.38;
+                act.l2 = 0;
+                act.lx = uL < uR ? 0.65 : -0.65;
+              }
             }
             activeTag = makeTag(base, toggles, true);
             emergencyShieldActive = true;
@@ -1090,6 +1105,7 @@
         notMenuOrMap && (
           Boolean(c.assumeInVehicle) ||
           effectiveInVeh ||
+          ((Number(obs.minimapGpsConf) || 0) >= 0.45 && (causalVehicleLatched || everInVehicle || forceCorridorSF || liveCfg.fullCorridorSF)) ||
           (causalVehicleLatched && nonVehicleSec < latchedExitOnFootSec) ||
           (everInVehicle && (
             nonVehicleStreak < flickerDebounceCap ||
@@ -2074,7 +2090,14 @@
       // Gated (#422 1a): when engineRunning !== true and no recent hotwire ran, ONLY accumulate wall-wedge when
       // an actual obstacle blocks the hood (`uC < 0.45 || Math.min(uL, uR) < 0.32`) so un-ignited cars never reverse-loop!
       // Suppressed briefly during confirmed Pay 'n' Spray indoor bay pull-in right after arrival GPS clears.
-      const suppressGarageBayReverse = Boolean(inGarageBayTransition && everSawGps && gpsClearedSec <= 4.0);
+      const stage5DestGarageClose = Boolean(
+        obs.route && typeof obs.route === "object" &&
+        obs.route.destInMinimap === true &&
+        Number.isFinite(Number(obs.route.destDistNorm)) &&
+        Number(obs.route.destDistNorm) < 0.22 &&
+        (obs.s1 === "indoors" || uC >= 0.26)
+      );
+      const suppressGarageBayReverse = Boolean((inGarageBayTransition && everSawGps && gpsClearedSec <= 4.0) || stage5DestGarageClose);
       const allowWallWedgeOnHood = Boolean(hoodBlockedByObstacle || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsNow);
       const isActiveReverseNow = activeTag === "pos:ego_stuck_rev" || activeTag === "pos:bumper_unstuck";
       // Tree-Canopy / Sidewalk Trunk Pin (Epoch 4 c04_35s fix!): rustling leaves give motion 1.2..2.5 while
@@ -2458,13 +2481,70 @@
         zeroDispWedgedSec = 0;
       }
 
-      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged) {
+      // Pit Stop 57 (#717 Epoch 57 c04 0.12mi `Clinkers` dead-end alley ramming `rsk=0.67..0.71, mmDiff=0.15..2.8`):
+      // Even when tight alley walls cause `s1 === "on_foot"` (with `minimapGpsConf >= 0.45`) and burnout smoke
+      // spoofs `egoSpeed = 0.46` / `uC = 0.75`, if `rawNeuralRiskProb >= 0.62 && minimapDiff < 3.0` persists while
+      // commanding forward throttle (`r2 >= 0.15`), immediately damp forward ramming (`r2 <= 0.22`) and at `>= 2.0s`
+      // cut `r2 = 0` and trigger 2-phase `pos:ego_stuck_rev` to back cleanly out of the dead-end alley!
+      const drivingOrGpsContext = Boolean(inDrivingContext || (Number(obs.minimapGpsConf) || 0) >= 0.45);
+      const highRiskAlleyPinCond = Boolean(
+        drivingOrGpsContext &&
+        !isActiveReverseNow &&
+        !suppressGarageBayReverse &&
+        !k3EngineOff &&
+        act.r2 >= 0.15 &&
+        act.l2 < 0.20 &&
+        riskProb >= 0.62 &&
+        hasMmDiffWedged &&
+        mmDiffWedged < 3.0
+      );
+      let triggeredHighRiskAlleyPin = false;
+      if (highRiskAlleyPinCond) {
+        highRiskAlleyPinSec += dt;
+        // Immediate continuous high-risk throttle damping so we stop ramming alley walls while timer arms
+        act.r2 = Math.min(act.r2, 0.22);
+        if ((highRiskAlleyPinSec + 1e-6) >= 2.0) {
+          highRiskAlleyPinSec = 0;
+          act.r2 = 0;
+          triggeredHighRiskAlleyPin = true;
+        }
+      } else if (riskProb < 0.55 || (hasMmDiffWedged && mmDiffWedged >= 3.5) || isActiveReverseNow || !drivingOrGpsContext) {
+        highRiskAlleyPinSec = 0;
+      }
+
+      // Pit Stop 59 (#724 Fix #3 — Zero-Throttle Dead-Stop Unstuck with Stage-3 `minimapDiff`):
+      // Even when `r2 === 0` due to pole/risk/upper-hood clamp, if seated (`s1 === "in_vehicle" || minimapGpsConf >= 0.45`)
+      // and Stage-3 `obs.minimapDiff < 1.2` continuously for `>= 4.5s` (not paused/loading/map/cutscene),
+      // trigger clean 2.2s `pos:ego_stuck_rev` (`l2=0.85, r2=0.0`, steering away from poles / opposite nearSteer)
+      // followed by `ego_unstuck_pullout` (`r2 >= 0.45, l2 = 0`)!
+      const mmDeadStopCond = Boolean(
+        drivingOrGpsContext &&
+        !isActiveReverseNow &&
+        !suppressGarageBayReverse &&
+        !k3EngineOff &&
+        obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene" &&
+        hasMmDiffWedged &&
+        mmDiffWedged < 1.2
+      );
+      let triggeredMmDeadStop = false;
+      if (mmDeadStopCond) {
+        mmDeadStopSec += dt;
+        if ((mmDeadStopSec + 1e-6) >= 4.5) {
+          mmDeadStopSec = 0;
+          triggeredMmDeadStop = true;
+        }
+      } else if ((hasMmDiffWedged && mmDiffWedged >= 2.0) || isActiveReverseNow || !drivingOrGpsContext) {
+        mmDeadStopSec = 0;
+      }
+
+      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop) {
         if (wallWedgeCond) wallWedgeTimer += dt;
-        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged) {
+        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop) {
           treeCanopyPinSec = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
-          trafficImmuneNosePinSec = 0;
+          highRiskAlleyPinSec = 0;
+          mmDeadStopSec = 0;
           sidePinAnchor = null;
           sidePinFrozenSec = 0;
           if (egoStuckRecoveryOn || toggles.bumperUnstuck) {
@@ -2474,7 +2554,20 @@
             let awaySteer = C.computeAwayFromCloserHoodSteer(
               uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
             );
-            let revDur = triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec;
+            if (triggeredMmDeadStop) {
+              if (Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9) {
+                const lPole = Math.max(Number(obs.poleProx9[0]) || 0, Number(obs.poleProx9[1]) || 0, Number(obs.poleProx9[2]) || 0);
+                const rPole = Math.max(Number(obs.poleProx9[6]) || 0, Number(obs.poleProx9[7]) || 0, Number(obs.poleProx9[8]) || 0);
+                if (Math.abs(lPole - rPole) >= 0.15) {
+                  awaySteer = lPole > rPole ? -0.78 : 0.78;
+                } else if (Number.isFinite(Number(obs.minimapNearSteer)) && Math.abs(Number(obs.minimapNearSteer)) >= 0.30) {
+                  awaySteer = Number(obs.minimapNearSteer) > 0 ? -0.78 : 0.78;
+                }
+              } else if (Number.isFinite(Number(obs.minimapNearSteer)) && Math.abs(Number(obs.minimapNearSteer)) >= 0.30) {
+                awaySteer = Number(obs.minimapNearSteer) > 0 ? -0.78 : 0.78;
+              }
+            }
+            let revDur = triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec);
             if (repeatStuckStreak === 2) {
               revDur = Math.max(revDur, 2.8);
               awaySteer = awaySteer >= 0 ? 0.95 : -0.95;
@@ -2533,8 +2626,14 @@
           : 0.0;
         const fovBlind90H = (Number(obs.minimapGpsConf) || 0) >= 0.55 && turnAheadH >= 0.65 && (urgentNavSteerH >= 0.50 || farSteerH >= 0.55) && egoInfo.egoSpeed < 0.48 && uC >= 0.30;
         const urgent90TurnH = (Number(obs.minimapGpsConf) || 0) >= 0.45 && urgentNavSteerH >= 0.60 && egoInfo.egoSpeed < 0.48 && uC >= 0.32;
+        const stage5GarageTurnH = Boolean(
+          obs.route && typeof obs.route === "object" &&
+          obs.route.destInMinimap === true &&
+          Number.isFinite(Number(obs.route.destDistNorm)) &&
+          Number(obs.route.destDistNorm) < 0.35
+        );
         const rawLxCap = capHighSpeedLx(egoInfo.egoSpeed, liveCfg.egoHighSpeedThresh);
-        const lxCap = fovBlind90H ? Math.max(rawLxCap, 0.85) : (urgent90TurnH ? Math.max(rawLxCap, 0.72) : rawLxCap);
+        const lxCap = (fovBlind90H || stage5GarageTurnH) ? Math.max(rawLxCap, 0.85) : (urgent90TurnH ? Math.max(rawLxCap, 0.72) : rawLxCap);
         if (Math.abs(act.lx) > lxCap) {
           if (highSpeedSteerClampOn) {
             act.lx = clamp(act.lx, -lxCap, lxCap);
@@ -2548,12 +2647,21 @@
       }
 
       // Rule F: blockVehicleBailout & strict driving action-space lock
+      // Pit Stop 59 (#724 Fix #2): Enforce strict `r2` vs `l2` mutual exclusion in driving SF so we NEVER
+      // lock the vehicle dead by pressing gas (`r2=0.28`) and brake (`l2=0.25`) simultaneously!
       let allowUnmaskedBailoutAblation = false;
       if (inDrivingContext) {
         act.stage = "driving";
         act.rx = 0;
         act.ry = 0;
         act.ly = 0;
+        if (activeTag) {
+          if (Number(act.l2) > 0.05) {
+            act.r2 = 0;
+          } else if (Number(act.r2) > 0.05) {
+            act.l2 = 0;
+          }
+        }
         const hasTri = Array.isArray(act.buttons) && act.buttons.indexOf("triangle") >= 0;
         if (hasTri) {
           if (toggles.blockVehicleBailout) {

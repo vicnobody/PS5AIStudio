@@ -290,6 +290,32 @@
       return { ok: false, reason: "steal_car_shadow_bypass", bypassed: true, elapsed: elapsed };
     }
 
+    // Pit Stop 58 (#721 Epoch 58 c04/c06/c07 24/7 convenience store candy-rack lockpick & indoor back-room veto):
+    // HARD VETO entering steal_car / qte_lockpick when `s1 === "indoors"` OR when explicit road+vehicle semseg
+    // BOTH confirm zero road & zero vehicle (`roadFrac < 0.02 && vehFrac < 0.02`) while not seated in a vehicle!
+    const hasExplicitRoadVehIndoor = Boolean(
+      ctx.obs &&
+      ctx.obs.roadFrac !== undefined && ctx.obs.roadFrac !== null && Number.isFinite(Number(ctx.obs.roadFrac)) &&
+      ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac))
+    );
+    const indoorNoCarStealVeto = Boolean(
+      ctx.obs &&
+      !o.allowIndoorSteal &&
+      (
+        ctx.obs.s1 === "indoors" ||
+        (hasExplicitRoadVehIndoor && Number(ctx.obs.roadFrac) < 0.02 && Number(ctx.obs.vehFrac) < 0.02 && ctx.obs.s1 !== "in_vehicle")
+      )
+    );
+    if (indoorNoCarStealVeto) {
+      return {
+        ok: false,
+        reason: ctx.obs.s1 === "indoors" ? "indoor_steal_vetoed" : "zero_road_veh_steal_vetoed",
+        hotwired: false,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+      };
+    }
+
     // Fast-path if already inside on top-down (R) hotwire screen!
     if (!checkSeatedNow(ctx.obs) && toggles.doorLockpickQTE && matchTopdownHotwireSig(ctx) >= 0.60) {
       const tdRes = yield* ctx.call("qte_lockpick", Object.assign(

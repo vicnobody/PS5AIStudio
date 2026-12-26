@@ -1798,6 +1798,16 @@
             ctx.obs.s1 === "indoors";
           let onFootInVehStreakSec = 0;
           const initialScanSign = computePreferredScanSign(ctx.obs);
+          let indoorCircleCooldownSec = 0;
+          let indoorExitSweeps = 0;
+
+          function isIndoorZeroCarContext(obs) {
+            if (!obs || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_vehicle") return false;
+            if (obs.s1 === "indoors") return true;
+            const hasRfVf = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac)) &&
+              obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+            return Boolean(obs.s1 === "on_foot" && hasRfVf && Number(obs.roadFrac) < 0.02 && Number(obs.vehFrac) < 0.02);
+          }
 
           function isInVehicleOrGpsActive(obs) {
             if (!obs) return false;
@@ -1877,6 +1887,117 @@
             // so a failed lock_and_approach_target on attempt >= 2 NEVER inherits a previous attempt's target_docked!
             summary.lastCarSpotReason = null;
             summary.lastNearDoorReason = null;
+
+            // Pit Stop 58 (#721 Epoch 58 c04/c06/c07 24/7 convenience store candy-rack & indoor back-room escape):
+            // When `s1 === "indoors"` OR (`roadFrac < 0.02 && vehFrac < 0.02` with store `返回 ◯` prompt OR enclosed
+            // walls `min(uL,uC,uR) < 0.60` — preserving open-horizon outdoor brick plazas for `pos:phantom_steal_road_escape`):
+            //   1) If store browsing overlay (`返回 ◯` via `bottomRightPromptBrightFrac >= 0.03` or `matchPhoneBackCircle` or `s1 === "indoors"`)
+            //      is active and cooldown expired (3.0s), tap K6-clean `circle` (`stage: "dismiss_phone"`) once to close shelf UI.
+            //   2) Navigate along deepest open `corridorDepth9` bin + doorway wall-turn sweep until outdoors (`roadFrac >= 0.05`)!
+            const obsInPre = ctx.obs || {};
+            const hoodInPre = Array.isArray(obsInPre.upperHoodLCR) && obsInPre.upperHoodLCR.length >= 3
+              ? obsInPre.upperHoodLCR : [0.85, 0.85, 0.85];
+            const enclosedOrStoreUi = Boolean(
+              obsInPre.s1 === "indoors" ||
+              (Number(obsInPre.bottomRightPromptBrightFrac) || 0) >= 0.03 ||
+              (typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, obsInPre)) ||
+              Math.min(Number(hoodInPre[0]) || 0.85, Number(hoodInPre[1]) || 0.85, Number(hoodInPre[2]) || 0.85) < 0.60
+            );
+            if (!globalShadow && !useAssumeAtDoor && hasOnFootCorridorObs(ctx.obs) && isIndoorZeroCarContext(ctx.obs) && enclosedOrStoreUi) {
+              const obsIn0 = ctx.obs || {};
+              const hasStoreBackPrompt = Boolean(
+                obsIn0.s1 === "indoors" ||
+                (Number(obsIn0.bottomRightPromptBrightFrac) || 0) >= 0.03 ||
+                (typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, obsIn0))
+              );
+              if (indoorCircleCooldownSec <= 0 && hasStoreBackPrompt) {
+                indoorCircleCooldownSec = 3.0;
+                let ct = 0;
+                while (ct < 0.18 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:indoor_store_back_circle" };
+                  const cdt = stepDt(ctx.obs);
+                  ct += cdt;
+                  onFootNoVehicleSec += cdt;
+                }
+                let cw = 0;
+                while (cw < 0.25 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:indoor_store_back_wait" };
+                  const wdt = stepDt(ctx.obs);
+                  cw += wdt;
+                  onFootNoVehicleSec += wdt;
+                }
+              }
+              indoorExitSweeps++;
+              const doorSweepSign = (indoorExitSweeps % 2 === 1) ? 1.0 : -1.0;
+              let inNav = 0;
+              let inStallSec = 0;
+              let inTurnLeftSec = 0;
+              while (inNav < 5.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_vehicle") {
+                const curIn = ctx.obs || {};
+                if ((Number(curIn.roadFrac) || 0) >= 0.05 || (Number(curIn.vehFrac) || 0) >= 0.08) break;
+                if (!isIndoorZeroCarContext(curIn) && curIn.s1 === "on_foot" && (Number(curIn.roadFrac) || 0) >= 0.05) break;
+                const d9In = Array.isArray(curIn.corridorDepth9) && curIn.corridorDepth9.length >= 9 ? curIn.corridorDepth9 : null;
+                const r9In = Array.isArray(curIn.corridorRoad9) && curIn.corridorRoad9.length >= 9 ? curIn.corridorRoad9 : null;
+                const hoodIn = Array.isArray(curIn.upperHoodLCR) && curIn.upperHoodLCR.length >= 3 ? curIn.upperHoodLCR : [0.7, 0.7, 0.7];
+                const motIn = Number(curIn.motion) || 0;
+                if (motIn < 0.45 && inTurnLeftSec <= 0) {
+                  inStallSec += 0.10;
+                  if (inStallSec >= 0.90) {
+                    inStallSec = 0;
+                    inTurnLeftSec = 1.20;
+                  }
+                } else if (motIn >= 0.90) {
+                  inStallSec = 0;
+                }
+                let ix = 0.0;
+                let iy = -0.95;
+                let irx = 0.0;
+                let itag = "pos:indoor_exit_corridor_walk";
+                if (inTurnLeftSec > 0 || Number(hoodIn[1]) < 0.34) {
+                  const openInDir = Math.abs(Number(hoodIn[2]) - Number(hoodIn[0])) >= 0.06
+                    ? (Number(hoodIn[2]) >= Number(hoodIn[0]) ? 1.0 : -1.0)
+                    : doorSweepSign;
+                  ix = 0.80 * openInDir;
+                  iy = Number(hoodIn[1]) < 0.28 ? 0.35 : -0.35;
+                  irx = 0.42 * openInDir;
+                  itag = "pos:indoor_exit_door_sweep";
+                } else if (d9In) {
+                  let bestInIdx = 4;
+                  let bestInSc = -1;
+                  for (let bi = 0; bi < 9; bi++) {
+                    const dv = Number(d9In[bi]) || 0;
+                    const rv = r9In ? (Number(r9In[bi]) || 0) : 0;
+                    const sc = dv >= 0.30 ? (3.0 * rv + 1.0 * dv) : (dv * 0.25);
+                    if (sc > bestInSc) { bestInSc = sc; bestInIdx = bi; }
+                  }
+                  const CORR_IN = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
+                  ix = Math.max(-0.85, Math.min(0.85, CORR_IN[bestInIdx] * 0.88));
+                  irx = Math.max(-0.42, Math.min(0.42, ix * 0.48));
+                }
+                cycleYielded = true;
+                yield {
+                  lx: Number(ix.toFixed(3)),
+                  ly: iy,
+                  rx: Number(irx.toFixed(3)),
+                  ry: 0,
+                  r2: 0,
+                  l2: 0,
+                  buttons: (itag === "pos:indoor_exit_corridor_walk" && Number(hoodIn[1]) >= 0.48) ? ["cross"] : [],
+                  stage: "on_foot",
+                  tag: itag,
+                };
+                const idt = stepDt(ctx.obs);
+                inNav += idt;
+                onFootNoVehicleSec += idt;
+                if (indoorCircleCooldownSec > 0) indoorCircleCooldownSec = Math.max(0, indoorCircleCooldownSec - idt);
+                if (inTurnLeftSec > 0) inTurnLeftSec = Math.max(0, inTurnLeftSec - idt);
+              }
+              if (ctx.obs && isIndoorZeroCarContext(ctx.obs)) {
+                continue;
+              }
+            }
 
             // Pit Stop 34 (#603 Fix B — Zero-Car Pedestrian Courtyard Escape):
             // If on_foot goes > 45s without boarding any vehicle, commit to an 8.0s straight sprint toward
@@ -2292,7 +2413,9 @@
               !explicitDoorPromptNow &&
               !isTopdownHotwireActive(ctx)
             );
+            const indoorHardVetoSteal = Boolean(!globalShadow && !useAssumeAtDoor && isIndoorZeroCarContext(ctx.obs));
             const emptyAirNoDoorOnLive = Boolean(
+              indoorHardVetoSteal ||
               emptyBrickGroundNoCar ||
               (
                 !globalShadow &&

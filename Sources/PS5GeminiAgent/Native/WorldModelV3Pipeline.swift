@@ -194,6 +194,8 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
     public let minimapFarSteer: Double
     /// Upcoming turn severity in `[0, 1]` (`>= 0.35` signals an upcoming turn 2–3s early for pre-braking & lane pre-positioning).
     public let minimapTurnAhead: Double
+    /// Stage-5 4-point lookahead + destination lock (`obs.route`).
+    public let route: V3RouteSnapshot
 
     public init(
         arrowDetected: Bool,
@@ -212,7 +214,8 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         gpsUturnNeeded: Bool = false,
         minimapNearSteer: Double = 0.0,
         minimapFarSteer: Double = 0.0,
-        minimapTurnAhead: Double = 0.0
+        minimapTurnAhead: Double = 0.0,
+        route: V3RouteSnapshot = .empty
     ) {
         self.arrowDetected = arrowDetected
         self.arrowHeadingDeg = arrowHeadingDeg
@@ -231,6 +234,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.minimapNearSteer = minimapNearSteer.isFinite ? max(-1.0, min(1.0, minimapNearSteer)) : 0.0
         self.minimapFarSteer = minimapFarSteer.isFinite ? max(-1.0, min(1.0, minimapFarSteer)) : 0.0
         self.minimapTurnAhead = minimapTurnAhead.isFinite ? max(0.0, min(1.0, minimapTurnAhead)) : 0.0
+        self.route = route
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -239,6 +243,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         case correctedTurnDeg, correctedNavSteer, depthAlignedBias
         case gpsBehindVehicle, gpsUturnNeeded
         case minimapNearSteer, minimapFarSteer, minimapTurnAhead
+        case route
     }
 
     public init(from decoder: Decoder) throws {
@@ -260,6 +265,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.minimapNearSteer = try c.decodeIfPresent(Double.self, forKey: .minimapNearSteer) ?? 0.0
         self.minimapFarSteer = try c.decodeIfPresent(Double.self, forKey: .minimapFarSteer) ?? 0.0
         self.minimapTurnAhead = try c.decodeIfPresent(Double.self, forKey: .minimapTurnAhead) ?? 0.0
+        self.route = try c.decodeIfPresent(V3RouteSnapshot.self, forKey: .route) ?? .empty
     }
 
     public var arrowFacingCamera: Bool {
@@ -333,6 +339,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
             "minimapNearSteer": (minimapNearSteer * 1000.0).rounded() / 1000.0,
             "minimapFarSteer": (minimapFarSteer * 1000.0).rounded() / 1000.0,
             "minimapTurnAhead": (minimapTurnAhead * 1000.0).rounded() / 1000.0,
+            "route": route.toDictionary(),
             "depthTargetSector": targetSectorIdx == 0 ? "L" : (targetSectorIdx == 2 ? "R" : "C"),
             "depthTargetClearance": (targetSectorClear * 1000.0).rounded() / 1000.0,
             "depthGpsConflict": conflict
@@ -711,6 +718,12 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let rawFrameDiff: Double
     /// Traffic-immune bottom-left minimap pixel odometer (`32×18` L1 diff, rolling 0.5s max-of-nonzero + 0.5s anchor; 30fps-in-54Hz duplicate immune).
     public let minimapDiff: Double
+    /// Stage-5 Metal GPU 720p Lane & Curb geometry (`obs.lane`).
+    public let lane: V3LaneSnapshot
+    /// Stage-5 SemSeg `Vehicle` + Depth Traffic Sensor (`obs.traffic`).
+    public let traffic: V3TrafficSnapshot
+    /// Stage-5 Minimap 4-Point Lookahead + Destination Lock (`obs.route`).
+    public let route: V3RouteSnapshot
     /// Semantic segmentation road center X in [-1, 1] (-1 = far left, 0 = center, +1 = far right).
     public let roadCenterX: Double
     public let hasRoad: Bool
@@ -759,6 +772,9 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         minimapNav: V3MinimapNavSnapshot = .empty,
         rawFrameDiff: Double = 0.0,
         minimapDiff: Double = 0.0,
+        lane: V3LaneSnapshot = .empty,
+        traffic: V3TrafficSnapshot = .empty,
+        route: V3RouteSnapshot = .empty,
         roadCenterX: Double,
         hasRoad: Bool,
         roadFrac: Double,
@@ -797,6 +813,9 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.minimapNav = minimapNav
         self.rawFrameDiff = rawFrameDiff
         self.minimapDiff = minimapDiff.isFinite ? max(0.0, min(100.0, minimapDiff)) : 0.0
+        self.lane = lane
+        self.traffic = traffic
+        self.route = route
         self.roadCenterX = roadCenterX
         self.hasRoad = hasRoad
         self.roadFrac = roadFrac
@@ -2681,6 +2700,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var prevMotionTs: TimeInterval = 0.0
     private var motionEma: Double = 0.0
     private var minimapOdometer = V3MinimapOdometer()
+    private let metalLaneSensor = V3MetalLaneCurbSensor()
+    private var trafficTracker = V3TrafficTracker()
 
     // Preallocated reusable CoreML Float16 input buffers (eliminates ~1.5 MB/frame heap allocation!)
     private var cachedImgArray: MLMultiArray? = nil
@@ -3075,6 +3096,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             prevMotionTs = 0.0
             motionEma = 0.0
             minimapOdometer.reset()
+            trafficTracker.reset()
+            metalLaneSensor.resetCache()
             lastProcessedFrameKey = 0
             hasProcessedFrameKey = false
             inferTimestamps.removeAll(keepingCapacity: true)
@@ -3446,6 +3469,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "navSteerAux": out.s1.navSteerAux.isFinite ? (out.s1.navSteerAux * 1000.0).rounded() / 1000.0 : 0.0,
             "rawFrameDiff": out.s1.rawFrameDiff,
             "minimapDiff": out.s1.minimapDiff.isFinite ? (out.s1.minimapDiff * 1000.0).rounded() / 1000.0 : 0.0,
+            "lane": out.s1.lane.toDictionary(),
+            "traffic": out.s1.traffic.toDictionary(),
+            "route": out.s1.route.toDictionary(),
             "roadCenterX": out.s1.roadCenterX,
             "roadFrac": out.s1.roadFrac,
             "vehFrac": out.s1.vehFrac,
@@ -3611,6 +3637,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
         let s1 = parseS1Perception(
             visOut: visOut,
+            pixelBuffer: pixelBuffer,
             motionEma: curMotionEma,
             rawFrameDiff: rawFrameDiffNow,
             minimapDiff: minimapDiffNow,
@@ -3995,6 +4022,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let shadowMinimapConf = shadowMinimapNav.gpsConf
         let s1 = parseS1Perception(
             visOut: visOut,
+            pixelBuffer: pixelBuffer,
             motionEma: curMotion,
             rawFrameDiff: rawDiffShadow,
             minimapDiff: minimapDiffShadow,
@@ -4004,6 +4032,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapNavSteer: shadowMinimapSteer,
             minimapGpsConf: shadowMinimapConf,
             minimapNav: shadowMinimapNav,
+            nowTs: nowTs,
             ruleHints: .empty
         )
         maybeUpdateCPUPreviews(visOut: visOut)
@@ -4268,6 +4297,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     private func parseS1Perception(
         visOut: MLFeatureProvider,
+        pixelBuffer: CVPixelBuffer? = nil,
         motionEma: Double,
         rawFrameDiff: Double = 0.0,
         minimapDiff: Double = 0.0,
@@ -4317,6 +4347,24 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             depthArr,
             semArr: semArr,
             excludeEgoProtagonist: excludeEgoProtagonist
+        )
+        let trafficSnap: V3TrafficSnapshot = lock.withLock {
+            trafficTracker.update(
+                depthArr: depthArr,
+                semArr: semArr,
+                poleProx9: poleProx9,
+                corridorDepth9: corridorDepth9,
+                corridorRoad9: corridorRoad9,
+                nowTs: nowTs,
+                maskEgoVehicle: !excludeEgoProtagonist
+            )
+        }
+        let laneSnap: V3LaneSnapshot = metalLaneSensor.analyze(
+            pixelBuffer: pixelBuffer,
+            corridorRoad9: corridorRoad9,
+            roadCenterX: semStats.roadCx,
+            roadFrac: semStats.roadFrac,
+            maskEgoCar: !excludeEgoProtagonist
         )
 
         let (emaProbs, judgedState): ([Double], V3S1State) = lock.withLock {
@@ -4437,6 +4485,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapNav: minimapNav,
             rawFrameDiff: rawFrameDiff,
             minimapDiff: minimapDiff,
+            lane: laneSnap,
+            traffic: trafficSnap,
+            route: minimapNav.route,
             roadCenterX: semStats.roadCx,
             hasRoad: semStats.hasRoad,
             roadFrac: semStats.roadFrac,
@@ -5604,9 +5655,92 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var minimapNearSteer = 0.0
         var minimapFarSteer = 0.0
         var minimapTurnAhead = 0.0
+        var routeSteer4: [Double] = [0.0, 0.0, 0.0, 0.0]
+        var routeTurnAheadDeg = 0.0
+        var destInMinimap = false
+        var destBearing = 0.0
+        var destDistNorm = 1.0
+
+        let refArrowAll = arrowDetected ? arrowHeadingDeg : 0.0
+        let fwdSpanAll = max(24.0, Double(h) * 0.161)
+
+        // Stage-5 Destination Lock Priority 1: Interior Pay 'n' Spray Mint-Emerald/Cyan Icon Badge
+        // Locks onto the exact center of the Pay 'n' Spray badge (both with and without trailing GPS line!).
+        do {
+            let marginX = max(6, Int(Double(roiW) * 0.10))
+            let marginY = max(6, Int(Double(roiH) * 0.10))
+            let ix0 = x0 + marginX
+            let ix1 = x1 - marginX
+            let iy0 = y0 + marginY
+            let iy1 = y1 - marginY
+            if ix1 > ix0 + 8 && iy1 > iy0 + 8 {
+                let badgeStep = max(2, stridePx)
+                let probeOff = max(3, min(7, Int((Double(h) * 0.007).rounded())))
+                var badgeXSum = 0.0
+                var badgeYSum = 0.0
+                var badgeHits = 0
+                var minBX = Int.max, maxBX = 0, minBY = Int.max, maxBY = 0
+                var py = iy0
+                while py < iy1 {
+                    let dy = Double(py) - discCY
+                    var px = ix0
+                    while px < ix1 {
+                        let dx = Double(px) - discCX
+                        if (dx * dx + dy * dy) > exclR2 {
+                            let (r, g, b) = sampleRGB(px, py)
+                            if g > 180 && (g - r) > 55 && b >= 105 && b <= 235 {
+                                var hasWhite = false
+                                var hasDark = false
+                                let probes: [(Int, Int)] = [
+                                    (px - probeOff, py), (px + probeOff, py),
+                                    (px, py - probeOff), (px, py + probeOff),
+                                    (px - probeOff, py - probeOff), (px + probeOff, py + probeOff)
+                                ]
+                                for (qx, qy) in probes {
+                                    if qx >= x0 && qx < x1 && qy >= y0 && qy < y1 {
+                                        let (qr, qg, qb) = sampleRGB(qx, qy)
+                                        if qr > 215 && qg > 215 && qb > 215 { hasWhite = true }
+                                        if qr < 65 && qg < 65 && qb < 65 { hasDark = true }
+                                    }
+                                }
+                                if hasWhite && hasDark {
+                                    badgeXSum += Double(px)
+                                    badgeYSum += Double(py)
+                                    badgeHits += 1
+                                    if px < minBX { minBX = px }
+                                    if px > maxBX { maxBX = px }
+                                    if py < minBY { minBY = py }
+                                    if py > maxBY { maxBY = py }
+                                }
+                            }
+                        }
+                        px += badgeStep
+                    }
+                    py += badgeStep
+                }
+                let spanW = maxBX >= minBX ? (maxBX - minBX) : 0
+                let spanH = maxBY >= minBY ? (maxBY - minBY) : 0
+                if badgeHits >= 4 && badgeHits <= 80
+                    && Double(spanW) <= Double(roiW) * 0.24
+                    && Double(spanH) <= Double(roiH) * 0.28 {
+                    let bcx = badgeXSum / Double(badgeHits)
+                    let bcy = badgeYSum / Double(badgeHits)
+                    let bdx = bcx - discCX
+                    let bdy = bcy - discCY
+                    let bDist = sqrt(bdx * bdx + bdy * bdy)
+                    if bDist >= rMax * 1.25 {
+                        let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
+                        let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
+                        destInMinimap = true
+                        destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
+                        destDistNorm = max(0.0, min(1.0, bDist / fwdSpanAll))
+                    }
+                }
+            }
+        }
 
         if gpsDetected && !activePts.isEmpty {
-            let refArrow = arrowDetected ? arrowHeadingDeg : 0.0
+            let refArrow = refArrowAll
             let refRad = refArrow * Double.pi / 180.0
             let fwdX = sin(refRad)
             let fwdY = -cos(refRad)
@@ -5617,11 +5751,31 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             // Resolution-scaled Dual-Band Mint-Cyan Lookahead:
             // At 360p (fwdSpan≈58px): NEAR ≈ [6..19px], FAR ≈ [19..67px]
             // At 720p (fwdSpan≈116px): NEAR ≈ [12..38px], FAR ≈ [38..133px] (80–200+ ft upcoming intersection!)
-            let fwdSpan = max(24.0, Double(h) * 0.161)
+            let fwdSpan = fwdSpanAll
             let nearMaxDist = fwdSpan * 0.33
             let farMaxDist = fwdSpan * 1.15
             let farPeakDist = fwdSpan * 0.58
             let farSigmaDist = max(12.0, fwdSpan * 0.42)
+
+            // Stage-5 4-Point Lookahead Rings ([s10, s25, s50, s80]): radial bands as fraction of fwdSpan
+            let ringMinFrac: [Double] = [0.06, 0.20, 0.40, 0.66]
+            let ringMaxFrac: [Double] = [0.22, 0.42, 0.68, 1.18]
+            var ringVecX = [0.0, 0.0, 0.0, 0.0]
+            var ringVecY = [0.0, 0.0, 0.0, 0.0]
+            var ringPosX = [0.0, 0.0, 0.0, 0.0]
+            var ringPosY = [0.0, 0.0, 0.0, 0.0]
+            var ringCount = [0, 0, 0, 0]
+
+            // Edge touch counter & farthest points for strict-interior destination terminus detection
+            let edgeMarginX = max(6.0, Double(roiW) * 0.085)
+            let edgeMarginY = max(6.0, Double(roiH) * 0.095)
+            let innerX0 = Double(x0) + edgeMarginX
+            let innerX1 = Double(x1) - edgeMarginX
+            let innerY0 = Double(y0) + edgeMarginY
+            let innerY1 = Double(y1) - edgeMarginY
+            var edgeTouches = 0
+            var distPts: [(dist: Double, px: Double, py: Double)] = []
+            distPts.reserveCapacity(activePts.count)
 
             var allVecX = 0.0, allVecY = 0.0, allWt = 0.0
             var aheadVecX = 0.0, aheadVecY = 0.0, aheadWt = 0.0
@@ -5636,10 +5790,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             var farCount = 0
 
             for pt in activePts {
-                let dx = Double(pt.px) - discCX
-                let dy = Double(pt.py) - discCY
+                let pxd = Double(pt.px)
+                let pyd = Double(pt.py)
+                let dx = pxd - discCX
+                let dy = pyd - discCY
                 let dist = sqrt(dx * dx + dy * dy)
                 guard dist > 1e-4 else { continue }
+                if pxd <= innerX0 || pxd >= innerX1 || pyd <= innerY0 || pyd >= innerY1 {
+                    edgeTouches += 1
+                }
+                distPts.append((dist: dist, px: pxd, py: pyd))
+
                 let ux = dx / dist
                 let uy = dy / dist
                 let along = dx * fwdX + dy * fwdY
@@ -5654,6 +5815,17 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     aheadVecY += uy * dWt
                     aheadWt += dWt
                     aheadCount += 1
+
+                    let dFrac = dist / fwdSpan
+                    for rk in 0..<4 {
+                        if dFrac >= ringMinFrac[rk] && dFrac <= ringMaxFrac[rk] {
+                            ringVecX[rk] += ux
+                            ringVecY[rk] += uy
+                            ringPosX[rk] += dx
+                            ringPosY[rk] += dy
+                            ringCount[rk] += 1
+                        }
+                    }
 
                     if dist <= nearMaxDist {
                         nearVecX += ux
@@ -5698,6 +5870,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     minimapNearSteer = correctedNavSteer
                     minimapFarSteer = correctedNavSteer
                     minimapTurnAhead = 1.0
+                    routeSteer4 = [correctedNavSteer, correctedNavSteer, correctedNavSteer, correctedNavSteer]
+                    routeTurnAheadDeg = correctedTurnDeg
                 } else {
                     if aheadCount >= max(4, minPts / 2) && aheadWt > 0.01 {
                         gpsHeadingDeg = atan2(aheadVecX, -aheadVecY) * 180.0 / Double.pi
@@ -5750,10 +5924,108 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                         minimapFarSteer = minimapNearSteer
                         minimapTurnAhead = max(0.0, min(1.0, abs(minimapNearSteer)))
                     }
+
+                    // Stage-5 4-Point Lookahead (`steer4 = [s10, s25, s50, s80]` + signed `turnAheadDeg`)
+                    let minRingPts = 2
+                    var ringValid = [false, false, false, false]
+                    var ringTurnDegs = [0.0, 0.0, 0.0, 0.0]
+                    var ringCX = [0.0, 0.0, 0.0, 0.0]
+                    var ringCY = [0.0, 0.0, 0.0, 0.0]
+                    for rk in 0..<4 {
+                        if ringCount[rk] >= minRingPts {
+                            ringValid[rk] = true
+                            let rh = atan2(ringVecX[rk], -ringVecY[rk]) * 180.0 / Double.pi
+                            ringTurnDegs[rk] = Self.wrapDegrees180(rh - refArrow)
+                            routeSteer4[rk] = max(-1.0, min(1.0, ringTurnDegs[rk] / 55.0))
+                            ringCX[rk] = ringPosX[rk] / Double(ringCount[rk])
+                            ringCY[rk] = ringPosY[rk] / Double(ringCount[rk])
+                        }
+                    }
+                    // Fill any sparse/empty ring smoothly from nearest valid ring (or fallback to near/far)
+                    for rk in 0..<4 where !ringValid[rk] {
+                        var filled = false
+                        for d in 1...3 {
+                            if rk - d >= 0 && ringValid[rk - d] {
+                                routeSteer4[rk] = routeSteer4[rk - d]
+                                ringTurnDegs[rk] = ringTurnDegs[rk - d]
+                                filled = true
+                                break
+                            }
+                            if rk + d < 4 && ringValid[rk + d] {
+                                routeSteer4[rk] = routeSteer4[rk + d]
+                                ringTurnDegs[rk] = ringTurnDegs[rk + d]
+                                filled = true
+                                break
+                            }
+                        }
+                        if !filled {
+                            routeSteer4[rk] = rk <= 1 ? minimapNearSteer : minimapFarSteer
+                            ringTurnDegs[rk] = routeSteer4[rk] * 55.0
+                        }
+                    }
+
+                    // Signed upcoming bend angle (`turnAheadDeg` in [-180, +180]): max-magnitude of far ring turn & chord bend
+                    var bestSignedDeg = 0.0
+                    for rk in 1..<4 where ringValid[rk] {
+                        if abs(ringTurnDegs[rk]) > abs(bestSignedDeg) {
+                            bestSignedDeg = ringTurnDegs[rk]
+                        }
+                    }
+                    // Chord tangent from earliest valid near ring (0 or 1) to latest valid far ring (2 or 3)
+                    let nearIdx: Int? = ringValid[1] ? 1 : (ringValid[0] ? 0 : nil)
+                    let farIdx: Int? = ringValid[3] ? 3 : (ringValid[2] ? 2 : nil)
+                    if let ni = nearIdx, let fi = farIdx, fi > ni {
+                        let bdx = ringCX[fi] - ringCX[ni]
+                        let bdy = ringCY[fi] - ringCY[ni]
+                        let bDist = sqrt(bdx * bdx + bdy * bdy)
+                        if bDist >= fwdSpan * 0.10 {
+                            let chordHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
+                            let chordTurnDeg = Self.wrapDegrees180(chordHeadingDeg - refArrow)
+                            if abs(chordTurnDeg) > abs(bestSignedDeg) {
+                                bestSignedDeg = chordTurnDeg
+                            }
+                        }
+                    }
+                    routeTurnAheadDeg = max(-180.0, min(180.0, bestSignedDeg))
+                }
+
+                // Stage-5 Destination Lock Priority 2: Active GPS route terminates strictly inside the minimap card
+                let maxAllowedEdgeTouches = max(2, activePts.count / 14)
+                if !destInMinimap && edgeTouches <= maxAllowedEdgeTouches && !distPts.isEmpty {
+                    distPts.sort { $0.dist > $1.dist }
+                    let topK = max(1, min(6, distPts.count / 12))
+                    var tipX = 0.0
+                    var tipY = 0.0
+                    for i in 0..<topK {
+                        tipX += distPts[i].px
+                        tipY += distPts[i].py
+                    }
+                    tipX /= Double(topK)
+                    tipY /= Double(topK)
+                    let tdx = tipX - discCX
+                    let tdy = tipY - discCY
+                    let tipDist = sqrt(tdx * tdx + tdy * tdy)
+                    let strictlyInside = (tipX > innerX0 && tipX < innerX1 && tipY > innerY0 && tipY < innerY1)
+                    if strictlyInside && tipDist >= rMax * 1.25 && tipDist <= fwdSpan * 0.85 {
+                        let destHeadingDeg = atan2(tdx, -tdy) * 180.0 / Double.pi
+                        let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrow)
+                        destInMinimap = true
+                        destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
+                        destDistNorm = max(0.0, min(1.0, tipDist / fwdSpan))
+                    }
                 }
                 depthAlignedBias = max(-1.0, min(1.0, gpsHeadingDeg / 60.0))
             }
         }
+
+        let routeSnap = V3RouteSnapshot(
+            active: gpsDetected,
+            steer4: routeSteer4,
+            turnAheadDeg: routeTurnAheadDeg,
+            destInMinimap: destInMinimap,
+            destBearing: destBearing,
+            destDistNorm: destDistNorm
+        )
 
         return V3MinimapNavSnapshot(
             arrowDetected: arrowDetected,
@@ -5772,7 +6044,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             gpsUturnNeeded: gpsUturnNeeded,
             minimapNearSteer: minimapNearSteer,
             minimapFarSteer: minimapFarSteer,
-            minimapTurnAhead: minimapTurnAhead
+            minimapTurnAhead: minimapTurnAhead,
+            route: routeSnap
         )
     }
 

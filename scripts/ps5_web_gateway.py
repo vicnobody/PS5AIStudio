@@ -2033,7 +2033,7 @@ def _load_featured_clips_by_epoch() -> tuple[Dict[int, List[Dict[str, Any]]], Di
             ep_num = int(ep_val.get("epoch") or 0)
             fcs = ep_val.get("featuredClips")
             if ep_num > 0 and isinstance(fcs, list) and fcs:
-                by_epoch[ep_num] = [_serialize_clip(c) for c in fcs[:2] if isinstance(c, dict)]
+                by_epoch[ep_num] = [_serialize_clip(c) for c in fcs[:3] if isinstance(c, dict)]
 
     for ep_num, clist in grouped.items():
         if ep_num in by_epoch and by_epoch[ep_num]:
@@ -2058,6 +2058,59 @@ def _load_featured_clips_by_epoch() -> tuple[Dict[int, List[Dict[str, Any]]], Di
     return by_epoch, chart_drive_by_epoch, drive_root_url
 
 
+def _derive_epoch_insights(ep: Dict[str, Any]) -> List[str]:
+    """Return 2-3 concise Traditional Chinese insight bullets (<= 28 chars each)."""
+    raw = ep.get("insights")
+    if isinstance(raw, list):
+        cleaned = [str(x).strip() for x in raw if str(x).strip()]
+        if cleaned:
+            return cleaned[:3]
+    out: List[str] = []
+    sc = float(ep.get("finalScore") or 0.0)
+    pk = float(ep.get("peakScore") or 0.0)
+    td = float(ep.get("T_dead_min") or 0.0)
+    ue = float(ep.get("U_eff_pct") or 0.0)
+    sells = int(ep.get("sells") or 0)
+    st = int(ep.get("steals") or 0)
+    gps = int(ep.get("gpsLocks") or 0)
+    sv = int(ep.get("survivals") or 0)
+    fail = str(ep.get("topFailureCause") or "").strip()
+
+    if sells > 0:
+        out.append(f"成功賣車 {sells} 輛！得分 {sc:,.0f}")
+    elif sc >= 12000:
+        out.append(f"高分爆發 {sc:,.0f}（U_eff {ue:.0f}%）")
+    elif sc >= 7000:
+        out.append(f"穩健推進 {sc:,.0f}，峰值 {pk:,.0f}")
+    elif sc < 0:
+        out.append(f"失分轉負 {sc:,.0f}（T_dead {td:.1f}m）")
+    else:
+        out.append(f"終盤 {sc:,.0f}，有效率 {ue:.0f}%")
+
+    if td <= 0.35:
+        out.append(f"極致低死時 T_dead 僅 {td*60:.0f}s")
+    elif st > 0 or gps > 0 or sv > 0:
+        out.append(f"完成 {st} 偷車 / {gps} 導航 / {sv} 逃生")
+
+    if fail and fail.lower() not in ("none", "none (clean)"):
+        fl = fail.lower()
+        if "water" in fl:
+            out.append("主瓶頸：水域落水延遲上岸")
+        elif "wall" in fl or "pillar" in fl:
+            out.append("主瓶頸：卡牆/柱子滯留耗時")
+        elif "pause" in fl:
+            out.append("主瓶頸：誤觸暫停選單干擾")
+        elif "busted" in fl or "wasted" in fl:
+            out.append("主瓶頸：遭警逮捕或重生扣分")
+        elif "stall" in fl:
+            out.append("主瓶頸：原地停滯缺乏位移")
+        else:
+            out.append(f"主瓶頸：{fail[:20]}")
+    else:
+        out.append("全程無重大失誤，表現潔淨")
+    return out[:3]
+
+
 def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]) -> Dict[str, Any]:
     now_local = datetime.now().astimezone()
     sec_in_15m = (now_local.minute % 15) * 60 + now_local.second
@@ -2066,9 +2119,9 @@ def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]
     phase_code = "RUN" if is_run_window else "PIT_STOP"
     rem_sec = (600 - sec_in_15m) if is_run_window else (900 - sec_in_15m)
 
-    # Compute 12h sprint slot (Epoch 1..48 starting 19:00 local)
+    # Compute 24h extended sprint slot (Epoch 1..96 starting 19:00 local)
     mins_since_19 = ((now_local.hour - 19) % 24) * 60 + now_local.minute
-    sprint_slot = (mins_since_19 // 15) + 1 if mins_since_19 < 12 * 60 else 0
+    sprint_slot = (mins_since_19 // 15) + 1 if mins_since_19 < 24 * 60 else 0
 
     live_data: Optional[Dict[str, Any]] = None
     if SCOREBOARD_LIVE_PATH.exists():
@@ -2089,12 +2142,19 @@ def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]
             history_list = []
 
     charts: List[str] = []
+    chart_by_ep: Dict[int, str] = {}
     if SCOREBOARD_CHARTS_DIR.exists():
         try:
             charts = sorted(
                 [p.name for p in SCOREBOARD_CHARTS_DIR.glob("*.png") if p.is_file()],
                 reverse=True,
-            )[:48]
+            )[:120]
+            for cname in charts:
+                m_ep = re.match(r"epoch_(\d+)_", cname)
+                if m_ep:
+                    e_n = int(m_ep.group(1))
+                    if e_n not in chart_by_ep:
+                        chart_by_ep[e_n] = cname
         except Exception:
             charts = []
 
@@ -2107,12 +2167,15 @@ def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]
 
     featured_by_epoch, chart_drive_by_epoch, drive_root_url = _load_featured_clips_by_epoch()
     enriched_history: List[Dict[str, Any]] = []
-    for entry in history_list[-48:]:
+    for entry in history_list[-120:]:
         ep_copy = dict(entry)
         ep_num = int(ep_copy.get("epochId") or 0)
         ep_copy["featuredClips"] = featured_by_epoch.get(ep_num, [])
+        if not ep_copy.get("chartFile") and ep_num in chart_by_ep:
+            ep_copy["chartFile"] = chart_by_ep[ep_num]
         if ep_num in chart_drive_by_epoch and not ep_copy.get("chartDriveUrl"):
             ep_copy["chartDriveUrl"] = chart_drive_by_epoch[ep_num]
+        ep_copy["insights"] = _derive_epoch_insights(ep_copy)
         enriched_history.append(ep_copy)
 
     return {
@@ -2126,7 +2189,7 @@ def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]
             "cycleTotalSec": 900,
             "runDurationSec": 600,
             "sprintSlot": sprint_slot,
-            "sprintTotal": 48,
+            "sprintTotal": 96,
         },
         "upstream": {
             "online": _upstream_online,
@@ -9098,11 +9161,55 @@ a.chart-link:hover{text-decoration:underline;}
 .clip-pill:hover{filter:brightness(1.18);}
 .clip-sub{font-size:10px;padding:2px 5px;border-radius:5px;border:1px solid #334155;background:#0a1222;color:#93c5fd;text-decoration:none;font-weight:800;}
 .clip-sub:hover{background:#172554;color:#e0f2fe;}
-.vmodal-bg{position:fixed;inset:0;background:rgba(2,6,15,.84);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;z-index:999;padding:14px;}
+.vmodal-bg{position:fixed;inset:0;background:rgba(2,6,15,.86);backdrop-filter:blur(5px);display:none;align-items:center;justify-content:center;z-index:1100;padding:14px;}
 .vmodal-bg.open{display:flex;}
 .vmodal{width:min(960px,96vw);background:#0c1426;border:1px solid #2d4670;border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:9px;box-shadow:0 24px 60px rgba(0,0,0,.65);}
 .vmodal-hd{display:flex;align-items:center;gap:10px;}
 .vmodal video{width:100%;max-height:72vh;background:#000;border-radius:9px;border:1px solid #1e2d48;}
+/* Interactive Epoch Trend Strip + Inline Insights + Swipeable PNG Lightbox Carousel */
+.trend-strip{display:flex;align-items:flex-end;gap:3px;height:86px;padding:8px 6px 4px;background:#070c17;border:1px solid #1c2a44;border-radius:9px;overflow-x:auto;}
+.tbar-col{flex:1 0 11px;min-width:11px;max-width:22px;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:2px;cursor:pointer;border:none;background:transparent;padding:0;position:relative;}
+.tbar-col:hover .tbar-fill{filter:brightness(1.3);transform:scaleY(1.04);}
+.tbar-fill{width:100%;border-radius:3px 3px 1px 1px;min-height:4px;transition:transform .12s ease,filter .12s ease;}
+.tbar-lbl{font-size:8.5px;color:#64748b;line-height:1;font-weight:700;}
+.tbar-col:hover .tbar-lbl{color:#e2e8f0;}
+.ins-cell{display:flex;flex-direction:column;gap:3px;max-width:290px;white-space:normal;}
+.ins-pill{display:inline-block;font-size:10.5px;line-height:1.3;padding:2px 6px;border-radius:5px;background:#0b172b;border:1px solid #1f3354;color:#cbd5e1;font-weight:600;}
+.ins-pill.first{color:#e0f2fe;border-color:#2c4d7a;background:#0e203b;}
+.ep-open-btn{background:transparent;border:none;color:inherit;cursor:pointer;padding:0;font:inherit;display:inline-flex;align-items:center;gap:4px;text-align:left;}
+.ep-open-btn:hover{color:#38bdf8;text-decoration:underline;}
+.chart-open-btn{background:#0b1e36;border:1px solid #2b507e;color:#7dd3fc;border-radius:6px;padding:3px 7px;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;}
+.chart-open-btn:hover{background:#123055;color:#e0f2fe;border-color:#38bdf8;}
+.gallery-launch-btn{background:linear-gradient(135deg,#0c3657,#1c2356);border:1px solid #38bdf8;color:#e0f2fe;border-radius:8px;padding:4px 10px;font-size:11.5px;font-weight:800;cursor:pointer;white-space:nowrap;}
+.gallery-launch-btn:hover{filter:brightness(1.16);}
+.elb-bg{position:fixed;inset:0;background:rgba(3,7,18,.9);backdrop-filter:blur(7px);display:none;align-items:center;justify-content:center;z-index:1000;padding:10px;}
+.elb-bg.open{display:flex;}
+.elb{width:min(1180px,97vw);max-height:95vh;overflow-y:auto;background:#0b1324;border:1px solid #2c4673;border-radius:16px;padding:12px 14px;display:flex;flex-direction:column;gap:9px;box-shadow:0 28px 70px rgba(0,0,0,.78);}
+.elb-hd{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
+.elb-title{font-size:15px;font-weight:900;color:#f8fafc;}
+.elb-select{background:#091122;color:#e2e8f0;border:1px solid #2b426a;border-radius:7px;padding:3px 7px;font-size:11.5px;font-weight:800;cursor:pointer;}
+.elb-kpis{display:flex;flex-wrap:wrap;gap:6px;align-items:center;}
+.elb-kpi{padding:3px 8px;border-radius:7px;background:#081020;border:1px solid #1d2f4e;font-size:11px;font-weight:800;color:#cbd5e1;white-space:nowrap;}
+.elb-stage{position:relative;background:#050912;border:1px solid #1d2e4c;border-radius:11px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:240px;touch-action:pan-y;user-select:none;cursor:grab;}
+.elb-stage.dragging{cursor:grabbing;}
+.elb-img{max-width:100%;max-height:56vh;width:auto;height:auto;display:block;object-fit:contain;pointer-events:none;transition:transform .16s ease,opacity .16s ease;}
+.elb-nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(9,16,32,.82);border:1px solid #335280;color:#e0f2fe;border-radius:999px;padding:8px 13px;font-size:13px;font-weight:900;cursor:pointer;backdrop-filter:blur(4px);z-index:3;}
+.elb-nav:hover:not(:disabled){background:#143054;border-color:#38bdf8;}
+.elb-nav:disabled{opacity:.28;cursor:not-allowed;}
+.elb-nav.prev{left:10px;}
+.elb-nav.next{right:10px;}
+@media (max-width:680px){.elb-nav{display:none;}}
+.elb-mob-nav{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.elb-btn{background:#11223d;border:1px solid #2d4c7c;color:#e0f2fe;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:800;cursor:pointer;}
+.elb-btn:hover:not(:disabled){background:#19345d;border-color:#38bdf8;}
+.elb-btn:disabled{opacity:.35;cursor:not-allowed;}
+.elb-insights{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px;}
+.elb-ins-card{background:linear-gradient(135deg,#0d1c34,#091426);border:1px solid #24406b;border-radius:9px;padding:7px 10px;font-size:12px;font-weight:700;color:#e0f2fe;display:flex;align-items:flex-start;gap:6px;}
+.elb-clips{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:2px;}
+.elb-scrub{display:flex;align-items:flex-end;gap:2px;height:36px;padding:4px 6px;background:#070c17;border:1px solid #192842;border-radius:8px;overflow-x:auto;}
+.elb-sbar{flex:1 0 7px;min-width:7px;max-width:16px;border-radius:2px 2px 0 0;cursor:pointer;border:none;padding:0;opacity:.62;transition:opacity .12s,transform .12s;}
+.elb-sbar:hover{opacity:.95;}
+.elb-sbar.active{opacity:1;outline:2px solid #f8fafc;outline-offset:1px;transform:scaleY(1.06);}
 </style>
 </head>
 <body>
@@ -9193,11 +9300,25 @@ a.chart-link:hover{text-decoration:underline;}
     </div>
   </div>
 
-  <!-- Epoch History Table (Epoch 1..48) -->
+  <!-- Interactive Multi-Epoch Score Trend & Chart Gallery Launcher -->
   <div class="card">
     <div class="card-hd">
-      <span class="card-title">📊 Epoch History Table (Epoch 1..48)</span>
-      <div style="display:flex;align-items:center;gap:10px;">
+      <span class="card-title">🖼️ 歷屆 Epoch 走勢與圖表輪播（點擊任意柱狀或下方 PNG 即可左右滑動檢視全部）</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="gallery-launch-btn" id="btnOpenGallery" onclick="openLatestLightbox()">🖼️ 滑動檢視全部圖表</button>
+        <span class="mono" id="trendMeta" style="font-size:11px;color:#94a3b8;">← / → 鍵盤 • 手勢滑動</span>
+      </div>
+    </div>
+    <div class="trend-strip" id="epochTrendStrip">
+      <div class="mono" style="color:#64748b;padding:12px;">Loading epoch trend bars...</div>
+    </div>
+  </div>
+
+  <!-- Epoch History Table (Epoch 1..96) -->
+  <div class="card">
+    <div class="card-hd">
+      <span class="card-title">📊 Epoch History Table (24-Hr Sprint · Epoch 1..96)</span>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
         <a id="driveLibLink" class="chart-link mono" href="#" target="_blank" style="display:none;font-size:11px;color:#86efac;">📁 Drive 30FPS 影片庫 ↗</a>
         <span class="mono" id="histSummary" style="font-size:11px;color:#94a3b8;">0 completed epochs</span>
       </div>
@@ -9206,14 +9327,43 @@ a.chart-link:hover{text-decoration:underline;}
       <table>
         <thead>
           <tr>
-            <th>Epoch</th><th>Window</th><th>Final S(t)</th><th>Peak S(t)</th><th>B(t)</th><th>T_dead</th><th>A(t)</th><th>U_eff</th><th>Sells</th><th>精選影片 (Featured Clips)</th><th>Top Failure Cause</th><th>Chart</th>
+            <th>Epoch</th><th>Window</th><th>Final S(t)</th><th>Peak S(t)</th><th>B(t)</th><th>T_dead</th><th>A(t)</th><th>U_eff</th><th>Sells</th><th>重點結論 (Insights)</th><th>精選影片 (Featured Clips)</th><th>Chart</th>
           </tr>
         </thead>
         <tbody class="mono" id="histTbody">
-          <tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for 19:00 Epoch 1 launch!</td></tr>
+          <tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for Epoch 1 launch!</td></tr>
         </tbody>
       </table>
     </div>
+  </div>
+</div>
+
+<!-- Interactive Swipeable Epoch PNG Lightbox Carousel -->
+<div class="elb-bg" id="epochLightbox" onclick="if(event.target===this)closeEpochLightbox()">
+  <div class="elb">
+    <div class="elb-hd">
+      <span class="elb-title mono" id="elbTitle">E-- · --:--–--:--</span>
+      <span class="pill mono" id="elbCounter">0 / 0</span>
+      <select class="elb-select mono" id="elbSelect" onchange="jumpEpochLightbox(Number(this.value))" aria-label="Jump to Epoch"></select>
+      <a class="clip-sub mono" id="elbRawLink" href="#" target="_blank" style="margin-left:auto;display:none;">🖼️ 原圖 ↗</a>
+      <a class="clip-sub mono" id="elbDriveChart" href="#" target="_blank" style="display:none;">☁️ Drive PNG ↗</a>
+      <button type="button" class="elb-btn" onclick="closeEpochLightbox()">✕ 關閉</button>
+    </div>
+    <div class="elb-kpis mono" id="elbKpis"></div>
+    <div class="elb-stage" id="elbStage">
+      <button type="button" class="elb-nav prev" id="elbPrevFloat" onclick="stepEpochLightbox(-1)">◀ 上一輪</button>
+      <img class="elb-img" id="elbImg" alt="Epoch Scoreboard Chart" draggable="false"/>
+      <div class="mono" id="elbEmpty" style="display:none;color:#64748b;padding:28px;">此輪尚無 PNG 圖表</div>
+      <button type="button" class="elb-nav next" id="elbNextFloat" onclick="stepEpochLightbox(1)">下一輪 ▶</button>
+    </div>
+    <div class="elb-mob-nav">
+      <button type="button" class="elb-btn" id="elbPrevBtn" onclick="stepEpochLightbox(-1)">◀ 上一輪</button>
+      <span class="mono" id="elbSwipeHint" style="font-size:11px;color:#94a3b8;">左右滑動 / 拖曳 / 鍵盤 ← → 切換 · Esc 關閉</span>
+      <button type="button" class="elb-btn" id="elbNextBtn" onclick="stepEpochLightbox(1)">下一輪 ▶</button>
+    </div>
+    <div class="elb-insights" id="elbInsights"></div>
+    <div class="elb-clips" id="elbClips"></div>
+    <div class="elb-scrub" id="elbScrub"></div>
   </div>
 </div>
 
@@ -9415,7 +9565,216 @@ function closeClipModal(){
   bg.classList.remove('open');
   try { vid.pause(); vid.removeAttribute('src'); vid.load(); } catch (_) {}
 }
-window.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeClipModal(); });
+window.addEventListener('keydown', ev => {
+  const clipOpen = document.getElementById('clipModal').classList.contains('open');
+  if (ev.key === 'Escape'){
+    if (clipOpen) { closeClipModal(); return; }
+    if (elbOpen) { closeEpochLightbox(); return; }
+  }
+  if (!clipOpen && elbOpen){
+    if (ev.key === 'ArrowLeft'){ ev.preventDefault(); stepEpochLightbox(-1); }
+    else if (ev.key === 'ArrowRight'){ ev.preventDefault(); stepEpochLightbox(1); }
+  }
+});
+
+let historyAsc = [];
+let elbOpen = false;
+let elbEpochId = 0;
+
+function epochBarColor(e){
+  const eid = Number(e.epochId || 0);
+  const sc = Number(e.finalScore || 0);
+  if (eid > 0 && eid <= 5) return '#64748b';
+  if (sc >= 12000) return '#22d3ee';
+  if (sc >= 7000) return '#22c55e';
+  if (sc >= 0) return '#facc15';
+  return '#ef4444';
+}
+
+function renderTrendStrip(asc){
+  const box = document.getElementById('epochTrendStrip');
+  if (!box) return;
+  if (!asc || !asc.length){
+    box.innerHTML = '<div class="mono" style="color:#64748b;padding:12px;">Waiting for completed epochs...</div>';
+    return;
+  }
+  const strictMax = Math.max(5000, ...asc.filter(e => Number(e.epochId || 0) > 5).map(e => Number(e.finalScore || 0)));
+  box.innerHTML = asc.map(e => {
+    const eid = Number(e.epochId || 0);
+    const sc = Number(e.finalScore || 0);
+    const hPct = eid <= 5 ? Math.min(72, Math.max(18, (Math.max(0, sc) / 40000) * 72)) : (sc <= 0 ? 12 : Math.min(100, Math.max(14, (sc / strictMax) * 100)));
+    const col = epochBarColor(e);
+    const ins0 = (e.insights && e.insights[0]) ? ` — ${e.insights[0]}` : '';
+    const tip = `E${String(eid).padStart(2,'0')} · S=${sc.toFixed(1)} · T_dead=${Number(e.T_dead_min||0).toFixed(2)}m${ins0}`;
+    return `<button type="button" class="tbar-col" title="${esc(tip)}" onclick="openEpochLightbox(${eid})"><span class="tbar-fill" style="height:${hPct.toFixed(0)}%;background:${col};"></span><span class="tbar-lbl mono">${eid}</span></button>`;
+  }).join('');
+}
+
+function renderElbScrubber(){
+  const box = document.getElementById('elbScrub');
+  if (!box || !historyAsc.length) return;
+  const strictMax = Math.max(5000, ...historyAsc.filter(e => Number(e.epochId || 0) > 5).map(e => Number(e.finalScore || 0)));
+  box.innerHTML = historyAsc.map(e => {
+    const eid = Number(e.epochId || 0);
+    const sc = Number(e.finalScore || 0);
+    const hPct = eid <= 5 ? 45 : (sc <= 0 ? 18 : Math.min(100, Math.max(18, (sc / strictMax) * 100)));
+    const active = eid === elbEpochId ? ' active' : '';
+    return `<button type="button" class="elb-sbar${active}" title="E${String(eid).padStart(2,'0')} (${sc.toFixed(0)})" style="height:${hPct.toFixed(0)}%;background:${epochBarColor(e)};" onclick="openEpochLightbox(${eid})"></button>`;
+  }).join('');
+}
+
+function renderEpochLightbox(){
+  if (!historyAsc.length) return;
+  let idx = historyAsc.findIndex(e => Number(e.epochId || 0) === elbEpochId);
+  if (idx < 0) idx = historyAsc.length - 1;
+  const e = historyAsc[idx];
+  elbEpochId = Number(e.epochId || 0);
+  const eidStr = `E${String(elbEpochId).padStart(2,'0')}`;
+  const win = String(e.startedAt || '').slice(11, 16) + '–' + String(e.endedAt || '').slice(11, 16);
+  const isLegacy = elbEpochId > 0 && elbEpochId <= 5;
+  document.getElementById('elbTitle').textContent = `${eidStr} · ${win}${isLegacy ? ' (LEGACY)' : ''}`;
+  document.getElementById('elbCounter').textContent = `${idx + 1} / ${historyAsc.length}`;
+
+  const sel = document.getElementById('elbSelect');
+  if (sel.options.length !== historyAsc.length){
+    sel.innerHTML = historyAsc.slice().reverse().map(it => {
+      const id = Number(it.epochId || 0);
+      return `<option value="${id}">E${String(id).padStart(2,'0')} · S=${Number(it.finalScore||0).toFixed(0)}</option>`;
+    }).join('');
+  }
+  sel.value = String(elbEpochId);
+
+  const sc = Number(e.finalScore || 0);
+  const scCol = isLegacy ? '#94a3b8' : (sc >= 0 ? '#4ade80' : '#f87171');
+  const td = Number(e.T_dead_min || 0);
+  const tdCol = td > 2 ? '#f87171' : (td <= 0.4 ? '#4ade80' : '#facc15');
+  document.getElementById('elbKpis').innerHTML = [
+    `<span class="elb-kpi" style="color:${scCol};border-color:${scCol}55;">Final S: ${sc.toFixed(1)}</span>`,
+    `<span class="elb-kpi">Peak: ${Number(e.peakScore||0).toFixed(1)}</span>`,
+    `<span class="elb-kpi" style="color:#38bdf8;">B: ${Number(e.B||0).toFixed(1)}</span>`,
+    `<span class="elb-kpi" style="color:${tdCol};">T_dead: ${td.toFixed(2)}m</span>`,
+    `<span class="elb-kpi">A: ${Number(e.A||0).toFixed(2)}x</span>`,
+    `<span class="elb-kpi" style="color:#22d3ee;">U_eff: ${Number(e.U_eff_pct||0).toFixed(1)}%</span>`,
+    `<span class="elb-kpi">偷:${e.steals||0} GPS:${e.gpsLocks||0} 逃:${e.survivals||0}</span>`,
+    `<span class="elb-kpi" style="color:#facc15;">SELL: ${e.sells||0}</span>`,
+  ].join('');
+
+  const localChart = e.chartFile ? `/api/v3/scoreboard/chart/${encodeURIComponent(e.chartFile)}` : '';
+  const img = document.getElementById('elbImg');
+  const emp = document.getElementById('elbEmpty');
+  const rawL = document.getElementById('elbRawLink');
+  const drvL = document.getElementById('elbDriveChart');
+  if (localChart){
+    img.src = localChart;
+    img.style.display = 'block';
+    emp.style.display = 'none';
+    rawL.href = localChart;
+    rawL.style.display = 'inline-block';
+  } else {
+    img.removeAttribute('src');
+    img.style.display = 'none';
+    emp.style.display = 'block';
+    rawL.style.display = 'none';
+  }
+  if (e.chartDriveUrl){
+    drvL.href = e.chartDriveUrl;
+    drvL.style.display = 'inline-block';
+  } else {
+    drvL.style.display = 'none';
+  }
+
+  const insList = (e.insights && e.insights.length) ? e.insights : ['尚無本輪摘要結論'];
+  document.getElementById('elbInsights').innerHTML = insList.map((txt, i) =>
+    `<div class="elb-ins-card"><span style="color:${i===0?'#38bdf8':(i===1?'#4ade80':'#facc15')};">💡</span><span>${esc(txt)}</span></div>`
+  ).join('');
+
+  const clips = e.featuredClips || [];
+  const clipsBox = document.getElementById('elbClips');
+  if (clips.length){
+    clipsBox.innerHTML = '<span class="mono" style="font-size:11px;color:#94a3b8;font-weight:800;">🎬 30FPS 影片:</span>' + renderFeaturedClipsCell(clips);
+  } else {
+    clipsBox.innerHTML = '<span class="mono" style="font-size:11px;color:#64748b;">🎬 本輪尚無精選影片</span>';
+  }
+
+  const atFirst = idx <= 0;
+  const atLast = idx >= historyAsc.length - 1;
+  document.getElementById('elbPrevFloat').disabled = atFirst;
+  document.getElementById('elbPrevBtn').disabled = atFirst;
+  document.getElementById('elbNextFloat').disabled = atLast;
+  document.getElementById('elbNextBtn').disabled = atLast;
+  renderElbScrubber();
+}
+
+function openEpochLightbox(epochId){
+  if (!historyAsc.length) return;
+  elbEpochId = Number(epochId || 0);
+  elbOpen = true;
+  renderEpochLightbox();
+  document.getElementById('epochLightbox').classList.add('open');
+}
+function openLatestLightbox(){
+  if (!historyAsc.length) return;
+  openEpochLightbox(Number(historyAsc[historyAsc.length - 1].epochId || 0));
+}
+function jumpEpochLightbox(epochId){
+  if (!epochId) return;
+  elbEpochId = epochId;
+  renderEpochLightbox();
+}
+function stepEpochLightbox(delta){
+  if (!historyAsc.length) return;
+  let idx = historyAsc.findIndex(e => Number(e.epochId || 0) === elbEpochId);
+  if (idx < 0) idx = historyAsc.length - 1;
+  const nextIdx = Math.max(0, Math.min(historyAsc.length - 1, idx + delta));
+  if (nextIdx === idx) return;
+  elbEpochId = Number(historyAsc[nextIdx].epochId || 0);
+  const img = document.getElementById('elbImg');
+  img.style.transform = `translateX(${delta > 0 ? '-18px' : '18px'})`;
+  img.style.opacity = '0.5';
+  setTimeout(() => {
+    renderEpochLightbox();
+    img.style.transform = 'translateX(0)';
+    img.style.opacity = '1';
+  }, 60);
+}
+function closeEpochLightbox(){
+  elbOpen = false;
+  document.getElementById('epochLightbox').classList.remove('open');
+}
+
+// Touch & Mouse Drag Swipe on Lightbox Chart Stage
+(function bindLightboxSwipe(){
+  const stage = document.getElementById('elbStage');
+  const img = document.getElementById('elbImg');
+  if (!stage || !img) return;
+  let startX = 0, startY = 0, curDx = 0, dragging = false;
+  const begin = (x, y) => { startX = x; startY = y; curDx = 0; dragging = true; stage.classList.add('dragging'); img.style.transition = 'none'; };
+  const move = (x, y) => {
+    if (!dragging) return;
+    const dx = x - startX, dy = y - startY;
+    if (Math.abs(dx) > Math.abs(dy) * 0.8){
+      curDx = dx;
+      img.style.transform = `translateX(${Math.max(-140, Math.min(140, dx * 0.55))}px)`;
+    }
+  };
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    stage.classList.remove('dragging');
+    img.style.transition = 'transform .16s ease,opacity .16s ease';
+    img.style.transform = 'translateX(0)';
+    if (curDx <= -48) stepEpochLightbox(1);
+    else if (curDx >= 48) stepEpochLightbox(-1);
+    curDx = 0;
+  };
+  stage.addEventListener('touchstart', ev => { if (ev.touches.length === 1) begin(ev.touches[0].clientX, ev.touches[0].clientY); }, {passive:true});
+  stage.addEventListener('touchmove', ev => { if (ev.touches.length === 1) move(ev.touches[0].clientX, ev.touches[0].clientY); }, {passive:true});
+  stage.addEventListener('touchend', end);
+  stage.addEventListener('touchcancel', end);
+  stage.addEventListener('mousedown', ev => { if (ev.target.closest('button')) return; begin(ev.clientX, ev.clientY); });
+  window.addEventListener('mousemove', ev => { if (dragging) move(ev.clientX, ev.clientY); });
+  window.addEventListener('mouseup', end);
+})();
 
 function renderFeaturedClipsCell(clips){
   if (!clips || !clips.length){
@@ -9439,16 +9798,29 @@ function renderFeaturedClipsCell(clips){
   }).join('') + '</div>';
 }
 
+function renderInsightsCell(insights){
+  const list = (insights && insights.length) ? insights.slice(0, 2) : [];
+  if (!list.length) return '<span style="color:#475569;">-</span>';
+  return '<div class="ins-cell">' + list.map((s, i) => `<span class="ins-pill${i === 0 ? ' first' : ''}">${esc(s)}</span>`).join('') + '</div>';
+}
+
 function renderHistory(hist, driveRootUrl){
-  const list = (hist || []).slice().reverse();
+  const asc = (hist || []).slice().sort((a, b) => Number(a.epochId || 0) - Number(b.epochId || 0));
+  historyAsc = asc;
+  renderTrendStrip(asc);
+  const btnGal = document.getElementById('btnOpenGallery');
+  if (btnGal && asc.length){
+    btnGal.textContent = `🖼️ 滑動檢視全部圖表 (E01–E${String(asc[asc.length - 1].epochId || asc.length).padStart(2,'0')})`;
+  }
+  const list = asc.slice().reverse();
   const libEl = document.getElementById('driveLibLink');
   if (libEl && driveRootUrl){
     libEl.href = driveRootUrl;
     libEl.style.display = 'inline';
   }
-  document.getElementById('histSummary').textContent = `${list.length} / 48 completed epochs`;
+  document.getElementById('histSummary').textContent = `${list.length} / 96 completed epochs`;
   if (!list.length){
-    document.getElementById('histTbody').innerHTML = '<tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for 19:00 Epoch 1 launch!</td></tr>';
+    document.getElementById('histTbody').innerHTML = '<tr><td colspan="12" style="text-align:center;color:#64748b;padding:16px;">No finalized epochs yet — ready for Epoch 1 launch!</td></tr>';
     return;
   }
   let insertedDivider = false;
@@ -9463,11 +9835,16 @@ function renderHistory(hist, driveRootUrl){
     const sc = Number(e.finalScore || 0);
     const scCol = isLegacy ? '#94a3b8' : (sc >= 0 ? '#4ade80' : '#f87171');
     const chartHref = e.chartFile ? `/api/v3/scoreboard/chart/${encodeURIComponent(e.chartFile)}` : (e.chartDriveUrl || '');
-    const chartCell = chartHref ? `<a class="chart-link" href="${esc(chartHref)}" target="_blank">PNG ↗</a>` : '-';
+    const chartCell = chartHref
+      ? `<button type="button" class="chart-open-btn" onclick="openEpochLightbox(${eid})" title="開啟互動式圖表輪播">🖼️ 檢視</button> <a class="chart-link" href="${esc(chartHref)}" target="_blank" title="新分頁開啟原圖">↗</a>`
+      : '-';
     const win = String(e.startedAt || '').slice(11, 16) + '–' + String(e.endedAt || '').slice(11, 16);
     const clipsHtml = renderFeaturedClipsCell(e.featuredClips);
-    const epBadge = isLegacy ? `<b>E${String(eid).padStart(2,'0')}</b> <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:#1e293b;color:#94a3b8;border:1px solid #334155;">LEGACY</span>` : `<b>E${String(eid).padStart(2,'0')}</b>`;
-    return divRow + `<tr style="${isLegacy ? 'opacity:0.72;' : ''}">
+    const insHtml = renderInsightsCell(e.insights);
+    const epBadge = isLegacy
+      ? `<button type="button" class="ep-open-btn" onclick="openEpochLightbox(${eid})"><b>E${String(eid).padStart(2,'0')}</b> <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:#1e293b;color:#94a3b8;border:1px solid #334155;">LEGACY</span></button>`
+      : `<button type="button" class="ep-open-btn" onclick="openEpochLightbox(${eid})"><b>E${String(eid).padStart(2,'0')}</b></button>`;
+    return divRow + `<tr style="${isLegacy ? 'opacity:0.74;' : ''}">
       <td>${epBadge}</td>
       <td>${esc(win)}</td>
       <td style="color:${scCol};font-weight:900;">${sc.toFixed(1)}</td>
@@ -9477,8 +9854,8 @@ function renderHistory(hist, driveRootUrl){
       <td>${Number(e.A || 0).toFixed(2)}x</td>
       <td>${Number(e.U_eff_pct || 0).toFixed(1)}%</td>
       <td style="color:#facc15;font-weight:900;">${e.sells || 0}</td>
+      <td style="text-align:left;">${insHtml}</td>
       <td style="text-align:left;">${clipsHtml}</td>
-      <td>${esc(e.topFailureCause || 'none')}</td>
       <td>${chartCell}</td>
     </tr>`;
   }).join('');

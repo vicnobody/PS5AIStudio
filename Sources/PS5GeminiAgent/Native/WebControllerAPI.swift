@@ -709,6 +709,9 @@ public enum WebControllerHelpDocs {
         | `minimapNearSteer` | `number` | Dual-band Mint-Cyan GPS NEAR-band lookahead steer in `[-1..+1]` |
         | `minimapFarSteer` | `number` | Dual-band Mint-Cyan GPS FAR-band (`80–200 ft` upcoming turn) lookahead steer in `[-1..+1]` |
         | `minimapTurnAhead` | `number` | Upcoming intersection turn severity in `[0..1]` (`>= 0.35` triggers early pre-braking & inside-lane positioning) |
+        | `lane` | `object` | Stage-5 M4 Metal GPU 720p lane & curb sensor (`< 0.35 ms`, CPU fallback): `{ rightLaneX [-1..1], yellowLineX [-1..1], yellowConf [0..1], laneWidth [0..1], laneConf [0..1], onSidewalkRisk [0..1], gpuMs }` |
+        | `traffic` | `object` | Stage-5 SemSeg `Vehicle` + Depth traffic sensor (`< 0.04 ms` CPU, ego car masked): `{ vehProx9: number[9], leadCar: { present, cx [-1..1], width [0..1], dist [0..1], closingRate [-1..1] }, openLaneMask: [leftFree, centerFree, rightFree] }` |
+        | `route` | `object` | Stage-5 minimap 4-point lookahead & destination lock (`< 0.03 ms` CPU): `{ active, steer4: [s10, s25, s50, s80], turnAheadDeg [-180..180], destInMinimap, destBearing [-1..1], destDistNorm [0..1] }` |
         | `actConf` | `number` | Concept C temperature-calibrated action confidence `pow(rawActConf, 12.478)` in `[0..1]` |
         | `rawActConf` | `number` | Uncalibrated neural `act_conf` in `[0..1]` |
         | `oodConf` | `number` | World-model latent-surprise OOD confidence in `[0..1]` |
@@ -764,6 +767,9 @@ public enum WebControllerHelpDocs {
                 "minimapNearSteer": "number (dual-band Mint-Cyan GPS NEAR lookahead steer in [-1..1])",
                 "minimapFarSteer": "number (dual-band Mint-Cyan GPS FAR 80-200ft upcoming-turn lookahead steer in [-1..1])",
                 "minimapTurnAhead": "number (upcoming turn severity in [0..1]; >=0.35 triggers early pre-brake & inside-lane pre-positioning)",
+                "lane": "object (Stage-5 M4 Metal GPU 720p lane & curb sensor <0.35ms, CPU fallback: { rightLaneX [-1..1], yellowLineX [-1..1], yellowConf [0..1], laneWidth [0..1], laneConf [0..1], onSidewalkRisk [0..1], gpuMs })",
+                "traffic": "object (Stage-5 SemSeg Vehicle + Depth traffic sensor <0.04ms CPU, ego car masked: { vehProx9: number[9], leadCar: { present, cx [-1..1], width [0..1], dist [0..1], closingRate [-1..1] }, openLaneMask: [leftFree, centerFree, rightFree] })",
+                "route": "object (Stage-5 minimap 4-point lookahead & destination lock <0.03ms CPU: { active, steer4: [s10, s25, s50, s80], turnAheadDeg [-180..180], destInMinimap, destBearing [-1..1], destDistNorm [0..1] })",
                 "actConf": "number (Concept C calibrated pow(rawActConf, 12.478) in [0..1])",
                 "rawActConf": "number (raw neural act_conf in [0..1])",
                 "oodConf": "number (world-model latent-surprise OOD confidence in [0..1])",

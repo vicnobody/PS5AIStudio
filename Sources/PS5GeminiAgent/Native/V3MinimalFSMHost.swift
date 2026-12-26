@@ -48,6 +48,9 @@ public struct MinimalObs {
     public let liveScoreSlope10s: Double
     public let scoreDropAlert: Bool
     public let survivalRecommended: Bool
+    public let lane: V3LaneSnapshot
+    public let traffic: V3TrafficSnapshot
+    public let route: V3RouteSnapshot
     public let mlAct: MinimalAction
     public let rawFrame: CVPixelBuffer? // 0% HUD 原始幀供 cv.match 使用
 
@@ -92,6 +95,9 @@ public struct MinimalObs {
         liveScoreSlope10s: Double = 0.0,
         scoreDropAlert: Bool = false,
         survivalRecommended: Bool = false,
+        lane: V3LaneSnapshot = .empty,
+        traffic: V3TrafficSnapshot = .empty,
+        route: V3RouteSnapshot = .empty,
         mlAct: MinimalAction,
         rawFrame: CVPixelBuffer?
     ) {
@@ -148,6 +154,9 @@ public struct MinimalObs {
         self.liveScoreSlope10s = safeFinite(liveScoreSlope10s)
         self.scoreDropAlert = scoreDropAlert
         self.survivalRecommended = survivalRecommended
+        self.lane = lane
+        self.traffic = traffic
+        self.route = route
         self.mlAct = mlAct
         self.rawFrame = rawFrame
     }
@@ -771,6 +780,9 @@ public final class V3MinimalFSMHost {
             "liveScoreSlope10s": safeFinite(obs.liveScoreSlope10s),
             "scoreDropAlert": obs.scoreDropAlert,
             "survivalRecommended": obs.survivalRecommended,
+            "lane": obs.lane.toDictionary(),
+            "traffic": obs.traffic.toDictionary(),
+            "route": obs.route.toDictionary(),
             "mlAct": [
                 "lx": obs.mlAct.lx, "ly": obs.mlAct.ly,
                 "rx": obs.mlAct.rx, "ry": obs.mlAct.ry,

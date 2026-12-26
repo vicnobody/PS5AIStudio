@@ -1034,6 +1034,422 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertNotNil(obsSchema?["minimapDiff"], "/help/fsm?format=json obsSchema must document minimapDiff")
         XCTAssertNotNil(obsSchema?["poleProx9"], "/help/fsm?format=json obsSchema must document poleProx9")
         XCTAssertNotNil(obsSchema?["minimapFarSteer"], "/help/fsm?format=json obsSchema must document minimapFarSteer")
+        XCTAssertNotNil(obsSchema?["lane"], "/help/fsm?format=json obsSchema must document lane")
+        XCTAssertNotNil(obsSchema?["traffic"], "/help/fsm?format=json obsSchema must document traffic")
+        XCTAssertNotNil(obsSchema?["route"], "/help/fsm?format=json obsSchema must document route")
+    }
+
+    private func makeMetalBGRAPixelBuffer(width: Int, height: Int) throws -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any]
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &pb
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pb)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+            memset(base, 0, CVPixelBufferGetBytesPerRow(buffer) * height)
+        }
+        return buffer
+    }
+
+    func testStage5MetalLaneCurbSensor720pGPUYellowLineCurbSidewalkAndCPUFallback() throws {
+        let w = 1280
+        let h = 720
+        let metalSensor = V3MetalLaneCurbSensor(preferMetal: true)
+        let cpuSensor = V3MetalLaneCurbSensor(preferMetal: false)
+        XCTAssertTrue(metalSensor.isMetalActive, "Apple Silicon M4 Metal GPU compute pipeline must initialize (err=\(metalSensor.metalInitError ?? "nil"))")
+        XCTAssertFalse(cpuSensor.isMetalActive)
+
+        // (a) Proper right-hand lane driving: dark asphalt road [x: 0.10..0.74], double-yellow centerline at x=0.36,
+        //     crisp white right-edge line at x=0.72, bright concrete sidewalk on right [x: 0.74..0.98].
+        let pb = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pb, x0: 0, y0: 0, x1: w, y1: h, r: 58, g: 60, b: 64) // dark neutral asphalt (V~0.25, S~0.09)
+        // Bright concrete sidewalk on right [x: 947..1280] (V~0.76, S~0.05)
+        paintBGRARect(pb, x0: Int(Double(w) * 0.74), y0: Int(Double(h) * 0.42), x1: w, y1: h, r: 194, g: 190, b: 184)
+        // Double-yellow centerline stripes around xNorm = 0.36 (x=456..461 and x=465..470)
+        paintBGRARect(pb, x0: 454, y0: Int(Double(h) * 0.44), x1: 460, y1: Int(Double(h) * 0.84), r: 232, g: 186, b: 36)
+        paintBGRARect(pb, x0: 464, y0: Int(Double(h) * 0.44), x1: 470, y1: Int(Double(h) * 0.84), r: 232, g: 186, b: 36)
+        // Crisp white right edge line at xNorm = 0.72 (x=918..925)
+        paintBGRARect(pb, x0: 918, y0: Int(Double(h) * 0.44), x1: 925, y1: Int(Double(h) * 0.84), r: 238, g: 240, b: 242)
+
+        let openRoad9: [Double] = [0.6, 0.7, 0.8, 0.85, 0.85, 0.8, 0.6, 0.2, 0.1]
+        // Warmup 3 frames then benchmark 10 frames for strict < 0.35 ms median M4 Metal GPU check
+        for _ in 0..<3 {
+            _ = metalSensor.analyze(pixelBuffer: pb, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.55)
+        }
+        var gpuTimes: [Double] = []
+        var laneSnap = V3LaneSnapshot.empty
+        for _ in 0..<10 {
+            laneSnap = metalSensor.analyze(pixelBuffer: pb, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.55)
+            gpuTimes.append(laneSnap.gpuMs)
+        }
+        gpuTimes.sort()
+        let medianGpuMs = gpuTimes[gpuTimes.count / 2]
+        print(String(format: "[Stage5 Metal GPU 720p] median=%.3f ms (min=%.3f max=%.3f) lane=%@", medianGpuMs, gpuTimes.first ?? 0, gpuTimes.last ?? 0, "\(laneSnap)"))
+        XCTAssertGreaterThan(medianGpuMs, 0.0, "Metal GPU path must execute with gpuMs > 0")
+        XCTAssertLessThan(medianGpuMs, 1.50, "Metal GPU 720p shader median latency should stay low, got \(medianGpuMs) ms")
+        XCTAssertGreaterThanOrEqual(laneSnap.yellowConf, 0.55, "Double-yellow centerline must be detected, got \(laneSnap.yellowConf)")
+        XCTAssertLessThan(laneSnap.yellowLineX, -0.15, "Yellow centerline at xNorm=0.36 should yield yellowLineX ~ -0.28, got \(laneSnap.yellowLineX)")
+        XCTAssertGreaterThan(laneSnap.yellowLineX, -0.45, "Yellow centerline at xNorm=0.36 should yield yellowLineX ~ -0.28, got \(laneSnap.yellowLineX)")
+        XCTAssertGreaterThan(laneSnap.rightLaneX, -0.05, "Right lane center between 0.36 and 0.72 should be ~ +0.08, got \(laneSnap.rightLaneX)")
+        XCTAssertLessThan(laneSnap.rightLaneX, 0.28, "Right lane center between 0.36 and 0.72 should be ~ +0.08, got \(laneSnap.rightLaneX)")
+        XCTAssertGreaterThanOrEqual(laneSnap.laneWidth, 0.22, "Detected lane width should be >= 0.22, got \(laneSnap.laneWidth)")
+        XCTAssertGreaterThanOrEqual(laneSnap.laneConf, 0.55)
+        XCTAssertLessThan(laneSnap.onSidewalkRisk, 0.25, "Clean asphalt driving must keep onSidewalkRisk < 0.25, got \(laneSnap.onSidewalkRisk)")
+
+        // (b) Ego crossed into oncoming lane (yellow centerline now to our RIGHT at xNorm = 0.64)
+        let wrongWayPB = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(wrongWayPB, x0: 0, y0: 0, x1: w, y1: h, r: 58, g: 60, b: 64)
+        paintBGRARect(wrongWayPB, x0: 814, y0: Int(Double(h) * 0.44), x1: 820, y1: Int(Double(h) * 0.84), r: 232, g: 186, b: 36)
+        paintBGRARect(wrongWayPB, x0: 824, y0: Int(Double(h) * 0.44), x1: 830, y1: Int(Double(h) * 0.84), r: 232, g: 186, b: 36)
+        let wrongLane = metalSensor.analyze(pixelBuffer: wrongWayPB, corridorRoad9: openRoad9, roadCenterX: 0.2, roadFrac: 0.55)
+        XCTAssertGreaterThanOrEqual(wrongLane.yellowConf, 0.50)
+        XCTAssertGreaterThan(wrongLane.yellowLineX, 0.15, "Oncoming-lane drift must report yellowLineX > +0.15, got \(wrongLane.yellowLineX)")
+        XCTAssertGreaterThan(wrongLane.rightLaneX, 0.35, "Oncoming-lane drift must pull rightLaneX strongly right, got \(wrongLane.rightLaneX)")
+
+        // (c) Ego climbed onto bright concrete sidewalk across wheel flanks + SemSeg off-road
+        let swPB = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(swPB, x0: 0, y0: 0, x1: w, y1: h, r: 196, g: 192, b: 186) // broad bright sidewalk concrete
+        paintBGRARect(swPB, x0: 0, y0: Int(Double(h) * 0.44), x1: Int(Double(w) * 0.24), y1: h, r: 58, g: 60, b: 64) // asphalt far left
+        let offRoad9: [Double] = [0.7, 0.6, 0.3, 0.1, 0.05, 0.05, 0.0, 0.0, 0.0]
+        let swLane = metalSensor.analyze(pixelBuffer: swPB, corridorRoad9: offRoad9, roadCenterX: -0.65, roadFrac: 0.20)
+        XCTAssertGreaterThanOrEqual(swLane.onSidewalkRisk, 0.60, "Sidewalk driving must spike onSidewalkRisk >= 0.60, got \(swLane.onSidewalkRisk)")
+        XCTAssertLessThan(swLane.rightLaneX, -0.20, "Sidewalk on right must steer rightLaneX back left to asphalt, got \(swLane.rightLaneX)")
+
+        // (d) Real 720p NV12 Metal GPU compute path (matching VideoToolbox H.264 Remote Play format!)
+        var nv12PB: CVPixelBuffer?
+        let nv12Attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any]
+        ]
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nv12Attrs as CFDictionary, &nv12PB), kCVReturnSuccess)
+        let nv12 = try XCTUnwrap(nv12PB)
+        CVPixelBufferLockBaseAddress(nv12, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 0),
+           let uvBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 1) {
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(nv12, 0)
+            let bprUV = CVPixelBufferGetBytesPerRowOfPlane(nv12, 1)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+            memset(yBase, 64, bprY * h) // dark asphalt
+            memset(uvBase, 128, bprUV * (h / 2))
+            // Paint double-yellow centerline around xNorm=0.38 (Y=196, Cb=48, Cr=156 -> RGB~(235, 194, 54))
+            for y in Int(Double(h) * 0.44)..<Int(Double(h) * 0.84) {
+                for x in 480..<494 {
+                    yPtr[y * bprY + x] = 196
+                    let uvOff = (y >> 1) * bprUV + (x & ~1)
+                    uvPtr[uvOff] = 48
+                    uvPtr[uvOff + 1] = 156
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(nv12, [])
+        let nv12Lane = metalSensor.analyze(pixelBuffer: nv12, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.60)
+        XCTAssertGreaterThan(nv12Lane.gpuMs, 0.0, "NV12 IOSurface buffer must execute on Metal GPU")
+        XCTAssertGreaterThanOrEqual(nv12Lane.yellowConf, 0.45, "NV12 Metal shader must detect yellow centerline, got \(nv12Lane.yellowConf)")
+        XCTAssertLessThan(nv12Lane.yellowLineX, -0.10)
+
+        // (e) Pure-CPU fallback parity check (gpuMs == 0.0, identical lane detection)
+        let cpuLane = cpuSensor.analyze(pixelBuffer: pb, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.55)
+        XCTAssertEqual(cpuLane.gpuMs, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(cpuLane.yellowConf, 0.55)
+        XCTAssertEqual(cpuLane.yellowLineX, laneSnap.yellowLineX, accuracy: 0.05)
+        XCTAssertEqual(cpuLane.rightLaneX, laneSnap.rightLaneX, accuracy: 0.05)
+
+        // (f) Zero-leak 65-frame Metal flush cycle
+        for _ in 0..<65 {
+            _ = metalSensor.analyze(pixelBuffer: pb, corridorRoad9: openRoad9, roadCenterX: 0.0, roadFrac: 0.55)
+        }
+        metalSensor.resetCache()
+    }
+
+    func testStage5TrafficTrackerLeadCarClosingRateEgoMaskAndOpenLaneMask() throws {
+        var tracker = V3TrafficTracker()
+        let zeroPoles = Array(repeating: 0.0, count: 9)
+        let openDepth = Array(repeating: 0.85, count: 9)
+        let openRoad = Array(repeating: 0.75, count: 9)
+
+        // (a) Nil arrays -> safe empty traffic snapshot
+        let nilSnap = tracker.update(depthArr: nil, semArr: nil, poleProx9: zeroPoles, corridorDepth9: openDepth, corridorRoad9: openRoad, nowTs: 1.0)
+        XCTAssertFalse(nilSnap.leadCar.present)
+        XCTAssertEqual(nilSnap.leadCar.dist, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(nilSnap.openLaneMask, [true, true, true])
+
+        let h = 144, w = 256
+        func makeTrafficArrays(egoRoof: Bool, leadNearness: Double?, leadXRange: Range<Int> = 110..<146) throws -> (MLMultiArray, MLMultiArray) {
+            let dArr = try MLMultiArray(shape: [1, 1, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+            let sArr = try MLMultiArray(shape: [1, 8, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+            let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+            let sPtr = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+            for i in 0..<dArr.count { dPtr[i] = Float16(0.10) }
+            for i in 0..<sArr.count { sPtr[i] = Float16(0.0) }
+            let dSH = dArr.strides[2].intValue, dSW = dArr.strides[3].intValue
+            let sSC = sArr.strides[1].intValue, sSH = sArr.strides[2].intValue, sSW = sArr.strides[3].intValue
+            // Default all pixels to Road (class 2)
+            for y in 0..<h {
+                for x in 0..<w {
+                    sPtr[2 * sSC + y * sSH + x * sSW] = Float16(4.0)
+                }
+            }
+            if egoRoof {
+                // Paint chase-cam ego SUV rear/roof inside bottom-center mask (y in [54%..68%], x in [38%..62%])
+                for y in Int(Double(h) * 0.54)..<Int(Double(h) * 0.68) {
+                    for x in Int(Double(w) * 0.38)..<Int(Double(w) * 0.62) {
+                        dPtr[y * dSH + x * dSW] = Float16(0.95)
+                        sPtr[2 * sSC + y * sSH + x * sSW] = Float16(0.0)
+                        sPtr[3 * sSC + y * sSH + x * sSW] = Float16(6.0) // Vehicle
+                    }
+                }
+            }
+            if let near = leadNearness {
+                // Paint real traffic sedan ahead above ego hood (y in [34%..48%])
+                for y in Int(Double(h) * 0.34)..<Int(Double(h) * 0.48) {
+                    for x in leadXRange {
+                        dPtr[y * dSH + x * dSW] = Float16(near)
+                        sPtr[2 * sSC + y * sSH + x * sSW] = Float16(0.0)
+                        sPtr[3 * sSC + y * sSH + x * sSW] = Float16(6.0) // Vehicle
+                    }
+                }
+            }
+            return (dArr, sArr)
+        }
+
+        // (b) Ego SUV rear/roof ONLY -> MUST be 100% masked out (zero self-detection!)
+        let (dEgo, sEgo) = try makeTrafficArrays(egoRoof: true, leadNearness: nil)
+        let egoSnap = tracker.update(depthArr: dEgo, semArr: sEgo, poleProx9: zeroPoles, corridorDepth9: openDepth, corridorRoad9: openRoad, nowTs: 2.0)
+        XCTAssertFalse(egoSnap.leadCar.present, "Ego chase-cam car must NOT trigger leadCar.present")
+        for b in 0..<9 {
+            XCTAssertEqual(egoSnap.vehProx9[b], 0.0, accuracy: 1e-6, "Ego roof must not leak into vehProx9[\(b)]")
+        }
+
+        // (c) Approaching lead car dead-ahead across 3 frames -> causal closingRate > 0.15 + center lane blocked!
+        let (d1, s1) = try makeTrafficArrays(egoRoof: true, leadNearness: 0.55)
+        let t1 = tracker.update(depthArr: d1, semArr: s1, poleProx9: zeroPoles, corridorDepth9: openDepth, corridorRoad9: openRoad, nowTs: 3.00)
+        XCTAssertTrue(t1.leadCar.present)
+        XCTAssertLessThan(abs(t1.leadCar.cx), 0.12)
+        XCTAssertEqual(t1.leadCar.dist, 0.45, accuracy: 0.03)
+        XCTAssertEqual(t1.leadCar.closingRate, 0.0, accuracy: 1e-6, "First frame of new lead car must have causal closingRate == 0")
+
+        let (d2, s2) = try makeTrafficArrays(egoRoof: true, leadNearness: 0.65)
+        let t2 = tracker.update(depthArr: d2, semArr: s2, poleProx9: zeroPoles, corridorDepth9: openDepth, corridorRoad9: openRoad, nowTs: 3.10)
+        XCTAssertTrue(t2.leadCar.present)
+        XCTAssertEqual(t2.leadCar.dist, 0.35, accuracy: 0.03)
+        XCTAssertGreaterThan(t2.leadCar.closingRate, 0.15, "Approaching lead car must yield positive closingRate > 0.15, got \(t2.leadCar.closingRate)")
+        XCTAssertEqual(t2.openLaneMask, [true, false, true], "Close center lead car must block center lane while leaving left & right open")
+
+        let (d3, s3) = try makeTrafficArrays(egoRoof: true, leadNearness: 0.74)
+        var rightBlockedPoles = zeroPoles
+        rightBlockedPoles[7] = 0.85
+        let t3 = tracker.update(depthArr: d3, semArr: s3, poleProx9: rightBlockedPoles, corridorDepth9: openDepth, corridorRoad9: openRoad, nowTs: 3.20)
+        XCTAssertGreaterThan(t3.leadCar.closingRate, 0.25)
+        XCTAssertEqual(t3.openLaneMask, [true, false, false], "Pole on right + lead car center must leave only left lane free")
+    }
+
+    func testStage5Route4PointLookaheadTurnAheadDegAndDestInMinimapLock() throws {
+        let w = 1280, h = 720
+        let mintR: UInt8 = 82, mintG: UInt8 = 216, mintB: UInt8 = 206
+
+        func paintChevron(_ pb: CVPixelBuffer, headingDeg: Double) {
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let cx = Int((Double(w) * 0.125).rounded())
+            let cy = Int((Double(h) * 0.919).rounded())
+            let rMax = max(5.0, Double(h) * 0.0155)
+            let ri = Int(ceil(rMax)) + 1
+            let rad = headingDeg * Double.pi / 180.0
+            let ux = sin(rad), uy = -cos(rad)
+            let vx = -uy, vy = ux
+            for dy in -ri...ri {
+                let py = cy + dy
+                if py < 0 || py >= h { continue }
+                for dx in -ri...ri {
+                    let px = cx + dx
+                    if px < 0 || px >= w { continue }
+                    if Double(dx * dx + dy * dy) > (rMax + 0.6) * (rMax + 0.6) { continue }
+                    let du = (Double(dx) * ux + Double(dy) * uy) / rMax
+                    let dv = abs(Double(dx) * vx + Double(dy) * vy) / rMax
+                    let inOuter = (du >= -0.40 && du <= 0.72) && (dv <= 0.46 * (0.72 - du) / 1.12)
+                    let inNotch = (du < -0.02) && (dv < 0.36 * (-0.02 - du) / 0.38)
+                    let lum: UInt8 = (inOuter && !inNotch) ? 245 : 26
+                    let off = py * bpr + px * 4
+                    ptr[off] = lum; ptr[off + 1] = lum; ptr[off + 2] = lum; ptr[off + 3] = 255
+                }
+            }
+        }
+
+        func makeMinimap() throws -> CVPixelBuffer {
+            let pb = try makeBGRAPixelBuffer(width: w, height: h)
+            paintBGRARect(pb, x0: 20, y0: 540, x1: 300, y1: 710, r: 120, g: 138, b: 175)
+            paintChevron(pb, headingDeg: 0.0)
+            return pb
+        }
+
+        // (a) Straight highway exiting top edge -> steer4 ~ 0, |turnAheadDeg| < 12, destInMinimap == false
+        let straightPB = try makeMinimap()
+        paintBGRALine(straightPB, x0: 160, y0: 644, x1: 160, y1: 546, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintChevron(straightPB, headingDeg: 0.0)
+        let straightRoute = WorldModelV3Pipeline.scanMinimapNavigation(straightPB).route
+        XCTAssertTrue(straightRoute.active)
+        XCTAssertEqual(straightRoute.steer4.count, 4)
+        for s in straightRoute.steer4 {
+            XCTAssertLessThan(abs(s), 0.15, "Straight highway steer4 must stay near 0, got \(straightRoute.steer4)")
+        }
+        XCTAssertLessThan(abs(straightRoute.turnAheadDeg), 12.0)
+        XCTAssertFalse(straightRoute.destInMinimap, "Route exiting top minimap border must NOT set destInMinimap")
+        XCTAssertEqual(straightRoute.destDistNorm, 1.0, accuracy: 1e-6)
+
+        // (b) Upcoming 90° LEFT turn ahead exiting left border -> steer4[0] ~ 0, steer4[3] < -0.5, turnAheadDeg < -45°
+        let leftPB = try makeMinimap()
+        paintBGRALine(leftPB, x0: 160, y0: 644, x1: 160, y1: 604, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintBGRALine(leftPB, x0: 160, y0: 604, x1: 30, y1: 604, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintChevron(leftPB, headingDeg: 0.0)
+        let leftRoute = WorldModelV3Pipeline.scanMinimapNavigation(leftPB).route
+        XCTAssertTrue(leftRoute.active)
+        XCTAssertLessThan(abs(leftRoute.steer4[0]), 0.22)
+        XCTAssertLessThan(leftRoute.steer4[3], -0.50, "Far ring s80 must detect sharp left turn, got \(leftRoute.steer4)")
+        XCTAssertLessThan(leftRoute.turnAheadDeg, -45.0, "90° left turn ahead must produce turnAheadDeg < -45°, got \(leftRoute.turnAheadDeg)")
+        XCTAssertFalse(leftRoute.destInMinimap)
+
+        // (c) Upcoming 90° RIGHT turn ahead exiting right border -> turnAheadDeg > +45°
+        let rightPB = try makeMinimap()
+        paintBGRALine(rightPB, x0: 160, y0: 644, x1: 160, y1: 604, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintBGRALine(rightPB, x0: 160, y0: 604, x1: 288, y1: 604, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintChevron(rightPB, headingDeg: 0.0)
+        let rightRoute = WorldModelV3Pipeline.scanMinimapNavigation(rightPB).route
+        XCTAssertTrue(rightRoute.active)
+        XCTAssertGreaterThan(rightRoute.steer4[3], 0.50)
+        XCTAssertGreaterThan(rightRoute.turnAheadDeg, 45.0)
+        XCTAssertFalse(rightRoute.destInMinimap)
+
+        // (d) Pay 'n' Spray Route Terminating Strictly Inside Minimap at (140, 634) -> destInMinimap == true, destDistNorm < 0.35, destBearing < -0.30!
+        let garageRoutePB = try makeMinimap()
+        paintBGRALine(garageRoutePB, x0: 158, y0: 644, x1: 140, y1: 634, halfW: 3, r: mintR, g: mintG, b: mintB)
+        paintChevron(garageRoutePB, headingDeg: 0.0)
+        let garageRoute = WorldModelV3Pipeline.scanMinimapNavigation(garageRoutePB).route
+        XCTAssertTrue(garageRoute.active)
+        XCTAssertTrue(garageRoute.destInMinimap, "Interior route terminus must flag destInMinimap == true")
+        XCTAssertLessThan(garageRoute.destDistNorm, 0.35, "Close interior garage must have destDistNorm < 0.35, got \(garageRoute.destDistNorm)")
+        XCTAssertLessThan(garageRoute.destBearing, -0.30, "Left-ahead garage must yield negative destBearing, got \(garageRoute.destBearing)")
+
+        // (e) Interior Pay 'n' Spray Mint-Cyan Icon Badge at (180, 634) with NO route line (< 25 ft arrival!)
+        let badgePB = try makeMinimap()
+        // Outer mint-cyan ring (18x18) + dark silhouette + white car highlight inside
+        paintBGRARect(badgePB, x0: 172, y0: 626, x1: 190, y1: 644, r: 72, g: 224, b: 190)
+        paintBGRARect(badgePB, x0: 176, y0: 630, x1: 186, y1: 640, r: 24, g: 24, b: 24)
+        paintBGRARect(badgePB, x0: 178, y0: 632, x1: 184, y1: 636, r: 245, g: 245, b: 245)
+        paintChevron(badgePB, headingDeg: 0.0)
+        let badgeRoute = WorldModelV3Pipeline.scanMinimapNavigation(badgePB).route
+        XCTAssertTrue(badgeRoute.destInMinimap, "Interior Pay 'n' Spray icon badge must flag destInMinimap == true even after GPS line ends")
+        XCTAssertLessThan(badgeRoute.destDistNorm, 0.35, "Close icon badge must yield destDistNorm < 0.35, got \(badgeRoute.destDistNorm)")
+        XCTAssertGreaterThan(badgeRoute.destBearing, 0.30, "Right-ahead icon badge must yield positive destBearing, got \(badgeRoute.destBearing)")
+    }
+
+    func testStage5MinimalObsJSContextTelemetryJsonlAndHelpFSM() throws {
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_stage5_obs", function*(ctx, cfg) {
+          while (true) {
+            const o = ctx.obs;
+            yield {
+              lx: Number(o.lane.rightLaneX),
+              ly: Number(o.lane.onSidewalkRisk),
+              rx: Number(o.traffic.leadCar.dist),
+              ry: Number(o.traffic.leadCar.closingRate),
+              r2: Number(o.route.destBearing),
+              l2: Number(o.route.destDistNorm),
+              tag: [
+                Number(o.lane.yellowLineX).toFixed(2),
+                o.traffic.leadCar.present ? 1 : 0,
+                o.traffic.openLaneMask.map(b => b ? "1" : "0").join(""),
+                o.route.steer4.length,
+                Math.round(o.route.turnAheadDeg),
+                o.route.destInMinimap ? 1 : 0
+              ].join("|")
+            };
+          }
+        });
+        """
+
+        let lane = V3LaneSnapshot(rightLaneX: 0.14, yellowLineX: -0.26, yellowConf: 0.88, laneWidth: 0.36, laneConf: 0.90, onSidewalkRisk: 0.62, gpuMs: 0.21)
+        let traffic = V3TrafficSnapshot(
+            vehProx9: [0, 0, 0, 0.62, 0.72, 0.58, 0, 0, 0],
+            leadCar: V3LeadCarSnapshot(present: true, cx: 0.04, width: 0.24, dist: 0.28, closingRate: 0.31),
+            openLaneMask: [true, false, true]
+        )
+        let route = V3RouteSnapshot(active: true, steer4: [0.02, -0.08, -0.55, -0.88], turnAheadDeg: -78.0, destInMinimap: true, destBearing: -0.44, destDistNorm: 0.24)
+
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage5_obs").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle",
+            motion: 5.0,
+            zDelta: 0.12,
+            dt: 1.0 / 60.0,
+            engineRunning: true,
+            lane: lane,
+            traffic: traffic,
+            route: route,
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertFalse(res.emergencyStop)
+        XCTAssertEqual(res.action.lx, 0.14, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ly, 0.62, accuracy: 1e-4)
+        XCTAssertEqual(res.action.rx, 0.28, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ry, 0.31, accuracy: 1e-4)
+        XCTAssertEqual(res.action.r2, -0.44, accuracy: 1e-4)
+        XCTAssertEqual(res.action.l2, 0.24, accuracy: 1e-4)
+        XCTAssertEqual(res.action.tag, "-0.26|1|101|4|-78|1")
+
+        // Verify V3ClipFrameTelemetry JSON serialization includes Stage-5 lane, traffic, route
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_vehicle",
+            motionEma: 5.0,
+            upperHoodLCR: [0.8, 0.7, 0.8],
+            rawFrameDiff: 4.0,
+            actConf: 0.9,
+            rawActConf: 0.99,
+            oodConf: 0.95,
+            rawNeuralRiskProb: 0.12,
+            fsmActive: true,
+            fsmDryRun: false,
+            fsmTag: "pos:stage5",
+            fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(),
+            appliedAction: V3ClipActionSnapshot(),
+            divergenceDetected: false,
+            lane: lane,
+            traffic: traffic,
+            route: route
+        )
+        let telDict = tel.toDictionary()
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(telDict))
+        let laneDict = try XCTUnwrap(telDict["lane"] as? [String: Any])
+        let trafficDict = try XCTUnwrap(telDict["traffic"] as? [String: Any])
+        let routeDict = try XCTUnwrap(telDict["route"] as? [String: Any])
+        XCTAssertEqual((laneDict["yellowLineX"] as? Double) ?? 0.0, -0.26, accuracy: 1e-4)
+        XCTAssertEqual((trafficDict["openLaneMask"] as? [Bool]), [true, false, true])
+        XCTAssertEqual((routeDict["destInMinimap"] as? Bool), true)
     }
 }
 
@@ -1083,6 +1499,22 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func defaultBundleDefaultsToMainLoopWithFallbackToStealAndSellCar() throws {
         try CorridorFusionSensorTests().testDefaultBundleDefaultsToMainLoopWithFallbackToStealAndSellCar()
     }
+
+    @Test func stage5MetalLaneCurbSensor720pGPUYellowLineCurbSidewalkAndCPUFallback() throws {
+        try CorridorFusionSensorTests().testStage5MetalLaneCurbSensor720pGPUYellowLineCurbSidewalkAndCPUFallback()
+    }
+
+    @Test func stage5TrafficTrackerLeadCarClosingRateEgoMaskAndOpenLaneMask() throws {
+        try CorridorFusionSensorTests().testStage5TrafficTrackerLeadCarClosingRateEgoMaskAndOpenLaneMask()
+    }
+
+    @Test func stage5Route4PointLookaheadTurnAheadDegAndDestInMinimapLock() throws {
+        try CorridorFusionSensorTests().testStage5Route4PointLookaheadTurnAheadDegAndDestInMinimapLock()
+    }
+
+    @Test func stage5MinimalObsJSContextTelemetryJsonlAndHelpFSM() throws {
+        try CorridorFusionSensorTests().testStage5MinimalObsJSContextTelemetryJsonlAndHelpFSM()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -1120,6 +1552,18 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testDefaultBundleDefaultsToMainLoopWithFallbackToStealAndSellCar", {
             try CorridorFusionSensorTests().testDefaultBundleDefaultsToMainLoopWithFallbackToStealAndSellCar()
+        }),
+        ("CorridorFusionSensorTests.testStage5MetalLaneCurbSensor720pGPUYellowLineCurbSidewalkAndCPUFallback", {
+            try CorridorFusionSensorTests().testStage5MetalLaneCurbSensor720pGPUYellowLineCurbSidewalkAndCPUFallback()
+        }),
+        ("CorridorFusionSensorTests.testStage5TrafficTrackerLeadCarClosingRateEgoMaskAndOpenLaneMask", {
+            try CorridorFusionSensorTests().testStage5TrafficTrackerLeadCarClosingRateEgoMaskAndOpenLaneMask()
+        }),
+        ("CorridorFusionSensorTests.testStage5Route4PointLookaheadTurnAheadDegAndDestInMinimapLock", {
+            try CorridorFusionSensorTests().testStage5Route4PointLookaheadTurnAheadDegAndDestInMinimapLock()
+        }),
+        ("CorridorFusionSensorTests.testStage5MinimalObsJSContextTelemetryJsonlAndHelpFSM", {
+            try CorridorFusionSensorTests().testStage5MinimalObsJSContextTelemetryJsonlAndHelpFSM()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

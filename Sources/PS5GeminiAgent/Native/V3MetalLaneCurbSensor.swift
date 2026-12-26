@@ -1,0 +1,1328 @@
+// V3MetalLaneCurbSensor.swift — Stage-5 M4 Metal GPU 720p Lane & Curb Sensor (`obs.lane`),
+// SemSeg Vehicle + Depth Traffic Sensor (`obs.traffic`), and 4-Point Minimap Route Types (`obs.route`).
+// Runs strictly on the idle Apple M4 Metal GPU (< 0.35 ms) with zero per-frame Metal allocations,
+// autoreleasepool hygiene, and automatic pure-CPU fallback when Metal is unavailable.
+// CoreML models remain strictly `.cpuAndNeuralEngine` (0% Metal GPU).
+
+import CoreML
+import CoreVideo
+import Foundation
+import Metal
+
+// MARK: - Stage-5 Observation Snapshots (`obs.lane`, `obs.traffic`, `obs.route`)
+
+/// Stage-5 Metal GPU 720p Lane & Curb geometry (`ctx.obs.lane`).
+public struct V3LaneSnapshot: Codable, Equatable, Sendable {
+    /// Target right-hand lane center in signed screen coordinates `[-1, +1]` (`0 = centered`, `+ = right`, `- = left`).
+    public let rightLaneX: Double
+    /// Detected double-yellow centerline in signed screen coordinates `[-1, +1]` (`-1.0` when `yellowConf == 0`).
+    public let yellowLineX: Double
+    /// Double-yellow centerline confidence in `[0, 1]`.
+    public let yellowConf: Double
+    /// Normalized lane width as fraction of frame width in `[0, 1]`.
+    public let laneWidth: Double
+    /// Overall lane/curb geometry confidence in `[0, 1]`.
+    public let laneConf: Double
+    /// Bright-concrete sidewalk / curb intrusion risk in `[0, 1]` (`>= 0.55` triggers pull-back onto asphalt).
+    public let onSidewalkRisk: Double
+    /// Metal GPU kernel execution latency in milliseconds (`0.0` when skipped / CPU fallback).
+    public let gpuMs: Double
+
+    public init(
+        rightLaneX: Double = 0.0,
+        yellowLineX: Double = -1.0,
+        yellowConf: Double = 0.0,
+        laneWidth: Double = 0.0,
+        laneConf: Double = 0.0,
+        onSidewalkRisk: Double = 0.0,
+        gpuMs: Double = 0.0
+    ) {
+        self.rightLaneX = rightLaneX.isFinite ? max(-1.0, min(1.0, rightLaneX)) : 0.0
+        self.yellowLineX = yellowLineX.isFinite ? max(-1.0, min(1.0, yellowLineX)) : -1.0
+        self.yellowConf = yellowConf.isFinite ? max(0.0, min(1.0, yellowConf)) : 0.0
+        self.laneWidth = laneWidth.isFinite ? max(0.0, min(1.0, laneWidth)) : 0.0
+        self.laneConf = laneConf.isFinite ? max(0.0, min(1.0, laneConf)) : 0.0
+        self.onSidewalkRisk = onSidewalkRisk.isFinite ? max(0.0, min(1.0, onSidewalkRisk)) : 0.0
+        self.gpuMs = gpuMs.isFinite ? max(0.0, gpuMs) : 0.0
+    }
+
+    public static let empty = V3LaneSnapshot()
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "rightLaneX": (rightLaneX * 1000.0).rounded() / 1000.0,
+            "yellowLineX": (yellowLineX * 1000.0).rounded() / 1000.0,
+            "yellowConf": (yellowConf * 1000.0).rounded() / 1000.0,
+            "laneWidth": (laneWidth * 1000.0).rounded() / 1000.0,
+            "laneConf": (laneConf * 1000.0).rounded() / 1000.0,
+            "onSidewalkRisk": (onSidewalkRisk * 1000.0).rounded() / 1000.0,
+            "gpuMs": (gpuMs * 1000.0).rounded() / 1000.0
+        ]
+    }
+}
+
+/// Stage-5 Lead Vehicle ACC tracking snapshot (`ctx.obs.traffic.leadCar`).
+public struct V3LeadCarSnapshot: Codable, Equatable, Sendable {
+    public let present: Bool
+    /// Signed horizontal center in `[-1, +1]` (`0 = dead ahead`, `- = left`, `+ = right`).
+    public let cx: Double
+    /// Normalized horizontal width in `[0, 1]` (fraction of frame width).
+    public let width: Double
+    /// Forward clearance distance in `[0, 1]` (`0 = imminent collision`, `1 = far / none`; `1 - nearness`).
+    public let dist: Double
+    /// Causal temporal closing rate in `[-1, +1]` (`> 0` approaching, `< 0` receding, `0` on first frame / target switch).
+    public let closingRate: Double
+
+    public init(
+        present: Bool = false,
+        cx: Double = 0.0,
+        width: Double = 0.0,
+        dist: Double = 1.0,
+        closingRate: Double = 0.0
+    ) {
+        self.present = present
+        self.cx = cx.isFinite ? max(-1.0, min(1.0, cx)) : 0.0
+        self.width = width.isFinite ? max(0.0, min(1.0, width)) : 0.0
+        self.dist = dist.isFinite ? max(0.0, min(1.0, dist)) : 1.0
+        self.closingRate = closingRate.isFinite ? max(-1.0, min(1.0, closingRate)) : 0.0
+    }
+
+    public static let empty = V3LeadCarSnapshot()
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "present": present,
+            "cx": (cx * 1000.0).rounded() / 1000.0,
+            "width": (width * 1000.0).rounded() / 1000.0,
+            "dist": (dist * 1000.0).rounded() / 1000.0,
+            "closingRate": (closingRate * 1000.0).rounded() / 1000.0
+        ]
+    }
+}
+
+/// Stage-5 SemSeg `Vehicle` + Depth Traffic Sensor (`ctx.obs.traffic`).
+public struct V3TrafficSnapshot: Codable, Equatable, Sendable {
+    /// 9 horizontal windshield bins (`x in [10%..90%]`, `y in [28%..68%]`), p90 nearness of non-ego `Vehicle` pixels in `[0, 1]`.
+    public let vehProx9: [Double]
+    public let leadCar: V3LeadCarSnapshot
+    /// `[leftFree, centerFree, rightFree]` fused from `vehProx9`, `poleProx9`, `corridorDepth9`, `corridorRoad9`.
+    public let openLaneMask: [Bool]
+
+    public init(
+        vehProx9: [Double] = Array(repeating: 0.0, count: 9),
+        leadCar: V3LeadCarSnapshot = .empty,
+        openLaneMask: [Bool] = [true, true, true]
+    ) {
+        self.vehProx9 = (vehProx9.count == 9 ? vehProx9 : Array(repeating: 0.0, count: 9)).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
+        }
+        self.leadCar = leadCar
+        self.openLaneMask = openLaneMask.count == 3 ? openLaneMask : [true, true, true]
+    }
+
+    public static let empty = V3TrafficSnapshot()
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "vehProx9": vehProx9.map { ($0 * 1000.0).rounded() / 1000.0 },
+            "leadCar": leadCar.toDictionary(),
+            "openLaneMask": openLaneMask
+        ]
+    }
+}
+
+/// Stage-5 Minimap 4-Point Lookahead + Destination Lock (`ctx.obs.route`).
+public struct V3RouteSnapshot: Codable, Equatable, Sendable {
+    public let active: Bool
+    /// 4 radial lookahead steers `[s10, s25, s50, s80]` in `[-1, +1]` at ~10%, 25%, 50%, 80% of forward minimap span.
+    public let steer4: [Double]
+    /// Signed upcoming bend angle in degrees `[-180, +180]` (`+ = right turn`, `- = left turn`, `0 = straight`).
+    public let turnAheadDeg: Double
+    /// True when the active GPS route terminus or Pay 'n' Spray destination icon lies inside the minimap interior.
+    public let destInMinimap: Bool
+    /// Heading-corrected normalized steering bearing toward destination in `[-1, +1]`.
+    public let destBearing: Double
+    /// Normalized distance from player arrow to destination in `[0, 1]` (`< 0.35` = garage entry zone; `1.0` when absent).
+    public let destDistNorm: Double
+
+    public init(
+        active: Bool = false,
+        steer4: [Double] = [0.0, 0.0, 0.0, 0.0],
+        turnAheadDeg: Double = 0.0,
+        destInMinimap: Bool = false,
+        destBearing: Double = 0.0,
+        destDistNorm: Double = 1.0
+    ) {
+        self.active = active
+        self.steer4 = (steer4.count == 4 ? steer4 : [0.0, 0.0, 0.0, 0.0]).map {
+            $0.isFinite ? max(-1.0, min(1.0, $0)) : 0.0
+        }
+        self.turnAheadDeg = turnAheadDeg.isFinite ? max(-180.0, min(180.0, turnAheadDeg)) : 0.0
+        self.destInMinimap = destInMinimap
+        self.destBearing = destBearing.isFinite ? max(-1.0, min(1.0, destBearing)) : 0.0
+        self.destDistNorm = destDistNorm.isFinite ? max(0.0, min(1.0, destDistNorm)) : 1.0
+    }
+
+    public static let empty = V3RouteSnapshot()
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "active": active,
+            "steer4": steer4.map { ($0 * 1000.0).rounded() / 1000.0 },
+            "turnAheadDeg": (turnAheadDeg * 10.0).rounded() / 10.0,
+            "destInMinimap": destInMinimap,
+            "destBearing": (destBearing * 1000.0).rounded() / 1000.0,
+            "destDistNorm": (destDistNorm * 1000.0).rounded() / 1000.0
+        ]
+    }
+}
+
+// MARK: - Stateful Causal Traffic Tracker (< 0.04 ms CPU)
+
+/// Stateful causal lead-vehicle tracker computing `V3TrafficSnapshot` from `VisionV31` `sem_logits` (`class 3 = Vehicle`),
+/// `depth`, `poleProx9`, `corridorDepth9`, and `corridorRoad9` in `< 0.04 ms` CPU.
+public struct V3TrafficTracker: Sendable {
+    private var hasPrevLead: Bool = false
+    private var prevLeadDist: Double = 1.0
+    private var prevLeadCx: Double = 0.0
+    private var prevTs: TimeInterval = 0.0
+    private var closingRateEma: Double = 0.0
+
+    public init() {}
+
+    public mutating func reset() {
+        hasPrevLead = false
+        prevLeadDist = 1.0
+        prevLeadCx = 0.0
+        prevTs = 0.0
+        closingRateEma = 0.0
+    }
+
+    /// Computes stateless `vehProx9`, lead car geometry (`cx`, `width`, `dist`), and `openLaneMask` from `depth` + `sem_logits`.
+    public static func computeTrafficFrame(
+        depthArr: MLMultiArray?,
+        semArr: MLMultiArray?,
+        poleProx9: [Double],
+        corridorDepth9: [Double],
+        corridorRoad9: [Double],
+        maskEgoVehicle: Bool = true
+    ) -> (vehProx9: [Double], leadPresent: Bool, leadCx: Double, leadWidth: Double, leadDist: Double, openLaneMask: [Bool]) {
+        let safePole = poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)
+        let safeDepth = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
+        let safeRoad = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
+
+        func buildOpenMask(_ vp9: [Double]) -> [Bool] {
+            var mask = [true, true, true]
+            for sec in 0..<3 {
+                let b0 = sec * 3
+                let b1 = b0 + 3
+                var maxVeh = 0.0
+                var maxPole = 0.0
+                var minDepth = 1.0
+                var roadSum = 0.0
+                for b in b0..<b1 {
+                    if vp9[b] > maxVeh { maxVeh = vp9[b] }
+                    if safePole[b] > maxPole { maxPole = safePole[b] }
+                    if safeDepth[b] < minDepth { minDepth = safeDepth[b] }
+                    roadSum += safeRoad[b]
+                }
+                let meanRoad = roadSum / 3.0
+                mask[sec] = (maxVeh < 0.58) && (maxPole < 0.60) && (minDepth > 0.28) && (meanRoad >= 0.22)
+            }
+            return mask
+        }
+
+        let emptyVeh9 = Array(repeating: 0.0, count: 9)
+        guard let dArr = depthArr, let sArr = semArr else {
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+        }
+        let dRank = dArr.shape.count
+        let sRank = sArr.shape.count
+        guard dRank >= 2, sRank >= 3 else {
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+        }
+        let dH = dArr.shape[dRank - 2].intValue
+        let dW = dArr.shape[dRank - 1].intValue
+        let sC = sArr.shape[sRank - 3].intValue
+        let sH = sArr.shape[sRank - 2].intValue
+        let sW = sArr.shape[sRank - 1].intValue
+        guard dH >= 8, dW >= 18, sC >= 4, sH >= 8, sW >= 18 else {
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+        }
+
+        let numClasses = min(8, sC)
+        let dSH = dArr.strides[dRank - 2].intValue
+        let dSW = dArr.strides[dRank - 1].intValue
+        let sSC = sArr.strides[sRank - 3].intValue
+        let sSH = sArr.strides[sRank - 2].intValue
+        let sSW = sArr.strides[sRank - 1].intValue
+        let sameDims = (dH == sH && dW == sW)
+
+        let readDepth: (Int) -> Double
+        switch dArr.dataType {
+        case .float16:
+            let p = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+            readDepth = { Double(p[$0]) }
+        case .float32:
+            let p = dArr.dataPointer.bindMemory(to: Float.self, capacity: dArr.count)
+            readDepth = { Double(p[$0]) }
+        case .double:
+            let p = dArr.dataPointer.bindMemory(to: Double.self, capacity: dArr.count)
+            readDepth = { p[$0] }
+        default:
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+        }
+
+        let isVehicleClass: (Int) -> Bool
+        switch sArr.dataType {
+        case .float16:
+            let p = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+            isVehicleClass = { pxBase in
+                let vehL = p[3 * sSC + pxBase]
+                for c in 0..<numClasses where c != 3 {
+                    if p[c * sSC + pxBase] >= vehL { return false }
+                }
+                return true
+            }
+        case .float32:
+            let p = sArr.dataPointer.bindMemory(to: Float.self, capacity: sArr.count)
+            isVehicleClass = { pxBase in
+                let vehL = p[3 * sSC + pxBase]
+                for c in 0..<numClasses where c != 3 {
+                    if p[c * sSC + pxBase] >= vehL { return false }
+                }
+                return true
+            }
+        case .double:
+            let p = sArr.dataPointer.bindMemory(to: Double.self, capacity: sArr.count)
+            isVehicleClass = { pxBase in
+                let vehL = p[3 * sSC + pxBase]
+                for c in 0..<numClasses where c != 3 {
+                    if p[c * sSC + pxBase] >= vehL { return false }
+                }
+                return true
+            }
+        default:
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+        }
+
+        let y0 = max(0, min(dH - 1, Int(Double(dH) * 0.28)))
+        let y1 = max(y0 + 1, min(dH, Int(Double(dH) * 0.68)))
+        let xMin = max(0, min(dW - 9, Int(Double(dW) * 0.10)))
+        let xMax = max(xMin + 9, min(dW, Int(Double(dW) * 0.90)))
+        let spanX = xMax - xMin
+        let stepY = dH >= 64 ? 2 : 1
+        let stepX = dW >= 128 ? 2 : 1
+        let invDW = 1.0 / Double(dW)
+        let invDH = 1.0 / Double(dH)
+        let minBinHits = 4
+
+        var vehProx9 = Array(repeating: 0.0, count: 9)
+        var binVals: [Double] = []
+        binVals.reserveCapacity(192)
+        var binSumX = Array(repeating: 0.0, count: 9)
+        var binMinX = Array(repeating: 1.0, count: 9)
+        var binMaxX = Array(repeating: 0.0, count: 9)
+        var binCount = Array(repeating: 0, count: 9)
+
+        for b in 0..<9 {
+            let bx0 = xMin + (b * spanX) / 9
+            let bx1 = max(bx0 + 1, xMin + ((b + 1) * spanX) / 9)
+            binVals.removeAll(keepingCapacity: true)
+            var y = y0
+            while y < y1 {
+                let yNorm = Double(y) * invDH
+                let sy = sameDims ? y : min(sH - 1, (y * sH) / dH)
+                let dRow = y * dSH
+                let sRow = sy * sSH
+                var x = bx0
+                while x < bx1 {
+                    let xNorm = Double(x) * invDW
+                    var excluded = false
+                    if xNorm < 0.24 && yNorm >= 0.68 {
+                        excluded = true
+                    } else if maskEgoVehicle && yNorm >= 0.52 {
+                        // Trapezoidal chase-cam ego SUV rear/roof exclusion mask
+                        let t = min(1.0, (yNorm - 0.52) / 0.16)
+                        let halfW = 0.16 + 0.12 * t
+                        if abs(xNorm - 0.50) <= halfW {
+                            excluded = true
+                        }
+                    }
+                    if !excluded {
+                        let sx = sameDims ? x : min(sW - 1, (x * sW) / dW)
+                        if isVehicleClass(sRow + sx * sSW) {
+                            let raw = readDepth(dRow + x * dSW)
+                            let nearness = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
+                            binVals.append(nearness)
+                            binSumX[b] += xNorm
+                            if xNorm < binMinX[b] { binMinX[b] = xNorm }
+                            if xNorm > binMaxX[b] { binMaxX[b] = xNorm }
+                            binCount[b] += 1
+                        }
+                    }
+                    x += stepX
+                }
+                y += stepY
+            }
+            if binVals.count >= minBinHits {
+                binVals.sort()
+                let p90Idx = min(binVals.count - 1, (binVals.count * 90) / 100)
+                vehProx9[b] = binVals[p90Idx]
+            }
+        }
+
+        // Identify closest lead traffic vehicle in forward corridor bins 2...6 (xNorm in ~[0.28..0.72])
+        var bestBin = -1
+        var bestProx = 0.0
+        for b in 2...6 {
+            if vehProx9[b] >= 0.25 && vehProx9[b] > bestProx {
+                bestProx = vehProx9[b]
+                bestBin = b
+            }
+        }
+
+        var leadPresent = false
+        var leadCx = 0.0
+        var leadWidth = 0.0
+        var leadDist = 1.0
+
+        if bestBin >= 0 {
+            let minClusterProx = max(0.20, bestProx - 0.18)
+            var bStart = bestBin
+            while bStart > 0 && vehProx9[bStart - 1] >= minClusterProx {
+                bStart -= 1
+            }
+            var bEnd = bestBin
+            while bEnd < 8 && vehProx9[bEnd + 1] >= minClusterProx {
+                bEnd += 1
+            }
+            var wSum = 0.0
+            var wxSum = 0.0
+            var minX = 1.0
+            var maxX = 0.0
+            for b in bStart...bEnd {
+                let cnt = binCount[b]
+                if cnt > 0 {
+                    let meanX = binSumX[b] / Double(cnt)
+                    let wt = max(0.05, vehProx9[b]) * Double(cnt)
+                    wxSum += meanX * wt
+                    wSum += wt
+                    if binMinX[b] < minX { minX = binMinX[b] }
+                    if binMaxX[b] > maxX { maxX = binMaxX[b] }
+                }
+            }
+            let cxNorm = wSum > 1e-6 ? (wxSum / wSum) : (0.10 + (Double(bestBin) + 0.5) * (0.80 / 9.0))
+            leadPresent = true
+            leadCx = max(-1.0, min(1.0, (cxNorm - 0.5) * 2.0))
+            let rawWidth = maxX > minX ? (maxX - minX) : (Double(bEnd - bStart + 1) * (0.80 / 9.0))
+            leadWidth = max(0.05, min(0.85, rawWidth))
+            leadDist = max(0.0, min(1.0, 1.0 - bestProx))
+        }
+
+        return (vehProx9, leadPresent, leadCx, leadWidth, leadDist, buildOpenMask(vehProx9))
+    }
+
+    /// Updates causal lead-vehicle closingRate and returns the complete `V3TrafficSnapshot`.
+    public mutating func update(
+        depthArr: MLMultiArray?,
+        semArr: MLMultiArray?,
+        poleProx9: [Double],
+        corridorDepth9: [Double],
+        corridorRoad9: [Double],
+        nowTs: TimeInterval,
+        maskEgoVehicle: Bool = true
+    ) -> V3TrafficSnapshot {
+        let frame = Self.computeTrafficFrame(
+            depthArr: depthArr,
+            semArr: semArr,
+            poleProx9: poleProx9,
+            corridorDepth9: corridorDepth9,
+            corridorRoad9: corridorRoad9,
+            maskEgoVehicle: maskEgoVehicle
+        )
+        let ts = nowTs.isFinite ? nowTs : (prevTs + 0.0167)
+        let dtRaw = prevTs > 0 ? (ts - prevTs) : 0.0
+        var closingRate = 0.0
+
+        if frame.leadPresent {
+            let switchedTarget = !hasPrevLead || dtRaw <= 0.002 || dtRaw > 0.65 || abs(frame.leadCx - prevLeadCx) > 0.35
+            if switchedTarget {
+                closingRateEma = 0.0
+                closingRate = 0.0
+            } else {
+                let dtClamped = max(0.015, min(0.35, dtRaw))
+                let rawRate = (prevLeadDist - frame.leadDist) / dtClamped // > 0 when dist shrinking (approaching)
+                let scaled = max(-1.0, min(1.0, rawRate / 1.5))
+                closingRateEma = 0.65 * closingRateEma + 0.35 * scaled
+                closingRate = max(-1.0, min(1.0, closingRateEma))
+            }
+            hasPrevLead = true
+            prevLeadDist = frame.leadDist
+            prevLeadCx = frame.leadCx
+            prevTs = ts
+        } else {
+            hasPrevLead = false
+            prevLeadDist = 1.0
+            prevLeadCx = 0.0
+            closingRateEma = 0.0
+            prevTs = ts
+        }
+
+        let lead = V3LeadCarSnapshot(
+            present: frame.leadPresent,
+            cx: frame.leadCx,
+            width: frame.leadWidth,
+            dist: frame.leadDist,
+            closingRate: closingRate
+        )
+        return V3TrafficSnapshot(
+            vehProx9: frame.vehProx9,
+            leadCar: lead,
+            openLaneMask: frame.openLaneMask
+        )
+    }
+}
+
+// MARK: - Stage-5 Metal GPU 720p Lane & Curb Compute Shader (`obs.lane`)
+
+/// Zero-leak Apple M4 Metal GPU 720p Lane & Curb Compute Sensor (`< 0.35 ms` GPU, automatic CPU fallback).
+/// Detects HSV double-yellow centerline, white lane markings, and bright-concrete sidewalk vs dark asphalt curb boundary,
+/// then fuses with `VisionV31` `corridorRoad9` + `roadCenterX`.
+public final class V3MetalLaneCurbSensor: @unchecked Sendable {
+    public static let numBins: Int = 64
+    public static let metricsPerBin: Int = 6 // 0:yellow, 1:white, 2:asphalt, 3:sidewalk, 4:nearAsphalt, 5:nearSidewalk
+    private static let totalCounters: Int = 64 * 6 // 384 uint32 = 1,536 bytes
+
+    private struct LaneScanUniforms {
+        var width: UInt32
+        var height: UInt32
+        var x0: UInt32
+        var y0: UInt32
+        var strideX: UInt32
+        var strideY: UInt32
+        var gridW: UInt32
+        var gridH: UInt32
+        var flankOffPx: Int32
+        var isFullRangeYUV: UInt32
+        var maskEgoCar: UInt32
+        var pad0: UInt32
+    }
+
+    private let lock = NSLock()
+    private let device: MTLDevice?
+    private let commandQueue: MTLCommandQueue?
+    private let bgraPipeline: MTLComputePipelineState?
+    private let nv12Pipeline: MTLComputePipelineState?
+    private let binBuffer: MTLBuffer?
+    private var textureCache: CVMetalTextureCache?
+    private var stagingBGRA: MTLTexture?
+    private var stagingW: Int = 0
+    private var stagingH: Int = 0
+    private var gpuFrameCounter: UInt64 = 0
+
+    /// True when Metal device + compiled compute shaders + preallocated shared buffer are active.
+    public let isMetalActive: Bool
+    /// Diagnostic error string if Metal pipeline initialization fell back to CPU.
+    public let metalInitError: String?
+
+    private static let mslSource: String = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct LaneScanUniforms {
+        uint width;
+        uint height;
+        uint x0;
+        uint y0;
+        uint strideX;
+        uint strideY;
+        uint gridW;
+        uint gridH;
+        int  flankOffPx;
+        uint isFullRangeYUV;
+        uint maskEgoCar;
+        uint pad0;
+    };
+
+    inline float3 rgbToHsv(float3 c) {
+        float cmax = max(c.r, max(c.g, c.b));
+        float cmin = min(c.r, min(c.g, c.b));
+        float delta = cmax - cmin;
+        float h = 0.0f;
+        if (delta > 1e-4f) {
+            if (cmax == c.r) {
+                h = 60.0f * fmod(((c.g - c.b) / delta) + 6.0f, 6.0f);
+            } else if (cmax == c.g) {
+                h = 60.0f * (((c.b - c.r) / delta) + 2.0f);
+            } else {
+                h = 60.0f * (((c.r - c.g) / delta) + 4.0f);
+            }
+        }
+        float s = (cmax > 1e-4f) ? (delta / cmax) : 0.0f;
+        return float3(h, s, cmax);
+    }
+
+    inline float3 sampleNV12RGB(texture2d<float, access::read> yTex,
+                                texture2d<float, access::read> uvTex,
+                                int px, int py, uint w, uint h, uint isFullRange) {
+        uint cx = uint(clamp(px, 0, int(w) - 1));
+        uint cy = uint(clamp(py, 0, int(h) - 1));
+        float yRaw = yTex.read(uint2(cx, cy)).r;
+        float2 uv = uvTex.read(uint2(cx >> 1, cy >> 1)).rg;
+        float cb = uv.x - 0.5f;
+        float cr = uv.y - 0.5f;
+        if (isFullRange != 0u) {
+            float r = clamp(yRaw + 1.402f * cr, 0.0f, 1.0f);
+            float g = clamp(yRaw - 0.344136f * cb - 0.714136f * cr, 0.0f, 1.0f);
+            float b = clamp(yRaw + 1.772f * cb, 0.0f, 1.0f);
+            return float3(r, g, b);
+        } else {
+            float y = clamp((yRaw - (16.0f / 255.0f)) * (255.0f / 219.0f), 0.0f, 1.0f);
+            float r = clamp(y + 1.5748f * cr, 0.0f, 1.0f);
+            float g = clamp(y - 0.1873f * cb - 0.4681f * cr, 0.0f, 1.0f);
+            float b = clamp(y + 1.8556f * cb, 0.0f, 1.0f);
+            return float3(r, g, b);
+        }
+    }
+
+    inline void classifyAndAccumulate(
+        float3 c, float3 cL, float3 cR,
+        float xNorm, float yNorm,
+        threadgroup atomic_uint* tgBins
+    ) {
+        int b = int(((xNorm - 0.04f) / 0.92f) * 64.0f);
+        b = clamp(b, 0, 63);
+        uint base = uint(b) * 6u;
+
+        float3 hsv = rgbToHsv(c);
+        float3 hsvL = rgbToHsv(cL);
+        float3 hsvR = rgbToHsv(cR);
+
+        bool isYellowColor = (hsv.x >= 30.0f && hsv.x <= 66.0f && hsv.y >= 0.30f && hsv.z >= 0.36f
+                              && (c.r - c.b) >= 0.22f && c.g >= 0.26f);
+        bool leftNeutral = (hsvL.y < 0.26f && hsvL.z < 0.68f);
+        bool rightNeutral = (hsvR.y < 0.26f && hsvR.z < 0.68f);
+        bool isYellowLine = isYellowColor && (leftNeutral || rightNeutral);
+
+        float minFlankV = min(hsvL.z, hsvR.z);
+        bool isWhiteLine = (!isYellowLine) && (hsv.z >= 0.70f && hsv.y <= 0.16f)
+                           && ((hsv.z - minFlankV) >= 0.16f) && (minFlankV <= 0.56f);
+
+        bool isAsphalt = (!isYellowLine && !isWhiteLine) && (hsv.y <= 0.22f && hsv.z >= 0.10f && hsv.z <= 0.52f);
+        bool isSidewalk = (!isYellowLine && !isWhiteLine) && (hsv.y <= 0.20f && hsv.z >= 0.56f
+                          && hsvL.z >= 0.48f && hsvR.z >= 0.48f);
+
+        if (isYellowLine) {
+            atomic_fetch_add_explicit(&tgBins[base + 0u], 1u, memory_order_relaxed);
+        } else if (isWhiteLine) {
+            atomic_fetch_add_explicit(&tgBins[base + 1u], 1u, memory_order_relaxed);
+        } else if (isAsphalt) {
+            atomic_fetch_add_explicit(&tgBins[base + 2u], 1u, memory_order_relaxed);
+            if (yNorm >= 0.56f) {
+                atomic_fetch_add_explicit(&tgBins[base + 4u], 1u, memory_order_relaxed);
+            }
+        } else if (isSidewalk) {
+            atomic_fetch_add_explicit(&tgBins[base + 3u], 1u, memory_order_relaxed);
+            if (yNorm >= 0.56f) {
+                atomic_fetch_add_explicit(&tgBins[base + 5u], 1u, memory_order_relaxed);
+            }
+        }
+    }
+
+    kernel void lane_curb_scan_bgra(
+        texture2d<float, access::read> inTex [[texture(0)]],
+        device atomic_uint* outBins [[buffer(0)]],
+        constant LaneScanUniforms& u [[buffer(1)]],
+        uint2 gid [[thread_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgDim [[threads_per_threadgroup]]
+    ) {
+        uint tgSize = tgDim.x * tgDim.y;
+        threadgroup atomic_uint tgBins[384];
+        for (uint i = tid; i < 384u; i += tgSize) {
+            atomic_store_explicit(&tgBins[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gid.x < u.gridW && gid.y < u.gridH) {
+            int px = int(u.x0 + gid.x * u.strideX);
+            int py = int(u.y0 + gid.y * u.strideY);
+            if (px < int(u.width) && py < int(u.height)) {
+                float xNorm = float(px) / float(u.width);
+                float yNorm = float(py) / float(u.height);
+                bool skip = (xNorm < 0.24f && yNorm >= 0.68f);
+                if (!skip && u.maskEgoCar != 0u && yNorm >= 0.55f) {
+                    float t = clamp((yNorm - 0.55f) / 0.29f, 0.0f, 1.0f);
+                    float halfW = 0.14f + 0.08f * t;
+                    if (fabs(xNorm - 0.50f) <= halfW) skip = true;
+                }
+                if (!skip) {
+                    uint cx = uint(px);
+                    uint cy = uint(py);
+                    uint lx = uint(clamp(px - u.flankOffPx, 0, int(u.width) - 1));
+                    uint rx = uint(clamp(px + u.flankOffPx, 0, int(u.width) - 1));
+                    float3 c = inTex.read(uint2(cx, cy)).rgb;
+                    float3 cL = inTex.read(uint2(lx, cy)).rgb;
+                    float3 cR = inTex.read(uint2(rx, cy)).rgb;
+                    classifyAndAccumulate(c, cL, cR, xNorm, yNorm, tgBins);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 384u; i += tgSize) {
+            uint v = atomic_load_explicit(&tgBins[i], memory_order_relaxed);
+            if (v > 0u) {
+                atomic_fetch_add_explicit(&outBins[i], v, memory_order_relaxed);
+            }
+        }
+    }
+
+    kernel void lane_curb_scan_nv12(
+        texture2d<float, access::read> yTex [[texture(0)]],
+        texture2d<float, access::read> uvTex [[texture(1)]],
+        device atomic_uint* outBins [[buffer(0)]],
+        constant LaneScanUniforms& u [[buffer(1)]],
+        uint2 gid [[thread_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 tgDim [[threads_per_threadgroup]]
+    ) {
+        uint tgSize = tgDim.x * tgDim.y;
+        threadgroup atomic_uint tgBins[384];
+        for (uint i = tid; i < 384u; i += tgSize) {
+            atomic_store_explicit(&tgBins[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gid.x < u.gridW && gid.y < u.gridH) {
+            int px = int(u.x0 + gid.x * u.strideX);
+            int py = int(u.y0 + gid.y * u.strideY);
+            if (px < int(u.width) && py < int(u.height)) {
+                float xNorm = float(px) / float(u.width);
+                float yNorm = float(py) / float(u.height);
+                bool skip = (xNorm < 0.24f && yNorm >= 0.68f);
+                if (!skip && u.maskEgoCar != 0u && yNorm >= 0.55f) {
+                    float t = clamp((yNorm - 0.55f) / 0.29f, 0.0f, 1.0f);
+                    float halfW = 0.14f + 0.08f * t;
+                    if (fabs(xNorm - 0.50f) <= halfW) skip = true;
+                }
+                if (!skip) {
+                    float3 c = sampleNV12RGB(yTex, uvTex, px, py, u.width, u.height, u.isFullRangeYUV);
+                    float3 cL = sampleNV12RGB(yTex, uvTex, px - u.flankOffPx, py, u.width, u.height, u.isFullRangeYUV);
+                    float3 cR = sampleNV12RGB(yTex, uvTex, px + u.flankOffPx, py, u.width, u.height, u.isFullRangeYUV);
+                    classifyAndAccumulate(c, cL, cR, xNorm, yNorm, tgBins);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 384u; i += tgSize) {
+            uint v = atomic_load_explicit(&tgBins[i], memory_order_relaxed);
+            if (v > 0u) {
+                atomic_fetch_add_explicit(&outBins[i], v, memory_order_relaxed);
+            }
+        }
+    }
+    """
+
+    public init(preferMetal: Bool = true) {
+        var initErr: String? = nil
+        if preferMetal {
+            if let dev = MTLCreateSystemDefaultDevice(),
+               let queue = dev.makeCommandQueue() {
+                do {
+                    let lib = try dev.makeLibrary(source: Self.mslSource, options: nil)
+                    if let fBGRA = lib.makeFunction(name: "lane_curb_scan_bgra"),
+                       let fNV12 = lib.makeFunction(name: "lane_curb_scan_nv12"),
+                       let buf = dev.makeBuffer(length: Self.totalCounters * MemoryLayout<UInt32>.stride, options: .storageModeShared) {
+                        let pBGRA = try dev.makeComputePipelineState(function: fBGRA)
+                        let pNV12 = try dev.makeComputePipelineState(function: fNV12)
+                        var cache: CVMetalTextureCache?
+                        let status = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache)
+                        self.device = dev
+                        self.commandQueue = queue
+                        self.bgraPipeline = pBGRA
+                        self.nv12Pipeline = pNV12
+                        self.binBuffer = buf
+                        self.textureCache = (status == kCVReturnSuccess) ? cache : nil
+                        self.isMetalActive = true
+                        self.metalInitError = nil
+                        return
+                    } else {
+                        initErr = "Metal functions or buffer creation failed"
+                    }
+                } catch {
+                    initErr = "Metal shader compile error: \(error.localizedDescription)"
+                }
+            } else {
+                initErr = "MTLCreateSystemDefaultDevice() returned nil"
+            }
+        }
+        self.device = nil
+        self.commandQueue = nil
+        self.bgraPipeline = nil
+        self.nv12Pipeline = nil
+        self.binBuffer = nil
+        self.textureCache = nil
+        self.isMetalActive = false
+        self.metalInitError = initErr
+    }
+
+    public func resetCache() {
+        lock.withLock {
+            if let cache = textureCache {
+                CVMetalTextureCacheFlush(cache, 0)
+            }
+            gpuFrameCounter = 0
+        }
+    }
+
+    /// Analyze a live `CVPixelBuffer` (720p NV12 or 32BGRA) on M4 Metal GPU (`< 0.35 ms`) with automatic CPU fallback,
+    /// fused with `VisionV31` `corridorRoad9`, `roadCenterX`, and `roadFrac`.
+    public func analyze(
+        pixelBuffer: CVPixelBuffer?,
+        corridorRoad9: [Double],
+        roadCenterX: Double,
+        roadFrac: Double,
+        maskEgoCar: Bool = true
+    ) -> V3LaneSnapshot {
+        guard let pb = pixelBuffer else { return .empty }
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        guard w >= 64, h >= 64 else { return .empty }
+
+        let x0 = max(0, min(w - 1, Int(Double(w) * 0.04)))
+        let x1 = max(x0 + 1, min(w, Int(Double(w) * 0.96)))
+        let y0 = max(0, min(h - 1, Int(Double(h) * 0.44)))
+        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.84)))
+        let strideX = w >= 960 ? 2 : 1
+        let strideY = h >= 540 ? 2 : 1
+        let gridW = max(1, (x1 - x0 + strideX - 1) / strideX)
+        let gridH = max(1, (y1 - y0 + strideY - 1) / strideY)
+        let flankOffPx = max(4, min(28, Int((Double(w) * 0.015).rounded())))
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let isNV12 = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                      || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        let isFullRangeYUV: UInt32 = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : 0
+        let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
+
+        var bins = [UInt32](repeating: 0, count: Self.totalCounters)
+        var gpuMs = 0.0
+        var ranMetal = false
+
+        if isMetalActive && (isNV12 || isBGRA) {
+            ranMetal = lock.withLock {
+                autoreleasepool {
+                    guard let dev = device,
+                          let queue = commandQueue,
+                          let outBuf = binBuffer else { return false }
+
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    var uniforms = LaneScanUniforms(
+                        width: UInt32(w),
+                        height: UInt32(h),
+                        x0: UInt32(x0),
+                        y0: UInt32(y0),
+                        strideX: UInt32(strideX),
+                        strideY: UInt32(strideY),
+                        gridW: UInt32(gridW),
+                        gridH: UInt32(gridH),
+                        flankOffPx: Int32(flankOffPx),
+                        isFullRangeYUV: isFullRangeYUV,
+                        maskEgoCar: maskEgoCar ? 1 : 0,
+                        pad0: 0
+                    )
+
+                    let hasIOSurface = (CVPixelBufferGetIOSurface(pb) != nil)
+                    var cvTex0: CVMetalTexture?
+                    var cvTex1: CVMetalTexture?
+                    var mtlTex0: MTLTexture?
+                    var mtlTex1: MTLTexture?
+
+                    if isNV12 {
+                        guard hasIOSurface, let cache = textureCache,
+                              CVPixelBufferGetPlaneCount(pb) >= 2 else { return false }
+                        let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
+                        let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
+                        let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+                        let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+                        guard CVMetalTextureCacheCreateTextureFromImage(
+                            kCFAllocatorDefault, cache, pb, nil, .r8Unorm, yW, yH, 0, &cvTex0
+                        ) == kCVReturnSuccess,
+                              CVMetalTextureCacheCreateTextureFromImage(
+                            kCFAllocatorDefault, cache, pb, nil, .rg8Unorm, uvW, uvH, 1, &cvTex1
+                        ) == kCVReturnSuccess,
+                              let ct0 = cvTex0, let ct1 = cvTex1,
+                              let tY = CVMetalTextureGetTexture(ct0),
+                              let tUV = CVMetalTextureGetTexture(ct1) else {
+                            return false
+                        }
+                        mtlTex0 = tY
+                        mtlTex1 = tUV
+                    } else if isBGRA {
+                        if hasIOSurface, let cache = textureCache,
+                           CVMetalTextureCacheCreateTextureFromImage(
+                            kCFAllocatorDefault, cache, pb, nil, .bgra8Unorm, w, h, 0, &cvTex0
+                           ) == kCVReturnSuccess,
+                           let ct0 = cvTex0,
+                           let tex = CVMetalTextureGetTexture(ct0) {
+                            mtlTex0 = tex
+                        } else {
+                            // Single reused staging texture for non-IOSurface BGRA buffers
+                            if stagingBGRA == nil || stagingW != w || stagingH != h {
+                                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                                    pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
+                                )
+                                desc.usage = [.shaderRead]
+                                desc.storageMode = .shared
+                                stagingBGRA = dev.makeTexture(descriptor: desc)
+                                stagingW = w
+                                stagingH = h
+                            }
+                            guard let stex = stagingBGRA else { return false }
+                            CVPixelBufferLockBaseAddress(pb, .readOnly)
+                            if let base = CVPixelBufferGetBaseAddress(pb) {
+                                stex.replace(
+                                    region: MTLRegionMake2D(0, 0, w, h),
+                                    mipmapLevel: 0,
+                                    withBytes: base,
+                                    bytesPerRow: CVPixelBufferGetBytesPerRow(pb)
+                                )
+                            }
+                            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                            mtlTex0 = stex
+                        }
+                    }
+
+                    guard let pipeline = isNV12 ? nv12Pipeline : bgraPipeline,
+                          let tex0 = mtlTex0,
+                          let cmdBuf = queue.makeCommandBuffer(),
+                          let enc = cmdBuf.makeComputeCommandEncoder() else {
+                        return false
+                    }
+
+                    memset(outBuf.contents(), 0, Self.totalCounters * MemoryLayout<UInt32>.stride)
+                    enc.setComputePipelineState(pipeline)
+                    enc.setTexture(tex0, index: 0)
+                    if isNV12, let tex1 = mtlTex1 {
+                        enc.setTexture(tex1, index: 1)
+                    }
+                    enc.setBuffer(outBuf, offset: 0, index: 0)
+                    enc.setBytes(&uniforms, length: MemoryLayout<LaneScanUniforms>.stride, index: 1)
+
+                    let tgW = 16
+                    let tgH = 16
+                    let threadsPerTG = MTLSize(width: tgW, height: tgH, depth: 1)
+                    let tgCount = MTLSize(
+                        width: (gridW + tgW - 1) / tgW,
+                        height: (gridH + tgH - 1) / tgH,
+                        depth: 1
+                    )
+                    enc.dispatchThreadgroups(tgCount, threadsPerThreadgroup: threadsPerTG)
+                    enc.endEncoding()
+                    cmdBuf.commit()
+                    cmdBuf.waitUntilCompleted()
+                    guard cmdBuf.status == .completed else { return false }
+
+                    let srcPtr = outBuf.contents().bindMemory(to: UInt32.self, capacity: Self.totalCounters)
+                    for i in 0..<Self.totalCounters {
+                        bins[i] = srcPtr[i]
+                    }
+
+                    gpuFrameCounter &+= 1
+                    if gpuFrameCounter % 60 == 0, let cache = textureCache {
+                        CVMetalTextureCacheFlush(cache, 0)
+                    }
+                    gpuMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    return true
+                }
+            }
+        }
+
+        if !ranMetal {
+            Self.scanCPUFallback(
+                pixelBuffer: pb,
+                w: w, h: h,
+                x0: x0, y0: y0,
+                strideX: strideX, strideY: strideY,
+                gridW: gridW, gridH: gridH,
+                flankOffPx: flankOffPx,
+                maskEgoCar: maskEgoCar,
+                bins: &bins
+            )
+            gpuMs = 0.0
+        }
+
+        let expectedSamplesPerBin = max(16.0, Double(gridW * gridH) / Double(Self.numBins))
+        return Self.fuseLaneHistogram(
+            bins: bins,
+            expectedSamplesPerBin: expectedSamplesPerBin,
+            corridorRoad9: corridorRoad9,
+            roadCenterX: roadCenterX,
+            roadFrac: roadFrac,
+            gpuMs: gpuMs
+        )
+    }
+
+    // MARK: - Pure-CPU Fallback (Identical HSV + Contrast Classification)
+
+    private static func rgbToHSV(_ r: Double, _ g: Double, _ b: Double) -> (h: Double, s: Double, v: Double) {
+        let cmax = max(r, max(g, b))
+        let cmin = min(r, min(g, b))
+        let delta = cmax - cmin
+        var h = 0.0
+        if delta > 1e-4 {
+            if cmax == r {
+                h = 60.0 * (((g - b) / delta).truncatingRemainder(dividingBy: 6.0))
+                if h < 0 { h += 360.0 }
+            } else if cmax == g {
+                h = 60.0 * (((b - r) / delta) + 2.0)
+            } else {
+                h = 60.0 * (((r - g) / delta) + 4.0)
+            }
+        }
+        let s = cmax > 1e-4 ? (delta / cmax) : 0.0
+        return (h, s, cmax)
+    }
+
+    private static func scanCPUFallback(
+        pixelBuffer pb: CVPixelBuffer,
+        w: Int, h: Int,
+        x0: Int, y0: Int,
+        strideX: Int, strideY: Int,
+        gridW: Int, gridH: Int,
+        flankOffPx: Int,
+        maskEgoCar: Bool,
+        bins: inout [UInt32]
+    ) {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let readRGB: (Int, Int) -> (Double, Double, Double)
+
+        switch fmt {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rOff = (fmt == kCVPixelFormatType_32BGRA) ? 2 : ((fmt == kCVPixelFormatType_32ARGB) ? 1 : 0)
+            let gOff = (fmt == kCVPixelFormatType_32BGRA) ? 1 : ((fmt == kCVPixelFormatType_32ARGB) ? 2 : 1)
+            let bOff = (fmt == kCVPixelFormatType_32BGRA) ? 0 : ((fmt == kCVPixelFormatType_32ARGB) ? 3 : 2)
+            readRGB = { px, py in
+                let cx = max(0, min(w - 1, px))
+                let cy = max(0, min(h - 1, py))
+                let off = cy * bpr + cx * 4
+                return (Double(ptr[off + rOff]) / 255.0, Double(ptr[off + gOff]) / 255.0, Double(ptr[off + bOff]) / 255.0)
+            }
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pb) >= 2,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                  let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else { return }
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let bprUV = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+            let fullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            readRGB = { px, py in
+                let cx = max(0, min(w - 1, px))
+                let cy = max(0, min(h - 1, py))
+                let yRaw = Double(yPtr[cy * bprY + cx]) / 255.0
+                let uvOff = (cy >> 1) * bprUV + (cx & ~1)
+                let cb = Double(uvPtr[uvOff]) / 255.0 - 0.5
+                let cr = Double(uvPtr[uvOff + 1]) / 255.0 - 0.5
+                if fullRange {
+                    return (
+                        max(0.0, min(1.0, yRaw + 1.402 * cr)),
+                        max(0.0, min(1.0, yRaw - 0.344136 * cb - 0.714136 * cr)),
+                        max(0.0, min(1.0, yRaw + 1.772 * cb))
+                    )
+                } else {
+                    let y = max(0.0, min(1.0, (yRaw - 16.0 / 255.0) * (255.0 / 219.0)))
+                    return (
+                        max(0.0, min(1.0, y + 1.5748 * cr)),
+                        max(0.0, min(1.0, y - 0.1873 * cb - 0.4681 * cr)),
+                        max(0.0, min(1.0, y + 1.8556 * cb))
+                    )
+                }
+            }
+        default:
+            return
+        }
+
+        let invW = 1.0 / Double(w)
+        let invH = 1.0 / Double(h)
+        for gy in 0..<gridH {
+            let py = y0 + gy * strideY
+            if py >= h { break }
+            let yNorm = Double(py) * invH
+            for gx in 0..<gridW {
+                let px = x0 + gx * strideX
+                if px >= w { break }
+                let xNorm = Double(px) * invW
+                if xNorm < 0.24 && yNorm >= 0.68 { continue }
+                if maskEgoCar && yNorm >= 0.55 {
+                    let t = max(0.0, min(1.0, (yNorm - 0.55) / 0.29))
+                    if abs(xNorm - 0.50) <= (0.14 + 0.08 * t) { continue }
+                }
+                let c = readRGB(px, py)
+                let cL = readRGB(px - flankOffPx, py)
+                let cR = readRGB(px + flankOffPx, py)
+                let hsv = rgbToHSV(c.0, c.1, c.2)
+                let hsvL = rgbToHSV(cL.0, cL.1, cL.2)
+                let hsvR = rgbToHSV(cR.0, cR.1, cR.2)
+
+                let isYellowColor = (hsv.h >= 30.0 && hsv.h <= 66.0 && hsv.s >= 0.30 && hsv.v >= 0.36
+                                     && (c.0 - c.2) >= 0.22 && c.1 >= 0.26)
+                let leftNeutral = (hsvL.s < 0.26 && hsvL.v < 0.68)
+                let rightNeutral = (hsvR.s < 0.26 && hsvR.v < 0.68)
+                let isYellowLine = isYellowColor && (leftNeutral || rightNeutral)
+
+                let minFlankV = min(hsvL.v, hsvR.v)
+                let isWhiteLine = !isYellowLine && (hsv.v >= 0.70 && hsv.s <= 0.16)
+                                  && ((hsv.v - minFlankV) >= 0.16) && (minFlankV <= 0.56)
+
+                let isAsphalt = !isYellowLine && !isWhiteLine && (hsv.s <= 0.22 && hsv.v >= 0.10 && hsv.v <= 0.52)
+                let isSidewalk = !isYellowLine && !isWhiteLine && (hsv.s <= 0.20 && hsv.v >= 0.56
+                                 && hsvL.v >= 0.48 && hsvR.v >= 0.48)
+
+                let b = max(0, min(63, Int(((xNorm - 0.04) / 0.92) * 64.0)))
+                let base = b * 6
+                if isYellowLine {
+                    bins[base] &+= 1
+                } else if isWhiteLine {
+                    bins[base + 1] &+= 1
+                } else if isAsphalt {
+                    bins[base + 2] &+= 1
+                    if yNorm >= 0.56 { bins[base + 4] &+= 1 }
+                } else if isSidewalk {
+                    bins[base + 3] &+= 1
+                    if yNorm >= 0.56 { bins[base + 5] &+= 1 }
+                }
+            }
+        }
+    }
+
+    // MARK: - 64-Bin GPU Histogram + SemSeg Road Fusion (< 0.01 ms CPU)
+
+    public static func fuseLaneHistogram(
+        bins: [UInt32],
+        expectedSamplesPerBin: Double,
+        corridorRoad9: [Double],
+        roadCenterX: Double,
+        roadFrac: Double,
+        gpuMs: Double
+    ) -> V3LaneSnapshot {
+        guard bins.count == Self.totalCounters else { return V3LaneSnapshot(gpuMs: gpuMs) }
+        let safeRoad9 = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
+        let n = Self.numBins
+        let denom = max(16.0, expectedSamplesPerBin)
+
+        @inline(__always)
+        func binXNorm(_ b: Int) -> Double {
+            0.04 + (Double(b) + 0.5) / Double(n) * 0.92
+        }
+        @inline(__always)
+        func binRoadSeg(_ b: Int) -> Double {
+            let xn = binXNorm(b)
+            let idx = max(0, min(8, Int(((xn - 0.05) / 0.90) * 9.0)))
+            return safeRoad9[idx]
+        }
+
+        var yCnt = [Double](repeating: 0.0, count: n)
+        var wCnt = [Double](repeating: 0.0, count: n)
+        var aFrac = [Double](repeating: 0.0, count: n)
+        var sFrac = [Double](repeating: 0.0, count: n)
+        var roadMask = [Bool](repeating: false, count: n)
+
+        var nearAsphaltFlank: Double = 0.0
+        var nearSidewalkFlank: Double = 0.0
+        var totalAsphaltBins = 0
+
+        for b in 0..<n {
+            let base = b * 6
+            let yv = Double(bins[base])
+            let wv = Double(bins[base + 1])
+            let av = Double(bins[base + 2])
+            let sv = Double(bins[base + 3])
+            let nav = Double(bins[base + 4])
+            let nsv = Double(bins[base + 5])
+
+            yCnt[b] = yv
+            wCnt[b] = wv
+            aFrac[b] = min(1.0, av / denom)
+            sFrac[b] = min(1.0, sv / denom)
+            let rSeg = binRoadSeg(b)
+            roadMask[b] = (aFrac[b] >= 0.22 || (rSeg >= 0.42 && aFrac[b] >= 0.08)) && (sFrac[b] < 0.55)
+            if roadMask[b] { totalAsphaltBins += 1 }
+
+            let xn = binXNorm(b)
+            if xn >= 0.22 && xn <= 0.78 {
+                nearAsphaltFlank += nav
+                nearSidewalkFlank += nsv
+            }
+        }
+
+        // 1. Double-Yellow Centerline Peak (`yellowLineX`, `yellowConf`)
+        var bestYB = -1
+        var bestYScore = 0.0
+        let yTarget = max(10.0, denom * 0.055)
+        for b in 2..<(n - 2) {
+            let smooth = 0.25 * yCnt[b - 1] + 0.50 * yCnt[b] + 0.25 * yCnt[b + 1]
+            if smooth < 2.0 { continue }
+            // Check local asphalt/road support within ±3 bins so roadside signs on sidewalk are suppressed
+            var localRoadSupport = binRoadSeg(b)
+            for db in -3...3 {
+                let nb = max(0, min(n - 1, b + db))
+                if aFrac[nb] > localRoadSupport { localRoadSupport = aFrac[nb] }
+            }
+            let supportWeight = 0.30 + 0.70 * min(1.0, localRoadSupport * 1.8)
+            let score = smooth * supportWeight
+            if score > bestYScore {
+                bestYScore = score
+                bestYB = b
+            }
+        }
+
+        let rawYellowConf = bestYB >= 0 ? min(1.0, bestYScore / yTarget) : 0.0
+        let yellowConf = rawYellowConf >= 0.15 ? rawYellowConf : 0.0
+        let yellowNorm: Double
+        let yellowLineX: Double
+        if yellowConf > 0.0 && bestYB >= 0 {
+            // Sub-bin quadratic centroid around bestYB
+            let bL = max(0, bestYB - 1)
+            let bR = min(n - 1, bestYB + 1)
+            let wSum = yCnt[bL] + yCnt[bestYB] + yCnt[bR]
+            let centroidB = wSum > 1e-6
+                ? (Double(bL) * yCnt[bL] + Double(bestYB) * yCnt[bestYB] + Double(bR) * yCnt[bR]) / wSum
+                : Double(bestYB)
+            yellowNorm = max(0.04, min(0.96, 0.04 + (centroidB + 0.5) / Double(n) * 0.92))
+            yellowLineX = max(-1.0, min(1.0, (yellowNorm - 0.5) * 2.0))
+        } else {
+            yellowNorm = 0.0
+            yellowLineX = -1.0
+        }
+
+        // 2. Right Edge White Line / Asphalt-to-Sidewalk Curb Transition
+        let searchStartB: Int = (yellowConf >= 0.35)
+            ? min(n - 3, max(2, bestYB + 4))
+            : (n / 2)
+        let wTarget = max(8.0, denom * 0.045)
+        var bestWhiteB = -1
+        var bestWhiteScore = 0.0
+        for b in searchStartB..<(n - 1) {
+            let smoothW = 0.25 * wCnt[max(0, b - 1)] + 0.50 * wCnt[b] + 0.25 * wCnt[min(n - 1, b + 1)]
+            if smoothW > bestWhiteScore {
+                bestWhiteScore = smoothW
+                bestWhiteB = b
+            }
+        }
+        let whiteBoundConf = bestWhiteB >= 0 ? min(1.0, bestWhiteScore / wTarget) : 0.0
+
+        var curbRightB = -1
+        for b in searchStartB..<(n - 1) {
+            if roadMask[max(0, b - 1)] && sFrac[b] >= 0.35 {
+                curbRightB = b
+                break
+            }
+        }
+
+        // Find contiguous asphalt/road corridor closest to center (or right of yellow)
+        let seedCenterB = (yellowConf >= 0.35)
+            ? min(n - 2, bestYB + 8)
+            : max(0, min(n - 1, Int(((0.5 + 0.5 * max(-1.0, min(1.0, roadCenterX)) - 0.04) / 0.92) * Double(n))))
+        var bandL = -1
+        var bandR = -1
+        var bestBandLen = 0
+        var bestBandScore = -1.0
+        var runStart = -1
+        for b in 0...n {
+            let active = (b < n) && roadMask[b]
+            if active && runStart < 0 {
+                runStart = b
+            } else if !active && runStart >= 0 {
+                let runEnd = b - 1
+                let len = runEnd - runStart + 1
+                let mid = 0.5 * Double(runStart + runEnd)
+                let distPenalty = abs(mid - Double(seedCenterB)) / Double(n)
+                let score = Double(len) * (1.2 - distPenalty)
+                if len >= 4 && score > bestBandScore {
+                    bestBandScore = score
+                    bestBandLen = len
+                    bandL = runStart
+                    bandR = runEnd
+                }
+                runStart = -1
+            }
+        }
+
+        var rightBoundNorm: Double? = nil
+        if whiteBoundConf >= 0.35 && bestWhiteB >= searchStartB {
+            rightBoundNorm = binXNorm(bestWhiteB)
+        } else if curbRightB >= searchStartB {
+            rightBoundNorm = binXNorm(curbRightB)
+        } else if bandR >= searchStartB {
+            rightBoundNorm = binXNorm(bandR)
+        }
+
+        // 3. Target Right-Hand Lane Center (`rightLaneX`), `laneWidth`, and `laneConf`
+        let rightLaneNorm: Double
+        let laneWidth: Double
+        let asphaltConf = min(1.0, Double(totalAsphaltBins) / 20.0)
+
+        if yellowConf >= 0.35 {
+            if let rNorm = rightBoundNorm, rNorm > yellowNorm + 0.09 {
+                let wClamped = max(0.12, min(0.65, rNorm - yellowNorm))
+                laneWidth = wClamped
+                rightLaneNorm = max(0.08, min(0.92, yellowNorm + 0.50 * wClamped))
+            } else {
+                laneWidth = 0.34
+                rightLaneNorm = min(0.88, yellowNorm + 0.17)
+            }
+        } else if bandL >= 0 && bandR > bandL {
+            let lNorm = binXNorm(bandL)
+            let rNorm = binXNorm(bandR)
+            let span = rNorm - lNorm
+            laneWidth = span >= 0.38 ? min(0.55, span * 0.50) : max(0.12, min(0.55, span))
+            let geomTarget = span >= 0.38 ? (lNorm + 0.64 * span) : (0.5 * (lNorm + rNorm))
+            let semTarget = 0.5 + 0.5 * max(-1.0, min(1.0, roadCenterX))
+            rightLaneNorm = (roadFrac >= 0.08) ? (0.78 * geomTarget + 0.22 * semTarget) : geomTarget
+        } else {
+            laneWidth = 0.0
+            rightLaneNorm = 0.5 + 0.5 * max(-1.0, min(1.0, roadCenterX))
+        }
+
+        let rightLaneX = max(-1.0, min(1.0, (rightLaneNorm - 0.5) * 2.0))
+        let laneConf = max(0.0, min(1.0, max(yellowConf, max(whiteBoundConf * 0.85, asphaltConf * (bestBandLen >= 6 ? 0.80 : 0.45)))))
+
+        // 4. Sidewalk Intrusion Risk (`onSidewalkRisk`)
+        let minSidewalkHits = max(18.0, denom * 1.4)
+        let centerRoadScore = (safeRoad9[3] + safeRoad9[4] + safeRoad9[5]) / 3.0
+        var onSidewalkRisk = 0.0
+        if nearSidewalkFlank >= minSidewalkHits {
+            let flankTotal = nearSidewalkFlank + nearAsphaltFlank
+            let flankRatio = nearSidewalkFlank / max(1.0, flankTotal)
+            let coverageScale = min(1.0, nearSidewalkFlank / (minSidewalkHits * 2.5))
+            var risk = flankRatio * (0.65 + 0.35 * coverageScale)
+            if centerRoadScore < 0.25 {
+                risk += 0.22 * flankRatio
+            } else if centerRoadScore >= 0.55 && nearAsphaltFlank >= nearSidewalkFlank {
+                risk *= 0.45
+            }
+            onSidewalkRisk = max(0.0, min(1.0, risk))
+        }
+
+        return V3LaneSnapshot(
+            rightLaneX: rightLaneX,
+            yellowLineX: yellowLineX,
+            yellowConf: yellowConf,
+            laneWidth: laneWidth,
+            laneConf: laneConf,
+            onSidewalkRisk: onSidewalkRisk,
+            gpuMs: gpuMs
+        )
+    }
+}

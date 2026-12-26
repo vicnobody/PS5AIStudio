@@ -456,6 +456,78 @@ def draw_hud_frame(
     btn_str = ",".join(str(b) for b in btns) if btns else "none"
     cv2.putText(out, f"f:{frame_idx}/{total_frames}  btn:[{btn_str[:18]}]", (cx_card + 10, cy_card + 146), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (160, 180, 205), 1, cv2.LINE_AA)
 
+    # --- 5b. Stage-4 Bottom-Center Card: Speed-Hallucination Dual Gauge (egoSpeed vs minimapDiff) + Dual-Band GPS Lookahead Compass ---
+    has_ego = ("egoSpeed" in act_row) and (act_row.get("egoSpeed") is not None)
+    has_gps_s4 = ("minimapGpsConf" in act_row) and (act_row.get("minimapGpsConf") is not None)
+    if has_ego or has_gps_s4:
+        ego_sp = _clamp(_safe_float(act_row.get("egoSpeed"), 0.0), 0.0, 1.0)
+        mm_s4 = _safe_float(act_row.get("minimapDiff"), minimap_diff) if act_row.get("minimapDiff") is not None else minimap_diff
+        stuck_p = _clamp(_safe_float(act_row.get("stuckProb"), 0.0), 0.0, 1.0)
+        flow_m = max(0.0, _safe_float(act_row.get("flowMagMean"), 0.0))
+        gps_c = _clamp(_safe_float(act_row.get("minimapGpsConf"), 0.0), 0.0, 1.0)
+        n_st = _clamp(_safe_float(act_row.get("minimapNearSteer"), _safe_float(act_row.get("minimapNavSteer"), 0.0)), -1.0, 1.0)
+        f_st = _clamp(_safe_float(act_row.get("minimapFarSteer"), n_st), -1.0, 1.0)
+        t_ahd = _clamp(_safe_float(act_row.get("minimapTurnAhead"), 0.0), 0.0, 1.0)
+        speed_halluc = has_ego and (ego_sp >= 0.14) and (mm_s4 < 1.2)
+
+        # Span x=[302..856], y=[596..706] — 100% clear of minimap (x<=292) & bottom-right cockpit (x>=868)!
+        bx0, by0, bw, bh = 302, H - 124, 552, 110
+        s4_bg = out[by0 : by0 + bh, bx0 : bx0 + bw].copy()
+        cv2.rectangle(out, (bx0, by0), (bx0 + bw, by0 + bh), (9, 15, 26), -1)
+        out[by0 : by0 + bh, bx0 : bx0 + bw] = cv2.addWeighted(out[by0 : by0 + bh, bx0 : bx0 + bw], 0.78, s4_bg, 0.22, 0)
+        s4_bc = (45, 110, 255) if speed_halluc else (70, 105, 155)
+        cv2.rectangle(out, (bx0, by0), (bx0 + bw, by0 + bh), s4_bc, 2 if speed_halluc else 1)
+
+        # Left sub-panel: egoSpeed vs minimapDiff Speed-Hallucination Dual Gauge
+        cv2.putText(out, "STAGE-4 SPEED AUDIT (egoSpeed vs minimapDiff)", (bx0 + 10, by0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (235, 215, 65), 1, cv2.LINE_AA)
+        bar_x0, bar_x1 = bx0 + 112, bx0 + 318
+        # egoSpeed bar
+        e_col = (50, 95, 255) if speed_halluc else (240, 200, 45)
+        cv2.putText(out, f"egoSpd {ego_sp:.2f}", (bx0 + 10, by0 + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.41, e_col, 1, cv2.LINE_AA)
+        cv2.rectangle(out, (bar_x0, by0 + 28), (bar_x1, by0 + 42), (26, 38, 56), -1)
+        cv2.rectangle(out, (bar_x0, by0 + 28), (bar_x0 + int(round(ego_sp * (bar_x1 - bar_x0))), by0 + 42), e_col, -1)
+        # minimapDiff bar (scaled 0..25)
+        m_col = (60, 70, 250) if mm_s4 < 1.2 else (90, 230, 120)
+        cv2.putText(out, f"mmDiff {mm_s4:4.1f}", (bx0 + 10, by0 + 62), cv2.FONT_HERSHEY_SIMPLEX, 0.41, m_col, 1, cv2.LINE_AA)
+        cv2.rectangle(out, (bar_x0, by0 + 50), (bar_x1, by0 + 64), (26, 38, 56), -1)
+        cv2.rectangle(out, (bar_x0, by0 + 50), (bar_x0 + int(round(_clamp(mm_s4 / 25.0, 0.0, 1.0) * (bar_x1 - bar_x0))), by0 + 64), m_col, -1)
+        cv2.putText(out, f"flow:{flow_m:.3f}  stuckP:{stuck_p:.2f}  gpsConf:{gps_c:.2f}", (bx0 + 10, by0 + 82), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 205, 230), 1, cv2.LINE_AA)
+        if speed_halluc:
+            cv2.rectangle(out, (bx0 + 8, by0 + 88), (bx0 + 318, by0 + 105), (35, 65, 210), -1)
+            cv2.putText(out, f"SPEED HALLUCINATION! ego={ego_sp:.2f} mmD={mm_s4:.2f}", (bx0 + 14, by0 + 101), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 250, 250), 1, cv2.LINE_AA)
+        else:
+            cv2.putText(out, "SPEED ODOMETER: ALIGNED", (bx0 + 10, by0 + 101), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (95, 220, 125), 1, cv2.LINE_AA)
+
+        # Right sub-panel: Dual-Band GPS Lookahead Arrow Compass (Near=Green, Far=Cyan, TurnAhead badge)
+        cv2.line(out, (bx0 + 330, by0 + 8), (bx0 + 330, by0 + bh - 8), (55, 80, 118), 1)
+        cx_g, cy_g, rad_g = bx0 + 388, by0 + 58, 36
+        cv2.circle(out, (cx_g, cy_g), rad_g, (22, 34, 52), -1)
+        cv2.circle(out, (cx_g, cy_g), rad_g, (80, 120, 175) if gps_c >= 0.45 else (50, 65, 90), 1, cv2.LINE_AA)
+        cv2.line(out, (cx_g, cy_g - rad_g), (cx_g, cy_g + 6), (55, 75, 105), 1)
+        if gps_c >= 0.35:
+            # Far lookahead arrow (Cyan)
+            ang_f = f_st * (math.pi * 0.45)
+            fx_e = cx_g + int(round(math.sin(ang_f) * (rad_g - 3)))
+            fy_e = cy_g - int(round(math.cos(ang_f) * (rad_g - 3)))
+            cv2.arrowedLine(out, (cx_g, cy_g), (fx_e, fy_e), (235, 220, 50), 2, cv2.LINE_AA, tipLength=0.28)
+            # Near steer arrow (Emerald)
+            ang_n = n_st * (math.pi * 0.45)
+            nx_e = cx_g + int(round(math.sin(ang_n) * (rad_g - 11)))
+            ny_e = cy_g - int(round(math.cos(ang_n) * (rad_g - 11)))
+            cv2.arrowedLine(out, (cx_g, cy_g), (nx_e, ny_e), (90, 235, 120), 2, cv2.LINE_AA, tipLength=0.32)
+        cv2.putText(out, "GPS LOOKAHEAD", (bx0 + 340, by0 + 17), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (235, 220, 50), 1, cv2.LINE_AA)
+        gx_t = bx0 + 434
+        cv2.putText(out, f"Near: {n_st:+.2f}", (gx_t, by0 + 36), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (90, 235, 120), 1, cv2.LINE_AA)
+        cv2.putText(out, f"Far : {f_st:+.2f}", (gx_t, by0 + 55), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (235, 220, 50), 1, cv2.LINE_AA)
+        ta_col = (55, 70, 250) if t_ahd >= 0.65 else ((45, 200, 250) if t_ahd >= 0.35 else (165, 185, 210))
+        cv2.putText(out, f"Turn: {t_ahd:.2f}", (gx_t, by0 + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.40, ta_col, 1, cv2.LINE_AA)
+        if gps_c >= 0.45 and max(abs(n_st), abs(f_st)) >= 0.25:
+            tgt_g = f_st if (t_ahd >= 0.35 and abs(f_st) >= 0.25) else n_st
+            aligned = (fs_lx * tgt_g > 0.0) and (abs(fs_lx) >= 0.10)
+            cv2.putText(out, "GPS ALIGN: OK" if aligned else "GPS ALIGN: OFF", (gx_t, by0 + 96), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (90, 235, 120) if aligned else (60, 75, 250), 1, cv2.LINE_AA)
+        else:
+            cv2.putText(out, "GPS: STRAIGHT" if gps_c >= 0.45 else "GPS: NONE", (gx_t, by0 + 96), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (165, 185, 210), 1, cv2.LINE_AA)
+
     # --- 6. High-Risk Pulsing Red Warning Border (>= 0.45) ---
     if risk >= 0.45:
         cv2.rectangle(out, (3, 3), (W - 4, H - 4), (50, 55, 255), 6)
@@ -530,10 +602,18 @@ def render_diagnostic_video(
         "mlVsFsmSteerDivergeFrames": 0,
         "poleProxSpikeFrames_ge_065": 0,
         "riskBrakeOnOpenRoadFrames": 0,
+        "egoSpeedHallucinationFrames": 0,
+        "stage4TelemetryFrames": 0,
+        "gpsTurnDemandFrames": 0,
+        "gpsTurnAlignedFrames": 0,
+        "evadePoliceGpsDemandFrames": 0,
+        "evadePoliceGpsAlignedFrames": 0,
     }
     risk_vals: List[float] = []
     uc_vals: List[float] = []
     pole_ctr_vals: List[float] = []
+    ego_speed_vals: List[float] = []
+    mm_diff_vals: List[float] = []
     infer_ms_vals: List[float] = []
     top_events: Dict[str, List[Dict[str, Any]]] = {
         "falseHighRisk": [],
@@ -541,6 +621,8 @@ def render_diagnostic_video(
         "roadSegLeak": [],
         "s1Flicker": [],
         "steerDiverge": [],
+        "egoSpeedHallucination": [],
+        "gpsMisalignedTurn": [],
     }
     last_event_t: Dict[str, float] = {}
     sample_targets = set()
@@ -641,6 +723,40 @@ def render_diagnostic_video(
                     last_event_t["steerDiverge"] = t_sec
                     top_events["steerDiverge"].append({"tSec": round(t_sec, 2), "frame": frame_idx, "mlLx": round(ml_lx, 3), "fsmLx": round(fs_lx, 3), "tag": fsm_tag})
 
+            # Stage-4 Quantitative Speed-Hallucination & Dual-Band GPS Alignment Audit
+            has_ego_s4 = ("egoSpeed" in act_row) and (act_row.get("egoSpeed") is not None)
+            mm_eff = _safe_float(act_row.get("minimapDiff"), mm_diff) if act_row.get("minimapDiff") is not None else mm_diff
+            if has_ego_s4:
+                counts["stage4TelemetryFrames"] += 1
+                ego_v = _safe_float(act_row.get("egoSpeed"), 0.0)
+                ego_speed_vals.append(ego_v)
+                mm_diff_vals.append(mm_eff)
+                if ego_v >= 0.14 and mm_eff < 1.2:
+                    counts["egoSpeedHallucinationFrames"] += 1
+                    flags.append("SPEED HALLUC")
+                    if t_sec - last_event_t.get("egoSpeedHallucination", -99.0) >= 3.0 and len(top_events["egoSpeedHallucination"]) < 12:
+                        last_event_t["egoSpeedHallucination"] = t_sec
+                        top_events["egoSpeedHallucination"].append({"tSec": round(t_sec, 2), "frame": frame_idx, "egoSpeed": round(ego_v, 3), "mmDiff": round(mm_eff, 2), "tag": fsm_tag})
+
+            if ("minimapGpsConf" in act_row) and (act_row.get("minimapGpsConf") is not None):
+                gps_c = _safe_float(act_row.get("minimapGpsConf"), 0.0)
+                n_st = _safe_float(act_row.get("minimapNearSteer"), _safe_float(act_row.get("minimapNavSteer"), 0.0))
+                f_st = _safe_float(act_row.get("minimapFarSteer"), n_st)
+                t_ahd = _safe_float(act_row.get("minimapTurnAhead"), 0.0)
+                tgt_g = f_st if (t_ahd >= 0.35 and abs(f_st) >= 0.25) else n_st
+                if gps_c >= 0.45 and abs(tgt_g) >= 0.25 and ("drive" in fsm_tag or "corridor" in fsm_tag or "evade_police" in fsm_tag):
+                    counts["gpsTurnDemandFrames"] += 1
+                    is_aligned = (fs_lx * tgt_g > 0.0) and (abs(fs_lx) >= 0.10)
+                    if is_aligned:
+                        counts["gpsTurnAlignedFrames"] += 1
+                    elif t_sec - last_event_t.get("gpsMisalignedTurn", -99.0) >= 3.0 and len(top_events["gpsMisalignedTurn"]) < 12:
+                        last_event_t["gpsMisalignedTurn"] = t_sec
+                        top_events["gpsMisalignedTurn"].append({"tSec": round(t_sec, 2), "frame": frame_idx, "tgtGps": round(tgt_g, 3), "fsmLx": round(fs_lx, 3), "turnAhead": round(t_ahd, 2), "tag": fsm_tag})
+                    if "evade_police" in fsm_tag:
+                        counts["evadePoliceGpsDemandFrames"] += 1
+                        if is_aligned:
+                            counts["evadePoliceGpsAlignedFrames"] += 1
+
             hud = draw_hud_frame(
                 bgr=bgr,
                 vis=vis,
@@ -673,8 +789,16 @@ def render_diagnostic_video(
 
     total_sec = time.monotonic() - t0
     n_f = max(1, counts["totalFrames"])
+    n_s4 = max(1, counts["stage4TelemetryFrames"])
+    ego_mm_corr = None
+    if len(ego_speed_vals) >= 10:
+        ea = np.array(ego_speed_vals, dtype=np.float64)
+        ma = np.array(mm_diff_vals, dtype=np.float64)
+        if np.std(ea) > 1e-6 and np.std(ma) > 1e-6:
+            ego_mm_corr = round(float(np.corrcoef(ea, ma)[0, 1]), 4)
+
     summary = {
-        "schemaVersion": "v1.0-hud-diagnostic",
+        "schemaVersion": "v1.1-hud-diagnostic-stage4",
         "generatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
         "sourceMp4": str(mp4_path),
         "sourceActions": str(actions_path),
@@ -697,6 +821,9 @@ def render_diagnostic_video(
             "upperHoodCenterMean": round(sum(uc_vals) / n_f, 4),
             "pillarCenterProxMean": round(sum(pole_ctr_vals) / n_f, 4),
             "pillarCenterProxMax": round(max(pole_ctr_vals), 4) if pole_ctr_vals else 0.0,
+            "egoSpeedMean": round(sum(ego_speed_vals) / len(ego_speed_vals), 4) if ego_speed_vals else None,
+            "minimapDiffMean": round(sum(mm_diff_vals) / len(mm_diff_vals), 4) if mm_diff_vals else None,
+            "egoSpeedVsMinimapDiffCorr": ego_mm_corr,
         },
         "misleadCounts": counts,
         "misleadRatesPct": {
@@ -708,6 +835,9 @@ def render_diagnostic_video(
             "s1VehicleFlicker": round(100.0 * counts["s1VehicleFlickerFrames"] / n_f, 2),
             "mlVsFsmSteerDiverge_ge_050": round(100.0 * counts["mlVsFsmSteerDivergeFrames"] / n_f, 2),
             "poleProxSpike_ge_065": round(100.0 * counts["poleProxSpikeFrames_ge_065"] / n_f, 2),
+            "egoSpeedHallucination_pct": round(100.0 * counts["egoSpeedHallucinationFrames"] / n_s4, 2) if counts["stage4TelemetryFrames"] > 0 else None,
+            "gpsTurnAligned_pct": round(100.0 * counts["gpsTurnAlignedFrames"] / counts["gpsTurnDemandFrames"], 2) if counts["gpsTurnDemandFrames"] > 0 else None,
+            "evadePoliceGpsAligned_pct": round(100.0 * counts["evadePoliceGpsAlignedFrames"] / counts["evadePoliceGpsDemandFrames"], 2) if counts["evadePoliceGpsDemandFrames"] > 0 else None,
         },
         "sampleEvents": top_events,
     }

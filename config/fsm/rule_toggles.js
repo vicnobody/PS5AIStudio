@@ -469,6 +469,16 @@
     const turnAhead = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
       ? clamp(Number(obs.minimapTurnAhead), 0.0, 1.0)
       : 0.0;
+    // Stage-5 obs.route 4-point lookahead (`steer4: [s10, s25, s50, s80]`): feature-detected, 100% backward compatible!
+    const routeS5 = (obs.route && typeof obs.route === "object") ? obs.route : null;
+    const hasRouteSteer4 = Boolean(routeS5 && routeS5.active && Array.isArray(routeS5.steer4) && routeS5.steer4.length === 4);
+    if (hasRouteSteer4) {
+      const s4 = routeS5.steer4.map(function (v) { return clamp(Number(v) || 0.0, -1.0, 1.0); });
+      const routeBlend4 = clamp(0.45 * s4[0] + 0.30 * s4[1] + 0.17 * s4[2] + 0.08 * s4[3], -1.0, 1.0);
+      xNav = xNav !== null
+        ? clamp(0.55 * xNav + 0.45 * routeBlend4, -1.0, 1.0)
+        : routeBlend4;
+    }
     const earlyFarTurnActive = Boolean(minimapConf >= 0.40 && farSteer !== null && turnAhead >= 0.35 && Math.abs(farSteer) >= 0.25);
     if (earlyFarTurnActive) {
       const farBlend = clamp(turnAhead * 0.55, 0.22, 0.55);
@@ -713,6 +723,28 @@
     let maxRawDepthIdx = 4;
     let maxRawDepth = -1.0;
 
+    // Stage-5 bin-level traffic repulsion (`obs.traffic.vehProx9`) + double-yellow centerline oncoming penalty (`obs.lane`):
+    const laneS5Pre = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+    const trafficS5Pre = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+    const hasVehProx9S5 = Boolean(trafficS5Pre && Array.isArray(trafficS5Pre.vehProx9) && trafficS5Pre.vehProx9.length === 9);
+    const yellowActivePre = Boolean(
+      laneS5Pre &&
+      (Number(laneS5Pre.yellowConf) || 0) >= 0.45 &&
+      laneS5Pre.yellowLineX !== undefined && laneS5Pre.yellowLineX !== null && Number.isFinite(Number(laneS5Pre.yellowLineX))
+    );
+    const yellowXPre = yellowActivePre ? clamp(Number(laneS5Pre.yellowLineX), -1.0, 1.0) : -1.0;
+    const intentionalLeftGpsTurnPre = Boolean(minimapConf >= 0.45 && xNav !== null && xNav <= -0.45);
+    const stage5BinMult = new Array(9).fill(1.0);
+    for (let i = 0; i < 9; i++) {
+      if (hasVehProx9S5 && Number.isFinite(Number(trafficS5Pre.vehProx9[i])) && Number(trafficS5Pre.vehProx9[i]) >= 0.60) {
+        const vp = clamp(Number(trafficS5Pre.vehProx9[i]), 0.0, 1.0);
+        stage5BinMult[i] *= Math.max(0.18, 1.0 - 0.80 * ((vp - 0.50) / 0.50));
+      }
+      if (yellowActivePre && !intentionalLeftGpsTurnPre && CORRIDOR_X[i] < (yellowXPre + 0.06)) {
+        stage5BinMult[i] *= 0.30;
+      }
+    }
+
     for (let i = 0; i < 9; i++) {
       if (DInfl[i] > maxRawDepth) {
         maxRawDepth = DInfl[i];
@@ -731,7 +763,7 @@
           const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi - 0.08));
           sc = dEff * (wRoadNoNavEff * R[i] + wCenterNoNavEff * ci);
         }
-        sc *= polePenaltyMult[i];
+        sc *= polePenaltyMult[i] * stage5BinMult[i];
       }
       scores[i] = sc;
       if (sc > bestScore) {
@@ -845,8 +877,10 @@
         r2 = 0.0;
         l2 = Math.max(l2, 0.28);
       } else if (egoSpeed >= 0.25) {
+        // Pit Stop 59 (#724 Fix #2): Strict r2/l2 mutual exclusion — smooth mid-speed apex glide (`r2 <= 0.28, l2 = 0`),
+        // NEVER press gas (0.28) and brake (0.25) simultaneously!
         r2 = Math.min(r2, 0.28);
-        l2 = Math.max(l2, 0.25);
+        l2 = 0.0;
       }
     }
 
@@ -910,7 +944,7 @@
       l2 = 0;
     }
 
-    return {
+    const baseOut = {
       lx: lx,
       ly: 0,
       rx: 0,
@@ -920,6 +954,219 @@
       buttons: [],
       stage: "driving",
     };
+    if (hasStage5Chassis(obs)) {
+      return applyStage5DrivingChassis(obs, baseOut, {
+        mode: "cruise",
+        maxSteer: maxSteer,
+        uC: uC,
+        egoSpeed: egoSpeed,
+        hasEgoField: hasEgoField,
+        xNav: xNav,
+        minimapConf: minimapConf,
+        R: R,
+        hasRoad9: hasRoad9,
+        poleProx9: hasPoleProx9 ? obs.poleProx9 : null,
+      });
+    }
+    return baseOut;
+  }
+
+  /**
+   * Feature-detection predicate for Stage-5 native Swift perception structs (`obs.lane`, `obs.traffic`, `obs.route`).
+   * Returns false when all three are absent -> 100% zero-overhead backward compatibility!
+   */
+  function hasStage5Chassis(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    return Boolean(
+      (obs.lane && typeof obs.lane === "object") ||
+      (obs.traffic && typeof obs.traffic === "object") ||
+      (obs.route && typeof obs.route === "object")
+    );
+  }
+
+  /**
+   * Stage-5 Reusable Driving Chassis (`v61-stage5`):
+   * Feature-detected integration of:
+   *   1) `obs.lane` (Metal GPU 720p): double-yellow keep-right (`yellowConf >= 0.45`), gentle right-lane centering
+   *      (`rightLaneX`), and active pull-back to asphalt when `onSidewalkRisk >= 0.55`.
+   *   2) `obs.traffic` (`SemSeg Vehicle` + depth): smooth `leadCar` ACC speed-matching (`dist 0.22..0.48` or
+   *      `closingRate > 0.12`), smooth `openLaneMask` overtake (`±0.32` respecting `yellowLineX` & `poleProx9`),
+   *      and close-range (`dist < 0.20`) coast/brake (`l2` ONLY when `egoSpeed >= 0.18`).
+   *   3) `obs.route` (4-point minimap lookahead): early pre-braking (`turnAheadDeg`) + precision Pay 'n' Spray
+   *      garage entry (`destInMinimap && destDistNorm < 0.35`, aligning to `destBearing` at `r2 <= 0.32`).
+   * Always enforces strict `r2` vs `l2` mutual exclusion!
+   */
+  function applyStage5DrivingChassis(obs, baseAct, opts) {
+    const out = Object.assign({}, baseAct);
+    if (!hasStage5Chassis(obs)) return out;
+    const cfg = opts && typeof opts === "object" ? opts : {};
+    const mode = cfg.mode || "cruise"; // "cruise" | "evade"
+    const maxSteer = clamp(Number(cfg.maxSteer) || 0.85, 0.25, 1.0);
+    const uC = Number.isFinite(Number(cfg.uC)) ? Number(cfg.uC) : 0.80;
+    const hasEgoField = Boolean(cfg.hasEgoField);
+    const egoSpeed = Number.isFinite(Number(cfg.egoSpeed)) ? Number(cfg.egoSpeed) : 0.0;
+    const minimapConf = Number.isFinite(Number(cfg.minimapConf)) ? Number(cfg.minimapConf) : (Number(obs.minimapGpsConf) || 0.0);
+    const xNav = (cfg.xNav !== undefined && cfg.xNav !== null && Number.isFinite(Number(cfg.xNav))) ? Number(cfg.xNav) : null;
+    const pole9 = Array.isArray(cfg.poleProx9) && cfg.poleProx9.length === 9
+      ? cfg.poleProx9
+      : (Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9 ? obs.poleProx9 : null);
+    const R = Array.isArray(cfg.R) && cfg.R.length === 9
+      ? cfg.R
+      : (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9 ? obs.corridorRoad9 : null);
+
+    let lx = clamp(Number(out.lx) || 0.0, -maxSteer, maxSteer);
+    let r2 = clamp(Number(out.r2) || 0.0, 0.0, 1.0);
+    let l2 = clamp(Number(out.l2) || 0.0, 0.0, 1.0);
+
+    const maxLeftPole = pole9 ? Math.max(Number(pole9[0]) || 0, Number(pole9[1]) || 0, Number(pole9[2]) || 0) : 0.0;
+    const maxRightPole = pole9 ? Math.max(Number(pole9[6]) || 0, Number(pole9[7]) || 0, Number(pole9[8]) || 0) : 0.0;
+    const leftRoadMax = R ? Math.max(Number(R[0]) || 0, Number(R[1]) || 0, Number(R[2]) || 0) : 0.0;
+    const rightRoadMax = R ? Math.max(Number(R[6]) || 0, Number(R[7]) || 0, Number(R[8]) || 0) : 0.0;
+
+    const lane = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+    const traffic = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+    const route = (obs.route && typeof obs.route === "object") ? obs.route : null;
+
+    const yellowConf = lane ? (Number(lane.yellowConf) || 0.0) : 0.0;
+    const hasYellowX = Boolean(lane && lane.yellowLineX !== undefined && lane.yellowLineX !== null && Number.isFinite(Number(lane.yellowLineX)));
+    const yellowLineX = hasYellowX ? clamp(Number(lane.yellowLineX), -1.0, 1.0) : -1.0;
+    const laneConf = lane ? (Number(lane.laneConf) || 0.0) : 0.0;
+    const hasRightLaneX = Boolean(lane && lane.rightLaneX !== undefined && lane.rightLaneX !== null && Number.isFinite(Number(lane.rightLaneX)));
+    const rightLaneX = hasRightLaneX ? clamp(Number(lane.rightLaneX), -1.0, 1.0) : 0.0;
+    const onSidewalkRisk = lane ? clamp(Number(lane.onSidewalkRisk) || 0.0, 0.0, 1.0) : 0.0;
+
+    const destInMinimap = Boolean(route && route.destInMinimap === true);
+    const hasDestDist = Boolean(route && route.destDistNorm !== undefined && route.destDistNorm !== null && Number.isFinite(Number(route.destDistNorm)));
+    const destDistNorm = hasDestDist ? clamp(Number(route.destDistNorm), 0.0, 1.0) : 1.0;
+    const garageEntryMode = Boolean(destInMinimap && destDistNorm < 0.35);
+
+    const intentionalLeftTurn = Boolean(
+      (minimapConf >= 0.45 && xNav !== null && xNav <= -0.45) ||
+      (garageEntryMode && (Number(route.destBearing) || 0) <= -0.35)
+    );
+
+    // 1) obs.lane: Double-yellow keep-right, gentle right-lane centering, and active sidewalk pull-back
+    let overtakingActive = false;
+    if (lane && !garageEntryMode) {
+      if (onSidewalkRisk >= 0.55) {
+        let asphaltDir = -1.0;
+        if (laneConf >= 0.35 && hasRightLaneX && Math.abs(rightLaneX) >= 0.08) {
+          asphaltDir = rightLaneX >= 0 ? 1.0 : -1.0;
+        } else if (R && Math.abs(leftRoadMax - rightRoadMax) >= 0.12) {
+          asphaltDir = leftRoadMax > rightRoadMax ? -1.0 : 1.0;
+        } else if (Number.isFinite(Number(obs.roadCenterX)) && Math.abs(Number(obs.roadCenterX)) >= 0.08) {
+          asphaltDir = Number(obs.roadCenterX) >= 0 ? 1.0 : -1.0;
+        }
+        const pullMag = clamp(0.38 + (onSidewalkRisk - 0.55) * 0.35, 0.38, 0.54);
+        if (lx * asphaltDir < pullMag) {
+          lx = clamp(asphaltDir * pullMag, -maxSteer, maxSteer);
+        }
+        r2 = Math.min(r2, mode === "evade" ? 0.52 : 0.38);
+      } else {
+        if (yellowConf >= 0.45 && hasYellowX && yellowLineX > -0.10 && !intentionalLeftTurn && maxRightPole < 0.78) {
+          const keepRightMin = clamp((yellowLineX + 0.24) * 0.85, 0.18, 0.46);
+          if (lx < keepRightMin) lx = clamp(keepRightMin, -maxSteer, maxSteer);
+        } else if (laneConf >= 0.45 && hasRightLaneX && uC >= 0.48 && (xNav === null || Math.abs(xNav) < 0.35)) {
+          const laneTarget = clamp(rightLaneX * 0.85, -0.45, 0.45);
+          lx = clamp(0.70 * lx + 0.30 * laneTarget, -maxSteer, maxSteer);
+        }
+      }
+    }
+
+    // 2) obs.traffic: leadCar ACC speed-matching, smooth openLaneMask overtake (±0.32), close-range coast/brake
+    const leadCar = (traffic && traffic.leadCar && typeof traffic.leadCar === "object") ? traffic.leadCar : null;
+    if (leadCar && leadCar.present === true) {
+      const dist = clamp(Number(leadCar.dist !== undefined ? leadCar.dist : 1.0), 0.0, 1.0);
+      const closing = Number(leadCar.closingRate) || 0.0;
+      const mask = Array.isArray(traffic.openLaneMask) && traffic.openLaneMask.length >= 3
+        ? traffic.openLaneMask
+        : [false, false, false];
+      const leftFreeRaw = Boolean(mask[0] === true || Number(mask[0]) >= 0.5);
+      const rightFreeRaw = Boolean(mask[2] === true || Number(mask[2]) >= 0.5);
+
+      if (dist < 0.20) {
+        // Emergency close-range lead vehicle: cut throttle; brake ONLY when egoSpeed >= 0.18 (strict anti-reverse-gear!)
+        r2 = 0.0;
+        if (!hasEgoField || egoSpeed >= 0.18) {
+          l2 = Math.max(l2, clamp((0.24 - dist) * 2.4 + Math.max(0.0, closing) * 0.6, 0.22, 0.55));
+        } else {
+          l2 = 0.0;
+        }
+      } else if (dist <= 0.48 || closing > 0.12) {
+        const rightSafe = Boolean(rightFreeRaw && maxRightPole < 0.72 && onSidewalkRisk < 0.55);
+        const yellowBlocksLeft = Boolean(yellowConf >= 0.45 && hasYellowX && yellowLineX > -0.22);
+        const leftSafe = Boolean(leftFreeRaw && maxLeftPole < 0.72 && !yellowBlocksLeft);
+
+        if (!garageEntryMode && (rightSafe || leftSafe)) {
+          let passDir = 0;
+          if (rightSafe && leftSafe) {
+            passDir = (rightRoadMax >= leftRoadMax - 0.08) ? 1.0 : -1.0;
+          } else {
+            passDir = rightSafe ? 1.0 : -1.0;
+          }
+          lx = clamp(lx + passDir * 0.32, -maxSteer, maxSteer);
+          r2 = Math.min(r2, mode === "evade" ? 0.68 : 0.48);
+          overtakingActive = true;
+        } else {
+          // Smooth ACC speed-matching behind leadCar
+          if (closing > 0.25 && (!hasEgoField || egoSpeed >= 0.22)) {
+            r2 = 0.0;
+            l2 = Math.max(l2, clamp(closing * 0.65, 0.16, 0.32));
+          } else {
+            const distScale = clamp((dist - 0.18) / 0.30, 0.25, 0.85);
+            const closePen = clamp(Math.max(0.0, closing - 0.08) * 1.1, 0.0, 0.35);
+            const accScale = clamp(distScale - closePen, 0.20, 0.85);
+            const accCap = mode === "evade" ? 0.52 : 0.36;
+            r2 = Math.min(r2 * accScale, accCap);
+          }
+        }
+      }
+    }
+
+    // 3) obs.route: 4-point early turn pre-braking + precision Pay 'n' Spray garage entry (`destInMinimap && destDistNorm < 0.35`)
+    if (route && route.active !== false) {
+      const turnDeg = Math.abs(Number(route.turnAheadDeg) || 0.0);
+      if (!garageEntryMode && turnDeg >= 45.0) {
+        if (turnDeg >= 70.0 && (!hasEgoField || egoSpeed >= 0.30)) {
+          if (!hasEgoField || egoSpeed >= 0.18) {
+            r2 = 0.0;
+            l2 = Math.max(l2, clamp(0.18 + Math.max(0.0, egoSpeed - 0.30) * 0.8, 0.18, 0.34));
+          }
+        } else if (!hasEgoField || egoSpeed >= 0.24) {
+          r2 = Math.min(r2, turnDeg >= 70.0 ? (mode === "evade" ? 0.48 : 0.30) : (mode === "evade" ? 0.58 : 0.38));
+        }
+      }
+      if (garageEntryMode) {
+        const destBearing = clamp(Number(route.destBearing) || 0.0, -1.0, 1.0);
+        if (uC >= 0.24) {
+          const baySteer = clamp(destBearing * 0.95, -maxSteer, maxSteer);
+          lx = clamp(0.30 * lx + 0.70 * baySteer, -maxSteer, maxSteer);
+        }
+        if (hasEgoField && egoSpeed >= 0.30) {
+          r2 = 0.0;
+          l2 = Math.max(l2, 0.22);
+        } else if (l2 <= 0.05) {
+          r2 = clamp(Math.min(r2 > 0 ? r2 : 0.30, 0.32), 0.22, 0.32);
+          l2 = 0.0;
+        }
+      }
+    }
+
+    // Strict r2 vs l2 mutual exclusion (Pit Stop 59 invariant!)
+    if (l2 > 0.05) {
+      r2 = 0.0;
+    } else if (r2 > 0.05) {
+      l2 = 0.0;
+    }
+
+    out.lx = clamp(lx, -maxSteer, maxSteer);
+    out.r2 = clamp(r2, 0.0, 1.0);
+    out.l2 = clamp(l2, 0.0, 1.0);
+    if (overtakingActive || garageEntryMode) {
+      out._stage5GarageEntry = garageEntryMode;
+      out._stage5Overtaking = overtakingActive;
+    }
+    return out;
   }
 
   /**
@@ -995,6 +1242,8 @@
     detectV33EgoSpeed: detectV33EgoSpeed,
     computeCorridorSteerAndThrottle: computeCorridorSteerAndThrottle,
     computeCorridorDriveAction: computeCorridorSteerAndThrottle,
+    hasStage5Chassis: hasStage5Chassis,
+    applyStage5DrivingChassis: applyStage5DrivingChassis,
     isEgoStuckFrame: isEgoStuckFrame,
     isWallWedgeFrame: isWallWedgeFrame,
     canProbeSwitchSeat: canProbeSwitchSeat,

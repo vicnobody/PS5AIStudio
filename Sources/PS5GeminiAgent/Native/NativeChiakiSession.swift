@@ -334,7 +334,10 @@ public final class NativePS5StudioModel: ObservableObject {
                 qteProb: out.s1.qteConfidence,
                 roadFrac: out.s1.roadFrac,
                 vehFrac: out.s1.vehFrac,
-                waterFrac: out.s1.waterFrac
+                waterFrac: out.s1.waterFrac,
+                lane: out.s1.lane,
+                traffic: out.s1.traffic,
+                route: out.s1.route
             )
             latest = merged
             latestDict = merged.toDictionary()
@@ -2009,6 +2012,9 @@ public final class NativePS5StudioModel: ObservableObject {
                         liveScoreSlope10s: liveVitalityNow.liveScoreSlope10s,
                         scoreDropAlert: liveVitalityNow.scoreDropAlert,
                         survivalRecommended: liveVitalityNow.survivalRecommended,
+                        lane: cachedOut.s1.lane,
+                        traffic: cachedOut.s1.traffic,
+                        route: cachedOut.s1.route,
                         mlAct: mlAct,
                         rawFrame: pbNow
                     )
@@ -2569,7 +2575,10 @@ public final class NativePS5StudioModel: ObservableObject {
             qteProb: out.s1.qteConfidence,
             roadFrac: out.s1.roadFrac,
             vehFrac: out.s1.vehFrac,
-            waterFrac: out.s1.waterFrac
+            waterFrac: out.s1.waterFrac,
+            lane: out.s1.lane,
+            traffic: out.s1.traffic,
+            route: out.s1.route
         )
     }
 
