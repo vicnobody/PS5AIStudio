@@ -192,7 +192,8 @@
         cleanTag.indexOf("paynspray") >= 0 ||
         cleanTag.indexOf("map_waypoint") >= 0 ||
         cleanTag.indexOf("set_waypoint") >= 0 ||
-        cleanTag === "mapcard_unsellable_or_own_car_abort"
+        cleanTag === "mapcard_unsellable_or_own_car_abort" ||
+        cleanTag === "menu_atlas_mapcard_ocr_read"
       ) {
         return "map_waypoint";
       }

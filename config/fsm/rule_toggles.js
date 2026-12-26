@@ -1613,20 +1613,47 @@
   function inspectEgoVehicleClass(obs) {
     const tr = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
     const ev = (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") ? tr.egoVehicle : null;
-    if (!ev) {
+    // Pit Stop 91 (#872 E91 c08 18-wheeler boat-hauler semi-truck!):
+    // Also detect GTA VI semi-trailer detach prompt (`鬆開` / `detach`) in Stage-5.6.1 `v3LiveOCRSample`!
+    let trailerDetachPrompt = false;
+    if (obs && typeof obs === "object") {
+      const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+      for (let i = 0; i < flds.length; i++) {
+        const v = flds[i];
+        if (!v) continue;
+        const txt = Array.isArray(v) ? v.join(" ") : String(v);
+        const low = txt.toLowerCase();
+        if (txt.indexOf("鬆開") >= 0 || low.indexOf("detach") >= 0) {
+          trailerDetachPrompt = true;
+          break;
+        }
+      }
+    }
+    if (!ev && !trailerDetachPrompt) {
       return { hasField: false, ownRedSuv: false, unsellableCommercial: false };
     }
-    const ownRedSuv = Boolean(ev.egoOwnRedSuvRisk === true);
+    const ownRedSuv = Boolean(ev && ev.egoOwnRedSuvRisk === true);
+    const tallSilhouette = Boolean(
+      ev && (
+        (Number(ev.egoHeightFrac) || 0) >= 0.34 ||
+        (Number.isFinite(Number(ev.egoTopY)) && Number(ev.egoTopY) > 0 && Number(ev.egoTopY) <= 0.34)
+      )
+    );
     const unsellableCommercial = Boolean(
-      ev.egoTallBoxy === true ||
-      ev.egoYellowHeavy === true ||
-      ev.egoOversizedCommercial === true ||
-      (Number(ev.egoYellowFrac) || 0) >= 0.18
+      trailerDetachPrompt ||
+      tallSilhouette ||
+      (ev && (
+        ev.egoTallBoxy === true ||
+        ev.egoYellowHeavy === true ||
+        ev.egoOversizedCommercial === true ||
+        (Number(ev.egoYellowFrac) || 0) >= 0.18
+      ))
     );
     return {
       hasField: true,
       ownRedSuv: ownRedSuv,
       unsellableCommercial: unsellableCommercial,
+      trailerDetachPrompt: trailerDetachPrompt,
     };
   }
 
@@ -1679,7 +1706,10 @@
       low.indexOf("cannot sell") >= 0
     );
     const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && lines.length >= 4));
-    const abortUnsellable = Boolean(!abortOwnCar && unsellableText);
+    // Pit Stop 91 (#872): If the Pay 'n' Spray card is loaded (`給點顏色噴漆店`, `>= 4` OCR lines)
+    // and `出售價值` is COMPLETELY MISSING (e.g., 18-wheeler semi, box truck, bus, police car), abort immediately!
+    const missingSellValOnLoadedCard = Boolean(!hasSellVal && lines.length >= 4 && (compact.indexOf("給點顏色噴漆店") >= 0 || compact.indexOf("噴漆店") >= 0));
+    const abortUnsellable = Boolean(!abortOwnCar && (unsellableText || missingSellValOnLoadedCard));
     const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable);
     return {
       hasCard: true,

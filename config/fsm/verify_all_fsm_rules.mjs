@@ -12182,6 +12182,68 @@ test("Pit Stop 90 (v91-pit90 — 3/3 Map-Card Ground-Truth Gate & sell_car_menu 
   assert.equal(resP && resP.ownCarProtected, true);
 });
 
+test("Pit Stop 91 (v92-pit91 — 1/2 0.95s Map-Card OCR Read Window + Missing 出售價值 Semi-Truck Abort): hovers pos:menu_atlas_mapcard_ocr_read up to 0.95s for 1.6Hz Stage-5.6.1 OCR, aborts 18-wheeler semi-truck card lacking 出售價值 (pos:mapcard_unsellable_or_own_car_abort), and preserves stolen sedan confirmation!", () => {
+  const hMc = createHost({ matcher: () => 0.0 });
+  const mockAtlasExp = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded" };
+  };
+  hMc.sandbox.globalThis.navigate_menu_atlas = mockAtlasExp;
+  hMc.sandbox.registerSkill("navigate_menu_atlas", mockAtlasExp);
+  hMc.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, allowOnFoot: false, force: true });
+  let ocrReadTicks = 0;
+  let sawAbortCircle = false;
+  let mcRes = null;
+  for (let i = 0; i < 40; i++) {
+    // Simulate 1.6Hz OCR latency: card text lands at tick 7 (~0.7s) showing 給點顏色噴漆店 WITHOUT 出售價值 (semi-truck!):
+    const ocrLines = i >= 7 ? ["給點顏色噴漆店", "Delgado & Sons", "修復與噴漆", "免費改裝"] : [];
+    const step = hMc.tick(makeObs({
+      dt: 0.10,
+      s1: i < 12 ? "map" : "in_vehicle",
+      v3LiveOCRSample: ocrLines,
+    }));
+    if (step.done) { mcRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:menu_atlas_mapcard_ocr_read") ocrReadTicks++;
+    if (step.action.tag === "pos:mapcard_unsellable_or_own_car_abort" && Array.from(step.action.buttons || []).indexOf("circle") >= 0) {
+      sawAbortCircle = true;
+    }
+  }
+  assert.ok(ocrReadTicks >= 6, `must wait inside 0.95s map-card OCR read window until 1.6Hz OCR lands at tick 7, got ${ocrReadTicks}`);
+  assert.equal(sawAbortCircle, true, "loaded Pay 'n' Spray card missing 出售價值 must abort via ○ pos:mapcard_unsellable_or_own_car_abort!");
+  assert.equal(mcRes && mcRes.reason, "mapcard_unsellable_vehicle_abort");
+  assert.equal(mcRes && mcRes.abortVehicle, true);
+});
+
+test("Pit Stop 91 (v92-pit91 — 2/2 Semi-Trailer 鬆開 Prompt & Stage-5.6.1 egoHeightFrac/egoTallBoxy Bailout vs Normal Sedan Safe): triggers 0.5s own_car_or_nonsedan_bailout on '鬆開' detach OCR or egoHeightFrac>=0.34, while NEVER bailing on a normal sedan (egoCarCoverage=0.55, egoHeightFrac=0.20)!", () => {
+  // (a) Semi-trailer `鬆開` OCR prompt -> bails in 0.5s!
+  const hSemi = createHost({ matcher: () => 0.0 });
+  hSemi.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true });
+  let semiRes = null;
+  for (let i = 0; i < 15; i++) {
+    const step = hSemi.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, minimapDiff: 4.0,
+      v3LiveOCRSample: ["按住 → 鬆開拖車"],
+    }));
+    if (step.done) { semiRes = step.result; break; }
+  }
+  assert.equal(semiRes && semiRes.reason, "own_car_or_nonsedan_bailout", "semi-trailer '鬆開' OCR must trigger instant 0.5s bailout!");
+  assert.equal(semiRes && semiRes.unsellableCommercial, true);
+
+  // (b) Normal sellable street sedan (`egoCarCoverage=0.55`, `egoHeightFrac=0.20`, `egoTallBoxy=false`) -> NEVER bails!
+  const hSedan = createHost({ matcher: () => 0.0 });
+  hSedan.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true });
+  let sedanRes = null;
+  for (let i = 0; i < 25; i++) {
+    const step = hSedan.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, minimapDiff: 7.0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoTallBoxy: false, egoOwnRedSuvRisk: false, egoYellowHeavy: false, egoHeightFrac: 0.20, egoTopY: 0.55 } },
+    }));
+    if (step.done) { sedanRes = step.result; break; }
+  }
+  assert.equal(sedanRes && sedanRes.reason, "slice_complete", `normal street sedan (egoCov=0.55, egoHeightFrac=0.20) MUST NOT bail out! got ${JSON.stringify(sedanRes)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

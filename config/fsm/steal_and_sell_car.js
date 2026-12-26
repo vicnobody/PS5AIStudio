@@ -884,19 +884,28 @@
         return atlasRes;
       }
 
-      // Pit Stop 90 (#865/#868 Direct User Iron Law #2C — Pay 'n' Spray Map-Card Ground-Truth Gate!):
-      // While hovering on the Pay 'n' Spray branch card, check Stage-5.6 `v3LiveOCRSample`:
-      //   - Own registered Red SUV (`已登記`/`個人載具`, OR `出售價值` WITHOUT `註冊費`) -> HARD-ABORT & PROTECT!
-      //   - Unsellable commercial vehicle (`無法`/`不接受`/`過大`/`提供服務`) -> HARD-ABORT & GRAB A SEDAN!
-      //   - Stolen sellable sedan (`出售價值` + `註冊費`) -> `stolenSedanConfirmed = true`!
+      // Pit Stop 90 (#865/#868) + Pit Stop 91 (#872 Stage-5.6.1 1.6Hz Map-Card OCR 0.95s Read Window!):
+      // Hover cleanly on the Pay 'n' Spray branch row for up to `0.95s` (`pos:menu_atlas_mapcard_ocr_read`) so
+      // Stage-5.6.1's `1.6 Hz` (`~625ms + 90ms`) ROI OCR ALWAYS delivers the right-side card (`出售價值` + `註冊費`)
+      // BEFORE confirming waypoint! Breaks early the instant card verdict is decisive!
       const C_mc = globalThis.__FSM_DRIVING_CORE__;
       let mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
         ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
         : { hasCard: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
-      if (!mapCardRes.hasCard && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
-        yield* atlasWait(0.55);
-        if (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function") {
-          mapCardRes = C_mc.inspectPayNSprayMapCardOcr(ctx.obs);
+      const isCardDecisive = (r) => Boolean(r && (r.abortOwnCar || r.abortUnsellable || r.confirmedStolenSedan));
+      if (!isCardDecisive(mapCardRes) && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        let mcWaitT = 0;
+        const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 0.95;
+        while (mcWaitT < mcWindowSec && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          const t0m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_mapcard_ocr_read" };
+          const t1m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          const wallM = (t0m > 0 && t1m >= t0m) ? ((t1m - t0m) / 1000.0) : 0;
+          mcWaitT += (wallM >= 0.06 && wallM <= 2.5) ? wallM : atlasDt(ctx.obs);
+          if (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function") {
+            mapCardRes = C_mc.inspectPayNSprayMapCardOcr(ctx.obs);
+            if (isCardDecisive(mapCardRes)) break;
+          }
         }
       }
       if (mapCardRes.abortOwnCar || mapCardRes.abortUnsellable) {
