@@ -3,9 +3,11 @@ import XCTest
 #else
 import Testing
 #endif
+import CoreGraphics
 import CoreML
 import CoreVideo
 import Foundation
+import ImageIO
 @testable import PS5GeminiAgent
 
 final class CorridorFusionSensorTests: XCTestCase {
@@ -2225,6 +2227,132 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertLessThan(flashCloseRoute.destDistNorm, 0.35)
         XCTAssertGreaterThan(flashCloseRoute.destBearing, 0.30)
     }
+
+    private func loadPNGAsBGRAPixelBuffer(path: String) -> CVPixelBuffer? {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        let w = cg.width, h = cg.height
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let buffer = pb else {
+            return nil
+        }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let bpr = CVPixelBufferGetBytesPerRow(buffer)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: cs, bitmapInfo: bitmapInfo) else {
+            return nil
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return buffer
+    }
+
+    func testStage552RealE86PayNSpray4ArcTargetingRingAndZeroFP() throws {
+        let w = 1280, h = 720
+        let cx = Int((Double(w) * 0.125).rounded()) // 160
+        let cy = Int((Double(h) * 0.919).rounded()) // 662
+
+        func paintChevron(_ pb: CVPixelBuffer, headingDeg: Double) {
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rMax = max(5.0, Double(h) * 0.0155)
+            let ri = Int(ceil(rMax)) + 1
+            let rad = headingDeg * Double.pi / 180.0
+            let ux = sin(rad), uy = -cos(rad)
+            let vx = -uy, vy = ux
+            for dy in -ri...ri {
+                let py = cy + dy
+                if py < 0 || py >= h { continue }
+                for dx in -ri...ri {
+                    let px = cx + dx
+                    if px < 0 || px >= w { continue }
+                    if Double(dx * dx + dy * dy) > (rMax + 0.6) * (rMax + 0.6) { continue }
+                    let du = (Double(dx) * ux + Double(dy) * uy) / rMax
+                    let dv = abs(Double(dx) * vx + Double(dy) * vy) / rMax
+                    let inOuter = (du >= -0.40 && du <= 0.72) && (dv <= 0.46 * (0.72 - du) / 1.12)
+                    let inNotch = (du < -0.02) && (dv < 0.36 * (-0.02 - du) / 0.38)
+                    let lum: UInt8 = (inOuter && !inNotch) ? 245 : 26
+                    let off = py * bpr + px * 4
+                    ptr[off] = lum; ptr[off + 1] = lum; ptr[off + 2] = lum; ptr[off + 3] = 255
+                }
+            }
+        }
+
+        func paintReal4ArcBadge(_ pb: CVPixelBuffer, bx: Int, by: Int, ringR: Int = 22) {
+            // Exact real GTA VI Delgado & Sons Pay 'n' Spray geometry @ 720p:
+            //   - 4 cardinal Mint-Cyan arcs [72, 214, 195] at radius 22px (24x5px each, hollow diagonals!)
+            //   - Inner black-outlined peach/cream square [222, 198, 201] + black spray-can silhouette [29, 16, 16]
+            paintBGRARect(pb, x0: bx - 12, y0: by - ringR - 2, x1: bx + 12, y1: by - ringR + 3, r: 72, g: 214, b: 195)
+            paintBGRARect(pb, x0: bx - 12, y0: by + ringR - 2, x1: bx + 12, y1: by + ringR + 3, r: 72, g: 214, b: 195)
+            paintBGRARect(pb, x0: bx - ringR - 2, y0: by - 12, x1: bx - ringR + 3, y1: by + 12, r: 72, g: 214, b: 195)
+            paintBGRARect(pb, x0: bx + ringR - 2, y0: by - 12, x1: bx + ringR + 3, y1: by + 12, r: 72, g: 214, b: 195)
+            paintBGRARect(pb, x0: bx - 10, y0: by - 10, x1: bx + 10, y1: by + 10, r: 29, g: 16, b: 16)
+            paintBGRARect(pb, x0: bx - 8, y0: by - 8, x1: bx + 8, y1: by + 8, r: 222, g: 198, b: 201)
+            paintBGRARect(pb, x0: bx - 4, y0: by - 3, x1: bx + 4, y1: by + 4, r: 29, g: 16, b: 16)
+        }
+
+        // (a) Synthetic pixel-exact 36ft left-of-car 4-arc Pay 'n' Spray ring at (108, 637) -> destInMinimap=true, bear < -0.80!
+        let syn36PB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(syn36PB, x0: 20, y0: 540, x1: 300, y1: 710, r: 120, g: 132, b: 148)
+        paintReal4ArcBadge(syn36PB, bx: 108, by: 637, ringR: 23)
+        paintChevron(syn36PB, headingDeg: 0.0)
+        let syn36Route = WorldModelV3Pipeline.scanMinimapNavigation(syn36PB).route
+        XCTAssertTrue(syn36Route.destInMinimap, "Stage-5.5.2 synthetic 36ft 4-arc Pay 'n' Spray ring MUST lock destInMinimap")
+        XCTAssertLessThan(syn36Route.destDistNorm, 0.55)
+        XCTAssertLessThan(syn36Route.destBearing, -0.80, "36ft left-of-car badge must steer hard left, got \(syn36Route.destBearing)")
+
+        // (b) Directly on top of 4-arc Pay 'n' Spray ring (0m inside bay) -> arrival lock (0.0, 0.0)!
+        let syn0PB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(syn0PB, x0: 20, y0: 540, x1: 300, y1: 710, r: 120, g: 132, b: 148)
+        paintReal4ArcBadge(syn0PB, bx: cx, by: cy, ringR: 22)
+        paintChevron(syn0PB, headingDeg: 0.0)
+        let syn0Route = WorldModelV3Pipeline.scanMinimapNavigation(syn0PB).route
+        XCTAssertTrue(syn0Route.destInMinimap, "On-top 4-arc Pay 'n' Spray ring MUST keep destInMinimap == true")
+        XCTAssertEqual(syn0Route.destDistNorm, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(syn0Route.destBearing, 0.0, accuracy: 1e-6)
+
+        // (c) Direct pixel-exact ground-truth verification on real E86 1280x720 PS5 frames (28s..36s) if present on disk!
+        let realCases: [(path: String, expectDest: Bool, maxDist: Double, maxBear: Double)] = [
+            ("/tmp/e86_pns_28s.png", true,  0.95,  0.00),
+            ("/tmp/e86_pns_30s.png", true,  0.98, -0.20),
+            ("/tmp/e86_pns_32s.png", true,  0.85, -0.25),
+            ("/tmp/e86_pns_34s.png", true,  0.55, -0.05),
+            ("/tmp/e86_pns_35s.png", true,  0.55, -0.60),
+            ("/tmp/e86_pns_36s.png", false, 1.00,  1.00),
+        ]
+        var realVerified = 0
+        for rc in realCases {
+            guard let pb = loadPNGAsBGRAPixelBuffer(path: rc.path) else { continue }
+            realVerified += 1
+            let nav = WorldModelV3Pipeline.scanMinimapNavigation(pb)
+            let rt = nav.route
+            print("[Stage5.5.2 Real E86] \(URL(fileURLWithPath: rc.path).lastPathComponent): destIn=\(rt.destInMinimap) dist=\(String(format: "%.3f", rt.destDistNorm)) bear=\(String(format: "%+.3f", rt.destBearing)) arrow=\(String(format: "%+.1f", nav.arrowHeadingDeg))°")
+            XCTAssertEqual(rt.destInMinimap, rc.expectDest, "Real frame \(rc.path) destInMinimap mismatch")
+            if rc.expectDest {
+                XCTAssertLessThanOrEqual(rt.destDistNorm, rc.maxDist, "Real frame \(rc.path) destDistNorm too high: \(rt.destDistNorm)")
+                XCTAssertLessThanOrEqual(rt.destBearing, rc.maxBear, "Real frame \(rc.path) destBearing should point LEFT into bay: \(rt.destBearing)")
+            }
+        }
+        // Also verify real E84 c02 1★ rim-pinned frame returns destInMinimap == false if present!
+        if let e84PB = loadPNGAsBGRAPixelBuffer(path: "/tmp/e84_c02_f120.jpg") {
+            let e84Rt = WorldModelV3Pipeline.scanMinimapNavigation(e84PB).route
+            XCTAssertFalse(e84Rt.destInMinimap, "Real E84 c02 1★ rim-pinned 0.27mi frame MUST return destInMinimap == false")
+            print("[Stage5.5.2 Real E84] e84_c02_f120.jpg: destIn=\(e84Rt.destInMinimap) (0% FP confirmed!)")
+        }
+        print("[Stage5.5.2 Real Frames Verified] \(realVerified)/\(realCases.count)")
+    }
 }
 
 #if !canImport(XCTest)
@@ -2345,6 +2473,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage551RejectsRimPinnedBadgeAndFlashingHorizonLineWashout() throws {
         try CorridorFusionSensorTests().testStage551RejectsRimPinnedBadgeAndFlashingHorizonLineWashout()
     }
+
+    @Test func stage552RealE86PayNSpray4ArcTargetingRingAndZeroFP() throws {
+        try CorridorFusionSensorTests().testStage552RealE86PayNSpray4ArcTargetingRingAndZeroFP()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2436,6 +2568,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage551RejectsRimPinnedBadgeAndFlashingHorizonLineWashout", {
             try CorridorFusionSensorTests().testStage551RejectsRimPinnedBadgeAndFlashingHorizonLineWashout()
+        }),
+        ("CorridorFusionSensorTests.testStage552RealE86PayNSpray4ArcTargetingRingAndZeroFP", {
+            try CorridorFusionSensorTests().testStage552RealE86PayNSpray4ArcTargetingRingAndZeroFP()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

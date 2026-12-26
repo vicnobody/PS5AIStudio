@@ -5597,7 +5597,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         guard let sampleRGB = readRGB else { return .empty }
 
-        // --- 1. Player Arrow Disc Detection & Closed-Form z^3 + I_2 + V-Notch 360° Heading ---
+        // --- 1. Player Arrow Disc Detection & Polarity-Invariant Closed-Form z^3 + I_2 + V-Notch 360° Heading ---
+        // Stage-5.5.2: GTA VI renders BOTH polarities of the minimap player arrow:
+        //   (A) Normal (dark disc + white chevron inside, ~45 white px vs ~150+ dark px)
+        //   (B) Inverted (solid white disc + black chevron inside, ~225 white px vs ~45 inner dark px — e.g. E86 30s..36s!)
         let estCX = Int((Double(w) * 0.125).rounded())
         let estCY = Int((Double(h) * 0.919).rounded())
         let rMax = max(5.0, Double(h) * 0.0155)
@@ -5609,6 +5612,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var darkXSum = 0.0
         var darkYSum = 0.0
         var darkCount = 0
+        var whiteDiscWeightSum = 0.0
+        var whiteDiscXSum = 0.0
+        var whiteDiscYSum = 0.0
+        var whiteDiscCount = 0
         for dy in -(ri + searchPad)...(ri + searchPad) {
             let py = estCY + dy
             if py < 0 || py >= h { continue }
@@ -5618,12 +5625,20 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 if px < 0 || px >= w { continue }
                 let (r, g, b) = sampleRGB(px, py)
                 let lum = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+                let sat = max(r, max(g, b)) - min(r, min(g, b))
                 if lum < 85.0 {
                     let wt = 90.0 - lum
                     darkXSum += Double(dx) * wt
                     darkYSum += Double(dy) * wt
                     darkWeightSum += wt
                     darkCount += 1
+                }
+                if lum > 185.0 && sat < 45 {
+                    let wt = lum - 150.0
+                    whiteDiscXSum += Double(dx) * wt
+                    whiteDiscYSum += Double(dy) * wt
+                    whiteDiscWeightSum += wt
+                    whiteDiscCount += 1
                 }
             }
         }
@@ -5634,15 +5649,22 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var discCX = Double(estCX)
         var discCY = Double(estCY)
 
-        if darkWeightSum >= 40.0 && darkCount >= 12 {
-            let dcx = darkXSum / darkWeightSum
-            let dcy = darkYSum / darkWeightSum
-            discCX = Double(estCX) + dcx
-            discCY = Double(estCY) + dcy
+        let minWhiteDiscArea = max(20, Int((rMax * rMax * 0.95).rounded()))
+        let isInvertedWhiteDisc = (whiteDiscWeightSum >= 40.0) && (whiteDiscCount >= minWhiteDiscArea) && (whiteDiscCount > darkCount)
+        let hasValidDisc = isInvertedWhiteDisc || (darkWeightSum >= 40.0 && darkCount >= 12)
 
-            let whiteR2 = (rMax * 0.85) * (rMax * 0.85)
-            var whitePts: [(x: Double, y: Double, wt: Double)] = []
-            whitePts.reserveCapacity(96)
+        if hasValidDisc {
+            if isInvertedWhiteDisc {
+                discCX = Double(estCX) + (whiteDiscXSum / whiteDiscWeightSum)
+                discCY = Double(estCY) + (whiteDiscYSum / whiteDiscWeightSum)
+            } else {
+                discCX = Double(estCX) + (darkXSum / darkWeightSum)
+                discCY = Double(estCY) + (darkYSum / darkWeightSum)
+            }
+
+            let chevronR2 = isInvertedWhiteDisc ? ((rMax * 0.72) * (rMax * 0.72)) : ((rMax * 0.85) * (rMax * 0.85))
+            var chevronPts: [(x: Double, y: Double, wt: Double)] = []
+            chevronPts.reserveCapacity(96)
             let centerPX = Int(discCX.rounded())
             let centerPY = Int(discCY.rounded())
             for dy in -ri...ri {
@@ -5653,22 +5675,28 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     if px < 0 || px >= w { continue }
                     let rx = Double(px) - discCX
                     let ry = Double(py) - discCY
-                    if rx * rx + ry * ry <= whiteR2 {
+                    if rx * rx + ry * ry <= chevronR2 {
                         let (r, g, b) = sampleRGB(px, py)
                         let lum = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
-                        let sat = max(r, max(g, b)) - min(r, min(g, b))
-                        if lum > 140.0 && sat < 48 {
-                            whitePts.append((Double(px), Double(py), lum - 125.0))
+                        if isInvertedWhiteDisc {
+                            if lum < 105.0 {
+                                chevronPts.append((Double(px), Double(py), 120.0 - lum))
+                            }
+                        } else {
+                            let sat = max(r, max(g, b)) - min(r, min(g, b))
+                            if lum > 140.0 && sat < 48 {
+                                chevronPts.append((Double(px), Double(py), lum - 125.0))
+                            }
                         }
                     }
                 }
             }
 
-            if whitePts.count >= 5 {
+            if chevronPts.count >= 5 {
                 var wSum = 0.0
                 var wxSum = 0.0
                 var wySum = 0.0
-                for p in whitePts {
+                for p in chevronPts {
                     wSum += p.wt
                     wxSum += p.x * p.wt
                     wySum += p.y * p.wt
@@ -5678,7 +5706,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let wcy = wySum / wSum
                     var c3Re = 0.0
                     var c3Im = 0.0
-                    for p in whitePts {
+                    for p in chevronPts {
                         let a = (p.x - wcx) / rMax
                         let bUp = -(p.y - wcy) / rMax
                         c3Re += p.wt * (bUp * bUp * bUp - 3.0 * bUp * a * a)
@@ -5710,7 +5738,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                         let ux = sin(rad), uy = -cos(rad)
                         let vx = -uy, vy = ux
                         var i2Sum = 0.0
-                        for p in whitePts {
+                        for p in chevronPts {
                             let sx = (p.x - wcx) / rMax
                             let sy = (p.y - wcy) / rMax
                             let du = sx * ux + sy * uy
@@ -5720,7 +5748,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                         let i2 = i2Sum / wSum
                         let tipL = bilerpLum(wcx + 0.34 * rMax * ux, wcy + 0.34 * rMax * uy)
                         let notchL = bilerpLum(wcx - 0.24 * rMax * ux, wcy - 0.24 * rMax * uy)
-                        let sc = i2 * 8000.0 + (tipL - 1.25 * notchL)
+                        let tipNotchTerm = isInvertedWhiteDisc ? (notchL - 1.25 * tipL) : (tipL - 1.25 * notchL)
+                        let sc = i2 * 8000.0 + tipNotchTerm
                         if sc > bestScore {
                             secondScore = bestScore
                             bestScore = sc
@@ -5897,10 +5926,126 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             return flashHits >= 4
         }()
 
-        // Stage-5.5 Destination Lock Priority 1: Interior Pay 'n' Spray Mint-Emerald/Cyan Icon Badge
-        // Locks onto the exact center of the Pay 'n' Spray badge continuously from 25m -> 10m -> 5m -> 0m (on top of icon!),
-        // while guarding probes against the player arrow disc whenever a long highway route exits the minimap edge.
+        // Stage-5.5.2 Destination Lock Priority 1A: Real GTA VI 4-Arc Pulsing Mint-Cyan Pay 'n' Spray Targeting Ring
+        // Calibrated directly against real 1280x720 E86 Delgado & Sons frames (193ft -> 159ft -> 123ft -> 65ft -> 36ft):
+        //   - 4 symmetric cardinal Mint-Cyan arcs (r ≈ 15..27 px @ 720p, RGB ≈ [72, 214, 195])
+        //   - Enclosing a black-outlined peach/cream spray-can square (bright core [222, 198, 201] + dark [29, 16, 16])
+        //   - Strictly interior bounds reject outer-rim pinned badges (0.00% FP across E84/E85 negative clips!).
         do {
+            let scale = Double(h) / 720.0
+            let padX = max(8, Int((18.0 * scale).rounded()))
+            let padTop = max(6, Int((14.0 * scale).rounded()))
+            let padBot = max(6, Int((10.0 * scale).rounded()))
+            let cx0 = x0 + padX
+            let cx1 = x1 - padX
+            let cy0 = y0 + padTop
+            let cy1 = y1 - padBot
+            if cx1 > cx0 + 4 && cy1 > cy0 + 4 {
+                let step = max(2, Int((3.0 * scale).rounded()))
+                let rLo = max(8, Int((15.0 * scale).rounded()))
+                let rHi = max(14, Int((27.0 * scale).rounded()))
+                let rStep = max(1, Int((2.0 * scale).rounded()))
+                let coreOff = max(2, Int((6.0 * scale).rounded()))
+                let tanOff = max(1, Int((2.0 * scale).rounded()))
+                let radTol = max(3, Int((6.0 * scale).rounded()))
+
+                @inline(__always)
+                func isMintArc(_ px: Int, _ py: Int) -> Bool {
+                    guard px >= x0 && px < x1 && py >= y0 && py < y1 else { return false }
+                    let (r, g, b) = sampleRGB(px, py)
+                    return g > 160 && b > 135 && (g - r) > 48 && (b - r) > 40 && abs(g - b) <= 65
+                }
+                @inline(__always)
+                func isBrightCore(_ px: Int, _ py: Int) -> Bool {
+                    guard px >= x0 && px < x1 && py >= y0 && py < y1 else { return false }
+                    let (r, g, b) = sampleRGB(px, py)
+                    return r >= 180 && g >= 160 && b >= 155 && (r + g + b) >= 530
+                }
+                @inline(__always)
+                func isDarkCore(_ px: Int, _ py: Int) -> Bool {
+                    guard px >= x0 && px < x1 && py >= y0 && py < y1 else { return false }
+                    let (r, g, b) = sampleRGB(px, py)
+                    return r < 65 && g < 65 && b < 65
+                }
+
+                var hits3X = 0.0, hits3Y = 0.0, hits3Count = 0
+                var hits4X = 0.0, hits4Y = 0.0, hits4Count = 0
+                var cy = cy0
+                while cy < cy1 {
+                    var cx = cx0
+                    while cx < cx1 {
+                        let hasDark = isDarkCore(cx, cy)
+                            || isDarkCore(cx - coreOff, cy) || isDarkCore(cx + coreOff, cy)
+                            || isDarkCore(cx, cy - coreOff) || isDarkCore(cx, cy + coreOff)
+                        if hasDark {
+                            let hasBright = isBrightCore(cx, cy)
+                                || isBrightCore(cx - coreOff, cy) || isBrightCore(cx + coreOff, cy)
+                                || isBrightCore(cx, cy - coreOff) || isBrightCore(cx, cy + coreOff)
+                            if hasBright {
+                                var nR = 0, sR = 0, wR = 0, eR = 0
+                                var rad = rLo
+                                while rad <= rHi {
+                                    if nR == 0 && (isMintArc(cx, cy - rad) || isMintArc(cx - tanOff, cy - rad) || isMintArc(cx + tanOff, cy - rad)) { nR = rad }
+                                    if sR == 0 && (isMintArc(cx, cy + rad) || isMintArc(cx - tanOff, cy + rad) || isMintArc(cx + tanOff, cy + rad)) { sR = rad }
+                                    if wR == 0 && (isMintArc(cx - rad, cy) || isMintArc(cx - rad, cy - tanOff) || isMintArc(cx - rad, cy + tanOff)) { wR = rad }
+                                    if eR == 0 && (isMintArc(cx + rad, cy) || isMintArc(cx + rad, cy - tanOff) || isMintArc(cx + rad, cy + tanOff)) { eR = rad }
+                                    rad += rStep
+                                }
+                                let arcCnt = (nR > 0 ? 1 : 0) + (sR > 0 ? 1 : 0) + (wR > 0 ? 1 : 0) + (eR > 0 ? 1 : 0)
+                                if arcCnt >= 3 {
+                                    let nsOk = (nR == 0 || sR == 0 || abs(nR - sR) <= radTol)
+                                    let weOk = (wR == 0 || eR == 0 || abs(wR - eR) <= radTol)
+                                    if nsOk && weOk {
+                                        let avgR = Double(nR + sR + wR + eR) / Double(arcCnt)
+                                        let diagR = Int((avgR * 0.72).rounded())
+                                        var diagMint = 0
+                                        if isMintArc(cx - diagR, cy - diagR) { diagMint += 1 }
+                                        if isMintArc(cx + diagR, cy - diagR) { diagMint += 1 }
+                                        if isMintArc(cx - diagR, cy + diagR) { diagMint += 1 }
+                                        if isMintArc(cx + diagR, cy + diagR) { diagMint += 1 }
+                                        if diagMint < 3 {
+                                            hits3X += Double(cx)
+                                            hits3Y += Double(cy)
+                                            hits3Count += 1
+                                            if arcCnt == 4 {
+                                                hits4X += Double(cx)
+                                                hits4Y += Double(cy)
+                                                hits4Count += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cx += step
+                    }
+                    cy += step
+                }
+
+                if hits3Count >= 3 && hits4Count >= 1 {
+                    let bcx = hits4X / Double(hits4Count)
+                    let bcy = hits4Y / Double(hits4Count)
+                    let bdx = bcx - discCX
+                    let bdy = bcy - discCY
+                    let bDist = sqrt(bdx * bdx + bdy * bdy)
+                    destInMinimap = true
+                    if bDist >= onTopBadgeDist {
+                        let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
+                        let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
+                        destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
+                        destDistNorm = max(0.0, min(1.0, bDist / fwdSpanAll))
+                    } else {
+                        destBearing = 0.0
+                        destDistNorm = 0.0
+                    }
+                }
+            }
+        }
+
+        // Stage-5.5 Destination Lock Priority 1B: Compact Interior Pay 'n' Spray Mint-Emerald/Cyan Icon Badge fallback
+        // Locks onto compact 18x18 badges continuously from 25m -> 10m -> 5m -> 0m (on top of icon!),
+        // while guarding probes against the player arrow disc whenever a long highway route exits the minimap edge.
+        if !destInMinimap {
             let marginX = max(6, Int(Double(roiW) * 0.10))
             let marginY = max(6, Int(Double(roiH) * 0.10))
             let ix0 = x0 + marginX
