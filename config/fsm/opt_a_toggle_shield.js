@@ -2085,6 +2085,40 @@
       // Sailing a boat/yacht on Biscayne Bay reads `s1 === "on_foot"` + `minimapGpsConf >= 0.35` (or active driving)
       // with ZERO road pixels (`maxRoad9 < 0.02`)! After >= 15.0s on open water, steer briefly toward shallowest
       // shoreline bin and tap K6-clean `triangle` (`pos:abandon_boat_for_land`) instead of trying to sail to Pay 'n' Spray!
+      // Pit Stop 93 Addendum (#880 E93 c07/c08 `Albany V-STR` Anti-Theft Autopilot Trap Car!):
+      // Smash K6-clean `□` (`pos:smash_locked_window_exit`) IMMEDIATELY on `擊破窗戶` / `防盜機制` / `並非登記駕駛`!
+      if (!allDrivingOff && obs.s1 === "in_vehicle" && C && typeof C.detectAntiTheftTrapCarOcr === "function" && C.detectAntiTheftTrapCarOcr(obs)) {
+        for (let swC = 0; swC < 3 && elapsed < durationSec && ctx.obs && ctx.obs.s1 === "in_vehicle"; swC++) {
+          let swH = 0;
+          while (swH < 0.45 && elapsed < durationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
+            const sdt = stepDt(ctx.obs);
+            swH += sdt;
+            elapsed += sdt;
+          }
+          let swR = 0;
+          while (swR < 0.25 && elapsed < durationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
+            const sdt2 = stepDt(ctx.obs);
+            swR += sdt2;
+            elapsed += sdt2;
+          }
+        }
+        causalVehicleLatched = false;
+        vehicleConfirmedDriven = false;
+        return {
+          ok: true,
+          reason: "anti_theft_trap_escaped",
+          antiTheftEscaped: true,
+          s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+          needsHotwire: false,
+          causalVehicleLatched: false,
+          vehicleConfirmedDriven: false,
+          interventions: interventions + 1,
+          elapsed: elapsed,
+        };
+      }
+
       // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2):
       // Track cyan-green personal car minimap icon transition (`on_foot <0.35 -> in_vehicle vanished`)
       // AND Stage-5.6.1 `obs.traffic.egoVehicle` (`egoOwnRedSuvRisk || egoTallBoxy || egoYellowHeavy`)!

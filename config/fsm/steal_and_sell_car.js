@@ -3708,6 +3708,21 @@
                 if (abT >= 1.20 && !stillSeatedInVeh()) break;
               }
               if (!stillSeatedInVeh()) break;
+              // Pit Stop 93 (#879 E93 c08 Anti-Theft Locked Door `□ 擊破窗戶` Escape!):
+              // If still seated >= 2.0s after pressing △ (`「門窗已上鎖」`), smash window with crisp 0.35s K6-clean `□`
+              // (`pos:smash_locked_window_exit`) + 0.40s settle before retrying △!
+              let smT = 0;
+              while (smT < 0.35 && ctx.obs.s1 !== "menu" && stillSeatedInVeh()) {
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
+                smT += stepDt(ctx.obs);
+              }
+              smT = 0;
+              while (smT < 0.40 && ctx.obs.s1 !== "menu" && stillSeatedInVeh()) {
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_exit" };
+                smT += stepDt(ctx.obs);
+              }
             }
             const gpsSeatedNow = () => Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
             if (!gpsSeatedNow() && ctx.obs.s1 !== "menu") {

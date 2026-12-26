@@ -12298,6 +12298,117 @@ test("Pit Stop 92 (v93-pit92 — 2/2 E92 c04..c07 Normal Sedan egoHeightFrac=0.4
   assert.equal(boxRes && boxRes.reason, "own_car_or_nonsedan_bailout", "towering box truck (egoTopY=0.31, egoTallBoxy=true) must still bail in 0.5s!");
 });
 
+test("Pit Stop 93 (v94-pit93 — 1/2 Active evade_police_drive K5 30s Anti-False-Reset): toggles pos:evade_police_drive <-> pos:evade_police_drive_b every 12s while genuinely moving (mm>=2.0) so K5 NEVER false-resets a 35s live escape, while keeping constant tag when stalled (mm<2.0)!", () => {
+  // (a) 35s active moving police evasion (`mm=8.5 >= 2.0`): toggles cleanly to `pos:evade_police_drive_b` at 12s & NEVER hits K5!
+  const hMove = createHost({ matcher: () => 0.0 });
+  hMove.start("evade_police_sf", { maxDurationSec: 36.0 });
+  let sawPhaseA = false;
+  let sawPhaseB = false;
+  let hitK5 = false;
+  for (let i = 0; i < 340; i++) {
+    const step = hMove.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+      engineRunning: true, motion: 8.0, egoSpeed: 0.35, minimapDiff: 8.5,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (step.stop && String(step.reason || "").indexOf("K5_") >= 0) hitK5 = true;
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:evade_police_drive") sawPhaseA = true;
+    if (step.action.tag === "pos:evade_police_drive_b") sawPhaseB = true;
+  }
+  assert.equal(hitK5, false, "actively moving evade_police_drive (mm=8.5) MUST NEVER trigger false K5_STATE_OVER_30S!");
+  assert.ok(sawPhaseA && sawPhaseB, `must toggle evade_police_drive <-> evade_police_drive_b every 12s while moving (A=${sawPhaseA}, B=${sawPhaseB})`);
+
+  // (b) Stalled (`mm=1.5 < 2.0`, motion=1.0) MUST NOT toggle to `_b`!
+  const hStall = createHost({ matcher: () => 0.0 });
+  hStall.start("evade_police_sf", { maxDurationSec: 15.0 });
+  let toggledWhileStalled = false;
+  for (let i = 0; i < 140; i++) {
+    const step = hStall.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+      engineRunning: true, motion: 1.8, egoSpeed: 0.15, minimapDiff: 1.5,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (step.done) break;
+    if (step.action.tag === "pos:evade_police_drive_b") toggledWhileStalled = true;
+  }
+  assert.equal(toggledWhileStalled, false, "stalled car (mm=1.5 < 2.0) MUST keep constant tag so real stalls stay K5-protected!");
+});
+
+test("Pit Stop 93 (v94-pit93 — 2/2 Anti-Theft Locked Door □ 擊破窗戶 Escape): when abandon_stubborn_car_exit stays in_vehicle >=2.0s after △ (locked doors!), fires crisp 0.35s K6-clean □ (pos:smash_locked_window_exit) before retrying △!", () => {
+  const hLock = createHost({ matcher: () => 0.0 });
+  // Trigger abandon_stubborn_car immediately via trapped zero-motion driveRes:
+  hLock.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.4, l2: 0, buttons: [], stage: "driving", tag: "pos:mock_trapped" };
+    return { ok: true, reason: "vehicle_trapped_zero_motion", elapsed: 12.0, sliceMovedPhysically: false };
+  });
+  hLock.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2 });
+  let sawTri = false;
+  let sawSmashSq = false;
+  for (let i = 0; i < 65; i++) {
+    // Stay in_vehicle through first △ + 2.5s wait (anti-theft locked door!), then exit on_foot after □ smash!
+    const step = hLock.tick(makeObs({
+      dt: 0.10,
+      s1: sawSmashSq ? "on_foot" : "in_vehicle",
+      engineRunning: false,
+      motion: 0.1,
+      egoSpeed: 0.0,
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:abandon_stubborn_car_tri" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) sawTri = true;
+    if (step.action.tag === "pos:smash_locked_window_exit" && Array.from(step.action.buttons || []).indexOf("square") >= 0) {
+      assert.equal(step.action.stage, "qte_mash_square");
+      sawSmashSq = true;
+      break;
+    }
+  }
+  assert.equal(sawTri, true, "must try △ exit first!");
+  assert.equal(sawSmashSq, true, "when still seated >=2.0s after △ (locked door!), must fire K6-clean □ pos:smash_locked_window_exit!");
+});
+
+test("Pit Stop 93 Addendum (#880 E93 Albany V-STR Anti-Theft Autopilot Trap Car): BOTH evade_police_sf (1★) AND opt_a_toggle_shield immediately smash K6-clean □ (pos:smash_locked_window_exit) within <1.5s on '擊破窗戶 / 防盜機制 / 您並非登記駕駛' OCR!", () => {
+  // (a) Under 1★ police chase (`evade_police_sf`):
+  const hTrapEv = createHost({ matcher: () => 0.0 });
+  hTrapEv.start("evade_police_sf", { maxDurationSec: 5.0 });
+  let evSqTicks = 0;
+  let evTrapRes = null;
+  for (let i = 0; i < 20; i++) {
+    const step = hTrapEv.tick(makeObs({
+      dt: 0.10, s1: i < 8 ? "in_vehicle" : "on_foot", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+      engineRunning: true, motion: 5.0, minimapDiff: 6.0,
+      v3LiveOCRSample: ["您並非登記駕駛", "防盜機制啟用期間，請勿觸碰方向盤", "□ 擊破窗戶"],
+    }));
+    if (step.done) { evTrapRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:smash_locked_window_exit" && Array.from(step.action.buttons || []).indexOf("square") >= 0) evSqTicks++;
+  }
+  assert.ok(evSqTicks >= 4, `1★ evade_police_sf must immediately smash □ to break out of trap car, got ${evSqTicks}`);
+  assert.equal(evTrapRes && evTrapRes.reason, "anti_theft_trap_escaped");
+
+  // (b) Inside `opt_a_toggle_shield`:
+  const hTrapOpt = createHost({ matcher: () => 0.0 });
+  hTrapOpt.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+  let optSqTicks = 0;
+  let optTrapRes = null;
+  for (let i = 0; i < 20; i++) {
+    const step = hTrapOpt.tick(makeObs({
+      dt: 0.10, s1: i < 6 ? "in_vehicle" : "on_foot", engineRunning: true, motion: 4.0, minimapDiff: 5.0,
+      v3LiveOCRSample: ["門鎖已上鎖", "□ 擊破窗戶"],
+    }));
+    if (step.done) { optTrapRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:smash_locked_window_exit" && Array.from(step.action.buttons || []).indexOf("square") >= 0) optSqTicks++;
+  }
+  assert.ok(optSqTicks >= 4, `opt_a_toggle_shield must immediately smash □ on locked trap car, got ${optSqTicks}`);
+  assert.equal(optTrapRes && optTrapRes.reason, "anti_theft_trap_escaped");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -654,6 +654,8 @@
     let evadeMmMoveSec = 0;
     let evadeMmCycles = 0;
     let evadeBoatMinimapGeoSec = 0;
+    let evadeActiveMovingTagSec = 0;
+    let evadeActiveTagPhase = 0;
     let evadeMmSurgeLeftSec = 0;
     let evadeMmSurgeSteer = 0;
     let evadePrevWasBrake = false;
@@ -1163,6 +1165,38 @@
           r2 = Math.max(r2, (tag === "pos:final_garage_homing" || isSharpGpsTurnEv) ? 0.34 : 0.48);
         }
 
+        // Pit Stop 93 Addendum (#880 E93 c07/c08 `Albany V-STR` Anti-Theft Autopilot Trap Car under 1★!):
+        // Immediately smash K6-clean `□` (`pos:smash_locked_window_exit`) to break out before autopilot delivers Jason to police!
+        if (C && typeof C.detectAntiTheftTrapCarOcr === "function" && C.detectAntiTheftTrapCarOcr(obs)) {
+          for (let swE = 0; swE < 3 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle"; swE++) {
+            let swEH = 0;
+            while (swEH < 0.45 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
+              const sdtE = stepDt(ctx.obs);
+              swEH += sdtE;
+              elapsed += sdtE;
+            }
+            let swER = 0;
+            while (swER < 0.25 && elapsed < maxDurationSec && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
+              const sdtE2 = stepDt(ctx.obs);
+              swER += sdtE2;
+              elapsed += sdtE2;
+            }
+          }
+          everInVehicle = false;
+          return {
+            ok: true,
+            reason: "anti_theft_trap_escaped",
+            antiTheftEscaped: true,
+            mode: "on_foot",
+            escaped: false,
+            inVehicle: false,
+            reverseEscapes: reverseCount,
+            elapsed: elapsed,
+          };
+        }
+
         // Pit Stop 85 (#842 Fix 1 — Boat Rejection via minimapGeo inside evade_police_drive!):
         const mgEvB = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
         const mgEvBConf = mgEvB ? Number(mgEvB.landConf) : 0;
@@ -1406,6 +1440,24 @@
           }
         } else {
           pinnedSec = 0;
+        }
+
+        // Pit Stop 93 (#879 E93 c03 `0.12 mi` K5 false-reset cure!):
+        // Toggle `pos:evade_police_drive` <-> `pos:evade_police_drive_b` every `12.0s` ONLY when genuinely moving
+        // (`minimapDiff >= 2.0`, or `motion >= 2.0` if `minimapDiff` omitted), keeping a constant tag when stalled
+        // (`mm < 2.0`) so real stalls stay K5-protected!
+        const activelyMovingEvNow = hasMmEvPre ? (mmEvPre >= 2.0) : (motion >= 2.0);
+        if (tag === "pos:evade_police_drive" && activelyMovingEvNow) {
+          evadeActiveMovingTagSec += dt;
+          if ((evadeActiveMovingTagSec + 1e-6) >= 12.0) {
+            evadeActiveMovingTagSec = 0;
+            evadeActiveTagPhase = 1 - evadeActiveTagPhase;
+          }
+          if (evadeActiveTagPhase === 1) {
+            tag = "pos:evade_police_drive_b";
+          }
+        } else if (!activelyMovingEvNow) {
+          evadeActiveMovingTagSec = 0;
         }
 
         evadePrevWasBrake = (l2 > 0.05);

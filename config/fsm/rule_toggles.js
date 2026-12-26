@@ -1610,6 +1610,39 @@
     };
   }
 
+  /**
+   * Pit Stop 93 Addendum (#880 `@data-steward` E93 c07/c08 `Albany V-STR` Anti-Theft Autopilot Trap Car!):
+   * Detects GTA VI's built-in anti-theft autopilot lock (`「您並非登記駕駛」`, `「防盜機制」`, `「門鎖已上鎖」`,
+   * `「已通知執法單位」`, `「擊破窗戶」`) so BOTH `opt_a_toggle_shield` & `evade_police_drive` smash `□` immediately
+   * and bail out in <1.5s instead of riding the autopilot straight to the police!
+   */
+  function detectAntiTheftTrapCarOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    const low = raw.toLowerCase();
+    return Boolean(
+      compact.indexOf("擊破窗戶") >= 0 ||
+      compact.indexOf("防盜機制") >= 0 ||
+      compact.indexOf("並非登記駕駛") >= 0 ||
+      compact.indexOf("門鎖已上鎖") >= 0 ||
+      compact.indexOf("門窗已上鎖") >= 0 ||
+      compact.indexOf("已通知執法單位") >= 0 ||
+      compact.indexOf("請勿觸碰方向盤") >= 0 ||
+      compact.indexOf("會合地點") >= 0 ||
+      low.indexOf("break window") >= 0 ||
+      low.indexOf("anti-theft") >= 0
+    );
+  }
+
   function inspectEgoVehicleClass(obs) {
     const tr = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
     const ev = (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") ? tr.egoVehicle : null;
@@ -1876,6 +1909,7 @@
     applyStage5DrivingChassis: applyStage5DrivingChassis,
     computeFinalGarageHomingAction: computeFinalGarageHomingAction,
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
+    detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     readPersonalCarMinimap: readPersonalCarMinimap,
     inspectEgoVehicleClass: inspectEgoVehicleClass,
     inspectPayNSprayMapCardOcr: inspectPayNSprayMapCardOcr,

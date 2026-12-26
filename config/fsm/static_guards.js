@@ -167,7 +167,8 @@
         cleanTag.indexOf("mash_square") >= 0 ||
         cleanTag.indexOf("qte_mash_square") >= 0 ||
         cleanTag.indexOf("steal_break_window") === 0 ||
-        cleanTag.indexOf("qte_hold_square") >= 0
+        cleanTag.indexOf("qte_hold_square") >= 0 ||
+        cleanTag === "smash_locked_window_exit"
       ) {
         return "qte_mash_square";
       }
@@ -234,6 +235,7 @@
         cleanTag === "final_garage_homing" ||
         cleanTag === "foliage_car_escape" ||
         cleanTag === "evade_police_drive" ||
+        cleanTag === "evade_police_drive_b" ||
         cleanTag === "evade_police_swerve" ||
         cleanTag === "evade_police_rev" ||
         cleanTag === "drop_phantom_l2" ||
