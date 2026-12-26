@@ -743,6 +743,12 @@
     let evadeIgnitionCooldownSec = 0;
     let evadeIgnitionsTried = 0;
     let everInVehicle = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
+    // Pit Stop 122 (#985 v115-pit122 E122 c05 `落網` passenger-seat chase escape!):
+    let evadeHasMovedSinceEntry = Boolean(c.vehicleConfirmedDriven || c.hasMovedSinceEntry);
+    let evadeMovedConfirmSec = 0;
+    let evadePassengerStallSec = 0;
+    let evadePassengerProbesUsed = 0;
+    let evadePassengerCooldownSec = 0;
     const evadeSteerDynState = (C && typeof C.createSteeringDynamicsState === "function")
       ? C.createSteeringDynamicsState()
       : null;
@@ -1012,6 +1018,72 @@
             tag: "pos:evade_police_surge_fwd",
           };
           elapsed += dt;
+          continue;
+        }
+
+        // Pit Stop 122 (#985 v115-pit122 E122 c05 Passenger Seat Slide during 1★ Chase!):
+        // Track `evadeHasMovedSinceEntry` (immune to 1★ blue/red flashing minimap via `flowMagMean >= 0.018`);
+        // if OCR sees `換座位`/`觀看` OR `!evadeHasMovedSinceEntry` stalls `>= 2.2s` with open hood (`uC >= 0.55`,
+        // cleanly excluding cruiser/wall pins like Pit Stop 85 `uC=0.45` and Pit Stop 72 `uC=0.30`!) and zero
+        // physical displacement (`mmDiff < 1.2` or `flowMagMean < 0.015`), immediately tap K6-clean `dpad_right`
+        // (`0.18s`) + `1.1s` settle so Jason slides into the driver seat!
+        const hasMmEvPass = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmEvPass = hasMmEvPass ? Number(obs.minimapDiff) : 99.0;
+        const hasFlowEvPass = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowEvPass = hasFlowEvPass ? Number(obs.flowMagMean) : null;
+        const evadeTrulyMovingPass = hasMmEvPass && mmEvPass >= 2.2 && (!hasFlowEvPass || flowEvPass >= 0.018);
+        const evadeZeroDispPass = (hasMmEvPass && mmEvPass < 1.2) || (hasFlowEvPass && flowEvPass < 0.015);
+        if (evadePassengerCooldownSec > 0) evadePassengerCooldownSec = Math.max(0, evadePassengerCooldownSec - dt);
+        if (evadeTrulyMovingPass) {
+          evadeMovedConfirmSec += dt;
+          if ((evadeMovedConfirmSec + 1e-6) >= 1.2) evadeHasMovedSinceEntry = true;
+          evadePassengerStallSec = 0;
+        } else if (evadeZeroDispPass && !evadeHasMovedSinceEntry) {
+          evadeMovedConfirmSec = 0;
+          evadePassengerStallSec += dt;
+        } else {
+          evadeMovedConfirmSec = 0;
+        }
+        const ocrPassEvade = Boolean(C && typeof C.detectPassengerSeatOcr === "function" && C.detectPassengerSeatOcr(obs));
+        const probePassEvade = Boolean(
+          !evadeHasMovedSinceEntry &&
+          inVehicleNow &&
+          uC >= 0.55 &&
+          evadeZeroDispPass &&
+          (evadePassengerStallSec + 1e-6) >= 2.2
+        );
+        if (obs.s1 !== "menu" && obs.s1 !== "map" && evadePassengerCooldownSec <= 0 && evadePassengerProbesUsed < 2 && (ocrPassEvade || probePassEvade)) {
+          const evPassTag = ocrPassEvade ? "pos:switch_to_driver_seat" : "pos:passenger_seat_switch_probe";
+          evadePassengerProbesUsed++;
+          evadePassengerCooldownSec = 6.0;
+          evadePassengerStallSec = 0;
+          pinnedSec = 0;
+          reverseLeftSec = 0;
+          let ept = 0;
+          while (ept < 0.18 && elapsed < maxDurationSec) {
+            const epo = ctx.obs || {};
+            if (epo.s1 === "menu" || epo.s1 === "map") break;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["dpad_right"], stage: "switch_seat", tag: evPassTag };
+            const epdt = stepDt(ctx.obs);
+            ept += epdt;
+            elapsed += epdt;
+          }
+          let ewt = 0;
+          while (ewt < 0.85 && elapsed < maxDurationSec) {
+            const ewo = ctx.obs || {};
+            if (ewo.s1 === "menu" || ewo.s1 === "map") break;
+            const hasEwFlow = ewo.flowMagMean !== undefined && ewo.flowMagMean !== null && Number.isFinite(Number(ewo.flowMagMean));
+            const ewFlow = hasEwFlow ? Number(ewo.flowMagMean) : null;
+            if (
+              ewo.minimapDiff !== undefined && ewo.minimapDiff !== null &&
+              Number.isFinite(Number(ewo.minimapDiff)) && Number(ewo.minimapDiff) >= 2.2 &&
+              (!hasEwFlow || ewFlow >= 0.018)
+            ) break;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "switch_seat", tag: evPassTag };
+            const ewdt = stepDt(ctx.obs);
+            ewt += ewdt;
+            elapsed += ewdt;
+          }
           continue;
         }
 

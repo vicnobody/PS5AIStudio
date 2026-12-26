@@ -9508,13 +9508,13 @@ test("Pit Stop 53 (#698 Epoch 53 c07/c08 70s sideways-wedged box truck): (a) Pre
     }));
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0, `blind_switch_seat_probe tick ${i} must have 0 K6 masked inputs!`);
-    if (step.action.tag === "pos:blind_switch_seat_probe") {
+    if (step.action.tag === "pos:blind_switch_seat_probe" || step.action.tag === "pos:passenger_seat_switch_probe") {
       assert.equal(step.flags.actionMaskStage, "switch_seat");
       if (step.action.buttons.includes("dpad_left")) sawSeatLeft = true;
       if (step.action.buttons.includes("dpad_right")) sawSeatRight = true;
     }
   }
-  assert.ok(sawSeatLeft && sawSeatRight, "un-moved zero-flow vehicle (flowMagMean=0.004, egoSpeed=0.07, stuckProb=0.25) must tap K6-clean dpad_left + dpad_right (pos:blind_switch_seat_probe)!");
+  assert.ok(sawSeatRight, "un-moved zero-flow vehicle (flowMagMean=0.004, egoSpeed=0.07, stuckProb=0.25) must tap K6-clean dpad_right (pos:passenger_seat_switch_probe / pos:blind_switch_seat_probe)!");
 });
 
 test("Pit Stop 54 (#703 ep54_pitwall/live_t6m30s.jpg): (a) canal seawall swim_day=0.8093 passes lowered 0.78 dry-road ceiling while 0.74 stays vetoed, (b) Stage-3 minimapDiff<2.0 + pillarCenterProx>=0.72 triggers parallel seawall sweep alternating right 12s -> left 18s with 1.2s K6-clean square ladder taps, (c) live Stage-3 minimapDiff<1.2 fires blind_switch_seat_probe at 6.0s", () => {
@@ -9579,7 +9579,7 @@ test("Pit Stop 54 (#703 ep54_pitwall/live_t6m30s.jpg): (a) canal seawall swim_da
     }));
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0);
-    if (step.action.tag === "pos:blind_switch_seat_probe") {
+    if (step.action.tag === "pos:blind_switch_seat_probe" || step.action.tag === "pos:passenger_seat_switch_probe") {
       sawMmSeatProbe = true;
       assert.equal(step.flags.actionMaskStage, "switch_seat");
       break;
@@ -14245,6 +14245,132 @@ test("Pit Stop 121 (#981 v114-pit121 — 2/2 Pause Map / set_paynspray_waypoint 
     assert.equal(step.done, true, `${tc.label}: set_paynspray_waypoint MUST abort immediately on tick 0 without pressing options!`);
     assert.equal(step.result && step.result.reason, "skipped_in_water_not_in_vehicle", `${tc.label}: unexpected result ${JSON.stringify(step.result)}`);
   }
+});
+
+test("Pit Stop 122 (#985 v115-pit122 — 1/3 OCR Direct Trigger pos:switch_to_driver_seat): OCR '換座位 ⇨' / 'switch seat' OR stationary '觀看 R3' (mmDiff<1.2, egoSpeed<0.25) immediately taps dpad_right (0.18s) + 1.1s settle (stage='switch_seat', 0 K6 masks), never firing in menu/map!", () => {
+  const hostC = createHost();
+  const C = hostC.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectPassengerSeatOcr({ s1: "in_vehicle", v3LiveOCRSample: ["觀看 R3", "換座位 ⇨"] }), true);
+  assert.equal(C.detectPassengerSeatOcr({ s1: "in_vehicle", v3LiveOCRSample: ["觀看 R3"], minimapDiff: 0.4, egoSpeed: 0.05 }), true);
+  assert.equal(C.detectPassengerSeatOcr({ s1: "in_vehicle", v3LiveOCRSample: ["觀看 R3"], minimapDiff: 5.5, egoSpeed: 0.35 }), false, "moving car must NOT trigger on 觀看 alone");
+  assert.equal(C.detectPassengerSeatOcr({ s1: "menu", v3LiveOCRSample: ["換座位 ⇨"] }), false, "must NEVER fire in menu/map");
+
+  const hOcr = createHost({ matcher: () => 0.0 });
+  hOcr.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true });
+  let dpadRightTicks = 0;
+  let settleTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const step = hOcr.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", minimapDiff: 0.15, egoSpeed: 0.02, motion: 0.2,
+      v3LiveOCRSample: i < 2 ? ["觀看 R3", "換座位 ⇨"] : [],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:switch_to_driver_seat") {
+      assert.equal(step.action.stage, "switch_seat");
+      if (Array.from(step.action.buttons || []).indexOf("dpad_right") >= 0) dpadRightTicks++;
+      else settleTicks++;
+    }
+  }
+  assert.ok(dpadRightTicks >= 2 && dpadRightTicks <= 3, `expected ~0.18s (2..3 ticks @ 10Hz) dpad_right tap, got ${dpadRightTicks}`);
+  assert.ok(settleTicks >= 10, `expected ~1.1s (>=10 ticks @ 10Hz) slide settle, got ${settleTicks}`);
+});
+
+test("Pit Stop 122 (#985 v115-pit122 — 2/3 Zero-OCR Passenger Seat Fast-Probe pos:passenger_seat_switch_probe): without OCR, pressing r2>=0.20 for >=2.2s with mmDiff<1.2 when !hasMovedSinceEntry taps dpad_right (max 2 probes, 6s cooldown), and NEVER fires once vehicle sustains mmDiff>=2.2 for >=1.2s!", () => {
+  // (a) Stationary in passenger seat (passing traffic motion=4.0, egoSpeed=0.18, mmDiff=0.25 < 1.2): probes at ~2.2s!
+  const hPr = createHost({ matcher: () => 0.0 });
+  hPr.start("opt_a_toggle_shield", { durationSec: 16.0, causalVehicleLatch: true });
+  let probeTapPulses = 0;
+  let prevDpadR = false;
+  let firstProbeTick = -1;
+  for (let i = 0; i < 150; i++) {
+    const step = hPr.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.18, motion: 4.0, minimapDiff: 0.25, // passing traffic spoofs motion/egoSpeed while car is parked in passenger seat!
+      upperHoodLCR: [0.80, 0.85, 0.82],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const isDpadR = step.action.tag === "pos:passenger_seat_switch_probe" && Array.from(step.action.buttons || []).indexOf("dpad_right") >= 0;
+    if (isDpadR && !prevDpadR) {
+      probeTapPulses++;
+      if (firstProbeTick < 0) firstProbeTick = i;
+    }
+    prevDpadR = isDpadR;
+  }
+  assert.ok(firstProbeTick >= 20 && firstProbeTick <= 25, `passenger seat fast-probe must fire at ~2.2s (ticks 20..25), got ${firstProbeTick}`);
+  assert.ok(probeTapPulses >= 1 && probeTapPulses <= 2, `max 2 probes per vehicle entry, got ${probeTapPulses}`);
+
+  // (b) After sustaining real driving (`mmDiff=5.5 >= 2.2` for >= 1.2s -> `hasMovedSinceEntry = true`), stopping at red light NEVER fires probe!
+  const hMv = createHost({ matcher: () => 0.0 });
+  hMv.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true });
+  let sawFalseProbeAfterDriving = false;
+  for (let i = 0; i < 55; i++) {
+    const moving = i < 16; // 1.6s of real forward driving sets hasMovedSinceEntry = true!
+    const step = hMv.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: moving ? 0.28 : 0.18, motion: 4.0, minimapDiff: moving ? 5.5 : 0.25,
+      upperHoodLCR: [0.80, 0.85, 0.82],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    }));
+    if (step.done) break;
+    if (step.action.tag === "pos:passenger_seat_switch_probe") sawFalseProbeAfterDriving = true;
+  }
+  assert.equal(sawFalseProbeAfterDriving, false, "must NEVER fire passenger_seat_switch_probe once vehicle has already moved >= 1.2s!");
+});
+
+test("Pit Stop 122 (#985 v115-pit122 — 3/3 Passenger Seat Auto-Slide Inside 1★ evade_police_sf): E122 c05 passenger seat under 1★ wanted (even with 1★ blue/red flashing mmDiff=25.9 while flowMagMean=0.004 and s1 flickering on_foot!) slides to driver seat via dpad_right (0.18s + 1.1s settle, 0 K6 masks) in <=2.2s instead of sitting motionless until Busted!", () => {
+  // (a) Standard steady mmDiff=0.20 passenger seat under 1★:
+  const hEvP = createHost({ matcher: () => 0.0 });
+  hEvP.start("evade_police_sf", { maxDurationSec: 10.0, causalVehicleLatch: true });
+  let sawEvadeSlide = false;
+  let slideTick = -1;
+  for (let i = 0; i < 40; i++) {
+    const step = hEvP.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.18, motion: 3.5, minimapDiff: 0.20,
+      upperHoodLCR: [0.80, 0.85, 0.82],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:passenger_seat_switch_probe" && Array.from(step.action.buttons || []).indexOf("dpad_right") >= 0) {
+      sawEvadeSlide = true;
+      if (slideTick < 0) slideTick = i;
+    }
+  }
+  assert.equal(sawEvadeSlide, true, "evade_police_sf must probe dpad_right when stuck motionless in passenger seat under 1★!");
+  assert.ok(slideTick >= 20 && slideTick <= 25, `evade passenger probe must fire at ~2.2s (ticks 20..25), got ${slideTick}`);
+
+  // (b) Exact E122 c05 live telemetry: 1★ blue/red flashing minimap (`mmDiff` oscillating 0.0 <-> 25.9)
+  // while `flowMagMean = 0.004 < 0.015`, `uC = 0.78`, and `s1` flickering `on_foot` with `egoCarVisible: true`:
+  const hEvFlash = createHost({ matcher: () => 0.0 });
+  hEvFlash.start("evade_police_sf", { maxDurationSec: 10.0, causalVehicleLatch: true });
+  let sawFlashSlide = false;
+  let flashSlideTick = -1;
+  for (let i = 0; i < 40; i++) {
+    const step = hEvFlash.tick(makeObs({
+      dt: 0.10,
+      s1: (i >= 10 && i % 2 === 0) ? "on_foot" : "in_vehicle",
+      isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.33, motion: 1.5,
+      minimapDiff: (i % 4 < 2) ? 0.0 : 25.9,
+      flowMagMean: 0.0045,
+      upperHoodLCR: [0.63, 0.78, 0.78],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.67 },
+      corridorDepth9: [0.60, 0.62, 0.68, 0.78, 0.79, 0.78, 0.77, 0.79, 0.80],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:passenger_seat_switch_probe" && Array.from(step.action.buttons || []).indexOf("dpad_right") >= 0) {
+      sawFlashSlide = true;
+      if (flashSlideTick < 0) flashSlideTick = i;
+    }
+  }
+  assert.equal(sawFlashSlide, true, "E122 c05: 1★ flashing minimap (mm=25.9, flow=0.0045) + s1 flicker MUST still fire dpad_right passenger slide!");
+  assert.ok(flashSlideTick >= 20 && flashSlideTick <= 25, `E122 c05 probe must fire at ~2.2s (ticks 20..25), got ${flashSlideTick}`);
 });
 
 // ---------------------------------------------------------------------------

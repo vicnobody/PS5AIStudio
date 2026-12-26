@@ -507,6 +507,60 @@
       ? Math.max(0, Number(c.postStealWindowSec))
       : (c.recentlyStolen ? 35.0 : 0.0);
     let yankedInCombatSec = 0;
+    // Pit Stop 122 (#985 v115-pit122 E122 c03/c05 Passenger Seat `換座位 ⇨` Auto-Slide to Driver Seat!):
+    let hasMovedSinceEntry = Boolean(c.vehicleConfirmedDriven || c.hasMovedSinceEntry);
+    let movedSinceEntrySec = 0;
+    let prevCmdMoveThrottle = false;
+    let passengerProbeStallSec = 0;
+    let passengerSeatProbesUsed = 0;
+    let passengerSeatProbeCooldownSec = 0;
+
+    function* executePassengerSlideToDriver(tagName) {
+      let pt = 0;
+      while (pt < 0.18 && elapsed < durationSec) {
+        const pObs = ctx.obs || {};
+        if (pObs.s1 === "menu" || pObs.s1 === "map") break;
+        yield {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: ["dpad_right"],
+          stage: "switch_seat",
+          tag: tagName,
+        };
+        const pdt = stepDt(ctx.obs);
+        pt += pdt;
+        elapsed += pdt;
+      }
+      let wt = 0;
+      while (wt < 1.10 && elapsed < durationSec) {
+        const wObs = ctx.obs || {};
+        if (wObs.s1 === "menu" || wObs.s1 === "map") break;
+        const hasWFlow = wObs.flowMagMean !== undefined && wObs.flowMagMean !== null && Number.isFinite(Number(wObs.flowMagMean));
+        const wFlow = hasWFlow ? Number(wObs.flowMagMean) : null;
+        if (
+          wObs.minimapDiff !== undefined && wObs.minimapDiff !== null &&
+          Number.isFinite(Number(wObs.minimapDiff)) && Number(wObs.minimapDiff) >= 2.2 &&
+          (!hasWFlow || wFlow >= 0.018)
+        ) {
+          break;
+        }
+        yield {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: [],
+          stage: "switch_seat",
+          tag: tagName,
+        };
+        const wdt = stepDt(ctx.obs);
+        wt += wdt;
+        elapsed += wdt;
+      }
+      egoStuckTimer = 0;
+      fastCrashStuckSec = 0;
+      openRoadDeadStopSec = 0;
+      wallWedgeTimer = 0;
+      mmDeadStopSec = 0;
+      zeroDispWedgedSec = 0;
+      passengerProbeStallSec = 0;
+    }
     // Pit Stop 81 (#827 E81 c08 89s GPS-less blue Lexus cruise): track clean moving time with gps=0 & !wanted!
     let cleanDriveNoGpsSec = Math.max(0, Number(c.initialCleanDriveNoGpsSec) || 0);
     const retryGpsThresholdSec = (c.retryGpsNoGpsSec !== undefined && Number.isFinite(Number(c.retryGpsNoGpsSec)))
@@ -1551,10 +1605,45 @@
       // Reset cross-slice dead-stopped lockpick counter once vehicle moves physically or exits to on_foot
       const hasMmRollTrack = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmRollTrack = hasMmRollTrack ? Number(obs.minimapDiff) : 99.0;
+      const hasFlowRollTrack = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowRollTrack = hasFlowRollTrack ? Number(obs.flowMagMean) : null;
+      const trulyMovingSinceEntry = hasMmRollTrack && mmRollTrack >= 2.2 && (!hasFlowRollTrack || flowRollTrack >= 0.018);
+      if (obs.s1 === "on_foot") {
+        hasMovedSinceEntry = false;
+        movedSinceEntrySec = 0;
+        passengerProbeStallSec = 0;
+        passengerSeatProbesUsed = 0;
+      } else if (trulyMovingSinceEntry && prevCmdMoveThrottle) {
+        movedSinceEntrySec += dt;
+        if ((movedSinceEntrySec + 1e-6) >= 1.2) {
+          hasMovedSinceEntry = true;
+        }
+      } else if ((hasMmRollTrack && mmRollTrack < 1.5) || (hasFlowRollTrack && flowRollTrack < 0.015)) {
+        movedSinceEntrySec = 0;
+      }
+      if (passengerSeatProbeCooldownSec > 0) {
+        passengerSeatProbeCooldownSec = Math.max(0, passengerSeatProbeCooldownSec - dt);
+      }
       if ((hasMmRollTrack && mmRollTrack >= 1.5) || egoInfo.egoSpeed >= 0.16 || obs.s1 === "on_foot") {
         deadStoppedLockpickCount = 0;
         flippedRollCycleCount = 0;
         globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
+      }
+
+      // Pit Stop 122 (#985 v115-pit122 Trigger 1 — Direct OCR Passenger Seat `換座位 ⇨` / `觀看` Slide to Driver!):
+      if (
+        inDrivingContext &&
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        passengerSeatProbeCooldownSec <= 0 &&
+        passengerSeatProbesUsed < 2 &&
+        C && typeof C.detectPassengerSeatOcr === "function" &&
+        C.detectPassengerSeatOcr(obs)
+      ) {
+        passengerSeatProbesUsed++;
+        passengerSeatProbeCooldownSec = 6.0;
+        yield* executePassengerSlideToDriver("pos:switch_to_driver_seat");
+        continue;
       }
       if (
         inDrivingContext &&
@@ -2521,6 +2610,43 @@
           (fastCrashBaseCond && obstacleAheadForFast && mmFastPin < 0.45 && (fastCrashStuckSec + 1e-6) >= needFastObstacleSec) ||
           (fastCrashBaseCond && !obstacleAheadForFast && mmFastPin < 0.20 && (openRoadDeadStopSec + 1e-6) >= 1.60)
         );
+        // Pit Stop 122 (#985 v115-pit122 Trigger 2 — Zero-OCR Passenger Seat Fast-Probe `pos:passenger_seat_switch_probe`):
+        // When `!hasMovedSinceEntry` and pressing throttle/reverse (`r2 >= 0.20 || l2 >= 0.45`) with zero real car
+        // displacement (`mmDiff < 1.2` or `flowMagMean < 0.015` immune to minimap flashes/blips like E122 c03!)
+        // for `>= 2.2s` (or before first `ego_stuck_rev` when `!engineRunning`), immediately tap K6-clean
+        // `dpad_right` (`0.18s`) + `1.1s` settle (max 2 probes, 6s cooldown) to slide to driver seat!
+        const zeroDispForPassengerProbe = (hasMmFastPin && mmFastPin < 1.2) || (hasFlowRollTrack && flowRollTrack < 0.015);
+        const passengerStallCond = Boolean(
+          inDrivingContext &&
+          !hasMovedSinceEntry &&
+          obs.s1 !== "menu" &&
+          obs.s1 !== "map" &&
+          !k3EngineOff &&
+          !audioCrashArmed &&
+          !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) &&
+          passengerSeatProbeCooldownSec <= 0 &&
+          passengerSeatProbesUsed < 2 &&
+          zeroDispForPassengerProbe &&
+          (act.r2 >= 0.20 || act.l2 >= 0.45)
+        );
+        if (passengerStallCond) {
+          passengerProbeStallSec += dt;
+        } else if (hasMovedSinceEntry || (!zeroDispForPassengerProbe && (!hasMmFastPin || mmFastPin >= 1.5))) {
+          passengerProbeStallSec = 0;
+        }
+        const needPassengerProbeNow = Boolean(
+          passengerStallCond && (
+            (passengerProbeStallSec + 1e-6) >= 2.2 ||
+            (!obs.engineRunning && fastCrashTriggered)
+          )
+        );
+        if (needPassengerProbeNow) {
+          passengerSeatProbesUsed++;
+          passengerSeatProbeCooldownSec = 6.0;
+          yield* executePassengerSlideToDriver("pos:passenger_seat_switch_probe");
+          continue;
+        }
+
         if (fastCrashTriggered || (!openRoadRollingUphill && egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
           if (egoStuckCond && !openRoadRollingUphill && !fastCrashTriggered) egoStuckTimer += dt;
           if (fastCrashTriggered || egoStuckTimer >= egoStuckSec) {
@@ -3970,6 +4096,10 @@
       prevCmdDrivingActuation = Boolean(
         act.stage === "driving" &&
         (Number(act.r2) >= 0.25 || Number(act.l2) >= 0.40)
+      );
+      prevCmdMoveThrottle = Boolean(
+        act.stage === "driving" &&
+        Number(act.r2) >= 0.20
       );
       yield act;
       elapsed += dt;

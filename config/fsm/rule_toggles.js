@@ -2041,6 +2041,33 @@
    * `「已通知執法單位」`, `「擊破窗戶」`) so BOTH `opt_a_toggle_shield` & `evade_police_drive` smash `□` immediately
    * and bail out in <1.5s instead of riding the autopilot straight to the police!
    */
+  // Pit Stop 122 (#985 v115-pit122 E122 c03/c05 passenger seat `換座位 ⇨` / `觀看 R3` auto-slide to driver seat!):
+  function detectPassengerSeatOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.s1 === "menu" || obs.s1 === "map") return false;
+    const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    let hasViewPrompt = false;
+    for (let i = 0; i < flds.length; i++) {
+      const v = flds[i];
+      if (!v) continue;
+      const txt = Array.isArray(v) ? v.join(" ") : String(v);
+      const compact = txt.replace(/\s+/g, "");
+      if (/換座位|切換座位|switch\s*seat/i.test(txt) || /換座位|切換座位/.test(compact)) {
+        return true;
+      }
+      if (compact.indexOf("觀看") >= 0) {
+        hasViewPrompt = true;
+      }
+    }
+    if (hasViewPrompt) {
+      const hasMm = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mm = hasMm ? Number(obs.minimapDiff) : 99.0;
+      const spd = (obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed))) ? Number(obs.egoSpeed) : 0.0;
+      if (hasMm && mm < 1.2 && spd < 0.25) return true;
+    }
+    return false;
+  }
+
   function detectAntiTheftTrapCarOcr(obs) {
     if (!obs || typeof obs !== "object") return false;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
@@ -2481,6 +2508,7 @@
     resetSteeringDynamics: resetSteeringDynamics,
     applySteeringDynamics: applySteeringDynamics,
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
+    detectPassengerSeatOcr: detectPassengerSeatOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     readPersonalCarMinimap: readPersonalCarMinimap,
     inspectEgoVehicleClass: inspectEgoVehicleClass,
