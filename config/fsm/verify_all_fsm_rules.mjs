@@ -14188,6 +14188,65 @@ test("Pit Stop 120 (#978 v113-pit120 — 3/3 Box-Truck Early Bailout 絕緻 D770
   }
 });
 
+test("Pit Stop 121 (#981 v114-pit121 — 1/2 evade_police_drive Routed Through applySteeringDynamics): alternating 60Hz road-opening shifts during 1★ chase stay strictly slew-limited (<=2.6/s = <=0.044/frame normal evade; <=7.5/s = <=0.125/frame swerve emergency) with ZERO 1.54..2.00/s snaps (0 K6 masks)!", () => {
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+  const dt60 = 1 / 60;
+  let prevLx = null;
+  let maxDriveJump = 0;
+  let maxSwerveJump = 0;
+  let sawDrive = false;
+  let sawSwerve = false;
+  for (let i = 0; i < 40; i++) {
+    const flipSide = (Math.floor(i / 4) % 2 === 1);
+    const isSwerve = (i >= 24 && i < 30);
+    const step = hEv.tick(makeObs({
+      dt: dt60, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.35, minimapDiff: 8.0, motion: 6.5,
+      upperHoodLCR: isSwerve ? [0.20, 0.18, 0.88] : [0.85, 0.85, 0.85],
+      corridorDepth9: isSwerve
+        ? [0.20, 0.20, 0.20, 0.18, 0.18, 0.55, 0.88, 0.90, 0.88]
+        : (flipSide
+          ? [0.90, 0.92, 0.90, 0.80, 0.70, 0.60, 0.50, 0.45, 0.40]
+          : [0.40, 0.45, 0.50, 0.60, 0.70, 0.80, 0.90, 0.92, 0.90]),
+      corridorRoad9: flipSide
+        ? [0.90, 0.92, 0.88, 0.75, 0.65, 0.50, 0.40, 0.30, 0.25]
+        : [0.25, 0.30, 0.40, 0.50, 0.65, 0.75, 0.88, 0.92, 0.90],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:evade_police_drive") sawDrive = true;
+    if (step.action.tag === "pos:evade_police_swerve") sawSwerve = true;
+    if (prevLx !== null) {
+      const jump = Math.abs(step.action.lx - prevLx);
+      if (step.action.tag === "pos:evade_police_swerve") {
+        if (jump > maxSwerveJump) maxSwerveJump = jump;
+      } else if (step.action.tag === "pos:evade_police_drive") {
+        if (jump > maxDriveJump) maxDriveJump = jump;
+      }
+    }
+    prevLx = step.action.lx;
+  }
+  assert.equal(sawDrive, true, "must emit pos:evade_police_drive");
+  assert.equal(sawSwerve, true, "must emit pos:evade_police_swerve");
+  assert.ok(maxDriveJump <= (2.6 * dt60) + 1e-4, `evade_police_drive 60Hz jump must be slew-limited <= 2.6/s (0.0433/frame), got ${maxDriveJump}`);
+  assert.ok(maxSwerveJump <= (7.5 * dt60) + 1e-4, `evade_police_swerve 60Hz jump must stay <= 7.5/s (0.125/frame), got ${maxSwerveJump}`);
+});
+
+test("Pit Stop 121 (#981 v114-pit121 — 2/2 Pause Map / set_paynspray_waypoint Hard-Veto While in_water / 潛水 / waterFrac>=0.18): refuses to press options/open Pause Map on s1='in_water', '潛水 R1' OCR, or waterFrac>=0.18 EVEN if dark canal pier flickers s1='in_vehicle' (0 K6 masks)!", () => {
+  const cases = [
+    { label: "s1=in_water", obs: { s1: "in_water", waterFrac: 0.05 } },
+    { label: "潛水 R1 OCR under s1=in_vehicle flicker", obs: { s1: "in_vehicle", waterFrac: 0.05, v3LiveOCRSample: ["潛水 R1"] } },
+    { label: "waterFrac=0.20 >= 0.18 under s1=in_vehicle flicker", obs: { s1: "in_vehicle", waterFrac: 0.20 } },
+  ];
+  for (const tc of cases) {
+    const hW = createHost({ matcher: () => 0.0 });
+    hW.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: true });
+    const step = hW.tick(makeObs(Object.assign({ dt: 0.10 }, tc.obs)));
+    assert.equal(step.done, true, `${tc.label}: set_paynspray_waypoint MUST abort immediately on tick 0 without pressing options!`);
+    assert.equal(step.result && step.result.reason, "skipped_in_water_not_in_vehicle", `${tc.label}: unexpected result ${JSON.stringify(step.result)}`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

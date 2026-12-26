@@ -892,6 +892,39 @@
    *      retrying up to `maxWaypointRetries` (bounded under 24s total to obey GF K2 30s zero-motion guard).
    * - Preserves deterministic 11-step fallback when invoked in bare open-loop unit tests (`cv.match === 0` and no GPS fields).
    */
+  // Pit Stop 43 (#652) + Pit Stop 121 (#981 v114-pit121 E121 c06..c08 canal swim Pause Map veto):
+  // Hard-veto opening Pause Map / `set_paynspray_waypoint` whenever swimming (`s1 === "in_water"`, `is_in_water`,
+  // `潛水`/`上浮`/`游泳`/`dive`/`surface` OCR, `waterFrac >= 0.18`, or `isInWaterNow`), EVEN if dark pier reflection
+  // flickers `s1 === "in_vehicle"`!
+  function isInWaterForMapVeto(obs, ctx) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.s1 === "in_water") return true;
+    if (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_in_water") >= 0) return true;
+    if (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)) && Number(obs.waterFrac) >= 0.18) {
+      return true;
+    }
+    const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    for (let i = 0; i < flds.length; i++) {
+      const v = flds[i];
+      if (!v) continue;
+      const txt = Array.isArray(v) ? v.join(" ") : String(v);
+      const compact = txt.replace(/\s+/g, "");
+      const low = txt.toLowerCase();
+      if (
+        compact.indexOf("潛水") >= 0 ||
+        compact.indexOf("上浮") >= 0 ||
+        compact.indexOf("游泳") >= 0 ||
+        low.indexOf("dive") >= 0 ||
+        low.indexOf("surface") >= 0
+      ) {
+        return true;
+      }
+    }
+    const S_wp = globalThis.__FSM_SURVIVAL_SF__;
+    if (S_wp && typeof S_wp.isInWaterNow === "function" && S_wp.isInWaterNow(obs, ctx)) return true;
+    return false;
+  }
+
   function* set_paynspray_waypoint(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const liveOv = getLiveMissionParams();
@@ -909,17 +942,9 @@
     if (!c.allowOnFoot && ctx.obs && ctx.obs.s1 === "on_foot") {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
     }
-    // Pit Stop 43 (#652 Fix B — c08 t=53s Map opening while swimming under dark bridge):
-    // NEVER open Pause/Map while in water (`s1 === "in_water"`, `is_in_water`, or `isInWaterNow(obs, ctx)` / `潛水 R1`)!
-    const S_wp = globalThis.__FSM_SURVIVAL_SF__;
-    const inWaterForMap = Boolean(
-      ctx.obs && (
-        ctx.obs.s1 === "in_water" ||
-        (Array.isArray(ctx.obs.s1ActiveStates) && ctx.obs.s1ActiveStates.indexOf("is_in_water") >= 0) ||
-        (S_wp && typeof S_wp.isInWaterNow === "function" && S_wp.isInWaterNow(ctx.obs, ctx))
-      )
-    );
-    if (inWaterForMap) {
+    // Pit Stop 43 (#652 Fix B) + Pit Stop 121 (#981 v114-pit121):
+    // Hard-veto Pause Map whenever `s1 === "in_water"`, `潛水` OCR, `waterFrac >= 0.18`, or `isInWaterNow`!
+    if (isInWaterForMapVeto(ctx.obs, ctx)) {
       return { ok: false, reason: "skipped_in_water_not_in_vehicle", skipped: true, elapsed: 0 };
     }
     // Pit Stop 73 (#801 Epoch 73 c08 NPC pullout -> unintended Map re-open):
@@ -3474,13 +3499,7 @@
         };
         let waypointAttemptsInVeh = 0;
         let atlasFailedInVeh = false;
-        const inWaterBeforeMap = Boolean(
-          ctx.obs && (
-            ctx.obs.s1 === "in_water" ||
-            (Array.isArray(ctx.obs.s1ActiveStates) && ctx.obs.s1ActiveStates.indexOf("is_in_water") >= 0) ||
-            (globalThis.__FSM_SURVIVAL_SF__ && typeof globalThis.__FSM_SURVIVAL_SF__.isInWaterNow === "function" && globalThis.__FSM_SURVIVAL_SF__.isInWaterNow(ctx.obs, ctx))
-          )
-        );
+        const inWaterBeforeMap = isInWaterForMapVeto(ctx.obs, ctx);
         // Pit Stop 97 (#893 E97 c06 t=66.4s `$ 無載具可出售`):
         // STRICTLY require `s1 === "in_vehicle"` before opening Pay 'n' Spray map pre-drive so standing beside
         // a giant box truck on foot (`egoCarVisible=true`) NEVER wastes 12s opening the map on foot!
@@ -3960,7 +3979,7 @@
             waypointFailCooldownSec <= 0 &&
             waypointAttemptsInVeh < 5 &&
             seatedForGpsRelock &&
-            !(globalThis.__FSM_SURVIVAL_SF__ && typeof globalThis.__FSM_SURVIVAL_SF__.isInWaterNow === "function" && globalThis.__FSM_SURVIVAL_SF__.isInWaterNow(ctx.obs, ctx))
+            !isInWaterForMapVeto(ctx.obs, ctx)
           ) {
             cycleYielded = true;
             waypointAttemptsInVeh++;

@@ -743,6 +743,9 @@
     let evadeIgnitionCooldownSec = 0;
     let evadeIgnitionsTried = 0;
     let everInVehicle = Boolean(c.causalVehicleLatch || c.assumeInVehicle);
+    const evadeSteerDynState = (C && typeof C.createSteeringDynamicsState === "function")
+      ? C.createSteeringDynamicsState()
+      : null;
     let nonVehicleSec = 0;
     let rawOnFootStreakSec = 0;
     let sinkingWaterSec = 0;
@@ -1021,6 +1024,9 @@
             reverseCooldownSec = p.pinnedCooldownSec;
           }
           evadePrevWasBrake = true;
+          if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
+            C.resetSteeringDynamics(evadeSteerDynState);
+          }
           yield {
             lx: reverseSteer,
             ly: 0,
@@ -1505,6 +1511,29 @@
           evadeActiveMovingTagSec = 0;
         }
 
+        // Pit Stop 121 (#981 v114-pit121 E121 c04): Route `evade_police_drive` / `evade_police_swerve` through
+        // `applySteeringDynamics` so 1★ police chases stay smooth & controllable (`2.6/s` cruise / `7.5/s` swerve emergency)
+        // instead of 1.54..2.00/s steering snaps into poles/cops!
+        if (evadeSteerDynState && C && typeof C.applySteeringDynamics === "function") {
+          const evadeEmergencyNow = Boolean(
+            tag === "pos:evade_police_swerve" ||
+            uC < 0.28 ||
+            (hasPole9Ev && Number(obs.poleProx9[4]) >= 0.65) ||
+            (Number(obs.pillarCenterProx) || 0) >= 0.68
+          );
+          const evadeSharpTurn = Boolean(
+            Math.abs(lx) >= 0.55 ||
+            (gpsConfEv >= 0.45 && Math.abs(nearOrS4Ev) >= 0.65) ||
+            turnAheadEv >= 0.65
+          );
+          lx = C.applySteeringDynamics(evadeSteerDynState, lx, egoSpeed, dt, {
+            isHoming: false,
+            emergency: evadeEmergencyNow,
+            intentionalSharpTurn: evadeSharpTurn,
+            maxSteer: p.maxSteer,
+          });
+        }
+
         evadePrevWasBrake = (l2 > 0.05);
         yield {
           lx: lx,
@@ -1518,6 +1547,9 @@
           tag: tag,
         };
       } else {
+        if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
+          C.resetSteeringDynamics(evadeSteerDynState);
+        }
         // On-foot evasion: Pit Stop 38 (#628 Fix A — c06 Biscayne Bay seawall plunge):
         // Use road-first steering (`3.0 * R + 0.5 * D` whenever `D[i] >= 0.30` and any road `R[i] >= 0.12` is visible)
         // so `evade_police_sprint` sprints down city asphalt instead of leaping over seawalls into open bay water!
