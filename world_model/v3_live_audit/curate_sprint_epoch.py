@@ -332,10 +332,8 @@ def probe_mp4_stream(mp4_path: pathlib.Path) -> Dict[str, Any]:
         "ffprobe",
         "-v",
         "error",
-        "-select_streams",
-        "v:0",
         "-show_entries",
-        "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration,sample_rate,channels",
         "-show_entries",
         "format=duration,size",
         "-of",
@@ -345,9 +343,12 @@ def probe_mp4_stream(mp4_path: pathlib.Path) -> Dict[str, Any]:
     res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=20, check=True)
     info = json.loads(res.stdout or "{}")
     streams = info.get("streams") or []
-    if not streams:
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if not v_streams:
         raise RuntimeError("no_video_stream")
-    st0 = streams[0]
+    st0 = v_streams[0]
+    a0 = a_streams[0] if a_streams else None
     fmt = info.get("format") or {}
     r_str = str(st0.get("r_frame_rate") or "0/0")
     avg_str = str(st0.get("avg_frame_rate") or "0/0")
@@ -366,7 +367,18 @@ def probe_mp4_stream(mp4_path: pathlib.Path) -> Dict[str, Any]:
         "nbFrames": nb_f,
         "durationSec": round(dur, 4),
         "fileSizeBytes": int(safe_float(fmt.get("size"), mp4_path.stat().st_size)),
+        "hasAudio": bool(a0 is not None),
+        "audioCodec": str(a0.get("codec_name") or "") if a0 else "",
+        "audioSampleRate": int(safe_float(a0.get("sample_rate"), 0)) if a0 else 0,
+        "audioChannels": int(safe_float(a0.get("channels"), 0)) if a0 else 0,
     }
+
+
+def probe_mp4_has_audio(mp4_path: pathlib.Path) -> bool:
+    try:
+        return bool(probe_mp4_stream(mp4_path).get("hasAudio"))
+    except Exception:
+        return False
 
 
 def probe_and_decode_video_forensics(mp4_path: pathlib.Path) -> Dict[str, Any]:
@@ -1107,11 +1119,14 @@ def transcode_30fps_cfr_1280x720(
     dst_mp4: pathlib.Path,
     start_sec: Optional[float] = None,
     duration_sec: Optional[float] = None,
+    ensure_silent_audio: bool = False,
 ) -> Dict[str, Any]:
     """
     Transcode `src_mp4` (optionally trimmed to `[start_sec, start_sec + duration_sec]`)
-    to clean deterministic **30 FPS CFR, 1280x720 H.264 crf 20, yuv420p, audio-stripped**
-    so V3.0 / V3.3 / V4.0 / V5.0 can compare masks on exact frame-identical inputs.
+    to clean deterministic **30 FPS CFR, 1280x720 H.264 crf 20, yuv420p**, automatically
+    preserving stereo 48kHz AAC audio (`-c:a aac -b:a 128k`) whenever `src_mp4` carries
+    an audio track (and falling back seamlessly to `-an` when silent, unless
+    `ensure_silent_audio=True` is requested for mixed-stream stitching).
     """
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
     vf = (
@@ -1124,35 +1139,124 @@ def transcode_30fps_cfr_1280x720(
     if duration_sec is not None and duration_sec > 0.0:
         trim_args.extend(["-t", f"{duration_sec:.3f}"])
 
-    base_cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-threads",
-        "2",
-        *trim_args,
-        "-i",
-        str(src_mp4),
-        "-vf",
-        vf,
-        "-r",
-        str(TARGET_CFR_FPS),
-        "-fps_mode",
-        "cfr",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        str(TARGET_CRF),
-        "-pix_fmt",
-        "yuv420p",
-        "-an",
-        "-movflags",
-        "+faststart",
-        str(dst_mp4),
-    ]
+    has_audio = probe_mp4_has_audio(src_mp4)
+    if has_audio:
+        base_cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-threads",
+            "2",
+            *trim_args,
+            "-i",
+            str(src_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-vf",
+            vf,
+            "-r",
+            str(TARGET_CFR_FPS),
+            "-fps_mode",
+            "cfr",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            str(TARGET_CRF),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            str(dst_mp4),
+        ]
+    elif ensure_silent_audio:
+        base_cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-threads",
+            "2",
+            *trim_args,
+            "-i",
+            str(src_mp4),
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-vf",
+            vf,
+            "-r",
+            str(TARGET_CFR_FPS),
+            "-fps_mode",
+            "cfr",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            str(TARGET_CRF),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(dst_mp4),
+        ]
+    else:
+        base_cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-threads",
+            "2",
+            *trim_args,
+            "-i",
+            str(src_mp4),
+            "-vf",
+            vf,
+            "-r",
+            str(TARGET_CFR_FPS),
+            "-fps_mode",
+            "cfr",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            str(TARGET_CRF),
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            "-movflags",
+            "+faststart",
+            str(dst_mp4),
+        ]
     res = subprocess.run(base_cmd, capture_output=True, text=True, timeout=180)
     if res.returncode != 0:
         # Fallback for older ffmpeg using `-vsync cfr`
@@ -1273,6 +1377,8 @@ def write_frame_aligned_actions_jsonl(
                     "v3LiveOCRSample",
                     "egoVehicle",
                     "parkedCarTarget",
+                    "lowerWingDepthLR",
+                    "audio",
                 ):
                     if _s4_key in row:
                         rec[_s4_key] = sanitize_json_obj(row[_s4_key])
@@ -1314,6 +1420,7 @@ def stitch_e2e_chunks_30fps_cfr(
 
     dt = 1.0 / float(TARGET_CFR_FPS)
     seg_meta: List[Dict[str, Any]] = []
+    any_audio = any(probe_mp4_has_audio(pathlib.Path(seg["src_mp4"])) for seg in segments)
 
     with tempfile.TemporaryDirectory(prefix="sprint_e2e_stitch_") as tmp_s:
         tmp_d = pathlib.Path(tmp_s)
@@ -1325,6 +1432,7 @@ def stitch_e2e_chunks_30fps_cfr(
                 seg_out,
                 start_sec=seg.get("start_sec"),
                 duration_sec=seg.get("duration_sec"),
+                ensure_silent_audio=any_audio,
             )
             seg_frames = int(info.get("nbFrames") or 0)
             if seg_frames <= 0:
@@ -1362,13 +1470,21 @@ def stitch_e2e_chunks_30fps_cfr(
             )
             probe_try = probe_mp4_stream(dst_mp4)
             if int(probe_try.get("nbFrames") or 0) != expected_total_frames:
-                # Fallback: filter_complex concat re-encode at exact 30 FPS CFR
+                # Fallback: filter_complex concat re-encode at exact 30 FPS CFR (preserving stereo AAC when present!)
                 inp_args: List[str] = []
                 fc_parts: List[str] = []
                 for idx, sp in enumerate(seg_paths):
                     inp_args.extend(["-i", str(sp)])
-                    fc_parts.append(f"[{idx}:v:0]")
-                fc = "".join(fc_parts) + f"concat=n={len(seg_paths)}:v=1:a=0[v]"
+                    if any_audio:
+                        fc_parts.append(f"[{idx}:v:0][{idx}:a:0]")
+                    else:
+                        fc_parts.append(f"[{idx}:v:0]")
+                if any_audio:
+                    fc = "".join(fc_parts) + f"concat=n={len(seg_paths)}:v=1:a=1[v][a]"
+                    audio_args = ["-map", "[a]", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+                else:
+                    fc = "".join(fc_parts) + f"concat=n={len(seg_paths)}:v=1:a=0[v]"
+                    audio_args = ["-an"]
                 subprocess.run(
                     [
                         "ffmpeg", "-y", "-v", "error",
@@ -1381,7 +1497,7 @@ def stitch_e2e_chunks_30fps_cfr(
                         "-preset", "fast",
                         "-crf", str(TARGET_CRF),
                         "-pix_fmt", "yuv420p",
-                        "-an",
+                        *audio_args,
                         "-movflags", "+faststart",
                         str(dst_mp4),
                     ],
@@ -2765,31 +2881,49 @@ def curate_epoch(
 # ---------------------------------------------------------------------------
 
 
-def _gen_synthetic_mp4(dst: pathlib.Path, vf_chain: str, duration: float = 2.0, fps: int = 60) -> None:
+def _gen_synthetic_mp4(
+    dst: pathlib.Path,
+    vf_chain: str,
+    duration: float = 2.0,
+    fps: int = 60,
+    with_audio: bool = False,
+) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=320x180:rate={fps}:duration={duration}",
+    ]
+    if with_audio:
+        cmd.extend([
             "-f",
             "lavfi",
             "-i",
-            f"testsrc2=size=320x180:rate={fps}:duration={duration}",
-            "-vf",
-            vf_chain,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            str(dst),
-        ],
-        check=True,
-        timeout=30,
-    )
+            f"sine=frequency=440:sample_rate=48000:duration={duration}",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+        ])
+    cmd.extend([
+        "-vf",
+        vf_chain,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+    ])
+    if with_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"])
+    cmd.append(str(dst))
+    subprocess.run(cmd, check=True, timeout=30)
 
 
 def _write_jsonl(path: pathlib.Path, rows: Sequence[Dict[str, Any]]) -> None:
@@ -3056,6 +3190,72 @@ def run_self_test() -> int:
         assert act_lines[0]["sourceChunk"] == "c02" and act_lines[-1]["sourceChunk"] == "c03"
         assert act_lines[0]["frameIdx"] == 0 and act_lines[-1]["frameIdx"] == len(act_lines) - 1
         assert act_lines[0].get("v3LiveOCRSample") == ["出售價值", "註冊費"]
+        assert st_res["hasAudio"] is False
+
+        # Verify Stage-5.6.5 Stereo AAC Audio Preservation + Mixed Audio/Silent Stitch + obs.audio passthrough!
+        aud_a = root / "e2e_audio_a.mp4"
+        aud_b = root / "e2e_audio_b.mp4"
+        _gen_synthetic_mp4(aud_a, "scroll=horizontal=0.05:vertical=0.01", duration=1.5, fps=60, with_audio=True)
+        _gen_synthetic_mp4(aud_b, "scroll=horizontal=-0.04:vertical=0.02", duration=1.5, fps=60, with_audio=True)
+        aud_single_out = root / "aud_single_30fps.mp4"
+        aud_single_info = transcode_30fps_cfr_1280x720(aud_a, aud_single_out, start_sec=0.1, duration_sec=1.0)
+        assert aud_single_info["hasAudio"] is True, aud_single_info
+        assert aud_single_info["audioCodec"] == "aac", aud_single_info
+        assert aud_single_info["audioSampleRate"] == 48000, aud_single_info
+        assert aud_single_info["audioChannels"] == 2, aud_single_info
+
+        sample_audio_obs = {
+            "active": True,
+            "rmsDb": -14.2,
+            "engineRpm": 0.62,
+            "tireScreech": 0.88,
+            "siren": 0.0,
+            "crashImpact": 0.05,
+            "scrape": 0.12,
+            "horn": 0.0,
+            "npcYell": 0.0,
+            "topEvent": "tire_screech",
+        }
+        aud_rows_a = [(i * 0.1, {"tSec": i * 0.1, "s1State": "in_vehicle", "fsmTag": "corridor_sf_drive", "audio": sample_audio_obs}) for i in range(16)]
+        aud_rows_b = [(i * 0.1, {"tSec": i * 0.1, "s1State": "in_vehicle", "fsmTag": "evade_police_drive", "obs": {"audio": {**sample_audio_obs, "siren": 0.91, "topEvent": "siren"}}}) for i in range(16)]
+
+        # 1) Audio + Audio stitch
+        aud_e2e_mp4 = root / "e2e_audio_stitch.mp4"
+        aud_e2e_act = root / "e2e_audio_stitch.actions.jsonl"
+        aud_st = stitch_e2e_chunks_30fps_cfr(
+            segments=[
+                {"src_mp4": aud_a, "timed_rows": aud_rows_a, "start_sec": 0.1, "duration_sec": 1.0, "chunk_label": "ac01"},
+                {"src_mp4": aud_b, "timed_rows": aud_rows_b, "start_sec": 0.0, "duration_sec": 1.0, "chunk_label": "ac02"},
+            ],
+            dst_mp4=aud_e2e_mp4,
+            out_jsonl=aud_e2e_act,
+            is_zero_hud_clean=True,
+            bucket=BUCKET_SELL,
+            named_file=aud_e2e_mp4.name,
+        )
+        aud_lines = [json.loads(l) for l in aud_e2e_act.read_text(encoding="utf-8").splitlines()]
+        assert aud_st["hasAudio"] is True and aud_st["audioCodec"] == "aac" and aud_st["audioSampleRate"] == 48000, aud_st
+        assert aud_st["nbFrames"] == len(aud_lines) and aud_st["nbFrames"] >= 58, (aud_st, len(aud_lines))
+        assert aud_lines[0].get("audio", {}).get("topEvent") == "tire_screech", aud_lines[0]
+        assert aud_lines[-1].get("audio", {}).get("topEvent") == "siren", aud_lines[-1]
+
+        # 2) Mixed Silent + Audio stitch (cross-upgrade boundary safety!)
+        mix_e2e_mp4 = root / "e2e_mixed_audio_stitch.mp4"
+        mix_e2e_act = root / "e2e_mixed_audio_stitch.actions.jsonl"
+        mix_st = stitch_e2e_chunks_30fps_cfr(
+            segments=[
+                {"src_mp4": seg_a, "timed_rows": rows_a, "start_sec": 0.0, "duration_sec": 0.8, "chunk_label": "silent_pre"},
+                {"src_mp4": aud_b, "timed_rows": aud_rows_b, "start_sec": 0.0, "duration_sec": 0.8, "chunk_label": "audio_post"},
+            ],
+            dst_mp4=mix_e2e_mp4,
+            out_jsonl=mix_e2e_act,
+            is_zero_hud_clean=True,
+            bucket=BUCKET_SELL,
+            named_file=mix_e2e_mp4.name,
+        )
+        mix_lines = [json.loads(l) for l in mix_e2e_act.read_text(encoding="utf-8").splitlines()]
+        assert mix_st["hasAudio"] is True and mix_st["audioCodec"] == "aac", mix_st
+        assert mix_st["nbFrames"] == len(mix_lines) and mix_st["nbFrames"] >= 46, (mix_st, len(mix_lines))
 
     print("CURATE_SPRINT_EPOCH_CFR30_GDRIVE_SELF_TEST_PASSED")
     return 0
