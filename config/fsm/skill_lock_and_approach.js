@@ -685,6 +685,8 @@
     let wallHugEscapeSec = 0.0;
     let nadirFloorStareSec = 0.0;
     let nadirCameraCooldownSec = 0.0;
+    let marinaPierSec = 0.0;
+    let marinaPierActive = false;
     let fastTrafficOnlySec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
@@ -838,6 +840,62 @@
 
       const dtProbe = safeDt(obs);
       const corridor = readCorridor9(obs);
+
+      // Pit Stop 100 (#903 E100 c04..c08 Yacht Marina Pier & Jet-Ski Trap Cure!):
+      // When `s1 === "on_foot"` on a marina pier / waterfront promenade surrounded by boats/yachts (`roadAhead < 0.08`,
+      // `waterAhead + waterLeft + waterRight >= 0.45`, `landConf >= 0.25`), VETO vehicle lock (`track.locked = false`)
+      // and sprint strictly inland toward `landBearing` (`pos:marina_pier_escape`, automatically guarded by
+      // `static_guards.js` water-cliff shield!) until `roadAhead >= 0.20`!
+      const mgPier = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      if (obs.s1 === "on_foot" && mgPier) {
+        const pConf = Number(mgPier.landConf) || 0.0;
+        const pRoad = Number(mgPier.roadAhead) || 0.0;
+        const pWA = Number(mgPier.waterAhead) || 0.0;
+        const pWL = Number(mgPier.waterLeft) || 0.0;
+        const pWR = Number(mgPier.waterRight) || 0.0;
+        const pWaterSum = pWA + pWL + pWR;
+        const pLandBear = Number.isFinite(Number(mgPier.landBearing)) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
+        const onMarinaPierNow = Boolean(pConf >= 0.25 && pRoad < 0.08 && pWaterSum >= 0.45);
+        if (marinaPierActive) {
+          if (pRoad >= 0.20 || pConf < 0.25 || pWaterSum < 0.15) {
+            marinaPierActive = false;
+            marinaPierSec = 0.0;
+          }
+        } else if (onMarinaPierNow) {
+          marinaPierSec += dtProbe;
+          if ((marinaPierSec + 1e-6) >= 0.30) {
+            marinaPierActive = true;
+          }
+        } else {
+          marinaPierSec = 0.0;
+        }
+        if (marinaPierActive) {
+          track.locked = false;
+          track.dipStreak = 0;
+          closeContactStreakSec = 0.0;
+          phase = "acquire_target";
+          const pierSign = Math.abs(pLandBear) >= 0.15 ? (pLandBear >= 0 ? 1.0 : -1.0) : (pWR >= pWL ? -1.0 : 1.0);
+          const pierLx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.85) : (pierSign * 0.45), -0.85, 0.85));
+          const pierRx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.42) : (pierSign * 0.25), -0.45, 0.45));
+          yield {
+            lx: pierLx,
+            ly: -1.0,
+            rx: pierRx,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: ["cross"],
+            stage: "on_foot",
+            tag: "pos:marina_pier_escape",
+          };
+          const pdt = stepDt(ctx.obs);
+          totalElapsed += pdt;
+          continue;
+        }
+      } else {
+        marinaPierActive = false;
+        marinaPierSec = 0.0;
+      }
 
       // Pit Stop 94 (#883 E94 c07..c09 / e94_end_frame.png Top-Down Nadir Floor-Stare Camera Recovery!):
       // While `s1 === "on_foot"` (not in water/menu/dock), whenever ALL 9 forward depth sectors read uniformly

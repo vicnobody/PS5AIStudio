@@ -1683,9 +1683,15 @@
           compactTxt.indexOf("機械手臂") >= 0 ||
           compactTxt.indexOf("推土機") >= 0 ||
           compactTxt.indexOf("鏟斗") >= 0 ||
+          compactTxt.indexOf("駛離") >= 0 ||
+          compactTxt.indexOf("停泊") >= 0 ||
+          compactTxt.indexOf("下錨") >= 0 ||
+          compactTxt.indexOf("水上摩托車") >= 0 ||
           low.indexOf("move forks") >= 0 ||
           low.indexOf("forklift") >= 0 ||
-          low.indexOf("bulldozer") >= 0
+          low.indexOf("bulldozer") >= 0 ||
+          low.indexOf("undock") >= 0 ||
+          low.indexOf("jet ski") >= 0
         ) {
           heavyWorkPrompt = true;
         }

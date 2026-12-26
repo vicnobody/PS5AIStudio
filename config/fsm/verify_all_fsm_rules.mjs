@@ -12840,6 +12840,68 @@ test("Pit Stop 99 (v100-pit99 Century Edition — 2/2 Stage-5.6.2 Parallel-to-Ba
   assert.ok(realignTicks >= 13 && realignTicks <= 15, `parallel-to-bay-wall (dist=0.107, bear=-1.00) must trigger 1.4s pos:courtyard_bay_realign swing, got ${realignTicks}`);
 });
 
+test("Pit Stop 100 (v101-pit100 — 1/2 E100 c04..c08 Marina Pier Inland Escape): when on_foot with minimapGeo roadAhead<0.08 & waterSum>=0.45 & landConf>=0.25, vetoes moored yacht/boat locks & sprints inland along landBearing (pos:marina_pier_escape, 0 K6 masks) until roadAhead>=0.20!", () => {
+  const hPier = createHost({ matcher: () => 0.0 });
+  hPier.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let pierEscapeTicks = 0;
+  let resumedAfterRoad = false;
+  let dockedYacht = false;
+  for (let i = 0; i < 35; i++) {
+    const reachedRoad = i >= 22;
+    const step = hPier.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 2.5,
+      vehFrac: reachedRoad ? 0.0 : 0.14,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  reachedRoad ? [0.4, 0.5, 0.6, 0.7, 0.8, 0.7, 0.6, 0.5, 0.4] : [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      nearestVeh: reachedRoad ? null : [0.45, 0.55, 0.22, 0.18, 0.88], // moored yacht decoy!
+      minimapGeo: {
+        waterAhead: reachedRoad ? 0.0 : 0.10,
+        waterLeft:  reachedRoad ? 0.0 : 0.55,
+        waterRight: reachedRoad ? 0.0 : 0.10,
+        roadAhead:  reachedRoad ? 0.35 : 0.0,
+        landBearing: 0.82,
+        landConf: 0.85,
+      },
+    }));
+    if (step.done) {
+      if (step.result && step.result.ok) dockedYacht = true;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:marina_pier_escape") {
+      pierEscapeTicks++;
+      assert.ok(step.action.lx >= 0.55 && step.action.rx >= 0.25, `marina_pier_escape must steer inland RIGHT (+0.82), got lx=${step.action.lx} rx=${step.action.rx}`);
+      assert.equal(step.action.ly, -1.0);
+    } else if (reachedRoad && pierEscapeTicks > 0) {
+      resumedAfterRoad = true;
+    }
+  }
+  assert.equal(dockedYacht, false, "MUST veto yacht/boat lock on marina pier!");
+  assert.ok(pierEscapeTicks >= 15, `must emit pos:marina_pier_escape until roadAhead>=0.20, got ${pierEscapeTicks}`);
+  assert.equal(resumedAfterRoad, true, "must cleanly exit marina_pier_escape once roadAhead>=0.20!");
+});
+
+test("Pit Stop 100 (v101-pit100 — 2/2 Jet-Ski / Boat Prompt '駛離' / '停泊' Instant Bailout): opt_a_toggle_shield immediately bails out with reason='own_car_or_nonsedan_bailout' & 0 K6 masked inputs on '駛離 [□]' or '停泊'!", () => {
+  for (const ocrLines of [["駛離 □"], ["按住 △ 停泊"]]) {
+    const hJet = createHost({ matcher: () => 0.0 });
+    hJet.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+    let res = null;
+    for (let i = 0; i < 10; i++) {
+      const step = hJet.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.5, minimapDiff: 2.0,
+        v3LiveOCRSample: ocrLines,
+      }));
+      assert.equal(step.flags.lastMaskedInputs.length, 0);
+      if (step.done) { res = step.result; break; }
+    }
+    assert.equal(res && res.reason, "own_car_or_nonsedan_bailout", `boat/jet-ski OCR ${JSON.stringify(ocrLines)} must immediately bail out!`);
+    assert.equal(res && res.unsellableCommercial, true);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
