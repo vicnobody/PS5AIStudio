@@ -632,10 +632,15 @@
     // 2) Pit Stop 79 (#821 Epoch 79 c03 `pos:steal_fail_backout` backward pier walk-off `ly=+1.00, wL=0.97`):
     //    Universal Waterfront Back-Step Ban: whenever near water (`wA>=0.30 || wL>=0.35 || wR>=0.35`),
     //    NEVER allow blind full-backward `ly >= 0.55` off a pier behind the player! Pivot along `safeSign` instead!
-    // Pit Stop 125 (#996 + #997 v117-pit125): Never deflect straight-up vertical seawall ladder climbs sideways!
+    // Pit Stop 125 (#996 + #997) + Pit Stop 127 (#1004): Never deflect straight-up vertical seawall ladder climbs sideways!
     const curLx = Number(action.lx) || 0.0;
     const curLy = Number(action.ly) || 0.0;
-    if (wA <= 0.05 && wL >= 0.45 && wR >= 0.45 && landConf >= 0.80 && Math.abs(lB) <= 0.35 && Math.abs(curLx) <= 0.15 && curLy <= -0.50) {
+    const hoodSG = Array.isArray(obs && obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : [0.85, 0.85, 0.85];
+    const uCSG = Number(hoodSG[1]);
+    const noBtnsSG = !Array.isArray(action.buttons) || action.buttons.length === 0;
+    const headOnLadderSG = (wA <= 0.05 && wL >= 0.45 && wR >= 0.45 && landConf >= 0.80 && Math.abs(lB) <= 0.35 && Math.abs(curLx) <= 0.15 && curLy <= -0.50);
+    const angledLadderSG = (wA <= 0.15 && Math.max(wL, wR) >= 0.45 && landConf >= 0.30 && Number.isFinite(uCSG) && uCSG < 0.45 && noBtnsSG && Math.abs(curLx) <= 0.05 && curLy <= -0.90);
+    if (headOnLadderSG || angledLadderSG) {
       return;
     }
     if (curLy >= 0.55 && (wA >= 0.30 || wL >= 0.35 || wR >= 0.35)) {

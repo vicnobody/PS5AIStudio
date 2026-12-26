@@ -2616,15 +2616,25 @@
                   sprRx = Math.max(-0.35, Math.min(0.35, xDeep * 0.35));
                 }
                 cycleYielded = true;
-                // Pit Stop 125 (#996 + #997 v117-pit125): On vertical seawall ladder, climb straight up with buttons=[]!
-                const mgCs = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                // Pit Stop 125 (#996 + #997 v117) + Pit Stop 127 (#1004 v118-pit127):
+                // On head-on OR angled/washed-out post-water seawall ladder, climb straight up with buttons=[] (NEVER cross!)
+                const obsCs = ctx.obs || {};
+                const mgCs = (obsCs.minimapGeo && typeof obsCs.minimapGeo === "object") ? obsCs.minimapGeo : null;
+                const recentWCs = Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0;
+                const lConfCs = mgCs ? (Number(mgCs.landConf) || 0) : 0;
+                const lWACs = mgCs ? (Number(mgCs.waterAhead) || 0) : 0;
+                const lWLCs = mgCs ? (Number(mgCs.waterLeft) || 0) : 0;
+                const lWRCs = mgCs ? (Number(mgCs.waterRight) || 0) : 0;
+                const motCs = Number(obsCs.motionEma !== undefined && obsCs.motionEma !== null ? obsCs.motionEma : obsCs.motion) || 0;
+                const hasFlowCs = obsCs.flowMagMean !== undefined && obsCs.flowMagMean !== null && Number.isFinite(Number(obsCs.flowMagMean));
+                const flowCs = hasFlowCs ? Number(obsCs.flowMagMean) : 99;
+                const minUCs = Math.min(Number(hoodC[0]) || 0.85, Number(hoodC[1]) || 0.85, Number(hoodC[2]) || 0.85);
                 const onLadderCs = Boolean(
-                  ctx.obs && ctx.obs.s1 === "on_foot" && mgCs &&
-                  (Number(mgCs.waterAhead) || 0) <= 0.05 &&
-                  (Number(mgCs.waterLeft) || 0) >= 0.45 &&
-                  (Number(mgCs.waterRight) || 0) >= 0.45 &&
-                  (Number(mgCs.landConf) || 0) >= 0.80 &&
-                  Math.abs(Number(mgCs.landBearing) || 0) <= 0.35
+                  obsCs.s1 === "on_foot" && (
+                    (mgCs && lWACs <= 0.05 && lWLCs >= 0.45 && lWRCs >= 0.45 && lConfCs >= 0.80 && Math.abs(Number(mgCs.landBearing) || 0) <= 0.35) ||
+                    (recentWCs && mgCs && lConfCs >= 0.30 && lWACs <= 0.15 && Math.max(lWLCs, lWRCs) >= 0.45 && (Number(hoodC[1]) < 0.45 || minUCs < 0.35 || motCs < 1.2 || (hasFlowCs && flowCs < 0.025))) ||
+                    (recentWCs && lConfCs < 0.30 && vfNow < 0.04 && ((Number(obsCs.waterFrac) || 0) >= 0.10 || minUCs < 0.35) && (motCs < 1.2 || (hasFlowCs && flowCs < 0.025)))
+                  )
                 );
                 if (onLadderCs) {
                   yield {
@@ -3216,6 +3226,43 @@
               break;
             }
             const justDockedOnFoot = Boolean(summary.lastNearDoorReason === "target_docked" && ctx.obs.s1 === "on_foot");
+            // Pit Stop 127 (#1004 v118-pit127 E127 c09): Veto steal_car / steal_break_window / lockpick while
+            // within 12s of exiting water and clung to a seawall ladder with no real vehicle (`vehFrac<0.04 && qteCls===0`)!
+            const obsStV = ctx.obs || {};
+            const recentWaterVetoSteal = Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0;
+            const mgStV = (obsStV.minimapGeo && typeof obsStV.minimapGeo === "object") ? obsStV.minimapGeo : null;
+            const hoodStV = Array.isArray(obsStV.upperHoodLCR) && obsStV.upperHoodLCR.length >= 3 ? obsStV.upperHoodLCR : [0.85, 0.85, 0.85];
+            const minUStV = Math.min(Number(hoodStV[0]) || 0.85, Number(hoodStV[1]) || 0.85, Number(hoodStV[2]) || 0.85);
+            const motStV = Number(obsStV.motionEma !== undefined && obsStV.motionEma !== null ? obsStV.motionEma : obsStV.motion) || 0;
+            const hasFlowStV = obsStV.flowMagMean !== undefined && obsStV.flowMagMean !== null && Number.isFinite(Number(obsStV.flowMagMean));
+            const flowStV = hasFlowStV ? Number(obsStV.flowMagMean) : 99;
+            const lConfStV = mgStV ? (Number(mgStV.landConf) || 0) : 0;
+            const ladderVetoStealNow = Boolean(
+              !useAssumeAtDoor &&
+              recentWaterVetoSteal &&
+              obsStV.s1 === "on_foot" &&
+              (Number(obsStV.vehFrac) || 0) < 0.04 &&
+              (Number(obsStV.qteCls) || 0) === 0 && (
+                (mgStV && lConfStV >= 0.30 && (Number(mgStV.waterAhead) || 0) <= 0.15 && Math.max(Number(mgStV.waterLeft) || 0, Number(mgStV.waterRight) || 0) >= 0.45 && (Number(hoodStV[1]) < 0.45 || minUStV < 0.35 || motStV < 1.2 || (hasFlowStV && flowStV < 0.025))) ||
+                (lConfStV < 0.30 && ((Number(obsStV.waterFrac) || 0) >= 0.10 || Number(hoodStV[1]) < 0.45 || minUStV < 0.35) && (motStV < 1.2 || (hasFlowStV && flowStV < 0.025)))
+              )
+            );
+            if (ladderVetoStealNow) {
+              let lvT = 0;
+              while (lvT < 3.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                cycleYielded = true;
+                yield {
+                  lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0,
+                  buttons: [], stage: "on_foot", tag: "pos:swim_to_shore_seawall_ladder_climb_up",
+                };
+                const lvdt = stepDt(ctx.obs);
+                lvT += lvdt;
+                if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
+                  globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - lvdt);
+                }
+              }
+              continue;
+            }
             if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive) {
               const vehicleConfirmed = Boolean(
                 useAssumeAtDoor ||

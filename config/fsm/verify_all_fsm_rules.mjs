@@ -14531,6 +14531,89 @@ test("Pit Stop 125 (#996 + #997 v117-pit125 — 2/2 Never Press triangle pos:esc
   assert.equal(sawPureClimb, true, "must emit pure vertical seawall ladder climb {lx:0, ly:-0.95, rx:0, buttons:[]}!");
 });
 
+test("Pit Stop 127 (#1004 v118-pit127 — 1/2 Angled-Camera Seawall Ladder Climb & Dry Promenade Non-Trigger): within 12s of exiting water, angled seawall ladder (wL=0.72, wR=0.05, uC=0.35, motion=0.70, flow=0.020) holds 3.5s pure vertical climb {lx:0, ly:-0.95, rx:0, buttons:[]} (0 K6 masks), while dry flat promenade jogging (uC=0.80, motion=2.4, flow=0.045) NEVER false-triggers!", () => {
+  // (a) Angled seawall ladder (water strictly LEFT, land RIGHT) right after exiting water:
+  const hAng = createHost({ matcher: () => 0.0 });
+  hAng.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+  hAng.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let angClimbTicks = 0;
+  for (let i = 0; i < 42; i++) {
+    const step = hAng.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.75, motionEma: 0.75, flowMagMean: 0.020,
+      upperHoodLCR: [0.80, 0.35, 0.30],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.72, waterRight: 0.05, roadAhead: 0.10, landBearing: 0.85, landConf: 0.90 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") {
+      angClimbTicks++;
+      assert.equal(step.action.lx, 0);
+      assert.equal(step.action.ly, -0.95);
+      assert.equal(step.action.rx, 0);
+      assert.deepEqual(Array.from(step.action.buttons), []);
+    }
+  }
+  assert.ok(angClimbTicks >= 34, `angled seawall ladder must hold ~3.5s (>=34 ticks @ 10Hz) pure vertical climb, got ${angClimbTicks}`);
+
+  // (b) Dry flat promenade jogging (`uC=0.80, minU=0.75, motion=2.4, flow=0.045`) MUST NOT false-trigger ladder climb:
+  const hDry = createHost({ matcher: () => 0.0 });
+  hDry.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+  hDry.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  let falseLadderOnPromenade = false;
+  for (let i = 0; i < 20; i++) {
+    const step = hDry.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.4, motionEma: 2.4, flowMagMean: 0.045,
+      upperHoodLCR: [0.75, 0.80, 0.82],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.72, waterRight: 0.05, roadAhead: 0.40, landBearing: 0.85, landConf: 0.90 },
+    }));
+    if (step.done) break;
+    if (step.action.tag === "pos:swim_to_shore_seawall_ladder_climb_up") falseLadderOnPromenade = true;
+  }
+  assert.equal(falseLadderOnPromenade, false, "dry flat promenade jogging (uC=0.80, motion=2.4, flow=0.045) MUST NOT trigger ladder climb!");
+});
+
+test("Pit Stop 127 (#1004 v118-pit127 — 2/2 Exact E127 c09 t=11..21s Tequesta Ladder Replay & Steal/Lockpick Veto): post-swim on_foot with washed-out minimapGeo (lC=0.0, waterFrac=0.17, u=[0.80,0.35,0.28], motion=0.80, flow=0.022, vf=0) climbs straight up {lx:0, ly:-0.95, buttons:[]} for >=3.5s and NEVER fires steal_break_window, steal_hold_tri, lockpick, or cross!", () => {
+  const hC09 = createHost({ matcher: () => 0.0 });
+  hC09.sandbox.globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+  hC09.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: true,
+    autoMarkPayNSpray: false,
+    lockApproach: { timeoutSec: 6.0 },
+  });
+  let sawStealOrLockpick = false;
+  let sawCrossBtn = false;
+  let c09ClimbTicks = 0;
+  for (let i = 0; i < 55; i++) {
+    const step = hC09.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 0.80, motionEma: 0.80, flowMagMean: 0.022,
+      waterFrac: 0.17, vehFrac: 0.0, roadFrac: 0.12, qteCls: 0,
+      upperHoodLCR: [0.80, 0.35, 0.28],
+      corridorDepth9: [0.80, 0.78, 0.65, 0.40, 0.35, 0.32, 0.30, 0.28, 0.28],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.10, 0.12, 0.10, 0.05, 0.0],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.0 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const t = String(step.action.tag || "");
+    const btns = Array.from(step.action.buttons || []);
+    if (t.indexOf("steal_break_window") >= 0 || t.indexOf("steal_hold_tri") >= 0 || t.indexOf("lockpick") >= 0) {
+      sawStealOrLockpick = true;
+    }
+    if (btns.includes("cross")) sawCrossBtn = true;
+    if (t === "pos:swim_to_shore_seawall_ladder_climb_up") {
+      assert.equal(step.action.lx, 0);
+      assert.equal(step.action.ly, -0.95);
+      assert.equal(step.action.rx, 0);
+      assert.deepEqual(btns, []);
+      c09ClimbTicks++;
+    }
+  }
+  assert.equal(sawStealOrLockpick, false, "E127 c09: MUST veto steal_break_window / steal_hold_tri / lockpick while post-water ladder climb is active!");
+  assert.equal(sawCrossBtn, false, "E127 c09: MUST NOT press cross while climbing seawall ladder!");
+  assert.ok(c09ClimbTicks >= 34, `E127 c09 must hold >=3.5s (>=34 ticks) pure vertical ladder climb, got ${c09ClimbTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

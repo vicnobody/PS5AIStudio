@@ -1945,7 +1945,7 @@
           globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
           globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
           if (s1 !== "in_vehicle") {
-            globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 15.0;
+            globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
           }
           return {
             ok: true,
@@ -2377,10 +2377,14 @@
       elapsed += dt;
     }
 
+    const stillWaterEnd = isInWaterNow(ctx.obs, ctx);
+    if (!stillWaterEnd && ctx.obs && ctx.obs.s1 !== "in_vehicle") {
+      globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 12.0;
+    }
     return {
-      ok: !isInWaterNow(ctx.obs, ctx),
-      reason: isInWaterNow(ctx.obs, ctx) ? "swim_slice_complete" : "reached_shore",
-      reachedLand: !isInWaterNow(ctx.obs, ctx),
+      ok: !stillWaterEnd,
+      reason: stillWaterEnd ? "swim_slice_complete" : "reached_shore",
+      reachedLand: !stillWaterEnd,
       climbsAttempted: climbsAttempted,
       elapsed: elapsed,
     };

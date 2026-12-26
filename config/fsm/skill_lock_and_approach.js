@@ -843,43 +843,73 @@
       const dtProbe = safeDt(obs);
       const corridor = readCorridor9(obs);
 
-      // Pit Stop 125 (#996 + #997 v117-pit125 E125 c05..c07 Seawall Ladder Straight-Up Climb!):
-      // When Jason climbs onto a vertical seawall ladder (`s1 === "on_foot"`, `wA <= 0.05`, `wL >= 0.45`, `wR >= 0.45`,
-      // `landConf >= 0.80`, `|landBearing| <= 0.35`) with low progress (`motion < 1.2` for `>= 1.5s`) OR within `15s`
-      // of exiting `in_water`, emit 4.0s pure vertical climb (`lx=0, ly=-0.95, rx=0, buttons=[]` — NO `cross` which
-      // drops off the ladder in GTA VI, NO `lx`/`rx`, NO `triangle`!). Tag includes `swim_to_shore` so even live Slot 1
-      // static_guards.js bypasses sideways promenade deflection immediately on 0.2s hot-load!
+      // Pit Stop 125 (#996 + #997 v117) + Pit Stop 127 (#1004 v118-pit127 E127 c09 Angled-Camera Seawall Ladder Climb!):
+      // Pure vertical GTA VI ladder climb (`lx=0, ly=-0.95, rx=0, buttons=[]` — NO `cross`, NO `triangle`, NO `lx/rx`!):
+      //   1) Head-on seawall ladder (`wA <= 0.05 && wL >= 0.45 && wR >= 0.45 && landConf >= 0.80 && |lB| <= 0.35`)
+      //      after `>= 1.5s` low progress (`motion < 1.2`) OR immediately within `12s` of exiting `in_water`.
+      //   2) Angled-camera seawall ladder within `12s` of exiting `in_water` (`__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0`):
+      //      - With live `minimapGeo` (`lConf >= 0.30 && lWA <= 0.15 && max(lWL, lWR) >= 0.45`): if clinging to wall
+      //        (`uC < 0.45 || min(uL,uC,uR) < 0.35 || mot < 1.2 || flow < 0.025`), hold `3.5s` pure vertical climb!
+      //        (Never blocks dry flat promenade jogging where `uC >= 0.55 && mot >= 1.5 && flow >= 0.028`!)
+      //      - With nighttime/1★ washed-out `minimapGeo` (`lConf < 0.30`, exact `E127 c09 t=7..17s` telemetry!): if
+      //        `vehFrac < 0.04 && qteCls === 0 && (waterFrac >= 0.10 || uC < 0.45 || min(uL,uC,uR) < 0.35) && (mot < 1.2 || flow < 0.025)`
+      //        sustained `>= 0.5s`, hold `3.5s` pure vertical climb so Jason finishes climbing the tall `特確斯塔` ladder!
       const mgPier = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
       if (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0) {
         globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = Math.max(0.0, globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ - dtProbe);
       }
-      if (obs.s1 === "on_foot" && mgPier) {
-        const lConf = Number(mgPier.landConf) || 0.0;
-        const lWA = Number(mgPier.waterAhead) || 0.0;
-        const lWL = Number(mgPier.waterLeft) || 0.0;
-        const lWR = Number(mgPier.waterRight) || 0.0;
-        const lBear = Number.isFinite(Number(mgPier.landBearing)) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
-        const onSeawallLadderNow = Boolean(
-          lWA <= 0.05 && lWL >= 0.45 && lWR >= 0.45 && lConf >= 0.80 && Math.abs(lBear) <= 0.35
-        );
+      if (obs.s1 === "on_foot") {
+        const lConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
+        const lWA = mgPier ? (Number(mgPier.waterAhead) || 0.0) : 0.0;
+        const lWL = mgPier ? (Number(mgPier.waterLeft) || 0.0) : 0.0;
+        const lWR = mgPier ? (Number(mgPier.waterRight) || 0.0) : 0.0;
+        const lBear = (mgPier && Number.isFinite(Number(mgPier.landBearing))) ? clamp(Number(mgPier.landBearing), -1.0, 1.0) : 0.0;
+        const hoodLad = Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3 ? obs.upperHoodLCR : [0.85, 0.85, 0.85];
+        const uLLad = Number(hoodLad[0]);
+        const uCLad = Number(hoodLad[1]);
+        const uRLad = Number(hoodLad[2]);
+        const minULad = Math.min(Number.isFinite(uLLad) ? uLLad : 0.85, Number.isFinite(uCLad) ? uCLad : 0.85, Number.isFinite(uRLad) ? uRLad : 0.85);
+        const uCValLad = Number.isFinite(uCLad) ? uCLad : 0.85;
         const motLad = Number(obs.motionEma !== undefined && obs.motionEma !== null ? obs.motionEma : obs.motion) || 0.0;
+        const hasFlowLad = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const flowLad = hasFlowLad ? Number(obs.flowMagMean) : 99.0;
+        const wfLad = Number(obs.waterFrac) || 0.0;
+        const vfLad = Number(obs.vehFrac) || 0.0;
+        const qteLad = Number(obs.qteCls) || 0;
         const recentWaterExitNow = Boolean(
           c.recentlyExitedWater ||
           (Number.isFinite(globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__) && globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ > 0)
         );
+        const lowHorizOrWallLad = Boolean(uCValLad < 0.45 || minULad < 0.35 || motLad < 1.2 || (hasFlowLad && flowLad < 0.025));
+        const headOnLadderNow = Boolean(
+          mgPier && lWA <= 0.05 && lWL >= 0.45 && lWR >= 0.45 && lConf >= 0.80 && Math.abs(lBear) <= 0.35
+        );
+        const angledGeoLadderNow = Boolean(
+          recentWaterExitNow && mgPier && lConf >= 0.30 && lWA <= 0.15 &&
+          Math.max(lWL, lWR) >= 0.45 && lowHorizOrWallLad
+        );
+        const washedOutRecentLadderNow = Boolean(
+          recentWaterExitNow && lConf < 0.30 && vfLad < 0.04 && qteLad === 0 &&
+          (wfLad >= 0.10 || uCValLad < 0.45 || minULad < 0.35) &&
+          (motLad < 1.2 || (hasFlowLad && flowLad < 0.025))
+        );
+        const onSeawallLadderNow = headOnLadderNow || angledGeoLadderNow || washedOutRecentLadderNow;
         if (onSeawallLadderNow) {
           if (motLad < 1.2 || recentWaterExitNow) {
             seawallLadderStallSec += dtProbe;
           } else {
             seawallLadderStallSec = Math.max(0.0, seawallLadderStallSec - dtProbe);
           }
-          if (seawallLadderClimbLeftSec <= 0 && ((seawallLadderStallSec + 1e-6) >= 1.5 || recentWaterExitNow)) {
-            seawallLadderClimbLeftSec = 4.0;
+          const needImmediateClimb = (headOnLadderNow && recentWaterExitNow) || angledGeoLadderNow;
+          const needStallClimb = (headOnLadderNow && (seawallLadderStallSec + 1e-6) >= 1.5) ||
+            (washedOutRecentLadderNow && (seawallLadderStallSec + 1e-6) >= 0.5);
+          if (seawallLadderClimbLeftSec <= 0 && (needImmediateClimb || needStallClimb)) {
+            seawallLadderClimbLeftSec = headOnLadderNow ? 4.0 : 3.5;
             seawallLadderStallSec = 0.0;
           }
         } else {
           seawallLadderStallSec = 0.0;
-          seawallLadderClimbLeftSec = 0.0;
+          if (!recentWaterExitNow) seawallLadderClimbLeftSec = 0.0;
         }
         if (seawallLadderClimbLeftSec > 0) {
           seawallLadderClimbLeftSec = Math.max(0.0, seawallLadderClimbLeftSec - dtProbe);
