@@ -177,7 +177,8 @@
         cleanTag.indexOf("door_prompt") >= 0 ||
         cleanTag.indexOf("qte_hold_tri") >= 0 ||
         cleanTag.indexOf("qte_mash_tri") >= 0 ||
-        cleanTag === "foliage_car_exit"
+        cleanTag === "foliage_car_exit" ||
+        cleanTag === "boat_minimap_abandon"
       ) {
         return "door_prompt_triangle";
       }

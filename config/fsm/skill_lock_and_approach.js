@@ -1247,6 +1247,13 @@
           ctrl.lx = round4(geoApp.cliffLx);
           ctrl.ly = round4(waterCliffBackoutLatched ? Math.max(0.0, geoApp.cliffLy) : geoApp.cliffLy);
           ctrl.rx = round4(geoApp.cliffRx);
+          // Pit Stop 85 (#842 Fix 1 — Never board canal tour boats when waterAhead>=0.45 && roadAhead<=0.15!):
+          const mgRoadApp = (obs.minimapGeo && Number.isFinite(Number(obs.minimapGeo.roadAhead))) ? Number(obs.minimapGeo.roadAhead) : 1.0;
+          if (geoApp.waterAhead >= 0.45 && mgRoadApp <= 0.15) {
+            track.locked = false;
+            track.holdTicks = 0;
+            ctrl.ly = Math.max(0.0, ctrl.ly);
+          }
         }
         prevRx = ctrl.rx;
         if (ctrl.sidestepping) {

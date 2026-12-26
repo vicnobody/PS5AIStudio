@@ -647,6 +647,7 @@
     let evadeMmTotalStallSec = 0;
     let evadeMmMoveSec = 0;
     let evadeMmCycles = 0;
+    let evadeBoatMinimapGeoSec = 0;
     let evadeMmSurgeLeftSec = 0;
     let evadeMmSurgeSteer = 0;
     let evadePrevWasBrake = false;
@@ -1117,13 +1118,60 @@
           r2 = Math.max(r2, tag === "pos:final_garage_homing" ? 0.34 : 0.48);
         }
 
-        // Pit Stop 71 + Pit Stop 72 (#798 Fix #2 — Faster Smoking/Boxed-In Car Bailout):
-        // Under 1★/2★ fire (`evade_police_drive`), Stage-5.4 `minimapDiff < 1.2` triggers faster 1.8s reverse/surge
-        // at `2.4s`, and after 2 failed cycles (`>= 5.5s` continuous `mm < 1.2`) immediately bails out via K6-clean △
-        // (`pos:abandon_stubborn_car_exit`) so Jason NEVER sits in a disabled smoking SUV getting shot!
+        // Pit Stop 85 (#842 Fix 1 — Boat Rejection via minimapGeo inside evade_police_drive!):
+        const mgEvB = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const mgEvBConf = mgEvB ? Number(mgEvB.landConf) : 0;
+        const mgEvBWaterSum = mgEvB
+          ? ((Number(mgEvB.waterAhead) || 0) + (Number(mgEvB.waterLeft) || 0) + (Number(mgEvB.waterRight) || 0))
+          : 0;
+        const mgEvBRoadAhead = mgEvB ? (Number(mgEvB.roadAhead) || 0) : 1.0;
+        if (obs.s1 === "in_vehicle" && Number.isFinite(mgEvBConf) && mgEvBConf >= 0.30 && mgEvBWaterSum >= 1.35 && mgEvBRoadAhead <= 0.12) {
+          evadeBoatMinimapGeoSec += dt;
+          if (((evadeBoatMinimapGeoSec + 1e-6) >= 2.0 && (!hasMmEvPre || mmEvPre < 6.0)) || (evadeBoatMinimapGeoSec + 1e-6) >= 3.5) {
+            evadeBoatMinimapGeoSec = 0;
+            let ebT = 0;
+            while (ebT < 0.35 && elapsed < maxDurationSec) {
+              const ebo = ctx.obs || {};
+              if (ebo.s1 === "menu" || ebo.s1 === "map") break;
+              yield {
+                lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+                buttons: ["triangle"],
+                stage: "door_prompt_triangle",
+                tag: "pos:boat_minimap_abandon",
+              };
+              const ebdt = stepDt(ctx.obs);
+              ebT += ebdt;
+              elapsed += ebdt;
+            }
+            everInVehicle = false;
+            return {
+              ok: true,
+              reason: "boat_minimap_abandoned",
+              mode: "on_foot",
+              escaped: false,
+              inVehicle: false,
+              reverseEscapes: reverseCount,
+              elapsed: elapsed,
+            };
+          }
+        } else {
+          evadeBoatMinimapGeoSec = 0;
+        }
+
+        // Pit Stop 71 + Pit Stop 72 + Pit Stop 85 (#842 Fix 2 — E85 c06/c07 `91s` Busted prevention!):
+        // Under 1★ with a still-drivable car (`wantedLevel <= 1 && mm >= 0.20`), NEVER bail out on foot into cops
+        // after just 2 cycles! Execute 4 full alternating high-torque reverse-ram (`l2=0.85, lx=±0.95`) + surge-ram
+        // (`r2=0.85`) cycles (`>= 14.0s`) before EVER tapping △! Keep fast 2-cycle/5.5s bailout for truly dead/smoking
+        // cars (`mm < 0.20`) or heavy `2★+` gunfire (`wantedLevel >= 2`).
         if (hasMmEvPre && mmEvPre < 1.2) {
           evadeMmWedgedSec += dt;
-          const mmNeedAbandon = (evadeMmCycles >= 2 && evadeMmTotalStallSec >= 5.5) || (evadeMmCycles >= 2 && (evadeMmWedgedSec + 1e-6) >= 2.4);
+          const wantedLvNow = Number(obs.wantedLevel) || 0;
+          const protectDrivable1Star = (wantedLvNow <= 1 && mmEvPre >= 0.20);
+          const minCyclesForBail = protectDrivable1Star ? 4 : 2;
+          const minStallForBail = protectDrivable1Star ? 14.0 : 5.5;
+          const mmNeedAbandon =
+            (evadeMmCycles >= minCyclesForBail && evadeMmTotalStallSec >= minStallForBail) ||
+            (evadeMmCycles >= minCyclesForBail && (evadeMmWedgedSec + 1e-6) >= 2.4);
           if (mmNeedAbandon) {
             evadeMmWedgedSec = 0;
             evadeMmTotalStallSec = 0;
@@ -1158,7 +1206,9 @@
             evadeMmCycles++;
             const doFwdSurgeMm = evadePrevWasBrake || l2 > 0.05 || (evadeMmCycles % 2 === 0);
             if (doFwdSurgeMm) {
-              evadeMmSurgeSteer = clamp(target.xStar * p.steerGain, -p.maxSteer, p.maxSteer);
+              evadeMmSurgeSteer = evadeMmCycles >= 2
+                ? ((evadeMmCycles % 4 === 0) ? -0.95 : 0.95)
+                : clamp(target.xStar * p.steerGain, -p.maxSteer, p.maxSteer);
               evadeMmSurgeLeftSec = Math.max(0, 1.8 - dt);
               evadePrevWasBrake = false;
               yield {
@@ -1166,7 +1216,7 @@
                 ly: 0,
                 rx: 0,
                 ry: 0,
-                r2: 0.75,
+                r2: evadeMmCycles >= 2 ? 0.85 : 0.75,
                 l2: 0,
                 buttons: [],
                 stage: "driving",
@@ -1176,10 +1226,12 @@
               continue;
             } else {
               reverseCount++;
-              reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
-                ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
-                : (uL < uR ? -0.80 : 0.80);
-              reverseL2Mag = 0.72;
+              reverseSteer = evadeMmCycles >= 2
+                ? ((reverseCount % 2 === 0) ? 0.95 : -0.95)
+                : (C && typeof C.computeAwayFromCloserHoodSteer === "function"
+                  ? C.computeAwayFromCloserHoodSteer(uL, uR, D, (reverseCount % 2 === 0) ? 1 : -1)
+                  : (uL < uR ? -0.80 : 0.80));
+              reverseL2Mag = evadeMmCycles >= 2 ? 0.85 : 0.72;
               reverseLeftSec = Math.max(0, 1.8 - dt);
               evadePrevWasBrake = true;
               yield {
@@ -1188,7 +1240,7 @@
                 rx: 0,
                 ry: 0,
                 r2: 0,
-                l2: 0.72,
+                l2: reverseL2Mag,
                 buttons: [],
                 stage: "driving",
                 tag: "pos:evade_police_rev",

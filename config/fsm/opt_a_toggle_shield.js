@@ -451,6 +451,7 @@
     let burnoutPinSec = 0;
     let burnoutHighDiffGraceSec = 0;
     let boatOnWaterSec = 0;
+    let boatMinimapGeoSec = 0;
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
       ? Math.max(1.0, Number(c.boatAbandonSec))
       : 15.0;
@@ -2013,6 +2014,74 @@
       // Sailing a boat/yacht on Biscayne Bay reads `s1 === "on_foot"` + `minimapGpsConf >= 0.35` (or active driving)
       // with ZERO road pixels (`maxRoad9 < 0.02`)! After >= 15.0s on open water, steer briefly toward shallowest
       // shoreline bin and tap K6-clean `triangle` (`pos:abandon_boat_for_land`) instead of trying to sail to Pay 'n' Spray!
+      // Pit Stop 85 (#842 Fix 1 — E85 c09 docked yellow canal tour boat with waterFrac=0.00 but minimapGeo waterSum=1.80!):
+      // When seated `in_vehicle` and `minimapGeo` proves we are surrounded by water with no road ahead
+      // (`(wA+wL+wR) >= 1.35 && roadAhead <= 0.12 && landConf >= 0.30`) for `>= 2.0s` (with `mm < 6.0`) or `>= 3.5s` sustained,
+      // immediately fire K6-clean `△` (`pos:boat_minimap_abandon`) and steer inland along `landBearing`!
+      const mgBoat = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      const mgBoatConf = mgBoat ? Number(mgBoat.landConf) : 0;
+      const mgBoatWaterSum = mgBoat
+        ? ((Number(mgBoat.waterAhead) || 0) + (Number(mgBoat.waterLeft) || 0) + (Number(mgBoat.waterRight) || 0))
+        : 0;
+      const mgBoatRoadAhead = mgBoat ? (Number(mgBoat.roadAhead) || 0) : 1.0;
+      const hasMmBoat = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmBoat = hasMmBoat ? Number(obs.minimapDiff) : 0.0;
+      const inBoatMinimapNow = Boolean(
+        obs.s1 === "in_vehicle" &&
+        Number.isFinite(mgBoatConf) && mgBoatConf >= 0.30 &&
+        mgBoatWaterSum >= 1.35 &&
+        mgBoatRoadAhead <= 0.12
+      );
+      if (inBoatMinimapNow) {
+        boatMinimapGeoSec += dt;
+        const triggerBoatAbandon =
+          ((boatMinimapGeoSec + 1e-6) >= 2.0 && (!hasMmBoat || mmBoat < 6.0)) ||
+          (boatMinimapGeoSec + 1e-6) >= 3.5;
+        if (triggerBoatAbandon) {
+          boatMinimapGeoSec = 0;
+          const landB = Number.isFinite(Number(mgBoat.landBearing)) ? Number(mgBoat.landBearing) : 0.0;
+          const landSignB = Math.abs(landB) >= 0.15 ? (landB >= 0 ? 1.0 : -1.0) : ((Number(mgBoat.waterRight) || 0) >= (Number(mgBoat.waterLeft) || 0) ? -1.0 : 1.0);
+          let btri = 0;
+          while (btri < 0.35 && elapsed < durationSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+              buttons: ["triangle"],
+              stage: "door_prompt_triangle",
+              tag: "pos:boat_minimap_abandon",
+            };
+            const bdt = stepDt(ctx.obs);
+            btri += bdt;
+            elapsed += bdt;
+          }
+          let binl = 0;
+          while (binl < 1.2 && elapsed < durationSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            yield {
+              lx: landSignB * 0.85, ly: -0.65, rx: landSignB * 0.42, ry: 0, r2: 0, l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:boat_minimap_inland",
+            };
+            const idtB = stepDt(ctx.obs);
+            binl += idtB;
+            elapsed += idtB;
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          return {
+            ok: true,
+            reason: "boat_minimap_abandoned",
+            s1: (ctx.obs && ctx.obs.s1) || "on_foot",
+            needsHotwire: false,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
+            interventions: interventions + 1,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        boatMinimapGeoSec = 0;
+      }
+
       const onWaterCraftNow = Boolean(
         inDrivingContext &&
         obs.s1 === "on_foot" &&

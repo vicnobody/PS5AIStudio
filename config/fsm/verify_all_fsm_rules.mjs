@@ -11707,6 +11707,86 @@ test("Pit Stop 84 (v85-pit84 — 2/2 Palm-Frond-Buried Car Foliage Escape): indo
   assert.equal(sawTriExit, true, "if still mm<0.5 after 3.5s post-reverse, must tap K6-clean △ pos:foliage_car_exit!");
 });
 
+test("Pit Stop 85 (v86-pit85 — 1/2 MinimapGeo Boat Rejection): (a) opt_a_toggle_shield seated in docked canal tour boat (waterFrac=0, minimapGeo waterSum=1.80, roadAhead=0) fires K6-clean △ pos:boat_minimap_abandon at 2.0s + inland steer, (b) lock_approach_flank rejects canal boat (waterAhead>=0.45, roadAhead<=0.15)", () => {
+  // (a) Exact E85 c09 yellow canal tour boat: s1=in_vehicle, waterFrac=0, minimapGeo={wA:0.70, wR:0.93, wL:0.17, rA:0.0}:
+  const hostBoat = createHost({ matcher: () => 0.0 });
+  hostBoat.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let sawBoatTri = false;
+  let sawInland = false;
+  let resBoat = null;
+  for (let i = 0; i < 60; i++) {
+    const step = hostBoat.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.8, egoSpeed: 0.10, minimapDiff: 2.0,
+      waterFrac: 0.0,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.75, 0.75, 0.76, 0.78, 0.78, 0.78, 0.76, 0.75, 0.75],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.70, waterLeft: 0.17, waterRight: 0.93, roadAhead: 0.0, landBearing: -0.85, landConf: 0.92 },
+    }));
+    if (step.done) { resBoat = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:boat_minimap_abandon" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) sawBoatTri = true;
+    if (step.action.tag === "pos:boat_minimap_inland" && step.action.lx <= -0.75) sawInland = true;
+  }
+  assert.equal(sawBoatTri, true, "docked canal boat (waterSum=1.80, roadAhead=0) must trigger pos:boat_minimap_abandon!");
+  assert.equal(sawInland, true, "after boat exit, must steer inland along landBearing=-0.85!");
+  assert.equal(resBoat && resBoat.reason, "boat_minimap_abandoned");
+
+  // (b) lock_and_approach_target refuses to dock/board a canal boat (waterAhead=0.65, roadAhead=0.0):
+  const hostNoBoard = createHost({ matcher: () => 0.0 });
+  hostNoBoard.start("lock_and_approach_target", { maxDurationSec: 4.0 });
+  let dockedCanalBoat = false;
+  let sawInlandPivotBoat = false;
+  for (let i = 0; i < 20; i++) {
+    const step = hostNoBoard.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, roadFrac: 0.0, vehFrac: 0.12,
+      upperHoodLCR: [0.70, 0.72, 0.70],
+      corridorDepth9: [0.70, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.70, 0.70],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.0, dist: 0.35, area: 0.08, isMovingFast: false } },
+      minimapGeo: { waterAhead: 0.65, waterLeft: 0.10, waterRight: 0.85, roadAhead: 0.0, landBearing: -0.90, landConf: 0.90 },
+    }));
+    if (step.done) {
+      if (step.result && step.result.ok) dockedCanalBoat = true;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(step.action.ly >= 0, `must NEVER walk forward onto canal boat, got ly=${step.action.ly}`);
+    if (step.action.lx <= -0.70) sawInlandPivotBoat = true;
+  }
+  assert.equal(dockedCanalBoat, false, "lock_approach_flank MUST NEVER dock/board a canal boat (waterAhead>=0.45, roadAhead<=0.15)!");
+  assert.equal(sawInlandPivotBoat, true, "must pivot inland along landBearing=-0.90 instead of approaching canal boat!");
+});
+
+test("Pit Stop 85 (v86-pit85 — 2/2 1★ Anti-Bust Cruiser-Ram Persistence): under 1★ with drivable sedan (mm=0.45>=0.20), does NOT bail out on foot into cops at 5.5s (executes high-torque l2=0.85, lx=±0.95 alternating reverse/surge cycles up to >=14s!)", () => {
+  const host1Star = createHost({ matcher: () => 0.0 });
+  host1Star.start("evade_police_sf", { maxDurationSec: 15.0 });
+  let sawHighTorqueRev85 = false;
+  let bailedTooEarly = false;
+  for (let i = 0; i < 115; i++) {
+    const step = host1Star.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+      engineRunning: true, motion: 1.5, egoSpeed: 0.15, minimapDiff: 0.45, rawFrameDiff: 4.0,
+      upperHoodLCR: [0.50, 0.45, 0.50],
+      corridorDepth9: [0.55, 0.55, 0.52, 0.48, 0.45, 0.48, 0.52, 0.55, 0.55],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.75, 0.75, 0.75, 0.70, 0.60, 0.50],
+    }));
+    if (step.done) {
+      if (i < 110 && step.result && step.result.reason === "vehicle_wedged_abandoned") bailedTooEarly = true;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:evade_police_rev" && step.action.l2 >= 0.84 && Math.abs(step.action.lx) >= 0.90) {
+      sawHighTorqueRev85 = true;
+    }
+    if (step.action.tag === "pos:abandon_stubborn_car_exit" && i < 110) {
+      bailedTooEarly = true;
+    }
+  }
+  assert.equal(bailedTooEarly, false, "1★ drivable car (mm=0.45) MUST NOT bail out on foot into cops before 11s!");
+  assert.equal(sawHighTorqueRev85, true, "must escalate to high-torque full-lock reverse ram (l2=0.85, |lx|=0.95) on cycle >=2!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
