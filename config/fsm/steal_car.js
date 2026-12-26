@@ -282,6 +282,10 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
     }
+    // Pit Stop 120 (#978 v113-pit120 E120 c04): NEVER stand still in `steal_hold_tri` / `lockpick` while under melee attack (`in_combat`)!
+    if (!globalShadow && ctx.obs && ctx.obs.s1 === "in_combat") {
+      return { ok: false, reason: "aborted_in_combat", inCombat: true, bypassed: false, elapsed: 0 };
+    }
     if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) {
       return { ok: false, reason: "cargo_door_pry_veto", cargoDoorVetoed: true, airStealVetoed: true, bypassed: false, elapsed: 0 };
     }
@@ -386,16 +390,16 @@
     // Phase 1: steal_wake_cam (0.25s tap triangle + 1.2s wait; skipped via cfg.skipWake OR when △ door prompt qteCls===1 is already awake)
     const promptAlreadyAwake = Number(ctx.obs && ctx.obs.qteCls) === 1;
     let maxDoorApproachMotion = 0;
-    if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+    if (!o.skipWake && !promptAlreadyAwake && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
       let t = 0;
-      while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (t < o.wakeTapSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         const dt = stepDt(ctx.obs);
         t += dt;
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
         const mw = Number(ctx.obs.motion) || 0;
         if (mw > maxDoorApproachMotion) maxDoorApproachMotion = mw;
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
@@ -408,6 +412,9 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu" };
     }
+    if (ctx.obs && ctx.obs.s1 === "in_combat") {
+      return { ok: false, reason: "aborted_in_combat", inCombat: true };
+    }
 
     // Phase 2: steal_hold_tri (1.35s+ hold triangle to trigger door lockpick / smart-key cloner + 0.6s settle)
     // Never abort mid-hold on a 1-frame S1 in_vehicle roof flicker!
@@ -416,7 +423,7 @@
     let maxMotionAfterHoldTri = 0;
     if (!skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs)) {
       let t = 0;
-      while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (!checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
         const liveStealOv = getLiveStealParams();
         const liveTriHoldSec = (liveStealOv && liveStealOv.triHoldSec !== undefined && Number.isFinite(Number(liveStealOv.triHoldSec)))
           ? Math.max(0.05, Number(liveStealOv.triHoldSec))
@@ -432,7 +439,7 @@
         updateSeatedDebounce(ctx.obs, dt);
       }
       t = 0;
-      while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+      while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
         if (m > maxDoorApproachMotion) maxDoorApproachMotion = m;
@@ -445,6 +452,9 @@
 
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu" };
+    }
+    if (ctx.obs && ctx.obs.s1 === "in_combat") {
+      return { ok: false, reason: "aborted_in_combat", inCombat: true };
     }
 
     // Phase 3: qte_lockpick (active when doorLockpickQTE === true, shadow negative-sample mode when false)

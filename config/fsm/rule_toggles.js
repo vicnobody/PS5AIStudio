@@ -2080,6 +2080,9 @@
     let trailerDetachPrompt = false;
     let explicitWorkPrompt = false;
     let busLiveryOcr = false;
+    // Pit Stop 120 (#978 v113-pit120 E120 c05 giant white `絕緻 D7700` / `OCEAN'S BOOTY` delivery box truck):
+    // Keep v111 ego-geometry gating intact so passing delivery trucks never false-trigger on low sedans!
+    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty/i;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
@@ -2115,6 +2118,8 @@
           explicitWorkPrompt = true;
         }
         if (
+          NON_SELLABLE_HEAVY_RE.test(txt) ||
+          NON_SELLABLE_HEAVY_RE.test(compactTxt) ||
           compactTxt.indexOf("巴士") >= 0 ||
           compactTxt.indexOf("公車") >= 0 ||
           compactTxt.indexOf("客運") >= 0 ||

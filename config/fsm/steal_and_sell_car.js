@@ -1971,6 +1971,71 @@
     // User Game-Mechanic Insight (#494): Pay 'n' Spray shops enter cooldown after buying a car -> rotate branchIndex (0..5) on every verified sale!
     let payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.payNSprayBranchIndex !== undefined ? c.payNSprayBranchIndex : c.branchIndex) || 0)));
     summary.payNSprayBranchIndex = payNSprayBranchIndex;
+    // Pit Stop 120 (#978 v113-pit120):
+    // - `combatVetoLeftSec`: 8s veto on `steal_hold_tri`/`qte_lockpick` with `pos:combat_escape_sprint` when attacked on foot (`s1 === "in_combat"`).
+    // - `postStealWindowLeftSec`: 35s anti-carjack getaway boost window carried into `opt_a_toggle_shield` after stealing a car!
+    let combatVetoLeftSec = 0;
+    let postStealWindowLeftSec = 0;
+
+    function isOnFootCombatAttack(obs) {
+      if (!obs || obs.s1 !== "in_combat") return false;
+      const activeArr = Array.isArray(obs.s1ActiveStates) ? obs.s1ActiveStates : [];
+      if (activeArr.indexOf("is_in_vehicle") >= 0) return false;
+      if (isAlreadyInVehicle(obs) || causalVehicleLatched) return false;
+      return true;
+    }
+
+    function* runCombatEscapeSprint() {
+      let burstSec = 0;
+      while (
+        combatVetoLeftSec > 0 &&
+        burstSec < 14.0 &&
+        ctx.obs &&
+        ctx.obs.s1 !== "in_vehicle" &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        ctx.obs.s1 !== "in_water"
+      ) {
+        const obsC = ctx.obs;
+        if (obsC.s1 === "in_combat" && burstSec < 6.0) {
+          combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
+        }
+        // Slight steer away from blocked side using upperHoodLCR / corridorDepth9 (K6 on_foot clean!)
+        let leftD = 0.60;
+        let rightD = 0.60;
+        if (Array.isArray(obsC.corridorDepth9) && obsC.corridorDepth9.length === 9) {
+          leftD = ((Number(obsC.corridorDepth9[0]) || 0) + (Number(obsC.corridorDepth9[1]) || 0) + (Number(obsC.corridorDepth9[2]) || 0)) / 3.0;
+          rightD = ((Number(obsC.corridorDepth9[6]) || 0) + (Number(obsC.corridorDepth9[7]) || 0) + (Number(obsC.corridorDepth9[8]) || 0)) / 3.0;
+        } else if (Array.isArray(obsC.upperHoodLCR) && obsC.upperHoodLCR.length >= 3) {
+          leftD = Number(obsC.upperHoodLCR[0]) || 0.60;
+          rightD = Number(obsC.upperHoodLCR[2]) || 0.60;
+        }
+        let escLx = 0.25;
+        let escRx = 0.14;
+        if (leftD < rightD - 0.05) {
+          escLx = 0.35;
+          escRx = 0.20;
+        } else if (rightD < leftD - 0.05) {
+          escLx = -0.35;
+          escRx = -0.20;
+        }
+        cycleYielded = true;
+        yield {
+          lx: escLx,
+          ly: -1.0,
+          rx: escRx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: ["cross"],
+          stage: "on_foot",
+          tag: "pos:combat_escape_sprint",
+        };
+        const dtC = stepDt(ctx.obs);
+        combatVetoLeftSec = Math.max(0, combatVetoLeftSec - dtC);
+        burstSec += dtC;
+      }
+    }
 
     while (true) {
       summary.cycles++;
@@ -2116,6 +2181,19 @@
           }
         }
 
+        // Pit Stop 120 (#978 v113-pit120 E120 c04): On-foot melee/attack (`s1 === "in_combat"`) ->
+        // veto `steal_hold_tri` / `lockpick` for 8s and sprint away (`pos:combat_escape_sprint`, `ly: -1.0`, `cross`)!
+        if (!globalShadow && ctx.obs && (isOnFootCombatAttack(ctx.obs) || (combatVetoLeftSec > 0 && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water"))) {
+          if (isOnFootCombatAttack(ctx.obs)) {
+            combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
+            causalVehicleLatched = false;
+          }
+          yield* runCombatEscapeSprint();
+          if (combatVetoLeftSec > 0 || isOnFootCombatAttack(ctx.obs)) {
+            continue;
+          }
+        }
+
         // Fast-forward bypass when already inside a vehicle (solving front-hood/top-down (R) hotwire first if engine is off & ring is active!)
         // OR when Causal Vehicle Latch confirms we are seated inside a vehicle (survives dark-overpass s1="on_foot" flickers!)
         let stoleThisCycle = false;
@@ -2160,6 +2238,7 @@
             summary.stolen = true;
             stoleThisCycle = true;
             causalVehicleLatched = true;
+            postStealWindowLeftSec = 35.0;
           }
         } else if (causalVehicleLatched && ctx.obs.s1 !== "menu") {
           summary.alreadyInVehicle = true;
@@ -3070,6 +3149,12 @@
               const stealRes = yield* safeCall(ctx, "steal_car", stealCallCfg);
               summary.steal = stealRes;
               if (stealRes && stealRes.hotwired) summary.hotwireCount++;
+              if (stealRes && (stealRes.inCombat || stealRes.reason === "aborted_in_combat")) {
+                combatVetoLeftSec = 8.0;
+                causalVehicleLatched = false;
+                yield* runCombatEscapeSprint();
+                break;
+              }
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
                 summary.stolen = true;
                 stoleThisCycle = true;
@@ -3495,6 +3580,9 @@
         let recentPayNSprayArrivalSec = alreadyAtPayNSprayPreMap ? 0 : 999;
         let recentCloseBaySec = 999;
         let closeBayOffsetAttemptsCarry = 0;
+        if (stoleThisCycle) {
+          postStealWindowLeftSec = 35.0;
+        }
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
           if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
             causalVehicleLatched = false;
@@ -3541,6 +3629,7 @@
               exitOnTrapped: true,
               failedIgnitionAttempts: failedIgnitionAttempts,
               hadActiveGps: summary.payNSprayMarked,
+              postStealWindowSec: postStealWindowLeftSec,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
               enableRetryGpsLock: Boolean(wantAutoMark && !globalShadow && waypointAttemptsInVeh < 5),
               initialCleanDriveNoGpsSec: carryCleanDriveNoGpsSec,
@@ -3556,6 +3645,9 @@
           summary.lastDrive = driveRes;
           const sliceElapsedNow = (driveRes && Number(driveRes.elapsed)) ? Number(driveRes.elapsed) : 0;
           sinceLastWaypointSec += sliceElapsedNow;
+          if (postStealWindowLeftSec > 0) {
+            postStealWindowLeftSec = Math.max(0, postStealWindowLeftSec - sliceElapsedNow);
+          }
           if (waypointFailCooldownSec > 0) {
             waypointFailCooldownSec = Math.max(0, waypointFailCooldownSec - sliceElapsedNow);
           }
@@ -3720,14 +3812,19 @@
           if (
             driveRes &&
             (driveRes.reason === "state_changed:on_foot" ||
+              driveRes.reason === "state_changed:in_combat" ||
               driveRes.reason === "survival_recovery:swim_to_shore" ||
               driveRes.reason === "false_in_vehicle_on_foot")
           ) {
-            // #435 Fix a: ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / false_in_vehicle_on_foot!
+            // #435 Fix a + Pit Stop 120 (#978): ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / in_combat!
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            if (driveRes.reason === "state_changed:in_combat" || (ctx.obs && ctx.obs.s1 === "in_combat")) {
+              combatVetoLeftSec = 8.0;
+              yield* runCombatEscapeSprint();
+            }
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
             carryNonVehicleSec = 0;

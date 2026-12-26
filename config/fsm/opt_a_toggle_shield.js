@@ -501,6 +501,12 @@
     let flippedRollPhase1LeftSec = 0;
     let flippedRollPhase2LeftSec = 0;
     let flippedRollPostCheckSec = 0;
+    // Pit Stop 120 (#978 v113-pit120 E120 c04 anti-carjack yankout & rapid in_combat exit):
+    // Track remaining seconds in 35s post-steal getaway guard + on-foot yankout combat timer.
+    let postStealGuardLeftSec = c.postStealWindowSec !== undefined
+      ? Math.max(0, Number(c.postStealWindowSec))
+      : (c.recentlyStolen ? 35.0 : 0.0);
+    let yankedInCombatSec = 0;
     // Pit Stop 81 (#827 E81 c08 89s GPS-less blue Lexus cruise): track clean moving time with gps=0 & !wanted!
     let cleanDriveNoGpsSec = Math.max(0, Number(c.initialCleanDriveNoGpsSec) || 0);
     const retryGpsThresholdSec = (c.retryGpsNoGpsSec !== undefined && Number.isFinite(Number(c.retryGpsNoGpsSec)))
@@ -1105,7 +1111,37 @@
         }
       }
 
+      if (postStealGuardLeftSec > 0) {
+        postStealGuardLeftSec = Math.max(0, postStealGuardLeftSec - dt);
+      }
       if (exitOnStateChange) {
+        // Pit Stop 120 (#978 v113-pit120): If angry owner yanked Jason out of the car into `s1 === "in_combat"`
+        // (`!is_in_vehicle`, `!gpsActiveNow`, `egoCarVisible !== true`), exit driving rapidly (`>= 0.45s`) so
+        // `steal_and_sell_car` immediately runs `8s` `pos:combat_escape_sprint` instead of standing still!
+        const s1ActiveArrC = Array.isArray(obs.s1ActiveStates) ? obs.s1ActiveStates : [];
+        const stillMarkedInVehC = s1ActiveArrC.indexOf("is_in_vehicle") >= 0;
+        const egoVisCombat = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
+        if (obs.s1 === "in_combat" && !stillMarkedInVehC && !gpsActiveNow && !egoVisCombat) {
+          yankedInCombatSec += dt;
+          if ((yankedInCombatSec + 1e-6) >= 0.45) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            return {
+              ok: true,
+              reason: "state_changed:in_combat",
+              s1: "in_combat",
+              yankedIntoCombat: true,
+              needsHotwire: false,
+              causalVehicleLatched: false,
+              vehicleConfirmedDriven: false,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+        } else {
+          yankedInCombatSec = 0;
+        }
+
         // v108-addendum (#945 + Stage-5.6.4b `obs.route.destOnCooldown`): If targeted `[spray]` icon shows the `🕒` cooldown clock
         // badge continuously for >= 1.2s while seated & not wanted, exit cleanly so `steal_and_sell_car` rotates to the NEXT open branch!
         const destCooldownNow = Boolean(
@@ -3769,6 +3805,41 @@
         }
       }
 
+      // Pit Stop 120 (#978 v113-pit120 E120 c04 Anti-Carjack Urgent Getaway):
+      // Within 35s of car steal, if angry owner yells (`obs.audio.npcYell >= 0.45`) while car is slow (`egoSpeed < 0.25`),
+      // gun urgent getaway throttle (`r2 >= 0.65` when forward open / `l2 >= 0.85` when pinned) so owner can't rip door open!
+      if (
+        inDrivingContext &&
+        !k3EngineOff &&
+        !isActiveRollRockNow &&
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        postStealGuardLeftSec > 0 &&
+        (!egoInfo.hasEgoField || egoInfo.egoSpeed < 0.25)
+      ) {
+        const audioCarjack = (C && typeof C.readAudioEvents === "function") ? C.readAudioEvents(obs) : null;
+        if (audioCarjack && audioCarjack.npcYell >= 0.45) {
+          const leadCj = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
+          const pinnedForCarjack = Boolean(
+            uC < 0.34 ||
+            (leadCj && leadCj.present === true && Math.abs(Number(leadCj.cx) || 0.0) <= 0.52 && Number(leadCj.dist !== undefined ? leadCj.dist : 1.0) < 0.22)
+          );
+          if (pinnedForCarjack) {
+            act.l2 = Math.max(Number(act.l2) || 0, 0.85);
+            act.r2 = 0.0;
+            act.lx = C.computeAwayFromCloserHoodSteer(uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1);
+            activeTag = makeTag("anti_carjack_rev", toggles, true);
+            emergencyShieldActive = true;
+          } else {
+            act.r2 = Math.max(Number(act.r2) || 0, 0.65);
+            act.l2 = 0.0;
+            if (!activeTag || activeTag.indexOf("corridor_sf_drive") >= 0 || activeTag.indexOf("proactive_depth_avoid") >= 0) {
+              activeTag = makeTag("anti_carjack_getaway", toggles, true);
+            }
+          }
+        }
+      }
+
       // Rule F: blockVehicleBailout & strict driving action-space lock
       // Pit Stop 59 (#724 Fix #2): Enforce strict `r2` vs `l2` mutual exclusion in driving SF so we NEVER
       // lock the vehicle dead by pressing gas (`r2=0.28`) and brake (`l2=0.25`) simultaneously!
@@ -3787,7 +3858,8 @@
             activeTag.indexOf("corridor_sf_drive") < 0 &&
             activeTag.indexOf("final_garage_homing") < 0 &&
             activeTag.indexOf("proactive_depth_avoid") < 0 &&
-            activeTag.indexOf("gps_uturn_turn") < 0
+            activeTag.indexOf("gps_uturn_turn") < 0 &&
+            activeTag.indexOf("anti_carjack_getaway") < 0
           ) {
             C.resetSteeringDynamics(steerDynState);
           }
@@ -3795,6 +3867,7 @@
           // (`corridor_sf_drive`, `proactive_depth_avoid`, `gps_uturn_turn`, etc.) so `L2` NEVER engages Reverse Gear!
           const isIntentionalReverseTag = Boolean(
             activeTag.indexOf("ego_stuck_rev") >= 0 ||
+            activeTag.indexOf("anti_carjack_rev") >= 0 ||
             activeTag.indexOf("courtyard_bay_realign") >= 0 ||
             activeTag.indexOf("courtyard_bay_offset_realign") >= 0 ||
             activeTag.indexOf("bumper_unstuck") >= 0 ||

@@ -5395,13 +5395,13 @@ test("Pit Stop 1 Fixes: (a) lock_and_approach anti-statue & seated-in-car R2/L2 
   }
   assert.equal(sawSwitchSeat, false, "driverSeatConfirmed (drove car with R2/L2 -> motion>=2.0) MUST suppress switch_seat false positives like smartphone 離開 ◯");
 
-  // (d) s1="in_combat" / "indoors" on foot MUST enter Stage 1 search/approach, NEVER sit idle in mission_continuous_idle!
-  for (const s1Case of ["in_combat", "indoors"]) {
+  // (d) s1="in_combat" / "indoors" on foot MUST act immediately (in_combat -> pos:combat_escape_sprint [v113 #978]; indoors -> pos:lock_acquire_target), NEVER sit idle in mission_continuous_idle!
+  for (const [s1Case, expectTag] of [["in_combat", "pos:combat_escape_sprint"], ["indoors", "pos:lock_acquire_target"]]) {
     const hostSt = createHost();
     hostSt.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
     const step = hostSt.tick(makeObs({ dt: 0.10, s1: s1Case, motion: 0.2 }));
     assert.notEqual(step.action.tag, "mission_continuous_idle", `s1=${s1Case} must NOT fall into mission_continuous_idle`);
-    assert.equal(step.action.tag, "pos:lock_acquire_target", `s1=${s1Case} should enter lock_and_approach_target`);
+    assert.equal(step.action.tag, expectTag, `s1=${s1Case} should emit ${expectTag}`);
   }
 
   // (e) Anti-Idle-Cutscene Freeze (#417 2a): paynspray_bay_settle bounded to <=4.0s, then fires K6-clean cutscene_wake_pulse!
@@ -14077,6 +14077,115 @@ test("Pit Stop 119 (#974 v112-pit119 — 2/2 Repeated Dead-Stopped In-Cab lockpi
   assert.equal(sawRollPos && sawRollNeg, true, "must run both +1.0 and -1.0 roll-rock phases");
   assert.equal(sawTri, true, "must exit via pos:abandon_stubborn_car_tri if still dead-stopped");
   assert.ok(lpRes && lpRes.flippedCarAbandoned === true, `expected flippedCarAbandoned exit, got ${JSON.stringify(lpRes)}`);
+});
+
+test("Pit Stop 120 (#978 v113-pit120 — 1/3 Anti-Carjack Urgent Getaway Within 35s of Steal): within 35s post-steal, obs.audio.npcYell>=0.45 & egoSpeed<0.25 boosts urgent getaway r2>=0.65 (forward open) or l2>=0.85 reverse (forward pinned), and stops after 35s expires (0 K6 masks)!", () => {
+  // (a) Forward open (`uC=0.72`, `postStealWindowSec=35.0`, `npcYell=0.50`, `egoSpeed=0.18`): r2 >= 0.65, l2 = 0!
+  const hOpen = createHost({ matcher: () => 0.0 });
+  hOpen.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true, postStealWindowSec: 35.0 });
+  const rOpen = hOpen.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 2.5,
+    upperHoodLCR: [0.75, 0.72, 0.78],
+    corridorDepth9: [0.75, 0.75, 0.75, 0.72, 0.72, 0.72, 0.78, 0.78, 0.78],
+    corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70, 0.60],
+    audio: { active: true, npcYell: 0.50 },
+  }));
+  assert.equal(rOpen.flags.lastMaskedInputs.length, 0);
+  assert.ok(rOpen.action.r2 >= 0.65 - 1e-6 && rOpen.action.l2 === 0, `post-steal npcYell>=0.45 open front must gun getaway r2>=0.65, got r2=${rOpen.action.r2} l2=${rOpen.action.l2}`);
+
+  // (b) Forward pinned (`uC=0.24`, `postStealWindowSec=35.0`, `npcYell=0.52`, `egoSpeed=0.05`): urgent full reverse l2 >= 0.85, r2 = 0!
+  const hPin = createHost({ matcher: () => 0.0 });
+  hPin.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true, postStealWindowSec: 35.0 });
+  const rPin = hPin.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.05, motion: 0.4,
+    upperHoodLCR: [0.30, 0.24, 0.80],
+    corridorDepth9: [0.30, 0.30, 0.30, 0.24, 0.24, 0.30, 0.75, 0.80, 0.80],
+    corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+    audio: { active: true, npcYell: 0.52 },
+  }));
+  assert.equal(rPin.flags.lastMaskedInputs.length, 0);
+  assert.ok(rPin.action.l2 >= 0.85 - 1e-6 && rPin.action.r2 === 0, `post-steal npcYell>=0.45 pinned front must reverse l2>=0.85, got r2=${rPin.action.r2} l2=${rPin.action.l2}`);
+
+  // (c) Outside 35s window (`postStealWindowSec=0`): calm cruise (`r2 <= 0.44`) at `npcYell=0.50, egoSpeed=0.18`!
+  const hLate = createHost({ matcher: () => 0.0 });
+  hLate.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true, postStealWindowSec: 0 });
+  const rLate = hLate.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 3.0,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.85, 0.90, 0.85, 0.80, 0.75, 0.70],
+    audio: { active: true, npcYell: 0.50 },
+  }));
+  assert.ok(rLate.action.r2 <= 0.44 + 1e-6, `after 35s window expires, npcYell=0.50 must stay calmed r2<=0.44, got ${rLate.action.r2}`);
+});
+
+test("Pit Stop 120 (#978 v113-pit120 — 2/3 On-Foot in_combat Veto & 8s pos:combat_escape_sprint): (a) in_combat on foot vetoes steal_hold_tri/lockpick for 8s and emits pos:combat_escape_sprint (ly=-1.0, cross, steer away from blocked side, 0 K6 masks), (b) mid-theft steal_car aborts immediately on in_combat, (c) yanked out of car into in_combat exits opt_a_toggle_shield in <=0.6s!", () => {
+  // (a) steal_and_sell_car on s1="in_combat" (then returns to "on_foot" at tick 5) MUST sprint away 8s without ever pressing triangle/lockpick!
+  const hCm = createHost({ matcher: () => 0.0 });
+  hCm.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true });
+  let sprintTicks = 0;
+  let sawForbiddenSteal = false;
+  let sawSteerRightAwayFromLeftBlock = false;
+  for (let i = 0; i < 82; i++) {
+    const step = hCm.tick(makeObs({
+      dt: 0.10,
+      s1: i < 5 ? "in_combat" : "on_foot",
+      motion: 1.2,
+      upperHoodLCR: [0.22, 0.80, 0.88], // left side blocked -> must steer gently right (+lx)!
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:combat_escape_sprint") {
+      sprintTicks++;
+      assert.equal(step.action.ly, -1.0, "combat_escape_sprint must sprint forward (ly=-1.0 on PS5)");
+      assert.ok(Array.from(step.action.buttons || []).indexOf("cross") >= 0, "combat_escape_sprint must hold cross");
+      if (step.action.lx > 0.15) sawSteerRightAwayFromLeftBlock = true;
+    }
+    if (step.action.tag === "steal_hold_tri" || step.action.tag === "pos:lockpick_sweep" || step.action.tag === "pos:lockpick_wait_ring") {
+      sawForbiddenSteal = true;
+    }
+  }
+  assert.ok(sprintTicks >= 75, `must sprint away ~8.0s (>=75 ticks @ 10Hz) before stealing again, got ${sprintTicks}`);
+  assert.equal(sawForbiddenSteal, false, "MUST veto steal_hold_tri & lockpick during 8s combat escape!");
+  assert.equal(sawSteerRightAwayFromLeftBlock, true, "must steer away from left blocked side");
+
+  // (b) Mid-theft steal_car immediately aborts on s1="in_combat"!
+  const hSt = createHost({ matcher: () => 0.0 });
+  hSt.start("steal_car", { skipWake: true, assumeAtDoor: true });
+  let stRes = null;
+  for (let i = 0; i < 10; i++) {
+    const step = hSt.tick(makeObs({ dt: 0.10, s1: i >= 2 ? "in_combat" : "on_foot", motion: 0.5 }));
+    if (step.done) { stRes = step.result; break; }
+  }
+  assert.ok(stRes && stRes.reason === "aborted_in_combat" && stRes.inCombat === true, `steal_car must abort immediately on in_combat, got ${JSON.stringify(stRes)}`);
+
+  // (c) Yanked out of car mid-drive (`s1="in_combat"`, `!is_in_vehicle`, `gps=0`, `egoCarVisible=false`) exits opt_a_toggle_shield in <=0.6s!
+  const hYk = createHost({ matcher: () => 0.0 });
+  hYk.start("opt_a_toggle_shield", { durationSec: 8.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let ykRes = null;
+  let ykTick = -1;
+  for (let i = 0; i < 15; i++) {
+    const step = hYk.tick(makeObs({ dt: 0.10, s1: "in_combat", minimapGpsConf: 0.0, traffic: { egoCarVisible: false } }));
+    if (step.done) { ykRes = step.result; ykTick = i; break; }
+  }
+  assert.ok(ykRes && ykRes.reason === "state_changed:in_combat" && ykTick <= 6, `yanked into in_combat must exit driving in <=0.6s, got tick=${ykTick} res=${JSON.stringify(ykRes)}`);
+});
+
+test("Pit Stop 120 (#978 v113-pit120 — 3/3 Box-Truck Early Bailout 絕緻 D7700 / OCEAN'S BOOTY With v111 Ego-Geometry Gating): towering D7700 / OCEAN'S BOOTY box truck (egoTallBoxy=true, egoTopY=0.35) bails immediately, while low sedan (egoTallBoxy=false, egoTopY=0.54) passing an OCEAN'S BOOTY truck NEVER false-bails (0 K6 masks)!", () => {
+  const hostTr = createHost();
+  const C = hostTr.sandbox.__FSM_DRIVING_CORE__;
+  for (const sample of [["絕緻 D7700"], ["OCEAN'S BOOTY", "DELIVERY"], ["D7700"]]) {
+    const tallTruck = C.inspectEgoVehicleClass({
+      v3LiveOCRSample: sample,
+      traffic: { egoVehicle: { egoTallBoxy: true, egoTopY: 0.35, egoRedFrac: 0.01, egoOwnRedSuvRisk: false } },
+    });
+    assert.equal(tallTruck.unsellableCommercial, true, `towering box truck ${JSON.stringify(sample)} MUST trigger early bailout`);
+
+    const lowSedanPassing = C.inspectEgoVehicleClass({
+      v3LiveOCRSample: sample,
+      traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.54, egoRedFrac: 0.02, egoOwnRedSuvRisk: false } },
+    });
+    assert.equal(lowSedanPassing.unsellableCommercial, false, `low sedan passing ${JSON.stringify(sample)} truck MUST NOT false-bail!`);
+  }
 });
 
 // ---------------------------------------------------------------------------
