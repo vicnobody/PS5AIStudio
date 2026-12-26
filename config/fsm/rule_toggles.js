@@ -1502,13 +1502,14 @@
   }
 
   /**
-   * Pit Stop 88 (#856 v89-pit88 — Pay 'n' Spray Shop Menu & Rejection OCR Detector):
-   * Detects Pay 'n' Spray garage shop overlay (`出售`/`賣出`/`噴漆`/`修復`/`改裝`/`sell`/`respray`/`repair`)
-   * even when the 3D car stays on screen (`s1 === "in_vehicle"` / `"indoors"`), AND detects vehicle-too-big /
-   * rejected banners (`無法`/`過大`/`太大`/`不接受`/`too big`/`cannot`), while strictly ignoring Pause/Map text!
+   * Pit Stop 88 (#856 v89-pit88) + Pit Stop 89 (#861 v90-pit89 — Stage-5.6 Event-Gated ROI OCR!):
+   * Detects Pay 'n' Spray garage shop overlay (`出售`/`賣出`/`噴漆`/`修復`/`改裝`/`確認`/`sell`/`respray`/`repair`)
+   * even when the 3D car stays on screen (`s1 === "in_vehicle"` / `"indoors"`), AND detects exact GTA VI unsellable
+   * vehicle toast (`「給點顏色噴漆店無法替此載具提供服務。」` / `無法替此載具` / `提供服務` / `無法` / `不能` / `過大` / `太大` / `too big`),
+   * while strictly ignoring Pause/Map/Save text (`儲存遊戲`/`載入遊戲`/`移除目的地`/`繼續遊戲`)!
    */
   function detectPayNSprayShopOcr(obs) {
-    const empty = { shopOpen: false, rejected: false, sellVisible: false, text: "" };
+    const empty = { shopOpen: false, rejected: false, explicitRejection: false, sellVisible: false, text: "" };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     const parts = [];
@@ -1520,20 +1521,33 @@
     if (parts.length === 0) return empty;
     const raw = parts.join(" ");
     const low = raw.toLowerCase();
-    // Never confuse Pause/Save/Load menu OCR with Pay 'n' Spray shop UI!
-    if (raw.indexOf("儲存遊戲") >= 0 || raw.indexOf("載入遊戲") >= 0 || raw.indexOf("移除目的地") >= 0) {
+    // Never confuse Pause/Save/Load/Map menu OCR with Pay 'n' Spray shop UI!
+    if (
+      raw.indexOf("儲存遊戲") >= 0 ||
+      raw.indexOf("載入遊戲") >= 0 ||
+      raw.indexOf("移除目的地") >= 0 ||
+      raw.indexOf("繼續遊戲") >= 0
+    ) {
       return empty;
     }
-    const rejected = Boolean(
-      raw.indexOf("無法") >= 0 ||
-      raw.indexOf("過大") >= 0 ||
-      raw.indexOf("太大") >= 0 ||
-      raw.indexOf("不接受") >= 0 ||
+    const explicitRejection = Boolean(
+      raw.indexOf("無法替此載具提供服務") >= 0 ||
+      raw.indexOf("無法替此載具") >= 0 ||
+      raw.indexOf("提供服務") >= 0 ||
       raw.indexOf("無法出售") >= 0 ||
       raw.indexOf("無法改裝") >= 0 ||
+      raw.indexOf("載具過大") >= 0 ||
       low.indexOf("too big") >= 0 ||
       low.indexOf("not accepted") >= 0 ||
-      low.indexOf("cannot sell") >= 0
+      low.indexOf("cannot sell") >= 0 ||
+      low.indexOf("cannot service") >= 0
+    );
+    const rejected = explicitRejection || Boolean(
+      raw.indexOf("無法") >= 0 ||
+      raw.indexOf("不能") >= 0 ||
+      raw.indexOf("過大") >= 0 ||
+      raw.indexOf("太大") >= 0 ||
+      raw.indexOf("不接受") >= 0
     );
     const sellVisible = Boolean(
       raw.indexOf("出售") >= 0 ||
@@ -1547,10 +1561,19 @@
       raw.indexOf("噴漆") >= 0 ||
       raw.indexOf("修復載具") >= 0 ||
       raw.indexOf("修復") >= 0 ||
+      raw.indexOf("改裝") >= 0 ||
+      raw.indexOf("確認") >= 0 ||
       low.indexOf("respray") >= 0 ||
-      low.indexOf("repair vehicle") >= 0
+      low.indexOf("repair vehicle") >= 0 ||
+      low.indexOf("sell") >= 0
     );
-    return { shopOpen: shopOpen, rejected: rejected, sellVisible: sellVisible, text: raw };
+    return {
+      shopOpen: shopOpen,
+      rejected: rejected,
+      explicitRejection: explicitRejection,
+      sellVisible: sellVisible,
+      text: raw,
+    };
   }
 
   /**

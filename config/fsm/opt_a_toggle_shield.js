@@ -979,7 +979,10 @@
           (typeof S_wantedCheck.isWantedForMapGuard === "function" && S_wantedCheck.isWantedForMapGuard(obs, ctx))
         )
       );
-      if (gpsConfRetry >= 0.25 || gpsActiveNow) {
+      // Pit Stop 89 (#861 Fix 2): Suppress `retry_gps_lock` for 18s right after arriving at Pay 'n' Spray (`destDistNorm <= 0.65`)
+      // so we finish rolling into the bay or reading the rejection toast without re-opening the map right outside the door!
+      const recentDestArrivalSuppressMap = Boolean(sinceDestInMinimapSec <= 18.0 && lastDestDistNorm <= 0.65);
+      if (gpsConfRetry >= 0.25 || gpsActiveNow || recentDestArrivalSuppressMap) {
         cleanDriveNoGpsSec = 0;
       } else if (isEffectivelyInVehicle && hasMmRetryGps && mmRetryGps >= 4.0 && gpsConfRetry < 0.12 && !wantedRetryNow) {
         cleanDriveNoGpsSec += dt;
@@ -992,6 +995,8 @@
             vehicleConfirmedDriven: vehicleConfirmedDriven,
             nonVehicleSec: nonVehicleSec,
             cleanDriveNoGpsSec: cleanDriveNoGpsSec,
+            sinceDestInMinimapSec: sinceDestInMinimapSec,
+            lastDestDistNorm: lastDestDistNorm,
             sliceMovedPhysically: sliceMovedPhysically,
             sliceMaxHoodDrift: sliceMaxHoodDrift,
             sliceLowMotionSec: sliceLowMotionSec,
@@ -1007,32 +1012,38 @@
       }
 
       if (exitOnStateChange) {
-        // Pit Stop 88 (#856 v89-pit88 — Pay 'n' Spray Shop Menu OCR / Rejection Handoff):
-        // Even if the 3D car remains visible inside the garage (`s1 === "in_vehicle"` / `"indoors"`),
-        // detect shop overlay (`出售`/`噴漆`/`修復`) or rejection (`無法`/`過大`) within 15s of `destInMinimap`!
-        const shopOcrNow = (sinceDestInMinimapSec <= 15.0 && C && typeof C.detectPayNSprayShopOcr === "function")
+        // Pit Stop 88 (#856) + Pit Stop 89 (#861 Stage-5.6 Event-Gated ROI OCR!):
+        // 1) Explicit Pay 'n' Spray rejection toast (`「給點顏色噴漆店無法替此載具提供服務。」` / `無法替此載具` / `提供服務` / `載具過大`)
+        //    fires UNCONDITIONALLY even if `sinceDestInMinimapSec > 15s` (e.g. Epoch started at 48ft and GPS auto-cleared!).
+        // 2) Generic rejection (`無法`/`不能`/`過大`) & shop overlay (`出售`/`噴漆`/`修復`/`確認`) fire within `25s` of `destInMinimap`!
+        const shopOcrRaw = (C && typeof C.detectPayNSprayShopOcr === "function")
           ? C.detectPayNSprayShopOcr(obs)
           : null;
-        if (shopOcrNow && shopOcrNow.rejected) {
+        const nearPayNSprayOcr = sinceDestInMinimapSec <= 25.0;
+        if (shopOcrRaw && (shopOcrRaw.explicitRejection || (nearPayNSprayOcr && shopOcrRaw.rejected))) {
           return {
             ok: true,
             reason: "paynspray_vehicle_rejected",
             s1: obs.s1,
             vehicleRejected: true,
             nearPayNSprayDest: true,
+            sinceDestInMinimapSec: sinceDestInMinimapSec,
+            lastDestDistNorm: lastDestDistNorm,
             needsHotwire: false,
             causalVehicleLatched: causalVehicleLatched,
             interventions: interventions,
             elapsed: elapsed,
           };
         }
-        if (shopOcrNow && shopOcrNow.shopOpen) {
+        if (shopOcrRaw && nearPayNSprayOcr && shopOcrRaw.shopOpen) {
           return {
             ok: true,
             reason: "state_changed:menu",
             s1: "menu",
             shopOverlayDetected: true,
             nearPayNSprayDest: true,
+            sinceDestInMinimapSec: sinceDestInMinimapSec,
+            lastDestDistNorm: lastDestDistNorm,
             needsHotwire: false,
             causalVehicleLatched: causalVehicleLatched,
             interventions: interventions,
@@ -3131,6 +3142,8 @@
       vehicleConfirmedDriven: vehicleConfirmedDriven,
       nonVehicleSec: nonVehicleSec,
       cleanDriveNoGpsSec: cleanDriveNoGpsSec,
+      sinceDestInMinimapSec: sinceDestInMinimapSec,
+      lastDestDistNorm: lastDestDistNorm,
       sliceMovedPhysically: sliceMovedPhysically,
       sliceMaxHoodDrift: sliceMaxHoodDrift,
       sliceLowMotionSec: sliceLowMotionSec,

@@ -11996,6 +11996,96 @@ test("Pit Stop 88 (v89-pit88 — 2/2 48ft Bay-Corner Utility Pole Nudge): comput
   assert.ok(aPole.lx >= -0.45, `corner pole nudge must stay gentle & aimed into bay, got lx=${aPole.lx}`);
 });
 
+test("Pit Stop 89 (v90-pit89 — 1/2 Stage-5.6 Exact GTA VI Unsellable-Vehicle Toast Bailout): exact E89 toast '給點顏色噴漆店無法替此載具提供服務。' triggers even without recent destInMinimap -> reverses 1.5s (l2=0.72) + K6-clean △ exit + 3.0s street walkaway (pos:paynspray_rejected_walkaway, 0 K6 masks)!", () => {
+  const hostToast = createHost({ matcher: () => 0.0 });
+  hostToast.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: false,
+    drive: { durationSec: 8.0 },
+  });
+  let revTicks = 0;
+  let sawTriExit = false;
+  let walkTicks = 0;
+  for (let i = 0; i < 85; i++) {
+    const step = hostToast.tick(makeObs({
+      dt: 0.10,
+      s1: i < 20 ? "in_vehicle" : "on_foot",
+      engineRunning: i < 20,
+      motion: 1.5,
+      minimapDiff: 1.0,
+      minimapGpsConf: 0.0,
+      // Exact E89 c01 GTA VI toast text with NO active destInMinimap (GPS already auto-cleared at <48ft!):
+      v3LiveOCRSample: i >= 2 && i < 12 ? ["給點顏色噴漆店無法替此載具提供服務。"] : [],
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.80, 0.78, 0.75, 0.72],
+      corridorRoad9:  [0.80, 0.75, 0.60, 0.20, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:paynspray_rejected_rev") {
+      assert.equal(step.action.l2, 0.72);
+      revTicks++;
+    }
+    if (step.action.tag === "pos:paynspray_rejected_exit" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) {
+      sawTriExit = true;
+    }
+    if (step.action.tag === "pos:paynspray_rejected_walkaway") {
+      assert.equal(step.action.ly, -1.0);
+      assert.ok(step.action.lx < 0, `road on left must steer left off forecourt, got lx=${step.action.lx}`);
+      walkTicks++;
+    }
+  }
+  assert.ok(revTicks >= 14, `expected ~1.5s reverse off forecourt, got ${revTicks} ticks`);
+  assert.equal(sawTriExit, true, "must tap K6-clean △ to exit rejected box truck/bulldozer!");
+  assert.ok(walkTicks >= 28, `expected ~3.0s walkaway so we never re-board rejected truck, got ${walkTicks} ticks`);
+});
+
+test("Pit Stop 89 (v90-pit89 — 2/2 Suppress Map Re-Open Within 18s of <48ft Arrival + Shop-Overlay Cutscene Wait): (a) arriving at destDistNorm=0.45 then losing GPS does NOT trigger set_paynspray_waypoint within 18s, (b) shop-overlay sell waits cleanly through in_vehicle -> on_foot exit cutscene without pressing ○!", () => {
+  // (a) Arrival at destDistNorm=0.45 -> GPS clears -> must NOT open map within 18s!
+  const hostNoMap = createHost({ matcher: () => 0.0 });
+  let wpCallsNear = 0;
+  hostNoMap.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    wpCallsNear++;
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp_near_door" };
+    return { ok: true, reason: "waypoint_set" };
+  });
+  hostNoMap.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: true,
+    maxDriveSlices: 2,
+    drive: { durationSec: 8.0 },
+  });
+  for (let i = 0; i < 120; i++) {
+    const step = hostNoMap.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, egoSpeed: 0.15, minimapDiff: 4.5,
+      minimapGpsConf: i < 5 ? 0.90 : 0.0, // GPS auto-cleared at <48ft!
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.80, 0.78, 0.75, 0.72],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      route: { active: i < 5, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: i < 5, destBearing: 0.0, destDistNorm: i < 5 ? 0.45 : 1.0 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(wpCallsNear, 0, `MUST NOT re-open set_paynspray_waypoint map within 18s of arriving <48ft! got wpCalls=${wpCallsNear}`);
+
+  // (b) Shop overlay ("出售載具" -> "確認") closes while s1 stays 'in_vehicle' for 1.5s before spawning 'on_foot' -> captures car_sold!
+  const hostCut = createHost({ matcher: () => 0.0 });
+  hostCut.start("sell_car_menu", { allowShopOverlayInVehicle: true, sellMenuDownSteps: 1, sellMenuTimeoutSec: 12.0 });
+  let cutRes = null;
+  for (let i = 0; i < 60; i++) {
+    const ocrLine = i < 12 ? ["修復載具", "出售載具 $850"] : (i < 22 ? ["確認出售"] : []);
+    const s1Now = i >= 36 ? "on_foot" : "in_vehicle"; // stays 'in_vehicle' for 1.4s post-confirm cutscene!
+    const step = hostCut.tick(makeObs({
+      dt: 0.10, s1: s1Now, minimapGpsConf: 0.0, v3LiveOCRSample: ocrLine,
+    }));
+    if (step.done) { cutRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.equal(Array.from(step.action.buttons || []).indexOf("circle"), -1, "MUST NEVER press ○ during Pay 'n' Spray sell flow!");
+  }
+  assert.ok(cutRes && cutRes.sold === true && cutRes.reason === "car_sold", `sell_car_menu must wait through in_vehicle exit cutscene to capture car_sold, got ${JSON.stringify(cutRes)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

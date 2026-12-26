@@ -253,11 +253,18 @@
       }
     }
 
-    // Pay 'n' Spray sell fade-out guard: if menu exited into cutscene/loading right after confirming Sell,
-    // wait up to 5.0s neutral for spawn outside garage (`s1 === "on_foot"`) so `sold: true` is reliably captured!
-    if (confirms > 0 && (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading")) {
+    // Pay 'n' Spray sell fade-out guard: if menu exited into cutscene/loading (or in-garage vehicle animation
+    // right after shop overlay closed with GPS cleared!), wait up to 5.0s neutral for spawn outside garage (`s1 === "on_foot"`)
+    // so `sold: true` is reliably captured WITHOUT ever pressing ○ or skipping the cutscene!
+    const needSellFadeWait = () => {
+      if (!ctx.obs || isPauseOrMapUiVisible(ctx)) return false;
+      if (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading") return true;
+      if (allowShopOverlay && ctx.obs.s1 !== "on_foot" && !(Number(ctx.obs.minimapGpsConf) >= 0.45)) return true;
+      return false;
+    };
+    if (confirms > 0 && needSellFadeWait()) {
       let postFadeSec = 0;
-      while (postFadeSec < 5.0 && elapsed < timeoutSec && (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading")) {
+      while (postFadeSec < 5.0 && elapsed < timeoutSec && needSellFadeWait()) {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         postFadeSec += dt;
@@ -3076,7 +3083,13 @@
             (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.22 && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water")
           )
         );
-        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
+        const alreadyAtPayNSprayPreMap = Boolean(
+          ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
+          ctx.obs.route.destInMinimap === true &&
+          Number.isFinite(Number(ctx.obs.route.destDistNorm)) &&
+          Number(ctx.obs.route.destDistNorm) <= 0.65
+        );
+        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !alreadyAtPayNSprayPreMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
           const skipMapGpsConf = c.gpsAlreadyActiveConf !== undefined ? o.gpsAlreadyActiveConf : 0.18;
           const alreadyHasRouteNow = Boolean(
             hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
@@ -3120,6 +3133,7 @@
         let noGpsSlicesInVeh = 0;
         let noGpsReversesInVeh = 0;
         let shopOverlayFromDrive = false;
+        let recentPayNSprayArrivalSec = alreadyAtPayNSprayPreMap ? 0 : 999;
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
           if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
             causalVehicleLatched = false;
@@ -3187,9 +3201,10 @@
           }
 
           if (driveRes && driveRes.reason === "paynspray_vehicle_rejected") {
-            // Pit Stop 88 (#856): Box truck / oversized vehicle rejected by Pay 'n' Spray -> reverse out cleanly & exit to grab a sedan!
+            // Pit Stop 88 (#856) + Pit Stop 89 (#861 Stage-5.6 `「無法替此載具提供服務」` box truck / bulldozer bailout!):
+            // Reverse 1.5s (`l2=0.72`) -> tap K6-clean `△` -> settle 0.5s -> walk 3.0s away onto street to grab a sedan/SUV!
             let rjRev = 0;
-            while (rjRev < 1.8 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            while (rjRev < 1.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
               cycleYielded = true;
               yield { lx: 0.45, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.72, buttons: [], stage: "driving", tag: "pos:paynspray_rejected_rev" };
               rjRev += stepDt(ctx.obs);
@@ -3200,11 +3215,34 @@
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:paynspray_rejected_exit" };
               rjTri += stepDt(ctx.obs);
             }
+            let rjWait = 0;
+            while (rjWait < 0.50 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:paynspray_rejected_exit" };
+              rjWait += stepDt(ctx.obs);
+            }
+            let rjWalk = 0;
+            while (rjWalk < 3.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              const r9Rj = Array.isArray(ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length === 9 ? ctx.obs.corridorRoad9 : null;
+              let walkLxRj = 0.45;
+              if (r9Rj) {
+                const lR = Math.max(Number(r9Rj[0]) || 0, Number(r9Rj[1]) || 0, Number(r9Rj[2]) || 0);
+                const rR = Math.max(Number(r9Rj[6]) || 0, Number(r9Rj[7]) || 0, Number(r9Rj[8]) || 0);
+                if (Math.abs(lR - rR) >= 0.15) walkLxRj = lR > rR ? -0.55 : 0.55;
+              }
+              cycleYielded = true;
+              yield {
+                lx: walkLxRj, ly: -1.0, rx: walkLxRj * 0.55, ry: 0, r2: 0, l2: 0,
+                buttons: ["cross"], stage: "on_foot", tag: "pos:paynspray_rejected_walkaway",
+              };
+              rjWalk += stepDt(ctx.obs);
+            }
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             summary.payNSprayMarked = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            recentPayNSprayArrivalSec = 999;
             break;
           }
 
@@ -3296,6 +3334,25 @@
           carryCleanDriveNoGpsSec = (driveRes && Number.isFinite(Number(driveRes.cleanDriveNoGpsSec)))
             ? Math.max(0, Number(driveRes.cleanDriveNoGpsSec))
             : 0;
+          // Pit Stop 89 (#861 Fix 2): Track Pay 'n' Spray arrival (< 48ft / destDistNorm <= 0.65) and suppress
+          // re-opening the Map for 18s right in front of the garage door!
+          const sliceSinceDest = (driveRes && Number.isFinite(Number(driveRes.sinceDestInMinimapSec)))
+            ? Number(driveRes.sinceDestInMinimapSec)
+            : 999;
+          const sliceLastDestDist = (driveRes && Number.isFinite(Number(driveRes.lastDestDistNorm)))
+            ? Number(driveRes.lastDestDistNorm)
+            : 1.0;
+          const liveDestCloseNow = Boolean(
+            ctx.obs && ctx.obs.route && ctx.obs.route.destInMinimap === true &&
+            Number.isFinite(Number(ctx.obs.route.destDistNorm)) && Number(ctx.obs.route.destDistNorm) <= 0.65
+          );
+          if (liveDestCloseNow) {
+            recentPayNSprayArrivalSec = 0;
+          } else if (sliceSinceDest <= 18.0 && sliceLastDestDist <= 0.65) {
+            recentPayNSprayArrivalSec = sliceSinceDest;
+          } else {
+            recentPayNSprayArrivalSec = Math.min(999, recentPayNSprayArrivalSec + sliceElapsedNow);
+          }
 
           // Post-Ignition / Missing-GPS Pay 'n' Spray Re-Lock (Epoch 4 + Pit Stop 20 #537 + Pit Stop 81 #827):
           // Whenever clean driving (`egoCarVisible && minimapDiff >= 4.0`) runs >= 22s with `minimapGpsConf < 0.12`
@@ -3353,6 +3410,7 @@
             wantAutoMark &&
             !globalShadow &&
             !wantedMidDrive &&
+            recentPayNSprayArrivalSec >= 18.0 &&
             isSliceOrRetryGps &&
             (Number(driveRes.elapsed) >= 7.5 || isRetryGpsExit) &&
             needNoGpsRelock &&
