@@ -2122,9 +2122,9 @@
     let trailerDetachPrompt = false;
     let explicitWorkPrompt = false;
     let busLiveryOcr = false;
-    // Pit Stop 120 (#978 v113) + Pit Stop 131 (#1014 v121-pit131 E131 c01..c04 `麥霸子 猛騾` Maibatsu Mule box truck):
-    // Keep v111 ego-geometry gating intact so passing delivery trucks/Mules never false-trigger on low sedans!
-    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule/i;
+    // Pit Stop 120 (#978 v113) + Pit Stop 131 (#1014 v121 `麥霸子 猛騾`) + Pit Stop 134 (#1021 v122 `冒險家 過境者` van):
+    // Keep v111 ego-geometry gating intact so passing delivery trucks/Mules/vans never false-trigger on low sedans!
+    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者/i;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
@@ -2348,7 +2348,7 @@
     const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && (hasDetailBody || lines.length >= 4)));
     // Pit Stop 92 (#876) + Pit Stop 94 (#883): Any explicit negative/unsellable text (`沒有興趣`/`沒興趣`/`無興趣`/
     // `不感興趣`/`無法`/`不接受`/`不收購`) OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
-    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車/i;
+    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車/i;
     const heavyUnsellableCard = Boolean(
       !abortOwnCar &&
       unsellableText &&

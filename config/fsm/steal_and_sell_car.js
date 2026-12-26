@@ -972,7 +972,7 @@
     // paired with our 260-frame AUC=1.0000 `MAP_REMOVE_DEST` idempotent `cross` & 1-star red minimap guard:
     const useAtlas = c.useMenuVisualAtlas !== undefined ? Boolean(c.useMenuVisualAtlas) : Boolean(liveOv && liveOv.useMenuVisualAtlas);
     if (useAtlas && ctx && typeof ctx.call === "function" && typeof globalThis.navigate_menu_atlas === "function") {
-      const maxAtlasSec = c.maxWaypointSec !== undefined ? Number(c.maxWaypointSec) : 24.0;
+      const maxAtlasSec = c.maxWaypointSec !== undefined ? Number(c.maxWaypointSec) : 20.0;
       const atlasGapSec = Math.max(0.18, Number(c.waypointGapSec) || 0.65);
       const atlasDt = makeMissionDtTracker();
       function* atlasWait(sec) {
@@ -1065,15 +1065,17 @@
         }
         if (mapCardRes.confirmedStolenSedan) {
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
+          globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
         }
         const routeBranchCooldown = Boolean(ctx.obs && ctx.obs.route && ctx.obs.route.destOnCooldown === true);
         const branchCooldownCandidate = Boolean(mapCardRes.noInterestBranch || routeBranchCooldown);
         if (!mapCardRes.noVehicleOnFoot && !mapCardRes.abortOwnCar && !mapCardRes.heavyUnsellableCard && branchCooldownCandidate) {
           rejectedBranches++;
+          globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = (Number(globalThis.__PAYNSPRAY_REJECTED_TOTAL__) || 0) + 1;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__[extractBranchKey(ctx.obs, activeBranchIdx)] = true;
           const distinctRejNow = Object.keys(globalThis.__PAYNSPRAY_REJECTED_BRANCHES__).length;
-          if (distinctRejNow >= 2) {
-            rejectedBranches = Math.max(rejectedBranches, distinctRejNow);
+          if (distinctRejNow >= 2 || Number(globalThis.__PAYNSPRAY_REJECTED_TOTAL__) >= 2) {
+            rejectedBranches = Math.max(rejectedBranches, distinctRejNow, Number(globalThis.__PAYNSPRAY_REJECTED_TOTAL__) || 0);
             break;
           }
           if (branchTry === 0 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
@@ -1087,17 +1089,27 @@
         break;
       }
       const distinctRejectedCount = Object.keys(globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ || {}).length;
+      const totalRejectedChecks = Number(globalThis.__PAYNSPRAY_REJECTED_TOTAL__) || 0;
       const hardAbortUnsellable = Boolean(
         mapCardRes.heavyUnsellableCard ||
         rejectedBranches >= 2 ||
         distinctRejectedCount >= 2 ||
+        totalRejectedChecks >= 2 ||
         (mapCardRes.abortUnsellable && !mapCardRes.noInterestBranch)
       );
       if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || hardAbortUnsellable) {
         if (hardAbortUnsellable || mapCardRes.abortOwnCar) {
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
+          globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
         }
-        for (let mcA = 0; mcA < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcA++) {
+        // Pit Stop 134 (#1021 v122-pit134 E134 c06 61s Pause Map loop!):
+        // Close BOTH Map AND top-level Pause Menu (`up to 6` circle taps + settle until `s1` exits `map`/`menu`/`loading`)
+        // so returning `abortVehicle: true` NEVER lands with `s1 === "menu"` and skips `triangle` bailout!
+        for (let mcA = 0; mcA < 6 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu" || ctx.obs.s1 === "loading"); mcA++) {
+          if (ctx.obs.s1 === "loading") {
+            yield* atlasWait(0.35);
+            continue;
+          }
           let at = 0;
           while (at < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
             yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
@@ -3700,8 +3712,32 @@
           continue;
         }
         if (wpRes && wpRes.abortVehicle) {
-          // Pit Stop 90 (#868) + Pit Stop 97 (#893): Map card proved own registered Red SUV or unsellable vehicle ->
-          // exit via △ & sprint away 7.5s (25+ m clear!) so Jason NEVER re-boards the exact same rejected truck!
+          // Pit Stop 90 (#868) + Pit Stop 97 (#893) + Pit Stop 134 (#1021 v122-pit134 E134 c06 61s Pause Map loop!):
+          // First drain ANY lingering Pause Menu / Map / Loading fade (`circle`) so `s1` returns to live gameplay
+          // BEFORE pressing `triangle` (`pos:own_car_or_nonsedan_bailout`), guaranteeing bailout NEVER gets skipped!
+          for (let mcClr = 0; mcClr < 6 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading"); mcClr++) {
+            if (ctx.obs.s1 === "loading") {
+              let lwt = 0;
+              while (lwt < 0.35 && ctx.obs && ctx.obs.s1 === "loading") {
+                cycleYielded = true;
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+                lwt += stepDt(ctx.obs);
+              }
+              continue;
+            }
+            let cT = 0;
+            while (cT < 0.20 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map")) {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+              cT += stepDt(ctx.obs);
+            }
+            let cW = 0;
+            while (cW < 0.40 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading")) {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+              cW += stepDt(ctx.obs);
+            }
+          }
           let mcTri = 0;
           while (mcTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
             cycleYielded = true;
@@ -4164,6 +4200,29 @@
               break;
             }
             if (reWp && reWp.abortVehicle) {
+              for (let rClr = 0; rClr < 6 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading"); rClr++) {
+                if (ctx.obs.s1 === "loading") {
+                  let rlw = 0;
+                  while (rlw < 0.35 && ctx.obs && ctx.obs.s1 === "loading") {
+                    cycleYielded = true;
+                    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+                    rlw += stepDt(ctx.obs);
+                  }
+                  continue;
+                }
+                let rcT = 0;
+                while (rcT < 0.20 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map")) {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+                  rcT += stepDt(ctx.obs);
+                }
+                let rcW = 0;
+                while (rcW < 0.40 && ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "loading")) {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+                  rcW += stepDt(ctx.obs);
+                }
+              }
               let rTri = 0;
               while (rTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                 cycleYielded = true;

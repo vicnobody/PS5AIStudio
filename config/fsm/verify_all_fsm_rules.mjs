@@ -14856,6 +14856,93 @@ test("Pit Stop 131 (#1014 v121-pit131 — 2/2 >=2 Distinct Pay 'n' Spray Branch 
   assert.ok(resCross && resCross.abortVehicle === true && resCross.reason === "mapcard_unsellable_vehicle_abort", `2nd distinct branch rejection across calls MUST immediately bail vehicle, got ${JSON.stringify(resCross)}`);
 });
 
+test("Pit Stop 134 (#1021 v122-pit134 — 1/2 冒險家過境者 Commercial Van Immediate Bailout With v111 Ego-Geometry Gating): towering 冒險家 過境者 (egoTallBoxy=true, egoTopY=0.36) triggers immediate unsellableCommercial=true, low sedan passing a 過境者 NEVER false-bails, AND Map Card '5 對冒險家過境者沒有興趣' immediately sets heavyUnsellableCard=true (abort on branch 0)!", () => {
+  const hostC = createHost();
+  const C = hostC.sandbox.__FSM_DRIVING_CORE__;
+
+  const tallVan = C.inspectEgoVehicleClass({
+    s1: "in_vehicle",
+    v3LiveOCRSample: ["冒險家 過境者"],
+    traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: true, egoTopY: 0.36, egoHeightFrac: 0.54 } },
+  });
+  assert.equal(tallVan.unsellableCommercial, true, "towering 冒險家 過境者 commercial van MUST trigger bailout!");
+
+  const passVan = C.inspectEgoVehicleClass({
+    s1: "in_vehicle",
+    v3LiveOCRSample: ["冒險家 過境者"],
+    traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: false, egoTopY: 0.54, egoHeightFrac: 0.31 } },
+  });
+  assert.equal(passVan.unsellableCommercial, false, "low sedan passing a 冒險家 過境者 MUST NOT false-bail!");
+
+  const mcVan = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對冒險家過境者沒有興趣", "能提供載具維修與重新噴漆以降"],
+  });
+  assert.equal(mcVan.abortUnsellable, true);
+  assert.equal(mcVan.heavyUnsellableCard, true, "Map Card naming 冒險家過境者 MUST abort unconditionally on branch 0!");
+  assert.equal(mcVan.noInterestBranch, false);
+});
+
+test("Pit Stop 134 (#1021 v122-pit134 — 2/2 E134 c06 61s Pause Map Loop Cure): (a) if set_paynspray_waypoint returns abortVehicle:true while Pause Menu (s1='menu') is still closing, steal_and_sell_car drains Pause Menu with K6-clean circle FIRST and THEN executes pos:own_car_or_nonsedan_bailout (triangle) + walkaway instead of skipping bailout and looping Pause Map 6x! (b) same branch repeating 沒有興趣 twice also aborts immediately!", () => {
+  // (a) Lingering Pause Menu on abortVehicle:true -> MUST close menu first, THEN press triangle bailout + walkaway!
+  const hLoop = createHost({ matcher: () => 0.0 });
+  hLoop.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+    return { ok: false, reason: "mapcard_unsellable_vehicle_abort", abortVehicle: true, unsellableVehicle: true };
+  });
+  hLoop.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: true,
+    useMenuVisualAtlas: true,
+    assumeAlreadyInVehicle: true,
+  });
+  let circleCloseCount = 0;
+  let sawBailoutTri = false;
+  let sawWalkaway = false;
+  let prevCircle = false;
+  for (let i = 0; i < 65; i++) {
+    // Pause Menu stays s1="menu" until 2nd circle close tap completes, then returns to s1="in_vehicle" -> triangle exits to on_foot!
+    const simS1 = sawBailoutTri ? "on_foot" : (circleCloseCount >= 2 ? "in_vehicle" : "menu");
+    const step = hLoop.tick(makeObs({
+      dt: 0.10,
+      s1: i === 0 ? "in_vehicle" : simS1,
+      minimapGpsConf: 0.0,
+      v3LiveOCRSample: simS1 === "menu" ? ["VI", "地圖", "遊戲", "商店", "協助"] : [],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    const isCircle = btns.includes("circle");
+    if (isCircle && !prevCircle) circleCloseCount++;
+    prevCircle = isCircle;
+    if (step.action.tag === "pos:own_car_or_nonsedan_bailout" && btns.includes("triangle")) sawBailoutTri = true;
+    if (step.action.tag === "pos:own_car_or_nonsedan_walkaway") { sawWalkaway = true; break; }
+  }
+  assert.equal(sawBailoutTri, true, "E134 c06: MUST drain lingering s1='menu' first and execute pos:own_car_or_nonsedan_bailout (triangle)!");
+  assert.equal(sawWalkaway, true, "E134 c06: MUST sprint away after bailing out so Pause Map never loops 61s!");
+
+  // (b) Same branch (市中心) repeating 沒有興趣 twice across consecutive calls -> totalRejectedChecks>=2 aborts immediately!
+  const mockAtlasSame = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded", stepsUsed: 4 };
+  };
+  const hSame = createHost({ matcher: () => 0.0 });
+  hSame.sandbox.globalThis.navigate_menu_atlas = mockAtlasSame;
+  hSame.sandbox.registerSkill("navigate_menu_atlas", mockAtlasSame);
+  hSame.sandbox.globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 1;
+  hSame.sandbox.globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = { "市中心": true };
+  hSame.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: true, closedLoop: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  let resSame = null;
+  for (let i = 0; i < 80; i++) {
+    const step = hSame.tick(makeObs({
+      dt: 0.10, s1: i < 10 ? "map" : "in_vehicle",
+      v3LiveOCRSample: i < 10 ? ["給點顏色噴漆店 - 市中心", "對未知商車沒有興趣", "能提供載具維修與重新噴漆以降"] : [],
+    }));
+    if (step.done) { resSame = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resSame && resSame.abortVehicle === true && resSame.reason === "mapcard_unsellable_vehicle_abort", `same branch repeating 沒有興趣 twice MUST abort immediately, got ${JSON.stringify(resSame)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
