@@ -350,6 +350,30 @@
    * Returns `{ screen, activeItem, activeScore, topMatches: [...] }`.
    */
   function identifyVisibleMenuState(ctx) {
+    try {
+      return _identifyVisibleMenuStateInner(ctx);
+    } catch (_err) {
+      const fallback = {
+        screen: "gameplay",
+        screenTitleZh: "",
+        activeItem: null,
+        activeTitleZh: null,
+        activeScore: 0.0,
+        activeSlot: -1,
+        highlightedSlot: -1,
+        categoryHeader: null,
+        hasSetWaypointPrompt: false,
+        hasRemoveWaypointPrompt: false,
+        forbiddenSaveVisible: false,
+        hudCriminalPrompt: false,
+        topMatches: [],
+      };
+      globalThis.__LAST_MENU_ATLAS_STATE__ = fallback;
+      return fallback;
+    }
+  }
+
+  function _identifyVisibleMenuStateInner(ctx) {
     const obs = (ctx && ctx.obs) ? ctx.obs : {};
     const s1 = String(obs.s1 || obs.s1State || "unknown");
 
@@ -525,6 +549,15 @@
    * - Strictly enforces NEVER entering `儲存遊戲 (Save Game)`.
    */
   function* navigate_menu_atlas(ctx, cfg) {
+    try {
+      return yield* _navigate_menu_atlas_inner(ctx, cfg);
+    } catch (err) {
+      const msg = (err && err.message) ? String(err.message) : String(err || "menu_atlas_error");
+      return { ok: false, reason: "menu_atlas_exception:" + msg.slice(0, 80), caughtException: true, elapsed: 0 };
+    }
+  }
+
+  function* _navigate_menu_atlas_inner(ctx, cfg) {
     const c = cfg && typeof cfg === "object" ? cfg : {};
     if (c.allOff || c.dryRun || c.mode === "shadow" || c.mode === "off") {
       return { ok: false, reason: "menu_atlas_shadow_bypass", bypassed: true };

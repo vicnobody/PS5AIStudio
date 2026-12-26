@@ -16,6 +16,23 @@
     return null;
   }
 
+  // Pit Stop 74 (#804): Immortal Sub-Skill Call Guard — wraps every `yield* ctx.call(...)` in try/catch
+  // so NO sub-skill runtime exception can EVER kill `steal_and_sell_car` or `main_loop`!
+  function* safeCall(ctx, skillName, arg) {
+    try {
+      return yield* ctx.call(skillName, arg);
+    } catch (err) {
+      const msg = (err && err.message) ? String(err.message) : String(err || "unknown_error");
+      return {
+        ok: false,
+        reason: "subskill_exception:" + String(skillName) + ":" + msg.slice(0, 80),
+        caughtException: true,
+        error: msg,
+        elapsed: 0,
+      };
+    }
+  }
+
   function safeDt(obs) {
     const dt = obs && Number(obs.dt);
     return (dt > 0 && dt <= 0.5) ? dt : 1 / 60;
@@ -699,7 +716,12 @@
     if (inWaterForMap) {
       return { ok: false, reason: "skipped_in_water_not_in_vehicle", skipped: true, elapsed: 0 };
     }
-    if (!c.force && hasActiveGpsRoute(ctx.obs, c.gpsAlreadyActiveConf !== undefined ? checkConf : 0.35)) {
+    // Pit Stop 73 (#801 Epoch 73 c08 NPC pullout -> unintended Map re-open):
+    // If Mint-Cyan GPS (`minimapGpsConf >= 0.18` or `route.active === true`) is ALREADY present upon re-entering
+    // the car, skip re-opening the Pause/Map menu and drive straight to Pay 'n' Spray!
+    const effAlreadyConf = c.gpsAlreadyActiveConf !== undefined ? checkConf : 0.18;
+    const routeActiveGps = Boolean(ctx.obs && ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15);
+    if (!c.force && (hasActiveGpsRoute(ctx.obs, effAlreadyConf) || routeActiveGps)) {
       return { ok: true, reason: "gps_already_active", skipped: true, verifiedGps: true, elapsed: 0 };
     }
 
@@ -751,7 +773,7 @@
       }
 
       const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
-      const atlasRes = yield* ctx.call("navigate_menu_atlas", {
+      const atlasRes = yield* safeCall(ctx, "navigate_menu_atlas", {
         target: c.target || "給點顏色噴漆店",
         action: "expand",
         branchIndex: branchIndex,
@@ -1717,7 +1739,7 @@
           if (typeof S.isInWaterNow === "function" && S.isInWaterNow(ctx.obs, ctx)) {
             cycleYielded = true;
             summary.survivalRecoveries++;
-            const swimRes = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
+            const swimRes = yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
             summary.lastSurvival = { skill: "swim_to_shore_sf", result: swimRes };
             if (ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "in_water") {
               causalVehicleLatched = false;
@@ -1730,7 +1752,7 @@
           if (typeof S.isWantedNow === "function" && S.isWantedNow(ctx.obs, ctx)) {
             cycleYielded = true;
             summary.survivalRecoveries++;
-            const evRes = yield* ctx.call("evade_police_sf", Object.assign({
+            const evRes = yield* safeCall(ctx, "evade_police_sf", Object.assign({
               maxDurationSec: 18.0,
               causalVehicleLatch: causalVehicleLatched || ctx.obs.s1 === "in_vehicle",
             }, c.evadePolice || {}));
@@ -1757,7 +1779,7 @@
           onFootNoVehicleSec = 0;
           if (!globalShadow && !ctx.obs.engineRunning && isTopdownHotwireActive(ctx)) {
             cycleYielded = true;
-            const fhRes = yield* ctx.call("qte_lockpick", Object.assign(
+            const fhRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
               { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 15.0 },
               (c.steal && c.steal.lockpick) || {}
             ));
@@ -1767,7 +1789,7 @@
           }
         } else if (!globalShadow && isTopdownHotwireActive(ctx)) {
           cycleYielded = true;
-          const hwRingRes = yield* ctx.call("qte_lockpick", Object.assign(
+          const hwRingRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
             { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
             (c.steal && c.steal.lockpick) || {}
           ));
@@ -1779,7 +1801,7 @@
             swoopWait += stepDt(ctx.obs);
           }
           if (isAlreadyInVehicle(ctx.obs) && !ctx.obs.engineRunning && getToggles(c).hotwireK3) {
-            yield* ctx.call("k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
+            yield* safeCall(ctx, "k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
           }
           if (isAlreadyInVehicle(ctx.obs) || (hwRingRes && hwRingRes.ok)) {
             summary.stolen = true;
@@ -1876,7 +1898,7 @@
               } catch (_e) { swSc = 0; }
               if (swSc >= 0.62 && Math.abs(swSc - pbSw) > 0.20) {
                 cycleYielded = true;
-                const swRes = yield* ctx.call("switch_seat", { allowStaleOnFoot: true });
+                const swRes = yield* safeCall(ctx, "switch_seat", { allowStaleOnFoot: true });
                 summary.switchSeat = swRes;
                 summary.stolen = true;
                 stoleThisCycle = true;
@@ -2075,7 +2097,7 @@
                   c.targetApproach || {}
                 );
                 suppressFlankingNext = false;
-                const lockRes = yield* ctx.call("lock_and_approach_target", lockCallCfg);
+                const lockRes = yield* safeCall(ctx, "lock_and_approach_target", lockCallCfg);
                 summary.targetApproach = lockRes;
                 if (lockRes && lockRes.stats && Number(lockRes.stats.elapsedSec) > 0) {
                   onFootNoVehicleSec += Number(lockRes.stats.elapsedSec);
@@ -2571,7 +2593,7 @@
             if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
               cycleYielded = true;
-              yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+              yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
               cycleMissedSteal = true;
               break;
             }
@@ -2595,7 +2617,7 @@
                 { skipWake: Boolean(o.skipWake || doorPromptAwake) }
               );
               cycleYielded = true;
-              const stealRes = yield* ctx.call("steal_car", stealCallCfg);
+              const stealRes = yield* safeCall(ctx, "steal_car", stealCallCfg);
               summary.steal = stealRes;
               if (stealRes && stealRes.hotwired) summary.hotwireCount++;
               if ((stealRes && stealRes.ok) || ctx.obs.s1 === "menu") {
@@ -2799,7 +2821,7 @@
           causalVehicleLatched = false;
           stoleThisCycle = false;
           cycleYielded = true;
-          yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+          yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
           if (!continuous) {
             return { ok: false, stage: "swim_to_shore_sf", reason: "swimming_without_car", summary: summary };
           }
@@ -2893,14 +2915,19 @@
           )
         );
         if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && ctx.obs && ctx.obs.s1 === "in_vehicle" && effInVehNow()) {
-          if (hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf)) {
+          const skipMapGpsConf = c.gpsAlreadyActiveConf !== undefined ? o.gpsAlreadyActiveConf : 0.18;
+          const alreadyHasRouteNow = Boolean(
+            hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
+            (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15)
+          );
+          if (alreadyHasRouteNow) {
             summary.payNSprayMarked = true;
             summary.payNSpraySkippedAlreadyActive = true;
             causalVehicleLatched = true;
           } else {
             cycleYielded = true;
             waypointAttemptsInVeh++;
-            const wpRes = yield* ctx.call("set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
+            const wpRes = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
             }));
@@ -2934,12 +2961,12 @@
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             cycleYielded = true;
-            yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+            yield* safeCall(ctx, "swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
             break;
           }
           if (ctx.flags && ctx.flags.k3NeedsHotwire) {
             cycleYielded = true;
-            const hwPre = yield* ctx.call("k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
+            const hwPre = yield* safeCall(ctx, "k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
             if (hwPre && hwPre.hotwired) summary.hotwireCount++;
           }
 
@@ -2965,7 +2992,7 @@
             : o.driveExitOnFootSec;
 
           cycleYielded = true;
-          const driveRes = yield* ctx.call(
+          const driveRes = yield* safeCall(ctx, 
             "opt_a_toggle_shield",
             Object.assign({
               exitOnFootFrames: o.driveExitOnFootFrames,
@@ -3129,7 +3156,7 @@
           ) {
             cycleYielded = true;
             waypointAttemptsInVeh++;
-            const reWp = yield* ctx.call("set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
+            const reWp = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: 0.40,
               branchIndex: payNSprayBranchIndex,
               useMenuVisualAtlas: !atlasFailedInVeh,
@@ -3222,7 +3249,7 @@
             // If triggered by open-hood dead engine or visible (R) hotwire ring, solve (R) ignition first, then k3_hotwire ○ fallback!
             let solvedByRing = false;
             if ((driveRes && driveRes.openHoodDeadEngine) || isTopdownHotwireActive(ctx)) {
-              const lpIgn = yield* ctx.call("qte_lockpick", Object.assign(
+              const lpIgn = yield* safeCall(ctx, "qte_lockpick", Object.assign(
                 { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, falseRingAbortSec: 0, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
                 (c.steal && c.steal.lockpick) || {}
               ));
@@ -3234,7 +3261,7 @@
               }
             }
             if (!solvedByRing && !ctx.obs.engineRunning) {
-              const hwPost = yield* ctx.call("k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
+              const hwPost = yield* safeCall(ctx, "k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
               if (hwPost && hwPost.hotwired) {
                 summary.hotwireCount++;
               } else {
@@ -3472,7 +3499,7 @@
           }
         } else {
           cycleYielded = true;
-          const sellRes = yield* ctx.call(
+          const sellRes = yield* safeCall(ctx, 
             "sell_car_menu",
             Object.assign({}, passToggleCfg, {
               sellMenuTimeoutSec: o.sellMenuTimeoutSec,
@@ -3559,9 +3586,17 @@
 
     while (rounds < maxRounds) {
       rounds++;
-      lastResult = yield* ctx.call("steal_and_sell_car", Object.assign({}, c, {
-        payNSprayBranchIndex: payNSprayBranchIndex,
-      }));
+      try {
+        lastResult = yield* safeCall(ctx, "steal_and_sell_car", Object.assign({}, c, {
+          payNSprayBranchIndex: payNSprayBranchIndex,
+        }));
+      } catch (err) {
+        const msg = (err && err.message) ? String(err.message) : String(err || "main_loop_error");
+        lastResult = { ok: false, reason: "main_loop_caught:" + msg.slice(0, 80), caughtException: true };
+        const s1Err = String((ctx.obs && ctx.obs.s1) || "on_foot");
+        const errStage = s1Err === "in_vehicle" ? "driving" : (s1Err === "menu" ? "sell_car_menu" : "on_foot");
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: errStage, tag: "pos:main_loop_error_recover" };
+      }
       if (lastResult && lastResult.summary && lastResult.summary.sold) {
         salesCount++;
         payNSprayBranchIndex = (lastResult.summary.payNSprayBranchIndex !== undefined && Number.isFinite(Number(lastResult.summary.payNSprayBranchIndex)))

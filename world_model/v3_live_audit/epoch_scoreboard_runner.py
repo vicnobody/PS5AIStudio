@@ -330,6 +330,7 @@ class EpochScoreEngine:
         self._no_disp_total_sec: float = 0.0
         self._cutscene_cont_sec: float = 0.0
         self._loading_cont_sec: float = 0.0
+        self._fsm_halt_cont_sec: float = 0.0
         self._last_in_vehicle_t: float = -999.0
         self._pause_cont_sec: float = 0.0
         self._mission_menu_cont_sec: float = 0.0
@@ -816,6 +817,38 @@ class EpochScoreEngine:
                     incident_triggered = True
         else:
             self._loading_cont_sec = 0.0
+
+        # Silent FSM Halt / Idle AI Guard (Anti-Cheat #20 — Pit Stop #74):
+        # If connected & AI/FSM halts silently (fsm.active==False, OR activeCallStack==[] with empty tag / frozen stepCount,
+        # OR aiRunning==False mid-run >=5s) for >= 6.0s -> honestly charge stationary_stall T_dead & reset combo!
+        is_ai_running_now = bool(v3_status.get("aiRunning", True))
+        fsm_explicit_inactive = ("active" in fsm) and (fsm.get("active") is False)
+        fsm_empty_stack = (
+            ("activeCallStack" in fsm)
+            and (len(call_stack) == 0)
+            and ((not last_tag) or (not steps_advanced))
+        )
+        is_silent_fsm_halt = (
+            ((not is_ai_running_now) and (t_sec >= 5.0))
+            or (is_ai_running_now and (fsm_explicit_inactive or fsm_empty_stack))
+        )
+        if is_silent_fsm_halt:
+            self._fsm_halt_cont_sec += dt
+            if self._fsm_halt_cont_sec >= 6.0 and dead_cause_this_tick is None:
+                self.dead_breakdown_sec["stationary_stall"] += dt
+                dead_cause_this_tick = "stationary_stall"
+                self._reset_combo("silent_fsm_halt", t_sec)
+                self._record_milestone(
+                    "incident_fsm_halt",
+                    "FSM Halt (>6s)",
+                    0.0,
+                    t_sec,
+                    detail=f"ai={is_ai_running_now} act={fsm.get('active')} stk={len(call_stack)} stp={step_count}",
+                    cooldown_sec=30.0,
+                    is_incident=True,
+                )
+        else:
+            self._fsm_halt_cont_sec = 0.0
 
         # Idle cinematic camera / non-sell cutscene lasting > 5s -> counts honestly into stationary_stall T_dead!
         if is_idle_cutscene:
@@ -1775,6 +1808,7 @@ def render_epoch_chart_png(
         "incident_approach_trap": ("TRAP", (248, 113, 113, 255)),
         "incident_empty_steal": ("AIR_STL", (248, 113, 113, 255)),
         "incident_k2_stop": ("K2_STOP", (248, 113, 113, 255)),
+        "incident_fsm_halt": ("FSM_HLT", (248, 113, 113, 255)),
         "incident_tri_leak": ("TRILEAK", (248, 113, 113, 255)),
     }
     used_label_x: List[Tuple[int, int]] = []
@@ -2204,6 +2238,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
     last_reconn_monotonic = -999.0
     k2_halted_cont_sec = 0.0
     last_k2_heal_monotonic = -999.0
+    last_heal_seen_step = -1
 
     try:
         # Start AI inside rock-solid try/finally so AI & clip ALWAYS stop on exit!
@@ -2248,26 +2283,53 @@ def run_live_epoch(args: argparse.Namespace) -> int:
             elif st_v3 == 200 and v3_data.get("connected") is True:
                 disconn_cont_sec = 0.0
 
-            # Automatic K2_EMERGENCY_STOP / FSM-Halt Self-Healing Recovery:
-            # If MinimalFSM halts (emergencyStop==true or active==false while aiRunning==true) for >= 6s,
-            # honestly log incident_k2_stop AND hot-reload manifest to revive MinimalFSM (30s cooldown)!
+            # Automatic K2_EMERGENCY_STOP / Silent FSM-Halt Self-Healing Recovery (Pit Stop #74):
+            # If MinimalFSM halts (emergencyStop==true, active==false, empty activeCallStack with empty tag or frozen stepCount,
+            # OR aiRunning drops to false mid-epoch) for >= 6s -> honestly log incident AND hot-reload manifest + start_ai!
+            cur_fsm_step = _safe_int(fsm_data.get("stepCount"), -1) if isinstance(fsm_data, dict) else -1
+            step_frozen = (last_heal_seen_step >= 0) and (cur_fsm_step == last_heal_seen_step)
+            if cur_fsm_step >= 0:
+                last_heal_seen_step = cur_fsm_step
+            cur_fsm_stack = fsm_data.get("activeCallStack") if isinstance(fsm_data, dict) else None
+            cur_fsm_tag = str(fsm_data.get("lastTag") or "").strip() if isinstance(fsm_data, dict) else ""
+            fsm_empty_stack_halted = (
+                isinstance(cur_fsm_stack, list)
+                and len(cur_fsm_stack) == 0
+                and ((not cur_fsm_tag) or step_frozen)
+            )
             fsm_is_halted = (
                 st_v3 == 200
                 and v3_data.get("connected") is True
-                and v3_data.get("aiRunning") is True
-                and isinstance(fsm_data, dict)
-                and (fsm_data.get("emergencyStop") is True or fsm_data.get("active") is False)
+                and (
+                    (v3_data.get("aiRunning") is False and elapsed >= 5.0)
+                    or (
+                        isinstance(fsm_data, dict)
+                        and (
+                            fsm_data.get("emergencyStop") is True
+                            or fsm_data.get("active") is False
+                            or fsm_empty_stack_halted
+                        )
+                    )
+                )
             )
             if fsm_is_halted:
                 k2_halted_cont_sec += dt
                 if k2_halted_cont_sec >= 6.0 and (now - last_k2_heal_monotonic) >= 30.0:
                     last_k2_heal_monotonic = now
-                    stop_r = str(fsm_data.get("stopReason") or ("emergency_stop" if fsm_data.get("emergencyStop") else "fsm_inactive"))
+                    if v3_data.get("aiRunning") is False:
+                        stop_r = "ai_stopped_mid_epoch"
+                    elif isinstance(fsm_data, dict) and fsm_data.get("emergencyStop") is True:
+                        stop_r = str(fsm_data.get("stopReason") or "emergency_stop")
+                    elif isinstance(fsm_data, dict) and fsm_data.get("active") is False:
+                        stop_r = str(fsm_data.get("stopReason") or "fsm_inactive")
+                    else:
+                        stop_r = "empty_call_stack_halt"
                     engine.record_k2_stop_incident(detail=f"{stop_r} ({k2_halted_cont_sec:.0f}s)")
                     heal_rep = _ensure_100pct_sf_and_main_loop(base_url, hotload_manifest=(not args.no_hotload))
                     _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
-                    print(f"[epoch {epoch_id:02d}] K2 Auto-Heal ({stop_r}): {json.dumps(heal_rep)}")
+                    print(f"[epoch {epoch_id:02d}] FSM Auto-Heal ({stop_r}): {json.dumps(heal_rep)}")
                     k2_halted_cont_sec = 0.0
+                    last_heal_seen_step = -1
                     st_fsm, fsm_data = _http_json(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
                     if st_fsm != 200:
                         fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
@@ -3117,6 +3179,43 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         )
     assert eng18.dead_breakdown_sec["busted_wasted"] >= 90.0, f"Real post-vehicle respawn loading must charge >=90s busted_wasted: {eng18.dead_breakdown_sec}"
     assert any(m.get("kind") == "incident_respawn" for m in eng18.milestones), f"Real post-vehicle respawn must log incident_respawn: {eng18.milestones}"
+
+    # Pit Stop 74 Silent FSM Halt Anti-Cheat Audit (20/20):
+    # Exact Epoch #74 c04->c05 failure: aiRunning==True, fsm.active==False, activeCallStack==[], frozen stepCount=14930,
+    # stale lastTag="pos:menu_atlas_wait_open", passing traffic spoofing motionEma=1.0 & minimapDiff=1.7!
+    # MUST earn 0 B/driving after halt, honestly charge >= 20s stationary_stall T_dead, reset combo, and log incident_fsm_halt!
+    eng19 = EpochScoreEngine(epoch_id=75, duration_sec=90, started_at_iso="2026-12-26T13:30:00+08:00")
+    eng19.clean_streak = 2
+    eng19.M_combo = 1.5
+    sc19 = 14800
+    for sec in range(1, 11):
+        sc19 += 60
+        eng19.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "s1ActiveStates": ["is_in_vehicle"], "motionEma": 2.8, "engineRunning": True},
+            {"ok": True, "active": True, "stepCount": sc19, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0, minimap_diff=4.5,
+        )
+    b_before_halt = eng19.B
+    # 30s silent FSM halt (active=False, activeCallStack=[], stepCount frozen at 14930, stale tag, fake motion=1.0!)
+    for sec in range(11, 41):
+        eng19.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 1.0, "engineRunning": False},
+            {"ok": True, "active": False, "stepCount": 14930, "activeCallStack": [], "lastTag": "pos:menu_atlas_wait_open"},
+            dt_sec=1.0, minimap_diff=1.7,
+        )
+    assert eng19.dead_breakdown_sec["stationary_stall"] >= 24.0, f"30s silent FSM halt must charge >=24s stationary_stall T_dead: {eng19.dead_breakdown_sec}"
+    assert eng19.M_combo == 1.0, f"Silent FSM halt must reset combo to 1.0: M={eng19.M_combo}"
+    assert eng19.B == b_before_halt, f"Silent FSM halt must earn 0 B(t): before={b_before_halt} after={eng19.B}"
+    assert any(m.get("kind") == "incident_fsm_halt" for m in eng19.milestones), f"Silent FSM halt must log incident_fsm_halt: {eng19.milestones}"
+    # Also test empty callStack + empty lastTag while active==True (10s -> >= 4s more stationary_stall!)
+    stall_before_empty = eng19.dead_breakdown_sec["stationary_stall"]
+    for sec in range(41, 51):
+        eng19.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "s1ActiveStates": ["is_on_foot"], "motionEma": 0.9},
+            {"ok": True, "active": True, "stepCount": 14930, "activeCallStack": [], "lastTag": ""},
+            dt_sec=1.0, minimap_diff=1.7,
+        )
+    assert eng19.dead_breakdown_sec["stationary_stall"] >= stall_before_empty + 9.0, f"Empty callStack+lastTag must continue charging stationary_stall: {eng19.dead_breakdown_sec}"
 
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)

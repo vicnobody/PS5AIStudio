@@ -10918,6 +10918,106 @@ test("Pit Stop 72 (v73-pit72 — 2/2 Shooting/Smoking SUV EgoCar Latch + Fast 5.
   assert.ok(abandonTick <= 95, `fast bailout under fire must trigger <=9.5s (<=95 ticks), got tick=${abandonTick}`);
 });
 
+test("Pit Stop 73 (v74-pit73 — 1/2 Stage-5.3 Cross-Modal egoCarVisible Unstuck Latch): shaded-palm s1=on_foot with egoCarVisible=true (coverage>=0.22) and gps=0/engineRunning=false NEVER bails out prematurely AND cleanly fires ego_stuck_rev -> ego_unstuck_pullout when wall-pinned (mmDiff<1.2)", () => {
+  const hostPalm = createHost({ matcher: () => 0.0 });
+  hostPalm.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let sawRev = false;
+  let sawPullout = false;
+  let exitedEarly = false;
+  for (let i = 0; i < 95; i++) {
+    const pinned = i < 65;
+    const step = hostPalm.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot", // 100% shaded-palm s1 misclassification like e73 c05!
+      engineRunning: false,
+      motion: pinned ? 0.25 : 3.5,
+      egoSpeed: pinned ? 0.03 : 0.22,
+      minimapGpsConf: 0.0,
+      minimapDiff: pinned ? 0.35 : 8.0,
+      vehFrac: 0.12,
+      lowerCenterVehFrac: 0.15,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.24 }, // >= 0.22!
+      upperHoodLCR: pinned ? [0.65, 0.24, 0.62] : [0.78, 0.72, 0.75],
+      corridorDepth9: [0.70, 0.72, 0.75, 0.72, pinned ? 0.24 : 0.75, 0.72, 0.75, 0.72, 0.70],
+      corridorRoad9:  [0.40, 0.50, 0.60, 0.65, 0.65, 0.65, 0.60, 0.50, 0.40],
+    }));
+    if (step.done) { exitedEarly = true; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") sawRev = true;
+    if (step.action.tag === "pos:ego_unstuck_pullout") { sawPullout = true; break; }
+  }
+  assert.equal(exitedEarly, false, "egoCarVisible=true (0.24) in shaded palm foliage must NOT bail out as false_in_vehicle_on_foot!");
+  assert.equal(sawRev, true, "shaded-palm wall pin with s1=on_foot & egoCarVisible=true must trigger pos:ego_stuck_rev!");
+  assert.equal(sawPullout, true, "after shaded-palm reverse, must execute pos:ego_unstuck_pullout cleanly!");
+});
+
+test("Pit Stop 73 (v74-pit73 — 2/2 Unintended Map Re-Open Guard): when minimapGpsConf>=0.18 is ALREADY present upon re-entering a vehicle (e.g. after NPC pullout), set_paynspray_waypoint skips opening Pause/Map immediately with reason='gps_already_active'", () => {
+  const hostGps = createHost({ matcher: () => 0.0 });
+  hostGps.start("set_paynspray_waypoint", {});
+  const step = hostGps.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    gpsDetected: false,
+    minimapGpsConf: 0.20, // >= 0.18 Mint-Cyan GPS still active after re-boarding!
+  }));
+  assert.equal(step.done, true, "set_paynspray_waypoint must return immediately without opening Map when minimapGpsConf=0.20 >= 0.18!");
+  assert.equal(step.result.reason, "gps_already_active");
+  assert.equal(step.result.skipped, true);
+});
+
+test("Pit Stop 74 (v75-pit74 — 1/2 Immortal Sub-Skill Exception Guard in main_loop & steal_and_sell_car): uncaught exception thrown inside a sub-skill (e.g. navigate_menu_atlas) is caught cleanly by safeCall without killing steal_and_sell_car or main_loop", () => {
+  const hostImm = createHost({ matcher: () => 0.0 });
+  const throwingAtlas = function* () { throw new Error("simulated_cv_null_deref"); };
+  hostImm.sandbox.globalThis.navigate_menu_atlas = throwingAtlas;
+  hostImm.sandbox.globalThis.registerSkill("navigate_menu_atlas", throwingAtlas);
+  hostImm.start("set_paynspray_waypoint", { useMenuVisualAtlas: true });
+  let res = null;
+  for (let i = 0; i < 60; i++) {
+    const step = hostImm.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, gpsDetected: false, minimapGpsConf: 0.0 }));
+    if (step.done) { res = step.result; break; }
+  }
+  assert.ok(res && typeof res === "object", "set_paynspray_waypoint must catch navigate_menu_atlas exception and return cleanly instead of crashing FSM!");
+
+  // Also verify main_loop survives a throwing steal_and_sell_car without halting!
+  const hostLoop = createHost({ matcher: () => 0.0 });
+  let throwCount = 0;
+  hostLoop.sandbox.globalThis.registerSkill("steal_and_sell_car", function* () {
+    throwCount++;
+    if (throwCount === 1) throw new Error("simulated_steal_crash");
+    return { ok: true, reason: "recovered", summary: { sold: false } };
+  });
+  hostLoop.start("main_loop", { maxRounds: 2 });
+  let loopRes = null;
+  for (let i = 0; i < 20; i++) {
+    const step = hostLoop.tick(makeObs({ dt: 0.10, s1: "on_foot" }));
+    if (step.done) { loopRes = step.result; break; }
+  }
+  assert.equal(throwCount, 2, "main_loop must survive round-1 exception and execute round 2!");
+  assert.equal(loopRes && loopRes.reason, "main_loop_completed");
+});
+
+test("Pit Stop 74 (v75-pit74 — 2/2 Resilient menu_visual_atlas Exception Guard): throwing ctx.cv.match during identifyVisibleMenuState / pos:menu_atlas_wait_open returns clean gameplay fallback without throwing or halting FSM", () => {
+  const hostAtlasErr = createHost({
+    matcher: () => { throw new Error("simulated_vimage_frame_nil"); },
+  });
+  vm.runInContext(readFsmFile("menu_visual_atlas.js"), hostAtlasErr.sandbox, { filename: "menu_visual_atlas.js" });
+  hostAtlasErr.start("navigate_menu_atlas", { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 4.0 });
+  let atlasRes = null;
+  for (let i = 0; i < 60; i++) {
+    const step = hostAtlasErr.tick(makeObs({ dt: 0.10, s1: "on_foot" }));
+    if (step.done) { atlasRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(atlasRes && atlasRes.ok === false, "navigate_menu_atlas must survive throwing cv.match and return cleanly!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

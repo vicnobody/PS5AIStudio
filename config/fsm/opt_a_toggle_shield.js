@@ -799,9 +799,22 @@
       // First-Principles Physics Invariant: ONLY trust R2/L2 actuation motion when s1 is NOT "on_foot"
       // (on foot, R2=punch & L2=aim-zoom produce motion 1.5..37.0 — NEVER let punching/zooming keep vehicle latched!)
       const obsMotionPre = Number(obs.motion) || 0;
+      // Stage-5.3 (#774) + Pit Stop 73 (#801 Epoch 73 c05 94.3% shaded-palm s1=on_foot with 100% egoCarVisible=true!):
+      // Cross-Modal Ego Vehicle Latch: `isEffectivelyInVehicle = (s1 === "in_vehicle") || (egoCarVisible && egoCarCoverage >= 0.22 && !menu/map/water)`
+      // Holds seated driving + ALL stuck/wall-pin/reverse detectors (`ego_stuck_rev`, `ego_unstuck_pullout`, `wallWedge`, `mmDeadStop`)
+      // cleanly across shaded-palm `s1="on_foot"` misclassifications even when `gps=0` and `engineRunning=false`!
+      const egoCarCrossModalLatch = Boolean(
+        obs.traffic && typeof obs.traffic === "object" &&
+        obs.traffic.egoCarVisible === true &&
+        (Number(obs.traffic.egoCarCoverage) || 0) >= 0.22 &&
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        obs.s1 !== "in_water"
+      );
+      const isEffectivelyInVehicle = obs.s1 === "in_vehicle" || egoCarCrossModalLatch;
       const physicsProvesInVehicle = Boolean(
         (causalVehicleLatched || everInVehicle) &&
-        (obs.s1 === "in_vehicle" || obs.s1 === "indoors") &&
+        (isEffectivelyInVehicle || obs.s1 === "indoors") &&
         prevCmdDrivingActuation &&
         obsMotionPre >= 1.2
       );
@@ -820,19 +833,7 @@
         Number(obs.lowerCenterVehFrac) >= 0.35 &&
         Number(obs.vehFrac) >= 0.14
       );
-      // Stage-5.3 (#774): Ego Vehicle Cross-Modal Latch (`obs.traffic.egoCarVisible && egoCarCoverage >= 0.25`)
-      // Reinforces seated vehicle-context stability when our own ego car fills >= 25% of the chase-cam box
-      // so pole/foliage/overpass `s1="on_foot"` flickers NEVER drop driving control even before GPS is set!
-      const egoCarCrossModalLatch = Boolean(
-        obs.traffic && typeof obs.traffic === "object" &&
-        obs.traffic.egoCarVisible === true &&
-        (Number(obs.traffic.egoCarCoverage) || 0) >= 0.25 &&
-        (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven) &&
-        obs.s1 !== "menu" &&
-        obs.s1 !== "map" &&
-        obs.s1 !== "in_water"
-      );
-      const effectiveInVeh = obs.s1 === "in_vehicle" || gpsConfirmedOnFoot || inGarageBayTransition || physicsProvesInVehicle || nightShadowInVeh || egoCarCrossModalLatch;
+      const effectiveInVeh = isEffectivelyInVehicle || gpsConfirmedOnFoot || inGarageBayTransition || physicsProvesInVehicle || nightShadowInVeh;
       if (gpsConfirmedOnFoot || physicsProvesInVehicle) {
         causalVehicleLatched = true;
       }
@@ -862,14 +863,9 @@
       } else {
         mapStateSec = 0;
       }
-      // Pit Stop 29 (#580 e29_end_frame.jpg 192s on-foot-beside-parked-minivan impostor trap!):
-      // Standing beside a parked car gave `vehFrac=0.35`, locking `nightShadowInVeh=true` forever while punching R2!
-      // Unconditionally bail out after >= 6.0s of `s1==="on_foot" && !gpsActiveNow && !obs.engineRunning`.
-      const egoCarActivelyDriving = Boolean(
-        egoCarCrossModalLatch &&
-        (obsMotionPre >= 1.2 || (Number(obs.minimapDiff) || 0) >= 1.5 || Boolean(obs.engineRunning))
-      );
-      if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning && !egoCarActivelyDriving) {
+      // Pit Stop 29 (#580) + Pit Stop 73 (#801): Keep seated driving & unstuck alive whenever `egoCarCrossModalLatch`
+      // (`egoCarVisible && egoCarCoverage >= 0.22`) proves our chase-cam vehicle is still under us (even pinned in palm shade!).
+      if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning && !egoCarCrossModalLatch) {
         onFootNoGpsNoEngineSec += dt;
       } else {
         onFootNoGpsNoEngineSec = 0;
@@ -1614,7 +1610,7 @@
           overheadCamGpsSec = 0;
         }
         const overheadCamGpsSeated = overheadCamGpsSec >= 1.0;
-        const allowStuckReverseNow = Boolean(hoodBlockedForStuck || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSeated);
+        const allowStuckReverseNow = Boolean(hoodBlockedForStuck || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSeated || egoCarCrossModalLatch);
         // Pit Stop 13 + Epoch 31 Mid-Run Hotfix #1 (c07 off-road wall pin at r2=0.45, |lx|=0.19):
         // Both sharp GPS cornering (|lx|>=0.45) AND corridor off-road/near-obstacle cap (corridorTookOver, r2=0.45)
         // lower act.r2 below 0.50 -> accept >=0.42 whenever corridorCruiseR2>=0.55 so off-road wall pins unstuck in 1.5s!
@@ -1747,7 +1743,7 @@
       const hasRawFrameDiffNow = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
       const rawFrameDiffNow = hasRawFrameDiffNow ? Number(obs.rawFrameDiff) : 99.0;
       const hoodBlockedBurnout = uC < 0.45 || Math.min(uL, uR) < 0.32;
-      const allowBurnoutRevNow = Boolean(hoodBlockedBurnout || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSec >= 1.0);
+      const allowBurnoutRevNow = Boolean(hoodBlockedBurnout || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsSec >= 1.0 || egoCarCrossModalLatch);
       if (hasRawFrameDiffNow && (rawFrameDiffNow >= 3.2 || motion >= 5.5)) {
         burnoutHighDiffGraceSec = 0.65;
         burnoutPinSec = 0;
@@ -2140,7 +2136,7 @@
         (obs.s1 === "indoors" || uC >= 0.26)
       );
       const suppressGarageBayReverse = Boolean((inGarageBayTransition && everSawGps && gpsClearedSec <= 4.0) || stage5DestGarageClose);
-      const allowWallWedgeOnHood = Boolean(hoodBlockedByObstacle || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsNow);
+      const allowWallWedgeOnHood = Boolean(hoodBlockedByObstacle || obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || overheadCamGpsNow || egoCarCrossModalLatch);
       const isActiveReverseNow = activeTag === "pos:ego_stuck_rev" || activeTag === "pos:bumper_unstuck";
       // Tree-Canopy / Sidewalk Trunk Pin (Epoch 4 c04_35s fix!): rustling leaves give motion 1.2..2.5 while
       // egoSpeed < 0.08 and nose is buried (uC < 0.35) -> escalate to 3-point turn reverse after 2.5s!
@@ -2168,7 +2164,7 @@
         !isActiveReverseNow &&
         !suppressGarageBayReverse &&
         inDrivingContext &&
-        (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven) &&
+        (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || egoCarCrossModalLatch) &&
         Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
         uC < 0.28 &&
         egoInfo.egoSpeed < 0.14
@@ -2193,7 +2189,7 @@
         inDrivingContext &&
         !k3EngineOff &&
         egoInfo.isV33Active &&
-        (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven) &&
+        (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || egoCarCrossModalLatch) &&
         Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
         act.r2 >= 0.35 &&
         act.l2 < 0.20 &&
@@ -2559,7 +2555,7 @@
       // spoofs `egoSpeed = 0.46` / `uC = 0.75`, if `rawNeuralRiskProb >= 0.62 && minimapDiff < 3.0` persists while
       // commanding forward throttle (`r2 >= 0.15`), immediately damp forward ramming (`r2 <= 0.22`) and at `>= 2.0s`
       // cut `r2 = 0` and trigger 2-phase `pos:ego_stuck_rev` to back cleanly out of the dead-end alley!
-      const drivingOrGpsContext = Boolean(inDrivingContext || (Number(obs.minimapGpsConf) || 0) >= 0.45);
+      const drivingOrGpsContext = Boolean(inDrivingContext || isEffectivelyInVehicle || (Number(obs.minimapGpsConf) || 0) >= 0.45);
       const highRiskAlleyPinCond = Boolean(
         drivingOrGpsContext &&
         !isActiveReverseNow &&
