@@ -14779,6 +14779,83 @@ test("Pit Stop 130 (#1011 v120-pit130 — 2/2 E130 c05 Uninterruptible 2.8s cour
   assert.ok(pullInTicks >= 10, `must execute smooth forward pull-in (r2=0.28, lx>0) right after 2.8s reverse, got ${pullInTicks}`);
 });
 
+test("Pit Stop 131 (#1014 v121-pit131 — 1/2 Maibatsu Mule Box Truck Immediate Bailout With v111 Ego-Geometry Gating): towering 麥霸子猛騾 / Maibatsu Mule (egoTallBoxy=true, egoTopY=0.35) bails immediately in opt_a_toggle_shield, while low sedan (egoTallBoxy=false, egoTopY=0.55) passing a Mule truck NEVER false-bails, AND Map Card '對麥霸子猛騾沒有興趣' sets heavyUnsellableCard=true!", () => {
+  const hostC = createHost();
+  const C = hostC.sandbox.__FSM_DRIVING_CORE__;
+
+  // (a) Towering Mule box truck -> immediate reject!
+  const muleRes = C.inspectEgoVehicleClass({
+    s1: "in_vehicle",
+    v3LiveOCRSample: ["麥霸子 猛騾"],
+    traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: true, egoTopY: 0.35, egoHeightFrac: 0.56 } },
+  });
+  assert.equal(muleRes.unsellableCommercial, true, "towering 麥霸子 猛騾 box truck MUST be rejected!");
+
+  // (b) Low sedan passing a Maibatsu Mule -> NEVER false-rejects (v111 ego-geometry gating)!
+  const passMule = C.inspectEgoVehicleClass({
+    s1: "in_vehicle",
+    v3LiveOCRSample: ["MAIBATSU MULE"],
+    traffic: { egoCarVisible: true, egoVehicle: { egoTallBoxy: false, egoTopY: 0.55, egoHeightFrac: 0.32 } },
+  });
+  assert.equal(passMule.unsellableCommercial, false, "low sedan passing a Maibatsu Mule MUST NOT false-bail!");
+
+  // (c) Pay 'n' Spray Map Card '5 對麥霸子猛騾沒有興趣' -> unconditional heavyUnsellableCard=true (immediate abort even on branch 0)!
+  const mcMule = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "5 對麥霸子猛騾沒有興趣", "能提供載具維修與重新噴漆以降"],
+  });
+  assert.equal(mcMule.abortUnsellable, true);
+  assert.equal(mcMule.heavyUnsellableCard, true);
+  assert.equal(mcMule.noInterestBranch, false, "heavy Mule truck card must abort immediately without cooldown branch skip!");
+});
+
+test("Pit Stop 131 (#1014 v121-pit131 — 2/2 >=2 Distinct Pay 'n' Spray Branch '沒有興趣' Rejections Immediately Bail Vehicle): when >=2 distinct branches (e.g. 市中心 & 索爾頓) reject the SAME vehicle (even across consecutive set_paynspray_waypoint calls!), aborts with abortVehicle=true and steal_and_sell_car executes pos:own_car_or_nonsedan_bailout + pos:own_car_or_nonsedan_walkaway (0 K6 masks)!", () => {
+  const mockAtlas2B = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded", stepsUsed: 4 };
+  };
+  const h2B = createHost({ matcher: () => 0.0 });
+  h2B.sandbox.globalThis.navigate_menu_atlas = mockAtlas2B;
+  h2B.sandbox.registerSkill("navigate_menu_atlas", mockAtlas2B);
+
+  // Call 1: Branch 市中心 rejects -> skips to Branch 索爾頓 which ALSO rejects -> immediate mapcard_unsellable_vehicle (abortVehicle=true)!
+  h2B.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: true, closedLoop: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  let res2B = null;
+  let downTaps = 0;
+  let prevDown2B = false;
+  for (let i = 0; i < 80; i++) {
+    const onSecondBranch = downTaps >= 1;
+    const step = h2B.tick(makeObs({
+      dt: 0.10, s1: "map",
+      v3LiveOCRSample: onSecondBranch
+        ? ["給點顏色噴漆店 - 索爾頓", "對警用巡邏車沒有興趣", "能提供載具維修與重新噴漆以降"]
+        : ["給點顏色噴漆店 - 市中心", "對警用巡邏車沒有興趣", "能提供載具維修與重新噴漆以降"],
+    }));
+    if (step.done) { res2B = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const isDown2B = Array.from((step.action && step.action.buttons) || []).includes("dpad_down");
+    if (isDown2B && !prevDown2B) downTaps++;
+    prevDown2B = isDown2B;
+  }
+  assert.ok(res2B && res2B.ok === false && res2B.abortVehicle === true && res2B.reason === "mapcard_unsellable_vehicle_abort", `>=2 distinct branch rejections MUST abort vehicle immediately, got ${JSON.stringify(res2B)}`);
+
+  // Cross-call persistence: Branch 1 rejected earlier, then Branch 2 rejects on next call -> immediate abortVehicle=true!
+  const hCross = createHost({ matcher: () => 0.0 });
+  hCross.sandbox.globalThis.navigate_menu_atlas = mockAtlas2B;
+  hCross.sandbox.registerSkill("navigate_menu_atlas", mockAtlas2B);
+  hCross.sandbox.globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = { "市中心": true };
+  hCross.start("set_paynspray_waypoint", { force: true, useMenuVisualAtlas: true, closedLoop: true, skipMapCardWait: true, atlasGapSec: 0.1 });
+  let resCross = null;
+  for (let i = 0; i < 60; i++) {
+    const step = hCross.tick(makeObs({
+      dt: 0.10, s1: "map",
+      v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "對警用巡邏車沒有興趣", "能提供載具維修與重新噴漆以降"],
+    }));
+    if (step.done) { resCross = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resCross && resCross.abortVehicle === true && resCross.reason === "mapcard_unsellable_vehicle_abort", `2nd distinct branch rejection across calls MUST immediately bail vehicle, got ${JSON.stringify(resCross)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

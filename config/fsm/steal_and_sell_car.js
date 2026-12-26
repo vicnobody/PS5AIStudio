@@ -1031,6 +1031,15 @@
       // and check the NEXT open Pay 'n' Spray branch — only reject/bail the vehicle if `>= 2` branches reject it!
       const C_mc = globalThis.__FSM_DRIVING_CORE__;
       const isCardDecisive = (r) => Boolean(r && (r.noVehicleOnFoot || r.abortOwnCar || r.abortUnsellable || r.confirmedStolenSedan));
+      const extractBranchKey = (o, idx) => {
+        const arr = (o && Array.isArray(o.v3LiveOCRSample)) ? o.v3LiveOCRSample : [];
+        const joinedB = arr.join(" ").replace(/\s+/g, "");
+        const mB = joinedB.match(/給點顏色噴漆店[-–—:：]?([\u4e00-\u9fff]{2,4})/);
+        return (mB && mB[1]) ? mB[1] : ("branch_" + idx);
+      };
+      if (!globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ || typeof globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ !== "object") {
+        globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
+      }
       let activeBranchIdx = branchIndex;
       let mapCardRes = { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
       let rejectedBranches = 0;
@@ -1054,10 +1063,19 @@
             }
           }
         }
+        if (mapCardRes.confirmedStolenSedan) {
+          globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
+        }
         const routeBranchCooldown = Boolean(ctx.obs && ctx.obs.route && ctx.obs.route.destOnCooldown === true);
         const branchCooldownCandidate = Boolean(mapCardRes.noInterestBranch || routeBranchCooldown);
-        if (!mapCardRes.noVehicleOnFoot && !mapCardRes.abortOwnCar && branchCooldownCandidate) {
+        if (!mapCardRes.noVehicleOnFoot && !mapCardRes.abortOwnCar && !mapCardRes.heavyUnsellableCard && branchCooldownCandidate) {
           rejectedBranches++;
+          globalThis.__PAYNSPRAY_REJECTED_BRANCHES__[extractBranchKey(ctx.obs, activeBranchIdx)] = true;
+          const distinctRejNow = Object.keys(globalThis.__PAYNSPRAY_REJECTED_BRANCHES__).length;
+          if (distinctRejNow >= 2) {
+            rejectedBranches = Math.max(rejectedBranches, distinctRejNow);
+            break;
+          }
           if (branchTry === 0 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
             skippedCooldownBranch = true;
             activeBranchIdx = (activeBranchIdx + 1) % 6;
@@ -1068,13 +1086,17 @@
         }
         break;
       }
+      const distinctRejectedCount = Object.keys(globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ || {}).length;
       const hardAbortUnsellable = Boolean(
-        mapCardRes.abortUnsellable && (
-          !mapCardRes.noInterestBranch ||
-          rejectedBranches >= 2
-        )
+        mapCardRes.heavyUnsellableCard ||
+        rejectedBranches >= 2 ||
+        distinctRejectedCount >= 2 ||
+        (mapCardRes.abortUnsellable && !mapCardRes.noInterestBranch)
       );
       if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || hardAbortUnsellable) {
+        if (hardAbortUnsellable || mapCardRes.abortOwnCar) {
+          globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
+        }
         for (let mcA = 0; mcA < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcA++) {
           let at = 0;
           while (at < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
@@ -2097,6 +2119,7 @@
         summary.sold = verifiedTopSale;
         if (summary.sold) {
           causalVehicleLatched = false;
+          globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
           summary.payNSpraySkippedAlreadyActive = false;
           summary.alreadyInVehicle = false;
@@ -3670,6 +3693,7 @@
         if (wpRes && wpRes.noVehicleOnFoot) {
           // Pit Stop 97 (#893): Map card confirmed `$ 無載具可出售` (on foot!) -> return straight to sedan search (NO △ exit!).
           causalVehicleLatched = false;
+          globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
           summary.alreadyInVehicle = false;
           summary.stolen = false;
@@ -3699,6 +3723,7 @@
             mcWalk += stepDt(ctx.obs);
           }
           causalVehicleLatched = false;
+          globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
           summary.alreadyInVehicle = false;
           summary.stolen = false;
