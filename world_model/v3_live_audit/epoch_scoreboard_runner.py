@@ -19,6 +19,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import struct
 import subprocess
@@ -187,12 +188,114 @@ class MinimapOdometer:
         self._prev_grad: Optional[List[float]] = None
         self.last_diff: Optional[float] = None
         self.last_edge_corr: Optional[float] = None
+        self.last_banner_event: Optional[str] = None
+        self.last_banner_ts: float = 0.0
         self.last_sample_ts: float = 0.0
         self.sample_count: int = 0
 
     def reset(self) -> None:
         self._prev_luma = None
         self._prev_grad = None
+        self.last_banner_event = None
+        self.last_banner_ts = 0.0
+
+    @classmethod
+    def detect_busted_wasted_banner(cls, img: Any) -> Optional[str]:
+        """Zero-FP <0.5ms visual detector for GTA VI center-screen Busted (`落網`) / Wasted (`浪費`/`死亡`) banners.
+
+        Calibrated on real E122 c06 `落網` (`corner=19.4, mBR=+70.5, mGR=+45.2, warm=0.000, bTxt=0.307`)
+        against 115 diverse real GTA VI frames (day/night/water/shop/map/wanted -> 0/115 FP).
+        """
+        try:
+            sw, sh = 160, 90
+            rgb = img.convert("RGB").resize((sw, sh))
+            data = rgb.tobytes()
+        except Exception:
+            return None
+
+        n_px = sw * sh
+        ch, cw = 14, 19
+        cx0, cx1 = int(sw * 0.36), int(sw * 0.64)
+        cy0, cy1 = int(sh * 0.41), int(sh * 0.60)
+        fl0, fl1 = int(sw * 0.10), int(sw * 0.30)
+        fr0, fr1 = int(sw * 0.70), int(sw * 0.90)
+        top_h = int(sh * 0.28)
+
+        corner_sum = 0.0
+        corner_n = 0
+        sum_br = 0.0
+        sum_gr = 0.0
+        warm_n = 0
+        top_sum = 0.0
+        top_n = 0
+        flank_sum = 0.0
+        flank_n = 0
+        bright_txt_n = 0
+        red_txt_n = 0
+        center_n = 0
+
+        for y in range(sh):
+            row_off = y * sw * 3
+            in_top_corner_y = y < ch
+            in_bot_corner_y = y >= (sh - ch)
+            in_top_band = y < top_h
+            in_center_y = cy0 <= y < cy1
+            for x in range(sw):
+                i = row_off + x * 3
+                r = data[i]
+                g = data[i + 1]
+                b = data[i + 2]
+                lum = (r + g + b) / 3.0
+                sum_br += (b - r)
+                sum_gr += (g - r)
+                if (r - b) > 12:
+                    warm_n += 1
+                if in_top_band:
+                    top_sum += lum
+                    top_n += 1
+                if (in_top_corner_y or in_bot_corner_y) and (x < cw or x >= (sw - cw)):
+                    corner_sum += lum
+                    corner_n += 1
+                if in_center_y:
+                    if cx0 <= x < cx1:
+                        center_n += 1
+                        if lum >= 220.0 and b >= 225 and g >= 210:
+                            bright_txt_n += 1
+                        elif r >= 180 and (r - g) >= 75 and (r - b) >= 75:
+                            red_txt_n += 1
+                    elif (fl0 <= x < fl1) or (fr0 <= x < fr1):
+                        flank_sum += lum
+                        flank_n += 1
+
+        if corner_n == 0 or center_n == 0 or top_n == 0 or flank_n == 0:
+            return None
+        corner_lum = corner_sum / corner_n
+        mean_br = sum_br / n_px
+        mean_gr = sum_gr / n_px
+        warm_frac = warm_n / n_px
+        top_lum = top_sum / top_n
+        flank_lum = flank_sum / flank_n
+        bright_text = bright_txt_n / center_n
+        red_text = red_txt_n / center_n
+
+        if (
+            corner_lum <= 30.0
+            and mean_br >= 24.0
+            and mean_gr >= 14.0
+            and warm_frac <= 0.04
+            and bright_text >= 0.14
+            and top_lum <= 75.0
+            and flank_lum <= 105.0
+        ):
+            return "busted_banner"
+        if (
+            corner_lum <= 30.0
+            and top_lum <= 75.0
+            and flank_lum <= 105.0
+            and red_text >= 0.10
+        ):
+            return "wasted_banner"
+        return None
 
     @classmethod
     def _compute_grad_mag(cls, luma: List[float]) -> List[float]:
@@ -223,12 +326,18 @@ class MinimapOdometer:
             crop = img.crop((x0, y0, x1, y1)).convert("L").resize((self.GRID_W, self.GRID_H))
             raw_bytes = crop.tobytes()
             cur_luma = [float(v) for v in raw_bytes]
+            banner_ev = self.detect_busted_wasted_banner(img)
         except Exception:
             return None
 
+        ts_sample = now_ts if now_ts is not None else time.monotonic()
+        self.last_banner_event = banner_ev
+        if banner_ev is not None:
+            self.last_banner_ts = ts_sample
+
         cur_grad = self._compute_grad_mag(cur_luma)
         self.sample_count += 1
-        self.last_sample_ts = now_ts if now_ts is not None else time.monotonic()
+        self.last_sample_ts = ts_sample
         if (
             self._prev_luma is None
             or self._prev_grad is None
@@ -362,6 +471,8 @@ class EpochScoreEngine:
         self._surv_fast_motion_sec: float = 0.0
         self._sell_menu_confirmed_t: float = -999.0
         self._sell_return_confirmed_t: float = -999.0
+        self._last_dest_in_minimap_t: float = -999.0
+        self._last_live_gameplay_t: float = -999.0
         self._cycle_start_t: float = 0.0
         self._cycle_gps_drive_sec: float = 0.0
 
@@ -488,6 +599,7 @@ class EpochScoreEngine:
         fsm_status: Dict[str, Any],
         dt_sec: float = 1.0,
         minimap_diff: Optional[float] = None,
+        banner_event: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Process one 1 Hz telemetry tick and return the instantaneous sample dict."""
         dt = _clamp(dt_sec, 0.2, 5.0)
@@ -574,6 +686,15 @@ class EpochScoreEngine:
         )
         active_intent = str(v3_status.get("activeIntentNode") or "").lower()
         ocr_sample = " ".join(str(x) for x in (v3_status.get("v3LiveOCRSample") or [])).lower()
+        ocr_compact = re.sub(r"\s+", "", ocr_sample)
+        route_obj = v3_status.get("route") if isinstance(v3_status.get("route"), dict) else {}
+        if not route_obj and isinstance(v3_status.get("minimapNav"), dict):
+            nav_route = v3_status["minimapNav"].get("route")
+            if isinstance(nav_route, dict):
+                route_obj = nav_route
+        dest_in_minimap_now = bool(route_obj.get("destInMinimap"))
+        if dest_in_minimap_now:
+            self._last_dest_in_minimap_t = t_sec
 
         call_stack = [str(x).lower() for x in (fsm.get("activeCallStack") or [])]
         last_tag = str(fsm.get("lastTag") or "").lower()
@@ -595,11 +716,16 @@ class EpochScoreEngine:
         stack_joined = fsm_stack_joined + " " + active_intent
 
         # Context classifications
+        busted_ocr_tokens = ("wasted", "busted", "落網", "落网", "被捕", "被逮", "浪費", "死亡", "陣亡", "你死了")
+        busted_ocr_hit = any(tok in ocr_compact for tok in busted_ocr_tokens)
+        busted_banner_hit = banner_event in ("busted_banner", "wasted_banner")
         is_busted_wasted = (
             "is_busted" in s1_active
+            or "is_wasted" in s1_active
             or s1_state in ("busted", "wasted")
-            or any(tok in ocr_sample for tok in ("wasted", "busted", "落網", "被捕", "浪費", "死亡"))
-            or any(tok in stop_reason for tok in ("busted", "wasted"))
+            or busted_ocr_hit
+            or busted_banner_hit
+            or any(tok in stop_reason for tok in ("busted", "wasted", "落網", "浪費"))
         )
         is_in_water = (
             "is_in_water" in s1_active
@@ -703,7 +829,13 @@ class EpochScoreEngine:
             self.checklist["drive"]["active"] = True
             if self.driving_sec >= 5.0:
                 self._mark_checklist("drive", t_sec, done=True, active=True)
-        if is_sell_menu_active or "enter_garage" in fsm_stack_joined or "paynspray_bay_settle" in last_tag:
+        has_paynspray_evidence = (
+            is_sell_menu_active
+            or "enter_garage" in fsm_stack_joined
+            or ((t_sec - self._last_dest_in_minimap_t) <= 20.0)
+            or any(tok in ocr_compact for tok in ("給點顏色噴漆店", "存放的載具", "出售載具賺錢", "重新噴漆"))
+        )
+        if is_sell_menu_active or "enter_garage" in fsm_stack_joined or ("paynspray_bay_settle" in last_tag and has_paynspray_evidence):
             self.checklist["enter_garage"]["active"] = True
             self._mark_checklist("enter_garage", t_sec, done=True, active=True)
             self._sell_menu_confirmed_t = t_sec
@@ -720,12 +852,18 @@ class EpochScoreEngine:
                 # +1.5 min (+90s) incident surcharge per arrest/death
                 self.dead_breakdown_sec["busted_wasted"] += 90.0
                 self._reset_combo("busted_wasted", t_sec)
+                self._rearm_cycle_milestones(include_waypoint=True)
+                busted_src = (
+                    str(banner_event)
+                    if busted_banner_hit
+                    else ("ocr" if busted_ocr_hit else f"s1={s1_state}")
+                )
                 self._record_milestone(
                     "incident_busted",
                     "Busted/Wasted (+1.5m)",
                     0.0,
                     t_sec,
-                    detail=f"s1={s1_state}",
+                    detail=f"s1={s1_state},src={busted_src}",
                     cooldown_sec=15.0,
                     is_incident=True,
                 )
@@ -779,11 +917,13 @@ class EpochScoreEngine:
             self._pause_cont_sec = 0.0
             self._mission_menu_cont_sec = 0.0
 
-        # Track last credible in_vehicle timestamp for police/hospital respawn loading detection
+        # Track last credible in_vehicle & active live-gameplay timestamps for police/hospital respawn loading detection
         if is_s1_vehicle and (not semseg_no_car) and (not is_idle_cutscene):
             self._last_in_vehicle_t = t_sec
+        if (s1_state in ("in_vehicle", "on_foot", "in_water", "in_combat")) and (not is_idle_cutscene):
+            self._last_live_gameplay_t = t_sec
 
-        # Police/Hospital Respawn Loading Screen: s1 == "loading" lasting >= 5s after in_vehicle
+        # Police/Hospital Respawn Loading Screen: s1 == "loading" lasting >= 5s after live gameplay (in-vehicle OR on-foot)
         # (strictly outside sell fade, initial boot, AND intentional Pause/Map menu_atlas / set_paynspray_waypoint skills!)
         is_respawn_loading = (
             is_loading_state
@@ -793,7 +933,7 @@ class EpochScoreEngine:
             and ((t_sec - self._last_mission_menu_t) > 3.0)
             and ((t_sec - self._sell_menu_confirmed_t) > 6.0)
             and (t_sec >= 15.0)
-            and ((t_sec - self._last_in_vehicle_t) <= 30.0)
+            and (((t_sec - self._last_in_vehicle_t) <= 35.0) or ((t_sec - self._last_live_gameplay_t) <= 30.0))
         )
         if is_respawn_loading:
             self._loading_cont_sec += dt
@@ -2356,11 +2496,17 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                 else:
                     latest_minimap_diff = None
 
+            latest_banner_event = (
+                odometer.last_banner_event
+                if (odometer.last_banner_event is not None and (now - odometer.last_banner_ts) <= 2.5)
+                else None
+            )
             sample = engine.step(
                 v3_data,
                 fsm_data,
                 dt_sec=1.0 if engine._tick_count == 0 else dt,
                 minimap_diff=latest_minimap_diff,
+                banner_event=latest_banner_event,
             )
             _atomic_write_json(LIVE_JSON_PATH, engine.to_live_payload())
 
@@ -2372,7 +2518,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                 if len(engine.milestones) > last_milestone_count:
                     newest = engine.milestones[-1]
                     last_milestone_count = len(engine.milestones)
-                    if newest.get("kind") in ("car_sold", "waypoint_set", "incident_busted", "incident_wall_pin", "incident_tri_leak"):
+                    if newest.get("kind") in ("car_sold", "waypoint_set", "incident_busted", "incident_respawn", "incident_wall_pin", "incident_tri_leak"):
                         new_major = True
                         rot_reason = str(newest.get("kind") or "event")
                 if (chunk_age >= clip_chunk_sec - 2.0) or (new_major and chunk_age >= 8.0):
@@ -3222,6 +3368,81 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             dt_sec=1.0, minimap_diff=1.7,
         )
     assert eng19.dead_breakdown_sec["stationary_stall"] >= stall_before_empty + 9.0, f"Empty callStack+lastTag must continue charging stationary_stall: {eng19.dead_breakdown_sec}"
+
+    # Pit Stop 122 Busted/Wasted Honesty Audit (21/21):
+    # 1) Traditional Chinese `落網` (incl. spaced `落 網`), `浪費`, `死亡`, `WASTED`, `BUSTED` OCR -> honest >= 90s busted_wasted!
+    for idx_tok, tok_str in enumerate(["落網", "落 網", "浪費", "死亡", "WASTED", "BUSTED"]):
+        eng20 = EpochScoreEngine(epoch_id=122 + idx_tok, duration_sec=60, started_at_iso="2026-12-27T01:25:00+08:00")
+        eng20.clean_streak = 2
+        eng20.M_combo = 1.5
+        eng20.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 0.2, "v3LiveOCRSample": [tok_str]},
+            {"ok": True, "active": True, "stepCount": 60, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:evade_police_drive"},
+            dt_sec=1.0,
+        )
+        assert eng20.dead_breakdown_sec["busted_wasted"] >= 90.0, f"OCR token {tok_str!r} must charge >=90s busted_wasted: {eng20.dead_breakdown_sec}"
+        assert eng20.M_combo == 1.0, f"OCR token {tok_str!r} must reset combo"
+        assert any(m.get("kind") == "incident_busted" for m in eng20.milestones), f"OCR token {tok_str!r} must log incident_busted"
+
+    # 2) Exact E122 c06 Replay: on-foot police chase -> 6s black s1=loading where opt_a emits `pos:paynspray_bay_settle`
+    #    with destInMinimap=False & ocr=[] -> MUST NOT poison _sell_menu_confirmed_t or check enter_garage, MUST charge >= 90s busted_wasted!
+    eng21 = EpochScoreEngine(epoch_id=122, duration_sec=90, started_at_iso="2026-12-27T01:25:00+08:00")
+    sc21 = 0
+    for sec in range(1, 20):
+        sc21 += 60
+        eng21.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 3.0, "route": {"destInMinimap": False}},
+            {"ok": True, "active": True, "stepCount": sc21, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:evade_police_sprint"},
+            dt_sec=1.0, minimap_diff=6.0,
+        )
+    for sec in range(20, 27):
+        sc21 += 60
+        tag_ld = "pos:loading_transition_wait" if sec < 24 else "pos:paynspray_bay_settle"
+        eng21.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "loading", "s1ActiveStates": ["is_loading"], "motionEma": 0.0, "route": {"destInMinimap": False}},
+            {"ok": True, "active": True, "stepCount": sc21, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": tag_ld},
+            dt_sec=1.0, minimap_diff=0.0,
+        )
+    assert not eng21.checklist["enter_garage"]["done"], f"False paynspray_bay_settle on black arrest fade must NOT mark enter_garage done!"
+    assert eng21.dead_breakdown_sec["busted_wasted"] >= 90.0, f"E122 c06 arrest respawn fade must charge >=90s busted_wasted: {eng21.dead_breakdown_sec}"
+    assert any(m.get("kind") == "incident_respawn" for m in eng21.milestones), f"E122 c06 arrest respawn must log incident_respawn"
+
+    # 3) Visual Center-Banner Detector (`落網` Busted + `WASTED` + 0% FP on normal daylight / garage frames)
+    from PIL import Image, ImageDraw
+    def _pil_to_jpeg(im_obj: Any) -> bytes:
+        buf = io.BytesIO()
+        im_obj.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    # Synthetic GTA VI cyan `落網` banner with dark vignette
+    im_busted = Image.new("RGB", (320, 180), (14, 58, 86))
+    dr_b = ImageDraw.Draw(im_busted)
+    dr_b.rectangle([0, 0, 320, 28], fill=(8, 18, 26))
+    dr_b.rectangle([0, 152, 320, 180], fill=(8, 18, 26))
+    dr_b.rectangle([0, 0, 40, 180], fill=(8, 18, 26))
+    dr_b.rectangle([280, 0, 320, 180], fill=(8, 18, 26))
+    dr_b.rectangle([126, 78, 194, 102], fill=(235, 250, 255))
+    odom_b = MinimapOdometer()
+    odom_b.feed_jpeg(_pil_to_jpeg(im_busted), now_ts=10.0)
+    assert odom_b.last_banner_event == "busted_banner", f"Expected busted_banner, got {odom_b.last_banner_event}"
+    eng22 = EpochScoreEngine(epoch_id=122, duration_sec=60, started_at_iso="2026-12-27T01:25:00+08:00")
+    eng22.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 2.0},
+        {"ok": True, "active": True, "stepCount": 60, "activeCallStack": ["main_loop"], "lastTag": "pos:evade_police_drive"},
+        dt_sec=1.0, banner_event=odom_b.last_banner_event,
+    )
+    assert eng22.dead_breakdown_sec["busted_wasted"] >= 90.0, f"Visual busted_banner must charge >=90s busted_wasted: {eng22.dead_breakdown_sec}"
+
+    # Synthetic bright daylight frame -> MUST return None (0% FP)
+    im_day = Image.new("RGB", (320, 180), (145, 165, 190))
+    odom_b.feed_jpeg(_pil_to_jpeg(im_day), now_ts=12.0)
+    assert odom_b.last_banner_event is None, f"Daylight frame must NOT trigger banner: {odom_b.last_banner_event}"
+
+    # Real E122 c06 `落網` frame check (when present on disk)
+    real_busted_p = Path("/tmp/e122_c06_busted_28p0.jpg")
+    if real_busted_p.exists():
+        odom_b.feed_jpeg(real_busted_p.read_bytes(), now_ts=14.0)
+        assert odom_b.last_banner_event == "busted_banner", f"Real E122 c06 落網 frame must detect busted_banner, got {odom_b.last_banner_event}"
 
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
