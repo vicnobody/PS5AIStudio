@@ -12902,6 +12902,57 @@ test("Pit Stop 100 (v101-pit100 — 2/2 Jet-Ski / Boat Prompt '駛離' / '停泊
   }
 });
 
+test("Pit Stop 101 (v102-pit101 — 1/2 E101 c04/c05 Finger-Pier Water Basin Guard): inside pos:marina_pier_escape, when waterAhead>=0.20 (narrow finger pier facing basin water!), NEVER sprints forward (ly===0.0, buttons=[]) and pivots |lx|=0.70 toward the drier side (min waterLeft/waterRight, 0 K6 masks)!", () => {
+  const hFing = createHost({ matcher: () => 0.0 });
+  hFing.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  let sawDryPierPivot = false;
+  for (let i = 0; i < 15; i++) {
+    const step = hFing.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 2.0,
+      vehFrac: 0.0,
+      upperHoodLCR: [0.80, 0.85, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      // Open marina basin ahead (wA=0.26 >= 0.20 < 0.32), water on right (0.55), drier pier on left (0.08)!
+      minimapGeo: { waterAhead: 0.26, waterLeft: 0.08, waterRight: 0.55, roadAhead: 0.0, landBearing: 0.40, landConf: 0.80 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:marina_pier_escape") {
+      assert.equal(step.action.ly, 0.0, `finger-pier waterAhead=0.26 MUST NOT sprint forward off pier, got ly=${step.action.ly}`);
+      assert.equal(step.action.lx, -0.70, `must pivot toward drier left side (wL=0.08 < wR=0.55) with lx=-0.70, got ${step.action.lx}`);
+      assert.deepEqual(Array.from(step.action.buttons || []), []);
+      sawDryPierPivot = true;
+    }
+  }
+  assert.equal(sawDryPierPivot, true, "must emit finger-pier dry-side pivot inside pos:marina_pier_escape!");
+});
+
+test("Pit Stop 101 (v102-pit101 — 2/2 E101 c07/c08 Fast Open-Ocean Yacht Abandon): cruising luxury yacht at mm=8.5 >= 6.0 in open ocean (waterSum=2.40, roadAhead=0.0, even with low landConf=0.10) triggers pos:boat_minimap_abandon within 2.5s (0 K6 masks)!", () => {
+  const hYacht = createHost({ matcher: () => 0.0 });
+  hYacht.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true });
+  let sawTriAbandon = false;
+  let resYacht = null;
+  for (let i = 0; i < 45; i++) {
+    const step = hYacht.tick(makeObs({
+      dt: 0.10,
+      s1: i < 29 ? "in_vehicle" : "on_foot",
+      engineRunning: i < 29,
+      motion: 7.5,
+      minimapDiff: 8.5, // fast yacht moving >= 6.0!
+      egoSpeed: 0.38,
+      minimapGeo: { waterAhead: 0.85, waterLeft: 0.80, waterRight: 0.75, roadAhead: 0.0, landBearing: 0.70, landConf: 0.10 },
+    }));
+    if (step.done) { resYacht = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:boat_minimap_abandon" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) sawTriAbandon = true;
+  }
+  assert.equal(sawTriAbandon, true, "fast open-ocean yacht (mm=8.5, waterSum=2.40) must fire K6-clean △ pos:boat_minimap_abandon at 2.5s!");
+  assert.equal(resYacht && resYacht.reason, "boat_minimap_abandoned");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -2276,10 +2276,11 @@
         ownOrNonSedanEgoSec = 0;
       }
 
-      // Pit Stop 85 (#842 Fix 1 — E85 c09 docked yellow canal tour boat with waterFrac=0.00 but minimapGeo waterSum=1.80!):
-      // When seated `in_vehicle` and `minimapGeo` proves we are surrounded by water with no road ahead
-      // (`(wA+wL+wR) >= 1.35 && roadAhead <= 0.12 && landConf >= 0.30`) for `>= 2.0s` (with `mm < 6.0`) or `>= 3.5s` sustained,
-      // immediately fire K6-clean `△` (`pos:boat_minimap_abandon`) and steer inland along `landBearing`!
+      // Pit Stop 85 (#842) + Pit Stop 101 (#906 E101 c07/c08 High-Speed Open-Ocean Yacht `何蘭達 托藍` Cure!):
+      // When surrounded by water with no road ahead (`(wA+wL+wR) >= 1.35 && roadAhead <= 0.12`), fire K6-clean `△`
+      // (`pos:boat_minimap_abandon`) + inland steer at `>= 2.0s` (docked `mm < 6.0`) OR `>= 2.5s` sustained EVEN AT
+      // HIGH SPEED (`mm >= 6.0` cruising open ocean!) and EVEN if open-ocean `landConf` drops low (with `!wantedRetryNow`
+      // guard against police flash)!
       const mgBoat = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
       const mgBoatConf = mgBoat ? Number(mgBoat.landConf) : 0;
       const mgBoatWaterSum = mgBoat
@@ -2288,9 +2289,13 @@
       const mgBoatRoadAhead = mgBoat ? (Number(mgBoat.roadAhead) || 0) : 1.0;
       const hasMmBoat = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmBoat = hasMmBoat ? Number(obs.minimapDiff) : 0.0;
+      const openOceanWaterValid = Boolean(
+        (Number.isFinite(mgBoatConf) && mgBoatConf >= 0.25) ||
+        (!wantedRetryNow && mgBoatWaterSum >= 2.10 && mgBoatRoadAhead <= 0.05)
+      );
       const inBoatMinimapNow = Boolean(
-        obs.s1 === "in_vehicle" &&
-        Number.isFinite(mgBoatConf) && mgBoatConf >= 0.30 &&
+        (obs.s1 === "in_vehicle" || (inDrivingContext && (Number(obs.minimapGpsConf) || 0) >= 0.20)) &&
+        openOceanWaterValid &&
         mgBoatWaterSum >= 1.35 &&
         mgBoatRoadAhead <= 0.12
       );
@@ -2298,7 +2303,7 @@
         boatMinimapGeoSec += dt;
         const triggerBoatAbandon =
           ((boatMinimapGeoSec + 1e-6) >= 2.0 && (!hasMmBoat || mmBoat < 6.0)) ||
-          (boatMinimapGeoSec + 1e-6) >= 3.5;
+          (boatMinimapGeoSec + 1e-6) >= 2.5;
         if (triggerBoatAbandon) {
           boatMinimapGeoSec = 0;
           const landB = Number.isFinite(Number(mgBoat.landBearing)) ? Number(mgBoat.landBearing) : 0.0;

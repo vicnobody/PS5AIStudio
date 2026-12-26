@@ -874,20 +874,38 @@
           track.dipStreak = 0;
           closeContactStreakSec = 0.0;
           phase = "acquire_target";
-          const pierSign = Math.abs(pLandBear) >= 0.15 ? (pLandBear >= 0 ? 1.0 : -1.0) : (pWR >= pWL ? -1.0 : 1.0);
-          const pierLx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.85) : (pierSign * 0.45), -0.85, 0.85));
-          const pierRx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.42) : (pierSign * 0.25), -0.45, 0.45));
-          yield {
-            lx: pierLx,
-            ly: -1.0,
-            rx: pierRx,
-            ry: 0,
-            r2: 0,
-            l2: 0,
-            buttons: ["cross"],
-            stage: "on_foot",
-            tag: "pos:marina_pier_escape",
-          };
+          // Pit Stop 101 (#906 E101 c04/c05 narrow marina finger-pier water-basin guard!):
+          // ALWAYS check `pWA >= 0.20` — if open water lies directly ahead, NEVER sprint forward off the finger pier!
+          // Pivot strictly along the dry pier (`|lx| = 0.70` toward whichever side has LOWER `waterLeft`/`waterRight`, `ly = 0.0`)!
+          if (pWA >= 0.20) {
+            const drySideSign = pWL <= pWR ? -1.0 : 1.0;
+            yield {
+              lx: round4(drySideSign * 0.70),
+              ly: 0.0,
+              rx: round4(drySideSign * 0.35),
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:marina_pier_escape",
+            };
+          } else {
+            const pierSign = Math.abs(pLandBear) >= 0.15 ? (pLandBear >= 0 ? 1.0 : -1.0) : (pWR >= pWL ? -1.0 : 1.0);
+            const pierLx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.85) : (pierSign * 0.45), -0.85, 0.85));
+            const pierRx = round4(clamp(Math.abs(pLandBear) >= 0.15 ? (pLandBear * 0.42) : (pierSign * 0.25), -0.45, 0.45));
+            yield {
+              lx: pierLx,
+              ly: -1.0,
+              rx: pierRx,
+              ry: 0,
+              r2: 0,
+              l2: 0,
+              buttons: ["cross"],
+              stage: "on_foot",
+              tag: "pos:marina_pier_escape",
+            };
+          }
           const pdt = stepDt(ctx.obs);
           totalElapsed += pdt;
           continue;
