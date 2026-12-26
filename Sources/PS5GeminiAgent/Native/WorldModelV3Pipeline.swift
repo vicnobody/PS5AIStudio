@@ -5880,6 +5880,23 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let longRouteExitingEdge = gpsDetected && !activePts.isEmpty && preEdgeTouches > maxAllowedEdgeTouches
         let arrowProbeExclR2 = (rMax * 1.15) * (rMax * 1.15)
 
+        // Stage-5.5.1: Coarse 6x4 minimap police-flash probe (< 0.001 ms CPU) detecting 1★+ red/blue siren
+        // or dark-blue search-zone overlay that washes out the perspective-tapered top end of a distant GPS line!
+        let isPoliceFlashingMinimap: Bool = {
+            var flashHits = 0
+            for gy in 0..<4 {
+                let py = y0 + ((gy * 2 + 1) * roiH) / 8
+                for gx in 0..<6 {
+                    let px = x0 + ((gx * 2 + 1) * roiW) / 12
+                    let (r, g, b) = sampleRGB(px, py)
+                    let isRed = (r >= 130 && (r - g) >= 40 && (r - b) >= 40)
+                    let isBlue = (b >= 70 && (b - r) >= 40 && (b - g) >= 26 && Double(b - g) > Double(g - r) * 0.90)
+                    if isRed || isBlue { flashHits += 1 }
+                }
+            }
+            return flashHits >= 4
+        }()
+
         // Stage-5.5 Destination Lock Priority 1: Interior Pay 'n' Spray Mint-Emerald/Cyan Icon Badge
         // Locks onto the exact center of the Pay 'n' Spray badge continuously from 25m -> 10m -> 5m -> 0m (on top of icon!),
         // while guarding probes against the player arrow disc whenever a long highway route exits the minimap edge.
@@ -5951,16 +5968,19 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let bdx = bcx - discCX
                     let bdy = bcy - discCY
                     let bDist = sqrt(bdx * bdx + bdy * bdy)
-                    destInMinimap = true
-                    if bDist >= onTopBadgeDist {
-                        let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
-                        let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
-                        destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
-                        destDistNorm = max(0.0, min(1.0, bDist / fwdSpanAll))
-                    } else {
-                        // Directly on top of the Pay 'n' Spray icon (< ~4px / < 3m) -> hold arrival lock!
-                        destBearing = 0.0
-                        destDistNorm = 0.0
+                    // Stage-5.5.1: Reject outer-rim pinned badges (bDist > 0.78 * fwdSpanAll) so 0.25+ mi icons never spoof arrival!
+                    if bDist <= fwdSpanAll * 0.78 {
+                        destInMinimap = true
+                        if bDist >= onTopBadgeDist {
+                            let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
+                            let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
+                            destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
+                            destDistNorm = max(0.0, min(1.0, bDist / fwdSpanAll))
+                        } else {
+                            // Directly on top of the Pay 'n' Spray icon (< ~4px / < 3m) -> hold arrival lock!
+                            destBearing = 0.0
+                            destDistNorm = 0.0
+                        }
                     }
                 }
             }
@@ -6227,7 +6247,11 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let tdy = tipY - discCY
                     let tipDist = sqrt(tdx * tdx + tdy * tdy)
                     let strictlyInside = (tipX > innerX0 && tipX < innerX1 && tipY > innerY0 && tipY < innerY1)
-                    if strictlyInside && tipDist <= fwdSpan * 0.85 {
+                    // Stage-5.5.1: Without a Priority-1 interior badge, reject perspective-tapered horizon tips
+                    // (top 26% of 3D minimap or > 0.52*fwdSpan; tightened to <= 0.38*fwdSpan while 1★+ siren flashes wash out distant cyan!).
+                    let horizonFloorY = Double(y0) + Double(roiH) * 0.26
+                    let maxTerminusDist = isPoliceFlashingMinimap ? (fwdSpan * 0.38) : (fwdSpan * 0.52)
+                    if strictlyInside && tipY > horizonFloorY && tipDist <= maxTerminusDist {
                         destInMinimap = true
                         if tipDist >= minDestDist {
                             let destHeadingDeg = atan2(tdx, -tdy) * 180.0 / Double.pi
