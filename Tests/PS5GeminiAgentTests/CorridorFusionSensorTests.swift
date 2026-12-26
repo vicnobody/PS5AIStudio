@@ -2739,6 +2739,107 @@ final class CorridorFusionSensorTests: XCTestCase {
             }
         }
     }
+
+    func testStage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry() throws {
+        // 1) Nil fallback -> [0.85, 0.85]
+        let nilOut = WorldModelV3Pipeline.computeLowerWingDepthLR(nil)
+        XCTAssertEqual(nilOut.count, 2)
+        XCTAssertEqual(nilOut[0], 0.85, accuracy: 1e-6)
+        XCTAssertEqual(nilOut[1], 0.85, accuracy: 1e-6)
+
+        // 2) Synthetic 144x256 FP16 depth map:
+        //    - Open background nearness = 0.12 (clearance 0.88)
+        //    - Center ego hood nearness = 0.96 across x=[0.30..0.70], y=[0.52..0.90] (MUST be ignored!)
+        //    - Left lower-wing corner obstacle (e.g. E106 doorway white IBC tank at y=[0.51..0.66], x=[0.06..0.24], near=0.82 -> clearance ~0.18!)
+        //    - Right lower-wing stays open (near=0.12 -> clearance ~0.88!)
+        let h = 144, w = 256
+        let dArr = try MLMultiArray(shape: [1, 1, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+        let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+        let sH = dArr.strides[2].intValue
+        let sW = dArr.strides[3].intValue
+        for y in 0..<h {
+            for x in 0..<w {
+                dPtr[y * sH + x * sW] = Float16(0.12)
+            }
+        }
+        // Paint center ego hood (x=[0.30..0.70], y=[0.52..0.90], near=0.96)
+        for y in Int(0.52 * Double(h))..<Int(0.90 * Double(h)) {
+            for x in Int(0.30 * Double(w))..<Int(0.70 * Double(w)) {
+                dPtr[y * sH + x * sW] = Float16(0.96)
+            }
+        }
+        let hoodOnly = WorldModelV3Pipeline.computeLowerWingDepthLR(dArr)
+        XCTAssertGreaterThan(hoodOnly[0], 0.82, "Center ego hood must NOT pollute left lower wing, got \(hoodOnly[0])")
+        XCTAssertGreaterThan(hoodOnly[1], 0.82, "Center ego hood must NOT pollute right lower wing, got \(hoodOnly[1])")
+
+        // Now place a close low obstacle (IBC tank / bollard) on left front-fender wing (x=[0.06..0.24], y=[0.51..0.66], near=0.82)
+        for y in Int(0.51 * Double(h))..<Int(0.66 * Double(h)) {
+            for x in Int(0.06 * Double(w))..<Int(0.24 * Double(w)) {
+                dPtr[y * sH + x * sW] = Float16(0.82)
+            }
+        }
+        let leftBlocked = WorldModelV3Pipeline.computeLowerWingDepthLR(dArr)
+        XCTAssertLessThan(leftBlocked[0], 0.25, "Low left corner obstacle at (x=0.12, y=0.58) must drop leftFenderClearance < 0.25, got \(leftBlocked[0])")
+        XCTAssertGreaterThan(leftBlocked[1], 0.82, "Open right corner must remain > 0.82, got \(leftBlocked[1])")
+        // Verify corridorDepth9 (y=[0.30..0.55]) stays largely unaware of low y=[0.54..0.66] obstacle when tested purely at y=[0.56..0.70]!
+        let dLow = try MLMultiArray(shape: [1, 1, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+        let dLowPtr = dLow.dataPointer.bindMemory(to: Float16.self, capacity: dLow.count)
+        for i in 0..<dLow.count { dLowPtr[i] = Float16(0.12) }
+        for y in Int(0.56 * Double(h))..<Int(0.70 * Double(h)) {
+            for x in Int(0.74 * Double(w))..<Int(0.94 * Double(w)) {
+                dLowPtr[y * sH + x * sW] = Float16(0.84)
+            }
+        }
+        let rightLow = WorldModelV3Pipeline.computeLowerWingDepthLR(dLow)
+        XCTAssertGreaterThan(rightLow[0], 0.82)
+        XCTAssertLessThan(rightLow[1], 0.22, "Low right corner obstacle at y=[0.56..0.70] must drop rightFenderClearance < 0.22, got \(rightLow[1])")
+
+        // 3) MinimalObs -> JS ctx.obs.lowerWingDepthLR + V3ClipFrameTelemetry + /help/fsm?format=json
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_stage563_wing", function*(ctx, cfg) {
+          while (true) {
+            const w = ctx.obs.lowerWingDepthLR || [0.85, 0.85];
+            yield {
+              lx: Number(w[0]),
+              ly: Number(w[1]),
+              tag: "wing:" + Number(w[0]).toFixed(2) + ":" + Number(w[1]).toFixed(2)
+            };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage563_wing").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle", motion: 1.0, zDelta: 0.0, dt: 1.0 / 60.0, engineRunning: true,
+            lowerWingDepthLR: [0.18, 0.88],
+            mlAct: MinimalAction(), rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.lx, 0.18, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ly, 0.88, accuracy: 1e-4)
+        XCTAssertEqual(res.action.tag, "wing:0.18:0.88")
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_vehicle", motionEma: 1.0, upperHoodLCR: [0.8, 0.8, 0.8], rawFrameDiff: 0,
+            actConf: 0.8, rawActConf: 0.9, oodConf: 0.9, rawNeuralRiskProb: 0.1,
+            fsmActive: true, fsmDryRun: false, fsmTag: "pos:final_garage_homing", fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(), divergenceDetected: false,
+            lowerWingDepthLR: [0.18, 0.88]
+        )
+        let telDict = tel.toDictionary()
+        let loggedWing = try XCTUnwrap(telDict["lowerWingDepthLR"] as? [Double])
+        XCTAssertEqual(loggedWing.count, 2)
+        XCTAssertEqual(loggedWing[0], 0.18, accuracy: 1e-3)
+        XCTAssertEqual(loggedWing[1], 0.88, accuracy: 1e-3)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertTrue((obsSchema?["lowerWingDepthLR"] ?? "").contains("leftFenderClearance"))
+    }
 }
 
 #if !canImport(XCTest)
@@ -2879,6 +2980,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock() throws {
         try CorridorFusionSensorTests().testStage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock()
     }
+
+    @Test func stage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry() throws {
+        try CorridorFusionSensorTests().testStage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2985,6 +3090,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock", {
             try CorridorFusionSensorTests().testStage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock()
+        }),
+        ("CorridorFusionSensorTests.testStage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry", {
+            try CorridorFusionSensorTests().testStage563LowerWingDepthLRCornerObstacleVsCenterHoodMinimalObsAndTelemetry()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

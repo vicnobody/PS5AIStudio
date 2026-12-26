@@ -806,6 +806,7 @@ public final class NativeLANWebServer: @unchecked Sendable {
                     (out.s1.upperHoodClearanceRight * 1000.0).rounded() / 1000.0
                 ]
                 resp["corridorDepth9"] = out.s1.corridorDepth9.map { ($0 * 1000.0).rounded() / 1000.0 }
+                resp["lowerWingDepthLR"] = out.s1.lowerWingDepthLR.map { ($0 * 1000.0).rounded() / 1000.0 }
                 resp["corridorRoad9"] = out.s1.corridorRoad9.map { ($0 * 1000.0).rounded() / 1000.0 }
                 resp["poleProx9"] = out.s1.poleProx9.map { ($0 * 1000.0).rounded() / 1000.0 }
                 resp["pillarCenterProx"] = (out.s1.pillarCenterProx * 1000.0).rounded() / 1000.0

@@ -27,6 +27,7 @@ public struct MinimalObs {
     public let modelVersion: String
     public let qteCls: Int
     public let corridorDepth9: [Double]
+    public let lowerWingDepthLR: [Double]
     public let corridorRoad9: [Double]
     public let poleProx9: [Double]
     public let pillarCenterProx: Double
@@ -76,6 +77,7 @@ public struct MinimalObs {
         modelVersion: String = "",
         qteCls: Int = 0,
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
+        lowerWingDepthLR: [Double] = [0.85, 0.85],
         corridorRoad9: [Double] = Array(repeating: 0.5, count: 9),
         poleProx9: [Double] = Array(repeating: 0.0, count: 9),
         pillarCenterProx: Double = 0.0,
@@ -109,6 +111,9 @@ public struct MinimalObs {
         let safeDepth9: [Double] = (corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
         }
+        let safeLowerWingLR: [Double] = (lowerWingDepthLR.count == 2 ? lowerWingDepthLR : [0.85, 0.85]).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
         let safeRoad9: [Double] = (corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
         }
@@ -137,6 +142,7 @@ public struct MinimalObs {
         self.modelVersion = modelVersion
         self.qteCls = qteCls
         self.corridorDepth9 = safeDepth9
+        self.lowerWingDepthLR = safeLowerWingLR
         self.corridorRoad9 = safeRoad9
         self.poleProx9 = safePoleProx9
         self.pillarCenterProx = pillarCenterProx.isFinite ? max(0.0, min(1.0, pillarCenterProx)) : 0.0
@@ -738,6 +744,9 @@ public final class V3MinimalFSMHost {
         let safeCorridorDepth9: [Double] = (obs.corridorDepth9.count == 9 ? obs.corridorDepth9 : Array(repeating: 0.85, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
         }
+        let safeLowerWingLR: [Double] = (obs.lowerWingDepthLR.count == 2 ? obs.lowerWingDepthLR : [0.85, 0.85]).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
         let safeCorridorRoad9: [Double] = (obs.corridorRoad9.count == 9 ? obs.corridorRoad9 : Array(repeating: 0.5, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.5
         }
@@ -767,6 +776,7 @@ public final class V3MinimalFSMHost {
             "modelVersion": obs.modelVersion,
             "qteCls": obs.qteCls,
             "corridorDepth9": safeCorridorDepth9,
+            "lowerWingDepthLR": safeLowerWingLR,
             "corridorRoad9": safeCorridorRoad9,
             "poleProx9": safePoleProx9,
             "pillarCenterProx": max(0.0, min(1.0, safeFinite(obs.pillarCenterProx))),

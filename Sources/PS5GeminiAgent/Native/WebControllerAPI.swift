@@ -761,6 +761,7 @@ public enum WebControllerHelpDocs {
                 "dt": "number (tick delta seconds, 1/120..0.1)",
                 "engineRunning": "boolean (latched true once vehicle moves)",
                 "upperHoodLCR": "number[3] ([uL, uC, uR] upper-hood y=[30%..55%] p85 depth clearance in [0..1])",
+                "lowerWingDepthLR": "number[2] (Stage-5.6.3 [leftFenderClearance, rightFenderClearance] lower outer-wing y=[50%..72%], x=[4%..28%] & [72%..96%] p85 depth clearance in [0..1]; catches low curbs, bollards & doorway IBC tanks while staying clear of center ego hood x=[28%..72%] and minimap y>=75.8%)",
                 "rawFrameDiff": "number (64x36 center-crop raw frame luminance diff; >35 flags crash-cam cut)",
                 "minimapDiff": "number (traffic-immune & 1★+ police-flash-immune bottom-left minimap 4-tap 32x18 ROI [0.03..0.21, 0.78..0.94] zero-mean L1 pixel odometer with street-edge gradient correlation gate during police siren/search-zone flashes; rolling 0.5s max-of-nonzero + 0.5s anchor so 30fps-in-54Hz duplicates never alias to 0; <1.2 flags wedged/stationary vehicle even while 1★+ flashing)",
                 "poleProx9": "number[9] (windshield corridor y=[28%..62%], x=[10%..90%] per-bin 95th-pct !roadSeg near-depth proximity in [0..1]; >=0.65 flags thin poles/pillars)",

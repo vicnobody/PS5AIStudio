@@ -86,6 +86,7 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let closingRateC: Double
     public let depthCue6: [Double]
     public let corridorDepth9: [Double]
+    public let lowerWingDepthLR: [Double]
     public let roadSeg9: [Double]
     public let poleProx9: [Double]
     public let pillarCenterProx: Double
@@ -149,6 +150,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         closingRateC: Double = 0.0,
         depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
+        lowerWingDepthLR: [Double] = [0.85, 0.85],
         roadSeg9: [Double] = Array(repeating: 0.5, count: 9),
         poleProx9: [Double] = Array(repeating: 0.0, count: 9),
         pillarCenterProx: Double = 0.0,
@@ -191,6 +193,9 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.closingRateC = closingRateC
         self.depthCue6 = depthCue6.count == 6 ? depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         self.corridorDepth9 = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
+        self.lowerWingDepthLR = (lowerWingDepthLR.count == 2 ? lowerWingDepthLR : [0.85, 0.85]).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
         self.roadSeg9 = roadSeg9.count == 9 ? roadSeg9 : Array(repeating: 0.5, count: 9)
         self.poleProx9 = poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)
         self.pillarCenterProx = pillarCenterProx
@@ -219,6 +224,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         let lcr = upperHoodLCR.prefix(3).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         let dCue6 = depthCue6.prefix(6).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         let cDepth9 = corridorDepth9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
+        let lWingLR = lowerWingDepthLR.prefix(2).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         let rSeg9 = roadSeg9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         let pProx9 = poleProx9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         return [
@@ -234,6 +240,7 @@ public struct V3ClipFrameTelemetry: Sendable {
             "closingRateC": V3LiveClipRecorder.safeRound(closingRateC, decimals: 4),
             "depthCue6": dCue6,
             "corridorDepth9": cDepth9,
+            "lowerWingDepthLR": lWingLR,
             "roadSeg9": rSeg9,
             "corridorRoad9": rSeg9,
             "poleProx9": pProx9,

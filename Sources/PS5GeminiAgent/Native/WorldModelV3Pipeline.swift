@@ -883,6 +883,8 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
     public let upperHoodClearanceRight: Double
     /// Pure-CPU 9-bin upper-hood depth clearance (`y in [30%..55%]`, `x in [5%..95%]`, 85th percentile `1 - nearness` in [0, 1]).
     public let corridorDepth9: [Double]
+    /// Stage-5.6.3: Pure-CPU 2-wing lower front-fender corner depth clearance (`y in [50%..72%]`, `x in [4%..28%]` & `[72%..96%]`, 85th percentile `1 - nearness` in [0, 1]; avoids center hood `x in [28%..72%]` and minimap `y >= 75.8%`).
+    public let lowerWingDepthLR: [Double]
     /// Pure-CPU 9-bin SemSeg road-minus-obstacle score (`y in [38%..78%]`, `x in [5%..95%]`, clamped to [0, 1]).
     public let corridorRoad9: [Double]
     /// Pure-CPU 9-bin thin-pole / concrete-pillar detector (`y in [28%..62%]`, `x in [10%..90%]`, 95th-pct nearness of `!roadSeg` pixels in [0, 1]).
@@ -946,6 +948,7 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         upperHoodClearanceCenter: Double = 0.85,
         upperHoodClearanceRight: Double = 0.85,
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
+        lowerWingDepthLR: [Double] = [0.85, 0.85],
         corridorRoad9: [Double] = Array(repeating: 0.5, count: 9),
         poleProx9: [Double] = Array(repeating: 0.0, count: 9),
         pillarCenterProx: Double = 0.0,
@@ -986,6 +989,9 @@ public struct V3S1Perception: Codable, Equatable, Sendable {
         self.upperHoodClearanceCenter = upperHoodClearanceCenter
         self.upperHoodClearanceRight = upperHoodClearanceRight
         self.corridorDepth9 = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
+        self.lowerWingDepthLR = (lowerWingDepthLR.count == 2 ? lowerWingDepthLR : [0.85, 0.85]).map {
+            $0.isFinite ? max(0.0, min(1.0, $0)) : 0.85
+        }
         self.corridorRoad9 = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
         self.poleProx9 = (poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)).map {
             $0.isFinite ? max(0.0, min(1.0, $0)) : 0.0
@@ -3642,6 +3648,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "upperHoodLCR": [out.s1.upperHoodClearanceLeft, out.s1.upperHoodClearanceCenter, out.s1.upperHoodClearanceRight],
             "minimapNav": out.s1.minimapNav.toDictionary(depthClearanceLCR: [out.s1.depthClearanceLeft, out.s1.depthClearanceCenter, out.s1.depthClearanceRight]),
             "corridorDepth9": out.s1.corridorDepth9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.85 },
+            "lowerWingDepthLR": out.s1.lowerWingDepthLR.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.85 },
             "corridorRoad9": out.s1.corridorRoad9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.5 },
             "poleProx9": out.s1.poleProx9.map { $0.isFinite ? ($0 * 1000.0).rounded() / 1000.0 : 0.0 },
             "pillarCenterProx": out.s1.pillarCenterProx.isFinite ? (out.s1.pillarCenterProx * 1000.0).rounded() / 1000.0 : 0.0,
@@ -4548,6 +4555,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         )
         let (uClearL, uClearC, uClearR) = Self.computeUpperHoodDepthClearance(depthArr)
         let corridorDepth9 = Self.computeCorridorDepth9(depthArr)
+        let lowerWingDepthLR = Self.computeLowerWingDepthLR(depthArr)
         let corridorRoad9 = Self.computeCorridorRoad9(semArr)
         let (poleProx9, pillarCenterProx) = Self.computePoleProx9(
             depthArr,
@@ -4687,6 +4695,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             upperHoodClearanceCenter: uClearC,
             upperHoodClearanceRight: uClearR,
             corridorDepth9: corridorDepth9,
+            lowerWingDepthLR: lowerWingDepthLR,
             corridorRoad9: corridorRoad9,
             poleProx9: poleProx9,
             pillarCenterProx: pillarCenterProx,
@@ -5002,6 +5011,74 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         case .double:
             let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
             return evalBins { ptr[$0] }
+        default:
+            return fallback
+        }
+    }
+
+    /// Stage-5.6.3: Pure-CPU 2-wing lower front-fender corner depth clearance (`< 0.04 ms`, 0% GPU).
+    /// Samples `y in [50%..72%]` on outer left wing `x in [4%..28%]` and outer right wing `x in [72%..96%]`
+    /// (staying 100% clear of the center ego hood `x in [28%..72%]` and strictly above the bottom-left minimap `y >= 75.8%`).
+    /// Computes `clamp(1.0 - p85_nearness, 0.0, 1.0)` for `[leftFenderClearance, rightFenderClearance]`; fallback `[0.85, 0.85]`.
+    public static func computeLowerWingDepthLR(_ depthArr: MLMultiArray?) -> [Double] {
+        let fallback = [0.85, 0.85]
+        guard let arr = depthArr else { return fallback }
+        let rank = arr.shape.count
+        guard rank >= 2 else { return fallback }
+        let h = arr.shape[rank - 2].intValue
+        let w = arr.shape[rank - 1].intValue
+        guard h >= 8, w >= 18 else { return fallback }
+        let sH = arr.strides[rank - 2].intValue
+        let sW = arr.strides[rank - 1].intValue
+
+        let y0 = max(0, min(h - 1, Int(Double(h) * 0.50)))
+        let y1 = max(y0 + 1, min(h, Int(Double(h) * 0.72)))
+        let lx0 = max(0, min(w - 1, Int(Double(w) * 0.04)))
+        let lx1 = max(lx0 + 1, min(w, Int(Double(w) * 0.28)))
+        let rx0 = max(0, min(w - 1, Int(Double(w) * 0.72)))
+        let rx1 = max(rx0 + 1, min(w, Int(Double(w) * 0.96)))
+        let stepY = h >= 64 ? 2 : 1
+        let stepX = w >= 90 ? 2 : 1
+        let ranges = [(lx0, lx1), (rx0, rx1)]
+
+        func evalWings(_ readValue: (Int) -> Double) -> [Double] {
+            var out = [0.85, 0.85]
+            var vals: [Double] = []
+            vals.reserveCapacity(512)
+            for (wi, r) in ranges.enumerated() {
+                vals.removeAll(keepingCapacity: true)
+                var y = y0
+                while y < y1 {
+                    let rowBase = y * sH
+                    var x = r.0
+                    while x < r.1 {
+                        let raw = readValue(rowBase + x * sW)
+                        let nearness = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
+                        vals.append(nearness)
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                if !vals.isEmpty {
+                    vals.sort()
+                    let p85Idx = min(vals.count - 1, (vals.count * 85) / 100)
+                    let clearance = 1.0 - vals[p85Idx]
+                    out[wi] = clearance.isFinite ? max(0.0, min(1.0, clearance)) : 0.85
+                }
+            }
+            return out
+        }
+
+        switch arr.dataType {
+        case .float16:
+            let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            return evalWings { Double(ptr[$0]) }
+        case .float32:
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            return evalWings { Double(ptr[$0]) }
+        case .double:
+            let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
+            return evalWings { ptr[$0] }
         default:
             return fallback
         }
