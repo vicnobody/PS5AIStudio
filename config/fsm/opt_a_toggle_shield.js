@@ -401,6 +401,8 @@
     let courtyardBayRealignLeftSec = 0;
     let courtyardBayRealignLx = 0;
     let courtyardBayRealignCooldownSec = 0;
+    let courtyardBayPullInLeftSec = 0;
+    let courtyardBayPullInSign = 1.0;
     // Pit Stop 106 (#923 E106 c04 0.5m open-bay arrow-overlap blindness + IBC tank loop!):
     // Track 25s close-bay window (`destInMinimap && destDistNorm <= 0.28` at 0★) + alternating 2-phase offset realign!
     let sinceCloseBaySec = Number.isFinite(Number(c.initialSinceCloseBaySec)) ? Number(c.initialSinceCloseBaySec) : 999;
@@ -1873,7 +1875,8 @@
       if (courtyardBayRealignLeftSec > 0) {
         if (!notMenuOrMap || obs.s1 === "in_water") {
           courtyardBayRealignLeftSec = 0;
-        } else if (!activeTag) {
+          courtyardBayPullInLeftSec = 0;
+        } else if (!activeTag || activeIsOverridableForReverse) {
           act.l2 = 0.72;
           act.r2 = 0;
           act.lx = courtyardBayRealignLx;
@@ -1887,6 +1890,32 @@
             egoStuckTimer = 0;
             wallWedgeTimer = 0;
           }
+        }
+      } else if (courtyardBayPullInLeftSec > 0) {
+        if (!notMenuOrMap || obs.s1 === "in_water") {
+          courtyardBayPullInLeftSec = 0;
+        } else if (!activeTag) {
+          // Pit Stop 130 (#1011 v120-pit130): Clean forward pull-in right after 2.8s reverse clearance!
+          // Steers smoothly from `sign(brg)*0.45 -> 0` tracking live `destBearing` straight through the open bay door!
+          const rtPi = (obs.route && typeof obs.route === "object") ? obs.route : null;
+          const liveBearPi = (rtPi && rtPi.destInMinimap === true && Number.isFinite(Number(rtPi.destBearing)))
+            ? clamp(Number(rtPi.destBearing), -1.0, 1.0)
+            : null;
+          const pullFrac = clamp(courtyardBayPullInLeftSec / 1.6, 0.0, 1.0);
+          const rawPullLx = liveBearPi !== null
+            ? clamp(liveBearPi * 0.80, -0.75, 0.75)
+            : Number((courtyardBayPullInSign * 0.45 * pullFrac).toFixed(4));
+          act.l2 = 0;
+          act.r2 = 0.28;
+          act.lx = (steerDynState && C && typeof C.applySteeringDynamics === "function")
+            ? C.applySteeringDynamics(steerDynState, rawPullLx, egoInfo.egoSpeed, dt, {
+              isHoming: true,
+              intentionalSharpTurn: Math.abs(rawPullLx) >= 0.45,
+              maxSteer: 0.85,
+            })
+            : rawPullLx;
+          activeTag = makeTag("final_garage_homing", toggles, true);
+          courtyardBayPullInLeftSec = Math.max(0, courtyardBayPullInLeftSec - dt);
         }
       }
       // Pit Stop 119 (#974 v112-pit119 E118 c04..c05 Upside-Down Car Roll-Back & Escape!):
@@ -2350,12 +2379,16 @@
           )
         );
         if (needBayRealignNow) {
-          // Pit Stop 98 (#896 Fix 2) + Pit Stop 99 (#900): Crisp 1.4s reverse turning tail OPPOSITE `destBearing`
-          // (`l2=0.72, lx = -sign(destBearing)*0.65`, `pos:courtyard_bay_realign`) so nose swings
-          // straight at the open garage bay (`destBearing -> 0`) instead of spinning out of the courtyard!
+          // Pit Stop 98 + Pit Stop 99 + Pit Stop 130 (#1011 v120-pit130 E130 c05 10-Inch Doorway Miss!):
+          // Extended 2.8s uninterruptible reverse clearance turning tail OPPOSITE `destBearing`
+          // (`l2=0.72, lx = -sign(destBearing)*0.72`, `pos:courtyard_bay_realign`) so the car clears the doorway
+          // jamb back into the open courtyard with nose swung squarely toward the open bay door, followed by 1.6s
+          // clean forward pull-in (`lx = sign(brg)*0.45 -> 0` tracking `destBearing`) dead center through the bay!
           const tailOppSign = liveBearCourtyard >= 0 ? -1.0 : 1.0;
-          courtyardBayRealignLx = Number((tailOppSign * 0.65).toFixed(4));
-          courtyardBayRealignLeftSec = Math.max(0, 1.4 - dt);
+          courtyardBayRealignLx = Number((tailOppSign * 0.72).toFixed(4));
+          courtyardBayPullInSign = -tailOppSign;
+          courtyardBayRealignLeftSec = Math.max(0, 2.8 - dt);
+          courtyardBayPullInLeftSec = 1.6;
           garageHomingStuckSec = 0;
           courtyardParallelBaySec = 0;
           unstuckCount++;

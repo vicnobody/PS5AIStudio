@@ -2435,17 +2435,38 @@
       const nudgeMagP = clamp((Number(pole9[4]) - 0.45) * 0.45, 0.06, 0.16);
       lxRaw = clamp(lxRaw + nudgeSignP * nudgeMagP, -maxSteer, maxSteer);
     }
-    // Pit Stop 107 (#926 v106-pit107 — Doorway Lower-Wing IBC Tank Clearance!):
-    // If optional Stage-5.6.3 `obs.lowerWingDepthLR` shows tight left fender (`< 0.38`) with open right side (`>= 0.50`,
-    // e.g. white IBC plastic tank on left edge of open Downtown Pay 'n' Spray doorway!), apply `+0.16` rightward bias!
+    // Pit Stop 107 (#926 v106-pit107) + Pit Stop 130 (#1011 v120-pit130 E130 c05 10-Inch Doorway Miss!):
+    // When aimed nearly straight into the bay (`|destBearing| < 0.45`), keep Pit Stop 107 IBC-tank `lowerWingDepthLR`
+    // clearance (`±0.16` + `applyLowerWingCornerGuard`).
+    // BUT inside tight courtyard (`inStage562TightBay`: `destDistNorm <= 0.35`) when the open bay doorway is
+    // sharply to one side (`|destBearing| >= 0.45`, e.g. E130 c05 `dist=0.26, brg=+0.90, lw=[0.55,0.25]`),
+    // DO NOT let the doorway wall/flag on the SAME side as `destBearing` fight/crush `lxRaw` down to `+0.14`!
+    // Give `destBearing` authoritative turning steer (`|lx| >= clamp(|brg|*0.85, 0.55, 0.82)` in `sign(destBearing)`)!
+    const steepBayDoorTurn = Boolean(inStage562TightBay && Math.abs(destBearing) >= 0.45);
     const wingHom = readLowerWingDepthLR(obs);
     if (wingHom) {
-      if (wingHom[0] < 0.38 && wingHom[1] >= 0.50) {
-        lxRaw = clamp(lxRaw + 0.16, -maxSteer, maxSteer);
-      } else if (wingHom[1] < 0.38 && wingHom[0] >= 0.50) {
-        lxRaw = clamp(lxRaw - 0.16, -maxSteer, maxSteer);
+      if (!steepBayDoorTurn) {
+        if (wingHom[0] < 0.38 && wingHom[1] >= 0.50) {
+          lxRaw = clamp(lxRaw + 0.16, -maxSteer, maxSteer);
+        } else if (wingHom[1] < 0.38 && wingHom[0] >= 0.50) {
+          lxRaw = clamp(lxRaw - 0.16, -maxSteer, maxSteer);
+        }
+        lxRaw = applyLowerWingCornerGuard(lxRaw, wingHom, maxSteer);
+      } else {
+        // Only allow opposite-side wing nudge (which pushes TOWARD the open bay doorway), never away from it!
+        if (destBearing > 0 && wingHom[0] < 0.38 && wingHom[1] >= 0.50) {
+          lxRaw = clamp(lxRaw + 0.16, -maxSteer, maxSteer);
+        } else if (destBearing < 0 && wingHom[1] < 0.38 && wingHom[0] >= 0.50) {
+          lxRaw = clamp(lxRaw - 0.16, -maxSteer, maxSteer);
+        }
       }
-      lxRaw = applyLowerWingCornerGuard(lxRaw, wingHom, maxSteer);
+    }
+    if (steepBayDoorTurn) {
+      const authSignH = destBearing >= 0 ? 1.0 : -1.0;
+      const authMinMagH = clamp(Math.abs(destBearing) * 0.85, 0.55, Math.min(0.82, maxSteer));
+      if ((lxRaw * authSignH) < authMinMagH) {
+        lxRaw = clamp(authSignH * authMinMagH, -maxSteer, maxSteer);
+      }
     }
     const hasEgo = Boolean(o.hasEgoField);
     const egoSpd = Number.isFinite(Number(o.egoSpeed)) ? Number(o.egoSpeed) : 0.0;
@@ -2472,7 +2493,7 @@
       r2 = 0.36;
       l2 = 0.0;
     } else if (
-      (hasMm && mm >= 10.5 && canBrakeForward(obs)) ||
+      (hasMm && mm >= 10.5 && canBrakeForward(obs) && (!inStage562TightBay || !hasEgo || egoSpd >= 0.34)) ||
       (hasEgo && egoSpd >= 0.32 && canPreTurnBrake(obs))
     ) {
       r2 = 0.0;
