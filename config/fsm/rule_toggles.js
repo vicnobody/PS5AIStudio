@@ -1359,11 +1359,13 @@
     // Stage-5.6.7 Physical Optical-Flow Yaw-Rate D-Term Damping Hook (`obs.flowYawRate`):
     // Sign convention (aligned with Stage-5.6.7): `flowYawRate > 0` means yawing RIGHT (consistent with `lx > 0`),
     // so damping subtracts `kYaw * flowYawRate` to oppose over-rotation & kill steering limit cycles!
-    // Safely `0.0` when `flowYawRate` is undefined/absent -> 100% backward compatible!
+    // Pit Stop 147 (`v126b-pit147` #1063): Strictly gated behind explicit opt-in `o.enableFlowYawDamp === true`
+    // (shadow telemetry observe-only by default while Stage-5.6.7b calibrates stationary zero-bias) -> 0.0 live offset!
+    const flowYawDampEnabled = Boolean(o.enableFlowYawDamp === true);
     const rawYawInput = (o.flowYawRate !== undefined && o.flowYawRate !== null)
       ? o.flowYawRate
       : (o.obs && typeof o.obs === "object" ? o.obs.flowYawRate : undefined);
-    const hasFlowYawRate = rawYawInput !== undefined && rawYawInput !== null && Number.isFinite(Number(rawYawInput));
+    const hasFlowYawRate = flowYawDampEnabled && rawYawInput !== undefined && rawYawInput !== null && Number.isFinite(Number(rawYawInput));
     let yawDampTerm = 0.0;
     if (hasFlowYawRate && !isHoming && !emergency && v >= 0.12) {
       const yawRate = Number(rawYawInput);

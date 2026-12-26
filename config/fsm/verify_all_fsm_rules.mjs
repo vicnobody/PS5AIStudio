@@ -15458,24 +15458,24 @@ test("Pit Stop 146 (#1055 v126-pit146 — 3/3 Stage-5.6.7 obs.flowYawRate D-Term
   const C = hD.sandbox.__FSM_DRIVING_CORE__;
   const dt60 = 1 / 60;
 
-  // (a) Backward compatibility when flowYawRate is undefined vs explicit 0:
+  // (a) Shadow observe-only default (`enableFlowYawDamp` omitted/false): even saturated stationary `flowYawRate=-1.0` injects 0.0000 offset!
   const sNoYaw = C.createSteeringDynamicsState();
-  const sZeroYaw = C.createSteeringDynamicsState();
+  const sShadowSat = C.createSteeringDynamicsState();
   const lxNoYaw = C.applySteeringDynamics(sNoYaw, 0.35, 0.35, dt60, { speedKv: 2.0 });
-  const lxZeroYaw = C.applySteeringDynamics(sZeroYaw, 0.35, 0.35, dt60, { speedKv: 2.0, flowYawRate: 0.0 });
-  assert.ok(Math.abs(lxNoYaw - lxZeroYaw) < 1e-9, "undefined flowYawRate must match 0.0 exactly");
+  const lxShadowSat = C.applySteeringDynamics(sShadowSat, 0.35, 0.35, dt60, { speedKv: 2.0, flowYawRate: -1.0 });
+  assert.ok(Math.abs(lxNoYaw - lxShadowSat) < 1e-9, "default shadow observe-only mode MUST ignore saturated stationary flowYawRate=-1.0 (0.0000 offset)!");
 
-  // (b) Positive flowYawRate (+0.50 = yawing right) counter-damps leftward; negative (-0.50) counter-damps rightward!
+  // (b) When explicitly enabled (`enableFlowYawDamp: true`), positive flowYawRate (+0.50 = yawing right) counter-damps leftward; negative (-0.50) rightward!
   const sYawR = C.createSteeringDynamicsState();
-  const lxYawR = C.applySteeringDynamics(sYawR, 0.35, 0.40, dt60, { speedKv: 2.0, flowYawRate: 0.50 });
+  const lxYawR = C.applySteeringDynamics(sYawR, 0.35, 0.40, dt60, { speedKv: 2.0, enableFlowYawDamp: true, flowYawRate: 0.50 });
   const sBaseR = C.createSteeringDynamicsState();
-  const lxBaseR = C.applySteeringDynamics(sBaseR, 0.35, 0.40, dt60, { speedKv: 2.0 });
+  const lxBaseR = C.applySteeringDynamics(sBaseR, 0.35, 0.40, dt60, { speedKv: 2.0, enableFlowYawDamp: true });
   assert.ok(lxYawR < lxBaseR - 0.12 && lxYawR >= lxBaseR - 0.2201, `flowYawRate=+0.50 must counter-damp lx leftward within [0.12..0.22], base=${lxBaseR}, damped=${lxYawR}`);
 
   const sYawL = C.createSteeringDynamicsState();
-  const lxYawL = C.applySteeringDynamics(sYawL, -0.35, 0.40, dt60, { speedKv: 2.0, flowYawRate: -0.50 });
+  const lxYawL = C.applySteeringDynamics(sYawL, -0.35, 0.40, dt60, { speedKv: 2.0, enableFlowYawDamp: true, flowYawRate: -0.50 });
   const sBaseL = C.createSteeringDynamicsState();
-  const lxBaseL = C.applySteeringDynamics(sBaseL, -0.35, 0.40, dt60, { speedKv: 2.0 });
+  const lxBaseL = C.applySteeringDynamics(sBaseL, -0.35, 0.40, dt60, { speedKv: 2.0, enableFlowYawDamp: true });
   assert.ok(lxYawL > lxBaseL + 0.12 && lxYawL <= lxBaseL + 0.2201, `flowYawRate=-0.50 must counter-damp lx rightward within [0.12..0.22], base=${lxBaseL}, damped=${lxYawL}`);
 
   // (c) High-speed evade k_v=2.4 attenuates gentle wobble (`0.40 / (1 + 2.4*0.25) = 0.25`) + ±0.035 deadband zeroes micro-wobble!
