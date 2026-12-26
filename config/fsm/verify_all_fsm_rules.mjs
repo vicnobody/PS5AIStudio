@@ -11141,6 +11141,165 @@ test("Pit Stop 76 (v77-pit76 — 2/2 On-Foot Building Wall-Hug Escape): wall pro
   assert.ok(hugLx >= 0.60, `open street on RIGHT must pivot RIGHT (>=0.60), got lx=${hugLx}`);
 });
 
+test("Pit Stop 77 (v78-pit77 — 1/2 Final-0.10mi destInMinimap Slow-Crawl & Sidewalk-Curb Cure): crawling at minimapDiff=3.8 (<7.5) with hallucinated egoSpeed=0.42 & turnAheadDeg=85 NEVER slams L2 brake; holds confident roll r2>=0.36, l2=0 and nudges off sidewalk curb (onSidewalkRisk>=0.35)", () => {
+  const hostCrawl = createHost({ matcher: () => 0.0 });
+  hostCrawl.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  // (a) Slow 1-2mph crawl (`minimapDiff=3.8`, hallucinated `egoSpeed=0.42`, `destInMinimap=true`, `onSidewalkRisk=0.42` right curb):
+  const rCrawl = hostCrawl.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.5, egoSpeed: 0.42,
+    minimapDiff: 3.8, rawNeuralRiskProb: 0.25, minimapGpsConf: 0.90, minimapNearSteer: 0.15, minimapFarSteer: 0.70, minimapTurnAhead: 0.65,
+    upperHoodLCR: [0.80, 0.82, 0.75],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.82, 0.75, 0.70, 0.65],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.75, 0.60, 0.45, 0.25, 0.15, 0.08], // road clearly to the left!
+    lane: { rightLaneX: -0.30, yellowLineX: -0.80, yellowConf: 0.10, laneWidth: 0.40, laneConf: 0.65, onSidewalkRisk: 0.42 },
+    route: { active: true, steer4: [0.1, 0.3, 0.6, 0.8], turnAheadDeg: 85, destInMinimap: true, destBearing: 0.60, destDistNorm: 0.55 },
+  }));
+  assert.equal(rCrawl.flags.lastMaskedInputs.length, 0);
+  assert.equal(rCrawl.action.l2, 0, `slow crawl (mm=3.8 < 7.5) with destInMinimap=true MUST NOT slam pre-turn L2 brake! got l2=${rCrawl.action.l2}`);
+  assert.ok(rCrawl.action.r2 >= 0.36 - 1e-6, `destInMinimap slow crawl on open road must hold confident roll r2>=0.36, got r2=${rCrawl.action.r2}`);
+  assert.ok(rCrawl.action.lx <= -0.25, `onSidewalkRisk=0.42 with road to left must nudge left off curb, got lx=${rCrawl.action.lx}`);
+
+  // (b) Genuinely fast (`minimapDiff=13.0 >= 7.5`, `egoSpeed=0.40`) approaching 85° turn -> still pre-brakes smoothly (`l2>=0.18, r2=0`)!
+  const rFast = hostCrawl.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 7.0, egoSpeed: 0.40,
+    minimapDiff: 13.0, rawNeuralRiskProb: 0.15, minimapGpsConf: 0.90, minimapNearSteer: 0.50, minimapFarSteer: 0.80, minimapTurnAhead: 0.75,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+    route: { active: true, steer4: [0.3, 0.5, 0.75, 0.85], turnAheadDeg: 85, destInMinimap: true, destBearing: 0.65, destDistNorm: 0.55 },
+  }));
+  assert.equal(rFast.action.r2, 0);
+  assert.ok(rFast.action.l2 >= 0.18, `fast approach (mm=13.0 >= 7.5) must still pre-brake smoothly, got l2=${rFast.action.l2}`);
+});
+
+test("Pit Stop 77 (v78-pit77 — 2/2 Trimmed menu_visual_atlas Settle Speed): default map navigation settles cleanly in fewer ticks with 0 K6 masks", () => {
+  const hostMenu = createHost({ matcher: () => 0.0 });
+  vm.runInContext(readFsmFile("menu_visual_atlas.js"), hostMenu.sandbox, { filename: "menu_visual_atlas.js" });
+  hostMenu.start("navigate_menu_atlas", { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 5.0 });
+  let ticks = 0;
+  let res = null;
+  for (let i = 0; i < 60; i++) {
+    const step = hostMenu.tick(makeObs({ dt: 0.10, s1: "on_foot" }));
+    ticks++;
+    if (step.done) { res = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(res && res.reason === "pause_menu_did_not_open", `fast gameplay abort must return cleanly, got ${JSON.stringify(res)}`);
+  assert.ok(ticks <= 45, `trimmed open_settle must finish cleanly in <=45 ticks, got ${ticks}`);
+});
+
+test("Pit Stop 77 (#815 Addendum — Anti-Reverse-Gear L2 Feedback Loop Cure): blocks L2 below minimapDiff=10.0 (e.g. mm=8.5 reverse-rocking!) AND enforces hard 0.65s max brake pulse + 1.20s cooldown even at mm=14.0", () => {
+  const hostPulse = createHost({ matcher: () => 0.0 });
+  hostPulse.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  // (a) At minimapDiff=8.5 (<10.0, e.g. rocking in reverse like c06!), NEVER touches L2!
+  const rMidMm = hostPulse.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.5, egoSpeed: 0.42, minimapDiff: 8.5,
+    minimapGpsConf: 0.90, minimapNearSteer: 0.50, minimapFarSteer: 0.80, minimapTurnAhead: 0.80,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+    route: { active: true, steer4: [0.3, 0.5, 0.75, 0.85], turnAheadDeg: 85, destInMinimap: true, destBearing: 0.65, destDistNorm: 0.55 },
+  }));
+  assert.equal(rMidMm.action.l2, 0, `at minimapDiff=8.5 (<10.0), MUST NOT touch L2! got l2=${rMidMm.action.l2}`);
+
+  // (b) Even at high-speed minimapDiff=14.0 (>=10.0), continuous non-unstuck L2 MUST cut off at <=0.65s and enter 1.20s cooldown!
+  let brkTicks = 0;
+  let zeroedDuringCooldown = 0;
+  for (let i = 0; i < 16; i++) {
+    const step = hostPulse.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 7.5, egoSpeed: 0.44, minimapDiff: 14.0,
+      minimapGpsConf: 0.90, minimapNearSteer: 0.50, minimapFarSteer: 0.80, minimapTurnAhead: 0.80,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.84, 0.82, 0.80, 0.78],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
+      route: { active: true, steer4: [0.3, 0.5, 0.75, 0.85], turnAheadDeg: 85, destInMinimap: true, destBearing: 0.65, destDistNorm: 0.55 },
+    }));
+    if (step.action.l2 > 0.05) brkTicks++;
+    else if (i >= 7) zeroedDuringCooldown++;
+  }
+  assert.ok(brkTicks >= 5 && brkTicks <= 7, `hard maxBrakePulseSec=0.65s must cap L2 pulse to ~6 ticks (0.65s), got ${brkTicks}`);
+  assert.ok(zeroedDuringCooldown >= 8, `after 0.65s brake pulse, 1.20s cooldown must force l2=0, got ${zeroedDuringCooldown}`);
+});
+
+test("Pit Stop 78 (v79-pit78 — 1/2 Wrecked/Frozen-Camera Vehicle Escape): dead-zero movement (minimapDiff<0.35 && motion<0.50) even with s1=on_foot & egoCarVisible=false fires K6-clean △ pos:wrecked_car_tri_exit at 8.0s and touchpad pos:wrecked_car_touchpad_reset at 14.0s (breaking dismiss_smartphone_wait trap!)", () => {
+  const phoneCv = (_roi, sig) => (sig && sig.id === "phone_back_circle_v1" ? 0.90 : 0.02);
+  const hostWreck = createHost({ matcher: phoneCv });
+  hostWreck.start("opt_a_toggle_shield", {
+    durationSec: 20.0,
+    exitOnStateChange: true,
+    causalVehicleLatch: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let sawTriExit = false;
+  let sawTouchpadReset = false;
+  let finalRes = null;
+  for (let i = 0; i < 180; i++) {
+    const step = hostWreck.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 0.02, minimapDiff: 0.03, minimapGpsConf: 0.0,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      upperHoodLCR: [0.40, 0.35, 0.40],
+      corridorDepth9: [0.40, 0.40, 0.38, 0.35, 0.35, 0.35, 0.38, 0.40, 0.40],
+      corridorRoad9:  [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+    }));
+    if (step.done) { finalRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `wrecked-car escape tick ${i} must have 0 K6 masks`);
+    if (step.action.tag === "pos:wrecked_car_tri_exit") {
+      sawTriExit = true;
+      assert.equal(step.action.stage, "door_prompt_triangle");
+      assert.deepEqual(Array.from(step.action.buttons), ["triangle"]);
+    }
+    if (step.action.tag === "pos:wrecked_car_touchpad_reset") {
+      sawTouchpadReset = true;
+      assert.equal(step.action.stage, "map_waypoint");
+      assert.deepEqual(Array.from(step.action.buttons), ["touchpad"]);
+    }
+  }
+  assert.equal(sawTriExit, true, "frozen wrecked car (mm=0.03, mot=0.02, s1=on_foot) at 8s must fire K6-clean △ pos:wrecked_car_tri_exit!");
+  assert.equal(sawTouchpadReset, true, "if still frozen at 14s, must fire K6-clean touchpad pos:wrecked_car_touchpad_reset!");
+  assert.equal(finalRes && finalRes.reason, "wrecked_car_touchpad_reset");
+});
+
+test("Pit Stop 78 (v79-pit78 — 2/2 Highway Overpass Walk-Off Guard): sustained fast passing traffic with no parked car biases lock_acquire_target toward outer curb / ramp exit (pos:highway_ramp_curb_exit, 0 K6 masks) instead of standing in freeway lanes", () => {
+  const hostHwy = createHost({ matcher: () => 0.0 });
+  hostHwy.start("lock_and_approach_target", { timeoutSec: 10.0, highwayExitAfterSec: 3.0 });
+  let sawCurbExit = false;
+  let curbLx = 0;
+  for (let i = 0; i < 45; i++) {
+    const step = hostHwy.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.04,
+      upperHoodLCR: [0.85, 0.88, 0.85],
+      corridorDepth9: [0.85, 0.86, 0.88, 0.88, 0.88, 0.88, 0.86, 0.85, 0.82],
+      corridorRoad9:  [0.10, 0.15, 0.60, 0.80, 0.85, 0.80, 0.70, 0.85, 0.80], // right curb / off-ramp open!
+      traffic: {
+        parkedCarTarget: { present: false, cx: 0.0, dist: 0.45, area: 0.04, isMovingFast: true },
+        cars: [{ cx: -0.20, cy: 0.55, w: 0.12, h: 0.10, dist: 0.45, area: 0.012, relVx: 0.06, isParked: false }],
+      },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:highway_ramp_curb_exit") {
+      sawCurbExit = true;
+      curbLx = step.action.lx;
+      break;
+    }
+  }
+  assert.equal(sawCurbExit, true, "sustained fast highway traffic with no parked car must trigger pos:highway_ramp_curb_exit!");
+  assert.ok(curbLx >= 0.45, `open right curb/off-ramp must steer RIGHT (>=0.45), got lx=${curbLx}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

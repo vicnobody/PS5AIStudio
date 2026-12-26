@@ -437,6 +437,8 @@
     let unstuckNonVehHoldSec = 0;
     let mapStateSec = 0;
     let onFootNoGpsNoEngineSec = 0;
+    let wreckedFrozenSec = 0;
+    let wreckedTriTried = false;
     let frozenPunchImpostorSec = 0;
     let frozenPunchAnchor = null;
     let everIndoorsInSlice = false;
@@ -450,6 +452,10 @@
       ? Math.max(1.0, Number(c.boatAbandonSec))
       : 15.0;
     let egoUnstuckRevL2 = 0.85;
+    // Pit Stop 77 (#815): Hard non-unstuck forward-brake pulse cap (`0.65s` max hold + `1.20s` cooldown)
+    // so `L2` can NEVER hold long enough to shift a forward-driving car into Reverse Gear!
+    let fwdBrakePulseSec = 0;
+    let fwdBrakeCooldownSec = 0;
     // Epoch 31 Mid-Run Hotfix #1 (c07 6.3x time dilation!): use wall-clock stepDt tracker (up to 0.65s/tick)
     // so slow live PS5 ticks (~634ms clamped to obs.dt=0.10s) never stretch 3s stuck timers to 19s or 20s slices to 132s!
     const stepDt = (C && typeof C.createStepDtTracker === "function") ? C.createStepDtTracker(0.5) : C.safeDt;
@@ -594,6 +600,75 @@
         }
       }
 
+      // Pit Stop 78 (#818 Epoch 78 c06/c07 `重設 [TOUCHPAD]` concrete-stairs frozen camera trap, mm=0.03, mot=0.02):
+      // Track dead-zero movement (`minimapDiff < 0.35 && motion < 0.50`) EVEN if `s1==="on_foot"` & `egoVis===false`!
+      // At >= 8.0s: stop looping `dismiss_smartphone_wait` and fire K6-clean △ (`pos:wrecked_car_tri_exit`);
+      // if still frozen at >= 14.0s: fire K6-clean `touchpad` (`pos:wrecked_car_touchpad_reset`, `stage: "map_waypoint"`)!
+      const hasMmWreckPre = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmWreckPre = hasMmWreckPre ? Number(obs.minimapDiff) : 99.0;
+      const motWreckPre = Number(obs.motion) || 0;
+      if (
+        !allDrivingOff &&
+        hasMmWreckPre &&
+        mmWreckPre < 0.35 &&
+        motWreckPre < 0.50 &&
+        obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene"
+      ) {
+        wreckedFrozenSec += dt;
+        if ((wreckedFrozenSec + 1e-6) >= 8.0 && !wreckedTriTried) {
+          wreckedTriTried = true;
+          phoneOverlaySec = 0;
+          let wtTri = 0;
+          while (wtTri < 0.35 && elapsed < durationSec) {
+            const wObs = ctx.obs || {};
+            if (wObs.s1 === "menu" || wObs.s1 === "map") break;
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+              buttons: ["triangle"],
+              stage: "door_prompt_triangle",
+              tag: "pos:wrecked_car_tri_exit",
+            };
+            const wdt = stepDt(ctx.obs);
+            wtTri += wdt;
+            elapsed += wdt;
+          }
+          continue;
+        }
+        if ((wreckedFrozenSec + 1e-6) >= 14.0) {
+          wreckedFrozenSec = 0;
+          wreckedTriTried = false;
+          phoneOverlaySec = 0;
+          let wtTp = 0;
+          while (wtTp < 0.35 && elapsed < durationSec) {
+            const wObs = ctx.obs || {};
+            if (wObs.s1 === "menu" || wObs.s1 === "map") break;
+            yield {
+              lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+              buttons: ["touchpad"],
+              stage: "map_waypoint",
+              tag: "pos:wrecked_car_touchpad_reset",
+            };
+            const wdt = stepDt(ctx.obs);
+            wtTp += wdt;
+            elapsed += wdt;
+          }
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          return {
+            ok: true,
+            reason: "wrecked_car_touchpad_reset",
+            wreckedEscaped: true,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
+            interventions: interventions + 1,
+            elapsed: elapsed,
+          };
+        }
+      } else if ((hasMmWreckPre && mmWreckPre >= 1.2) || motWreckPre >= 1.0) {
+        wreckedFrozenSec = 0;
+        wreckedTriTried = false;
+      }
+
       // Pit Stop 15 (#510 Fix 1+2) + Pit Stop 32 (#595 Fix B): Auto-dismiss accidental in-car smartphone (`返回 ○`)
       // when stationary (`motion < 2.0`), using dedicated K6 stage `"dismiss_phone"` (allows ONLY `["circle"]`!),
       // gated by a 3.0s post-map-exit cooldown AND >= 0.35s continuous match (immune to 15Hz 2-tick Map `關閉選單 ○`
@@ -608,7 +683,7 @@
         phoneDismissCooldownSec = Math.max(0, phoneDismissCooldownSec - dt);
       }
       const phoneMotionNow = Number(obs.motion) || 0;
-      if (!allDrivingOff && obs.s1 !== "menu" && obs.s1 !== "map" && phonePostMapCooldownSec <= 0 && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
+      if (!allDrivingOff && wreckedFrozenSec < 2.0 && obs.s1 !== "menu" && obs.s1 !== "map" && phonePostMapCooldownSec <= 0 && phoneDismissCooldownSec <= 0 && phoneMotionNow < 2.0) {
         if (matchPhoneBackCircle(ctx, obs)) {
           phoneOverlaySec += dt;
           if (phoneOverlaySec >= 0.35) {
@@ -866,9 +941,9 @@
       } else {
         mapStateSec = 0;
       }
-      // Pit Stop 29 (#580) + Pit Stop 73 (#801): Keep seated driving & unstuck alive whenever `egoCarCrossModalLatch`
-      // (`egoCarVisible && egoCarCoverage >= 0.22`) proves our chase-cam vehicle is still under us (even pinned in palm shade!).
-      if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning && !egoCarCrossModalLatch) {
+      // Pit Stop 29 (#580) + Pit Stop 73 (#801) + Pit Stop 78 (#818): Keep seated driving & unstuck alive whenever
+      // `egoCarCrossModalLatch` is active OR while `wreckedFrozenSec >= 4.0` is arming `wrecked_car_tri_exit`/`touchpad_reset`!
+      if (obs.s1 === "on_foot" && !gpsActiveNow && !obs.engineRunning && !egoCarCrossModalLatch && wreckedFrozenSec < 2.5) {
         onFootNoGpsNoEngineSec += dt;
       } else {
         onFootNoGpsNoEngineSec = 0;
@@ -914,7 +989,8 @@
           };
         } else if (causalVehicleLatched) {
           // Causal Vehicle Latch: dark-overpass s1="on_foot" flickers MUST persist >= 3.5s with gpsDetected === false before exiting driving!
-          if (!gpsActiveNow && (nonVehicleSec + 1e-6) >= latchedExitOnFootSec) {
+          // Pit Stop 78 (#818): If frozen wrecked car (`wreckedFrozenSec >= 2.5`) is arming △/touchpad escape, do NOT exit early!
+          if (!gpsActiveNow && (nonVehicleSec + 1e-6) >= latchedExitOnFootSec && wreckedFrozenSec < 2.5) {
             causalVehicleLatched = false;
             return {
               ok: true,
@@ -1128,7 +1204,7 @@
           Boolean(c.assumeInVehicle) ||
           effectiveInVeh ||
           ((Number(obs.minimapGpsConf) || 0) >= 0.45 && (causalVehicleLatched || everInVehicle || forceCorridorSF || liveCfg.fullCorridorSF)) ||
-          (causalVehicleLatched && nonVehicleSec < latchedExitOnFootSec) ||
+          (causalVehicleLatched && (nonVehicleSec < latchedExitOnFootSec || wreckedFrozenSec >= 2.5)) ||
           (everInVehicle && (
             nonVehicleStreak < flickerDebounceCap ||
             (exitOnFootSec > 0 && nonVehicleSec < exitOnFootSec)
@@ -2733,6 +2809,34 @@
         act.ry = 0;
         act.ly = 0;
         if (activeTag) {
+          // Pit Stop 77 (#815): Hard `maxBrakePulseSec = 0.65s` + `1.20s` cooldown on ALL non-unstuck forward braking
+          // (`corridor_sf_drive`, `proactive_depth_avoid`, `gps_uturn_turn`, etc.) so `L2` NEVER engages Reverse Gear!
+          const isIntentionalReverseTag = Boolean(
+            activeTag.indexOf("ego_stuck_rev") >= 0 ||
+            activeTag.indexOf("bumper_unstuck") >= 0 ||
+            activeTag.indexOf("upper_hood_reverse") >= 0 ||
+            activeTag.indexOf("gps_uturn_rev") >= 0 ||
+            activeTag.indexOf("cutscene_wake_pulse") >= 0 ||
+            activeTag.indexOf("crash_cut_brake") >= 0
+          );
+          if (fwdBrakeCooldownSec > 0) {
+            fwdBrakeCooldownSec = Math.max(0, fwdBrakeCooldownSec - dt);
+          }
+          if (!isIntentionalReverseTag && Number(act.l2) > 0.05) {
+            if (fwdBrakeCooldownSec > 0) {
+              act.l2 = 0.0;
+              if (Number(act.r2) < 0.05 && uC >= 0.35) act.r2 = 0.22;
+            } else {
+              fwdBrakePulseSec += dt;
+              if ((fwdBrakePulseSec + 1e-6) >= 0.65) {
+                fwdBrakePulseSec = 0;
+                fwdBrakeCooldownSec = 1.20;
+                act.l2 = 0.0;
+              }
+            }
+          } else if (!isIntentionalReverseTag) {
+            fwdBrakePulseSec = Math.max(0, fwdBrakePulseSec - dt * 2.0);
+          }
           if (Number(act.l2) > 0.05) {
             act.r2 = 0;
           } else if (Number(act.r2) > 0.05) {

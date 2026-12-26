@@ -916,8 +916,12 @@
       r2 = Math.min(r2, 0.46);
     }
     const feasibleApexTurn = !turnSideZeroAsphalt && turnSideFeas >= 0.25;
+    // Pit Stop 77 (#814 Epoch 77 c06 0.10mi `CRESCENT PIE` 33s 1mph brake-crawl cure):
+    // Hallucinated `egoSpeed=0.35..0.44` during slow 1-3mph crawl (`minimapDiff=3.0..6.5`) kept slamming pre-turn `l2=0.20..0.32`!
+    // Only press pre-turn `L2` brake when Stage-5.4 `minimapDiff >= 7.5` (genuinely fast approach, or unavailable)!
+    const fastForPreTurnBrake = canPreTurnBrake(obs);
     if (hasEgoField && earlyFarTurnActive && feasibleApexTurn) {
-      if (egoSpeed >= 0.34) {
+      if (egoSpeed >= 0.34 && fastForPreTurnBrake) {
         r2 = 0.0;
         l2 = Math.max(l2, 0.22);
       } else if (egoSpeed >= 0.26) {
@@ -925,7 +929,7 @@
       }
     }
     if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38 && feasibleApexTurn) {
-      if (egoSpeed >= 0.38) {
+      if (egoSpeed >= 0.38 && fastForPreTurnBrake) {
         r2 = 0.0;
         l2 = Math.max(l2, 0.28);
       } else if (egoSpeed >= 0.25) {
@@ -1211,6 +1215,7 @@
         destInMinimap && !garageEntryMode &&
         (mmTurnAhead >= 0.45 || Math.abs(mmFarSteer) >= 0.55)
       );
+      const fastPreBrakeS5 = canPreTurnBrake(obs);
       if (destFinalTurnGuard) {
         const turnTargetSteer = Math.abs(mmNearSteer) >= 0.28
           ? mmNearSteer
@@ -1220,21 +1225,21 @@
           const commitMag = clamp(Math.max(Math.abs(turnTargetSteer) * 0.92, 0.62), 0.62, maxSteer);
           lx = clamp(0.20 * lx + 0.80 * (turnSign * commitMag), -maxSteer, maxSteer);
         }
-        if (hasEgoField && egoSpeed >= 0.28) {
+        if (hasEgoField && egoSpeed >= 0.28 && fastPreBrakeS5) {
           r2 = 0.0;
           l2 = Math.max(l2, clamp(0.22 + (egoSpeed - 0.28) * 0.80, 0.22, 0.42));
         } else {
           r2 = Math.min(r2, 0.42);
-          if (hasEgoField && egoSpeed < 0.18) l2 = 0.0;
+          if (hasEgoField && (egoSpeed < 0.18 || !fastPreBrakeS5)) l2 = 0.0;
         }
       } else if (!garageEntryMode && turnDeg >= 45.0) {
-        if (turnDeg >= 70.0 && (!hasEgoField || egoSpeed >= 0.30)) {
+        if (turnDeg >= 70.0 && (!hasEgoField || egoSpeed >= 0.30) && fastPreBrakeS5) {
           if (!hasEgoField || egoSpeed >= 0.18) {
             r2 = 0.0;
             l2 = Math.max(l2, clamp(0.18 + Math.max(0.0, egoSpeed - 0.30) * 0.8, 0.18, 0.34));
           }
         } else if (!hasEgoField || egoSpeed >= 0.24) {
-          r2 = Math.min(r2, turnDeg >= 70.0 ? (mode === "evade" ? 0.48 : 0.30) : (mode === "evade" ? 0.58 : 0.38));
+          r2 = Math.min(r2, turnDeg >= 70.0 ? (mode === "evade" ? 0.48 : 0.36) : (mode === "evade" ? 0.58 : 0.38));
         }
       }
       if (garageEntryMode) {
@@ -1243,12 +1248,34 @@
           const baySteer = clamp(destBearing * 0.95, -maxSteer, maxSteer);
           lx = clamp(0.30 * lx + 0.70 * baySteer, -maxSteer, maxSteer);
         }
-        if (hasEgoField && egoSpeed >= 0.30) {
+        if (hasEgoField && egoSpeed >= 0.30 && fastPreBrakeS5) {
           r2 = 0.0;
           l2 = Math.max(l2, 0.22);
         } else if (l2 <= 0.05) {
           r2 = clamp(Math.min(r2 > 0 ? r2 : 0.30, 0.32), 0.22, 0.32);
           l2 = 0.0;
+        }
+      }
+
+      // Pit Stop 77 (#814 Fix #1 — Final-0.10 mi `destInMinimap` Slow-Crawl & Sidewalk-Curb Cure):
+      // When inside the final 0.15 mi (`destInMinimap === true`) crawling slowly (`minimapDiff < 4.5`) with open
+      // road ahead (`centerRoad >= 0.35`, `uC >= 0.35`, `riskProb < 0.55`) and no close in-lane leadCar,
+      // hold a confident minimum roll (`r2 >= 0.36`, `l2 = 0`) and nudge cleanly off sidewalk curbs (`onSidewalkRisk >= 0.35`)!
+      const hasMmS5 = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmS5 = hasMmS5 ? Number(obs.minimapDiff) : 99.0;
+      const riskS5 = Number(obs.rawNeuralRiskProb) || 0.0;
+      const centerRoadS5 = R ? ((Number(R[3]) + Number(R[4]) + Number(R[5])) / 3.0) : 0.50;
+      const closeInLaneLeadS5 = Boolean(leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.38 && Number(leadCar.dist) < 0.25);
+      if (destInMinimap && hasMmS5 && mmS5 < 4.5 && uC >= 0.35 && centerRoadS5 >= 0.35 && riskS5 < 0.55 && !closeInLaneLeadS5) {
+        l2 = 0.0;
+        r2 = Math.max(r2, garageEntryMode ? 0.32 : 0.36);
+        if (onSidewalkRisk >= 0.35) {
+          const curbOffSign = (laneConf >= 0.35 && hasRightLaneX && Math.abs(rightLaneX) >= 0.08)
+            ? (rightLaneX >= 0 ? 1.0 : -1.0)
+            : (leftRoadMax >= rightRoadMax ? -1.0 : 1.0);
+          if (lx * curbOffSign < 0.28) {
+            lx = clamp(curbOffSign * 0.32, -maxSteer, maxSteer);
+          }
         }
       }
     }
@@ -1404,11 +1431,17 @@
    * OR when `obs.minimapDiff` is unavailable (backward-compatible with legacy tests).
    * Prevents hallucinated `egoSpeed` while stopped (`minimapDiff < 3.0`) from pressing `L2` into Reverse Gear!
    */
+  // Pit Stop 71 + Pit Stop 77 (#815): Real-Odometer Forward Brake Gate (`minimapDiff >= 10.0` true high-speed only!).
+  // Below `mm=10.0`, release throttle to coast/slow smoothly WITHOUT EVER touching `L2` (eliminates GTA VI reverse-gear feedback loop!).
   function canBrakeForward(obs) {
     if (!obs || obs.minimapDiff === undefined || obs.minimapDiff === null || !Number.isFinite(Number(obs.minimapDiff))) {
       return true;
     }
-    return Number(obs.minimapDiff) >= 3.0;
+    return Number(obs.minimapDiff) >= 10.0;
+  }
+
+  function canPreTurnBrake(obs) {
+    return canBrakeForward(obs);
   }
 
   /**

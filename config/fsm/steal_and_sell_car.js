@@ -1671,6 +1671,9 @@
     let relevelHorizonTotalSec = 0;
     let relevelAltPitchSign = -1.0;
     let onFootNoVehicleSec = 0;
+    let switchSeatFailCooldownSec = 0;
+    let missionWreckedFrozenSec = 0;
+    let missionWreckedTriTried = false;
     let courtyardBreakouts = 0;
     const courtyardEscapeAfterSec = (c.courtyardEscapeAfterSec !== undefined && Number.isFinite(Number(c.courtyardEscapeAfterSec)))
       ? Math.max(1.0, Number(c.courtyardEscapeAfterSec))
@@ -1888,9 +1891,41 @@
             }
             if (ctx.obs.s1 === "menu") break;
 
-            // Live passenger-seat side-camera rescue (`換座位 ◀` visible while VisionV31 misclassifies side van view as `on_foot`!):
+            // Live passenger-seat side-camera rescue (`換座位 ◀`) + Pit Stop 78 (#818 `重設 [TOUCHPAD]` wrecked-car escape):
+            if (switchSeatFailCooldownSec > 0) {
+              switchSeatFailCooldownSec = Math.max(0, switchSeatFailCooldownSec - 2.0);
+            }
+            const hasMmMisW = ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+            const mmMisW = hasMmMisW ? Number(ctx.obs.minimapDiff) : 99.0;
+            const motMisW = Number((ctx.obs && ctx.obs.motion) || 0);
+            if (hasMmMisW && mmMisW < 0.35 && motMisW < 0.50 && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              if (missionWreckedFrozenSec >= 8.0 && !missionWreckedTriTried) {
+                missionWreckedTriTried = true;
+                let mt = 0;
+                while (mt < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:wrecked_car_tri_exit" };
+                  mt += stepDt(ctx.obs);
+                }
+                causalVehicleLatched = false;
+              } else if (missionWreckedFrozenSec >= 14.0) {
+                missionWreckedFrozenSec = 0;
+                missionWreckedTriTried = false;
+                let mtp = 0;
+                while (mtp < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  cycleYielded = true;
+                  yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["touchpad"], stage: "map_waypoint", tag: "pos:wrecked_car_touchpad_reset" };
+                  mtp += stepDt(ctx.obs);
+                }
+                causalVehicleLatched = false;
+              }
+            } else if ((hasMmMisW && mmMisW >= 1.2) || motMisW >= 1.0) {
+              missionWreckedFrozenSec = 0;
+              missionWreckedTriTried = false;
+            }
             if (
               !globalShadow &&
+              switchSeatFailCooldownSec <= 0 &&
               hasOnFootCorridorObs(ctx.obs) &&
               globalThis.SWITCH_SEAT_ROI &&
               globalThis.SWITCH_SEAT_SIG &&
@@ -1905,10 +1940,18 @@
                 cycleYielded = true;
                 const swRes = yield* safeCall(ctx, "switch_seat", { allowStaleOnFoot: true });
                 summary.switchSeat = swRes;
-                summary.stolen = true;
-                stoleThisCycle = true;
-                causalVehicleLatched = true;
-                break;
+                const swEl = (swRes && Number(swRes.elapsed) > 0) ? Number(swRes.elapsed) : 2.5;
+                if (hasMmMisW && Number(ctx.obs && ctx.obs.minimapDiff) < 0.35 && Number((ctx.obs && ctx.obs.motion) || 0) < 0.50) {
+                  missionWreckedFrozenSec += swEl;
+                }
+                if (swRes && swRes.ok === false) {
+                  switchSeatFailCooldownSec = 20.0;
+                } else {
+                  summary.stolen = true;
+                  stoleThisCycle = true;
+                  causalVehicleLatched = true;
+                  break;
+                }
               }
             }
 

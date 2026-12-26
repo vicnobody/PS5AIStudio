@@ -575,8 +575,10 @@
     }
 
     const maxTotalSec = Math.min(Math.max(Number(c.maxTotalSec) || 26.0, 4.0), 28.5);
-    const stepGapSec = Math.max(0.08, Number(c.stepGapSec) || 0.58);
-    const mapOpenSettleSec = Math.max(0.15, Number(c.mapOpenSettleSec) || 1.55);
+    // Pit Stop 77 (#814 Fix #2): Trim Pause/Map settle delays safely (`stepGapSec 0.58->0.42s`, `mapOpenSettleSec 1.55->1.15s`)
+    // to slash ~3s per map open (`Unintended Pause 29s -> ~16s`) while keeping >25 frames at 60Hz & >2 ticks at 7Hz!
+    const stepGapSec = Math.max(0.08, Number(c.stepGapSec) || 0.42);
+    const mapOpenSettleSec = Math.max(0.15, Number(c.mapOpenSettleSec) || 1.15);
     const useWallClock = c.useWallClock !== false;
     const defaultAction = targetEntry.kind === "map_subitem"
       ? "set_waypoint"
@@ -718,7 +720,7 @@
         yield* waitNeutral(0.18, "wait_open");
         w += 0.18;
       }
-      yield* waitNeutral(0.25, "open_settle");
+      yield* waitNeutral(0.15, "open_settle");
       vis = identifyVisibleMenuState(ctx);
     }
 
@@ -788,7 +790,7 @@
         }
         trace.push("enter_full_map_try" + (enterTry + 1));
         yield* tapBtn(["cross"], "enter_map", { minTicks: 6, pressSec: 0.14 });
-        yield* waitNeutral(enterTry === 0 ? mapOpenSettleSec : Math.min(mapOpenSettleSec, 1.15), "map_fade_settle");
+        yield* waitNeutral(enterTry === 0 ? mapOpenSettleSec : Math.min(mapOpenSettleSec, 0.90), "map_fade_settle");
         vis = identifyVisibleMenuState(ctx);
         if (vis.screen !== "pause_menu" && vis.screen !== "pause_game_submenu") {
           enteredMap = true;

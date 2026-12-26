@@ -569,6 +569,7 @@
           ? Boolean(lv.enableDepthDipLock)
           : (c.enableDepthDipLock !== undefined ? Boolean(c.enableDepthDipLock) : true),
         maxReacquires: Math.max(0, Math.round(readParam(lv, c, "maxReacquires", 3))),
+        highwayExitAfterSec: clamp(readParam(lv, c, "highwayExitAfterSec", 25.0), 2.0, 60.0),
       };
     }
 
@@ -618,6 +619,7 @@
     let zeroMotionWalkSec = 0.0;
     let fencedCarTrapSec = 0.0;
     let wallHugEscapeSec = 0.0;
+    let fastTrafficOnlySec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
     let frozenApproachSec = 0.0;
@@ -979,8 +981,31 @@
           outRx = round4(clamp(openSign * 0.42, -0.44, 0.44));
         }
 
-        // Stage-5.3 Fast Pass-By Caution: keep calm sidewalk crawl instead of sprinting into moving lane!
-        if (s53Acq.onlyFastPassBy && walkLy < -0.25) {
+        // Stage-5.3 Fast Pass-By Caution & Pit Stop 78 (#818 c01..c04 Highway Overpass Walk-Off Guard):
+        // Track sustained fast-traffic-only / no-parked-car highway exposure (`fastTrafficOnlySec`).
+        // After `>= 25s` (highwayExitAfterSec) with fast traffic and no parked car, bias walking toward the
+        // curb / ramp exit edge (`corridorRoad9` outer shoulder) instead of standing in freeway lanes!
+        const hasFastHighwayCars = Boolean(
+          s53Acq.onlyFastPassBy ||
+          (obs.traffic && typeof obs.traffic === "object" && !s53Acq.target && Array.isArray(obs.traffic.cars) && obs.traffic.cars.some(function (car) {
+            return car && !car.isParked && Math.abs(Number(car.relVx) || 0) >= 0.015;
+          }))
+        );
+        if (hasFastHighwayCars || (obs.traffic && typeof obs.traffic === "object" && !s53Acq.target)) {
+          fastTrafficOnlySec += dtProbe;
+        } else {
+          fastTrafficOnlySec = 0.0;
+        }
+        if (fastTrafficOnlySec >= o.highwayExitAfterSec && guide.centerClear) {
+          const leftCurbR = corridor.R[0] + corridor.R[1];
+          const rightCurbR = corridor.R[7] + corridor.R[8];
+          const curbExitSign = rightCurbR >= leftCurbR ? 1.0 : -1.0;
+          walkLx = round4(clamp(curbExitSign * 0.55, -0.75, 0.75));
+          walkLy = -0.65;
+          outRx = round4(clamp(curbExitSign * 0.28, -0.42, 0.42));
+          outButtons = [];
+          outTag = "pos:highway_ramp_curb_exit";
+        } else if (s53Acq.onlyFastPassBy && walkLy < -0.25) {
           walkLy = -0.25;
           outButtons = [];
         }
