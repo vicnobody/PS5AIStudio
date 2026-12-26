@@ -99,6 +99,9 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let stuckProb: Double
     public let visionStuckProb: Double
     public let flowMagMean: Double
+    public let flowYawRate: Double
+    public let flowFoeX: Double
+    public let flowDiv: Double
     public let qteCls: Int
     public let qteProb: Double
     public let roadFrac: Double
@@ -165,6 +168,9 @@ public struct V3ClipFrameTelemetry: Sendable {
         stuckProb: Double = 0.0,
         visionStuckProb: Double = 0.0,
         flowMagMean: Double = 0.0,
+        flowYawRate: Double = 0.0,
+        flowFoeX: Double = 0.0,
+        flowDiv: Double = 0.0,
         qteCls: Int = 0,
         qteProb: Double = 0.0,
         roadFrac: Double = 0.0,
@@ -211,6 +217,9 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.stuckProb = stuckProb
         self.visionStuckProb = visionStuckProb
         self.flowMagMean = flowMagMean
+        self.flowYawRate = flowYawRate.isFinite ? max(-1.0, min(1.0, flowYawRate)) : 0.0
+        self.flowFoeX = flowFoeX.isFinite ? max(-1.0, min(1.0, flowFoeX)) : 0.0
+        self.flowDiv = flowDiv.isFinite ? max(-1.0, min(1.0, flowDiv)) : 0.0
         self.qteCls = qteCls
         self.qteProb = qteProb
         self.roadFrac = roadFrac
@@ -258,6 +267,9 @@ public struct V3ClipFrameTelemetry: Sendable {
             "stuckProb": V3LiveClipRecorder.safeRound(stuckProb, decimals: 4),
             "visionStuckProb": V3LiveClipRecorder.safeRound(visionStuckProb, decimals: 4),
             "flowMagMean": V3LiveClipRecorder.safeRound(flowMagMean, decimals: 4),
+            "flowYawRate": V3LiveClipRecorder.safeRound(flowYawRate, decimals: 4),
+            "flowFoeX": V3LiveClipRecorder.safeRound(flowFoeX, decimals: 4),
+            "flowDiv": V3LiveClipRecorder.safeRound(flowDiv, decimals: 4),
             "qteCls": qteCls,
             "qteProb": V3LiveClipRecorder.safeRound(qteProb, decimals: 4),
             "roadFrac": V3LiveClipRecorder.safeRound(roadFrac, decimals: 4),

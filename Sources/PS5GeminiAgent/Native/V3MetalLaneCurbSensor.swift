@@ -27,6 +27,8 @@ public struct V3LaneSnapshot: Codable, Equatable, Sendable {
     public let onSidewalkRisk: Double
     /// Metal GPU kernel execution latency in milliseconds (`0.0` when skipped / CPU fallback).
     public let gpuMs: Double
+    /// Stage-5.6.7: Adaptive Night-Only YCbCr Shadow-Lift blend in `[0, 1]` (`0.0` in daytime when `Y_road >= 0.22`; ramps smoothly to `1.0` for dark night `Y_road <= 0.10` strictly inside Metal/CPU lane extraction — raw clips & ANE untouched!).
+    public let nightLiftBlend: Double
 
     public init(
         rightLaneX: Double = 0.0,
@@ -35,7 +37,8 @@ public struct V3LaneSnapshot: Codable, Equatable, Sendable {
         laneWidth: Double = 0.0,
         laneConf: Double = 0.0,
         onSidewalkRisk: Double = 0.0,
-        gpuMs: Double = 0.0
+        gpuMs: Double = 0.0,
+        nightLiftBlend: Double = 0.0
     ) {
         self.rightLaneX = rightLaneX.isFinite ? max(-1.0, min(1.0, rightLaneX)) : 0.0
         self.yellowLineX = yellowLineX.isFinite ? max(-1.0, min(1.0, yellowLineX)) : -1.0
@@ -44,6 +47,25 @@ public struct V3LaneSnapshot: Codable, Equatable, Sendable {
         self.laneConf = laneConf.isFinite ? max(0.0, min(1.0, laneConf)) : 0.0
         self.onSidewalkRisk = onSidewalkRisk.isFinite ? max(0.0, min(1.0, onSidewalkRisk)) : 0.0
         self.gpuMs = gpuMs.isFinite ? max(0.0, gpuMs) : 0.0
+        self.nightLiftBlend = nightLiftBlend.isFinite ? max(0.0, min(1.0, nightLiftBlend)) : 0.0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case rightLaneX, yellowLineX, yellowConf, laneWidth, laneConf, onSidewalkRisk, gpuMs, nightLiftBlend
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            rightLaneX: try c.decodeIfPresent(Double.self, forKey: .rightLaneX) ?? 0.0,
+            yellowLineX: try c.decodeIfPresent(Double.self, forKey: .yellowLineX) ?? -1.0,
+            yellowConf: try c.decodeIfPresent(Double.self, forKey: .yellowConf) ?? 0.0,
+            laneWidth: try c.decodeIfPresent(Double.self, forKey: .laneWidth) ?? 0.0,
+            laneConf: try c.decodeIfPresent(Double.self, forKey: .laneConf) ?? 0.0,
+            onSidewalkRisk: try c.decodeIfPresent(Double.self, forKey: .onSidewalkRisk) ?? 0.0,
+            gpuMs: try c.decodeIfPresent(Double.self, forKey: .gpuMs) ?? 0.0,
+            nightLiftBlend: try c.decodeIfPresent(Double.self, forKey: .nightLiftBlend) ?? 0.0
+        )
     }
 
     public static let empty = V3LaneSnapshot()
@@ -56,7 +78,8 @@ public struct V3LaneSnapshot: Codable, Equatable, Sendable {
             "laneWidth": (laneWidth * 1000.0).rounded() / 1000.0,
             "laneConf": (laneConf * 1000.0).rounded() / 1000.0,
             "onSidewalkRisk": (onSidewalkRisk * 1000.0).rounded() / 1000.0,
-            "gpuMs": (gpuMs * 1000.0).rounded() / 1000.0
+            "gpuMs": (gpuMs * 1000.0).rounded() / 1000.0,
+            "nightLiftBlend": (nightLiftBlend * 1000.0).rounded() / 1000.0
         ]
     }
 }
@@ -1473,7 +1496,7 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         var flankOffPx: Int32
         var isFullRangeYUV: UInt32
         var maskEgoCar: UInt32
-        var pad0: UInt32
+        var nightLiftBlend: Float
     }
 
     private let lock = NSLock()
@@ -1509,8 +1532,24 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         int  flankOffPx;
         uint isFullRangeYUV;
         uint maskEgoCar;
-        uint pad0;
+        float nightLiftBlend;
     };
+
+    // Stage-5.6.7: Highlight-preserving Adaptive Night-Only BT.709 YCbCr Shadow-Lift (`0%` change when `blend == 0`!).
+    // Preserves Cb/Cr chroma and clamps highlights via `(1 - Y^2)` shoulder so headlights never blow out.
+    inline float3 applyNightShadowLift(float3 rgb, float blend) {
+        if (blend <= 0.001f) return rgb;
+        float y = clamp(0.2126f * rgb.r + 0.7152f * rgb.g + 0.0722f * rgb.b, 0.0f, 1.0f);
+        float cb = (rgb.b - y) * 0.53890925f;
+        float cr = (rgb.r - y) * 0.63500127f;
+        float yLift = pow(max(y, 1e-6f), 0.55f);
+        float yOut = clamp(y + blend * (yLift - y) * (1.0f - y * y), 0.0f, 1.0f);
+        return clamp(float3(
+            yOut + 1.5748f * cr,
+            yOut - 0.1873f * cb - 0.4681f * cr,
+            yOut + 1.8556f * cb
+        ), 0.0f, 1.0f);
+    }
 
     inline float3 rgbToHsv(float3 c) {
         float cmax = max(c.r, max(c.g, c.b));
@@ -1631,9 +1670,9 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
                     uint cy = uint(py);
                     uint lx = uint(clamp(px - u.flankOffPx, 0, int(u.width) - 1));
                     uint rx = uint(clamp(px + u.flankOffPx, 0, int(u.width) - 1));
-                    float3 c = inTex.read(uint2(cx, cy)).rgb;
-                    float3 cL = inTex.read(uint2(lx, cy)).rgb;
-                    float3 cR = inTex.read(uint2(rx, cy)).rgb;
+                    float3 c = applyNightShadowLift(inTex.read(uint2(cx, cy)).rgb, u.nightLiftBlend);
+                    float3 cL = applyNightShadowLift(inTex.read(uint2(lx, cy)).rgb, u.nightLiftBlend);
+                    float3 cR = applyNightShadowLift(inTex.read(uint2(rx, cy)).rgb, u.nightLiftBlend);
                     classifyAndAccumulate(c, cL, cR, xNorm, yNorm, tgBins);
                 }
             }
@@ -1677,9 +1716,9 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
                     if (fabs(xNorm - 0.50f) <= halfW) skip = true;
                 }
                 if (!skip) {
-                    float3 c = sampleNV12RGB(yTex, uvTex, px, py, u.width, u.height, u.isFullRangeYUV);
-                    float3 cL = sampleNV12RGB(yTex, uvTex, px - u.flankOffPx, py, u.width, u.height, u.isFullRangeYUV);
-                    float3 cR = sampleNV12RGB(yTex, uvTex, px + u.flankOffPx, py, u.width, u.height, u.isFullRangeYUV);
+                    float3 c = applyNightShadowLift(sampleNV12RGB(yTex, uvTex, px, py, u.width, u.height, u.isFullRangeYUV), u.nightLiftBlend);
+                    float3 cL = applyNightShadowLift(sampleNV12RGB(yTex, uvTex, px - u.flankOffPx, py, u.width, u.height, u.isFullRangeYUV), u.nightLiftBlend);
+                    float3 cR = applyNightShadowLift(sampleNV12RGB(yTex, uvTex, px + u.flankOffPx, py, u.width, u.height, u.isFullRangeYUV), u.nightLiftBlend);
                     classifyAndAccumulate(c, cL, cR, xNorm, yNorm, tgBins);
                 }
             }
@@ -1747,6 +1786,89 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         }
     }
 
+    /// Stage-5.6.7: Ultra-fast 48-pixel (`12×4`, `< 0.002 ms` read-only) road-region BT.709 luma probe
+    /// (`y in [0.50..0.85], x in [0.24..0.95]`, strictly excluding minimap). Returns `nightLiftBlend == 0.0`
+    /// whenever `roadLuma >= 0.22` (NEVER brightens daytime!), ramping smoothly to `1.0` for dark night `<= 0.10`.
+    public static func computeRoadLumaAndNightLiftBlend(_ pb: CVPixelBuffer) -> (roadLuma: Double, nightLiftBlend: Double) {
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        guard w >= 32, h >= 32 else { return (0.5, 0.0) }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let rx0 = Double(w) * 0.24
+        let rx1 = Double(w) * 0.95
+        let ry0 = Double(h) * 0.50
+        let ry1 = Double(h) * 0.85
+        let cols = 12
+        let rows = 4
+        var lumaSum = 0.0
+        var count = 0
+
+        switch fmt {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return (0.5, 0.0) }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let rOff = (fmt == kCVPixelFormatType_32BGRA) ? 2 : ((fmt == kCVPixelFormatType_32ARGB) ? 1 : 0)
+            let gOff = (fmt == kCVPixelFormatType_32BGRA) ? 1 : ((fmt == kCVPixelFormatType_32ARGB) ? 2 : 1)
+            let bOff = (fmt == kCVPixelFormatType_32BGRA) ? 0 : ((fmt == kCVPixelFormatType_32ARGB) ? 3 : 2)
+            for ry in 0..<rows {
+                let py = max(0, min(h - 1, Int(ry0 + (Double(ry) + 0.5) / Double(rows) * (ry1 - ry0))))
+                let rowOff = py * bpr
+                for rx in 0..<cols {
+                    let px = max(0, min(w - 1, Int(rx0 + (Double(rx) + 0.5) / Double(cols) * (rx1 - rx0))))
+                    let off = rowOff + px * 4
+                    let r = Double(ptr[off + rOff]) / 255.0
+                    let g = Double(ptr[off + gOff]) / 255.0
+                    let b = Double(ptr[off + bOff]) / 255.0
+                    lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    count += 1
+                }
+            }
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(pb) >= 1,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return (0.5, 0.0) }
+            let bprY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let fullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            for ry in 0..<rows {
+                let py = max(0, min(h - 1, Int(ry0 + (Double(ry) + 0.5) / Double(rows) * (ry1 - ry0))))
+                let rowOff = py * bprY
+                for rx in 0..<cols {
+                    let px = max(0, min(w - 1, Int(rx0 + (Double(rx) + 0.5) / Double(cols) * (rx1 - rx0))))
+                    let yRaw = Double(yPtr[rowOff + px]) / 255.0
+                    let y = fullRange ? yRaw : max(0.0, min(1.0, (yRaw - 16.0 / 255.0) * (255.0 / 219.0)))
+                    lumaSum += y
+                    count += 1
+                }
+            }
+        default:
+            return (0.5, 0.0)
+        }
+
+        guard count > 0 else { return (0.5, 0.0) }
+        let roadLuma = lumaSum / Double(count)
+        let blend = roadLuma >= 0.22 ? 0.0 : max(0.0, min(1.0, (0.22 - roadLuma) / 0.12))
+        return (roadLuma, blend)
+    }
+
+    @inline(__always)
+    private static func applyNightShadowLiftCPU(_ rgb: (Double, Double, Double), blend: Double) -> (Double, Double, Double) {
+        if blend <= 0.001 { return rgb }
+        let y = max(0.0, min(1.0, 0.2126 * rgb.0 + 0.7152 * rgb.1 + 0.0722 * rgb.2))
+        let cb = (rgb.2 - y) / 1.8556
+        let cr = (rgb.0 - y) / 1.5748
+        let yLift = pow(max(y, 1e-6), 0.55)
+        let yOut = max(0.0, min(1.0, y + blend * (yLift - y) * (1.0 - y * y)))
+        return (
+            max(0.0, min(1.0, yOut + 1.5748 * cr)),
+            max(0.0, min(1.0, yOut - 0.1873 * cb - 0.4681 * cr)),
+            max(0.0, min(1.0, yOut + 1.8556 * cb))
+        )
+    }
+
     /// Analyze a live `CVPixelBuffer` (720p NV12 or 32BGRA) on M4 Metal GPU (`< 0.35 ms`) with automatic CPU fallback,
     /// fused with `VisionV31` `corridorRoad9`, `roadCenterX`, and `roadFrac`.
     public func analyze(
@@ -1761,6 +1883,8 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
         guard w >= 64, h >= 64 else { return .empty }
+
+        let (_, nightLiftBlend) = Self.computeRoadLumaAndNightLiftBlend(pb)
 
         let x0 = max(0, min(w - 1, Int(Double(w) * 0.04)))
         let x1 = max(x0 + 1, min(w, Int(Double(w) * 0.96)))
@@ -1802,7 +1926,7 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
                         flankOffPx: Int32(flankOffPx),
                         isFullRangeYUV: isFullRangeYUV,
                         maskEgoCar: maskEgoCar ? 1 : 0,
-                        pad0: 0
+                        nightLiftBlend: Float(nightLiftBlend)
                     )
 
                     let hasIOSurface = (CVPixelBufferGetIOSurface(pb) != nil)
@@ -1920,6 +2044,7 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
                 gridW: gridW, gridH: gridH,
                 flankOffPx: flankOffPx,
                 maskEgoCar: maskEgoCar,
+                nightLiftBlend: nightLiftBlend,
                 bins: &bins
             )
             gpuMs = 0.0
@@ -1933,7 +2058,8 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
             roadCenterX: roadCenterX,
             roadFrac: roadFrac,
             gpuMs: gpuMs,
-            sectorRoadFrac: sectorRoadFrac
+            sectorRoadFrac: sectorRoadFrac,
+            nightLiftBlend: nightLiftBlend
         )
     }
 
@@ -1966,6 +2092,7 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         gridW: Int, gridH: Int,
         flankOffPx: Int,
         maskEgoCar: Bool,
+        nightLiftBlend: Double = 0.0,
         bins: inout [UInt32]
     ) {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -2039,9 +2166,9 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
                     let t = max(0.0, min(1.0, (yNorm - 0.55) / 0.29))
                     if abs(xNorm - 0.50) <= (0.14 + 0.08 * t) { continue }
                 }
-                let c = readRGB(px, py)
-                let cL = readRGB(px - flankOffPx, py)
-                let cR = readRGB(px + flankOffPx, py)
+                let c = applyNightShadowLiftCPU(readRGB(px, py), blend: nightLiftBlend)
+                let cL = applyNightShadowLiftCPU(readRGB(px - flankOffPx, py), blend: nightLiftBlend)
+                let cR = applyNightShadowLiftCPU(readRGB(px + flankOffPx, py), blend: nightLiftBlend)
                 let hsv = rgbToHSV(c.0, c.1, c.2)
                 let hsvL = rgbToHSV(cL.0, cL.1, cL.2)
                 let hsvR = rgbToHSV(cR.0, cR.1, cR.2)
@@ -2087,9 +2214,10 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         roadCenterX: Double,
         roadFrac: Double,
         gpuMs: Double,
-        sectorRoadFrac: [Double] = []
+        sectorRoadFrac: [Double] = [],
+        nightLiftBlend: Double = 0.0
     ) -> V3LaneSnapshot {
-        guard bins.count == Self.totalCounters else { return V3LaneSnapshot(gpuMs: gpuMs) }
+        guard bins.count == Self.totalCounters else { return V3LaneSnapshot(gpuMs: gpuMs, nightLiftBlend: nightLiftBlend) }
         let safeRoad9 = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
         let n = Self.numBins
         let denom = max(16.0, expectedSamplesPerBin)
@@ -2306,7 +2434,8 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
             laneWidth: laneWidth,
             laneConf: laneConf,
             onSidewalkRisk: onSidewalkRisk,
-            gpuMs: gpuMs
+            gpuMs: gpuMs,
+            nightLiftBlend: nightLiftBlend
         )
     }
 }

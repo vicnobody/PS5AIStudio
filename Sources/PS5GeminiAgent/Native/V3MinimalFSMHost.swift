@@ -24,6 +24,9 @@ public struct MinimalObs {
     public let closingRateC: Double
     public let depthCue6: [Double]
     public let flowMagMean: Double
+    public let flowYawRate: Double
+    public let flowFoeX: Double
+    public let flowDiv: Double
     public let modelVersion: String
     public let qteCls: Int
     public let corridorDepth9: [Double]
@@ -75,6 +78,9 @@ public struct MinimalObs {
         closingRateC: Double = 0.0,
         depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         flowMagMean: Double = 0.0,
+        flowYawRate: Double = 0.0,
+        flowFoeX: Double = 0.0,
+        flowDiv: Double = 0.0,
         modelVersion: String = "",
         qteCls: Int = 0,
         corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
@@ -141,6 +147,9 @@ public struct MinimalObs {
         self.closingRateC = safeFinite(closingRateC)
         self.depthCue6 = (depthCue6.count == 6 ? depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).map(safeFinite)
         self.flowMagMean = safeFinite(flowMagMean)
+        self.flowYawRate = flowYawRate.isFinite ? max(-1.0, min(1.0, flowYawRate)) : 0.0
+        self.flowFoeX = flowFoeX.isFinite ? max(-1.0, min(1.0, flowFoeX)) : 0.0
+        self.flowDiv = flowDiv.isFinite ? max(-1.0, min(1.0, flowDiv)) : 0.0
         self.modelVersion = modelVersion
         self.qteCls = qteCls
         self.corridorDepth9 = safeDepth9
@@ -776,6 +785,9 @@ public final class V3MinimalFSMHost {
             "closingRateC": safeFinite(obs.closingRateC),
             "depthCue6": safeDepthCue6,
             "flowMagMean": safeFinite(obs.flowMagMean),
+            "flowYawRate": max(-1.0, min(1.0, safeFinite(obs.flowYawRate))),
+            "flowFoeX": max(-1.0, min(1.0, safeFinite(obs.flowFoeX))),
+            "flowDiv": max(-1.0, min(1.0, safeFinite(obs.flowDiv))),
             "modelVersion": obs.modelVersion,
             "qteCls": obs.qteCls,
             "corridorDepth9": safeCorridorDepth9,

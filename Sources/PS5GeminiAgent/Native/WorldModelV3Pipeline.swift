@@ -1898,6 +1898,12 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
     public let closingRateC: Double
     public let depthCue6: [Double]
     public let flowMagMean: Double
+    /// Stage-5.6.7: Signed horizon optical-flow yaw rate in `[-1, +1]` (`> 0` yawing RIGHT matching `lx > 0`; empirically verified on backward `flow_1f`).
+    public let flowYawRate: Double
+    /// Stage-5.6.7: Normalized horizontal Focus of Expansion in `[-1, +1]` (`> 0` right, `< 0` left, `0` straight/stopped).
+    public let flowFoeX: Double
+    /// Stage-5.6.7: Radial optical-flow forward expansion / closing divergence in `[-1, +1]` (`> 0` forward looming/closing, `< 0` reversing).
+    public let flowDiv: Double
 
     public init(
         valid: Bool,
@@ -1915,7 +1921,10 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
         egoSpeed: Double = 0.0,
         closingRateC: Double = 0.0,
         depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        flowMagMean: Double = 0.0
+        flowMagMean: Double = 0.0,
+        flowYawRate: Double = 0.0,
+        flowFoeX: Double = 0.0,
+        flowDiv: Double = 0.0
     ) {
         self.valid = valid
         self.rawLx = rawLx; self.rawLy = rawLy; self.rawRx = rawRx; self.rawRy = rawRy
@@ -1937,6 +1946,9 @@ public struct V3S0PolicyOutput: Codable, Equatable, Sendable {
             ? depthCue6.map { $0.isFinite ? $0 : 0.0 }
             : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         self.flowMagMean = flowMagMean.isFinite ? flowMagMean : 0.0
+        self.flowYawRate = flowYawRate.isFinite ? max(-1.0, min(1.0, flowYawRate)) : 0.0
+        self.flowFoeX = flowFoeX.isFinite ? max(-1.0, min(1.0, flowFoeX)) : 0.0
+        self.flowDiv = flowDiv.isFinite ? max(-1.0, min(1.0, flowDiv)) : 0.0
     }
 
     public static let empty = V3S0PolicyOutput(
@@ -1989,6 +2001,9 @@ public struct V3PipelineOutput: Codable, Equatable, Sendable {
     public var closingRateC: Double { s0.closingRateC }
     public var depthCue6: [Double] { s0.depthCue6 }
     public var flowMagMean: Double { s0.flowMagMean }
+    public var flowYawRate: Double { s0.flowYawRate }
+    public var flowFoeX: Double { s0.flowFoeX }
+    public var flowDiv: Double { s0.flowDiv }
 
     public init(
         valid: Bool,
@@ -3684,6 +3699,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             "closingRateC": out.s0.closingRateC.isFinite ? out.s0.closingRateC : 0.0,
             "depthCue6": out.s0.depthCue6.count == 6 ? out.s0.depthCue6.map { $0.isFinite ? $0 : 0.0 } : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "flowMagMean": out.s0.flowMagMean.isFinite ? out.s0.flowMagMean : 0.0,
+            "flowYawRate": out.s0.flowYawRate.isFinite ? out.s0.flowYawRate : 0.0,
+            "flowFoeX": out.s0.flowFoeX.isFinite ? out.s0.flowFoeX : 0.0,
+            "flowDiv": out.s0.flowDiv.isFinite ? out.s0.flowDiv : 0.0,
             "stuckProb": out.s0.stuckProb.isFinite ? out.s0.stuckProb : 0.0,
             "actConf": out.s0.actConf.isFinite ? out.s0.actConf : 0.0,
             "rawActConf": out.s0.rawActConf.isFinite ? out.s0.rawActConf : 0.0,
@@ -3746,6 +3764,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 "closingRateC": out.s0.closingRateC,
                 "depthCue6": out.s0.depthCue6,
                 "flowMagMean": out.s0.flowMagMean,
+                "flowYawRate": out.s0.flowYawRate,
+                "flowFoeX": out.s0.flowFoeX,
+                "flowDiv": out.s0.flowDiv,
                 "wmExpectsDepthCue": wmExpectsDepthCue
             ],
             "ruleAudit": [
@@ -7573,70 +7594,161 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         return assembleDepthCue6(uNow: uNow, prevU: prevU, dtLastSec: dtLastSec)
     }
 
-    /// Computes mean optical-flow magnitude `mean(sqrt(u^2 + v^2))` across all grid cells of V3.3 `flow_1f [1, 2, 18, 32]`.
-    public static func computeFlowMagMean(_ flowArr: MLMultiArray?) -> Double {
-        guard let arr = flowArr else { return 0.0 }
+    /// Stage-5.6.7 2D Optical-Flow Summary extracted from existing V3.3 ANE `flow_1f [1, 2, 18, 32]` (< 0.03 ms CPU, 0 extra ANE cost).
+    /// Note on sign convention (empirically verified on real E145 90-deg left turns):
+    /// `flow_1f` is backward normalized flow (`u = x_src - x_tgt`), so turning RIGHT (`lx > 0`) shifts stationary
+    /// horizon landmarks leftward (`x_tgt < x_src`), yielding `u > 0` (`flowYawRate > 0` matches `lx > 0`!).
+    public struct V3FlowMetrics: Sendable, Equatable {
+        public let flowMagMean: Double
+        public let flowYawRate: Double
+        public let flowFoeX: Double
+        public let flowDiv: Double
+        public static let empty = V3FlowMetrics(flowMagMean: 0.0, flowYawRate: 0.0, flowFoeX: 0.0, flowDiv: 0.0)
+    }
+
+    /// Computes `(flowMagMean, flowYawRate, flowFoeX, flowDiv)` from V3.3 backward optical flow `flow_1f [1, 2, 18, 32]` in < 0.03 ms CPU.
+    public static func computeFlowMetrics(_ flowArr: MLMultiArray?, dtNextSec: Double = 0.066) -> V3FlowMetrics {
+        guard let arr = flowArr else { return .empty }
         let rank = arr.shape.count
-        guard rank >= 3 else { return 0.0 }
+        guard rank >= 3 else { return .empty }
         let c = arr.shape[rank - 3].intValue
         let h = arr.shape[rank - 2].intValue
         let w = arr.shape[rank - 1].intValue
-        guard c >= 2, h > 0, w > 0 else { return 0.0 }
+        guard c >= 2, h >= 4, w >= 4 else { return .empty }
         let sC = arr.strides[rank - 3].intValue
         let sH = arr.strides[rank - 2].intValue
         let sW = arr.strides[rank - 1].intValue
 
+        var uGrid = [Double](repeating: 0.0, count: h * w)
+        var vGrid = [Double](repeating: 0.0, count: h * w)
         var magSum = 0.0
         var validCount = 0
+
+        @inline(__always)
+        func storeUV(_ idx: Int, _ u: Double, _ v: Double) {
+            if u.isFinite && v.isFinite {
+                uGrid[idx] = u
+                vGrid[idx] = v
+                magSum += hypot(u, v)
+                validCount += 1
+            }
+        }
+
         switch arr.dataType {
         case .float16:
             let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
             for y in 0..<h {
                 let rowBase = y * sH
+                let gRow = y * w
                 for x in 0..<w {
                     let off = rowBase + x * sW
-                    let u = Double(ptr[off])
-                    let v = Double(ptr[sC + off])
-                    if u.isFinite && v.isFinite {
-                        magSum += hypot(u, v)
-                        validCount += 1
-                    }
+                    storeUV(gRow + x, Double(ptr[off]), Double(ptr[sC + off]))
                 }
             }
         case .float32:
             let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
             for y in 0..<h {
                 let rowBase = y * sH
+                let gRow = y * w
                 for x in 0..<w {
                     let off = rowBase + x * sW
-                    let u = Double(ptr[off])
-                    let v = Double(ptr[sC + off])
-                    if u.isFinite && v.isFinite {
-                        magSum += hypot(u, v)
-                        validCount += 1
-                    }
+                    storeUV(gRow + x, Double(ptr[off]), Double(ptr[sC + off]))
                 }
             }
         case .double:
             let ptr = arr.dataPointer.bindMemory(to: Double.self, capacity: arr.count)
             for y in 0..<h {
                 let rowBase = y * sH
+                let gRow = y * w
                 for x in 0..<w {
                     let off = rowBase + x * sW
-                    let u = ptr[off]
-                    let v = ptr[sC + off]
-                    if u.isFinite && v.isFinite {
-                        magSum += hypot(u, v)
-                        validCount += 1
-                    }
+                    storeUV(gRow + x, ptr[off], ptr[sC + off])
                 }
             }
         default:
-            return 0.0
+            return .empty
         }
-        guard validCount > 0 else { return 0.0 }
-        let mean = magSum / Double(validCount)
-        return mean.isFinite ? mean : 0.0
+
+        guard validCount > 0 else { return .empty }
+        let flowMagMean = magSum / Double(validCount)
+        let dtEff = max(0.020, min(0.50, dtNextSec.isFinite ? dtNextSec : 0.066))
+
+        // 1) Horizon-band (`y in [3..9]` on 18x32) signed horizontal yaw rate (normalized by dtNext -> [-1, +1], + = yawing RIGHT matching lx > 0!)
+        let yYaw0 = min(h - 1, max(0, (h * 3) / 18))
+        let yYaw1 = min(h, max(yYaw0 + 1, (h * 10 + 17) / 18))
+        var uHorizSum = 0.0
+        var uHorizCnt = 0
+        for y in yYaw0..<yYaw1 {
+            let gRow = y * w
+            for x in 0..<w {
+                uHorizSum += uGrid[gRow + x]
+                uHorizCnt += 1
+            }
+        }
+        let uHorizMean = uHorizCnt > 0 ? (uHorizSum / Double(uHorizCnt)) : 0.0
+        let flowYawRate = max(-1.0, min(1.0, (uHorizMean / dtEff) * 6.0))
+
+        // 2) Focus of Expansion `flowFoeX` in `[-1, +1]` via linear fit `u_col(x) = a * x + b` on horizon band `y in [3..10]`
+        let yFoe1 = min(h, max(yYaw0 + 1, (h * 11 + 17) / 18))
+        let nFoeRows = Double(max(1, yFoe1 - yYaw0))
+        var sumXU = 0.0
+        var sumXX = 0.0
+        var sumUCol = 0.0
+        let wD = Double(w)
+        for x in 0..<w {
+            var colSum = 0.0
+            for y in yYaw0..<yFoe1 {
+                colSum += uGrid[y * w + x]
+            }
+            let uCol = colSum / nFoeRows
+            let xn = -1.0 + (2.0 * Double(x) + 1.0) / wD
+            sumXU += xn * uCol
+            sumXX += xn * xn
+            sumUCol += uCol
+        }
+        let slopeA = sumXX > 1e-9 ? (sumXU / sumXX) : 0.0
+        let interceptB = sumUCol / wD
+        // In backward flow (`u = x_src - x_tgt`), forward expansion yields negative slope `a < 0`, so `u(x_foe)=0 => x_foe = -b/a`
+        let flowFoeX: Double = (slopeA < -0.004)
+            ? max(-1.0, min(1.0, -interceptB / slopeA))
+            : 0.0
+
+        // 3) Radial forward expansion / closing divergence `flowDiv = -(du/dx + dv/dy)` matching `models_v33.py:compute_flow_looming_3band`
+        let dy0 = min(h - 2, max(1, (h * 3) / 18))
+        let dy1 = min(h - 1, max(dy0 + 1, (h * 14) / 18))
+        let dx0 = min(w - 2, max(1, (w * 3) / 32))
+        let dx1 = min(w - 1, max(dx0 + 1, (w * 29) / 32))
+        let halfW = wD * 0.5
+        let halfH = Double(h) * 0.5
+        var divSum = 0.0
+        var divCnt = 0
+        if dy1 > dy0 && dx1 > dx0 {
+            for y in dy0..<dy1 {
+                let gRow = y * w
+                let gPrev = (y - 1) * w
+                let gNext = (y + 1) * w
+                for x in dx0..<dx1 {
+                    let duDx = 0.5 * (uGrid[gRow + x + 1] - uGrid[gRow + x - 1]) * halfW
+                    let dvDy = 0.5 * (vGrid[gNext + x] - vGrid[gPrev + x]) * halfH
+                    divSum += -(duDx + dvDy)
+                    divCnt += 1
+                }
+            }
+        }
+        let rawDiv = divCnt > 0 ? (divSum / Double(divCnt)) : 0.0
+        let flowDiv = max(-1.0, min(1.0, rawDiv / dtEff))
+
+        return V3FlowMetrics(
+            flowMagMean: flowMagMean.isFinite ? flowMagMean : 0.0,
+            flowYawRate: flowYawRate.isFinite ? flowYawRate : 0.0,
+            flowFoeX: flowFoeX.isFinite ? flowFoeX : 0.0,
+            flowDiv: flowDiv.isFinite ? flowDiv : 0.0
+        )
+    }
+
+    /// Computes mean optical-flow magnitude `mean(sqrt(u^2 + v^2))` across all grid cells of V3.3 `flow_1f [1, 2, 18, 32]`.
+    public static func computeFlowMagMean(_ flowArr: MLMultiArray?) -> Double {
+        computeFlowMetrics(flowArr).flowMagMean
     }
 
     /// Computes causal 6D `depth_cue` for the live frame and advances `prevDepthCueU3` / `prevDepthCueTs`.
@@ -8071,11 +8183,12 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let stageDoneRaw = Self.readFloat16Scalar(wmOut.featureValue(for: "stage_done_prob")?.multiArrayValue, fallback: 0.0)
         let stageDoneProb = stageDoneRaw.isFinite ? max(0.0, min(1.0, stageDoneRaw)) : 0.0
 
-        // V3.3 outputs #11 & #12: `ego_speed [1, 2]` and `flow_1f [1, 2, 18, 32]` (default 0.0 on V3.0 / V3.1)
+        // V3.3 / Stage-5.6.7 outputs #11 & #12: `ego_speed [1, 2]` and `flow_1f [1, 2, 18, 32]` (default 0.0 on V3.0 / V3.1)
         let egoSpeedPair = Self.readFloatArray1D(wmOut.featureValue(for: "ego_speed")?.multiArrayValue, count: 2)
         let egoSpeed = egoSpeedPair[0].isFinite ? egoSpeedPair[0] : 0.0
         let closingRateC = egoSpeedPair[1].isFinite ? egoSpeedPair[1] : 0.0
-        let flowMagMean = Self.computeFlowMagMean(wmOut.featureValue(for: "flow_1f")?.multiArrayValue)
+        let flowMetrics = Self.computeFlowMetrics(wmOut.featureValue(for: "flow_1f")?.multiArrayValue, dtNextSec: 0.066)
+        let flowMagMean = flowMetrics.flowMagMean
 
         // Decode traj5 [1, 5, 2]
         var traj5: [[Double]] = []
@@ -8120,7 +8233,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             egoSpeed: egoSpeed,
             closingRateC: closingRateC,
             depthCue6: depthCue6,
-            flowMagMean: flowMagMean
+            flowMagMean: flowMagMean,
+            flowYawRate: flowMetrics.flowYawRate,
+            flowFoeX: flowMetrics.flowFoeX,
+            flowDiv: flowMetrics.flowDiv
         )
     }
 

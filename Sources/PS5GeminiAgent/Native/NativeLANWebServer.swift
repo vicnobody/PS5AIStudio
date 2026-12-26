@@ -845,6 +845,9 @@ public final class NativeLANWebServer: @unchecked Sendable {
                 payload["closingRateC"] = safeFinite(out.closingRateC)
                 payload["depthCue6"] = safeDepthCue6
                 payload["flowMagMean"] = safeFinite(out.flowMagMean)
+                payload["flowYawRate"] = max(-1.0, min(1.0, safeFinite(out.flowYawRate)))
+                payload["flowFoeX"] = max(-1.0, min(1.0, safeFinite(out.flowFoeX)))
+                payload["flowDiv"] = max(-1.0, min(1.0, safeFinite(out.flowDiv)))
                 payload["rawNeuralRiskProb"] = safeFinite(out.s0.rawNeuralRiskProb)
                 payload["visionMs"] = safeFinite(out.s1.visionMs)
                 payload["wmMs"] = safeFinite(out.s0.wmMs)

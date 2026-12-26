@@ -3302,6 +3302,174 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertTrue((obsSchema?["minimapGeo"] ?? "").contains("camera-up"))
         XCTAssertTrue((obsSchema?["v3LiveOCRSample"] ?? "").contains("換座位"))
     }
+
+    func testStage567FlowYawRateFoeXDivSignAndMinimalObsTelemetry() throws {
+        func makeFlowArr(_ fn: (_ xNorm: Double, _ yNorm: Double) -> (Double, Double)) throws -> MLMultiArray {
+            let arr = try MLMultiArray(shape: [1, 2, 18, 32], dataType: .float32)
+            let sC = arr.strides[1].intValue
+            let sH = arr.strides[2].intValue
+            let sW = arr.strides[3].intValue
+            let ptr = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            for y in 0..<18 {
+                let yn = -1.0 + (2.0 * Double(y) + 1.0) / 18.0
+                for x in 0..<32 {
+                    let xn = -1.0 + (2.0 * Double(x) + 1.0) / 32.0
+                    let (u, v) = fn(xn, yn)
+                    ptr[y * sH + x * sW] = Float(u)
+                    ptr[sC + y * sH + x * sW] = Float(v)
+                }
+            }
+            return arr
+        }
+
+        // 1) Pure right yaw in backward flow (landmarks move left -> u = x_src - x_tgt > 0 -> flowYawRate > 0 matching lx > 0!)
+        let rightYaw = WorldModelV3Pipeline.computeFlowMetrics(try makeFlowArr { _, _ in (0.004, 0.0) }, dtNextSec: 0.066)
+        XCTAssertEqual(rightYaw.flowMagMean, 0.004, accuracy: 1e-5)
+        XCTAssertGreaterThan(rightYaw.flowYawRate, 0.30, "Right yaw (u=+0.004) must yield flowYawRate > +0.30, got \(rightYaw.flowYawRate)")
+        XCTAssertEqual(rightYaw.flowDiv, 0.0, accuracy: 1e-4)
+
+        // 2) Pure left yaw (u = -0.004 -> flowYawRate < -0.30 matching lx < 0!)
+        let leftYaw = WorldModelV3Pipeline.computeFlowMetrics(try makeFlowArr { _, _ in (-0.004, 0.0) }, dtNextSec: 0.066)
+        XCTAssertLessThan(leftYaw.flowYawRate, -0.30, "Left yaw (u=-0.004) must yield flowYawRate < -0.30, got \(leftYaw.flowYawRate)")
+
+        // 3) Pure forward radial expansion (u = -0.02*x, v = -0.02*y) -> positive flowDiv, centered flowFoeX == 0, flowYawRate == 0
+        let fwdExp = WorldModelV3Pipeline.computeFlowMetrics(try makeFlowArr { x, y in (-0.02 * x, -0.02 * y) }, dtNextSec: 0.066)
+        XCTAssertGreaterThan(fwdExp.flowDiv, 0.40, "Forward radial expansion must yield flowDiv > +0.40, got \(fwdExp.flowDiv)")
+        XCTAssertEqual(fwdExp.flowFoeX, 0.0, accuracy: 0.03)
+        XCTAssertEqual(fwdExp.flowYawRate, 0.0, accuracy: 0.02)
+
+        // 4) Forward expansion + right-shifted FOE (`x_foe = +0.45`: u = -0.02 * (x - 0.45)) -> flowFoeX ≈ +0.45!
+        let foeRight = WorldModelV3Pipeline.computeFlowMetrics(try makeFlowArr { x, y in (-0.02 * (x - 0.45), -0.02 * y) }, dtNextSec: 0.066)
+        XCTAssertEqual(foeRight.flowFoeX, 0.45, accuracy: 0.04, "Expected flowFoeX ≈ +0.45, got \(foeRight.flowFoeX)")
+        XCTAssertGreaterThan(foeRight.flowYawRate, 0.50)
+
+        // 5) Nil safety
+        XCTAssertEqual(WorldModelV3Pipeline.computeFlowMetrics(nil), .empty)
+
+        // 6) MinimalObs -> JS ctx.obs.flowYawRate / flowFoeX / flowDiv + telemetry.jsonl + /help/fsm?format=json
+        let guardsJS = "function applyStaticGuards(obs, act) { return { action: act, flags: {} }; }"
+        let probeJS = """
+        registerSkill("probe_stage567_flow", function*(ctx, cfg) {
+          while (true) {
+            yield {
+              lx: Number(ctx.obs.flowYawRate || 0),
+              ly: Number(ctx.obs.flowFoeX || 0),
+              rx: Number(ctx.obs.flowDiv || 0),
+              tag: "stage567_flow_ok"
+            };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage567_flow").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle", motion: 3.5, zDelta: 0.05, dt: 1.0 / 60.0, engineRunning: true,
+            flowMagMean: 0.025, flowYawRate: -0.34, flowFoeX: -0.22, flowDiv: 0.48,
+            mlAct: MinimalAction(), rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.lx, -0.34, accuracy: 1e-4)
+        XCTAssertEqual(res.action.ly, -0.22, accuracy: 1e-4)
+        XCTAssertEqual(res.action.rx, 0.48, accuracy: 1e-4)
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_vehicle", motionEma: 3.5, upperHoodLCR: [0.85, 0.85, 0.85], rawFrameDiff: 2.0,
+            actConf: 0.9, rawActConf: 0.98, oodConf: 0.95, rawNeuralRiskProb: 0.05,
+            fsmActive: true, fsmDryRun: false, fsmTag: "stage567_flow_ok", fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(), divergenceDetected: false,
+            flowMagMean: 0.025, flowYawRate: -0.34, flowFoeX: -0.22, flowDiv: 0.48
+        )
+        let td = tel.toDictionary()
+        XCTAssertEqual((td["flowYawRate"] as? Double) ?? 0.0, -0.34, accuracy: 1e-4)
+        XCTAssertEqual((td["flowFoeX"] as? Double) ?? 0.0, -0.22, accuracy: 1e-4)
+        XCTAssertEqual((td["flowDiv"] as? Double) ?? 0.0, 0.48, accuracy: 1e-4)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertNotNil(obsSchema?["flowYawRate"])
+        XCTAssertNotNil(obsSchema?["flowFoeX"])
+        XCTAssertNotNil(obsSchema?["flowDiv"])
+    }
+
+    func testStage567MetalAndCPUNightOnlyShadowLiftDaytimeUntouchedAndRawBufferPreserved() throws {
+        let w = 640, h = 360
+        let road9 = Array(repeating: 0.70, count: 9)
+
+        // 1) Daytime sunlit asphalt (Y ≈ 0.43 >= 0.22) -> nightLiftBlend MUST be 0.0!
+        let dayPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(dayPB, x0: 0, y0: 0, x1: w, y1: h, r: 112, g: 112, b: 115)
+        paintBGRARect(dayPB, x0: 195, y0: 160, x1: 205, y1: 310, r: 220, g: 185, b: 40) // bright yellow centerline
+        let (dayY, dayBlend) = V3MetalLaneCurbSensor.computeRoadLumaAndNightLiftBlend(dayPB)
+        XCTAssertGreaterThan(dayY, 0.35)
+        XCTAssertEqual(dayBlend, 0.0, accuracy: 1e-6, "Daytime road Y=\(dayY) must keep nightLiftBlend == 0.0")
+
+        let metalSensor = V3MetalLaneCurbSensor(preferMetal: true)
+        let cpuSensor = V3MetalLaneCurbSensor(preferMetal: false)
+        let dayLaneMetal = metalSensor.analyze(pixelBuffer: dayPB, corridorRoad9: road9, roadCenterX: 0.0, roadFrac: 0.55)
+        let dayLaneCPU = cpuSensor.analyze(pixelBuffer: dayPB, corridorRoad9: road9, roadCenterX: 0.0, roadFrac: 0.55)
+        XCTAssertEqual(dayLaneMetal.nightLiftBlend, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(dayLaneCPU.nightLiftBlend, 0.0, accuracy: 1e-6)
+
+        // 2) Very dark night asphalt (RGB=(14,14,15) Y≈0.055 < 0.22; dim yellow stripe RGB=(74,62,14) below normal V>=0.36!)
+        let nightPB = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(nightPB, x0: 0, y0: 0, x1: w, y1: h, r: 14, g: 14, b: 15)
+        paintBGRARect(nightPB, x0: 195, y0: 160, x1: 206, y1: 310, r: 74, g: 62, b: 14)
+
+        // Snapshot raw bytes BEFORE Metal/CPU analyze to prove source CVPixelBuffer is NEVER mutated!
+        CVPixelBufferLockBaseAddress(nightPB, .readOnly)
+        let bpr = CVPixelBufferGetBytesPerRow(nightPB)
+        let beforeBytes = Data(bytes: CVPixelBufferGetBaseAddress(nightPB)!, count: bpr * h)
+        CVPixelBufferUnlockBaseAddress(nightPB, .readOnly)
+
+        let (nightY, nightBlend) = V3MetalLaneCurbSensor.computeRoadLumaAndNightLiftBlend(nightPB)
+        XCTAssertLessThan(nightY, 0.10)
+        XCTAssertGreaterThanOrEqual(nightBlend, 0.95)
+
+        let nightMetal = metalSensor.analyze(pixelBuffer: nightPB, corridorRoad9: road9, roadCenterX: 0.0, roadFrac: 0.45)
+        let nightCPU = cpuSensor.analyze(pixelBuffer: nightPB, corridorRoad9: road9, roadCenterX: 0.0, roadFrac: 0.45)
+        print("[Stage5.6.7 DarkNight Synth] Y=\(String(format: "%.3f", nightY)) blend=\(String(format: "%.2f", nightBlend)) Metal(laneConf=\(String(format: "%.2f", nightMetal.laneConf)), yConf=\(String(format: "%.2f", nightMetal.yellowConf)), gpuMs=\(String(format: "%.2f", nightMetal.gpuMs))) CPU(laneConf=\(String(format: "%.2f", nightCPU.laneConf)), yConf=\(String(format: "%.2f", nightCPU.yellowConf)))")
+        XCTAssertGreaterThanOrEqual(nightMetal.nightLiftBlend, 0.95)
+        XCTAssertGreaterThanOrEqual(nightMetal.laneConf, 0.50, "Metal night shadow-lift must recover dark asphalt & dim yellow line, got \(nightMetal.laneConf)")
+        XCTAssertGreaterThanOrEqual(nightMetal.yellowConf, 0.30, "Metal night shadow-lift must detect dim yellow stripe, got \(nightMetal.yellowConf)")
+        XCTAssertGreaterThanOrEqual(nightCPU.laneConf, 0.50)
+        XCTAssertGreaterThanOrEqual(nightCPU.yellowConf, 0.30)
+
+        CVPixelBufferLockBaseAddress(nightPB, .readOnly)
+        let afterBytes = Data(bytes: CVPixelBufferGetBaseAddress(nightPB)!, count: bpr * h)
+        CVPixelBufferUnlockBaseAddress(nightPB, .readOnly)
+        XCTAssertEqual(beforeBytes, afterBytes, "Metal night shadow-lift MUST NEVER mutate source CVPixelBuffer bytes!")
+    }
+
+    func testStage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry() throws {
+        let metalSensor = V3MetalLaneCurbSensor(preferMetal: true)
+        let road9 = Array(repeating: 0.50, count: 9)
+
+        if let nightPB = loadPNGAsBGRAPixelBuffer(path: "/tmp/e143_night_dark_720p.png") {
+            let (yRoad, blend) = V3MetalLaneCurbSensor.computeRoadLumaAndNightLiftBlend(nightPB)
+            // Warm up 1 frame, measure steady-state GPU latency
+            _ = metalSensor.analyze(pixelBuffer: nightPB, corridorRoad9: road9, roadCenterX: 0.0, roadFrac: 0.35)
+            let snap = metalSensor.analyze(pixelBuffer: nightPB, corridorRoad9: road9, roadCenterX: 0.0, roadFrac: 0.35)
+            print("[Stage5.6.7 Real E143 Night] Y_road=\(String(format: "%.3f", yRoad)) blend=\(String(format: "%.2f", blend)) laneConf=\(String(format: "%.2f", snap.laneConf)) yConf=\(String(format: "%.2f", snap.yellowConf)) gpuMs=\(String(format: "%.3f", snap.gpuMs))ms")
+            XCTAssertLessThan(yRoad, 0.22)
+            XCTAssertGreaterThanOrEqual(snap.nightLiftBlend, 0.65)
+            XCTAssertGreaterThan(snap.laneConf, 0.20)
+            XCTAssertLessThan(snap.gpuMs, 5.0)
+        }
+        if let dayPB = loadPNGAsBGRAPixelBuffer(path: "/tmp/e145_day_sunlit_720p.png") {
+            let (yRoad, blend) = V3MetalLaneCurbSensor.computeRoadLumaAndNightLiftBlend(dayPB)
+            let snap = metalSensor.analyze(pixelBuffer: dayPB, corridorRoad9: road9, roadCenterX: 0.0, roadFrac: 0.55)
+            print("[Stage5.6.7 Real E145 Day  ] Y_road=\(String(format: "%.3f", yRoad)) blend=\(String(format: "%.2f", blend)) laneConf=\(String(format: "%.2f", snap.laneConf)) gpuMs=\(String(format: "%.3f", snap.gpuMs))ms")
+            XCTAssertGreaterThanOrEqual(yRoad, 0.22)
+            XCTAssertEqual(snap.nightLiftBlend, 0.0, accuracy: 1e-6, "Real sunlit daytime frame must have 0% night shadow-lift")
+        }
+
+        // Verify Codable + telemetry.jsonl serialization of V3LaneSnapshot.nightLiftBlend
+        let orig = V3LaneSnapshot(rightLaneX: 0.12, yellowLineX: -0.35, yellowConf: 0.8, laneWidth: 0.42, laneConf: 0.85, onSidewalkRisk: 0.0, gpuMs: 0.22, nightLiftBlend: 0.78)
+        let encoded = try JSONEncoder().encode(orig)
+        let decoded = try JSONDecoder().decode(V3LaneSnapshot.self, from: encoded)
+        XCTAssertEqual(decoded.nightLiftBlend, 0.78, accuracy: 1e-6)
+        XCTAssertEqual((orig.toDictionary()["nightLiftBlend"] as? Double) ?? 0.0, 0.78, accuracy: 1e-3)
+    }
 }
 
 #if !canImport(XCTest)
@@ -3462,6 +3630,18 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR() throws {
         try CorridorFusionSensorTests().testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR()
     }
+
+    @Test func stage567FlowYawRateFoeXDivSignAndMinimalObsTelemetry() throws {
+        try CorridorFusionSensorTests().testStage567FlowYawRateFoeXDivSignAndMinimalObsTelemetry()
+    }
+
+    @Test func stage567MetalAndCPUNightOnlyShadowLiftDaytimeUntouchedAndRawBufferPreserved() throws {
+        try CorridorFusionSensorTests().testStage567MetalAndCPUNightOnlyShadowLiftDaytimeUntouchedAndRawBufferPreserved()
+    }
+
+    @Test func stage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry() throws {
+        try CorridorFusionSensorTests().testStage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -3583,6 +3763,15 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR", {
             try CorridorFusionSensorTests().testStage566MinimapGeoOnFootCameraUpAndStationaryVehiclePassengerSeatOCR()
+        }),
+        ("CorridorFusionSensorTests.testStage567FlowYawRateFoeXDivSignAndMinimalObsTelemetry", {
+            try CorridorFusionSensorTests().testStage567FlowYawRateFoeXDivSignAndMinimalObsTelemetry()
+        }),
+        ("CorridorFusionSensorTests.testStage567MetalAndCPUNightOnlyShadowLiftDaytimeUntouchedAndRawBufferPreserved", {
+            try CorridorFusionSensorTests().testStage567MetalAndCPUNightOnlyShadowLiftDaytimeUntouchedAndRawBufferPreserved()
+        }),
+        ("CorridorFusionSensorTests.testStage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry", {
+            try CorridorFusionSensorTests().testStage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
