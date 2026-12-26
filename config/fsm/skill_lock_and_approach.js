@@ -617,6 +617,7 @@
     let acquireUnstickLeftSec = 0.0;
     let zeroMotionWalkSec = 0.0;
     let fencedCarTrapSec = 0.0;
+    let wallHugEscapeSec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
     let frozenApproachSec = 0.0;
@@ -769,6 +770,53 @@
 
       const dtProbe = safeDt(obs);
       const corridor = readCorridor9(obs);
+
+      // Pit Stop 76 (#811 Epoch 76 c01 54s beige-building wall-hug escape):
+      // Across BOTH acquire_target & approach_flank, if on-foot wall proximity (`pillarCenterProx >= 0.55 || rawD4 < 0.32 || uC < 0.32`)
+      // + low forward flow (`flowMagMean < 0.015`) persists >= 3.0s (not docked at a car door!), pivot 90 deg cleanly
+      // toward the open `corridorRoad9` sector (`pos:wall_hug_pivot_escape`, K6-clean) instead of hugging a wall for 54s!
+      if (phase !== "dock_at_door" && (!track.locked || track.source !== "stage53_parked_car") && obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean))) {
+        const flowHug = Number(obs.flowMagMean);
+        const pilHug = Number(obs.pillarCenterProx) || 0.0;
+        const nearWallHug = pilHug >= 0.55 || corridor.rawD4 < 0.32 || corridor.hood[1] < 0.32;
+        if (flowHug < 0.015 && nearWallHug && closeContactStreakSec < 0.04) {
+          wallHugEscapeSec += dtProbe;
+          if ((wallHugEscapeSec + 1e-6) >= 3.0) {
+            wallHugEscapeSec = 0.0;
+            track.locked = false;
+            phase = "acquire_target";
+            let bestOpenIdx = -1;
+            let bestOpenSc = 0.12;
+            for (let ri = 0; ri < 9; ri++) {
+              const rSc = corridor.R[ri] * (0.45 + 0.55 * corridor.D[ri]);
+              if (rSc > bestOpenSc) { bestOpenSc = rSc; bestOpenIdx = ri; }
+            }
+            const hugPivotSign = bestOpenIdx >= 0
+              ? (CORRIDOR_X[bestOpenIdx] >= 0 ? 1.0 : -1.0)
+              : (corridor.hood[2] >= corridor.hood[0] ? 1.0 : -1.0);
+            let hpt = 0.0;
+            while (hpt < 2.0 && totalElapsed < o.timeoutSec) {
+              yield {
+                lx: round4(clamp(hugPivotSign * 0.82, -0.85, 0.85)),
+                ly: -0.35,
+                rx: round4(clamp(hugPivotSign * 0.42, -0.45, 0.45)),
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "on_foot",
+                tag: "pos:wall_hug_pivot_escape",
+              };
+              const hdt = stepDt(ctx.obs);
+              hpt += hdt;
+              totalElapsed += hdt;
+            }
+            continue;
+          }
+        } else if (flowHug >= 0.025 || !nearWallHug) {
+          wallHugEscapeSec = 0.0;
+        }
+      }
 
       // Immediate arrival check across both acquire & approach phases
       if (phase !== "dock_at_door") {

@@ -1403,7 +1403,12 @@
     if (!obs || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_vehicle") return false;
     if ((Number(obs.minimapGpsConf) || 0) >= 0.35) return false;
     const S = globalThis.__FSM_SURVIVAL_SF__;
-    if (S && typeof S.matchSwimDivePromptCv === "function" && S.matchSwimDivePromptCv(obs, ctx) >= 0.66) {
+    const diveSc = (S && typeof S.matchSwimDivePromptCv === "function") ? S.matchSwimDivePromptCv(obs, ctx) : 0.0;
+    // Pit Stop 75 (#808): Dry-land `minimapGeo` veto blocks false green-foliage `s1="in_water"`!
+    if (S && typeof S.isDryLandMinimapVeto === "function" && S.isDryLandMinimapVeto(obs) && diveSc < 0.78) {
+      return false;
+    }
+    if (diveSc >= 0.66) {
       return true;
     }
     const noVehProof = (Number(obs.vehFrac) || 0) < 0.08 && !Boolean(obs.engineRunning);
@@ -2672,14 +2677,25 @@
                     onFootNoVehicleSec += j1dt;
                   }
                 }
+                const stage53EmptyAirAfterFail = Boolean(
+                  (stealRes && stealRes.airStealVetoed) || (
+                    ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
+                    ctx.obs.s1 !== "in_vehicle" &&
+                    ctx.obs.traffic.egoCarVisible !== true &&
+                    (Number(ctx.obs.vehFrac) || 0) < 0.06 &&
+                    !(ctx.obs.traffic.parkedCarTarget && ctx.obs.traffic.parkedCarTarget.present === true && (Number(ctx.obs.traffic.parkedCarTarget.area) || 0) >= 0.015)
+                  )
+                );
                 const zeroVehTileAfterFail = Boolean(
-                  ctx.obs &&
-                  hasExplicitVehicleObs(ctx.obs) &&
-                  ctx.obs.roadFrac !== undefined &&
-                  ctx.obs.roadFrac !== null &&
-                  Number.isFinite(Number(ctx.obs.roadFrac)) &&
-                  (Number(ctx.obs.vehFrac) || 0) < 0.03 &&
-                  (Number(ctx.obs.roadFrac) || 0) < 0.05
+                  stage53EmptyAirAfterFail || (
+                    ctx.obs &&
+                    hasExplicitVehicleObs(ctx.obs) &&
+                    ctx.obs.roadFrac !== undefined &&
+                    ctx.obs.roadFrac !== null &&
+                    Number.isFinite(Number(ctx.obs.roadFrac)) &&
+                    (Number(ctx.obs.vehFrac) || 0) < 0.03 &&
+                    (Number(ctx.obs.roadFrac) || 0) < 0.05
+                  )
                 );
                 if (consecutiveStealFails >= 2 || zeroVehTileAfterFail) {
                   suppressFlankingNext = true;
@@ -2695,8 +2711,10 @@
                     ? ctx.obs.upperHoodLCR
                     : [0.85, 0.85, 0.85];
                   const isPhantomWallOrCart =
-                    Number((ctx.obs && ctx.obs.qteCls) || 0) === 0 &&
-                    (Number(hoodW0[1]) < 0.35 || (ctx.obs && ctx.obs.vehFrac !== undefined && Number(ctx.obs.vehFrac) < 0.08));
+                    stage53EmptyAirAfterFail || (
+                      Number((ctx.obs && ctx.obs.qteCls) || 0) === 0 &&
+                      (Number(hoodW0[1]) < 0.35 || (ctx.obs && ctx.obs.vehFrac !== undefined && Number(ctx.obs.vehFrac) < 0.08))
+                    );
                   const escapeTag = isPhantomWallOrCart ? "pos:phantom_steal_road_escape" : "pos:steal_fail_walkaway";
                   if (isPhantomWallOrCart) {
                     summary.lastCarSpotReason = null;
@@ -2744,9 +2762,9 @@
                       const C_geoWa = globalThis.__FSM_DRIVING_CORE__;
                       const geoWa = (C_geoWa && typeof C_geoWa.readMinimapGeoShield === "function") ? C_geoWa.readMinimapGeoShield(ctx.obs) : null;
                       if (geoWa && geoWa.cliffActive) {
-                        sprintLx = Math.max(-0.85, Math.min(0.85, geoWa.safeTurn * 0.90));
-                        sprintRx = Math.max(-0.42, Math.min(0.42, geoWa.safeTurn * 0.42));
-                        sprintLy = geoWa.waterAhead >= 0.60 ? -0.35 : -0.85;
+                        sprintLx = geoWa.cliffLx;
+                        sprintRx = geoWa.cliffRx;
+                        sprintLy = geoWa.cliffLy;
                       } else if (isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
                         const openDir = Number(hoodW[2]) >= Number(hoodW[0]) ? 1.0 : -1.0;
                         sprintLx = 0.85 * openDir;

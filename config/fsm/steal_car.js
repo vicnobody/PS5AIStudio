@@ -125,6 +125,20 @@
     return Boolean(obs.engineRunning) && (Number(obs.motion) || 0) >= 0.5;
   }
 
+  // Pit Stop 75 (#808 Epoch 75 c07 98s brick-plaza AIR_STL fix):
+  // When Stage-5.3 `obs.traffic` is present and proves NO seated car (`!egoCarVisible`, `s1 !== "in_vehicle"`),
+  // NO nearby parked car (`!parkedCarTarget?.present` or tiny speck `area < 0.015`), and low `vehFrac < 0.06`,
+  // veto empty-air `steal_car` / `qte_lockpick` / `steal_break_window` immediately!
+  function isStage53EmptyAirNoCar(obs) {
+    if (!obs || typeof obs !== "object" || !obs.traffic || typeof obs.traffic !== "object") return false;
+    if (obs.s1 === "in_vehicle" || obs.traffic.egoCarVisible === true) return false;
+    const pk = obs.traffic.parkedCarTarget;
+    const hasParked = Boolean(pk && pk.present === true && (Number(pk.area) || 0) >= 0.015);
+    const vf = Number(obs.vehFrac);
+    if (!Number.isFinite(vf)) return false;
+    return vf < 0.06 && !hasParked;
+  }
+
   function* k3_hotwire(ctx, cfg) {
     const stepDt = makeStealDtTracker();
     const c = cfg && typeof cfg === "object" ? cfg : {};
@@ -245,6 +259,9 @@
 
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
+    }
+    if (!globalShadow && !c.assumeAtDoor && isStage53EmptyAirNoCar(ctx.obs)) {
+      return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, bypassed: false, elapsed: 0 };
     }
 
     // Time-based s1==="in_vehicle" debounce to reject 1-2 tick false-positives next to tall SUV roofs on foot

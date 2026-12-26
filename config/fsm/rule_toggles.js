@@ -464,15 +464,50 @@
     } else if (Boolean(obs.gpsDetected) && obs.navSteerAux !== undefined && obs.navSteerAux !== null && Number.isFinite(Number(obs.navSteerAux))) {
       xNav = clamp(Number(obs.navSteerAux), -1.0, 1.0);
     }
+    const hasNearSteer = obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer));
+    const nearSteer = hasNearSteer ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0) : null;
     const hasFarSteer = obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer));
     const farSteer = hasFarSteer ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0) : null;
     const turnAhead = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
       ? clamp(Number(obs.minimapTurnAhead), 0.0, 1.0)
       : 0.0;
+    // Pit Stop 76 (#811 Epoch 76 c08 `右轉 131 英尺` early-turn-into-burger-patio smoking gun!):
+    // Separate FAR lookahead pre-braking from NEAR intersection turning!
+    // When live `minimapNearSteer` confirms the road right in front is STRAIGHT (`|nearSteer| < 0.25`)
+    // and ONLY `minimapFarSteer` sees a turn 100-200 ft ahead:
+    //   - Keep `earlyFarTurnActive = true` for speed pre-braking,
+    //   - Cap steering pre-position bias to subtle `|farBias| <= 0.14`, AND VETO it completely (0.0) if the
+    //     turn-side `corridorRoad9` is closed (`< 0.40`), `lane.onSidewalkRisk >= 0.30`, or turn-side `poleProx9 >= 0.40`!
+    //   - Commit full turn steer (`|lx| >= 0.35`) ONLY once `|minimapNearSteer| >= 0.25` (actual intersection reached)!
+    const farOnlyStraightNear = Boolean(hasNearSteer && Math.abs(nearSteer) < 0.25 && hasFarSteer && Math.abs(farSteer) >= 0.25);
+    let farSideClosedOrRisk = false;
+    if (farOnlyStraightNear) {
+      const r9Pre = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9 ? obs.corridorRoad9 : null;
+      const p9Pre = Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9 ? obs.poleProx9 : null;
+      const swPre = (obs.lane && typeof obs.lane === "object") ? (Number(obs.lane.onSidewalkRisk) || 0.0) : 0.0;
+      let maxFarSideR = 1.0;
+      let maxFarSideP = 0.0;
+      if (r9Pre) {
+        maxFarSideR = 0.0;
+        for (let j = 0; j < 9; j++) {
+          const onFarSide = farSteer < 0 ? (j <= 2) : (j >= 6);
+          if (onFarSide && Number(r9Pre[j]) > maxFarSideR) maxFarSideR = Number(r9Pre[j]);
+        }
+      }
+      if (p9Pre) {
+        for (let j = 0; j < 9; j++) {
+          const onFarSide = farSteer < 0 ? (j <= 2) : (j >= 6);
+          if (onFarSide && Number(p9Pre[j]) > maxFarSideP) maxFarSideP = Number(p9Pre[j]);
+        }
+      }
+      if (maxFarSideR < 0.40 || swPre >= 0.30 || maxFarSideP >= 0.40) {
+        farSideClosedOrRisk = true;
+      }
+    }
     // Stage-5 obs.route 4-point lookahead (`steer4: [s10, s25, s50, s80]`): feature-detected, 100% backward compatible!
     const routeS5 = (obs.route && typeof obs.route === "object") ? obs.route : null;
     const hasRouteSteer4 = Boolean(routeS5 && routeS5.active && Array.isArray(routeS5.steer4) && routeS5.steer4.length === 4);
-    if (hasRouteSteer4) {
+    if (hasRouteSteer4 && !farOnlyStraightNear) {
       const s4 = routeS5.steer4.map(function (v) { return clamp(Number(v) || 0.0, -1.0, 1.0); });
       const routeBlend4 = clamp(0.45 * s4[0] + 0.30 * s4[1] + 0.17 * s4[2] + 0.08 * s4[3], -1.0, 1.0);
       xNav = xNav !== null
@@ -481,10 +516,15 @@
     }
     const earlyFarTurnActive = Boolean(minimapConf >= 0.40 && farSteer !== null && turnAhead >= 0.35 && Math.abs(farSteer) >= 0.25);
     if (earlyFarTurnActive) {
-      const farBlend = clamp(turnAhead * 0.55, 0.22, 0.55);
-      xNav = xNav !== null
-        ? clamp(xNav * (1.0 - farBlend) + farSteer * farBlend, -1.0, 1.0)
-        : clamp(farSteer * farBlend, -1.0, 1.0);
+      if (farOnlyStraightNear) {
+        const subtleBias = farSideClosedOrRisk ? 0.0 : clamp(farSteer * 0.14, -0.14, 0.14);
+        xNav = clamp(nearSteer + subtleBias, -0.24, 0.24);
+      } else {
+        const farBlend = clamp(turnAhead * 0.55, 0.22, 0.55);
+        xNav = xNav !== null
+          ? clamp(xNav * (1.0 - farBlend) + farSteer * farBlend, -1.0, 1.0)
+          : clamp(farSteer * farBlend, -1.0, 1.0);
+      }
     }
 
     // 2. Depth 9 bins (graceful fallback from upperHoodLCR [uL, uC, uR])
@@ -641,11 +681,14 @@
         }
         if (D[j] > turnSideMaxD) turnSideMaxD = D[j];
       }
+      const swRisk90 = (obs.lane && typeof obs.lane === "object") ? (Number(obs.lane.onSidewalkRisk) || 0.0) : 0.0;
       const fovBlind90TurnOverride = Boolean(
+        !farOnlyStraightNear &&
         minimapConf >= 0.55 &&
         turnAhead >= 0.65 &&
-        ((rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.50) || (farSteer !== null && Math.abs(farSteer) >= 0.55)) &&
+        ((rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.50) || (!hasNearSteer && farSteer !== null && Math.abs(farSteer) >= 0.55)) &&
         uC >= 0.30 &&
+        swRisk90 < 0.30 &&
         turnSidePoleMax < 0.78 &&
         turnSideMaxD >= 0.38
       );
@@ -807,6 +850,15 @@
       const turnSign90 = fovBlind90Dir >= 0 ? 1.0 : -1.0;
       const targetLock = clamp(Math.max(Math.abs(lx), 0.72), 0.68, Math.min(maxSteer, 0.88));
       lx = turnSign90 * targetLock;
+    }
+    // Pit Stop 76 (#811): When road right ahead is straight (`farOnlyStraightNear`) and turn-side is closed/risky,
+    // strictly cap any early pull toward the upcoming turn side (`<= 0.14` open, `<= 0.08` closed sidewalk/curb)!
+    if (farOnlyStraightNear) {
+      const farSign = farSteer >= 0 ? 1.0 : -1.0;
+      const maxEarlyPull = farSideClosedOrRisk ? 0.08 : 0.14;
+      if (lx * farSign > maxEarlyPull) {
+        lx = farSign * maxEarlyPull;
+      }
     }
     const rawMinimapSteerForCap = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)

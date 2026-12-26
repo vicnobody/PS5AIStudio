@@ -376,6 +376,24 @@
     return wantedFlashHoldSec > 0;
   }
 
+  // Pit Stop 75 (#808 Epoch 75 c02/c07 44s false `s1="in_water"` inside green park trees/canopy):
+  // When Stage-5.2 `obs.minimapGeo` proves 100% dry city block (`landConf >= 0.35 && waterAhead < 0.08 &&
+  // waterLeft < 0.08 && waterRight < 0.08`) AND `waterFrac < 0.10`, VETO false foliage `s1="in_water"`!
+  function isDryLandMinimapVeto(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const g = obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
+    if (!g) return false;
+    const landConf = Number(g.landConf);
+    if (!Number.isFinite(landConf) || landConf < 0.35) return false;
+    const wA = Number(g.waterAhead) || 0.0;
+    const wL = Number(g.waterLeft) || 0.0;
+    const wR = Number(g.waterRight) || 0.0;
+    const wF = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
+      ? Number(obs.waterFrac)
+      : 0.0;
+    return wA < 0.08 && wL < 0.08 && wR < 0.08 && wF < 0.10;
+  }
+
   function isInWaterNow(obs, ctx, opts) {
     if (!obs || typeof obs !== "object") return false;
     const alreadyInSwim = Boolean(opts && opts.alreadyInSwim);
@@ -401,6 +419,11 @@
     // inside a vehicle -> NEVER let palm-frond `s1="in_water"` OR bottom-right car HUD prompts trigger `swim_to_shore_sf`!
     if ((Number(obs.minimapGpsConf) || 0) >= 0.45) return false;
     if (s1 !== "in_water" && Number(obs.vehFrac) >= 0.14 && Number(obs.lowerCenterVehFrac) >= 0.35) return false;
+    // Pit Stop 75 (#808): Dry-Land `minimapGeo` Veto against false green-tree/canopy `s1="in_water"`!
+    if (isDryLandMinimapVeto(obs) && divePromptSc < 0.78) {
+      rawInWaterHoldSec = 0;
+      return false;
+    }
     if (divePromptSc >= SWIM_DIVE_R1_DARK_SIG.matchThreshold) {
       foliageFalseWaterCooldownSec = 0;
       rawInWaterHoldSec = 4.0;
@@ -1902,6 +1925,7 @@
     POLICE_WANTED_STAR_TOPRIGHT_SIG: POLICE_WANTED_STAR_TOPRIGHT_SIG,
     POLICE_WANTED_RED_BADGE_SIG: POLICE_WANTED_RED_BADGE_SIG,
     SWIM_DIVE_R1_PROMPT_SIG: SWIM_DIVE_R1_PROMPT_SIG,
+    isDryLandMinimapVeto: isDryLandMinimapVeto,
     isInWaterNow: isInWaterNow,
     detectSurvivalInterrupt: detectSurvivalInterrupt,
     pickDeepestEscapeBin: pickDeepestEscapeBin,

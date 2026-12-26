@@ -523,9 +523,12 @@
           (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
           Boolean(obs.engineRunning)
         );
+        const dryLandVetoNow = Boolean(typeof S.isDryLandMinimapVeto === "function" && S.isDryLandMinimapVeto(obs));
         const immediateSwimNoCar = Boolean(
-          (divePromptScNow >= 0.66 && obs.s1 !== "in_vehicle" && (Number(obs.minimapGpsConf) || 0) < 0.35) ||
-          (obs.s1 === "in_water" && !hasSeatedVehProofWater)
+          (!dryLandVetoNow || divePromptScNow >= 0.78) && (
+            (divePromptScNow >= 0.66 && obs.s1 !== "in_vehicle" && (Number(obs.minimapGpsConf) || 0) < 0.35) ||
+            (obs.s1 === "in_water" && !hasSeatedVehProofWater)
+          )
         );
         const rawInWater = immediateSwimNoCar || (typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, ctx));
         if (rawInWater) {

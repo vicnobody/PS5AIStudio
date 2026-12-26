@@ -11018,6 +11018,129 @@ test("Pit Stop 74 (v75-pit74 — 2/2 Resilient menu_visual_atlas Exception Guard
   assert.ok(atlasRes && atlasRes.ok === false, "navigate_menu_atlas must survive throwing cv.match and return cleanly!");
 });
 
+test("Pit Stop 75 (v76-pit75 — 1/2 Dry-Land minimapGeo Veto against False Foliage s1=in_water): green park tree s1=in_water with minimapGeo landConf>=0.35 & waterAhead/Left/Right<0.08 & waterFrac<0.10 NEVER triggers swim_to_shore_sf in opt_a_toggle_shield, steal_and_sell_car, or isInWaterNow", () => {
+  const hostDry = createHost({ matcher: () => 0.0 });
+  const S = hostDry.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  const dryTreeObs = makeObs({
+    dt: 0.10, s1: "in_water", s1ActiveStates: ["is_in_water"],
+    waterFrac: 0.01, vehFrac: 0.02, roadFrac: 0.01, minimapGpsConf: 0.0,
+    minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.65, landBearing: 0.0, landConf: 0.90 },
+  });
+  assert.equal(S.isDryLandMinimapVeto(dryTreeObs), true, "dry city block minimapGeo must return true from isDryLandMinimapVeto");
+  assert.equal(S.isInWaterNow(dryTreeObs, { cv: { match: () => 0.0 }, stepCount: 1 }), false, "isInWaterNow must veto false foliage s1=in_water on dry land!");
+
+  // Verify opt_a_toggle_shield does NOT launch swim_to_shore_sf on dry park tree s1=in_water!
+  hostDry.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  for (let i = 0; i < 10; i++) {
+    const step = hostDry.tick(dryTreeObs);
+    if (step.done) break;
+    assert.ok(!String(step.action && step.action.tag || "").includes("swim_to_shore"), `dry park tree must NEVER fire swim_to_shore, got ${step.action?.tag}`);
+  }
+});
+
+test("Pit Stop 75 (v76-pit75 — 2/2 Brick-Plaza AIR_STL Veto + Immediate Road Escape): empty brick plaza (vehFrac<0.06, !egoCarVisible, !parkedCarTarget.present) vetoes steal_car immediately (0 lockpick/break_window!) and triggers pos:phantom_steal_road_escape on fail #1", () => {
+  // (a) steal_car directly returns empty_air_no_car_veto on tick 0 without touching triangle/lockpick/break_window!
+  const hostAir = createHost({ matcher: () => 0.0 });
+  hostAir.start("steal_car", {});
+  const sAir = hostAir.tick(makeObs({
+    dt: 0.10, s1: "on_foot", qteCls: 1, vehFrac: 0.04, roadFrac: 0.03,
+    traffic: { egoCarVisible: false, parkedCarTarget: { present: false, cx: 0, dist: 1, area: 0, isMovingFast: false } },
+  }));
+  assert.equal(sAir.done, true, "steal_car must abort immediately on empty brick plaza!");
+  assert.equal(sAir.result.reason, "empty_air_no_car_veto");
+  assert.equal(sAir.result.airStealVetoed, true);
+
+  // (b) steal_and_sell_car immediately fires pos:phantom_steal_road_escape back onto road after empty-air veto!
+  const hostEsc = createHost({ matcher: () => 0.0 });
+  hostEsc.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: false,
+    scanSec: 0.1,
+    approachSec: 0.1,
+    moveToCarMaxSec: 0.1,
+  });
+  let sawRoadEsc = false;
+  let sawLockpickAir = false;
+  for (let i = 0; i < 80; i++) {
+    const step = hostEsc.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, qteCls: 1, vehFrac: 0.045, lowerCenterVehFrac: 0.05, roadFrac: 0.06,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.80, 0.82, 0.85, 0.82, 0.80, 0.78, 0.75, 0.72, 0.70],
+      corridorRoad9:  [0.10, 0.20, 0.55, 0.40, 0.10, 0.05, 0.02, 0.02, 0.02],
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: false, cx: 0, dist: 1, area: 0, isMovingFast: false } },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (String(step.action.tag || "").includes("lockpick_wait_ring") || String(step.action.tag || "").includes("steal_hold_tri")) sawLockpickAir = true;
+    if (step.action.tag === "pos:phantom_steal_road_escape") { sawRoadEsc = true; break; }
+  }
+  assert.equal(sawLockpickAir, false, "empty brick plaza must NEVER enter steal_hold_tri or lockpick_wait_ring!");
+  assert.equal(sawRoadEsc, true, "after empty-air veto on brick plaza, must immediately fire pos:phantom_steal_road_escape toward asphalt road!");
+});
+
+test("Pit Stop 76 (v77-pit76 — 1/2 Separate FAR Lookahead Pre-Braking from NEAR Intersection Turning): when |minimapNearSteer|<0.25 (131ft before intersection!) & minimapFarSteer=+0.90, keeps pre-braking active but VETOES early right pull into closed patio sidewalk (rR<0.40 -> lx<=+0.08), while committing full right steer once |minimapNearSteer|>=0.25", () => {
+  const hostEarly = createHost({ matcher: () => 0.0 });
+  hostEarly.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  // (a) 131 ft BEFORE right turn: `minimapNearSteer=+0.05` (straight road!), `minimapFarSteer=+0.90`, `turnAhead=0.80`,
+  //     closed burger patio on RIGHT (`corridorRoad9[6..8] = [0.15, 0.08, 0.04] < 0.40`, `poleProx9[7] = 0.48`):
+  //     MUST NOT yank wheel right into patio (`lx <= 0.08`) while still keeping speed pre-brake (`r2=0, l2>=0.18`)!
+  const r131 = hostEarly.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 7.5, egoSpeed: 0.38, minimapDiff: 14.0,
+    minimapGpsConf: 1.0, minimapNearSteer: 0.05, minimapFarSteer: 0.90, minimapNavSteer: 0.45, minimapTurnAhead: 0.80,
+    upperHoodLCR: [0.82, 0.85, 0.78],
+    corridorDepth9: [0.80, 0.82, 0.85, 0.88, 0.88, 0.85, 0.75, 0.65, 0.60],
+    corridorRoad9:  [0.50, 0.65, 0.80, 0.85, 0.88, 0.75, 0.15, 0.08, 0.04], // right side is CLOSED burger patio!
+    poleProx9:      [0.05, 0.05, 0.05, 0.05, 0.05, 0.10, 0.35, 0.48, 0.55],
+    lane: { rightLaneX: 0.05, yellowLineX: -0.35, yellowConf: 0.30, laneWidth: 0.40, laneConf: 0.80, onSidewalkRisk: 0.0 },
+  }));
+  assert.equal(r131.flags.lastMaskedInputs.length, 0);
+  assert.ok(r131.action.lx <= 0.08 + 1e-6, `131ft before turn with closed right patio (rR<0.40), MUST NOT yank wheel right early! got lx=${r131.action.lx}`);
+  assert.ok(r131.action.r2 <= 0.35, `131ft before turn should still taper/pre-brake speed, got r2=${r131.action.r2}`);
+
+  // (b) Actual intersection reached (`minimapNearSteer=+0.70 >= 0.25`, open cross-street `R[6..8]=0.75`):
+  //     Commits decisive RIGHT turn (`lx >= +0.35`)!
+  const rAtCorner = hostEarly.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, egoSpeed: 0.24, minimapDiff: 10.0,
+    minimapGpsConf: 1.0, minimapNearSteer: 0.70, minimapFarSteer: 0.85, minimapNavSteer: 0.75, minimapTurnAhead: 0.90,
+    upperHoodLCR: [0.82, 0.85, 0.82],
+    corridorDepth9: [0.80, 0.82, 0.85, 0.85, 0.85, 0.85, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.40, 0.50, 0.60, 0.70, 0.75, 0.75, 0.75, 0.75, 0.70],
+    poleProx9:      [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+  }));
+  assert.ok(rAtCorner.action.lx >= 0.35, `at actual intersection (nearSteer=+0.70, open cross-street), must commit right turn >=0.35, got lx=${rAtCorner.action.lx}`);
+});
+
+test("Pit Stop 76 (v77-pit76 — 2/2 On-Foot Building Wall-Hug Escape): wall proximity (pillarCenterProx>=0.55 || rawD4<0.32) + low flow (<0.015) for >=3.0s fires K6-clean 90° pos:wall_hug_pivot_escape toward open corridorRoad9", () => {
+  const hostHug = createHost({ matcher: () => 0.0 });
+  hostHug.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let sawHugEscape = false;
+  let hugLx = 0;
+  for (let i = 0; i < 65; i++) {
+    const step = hostHug.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 1.5, flowMagMean: 0.008, pillarCenterProx: 0.72, vehFrac: 0.0,
+      upperHoodLCR: [0.30, 0.25, 0.75],
+      corridorDepth9: [0.28, 0.28, 0.26, 0.26, 0.24, 0.35, 0.75, 0.82, 0.85],
+      corridorRoad9:  [0.02, 0.02, 0.02, 0.05, 0.05, 0.15, 0.70, 0.82, 0.88], // open street on RIGHT!
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:wall_hug_pivot_escape") {
+      sawHugEscape = true;
+      hugLx = step.action.lx;
+      assert.ok(Math.abs(step.action.rx) <= 0.45 + 1e-6);
+      break;
+    }
+  }
+  assert.equal(sawHugEscape, true, "hugging wall (pillarCenterProx=0.72, flow=0.008) for 3.0s must fire pos:wall_hug_pivot_escape!");
+  assert.ok(hugLx >= 0.60, `open street on RIGHT must pivot RIGHT (>=0.60), got lx=${hugLx}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
