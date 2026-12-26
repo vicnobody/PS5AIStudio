@@ -1010,6 +1010,25 @@
       }
     }
 
+    // Pit Stop 81 (#827 E81 c06 t=69.7..73.0s `0.15 mi 左轉 69 英尺` zero-speed sharp-turn launch floor):
+    // When Stage-5.4 true odometer proves the car is stopped/crawling (`minimapDiff < 4.5`) with wide-open road
+    // ahead (`uC >= 0.55`, clear center pillar, `riskProb < 0.45 && closingC < 0.20`), NEVER throttle-starve a
+    // sharp GPS turn (`inPreTurnZone || |lx| >= 0.35`) to `r2=0.28` — launch crisply at `r2 >= 0.42, l2 = 0`!
+    const hasMmLaunch = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+    const mmLaunch = hasMmLaunch ? Number(obs.minimapDiff) : 99.0;
+    if (
+      hasMmLaunch &&
+      mmLaunch < 4.5 &&
+      uC >= 0.55 &&
+      centerPillarClearForGlide &&
+      riskProb < 0.45 &&
+      closingC < 0.20 &&
+      (inPreTurnZone || Math.abs(lx) >= 0.35)
+    ) {
+      l2 = 0.0;
+      r2 = Math.max(r2, 0.42);
+    }
+
     const baseOut = {
       lx: lx,
       ly: 0,
@@ -1277,6 +1296,10 @@
             lx = clamp(curbOffSign * 0.32, -maxSteer, maxSteer);
           }
         }
+      } else if (!garageEntryMode && hasMmS5 && mmS5 < 4.5 && uC >= 0.55 && riskS5 < 0.45 && !closeInLaneLeadS5 && Math.abs(lx) >= 0.35) {
+        // Pit Stop 81 (#827 E81 c06 `0.15 mi 左轉 69 英尺`): preserve >= 0.42 sharp-turn launch floor through Stage-5 chassis!
+        l2 = 0.0;
+        r2 = Math.max(r2, 0.42);
       }
     }
 

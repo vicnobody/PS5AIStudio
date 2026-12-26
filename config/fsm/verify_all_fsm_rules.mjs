@@ -11442,6 +11442,101 @@ test("Pit Stop 80 (v81-pit80 — 2/2 Curved Bayfront Seawall Guard): blocks full
   assert.deepEqual(Array.from(actProm.buttons), []);
 });
 
+test("Pit Stop 81 (v82-pit81 — 1/2 Clean-Cruise GPS-Less Retry): opt_a_toggle_shield driving cleanly (egoCarVisible=true, s1=on_foot flicker, mm=7.2, gps=0, !wanted) for >=22s returns reason='retry_gps_lock' AND steal_and_sell_car immediately retries set_paynspray_waypoint!", () => {
+  // (a) Direct opt_a_toggle_shield retry_gps_lock exit at 22.0s:
+  const hostOpt = createHost({ matcher: () => 0.0 });
+  hostOpt.start("opt_a_toggle_shield", {
+    durationSec: 40.0,
+    enableRetryGpsLock: true,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+  });
+  let optRes = null;
+  for (let i = 0; i < 250; i++) {
+    const step = hostOpt.tick(makeObs({
+      dt: 0.10,
+      s1: i % 2 === 0 ? "on_foot" : "in_vehicle",
+      engineRunning: true,
+      motion: 6.5,
+      egoSpeed: 0.32,
+      minimapDiff: 7.2,
+      minimapGpsConf: 0.0,
+      wantedLevel: 0,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.90, 0.85, 0.75, 0.65, 0.50],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+    }));
+    if (step.done) { optRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(optRes && optRes.reason === "retry_gps_lock", `expected retry_gps_lock at 22s clean gps=0 cruise, got ${JSON.stringify(optRes)}`);
+  assert.ok(optRes.elapsed >= 21.8 && optRes.elapsed <= 23.0, `expected exit right around 22.0s, got ${optRes.elapsed}`);
+
+  // (b) steal_and_sell_car retries set_paynspray_waypoint right after retry_gps_lock even when s1 flickers 'on_foot' with egoCarVisible=true!
+  const hostLoop = createHost({ matcher: () => 0.0 });
+  let wpCalls = 0;
+  hostLoop.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    wpCalls++;
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_retry_wp" };
+    return { ok: wpCalls >= 2, reason: wpCalls >= 2 ? "waypoint_set" : "mock_first_miss" };
+  });
+  hostLoop.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: true,
+    maxDriveSlices: 4,
+    drive: { durationSec: 12.0 },
+  });
+  for (let i = 0; i < 320; i++) {
+    const step = hostLoop.tick(makeObs({
+      dt: 0.10,
+      s1: i < 2 ? "in_vehicle" : "on_foot", // Starts seated, then shaded Lexus s1=on_foot flicker while egoCarVisible=true!
+      engineRunning: true,
+      motion: 7.0,
+      egoSpeed: 0.35,
+      minimapDiff: 7.5,
+      minimapGpsConf: wpCalls >= 2 ? 0.90 : 0.0,
+      wantedLevel: 0,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.82, 0.80],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.90, 0.85, 0.75, 0.65, 0.50],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (wpCalls >= 2) break;
+  }
+  assert.ok(wpCalls >= 2, `steal_and_sell_car must retry set_paynspray_waypoint after 22s clean gps=0 cruise despite s1=on_foot flicker, got wpCalls=${wpCalls}`);
+});
+
+test("Pit Stop 81 (v82-pit81 — 2/2 Zero-Speed Sharp-Turn Launch Floor): exact E81 c06 0.15mi left-turn stall (mm=0.3, uC=0.82, nS=-0.60) launches crisply at r2>=0.42 (l2=0) instead of stalling at r2=0.28, while fast approach (mm=11.0) keeps apex cap r2<=0.28", () => {
+  const hostTurn = createHost({ matcher: () => 0.0 });
+  hostTurn.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  const mkTurnObs = (mm, egoSpd) => makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: mm < 2 ? 1.5 : 8.0,
+    egoSpeed: egoSpd, minimapDiff: mm, rawNeuralRiskProb: 0.15,
+    minimapGpsConf: 1.0, minimapNavSteer: -0.60, minimapNearSteer: -0.60, minimapFarSteer: -0.59, minimapTurnAhead: 0.55,
+    upperHoodLCR: [0.78, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.75, 0.80, 0.85, 0.85, 0.80, 0.75, 0.65, 0.55, 0.45],
+    route: { active: true, steer4: [-0.60, -0.60, -0.59, -0.55], turnAheadDeg: 47, destInMinimap: false, destBearing: 0, destDistNorm: 1.0 },
+  });
+  const sStopped = hostTurn.tick(mkTurnObs(0.3, 0.30));
+  assert.equal(sStopped.flags.lastMaskedInputs.length, 0);
+  assert.equal(sStopped.action.l2, 0, "stopped sharp-turn launch must have l2=0!");
+  assert.ok(sStopped.action.r2 >= 0.42 - 1e-6, `stopped sharp turn (mm=0.3, uC=0.82) must launch crisply r2>=0.42, got r2=${sStopped.action.r2}`);
+
+  const sFast = hostTurn.tick(mkTurnObs(11.0, 0.30));
+  assert.equal(sFast.flags.lastMaskedInputs.length, 0);
+  assert.ok(sFast.action.r2 <= 0.28 + 1e-6, `moving sharp turn (mm=11.0, egoSpeed=0.30) must keep smooth apex cap r2<=0.28, got r2=${sFast.action.r2}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

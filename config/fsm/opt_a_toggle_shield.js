@@ -456,6 +456,12 @@
     // so `L2` can NEVER hold long enough to shift a forward-driving car into Reverse Gear!
     let fwdBrakePulseSec = 0;
     let fwdBrakeCooldownSec = 0;
+    // Pit Stop 81 (#827 E81 c08 89s GPS-less blue Lexus cruise): track clean moving time with gps=0 & !wanted!
+    let cleanDriveNoGpsSec = Math.max(0, Number(c.initialCleanDriveNoGpsSec) || 0);
+    const retryGpsThresholdSec = (c.retryGpsNoGpsSec !== undefined && Number.isFinite(Number(c.retryGpsNoGpsSec)))
+      ? Math.max(2.0, Number(c.retryGpsNoGpsSec))
+      : 22.0;
+    const enableRetryGpsLock = Boolean(c.enableRetryGpsLock);
     // Epoch 31 Mid-Run Hotfix #1 (c07 6.3x time dilation!): use wall-clock stepDt tracker (up to 0.65s/tick)
     // so slow live PS5 ticks (~634ms clamped to obs.dt=0.10s) never stretch 3s stuck timers to 19s or 20s slices to 132s!
     const stepDt = (C && typeof C.createStepDtTracker === "function") ? C.createStepDtTracker(0.5) : C.safeDt;
@@ -947,6 +953,45 @@
         onFootNoGpsNoEngineSec += dt;
       } else {
         onFootNoGpsNoEngineSec = 0;
+      }
+
+      // Pit Stop 81 (#827 E81 c08 89s GPS-less cruise): When driving cleanly (`isEffectivelyInVehicle && minimapDiff >= 4.0`)
+      // with `minimapGpsConf < 0.12` for >= 22s (and `!wanted`), return cleanly (`reason: "retry_gps_lock"`) so
+      // `steal_and_sell_car` immediately locks Pay 'n' Spray GPS instead of cruising aimlessly for 89s!
+      const hasMmRetryGps = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmRetryGps = hasMmRetryGps ? Number(obs.minimapDiff) : 0.0;
+      const gpsConfRetry = Number(obs.minimapGpsConf) || 0.0;
+      const wantedRetryNow = Boolean(
+        S_wantedCheck && (
+          (typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx)) ||
+          (typeof S_wantedCheck.isWantedForMapGuard === "function" && S_wantedCheck.isWantedForMapGuard(obs, ctx))
+        )
+      );
+      if (gpsConfRetry >= 0.25 || gpsActiveNow) {
+        cleanDriveNoGpsSec = 0;
+      } else if (isEffectivelyInVehicle && hasMmRetryGps && mmRetryGps >= 4.0 && gpsConfRetry < 0.12 && !wantedRetryNow) {
+        cleanDriveNoGpsSec += dt;
+        if (enableRetryGpsLock && (cleanDriveNoGpsSec + 1e-6) >= retryGpsThresholdSec) {
+          return {
+            ok: true,
+            reason: "retry_gps_lock",
+            needsHotwire: sawK3,
+            causalVehicleLatched: causalVehicleLatched,
+            vehicleConfirmedDriven: vehicleConfirmedDriven,
+            nonVehicleSec: nonVehicleSec,
+            cleanDriveNoGpsSec: cleanDriveNoGpsSec,
+            sliceMovedPhysically: sliceMovedPhysically,
+            sliceMaxHoodDrift: sliceMaxHoodDrift,
+            sliceLowMotionSec: sliceLowMotionSec,
+            sliceSustainedDriveSec: sliceSustainedDriveSec,
+            stuckReversesInSlice: stuckReversesInSlice,
+            sliceGpsSec: sliceGpsSec,
+            sliceGpsRatio: elapsed > 0 ? (sliceGpsSec / elapsed) : 0,
+            survivalInterrupts: survivalInterrupts,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
       }
 
       if (exitOnStateChange) {
@@ -2891,6 +2936,7 @@
       causalVehicleLatched: causalVehicleLatched,
       vehicleConfirmedDriven: vehicleConfirmedDriven,
       nonVehicleSec: nonVehicleSec,
+      cleanDriveNoGpsSec: cleanDriveNoGpsSec,
       sliceMovedPhysically: sliceMovedPhysically,
       sliceMaxHoodDrift: sliceMaxHoodDrift,
       sliceLowMotionSec: sliceLowMotionSec,

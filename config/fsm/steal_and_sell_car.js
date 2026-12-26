@@ -2977,8 +2977,13 @@
         const effInVehNow = function () {
           if (!ctx.obs || ctx.obs.s1 === "menu") return false;
           const gpsNow = hasCredibleVehicleGps(ctx.obs);
+          const egoVisNow = Boolean(
+            ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
+            (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.22 &&
+            ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water"
+          );
           if (gpsNow) causalVehicleLatched = true;
-          return Boolean(causalVehicleLatched || ctx.obs.s1 === "in_vehicle" || gpsNow);
+          return Boolean(causalVehicleLatched || ctx.obs.s1 === "in_vehicle" || gpsNow || egoVisNow);
         };
         let waypointAttemptsInVeh = 0;
         let atlasFailedInVeh = false;
@@ -2989,7 +2994,13 @@
             (globalThis.__FSM_SURVIVAL_SF__ && typeof globalThis.__FSM_SURVIVAL_SF__.isInWaterNow === "function" && globalThis.__FSM_SURVIVAL_SF__.isInWaterNow(ctx.obs, ctx))
           )
         );
-        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && ctx.obs && ctx.obs.s1 === "in_vehicle" && effInVehNow()) {
+        const seatedVisualPreMap = Boolean(
+          ctx.obs && (
+            ctx.obs.s1 === "in_vehicle" ||
+            (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.22 && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water")
+          )
+        );
+        if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
           const skipMapGpsConf = c.gpsAlreadyActiveConf !== undefined ? o.gpsAlreadyActiveConf : 0.18;
           const alreadyHasRouteNow = Boolean(
             hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
@@ -3012,15 +3023,16 @@
               waypointFailCooldownSec = 0;
               if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
             } else {
-              // #435 Fix c + Pit Stop 20 (#537): 45s cooldown + flip to deterministic rail fallback on next retry!
+              // #435 Fix c + Pit Stop 20 (#537) + Pit Stop 81 (#827): 22s retry cooldown + deterministic rail fallback on next retry!
               atlasFailedInVeh = true;
-              waypointFailCooldownSec = 45.0;
+              waypointFailCooldownSec = 22.0;
             }
           }
         }
 
         // Stage 3: drive_to_paynspray (clean 20s slices via opt_a_toggle_shield + K3 checks + GPS re-lock + stubborn-car abandon!)
         let carryNonVehicleSec = 0;
+        let carryCleanDriveNoGpsSec = 0;
         let vehicleConfirmedDriven = false;
         let prevSliceHadStrongGps = Boolean(summary.payNSpraySkippedAlreadyActive);
         let sinceLastWaypointSec = 0;
@@ -3078,6 +3090,8 @@
               failedIgnitionAttempts: failedIgnitionAttempts,
               hadActiveGps: summary.payNSprayMarked,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
+              enableRetryGpsLock: Boolean(wantAutoMark && !globalShadow && waypointAttemptsInVeh < 5),
+              initialCleanDriveNoGpsSec: carryCleanDriveNoGpsSec,
             }, passToggleCfg, c.drive || {}, {
               durationSec: effSliceDurationSec,
               exitOnStateChange: true,
@@ -3130,6 +3144,7 @@
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
             carryNonVehicleSec = 0;
+            carryCleanDriveNoGpsSec = 0;
             failedIgnitionAttempts = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
@@ -3173,20 +3188,26 @@
           carryNonVehicleSec = (driveRes && Number.isFinite(Number(driveRes.nonVehicleSec)))
             ? Math.max(0, Number(driveRes.nonVehicleSec))
             : 0;
+          carryCleanDriveNoGpsSec = (driveRes && Number.isFinite(Number(driveRes.cleanDriveNoGpsSec)))
+            ? Math.max(0, Number(driveRes.cleanDriveNoGpsSec))
+            : 0;
 
-          // Post-Ignition / Missing-GPS Pay 'n' Spray Re-Lock (Epoch 4 + Pit Stop 20 #537):
-          // Whenever minimapGpsConf < 0.35 persists across >= 2 consecutive driving slices (40s without real GPS),
-          // retry set_paynspray_waypoint (45s cooldown, up to 5 attempts/vehicle; falling back cleanly to the
-          // deterministic MAP_CAT5_VEHICLES_RAIL_SIG path if useMenuVisualAtlas aborted once!).
+          // Post-Ignition / Missing-GPS Pay 'n' Spray Re-Lock (Epoch 4 + Pit Stop 20 #537 + Pit Stop 81 #827):
+          // Whenever clean driving (`egoCarVisible && minimapDiff >= 4.0`) runs >= 22s with `minimapGpsConf < 0.12`
+          // (`reason === "retry_gps_lock"`), OR `minimapGpsConf < 0.35` persists across >= 2 slices, retry
+          // `set_paynspray_waypoint` even when `s1` flickers `"on_foot"` while `egoCarVisible === true`!
           const curGpsRatio = (driveRes && Number.isFinite(Number(driveRes.sliceGpsRatio))) ? Number(driveRes.sliceGpsRatio) : 0;
+          const isRetryGpsExit = Boolean(driveRes && driveRes.reason === "retry_gps_lock");
+          const isSliceOrRetryGps = Boolean(driveRes && (driveRes.reason === "slice_complete" || isRetryGpsExit));
           const revCountSlicePre = (driveRes && Number(driveRes.stuckReversesInSlice)) ? Number(driveRes.stuckReversesInSlice) : 0;
-          if (driveRes && driveRes.reason === "slice_complete" && Number(driveRes.elapsed) >= 5.0) {
+          if (isSliceOrRetryGps && (Number(driveRes.elapsed) >= 5.0 || isRetryGpsExit)) {
             if (curGpsRatio < 0.25) {
               noGpsSlicesInVeh++;
               noGpsReversesInVeh += revCountSlicePre;
             } else if (curGpsRatio >= 0.35) {
               noGpsSlicesInVeh = 0;
               noGpsReversesInVeh = 0;
+              carryCleanDriveNoGpsSec = 0;
             }
           }
           const wantedMidDrive = Boolean(
@@ -3205,32 +3226,41 @@
             Number(driveRes.survivalInterrupts) > 0 &&
             curGpsRatio < 0.25
           );
-          if (justClearedWantedNoGps) {
+          if (justClearedWantedNoGps || isRetryGpsExit) {
             waypointFailCooldownSec = 0;
+            if (isRetryGpsExit) prevSliceHadStrongGps = false;
           }
           const needNoGpsRelock = Boolean(
+            isRetryGpsExit ||
             justClearedWantedNoGps ||
             (!summary.payNSprayMarked && waypointAttemptsInVeh === 0) ||
             noGpsSlicesInVeh >= 2 ||
             ((driveRes && (driveRes.sliceMovedPhysically || vehicleConfirmedDriven)) && sinceLastWaypointSec >= 35.0)
           );
+          const seatedForGpsRelock = Boolean(
+            ctx.obs && (
+              ctx.obs.s1 === "in_vehicle" ||
+              isRetryGpsExit ||
+              (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.22 && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water")
+            )
+          );
           if (
             wantAutoMark &&
             !globalShadow &&
             !wantedMidDrive &&
-            driveRes &&
-            driveRes.reason === "slice_complete" &&
-            Number(driveRes.elapsed) >= 7.5 &&
+            isSliceOrRetryGps &&
+            (Number(driveRes.elapsed) >= 7.5 || isRetryGpsExit) &&
             needNoGpsRelock &&
             curGpsRatio < 0.25 &&
             !prevSliceHadStrongGps &&
             waypointFailCooldownSec <= 0 &&
             waypointAttemptsInVeh < 5 &&
-            ctx.obs.s1 === "in_vehicle" &&
+            seatedForGpsRelock &&
             !(globalThis.__FSM_SURVIVAL_SF__ && typeof globalThis.__FSM_SURVIVAL_SF__.isInWaterNow === "function" && globalThis.__FSM_SURVIVAL_SF__.isInWaterNow(ctx.obs, ctx))
           ) {
             cycleYielded = true;
             waypointAttemptsInVeh++;
+            carryCleanDriveNoGpsSec = 0;
             const reWp = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: 0.40,
               branchIndex: payNSprayBranchIndex,
@@ -3247,7 +3277,7 @@
               atlasFailedInVeh = false;
             } else {
               atlasFailedInVeh = true;
-              waypointFailCooldownSec = 45.0;
+              waypointFailCooldownSec = 22.0;
             }
           } else if (driveRes && driveRes.reason === "slice_complete" && Number(driveRes.elapsed) >= 5.0) {
             prevSliceHadStrongGps = curGpsRatio >= 0.50;
