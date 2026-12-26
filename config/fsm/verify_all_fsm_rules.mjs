@@ -11605,9 +11605,10 @@ test("Pit Stop 83 (v84-pit83 — 1/2 Final-50m Garage Bay Homing): on zero-aspha
   assert.equal(rBlind.action.tag, "pos:final_garage_homing");
   assert.ok(rBlind.action.lx >= 0.40 && rBlind.action.r2 >= 0.32 && rBlind.action.l2 === 0);
 
-  // (c) Doorway frame bump (mm=0.4 for >=2.0s) -> fires crisp 1.2s pos:ego_stuck_rev -> realigned pullout!
+  // (c) Doorway frame bump (mm=0.4 for >=1.0..2.0s) -> fires crisp offset realign OR ego_stuck_rev -> pullout!
   let sawBumpRev = false;
   let sawPullout = false;
+  let sawOffsetRealign = false;
   for (let i = 0; i < 42; i++) {
     const s = hostHom.tick(makeObs({
       dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.5, egoSpeed: 0.04, minimapDiff: 0.4,
@@ -11618,10 +11619,11 @@ test("Pit Stop 83 (v84-pit83 — 1/2 Final-50m Garage Bay Homing): on zero-aspha
     }));
     if (s.done) break;
     assert.equal(s.flags.lastMaskedInputs.length, 0);
+    if (s.action.tag === "pos:courtyard_bay_offset_realign") sawOffsetRealign = true;
     if (s.action.tag === "pos:ego_stuck_rev") sawBumpRev = true;
     if (sawBumpRev && s.action.tag === "pos:ego_unstuck_pullout") { sawPullout = true; break; }
   }
-  assert.ok(sawBumpRev && sawPullout, `doorway bump must trigger crisp 1.2s ego_stuck_rev -> pullout, rev=${sawBumpRev} pull=${sawPullout}`);
+  assert.ok(sawOffsetRealign || (sawBumpRev && sawPullout), `doorway bump must trigger courtyard_bay_offset_realign or ego_stuck_rev -> pullout, off=${sawOffsetRealign} rev=${sawBumpRev} pull=${sawPullout}`);
 });
 
 test("Pit Stop 83 (v84-pit83 — 2/2 sell_car_menu Entry Protection): within 15s of destInMinimap, NEVER presses ○ (dismiss_smartphone suppressed even when PHONE_BACK_CIRCLE_SIG=0.95!) AND exits IMMEDIATELY into sell_car_menu on first s1='menu' frame", () => {
@@ -13078,6 +13080,89 @@ test("Pit Stop 105 (v104-pit105 — 2/2 E105 c06-c07 Un-Climbable 3m Vertical Se
   }
   assert.ok(awayTicks >= 22 && awayTicks <= 28, `Phase A must swim AWAY toward open waterRight (+0.85) for ~2.5s (25 ticks), got ${awayTicks}`);
   assert.ok(parallelTicks >= 110 && parallelTicks <= 126, `Phase B must swim PARALLEL offshore for ~12.0s (120 ticks), got ${parallelTicks}`);
+});
+
+test("Pit Stop 106 (v105-pit106 — 1/2 E106 c04 0.5m Arrow-Overlaps-[spray] Offset Realign + Abandon Suppression): (a) after destDistNorm<=0.28 drops to destInMinimap=false & stalls (egoSpeed<0.08 >=1.0s), runs alternating 2-phase pos:courtyard_bay_offset_realign (Phase 1: 1.9s l2=0.48 lx=-0.65/+0.65; Phase 2: 2.4s r2=0.24 lx=+0.18/-0.18, 0 K6 masks), (b) steal_and_sell_car suppresses abandon_stubborn_car_tri while recentCloseBaySec<=25s & attempts<4!", () => {
+  const hBay = createHost({ matcher: () => 0.0 });
+  hBay.start("opt_a_toggle_shield", { durationSec: 14.0, causalVehicleLatch: true });
+  let att0RevTicks = 0, att0CreepTicks = 0, att1RevTicks = 0, att1CreepTicks = 0;
+  for (let i = 0; i < 110; i++) {
+    const sawCloseBay = i < 3; // Arrow overlaps [spray] at tick 3 -> destInMinimap drops false!
+    const step = hBay.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      motion: sawCloseBay ? 2.5 : 0.3,
+      minimapDiff: sawCloseBay ? 2.5 : 0.4,
+      egoSpeed: sawCloseBay ? 0.14 : 0.02,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.50, 0.70, 0.80],
+      corridorDepth9: [0.40, 0.45, 0.55, 0.85, 0.90, 0.85, 0.55, 0.45, 0.40],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: sawCloseBay
+        ? { active: false, destInMinimap: true, destDistNorm: 0.18, destBearing: -0.20 }
+        : { active: false, destInMinimap: false, destDistNorm: 1.0, destBearing: 0.0 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:courtyard_bay_offset_realign") {
+      if (step.action.l2 === 0.48 && step.action.lx === -0.65) att0RevTicks++;
+      else if (step.action.r2 === 0.24 && step.action.lx === 0.18) att0CreepTicks++;
+      else if (step.action.l2 === 0.48 && step.action.lx === 0.65) att1RevTicks++;
+      else if (step.action.r2 === 0.24 && step.action.lx === -0.18) att1CreepTicks++;
+    }
+  }
+  assert.ok(att0RevTicks >= 18 && att0RevTicks <= 20, `Attempt 0 Phase 1 must reverse 1.9s l2=0.48 lx=-0.65, got ${att0RevTicks}`);
+  assert.ok(att0CreepTicks >= 22 && att0CreepTicks <= 26, `Attempt 0 Phase 2 must creep 2.4s r2=0.24 lx=+0.18, got ${att0CreepTicks}`);
+  assert.ok(att1RevTicks >= 18 && att1RevTicks <= 20, `Attempt 1 Phase 1 must alternate to lx=+0.65, got ${att1RevTicks}`);
+  assert.ok(att1CreepTicks >= 22 && att1CreepTicks <= 26, `Attempt 1 Phase 2 must alternate to lx=-0.18, got ${att1CreepTicks}`);
+
+  // (b) Suppress pos:abandon_stubborn_car_tri while recentCloseBaySec <= 25s & closeBayOffsetAttempts < 4:
+  const hSup = createHost({ matcher: () => 0.0 });
+  hSup.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.24, l2: 0, buttons: [], stage: "driving", tag: "pos:courtyard_bay_offset_realign" };
+    return { ok: true, reason: "vehicle_trapped_zero_motion", elapsed: 5.0, sinceCloseBaySec: 6.0, closeBayOffsetAttempts: 2 };
+  });
+  hSup.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 3 });
+  let abandonedNearBay = false;
+  for (let i = 0; i < 15; i++) {
+    const step = hSup.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.2, egoSpeed: 0.02 }));
+    if (step.done) break;
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") abandonedNearBay = true;
+  }
+  assert.equal(abandonedNearBay, false, "MUST suppress pos:abandon_stubborn_car_tri while within 25s of close bay (<4 offset attempts)!");
+});
+
+test("Pit Stop 106 (v105-pit106 — 2/2 E106 c04 0★ False Evade & Moving Lockpick Guards): (a) red brake-light CV=0.84 right outside Pay 'n' Spray doorway (destInMinimap=true, gps=0) NEVER triggers 0★ evade_police_drive, (b) moving car (egoSpeed=0.23, mm=5.0, destDistNorm=0.47) NEVER fires in-cab qte_lockpick!", () => {
+  // (a) Red brake-light / red roll-up door CV=0.84 at destInMinimap=true, gps=0 -> MUST NOT trigger isWantedNow!
+  const redDoorCv = (_roi, sig) => (sig && sig.id === "wanted_red_minimap_v1" ? 0.84 : 0.0);
+  const hNoEv = createHost({ matcher: redDoorCv });
+  const S = hNoEv.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  for (let i = 0; i < 8; i++) {
+    const w = S.isWantedNow(makeObs({
+      dt: 0.10, s1: "in_vehicle", minimapGpsConf: 0.0,
+      route: { active: false, destInMinimap: true, destDistNorm: 0.173, destBearing: -0.31 },
+    }), { cv: { match: redDoorCv }, stepCount: i + 1 });
+    assert.equal(w, false, `tick ${i}: red door/brake glow CV=0.84 near Pay 'n' Spray doorway MUST NOT trigger 0★ evade_police_drive!`);
+  }
+
+  // (b) Moving car approaching Pay 'n' Spray (`egoSpeed=0.23, mm=5.0, destDistNorm=0.467`) with high hotwire ring CV -> NEVER calls qte_lockpick!
+  const hotRingCv = (_roi, sig) => (sig && String(sig.id || "").indexOf("hotwire") >= 0 ? 0.95 : 0.0);
+  const hNoLp = createHost({ matcher: hotRingCv });
+  let calledLockpickWhileMoving = false;
+  hNoLp.sandbox.registerSkill("qte_lockpick", function* () {
+    calledLockpickWhileMoving = true;
+    yield { rx: 0, ry: 0, stage: "qte_lockpick", tag: "pos:should_not_lockpick" };
+    return { ok: true };
+  });
+  hNoLp.start("opt_a_toggle_shield", { durationSec: 1.5, causalVehicleLatch: true });
+  for (let i = 0; i < 12; i++) {
+    const step = hNoLp.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: false,
+      egoSpeed: 0.23, motion: 5.0, minimapDiff: 5.0, minimapGpsConf: 0.65,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.467, destBearing: 0.38 },
+    }));
+    if (step.done) break;
+  }
+  assert.equal(calledLockpickWhileMoving, false, "moving car approaching Pay 'n' Spray (egoSpeed=0.23, mm=5.0) MUST NEVER trigger qte_lockpick!");
 });
 
 // ---------------------------------------------------------------------------

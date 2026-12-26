@@ -401,6 +401,15 @@
     let courtyardBayRealignLeftSec = 0;
     let courtyardBayRealignLx = 0;
     let courtyardBayRealignCooldownSec = 0;
+    // Pit Stop 106 (#923 E106 c04 0.5m open-bay arrow-overlap blindness + IBC tank loop!):
+    // Track 25s close-bay window (`destInMinimap && destDistNorm <= 0.28` at 0★) + alternating 2-phase offset realign!
+    let sinceCloseBaySec = Number.isFinite(Number(c.initialSinceCloseBaySec)) ? Number(c.initialSinceCloseBaySec) : 999;
+    let closeBayOffsetAttempts = Number.isFinite(Number(c.initialCloseBayOffsetAttempts)) ? Number(c.initialCloseBayOffsetAttempts) : 0;
+    let closeBayStallSec = 0;
+    let closeBayOffsetPhase1LeftSec = 0;
+    let closeBayOffsetPhase2LeftSec = 0;
+    let closeBayOffsetActiveAttempt = 0;
+    globalThis.__CLOSE_BAY_SINCE_SEC__ = sinceCloseBaySec;
     let repeatStuckStreak = 0;
     let sinceLastStuckSec = 999;
     let healthyDriveSec = 0;
@@ -519,10 +528,20 @@
         }
         if (Number.isFinite(Number(obs.route.destDistNorm))) {
           lastDestDistNorm = clamp(Number(obs.route.destDistNorm), 0.0, 1.0);
+          if (lastDestDistNorm <= 0.28 && (obs.s1 === "in_vehicle" || causalVehicleLatched || everInVehicle) && !(obs.isWanted === true || Number(obs.wantedLevel) > 0)) {
+            sinceCloseBaySec = 0;
+          } else if (lastDestDistNorm > 0.65) {
+            closeBayOffsetAttempts = 0;
+          }
         }
       } else {
         sinceDestInMinimapSec = Math.min(999, sinceDestInMinimapSec + dt);
       }
+      if (sinceCloseBaySec < 999) {
+        sinceCloseBaySec = Math.min(999, sinceCloseBaySec + dt);
+        if (sinceCloseBaySec > 25.0) closeBayOffsetAttempts = 0;
+      }
+      globalThis.__CLOSE_BAY_SINCE_SEC__ = sinceCloseBaySec;
       // Pit Stop 35 (#608 Fix A — c07 `落網` arrest false paynspray_bay_settle guard):
       // Track recency of wanted state (<=20s) & on-foot state right before loading (<=3.0s) so police arrests
       // NEVER impersonate Pay 'n' Spray garage cutscenes even if we had Mint-Cyan GPS earlier in the slice!
@@ -1395,9 +1414,20 @@
       if (recentHotwireGraceSec > 0) {
         recentHotwireGraceSec = Math.max(0, recentHotwireGraceSec - dt);
       }
+      // Pit Stop 106 (#923 E106 c04 f622..f932 `lockpick_sweep` firing while ALREADY DRIVING at ego=0.23, mm=5.0, dest=0.467!):
+      // NEVER probe in-cab `(R)` hotwire ring while the vehicle is physically moving (`egoSpeed >= 0.10` or `minimapDiff >= 2.0`)
+      // OR within Pay 'n' Spray close-bay approach (`destDistNorm <= 0.65` or `sinceCloseBaySec <= 25.0`)!
+      const hasMmHw = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const movingInVehHw = Boolean((egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.10) || (hasMmHw && Number(obs.minimapDiff) >= 2.0));
+      const inCloseBayNoLockpick = Boolean(
+        sinceCloseBaySec <= 25.0 ||
+        (obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destDistNorm)) && Number(obs.route.destDistNorm) <= 0.65)
+      );
       if (
         inDrivingContext &&
         !vehicleConfirmedDriven &&
+        !movingInVehHw &&
+        !inCloseBayNoLockpick &&
         !(isQte2DeadEngineNow && exitOnK3) &&
         hotwireRingProbeCooldownSec <= 0 &&
         !emergencyShieldActive &&
@@ -1512,6 +1542,44 @@
         activeTag === "pos:upper_hood_brake" ||
         activeTag === "pos:proactive_depth_avoid";
       const STRAIGHT_BACK_SEC = 0.85;
+      // Pit Stop 106 (#923 E106 c04 0.5m arrow-overlaps-`[spray]` blindness + alternating 2-phase offset realign!):
+      // Phase 1 (1.9s): angled reverse `l2=0.48, r2=0, lx=-0.65/+0.65` (alternating each attempt to clear left-edge IBC tote!).
+      // Phase 2 (2.4s): gentle straight-in creep `r2=0.24, l2=0, lx=+0.18/-0.18` (or `0.55*destBearing` if `destInMinimap` returns!).
+      if (closeBayOffsetPhase1LeftSec > 0 || closeBayOffsetPhase2LeftSec > 0) {
+        if (!notMenuOrMap || obs.s1 === "in_water") {
+          closeBayOffsetPhase1LeftSec = 0;
+          closeBayOffsetPhase2LeftSec = 0;
+        } else if (!activeTag) {
+          const isEvenAttempt = (closeBayOffsetActiveAttempt % 2) === 0;
+          if (closeBayOffsetPhase1LeftSec > 0) {
+            act.l2 = 0.48;
+            act.r2 = 0;
+            act.lx = isEvenAttempt ? -0.65 : 0.65;
+            closeBayOffsetPhase1LeftSec = Math.max(0, closeBayOffsetPhase1LeftSec - dt);
+          } else {
+            const liveDestP2 = Boolean(obs.route && obs.route.destInMinimap === true && Number.isFinite(Number(obs.route.destBearing)));
+            act.l2 = 0;
+            act.r2 = 0.24;
+            act.lx = liveDestP2
+              ? clamp(0.55 * Number(obs.route.destBearing), -0.55, 0.55)
+              : (isEvenAttempt ? 0.18 : -0.18);
+            closeBayOffsetPhase2LeftSec = Math.max(0, closeBayOffsetPhase2LeftSec - dt);
+          }
+          activeTag = makeTag("courtyard_bay_offset_realign", toggles, true);
+          emergencyShieldActive = true;
+          egoStuckTimer = 0;
+          wallWedgeTimer = 0;
+          hoodBlockedPinSec = 0;
+          trafficImmuneNosePinSec = 0;
+          burnoutPinSec = 0;
+          stuckThrottleSec = 0;
+          openHoodDeadEngineSec = 0;
+          frozenLowMotionSec = 0;
+          mmDeadStopSec = 0;
+          garageHomingStuckSec = 0;
+          closeBayStallSec = 0;
+        }
+      }
       if (courtyardBayRealignCooldownSec > 0) {
         courtyardBayRealignCooldownSec = Math.max(0, courtyardBayRealignCooldownSec - dt);
       }
@@ -1755,6 +1823,53 @@
         (notMenuOrMap && obs.s1 !== "in_water" && liveDestInH && liveDestDistH <= 0.62 &&
           (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true)))
       );
+      const inCloseBayArrowOverlapWindow = Boolean(
+        !activeTag &&
+        !allDrivingOff &&
+        !k3EngineOff &&
+        !wantedRetryNow &&
+        notMenuOrMap && obs.s1 !== "in_water" &&
+        sinceCloseBaySec <= 25.0 &&
+        (inDrivingContext || causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true))
+      );
+      if (inCloseBayArrowOverlapWindow && !liveDestInH) {
+        egoStuckTimer = 0;
+        wallWedgeTimer = 0;
+        hoodBlockedPinSec = 0;
+        trafficImmuneNosePinSec = 0;
+        burnoutPinSec = 0;
+        stuckThrottleSec = 0;
+        const hasMmCb = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const stalledCloseBayNow = egoInfo.hasEgoField
+          ? (egoInfo.egoSpeed < 0.08)
+          : (hasMmCb && Number(obs.minimapDiff) < 1.5);
+        if (stalledCloseBayNow) {
+          closeBayStallSec += dt;
+        } else {
+          closeBayStallSec = 0;
+        }
+        if ((closeBayStallSec + 1e-6) >= 1.0) {
+          closeBayOffsetActiveAttempt = closeBayOffsetAttempts;
+          closeBayOffsetAttempts++;
+          closeBayStallSec = 0;
+          garageHomingStuckSec = 0;
+          egoStuckTimer = 0;
+          wallWedgeTimer = 0;
+          unstuckCount++;
+          stuckReversesInSlice++;
+          const isEvenInit = (closeBayOffsetActiveAttempt % 2) === 0;
+          closeBayOffsetPhase1LeftSec = Math.max(0, 1.9 - dt);
+          closeBayOffsetPhase2LeftSec = 2.4;
+          act.l2 = 0.48;
+          act.r2 = 0;
+          act.lx = isEvenInit ? -0.65 : 0.65;
+          activeTag = makeTag("courtyard_bay_offset_realign", toggles, true);
+          emergencyShieldActive = true;
+        }
+      } else if (!inCloseBayArrowOverlapWindow) {
+        closeBayStallSec = 0;
+      }
+
       const inFinalGarageHoming = Boolean(
         !activeTag &&
         inCourtyardVehicleNow &&
@@ -1986,7 +2101,7 @@
           egoSpeed: egoInfo.egoSpeed,
           speedMax: egoStuckSpeedMax,
         });
-        if (egoStuckCond) {
+        if (egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)) {
           egoStuckTimer += dt;
           if (egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
@@ -2106,7 +2221,7 @@
       } else if (burnoutHighDiffGraceSec > 0) {
         burnoutHighDiffGraceSec = Math.max(0, burnoutHighDiffGraceSec - dt);
       }
-      if (inDrivingContext && egoStuckRecoveryOn && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && egoUnstuckCooldownSec <= 0 && !k3EngineOff) {
+      if (inDrivingContext && egoStuckRecoveryOn && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && egoUnstuckCooldownSec <= 0 && !k3EngineOff) {
         if (burnoutHighDiffGraceSec <= 0 && act.r2 >= 0.35 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && motion < 3.5 && allowBurnoutRevNow) {
           burnoutPinSec += dt;
           if (burnoutPinSec >= 4.0) {
@@ -3135,7 +3250,7 @@
         mmDeadStopSec = 0;
       }
 
-      if (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop) {
+      if (!(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop)) {
         if (wallWedgeCond) wallWedgeTimer += dt;
         if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop) {
           treeCanopyPinSec = 0;
@@ -3264,6 +3379,7 @@
           const isIntentionalReverseTag = Boolean(
             activeTag.indexOf("ego_stuck_rev") >= 0 ||
             activeTag.indexOf("courtyard_bay_realign") >= 0 ||
+            activeTag.indexOf("courtyard_bay_offset_realign") >= 0 ||
             activeTag.indexOf("bumper_unstuck") >= 0 ||
             activeTag.indexOf("upper_hood_reverse") >= 0 ||
             activeTag.indexOf("gps_uturn_rev") >= 0 ||
@@ -3345,6 +3461,8 @@
       cleanDriveNoGpsSec: cleanDriveNoGpsSec,
       sinceDestInMinimapSec: sinceDestInMinimapSec,
       lastDestDistNorm: lastDestDistNorm,
+      sinceCloseBaySec: sinceCloseBaySec,
+      closeBayOffsetAttempts: closeBayOffsetAttempts,
       sliceMovedPhysically: sliceMovedPhysically,
       sliceMaxHoodDrift: sliceMaxHoodDrift,
       sliceLowMotionSec: sliceLowMotionSec,

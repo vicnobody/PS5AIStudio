@@ -238,6 +238,7 @@
         cleanTag === "paynspray_bay_settle" ||
         cleanTag === "final_garage_homing" ||
         cleanTag === "courtyard_bay_realign" ||
+        cleanTag === "courtyard_bay_offset_realign" ||
         cleanTag === "foliage_car_escape" ||
         cleanTag === "evade_police_drive" ||
         cleanTag === "evade_police_drive_b" ||

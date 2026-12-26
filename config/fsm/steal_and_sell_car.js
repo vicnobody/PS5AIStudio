@@ -3292,6 +3292,8 @@
         let noGpsReversesInVeh = 0;
         let shopOverlayFromDrive = false;
         let recentPayNSprayArrivalSec = alreadyAtPayNSprayPreMap ? 0 : 999;
+        let recentCloseBaySec = 999;
+        let closeBayOffsetAttemptsCarry = 0;
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
           if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
             causalVehicleLatched = false;
@@ -3341,6 +3343,8 @@
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
               enableRetryGpsLock: Boolean(wantAutoMark && !globalShadow && waypointAttemptsInVeh < 5),
               initialCleanDriveNoGpsSec: carryCleanDriveNoGpsSec,
+              initialSinceCloseBaySec: recentCloseBaySec,
+              initialCloseBayOffsetAttempts: closeBayOffsetAttemptsCarry,
             }, passToggleCfg, c.drive || {}, {
               durationSec: effSliceDurationSec,
               exitOnStateChange: true,
@@ -3762,10 +3766,20 @@
             }
           }
 
-          // #427 Fix 3 + Epoch 16 Mid-Run Hotfix #1 + Pit Stop 16 (#515) + Pit Stop 20 (#537) + Pit Stop 21 (never abandon rolling car on road!):
+          if (driveRes && Number.isFinite(Number(driveRes.sinceCloseBaySec))) {
+            recentCloseBaySec = Number(driveRes.sinceCloseBaySec);
+          } else {
+            recentCloseBaySec = Math.min(999, recentCloseBaySec + sliceElapsedNow);
+          }
+          if (driveRes && Number.isFinite(Number(driveRes.closeBayOffsetAttempts))) {
+            closeBayOffsetAttemptsCarry = Number(driveRes.closeBayOffsetAttempts);
+          }
+          // #427 Fix 3 + Epoch 16 Mid-Run Hotfix #1 + Pit Stop 16 (#515) + Pit Stop 20 (#537) + Pit Stop 21 + Pit Stop 106 (#923):
+          // NEVER abandon a sellable car 0.5m outside the open Pay 'n' Spray doorway (`recentCloseBaySec <= 25s`) until >= 4 offset realignments fail!
+          const suppressAbandonNearOpenBay = Boolean(recentCloseBaySec <= 25.0 && closeBayOffsetAttemptsCarry < 4);
           const boxedInFencedYard = noGpsSlicesInVeh >= 4 && noGpsReversesInVeh >= 3;
           const currentlyRollingFreely = Number(ctx.obs && ctx.obs.egoSpeed) >= 0.25 && Number(ctx.obs && ctx.obs.motion) >= 2.0;
-          if (!globalShadow && !currentlyRollingFreely && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
+          if (!globalShadow && !currentlyRollingFreely && !suppressAbandonNearOpenBay && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
             summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
             const stillSeatedInVeh = () =>
               ctx.obs.s1 === "in_vehicle" || Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;

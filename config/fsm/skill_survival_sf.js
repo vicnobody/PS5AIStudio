@@ -380,15 +380,22 @@
       wantedFlashHoldSec = 3.5;
       return true;
     }
-    // Pit Stop 42 (#648) + Pit Stop 86 (#846 E86 c04 t=31.07s `0★` false evade_police_drive at 123ft!):
-    // At 60Hz, 3 ticks is only 50ms — red awnings/taillights briefly hitting `redMapSc=0.72..0.82` hijacked active
-    // Pay 'n' Spray GPS into `r2=0.92`! Require BOTH `>= 3` ticks AND `>= 0.25s` sustained CV confirmation, AND
-    // when strong Mint-Cyan Pay 'n' Spray GPS (`minimapGpsConf >= 0.50`) is active, require strict `>= 0.85`
-    // (real crimson police minimap = 1.000 vs red storefront bleed = 0.72..0.82)!
+    // Pit Stop 42 (#648) + Pit Stop 86 (#846) + Pit Stop 106 (#923 E106 c04 f429/f933/f1456 0★ false evade right outside doorway!):
+    // When strong Pay 'n' Spray GPS (`minimapGpsConf >= 0.50`) OR active courtyard destination (`destInMinimap === true`
+    // or within 25s of close bay `globalThis.__CLOSE_BAY_SINCE_SEC__ <= 25.0`), red brake lights / red garage doors
+    // MUST NOT hijack `pos:final_garage_homing` into 0★ `evade_police_drive`! Require strict `>= 0.92` & `>= 5` ticks
+    // near Pay 'n' Spray (or `>= 0.85` & `>= 3` ticks on strong GPS)!
     if (ctx) {
       const dualSc = matchWantedStarCv(obs, ctx);
       const gpsActiveStrongW = (Number(obs.minimapGpsConf) || 0) >= 0.50;
-      const effCvThresh = gpsActiveStrongW ? 0.85 : POLICE_WANTED_RED_BADGE_SIG.matchThreshold;
+      const nearPayNSprayBayW = Boolean(
+        (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true) ||
+        (Number.isFinite(Number(globalThis.__CLOSE_BAY_SINCE_SEC__)) && Number(globalThis.__CLOSE_BAY_SINCE_SEC__) <= 25.0)
+      );
+      const effCvThresh = nearPayNSprayBayW
+        ? 0.92
+        : (gpsActiveStrongW ? 0.85 : POLICE_WANTED_RED_BADGE_SIG.matchThreshold);
+      const reqTicksW = nearPayNSprayBayW ? 5 : 3;
       const isNewTick = !Number.isFinite(stepNum) || stepNum !== wantedCvLastStep;
       if (isNewTick) {
         if (Number.isFinite(stepNum)) wantedCvLastStep = stepNum;
@@ -400,7 +407,7 @@
           wantedCvConfirmSec = 0;
         }
       }
-      if (wantedCvConfirmStreak >= 3) {
+      if (wantedCvConfirmStreak >= reqTicksW) {
         wantedFlashHoldSec = 3.5;
         return true;
       }
