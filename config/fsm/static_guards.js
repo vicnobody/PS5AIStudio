@@ -212,6 +212,7 @@
         cleanTag === "opt_a_pass_in_water" ||
         cleanTag === "marina_pier_escape" ||
         cleanTag === "swim_to_shore_under_bridge" ||
+        cleanTag === "swim_to_shore_seawall_detour" ||
         cleanTag.indexOf("scan_") >= 0 ||
         cleanTag.indexOf("move_to_car") >= 0 ||
         cleanTag.indexOf("steal_wait_seated") === 0
@@ -553,7 +554,10 @@
     }
 
     // 3) Side Water Bank Guard (`waterRight >= 0.40 && lx > 0.15` OR `waterLeft >= 0.40 && lx < -0.15`)
-    //    + Pit Stop 80 Promenade Inland Deflection (`max(wL,wR) >= 0.70` & straight forward sprint along seawall edge!):
+    //    + Pit Stop 80 Promenade Inland Deflection + Pit Stop 105 (#918 E105 c05 seawall escape-sprint plunge!):
+    //    Whenever `wA >= 0.15` OR `(wL + wR) >= 0.70`, steer strictly toward `landBearing` and drop sprint `cross`
+    //    instead of blindly sprinting over a waterfront seawall (`phantom_steal_road_escape`, `steal_fail_walkaway`, `courtyard_exit_sprint`, etc.)!
+    const nearSeawallEdge = Boolean(wA >= 0.15 || (wL + wR) >= 0.70);
     if (wR >= 0.40 && curLx > 0.15) {
       action.lx = -0.65;
       action.ly = wR >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
@@ -564,9 +568,9 @@
       action.ly = wL >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
       action.rx = 0.35;
       action.buttons = [];
-    } else if (onWaterfrontPromenade && curLy < -0.25 && (curLx * safeSign) < 0.35) {
+    } else if ((onWaterfrontPromenade || nearSeawallEdge) && curLy < -0.25 && (curLx * safeSign) < 0.45) {
       action.lx = safeSign * 0.72;
-      action.ly = Math.max(-0.45, curLy);
+      action.ly = wA >= 0.15 ? 0.0 : Math.max(-0.45, curLy);
       action.rx = safeSign * 0.32;
       action.buttons = [];
     }

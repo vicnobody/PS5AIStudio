@@ -1700,6 +1700,11 @@
     let swimMmStuckSec = 0;
     let swimStillBlockedSec = 0;
     let seawallSweepPhase = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
+    let seawallFailSec = 0;
+    let seawallDetourLeftSec = Number(globalThis.__SWIM_DETOUR_LEFT_SEC__) || 0;
+    let seawallDetourAwaySec = Number(globalThis.__SWIM_DETOUR_AWAY_SEC__) || 0;
+    let seawallDetourWaterSign = Number(globalThis.__SWIM_DETOUR_WATER_SIGN__) || 1.0;
+    let seawallDetourParallelSign = Number(globalThis.__SWIM_DETOUR_PARALLEL_SIGN__) || 1.0;
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
     let everSawDivePrompt = false;
@@ -1825,6 +1830,9 @@
         if (s1 === "in_vehicle" || outOfWaterSec >= p.shoreExitConfirmSec) {
           globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
           globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = 0;
+          globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
+          globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
+          globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
           return {
             ok: true,
             reason: "reached_shore",
@@ -1867,6 +1875,75 @@
       const frontWallClose = (uC < 0.35) || (pillarCenterSwim >= 0.72) || mmSeawallPin;
       sinceLastClimbSec += dt;
       strokeClock += dt;
+
+      // Pit Stop 105 (#918 E105 c06–c07 3m Un-Climbable Vertical Seawall + Barnacle Boulders Trap!):
+      // When jammed in water >18s against an un-climbable vertical concrete seawall (`minimapGeo.waterAhead < 0.12 && landConf >= 0.75`)
+      // with `climbsAttempted >= 2` or `wallFollow` failing >16s, STOP pushing head-first into `landBearing`!
+      // Run uninterrupted `pos:swim_to_shore_seawall_detour` (Phase A 2.5s away toward open water + Phase B 12.0s parallel offshore)!
+      const mgDetPre = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+      const mgDetWA = mgDetPre ? (Number(mgDetPre.waterAhead) || 0.0) : 1.0;
+      const mgDetWL = mgDetPre ? (Number(mgDetPre.waterLeft) || 0.0) : 0.0;
+      const mgDetWR = mgDetPre ? (Number(mgDetPre.waterRight) || 0.0) : 0.0;
+      const mgDetConf = mgDetPre ? (Number(mgDetPre.landConf) || 0.0) : 0.0;
+      const mgDetLB = (mgDetPre && Number.isFinite(Number(mgDetPre.landBearing))) ? Number(mgDetPre.landBearing) : 0.0;
+      const jammedAgainstSeawallNow = Boolean(mgDetPre && mgDetWA < 0.12 && mgDetConf >= 0.75);
+      if (seawallDetourLeftSec <= 0) {
+        if (jammedAgainstSeawallNow) {
+          globalThis.__SWIM_SEAWALL_TRAP_SEC__ = (Number(globalThis.__SWIM_SEAWALL_TRAP_SEC__) || 0) + dt;
+          if (committedWallFollowLeftSec > 0 || climbsAttempted >= 2) {
+            seawallFailSec += dt;
+          }
+          const trapTotalSec = Number(globalThis.__SWIM_SEAWALL_TRAP_SEC__) || 0;
+          if ((trapTotalSec + 1e-6) >= 18.0 && (climbsAttempted >= 2 || (seawallFailSec + 1e-6) >= 16.0)) {
+            globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
+            seawallFailSec = 0;
+            committedWallFollowLeftSec = 0;
+            committedTurnLeftSec = 0;
+            climbPulseLeftSec = 0;
+            ladderClimbHoldLeftSec = 0;
+            seawallDetourWaterSign = (mgDetWR !== mgDetWL)
+              ? (mgDetWR > mgDetWL ? 1.0 : -1.0)
+              : (mgDetLB >= 0 ? -1.0 : 1.0);
+            const detPhase = Number(globalThis.__SWIM_DETOUR_PHASE__) || 0;
+            seawallDetourParallelSign = (detPhase % 2 === 0) ? 1.0 : -1.0;
+            globalThis.__SWIM_DETOUR_PHASE__ = (detPhase + 1) % 2;
+            seawallDetourAwaySec = 2.5;
+            seawallDetourLeftSec = 14.5; // 2.5s Phase A away + 12.0s Phase B parallel offshore!
+            globalThis.__SWIM_DETOUR_WATER_SIGN__ = seawallDetourWaterSign;
+            globalThis.__SWIM_DETOUR_PARALLEL_SIGN__ = seawallDetourParallelSign;
+          }
+        } else {
+          seawallFailSec = Math.max(0, seawallFailSec - dt * 0.5);
+        }
+      }
+      if (seawallDetourLeftSec > 0) {
+        const periodDet = Math.max(0.18, p.strokePulsePeriodSec);
+        const strokeTapDet = (strokeClock % periodDet) < (periodDet * 0.45);
+        const inAwayPhase = seawallDetourAwaySec > 0;
+        const detLx = inAwayPhase
+          ? (seawallDetourWaterSign * 0.85)
+          : (seawallDetourParallelSign * 0.55);
+        const detRx = inAwayPhase
+          ? (seawallDetourWaterSign * 0.42)
+          : 0.0;
+        seawallDetourLeftSec = Math.max(0, seawallDetourLeftSec - dt);
+        seawallDetourAwaySec = Math.max(0, seawallDetourAwaySec - dt);
+        globalThis.__SWIM_DETOUR_LEFT_SEC__ = seawallDetourLeftSec;
+        globalThis.__SWIM_DETOUR_AWAY_SEC__ = seawallDetourAwaySec;
+        yield {
+          lx: clamp(detLx, -0.85, 0.85),
+          ly: -1.0,
+          rx: clamp(detRx, -0.42, 0.42),
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: strokeTapDet ? ["cross"] : [],
+          stage: "on_foot",
+          tag: "pos:swim_to_shore_seawall_detour",
+        };
+        elapsed += dt;
+        continue;
+      }
 
       // Pit Stop 79 (#821 Epoch 79 c05 hands literally on seawall ladder rungs then dropping back in!):
       // Right after tapping `□` (`pos:swim_to_shore_climb_square`) near a ladder/wall (`uC < 0.35 || s1 !== "in_water" ||

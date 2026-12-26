@@ -13023,6 +13023,63 @@ test("Pit Stop 104 Addendum (#914 — 2/2 EasyGoing Tour Bus / COACH Instant Bai
   }
 });
 
+test("Pit Stop 105 (v104-pit105 — 1/2 E105 c05 Seawall Escape-Sprint Guard): on-foot sprints (phantom_steal_road_escape, steal_fail_walkaway, courtyard_exit_sprint) with minimapGeo waterAhead>=0.15 OR waterLeft+waterRight>=0.70 steer strictly toward landBearing & drop sprint cross instead of plunging off seawall (0 K6 masks)!", () => {
+  const hostSwG = createHost();
+  const checkGuards = hostSwG.sandbox.globalThis.checkStaticGuards;
+  for (const tagName of ["pos:phantom_steal_road_escape", "pos:steal_fail_walkaway", "pos:courtyard_exit_sprint"]) {
+    // (a) waterAhead=0.22 >= 0.15 -> stop forward plunge (`ly === 0.0`), steer inland RIGHT (`landBearing=+0.75`), drop `cross`!
+    const a1 = { lx: 0.0, ly: -1.0, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.0, buttons: ["cross"], stage: "on_foot", tag: tagName };
+    checkGuards(makeObs({
+      s1: "on_foot", motion: 2.0,
+      minimapGeo: { waterAhead: 0.22, waterLeft: 0.35, waterRight: 0.05, roadAhead: 0.10, landBearing: 0.75, landConf: 0.85 },
+    }), a1);
+    assert.equal(a1.ly, 0.0, `${tagName}: waterAhead=0.22 must zero forward ly, got ${a1.ly}`);
+    assert.ok(a1.lx >= 0.70, `${tagName}: must steer strictly inland RIGHT (+0.75), got lx=${a1.lx}`);
+    assert.deepEqual(Array.from(a1.buttons || []), [], `${tagName}: must drop sprint cross near seawall!`);
+
+    // (b) waterLeft+waterRight = 0.78 >= 0.70 (narrow seawall spit!) -> steer strictly inland LEFT (`landBearing=-0.80`) & drop `cross`!
+    const a2 = { lx: 0.0, ly: -1.0, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.0, buttons: ["cross"], stage: "on_foot", tag: tagName };
+    checkGuards(makeObs({
+      s1: "on_foot", motion: 2.0,
+      minimapGeo: { waterAhead: 0.05, waterLeft: 0.18, waterRight: 0.60, roadAhead: 0.10, landBearing: -0.80, landConf: 0.85 },
+    }), a2);
+    assert.ok(a2.lx <= -0.70, `${tagName}: waterLeft+waterRight=0.78 must steer strictly inland LEFT, got lx=${a2.lx}`);
+    assert.deepEqual(Array.from(a2.buttons || []), []);
+  }
+});
+
+test("Pit Stop 105 (v104-pit105 — 2/2 E105 c06-c07 Un-Climbable 3m Vertical Seawall + Boulders Detour): when trapped >18s against concrete seawall (waterAhead<0.12, landConf>=0.75, climbsAttempted>=2), fires pos:swim_to_shore_seawall_detour Phase A (2.5s away from landBearing toward open waterRight=+0.85) + Phase B (12.0s parallel offshore, 0 K6 masks)!", () => {
+  const hDet = createHost({ matcher: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.90 : 0.02) });
+  // Run across two slices (22s + 16s) to verify both trigger at >18s AND cross-slice persistence of Phase A + Phase B!
+  let awayTicks = 0;
+  let parallelTicks = 0;
+  for (let slice = 0; slice < 2; slice++) {
+    hDet.start("swim_to_shore_sf", { maxDurationSec: 22.0 });
+    for (let i = 0; i < 225; i++) {
+      const step = hDet.tick(makeObs({
+        dt: 0.10,
+        s1: "in_water",
+        s1ActiveStates: ["is_in_water"],
+        waterFrac: 0.35,
+        motion: 0.5,
+        egoSpeed: 0.04,
+        upperHoodLCR: [0.30, 0.25, 0.72], // 3m concrete seawall in front/left, open water on right!
+        corridorDepth9: [0.28, 0.26, 0.25, 0.25, 0.25, 0.45, 0.75, 0.82, 0.85],
+        corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        minimapGeo: { waterAhead: 0.0, waterLeft: 0.05, waterRight: 0.75, roadAhead: 0.15, landBearing: -0.45, landConf: 0.99 },
+      }));
+      if (step.done) break;
+      assert.equal(step.flags.lastMaskedInputs.length, 0);
+      if (step.action.tag === "pos:swim_to_shore_seawall_detour") {
+        if (step.action.lx >= 0.80 && step.action.rx >= 0.35) awayTicks++;
+        else if (Math.abs(step.action.lx) >= 0.50 && step.action.rx === 0.0) parallelTicks++;
+      }
+    }
+  }
+  assert.ok(awayTicks >= 22 && awayTicks <= 28, `Phase A must swim AWAY toward open waterRight (+0.85) for ~2.5s (25 ticks), got ${awayTicks}`);
+  assert.ok(parallelTicks >= 110 && parallelTicks <= 126, `Phase B must swim PARALLEL offshore for ~12.0s (120 ticks), got ${parallelTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

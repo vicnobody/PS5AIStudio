@@ -2800,10 +2800,26 @@
                   }
                   const C_geoPl = globalThis.__FSM_DRIVING_CORE__;
                   const geoPl = (C_geoPl && typeof C_geoPl.readMinimapGeoShield === "function") ? C_geoPl.readMinimapGeoShield(ctx.obs) : null;
+                  const mgPlRaw = (ctx.obs && ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+                  const plConf = mgPlRaw ? (Number(mgPlRaw.landConf) || 0) : 0;
+                  const plWA = mgPlRaw ? (Number(mgPlRaw.waterAhead) || 0) : 0;
+                  const plWL = mgPlRaw ? (Number(mgPlRaw.waterLeft) || 0) : 0;
+                  const plWR = mgPlRaw ? (Number(mgPlRaw.waterRight) || 0) : 0;
+                  const plLB = (mgPlRaw && Number.isFinite(Number(mgPlRaw.landBearing))) ? Number(mgPlRaw.landBearing) : 0;
+                  const plSeawallGuard = Boolean(plConf >= 0.25 && (plWA >= 0.15 || (plWL + plWR) >= 0.70));
+                  let pBtns = ["cross"];
                   if (geoPl && geoPl.cliffActive) {
                     pLx = geoPl.cliffLx;
                     pRx = geoPl.cliffRx;
                     pLy = geoPl.cliffLy;
+                    pBtns = [];
+                  } else if (plSeawallGuard) {
+                    // Pit Stop 105 (#918 E105 c05): Never sprint straight over waterfront seawall into water!
+                    const plSafeSign = Math.abs(plLB) >= 0.15 ? (plLB >= 0 ? 1.0 : -1.0) : (plWR >= plWL ? -1.0 : 1.0);
+                    pLx = plSafeSign * 0.80;
+                    pRx = plSafeSign * 0.40;
+                    pLy = plWA >= 0.15 ? 0.0 : -0.35;
+                    pBtns = [];
                   } else if (Number(hoodP[1]) < 0.32) {
                     const openP = Number(hoodP[2]) >= Number(hoodP[0]) ? 1.0 : -1.0;
                     pLx = 0.85 * openP;
@@ -2817,7 +2833,7 @@
                     ry: 0,
                     r2: 0,
                     l2: 0,
-                    buttons: ["cross"],
+                    buttons: pBtns,
                     stage: "on_foot",
                     tag: "pos:phantom_steal_road_escape",
                   };
