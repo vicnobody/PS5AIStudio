@@ -452,6 +452,10 @@
     let burnoutHighDiffGraceSec = 0;
     let boatOnWaterSec = 0;
     let boatMinimapGeoSec = 0;
+    // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2): Instant 0.5s in-seat own-Red-SUV & non-sedan bailout!
+    let ownOrNonSedanEgoSec = 0;
+    let personalCarNearOnFootSec = Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) > 0 ? 3.0 : 0.0;
+    let personalCarVanishedOnBoard = false;
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
       ? Math.max(1.0, Number(c.boatAbandonSec))
       : 15.0;
@@ -2081,6 +2085,63 @@
       // Sailing a boat/yacht on Biscayne Bay reads `s1 === "on_foot"` + `minimapGpsConf >= 0.35` (or active driving)
       // with ZERO road pixels (`maxRoad9 < 0.02`)! After >= 15.0s on open water, steer briefly toward shallowest
       // shoreline bin and tap K6-clean `triangle` (`pos:abandon_boat_for_land`) instead of trying to sail to Pay 'n' Spray!
+      // Pit Stop 90 (#865/#867/#868 Direct User Iron Laws #1 & #2):
+      // Track cyan-green personal car minimap icon transition (`on_foot <0.35 -> in_vehicle vanished`)
+      // AND Stage-5.6.1 `obs.traffic.egoVehicle` (`egoOwnRedSuvRisk || egoTallBoxy || egoYellowHeavy`)!
+      // If we sat in our OWN registered Red SUV OR an unsellable commercial truck/bus/bulldozer for >= 0.50s,
+      // IMMEDIATELY return `reason: "own_car_or_nonsedan_bailout"` -> `△` exit + 4.0s street walkaway!
+      const pcDriveNow = (C && typeof C.readPersonalCarMinimap === "function") ? C.readPersonalCarMinimap(obs) : null;
+      const egoClsNow = (C && typeof C.inspectEgoVehicleClass === "function") ? C.inspectEgoVehicleClass(obs) : null;
+      if (obs.s1 === "on_foot") {
+        if (pcDriveNow && pcDriveNow.visible && pcDriveNow.distNorm < 0.35) {
+          personalCarNearOnFootSec = 3.0;
+        } else if (personalCarNearOnFootSec > 0) {
+          personalCarNearOnFootSec = Math.max(0, personalCarNearOnFootSec - dt);
+        }
+        personalCarVanishedOnBoard = false;
+      } else if (obs.s1 === "in_vehicle") {
+        if (personalCarNearOnFootSec > 0 && pcDriveNow && pcDriveNow.hasField) {
+          if (!pcDriveNow.visible) {
+            personalCarVanishedOnBoard = true;
+          } else {
+            personalCarNearOnFootSec = 0;
+            personalCarVanishedOnBoard = false;
+          }
+        }
+      }
+      const ownOrNonSedanNow = Boolean(
+        !allDrivingOff &&
+        obs.s1 === "in_vehicle" && (
+          personalCarVanishedOnBoard ||
+          (egoClsNow && (egoClsNow.ownRedSuv || egoClsNow.unsellableCommercial))
+        )
+      );
+      if (ownOrNonSedanNow) {
+        ownOrNonSedanEgoSec += dt;
+        if ((ownOrNonSedanEgoSec + 1e-6) >= 0.50) {
+          ownOrNonSedanEgoSec = 0;
+          personalCarNearOnFootSec = 0;
+          globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 0;
+          const isOwnProtect = Boolean(personalCarVanishedOnBoard || (egoClsNow && egoClsNow.ownRedSuv));
+          causalVehicleLatched = false;
+          vehicleConfirmedDriven = false;
+          return {
+            ok: true,
+            reason: "own_car_or_nonsedan_bailout",
+            ownCarProtected: isOwnProtect,
+            unsellableCommercial: Boolean(egoClsNow && egoClsNow.unsellableCommercial),
+            s1: obs.s1,
+            needsHotwire: false,
+            causalVehicleLatched: false,
+            vehicleConfirmedDriven: false,
+            interventions: interventions + 1,
+            elapsed: elapsed,
+          };
+        }
+      } else {
+        ownOrNonSedanEgoSec = 0;
+      }
+
       // Pit Stop 85 (#842 Fix 1 — E85 c09 docked yellow canal tour boat with waterFrac=0.00 but minimapGeo waterSum=1.80!):
       // When seated `in_vehicle` and `minimapGeo` proves we are surrounded by water with no road ahead
       // (`(wA+wL+wR) >= 1.35 && roadAhead <= 0.12 && landConf >= 0.30`) for `>= 2.0s` (with `mm < 6.0`) or `>= 3.5s` sustained,

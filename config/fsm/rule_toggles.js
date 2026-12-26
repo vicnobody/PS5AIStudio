@@ -1520,49 +1520,56 @@
     }
     if (parts.length === 0) return empty;
     const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
     const low = raw.toLowerCase();
     // Never confuse Pause/Save/Load/Map menu OCR with Pay 'n' Spray shop UI!
     if (
-      raw.indexOf("儲存遊戲") >= 0 ||
-      raw.indexOf("載入遊戲") >= 0 ||
-      raw.indexOf("移除目的地") >= 0 ||
-      raw.indexOf("繼續遊戲") >= 0
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("移除目的地") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0
     ) {
       return empty;
     }
     const explicitRejection = Boolean(
-      raw.indexOf("無法替此載具提供服務") >= 0 ||
-      raw.indexOf("無法替此載具") >= 0 ||
-      raw.indexOf("提供服務") >= 0 ||
-      raw.indexOf("無法出售") >= 0 ||
-      raw.indexOf("無法改裝") >= 0 ||
-      raw.indexOf("載具過大") >= 0 ||
+      compact.indexOf("無法替此載具提供服務") >= 0 ||
+      compact.indexOf("無法替此載具") >= 0 ||
+      compact.indexOf("提供服務") >= 0 ||
+      compact.indexOf("無法出售") >= 0 ||
+      compact.indexOf("無法改裝") >= 0 ||
+      compact.indexOf("載具過大") >= 0 ||
       low.indexOf("too big") >= 0 ||
       low.indexOf("not accepted") >= 0 ||
       low.indexOf("cannot sell") >= 0 ||
       low.indexOf("cannot service") >= 0
     );
     const rejected = explicitRejection || Boolean(
-      raw.indexOf("無法") >= 0 ||
-      raw.indexOf("不能") >= 0 ||
-      raw.indexOf("過大") >= 0 ||
-      raw.indexOf("太大") >= 0 ||
-      raw.indexOf("不接受") >= 0
+      compact.indexOf("無法") >= 0 ||
+      compact.indexOf("不能") >= 0 ||
+      compact.indexOf("過大") >= 0 ||
+      compact.indexOf("太大") >= 0 ||
+      compact.indexOf("不接受") >= 0
     );
     const sellVisible = Boolean(
-      raw.indexOf("出售") >= 0 ||
-      raw.indexOf("賣出") >= 0 ||
-      raw.indexOf("賣掉") >= 0 ||
+      compact.indexOf("出售") >= 0 ||
+      compact.indexOf("賣出") >= 0 ||
+      compact.indexOf("賣掉") >= 0 ||
       low.indexOf("sell vehicle") >= 0 ||
       low.indexOf("sell car") >= 0
     );
-    const shopOpen = !rejected && Boolean(
+    const ownCarProtected = Boolean(
+      compact.indexOf("已登記") >= 0 ||
+      compact.indexOf("個人載具") >= 0 ||
+      compact.indexOf("你的載具") >= 0 ||
+      low.indexOf("personal vehicle") >= 0
+    );
+    const shopOpen = !rejected && !ownCarProtected && Boolean(
       sellVisible ||
-      raw.indexOf("噴漆") >= 0 ||
-      raw.indexOf("修復載具") >= 0 ||
-      raw.indexOf("修復") >= 0 ||
-      raw.indexOf("改裝") >= 0 ||
-      raw.indexOf("確認") >= 0 ||
+      compact.indexOf("噴漆") >= 0 ||
+      compact.indexOf("修復載具") >= 0 ||
+      compact.indexOf("修復") >= 0 ||
+      compact.indexOf("改裝") >= 0 ||
+      compact.indexOf("確認") >= 0 ||
       low.indexOf("respray") >= 0 ||
       low.indexOf("repair vehicle") >= 0 ||
       low.indexOf("sell") >= 0
@@ -1571,8 +1578,114 @@
       shopOpen: shopOpen,
       rejected: rejected,
       explicitRejection: explicitRejection,
+      ownCarProtected: ownCarProtected,
       sellVisible: sellVisible,
       text: raw,
+    };
+  }
+
+  /**
+   * Pit Stop 90 (#865/#867/#868 v91-pit90 — Direct User Iron Laws: Sedan-Only + Protect Own Registered Red SUV!):
+   * 1) `readPersonalCarMinimap(obs)`: reads Stage-5.6.1 cyan-green personal vehicle minimap icon
+   *    (`personalCarVisible`, `personalCarDistNorm`, `personalCarBearing`) from `obs.route` or `obs.traffic`.
+   * 2) `inspectEgoVehicleClass(obs)`: reads Stage-5.6.1 `obs.traffic.egoVehicle` (`egoOwnRedSuvRisk`,
+   *    `egoTallBoxy`, `egoYellowHeavy`, `egoYellowFrac`).
+   * 3) `inspectPayNSprayMapCardOcr(obs)`: verifies right-side Pay 'n' Spray map card OCR:
+   *    - Stolen sellable sedan shows BOTH `出售價值` AND `註冊費` -> `confirmedStolenSedan = true`!
+   *    - Own registered car shows `已登記`/`個人載具` OR `出售價值` WITHOUT `註冊費` -> `abortOwnCar = true`!
+   *    - Unsellable commercial truck/bus/bulldozer shows `無法`/`不接受`/`過大`/`提供服務` -> `abortUnsellable = true`!
+   */
+  function readPersonalCarMinimap(obs) {
+    const rt = (obs && obs.route && typeof obs.route === "object") ? obs.route : null;
+    const tr = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+    const src = (rt && rt.personalCarVisible !== undefined) ? rt : ((tr && tr.personalCarVisible !== undefined) ? tr : null);
+    if (!src) {
+      return { hasField: false, visible: false, distNorm: 1.0, bearing: 0.0 };
+    }
+    return {
+      hasField: true,
+      visible: Boolean(src.personalCarVisible === true),
+      distNorm: Number.isFinite(Number(src.personalCarDistNorm)) ? clamp(Number(src.personalCarDistNorm), 0.0, 1.0) : 1.0,
+      bearing: Number.isFinite(Number(src.personalCarBearing)) ? clamp(Number(src.personalCarBearing), -1.0, 1.0) : 0.0,
+    };
+  }
+
+  function inspectEgoVehicleClass(obs) {
+    const tr = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+    const ev = (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") ? tr.egoVehicle : null;
+    if (!ev) {
+      return { hasField: false, ownRedSuv: false, unsellableCommercial: false };
+    }
+    const ownRedSuv = Boolean(ev.egoOwnRedSuvRisk === true);
+    const unsellableCommercial = Boolean(
+      ev.egoTallBoxy === true ||
+      ev.egoYellowHeavy === true ||
+      ev.egoOversizedCommercial === true ||
+      (Number(ev.egoYellowFrac) || 0) >= 0.18
+    );
+    return {
+      hasField: true,
+      ownRedSuv: ownRedSuv,
+      unsellableCommercial: unsellableCommercial,
+    };
+  }
+
+  function inspectPayNSprayMapCardOcr(obs) {
+    const empty = {
+      hasCard: false,
+      abortOwnCar: false,
+      abortUnsellable: false,
+      confirmedStolenSedan: false,
+    };
+    if (!obs || typeof obs !== "object") return empty;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const lines = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      if (Array.isArray(v)) {
+        for (let j = 0; j < v.length; j++) {
+          if (v[j]) lines.push(String(v[j]));
+        }
+      } else {
+        lines.push(String(v));
+      }
+    }
+    if (lines.length === 0) return empty;
+    const raw = lines.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    const low = raw.toLowerCase();
+    const hasCard = Boolean(
+      compact.indexOf("給點顏色噴漆店") >= 0 ||
+      compact.indexOf("噴漆店") >= 0 ||
+      compact.indexOf("出售價值") >= 0 ||
+      compact.indexOf("註冊費") >= 0
+    );
+    if (!hasCard) return empty;
+    const hasSellVal = Boolean(compact.indexOf("出售價值") >= 0 || low.indexOf("sell value") >= 0);
+    const hasRegFee = Boolean(compact.indexOf("註冊費") >= 0 || low.indexOf("registration") >= 0);
+    const ownText = Boolean(
+      compact.indexOf("已登記") >= 0 ||
+      compact.indexOf("個人載具") >= 0 ||
+      compact.indexOf("你的載具") >= 0 ||
+      low.indexOf("personal vehicle") >= 0
+    );
+    const unsellableText = Boolean(
+      compact.indexOf("無法") >= 0 ||
+      compact.indexOf("不接受") >= 0 ||
+      compact.indexOf("過大") >= 0 ||
+      compact.indexOf("提供服務") >= 0 ||
+      low.indexOf("too big") >= 0 ||
+      low.indexOf("cannot sell") >= 0
+    );
+    const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && lines.length >= 4));
+    const abortUnsellable = Boolean(!abortOwnCar && unsellableText);
+    const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable);
+    return {
+      hasCard: true,
+      abortOwnCar: abortOwnCar,
+      abortUnsellable: abortUnsellable,
+      confirmedStolenSedan: confirmedStolenSedan,
     };
   }
 
@@ -1708,6 +1821,9 @@
     applyStage5DrivingChassis: applyStage5DrivingChassis,
     computeFinalGarageHomingAction: computeFinalGarageHomingAction,
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
+    readPersonalCarMinimap: readPersonalCarMinimap,
+    inspectEgoVehicleClass: inspectEgoVehicleClass,
+    inspectPayNSprayMapCardOcr: inspectPayNSprayMapCardOcr,
     readMinimapGeoShield: readMinimapGeoShield,
     canBrakeForward: canBrakeForward,
     isEgoStuckFrame: isEgoStuckFrame,

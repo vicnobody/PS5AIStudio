@@ -226,33 +226,97 @@
    * `present === true && !isMovingFast`. Also exposes `onlyFastPassBy` when `isMovingFast && !present`
    * so on-foot SF avoids sprinting blindly into oncoming traffic after fast pass-by vehicles!
    */
+  function isDisallowedSedanTarget(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    return Boolean(
+      obj.isOversizedCommercial === true ||
+      obj.isYellowHeavyEquip === true ||
+      obj.isOwnRedSuvRisk === true ||
+      obj.isSedanCandidate === false
+    );
+  }
+
   function parseStage53ParkedCar(obs) {
-    const pt = obs && obs.traffic && typeof obs.traffic === "object" ? obs.traffic.parkedCarTarget : null;
-    if (!pt || typeof pt !== "object") return { target: null, onlyFastPassBy: false };
+    const tr = obs && obs.traffic && typeof obs.traffic === "object" ? obs.traffic : null;
+    const pt = tr ? tr.parkedCarTarget : null;
+    if (!pt || typeof pt !== "object") return { target: null, onlyFastPassBy: false, rejectedNonSedanOrOwn: false };
     const isMovingFast = Boolean(pt.isMovingFast === true);
+    let rejectedNonSedanOrOwn = false;
     if (pt.present === true && !isMovingFast) {
-      const rawCx = Number.isFinite(Number(pt.cx)) ? clamp(Number(pt.cx), -1.0, 1.0) : 0.0;
-      const screenCx = clamp(0.50 + 0.50 * rawCx, 0.06, 0.94);
-      const area = clamp(Number(pt.area) || 0.035, 0.008, 0.65);
-      const dist = clamp(Number(pt.dist !== undefined ? pt.dist : 0.50), 0.0, 1.0);
-      const estW = clamp(Math.sqrt(area * 1.25), 0.09, 0.55);
-      const estH = clamp(estW * 0.72, 0.07, 0.42);
-      const conf = clamp(0.72 + (1.0 - dist) * 0.24, 0.72, 0.96);
-      return {
-        target: {
-          cx: screenCx,
-          cy: 0.58,
-          w: estW,
-          h: estH,
-          area: area,
-          conf: conf,
-          box: [round4(screenCx), 0.58, round4(estW), round4(estH), round4(conf)],
-          source: "stage53_parked_car",
-        },
-        onlyFastPassBy: false,
-      };
+      // Pit Stop 90 (#865/#868 Direct User Iron Laws #1 & #2):
+      // ONLY steal regular sellable SEDANS! Hard-skip oversized commercial trucks/buses, yellow heavy equipment,
+      // and the user's own registered Red SUV!
+      if (isDisallowedSedanTarget(pt)) {
+        rejectedNonSedanOrOwn = true;
+      } else {
+        const rawCx = Number.isFinite(Number(pt.cx)) ? clamp(Number(pt.cx), -1.0, 1.0) : 0.0;
+        const screenCx = clamp(0.50 + 0.50 * rawCx, 0.06, 0.94);
+        const area = clamp(Number(pt.area) || 0.035, 0.008, 0.65);
+        const dist = clamp(Number(pt.dist !== undefined ? pt.dist : 0.50), 0.0, 1.0);
+        const estW = clamp(Math.sqrt(area * 1.25), 0.09, 0.55);
+        const estH = clamp(estW * 0.72, 0.07, 0.42);
+        const conf = clamp(0.72 + (1.0 - dist) * 0.24, 0.72, 0.96);
+        return {
+          target: {
+            cx: screenCx,
+            cy: 0.58,
+            w: estW,
+            h: estH,
+            area: area,
+            conf: conf,
+            box: [round4(screenCx), 0.58, round4(estW), round4(estH), round4(conf)],
+            source: "stage53_parked_car",
+          },
+          onlyFastPassBy: false,
+          rejectedNonSedanOrOwn: false,
+        };
+      }
     }
-    return { target: null, onlyFastPassBy: Boolean(isMovingFast && pt.present !== true) };
+    // Fallback scan of `obs.traffic.cars[]` for any stationary sellable sedan candidate!
+    if (tr && Array.isArray(tr.cars)) {
+      let bestCar = null;
+      let bestDist = 99;
+      for (let ci = 0; ci < tr.cars.length; ci++) {
+        const car = tr.cars[ci];
+        if (!car || typeof car !== "object") continue;
+        if (car.isParked !== true || car.isMovingFast === true) continue;
+        if (isDisallowedSedanTarget(car)) continue;
+        if (car.isSedanCandidate !== true) continue;
+        const d = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 0.6;
+        if (d < bestDist) {
+          bestDist = d;
+          bestCar = car;
+        }
+      }
+      if (bestCar) {
+        const rawCx = Number.isFinite(Number(bestCar.cx)) ? clamp(Number(bestCar.cx), -1.0, 1.0) : 0.0;
+        const screenCx = clamp(0.50 + 0.50 * rawCx, 0.06, 0.94);
+        const area = clamp(Number(bestCar.area) || 0.035, 0.008, 0.65);
+        const dist = clamp(bestDist, 0.0, 1.0);
+        const estW = clamp(Math.sqrt(area * 1.25), 0.09, 0.55);
+        const estH = clamp(estW * 0.72, 0.07, 0.42);
+        const conf = clamp(0.74 + (1.0 - dist) * 0.22, 0.74, 0.96);
+        return {
+          target: {
+            cx: screenCx,
+            cy: 0.58,
+            w: estW,
+            h: estH,
+            area: area,
+            conf: conf,
+            box: [round4(screenCx), 0.58, round4(estW), round4(estH), round4(conf)],
+            source: "stage53_parked_car",
+          },
+          onlyFastPassBy: false,
+          rejectedNonSedanOrOwn: false,
+        };
+      }
+    }
+    return {
+      target: null,
+      onlyFastPassBy: Boolean(isMovingFast && pt.present !== true),
+      rejectedNonSedanOrOwn: rejectedNonSedanOrOwn,
+    };
   }
 
   /**
@@ -838,14 +902,29 @@
         // Stage-5.3 (#774): Prefer stationary parked-car blob target (`obs.traffic.parkedCarTarget`),
         // and NEVER sprint into oncoming traffic when ONLY fast horizontal pass-bys (`isMovingFast && !present`) are seen!
         const s53Acq = parseStage53ParkedCar(obs);
-        if (s53Acq.target) {
+        // Pit Stop 90 (#867/#868): Read cyan-green personal vehicle minimap icon; record proximity before boarding!
+        const C_pcAcq = globalThis.__FSM_DRIVING_CORE__;
+        const pcAcq = (C_pcAcq && typeof C_pcAcq.readPersonalCarMinimap === "function") ? C_pcAcq.readPersonalCarMinimap(obs) : null;
+        const ownCarCloseNow = Boolean(pcAcq && pcAcq.visible && pcAcq.distNorm < 0.38);
+        if (pcAcq && pcAcq.visible && pcAcq.distNorm < 0.35) {
+          globalThis.__PERSONAL_CAR_NEAR_BEFORE_BOARD_TS__ = (typeof Date !== "undefined" && Date.now) ? Date.now() : 1;
+          globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 30;
+        } else if (Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) > 0) {
+          globalThis.__PERSONAL_CAR_NEAR_TICKS__ = Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) - 1;
+        }
+        const targetMatchesOwnCarDir = (tgt) => {
+          if (!ownCarCloseNow || !tgt) return false;
+          const tgtBear = clamp((Number(tgt.cx) - 0.50) * 2.0, -1.0, 1.0);
+          return Math.abs(tgtBear - pcAcq.bearing) < 0.45;
+        };
+        if (s53Acq.target && !targetMatchesOwnCarDir(s53Acq.target)) {
           track.dipStreak = 0;
           lockOrUpdateTrack(s53Acq.target, dtProbe, 1.0);
           phase = "approach_flank";
           continue;
         }
-        const primaryVeh = s53Acq.onlyFastPassBy ? null : parseNearestVeh(obs, o.acquireConfMin);
-        if (primaryVeh) {
+        const primaryVeh = (s53Acq.onlyFastPassBy || s53Acq.rejectedNonSedanOrOwn) ? null : parseNearestVeh(obs, o.acquireConfMin);
+        if (primaryVeh && !targetMatchesOwnCarDir(primaryVeh)) {
           track.dipStreak = 0;
           lockOrUpdateTrack(primaryVeh, dtProbe, 1.0);
           phase = "approach_flank";
@@ -996,7 +1075,15 @@
         } else {
           fastTrafficOnlySec = 0.0;
         }
-        if (fastTrafficOnlySec >= o.highwayExitAfterSec && guide.centerClear) {
+        if (ownCarCloseNow) {
+          // Pit Stop 90 (#867): Repel directly AWAY from our own registered Red SUV (`personalCarBearing`)!
+          const repelSignPc = pcAcq.bearing >= 0 ? -1.0 : 1.0;
+          walkLx = round4(repelSignPc * 0.75);
+          walkLy = -0.75;
+          outRx = round4(repelSignPc * 0.35);
+          outButtons = [];
+          outTag = "pos:repel_own_personal_car";
+        } else if (fastTrafficOnlySec >= o.highwayExitAfterSec && guide.centerClear) {
           const leftCurbR = corridor.R[0] + corridor.R[1];
           const rightCurbR = corridor.R[7] + corridor.R[8];
           const curbExitSign = rightCurbR >= leftCurbR ? 1.0 : -1.0;
@@ -1233,6 +1320,25 @@
         }
 
         const snagActive = snagEscapeLeftSec > 0.0;
+        // Pit Stop 90 (#867/#868): If locked target is aligned with our own cyan-green personal car (< 0.38)
+        // OR Stage-5.6.1 classifies it as non-sedan/own-Red-SUV, unlock immediately & repel away!
+        const C_pcApp = globalThis.__FSM_DRIVING_CORE__;
+        const pcApp = (C_pcApp && typeof C_pcApp.readPersonalCarMinimap === "function") ? C_pcApp.readPersonalCarMinimap(obs) : null;
+        if (pcApp && pcApp.visible && pcApp.distNorm < 0.35) {
+          globalThis.__PERSONAL_CAR_NEAR_BEFORE_BOARD_TS__ = (typeof Date !== "undefined" && Date.now) ? Date.now() : 1;
+          globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 30;
+        }
+        const s53AppCheck = parseStage53ParkedCar(obs);
+        const lockedBearApp = clamp((Number(track.cx) - 0.50) * 2.0, -1.0, 1.0);
+        if (
+          s53AppCheck.rejectedNonSedanOrOwn ||
+          (pcApp && pcApp.visible && pcApp.distNorm < 0.38 && Math.abs(lockedBearApp - pcApp.bearing) < 0.45)
+        ) {
+          track.locked = false;
+          track.holdTicks = 0;
+          phase = "acquire_target";
+          continue;
+        }
         const ctrl = computeApproachServoControl(obs, corridor, track, o, prevRx, snagActive);
         // Stage-5.2 + Pit Stop 70 (#791) Zero-Forward-On-Cliff Water Shield: NEVER walk off piers during lock_approach_flank!
         const C_geoApp = globalThis.__FSM_DRIVING_CORE__;

@@ -178,7 +178,8 @@
         cleanTag.indexOf("qte_hold_tri") >= 0 ||
         cleanTag.indexOf("qte_mash_tri") >= 0 ||
         cleanTag === "foliage_car_exit" ||
-        cleanTag === "boat_minimap_abandon"
+        cleanTag === "boat_minimap_abandon" ||
+        cleanTag === "own_car_or_nonsedan_bailout"
       ) {
         return "door_prompt_triangle";
       }
@@ -190,7 +191,8 @@
       if (
         cleanTag.indexOf("paynspray") >= 0 ||
         cleanTag.indexOf("map_waypoint") >= 0 ||
-        cleanTag.indexOf("set_waypoint") >= 0
+        cleanTag.indexOf("set_waypoint") >= 0 ||
+        cleanTag === "mapcard_unsellable_or_own_car_abort"
       ) {
         return "map_waypoint";
       }

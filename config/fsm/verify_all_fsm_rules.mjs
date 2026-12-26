@@ -12086,6 +12086,102 @@ test("Pit Stop 89 (v90-pit89 — 2/2 Suppress Map Re-Open Within 18s of <48ft Ar
   assert.ok(cutRes && cutRes.sold === true && cutRes.reason === "car_sold", `sell_car_menu must wait through in_vehicle exit cutscene to capture car_sold, got ${JSON.stringify(cutRes)}`);
 });
 
+test("Pit Stop 90 (v91-pit90 — 1/3 Pre-Steal Sedan-Only + Repel Own Cyan-Green Personal Car Icon + △打開 Trunk Veto): skips oversized box truck & own Red SUV in favor of sedan, repels away from personalCarVisible (<0.38), and vetoes △打開 rear trunk!", () => {
+  // (a) parkedCarTarget = box truck (`isOversizedCommercial=true`), fallback cars[] has a sellable sedan (`isSedanCandidate=true`, cx=-0.45):
+  const hSed = createHost({ matcher: () => 0.0 });
+  hSed.start("lock_and_approach_target", { maxDurationSec: 3.0 });
+  const rSed = hSed.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0, roadFrac: 0.40, vehFrac: 0.15,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    traffic: {
+      egoCarVisible: false,
+      parkedCarTarget: { present: true, cx: 0.60, dist: 0.30, area: 0.18, isMovingFast: false, isOversizedCommercial: true, isSedanCandidate: false },
+      cars: [{ isParked: true, isMovingFast: false, cx: -0.50, dist: 0.45, area: 0.05, isSedanCandidate: true, isOversizedCommercial: false, isYellowHeavyEquip: false, isOwnRedSuvRisk: false }],
+    },
+  }));
+  assert.equal(rSed.flags.lastMaskedInputs.length, 0);
+  assert.ok(rSed.action.lx < 0, `must skip right box truck and approach left sedan candidate, got lx=${rSed.action.lx}`);
+
+  // (b) Cyan-green personal car icon right ahead/right (`personalCarVisible=true, distNorm=0.22, bearing=+0.40`) -> repels LEFT!
+  const hRep = createHost({ matcher: () => 0.0 });
+  hRep.start("lock_and_approach_target", { maxDurationSec: 3.0 });
+  const rRep = hRep.tick(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0, roadFrac: 0.40, vehFrac: 0.18,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    route: { personalCarVisible: true, personalCarDistNorm: 0.22, personalCarBearing: 0.40 },
+    traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.35, dist: 0.25, area: 0.12, isMovingFast: false } },
+  }));
+  assert.equal(rRep.flags.lastMaskedInputs.length, 0);
+  assert.equal(rRep.action.tag, "pos:repel_own_personal_car");
+  assert.ok(rRep.action.lx <= -0.60, `must repel LEFT away from own personal car at bearing=+0.40, got lx=${rRep.action.lx}`);
+
+  // (c) E90 c09 `△ 打開` rear trunk prompt vetoed immediately in steal_car:
+  const hTrunk = createHost({ matcher: () => 0.0 });
+  hTrunk.start("steal_car", {});
+  const rTr = hTrunk.tick(makeObs({ dt: 0.10, s1: "on_foot", qteCls: 1, vehFrac: 0.30, v3LiveOCRSample: ["△ 打開 後車廂"] }));
+  assert.equal(rTr.done, true);
+  assert.equal(rTr.result.cargoDoorVetoed, true);
+});
+
+test("Pit Stop 90 (v91-pit90 — 2/3 Instant 0.5s In-Seat Own-Car & Commercial Bailout): (a) personalCarVisible dropping true->false on boarding triggers own_car_or_nonsedan_bailout -> △ exit + 4.0s walkaway, (b) egoTallBoxy / egoOwnRedSuvRisk also triggers instant 0.5s bailout!", () => {
+  const hOwn = createHost({ matcher: () => 0.0 });
+  hOwn.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, drive: { durationSec: 6.0 } });
+  let sawBailTri = false;
+  let walkTicks = 0;
+  for (let i = 0; i < 70; i++) {
+    const step = hOwn.tick(makeObs({
+      dt: 0.10,
+      s1: i < 12 ? "in_vehicle" : "on_foot",
+      engineRunning: i < 12,
+      motion: 1.5,
+      minimapDiff: 1.0,
+      traffic: { egoCarVisible: i < 12, egoCarCoverage: 0.45, egoVehicle: { egoOwnRedSuvRisk: i < 12, egoTallBoxy: false, egoYellowFrac: 0.0 } },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:own_car_or_nonsedan_bailout" && Array.from(step.action.buttons || []).indexOf("triangle") >= 0) sawBailTri = true;
+    if (step.action.tag === "pos:own_car_or_nonsedan_walkaway") walkTicks++;
+  }
+  assert.equal(sawBailTri, true, "boarding own Red SUV must trigger instant 0.5s △ bailout!");
+  assert.ok(walkTicks >= 38, `must walk away ~4.0s from own Red SUV, got ${walkTicks} ticks`);
+});
+
+test("Pit Stop 90 (v91-pit90 — 3/3 Map-Card Ground-Truth Gate & sell_car_menu Own-Car Double-Lock): (a) map card with 出售價值 + 註冊費 confirms stolen sedan, (b) 出售價值 WITHOUT 註冊費 (own registered Red SUV!) sets abortOwnCar=true, (c) sell_car_menu with egoOwnRedSuvRisk or '已登記' IMMEDIATELY cancels via ○ (pos:sell_menu_protect_own_car, ZERO cross presses!)", () => {
+  const hCard = createHost({ matcher: () => 0.0 });
+  const C_c = hCard.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  const sedanCard = C_c.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店", "Delgado & Sons", "出售價值 $490", "註冊費 $120"] });
+  assert.equal(sedanCard.confirmedStolenSedan, true);
+  assert.equal(sedanCard.abortOwnCar, false);
+
+  const ownSuvCard = C_c.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店", "Delgado & Sons", "出售價值 $1200", "修復免費"] });
+  assert.equal(ownSuvCard.abortOwnCar, true, "Pay 'n' Spray card with 出售價值 but NO 註冊費 must protect own registered Red SUV!");
+
+  // sell_car_menu hard double-lock: NEVER press cross on own registered vehicle!
+  const hProtect = createHost({ matcher: () => 0.0 });
+  hProtect.start("sell_car_menu", { sellMenuDownSteps: 1, sellMenuTimeoutSec: 6.0 });
+  let sawCross = false;
+  let sawCircleCancel = false;
+  let resP = null;
+  for (let i = 0; i < 30; i++) {
+    const step = hProtect.tick(makeObs({
+      dt: 0.10, s1: i < 8 ? "menu" : "in_vehicle",
+      traffic: { egoVehicle: { egoOwnRedSuvRisk: true } },
+    }));
+    if (step.done) { resP = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from(step.action.buttons || []);
+    if (btns.indexOf("cross") >= 0) sawCross = true;
+    if (step.action.tag === "pos:sell_menu_protect_own_car" && btns.indexOf("circle") >= 0) sawCircleCancel = true;
+  }
+  assert.equal(sawCross, false, "MUST NEVER press cross inside sell_car_menu for own registered Red SUV!");
+  assert.equal(sawCircleCancel, true, "MUST immediately press ○ (pos:sell_menu_protect_own_car)!");
+  assert.equal(resP && resP.ownCarProtected, true);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

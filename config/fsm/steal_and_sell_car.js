@@ -184,9 +184,52 @@
       };
     }
 
-    // Hard safety guard: NEVER press dpad_down + cross if Pause Menu ("VI" logo / Map rail / 儲存遊戲 Save Game) is visible!
+    function isOwnRegisteredVehicleInSellMenu(obs) {
+      if (!obs) return false;
+      const ocrS = readShopOcrSell(obs);
+      if (ocrS && ocrS.ownCarProtected) return true;
+      if (C_sell && typeof C_sell.inspectEgoVehicleClass === "function") {
+        const ec = C_sell.inspectEgoVehicleClass(obs);
+        if (ec && ec.ownRedSuv) return true;
+      }
+      return false;
+    }
+
+    function* cancelOwnCarSellMenu() {
+      let escOwn = 0;
+      while (escOwn < 3.5 && isSellMenuOpenNow()) {
+        let t = 0;
+        while (t < pulseSec && escOwn < 3.5) {
+          yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_protect_own_car" };
+          const dt = stepDtSell(ctx.obs);
+          t += dt;
+          escOwn += dt;
+        }
+        t = 0;
+        while (t < settleSec && escOwn < 3.5 && isSellMenuOpenNow()) {
+          yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
+          const dt = stepDtSell(ctx.obs);
+          t += dt;
+          escOwn += dt;
+        }
+      }
+      return {
+        ok: false,
+        reason: "aborted_own_registered_vehicle_protected",
+        ownCarProtected: true,
+        sold: false,
+        confirms: 0,
+        elapsed: elapsed + escOwn,
+      };
+    }
+
+    // Hard safety guard #1: NEVER press dpad_down + cross if Pause Menu ("VI" logo / Map rail / 儲存遊戲 Save Game) is visible!
     if (isPauseOrMapUiVisible(ctx)) {
       return yield* exitAccidentalPauseMenu();
+    }
+    // Hard safety guard #2 (Pit Stop 90 Direct User Iron Law #2): NEVER sell the user's own registered Red SUV!
+    if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
+      return yield* cancelOwnCarSellMenu();
     }
     if (readShopOcrSell(ctx.obs).rejected) {
       return {
@@ -203,6 +246,9 @@
       if (isPauseOrMapUiVisible(ctx)) {
         return yield* exitAccidentalPauseMenu();
       }
+      if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
+        return yield* cancelOwnCarSellMenu();
+      }
       if (readShopOcrSell(ctx.obs).rejected) {
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: 0, elapsed: elapsed };
       }
@@ -210,6 +256,9 @@
       while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
           return yield* exitAccidentalPauseMenu();
+        }
+        if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
+          return yield* cancelOwnCarSellMenu();
         }
         yield { buttons: ["dpad_down"], stage: "sell_car_menu", tag: navTag };
         const dt = stepDtSell(ctx.obs);
@@ -230,6 +279,9 @@
       if (isPauseOrMapUiVisible(ctx)) {
         return yield* exitAccidentalPauseMenu();
       }
+      if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
+        return yield* cancelOwnCarSellMenu();
+      }
       if (readShopOcrSell(ctx.obs).rejected) {
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: confirms, elapsed: elapsed };
       }
@@ -237,6 +289,9 @@
       while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
           return yield* exitAccidentalPauseMenu();
+        }
+        if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
+          return yield* cancelOwnCarSellMenu();
         }
         yield { buttons: ["cross"], stage: "sell_car_menu", tag: confirmTag };
         const dt = stepDtSell(ctx.obs);
@@ -828,6 +883,40 @@
       if (atlasRes.reason === "waypoint_set") {
         return atlasRes;
       }
+
+      // Pit Stop 90 (#865/#868 Direct User Iron Law #2C — Pay 'n' Spray Map-Card Ground-Truth Gate!):
+      // While hovering on the Pay 'n' Spray branch card, check Stage-5.6 `v3LiveOCRSample`:
+      //   - Own registered Red SUV (`已登記`/`個人載具`, OR `出售價值` WITHOUT `註冊費`) -> HARD-ABORT & PROTECT!
+      //   - Unsellable commercial vehicle (`無法`/`不接受`/`過大`/`提供服務`) -> HARD-ABORT & GRAB A SEDAN!
+      //   - Stolen sellable sedan (`出售價值` + `註冊費`) -> `stolenSedanConfirmed = true`!
+      const C_mc = globalThis.__FSM_DRIVING_CORE__;
+      let mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
+        ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
+        : { hasCard: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
+      if (!mapCardRes.hasCard && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        yield* atlasWait(0.55);
+        if (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function") {
+          mapCardRes = C_mc.inspectPayNSprayMapCardOcr(ctx.obs);
+        }
+      }
+      if (mapCardRes.abortOwnCar || mapCardRes.abortUnsellable) {
+        for (let mcA = 0; mcA < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcA++) {
+          let at = 0;
+          while (at < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+            yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+            at += atlasDt(ctx.obs);
+          }
+          yield* atlasWait(0.40);
+        }
+        return {
+          ok: false,
+          reason: mapCardRes.abortOwnCar ? "mapcard_own_registered_car_abort" : "mapcard_unsellable_vehicle_abort",
+          abortVehicle: true,
+          ownCarProtected: mapCardRes.abortOwnCar,
+          unsellableVehicle: mapCardRes.abortUnsellable,
+        };
+      }
+      const stolenSedanConfirmedAtlas = Boolean(mapCardRes.confirmedStolenSedan);
 
       const pbAtlas = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
       const alreadyMarkedAtlas = !c.allowToggleOff && isMapRemoveDestPromptActive(ctx, pbAtlas);
@@ -3106,12 +3195,33 @@
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
             }));
-            if (wpRes && wpRes.ok) {
-              summary.payNSprayMarked = true;
-              causalVehicleLatched = true;
-              waypointFailCooldownSec = 0;
-              if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
-            } else {
+        if (wpRes && wpRes.abortVehicle) {
+          // Pit Stop 90 (#868): Map card proved own registered Red SUV or unsellable vehicle -> exit & walk away 4s!
+          let mcTri = 0;
+          while (mcTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            cycleYielded = true;
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+            mcTri += stepDt(ctx.obs);
+          }
+          let mcWalk = 0;
+          while (mcWalk < 4.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+            cycleYielded = true;
+            yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+            mcWalk += stepDt(ctx.obs);
+          }
+          causalVehicleLatched = false;
+          summary.payNSprayMarked = false;
+          summary.alreadyInVehicle = false;
+          summary.stolen = false;
+          continue;
+        }
+        if (wpRes && wpRes.ok) {
+          summary.payNSprayMarked = true;
+          if (wpRes.stolenSedanConfirmed) summary.stolenSedanConfirmed = true;
+          causalVehicleLatched = true;
+          waypointFailCooldownSec = 0;
+          if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
+        } else {
               // #435 Fix c + Pit Stop 20 (#537) + Pit Stop 81 (#827): 22s retry cooldown + deterministic rail fallback on next retry!
               atlasFailedInVeh = true;
               waypointFailCooldownSec = 22.0;
@@ -3198,6 +3308,35 @@
           }
           if (driveRes && Number(driveRes.survivalInterrupts) > 0) {
             summary.survivalRecoveries += Number(driveRes.survivalInterrupts);
+          }
+
+          if (driveRes && driveRes.reason === "own_car_or_nonsedan_bailout") {
+            // Pit Stop 90 (#865/#867/#868): Instant 0.5s in-seat own-Red-SUV / non-sedan bailout -> △ exit + 4.0s walkaway!
+            let ocTri = 0;
+            while (ocTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+              ocTri += stepDt(ctx.obs);
+            }
+            let ocWait = 0;
+            while (ocWait < 0.45 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+              ocWait += stepDt(ctx.obs);
+            }
+            let ocWalk = 0;
+            while (ocWalk < 4.0 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              cycleYielded = true;
+              yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+              ocWalk += stepDt(ctx.obs);
+            }
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            summary.payNSprayMarked = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            recentPayNSprayArrivalSec = 999;
+            break;
           }
 
           if (driveRes && driveRes.reason === "paynspray_vehicle_rejected") {

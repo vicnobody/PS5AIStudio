@@ -257,8 +257,8 @@
       lockpick: {},
     }, c);
 
-    // Pit Stop 87 (#850 Fix 2 — E87 c06 Box Truck Rear Cargo Door `△ 撬開` Trap!):
-    // Immediately abort if live OCR reports `撬開` / `pry` (box truck rear cargo door loot prompt, NOT a cab door!).
+    // Pit Stop 87 (#850) + Pit Stop 90 (#868 E90 c09 `△ 打開` behind black SUV!):
+    // Immediately abort if live OCR reports `撬開` / `打開` / `pry` / `open trunk` (rear cargo/trunk prompt, NOT a cab door!).
     function hasCargoPryPromptOcr(obs) {
       if (!obs || typeof obs !== "object") return false;
       const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
@@ -266,7 +266,15 @@
         const val = fields[i];
         if (!val) continue;
         const txt = Array.isArray(val) ? val.join(" ") : String(val);
-        if (txt.indexOf("撬開") >= 0 || txt.toLowerCase().indexOf("pry") >= 0) return true;
+        const low = txt.toLowerCase();
+        if (
+          txt.indexOf("撬開") >= 0 ||
+          txt.indexOf("打開") >= 0 ||
+          low.indexOf("pry") >= 0 ||
+          low.indexOf("open trunk") >= 0
+        ) {
+          return true;
+        }
       }
       return false;
     }
