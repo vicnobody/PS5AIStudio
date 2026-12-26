@@ -672,6 +672,7 @@
       const dt = stepDt(obs);
       const p = getLiveParams("evade_police_sf", defaults, c);
       const s1 = String(obs.s1 || obs.s1State || "unknown");
+      if (s1 === "in_water") sawInWaterState = true;
 
       // Higher-priority exits: menu, water (with sinking-car △ bailout -> swim_to_shore_sf), or busted
       if (s1 === "menu" || s1 === "map") {
@@ -1478,6 +1479,7 @@
     let sinceLastClimbSec = 0;
     let climbPulseLeftSec = 0;
     let climbUseSquare = true;
+    let ladderClimbHoldLeftSec = 0;
     let climbsAttempted = 0;
     let committedWallDir = 0;
     let committedWallFollowLeftSec = 0;
@@ -1494,6 +1496,7 @@
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
     let everSawDivePrompt = false;
+    let sawInWaterState = false;
     const foliageNoDiveAbortSec = (c.foliageNoDiveAbortSec !== undefined && Number.isFinite(Number(c.foliageNoDiveAbortSec)))
       ? Math.max(1.0, Number(c.foliageNoDiveAbortSec))
       : 8.0;
@@ -1504,6 +1507,7 @@
       const dt = stepDt(obs);
       const p = getLiveParams("swim_to_shore_sf", defaults, c);
       const s1 = String(obs.s1 || obs.s1State || "unknown");
+      if (s1 === "in_water") sawInWaterState = true;
 
       if (s1 === "menu" || s1 === "map") {
         return {
@@ -1653,9 +1657,41 @@
       sinceLastClimbSec += dt;
       strokeClock += dt;
 
+      // Pit Stop 79 (#821 Epoch 79 c05 hands literally on seawall ladder rungs then dropping back in!):
+      // Right after tapping `□` (`pos:swim_to_shore_climb_square`) near a ladder/wall (`uC < 0.35 || s1 !== "in_water" ||
+      // motion < 1.8 || divePrompt < 0.50`), hold 2.5s pure straight-up ladder climb (`ly = -0.95, lx = 0, rx = 0, buttons = []`,
+      // `pos:swim_to_shore_ladder_climb`) so Jason climbs all the way to the top onto dry land!
+      if (ladderClimbHoldLeftSec > 0) {
+        ladderClimbHoldLeftSec = Math.max(0, ladderClimbHoldLeftSec - dt);
+        yield {
+          lx: 0,
+          ly: -0.95,
+          rx: 0,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: [],
+          stage: "on_foot",
+          tag: "pos:swim_to_shore_ladder_climb",
+        };
+        elapsed += dt;
+        continue;
+      }
+
       // Active K6-clean ledge/ladder climb pulse
       if (climbPulseLeftSec > 0) {
         climbPulseLeftSec -= dt;
+        const diveScNowL = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
+        const lowEgoSpeedLad = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed)) && Number(obs.egoSpeed) < 0.12;
+        const divePromptDropped = everSawDivePrompt && diveScNowL < 0.50;
+        const ladderGrabLikely =
+          (uC < 0.35 && (motion < 1.8 || lowEgoSpeedLad)) ||
+          (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && (motion < 1.8 || lowEgoSpeedLad)) ||
+          divePromptDropped ||
+          (sawInWaterState && s1 !== "in_water");
+        if (climbPulseLeftSec <= 0 && climbUseSquare && ladderGrabLikely) {
+          ladderClimbHoldLeftSec = 2.5;
+        }
         if (climbUseSquare) {
           yield {
             lx: 0,
@@ -1702,6 +1738,17 @@
         climbsAttempted++;
         climbUseSquare = nearSeawallClimbNow ? true : (climbsAttempted % 2 === 1);
         climbPulseLeftSec = Math.max(0, p.climbPulseSec - dt);
+        const diveScTrigL = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
+        const lowEgoSpeedTrig = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed)) && Number(obs.egoSpeed) < 0.12;
+        const divePromptDroppedTrig = everSawDivePrompt && diveScTrigL < 0.50;
+        const ladderGrabTrig =
+          (uC < 0.35 && (motion < 1.8 || lowEgoSpeedTrig)) ||
+          (committedWallFollowLeftSec > 0 && committedTurnLeftSec <= 0 && (motion < 1.8 || lowEgoSpeedTrig)) ||
+          divePromptDroppedTrig ||
+          (sawInWaterState && s1 !== "in_water");
+        if (climbPulseLeftSec <= 0 && climbUseSquare && ladderGrabTrig) {
+          ladderClimbHoldLeftSec = 2.5;
+        }
         if (climbUseSquare) {
           yield {
             lx: 0,

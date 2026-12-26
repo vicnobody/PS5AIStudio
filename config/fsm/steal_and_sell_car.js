@@ -2747,7 +2747,21 @@
                   let bo = 0;
                   while (bo < 1.8 && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
-                    yield { lx: 0.65 * walkSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_backout" };
+                    // Pit Stop 79 (#821 Epoch 79 c03 `wL=0.97` backward pier walk-off!):
+                    // Near any waterfront (`landConf >= 0.30 && (wA>=0.30 || wL>=0.35 || wR>=0.35)`), NEVER walk blind
+                    // backward (`ly=+1.0`) off the pier! Pivot & walk directly along `landBearing` onto dry inland road!
+                    const C_bo = globalThis.__FSM_DRIVING_CORE__;
+                    const geoBo = (C_bo && typeof C_bo.readMinimapGeoShield === "function") ? C_bo.readMinimapGeoShield(ctx.obs) : null;
+                    const nearWaterfrontBo = Boolean(
+                      geoBo && (geoBo.waterAhead >= 0.30 || geoBo.waterLeft >= 0.35 || geoBo.waterRight >= 0.35)
+                    );
+                    if (nearWaterfrontBo) {
+                      const inSign = geoBo.safeSign;
+                      const inLy = geoBo.waterAhead >= 0.32 ? 0.0 : -0.65;
+                      yield { lx: Number((0.85 * inSign).toFixed(2)), ly: inLy, rx: Number((0.42 * inSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_inland_pivot" };
+                    } else {
+                      yield { lx: 0.65 * walkSign, ly: 1.0, rx: 0.45, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_backout" };
+                    }
                     bo += stepDt(ctx.obs);
                   }
                   const hoodW0 = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3

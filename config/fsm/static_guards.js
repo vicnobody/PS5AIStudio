@@ -524,10 +524,21 @@
       return;
     }
 
-    // 2) Side Water Bank Guard (`waterRight >= 0.40 && lx > 0.15` OR `waterLeft >= 0.40 && lx < -0.15`):
-    //    Blocks walking diagonally sideways off a riverfront promenade into the river (e72 c03 t=71s/73.5s)!
+    // 2) Pit Stop 79 (#821 Epoch 79 c03 `pos:steal_fail_backout` backward pier walk-off `ly=+1.00, wL=0.97`):
+    //    Universal Waterfront Back-Step Ban: whenever near water (`wA>=0.30 || wL>=0.35 || wR>=0.35`),
+    //    NEVER allow blind full-backward `ly >= 0.55` off a pier behind the player! Pivot along `landBearing` instead!
     const curLx = Number(action.lx) || 0.0;
     const curLy = Number(action.ly) || 0.0;
+    if (curLy >= 0.55 && (wA >= 0.30 || wL >= 0.35 || wR >= 0.35)) {
+      action.lx = safeSign * 0.85;
+      action.ly = 0.0;
+      action.rx = safeSign * 0.42;
+      action.buttons = [];
+      return;
+    }
+
+    // 3) Side Water Bank Guard (`waterRight >= 0.40 && lx > 0.15` OR `waterLeft >= 0.40 && lx < -0.15`):
+    //    Blocks walking diagonally sideways off a riverfront promenade into the river (e72 c03 t=71s/73.5s)!
     if (wR >= 0.40 && curLx > 0.15) {
       action.lx = -0.65;
       action.ly = wR >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);

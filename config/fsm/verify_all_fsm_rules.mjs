@@ -11300,6 +11300,79 @@ test("Pit Stop 78 (v79-pit78 — 2/2 Highway Overpass Walk-Off Guard): sustained
   assert.ok(curbLx >= 0.45, `open right curb/off-ramp must steer RIGHT (>=0.45), got lx=${curbLx}`);
 });
 
+test("Pit Stop 79 (v80-pit79 — 1/2 Waterfront steal_fail_backout Back-Step Ban): near waterfront (wL=0.97, landBearing=+0.95), NEVER steps backward ly=+1.00 off pier in steal_and_sell_car OR static_guards; pivots inland along landBearing", () => {
+  // (a) Universal static_guards back-step ban on arbitrary `pos:steal_fail_backout` with `wL=0.97`:
+  const hostSg = createHost({ matcher: () => 0.0 });
+  const checkG = hostSg.sandbox.globalThis.checkStaticGuards;
+  const actBack = { lx: -0.65, ly: 1.0, rx: 0.45, ry: 0.0, r2: 0.0, l2: 0.0, buttons: [], stage: "on_foot", tag: "pos:steal_fail_backout" };
+  checkG(makeObs({
+    s1: "on_foot", motion: 2.0,
+    minimapGeo: { waterAhead: 0.05, waterLeft: 0.97, waterRight: 0.0, roadAhead: 0.30, landBearing: 0.95, landConf: 0.90 },
+  }), actBack);
+  assert.equal(actBack.ly, 0.0, `static_guards must block blind ly=+1.0 back-step near wL=0.97 pier, got ly=${actBack.ly}`);
+  assert.equal(actBack.lx, 0.85, `must pivot RIGHT inland along landBearing=+0.95, got lx=${actBack.lx}`);
+
+  // (b) steal_and_sell_car failed steal on riverfront promenade emits `pos:steal_fail_inland_pivot` (ZERO `ly=+1.0` backout!):
+  const hostPierFail = createHost({ matcher: () => 0.0 });
+  hostPierFail.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: false,
+    scanSec: 0.1,
+    approachSec: 0.1,
+    moveToCarMaxSec: 0.1,
+  });
+  let sawInlandPivot = false;
+  let sawBackwardPierWalk = false;
+  for (let i = 0; i < 65; i++) {
+    const step = hostPierFail.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, qteCls: 1, vehFrac: 0.04, lowerCenterVehFrac: 0.05, roadFrac: 0.10,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.80, 0.82, 0.85, 0.85, 0.85, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9:  [0.0, 0.0, 0.05, 0.20, 0.40, 0.60, 0.75, 0.80, 0.85],
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: false, cx: 0, dist: 1, area: 0, isMovingFast: false } },
+      minimapGeo: { waterAhead: 0.05, waterLeft: 0.97, waterRight: 0.0, roadAhead: 0.30, landBearing: 0.95, landConf: 0.90 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.ly >= 0.55) sawBackwardPierWalk = true;
+    if (step.action.tag === "pos:steal_fail_inland_pivot") {
+      sawInlandPivot = true;
+      assert.ok(step.action.lx >= 0.75, `must steer inland RIGHT along landBearing=+0.95, got lx=${step.action.lx}`);
+      break;
+    }
+  }
+  assert.equal(sawBackwardPierWalk, false, "MUST NEVER emit blind backward ly>=0.55 on waterfront promenade!");
+  assert.equal(sawInlandPivot, true, "failed steal near waterfront must fire pos:steal_fail_inland_pivot!");
+});
+
+test("Pit Stop 79 (v80-pit79 — 2/2 Seawall Ladder Climb-Up Hold): right after tapping □ at a seawall ladder (uC<0.35), holds 2.5s pure straight-up ladder climb (ly=-0.95, lx=0, rx=0, buttons=[], pos:swim_to_shore_ladder_climb) with 0 K6 masks", () => {
+  const swimCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.85 : 0.02);
+  const hostLad = createHost({ matcher: swimCv });
+  hostLad.start("swim_to_shore_sf", { maxDurationSec: 10.0 });
+  let sawSq = false;
+  let climbHoldTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    const step = hostLad.tick(makeObs({
+      dt: 0.10, s1: "in_water", motion: 1.0, egoSpeed: 0.05, minimapDiff: 0.3,
+      upperHoodLCR: [0.55, 0.25, 0.55], // facing seawall ladder closely (uC < 0.35)!
+      corridorDepth9: [0.55, 0.50, 0.40, 0.30, 0.25, 0.30, 0.40, 0.50, 0.55],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_climb_square") sawSq = true;
+    if (step.action.tag === "pos:swim_to_shore_ladder_climb") {
+      assert.equal(step.action.ly, -0.95);
+      assert.equal(step.action.lx, 0);
+      assert.equal(step.action.rx, 0);
+      assert.deepEqual(Array.from(step.action.buttons), []);
+      climbHoldTicks++;
+    }
+  }
+  assert.equal(sawSq, true, "facing seawall ladder must tap K6-clean □ first!");
+  assert.ok(climbHoldTicks >= 22, `after □ ladder grab, must hold ~2.5s (~25 ticks) pure straight-up climb, got ${climbHoldTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
