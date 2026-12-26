@@ -14984,6 +14984,160 @@ test("Pit Stop 137 (#1028 v123-pit137 — 2/2 Post-Water-Exit Pause-Map Veto Unt
   assert.equal(rConf.done, false, "confirmed stolen sedan MUST be allowed to open Pause Map cleanly!");
 });
 
+test("Pit Stop 140 (#1037 v124-pit140 — 1/2 E140 c09 Overhead-Canopy Post-Lockpick Seated-Car Probe): after lockpick peak + k3 hotwire under overhead tree canopy (s1 stays 'on_foot', vehFrac=0.001, flow=0.003, mmDiff=0.08), steal_car breaks wait early, runs K6-clean camera level-up (ry=-0.35) + 1.5s pos:seated_vehicle_probe_fwd (r2=0.55, 0 K6 masks, 0 r2+l2) -> rolls forward (mmDiff>=2.0 || flow>=0.025) -> returns ok:true seatedByDriveProbe:true; when truly on foot (zero roll), safely returns steal_not_seated!", () => {
+  // (a) Exact E140 c09 replay: lockpick peak -> post-lockpick k3 hotwire -> s1 stays 'on_foot' under tree canopy ->
+  //     pos:seated_vehicle_probe_fwd (r2=0.55) rolls SUV 2m forward out from canopy -> latches car_stolen immediately!
+  let holdPeakTicks = 0;
+  let probeTicks = 0;
+  let sawCamLevelUp = false;
+  let sawProbeFwd = false;
+  let finalSeated = null;
+  const hostCanopy = createHost({
+    matcher: (_roi, sig) => {
+      if (holdPeakTicks >= 20) return 0.12;
+      if (sig.id === "lockpick_r_ring_v1") return 0.74;
+      if (sig.id === "lockpick_hot_red_v1") return 0.68;
+      return 0;
+    },
+  });
+  hostCanopy.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    lockpick: { timeoutSec: 0.6, holdSec: 0.35, maxRounds: 1 },
+    postLockpickBoardSec: 0.3,
+    postLockpickHotwireSec: 0.4,
+    waitSeatedSec: 4.5,
+  });
+
+  for (let i = 0; i < 600; i++) {
+    const rollingOut = probeTicks >= 3;
+    const step = hostCanopy.tick(makeObs({
+      dt: 0.05,
+      s1: "on_foot", // overhead tree canopy keeps s1='on_foot' even as car begins rolling!
+      vehFrac: holdPeakTicks >= 20 ? 0.001 : 0.28,
+      motion: rollingOut ? 1.8 : 0.24,
+      minimapDiff: rollingOut ? 2.8 : 0.08,
+      flowMagMean: rollingOut ? 0.036 : 0.0035,
+      minimapGpsConf: holdPeakTicks >= 20 ? 0.34 : 0.0,
+      route: { active: holdPeakTicks >= 20, destInMinimap: false },
+      upperHoodLCR: [0.58, 0.58, 0.58],
+      engineRunning: false,
+    }));
+    assert.equal(step.stop, false, `tick ${i}: unexpected stop ${step.stopReason}`);
+    if (step.done) {
+      finalSeated = step;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `tick ${i}: MUST have 0 K6 masked inputs, got ${step.flags.lastMaskedInputs}`);
+    assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0), `tick ${i}: MUST have 0% simultaneous r2+l2`);
+    if (step.action.tag === "lockpick_hold_peak") holdPeakTicks++;
+    if (step.action.tag === "pos:lockpick_relevel_horizon" && step.action.ry <= -0.30) sawCamLevelUp = true;
+    if (step.action.tag === "pos:seated_vehicle_probe_fwd") {
+      sawProbeFwd = true;
+      assert.ok(step.action.r2 >= 0.50 && step.action.l2 === 0, `expected clean r2=0.55 probe, got r2=${step.action.r2} l2=${step.action.l2}`);
+      probeTicks++;
+    }
+  }
+  assert.ok(sawCamLevelUp, "expected K6-clean camera level-up nudge (ry=-0.35) before forward probe");
+  assert.ok(sawProbeFwd, "expected pos:seated_vehicle_probe_fwd (r2=0.55) under overhead canopy");
+  assert.ok(finalSeated && finalSeated.done && finalSeated.result.ok === true, `expected car_stolen via probe, got ${JSON.stringify(finalSeated && finalSeated.result)}`);
+  assert.equal(finalSeated.result.reason, "car_stolen");
+  assert.equal(finalSeated.result.seatedByDriveProbe, true);
+  assert.equal(finalSeated.result.hotwired, true);
+
+  // (b) Truly on foot (r2 produces ZERO roll: mmDiff=0.05, flow=0.004) -> cleanly returns steal_not_seated!
+  let holdPeakOnFoot = 0;
+  let sawProbeOnFoot = false;
+  let finalOnFoot = null;
+  const hostOnFoot = createHost({
+    matcher: (_roi, sig) => {
+      if (holdPeakOnFoot >= 20) return 0.12;
+      if (sig.id === "lockpick_r_ring_v1") return 0.74;
+      if (sig.id === "lockpick_hot_red_v1") return 0.68;
+      return 0;
+    },
+  });
+  hostOnFoot.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    lockpick: { timeoutSec: 0.6, holdSec: 0.35, maxRounds: 1 },
+    postLockpickBoardSec: 0.3,
+    postLockpickHotwireSec: 0.4,
+    waitSeatedSec: 4.5,
+  });
+  for (let i = 0; i < 600; i++) {
+    const step = hostOnFoot.tick(makeObs({
+      dt: 0.05,
+      s1: "on_foot",
+      vehFrac: 0.002,
+      motion: 0.20,
+      minimapDiff: 0.05,
+      flowMagMean: 0.004,
+      upperHoodLCR: [0.60, 0.60, 0.60],
+      engineRunning: false,
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      finalOnFoot = step;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "lockpick_hold_peak") holdPeakOnFoot++;
+    if (step.action.tag === "pos:seated_vehicle_probe_fwd") sawProbeOnFoot = true;
+  }
+  assert.ok(sawProbeOnFoot, "expected probe to test r2 after lockpick peak");
+  assert.ok(finalOnFoot && finalOnFoot.done && finalOnFoot.result.ok === false, "truly on-foot with zero probe roll MUST NOT false-latch");
+  assert.equal(finalOnFoot.result.reason, "steal_not_seated");
+});
+
+test("Pit Stop 140 (#1037 v124-pit140 — 2/2 E140 c09 Swaying-Tree Canopy lock_approach_flank Seated-Car Recovery): even when swaying tree leaves keep motion=0.35 (>0.10), dead-flat minimapDiff=0.12 && flowMagMean=0.013 with route.active+mmGps=0.30 aborts lock_and_approach_target as suspectedInVehicle in ~4.5s -> steal_and_sell_car emits K6-clean ry=-0.35 + r2=0.55 probe -> re-latches pos:corridor_sf_drive!", () => {
+  const hostCanopyWalk = createHost();
+  hostCanopyWalk.start("steal_and_sell_car", {
+    continuous: false,
+    useLockAndApproachSkill: true,
+    autoMarkPayNSpray: false,
+    maxDriveSlices: 1,
+    driveSliceSec: 2.0,
+  });
+  let sawLevelUp = false;
+  let sawFwdProbe = false;
+  let fwdProbeTicks = 0;
+  let sawCorridorDrive = false;
+  for (let i = 0; i < 140; i++) {
+    const rolled = fwdProbeTicks >= 3;
+    const step = hostCanopyWalk.tick(makeObs({
+      dt: 0.10,
+      s1: rolled ? "in_vehicle" : "on_foot",
+      motion: rolled ? 2.4 : 0.35, // swaying tree canopy keeps raw motion > 0.10!
+      minimapDiff: rolled ? 3.1 : 0.12,
+      flowMagMean: rolled ? 0.042 : 0.013,
+      minimapGpsConf: 0.30,
+      route: { active: true, destInMinimap: false },
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.20, parkedCarTarget: { present: true, cx: 0.50, cy: 0.56, area: 0.04, dist: 0.65, isSedanCandidate: true } },
+      vehFrac: 0.03,
+      upperHoodLCR: [0.55, 0.55, 0.55],
+      corridorDepth9: [0.55, 0.62, 0.68, 0.72, 0.75, 0.72, 0.68, 0.62, 0.55],
+      corridorRoad9: [0.3, 0.5, 0.7, 0.8, 0.8, 0.8, 0.7, 0.5, 0.3],
+    }));
+    assert.equal(step.stop, false, `tick ${i}: unexpected stop ${step.stopReason}`);
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `tick ${i}: MUST have 0 K6 masked inputs`);
+    assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0), `tick ${i}: MUST have 0% simultaneous r2+l2`);
+    if (step.action.tag === "pos:lockpick_relevel_horizon" && step.action.ry <= -0.30) sawLevelUp = true;
+    if (step.action.tag === "pos:seated_vehicle_probe_fwd") {
+      sawFwdProbe = true;
+      assert.ok(step.action.r2 >= 0.50 && step.action.l2 === 0);
+      fwdProbeTicks++;
+    }
+    if (sawFwdProbe && step.action.tag === "pos:corridor_sf_drive") sawCorridorDrive = true;
+  }
+  assert.ok(sawLevelUp, "expected K6-clean camera level-up nudge (ry=-0.35) on suspectedInVehicle");
+  assert.ok(sawFwdProbe, "expected pos:seated_vehicle_probe_fwd after >=4.5s swaying-tree zero-displacement walk");
+  assert.ok(sawCorridorDrive, "expected seamless re-latch into pos:corridor_sf_drive immediately after probe roll!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

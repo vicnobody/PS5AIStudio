@@ -1491,7 +1491,22 @@
         } else {
           acquireStuckSec = 0.0;
         }
-        if ((Math.abs(walkLy) >= 0.30 || Math.abs(walkLx) >= 0.40) && acqMotion < 0.10) {
+        // Pit Stop 140 (#1037 v124-pit140): Under swaying tree canopies, raw motion stays 0.19..0.90 while
+        // seated stationary in a car (`minimapDiff < 0.45 && flowMagMean < 0.018` + GPS/egoCar hint)!
+        const hasMmAcq = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const hasFlowAcq = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const seatedHintAcq = Boolean(
+          (obs.route && obs.route.active === true && Number(obs.minimapGpsConf || 0) >= 0.22) ||
+          (obs.traffic && obs.traffic.egoCarVisible === true && Number(obs.traffic.egoCarCoverage || 0) >= 0.22)
+        );
+        const deadFlatAcq = Boolean(
+          acqMotion < 0.10 ||
+          (hasMmAcq && hasFlowAcq && seatedHintAcq && Number(obs.minimapDiff) < 0.45 && Number(obs.flowMagMean) < 0.018)
+        );
+        const realMoveAcq = (hasMmAcq && hasFlowAcq && seatedHintAcq)
+          ? (Number(obs.minimapDiff) >= 1.2 || Number(obs.flowMagMean) >= 0.025)
+          : (acqMotion >= 0.25);
+        if ((Math.abs(walkLy) >= 0.30 || Math.abs(walkLx) >= 0.40) && deadFlatAcq) {
           zeroMotionWalkSec += dt;
           if (zeroMotionWalkSec >= 5.0 && obs.s1 !== "menu") {
             return {
@@ -1502,7 +1517,7 @@
               stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
             };
           }
-        } else if (acqMotion >= 0.25) {
+        } else if (realMoveAcq) {
           zeroMotionWalkSec = 0.0;
         }
         continue;
@@ -1825,11 +1840,24 @@
           frozenApproachSec = 0.0;
         }
 
-        // First-Principles Seated-In-Car Trap Guard: if full walk stick (|ly|>=0.35 || |lx|>=0.40) yields literally
-        // zero motion (<0.10) for >=4.5s continuously, we are almost certainly STILL SEATED IN A CAR (or blocked by
-        // smartphone overlay) where on-foot LY does nothing! Abort well before 30s K2_ZERO_MOTION_STOP so caller
-        // runs a driving R2/L2 probe and re-latches driving cleanly!
-        if ((Math.abs(ctrl.ly) >= 0.35 || Math.abs(ctrl.lx) >= 0.40) && motionNow < 0.10) {
+        // First-Principles Seated-In-Car Trap Guard + Pit Stop 140 (#1037 v124-pit140):
+        // If full walk stick (|ly|>=0.35 || |lx|>=0.40) yields zero displacement (legacy motion < 0.10 OR
+        // swaying-tree overhead canopy `minimapDiff < 0.45 && flowMagMean < 0.018` with vehicle GPS/egoCar hint!)
+        // for >= 4.5s continuously, we are seated in a car where on-foot LY does nothing -> abort into R2 probe!
+        const hasMmApp = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const hasFlowApp = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+        const seatedHintApp = Boolean(
+          (obs.route && obs.route.active === true && Number(obs.minimapGpsConf || 0) >= 0.22) ||
+          (obs.traffic && obs.traffic.egoCarVisible === true && Number(obs.traffic.egoCarCoverage || 0) >= 0.22)
+        );
+        const deadFlatApp = Boolean(
+          motionNow < 0.10 ||
+          (hasMmApp && hasFlowApp && seatedHintApp && Number(obs.minimapDiff) < 0.45 && Number(obs.flowMagMean) < 0.018)
+        );
+        const realMoveApp = (hasMmApp && hasFlowApp && seatedHintApp)
+          ? (Number(obs.minimapDiff) >= 1.2 || Number(obs.flowMagMean) >= 0.025)
+          : (motionNow >= 0.25);
+        if ((Math.abs(ctrl.ly) >= 0.35 || Math.abs(ctrl.lx) >= 0.40) && deadFlatApp) {
           zeroMotionWalkSec += dt;
           if (zeroMotionWalkSec >= 4.5 && obs.s1 !== "menu") {
             return {
@@ -1854,7 +1882,7 @@
               },
             };
           }
-        } else if (motionNow >= 0.25) {
+        } else if (realMoveApp) {
           zeroMotionWalkSec = 0.0;
         }
         continue;

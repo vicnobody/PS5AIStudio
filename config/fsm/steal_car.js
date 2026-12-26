@@ -665,10 +665,41 @@
 
     // Phase 4: steal_wait_seated (cut short to emptyAirWaitSeatedSec when empty-air break-window OR
     // unconfirmed free-roam timeout_no_ring had low motion < 1.5 -> Trial #7 speedup 12s -> ~4s!)
+    // + Pit Stop 140 (#1037 v124-pit140 E140 c09 overhead tree-canopy s1=on_foot stall):
+    // After confirmed lockpick/hotwire/boarding (`hasPostBoardCarEvidence`), if GTA VI keeps an overhead
+    // camera so `s1` stays `"on_foot"` with dead-flat stationary telemetry, emit a crisp K6-clean
+    // `0.22s` horizon level-up (`ry=-0.35`, stage="qte_lockpick") + `1.5s` `pos:seated_vehicle_probe_fwd`
+    // (`r2=0.55`, stage="driving", 0 K6 masks) to roll out from under the canopy and latch driving!
+    const priorHotwired = Boolean(
+      (postLockpickHotwireRes && postLockpickHotwireRes.hotwired) ||
+      (breakWindowHotwireRes && breakWindowHotwireRes.hotwired)
+    );
+    const priorHotwireRes = breakWindowHotwireRes || postLockpickHotwireRes;
+
+    function checkHasPostBoardCarEvidence(obs) {
+      const hasRouteGpsNow = Boolean(
+        obs && obs.route && typeof obs.route === "object" &&
+        obs.route.active === true && Number(obs.minimapGpsConf || 0) >= 0.25
+      );
+      const hasEgoCarCenteredNow = Boolean(
+        obs && obs.traffic && typeof obs.traffic === "object" &&
+        obs.traffic.egoCarVisible === true && Number(obs.traffic.egoCarCoverage || 0) >= 0.22
+      );
+      return Boolean(
+        lockpickConfirmedPeak ||
+        priorHotwired ||
+        (brokeWindow && !breakWindowHotwireSkippedEmptyAir) ||
+        hasRouteGpsNow ||
+        hasEgoCarCenteredNow
+      );
+    }
+
     let seated = checkSeatedNow(ctx.obs);
+    let seatedByDriveProbe = false;
     if (!seated) {
       let waitSec = 0;
       let movingConfirmSec = 0;
+      let deadFlatWaitSec = 0;
       const isIdleFreeRoamMiss = Boolean(
         o.breakWindowOnlyOnRing &&
         !brokeWindow &&
@@ -683,8 +714,9 @@
           seated = true;
           break;
         }
-        const dt = stepDt(ctx.obs);
-        if ((Number(ctx.obs.motion) || 0) >= 0.8 && ctx.obs.s1 !== "on_foot" && ctx.obs.s1 !== "menu") {
+        const obsW = ctx.obs || {};
+        const dt = stepDt(obsW);
+        if ((Number(obsW.motion) || 0) >= 0.8 && obsW.s1 !== "on_foot" && obsW.s1 !== "menu") {
           movingConfirmSec += dt;
           if (movingConfirmSec >= 0.5) {
             seated = true;
@@ -692,6 +724,16 @@
           }
         } else {
           movingConfirmSec = 0;
+        }
+        const hasMmW = obsW.minimapDiff !== undefined && obsW.minimapDiff !== null && Number.isFinite(Number(obsW.minimapDiff));
+        const hasFlowW = obsW.flowMagMean !== undefined && obsW.flowMagMean !== null && Number.isFinite(Number(obsW.flowMagMean));
+        if (hasMmW && hasFlowW && Number(obsW.minimapDiff) < 0.50 && Number(obsW.flowMagMean) < 0.015) {
+          deadFlatWaitSec += dt;
+          if (deadFlatWaitSec >= 1.5 && checkHasPostBoardCarEvidence(obsW)) {
+            break;
+          }
+        } else {
+          deadFlatWaitSec = 0;
         }
         yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
         waitSec += dt;
@@ -701,13 +743,137 @@
         }
       }
       if (!seated) seated = checkSeatedNow(ctx.obs);
-    }
 
-    const priorHotwired = Boolean(
-      (postLockpickHotwireRes && postLockpickHotwireRes.hotwired) ||
-      (breakWindowHotwireRes && breakWindowHotwireRes.hotwired)
-    );
-    const priorHotwireRes = breakWindowHotwireRes || postLockpickHotwireRes;
+      // Phase 4b (Pit Stop 140 #1037 v124-pit140): Overhead-Camera Seated-Car Forward Probe!
+      if (
+        !seated &&
+        !globalShadow &&
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        ctx.obs.s1 !== "in_combat" &&
+        ctx.obs.s1 !== "in_water" &&
+        checkHasPostBoardCarEvidence(ctx.obs)
+      ) {
+        // 1) Crisp 0.22s K6-clean camera level-up nudge (`stage: "qte_lockpick"` allows `rx`/`ry` with 0 K6 masks!)
+        let rlP = 0;
+        while (rlP < 0.22 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+          if (checkSeatedNow(ctx.obs)) {
+            seated = true;
+            break;
+          }
+          yield { lx: 0, ly: 0, rx: 0, ry: -0.35, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+          const rdt = stepDt(ctx.obs);
+          rlP += rdt;
+          if (updateSeatedDebounce(ctx.obs, rdt)) {
+            seated = true;
+            break;
+          }
+        }
+
+        // 2) Crisp 1.5s K6-clean forward throttle probe (`r2: 0.55`, `stage: "driving"`, 0 K6 masks, 0% simultaneous r2+l2)
+        if (!seated && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+          let probeT = 0;
+          let probeMoveSec = 0;
+          while (probeT < 1.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+            const pObs = ctx.obs || {};
+            const pHood = Array.isArray(pObs.upperHoodLCR) && pObs.upperHoodLCR.length >= 3
+              ? pObs.upperHoodLCR
+              : [0.85, 0.85, 0.85];
+            const pLx = Number(pHood[1]) < 0.35 ? (Number(pHood[2]) >= Number(pHood[0]) ? 0.35 : -0.35) : 0;
+            yield {
+              lx: pLx,
+              ly: 0,
+              rx: 0,
+              ry: 0,
+              r2: 0.55,
+              l2: 0,
+              buttons: [],
+              stage: "driving",
+              tag: "pos:seated_vehicle_probe_fwd",
+            };
+            const pdt = stepDt(ctx.obs);
+            probeT += pdt;
+            if (updateSeatedDebounce(ctx.obs, pdt) || checkSeatedNow(ctx.obs)) {
+              seated = true;
+              seatedByDriveProbe = true;
+              break;
+            }
+            const curObs = ctx.obs || {};
+            const hasMmP = curObs.minimapDiff !== undefined && curObs.minimapDiff !== null && Number.isFinite(Number(curObs.minimapDiff));
+            const hasFlowP = curObs.flowMagMean !== undefined && curObs.flowMagMean !== null && Number.isFinite(Number(curObs.flowMagMean));
+            const mmP = hasMmP ? Number(curObs.minimapDiff) : null;
+            const flowP = hasFlowP ? Number(curObs.flowMagMean) : null;
+            const rolledNow = (hasMmP || hasFlowP)
+              ? Boolean((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025))
+              : Boolean((Number(curObs.motion) || 0) >= 0.85);
+            if (rolledNow) {
+              probeMoveSec += pdt;
+              if (probeMoveSec >= 0.25) {
+                seated = true;
+                seatedByDriveProbe = true;
+                break;
+              }
+            } else {
+              probeMoveSec = 0;
+            }
+          }
+
+          // 3) Nose-in fallback: if car is parked directly nose-against-curb/wall (`uC < 0.32`) with active vehicle GPS,
+          //    emit a brief 0.85s K6-clean reverse probe (`l2: 0.65`, `r2: 0`) before giving up!
+          const curHoodRev = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+            ? ctx.obs.upperHoodLCR
+            : [0.85, 0.85, 0.85];
+          const hasRouteRev = Boolean(
+            ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
+            ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.25
+          );
+          if (!seated && hasRouteRev && Number(curHoodRev[1]) < 0.32 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+            let revT = 0;
+            let revMoveSec = 0;
+            const revLx = Number(curHoodRev[2]) >= Number(curHoodRev[0]) ? -0.45 : 0.45;
+            while (revT < 0.85 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+              yield {
+                lx: revLx,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0,
+                l2: 0.65,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:seated_vehicle_probe_rev",
+              };
+              const rdt = stepDt(ctx.obs);
+              revT += rdt;
+              if (updateSeatedDebounce(ctx.obs, rdt) || checkSeatedNow(ctx.obs)) {
+                seated = true;
+                seatedByDriveProbe = true;
+                break;
+              }
+              const rObs = ctx.obs || {};
+              const hasMmR = rObs.minimapDiff !== undefined && rObs.minimapDiff !== null && Number.isFinite(Number(rObs.minimapDiff));
+              const hasFlowR = rObs.flowMagMean !== undefined && rObs.flowMagMean !== null && Number.isFinite(Number(rObs.flowMagMean));
+              const mmR = hasMmR ? Number(rObs.minimapDiff) : null;
+              const flowR = hasFlowR ? Number(rObs.flowMagMean) : null;
+              const revMovedNow = (hasMmR || hasFlowR)
+                ? Boolean((hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) || (hasFlowR && flowR >= 0.025))
+                : Boolean((Number(rObs.motion) || 0) >= 0.65);
+              if (revMovedNow) {
+                revMoveSec += rdt;
+                if (revMoveSec >= 0.25) {
+                  seated = true;
+                  seatedByDriveProbe = true;
+                  break;
+                }
+              } else {
+                revMoveSec = 0;
+              }
+            }
+          }
+        }
+      }
+    }
 
     if (!seated) {
       return {
@@ -733,6 +899,7 @@
       return {
         ok: true,
         reason: hwRes && hwRes.bypassed ? "car_stolen_k3_shadow" : "car_stolen",
+        seatedByDriveProbe: seatedByDriveProbe,
         hotwired: Boolean((hwRes && hwRes.hotwired) || priorHotwired),
         canceledLockpickUI: canceledLockpickUI,
         brokeWindow: brokeWindow,
@@ -744,6 +911,7 @@
     return {
       ok: true,
       reason: "car_stolen",
+      seatedByDriveProbe: seatedByDriveProbe,
       hotwired: priorHotwired,
       canceledLockpickUI: canceledLockpickUI,
       brokeWindow: brokeWindow,

@@ -2740,24 +2740,80 @@
                   onFootNoVehicleSec += Number(lockRes.stats.elapsedSec);
                 }
                 if (lockRes && lockRes.suspectedInVehicle) {
-                  // First-Principles Seated-In-Vehicle Probe: we had zero motion on foot walk stick (e.g. dark garage
-                  // S1="on_foot" while actually seated inside car!). Probe driving R2 then L2 reverse before giving up!
+                  // First-Principles Seated-In-Vehicle Probe + Pit Stop 140 (#1037 v124-pit140):
+                  // Zero displacement on foot walk stick (e.g. dark garage or overhead tree canopy with S1="on_foot"
+                  // while actually seated inside car!). First emit crisp 0.22s K6-clean camera level-up (`ry=-0.35`,
+                  // stage="qte_lockpick"), then 1.5s `pos:seated_vehicle_probe_fwd` (`r2=0.55`, stage="driving",
+                  // 0 K6 masks), then 0.90s reverse probe before giving up!
                   let probeMoved = false;
+                  let rlPr = 0;
+                  while (rlPr < 0.22 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                    if (ctx.obs.s1 === "in_vehicle") {
+                      probeMoved = true;
+                      break;
+                    }
+                    yield { lx: 0, ly: 0, rx: 0, ry: -0.35, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+                    rlPr += stepDt(ctx.obs);
+                  }
                   let pt = 0;
-                  while (pt < 0.85 && ctx.obs.s1 !== "menu") {
-                    yield { lx: -0.65, ly: 0, rx: 0, ry: 0, r2: 0.72, l2: 0, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_fwd" };
-                    pt += stepDt(ctx.obs);
-                    if ((Number(ctx.obs.motion) || 0) >= 0.85 || ctx.obs.s1 === "in_vehicle") {
+                  let fwdMoveSec = 0;
+                  while (!probeMoved && pt < 1.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                    const pHood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                      ? ctx.obs.upperHoodLCR
+                      : [0.85, 0.85, 0.85];
+                    const fwdLx = Number(pHood[1]) < 0.35 ? (Number(pHood[2]) >= Number(pHood[0]) ? 0.35 : -0.35) : 0;
+                    yield { lx: fwdLx, ly: 0, rx: 0, ry: 0, r2: 0.55, l2: 0, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_fwd" };
+                    const pdt = stepDt(ctx.obs);
+                    pt += pdt;
+                    if (ctx.obs.s1 === "in_vehicle") {
+                      probeMoved = true;
+                      break;
+                    }
+                    const hasMmP = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+                    const hasFlowP = ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+                    const mmP = hasMmP ? Number(ctx.obs.minimapDiff) : null;
+                    const flowP = hasFlowP ? Number(ctx.obs.flowMagMean) : null;
+                    if (hasMmP || hasFlowP) {
+                      if ((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025)) {
+                        fwdMoveSec += pdt;
+                        if (fwdMoveSec >= 0.25) {
+                          probeMoved = true;
+                          break;
+                        }
+                      } else {
+                        fwdMoveSec = 0;
+                      }
+                    } else if ((Number(ctx.obs.motion) || 0) >= 0.85) {
                       probeMoved = true;
                       break;
                     }
                   }
                   if (!probeMoved) {
                     pt = 0;
-                    while (pt < 0.90 && ctx.obs.s1 !== "menu") {
+                    let revMoveSec = 0;
+                    while (pt < 0.90 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                       yield { lx: 0.75, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.85, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_rev" };
-                      pt += stepDt(ctx.obs);
-                      if ((Number(ctx.obs.motion) || 0) >= 0.65 || ctx.obs.s1 === "in_vehicle") {
+                      const rdt = stepDt(ctx.obs);
+                      pt += rdt;
+                      if (ctx.obs.s1 === "in_vehicle") {
+                        probeMoved = true;
+                        break;
+                      }
+                      const hasMmR = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+                      const hasFlowR = ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+                      const mmR = hasMmR ? Number(ctx.obs.minimapDiff) : null;
+                      const flowR = hasFlowR ? Number(ctx.obs.flowMagMean) : null;
+                      if (hasMmR || hasFlowR) {
+                        if ((hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) || (hasFlowR && flowR >= 0.025)) {
+                          revMoveSec += rdt;
+                          if (revMoveSec >= 0.25) {
+                            probeMoved = true;
+                            break;
+                          }
+                        } else {
+                          revMoveSec = 0;
+                        }
+                      } else if ((Number(ctx.obs.motion) || 0) >= 0.65) {
                         probeMoved = true;
                         break;
                       }
@@ -3594,7 +3650,7 @@
         const hotwiredThisCycle = Boolean(
           stoleThisCycle &&
           summary.steal &&
-          (summary.steal.hotwired || summary.hotwireCount > 0)
+          (summary.steal.hotwired || summary.steal.seatedByDriveProbe || summary.hotwireCount > 0)
         );
         const liveOvGetaway = getLiveMissionParams();
         const effGetawayCfgSec = (liveOvGetaway && liveOvGetaway.postStealGetawaySec !== undefined && Number.isFinite(Number(liveOvGetaway.postStealGetawaySec)))
