@@ -1240,6 +1240,7 @@
     let bankCutDir = -1;
     let swimWallPinSec = 0;
     let swimMmStuckSec = 0;
+    let swimStillBlockedSec = 0;
     let seawallSweepPhase = Number(globalThis.__SWIM_SEAWALL_SWEEP_PHASE__) || 0;
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
@@ -1387,13 +1388,17 @@
       const pillarCenterSwim = Number(obs.pillarCenterProx) || 0;
       const hasMmDiffSwim = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
       const mmDiffSwim = hasMmDiffSwim ? Number(obs.minimapDiff) : 99.0;
+      // Pit Stop 64 (#754 Epoch 64 c04 barnacle bridge pilings `mmD = 2.26..2.41` during 2★ police minimap flash):
+      // Raise seawall minimapDiff pin ceiling to `< 2.5` for `>= 2.0s` (with gentle decay below 4.0) so bumping
+      // pilings with a flashing minimap reliably enters the 90° parallel camera-turn escape!
       if (hasMmDiffSwim) {
-        if (mmDiffSwim < 2.0) swimMmStuckSec += dt;
-        else if (mmDiffSwim >= 2.2) swimMmStuckSec = 0;
+        if (mmDiffSwim < 2.5) swimMmStuckSec += dt;
+        else if (mmDiffSwim >= 4.0) swimMmStuckSec = 0;
+        else swimMmStuckSec = Math.max(0, swimMmStuckSec - dt * 0.35);
       } else {
         swimMmStuckSec = 0;
       }
-      const mmSeawallPin = hasMmDiffSwim && (swimMmStuckSec + 1e-6) >= 1.5;
+      const mmSeawallPin = hasMmDiffSwim && (swimMmStuckSec + 1e-6) >= 2.0;
       // NOTE: Do NOT use D[4] here — Jason's own swimming head/back dips D[4] to 0.22..0.25 in open water!
       const frontWallClose = (uC < 0.35) || (pillarCenterSwim >= 0.72) || mmSeawallPin;
       sinceLastClimbSec += dt;
@@ -1512,9 +1517,18 @@
       }
       const darkWallPinDetected = (swimWallPinSec + 1e-6) >= 2.0;
       const seawallTriggerNow = frontWallClose || darkWallPinDetected;
-      if (seawallTriggerNow && committedWallFollowLeftSec <= 0) {
+      // Pit Stop 64 (#754 Epoch 64 c04..c06 8.3m bridge piling trap):
+      // Rotate camera 90° parallel along the seawall (`rx = ±0.42` K6-clean for `2.4s`, 0 masked inputs!)
+      // then commit a full `20.0s` straight parallel swim (`ly = -0.90, rx = 0` + `1.2s` `□` ladder-grab pulses).
+      // If front remains continuously blocked for `>= 12.0s` (dead-end corner), flip direction & re-turn 90°!
+      if (committedWallFollowLeftSec > 0 && frontWallClose) {
+        swimStillBlockedSec += dt;
+      } else {
+        swimStillBlockedSec = 0;
+      }
+      const deadEndFlipNow = committedWallFollowLeftSec > 0 && (swimStillBlockedSec + 1e-6) >= 12.0;
+      if ((seawallTriggerNow && committedWallFollowLeftSec <= 0) || deadEndFlipNow) {
         if (committedWallDir !== 0) {
-          // Pit Stop 54: Alternate parallel seawall sweep (right 12s <-> left 18s) if previous sweep hit dead end!
           committedWallDir = -committedWallDir;
           seawallSweepPhase = (seawallSweepPhase + 1) % 2;
         } else if (Math.abs(uR - uL) >= 0.08) {
@@ -1525,10 +1539,11 @@
           seawallSweepPhase = (seawallSweepPhase + 1) % 2;
         }
         globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = seawallSweepPhase;
-        committedWallFollowLeftSec = (committedWallDir > 0) ? 12.0 : Math.max(18.0, p.seawallCommitSec);
-        committedTurnLeftSec = 1.6;
+        committedWallFollowLeftSec = 20.0;
+        committedTurnLeftSec = 2.4;
         swimWallPinSec = 0;
         swimMmStuckSec = 0;
+        swimStillBlockedSec = 0;
       } else if (committedWallFollowLeftSec > 0) {
         committedWallFollowLeftSec = Math.max(0, committedWallFollowLeftSec - dt);
         if (committedTurnLeftSec > 0) committedTurnLeftSec = Math.max(0, committedTurnLeftSec - dt);
@@ -1586,14 +1601,15 @@
         rx = clamp(openBayShoreDir * 0.35, -0.42, 0.42);
         tag = "pos:swim_to_shore_bay_turn";
       } else if (huggingSeawall) {
-        if (frontWallClose || committedTurnLeftSec > 0) {
+        if (committedTurnLeftSec > 0 || frontWallClose) {
           const dirUse = committedWallDir !== 0 ? committedWallDir : -nearWallSide;
           lx = clamp(dirUse * 0.75, -0.85, 0.85);
-          ly = (pillarCenterSwim >= 0.72 || mmSeawallPin) ? -0.55 : -0.95;
-          rx = clamp(dirUse * 0.36, -0.42, 0.42);
+          ly = (committedTurnLeftSec > 0) ? -0.90 : ((pillarCenterSwim >= 0.72 || mmSeawallPin) ? -0.55 : -0.95);
+          rx = clamp(dirUse * 0.42, -0.42, 0.42);
         } else if (committedWallFollowLeftSec > 0) {
-          // Cleared vertical wall -> swim STRAIGHT (no open-water circles!) gently toward shoreline/ladder!
-          lx = (Math.min(uL, uR) < 0.50) ? clamp(nearWallSide * 0.32, -0.85, 0.85) : 0.0;
+          // Pit Stop 64: Camera already rotated 90° parallel -> swim STRAIGHT forward (`ly=-0.90, rx=0.0`) along seawall for 20s!
+          lx = (Math.min(uL, uR) < 0.50) ? clamp(nearWallSide * 0.28, -0.85, 0.85) : 0.0;
+          ly = -0.90;
           rx = 0.0;
         } else if (uC < 0.40) {
           lx = clamp(-nearWallSide * 0.55, -0.85, 0.85);

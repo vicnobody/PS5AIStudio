@@ -211,7 +211,7 @@ public struct V3TrafficTracker: Sendable {
         let safeDepth = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
         let safeRoad = corridorRoad9.count == 9 ? corridorRoad9 : Array(repeating: 0.5, count: 9)
 
-        func buildOpenMask(_ vp9: [Double]) -> [Bool] {
+        func buildOpenMask(_ vp9: [Double], sectorRoadFrac: [Double]?) -> [Bool] {
             var mask = [true, true, true]
             for sec in 0..<3 {
                 let b0 = sec * 3
@@ -220,26 +220,35 @@ public struct V3TrafficTracker: Sendable {
                 var maxPole = 0.0
                 var minDepth = 1.0
                 var roadSum = 0.0
+                var maxRoad = 0.0
                 for b in b0..<b1 {
                     if vp9[b] > maxVeh { maxVeh = vp9[b] }
                     if safePole[b] > maxPole { maxPole = safePole[b] }
                     if safeDepth[b] < minDepth { minDepth = safeDepth[b] }
                     roadSum += safeRoad[b]
+                    if safeRoad[b] > maxRoad { maxRoad = safeRoad[b] }
                 }
-                let meanRoad = roadSum / 3.0
-                mask[sec] = (maxVeh < 0.58) && (maxPole < 0.60) && (minDepth > 0.28) && (meanRoad >= 0.22)
+                let roadOk: Bool
+                if let srf = sectorRoadFrac, srf.count == 3 {
+                    // Stage-5.1: gate drivable road on raw lower-band Road class fraction (>= 0.16)
+                    // so sky/buildings above horizon zeroing corridorRoad9 never false-block open streets!
+                    roadOk = (srf[sec] >= 0.16) || (maxRoad >= 0.20)
+                } else {
+                    roadOk = (roadSum / 3.0) >= 0.22
+                }
+                mask[sec] = (maxVeh < 0.58) && (maxPole < 0.60) && (minDepth > 0.28) && roadOk
             }
             return mask
         }
 
         let emptyVeh9 = Array(repeating: 0.0, count: 9)
         guard let dArr = depthArr, let sArr = semArr else {
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
         }
         let dRank = dArr.shape.count
         let sRank = sArr.shape.count
         guard dRank >= 2, sRank >= 3 else {
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
         }
         let dH = dArr.shape[dRank - 2].intValue
         let dW = dArr.shape[dRank - 1].intValue
@@ -247,7 +256,7 @@ public struct V3TrafficTracker: Sendable {
         let sH = sArr.shape[sRank - 2].intValue
         let sW = sArr.shape[sRank - 1].intValue
         guard dH >= 8, dW >= 18, sC >= 4, sH >= 8, sW >= 18 else {
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
         }
 
         let numClasses = min(8, sC)
@@ -270,40 +279,46 @@ public struct V3TrafficTracker: Sendable {
             let p = dArr.dataPointer.bindMemory(to: Double.self, capacity: dArr.count)
             readDepth = { p[$0] }
         default:
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
         }
 
-        let isVehicleClass: (Int) -> Bool
+        let readSemClass: (Int) -> Int
         switch sArr.dataType {
         case .float16:
             let p = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
-            isVehicleClass = { pxBase in
-                let vehL = p[3 * sSC + pxBase]
-                for c in 0..<numClasses where c != 3 {
-                    if p[c * sSC + pxBase] >= vehL { return false }
+            readSemClass = { pxBase in
+                var bestC = 0
+                var bestV = p[pxBase]
+                for c in 1..<numClasses {
+                    let v = p[c * sSC + pxBase]
+                    if v > bestV { bestV = v; bestC = c }
                 }
-                return true
+                return bestC
             }
         case .float32:
             let p = sArr.dataPointer.bindMemory(to: Float.self, capacity: sArr.count)
-            isVehicleClass = { pxBase in
-                let vehL = p[3 * sSC + pxBase]
-                for c in 0..<numClasses where c != 3 {
-                    if p[c * sSC + pxBase] >= vehL { return false }
+            readSemClass = { pxBase in
+                var bestC = 0
+                var bestV = p[pxBase]
+                for c in 1..<numClasses {
+                    let v = p[c * sSC + pxBase]
+                    if v > bestV { bestV = v; bestC = c }
                 }
-                return true
+                return bestC
             }
         case .double:
             let p = sArr.dataPointer.bindMemory(to: Double.self, capacity: sArr.count)
-            isVehicleClass = { pxBase in
-                let vehL = p[3 * sSC + pxBase]
-                for c in 0..<numClasses where c != 3 {
-                    if p[c * sSC + pxBase] >= vehL { return false }
+            readSemClass = { pxBase in
+                var bestC = 0
+                var bestV = p[pxBase]
+                for c in 1..<numClasses {
+                    let v = p[c * sSC + pxBase]
+                    if v > bestV { bestV = v; bestC = c }
                 }
-                return true
+                return bestC
             }
         default:
-            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9))
+            return (emptyVeh9, false, 0.0, 0.0, 1.0, buildOpenMask(emptyVeh9, sectorRoadFrac: nil))
         }
 
         let y0 = max(0, min(dH - 1, Int(Double(dH) * 0.28)))
@@ -324,8 +339,11 @@ public struct V3TrafficTracker: Sendable {
         var binMinX = Array(repeating: 1.0, count: 9)
         var binMaxX = Array(repeating: 0.0, count: 9)
         var binCount = Array(repeating: 0, count: 9)
+        var sectorRoadHits = [0, 0, 0]
+        var sectorRoadTotal = [0, 0, 0]
 
         for b in 0..<9 {
+            let sec = b / 3
             let bx0 = xMin + (b * spanX) / 9
             let bx1 = max(bx0 + 1, xMin + ((b + 1) * spanX) / 9)
             binVals.removeAll(keepingCapacity: true)
@@ -351,7 +369,14 @@ public struct V3TrafficTracker: Sendable {
                     }
                     if !excluded {
                         let sx = sameDims ? x : min(sW - 1, (x * sW) / dW)
-                        if isVehicleClass(sRow + sx * sSW) {
+                        let cls = readSemClass(sRow + sx * sSW)
+                        if yNorm >= 0.46 {
+                            sectorRoadTotal[sec] += 1
+                            if cls == 2 {
+                                sectorRoadHits[sec] += 1
+                            }
+                        }
+                        if cls == 3 {
                             let raw = readDepth(dRow + x * dSW)
                             let nearness = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
                             binVals.append(nearness)
@@ -370,6 +395,10 @@ public struct V3TrafficTracker: Sendable {
                 let p90Idx = min(binVals.count - 1, (binVals.count * 90) / 100)
                 vehProx9[b] = binVals[p90Idx]
             }
+        }
+
+        let sectorRoadFrac: [Double] = (0..<3).map { s in
+            sectorRoadTotal[s] > 0 ? (Double(sectorRoadHits[s]) / Double(sectorRoadTotal[s])) : 0.0
         }
 
         // Identify closest lead traffic vehicle in forward corridor bins 2...6 (xNorm in ~[0.28..0.72])
@@ -420,7 +449,7 @@ public struct V3TrafficTracker: Sendable {
             leadDist = max(0.0, min(1.0, 1.0 - bestProx))
         }
 
-        return (vehProx9, leadPresent, leadCx, leadWidth, leadDist, buildOpenMask(vehProx9))
+        return (vehProx9, leadPresent, leadCx, leadWidth, leadDist, buildOpenMask(vehProx9, sectorRoadFrac: sectorRoadFrac))
     }
 
     /// Updates causal lead-vehicle closingRate and returns the complete `V3TrafficSnapshot`.
@@ -601,9 +630,10 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
 
         bool isYellowColor = (hsv.x >= 30.0f && hsv.x <= 66.0f && hsv.y >= 0.30f && hsv.z >= 0.36f
                               && (c.r - c.b) >= 0.22f && c.g >= 0.26f);
-        bool leftNeutral = (hsvL.y < 0.26f && hsvL.z < 0.68f);
-        bool rightNeutral = (hsvR.y < 0.26f && hsvR.z < 0.68f);
-        bool isYellowLine = isYellowColor && (leftNeutral || rightNeutral);
+        // Stage-5.1: require neutral asphalt on BOTH flanks (±24px @ 720p) to reject golden canal water & warm building walls
+        bool leftNeutral = (hsvL.y < 0.24f && hsvL.z >= 0.08f && hsvL.z < 0.58f);
+        bool rightNeutral = (hsvR.y < 0.24f && hsvR.z >= 0.08f && hsvR.z < 0.58f);
+        bool isYellowLine = isYellowColor && leftNeutral && rightNeutral;
 
         float minFlankV = min(hsvL.z, hsvR.z);
         bool isWhiteLine = (!isYellowLine) && (hsv.z >= 0.70f && hsv.y <= 0.16f)
@@ -800,7 +830,7 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         let strideY = h >= 540 ? 2 : 1
         let gridW = max(1, (x1 - x0 + strideX - 1) / strideX)
         let gridH = max(1, (y1 - y0 + strideY - 1) / strideY)
-        let flankOffPx = max(4, min(28, Int((Double(w) * 0.015).rounded())))
+        let flankOffPx = max(6, min(30, Int((Double(w) * 0.019).rounded())))
 
         let fmt = CVPixelBufferGetPixelFormatType(pb)
         let isNV12 = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -1077,9 +1107,10 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
 
                 let isYellowColor = (hsv.h >= 30.0 && hsv.h <= 66.0 && hsv.s >= 0.30 && hsv.v >= 0.36
                                      && (c.0 - c.2) >= 0.22 && c.1 >= 0.26)
-                let leftNeutral = (hsvL.s < 0.26 && hsvL.v < 0.68)
-                let rightNeutral = (hsvR.s < 0.26 && hsvR.v < 0.68)
-                let isYellowLine = isYellowColor && (leftNeutral || rightNeutral)
+                // Stage-5.1: require neutral asphalt on BOTH flanks (±24px @ 720p) to reject golden canal water & warm building walls
+                let leftNeutral = (hsvL.s < 0.24 && hsvL.v >= 0.08 && hsvL.v < 0.58)
+                let rightNeutral = (hsvR.s < 0.24 && hsvR.v >= 0.08 && hsvR.v < 0.58)
+                let isYellowLine = isYellowColor && leftNeutral && rightNeutral
 
                 let minFlankV = min(hsvL.v, hsvR.v)
                 let isWhiteLine = !isYellowLine && (hsv.v >= 0.70 && hsv.s <= 0.16)
@@ -1167,23 +1198,27 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         }
 
         // 1. Double-Yellow Centerline Peak (`yellowLineX`, `yellowConf`)
+        // Stage-5.1: require street context (`roadFrac >= 0.08 || totalAsphaltBins >= 8`) & local asphalt/road support >= 0.18
         var bestYB = -1
         var bestYScore = 0.0
         let yTarget = max(10.0, denom * 0.055)
-        for b in 2..<(n - 2) {
-            let smooth = 0.25 * yCnt[b - 1] + 0.50 * yCnt[b] + 0.25 * yCnt[b + 1]
-            if smooth < 2.0 { continue }
-            // Check local asphalt/road support within ±3 bins so roadside signs on sidewalk are suppressed
-            var localRoadSupport = binRoadSeg(b)
-            for db in -3...3 {
-                let nb = max(0, min(n - 1, b + db))
-                if aFrac[nb] > localRoadSupport { localRoadSupport = aFrac[nb] }
-            }
-            let supportWeight = 0.30 + 0.70 * min(1.0, localRoadSupport * 1.8)
-            let score = smooth * supportWeight
-            if score > bestYScore {
-                bestYScore = score
-                bestYB = b
+        let hasStreetForYellow = (roadFrac >= 0.08 || totalAsphaltBins >= 8)
+        if hasStreetForYellow {
+            for b in 2..<(n - 2) {
+                let smooth = 0.25 * yCnt[b - 1] + 0.50 * yCnt[b] + 0.25 * yCnt[b + 1]
+                if smooth < 2.0 { continue }
+                var localRoadSupport = binRoadSeg(b)
+                for db in -3...3 {
+                    let nb = max(0, min(n - 1, b + db))
+                    if aFrac[nb] > localRoadSupport { localRoadSupport = aFrac[nb] }
+                }
+                guard localRoadSupport >= 0.18 else { continue }
+                let supportWeight = min(1.0, localRoadSupport * 1.8)
+                let score = smooth * supportWeight
+                if score > bestYScore {
+                    bestYScore = score
+                    bestYB = b
+                }
             }
         }
 
@@ -1299,10 +1334,12 @@ public final class V3MetalLaneCurbSensor: @unchecked Sendable {
         let laneConf = max(0.0, min(1.0, max(yellowConf, max(whiteBoundConf * 0.85, asphaltConf * (bestBandLen >= 6 ? 0.80 : 0.45)))))
 
         // 4. Sidewalk Intrusion Risk (`onSidewalkRisk`)
+        // Stage-5.1: require street context (`roadFrac >= 0.04 || totalAsphaltBins >= 4`) so sky-tilted cloud cameras never false-trigger!
         let minSidewalkHits = max(18.0, denom * 1.4)
         let centerRoadScore = (safeRoad9[3] + safeRoad9[4] + safeRoad9[5]) / 3.0
+        let hasStreetForSidewalk = (roadFrac >= 0.04 || totalAsphaltBins >= 4)
         var onSidewalkRisk = 0.0
-        if nearSidewalkFlank >= minSidewalkHits {
+        if hasStreetForSidewalk && nearSidewalkFlank >= minSidewalkHits {
             let flankTotal = nearSidewalkFlank + nearAsphaltFlank
             let flankRatio = nearSidewalkFlank / max(1.0, flankTotal)
             let coverageScale = min(1.0, nearSidewalkFlank / (minSidewalkHits * 2.5))

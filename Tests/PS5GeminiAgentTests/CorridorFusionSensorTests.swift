@@ -1451,6 +1451,101 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertEqual((trafficDict["openLaneMask"] as? [Bool]), [true, false, true])
         XCTAssertEqual((routeDict["destInMinimap"] as? Bool), true)
     }
+
+    func testStage51OpenLaneMaskLowerBandRoadUnblocksOpenStreets() throws {
+        // Reproduces Epoch #63's exact bug where corridorRoad9=[0..0] (tall buildings above horizon)
+        // previously false-blocked 99.5% of open street sectors!
+        let h = 144, w = 256
+        let dArr = try MLMultiArray(shape: [1, 1, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+        let sArr = try MLMultiArray(shape: [1, 8, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+        let dPtr = dArr.dataPointer.bindMemory(to: Float16.self, capacity: dArr.count)
+        let sPtr = sArr.dataPointer.bindMemory(to: Float16.self, capacity: sArr.count)
+        for i in 0..<dArr.count { dPtr[i] = Float16(0.15) }
+        for i in 0..<sArr.count { sPtr[i] = Float16(0.0) }
+        let dSH = dArr.strides[2].intValue, dSW = dArr.strides[3].intValue
+        let sSC = sArr.strides[1].intValue, sSH = sArr.strides[2].intValue, sSW = sArr.strides[3].intValue
+
+        // Upper half y < 46%: Buildings/Walls (class 4); Lower road band y >= 46%: Asphalt Road (class 2) across all lanes
+        let roadStartY = Int(Double(h) * 0.46)
+        for y in 0..<h {
+            for x in 0..<w {
+                let cls = (y < roadStartY) ? 4 : 2
+                sPtr[cls * sSC + y * sSH + x * sSW] = Float16(5.0)
+            }
+        }
+        // Lead sedan blocking center sector (y in [34%..48%], x in [43%..57%], nearness = 0.72)
+        for y in Int(Double(h) * 0.34)..<Int(Double(h) * 0.48) {
+            for x in Int(Double(w) * 0.43)..<Int(Double(w) * 0.57) {
+                dPtr[y * dSH + x * dSW] = Float16(0.72)
+                for c in 0..<8 { sPtr[c * sSC + y * sSH + x * sSW] = Float16(0.0) }
+                sPtr[3 * sSC + y * sSH + x * sSW] = Float16(6.0)
+            }
+        }
+
+        let zeroRoad9 = Array(repeating: 0.0, count: 9) // simulates buildings/sky zeroing corridorRoad9!
+        let zeroPoles = Array(repeating: 0.0, count: 9)
+        let openDepth = Array(repeating: 0.85, count: 9)
+        var tracker = V3TrafficTracker()
+        let snap1 = tracker.update(
+            depthArr: dArr, semArr: sArr,
+            poleProx9: zeroPoles, corridorDepth9: openDepth, corridorRoad9: zeroRoad9,
+            nowTs: 1.0
+        )
+        XCTAssertEqual(snap1.openLaneMask, [true, false, true], "Lower-band Road SemSeg must keep left & right lanes open even when corridorRoad9==0, got \(snap1.openLaneMask)")
+
+        // Now turn the right lane (x >= 63%) into a solid building wall (class 4) -> right lane MUST close!
+        for y in roadStartY..<h {
+            for x in Int(Double(w) * 0.63)..<w {
+                sPtr[2 * sSC + y * sSH + x * sSW] = Float16(0.0)
+                sPtr[4 * sSC + y * sSH + x * sSW] = Float16(6.0)
+            }
+        }
+        let snap2 = tracker.update(
+            depthArr: dArr, semArr: sArr,
+            poleProx9: zeroPoles, corridorDepth9: openDepth, corridorRoad9: zeroRoad9,
+            nowTs: 1.1
+        )
+        XCTAssertEqual(snap2.openLaneMask, [true, false, false], "Solid wall on right lane must close right sector, got \(snap2.openLaneMask)")
+    }
+
+    func testStage51YellowDualFlankRejectsCanalWaterAndWarmWall() throws {
+        // Reproduces Epoch #63 c06_t3.6 golden canal water reflection bordering a dark grey bridge pier
+        // AND c05_t39.1 warm peach stucco building wall: MUST yield yellowConf == 0.0!
+        let w = 1280, h = 720
+        let metalSensor = V3MetalLaneCurbSensor(preferMetal: true)
+        let cpuSensor = V3MetalLaneCurbSensor(preferMetal: false)
+
+        let canalPB = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(canalPB, x0: 0, y0: 0, x1: w, y1: h, r: 70, g: 72, b: 74) // grey concrete pier / deck
+        // Wide golden-yellow canal water on left [x: 0..320] abutting grey concrete pier at x=320
+        paintBGRARect(canalPB, x0: 0, y0: Int(Double(h) * 0.40), x1: 320, y1: Int(Double(h) * 0.86), r: 208, g: 174, b: 64)
+        // Warm stucco wall on right [x: 960..1280]
+        paintBGRARect(canalPB, x0: 960, y0: Int(Double(h) * 0.40), x1: w, y1: Int(Double(h) * 0.86), r: 220, g: 176, b: 92)
+
+        let zeroRoad9 = Array(repeating: 0.0, count: 9)
+        let metalCanal = metalSensor.analyze(pixelBuffer: canalPB, corridorRoad9: zeroRoad9, roadCenterX: 0.0, roadFrac: 0.15)
+        let cpuCanal = cpuSensor.analyze(pixelBuffer: canalPB, corridorRoad9: zeroRoad9, roadCenterX: 0.0, roadFrac: 0.15)
+        XCTAssertEqual(metalCanal.yellowConf, 0.0, accuracy: 1e-6, "Golden canal water / warm wall edge must yield 0.0 yellowConf on Metal, got \(metalCanal.yellowConf)")
+        XCTAssertEqual(metalCanal.yellowLineX, -1.0, accuracy: 1e-6)
+        XCTAssertEqual(cpuCanal.yellowConf, 0.0, accuracy: 1e-6, "Golden canal water / warm wall edge must yield 0.0 yellowConf on CPU, got \(cpuCanal.yellowConf)")
+        XCTAssertEqual(cpuCanal.yellowLineX, -1.0, accuracy: 1e-6)
+    }
+
+    func testStage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad() throws {
+        // Reproduces Epoch #63 c01_t55.4 sky-tilted camera looking up at bright white clouds with roadFrac == 0.0:
+        // MUST yield onSidewalkRisk == 0.0!
+        let w = 1280, h = 720
+        let metalSensor = V3MetalLaneCurbSensor(preferMetal: true)
+        let cpuSensor = V3MetalLaneCurbSensor(preferMetal: false)
+
+        let skyPB = try makeMetalBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(skyPB, x0: 0, y0: 0, x1: w, y1: h, r: 214, g: 216, b: 222) // bright clouds / sky
+        let zeroRoad9 = Array(repeating: 0.0, count: 9)
+        let metalSky = metalSensor.analyze(pixelBuffer: skyPB, corridorRoad9: zeroRoad9, roadCenterX: 0.0, roadFrac: 0.0)
+        let cpuSky = cpuSensor.analyze(pixelBuffer: skyPB, corridorRoad9: zeroRoad9, roadCenterX: 0.0, roadFrac: 0.0)
+        XCTAssertEqual(metalSky.onSidewalkRisk, 0.0, accuracy: 1e-6, "Sky-tilted camera with roadFrac==0 must yield 0.0 onSidewalkRisk on Metal, got \(metalSky.onSidewalkRisk)")
+        XCTAssertEqual(cpuSky.onSidewalkRisk, 0.0, accuracy: 1e-6, "Sky-tilted camera with roadFrac==0 must yield 0.0 onSidewalkRisk on CPU, got \(cpuSky.onSidewalkRisk)")
+    }
 }
 
 #if !canImport(XCTest)
@@ -1515,6 +1610,18 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage5MinimalObsJSContextTelemetryJsonlAndHelpFSM() throws {
         try CorridorFusionSensorTests().testStage5MinimalObsJSContextTelemetryJsonlAndHelpFSM()
     }
+
+    @Test func stage51OpenLaneMaskLowerBandRoadUnblocksOpenStreets() throws {
+        try CorridorFusionSensorTests().testStage51OpenLaneMaskLowerBandRoadUnblocksOpenStreets()
+    }
+
+    @Test func stage51YellowDualFlankRejectsCanalWaterAndWarmWall() throws {
+        try CorridorFusionSensorTests().testStage51YellowDualFlankRejectsCanalWaterAndWarmWall()
+    }
+
+    @Test func stage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad() throws {
+        try CorridorFusionSensorTests().testStage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -1564,6 +1671,15 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage5MinimalObsJSContextTelemetryJsonlAndHelpFSM", {
             try CorridorFusionSensorTests().testStage5MinimalObsJSContextTelemetryJsonlAndHelpFSM()
+        }),
+        ("CorridorFusionSensorTests.testStage51OpenLaneMaskLowerBandRoadUnblocksOpenStreets", {
+            try CorridorFusionSensorTests().testStage51OpenLaneMaskLowerBandRoadUnblocksOpenStreets()
+        }),
+        ("CorridorFusionSensorTests.testStage51YellowDualFlankRejectsCanalWaterAndWarmWall", {
+            try CorridorFusionSensorTests().testStage51YellowDualFlankRejectsCanalWaterAndWarmWall()
+        }),
+        ("CorridorFusionSensorTests.testStage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad", {
+            try CorridorFusionSensorTests().testStage51SidewalkRiskRejectsSkyTiltedCameraWithZeroRoad()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

@@ -1074,8 +1074,14 @@
     }
 
     // 2) obs.traffic: leadCar ACC speed-matching, smooth openLaneMask overtake (±0.32), close-range coast/brake
+    //    Pit Stop 62 (#744 Epoch 62 c05/c06 parking garage): Gate ACC/close-range/overtake strictly to IN-LANE
+    //    lead vehicles (`|leadCar.cx| <= 0.38`) so side-parked cars (`|cx| = 0.55..0.70`) NEVER cut throttle or
+    //    trigger false brakes (`vehProx9` bin repulsion handles side clearance cleanly!).
     const leadCar = (traffic && traffic.leadCar && typeof traffic.leadCar === "object") ? traffic.leadCar : null;
-    if (leadCar && leadCar.present === true) {
+    const leadCx = (leadCar && leadCar.cx !== undefined && leadCar.cx !== null && Number.isFinite(Number(leadCar.cx)))
+      ? Number(leadCar.cx)
+      : 0.0;
+    if (leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.38) {
       const dist = clamp(Number(leadCar.dist !== undefined ? leadCar.dist : 1.0), 0.0, 1.0);
       const closing = Number(leadCar.closingRate) || 0.0;
       const mask = Array.isArray(traffic.openLaneMask) && traffic.openLaneMask.length >= 3

@@ -10131,6 +10131,124 @@ test("v62-stage5 (#735 Epoch 60 c06 276ft corner pole fix): evade_police_drive t
   assert.ok(rHot.action.r2 <= 0.48 + 1e-6 && rHot.action.r2 >= 0.45, `evade_police_drive must pre-taper to r2<=0.48 (anti-bust >=0.45) on tA=1.0, fSt=-1.0, ego=0.43, got r2=${rHot.action.r2}`);
 });
 
+test("Pit Stop 62 (#744 v63-pit62 Stage-5 leadCar in-lane filter): Side-parked cars (|cx|>0.38, e.g. cx=0.60, dist=0.16) NEVER trigger false ACC throttle cuts or close-range braking, while true in-lane leadCar (|cx|<=0.38) still brakes/ACC-matches cleanly", () => {
+  const hostSide = createHost({ matcher: () => 0.0 });
+  hostSide.start("opt_a_toggle_shield", { durationSec: 6.0, engineRunning: true, causalVehicleLatch: true });
+  const obsSideParked = makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.30,
+    motion: 5.5,
+    upperHoodLCR: [0.85, 0.88, 0.72],
+    corridorDepth9: [0.85, 0.86, 0.88, 0.88, 0.88, 0.88, 0.82, 0.72, 0.65],
+    corridorRoad9:  [0.70, 0.78, 0.82, 0.85, 0.85, 0.85, 0.75, 0.55, 0.35],
+    traffic: {
+      vehProx9: [0, 0, 0, 0, 0, 0, 0.40, 0.75, 0.82],
+      leadCar: { present: true, cx: 0.60, width: 0.24, dist: 0.16, closingRate: 0.25 },
+      openLaneMask: [false, true, false],
+    },
+  });
+  const rSide = hostSide.tick(obsSideParked);
+  assert.equal(rSide.flags.lastMaskedInputs.length, 0);
+  assert.equal(rSide.action.l2, 0.0, `side-parked car at cx=0.60 (>0.38) must NEVER trigger false close-range brake, got l2=${rSide.action.l2}`);
+  assert.ok(rSide.action.r2 >= 0.45, `side-parked car at cx=0.60 (>0.38) must preserve open cruise throttle (r2>=0.45), got r2=${rSide.action.r2}`);
+
+  // Confirm true dead-ahead in-lane leadCar (`cx=0.15 <= 0.38, dist=0.16`) STILL brakes cleanly!
+  const rInLane = hostSide.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.30, motion: 5.5,
+    upperHoodLCR: [0.85, 0.72, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.72, 0.72, 0.72, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.70, 0.78, 0.82, 0.85, 0.85, 0.85, 0.82, 0.78, 0.70],
+    traffic: {
+      vehProx9: [0, 0, 0, 0.45, 0.85, 0.45, 0, 0, 0],
+      leadCar: { present: true, cx: 0.15, width: 0.28, dist: 0.16, closingRate: 0.22 },
+      openLaneMask: [false, false, false],
+    },
+  }));
+  assert.equal(rInLane.action.r2, 0.0);
+  assert.ok(rInLane.action.l2 >= 0.22, `in-lane leadCar at cx=0.15 (<=0.38) must brake cleanly, got l2=${rInLane.action.l2}`);
+});
+
+test("Pit Stop 63 (#750 Epoch 63 c05 Sprunk box truck 35s gps=0 drive): When pre-drive set_paynspray_waypoint is skipped (e.g. brief s1=on_foot flicker on tall box truck), Slice #1 caps to 8.0s instead of 20s and immediately opens Pay 'n' Spray Map once s1 settles to in_vehicle", () => {
+  const hostSprunk = createHost({ matcher: () => 0.0 });
+  hostSprunk.start("steal_and_sell_car", {
+    continuous: false,
+    assumeAtDoor: true,
+    autoMarkPayNSpray: true,
+    useMenuVisualAtlas: false,
+    driveSliceSec: 20.0,
+    postStealGetawaySec: 0.4,
+    steal: { skipWake: true, holdTriSec: 0.1, holdTriSettleSec: 0.1, breakWindowOnlyOnRing: true },
+  });
+  let mapOpenedTick = -1;
+  let firstDriveTick = -1;
+  for (let i = 0; i < 130; i++) {
+    // Tick 0: on_foot at door -> ticks 1..2: seated in_vehicle -> ticks 3..9: box-truck camera flickers s1=on_foot across end of getaway -> ticks 10+: in_vehicle!
+    const s1Now = (i === 0 || (i >= 3 && i <= 9)) ? "on_foot" : "in_vehicle";
+    const step = hostSprunk.tick(makeObs({
+      dt: 0.10,
+      s1: s1Now,
+      engineRunning: i >= 1,
+      egoSpeed: 0.20,
+      motion: 4.5,
+      minimapGpsConf: 0.0,
+      vehFrac: 0.35,
+      lowerCenterVehFrac: 0.45,
+      upperHoodLCR: [0.82, 0.85, 0.82],
+      corridorDepth9: [0.80, 0.82, 0.85, 0.85, 0.85, 0.85, 0.85, 0.82, 0.80],
+      corridorRoad9:  [0.50, 0.65, 0.75, 0.82, 0.85, 0.82, 0.75, 0.65, 0.50],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (firstDriveTick < 0 && step.action.tag === "pos:corridor_sf_drive") firstDriveTick = i;
+    if (String(step.action.tag || "").indexOf("set_paynspray_waypoint") >= 0 || String(step.action.tag || "").indexOf("pre_map_speed_brake") >= 0) {
+      mapOpenedTick = i;
+      break;
+    }
+  }
+  assert.ok(firstDriveTick >= 0, "must enter Slice #1 corridor_sf_drive when getaway ends on s1=on_foot flicker");
+  assert.ok(mapOpenedTick > firstDriveTick && (mapOpenedTick - firstDriveTick) <= 88, `Slice #1 without GPS must cap to ~8.0s and open Pay 'n' Spray Map promptly, got deltaTicks=${mapOpenedTick - firstDriveTick}`);
+});
+
+test("Pit Stop 64 (#754 Epoch 64 c04 barnacle bridge piling trap): minimapDiff=2.3 (<2.5) for >=2.0s triggers K6-clean 90° camera-turn (|rx|=0.42 for 2.4s) then commits straight parallel swim (ly=-0.90, rx=0.0) for 20s with 1.2s square ladder-grab pulses", () => {
+  const swimCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.88 : 0.03);
+  const hostPiling = createHost({ matcher: swimCv });
+  hostPiling.start("swim_to_shore_sf", { maxDurationSec: 22.0 });
+  let cameraTurnTicks = 0;
+  let straightParallelTicks = 0;
+  let squareGrabs = 0;
+  let prevSq = false;
+  for (let i = 0; i < 180; i++) {
+    // Ticks 0..24: bumping piling (`minimapDiff=2.30 < 2.5` for 2.5s) -> triggers 90° camera turn!
+    // Ticks 25..179: camera rotated parallel into open canal alongside seawall (`minimapDiff=6.0`, `uC=0.68`, `uR=0.58`) -> MUST hold straight parallel swim (`ly=-0.90, rx=0.0`) with periodic square taps!
+    const pinnedNow = i < 25;
+    const step = hostPiling.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 3.2,
+      egoSpeed: 0.18,
+      minimapDiff: pinnedNow ? 2.30 : 6.0,
+      pillarCenterProx: pinnedNow ? 0.40 : 0.20,
+      upperHoodLCR: [0.65, 0.68, 0.58],
+      corridorDepth9: [0.65, 0.66, 0.67, 0.68, 0.68, 0.66, 0.62, 0.58, 0.56],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `Pit 64 piling tick ${i} must have 0 K6 masks!`);
+    const isSq = step.action.tag === "pos:swim_to_shore_climb_square";
+    if (isSq && !prevSq) squareGrabs++;
+    prevSq = isSq;
+    if (step.action.tag === "pos:swim_to_shore_wall_follow") {
+      if (Math.abs(step.action.rx) >= 0.40) cameraTurnTicks++;
+      if (i >= 55 && step.action.rx === 0.0 && Math.abs(step.action.ly - (-0.90)) < 1e-6) straightParallelTicks++;
+    }
+  }
+  assert.ok(cameraTurnTicks >= 16, `must execute ~2.4s K6-clean 90° camera rotation (|rx|=0.42), got ${cameraTurnTicks} ticks`);
+  assert.ok(straightParallelTicks >= 80, `after 90° camera turn, must commit straight parallel swim (ly=-0.90, rx=0) along seawall instead of turning back into concrete, got ${straightParallelTicks} ticks`);
+  assert.ok(squareGrabs >= 10, `must pulse K6-clean square every ~1.2s during 20s parallel seawall swim, got ${squareGrabs}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

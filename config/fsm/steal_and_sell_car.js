@@ -2887,6 +2887,19 @@
           const liveDriveSliceSec = (liveOvSlice && liveOvSlice.driveSliceSec !== undefined && Number.isFinite(Number(liveOvSlice.driveSliceSec)))
             ? Math.min(Math.max(Number(liveOvSlice.driveSliceSec), 1.0), 25.0)
             : sliceSec;
+          // Pit Stop 63 (#750 Epoch 63 c05 Sprunk box truck 35s gps=0 drive):
+          // If pre-drive set_paynspray_waypoint was skipped due to a brief post-steal s1="on_foot" box-truck camera flicker
+          // (or 1★ wanted), cap Slice #1 to 8.0s so we lock Pay 'n' Spray GPS 20s earlier once s1 settles to in_vehicle!
+          const needFastGpsSlice = Boolean(
+            slice === 1 &&
+            wantAutoMark &&
+            !globalShadow &&
+            !summary.payNSprayMarked &&
+            waypointFailCooldownSec <= 0 &&
+            !hasActiveGpsRoute(ctx.obs, o.gpsAlreadyActiveConf) &&
+            !(c.drive && c.drive.durationSec !== undefined)
+          );
+          const effSliceDurationSec = needFastGpsSlice ? Math.min(liveDriveSliceSec, 8.0) : liveDriveSliceSec;
           const liveExitOnFootSec = (liveOvSlice && liveOvSlice.driveExitOnFootSec !== undefined && Number.isFinite(Number(liveOvSlice.driveExitOnFootSec)))
             ? Math.max(0.2, Number(liveOvSlice.driveExitOnFootSec))
             : o.driveExitOnFootSec;
@@ -2904,7 +2917,7 @@
               hadActiveGps: summary.payNSprayMarked,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
             }, passToggleCfg, c.drive || {}, {
-              durationSec: liveDriveSliceSec,
+              durationSec: effSliceDurationSec,
               exitOnStateChange: true,
               exitOnK3: true,
             })
@@ -3035,6 +3048,7 @@
           }
           const needNoGpsRelock = Boolean(
             justClearedWantedNoGps ||
+            (!summary.payNSprayMarked && waypointAttemptsInVeh === 0) ||
             noGpsSlicesInVeh >= 2 ||
             ((driveRes && (driveRes.sliceMovedPhysically || vehicleConfirmedDriven)) && sinceLastWaypointSec >= 35.0)
           );
@@ -3044,7 +3058,7 @@
             !wantedMidDrive &&
             driveRes &&
             driveRes.reason === "slice_complete" &&
-            Number(driveRes.elapsed) >= 8.0 &&
+            Number(driveRes.elapsed) >= 7.5 &&
             needNoGpsRelock &&
             curGpsRatio < 0.25 &&
             !prevSliceHadStrongGps &&
