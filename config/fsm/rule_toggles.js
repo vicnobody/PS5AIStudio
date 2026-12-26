@@ -1770,13 +1770,26 @@
     const roadAhead = clamp(Number(g.roadAhead) || 0.0, 0.0, 1.0);
     const landBearing = clamp(Number(g.landBearing) || 0.0, -1.0, 1.0);
     const cliffActive = waterAhead >= 0.32;
-    const safeTurn = Math.abs(landBearing) >= 0.15
+    // Pit Stop 123 (#989 v116-pit123 E123 c01): Cross-check body-arrow-relative `landBearing` against
+    // 100% camera-relative `corridorRoad9` (`[0..3]` LEFT vs `[5..8]` RIGHT) on dry ground!
+    let roadDrySign = 0;
+    const r9Geo = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+    if (r9Geo && obs.s1 !== "in_water") {
+      const rLeftAvg = ((Number(r9Geo[0]) || 0) + (Number(r9Geo[1]) || 0) + (Number(r9Geo[2]) || 0) + (Number(r9Geo[3]) || 0)) * 0.25;
+      const rRightAvg = ((Number(r9Geo[5]) || 0) + (Number(r9Geo[6]) || 0) + (Number(r9Geo[7]) || 0) + (Number(r9Geo[8]) || 0)) * 0.25;
+      if ((rRightAvg - rLeftAvg) >= 0.25 && rRightAvg >= 0.30) roadDrySign = 1.0;
+      else if ((rLeftAvg - rRightAvg) >= 0.25 && rLeftAvg >= 0.30) roadDrySign = -1.0;
+    }
+    const rawSafeTurn = Math.abs(landBearing) >= 0.15
       ? landBearing
       : (waterRight >= waterLeft ? -0.82 : 0.82);
-    const safeSign = safeTurn >= 0 ? 1.0 : -1.0;
+    const rawSafeSign = rawSafeTurn >= 0 ? 1.0 : -1.0;
+    const roadVetoedMinimap = Boolean(roadDrySign !== 0 && roadDrySign !== rawSafeSign);
+    const safeSign = roadDrySign !== 0 ? roadDrySign : rawSafeSign;
+    const safeTurn = roadVetoedMinimap ? (safeSign * Math.max(0.85, Math.abs(rawSafeTurn))) : rawSafeTurn;
     // Pit Stop 70 + Pit Stop 72 (#798): Zero-Forward-On-Cliff Water Shield!
-    //   - `waterAhead >= 0.50`: actively step BACKWARD (`ly = +0.50`) + pivot along `landBearing`!
-    //   - `0.32 <= waterAhead < 0.50`: pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
+    //   - `waterAhead >= 0.50`: actively step BACKWARD (`ly = +0.50`) + pivot along `safeSign`!
+    //   - `0.32 <= waterAhead < 0.50`: pivot strictly IN PLACE (`ly = 0.0`) along `safeSign`!
     const cliffLy = waterAhead >= 0.50 ? 0.50 : (waterAhead >= 0.32 ? 0.0 : -0.45);
     const cliffLx = waterAhead >= 0.32 ? clamp(safeSign * 0.85, -0.85, 0.85) : clamp(safeTurn * 0.90, -0.85, 0.85);
     const cliffRx = clamp(safeSign * 0.42, -0.42, 0.42);
@@ -1791,6 +1804,8 @@
       hardCliff: waterAhead >= 0.32,
       safeTurn: clamp(safeTurn, -1.0, 1.0),
       safeSign: safeSign,
+      roadDrySign: roadDrySign,
+      roadVetoedMinimap: roadVetoedMinimap,
       cliffLx: cliffLx,
       cliffLy: cliffLy,
       cliffRx: cliffRx,

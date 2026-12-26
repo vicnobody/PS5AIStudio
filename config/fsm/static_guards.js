@@ -89,6 +89,12 @@
     k6BlockedTicks: 0,
     k6LastStage: "none",
     k6LastMasked: [],
+    waterCliffSec: 0,
+    waterCliffStartWA: 0,
+    waterCliffFlipSign: 0,
+    waterCliffFlipHoldSec: 0,
+    waterCliffLatchSec: 0,
+    waterCliffLastSign: 0,
   };
 
   function resetStaticGuards() {
@@ -102,6 +108,12 @@
     st.k6BlockedTicks = 0;
     st.k6LastStage = "none";
     st.k6LastMasked = [];
+    st.waterCliffSec = 0;
+    st.waterCliffStartWA = 0;
+    st.waterCliffFlipSign = 0;
+    st.waterCliffFlipHoldSec = 0;
+    st.waterCliffLatchSec = 0;
+    st.waterCliffLastSign = 0;
   }
 
   function clamp(v, lo, hi) {
@@ -508,14 +520,36 @@
     return res;
   }
 
-  // Pit Stop 72 (#798 Epoch 72 c03 riverfront promenade plunge):
+  // Pit Stop 72 (#798 Epoch 72 c03) + Pit Stop 123 (#989 v116-pit123 E123 c01 t=13.5..19.5s seawall plunge!):
   // UNIVERSAL Single-Point On-Foot Water-Cliff Interceptor running inside checkStaticGuards on EVERY on_foot tick!
-  // Protects ALL skills (lock_and_approach, steal_and_sell_car, evade_police_sprint, relevel_horizon_jog, etc.)
-  // without per-tag opt-ins, strictly preserving K6 on_foot limits (lx in [-0.85,0.85], ly in [0,+0.50], rx in [-0.42,0.42], buttons=[]).
+  // Protects ALL skills (lock_and_approach, steal_and_sell_car, evade_police_sprint, relevel_horizon_jog,
+  // phantom_steal_road_escape, etc.), strictly preserving K6 on_foot limits (lx in [-0.85,0.85], ly in [0,+0.50],
+  // rx in [-0.42,0.42], buttons=[]).
+  // Pit Stop 123 First-Principles Upgrades:
+  //   1) Camera-Space `corridorRoad9` Cross-Modal Sign Veto: Swift `minimapGeo` scans relative to body chevron
+  //      `refArrowAll`, which rotates -90°..-120° on foot and can invert `wL/wR/landBearing` vs camera-relative
+  //      `(lx, ly)`. When camera-space `corridorRoad9` clearly shows dry asphalt on one side (`diff >= 0.25 && >= 0.30`),
+  //      ALWAYS steer toward the dry camera-space road side instead of marching sideways into the canal!
+  //   2) Closed-Loop Water-Cliff Divergence Flip: even on grass/brick seawalls with zero road pixels, if holding
+  //      `safeSign` for `>= 0.8..1.0s` fails to drop `waterAhead` (`wA >= startWA - 0.05 && wA >= 0.40`, or `wA >= 0.65`),
+  //      automatically flip `safeSign = -safeSign` for `2.2s`!
+  //   3) `0.45s` Water-Cliff Hysteresis Latch: prevents 1-frame `wA` dropout glitches (like E123 c01 t=15.39s) from
+  //      slipping a forward jog (`ly < 0`) or sprint (`cross`) off a waterfront promenade!
   function applyUniversalOnFootWaterCliffGuard(obs, action, stage) {
-    if (stage !== "on_foot" || !action || typeof action !== "object" || action.allowUnmaskedNegSample === true) return;
+    const dt = (obs && Number(obs.dt) > 0) ? Number(obs.dt) : (1 / 60);
+    if (stage !== "on_foot" || !action || typeof action !== "object" || action.allowUnmaskedNegSample === true) {
+      st.waterCliffSec = 0;
+      st.waterCliffFlipHoldSec = 0;
+      st.waterCliffLatchSec = 0;
+      return;
+    }
     const s1 = String((obs && (obs.s1 || obs.s1State)) || "unknown");
-    if (s1 === "in_water" || s1 === "menu" || s1 === "map") return;
+    if (s1 === "in_water" || s1 === "menu" || s1 === "map") {
+      st.waterCliffSec = 0;
+      st.waterCliffFlipHoldSec = 0;
+      st.waterCliffLatchSec = 0;
+      return;
+    }
     const rawTag = action.tag ? String(action.tag).toLowerCase() : "";
     if (rawTag.indexOf("swim_to_shore") >= 0) return;
     const g = obs && obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
@@ -525,15 +559,49 @@
     const wA = Number(g.waterAhead) || 0.0;
     const wL = Number(g.waterLeft) || 0.0;
     const wR = Number(g.waterRight) || 0.0;
+    const rA = Number(g.roadAhead) || 0.0;
     const lB = Number.isFinite(Number(g.landBearing)) ? Number(g.landBearing) : 0.0;
-    const safeSign = Math.abs(lB) >= 0.15 ? (lB >= 0 ? 1.0 : -1.0) : (wR >= wL ? -1.0 : 1.0);
+    const rawSafeSign = Math.abs(lB) >= 0.15 ? (lB >= 0 ? 1.0 : -1.0) : (wR >= wL ? -1.0 : 1.0);
 
-    // 1) Forward Water Cliff (`waterAhead >= 0.32`) OR Curved Bayfront Seawall (`max(wL,wR) >= 0.70 && wA >= 0.18`):
-    //    NEVER emit `ly < 0`! (Pit Stop 80 #824 E80 c06 t=54.9s `relevel_horizon_jog` at `wL=1.00, wA=0.267`!)
-    //    `waterAhead >= 0.50` -> actively step BACKWARD (`ly = +0.50`) + pivot along `landBearing`!
-    //    `0.32 <= wA < 0.50` or curved seawall -> pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
+    // Camera-Space `corridorRoad9` Cross-Modal Sign Veto (immune to body-arrow rotation / ±120° chevron alias)
+    let roadDrySign = 0;
+    const r9g = Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+    if (r9g) {
+      const rLeftAvg = ((Number(r9g[0]) || 0) + (Number(r9g[1]) || 0) + (Number(r9g[2]) || 0) + (Number(r9g[3]) || 0)) * 0.25;
+      const rRightAvg = ((Number(r9g[5]) || 0) + (Number(r9g[6]) || 0) + (Number(r9g[7]) || 0) + (Number(r9g[8]) || 0)) * 0.25;
+      if ((rRightAvg - rLeftAvg) >= 0.25 && rRightAvg >= 0.30) roadDrySign = 1.0;
+      else if ((rLeftAvg - rRightAvg) >= 0.25 && rLeftAvg >= 0.30) roadDrySign = -1.0;
+    }
+    let safeSign = roadDrySign !== 0 ? roadDrySign : rawSafeSign;
+
+    // 1) Forward Water Cliff (`waterAhead >= 0.32` — strictly covering `landConf >= 0.70 && waterAhead >= 0.35`)
+    //    OR Curved Bayfront Seawall (`max(wL,wR) >= 0.70 && wA >= 0.18`):
+    //    NEVER emit `ly < 0` and ALWAYS strip `buttons` (including `cross`)!
+    //    `waterAhead >= 0.50` -> actively step BACKWARD (`ly = +0.50`) + pivot along `safeSign`!
+    //    `0.32 <= wA < 0.50` or curved seawall -> pivot strictly IN PLACE (`ly = 0.0`) along `safeSign`!
     const onWaterfrontPromenade = Math.max(wL, wR) >= 0.70;
     if (wA >= 0.32 || (onWaterfrontPromenade && wA >= 0.18)) {
+      if (roadDrySign !== 0) {
+        st.waterCliffFlipHoldSec = 0;
+        st.waterCliffSec = 0;
+      } else if (st.waterCliffFlipHoldSec > 0) {
+        st.waterCliffFlipHoldSec = Math.max(0, st.waterCliffFlipHoldSec - dt);
+        if (st.waterCliffFlipSign !== 0) safeSign = st.waterCliffFlipSign;
+      } else if (wA >= 0.35) {
+        if (st.waterCliffSec <= 0) st.waterCliffStartWA = wA;
+        st.waterCliffSec += dt;
+        const divergingCloser = (st.waterCliffSec + 1e-6 >= 0.8 && wA >= st.waterCliffStartWA + 0.06 && wA >= 0.45);
+        const stalledOnCliff = (st.waterCliffSec + 1e-6 >= 3.0 && wA >= st.waterCliffStartWA - 0.03 && wA >= 0.55);
+        if (divergingCloser || stalledOnCliff) {
+          st.waterCliffFlipSign = -safeSign;
+          st.waterCliffFlipHoldSec = 2.2;
+          st.waterCliffSec = 0;
+          st.waterCliffStartWA = wA;
+          safeSign = st.waterCliffFlipSign;
+        }
+      }
+      st.waterCliffLatchSec = 0.45;
+      st.waterCliffLastSign = safeSign;
       action.lx = safeSign * 0.85;
       action.ly = wA >= 0.50 ? 0.50 : Math.max(0.0, Number(action.ly) || 0.0);
       action.rx = safeSign * 0.42;
@@ -541,9 +609,29 @@
       return;
     }
 
+    if (wA < 0.20) {
+      st.waterCliffSec = 0;
+      if (wA < 0.15) st.waterCliffFlipHoldSec = 0;
+    }
+    if (st.waterCliffLatchSec > 0) {
+      st.waterCliffLatchSec = Math.max(0, st.waterCliffLatchSec - dt);
+      // Only hold across transient low-confidence minimapGeo dropouts (like E123 c01 t=15.39s: wA=0.00, wR=0.80, lC=0.46);
+      // clear immediately on clean high-confidence promenade readings (`landConf >= 0.65`) so normal Branch 3 runs cleanly!
+      if (landConf >= 0.65) {
+        st.waterCliffLatchSec = 0;
+      } else if (onWaterfrontPromenade || wA >= 0.10) {
+        const holdSign = roadDrySign !== 0 ? roadDrySign : (st.waterCliffLastSign !== 0 ? st.waterCliffLastSign : safeSign);
+        action.lx = holdSign * 0.85;
+        action.ly = Math.max(0.0, Number(action.ly) || 0.0);
+        action.rx = holdSign * 0.42;
+        action.buttons = [];
+        return;
+      }
+    }
+
     // 2) Pit Stop 79 (#821 Epoch 79 c03 `pos:steal_fail_backout` backward pier walk-off `ly=+1.00, wL=0.97`):
     //    Universal Waterfront Back-Step Ban: whenever near water (`wA>=0.30 || wL>=0.35 || wR>=0.35`),
-    //    NEVER allow blind full-backward `ly >= 0.55` off a pier behind the player! Pivot along `landBearing` instead!
+    //    NEVER allow blind full-backward `ly >= 0.55` off a pier behind the player! Pivot along `safeSign` instead!
     const curLx = Number(action.lx) || 0.0;
     const curLy = Number(action.ly) || 0.0;
     if (curLy >= 0.55 && (wA >= 0.30 || wL >= 0.35 || wR >= 0.35)) {
@@ -556,15 +644,20 @@
 
     // 3) Side Water Bank Guard (`waterRight >= 0.40 && lx > 0.15` OR `waterLeft >= 0.40 && lx < -0.15`)
     //    + Pit Stop 80 Promenade Inland Deflection + Pit Stop 105 (#918 E105 c05 seawall escape-sprint plunge!):
-    //    Whenever `wA >= 0.15` OR `(wL + wR) >= 0.70`, steer strictly toward `landBearing` and drop sprint `cross`
+    //    Whenever `wA >= 0.15` OR `(wL + wR) >= 0.70`, steer strictly toward `safeSign` and drop sprint `cross`
     //    instead of blindly sprinting over a waterfront seawall (`phantom_steal_road_escape`, `steal_fail_walkaway`, `courtyard_exit_sprint`, etc.)!
     const nearSeawallEdge = Boolean(wA >= 0.15 || (wL + wR) >= 0.70);
-    if (wR >= 0.40 && curLx > 0.15) {
+    if (roadDrySign !== 0 && (onWaterfrontPromenade || nearSeawallEdge) && curLy < -0.25 && (curLx * roadDrySign) < 0.45) {
+      action.lx = roadDrySign * 0.72;
+      action.ly = wA >= 0.15 ? 0.0 : Math.max(-0.45, curLy);
+      action.rx = roadDrySign * 0.32;
+      action.buttons = [];
+    } else if (wR >= 0.40 && curLx > 0.15 && roadDrySign !== 1.0) {
       action.lx = -0.65;
       action.ly = wR >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
       action.rx = -0.35;
       action.buttons = [];
-    } else if (wL >= 0.40 && curLx < -0.15) {
+    } else if (wL >= 0.40 && curLx < -0.15 && roadDrySign !== -1.0) {
       action.lx = 0.65;
       action.ly = wL >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
       action.rx = 0.35;

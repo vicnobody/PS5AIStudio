@@ -3033,14 +3033,21 @@
                     onFootNoVehicleSec += prdt;
                   }
                 }
-                // Pit Stop 34 (#603 Fix A): GTA native auto-horizon forward jog (`ly = -0.95, ry = 0, rx = 0` for 1.0s, K6-clean `on_foot`)!
+                // Pit Stop 34 (#603 Fix A) + Pit Stop 123 (#989 v116-pit123 E123 c01 seawall guard):
+                // GTA native auto-horizon forward jog (`ly = -0.95`), strictly guarded against waterfront seawalls!
                 let jogBrick = 0;
                 while (jogBrick < 1.0 - 1e-6 && relevelHorizonTotalSec < 4.0 - 1e-6 && ctx.obs && ctx.obs.s1 === "on_foot") {
                   cycleYielded = true;
-                  const hoodJ = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
-                    ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
-                  const jLx = Number(hoodJ[1]) < 0.30 ? (Number(hoodJ[2]) >= Number(hoodJ[0]) ? 0.55 : -0.55) : 0;
-                  yield { lx: jLx, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                  const C_jg = globalThis.__FSM_DRIVING_CORE__;
+                  const geoJg = (C_jg && typeof C_jg.readMinimapGeoShield === "function") ? C_jg.readMinimapGeoShield(ctx.obs) : null;
+                  if (geoJg && (geoJg.waterAhead >= 0.32 || (Math.max(geoJg.waterLeft, geoJg.waterRight) >= 0.70 && geoJg.waterAhead >= 0.15))) {
+                    yield { lx: geoJg.cliffLx, ly: Math.max(0.0, geoJg.cliffLy), rx: geoJg.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                  } else {
+                    const hoodJ = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
+                      ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+                    const jLx = Number(hoodJ[1]) < 0.30 ? (Number(hoodJ[2]) >= Number(hoodJ[0]) ? 0.55 : -0.55) : 0;
+                    yield { lx: jLx, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                  }
                   const jdt = stepDt(ctx.obs);
                   jogBrick += jdt;
                   relevelHorizonTotalSec += jdt;
@@ -3115,11 +3122,11 @@
                     pLy = geoPl.cliffLy;
                     pBtns = [];
                   } else if (plSeawallGuard) {
-                    // Pit Stop 105 (#918 E105 c05): Never sprint straight over waterfront seawall into water!
-                    const plSafeSign = Math.abs(plLB) >= 0.15 ? (plLB >= 0 ? 1.0 : -1.0) : (plWR >= plWL ? -1.0 : 1.0);
+                    // Pit Stop 105 (#918 E105 c05) + Pit Stop 123 (#989 v116-pit123): Never sprint straight over waterfront seawall!
+                    const plSafeSign = (geoPl && geoPl.safeSign) ? geoPl.safeSign : (Math.abs(plLB) >= 0.15 ? (plLB >= 0 ? 1.0 : -1.0) : (plWR >= plWL ? -1.0 : 1.0));
                     pLx = plSafeSign * 0.80;
                     pRx = plSafeSign * 0.40;
-                    pLy = plWA >= 0.15 ? 0.0 : -0.35;
+                    pLy = plWA >= 0.50 ? 0.50 : (plWA >= 0.15 ? 0.0 : -0.35);
                     pBtns = [];
                   } else if (Number(hoodP[1]) < 0.32) {
                     const openP = Number(hoodP[2]) >= Number(hoodP[0]) ? 1.0 : -1.0;
@@ -3225,7 +3232,13 @@
                   let jog1 = 0;
                   while (jog1 < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
-                    yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                    const C_j1 = globalThis.__FSM_DRIVING_CORE__;
+                    const geoJ1 = (C_j1 && typeof C_j1.readMinimapGeoShield === "function") ? C_j1.readMinimapGeoShield(ctx.obs) : null;
+                    if (geoJ1 && (geoJ1.waterAhead >= 0.32 || (Math.max(geoJ1.waterLeft, geoJ1.waterRight) >= 0.70 && geoJ1.waterAhead >= 0.15))) {
+                      yield { lx: geoJ1.cliffLx, ly: Math.max(0.0, geoJ1.cliffLy), rx: geoJ1.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                    } else {
+                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                    }
                     const j1dt = stepDt(ctx.obs);
                     jog1 += j1dt;
                     relevelHorizonTotalSec += j1dt;
@@ -3327,13 +3340,21 @@
                       }
                       sprintLx = Math.max(-0.85, Math.min(0.85, (bestBi - 4) * 0.22));
                       sprintRx = Math.max(-0.45, Math.min(0.45, sprintLx * 0.50));
-                      // Stage-5.2 Minimap Water Cliff Shield (#762): NEVER sprint off seawalls during phantom/walkaway escape!
+                      // Stage-5.2 Minimap Water Cliff Shield (#762) + Pit Stop 123 (#989 v116-pit123):
+                      // NEVER sprint (`cross`) or run forward (`ly < 0`) off seawalls during phantom/walkaway escape!
                       const C_geoWa = globalThis.__FSM_DRIVING_CORE__;
                       const geoWa = (C_geoWa && typeof C_geoWa.readMinimapGeoShield === "function") ? C_geoWa.readMinimapGeoShield(ctx.obs) : null;
-                      if (geoWa && geoWa.cliffActive) {
+                      var waBtns = ["cross"];
+                      if (geoWa && (geoWa.cliffActive || (Math.max(geoWa.waterLeft, geoWa.waterRight) >= 0.70 && geoWa.waterAhead >= 0.15))) {
                         sprintLx = geoWa.cliffLx;
                         sprintRx = geoWa.cliffRx;
-                        sprintLy = geoWa.cliffLy;
+                        sprintLy = Math.max(0.0, geoWa.cliffLy);
+                        waBtns = [];
+                      } else if (geoWa && (geoWa.waterAhead >= 0.15 || (geoWa.waterLeft + geoWa.waterRight) >= 0.70)) {
+                        sprintLx = geoWa.safeSign * 0.80;
+                        sprintRx = geoWa.safeSign * 0.40;
+                        sprintLy = geoWa.waterAhead >= 0.15 ? 0.0 : -0.35;
+                        waBtns = [];
                       } else if (isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
                         const openDir = Number(hoodW[2]) >= Number(hoodW[0]) ? 1.0 : -1.0;
                         sprintLx = 0.85 * openDir;
@@ -3341,6 +3362,16 @@
                         sprintLy = 0.55;
                       } else if (isPhantomWallOrCart && maxR < 0.10 && Math.abs(sprintLx) < 0.35) {
                         sprintRx = 0.45 * walkSign;
+                      }
+                    } else {
+                      var waBtns = ["cross"];
+                      const C_geoWaNoD = globalThis.__FSM_DRIVING_CORE__;
+                      const geoWaNoD = (C_geoWaNoD && typeof C_geoWaNoD.readMinimapGeoShield === "function") ? C_geoWaNoD.readMinimapGeoShield(ctx.obs) : null;
+                      if (geoWaNoD && (geoWaNoD.cliffActive || (Math.max(geoWaNoD.waterLeft, geoWaNoD.waterRight) >= 0.70 && geoWaNoD.waterAhead >= 0.15))) {
+                        sprintLx = geoWaNoD.cliffLx;
+                        sprintRx = geoWaNoD.cliffRx;
+                        sprintLy = Math.max(0.0, geoWaNoD.cliffLy);
+                        waBtns = [];
                       }
                     }
                     yield {
@@ -3350,19 +3381,24 @@
                       ry: 0,
                       r2: 0,
                       l2: 0,
-                      buttons: ["cross"],
+                      buttons: waBtns,
                       stage: "on_foot",
                       tag: escapeTag,
                     };
                     wa += stepDt(ctx.obs);
                   }
-                  // Pit Stop 34 (#603 Fix A): Replace blind ry=-0.85 ceiling over-pitch with GTA native auto-horizon
-                  // forward jog (`ly = -0.95, ry = 0, rx = 0` for 1.0s, K6-clean `on_foot`) after escape walkaway!
+                  // Pit Stop 34 (#603 Fix A) + Pit Stop 123 (#989 v116-pit123): Guarded auto-horizon jog!
                   if (relevelHorizonTotalSec < 4.0) {
                     let jogPost = 0;
                     while (jogPost < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                       cycleYielded = true;
-                      yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                      const C_jp = globalThis.__FSM_DRIVING_CORE__;
+                      const geoJp = (C_jp && typeof C_jp.readMinimapGeoShield === "function") ? C_jp.readMinimapGeoShield(ctx.obs) : null;
+                      if (geoJp && (geoJp.waterAhead >= 0.32 || (Math.max(geoJp.waterLeft, geoJp.waterRight) >= 0.70 && geoJp.waterAhead >= 0.15))) {
+                        yield { lx: geoJp.cliffLx, ly: Math.max(0.0, geoJp.cliffLy), rx: geoJp.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                      } else {
+                        yield { lx: 0, ly: -0.95, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                      }
                       const jpdt = stepDt(ctx.obs);
                       jogPost += jpdt;
                       relevelHorizonTotalSec += jpdt;

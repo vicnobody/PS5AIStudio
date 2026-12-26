@@ -14373,6 +14373,88 @@ test("Pit Stop 122 (#985 v115-pit122 — 3/3 Passenger Seat Auto-Slide Inside 1�
   assert.ok(flashSlideTick >= 20 && flashSlideTick <= 25, `E122 c05 probe must fire at ~2.2s (ticks 20..25), got ${flashSlideTick}`);
 });
 
+test("Pit Stop 123 (#989 v116-pit123 — 1/2 E123 c01 t=15..18s Seawall Guard on relevel_horizon_jog & phantom_steal_road_escape): any dry on-foot jog/sprint with landConf>=0.70 & waterAhead>=0.35 (0.48..0.714) strips cross, NEVER emits ly<0, steers strictly toward landBearing, and holds through 1-frame wA=0.00 dropout (t=15.39s)!", () => {
+  const hSea = createHost({ matcher: () => 0.0 });
+  const guardFn = hSea.sandbox.checkStaticGuards;
+  const resetFn = hSea.sandbox.resetStaticGuards;
+  resetFn();
+
+  // (a) `pos:relevel_horizon_jog` at E123 c01 t=15.22s (`wA=0.48, wR=1.0, lB=-1.0, lC=0.95`, zero road9):
+  const actJog = { lx: 0.0, ly: -0.95, rx: 0.0, ry: 0.0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+  const rJog = guardFn(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0,
+    corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    minimapGeo: { waterAhead: 0.48, waterLeft: 0.0, waterRight: 1.0, roadAhead: 0.30, landBearing: -1.0, landConf: 0.95 },
+  }), actJog);
+  assert.equal(rJog.flags.lastMaskedInputs.length, 0);
+  assert.deepEqual(Array.from(actJog.buttons), [], "relevel_horizon_jog at wA=0.48 MUST strip cross!");
+  assert.ok(actJog.ly >= 0.0, `relevel_horizon_jog at wA=0.48 MUST NOT walk forward (ly<0), got ly=${actJog.ly}`);
+  assert.ok(actJog.lx <= -0.80, `must steer strictly toward landBearing=-1.0, got lx=${actJog.lx}`);
+
+  // (b) 1-frame wA=0.00 promenade dropout (E123 c01 t=15.39s: wA=0.00, wR=0.80, lC=0.46): 0.45s latch still forbids forward jog!
+  const actDip = { lx: 0.0, ly: -0.95, rx: 0.0, ry: 0.0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+  guardFn(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0,
+    corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    minimapGeo: { waterAhead: 0.00, waterLeft: 0.0, waterRight: 0.80, roadAhead: 0.30, landBearing: -1.0, landConf: 0.46 },
+  }), actDip);
+  assert.deepEqual(Array.from(actDip.buttons), [], "1-frame wA dropout on seawall promenade MUST still strip cross!");
+  assert.ok(actDip.ly >= 0.0, `1-frame wA dropout on seawall promenade MUST NOT lunge forward (ly<0), got ly=${actDip.ly}`);
+
+  // (c) `pos:phantom_steal_road_escape` at E123 c01 t=17.55s (`wA=0.714, wR=1.0, lB=-1.0, lC=0.97`):
+  const actEsc = { lx: 0.20, ly: -1.0, rx: 0.10, ry: 0.0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:phantom_steal_road_escape" };
+  guardFn(makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0,
+    corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    minimapGeo: { waterAhead: 0.714, waterLeft: 0.0, waterRight: 1.0, roadAhead: 0.14, landBearing: -1.0, landConf: 0.97 },
+  }), actEsc);
+  assert.deepEqual(Array.from(actEsc.buttons), [], "phantom_steal_road_escape at wA=0.714 MUST strip cross!");
+  assert.ok(actEsc.ly >= 0.45, `wA=0.714>=0.50 MUST step backward (ly>=0.45), got ly=${actEsc.ly}`);
+  assert.ok(actEsc.lx <= -0.80, `must steer along landBearing=-1.0 on tick 0, got lx=${actEsc.lx}`);
+});
+
+test("Pit Stop 123 (#989 v116-pit123 — 2/2 E123 c01 Body-Arrow-Inverted minimapGeo Cure): (a) camera-space corridorRoad9 ([0,0,0,0, 0.62, 0.85,1,1,1]) immediately vetoes inverted lB=-1.0 and steers RIGHT onto dry promenade (lx>=+0.80, ly>=0, buttons=[]), (b) zero-road closed-loop divergence guard flips sign within <=1.2s when wA stays >=0.55!", () => {
+  const hInv = createHost({ matcher: () => 0.0 });
+  const guardFn = hInv.sandbox.checkStaticGuards;
+  const resetFn = hInv.sandbox.resetStaticGuards;
+  const C = hInv.sandbox.__FSM_DRIVING_CORE__;
+
+  // (a) Exact E123 c01 t=14.6..17.6s telemetry: canal on camera-LEFT (r9[0..3]=0), dry asphalt road on camera-RIGHT (r9[5..8]=0.85..1.0),
+  //     while body-arrow-rotated minimapGeo reported wR=1.0, lB=-1.0!
+  resetFn();
+  const e123Obs = makeObs({
+    dt: 0.10, s1: "on_foot", motion: 2.0,
+    corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.62, 0.85, 1.0, 1.0, 1.0],
+    minimapGeo: { waterAhead: 0.607, waterLeft: 0.0, waterRight: 1.0, roadAhead: 0.36, landBearing: -1.0, landConf: 0.98 },
+  });
+  const geo = C.readMinimapGeoShield(e123Obs);
+  assert.equal(geo.roadVetoedMinimap, true, "readMinimapGeoShield must flag camera-space road veto against inverted landBearing!");
+  assert.equal(geo.safeSign, 1.0, "dry asphalt road on camera-RIGHT must override inverted lB=-1.0 to safeSign=+1.0!");
+
+  const actE123 = { lx: 0.0, ly: -0.95, rx: 0.0, ry: 0.0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+  guardFn(e123Obs, actE123);
+  assert.deepEqual(Array.from(actE123.buttons), [], "must strip cross!");
+  assert.ok(actE123.ly >= 0.45, `must step back from wA=0.607, got ly=${actE123.ly}`);
+  assert.ok(actE123.lx >= 0.80 && actE123.rx >= 0.40, `must immediately steer RIGHT (+0.85) onto dry asphalt promenade, NOT LEFT into canal! got lx=${actE123.lx} rx=${actE123.rx}`);
+
+  // (b) Zero-road grass/brick seawall (`corridorRoad9=[0..0]`) where holding lB=-1.0 causes wA to climb 0.55 -> 0.72:
+  //     closed-loop divergence guard flips lx from -0.85 -> +0.85 within <= 1.2s (<= 12 ticks @ 10Hz)!
+  resetFn();
+  let flippedToRightTick = -1;
+  for (let i = 0; i < 16; i++) {
+    const a = { lx: 0.0, ly: -1.0, rx: 0.0, ry: 0.0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:phantom_steal_road_escape" };
+    guardFn(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: Math.min(0.85, 0.55 + i * 0.02), waterLeft: 0.0, waterRight: 1.0, roadAhead: 0.10, landBearing: -1.0, landConf: 0.96 },
+    }), a);
+    assert.deepEqual(Array.from(a.buttons), []);
+    assert.ok(a.ly >= 0.45);
+    if (a.lx >= 0.80 && flippedToRightTick < 0) flippedToRightTick = i;
+  }
+  assert.ok(flippedToRightTick >= 7 && flippedToRightTick <= 12, `closed-loop water-cliff divergence guard must flip sign within 0.8..1.2s (ticks 7..12), got ${flippedToRightTick}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
