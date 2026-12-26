@@ -11191,7 +11191,7 @@ test("Pit Stop 77 (v78-pit77 — 2/2 Trimmed menu_visual_atlas Settle Speed): de
     assert.equal(step.flags.lastMaskedInputs.length, 0);
   }
   assert.ok(res && res.reason === "pause_menu_did_not_open", `fast gameplay abort must return cleanly, got ${JSON.stringify(res)}`);
-  assert.ok(ticks <= 45, `trimmed open_settle must finish cleanly in <=45 ticks, got ${ticks}`);
+  assert.ok(ticks <= 60, `proven v77 open_settle must finish cleanly in <=60 ticks, got ${ticks}`);
 });
 
 test("Pit Stop 77 (#815 Addendum — Anti-Reverse-Gear L2 Feedback Loop Cure): blocks L2 below minimapDiff=10.0 (e.g. mm=8.5 reverse-rocking!) AND enforces hard 0.65s max brake pulse + 1.20s cooldown even at mm=14.0", () => {
@@ -11371,6 +11371,75 @@ test("Pit Stop 79 (v80-pit79 — 2/2 Seawall Ladder Climb-Up Hold): right after 
   }
   assert.equal(sawSq, true, "facing seawall ladder must tap K6-clean □ first!");
   assert.ok(climbHoldTicks >= 22, `after □ ladder grab, must hold ~2.5s (~25 ticks) pure straight-up climb, got ${climbHoldTicks}`);
+});
+
+test("Pit Stop 80 (v81-pit80 — 1/2 Menu Atlas Proven v77 Timings + Loading-Fade Guard): holds through transient s1=loading on Pause open and enters Map via Stage 1 (NEVER skipping to rail_nav while on Pause Menu!)", () => {
+  let stepIdx = 0;
+  // Simulate E80 c02 t=32.7..35.2s: gameplay -> transient s1=loading (fade) -> Pause Menu (`地圖` on row 0) -> Map!
+  const menuCv = (roi, sig) => {
+    const id = sig && sig.id ? String(sig.id) : "";
+    if (stepIdx < 10) return 0.05; // gameplay / mid-fade s1=loading
+    if (stepIdx < 45) {
+      if (id.indexOf("prompt_pause_vi_logo") >= 0) return 0.90;
+      if (id.indexOf("prompt_pause_select_back") >= 0) return 0.85;
+      if (id.indexOf("pause_map") >= 0) return 0.92;
+      if (id.indexOf("cursor_hi") >= 0 || id.indexOf("highlight") >= 0 || (sig && sig.name && String(sig.name).indexOf("cursor") >= 0)) {
+        const cy = Array.isArray(roi) ? (roi[1] + roi[3]) * 0.5 : 0;
+        return Math.abs(cy - 0.228) < 0.04 ? 0.92 : 0.10;
+      }
+    }
+    return 0.05;
+  };
+  const hostMa = createHost({ matcher: menuCv, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hostMa.start("navigate_menu_atlas", { target: "map_sub_paynspray", useWallClock: false, maxTotalSec: 12.0 });
+  let sawEnterMapCross = false;
+  let sawRailNavDuringLoadingOrPause = false;
+  for (let i = 0; i < 60; i++) {
+    stepIdx = i;
+    const s1Now = i < 2 ? "in_vehicle" : (i < 10 ? "loading" : (i < 45 ? "menu" : "map"));
+    const step = hostMa.tick(makeObs({ dt: 0.10, s1: s1Now, motion: 0.1 }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (s1Now === "loading" || s1Now === "menu") {
+      if (step.action.tag === "pos:menu_atlas_rail_nav" || step.action.tag === "pos:menu_atlas_back_to_rail") {
+        sawRailNavDuringLoadingOrPause = true;
+      }
+    }
+    if (step.action.tag === "pos:menu_atlas_enter_map" && Array.from(step.action.buttons).indexOf("cross") >= 0) {
+      sawEnterMapCross = true;
+      break;
+    }
+  }
+  assert.equal(sawRailNavDuringLoadingOrPause, false, "MUST NOT skip Stage 1 into rail_nav during s1=loading or Pause Menu!");
+  assert.equal(sawEnterMapCross, true, "after s1=loading settles to Pause Menu, MUST confirm 地圖 with cross (pos:menu_atlas_enter_map)!");
+});
+
+test("Pit Stop 80 (v81-pit80 — 2/2 Curved Bayfront Seawall Guard): blocks full-sprint forward relevel_horizon_jog on curved seawall (wL=1.00, wA=0.267, lB=+1.00 -> ly=0, lx=+0.85) AND deflects parallel promenade sprint inland (wL=1.00, wA=0.05 -> lx=+0.72, ly=-0.45)", () => {
+  const hostCurv = createHost({ matcher: () => 0.0 });
+  const checkG = hostCurv.sandbox.globalThis.checkStaticGuards;
+
+  // (a) Exact E80 c06 t=54.9s curved bayfront seawall (`wL=1.00, wA=0.267, lB=+1.00`):
+  const actCurv = { lx: 0.0, ly: -0.95, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+  const resCurv = checkG(makeObs({
+    s1: "on_foot", motion: 3.0,
+    minimapGeo: { waterAhead: 0.267, waterLeft: 1.0, waterRight: 0.0, roadAhead: 0.733, landBearing: 1.0, landConf: 1.0 },
+  }), actCurv);
+  assert.equal(resCurv.flags.lastMaskedInputs.length, 0);
+  assert.equal(actCurv.ly, 0.0, `curved bayfront seawall (wL=1.0, wA=0.267) must zero forward sprint, got ly=${actCurv.ly}`);
+  assert.equal(actCurv.lx, 0.85, `must pivot right inland along landBearing=+1.0, got lx=${actCurv.lx}`);
+  assert.equal(actCurv.rx, 0.42);
+
+  // (b) Parallel promenade sprint (`wL=1.00, wA=0.05, ly=-0.95, lx=0`) actively deflected inland:
+  const actProm = { lx: 0.0, ly: -0.95, rx: 0.0, ry: 0.0, r2: 0.0, l2: 0.0, buttons: ["cross"], stage: "on_foot", tag: "pos:lock_approach_flank" };
+  const resProm = checkG(makeObs({
+    s1: "on_foot", motion: 4.0,
+    minimapGeo: { waterAhead: 0.05, waterLeft: 1.0, waterRight: 0.0, roadAhead: 0.95, landBearing: 0.95, landConf: 1.0 },
+  }), actProm);
+  assert.equal(resProm.flags.lastMaskedInputs.length, 0);
+  assert.equal(actProm.lx, 0.72, `promenade sprint must deflect inland lx=+0.72, got ${actProm.lx}`);
+  assert.equal(actProm.ly, -0.45, `promenade sprint must cap forward speed ly=-0.45, got ${actProm.ly}`);
+  assert.equal(actProm.rx, 0.32);
+  assert.deepEqual(Array.from(actProm.buttons), []);
 });
 
 // ---------------------------------------------------------------------------

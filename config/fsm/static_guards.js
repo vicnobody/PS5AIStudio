@@ -513,10 +513,12 @@
     const lB = Number.isFinite(Number(g.landBearing)) ? Number(g.landBearing) : 0.0;
     const safeSign = Math.abs(lB) >= 0.15 ? (lB >= 0 ? 1.0 : -1.0) : (wR >= wL ? -1.0 : 1.0);
 
-    // 1) Forward Water Cliff (`waterAhead >= 0.32`): NEVER emit `ly < 0`!
+    // 1) Forward Water Cliff (`waterAhead >= 0.32`) OR Curved Bayfront Seawall (`max(wL,wR) >= 0.70 && wA >= 0.18`):
+    //    NEVER emit `ly < 0`! (Pit Stop 80 #824 E80 c06 t=54.9s `relevel_horizon_jog` at `wL=1.00, wA=0.267`!)
     //    `waterAhead >= 0.50` -> actively step BACKWARD (`ly = +0.50`) + pivot along `landBearing`!
-    //    `0.32 <= waterAhead < 0.50` -> pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
-    if (wA >= 0.32) {
+    //    `0.32 <= wA < 0.50` or curved seawall -> pivot strictly IN PLACE (`ly = 0.0`) along `landBearing`!
+    const onWaterfrontPromenade = Math.max(wL, wR) >= 0.70;
+    if (wA >= 0.32 || (onWaterfrontPromenade && wA >= 0.18)) {
       action.lx = safeSign * 0.85;
       action.ly = wA >= 0.50 ? 0.50 : Math.max(0.0, Number(action.ly) || 0.0);
       action.rx = safeSign * 0.42;
@@ -537,8 +539,8 @@
       return;
     }
 
-    // 3) Side Water Bank Guard (`waterRight >= 0.40 && lx > 0.15` OR `waterLeft >= 0.40 && lx < -0.15`):
-    //    Blocks walking diagonally sideways off a riverfront promenade into the river (e72 c03 t=71s/73.5s)!
+    // 3) Side Water Bank Guard (`waterRight >= 0.40 && lx > 0.15` OR `waterLeft >= 0.40 && lx < -0.15`)
+    //    + Pit Stop 80 Promenade Inland Deflection (`max(wL,wR) >= 0.70` & straight forward sprint along seawall edge!):
     if (wR >= 0.40 && curLx > 0.15) {
       action.lx = -0.65;
       action.ly = wR >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
@@ -548,6 +550,11 @@
       action.lx = 0.65;
       action.ly = wL >= 0.65 ? Math.max(0.0, curLy) : Math.max(-0.25, curLy);
       action.rx = 0.35;
+      action.buttons = [];
+    } else if (onWaterfrontPromenade && curLy < -0.25 && (curLx * safeSign) < 0.35) {
+      action.lx = safeSign * 0.72;
+      action.ly = Math.max(-0.45, curLy);
+      action.rx = safeSign * 0.32;
       action.buttons = [];
     }
   }

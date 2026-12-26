@@ -575,10 +575,11 @@
     }
 
     const maxTotalSec = Math.min(Math.max(Number(c.maxTotalSec) || 26.0, 4.0), 28.5);
-    // Pit Stop 77 (#814 Fix #2): Trim Pause/Map settle delays safely (`stepGapSec 0.58->0.42s`, `mapOpenSettleSec 1.55->1.15s`)
-    // to slash ~3s per map open (`Unintended Pause 29s -> ~16s`) while keeping >25 frames at 60Hz & >2 ticks at 7Hz!
-    const stepGapSec = Math.max(0.08, Number(c.stepGapSec) || 0.42);
-    const mapOpenSettleSec = Math.max(0.15, Number(c.mapOpenSettleSec) || 1.15);
+    // Pit Stop 80 (#824 Revert v78 trim -> Proven v77 `11K` timings!):
+    // Trimming `stepGapSec 0.58->0.42s`, `mapOpenSettleSec 1.55->1.15s`, `open_settle 0.25->0.15s` caused 3 consecutive
+    // `GPS=0` epochs (E78/E79/E80) when PS5 Remote Play mid-fade `s1="loading"` outlasted the short settle!
+    const stepGapSec = Math.max(0.08, Number(c.stepGapSec) || 0.58);
+    const mapOpenSettleSec = Math.max(0.15, Number(c.mapOpenSettleSec) || 1.55);
     const useWallClock = c.useWallClock !== false;
     const defaultAction = targetEntry.kind === "map_subitem"
       ? "set_waypoint"
@@ -714,13 +715,20 @@
       trace.push("open_options_from_gameplay");
       yield* tapBtn(["options"], "open_pause");
       let w = 0;
-      while (w < 1.45 && elapsed < maxTotalSec) {
+      while (w < 1.80 && elapsed < maxTotalSec) {
+        const s1OpenNow = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
         vis = identifyVisibleMenuState(ctx);
-        if (vis.screen !== "gameplay") break;
+        // Pit Stop 80 (#824 E80 c02 t=33.5s): Do NOT exit wait_open early on a mid-fade `s1="loading"` frame!
+        if (vis.screen !== "gameplay" && s1OpenNow !== "loading") break;
         yield* waitNeutral(0.18, "wait_open");
         w += 0.18;
       }
-      yield* waitNeutral(0.15, "open_settle");
+      yield* waitNeutral(0.25, "open_settle");
+      let wl = 0;
+      while (wl < 0.90 && elapsed < maxTotalSec && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "loading") {
+        yield* waitNeutral(0.18, "open_loading_settle");
+        wl += 0.18;
+      }
       vis = identifyVisibleMenuState(ctx);
     }
 
@@ -773,7 +781,12 @@
     // If currently on Pause Menu, order-independently seek `pause_map` (`地圖`) and press `cross`!
     // Pit Stop 6 Fix: Closed-loop verify that Pause Menu ACTUALLY transitioned to Map (retry up to 3x);
     // NEVER blindly run Stage 2 (`rail_nav`) / Stage 3 (`sub_nav`) while still on the Pause Menu!
-    if (vis.screen === "pause_menu" || vis.screen === "pause_game_submenu") {
+    const s1BeforeMapEnter = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+    const onPauseOrUnsettledMenu =
+      vis.screen === "pause_menu" ||
+      vis.screen === "pause_game_submenu" ||
+      (s1BeforeMapEnter === "menu" && vis.screen !== "map_collapsed_rail" && vis.screen !== "map_expanded_list");
+    if (onPauseOrUnsettledMenu) {
       const mapTab = byId["pause_map"];
       let enteredMap = false;
       for (let enterTry = 0; enterTry < 3 && elapsed < maxTotalSec - 2.0; enterTry++) {
