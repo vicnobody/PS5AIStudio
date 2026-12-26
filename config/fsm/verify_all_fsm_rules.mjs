@@ -13936,6 +13936,53 @@ test("Pit Stop 114 (#961 v110-pit114 — Proactive Depth Avoid & GPS U-Turn Cont
   assert.ok(maxUtHandbackJump <= (7.5 * dt60) + 1e-4, `gps_uturn_turn <-> corridor_sf_drive MUST stay slew-limited <= 0.125/frame @ 60Hz, got maxJump=${maxUtHandbackJump}`);
 });
 
+test("Pit Stop 118 (#970 v111-pit118 E117 c04 Passing-Bus Side-Livery OCR Fix): low sedan (egoTallBoxy=false, egoTopY=0.542) passing 'EasyGoing COACHES' bus NEVER bails out, while actual tall boxy EasyGoing tour bus (egoTallBoxy=true, egoTopY=0.36) STILL bails immediately (0 K6 masks)!", () => {
+  // (a) Verified low pearl-white Audi A7 sedan (`egoTallBoxy: false, egoTopY: 0.542`) passing blue EasyGoing COACHES bus:
+  const hSed = createHost({ matcher: () => 0.0 });
+  hSed.start("opt_a_toggle_shield", { durationSec: 3.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let sedRes = null;
+  for (let i = 0; i < 20; i++) {
+    const step = hSed.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.28, minimapDiff: 6.5, motion: 5.0,
+      v3LiveOCRSample: ["FEasyGoing", "COACHES", "旅遊巴士"],
+      traffic: {
+        egoCarVisible: true,
+        egoVehicle: { egoHeightFrac: 0.389, egoOwnRedSuvRisk: false, egoRedFrac: 0.043, egoTallBoxy: false, egoTopY: 0.542, egoYellowFrac: 0, egoYellowHeavy: false },
+      },
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.done) { sedRes = step.result; break; }
+  }
+  assert.equal(sedRes, null, `low sedan (egoTallBoxy=false, egoTopY=0.542) passing EasyGoing bus MUST NOT bail out! got ${JSON.stringify(sedRes)}`);
+
+  // (b) Actual tall boxy EasyGoing tour bus (`egoTallBoxy: true, egoTopY: 0.36`) STILL bails immediately!
+  const hRealBus = createHost({ matcher: () => 0.0 });
+  hRealBus.start("opt_a_toggle_shield", { durationSec: 5.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let busRes = null;
+  for (let i = 0; i < 12; i++) {
+    const step = hRealBus.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.20, minimapDiff: 4.0, motion: 3.5,
+      v3LiveOCRSample: ["EasyGoing", "COACHES"],
+      traffic: {
+        egoCarVisible: true,
+        egoVehicle: { egoHeightFrac: 0.58, egoOwnRedSuvRisk: false, egoRedFrac: 0.02, egoTallBoxy: true, egoTopY: 0.36, egoYellowFrac: 0, egoYellowHeavy: false },
+      },
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.done) { busRes = step.result; break; }
+  }
+  assert.equal(busRes && busRes.reason, "own_car_or_nonsedan_bailout", `actual tall boxy EasyGoing tour bus MUST bail out immediately! got ${JSON.stringify(busRes)}`);
+  assert.equal(busRes && busRes.unsellableCommercial, true);
+
+  // (c) Explicit vehicle control prompt (`鬆開` / `舉起` / `放下` / `傾倒`) STILL bails unconditionally even on low egoTopY!
+  const C = hSed.sandbox.__FSM_DRIVING_CORE__;
+  const ctrlRes = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["舉起 貨叉"],
+    traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.54, egoRedFrac: 0.01, egoOwnRedSuvRisk: false } },
+  });
+  assert.equal(ctrlRes.unsellableCommercial, true, "explicit vehicle control prompt 舉起 must always bail");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

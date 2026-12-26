@@ -2071,10 +2071,15 @@
   function inspectEgoVehicleClass(obs) {
     const tr = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
     const ev = (tr && tr.egoVehicle && typeof tr.egoVehicle === "object") ? tr.egoVehicle : null;
-    // Pit Stop 91 (#872 E91 c08 18-wheeler boat-hauler semi-truck!) + Pit Stop 94 (#883 E94 forklift/bulldozer!):
-    // Detect GTA VI semi-trailer detach (`鬆開`) AND forklift (`移動貨叉`/`堆高機`) / bulldozer (`移動機械手臂`/`推土機`) prompts!
+    // Pit Stop 91 (#872 E91 c08 18-wheeler boat-hauler semi-truck!) + Pit Stop 94 (#883 E94 forklift/bulldozer!)
+    // + Pit Stop 118 (#970 v111 E117 c04 passing-bus side-livery OCR fix!):
+    // - Explicit vehicle-control HUD prompts (`鬆開`, `移動貨叉`, `舉起`, `放下`, `傾倒`, `駛離`, etc.) ALWAYS trigger!
+    // - Street-livery bus/coach words (`easygoing`, `coacned`, `coach`, `tour bus`, `transit bus`, `巴士`, `公車`, `客運`, `遊覽車`)
+    //   MUST be confirmed by ego vehicle geometry (`egoTallBoxy === true || egoTopY <= 0.44 || !hasEgoVehMetrics`) so passing a
+    //   blue `EasyGoing COACHES` bus in a low sedan (`egoTallBoxy: false, egoTopY: 0.542`) NEVER ejects us mid-traffic!
     let trailerDetachPrompt = false;
-    let heavyWorkPrompt = false;
+    let explicitWorkPrompt = false;
+    let busLiveryOcr = false;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
@@ -2094,29 +2099,50 @@
           compactTxt.indexOf("機械手臂") >= 0 ||
           compactTxt.indexOf("推土機") >= 0 ||
           compactTxt.indexOf("鏟斗") >= 0 ||
+          compactTxt.indexOf("舉起") >= 0 ||
+          compactTxt.indexOf("放下") >= 0 ||
+          compactTxt.indexOf("傾倒") >= 0 ||
           compactTxt.indexOf("駛離") >= 0 ||
           compactTxt.indexOf("停泊") >= 0 ||
           compactTxt.indexOf("下錨") >= 0 ||
           compactTxt.indexOf("水上摩托車") >= 0 ||
-          compactTxt.indexOf("巴士") >= 0 ||
-          compactTxt.indexOf("公車") >= 0 ||
-          compactTxt.indexOf("客運") >= 0 ||
-          compactTxt.indexOf("遊覽車") >= 0 ||
           low.indexOf("move forks") >= 0 ||
           low.indexOf("forklift") >= 0 ||
           low.indexOf("bulldozer") >= 0 ||
           low.indexOf("undock") >= 0 ||
-          low.indexOf("jet ski") >= 0 ||
+          low.indexOf("jet ski") >= 0
+        ) {
+          explicitWorkPrompt = true;
+        }
+        if (
+          compactTxt.indexOf("巴士") >= 0 ||
+          compactTxt.indexOf("公車") >= 0 ||
+          compactTxt.indexOf("客運") >= 0 ||
+          compactTxt.indexOf("遊覽車") >= 0 ||
           low.indexOf("easygoing") >= 0 ||
           low.indexOf("coacned") >= 0 ||
           low.indexOf("coach") >= 0 ||
           low.indexOf("tour bus") >= 0 ||
           low.indexOf("transit bus") >= 0
         ) {
-          heavyWorkPrompt = true;
+          busLiveryOcr = true;
         }
       }
     }
+    const hasTopYEv = Boolean(
+      ev &&
+      ev.egoTopY !== undefined &&
+      ev.egoTopY !== null &&
+      Number.isFinite(Number(ev.egoTopY)) &&
+      Number(ev.egoTopY) > 0
+    );
+    const hasEgoVehMetrics = Boolean(ev && (ev.egoTallBoxy !== undefined || hasTopYEv));
+    const egoBusGeometryConfirmed = Boolean(
+      !hasEgoVehMetrics ||
+      (ev && ev.egoTallBoxy === true) ||
+      (hasTopYEv && Number(ev.egoTopY) <= 0.44)
+    );
+    const heavyWorkPrompt = Boolean(explicitWorkPrompt || (busLiveryOcr && egoBusGeometryConfirmed));
     if (!ev && !trailerDetachPrompt && !heavyWorkPrompt) {
       return { hasField: false, ownRedSuv: false, unsellableCommercial: false, heavyWorkPrompt: false };
     }
