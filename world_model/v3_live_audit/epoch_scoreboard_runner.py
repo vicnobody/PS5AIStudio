@@ -2115,6 +2115,9 @@ def _safe_exit_pause_menu_if_needed(base_url: str, max_taps: int = 3) -> Dict[st
             return {"checked": True, "taps": taps, "state": "disconnected"}
         s1 = str(v3.get("s1State") or "").lower()
         active = [str(x).lower() for x in (v3.get("s1ActiveStates") or [])]
+        ocr_joined = "".join(str(x) for x in (v3.get("v3LiveOCRSample") or []))
+        if any(tok in ocr_joined for tok in ("給點顏色噴漆店", "存放的載具", "重新噴漆", "出售")):
+            return {"checked": True, "taps": taps, "state": "paynspray_shop_preserved"}
         if s1 not in ("menu", "map") and "is_menu" not in active and "is_map" not in active:
             return {"checked": True, "taps": taps, "state": s1 or "clear"}
         # Safe circle back tap only — NEVER cross/confirm so 儲存遊戲 can never be touched!
@@ -2221,7 +2224,10 @@ def run_live_epoch(args: argparse.Namespace) -> int:
         engine.record_reconnect_event(detail=f"pre_start ok={rc_pre.get('connected')}")
 
     # Overnight safeguard: exit Pause Menu safely via circle tap if currently paused
-    pause_rep = _safe_exit_pause_menu_if_needed(base_url)
+    if getattr(args, "skip_pause_exit", False):
+        pause_rep = {"checked": True, "taps": 0, "state": "skipped_in_shop"}
+    else:
+        pause_rep = _safe_exit_pause_menu_if_needed(base_url)
     print(f"[epoch {epoch_id:02d}] Pre-start pause check: {json.dumps(pause_rep)}")
 
     # Ensure clean stop of any lingering clip before starting
@@ -3251,6 +3257,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--clip-chunk-sec", type=int, default=90, help="Max bounded 60Hz clip chunk length in seconds (<= 90)")
     p.add_argument("--no-clips", action="store_true", help="Disable 60Hz clip recording")
     p.add_argument("--no-hotload", action="store_true", help="Skip auto hot-loading fsm_bundle_manifest.json")
+    p.add_argument("--skip-pause-exit", action="store_true", help="Preserve active interior shop UI at epoch start")
     p.add_argument("--load-ai-slot", type=int, default=None, help="Optional read-only AI fixture slot 2..6 to load before epoch (NEVER saves)")
     p.add_argument("--self-test", action="store_true", help="Run synthetic 60s self-test + PNG render + JSON audit")
     p.add_argument("--self-test-png", default=None, help="Optional output PNG path during --self-test for visual inspection")
