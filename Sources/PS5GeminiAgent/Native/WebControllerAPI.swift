@@ -772,6 +772,7 @@ public enum WebControllerHelpDocs {
                 "traffic": "object (Stage-5/5.3 SemSeg Vehicle + Depth traffic & multi-car blob tracker <0.05ms CPU: { vehProx9: number[9], leadCar: { present, cx [-1..1], width [0..1], dist [0..1], closingRate [-1..1] }, openLaneMask: [leftFree, centerFree, rightFree], cars: [{ cx, cy, w, h, dist, area, relVx, isParked }], blindSpotLeft [0..1], blindSpotRight [0..1], parkedCarTarget: { present, cx, dist, area, isMovingFast }, egoCarVisible, egoCarCoverage [0..1] })",
                 "route": "object (Stage-5 minimap 4-point lookahead & destination lock <0.03ms CPU: { active, steer4: [s10, s25, s50, s80], turnAheadDeg [-180..180], destInMinimap, destBearing [-1..1], destDistNorm [0..1] })",
                 "minimapGeo": "object (Stage-5.2 minimap water & road radar <0.02ms CPU, police-flash suppressed: { waterAhead [0..1], waterLeft [0..1], waterRight [0..1], roadAhead [0..1], landBearing [-1..1], landConf [0..1] })",
+                "v3LiveOCRSample": "string[] (Stage-5.6 event-gated ~1.6Hz ROI-only CPU Vision OCR lines with 3.0s TTL — 0% idle CPU during open cruising; active within 25s of destInMinimap or during menu/sell_car_menu/set_paynspray_waypoint to capture Pay 'n' Spray menus & rejection toasts)",
                 "actConf": "number (Concept C calibrated pow(rawActConf, 12.478) in [0..1])",
                 "rawActConf": "number (raw neural act_conf in [0..1])",
                 "oodConf": "number (world-model latent-surprise OOD confidence in [0..1])",

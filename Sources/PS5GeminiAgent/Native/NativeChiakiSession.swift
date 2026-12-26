@@ -230,6 +230,12 @@ public final class NativePS5StudioModel: ObservableObject {
     private var minimalFSMLastTickTs: TimeInterval = 0
     private var minimalFSMAutoRestartPendingAtTs: TimeInterval = 0
     private var minimalFSMAutoRestartCount: Int = 0
+    // Stage-5.6 Event-Gated ROI OCR state (0% idle CPU during open cruising; 3.0s TTL cache)
+    private var v3LastDestInMinimapAtTs: TimeInterval = 0
+    private var v3EventOCRInFlight: Bool = false
+    private var v3EventOCRLastStartTs: TimeInterval = 0
+    private var v3EventOCRCachedLines: [String] = []
+    private var v3EventOCRCacheExpiresAtTs: TimeInterval = 0
     private var slidingWindowLastTelemetryAt: TimeInterval = 0
     private var slidingWindowLastFrameAt: TimeInterval = 0
     private var slidingWindowLastFrameID: ObjectIdentifier? = nil
@@ -1968,6 +1974,50 @@ public final class NativePS5StudioModel: ObservableObject {
                         return []
                     }()
                     let liveVitalityNow = worldModelV3.latestLiveVitality
+                    // Stage-5.6 Event-Gated ROI-only CPU OCR (0% idle CPU during open cruising; 3.0s TTL cache into ctx.obs.v3LiveOCRSample)
+                    if cachedOut.s1.route.destInMinimap {
+                        v3LastDestInMinimapAtTs = nowTs
+                    }
+                    let activeStackForOCR = minimalFSM.activeCallStack
+                    let nearDestOCRWindow = (v3LastDestInMinimapAtTs > 0) && ((nowTs - v3LastDestInMinimapAtTs) <= 45.0)
+                    let isShopOrMapSkillNow = activeStackForOCR.contains("sell_car_menu") || activeStackForOCR.contains("set_paynspray_waypoint")
+                    let isMenuForOCR = (cachedOut.s1.state == .menu)
+                    let isMapForOCR = (cachedOut.s1.state == .map)
+                    let shouldRunEventOCR = !v3ContinuousOCREnabled && (nearDestOCRWindow || isMenuForOCR || isShopOrMapSkillNow)
+                    if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= 0.60, let pbForOCR = pbNow {
+                        v3EventOCRInFlight = true
+                        v3EventOCRLastStartTs = nowTs
+                        let scanMapCardNow = isMapForOCR
+                        Task { @MainActor [weak self] in
+                            let t0 = CFAbsoluteTimeGetCurrent()
+                            let lines = await Task.detached(priority: .utility) {
+                                Self.runV3EventGatedROIOCR(pixelBuffer: pbForOCR, includeMapCard: scanMapCardNow)
+                            }.value
+                            let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                            guard let self else { return }
+                            self.v3EventOCRInFlight = false
+                            let doneTs = Date().timeIntervalSinceReferenceDate
+                            if !lines.isEmpty {
+                                self.v3EventOCRCachedLines = lines
+                                self.v3EventOCRCacheExpiresAtTs = doneTs + 3.0
+                                if !self.v3ContinuousOCREnabled {
+                                    self.v3LiveOCRLines = lines
+                                }
+                            } else if doneTs >= self.v3EventOCRCacheExpiresAtTs {
+                                self.v3EventOCRCachedLines = []
+                                if !self.v3ContinuousOCREnabled {
+                                    self.v3LiveOCRLines = []
+                                }
+                            }
+                            self.computeProfiler.record(lane: "CPU", task: "V3 EventROI OCR", durationMs: max(0.5, ocrMs))
+                        }
+                    } else if !v3ContinuousOCREnabled && !v3EventOCRCachedLines.isEmpty && nowTs > v3EventOCRCacheExpiresAtTs {
+                        v3EventOCRCachedLines = []
+                        v3LiveOCRLines = []
+                    }
+                    let ocrSampleForObs: [String] = v3ContinuousOCREnabled
+                        ? Array(v3LiveOCRLines.prefix(8))
+                        : (nowTs <= v3EventOCRCacheExpiresAtTs ? Array(v3EventOCRCachedLines.prefix(8)) : [])
                     let obs = MinimalObs(
                         s1: cachedOut.s1.state.rawValue,
                         motion: cachedOut.s1.motionEma,
@@ -2017,6 +2067,7 @@ public final class NativePS5StudioModel: ObservableObject {
                         traffic: cachedOut.s1.traffic,
                         route: cachedOut.s1.route,
                         minimapGeo: cachedOut.s1.minimapGeo,
+                        v3LiveOCRSample: ocrSampleForObs,
                         mlAct: mlAct,
                         rawFrame: pbNow
                     )
@@ -2863,6 +2914,45 @@ public final class NativePS5StudioModel: ObservableObject {
         return (lines, classifyV3OCRQTEType(from: lines))
     }
 
+    /// Stage-5.6 Event-Gated ROI-only CPU Vision OCR (`0%` Metal GPU, `0%` idle CPU during open cruising).
+    /// Scans ONLY:
+    ///   1) Top-left help toast + left Pay 'n' Spray shop menu column (`screen x:[0.00..0.44], y_top:[0.00..0.65]` -> Vision `y:[0.35..1.00]`)
+    ///   2) Optional right-center map card (`screen x:[0.55..0.96], y_top:[0.22..0.68]` -> Vision `y:[0.32..0.78]`, only when `includeMapCard == true`).
+    public nonisolated static func runV3EventGatedROIOCR(pixelBuffer: CVPixelBuffer?, includeMapCard: Bool = false) -> [String] {
+        guard let pb = pixelBuffer else { return [] }
+        let makeReq: (CGRect) -> VNRecognizeTextRequest = { roi in
+            let req = VNRecognizeTextRequest()
+            // CRITICAL: macOS Vision .fast only supports Latin scripts; Traditional Chinese (zh-Hant) requires .accurate!
+            req.recognitionLevel = .accurate
+            req.usesCPUOnly = true
+            req.recognitionLanguages = ["zh-Hant", "en-US"]
+            req.usesLanguageCorrection = false
+            req.regionOfInterest = roi
+            return req
+        }
+        var reqs: [VNRecognizeTextRequest] = [
+            makeReq(CGRect(x: 0.00, y: 0.35, width: 0.44, height: 0.65))
+        ]
+        if includeMapCard {
+            reqs.append(makeReq(CGRect(x: 0.55, y: 0.32, width: 0.41, height: 0.46)))
+        }
+        let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
+        try? handler.perform(reqs)
+        var out: [String] = []
+        var seen = Set<String>()
+        for req in reqs {
+            for o in (req.results ?? []) {
+                if let s = o.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !s.isEmpty, !seen.contains(s) {
+                    seen.insert(s)
+                    out.append(s)
+                    if out.count >= 10 { return out }
+                }
+            }
+        }
+        return out
+    }
+
     /// Runs a single on-demand pure-CPU OCR pass on the current frame (0% idle CPU, no continuous background polling).
     @discardableResult
     public func runOneShotV3OCR(cgImage: CGImage? = nil, pixelBuffer: CVPixelBuffer? = nil) async -> (lines: [String], qteType: String) {
@@ -2919,6 +3009,9 @@ public final class NativePS5StudioModel: ObservableObject {
         v3LiveOCRLoopTask = nil
         v3LiveOCRLines = []
         v3LiveOCRQTEType = "none"
+        v3EventOCRCachedLines = []
+        v3EventOCRCacheExpiresAtTs = 0
+        v3EventOCRInFlight = false
     }
 
     // MARK: - On-Demand Local MLX VLM (`local_d1/server.py` :8787) & Map Menu Searcher

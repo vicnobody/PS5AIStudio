@@ -2401,6 +2401,56 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertLessThan(nav.correctedNavSteer, -0.20, "Must steer LEFT along Mint-Cyan GPS, not right toward yellow badges: \(nav.correctedNavSteer)")
         XCTAssertLessThan(nav.route.steer4[0], -0.15, "steer4[0] must follow Mint-Cyan route left, got \(nav.route.steer4)")
     }
+
+    func testStage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast() throws {
+        // 1) MinimalObs -> JS ctx.obs.v3LiveOCRSample pass-through + /help/fsm JSON documentation
+        let guardsJS = """
+        globalThis.resetStaticGuards = function() {};
+        globalThis.checkStaticGuards = function(obs, act) { return { stop: false, flags: {} }; };
+        """
+        let probeJS = """
+        registerSkill("probe_stage56_ocr", function*(ctx, cfg) {
+          while (true) {
+            const lines = Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample : [];
+            const joined = lines.join("|");
+            const rejected = joined.indexOf("無法") >= 0 && joined.indexOf("噴漆") >= 0;
+            yield { r2: rejected ? 0.0 : 0.5, l2: rejected ? 0.72 : 0.0, tag: "ocr:" + lines.length + ":" + (rejected ? "reject" : "ok") };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage56_ocr").get()
+        let obs = MinimalObs(
+            s1: "in_vehicle",
+            motion: 0.1,
+            zDelta: 0.0,
+            dt: 1.0 / 60.0,
+            engineRunning: true,
+            v3LiveOCRSample: ["給點顏色噴漆店無法替此載具提供服務。"],
+            mlAct: MinimalAction(),
+            rawFrame: nil
+        )
+        let res = host.step(obs: obs)
+        XCTAssertEqual(res.action.tag, "ocr:1:reject")
+        XCTAssertEqual(res.action.l2, 0.72, accuracy: 1e-4)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertNotNil(obsSchema?["v3LiveOCRSample"], "/help/fsm?format=json obsSchema must document v3LiveOCRSample")
+        XCTAssertTrue((obsSchema?["v3LiveOCRSample"] ?? "").contains("0% idle CPU"))
+
+        // 2) Direct real-frame verification on E89 native 1280x720 Pay 'n' Spray box-truck rejection toast screenshot if present on disk!
+        let realToastPath = "/tmp/e89_toast_720p.png"
+        if let toastPB = loadPNGAsBGRAPixelBuffer(path: realToastPath) {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let lines = NativePS5StudioModel.runV3EventGatedROIOCR(pixelBuffer: toastPB, includeMapCard: false)
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let joined = lines.joined(separator: " ")
+            print("[Stage5.6 Real 720p E89 Toast OCR] \(String(format: "%.1f", ms)) ms | lines=\(lines)")
+            let matched = joined.contains("噴漆") && joined.contains("無法") && (joined.contains("載具") || joined.contains("提供服務"))
+            XCTAssertTrue(matched, "Stage-5.6 ROI OCR must read real 720p E89 Pay 'n' Spray rejection toast, got \(lines)")
+        }
+    }
 }
 
 #if !canImport(XCTest)
@@ -2529,6 +2579,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons() throws {
         try CorridorFusionSensorTests().testStage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons()
     }
+
+    @Test func stage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast() throws {
+        try CorridorFusionSensorTests().testStage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2626,6 +2680,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons", {
             try CorridorFusionSensorTests().testStage553MintCyanGPSAlwaysBeatsYellowAndPurpleMissionIcons()
+        }),
+        ("CorridorFusionSensorTests.testStage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast", {
+            try CorridorFusionSensorTests().testStage56EventGatedROIOCRMinimalObsJSAndRealPayNSprayToast()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
