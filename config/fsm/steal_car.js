@@ -257,8 +257,25 @@
       lockpick: {},
     }, c);
 
+    // Pit Stop 87 (#850 Fix 2 — E87 c06 Box Truck Rear Cargo Door `△ 撬開` Trap!):
+    // Immediately abort if live OCR reports `撬開` / `pry` (box truck rear cargo door loot prompt, NOT a cab door!).
+    function hasCargoPryPromptOcr(obs) {
+      if (!obs || typeof obs !== "object") return false;
+      const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+      for (let i = 0; i < fields.length; i++) {
+        const val = fields[i];
+        if (!val) continue;
+        const txt = Array.isArray(val) ? val.join(" ") : String(val);
+        if (txt.indexOf("撬開") >= 0 || txt.toLowerCase().indexOf("pry") >= 0) return true;
+      }
+      return false;
+    }
+
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
+    }
+    if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) {
+      return { ok: false, reason: "cargo_door_pry_veto", cargoDoorVetoed: true, airStealVetoed: true, bypassed: false, elapsed: 0 };
     }
     if (!globalShadow && !c.assumeAtDoor && isStage53EmptyAirNoCar(ctx.obs)) {
       return { ok: false, reason: "empty_air_no_car_veto", airStealVetoed: true, bypassed: false, elapsed: 0 };

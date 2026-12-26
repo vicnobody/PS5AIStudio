@@ -1531,7 +1531,7 @@
         const dv = clamp(Number(d9[i]) || 0.0, 0.0, 1.0);
         const pv = pole9 ? clamp(Number(pole9[i]) || 0.0, 0.0, 1.0) : 0.0;
         const poleMult = pv >= 0.70 ? 0.15 : (pv >= 0.55 ? 0.55 : 1.0);
-        const bearBonus = 0.18 * Math.max(0.0, 1.0 - Math.abs(CORRIDOR_X[i] - destBearing));
+        const bearBonus = 0.24 * Math.max(0.0, 1.0 - Math.abs(CORRIDOR_X[i] - destBearing));
         const sc = (dv + bearBonus) * poleMult;
         binScores[i] = sc;
         if (sc > bestSc) {
@@ -1554,16 +1554,36 @@
       openDoorwayDepthBias = wSum > 1e-6 ? clamp(xSum / wSum, -1.0, 1.0) : CORRIDOR_X[bestIdx];
     }
 
-    const lx = clamp(0.65 * destBearing + 0.35 * openDoorwayDepthBias, -maxSteer, maxSteer);
+    const lxRaw = clamp(0.68 * destBearing + 0.32 * openDoorwayDepthBias, -maxSteer, maxSteer);
     const hasEgo = Boolean(o.hasEgoField);
     const egoSpd = Number.isFinite(Number(o.egoSpeed)) ? Number(o.egoSpeed) : 0.0;
     const hasMm = obs && obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
     const mm = hasMm ? Number(obs.minimapDiff) : 99.0;
-    let r2 = (hasMm && mm < 3.0) ? 0.36 : 0.32;
+    const liveDistH = (route && route.destInMinimap === true && Number.isFinite(Number(route.destDistNorm)))
+      ? Number(route.destDistNorm)
+      : (Number.isFinite(Number(o.fallbackDestDistNorm)) ? Number(o.fallbackDestDistNorm) : 0.30);
+    const laneH = (obs && obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+    const swRiskH = laneH ? clamp(Number(laneH.onSidewalkRisk) || 0.0, 0.0, 1.0) : 0.0;
+    let lx = lxRaw;
+    let r2 = o.isCoasting === true ? 0.32 : ((hasMm && mm < 3.0) ? 0.35 : 0.32);
     let l2 = 0.0;
-    if (hasEgo && egoSpd >= 0.32 && canPreTurnBrake(obs)) {
+    // Preserve Pit Stop 77 sidewalk-curb nudge when still at outer approach edge (`destDistNorm > 0.52 && onSidewalkRisk >= 0.35`):
+    if (liveDistH > 0.52 && swRiskH >= 0.35 && hasMm && mm < 4.5) {
+      const r9H = (obs && Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) ? obs.corridorRoad9 : null;
+      const leftRH = r9H ? Math.max(Number(r9H[0]) || 0, Number(r9H[1]) || 0, Number(r9H[2]) || 0) : 0;
+      const rightRH = r9H ? Math.max(Number(r9H[6]) || 0, Number(r9H[7]) || 0, Number(r9H[8]) || 0) : 0;
+      const curbOffH = (laneH && Number(laneH.laneConf) >= 0.35 && Number.isFinite(Number(laneH.rightLaneX)) && Math.abs(Number(laneH.rightLaneX)) >= 0.08)
+        ? (Number(laneH.rightLaneX) >= 0 ? 1.0 : -1.0)
+        : (leftRH >= rightRH ? -1.0 : 1.0);
+      lx = clamp(curbOffH * 0.32, -maxSteer, maxSteer);
+      r2 = 0.36;
+      l2 = 0.0;
+    } else if (
+      (hasMm && mm >= 10.5 && canBrakeForward(obs)) ||
+      (hasEgo && egoSpd >= 0.32 && canPreTurnBrake(obs))
+    ) {
       r2 = 0.0;
-      l2 = 0.22;
+      l2 = 0.30;
     }
     return {
       lx: lx,

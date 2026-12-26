@@ -11828,7 +11828,7 @@ test("Pit Stop 86 (v87-pit86 — 1/2 E86 c04 36ft 0★ False-Evade & 90° Turn S
   assert.ok(rMid90.action.r2 <= 0.36 + 1e-6 && rMid90.action.l2 === 0, `at mm=7.5 with 90° GPS, evade_police_drive must cap r2<=0.36 l2=0, got r2=${rMid90.action.r2} l2=${rMid90.action.l2}`);
 });
 
-test("Pit Stop 86 (v87-pit86 — 2/2 Final Garage Homing Stale-Latch Cap): after losing destInMinimap (lastDestDistNorm=0.36 > 0.25), final_garage_homing drops cleanly after <=1.2s instead of latching 5.5s into a guardrail!", () => {
+test("Pit Stop 86 (v87-pit86 — 2/2 Final Garage Homing Stale-Latch Cap): after losing destInMinimap (lastDestDistNorm=0.58 > 0.55 -> <=1.2s; <=0.55 -> <=2.0s; cut immediately if D[4]<0.22), never latches 5.5s into a guardrail!", () => {
   const hostLatch = createHost({ matcher: () => 0.0 });
   hostLatch.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
   let homingTicksAfterDrop = 0;
@@ -11841,15 +11841,80 @@ test("Pit Stop 86 (v87-pit86 — 2/2 Final Garage Homing Stale-Latch Cap): after
       upperHoodLCR: [0.80, 0.82, 0.80],
       corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
       corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.80, 0.80, 0.70, 0.60, 0.50],
-      route: { active: hasDst, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: hasDst, destBearing: hasDst ? -0.60 : 0.0, destDistNorm: hasDst ? 0.36 : 1.0 },
+      route: { active: hasDst, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: hasDst, destBearing: hasDst ? -0.60 : 0.0, destDistNorm: hasDst ? 0.58 : 1.0 },
     }));
     if (step.done) break;
     assert.equal(step.flags.lastMaskedInputs.length, 0);
     if (!hasDst && step.action.tag === "pos:final_garage_homing") homingTicksAfterDrop++;
     if (!hasDst && step.action.tag === "pos:corridor_sf_drive") sawCorridorResume = true;
   }
-  assert.ok(homingTicksAfterDrop <= 13, `after losing destInMinimap at dD=0.36, must release homing <=1.2s (~12 ticks), got ${homingTicksAfterDrop}`);
+  assert.ok(homingTicksAfterDrop <= 13, `after losing destInMinimap at dD=0.58 (>0.55), must release homing <=1.2s (~12 ticks), got ${homingTicksAfterDrop}`);
   assert.equal(sawCorridorResume, true, "must resume pos:corridor_sf_drive cleanly once 1.2s coast expires!");
+});
+
+test("Pit Stop 87 (v88-pit87 — 1/2 Stage-5.5.2 Real-Distance Garage Homing Calibration): (a) 193ft->123ft (destDistNorm=0.80) caps r2<=0.36 (or brakes l2=0.30 at mm>=10.5), (b) 65ft (0.475, bear=-0.42) & 36ft (0.491, bear=-1.00) trigger pos:final_garage_homing straight LEFT into open bay, (c) losing destInMinimap after 0.491 coasts <=2.0s at r2=0.30 and cuts immediately when D[4]<0.22!", () => {
+  const hostCal = createHost({ matcher: () => 0.0 });
+  hostCal.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  const baseCal = (ov) => makeObs(Object.assign({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 6.0, egoSpeed: 0.25, minimapDiff: 7.0,
+    minimapGpsConf: 1.0,
+    upperHoodLCR: [0.80, 0.82, 0.80],
+    corridorDepth9: [0.88, 0.90, 0.86, 0.80, 0.78, 0.70, 0.60, 0.50, 0.45],
+    corridorRoad9:  [0, 0, 0, 0.2, 0.5, 0.5, 0.4, 0.2, 0],
+  }, ov));
+
+  // (a) 123 ft (destDistNorm=0.77): early slowdown r2<=0.36 (and l2>=0.30 at mm=12.0!)
+  const r123Fast = hostCal.tick(baseCal({
+    minimapDiff: 12.0,
+    route: { active: true, steer4: [-0.4, -0.5, -0.55, -0.55], turnAheadDeg: -35, destInMinimap: true, destBearing: -0.55, destDistNorm: 0.77 },
+  }));
+  assert.equal(r123Fast.flags.lastMaskedInputs.length, 0);
+  assert.equal(r123Fast.action.r2, 0);
+  assert.ok(r123Fast.action.l2 >= 0.30, `123ft approach at mm=12.0 must pre-brake l2>=0.30, got l2=${r123Fast.action.l2}`);
+
+  const r123Slow = hostCal.tick(baseCal({
+    minimapDiff: 7.0,
+    route: { active: true, steer4: [-0.4, -0.5, -0.55, -0.55], turnAheadDeg: -35, destInMinimap: true, destBearing: -0.55, destDistNorm: 0.77 },
+  }));
+  assert.ok(r123Slow.action.r2 <= 0.36 + 1e-6, `123ft approach must cap r2<=0.36, got r2=${r123Slow.action.r2}`);
+
+  // (b) Exact E86 36 ft outside open bay (`destDistNorm=0.491, destBearing=-1.00`): fires pos:final_garage_homing hard LEFT!
+  const r36 = hostCal.tick(baseCal({
+    minimapDiff: 5.0,
+    route: { active: true, steer4: [-1.0, -1.0, -1.0, -1.0], turnAheadDeg: -90, destInMinimap: true, destBearing: -1.0, destDistNorm: 0.491 },
+  }));
+  assert.equal(r36.flags.lastMaskedInputs.length, 0);
+  assert.equal(r36.action.tag, "pos:final_garage_homing");
+  assert.ok(r36.action.lx <= -0.75, `36ft lateral bay (bear=-1.0) must hook hard LEFT <=-0.75, got lx=${r36.action.lx}`);
+  assert.ok(r36.action.r2 >= 0.30 && r36.action.r2 <= 0.35 + 1e-6 && r36.action.l2 === 0);
+
+  // (c) Crossed into bay (destIn drops -> 2.0s coast at r2=0.30), then immediately cuts homing when front wall D[4]<0.22!
+  const rCoast = hostCal.tick(baseCal({
+    minimapDiff: 3.5, minimapGpsConf: 0.0,
+    route: { active: false, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: false, destBearing: 0, destDistNorm: 1.0 },
+  }));
+  assert.equal(rCoast.action.tag, "pos:final_garage_homing");
+  assert.ok(rCoast.action.r2 >= 0.30 && rCoast.action.r2 <= 0.32 + 1e-6);
+
+  const rWallCut = hostCal.tick(baseCal({
+    minimapDiff: 2.0, minimapGpsConf: 0.0,
+    corridorDepth9: [0.60, 0.55, 0.40, 0.25, 0.18, 0.25, 0.40, 0.55, 0.60],
+    route: { active: false, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: false, destBearing: 0, destDistNorm: 1.0 },
+  }));
+  assert.notEqual(rWallCut.action.tag, "pos:final_garage_homing", "coasting homing MUST cut immediately when front obstacle D[4]<0.22!");
+});
+
+test("Pit Stop 87 (v88-pit87 — 2/2 Box Truck Rear Cargo Door △撬開 Veto): steal_car immediately vetoes when v3LiveOCRSample reports '△ 撬開' cargo loot prompt (returning cargoDoorVetoed=true with 0 wasted △ presses!)", () => {
+  const hostPry = createHost({ matcher: () => 0.0 });
+  hostPry.start("steal_car", {});
+  const step = hostPry.tick(makeObs({
+    dt: 0.10, s1: "on_foot", qteCls: 1, vehFrac: 0.35, lowerCenterVehFrac: 0.40,
+    v3LiveOCRSample: "△ 撬開 後車廂",
+  }));
+  assert.equal(step.done, true, "steal_car must abort immediately on △ 撬開 rear cargo prompt!");
+  assert.equal(step.result.ok, false);
+  assert.equal(step.result.cargoDoorVetoed, true);
+  assert.equal(step.result.reason, "cargo_door_pry_veto");
 });
 
 // ---------------------------------------------------------------------------

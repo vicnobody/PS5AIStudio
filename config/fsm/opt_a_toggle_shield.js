@@ -1636,28 +1636,35 @@
         }
       }
 
-      // Pit Stop 83 (#833 v84-pit83 — Final-50m Pay 'n' Spray Garage Bay Homing `pos:final_garage_homing`):
-      // When inside the final Pay 'n' Spray forecourt (`destInMinimap && destDistNorm <= 0.40`, OR within 10s of
-      // `destInMinimap` when the cyan GPS line disappears right outside the bay!), disable RoadSemSeg asphalt-pull,
-      // steer cleanly by `0.65 * destBearing + 0.35 * openDoorwayDepthBias`, and hold `r2 = 0.32..0.36, l2 = 0`.
-      // On doorway-frame bump (`mm < 1.2` for >= 2.0s), crisp 1.2s reverse -> realign to open doorway -> roll back in!
+      // Pit Stop 87 (#850 v88-pit87 — Stage-5.5.2 Real-Minimap Calibration!):
+      // Ground-truth Stage-5.5.2 distances: `193->123 ft` = `0.77..0.91`, `65 ft` = `0.475`, `36 ft` (open bay!) = `0.491`!
+      // 1) Active `pos:final_garage_homing` widened to `destInMinimap && destDistNorm <= 0.62` (`0.68*destBearing + 0.32*openDoorwayDepthBias`).
+      // 2) Coast after losing `destInMinimap`: `2.0s` (`r2=0.30`) when `lastDestDistNorm <= 0.55` (crossed into lot/doorway),
+      //    capped at `1.2s` if `lastDestDistNorm > 0.55`, and cut immediately if front obstacle `D[4] < 0.22`!
       const routeHoming = (obs.route && typeof obs.route === "object") ? obs.route : null;
       const liveDestInH = Boolean(routeHoming && routeHoming.destInMinimap === true);
       const liveDestDistH = (routeHoming && Number.isFinite(Number(routeHoming.destDistNorm)))
         ? Number(routeHoming.destDistNorm)
         : 1.0;
-      // Pit Stop 86 (#846 E86 c04 t=82.8..88.3s stale homing latch cure):
-      // When `destInMinimap === false`, allow at most `1.2s` coasting latch (or `2.5s` ONLY if `lastDestDistNorm <= 0.25`),
-      // NEVER holding stale `lx=-0.60` for `5.5s` into a bridge guardrail after losing `destInMinimap`!
-      const maxHomingCoastSec = lastDestDistNorm <= 0.25 ? 2.5 : 1.2;
+      const d4FrontH = (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9 && Number.isFinite(Number(obs.corridorDepth9[4])))
+        ? Number(obs.corridorDepth9[4])
+        : uC;
+      const maxHomingCoastSec = lastDestDistNorm <= 0.55 ? 2.15 : 1.2;
+      const homingCoastingNow = Boolean(
+        !liveDestInH &&
+        sinceDestInMinimapSec <= maxHomingCoastSec &&
+        (Number(obs.minimapGpsConf) || 0) < 0.15 &&
+        lastDestDistNorm <= 0.62 &&
+        d4FrontH >= 0.22
+      );
       const inFinalGarageHoming = Boolean(
         !activeTag &&
         inDrivingContext &&
         !k3EngineOff &&
         !allDrivingOff &&
         C && typeof C.computeFinalGarageHomingAction === "function" && (
-          (liveDestInH && liveDestDistH <= 0.40) ||
-          (sinceDestInMinimapSec <= maxHomingCoastSec && (Number(obs.minimapGpsConf) || 0) < 0.15 && lastDestDistNorm <= 0.40)
+          (liveDestInH && liveDestDistH <= 0.62) ||
+          homingCoastingNow
         )
       );
       if (inFinalGarageHoming) {
@@ -1685,6 +1692,8 @@
           const homAct = C.computeFinalGarageHomingAction(obs, {
             maxSteer: 0.85,
             fallbackDestBearing: lastDestBearing,
+            fallbackDestDistNorm: lastDestDistNorm,
+            isCoasting: homingCoastingNow,
             egoSpeed: egoInfo.egoSpeed,
             hasEgoField: egoInfo.hasEgoField,
           });
@@ -1730,6 +1739,17 @@
             obsForCorridor, uL, uC, uR, liveCfg.corridorParams, egoInfo.egoSpeed, egoInfo.hasEgoField, capHighSpeedLx
           );
           Object.assign(act, cAct);
+          // Pit Stop 87 (#850 Stage-5.5.2 Early Approach Slowdown `193ft -> 123ft`, `destDistNorm <= 0.90`):
+          if (liveDestInH && liveDestDistH <= 0.90) {
+            const hasMmEarlyH = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+            const mmEarlyH = hasMmEarlyH ? Number(obs.minimapDiff) : 0.0;
+            if (hasMmEarlyH && mmEarlyH >= 10.5 && C.canBrakeForward(obs)) {
+              act.r2 = 0.0;
+              act.l2 = Math.max(Number(act.l2) || 0.0, 0.30);
+            } else {
+              act.r2 = Math.min(Number(act.r2) || 0.0, 0.36);
+            }
+          }
           activeTag = makeTag("corridor_sf_drive", toggles, true);
           corridorTookOver = true;
         } else if (inDrivingContext && !k3EngineOff && lowConfCorridorCond) {

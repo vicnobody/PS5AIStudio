@@ -1080,14 +1080,18 @@
           }
         }
 
-        // Pit Stop 84 (#837 E84 c02 `destIn=1,029` under `1★`!):
-        // Wire dedicated `pos:final_garage_homing` directly inside `evade_police_drive` when `obs.route?.destInMinimap`
-        // && `destDistNorm <= 0.45` (entering Pay 'n' Spray clears `1★` AND opens Sell/Repair!).
+        // Pit Stop 84 (#837) + Pit Stop 87 (#850 Stage-5.5.2 Real-Minimap Calibration!):
+        // 1) Active `pos:final_garage_homing` inside `evade_police_drive` widened to `destDistNorm <= 0.62` (65ft=0.475, 36ft=0.491!).
+        // 2) Early Approach Slowdown (`destDistNorm <= 0.90`): cap `r2 <= 0.36` (or brake `l2=0.30` at `mm >= 10.5`) from `193ft -> 123ft`!
         const routeEvHom = (obs.route && typeof obs.route === "object") ? obs.route : null;
+        const liveDestEvH = Boolean(routeEvHom && routeEvHom.destInMinimap === true);
+        const liveDistEvH = (routeEvHom && Number.isFinite(Number(routeEvHom.destDistNorm)))
+          ? Number(routeEvHom.destDistNorm)
+          : 1.0;
         const evadeFinalGarageHoming = Boolean(
           tag === "pos:evade_police_drive" &&
-          routeEvHom && routeEvHom.destInMinimap === true &&
-          (Number(routeEvHom.destDistNorm) <= 0.45 || !Number.isFinite(Number(routeEvHom.destDistNorm))) &&
+          liveDestEvH &&
+          liveDistEvH <= 0.62 &&
           uC >= 0.22 && D[4] >= 0.22 &&
           C && typeof C.computeFinalGarageHomingAction === "function"
         );
@@ -1116,6 +1120,14 @@
           lx = s5Ev.lx;
           r2 = s5Ev.r2;
           l2 = s5Ev.l2;
+          if (liveDestEvH && liveDistEvH <= 0.90) {
+            if (hasMmEvPre && mmEvPre >= 10.5 && C && typeof C.canBrakeForward === "function" && C.canBrakeForward(obs)) {
+              r2 = 0.0;
+              l2 = Math.max(l2, 0.30);
+            } else {
+              r2 = Math.min(r2, 0.36);
+            }
+          }
         }
 
         // Pit Stop 86 (#846 E86 c04 t=31..35s `123 ft -> 36 ft` past open Delgado & Sons Pay 'n' Spray bay!):
