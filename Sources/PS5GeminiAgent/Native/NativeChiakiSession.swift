@@ -286,6 +286,14 @@ public final class NativePS5StudioModel: ObservableObject {
                 }
                 return V3ClipActionSnapshot.diverges(cur.appliedAction, mlAct)
             }()
+            let qteClsInt: Int = {
+                switch out.s1.qte {
+                case .none: return 0
+                case .doorPrompt: return 1
+                case .lockpickHotwire: return 2
+                case .menuConfirm: return 3
+                }
+            }()
             let merged = V3ClipFrameTelemetry(
                 s1State: out.s1.state.rawValue,
                 motionEma: out.s1.motionEma,
@@ -305,7 +313,28 @@ public final class NativePS5StudioModel: ObservableObject {
                 fsmAction: cur.fsmAction,
                 mlAct: mlAct,
                 appliedAction: cur.appliedAction,
-                divergenceDetected: divergence
+                divergenceDetected: divergence,
+                egoSpeed: out.egoSpeed,
+                closingRateC: out.closingRateC,
+                depthCue6: out.depthCue6,
+                corridorDepth9: out.s1.corridorDepth9,
+                roadSeg9: out.s1.corridorRoad9,
+                poleProx9: out.s1.poleProx9,
+                pillarCenterProx: out.s1.pillarCenterProx,
+                minimapGpsConf: out.s1.minimapGpsConf,
+                minimapNavSteer: out.s1.minimapNavSteer,
+                minimapNearSteer: out.s1.minimapNav.minimapNearSteer,
+                minimapFarSteer: out.s1.minimapNav.minimapFarSteer,
+                minimapTurnAhead: out.s1.minimapNav.minimapTurnAhead,
+                minimapDiff: out.s1.minimapDiff,
+                stuckProb: out.s0.stuckProb,
+                visionStuckProb: out.s1.visionStuckProb,
+                flowMagMean: out.flowMagMean,
+                qteCls: qteClsInt,
+                qteProb: out.s1.qteConfidence,
+                roadFrac: out.s1.roadFrac,
+                vehFrac: out.s1.vehFrac,
+                waterFrac: out.s1.waterFrac
             )
             latest = merged
             latestDict = merged.toDictionary()
@@ -2491,6 +2520,15 @@ public final class NativePS5StudioModel: ObservableObject {
             return false
         }()
 
+        let qteClsInt: Int = {
+            switch out.s1.qte {
+            case .none: return 0
+            case .doorPrompt: return 1
+            case .lockpickHotwire: return 2
+            case .menuConfirm: return 3
+            }
+        }()
+
         return V3ClipFrameTelemetry(
             s1State: out.valid ? out.s1.state.rawValue : "unknown",
             motionEma: out.s1.motionEma,
@@ -2510,7 +2548,28 @@ public final class NativePS5StudioModel: ObservableObject {
             fsmAction: fsmAct,
             mlAct: mlAct,
             appliedAction: appliedAct,
-            divergenceDetected: divergence
+            divergenceDetected: divergence,
+            egoSpeed: out.egoSpeed,
+            closingRateC: out.closingRateC,
+            depthCue6: out.depthCue6,
+            corridorDepth9: out.s1.corridorDepth9,
+            roadSeg9: out.s1.corridorRoad9,
+            poleProx9: out.s1.poleProx9,
+            pillarCenterProx: out.s1.pillarCenterProx,
+            minimapGpsConf: out.s1.minimapGpsConf,
+            minimapNavSteer: out.s1.minimapNavSteer,
+            minimapNearSteer: out.s1.minimapNav.minimapNearSteer,
+            minimapFarSteer: out.s1.minimapNav.minimapFarSteer,
+            minimapTurnAhead: out.s1.minimapNav.minimapTurnAhead,
+            minimapDiff: out.s1.minimapDiff,
+            stuckProb: out.s0.stuckProb,
+            visionStuckProb: out.s1.visionStuckProb,
+            flowMagMean: out.flowMagMean,
+            qteCls: qteClsInt,
+            qteProb: out.s1.qteConfidence,
+            roadFrac: out.s1.roadFrac,
+            vehFrac: out.s1.vehFrac,
+            waterFrac: out.s1.waterFrac
         )
     }
 

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "bundleVersion": "2026.12.25-sprint-v55-pit54",
+  "bundleVersion": "2026.12.25-sprint-v57-pit56",
   "description": "100% SF End-to-End Sell Car + Survival SFs (evade_police_sf, swim_to_shore_sf) dependency-ordered hot-load bundle for 0.2s pit-stop deployment via POST /api/v3/fsm/load.",
   "loadEndpoint": "/api/v3/fsm/load",
   "overridesEndpoint": "/api/v3/fsm/overrides",

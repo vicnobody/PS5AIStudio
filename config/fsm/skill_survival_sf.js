@@ -864,6 +864,62 @@
         let l2 = 0;
         let tag = "pos:evade_police_drive";
 
+        // Pit Stop 56 (#712 HD Diagnostic f2257 75.23s `右轉 9 英尺 ↱` 0.15mi Pay 'n' Spray breakthrough!):
+        // Previously `evade_police_drive` ignored Mint-Cyan GPS and steered LEFT (-0.42) away from Pay 'n' Spray!
+        // When Mint-Cyan GPS is live (`minimapGpsConf >= 0.45`) and front corridor + center poles are clear
+        // (`uC >= 0.42`, `D[4] >= 0.35`, `centerPoleMax < 0.65`) with no turn-side barrier (`poleProx9 < 0.78`),
+        // blend `minimapNearSteer`/`minimapNavSteer` (+ Stage-2 `minimapFarSteer`/`minimapTurnAhead` early lookahead)
+        // at `w = 0.55..0.65` so fleeing `1★` police drives TOWARD Pay 'n' Spray while keeping obstacle/pole safety!
+        const gpsConfEv = Number(obs.minimapGpsConf) || 0.0;
+        const rawNearSteerEv = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+          ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0)
+          : ((obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+            ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+            : null);
+        const rawFarSteerEv = (obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer)))
+          ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0)
+          : null;
+        const turnAheadEv = (obs.minimapTurnAhead !== undefined && obs.minimapTurnAhead !== null && Number.isFinite(Number(obs.minimapTurnAhead)))
+          ? clamp(Number(obs.minimapTurnAhead), 0.0, 1.0)
+          : 0.0;
+        const hasPole9Ev = Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9;
+        const centerPoleMaxEv = Math.max(
+          Number(obs.pillarCenterProx) || 0.0,
+          hasPole9Ev ? (Number(obs.poleProx9[3]) || 0.0) : 0.0,
+          hasPole9Ev ? (Number(obs.poleProx9[4]) || 0.0) : 0.0,
+          hasPole9Ev ? (Number(obs.poleProx9[5]) || 0.0) : 0.0
+        );
+        let gpsSteerEv = rawNearSteerEv;
+        let gpsAlignedActiveEv = false;
+        if (gpsConfEv >= 0.45 && rawNearSteerEv !== null && uC >= 0.42 && D[4] >= 0.35 && centerPoleMaxEv < 0.65) {
+          if (rawFarSteerEv !== null && turnAheadEv >= 0.35 && Math.abs(rawFarSteerEv) >= 0.25) {
+            const farBlendEv = clamp(turnAheadEv * 0.50, 0.20, 0.50);
+            gpsSteerEv = clamp(rawNearSteerEv * (1.0 - farBlendEv) + rawFarSteerEv * farBlendEv, -1.0, 1.0);
+          }
+          let turnSideBlockedEv = false;
+          if (Math.abs(gpsSteerEv) >= 0.22) {
+            let sidePoleMax = 0.0;
+            let sideDepthMax = 0.0;
+            for (let j = 0; j < 9; j++) {
+              const onSide = gpsSteerEv < 0 ? (j <= 2) : (j >= 6);
+              if (!onSide) continue;
+              if (hasPole9Ev && Number.isFinite(Number(obs.poleProx9[j])) && Number(obs.poleProx9[j]) > sidePoleMax) {
+                sidePoleMax = Number(obs.poleProx9[j]);
+              }
+              if (D[j] > sideDepthMax) sideDepthMax = D[j];
+            }
+            if (sidePoleMax >= 0.78 || sideDepthMax < 0.30) turnSideBlockedEv = true;
+          }
+          if (!turnSideBlockedEv) {
+            const wGpsEv = (Math.abs(gpsSteerEv) >= 0.60 && turnAheadEv >= 0.65)
+              ? 0.72
+              : ((Math.abs(gpsSteerEv) >= 0.45 || turnAheadEv >= 0.55) ? 0.65 : 0.55);
+            const blendedX = (1.0 - wGpsEv) * target.xStar + wGpsEv * gpsSteerEv;
+            lx = clamp(blendedX * p.steerGain, -p.maxSteer, p.maxSteer);
+            gpsAlignedActiveEv = true;
+          }
+        }
+
         // Pit Stop 35 (#608 Fix B — c07 anti-bust throttle & 1.2s low-egoSpeed reverse escape):
         // Keep brisk escape throttle (`r2 >= 0.72`) on open asphalt while preserving Pit Stop 8 dock safety off-road,
         // and detect low-egoSpeed cruiser pins (`egoSpeed < 0.12 && motion < 2.8`) within 1.2s so cops never walk up and bust!
@@ -892,14 +948,26 @@
           r2 = clamp(Math.min(0.72, Math.max(p.minEscapeR2, p.escapeCruiseR2 * 0.78)), 0.45, 0.72);
         }
 
-        // High-speed stability cap (kept wide enough for evasive lane changes)
+        // High-speed stability cap + GPS-turn & high-risk slowdown (keeping anti-bust floor >= 0.48)
         const hasEgoFieldEv = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
         const egoSpeed = hasEgoFieldEv ? Number(obs.egoSpeed) : 0;
-        if (tag === "pos:evade_police_drive" && egoSpeed > 0.45) {
-          const hsCap = C && typeof C.computeHighSpeedLxCap === "function"
-            ? C.computeHighSpeedLxCap(egoSpeed, 0.45, 0.78, 0.62, 0.40)
-            : 0.50;
-          lx = clamp(lx, -hsCap, hsCap);
+        const riskProbEv = Number(obs.rawNeuralRiskProb) || 0.0;
+        if (tag === "pos:evade_police_drive") {
+          if (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.42 && egoSpeed >= 0.36) {
+            r2 = Math.min(r2, 0.52);
+          }
+          if (riskProbEv >= 0.45 && egoSpeed >= 0.28) {
+            r2 = Math.min(r2, 0.48);
+          }
+          if (egoSpeed > 0.45) {
+            const hsCap = C && typeof C.computeHighSpeedLxCap === "function"
+              ? C.computeHighSpeedLxCap(egoSpeed, 0.45, 0.78, 0.62, 0.40)
+              : 0.50;
+            const effHsCap = (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.45 && egoSpeed < 0.55)
+              ? Math.max(hsCap, 0.68)
+              : hsCap;
+            lx = clamp(lx, -effHsCap, effHsCap);
+          }
         }
 
         // Detect roadblock / cruiser pin: low motion (< pinnedMotionMax), low V3.3 egoSpeed (< 0.12 even with siren motion=1.44!),

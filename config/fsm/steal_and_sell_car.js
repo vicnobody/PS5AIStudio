@@ -1373,6 +1373,21 @@
     );
   }
 
+  // Pit Stop 55 (#708 Epoch 55 c06/c07 54s swimming `corridor_sf_drive` leak):
+  // True whenever `潛水 R1` CV prompt is active OR `s1 === "in_water"` without seated vehicle proof
+  // (`vehFrac < 0.08 && minimapGpsConf < 0.35 && !engineRunning`). Prevents `steal_car`, `pos:steal_getaway`,
+  // and `opt_a_toggle_shield` (`pos:corridor_sf_drive`) from ever running while Jason is swimming!
+  function isSwimmingWithoutCar(obs, ctx) {
+    if (!obs || obs.s1 === "menu" || obs.s1 === "map" || obs.s1 === "in_vehicle") return false;
+    if ((Number(obs.minimapGpsConf) || 0) >= 0.35) return false;
+    const S = globalThis.__FSM_SURVIVAL_SF__;
+    if (S && typeof S.matchSwimDivePromptCv === "function" && S.matchSwimDivePromptCv(obs, ctx) >= 0.66) {
+      return true;
+    }
+    const noVehProof = (Number(obs.vehFrac) || 0) < 0.08 && !Boolean(obs.engineRunning);
+    return Boolean(obs.s1 === "in_water" && noVehProof);
+  }
+
   function hasOnFootCorridorObs(obs) {
     const C = globalThis.__FSM_DRIVING_CORE__;
     if (C && typeof C.hasActiveOnFootCorridorSensors === "function") {
@@ -2305,6 +2320,87 @@
                 jogBrick += jdt;
                 onFootNoVehicleSec += jdt;
               }
+              // Pit Stop 56 (#712 Epoch 56 c05/c06 metro turnstile brick-tile plaza `3x AIR_STL` fix):
+              // When still inside a zero-vehicle, zero-road brick-tile plaza (`vehFrac < 0.03 && roadFrac < 0.05
+              // && maxRoad9 < 0.08`), sprint briskly out (4.5s `pos:phantom_steal_road_escape`, `cross`, K6-clean)
+              // toward deepest open corridor / road asphalt instead of looping `AIR_STL` on empty tiles!
+              const r9Plaza = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
+                ? ctx.obs.corridorRoad9 : null;
+              let maxRPlaza = Number(ctx.obs && ctx.obs.roadFrac) || 0.0;
+              if (r9Plaza) {
+                for (let pi = 0; pi < 9; pi++) {
+                  const rv = Number(r9Plaza[pi]) || 0.0;
+                  if (rv > maxRPlaza) maxRPlaza = rv;
+                }
+              }
+              const hasExplicitRoadFracPlaza = Boolean(
+                ctx.obs &&
+                ctx.obs.roadFrac !== undefined &&
+                ctx.obs.roadFrac !== null &&
+                Number.isFinite(Number(ctx.obs.roadFrac))
+              );
+              const inZeroVehTilePlaza = Boolean(
+                ctx.obs &&
+                ctx.obs.s1 === "on_foot" &&
+                hasExplicitVehicleObs(ctx.obs) &&
+                hasExplicitRoadFracPlaza &&
+                (Number(ctx.obs.vehFrac) || 0) < 0.03 &&
+                (Number(ctx.obs.roadFrac) || 0) < 0.05 &&
+                maxRPlaza < 0.08
+              );
+              if (inZeroVehTilePlaza) {
+                const plazaSign = (summary.searchAttempts % 2 === 0) ? 1.0 : -1.0;
+                let ptEsc = 0;
+                while (ptEsc < 4.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  if ((Number(ctx.obs.vehFrac) || 0) >= 0.08 || (Number(ctx.obs.roadFrac) || 0) >= 0.18) break;
+                  cycleYielded = true;
+                  const d9p = Array.isArray(ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9 ? ctx.obs.corridorDepth9 : null;
+                  const r9p = Array.isArray(ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9 ? ctx.obs.corridorRoad9 : null;
+                  const hoodP = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3 ? ctx.obs.upperHoodLCR : [0.85, 0.85, 0.85];
+                  let pLx = 0.45 * plazaSign;
+                  let pRx = 0.35 * plazaSign;
+                  let pLy = -1.0;
+                  if (d9p) {
+                    let bestPSc = -1;
+                    let bestPBi = 4;
+                    for (let bi = 0; bi < 9; bi++) {
+                      const dv = Number(d9p[bi]) || 0;
+                      const rv = r9p ? (Number(r9p[bi]) || 0) : 0;
+                      const sc = dv >= 0.30 ? (3.5 * rv + 0.8 * dv) : (dv * 0.25);
+                      if (sc > bestPSc) { bestPSc = sc; bestPBi = bi; }
+                    }
+                    pLx = Math.max(-0.85, Math.min(0.85, (bestPBi - 4) * 0.22));
+                    pRx = Math.max(-0.42, Math.min(0.42, pLx * 0.50));
+                  }
+                  if (Number(hoodP[1]) < 0.32) {
+                    const openP = Number(hoodP[2]) >= Number(hoodP[0]) ? 1.0 : -1.0;
+                    pLx = 0.85 * openP;
+                    pRx = 0.42 * openP;
+                    pLy = 0.55;
+                  }
+                  yield {
+                    lx: Number(pLx.toFixed(3)),
+                    ly: pLy,
+                    rx: Number(pRx.toFixed(3)),
+                    ry: 0,
+                    r2: 0,
+                    l2: 0,
+                    buttons: ["cross"],
+                    stage: "on_foot",
+                    tag: "pos:phantom_steal_road_escape",
+                  };
+                  const pdt = stepDt(ctx.obs);
+                  ptEsc += pdt;
+                  onFootNoVehicleSec += pdt;
+                }
+              }
+            }
+            if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
+              causalVehicleLatched = false;
+              cycleYielded = true;
+              yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+              cycleMissedSteal = true;
+              break;
             }
             const justDockedOnFoot = Boolean(summary.lastNearDoorReason === "target_docked" && ctx.obs.s1 === "on_foot");
             if ((justDockedOnFoot || !confirmedInVehicleDuringSearch(ctx.obs, 0)) && ctx.obs.s1 !== "menu" && !emptyAirNoDoorOnLive) {
@@ -2380,7 +2476,16 @@
                     onFootNoVehicleSec += j1dt;
                   }
                 }
-                if (consecutiveStealFails >= 2) {
+                const zeroVehTileAfterFail = Boolean(
+                  ctx.obs &&
+                  hasExplicitVehicleObs(ctx.obs) &&
+                  ctx.obs.roadFrac !== undefined &&
+                  ctx.obs.roadFrac !== null &&
+                  Number.isFinite(Number(ctx.obs.roadFrac)) &&
+                  (Number(ctx.obs.vehFrac) || 0) < 0.03 &&
+                  (Number(ctx.obs.roadFrac) || 0) < 0.05
+                );
+                if (consecutiveStealFails >= 2 || zeroVehTileAfterFail) {
                   suppressFlankingNext = true;
                   failedWalkawayCount++;
                   const walkSign = (consecutiveStealFails % 2 === 0) ? 1.0 : -1.0;
@@ -2507,6 +2612,16 @@
         const effGetawayCfgSec = (liveOvGetaway && liveOvGetaway.postStealGetawaySec !== undefined && Number.isFinite(Number(liveOvGetaway.postStealGetawaySec)))
           ? Number(liveOvGetaway.postStealGetawaySec)
           : Number(o.postStealGetawaySec);
+        if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
+          causalVehicleLatched = false;
+          stoleThisCycle = false;
+          cycleYielded = true;
+          yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+          if (!continuous) {
+            return { ok: false, stage: "swim_to_shore_sf", reason: "swimming_without_car", summary: summary };
+          }
+          continue;
+        }
         if (
           stoleThisCycle &&
           !globalShadow &&
@@ -2521,6 +2636,10 @@
           const getawayR2 = Math.min(Math.max(Number(o.postStealGetawayR2) || 0.65, 0.2), 1.0);
           let gt = 0;
           while (gt < getawayCap && ctx.obs.s1 !== "menu" && (ctx.obs.s1 === "in_vehicle" || hotwiredThisCycle || gt < 1.8)) {
+            if (isSwimmingWithoutCar(ctx.obs, ctx)) {
+              causalVehicleLatched = false;
+              break;
+            }
             const hood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
               ? ctx.obs.upperHoodLCR
               : [0.85, 0.85, 0.85];
@@ -2628,6 +2747,13 @@
         let noGpsSlicesInVeh = 0;
         let noGpsReversesInVeh = 0;
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
+          if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            cycleYielded = true;
+            yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 22.0 }, c.swim || {}));
+            break;
+          }
           if (ctx.flags && ctx.flags.k3NeedsHotwire) {
             cycleYielded = true;
             const hwPre = yield* ctx.call("k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));

@@ -671,7 +671,27 @@
       }
     }
     const medianRoadRecovery = Boolean(hasRoad9 && maxRoad9 >= 0.25 && R[4] < 0.15 && !Boolean(obs.gpsUturnNeeded));
-    if (medianRoadRecovery) {
+    // Pit Stop 55 (#708 Epoch 55 c03/c04 drawbridge raised pedestrian sidewalk chute guard):
+    // When squeezed between concrete parapets/railings on BOTH outer edges (`poleProx9 >= 0.60` left & right)
+    // with low concrete center roadSeg (`centerRoadAvg < 0.30`) while wide asphalt (`>= 0.45`, diff >= 0.22)
+    // is visible directly to one side, treat as off-road recovery and bias cleanly back onto the roadway!
+    const leftEdgePoleMax = hasPoleProx9 ? Math.max(Number(obs.poleProx9[0]) || 0, Number(obs.poleProx9[1]) || 0) : 0;
+    const rightEdgePoleMax = hasPoleProx9 ? Math.max(Number(obs.poleProx9[7]) || 0, Number(obs.poleProx9[8]) || 0) : 0;
+    const leftRoadMax = hasRoad9 ? Math.max(R[0], R[1], R[2]) : 0;
+    const rightRoadMax = hasRoad9 ? Math.max(R[6], R[7], R[8]) : 0;
+    const centerRoadAvg = hasRoad9 ? ((R[3] + R[4] + R[5]) / 3.0) : 1.0;
+    const narrowSidewalkChute = Boolean(
+      hasPoleProx9 &&
+      hasRoad9 &&
+      leftEdgePoleMax >= 0.60 &&
+      rightEdgePoleMax >= 0.60 &&
+      centerRoadAvg < 0.30 &&
+      Math.max(leftRoadMax, rightRoadMax) >= 0.45 &&
+      Math.abs(leftRoadMax - rightRoadMax) >= 0.22 &&
+      !Boolean(obs.gpsUturnNeeded)
+    );
+    const roadRecoveryMode = medianRoadRecovery || narrowSidewalkChute;
+    if (roadRecoveryMode) {
       wNavEff = Math.min(wNavEff, 0.18);
     }
 
@@ -681,11 +701,11 @@
     const fovBlind90Dir = Number(obs._fovBlind90TurnDir) || 0.0;
     delete obs._fovBlind90TurnOverride;
     delete obs._fovBlind90TurnDir;
-    const sharpGpsKernel = (!medianRoadRecovery && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.38);
-    const wRoadEff = fovBlind90Active ? (wRoad * 0.30) : (medianRoadRecovery ? Math.max(wRoad, 0.78) : wRoad);
-    const wRoadNoNavEff = medianRoadRecovery ? Math.max(wRoadNoNav, 0.85) : wRoadNoNav;
-    const wCenterEff = fovBlind90Active ? (wCenter * 0.20) : (medianRoadRecovery ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter));
-    const wCenterNoNavEff = medianRoadRecovery ? (wCenterNoNav * 0.25) : wCenterNoNav;
+    const sharpGpsKernel = (!roadRecoveryMode && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.38);
+    const wRoadEff = fovBlind90Active ? (wRoad * 0.30) : (roadRecoveryMode ? Math.max(wRoad, 0.82) : wRoad);
+    const wRoadNoNavEff = roadRecoveryMode ? Math.max(wRoadNoNav, 0.88) : wRoadNoNav;
+    const wCenterEff = fovBlind90Active ? (wCenter * 0.20) : (roadRecoveryMode ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter));
+    const wCenterNoNavEff = roadRecoveryMode ? (wCenterNoNav * 0.25) : wCenterNoNav;
     const navSigmaSq2 = sharpGpsKernel ? (2.0 * 0.24 * 0.24) : (2.0 * 0.35 * 0.35);
     const scores = new Array(9);
     let bestIdx = 4;
@@ -742,6 +762,13 @@
     }
 
     let lx = clamp(xStar * corridorSteerGain, -maxSteer, maxSteer);
+    // Pit Stop 55 (#708): Narrow bridge sidewalk chute — ensure decisive steering back onto wide adjacent asphalt!
+    if (narrowSidewalkChute) {
+      const chuteAsphaltSign = leftRoadMax > rightRoadMax ? -1.0 : 1.0;
+      if (lx * chuteAsphaltSign < 0.35) {
+        lx = clamp(chuteAsphaltSign * 0.48, -maxSteer, maxSteer);
+      }
+    }
     // Pit Stop 50 (#686): When FOV-blind 90° Mint-Cyan turn override is active, commit decisive steering lock
     // (`|lx| in [0.68..0.88]`) in the GPS turn direction so the nose swings into the 90° Pay 'n' Spray cross-street!
     if (fovBlind90Active && Math.abs(fovBlind90Dir) >= 0.35) {
@@ -784,7 +811,9 @@
     // without fishtailing; keep `r2 <= 0.45` when stalled off-road `motion < 1.2` so curb climbs & `wallWedge` trigger cleanly!).
     const offRoadNow = (hasRoad9 && maxRoad9 < 0.20) || (Number.isFinite(roadFracVal) && roadFracVal > 0.0 && roadFracVal < 0.20);
     const obsMotionNow = Number(obs.motion) || 0;
-    if (medianRoadRecovery || (offRoadNow && obsMotionNow >= 1.2)) {
+    if (narrowSidewalkChute) {
+      r2 = Math.min(r2, 0.36);
+    } else if (medianRoadRecovery || (offRoadNow && obsMotionNow >= 1.2)) {
       r2 = Math.min(r2, 0.38);
     } else if (offRoadNow || dChosen < 0.42 || maxCenterPoleRisk >= 0.65) {
       r2 = Math.min(r2, 0.45);

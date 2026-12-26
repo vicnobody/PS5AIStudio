@@ -501,18 +501,33 @@
       // High-priority Survival Reflex Interrupts (swim_to_shore_sf -> evade_police_sf)
       // Epoch 14 Mid-Run Hotfix #1: Debounce `isInWaterNow` (`>= 0.45s` while driving/latched) so a 1-frame VisionV31
       // `is_in_water` blip on sunny concrete/silver paint NEVER aborts a Pay 'n' Spray drive and wipes `causalVehicleLatched`!
+      // Pit Stop 55 (#708 Epoch 55 c06/c07 54s swimming `corridor_sf_drive` leak):
+      // Whenever `matchSwimDivePromptCv` (`潛水 R1`) is active (while not `s1==="in_vehicle"` & `minimapGpsConf < 0.35`)
+      // OR `s1 === "in_water"` without seated vehicle proof (`vehFrac < 0.08 && minimapGpsConf < 0.35 && !engineRunning`),
+      // IMMEDIATELY abort driving (0s debounce, clear `causalVehicleLatched`) and hand off to `swim_to_shore_sf`!
       const S = globalThis.__FSM_SURVIVAL_SF__;
       if (!allDrivingOff && c.disableSurvivalReflex !== true && S && obs.s1 !== "menu" && obs.s1 !== "map") {
-        const rawInWater = typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, ctx);
+        const divePromptScNow = (typeof S.matchSwimDivePromptCv === "function") ? S.matchSwimDivePromptCv(obs, ctx) : 0.0;
+        const hasSeatedVehProofWater = Boolean(
+          obs.s1 === "in_vehicle" ||
+          (Number(obs.vehFrac) || 0) >= 0.08 ||
+          (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
+          Boolean(obs.engineRunning)
+        );
+        const immediateSwimNoCar = Boolean(
+          (divePromptScNow >= 0.66 && obs.s1 !== "in_vehicle" && (Number(obs.minimapGpsConf) || 0) < 0.35) ||
+          (obs.s1 === "in_water" && !hasSeatedVehProofWater)
+        );
+        const rawInWater = immediateSwimNoCar || (typeof S.isInWaterNow === "function" && S.isInWaterNow(obs, ctx));
         if (rawInWater) {
           waterInterruptSec += dt;
         } else {
           waterInterruptSec = 0;
         }
-        const waterConfirmedInDrive = rawInWater && (
+        const waterConfirmedInDrive = immediateSwimNoCar || (rawInWater && (
           waterInterruptSec >= 0.45 ||
           (!everInVehicle && !causalVehicleLatched && obs.s1 === "in_water")
-        );
+        ));
         if (waterConfirmedInDrive) {
           waterInterruptSec = 0;
           survivalInterrupts++;
@@ -521,10 +536,15 @@
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
           unstuckLeftSec = 0;
+          if (immediateSwimNoCar) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+          }
           const swimRes = yield* ctx.call("swim_to_shore_sf", Object.assign({ maxDurationSec: 18.0 }, c.swim || {}));
           elapsed += (swimRes && Number(swimRes.elapsed)) ? Number(swimRes.elapsed) : dt;
-          if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "in_water") {
+          if (ctx.obs && ctx.obs.s1 !== "in_vehicle") {
             causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
             if (exitOnStateChange) {
               return {
                 ok: true,

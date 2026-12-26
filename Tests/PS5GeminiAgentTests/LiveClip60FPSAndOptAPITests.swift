@@ -178,6 +178,96 @@ final class LiveClip60FPSAndOptAPITests: XCTestCase {
         try requireTrue(fileSize > 512, "Expected non-empty MP4 file (>512 bytes), got \(fileSize)")
     }
 
+    func testStage4FullModelTelemetrySerializationToJsonl() throws {
+        let tmpProj = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stage4_tel_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpProj, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpProj) }
+
+        let recorder = V3LiveClipRecorder()
+        let recCfg = V3LiveClipConfig(durationSec: 2.0, fps: 30, label: "stage4_tel")
+        _ = try recorder.start(projectDir: tmpProj.path, config: recCfg)
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_vehicle",
+            motionEma: 8.42,
+            upperHoodLCR: [0.78, 0.82, 0.74],
+            rawFrameDiff: 4.15,
+            actConf: 0.88,
+            rawActConf: 0.99,
+            oodConf: 0.92,
+            rawNeuralRiskProb: 0.31,
+            fsmActive: true,
+            fsmDryRun: false,
+            fsmTag: "pos:corridor_sf_drive",
+            fsmAction: V3ClipActionSnapshot(lx: -0.35, r2: 0.46, tag: "pos:corridor_sf_drive"),
+            mlAct: V3ClipActionSnapshot(lx: -0.10, r2: 0.50, tag: "NONE"),
+            appliedAction: V3ClipActionSnapshot(lx: -0.35, r2: 0.46, tag: "pos:corridor_sf_drive"),
+            divergenceDetected: true,
+            egoSpeed: 0.42,
+            closingRateC: 0.08,
+            depthCue6: [0.22, 0.18, 0.26, 0.01, 0.03, -0.02],
+            corridorDepth9: [0.80, 0.82, 0.85, 0.88, 0.90, 0.84, 0.75, 0.65, 0.55],
+            roadSeg9: [0.20, 0.45, 0.75, 0.85, 0.90, 0.82, 0.55, 0.20, 0.05],
+            poleProx9: [0.12, 0.14, 0.15, 0.18, 0.16, 0.22, 0.88, 0.20, 0.11],
+            pillarCenterProx: 0.18,
+            minimapGpsConf: 0.91,
+            minimapNavSteer: -0.24,
+            minimapNearSteer: -0.08,
+            minimapFarSteer: -0.76,
+            minimapTurnAhead: 0.84,
+            minimapDiff: 9.45,
+            stuckProb: 0.05,
+            visionStuckProb: 0.04,
+            flowMagMean: 0.062,
+            qteCls: 2,
+            qteProb: 0.81,
+            roadFrac: 0.48,
+            vehFrac: 0.19,
+            waterFrac: 0.01
+        )
+
+        let baseTs = Date().timeIntervalSinceReferenceDate + 0.01
+        for i in 0..<6 {
+            let pb = try Self.makeSyntheticQTEPixelBuffer(width: 320, height: 180, includePromptRing: false, frameIndex: i)
+            recorder.appendFrameIfDue(pixelBuffer: pb, nowTs: baseTs + Double(i) * (1.0 / 30.0), telemetry: tel)
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        var stopOut: (meta: V3LiveClipMeta?, wasRecording: Bool, wasStepMode: Bool) = (nil, false, false)
+        Task {
+            stopOut = await recorder.stop(stopReason: "stage4_test_done")
+            sem.signal()
+        }
+        try requireTrue(sem.wait(timeout: .now() + 8.0) == .success, "Timed out awaiting stage4 clip stop")
+        guard let meta = stopOut.meta else {
+            throw Clip60OptAPITestFailure(message: "Expected finalized V3LiveClipMeta")
+        }
+        let raw = try String(contentsOfFile: meta.telemetryPath, encoding: .utf8)
+        let lines = raw.split(separator: "\n")
+        try requireTrue(!lines.isEmpty, "Expected >= 1 JSONL row in telemetry.jsonl")
+        let row = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as? [String: Any])
+
+        let requiredKeys = [
+            "egoSpeed", "closingRateC", "depthCue6", "poleProx9", "pillarCenterProx",
+            "roadSeg9", "corridorRoad9", "corridorDepth9", "minimapGpsConf", "minimapNavSteer",
+            "minimapNearSteer", "minimapFarSteer", "minimapTurnAhead", "minimapDiff",
+            "stuckProb", "visionStuckProb", "flowMagMean", "qteCls", "qteProb"
+        ]
+        for k in requiredKeys {
+            try requireTrue(row[k] != nil, "Missing Stage-4 telemetry key '\(k)' in telemetry.jsonl")
+        }
+        try requireTrue(abs(((row["egoSpeed"] as? Double) ?? -1) - 0.42) < 1e-3, "egoSpeed mismatch")
+        try requireTrue(abs(((row["minimapFarSteer"] as? Double) ?? 0) - (-0.76)) < 1e-3, "minimapFarSteer mismatch")
+        try requireTrue(abs(((row["minimapTurnAhead"] as? Double) ?? 0) - 0.84) < 1e-3, "minimapTurnAhead mismatch")
+        try requireTrue(abs(((row["minimapDiff"] as? Double) ?? 0) - 9.45) < 1e-3, "minimapDiff mismatch")
+        try requireTrue((row["qteCls"] as? Int) == 2, "qteCls mismatch")
+        try requireTrue(((row["poleProx9"] as? [Double])?.count ?? 0) == 9, "poleProx9 must have 9 bins")
+        try requireTrue(((row["roadSeg9"] as? [Double])?.count ?? 0) == 9, "roadSeg9 must have 9 bins")
+        try requireTrue(((row["depthCue6"] as? [Double])?.count ?? 0) == 6, "depthCue6 must have 6 dims")
+    }
+
     // MARK: - 2. Offline Disk Image `extract_image` & `match_image` (> 0.40 Margin)
 
     func testExtractImageAndMatchImagePositiveExceedsNegativeByOver040() throws {
@@ -474,6 +564,10 @@ struct LiveClip60FPSAndOptAPISwiftTestingBridge {
         try LiveClip60FPSAndOptAPITests().testLiveClipConfigDefaultsTo60FPSAndEncodes60UniqueFrames()
     }
 
+    @Test func stage4FullModelTelemetrySerializationToJsonl() throws {
+        try LiveClip60FPSAndOptAPITests().testStage4FullModelTelemetrySerializationToJsonl()
+    }
+
     @Test func extractImageAndMatchImagePositiveExceedsNegativeByOver040() throws {
         try LiveClip60FPSAndOptAPITests().testExtractImageAndMatchImagePositiveExceedsNegativeByOver040()
     }
@@ -493,6 +587,9 @@ public func ps5_run_clip60_and_opt_api_tests() -> Int32 {
     let cases: [(String, () throws -> Void)] = [
         ("LiveClip60FPSAndOptAPITests.testLiveClipConfigDefaultsTo60FPSAndEncodes60UniqueFrames", {
             try LiveClip60FPSAndOptAPITests().testLiveClipConfigDefaultsTo60FPSAndEncodes60UniqueFrames()
+        }),
+        ("LiveClip60FPSAndOptAPITests.testStage4FullModelTelemetrySerializationToJsonl", {
+            try LiveClip60FPSAndOptAPITests().testStage4FullModelTelemetrySerializationToJsonl()
         }),
         ("LiveClip60FPSAndOptAPITests.testExtractImageAndMatchImagePositiveExceedsNegativeByOver040", {
             try LiveClip60FPSAndOptAPITests().testExtractImageAndMatchImagePositiveExceedsNegativeByOver040()

@@ -81,6 +81,28 @@ public struct V3ClipFrameTelemetry: Sendable {
     public let mlAct: V3ClipActionSnapshot
     public let appliedAction: V3ClipActionSnapshot
     public let divergenceDetected: Bool
+    // Stage-4 Full V3.3 + Stage-2 + Stage-3 Per-Frame Model Telemetry (for offline HD HUD diagnostics)
+    public let egoSpeed: Double
+    public let closingRateC: Double
+    public let depthCue6: [Double]
+    public let corridorDepth9: [Double]
+    public let roadSeg9: [Double]
+    public let poleProx9: [Double]
+    public let pillarCenterProx: Double
+    public let minimapGpsConf: Double
+    public let minimapNavSteer: Double
+    public let minimapNearSteer: Double
+    public let minimapFarSteer: Double
+    public let minimapTurnAhead: Double
+    public let minimapDiff: Double
+    public let stuckProb: Double
+    public let visionStuckProb: Double
+    public let flowMagMean: Double
+    public let qteCls: Int
+    public let qteProb: Double
+    public let roadFrac: Double
+    public let vehFrac: Double
+    public let waterFrac: Double
 
     public static let empty = V3ClipFrameTelemetry(
         s1State: "unknown",
@@ -115,7 +137,28 @@ public struct V3ClipFrameTelemetry: Sendable {
         fsmAction: V3ClipActionSnapshot?,
         mlAct: V3ClipActionSnapshot,
         appliedAction: V3ClipActionSnapshot,
-        divergenceDetected: Bool
+        divergenceDetected: Bool,
+        egoSpeed: Double = 0.0,
+        closingRateC: Double = 0.0,
+        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        corridorDepth9: [Double] = Array(repeating: 0.85, count: 9),
+        roadSeg9: [Double] = Array(repeating: 0.5, count: 9),
+        poleProx9: [Double] = Array(repeating: 0.0, count: 9),
+        pillarCenterProx: Double = 0.0,
+        minimapGpsConf: Double = 0.0,
+        minimapNavSteer: Double = 0.0,
+        minimapNearSteer: Double = 0.0,
+        minimapFarSteer: Double = 0.0,
+        minimapTurnAhead: Double = 0.0,
+        minimapDiff: Double = 0.0,
+        stuckProb: Double = 0.0,
+        visionStuckProb: Double = 0.0,
+        flowMagMean: Double = 0.0,
+        qteCls: Int = 0,
+        qteProb: Double = 0.0,
+        roadFrac: Double = 0.0,
+        vehFrac: Double = 0.0,
+        waterFrac: Double = 0.0
     ) {
         self.s1State = s1State
         self.motionEma = motionEma
@@ -132,10 +175,35 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.mlAct = mlAct
         self.appliedAction = appliedAction
         self.divergenceDetected = divergenceDetected
+        self.egoSpeed = egoSpeed
+        self.closingRateC = closingRateC
+        self.depthCue6 = depthCue6.count == 6 ? depthCue6 : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        self.corridorDepth9 = corridorDepth9.count == 9 ? corridorDepth9 : Array(repeating: 0.85, count: 9)
+        self.roadSeg9 = roadSeg9.count == 9 ? roadSeg9 : Array(repeating: 0.5, count: 9)
+        self.poleProx9 = poleProx9.count == 9 ? poleProx9 : Array(repeating: 0.0, count: 9)
+        self.pillarCenterProx = pillarCenterProx
+        self.minimapGpsConf = minimapGpsConf
+        self.minimapNavSteer = minimapNavSteer
+        self.minimapNearSteer = minimapNearSteer
+        self.minimapFarSteer = minimapFarSteer
+        self.minimapTurnAhead = minimapTurnAhead
+        self.minimapDiff = minimapDiff
+        self.stuckProb = stuckProb
+        self.visionStuckProb = visionStuckProb
+        self.flowMagMean = flowMagMean
+        self.qteCls = qteCls
+        self.qteProb = qteProb
+        self.roadFrac = roadFrac
+        self.vehFrac = vehFrac
+        self.waterFrac = waterFrac
     }
 
     public func toDictionary() -> [String: Any] {
         let lcr = upperHoodLCR.prefix(3).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
+        let dCue6 = depthCue6.prefix(6).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
+        let cDepth9 = corridorDepth9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
+        let rSeg9 = roadSeg9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
+        let pProx9 = poleProx9.prefix(9).map { V3LiveClipRecorder.safeRound($0, decimals: 4) }
         return [
             "s1State": s1State,
             "motionEma": V3LiveClipRecorder.safeRound(motionEma, decimals: 4),
@@ -145,6 +213,28 @@ public struct V3ClipFrameTelemetry: Sendable {
             "rawActConf": V3LiveClipRecorder.safeRound(rawActConf, decimals: 4),
             "oodConf": V3LiveClipRecorder.safeRound(oodConf, decimals: 4),
             "rawNeuralRiskProb": V3LiveClipRecorder.safeRound(rawNeuralRiskProb, decimals: 4),
+            "egoSpeed": V3LiveClipRecorder.safeRound(egoSpeed, decimals: 4),
+            "closingRateC": V3LiveClipRecorder.safeRound(closingRateC, decimals: 4),
+            "depthCue6": dCue6,
+            "corridorDepth9": cDepth9,
+            "roadSeg9": rSeg9,
+            "corridorRoad9": rSeg9,
+            "poleProx9": pProx9,
+            "pillarCenterProx": V3LiveClipRecorder.safeRound(pillarCenterProx, decimals: 4),
+            "minimapGpsConf": V3LiveClipRecorder.safeRound(minimapGpsConf, decimals: 4),
+            "minimapNavSteer": V3LiveClipRecorder.safeRound(minimapNavSteer, decimals: 4),
+            "minimapNearSteer": V3LiveClipRecorder.safeRound(minimapNearSteer, decimals: 4),
+            "minimapFarSteer": V3LiveClipRecorder.safeRound(minimapFarSteer, decimals: 4),
+            "minimapTurnAhead": V3LiveClipRecorder.safeRound(minimapTurnAhead, decimals: 4),
+            "minimapDiff": V3LiveClipRecorder.safeRound(minimapDiff, decimals: 4),
+            "stuckProb": V3LiveClipRecorder.safeRound(stuckProb, decimals: 4),
+            "visionStuckProb": V3LiveClipRecorder.safeRound(visionStuckProb, decimals: 4),
+            "flowMagMean": V3LiveClipRecorder.safeRound(flowMagMean, decimals: 4),
+            "qteCls": qteCls,
+            "qteProb": V3LiveClipRecorder.safeRound(qteProb, decimals: 4),
+            "roadFrac": V3LiveClipRecorder.safeRound(roadFrac, decimals: 4),
+            "vehFrac": V3LiveClipRecorder.safeRound(vehFrac, decimals: 4),
+            "waterFrac": V3LiveClipRecorder.safeRound(waterFrac, decimals: 4),
             "fsmActive": fsmActive,
             "fsmDryRun": fsmDryRun,
             "fsmTag": fsmTag,
@@ -734,27 +824,10 @@ public final class V3LiveClipRecorder: @unchecked Sendable {
         }
         stateCounts[telemetry.s1State, default: 0] += 1
 
-        // Append 1 JSON line to telemetry.jsonl
-        let lcr = telemetry.upperHoodLCR.prefix(3).map { Self.safeRound($0, decimals: 4) }
-        let record: [String: Any] = [
-            "frameIdx": frameIdx,
-            "tSec": Self.safeRound(tSec, decimals: 4),
-            "s1State": telemetry.s1State,
-            "motionEma": Self.safeRound(telemetry.motionEma, decimals: 4),
-            "upperHoodLCR": lcr,
-            "rawFrameDiff": Self.safeRound(telemetry.rawFrameDiff, decimals: 4),
-            "actConf": Self.safeRound(telemetry.actConf, decimals: 4),
-            "rawActConf": Self.safeRound(telemetry.rawActConf, decimals: 4),
-            "oodConf": Self.safeRound(telemetry.oodConf, decimals: 4),
-            "rawNeuralRiskProb": Self.safeRound(telemetry.rawNeuralRiskProb, decimals: 4),
-            "fsmActive": telemetry.fsmActive,
-            "fsmDryRun": telemetry.fsmDryRun,
-            "fsmTag": telemetry.fsmTag,
-            "fsmAction": telemetry.fsmAction?.toDictionary() ?? NSNull(),
-            "mlAct": telemetry.mlAct.toDictionary(),
-            "appliedAction": telemetry.appliedAction.toDictionary(),
-            "divergenceDetected": telemetry.divergenceDetected
-        ]
+        // Append 1 JSON line to telemetry.jsonl (includes full Stage-4 V3.3 + Stage-2 + Stage-3 model outputs!)
+        var record = telemetry.toDictionary()
+        record["frameIdx"] = frameIdx
+        record["tSec"] = Self.safeRound(tSec, decimals: 4)
         if let fh = telemetryHandle,
            let jsonData = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) {
             var line = jsonData

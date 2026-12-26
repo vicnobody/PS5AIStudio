@@ -9583,6 +9583,167 @@ test("Pit Stop 54 (#703 ep54_pitwall/live_t6m30s.jpg): (a) canal seawall swim_da
   assert.ok(sawMmSeatProbe, "Stage-3 minimapDiff=0.5 < 1.2 must fire pos:blind_switch_seat_probe at 6.0s on never-displaced vehicle!");
 });
 
+test("Pit Stop 55 (#708 Epoch 55 c06/c07 swimming corridor_sf_drive leak & c03/c04 bridge sidewalk chute): (a) opt_a_toggle_shield IMMEDIATELY hands off to swim_to_shore_sf on tick 0 when `潛水 R1` active & s1=on_foot (0 corridor_sf_drive ticks!), (b) steal_and_sell_car never runs pos:steal_getaway or pos:corridor_sf_drive while swimming without seated car proof, (c) narrow bridge sidewalk chute (poleProx9>=0.60 both edges, low center roadSeg, wide left asphalt) steers decisively left off sidewalk (lx<=-0.35, r2<=0.36)", () => {
+  const swimCv = (_roi, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.86 : 0.03);
+  // (a) opt_a_toggle_shield with causalVehicleLatch=true while swimming (`s1=on_foot`, `潛水 R1` visible, no GPS/car) -> ZERO corridor_sf_drive!
+  const hostOpt = createHost({ matcher: swimCv });
+  hostOpt.start("opt_a_toggle_shield", { durationSec: 10.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let sawCorridorDriveInWater = false;
+  let sawSwimFromOpt = false;
+  for (let i = 0; i < 10; i++) {
+    const step = hostOpt.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      minimapGpsConf: 0.0,
+      roadFrac: 0.0,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      upperHoodLCR: [0.60, 0.60, 0.60],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:corridor_sf_drive") sawCorridorDriveInWater = true;
+    if (String(step.action.tag || "").indexOf("swim_to_shore") >= 0) { sawSwimFromOpt = true; break; }
+  }
+  assert.equal(sawCorridorDriveInWater, false, "MUST NEVER emit pos:corridor_sf_drive while `潛水 R1` is active on foot!");
+  assert.ok(sawSwimFromOpt, "opt_a_toggle_shield must immediately invoke swim_to_shore_sf on tick 0 when `潛水 R1` is visible!");
+
+  // (b) steal_and_sell_car with `s1=in_water` and zero seated car proof -> NEVER enters pos:corridor_sf_drive or steal_getaway!
+  const hostM = createHost({ matcher: () => 0.0 });
+  hostM.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false });
+  let sawDriveLeakMission = false;
+  let sawSwimMission = false;
+  for (let i = 0; i < 15; i++) {
+    const step = hostM.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      s1ActiveStates: ["is_in_water"],
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      minimapGpsConf: 0.0,
+      engineRunning: false,
+      roadFrac: 0.0,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:corridor_sf_drive" || step.action.tag === "pos:steal_getaway") sawDriveLeakMission = true;
+    if (String(step.action.tag || "").indexOf("swim_to_shore") >= 0) { sawSwimMission = true; break; }
+  }
+  assert.equal(sawDriveLeakMission, false, "steal_and_sell_car must NEVER run corridor_sf_drive/steal_getaway while swimming!");
+  assert.ok(sawSwimMission, "steal_and_sell_car must immediately route to swim_to_shore_sf!");
+
+  // (c) Narrow drawbridge pedestrian sidewalk chute: both outer edges `poleProx9>=0.65`, low center roadSeg `[0.12,0.18,0.14]`, wide left asphalt `[0.78,0.72,0.58]`
+  const hostChute = createHost({ matcher: () => 0.0 });
+  hostChute.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
+  const rChute = hostChute.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.25,
+    motion: 4.0,
+    minimapGpsConf: 0.85,
+    minimapNavSteer: 0.05,
+    upperHoodLCR: [0.65, 0.78, 0.62],
+    corridorDepth9: [0.70, 0.72, 0.75, 0.78, 0.80, 0.76, 0.70, 0.65, 0.60],
+    corridorRoad9:  [0.78, 0.72, 0.58, 0.14, 0.18, 0.12, 0.08, 0.05, 0.02],
+    poleProx9:      [0.68, 0.72, 0.25, 0.15, 0.12, 0.18, 0.45, 0.78, 0.85],
+  }));
+  assert.equal(rChute.flags.lastMaskedInputs.length, 0);
+  assert.ok(rChute.action.lx <= -0.35, `narrow bridge sidewalk chute must steer decisively LEFT onto wide road asphalt, got lx=${rChute.action.lx}`);
+  assert.ok(rChute.action.r2 <= 0.36 + 1e-6, `narrow bridge sidewalk chute must cap r2<=0.36, got r2=${rChute.action.r2}`);
+});
+
+test("Pit Stop 56 (#712 HD Diagnostic f2257 GPS-Aligned 1★ Evasion & c06 Metro Tile Plaza Escape): (a) evade_police_drive blends Mint-Cyan GPS (minimapNearSteer/FarSteer/TurnAhead) toward Pay 'n' Spray right turn (lx>=+0.30) instead of steering left away, (b) right-side pole barrier (poleProx9>=0.85) still vetoes turn into wall, (c) zero-veh/zero-road brick plaza immediately sprints out via pos:phantom_steal_road_escape on cycle #1", () => {
+  // (a) HD Diagnostic f2257 (75.23s, `右轉 9 英尺 ↱` 0.15mi Pay 'n' Spray): left lane slightly deeper (`D[1]=0.92`) than right turn (`D[7]=0.68`),
+  //     but Mint-Cyan GPS clearly commands right turn (`minimapNearSteer=+0.78`, `minimapFarSteer=+0.82`, `minimapTurnAhead=0.80`)!
+  const hostGpsEv = createHost({ matcher: () => 0.0 });
+  hostGpsEv.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  const rTurn = hostGpsEv.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+    isWanted: true,
+    engineRunning: true,
+    egoSpeed: 0.38,
+    motion: 6.5,
+    minimapGpsConf: 0.88,
+    minimapNearSteer: 0.78,
+    minimapNavSteer: 0.78,
+    minimapFarSteer: 0.82,
+    minimapTurnAhead: 0.80,
+    upperHoodLCR: [0.85, 0.72, 0.68],
+    corridorDepth9: [0.88, 0.92, 0.86, 0.76, 0.72, 0.70, 0.68, 0.68, 0.62],
+    corridorRoad9:  [0.75, 0.82, 0.80, 0.78, 0.75, 0.72, 0.65, 0.60, 0.50],
+    poleProx9:      [0.10, 0.10, 0.10, 0.12, 0.14, 0.15, 0.18, 0.22, 0.25],
+    pillarCenterProx: 0.14,
+  }));
+  assert.equal(rTurn.flags.lastMaskedInputs.length, 0);
+  assert.equal(rTurn.action.tag, "pos:evade_police_drive");
+  assert.ok(rTurn.action.lx >= 0.30, `GPS-aligned 1★ evasion must steer RIGHT toward Pay 'n' Spray turn, got lx=${rTurn.action.lx}`);
+  assert.ok(rTurn.action.r2 <= 0.52 + 1e-6, `sharp GPS turn during high-speed 1★ evasion should taper r2<=0.52, got r2=${rTurn.action.r2}`);
+
+  // (b) Concrete barrier/pole wall on right turn side (`poleProx9[7..8] >= 0.85`): MUST NOT turn right into barrier!
+  const hostBarEv = createHost({ matcher: () => 0.0 });
+  hostBarEv.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  const rBarEv = hostBarEv.tick(makeObs({
+    dt: 0.10,
+    s1: "in_vehicle",
+    s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+    isWanted: true,
+    engineRunning: true,
+    egoSpeed: 0.34,
+    motion: 6.0,
+    minimapGpsConf: 0.88,
+    minimapNearSteer: 0.80,
+    minimapNavSteer: 0.80,
+    upperHoodLCR: [0.85, 0.72, 0.35],
+    corridorDepth9: [0.88, 0.90, 0.86, 0.78, 0.72, 0.55, 0.35, 0.25, 0.20],
+    corridorRoad9:  [0.80, 0.85, 0.80, 0.70, 0.65, 0.30, 0.05, 0.00, 0.00],
+    poleProx9:      [0.10, 0.10, 0.12, 0.12, 0.15, 0.30, 0.65, 0.85, 0.90],
+    pillarCenterProx: 0.15,
+  }));
+  assert.equal(rBarEv.flags.lastMaskedInputs.length, 0);
+  assert.ok(rBarEv.action.lx < 0.25, `right-side pole/barrier (poleProx9>=0.85) must veto GPS right turn during evasion, got lx=${rBarEv.action.lx}`);
+
+  // (c) Zero-vehicle brick-tile metro plaza (`vehFrac=0, roadFrac=0, corridorRoad9=0`): sprints briskly out (`pos:phantom_steal_road_escape`) without calling `steal_car`!
+  const hostPlaza = createHost({ matcher: () => 0.0 });
+  hostPlaza.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: false,
+    scanSec: 0.1,
+    moveToCarMaxSec: 0.2,
+    approachSec: 0.1,
+    autoMarkPayNSpray: false,
+  });
+  let sawPlazaEscape = false;
+  let sawAirStealTri = false;
+  for (let i = 0; i < 45; i++) {
+    const step = hostPlaza.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      vehFrac: 0.0,
+      lowerCenterVehFrac: 0.0,
+      roadFrac: 0.0,
+      qteCls: 0,
+      upperHoodLCR: [0.75, 0.78, 0.76],
+      corridorDepth9: [0.75, 0.76, 0.78, 0.78, 0.78, 0.78, 0.76, 0.75, 0.74],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "steal_hold_tri") sawAirStealTri = true;
+    if (step.action.tag === "pos:phantom_steal_road_escape") {
+      assert.deepEqual(Array.from(step.action.buttons), ["cross"]);
+      sawPlazaEscape = true;
+      break;
+    }
+  }
+  assert.equal(sawAirStealTri, false, "zero-vehicle brick plaza must NEVER call steal_hold_tri air-steal!");
+  assert.ok(sawPlazaEscape, "zero-vehicle brick-tile plaza must immediately fire K6-clean pos:phantom_steal_road_escape sprint!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
