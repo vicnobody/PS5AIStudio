@@ -12726,6 +12726,69 @@ test("Pit Stop 97 (v98-pit97 — 2/2 E97 c06 Longer 7.5s Walkaway After Rejected
   assert.ok(walkTicks >= 70, `must walk away 7.5s (>=70 ticks @ 10Hz) to clear 25+m past rejected box truck, got ${walkTicks} ticks`);
 });
 
+test("Pit Stop 98 (v99-pit98 — 1/2 E98 c06 Shaded Courtyard s1='on_foot' Homing Continuity): while driving silver BMW M2 inside shaded courtyard (s1 flickers 'on_foot' for 5.0s!, egoCarVisible=true, destInMinimap && destDistNorm<=0.62), stays locked in pos:final_garage_homing with 0 K6 masks & NEVER exits as exited_vehicle_before_menu!", () => {
+  const hShd = createHost({ matcher: () => 0.0 });
+  hShd.start("opt_a_toggle_shield", { durationSec: 5.5, exitOnStateChange: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let homingTicks = 0;
+  let shdRes = null;
+  for (let i = 0; i < 60; i++) {
+    const step = hShd.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot", // continuous shaded courtyard s1 flicker!
+      engineRunning: true,
+      motion: 3.2,
+      minimapDiff: 3.5,
+      egoSpeed: 0.18,
+      upperHoodLCR: [0.65, 0.78, 0.75],
+      corridorDepth9: [0.40, 0.45, 0.60, 0.88, 0.92, 0.85, 0.55, 0.45, 0.40],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+      route: { active: true, steer4: [-0.25, -0.25, -0.25, -0.25], destInMinimap: true, destBearing: -0.30, destDistNorm: 0.28 },
+    }));
+    if (step.done) { shdRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.equal(step.flags.actionMaskStage, "driving");
+    if (step.action.tag === "pos:final_garage_homing") homingTicks++;
+  }
+  assert.ok(homingTicks >= 50, `shaded courtyard s1='on_foot' flicker MUST stay continuously in pos:final_garage_homing, got ${homingTicks} ticks`);
+  assert.equal(shdRes && shdRes.reason, "slice_complete", `must NEVER drop out with exited_vehicle_before_menu inside shaded courtyard! got ${JSON.stringify(shdRes)}`);
+});
+
+test("Pit Stop 98 (v99-pit98 — 2/2 Courtyard Bay Edge Reverse-Realign): when destInMinimap && destDistNorm<=0.50 stalls (mm<1.5 >=1.8s), fires crisp 1.4s pos:courtyard_bay_realign (l2=0.72, r2=0, lx=-sign(destBearing)*0.65, 0 K6 masks) to swing nose STRAIGHT AT open bay, then resumes pos:final_garage_homing!", () => {
+  const hBay = createHost({ matcher: () => 0.0 });
+  hBay.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true });
+  let realignTicks = 0;
+  let resumedHomingAfter = false;
+  for (let i = 0; i < 45; i++) {
+    const movingNow = i >= 33;
+    const step = hBay.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      motion: movingNow ? 3.0 : 0.4,
+      minimapDiff: movingNow ? 3.0 : 0.6,
+      egoSpeed: movingNow ? 0.16 : 0.02,
+      upperHoodLCR: [0.55, 0.70, 0.72],
+      corridorDepth9: [0.40, 0.50, 0.85, 0.90, 0.85, 0.55, 0.45, 0.40, 0.35],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: { active: true, steer4: [-0.5, -0.5, -0.5, -0.5], destInMinimap: true, destBearing: -0.55, destDistNorm: 0.22 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:courtyard_bay_realign") {
+      assert.equal(step.action.l2, 0.72);
+      assert.equal(step.action.r2, 0);
+      // destBearing = -0.55 (bay is LEFT!) -> tail turns RIGHT (`+0.65`) so nose swings LEFT into open bay!
+      assert.equal(step.action.lx, 0.65, `destBearing=-0.55 must reverse with lx=+0.65 (opposite bearing), got ${step.action.lx}`);
+      realignTicks++;
+    } else if (realignTicks > 0 && step.action.tag === "pos:final_garage_homing") {
+      resumedHomingAfter = true;
+    }
+  }
+  assert.ok(realignTicks >= 13 && realignTicks <= 15, `expected ~1.4s (14 ticks) pos:courtyard_bay_realign, got ${realignTicks}`);
+  assert.equal(resumedHomingAfter, true, "must immediately resume pos:final_garage_homing straight into open bay after 1.4s realign!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

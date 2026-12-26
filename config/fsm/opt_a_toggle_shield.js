@@ -397,6 +397,9 @@
     let lastDestBearing = 0.0;
     let lastDestDistNorm = 1.0;
     let garageHomingStuckSec = 0;
+    let courtyardBayRealignLeftSec = 0;
+    let courtyardBayRealignLx = 0;
+    let courtyardBayRealignCooldownSec = 0;
     let repeatStuckStreak = 0;
     let sinceLastStuckSec = 999;
     let healthyDriveSec = 0;
@@ -956,8 +959,24 @@
         unstuckNonVehHoldSec += dt;
       } else {
         inVehicleConfirmSec = 0;
-        nonVehicleStreak++;
-        nonVehicleSec += dt;
+        // Pit Stop 98 (#896 E98 c06 Shaded Courtyard s1="on_foot" Flicker Guard):
+        // Inside a shaded Pay 'n' Spray courtyard (`destInMinimap && destDistNorm <= 0.62`),
+        // cap `nonVehicleSec` while driving (`egoCarVisible || causalVehicleLatched || everInVehicle`)
+        // so shaded-courtyard `s1="on_foot"` flickers NEVER drop out of `pos:final_garage_homing`!
+        const shadedCourtyardFlicker = Boolean(
+          obs.s1 === "on_foot" &&
+          obs.route && typeof obs.route === "object" &&
+          obs.route.destInMinimap === true &&
+          Number.isFinite(Number(obs.route.destDistNorm)) &&
+          Number(obs.route.destDistNorm) <= 0.62 &&
+          (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true))
+        );
+        if (shadedCourtyardFlicker) {
+          nonVehicleSec = Math.min(nonVehicleSec, 0.5);
+        } else {
+          nonVehicleStreak++;
+          nonVehicleSec += dt;
+        }
       }
       if (obs.s1 === "map") {
         mapStateSec += dt;
@@ -1492,6 +1511,28 @@
         activeTag === "pos:upper_hood_brake" ||
         activeTag === "pos:proactive_depth_avoid";
       const STRAIGHT_BACK_SEC = 0.85;
+      if (courtyardBayRealignCooldownSec > 0) {
+        courtyardBayRealignCooldownSec = Math.max(0, courtyardBayRealignCooldownSec - dt);
+      }
+      if (courtyardBayRealignLeftSec > 0) {
+        if (!notMenuOrMap || obs.s1 === "in_water") {
+          courtyardBayRealignLeftSec = 0;
+        } else if (!activeTag) {
+          act.l2 = 0.72;
+          act.r2 = 0;
+          act.lx = courtyardBayRealignLx;
+          activeTag = makeTag("courtyard_bay_realign", toggles, true);
+          emergencyShieldActive = true;
+          courtyardBayRealignLeftSec -= dt;
+          if (courtyardBayRealignLeftSec <= 0) {
+            courtyardBayRealignLeftSec = 0;
+            courtyardBayRealignCooldownSec = 2.0;
+            garageHomingStuckSec = 0;
+            egoStuckTimer = 0;
+            wallWedgeTimer = 0;
+          }
+        }
+      }
       if (egoUnstuckCooldownSec > 0) {
         egoUnstuckCooldownSec = Math.max(0, egoUnstuckCooldownSec - dt);
       }
@@ -1705,9 +1746,17 @@
         lastDestDistNorm <= 0.62 &&
         d4FrontH >= 0.22
       );
+      // Pit Stop 98 (#896 E98 c06 Shaded Courtyard s1="on_foot" Homing Continuity!):
+      // Fire `pos:final_garage_homing` cleanly regardless of shaded-courtyard `s1="on_foot"` flicker whenever
+      // `destInMinimap && destDistNorm <= 0.62` and we are in a vehicle (`inDrivingContext || egoCarVisible || causalVehicleLatched || everInVehicle`)!
+      const inCourtyardVehicleNow = Boolean(
+        inDrivingContext ||
+        (notMenuOrMap && obs.s1 !== "in_water" && liveDestInH && liveDestDistH <= 0.62 &&
+          (causalVehicleLatched || everInVehicle || vehicleConfirmedDriven || Boolean(obs.engineRunning) || Boolean(obs.traffic && obs.traffic.egoCarVisible === true)))
+      );
       const inFinalGarageHoming = Boolean(
         !activeTag &&
-        inDrivingContext &&
+        inCourtyardVehicleNow &&
         !k3EngineOff &&
         !allDrivingOff &&
         C && typeof C.computeFinalGarageHomingAction === "function" && (
@@ -1716,14 +1765,36 @@
         )
       );
       if (inFinalGarageHoming) {
+        egoStuckTimer = 0;
+        wallWedgeTimer = 0;
         const hasMmHom = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
         const mmHom = hasMmHom ? Number(obs.minimapDiff) : 99.0;
-        if (hasMmHom && mmHom < 1.2) {
+        const inTightCourtyardBay = Boolean(liveDestInH && liveDestDistH <= 0.50);
+        const stallMmThresh = inTightCourtyardBay ? 1.5 : 1.2;
+        if (hasMmHom && mmHom < stallMmThresh) {
           garageHomingStuckSec += dt;
         } else {
           garageHomingStuckSec = 0;
         }
-        if ((garageHomingStuckSec + 1e-6) >= 2.0 && egoUnstuckCooldownSec <= 0) {
+        if (inTightCourtyardBay && (garageHomingStuckSec + 1e-6) >= 1.8 && courtyardBayRealignCooldownSec <= 0) {
+          // Pit Stop 98 (#896 Fix 2): Crisp 1.4s reverse turning tail OPPOSITE `destBearing`
+          // (`l2=0.72, lx = -sign(destBearing)*0.65`, `pos:courtyard_bay_realign`) so nose swings
+          // straight at the open garage bay (`destBearing -> 0`) instead of spinning out of the courtyard!
+          const bearRealign = (routeHoming && Number.isFinite(Number(routeHoming.destBearing)))
+            ? Number(routeHoming.destBearing)
+            : lastDestBearing;
+          const tailOppSign = bearRealign >= 0 ? -1.0 : 1.0;
+          courtyardBayRealignLx = Number((tailOppSign * 0.65).toFixed(4));
+          courtyardBayRealignLeftSec = Math.max(0, 1.4 - dt);
+          garageHomingStuckSec = 0;
+          unstuckCount++;
+          stuckReversesInSlice++;
+          act.l2 = 0.72;
+          act.r2 = 0;
+          act.lx = courtyardBayRealignLx;
+          activeTag = makeTag("courtyard_bay_realign", toggles, true);
+          emergencyShieldActive = true;
+        } else if (!inTightCourtyardBay && (garageHomingStuckSec + 1e-6) >= 2.0 && egoUnstuckCooldownSec <= 0) {
           garageHomingStuckSec = 0;
           unstuckCount++;
           stuckReversesInSlice++;
@@ -3168,6 +3239,7 @@
           // (`corridor_sf_drive`, `proactive_depth_avoid`, `gps_uturn_turn`, etc.) so `L2` NEVER engages Reverse Gear!
           const isIntentionalReverseTag = Boolean(
             activeTag.indexOf("ego_stuck_rev") >= 0 ||
+            activeTag.indexOf("courtyard_bay_realign") >= 0 ||
             activeTag.indexOf("bumper_unstuck") >= 0 ||
             activeTag.indexOf("upper_hood_reverse") >= 0 ||
             activeTag.indexOf("gps_uturn_rev") >= 0 ||
