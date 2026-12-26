@@ -58,7 +58,7 @@
       wCenter: 0.14,
       wRoadNoNav: 0.60,
       wCenterNoNav: 0.40,
-      corridorCruiseR2: 0.65,
+      corridorCruiseR2: 0.44,
       corridorSteerGain: 0.85,
       maxSteer: 0.85,
       minBinClearance: 0.35,

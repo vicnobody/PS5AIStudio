@@ -148,15 +148,19 @@
     const allowShopOverlay = Boolean(c.allowShopOverlayInVehicle);
     const C_sell = globalThis.__FSM_DRIVING_CORE__;
     let sawStrongShopMenu = false;
+    let sawPayoutToast = false;
     function readShopOcrSell(obs) {
       if (C_sell && typeof C_sell.detectPayNSprayShopOcr === "function") {
-        return C_sell.detectPayNSprayShopOcr(obs);
+        const res = C_sell.detectPayNSprayShopOcr(obs);
+        if (res && res.payoutToast) sawPayoutToast = true;
+        return res;
       }
-      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, text: "" };
+      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, payoutToast: false, text: "" };
     }
     function isSellMenuOpenNow() {
       if (!ctx.obs) return false;
       const ocrNow = readShopOcrSell(ctx.obs);
+      if (ocrNow && ocrNow.payoutToast) return false;
       if (ocrNow && ocrNow.strongShopMenu) {
         sawStrongShopMenu = true;
         return true;
@@ -272,6 +276,12 @@
     }
 
     for (let step = 0; step < downSteps && elapsed < timeoutSec && isSellMenuOpenNow(); step++) {
+      const preStepOcr = readShopOcrSell(ctx.obs);
+      // v108-user-driving-polish (#941 Item 1): If already highlighted on Row 3 `出售` (`出售載具賺錢` / `可出售`),
+      // stop stepping down early so we NEVER wrap back around to Row 0 `修理`!
+      if (preStepOcr && preStepOcr.sellRowDesc && !preStepOcr.nonSellRowDesc) {
+        break;
+      }
       if (isPauseOrMapUiVisible(ctx)) {
         const escPauseRes = yield* exitAccidentalPauseMenu();
         if (!escPauseRes || !escPauseRes.revealedShop) {
@@ -281,7 +291,7 @@
       if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
         return yield* cancelOwnCarSellMenu();
       }
-      if (readShopOcrSell(ctx.obs).rejected) {
+      if (preStepOcr.rejected) {
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: 0, elapsed: elapsed };
       }
       let t = 0;
@@ -311,7 +321,13 @@
     }
 
     let confirms = 0;
+    let guardedExtraDowns = 0;
     while (elapsed < timeoutSec && isSellMenuOpenNow()) {
+      const preConfirmOcr = readShopOcrSell(ctx.obs);
+      if (preConfirmOcr && preConfirmOcr.payoutToast) {
+        sawPayoutToast = true;
+        break;
+      }
       if (isPauseOrMapUiVisible(ctx)) {
         const escPauseRes = yield* exitAccidentalPauseMenu();
         if (!escPauseRes || !escPauseRes.revealedShop) {
@@ -321,11 +337,44 @@
       if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
         return yield* cancelOwnCarSellMenu();
       }
-      if (readShopOcrSell(ctx.obs).rejected) {
+      if (preConfirmOcr.rejected) {
         return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: confirms, elapsed: elapsed };
+      }
+      // v108-user-driving-polish (#941 Item 1 — OCR-Verified Row-3 `出售` Lock!):
+      // NEVER press `cross` while bottom-left description shows Row 0 (`修復引擎`), Row 1 (`變更載具的顏色`/`必須先進行修理`),
+      // or Row 2 (`更換車牌`/`將此載具登記` — $4,750 trap!!). Step `dpad_down` up to 4 guarded times instead; if still non-sell, abort cleanly with `circle`!
+      if (preConfirmOcr && preConfirmOcr.nonSellRowDesc && !preConfirmOcr.sellRowDesc) {
+        if (guardedExtraDowns < 4) {
+          guardedExtraDowns++;
+          let td = 0;
+          while (td < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+            yield { buttons: ["dpad_down"], stage: "sell_car_menu", tag: navTag };
+            const dt = stepDtSell(ctx.obs);
+            td += dt;
+            elapsed += dt;
+          }
+          td = 0;
+          while (td < settleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+            yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
+            const dt = stepDtSell(ctx.obs);
+            td += dt;
+            elapsed += dt;
+          }
+          continue;
+        } else {
+          return yield* cancelOwnCarSellMenu();
+        }
       }
       let t = 0;
       while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+        const tickOcr = readShopOcrSell(ctx.obs);
+        if (tickOcr && tickOcr.payoutToast) {
+          sawPayoutToast = true;
+          break;
+        }
+        if (tickOcr && tickOcr.nonSellRowDesc && !tickOcr.sellRowDesc) {
+          break;
+        }
         if (isPauseOrMapUiVisible(ctx)) {
           const escPauseRes = yield* exitAccidentalPauseMenu();
           if (!escPauseRes || !escPauseRes.revealedShop) {
@@ -341,26 +390,36 @@
         t += dt;
         elapsed += dt;
       }
+      if (sawPayoutToast) break;
       confirms++;
       t = 0;
       while (t < confirmSettleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+        if (readShopOcrSell(ctx.obs).payoutToast) {
+          sawPayoutToast = true;
+          break;
+        }
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         t += dt;
         elapsed += dt;
       }
+      if (sawPayoutToast) break;
     }
 
     // Pay 'n' Spray sell fade-out guard: if menu exited into cutscene/loading (or in-garage vehicle animation
     // right after shop overlay closed with GPS cleared!), wait up to 5.0s neutral for spawn outside garage (`s1 === "on_foot"`)
-    // so `sold: true` is reliably captured WITHOUT ever pressing ○ or skipping the cutscene!
+    // or official payout toast (`已元交您`/`已轉交您`/`已交付您`/`已支付您`) so `sold: true` is reliably captured!
     const needSellFadeWait = () => {
       if (!ctx.obs || isPauseOrMapUiVisible(ctx)) return false;
+      if (readShopOcrSell(ctx.obs).payoutToast) {
+        sawPayoutToast = true;
+        return false;
+      }
       if (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading") return true;
       if ((allowShopOverlay || sawStrongShopMenu) && ctx.obs.s1 !== "on_foot" && !(Number(ctx.obs.minimapGpsConf) >= 0.45)) return true;
       return false;
     };
-    if (confirms > 0 && needSellFadeWait()) {
+    if (confirms > 0 && !sawPayoutToast && needSellFadeWait()) {
       let postFadeSec = 0;
       while (postFadeSec < 5.0 && elapsed < timeoutSec && needSellFadeWait()) {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
@@ -370,14 +429,17 @@
       }
     }
 
+    const finalOcrSell = readShopOcrSell(ctx.obs);
+    if (finalOcrSell && finalOcrSell.payoutToast) sawPayoutToast = true;
     const exitedMenu = !isSellMenuOpenNow();
     const gpsStillSeated = Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45;
     const pauseVisible = isPauseOrMapUiVisible(ctx);
     const verifiedSold =
-      confirms >= 1 &&
-      ctx.obs.s1 === "on_foot" &&
-      !gpsStillSeated &&
-      !pauseVisible;
+      (sawPayoutToast && !pauseVisible) ||
+      (confirms >= 1 &&
+        ctx.obs.s1 === "on_foot" &&
+        !gpsStillSeated &&
+        !pauseVisible);
     let sellReason = "sell_menu_timeout";
     if (verifiedSold) {
       sellReason = "car_sold";
@@ -394,6 +456,7 @@
       ok: verifiedSold || (exitedMenu && confirms >= 1 && !gpsStillSeated && !pauseVisible),
       reason: sellReason,
       sold: verifiedSold,
+      payoutToast: sawPayoutToast,
       confirms: confirms,
       elapsed: elapsed,
     };
@@ -935,31 +998,58 @@
         return atlasRes;
       }
 
-      // Pit Stop 90 (#865/#868) + Pit Stop 91 (#872 Stage-5.6.1 1.6Hz Map-Card OCR 0.95s Read Window!):
-      // Hover cleanly on the Pay 'n' Spray branch row for up to `0.95s` (`pos:menu_atlas_mapcard_ocr_read`) so
-      // Stage-5.6.1's `1.6 Hz` (`~625ms + 90ms`) ROI OCR ALWAYS delivers the right-side card (`出售價值` + `註冊費`)
-      // BEFORE confirming waypoint! Breaks early the instant card verdict is decisive!
+      // Pit Stop 90 (#865/#868) + Pit Stop 91 (#872 Stage-5.6.1 1.6Hz Map-Card OCR 0.95s Read Window!)
+      // + v108-addendum (#945 Branch-Cooldown Skip!):
+      // Hover cleanly on the Pay 'n' Spray branch row for up to `0.95s` (`pos:menu_atlas_mapcard_ocr_read`).
+      // If branch 0 says `沒有興趣` (e.g. `索爾頓` on `🕒` cooldown!) OR `obs.route.destOnCooldown === true`,
+      // DO NOT assume a stolen sedan is unsellable on the first branch! Scroll `dpad_down` once to `(branchIndex + 1) % 6`
+      // and check the NEXT open Pay 'n' Spray branch — only reject/bail the vehicle if `>= 2` branches reject it!
       const C_mc = globalThis.__FSM_DRIVING_CORE__;
-      let mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
-        ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
-        : { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
       const isCardDecisive = (r) => Boolean(r && (r.noVehicleOnFoot || r.abortOwnCar || r.abortUnsellable || r.confirmedStolenSedan));
-      if (!isCardDecisive(mapCardRes) && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
-        let mcWaitT = 0;
-        const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 0.95;
-        while (mcWaitT < mcWindowSec && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
-          const t0m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
-          yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_mapcard_ocr_read" };
-          const t1m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
-          const wallM = (t0m > 0 && t1m >= t0m) ? ((t1m - t0m) / 1000.0) : 0;
-          mcWaitT += (wallM >= 0.06 && wallM <= 2.5) ? wallM : atlasDt(ctx.obs);
-          if (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function") {
-            mapCardRes = C_mc.inspectPayNSprayMapCardOcr(ctx.obs);
-            if (isCardDecisive(mapCardRes)) break;
+      let activeBranchIdx = branchIndex;
+      let mapCardRes = { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
+      let rejectedBranches = 0;
+      let skippedCooldownBranch = false;
+      for (let branchTry = 0; branchTry < 2; branchTry++) {
+        mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
+          ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
+          : { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false };
+        if (!isCardDecisive(mapCardRes) && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          let mcWaitT = 0;
+          const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 0.95;
+          while (mcWaitT < mcWindowSec && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+            const t0m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+            yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_mapcard_ocr_read" };
+            const t1m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+            const wallM = (t0m > 0 && t1m >= t0m) ? ((t1m - t0m) / 1000.0) : 0;
+            mcWaitT += (wallM >= 0.06 && wallM <= 2.5) ? wallM : atlasDt(ctx.obs);
+            if (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function") {
+              mapCardRes = C_mc.inspectPayNSprayMapCardOcr(ctx.obs);
+              if (isCardDecisive(mapCardRes)) break;
+            }
           }
         }
+        const routeBranchCooldown = Boolean(ctx.obs && ctx.obs.route && ctx.obs.route.destOnCooldown === true);
+        const branchCooldownCandidate = Boolean(mapCardRes.noInterestBranch || routeBranchCooldown);
+        if (!mapCardRes.noVehicleOnFoot && !mapCardRes.abortOwnCar && branchCooldownCandidate) {
+          rejectedBranches++;
+          if (branchTry === 0 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+            skippedCooldownBranch = true;
+            activeBranchIdx = (activeBranchIdx + 1) % 6;
+            yield* atlasTap(["dpad_down"]);
+            yield* atlasWait(Math.min(atlasGapSec, 0.50));
+            continue;
+          }
+        }
+        break;
       }
-      if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || mapCardRes.abortUnsellable) {
+      const hardAbortUnsellable = Boolean(
+        mapCardRes.abortUnsellable && (
+          !mapCardRes.noInterestBranch ||
+          rejectedBranches >= 2
+        )
+      );
+      if (mapCardRes.noVehicleOnFoot || mapCardRes.abortOwnCar || hardAbortUnsellable) {
         for (let mcA = 0; mcA < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcA++) {
           let at = 0;
           while (at < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
@@ -982,6 +1072,7 @@
           abortVehicle: true,
           ownCarProtected: mapCardRes.abortOwnCar,
           unsellableVehicle: mapCardRes.abortUnsellable,
+          rejectedBranches: rejectedBranches,
         };
       }
       const stolenSedanConfirmedAtlas = Boolean(mapCardRes.confirmedStolenSedan);
@@ -1030,7 +1121,9 @@
         ok: Boolean(verifiedAtlas || hasVerifiedPurpleGpsRoute(ctx.obs, verifyConf)),
         reason: alreadyMarkedAtlas ? "paynspray_waypoint_already_set_on_map" : "paynspray_waypoint_set",
         target: c.target || "給點顏色噴漆店",
-        branchIndex: branchIndex,
+        branchIndex: activeBranchIdx,
+        skippedCooldownBranch: skippedCooldownBranch,
+        stolenSedanConfirmed: stolenSedanConfirmedAtlas,
         verifiedGps: Boolean(verifiedAtlas || hasVerifiedPurpleGpsRoute(ctx.obs, verifyConf)),
         verifiedOnMap: verifiedAtlas,
         alreadySetOnMap: alreadyMarkedAtlas,
@@ -1908,7 +2001,7 @@
           sellTopRes.ok === true &&
           sellTopRes.sold === true &&
           sellTopRes.reason === "car_sold" &&
-          Number(sellTopRes.confirms || 0) >= 1 &&
+          (sellTopRes.payoutToast === true || Number(sellTopRes.confirms || 0) >= 1) &&
           !(Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45)
         );
         summary.sold = verifiedTopSale;
@@ -3370,6 +3463,10 @@
         if (wpRes && wpRes.ok) {
           summary.payNSprayMarked = true;
           if (wpRes.stolenSedanConfirmed) summary.stolenSedanConfirmed = true;
+          if (wpRes.branchIndex !== undefined && Number.isFinite(Number(wpRes.branchIndex))) {
+            payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpRes.branchIndex))));
+            summary.payNSprayBranchIndex = payNSprayBranchIndex;
+          }
           causalVehicleLatched = true;
           waypointFailCooldownSec = 0;
           if (wpRes.skipped) summary.payNSpraySkippedAlreadyActive = true;
@@ -3464,6 +3561,16 @@
           }
           if (driveRes && Number(driveRes.survivalInterrupts) > 0) {
             summary.survivalRecoveries += Number(driveRes.survivalInterrupts);
+          }
+
+          if (driveRes && driveRes.reason === "paynspray_branch_on_cooldown") {
+            // v108-addendum (#945 + Stage-5.6.4b `obs.route.destOnCooldown`): Targeted Pay 'n' Spray branch has 🕒 cooldown badge!
+            // Rotate immediately to the NEXT open branch `(payNSprayBranchIndex + 1) % 6` without abandoning the sedan!
+            payNSprayBranchIndex = (payNSprayBranchIndex + 1) % 6;
+            summary.payNSprayBranchIndex = payNSprayBranchIndex;
+            summary.payNSprayMarked = false;
+            summary.payNSpraySkippedAlreadyActive = false;
+            continue;
           }
 
           if (driveRes && driveRes.reason === "own_car_or_nonsedan_bailout") {
@@ -3778,6 +3885,10 @@
             }
             if (reWp && reWp.ok) {
               summary.payNSprayMarked = true;
+              if (reWp.branchIndex !== undefined && Number.isFinite(Number(reWp.branchIndex))) {
+                payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(reWp.branchIndex))));
+                summary.payNSprayBranchIndex = payNSprayBranchIndex;
+              }
               causalVehicleLatched = true;
               prevSliceHadStrongGps = true;
               waypointFailCooldownSec = 0;
@@ -4187,7 +4298,7 @@
             sellRes.ok === true &&
             sellRes.sold === true &&
             sellRes.reason === "car_sold" &&
-            Number(sellRes.confirms || 0) >= 1 &&
+            (sellRes.payoutToast === true || Number(sellRes.confirms || 0) >= 1) &&
             !(Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45)
           );
           summary.sold = verifiedSaleRes;

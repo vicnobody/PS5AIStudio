@@ -2883,7 +2883,7 @@ test("3-in-1 Corridor Driving SF: (a) dead-center obstacle pushes steering smoot
     assert.equal(rCenterObs.action.tag, expectedTag, `${skillName}: expected ${expectedTag} on low actConf`);
     assert.equal(rCenterObs.flags.actionMaskStage, "driving");
     assert.ok(rCenterObs.action.lx > 0.15 && rCenterObs.action.lx <= 0.85, `${skillName}: dead-center obstacle + right road must steer right, got lx=${rCenterObs.action.lx}`);
-    assert.ok(rCenterObs.action.r2 >= 0.45 && rCenterObs.action.r2 <= 0.70, `${skillName}: expected corridor cruise r2, got ${rCenterObs.action.r2}`);
+    assert.ok(rCenterObs.action.r2 >= 0.30 && rCenterObs.action.r2 <= 0.45, `${skillName}: expected calmed corridor cruise r2, got ${rCenterObs.action.r2}`);
     assert.equal(rCenterObs.action.l2, 0);
     assert.equal(rCenterObs.action.rx, 0);
     assert.equal(rCenterObs.action.ry, 0);
@@ -4858,7 +4858,7 @@ test("100% SF Default: opt_a_toggle_shield, opt_a_driving_shield, fsm_node_overr
     }));
     assert.equal(step.action.tag, expectedTag, `${skillName}: must default to 100% SF (${expectedTag}) even at actConf=0.99`);
     assert.ok(Math.abs(step.action.lx) < 0.25, `${skillName}: must ignore mlAct.lx=-0.92, got ${step.action.lx}`);
-    assert.ok(step.action.r2 >= 0.45 && step.action.l2 === 0, `${skillName}: must ignore mlAct l2=0.80`);
+    assert.ok(step.action.r2 >= 0.34 && step.action.r2 <= 0.45 && step.action.l2 === 0, `${skillName}: must ignore mlAct l2=0.80`);
     assert.deepEqual(Array.from(step.action.buttons), []);
   }
 
@@ -7504,7 +7504,7 @@ test("Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp 90-deg Mint
   const stSlow = host.tick(sharpRightObs(0.14, 1.8));
   assert.equal(stSlow.flags.lastMaskedInputs.length, 0);
   assert.equal(stSlow.action.l2, 0.0);
-  assert.ok(stSlow.action.r2 > 0.40, `low-speed exit must restore normal throttle (>0.40), got ${stSlow.action.r2}`);
+  assert.ok(stSlow.action.r2 >= 0.30 && stSlow.action.r2 <= 0.44 + 1e-6, `low-speed exit must restore smooth calmed throttle (0.30..0.44), got ${stSlow.action.r2}`);
 });
 
 test("Pit Stop 25 (#562 c04 waterfront railing): (a) Road-first walkaway steers toward asphalt (3*R+0.5*D) instead of D=0.98 river, (b) Waterfront railing (maxRoad9<0.12 & maxHood>=0.60) NEVER vaults square and executes immediate U-turn", () => {
@@ -9115,7 +9115,7 @@ test("Pit Stop 46 Risk Addendum (#666 `有risk就儘量減速`): Continuous coll
   const h4 = createHost();
   h4.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true });
   const r4Act = h4.tick(makeObs(Object.assign({}, baseRoad, { egoSpeed: 0.04, rawNeuralRiskProb: 0.52 })));
-  assert.ok(r4Act.action.r2 >= 0.50 && r4Act.action.l2 === 0, `stationary pullout (egoSpeed=0.04) must NOT be blocked by risk deceleration, got r2=${r4Act.action.r2} l2=${r4Act.action.l2}`);
+  assert.ok(r4Act.action.r2 >= 0.40 && r4Act.action.l2 === 0, `stationary pullout (egoSpeed=0.04) must NOT be blocked by risk deceleration, got r2=${r4Act.action.r2} l2=${r4Act.action.l2}`);
 
   // Epoch 47 Mid-Run Hotfix #1 (live_t4m45s.jpg 0.19mi parking-booth reverse-burnout deadlock):
   // Rear/side booth (`uR=0.045`, `uC=0.84` wide open ahead!) with spoofed `egoSpeed=0.43`, `risk=0.735`, `rawFrameDiff=0.04`:
@@ -10162,7 +10162,7 @@ test("Pit Stop 62 (#744 v63-pit62 Stage-5 leadCar in-lane filter): Side-parked c
   const rSide = hostSide.tick(obsSideParked);
   assert.equal(rSide.flags.lastMaskedInputs.length, 0);
   assert.equal(rSide.action.l2, 0.0, `side-parked car at cx=0.60 (>0.38) must NEVER trigger false close-range brake, got l2=${rSide.action.l2}`);
-  assert.ok(rSide.action.r2 >= 0.45, `side-parked car at cx=0.60 (>0.38) must preserve open cruise throttle (r2>=0.45), got r2=${rSide.action.r2}`);
+  assert.ok(rSide.action.r2 >= 0.40, `side-parked car at cx=0.60 (>0.52) must preserve open cruise throttle (r2>=0.40), got r2=${rSide.action.r2}`);
 
   // Confirm true dead-ahead in-lane leadCar (`cx=0.15 <= 0.38, dist=0.16`) STILL brakes cleanly!
   const rInLane = hostSide.tick(makeObs({
@@ -13477,6 +13477,262 @@ test("Pit Stop 109 (v107-sell-menu-calibrated — 3/3 Own-Red-SUV Double-Lock In
   assert.equal(sawCircle, true, "must abort safely with circle when shop shows 服務 + 修理 WITHOUT 出售!");
   assert.equal(sawDownOrCross, false, "must NEVER press dpad_down or cross on own registered car shop menu!");
   assert.ok(resOwn && resOwn.ownCarProtected === true && resOwn.sold === false, `expected ownCarProtected abort, got ${JSON.stringify(resOwn)}`);
+});
+
+test("Pit Stop 110 (v108-user-driving-polish — 1/5 OCR-Verified Row-3 出售 Lock & Official Payout Toast): refuses cross on Row 2 登記 ('更換車牌' $4,750 trap!) or Row 0/1 ('修復引擎'/'變更載具的顏色'), steps dpad_down until '出售載具賺錢' appears, and confirms car_sold immediately on '給點顏色噴漆店 已元交您 $2,230' (0 K6 masks)!", () => {
+  const hostC = createHost();
+  const C = hostC.sandbox.__FSM_DRIVING_CORE__;
+  const row2Ocr = ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "重新噴漆", "登記", "出售", "更換車牌並將此載具登記在您名下"];
+  const row3Ocr = ["給點顏色噴漆店 - 索爾頓", "L1 服務", "修理", "重新噴漆", "登記", "出售", "出售載具賺錢"];
+  const payoutOcr = ["給點顏色噴漆店 已元交您 $2,230"];
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: row2Ocr }).nonSellRowDesc, true);
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: row2Ocr }).sellRowDesc, false);
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: row3Ocr }).sellRowDesc, true);
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: row3Ocr }).nonSellRowDesc, false);
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: payoutOcr }).payoutToast, true);
+
+  // Simulate cursor starting at Row 2 登記 after 3 down steps were already skipped (sellMenuDownSteps: 0):
+  // MUST refuse to press cross on Row 2 (`更換車牌`), press dpad_down 1x to Row 3 (`出售載具賺錢`), then press cross,
+  // and immediately verify car_sold on `已元交您` payout toast!
+  const hLock = createHost({ matcher: () => 0.0 });
+  hLock.start("sell_car_menu", { sellMenuDownSteps: 0, allowShopOverlayInVehicle: true });
+  let rowIdx = 2;
+  let prevDown = false;
+  let crossOnRow2 = false;
+  let crossOnRow3 = false;
+  let payoutTriggered = false;
+  let resLock = null;
+  for (let i = 0; i < 120; i++) {
+    const curOcr = payoutTriggered ? payoutOcr : (rowIdx === 2 ? row2Ocr : row3Ocr);
+    const curS1 = payoutTriggered ? "in_vehicle" : "map";
+    const step = hLock.tick(makeObs({ dt: 0.10, s1: curS1, minimapGpsConf: 0.0, v3LiveOCRSample: curOcr }));
+    if (step.done) { resLock = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    const isDown = btns.indexOf("dpad_down") >= 0;
+    const isCross = btns.indexOf("cross") >= 0;
+    if (isDown && !prevDown) rowIdx = Math.min(3, rowIdx + 1);
+    prevDown = isDown;
+    if (isCross && rowIdx === 2) crossOnRow2 = true;
+    if (isCross && rowIdx === 3) { crossOnRow3 = true; payoutTriggered = true; }
+  }
+  assert.equal(crossOnRow2, false, "MUST NEVER press cross while bottom-left OCR shows Row 2 登記 ('更換車牌' $4,750 trap)!");
+  assert.equal(crossOnRow3, true, "must step down to Row 3 ('出售載具賺錢') and then press cross!");
+  assert.ok(resLock && resLock.sold === true && resLock.reason === "car_sold" && resLock.payoutToast === true, `expected instant car_sold on payoutToast, got ${JSON.stringify(resLock)}`);
+});
+
+test("Pit Stop 110 (v108-user-driving-polish — 2/5 Faster 0.85s Post-Crash Reverse-First -> >= 1.35s Clean Backup): r2>=0.25 with egoSpeed<0.055 && minimapDiff<0.45 fires pos:ego_stuck_rev at ~0.85s and backs up cleanly >=1.35s BEFORE turning forward (0 K6 masks)!", () => {
+  const hCrash = createHost({ matcher: () => 0.0 });
+  hCrash.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  let firstRevTick = -1;
+  let revTicks = 0;
+  let firstPulloutTick = -1;
+  for (let i = 0; i < 45; i++) {
+    const step = hCrash.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.02, minimapDiff: 0.12, motion: 0.25,
+      upperHoodLCR: [0.35, 0.48, 0.65],
+      corridorDepth9: [0.55, 0.55, 0.55, 0.48, 0.48, 0.55, 0.65, 0.70, 0.70],
+      corridorRoad9:  [0.50, 0.60, 0.70, 0.75, 0.75, 0.75, 0.70, 0.60, 0.50],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      if (firstRevTick < 0) firstRevTick = i;
+      revTicks++;
+      assert.ok(step.action.l2 >= 0.80 && step.action.r2 === 0, "reverse phase must hold l2>=0.80 & r2=0");
+    } else if (step.action.tag === "pos:ego_unstuck_pullout" && firstPulloutTick < 0) {
+      firstPulloutTick = i;
+    }
+  }
+  assert.ok(firstRevTick >= 7 && firstRevTick <= 10, `fast post-crash reverse must trigger at ~0.85s (ticks 7..10), got tick=${firstRevTick}`);
+  assert.ok(revTicks >= 13, `must back up cleanly >= 1.35s (>=13 ticks @ 10Hz) before turning forward, got ${revTicks} ticks`);
+  assert.ok(firstPulloutTick > firstRevTick, "must transition cleanly to forward pullout after backing up");
+});
+
+test("Pit Stop 110 (v108-user-driving-polish — 3/5 Calmed Cruise Ceiling (r2<=0.44, <=0.34 Turning/Tight Lane) & Tightened 2.6/s Steering Damping): straight open road caps r2<=0.44, turning |lx|>0.22 or tight lane caps r2<=0.34, and 60Hz slew is <=2.6/s (0 K6 masks)!", () => {
+  const hCal = createHost({ matcher: () => 0.0 });
+  const C = hCal.sandbox.__FSM_DRIVING_CORE__;
+  hCal.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rStraight = hCal.tick(makeObs({
+    dt: 1 / 60, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 5.0,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.85, 0.90, 0.85, 0.80, 0.75, 0.70],
+  }));
+  assert.equal(rStraight.flags.lastMaskedInputs.length, 0);
+  assert.ok(rStraight.action.r2 <= 0.44 + 1e-6 && rStraight.action.r2 >= 0.36, `straight cruise must be <=0.44, got ${rStraight.action.r2}`);
+
+  const hTurn = createHost({ matcher: () => 0.0 });
+  hTurn.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rTurn = hTurn.tick(makeObs({
+    dt: 1 / 60, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.20, motion: 4.5,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.45,
+    upperHoodLCR: [0.85, 0.85, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.50, 0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.80, 0.70],
+  }));
+  assert.ok(Math.abs(rTurn.action.lx) > 0.22 && rTurn.action.r2 <= 0.34 + 1e-6, `turning |lx|>0.22 must cap r2<=0.34, got lx=${rTurn.action.lx} r2=${rTurn.action.r2}`);
+
+  // Tightened 2.6/s normal-cruise slew rate @ 60Hz:
+  const dt60 = 1 / 60;
+  const stD = C.createSteeringDynamicsState();
+  C.applySteeringDynamics(stD, -0.70, 0.25, dt60, { isHoming: false, emergency: false, intentionalSharpTurn: true });
+  const nextLx = C.applySteeringDynamics(stD, 0.70, 0.25, dt60, { isHoming: false, emergency: false, intentionalSharpTurn: true });
+  assert.ok(Math.abs(nextLx - (-0.70)) <= (2.6 * dt60) + 1e-6, `normal cruise 60Hz slew must be <= 2.6/s (0.0433/frame), got ${Math.abs(nextLx - (-0.70))}`);
+});
+
+test("Pit Stop 110 (v108-user-driving-polish — 4/5 Earlier Pre-Turn Lead Weight & Blocking NPC Car Horn l3 Pulse): minimapTurnAhead>=0.45 boosts minimapFarSteer lead weight, and closing on blocking NPC leadCar emits 0.25s l3 horn pulse w/ 3.0s cooldown & 0 K6 masks!", () => {
+  const hPre = createHost();
+  const C = hPre.sandbox.__FSM_DRIVING_CORE__;
+  const p = {
+    minBinClearance: 0.35, wRoad: 0.34, wNav: 0.52, wCenter: 0.14, wRoadNoNav: 0.60, wCenterNoNav: 0.40,
+    corridorCruiseR2: 0.44, corridorSteerGain: 0.85, maxSteer: 0.85, hoodNearThresh: 0.56, egoHighSpeedThresh: 0.35,
+  };
+  const basePre = {
+    s1: "in_vehicle", minimapGpsConf: 0.90, minimapNavSteer: 0.28, minimapNearSteer: 0.28, minimapFarSteer: 0.85,
+    corridorDepth9: [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.60, 0.70, 0.80, 0.85, 0.85, 0.85, 0.85, 0.80, 0.75],
+  };
+  const lowTurnAhead = C.computeCorridorSteerAndThrottle(makeObs(Object.assign({}, basePre, { minimapTurnAhead: 0.20 })), 0.85, 0.85, 0.85, p, 0.22, true, null);
+  const highTurnAhead = C.computeCorridorSteerAndThrottle(makeObs(Object.assign({}, basePre, { minimapTurnAhead: 0.70 })), 0.85, 0.85, 0.85, p, 0.22, true, null);
+  assert.ok(highTurnAhead.lx > lowTurnAhead.lx + 0.12, `minimapTurnAhead>=0.45 must lead earlier into farSteer (low=${lowTurnAhead.lx}, high=${highTurnAhead.lx})`);
+
+  // Blocking NPC car horn `l3` pulse (`0.25s` duration + `3.0s` cooldown, 0 K6 masks!):
+  const hHorn = createHost({ matcher: () => 0.0 });
+  hHorn.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true });
+  let hornTicksFirstWindow = 0;
+  let hornTicksCooldown = 0;
+  let hornTicksSecondWindow = 0;
+  for (let i = 0; i < 40; i++) {
+    const step = hHorn.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 3.5,
+      upperHoodLCR: [0.85, 0.75, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.70, 0.65, 0.70, 0.85, 0.85, 0.85],
+      corridorRoad9:  [0.75, 0.80, 0.85, 0.85, 0.85, 0.85, 0.85, 0.80, 0.75],
+      traffic: { vehProx9: [0,0,0,0.4,0.6,0.4,0,0,0], leadCar: { present: true, cx: 0.10, width: 0.25, dist: 0.36, closingRate: 0.08 }, openLaneMask: [false, false, false] },
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `l3 driving horn must have 0 K6 masks, got ${JSON.stringify(step.flags.lastMaskedInputs)}`);
+    const hasL3 = Array.from(step.action.buttons || []).indexOf("l3") >= 0;
+    if (i < 5 && hasL3) hornTicksFirstWindow++;
+    if (i >= 5 && i < 32 && hasL3) hornTicksCooldown++;
+    if (i >= 32 && hasL3) hornTicksSecondWindow++;
+  }
+  assert.ok(hornTicksFirstWindow >= 2 && hornTicksFirstWindow <= 4, `expected ~0.25s (2..4 ticks @ 10Hz) initial l3 horn pulse, got ${hornTicksFirstWindow}`);
+  assert.equal(hornTicksCooldown, 0, `expected 3.0s cooldown with 0 l3 presses, got ${hornTicksCooldown}`);
+  assert.ok(hornTicksSecondWindow >= 1, "expected fresh l3 horn pulse after 3.0s cooldown");
+});
+
+test("Pit Stop 110 (v108-user-driving-polish — 5/5 Stop Ramming Visible Cars Ahead: Widened |cx|<=0.52 + Earlier dist<0.32 Brake + Center vehProx9>=0.48): offset car (cx=0.46, dist=0.28) brakes cleanly at egoSpeed>=0.16, coasts at <0.16, and center vehProx9>=0.48 cuts throttle & steers into clear lane (0 K6 masks)!", () => {
+  // (a) Offset lead car at cx=0.46 (0.38 < 0.46 <= 0.52) & dist=0.28 (< 0.32):
+  const hOff = createHost({ matcher: () => 0.0 });
+  hOff.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rOffBrk = hOff.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.24, minimapDiff: 6.0, motion: 5.0,
+    upperHoodLCR: [0.85, 0.72, 0.78],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.78, 0.72, 0.65, 0.58, 0.65, 0.75],
+    corridorRoad9:  [0.80, 0.85, 0.85, 0.85, 0.85, 0.80, 0.75, 0.70, 0.60],
+    traffic: { vehProx9: [0,0,0,0.2,0.5,0.65,0.5,0,0], leadCar: { present: true, cx: 0.46, width: 0.25, dist: 0.28, closingRate: 0.12 }, openLaneMask: [true, false, false] },
+  }));
+  assert.equal(rOffBrk.flags.lastMaskedInputs.length, 0);
+  assert.equal(rOffBrk.action.r2, 0.0, "offset leadCar (cx=0.46, dist=0.28 < 0.32) must cut throttle r2=0");
+  assert.ok(rOffBrk.action.l2 >= 0.18, `offset leadCar at egoSpeed=0.24 >= 0.16 must apply smooth brake l2>=0.18, got ${rOffBrk.action.l2}`);
+  assert.ok(rOffBrk.action.lx < -0.15, `must steer smoothly into clear open left lane while braking, got lx=${rOffBrk.action.lx}`);
+
+  // Anti-reverse guard at egoSpeed=0.12 < 0.16:
+  const hSlow = createHost({ matcher: () => 0.0 });
+  hSlow.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rOffCoast = hSlow.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.12, minimapDiff: 4.0, motion: 2.0,
+    upperHoodLCR: [0.85, 0.72, 0.78],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.78, 0.72, 0.65, 0.58, 0.65, 0.75],
+    corridorRoad9:  [0.80, 0.85, 0.85, 0.85, 0.85, 0.80, 0.75, 0.70, 0.60],
+    traffic: { vehProx9: [0,0,0,0.2,0.5,0.65,0.5,0,0], leadCar: { present: true, cx: 0.46, width: 0.25, dist: 0.28, closingRate: 0.05 }, openLaneMask: [false, false, false] },
+  }));
+  assert.equal(rOffCoast.action.r2, 0.0);
+  assert.equal(rOffCoast.action.l2, 0.0, `egoSpeed=0.12 < 0.16 must pure-coast (l2=0 anti-reverse guard!), got ${rOffCoast.action.l2}`);
+
+  // (b) Center vehProx9[4] = 0.72 WITHOUT leadCar lock -> cuts throttle, smooth brake, steers into clear right lane!
+  const hVp = createHost({ matcher: () => 0.0 });
+  hVp.start("opt_a_toggle_shield", { durationSec: 5.0, engineRunning: true, causalVehicleLatch: true });
+  const rVp = hVp.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.26, minimapDiff: 6.5, motion: 5.5,
+    upperHoodLCR: [0.80, 0.75, 0.85],
+    corridorDepth9: [0.75, 0.78, 0.80, 0.75, 0.70, 0.75, 0.85, 0.88, 0.88],
+    corridorRoad9:  [0.70, 0.75, 0.80, 0.85, 0.85, 0.85, 0.85, 0.85, 0.80],
+    traffic: { vehProx9: [0.55, 0.50, 0.45, 0.52, 0.72, 0.50, 0.0, 0.0, 0.0], leadCar: { present: false, cx: 0, width: 0, dist: 1, closingRate: 0 }, openLaneMask: [false, false, true] },
+  }));
+  assert.equal(rVp.flags.lastMaskedInputs.length, 0);
+  assert.equal(rVp.action.r2, 0.0, "center vehProx9=0.72 must cut throttle r2=0");
+  assert.ok(rVp.action.l2 >= 0.18, `center vehProx9=0.72 at egoSpeed=0.26 must apply smooth brake l2>=0.18, got ${rVp.action.l2}`);
+  assert.ok(rVp.action.lx > 0.20, `center vehProx9=0.72 with clear right lane must steer right, got lx=${rVp.action.lx}`);
+});
+
+test("Pit Stop 110 Addendum (#945 v108-addendum-cooldown-mapcard — 1/2 Map-Card Exclusion from detectPayNSprayShopOcr): Pause Map right-side descriptions ('能提供載具維修與重新噴漆以降' / '收購並登記' / '沒有興趣' / '出售價值' / '註冊費') return empty (shopOpen=false, strongShopMenu=false), while genuine interior ('服務'+'修理') stays true!", () => {
+  const hostM = createHost();
+  const C = hostM.sandbox.__FSM_DRIVING_CORE__;
+  const mapCardSamples = [
+    ["給點顏色噴漆店", "能提供載具維修與重新噴漆以降", "收購並登記", "重新置"],
+    ["給點顏色噴漆店 - 索爾頓", "對貝飛特莎夫特 V12沒有興趣"],
+    ["給點顏色噴漆店", "對威皮 低調強者有興趣", "出售價值 $1,360", "註冊費 $4,750"],
+  ];
+  for (const sample of mapCardSamples) {
+    const res = C.detectPayNSprayShopOcr({ v3LiveOCRSample: sample });
+    assert.equal(res.shopOpen, false, `Map card OCR ${JSON.stringify(sample)} MUST NOT trigger shopOpen=true!`);
+    assert.equal(res.strongShopMenu, false, `Map card OCR ${JSON.stringify(sample)} MUST NOT trigger strongShopMenu=true!`);
+  }
+  const realShop = C.detectPayNSprayShopOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "L1 服務", "存放的載具 R1", "修理", "出售"] });
+  assert.equal(realShop.strongShopMenu, true);
+  assert.equal(realShop.shopOpen, true);
+});
+
+test("Pit Stop 110 Addendum (#945 v108-addendum-cooldown-mapcard — 2/2 Branch-Cooldown Skip on '沒有興趣' & Stage-5.6.4b destOnCooldown): (a) if branch 0 says '沒有興趣' (索爾頓 on 🕒 cooldown), scrolls down 1x to branch 1 instead of dumping sedan and marks branch 1! (b) if >=2 branches reject (e.g. forklift), aborts vehicle cleanly! (c) opt_a_toggle_shield exits paynspray_branch_on_cooldown when route.destOnCooldown===true for >=1.2s!", () => {
+  // (a) Branch 0 on cooldown (`對貝飛特莎夫特 V12沒有興趣`) -> scrolls dpad_down 1x -> Branch 1 open (`出售價值` + `註冊費`) -> sets waypoint to branchIndex=1!
+  const hBr = createHost({ matcher: () => 0.0 });
+  const mockAtlasBr = function* () {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_atlas_expanded" };
+    return { ok: true, reason: "expanded", stepsUsed: 4 };
+  };
+  hBr.sandbox.globalThis.navigate_menu_atlas = mockAtlasBr;
+  hBr.sandbox.registerSkill("navigate_menu_atlas", mockAtlasBr);
+  hBr.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true, skipMapCardWait: false, mapCardOcrWaitSec: 0.25 });
+  let branchIdxNow = 0;
+  let prevDown = false;
+  let sawCross = false;
+  let wpDone = null;
+  for (let i = 0; i < 120; i++) {
+    const curOcr = branchIdxNow === 0
+      ? ["給點顏色噴漆店 - 索爾頓", "對貝飛特莎夫特 V12沒有興趣"]
+      : ["給點顏色噴漆店 - 歐申維尤", "對貝飛特莎夫特 V12有興趣", "出售價值 $2,230", "註冊費 $4,750"];
+    const step = hBr.tick(makeObs({
+      dt: 0.10,
+      s1: sawCross ? "in_vehicle" : "map",
+      minimapGpsConf: sawCross ? 0.90 : 0.0,
+      v3LiveOCRSample: sawCross ? [] : curOcr,
+    }));
+    if (step.done) { wpDone = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    const isDown = btns.indexOf("dpad_down") >= 0;
+    if (isDown && !prevDown) branchIdxNow++;
+    prevDown = isDown;
+    if (btns.indexOf("cross") >= 0) sawCross = true;
+  }
+  assert.equal(branchIdxNow, 1, "must scroll down 1x from cooldown branch 0 to open branch 1");
+  assert.ok(wpDone && wpDone.ok === true && wpDone.branchIndex === 1 && wpDone.skippedCooldownBranch === true, `expected open branch 1 waypoint, got ${JSON.stringify(wpDone)}`);
+
+  // (b) Stage-5.6.4b `obs.route.destOnCooldown === true` while driving -> clean exit `paynspray_branch_on_cooldown` at >= 1.2s!
+  const hCd = createHost({ matcher: () => 0.0 });
+  hCd.start("opt_a_toggle_shield", { durationSec: 5.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let cdRes = null;
+  for (let i = 0; i < 20; i++) {
+    const step = hCd.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 4.0,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.45, destBearing: 0.05, destOnCooldown: true },
+    }));
+    if (step.done) { cdRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(cdRes && cdRes.reason === "paynspray_branch_on_cooldown" && cdRes.branchOnCooldown === true, `expected paynspray_branch_on_cooldown exit, got ${JSON.stringify(cdRes)}`);
 });
 
 // ---------------------------------------------------------------------------

@@ -24,7 +24,7 @@
       "pinnedTriggerSec" : 1
     },
     "opt_a_driving_shield" : {
-      "corridorCruiseR2" : 0.65000000000000002,
+      "corridorCruiseR2" : 0.44,
       "corridorSteerGain" : 0.84999999999999998,
       "egoHighSpeedThresh" : 0.34999999999999998,
       "hoodNearThresh" : 0.56000000000000005,
@@ -36,7 +36,7 @@
       "wRoad" : 0.34000000000000002
     },
     "opt_a_toggle_shield" : {
-      "corridorCruiseR2" : 0.65000000000000002,
+      "corridorCruiseR2" : 0.44,
       "corridorSteerGain" : 0.84999999999999998,
       "egoHighSpeedThresh" : 0.34999999999999998,
       "hoodNearThresh" : 0.56000000000000005,
@@ -113,7 +113,7 @@
         "l2"
       ],
       "allowButtons" : [
-
+        "l3"
       ],
       "axisLimits" : {
 

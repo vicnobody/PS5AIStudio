@@ -44,7 +44,7 @@
     },
     driving: {
       allowAxes: ["lx", "r2", "l2"],
-      allowButtons: [],
+      allowButtons: ["l3"],
       axisLimits: {},
     },
     map_waypoint: {

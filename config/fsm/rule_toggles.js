@@ -520,7 +520,11 @@
         const subtleBias = farSideClosedOrRisk ? 0.0 : clamp(farSteer * 0.14, -0.14, 0.14);
         xNav = clamp(nearSteer + subtleBias, -0.24, 0.24);
       } else {
-        const farBlend = clamp(turnAhead * 0.55, 0.22, 0.55);
+        // v108-user-driving-polish (#941 Item 4 — Earlier Pre-Turn Lead Weight):
+        // When `minimapTurnAhead >= 0.45`, ramp `minimapFarSteer` lead weight up to `0.42..0.72` so turns initiate earlier!
+        const farBlend = turnAhead >= 0.45
+          ? clamp(0.42 + (turnAhead - 0.45) * 0.65, 0.42, 0.72)
+          : clamp(turnAhead * 0.55, 0.22, 0.55);
         xNav = xNav !== null
           ? clamp(xNav * (1.0 - farBlend) + farSteer * farBlend, -1.0, 1.0)
           : clamp(farSteer * farBlend, -1.0, 1.0);
@@ -700,7 +704,7 @@
         wNavEff = Math.max(wNavEff, highUrgentW);
       }
       if (earlyFarTurnActive && !turnSideZeroAsphalt && uC >= 0.32) {
-        wNavEff = Math.max(wNavEff, 0.60);
+        wNavEff = Math.max(wNavEff, turnAhead >= 0.45 ? 0.68 : 0.60);
       }
       if (Boolean(obs.gpsUturnNeeded) && minimapConf >= 0.35) {
         wNavEff = Math.max(wNavEff, 0.80);
@@ -779,9 +783,10 @@
     const intentionalLeftGpsTurnPre = Boolean(minimapConf >= 0.45 && xNav !== null && xNav <= -0.45);
     const stage5BinMult = new Array(9).fill(1.0);
     for (let i = 0; i < 9; i++) {
-      if (hasVehProx9S5 && Number.isFinite(Number(trafficS5Pre.vehProx9[i])) && Number(trafficS5Pre.vehProx9[i]) >= 0.60) {
+      // v108-user-driving-polish (#941 Item 5): Begin bin-level repulsion earlier at `vehProx9[i] >= 0.48` (was 0.60)!
+      if (hasVehProx9S5 && Number.isFinite(Number(trafficS5Pre.vehProx9[i])) && Number(trafficS5Pre.vehProx9[i]) >= 0.48) {
         const vp = clamp(Number(trafficS5Pre.vehProx9[i]), 0.0, 1.0);
-        stage5BinMult[i] *= Math.max(0.18, 1.0 - 0.80 * ((vp - 0.50) / 0.50));
+        stage5BinMult[i] *= Math.max(0.14, 1.0 - 0.85 * ((vp - 0.42) / 0.58));
       }
       if (yellowActivePre && !intentionalLeftGpsTurnPre && CORRIDOR_X[i] < (yellowXPre + 0.06)) {
         stage5BinMult[i] *= 0.30;
@@ -933,6 +938,19 @@
       ? clamp(1.0 - 0.34 * Math.min(Math.abs(xStar), 1.0), 0.55, 0.85)
       : (1.0 - 0.15 * Math.min(Math.abs(xStar), 1.0));
     let r2 = clamp(corridorCruiseR2 * depthSpeedFactor * turnFactor, 0.20, 1.0);
+    // v108-user-driving-polish (#941 Item 3 — Smooth Calmed Cruise Ceiling):
+    // Under normal cruise (`corridorCruiseR2 <= 0.55`, preserving explicit UI overrides like `0.88`),
+    // enforce `r2 <= 0.44`, dropping to `r2 <= 0.34` when steering `|lx| > 0.22` or inside a tight city lane!
+    if (corridorCruiseR2 <= 0.55) {
+      r2 = Math.min(r2, 0.44);
+      const tightCityLaneNow = Boolean(
+        (hasRoad9 && centerRoadAvg < 0.55) ||
+        (hasDepth9 && Math.min(D[2], D[6]) < 0.55)
+      );
+      if (Math.abs(lx) > 0.22 || tightCityLaneNow) {
+        r2 = Math.min(r2, 0.34);
+      }
+    }
     // Pit Stop 13b (#498 1b) + Pit Stop 43 (#652 Fix A): Gentle Grass/Off-Road Recovery Cap (`r2 <= 0.38` during
     // median road recovery OR while rolling off-road `motion >= 1.2` so vehicles climb cleanly back onto asphalt
     // without fishtailing; keep `r2 <= 0.45` when stalled off-road `motion < 1.2` so curb climbs & `wallWedge` trigger cleanly!).
@@ -1193,21 +1211,23 @@
     }
 
     // 2) True 2nd-order critically-damped low-pass pre-filter + PD derivative damping
-    //    (crushes rapid L<->R 60Hz oscillation to ~0 without DC offset latch while tracking sustained turns crisply!)
-    const tauLp = emergency ? 0.015 : (isHoming ? 0.030 : 0.055);
+    //    v108-user-driving-polish (#941 Item 3): Strengthened normal-cruise damping (`tauLp=0.068`, `kd=0.075`)
+    //    and tightened normal-cruise slew rate (`2.6/s` normal -> <=0.044/frame @ 60Hz; keeping `4.5/s` homing & `7.5/s` emergency!)
+    //    to crush remaining `0.75 rev/s` wobble down to `< 0.30 rev/s`!
+    const tauLp = emergency ? 0.015 : (isHoming ? 0.030 : 0.068);
     const alphaLp = effDt / (tauLp + effDt);
     state.lpTarget = state.lpTarget + alphaLp * (targetScaled - state.lpTarget);
     const rawDeriv = clamp((targetScaled - state.prevTargetLx) / effDt, -12.0, 12.0);
     const alphaD = effDt / (0.08 + effDt);
     state.filtDeriv = state.filtDeriv + alphaD * (rawDeriv - state.filtDeriv);
-    const kd = isHoming ? 0.030 : (emergency ? 0.015 : 0.050);
+    const kd = isHoming ? 0.030 : (emergency ? 0.015 : 0.075);
     let lxPd = clamp(state.lpTarget - kd * state.filtDeriv, -maxSteer, maxSteer);
     if (isHoming && Math.abs(lxPd) < 0.03) {
       lxPd = 0.0;
     }
 
-    // 3) Slew-rate limiter (`3.4/s` cruise -> <=0.057/frame @ 60Hz; `4.5/s` homing; `7.5/s` emergency!)
-    const maxRate = emergency ? 7.5 : (isHoming ? 4.5 : 3.4);
+    // 3) Slew-rate limiter (`2.6/s` normal cruise; `4.5/s` homing; `7.5/s` emergency!)
+    const maxRate = emergency ? 7.5 : (isHoming ? 4.5 : 2.6);
     const maxDelta = maxRate * effDt;
     const outLx = clamp(state.prevOutLx + clamp(lxPd - state.prevOutLx, -maxDelta, maxDelta), -maxSteer, maxSteer);
     state.prevOutLx = outLx;
@@ -1318,61 +1338,127 @@
     }
 
     // 2) obs.traffic: leadCar ACC speed-matching, smooth openLaneMask overtake (±0.32), close-range coast/brake
-    //    Pit Stop 62 (#744 Epoch 62 c05/c06 parking garage): Gate ACC/close-range/overtake strictly to IN-LANE
-    //    lead vehicles (`|leadCar.cx| <= 0.38`) so side-parked cars (`|cx| = 0.55..0.70`) NEVER cut throttle or
-    //    trigger false brakes (`vehProx9` bin repulsion handles side clearance cleanly!).
-    //    Stage-5.3 (#774): Blind-Spot Side-Collision Guard (`blindSpotLeft`, `blindSpotRight >= 0.45`) blocks
-    //    unsafe lane-change overtakes AND deflects steer away from adjacent side vehicles!
+    //    v108-user-driving-polish (#941 Item 5 — Stop Ramming Visible Cars Ahead!):
+    //    - Widened horizontal corridor from `|leadCar.cx| <= 0.38` to `|leadCar.cx| <= 0.52` (still ignores far side-parked `|cx|=0.60`!).
+    //    - Earlier smooth close-range braking at `dist < 0.32` (was 0.20), respecting `egoSpeed >= 0.16` anti-reverse guard,
+    //      while smoothly steering into clear adjacent lanes (`openLaneMask` / lowest `vehProx9`)!
+    //    - Independent center `vehProx9[3..5] >= 0.48` anti-ramming guard cuts throttle, applies smooth brake, & steers into clearest lane!
     const blindSpotLeft = traffic ? clamp(Number(traffic.blindSpotLeft) || 0.0, 0.0, 1.0) : 0.0;
     const blindSpotRight = traffic ? clamp(Number(traffic.blindSpotRight) || 0.0, 0.0, 1.0) : 0.0;
     const leadCar = (traffic && traffic.leadCar && typeof traffic.leadCar === "object") ? traffic.leadCar : null;
     const leadCx = (leadCar && leadCar.cx !== undefined && leadCar.cx !== null && Number.isFinite(Number(leadCar.cx)))
       ? Number(leadCar.cx)
       : 0.0;
-    if (leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.38) {
+    const maskTraffic = (traffic && Array.isArray(traffic.openLaneMask) && traffic.openLaneMask.length >= 3)
+      ? traffic.openLaneMask
+      : [false, false, false];
+    const leftFreeRawT = Boolean(maskTraffic[0] === true || Number(maskTraffic[0]) >= 0.5);
+    const rightFreeRawT = Boolean(maskTraffic[2] === true || Number(maskTraffic[2]) >= 0.5);
+    const rightSafeT = Boolean(rightFreeRawT && maxRightPole < 0.72 && onSidewalkRisk < 0.55 && blindSpotRight < 0.45);
+    const yellowBlocksLeftT = Boolean(yellowConf >= 0.18 && hasYellowX && yellowLineX > -0.22);
+    const leftSafeT = Boolean(leftFreeRawT && maxLeftPole < 0.72 && !yellowBlocksLeftT && blindSpotLeft < 0.45);
+    const hasVehProx9T = Boolean(traffic && Array.isArray(traffic.vehProx9) && traffic.vehProx9.length === 9);
+    const centerVehProx = hasVehProx9T
+      ? Math.max(Number(traffic.vehProx9[3]) || 0, Number(traffic.vehProx9[4]) || 0, Number(traffic.vehProx9[5]) || 0)
+      : 0.0;
+    const leftVehProxAvg = hasVehProx9T
+      ? ((Number(traffic.vehProx9[0]) || 0) + (Number(traffic.vehProx9[1]) || 0) + (Number(traffic.vehProx9[2]) || 0)) / 3.0
+      : 0.5;
+    const rightVehProxAvg = hasVehProx9T
+      ? ((Number(traffic.vehProx9[6]) || 0) + (Number(traffic.vehProx9[7]) || 0) + (Number(traffic.vehProx9[8]) || 0)) / 3.0
+      : 0.5;
+
+    // v108-user-driving-polish (#941 Item 5): Imminent car-collision braking only needs genuine forward roll
+    // (`minimapDiff >= 3.5` when available, + `egoSpeed >= 0.16` anti-reverse guard + `0.65s` fwdBrakePulse cap)
+    // so city-speed (`mm = 5..9`) stops cleanly behind visible cars without waiting for highway `mm >= 10.0`!
+    const rollingForCarBrake = (obs.minimapDiff === undefined || obs.minimapDiff === null || !Number.isFinite(Number(obs.minimapDiff)))
+      ? true
+      : (Number(obs.minimapDiff) >= 3.5);
+    let closeLeadBraked = false;
+    if (leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.52) {
       const dist = clamp(Number(leadCar.dist !== undefined ? leadCar.dist : 1.0), 0.0, 1.0);
       const closing = Number(leadCar.closingRate) || 0.0;
-      const mask = Array.isArray(traffic.openLaneMask) && traffic.openLaneMask.length >= 3
-        ? traffic.openLaneMask
-        : [false, false, false];
-      const leftFreeRaw = Boolean(mask[0] === true || Number(mask[0]) >= 0.5);
-      const rightFreeRaw = Boolean(mask[2] === true || Number(mask[2]) >= 0.5);
 
-      if (dist < 0.20) {
-        // Emergency close-range lead vehicle: cut throttle; brake ONLY when egoSpeed >= 0.18 (strict anti-reverse-gear!)
+      if (dist < 0.32) {
+        // Earlier close-range lead vehicle anti-ramming (`dist < 0.32`): cut throttle; smooth brake when `egoSpeed >= 0.16`!
+        closeLeadBraked = true;
         r2 = 0.0;
-        if (!hasEgoField || egoSpeed >= 0.18) {
-          l2 = Math.max(l2, clamp((0.24 - dist) * 2.4 + Math.max(0.0, closing) * 0.6, 0.22, 0.55));
+        if ((!hasEgoField || egoSpeed >= 0.16) && rollingForCarBrake) {
+          l2 = Math.max(l2, clamp((0.36 - dist) * 1.9 + Math.max(0.0, closing) * 0.55, 0.18, 0.55));
         } else {
           l2 = 0.0;
         }
-      } else if (dist <= 0.48 || closing > 0.12) {
-        const rightSafe = Boolean(rightFreeRaw && maxRightPole < 0.72 && onSidewalkRisk < 0.55 && blindSpotRight < 0.45);
-        const yellowBlocksLeft = Boolean(yellowConf >= 0.18 && hasYellowX && yellowLineX > -0.22);
-        const leftSafe = Boolean(leftFreeRaw && maxLeftPole < 0.72 && !yellowBlocksLeft && blindSpotLeft < 0.45);
-
-        if (!garageEntryMode && (rightSafe || leftSafe)) {
+        // Smoothly steer into clear adjacent lane while decelerating around the stopped car!
+        if (!garageEntryMode && (rightSafeT || leftSafeT)) {
+          const evPassDir = (rightSafeT && leftSafeT)
+            ? ((rightVehProxAvg <= leftVehProxAvg && rightRoadMax >= leftRoadMax - 0.08) ? 1.0 : -1.0)
+            : (rightSafeT ? 1.0 : -1.0);
+          lx = clamp(lx + evPassDir * 0.32, -maxSteer, maxSteer);
+        }
+      } else if (dist <= 0.52 || closing > 0.10) {
+        if (!garageEntryMode && (rightSafeT || leftSafeT)) {
           let passDir = 0;
-          if (rightSafe && leftSafe) {
+          if (rightSafeT && leftSafeT) {
             passDir = (rightRoadMax >= leftRoadMax - 0.08) ? 1.0 : -1.0;
           } else {
-            passDir = rightSafe ? 1.0 : -1.0;
+            passDir = rightSafeT ? 1.0 : -1.0;
           }
           lx = clamp(lx + passDir * 0.32, -maxSteer, maxSteer);
-          r2 = Math.min(r2, mode === "evade" ? 0.68 : 0.48);
+          r2 = Math.min(r2, mode === "evade" ? 0.68 : 0.44);
           overtakingActive = true;
         } else {
           // Smooth ACC speed-matching behind leadCar
-          if (closing > 0.25 && (!hasEgoField || egoSpeed >= 0.22)) {
+          if (closing > 0.25 && (!hasEgoField || egoSpeed >= 0.18) && rollingForCarBrake) {
             r2 = 0.0;
             l2 = Math.max(l2, clamp(closing * 0.65, 0.16, 0.32));
           } else {
-            const distScale = clamp((dist - 0.18) / 0.30, 0.25, 0.85);
-            const closePen = clamp(Math.max(0.0, closing - 0.08) * 1.1, 0.0, 0.35);
-            const accScale = clamp(distScale - closePen, 0.20, 0.85);
-            const accCap = mode === "evade" ? 0.52 : 0.36;
+            const distScale = clamp((dist - 0.22) / 0.30, 0.22, 0.85);
+            const closePen = clamp(Math.max(0.0, closing - 0.06) * 1.1, 0.0, 0.35);
+            const accScale = clamp(distScale - closePen, 0.18, 0.85);
+            const accCap = mode === "evade" ? 0.52 : 0.34;
             r2 = Math.min(r2 * accScale, accCap);
           }
+        }
+      }
+    }
+
+    // 2b) v108-user-driving-polish (#941 Item 5): Center `vehProx9[3..5] >= 0.48` Anti-Ramming Guard!
+    //     Catches visible cars ahead even when `leadCar` isn't locked or is partially offset:
+    //     cuts throttle, applies earlier smooth brake (`egoSpeed >= 0.16`), and steers into clearest adjacent lane!
+    if (centerVehProx >= 0.48 && !overtakingActive) {
+      if (!garageEntryMode) {
+        let clearDir = 0;
+        if (rightSafeT || leftSafeT) {
+          clearDir = (rightSafeT && leftSafeT)
+            ? (rightVehProxAvg <= leftVehProxAvg ? 1.0 : -1.0)
+            : (rightSafeT ? 1.0 : -1.0);
+        } else if (hasVehProx9T) {
+          const canGoRight = maxRightPole < 0.72 && onSidewalkRisk < 0.55 && blindSpotRight < 0.45 && rightVehProxAvg < 0.35;
+          const canGoLeft = maxLeftPole < 0.72 && !yellowBlocksLeftT && blindSpotLeft < 0.45 && leftVehProxAvg < 0.35;
+          if (canGoRight && canGoLeft) {
+            clearDir = rightVehProxAvg <= leftVehProxAvg ? 1.0 : -1.0;
+          } else if (canGoRight) {
+            clearDir = 1.0;
+          } else if (canGoLeft) {
+            clearDir = -1.0;
+          }
+        }
+        if (clearDir !== 0 && !closeLeadBraked) {
+          lx = clamp(lx + clearDir * 0.28, -maxSteer, maxSteer);
+        }
+      }
+      if (centerVehProx >= 0.68) {
+        r2 = 0.0;
+        if ((!hasEgoField || egoSpeed >= 0.16) && rollingForCarBrake) {
+          l2 = Math.max(l2, clamp((centerVehProx - 0.52) * 1.15, 0.18, 0.50));
+        } else {
+          l2 = 0.0;
+        }
+      } else {
+        r2 = Math.min(r2, mode === "evade" ? 0.50 : 0.26);
+        if (!rightSafeT && !leftSafeT && (!hasEgoField || egoSpeed >= 0.22) && rollingForCarBrake) {
+          r2 = 0.0;
+          l2 = Math.max(l2, 0.18);
         }
       }
     }
@@ -1443,7 +1529,7 @@
       const mmS5 = hasMmS5 ? Number(obs.minimapDiff) : 99.0;
       const riskS5 = Number(obs.rawNeuralRiskProb) || 0.0;
       const centerRoadS5 = R ? ((Number(R[3]) + Number(R[4]) + Number(R[5])) / 3.0) : 0.50;
-      const closeInLaneLeadS5 = Boolean(leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.38 && Number(leadCar.dist) < 0.25);
+      const closeInLaneLeadS5 = Boolean(leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.52 && Number(leadCar.dist) < 0.32);
       if (destInMinimap && hasMmS5 && mmS5 < 4.5 && uC >= 0.35 && centerRoadS5 >= 0.35 && riskS5 < 0.55 && !closeInLaneLeadS5) {
         l2 = 0.0;
         r2 = Math.max(r2, garageEntryMode ? 0.32 : 0.36);
@@ -1497,11 +1583,23 @@
       l2 = 0.0;
     }
 
-    // Pit Stop 71 (#794 Epoch 71 c08): Real-Odometer Brake Gate (`canBrakeForward`) inside Stage-5 chassis too!
-    // NEVER output `l2 > 0` for pre-turn/ACC/speed-cap braking when Stage-5.4 `minimapDiff < 3.0`!
-    if (l2 > 0.0 && !canBrakeForward(obs)) {
+    // Pit Stop 71 (#794) + v108-user-driving-polish (#941 Item 5):
+    // Real-Odometer Brake Gate inside Stage-5 chassis:
+    // - Imminent car-collision anti-ramming (`leadCar dist < 0.32` or `centerVehProx >= 0.48..0.68`) uses `rollingForCarBrake` (`mm >= 3.5`)
+    //   so city-speed (`mm = 5..9`) stops cleanly behind visible cars instead of ramming them!
+    // - Pre-turn / ACC speed-cap braking keeps high-speed `canBrakeForward` (`mm >= 10.0`).
+    const imminentCarAntiRam = Boolean(
+      closeLeadBraked ||
+      centerVehProx >= 0.68 ||
+      (centerVehProx >= 0.48 && !rightSafeT && !leftSafeT)
+    );
+    const brakeAllowedHere = imminentCarAntiRam ? rollingForCarBrake : canBrakeForward(obs);
+    if (l2 > 0.0 && !brakeAllowedHere) {
       l2 = 0.0;
-      const closeLeadNow = Boolean(leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.38 && Number(leadCar.dist) < 0.20);
+      const closeLeadNow = Boolean(
+        (leadCar && leadCar.present === true && Math.abs(leadCx) <= 0.52 && Number(leadCar.dist) < 0.32) ||
+        centerVehProx >= 0.68
+      );
       if (r2 < 0.15 && !closeLeadNow && uC >= 0.35) {
         r2 = mode === "evade" ? 0.48 : 0.28;
       }
@@ -1645,7 +1743,7 @@
    * while strictly ignoring Pause/Map/Save text (`儲存遊戲`/`載入遊戲`/`移除目的地`/`繼續遊戲`)!
    */
   function detectPayNSprayShopOcr(obs) {
-    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, text: "" };
+    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, sellRowDesc: false, nonSellRowDesc: false, payoutToast: false, text: "" };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     const parts = [];
@@ -1658,11 +1756,45 @@
     const raw = parts.join(" ");
     const compact = raw.replace(/\s+/g, "");
     const low = raw.toLowerCase();
+    // v108-user-driving-polish (#941 Item 1): Official Pay 'n' Spray payout toast (`給點顏色噴漆店 已元交您 $2,230`!)
+    // Verified in `/tmp/e110_check_42s.jpg` -> instant `car_sold` confirmation!
+    const payoutToast = Boolean(
+      compact.indexOf("已元交您") >= 0 ||
+      compact.indexOf("已轉交您") >= 0 ||
+      compact.indexOf("已交付您") >= 0 ||
+      compact.indexOf("已支付您") >= 0
+    );
+    if (payoutToast) {
+      return Object.assign({}, empty, { payoutToast: true, text: raw });
+    }
     // v107-sell-menu-calibrated (#936 real Pay 'n' Spray interior OCR):
     // Title: `給點顏色噴漆店 - 索爾頓` | Tabs: `L1 服務` | `存放的載具 R1` | Rows: `修理` / `重新噴漆` / `登記` / `出售`
     const hasShopBrandAndService = Boolean(
       compact.indexOf("給點顏色噴漆店") >= 0 && compact.indexOf("服務") >= 0
     );
+    // v108-addendum (#945 E110 c06 f340): Real interior shop ALWAYS shows `服務` + (`存放的載具` || `修理`)
+    // and NEVER shows Pause Map right-side card descriptions (`能提供載具維修` / `收購並登記` / `重新置` / `載具維修` /
+    // `沒有興趣` / `對...有興趣` / `出售價值` / `註冊費`)! Exclude map cards immediately -> return `empty`!
+    const isRealInteriorShop = Boolean(
+      compact.indexOf("服務") >= 0 &&
+      (compact.indexOf("存放的載具") >= 0 || compact.indexOf("修理") >= 0) &&
+      compact.indexOf("能提供載具維修") < 0 &&
+      compact.indexOf("收購並登記") < 0
+    );
+    const isPauseMapCardText = !isRealInteriorShop && Boolean(
+      compact.indexOf("能提供載具維修") >= 0 ||
+      compact.indexOf("收購並登記") >= 0 ||
+      compact.indexOf("重新置") >= 0 ||
+      compact.indexOf("載具維修") >= 0 ||
+      compact.indexOf("沒有興趣") >= 0 ||
+      compact.indexOf("沒興趣") >= 0 ||
+      compact.indexOf("出售價值") >= 0 ||
+      compact.indexOf("註冊費") >= 0 ||
+      /對.{1,24}有興趣/.test(compact)
+    );
+    if (isPauseMapCardText) {
+      return empty;
+    }
     // Never confuse Pause/Save/Load/Map/Settings menu OCR with Pay 'n' Spray shop UI!
     const isSaveOrMapPause = Boolean(
       compact.indexOf("儲存遊戲") >= 0 ||
@@ -1719,8 +1851,25 @@
       low.indexOf("sell vehicle") >= 0 ||
       low.indexOf("sell car") >= 0
     );
+    // v108-user-driving-polish (#941 Item 1 — Verified Row 0/1/2/3 bottom-left descriptions!):
+    // Row 0 修理: `修復引擎和碰撞損傷` | Row 1 重新噴漆: `變更載具的顏色`/`必須先進行修理`
+    // Row 2 登記: `更換車牌並將此載具登記在您名下`/`此載具已經登記` ($4,750 trap!) | Row 3 出售: `出售載具賺錢`/`可出售`
+    const sellRowDesc = Boolean(
+      compact.indexOf("出售載具賺錢") >= 0 ||
+      compact.indexOf("可出售") >= 0
+    );
+    const nonSellRowDesc = Boolean(
+      compact.indexOf("更換車牌") >= 0 ||
+      compact.indexOf("將此載具登記") >= 0 ||
+      compact.indexOf("此載具已經登記") >= 0 ||
+      compact.indexOf("修復引擎") >= 0 ||
+      compact.indexOf("碰撞損傷") >= 0 ||
+      compact.indexOf("變更載具的顏色") >= 0 ||
+      compact.indexOf("必須先進行修理") >= 0
+    );
     const ownCarProtected = Boolean(
       compact.indexOf("已登記") >= 0 ||
+      compact.indexOf("已經登記") >= 0 ||
       compact.indexOf("個人載具") >= 0 ||
       compact.indexOf("你的載具") >= 0 ||
       low.indexOf("personal vehicle") >= 0
@@ -1761,6 +1910,9 @@
       ownCarProtected: ownCarProtected,
       noSellOptionInShop: noSellOptionInShop,
       sellVisible: sellVisible,
+      sellRowDesc: sellRowDesc,
+      nonSellRowDesc: nonSellRowDesc,
+      payoutToast: false,
       text: raw,
     };
   }
@@ -1933,6 +2085,7 @@
     const empty = {
       hasCard: false,
       hasInterest: false,
+      noInterestBranch: false,
       noVehicleOnFoot: false,
       abortOwnCar: false,
       abortUnsellable: false,
@@ -1980,6 +2133,7 @@
       return {
         hasCard: true,
         hasInterest: false,
+        noInterestBranch: false,
         noVehicleOnFoot: true,
         abortOwnCar: false,
         abortUnsellable: false,
@@ -2035,6 +2189,7 @@
     return {
       hasCard: true,
       hasInterest: hasInterest,
+      noInterestBranch: noInterestText,
       noVehicleOnFoot: false,
       abortOwnCar: abortOwnCar,
       abortUnsellable: abortUnsellable,

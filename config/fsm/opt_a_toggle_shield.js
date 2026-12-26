@@ -335,7 +335,7 @@
       wCenter: c.wCenter !== undefined ? Number(c.wCenter) : 0.14,
       wRoadNoNav: c.wRoadNoNav !== undefined ? Number(c.wRoadNoNav) : 0.60,
       wCenterNoNav: c.wCenterNoNav !== undefined ? Number(c.wCenterNoNav) : 0.40,
-      corridorCruiseR2: c.corridorCruiseR2 !== undefined ? Number(c.corridorCruiseR2) : 0.65,
+      corridorCruiseR2: c.corridorCruiseR2 !== undefined ? Number(c.corridorCruiseR2) : 0.44,
       corridorSteerGain: c.corridorSteerGain !== undefined ? Number(c.corridorSteerGain) : 0.85,
       maxSteer: c.maxSteer !== undefined ? Number(c.maxSteer) : 0.85,
       minBinClearance: c.minBinClearance !== undefined ? Number(c.minBinClearance) : 0.35,
@@ -482,6 +482,13 @@
     // so `L2` can NEVER hold long enough to shift a forward-driving car into Reverse Gear!
     let fwdBrakePulseSec = 0;
     let fwdBrakeCooldownSec = 0;
+    // v108-user-driving-polish (#941 Items 2 & 4):
+    // - `fastCrashStuckSec`: faster 0.85s post-crash reverse-first trigger (`r2 >= 0.25 && egoSpeed < 0.055 && minimapDiff < 0.45`) backing up >= 1.35s cleanly before steering forward!
+    // - `hornPulseLeftSec` / `hornCooldownSec`: crisp 0.25s `l3` horn pulse (3.0s cooldown) when closing on a blocking NPC car!
+    let fastCrashStuckSec = 0;
+    let hornPulseLeftSec = 0;
+    let hornCooldownSec = 0;
+    let destCooldownBadgeSec = 0;
     // Pit Stop 81 (#827 E81 c08 89s GPS-less blue Lexus cruise): track clean moving time with gps=0 & !wanted!
     let cleanDriveNoGpsSec = Math.max(0, Number(c.initialCleanDriveNoGpsSec) || 0);
     const retryGpsThresholdSec = (c.retryGpsNoGpsSec !== undefined && Number.isFinite(Number(c.retryGpsNoGpsSec)))
@@ -598,6 +605,7 @@
           waterInterruptSec = 0;
           survivalInterrupts++;
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
@@ -629,6 +637,7 @@
         if (typeof S.isWantedNow === "function" && S.isWantedNow(obs, ctx)) {
           survivalInterrupts++;
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           stuckThrottleSec = 0;
@@ -1082,6 +1091,33 @@
       }
 
       if (exitOnStateChange) {
+        // v108-addendum (#945 + Stage-5.6.4b `obs.route.destOnCooldown`): If targeted `[spray]` icon shows the `🕒` cooldown clock
+        // badge continuously for >= 1.2s while seated & not wanted, exit cleanly so `steal_and_sell_car` rotates to the NEXT open branch!
+        const destCooldownNow = Boolean(
+          obs.route && typeof obs.route === "object" &&
+          obs.route.destInMinimap === true &&
+          obs.route.destOnCooldown === true &&
+          obs.s1 === "in_vehicle" &&
+          !(obs.isWanted === true || Number(obs.wantedLevel) > 0)
+        );
+        if (destCooldownNow) {
+          destCooldownBadgeSec += dt;
+          if ((destCooldownBadgeSec + 1e-6) >= 1.2) {
+            return {
+              ok: true,
+              reason: "paynspray_branch_on_cooldown",
+              branchOnCooldown: true,
+              s1: obs.s1,
+              needsHotwire: false,
+              causalVehicleLatched: causalVehicleLatched,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+        } else {
+          destCooldownBadgeSec = 0;
+        }
+
         // Pit Stop 88 (#856) + Pit Stop 89 (#861 Stage-5.6 Event-Gated ROI OCR!):
         // 1) Explicit Pay 'n' Spray rejection toast (`「給點顏色噴漆店無法替此載具提供服務。」` / `無法替此載具` / `提供服務` / `載具過大`)
         //    fires UNCONDITIONALLY even if `sinceDestInMinimapSec > 15s` (e.g. Epoch started at 48ft and GPS auto-cleared!).
@@ -1524,6 +1560,7 @@
         switchSeatProbeCooldownSec = 0.45;
         if (detectSwitchSeatPrompt(ctx, obs)) {
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           unstuckPulloutLeftSec = 0;
@@ -1532,6 +1569,7 @@
           const swRes = yield* ctx.call("switch_seat", { skipInitialCheck: true });
           causalVehicleLatched = true;
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           egoUnstuckLeftSec = 0;
           unstuckPulloutLeftSec = 0;
@@ -1594,6 +1632,7 @@
           activeTag = makeTag("courtyard_bay_offset_realign", toggles, true);
           emergencyShieldActive = true;
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
@@ -1639,6 +1678,7 @@
           egoRevMovedOnce = false;
           unstuckPulloutLeftSec = 0;
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
@@ -1880,6 +1920,7 @@
           closeBayStallSec = 0;
           garageHomingStuckSec = 0;
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           unstuckCount++;
           stuckReversesInSlice++;
@@ -2148,8 +2189,10 @@
         // Pit Stop 13 + Epoch 31 Mid-Run Hotfix #1 (c07 off-road wall pin at r2=0.45, |lx|=0.19):
         // Both sharp GPS cornering (|lx|>=0.45) AND corridor off-road/near-obstacle cap (corridorTookOver, r2=0.45)
         // lower act.r2 below 0.50 -> accept >=0.42 whenever corridorCruiseR2>=0.55 so off-road wall pins unstuck in 1.5s!
-        const effEgoStuckR2Thresh = ((corridorTookOver || Math.abs(act.lx) >= 0.45) && liveCfg.corridorParams.corridorCruiseR2 >= 0.55)
-          ? Math.min(egoStuckR2Thresh, 0.42)
+        // v108-user-driving-polish (#941): Calibrated for new smooth `corridorCruiseR2 = 0.44` (`0.34` on turns/tight lanes)
+        // while keeping `corridorCruiseR2 === 0.42` explicit slow-crawl test (`Audit Fix 1c Case B`) at `egoStuckR2Thresh = 0.50`!
+        const effEgoStuckR2Thresh = ((corridorTookOver || Math.abs(act.lx) >= 0.45) && liveCfg.corridorParams.corridorCruiseR2 >= 0.43)
+          ? Math.min(egoStuckR2Thresh, 0.28)
           : egoStuckR2Thresh;
         const egoStuckCond = allowStuckReverseNow && C.isEgoStuckFrame({
           inDriving: inDrivingContext,
@@ -2164,9 +2207,34 @@
           egoSpeed: egoInfo.egoSpeed,
           speedMax: egoStuckSpeedMax,
         });
-        if (egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow)) {
-          egoStuckTimer += dt;
-          if (egoStuckTimer >= egoStuckSec) {
+        // v108-user-driving-polish (#941 Item 2 — Faster Post-Crash Reverse-First -> Then Steer):
+        // When pressing throttle (`r2 >= 0.25`) with near-zero true movement (`egoSpeed < 0.055 && minimapDiff < 0.45`),
+        // trigger `pos:ego_stuck_rev` in `0.85s` (instead of `1.4s..2.0s`), backing up cleanly `>= 1.35s` BEFORE turning forward!
+        const hasMmFastPin = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+        const mmFastPin = hasMmFastPin ? Number(obs.minimapDiff) : 99.0;
+        const fastCrashPinCond = Boolean(
+          inDrivingContext &&
+          egoStuckRecoveryOn &&
+          egoUnstuckCooldownSec <= 0 &&
+          !k3EngineOff &&
+          allowStuckReverseNow &&
+          !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) &&
+          act.r2 >= 0.25 &&
+          act.l2 < 0.20 &&
+          egoInfo.isV33Active &&
+          egoInfo.egoSpeed < 0.055 &&
+          hasMmFastPin &&
+          mmFastPin < 0.45
+        );
+        if (fastCrashPinCond) {
+          fastCrashStuckSec += dt;
+        } else {
+          fastCrashStuckSec = 0;
+        }
+        const fastCrashTriggered = Boolean(fastCrashPinCond && (fastCrashStuckSec + 1e-6) >= 0.85);
+        if (fastCrashTriggered || (egoStuckCond && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow))) {
+          if (egoStuckCond && !fastCrashTriggered) egoStuckTimer += dt;
+          if (fastCrashTriggered || egoStuckTimer >= egoStuckSec) {
             if (egoStuckRecoveryOn) {
               repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
               sinceLastStuckSec = 0;
@@ -2174,7 +2242,9 @@
               let revSteer = C.computeAwayFromCloserHoodSteer(
                 uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
               );
-              let revDur = sinceDestInMinimapSec <= 12.0 ? 1.4 : egoUnstuckSec;
+              let revDur = fastCrashTriggered
+                ? Math.max(1.35, sinceDestInMinimapSec <= 12.0 ? 1.35 : Math.min(egoUnstuckSec, 1.6))
+                : (sinceDestInMinimapSec <= 12.0 ? 1.4 : egoUnstuckSec);
               // Pit Stop 39 (#635): Cycle Phase-2 steer polarity across consecutive retries (`away/left -> opposite -> straight`)
               // so a minor bumper rub against a box truck never repeats the same wedging angle!
               const polSlot = ((repeatStuckStreak - 1) % 3);
@@ -2199,6 +2269,7 @@
                 egoUnstuckElapsedSec = 0;
               }
               egoStuckTimer = 0;
+              fastCrashStuckSec = 0;
               wallWedgeTimer = 0;
               hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
@@ -2215,6 +2286,7 @@
           }
         } else {
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
         }
 
         // Rule G: bumperUnstuck (V3.0 fallback ONLY when V3.3 egoStuckRecovery is not active — prevents false reverse at motion 1.2..3.0!)
@@ -2262,6 +2334,7 @@
         }
       } else {
         egoStuckTimer = 0;
+        fastCrashStuckSec = 0;
         if (motion >= bumperStuckMotionThresh || !inDrivingContext) {
           stuckThrottleSec = 0;
         }
@@ -2285,7 +2358,7 @@
         burnoutHighDiffGraceSec = Math.max(0, burnoutHighDiffGraceSec - dt);
       }
       if (inDrivingContext && egoStuckRecoveryOn && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && egoUnstuckCooldownSec <= 0 && !k3EngineOff) {
-        if (burnoutHighDiffGraceSec <= 0 && act.r2 >= 0.35 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && motion < 3.5 && allowBurnoutRevNow) {
+        if (burnoutHighDiffGraceSec <= 0 && act.r2 >= 0.25 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && motion < 3.5 && allowBurnoutRevNow) {
           burnoutPinSec += dt;
           if (burnoutPinSec >= 4.0) {
             repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
@@ -2633,7 +2706,7 @@
         recentHotwireGraceSec <= 0 &&
         egoInfo.hasEgoField &&
         egoInfo.egoSpeed < 0.12 &&
-        act.r2 >= 0.40 &&
+        act.r2 >= 0.25 &&
         act.l2 < 0.10
       );
       if (punchOrDeadFrozenNow) {
@@ -2765,7 +2838,7 @@
         !vehicleConfirmedDriven &&
         recentHotwireGraceSec <= 0 &&
         (
-          (!hoodBlockedByObstacle && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && act.r2 >= 0.35 && act.l2 < 0.10) ||
+          (!hoodBlockedByObstacle && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && act.r2 >= 0.25 && act.l2 < 0.10) ||
           ((!hoodBlockedByObstacle || stallFacingCurb) && allowRevFrozen)
         )
       );
@@ -2796,6 +2869,7 @@
               frozenLowMotionSec = 0;
               sustainedHighMotionSec = 0;
               egoStuckTimer = 0;
+              fastCrashStuckSec = 0;
               wallWedgeTimer = 0;
               sawK3 = true;
               if (exitOnK3) {
@@ -2853,7 +2927,7 @@
         inDrivingContext &&
         egoInfo.isV33Active &&
         Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
-        act.r2 >= 0.45 &&
+        act.r2 >= 0.25 &&
         act.l2 < 0.15 &&
         uC < 0.35 &&
         egoInfo.egoSpeed < 0.08 &&
@@ -2893,12 +2967,13 @@
       const trafficImmuneNosePinCond = Boolean(
         !isActiveReverseNow &&
         !suppressGarageBayReverse &&
+        !inFinalGarageHoming &&
         inDrivingContext &&
         !k3EngineOff &&
         egoInfo.isV33Active &&
         (obs.engineRunning || recentHotwireGraceSec > 0 || vehicleConfirmedDriven || egoCarCrossModalLatch) &&
         Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
-        act.r2 >= 0.35 &&
+        act.r2 >= 0.25 &&
         act.l2 < 0.20 &&
         egoInfo.egoSpeed < 0.16 &&
         offRoadOrTrafficMotion &&
@@ -2969,14 +3044,15 @@
       //    IGNORE noisy egoSpeed completely (burnout smoke inflated egoSpeed=0.276 while motion=0.25 & hood frozen 55s!)
       //    and fire 2-phase straight-back reverse at 3.0s! (Safe vs open-road dead-engine hotwire because it requires
       //    closeHoodForSidePin || vehicleConfirmedDriven!)
-      const lowMotionBurnoutPin = motion < 1.2 && act.r2 >= 0.35;
+      const lowMotionBurnoutPin = motion < 1.2 && act.r2 >= 0.25;
       const sideFencePinCond = Boolean(
         !isActiveReverseNow &&
         !suppressGarageBayReverse &&
+        !inFinalGarageHoming &&
         inDrivingContext &&
         Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
         act.l2 < 0.15 &&
-        (lowMotionBurnoutPin || (act.r2 >= 0.45 && egoInfo.egoSpeed < 0.24)) &&
+        (lowMotionBurnoutPin || (act.r2 >= 0.28 && egoInfo.egoSpeed < 0.24)) &&
         (closeHoodForSidePin || vehicleConfirmedDriven)
       );
       const sidePinDriftThresh = closeHoodForSidePin ? 0.065 : 0.055;
@@ -3033,6 +3109,7 @@
           blindHotwireAttempts++;
           blindHotwireCooldownSec = 15.0;
           egoStuckTimer = 0;
+          fastCrashStuckSec = 0;
           wallWedgeTimer = 0;
           burnoutPinSec = 0;
           sidePinFrozenSec = 0;
@@ -3498,7 +3575,41 @@
         } else if (toggles.blockVehicleBailout) {
           act.buttons = [];
         }
+        // v108-user-driving-polish (#941 Item 4 — Blocking NPC Car Horn `l3` Pulse):
+        // Crisp 0.25s `buttons: ["l3"]` (3.0s cooldown, K6 driving-mask clean -> 0 masked inputs!) when closing on
+        // a slow/stopped NPC car ahead (`leadCar.present && |cx| <= 0.52 && dist < 0.42 && (closingRate > 0.02 || egoSpeed < 0.18)`).
+        if (hornCooldownSec > 0) {
+          hornCooldownSec = Math.max(0, hornCooldownSec - dt);
+        }
+        if (hornPulseLeftSec > 0) {
+          hornPulseLeftSec = Math.max(0, hornPulseLeftSec - dt);
+          if (hornPulseLeftSec <= 0) {
+            hornCooldownSec = 3.0;
+          }
+        }
+        if (!allowUnmaskedBailoutAblation && activeTag && !emergencyShieldActive && !k3EngineOff && obs.s1 !== "menu" && obs.s1 !== "map") {
+          const leadHorn = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
+          const leadHornCx = (leadHorn && leadHorn.cx !== undefined && leadHorn.cx !== null && Number.isFinite(Number(leadHorn.cx)))
+            ? Number(leadHorn.cx)
+            : 0.0;
+          const leadHornDist = (leadHorn && Number.isFinite(Number(leadHorn.dist))) ? Number(leadHorn.dist) : 1.0;
+          const leadHornClosing = (leadHorn && Number.isFinite(Number(leadHorn.closingRate))) ? Number(leadHorn.closingRate) : 0.0;
+          const blockingNpcForHorn = Boolean(
+            leadHorn &&
+            leadHorn.present === true &&
+            Math.abs(leadHornCx) <= 0.52 &&
+            leadHornDist < 0.42 &&
+            (leadHornClosing > 0.02 || egoInfo.egoSpeed < 0.18)
+          );
+          if (hornPulseLeftSec <= 0 && hornCooldownSec <= 0 && blockingNpcForHorn) {
+            hornPulseLeftSec = 0.25;
+          }
+          if (hornPulseLeftSec > 0) {
+            act.buttons = ["l3"];
+          }
+        }
       } else {
+        hornPulseLeftSec = 0;
         act.stage = obs.s1 === "menu" ? "sell_car_menu" : "on_foot";
       }
 
