@@ -15138,6 +15138,177 @@ test("Pit Stop 140 (#1037 v124-pit140 — 2/2 E140 c09 Swaying-Tree Canopy lock_
   assert.ok(sawCorridorDrive, "expected seamless re-latch into pos:corridor_sf_drive immediately after probe roll!");
 });
 
+test("Pit Stop 144 (#1045 v125-pit144 — 1/2 E143 c04 Open Night Avenue False ego_stuck_rev & False Abandon Cure): on wide-open dark low-contrast night asphalt (egoSpeed=0.10..0.14, corridorRoad9[4]=0, minimapGeo.landConf=0, minimapDiff=2.2..8.2, flowMagMean=0.013..0.020, uC=0.84, crash=0, scrape=0), opt_a_toggle_shield emits ZERO false pos:ego_stuck_rev & accumulates full sliceSustainedDriveSec (>=15s), AND steal_and_sell_car NEVER fires pos:abandon_stubborn_car_tri!", () => {
+  // (a) Direct 20s opt_a_toggle_shield replay of exact E143 c04 dark night avenue signature (Cruise 1..3):
+  const hostNight = createHost({ matcher: () => 0.0 });
+  hostNight.start("opt_a_toggle_shield", {
+    durationSec: 20.0,
+    vehicleConfirmedDriven: true,
+    causalVehicleLatch: true,
+    hadActiveGps: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let falseRevTicks = 0;
+  let falseAbandonTicks = 0;
+  let nightRes = null;
+  for (let i = 0; i < 250; i++) {
+    // Include realistic brief roadside lamppost dip on uR (every 40th tick) & 54Hz dup rawFrameDiff=0.18!
+    const uR = (i % 40 === 12) ? 0.15 : 0.70;
+    const step = hostNight.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      egoSpeed: 0.105 + (i % 4) * 0.01, // 0.105..0.135 < 0.16!
+      motion: 2.1,
+      rawFrameDiff: 0.18, // 54Hz duplicate-frame low diff!
+      minimapDiff: 2.4 + (i % 5) * 1.1, // 2.4..6.8 genuine rolling!
+      flowMagMean: 0.0135 + (i % 3) * 0.002, // 0.0135..0.0175 >= 0.012!
+      stuckProb: 0.60,
+      visionStuckProb: 0.42,
+      minimapGpsConf: 0.85,
+      minimapNavSteer: -0.08,
+      minimapGeo: { waterAhead: 0, waterLeft: 0, waterRight: 0, roadAhead: 0.0, landBearing: 0, landConf: 0.0 },
+      roadFrac: 0.30,
+      upperHoodLCR: [0.75, 0.84, uR],
+      corridorDepth9: [0.74, 0.78, 0.80, 0.82, 0.84, 0.82, 0.80, 0.76, uR],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // dark night asphalt!
+      audio: { active: true, engineRpm: 0.78, crashImpact: 0.0, scrape: 0.0, siren: 0.0 },
+    }));
+    assert.equal(step.stop, false);
+    if (step.done) {
+      nightRes = step.result;
+      break;
+    }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `tick ${i}: MUST have 0 K6 masked inputs`);
+    assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0), `tick ${i}: MUST have 0% simultaneous r2+l2`);
+    if (step.action.tag === "pos:ego_stuck_rev") falseRevTicks++;
+    if (step.action.tag === "pos:abandon_stubborn_car_exit" || step.action.tag === "pos:abandon_stubborn_car_tri") falseAbandonTicks++;
+  }
+  assert.equal(falseRevTicks, 0, `open dark night avenue with mmDiff=2.4..6.8 & flow>=0.0135 MUST have 0 false ego_stuck_rev, got ${falseRevTicks}`);
+  assert.equal(falseAbandonTicks, 0, `open dark night avenue MUST NEVER abandon vehicle, got ${falseAbandonTicks}`);
+  assert.ok(nightRes && Number(nightRes.stuckReversesInSlice) === 0, `expected stuckReversesInSlice===0, got ${JSON.stringify(nightRes)}`);
+  assert.ok(nightRes && Number(nightRes.sliceSustainedDriveSec) >= 15.0, `expected sliceSustainedDriveSec>=15s on clean night cruise, got ${nightRes && nightRes.sliceSustainedDriveSec}`);
+
+  // (b) steal_and_sell_car currentlyRollingFreely guard: even across 2 consecutive trapped-looking slices,
+  //     if vehicle is actively rolling on open night avenue (mmDiff=2.6, flow=0.017, uC=0.82, egoSpeed=0.13), NEVER bails!
+  let sliceNum = 0;
+  const hostNoAb = createHost({
+    extraScripts: [
+      `registerSkill("opt_a_toggle_shield", function* (ctx) {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:corridor_sf_drive" };
+         return { ok: true, reason: "slice_complete", elapsed: 12.0, stuckReversesInSlice: 3, sliceSustainedDriveSec: 1.0, sliceLowMotionSec: 0.0, causalVehicleLatched: true, vehicleConfirmedDriven: true, sliceMovedPhysically: true, sliceGpsSec: 12.0 };
+       });`,
+    ],
+  });
+  hostNoAb.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: false,
+    maxDriveSlices: 2,
+    driveSliceSec: 12.0,
+  });
+  let sawFalseAbandonTri = false;
+  for (let i = 0; i < 40; i++) {
+    const step = hostNoAb.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      egoSpeed: 0.13,
+      motion: 1.4,
+      minimapDiff: 2.6,
+      flowMagMean: 0.017,
+      minimapGpsConf: 0.85,
+      upperHoodLCR: [0.80, 0.82, 0.68],
+      audio: { active: true, engineRpm: 0.85, crashImpact: 0.0, scrape: 0.0 },
+    }));
+    if (step.done) break;
+    if (step.action.tag === "pos:abandon_stubborn_car_tri") sawFalseAbandonTri = true;
+    sliceNum++;
+  }
+  assert.ok(sliceNum >= 2);
+  assert.equal(sawFalseAbandonTri, false, "rolling open-road night SUV (mmDiff=2.6, flow=0.017, uC=0.82) MUST NOT fire abandon_stubborn_car_tri!");
+});
+
+test("Pit Stop 144 (#1045 v125-pit144 — 2/2 Genuine Night Wall-Pin, Pillar-Stall & Damaged-Engine 引擎受損 Recovery 100% Preserved): (a) slamming from open night road into wall/pillar (uC=0.25, mmDiff=0.15, egoSpeed=0.04, flow=0.004) snaps rolling grace to 0 immediately & fires pos:ego_stuck_rev in <=1.0s; (b) damaged-engine OCR ('引擎受損') disables rolling grace so stalled car reverses & abandons cleanly!", () => {
+  // (a) Open night cruise (1.5s) -> sudden wall/pillar impact (`uC=0.25, mmDiff=0.15, egoSpeed=0.04, flow=0.004`):
+  const hostWall = createHost({ matcher: () => 0.0 });
+  hostWall.start("opt_a_toggle_shield", {
+    durationSec: 10.0,
+    vehicleConfirmedDriven: true,
+    causalVehicleLatch: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let wallRevTick = -1;
+  for (let i = 0; i < 60; i++) {
+    const pinned = i >= 15; // first 1.5s rolling on night avenue, then hits concrete pillar!
+    const step = hostWall.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      egoSpeed: pinned ? 0.03 : 0.12,
+      motion: pinned ? 0.25 : 2.2,
+      rawFrameDiff: pinned ? 0.12 : 0.20,
+      minimapDiff: pinned ? 0.15 : 5.5,
+      flowMagMean: pinned ? 0.004 : 0.017,
+      minimapGpsConf: 0.85,
+      upperHoodLCR: pinned ? [0.30, 0.25, 0.35] : [0.78, 0.84, 0.72],
+      corridorDepth9: pinned ? [0.30, 0.28, 0.26, 0.25, 0.25, 0.28, 0.32, 0.35, 0.38] : [0.78, 0.80, 0.82, 0.84, 0.84, 0.82, 0.80, 0.75, 0.72],
+      corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      audio: { active: true, engineRpm: 0.55, crashImpact: (i === 15 ? 0.65 : 0.0), scrape: 0.0 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0));
+    if (pinned && step.action.tag === "pos:ego_stuck_rev") {
+      wallRevTick = i;
+      assert.ok(step.action.l2 >= 0.80 && step.action.r2 === 0);
+      break;
+    }
+  }
+  assert.ok(wallRevTick >= 15 && wallRevTick <= 26, `night pillar pin after cruise MUST fire pos:ego_stuck_rev within ~1.0s (tick 15..26), got tick=${wallRevTick}`);
+
+  // (b) Damaged engine (`引擎受損` OCR) on open hood (`uC=0.78`) with dead stop (`mmDiff=0.10, egoSpeed=0.04`):
+  //     detectDamagedEngineOcr === true disables open-road rolling grace & allows fast reverse + abandon!
+  const hostDmg = createHost({ matcher: () => 0.0 });
+  const C_dmg = hostDmg.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  assert.equal(C_dmg.detectDamagedEngineOcr({ s1: "in_vehicle", v3LiveOCRSample: ["引擎受損", "孔雀灣"] }), true);
+  assert.equal(C_dmg.detectDamagedEngineOcr({ s1: "in_vehicle", v3LiveOCRSample: ["南區", "西南第五大街"] }), false);
+  hostDmg.start("opt_a_toggle_shield", {
+    durationSec: 8.0,
+    vehicleConfirmedDriven: true,
+    causalVehicleLatch: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let dmgRevTick = -1;
+  for (let i = 0; i < 40; i++) {
+    const step = hostDmg.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true,
+      modelVersion: "V3.3-FlowWarp",
+      egoSpeed: 0.04,
+      motion: 0.20,
+      minimapDiff: 0.10,
+      flowMagMean: 0.004,
+      upperHoodLCR: [0.76, 0.78, 0.74],
+      corridorDepth9: [0.76, 0.77, 0.78, 0.78, 0.78, 0.77, 0.76, 0.75, 0.74],
+      corridorRoad9: [0.2, 0.4, 0.6, 0.7, 0.7, 0.7, 0.6, 0.4, 0.2],
+      v3LiveOCRSample: ["引擎受損"],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:ego_stuck_rev") {
+      dmgRevTick = i;
+      break;
+    }
+  }
+  assert.ok(dmgRevTick >= 0 && dmgRevTick <= 15, `damaged-engine stalled car ('引擎受損') MUST fire pos:ego_stuck_rev promptly, got tick=${dmgRevTick}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

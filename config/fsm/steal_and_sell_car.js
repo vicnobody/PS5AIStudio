@@ -4443,7 +4443,29 @@
           // NEVER abandon a sellable car 0.5m outside the open Pay 'n' Spray doorway (`recentCloseBaySec <= 25s`) until >= 4 offset realignments fail!
           const suppressAbandonNearOpenBay = Boolean(recentCloseBaySec <= 25.0 && closeBayOffsetAttemptsCarry < 4);
           const boxedInFencedYard = noGpsSlicesInVeh >= 4 && noGpsReversesInVeh >= 3;
-          const currentlyRollingFreely = Number(ctx.obs && ctx.obs.egoSpeed) >= 0.25 && Number(ctx.obs && ctx.obs.motion) >= 2.0;
+          // Pit Stop 144 (#1045 v125-pit144 E143 c04 dark night avenue false abandon cure):
+          // On dark low-contrast night roads, optical-flow egoSpeed dips to 0.10..0.15 while the car is
+          // genuinely rolling down an open avenue (`uC >= 0.55`, `mmDiff >= 1.5`, `flow >= 0.012`, healthy engine,
+          // no crash/scrape). NEVER abandon a healthy rolling vehicle mid-avenue!
+          const obsAb = ctx.obs || {};
+          const hoodAb = Array.isArray(obsAb.upperHoodLCR) && obsAb.upperHoodLCR.length >= 3 ? obsAb.upperHoodLCR : [0.85, 0.85, 0.85];
+          const hasMmAb = obsAb.minimapDiff !== undefined && obsAb.minimapDiff !== null && Number.isFinite(Number(obsAb.minimapDiff));
+          const hasFlowAb = obsAb.flowMagMean !== undefined && obsAb.flowMagMean !== null && Number.isFinite(Number(obsAb.flowMagMean));
+          const C_ab = globalThis.__FSM_DRIVING_CORE__;
+          const audioAb = (C_ab && typeof C_ab.readAudioEvents === "function") ? C_ab.readAudioEvents(obsAb) : null;
+          const damagedEngineAb = Boolean(C_ab && typeof C_ab.detectDamagedEngineOcr === "function" && C_ab.detectDamagedEngineOcr(obsAb));
+          const rollingNightOpenRoadAb = Boolean(
+            failedIgnitionAttempts < 3 &&
+            !damagedEngineAb &&
+            !(audioAb && (audioAb.crashImpact >= 0.50 || audioAb.scrape >= 0.40)) &&
+            Number(hoodAb[1]) >= 0.55 && Math.min(Number(hoodAb[0]), Number(hoodAb[2])) >= 0.45 &&
+            hasMmAb && Number(obsAb.minimapDiff) >= 1.5 &&
+            (!hasFlowAb || Number(obsAb.flowMagMean) >= 0.012)
+          );
+          const currentlyRollingFreely = Boolean(
+            (Number(obsAb.egoSpeed) >= 0.25 && Number(obsAb.motion) >= 2.0) ||
+            rollingNightOpenRoadAb
+          );
           if (!globalShadow && !currentlyRollingFreely && !suppressAbandonNearOpenBay && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
             summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
             const stillSeatedInVeh = () =>

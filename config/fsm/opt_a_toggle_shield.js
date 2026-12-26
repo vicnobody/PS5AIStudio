@@ -490,6 +490,9 @@
     let fastCrashStuckSec = 0;
     let openRoadDeadStopSec = 0;
     let recentCrashAudioSec = 999;
+    let nightOpenRoadRollingGraceSec = 0;
+    let bestDestDistForProgress = null;
+    let destProgressRecentSec = 999;
     let hornPulseLeftSec = 0;
     let hornCooldownSec = 0;
     let destCooldownBadgeSec = 0;
@@ -1381,6 +1384,88 @@
       const semSegSaysNoCarNow = obs.vehFrac !== undefined && Number(obs.vehFrac) >= 0 &&
         obs.lowerCenterVehFrac !== undefined && Number(obs.lowerCenterVehFrac) >= 0 &&
         Number(obs.vehFrac) < 0.08 && Number(obs.lowerCenterVehFrac) < 0.08;
+      // Pit Stop 144 (#1045 v125-pit144 E143 c04 dark low-contrast night avenue false ego_stuck_rev / abandon!):
+      // Evaluate crash/scrape audio, damaged-engine OCR, Pay 'n' Spray destDistNorm monotonic progress, and
+      // minimap-proven open-road rolling ONCE per tick at top-level so ALL stuck-reverse & slice-progress checks
+      // respect real forward motion over dark night asphalt (while snapping grace to 0 immediately on wall/pillar,
+      // crash/scrape, damaged engine, or dead stop `mm < 0.50`!).
+      const audioTopNow = (C && typeof C.readAudioEvents === "function") ? C.readAudioEvents(obs) : null;
+      if (audioTopNow && audioTopNow.crashImpact >= 0.50) {
+        recentCrashAudioSec = 0;
+      } else {
+        recentCrashAudioSec = Math.min(999, recentCrashAudioSec + dt);
+      }
+      const damagedEngineTopNow = Boolean(C && typeof C.detectDamagedEngineOcr === "function" && C.detectDamagedEngineOcr(obs));
+      const hasMmTopNow = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmTopNow = hasMmTopNow ? Number(obs.minimapDiff) : 99.0;
+      const hasFlowTopNow = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowTopNow = hasFlowTopNow ? Number(obs.flowMagMean) : 99.0;
+      const leadTopC = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
+      const leadTopBlocked = Boolean(
+        leadTopC &&
+        leadTopC.present === true &&
+        Math.abs(Number(leadTopC.cx) || 0.0) <= 0.52 &&
+        Number(leadTopC.dist !== undefined ? leadTopC.dist : 1.0) < 0.30
+      );
+      const audioCrashArmedTop = Boolean((audioTopNow && audioTopNow.crashImpact >= 0.50) || recentCrashAudioSec <= 3.0);
+      const audioScrapeArmedTop = Boolean(audioTopNow && audioTopNow.scrape >= 0.40);
+      const destInMapTop = Boolean(
+        obs.route && typeof obs.route === "object" &&
+        obs.route.destInMinimap === true &&
+        Number.isFinite(Number(obs.route.destDistNorm)) &&
+        Number(obs.route.destDistNorm) < 0.99
+      );
+      if (destInMapTop) {
+        const curDestD = Number(obs.route.destDistNorm);
+        if (bestDestDistForProgress === null || curDestD > bestDestDistForProgress + 0.08) {
+          bestDestDistForProgress = curDestD;
+        } else if (curDestD <= bestDestDistForProgress - 0.015) {
+          bestDestDistForProgress = curDestD;
+          destProgressRecentSec = 0;
+        } else {
+          destProgressRecentSec = Math.min(999, destProgressRecentSec + dt);
+        }
+      } else {
+        bestDestDistForProgress = null;
+        destProgressRecentSec = Math.min(999, destProgressRecentSec + dt);
+      }
+      const openCenterAheadForRolling = Boolean(
+        !leadTopBlocked &&
+        !audioCrashArmedTop &&
+        !audioScrapeArmedTop &&
+        !damagedEngineTopNow &&
+        uC >= 0.55
+      );
+      const minimapRollingOpenNow = Boolean(
+        egoUnstuckLeftSec <= 0 &&
+        unstuckLeftSec <= 0 &&
+        openCenterAheadForRolling &&
+        hasMmTopNow &&
+        mmTopNow >= 1.5 &&
+        (!hasFlowTopNow || flowTopNow >= 0.012)
+      );
+      if (minimapRollingOpenNow || (egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && openCenterAheadForRolling && destProgressRecentSec <= 3.0)) {
+        nightOpenRoadRollingGraceSec = 0.85;
+      } else if (
+        uC < 0.45 ||
+        leadTopBlocked ||
+        audioCrashArmedTop ||
+        audioScrapeArmedTop ||
+        damagedEngineTopNow ||
+        (hasMmTopNow && mmTopNow < 0.50) ||
+        egoUnstuckLeftSec > 0 ||
+        unstuckLeftSec > 0
+      ) {
+        nightOpenRoadRollingGraceSec = 0;
+      } else {
+        nightOpenRoadRollingGraceSec = Math.max(0, nightOpenRoadRollingGraceSec - dt);
+      }
+      const openRoadRollingProven = Boolean(
+        egoUnstuckLeftSec <= 0 &&
+        unstuckLeftSec <= 0 &&
+        openCenterAheadForRolling &&
+        (minimapRollingOpenNow || nightOpenRoadRollingGraceSec > 0)
+      );
       // Pit Stop 10 Fix (Epoch 10 c06 Yellow Ryder Pickup Map-Fade Lockout Root Cause!):
       // Anchor `sliceHoodAnchor` ONLY after `elapsed >= 0.8` (past any Map/Pause fade-out!) AND NEVER set
       // `vehicleConfirmedDriven = true` from a hood jump while `motion < 2.2` — otherwise a Map fade-out jump
@@ -1398,20 +1483,20 @@
           }
         }
       }
-      if (motion >= 2.2 && elapsed >= 0.8) {
+      if ((motion >= 2.2 || openRoadRollingProven) && elapsed >= 0.8) {
         sliceSustainedMoveSec += dt;
-        if (motion >= 3.5 && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0) {
+        if ((motion >= 3.5 || openRoadRollingProven) && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0) {
           sliceSustainedDriveSec += dt;
         }
         if (sliceSustainedMoveSec >= 2.5) {
           sliceMovedPhysically = true;
-          if (!semSegSaysNoCarNow && (sliceMaxHoodDrift >= 0.06 || Boolean(obs.engineRunning))) {
+          if (!semSegSaysNoCarNow && (sliceMaxHoodDrift >= 0.06 || Boolean(obs.engineRunning) || openRoadRollingProven)) {
             vehicleConfirmedDriven = true;
           }
         }
       } else {
         sliceSustainedMoveSec = 0;
-        if (motion < 1.2) sliceLowMotionSec += dt;
+        if (motion < 1.2 && !openRoadRollingProven) sliceLowMotionSec += dt;
       }
       const oodConf = obs.oodConf === undefined ? 1.0 : Number(obs.oodConf);
       const actConf = obs.actConf === undefined ? 1.0 : Number(obs.actConf);
@@ -2616,25 +2701,14 @@
         // - Require EITHER obstacle ahead (`uC < 0.48 || Math.min(uL, uR) < 0.38 || (leadCar.present && dist < 0.30)`)
         //   OR `crashImpact >= 0.50` for fast `0.65s`/`0.85s` reverse, OR genuinely dead-stopped (`mmDiff < 0.20` for `>= 1.6s`)
         //   on open road — NEVER reverse down a wide-open uphill highway ramp while still rolling (`mmDiff >= 0.35`)!
-        const audioStuckNow = (C && typeof C.readAudioEvents === "function") ? C.readAudioEvents(obs) : null;
-        if (audioStuckNow && audioStuckNow.crashImpact >= 0.50) {
-          recentCrashAudioSec = 0;
-        } else {
-          recentCrashAudioSec = Math.min(999, recentCrashAudioSec + dt);
-        }
-        const hasMmFastPin = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
-        const mmFastPin = hasMmFastPin ? Number(obs.minimapDiff) : 99.0;
-        const leadFastC = (obs.traffic && obs.traffic.leadCar && typeof obs.traffic.leadCar === "object") ? obs.traffic.leadCar : null;
-        const leadFastBlocked = Boolean(
-          leadFastC &&
-          leadFastC.present === true &&
-          Math.abs(Number(leadFastC.cx) || 0.0) <= 0.52 &&
-          Number(leadFastC.dist !== undefined ? leadFastC.dist : 1.0) < 0.30
-        );
-        const audioCrashArmed = Boolean((audioStuckNow && audioStuckNow.crashImpact >= 0.50) || recentCrashAudioSec <= 3.0);
+        const audioStuckNow = audioTopNow;
+        const hasMmFastPin = hasMmTopNow;
+        const mmFastPin = mmTopNow;
+        const leadFastBlocked = leadTopBlocked;
+        const audioCrashArmed = audioCrashArmedTop;
         const audioCrashHard = Boolean((audioStuckNow && audioStuckNow.crashImpact >= 0.55) || recentCrashAudioSec <= 2.5);
-        const obstacleAheadForFast = Boolean(uC < 0.48 || Math.min(uL, uR) < 0.38 || leadFastBlocked || audioCrashArmed);
-        const openRoadRollingUphill = Boolean(!obstacleAheadForFast && uC >= 0.55 && hasMmFastPin && mmFastPin >= 0.35);
+        const obstacleAheadForFast = Boolean(uC < 0.48 || Math.min(uL, uR) < 0.38 || leadFastBlocked || audioCrashArmed || damagedEngineTopNow);
+        const openRoadRollingUphill = Boolean((!obstacleAheadForFast && uC >= 0.55 && hasMmFastPin && mmFastPin >= 0.35) || openRoadRollingProven);
 
         const fastCrashBaseCond = Boolean(
           inDrivingContext &&
@@ -2830,7 +2904,9 @@
         burnoutHighDiffGraceSec = Math.max(0, burnoutHighDiffGraceSec - dt);
       }
       if (inDrivingContext && egoStuckRecoveryOn && !(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && egoUnstuckCooldownSec <= 0 && !k3EngineOff) {
-        if (burnoutHighDiffGraceSec <= 0 && act.r2 >= 0.25 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && motion < 3.5 && allowBurnoutRevNow) {
+        if (openRoadRollingProven) {
+          burnoutPinSec = 0;
+        } else if (burnoutHighDiffGraceSec <= 0 && act.r2 >= 0.25 && act.l2 < 0.20 && hasRawFrameDiffNow && rawFrameDiffNow < 2.2 && motion < 3.5 && allowBurnoutRevNow) {
           burnoutPinSec += dt;
           if (burnoutPinSec >= 4.0) {
             repeatStuckStreak = (sinceLastStuckSec <= 25.0) ? (repeatStuckStreak + 1) : 1;
@@ -3441,6 +3517,7 @@
         !isActiveReverseNow &&
         !suppressGarageBayReverse &&
         !inFinalGarageHoming &&
+        !openRoadRollingProven &&
         inDrivingContext &&
         !k3EngineOff &&
         egoInfo.isV33Active &&
@@ -3492,7 +3569,7 @@
         zeroMotionTrappedSec = 0;
       }
 
-      const wallWedgeCond = !isActiveReverseNow && !suppressGarageBayReverse && allowWallWedgeOnHood && C.isWallWedgeFrame({
+      const wallWedgeCond = !isActiveReverseNow && !suppressGarageBayReverse && !openRoadRollingProven && allowWallWedgeOnHood && C.isWallWedgeFrame({
         inDriving: inDrivingContext,
         cooldownSec: Math.max(egoUnstuckCooldownSec, unstuckCooldownSec),
         k3EngineOff: k3EngineOff,
@@ -3522,6 +3599,7 @@
         !isActiveReverseNow &&
         !suppressGarageBayReverse &&
         !inFinalGarageHoming &&
+        !openRoadRollingProven &&
         inDrivingContext &&
         Math.max(egoUnstuckCooldownSec, unstuckCooldownSec) <= 0 &&
         act.l2 < 0.15 &&
@@ -3724,8 +3802,9 @@
       );
       const policeFlashWedgedCond = Boolean(
         policeFlashActive &&
+        !openRoadRollingProven &&
         hasFlowWedged &&
-        flowMagWedged < 0.016 &&
+        flowMagWedged < (isWantedWedgedNow ? 0.016 : 0.012) &&
         ((hasMmDiffWedged && mmDiffWedged < 6.0) || (hasRawFrameDiffNow && rawFrameDiffNow < 2.2)) &&
         inDrivingContext && !suppressGarageBayReverse && !k3EngineOff &&
         (cmdForwardLowGate || isActiveReverseNow)

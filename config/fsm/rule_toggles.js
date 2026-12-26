@@ -2083,6 +2083,33 @@
     return false;
   }
 
+  // Pit Stop 144 (#1045 v125-pit144): Detect GTA VI damaged-engine / disabled-vehicle HUD toasts
+  // (`引擎受損` / `發動機受損` / `載具受損` / `engine damaged`) so rolling-road guards NEVER suppress
+  // genuine wall-pin / pillar-stall / wrecked-car recovery & bailout!
+  function detectDamagedEngineOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.s1 === "menu" || obs.s1 === "map") return false;
+    const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    for (let i = 0; i < flds.length; i++) {
+      const val = flds[i];
+      if (!val) continue;
+      const txt = Array.isArray(val) ? val.join(" ") : String(val);
+      const compact = txt.replace(/\s+/g, "");
+      const low = txt.toLowerCase();
+      if (
+        compact.indexOf("引擎受損") >= 0 ||
+        compact.indexOf("發動機受損") >= 0 ||
+        compact.indexOf("載具受損") >= 0 ||
+        low.indexOf("engine damaged") >= 0 ||
+        low.indexOf("engine is damaged") >= 0 ||
+        low.indexOf("vehicle damaged") >= 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function detectAntiTheftTrapCarOcr(obs) {
     if (!obs || typeof obs !== "object") return false;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
@@ -2552,6 +2579,7 @@
     applySteeringDynamics: applySteeringDynamics,
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
     detectPassengerSeatOcr: detectPassengerSeatOcr,
+    detectDamagedEngineOcr: detectDamagedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
     readPersonalCarMinimap: readPersonalCarMinimap,
     inspectEgoVehicleClass: inspectEgoVehicleClass,
