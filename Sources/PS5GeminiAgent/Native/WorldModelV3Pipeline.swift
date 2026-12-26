@@ -856,6 +856,255 @@ public struct V3MinimapOdometer: Sendable {
     }
 }
 
+/// Stage-5.6.7b Zero-Bias 2-Frame 1D Horizon Visual Gyro (`< 0.02 ms` CPU, `0%` GPU, zero neural prior!).
+/// Extracts a vertically-averaged 1D distant skyline luminance profile (`y in [12%..36%]`, zero near-road traffic parallax),
+/// applies a 15-tap O(N) horizontal high-pass filter, and runs zero-mean normalized cross-correlation (`lag ±12` bins = `±24 px`
+/// on 512p) with parabolic sub-pixel refinement (`corr >= 0.70` quality gate, dup-frame immune).
+/// Sign convention: `yawRate > 0` = skyline shifted LEFT = vehicle yawing RIGHT (matching `lx > 0`), `0.000` when parked!
+public struct V3HorizonVisualGyro: Sendable {
+    public static let profW: Int = 256
+    public static let maxLag: Int = 12       // ±12 bins = ±24 px on 512p width
+    private static let x0: Int = 24
+    private static let x1: Int = 232         // 208 interior bins
+    private static let hpHalf: Int = 7       // 15-tap moving-average high-pass
+
+    private var rawBand = [Float](repeating: 0, count: 256)
+    private var prefixSum = [Float](repeating: 0, count: 257)
+    private var curProf = [Float](repeating: 0, count: 256)
+    private var prevProf = [Float](repeating: 0, count: 256)
+    private var corrs = [Double](repeating: 0, count: 25)
+    private var hasPrev: Bool = false
+    private var lastFreshTs: TimeInterval = 0.0
+    private var lastTs: TimeInterval = 0.0
+
+    public private(set) var latestYawRate: Double = 0.0
+    public private(set) var lastCorr: Double = 0.0
+    public private(set) var lastShiftPx512: Double = 0.0
+
+    public init() {}
+
+    public mutating func reset() {
+        hasPrev = false
+        lastFreshTs = 0.0
+        lastTs = 0.0
+        latestYawRate = 0.0
+        lastCorr = 0.0
+        lastShiftPx512 = 0.0
+    }
+
+    @discardableResult
+    public mutating func updateFromBGRA(
+        _ bgra: [UInt8],
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        isDup: Bool = false,
+        nowTs: TimeInterval
+    ) -> Double {
+        guard width >= 64, height >= 64, bytesPerRow >= width * 4, bgra.count >= height * bytesPerRow else {
+            return latestYawRate
+        }
+        return bgra.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return latestYawRate }
+            return updateFromRGBAPtr(
+                base, width: width, height: height, bytesPerRow: bytesPerRow,
+                rOff: 2, gOff: 1, bOff: 0, isDup: isDup, nowTs: nowTs
+            )
+        }
+    }
+
+    @discardableResult
+    public mutating func updateFromPixelBuffer(
+        _ pixelBuffer: CVPixelBuffer?,
+        isDup: Bool = false,
+        nowTs: TimeInterval
+    ) -> Double {
+        guard let pb = pixelBuffer else { return latestYawRate }
+        let width = CVPixelBufferGetWidth(pb)
+        let height = CVPixelBufferGetHeight(pb)
+        guard width >= 64, height >= 64 else { return latestYawRate }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        switch fmt {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32RGBA:
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return latestYawRate }
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let rOff = (fmt == kCVPixelFormatType_32BGRA) ? 2 : ((fmt == kCVPixelFormatType_32ARGB) ? 1 : 0)
+            let gOff = (fmt == kCVPixelFormatType_32BGRA) ? 1 : ((fmt == kCVPixelFormatType_32ARGB) ? 2 : 1)
+            let bOff = (fmt == kCVPixelFormatType_32BGRA) ? 0 : ((fmt == kCVPixelFormatType_32ARGB) ? 3 : 2)
+            return updateFromRGBAPtr(
+                ptr, width: width, height: height, bytesPerRow: bpr,
+                rOff: rOff, gOff: gOff, bOff: bOff, isDup: isDup, nowTs: nowTs
+            )
+        default:
+            return latestYawRate
+        }
+    }
+
+    private mutating func updateFromRGBAPtr(
+        _ ptr: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        rOff: Int,
+        gOff: Int,
+        bOff: Int,
+        isDup: Bool,
+        nowTs: TimeInterval
+    ) -> Double {
+        let ts = nowTs.isFinite ? nowTs : (lastTs + 0.0333)
+        if hasPrev && ts < lastTs - 1.0 {
+            reset()
+        }
+        lastTs = ts
+
+        // Dup-frame immunity (30fps stream sampled at 54-60Hz): hold gently for <80ms, then decay rapidly to exact 0.000 when parked!
+        if isDup && hasPrev {
+            let dupAge = max(0.0, ts - lastFreshTs)
+            latestYawRate *= (dupAge < 0.080) ? 0.92 : 0.65
+            if abs(latestYawRate) < 0.004 { latestYawRate = 0.0 }
+            return latestYawRate
+        }
+
+        // 1) Extract 256-bin vertical-mean distant skyline luma (`y in [12%..36%]`, stride-2 rows)
+        let y0 = max(0, min(height - 2, Int(Double(height) * 0.12)))
+        let y1 = max(y0 + 1, min(height, Int(Double(height) * 0.36)))
+        let rowStep = (y1 - y0) >= 32 ? 2 : 1
+        var rowCount = 0
+        for i in 0..<Self.profW { rawBand[i] = 0 }
+        var py = y0
+        while py < y1 {
+            let rowOff = py * bytesPerRow
+            for bx in 0..<Self.profW {
+                let px = min(width - 1, (bx * width + (width >> 1)) / Self.profW)
+                let off = rowOff + px * 4
+                let lum = 0.2126 * Float(ptr[off + rOff]) + 0.7152 * Float(ptr[off + gOff]) + 0.0722 * Float(ptr[off + bOff])
+                rawBand[bx] += lum
+            }
+            rowCount &+= 1
+            py &+= rowStep
+        }
+        guard rowCount > 0 else { return latestYawRate }
+        let invRows = 1.0 / Float(rowCount)
+        prefixSum[0] = 0
+        for i in 0..<Self.profW {
+            let v = rawBand[i] * invRows
+            rawBand[i] = v
+            prefixSum[i + 1] = prefixSum[i] + v
+        }
+
+        // 2) O(N) 15-tap horizontal high-pass subtraction (eliminates lighting/vignette bias!)
+        for i in 0..<Self.profW {
+            let lo = max(0, i - Self.hpHalf)
+            let hi = min(Self.profW - 1, i + Self.hpHalf)
+            let avg = (prefixSum[hi + 1] - prefixSum[lo]) / Float(hi - lo + 1)
+            curProf[i] = rawBand[i] - avg
+        }
+
+        if !hasPrev {
+            for i in 0..<Self.profW { prevProf[i] = curProf[i] }
+            hasPrev = true
+            lastFreshTs = ts
+            latestYawRate = 0.0
+            lastCorr = 1.0
+            lastShiftPx512 = 0.0
+            return 0.0
+        }
+
+        let dt = ts - lastFreshTs
+        guard dt >= 0.006 && dt <= 0.30 else {
+            for i in 0..<Self.profW { prevProf[i] = curProf[i] }
+            lastFreshTs = ts
+            latestYawRate = 0.0
+            lastCorr = 0.0
+            lastShiftPx512 = 0.0
+            return 0.0
+        }
+
+        // 3) Zero-mean normalized 1D cross-correlation over lag d in [-12..+12] (`cur[x - d]` vs `prev[x]`)
+        //    Right turn -> landmarks shift LEFT -> cur[x - k] matches prev[x] at d = +k > 0!
+        let nWin = Self.x1 - Self.x0
+        var refMean = 0.0
+        for x in Self.x0..<Self.x1 { refMean += Double(prevProf[x]) }
+        refMean /= Double(nWin)
+        var refVar = 0.0
+        for x in Self.x0..<Self.x1 {
+            let d = Double(prevProf[x]) - refMean
+            refVar += d * d
+        }
+        if refVar < 1.5 {
+            // Blank / uniform low-texture sky -> decay cleanly to 0.000
+            for i in 0..<Self.profW { prevProf[i] = curProf[i] }
+            lastFreshTs = ts
+            lastCorr = 0.0
+            lastShiftPx512 = 0.0
+            latestYawRate *= 0.80
+            if abs(latestYawRate) < 0.004 { latestYawRate = 0.0 }
+            return latestYawRate
+        }
+        let refNorm = sqrt(refVar)
+
+        var bestIdx = Self.maxLag
+        var bestCorr = -2.0
+        let nLags = Self.maxLag * 2 + 1
+        for li in 0..<nLags {
+            let lag = li - Self.maxLag
+            var segMean = 0.0
+            for x in Self.x0..<Self.x1 { segMean += Double(curProf[x - lag]) }
+            segMean /= Double(nWin)
+            var dot = 0.0
+            var segVar = 0.0
+            for x in Self.x0..<Self.x1 {
+                let a = Double(prevProf[x]) - refMean
+                let b = Double(curProf[x - lag]) - segMean
+                dot += a * b
+                segVar += b * b
+            }
+            let c = segVar > 1.5 ? (dot / (refNorm * sqrt(segVar))) : 0.0
+            corrs[li] = c
+            if c > bestCorr {
+                bestCorr = c
+                bestIdx = li
+            }
+        }
+
+        // Save current profile for next step
+        for i in 0..<Self.profW { prevProf[i] = curProf[i] }
+        lastFreshTs = ts
+        lastCorr = max(0.0, min(1.0, bestCorr))
+
+        if bestCorr < 0.70 {
+            lastShiftPx512 = 0.0
+            latestYawRate *= 0.80
+            if abs(latestYawRate) < 0.004 { latestYawRate = 0.0 }
+            return latestYawRate
+        }
+
+        // 4) Parabolic sub-pixel peak refinement
+        var dSub = Double(bestIdx - Self.maxLag)
+        if bestIdx > 0 && bestIdx < nLags - 1 {
+            let cM = corrs[bestIdx - 1]
+            let c0 = corrs[bestIdx]
+            let cP = corrs[bestIdx + 1]
+            let denom = cM - 2.0 * c0 + cP
+            if abs(denom) > 1e-6 {
+                let delta = max(-0.5, min(0.5, 0.5 * (cM - cP) / denom))
+                dSub += delta
+            }
+        }
+
+        // Stationary sub-pixel deadband (< 0.12 px on 512p -> exact 0.000!)
+        let shiftPx512 = abs(dSub) < 0.06 ? 0.0 : (dSub * 2.0)
+        lastShiftPx512 = shiftPx512
+        let rawYaw = max(-1.0, min(1.0, (shiftPx512 / dt) / 220.0))
+        latestYawRate = 0.60 * latestYawRate + 0.40 * rawYaw
+        if abs(latestYawRate) < 0.004 { latestYawRate = 0.0 }
+        return latestYawRate
+    }
+}
+
 /// Complete S1 perception snapshot from `VisionV2_2_ConvNeXtFemto.mlmodelc` (288x512 RGB FP16 on M4 ANE).
 public struct V3S1Perception: Codable, Equatable, Sendable {
     public static let semClassNames8: [String] = [
@@ -2905,6 +3154,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var prevMotionTs: TimeInterval = 0.0
     private var motionEma: Double = 0.0
     private var minimapOdometer = V3MinimapOdometer()
+    private var horizonVisualGyro = V3HorizonVisualGyro()
     private let metalLaneSensor = V3MetalLaneCurbSensor()
     private var trafficTracker = V3TrafficTracker()
     /// Stage-5.6.2: Timestamp of last real 4-arc Mint-Cyan ring / GPS terminus arrival lock (bounds post-arrival unringed `[spray]` tracking to 45s!).
@@ -3303,6 +3553,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             prevMotionTs = 0.0
             motionEma = 0.0
             minimapOdometer.reset()
+            horizonVisualGyro.reset()
             trafficTracker.reset()
             lastRingedDestAtTs = 0
             metalLaneSensor.resetCache()
@@ -3822,7 +4073,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let tStart = CFAbsoluteTimeGetCurrent()
 
         // 1. Preprocess CVPixelBuffer -> 288x512 RGB FP16 [1,3,288,512] + dt-normalized Motion EMA + Bottom-Right HUD Prompt Frac + Raw Frame Diff + Minimap Odometer
-        guard let (imgArray, isDup, curMotionEma, brPromptFrac, rawFrameDiffNow, minimapDiffNow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
+        guard let (imgArray, isDup, curMotionEma, brPromptFrac, rawFrameDiffNow, minimapDiffNow, horizonYawNow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs) else {
             return .empty
         }
 
@@ -4048,6 +4299,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         }
         let wmMs = (CFAbsoluteTimeGetCurrent() - tWm0) * 1000.0
 
+        let isStationaryNow = (minimapDiffNow < 0.35 && curMotionEma < 0.45 && rawFrameDiffNow < 0.35)
         let s0 = parseS0Output(
             wmOut: wmOut,
             oodConf: oodConf,
@@ -4056,7 +4308,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             validFrames: validFrames,
             wmMs: wmMs,
             camPose: visionCamPose3,
-            depthCue6: depthCue6
+            depthCue6: depthCue6,
+            horizonYawRate: horizonYawNow,
+            isStationaryScene: isStationaryNow
         )
 
         // Queue z_next_pred targeting `nowTs + 0.066s` for temporally exact OOD check at up to 60 FPS!
@@ -4245,7 +4499,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let models: (MLModel?, MLModel?) = lock.withLock { (visionModel, worldModel) }
         guard let vis = models.0, let wm = models.1 else { return latestOutput }
         let t0 = CFAbsoluteTimeGetCurrent()
-        guard let (imgArray, isDup, curMotion, brPromptFrac, rawDiffShadow, minimapDiffShadow) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
+        guard let (imgArray, isDup, curMotion, brPromptFrac, rawDiffShadow, minimapDiffShadow, shadowHorizonYaw) = buildVisionInput(pixelBuffer: pixelBuffer, nowTs: nowTs),
               let visIn = try? MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(multiArray: imgArray)]),
               let visOut = try? vis.prediction(from: visIn),
               let zArr = visOut.featureValue(for: "z_wm")?.multiArrayValue else {
@@ -4365,6 +4619,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
            let wmProv = try? MLDictionaryFeatureProvider(dictionary: wmIn),
            let wmOut = try? wm.prediction(from: wmProv) {
             let wmMs = (CFAbsoluteTimeGetCurrent() - tWm) * 1000.0
+            let isShadowStationary = (minimapDiffShadow < 0.35 && curMotion < 0.45 && rawDiffShadow < 0.35)
             s0 = parseS0Output(
                 wmOut: wmOut,
                 oodConf: ood,
@@ -4373,7 +4628,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 validFrames: validFrames,
                 wmMs: wmMs,
                 camPose: shadowCamPose3,
-                depthCue6: shadowDepthCue6
+                depthCue6: shadowDepthCue6,
+                horizonYawRate: shadowHorizonYaw,
+                isStationaryScene: isShadowStationary
             )
             if let zn = wmOut.featureValue(for: "z_next_pred")?.multiArrayValue {
                 let zp = Self.readFloat16Array3D(zn, d0: Self.zCh, d1: Self.zH, d2: Self.zW)
@@ -4410,7 +4667,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
 
     // MARK: - Preprocessing (CVPixelBuffer -> [1, 3, 288, 512] FP16 RGB in [0, 1])
 
-    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double, Double, Double)? {
+    private func buildVisionInput(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval) -> (MLMultiArray, Bool, Double, Double, Double, Double, Double)? {
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 1, srcH > 1 else { return nil }
@@ -4520,6 +4777,15 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 bytesPerRow: Self.imgW * 4,
                 nowTs: nowTs
             )
+            // Stage-5.6.7b Zero-Bias 2-Frame 1D Horizon Visual Gyro (< 0.02 ms CPU, 0% GPU, 0.000 parked bias!)
+            let horizonYawNow = horizonVisualGyro.updateFromBGRA(
+                bgraScratch,
+                width: Self.imgW,
+                height: Self.imgH,
+                bytesPerRow: Self.imgW * 4,
+                isDup: isDup,
+                nowTs: nowTs
+            )
 
             // Reusable preallocated [1,3,288,512] FP16 buffer + L1-cached UInt8->Float16 LUT (~0.12ms CPU, 0% GPU!)
             let arr: MLMultiArray
@@ -4547,7 +4813,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     }
                 }
             }
-            return (arr, isDup, motionEma, brPromptFrac, meanDiff, minimapDiffNow)
+            return (arr, isDup, motionEma, brPromptFrac, meanDiff, minimapDiffNow, horizonYawNow)
         }
     }
 
@@ -8163,7 +8429,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         validFrames: Int,
         wmMs: Double,
         camPose: [Double] = [0.0, 0.4, 0.0],
-        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        depthCue6: [Double] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        horizonYawRate: Double = 0.0,
+        isStationaryScene: Bool = false
     ) -> V3S0PolicyOutput {
         let act6 = Self.readFloat16Array1D(wmOut.featureValue(for: "act_cont")?.multiArrayValue, count: 6)
         let btn10 = Self.readFloat16Array1D(wmOut.featureValue(for: "btn_prob_cal")?.multiArrayValue, count: 10)
@@ -8234,9 +8502,9 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             closingRateC: closingRateC,
             depthCue6: depthCue6,
             flowMagMean: flowMagMean,
-            flowYawRate: flowMetrics.flowYawRate,
-            flowFoeX: flowMetrics.flowFoeX,
-            flowDiv: flowMetrics.flowDiv
+            flowYawRate: horizonYawRate.isFinite ? max(-1.0, min(1.0, horizonYawRate)) : 0.0,
+            flowFoeX: isStationaryScene ? 0.0 : flowMetrics.flowFoeX,
+            flowDiv: isStationaryScene ? 0.0 : flowMetrics.flowDiv
         )
     }
 

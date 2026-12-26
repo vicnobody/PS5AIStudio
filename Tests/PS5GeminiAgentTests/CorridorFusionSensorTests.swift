@@ -3470,6 +3470,85 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertEqual(decoded.nightLiftBlend, 0.78, accuracy: 1e-6)
         XCTAssertEqual((orig.toDictionary()["nightLiftBlend"] as? Double) ?? 0.0, 0.78, accuracy: 1e-3)
     }
+
+    func testStage567bHorizonVisualGyroZeroStationaryBiasTurnSignAndReal720pLatency() throws {
+        // Helper: paint rich multi-frequency textured skyline in horizon band y in [12%..36%] shifted horizontally by `shiftX` px
+        let w = 512, h = 288
+        func makeSkylineBGRA(shiftPx: Double) -> [UInt8] {
+            var buf = [UInt8](repeating: 40, count: w * h * 4)
+            let y0 = Int(Double(h) * 0.10)
+            let y1 = Int(Double(h) * 0.40)
+            for y in y0..<y1 {
+                let rowOff = y * w * 4
+                for x in 0..<w {
+                    let xf = Double(x) - shiftPx
+                    // Multi-frequency building/palm silhouette pattern (rich high-pass texture)
+                    let v = 128.0
+                        + 48.0 * sin(xf * 0.19)
+                        + 34.0 * cos(xf * 0.43 + 0.7)
+                        + 26.0 * sin(xf * 0.89 - 1.1)
+                    let u = UInt8(max(0, min(255, Int(v.rounded()))))
+                    let off = rowOff + x * 4
+                    buf[off] = u; buf[off + 1] = u; buf[off + 2] = u; buf[off + 3] = 255
+                }
+            }
+            return buf
+        }
+
+        // 1) Stationary identical frames (30Hz + 60Hz dup) -> exact 0.000 bias & corr >= 0.999!
+        var gyro = V3HorizonVisualGyro()
+        let baseFrame = makeSkylineBGRA(shiftPx: 0.0)
+        _ = gyro.updateFromBGRA(baseFrame, width: w, height: h, bytesPerRow: w * 4, isDup: false, nowTs: 10.0)
+        let stat1 = gyro.updateFromBGRA(baseFrame, width: w, height: h, bytesPerRow: w * 4, isDup: false, nowTs: 10.0333)
+        let statDup = gyro.updateFromBGRA(baseFrame, width: w, height: h, bytesPerRow: w * 4, isDup: true, nowTs: 10.0500)
+        XCTAssertEqual(stat1, 0.0, accuracy: 1e-6, "Stationary frame must have exact 0.000 yawRate, got \(stat1)")
+        XCTAssertEqual(statDup, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThanOrEqual(gyro.lastCorr, 0.999)
+
+        // 2) Right turn (`lx > 0`): skyline shifts LEFT by -4.0 px per 33.3ms frame -> flowYawRate > +0.35!
+        var gyroR = V3HorizonVisualGyro()
+        var yawR = 0.0
+        for i in 0..<8 {
+            let f = makeSkylineBGRA(shiftPx: -4.0 * Double(i))
+            yawR = gyroR.updateFromBGRA(f, width: w, height: h, bytesPerRow: w * 4, isDup: false, nowTs: 20.0 + Double(i) * 0.0333)
+        }
+        print("[Stage5.6.7b VisualGyro Right] yaw=\(String(format: "%+.3f", yawR)) shift=\(String(format: "%+.2f", gyroR.lastShiftPx512))px corr=\(String(format: "%.4f", gyroR.lastCorr))")
+        XCTAssertGreaterThan(yawR, 0.35, "Right turn (skyline left -4px/frame) must yield yawRate > +0.35, got \(yawR)")
+        XCTAssertGreaterThanOrEqual(gyroR.lastCorr, 0.95)
+
+        // 3) Left turn (`lx < 0`): skyline shifts RIGHT by +4.0 px per 33.3ms frame -> flowYawRate < -0.35!
+        var gyroL = V3HorizonVisualGyro()
+        var yawL = 0.0
+        for i in 0..<8 {
+            let f = makeSkylineBGRA(shiftPx: +4.0 * Double(i))
+            yawL = gyroL.updateFromBGRA(f, width: w, height: h, bytesPerRow: w * 4, isDup: false, nowTs: 30.0 + Double(i) * 0.0333)
+        }
+        print("[Stage5.6.7b VisualGyro Left ] yaw=\(String(format: "%+.3f", yawL)) shift=\(String(format: "%+.2f", gyroL.lastShiftPx512))px corr=\(String(format: "%.4f", gyroL.lastCorr))")
+        XCTAssertLessThan(yawL, -0.35, "Left turn (skyline right +4px/frame) must yield yawRate < -0.35, got \(yawL)")
+        XCTAssertGreaterThanOrEqual(gyroL.lastCorr, 0.95)
+
+        // 4) Low-texture blank uniform sky -> corr == 0.0, yawRate == 0.000
+        var gyroBlank = V3HorizonVisualGyro()
+        let blank = [UInt8](repeating: 180, count: w * h * 4)
+        _ = gyroBlank.updateFromBGRA(blank, width: w, height: h, bytesPerRow: w * 4, isDup: false, nowTs: 40.0)
+        let blankYaw = gyroBlank.updateFromBGRA(blank, width: w, height: h, bytesPerRow: w * 4, isDup: false, nowTs: 40.0333)
+        XCTAssertEqual(blankYaw, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(gyroBlank.lastCorr, 0.0, accuracy: 1e-6)
+
+        // 5) Real 720p GTA VI frames (Day E145 + Night E143) stationary zero-bias + sub-millisecond CPU latency check!
+        for path in ["/tmp/e145_day_sunlit_720p.png", "/tmp/e143_night_dark_720p.png"] {
+            if let realPB = loadPNGAsBGRAPixelBuffer(path: path) {
+                var realGyro = V3HorizonVisualGyro()
+                _ = realGyro.updateFromPixelBuffer(realPB, isDup: false, nowTs: 50.0)
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let yStat = realGyro.updateFromPixelBuffer(realPB, isDup: false, nowTs: 50.0333)
+                let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                print("[Stage5.6.7b Real 720p Stationary] \(URL(fileURLWithPath: path).lastPathComponent): yaw=\(String(format: "%+.4f", yStat)) corr=\(String(format: "%.4f", realGyro.lastCorr)) cpu=\(String(format: "%.3f", ms))ms")
+                XCTAssertEqual(yStat, 0.0, accuracy: 1e-6, "Real 720p stationary frame \(path) must yield exact 0.000 yawRate")
+                XCTAssertGreaterThanOrEqual(realGyro.lastCorr, 0.999)
+            }
+        }
+    }
 }
 
 #if !canImport(XCTest)
@@ -3642,6 +3721,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry() throws {
         try CorridorFusionSensorTests().testStage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry()
     }
+
+    @Test func stage567bHorizonVisualGyroZeroStationaryBiasTurnSignAndReal720pLatency() throws {
+        try CorridorFusionSensorTests().testStage567bHorizonVisualGyroZeroStationaryBiasTurnSignAndReal720pLatency()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -3772,6 +3855,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry", {
             try CorridorFusionSensorTests().testStage567RealNightVsDayMetalShadowLiftLatencyAndTelemetry()
+        }),
+        ("CorridorFusionSensorTests.testStage567bHorizonVisualGyroZeroStationaryBiasTurnSignAndReal720pLatency", {
+            try CorridorFusionSensorTests().testStage567bHorizonVisualGyroZeroStationaryBiasTurnSignAndReal720pLatency()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()

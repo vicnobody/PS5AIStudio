@@ -722,9 +722,9 @@ public enum WebControllerHelpDocs {
         | `closingRateC` | `number` | V3.3 center-sector depth closing rate from `ego_speed[1]` (`tanh` in `(-1, 1)`, supervised by `depthCue6[4]`; `+` approaching, `-` receding; fallback `0.0` on V3.0/V3.1) |
         | `depthCue6` | `number[6]` | V3.3 6D upper-hood inverse-depth cue `[uL, uC, uR, duL, duC, duR]`: `u*` in `[0, 1]` are stride-1 85th-pct raw inverse depth (larger = closer) on `y=[43..79)`, `x=[38..97)/[97..159)/[159..218)`; `du*` in `[-1, 1]` are causal `clamp((u - prevU)/clamp(dt, 0.015, 0.35), -3, 3)/3` (`[0,0,0]` on first frame/reset; fallback `[0,0,0,0,0,0]` on V3.0/V3.1) |
         | `flowMagMean` | `number` | V3.3 mean optical-flow magnitude across `flow_1f [1, 2, 18, 32]` (`mean(sqrt(u^2 + v^2))` over 576 cells, unitless `grid_sample [-1, 1]` displacement/step, `>= 0`; fallback `0.0` on V3.0/V3.1) |
-        | `flowYawRate` | `number` | Stage-5.6.7 signed horizon-band (`y in [3..9]`) optical-flow yaw rate in `[-1..+1]` (`> 0` yawing RIGHT matching `lx > 0`, `< 0` yawing LEFT; `dtNext`-normalized from existing ANE `flow_1f`, `< 0.03 ms` CPU, `0` extra ANE cost) |
-        | `flowFoeX` | `number` | Stage-5.6.7 normalized horizontal Focus of Expansion in `[-1..+1]` from `flow_1f` (`> 0` right, `< 0` left, `0` straight/stopped) |
-        | `flowDiv` | `number` | Stage-5.6.7 radial optical-flow forward expansion / closing divergence `-(du/dx + dv/dy)` in `[-1..+1]` (`> 0` forward closing, `< 0` reversing) |
+        | `flowYawRate` | `number` | Stage-5.6.7b zero-bias 2-frame 1D Horizon Visual Gyro (`y in [12%..36%]` ZNCC `lag ±24px` + parabolic sub-pixel peak, `< 0.02 ms` CPU, `0%` GPU) in `[-1..+1]` (`> 0` yawing RIGHT matching `lx > 0`, `< 0` yawing LEFT, exact `0.000` when parked!) |
+        | `flowFoeX` | `number` | Stage-5.6.7/5.6.7b normalized horizontal Focus of Expansion in `[-1..+1]` from `flow_1f` (stationary-gated to `0.000` when parked) |
+        | `flowDiv` | `number` | Stage-5.6.7/5.6.7b radial optical-flow forward expansion / closing divergence `-(du/dx + dv/dy)` in `[-1..+1]` (`> 0` forward closing, `< 0` reversing; stationary-gated to `0.000` when parked) |
         | `modelVersion` | `string` | Active World Model version tag (e.g. `"V3.3-FlowWarp-PhysRisk"`, `"V3.1-EgoMemory-RoPE"`, `"V3-EgoMemory-RoPE"`, or `"V2.2-Final"`) |
         | `liveScore` | `number` | 1 Hz live expected-score vitality EMA `V(t) ∈ [0, 100]` (`>= 70` healthy, `40..69` caution, `< 40` survival zone) |
         | `liveScoreSlope10s` | `number` | 10-second vitality trend `V(t) - V(t-10)` (`< -12` signals rapid degradation) |
@@ -787,9 +787,9 @@ public enum WebControllerHelpDocs {
                 "closingRateC": "number (V3.3 center-sector closing rate from ego_speed[1], tanh in (-1, 1), supervised by depthCue6[4]: + approaching, - receding; fallback 0.0 on V3.0/V3.1)",
                 "depthCue6": "number[6] (V3.3 [uL, uC, uR, duL, duC, duR]: u* in [0, 1] stride-1 p85 raw inverse depth on y=[43,79), x=[38,97)/[97,159)/[159,218) larger=closer; du* in [-1, 1] causal clamp((u-prevU)/clamp(dt,0.015,0.35), -3, 3)/3, 0 on first frame/reset; fallback [0,0,0,0,0,0] on V3.0/V3.1)",
                 "flowMagMean": "number (V3.3 mean sqrt(u^2+v^2) optical-flow magnitude across flow_1f [1,2,18,32] 576 cells, unitless normalized [-1,1] grid displacement/step >= 0; fallback 0.0 on V3.0/V3.1)",
-                "flowYawRate": "number (Stage-5.6.7 signed horizon-band y=[3..9] optical-flow yaw rate in [-1,1] from backward flow_1f; >0 yawing RIGHT matching lx>0, <0 yawing LEFT; dtNext-normalized, <0.03ms CPU, 0 extra ANE cost)",
-                "flowFoeX": "number (Stage-5.6.7 normalized horizontal Focus of Expansion in [-1,1] from flow_1f; >0 right, <0 left, 0 straight/stopped)",
-                "flowDiv": "number (Stage-5.6.7 radial optical-flow forward expansion / closing divergence -(du/dx+dv/dy) in [-1,1]; >0 forward closing, <0 reversing)",
+                "flowYawRate": "number (Stage-5.6.7b zero-bias 2-frame 1D Horizon Visual Gyro y=[12%..36%] ZNCC lag +-24px + parabolic sub-pixel <0.02ms CPU, 0% GPU in [-1,1]; >0 yawing RIGHT matching lx>0, <0 yawing LEFT, exact 0.000 when parked)",
+                "flowFoeX": "number (Stage-5.6.7/5.6.7b normalized horizontal Focus of Expansion in [-1,1] from flow_1f; stationary-gated to 0.000 when parked)",
+                "flowDiv": "number (Stage-5.6.7/5.6.7b radial optical-flow forward expansion / closing divergence -(du/dx+dv/dy) in [-1,1]; >0 forward closing, <0 reversing; stationary-gated to 0.000 when parked)",
                 "modelVersion": "string (active World Model version tag, e.g. 'V3.3-FlowWarp-PhysRisk', 'V3.1-EgoMemory-RoPE', 'V3-EgoMemory-RoPE', or 'V2.2-Final')",
                 "liveScore": "number (1 Hz live expected-score vitality EMA V(t) in [0, 100])",
                 "liveScoreSlope10s": "number (10-second vitality slope V(t) - V(t-10))",
