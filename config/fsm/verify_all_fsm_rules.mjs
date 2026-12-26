@@ -13329,6 +13329,156 @@ test("Pit Stop 107b (v106b-pit107 Direct User Teaching — '要跨過一般障�
   assert.ok(crossVaultTicks >= 3, `must emit crisp >=0.22s cross vault tap (ly=-0.95), got ${crossVaultTicks} ticks`);
 });
 
+test("Pit Stop 109 (v107-sell-menu-calibrated — 1/3 Real 4-Row Pay 'n' Spray Interior & Unconditional strongShopMenu on s1='map'): OCR '給點顏色噴漆店 / 服務 / 修理 / 重新噴漆 / 登記 / 出售' while s1='map' NEVER presses options/circle, unconditionally hands off from opt_a_toggle_shield (even >25s after destInMinimap) & steal_and_sell_car top-of-loop, presses dpad_down x 3 -> cross x 2 -> car_sold (0 K6 masks)!", () => {
+  const realShopOcr = ["給點顏色噴漆店 - 索爾頓", "L1 服務", "存放的載具 R1", "修理 $410", "重新噴漆", "登記", "出售", "購買 ⊗", "離開 ◯"];
+  const hostCore = createHost();
+  const C = hostCore.sandbox.__FSM_DRIVING_CORE__;
+  const ocrInfo = C.detectPayNSprayShopOcr({ v3LiveOCRSample: realShopOcr });
+  assert.equal(ocrInfo.strongShopMenu, true);
+  assert.equal(ocrInfo.shopOpen, true);
+  assert.equal(ocrInfo.pauseOrSettingsUi, false);
+  assert.equal(ocrInfo.noSellOptionInShop, false);
+
+  // (a) opt_a_toggle_shield hands off unconditionally on strongShopMenu even > 25s without destInMinimap:
+  const hDrv = createHost();
+  hDrv.start("opt_a_toggle_shield", { maxDurationSec: 35.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let drvExit = null;
+  for (let i = 0; i < 300; i++) {
+    const isShopTick = i >= 260; // 26s > 25s expiry window (< 28s opt_a maxDurationSec cap)!
+    const step = hDrv.tick(makeObs({
+      dt: 0.10,
+      s1: isShopTick ? "map" : "in_vehicle",
+      engineRunning: true,
+      minimapGpsConf: isShopTick ? 0.0 : 0.85,
+      minimapDiff: isShopTick ? 0.0 : 4.0,
+      v3LiveOCRSample: isShopTick ? realShopOcr : [],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.done) { drvExit = step.result; break; }
+  }
+  assert.ok(drvExit && drvExit.reason === "state_changed:menu" && drvExit.shopOverlayDetected === true, `expected unconditional strongShopMenu exit after 28s, got ${JSON.stringify(drvExit)}`);
+
+  // (b) steal_and_sell_car on s1='map' with realShopOcr NEVER triggers exit_orphaned_map, presses dpad_down x 3 -> cross x 2 -> car_sold:
+  const hSell = createHost({ matcher: () => 0.0 });
+  hSell.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false });
+  let downPulses = 0;
+  let crossPulses = 0;
+  let prevDown = false;
+  let prevCross = false;
+  let sawForbiddenExit = false;
+  let finalSell = null;
+  let cross2Tick = -1;
+  for (let i = 0; i < 200; i++) {
+    const inMenu = crossPulses < 2;
+    const inCutscene = crossPulses >= 2 && (cross2Tick < 0 || (i - cross2Tick) < 25); // 2.5s sell cutscene fade -> on_foot!
+    const obs = makeObs({
+      dt: 0.10,
+      s1: inMenu ? "map" : (inCutscene ? "cutscene" : "on_foot"),
+      minimapGpsConf: 0.0,
+      v3LiveOCRSample: inMenu ? realShopOcr : [],
+    });
+    const step = hSell.tick(obs);
+    if (step.done) { finalSell = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    if (btns.indexOf("options") >= 0 || btns.indexOf("circle") >= 0 || (step.action && step.action.tag === "pos:exit_orphaned_map")) {
+      sawForbiddenExit = true;
+    }
+    const isDown = btns.indexOf("dpad_down") >= 0;
+    const isCross = btns.indexOf("cross") >= 0;
+    if (isDown && !prevDown) downPulses++;
+    if (isCross && !prevCross) {
+      crossPulses++;
+      if (crossPulses === 2) cross2Tick = i;
+    }
+    prevDown = isDown;
+    prevCross = isCross;
+  }
+  assert.equal(sawForbiddenExit, false, "MUST NEVER press options/circle on dark Pay 'n' Spray UI even when s1==='map'!");
+  assert.equal(downPulses, 3, `Row 0 修理 -> Row 3 出售 MUST press dpad_down exactly 3 times by default, got ${downPulses}`);
+  assert.ok(crossPulses >= 2, `expected >= 2 cross confirm presses, got ${crossPulses}`);
+  assert.ok(finalSell && finalSell.reason === "car_sold" && finalSell.summary && finalSell.summary.sold === true, `expected car_sold, got ${JSON.stringify(finalSell)}`);
+});
+
+test("Pit Stop 109 (v107-sell-menu-calibrated — 2/3 Pause/Settings Overlay ON TOP of Shop -> circle Reveals Shop -> Direct dpad_down x 3 + cross x 2): Pause OCR ('地圖 / 遊戲 / 商店 / 協助') or Settings ('控制模式 / 陸上/水上載具 / 攝影工坊') returns pauseOrSettingsUi=true & shopOpen=false, taps circle ONCE, breaks IMMEDIATELY when Pay 'n' Spray shop appears underneath, and sells cleanly (0 K6 masks)!", () => {
+  const pauseOcr = ["N 地圖", "圖）", "遊戲", "◎ 商店", "② 協助"];
+  const settingsOcr = ["控制模式", "陸上/水上載具", "攝影工坊"];
+  const realShopOcr = ["給點顏色噴漆店 - 索爾頓", "L1 服務", "存放的載具 R1", "修理 $410", "重新噴漆", "登記", "出售", "購買 ⊗", "離開 ◯"];
+  const hostCore = createHost();
+  const C = hostCore.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: pauseOcr }).shopOpen, false);
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: pauseOcr }).pauseOrSettingsUi, true);
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: settingsOcr }).shopOpen, false);
+  assert.equal(C.detectPayNSprayShopOcr({ v3LiveOCRSample: settingsOcr }).pauseOrSettingsUi, true);
+
+  // Simulate live mid-run hot-load right on top of Pause Menu covering the Pay 'n' Spray shop (driveSlices === 0!):
+  const hHot = createHost({ matcher: () => 0.0 });
+  hHot.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false });
+  let circlePulses = 0;
+  let prevCircle = false;
+  let pauseClosed = false;
+  let downPulses = 0;
+  let crossPulses = 0;
+  let prevDown = false;
+  let prevCross = false;
+  let soldRes = null;
+  for (let i = 0; i < 240; i++) {
+    const inShop = pauseClosed && crossPulses < 2;
+    const curOcr = !pauseClosed ? pauseOcr : (inShop ? realShopOcr : []);
+    const curS1 = !pauseClosed ? "menu" : (inShop ? "menu" : "on_foot");
+    const step = hHot.tick(makeObs({ dt: 0.10, s1: curS1, minimapGpsConf: 0.0, v3LiveOCRSample: curOcr }));
+    if (step.done) { soldRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0, `unexpected K6 mask at tick ${i} (${curS1}, tag=${step.action && step.action.tag}): ${JSON.stringify(step.flags.lastMaskedInputs)}`);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    const isCircle = btns.indexOf("circle") >= 0;
+    if (isCircle && !prevCircle) {
+      circlePulses++;
+      // After 1st circle press finishes closing Pause Menu, real Pay 'n' Spray shop appears underneath!
+      pauseClosed = true;
+    }
+    prevCircle = isCircle;
+    const isDown = btns.indexOf("dpad_down") >= 0;
+    const isCross = btns.indexOf("cross") >= 0;
+    if (isDown && !prevDown) downPulses++;
+    if (isCross && !prevCross) crossPulses++;
+    prevDown = isDown;
+    prevCross = isCross;
+  }
+  assert.equal(circlePulses, 1, `must tap circle ONCE to dismiss Pause and NEVER tap a 2nd circle on the revealed shop, got ${circlePulses}`);
+  assert.equal(downPulses, 3, `after revealing shop under Pause, must press dpad_down x 3 to Row 3 出售, got ${downPulses}`);
+  assert.ok(crossPulses >= 2, `must confirm sale with cross x 2, got ${crossPulses}`);
+  assert.ok(soldRes && soldRes.reason === "car_sold" && soldRes.summary && soldRes.summary.sold === true, `expected car_sold after closing Pause over shop, got ${JSON.stringify(soldRes)}`);
+});
+
+test("Pit Stop 109 (v107-sell-menu-calibrated — 3/3 Own-Red-SUV Double-Lock Inside Real Shop Menu): '給點顏色噴漆店 / 服務 / 修理 / 重新噴漆' WITHOUT '出售' triggers noSellOptionInShop=true -> immediate circle abort (0 dpad_down, 0 cross, 0 K6 masks)!", () => {
+  const ownCarShopOcr = ["給點顏色噴漆店 - 索爾頓", "L1 服務", "存放的載具 R1", "修理 $410", "重新噴漆", "購買 ⊗", "離開 ◯"];
+  const hOwn = createHost({ matcher: () => 0.0 });
+  const C = hOwn.sandbox.__FSM_DRIVING_CORE__;
+  const info = C.detectPayNSprayShopOcr({ v3LiveOCRSample: ownCarShopOcr });
+  assert.equal(info.strongShopMenu, true);
+  assert.equal(info.noSellOptionInShop, true);
+
+  hOwn.start("sell_car_menu", { allowShopOverlayInVehicle: true });
+  let sawCircle = false;
+  let sawDownOrCross = false;
+  let resOwn = null;
+  for (let i = 0; i < 40; i++) {
+    const step = hOwn.tick(makeObs({
+      dt: 0.10,
+      s1: i < 5 ? "map" : "in_vehicle",
+      v3LiveOCRSample: i < 5 ? ownCarShopOcr : [],
+    }));
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from((step.action && step.action.buttons) || []);
+    if (btns.indexOf("circle") >= 0 && step.action.tag === "pos:sell_menu_protect_own_car") sawCircle = true;
+    if (btns.indexOf("dpad_down") >= 0 || btns.indexOf("cross") >= 0) sawDownOrCross = true;
+    if (step.done) { resOwn = step.result; break; }
+  }
+  assert.equal(sawCircle, true, "must abort safely with circle when shop shows 服務 + 修理 WITHOUT 出售!");
+  assert.equal(sawDownOrCross, false, "must NEVER press dpad_down or cross on own registered car shop menu!");
+  assert.ok(resOwn && resOwn.ownCarProtected === true && resOwn.sold === false, `expected ownCarProtected abort, got ${JSON.stringify(resOwn)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

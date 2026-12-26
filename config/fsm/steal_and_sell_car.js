@@ -117,10 +117,13 @@
         ? globalThis.isGlobalShadowMode(c)
         : !!(c.allOff || c.dryRun || c.mode === "shadow" || c.mode === "off");
 
-    const timeoutSec = Math.min(Math.max(Number(c.sellMenuTimeoutSec) || 15.0, 1.0), 25.0);
-    const downSteps = c.sellMenuDownSteps !== undefined ? Math.max(0, Number(c.sellMenuDownSteps)) : 1;
-    const pulseSec = 0.22;
-    const settleSec = 0.65;
+    const timeoutSec = Math.min(Math.max(Number(c.sellMenuTimeoutSec) || 18.0, 1.0), 30.0);
+    // v107-sell-menu-calibrated (#936 verified real GTA VI Pay 'n' Spray interior layout `/tmp/shop_menu_3.jpg`):
+    // Row 0 = `修理` (highlighted on entry), Row 1 = `重新噴漆`, Row 2 = `登記`, Row 3 = `出售` -> default `downSteps = 3`!
+    const downSteps = c.sellMenuDownSteps !== undefined ? Math.max(0, Number(c.sellMenuDownSteps)) : 3;
+    const pulseSec = 0.20;
+    const settleSec = 0.55;
+    const confirmSettleSec = 0.85;
 
     let elapsed = 0;
 
@@ -144,24 +147,38 @@
     const waitTag = makeTag("sell_menu_wait", toggles, true);
     const allowShopOverlay = Boolean(c.allowShopOverlayInVehicle);
     const C_sell = globalThis.__FSM_DRIVING_CORE__;
+    let sawStrongShopMenu = false;
     function readShopOcrSell(obs) {
       if (C_sell && typeof C_sell.detectPayNSprayShopOcr === "function") {
         return C_sell.detectPayNSprayShopOcr(obs);
       }
-      return { shopOpen: false, rejected: false, sellVisible: false, text: "" };
+      return { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, text: "" };
     }
     function isSellMenuOpenNow() {
       if (!ctx.obs) return false;
+      const ocrNow = readShopOcrSell(ctx.obs);
+      if (ocrNow && ocrNow.strongShopMenu) {
+        sawStrongShopMenu = true;
+        return true;
+      }
       if (ctx.obs.s1 === "menu") return true;
-      if (allowShopOverlay && readShopOcrSell(ctx.obs).shopOpen) return true;
+      if (allowShopOverlay && ocrNow && ocrNow.shopOpen) return true;
       return false;
     }
 
     function* exitAccidentalPauseMenu() {
       let escSec = 0;
       while (escSec < 5.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
+        // v107-sell-menu-calibrated (#936 Bug #4): if dismissing Pause/Settings revealed the Pay 'n' Spray shop underneath,
+        // BREAK IMMEDIATELY and continue into `dpad_down x 3 -> cross -> cross` instead of aborting or closing the shop!
+        if (readShopOcrSell(ctx.obs).shopOpen) {
+          return { revealedShop: true };
+        }
         let t = 0;
         while (t < pulseSec && escSec < 5.0) {
+          if (readShopOcrSell(ctx.obs).shopOpen) {
+            return { revealedShop: true };
+          }
           yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_exit_pause" };
           const dt = stepDtSell(ctx.obs);
           t += dt;
@@ -169,11 +186,20 @@
         }
         t = 0;
         while (t < settleSec && escSec < 5.0) {
+          if (readShopOcrSell(ctx.obs).shopOpen) {
+            return { revealedShop: true };
+          }
           yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
           const dt = stepDtSell(ctx.obs);
           t += dt;
           escSec += dt;
         }
+        if (readShopOcrSell(ctx.obs).shopOpen) {
+          return { revealedShop: true };
+        }
+      }
+      if (readShopOcrSell(ctx.obs).shopOpen) {
+        return { revealedShop: true };
       }
       return {
         ok: false,
@@ -187,7 +213,7 @@
     function isOwnRegisteredVehicleInSellMenu(obs) {
       if (!obs) return false;
       const ocrS = readShopOcrSell(obs);
-      if (ocrS && ocrS.ownCarProtected) return true;
+      if (ocrS && (ocrS.ownCarProtected || ocrS.noSellOptionInShop)) return true;
       if (C_sell && typeof C_sell.inspectEgoVehicleClass === "function") {
         const ec = C_sell.inspectEgoVehicleClass(obs);
         if (ec && ec.ownRedSuv) return true;
@@ -225,7 +251,10 @@
 
     // Hard safety guard #1: NEVER press dpad_down + cross if Pause Menu ("VI" logo / Map rail / 儲存遊戲 Save Game) is visible!
     if (isPauseOrMapUiVisible(ctx)) {
-      return yield* exitAccidentalPauseMenu();
+      const escPauseRes = yield* exitAccidentalPauseMenu();
+      if (!escPauseRes || !escPauseRes.revealedShop) {
+        return escPauseRes;
+      }
     }
     // Hard safety guard #2 (Pit Stop 90 Direct User Iron Law #2): NEVER sell the user's own registered Red SUV!
     if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
@@ -244,7 +273,10 @@
 
     for (let step = 0; step < downSteps && elapsed < timeoutSec && isSellMenuOpenNow(); step++) {
       if (isPauseOrMapUiVisible(ctx)) {
-        return yield* exitAccidentalPauseMenu();
+        const escPauseRes = yield* exitAccidentalPauseMenu();
+        if (!escPauseRes || !escPauseRes.revealedShop) {
+          return escPauseRes;
+        }
       }
       if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
         return yield* cancelOwnCarSellMenu();
@@ -255,7 +287,11 @@
       let t = 0;
       while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
-          return yield* exitAccidentalPauseMenu();
+          const escPauseRes = yield* exitAccidentalPauseMenu();
+          if (!escPauseRes || !escPauseRes.revealedShop) {
+            return escPauseRes;
+          }
+          break;
         }
         if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
           return yield* cancelOwnCarSellMenu();
@@ -277,7 +313,10 @@
     let confirms = 0;
     while (elapsed < timeoutSec && isSellMenuOpenNow()) {
       if (isPauseOrMapUiVisible(ctx)) {
-        return yield* exitAccidentalPauseMenu();
+        const escPauseRes = yield* exitAccidentalPauseMenu();
+        if (!escPauseRes || !escPauseRes.revealedShop) {
+          return escPauseRes;
+        }
       }
       if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
         return yield* cancelOwnCarSellMenu();
@@ -288,7 +327,11 @@
       let t = 0;
       while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
-          return yield* exitAccidentalPauseMenu();
+          const escPauseRes = yield* exitAccidentalPauseMenu();
+          if (!escPauseRes || !escPauseRes.revealedShop) {
+            return escPauseRes;
+          }
+          break;
         }
         if (isOwnRegisteredVehicleInSellMenu(ctx.obs)) {
           return yield* cancelOwnCarSellMenu();
@@ -300,7 +343,7 @@
       }
       confirms++;
       t = 0;
-      while (t < settleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
+      while (t < confirmSettleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         t += dt;
@@ -314,7 +357,7 @@
     const needSellFadeWait = () => {
       if (!ctx.obs || isPauseOrMapUiVisible(ctx)) return false;
       if (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading") return true;
-      if (allowShopOverlay && ctx.obs.s1 !== "on_foot" && !(Number(ctx.obs.minimapGpsConf) >= 0.45)) return true;
+      if ((allowShopOverlay || sawStrongShopMenu) && ctx.obs.s1 !== "on_foot" && !(Number(ctx.obs.minimapGpsConf) >= 0.45)) return true;
       return false;
     };
     if (confirms > 0 && needSellFadeWait()) {
@@ -680,6 +723,14 @@
 
   function isPauseOrMapUiVisible(ctx) {
     if (!ctx) return false;
+    const C_p = globalThis.__FSM_DRIVING_CORE__;
+    if (C_p && typeof C_p.detectPayNSprayShopOcr === "function") {
+      const pShopOcr = C_p.detectPayNSprayShopOcr(ctx.obs);
+      // v107-sell-menu-calibrated (#936 Bug #4): NEVER mis-flag dark Pay 'n' Spray shop header as Pause Menu!
+      if (pShopOcr && pShopOcr.strongShopMenu) return false;
+      // Pause/Settings/Save OCR (`儲存遊戲`/`控制模式`/`陸上/水上載具`/`攝影工坊`/`協助`/`商店`) is ALWAYS Pause/Map UI!
+      if (pShopOcr && pShopOcr.pauseOrSettingsUi) return true;
+    }
     const pb = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
     if (isPauseLogoVisible(ctx, pb)) return true;
     const pRow = matchCvSig(ctx, PAUSE_MENU_MAP_ROW_SIG);
@@ -1747,8 +1798,8 @@
       onFootBlockThresh: 0.30,
       nearDoorBoxAreaMin: 0.20,
       maxDriveSlices: 12,
-      sellMenuTimeoutSec: 15.0,
-      sellMenuDownSteps: 1,
+      sellMenuTimeoutSec: 18.0,
+      sellMenuDownSteps: 3,
     }, c);
 
     const continuous = c.continuous !== false && !globalShadow;
@@ -1832,30 +1883,88 @@
       summary.cycles++;
       let cycleYielded = false;
       let cycleMissedSteal = false;
+      let shopOverlayFromDrive = false;
+
+      // v107-sell-menu-calibrated (#936 Bugs #2 & #3): Top-of-loop unconditional Pay 'n' Spray Shop Menu intercept!
+      // VisionV31 often classifies the dark Pay 'n' Spray UI as `s1 === "map"`. Check `detectPayNSprayShopOcr` FIRST
+      // BEFORE `exit_orphaned_map` or `find_and_steal_car` so we NEVER press `options`/`circle` on top of the shop!
+      const C_topShop = globalThis.__FSM_DRIVING_CORE__;
+      const topShopOcr = (C_topShop && typeof C_topShop.detectPayNSprayShopOcr === "function")
+        ? C_topShop.detectPayNSprayShopOcr(ctx.obs)
+        : null;
+      if (!globalShadow && topShopOcr && (topShopOcr.strongShopMenu || (ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") && topShopOcr.shopOpen))) {
+        cycleYielded = true;
+        const sellTopRes = yield* safeCall(ctx,
+          "sell_car_menu",
+          Object.assign({}, passToggleCfg, {
+            sellMenuTimeoutSec: o.sellMenuTimeoutSec,
+            sellMenuDownSteps: o.sellMenuDownSteps,
+            allowShopOverlayInVehicle: true,
+          })
+        );
+        summary.sell = sellTopRes;
+        const verifiedTopSale = Boolean(
+          sellTopRes &&
+          sellTopRes.ok === true &&
+          sellTopRes.sold === true &&
+          sellTopRes.reason === "car_sold" &&
+          Number(sellTopRes.confirms || 0) >= 1 &&
+          !(Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45)
+        );
+        summary.sold = verifiedTopSale;
+        if (summary.sold) {
+          causalVehicleLatched = false;
+          summary.payNSprayMarked = false;
+          summary.payNSpraySkippedAlreadyActive = false;
+          summary.alreadyInVehicle = false;
+          summary.stolen = false;
+          payNSprayBranchIndex = (payNSprayBranchIndex + 1) % 6;
+          summary.payNSprayBranchIndex = payNSprayBranchIndex;
+        }
+        if (summary.sold || (sellTopRes && sellTopRes.bypassed) || !continuous) {
+          const safeTopSellReason = summary.sold
+            ? "car_sold"
+            : ((sellTopRes && sellTopRes.reason && sellTopRes.reason !== "car_sold") ? sellTopRes.reason : "sell_menu_finished");
+          return {
+            ok: Boolean(summary.sold || (sellTopRes && sellTopRes.ok && sellTopRes.bypassed)),
+            stage: "sell_car_menu",
+            reason: safeTopSellReason,
+            summary: summary,
+          };
+        }
+        continue;
+      }
 
       // Epoch 8 Mid-Run Hotfix #2: Orphaned Full-Screen Map Auto-Closer (0s Unintended Pause even across mid-run hot-reloads!).
       // If steal_and_sell_car enters a cycle while Full-Screen Map is open (`s1 === "map"`), close it cleanly via K6 `map_waypoint`
       // (`options` then `circle` fallback) so we NEVER stall in `mission_continuous_idle` with the map open!
-      if (!globalShadow && ctx.obs && ctx.obs.s1 === "map") {
+      // v107-sell-menu-calibrated (#936 Bug #2): ALWAYS check `detectPayNSprayShopOcr(ctx.obs).shopOpen` first — NEVER press `options` on the shop!
+      const isShopOpenTop = () => Boolean(
+        C_topShop && typeof C_topShop.detectPayNSprayShopOcr === "function" && C_topShop.detectPayNSprayShopOcr(ctx.obs).shopOpen
+      );
+      if (!globalShadow && ctx.obs && ctx.obs.s1 === "map" && !isShopOpenTop()) {
         let mapEscTries = 0;
-        while (mapEscTries < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        while (mapEscTries < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") && !isShopOpenTop()) {
           const btn = mapEscTries === 0 ? "options" : "circle";
           let pt = 0;
           let pticks = 0;
           const minT = stepDt(ctx.obs) < 0.05 ? 5 : 1;
-          while ((pt < 0.12 || pticks < minT) && pticks < 8) {
+          while ((pt < 0.12 || pticks < minT) && pticks < 8 && !isShopOpenTop()) {
             cycleYielded = true;
             yield { buttons: [btn], stage: "map_waypoint", tag: "pos:exit_orphaned_map" };
             pt += stepDt(ctx.obs);
             pticks++;
           }
           let wt = 0;
-          while (wt < 0.85 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          while (wt < 0.85 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") && !isShopOpenTop()) {
             cycleYielded = true;
             yield { buttons: [], stage: "map_waypoint", tag: "pos:exit_orphaned_map_wait" };
             wt += stepDt(ctx.obs);
           }
           mapEscTries++;
+        }
+        if (isShopOpenTop()) {
+          continue;
         }
       }
 
@@ -3285,7 +3394,7 @@
         let gpsLockedZeroProgressSec = 0;
         let noGpsSlicesInVeh = 0;
         let noGpsReversesInVeh = 0;
-        let shopOverlayFromDrive = false;
+        shopOverlayFromDrive = false;
         let recentPayNSprayArrivalSec = alreadyAtPayNSprayPreMap ? 0 : 999;
         let recentCloseBaySec = 999;
         let closeBayOffsetAttemptsCarry = 0;
@@ -3448,21 +3557,35 @@
           }
 
           if (driveRes && driveRes.reason === "state_changed:map" || ctx.obs.s1 === "map") {
+            // v107-sell-menu-calibrated (#936 Bug #2): If VisionV31 tagged the dark Pay 'n' Spray shop as `s1 === "map"`,
+            // NEVER tap `circle` to exit the shop — break immediately straight into Stage 4 `sell_car_menu`!
+            const C_mapShop = globalThis.__FSM_DRIVING_CORE__;
+            const isShopOnMap = () => Boolean(
+              C_mapShop && typeof C_mapShop.detectPayNSprayShopOcr === "function" && C_mapShop.detectPayNSprayShopOcr(ctx.obs).shopOpen
+            );
+            if (isShopOnMap()) {
+              shopOverlayFromDrive = true;
+              break;
+            }
             // Pit Stop 25 (ep25 live_t6m30s.jpg): NEVER loop opt_a_toggle_shield while stuck on Map screen!
             // Tap K6-clean `circle` (`關閉選單 ○`) up to 4x until back in gameplay.
-            for (let mc = 0; mc < 4 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mc++) {
+            for (let mc = 0; mc < 4 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") && !isShopOnMap(); mc++) {
               let mt = 0;
-              while (mt < 0.20 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+              while (mt < 0.20 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") && !isShopOnMap()) {
                 cycleYielded = true;
                 yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:exit_accidental_map_circle" };
                 mt += stepDt(ctx.obs);
               }
               mt = 0;
-              while (mt < 0.50 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+              while (mt < 0.50 && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") && !isShopOnMap()) {
                 cycleYielded = true;
                 yield { buttons: [], stage: "map_waypoint", tag: "pos:exit_accidental_map_settle" };
                 mt += stepDt(ctx.obs);
               }
+            }
+            if (isShopOnMap()) {
+              shopOverlayFromDrive = true;
+              break;
             }
             if (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") break;
             continue;
@@ -3979,14 +4102,24 @@
         summary.lastNearDoorReason = null;
       }
 
-      // Stage 4: sell_car_menu (Pay 'n' Spray menu bounded to 15s)
+      // Stage 4: sell_car_menu (Pay 'n' Spray menu bounded to 18s)
       // Guard: if s1 === "menu" appeared BEFORE any driving slice / vehicle theft (accidental Pause Menu on foot!),
       // press circle to exit back to gameplay instead of pressing dpad_down + cross in Pause Menu!
-      if (ctx.obs.s1 === "menu" || (summary.lastDrive && summary.lastDrive.shopOverlayDetected === true)) {
+      // v107-sell-menu-calibrated (#936 Bugs #3 & #4):
+      // 1) If `strongShopMenu` is visible, enter Stage 4 unconditionally (even on `s1 === "map"` or `driveSlices === 0` after live hot-load!).
+      // 2) While pressing `circle` to dismiss an accidental Pause overlay, BREAK IMMEDIATELY if Pay 'n' Spray shop OCR appears underneath
+      //    and hand off straight to `sell_car_menu` instead of closing the shop!
+      const C_s4 = globalThis.__FSM_DRIVING_CORE__;
+      const readShopS4 = (obs) => (C_s4 && typeof C_s4.detectPayNSprayShopOcr === "function")
+        ? C_s4.detectPayNSprayShopOcr(obs)
+        : { shopOpen: false, strongShopMenu: false };
+      const shopOcrS4 = readShopS4(ctx.obs);
+      if (ctx.obs.s1 === "menu" || (summary.lastDrive && summary.lastDrive.shopOverlayDetected === true) || shopOcrS4.strongShopMenu || shopOverlayFromDrive) {
         const togglesNow = getToggles(c);
-        const allowOverlaySell = Boolean(summary.lastDrive && summary.lastDrive.shopOverlayDetected === true);
+        let allowOverlaySell = Boolean((summary.lastDrive && summary.lastDrive.shopOverlayDetected === true) || shopOcrS4.strongShopMenu || shopOverlayFromDrive);
         const accidentalPauseBeforeDrive =
           !globalShadow &&
+          !shopOcrS4.strongShopMenu &&
           (
             isPauseOrMapUiVisible(ctx) ||
             (!allowOverlaySell &&
@@ -3995,27 +4128,50 @@
               !summary.alreadyInVehicle &&
               !summary.stolen)
           );
+        let revealedShopUnderPause = false;
         if (accidentalPauseBeforeDrive) {
           let escElapsed = 0;
-          while (escElapsed < 6.0 && ctx.obs.s1 === "menu") {
+          while (escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
+            if (readShopS4(ctx.obs).shopOpen) {
+              revealedShopUnderPause = true;
+              allowOverlaySell = true;
+              break;
+            }
             let t = 0;
-            while (t < 0.26 && escElapsed < 6.0 && ctx.obs.s1 === "menu") {
+            while (t < 0.22 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
+              if (readShopS4(ctx.obs).shopOpen) {
+                revealedShopUnderPause = true;
+                allowOverlaySell = true;
+                break;
+              }
               cycleYielded = true;
               yield { buttons: ["circle"], stage: "sell_car_menu", tag: "pos:sell_menu_exit_pause" };
               const dt = stepDt(ctx.obs);
               t += dt;
               escElapsed += dt;
             }
+            if (revealedShopUnderPause) break;
             t = 0;
-            while (t < 0.65 && escElapsed < 6.0 && ctx.obs.s1 === "menu") {
+            while (t < 0.65 && escElapsed < 6.0 && (ctx.obs.s1 === "menu" || isPauseOrMapUiVisible(ctx))) {
+              if (readShopS4(ctx.obs).shopOpen) {
+                revealedShopUnderPause = true;
+                allowOverlaySell = true;
+                break;
+              }
               cycleYielded = true;
               yield { buttons: [], stage: "sell_car_menu", tag: "pos:sell_menu_wait" };
               const dt = stepDt(ctx.obs);
               t += dt;
               escElapsed += dt;
             }
+            if (revealedShopUnderPause || readShopS4(ctx.obs).shopOpen) {
+              revealedShopUnderPause = true;
+              allowOverlaySell = true;
+              break;
+            }
           }
-        } else {
+        }
+        if (!accidentalPauseBeforeDrive || revealedShopUnderPause) {
           cycleYielded = true;
           const sellRes = yield* safeCall(ctx, 
             "sell_car_menu",

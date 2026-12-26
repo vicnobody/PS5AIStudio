@@ -827,6 +827,28 @@
         nonBayLoadingSec = 0;
       }
 
+      // v107-sell-menu-calibrated (#936): Unconditional immediate handoff when real Pay 'n' Spray interior OCR
+      // (`strongShopMenu`: `服務` + `修理`/`重新噴漆`/`出售`/`存放的載具`) is visible — BEFORE `cutscene`/`paynspray_bay_settle`
+      // and with ZERO `sinceDestInMinimapSec <= 25s` expiry!
+      if (exitOnStateChange && C && typeof C.detectPayNSprayShopOcr === "function") {
+        const earlyShopOcr = C.detectPayNSprayShopOcr(obs);
+        if (earlyShopOcr && earlyShopOcr.strongShopMenu) {
+          return {
+            ok: true,
+            reason: "state_changed:menu",
+            s1: "menu",
+            shopOverlayDetected: true,
+            nearPayNSprayDest: true,
+            sinceDestInMinimapSec: sinceDestInMinimapSec,
+            lastDestDistNorm: lastDestDistNorm,
+            needsHotwire: false,
+            causalVehicleLatched: causalVehicleLatched,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
+      }
+
       // Bound `paynspray_bay_settle` to max 4.0s — if `cutscene` lasts > 4.0s without entering `menu`,
       // break out of GTA VI's idle cinematic camera with a decisive K6-clean wake reverse/steer pulse!
       if ((obs.s1 === "cutscene" || (obs.s1 === "loading" && hadRecentPayNSprayContext)) && (causalVehicleLatched || everInVehicle)) {
@@ -1083,7 +1105,7 @@
             elapsed: elapsed,
           };
         }
-        if (shopOcrRaw && nearPayNSprayOcr && shopOcrRaw.shopOpen) {
+        if (shopOcrRaw && (shopOcrRaw.strongShopMenu || (nearPayNSprayOcr && shopOcrRaw.shopOpen))) {
           return {
             ok: true,
             reason: "state_changed:menu",

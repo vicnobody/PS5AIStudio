@@ -1645,7 +1645,7 @@
    * while strictly ignoring Pause/Map/Save text (`儲存遊戲`/`載入遊戲`/`移除目的地`/`繼續遊戲`)!
    */
   function detectPayNSprayShopOcr(obs) {
-    const empty = { shopOpen: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, sellVisible: false, text: "" };
+    const empty = { shopOpen: false, strongShopMenu: false, pauseOrSettingsUi: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, noSellOptionInShop: false, sellVisible: false, text: "" };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     const parts = [];
@@ -1658,14 +1658,27 @@
     const raw = parts.join(" ");
     const compact = raw.replace(/\s+/g, "");
     const low = raw.toLowerCase();
-    // Never confuse Pause/Save/Load/Map menu OCR with Pay 'n' Spray shop UI!
-    if (
+    // v107-sell-menu-calibrated (#936 real Pay 'n' Spray interior OCR):
+    // Title: `給點顏色噴漆店 - 索爾頓` | Tabs: `L1 服務` | `存放的載具 R1` | Rows: `修理` / `重新噴漆` / `登記` / `出售`
+    const hasShopBrandAndService = Boolean(
+      compact.indexOf("給點顏色噴漆店") >= 0 && compact.indexOf("服務") >= 0
+    );
+    // Never confuse Pause/Save/Load/Map/Settings menu OCR with Pay 'n' Spray shop UI!
+    const isSaveOrMapPause = Boolean(
       compact.indexOf("儲存遊戲") >= 0 ||
       compact.indexOf("載入遊戲") >= 0 ||
       compact.indexOf("移除目的地") >= 0 ||
       compact.indexOf("繼續遊戲") >= 0
-    ) {
-      return empty;
+    );
+    const isPauseOrSettingsMenu = !hasShopBrandAndService && Boolean(
+      compact.indexOf("控制模式") >= 0 ||
+      compact.indexOf("陸上/水上載具") >= 0 ||
+      compact.indexOf("攝影工坊") >= 0 ||
+      compact.indexOf("協助") >= 0 ||
+      compact.indexOf("商店") >= 0
+    );
+    if (isSaveOrMapPause || isPauseOrSettingsMenu) {
+      return Object.assign({}, empty, { pauseOrSettingsUi: true, text: raw });
     }
     // Pit Stop 95 (#886 E95 c02/c03 `「當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。」`):
     // GTA VI locks Pay 'n' Spray doors during police chase/nearby! NEVER mistake this police-lock toast
@@ -1712,7 +1725,22 @@
       compact.indexOf("你的載具") >= 0 ||
       low.indexOf("personal vehicle") >= 0
     );
+    const strongShopMenu = !policeBlocked && !rejected && Boolean(
+      compact.indexOf("服務") >= 0 &&
+      (compact.indexOf("修理") >= 0 ||
+        compact.indexOf("重新噴漆") >= 0 ||
+        compact.indexOf("出售") >= 0 ||
+        compact.indexOf("存放的載具") >= 0)
+    );
+    // Own-Red-SUV Double-Lock (#936): if full Pay 'n' Spray menu shows `服務` + `修理` WITHOUT `出售`, treat as protected!
+    const noSellOptionInShop = Boolean(
+      strongShopMenu &&
+      compact.indexOf("服務") >= 0 &&
+      compact.indexOf("修理") >= 0 &&
+      !sellVisible
+    );
     const shopOpen = !policeBlocked && !rejected && !ownCarProtected && Boolean(
+      strongShopMenu ||
       sellVisible ||
       compact.indexOf("噴漆") >= 0 ||
       compact.indexOf("修復載具") >= 0 ||
@@ -1725,10 +1753,13 @@
     );
     return {
       shopOpen: shopOpen,
+      strongShopMenu: strongShopMenu,
+      pauseOrSettingsUi: false,
       rejected: rejected,
       explicitRejection: explicitRejection,
       policeBlocked: policeBlocked,
       ownCarProtected: ownCarProtected,
+      noSellOptionInShop: noSellOptionInShop,
       sellVisible: sellVisible,
       text: raw,
     };
