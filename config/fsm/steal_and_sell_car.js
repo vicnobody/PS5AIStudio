@@ -142,6 +142,20 @@
     const navTag = makeTag("sell_menu_nav", toggles, true);
     const confirmTag = makeTag("sell_menu_confirm", toggles, true);
     const waitTag = makeTag("sell_menu_wait", toggles, true);
+    const allowShopOverlay = Boolean(c.allowShopOverlayInVehicle);
+    const C_sell = globalThis.__FSM_DRIVING_CORE__;
+    function readShopOcrSell(obs) {
+      if (C_sell && typeof C_sell.detectPayNSprayShopOcr === "function") {
+        return C_sell.detectPayNSprayShopOcr(obs);
+      }
+      return { shopOpen: false, rejected: false, sellVisible: false, text: "" };
+    }
+    function isSellMenuOpenNow() {
+      if (!ctx.obs) return false;
+      if (ctx.obs.s1 === "menu") return true;
+      if (allowShopOverlay && readShopOcrSell(ctx.obs).shopOpen) return true;
+      return false;
+    }
 
     function* exitAccidentalPauseMenu() {
       let escSec = 0;
@@ -174,13 +188,26 @@
     if (isPauseOrMapUiVisible(ctx)) {
       return yield* exitAccidentalPauseMenu();
     }
+    if (readShopOcrSell(ctx.obs).rejected) {
+      return {
+        ok: false,
+        reason: "paynspray_vehicle_rejected",
+        vehicleRejected: true,
+        sold: false,
+        confirms: 0,
+        elapsed: elapsed,
+      };
+    }
 
-    for (let step = 0; step < downSteps && elapsed < timeoutSec && ctx.obs.s1 === "menu"; step++) {
+    for (let step = 0; step < downSteps && elapsed < timeoutSec && isSellMenuOpenNow(); step++) {
       if (isPauseOrMapUiVisible(ctx)) {
         return yield* exitAccidentalPauseMenu();
       }
+      if (readShopOcrSell(ctx.obs).rejected) {
+        return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: 0, elapsed: elapsed };
+      }
       let t = 0;
-      while (t < pulseSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+      while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
           return yield* exitAccidentalPauseMenu();
         }
@@ -190,7 +217,7 @@
         elapsed += dt;
       }
       t = 0;
-      while (t < settleSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+      while (t < settleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         t += dt;
@@ -199,12 +226,15 @@
     }
 
     let confirms = 0;
-    while (elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+    while (elapsed < timeoutSec && isSellMenuOpenNow()) {
       if (isPauseOrMapUiVisible(ctx)) {
         return yield* exitAccidentalPauseMenu();
       }
+      if (readShopOcrSell(ctx.obs).rejected) {
+        return { ok: false, reason: "paynspray_vehicle_rejected", vehicleRejected: true, sold: false, confirms: confirms, elapsed: elapsed };
+      }
       let t = 0;
-      while (t < pulseSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+      while (t < pulseSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         if (isPauseOrMapUiVisible(ctx)) {
           return yield* exitAccidentalPauseMenu();
         }
@@ -215,7 +245,7 @@
       }
       confirms++;
       t = 0;
-      while (t < settleSec && elapsed < timeoutSec && ctx.obs.s1 === "menu") {
+      while (t < settleSec && elapsed < timeoutSec && isSellMenuOpenNow()) {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         t += dt;
@@ -224,10 +254,10 @@
     }
 
     // Pay 'n' Spray sell fade-out guard: if menu exited into cutscene/loading right after confirming Sell,
-    // wait up to 3.0s neutral for spawn outside garage (`s1 === "on_foot"`) so `sold: true` is reliably captured!
+    // wait up to 5.0s neutral for spawn outside garage (`s1 === "on_foot"`) so `sold: true` is reliably captured!
     if (confirms > 0 && (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading")) {
       let postFadeSec = 0;
-      while (postFadeSec < 3.0 && elapsed < timeoutSec && (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading")) {
+      while (postFadeSec < 5.0 && elapsed < timeoutSec && (ctx.obs.s1 === "cutscene" || ctx.obs.s1 === "loading")) {
         yield { buttons: [], stage: "sell_car_menu", tag: waitTag };
         const dt = stepDtSell(ctx.obs);
         postFadeSec += dt;
@@ -235,7 +265,7 @@
       }
     }
 
-    const exitedMenu = ctx.obs.s1 !== "menu";
+    const exitedMenu = !isSellMenuOpenNow();
     const gpsStillSeated = Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.45;
     const pauseVisible = isPauseOrMapUiVisible(ctx);
     const verifiedSold =
@@ -3089,6 +3119,7 @@
         let gpsLockedZeroProgressSec = 0;
         let noGpsSlicesInVeh = 0;
         let noGpsReversesInVeh = 0;
+        let shopOverlayFromDrive = false;
         for (let slice = 1; slice <= o.maxDriveSlices && effInVehNow(); slice++) {
           if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
             causalVehicleLatched = false;
@@ -3153,6 +3184,34 @@
           }
           if (driveRes && Number(driveRes.survivalInterrupts) > 0) {
             summary.survivalRecoveries += Number(driveRes.survivalInterrupts);
+          }
+
+          if (driveRes && driveRes.reason === "paynspray_vehicle_rejected") {
+            // Pit Stop 88 (#856): Box truck / oversized vehicle rejected by Pay 'n' Spray -> reverse out cleanly & exit to grab a sedan!
+            let rjRev = 0;
+            while (rjRev < 1.8 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              cycleYielded = true;
+              yield { lx: 0.45, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.72, buttons: [], stage: "driving", tag: "pos:paynspray_rejected_rev" };
+              rjRev += stepDt(ctx.obs);
+            }
+            let rjTri = 0;
+            while (rjTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              cycleYielded = true;
+              yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:paynspray_rejected_exit" };
+              rjTri += stepDt(ctx.obs);
+            }
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            summary.payNSprayMarked = false;
+            summary.alreadyInVehicle = false;
+            summary.stolen = false;
+            break;
+          }
+
+          if ((driveRes && (driveRes.reason === "state_changed:menu" || driveRes.shopOverlayDetected === true)) || ctx.obs.s1 === "menu") {
+            // Pit Stop 88 (#856): Immediately break straight into Stage 4 `sell_car_menu` without running any GPS/K3/abandon logic!
+            shopOverlayFromDrive = Boolean(driveRes && driveRes.shopOverlayDetected);
+            break;
           }
 
           if (driveRes && driveRes.reason === "state_changed:map" || ctx.obs.s1 === "map") {
@@ -3604,7 +3663,7 @@
           }
         }
 
-        if (ctx.obs.s1 === "menu" || ctx.obs.s1 === "in_vehicle") {
+        if (ctx.obs.s1 === "menu" || shopOverlayFromDrive || ctx.obs.s1 === "in_vehicle") {
           break;
         }
         if (globalShadow || driveCycle >= maxDriveRetries) {
@@ -3617,13 +3676,15 @@
       // Stage 4: sell_car_menu (Pay 'n' Spray menu bounded to 15s)
       // Guard: if s1 === "menu" appeared BEFORE any driving slice / vehicle theft (accidental Pause Menu on foot!),
       // press circle to exit back to gameplay instead of pressing dpad_down + cross in Pause Menu!
-      if (ctx.obs.s1 === "menu") {
+      if (ctx.obs.s1 === "menu" || (summary.lastDrive && summary.lastDrive.shopOverlayDetected === true)) {
         const togglesNow = getToggles(c);
+        const allowOverlaySell = Boolean(summary.lastDrive && summary.lastDrive.shopOverlayDetected === true);
         const accidentalPauseBeforeDrive =
           !globalShadow &&
           (
             isPauseOrMapUiVisible(ctx) ||
-            (togglesNow.sellCarMenu !== false &&
+            (!allowOverlaySell &&
+              togglesNow.sellCarMenu !== false &&
               summary.driveSlices === 0 &&
               !summary.alreadyInVehicle &&
               !summary.stolen)
@@ -3655,6 +3716,7 @@
             Object.assign({}, passToggleCfg, {
               sellMenuTimeoutSec: o.sellMenuTimeoutSec,
               sellMenuDownSteps: o.sellMenuDownSteps,
+              allowShopOverlayInVehicle: allowOverlaySell,
             })
           );
           summary.sell = sellRes;

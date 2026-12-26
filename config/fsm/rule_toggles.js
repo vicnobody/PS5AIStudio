@@ -1502,6 +1502,58 @@
   }
 
   /**
+   * Pit Stop 88 (#856 v89-pit88 — Pay 'n' Spray Shop Menu & Rejection OCR Detector):
+   * Detects Pay 'n' Spray garage shop overlay (`出售`/`賣出`/`噴漆`/`修復`/`改裝`/`sell`/`respray`/`repair`)
+   * even when the 3D car stays on screen (`s1 === "in_vehicle"` / `"indoors"`), AND detects vehicle-too-big /
+   * rejected banners (`無法`/`過大`/`太大`/`不接受`/`too big`/`cannot`), while strictly ignoring Pause/Map text!
+   */
+  function detectPayNSprayShopOcr(obs) {
+    const empty = { shopOpen: false, rejected: false, sellVisible: false, text: "" };
+    if (!obs || typeof obs !== "object") return empty;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return empty;
+    const raw = parts.join(" ");
+    const low = raw.toLowerCase();
+    // Never confuse Pause/Save/Load menu OCR with Pay 'n' Spray shop UI!
+    if (raw.indexOf("儲存遊戲") >= 0 || raw.indexOf("載入遊戲") >= 0 || raw.indexOf("移除目的地") >= 0) {
+      return empty;
+    }
+    const rejected = Boolean(
+      raw.indexOf("無法") >= 0 ||
+      raw.indexOf("過大") >= 0 ||
+      raw.indexOf("太大") >= 0 ||
+      raw.indexOf("不接受") >= 0 ||
+      raw.indexOf("無法出售") >= 0 ||
+      raw.indexOf("無法改裝") >= 0 ||
+      low.indexOf("too big") >= 0 ||
+      low.indexOf("not accepted") >= 0 ||
+      low.indexOf("cannot sell") >= 0
+    );
+    const sellVisible = Boolean(
+      raw.indexOf("出售") >= 0 ||
+      raw.indexOf("賣出") >= 0 ||
+      raw.indexOf("賣掉") >= 0 ||
+      low.indexOf("sell vehicle") >= 0 ||
+      low.indexOf("sell car") >= 0
+    );
+    const shopOpen = !rejected && Boolean(
+      sellVisible ||
+      raw.indexOf("噴漆") >= 0 ||
+      raw.indexOf("修復載具") >= 0 ||
+      raw.indexOf("修復") >= 0 ||
+      low.indexOf("respray") >= 0 ||
+      low.indexOf("repair vehicle") >= 0
+    );
+    return { shopOpen: shopOpen, rejected: rejected, sellVisible: sellVisible, text: raw };
+  }
+
+  /**
    * Pit Stop 83 (#833 v84-pit83 — Final-50m Pay 'n' Spray Garage Bay Homing):
    * On concrete Pay 'n' Spray forecourts where `RoadSemSeg` drops (`corridorRoad9 ~ 0`) and cyan GPS fades,
    * disable asphalt-pull back onto the main street and steer cleanly by:
@@ -1554,7 +1606,16 @@
       openDoorwayDepthBias = wSum > 1e-6 ? clamp(xSum / wSum, -1.0, 1.0) : CORRIDOR_X[bestIdx];
     }
 
-    const lxRaw = clamp(0.68 * destBearing + 0.32 * openDoorwayDepthBias, -maxSteer, maxSteer);
+    let lxRaw = clamp(0.68 * destBearing + 0.32 * openDoorwayDepthBias, -maxSteer, maxSteer);
+    // Pit Stop 88 (#856 E88 c08 48ft bay-corner wooden utility pole `poleProx9[4] >= 0.50`):
+    // Gently nudge away from a center bay-corner pole toward the wider/cleaner doorway side without altering homing!
+    if (d9 && pole9 && Number(pole9[4]) >= 0.50) {
+      const leftClearP = ((Number(d9[2]) || 0) + (Number(d9[3]) || 0)) - ((Number(pole9[2]) || 0) + (Number(pole9[3]) || 0));
+      const rightClearP = ((Number(d9[5]) || 0) + (Number(d9[6]) || 0)) - ((Number(pole9[5]) || 0) + (Number(pole9[6]) || 0));
+      const nudgeSignP = leftClearP >= rightClearP ? -1.0 : 1.0;
+      const nudgeMagP = clamp((Number(pole9[4]) - 0.45) * 0.45, 0.06, 0.16);
+      lxRaw = clamp(lxRaw + nudgeSignP * nudgeMagP, -maxSteer, maxSteer);
+    }
     const hasEgo = Boolean(o.hasEgoField);
     const egoSpd = Number.isFinite(Number(o.egoSpeed)) ? Number(o.egoSpeed) : 0.0;
     const hasMm = obs && obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
@@ -1623,6 +1684,7 @@
     hasStage5Chassis: hasStage5Chassis,
     applyStage5DrivingChassis: applyStage5DrivingChassis,
     computeFinalGarageHomingAction: computeFinalGarageHomingAction,
+    detectPayNSprayShopOcr: detectPayNSprayShopOcr,
     readMinimapGeoShield: readMinimapGeoShield,
     canBrakeForward: canBrakeForward,
     isEgoStuckFrame: isEgoStuckFrame,

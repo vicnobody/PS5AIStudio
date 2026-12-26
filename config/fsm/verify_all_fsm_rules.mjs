@@ -11917,6 +11917,85 @@ test("Pit Stop 87 (v88-pit87 — 2/2 Box Truck Rear Cargo Door △撬開 Veto): 
   assert.equal(step.result.reason, "cargo_door_pry_veto");
 });
 
+test("Pit Stop 88 (v89-pit88 — 1/2 Pay 'n' Spray Shop-Overlay & Vehicle-Rejection Handoff): (a) when shop overlay OCR ('出售載具 / 噴漆') opens while s1 stays 'in_vehicle', opt_a_toggle_shield exits IMMEDIATELY -> steal_and_sell_car routes straight into sell_car_menu -> confirms sell -> car_sold! (b) '無法出售 / 過大' rejection triggers clean reverse + △ exit, (c) Pause/Save OCR ('儲存遊戲') is strictly rejected!", () => {
+  const hostShop = createHost({ matcher: () => 0.0 });
+  const C_s = hostShop.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  // (c) Pause/Save OCR guard:
+  assert.equal(C_s.detectPayNSprayShopOcr({ v3LiveOCRSample: "儲存遊戲 出售" }).shopOpen, false, "儲存遊戲 MUST NEVER trigger Pay 'n' Spray shopOpen!");
+  assert.equal(C_s.detectPayNSprayShopOcr({ v3LiveOCRSample: "無法改裝 載具過大" }).rejected, true, "oversized truck rejection must set rejected=true!");
+
+  // (a) End-to-end steal_and_sell_car: drives 48ft -> shop overlay opens while s1='in_vehicle' -> sell_car_menu confirms -> spawns on_foot -> car_sold!
+  hostShop.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: false,
+    sellMenuDownSteps: 1,
+    drive: { durationSec: 6.0 },
+  });
+  let sawSellConfirm = false;
+  let finalRes = null;
+  for (let i = 0; i < 65; i++) {
+    const inShopPhase = i >= 5 && i < 25;
+    const inCutscenePhase = i >= 25 && i < 32;
+    const s1Now = inCutscenePhase ? "loading" : (i >= 32 ? "on_foot" : "in_vehicle");
+    const step = hostShop.tick(makeObs({
+      dt: 0.10,
+      s1: s1Now,
+      engineRunning: i < 25,
+      motion: i < 5 ? 3.0 : 0.1,
+      egoSpeed: i < 5 ? 0.15 : 0.0,
+      minimapDiff: i < 5 ? 3.5 : 0.0,
+      minimapGpsConf: i < 5 ? 0.8 : 0.0,
+      v3LiveOCRSample: inShopPhase ? "修復載具 出售載具 $490" : "",
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.80, 0.78, 0.75, 0.72],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      route: { active: i < 5, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: i < 5, destBearing: -0.06, destDistNorm: i < 5 ? 0.33 : 1.0 },
+    }));
+    if (step.done) { finalRes = step.result; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:sell_menu_confirm" && Array.from(step.action.buttons || []).indexOf("cross") >= 0) {
+      sawSellConfirm = true;
+    }
+  }
+  assert.equal(sawSellConfirm, true, "shop overlay in s1='in_vehicle' MUST hand off straight into sell_car_menu and press cross!");
+  assert.ok(finalRes && finalRes.reason === "car_sold" && finalRes.summary && finalRes.summary.sold === true, `expected verified car_sold, got ${JSON.stringify(finalRes)}`);
+
+  // (b) Vehicle-too-big rejection -> opt_a_toggle_shield exits cleanly with paynspray_vehicle_rejected!
+  const hostRej = createHost({ matcher: () => 0.0 });
+  hostRej.start("opt_a_toggle_shield", { durationSec: 4.0, exitOnStateChange: true, causalVehicleLatch: true });
+  let rejRes = null;
+  for (let i = 0; i < 10; i++) {
+    const step = hostRej.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 0.5, minimapDiff: 0.2,
+      v3LiveOCRSample: i >= 3 ? "無法進入 載具過大" : "",
+      route: { active: i < 3, steer4: [0, 0, 0, 0], turnAheadDeg: 0, destInMinimap: i < 3, destBearing: 0.0, destDistNorm: 0.30 },
+    }));
+    if (step.done) { rejRes = step.result; break; }
+  }
+  assert.ok(rejRes && rejRes.reason === "paynspray_vehicle_rejected" && rejRes.vehicleRejected === true, `expected paynspray_vehicle_rejected, got ${JSON.stringify(rejRes)}`);
+});
+
+test("Pit Stop 88 (v89-pit88 — 2/2 48ft Bay-Corner Utility Pole Nudge): computeFinalGarageHomingAction nudges gently toward the wider/cleaner doorway side when center poleProx9[4]>=0.50 without breaking dead-on homing!", () => {
+  const hostPole = createHost({ matcher: () => 0.0 });
+  const C_p = hostPole.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  const obsNoPole = makeObs({
+    minimapDiff: 5.0,
+    corridorDepth9: [0.83, 0.82, 0.81, 0.80, 0.69, 0.66, 0.68, 0.67, 0.61],
+    poleProx9:      [0.07, 0.13, 0.17, 0.20, 0.15, 0.42, 0.45, 0.43, 0.46],
+    route: { active: true, destInMinimap: true, destBearing: -0.10, destDistNorm: 0.36 },
+  });
+  const obsCenterPole = makeObs({
+    minimapDiff: 5.0,
+    corridorDepth9: [0.83, 0.82, 0.81, 0.80, 0.69, 0.66, 0.68, 0.67, 0.61],
+    poleProx9:      [0.07, 0.13, 0.17, 0.20, 0.60, 0.42, 0.45, 0.43, 0.46], // wooden utility pole at center bin 4!
+    route: { active: true, destInMinimap: true, destBearing: -0.10, destDistNorm: 0.36 },
+  });
+  const aClean = C_p.computeFinalGarageHomingAction(obsNoPole, { maxSteer: 0.85 });
+  const aPole = C_p.computeFinalGarageHomingAction(obsCenterPole, { maxSteer: 0.85 });
+  assert.ok(aPole.lx < aClean.lx - 0.04, `center pole (0.60) with cleaner left doorway must nudge further LEFT (clean=${aClean.lx}, pole=${aPole.lx})`);
+  assert.ok(aPole.lx >= -0.45, `corner pole nudge must stay gentle & aimed into bay, got lx=${aPole.lx}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

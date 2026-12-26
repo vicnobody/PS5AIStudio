@@ -1007,6 +1007,38 @@
       }
 
       if (exitOnStateChange) {
+        // Pit Stop 88 (#856 v89-pit88 — Pay 'n' Spray Shop Menu OCR / Rejection Handoff):
+        // Even if the 3D car remains visible inside the garage (`s1 === "in_vehicle"` / `"indoors"`),
+        // detect shop overlay (`出售`/`噴漆`/`修復`) or rejection (`無法`/`過大`) within 15s of `destInMinimap`!
+        const shopOcrNow = (sinceDestInMinimapSec <= 15.0 && C && typeof C.detectPayNSprayShopOcr === "function")
+          ? C.detectPayNSprayShopOcr(obs)
+          : null;
+        if (shopOcrNow && shopOcrNow.rejected) {
+          return {
+            ok: true,
+            reason: "paynspray_vehicle_rejected",
+            s1: obs.s1,
+            vehicleRejected: true,
+            nearPayNSprayDest: true,
+            needsHotwire: false,
+            causalVehicleLatched: causalVehicleLatched,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
+        if (shopOcrNow && shopOcrNow.shopOpen) {
+          return {
+            ok: true,
+            reason: "state_changed:menu",
+            s1: "menu",
+            shopOverlayDetected: true,
+            nearPayNSprayDest: true,
+            needsHotwire: false,
+            causalVehicleLatched: causalVehicleLatched,
+            interventions: interventions,
+            elapsed: elapsed,
+          };
+        }
         if (obs.s1 === "map" && (mapStateSec + 1e-6) >= 1.0) {
           // Pit Stop 27 (#571 c05 33.9s map zoom-out): Return state_changed:map after 1.0s debounce
           // so steal_and_sell_car immediately closes the Map with K6-clean circle taps!
