@@ -1509,7 +1509,7 @@
    * while strictly ignoring Pause/Map/Save text (`儲存遊戲`/`載入遊戲`/`移除目的地`/`繼續遊戲`)!
    */
   function detectPayNSprayShopOcr(obs) {
-    const empty = { shopOpen: false, rejected: false, explicitRejection: false, sellVisible: false, text: "" };
+    const empty = { shopOpen: false, rejected: false, explicitRejection: false, policeBlocked: false, ownCarProtected: false, sellVisible: false, text: "" };
     if (!obs || typeof obs !== "object") return empty;
     const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
     const parts = [];
@@ -1531,7 +1531,20 @@
     ) {
       return empty;
     }
-    const explicitRejection = Boolean(
+    // Pit Stop 95 (#886 E95 c02/c03 `「當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。」`):
+    // GTA VI locks Pay 'n' Spray doors during police chase/nearby! NEVER mistake this police-lock toast
+    // for an unsellable vehicle OR shop overlay — force `rejected = false`, `explicitRejection = false`, `shopOpen = false`!
+    const policeBlocked = Boolean(
+      compact.indexOf("警方") >= 0 ||
+      compact.indexOf("追捕") >= 0 ||
+      compact.indexOf("在附近") >= 0 ||
+      compact.indexOf("警察") >= 0 ||
+      compact.indexOf("無法進入給點顏色") >= 0 ||
+      low.indexOf("police") >= 0 ||
+      low.indexOf("cops") >= 0 ||
+      low.indexOf("pursuit") >= 0
+    );
+    const explicitRejection = !policeBlocked && Boolean(
       compact.indexOf("無法替此載具提供服務") >= 0 ||
       compact.indexOf("無法替此載具") >= 0 ||
       compact.indexOf("提供服務") >= 0 ||
@@ -1543,13 +1556,13 @@
       low.indexOf("cannot sell") >= 0 ||
       low.indexOf("cannot service") >= 0
     );
-    const rejected = explicitRejection || Boolean(
+    const rejected = !policeBlocked && (explicitRejection || Boolean(
       compact.indexOf("無法") >= 0 ||
       compact.indexOf("不能") >= 0 ||
       compact.indexOf("過大") >= 0 ||
       compact.indexOf("太大") >= 0 ||
       compact.indexOf("不接受") >= 0
-    );
+    ));
     const sellVisible = Boolean(
       compact.indexOf("出售") >= 0 ||
       compact.indexOf("賣出") >= 0 ||
@@ -1563,7 +1576,7 @@
       compact.indexOf("你的載具") >= 0 ||
       low.indexOf("personal vehicle") >= 0
     );
-    const shopOpen = !rejected && !ownCarProtected && Boolean(
+    const shopOpen = !policeBlocked && !rejected && !ownCarProtected && Boolean(
       sellVisible ||
       compact.indexOf("噴漆") >= 0 ||
       compact.indexOf("修復載具") >= 0 ||
@@ -1578,6 +1591,7 @@
       shopOpen: shopOpen,
       rejected: rejected,
       explicitRejection: explicitRejection,
+      policeBlocked: policeBlocked,
       ownCarProtected: ownCarProtected,
       sellVisible: sellVisible,
       text: raw,

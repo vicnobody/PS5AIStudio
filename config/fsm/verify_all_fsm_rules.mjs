@@ -10088,7 +10088,7 @@ test("Stage-5 Chassis (3/4 — obs.route): (a) 4-point steer4 + turnAheadDeg>=70
   assert.ok(rBay.action.r2 >= 0.22 && rBay.action.r2 <= 0.32 + 1e-6 && rBay.action.l2 === 0, `garage entry must glide at r2 in 0.22..0.32 l2=0, got r2=${rBay.action.r2} l2=${rBay.action.l2}`);
 });
 
-test("Stage-5 Chassis (4/4 — evade_police_drive integration & backward compatibility): (a) evade_police_drive aligns into Pay 'n' Spray bay on destInMinimap && smoothly overtakes leadCar, (b) omitting Stage-5 structs preserves 0 K6 masks & legacy behavior", () => {
+test("Stage-5 Chassis (4/4 — evade_police_drive integration & backward compatibility): (a) Pit Stop 95: evade_police_drive evades police FIRST (NEVER final_garage_homing into a locked Pay 'n' Spray while wanted!), (b) omitting Stage-5 structs preserves 0 K6 masks & legacy behavior", () => {
   const hostEv5 = createHost({ matcher: () => 0.0 });
   hostEv5.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
   const rEvBay = hostEv5.tick(makeObs({
@@ -10100,9 +10100,8 @@ test("Stage-5 Chassis (4/4 — evade_police_drive integration & backward compati
     route: { active: true, steer4: [0.55, 0.65, 0.70, 0.70], turnAheadDeg: 55, destInMinimap: true, destBearing: 0.70, destDistNorm: 0.20 },
   }));
   assert.equal(rEvBay.flags.lastMaskedInputs.length, 0);
-  assert.equal(rEvBay.action.tag, "pos:final_garage_homing");
-  assert.ok(rEvBay.action.lx >= 0.40, `evade_police_drive with destInMinimap must align into garage bay, got lx=${rEvBay.action.lx}`);
-  assert.ok(rEvBay.action.r2 <= 0.34 + 1e-6 && rEvBay.action.l2 === 0, `garage entry inside evade_police_drive must control entry speed r2<=0.34 l2=0, got r2=${rEvBay.action.r2} l2=${rEvBay.action.l2}`);
+  assert.equal(rEvBay.action.tag, "pos:evade_police_drive", "while 1★ wanted, MUST stay in evade_police_drive and NEVER home into locked Pay 'n' Spray bay!");
+  assert.equal(rEvBay.action.l2, 0);
 
   // Backward compatibility check when obs.lane/traffic/route are all undefined
   const C = hostEv5.sandbox.globalThis.__FSM_DRIVING_CORE__;
@@ -11659,7 +11658,7 @@ test("Pit Stop 83 (v84-pit83 — 2/2 sell_car_menu Entry Protection): within 15s
   assert.ok(exitRes && exitRes.reason === "state_changed:menu" && exitRes.nearPayNSprayDest === true, `must exit immediately on first s1='menu' frame, got ${JSON.stringify(exitRes)}`);
 });
 
-test("Pit Stop 84 (v85-pit84 — 1/2 1★ Police Evasion Final Garage Bay Homing): evade_police_sf fires dedicated pos:final_garage_homing directly when destInMinimap && destDistNorm<=0.45 on zero-asphalt forecourt (0.65*destBearing + 0.35*openDoorwayDepthBias, r2=0.32..0.36, l2=0, 0 K6 masks)", () => {
+test("Pit Stop 84 -> Pit Stop 95 Override (1★ Police Evasion NEVER Homes Locked Pay 'n' Spray): evade_police_sf stays on pos:evade_police_drive even when destInMinimap && destDistNorm<=0.45 so Jason shakes 1★ cops FIRST before entering Pay 'n' Spray (0 K6 masks)", () => {
   const hostEvHom = createHost({ matcher: () => 0.0 });
   hostEvHom.start("evade_police_sf", { maxDurationSec: 5.0 });
   const rEvH = hostEvHom.tick(makeObs({
@@ -11672,9 +11671,8 @@ test("Pit Stop 84 (v85-pit84 — 1/2 1★ Police Evasion Final Garage Bay Homing
     route: { active: true, steer4: [0.35, 0.45, 0.50, 0.50], turnAheadDeg: 25, destInMinimap: true, destBearing: 0.50, destDistNorm: 0.38 },
   }));
   assert.equal(rEvH.flags.lastMaskedInputs.length, 0);
-  assert.equal(rEvH.action.tag, "pos:final_garage_homing");
-  assert.ok(rEvH.action.lx >= 0.42, `1★ evade_police_sf garage homing must steer into right doorway, got lx=${rEvH.action.lx}`);
-  assert.ok(rEvH.action.r2 >= 0.32 && rEvH.action.r2 <= 0.36 + 1e-6 && rEvH.action.l2 === 0, `expected smooth 1★ bay entry r2=0.32..0.36 l2=0, got r2=${rEvH.action.r2} l2=${rEvH.action.l2}`);
+  assert.equal(rEvH.action.tag, "pos:evade_police_drive", "1★ evade_police_sf MUST evade police FIRST (never final_garage_homing into locked door)!");
+  assert.equal(rEvH.action.l2, 0);
 });
 
 test("Pit Stop 84 (v85-pit84 — 2/2 Palm-Frond-Buried Car Foliage Escape): indoor_exit_corridor_walk with minimapDiff<0.5 for >=6.0s & minimapGpsConf>=0.15 fires 2.0s reverse pos:foliage_car_escape (l2=0.72, lx=0.35), then K6-clean △ pos:foliage_car_exit if still stalled 3.5s later!", () => {
@@ -12509,6 +12507,68 @@ test("Pit Stop 94 (v95-pit94 — 3/3 Top-Down Floor-Stare Horizon Recovery): on_
     if (step.action.tag === "pos:relevel_nadir_camera_up" && step.action.ry === -0.80) liveRelTicks++;
   }
   assert.ok(liveRelTicks >= 12, `exact live e94_end_frame overhead floor stare MUST trigger 1.2s ry=-0.80 pitch-up, got ${liveRelTicks}`);
+});
+
+test("Pit Stop 95 (v96-pit95 — 1/2 E95 c03 Police-Locked Pay 'n' Spray Toast Guard): '當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。' sets policeBlocked=true & FORCES rejected=false, explicitRejection=false, shopOpen=false so Jason NEVER dumps a sellable sedan!", () => {
+  const host = createHost();
+  const C = host.sandbox.__FSM_DRIVING_CORE__;
+  const polToast = C.detectPayNSprayShopOcr({
+    v3LiveOCRSample: ["當警方在附近或遭其追捕時，", "無法進入給點顏色噴漆店。"],
+  });
+  assert.equal(polToast.policeBlocked, true, "must detect policeBlocked=true on GTA VI police-lock toast!");
+  assert.equal(polToast.rejected, false, "police-lock toast MUST force rejected=false!");
+  assert.equal(polToast.explicitRejection, false, "police-lock toast MUST force explicitRejection=false!");
+  assert.equal(polToast.shopOpen, false, "police-lock toast mentioning '噴漆店' MUST NOT false-open shopOpen!");
+
+  // Genuine unsellable vehicle toast still sets rejected=true & policeBlocked=false:
+  const unsellToast = C.detectPayNSprayShopOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店無法替此", "載具提供服務。"],
+  });
+  assert.equal(unsellToast.policeBlocked, false);
+  assert.equal(unsellToast.rejected, true);
+  assert.equal(unsellToast.explicitRejection, true);
+
+  // Inside opt_a_toggle_shield, police-lock toast MUST NOT bail out with paynspray_vehicle_rejected!
+  const hOpt = createHost({ matcher: () => 0.0 });
+  hOpt.start("opt_a_toggle_shield", { durationSec: 1.5, causalVehicleLatch: true });
+  let optRes = null;
+  for (let i = 0; i < 18; i++) {
+    const step = hOpt.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, minimapDiff: 6.0,
+      v3LiveOCRSample: ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。"],
+    }));
+    if (step.done) { optRes = step.result; break; }
+  }
+  assert.equal(optRes && optRes.reason, "slice_complete", `police-lock toast MUST NOT abort sellable car! got ${JSON.stringify(optRes)}`);
+});
+
+test("Pit Stop 95 (v96-pit95 — 2/2 Shake 1★ FIRST -> Instant 0★ Final Garage Homing): while 1★ wanted at destDistNorm=0.04, evade_police_sf evades (zero final_garage_homing); the millisecond 0★ clears, opt_a_toggle_shield immediately fires pos:final_garage_homing!", () => {
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 3.0 });
+  const sWanted = hEv.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.30, motion: 6.0, minimapDiff: 7.0, minimapGpsConf: 0.70,
+    upperHoodLCR: [0.75, 0.80, 0.78],
+    corridorDepth9: [0.70, 0.75, 0.80, 0.82, 0.85, 0.82, 0.78, 0.72, 0.65],
+    corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.85, 0.8, 0.7, 0.6, 0.5],
+    route: { active: true, steer4: [0.1, 0.1, 0.1, 0.1], destInMinimap: true, destBearing: -0.40, destDistNorm: 0.04 },
+  }));
+  assert.equal(sWanted.flags.lastMaskedInputs.length, 0);
+  assert.notEqual(sWanted.action.tag, "pos:final_garage_homing", "1★ wanted MUST NOT home into locked Pay 'n' Spray!");
+
+  // 0★ cleared -> opt_a_toggle_shield immediately enters pos:final_garage_homing!
+  const hClear = createHost({ matcher: () => 0.0 });
+  hClear.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+  const sClear = hClear.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle"], isWanted: false, wantedLevel: 0,
+    engineRunning: true, egoSpeed: 0.20, motion: 4.0, minimapDiff: 5.0, minimapGpsConf: 0.70,
+    upperHoodLCR: [0.75, 0.80, 0.78],
+    corridorDepth9: [0.50, 0.60, 0.85, 0.90, 0.85, 0.60, 0.50, 0.45, 0.40],
+    corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    route: { active: true, steer4: [-0.4, -0.4, -0.4, -0.4], destInMinimap: true, destBearing: -0.45, destDistNorm: 0.35 },
+  }));
+  assert.equal(sClear.flags.lastMaskedInputs.length, 0);
+  assert.equal(sClear.action.tag, "pos:final_garage_homing", "once 0★ clears, opt_a_toggle_shield MUST immediately home straight into the open garage bay!");
 });
 
 // ---------------------------------------------------------------------------

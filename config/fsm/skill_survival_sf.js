@@ -1082,32 +1082,12 @@
           }
         }
 
-        // Pit Stop 84 (#837) + Pit Stop 87 (#850 Stage-5.5.2 Real-Minimap Calibration!):
-        // 1) Active `pos:final_garage_homing` inside `evade_police_drive` widened to `destDistNorm <= 0.62` (65ft=0.475, 36ft=0.491!).
-        // 2) Early Approach Slowdown (`destDistNorm <= 0.90`): cap `r2 <= 0.36` (or brake `l2=0.30` at `mm >= 10.5`) from `193ft -> 123ft`!
-        const routeEvHom = (obs.route && typeof obs.route === "object") ? obs.route : null;
-        const liveDestEvH = Boolean(routeEvHom && routeEvHom.destInMinimap === true);
-        const liveDistEvH = (routeEvHom && Number.isFinite(Number(routeEvHom.destDistNorm)))
-          ? Number(routeEvHom.destDistNorm)
-          : 1.0;
-        const evadeFinalGarageHoming = Boolean(
-          tag === "pos:evade_police_drive" &&
-          liveDestEvH &&
-          liveDistEvH <= 0.62 &&
-          uC >= 0.22 && D[4] >= 0.22 &&
-          C && typeof C.computeFinalGarageHomingAction === "function"
-        );
-        if (evadeFinalGarageHoming) {
-          const homEv = C.computeFinalGarageHomingAction(obs, {
-            maxSteer: p.maxSteer,
-            egoSpeed: egoSpeed,
-            hasEgoField: hasEgoFieldEv,
-          });
-          lx = homEv.lx;
-          r2 = homEv.r2;
-          l2 = homEv.l2;
-          tag = "pos:final_garage_homing";
-        } else if (tag === "pos:evade_police_drive" && C && typeof C.hasStage5Chassis === "function" && C.hasStage5Chassis(obs) && typeof C.applyStage5DrivingChassis === "function") {
+        // Pit Stop 95 (#886 E95 c02/c03 `「當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。」`!):
+        // GTA VI LOCKS Pay 'n' Spray doors during `1★+` police chase/nearby!
+        // DO NOT run `pos:final_garage_homing` or slow down into a locked garage bay while `evade_police_drive` is active!
+        // Keep escaping cleanly on open roads to shake `1★` FIRST; the millisecond `0★` clears,
+        // `opt_a_toggle_shield` + `pos:final_garage_homing` turns straight into the wide-open garage bay!
+        if (tag === "pos:evade_police_drive" && C && typeof C.hasStage5Chassis === "function" && C.hasStage5Chassis(obs) && typeof C.applyStage5DrivingChassis === "function") {
           const s5Ev = C.applyStage5DrivingChassis(obs, { lx: lx, r2: r2, l2: l2 }, {
             mode: "evade",
             maxSteer: p.maxSteer,
@@ -1122,14 +1102,6 @@
           lx = s5Ev.lx;
           r2 = s5Ev.r2;
           l2 = s5Ev.l2;
-          if (liveDestEvH && liveDistEvH <= 0.90) {
-            if (hasMmEvPre && mmEvPre >= 10.5 && C && typeof C.canBrakeForward === "function" && C.canBrakeForward(obs)) {
-              r2 = 0.0;
-              l2 = Math.max(l2, 0.30);
-            } else {
-              r2 = Math.min(r2, 0.36);
-            }
-          }
         }
 
         // Pit Stop 86 (#846 E86 c04 t=31..35s `123 ft -> 36 ft` past open Delgado & Sons Pay 'n' Spray bay!):
