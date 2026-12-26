@@ -1989,12 +1989,18 @@ public final class NativePS5StudioModel: ObservableObject {
                     if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= 0.60, let pbForOCR = pbNow {
                         v3EventOCRInFlight = true
                         v3EventOCRLastStartTs = nowTs
-                        // Stage-5.6.1: GTA VI pause map often classifies as s1 == .menu while left legend is open -> trigger map-card OCR whenever set_paynspray_waypoint / navigate_menu_atlas / .map is active!
+                        // Stage-5.6.1 / 5.6.4b: GTA VI pause map often classifies as s1 == .menu while left legend is open -> trigger map-card OCR whenever set_paynspray_waypoint / navigate_menu_atlas / .map is active!
+                        // Stage-5.6.4b: Always include bottom-left shop row desc (`出售載具賺錢`/`可出售`/`更換車牌`) & bottom-right payout toast (`已元交您 $2,230`) when menu/map/near-PayNSpray/shop-skill!
                         let scanMapCardNow = isMapForOCR || activeStackForOCR.contains("set_paynspray_waypoint") || activeStackForOCR.contains("navigate_menu_atlas")
+                        let scanShopPayoutNow = isMenuForOCR || isMapForOCR || nearDestOCRWindow || isShopOrMapSkillNow
                         Task { @MainActor [weak self] in
                             let t0 = CFAbsoluteTimeGetCurrent()
                             let lines = await Task.detached(priority: .utility) {
-                                Self.runV3EventGatedROIOCR(pixelBuffer: pbForOCR, includeMapCard: scanMapCardNow)
+                                Self.runV3EventGatedROIOCR(
+                                    pixelBuffer: pbForOCR,
+                                    includeMapCard: scanMapCardNow,
+                                    includeShopAndPayout: scanShopPayoutNow
+                                )
                             }.value
                             let ocrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                             guard let self else { return }
@@ -2012,15 +2018,15 @@ public final class NativePS5StudioModel: ObservableObject {
                                     self.v3LiveOCRLines = []
                                 }
                             }
-                            self.computeProfiler.record(lane: "CPU", task: "V3 EventROI OCR", durationMs: max(0.5, ocrMs))
+                            self.computeProfiler.record(lane: "GPU", task: "V3 EventROI OCR", durationMs: max(0.5, ocrMs))
                         }
                     } else if !v3ContinuousOCREnabled && !v3EventOCRCachedLines.isEmpty && nowTs > v3EventOCRCacheExpiresAtTs {
                         v3EventOCRCachedLines = []
                         v3LiveOCRLines = []
                     }
                     let ocrSampleForObs: [String] = v3ContinuousOCREnabled
-                        ? Array(v3LiveOCRLines.prefix(14))
-                        : (nowTs <= v3EventOCRCacheExpiresAtTs ? Array(v3EventOCRCachedLines.prefix(14)) : [])
+                        ? Array(v3LiveOCRLines.prefix(20))
+                        : (nowTs <= v3EventOCRCacheExpiresAtTs ? Array(v3EventOCRCachedLines.prefix(20)) : [])
                     let obs = MinimalObs(
                         s1: cachedOut.s1.state.rawValue,
                         motion: cachedOut.s1.motionEma,
@@ -2638,7 +2644,7 @@ public final class NativePS5StudioModel: ObservableObject {
             traffic: out.s1.traffic,
             route: out.s1.route,
             minimapGeo: out.s1.minimapGeo,
-            v3LiveOCRSample: Array(v3LiveOCRLines.prefix(12))
+            v3LiveOCRSample: Array(v3LiveOCRLines.prefix(20))
         )
     }
 
@@ -2920,18 +2926,25 @@ public final class NativePS5StudioModel: ObservableObject {
         return (lines, classifyV3OCRQTEType(from: lines))
     }
 
-    /// Stage-5.6 / 5.6.1 Event-Gated ROI-only CPU Vision OCR (`0%` Metal GPU, `0%` idle CPU during open cruising).
-    /// Scans ONLY:
+    /// Stage-5.6 / 5.6.1 / 5.6.4b Event-Gated ROI-only GPU/ANE-Offloaded Vision OCR (`usesCPUOnly = false`, `0%` idle CPU during open cruising).
+    /// Scans ONLY targeted ROIs (Vision bottom-up normalized coordinates):
     ///   1) Optional right-center Pay 'n' Spray map card FIRST when `includeMapCard == true`
-    ///      (`screen x:[0.49..0.94], y_top:[0.28..0.75]` -> Vision `y:[0.25..0.72]`, calibrated on real `map_pns_desc.jpg` / `day_pns_waypoint_map.jpg` so `給點顏色噴漆店`, `出售價值`, `註冊費` are NEVER clipped or truncated!)
-    ///   2) Top-left help toast + left Pay 'n' Spray shop menu column (`screen x:[0.00..0.44], y_top:[0.00..0.65]` -> Vision `y:[0.35..1.00]`).
-    public nonisolated static func runV3EventGatedROIOCR(pixelBuffer: CVPixelBuffer?, includeMapCard: Bool = false) -> [String] {
+    ///      (`x:[0.49..0.94], y:[0.25..0.72]` -> `給點顏色噴漆店`, `出售價值`, `註冊費`)
+    ///   2) Top-left help toast + left Pay 'n' Spray shop menu column (`x:[0.00..0.44], y:[0.35..1.00]`)
+    ///   3) Optional bottom-left shop row description (`x:[0.00..0.38], y:[0.01..0.25]` -> `出售載具賺錢`, `可出售`, `更換車牌...`, `修復引擎...`)
+    ///      + bottom-right payout toast (`x:[0.74..0.99], y:[0.01..0.17]` -> `給點顏色噴漆店`, `已元交您 $2,230`) when `includeShopAndPayout == true`.
+    public nonisolated static func runV3EventGatedROIOCR(
+        pixelBuffer: CVPixelBuffer?,
+        includeMapCard: Bool = false,
+        includeShopAndPayout: Bool = true
+    ) -> [String] {
         guard let pb = pixelBuffer else { return [] }
         let makeReq: (CGRect) -> VNRecognizeTextRequest = { roi in
             let req = VNRecognizeTextRequest()
             // CRITICAL: macOS Vision .fast only supports Latin scripts; Traditional Chinese (zh-Hant) requires .accurate!
+            // Stage-5.6.4b: Offload event-gated ROI OCR onto idle Apple Silicon GPU/ANE (`usesCPUOnly = false`)!
             req.recognitionLevel = .accurate
-            req.usesCPUOnly = true
+            req.usesCPUOnly = false
             req.recognitionLanguages = ["zh-Hant", "en-US"]
             req.usesLanguageCorrection = false
             req.regionOfInterest = roi
@@ -2943,6 +2956,12 @@ public final class NativePS5StudioModel: ObservableObject {
             reqs.append(makeReq(CGRect(x: 0.49, y: 0.25, width: 0.45, height: 0.47)))
         }
         reqs.append(makeReq(CGRect(x: 0.00, y: 0.35, width: 0.44, height: 0.65)))
+        if includeShopAndPayout {
+            // Stage-5.6.4b: Bottom-left shop row description (`出售載具賺錢` / `可出售` / `更換車牌...`)
+            reqs.append(makeReq(CGRect(x: 0.00, y: 0.01, width: 0.38, height: 0.24)))
+            // Stage-5.6.4b: Bottom-right Pay 'n' Spray payout toast (`給點顏色噴漆店` / `已元交您 $2,230`)
+            reqs.append(makeReq(CGRect(x: 0.74, y: 0.01, width: 0.25, height: 0.16)))
+        }
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, options: [:])
         try? handler.perform(reqs)
         var out: [String] = []
@@ -2953,7 +2972,7 @@ public final class NativePS5StudioModel: ObservableObject {
                    !s.isEmpty, !seen.contains(s) {
                     seen.insert(s)
                     out.append(s)
-                    if out.count >= 16 { return out }
+                    if out.count >= 24 { return out }
                 }
             }
         }

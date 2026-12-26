@@ -217,7 +217,7 @@ public struct V3ClipFrameTelemetry: Sendable {
         self.traffic = traffic
         self.route = route
         self.minimapGeo = minimapGeo
-        self.v3LiveOCRSample = Array(v3LiveOCRSample.prefix(12))
+        self.v3LiveOCRSample = Array(v3LiveOCRSample.prefix(20))
     }
 
     public func toDictionary() -> [String: Any] {
@@ -263,7 +263,7 @@ public struct V3ClipFrameTelemetry: Sendable {
             "traffic": traffic.toDictionary(),
             "route": route.toDictionary(),
             "minimapGeo": minimapGeo.toDictionary(),
-            "v3LiveOCRSample": Array(v3LiveOCRSample.prefix(12)),
+            "v3LiveOCRSample": Array(v3LiveOCRSample.prefix(20)),
             "fsmActive": fsmActive,
             "fsmDryRun": fsmDryRun,
             "fsmTag": fsmTag,

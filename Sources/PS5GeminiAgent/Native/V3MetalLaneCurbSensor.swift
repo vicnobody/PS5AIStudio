@@ -466,6 +466,8 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
     public let destBearing: Double
     /// Normalized distance from player arrow to destination in `[0, 1]` (`< 0.35` = garage entry zone; `1.0` when absent).
     public let destDistNorm: Double
+    /// Stage-5.6.4b: True when the detected Pay 'n' Spray `[spray]` icon carries the white top-right cooldown clock badge (`🕒`, branch temporarily cannot buy cars).
+    public let destOnCooldown: Bool
     /// Stage-5.6.1: True when the player's own registered personal vehicle icon (`🚗` / cyan-green car glyph) is visible on the minimap.
     public let personalCarVisible: Bool
     /// Stage-5.6.1: Normalized distance from player arrow to the personal vehicle icon in `[0, 1]` (`1.0` when absent).
@@ -480,6 +482,7 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
         destInMinimap: Bool = false,
         destBearing: Double = 0.0,
         destDistNorm: Double = 1.0,
+        destOnCooldown: Bool = false,
         personalCarVisible: Bool = false,
         personalCarDistNorm: Double = 1.0,
         personalCarBearing: Double = 0.0
@@ -492,13 +495,14 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
         self.destInMinimap = destInMinimap
         self.destBearing = destBearing.isFinite ? max(-1.0, min(1.0, destBearing)) : 0.0
         self.destDistNorm = destDistNorm.isFinite ? max(0.0, min(1.0, destDistNorm)) : 1.0
+        self.destOnCooldown = destOnCooldown
         self.personalCarVisible = personalCarVisible
         self.personalCarDistNorm = personalCarDistNorm.isFinite ? max(0.0, min(1.0, personalCarDistNorm)) : 1.0
         self.personalCarBearing = personalCarBearing.isFinite ? max(-1.0, min(1.0, personalCarBearing)) : 0.0
     }
 
     private enum CodingKeys: String, CodingKey {
-        case active, steer4, turnAheadDeg, destInMinimap, destBearing, destDistNorm
+        case active, steer4, turnAheadDeg, destInMinimap, destBearing, destDistNorm, destOnCooldown
         case personalCarVisible, personalCarDistNorm, personalCarBearing
     }
 
@@ -511,6 +515,7 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
             destInMinimap: try c.decodeIfPresent(Bool.self, forKey: .destInMinimap) ?? false,
             destBearing: try c.decodeIfPresent(Double.self, forKey: .destBearing) ?? 0.0,
             destDistNorm: try c.decodeIfPresent(Double.self, forKey: .destDistNorm) ?? 1.0,
+            destOnCooldown: try c.decodeIfPresent(Bool.self, forKey: .destOnCooldown) ?? false,
             personalCarVisible: try c.decodeIfPresent(Bool.self, forKey: .personalCarVisible) ?? false,
             personalCarDistNorm: try c.decodeIfPresent(Double.self, forKey: .personalCarDistNorm) ?? 1.0,
             personalCarBearing: try c.decodeIfPresent(Double.self, forKey: .personalCarBearing) ?? 0.0
@@ -527,6 +532,7 @@ public struct V3RouteSnapshot: Codable, Equatable, Sendable {
             "destInMinimap": destInMinimap,
             "destBearing": (destBearing * 1000.0).rounded() / 1000.0,
             "destDistNorm": (destDistNorm * 1000.0).rounded() / 1000.0,
+            "destOnCooldown": destOnCooldown,
             "personalCarVisible": personalCarVisible,
             "personalCarDistNorm": (personalCarDistNorm * 1000.0).rounded() / 1000.0,
             "personalCarBearing": (personalCarBearing * 1000.0).rounded() / 1000.0

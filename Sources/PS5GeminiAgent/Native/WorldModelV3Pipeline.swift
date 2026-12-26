@@ -5989,6 +5989,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         var destInMinimap = false
         var destBearing = 0.0
         var destDistNorm = 1.0
+        var destBadgeCenter: (Double, Double)? = nil
 
         let refArrowAll = arrowDetected ? arrowHeadingDeg : 0.0
         let fwdSpanAll = max(24.0, Double(h) * 0.161)
@@ -6139,6 +6140,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     let bdy = bcy - discCY
                     let bDist = sqrt(bdx * bdx + bdy * bdy)
                     destInMinimap = true
+                    destBadgeCenter = (bcx, bcy)
                     if bDist >= onTopBadgeDist {
                         let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
                         let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
@@ -6226,6 +6228,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                     // Stage-5.5.1: Reject outer-rim pinned badges (bDist > 0.78 * fwdSpanAll) so 0.25+ mi icons never spoof arrival!
                     if bDist <= fwdSpanAll * 0.78 {
                         destInMinimap = true
+                        destBadgeCenter = (bcx, bcy)
                         if bDist >= onTopBadgeDist {
                             let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
                             let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
@@ -7038,8 +7041,34 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                         let ulP = sprayBoxMean(iPeach, rx + (bw * 13) / 100, ry + (bh * 10) / 100, rx + (bw * 50) / 100, ry + (bh * 47) / 100)
                         if ulP < 0.45 { continue }
                         // Upper-right black spray cone (`x: 47..87%, y: 17..47%`)
+                        // Stage-5.6.4b: When a white cooldown clock badge (`🕒`) sits on the top-right corner, it can
+                        // partially occlude the spray cone (`urD` drops into `0.28..0.44`); allow it only if white clock
+                        // pixels are present in the top-right corner!
                         let urD = sprayBoxMean(iDark, rx + (bw * 47) / 100, ry + (bh * 17) / 100, rx + (bw * 87) / 100, ry + (bh * 47) / 100)
-                        if urD < 0.45 { continue }
+                        if urD < 0.28 { continue }
+                        if urD < 0.45 {
+                            let ckX0 = max(0, sX0 + rx + (bw * 50) / 100)
+                            let ckX1 = min(w, sX0 + rx + (bw * 118) / 100)
+                            let ckY0 = max(0, sY0 + ry - (bh * 18) / 100)
+                            let ckY1 = min(h, sY0 + ry + (bh * 48) / 100)
+                            var wCk = 0, tCk = 0
+                            if ckX1 > ckX0 && ckY1 > ckY0 {
+                                var qy = ckY0
+                                while qy < ckY1 {
+                                    var qx = ckX0
+                                    while qx < ckX1 {
+                                        let (cr, cg, cb) = sampleRGB(qx, qy)
+                                        let cl = (cr + cg + cb) / 3
+                                        let cch = max(cr, max(cg, cb)) - min(cr, min(cg, cb))
+                                        tCk += 1
+                                        if cl >= 215 && cch <= 18 { wCk += 1 }
+                                        qx += 2
+                                    }
+                                    qy += 2
+                                }
+                            }
+                            if tCk == 0 || Double(wCk) / Double(tCk) < 0.105 { continue }
+                        }
 
                         var sc = 0.0
                         if dist2 >= sepDist2 {
@@ -7065,6 +7094,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
                 if bestScore >= 2.40 {
                     destInMinimap = true
                     destFromPostArrivalUnringed = true
+                    destBadgeCenter = (bestCX, bestCY)
                     let bdx = bestCX - discCX
                     let bdy = bestCY - discCY
                     let bDist = sqrt(bdx * bdx + bdy * bdy)
@@ -7081,6 +7111,61 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
+        // --- 4D. Stage-5.6.4b: Pay 'n' Spray Cooldown Clock Badge (`🕒`) Detector (`< 0.005 ms` CPU) ---
+        // When a Pay 'n' Spray branch is on cooldown, GTA VI overlays a bright white circular clock disc
+        // (`lum >= 215, chroma <= 18`) with dark clock hands & border (`lum <= 85`) on the top-right corner
+        // of the `[spray]` badge. Exclude player arrow disc pixels so driving over an open `[spray]` never spoofs cooldown!
+        var destOnCooldown = false
+        if destInMinimap, let (bcx, bcy) = destBadgeCenter {
+            let scaleX = Double(w) / 1280.0
+            let scaleY = Double(h) / 720.0
+            let bw = max(12.0, 30.0 * scaleX)
+            let bh = max(12.0, 30.0 * scaleY)
+            let ckX0 = max(0, Int(bcx.rounded()))
+            let ckX1 = min(w, Int((bcx + bw * 0.68).rounded()))
+            let ckY0 = max(0, Int((bcy - bh * 0.68).rounded()))
+            let ckY1 = min(h, Int((bcy - bh * 0.02).rounded()))
+            if ckX1 > ckX0 + 4 && ckY1 > ckY0 + 4 {
+                let arrowExclR = max(10.0, 12.0 * min(scaleX, scaleY))
+                let arrowExclR2 = arrowExclR * arrowExclR
+                let clockCX = bcx + bw * 0.34
+                let clockCY = bcy - bh * 0.34
+                let innerR2 = (bw * 0.18) * (bw * 0.18)
+                var tot = 0
+                var whiteCnt = 0
+                var darkCnt = 0
+                var innerDarkCnt = 0
+                for py in ckY0..<ckY1 {
+                    let ady = Double(py) - discCY
+                    let cdy = Double(py) - clockCY
+                    for px in ckX0..<ckX1 {
+                        let adx = Double(px) - discCX
+                        if (adx * adx + ady * ady) <= arrowExclR2 { continue }
+                        let (r, g, b) = sampleRGB(px, py)
+                        let lum = (r + g + b) / 3
+                        let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                        tot += 1
+                        if lum >= 215 && chroma <= 18 {
+                            whiteCnt += 1
+                        } else if lum <= 85 {
+                            darkCnt += 1
+                            let cdx = Double(px) - clockCX
+                            if (cdx * cdx + cdy * cdy) <= innerR2 {
+                                innerDarkCnt += 1
+                            }
+                        }
+                    }
+                }
+                if tot >= 40 {
+                    let wFrac = Double(whiteCnt) / Double(tot)
+                    let dFrac = Double(darkCnt) / Double(tot)
+                    if wFrac >= 0.105 && dFrac >= 0.16 && innerDarkCnt >= 3 {
+                        destOnCooldown = true
+                    }
+                }
+            }
+        }
+
         let routeSnap = V3RouteSnapshot(
             active: gpsDetected,
             steer4: routeSteer4,
@@ -7088,6 +7173,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             destInMinimap: destInMinimap,
             destBearing: destBearing,
             destDistNorm: destDistNorm,
+            destOnCooldown: destOnCooldown,
             personalCarVisible: personalCarVisible,
             personalCarDistNorm: personalCarDistNorm,
             personalCarBearing: personalCarBearing

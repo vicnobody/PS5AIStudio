@@ -2906,6 +2906,120 @@ final class CorridorFusionSensorTests: XCTestCase {
             }
         }
     }
+
+    func testStage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout() throws {
+        // 1) Synthetic ringed `[spray]` open vs cooldown `[spray]+🕒` (720p minimap)
+        let w = 1280, h = 720
+        func makeRingedSprayBuffer(withClock: Bool) throws -> CVPixelBuffer {
+            let pb = try makeBGRAPixelBuffer(width: w, height: h)
+            paintBGRARect(pb, x0: 20, y0: 540, x1: 300, y1: 710, r: 152, g: 152, b: 156)
+            // Player north arrow at (160, 668)
+            paintBGRARect(pb, x0: 150, y0: 658, x1: 171, y1: 679, r: 16, g: 16, b: 18)
+            paintBGRARect(pb, x0: 158, y0: 660, x1: 163, y1: 672, r: 242, g: 242, b: 245)
+            // Centered `[spray]` badge at (160, 595) + 4 cardinal Mint-Cyan targeting arcs (r=18..20)
+            let sx = 160, sy = 595
+            paintBGRARect(pb, x0: sx - 13, y0: sy - 13, x1: sx + 13, y1: sy + 13, r: 28, g: 24, b: 26)
+            paintBGRARect(pb, x0: sx - 11, y0: sy - 11, x1: sx + 11, y1: sy + 11, r: 230, g: 204, b: 208)
+            // Dark spray-can body + nozzle
+            paintBGRARect(pb, x0: sx - 9, y0: sy, x1: sx - 1, y1: sy + 10, r: 24, g: 20, b: 22)
+            paintBGRARect(pb, x0: sx + 1, y0: sy - 8, x1: sx + 9, y1: sy - 2, r: 24, g: 20, b: 22)
+            // 4 Mint-Cyan arcs (N/S/W/E)
+            paintBGRARect(pb, x0: sx - 5, y0: sy - 21, x1: sx + 6, y1: sy - 17, r: 58, g: 232, b: 188)
+            paintBGRARect(pb, x0: sx - 5, y0: sy + 18, x1: sx + 6, y1: sy + 22, r: 58, g: 232, b: 188)
+            paintBGRARect(pb, x0: sx - 21, y0: sy - 5, x1: sx - 17, y1: sy + 6, r: 58, g: 232, b: 188)
+            paintBGRARect(pb, x0: sx + 18, y0: sy - 5, x1: sx + 22, y1: sy + 6, r: 58, g: 232, b: 188)
+            if withClock {
+                // Bright white circular cooldown clock badge + dark border + L-shaped clock hands at top-right corner
+                let ccx = sx + 10, ccy = sy - 10
+                paintBGRARect(pb, x0: ccx - 8, y0: ccy - 8, x1: ccx + 9, y1: ccy + 9, r: 22, g: 22, b: 26)
+                paintBGRARect(pb, x0: ccx - 6, y0: ccy - 6, x1: ccx + 7, y1: ccy + 7, r: 244, g: 244, b: 246)
+                // Clock hands (12 o'clock + 3 o'clock)
+                paintBGRARect(pb, x0: ccx - 1, y0: ccy - 4, x1: ccx + 1, y1: ccy + 1, r: 20, g: 20, b: 24)
+                paintBGRARect(pb, x0: ccx - 1, y0: ccy - 1, x1: ccx + 4, y1: ccy + 1, r: 20, g: 20, b: 24)
+            }
+            return pb
+        }
+        let openNav = WorldModelV3Pipeline.scanMinimapNavigation(try makeRingedSprayBuffer(withClock: false))
+        XCTAssertTrue(openNav.route.destInMinimap, "Synthetic open ringed [spray] must set destInMinimap=true")
+        XCTAssertFalse(openNav.route.destOnCooldown, "Synthetic open ringed [spray] must set destOnCooldown=false")
+
+        let coolNav = WorldModelV3Pipeline.scanMinimapNavigation(try makeRingedSprayBuffer(withClock: true))
+        XCTAssertTrue(coolNav.route.destInMinimap, "Synthetic cooldown ringed [spray]+🕒 must set destInMinimap=true")
+        XCTAssertTrue(coolNav.route.destOnCooldown, "Synthetic cooldown ringed [spray]+🕒 must set destOnCooldown=true")
+
+        // 2) Real 720p GTA VI frames: Open [spray] (0% FP) vs Real Cooldown [spray]+🕒 (`e110_check_56s.jpg`)
+        for openPath in ["/tmp/e86_pns_28s.png", "/tmp/e86_pns_32s.png", "/tmp/e86_pns_36s.png", "/tmp/e98_openbay_24s.png", "/tmp/e98_openbay_28s.png", "/tmp/e98_openbay_32s.png", "/tmp/e98_openbay_36s.png"] {
+            if let realPB = loadPNGAsBGRAPixelBuffer(path: openPath) {
+                let nav = WorldModelV3Pipeline.scanMinimapNavigation(realPB, allowPostArrivalUnringedPayNSpray: true)
+                print("[Stage5.6.4b Real OpenSpray] \(URL(fileURLWithPath: openPath).lastPathComponent): dest=\(nav.route.destInMinimap) cooldown=\(nav.route.destOnCooldown)")
+                XCTAssertTrue(nav.route.destInMinimap, "Real open [spray] \(openPath) must keep destInMinimap=true")
+                XCTAssertFalse(nav.route.destOnCooldown, "Real open [spray] \(openPath) must have destOnCooldown=false")
+            }
+        }
+        if let coolPB = loadPNGAsBGRAPixelBuffer(path: "/tmp/e110_check_56s.jpg") {
+            let nav = WorldModelV3Pipeline.scanMinimapNavigation(coolPB, allowPostArrivalUnringedPayNSpray: true)
+            print("[Stage5.6.4b Real CooldownSpray] e110_check_56s.jpg: dest=\(nav.route.destInMinimap) cooldown=\(nav.route.destOnCooldown)")
+            XCTAssertTrue(nav.route.destInMinimap, "Real E110 post-sell [spray]+🕒 must lock destInMinimap=true")
+            XCTAssertTrue(nav.route.destOnCooldown, "Real E110 post-sell [spray]+🕒 must detect destOnCooldown=true")
+        }
+
+        // 3) MinimalObs -> JS ctx.obs.route.destOnCooldown + V3ClipFrameTelemetry + /help/fsm?format=json
+        let guardsJS = """
+        function applyStaticGuards(obs, act) { return { action: act, flags: {} }; }
+        """
+        let probeJS = """
+        registerSkill("probe_stage564b_cooldown", function*(ctx, cfg) {
+          while (true) {
+            const r = ctx.obs.route || {};
+            yield { lx: r.destOnCooldown ? 0.9 : 0.0, tag: r.destOnCooldown ? "cooldown_yes" : "cooldown_no" };
+          }
+        });
+        """
+        let host = V3MinimalFSMHost(staticGuardsSource: guardsJS, matcher: DummyMatcher())
+        try host.hotReload(taskScripts: [probeJS], entrySkill: "probe_stage564b_cooldown").get()
+        let coolRoute = V3RouteSnapshot(active: true, destInMinimap: true, destBearing: 0.1, destDistNorm: 0.2, destOnCooldown: true)
+        let obs = MinimalObs(s1: "in_vehicle", motion: 2.0, zDelta: 0.05, dt: 1.0 / 60.0, engineRunning: true, route: coolRoute, mlAct: MinimalAction(), rawFrame: nil)
+        let stepRes = host.step(obs: obs)
+        XCTAssertEqual(stepRes.action.tag, "cooldown_yes")
+        XCTAssertEqual(stepRes.action.lx, 0.9, accuracy: 1e-4)
+
+        let tel = V3ClipFrameTelemetry(
+            s1State: "in_vehicle", motionEma: 2.0, upperHoodLCR: [0.8, 0.8, 0.8], rawFrameDiff: 2.0,
+            actConf: 0.9, rawActConf: 0.98, oodConf: 0.95, rawNeuralRiskProb: 0.05,
+            fsmActive: true, fsmDryRun: false, fsmTag: "cooldown_yes", fsmAction: nil,
+            mlAct: V3ClipActionSnapshot(), appliedAction: V3ClipActionSnapshot(), divergenceDetected: false,
+            route: coolRoute
+        )
+        let telDict = tel.toDictionary()
+        let routeDict = try XCTUnwrap(telDict["route"] as? [String: Any])
+        XCTAssertEqual(routeDict["destOnCooldown"] as? Bool, true)
+
+        let helpDict = WebControllerHelpDocs.fsmJSON(port: 8766)
+        let obsSchema = helpDict["obsSchema"] as? [String: String]
+        XCTAssertTrue((obsSchema?["route"] ?? "").contains("destOnCooldown"))
+        XCTAssertTrue((obsSchema?["v3LiveOCRSample"] ?? "").contains("出售載具賺錢"))
+        XCTAssertTrue((obsSchema?["v3LiveOCRSample"] ?? "").contains("已元交您"))
+
+        // 4) Real GPU/ANE Event-Gated ROI OCR (`usesCPUOnly=false`) on Pay 'n' Spray shop row3 & $2,230 payout toast!
+        if let shopPB = loadPNGAsBGRAPixelBuffer(path: "/tmp/atlas_row3_sell.jpg") {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let lines = NativePS5StudioModel.runV3EventGatedROIOCR(pixelBuffer: shopPB, includeMapCard: false, includeShopAndPayout: true)
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let joined = lines.joined(separator: " | ")
+            print("[Stage5.6.4b GPU ROI OCR ShopRow3] \(String(format: "%.1f", ms))ms (\(lines.count) lines): \(joined)")
+            XCTAssertTrue(joined.contains("給點顏色噴漆店") || joined.contains("服務"), "Shop ROI must read shop header/tabs, got: \(joined)")
+            XCTAssertTrue(joined.contains("出售載具賺錢") || joined.contains("可出售"), "Bottom-left shop description ROI must read 出售載具賺錢 / 可出售, got: \(joined)")
+        }
+        if let payoutPB = loadPNGAsBGRAPixelBuffer(path: "/tmp/e110_check_42s.jpg") {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let lines = NativePS5StudioModel.runV3EventGatedROIOCR(pixelBuffer: payoutPB, includeMapCard: false, includeShopAndPayout: true)
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let joined = lines.joined(separator: " | ")
+            print("[Stage5.6.4b GPU ROI OCR PayoutToast] \(String(format: "%.1f", ms))ms (\(lines.count) lines): \(joined)")
+            XCTAssertTrue(joined.contains("給點顏色噴漆店"), "Bottom-right payout ROI must read 給點顏色噴漆店, got: \(joined)")
+            XCTAssertTrue(joined.contains("2,230") || joined.contains("已元交您") || joined.contains("已轉交您"), "Bottom-right payout ROI must read payout amount/toast, got: \(joined)")
+        }
+    }
 }
 
 #if !canImport(XCTest)
@@ -3054,6 +3168,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP() throws {
         try CorridorFusionSensorTests().testStage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP()
     }
+
+    @Test func stage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout() throws {
+        try CorridorFusionSensorTests().testStage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -3166,6 +3284,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP", {
             try CorridorFusionSensorTests().testStage564MinimapGeoRedWantedOverlayWaterUnmixingAndDryStreetZeroFP()
+        }),
+        ("CorridorFusionSensorTests.testStage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout", {
+            try CorridorFusionSensorTests().testStage564bPayNSprayCooldownClockBadgeAndGPUEventROIOcrShopDescPayout()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
