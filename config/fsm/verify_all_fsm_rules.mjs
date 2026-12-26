@@ -12953,6 +12953,76 @@ test("Pit Stop 101 (v102-pit101 — 2/2 E101 c07/c08 Fast Open-Ocean Yacht Aband
   assert.equal(resYacht && resYacht.reason, "boat_minimap_abandoned");
 });
 
+test("Pit Stop 104 (v103-pit104 — 1/2 E104 c06-c07 Under-Bridge Overhead-Road Swim Trap): (a) '潛水'/'上浮' OCR immediately overrides overhead-bridge minimap (waterSum=0, roadAhead=0.65), (b) waterFrac>=0.22 sustained >=1.5s while s1='on_foot' triggers swim_to_shore_sf, (c) swim_to_shore_sf steers out from under bridge pillar via pos:swim_to_shore_under_bridge (0 K6 masks) instead of falsely exiting reached_shore!", () => {
+  const hostBr = createHost({ matcher: () => 0.0 });
+  const S = hostBr.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  const bridgeMinimap = { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.65, landBearing: 0.0, landConf: 0.90 };
+
+  // (a) OCR `潛水 R1` under bridge overrides `isDryLandMinimapVeto` & fires `isInWaterNow=true` immediately!
+  const ocrBridgeObs = makeObs({
+    dt: 0.10, s1: "on_foot", waterFrac: 0.05, roadFrac: 0.0, minimapGpsConf: 0.0,
+    v3LiveOCRSample: ["潛水 R1"],
+    minimapGeo: bridgeMinimap,
+  });
+  assert.equal(S.isDryLandMinimapVeto(ocrBridgeObs), false, "潛水 OCR MUST override isDryLandMinimapVeto!");
+  assert.equal(S.isInWaterNow(ocrBridgeObs, { cv: { match: () => 0.0 }, stepCount: 1 }), true, "潛水 OCR MUST immediately trigger isInWaterNow even under overhead road bridge!");
+
+  // (b) SemSeg `waterFrac=0.28 >= 0.22` sustained >= 1.5s while `s1='on_foot'` under bridge triggers `isInWaterNow=true`!
+  const hostWf = createHost({ matcher: () => 0.0 });
+  const S2 = hostWf.sandbox.globalThis.__FSM_SURVIVAL_SF__;
+  let wfTriggeredAt = -1;
+  for (let i = 0; i < 20; i++) {
+    const inW = S2.isInWaterNow(makeObs({
+      dt: 0.10, s1: "on_foot", waterFrac: 0.28, roadFrac: 0.0, minimapGpsConf: 0.0,
+      minimapGeo: bridgeMinimap,
+    }), { cv: { match: () => 0.0 }, stepCount: i + 1 });
+    if (inW && wfTriggeredAt < 0) wfTriggeredAt = i;
+  }
+  assert.ok(wfTriggeredAt >= 13 && wfTriggeredAt <= 16, `waterFrac=0.28 under bridge must trigger isInWaterNow at ~1.5s (tick 13..16), got ${wfTriggeredAt}`);
+
+  // (c) Inside `swim_to_shore_sf` under overhead bridge: NEVER aborts reached_shore / foliage_false_water_escaped, emits pos:swim_to_shore_under_bridge!
+  const hostSw = createHost({ matcher: () => 0.0 });
+  hostSw.start("swim_to_shore_sf", { maxDurationSec: 12.0 });
+  let underBridgeTicks = 0;
+  let falseEarlyExit = false;
+  for (let i = 0; i < 95; i++) {
+    const step = hostSw.tick(makeObs({
+      dt: 0.10, s1: "on_foot", waterFrac: 0.30, roadFrac: 0.0, motion: 1.5,
+      v3LiveOCRSample: ["潛水 R1"],
+      upperHoodLCR: [0.45, 0.35, 0.85], // bridge pillar on left/center, open water on right!
+      corridorDepth9: [0.30, 0.35, 0.40, 0.35, 0.35, 0.70, 0.85, 0.90, 0.85],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: bridgeMinimap,
+    }));
+    if (step.done) { falseEarlyExit = true; break; }
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:swim_to_shore_under_bridge") {
+      underBridgeTicks++;
+      assert.equal(step.action.ly, -1.0);
+    }
+  }
+  assert.equal(falseEarlyExit, false, "under-bridge swim with waterFrac=0.30 & 潛水 OCR MUST NOT falsely exit as reached_shore or foliage_false_water!");
+  assert.ok(underBridgeTicks >= 20, `must steer out from under bridge pillar via pos:swim_to_shore_under_bridge, got ${underBridgeTicks}`);
+});
+
+test("Pit Stop 104 Addendum (#914 — 2/2 EasyGoing Tour Bus / COACH Instant Bailout): OCR 'EASY / COACNED' or '旅遊巴士' immediately triggers own_car_or_nonsedan_bailout (0 K6 masks)!", () => {
+  for (const ocrLines of [["EASY", "COACNED"], ["EasyGoing Tour Bus"], ["豪華旅遊巴士"]]) {
+    const hBus = createHost({ matcher: () => 0.0 });
+    hBus.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+    let res = null;
+    for (let i = 0; i < 10; i++) {
+      const step = hBus.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, minimapDiff: 4.0,
+        v3LiveOCRSample: ocrLines,
+      }));
+      assert.equal(step.flags.lastMaskedInputs.length, 0);
+      if (step.done) { res = step.result; break; }
+    }
+    assert.equal(res && res.reason, "own_car_or_nonsedan_bailout", `bus/coach OCR ${JSON.stringify(ocrLines)} must immediately bail out!`);
+    assert.equal(res && res.unsellableCommercial, true);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

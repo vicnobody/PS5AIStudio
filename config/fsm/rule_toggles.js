@@ -1687,11 +1687,20 @@
           compactTxt.indexOf("停泊") >= 0 ||
           compactTxt.indexOf("下錨") >= 0 ||
           compactTxt.indexOf("水上摩托車") >= 0 ||
+          compactTxt.indexOf("巴士") >= 0 ||
+          compactTxt.indexOf("公車") >= 0 ||
+          compactTxt.indexOf("客運") >= 0 ||
+          compactTxt.indexOf("遊覽車") >= 0 ||
           low.indexOf("move forks") >= 0 ||
           low.indexOf("forklift") >= 0 ||
           low.indexOf("bulldozer") >= 0 ||
           low.indexOf("undock") >= 0 ||
-          low.indexOf("jet ski") >= 0
+          low.indexOf("jet ski") >= 0 ||
+          low.indexOf("easygoing") >= 0 ||
+          low.indexOf("coacned") >= 0 ||
+          low.indexOf("coach") >= 0 ||
+          low.indexOf("tour bus") >= 0 ||
+          low.indexOf("transit bus") >= 0
         ) {
           heavyWorkPrompt = true;
         }

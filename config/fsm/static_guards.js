@@ -211,6 +211,7 @@
         cleanTag === "opt_a_pass_unknown" ||
         cleanTag === "opt_a_pass_in_water" ||
         cleanTag === "marina_pier_escape" ||
+        cleanTag === "swim_to_shore_under_bridge" ||
         cleanTag.indexOf("scan_") >= 0 ||
         cleanTag.indexOf("move_to_car") >= 0 ||
         cleanTag.indexOf("steal_wait_seated") === 0

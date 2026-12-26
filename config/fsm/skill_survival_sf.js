@@ -244,6 +244,41 @@
   let foliageCooldownLastStep = -1;
   let rawInWaterHoldSec = 0;
   let rawInWaterLastStep = -1;
+  let waterFracHoldSec = 0;
+  let waterFracLastStep = -1;
+
+  // Pit Stop 104 (#913 E104 c06-c07 Under-Bridge Swim Trap!):
+  // Detects bottom-right swim HUD OCR (`潛水` / `上浮` / `游泳`) so floating under an overhead road bridge
+  // (where minimap shows bridge asphalt `waterSum≈0, roadAhead>0`) ALWAYS triggers & sustains `swim_to_shore_sf`!
+  function detectSwimOcrPrompt(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    const low = raw.toLowerCase();
+    if (
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("移除目的地") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0
+    ) {
+      return false;
+    }
+    return Boolean(
+      compact.indexOf("潛水") >= 0 ||
+      compact.indexOf("上浮") >= 0 ||
+      compact.indexOf("游泳") >= 0 ||
+      low.indexOf("dive") >= 0 ||
+      low.indexOf("surface") >= 0
+    );
+  }
 
   function matchWantedStarCv(obs, ctx) {
     if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
@@ -387,6 +422,7 @@
   // waterLeft < 0.08 && waterRight < 0.08`) AND `waterFrac < 0.10`, VETO false foliage `s1="in_water"`!
   function isDryLandMinimapVeto(obs) {
     if (!obs || typeof obs !== "object") return false;
+    if (detectSwimOcrPrompt(obs)) return false;
     const g = obs.minimapGeo && typeof obs.minimapGeo === "object" ? obs.minimapGeo : null;
     if (!g) return false;
     const landConf = Number(g.landConf);
@@ -412,6 +448,36 @@
       }
     }
     const s1 = String(obs.s1 || obs.s1State || "");
+    if (s1 === "menu" || s1 === "map") {
+      waterFracHoldSec = 0;
+      return false;
+    }
+    // Pit Stop 104 (#913 E104 c06-c07 Under-Bridge Swim Trap!):
+    // 1) OCR `潛水` / `上浮` / `游泳` while NOT in vehicle -> ALWAYS in water (overrides overhead bridge minimap)!
+    // 2) SemSeg `obs.waterFrac >= 0.22` sustained >= 1.5s while NOT in vehicle -> ALWAYS in water even under road bridges!
+    const swimOcrNow = s1 !== "in_vehicle" && detectSwimOcrPrompt(obs);
+    if (swimOcrNow) {
+      foliageFalseWaterCooldownSec = 0;
+      rawInWaterHoldSec = 4.0;
+      waterFracHoldSec = 2.0;
+      return true;
+    }
+    const hasWaterFracPre = Boolean(obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)));
+    const waterFracValPre = hasWaterFracPre ? Number(obs.waterFrac) : 0.0;
+    if (s1 !== "in_vehicle" && hasWaterFracPre && waterFracValPre >= 0.22) {
+      const isNewWfStep = !Number.isFinite(stepNumW) || stepNumW !== waterFracLastStep;
+      if (isNewWfStep) {
+        if (Number.isFinite(stepNumW)) waterFracLastStep = stepNumW;
+        waterFracHoldSec += safeDt(obs);
+      }
+      if (alreadyInSwim || (waterFracHoldSec + 1e-6) >= 1.5) {
+        foliageFalseWaterCooldownSec = 0;
+        rawInWaterHoldSec = 4.0;
+        return true;
+      }
+    } else {
+      waterFracHoldSec = 0;
+    }
     // Pit Stop 52 (#694 Epoch 52 c06 sinking Ferrari with active GPS):
     // Genuine `潛水 R1` CV match (`>= 0.72` while NOT `s1 === "in_vehicle"`) ALWAYS overrides stale GPS on a submerged car!
     const divePromptSc = ctx ? matchSwimDivePromptCv(obs, ctx) : 0.0;
@@ -1665,7 +1731,11 @@
       // with ZERO `潛水 R1` hits, Jason is occluded by dark palm fronds on dry land! Immediately abort swim,
       // back out of the bush (`ly=+0.95` for 1.5s), steer 2.0s toward `maxRoad9`, and apply a 15s cooldown!
       const diveNowSc = matchSwimDivePromptCv(obs, ctx);
-      if (diveNowSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold) {
+      const swimOcrInLoop = detectSwimOcrPrompt(obs);
+      const waterFracInLoop = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
+        ? Number(obs.waterFrac)
+        : 0.0;
+      if (diveNowSc >= SWIM_DIVE_R1_PROMPT_SIG.matchThreshold || swimOcrInLoop || waterFracInLoop >= 0.22) {
         everSawDivePrompt = true;
         noDivePromptSec = 0;
       } else if (!everSawDivePrompt && (s1 === "in_water" || hasActiveState(obs, "is_in_water") || outOfWaterSec < 0.5)) {
@@ -2058,11 +2128,34 @@
         }
         tag = "pos:swim_to_shore_wall_follow";
       } else {
-        // Stage-5.2 Smart Shore-Directed Swimming (#762): When minimap water/road radar sees nearest land/road
-        // (`landConf >= 0.35`), swim directly along `landBearing` (combining cleanly with v65 seawall ladder-search!).
+        // Pit Stop 104 (#913 E104 c06-c07 Under-Bridge Overhead Road Occlusion!):
+        // When swimming under a road bridge, minimap draws the overhead bridge deck (`waterSum < 0.15, landConf >= 0.25`)
+        // while `waterFrac >= 0.22` or `潛水`/`上浮` OCR proves we are STILL in water!
+        // Ignore overhead-bridge `landBearing` and steer perpendicularly out from under the bridge pillar along
+        // open depth + periodic 4.0s heading sweep (`pos:swim_to_shore_under_bridge`, 0 K6 masks)!
+        const mgSwimRaw = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const mgSwimWaterSum = mgSwimRaw
+          ? ((Number(mgSwimRaw.waterAhead) || 0) + (Number(mgSwimRaw.waterLeft) || 0) + (Number(mgSwimRaw.waterRight) || 0))
+          : 1.0;
+        const underBridgeWaterNow = Boolean(
+          (swimOcrInLoop || waterFracInLoop >= 0.22) &&
+          mgSwimRaw &&
+          Number(mgSwimRaw.landConf) >= 0.25 &&
+          mgSwimWaterSum < 0.15
+        );
         const C_swim = core();
-        const geoSwim = (C_swim && typeof C_swim.readMinimapGeoShield === "function") ? C_swim.readMinimapGeoShield(obs) : null;
-        if (geoSwim) {
+        const geoSwim = (!underBridgeWaterNow && C_swim && typeof C_swim.readMinimapGeoShield === "function")
+          ? C_swim.readMinimapGeoShield(obs)
+          : null;
+        if (underBridgeWaterNow) {
+          const openEsc = pickDeepestEscapeBin(D, R, 0.25, false, obs);
+          const openX = Number.isFinite(Number(openEsc && openEsc.xStar)) ? Number(openEsc.xStar) : 0.0;
+          const sweepPhaseSign = (Math.floor(elapsed / 4.0) % 2 === 0) ? 1.0 : -1.0;
+          const combinedUnderBridgeX = clamp(0.60 * openX + 0.40 * (sweepPhaseSign * 0.65), -0.85, 0.85);
+          lx = combinedUnderBridgeX;
+          rx = clamp(combinedUnderBridgeX * 0.48, -0.42, 0.42);
+          tag = "pos:swim_to_shore_under_bridge";
+        } else if (geoSwim) {
           lx = clamp(geoSwim.landBearing * 0.90, -0.85, 0.85);
           rx = Math.abs(geoSwim.landBearing) > 0.18 ? clamp(geoSwim.landBearing * 0.42, -0.42, 0.42) : 0.0;
           tag = "pos:swim_to_shore_stroke";
@@ -2113,6 +2206,7 @@
     POLICE_WANTED_STAR_TOPRIGHT_SIG: POLICE_WANTED_STAR_TOPRIGHT_SIG,
     POLICE_WANTED_RED_BADGE_SIG: POLICE_WANTED_RED_BADGE_SIG,
     SWIM_DIVE_R1_PROMPT_SIG: SWIM_DIVE_R1_PROMPT_SIG,
+    detectSwimOcrPrompt: detectSwimOcrPrompt,
     isDryLandMinimapVeto: isDryLandMinimapVeto,
     isInWaterNow: isInWaterNow,
     detectSurvivalInterrupt: detectSurvivalInterrupt,
