@@ -15309,6 +15309,183 @@ test("Pit Stop 144 (#1045 v125-pit144 — 2/2 Genuine Night Wall-Pin, Pillar-Sta
   assert.ok(dmgRevTick >= 0 && dmgRevTick <= 15, `damaged-engine stalled car ('引擎受損') MUST fire pos:ego_stuck_rev promptly, got tick=${dmgRevTick}`);
 });
 
+test("Pit Stop 146 (#1052 v126-pit146 — 1/2 E145 c03 evade_police_drive Road-Boundary & Arcade-Pillar Discipline): (a) off-asphalt sidewalk approach with left arcade pillar (R=[0..0], d9[0]=0.06, lw=[0.07,0.46]) caps r2<=0.38 (NEVER 0.92!) and steers clear of bin-0 pillar (lx >= 0), (b) straddling right curb beside left asphalt (R=[0.57,0.72,0.80,0.12,0..0]) caps r2<=0.56 and pulls left back onto asphalt (lx<=-0.35), while genuine open center asphalt keeps brisk anti-bust r2>=0.72!", () => {
+  // (a) Exact E145 c03 t=62.77s building arcade pillar impact signature (`lw=[0.07, 0.46]`, `d9[0]=0.06`, `R=[0..0]`):
+  const hArc = createHost({ matcher: () => 0.0 });
+  hArc.start("evade_police_sf", { maxDurationSec: 4.0 });
+  const rArc = hArc.tick(makeObs({
+    dt: 0.05,
+    s1: "in_vehicle",
+    engineRunning: true,
+    wantedLevel: 2,
+    isWanted: true,
+    egoSpeed: 0.36,
+    motion: 4.5,
+    minimapDiff: 12.0,
+    roadFrac: 0.08,
+    upperHoodLCR: [0.85, 0.84, 0.54],
+    lowerWingDepthLR: [0.07, 0.46],
+    corridorDepth9: [0.06, 0.92, 0.91, 0.88, 0.86, 0.80, 0.69, 0.56, 0.48],
+    corridorRoad9:  [0.0, 0.0, 0.09, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    lane: { laneConf: 0.80, rightLaneX: -0.41, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+  }));
+  assert.equal(rArc.stop, false);
+  assert.equal(rArc.flags.lastMaskedInputs.length, 0);
+  assert.equal(rArc.action.tag, "pos:evade_police_drive");
+  assert.ok(rArc.action.r2 <= 0.38 + 1e-6, `imminent arcade pillar (lw[0]=0.07, off-asphalt) MUST cap r2<=0.38 (NEVER 0.92!), got r2=${rArc.action.r2}`);
+  assert.ok(rArc.action.lx >= -0.05, `bin-0 pillar (d9[0]=0.06, lw[0]=0.07) MUST NOT steer left into pillar, got lx=${rArc.action.lx}`);
+
+  // (b) Straddling right curb during 2★ evade (c03 t=58.76s `R=[0.57, 0.72, 0.80, 0.12, 0..0]`): caps r2<=0.56 & pulls left back onto asphalt!
+  const hCurbEv = createHost({ matcher: () => 0.0 });
+  hCurbEv.start("evade_police_sf", { maxDurationSec: 4.0 });
+  const rCurbEv = hCurbEv.tick(makeObs({
+    dt: 0.05,
+    s1: "in_vehicle",
+    engineRunning: true,
+    wantedLevel: 2,
+    isWanted: true,
+    egoSpeed: 0.30,
+    motion: 4.2,
+    minimapDiff: 11.0,
+    upperHoodLCR: [0.87, 0.80, 0.68],
+    lowerWingDepthLR: [0.67, 0.50],
+    corridorDepth9: [0.88, 0.88, 0.85, 0.86, 0.85, 0.74, 0.58, 0.72, 0.76],
+    corridorRoad9:  [0.57, 0.72, 0.80, 0.12, 0.0, 0.0, 0.0, 0.0, 0.0],
+    lane: { laneConf: 0.80, rightLaneX: -0.58, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+  }));
+  assert.equal(rCurbEv.flags.lastMaskedInputs.length, 0);
+  assert.ok(rCurbEv.action.r2 <= 0.56 + 1e-6, `straddling curb during evade MUST cap r2<=0.56, got r2=${rCurbEv.action.r2}`);
+  assert.ok(rCurbEv.action.lx <= -0.35, `straddling right curb beside left asphalt MUST steer decisively left onto road, got lx=${rCurbEv.action.lx}`);
+
+  // (c) Open center asphalt (`R[4]=0.62, lw=[0.65,0.65]`): preserves brisk anti-bust escape throttle `r2 >= 0.72`!
+  const hOpenEv = createHost({ matcher: () => 0.0 });
+  hOpenEv.start("evade_police_sf", { maxDurationSec: 4.0 });
+  const rOpenEv = hOpenEv.tick(makeObs({
+    dt: 0.05,
+    s1: "in_vehicle",
+    engineRunning: true,
+    wantedLevel: 2,
+    isWanted: true,
+    egoSpeed: 0.30,
+    motion: 5.5,
+    minimapDiff: 12.0,
+    roadFrac: 0.55,
+    upperHoodLCR: [0.82, 0.85, 0.82],
+    lowerWingDepthLR: [0.65, 0.65],
+    corridorDepth9: [0.78, 0.82, 0.85, 0.86, 0.86, 0.85, 0.82, 0.78, 0.75],
+    corridorRoad9:  [0.35, 0.50, 0.60, 0.65, 0.62, 0.60, 0.50, 0.35, 0.25],
+    lane: { laneConf: 0.80, rightLaneX: 0.05, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+  }));
+  assert.equal(rOpenEv.flags.lastMaskedInputs.length, 0);
+  assert.ok(rOpenEv.action.r2 >= 0.72, `open center asphalt during police evade MUST keep brisk r2>=0.72, got r2=${rOpenEv.action.r2}`);
+});
+
+test("Pit Stop 146 (#1052 v126-pit146 — 2/2 E145 c06 No-GPS Yellow-Curb Sidewalk Drift Cure & 60Hz Smoothness): (a) right-curb drift beside left asphalt (R=[0.74,0.78,0.72,0.14,0..0], lw=[0.22,0.54], egoSpeed=0.44, gps=0, rightLaneX=-0.50) commits authoritative left curb-return (lx<=-0.55, NEVER crushed to -0.33 or pushed positive!) with calm r2<=0.34, (b) 60Hz steering stays smoothly slew-limited (<=2.6/s, 0 K6 masks, 0% r2+l2)!", () => {
+  // (a) Direct computeCorridorSteerAndThrottle on exact E145 c06 t=54.9s & t=58.6s curb-drift frames:
+  const hCurb = createHost({ matcher: () => 0.0 });
+  const C = hCurb.sandbox.__FSM_DRIVING_CORE__;
+  const p = {
+    minBinClearance: 0.35, wRoad: 0.40, wNav: 0.40, wCenter: 0.20, wRoadNoNav: 0.60, wCenterNoNav: 0.40,
+    corridorCruiseR2: 0.44, corridorSteerGain: 0.85, maxSteer: 0.85, hoodNearThresh: 0.56, egoHighSpeedThresh: 0.35,
+  };
+  const capFn = (spd, thr) => C.computeHighSpeedLxCap(spd, thr);
+  const obsC06 = makeObs({
+    s1: "in_vehicle",
+    engineRunning: true,
+    egoSpeed: 0.44,
+    minimapDiff: 2.2,
+    minimapGpsConf: 0.0,
+    gpsDetected: false,
+    roadFrac: 0.22,
+    upperHoodLCR: [0.84, 0.76, 0.70],
+    lowerWingDepthLR: [0.22, 0.54], // shallow curb/shadow on open-asphalt left wing MUST NOT push van right!
+    corridorDepth9: [0.84, 0.84, 0.85, 0.75, 0.69, 0.81, 0.87, 0.71, 0.23],
+    corridorRoad9:  [0.72, 0.78, 0.68, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0],
+    lane: { laneConf: 0.85, rightLaneX: -0.51, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+  });
+  const actC06 = C.computeCorridorSteerAndThrottle(obsC06, 0.84, 0.76, 0.70, p, 0.44, true, capFn);
+  assert.ok(actC06.lx <= -0.55, `E145 c06 right-curb drift MUST command authoritative left curb-return lx<=-0.55 (not crushed to -0.33!), got lx=${actC06.lx}`);
+  assert.ok(actC06.r2 <= 0.34 + 1e-6 && actC06.l2 === 0, `curb-return must keep calm r2<=0.34 & l2=0, got r2=${actC06.r2} l2=${actC06.l2}`);
+
+  // (b) 60Hz opt_a_toggle_shield transition from straight cruise -> right-curb drift stays smoothly slew-limited (<=2.6/s)
+  //     and reaches authoritative left return lx <= -0.55 within 0.45s (0 K6 masks, 0% r2+l2)!
+  const hSmooth = createHost({ matcher: () => 0.0 });
+  hSmooth.start("opt_a_toggle_shield", {
+    durationSec: 2.0,
+    vehicleConfirmedDriven: true,
+    causalVehicleLatch: true,
+    takeoverActConf: 1.01,
+    takeoverOodConf: 1.01,
+  });
+  let prevLx = null;
+  let maxJump = 0;
+  let reachedStrongLeft = false;
+  const dt60 = 1 / 60;
+  for (let i = 0; i < 60; i++) {
+    const drifting = i >= 10;
+    const step = hSmooth.tick(makeObs({
+      dt: dt60,
+      s1: "in_vehicle",
+      engineRunning: true,
+      egoSpeed: 0.42,
+      motion: 3.5,
+      minimapDiff: 3.5,
+      minimapGpsConf: 0.0,
+      gpsDetected: false,
+      roadFrac: drifting ? 0.22 : 0.45,
+      upperHoodLCR: drifting ? [0.84, 0.76, 0.70] : [0.80, 0.84, 0.80],
+      lowerWingDepthLR: drifting ? [0.22, 0.54] : [0.60, 0.60],
+      corridorDepth9: drifting ? [0.84, 0.84, 0.85, 0.75, 0.69, 0.81, 0.87, 0.71, 0.23] : [0.80, 0.82, 0.84, 0.84, 0.84, 0.84, 0.82, 0.80, 0.78],
+      corridorRoad9: drifting ? [0.72, 0.78, 0.68, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0] : [0.30, 0.50, 0.65, 0.75, 0.75, 0.75, 0.65, 0.50, 0.30],
+      lane: { laneConf: 0.85, rightLaneX: drifting ? -0.51 : 0.0, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(step.action.r2 > 0 && step.action.l2 > 0));
+    if (prevLx !== null) {
+      const jump = Math.abs(step.action.lx - prevLx);
+      if (jump > maxJump) maxJump = jump;
+    }
+    prevLx = step.action.lx;
+    if (drifting && step.action.lx <= -0.55) reachedStrongLeft = true;
+  }
+  assert.ok(maxJump <= (2.6 * dt60) + 1e-4, `60Hz curb-return must remain smoothly slew-limited <= 2.6/s (${(2.6 * dt60).toFixed(4)}/frame), got ${maxJump.toFixed(4)}`);
+  assert.equal(reachedStrongLeft, true, "must smoothly ramp to authoritative left curb-return lx <= -0.55 within <1.0s!");
+});
+
+test("Pit Stop 146 (#1055 v126-pit146 — 3/3 Stage-5.6.7 obs.flowYawRate D-Term Damping Hook, Speed-Scheduled k_v Attenuation & Center Micro-Wobble Deadband): (a) omitting flowYawRate has 0 delta (100% backward compatible), (b) positive flowYawRate=+0.50 (yawing right) counter-damps lx leftward by <=0.22 (symmetric for -0.50), (c) high-speed evade k_v=2.4 damps gentle steering & ±0.035 deadband zeroes micro-wobble!", () => {
+  const hD = createHost({ matcher: () => 0.0 });
+  const C = hD.sandbox.__FSM_DRIVING_CORE__;
+  const dt60 = 1 / 60;
+
+  // (a) Backward compatibility when flowYawRate is undefined vs explicit 0:
+  const sNoYaw = C.createSteeringDynamicsState();
+  const sZeroYaw = C.createSteeringDynamicsState();
+  const lxNoYaw = C.applySteeringDynamics(sNoYaw, 0.35, 0.35, dt60, { speedKv: 2.0 });
+  const lxZeroYaw = C.applySteeringDynamics(sZeroYaw, 0.35, 0.35, dt60, { speedKv: 2.0, flowYawRate: 0.0 });
+  assert.ok(Math.abs(lxNoYaw - lxZeroYaw) < 1e-9, "undefined flowYawRate must match 0.0 exactly");
+
+  // (b) Positive flowYawRate (+0.50 = yawing right) counter-damps leftward; negative (-0.50) counter-damps rightward!
+  const sYawR = C.createSteeringDynamicsState();
+  const lxYawR = C.applySteeringDynamics(sYawR, 0.35, 0.40, dt60, { speedKv: 2.0, flowYawRate: 0.50 });
+  const sBaseR = C.createSteeringDynamicsState();
+  const lxBaseR = C.applySteeringDynamics(sBaseR, 0.35, 0.40, dt60, { speedKv: 2.0 });
+  assert.ok(lxYawR < lxBaseR - 0.12 && lxYawR >= lxBaseR - 0.2201, `flowYawRate=+0.50 must counter-damp lx leftward within [0.12..0.22], base=${lxBaseR}, damped=${lxYawR}`);
+
+  const sYawL = C.createSteeringDynamicsState();
+  const lxYawL = C.applySteeringDynamics(sYawL, -0.35, 0.40, dt60, { speedKv: 2.0, flowYawRate: -0.50 });
+  const sBaseL = C.createSteeringDynamicsState();
+  const lxBaseL = C.applySteeringDynamics(sBaseL, -0.35, 0.40, dt60, { speedKv: 2.0 });
+  assert.ok(lxYawL > lxBaseL + 0.12 && lxYawL <= lxBaseL + 0.2201, `flowYawRate=-0.50 must counter-damp lx rightward within [0.12..0.22], base=${lxBaseL}, damped=${lxYawL}`);
+
+  // (c) High-speed evade k_v=2.4 attenuates gentle wobble (`0.40 / (1 + 2.4*0.25) = 0.25`) + ±0.035 deadband zeroes micro-wobble!
+  const sEv = C.createSteeringDynamicsState();
+  const lxEv = C.applySteeringDynamics(sEv, 0.40, 0.50, dt60, { speedKv: 2.4 });
+  assert.ok(lxEv <= 0.26 && lxEv >= 0.24, `evade k_v=2.4 at v=0.50 must attenuate 0.40 -> ~0.25, got ${lxEv}`);
+  const sDb = C.createSteeringDynamicsState();
+  assert.equal(C.applySteeringDynamics(sDb, 0.03, 0.30, dt60, { speedKv: 2.0 }), 0.0, "±0.035 straight-cruise deadband must zero tiny micro-wobble");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

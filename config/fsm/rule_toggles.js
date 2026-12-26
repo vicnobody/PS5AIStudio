@@ -808,7 +808,10 @@
           const ni = Math.exp(-(dn * dn) / navSigmaSq2);
           sc = dEff * (wRoadEff * R[i] + wNavEff * ni + wCenterEff * ci);
         } else {
-          const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi - 0.08));
+          // Pit Stop 146 (#1052 v126-pit146): Apply subtle +0.08 keep-right bias ONLY when centered on asphalt;
+          // use neutral 0.0 when off-center/off-road so no-GPS driving never nudges itself over the right yellow curb!
+          const noNavCenterX = (!roadRecoveryMode && (!hasRoad9 || R[4] >= 0.25)) ? 0.08 : 0.0;
+          const ci = Math.max(0.0, 1.0 - 0.35 * Math.abs(xi - noNavCenterX));
           sc = dEff * (wRoadNoNavEff * R[i] + wCenterNoNavEff * ci);
         }
         sc *= polePenaltyMult[i] * stage5BinMult[i];
@@ -869,11 +872,47 @@
         lx = clamp(chuteAsphaltSign * 0.48, -maxSteer, maxSteer);
       }
     }
+    // Pit Stop 146 (#1052 v126-pit146 E145 c06 no-GPS yellow-curb sidewalk drift cure):
+    // When center road is gone (`centerRoadAvg < 0.18 && R[4] < 0.10`) while strong asymmetric asphalt lies
+    // clearly on ONE side (`max(leftRoadMax, rightRoadMax) >= 0.45 && |leftRoadMax - rightRoadMax| >= 0.30`)
+    // with open depth/hood on the asphalt side (and NOT fighting an intentional 90° GPS turn or garage homing):
+    // commit smooth, authoritative curb-return steer (`|lx| >= 0.56..0.64`) so the vehicle climbs cleanly back
+    // over the yellow curb into the asphalt lane instead of scraping at `-0.33` into palm trees!
+    const destInMinimapPre = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+    const laneCurbRef = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+    const laneConfCurbRef = laneCurbRef ? (Number(laneCurbRef.laneConf) || 0.0) : 0.0;
+    const rightLaneXCurbRef = (laneCurbRef && laneCurbRef.rightLaneX !== undefined && laneCurbRef.rightLaneX !== null && Number.isFinite(Number(laneCurbRef.rightLaneX)))
+      ? clamp(Number(laneCurbRef.rightLaneX), -1.0, 1.0)
+      : 0.0;
+    const curbAsphaltSign = leftRoadMax > rightRoadMax ? -1.0 : 1.0;
+    const asphaltSideAsym = Math.abs(leftRoadMax - rightRoadMax);
+    const gpsOpposesCurbReturn = Boolean(xNav !== null && Math.abs(xNav) >= 0.50 && (xNav * curbAsphaltSign) < 0);
+    const oneSidedCurbDriftRecovery = Boolean(
+      hasRoad9 &&
+      !destInMinimapPre &&
+      !fovBlind90Active &&
+      !gpsOpposesCurbReturn &&
+      !Boolean(obs.gpsUturnNeeded) &&
+      centerRoadAvg < 0.18 &&
+      R[4] < 0.10 &&
+      Math.max(leftRoadMax, rightRoadMax) >= 0.45 &&
+      asphaltSideAsym >= 0.30
+    );
+    const curbAsphaltSideDepth = curbAsphaltSign < 0 ? Math.max(D[0], D[1], D[2]) : Math.max(D[6], D[7], D[8]);
+    const curbAsphaltSideHood = curbAsphaltSign < 0 ? uL : uR;
+    if (oneSidedCurbDriftRecovery && curbAsphaltSideDepth >= 0.50 && curbAsphaltSideHood >= 0.45) {
+      let curbReturnFloor = clamp(0.56 + (asphaltSideAsym - 0.30) * 0.20, 0.56, 0.64);
+      if (laneConfCurbRef >= 0.55 && (rightLaneXCurbRef * curbAsphaltSign) >= 0.35) {
+        curbReturnFloor = Math.max(curbReturnFloor, 0.58);
+      }
+      if (lx * curbAsphaltSign < curbReturnFloor) {
+        lx = clamp(curbAsphaltSign * curbReturnFloor, -maxSteer, maxSteer);
+      }
+    }
     // Pit Stop 50 (#686) + Pit Stop 82 (#830 E82 c05 t=65.5s `192 ft` DOWNTOWN CITY CAFE sidewalk drift cure):
     // When FOV-blind 90° Mint-Cyan turn override is active, commit decisive steering lock (`|lx| in [0.68..0.88]`),
     // EXCEPT NEVER slam onto a zero-asphalt sidewalk curb when ALL visible asphalt lies on the opposite side
     // (`rightRoadMax < 0.05 && leftRoadMax >= 0.35 && centerRoadAvg < 0.25 && !destInMinimap`)!
-    const destInMinimapPre = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
     const fov90BlockedByZeroAsphaltCurb = Boolean(
       fovBlind90Active && !destInMinimapPre && centerRoadAvg < 0.25 && (
         (fovBlind90Dir > 0 && rightRoadMax < 0.05 && leftRoadMax >= 0.35) ||
@@ -920,9 +959,17 @@
         egoSpeed < 0.48
       )
     );
+    const curbRecoveryCapRelax = Boolean(
+      oneSidedCurbDriftRecovery &&
+      curbAsphaltSideDepth >= 0.50 &&
+      curbAsphaltSideHood >= 0.45 &&
+      (egoSpeed < 0.55 || (obs.minimapDiff !== undefined && Number(obs.minimapDiff) < 8.0))
+    );
     if (hasEgoField && egoSpeed > egoHighSpeedThresh && typeof highSpeedCapFn === "function") {
       const baseCap = highSpeedCapFn(egoSpeed, egoHighSpeedThresh);
-      const cap = urgent90TurnCapRelax ? Math.max(baseCap, fovBlind90Active ? 0.85 : 0.72) : baseCap;
+      const cap = urgent90TurnCapRelax
+        ? Math.max(baseCap, fovBlind90Active ? 0.85 : 0.72)
+        : (curbRecoveryCapRelax ? Math.max(baseCap, 0.60) : baseCap);
       lx = clamp(lx, -cap, cap);
     }
 
@@ -956,7 +1003,9 @@
     // without fishtailing; keep `r2 <= 0.45` when stalled off-road `motion < 1.2` so curb climbs & `wallWedge` trigger cleanly!).
     const offRoadNow = (hasRoad9 && maxRoad9 < 0.20) || (Number.isFinite(roadFracVal) && roadFracVal > 0.0 && roadFracVal < 0.20);
     const obsMotionNow = Number(obs.motion) || 0;
-    if (narrowSidewalkChute) {
+    if (oneSidedCurbDriftRecovery) {
+      r2 = Math.min(r2, 0.34);
+    } else if (narrowSidewalkChute) {
       r2 = Math.min(r2, 0.36);
     } else if (medianRoadRecovery || (offRoadNow && obsMotionNow >= 1.2)) {
       r2 = Math.min(r2, 0.38);
@@ -1080,6 +1129,7 @@
     if (
       hasMmLaunch &&
       mmLaunch < 4.5 &&
+      !oneSidedCurbDriftRecovery &&
       uC >= 0.55 &&
       centerPillarClearForGlide &&
       riskProb < 0.45 &&
@@ -1114,12 +1164,24 @@
         poleProx9: hasPoleProx9 ? obs.poleProx9 : null,
       })
       : baseOut;
-    // Pit Stop 107 (#926 v106-pit107 — Ackermann Inside-Corner Lower-Wing Clearance Guard!):
-    // Reads optional Stage-5.6.3 `obs.lowerWingDepthLR` (`[leftFenderClearance, rightFenderClearance]` in `[0..1]`).
-    // Damps inside cut-in & biases gently outward around curbs/poles/IBC tanks when turning into a tight fender!
+    // Pit Stop 107 (#926 v106-pit107 — Ackermann Inside-Corner Lower-Wing Clearance Guard!)
+    // + Pit Stop 146 (#1052 v126-pit146 E145 c06 t=54.4..55.1s open-asphalt curb-return guard):
+    // When recovering from a one-sided sidewalk/curb drift back onto wide-open asphalt (`uSide>=0.65 && depth>=0.65`),
+    // DO NOT let a shallow curb/shadow dip on the asphalt-side lower wing (`>= 0.16`) shove the car FURTHER onto
+    // the sidewalk! Still guard the sidewalk side AND any imminent collision (`< 0.16`) normally!
     const wingLR = readLowerWingDepthLR(obs);
     if (wingLR) {
-      finalOut.lx = applyLowerWingCornerGuard(finalOut.lx, wingLR, maxSteer);
+      const asphaltSideLowerW = curbAsphaltSign < 0 ? wingLR[0] : wingLR[1];
+      const skipAsphaltSideWingPush = Boolean(
+        oneSidedCurbDriftRecovery &&
+        (finalOut.lx * curbAsphaltSign) > 0.20 &&
+        curbAsphaltSideHood >= 0.65 &&
+        curbAsphaltSideDepth >= 0.65 &&
+        asphaltSideLowerW >= 0.16
+      );
+      if (!skipAsphaltSideWingPush) {
+        finalOut.lx = applyLowerWingCornerGuard(finalOut.lx, wingLR, maxSteer);
+      }
     }
 
     // v109-uphill-and-audio-hooks (#952 Item 1 — Hill-Climb Torque Boost):
@@ -1283,15 +1345,38 @@
     const effDt = (Number.isFinite(Number(dt)) && Number(dt) > 1e-4) ? clamp(Number(dt), 0.005, 0.25) : (1 / 60);
 
     const rawTarget = clamp(Number(targetLx) || 0.0, -maxSteer, maxSteer);
-    // 1) Speed-scheduled gain: `1 / (1 + 1.4 * v^2)` for straight/gentle tracking; preserve full authority
-    //    for intentional 90° turns (`|targetLx| >= 0.55 || intentionalSharpTurn`), emergency, and low-speed `< 0.15` / homing!
+    // 1) Speed-scheduled gain: `1 / (1 + k_v * v^2)` for straight/gentle tracking (default `k_v = 1.70`, tunable
+    //    via `o.speedKv`, e.g. `2.0` cruise / `2.4` high-speed evade to crush 0.60..0.75/s limit-cycle wobble!);
+    //    preserves full authority for intentional 90° turns (`|targetLx| >= 0.55 || intentionalSharpTurn`),
+    //    emergency, and low-speed `< 0.15` / homing!
+    const kv = (o.speedKv !== undefined && o.speedKv !== null && Number.isFinite(Number(o.speedKv)))
+      ? Math.max(0.0, Number(o.speedKv))
+      : 1.70;
     const applySpeedSchedule = Boolean(!isHoming && !emergency && !intentionalSharpTurn && v >= 0.15 && Math.abs(rawTarget) < 0.55);
-    const speedGain = applySpeedSchedule ? (1.0 / (1.0 + 1.4 * v * v)) : 1.0;
+    const speedGain = applySpeedSchedule ? (1.0 / (1.0 + kv * v * v)) : 1.0;
     const targetScaled = clamp(rawTarget * speedGain, -maxSteer, maxSteer);
 
+    // Stage-5.6.7 Physical Optical-Flow Yaw-Rate D-Term Damping Hook (`obs.flowYawRate`):
+    // Sign convention (aligned with Stage-5.6.7): `flowYawRate > 0` means yawing RIGHT (consistent with `lx > 0`),
+    // so damping subtracts `kYaw * flowYawRate` to oppose over-rotation & kill steering limit cycles!
+    // Safely `0.0` when `flowYawRate` is undefined/absent -> 100% backward compatible!
+    const rawYawInput = (o.flowYawRate !== undefined && o.flowYawRate !== null)
+      ? o.flowYawRate
+      : (o.obs && typeof o.obs === "object" ? o.obs.flowYawRate : undefined);
+    const hasFlowYawRate = rawYawInput !== undefined && rawYawInput !== null && Number.isFinite(Number(rawYawInput));
+    let yawDampTerm = 0.0;
+    if (hasFlowYawRate && !isHoming && !emergency && v >= 0.12) {
+      const yawRate = Number(rawYawInput);
+      if (Math.abs(yawRate) >= 0.015) {
+        const kYaw = intentionalSharpTurn ? 0.14 : clamp(0.22 + 0.35 * v, 0.22, 0.45);
+        yawDampTerm = clamp(kYaw * yawRate, -0.22, 0.22);
+      }
+    }
+
     if (!state || typeof state !== "object" || !state.initialized) {
-      let initOut = targetScaled;
+      let initOut = clamp(targetScaled - yawDampTerm, -maxSteer, maxSteer);
       if (isHoming && Math.abs(initOut) < 0.03) initOut = 0.0;
+      else if (!isHoming && !emergency && !intentionalSharpTurn && Math.abs(rawTarget) < 0.05 && Math.abs(initOut) < 0.035) initOut = 0.0;
       if (state && typeof state === "object") {
         state.initialized = true;
         state.prevOutLx = initOut;
@@ -1302,10 +1387,10 @@
       return initOut;
     }
 
-    // 2) True 2nd-order critically-damped low-pass pre-filter + PD derivative damping
-    //    v108-user-driving-polish (#941 Item 3): Strengthened normal-cruise damping (`tauLp=0.068`, `kd=0.075`)
-    //    and tightened normal-cruise slew rate (`2.6/s` normal -> <=0.044/frame @ 60Hz; keeping `4.5/s` homing & `7.5/s` emergency!)
-    //    to crush remaining `0.75 rev/s` wobble down to `< 0.30 rev/s`!
+    // 2) True 2nd-order critically-damped low-pass pre-filter + PD derivative damping + physical flowYawRate D-term
+    //    v108-user-driving-polish (#941 Item 3) + v126-pit146 (#1055):
+    //    Strengthened normal-cruise damping (`tauLp=0.068`, `kd=0.075`) + `±0.035` straight-cruise deadband
+    //    + `-kYaw * flowYawRate` physical yaw damping + tight `2.6/s` slew rate (`4.5/s` homing, `7.5/s` emergency).
     const tauLp = emergency ? 0.015 : (isHoming ? 0.030 : 0.068);
     const alphaLp = effDt / (tauLp + effDt);
     state.lpTarget = state.lpTarget + alphaLp * (targetScaled - state.lpTarget);
@@ -1313,8 +1398,10 @@
     const alphaD = effDt / (0.08 + effDt);
     state.filtDeriv = state.filtDeriv + alphaD * (rawDeriv - state.filtDeriv);
     const kd = isHoming ? 0.030 : (emergency ? 0.015 : 0.075);
-    let lxPd = clamp(state.lpTarget - kd * state.filtDeriv, -maxSteer, maxSteer);
+    let lxPd = clamp(state.lpTarget - kd * state.filtDeriv - yawDampTerm, -maxSteer, maxSteer);
     if (isHoming && Math.abs(lxPd) < 0.03) {
+      lxPd = 0.0;
+    } else if (!isHoming && !emergency && !intentionalSharpTurn && Math.abs(rawTarget) < 0.05 && Math.abs(lxPd) < 0.035) {
       lxPd = 0.0;
     }
 
@@ -1424,7 +1511,12 @@
           if (lx < keepRightMin) lx = clamp(keepRightMin, -maxSteer, maxSteer);
         } else if (laneConf >= 0.45 && hasRightLaneX && uC >= 0.48 && (xNav === null || Math.abs(xNav) < 0.35)) {
           const laneTarget = clamp(rightLaneX * 0.85, -0.45, 0.45);
-          lx = clamp(0.70 * lx + 0.30 * laneTarget, -maxSteer, maxSteer);
+          // Pit Stop 146 (#1052 v126-pit146): Never dilute a stronger same-direction curb-recovery steer back toward 0!
+          const sameDirStronger = (lx * laneTarget > 0) && (Math.abs(lx) > Math.abs(laneTarget));
+          if (!sameDirStronger) {
+            const laneBlend = (laneConf >= 0.55 && Math.abs(rightLaneX) >= 0.42) ? 0.40 : 0.30;
+            lx = clamp((1.0 - laneBlend) * lx + laneBlend * laneTarget, -maxSteer, maxSteer);
+          }
         }
       }
     }

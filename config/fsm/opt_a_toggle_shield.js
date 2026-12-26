@@ -2574,6 +2574,8 @@
               isHoming: false,
               emergency: urgentAvoidDyn,
               intentionalSharpTurn: sharpIntentNow,
+              speedKv: 2.0,
+              flowYawRate: obsForCorridor.flowYawRate,
               maxSteer: liveCfg.corridorParams.maxSteer,
             });
           }
@@ -2601,6 +2603,8 @@
                 isHoming: false,
                 emergency: uC < 0.25,
                 intentionalSharpTurn: Math.abs(act.lx) >= 0.55,
+                speedKv: 2.0,
+                flowYawRate: obsForCorridor.flowYawRate,
                 maxSteer: liveCfg.corridorParams.maxSteer,
               });
             }
@@ -4050,8 +4054,24 @@
             farSteerH >= 0.55
           )
         );
+        // Pit Stop 146 (#1052 v126-pit146 E145 c06 yellow-curb sidewalk drift):
+        // Do NOT re-crush authoritative curb-return steering (`-0.58`) back down to `-0.41` when center road is gone
+        // (`R[4]<0.10`, `centerRoadAvg<0.18`) and strong asphalt sits cleanly on one side!
+        let curbReturnRelaxH = false;
+        if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9 && (egoInfo.egoSpeed < 0.55 || (hasMmTopNow && mmTopNow < 8.0))) {
+          const rH = obs.corridorRoad9;
+          const cRoadH = ((Number(rH[3]) || 0) + (Number(rH[4]) || 0) + (Number(rH[5]) || 0)) / 3.0;
+          const lRoadH = Math.max(Number(rH[0]) || 0, Number(rH[1]) || 0, Number(rH[2]) || 0);
+          const rtRoadH = Math.max(Number(rH[6]) || 0, Number(rH[7]) || 0, Number(rH[8]) || 0);
+          if ((Number(rH[4]) || 0) < 0.10 && cRoadH < 0.18 && Math.max(lRoadH, rtRoadH) >= 0.45 && Math.abs(lRoadH - rtRoadH) >= 0.30) {
+            const curbDirH = lRoadH > rtRoadH ? -1.0 : 1.0;
+            if ((act.lx * curbDirH) > 0.25) curbReturnRelaxH = true;
+          }
+        }
         const rawLxCap = capHighSpeedLx(egoInfo.egoSpeed, liveCfg.egoHighSpeedThresh);
-        const lxCap = (fovBlind90H || stage5GarageTurnH) ? Math.max(rawLxCap, 0.85) : (urgent90TurnH ? Math.max(rawLxCap, 0.72) : rawLxCap);
+        const lxCap = (fovBlind90H || stage5GarageTurnH)
+          ? Math.max(rawLxCap, 0.85)
+          : (urgent90TurnH ? Math.max(rawLxCap, 0.72) : (curbReturnRelaxH ? Math.max(rawLxCap, 0.60) : rawLxCap));
         if (Math.abs(act.lx) > lxCap) {
           if (highSpeedSteerClampOn) {
             act.lx = clamp(act.lx, -lxCap, lxCap);

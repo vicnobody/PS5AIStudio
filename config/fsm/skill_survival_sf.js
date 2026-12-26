@@ -635,24 +635,46 @@
       }
     }
 
+    // Pit Stop 146 (#1052 v126-pit146 E145 c03 building arcade pillar & sidewalk evasion discipline):
+    // 1) Apply 1-bin vehicle-width depth safety inflation (`DInfl`) matching `computeCorridorSteerAndThrottle`
+    //    so a concrete arcade pillar in bin 0 (`D[0]=0.06`) next to open bin 1 (`D[1]=0.92`) repels bin 1
+    //    by a full car width instead of sideswiping the pillar!
+    // 2) When drifting off asphalt (`R[4] < 0.15 && centerRoadAvg < 0.22`) beside wide asphalt (`maxR >= 0.30`),
+    //    elevate road-return weight (`0.78*R + 0.16*dEff + 0.06*center`) so deep sidewalk depth cannot pull us off road!
+    const DInfl = new Array(9);
+    for (let i = 0; i < 9; i++) {
+      let di = D[i];
+      if (i > 0 && D[i - 1] < 0.45) di = Math.min(di, D[i - 1] + 0.12);
+      if (i < 8 && D[i + 1] < 0.45) di = Math.min(di, D[i + 1] + 0.12);
+      DInfl[i] = di;
+    }
+    let maxREsc = 0.0;
+    for (let i = 0; i < 9; i++) {
+      if (R[i] > maxREsc) maxREsc = R[i];
+    }
+    const centerRoadEsc = (R[3] + R[4] + R[5]) / 3.0;
+    const offAsphaltReturnEsc = Boolean(preferRoad && maxREsc >= 0.30 && R[4] < 0.15 && centerRoadEsc < 0.22);
+
     const scores = new Array(9).fill(0.0);
     let bestIdx = 4;
     let bestScore = -1.0;
     let fallbackIdx = 4;
     let fallbackDepth = -1.0;
     for (let i = 0; i < 9; i++) {
-      const effFallback = D[i] * polePenaltyMult[i];
+      const effFallback = DInfl[i] * polePenaltyMult[i];
       if (effFallback > fallbackDepth) {
         fallbackDepth = effFallback;
         fallbackIdx = i;
       }
-      const dEff = D[i] < minClearance ? 0.0 : D[i];
+      const dEff = DInfl[i] < minClearance ? 0.0 : DInfl[i];
       if (dEff <= 0.0) continue;
       const xi = CORRIDOR_X[i];
       const centerBias = Math.max(0.0, 1.0 - 0.22 * Math.abs(xi));
-      const baseSc = preferRoad
-        ? dEff * (0.52 * R[i] + 0.36 * dEff + 0.12 * centerBias)
-        : dEff * (0.65 * dEff + 0.20 * R[i] + 0.15 * centerBias);
+      const baseSc = offAsphaltReturnEsc
+        ? dEff * (0.78 * R[i] + 0.16 * dEff + 0.06 * centerBias)
+        : (preferRoad
+          ? dEff * (0.52 * R[i] + 0.36 * dEff + 0.12 * centerBias)
+          : dEff * (0.65 * dEff + 0.20 * R[i] + 0.15 * centerBias));
       const sc = baseSc * polePenaltyMult[i];
       scores[i] = sc;
       if (sc > bestScore) {
@@ -661,25 +683,26 @@
       }
     }
     if (bestScore <= 0.0) {
-      return { idx: fallbackIdx, xStar: CORRIDOR_X[fallbackIdx], depth: D[fallbackIdx], open: false };
+      return { idx: fallbackIdx, xStar: CORRIDOR_X[fallbackIdx], depth: DInfl[fallbackIdx], open: false };
     }
-    const wCenter = hasPolePenalty ? scores[bestIdx] : D[bestIdx];
+    const useScoreWeights = hasPolePenalty || offAsphaltReturnEsc;
+    const wCenter = useScoreWeights ? scores[bestIdx] : DInfl[bestIdx];
     let wSum = wCenter;
     let xSum = CORRIDOR_X[bestIdx] * wCenter;
-    if (bestIdx > 0 && D[bestIdx - 1] >= minClearance && (!hasPolePenalty || polePenaltyMult[bestIdx - 1] > 0.30)) {
-      const wL = (hasPolePenalty ? scores[bestIdx - 1] : D[bestIdx - 1]) * 0.45;
+    if (bestIdx > 0 && DInfl[bestIdx - 1] >= minClearance && (!hasPolePenalty || polePenaltyMult[bestIdx - 1] > 0.30)) {
+      const wL = (useScoreWeights ? scores[bestIdx - 1] : DInfl[bestIdx - 1]) * 0.45;
       wSum += wL;
       xSum += CORRIDOR_X[bestIdx - 1] * wL;
     }
-    if (bestIdx < 8 && D[bestIdx + 1] >= minClearance && (!hasPolePenalty || polePenaltyMult[bestIdx + 1] > 0.30)) {
-      const wR = (hasPolePenalty ? scores[bestIdx + 1] : D[bestIdx + 1]) * 0.45;
+    if (bestIdx < 8 && DInfl[bestIdx + 1] >= minClearance && (!hasPolePenalty || polePenaltyMult[bestIdx + 1] > 0.30)) {
+      const wR = (useScoreWeights ? scores[bestIdx + 1] : DInfl[bestIdx + 1]) * 0.45;
       wSum += wR;
       xSum += CORRIDOR_X[bestIdx + 1] * wR;
     }
     return {
       idx: bestIdx,
       xStar: wSum > 1e-6 ? (xSum / wSum) : CORRIDOR_X[bestIdx],
-      depth: D[bestIdx],
+      depth: DInfl[bestIdx],
       open: true,
     };
   }
@@ -1213,14 +1236,37 @@
           }
         }
 
-        // Pit Stop 35 (#608 Fix B — c07 anti-bust throttle & 1.2s low-egoSpeed reverse escape):
-        // Keep brisk escape throttle (`r2 >= 0.72`) on open asphalt while preserving Pit Stop 8 dock safety off-road,
-        // and detect low-egoSpeed cruiser pins (`egoSpeed < 0.12 && motion < 2.8`) within 1.2s so cops never walk up and bust!
+        // Pit Stop 35 (#608 Fix B — c07 anti-bust throttle & 1.2s low-egoSpeed reverse escape)
+        // + Pit Stop 146 (#1052 v126-pit146 E145 c03 road-boundary & arcade-pillar wing obstacle discipline!):
+        // Keep brisk escape throttle (`r2 >= 0.72`) ONLY on genuine open center asphalt without close fender pillars!
+        // When completely off-asphalt (`R=[0..0]`), straddling a curb (`R[4]<0.12 && centerRoad<0.18`), OR passing
+        // close pillars/bollards (`lowerWingDepthLR < 0.30 || min(uL,uR) < 0.35 || outerDepth < 0.22`), cap `r2`
+        // cleanly (`0.38..0.56`, still anti-bust!) and guard fenders via `applyLowerWingCornerGuard` so we NEVER
+        // floor `r2=0.92` into building arcades & pop `引擎受損`!
         let maxRNow = 0;
         for (let ri = 0; ri < 9; ri++) {
           if (R[ri] > maxRNow) maxRNow = R[ri];
         }
-        const openAsphaltAhead = (maxRNow >= 0.25 || Number(obs.roadFrac) >= 0.25) && uC >= 0.45 && target.depth >= 0.45;
+        const hasRoad9Ev = Boolean(roadInfo && roadInfo.hasRoad9);
+        const centerRoadEv = (R[3] + R[4] + R[5]) / 3.0;
+        const leftRoadMaxEv = Math.max(R[0], R[1], R[2]);
+        const rightRoadMaxEv = Math.max(R[6], R[7], R[8]);
+        const wingLREv = (C && typeof C.readLowerWingDepthLR === "function") ? C.readLowerWingDepthLR(obs) : null;
+        const minWingEv = wingLREv ? Math.min(wingLREv[0], wingLREv[1]) : 1.0;
+        const minSideHoodEv = Math.min(uL, uR);
+        const minOuterDepthEv = Math.min(D[0], D[1], D[7], D[8]);
+        const laneEv = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+        const laneConfEv = laneEv ? (Number(laneEv.laneConf) || 0.0) : 0.0;
+        const hasRightLaneXEv = Boolean(laneEv && laneEv.rightLaneX !== undefined && laneEv.rightLaneX !== null && Number.isFinite(Number(laneEv.rightLaneX)));
+        const rightLaneXEv = hasRightLaneXEv ? clamp(Number(laneEv.rightLaneX), -1.0, 1.0) : 0.0;
+        const laneStrongOffCenterEv = Boolean(laneConfEv >= 0.55 && hasRightLaneXEv && Math.abs(rightLaneXEv) >= 0.45);
+        const centerAsphaltClearEv = hasRoad9Ev
+          ? Boolean(centerRoadEv >= 0.20 || R[4] >= 0.18 || (maxRNow >= 0.35 && Math.abs(target.xStar) < 0.30))
+          : Boolean(Number(obs.roadFrac) >= 0.25);
+        const closeSideObstacleEv = Boolean(minWingEv < 0.30 || minSideHoodEv < 0.35 || minOuterDepthEv < 0.22);
+        const offAsphaltEv = Boolean(hasRoad9Ev && maxRNow < 0.18 && (obs.roadFrac === undefined || Number(obs.roadFrac) < 0.22));
+        const straddlingCurbEv = Boolean(hasRoad9Ev && maxRNow >= 0.30 && R[4] < 0.12 && centerRoadEv < 0.18);
+        const openAsphaltAhead = centerAsphaltClearEv && !closeSideObstacleEv && uC >= 0.45 && target.depth >= 0.45;
         if (rawDiff > 38.0) {
           // Hard impact cut: brief stab + immediate hard steer toward open side
           l2 = 0.65;
@@ -1246,6 +1292,40 @@
         const egoSpeed = hasEgoFieldEv ? Number(obs.egoSpeed) : 0;
         const riskProbEv = Number(obs.rawNeuralRiskProb) || 0.0;
         if (tag === "pos:evade_police_drive") {
+          // Pit Stop 146 (#1052 v126-pit146): Off-asphalt / sidewalk / close-pillar throttle & wing discipline!
+          if (offAsphaltEv || closeSideObstacleEv) {
+            r2 = Math.min(r2, 0.48);
+            if (minWingEv < 0.18 && (!hasEgoFieldEv || egoSpeed >= 0.28)) {
+              r2 = Math.min(r2, 0.38);
+            }
+          } else if (straddlingCurbEv || laneStrongOffCenterEv) {
+            r2 = Math.min(r2, 0.56);
+          }
+          // When completely off asphalt (`R=[0..0]`) while Stage-5 LanePerception points strongly back to the road
+          // (`rightLaneX` >= 0.45 away), blend back toward the road unless that fender is blocked by a close pillar!
+          if (offAsphaltEv && laneStrongOffCenterEv) {
+            const roadReturnWingClear = rightLaneXEv < 0 ? (wingLREv ? wingLREv[0] : uL) : (wingLREv ? wingLREv[1] : uR);
+            if (roadReturnWingClear >= 0.22) {
+              const laneBackTarget = clamp(rightLaneXEv * 0.90, -p.maxSteer, p.maxSteer);
+              lx = clamp(0.55 * lx + 0.45 * laneBackTarget, -p.maxSteer, p.maxSteer);
+            }
+          }
+          // Fender/arcade-pillar protection: deflect away from close lower-wing obstacles (`< 0.35`, e.g. c03 t=62.77s
+          // `lw[0]=0.07` concrete arcade pillar!) while keeping clean open-asphalt curb return unblocked!
+          if (wingLREv && C && typeof C.applyLowerWingCornerGuard === "function") {
+            const curbAsphaltDirEv = leftRoadMaxEv >= rightRoadMaxEv ? -1.0 : 1.0;
+            const asphaltSideHoodEv = curbAsphaltDirEv < 0 ? uL : uR;
+            const asphaltSideWingEv = curbAsphaltDirEv < 0 ? wingLREv[0] : wingLREv[1];
+            const skipWingForOpenAsphaltReturn = Boolean(
+              straddlingCurbEv &&
+              (lx * curbAsphaltDirEv) > 0.20 &&
+              asphaltSideHoodEv >= 0.65 &&
+              asphaltSideWingEv >= 0.16
+            );
+            if (!skipWingForOpenAsphaltReturn) {
+              lx = C.applyLowerWingCornerGuard(lx, wingLREv, p.maxSteer);
+            }
+          }
           if (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.42 && egoSpeed >= 0.36) {
             r2 = Math.min(r2, 0.52);
           }
@@ -1647,6 +1727,8 @@
             isHoming: false,
             emergency: evadeEmergencyNow,
             intentionalSharpTurn: evadeSharpTurn,
+            speedKv: 2.4,
+            flowYawRate: obs.flowYawRate,
             maxSteer: p.maxSteer,
           });
         }
