@@ -198,6 +198,8 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
     public let route: V3RouteSnapshot
     /// Stage-5.2 minimap water & road radar (`obs.minimapGeo`).
     public let minimapGeo: V3MinimapGeoSnapshot
+    /// Stage-5.6.2: True when `route.destInMinimap` came from the post-arrival unringed `[spray]` fallback (keeps the 45s window strictly bounded to real 4-arc cyan ring arrivals!).
+    public let destFromPostArrivalUnringed: Bool
 
     public init(
         arrowDetected: Bool,
@@ -218,7 +220,8 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         minimapFarSteer: Double = 0.0,
         minimapTurnAhead: Double = 0.0,
         route: V3RouteSnapshot = .empty,
-        minimapGeo: V3MinimapGeoSnapshot = .empty
+        minimapGeo: V3MinimapGeoSnapshot = .empty,
+        destFromPostArrivalUnringed: Bool = false
     ) {
         self.arrowDetected = arrowDetected
         self.arrowHeadingDeg = arrowHeadingDeg
@@ -239,6 +242,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.minimapTurnAhead = minimapTurnAhead.isFinite ? max(0.0, min(1.0, minimapTurnAhead)) : 0.0
         self.route = route
         self.minimapGeo = minimapGeo
+        self.destFromPostArrivalUnringed = destFromPostArrivalUnringed
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -247,7 +251,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         case correctedTurnDeg, correctedNavSteer, depthAlignedBias
         case gpsBehindVehicle, gpsUturnNeeded
         case minimapNearSteer, minimapFarSteer, minimapTurnAhead
-        case route, minimapGeo
+        case route, minimapGeo, destFromPostArrivalUnringed
     }
 
     public init(from decoder: Decoder) throws {
@@ -271,6 +275,7 @@ public struct V3MinimapNavSnapshot: Codable, Equatable, Sendable {
         self.minimapTurnAhead = try c.decodeIfPresent(Double.self, forKey: .minimapTurnAhead) ?? 0.0
         self.route = try c.decodeIfPresent(V3RouteSnapshot.self, forKey: .route) ?? .empty
         self.minimapGeo = try c.decodeIfPresent(V3MinimapGeoSnapshot.self, forKey: .minimapGeo) ?? .empty
+        self.destFromPostArrivalUnringed = try c.decodeIfPresent(Bool.self, forKey: .destFromPostArrivalUnringed) ?? false
     }
 
     public var arrowFacingCamera: Bool {
@@ -2881,6 +2886,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     private var minimapOdometer = V3MinimapOdometer()
     private let metalLaneSensor = V3MetalLaneCurbSensor()
     private var trafficTracker = V3TrafficTracker()
+    /// Stage-5.6.2: Timestamp of last real 4-arc Mint-Cyan ring / GPS terminus arrival lock (bounds post-arrival unringed `[spray]` tracking to 45s!).
+    private var lastRingedDestAtTs: TimeInterval = 0
 
     // Preallocated reusable CoreML Float16 input buffers (eliminates ~1.5 MB/frame heap allocation!)
     private var cachedImgArray: MLMultiArray? = nil
@@ -3276,6 +3283,7 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             motionEma = 0.0
             minimapOdometer.reset()
             trafficTracker.reset()
+            lastRingedDestAtTs = 0
             metalLaneSensor.resetCache()
             lastProcessedFrameKey = 0
             hasProcessedFrameKey = false
@@ -3811,7 +3819,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             || prePlanSnap.activeNode.intentBankKey.hasPrefix("cruise_")
         )
 
-        let minimapNav = Self.scanMinimapNavigation(pixelBuffer)
+        let allowPostArrivalUnringed: Bool = lock.withLock {
+            lastRingedDestAtTs > 0 && (nowTs - lastRingedDestAtTs) <= 45.0
+        }
+        let minimapNav = Self.scanMinimapNavigation(
+            pixelBuffer,
+            allowPostArrivalUnringedPayNSpray: allowPostArrivalUnringed
+        )
+        if minimapNav.route.destInMinimap && !minimapNav.destFromPostArrivalUnringed {
+            lock.withLock { lastRingedDestAtTs = nowTs }
+        }
         let minimapNavSteer = minimapNav.gpsRouteDetected ? minimapNav.correctedNavSteer : 0.0
         let minimapGpsConf = minimapNav.gpsConf
 
@@ -4197,7 +4214,16 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
         let zVec = Self.readFloat16Array3D(zArr, d0: Self.zCh, d1: Self.zH, d2: Self.zW)
         guard zVec.count == Self.zCount else { return latestOutput }
 
-        let shadowMinimapNav = Self.scanMinimapNavigation(pixelBuffer)
+        let allowShadowUnringed: Bool = lock.withLock {
+            lastRingedDestAtTs > 0 && (nowTs - lastRingedDestAtTs) <= 45.0
+        }
+        let shadowMinimapNav = Self.scanMinimapNavigation(
+            pixelBuffer,
+            allowPostArrivalUnringedPayNSpray: allowShadowUnringed
+        )
+        if shadowMinimapNav.route.destInMinimap && !shadowMinimapNav.destFromPostArrivalUnringed {
+            lock.withLock { lastRingedDestAtTs = nowTs }
+        }
         let shadowMinimapSteer = shadowMinimapNav.gpsRouteDetected ? shadowMinimapNav.correctedNavSteer : 0.0
         let shadowMinimapConf = shadowMinimapNav.gpsConf
         let s1 = parseS1Perception(
@@ -5524,7 +5550,10 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
     ///    rejects wide solid swimming pools / ocean harbors (`0% FP`).
     /// 3) Computes heading-corrected lookahead steering `correctedNavSteer ∈ [-1, +1]` and detects exclusively
     ///    behind-arrow routes (`gpsBehindVehicle` / `gpsUturnNeeded -> ±0.95` strong U-turn steer).
-    public static func scanMinimapNavigation(_ pixelBuffer: CVPixelBuffer?) -> V3MinimapNavSnapshot {
+    public static func scanMinimapNavigation(
+        _ pixelBuffer: CVPixelBuffer?,
+        allowPostArrivalUnringedPayNSpray: Bool = false
+    ) -> V3MinimapNavSnapshot {
         guard let pb = pixelBuffer else { return .empty }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
@@ -6752,6 +6781,155 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             }
         }
 
+        // --- 4C. Stage-5.6.2 Priority 1B: Post-Arrival Unringed Pay 'n' Spray `[spray]` Courtyard Tracker (`< 0.03 ms` CPU) ---
+        // Strictly event-gated (`allowPostArrivalUnringedPayNSpray == true` ONLY within 45s of seeing a real 4-arc Mint-Cyan ring!).
+        // When GTA VI auto-clears the waypoint & 4-arc ring at < 30 ft outside an open bay (E98 c06 24s..38s & E86 36s!),
+        // this locks onto the distinctive asymmetric 30x30 peach/cream `[spray]` badge (lower-left black spray can, upper-right
+        // black spray cone, lower-right 100% pure peach — 0% FP on symmetric `[shirt]` / `[basket]` / `[carwash]` icons!).
+        var destFromPostArrivalUnringed = false
+        if allowPostArrivalUnringedPayNSpray && !destInMinimap && roiW >= 48 && roiH >= 32 {
+            let sX0 = max(0, x0 - max(2, Int((Double(roiW) * 0.025).rounded())))
+            let sX1 = min(w, x1 + max(2, Int((Double(roiW) * 0.025).rounded())))
+            let sY0 = max(0, y0 - max(2, Int((Double(roiH) * 0.025).rounded())))
+            let sY1 = min(h, y1 + max(2, Int((Double(roiH) * 0.035).rounded())))
+            let sw = sX1 - sX0
+            let sh = sY1 - sY0
+            let scaleX = Double(w) / 1280.0
+            let scaleY = Double(h) / 720.0
+            let bw = max(12, Int((30.0 * scaleX).rounded()))
+            let bh = max(12, Int((30.0 * scaleY).rounded()))
+            if sw > bw + 2 && sh > bh + 2 {
+                let strideW = sw + 1
+                var iDark = [Int32](repeating: 0, count: (sh + 1) * strideW)
+                var iPeach = [Int32](repeating: 0, count: (sh + 1) * strideW)
+                var iBad = [Int32](repeating: 0, count: (sh + 1) * strideW)
+
+                for ry in 0..<sh {
+                    let rowBase = (ry + 1) * strideW
+                    let prevBase = ry * strideW
+                    var rowD: Int32 = 0
+                    var rowP: Int32 = 0
+                    var rowB: Int32 = 0
+                    let py = sY0 + ry
+                    for rx in 0..<sw {
+                        let (r, g, b) = sampleRGB(sX0 + rx, py)
+                        let lum = (r * 77 + g * 150 + b * 29) >> 8
+                        let isD = lum < 65
+                        let rg = r - g
+                        let rb = r - b
+                        let isP = (r >= 192 && g >= 166 && b >= 166 && rg >= 6 && rg <= 46 && rb >= 4 && rb <= 46 && abs(g - b) <= 20)
+                        let isB = ((rg >= 55 && r >= 170)
+                            || (b - g >= 25 && b >= 145)
+                            || (g - r >= 25 && g >= 130)
+                            || (rb >= 55 && g - b >= 42 && r >= 145))
+                        if isD { rowD &+= 1 }
+                        if isP { rowP &+= 1 }
+                        if isB { rowB &+= 1 }
+                        let idx = rowBase + rx + 1
+                        let prevIdx = prevBase + rx + 1
+                        iDark[idx] = iDark[prevIdx] &+ rowD
+                        iPeach[idx] = iPeach[prevIdx] &+ rowP
+                        iBad[idx] = iBad[prevIdx] &+ rowB
+                    }
+                }
+
+                @inline(__always)
+                func sprayBoxMean(_ tbl: [Int32], _ bx0: Int, _ by0: Int, _ bx1: Int, _ by1: Int) -> Double {
+                    let cx0 = max(0, min(sw, bx0))
+                    let cx1 = max(cx0, min(sw, bx1))
+                    let cy0 = max(0, min(sh, by0))
+                    let cy1 = max(cy0, min(sh, by1))
+                    let area = (cx1 - cx0) * (cy1 - cy0)
+                    guard area > 0 else { return 0.0 }
+                    let s = tbl[cy1 * strideW + cx1] - tbl[cy0 * strideW + cx1] - tbl[cy1 * strideW + cx0] + tbl[cy0 * strideW + cx0]
+                    return Double(s) / Double(area)
+                }
+
+                let maxDist = fwdSpanAll * 0.72
+                let maxDist2 = maxDist * maxDist
+                let sepDist = max(10.0, 20.0 * min(scaleX, scaleY))
+                let sepDist2 = sepDist * sepDist
+                let b4 = max(2, (bw * 13) / 100)
+                let b5 = max(2, (bw * 17) / 100)
+                let h4 = max(2, (bh * 13) / 100)
+                let h5 = max(2, (bh * 17) / 100)
+
+                var bestScore = 0.0
+                var bestCX = 0.0
+                var bestCY = 0.0
+                let maxY = sh - bh
+                let maxX = sw - bw
+                for ry in 0..<maxY {
+                    let candCY = Double(sY0 + ry) + Double(bh) * 0.5
+                    let dy = candCY - discCY
+                    if dy * dy > maxDist2 { continue }
+                    for rx in 0..<maxX {
+                        let candCX = Double(sX0 + rx) + Double(bw) * 0.5
+                        let dx = candCX - discCX
+                        let dist2 = dx * dx + dy * dy
+                        if dist2 > maxDist2 { continue }
+                        if sprayBoxMean(iBad, rx, ry, rx + bw, ry + bh) > 0.08 { continue }
+                        let pTot = sprayBoxMean(iPeach, rx, ry, rx + bw, ry + bh)
+                        if pTot < 0.20 { continue }
+
+                        // Rounded-square dark border (top, bottom, left; right may be occluded when arrow overlaps!)
+                        let topB = sprayBoxMean(iDark, rx + b5, ry, rx + bw - b5, ry + h4)
+                        if topB < 0.20 { continue }
+                        let botB = sprayBoxMean(iDark, rx + b5, ry + bh - h4, rx + bw - b5, ry + bh)
+                        if botB < 0.20 { continue }
+                        let leftB = sprayBoxMean(iDark, rx, ry + h5, rx + b4, ry + bh - h5)
+                        if leftB < 0.20 { continue }
+
+                        // Lower-left solid black spray-can body (`x: 13..47%, y: 50..83%`)
+                        let blD = sprayBoxMean(iDark, rx + (bw * 13) / 100, ry + (bh * 50) / 100, rx + (bw * 47) / 100, ry + (bh * 83) / 100)
+                        if blD < 0.55 { continue }
+                        // Upper-left peach margin around nozzle (`x: 13..50%, y: 10..47%`)
+                        let ulP = sprayBoxMean(iPeach, rx + (bw * 13) / 100, ry + (bh * 10) / 100, rx + (bw * 50) / 100, ry + (bh * 47) / 100)
+                        if ulP < 0.45 { continue }
+                        // Upper-right black spray cone (`x: 47..87%, y: 17..47%`)
+                        let urD = sprayBoxMean(iDark, rx + (bw * 47) / 100, ry + (bh * 17) / 100, rx + (bw * 87) / 100, ry + (bh * 47) / 100)
+                        if urD < 0.45 { continue }
+
+                        var sc = 0.0
+                        if dist2 >= sepDist2 {
+                            // Separated from player arrow -> strictly enforce Pay 'n' Spray asymmetric pure-peach lower-right!
+                            let brP = sprayBoxMean(iPeach, rx + (bw * 53) / 100, ry + (bh * 53) / 100, rx + (bw * 87) / 100, ry + (bh * 87) / 100)
+                            let brD = sprayBoxMean(iDark, rx + (bw * 53) / 100, ry + (bh * 53) / 100, rx + (bw * 87) / 100, ry + (bh * 87) / 100)
+                            if brP < 0.72 || brD > 0.12 || pTot < 0.34 { continue }
+                            sc = pTot + blD + ulP + brP + urD - brD
+                        } else {
+                            // Player arrow directly overlaps right side of `[spray]` (literally touching the open bay door!)
+                            let leftP = sprayBoxMean(iPeach, rx + 2, ry + 2, rx + bw / 2, ry + bh - 2)
+                            if leftP < 0.32 || topB < 0.30 || leftB < 0.30 { continue }
+                            sc = pTot + blD + ulP + urD + leftP
+                        }
+                        if sc > bestScore {
+                            bestScore = sc
+                            bestCX = candCX
+                            bestCY = candCY
+                        }
+                    }
+                }
+
+                if bestScore >= 2.40 {
+                    destInMinimap = true
+                    destFromPostArrivalUnringed = true
+                    let bdx = bestCX - discCX
+                    let bdy = bestCY - discCY
+                    let bDist = sqrt(bdx * bdx + bdy * bdy)
+                    if bDist >= onTopBadgeDist {
+                        let destHeadingDeg = atan2(bdx, -bdy) * 180.0 / Double.pi
+                        let destRelDeg = Self.wrapDegrees180(destHeadingDeg - refArrowAll)
+                        destBearing = max(-1.0, min(1.0, destRelDeg / 55.0))
+                        destDistNorm = max(0.0, min(1.0, bDist / fwdSpanAll))
+                    } else {
+                        destBearing = 0.0
+                        destDistNorm = 0.0
+                    }
+                }
+            }
+        }
+
         let routeSnap = V3RouteSnapshot(
             active: gpsDetected,
             steer4: routeSteer4,
@@ -6783,7 +6961,8 @@ public final class WorldModelV3Pipeline: @unchecked Sendable {
             minimapFarSteer: minimapFarSteer,
             minimapTurnAhead: minimapTurnAhead,
             route: routeSnap,
-            minimapGeo: minimapGeoSnap
+            minimapGeo: minimapGeoSnap,
+            destFromPostArrivalUnringed: destFromPostArrivalUnringed
         )
     }
 

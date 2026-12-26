@@ -2644,6 +2644,101 @@ final class CorridorFusionSensorTests: XCTestCase {
         XCTAssertTrue((obsSchema?["traffic"] ?? "").contains("egoOwnRedSuvRisk"))
         XCTAssertTrue((obsSchema?["route"] ?? "").contains("personalCarVisible"))
     }
+
+    func testStage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock() throws {
+        // 1) Synthetic verification: asymmetric unringed `[spray]` badge vs symmetric `[shirt]` badge
+        let w = 1280, h = 720
+        let pb = try makeBGRAPixelBuffer(width: w, height: h)
+        paintBGRARect(pb, x0: 20, y0: 540, x1: 300, y1: 710, r: 135, g: 135, b: 140)
+        // North-pointing arrow at (160, 662)
+        paintBGRARect(pb, x0: 149, y0: 651, x1: 171, y1: 673, r: 15, g: 15, b: 18)
+        for dy in -8...5 {
+            let halfW = Int((Double(dy + 8) * 0.45).rounded())
+            for dx in -halfW...halfW {
+                if dy >= 2 && abs(dx) <= (dy - 1) { continue }
+                paintBGRARect(pb, x0: 160 + dx, y0: 662 + dy, x1: 161 + dx, y1: 663 + dy, r: 245, g: 245, b: 245)
+            }
+        }
+        // Symmetric peach `[shirt]` decoy to upper-left (x=100..130, y=600..630) — MUST BE REJECTED!
+        paintBGRARect(pb, x0: 100, y0: 600, x1: 130, y1: 630, r: 18, g: 18, b: 18)
+        paintBGRARect(pb, x0: 102, y0: 602, x1: 128, y1: 628, r: 225, g: 205, b: 207)
+        paintBGRARect(pb, x0: 108, y0: 606, x1: 122, y1: 625, r: 18, g: 18, b: 18) // symmetric center shirt torso
+        // Asymmetric peach `[spray]` Pay 'n' Spray badge to upper-right (x=185..215, y=612..642) — MUST LOCK!
+        let sx = 185, sy = 612
+        paintBGRARect(pb, x0: sx, y0: sy, x1: sx + 30, y1: sy + 30, r: 18, g: 18, b: 18)
+        paintBGRARect(pb, x0: sx + 2, y0: sy + 2, x1: sx + 28, y1: sy + 28, r: 225, g: 205, b: 207)
+        paintBGRARect(pb, x0: sx + 4, y0: sy + 15, x1: sx + 14, y1: sy + 26, r: 16, g: 16, b: 16) // lower-left black can
+        paintBGRARect(pb, x0: sx + 15, y0: sy + 6, x1: sx + 26, y1: sy + 14, r: 16, g: 16, b: 16) // upper-right black spray cone
+
+        // Gate OFF (normal city cruising) -> MUST return destInMinimap == false (0% FP!)
+        let navOff = WorldModelV3Pipeline.scanMinimapNavigation(pb, allowPostArrivalUnringedPayNSpray: false)
+        XCTAssertFalse(navOff.route.destInMinimap, "With post-arrival gate OFF, unringed [spray] must NOT trigger destInMinimap")
+        XCTAssertFalse(navOff.destFromPostArrivalUnringed)
+
+        // Gate ON (within 45s of real 4-arc cyan ring arrival) -> MUST lock onto upper-right `[spray]`, NOT upper-left `[shirt]`!
+        let navOn = WorldModelV3Pipeline.scanMinimapNavigation(pb, allowPostArrivalUnringedPayNSpray: true)
+        XCTAssertTrue(navOn.route.destInMinimap, "With post-arrival gate ON, unringed [spray] must lock destInMinimap == true")
+        XCTAssertTrue(navOn.destFromPostArrivalUnringed)
+        XCTAssertGreaterThan(navOn.route.destBearing, 0.35, "Must pick upper-right [spray] (positive bearing), NOT [shirt], got \(navOn.route.destBearing)")
+        XCTAssertLessThan(navOn.route.destDistNorm, 0.65)
+
+        // 2) Real 720p E98 Downtown Open-Bay Courtyard frames (ALL 8/8 `24s..38s` + `e86_pns_36s.png` Delgado & Sons!)
+        //    expectMode: +1 = bay to RIGHT, -1 = bay to LEFT, 2 = dead-straight ahead (|bear| < 0.25), 0 = facing away (|bear| >= 0.75)
+        let realPosChecks: [(path: String, expectMode: Int)] = [
+            ("/tmp/e98_openbay_24s.png", +1),
+            ("/tmp/e98_openbay_26s.png", +1),
+            ("/tmp/e98_openbay_28s.png", +1),
+            ("/tmp/e98_openbay_30s.png", +1),
+            ("/tmp/e98_openbay_32s.png", 2),  // car turned right and is pointing dead-straight into the open bay (`bear ≈ -0.013`)!
+            ("/tmp/e98_openbay_34s.png", -1), // arrow overlaps right side of [spray] -> bay is directly LEFT!
+            ("/tmp/e98_openbay_36s.png", -1), // arrow overlaps right side of [spray] -> bay is directly LEFT!
+            ("/tmp/e98_openbay_38s.png", 0),  // facing away from bay -> |destBearing| >= 0.75!
+            ("/tmp/e86_pns_36s.png", -1),     // Delgado & Sons 1s after ring cleared -> bay is LEFT!
+        ]
+        var realPosVerified = 0
+        for item in realPosChecks {
+            if let realPB = loadPNGAsBGRAPixelBuffer(path: item.path) {
+                // Gate OFF must be false
+                let offNav = WorldModelV3Pipeline.scanMinimapNavigation(realPB, allowPostArrivalUnringedPayNSpray: false)
+                XCTAssertFalse(offNav.route.destInMinimap, "Gate OFF must be false on \(item.path)")
+                // Gate ON must lock cleanly onto the open bay!
+                let onNav = WorldModelV3Pipeline.scanMinimapNavigation(realPB, allowPostArrivalUnringedPayNSpray: true)
+                print("[Stage5.6.2 Real Courtyard] \(URL(fileURLWithPath: item.path).lastPathComponent): destIn=\(onNav.route.destInMinimap) dist=\(String(format: "%.3f", onNav.route.destDistNorm)) bear=\(String(format: "%+.3f", onNav.route.destBearing)) arrow=\(String(format: "%+.1f", onNav.arrowHeadingDeg))°")
+                XCTAssertTrue(onNav.route.destInMinimap, "Gate ON must lock unringed [spray] on \(item.path)")
+                XCTAssertTrue(onNav.destFromPostArrivalUnringed)
+                XCTAssertLessThan(onNav.route.destDistNorm, 0.72)
+                if item.expectMode == 1 {
+                    XCTAssertGreaterThan(onNav.route.destBearing, 0.10, "Open bay is to the RIGHT on \(item.path), got \(onNav.route.destBearing)")
+                } else if item.expectMode == -1 {
+                    XCTAssertLessThan(onNav.route.destBearing, -0.10, "Open bay is to the LEFT on \(item.path), got \(onNav.route.destBearing)")
+                } else if item.expectMode == 2 {
+                    XCTAssertLessThan(abs(onNav.route.destBearing), 0.25, "Car is aimed dead-straight at open bay on \(item.path), got \(onNav.route.destBearing)")
+                } else {
+                    XCTAssertGreaterThanOrEqual(abs(onNav.route.destBearing), 0.75, "Facing away from bay on \(item.path) must yield strong turnaround bearing, got \(onNav.route.destBearing)")
+                }
+                realPosVerified += 1
+            }
+        }
+        if realPosVerified > 0 {
+            print("[Stage5.6.2 Real Courtyard Verified] \(realPosVerified)/\(realPosChecks.count)")
+        }
+
+        // 3) Real non-courtyard negative frames (0% FP EVEN WITH gate forced ON!)
+        let realNegPaths = [
+            "/tmp/e84_c02_f120.jpg",
+            "/tmp/e90_inside_own_red_suv.png",
+            "/tmp/e90_cyan_personal_car_minimap.png",
+            "/tmp/stage561_real/red_suv_e90.png",
+            "/tmp/stage561_real/e90_c04_15s.png",
+            "/tmp/stage561_real/e90_c04_45s.png",
+        ]
+        for negPath in realNegPaths {
+            if let negPB = loadPNGAsBGRAPixelBuffer(path: negPath) {
+                let navNeg = WorldModelV3Pipeline.scanMinimapNavigation(negPB, allowPostArrivalUnringedPayNSpray: true)
+                XCTAssertFalse(navNeg.destFromPostArrivalUnringed, "Stage-5.6.2 unringed detector must NOT false-positive on \(negPath)")
+            }
+        }
+    }
 }
 
 #if !canImport(XCTest)
@@ -2780,6 +2875,10 @@ struct CorridorFusionSensorSwiftTestingBridge {
     @Test func stage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR() throws {
         try CorridorFusionSensorTests().testStage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR()
     }
+
+    @Test func stage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock() throws {
+        try CorridorFusionSensorTests().testStage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock()
+    }
 }
 
 @_cdecl("ps5_run_corridor_sensor_tests")
@@ -2883,6 +2982,9 @@ public func ps5_run_corridor_sensor_tests() -> Int32 {
         }),
         ("CorridorFusionSensorTests.testStage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR", {
             try CorridorFusionSensorTests().testStage561SedanOnlyClassifierOwnRedSUVPersonalCarIconAndMapCardOCR()
+        }),
+        ("CorridorFusionSensorTests.testStage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock", {
+            try CorridorFusionSensorTests().testStage562PostArrivalUnringedPayNSprayOpenBayCourtyardLock()
         }),
     ]
     DirectTestRecorder.shared.failures.removeAll()
