@@ -24710,6 +24710,154 @@ test("Pit Stop 217 (v186-map-entry-bus-audit-and-respawn-cure — 3/3 Post-Loadi
   assert.equal(sawRealMap, true, "genuine sustained >=0.8s seated vehicle after loading MUST still open Map!");
 });
 
+test("Pit Stop 218 (v187-trunk-flank-trailer-veto-and-evade-foot-cure — 1/3 Sedan Rear Trunk `撬開`/`關閉` Mid-Wake Abort & Side-Door Flank on E217 c14): (a) `撬開` appearing mid-`steal_wake_cam_wait` aborts `steal_car` immediately (0 `steal_hold_tri`, `trunkFlankCandidate: true`), (b) `A 關閉` aborts `steal_car` while Pause `關閉選單 ○` is ignored, (c) `steal_and_sell_car` executes 1.2s K6-clean `pos:trunk_to_driver_door_flank` on sedan trunk while box truck (`egoTallBoxy=true`) returns `trunkFlankCandidate: false`!", () => {
+  // (a) Mid-wake `撬開` aborts BEFORE steal_hold_tri!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_car", { assumeAtDoor: true });
+  let resA = null, holdTri = 0;
+  for (let i = 0; i < 25; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.09, motion: 2.0,
+      v3LiveOCRSample: i >= 4 ? ["撬開"] : [],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.26 },
+    }));
+    if (r.done) { resA = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_hold_tri") holdTri++;
+  }
+  assert.equal(holdTri, 0, "must abort on mid-wake '撬開' BEFORE ever holding triangle!");
+  assert.ok(resA && resA.cargoDoorVetoed === true && resA.trunkFlankCandidate === true, `expected sedan trunkFlankCandidate=true, got ${JSON.stringify(resA)}`);
+
+  // (b) `A 關閉` aborts immediately, while Pause `關閉選單 ○` is NOT treated as trunk close; box truck sets trunkFlankCandidate=false!
+  const hClose = createHost({ matcher: () => 0.0 });
+  hClose.start("steal_car", { assumeAtDoor: true });
+  const rClose = hClose.tick(makeObs({
+    dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.17, v3LiveOCRSample: ["A 關閉"],
+  }));
+  assert.equal(rClose.done, true);
+  assert.equal(rClose.result.cargoDoorVetoed, true);
+
+  const hBox = createHost({ matcher: () => 0.0 });
+  hBox.start("steal_car", { assumeAtDoor: true });
+  const rBox = hBox.tick(makeObs({
+    dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.35, v3LiveOCRSample: ["撬開"],
+    traffic: { egoVehicle: { egoTallBoxy: true } },
+  }));
+  assert.equal(rBox.done, true);
+  assert.equal(rBox.result.cargoDoorVetoed, true);
+  assert.equal(rBox.result.trunkFlankCandidate, false, "tall boxy truck rear cargo MUST NOT flank as sedan!");
+
+  const hMenuClose = createHost({ matcher: () => 0.0 });
+  hMenuClose.start("steal_car", { assumeAtDoor: true });
+  const rMenuClose = hMenuClose.tick(makeObs({
+    dt: 0.10, s1: "on_foot", qteCls: 1, vehFrac: 0.25, v3LiveOCRSample: ["關閉選單 ○"],
+  }));
+  assert.equal(rMenuClose.done, false, "Pause/Map '關閉選單 ○' MUST NOT false-trigger cargo_door_pry_veto!");
+
+  // (c) End-to-end steal_and_sell_car executes 1.2s K6-clean pos:trunk_to_driver_door_flank!
+  const hE2E = createHost({ matcher: () => 0.0 });
+  hE2E.start("steal_and_sell_car", { continuous: true, assumeAtDoor: true, disableSurvivalReflex: true, autoMarkPayNSpray: false });
+  let flankTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hE2E.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.12, motion: 1.5,
+      v3LiveOCRSample: i < 2 ? ["撬開"] : [],
+      upperHoodLCR: [0.80, 0.80, 0.80],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:trunk_to_driver_door_flank") flankTicks++;
+  }
+  assert.ok(flankTicks >= 10, `steal_and_sell_car MUST execute 1.2s pos:trunk_to_driver_door_flank, got ${flankTicks}`);
+});
+
+test("Pit Stop 218 (v187-trunk-flank-trailer-veto-and-evade-foot-cure — 2/3 Detached Semi-Trailer Contact-Dock Veto & pos:commercial_trailer_skip on E217 c12/c15): (a) close 40-ft container trailer (qte=0, vf=0.28, cars=[{area:0.194, dist:0.22, topY:0.194, h:0.78, cx:+0.68, isOversizedCommercial:true, isSedanCandidate:false}]) emits 0 lock_dock_at_door and fires pos:commercial_trailer_skip steering LEFT away (0 K6 masks), (b) genuine sellable sedan next to distant truck STILL approaches/docks cleanly!", () => {
+  // (a) Exact E217 c15 f=2214 shipping container trailer!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let dockTicks = 0, skipTicks = 0, awayLeftTicks = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.285, roadFrac: 0.30, motion: 2.0,
+      upperHoodLCR: [0.75, 0.32, 0.25],
+      corridorDepth9: [0.80, 0.78, 0.75, 0.65, 0.32, 0.25, 0.20, 0.22, 0.25],
+      corridorRoad9:  [0.5, 0.5, 0.5, 0.4, 0.2, 0.1, 0.0, 0.0, 0.0],
+      traffic: {
+        egoCarVisible: false, egoCarCoverage: 0.195,
+        cars: [{ area: 0.1944, cx: 0.679, dist: 0.219, h: 0.778, topY: 0.194, isOversizedCommercial: true, isSedanCandidate: false, isParked: false }],
+      },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_dock_at_door") dockTicks++;
+    if (r.action.tag === "pos:commercial_trailer_skip") {
+      skipTicks++;
+      if (r.action.lx <= -0.50 && r.action.ly <= -0.75) awayLeftTicks++;
+    }
+  }
+  assert.equal(dockTicks, 0, "MUST NEVER dock onto detached oversized commercial trailer!");
+  assert.ok(skipTicks >= 20 && awayLeftTicks >= 20, `MUST fire pos:commercial_trailer_skip steering LEFT away from cx=+0.68, got skip=${skipTicks} awayL=${awayLeftTicks}`);
+
+  // (b) Genuine sellable sedan with distant truck in background STILL docks cleanly (0 commercial_trailer_skip)!
+  const hSed = createHost({ matcher: () => 0.0 });
+  hSed.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  let sedSkip = 0, sedDock = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hSed.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 1, vehFrac: 0.22, roadFrac: 0.40, motion: 1.5,
+      upperHoodLCR: [0.60, 0.35, 0.60],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.5, 0.35, 0.5, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+      traffic: {
+        cars: [
+          { area: 0.12, cx: 0.0, dist: 0.20, isOversizedCommercial: false, isSedanCandidate: true, isParked: true },
+          { area: 0.09, cx: 0.75, dist: 0.40, isOversizedCommercial: true, isSedanCandidate: false, isParked: false },
+        ],
+      },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:commercial_trailer_skip") sedSkip++;
+    if (r.action.tag === "pos:lock_dock_at_door") sedDock++;
+  }
+  assert.equal(sedSkip, 0, "sellable sedan with nearby truck MUST NOT trigger commercial_trailer_skip!");
+  assert.ok(sedDock >= 1, `sellable sedan MUST still dock cleanly, got ${sedDock}`);
+});
+
+test("Pit Stop 218 (v187-trunk-flank-trailer-veto-and-evade-foot-cure — 3/3 On-Foot `evade_police_drive` <=0.50s Drop & Stale Latch Clear on E217 c09/c10 + `#1579` loading nit): (a) stale `causalVehicleLatch: true` on `s1='on_foot', gps=0, vf=0.005, !egoCarVisible` drops into `pos:evade_police_sprint` by 0.50s and NEVER bounces back to `evade_police_drive` on later `cov=0.18` shadow blip, (b) `s1='loading'` clears `__FSM_VEHICLE_EVER_MOVED__=false`!", () => {
+  // (a) Stale causalVehicleLatch on foot -> drops <= 0.50s and stays in evade_police_sprint!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+  let firstSprintTick = -1, driveAfterSprint = 0, seatSwitch = 0;
+  for (let i = 0; i < 35; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", s1ActiveStates: ["is_on_foot", "is_wanted"],
+      isWanted: true, wantedLevel: 1, engineRunning: false,
+      minimapGpsConf: 0.0, gpsDetected: false,
+      vehFrac: i >= 12 && i <= 16 ? 0.045 : 0.005,
+      traffic: { egoCarVisible: false, egoCarCoverage: i >= 12 && i <= 16 ? 0.18 : 0.005 },
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.78, 0.8, 0.75, 0.7, 0.65],
+      corridorRoad9:  [0.2, 0.4, 0.6, 0.7, 0.7, 0.6, 0.4, 0.2, 0.1],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:evade_police_sprint" && firstSprintTick < 0) firstSprintTick = i;
+    if (firstSprintTick >= 0 && r.action.tag === "pos:evade_police_drive") driveAfterSprint++;
+    if (r.action.tag === "pos:passenger_seat_switch_probe") seatSwitch++;
+  }
+  assert.ok(firstSprintTick >= 0 && firstSprintTick <= 6, `on-foot vf<0.06 !egoCarVisible MUST drop to evade_police_sprint <=0.50s (tick<=6), got ${firstSprintTick}`);
+  assert.equal(driveAfterSprint, 0, `MUST NEVER bounce back to evade_police_drive on fence shadow cov=0.18 blip, got ${driveAfterSprint}`);
+  assert.equal(seatSwitch, 0, "MUST emit 0 passenger_seat_switch_probe on foot!");
+
+  // (b) `#1579` hygiene nit: s1='loading' clears __FSM_VEHICLE_EVER_MOVED__=false!
+  const hNit = createHost({ matcher: () => 0.0 });
+  hNit.start("steal_and_sell_car", { continuous: true, disableSurvivalReflex: true });
+  hNit.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+  hNit.tick(makeObs({ dt: 0.10, s1: "loading" }));
+  assert.equal(hNit.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__, false, "s1='loading' must clear stale __FSM_VEHICLE_EVER_MOVED__!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -1048,14 +1048,32 @@
           surrenderPromptEv = true;
         }
       }
+      const hasVfEv = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+      const vfEv = hasVfEv ? Number(obs.vehFrac) : 1.0;
+      const noEgoCarEv = Boolean(!obs.traffic || typeof obs.traffic !== "object" || obs.traffic.egoCarVisible !== true);
+      // v187 (#1583 E217 c09/c10 on-foot chain-link fence `evade_police_drive` cure!):
+      // Never stay in `evade_police_drive` (holding R2 on foot!) when `s1 === "on_foot"` AND `vehFrac < 0.06`
+      // AND `!egoCarVisible` (with `!gpsActive`) for >= 0.50s — drop immediately to `pos:evade_police_sprint`
+      // and clear `everInVehicle` so fence-shadow `cov` flickers never bounce back into `evade_police_drive`!
+      const onFootZeroCarEv = Boolean(
+        s1 === "on_foot" &&
+        !egoCarCrossModalEv &&
+        !gpsActive &&
+        hasVfEv &&
+        vfEv < 0.06 &&
+        noEgoCarEv
+      );
       const egoCarMissingEv = Boolean(
         s1 === "on_foot" && !egoCarCrossModalEv && !gpsActive &&
         obs.traffic && typeof obs.traffic === "object" &&
         obs.traffic.egoCarVisible !== true &&
         (Number(obs.traffic.egoCarCoverage) || 0) < 0.10
       );
-      const onFootEjectNeedSec = surrenderPromptEv ? 0.25 : (egoCarMissingEv ? 1.0 : 2.0);
+      const onFootEjectNeedSec = surrenderPromptEv ? 0.25 : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0));
       const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec;
+      if (confirmedEjectedOnFoot && onFootZeroCarEv) {
+        everInVehicle = false;
+      }
       const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;

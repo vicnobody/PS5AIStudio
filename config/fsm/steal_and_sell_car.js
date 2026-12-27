@@ -2428,6 +2428,7 @@
       if (obsPl.s1 === "loading") {
         postLoadingGraceLeftSec = 3.0;
         postLoadingInVehStreakSec = 0;
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
         return;
       }
       if (postLoadingGraceLeftSec > 0) {
@@ -2567,6 +2568,7 @@
     let railingUturnCount = 0;
     let consecutiveStealFails = 0;
     let failedWalkawayCount = 0;
+    let trunkFlankAttempts = 0;
     let suppressFlankingNext = false;
     let relevelHorizonTotalSec = 0;
     let relevelAltPitchSign = -1.0;
@@ -3104,8 +3106,11 @@
                 clearStolenSedanConfirmation();
                 continue;
               }
-              if (evRes && evRes.inVehicle) {
+              if (evRes && evRes.inVehicle === true) {
                 causalVehicleLatched = true;
+              } else if (evRes && evRes.inVehicle === false) {
+                // v187 (#1583 E217 c09/c10): Clear stale vehicle latch when evade_police_sf confirms we are on foot!
+                causalVehicleLatched = false;
               }
             }
           }
@@ -4767,6 +4772,7 @@
                 }
                 consecutiveStealFails = 0;
                 failedWalkawayCount = 0;
+                trunkFlankAttempts = 0;
                 suppressFlankingNext = false;
                 onFootNoVehicleSec = 0;
                 if (stealRes && stealRes.ok) {
@@ -4789,6 +4795,41 @@
                   reason: (stealRes && stealRes.reason) || "steal_failed",
                   summary: summary,
                 };
+              }
+              // v187 (#1583 E217 c14 purple sports sedan rear trunk `撬開`/`關閉` cure!):
+              // When steal_car aborts on a sellable sedan/SUV rear trunk (`trunkFlankCandidate: true`), do NOT
+              // run a 5s walkaway away from the free car! Execute a crisp 1.2s side-door flank around the rear
+              // fender (`pos:trunk_to_driver_door_flank`, K6-clean `on_foot`, water-shielded) to reach the driver door!
+              if (stealRes && stealRes.cargoDoorVetoed && stealRes.trunkFlankCandidate && trunkFlankAttempts < 2 && ctx.obs && ctx.obs.s1 === "on_foot" && !globalShadow) {
+                trunkFlankAttempts++;
+                const tfSign = (trunkFlankAttempts % 2 === 1) ? -1.0 : 1.0;
+                let tfT = 0;
+                while (tfT < 1.2 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                  cycleYielded = true;
+                  const C_tf = globalThis.__FSM_DRIVING_CORE__;
+                  const geoTf = (C_tf && typeof C_tf.readMinimapGeoShield === "function") ? C_tf.readMinimapGeoShield(ctx.obs) : null;
+                  let tfLx = tfT < 0.5 ? Number((tfSign * 0.85).toFixed(3)) : Number((-tfSign * 0.35).toFixed(3));
+                  let tfLy = tfT < 0.5 ? -0.35 : -0.80;
+                  let tfRx = tfT < 0.5 ? Number((-tfSign * 0.30).toFixed(3)) : Number((-tfSign * 0.35).toFixed(3));
+                  if (geoTf && (geoTf.cliffActive || geoTf.waterAhead >= 0.25)) {
+                    tfLx = Number(geoTf.cliffLx.toFixed(3));
+                    tfLy = Number(Math.max(0.0, geoTf.cliffLy).toFixed(3));
+                    tfRx = Number(geoTf.cliffRx.toFixed(3));
+                  }
+                  yield { lx: tfLx, ly: tfLy, rx: tfRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:trunk_to_driver_door_flank" };
+                  const tfdt = stepDt(ctx.obs);
+                  tfT += tfdt;
+                  onFootNoVehicleSec += tfdt;
+                }
+                if (!continuous && attempt >= maxAttempts) {
+                  return {
+                    ok: false,
+                    stage: "steal_car",
+                    reason: stealRes.reason || "cargo_door_pry_veto",
+                    summary: summary,
+                  };
+                }
+                continue;
               }
               // Pit Stop 7 (#457 Fix 1 + Fix 2) + Epoch 11 Mid-Run Hotfix #1:
               // 1) Re-level camera horizon (`ry: -0.50, rx: 0` for 0.95s inside K6-clean `qte_lockpick`) whenever steal_car fails on foot!

@@ -268,19 +268,27 @@
       lockpick: {},
     }, c);
 
-    // Pit Stop 87 (#850) + Pit Stop 90 (#868 E90 c09 `△ 打開` behind black SUV!):
-    // Immediately abort if live OCR reports `撬開` / `打開` / `pry` / `open trunk` (rear cargo/trunk prompt, NOT a cab door!).
+    // Pit Stop 87 (#850) + Pit Stop 90 (#868 E90 c09 `△ 打開` behind black SUV!) + v187 (#1583 E217 c14 purple sedan trunk):
+    // Immediately abort if live OCR reports `撬開` / `打開` / `關閉` (excluding Pause/Map `關閉選單`!) / `pry` / `open trunk`!
     function hasCargoPryPromptOcr(obs) {
       if (!obs || typeof obs !== "object") return false;
+      if (obs.s1 === "menu" || obs.s1 === "map") return false;
       const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < fields.length; i++) {
         const val = fields[i];
         if (!val) continue;
         const txt = Array.isArray(val) ? val.join(" ") : String(val);
         const low = txt.toLowerCase();
+        const isMenuOrMapClose = Boolean(
+          txt.indexOf("關閉選單") >= 0 ||
+          txt.indexOf("儲存遊戲") >= 0 ||
+          txt.indexOf("設定目的地") >= 0 ||
+          txt.indexOf("給點顏色噴漆店") >= 0
+        );
         if (
           txt.indexOf("撬開") >= 0 ||
           txt.indexOf("打開") >= 0 ||
+          (!isMenuOrMapClose && txt.indexOf("關閉") >= 0) ||
           low.indexOf("pry") >= 0 ||
           low.indexOf("open trunk") >= 0
         ) {
@@ -288,6 +296,26 @@
         }
       }
       return false;
+    }
+
+    function makeCargoPryVetoRes(obsPry) {
+      const trP = (obsPry && obsPry.traffic && typeof obsPry.traffic === "object") ? obsPry.traffic : null;
+      const evP = (trP && trP.egoVehicle && typeof trP.egoVehicle === "object") ? trP.egoVehicle : null;
+      const C_p = globalThis.__FSM_DRIVING_CORE__;
+      const clsP = (C_p && typeof C_p.inspectEgoVehicleClass === "function") ? C_p.inspectEgoVehicleClass(obsPry) : null;
+      const isCommercialPry = Boolean(
+        (evP && (evP.egoTallBoxy === true || evP.egoOversizedCommercial === true || evP.egoYellowHeavy === true)) ||
+        (clsP && (clsP.unsellableCommercial || clsP.heavyWorkPrompt || clsP.trailerDetachPrompt || clsP.ownRedSuv))
+      );
+      return {
+        ok: false,
+        reason: "cargo_door_pry_veto",
+        cargoDoorVetoed: true,
+        trunkFlankCandidate: !isCommercialPry,
+        airStealVetoed: true,
+        bypassed: false,
+        elapsed: 0,
+      };
     }
 
     if (ctx.obs && ctx.obs.s1 === "menu") {
@@ -312,7 +340,7 @@
       return { ok: false, reason: "aborted_in_combat", inCombat: true, bypassed: false, elapsed: 0 };
     }
     if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) {
-      return { ok: false, reason: "cargo_door_pry_veto", cargoDoorVetoed: true, airStealVetoed: true, bypassed: false, elapsed: 0 };
+      return makeCargoPryVetoRes(ctx.obs);
     }
     // v166-pit194 (#1328/#1330 E194 c01 `[△] 租賃（免費）` / `LOMBIKE` / `LOMB/KE` street bicycle rack):
     // Veto boarding BEFORE `steal_wake_cam` presses `△` so Jason NEVER rents a free LOMBIKE bicycle on foot!
@@ -567,6 +595,7 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vWk1 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vWk1) return vWk1;
@@ -574,11 +603,13 @@
       }
       t = 0;
       while (t < o.wakeWaitSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         const mw = Number(ctx.obs.motion) || 0;
         if (mw > maxDoorApproachMotion) maxDoorApproachMotion = mw;
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vWk2 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vWk2) return vWk2;
@@ -613,6 +644,7 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vHt1 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vHt1) return vHt1;
@@ -620,12 +652,14 @@
       }
       t = 0;
       while (t < o.holdSettleSec && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         const m = Number(ctx.obs.motion) || 0;
         if (m > maxMotionAfterHoldTri) maxMotionAfterHoldTri = m;
         if (m > maxDoorApproachMotion) maxDoorApproachMotion = m;
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vHt2 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vHt2) return vHt2;
@@ -934,6 +968,7 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry" };
         const dtr1 = stepDt(ctx.obs);
         rtTri += dtr1;
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vRt1 = updateBoardCommercialGuard(ctx.obs, dtr1);
         if (vRt1) return vRt1;
@@ -942,9 +977,11 @@
       let rtSet = 0;
       const rtSetCap = Math.min(0.55, Math.max(0.05, Number(o.holdSettleSec) || 0.55));
       while (rtSet < rtSetCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry_settle" };
         const dtr2 = stepDt(ctx.obs);
         rtSet += dtr2;
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vRt2 = updateBoardCommercialGuard(ctx.obs, dtr2);
         if (vRt2) return vRt2;
@@ -1013,10 +1050,12 @@
             updateSeatedDebounce(ctx.obs, dt);
           }
         }
+        if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
         brokeWindow = true;
         let sawInVehicleDuringBreak = false;
         let t = 0;
         while (t < o.breakWindowHoldSec && !checkSeatedNow(ctx.obs)) {
+          if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
           yield { buttons: ["square"], stage: "qte_mash_square", tag: "steal_break_window" };
           const dt = stepDt(ctx.obs);
           t += dt;
@@ -1025,6 +1064,7 @@
         if (checkSeatedNow(ctx.obs)) sawInVehicleDuringBreak = true;
         t = 0;
         while (t < o.breakWindowSettleSec && !checkSeatedNow(ctx.obs)) {
+          if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
           if (t >= 0.8 && matchTopdownHotwireSig(ctx) >= 0.60) {
             break;
           }
