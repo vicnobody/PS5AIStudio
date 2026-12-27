@@ -3606,10 +3606,15 @@
     if (!ev && !trailerDetachPrompt && !heavyWorkPrompt) {
       return { hasField: false, ownRedSuv: false, unsellableCommercial: false, heavyWorkPrompt: false };
     }
-    // Pit Stop 92 (#876 E92 c04..c07 black Maibatsu Penumbra sedan `egoHeightFrac=0.403, egoTopY=0.542, egoTallBoxy=false`!):
-    // Normal sedans span `y=0.54..0.95` (`egoHeightFrac ~ 0.40`)! NEVER bail on `egoHeightFrac >= 0.34`!
-    // Only bail for commercial height on true towering silhouette (`egoTallBoxy === true || egoTopY <= 0.36`),
-    // plus `egoYellowHeavy`, `鬆開` semi-trailer prompt, `移動貨叉`/`移動機械手臂` heavy work prompts, and `egoOwnRedSuvRisk`!
+    // Pit Stop 92 (#876 E92 c04..c07 black Maibatsu Penumbra sedan `egoHeightFrac=0.403, egoTopY=0.542, egoTallBoxy=false`!)
+    // + v174-e204-gwagon-bridge-cure (#1455 E204 c01 `446 ft` Relay-Sell bailout on sellable `$2,370` White `貝飛特 迪布達` G-Wagon!):
+    // Under a low overpass, a tall boxy sellable SUV/G-Wagon measures `egoTopY=0.375..0.389, egoHeightFrac=0.528..0.569, egoTallBoxy=true`
+    // with ZERO commercial OCR! NEVER bail out an SUV/G-Wagon from pure geometry alone:
+    //   - Require extreme cargo-wall silhouette (`(egoTopY <= 0.32 && egoHeightFrac >= 0.60) || egoTopY <= 0.30`) when live
+    //     geometry metrics exist (preserving `Pit Stop 92` towering box truck `egoTopY=0.31, egoHeightFrac=0.62`, plus synthetic
+    //     tests that omit `egoTopY`/`egoHeightFrac`), AND
+    //   - Suppress pure-geometry OCR-free `unsellableCommercial` whenever Pay 'n' Spray GPS/dest is ALREADY active!
+    //   - Keep `ownRedSuv`, `trailerDetachPrompt`, `heavyWorkPrompt` (all commercial/moped/truck OCR), and `egoYellowHeavy` 100% active!
     const hasRedFracEv = Boolean(ev && ev.egoRedFrac !== undefined && ev.egoRedFrac !== null && Number.isFinite(Number(ev.egoRedFrac)));
     const hasHFracEv = Boolean(ev && ev.egoHeightFrac !== undefined && ev.egoHeightFrac !== null && Number.isFinite(Number(ev.egoHeightFrac)));
     const redSuvSuppressedByLowRed = Boolean(
@@ -3617,20 +3622,34 @@
       (hasHFracEv && Number(ev.egoHeightFrac) < 0.35)
     );
     const ownRedSuv = Boolean(ev && ev.egoOwnRedSuvRisk === true && !redSuvSuppressedByLowRed);
-    const tallSilhouette = Boolean(
-      ev &&
-      Number.isFinite(Number(ev.egoTopY)) &&
-      Number(ev.egoTopY) > 0 &&
-      Number(ev.egoTopY) <= 0.36
+    const topYValEv = hasTopYEv ? Number(ev.egoTopY) : 1.0;
+    const hFracValEv = hasHFracEv ? Number(ev.egoHeightFrac) : 0.0;
+    const extremeCargoWallGeometry = Boolean(
+      ev && (
+        (hasTopYEv && topYValEv <= 0.30) ||
+        (hasTopYEv && hasHFracEv && topYValEv <= 0.34 && hFracValEv >= 0.575) ||
+        (ev.egoTallBoxy === true && !hasTopYEv && !hasHFracEv)
+      )
+    );
+    const hasActivePayNSprayGpsForClass = Boolean(
+      obs && (
+        Boolean(obs.gpsDetected) ||
+        (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
+        Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true)
+      )
+    );
+    const pureGeoBoxTruck = Boolean(
+      !hasActivePayNSprayGpsForClass && (
+        extremeCargoWallGeometry ||
+        Boolean(ev && ev.egoOversizedCommercial === true)
+      )
     );
     const unsellableCommercial = Boolean(
       trailerDetachPrompt ||
       heavyWorkPrompt ||
-      tallSilhouette ||
+      pureGeoBoxTruck ||
       (ev && (
-        ev.egoTallBoxy === true ||
         ev.egoYellowHeavy === true ||
-        ev.egoOversizedCommercial === true ||
         (Number(ev.egoYellowFrac) || 0) >= 0.18
       ))
     );

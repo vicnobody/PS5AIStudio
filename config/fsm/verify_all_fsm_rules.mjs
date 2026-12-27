@@ -22828,6 +22828,110 @@ test("Pit Stop 204 (#1415/#1420 v173 — 6/6 `塔鋸 拉格諾` Moped & `AGRICOR
   assert.equal(dubsta.unsellableCommercial, false, "Sellable 貝飛特 迪布達 MUST stay safe!");
 });
 
+test("Pit Stop 204 (#1455 v174-e204-gwagon-bridge-cure — 1/3 Sellable G-Wagon Overpass `egoTallBoxy` Protection): E204 c01 `$2,370` White `貝飛特 迪布達` (`egoTopY=0.389, egoHeightFrac=0.542, egoTallBoxy=true, ocr=[]`) NEVER triggers `own_car_or_nonsedan_bailout`, and active Pay 'n' Spray GPS suppresses OCR-free pure-geometry bailout — while extreme box truck (`egoTopY=0.31, egoHeightFrac=0.62`), commercial OCR vans, and Own Red SUV STILL bail!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  // (a) Exact E204 c01 f=1223..1243 G-Wagon under low overpass -> MUST stay unsellableCommercial=false!
+  const gWagon = C.inspectEgoVehicleClass(makeObs({
+    s1: "in_vehicle", v3LiveOCRSample: [],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoHeightFrac: 0.542, egoTopY: 0.389, egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0.0, egoYellowHeavy: false } },
+  }));
+  assert.equal(gWagon.unsellableCommercial, false, "E204 c01 G-Wagon (egoTopY=0.389, egoHeightFrac=0.542, ocr=[]) MUST NOT flag unsellableCommercial!");
+
+  // End-to-end opt_a_toggle_shield on E204 c01 G-Wagon -> MUST NOT bail out!
+  const hOpt = createHost({ matcher: () => 0.0 });
+  hOpt.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true });
+  let optRes = null;
+  for (let i = 0; i < 25; i++) {
+    const r = hOpt.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 3.0, minimapDiff: 4.0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoHeightFrac: 0.542, egoTopY: 0.389, egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0.0, egoYellowHeavy: false } },
+    }));
+    if (r.done) { optRes = r.result; break; }
+  }
+  assert.equal(optRes && optRes.reason, "slice_complete", `E204 c01 G-Wagon under overpass MUST NOT bail out! got ${JSON.stringify(optRes)}`);
+
+  // (b) Pure-geometry box truck suppressed when Pay 'n' Spray GPS is already locked, STILL bails without GPS!
+  const boxNoGps = C.inspectEgoVehicleClass(makeObs({
+    s1: "in_vehicle", minimapGpsConf: 0.0,
+    traffic: { egoVehicle: { egoHeightFrac: 0.62, egoTopY: 0.31, egoTallBoxy: true, egoRedFrac: 0.0, egoYellowHeavy: false } },
+  }));
+  assert.equal(boxNoGps.unsellableCommercial, true, "Extreme box truck without GPS (0.31/0.62) MUST still bail!");
+  const boxWithGps = C.inspectEgoVehicleClass(makeObs({
+    s1: "in_vehicle", minimapGpsConf: 0.85,
+    traffic: { egoVehicle: { egoHeightFrac: 0.62, egoTopY: 0.31, egoTallBoxy: true, egoRedFrac: 0.0, egoYellowHeavy: false } },
+  }));
+  assert.equal(boxWithGps.unsellableCommercial, false, "OCR-free pure-geometry bailout MUST be suppressed once Pay 'n' Spray GPS is locked!");
+  const ownRedWithGps = C.inspectEgoVehicleClass(makeObs({
+    s1: "in_vehicle", minimapGpsConf: 0.85,
+    traffic: { egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.35, egoHeightFrac: 0.42, egoTopY: 0.50 } },
+  }));
+  assert.equal(ownRedWithGps.ownRedSuv, true, "Own Red SUV protection MUST remain 100% active even with GPS!");
+});
+
+test("Pit Stop 204 (#1455 v174-e204-gwagon-bridge-cure — 2/3 Relay-Sell Idle-Cinematic HUD Wake Before Opening Map): stationary startup `in_vehicle` (`gps=0, mm=0.48`) yields K6-clean `pos:relay_hud_wake` (`r2=0.25, stage='driving'`) up to 1.2s and skips Map open immediately when GTA restores active Cyan GPS!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  let mapCalls = 0;
+  h.sandbox.registerSkill("set_paynspray_waypoint", function* () { mapCalls++; return { ok: true, reason: "paynspray_waypoint_set" }; });
+  h.sandbox.registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 1.0 }; });
+  h.start("steal_and_sell_car", { autoMarkPayNSpray: true, continuous: false, alreadyInVehicle: true, maxDriveSec: 2.0 });
+  let wakeTicks = 0;
+  for (let i = 0; i < 30; i++) {
+    const gpsRestored = i >= 5;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: gpsRestored ? 3.0 : 0.48,
+      minimapGpsConf: gpsRestored ? 0.90 : 0.0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:relay_hud_wake") {
+      wakeTicks++;
+      assert.equal(r.action.r2, 0.25);
+      assert.equal(r.action.l2, 0);
+    }
+  }
+  assert.ok(wakeTicks >= 4 && wakeTicks <= 7, `expected brief ~0.5s pos:relay_hud_wake before GPS restores, got ${wakeTicks}`);
+  assert.equal(mapCalls, 0, `restoring active Cyan GPS during relay HUD wake MUST skip Map open (0 set_paynspray_waypoint calls), got ${mapCalls}`);
+});
+
+test("Pit Stop 204 (#1455 v174-e204-gwagon-bridge-cure — 3/3 Under-Bridge Minimap Trap Override on Live Swift (`waterFrac=undefined, ocr=[]`)): `roadAhead>=0.80 && landConf>=0.85 && waterAhead<=0.05` persisting >=8.0s inside `swim_to_shore_sf` latches 12s lateral `pos:swim_to_shore_under_bridge` breakout (0 K6 masks, |rx|<=0.42, alternating side across cycles) and clears immediately once `waterAhead>=0.15` reappears!", () => {
+  const h = createHost({ matcher: (_r, sig) => (sig && sig.id === "swim_dive_r1_prompt_v1" ? 0.85 : 0.0) });
+  h.start("swim_to_shore_sf", { maxDurationSec: 24.0 });
+  let bridgeBreakoutTicks = 0, clearedBackToShoreTicks = 0;
+  const firstBreakoutSigns = new Set();
+  for (let i = 0; i < 180; i++) {
+    const clearedBridge = i >= 150;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "in_water",
+      motion: 10.0,
+      waterFrac: undefined,
+      v3LiveOCRSample: [],
+      roadFrac: 0.24,
+      upperHoodLCR: [0.65, 0.70, 0.65],
+      corridorDepth9: [0.6, 0.65, 0.7, 0.7, 0.7, 0.7, 0.7, 0.65, 0.6],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: clearedBridge
+        ? { landBearing: 0.85, landConf: 0.90, roadAhead: 0.0, waterAhead: 0.45, waterLeft: 0.50, waterRight: 0.10 }
+        : { landBearing: 0.0, landConf: 1.0, roadAhead: 1.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `tick ${i} MUST have 0 K6 masks`);
+    if (!clearedBridge && r.action.tag === "pos:swim_to_shore_under_bridge") {
+      bridgeBreakoutTicks++;
+      assert.ok(Math.abs(r.action.rx) <= 0.45 + 1e-6, `on_foot rx MUST stay within K6 [-0.45,+0.45], got ${r.action.rx}`);
+      firstBreakoutSigns.add(Math.sign(r.action.lx));
+    }
+    if (clearedBridge && r.action.tag === "pos:swim_to_shore_stroke") {
+      clearedBackToShoreTicks++;
+    }
+  }
+  assert.ok(bridgeBreakoutTicks >= 50, `E204 c17 under-bridge trap MUST trigger sustained pos:swim_to_shore_under_bridge breakout after 8.0s, got ${bridgeBreakoutTicks}`);
+  assert.equal(firstBreakoutSigns.size, 1, "each 12s under-bridge breakout cycle must hold 1 committed lateral direction without oscillating");
+  assert.ok(clearedBackToShoreTicks >= 15, `clearing bridge deck (waterAhead=0.45) MUST immediately resume normal shore stroke, got ${clearedBackToShoreTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

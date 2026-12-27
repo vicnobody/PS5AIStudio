@@ -2552,6 +2552,14 @@
     let rev180PhaseASec = Number(globalThis.__SWIM_REV180_PHASEA_SEC__) || 0;
     let rev180TurnSign = Number(globalThis.__SWIM_REV180_TURN_SIGN__) || -1.0;
     let rearLandTurnSign = 0;
+    // v174-e204-gwagon-bridge-cure (#1455 E204 c16..c19 318s under-bridge minimap roadAhead=1.0 trap!):
+    // Persist across `swim_to_shore_sf` re-entries so overhead wooden/concrete bridge decks painting
+    // `roadAhead>=0.80 && landConf>=0.85 && waterAhead<=0.05` over live water trigger a 12s lateral breakout
+    // (`pos:swim_to_shore_under_bridge`, alternating side every 12s) even when `waterFrac=undefined` & `ocr=[]`!
+    let underBridgeTrapSec = Number(globalThis.__SWIM_UNDER_BRIDGE_TRAP_SEC__) || 0;
+    let underBridgeBreakoutLeftSec = Number(globalThis.__SWIM_UNDER_BRIDGE_BREAKOUT_LEFT_SEC__) || 0;
+    let underBridgeTurnSec = Number(globalThis.__SWIM_UNDER_BRIDGE_TURN_SEC__) || 0;
+    let underBridgeBreakoutDir = Number(globalThis.__SWIM_UNDER_BRIDGE_DIR__) || 1.0;
     let detourCompletedCount = Number(globalThis.__SWIM_DETOUR_COMPLETED_COUNT__) || 0;
     let swimHoodAnchor = null;
     let noDivePromptSec = 0;
@@ -2709,15 +2717,26 @@
             (!mgExitPre && exitRoadFracPre >= 0.02)
           ))
         );
-        // v139-pit164 (#1135): Never let a water-edge `s1="on_foot"` flicker abort an active 180° reverse back-out
-        // before Phase A+B finishes unless Jason is genuinely on dry land/road!
-        if (s1 === "in_vehicle" || (outOfWaterSec >= p.shoreExitConfirmSec && !(rev180LeftSec > 0 && !genuinelyOnDryLand))) {
+        const mgBridgeTrapExit = Boolean(
+          mgExitPre &&
+          (Number(mgExitPre.roadAhead) || 0) >= 0.80 &&
+          (Number(mgExitPre.landConf) || 0) >= 0.85 &&
+          (Number(mgExitPre.waterAhead) || 0) <= 0.05
+        );
+        // v139-pit164 (#1135) + v174 (#1455): Never let a water-edge `s1="on_foot"` flicker abort an active 180°
+        // reverse back-out OR an active 12s under-bridge lateral breakout while overhead bridge deck still reads roadAhead>=0.80!
+        if (s1 === "in_vehicle" || (outOfWaterSec >= p.shoreExitConfirmSec && !(rev180LeftSec > 0 && !genuinelyOnDryLand) && !(underBridgeBreakoutLeftSec > 0 && mgBridgeTrapExit))) {
           globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
           globalThis.__SWIM_SEAWALL_SWEEP_PHASE__ = 0;
           globalThis.__SWIM_SEAWALL_TRAP_SEC__ = 0;
           globalThis.__SWIM_DETOUR_LEFT_SEC__ = 0;
           globalThis.__SWIM_DETOUR_AWAY_SEC__ = 0;
           globalThis.__SWIM_FAILED_LADDER_CLIMBS__ = 0;
+          if (s1 === "in_vehicle" || (genuinelyOnDryLand && !mgBridgeTrapExit)) {
+            globalThis.__SWIM_UNDER_BRIDGE_TRAP_SEC__ = 0;
+            globalThis.__SWIM_UNDER_BRIDGE_BREAKOUT_LEFT_SEC__ = 0;
+            globalThis.__SWIM_UNDER_BRIDGE_TURN_SEC__ = 0;
+          }
           if (genuinelyOnDryLand) {
             globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 0;
             globalThis.__SWIM_DETOUR_COMPLETED_COUNT__ = 0;
@@ -2785,7 +2804,70 @@
       const mgDetWR = mgDetPre ? (Number(mgDetPre.waterRight) || 0.0) : 0.0;
       const mgDetConf = mgDetPre ? (Number(mgDetPre.landConf) || 0.0) : 0.0;
       const mgDetLB = (mgDetPre && Number.isFinite(Number(mgDetPre.landBearing))) ? Number(mgDetPre.landBearing) : 0.0;
+      const mgDetRA = mgDetPre ? (Number(mgDetPre.roadAhead) || 0.0) : 0.0;
       const jammedAgainstSeawallNow = Boolean(mgDetPre && mgDetWA < 0.12 && mgDetConf >= 0.75);
+      // v174-e204-gwagon-bridge-cure (#1455 E204 c16..c19 318s under wooden bridge deck):
+      // Overhead road deck paints `roadAhead >= 0.80 && landConf >= 0.85 && waterAhead <= 0.05` directly over water!
+      // After >= 8.0s inside `swim_to_shore_sf` under this impossible-on-open-water signature (even when `waterFrac=undefined`
+      // and `ocr=[]`!), ignore `landBearing` and run a sustained 12.0s lateral 90°–135° breakout swim (`pos:swim_to_shore_under_bridge`,
+      // alternating side every 12s) until real water/shoreline (`waterAhead >= 0.15`) reappears on minimap!
+      const mgBridgeTrapNow = Boolean(mgDetPre && mgDetRA >= 0.80 && mgDetConf >= 0.85 && mgDetWA <= 0.05);
+      if (mgDetPre && mgDetWA >= 0.15) {
+        underBridgeTrapSec = 0;
+        underBridgeBreakoutLeftSec = 0;
+        underBridgeTurnSec = 0;
+        globalThis.__SWIM_UNDER_BRIDGE_TRAP_SEC__ = 0;
+        globalThis.__SWIM_UNDER_BRIDGE_BREAKOUT_LEFT_SEC__ = 0;
+        globalThis.__SWIM_UNDER_BRIDGE_TURN_SEC__ = 0;
+      } else if (mgBridgeTrapNow) {
+        if (underBridgeBreakoutLeftSec <= 0) {
+          underBridgeTrapSec += dt;
+          globalThis.__SWIM_UNDER_BRIDGE_TRAP_SEC__ = underBridgeTrapSec;
+          if ((underBridgeTrapSec + 1e-6) >= 8.0) {
+            const brPh = Number(globalThis.__SWIM_UNDER_BRIDGE_PHASE__) || 0;
+            underBridgeBreakoutDir = (brPh % 2 === 0) ? 1.0 : -1.0;
+            globalThis.__SWIM_UNDER_BRIDGE_PHASE__ = (brPh + 1) % 2;
+            underBridgeBreakoutLeftSec = 12.0;
+            underBridgeTurnSec = 2.5;
+            underBridgeTrapSec = 0;
+            globalThis.__SWIM_UNDER_BRIDGE_TRAP_SEC__ = 0;
+            globalThis.__SWIM_UNDER_BRIDGE_DIR__ = underBridgeBreakoutDir;
+            globalThis.__SWIM_UNDER_BRIDGE_BREAKOUT_LEFT_SEC__ = underBridgeBreakoutLeftSec;
+            globalThis.__SWIM_UNDER_BRIDGE_TURN_SEC__ = underBridgeTurnSec;
+          }
+        }
+      }
+      if (underBridgeBreakoutLeftSec > 0) {
+        const periodBr = Math.max(0.18, p.strokePulsePeriodSec);
+        const strokeTapBr = (strokeClock % periodBr) < (periodBr * 0.45);
+        const turningOutBr = underBridgeTurnSec > 0;
+        const brLx = turningOutBr
+          ? clamp(underBridgeBreakoutDir * 0.85, -0.85, 0.85)
+          : clamp(underBridgeBreakoutDir * 0.45, -0.85, 0.85);
+        const brLy = turningOutBr
+          ? (uC < 0.45 ? 0.35 : -0.75)
+          : -1.0;
+        const brRx = turningOutBr
+          ? clamp(underBridgeBreakoutDir * 0.42, -0.42, 0.42)
+          : (uC < 0.42 ? clamp(underBridgeBreakoutDir * 0.40, -0.42, 0.42) : 0.0);
+        underBridgeBreakoutLeftSec = Math.max(0, underBridgeBreakoutLeftSec - dt);
+        underBridgeTurnSec = Math.max(0, underBridgeTurnSec - dt);
+        globalThis.__SWIM_UNDER_BRIDGE_BREAKOUT_LEFT_SEC__ = underBridgeBreakoutLeftSec;
+        globalThis.__SWIM_UNDER_BRIDGE_TURN_SEC__ = underBridgeTurnSec;
+        yield {
+          lx: brLx,
+          ly: brLy,
+          rx: brRx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: strokeTapBr ? ["cross"] : [],
+          stage: "on_foot",
+          tag: "pos:swim_to_shore_under_bridge",
+        };
+        elapsed += dt;
+        continue;
+      }
       const riverStillAheadUnderPierNow = Boolean(
         mgDetPre &&
         mgDetConf >= 0.45 &&

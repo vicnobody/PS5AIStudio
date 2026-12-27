@@ -4918,9 +4918,52 @@
         );
         if (wantAutoMark && !globalShadow && !wantedBeforeMap && !inWaterBeforeMap && !alreadyAtPayNSprayPreMap && !summary.payNSprayMarked && waypointFailCooldownSec <= 0 && seatedVisualPreMap && effInVehNow()) {
           const skipMapGpsConf = c.gpsAlreadyActiveConf !== undefined ? o.gpsAlreadyActiveConf : 0.18;
+          // v174-e204-gwagon-bridge-cure (#1455 E204 c01 446ft Relay-Sell idle-cinematic minimap fade cure!):
+          // After a Pit Stop pause, GTA VI hides the HUD minimap in idle cinematic camera (`gps=0.00, mm<1.5`).
+          // On initial seated `in_vehicle` startup (`!stoleThisCycle && waypointAttemptsInVeh===0`) with live `minimapDiff < 1.5`,
+          // give up to 1.2s of gentle wake throttle (`r2=0.25`, `stage:"driving"`, 0 K6 masks) breaking on the FIRST tick
+          // that GTA restores the HUD minimap and detects an active Cyan GPS or Pay 'n' Spray destination!
+          const hasPreMapMmField = Boolean(ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)));
+          const needRelayHudWake = Boolean(
+            c.skipHudWake !== true &&
+            !stoleThisCycle &&
+            waypointAttemptsInVeh === 0 &&
+            !summary.relayHudWakeTried &&
+            ctx.obs && ctx.obs.s1 === "in_vehicle" &&
+            hasPreMapMmField && preMapMm < 1.5 &&
+            !hasActiveGpsRoute(ctx.obs, skipMapGpsConf) &&
+            !(ctx.obs.route && ctx.obs.route.destInMinimap === true)
+          );
+          if (needRelayHudWake) {
+            summary.relayHudWakeTried = true;
+            let wakeT = 0;
+            while (wakeT < 1.2 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              if (
+                hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
+                (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
+                (ctx.obs.route && ctx.obs.route.destInMinimap === true)
+              ) {
+                break;
+              }
+              cycleYielded = true;
+              yield {
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+                r2: 0.25,
+                l2: 0,
+                buttons: [],
+                stage: "driving",
+                tag: "pos:relay_hud_wake",
+              };
+              wakeT += stepDt(ctx.obs);
+            }
+          }
           const alreadyHasRouteNow = Boolean(
             hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
-            (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15)
+            (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15) ||
+            (ctx.obs.route && ctx.obs.route.destInMinimap === true && Number(ctx.obs.route.destDistNorm || 1.0) <= 0.65)
           );
           // v144-pit170 (#1173 E170 c02 f=2936) + v160-pit187 (#1284 E187 c01->c04): When a BRAND-NEW car was just stolen
           // after walking on foot (`>=4.0s`) OR showed `egoTallBoxy`/`redHue` during boarding, NEVER let stale leftover
