@@ -240,7 +240,7 @@
     weights: { chromaTint: 1.0, patchNCC: 0.0, brightCore: 0.0, radialContrast: 0.0 },
     chromaTint: {
       minLuma: 0.12,
-      minRG: -25.0,
+      minRG: -45.0,
       minBG: 36.0,
       hotRedMinLuma: 1.0,
       hotRedMinR: 255.0,
