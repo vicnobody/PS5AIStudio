@@ -1228,14 +1228,15 @@
         // Active forward surge escape (when Stage-5.4 minimapDiff < 1.2 caught a reverse-brake pin like c08!)
         if (evadeMmSurgeLeftSec > 0) {
           evadeMmSurgeLeftSec -= dt;
-          if (hasFlowEvPre && flowEvPre < 0.018) {
+          const evSurgeFrozenSpin = Boolean(hasMmEvPre && mmEvPre < 0.8 && motion < 1.5);
+          if ((hasFlowEvPre && flowEvPre < 0.018) || evSurgeFrozenSpin) {
             hcEv.moveResetSec = 0;
             hcEv.zeroFlowSec += dt;
           }
           if (evadeMmSurgeLeftSec <= 0) {
             evadeMmSurgeLeftSec = 0;
             reverseCooldownSec = p.pinnedCooldownSec;
-            if (hasFlowEvPre && flowEvPre < 0.022) hcEv.failedUnstucks++;
+            if ((hasFlowEvPre && flowEvPre < 0.022) || evSurgeFrozenSpin) hcEv.failedUnstucks++;
           }
           evadePrevWasBrake = false;
           yield {
@@ -1330,7 +1331,8 @@
         // Active rapid reverse J-turn escape when physically wedged against a police cruiser / roadblock
         if (reverseLeftSec > 0) {
           reverseLeftSec -= dt;
-          if (hasFlowEvPre && flowEvPre < 0.018) {
+          const evRevFrozenSpin = Boolean(hasMmEvPre && mmEvPre < 0.8 && motion < 1.5);
+          if ((hasFlowEvPre && flowEvPre < 0.018) || evRevFrozenSpin) {
             hcEv.moveResetSec = 0;
             hcEv.zeroFlowSec += dt;
           }
@@ -1338,7 +1340,7 @@
             reverseLeftSec = 0;
             reverseL2Mag = 0.95;
             reverseCooldownSec = p.pinnedCooldownSec;
-            if (hasFlowEvPre && flowEvPre < 0.022) hcEv.failedUnstucks++;
+            if ((hasFlowEvPre && flowEvPre < 0.022) || evRevFrozenSpin) hcEv.failedUnstucks++;
           }
           evadePrevWasBrake = true;
           if (evadeSteerDynState && C && typeof C.resetSteeringDynamics === "function") {
@@ -1979,9 +1981,21 @@
         // fl=0.015..0.035`) reached `0.60s` (`fl>=0.026`) and `0.89s` (`mm>=8 & mot>=10 & fl>=0.015`) — vs `0.03s` / `0.13s`
         // on `E173 c09` high-centered curb (6.8×–20× margin!). Reset `hcEv` once `fastRollResetSec >= 0.55s` so free rolling
         // vehicles NEVER false-bail while `E173 c09` curb traps STILL abandon cleanly at `f=676`!
+        // v164-pit192 (#1315 E192 c03/c04 storefront tire-smoke wedge): Gate `flowEv >= 0.026` on
+        // `(!hasMmEv || mmEv >= 2.5) && motion >= 2.0` so stationary wheelspin tire smoke (`mm=0, mot=0.2`) NEVER
+        // wipes `hcEv`, AND accumulate `hcEv.zeroFlowSec` during frozen wheelspin (`mm<0.8 && mot<1.5`)!
         const hcFastMotionRollEv = Boolean(
-          (hasFlowEv && flowEv >= 0.026) ||
+          (hasFlowEv && flowEv >= 0.026 && (!hasMmEv || mmEv >= 2.5) && motion >= 2.0) ||
           (hasMmEv && mmEv >= 8.0 && motion >= 10.0 && (!hasFlowEv || flowEv >= 0.015))
+        );
+        const hcFrozenWheelspinEv = Boolean(
+          hasFlowEv &&
+          flowEv >= 0.018 &&
+          (flowEv >= 0.022 || hcEv.failedUnstucks >= 1) &&
+          hasMmEv &&
+          mmEv < 0.8 &&
+          motion < 1.5 &&
+          (r2 >= 0.18 || l2 >= 0.45)
         );
         if (hcFastMotionRollEv) {
           hcFastRollEvSec += dt;
@@ -1998,7 +2012,7 @@
             hcFastRollEvSec = 0;
             hcEv.evadeInterrupted = false;
           }
-        } else if (hasFlowEv && flowEv < 0.018 && r2 >= 0.12 && l2 < 0.20) {
+        } else if ((hasFlowEv && flowEv < 0.018 && r2 >= 0.12 && l2 < 0.20) || hcFrozenWheelspinEv) {
           hcEv.moveResetSec = Math.max(0, hcEv.moveResetSec - dt * 0.5);
           hcEv.zeroFlowSec += dt;
           if (

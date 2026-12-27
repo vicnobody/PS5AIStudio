@@ -494,15 +494,39 @@
     // On bright red cars, car paint saturates `HOTWIRE_TIGHT_RED_SIG` >= 0.85 BEFORE touching `(R)` (angle 0°),
     // which previously locked at 0° on tick 0 forever without ever sweeping the sweet spot.
     // Execute an 8-sector 45° dwell sweep (`0°, 45°, ..., 315°`, 1.35s/sector) so every red car ignites reliably!
+    // v164-pit192 (#1315 E192 c09 f=1996..2278 -> 90° top-down grass pitch leak):
+    // 1) NEVER enter blind/red-car 8-sector dwell when standing on foot with NO vehicle (`s1 !== "in_vehicle" &&
+    //    !egoCarVisible && cov < 0.15 && vehFrac < 0.10`), immediately aborting `!sawRing` as `no_vehicle_on_foot`!
+    // 2) Mirror `Pit Stop 178` spin-abort (`s1 !== "in_vehicle" && motion >= 14.0` for `>= 0.45s`) + horizon unwind!
+    // 3) Require `sawRing` for `ignition_ring_cleared` AND unwind `totalAccRy >= 0.15` before ANY non-seated exit!
+    const lpTrRed = (ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+    const lpEgoVisRed = Boolean(lpTrRed && lpTrRed.egoCarVisible === true);
+    const lpCovRed = lpTrRed ? (Number(lpTrRed.egoCarCoverage) || 0) : 0;
+    const lpVehFracRed = (ctx.obs && ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)))
+      ? Number(ctx.obs.vehFrac)
+      : 1.0;
+    const standingOnFootNoCarRed = Boolean(
+      ctx.obs &&
+      ctx.obs.s1 !== "in_vehicle" &&
+      !lpEgoVisRed &&
+      lpCovRed < 0.15 &&
+      lpVehFracRed < 0.10
+    );
+    if (isIgnitionContext && !sawRing && standingOnFootNoCarRed) {
+      return { ok: false, reason: "no_vehicle_on_foot", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, elapsed };
+    }
     const baselineRedScore = readRedScore();
-    if (isIgnitionContext && baselineRedScore >= 0.85) {
+    if (isIgnitionContext && !standingOnFootNoCarRed && baselineRedScore >= 0.85) {
       const sectorHoldSec = 1.35;
+      let secSpinSec = 0;
       for (let secIdx = 0; secIdx < 8 && elapsed < o.timeoutSec; secIdx++) {
         const secAngle = (secIdx * Math.PI) / 4;
         const secRx = Math.cos(secAngle);
         const secRy = Math.sin(secAngle);
         yield { rx: secRx, ry: secRy, stage: "qte_lockpick", tag: "lockpick_sweep" };
-        elapsed += stepDt(ctx.obs);
+        const sdt0 = stepDt(ctx.obs);
+        totalAccRy += secRy * sdt0;
+        elapsed += sdt0;
         let sHold = 0;
         let sRingGone = 0;
         while (sHold < sectorHoldSec && elapsed < o.timeoutSec) {
@@ -516,23 +540,40 @@
           sHold += hdt;
           elapsed += hdt;
           heldPeakOnce = true;
+          const secSpinThresh = Math.max(lpSec.spinGuardMotion || 6.5, 14.0);
+          if (
+            ctx.obs &&
+            ctx.obs.s1 !== "in_vehicle" &&
+            (Number(ctx.obs.motion) || 0) >= secSpinThresh
+          ) {
+            secSpinSec += hdt;
+            if ((secSpinSec + 1e-6) >= 0.45) {
+              const relevelSecSpin = yield* unwindLockpickPitchIfNeeded(0.15);
+              return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: false, totalAccRy: totalAccRy, relevelDone: relevelSecSpin, elapsed };
+            }
+          } else {
+            secSpinSec = 0;
+          }
           if (checkUnlockedInVehicle(ctx.obs, hdt)) {
             return { ok: true, reason: "unlocked", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
           }
           if (sawEngineFalse && ctx.obs.engineRunning && sHold >= 0.65) {
             return { ok: true, reason: "ignition_started", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
           }
-          if (secIdx >= 1 && sHold >= 0.45) {
+          if (sawRing && secIdx >= 1 && sHold >= 0.45) {
             const hRing = readRingState(lpSec);
             const vis = hRing.doorScore >= lpSec.weakScore || hRing.tdScore >= 0.44;
             sRingGone = !vis ? (sRingGone + hdt) : 0;
             if (sRingGone >= 0.65) {
-              return { ok: true, reason: "ignition_ring_cleared", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
+              const relevelCleared = (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Math.abs(totalAccRy) >= 0.15)
+                ? (yield* unwindLockpickPitchIfNeeded(0.15))
+                : false;
+              return { ok: true, reason: "ignition_ring_cleared", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45, totalAccRy: totalAccRy, relevelDone: relevelCleared };
             }
           }
         }
       }
-      const relevelSec = yield* unwindLockpickPitchIfNeeded();
+      const relevelSec = yield* unwindLockpickPitchIfNeeded(0.15);
       return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, relevelDone: relevelSec, elapsed };
     }
 

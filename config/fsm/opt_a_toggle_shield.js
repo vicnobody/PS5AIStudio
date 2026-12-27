@@ -2292,6 +2292,8 @@
       if (
         inDrivingContext &&
         !vehicleConfirmedDriven &&
+        !hasMovedSinceEntry &&
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true &&
         !movingInVehHw &&
         !inCloseBayNoLockpick &&
         !(isQte2DeadEngineNow && exitOnK3) &&
@@ -4947,9 +4949,22 @@
         // while stationary on a planter curb (`flow=0.004..0.012`), so ALWAYS gate `hcHighSpeedMm` on `flow >= 0.018`!
         // v160-pit187 (#1284 E187 c08->c09): Mirror `hcFastMotionRoll` (`>= 0.55s`) into `hcOpt` so free rolling SUVs
         // (`fl>=0.026` or `mm>=8 & motion>=10 & fl>=0.015`) clear stale failed-unstuck counts cleanly!
+        // v164-pit192 (#1315 E192 c03/c04 storefront tire-smoke wedge): Spinning rear tires against a wall blow smoke
+        // producing `flow >= 0.026` (221f in c04!) while `mm = 0.0` (629/650f) and `motion = 0.1..0.3` (0/221 vs 28/28
+        // on rolling `E187 c08->c09`!). Gate `flow >= 0.026` on `(!hasMm || mm >= 2.5) && motion >= 2.0` AND count
+        // frozen wheelspin (`hasMm && mm < 0.8 && motion < 1.5 && (r2 >= 0.18 || l2 >= 0.45 || rev)`) as wedged!
         const hcFastMotionRoll = Boolean(
-          (hasFlowWedged && flowMagWedged >= 0.026) ||
+          (hasFlowWedged && flowMagWedged >= 0.026 && (!hasMmDiffWedged || mmDiffWedged >= 2.5) && motion >= 2.0) ||
           (hasMmDiffWedged && mmDiffWedged >= 8.0 && motion >= 10.0 && (!hasFlowWedged || flowMagWedged >= 0.015))
+        );
+        const hcFrozenWheelspin = Boolean(
+          hasFlowWedged &&
+          flowMagWedged >= 0.018 &&
+          (flowMagWedged >= 0.022 || hcOpt.failedUnstucks >= 1) &&
+          hasMmDiffWedged &&
+          mmDiffWedged < 0.8 &&
+          motion < 1.5 &&
+          ((act.r2 >= 0.18 && act.l2 < 0.20) || act.l2 >= 0.45 || isActiveReverseNow)
         );
         if (hcFastMotionRoll) {
           hcFastRollOptSec += dt;
@@ -4970,9 +4985,10 @@
           }
         } else if (
           !hcNonWantedMovingNow &&
-          hasFlowWedged &&
-          flowMagWedged < 0.018 &&
-          ((act.r2 >= 0.12 && act.l2 < 0.20) || isActiveReverseNow)
+          (
+            (hasFlowWedged && flowMagWedged < 0.018 && ((act.r2 >= 0.12 && act.l2 < 0.20) || isActiveReverseNow)) ||
+            hcFrozenWheelspin
+          )
         ) {
           hcOpt.moveResetSec = Math.max(0, hcOpt.moveResetSec - dt * 0.5);
           hcOpt.zeroFlowSec += dt;

@@ -21073,6 +21073,197 @@ test("Pit Stop 190 (#1306 v163-pit190 — 2/2 Elevate `wGpsEv=0.82` in `evade_po
   assert.ok(rNoGps.action.lx >= 0.30, `no-GPS evade_police_drive must still steer toward open right asphalt, got lx=${rNoGps.action.lx}`);
 });
 
+test("Pit Stop 192 (#1315 v164-pit192 — 1/4 Tire-Smoke Wheelspin `hcFastMotionRoll` Gate & Frozen-Wheelspin Accumulation (`E192 c03/c04`)): (a) `opt_a_toggle_shield` & (b) `evade_police_sf` with billowing tire smoke (`flow=0.028`) while frozen (`mm=0.0, motion=0.2`) do NOT reset `hcOpt`/`hcEv` and abandon via K6-clean △ (`highCenteredAbandoned:true`), (c) free-rolling SUV (`flow=0.028, mm=6.0, mot=14.0`, `E187 c08->c09`) still resets cleanly!", () => {
+  // (a) opt_a_toggle_shield wedged tire-smoke wheelspin (`fl=0.028, mm=0.0, mot=0.2`)
+  const hOpt = createHost({ matcher: () => 0.0 });
+  hOpt.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: false };
+  hOpt.start("opt_a_toggle_shield", {
+    durationSec: 20.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    preserveHighCenteredState: true,
+    exitOnK3: true,
+  });
+  let optRes = null;
+  let sawTriOpt = false;
+  for (let i = 0; i < 180; i++) {
+    const r = hOpt.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.42, minimapDiff: 0.0, flowMagMean: 0.028, motion: 0.2,
+      upperHoodLCR: [0.35, 0.30, 0.35],
+      corridorDepth9: [0.4, 0.4, 0.35, 0.30, 0.28, 0.30, 0.35, 0.4, 0.4],
+      corridorRoad9: [0.4, 0.3, 0.2, 0.1, 0.0, 0.1, 0.2, 0.3, 0.4],
+    }));
+    if (r.done) { optRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") sawTriOpt = true;
+  }
+  assert.ok(sawTriOpt && optRes && optRes.highCenteredAbandoned === true, `opt_a_toggle_shield tire-smoke frozen wheelspin MUST abandon cleanly, got ${JSON.stringify(optRes)}`);
+
+  // (b) evade_police_sf wedged tire-smoke wheelspin (`fl=0.028, mm=0.0, mot=0.4`): MUST NOT wipe hcEv & MUST abandon!
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 5.0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  hEv.start("evade_police_sf", {
+    maxDurationSec: 20.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    preserveHighCenteredState: true,
+  });
+  let evRes = null;
+  let sawTriEv = false;
+  let hcZeroAt10 = -1;
+  let hcFailsAt10 = -1;
+  for (let i = 0; i < 180; i++) {
+    const r = hEv.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.42, minimapDiff: 0.0, flowMagMean: 0.028, motion: 0.4,
+      upperHoodLCR: [0.35, 0.30, 0.35],
+      corridorDepth9: [0.4, 0.4, 0.35, 0.30, 0.28, 0.30, 0.35, 0.4, 0.4],
+      corridorRoad9: [0.4, 0.3, 0.2, 0.1, 0.0, 0.1, 0.2, 0.3, 0.4],
+    }));
+    if (i === 10) {
+      hcZeroAt10 = hEv.sandbox.__FSM_HIGH_CENTERED_STATE__.zeroFlowSec;
+      hcFailsAt10 = hEv.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks;
+    }
+    if (r.done) { evRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") sawTriEv = true;
+  }
+  assert.ok(hcFailsAt10 >= 2 && hcZeroAt10 > 5.0, `tire smoke (fl=0.028, mm=0, mot=0.4) MUST NOT wipe hcEv, got zeroFlowSec=${hcZeroAt10}, fails=${hcFailsAt10}`);
+  assert.ok(sawTriEv && evRes && evRes.reason === "vehicle_wedged_abandoned" && evRes.abandonedWedgedCar === true, `evade_police_sf tire-smoke frozen wheelspin MUST abandon cleanly, got ${JSON.stringify(evRes)}`);
+
+  // (c) Negative control: genuine rolling SUV (`fl=0.028, mm=6.0, mot=14.0`, E187 c08->c09) resets hcOpt cleanly!
+  const hRoll = createHost({ matcher: () => 0.0 });
+  hRoll.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 11.0, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  hRoll.start("opt_a_toggle_shield", {
+    durationSec: 2.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true,
+    preserveHighCenteredState: true,
+    exitOnK3: true,
+  });
+  for (let i = 0; i < 10; i++) {
+    const r = hRoll.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.35, minimapDiff: 6.0, flowMagMean: 0.028, motion: 14.0,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.8, 0.85, 0.85, 0.85, 0.8, 0.8, 0.8],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(hRoll.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks, 0, "genuine rolling SUV (`fl=0.028, mm=6.0, mot=14.0`) MUST reset failedUnstucks to 0!");
+});
+
+test("Pit Stop 192 (#1315 v164-pit192 — 2/4 `qte_lockpick` Red-Car 8-Sector On-Foot No-Car Guard, Spin-Abort & Pitch Unwind (`E192 c09`)): (a) on-foot empty grass (`egoVis=false, cov=0, vehFrac=0.02`) immediately aborts `no_vehicle_on_foot` with ZERO camera pitch, (b) on-foot spin (`mot=25`) in 8-sector dwell aborts `false_ring_camera_spun` & unwinds pitch, (c) `!sawRing` NEVER returns false `ignition_ring_cleared`!", () => {
+  // (a) Empty sunlit grass next to red bricks (`baselineRed=0.92`, no ring, no car) -> instant abort, 0 rx/ry!
+  const hGrass = createHost({
+    matcher: (_roi, sig) => (sig.id === "hotwire_tight_red_v1" || sig.id === "lockpick_hot_red_v1") ? 0.92 : 0.0,
+  });
+  hGrass.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.25, timeoutSec: 8.0 });
+  let grassRes = null;
+  let grassCamTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hGrass.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 10.0, vehFrac: 0.02,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+    }));
+    if (r.done) { grassRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (Math.abs(r.action.rx || 0) > 0.01 || Math.abs(r.action.ry || 0) > 0.01) grassCamTicks++;
+  }
+  assert.equal(grassCamTicks, 0, "empty sunlit grass with no car MUST emit 0 rx/ry camera ticks!");
+  assert.ok(grassRes && grassRes.ok === false && grassRes.reason === "no_vehicle_on_foot", `expected no_vehicle_on_foot, got ${JSON.stringify(grassRes)}`);
+
+  // (b) On-foot 8-sector spin (`vehFrac=0.25` enters, Sector 1 pitches +0.71 then `motion=25` spins camera >=0.45s) -> aborts & unwinds!
+  const hSpin = createHost({
+    matcher: (_roi, sig) => (sig.id === "hotwire_tight_red_v1" || sig.id === "lockpick_hot_red_v1") ? 0.92 : 0.0,
+  });
+  hSpin.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.20, timeoutSec: 12.0 });
+  let spinRes = null;
+  let sawRelevel = false;
+  for (let i = 0; i < 100; i++) {
+    const inSec1 = i >= 18; // low motion during sector 0, then free-3D camera spin during sector 1 (+ry=+0.71)
+    const r = hSpin.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: inSec1 ? 25.0 : 2.0, vehFrac: 0.25,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.10 },
+    }));
+    if (r.done) { spinRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lockpick_relevel_horizon") sawRelevel = true;
+  }
+  assert.ok(spinRes && spinRes.ok === false && spinRes.reason === "false_ring_camera_spun", `expected false_ring_camera_spun, got ${JSON.stringify(spinRes)}`);
+  assert.ok(sawRelevel && spinRes.relevelDone === true, `expected horizon pitch unwind after Sector 1 downward pitch, got sawRelevel=${sawRelevel}, res=${JSON.stringify(spinRes)}`);
+
+  // (c) `!sawRing` inside 8-sector dwell MUST NEVER return false `ignition_ring_cleared`!
+  const hNoRing = createHost({
+    matcher: (_roi, sig) => (sig.id === "hotwire_tight_red_v1" || sig.id === "lockpick_hot_red_v1") ? 0.92 : 0.0,
+  });
+  hNoRing.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.20, timeoutSec: 4.0 });
+  let noRingRes = null;
+  for (let i = 0; i < 60; i++) {
+    const r = hNoRing.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: false, motion: 0.5, vehFrac: 0.40,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.40 },
+    }));
+    if (r.done) { noRingRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(noRingRes && noRingRes.reason !== "ignition_ring_cleared", `!sawRing must NEVER return false ignition_ring_cleared, got ${JSON.stringify(noRingRes)}`);
+});
+
+test("Pit Stop 192 (#1315 v164-pit192 — 3/4 Mid-Drive `hotwireRingProbe` Lockout Once `__FSM_VEHICLE_EVER_MOVED__` (`E192 c03 f=2711..3868`)): after physically driving a car, stopping with a false dappled-sunlight ring match (`0.90`) emits ZERO `lockpick_wait_ring` / `lockpick_hold_peak` camera spins!", () => {
+  const h = createHost({
+    matcher: (_roi, sig) => (sig && /hotwire|lockpick/i.test(sig.id || "")) ? 0.92 : 0.0,
+  });
+  h.sandbox.__FSM_VEHICLE_EVER_MOVED__ = true;
+  h.start("opt_a_toggle_shield", {
+    durationSec: 2.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: false, // stale flag before vehicleConfirmedDriven latched
+    exitOnK3: true,
+  });
+  let lockpickTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      egoSpeed: 0.02, minimapDiff: 0.2, flowMagMean: 0.005, motion: 0.3,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.75, 0.7],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (/lockpick/.test(r.action.tag || "")) lockpickTicks++;
+  }
+  assert.equal(lockpickTicks, 0, `mid-drive hotwireRingProbe MUST stay locked out when __FSM_VEHICLE_EVER_MOVED__=true, got ${lockpickTicks} lockpick ticks!`);
+});
+
+test("Pit Stop 192 (#1315 v164-pit192 — 4/4 `U.S. NATIONAL MAIL SERVICE` / `郵政` Heavy Commercial Blacklist Protecting Sedans): mail van OCR fails sellability (`unsellableCommercial:true`, `heavyUnsellableCard:true`) while regular sedans & sellable vans (`威皮 夕浮`, `Maibatsu Penumbra`) stay 100% sellable!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const mailCls = C.inspectEgoVehicleClass(makeObs({
+    s1: "in_vehicle",
+    v3LiveOCRSample: ["U.S. NATIONAL MAIL SERVICE", "POSTAL"],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+  }));
+  assert.equal(mailCls.unsellableCommercial, true, "U.S. NATIONAL MAIL SERVICE MUST be flagged unsellableCommercial!");
+  const mailCard = C.inspectPayNSprayMapCardOcr(makeObs({
+    v3LiveOCRSample: ["U.S. NATIONAL MAIL SERVICE", "我們對此載具沒有興趣。"],
+  }));
+  assert.equal(mailCard.heavyUnsellableCard, true, "Mail service map card MUST set heavyUnsellableCard!");
+
+  const sedanCls = C.inspectEgoVehicleClass(makeObs({
+    s1: "in_vehicle",
+    v3LiveOCRSample: ["威皮 夕浮", "CORKED WINES", "Maibatsu Penumbra"],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.42 },
+  }));
+  assert.equal(sedanCls.unsellableCommercial, false, "Sellable sedan/van MUST NOT be blacklisted!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
