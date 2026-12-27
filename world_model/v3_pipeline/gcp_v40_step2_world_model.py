@@ -1744,6 +1744,88 @@ def step_critics_phase_a(
     return {"d_idm_loss": idm_loss_val, "d_real_loss": d_real_loss_val}
 
 
+def _compute_teacher_forced_targets(
+    model: WorldModelV40_CausalFlow_ActionChunk,
+    z_seq: torch.Tensor,
+    a_hist: torch.Tensor,
+    dt_seq: torch.Tensor,
+    valid_mask: torch.Tensor,
+    roll_z_gt: torch.Tensor,
+    roll_act: torch.Tensor,
+    roll_dt: torch.Tensor,
+    roll_valid: Optional[torch.Tensor],
+    steps_k: int,
+    amp_dtype: torch.dtype,
+    device_type: str,
+) -> List[torch.Tensor]:
+    """
+    Compute detached Teacher-Forced 1-step latent predictions `[z_tf_1, ..., z_tf_{K-1}]`
+    strictly from REAL sliding windows (feeding ground-truth `roll_z_gt[:, :s_i]`,
+    `roll_act[:, :s_i]`, `roll_dt[:, :s_i]`, and `roll_valid[:, :s_i]`).
+
+    Runs strictly under `model.eval()` + `torch.no_grad()` and restores exact per-module
+    `.training` flags in `finally` so ZERO BatchNorm running stats / `num_batches_tracked`
+    are polluted and ZERO Dropout noise corrupts the teacher-forced target!
+    """
+    K = int(steps_k)
+    if K < 2:
+        return []
+
+    was_tr = model.training
+    mod_train_states = [(m, m.training) for m in model.modules()]
+    model.eval()
+    z_tf_steps: List[torch.Tensor] = []
+    try:
+        with torch.no_grad():
+            z_win = z_seq.detach()
+            a_win = a_hist.detach()
+            dt_win = dt_seq.detach()
+            vm_win = valid_mask.detach()
+
+            for s_i in range(1, K):
+                z_push = roll_z_gt[:, s_i - 1].detach().to(dtype=z_win.dtype)
+                a_push = roll_act[:, s_i - 1].detach().to(dtype=a_win.dtype)
+                dt_push = roll_dt[:, s_i - 1].detach().to(dtype=dt_win.dtype)
+                if dt_push.dim() == 1:
+                    dt_push = dt_push.unsqueeze(-1)
+                if roll_valid is not None:
+                    vm_push = roll_valid[:, s_i - 1 : s_i].detach().to(dtype=vm_win.dtype)
+                else:
+                    vm_push = torch.ones_like(dt_push, dtype=vm_win.dtype)
+
+                z_win = torch.cat([z_win[:, 1:], z_push.unsqueeze(1)], dim=1)
+                a_win = torch.cat([a_win[:, 1:], a_push.unsqueeze(1)], dim=1)
+                dt_win = torch.cat([(dt_win[:, 1:] + dt_push).clamp(max=2.0), torch.zeros_like(dt_push)], dim=1)
+                vm_win = torch.cat([vm_win[:, 1:], vm_push], dim=1)
+
+                a_k = roll_act[:, s_i].detach()
+                dt_k = roll_dt[:, s_i].detach()
+                if dt_k.dim() == 1:
+                    dt_k = dt_k.unsqueeze(-1)
+
+                with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
+                    rc, rs = compute_continuous_rope(dt_win, head_dim=model.head_dim)
+                    h_now, _, _, z_now, z_vel, ego_sp = model.encode_exogenous_temporal(
+                        z_win, a_win, dt_win, rc, rs, vm_win, audio_feat8=None
+                    )
+                    _, z_tf_s, _, _ = model.predict_future_flow_and_z_decomposed(
+                        h_now=h_now,
+                        z_now=z_now,
+                        z_vel=z_vel,
+                        a_exec=a_k,
+                        dt_next=dt_k,
+                        ego_speed=ego_sp,
+                    )
+                z_tf_steps.append(z_tf_s.detach())
+    finally:
+        if was_tr:
+            model.train()
+        for m, st in mod_train_states:
+            m.train(st)
+
+    return z_tf_steps
+
+
 def compute_v40_wm_loss(
     model: WorldModelV40_CausalFlow_ActionChunk,
     shared_decoder: nn.Module,
@@ -2077,6 +2159,9 @@ def compute_v40_wm_loss(
             "ar_lat": 0.0,
             "ar_flow": 0.0,
             "ar_px": 0.0,
+            "ar_tf_e1": 0.0,
+            "ar_drift": 0.0,
+            "ar_w_pred": 0.0,
             "opp5_sep": 0.0,
             "opp5_lat_div": 0.0,
             "cf5_sym": 0.0,
@@ -2169,9 +2254,14 @@ def compute_v40_wm_loss(
     l_lat_10 = (F.smooth_l1_loss(z_pred_10.float(), batch["z_next10"].float(), beta=0.1, reduction="none").mean(dim=(1, 2, 3)) * vf10).sum() / vf10.sum().clamp_min(1.0)
 
     # 5. Multi-Step Closed-Loop Autoregressive Rollout Loss (`k = 2..K`, strictly boundary-masked!)
+    #    Uses Teacher-Forced Self-Consistency (`z_tf_s` under `eval()+no_grad()`) + Predictability Weighting
+    #    `w_pred = exp(-2.5 * e_1).clamp(0.25, 1.0)` so irreducible spawns/crashes don't blur sharp dynamics!
     l_ar_lat = torch.tensor(0.0, device=dev)
     l_ar_flow = torch.tensor(0.0, device=dev)
     l_ar_px = torch.tensor(0.0, device=dev)
+    ar_tf_e1 = 0.0
+    ar_drift = 0.0
+    ar_w_pred = 0.0
     if ro_real is not None and K >= 2:
         roll_z_gt = batch["roll_z_gt"].float()
         roll_fl_gt = batch["roll_flow_gt"].float()
@@ -2187,23 +2277,54 @@ def compute_v40_wm_loss(
                 roll_img_gt = torch.cat([gt_144.unsqueeze(1), dec_rem], dim=1)
         b_dec = ro_rgb_steps[0].shape[0] if ro_rgb_steps else max(1, B // 2)
 
+        # Detached Teacher-Forced 1-step targets `[z_tf_1..z_tf_{K-1}]` from REAL sliding windows (0 BN/Dropout pollution!)
+        z_tf_steps = _compute_teacher_forced_targets(
+            model=model,
+            z_seq=batch["z_seq"],
+            a_hist=batch["a_hist"],
+            dt_seq=batch["dt_seq"],
+            valid_mask=batch["vm"],
+            roll_z_gt=batch["roll_z_gt"],
+            roll_act=batch["roll_act"],
+            roll_dt=batch["roll_dt"],
+            roll_valid=batch["roll_valid"],
+            steps_k=K,
+            amp_dtype=amp_dtype,
+            device_type=device_type,
+        )
+
         ar_lat_sum, ar_fl_sum, ar_px_sum = [], [], []
+        ar_tf_e1_list, ar_drift_list, ar_w_pred_list = [], [], []
         for s_i in range(1, K):
             vm_s = roll_v[:, s_i]
+            vm_denom = vm_s.sum().clamp_min(1.0)
             fl_m_s = roll_fl_v[:, s_i]
             zp_s = ro_real["z_preds"][:, s_i].float()
             zg_s = roll_z_gt[:, s_i]
+            z_tf_s = z_tf_steps[s_i - 1].float().detach()
             fp_s = ro_real["flows"][:, s_i].float()
             fg_s = roll_fl_gt[:, s_i]
 
             l1_s = F.smooth_l1_loss(zp_s, zg_s, beta=0.1, reduction="none").mean(dim=(1, 2, 3))
             cos_s = 1.0 - F.cosine_similarity(zp_s.flatten(1), zg_s.flatten(1), dim=1)
-            ar_lat_sum.append(((l1_s + 0.35 * cos_s) * vm_s).sum() / vm_s.sum().clamp_min(1.0))
+            e_1 = (z_tf_s - zg_s).abs().mean(dim=(1, 2, 3)).detach()
+            w_pred = torch.exp(-2.5 * e_1).clamp(0.25, 1.0).detach()
+            l_ar_gt_s = ((l1_s + 0.35 * cos_s) * w_pred * vm_s).sum() / vm_denom
+
+            l_sc_l1 = F.smooth_l1_loss(zp_s, z_tf_s, beta=0.1, reduction="none").mean(dim=(1, 2, 3))
+            l_sc_cos = 1.0 - F.cosine_similarity(zp_s.flatten(1), z_tf_s.flatten(1), dim=1)
+            l_ar_sc_s = ((l_sc_l1 + 0.35 * l_sc_cos) * vm_s).sum() / vm_denom
+            ar_lat_sum.append(l_ar_gt_s + 0.45 * l_ar_sc_s)
+
+            drift_s = (zp_s.detach() - z_tf_s).abs().mean(dim=(1, 2, 3))
+            ar_tf_e1_list.append(float((e_1 * vm_s).sum().item() / float(vm_denom.item())))
+            ar_drift_list.append(float((drift_s * vm_s).sum().item() / float(vm_denom.item())))
+            ar_w_pred_list.append(float((w_pred * vm_s).sum().item() / float(vm_denom.item())))
 
             fl_l1 = F.smooth_l1_loss(fp_s, fg_s, beta=0.025, reduction="none").mean(dim=(1, 2, 3))
             w_prev = roll_img_gt[:, s_i - 1]
-            w_pred = warp_with_norm_flow(w_prev, fp_s, base_grid=grid_144)
-            w_l1 = (w_pred - roll_img_gt[:, s_i]).abs().mean(dim=(1, 2, 3))
+            w_pred_img = warp_with_norm_flow(w_prev, fp_s, base_grid=grid_144)
+            w_l1 = (w_pred_img - roll_img_gt[:, s_i]).abs().mean(dim=(1, 2, 3))
             ar_fl_sum.append(((fl_l1 + 0.12 * w_l1) * fl_m_s).sum() / fl_m_s.sum().clamp_min(1.0))
 
             if s_i - 1 < len(ro_rgb_steps):
@@ -2218,6 +2339,9 @@ def compute_v40_wm_loss(
 
         l_ar_lat = sum(ar_lat_sum) / max(1, len(ar_lat_sum))
         l_ar_flow = sum(ar_fl_sum) / max(1, len(ar_fl_sum))
+        ar_tf_e1 = float(sum(ar_tf_e1_list) / max(1, len(ar_tf_e1_list)))
+        ar_drift = float(sum(ar_drift_list) / max(1, len(ar_drift_list)))
+        ar_w_pred = float(sum(ar_w_pred_list) / max(1, len(ar_w_pred_list)))
         if ar_px_sum:
             l_ar_px = sum(ar_px_sum) / len(ar_px_sum)
 
@@ -2415,6 +2539,9 @@ def compute_v40_wm_loss(
         "ar_lat": float(l_ar_lat.item()),
         "ar_flow": float(l_ar_flow.item()),
         "ar_px": float(l_ar_px.item()),
+        "ar_tf_e1": ar_tf_e1,
+        "ar_drift": ar_drift,
+        "ar_w_pred": ar_w_pred,
         "opp5_sep": float(l_opp5_sep.item()),
         "opp5_lat_div": opp5_lat_div,
         "cf5_sym": float(l_cf5_mirror_sym.item()),
@@ -2572,6 +2699,9 @@ def evaluate_gate_e_dream_and_surprise(
             "num_clips": 0,
             "cos_curve": [],
             "l1_curve": [],
+            "tf_cos_curve": [],
+            "tf_l1_curve": [],
+            "pure_drift_l1_curve": [],
             "flow_epe_px_curve": [],
             "psnr_curve": [],
             "opp_l1_div_curve": [],
@@ -2580,6 +2710,11 @@ def evaluate_gate_e_dream_and_surprise(
             "cos_10": 0.0,
             "l1_5": 0.0,
             "l1_10": 0.0,
+            "tf_l1_5": 0.0,
+            "tf_l1_10": 0.0,
+            "pure_drift_l1_5": 0.0,
+            "pure_drift_l1_10": 0.0,
+            "drift_ratio_10": 0.0,
             "opp_l1_div_5": 0.0,
             "opp_l1_div_10": 0.0,
             "surprise": {},
@@ -2588,6 +2723,9 @@ def evaluate_gate_e_dream_and_surprise(
 
     cos_steps = [[] for _ in range(K)]
     l1_steps = [[] for _ in range(K)]
+    tf_cos_steps = [[] for _ in range(K)]
+    tf_l1_steps = [[] for _ in range(K)]
+    pure_drift_l1_steps = [[] for _ in range(K)]
     flow_steps = [[] for _ in range(K)]
     psnr_steps = [[] for _ in range(K)]
     opp_l1_steps = [[] for _ in range(K)]
@@ -2688,6 +2826,24 @@ def evaluate_gate_e_dream_and_surprise(
         fd = ro_dream["flows"].float()
         fo = ro_opp["flows"].float()
 
+        # 3-Way Drift Decomposition: Teacher-Forced 1-step `z_tf[:, step]` from REAL sliding windows
+        # (`step = 0` identical to `zd[:, 0]` -> mathematically exact `pure_drift_l1_curve[0] == 0.0`!)
+        z_tf_rest = _compute_teacher_forced_targets(
+            model=model,
+            z_seq=z_seq_t,
+            a_hist=a_hist_t,
+            dt_seq=dt_seq_t,
+            valid_mask=vm_t,
+            roll_z_gt=z_gt_t,
+            roll_act=act_fut_t,
+            roll_dt=dt_fut_t,
+            roll_valid=None,
+            steps_k=K,
+            amp_dtype=amp_dtype,
+            device_type=device.type,
+        )
+        z_tf = torch.stack([zd[:, 0]] + [t.float() for t in z_tf_rest], dim=1)
+
         # 1-step Inference Prediction Surprise (`||z_real - z_hat_{+1}||_2`)
         diff1 = zd[:, 0] - z_gt_t[:, 0]
         s1_l2 = torch.sqrt((diff1 * diff1).mean(dim=(1, 2, 3)).clamp_min(1e-12)).cpu().numpy()
@@ -2707,11 +2863,17 @@ def evaluate_gate_e_dream_and_surprise(
         for step in range(K):
             cos_v = F.cosine_similarity(zd[:, step].flatten(1), z_gt_t[:, step].flatten(1), dim=1)
             l1_v = (zd[:, step] - z_gt_t[:, step]).abs().mean(dim=(1, 2, 3))
+            tf_cos_v = F.cosine_similarity(z_tf[:, step].flatten(1), z_gt_t[:, step].flatten(1), dim=1)
+            tf_l1_v = (z_tf[:, step] - z_gt_t[:, step]).abs().mean(dim=(1, 2, 3))
+            pure_drift_v = (zd[:, step] - z_tf[:, step]).abs().mean(dim=(1, 2, 3))
             opp_l1 = (zd[:, step] - zo[:, step]).abs().mean(dim=(1, 2, 3))
             opp_dx = (fd[:, step, 0] - fo[:, step, 0]).abs().mean(dim=(1, 2)) * sx
 
             cos_steps[step].append(cos_v.cpu().numpy())
             l1_steps[step].append(l1_v.cpu().numpy())
+            tf_cos_steps[step].append(tf_cos_v.cpu().numpy())
+            tf_l1_steps[step].append(tf_l1_v.cpu().numpy())
+            pure_drift_l1_steps[step].append(pure_drift_v.cpu().numpy())
             opp_l1_steps[step].append(opp_l1.cpu().numpy())
             opp_dx_steps[step].append(opp_dx.cpu().numpy())
 
@@ -2757,6 +2919,9 @@ def evaluate_gate_e_dream_and_surprise(
 
     cos_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in cos_steps]
     l1_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in l1_steps]
+    tf_cos_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in tf_cos_steps]
+    tf_l1_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in tf_l1_steps]
+    pure_drift_l1_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in pure_drift_l1_steps]
     flow_curve = [round(float(np.mean(np.concatenate(v))), 3) if v else 0.0 for v in flow_steps]
     psnr_curve = [round(float(np.mean(np.concatenate(v))), 2) if v else 0.0 for v in psnr_steps]
     opp_l1_curve = [round(float(np.mean(np.concatenate(v))), 4) if v else 0.0 for v in opp_l1_steps]
@@ -2815,11 +2980,19 @@ def evaluate_gate_e_dream_and_surprise(
 
     idx5 = min(4, K - 1)
     idx10 = K - 1
+    tf_l1_5 = tf_l1_curve[idx5]
+    tf_l1_10 = tf_l1_curve[idx10]
+    pure_drift_l1_5 = pure_drift_l1_curve[idx5]
+    pure_drift_l1_10 = pure_drift_l1_curve[idx10]
+    drift_ratio_10 = round(float(pure_drift_l1_10 / max(1e-6, tf_l1_10)), 4)
     report = {
         "horizon_k": K,
         "num_clips": len(selected),
         "cos_curve": cos_curve,
         "l1_curve": l1_curve,
+        "tf_cos_curve": tf_cos_curve,
+        "tf_l1_curve": tf_l1_curve,
+        "pure_drift_l1_curve": pure_drift_l1_curve,
         "flow_epe_px_curve": flow_curve,
         "psnr_curve": psnr_curve,
         "opp_l1_div_curve": opp_l1_curve,
@@ -2828,6 +3001,11 @@ def evaluate_gate_e_dream_and_surprise(
         "cos_10": cos_curve[idx10],
         "l1_5": l1_curve[idx5],
         "l1_10": l1_curve[idx10],
+        "tf_l1_5": tf_l1_5,
+        "tf_l1_10": tf_l1_10,
+        "pure_drift_l1_5": pure_drift_l1_5,
+        "pure_drift_l1_10": pure_drift_l1_10,
+        "drift_ratio_10": drift_ratio_10,
         "psnr_5": psnr_curve[idx5],
         "psnr_10": psnr_curve[idx10],
         "opp_l1_div_5": opp_l1_curve[idx5],
@@ -3403,9 +3581,15 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 avg_l = float(np.mean([d["loss"] for d in tr_logs[-50:]]))
                 avg_idm = float(np.mean(d_idm_losses[-50:])) if d_idm_losses else 0.0
                 avg_dr = float(np.mean(d_real_losses[-50:])) if d_real_losses else 0.0
+                ar_sc_str = ""
+                if cur_roll_k >= 2:
+                    avg_e1 = float(np.mean([d["ar_tf_e1"] for d in tr_logs[-50:]]))
+                    avg_drf = float(np.mean([d["ar_drift"] for d in tr_logs[-50:]]))
+                    avg_wp = float(np.mean([d["ar_w_pred"] for d in tr_logs[-50:]]))
+                    ar_sc_str = f" | ar(e1={avg_e1:.3f} drf={avg_drf:.3f} wp={avg_wp:.2f})"
                 print(
                     f"  [Ep {ep:02d}/{args.epochs} | Ph{cur_phase} K={cur_roll_k}] step {step_i}/{total_steps_ep} "
-                    f"| loss={avg_l:.3f} | d_idm={avg_idm:.3f} | d_real={avg_dr:.3f} | {it_s:.2f} it/s | eta={eta_m:.1f}m",
+                    f"| loss={avg_l:.3f}{ar_sc_str} | d_idm={avg_idm:.3f} | d_real={avg_dr:.3f} | {it_s:.2f} it/s | eta={eta_m:.1f}m",
                     flush=True,
                 )
 
@@ -3655,6 +3839,9 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             "quotas": sampler.get_quotas(),
             "sec": round(time.time() - t0, 2),
             "train_loss": tm_loss,
+            "train_ar_tf_e1": round(float(np.mean([d["ar_tf_e1"] for d in tr_logs])), 4) if tr_logs else 0.0,
+            "train_ar_drift": round(float(np.mean([d["ar_drift"] for d in tr_logs])), 4) if tr_logs else 0.0,
+            "train_ar_w_pred": round(float(np.mean([d["ar_w_pred"] for d in tr_logs])), 4) if tr_logs else 0.0,
             "train_d_idm_loss": round(float(np.mean(d_idm_losses)), 4) if d_idm_losses else 0.0,
             "train_d_real_loss": round(float(np.mean(d_real_losses)), 4) if d_real_losses else 0.0,
             "frozen_phase_a_drift": frozen_drift,
@@ -3674,6 +3861,14 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             "val_gate_e_cos_10": gate_e_val["cos_10"],
             "val_gate_e_l1_5": gate_e_val["l1_5"],
             "val_gate_e_l1_10": gate_e_val["l1_10"],
+            "val_gate_e_tf_l1_5": gate_e_val["tf_l1_5"],
+            "val_gate_e_tf_l1_10": gate_e_val["tf_l1_10"],
+            "val_gate_e_pure_drift_l1_5": gate_e_val["pure_drift_l1_5"],
+            "val_gate_e_pure_drift_l1_10": gate_e_val["pure_drift_l1_10"],
+            "val_gate_e_drift_ratio_10": gate_e_val["drift_ratio_10"],
+            "val_gate_e_tf_cos_curve": gate_e_val["tf_cos_curve"],
+            "val_gate_e_tf_l1_curve": gate_e_val["tf_l1_curve"],
+            "val_gate_e_pure_drift_l1_curve": gate_e_val["pure_drift_l1_curve"],
             "val_gate_e_opp_div_5": gate_e_val["opp_l1_div_5"],
             "val_gate_e_surprise_crash_auroc": gate_e_val["surprise"].get("surprise_crash_auroc", 0.5),
             "val_act_mae": round(val_act_mae, 4),
@@ -3701,7 +3896,9 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             f"[V4.0 Ep {ep:02d}/{args.epochs} Ph-{cur_phase} K={cur_roll_k}] ({row['sec']}s) tr={tm_loss:.3f} "
             f"phys={phys_score:.3f} score={overall_score:.3f} drift={frozen_drift:.1e} | "
             f"GateA(EPE={gate_a_epe:.3f}px flip={gate_a_flip*100:.1f}% z0={gate_a_z0:.1e}) | "
-            f"GateE(cos5/10={gate_e_val['cos_5']:.3f}/{gate_e_val['cos_10']:.3f} L1_10={gate_e_val['l1_10']:.3f} opp5={gate_e_val['opp_l1_div_5']:.3f}) | "
+            f"GateE(cos5/10={gate_e_val['cos_5']:.3f}/{gate_e_val['cos_10']:.3f} L1_10={gate_e_val['l1_10']:.3f} "
+            f"tfL1_10={gate_e_val['tf_l1_10']:.3f} drift10={gate_e_val['pure_drift_l1_10']:.3f} dr={gate_e_val['drift_ratio_10']:.2f} "
+            f"opp5={gate_e_val['opp_l1_div_5']:.3f}) | "
             f"IDM={row['train_d_idm_loss']:.3f} Dreal={row['train_d_real_loss']:.3f} | "
             f"RiskAUC={r_auc:.3f}/{r_auc_soft:.3f} SpMAE={val_ego_speed_mae:.4f} | "
             f"ChunkMAE={val_chunk_mae:.4f} DPO={vm['dpo_win']*100:.1f}% BtnAP={btn_prauc:.3f} Skill12={skill_acc*100:.1f}%",
@@ -4147,6 +4344,11 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
         ge = res["gate_e"]
         assert ge["horizon_k"] == GATE_E_ROLL_K, f"Expected Gate E K=10, got {ge['horizon_k']}"
         assert len(ge["cos_curve"]) == GATE_E_ROLL_K and len(ge["l1_curve"]) == GATE_E_ROLL_K
+        assert len(ge["tf_cos_curve"]) == GATE_E_ROLL_K and len(ge["tf_l1_curve"]) == GATE_E_ROLL_K
+        assert len(ge["pure_drift_l1_curve"]) == GATE_E_ROLL_K
+        assert ge["pure_drift_l1_curve"][0] == 0.0, f"pure_drift_l1_curve[0] must be 0.0, got {ge['pure_drift_l1_curve'][0]}"
+        assert hist[1]["train_ar_w_pred"] > 0.0 and hist[1]["val"]["ar_w_pred"] > 0.0, "Expected non-zero ar_w_pred at K=5!"
+        assert hist[2]["train_ar_w_pred"] == 0.0 and hist[2]["val"]["ar_w_pred"] == 0.0, "Expected 0.0 ar_w_pred in Phase B K=1!"
         assert os.path.isfile(ge["mp4_path"]) and os.path.getsize(ge["mp4_path"]) > 2000, "Gate E 3-col MP4 missing!"
         assert ge["surprise"]["normal_count"] > 0 and ge["surprise"]["crash_count"] > 0
 
@@ -4184,6 +4386,10 @@ def run_self_test(arch_preset: str = DEFAULT_ARCH_PRESET) -> Dict[str, Any]:
             "gate_e_horizon_k": ge["horizon_k"],
             "gate_e_cos_5_10": [ge["cos_5"], ge["cos_10"]],
             "gate_e_l1_5_10": [ge["l1_5"], ge["l1_10"]],
+            "gate_e_tf_l1_5_10": [ge["tf_l1_5"], ge["tf_l1_10"]],
+            "gate_e_pure_drift_l1_5_10": [ge["pure_drift_l1_5"], ge["pure_drift_l1_10"]],
+            "gate_e_drift_ratio_10": ge["drift_ratio_10"],
+            "gate_e_pure_drift_step0": ge["pure_drift_l1_curve"][0],
             "gate_e_opp_l1_div_5": ge["opp_l1_div_5"],
             "gate_e_surprise": ge["surprise"],
             "gate_e_mp4_bytes": os.path.getsize(ge["mp4_path"]),
