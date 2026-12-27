@@ -3626,11 +3626,17 @@
               (Number(obsForCorridor.pillarCenterProx) || 0) >= 0.68 ||
               (obsForCorridor.lane && Number(obsForCorridor.lane.onSidewalkRisk) >= 0.45)
             );
+            const committed90CornerTurnIn = Boolean(
+              Math.abs(act.lx) >= 0.65 &&
+              (Number(obsForCorridor.minimapGpsConf) || 0) >= 0.55 &&
+              (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.85 &&
+              Math.abs(Number(obsForCorridor.minimapNearSteer) || 0) >= 0.25
+            );
             act.lx = C.applySteeringDynamics(steerDynState, act.lx, egoInfo.egoSpeed, dt, {
               isHoming: false,
               emergency: urgentAvoidDyn,
               intentionalSharpTurn: sharpIntentNow,
-              trailBrakeTurnIn: Boolean(Number(act.l2) >= 0.28 && sharpIntentNow),
+              trailBrakeTurnIn: Boolean((Number(act.l2) >= 0.28 && sharpIntentNow) || committed90CornerTurnIn),
               speedKv: 2.0,
               enableFlowYawDamp: C.ENABLE_VISUAL_GYRO_DAMP,
               flowYawRate: obsForCorridor.flowYawRate,

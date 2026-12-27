@@ -673,12 +673,18 @@
     //     turn-side `corridorRoad9` is closed (`< 0.40`), `lane.onSidewalkRisk >= 0.30`, or turn-side `poleProx9 >= 0.40`!
     //   - Commit full turn steer (`|lx| >= 0.35`) ONLY once `|minimapNearSteer| >= 0.25` (actual intersection reached)!
     const farOnlyStraightNear = Boolean(hasNearSteer && Math.abs(nearSteer) < 0.25 && hasFarSteer && Math.abs(farSteer) >= 0.25);
+    const rawNavPre = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+      ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+      : null;
     let farSideClosedOrRisk = false;
+    let imminentOpenAlley90 = false;
     if (farOnlyStraightNear && !vfd.depthInvalidOutOfFov) {
       const r9Pre = Array.isArray(roadSrc) && roadSrc.length === 9 ? roadSrc : null;
+      const d9Pre = Array.isArray(depthSrc) && depthSrc.length === 9 ? depthSrc : null;
       const p9Pre = Array.isArray(poleSrc) && poleSrc.length === 9 ? poleSrc : null;
       const swPre = (obs.lane && typeof obs.lane === "object") ? (Number(obs.lane.onSidewalkRisk) || 0.0) : 0.0;
       let maxFarSideR = 1.0;
+      let minFarSideD = 1.0;
       let maxFarSideP = 0.0;
       if (r9Pre) {
         maxFarSideR = 0.0;
@@ -686,6 +692,15 @@
           if (binVis && binVis[j] === false) continue;
           const onFarSide = farSteer < 0 ? (j <= 2) : (j >= 6);
           if (onFarSide && Number(r9Pre[j]) > maxFarSideR) maxFarSideR = Number(r9Pre[j]);
+        }
+      }
+      if (d9Pre) {
+        for (let j = 0; j < 9; j++) {
+          if (binVis && binVis[j] === false) continue;
+          const onFarSide = farSteer < 0 ? (j <= 2) : (j >= 6);
+          if (onFarSide && Number.isFinite(Number(d9Pre[j])) && Number(d9Pre[j]) < minFarSideD) {
+            minFarSideD = Number(d9Pre[j]);
+          }
         }
       }
       if (p9Pre) {
@@ -698,11 +713,30 @@
       if (maxFarSideR < 0.40 || swPre >= 0.30 || maxFarSideP >= 0.40) {
         farSideClosedOrRisk = true;
       }
+      // v183-sharp-90deg-turn-commit-cure (E213 c10 f=2445..2500 27ft shaded Pay 'n' Spray alley mouth):
+      // When GPS demands an imminent 90° turn (`gps>=0.65, trn>=0.95, |far|>=0.90, |nav|>=0.58`, same sign as `far`,
+      // `near` neutral/leaning toward `far`) AND the turn side ALREADY shows shaded cross-street asphalt + wide-open
+      // depth + zero poles/sidewalk (`maxFarSideR>=0.25 && minFarSideD>=0.60 && maxFarSideP<0.40 && swPre<0.30`),
+      // do NOT clamp it as a Pit Stop 76 closed burger patio (`nav=0.45, trn=0.80, maxFarSideR=0.15, maxFarSideP=0.55`)!
+      imminentOpenAlley90 = Boolean(
+        minimapConf >= 0.65 &&
+        turnAhead >= 0.95 &&
+        Math.abs(farSteer) >= 0.90 &&
+        rawNavPre !== null &&
+        Math.abs(rawNavPre) >= 0.58 &&
+        (rawNavPre * farSteer) > 0 &&
+        (nearSteer * farSteer) >= 0.0 &&
+        maxFarSideR >= 0.25 &&
+        minFarSideD >= 0.60 &&
+        maxFarSideP < 0.40 &&
+        swPre < 0.30
+      );
     }
+    const farOnlyHoldStraight = Boolean(farOnlyStraightNear && !imminentOpenAlley90);
     // Stage-5 obs.route 4-point lookahead (`steer4: [s10, s25, s50, s80]`): feature-detected, 100% backward compatible!
     const routeS5 = (obs.route && typeof obs.route === "object") ? obs.route : null;
     const hasRouteSteer4 = Boolean(!gpsWrapGlitchHeld && routeS5 && routeS5.active && Array.isArray(routeS5.steer4) && routeS5.steer4.length === 4);
-    if (hasRouteSteer4 && !farOnlyStraightNear) {
+    if (hasRouteSteer4 && !farOnlyHoldStraight) {
       const s4 = routeS5.steer4.map(function (v) { return clamp(Number(v) || 0.0, -1.0, 1.0); });
       const routeBlend4 = clamp(0.45 * s4[0] + 0.30 * s4[1] + 0.17 * s4[2] + 0.08 * s4[3], -1.0, 1.0);
       xNav = xNav !== null
@@ -711,7 +745,7 @@
     }
     const earlyFarTurnActive = Boolean(minimapConf >= 0.40 && farSteer !== null && turnAhead >= 0.35 && Math.abs(farSteer) >= 0.25);
     if (earlyFarTurnActive) {
-      if (farOnlyStraightNear) {
+      if (farOnlyHoldStraight) {
         const subtleBias = farSideClosedOrRisk ? 0.0 : clamp(farSteer * 0.14, -0.14, 0.14);
         xNav = clamp(nearSteer + subtleBias, -0.24, 0.24);
       } else {
@@ -857,6 +891,13 @@
     let syncScore = 1.0;
     let turnSideFeas = 1.0;
     let turnSideZeroAsphalt = false;
+    let fovBlind90TurnOverride = false;
+    let fovBlind90TurnDir = 0.0;
+    let nightBlindCornerCommit = false;
+    let nightBlindCornerDir = 0.0;
+    let openDepth90AlleyConfirmed = false;
+    let singleCone90CornerHold = false;
+    let singleCone90TurnDir = 0.0;
     if (xNav !== null && Math.abs(xNav) >= 0.28 && (hasRoad9 || hasDepth9)) {
       let feas = 0.0;
       let maxTurnSideR = 0.0;
@@ -912,6 +953,12 @@
         : (farSteer !== null ? farSteer : xNav);
       let turnSidePoleMax = 0.0;
       let turnSideMaxD = 0.0;
+      let turnSideMinD = 1.0;
+      const innerTurnBin = turnDir90 < 0 ? 2 : 6;
+      const turnSideInnerD = (!binVis || binVis[innerTurnBin] !== false) ? D[innerTurnBin] : 0.0;
+      const turnSideInnerPole = (hasPoleProx9 && (!binVis || binVis[innerTurnBin] !== false) && Number.isFinite(Number(poleSrc[innerTurnBin])))
+        ? Number(poleSrc[innerTurnBin])
+        : 0.0;
       for (let j = 0; j < 9; j++) {
         if (binVis && binVis[j] === false) continue;
         const onTurn = turnDir90 < 0 ? (j <= 2) : (j >= 6);
@@ -920,10 +967,11 @@
           turnSidePoleMax = Number(poleSrc[j]);
         }
         if (D[j] > turnSideMaxD) turnSideMaxD = D[j];
+        if (D[j] < turnSideMinD) turnSideMinD = D[j];
       }
       const swRisk90 = (obs.lane && typeof obs.lane === "object") ? (Number(obs.lane.onSidewalkRisk) || 0.0) : 0.0;
-      const fovBlind90TurnOverride = Boolean(
-        !farOnlyStraightNear &&
+      fovBlind90TurnOverride = Boolean(
+        !farOnlyHoldStraight &&
         minimapConf >= 0.55 &&
         turnAhead >= 0.65 &&
         ((rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.50) || (!hasNearSteer && farSteer !== null && Math.abs(farSteer) >= 0.55)) &&
@@ -932,14 +980,43 @@
         turnSidePoleMax < 0.78 &&
         turnSideMaxD >= 0.38
       );
+      fovBlind90TurnDir = turnDir90;
+      // v183-sharp-90deg-turn-commit-cure (E213 c10 f=3755..3790 & c21 f=1050..1125):
+      // (1) Open-depth 90° cross-street/alley: unmistakable 90° GPS turn (`trn>=0.90, |nav|>=0.85, |near|>=0.38`)
+      //     with ALL 3 turn-side depth bins physically open (`turnSideMinD>=0.44, turnSidePoleMax<0.72`, unlike
+      //     Pit Stop 82(b)'s closed sidewalk building wall where `D[8]=0.25<0.44, nav=0.68, trn=0.85`).
+      // (2) Single outer construction cone/curb right before the 90° alley mouth (`c21 f=1050..1075`): inner turn-side
+      //     bin is open (`turnSideInnerD>=0.44 && turnSideInnerPole<0.65`, unlike Pit Stop 50(b)'s solid highway
+      //     barrier where ALL 3 bins have `poleProx>=0.82`) -> hold turn-side readiness instead of yanking `-0.42` opposite!
+      openDepth90AlleyConfirmed = Boolean(
+        fovBlind90TurnOverride &&
+        turnAhead >= 0.90 &&
+        rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.85 &&
+        nearSteer !== null && Math.abs(nearSteer) >= 0.25 &&
+        turnSideMinD >= 0.44 &&
+        turnSidePoleMax < 0.72
+      );
+      singleCone90CornerHold = Boolean(
+        !farOnlyHoldStraight &&
+        !openDepth90AlleyConfirmed &&
+        minimapConf >= 0.65 &&
+        turnAhead >= 0.90 &&
+        rawSteerUrgent !== null && Math.abs(rawSteerUrgent) >= 0.85 &&
+        nearSteer !== null && Math.abs(nearSteer) >= 0.25 &&
+        uC >= 0.45 &&
+        swRisk90 < 0.30 &&
+        turnSideInnerD >= 0.40 &&
+        turnSideInnerPole < 0.65
+      );
+      singleCone90TurnDir = turnDir90;
       // v159-pit186 (#1276 E186 c07 f=3382..3418 505ft `左轉 0 英尺` nighttime zero-road intersection understeer cure!):
       // When nighttime RoadSemSeg is blind (`nightRoadSegBlind`, all 9 bins < 0.08) with rock-solid Mint-Cyan GPS
       // (`minimapConf >= 0.70`, `turnAhead >= 0.45`, `|nearSteer| >= 0.40`), wide open turn-side depth (`>= 0.65`),
       // clear front (`uC >= 0.45`), and zero sidewalk/pole risk (`swRisk90 < 0.30`, `turnSidePoleMax < 0.78`),
       // commit decisive corner turn-in (`wNavEff >= 0.82`) instead of letting straight-ahead `d9[4]=0.85` crush `lx` to `-0.20`!
-      const nightBlindCornerCommit = Boolean(
+      nightBlindCornerCommit = Boolean(
         nightRoadSegBlind &&
-        !farOnlyStraightNear &&
+        !farOnlyHoldStraight &&
         minimapConf >= 0.70 &&
         uC >= 0.45 &&
         turnSideMaxD >= 0.65 &&
@@ -949,6 +1026,7 @@
         nearSteer !== null &&
         Math.abs(nearSteer) >= 0.40
       );
+      nightBlindCornerDir = nearSteer !== null ? nearSteer : turnDir90;
       if (fovBlind90TurnOverride) {
         turnSideZeroAsphalt = false;
         wNavEff = Math.max(wNavEff, 0.85);
@@ -965,11 +1043,6 @@
       if (Boolean(obs.gpsUturnNeeded) && minimapConf >= 0.35) {
         wNavEff = Math.max(wNavEff, 0.80);
       }
-      // Expose flag to scoring & apex steering below
-      obs._fovBlind90TurnOverride = fovBlind90TurnOverride;
-      obs._fovBlind90TurnDir = turnDir90;
-      obs._nightBlindCornerCommit = nightBlindCornerCommit;
-      obs._nightBlindCornerDir = nearSteer !== null ? nearSteer : turnDir90;
     }
 
     // Pit Stop 13b (#498 1b) + Pit Stop 36 (#614 c08 wet-asphalt median recovery) + v138-pit163 (#1129 E163 c06/c07):
@@ -990,22 +1063,6 @@
       Math.abs(xNav) >= 0.40 &&
       !Boolean(obs.gpsUturnNeeded)
     );
-    if (hasRoad9) {
-      if (maxRoad9 >= 0.35 && R[4] < 0.20 && !egoRoofOccludesBin4ForTurn && !Boolean(obs.gpsUturnNeeded)) {
-        wNavEff = Math.min(wNavEff, 0.22);
-      }
-    }
-    const medianRoadRecovery = Boolean(
-      hasRoad9 &&
-      maxRoad9 >= 0.25 &&
-      R[4] < 0.15 &&
-      !egoRoofOccludesBin4ForTurn &&
-      !Boolean(obs.gpsUturnNeeded)
-    );
-    // Pit Stop 55 (#708 Epoch 55 c03/c04 drawbridge raised pedestrian sidewalk chute guard):
-    // When squeezed between concrete parapets/railings on BOTH outer edges (`poleProx9 >= 0.60` left & right)
-    // with low concrete center roadSeg (`centerRoadAvg < 0.30`) while wide asphalt (`>= 0.45`, diff >= 0.22)
-    // is visible directly to one side, treat as off-road recovery and bias cleanly back onto the roadway!
     const leftEdgePoleMax = hasPoleProx9
       ? Math.max((!binVis || binVis[0] !== false) ? (Number(poleSrc[0]) || 0) : 0, (!binVis || binVis[1] !== false) ? (Number(poleSrc[1]) || 0) : 0)
       : 0;
@@ -1015,6 +1072,38 @@
     const leftRoadMax = hasRoad9 ? Math.max(R[0], R[1], R[2]) : 0;
     const rightRoadMax = hasRoad9 ? Math.max(R[6], R[7], R[8]) : 0;
     const centerRoadAvg = hasRoad9 ? ((R[3] + R[4] + R[5]) / 3.0) : 1.0;
+    const destInMinimapPre = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+    const fovBlind90Active = fovBlind90TurnOverride;
+    const fovBlind90Dir = fovBlind90TurnDir;
+    const nightBlindCornerActive = nightBlindCornerCommit;
+    // Pit Stop 82 (#830) + v183-sharp-90deg-turn-commit-cure: Evaluate zero-asphalt curb veto BEFORE `roadRecoveryMode`
+    // so an authorized open-depth 90° intersection turn (`openDepth90AlleyConfirmed` or genuine `fovBlind90Active`) is
+    // NEVER clobbered back down to `wNavEff = 0.18` by ego-roof `R[4]=0` `medianRoadRecovery`, while Pit Stop 82(b)'s
+    // closed sidewalk wall (`D[8]=0.25`, `openDepth90AlleyConfirmed=false`) stays 100% protected!
+    const fov90BlockedByZeroAsphaltCurb = Boolean(
+      fovBlind90Active && !destInMinimapPre && !openDepth90AlleyConfirmed && centerRoadAvg < 0.25 && (
+        (fovBlind90Dir > 0 && rightRoadMax < 0.05 && leftRoadMax >= 0.35) ||
+        (fovBlind90Dir < 0 && leftRoadMax < 0.05 && rightRoadMax >= 0.35)
+      )
+    );
+    const activeAuthorized90Turn = Boolean((fovBlind90Active && !fov90BlockedByZeroAsphaltCurb) || nightBlindCornerActive);
+    if (hasRoad9) {
+      if (maxRoad9 >= 0.35 && R[4] < 0.20 && !egoRoofOccludesBin4ForTurn && !activeAuthorized90Turn && !Boolean(obs.gpsUturnNeeded)) {
+        wNavEff = Math.min(wNavEff, 0.22);
+      }
+    }
+    const medianRoadRecovery = Boolean(
+      hasRoad9 &&
+      maxRoad9 >= 0.25 &&
+      R[4] < 0.15 &&
+      !egoRoofOccludesBin4ForTurn &&
+      !activeAuthorized90Turn &&
+      !Boolean(obs.gpsUturnNeeded)
+    );
+    // Pit Stop 55 (#708 Epoch 55 c03/c04 drawbridge raised pedestrian sidewalk chute guard):
+    // When squeezed between concrete parapets/railings on BOTH outer edges (`poleProx9 >= 0.60` left & right)
+    // with low concrete center roadSeg (`centerRoadAvg < 0.30`) while wide asphalt (`>= 0.45`, diff >= 0.22)
+    // is visible directly to one side, treat as off-road recovery and bias cleanly back onto the roadway!
     const narrowSidewalkChute = Boolean(
       hasPoleProx9 &&
       hasRoad9 &&
@@ -1032,18 +1121,10 @@
 
     // 4. Score all 9 bins with width-inflated depth safety gate DInfl(i) < minBinClearance => D_eff(i) = 0
     //    and Pit Stop 46 car-width pole/pillar repulsion (`polePenaltyMult[i]`).
-    const fovBlind90Active = Boolean(obs._fovBlind90TurnOverride);
-    const fovBlind90Dir = Number(obs._fovBlind90TurnDir) || 0.0;
-    const nightBlindCornerActive = Boolean(obs._nightBlindCornerCommit);
-    const nightBlindCornerDir = Number(obs._nightBlindCornerDir) || 0.0;
-    delete obs._fovBlind90TurnOverride;
-    delete obs._fovBlind90TurnDir;
-    delete obs._nightBlindCornerCommit;
-    delete obs._nightBlindCornerDir;
     const sharpGpsKernel = (!roadRecoveryMode && wNavEff >= 0.65 && xNav !== null && Math.abs(xNav) >= 0.38);
-    const wRoadEff = (fovBlind90Active || nightBlindCornerActive) ? (wRoad * 0.30) : (roadRecoveryMode ? Math.max(wRoad, 0.82) : wRoad);
+    const wRoadEff = activeAuthorized90Turn ? (wRoad * 0.30) : (roadRecoveryMode ? Math.max(wRoad, 0.82) : wRoad);
     const wRoadNoNavEff = roadRecoveryMode ? Math.max(wRoadNoNav, 0.88) : wRoadNoNav;
-    const wCenterEff = (fovBlind90Active || nightBlindCornerActive) ? (wCenter * 0.20) : (roadRecoveryMode ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter));
+    const wCenterEff = activeAuthorized90Turn ? (wCenter * 0.20) : (roadRecoveryMode ? (wCenter * 0.25) : (sharpGpsKernel ? (wCenter * 0.35) : wCenter));
     const wCenterNoNavEff = roadRecoveryMode ? (wCenterNoNav * 0.25) : wCenterNoNav;
     const navSigmaSq2 = sharpGpsKernel ? (2.0 * 0.24 * 0.24) : (2.0 * 0.35 * 0.35);
     const scores = new Array(9);
@@ -1159,7 +1240,6 @@
     // `farSteer` opposing `xStar`, `bothSidesAsphalt || maxRoad <= 0.70`, GPS-side depth >= 0.60, no pole,
     // clear front `uC >= 0.45`, low sidewalk risk), trust live GPS (`0.85`) over the opposing concrete!
     // Strictly preserves Pit Stop 13b (`farSteer === null`, `rightRoadMax=0.85`, `!bothSidesAsphalt`) & E145 c06 (`gps=0`).
-    const destInMinimapPre = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
     const laneCurbRef = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
     const swRiskNightGps = laneCurbRef ? (Number(laneCurbRef.onSidewalkRisk) || 0.0) : 0.0;
     const maxSideRoadNight = Math.max(leftRoadMax, rightRoadMax);
@@ -1253,16 +1333,8 @@
         lx = clamp(curbAsphaltSign * curbReturnFloor, -maxSteer, maxSteer);
       }
     }
-    // Pit Stop 50 (#686) + Pit Stop 82 (#830 E82 c05 t=65.5s `192 ft` DOWNTOWN CITY CAFE sidewalk drift cure):
-    // When FOV-blind 90° Mint-Cyan turn override is active, commit decisive steering lock (`|lx| in [0.68..0.88]`),
-    // EXCEPT NEVER slam onto a zero-asphalt sidewalk curb when ALL visible asphalt lies on the opposite side
-    // (`rightRoadMax < 0.05 && leftRoadMax >= 0.35 && centerRoadAvg < 0.25 && !destInMinimap`)!
-    const fov90BlockedByZeroAsphaltCurb = Boolean(
-      fovBlind90Active && !destInMinimapPre && centerRoadAvg < 0.25 && (
-        (fovBlind90Dir > 0 && rightRoadMax < 0.05 && leftRoadMax >= 0.35) ||
-        (fovBlind90Dir < 0 && leftRoadMax < 0.05 && rightRoadMax >= 0.35)
-      )
-    );
+    // Pit Stop 50 (#686) + Pit Stop 82 (#830 E82 c05 t=65.5s `192 ft` DOWNTOWN CITY CAFE sidewalk drift cure)
+    // + v183-sharp-90deg-turn-commit-cure (E213 c10 & c21 90° Pay 'n' Spray intersection commit & single-cone hold):
     if (fovBlind90Active && !fov90BlockedByZeroAsphaltCurb && Math.abs(fovBlind90Dir) >= 0.35) {
       const turnSign90 = fovBlind90Dir >= 0 ? 1.0 : -1.0;
       const targetLock = clamp(Math.max(Math.abs(lx), 0.72), 0.68, Math.min(maxSteer, 0.88));
@@ -1271,6 +1343,13 @@
       const turnSignNight = nightBlindCornerDir >= 0 ? 1.0 : -1.0;
       const nightCornerLock = clamp(Math.max(Math.abs(lx), Math.abs(nightBlindCornerDir) * 1.35), 0.58, Math.min(maxSteer, 0.72));
       lx = turnSignNight * nightCornerLock;
+    } else if (singleCone90CornerHold && Math.abs(singleCone90TurnDir) >= 0.35) {
+      // Passing a single outer construction cone right before a 90° Pay 'n' Spray mouth (`c21 f=1050..1075`):
+      // NEVER let ego-roof `R[4]=0` yank `-0.42` opposite into the left lane — hold gentle turn-side readiness (`>=0.24`)!
+      const coneTurnSign = singleCone90TurnDir >= 0 ? 1.0 : -1.0;
+      if (lx * coneTurnSign < 0.24) {
+        lx = clamp(coneTurnSign * 0.24, -maxSteer, maxSteer);
+      }
     }
     // Pit Stop 82 (#830 E82 c05 t=58.0..59.1s `左轉 82 ft`): When GPS demands a strong near turn (`|nearSteer| >= 0.50`)
     // toward open asphalt while the opposite curb edge has zero asphalt (or `onSidewalkRisk >= 0.30`), commit decisive
@@ -1286,13 +1365,34 @@
       const rightCommit = clamp(Math.abs(nearSteerCommit) * 0.90, 0.58, maxSteer);
       lx = Math.max(lx, rightCommit);
     }
-    // Pit Stop 76 (#811): When road right ahead is straight (`farOnlyStraightNear`) and turn-side is closed/risky,
-    // strictly cap any early pull toward the upcoming turn side (`<= 0.14` open, `<= 0.08` closed sidewalk/curb)!
-    if (farOnlyStraightNear) {
+    // Pit Stop 76 (#811) + v183-sharp-90deg-turn-commit-cure:
+    // When road right ahead is straight (`farOnlyHoldStraight`) and turn-side is closed/risky,
+    // strictly cap any early pull toward the upcoming turn side (`<= 0.14` open, `<= 0.08` closed sidewalk/curb),
+    // AND when ego-roof hides `R[4]=0` on an open straight approach right before a sharp 90° turn (`c10 f=3730..3750`
+    // & `c21 f=1010..1045`), prevent `medianRoadRecovery` from yanking `-0.42` OPPOSITE to the upcoming corner!
+    let preCornerStraightClamp = false;
+    if (farOnlyHoldStraight) {
       const farSign = farSteer >= 0 ? 1.0 : -1.0;
       const maxEarlyPull = farSideClosedOrRisk ? 0.08 : 0.14;
       if (lx * farSign > maxEarlyPull) {
         lx = farSign * maxEarlyPull;
+      }
+      if (
+        hasRoad9 &&
+        R[4] < 0.15 &&
+        D[4] >= 0.65 &&
+        uC >= 0.55 &&
+        swRiskCommit < 0.30 &&
+        minimapConf >= 0.65 &&
+        turnAhead >= 0.85 &&
+        Math.abs(farSteer) >= 0.85 &&
+        rawNavPre !== null &&
+        Math.abs(rawNavPre) >= 0.55 &&
+        (rawNavPre * farSteer) > 0 &&
+        (lx * farSign) < -0.06
+      ) {
+        lx = -farSign * 0.06;
+        preCornerStraightClamp = true;
       }
     }
     const rawMinimapSteerForCap = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
@@ -1556,6 +1656,7 @@
       mmLaunch < 4.5 &&
       !obstacleAvoidBrakeActive &&
       !oneSidedCurbDriftRecovery &&
+      !singleCone90CornerHold &&
       uC >= 0.55 &&
       centerPillarClearForGlide &&
       riskProb < 0.45 &&
@@ -1564,6 +1665,14 @@
     ) {
       l2 = 0.0;
       r2 = Math.max(r2, 0.42);
+    }
+    // v183-sharp-90deg-turn-commit-cure: Trim approach throttle (`r2 <= 0.28..0.30`) when rolling into a sharp 90°
+    // intersection (`preCornerStraightClamp || singleCone90CornerHold || openDepth90AlleyConfirmed`) so we never sail
+    // past narrow city Pay 'n' Spray alleys at high throttle!
+    if (l2 <= 0.05 && (singleCone90CornerHold || (preCornerStraightClamp && (!hasMmLaunch || mmLaunch >= 4.5)))) {
+      r2 = Math.min(r2, singleCone90CornerHold ? 0.28 : 0.30);
+    } else if (l2 <= 0.05 && openDepth90AlleyConfirmed && hasMmLaunch && mmLaunch >= 6.0) {
+      r2 = Math.min(r2, 0.32);
     }
 
     // Strict r2/l2 mutual exclusion for active trail-braking / obstacle-avoid braking (leaving legacy
@@ -1633,9 +1742,22 @@
     const centerVpHill = (trafficHill && Array.isArray(trafficHill.vehProx9) && trafficHill.vehProx9.length === 9)
       ? Math.max(Number(trafficHill.vehProx9[3]) || 0, Number(trafficHill.vehProx9[4]) || 0, Number(trafficHill.vehProx9[5]) || 0)
       : 0.0;
+    const hasMmHill = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+    const mmHill = hasMmHill ? Number(obs.minimapDiff) : 0.0;
+    const rollingCitySpeedHill = Boolean(hasMmHill && mmHill >= 5.0);
+    const sharpCornerNoHillBoost = Boolean(
+      minimapConf >= 0.55 &&
+      turnAhead >= 0.65 &&
+      (
+        (rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.45) ||
+        (farSteer !== null && Math.abs(farSteer) >= 0.75)
+      )
+    );
     if (
       hasEgoField &&
       egoSpeed < 0.15 &&
+      !rollingCitySpeedHill &&
+      !sharpCornerNoHillBoost &&
       corridorCruiseR2 >= 0.43 &&
       uC >= 0.55 &&
       !closeLeadHill &&
@@ -2370,15 +2492,31 @@
         destInMinimap && !garageEntryMode &&
         (mmTurnAhead >= 0.45 || Math.abs(mmFarSteer) >= 0.55)
       );
+      const hasRawNearS5 = obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer));
+      const farOnlyStraightDestS5 = Boolean(hasRawNearS5 && Math.abs(mmNearSteer) < 0.25 && Math.abs(mmFarSteer) >= 0.25);
+      // v183-sharp-90deg-turn-commit-cure (E213 c16 f=0..110 `57 ft` early sidewalk mount into restaurant):
+      // When `minimapNearSteer` proves the road right ahead is STILL STRAIGHT (`|near|<0.25`) AND destination is still
+      // far (`destDistNorm >= 0.55` with closed side/sidewalk OR `>= 0.80`), keep early speed slowdown/pre-braking,
+      // but DO NOT yank steering onto the sidewalk via `mmFarSteer`! (Preserves Pit Stop 69: `near=-0.65, dd=0.52`!)
+      const destSideBlockedS5 = Boolean(
+        farOnlyStraightDestS5 && destDistNorm >= 0.55 && (
+          destDistNorm >= 0.80 ||
+          (mmFarSteer > 0 && rightRoadMax < 0.40) ||
+          (mmFarSteer < 0 && leftRoadMax < 0.40) ||
+          onSidewalkRisk >= 0.30
+        )
+      );
       const fastPreBrakeS5 = canPreTurnBrake(obs);
       if (destFinalTurnGuard) {
-        const turnTargetSteer = Math.abs(mmNearSteer) >= 0.28
-          ? mmNearSteer
-          : (Math.abs(mmFarSteer) >= 0.28 ? mmFarSteer : clamp(Number(route.destBearing) || 0.0, -1.0, 1.0));
-        if (Math.abs(turnTargetSteer) >= 0.22 && uC >= 0.26) {
-          const turnSign = turnTargetSteer >= 0 ? 1.0 : -1.0;
-          const commitMag = clamp(Math.max(Math.abs(turnTargetSteer) * 0.92, 0.62), 0.62, maxSteer);
-          lx = clamp(0.20 * lx + 0.80 * (turnSign * commitMag), -maxSteer, maxSteer);
+        if (!destSideBlockedS5) {
+          const turnTargetSteer = Math.abs(mmNearSteer) >= 0.28
+            ? mmNearSteer
+            : (Math.abs(mmFarSteer) >= 0.28 ? mmFarSteer : clamp(Number(route.destBearing) || 0.0, -1.0, 1.0));
+          if (Math.abs(turnTargetSteer) >= 0.22 && uC >= 0.26) {
+            const turnSign = turnTargetSteer >= 0 ? 1.0 : -1.0;
+            const commitMag = clamp(Math.max(Math.abs(turnTargetSteer) * 0.92, 0.62), 0.62, maxSteer);
+            lx = clamp(0.20 * lx + 0.80 * (turnSign * commitMag), -maxSteer, maxSteer);
+          }
         }
         if (hasEgoField && egoSpeed >= 0.28 && fastPreBrakeS5) {
           r2 = 0.0;

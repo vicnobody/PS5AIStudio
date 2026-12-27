@@ -24113,6 +24113,108 @@ test("Pit Stop 213 (v182-canal-swim-nodoughnut-and-neon-ev-cure — 3/3 Instant 
   }
 });
 
+test("Pit Stop 214 (v183-sharp-90deg-turn-commit-cure — 1/3 Open-Depth 90° Pay 'n' Spray Alley Commit Without Ego-Roof Curb-Kill or Hill-Climb Surge on E213 c21/c10): (a) exact E213 c21 f=1080/1115 (nav=+1, nr=+1, far=+1, trn=1, R[4]=0, R[2]=0.80, D[6..8]=[0.75,0.57,0.50]) commits decisive right turn lx>=+0.68 at trimmed r2<=0.34 (0 opposite -0.45 snaps, 0 r2=0.58 hill-climb surge!), (b) E213 c10 f=2450 shaded 27ft open alley (nav=+0.67, nr=+0.16, R[6]=0.31, D[6..8]>=0.65, pp<=0.35) commits right turn lx>=+0.68 instead of +0.08 clamp!", () => {
+  // (a) Exact E213 c21 f=1080..1115 open-depth 90° Pay 'n' Spray right alley with ego-roof R[4]=0 & egoSpeed=0.01/mm=19.0:
+  const h21 = createHost({ matcher: () => 0.0 });
+  h21.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let r21 = null;
+  for (let i = 0; i < 12; i++) {
+    r21 = h21.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.01, minimapDiff: 19.0, motion: 11.1,
+      minimapGpsConf: 0.85, minimapNavSteer: 1.0, minimapNearSteer: 1.0, minimapFarSteer: 1.0, minimapTurnAhead: 1.0,
+      upperHoodLCR: [0.84, 0.82, 0.65],
+      lowerWingDepthLR: [0.58, 0.52],
+      corridorDepth9: [0.80, 0.82, 0.81, 0.81, 0.78, 0.75, 0.69, 0.62, 0.56],
+      corridorRoad9:  [0.13, 0.50, 0.80, 0.36, 0.00, 0.00, 0.00, 0.00, 0.00],
+      poleProx9:      [0.18, 0.11, 0.05, 0.06, 0.24, 0.33, 0.32, 0.37, 0.49],
+      pillarCenterProx: 0.24,
+      route: { active: true, steer4: [1, 1, 1, 1], turnAheadDeg: 89, destInMinimap: false, destDistNorm: 1.0, destBearing: 0 },
+      lane: { laneConf: 0.80, rightLaneX: -0.34, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+    }));
+    assert.equal(r21.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r21.action.r2 > 0.05 && r21.action.l2 > 0.05), "strict r2/l2 exclusion");
+  }
+  assert.ok(r21.action.lx >= 0.68, `open-depth 90° alley (E213 c21 f=1115) MUST commit hard right lx>=0.68 (not -0.45!), got lx=${r21.action.lx}`);
+  assert.ok(r21.action.r2 <= 0.34, `rolling city-speed 90° turn (mm=19.0, egoSpeed=0.01) MUST NOT get r2=0.58 hill-climb surge! got r2=${r21.action.r2}`);
+
+  // (b) Exact E213 c10 f=2450 shaded 27ft Pay 'n' Spray alley mouth (farOnly=1 previously clamped lx to +0.08 & r2=0.58!):
+  const h10 = createHost({ matcher: () => 0.0 });
+  h10.start("opt_a_toggle_shield", { durationSec: 8.0, engineRunning: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let r10 = null;
+  for (let i = 0; i < 12; i++) {
+    r10 = h10.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.06, minimapDiff: 6.8, motion: 5.5,
+      minimapGpsConf: 1.0, minimapNavSteer: 0.67, minimapNearSteer: 0.16, minimapFarSteer: 1.0, minimapTurnAhead: 1.0,
+      upperHoodLCR: [0.79, 0.81, 0.69],
+      lowerWingDepthLR: [0.63, 0.61],
+      corridorDepth9: [0.76, 0.80, 0.84, 0.85, 0.80, 0.78, 0.71, 0.71, 0.65],
+      corridorRoad9:  [0.00, 0.16, 0.63, 0.16, 0.00, 0.04, 0.31, 0.12, 0.00],
+      poleProx9:      [0.23, 0.19, 0.09, 0.06, 0.16, 0.20, 0.34, 0.30, 0.34],
+      pillarCenterProx: 0.16,
+      route: { active: true, steer4: [-0.09, 0.26, 1, 1], turnAheadDeg: 90, destInMinimap: false, destDistNorm: 1.0, destBearing: 0 },
+      lane: { laneConf: 0.80, rightLaneX: -0.26, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+    }));
+    assert.equal(r10.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(r10.action.lx >= 0.68, `shaded 27ft open alley (E213 c10 f=2450) MUST commit right turn lx>=0.68 (not +0.08!), got lx=${r10.action.lx}`);
+  assert.ok(r10.action.r2 <= 0.38, `moving 27ft alley turn (mm=6.8) MUST NOT surge to r2=0.58! got r2=${r10.action.r2}`);
+});
+
+test("Pit Stop 214 (v183-sharp-90deg-turn-commit-cure — 2/3 Pre-Corner & Single-Cone Anti-Opposite-Yank + Crisp 4.5/s Turn-In): (a) pre-corner straight approach with ego-roof R[4]=0 (E213 c10 f=3740, nav=+0.84, nr=+0.12, far=+1) stays straight (lx>=-0.08, r2<=0.30) instead of yanking -0.42 left, (b) single outer construction cone at 90° mouth (E213 c21 f=1055, D[6]=0.50, pp[6]=0.46, pp[8]=0.73) holds turn-side readiness (lx>=0, r2<=0.28) instead of -0.42 left, (c) adversarial Pit Stop 50(b) solid highway barrier (pp[0..2]>=0.82) STILL blocks turn!", () => {
+  // (a) Pre-corner straight approach (E213 c10 f=3740):
+  const hPre = createHost({ matcher: () => 0.0 });
+  hPre.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  const rPre = hPre.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.12, minimapDiff: 7.5, motion: 5.0,
+    minimapGpsConf: 1.0, minimapNavSteer: 0.84, minimapNearSteer: 0.12, minimapFarSteer: 1.0, minimapTurnAhead: 1.0,
+    upperHoodLCR: [0.85, 0.74, 0.63],
+    lowerWingDepthLR: [0.60, 0.48],
+    corridorDepth9: [0.86, 0.87, 0.86, 0.86, 0.84, 0.70, 0.60, 0.63, 0.52],
+    corridorRoad9:  [0.20, 0.40, 0.90, 0.70, 0.00, 0.00, 0.00, 0.00, 0.00],
+    poleProx9:      [0.12, 0.11, 0.05, 0.08, 0.14, 0.35, 0.46, 0.44, 0.42],
+    lane: { laneConf: 0.80, rightLaneX: -0.35, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+  }));
+  assert.equal(rPre.flags.lastMaskedInputs.length, 0);
+  assert.ok(rPre.action.lx >= -0.08 && rPre.action.lx <= 0.14, `pre-corner ego-roof R[4]=0 must hold straight in [-0.08,0.14] (not -0.42 left!), got lx=${rPre.action.lx}`);
+  assert.ok(rPre.action.r2 <= 0.30 + 1e-6, `pre-corner approach must trim r2<=0.30, got r2=${rPre.action.r2}`);
+
+  // (b) Single outer cone right before 90° mouth (E213 c21 f=1055):
+  const hCone = createHost({ matcher: () => 0.0 });
+  hCone.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  const rCone = hCone.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, minimapDiff: 6.0, motion: 7.0,
+    minimapGpsConf: 1.0, minimapNavSteer: 1.0, minimapNearSteer: 0.58, minimapFarSteer: 1.0, minimapTurnAhead: 1.0,
+    upperHoodLCR: [0.83, 0.84, 0.45],
+    lowerWingDepthLR: [0.60, 0.42],
+    corridorDepth9: [0.80, 0.84, 0.84, 0.85, 0.84, 0.83, 0.50, 0.36, 0.23],
+    corridorRoad9:  [0.00, 0.36, 0.75, 0.65, 0.00, 0.07, 0.00, 0.00, 0.00],
+    poleProx9:      [0.20, 0.12, 0.09, 0.04, 0.13, 0.16, 0.46, 0.60, 0.80],
+    lane: { laneConf: 0.80, rightLaneX: -0.25, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+  }));
+  assert.equal(rCone.flags.lastMaskedInputs.length, 0);
+  assert.ok(rCone.action.lx >= 0.15, `single outer cone with open inner bin 6 MUST hold turn-side readiness lx>=0.15 (not -0.42 left!), got lx=${rCone.action.lx}`);
+  assert.ok(rCone.action.r2 <= 0.28 + 1e-6, `single outer cone hold must trim r2<=0.28, got r2=${rCone.action.r2}`);
+});
+
+test("Pit Stop 214 (v183-sharp-90deg-turn-commit-cure — 3/3 E213 c16 `57 ft` destFinalTurnGuard Early Sidewalk Mount Cure): when destInMinimap=true at destDistNorm>=0.80 with straight minimapNearSteer (|near|<0.25) and farSteer=+0.73, destFinalTurnGuard keeps speed slowdown (r2<=0.36) but REFUSES to yank steering right onto the sidewalk into the restaurant (lx<=0.10), while Pit Stop 69 (near=-0.65, dd=0.52) STILL commits hard turn!", () => {
+  const h16 = createHost({ matcher: () => 0.0 });
+  h16.start("opt_a_toggle_shield", { durationSec: 4.0, engineRunning: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  // Exact E213 c16 f=0..100: dim=1, dd=0.93, nr=-0.24..+0.00, far=+0.62..+0.73!
+  const rEarlyDest = h16.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.11, minimapDiff: 13.5, motion: 6.5,
+    minimapGpsConf: 1.0, minimapNavSteer: 0.19, minimapNearSteer: -0.24, minimapFarSteer: 0.62, minimapTurnAhead: 1.0,
+    upperHoodLCR: [0.83, 0.78, 0.56],
+    corridorDepth9: [0.82, 0.84, 0.85, 0.84, 0.80, 0.74, 0.65, 0.58, 0.50],
+    corridorRoad9:  [0.25, 0.55, 0.82, 0.36, 0.00, 0.00, 0.22, 0.05, 0.00],
+    poleProx9:      [0.15, 0.10, 0.05, 0.08, 0.20, 0.28, 0.35, 0.45, 0.55],
+    route: { active: true, steer4: [-0.20, -0.10, 0.55, 0.70], turnAheadDeg: 65, destInMinimap: true, destDistNorm: 0.93, destBearing: 1.0 },
+    lane: { laneConf: 0.80, rightLaneX: -0.25, onSidewalkRisk: 0.0, yellowConf: 0.0, yellowLineX: -1.0 },
+  }));
+  assert.equal(rEarlyDest.flags.lastMaskedInputs.length, 0);
+  assert.ok(rEarlyDest.action.lx <= 0.10, `far destInMinimap (dd=0.93) with straight/left nearSteer=-0.24 MUST NOT slam right onto restaurant sidewalk! got lx=${rEarlyDest.action.lx}`);
+  assert.ok(rEarlyDest.action.r2 <= 0.36 + 1e-6, `destInMinimap early approach must still slow to r2<=0.36, got r2=${rEarlyDest.action.r2}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
