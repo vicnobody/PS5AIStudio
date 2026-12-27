@@ -2872,6 +2872,7 @@
               onFootNoVehicleSec = 0;
               courtyardBreakouts++;
               const tieSign = (courtyardBreakouts % 2 === 1) ? 1.0 : -1.0;
+              let courtyardSuspectedInVeh = false;
               let cs = 0;
               while (cs < courtyardEscapeSprintSec && ctx.obs && ctx.obs.s1 === "on_foot") {
                 const vfNow = Number((ctx.obs && ctx.obs.vehFrac) || 0);
@@ -2951,7 +2952,35 @@
                     tag: "pos:courtyard_exit_sprint",
                   };
                 }
-                cs += stepDt(ctx.obs);
+                const csDt = stepDt(ctx.obs);
+                cs += csDt;
+                // v143-pit168 (#1160/#1162 E168 c04 f=1224..1547): Detect seated-under-tree-canopy frozen body
+                // during `courtyard_exit_sprint` (`rfd<0.25 && mot<0.45 && mmd<0.25 && flw<0.018 && uC>=0.32`)!
+                const csObsNow = ctx.obs || {};
+                const csCalm = !onLadderCs && Math.abs(sprRx) <= 0.20 && Math.abs(sprLy) >= 0.35;
+                if (csCalm) {
+                  if (!Number.isFinite(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__)) globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+                  const csHasMm = csObsNow.minimapDiff !== undefined && csObsNow.minimapDiff !== null && Number.isFinite(Number(csObsNow.minimapDiff));
+                  const csHasRfd = csObsNow.rawFrameDiff !== undefined && csObsNow.rawFrameDiff !== null && Number.isFinite(Number(csObsNow.rawFrameDiff));
+                  const csHasFlow = csObsNow.flowMagMean !== undefined && csObsNow.flowMagMean !== null && Number.isFinite(Number(csObsNow.flowMagMean));
+                  const csMm = csHasMm ? Number(csObsNow.minimapDiff) : 99;
+                  const csRfd = csHasRfd ? Number(csObsNow.rawFrameDiff) : 99;
+                  const csFlow = csHasFlow ? Number(csObsNow.flowMagMean) : 0;
+                  const csMot = Number(csObsNow.motionEma !== undefined && csObsNow.motionEma !== null ? csObsNow.motionEma : csObsNow.motion) || 0;
+                  const csUC = Number(hoodC[1]);
+                  if ((csHasMm && csMm >= 1.2) || (csHasRfd && csRfd >= 1.2 && csMot >= 1.8) || (csHasFlow && csFlow >= 0.028)) {
+                    globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+                  } else if (csHasMm && csMm < 0.25 && csHasRfd && csRfd < 0.25 && csMot < 0.45 && (!csHasFlow || csFlow < 0.018) && csUC >= 0.32) {
+                    globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ += csDt;
+                    if ((globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ + 1e-6) >= 3.8) {
+                      courtyardSuspectedInVeh = true;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (courtyardSuspectedInVeh) {
+                summary.targetApproach = { ok: false, reason: "suspected_seated_in_vehicle", suspectedInVehicle: true };
               }
             }
 
@@ -2971,17 +3000,21 @@
                   c.targetApproach || {}
                 );
                 suppressFlankingNext = false;
-                const lockRes = yield* safeCall(ctx, "lock_and_approach_target", lockCallCfg);
+                const lockRes = (summary.targetApproach && summary.targetApproach.suspectedInVehicle)
+                  ? summary.targetApproach
+                  : (yield* safeCall(ctx, "lock_and_approach_target", lockCallCfg));
                 summary.targetApproach = lockRes;
                 if (lockRes && lockRes.stats && Number(lockRes.stats.elapsedSec) > 0) {
                   onFootNoVehicleSec += Number(lockRes.stats.elapsedSec);
                 }
                 if (lockRes && lockRes.suspectedInVehicle) {
-                  // First-Principles Seated-In-Vehicle Probe + Pit Stop 140 (#1037 v124-pit140):
-                  // Zero displacement on foot walk stick (e.g. dark garage or overhead tree canopy with S1="on_foot"
+                  globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+                  // First-Principles Seated-In-Vehicle Probe + Pit Stop 140 + v143-pit168 (#1160/#1162):
+                  // Zero displacement on foot walk stick (e.g. dark garage or overhanging tree canopy with S1="on_foot"
                   // while actually seated inside car!). First emit crisp 0.22s K6-clean camera level-up (`ry=-0.35`,
-                  // stage="qte_lockpick"), then 1.5s `pos:seated_vehicle_probe_fwd` (`r2=0.55`, stage="driving",
-                  // 0 K6 masks), then 0.90s reverse probe before giving up!
+                  // stage="qte_lockpick"), then 1.2s `pos:seated_vehicle_probe_fwd` (`r2=0.55`, stage="driving",
+                  // 0 K6 masks), then 1.4s `pos:seated_vehicle_probe_rev` (`l2=0.88`, `r2=0`, alternating steer)
+                  // to cleanly back off sidewalk trees/curbs before giving up!
                   let probeMoved = false;
                   let rlPr = 0;
                   while (rlPr < 0.22 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
@@ -2994,7 +3027,7 @@
                   }
                   let pt = 0;
                   let fwdMoveSec = 0;
-                  while (!probeMoved && pt < 1.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  while (!probeMoved && pt < 1.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                     const pHood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                       ? ctx.obs.upperHoodLCR
                       : [0.85, 0.85, 0.85];
@@ -3008,10 +3041,13 @@
                     }
                     const hasMmP = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
                     const hasFlowP = ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+                    const hasRfdP = ctx.obs.rawFrameDiff !== undefined && ctx.obs.rawFrameDiff !== null && Number.isFinite(Number(ctx.obs.rawFrameDiff));
                     const mmP = hasMmP ? Number(ctx.obs.minimapDiff) : null;
                     const flowP = hasFlowP ? Number(ctx.obs.flowMagMean) : null;
+                    const rfdP = hasRfdP ? Number(ctx.obs.rawFrameDiff) : null;
+                    const motP = Number(ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion) || 0;
                     if (hasMmP || hasFlowP) {
-                      if ((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025)) {
+                      if ((hasMmP && mmP >= 2.0 && (!hasFlowP || flowP >= 0.018)) || (hasFlowP && flowP >= 0.025) || (hasRfdP && rfdP >= 1.5 && motP >= 1.8)) {
                         fwdMoveSec += pdt;
                         if (fwdMoveSec >= 0.25) {
                           probeMoved = true;
@@ -3020,7 +3056,7 @@
                       } else {
                         fwdMoveSec = 0;
                       }
-                    } else if ((Number(ctx.obs.motion) || 0) >= 0.85) {
+                    } else if (motP >= 0.85) {
                       probeMoved = true;
                       break;
                     }
@@ -3028,8 +3064,9 @@
                   if (!probeMoved) {
                     pt = 0;
                     let revMoveSec = 0;
-                    while (pt < 0.90 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-                      yield { lx: 0.75, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.85, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_rev" };
+                    const revProbeSign = ((summary.searchAttempts || 0) % 2 === 0) ? 1.0 : -1.0;
+                    while (pt < 1.40 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                      yield { lx: Number((0.70 * revProbeSign).toFixed(2)), ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.88, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_rev" };
                       const rdt = stepDt(ctx.obs);
                       pt += rdt;
                       if (ctx.obs.s1 === "in_vehicle") {
@@ -3038,10 +3075,13 @@
                       }
                       const hasMmR = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
                       const hasFlowR = ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+                      const hasRfdR = ctx.obs.rawFrameDiff !== undefined && ctx.obs.rawFrameDiff !== null && Number.isFinite(Number(ctx.obs.rawFrameDiff));
                       const mmR = hasMmR ? Number(ctx.obs.minimapDiff) : null;
                       const flowR = hasFlowR ? Number(ctx.obs.flowMagMean) : null;
+                      const rfdR = hasRfdR ? Number(ctx.obs.rawFrameDiff) : null;
+                      const motR = Number(ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion) || 0;
                       if (hasMmR || hasFlowR) {
-                        if ((hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) || (hasFlowR && flowR >= 0.025)) {
+                        if ((hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) || (hasFlowR && flowR >= 0.025) || (hasRfdR && rfdR >= 1.5 && motR >= 1.8)) {
                           revMoveSec += rdt;
                           if (revMoveSec >= 0.25) {
                             probeMoved = true;
@@ -3050,7 +3090,7 @@
                         } else {
                           revMoveSec = 0;
                         }
-                      } else if ((Number(ctx.obs.motion) || 0) >= 0.65) {
+                      } else if (motR >= 0.65) {
                         probeMoved = true;
                         break;
                       }
@@ -3059,6 +3099,9 @@
                   if (probeMoved) {
                     summary.alreadyInVehicle = true;
                     causalVehicleLatched = true;
+                    globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
+                    globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+                    globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
                     break;
                   }
                   // Still zero motion -> dismiss any accidental smartphone/overlay with 1 safe circle tap,
@@ -3814,13 +3857,20 @@
                       sprintLx = Math.max(-0.85, Math.min(0.85, (bestBi - 4) * 0.22));
                       sprintRx = Math.max(-0.45, Math.min(0.45, sprintLx * 0.50));
                     }
-                    // Stage-5.2 Minimap Water Cliff Shield (#762) + Pit Stop 123 (#989 v116-pit123):
-                    // NEVER sprint (`cross`), vault, or run forward (`ly < 0`) off seawalls during phantom/walkaway escape!
+                    // Stage-5.2 Minimap Water Cliff Shield (#762) + Pit Stop 123 (#989 v116-pit123) + v143-pit168 (#1157 nit):
+                    // NEVER sprint (`cross`), vault, or run forward (`ly < 0`) off seawalls / post-swim balustrades!
                     const C_geoWa = globalThis.__FSM_DRIVING_CORE__;
                     const geoWa = (C_geoWa && typeof C_geoWa.readMinimapGeoShield === "function") ? C_geoWa.readMinimapGeoShield(ctx.obs) : null;
+                    const centerRoadAvgWa = r9w ? (((Number(r9w[3]) || 0) + (Number(r9w[4]) || 0) + (Number(r9w[5]) || 0)) / 3.0) : 1.0;
+                    const postSwimBalustradeWa = Boolean(
+                      Number.isFinite(globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) &&
+                      globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0 &&
+                      centerRoadAvgWa < 0.08
+                    );
                     const nearWaterWa = Boolean(
                       (geoWa && (geoWa.cliffActive || geoWa.waterAhead >= 0.15 || (geoWa.waterLeft + geoWa.waterRight) >= 0.70)) ||
-                      (Number(ctx.obs && ctx.obs.waterFrac) || 0) >= 0.15
+                      (Number(ctx.obs && ctx.obs.waterFrac) || 0) >= 0.15 ||
+                      postSwimBalustradeWa
                     );
                     if (nearWaterWa) {
                       alleyVaultActive = false;

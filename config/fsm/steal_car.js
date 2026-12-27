@@ -819,8 +819,11 @@
             }
           }
 
-          // 3) Nose-in fallback: if car is parked directly nose-against-curb/wall (`uC < 0.32`) with active vehicle GPS,
-          //    emit a brief 0.85s K6-clean reverse probe (`l2: 0.65`, `r2: 0`) before giving up!
+          // 3) Nose-in fallback (Pit Stop 140 + v143-pit168 #1160/#1162 E168 c01 f=588..646 tree-trunk pin!):
+          //    If forward R2 probe yielded zero displacement while seated evidence is present (`hasRouteRev`,
+          //    `egoCarVisible && egoCarCoverage >= 0.20`, `vehFrac >= 0.18`, OR nose-against-obstacle `uC < 0.32`),
+          //    emit a crisp 1.15s K6-clean reverse probe (`l2: 0.85`, `r2: 0`, `stage: "driving"`, 0% r2+l2)
+          //    to back cleanly off the sidewalk tree/curb before giving up!
           const curHoodRev = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
             ? ctx.obs.upperHoodLCR
             : [0.85, 0.85, 0.85];
@@ -828,18 +831,23 @@
             ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
             ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.25
           );
-          if (!seated && hasRouteRev && Number(curHoodRev[1]) < 0.32 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+          const hasSeatedEvidenceRev = Boolean(
+            hasRouteRev ||
+            (ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && Number(ctx.obs.traffic.egoCarCoverage || 0) >= 0.20) ||
+            (Number(ctx.obs && ctx.obs.vehFrac) || 0) >= 0.18
+          );
+          if (!seated && (hasSeatedEvidenceRev || Number(curHoodRev[1]) < 0.32) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
             let revT = 0;
             let revMoveSec = 0;
-            const revLx = Number(curHoodRev[2]) >= Number(curHoodRev[0]) ? -0.45 : 0.45;
-            while (revT < 0.85 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+            const revLx = Number(curHoodRev[2]) >= Number(curHoodRev[0]) ? -0.55 : 0.55;
+            while (revT < 1.15 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
               yield {
                 lx: revLx,
                 ly: 0,
                 rx: 0,
                 ry: 0,
                 r2: 0,
-                l2: 0.65,
+                l2: 0.85,
                 buttons: [],
                 stage: "driving",
                 tag: "pos:seated_vehicle_probe_rev",
@@ -854,11 +862,18 @@
               const rObs = ctx.obs || {};
               const hasMmR = rObs.minimapDiff !== undefined && rObs.minimapDiff !== null && Number.isFinite(Number(rObs.minimapDiff));
               const hasFlowR = rObs.flowMagMean !== undefined && rObs.flowMagMean !== null && Number.isFinite(Number(rObs.flowMagMean));
+              const hasRfdR = rObs.rawFrameDiff !== undefined && rObs.rawFrameDiff !== null && Number.isFinite(Number(rObs.rawFrameDiff));
               const mmR = hasMmR ? Number(rObs.minimapDiff) : null;
               const flowR = hasFlowR ? Number(rObs.flowMagMean) : null;
+              const rfdR = hasRfdR ? Number(rObs.rawFrameDiff) : null;
+              const motR = Number(rObs.motionEma !== undefined && rObs.motionEma !== null ? rObs.motionEma : rObs.motion) || 0;
               const revMovedNow = (hasMmR || hasFlowR)
-                ? Boolean((hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) || (hasFlowR && flowR >= 0.025))
-                : Boolean((Number(rObs.motion) || 0) >= 0.65);
+                ? Boolean(
+                    (hasMmR && mmR >= 2.0 && (!hasFlowR || flowR >= 0.018)) ||
+                    (hasFlowR && flowR >= 0.025) ||
+                    (hasRfdR && rfdR >= 1.5 && motR >= 1.8)
+                  )
+                : Boolean(motR >= 0.65);
               if (revMovedNow) {
                 revMoveSec += rdt;
                 if (revMoveSec >= 0.25) {

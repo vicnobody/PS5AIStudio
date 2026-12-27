@@ -17873,6 +17873,153 @@ test("Pit Stop 167 (#1153 v142-pit167 — 4/4 `@sf-live-reviewer` Dual Hardening
   assert.ok(lateRetreatTicks >= 8, `expected >=8 late Phase-A zero-forward retreat ticks while pierDropOffZeroRoad holds, got ${lateRetreatTicks}`);
 });
 
+test("Pit Stop 168 (#1160/#1162 v143-pit168 — 1/4 `steal_car` Reverse Probe Fallback on Tree-Pinned SUV E168 c01 f=588..646): when forward `pos:seated_vehicle_probe_fwd` (`r2=0.55`) hits a sidewalk tree trunk (`flw=0.004, rfd=0.01, gps=0, uC=0.61`) while `egoCarVisible=true, egoCarCoverage=0.74, vehFrac=0.26`, immediately fires K6-clean `pos:seated_vehicle_probe_rev` (`l2=0.85, r2=0`, 0% r2+l2) and confirms seated once car backs off tree!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_car", { skipWake: true, lockpickWaitSec: 0.4, breakWindowOnlyOnRing: true, emptyAirWaitSeatedSec: 0.4, lockpick: { timeoutSec: 1.0, waitRingTimeoutSec: 0.4 } });
+  let sawFwdProbe = false;
+  let sawRevProbe = false;
+  let revTicks = 0;
+  let finalRes = null;
+  for (let i = 0; i < 220; i++) {
+    // Once reverse probe fires for >= 4 ticks, car backs cleanly off tree trunk!
+    const reversedOut = sawRevProbe && revTicks >= 4;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      engineRunning: false,
+      qteCls: 0,
+      motion: reversedOut ? 4.5 : 0.15,
+      rawFrameDiff: reversedOut ? 3.5 : 0.01,
+      minimapDiff: reversedOut ? 3.8 : 0.20,
+      flowMagMean: reversedOut ? 0.045 : 0.004,
+      vehFrac: 0.26,
+      roadFrac: 0.40,
+      minimapGpsConf: 0.0,
+      upperHoodLCR: [0.62, 0.61, 0.60], // exact E168 c01 f=594 (skinny tree trunk -> uC=0.61, gps=0!)
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.74, parkedCarTarget: { present: false, cx: 0, area: 0, dist: 1, isMovingFast: false } },
+    }));
+    if (r.done) { finalRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% simultaneous r2+l2!");
+    if (r.action.tag === "pos:seated_vehicle_probe_fwd") sawFwdProbe = true;
+    if (r.action.tag === "pos:seated_vehicle_probe_rev") {
+      sawRevProbe = true;
+      revTicks++;
+      assert.ok(r.action.l2 >= 0.80 && r.action.r2 === 0, `reverse probe must apply clean l2>=0.80, r2=0, got l2=${r.action.l2}`);
+    }
+  }
+  assert.equal(sawFwdProbe, true, "must attempt forward seated probe first!");
+  assert.equal(sawRevProbe, true, "when forward probe hits tree trunk with egoCarVisible=true, MUST fire pos:seated_vehicle_probe_rev!");
+  assert.ok(finalRes && finalRes.ok === true && finalRes.seatedByDriveProbe === true, `must confirm seated once reverse backs off tree, got ${JSON.stringify(finalRes)}`);
+});
+
+test("Pit Stop 168 (#1160/#1162 v143-pit168 — 2/4 Tree-Canopy Seated-In-Car False `s1=\"on_foot\"` Detector on E168 c04): even when `egoCarVisible=false, vehFrac=0.00, gps=0.00`, pushing calm-camera walk stick (`ly=-0.98`) with frozen rigid chase-camera (`rfd=0.05, mot=0.15, mmd=0.05, flw=0.011, uC=0.50`) survives `rx=±0.42` camera-orbit pivots & fires `suspected_seated_in_vehicle` within ~4s (while genuine walking `rfd=2.0, mot=3.0` NEVER false-triggers!)", () => {
+  // (a) Exact E168 c04 telemetry (egoVis=false, vf=0, gps=0, mot=0.15, rfd=0.05, mmd=0.05, flw=0.011, uC=0.50)
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let res = null;
+  for (let i = 0; i < 80; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 0, motion: 0.15, motionEma: 0.15,
+      rawFrameDiff: 0.05, minimapDiff: 0.05, flowMagMean: 0.011,
+      vehFrac: 0.00, roadFrac: 0.53, minimapGpsConf: 0.0, pillarCenterProx: 0.65,
+      upperHoodLCR: [0.61, 0.50, 0.60],
+      corridorDepth9: [0.60, 0.61, 0.61, 0.59, 0.42, 0.55, 0.58, 0.61, 0.64],
+      corridorRoad9:  [1.00, 0.98, 1.00, 0.89, 0.00, 0.00, 0.00, 0.15, 0.42],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: true, cx: 0.02, area: 0.012, dist: 0.55, isMovingFast: false } },
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(res && res.reason === "suspected_seated_in_vehicle" && res.suspectedInVehicle === true, `E168 c04 frozen canopy walk MUST abort into suspected_seated_in_vehicle, got ${JSON.stringify(res)}`);
+
+  // (b) Genuine on-foot walking (`rfd=2.0, mot=3.5, mmd=2.5`) MUST NEVER false-trigger suspected_seated_in_vehicle!
+  const hWalk = createHost({ matcher: () => 0.0 });
+  hWalk.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  let walkRes = null;
+  for (let i = 0; i < 65; i++) {
+    const r = hWalk.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, motion: 3.5, motionEma: 3.5,
+      rawFrameDiff: 2.0, minimapDiff: 2.5, flowMagMean: 0.032,
+      vehFrac: 0.01, roadFrac: 0.50, upperHoodLCR: [0.70, 0.70, 0.70],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+    }));
+    if (r.done) { walkRes = r.result; break; }
+  }
+  assert.ok(!walkRes || walkRes.reason !== "suspected_seated_in_vehicle", `real walking must NEVER false-trigger seated probe, got ${JSON.stringify(walkRes)}`);
+});
+
+test("Pit Stop 168 (#1160/#1162 v143-pit168 — 3/4 End-to-End `steal_and_sell_car` Tree-Canopy Escape -> `r2`/`l2` Reverse Breakout -> Driving Handoff): on E168 c04 frozen canopy frames (`egoVis=false, vf=0, gps=0`), triggers `pos:seated_vehicle_probe_fwd` -> `pos:seated_vehicle_probe_rev` (`l2=0.88, r2=0`) -> latches `in_vehicle` driving (`0` K6 masks, `0%` r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", {
+    continuous: true,
+    useLockAndApproachSkill: true,
+    autoMarkPayNSpray: false,
+    driveSliceSec: 2.0,
+  });
+  let sawFwd = false, sawRev = false, sawDrive = false;
+  for (let i = 0; i < 160; i++) {
+    const backedOut = sawRev && i >= 72;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: backedOut ? "in_vehicle" : "on_foot",
+      engineRunning: backedOut,
+      qteCls: 0,
+      motion: backedOut ? 6.0 : 0.15,
+      motionEma: backedOut ? 6.0 : 0.15,
+      rawFrameDiff: backedOut ? 4.0 : 0.05,
+      minimapDiff: backedOut ? 5.0 : 0.05,
+      flowMagMean: backedOut ? 0.050 : 0.011,
+      vehFrac: backedOut ? 0.30 : 0.00,
+      roadFrac: 0.53,
+      minimapGpsConf: 0.0,
+      pillarCenterProx: backedOut ? 0.05 : 0.65,
+      upperHoodLCR: [0.61, 0.50, 0.60],
+      corridorDepth9: [0.60, 0.61, 0.61, 0.59, 0.42, 0.55, 0.58, 0.61, 0.64],
+      corridorRoad9:  [1.00, 0.98, 1.00, 0.89, 0.00, 0.00, 0.00, 0.15, 0.42],
+      traffic: { egoCarVisible: backedOut, egoCarCoverage: backedOut ? 0.50 : 0.0, parkedCarTarget: { present: !backedOut, cx: 0.02, area: 0.012, dist: 0.55, isMovingFast: false } },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% simultaneous r2+l2!");
+    if (r.action.tag === "pos:seated_vehicle_probe_fwd") sawFwd = true;
+    if (r.action.tag === "pos:seated_vehicle_probe_rev") sawRev = true;
+    if (backedOut && String(r.action.tag || "").includes("corridor")) { sawDrive = true; break; }
+  }
+  assert.equal(sawFwd, true, "must fire pos:seated_vehicle_probe_fwd after frozen walk detection!");
+  assert.equal(sawRev, true, "must fall back to pos:seated_vehicle_probe_rev (l2=0.88) when nose-blocked against tree!");
+  assert.equal(sawDrive, true, "after backing off tree into sunlit street, must hand off seamlessly to driving!");
+});
+
+test("Pit Stop 168 (#1157 v143-pit168 — 4/4 `@sf-live-reviewer` Post-Swim Balustrade Vault Veto Nit): during 35s post-swim waterfront guard (`__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0`) with `obs.waterFrac === undefined` and washed-out `minimapGeo` (`landConf=0`), facing waist-high waterfront railing (`uC=0.25, D4=0.62, R=[0.8,0.8,0.8, 0,0,0, 0,0,0]`) inside `pos:phantom_steal_road_escape` strictly VETOES `pos:phantom_escape_vault_cross` (`0` vault ticks)!", () => {
+  const h = createHost({
+    extraScripts: [
+      `registerSkill("steal_car", function* () {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_balustrade_fail" };
+         return { ok: false, reason: "steal_not_seated" };
+       });`,
+    ],
+  });
+  h.sandbox.globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 25.0;
+  h.start("steal_and_sell_car", { continuous: true, assumeAtDoor: true, autoMarkPayNSpray: false, maxSearchAttempts: 4, scanSec: 2.0 });
+  let vaultCount = 0;
+  for (let i = 0; i < 120; i++) {
+    const obsBal = makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, motion: 1.5, flowMagMean: 0.012, vehFrac: 0.01, roadFrac: 0.25,
+      upperHoodLCR: [0.65, 0.25, 0.60],
+      corridorDepth9: [0.70, 0.70, 0.70, 0.65, 0.62, 0.65, 0.70, 0.70, 0.70],
+      corridorRoad9:  [0.80, 0.80, 0.80, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.0 },
+    });
+    delete obsBal.waterFrac;
+    const step = h.tick(obsBal);
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:phantom_escape_vault_cross") vaultCount++;
+  }
+  assert.equal(vaultCount, 0, "post-swim balustrade facing zero center road MUST strictly veto pos:phantom_escape_vault_cross!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

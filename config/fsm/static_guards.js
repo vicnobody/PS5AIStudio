@@ -113,6 +113,7 @@
     st.waterCliffFlipSign = 0;
     st.waterCliffFlipHoldSec = 0;
     st.waterCliffLatchSec = 0;
+    globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
     st.waterCliffLastSign = 0;
   }
 

@@ -614,10 +614,57 @@
       return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
     }
     if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning)) {
-      // v142-pit167 (#1153 audit nit 1): clear post-swim waterfront timers on vehicle entry!
+      // v142-pit167 (#1153 audit nit 1) + v143-pit168: clear post-swim & seated-frozen timers on vehicle entry!
       globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+      globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
       return { ok: true, reason: "already_in_vehicle", finalVehBox: null };
+    }
+
+    // v143-pit168 (#1160/#1162 E168 c02..c07 Tree-Canopy Seated-In-Car False `s1="on_foot"` Detector!):
+    // When Jason is seated inside a parked car under overhanging tree branches (`s1="on_foot"`, `egoCarVisible=false`,
+    // `vehFrac=0`, `gps=0`), pushing calm-camera full walk stick (`|ly|>=0.35`, `|rx|<=0.20`) produces ZERO body bob
+    // or translation (`mmd<0.25 && rfd<0.25 && mot<0.45 && flw<0.018` with open roof view `uC>=0.32`), while orbiting
+    // camera pivots (`|rx|>0.20`) must NEVER reset the cross-call accumulator! Once >= 3.8s accumulates, immediately
+    // abort into `suspected_seated_in_vehicle` (`r2`/`l2` drive-out probe)!
+    function updateFrozenSeatedWalk(fObs, cmdLy, cmdRx, fCorridor, fDt) {
+      if (!fObs || fObs.s1 === "in_vehicle" || fObs.s1 === "menu" || fObs.s1 === "map") {
+        globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+        return false;
+      }
+      if (!Number.isFinite(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__)) {
+        globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+      }
+      const calmCam = Math.abs(Number(cmdRx) || 0) <= 0.20;
+      if (!calmCam) {
+        return false; // Camera orbit (`rx=±0.42`) around a stationary car NEVER wipes the accumulator!
+      }
+      const hasMmF = fObs.minimapDiff !== undefined && fObs.minimapDiff !== null && Number.isFinite(Number(fObs.minimapDiff));
+      const hasRfdF = fObs.rawFrameDiff !== undefined && fObs.rawFrameDiff !== null && Number.isFinite(Number(fObs.rawFrameDiff));
+      const hasFlowF = fObs.flowMagMean !== undefined && fObs.flowMagMean !== null && Number.isFinite(Number(fObs.flowMagMean));
+      const mmF = hasMmF ? Number(fObs.minimapDiff) : 99.0;
+      const rfdF = hasRfdF ? Number(fObs.rawFrameDiff) : 99.0;
+      const flowF = hasFlowF ? Number(fObs.flowMagMean) : 0.0;
+      const motF = Number(fObs.motionEma !== undefined && fObs.motionEma !== null ? fObs.motionEma : fObs.motion) || 0.0;
+      const uCF = (fCorridor && fCorridor.hood) ? Number(fCorridor.hood[1]) : 0.85;
+      if ((hasMmF && mmF >= 1.2) || (hasRfdF && rfdF >= 1.2 && motF >= 1.8) || (hasFlowF && flowF >= 0.028)) {
+        globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+        return false;
+      }
+      if (
+        Math.abs(Number(cmdLy) || 0) >= 0.35 &&
+        hasMmF && mmF < 0.25 &&
+        hasRfdF && rfdF < 0.25 &&
+        motF < 0.45 &&
+        (!hasFlowF || flowF < 0.018) &&
+        uCF >= 0.32
+      ) {
+        globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ += fDt;
+        if ((globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ + 1e-6) >= 3.8) {
+          return true;
+        }
+      }
+      return false;
     }
 
     function resolveLiveConfig() {
@@ -903,9 +950,10 @@
       if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning)) {
         inVehConfirmSec += dtProbe;
         if (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.35) {
-          // v142-pit167 (#1153 audit nit 1): clear post-swim waterfront timers on vehicle entry!
+          // v142-pit167 (#1153 audit nit 1) + v143-pit168: clear post-swim & seated-frozen timers on vehicle entry!
           globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
           globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+          globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
           return {
             ok: true,
             reason: "already_in_vehicle",
@@ -1887,6 +1935,15 @@
         } else if (realMoveAcq) {
           zeroMotionWalkSec = 0.0;
         }
+        if (updateFrozenSeatedWalk(ctx.obs || obs, walkLy, outRx, corridor, dt)) {
+          return {
+            ok: false,
+            reason: "suspected_seated_in_vehicle",
+            suspectedInVehicle: true,
+            finalVehBox: track.lastBox,
+            stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+          };
+        }
         continue;
       }
 
@@ -2011,6 +2068,32 @@
         const dt = stepDt(ctx.obs);
         totalElapsed += dt;
         approachSec += dt;
+
+        // v143-pit168 (#1160/#1162 E168 c02..c07): Check universal frozen-body seated-under-canopy BEFORE
+        // fenced_car_abort_pivot / wall_hug_pivot_escape so orbiting camera pivots never pre-empt the r2/l2 probe!
+        if (updateFrozenSeatedWalk(ctx.obs || obs, ctrl.ly, ctrl.rx, corridor, dt)) {
+          return {
+            ok: false,
+            reason: "suspected_seated_in_vehicle",
+            suspectedInVehicle: true,
+            finalVehBox: track.lastBox,
+            trackedTarget: {
+              source: track.source,
+              emaCx: round4(track.emaCx),
+              emaCy: round4(track.emaCy),
+              emaArea: round4(track.emaArea),
+              peakConf: round4(track.peakConf),
+              dropoutCount: track.dropoutCount,
+            },
+            stats: {
+              elapsedSec: round3(totalElapsed),
+              acquireSec: round3(acquireSec),
+              approachSec: round3(approachSec),
+              sidestepTicks: sidestepTicks,
+              reacquires: reacquires,
+            },
+          };
+        }
 
         // Pit Stop 69 (#787 Epoch 69 c08 441ft chain-link fence parked-car trap):
         // When approaching a locked target (esp. `parkedCarTarget` behind a chain-link fence!) stalls with
