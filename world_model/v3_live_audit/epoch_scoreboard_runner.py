@@ -578,7 +578,7 @@ def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
 
 
 def _parse_hud_cash_usd(ocr_lines: List[str]) -> Optional[int]:
-    """Parse GTA VI top-right HUD cash balance (e.g. '$89,530' -> 89530), ignoring shop prices & +$ payout toasts."""
+    """Parse GTA VI top-right HUD cash balance (e.g. '$89,530' -> 89530), ignoring shop prices & +/-$ delta toasts/fines."""
     if not ocr_lines:
         return None
     ignore_tokens = (
@@ -592,10 +592,9 @@ def _parse_hud_cash_usd(ocr_lines: List[str]) -> Optional[int]:
             continue
         if any(tok in line for tok in ignore_tokens):
             continue
-        # Reject '+$3,340' / '+ $3,340' payout delta lines
-        if re.search(r"\+\s*\$", line):
-            continue
-        for m in re.finditer(r"(?<![+\w])\$\s*([0-9][0-9,]{2,11})(?!\d)", line):
+        # Strip '+$3,340' payout deltas and '-$671' police bail / hospital fines (even if merged on the same OCR line)
+        cleaned = re.sub(r"[+\-−–]\s*\$\s*[0-9][0-9,]*", " ", line)
+        for m in re.finditer(r"(?<![+\-−–\w])\$\s*([0-9][0-9,]{2,11})(?!\d)", cleaned):
             try:
                 val = int(m.group(1).replace(",", ""))
                 if 100 <= val <= 999_999_999:
@@ -604,6 +603,46 @@ def _parse_hud_cash_usd(ocr_lines: List[str]) -> Optional[int]:
             except Exception:
                 pass
     return best
+
+
+def _detect_negative_cash_delta_ocr(ocr_lines: List[str]) -> Tuple[bool, Optional[int]]:
+    """Detect red negative HUD cash delta OCR (e.g. '-$671' police bail / hospital fine on respawn)."""
+    if not ocr_lines:
+        return False, None
+    for raw in ocr_lines:
+        line = _norm_ocr_digits(str(raw or "")).strip()
+        if not line or "$" not in line:
+            continue
+        m = re.search(r"(?:^|[\s(])[-−–]\s*\$\s*([0-9][0-9,]{1,9})(?!\d)", line)
+        if m:
+            try:
+                return True, int(m.group(1).replace(",", ""))
+            except Exception:
+                return True, None
+    return False, None
+
+
+def _is_paynspray_tutorial_tip_ocr(ocr_compact: str) -> bool:
+    """Detect GTA VI top-left tutorial tooltip mentioning Pay 'n' Spray (e.g. post-busted '提示：在給點顏色噴漆店 登記載具會移除它的追蹤器。')."""
+    if not ocr_compact:
+        return False
+    return any(
+        tok in ocr_compact
+        for tok in ("提示：", "提示:", "登記載具會移除它的", "登記載具曾移除它的", "移除它的追蹤器", "tip:")
+    )
+
+
+def _has_real_paynspray_menu_ocr(ocr_compact: str) -> bool:
+    """Detect genuine Pay 'n' Spray shop menu UI (strictly excluding tutorial tooltips & pause save/load menus)."""
+    if not ocr_compact:
+        return False
+    if any(bad in ocr_compact for bad in ("儲存遊戲", "載入遊戲", "savegame", "loadgame")):
+        return False
+    if any(tok in ocr_compact for tok in ("存放的載具", "出售載具賺錢", "重新噴漆", "出售嗎", "此操作無法復原")):
+        return True
+    if "給點顏色噴漆店" in ocr_compact and not _is_paynspray_tutorial_tip_ocr(ocr_compact):
+        return True
+    return False
 
 
 def _parse_payout_toast_usd(ocr_lines: List[str]) -> Tuple[bool, Optional[int]]:
@@ -790,6 +829,10 @@ class EpochScoreEngine:
         self._last_fsm_loaded_at: float = 0.0
         self.midrun_patches: int = 0
         self._last_busted_incident_t: float = -999.0
+        self._last_busted_seen_t: float = -999.0
+        self._last_neg_cash_ocr_t: float = -999.0
+        self._last_real_shop_ocr_t: float = -999.0
+        self._last_tutorial_tip_t: float = -999.0
         self._last_tri_leak_t: float = -999.0
         self._last_real_water_t: float = -999.0
         self._last_survival_active_t: float = -999.0
@@ -913,6 +956,18 @@ class EpochScoreEngine:
             self._cycle_awarded.discard("car_stolen")
             self._cycle_awarded.discard("ignite_or_seat")
         self._genuine_on_foot_walk_sec = 0.0
+
+    def _clear_sell_and_cycle_on_busted(self) -> None:
+        """Clear stale sell/GPS/vehicle cycle latches on busted/wasted/respawn so post-arrest screens can NEVER false-sell."""
+        self._sell_menu_confirmed_t = -999.0
+        self._sell_return_confirmed_t = -999.0
+        self._sell_modal_seen_t = -999.0
+        self._sell_modal_cross_t = -999.0
+        self._last_real_shop_ocr_t = -999.0
+        self._last_dest_in_minimap_t = -999.0
+        self._had_vehicle_in_cycle = False
+        self._cycle_gps_drive_sec = 0.0
+        self._gps_was_locked = False
 
     def _reset_combo(self, reason: str, t_sec: float) -> None:
         if self.clean_streak > 0:
@@ -1046,8 +1101,21 @@ class EpochScoreEngine:
         if ocr_dist_km is None and hud_dist_km is not None and math.isfinite(float(hud_dist_km)) and float(hud_dist_km) > 0.0:
             ocr_dist_km = round(float(hud_dist_km), 4)
         hud_cash_now = _parse_hud_cash_usd(ocr_lines)
+        neg_cash_hit, _neg_cash_usd = _detect_negative_cash_delta_ocr(ocr_lines)
+        if neg_cash_hit:
+            self._last_neg_cash_ocr_t = t_sec
         payout_toast_hit, payout_toast_usd = _parse_payout_toast_usd(ocr_lines)
         sell_modal_now = _detect_sell_confirm_modal(ocr_lines)
+        real_shop_ocr_now = _has_real_paynspray_menu_ocr(ocr_compact)
+        is_tutorial_tip_only = (
+            _is_paynspray_tutorial_tip_ocr(ocr_compact)
+            and (not sell_modal_now)
+            and (not real_shop_ocr_now)
+        )
+        if sell_modal_now or real_shop_ocr_now:
+            self._last_real_shop_ocr_t = t_sec
+        if is_tutorial_tip_only:
+            self._last_tutorial_tip_t = t_sec
         route_obj = v3_status.get("route") if isinstance(v3_status.get("route"), dict) else {}
         if not route_obj and isinstance(v3_status.get("minimapNav"), dict):
             nav_route = v3_status["minimapNav"].get("route")
@@ -1207,13 +1275,25 @@ class EpochScoreEngine:
             self.checklist["drive"]["active"] = True
             if self.driving_sec >= 5.0:
                 self._mark_checklist("drive", t_sec, done=True, active=True)
+        recent_busted_pre = is_busted_wasted or (
+            max(self._last_busted_incident_t, self._last_busted_seen_t) > -100.0
+            and ((t_sec - max(self._last_busted_incident_t, self._last_busted_seen_t)) <= 60.0)
+        )
         has_paynspray_evidence = (
-            is_sell_menu_active
+            (is_sell_menu_active and not is_tutorial_tip_only)
             or "enter_garage" in fsm_stack_joined
             or ((t_sec - self._last_dest_in_minimap_t) <= 20.0)
-            or any(tok in ocr_compact for tok in ("給點顏色噴漆店", "存放的載具", "出售載具賺錢", "重新噴漆"))
+            or real_shop_ocr_now
         )
-        if is_sell_menu_active or "enter_garage" in fsm_stack_joined or ("paynspray_bay_settle" in last_tag and has_paynspray_evidence):
+        if (
+            (not recent_busted_pre)
+            and (not is_tutorial_tip_only)
+            and (
+                is_sell_menu_active
+                or "enter_garage" in fsm_stack_joined
+                or ("paynspray_bay_settle" in last_tag and has_paynspray_evidence)
+            )
+        ):
             self.checklist["enter_garage"]["active"] = True
             self._mark_checklist("enter_garage", t_sec, done=True, active=True)
             self._sell_menu_confirmed_t = t_sec
@@ -1223,6 +1303,8 @@ class EpochScoreEngine:
         incident_triggered = False
 
         if is_busted_wasted:
+            self._last_busted_seen_t = t_sec
+            self._clear_sell_and_cycle_on_busted()
             self.dead_breakdown_sec["busted_wasted"] += dt
             dead_cause_this_tick = "busted_wasted"
             if (t_sec - self._last_busted_incident_t) >= 15.0:
@@ -1321,6 +1403,8 @@ class EpochScoreEngine:
                 self._reset_combo("respawn_loading", t_sec)
                 if (t_sec - self._last_busted_incident_t) >= 25.0:
                     self._last_busted_incident_t = t_sec
+                    self._last_busted_seen_t = t_sec
+                    self._clear_sell_and_cycle_on_busted()
                     self.dead_breakdown_sec["busted_wasted"] += 90.0
                     self._rearm_cycle_milestones(include_waypoint=True)
                     self._record_milestone(
@@ -1928,12 +2012,14 @@ class EpochScoreEngine:
                 self._surv_fast_motion_sec = 0.0
 
         # 3e. Scoreboard V2 Bulletproof Real SELL Detection + >= 1.0 km Distance Tiering
-        # Triggers car_sold (debounced 45s per sale, ZERO false positives on abandon_stubborn_car / pause menus!) on ANY of:
-        #   (a) Verified payout toast OCR (`已元交您` / `已付款` / `已支付`),
+        # Triggers car_sold (debounced 45s per sale, ZERO false positives on busted/respawn/tutorial-tip/bail-fine/pause menus!) on ANY of:
+        #   (a) Verified payout toast OCR (`已元交您` / `已付款` / `已支付`) without negative bail fine,
         #   (b) Explicit FSM `sell_car_menu` return (`car_sold` / `sell_confirmed_done`) + clean on-foot exit (`not gps_detected`),
-        #       OR explicit FSM tag (`car_sold` / `sell_confirmed_done`) outside GPS / non-sell tags,
+        #       OR explicit FSM tag (`car_sold` / `sell_confirmed_done`) — STRICTLY triple-locked by:
+        #       (1) >60s post-busted/respawn refractory, (2) no negative cash delta / `-$NNN` bail fine,
+        #       (3) real Pay 'n' Spray / GPS / sell-modal / positive-cash corroboration (never uncorroborated tutorial tooltips!),
         #   (c) Confirmed `sellConfirmModal` (`要以.*出售嗎` / `此操作無法復原` + `cross` press) -> clean on-foot exit + HUD Δcash > 0!
-        if is_vehicle_latched:
+        if is_vehicle_latched and (not is_busted_wasted):
             self._had_vehicle_in_cycle = True
 
         if sell_modal_now:
@@ -1943,15 +2029,56 @@ class EpochScoreEngine:
         if (t_sec - self._sell_modal_seen_t) <= 6.0 and ("cross" in buttons_now):
             self._sell_modal_cross_t = t_sec
 
+        prev_hud_cash = self._latest_hud_cash_usd
         if hud_cash_now is not None:
+            if prev_hud_cash is not None and 0 < (prev_hud_cash - hud_cash_now) <= 5000:
+                self._last_neg_cash_ocr_t = t_sec
             self._latest_hud_cash_usd = hud_cash_now
+
+        delta_cash_usd = (
+            (self._latest_hud_cash_usd - self._pre_sell_cash_usd)
+            if (self._latest_hud_cash_usd is not None and self._pre_sell_cash_usd is not None)
+            else 0
+        )
+        if delta_cash_usd < 0:
+            self._last_neg_cash_ocr_t = t_sec
+
+        if hud_cash_now is not None:
             if (
                 (not is_sell_menu_active)
                 and (not sell_modal_now)
                 and (not is_menu_or_map)
                 and ((t_sec - self._sell_modal_cross_t) > 25.0)
+                and ((t_sec - self._sell_return_confirmed_t) > 15.0)
             ):
                 self._pre_sell_cash_usd = hud_cash_now
+
+        last_bust_t = max(self._last_busted_incident_t, self._last_busted_seen_t)
+        recent_busted_veto = (last_bust_t > -100.0) and ((t_sec - last_bust_t) <= 60.0)
+        bail_fine_veto = (
+            (delta_cash_usd < 0)
+            or neg_cash_hit
+            or (
+                (self._last_neg_cash_ocr_t > -100.0)
+                and ((t_sec - self._last_neg_cash_ocr_t) <= 45.0)
+                and (delta_cash_usd <= 0)
+            )
+        )
+        recent_tip_uncorroborated = (
+            (self._last_tutorial_tip_t > -100.0)
+            and ((t_sec - self._last_tutorial_tip_t) <= 20.0)
+            and (self._last_real_shop_ocr_t < self._last_tutorial_tip_t)
+            and (self._sell_modal_seen_t < self._last_tutorial_tip_t)
+            and (delta_cash_usd <= 0)
+        )
+        has_shop_or_gps_corroboration = (
+            (self._cycle_gps_drive_sec >= 1.0)
+            or ("waypoint_set" in self._cycle_awarded)
+            or ((t_sec - self._last_dest_in_minimap_t) <= 90.0)
+            or ((t_sec - self._last_real_shop_ocr_t) <= 45.0)
+            or ((t_sec - self._sell_modal_seen_t) <= 45.0)
+            or (delta_cash_usd > 0)
+        )
 
         def _is_explicit_car_sold_return(tr: Dict[str, Any]) -> bool:
             src_who = (str(tr.get("from") or "") + " " + str(tr.get("callee") or "")).lower()
@@ -1961,7 +2088,13 @@ class EpochScoreEngine:
             return reason in ("car_sold", "sell_confirmed_done", "ok:car_sold")
 
         sell_ret = any(_is_explicit_car_sold_return(tr) for tr in new_returns)
-        if sell_ret:
+        if (
+            sell_ret
+            and (not recent_busted_veto)
+            and (not bail_fine_veto)
+            and (not recent_tip_uncorroborated)
+            and has_shop_or_gps_corroboration
+        ):
             self._sell_menu_confirmed_t = t_sec
             self._sell_return_confirmed_t = t_sec
             self._mark_checklist("enter_garage", t_sec, done=True)
@@ -1971,26 +2104,29 @@ class EpochScoreEngine:
             for bad in ("abandon_stubborn_car", "main_loop_next_round", "lock_approach", "lock_sidestep", "lock_vault")
         )
         sell_safety_ok = (not is_busted_wasted) and (not is_unintended_pause) and (not is_in_water)
+        fsm_sell_triple_lock_ok = (
+            self._had_vehicle_in_cycle
+            and (not recent_busted_veto)
+            and (not bail_fine_veto)
+            and (not recent_tip_uncorroborated)
+            and has_shop_or_gps_corroboration
+        )
 
-        sell_sig_a = payout_toast_hit and sell_safety_ok
+        sell_sig_a = payout_toast_hit and sell_safety_ok and (not neg_cash_hit) and (delta_cash_usd >= 0)
         sell_sig_b_exit = (
             (t_sec - self._sell_return_confirmed_t) <= 15.0
-            and self._had_vehicle_in_cycle
             and is_on_foot
             and (not gps_detected)
             and (not non_sell_tag_block)
             and sell_safety_ok
+            and fsm_sell_triple_lock_ok
         )
         sell_sig_b_tag = (
             ("car_sold" in last_tag or "sell_confirmed_done" in last_tag)
             and (not gps_detected)
             and (not non_sell_tag_block)
             and sell_safety_ok
-        )
-        delta_cash_usd = (
-            (self._latest_hud_cash_usd - self._pre_sell_cash_usd)
-            if (self._latest_hud_cash_usd is not None and self._pre_sell_cash_usd is not None)
-            else 0
+            and fsm_sell_triple_lock_ok
         )
         sell_sig_c = (
             (t_sec - self._sell_modal_cross_t) <= 25.0
@@ -1998,6 +2134,7 @@ class EpochScoreEngine:
             and (not gps_detected)
             and (not non_sell_tag_block)
             and sell_safety_ok
+            and (not neg_cash_hit)
             and (delta_cash_usd > 0)
         )
 
@@ -4287,6 +4424,130 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     )
     assert eng_hud.sells_over_1km == 1 and eng_hud.sell_events[0]["stealToSellDistKm"] >= 1.02, f"Expected >=1km sell from hud_dist_km initial 0.64mi: {eng_hud.sell_events}"
 
+    # Scoreboard V2 Audit #24 (E205 c17->c18 False-Sell Regression Guard — Triple-Lock):
+    # 1) OCR parsers: -$671 bail fine must NEVER parse as positive cash, MUST detect negative cash delta,
+    #    and tutorial tooltip '提示：在給點顏色噴漆店日 登記載具會移除它的追蹤器。' must NOT count as real Pay 'n' Spray shop UI!
+    assert _parse_hud_cash_usd(["$88,059", "-$671"]) == 88059
+    assert _parse_hud_cash_usd(["$88,059 -$671"]) == 88059
+    assert _parse_hud_cash_usd(["-$671"]) is None
+    assert _detect_negative_cash_delta_ocr(["$88,059", "-$671"]) == (True, 671)
+    assert _detect_negative_cash_delta_ocr(["$88,059"]) == (False, None)
+    e205_tip = ["提示：在給點顏色噴漆", "店日 登記載具會移除它的", "追蹤器。"]
+    e205_tip_compact = re.sub(r"\s+", "", " ".join(e205_tip)).lower()
+    assert _is_paynspray_tutorial_tip_ocr(e205_tip_compact) is True
+    assert _has_real_paynspray_menu_ocr(e205_tip_compact) is False
+    assert _has_real_paynspray_menu_ocr("給點顏色噴漆店-市中心存放的載具出售載具賺錢") is True
+
+    # 2) Exact E205 c17->c18 Replay: GPS drive ($88,730) -> busted ('落網') -> 6s loading -> respawn on_foot with
+    #    $88,059 + '-$671' + tutorial tooltip -> FSM blind sell_car_menu returns car_sold at +19s -> pos:marina_pier_escape -> 0 sells!
+    eng_e205 = EpochScoreEngine(epoch_id=205, duration_sec=200, started_at_iso="2026-12-27T23:30:00+08:00")
+    sc205 = 0
+    tr205: List[Dict[str, Any]] = []
+    for sec in range(1, 11):
+        sc205 += 60
+        eng_e205.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 2.8, "engineRunning": True, "gpsDetected": True, "minimapGpsConf": 0.9, "v3LiveOCRSample": ["$88,730"]},
+            {"ok": True, "active": True, "stepCount": sc205, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr205)},
+            dt_sec=1.0, minimap_diff=4.0,
+        )
+    # t=11..12: Busted!
+    for sec in range(11, 13):
+        sc205 += 60
+        eng_e205.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 0.1, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["落網"]},
+            {"ok": True, "active": True, "stepCount": sc205, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr205)},
+            dt_sec=1.0, minimap_diff=0.0,
+        )
+    # t=13..18: Black loading fade
+    for sec in range(13, 19):
+        sc205 += 60
+        eng_e205.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "loading", "s1ActiveStates": ["is_loading"], "motionEma": 0.0, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": []},
+            {"ok": True, "active": True, "stepCount": sc205, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:loading_transition_wait", "recentTransitions": list(tr205)},
+            dt_sec=1.0, minimap_diff=0.0,
+        )
+    # t=19..28: Respawned at police station on_foot with RED -$671 bail fine + Pay 'n' Spray tutorial tooltip -> blind sell_car_menu!
+    for sec in range(19, 29):
+        sc205 += 60
+        ocr_r = ["$88,059", "-$671"] + e205_tip if sec <= 22 else e205_tip
+        if sec == 28:
+            tr205.append({"step": sc205, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+        eng_e205.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.2, "gpsDetected": False, "minimapGpsConf": 0.0, "route": {"destInMinimap": False}, "v3LiveOCRSample": ocr_r},
+            {"ok": True, "active": True, "stepCount": sc205, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "pos:sell_menu_confirm" if sec >= 24 else "pos:sell_menu_wait", "recentTransitions": list(tr205)},
+            dt_sec=1.0, minimap_diff=1.0,
+        )
+    # t=29..31: Marina pier on_foot escape right after blind sell_car_menu return -> MUST award 0 sells & NOT check enter_garage!
+    for sec in range(29, 32):
+        sc205 += 60
+        eng_e205.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.5, "gpsDetected": False, "minimapGpsConf": 0.0, "route": {"destInMinimap": False}, "v3LiveOCRSample": ["$88,059"]},
+            {"ok": True, "active": True, "stepCount": sc205, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:marina_pier_escape", "recentTransitions": list(tr205)},
+            dt_sec=1.0, minimap_diff=1.5,
+        )
+    assert eng_e205.milestone_counts["car_sold"] == 0, f"E205 c17->c18 post-busted -$671 tooltip false sell MUST award 0 sells: {eng_e205.sell_events}"
+    assert not eng_e205.checklist["enter_garage"]["done"], "Post-busted tutorial tooltip must NOT mark enter_garage done"
+
+    # 3) Recovery >60s after busted: genuine steal + GPS drive + Pay 'n' Spray menu + car_sold return -> MUST still award 1 real sell!
+    for sec in range(32, 95):
+        sc205 += 60
+        eng_e205.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 3.0, "engineRunning": True, "gpsDetected": True, "minimapGpsConf": 0.9, "route": {"destInMinimap": sec >= 88}, "v3LiveOCRSample": ["$88,059"]},
+            {"ok": True, "active": True, "stepCount": sc205, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr205)},
+            dt_sec=1.0, minimap_diff=4.5,
+        )
+    tr205.append({"step": sc205 + 60, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+    eng_e205.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "menu", "motionEma": 0.0, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["給點顏色噴漆店 - 市中心", "存放的載具", "出售載具賺錢"]},
+        {"ok": True, "active": True, "stepCount": sc205 + 60, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "pos:sell_menu_confirm", "recentTransitions": list(tr205)},
+        dt_sec=1.0, minimap_diff=0.0,
+    )
+    eng_e205.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.3, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["$91,400"]},
+        {"ok": True, "active": True, "stepCount": sc205 + 120, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot", "recentTransitions": list(tr205)},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    assert eng_e205.milestone_counts["car_sold"] == 1 and eng_e205.sell_events[0]["payoutUsd"] == 3341, f"Genuine post-recovery sale (>60s after busted) must award 1 sell: {eng_e205.sell_events}"
+
+    # 4) Even WITHOUT busted (>60s), uncorroborated fsm_car_sold (gpsLocks=0, destInMinimap=False, no shop OCR, deltaCash<=0) MUST award 0 sells!
+    eng_uncorr = EpochScoreEngine(epoch_id=206, duration_sec=120, started_at_iso="2026-12-27T23:55:00+08:00")
+    tr_u: List[Dict[str, Any]] = []
+    for sec in range(1, 5):
+        eng_uncorr.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 1.8, "gpsDetected": False, "minimapGpsConf": 0.0, "route": {"destInMinimap": False}, "v3LiveOCRSample": ["$88,059"]},
+            {"ok": True, "active": True, "stepCount": sec * 60, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:steal_getaway", "recentTransitions": list(tr_u)},
+            dt_sec=1.0, minimap_diff=2.0,
+        )
+    tr_u.append({"step": 300, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+    eng_uncorr.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.0, "gpsDetected": False, "minimapGpsConf": 0.0, "route": {"destInMinimap": False}, "v3LiveOCRSample": e205_tip},
+        {"ok": True, "active": True, "stepCount": 300, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "pos:sell_confirmed_done", "recentTransitions": list(tr_u)},
+        dt_sec=1.0, minimap_diff=1.0,
+    )
+    eng_uncorr.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.2, "gpsDetected": False, "minimapGpsConf": 0.0, "route": {"destInMinimap": False}, "v3LiveOCRSample": ["$88,059"]},
+        {"ok": True, "active": True, "stepCount": 360, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot", "recentTransitions": list(tr_u)},
+        dt_sec=1.0, minimap_diff=1.2,
+    )
+    assert eng_uncorr.milestone_counts["car_sold"] == 0, f"Uncorroborated fsm_car_sold without GPS/shop/cash proof MUST award 0 sells: {eng_uncorr.sell_events}"
+
+    # 5) Negative cash drop ($88,730 -> $88,059 bail fine, even WITHOUT busted detection & WITH prior GPS!) MUST veto fsm_car_sold!
+    eng_bail = EpochScoreEngine(epoch_id=207, duration_sec=120, started_at_iso="2026-12-27T23:55:00+08:00")
+    tr_b: List[Dict[str, Any]] = []
+    for sec in range(1, 6):
+        eng_bail.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 2.5, "gpsDetected": True, "minimapGpsConf": 0.9, "v3LiveOCRSample": ["$88,730"]},
+            {"ok": True, "active": True, "stepCount": sec * 60, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "recentTransitions": list(tr_b)},
+            dt_sec=1.0, minimap_diff=4.0,
+        )
+    tr_b.append({"step": 360, "type": "return", "from": "sell_car_menu", "to": "steal_and_sell_car", "callee": "sell_car_menu", "reason": "car_sold"})
+    eng_bail.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.1, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["$88,059", "-$671"]},
+        {"ok": True, "active": True, "stepCount": 360, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot", "recentTransitions": list(tr_b)},
+        dt_sec=1.0, minimap_diff=1.0,
+    )
+    assert eng_bail.milestone_counts["car_sold"] == 0, f"Negative bail fine (-$671 / cash drop) MUST veto fsm_car_sold: {eng_bail.sell_events}"
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -4305,7 +4566,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (23/23 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (24/24 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
