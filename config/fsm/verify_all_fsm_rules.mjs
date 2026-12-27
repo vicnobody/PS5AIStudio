@@ -22656,6 +22656,29 @@ test("Pit Stop 204 (#1421/#1423 v173-vehicle-frame-depth — 2/6 Option A Camera
   assert.equal(sawNegRx, true, "-70° MUST slew rx <= -0.55");
   assert.equal(wrapSigns.size, 1, `±178° wrap seam MUST hold 1 stable rx sign without oscillating, got ${JSON.stringify([...wrapSigns])}`);
   assert.equal(sawTimeoutExit, true, "camera_align_to_car_nose MUST exit cleanly after 2.5s timeout into cautious GPS drive!");
+
+  // (c) Live-PS5 CV wanted (`obs.isWanted=false, wantedLevel=0, wanted_red_minimap_v1=0.92`, active GPS, θ=+45°, `#1444` catch!):
+  //     MUST NOT stop dead (`r2=0`) in `camera_align_to_car_nose` in front of chasing cops — drives straight on GPS!
+  const hCvWanted = createHost({
+    matcher: (_roi, sig) => (sig && sig.id === "wanted_red_minimap_v1") ? 0.92 : 0.0,
+  });
+  hCvWanted.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  let camAlignUnderCvWanted = 0, driveUnderCvWanted = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hCvWanted.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 5.0, egoSpeed: 0.25, minimapDiff: 6.0,
+      isWanted: false, wantedLevel: 0,
+      minimapGpsConf: 0.85, minimapNavSteer: 0.15,
+      arrowDetected: true, arrowHeadingDeg: 45.0, arrowConfidence: 0.90,
+      carHeadingDepthTrust: 0.0, carHeadingDepthValid: false,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:camera_align_to_car_nose") camAlignUnderCvWanted++;
+    if (r.action.stage === "driving" && r.action.r2 > 0) driveUnderCvWanted++;
+  }
+  assert.ok(camAlignUnderCvWanted <= 2, `live-PS5 CV wanted MUST veto camera_align_to_car_nose immediately once CV confirms, got ${camAlignUnderCvWanted}`);
+  assert.ok(driveUnderCvWanted >= 15, `live-PS5 CV wanted with GPS MUST keep driving forward (r2>0), got ${driveUnderCvWanted}`);
 });
 
 test("Pit Stop 204 (#1419/#1420 v173-vehicle-frame-depth — 3/6 Out-of-FOV Depth Invalidation in Corridor, Homing, & Police Evasion): sideways/rear camera depth (`uC=0.08`, `corridorDepth9=[0.08..0.08]`) NEVER triggers phantom braking or swerve when `carHeadingDepthValid=false`!", () => {

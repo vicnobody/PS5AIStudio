@@ -826,7 +826,15 @@
         sinceOnFootSec = Math.min(999, sinceOnFootSec + dt);
       }
       const S_wantedCheck = globalThis.__FSM_SURVIVAL_SF__;
-      if (S_wantedCheck && ((typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx)) || (typeof S_wantedCheck.isWantedForMapGuard === "function" && S_wantedCheck.isWantedForMapGuard(obs, ctx)))) {
+      const wantedActiveThisTick = Boolean(
+        obs.isWanted === true ||
+        Number(obs.wantedLevel) > 0 ||
+        (S_wantedCheck && (
+          (typeof S_wantedCheck.isWantedNow === "function" && S_wantedCheck.isWantedNow(obs, ctx)) ||
+          (typeof S_wantedCheck.isWantedForMapGuard === "function" && S_wantedCheck.isWantedForMapGuard(obs, ctx))
+        ))
+      );
+      if (wantedActiveThisTick) {
         sinceWantedSec = 0;
       } else {
         sinceWantedSec = Math.min(999, sinceWantedSec + dt);
@@ -2189,7 +2197,8 @@
         courtyardBayRealignLeftSec > 0 || courtyardBayPullInLeftSec > 0 ||
         closeBayOffsetPhase1LeftSec > 0 || closeBayOffsetPhase2LeftSec > 0 ||
         flippedRollPhase1LeftSec > 0 || flippedRollPhase2LeftSec > 0 ||
-        (obs.isWanted === true || Number(obs.wantedLevel) > 0)
+        wantedActiveThisTick ||
+        sinceWantedSec <= 3.5
       );
       const k3EngineOffAlign = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
       const canCameraAlignNow = Boolean(
