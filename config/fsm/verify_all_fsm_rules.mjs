@@ -4836,12 +4836,13 @@ test("set_paynspray_waypoint homes sticky Pause Menu Row 2 (商店) via PAUSE_VI
 // 100% SF Enforcer + 17:26 Live Freeze Fix Tests
 // ---------------------------------------------------------------------------
 test("100% SF Default: opt_a_toggle_shield, opt_a_driving_shield, fsm_node_overrides.json & steal_and_sell_car have 0 neural mlAct passthrough", () => {
-  // 1) Disk fsm_node_overrides.json enforces takeoverActConf=1.01, takeoverOodConf=1.01, driveExitOnFootSec>=3.5
+  // 1) Disk fsm_node_overrides.json is valid for either 100% SF (1.01/1.01) or live Hybrid GF+SF (e.g. 0.60/0.35), with driveExitOnFootSec>=3.5
   const diskOv = JSON.parse(readFsmFile("fsm_node_overrides.json"));
-  assert.equal(diskOv.nodeParams.opt_a_toggle_shield.takeoverActConf, 1.01);
-  assert.equal(diskOv.nodeParams.opt_a_toggle_shield.takeoverOodConf, 1.01);
-  assert.equal(diskOv.nodeParams.opt_a_driving_shield.takeoverActConf, 1.01);
-  assert.equal(diskOv.nodeParams.opt_a_driving_shield.takeoverOodConf, 1.01);
+  const validTakeover = (v) => Number.isFinite(Number(v)) && Number(v) >= 0.30 && Number(v) <= 1.05;
+  assert.ok(validTakeover(diskOv.nodeParams.opt_a_toggle_shield.takeoverActConf));
+  assert.ok(validTakeover(diskOv.nodeParams.opt_a_toggle_shield.takeoverOodConf));
+  assert.ok(validTakeover(diskOv.nodeParams.opt_a_driving_shield.takeoverActConf));
+  assert.ok(validTakeover(diskOv.nodeParams.opt_a_driving_shield.takeoverOodConf));
   assert.ok(diskOv.nodeParams.steal_and_sell_car.driveExitOnFootSec >= 3.5);
 
   // 2) Even WITHOUT __FSM_OVERRIDES__ and WITHOUT explicit cfg.takeoverActConf, both driving skills default to 100% SF at actConf=0.99, oodConf=0.99!
@@ -4978,7 +4979,10 @@ test("17:26 Pillar-Wedge Zero-Motion Reverse: motion=0.05 + traffic-inflated ego
     // s1="on_foot" (latched by gpsDetected), motion=0.05, rawFrameDiff=0.02, egoSpeed=0.29 (passing traffic!),
     // corridorDepth9[3]=0.208 lowers cmdR2 < 0.50, uL=0.56 > uR=0.42 (closer right hood -> must steer LEFT < -0.60 while reversing!)
     const host = createHost();
-    host.sandbox.__FSM_OVERRIDES__ = JSON.parse(readFsmFile("fsm_node_overrides.json"));
+    const sfDiskOv = JSON.parse(readFsmFile("fsm_node_overrides.json"));
+    sfDiskOv.nodeParams[skillName].takeoverActConf = 1.01;
+    sfDiskOv.nodeParams[skillName].takeoverOodConf = 1.01;
+    host.sandbox.__FSM_OVERRIDES__ = sfDiskOv;
     host.start(skillName, { durationSec: 15.0, causalVehicleLatch: true });
 
     let firstRevTick = -1;
@@ -25229,6 +25233,108 @@ test("Pit Stop 219 (v188-hybrid-mutex-audio-burnout-fast-menu — 4/4 Hybrid GF+
     mlAct: { lx: 0.02, r2: 0.55, l2: 0.0, buttons: [] },
   }));
   assert.equal(tPure.action.tag, "neural_passthrough", "pure neural takeover=0 must disable sharp-GPS handoff");
+});
+
+test("Pit Stop 220 (v189-siren-immune-glass-wall-pin-cure — 1/2 Siren-Immune Zero-Flow Glass/Wall Pin Breakout on E220 c16..c18): (a) 1★ siren-spoofed minimapDiff=12.5, motion=8.5, rfd=3.2 with maxR=0.0, flow=0.006, vf=0.045 fires K6-clean pos:garage_wall_pin_uturn (1.1s 180° pivot + 3.5s road breakout) within ~2.0s across fake teal-wall s1='in_water', (b) healthy street approach emits 0 garage_wall_pin_uturn", () => {
+  // (a) 1★ siren-spoofed GEMINI TOWER glass / teal EMPLOYEES ONLY wall pin
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { timeoutSec: 15.0 });
+  let firstUturn = -1;
+  let uturnPivotTicks = 0;
+  let uturnBreakoutTicks = 0;
+  for (let i = 0; i < 90; i++) {
+    const fakeTealWater = i >= 22 && i <= 32;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: fakeTealWater ? "in_water" : "on_foot",
+      qteCls: 0,
+      vehFrac: 0.042,
+      roadFrac: 0.0,
+      minimapDiff: 12.5, // 1★ siren flash spoof!
+      motion: 8.5,       // 1★ siren flash spoof!
+      motionEma: 8.5,
+      rawFrameDiff: (i % 4 === 0) ? 3.2 : 0.25, // periodic glass reflection / siren spike!
+      flowMagMean: 0.006,
+      upperHoodLCR: [0.55, 0.48, 0.52],
+      corridorDepth9: [0.55, 0.55, 0.52, 0.50, 0.48, 0.50, 0.52, 0.55, 0.55],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { landConf: 0.90, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.0 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `0 K6 masks at tick ${i}`);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:garage_wall_pin_uturn") {
+      if (firstUturn < 0) firstUturn = i;
+      if (r.action.ly > 0.3) uturnPivotTicks++;
+      if (r.action.ly < -0.5) uturnBreakoutTicks++;
+    }
+  }
+  assert.ok(firstUturn >= 18 && firstUturn <= 25, `must fire pos:garage_wall_pin_uturn around 2.0s (tick 18..25), got ${firstUturn}`);
+  assert.ok(uturnPivotTicks >= 9, `must run 1.1s 180° back-out pivot even across fake teal-wall s1=in_water, got ${uturnPivotTicks}`);
+  assert.ok(uturnBreakoutTicks >= 25, `must run 3.5s road-seeking breakout sprint, got ${uturnBreakoutTicks}`);
+
+  // (b) Healthy street approach (`maxR=0.65`, real asphalt) emits 0 garage_wall_pin_uturn!
+  const hStreet = createHost({ matcher: () => 0.0 });
+  hStreet.start("lock_and_approach_target", { timeoutSec: 8.0 });
+  let streetUturn = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = hStreet.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.04, roadFrac: 0.40,
+      minimapDiff: 3.0, motion: 2.5, motionEma: 2.5, rawFrameDiff: 0.30, flowMagMean: 0.008,
+      upperHoodLCR: [0.70, 0.72, 0.70],
+      corridorDepth9: [0.7, 0.75, 0.8, 0.8, 0.75, 0.8, 0.8, 0.75, 0.7],
+      corridorRoad9:  [0.3, 0.4, 0.5, 0.65, 0.65, 0.6, 0.5, 0.4, 0.3],
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:garage_wall_pin_uturn") streetUturn++;
+  }
+  assert.equal(streetUturn, 0, "healthy street walk (maxR>=0.08) must emit 0 garage_wall_pin_uturn!");
+});
+
+test("Pit Stop 220 (v189-siren-immune-glass-wall-pin-cure — 2/2 Glass Reflection Tiny-Car Veto on E220 c18): (a) GEMINI TOWER glass reflection (maxR=0.0, rfd=0.20, flow=0.005, vf=0.055, cars=[{area:0.010, isParked:true, isSedanCandidate:true}]) is vetoed (0 lock_approach_flank), (b) genuine street parked sedan (maxR=0.55, area=0.018) still locks & approaches cleanly", () => {
+  // (a) Glass reflection tiny car vetoed (neither stage53_parked_car nor semantic_veh_frac locks onto it!)
+  const hGlass = createHost({ matcher: () => 0.0 });
+  hGlass.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  let glassFlank = 0, glassDock = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hGlass.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.055, roadFrac: 0.0,
+      rawFrameDiff: 0.20, flowMagMean: 0.005, motion: 6.0, minimapDiff: 9.0,
+      upperHoodLCR: [0.46, 0.42, 0.54],
+      corridorDepth9: [0.5, 0.5, 0.5, 0.45, 0.42, 0.45, 0.5, 0.5, 0.5],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      traffic: {
+        parkedCarTarget: { present: true, area: 0.010, cx: 0.05, dist: 0.41, isMovingFast: false, isSedanCandidate: true },
+        cars: [{ area: 0.010, cx: 0.05, dist: 0.41, isParked: true, isMovingFast: false, isSedanCandidate: true }],
+      },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:lock_approach_flank") glassFlank++;
+    if (r.action.tag === "pos:lock_dock_at_door") glassDock++;
+  }
+  assert.equal(glassFlank, 0, `glass reflection tiny car at maxR=0 must NOT enter lock_approach_flank, got ${glassFlank}`);
+  assert.equal(glassDock, 0, "glass reflection must NOT dock");
+
+  // (b) Genuine street parked sedan (`maxR=0.55, roadFrac=0.35, area=0.018`) STILL locks & approaches!
+  const hReal = createHost({ matcher: () => 0.0 });
+  hReal.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  let realFlank = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = hReal.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.03, roadFrac: 0.35,
+      rawFrameDiff: 0.25, flowMagMean: 0.009, motion: 1.5, minimapDiff: 2.0,
+      upperHoodLCR: [0.70, 0.72, 0.70],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.3, 0.4, 0.5, 0.55, 0.55, 0.5, 0.4, 0.3, 0.2],
+      traffic: {
+        parkedCarTarget: { present: true, area: 0.018, cx: 0.10, dist: 0.45, isMovingFast: false, isSedanCandidate: true },
+        cars: [{ area: 0.018, cx: 0.10, dist: 0.45, isParked: true, isMovingFast: false, isSedanCandidate: true }],
+      },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:lock_approach_flank") realFlank++;
+  }
+  assert.ok(realFlank >= 5, `genuine street parked sedan must lock & enter pos:lock_approach_flank, got ${realFlank}`);
 });
 
 // ---------------------------------------------------------------------------

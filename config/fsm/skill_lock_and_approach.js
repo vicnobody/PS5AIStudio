@@ -243,9 +243,11 @@
     if (!pt || typeof pt !== "object") return { target: null, onlyFastPassBy: false, rejectedNonSedanOrOwn: false };
     const isMovingFast = Boolean(pt.isMovingFast === true);
     let rejectedNonSedanOrOwn = false;
-    // v136-pit161 (#1122 E161 c01 STYLE-O HAIRDRESSING storefront glass window reflection guard):
-    // When explicit road semseg confirms ZERO road ahead (`maxRoad9 < 0.08 && roadFrac < 0.08`) AND tiny vehicle
-    // pixels (`vehFrac < 0.06`), reject tiny glass-window car reflections (`area < 0.025`, or edge `|cx|>=0.65 && area < 0.035`)!
+    // v136-pit161 (#1122 E161 c01 STYLE-O HAIRDRESSING storefront glass window reflection guard)
+    // + v189-siren-immune-glass-wall-pin-cure (#1612/#1613 E220 c18 GEMINI TOWER glass lobby doors):
+    // When explicit road semseg confirms ZERO road ahead (`maxRoad9 < 0.08 && roadFrac < 0.08`) with small vehicle
+    // pixels (`vehFrac < 0.075`) OR `maxRoad9 < 0.05` with low rfd/flow (`rfd <= 0.45 || flow <= 0.015`), reject tiny
+    // glass-window car reflections (`area < 0.025`, or edge `|cx|>=0.65 && area < 0.035`) and flag `glassReflectionBlocked`!
     const hasRoadArrPt = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
     let maxRoadPt = 1.0;
     if (hasRoadArrPt) {
@@ -257,18 +259,26 @@
     }
     const hasRoadFracPt = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
     const hasVehFracPt = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
-    const zeroRoadStorefrontGlassNow = Boolean(
-      hasRoadArrPt &&
-      maxRoadPt < 0.08 &&
-      (!hasRoadFracPt || Number(obs.roadFrac) < 0.08) &&
-      hasVehFracPt &&
-      Number(obs.vehFrac) < 0.06
+    const hasRfdPt = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+    const hasFlowPt = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+    const lowProgressGlassPt = Boolean(
+      (hasRfdPt && Number(obs.rawFrameDiff) <= 0.45) ||
+      (hasFlowPt && Number(obs.flowMagMean) <= 0.015)
     );
+    const zeroRoadStorefrontGlassNow = Boolean(
+      hasRoadArrPt && (
+        (maxRoadPt < 0.08 && (!hasRoadFracPt || Number(obs.roadFrac) < 0.08) && hasVehFracPt && Number(obs.vehFrac) < 0.075) ||
+        (maxRoadPt < 0.05 && lowProgressGlassPt && (!hasVehFracPt || Number(obs.vehFrac) < 0.08))
+      )
+    );
+    let sawGlassReflectionVeto = false;
     const isTinyGlassReflection = function (candArea, candCx) {
       if (!zeroRoadStorefrontGlassNow) return false;
       const a = Number(candArea) || 0.0;
       const absCx = Math.abs(Number(candCx) || 0.0);
-      return a < 0.025 || (absCx >= 0.65 && a < 0.035);
+      const vetoed = a < 0.025 || (absCx >= 0.65 && a < 0.035);
+      if (vetoed) sawGlassReflectionVeto = true;
+      return vetoed;
     };
     if (pt.present === true && !isMovingFast) {
       // Pit Stop 90 (#865/#868 Direct User Iron Laws #1 & #2):
@@ -376,6 +386,7 @@
       target: null,
       onlyFastPassBy: Boolean(isMovingFast && pt.present !== true),
       rejectedNonSedanOrOwn: rejectedNonSedanOrOwn,
+      glassReflectionBlocked: Boolean(sawGlassReflectionVeto || zeroRoadStorefrontGlassNow),
     };
   }
 
@@ -821,6 +832,8 @@
     let alcoveTurnSign = 1.0;
     let flatWallPinSec = 0.0;
     let flatWallTurnSign = 1.0;
+    let sirenImmuneWallPinSec = 0.0;
+    let glassReflectionVetoSec = 0.0;
     let sawOnFootInLock = false;
     let ledgeTopDownStallSec = 0.0;
     let ledgePitchSign = -1.0;
@@ -2332,6 +2345,130 @@
         trailerSkipLeftSec = 0.0;
       }
 
+      // v189-siren-immune-glass-wall-pin-cure (#1612/#1613 E220 c16..c19):
+      // Unified siren-immune zero-flow glass/wall pin breakout across acquire_target AND approach_flank.
+      // Ignores 1★/2★ siren-spoofed `minimapDiff`/`motion` and survives fake teal-wall `s1="in_water"` (waterAhead=0)!
+      if (glassReflectionVetoSec > 0.0) {
+        glassReflectionVetoSec = Math.max(0.0, glassReflectionVetoSec - dtProbe);
+      }
+      function isOnFootOrFakeTealWallObs(oW) {
+        if (!oW) return false;
+        if (oW.s1 === "on_foot") return true;
+        if (oW.s1 === "in_water") {
+          const mgW = (oW.minimapGeo && typeof oW.minimapGeo === "object") ? oW.minimapGeo : null;
+          if (
+            mgW &&
+            (Number(mgW.landConf) || 0) >= 0.25 &&
+            (Number(mgW.waterAhead) || 0) < 0.15 &&
+            (Number(mgW.waterLeft) || 0) < 0.15 &&
+            (Number(mgW.waterRight) || 0) < 0.15
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }
+      function checkSirenImmuneGlassWallPin(curO, pushedLy, dtPin) {
+        if (!curO || !isOnFootOrFakeTealWallObs(curO)) {
+          sirenImmuneWallPinSec = 0.0;
+          return false;
+        }
+        const r9P = Array.isArray(curO.corridorRoad9) && curO.corridorRoad9.length === 9 ? curO.corridorRoad9 : null;
+        if (!r9P) {
+          sirenImmuneWallPinSec = 0.0;
+          return false;
+        }
+        let maxRP = 0.0;
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(r9P[ri]) || 0.0;
+          if (rv > maxRP) maxRP = rv;
+        }
+        const hasFlowP = curO.flowMagMean !== undefined && curO.flowMagMean !== null && Number.isFinite(Number(curO.flowMagMean));
+        const flowP = hasFlowP ? Number(curO.flowMagMean) : 99.0;
+        const hasRfdP = curO.rawFrameDiff !== undefined && curO.rawFrameDiff !== null && Number.isFinite(Number(curO.rawFrameDiff));
+        const rfdP = hasRfdP ? Number(curO.rawFrameDiff) : 99.0;
+        const hasVfP = curO.vehFrac !== undefined && curO.vehFrac !== null && Number.isFinite(Number(curO.vehFrac));
+        const vfP = hasVfP ? Number(curO.vehFrac) : 0.0;
+        const seatedFrozenNow = (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) >= 1.2;
+        if (maxRP >= 0.18 || vfP >= 0.12 || Number(curO.qteCls) === 1 || closeContactStreakSec >= 0.04 || seatedFrozenNow) {
+          sirenImmuneWallPinSec = 0.0;
+          return false;
+        }
+        if (hasFlowP && flowP >= 0.025) {
+          sirenImmuneWallPinSec = 0.0;
+          return false;
+        }
+        const zeroFlowStalledNow = Boolean(
+          (hasFlowP && flowP <= 0.014) ||
+          (hasRfdP && rfdP <= 0.45 && (!hasFlowP || flowP <= 0.018))
+        );
+        if (pushedLy <= -0.30 && maxRP < 0.08 && vfP <= 0.065 && zeroFlowStalledNow) {
+          sirenImmuneWallPinSec += dtPin;
+          if ((sirenImmuneWallPinSec + 1e-6) >= 2.0) {
+            sirenImmuneWallPinSec = 0.0;
+            flatWallPinSec = 0.0;
+            glassWallStallSec = 0.0;
+            fencedCarTrapSec = 0.0;
+            approachNoGrowthSec = 0.0;
+            glassReflectionVetoSec = 6.0;
+            track.locked = false;
+            track.dipStreak = 0;
+            phase = "acquire_target";
+            return true;
+          }
+        } else if (sirenImmuneWallPinSec > 0.0) {
+          sirenImmuneWallPinSec = Math.max(0.0, sirenImmuneWallPinSec - dtPin * 0.5);
+        }
+        return false;
+      }
+      function* runSirenImmuneGarageWallPinUturn() {
+        const gSignS = flatWallTurnSign;
+        flatWallTurnSign = -flatWallTurnSign;
+        let gwtS = 0.0;
+        while (gwtS < 4.6 && totalElapsed < o.timeoutSec && isOnFootOrFakeTealWallObs(ctx.obs)) {
+          const cGwS = readCorridor9(ctx.obs);
+          const C_geoGwS = globalThis.__FSM_DRIVING_CORE__;
+          const geoGwS = (C_geoGwS && typeof C_geoGwS.readMinimapGeoShield === "function") ? C_geoGwS.readMinimapGeoShield(ctx.obs) : null;
+          let gLxS, gLyS, gRxS;
+          let gBtnsS = [];
+          if (geoGwS && (geoGwS.cliffActive || geoGwS.waterAhead >= 0.35)) {
+            gLxS = round4(geoGwS.cliffLx);
+            gLyS = round4(Math.max(0.0, geoGwS.cliffLy));
+            gRxS = round4(geoGwS.cliffRx);
+          } else if (gwtS < 1.1 - 1e-6) {
+            // Phase 1 (1.1s): 180° back-out pivot away from reflective glass / wall!
+            gLxS = round4(0.85 * gSignS);
+            gLyS = 0.70;
+            gRxS = round4(0.45 * gSignS);
+          } else {
+            // Phase 2 (3.5s): road-seeking breakout sprint along deepest open/road corridor!
+            let dBestGwS = 4, dValGwS = -1;
+            for (let di = 0; di < 9; di++) {
+              const scGwS = cGwS.D[di] + 1.2 * cGwS.R[di];
+              if (scGwS > dValGwS) { dValGwS = scGwS; dBestGwS = di; }
+            }
+            const xGwS = CORRIDOR_X[dBestGwS];
+            gLxS = round4(clamp(xGwS * 0.75, -0.80, 0.80));
+            gLyS = -0.95;
+            gRxS = round4(clamp(xGwS * 0.38, -0.42, 0.42));
+            gBtnsS = ["cross"];
+          }
+          yield {
+            lx: gLxS, ly: gLyS, rx: gRxS, ry: 0, r2: 0, l2: 0,
+            buttons: gBtnsS, stage: "on_foot", tag: "pos:garage_wall_pin_uturn",
+          };
+          const gwdtS = stepDt(ctx.obs);
+          gwtS += gwdtS;
+          totalElapsed += gwdtS;
+          const gwCurS = ctx.obs || {};
+          const gwVfS = Number(gwCurS.vehFrac) || 0.0;
+          if (Number(gwCurS.qteCls) === 1 && gwVfS >= 0.10) break;
+          const gwFlowS = (gwCurS.flowMagMean !== undefined && gwCurS.flowMagMean !== null && Number.isFinite(Number(gwCurS.flowMagMean)))
+            ? Number(gwCurS.flowMagMean) : 0.0;
+          if (gwtS >= 2.2 - 1e-6 && cGwS.maxRoad9 >= 0.35 && gwFlowS >= 0.022) break;
+        }
+      }
+
       // Immediate arrival check across both acquire & approach phases
       // v154-pit181 (#1234 E181 c07 f=1995..2125 giant `喬氏 MB2-10` garbage truck re-board cure!):
       // NEVER dock via `qte_door_prompt` / `close_vehicle_contact` when `parseStage53ParkedCar(obs)` confirms a
@@ -2382,21 +2519,29 @@
           Number(obs.qteCls) !== 1
         );
         const isSuppressedWaterYacht = (tgt) => Boolean(yachtVetoWaterAheadNow && tgt && (Number(tgt.area) || 0) < 0.08);
-        if (s53Acq.target && !targetMatchesOwnCarDir(s53Acq.target) && !isSuppressedWaterYacht(s53Acq.target)) {
+        const isSuppressedGlassTarget = (tgt) => Boolean(
+          glassReflectionVetoSec > 0.0 &&
+          corridor.hasR &&
+          corridor.maxRoad9 < 0.08 &&
+          tgt &&
+          (Number(tgt.area) || 0) < 0.06 &&
+          (Number(obs.vehFrac) || 0) < 0.09
+        );
+        if (s53Acq.target && !targetMatchesOwnCarDir(s53Acq.target) && !isSuppressedWaterYacht(s53Acq.target) && !isSuppressedGlassTarget(s53Acq.target)) {
           track.dipStreak = 0;
           lockOrUpdateTrack(s53Acq.target, dtProbe, 1.0);
           phase = "approach_flank";
           continue;
         }
-        const primaryVeh = (s53Acq.onlyFastPassBy || s53Acq.rejectedNonSedanOrOwn) ? null : parseNearestVeh(obs, o.acquireConfMin);
-        if (primaryVeh && !targetMatchesOwnCarDir(primaryVeh) && !isSuppressedWaterYacht(primaryVeh)) {
+        const primaryVeh = (s53Acq.onlyFastPassBy || s53Acq.rejectedNonSedanOrOwn || s53Acq.glassReflectionBlocked) ? null : parseNearestVeh(obs, o.acquireConfMin);
+        if (primaryVeh && !targetMatchesOwnCarDir(primaryVeh) && !isSuppressedWaterYacht(primaryVeh) && !isSuppressedGlassTarget(primaryVeh)) {
           track.dipStreak = 0;
           lockOrUpdateTrack(primaryVeh, dtProbe, 1.0);
           phase = "approach_flank";
           continue;
         }
 
-        if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn && !yachtVetoWaterAheadNow) {
+        if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn && !s53Acq.glassReflectionBlocked && !yachtVetoWaterAheadNow && !(glassReflectionVetoSec > 0.0 && corridor.hasR && corridor.maxRoad9 < 0.08 && (Number(obs.vehFrac) || 0) < 0.09)) {
           const dipTarget = findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta });
           if (dipTarget) {
             track.dipStreak += 1;
@@ -2737,6 +2882,10 @@
         } else if (rfdWall >= 0.12) {
           flatWallPinSec = Math.max(0.0, flatWallPinSec - dt * 1.5);
         }
+        if (checkSirenImmuneGlassWallPin(curObsAlc, walkLy, dt)) {
+          yield* runSirenImmuneGarageWallPinUturn();
+          continue;
+        }
         // Pit Stop 6 Fix: Also accumulate balcony/railing frozen timer across `acquire_target` <-> `approach_flank`
         // flickers when pushing forward (`walkLy <= -0.35`) with frozen `upperHoodLCR` and small `vehFrac < 0.14`!
         const acqVehFrac = Number((ctx.obs && ctx.obs.vehFrac) || 0);
@@ -3049,6 +3198,13 @@
               reacquires: reacquires,
             },
           };
+        }
+
+        // v189-siren-immune-glass-wall-pin-cure (#1612/#1613 E220 c17/c18):
+        // Break out of reflective glass lobby / zero-road wall pins even when 1★ siren flashes spoof minimapDiff & motion!
+        if (checkSirenImmuneGlassWallPin(ctx.obs || obs, ctrl.ly, dt)) {
+          yield* runSirenImmuneGarageWallPinUturn();
+          continue;
         }
 
         // Pit Stop 69 (#787) + v147-pit174 (#1191 E174 c01 marina boat-trailer & c04 17.2s chain-link fence pacing!):
