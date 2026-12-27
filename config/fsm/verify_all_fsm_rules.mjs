@@ -18162,6 +18162,10 @@ test("Pit Stop 170 (#1173 v144-pit170 — 3/4 Fresh-Steal Map-Card Audit Cure Ag
   h.start("steal_and_sell_car", {
     continuous: true,
     assumeAtDoor: true,
+    useLockAndApproachSkill: false,
+    scanSec: 0.2,
+    approachSec: 0.2,
+    moveToCarMaxSec: 0.2,
     autoMarkPayNSpray: true,
     maxSearchAttempts: 2,
   });
@@ -18217,6 +18221,68 @@ test("Pit Stop 170 (#1173 v144-pit170 — 4/4 Seated Giant White Box-Truck Rear-
     if (r.done) { sedRes = r.result; break; }
   }
   assert.ok(!sedRes || sedRes.reason !== "own_car_or_nonsedan_bailout", `normal sedan must NEVER false-bail, got ${JSON.stringify(sedRes)}`);
+});
+
+test("Pit Stop 170 (#1176 v144-pit170b — 5/5 Cross-Cycle Stale `stolenSedanConfirmed` Clear on Vehicle Exit): Cycle 1 confirmed sedan (`stolenSedanConfirmed=true`) -> `state_changed:on_foot` -> Cycle 2 6s on-foot walk + new box-truck steal with stale `gps=1.00` MUST clear `stolenSedanConfirmed`, call `set_paynspray_waypoint({ force: true })`, AND pass `confirmedStolenSedan: false` to `opt_a_toggle_shield`!", () => {
+  const h = createHost({
+    extraScripts: [
+      `globalThis.__T374_WP_CALLS__ = [];
+       globalThis.__T374_DRIVE_CONF__ = [];
+       globalThis.__T374_STEAL_N__ = 0;
+       registerSkill("steal_car", function* () {
+         globalThis.__T374_STEAL_N__++;
+         const n = globalThis.__T374_STEAL_N__;
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_steal_" + n };
+         if (n === 1) return { ok: true, reason: "car_stolen", sawTallBoxyDuringBoard: false, hotwired: false };
+         return { ok: true, reason: "car_stolen", sawTallBoxyDuringBoard: true, hotwired: false };
+       });
+       registerSkill("set_paynspray_waypoint", function* (ctx, cfg) {
+         globalThis.__T374_WP_CALLS__.push({ n: globalThis.__T374_STEAL_N__, force: Boolean(cfg && cfg.force) });
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+         if (globalThis.__T374_STEAL_N__ === 1) return { ok: true, stolenSedanConfirmed: true, branchIndex: 0 };
+         return { ok: true, stolenSedanConfirmed: false, branchIndex: 0 };
+       });
+       registerSkill("opt_a_toggle_shield", function* (ctx, cfg) {
+         globalThis.__T374_DRIVE_CONF__.push({ n: globalThis.__T374_STEAL_N__, confirmedStolenSedan: Boolean(cfg && cfg.confirmedStolenSedan) });
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.5, l2: 0, buttons: [], stage: "driving", tag: "pos:mock_drive" };
+         if (globalThis.__T374_STEAL_N__ === 1) return { ok: false, reason: "state_changed:on_foot", elapsed: 1.0 };
+         return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+       });`,
+    ],
+  });
+  h.start("steal_and_sell_car", {
+    continuous: true,
+    assumeAtDoor: true,
+    useLockAndApproachSkill: false,
+    scanSec: 0.2,
+    approachSec: 0.2,
+    moveToCarMaxSec: 0.2,
+    autoMarkPayNSpray: true,
+    maxSearchAttempts: 2,
+  });
+  for (let i = 0; i < 90; i++) {
+    const n = h.sandbox.globalThis.__T374_STEAL_N__;
+    const driveCalls = h.sandbox.globalThis.__T374_DRIVE_CONF__.length;
+    // Cycle 1: steal -> map -> drive -> exits to on_foot; Cycle 2: on_foot -> steal box truck -> seated with stale gps=1.0!
+    const inVeh = (n === 1 && driveCalls === 0) || (n === 2 && driveCalls === 1);
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: inVeh ? "in_vehicle" : "on_foot",
+      engineRunning: inVeh,
+      minimapGpsConf: (n === 2 && inVeh) ? 1.00 : 0.00,
+      route: { active: (n === 2 && inVeh), destInMinimap: false, destDistNorm: 2.0 },
+      vehFrac: 0.25,
+      roadFrac: 0.30,
+    }));
+    if (r.done || h.sandbox.globalThis.__T374_DRIVE_CONF__.length >= 2) break;
+  }
+  const wpCalls = JSON.parse(JSON.stringify(h.sandbox.globalThis.__T374_WP_CALLS__));
+  const driveCalls = JSON.parse(JSON.stringify(h.sandbox.globalThis.__T374_DRIVE_CONF__));
+  assert.equal(wpCalls.length, 2, `Cycle 2 MUST NOT skip set_paynspray_waypoint on stale gps=1.0! got ${JSON.stringify(wpCalls)}`);
+  assert.equal(wpCalls[1].force, true, `Cycle 2 box truck MUST pass force:true to set_paynspray_waypoint! got ${JSON.stringify(wpCalls)}`);
+  assert.equal(driveCalls.length, 2, `expected 2 drive calls, got ${JSON.stringify(driveCalls)}`);
+  assert.equal(driveCalls[0].confirmedStolenSedan, true, "Cycle 1 confirmed sedan must pass confirmedStolenSedan=true");
+  assert.equal(driveCalls[1].confirmedStolenSedan, false, "Cycle 2 MUST clear stale confirmedStolenSedan=false so Layer 3 white-box & Iron Law #2 stay armed!");
 });
 
 // ---------------------------------------------------------------------------

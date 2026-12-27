@@ -2242,6 +2242,10 @@
     // v143-pit168 (#1167 hot-load hygiene): clear cross-call frozen-walk accumulator on skill entry
     // so live hot-load does not depend on startup-only static_guards.js reload!
     globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+    function clearStolenSedanConfirmation() {
+      summary.stolenSedanConfirmed = false;
+      globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+    }
     const courtyardEscapeAfterSec = (c.courtyardEscapeAfterSec !== undefined && Number.isFinite(Number(c.courtyardEscapeAfterSec)))
       ? Math.max(1.0, Number(c.courtyardEscapeAfterSec))
       : 45.0;
@@ -2357,6 +2361,7 @@
           summary.payNSpraySkippedAlreadyActive = false;
           summary.alreadyInVehicle = false;
           summary.stolen = false;
+          clearStolenSedanConfirmation();
           payNSprayBranchIndex = (payNSprayBranchIndex + 1) % 6;
           summary.payNSprayBranchIndex = payNSprayBranchIndex;
         }
@@ -2491,6 +2496,7 @@
               summary.payNSpraySkippedAlreadyActive = false;
               summary.alreadyInVehicle = false;
               summary.stolen = false;
+              clearStolenSedanConfirmation();
               continue;
             }
             if (evRes && evRes.inVehicle) {
@@ -3724,6 +3730,10 @@
                 stoleThisCycle = true;
                 stoleAfterOnFootSec = onFootNoVehicleSec;
                 stoleSawTallBoxy = Boolean(stealRes && stealRes.sawTallBoxyDuringBoard);
+                // v144-pit170b (#1176): A fresh vehicle can NEVER inherit a previous car's Map-Card confirmation!
+                if (stoleSawTallBoxy || stoleAfterOnFootSec >= 2.0) {
+                  clearStolenSedanConfirmation();
+                }
                 consecutiveStealFails = 0;
                 failedWalkawayCount = 0;
                 suppressFlankingNext = false;
@@ -4236,6 +4246,7 @@
           summary.payNSprayMarked = false;
           summary.alreadyInVehicle = false;
           summary.stolen = false;
+          clearStolenSedanConfirmation();
           continue;
         }
         if (wpRes && wpRes.abortVehicle) {
@@ -4291,6 +4302,7 @@
           summary.payNSprayMarked = false;
           summary.alreadyInVehicle = false;
           summary.stolen = false;
+          clearStolenSedanConfirmation();
           continue;
         }
         if (wpRes && wpRes.ok) {
@@ -4433,6 +4445,7 @@
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            clearStolenSedanConfirmation();
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
             break;
           }
@@ -4541,6 +4554,7 @@
             summary.payNSprayMarked = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            clearStolenSedanConfirmation();
             recentPayNSprayArrivalSec = 999;
             break;
           }
@@ -4587,6 +4601,7 @@
             summary.payNSprayMarked = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            clearStolenSedanConfirmation();
             recentPayNSprayArrivalSec = 999;
             break;
           }
@@ -4644,6 +4659,7 @@
             vehicleConfirmedDriven = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            clearStolenSedanConfirmation();
             if (driveRes.reason === "state_changed:in_combat" || (ctx.obs && ctx.obs.s1 === "in_combat")) {
               combatVetoLeftSec = 8.0;
               yield* runCombatEscapeSprint();
@@ -4801,6 +4817,7 @@
               summary.payNSprayMarked = false;
               summary.alreadyInVehicle = false;
               summary.stolen = false;
+              clearStolenSedanConfirmation();
               break;
             }
             if (reWp && reWp.abortVehicle) {
@@ -4844,6 +4861,7 @@
               summary.payNSprayMarked = false;
               summary.alreadyInVehicle = false;
               summary.stolen = false;
+              clearStolenSedanConfirmation();
               break;
             }
             if (reWp && reWp.ok) {
@@ -5179,6 +5197,7 @@
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            clearStolenSedanConfirmation();
             failedIgnitionAttempts = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
@@ -5299,6 +5318,7 @@
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            clearStolenSedanConfirmation();
             payNSprayBranchIndex = (payNSprayBranchIndex + 1) % 6;
             summary.payNSprayBranchIndex = payNSprayBranchIndex;
           }
