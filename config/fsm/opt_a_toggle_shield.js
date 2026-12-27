@@ -491,6 +491,8 @@
     // and `lastPulloutSteerUsed` to break bicycle rides, premature 0.48mi homing coasts, and repeated same-side curb pins!
     let ownOrNonSedanEgoSec = 0;
     let whiteBoxWallDriveSec = 0;
+    let zeroFlowDeadEngineSec = 0;
+    let zeroFlowDeadEngineAnchor = null;
     let sustainedOnFootSec = 0;
     let confirmedLowSedanSec = Number(globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0;
     // v138-pit163 (#1129 E163 c07 f=3633): Protect Map-Card-confirmed stolen sellable sedans (`出售價值` + `註冊費`,
@@ -1783,18 +1785,19 @@
         openCenterAheadForRolling &&
         (minimapRollingOpenNow || nightOpenRoadRollingGraceSec > 0)
       );
-      // Pit Stop 10 Fix (Epoch 10 c06 Yellow Ryder Pickup Map-Fade Lockout Root Cause!):
-      // Anchor `sliceHoodAnchor` ONLY after `elapsed >= 0.8` (past any Map/Pause fade-out!) AND NEVER set
-      // `vehicleConfirmedDriven = true` from a hood jump while `motion < 2.2` — otherwise a Map fade-out jump
-      // at `t=0.1s` with `motion=0.03` falsely sets `vehicleConfirmedDriven = true` and locks out BOTH `(R)` ring
-      // detection (`HOTWIRE_TOPDOWN_R_RING_SIG=0.784`) AND Layer-2 Frozen-Scene Dead-Engine Backstop for 85s!
+      // Pit Stop 10 Fix + v145-pit172 (#1181 E172 c02 1★ siren-spoofed `mmd=20` lockout cure!):
+      // Anchor `sliceHoodAnchor` ONLY after `elapsed >= 0.8` AND NEVER set `vehicleConfirmedDriven = true` while
+      // optical flow confirms the car is stationary (`hasFlowTopNow && flowTopNow < 0.018`) — otherwise 1★ police
+      // siren flashes on the minimap (`mmd=5..22`) + passing traffic spoof `vehicleConfirmedDriven = true` and
+      // lock out `(R)` ignition for 50+ seconds!
+      const flowAllowsConfirmedDrive = !hasFlowTopNow || flowTopNow >= 0.018;
       if (elapsed >= 0.8) {
         if (!sliceHoodAnchor) {
           sliceHoodAnchor = [uL, uC, uR];
         } else {
           const sd = (Math.abs(uL - sliceHoodAnchor[0]) + Math.abs(uC - sliceHoodAnchor[1]) + Math.abs(uR - sliceHoodAnchor[2])) / 3.0;
           if (sd > sliceMaxHoodDrift) sliceMaxHoodDrift = sd;
-          if (sd >= 0.10 && motion >= 2.2) {
+          if (sd >= 0.10 && motion >= 2.2 && flowAllowsConfirmedDrive) {
             sliceMovedPhysically = true;
             if (!semSegSaysNoCarNow) vehicleConfirmedDriven = true;
           }
@@ -1805,7 +1808,7 @@
         if ((motion >= 3.5 || openRoadRollingProven) && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0) {
           sliceSustainedDriveSec += dt;
         }
-        if (sliceSustainedMoveSec >= 2.5) {
+        if (sliceSustainedMoveSec >= 2.5 && flowAllowsConfirmedDrive) {
           sliceMovedPhysically = true;
           if (!semSegSaysNoCarNow && (sliceMaxHoodDrift >= 0.06 || Boolean(obs.engineRunning) || openRoadRollingProven)) {
             vehicleConfirmedDriven = true;
@@ -3874,6 +3877,83 @@
         }
       } else {
         openHoodDeadEngineSec = 0;
+      }
+
+      // v145-pit172 (#1181 E172 c02/c04 50s Un-Ignited `$9,590` `亞班尼 騎兵 XL` & `OTH` Van Zero-Flow Dead-Engine Cure!):
+      // Immune to 1★ siren-spoofed `minimapDiff=5..22`, spoofed `egoSpeed=0.45`, `bSteer l2=0.35..0.73` braking,
+      // passing traffic `motion=2..5`, AND stale `obs.engineRunning=true`!
+      // Whenever `flowMagMean < 0.018` AND `upperHoodLCR` stays frozen (`drift < 0.085`) while NOT nose-buried in a
+      // `<0.30` wall (`uC >= 0.30 && max(uL,uR) >= 0.35`) and pedals are commanded (OR explicit `®` ring OCR appears!)
+      // for `>= 2.8s` (or `1.4s` with explicit `®` OCR!) before `vehicleConfirmedDriven`, trigger `k3_needs_hotwire`
+      // (`(R)` sweep -> `○` mash fallback) immediately instead of sitting motionless for 50s!
+      const ocrRingSamples = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
+      const hasRingOcrNow = Boolean(
+        ocrRingSamples.some((s) => String(s || "").indexOf("®") >= 0) ||
+        (typeof obs.ocrText === "string" && obs.ocrText.indexOf("®") >= 0) ||
+        (typeof obs.hudText === "string" && obs.hudText.indexOf("®") >= 0)
+      );
+      if (hasFlowTopNow && flowTopNow >= 0.025) {
+        zeroFlowDeadEngineSec = 0;
+        zeroFlowDeadEngineAnchor = null;
+      } else if (
+        inDrivingContext &&
+        !allDrivingOff &&
+        (exitOnK3 || !obs.engineRunning || hasRingOcrNow) &&
+        recentHotwireGraceSec <= 0 &&
+        obs.s1 !== "menu" &&
+        obs.s1 !== "map" &&
+        hasFlowTopNow &&
+        flowTopNow < 0.018 &&
+        (!vehicleConfirmedDriven || (hasRingOcrNow && flowTopNow < 0.016)) &&
+        uC >= 0.30 &&
+        Math.max(uL, uR) >= 0.35 &&
+        (act.r2 >= 0.12 || act.l2 >= 0.25 || (egoInfo.egoSpeed >= 0.15 && flowTopNow < 0.016) || hasRingOcrNow)
+      ) {
+        if (!zeroFlowDeadEngineAnchor) {
+          zeroFlowDeadEngineAnchor = [uL, uC, uR];
+          zeroFlowDeadEngineSec = 0;
+        } else {
+          const zfDrift = (Math.abs(uL - zeroFlowDeadEngineAnchor[0]) + Math.abs(uC - zeroFlowDeadEngineAnchor[1]) + Math.abs(uR - zeroFlowDeadEngineAnchor[2])) / 3.0;
+          if (zfDrift >= 0.085) {
+            zeroFlowDeadEngineAnchor = [uL, uC, uR];
+            zeroFlowDeadEngineSec = 0;
+          } else {
+            zeroFlowDeadEngineSec += hasRingOcrNow ? (dt * 2.0) : dt;
+            if ((zeroFlowDeadEngineSec + 1e-6) >= 2.8) {
+              zeroFlowDeadEngineSec = 0;
+              zeroFlowDeadEngineAnchor = null;
+              openHoodDeadEngineSec = 0;
+              wallWedgeTimer = 0;
+              egoStuckTimer = 0;
+              sawK3 = true;
+              if (exitOnK3) {
+                return {
+                  ok: true,
+                  reason: "k3_needs_hotwire",
+                  needsHotwire: true,
+                  openHoodDeadEngine: true,
+                  zeroFlowDeadEngine: true,
+                  causalVehicleLatched: causalVehicleLatched,
+                  interventions: interventions,
+                  elapsed: elapsed,
+                };
+              }
+              const zfIgnRes = yield* ctx.call("qte_lockpick", {
+                isIgnitionAttempt: true,
+                exitOnInVehicle: false,
+                allowBlindIgnitionSweep: true,
+                falseRingAbortSec: 0,
+                waitRingTimeoutSec: 0.4,
+                timeoutSec: 12.0,
+              });
+              recentHotwireGraceSec = 20.0;
+              elapsed += (zfIgnRes && Number(zfIgnRes.elapsed)) ? Number(zfIgnRes.elapsed) : dt;
+              continue;
+            }
+          }
+        }
+      } else {
+        zeroFlowDeadEngineSec = Math.max(0, zeroFlowDeadEngineSec - dt * 0.5);
       }
 
       // Layer 2 — First-Principles Universal Frozen-Scene Dead-Engine Backstop (Epoch 3 open-road + Epoch 7 nose-in parked SUV fix!):

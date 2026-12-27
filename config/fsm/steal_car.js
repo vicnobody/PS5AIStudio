@@ -148,6 +148,7 @@
     const circleOffSec = Math.max(Number(c.circleOffSec) || 0.06, 0.02);
     const circleCycleSec = circleOnSec + circleOffSec;
     const stopOnInVehicle = Boolean(c.stopOnInVehicle);
+    const ignoreStaleEngineRunning = Boolean(c.ignoreStaleEngineRunning);
 
     if (!toggles.hotwireK3) {
       let elapsed = 0;
@@ -175,7 +176,14 @@
         return { ok: false, reason: "aborted_in_menu", hotwired: false, elapsed: elapsed };
       }
       const dt = stepDt(ctx.obs);
-      if (stopOnInVehicle) {
+      if (ignoreStaleEngineRunning) {
+        const hasFlowHw = Boolean(
+          ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean))
+        );
+        if (elapsed > 0.35 && hasFlowHw && Number(ctx.obs.flowMagMean) >= 0.025) {
+          return { ok: true, reason: "engine_started_flow", hotwired: true, elapsed: elapsed };
+        }
+      } else if (stopOnInVehicle) {
         if (elapsed > 0.35 && (ctx.obs.s1 === "in_vehicle" || ctx.obs.engineRunning)) {
           return { ok: true, reason: "engine_started", hotwired: true, elapsed: elapsed };
         }
@@ -704,24 +712,32 @@
           if (updateSeatedDebounce(ctx.obs, dt)) sawInVehicleDuringBreak = true;
         }
         if (checkSeatedNow(ctx.obs)) sawInVehicleDuringBreak = true;
-        // Trial #4 + Round 2 + Round 3 fix: broken-into cars show EITHER a top-down (R) ignition ring (s1==="on_foot", e.g. 歐斯洛 咽喉)
-        // OR a front-hood windshield (R) ignition ring where S1 is ALREADY "in_vehicle" with engineRunning===false (e.g. GALLIVANTER SUV)!
-        // Always run qte_lockpick(isIgnitionAttempt: true) after brokeWindow whenever !engineRunning (with allowBlindIgnitionSweep: !alreadySeatedNow
-        // so ○-mash cars without an (R) ring fall through to k3_hotwire in 0.6s, while any (R) hotwire ring sweeps & holds to engine start!).
+        // Trial #4 + Round 2 + Round 3 + v145-pit172 (#1181 E172 c01 f=584 un-ignited `$9,590` `亞班尼 騎兵 XL`!):
+        // Broken-into locked cars NEVER start with a running engine on tick 0 — Swift's noisy `obs.engineRunning`
+        // heuristic can falsely read `true` from camera-settle speed/siren audio (`f=584: spd=0.507, flw=0.015..0.022`).
+        // Whenever `flowMagMean` is reported and `< 0.024` (car not rolling!) OR `®` ring OCR appears on screen,
+        // ALWAYS run `qte_lockpick(isIgnitionAttempt: true)` -> `k3_hotwire` fallback BEFORE opening the Pause Map!
         let breakWindowIgnitionRes = null;
         const alreadySeatedPostBreak = checkSeatedNow(ctx.obs);
         const inCabRingVisibleNow = matchTopdownHotwireSig(ctx) >= 0.58;
+        const hasFlowPostBreak = Boolean(
+          ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean))
+        );
+        const flowPostBreak = hasFlowPostBreak ? Number(ctx.obs.flowMagMean) : 99.0;
+        const ocrArrPostBreak = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample)) ? ctx.obs.v3LiveOCRSample : [];
+        const hasRingOcrPostBreak = ocrArrPostBreak.some((s) => String(s || "").indexOf("®") >= 0);
+        const stationaryPostBreak = Boolean((hasFlowPostBreak && flowPostBreak < 0.024) || hasRingOcrPostBreak);
         if (
           !skipLockpickForBreakWindow &&
-          (!alreadySeatedPostBreak || !ctx.obs.engineRunning || inCabRingVisibleNow) &&
+          (!alreadySeatedPostBreak || !ctx.obs.engineRunning || inCabRingVisibleNow || stationaryPostBreak) &&
           toggles.doorLockpickQTE &&
           o.breakWindowIgnitionRingSec > 0
         ) {
           const ignCfg = Object.assign(
             {
               isIgnitionAttempt: true,
-              exitOnInVehicle: alreadySeatedPostBreak ? false : undefined,
-              allowBlindIgnitionSweep: !alreadySeatedPostBreak || inCabRingVisibleNow,
+              exitOnInVehicle: (alreadySeatedPostBreak || stationaryPostBreak) ? false : undefined,
+              allowBlindIgnitionSweep: !alreadySeatedPostBreak || inCabRingVisibleNow || stationaryPostBreak,
               waitRingTimeoutSec: o.breakWindowIgnitionRingSec,
               timeoutSec: o.breakWindowIgnitionTimeoutSec,
             },
@@ -737,16 +753,20 @@
             sawInVehicleDuringBreak = true;
           }
         }
-        // Trial #2 fix: NEVER gate post-break-window k3_hotwire on raw camera motion alone
-        // (empty-air crouch/melee spikes motion to 13.17!). Gate strictly on confirmed s1 === "in_vehicle"
-        // (while engine is not yet running -> ○ hotwire ring active!) or explicit cfg.forceBreakWindowHotwire.
-        const needInVehHotwire = sawInVehicleDuringBreak && !ctx.obs.engineRunning && !(breakWindowIgnitionRes && breakWindowIgnitionRes.ok);
+        // Trial #2 fix + v145-pit172: Gate post-break-window k3_hotwire on confirmed `s1 === "in_vehicle"`
+        // while engine is not running OR car is still dead-stationary (`flowMagMean < 0.018`), or explicit force!
+        const hasFlowPostIgn = Boolean(
+          ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean))
+        );
+        const stillDeadFlowPostIgn = Boolean(hasFlowPostIgn && Number(ctx.obs.flowMagMean) < 0.018);
+        const needInVehHotwire = sawInVehicleDuringBreak && (!ctx.obs.engineRunning || stillDeadFlowPostIgn) && !(breakWindowIgnitionRes && breakWindowIgnitionRes.ok);
         const needForcedHotwire = Boolean(o.forceBreakWindowHotwire) && !checkSeatedNow(ctx.obs);
         if (needInVehHotwire || needForcedHotwire) {
           breakWindowHotwireRes = yield* ctx.call("k3_hotwire", {
             toggles: toggles,
             hotwireSec: o.breakWindowHotwireSec,
             stopOnInVehicle: needForcedHotwire && !sawInVehicleDuringBreak,
+            ignoreStaleEngineRunning: stillDeadFlowPostIgn,
           });
           if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
             inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);

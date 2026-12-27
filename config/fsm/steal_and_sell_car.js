@@ -4333,6 +4333,8 @@
         let prevSliceHadStrongGps = Boolean(summary.payNSpraySkippedAlreadyActive);
         let sinceLastWaypointSec = 0;
         let failedIgnitionAttempts = 0;
+        let postHotwireGraceSec = 0;
+        let zeroFlowHotwireCycles = 0;
         let consecutiveFrozenSlices = 0;
         let consecutiveTrappedSlices = 0;
         let gpsLockedFailedRevTotal = 0;
@@ -4392,6 +4394,7 @@
               confirmedStolenSedan: Boolean(summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__),
               exitOnTrapped: true,
               failedIgnitionAttempts: failedIgnitionAttempts,
+              recentHotwireGraceSec: postHotwireGraceSec,
               hadActiveGps: summary.payNSprayMarked,
               postStealWindowSec: postStealWindowLeftSec,
               initialNonVehicleSec: causalVehicleLatched ? carryNonVehicleSec : 0,
@@ -4409,6 +4412,9 @@
           summary.lastDrive = driveRes;
           const sliceElapsedNow = (driveRes && Number(driveRes.elapsed)) ? Number(driveRes.elapsed) : 0;
           sinceLastWaypointSec += sliceElapsedNow;
+          if (postHotwireGraceSec > 0) {
+            postHotwireGraceSec = Math.max(0, postHotwireGraceSec - sliceElapsedNow);
+          }
           if (postStealWindowLeftSec > 0) {
             postStealWindowLeftSec = Math.max(0, postStealWindowLeftSec - sliceElapsedNow);
           }
@@ -4669,6 +4675,8 @@
             carryNonVehicleSec = 0;
             carryCleanDriveNoGpsSec = 0;
             failedIgnitionAttempts = 0;
+            postHotwireGraceSec = 0;
+            zeroFlowHotwireCycles = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
             gpsLockedFailedRevTotal = 0;
@@ -4899,6 +4907,10 @@
           );
           if (driveRes && (driveRes.sliceMovedPhysically || (driveRes.reason === "slice_complete" && sliceLowRatio < 0.20))) {
             failedIgnitionAttempts = 0;
+            if (driveRes.sliceMovedPhysically) {
+              zeroFlowHotwireCycles = 0;
+              postHotwireGraceSec = 0;
+            }
             consecutiveFrozenSlices = 0;
           } else if (isGenuineFrozenSlice) {
             consecutiveFrozenSlices++;
@@ -4970,12 +4982,24 @@
                 failedIgnitionAttempts++;
               }
             }
-            if (!solvedByRing && !ctx.obs.engineRunning) {
-              const hwPost = yield* safeCall(ctx, "k3_hotwire", Object.assign({}, passToggleCfg, c.hotwire || {}));
+            const isZeroFlowK3 = Boolean(driveRes && driveRes.zeroFlowDeadEngine);
+            if (!solvedByRing && (!ctx.obs.engineRunning || isZeroFlowK3)) {
+              const hwPost = yield* safeCall(ctx, "k3_hotwire", Object.assign(
+                { ignoreStaleEngineRunning: isZeroFlowK3 },
+                passToggleCfg,
+                c.hotwire || {}
+              ));
               if (hwPost && hwPost.hotwired) {
                 summary.hotwireCount++;
               } else {
                 failedIgnitionAttempts++;
+              }
+            }
+            if (isZeroFlowK3) {
+              postHotwireGraceSec = 10.0;
+              zeroFlowHotwireCycles++;
+              if (zeroFlowHotwireCycles >= 3 && !vehicleConfirmedDriven) {
+                failedIgnitionAttempts = Math.max(failedIgnitionAttempts, 3);
               }
             }
           }
@@ -5199,6 +5223,8 @@
             summary.stolen = false;
             clearStolenSedanConfirmation();
             failedIgnitionAttempts = 0;
+            postHotwireGraceSec = 0;
+            zeroFlowHotwireCycles = 0;
             consecutiveFrozenSlices = 0;
             consecutiveTrappedSlices = 0;
             gpsLockedFailedRevTotal = 0;

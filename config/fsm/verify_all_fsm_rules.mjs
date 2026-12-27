@@ -18285,6 +18285,172 @@ test("Pit Stop 170 (#1176 v144-pit170b — 5/5 Cross-Cycle Stale `stolenSedanCon
   assert.equal(driveCalls[1].confirmedStolenSedan, false, "Cycle 2 MUST clear stale confirmedStolenSedan=false so Layer 3 white-box & Iron Law #2 stay armed!");
 });
 
+test("Pit Stop 172 (#1181 v145-pit172 — 1/4 Post-Window-Smash Unconditional Ignition on E172 c01 f=584): after `steal_break_window`, even when `obs.engineRunning` falsely reads `true` while seated (`s1=\"in_vehicle\"`), stationary `flowMagMean=0.015` forces in-cab `qte_lockpick(isIgnitionAttempt:true)` -> `k3_hotwire` BEFORE returning `car_stolen`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_car", {
+    skipWake: true,
+    holdTriSec: 0.2,
+    holdSettleSec: 0.1,
+    lockpickWaitSec: 0.3,
+    breakWindowHoldSec: 0.3,
+    breakWindowSettleSec: 0.4,
+    breakWindowIgnitionRingSec: 0.3,
+    breakWindowIgnitionTimeoutSec: 0.8,
+    breakWindowHotwireSec: 0.4,
+    breakWindowOnlyOnRing: false,
+  });
+  let sawBreak = false, sawIgnSweep = false, sawK3 = false;
+  for (let i = 0; i < 90; i++) {
+    const seated = sawBreak && i >= 14;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: seated ? "in_vehicle" : "on_foot",
+      engineRunning: seated, // FALSELY true from Swift heuristic at c01 f=584!
+      qteCls: seated ? 0 : 1,
+      motion: 1.5,
+      flowMagMean: 0.015, // stationary post-break!
+      vehFrac: 0.25,
+      roadFrac: 0.30,
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_break_window") sawBreak = true;
+    if (sawBreak && (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_wait_ring")) sawIgnSweep = true;
+    if (r.action.tag === "k3_hotwire_mash" || String(r.action.tag || "").includes("hotwire")) sawK3 = true;
+  }
+  assert.equal(sawBreak, true, "must run steal_break_window first");
+  assert.equal(sawIgnSweep, true, "post-window-smash stationary flowMagMean=0.015 MUST force in-cab qte_lockpick even if engineRunning=true!");
+  assert.equal(sawK3, true, "if in-cab sweep does not start car while flow<0.018, MUST fall through to k3_hotwire ○ mash!");
+});
+
+test("Pit Stop 172 (#1181 v145-pit172 — 2/4 Zero-Flow Un-Ignited Dead-Engine Detection on E172 c02): despite 1★ siren-spoofed `mmd=20.0`, spoofed `egoSpeed=0.45`, `bSteer l2=0.60`, stale `engineRunning=true`, and `u=[0.64,0.37,0.45]`, zero flow (`flw=0.008`) NEVER falsely latches `vehicleConfirmedDriven=true` AND fires `k3_needs_hotwire` (`zeroFlowDeadEngine=true`) within <=4.5s (<=3.2s when driverSeatConfirmed, vs 50s stall!)", () => {
+  // (a) Fresh board (`driverSeatConfirmed: false`, runs 1.4s passenger_seat_switch_probe first then fires <=4.5s!)
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: false,
+    exitOnK3: true,
+  });
+  let res = null, triggerTick = -1;
+  for (let i = 0; i < 60; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: "in_vehicle",
+      engineRunning: true, // stale true!
+      minimapDiff: 18.0, // 1★ flashing police minimap spoof!
+      egoSpeed: 0.45, // spoofed optical speed!
+      motion: 2.8, // passing traffic!
+      rawFrameDiff: 0.12,
+      flowMagMean: 0.008, // TRUE zero forward optic flow!
+      minimapGpsConf: 1.0,
+      minimapTurnAhead: 0.85,
+      upperHoodLCR: [0.64, 0.37, 0.45], // exact E172 c02 f=0..300!
+      corridorDepth9: [0.64, 0.62, 0.55, 0.45, 0.38, 0.45, 0.48, 0.52, 0.55],
+      corridorRoad9:  [0.5, 0.6, 0.6, 0.5, 0.4, 0.5, 0.5, 0.4, 0.3],
+    }));
+    if (r.done) { res = r.result; triggerTick = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(res && res.reason === "k3_needs_hotwire" && res.needsHotwire === true && res.zeroFlowDeadEngine === true, `E172 c02 zero-flow dead engine MUST trigger k3_needs_hotwire, got ${JSON.stringify(res)}`);
+  assert.ok(triggerTick <= 45, `fresh board must fire within <=4.5s (not 50s!), got tick=${triggerTick}`);
+
+  // (b) E172 c02 p90 zero-flow (`flw=0.016`, above passenger-probe 0.015 threshold) -> fires straight at ~2.9s (<=3.2s)!
+  const h2 = createHost({ matcher: () => 0.0 });
+  h2.start("opt_a_toggle_shield", {
+    durationSec: 12.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: false,
+    exitOnK3: true,
+  });
+  let res2 = null, trig2 = -1;
+  for (let i = 0; i < 45; i++) {
+    const r = h2.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 18.0, egoSpeed: 0.45, motion: 2.8, rawFrameDiff: 0.12, flowMagMean: 0.016,
+      minimapGpsConf: 1.0, minimapTurnAhead: 0.85,
+      upperHoodLCR: [0.64, 0.37, 0.45],
+      corridorDepth9: [0.64, 0.62, 0.55, 0.45, 0.38, 0.45, 0.48, 0.52, 0.55],
+      corridorRoad9:  [0.5, 0.6, 0.6, 0.5, 0.4, 0.5, 0.5, 0.4, 0.3],
+    }));
+    if (r.done) { res2 = r.result; trig2 = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(res2 && res2.reason === "k3_needs_hotwire" && res2.zeroFlowDeadEngine === true, `p90 zero-flow must trigger zeroFlowDeadEngine, got ${JSON.stringify(res2)}`);
+  assert.ok(trig2 <= 32, `p90 zero-flow must fire <=3.2s, got tick=${trig2}`);
+});
+
+test("Pit Stop 172 (#1181 v145-pit172 — 3/4 Explicit `®` Ignition-Ring OCR Fast Trigger on E172 c02 f=0 + Full `(R)`->`○` Mash Dispatch): `OCR=[\"®\",\"亞班尼\",\"騎兵 XL\"]` with `flw=0.005` fires `k3_needs_hotwire` within <=1.8s even if `vehicleConfirmedDriven=true`, and `k3_hotwire(ignoreStaleEngineRunning: true)` delivers sustained `○` mashes even when `engineRunning=true`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", {
+    durationSec: 10.0,
+    causalVehicleLatch: true,
+    vehicleConfirmedDriven: true, // even if previously marked driven!
+    exitOnK3: true,
+  });
+  let res = null, trigTick = -1;
+  for (let i = 0; i < 30; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 20.0, egoSpeed: 0.49, motion: 2.2, flowMagMean: 0.005,
+      upperHoodLCR: [0.62, 0.38, 0.49],
+      v3LiveOCRSample: ["®", "亞班尼", "騎兵 XL"], // exact E172 c02 f=0!
+    }));
+    if (r.done) { res = r.result; trigTick = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(res && res.reason === "k3_needs_hotwire" && res.zeroFlowDeadEngine === true, `explicit ® ring OCR with flw=0.005 must fire k3_needs_hotwire, got ${JSON.stringify(res)}`);
+  assert.ok(trigTick <= 18, `® ring OCR fast trigger must fire <=1.8s, got tick=${trigTick}`);
+
+  // Verify `k3_hotwire({ ignoreStaleEngineRunning: true })` delivers FULL sustained ○ mash (does NOT bail at 0.25s on stale engineRunning=true / traffic motion=2.5!)
+  const hHw = createHost({ matcher: () => 0.0 });
+  hHw.start("k3_hotwire", { hotwireSec: 2.0, ignoreStaleEngineRunning: true });
+  let circlePressTicks = 0, hwTicks = 0, hwRes = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hHw.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 2.5, flowMagMean: 0.006,
+    }));
+    if (r.done) { hwRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    hwTicks++;
+    if (Array.isArray(r.action.buttons) && r.action.buttons.includes("circle")) circlePressTicks++;
+  }
+  assert.ok(hwRes && hwRes.hotwired === true, `k3_hotwire must complete cleanly, got ${JSON.stringify(hwRes)}`);
+  assert.ok(hwTicks >= 18 && circlePressTicks >= 6, `ignoreStaleEngineRunning must NOT early-exit at 0.25s on stale engineRunning=true! got hwTicks=${hwTicks} circlePressTicks=${circlePressTicks}`);
+});
+
+test("Pit Stop 172 (#1181 v145-pit172 — 4/4 Zero-Flow Dead-Engine Negative Controls): (a) genuinely rolling car (`flw=0.045, mmd=5.0`) NEVER fires `k3_needs_hotwire`, (b) nose-buried wall-wedged car (`uC=0.22, flw=0.005`) still triggers `pos:ego_stuck_rev` (NOT false hotwire)!", () => {
+  // (a) Genuinely rolling car
+  const hRoll = createHost({ matcher: () => 0.0 });
+  hRoll.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+  let rollRes = null;
+  for (let i = 0; i < 55; i++) {
+    const r = hRoll.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 5.0, egoSpeed: 0.35, motion: 5.0, flowMagMean: 0.045,
+      upperHoodLCR: [0.75, 0.72, 0.75],
+    }));
+    if (r.done) { rollRes = r.result; break; }
+  }
+  assert.ok(!rollRes || rollRes.reason !== "k3_needs_hotwire", `rolling car must NEVER trigger k3_needs_hotwire, got ${JSON.stringify(rollRes)}`);
+
+  // (b) Nose-buried concrete wall pin (`uC=0.22, flw=0.005`) -> reverses via pos:ego_stuck_rev (NOT hotwire!)
+  const hWall = createHost({ matcher: () => 0.0 });
+  hWall.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true });
+  let sawRev = false, wallRes = null;
+  for (let i = 0; i < 65; i++) {
+    const r = hWall.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 0.10, egoSpeed: 0.02, motion: 0.15, flowMagMean: 0.005,
+      upperHoodLCR: [0.25, 0.22, 0.28],
+    }));
+    if (r.done) { wallRes = r.result; break; }
+    if (r.action.tag === "pos:ego_stuck_rev" || r.action.tag === "pos:upper_hood_reverse") { sawRev = true; break; }
+  }
+  assert.equal(sawRev, true, "nose-buried wall pin (uC=0.22) must reverse via ego_stuck_rev / upper_hood_reverse!");
+  assert.ok(!wallRes || wallRes.reason !== "k3_needs_hotwire", `nose-buried wall pin must NOT false-trigger hotwire, got ${JSON.stringify(wallRes)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
