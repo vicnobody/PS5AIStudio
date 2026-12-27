@@ -1393,28 +1393,50 @@
         let gpsSteerEv = rawNearSteerEv;
         let gpsAlignedActiveEv = false;
         let turnSideBlockedEv = false;
-        if (gpsConfEv >= 0.45 && rawNearSteerEv !== null && uC >= 0.42 && D[4] >= 0.35 && centerPoleMaxEv < 0.65) {
-          if (rawFarSteerEv !== null && turnAheadEv >= 0.35 && Math.abs(rawFarSteerEv) >= 0.25) {
+        const frontOpenForGpsEv = Boolean(
+          (uC >= 0.42 && D[4] >= 0.35) ||
+          (uC >= 0.22 && D[4] >= 0.60 && D[3] >= 0.55 && D[5] >= 0.55)
+        );
+        if (gpsConfEv >= 0.45 && rawNearSteerEv !== null && frontOpenForGpsEv && centerPoleMaxEv < 0.65) {
+          if (rawFarSteerEv !== null && turnAheadEv >= 0.25 && Math.abs(rawFarSteerEv) >= 0.20) {
             const farBlendEv = clamp(turnAheadEv * 0.50, 0.20, 0.50);
             gpsSteerEv = clamp(rawNearSteerEv * (1.0 - farBlendEv) + rawFarSteerEv * farBlendEv, -1.0, 1.0);
           }
-          if (Math.abs(gpsSteerEv) >= 0.22) {
+          let sideDepthMaxEv = 0.0;
+          if (Math.abs(gpsSteerEv) >= 0.15) {
             let sidePoleMax = 0.0;
-            let sideDepthMax = 0.0;
             for (let j = 0; j < 9; j++) {
               const onSide = gpsSteerEv < 0 ? (j <= 2) : (j >= 6);
               if (!onSide) continue;
               if (hasPole9Ev && Number.isFinite(Number(obs.poleProx9[j])) && Number(obs.poleProx9[j]) > sidePoleMax) {
                 sidePoleMax = Number(obs.poleProx9[j]);
               }
-              if (D[j] > sideDepthMax) sideDepthMax = D[j];
+              if (D[j] > sideDepthMaxEv) sideDepthMaxEv = D[j];
             }
-            if (sidePoleMax >= 0.78 || sideDepthMax < 0.30) turnSideBlockedEv = true;
+            if (Math.abs(gpsSteerEv) >= 0.22 && (sidePoleMax >= 0.78 || sideDepthMaxEv < 0.30)) turnSideBlockedEv = true;
+          } else {
+            sideDepthMaxEv = Math.max(D[3], D[4], D[5]);
+            if (gpsSteerEv < -0.05) sideDepthMaxEv = Math.max(sideDepthMaxEv, D[1], D[2]);
+            else if (gpsSteerEv > 0.05) sideDepthMaxEv = Math.max(sideDepthMaxEv, D[6], D[7]);
           }
           if (!turnSideBlockedEv) {
-            const wGpsEv = (Math.abs(gpsSteerEv) >= 0.60 && turnAheadEv >= 0.65)
-              ? 0.72
-              : ((Math.abs(gpsSteerEv) >= 0.45 || turnAheadEv >= 0.55) ? 0.65 : 0.55);
+            // v163-pit190 (#1306 E190 c06 f=3140..3175): When rock-solid Mint-Cyan GPS (`>=0.70`) clearly points
+            // opposite to (or far away from) lit off-road plaza concrete (`R[4] < 0.12`, open corridor `frontOpenForGpsEv`
+            // & GPS-side depth `>=0.60`), elevate GPS blend to `0.85` so lit concrete NEVER pulls into plaza bushes!
+            const gpsOpposesNightSideRoadEv = Boolean(
+              gpsConfEv >= 0.70 &&
+              R[4] < 0.12 &&
+              sideDepthMaxEv >= 0.60 &&
+              (
+                ((gpsSteerEv * target.xStar) < 0 && (Math.abs(gpsSteerEv) >= 0.05 || (rawFarSteerEv !== null && (rawFarSteerEv * target.xStar) < -0.05))) ||
+                (Math.abs(target.xStar) >= 0.50 && Math.abs(target.xStar - gpsSteerEv) >= 0.45)
+              )
+            );
+            const wGpsEv = gpsOpposesNightSideRoadEv
+              ? 0.90
+              : ((Math.abs(gpsSteerEv) >= 0.60 && turnAheadEv >= 0.65)
+                  ? 0.72
+                  : ((Math.abs(gpsSteerEv) >= 0.45 || turnAheadEv >= 0.55) ? 0.65 : 0.55));
             const blendedX = (1.0 - wGpsEv) * target.xStar + wGpsEv * gpsSteerEv;
             lx = clamp(blendedX * p.steerGain, -p.maxSteer, p.maxSteer);
             gpsAlignedActiveEv = true;
@@ -1498,9 +1520,11 @@
             l2 = 0.0;
           }
           if (Math.abs(lx) < 0.45) {
-            const openSideEvClose = (Math.abs(target.xStar) >= 0.22)
-              ? (target.xStar >= 0 ? 1 : -1)
-              : (uR >= uL ? 1 : -1);
+            const openSideEvClose = (gpsAlignedActiveEv && !turnSideBlockedEv && gpsSteerEv !== null && Math.abs(gpsSteerEv) >= 0.15)
+              ? (gpsSteerEv >= 0 ? 1 : -1)
+              : ((Math.abs(target.xStar) >= 0.22)
+                  ? (target.xStar >= 0 ? 1 : -1)
+                  : (uR >= uL ? 1 : -1));
             lx = clamp(openSideEvClose * 0.62, -p.maxSteer, p.maxSteer);
           }
         }

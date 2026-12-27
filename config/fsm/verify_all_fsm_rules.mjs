@@ -21006,6 +21006,73 @@ test("Pit Stop 189 (#1297/#1299 v162-pit189 — 4/4 Preserve Open-Street Reverse
   assert.ok(revPhase2Lx !== null && revPhase2Lx >= 0.80, `brake-creep open-street-left rev phase 2 MUST preserve +0.85 (not guardrail-flipped negative!), got ${revPhase2Lx}`);
 });
 
+test("Pit Stop 190 (#1306 v163-pit190 — 1/2 Suppress Night `oneSidedCurbDriftRecovery` & Opposing Concrete Pull Against Live GPS (`E190 c06 f=1915..1950 & f=2850..2950`)): (a) night overpass exit (`gps=1.0, nav=-0.13, far=-0.35, R[4]=0, rightRoadMax=0.58`) steers LEFT (`lx <= -0.10`, NOT `+0.64..+0.78` onto right sidewalk!), (b) `nav=+0.21, far=+0.20` with lit left concrete steers RIGHT (`lx >= 0.05`, NOT `-0.58` opposite!), (c) no-GPS `E145 c06` (`gps=0`) STILL fires curb return (`lx <= -0.56`)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const baseParams = {
+    wRoad: 0.40, wNav: 0.40, wCenter: 0.20, wRoadNoNav: 0.60, wCenterNoNav: 0.40,
+    corridorCruiseR2: 0.50, corridorSteerGain: 0.85, maxSteer: 0.85,
+    minBinClearance: 0.35, hoodNearThresh: 0.56, egoHighSpeedThresh: 0.35,
+  };
+  // (a) E190 c06 f=1935 night overpass exit
+  const actA = C.computeCorridorSteerAndThrottle(makeObs({
+    minimapGpsConf: 1.0, minimapNavSteer: -0.13, minimapNearSteer: -0.13, minimapFarSteer: -0.35, minimapTurnAhead: 0.40,
+    corridorDepth9: [0.78, 0.80, 0.82, 0.84, 0.86, 0.84, 0.80, 0.78, 0.74],
+    corridorRoad9: [0.0, 0.0, 0.08, 0.10, 0.0, 0.35, 0.52, 0.58, 0.45],
+    lane: { onSidewalkRisk: 0.0 },
+  }), 0.78, 0.84, 0.76, baseParams, 0.25, true, null);
+  assert.ok(actA.lx <= -0.05, `c06 f=1935 night overpass exit MUST steer left with GPS (<= -0.05, not +0.64!), got lx=${actA.lx}`);
+
+  // (b) E190 c06 f=2880 lit left concrete opposing nav=+0.21, far=+0.20
+  const actB = C.computeCorridorSteerAndThrottle(makeObs({
+    minimapGpsConf: 1.0, minimapNavSteer: 0.21, minimapNearSteer: 0.21, minimapFarSteer: 0.20, minimapTurnAhead: 0.22,
+    corridorDepth9: [0.76, 0.78, 0.82, 0.84, 0.86, 0.84, 0.82, 0.78, 0.76],
+    corridorRoad9: [0.47, 0.75, 0.84, 0.0, 0.0, 0.0, 0.22, 0.48, 0.40],
+    lane: { onSidewalkRisk: 0.0 },
+  }), 0.80, 0.84, 0.80, baseParams, 0.24, true, null);
+  assert.ok(actB.lx >= 0.05, `c06 f=2880 MUST steer right with GPS (>= 0.05, not -0.58!), got lx=${actB.lx}`);
+
+  // (c) Negative control: E145 c06 no-GPS yellow-curb drift STILL commits strong left curb return (<= -0.56)!
+  const actNoGps = C.computeCorridorSteerAndThrottle(makeObs({
+    minimapGpsConf: 0.0, minimapNavSteer: 0.0,
+    corridorDepth9: [0.75, 0.78, 0.80, 0.78, 0.76, 0.74, 0.70, 0.68, 0.65],
+    corridorRoad9: [0.75, 0.80, 0.72, 0.12, 0.02, 0.0, 0.0, 0.0, 0.0],
+    lane: { onSidewalkRisk: 0.0 },
+  }), 0.78, 0.76, 0.70, baseParams, 0.22, true, null);
+  assert.ok(actNoGps.lx <= -0.55, `no-GPS E145 c06 curb drift MUST still commit left return <= -0.55, got lx=${actNoGps.lx}`);
+});
+
+test("Pit Stop 190 (#1306 v163-pit190 — 2/2 Elevate `wGpsEv=0.82` in `evade_police_drive` When Lit Plaza Concrete Opposes Live GPS (`E190 c06 f=3140..3175`)): (a) `gps=1.0, nav=-0.25, far=-0.45, R[4]=0, right plaza concrete=0.68` steers LEFT (`lx <= -0.05`, NOT `+0.33` into plaza bushes!), (b) `gps=0` still steers toward open road!", () => {
+  // (a) E190 c06 f=3155: lit right bus-plaza concrete opposing left GPS
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  const rEv = hEv.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+    egoSpeed: 0.22, motion: 5.0, minimapDiff: 8.0, flowMagMean: 0.022,
+    minimapGpsConf: 1.0, minimapNavSteer: -0.25, minimapNearSteer: -0.25, minimapFarSteer: -0.45, minimapTurnAhead: 0.50,
+    upperHoodLCR: [0.78, 0.82, 0.76],
+    corridorDepth9: [0.78, 0.80, 0.84, 0.85, 0.86, 0.84, 0.80, 0.78, 0.74],
+    corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.24, 0.58, 0.68, 0.55],
+  }));
+  assert.equal(rEv.flags.lastMaskedInputs.length, 0);
+  assert.equal(rEv.action.tag, "pos:evade_police_drive");
+  assert.ok(rEv.action.lx <= -0.05, `evade_police_drive with live left GPS MUST NOT veer right into lit plaza concrete, got lx=${rEv.action.lx}`);
+
+  // (b) No-GPS evade still steers toward open asphalt on the right
+  const hNoGps = createHost({ matcher: () => 0.0 });
+  hNoGps.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  const rNoGps = hNoGps.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+    egoSpeed: 0.22, motion: 5.0, minimapDiff: 8.0, flowMagMean: 0.022,
+    minimapGpsConf: 0.0, minimapNavSteer: 0.0,
+    upperHoodLCR: [0.70, 0.78, 0.82],
+    corridorDepth9: [0.65, 0.68, 0.70, 0.74, 0.76, 0.80, 0.84, 0.84, 0.80],
+    corridorRoad9: [0.0, 0.0, 0.0, 0.0, 0.0, 0.24, 0.58, 0.68, 0.55],
+  }));
+  assert.equal(rNoGps.flags.lastMaskedInputs.length, 0);
+  assert.ok(rNoGps.action.lx >= 0.30, `no-GPS evade_police_drive must still steer toward open right asphalt, got lx=${rNoGps.action.lx}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

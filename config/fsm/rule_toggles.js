@@ -867,10 +867,13 @@
     const laneS5Pre = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
     const trafficS5Pre = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
     const hasVehProx9S5 = Boolean(trafficS5Pre && Array.isArray(trafficS5Pre.vehProx9) && trafficS5Pre.vehProx9.length === 9);
+    // v163-pit190 (#1306 E190 c06 f=1924..1936): A center double-yellow divider is NEVER at the far right edge
+    // (`yellowLineX > 0.45` is a right-hand painted yellow curb — NEVER penalize bins 0..7 or steer FURTHER right over it!).
     const yellowActivePre = Boolean(
       laneS5Pre &&
       (Number(laneS5Pre.yellowConf) || 0) >= 0.18 &&
-      laneS5Pre.yellowLineX !== undefined && laneS5Pre.yellowLineX !== null && Number.isFinite(Number(laneS5Pre.yellowLineX))
+      laneS5Pre.yellowLineX !== undefined && laneS5Pre.yellowLineX !== null && Number.isFinite(Number(laneS5Pre.yellowLineX)) &&
+      Number(laneS5Pre.yellowLineX) <= 0.45
     );
     const yellowXPre = yellowActivePre ? clamp(Number(laneS5Pre.yellowLineX), -1.0, 1.0) : -1.0;
     const intentionalLeftGpsTurnPre = Boolean(minimapConf >= 0.45 && xNav !== null && xNav <= -0.45);
@@ -957,6 +960,49 @@
       xStar = CORRIDOR_X[bestIdx];
     }
 
+    // v163-pit190 (#1306 E190 c06 f=1915..1950 & f=2850..2950 night overpass exit sidewalk mount cure!):
+    // When nighttime ego-SUV roof occludes `R[4] < 0.10` while streetlit sidewalk/plaza concrete on ONE side
+    // pulls `xStar` OPPOSITE to rock-solid live Dual-Band Mint-Cyan GPS (`minimapConf >= 0.70`, explicit
+    // `farSteer` opposing `xStar`, `bothSidesAsphalt || maxRoad <= 0.70`, GPS-side depth >= 0.60, no pole,
+    // clear front `uC >= 0.45`, low sidewalk risk), trust live GPS (`0.85`) over the opposing concrete!
+    // Strictly preserves Pit Stop 13b (`farSteer === null`, `rightRoadMax=0.85`, `!bothSidesAsphalt`) & E145 c06 (`gps=0`).
+    const destInMinimapPre = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
+    const laneCurbRef = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
+    const swRiskNightGps = laneCurbRef ? (Number(laneCurbRef.onSidewalkRisk) || 0.0) : 0.0;
+    const maxSideRoadNight = Math.max(leftRoadMax, rightRoadMax);
+    if (
+      hasRoad9 &&
+      !destInMinimapPre &&
+      !fovBlind90Active &&
+      !nightBlindCornerActive &&
+      !Boolean(obs.gpsUturnNeeded) &&
+      minimapConf >= 0.70 &&
+      R[4] < 0.10 &&
+      uC >= 0.45 &&
+      swRiskNightGps < 0.30 &&
+      Math.abs(xStar) >= 0.25 &&
+      farSteer !== null &&
+      (farSteer * xStar) < -0.05 &&
+      (bothSidesAsphalt || maxSideRoadNight <= 0.70)
+    ) {
+      const gpsGuideX = (xNav !== null)
+        ? clamp(0.40 * xNav + 0.60 * farSteer, -1.0, 1.0)
+        : farSteer;
+      let gpsSideDepthMax = 0.0;
+      let gpsSidePoleMax = 0.0;
+      for (let gj = 0; gj < 9; gj++) {
+        const onGpsSide = gpsGuideX < 0 ? (gj <= 2) : (gj >= 6);
+        if (!onGpsSide) continue;
+        if (D[gj] > gpsSideDepthMax) gpsSideDepthMax = D[gj];
+        if (hasPoleProx9 && Number.isFinite(Number(obs.poleProx9[gj])) && Number(obs.poleProx9[gj]) > gpsSidePoleMax) {
+          gpsSidePoleMax = Number(obs.poleProx9[gj]);
+        }
+      }
+      if (gpsSideDepthMax >= 0.60 && gpsSidePoleMax < 0.75) {
+        xStar = clamp(0.10 * xStar + 0.90 * gpsGuideX, -1.0, 1.0);
+      }
+    }
+
     let lx = clamp(xStar * corridorSteerGain, -maxSteer, maxSteer);
     // Pit Stop 55 (#708): Narrow bridge sidewalk chute — ensure decisive steering back onto wide adjacent asphalt!
     if (narrowSidewalkChute) {
@@ -971,15 +1017,27 @@
     // with open depth/hood on the asphalt side (and NOT fighting an intentional 90° GPS turn or garage homing):
     // commit smooth, authoritative curb-return steer (`|lx| >= 0.56..0.64`) so the vehicle climbs cleanly back
     // over the yellow curb into the asphalt lane instead of scraping at `-0.33` into palm trees!
-    const destInMinimapPre = Boolean(obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true);
-    const laneCurbRef = (obs.lane && typeof obs.lane === "object") ? obs.lane : null;
     const laneConfCurbRef = laneCurbRef ? (Number(laneCurbRef.laneConf) || 0.0) : 0.0;
     const rightLaneXCurbRef = (laneCurbRef && laneCurbRef.rightLaneX !== undefined && laneCurbRef.rightLaneX !== null && Number.isFinite(Number(laneCurbRef.rightLaneX)))
       ? clamp(Number(laneCurbRef.rightLaneX), -1.0, 1.0)
       : 0.0;
     const curbAsphaltSign = leftRoadMax > rightRoadMax ? -1.0 : 1.0;
     const asphaltSideAsym = Math.abs(leftRoadMax - rightRoadMax);
-    const gpsOpposesCurbReturn = Boolean(xNav !== null && Math.abs(xNav) >= 0.50 && (xNav * curbAsphaltSign) < 0);
+    // v163-pit190 (#1306 E190 c06 f=1915..1950 & f=2850..2950): When high-confidence Mint-Cyan GPS (`>=0.55`) is live,
+    // NEVER let `oneSidedCurbDriftRecovery` force a hard ±0.58..0.64 pull OPPOSITE to live GPS `xNav`/`farSteer`/`rawNav`
+    // (or right onto streetlit sidewalk concrete when `farSteer <= 0.05 && nearSteer <= 0.35`)! Preserves E145 c06 (`gps=0`).
+    const rawNavCurb = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+      ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+      : null;
+    const gpsOpposesCurbReturn = Boolean(
+      (xNav !== null && Math.abs(xNav) >= 0.50 && (xNav * curbAsphaltSign) < 0) ||
+      (minimapConf >= 0.55 && (
+        (xNav !== null && (xNav * curbAsphaltSign) <= -0.10) ||
+        (farSteer !== null && (farSteer * curbAsphaltSign) <= -0.18) ||
+        (rawNavCurb !== null && (rawNavCurb * curbAsphaltSign) <= -0.08) ||
+        (curbAsphaltSign > 0 && farSteer !== null && farSteer <= 0.05 && (nearSteer === null || nearSteer <= 0.35))
+      ))
+    );
     const oneSidedCurbDriftRecovery = Boolean(
       hasRoad9 &&
       !destInMinimapPre &&
@@ -1932,16 +1990,32 @@
         }
         r2 = Math.min(r2, mode === "evade" ? 0.52 : 0.38);
       } else {
-        if (yellowConf >= 0.18 && hasYellowX && yellowLineX > -0.10 && !intentionalLeftTurn && maxRightPole < 0.78) {
+        const farSteerS5 = (obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer)))
+          ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0)
+          : null;
+        const leftTurnAheadS5 = Boolean(minimapConf >= 0.55 && farSteerS5 !== null && farSteerS5 <= -0.25);
+        // v163-pit190 (#1306 E190 c06 f=1924..1940 & f=2880):
+        // 1) Require `yellowLineX <= 0.45` so a far-right painted yellow curb (`+0.67..+0.84`) NEVER forces
+        //    `keepRightMin = +0.460` right over the curb onto the sidewalk! Also yield on upcoming left turns (`far <= -0.25`).
+        // 2) Do NOT let `rightLaneX` blend OPPOSITE to high-confidence live GPS (`minimapConf >= 0.65`).
+        if (yellowConf >= 0.18 && hasYellowX && yellowLineX > -0.10 && yellowLineX <= 0.45 && !intentionalLeftTurn && !leftTurnAheadS5 && maxRightPole < 0.78) {
           const keepRightMin = clamp((yellowLineX + 0.24) * 0.85, 0.18, 0.46);
           if (lx < keepRightMin) lx = clamp(keepRightMin, -maxSteer, maxSteer);
         } else if (laneConf >= 0.45 && hasRightLaneX && uC >= 0.48 && (xNav === null || Math.abs(xNav) < 0.35)) {
-          const laneTarget = clamp(rightLaneX * 0.85, -0.45, 0.45);
-          // Pit Stop 146 (#1052 v126-pit146): Never dilute a stronger same-direction curb-recovery steer back toward 0!
-          const sameDirStronger = (lx * laneTarget > 0) && (Math.abs(lx) > Math.abs(laneTarget));
-          if (!sameDirStronger) {
-            const laneBlend = (laneConf >= 0.55 && Math.abs(rightLaneX) >= 0.42) ? 0.40 : 0.30;
-            lx = clamp((1.0 - laneBlend) * lx + laneBlend * laneTarget, -maxSteer, maxSteer);
+          const laneOpposesLiveGps = Boolean(
+            minimapConf >= 0.65 && (
+              (xNav !== null && (xNav * rightLaneX) <= -0.05) ||
+              (farSteerS5 !== null && (farSteerS5 * rightLaneX) <= -0.10)
+            )
+          );
+          if (!laneOpposesLiveGps) {
+            const laneTarget = clamp(rightLaneX * 0.85, -0.45, 0.45);
+            // Pit Stop 146 (#1052 v126-pit146): Never dilute a stronger same-direction curb-recovery steer back toward 0!
+            const sameDirStronger = (lx * laneTarget > 0) && (Math.abs(lx) > Math.abs(laneTarget));
+            if (!sameDirStronger) {
+              const laneBlend = (laneConf >= 0.55 && Math.abs(rightLaneX) >= 0.42) ? 0.40 : 0.30;
+              lx = clamp((1.0 - laneBlend) * lx + laneBlend * laneTarget, -maxSteer, maxSteer);
+            }
           }
         }
       }
