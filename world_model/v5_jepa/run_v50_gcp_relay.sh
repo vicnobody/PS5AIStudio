@@ -20,11 +20,14 @@ REMOTE_BASE_125K="${REMOTE_BASE_125K:-~/v3_work/v3_cache}"
 REMOTE_SHARD_232K="${REMOTE_SHARD_232K:-~/v40_train_workspace/shards}"
 GCS_V5_OUT="${GCS_V5_OUT:-gs://gta-agent-train-2026-bucket/v50_run1}"
 ARCH_PRESET="${ARCH_PRESET:-10m}"
-EPOCHS="${EPOCHS:-12}"
+EPOCHS="${EPOCHS:-10}"
 CLIP_LEN="${CLIP_LEN:-16}"
 STRIDE="${STRIDE:-12}"
 EXTRACT_BS="${EXTRACT_BS:-12}"
 DISTILL_BS="${DISTILL_BS:-48}"
+SAMPLES_PER_EPOCH="${SAMPLES_PER_EPOCH:-48000}"
+BLOCK_LEN="${BLOCK_LEN:-8}"
+VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:-2000}"
 AUTO_SHUTDOWN="${AUTO_SHUTDOWN:-1}"
 
 GCLOUD_BIN="$(command -v gcloud || true)"
@@ -128,7 +131,8 @@ case "$CMD" in
         --cache-dir \"\${V5_ABS}/jepa_cache/shard_232k\" \
         --depth-teacher-shards 0 \
         --out-dir \"\${V5_ABS}/out_v50\" \
-        --arch-preset \"$ARCH_PRESET\" --epochs \"$EPOCHS\" --batch-size \"$DISTILL_BS\" --workers 6 \
+        --arch-preset \"$ARCH_PRESET\" --epochs \"$EPOCHS\" --batch-size \"$DISTILL_BS\" \
+        --block-len \"$BLOCK_LEN\" --samples-per-epoch \"$SAMPLES_PER_EPOCH\" --val-max-samples \"$VAL_MAX_SAMPLES\" --workers 6 \
         2>&1 | tee -a \"\$LOG_FILE\"
       write_status \"benchmarking_v50_vs_v31_gate\" 0
       VAL50_MAN=\"\"

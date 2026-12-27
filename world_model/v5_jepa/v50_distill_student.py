@@ -44,7 +44,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 V5_DIR = os.path.dirname(os.path.abspath(__file__))
 if V5_DIR not in sys.path:
@@ -226,7 +226,6 @@ class V50JEPADistillDataset(Dataset):
 
         img_now_u8 = np.asarray(sv.meta.frames_mm[i], dtype=np.uint8)
         img_now = img_now_u8.transpose(2, 0, 1).astype(np.float32) / 255.0
-        img_144 = cv2.resize(img_now_u8, (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).transpose(2, 0, 1).astype(np.float32) / 255.0
 
         grid_gt = dequantize_grid_int8(np.asarray(sv.grid_i8[i]), np.asarray(sv.scale_f16[i]))
         glob_gt = np.asarray(sv.glob_f16[i], dtype=np.float32)
@@ -253,7 +252,6 @@ class V50JEPADistillDataset(Dataset):
         return {
             "img_now": torch.from_numpy(img_now),
             "img_prev": torch.from_numpy(img_prev),
-            "img_144": torch.from_numpy(img_144),
             "gt_depth": torch.from_numpy(gt_depth),
             "has_depth": torch.tensor([has_depth], dtype=torch.float32),
             "dt_prev": torch.tensor([float(np.clip(dt_val, 0.015, 2.0))], dtype=torch.float32),
@@ -266,6 +264,74 @@ class V50JEPADistillDataset(Dataset):
             "cam_pose": torch.from_numpy(sv.cam_pose[i].copy()),
             "has_cam": torch.tensor([1.0 if sv.has_cam else 0.0], dtype=torch.float32),
         }
+
+
+class BlockShuffledBatchSampler(Sampler[List[int]]):
+    """
+    Disk-friendly multi-episode block batch sampler for 158 GB RGB memmaps on GCP `pd-standard`:
+      - Partitions dataset into contiguous `block_len`-frame mini-blocks (same shard & episode).
+      - Shuffles ALL blocks randomly each epoch and mixes `batch_size // block_len` diverse blocks
+        per batch (`6` independent scenes x `8` frames = `48` -> rock-solid BN & VICReg variance!).
+      - Cuts random disk seeks by `8x` and halves RGB I/O via Linux page-cache reuse of `img_prev`!
+    """
+
+    def __init__(
+        self,
+        dataset: V50JEPADistillDataset,
+        batch_size: int = 48,
+        block_len: int = 8,
+        samples_per_epoch: int = 48000,
+    ):
+        self.batch_size = max(1, int(batch_size))
+        self.block_len = max(1, min(int(block_len), self.batch_size))
+        self.epoch = 1
+
+        blocks: List[List[int]] = []
+        cur: List[int] = []
+        prev_s, prev_ep, prev_fi = -1, -1, -10
+        for pos, (s_idx, fi) in enumerate(dataset.samples):
+            ep_v = int(dataset.shards[s_idx].meta.ep_id[fi])
+            if (
+                cur
+                and (
+                    len(cur) >= self.block_len
+                    or s_idx != prev_s
+                    or ep_v != prev_ep
+                    or fi - prev_fi > 4
+                )
+            ):
+                blocks.append(cur)
+                cur = []
+            cur.append(pos)
+            prev_s, prev_ep, prev_fi = s_idx, ep_v, fi
+        if cur:
+            blocks.append(cur)
+
+        self.blocks = blocks
+        self.n_total = len(dataset.samples)
+        target_n = min(self.n_total, int(samples_per_epoch)) if samples_per_epoch > 0 else self.n_total
+        self.num_batches = max(1, target_n // self.batch_size)
+
+    def set_epoch(self, ep: int) -> None:
+        self.epoch = int(ep)
+
+    def __len__(self) -> int:
+        return self.num_batches
+
+    def __iter__(self):
+        rng = np.random.default_rng(20261228 + self.epoch * 131)
+        order = rng.permutation(len(self.blocks)).tolist()
+        flat: List[int] = []
+        need = self.num_batches * self.batch_size
+        for bi in order:
+            flat.extend(self.blocks[bi])
+            if len(flat) >= need:
+                break
+        if len(flat) < need and self.n_total > 0:
+            extra = rng.choice(self.n_total, size=need - len(flat), replace=True).tolist()
+            flat.extend(extra)
+        for b0 in range(0, need, self.batch_size):
+            yield flat[b0 : b0 + self.batch_size]
 
 
 def _img_grad_l1(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -290,7 +356,11 @@ def compute_v50_distill_step(
     """
     img_now = batch["img_now"]
     img_prev = batch["img_prev"]
-    img_144 = batch["img_144"].float()
+    img_144 = (
+        batch["img_144"].float()
+        if "img_144" in batch
+        else F.interpolate(img_now.float(), size=(SEM_H, SEM_W), mode="area")
+    )
     dt_prev = batch["dt_prev"]
     prev_valid = batch["prev_valid"]
     gt_grid = batch["gt_jepa_grid"].float()
@@ -559,29 +629,29 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
         flush=True,
     )
 
+    batch_sampler = BlockShuffledBatchSampler(
+        ds_tr,
+        batch_size=args.batch_size,
+        block_len=int(getattr(args, "block_len", 8)),
+        samples_per_epoch=int(args.samples_per_epoch),
+    )
+
     for ep in range(start_ep, args.epochs + 1):
         t0 = time.time()
         ds_tr.evict_frames_from_page_cache()
-
-        # Optional per-epoch sample cap for fast controlled epochs
-        if args.samples_per_epoch > 0 and args.samples_per_epoch < len(ds_tr):
-            rng_ep = np.random.default_rng(20261227 + ep * 97)
-            sub_idx = rng_ep.choice(len(ds_tr), size=args.samples_per_epoch, replace=False).tolist()
-            ds_ep = torch.utils.data.Subset(ds_tr, sub_idx)
-        else:
-            ds_ep = ds_tr
+        batch_sampler.set_epoch(ep)
 
         dl_tr = DataLoader(
-            ds_ep,
-            batch_size=args.batch_size,
-            shuffle=True,
+            ds_tr,
+            batch_sampler=batch_sampler,
             num_workers=args.workers,
             pin_memory=(device.type == "cuda"),
-            drop_last=(len(ds_ep) >= args.batch_size),
+            prefetch_factor=(2 if args.workers > 0 else None),
         )
 
         model.train()
         tr_logs: List[Dict[str, float]] = []
+        t_loop = time.time()
         for step_i, batch in enumerate(dl_tr, start=1):
             b = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
             opt_student.zero_grad(set_to_none=True)
@@ -597,16 +667,19 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
             opt_debug.step()
             tr_logs.append(lg)
 
-            if step_i == 1 or step_i % 250 == 0 or step_i == len(dl_tr):
+            if step_i == 1 or step_i % 200 == 0 or step_i == len(dl_tr):
                 avg_s = float(np.mean([d["student_loss"] for d in tr_logs[-50:]]))
                 avg_gc = float(np.mean([d["grid_cos"] for d in tr_logs[-50:]]))
                 avg_gl = float(np.mean([d["glob_cos"] for d in tr_logs[-50:]]))
                 avg_ps = float(np.mean([d["debug_psnr"] for d in tr_logs[-50:]]))
                 dm_vals = [d["depth_mae"] for d in tr_logs[-50:] if math.isfinite(d.get("depth_mae", float("nan")))]
                 dm_str = f"{float(np.mean(dm_vals)):.4f}" if dm_vals else "N/A"
+                its = step_i / max(1e-3, time.time() - t_loop)
+                eta_m = max(0.0, (len(dl_tr) - step_i) / max(1e-4, its)) / 60.0
                 print(
                     f"  [V5.0 Ep {ep:02d}/{args.epochs}] step {step_i}/{len(dl_tr)} | "
-                    f"loss={avg_s:.3f} | grid_cos={avg_gc:.4f} glob_cos={avg_gl:.4f} | dbg_psnr={avg_ps:.2f} dB | sg_depth_mae={dm_str}",
+                    f"loss={avg_s:.3f} | grid_cos={avg_gc:.4f} glob_cos={avg_gl:.4f} | dbg_psnr={avg_ps:.2f} dB "
+                    f"| sg_depth_mae={dm_str} | {its:.2f} it/s | eta={eta_m:.1f}m",
                     flush=True,
                 )
 
@@ -622,8 +695,9 @@ def run_distill_training(args: argparse.Namespace) -> Dict[str, Any]:
                 _, _, lg, out = compute_v50_distill_step(model, b, amp_dtype=amp_dtype, device_type=device.type)
                 va_logs.append(lg)
                 if vi == 0:
+                    img_144_v = F.interpolate(b["img_now"].float(), size=(SEM_H, SEM_W), mode="area")
                     saved_preview = save_debug_visual_panel(
-                        preview_png, b["img_144"], out["debug_recon_rgb"], out["z_jepa"], max_rows=4
+                        preview_png, img_144_v, out["debug_recon_rgb"], out["z_jepa"], max_rows=4
                     )
 
         def _agg_logs(rows: List[Dict[str, float]]) -> Dict[str, Any]:
@@ -798,10 +872,11 @@ def main() -> None:
     ap.add_argument("--depth-teacher-shards", default="0", help="Comma-separated shard indices allowed to supervise stop-grad geo_neck depth (default: '0' = base_125k Teacher-L ONLY!)")
     ap.add_argument("--out-dir", default="world_model/v50_trained")
     ap.add_argument("--arch-preset", default=DEFAULT_V50_PRESET, choices=list(V50_ARCH_PRESETS.keys()))
-    ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--batch-size", type=int, default=48)
-    ap.add_argument("--samples-per-epoch", type=int, default=60000)
-    ap.add_argument("--val-max-samples", type=int, default=4000)
+    ap.add_argument("--block-len", type=int, default=8)
+    ap.add_argument("--samples-per-epoch", type=int, default=48000)
+    ap.add_argument("--val-max-samples", type=int, default=2000)
     ap.add_argument("--max-dt-step", type=int, default=4)
     ap.add_argument("--drop-aug-prob", type=float, default=0.15)
     ap.add_argument("--lr", type=float, default=4.0e-4)
