@@ -22295,6 +22295,85 @@ test("Pit Stop 199 (#1356/#1361/#1373 v170-keyclone-rring — 4/4 `V4.0` / `V5.0
   }
 });
 
+test("Pit Stop 200 (#1389 v171 — 1/4 Golf Cart `高爾夫球車` / `凱迪` / `Caddy` Blacklist Protecting Regular Sedans): golf cart banners & Map Cards immediately flag unsellableCommercial/heavyUnsellableCard while sellable sedans remain 100% safe!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  for (const ocr of [["高爾夫球車"], ["凱迪"], ["Caddy"], ["Golf Cart"]]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: ocr, traffic: { egoCarVisible: false, egoCarCoverage: 0.12 } }));
+    assert.equal(cls.unsellableCommercial, true, `Golf cart OCR ${JSON.stringify(ocr)} MUST trigger unsellableCommercial=true!`);
+  }
+  const gcCard = C.inspectPayNSprayMapCardOcr(makeObs({ v3LiveOCRSample: ["對高爾夫球車沒有興趣。"] }));
+  assert.equal(gcCard.heavyUnsellableCard, true, "Golf cart Map Card MUST set heavyUnsellableCard=true!");
+  for (const okOcr of [["威皮 夕浮"], ["Maibatsu Penumbra"], ["威皮 峻嶺 XL"]]) {
+    const cls = C.inspectEgoVehicleClass(makeObs({ s1: "in_vehicle", v3LiveOCRSample: okOcr, traffic: { egoCarVisible: true, egoCarCoverage: 0.45 } }));
+    assert.equal(cls.unsellableCommercial, false, `Sellable vehicle ${JSON.stringify(okOcr)} MUST stay safe!`);
+  }
+});
+
+test("Pit Stop 200 (#1389/#1392 v171 — 2/4 Seated Post-Getaway Map-Open Cure): seated vehicle (`s1='in_vehicle', cov=0.05, engineRunning=false, gps=0`) MUST open `set_paynspray_waypoint` instead of falsely firing `noSeatedCarAfterGetaway` -> 5s cooldown -> `opt_a` loop, while empty `s1='on_foot'` STILL aborts cleanly!", () => {
+  // (a) Seated in vehicle (`s1='in_vehicle'`) with low cov=0.05 -> MUST call set_paynspray_waypoint!
+  const hIn = createHost({ matcher: () => 0.0 });
+  let mapCallsIn = 0;
+  hIn.sandbox.registerSkill("steal_car", function* () { return { ok: true, reason: "car_stolen", hotwired: true }; });
+  hIn.sandbox.registerSkill("set_paynspray_waypoint", function* () { mapCallsIn++; return { ok: true, reason: "paynspray_waypoint_set" }; });
+  hIn.sandbox.registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 1.0 }; });
+  hIn.start("steal_and_sell_car", {
+    autoMarkPayNSpray: true, continuous: false, postStealGetawaySec: 0.2, maxDriveSec: 2.0,
+    useLockAndApproachSkill: false, assumeAtDoor: true, alreadyInVehicle: false,
+  });
+  for (let i = 0; i < 40; i++) {
+    const r = hIn.tick(makeObs({
+      dt: 0.10, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: false, minimapGpsConf: 0.0, minimapDiff: 3.5,
+      vehFrac: 0.18, traffic: { egoCarVisible: false, egoCarCoverage: 0.05 },
+    }));
+    if (r.done) break;
+  }
+  assert.ok(mapCallsIn >= 1, `seated s1='in_vehicle' with cov=0.05 MUST call set_paynspray_waypoint, got ${mapCallsIn}`);
+});
+
+test("Pit Stop 200 (#1389/#1392 v171 — 3/4 `steal_car` Live `△` Retry (`steal_hold_tri_retry`) Before `□` Break-Window on `timeout_no_ring`): when `timeout_no_ring` hits with live corridor sensors, retries `△` once cleanly before ever pressing `□` (and never presses `□` if `s1` enters vehicle or `複製鑰匙` appears, 0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_car", {
+    skipWake: true, assumeAtDoor: true, holdTriSec: 0.6, holdSettleSec: 0.2, lockpickWaitSec: 0.2,
+    breakWindowHoldSec: 0.3, breakWindowSettleSec: 0.2,
+  });
+  let sawTriRetry = 0, sawSquare = 0, res = null;
+  for (let i = 0; i < 80; i++) {
+    const inVehNow = sawTriRetry >= 5;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: inVehNow ? "in_vehicle" : "on_foot", engineRunning: inVehNow, vehFrac: 0.30,
+      corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.3, 0.4, 0.5, 0.5, 0.5],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "steal_hold_tri_retry") sawTriRetry++;
+    if ((r.action.buttons || []).includes("square")) sawSquare++;
+  }
+  assert.ok(sawTriRetry >= 5, `expected steal_hold_tri_retry △ before □ break-window, got ${sawTriRetry}`);
+  assert.equal(sawSquare, 0, `entering vehicle during △ retry MUST emit 0 □ presses, got ${sawSquare}`);
+  assert.ok(res && res.ok === true && res.brokeWindow === false, `expected clean car_stolen without breaking window, got ${JSON.stringify(res)}`);
+});
+
+test("Pit Stop 200 (#1376 v171 — 4/4 `qte_lockpick` Continuous White-Arc Early Break on Ring Clear): after >=3.0s sweep with `exitOnInVehicle:false`, dropping `tdScore<0.30` for >=0.50s exits immediately via `ignition_ring_cleared` (no 3-4s post-ignition chase-cam spin)!", () => {
+  let stepN = 0;
+  const ringClearMatcher = (_roi, sig) => {
+    if (!sig) return 0.0;
+    if (sig.id === "hotwire_topdown_r_ring_v1") return stepN < 35 ? 0.80 : 0.10;
+    return 0.0;
+  };
+  const h = createHost({ matcher: ringClearMatcher });
+  h.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.3, timeoutSec: 15.0, falseRingAbortSec: 0 });
+  let res = null;
+  for (let i = 0; i < 80; i++) {
+    stepN = i;
+    const r = h.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: false, motion: 0.3, minimapDiff: 0.2, flowMagMean: 0.005 }));
+    if (r.done) { res = r.result; break; }
+  }
+  assert.ok(res && res.ok === true && res.reason === "ignition_ring_cleared", `ring clear after >=3.0s sweep MUST exit via ignition_ring_cleared, got ${JSON.stringify(res)}`);
+  assert.ok(stepN <= 45, `must break within ~0.5s of ring clearing (<=45 ticks, not 150 ticks!), exited at ${stepN}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

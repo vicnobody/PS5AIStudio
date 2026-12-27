@@ -648,6 +648,7 @@
       // 3) 進入轉圈迴圈（粗轉 <=22°/tick → 變亮/泛紅減速微調 → 紅峰立刻鎖定角度按住）
       // 物理防呆：真正的 (R) 勾鎖畫面鏡頭鎖死（obs.motion 低）；若無鎖環卻誤觸，推 rx/ry 會讓 3D 鏡頭狂轉（motion >= 6.5），0.45s 立刻熔斷！
       let camSpinSec = 0;
+      let sweepRingGoneSec = 0;
       let accRx = 0;
       let accRy = 0;
       const spinAbortSec = Number(o.falseRingAbortSec);
@@ -660,6 +661,19 @@
         const curRingState = readRingState(lp);
         const doorScore = curRingState.doorScore;
         const redScore = readRedScore(curRingState.tdScore);
+
+        // v171 (#1376 polish): Early break out of continuous white-arc `(R)` sweep once the ring genuinely clears
+        // (`tdScore < 0.30 && doorScore < weakScore` for >= 0.50s after >= 3.0s elapsed) so we avoid 3-4s post-ignition chase-cam spin!
+        if (isIgnitionContext && !exitOnInVehicle && sawRing && elapsed >= 3.0) {
+          if (curRingState.tdScore < 0.30 && doorScore < lp.weakScore) {
+            sweepRingGoneSec += safeDt(ctx.obs);
+            if ((sweepRingGoneSec + 1e-6) >= 0.50) {
+              return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (angle * 180 / Math.PI) % 360 };
+            }
+          } else {
+            sweepRingGoneSec = 0;
+          }
+        }
 
         // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度
         // v170-keyclone-rring (#1372 E199 c07 f=1565..1935 warm brick / white-arc `(R)` ring cure!):

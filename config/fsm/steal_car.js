@@ -567,6 +567,7 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_wake_cam" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vWk1 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vWk1) return vWk1;
         updateSeatedDebounce(ctx.obs, dt);
@@ -578,6 +579,7 @@
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_wake_cam_wait" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vWk2 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vWk2) return vWk2;
         updateSeatedDebounce(ctx.obs, dt);
@@ -908,6 +910,60 @@
         hotwired: false,
         hotwire: null,
       };
+    }
+    // v171 (#1389/#1392): Before falling into `□ steal_break_window` on `timeout_no_ring` in live play,
+    // retry `△` (`steal_hold_tri_retry` 1.35s + 0.55s settle) ONCE so slightly offset approaches or late-appearing
+    // `複製鑰匙` / `(R)` lockpick prompts cleanly open via `△` instead of immediately smashing glass with `□`!
+    if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+    if (
+      !checkSeatedNow(ctx.obs) &&
+      !sawKeyClonePrompt &&
+      !skipLockpickForBreakWindow &&
+      hasLiveCorridor &&
+      closeDoorProximityConfirmed &&
+      o.retryTriBeforeBreak !== false &&
+      lockpickRes &&
+      lockpickRes.reason === "timeout_no_ring" &&
+      ctx.obs &&
+      ctx.obs.s1 !== "menu" &&
+      ctx.obs.s1 !== "in_combat"
+    ) {
+      let rtTri = 0;
+      const rtTriCap = Math.min(1.35, Math.max(0.05, Number(o.holdTriSec) || 1.35));
+      while (rtTri < rtTriCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry" };
+        const dtr1 = stepDt(ctx.obs);
+        rtTri += dtr1;
+        if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+        const vRt1 = updateBoardCommercialGuard(ctx.obs, dtr1);
+        if (vRt1) return vRt1;
+        updateSeatedDebounce(ctx.obs, dtr1);
+      }
+      let rtSet = 0;
+      const rtSetCap = Math.min(0.55, Math.max(0.05, Number(o.holdSettleSec) || 0.55));
+      while (rtSet < rtSetCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_retry_settle" };
+        const dtr2 = stepDt(ctx.obs);
+        rtSet += dtr2;
+        if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+        const vRt2 = updateBoardCommercialGuard(ctx.obs, dtr2);
+        if (vRt2) return vRt2;
+        updateSeatedDebounce(ctx.obs, dtr2);
+      }
+      if (!checkSeatedNow(ctx.obs) && !sawKeyClonePrompt && toggles.doorLockpickQTE) {
+        const lpSigRt = globalThis.LOCKPICK_RING_SIG || null;
+        const lpScRt = (lpSigRt && Array.isArray(lpSigRt.roi) && ctx.cv && typeof ctx.cv.match === "function")
+          ? (Number(ctx.cv.match(lpSigRt.roi, lpSigRt)) || 0.0) : 0.0;
+        if (lpScRt >= 0.58 || matchTopdownHotwireSig(ctx) >= 0.58) {
+          lockpickRes = yield* ctx.call("qte_lockpick", Object.assign(
+            { waitRingTimeoutSec: 1.0 },
+            o.lockpick || {}
+          ));
+          if (lockpickRes && lockpickRes.ok && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
+          }
+        }
+      }
     }
     // v170-keyclone-rring (#1369/#1372/#1373): Hard `□` break-window veto whenever `複製鑰匙` / `鑰匙複製器`
     // was seen at any point during wake/hold/lockpick! Retry `△` (`pos:steal_key_clone_tri`) instead of smashing glass!

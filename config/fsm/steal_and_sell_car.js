@@ -4843,9 +4843,16 @@
         const preMapCov = hasPreMapCov ? Number(preMapTr.egoCarCoverage) : 1.0;
         const hasPreMapVf = Boolean(ctx.obs && ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)));
         const preMapVf = hasPreMapVf ? Number(ctx.obs.vehFrac) : 1.0;
+        const preMapMm = (ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)))
+          ? Number(ctx.obs.minimapDiff)
+          : 0;
+        const confirmedDrivingVehPreMap = Boolean(
+          globalThis.__FSM_VEHICLE_EVER_MOVED__ === true
+        );
         const uncorroboratedInVehBlip = Boolean(
           !stoleThisCycle &&
           !causalVehicleLatched &&
+          !confirmedDrivingVehPreMap &&
           ctx.obs &&
           ctx.obs.s1 === "in_vehicle" &&
           !preMapEgoVis &&
@@ -4855,9 +4862,15 @@
             (ctx.obs.engineRunning !== true && ((hasPreMapVf && preMapVf < 0.25) || (hasPreMapCov && preMapCov < 0.15)))
           )
         );
+        // v171 (#1389/#1392): NEVER abort a genuinely seated car (`s1 === "in_vehicle" && vf >= 0.12` or already moving/driven)
+        // on `noSeatedCarAfterGetaway`! Only trigger when `s1 !== "in_vehicle" || vf < 0.12` AND not driving (`mm < 4.5`) so
+        // open-top / low-coverage vehicles (`cov < 0.15`) NEVER skip `set_paynspray_waypoint` into a 5s cooldown loop!
         const noSeatedCarAfterGetaway = Boolean(
           stoleThisCycle &&
           ctx.obs &&
+          (ctx.obs.s1 !== "in_vehicle" || (hasPreMapVf && preMapVf < 0.12)) &&
+          !confirmedDrivingVehPreMap &&
+          preMapMm < 4.5 &&
           ctx.obs.engineRunning !== true &&
           (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
           !preMapEgoVis &&
