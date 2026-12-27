@@ -13,6 +13,7 @@ First-Principles / Zero-Cheating Rules:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import io
 import json
@@ -190,6 +191,7 @@ class MinimapOdometer:
         self.last_edge_corr: Optional[float] = None
         self.last_banner_event: Optional[str] = None
         self.last_banner_ts: float = 0.0
+        self.last_jpeg_bytes: Optional[bytes] = None
         self.last_sample_ts: float = 0.0
         self.sample_count: int = 0
 
@@ -198,6 +200,7 @@ class MinimapOdometer:
         self._prev_grad = None
         self.last_banner_event = None
         self.last_banner_ts = 0.0
+        self.last_jpeg_bytes = None
 
     @classmethod
     def detect_busted_wasted_banner(cls, img: Any) -> Optional[str]:
@@ -313,6 +316,7 @@ class MinimapOdometer:
     def feed_jpeg(self, jpeg_bytes: bytes, now_ts: Optional[float] = None) -> Optional[float]:
         if not jpeg_bytes:
             return None
+        self.last_jpeg_bytes = jpeg_bytes
         try:
             from PIL import Image
             img = Image.open(io.BytesIO(jpeg_bytes))
@@ -390,6 +394,120 @@ class MinimapOdometer:
         return self.feed_jpeg(raw, now_ts=time.monotonic())
 
 
+class HudCompassDistOcr:
+    """Zero-overhead-on-:8766 Apple Vision ROI OCR for top-center HUD compass distance (`0.40 英里`, `154 英尺`).
+
+    Compiles `v3_hud_dist_ocr.swift` once into `.cache/libv3_hud_dist_ocr.dylib` and calls
+    `ps5_vision_ocr_roi` in-process via `ctypes` on the exact JPEG bytes already fetched every 2.0s
+    by `MinimapOdometer` (~40-50ms GPU/ANE every 2s ONLY when in_vehicle && gpsDetected -> 0% :8766 overhead).
+    """
+
+    COMPASS_ROI = (0.18, 0.05, 0.85, 0.17)  # (x0, y0, x1, y1) covering full top compass sweep
+
+    def __init__(self) -> None:
+        self._lib: Any = None
+        self._fn: Any = None
+        self._ready: bool = False
+        self._init_attempted: bool = False
+        self.last_lines: List[str] = []
+        self.last_ms: float = 0.0
+
+    def _ensure_loaded(self) -> bool:
+        if self._init_attempted:
+            return self._ready
+        self._init_attempted = True
+        src_path = SCRIPT_DIR / "v3_hud_dist_ocr.swift"
+        cache_dir = SCRIPT_DIR / ".cache"
+        dylib_path = cache_dir / "libv3_hud_dist_ocr.dylib"
+        if not src_path.exists():
+            return False
+        try:
+            need_build = (not dylib_path.exists()) or (src_path.stat().st_mtime > dylib_path.stat().st_mtime)
+            if need_build:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                tmp_dylib = cache_dir / f"libv3_hud_dist_ocr.{os.getpid()}.dylib"
+                res = subprocess.run(
+                    [
+                        "swiftc",
+                        "-O",
+                        "-emit-library",
+                        str(src_path),
+                        "-o",
+                        str(tmp_dylib),
+                        "-framework", "Foundation",
+                        "-framework", "CoreGraphics",
+                        "-framework", "ImageIO",
+                        "-framework", "Vision",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if res.returncode != 0 or not tmp_dylib.exists():
+                    if tmp_dylib.exists():
+                        tmp_dylib.unlink(missing_ok=True)
+                    return False
+                os.replace(tmp_dylib, dylib_path)
+            lib = ctypes.CDLL(str(dylib_path))
+            fn = lib.ps5_vision_ocr_roi
+            fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            fn.restype = ctypes.c_int
+            self._lib = lib
+            self._fn = fn
+            self._ready = True
+            return True
+        except Exception:
+            self._ready = False
+            return False
+
+    def read_roi_lines(
+        self,
+        image_bytes: bytes,
+        roi: Tuple[float, float, float, float] = COMPASS_ROI,
+        accurate: bool = True,
+    ) -> List[str]:
+        if not image_bytes or len(image_bytes) < 64 or not self._ensure_loaded():
+            return []
+        t0 = time.perf_counter()
+        buf = ctypes.create_string_buffer(4096)
+        try:
+            n = self._fn(
+                image_bytes,
+                len(image_bytes),
+                float(roi[0]),
+                float(roi[1]),
+                float(roi[2]),
+                float(roi[3]),
+                1 if accurate else 0,
+                buf,
+                4096,
+            )
+        except Exception:
+            return []
+        self.last_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if n <= 0:
+            self.last_lines = []
+            return []
+        txt = buf.value.decode("utf-8", errors="replace")
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        self.last_lines = lines
+        return lines
+
+    def read_distance_km(self, image_bytes: bytes) -> Tuple[Optional[float], List[str]]:
+        lines = self.read_roi_lines(image_bytes, roi=self.COMPASS_ROI, accurate=True)
+        return _parse_hud_distance_km(lines), lines
+
+
 def _norm_ocr_digits(text: str) -> str:
     out: List[str] = []
     for ch in str(text or ""):
@@ -413,8 +531,8 @@ def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
         if not line or any(tok in line for tok in price_tokens):
             continue
         low = line.lower()
-        # Miles: 0.68 英里 / 1.12 mi / 0,72 英里
-        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:英里|miles?|mi\b)", low)
+        # Miles: 0.68 英里 / 0.40-英里 / 1.12 mi / 0,72 英里
+        m = re.search(r"(\d+(?:[.,]\d+)?)[\s\-_·•~]*(?:英里|miles?|mi\b)", low)
         if m:
             try:
                 val = float(m.group(1).replace(",", "."))
@@ -423,8 +541,8 @@ def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
                     return round(km, 4)
             except Exception:
                 pass
-        # Kilometers: 1.25 公里 / 1.2 km
-        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:公里|km\b)", low)
+        # Kilometers: 1.25 公里 / 1.2-km
+        m = re.search(r"(\d+(?:[.,]\d+)?)[\s\-_·•~]*(?:公里|km\b)", low)
         if m:
             try:
                 km = float(m.group(1).replace(",", "."))
@@ -432,8 +550,8 @@ def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
                     return round(km, 4)
             except Exception:
                 pass
-        # Feet: 154 英尺 / 1,250 ft
-        m = re.search(r"(\d[\d,]*)\s*(?:英尺|英呎|呎|feet|ft\b)", low)
+        # Feet: 154 英尺 / 154-英尺 / 1,250 ft
+        m = re.search(r"(\d[\d,]*)[\s\-_·•~]*(?:英尺|英呎|呎|feet|ft\b)", low)
         if m:
             try:
                 ft = float(m.group(1).replace(",", ""))
@@ -443,7 +561,7 @@ def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
             except Exception:
                 pass
         # Meters: 320 公尺 / 320 米 / 320 m (avoid mi/min)
-        m = re.search(r"(\d[\d,]*)\s*(?:公尺|米|m(?![a-z]))", low)
+        m = re.search(r"(\d[\d,]*)[\s\-_·•~]*(?:公尺|米|m(?![a-z]))", low)
         if m:
             try:
                 meters = float(m.group(1).replace(",", ""))
@@ -830,6 +948,7 @@ class EpochScoreEngine:
         dt_sec: float = 1.0,
         minimap_diff: Optional[float] = None,
         banner_event: Optional[str] = None,
+        hud_dist_km: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Process one 1 Hz telemetry tick and return the instantaneous sample dict."""
         dt = _clamp(dt_sec, 0.2, 5.0)
@@ -919,6 +1038,8 @@ class EpochScoreEngine:
         ocr_sample = " ".join(ocr_lines).lower()
         ocr_compact = re.sub(r"\s+", "", ocr_sample)
         ocr_dist_km = _parse_hud_distance_km(ocr_lines)
+        if ocr_dist_km is None and hud_dist_km is not None and math.isfinite(float(hud_dist_km)) and float(hud_dist_km) > 0.0:
+            ocr_dist_km = round(float(hud_dist_km), 4)
         hud_cash_now = _parse_hud_cash_usd(ocr_lines)
         payout_toast_hit, payout_toast_usd = _parse_payout_toast_usd(ocr_lines)
         sell_modal_now = _detect_sell_confirm_modal(ocr_lines)
@@ -2887,8 +3008,12 @@ def run_live_epoch(args: argparse.Namespace) -> int:
     last_tick = t_start
     last_milestone_count = 0
     odometer = MinimapOdometer()
+    compass_ocr = HudCompassDistOcr()
+    compass_ocr._ensure_loaded()
     last_odom_poll_t = -999.0
     latest_minimap_diff: Optional[float] = None
+    latest_hud_dist_km: Optional[float] = None
+    latest_hud_dist_ts: float = -999.0
     disconn_cont_sec = 0.0
     last_reconn_monotonic = -999.0
     k2_halted_cont_sec = 0.0
@@ -2992,9 +3117,21 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                 k2_halted_cont_sec = 0.0
 
             # Sample traffic-immune bottom-left minimap odometer every 2.0s from :8766/api/frame.jpg
+            # + Reuse the EXACT same JPEG bytes for top-center HUD compass distance OCR when in_vehicle && gpsDetected!
+            has_gps_conf_now = ("minimapGpsConf" in v3_data) and (v3_data.get("minimapGpsConf") is not None)
+            gps_active_now = (
+                (_safe_float(v3_data.get("minimapGpsConf"), 0.0) >= 0.35)
+                if has_gps_conf_now
+                else bool(v3_data.get("gpsDetected") or v3_data.get("hasGpsAux"))
+            )
+            s1_now_low = str(v3_data.get("s1State") or "").lower()
+            s1_act_low = [str(x).lower() for x in (v3_data.get("s1ActiveStates") or [])]
+            in_veh_now = (s1_now_low == "in_vehicle") or ("is_in_vehicle" in s1_act_low)
             if v3_data.get("connected") is False or v3_data.get("ok") is False:
                 odometer.reset()
                 latest_minimap_diff = None
+                latest_hud_dist_km = None
+                latest_hud_dist_ts = -999.0
             elif (now - last_odom_poll_t) >= 2.0:
                 last_odom_poll_t = now
                 polled_diff = odometer.poll_url(f"{base_url}/api/frame.jpg", timeout=1.0)
@@ -3004,6 +3141,17 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                     latest_minimap_diff = odometer.last_diff
                 else:
                     latest_minimap_diff = None
+                # Scoreboard V2 HUD Compass Distance OCR (0% :8766 overhead — runs only when driving with active GPS!)
+                if gps_active_now and in_veh_now and odometer.last_jpeg_bytes:
+                    live_ocr_lines = [str(x) for x in (v3_data.get("v3LiveOCRSample") or [])]
+                    if _parse_hud_distance_km(live_ocr_lines) is None:
+                        d_km_ocr, _ = compass_ocr.read_distance_km(odometer.last_jpeg_bytes)
+                        if d_km_ocr is not None:
+                            latest_hud_dist_km = d_km_ocr
+                            latest_hud_dist_ts = now
+
+            if (not gps_active_now) or ((now - latest_hud_dist_ts) > 6.5):
+                latest_hud_dist_km = None
 
             latest_banner_event = (
                 odometer.last_banner_event
@@ -3016,6 +3164,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                 dt_sec=1.0 if engine._tick_count == 0 else dt,
                 minimap_diff=latest_minimap_diff,
                 banner_event=latest_banner_event,
+                hud_dist_km=latest_hud_dist_km,
             )
             _atomic_write_json(LIVE_JSON_PATH, engine.to_live_payload())
 
@@ -4082,6 +4231,46 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
                     dist_hits += 1
         assert modal_hits >= 50 and dist_hits >= 20, f"Real E149 c04 replay expected >=50 modal & >=20 dist hits: modal={modal_hits}, dist={dist_hits}"
 
+    # Scoreboard V2 Audit #23: Offline-Runner HUD Compass Distance OCR (`HudCompassDistOcr` -> 0% :8766 cruise OCR overhead!)
+    assert abs((_parse_hud_distance_km(["0.40-英里"]) or 0.0) - 0.6437) < 0.001, "Hyphen-noise '0.40-英里' must parse to 0.6437 km"
+    compass_test = HudCompassDistOcr()
+    real_e158_p = Path("/tmp/e158_live_end.jpg")
+    if real_e158_p.exists():
+        d_e158, ln_e158 = compass_test.read_distance_km(real_e158_p.read_bytes())
+        assert d_e158 is not None and abs(d_e158 - 0.6437) < 0.02, f"Real E158 frame must read 0.40 mi (~0.644 km), got {d_e158} ({ln_e158})"
+    for ref_p_str, exp_km in (
+        ("/tmp/e145_day_sunlit_720p.png", 0.6920),
+        ("/tmp/e143_night_dark_720p.png", 0.7242),
+    ):
+        rp = Path(ref_p_str)
+        if rp.exists():
+            d_ref, ln_ref = compass_test.read_distance_km(rp.read_bytes())
+            assert d_ref is not None and abs(d_ref - exp_km) < 0.02, f"{rp.name} expected ~{exp_km} km, got {d_ref} ({ln_ref})"
+    neg_p = Path("/tmp/e110_check_42s.jpg")
+    if neg_p.exists():
+        d_neg, ln_neg = compass_test.read_distance_km(neg_p.read_bytes())
+        assert d_neg is None, f"Non-GPS frame {neg_p.name} must return None (0% FP), got {d_neg} ({ln_neg})"
+
+    # Simulate E158 highway approach (`0.64 mi -> 0.11 mi = 0.853 km`) with EMPTY `v3LiveOCRSample=[]` fed via `hud_dist_km`!
+    eng_hud = EpochScoreEngine(epoch_id=160, duration_sec=60, started_at_iso="2026-12-27T11:30:00+08:00")
+    for idx_h, mi_val in enumerate([0.64, 0.58, 0.52, 0.46, 0.40, 0.34, 0.28, 0.22, 0.16, 0.11]):
+        eng_hud.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 3.4, "egoSpeed": 0.56, "gpsDetected": True, "minimapGpsConf": 0.90, "v3LiveOCRSample": []},
+            {"ok": True, "active": True, "stepCount": (idx_h + 1) * 60, "activeCallStack": ["main_loop", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive", "lastAction": {"lx": 0.04, "r2": 0.68}},
+            dt_sec=1.0,
+            minimap_diff=5.2,
+            hud_dist_km=round(mi_val * 1.60934, 4),
+        )
+    assert abs(eng_hud.dist_closed_km - 0.853) < 0.01, f"E158 hud_dist_km replay must close ~0.853 km with empty v3LiveOCRSample, got {eng_hud.dist_closed_km}"
+    # Confirm stealToSellDistKm captured 0.64 mi = 1.03 km (>= 1.0 km full tier!) when sold!
+    eng_hud.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.0, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["給點顏色噴漆店 已元交您 $2,950"]},
+        {"ok": True, "active": True, "stepCount": 700, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:post_sell_foot"},
+        dt_sec=1.0,
+        minimap_diff=1.5,
+    )
+    assert eng_hud.sells_over_1km == 1 and eng_hud.sell_events[0]["stealToSellDistKm"] >= 1.02, f"Expected >=1km sell from hud_dist_km initial 0.64mi: {eng_hud.sell_events}"
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -4100,7 +4289,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (22/22 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (23/23 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
