@@ -1078,14 +1078,23 @@
       const C_dp = globalThis.__FSM_DRIVING_CORE__;
       return Boolean(C_dp && typeof C_dp.isOnFootDoorPromptVisible === "function" && C_dp.isOnFootDoorPromptVisible(curO));
     };
-    const seatedCrossModalOk = Boolean(
-      c.allowSeatedCrossModal === true &&
-      ctx.obs &&
-      !isDoorPromptOnFootWp(ctx.obs) &&
-      ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
-      (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
-      (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
-    );
+    const isSeatedCrossModalWp = function (curO) {
+      if (c.allowSeatedCrossModal !== true || !curO || isDoorPromptOnFootWp(curO)) return false;
+      const wpEgoVis = Boolean(curO.traffic && curO.traffic.egoCarVisible === true);
+      const wpCov = (curO.traffic && Number.isFinite(Number(curO.traffic.egoCarCoverage)))
+        ? Number(curO.traffic.egoCarCoverage) : 0;
+      const wpMm = (curO.minimapDiff !== undefined && curO.minimapDiff !== null && Number.isFinite(Number(curO.minimapDiff)))
+        ? Number(curO.minimapDiff) : 0;
+      if (wpEgoVis && wpCov >= 0.35 && (curO.vehFrac === undefined || Number(curO.vehFrac) >= 0.08)) return true;
+      // v186 (#1575 E216 c12 Giant White Coach Bus): after causal r2 drive confirmation (`__FSM_VEHICLE_EVER_MOVED__`),
+      // allow `s1 === "on_foot"` giant buses/trucks (`cov >= 0.20` even on 1f `egoCarVisible` flicker, or `mm >= 2.5`) to open Map Card for instant "沒有興趣" reject!
+      const hasWpCov = Boolean(curO.traffic && curO.traffic.egoCarCoverage !== undefined && curO.traffic.egoCarCoverage !== null && Number.isFinite(Number(curO.traffic.egoCarCoverage)));
+      return Boolean(
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ === true &&
+        ((hasWpCov ? wpCov >= 0.20 : wpEgoVis) || wpMm >= 2.5)
+      );
+    };
+    const seatedCrossModalOk = isSeatedCrossModalWp(ctx.obs);
     const startedInVehicleWp = Boolean(
       ctx.obs && (ctx.obs.s1 === "in_vehicle" || seatedCrossModalOk)
     );
@@ -1137,14 +1146,7 @@
       }
       // v149-pit176 (#1201/#1202 E176 c05 f=2443->2444!): Re-verify seated/water state AFTER pre_map_speed_brake!
       // If `s1` already dropped back to `"on_foot"` or `"in_water"` during braking, abort immediately WITHOUT pressing `options`!
-      const seatedCrossModalPostPb = Boolean(
-        c.allowSeatedCrossModal === true &&
-        ctx.obs &&
-        !isDoorPromptOnFootWp(ctx.obs) &&
-        ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
-        (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
-        (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
-      );
+      const seatedCrossModalPostPb = isSeatedCrossModalWp(ctx.obs);
       if (!c.allowOnFoot && !seatedCrossModalPostPb && ctx.obs && ctx.obs.s1 === "on_foot") {
         return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: pb };
       }
@@ -2414,7 +2416,36 @@
   }
 
   function* steal_and_sell_car(ctx, cfg) {
-    const stepDt = makeMissionDtTracker();
+    const rawStepDt = makeMissionDtTracker();
+    // v186 (#1575 E216 c17 f=262..296 `AIR_STL` cure): Track a 3.0s post-`loading` respawn grace timer so
+    // brief `< 1.0s` respawn-blur `s1 === "in_vehicle"` flickers (no GPS/driving confirmation) NEVER abort
+    // `runCombatEscapeSprint` or open an on-foot Pause Map (`$ 無載具可出售`)!
+    let postLoadingGraceLeftSec = 0;
+    let postLoadingInVehStreakSec = 0;
+    function updatePostLoadingGrace(obsPl, dtPl) {
+      if (!obsPl) return;
+      const d = (dtPl !== undefined && Number.isFinite(dtPl) && dtPl >= 0) ? dtPl : 0;
+      if (obsPl.s1 === "loading") {
+        postLoadingGraceLeftSec = 3.0;
+        postLoadingInVehStreakSec = 0;
+        return;
+      }
+      if (postLoadingGraceLeftSec > 0) {
+        postLoadingGraceLeftSec = Math.max(0, postLoadingGraceLeftSec - d);
+        if (obsPl.s1 === "in_vehicle") {
+          postLoadingInVehStreakSec += d;
+        } else {
+          postLoadingInVehStreakSec = 0;
+        }
+      } else {
+        postLoadingInVehStreakSec = 0;
+      }
+    }
+    const stepDt = function (obsDt) {
+      const d = rawStepDt(obsDt);
+      updatePostLoadingGrace(obsDt, d);
+      return d;
+    };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const globalShadow =
       typeof globalThis.isGlobalShadowMode === "function"
@@ -2682,13 +2713,23 @@
       return false;
     }
 
+    function isPostLoadingRespawnInVehFlicker(obsPl) {
+      if (!obsPl || obsPl.s1 !== "in_vehicle") return false;
+      if (postLoadingGraceLeftSec <= 0) return false;
+      if (causalVehicleLatched || globalThis.__FSM_VEHICLE_EVER_MOVED__ === true) return false;
+      if (hasCredibleVehicleGps(obsPl)) return false;
+      if (obsPl.engineRunning === true && postLoadingInVehStreakSec >= 0.8) return false;
+      return postLoadingInVehStreakSec < 1.0;
+    }
+
     function* runCombatEscapeSprint() {
       let burstSec = 0;
+      updatePostLoadingGrace(ctx.obs, 0);
       while (
         combatVetoLeftSec > 0 &&
         burstSec < 14.0 &&
         ctx.obs &&
-        ctx.obs.s1 !== "in_vehicle" &&
+        (ctx.obs.s1 !== "in_vehicle" || isPostLoadingRespawnInVehFlicker(ctx.obs)) &&
         ctx.obs.s1 !== "menu" &&
         ctx.obs.s1 !== "map" &&
         ctx.obs.s1 !== "in_water"
@@ -2736,6 +2777,7 @@
 
     while (true) {
       summary.cycles++;
+      updatePostLoadingGrace(ctx.obs, 0);
       let cycleYielded = false;
       let cycleMissedSteal = false;
       let shopOverlayFromDrive = false;
@@ -3069,9 +3111,10 @@
           }
         }
 
-        // Pit Stop 120 (#978 v113-pit120 E120 c04): On-foot melee/attack (`s1 === "in_combat"`) ->
-        // veto `steal_hold_tri` / `lockpick` for 8s and sprint away (`pos:combat_escape_sprint`, `ly: -1.0`, `cross`)!
-        if (!globalShadow && ctx.obs && (isOnFootCombatAttack(ctx.obs) || (combatVetoLeftSec > 0 && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water"))) {
+        // Pit Stop 120 (#978 v113-pit120 E120 c04) + v186 (#1575 E216 c17 post-loading respawn blur):
+        // On-foot melee/attack (`s1 === "in_combat"`) -> veto `steal_hold_tri` / `lockpick` for 8s and sprint away
+        // (`pos:combat_escape_sprint`, `ly: -1.0`, `cross`), ignoring `< 1.0s` post-`loading` `in_vehicle` flickers!
+        if (!globalShadow && ctx.obs && (isOnFootCombatAttack(ctx.obs) || (combatVetoLeftSec > 0 && (ctx.obs.s1 !== "in_vehicle" || isPostLoadingRespawnInVehFlicker(ctx.obs)) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water"))) {
           if (isOnFootCombatAttack(ctx.obs)) {
             combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
             causalVehicleLatched = false;
@@ -3091,6 +3134,13 @@
         let bailedOutOwnOrNonSedanThisDriveCycle = false;
         if (hasCredibleVehicleGps(ctx.obs)) {
           causalVehicleLatched = true;
+        }
+        const postLoadingVehFlickerTop = isPostLoadingRespawnInVehFlicker(ctx.obs);
+        if (!globalShadow && postLoadingVehFlickerTop) {
+          cycleYielded = true;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:post_loading_respawn_settle" };
+          stepDt(ctx.obs);
+          continue;
         }
         const indoorVehFlickerTop = !causalVehicleLatched && isUncorroboratedIndoorInVehFlicker(ctx.obs);
         if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop) {
@@ -5113,6 +5163,9 @@
           summary.steal &&
           (summary.steal.hotwired || summary.steal.seatedByDriveProbe || summary.hotwireCount > 0)
         );
+        if (stoleThisCycle && summary.steal && summary.steal.seatedByDriveProbe === true) {
+          globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+        }
         const liveOvGetaway = getLiveMissionParams();
         const effGetawayCfgSec = (liveOvGetaway && liveOvGetaway.postStealGetawaySec !== undefined && Number.isFinite(Number(liveOvGetaway.postStealGetawaySec)))
           ? Number(liveOvGetaway.postStealGetawaySec)
@@ -5141,6 +5194,7 @@
           const getawayR2 = Math.min(Math.max(Number(o.postStealGetawayR2) || 0.65, 0.2), 1.0);
           let gt = 0;
           let getawayHighMmSec = 0;
+          let getawayBusRollSec = 0;
           while (gt < getawayCap && ctx.obs.s1 !== "menu" && (ctx.obs.s1 === "in_vehicle" || hotwiredThisCycle || gt < 1.8)) {
             if (isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
@@ -5208,6 +5262,16 @@
             } else if (!gSeated || (gHasMm && gMm < 4.0)) {
               getawayHighMmSec = 0;
             }
+            // v186 (#1575 E216 c12 Giant White Coach Bus): during r2-only `pos:steal_getaway`, sustained
+            // `minimapDiff >= 4.0` + `motion >= 3.0 || rfd >= 1.5` for >= 0.65s causally proves driving!
+            if (gHasMm && gMm >= 4.0 && (gMot >= 3.0 || gRfd >= 1.5)) {
+              getawayBusRollSec += gdt;
+              if ((getawayBusRollSec + 1e-6) >= 0.65) {
+                globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+              }
+            } else if (gHasMm && gMm < 2.0) {
+              getawayBusRollSec = 0;
+            }
           }
         }
 
@@ -5244,15 +5308,6 @@
         // hatchback immediately locks Pay 'n' Spray GPS!
         const C_pm = globalThis.__FSM_DRIVING_CORE__;
         const doorPromptPreMap = Boolean(C_pm && typeof C_pm.isOnFootDoorPromptVisible === "function" && C_pm.isOnFootDoorPromptVisible(ctx.obs));
-        const stolenCrossModalPreMap = Boolean(
-          stoleThisCycle &&
-          ctx.obs &&
-          !doorPromptPreMap &&
-          ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" &&
-          ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
-          (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
-          (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
-        );
         // v168-pit196 (#1344 E196 c03 f=2588 & c05 f=852 on-foot Pause-Map -> `$ 無載具可出售` cure!):
         // 1) Raise `uncorroboratedInVehBlip` when `!engineRunning && !egoCarVisible && gps < 0.25` to `vf < 0.25 || cov < 0.15`
         //    (blocking 3-frame parked-car pass flickers like `c03 f=2588` `vf=0.141, cov=0` while preserving real seated cars!).
@@ -5270,17 +5325,31 @@
         const confirmedDrivingVehPreMap = Boolean(
           globalThis.__FSM_VEHICLE_EVER_MOVED__ === true
         );
-        const uncorroboratedInVehBlip = Boolean(
-          !stoleThisCycle &&
-          !causalVehicleLatched &&
-          !confirmedDrivingVehPreMap &&
+        // v186 (#1575 E216 c12 Giant White Coach Tour Bus): also allow `stolenCrossModalPreMap` when
+        // `stoleThisCycle && !doorPromptPreMap && confirmedDrivingVehPreMap && ((hasPreMapCov ? preMapCov >= 0.20 : preMapEgoVis) || preMapMm >= 2.5)`
+        // so `s1="on_foot"` giant buses/box-trucks (`cov=0.239..0.328, vf=0.029..0.036, mmd=3.24`) ALWAYS run Map-Card audit for instant "沒有興趣" reject!
+        const stolenCrossModalPreMap = Boolean(
+          stoleThisCycle &&
           ctx.obs &&
-          ctx.obs.s1 === "in_vehicle" &&
-          !preMapEgoVis &&
-          (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
-          (
-            (hasPreMapVf && preMapVf < 0.12) ||
-            (ctx.obs.engineRunning !== true && ((hasPreMapVf && preMapVf < 0.25) || (hasPreMapCov && preMapCov < 0.15)))
+          !doorPromptPreMap &&
+          ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && (
+            (preMapEgoVis && preMapCov >= 0.35 && (!hasPreMapVf || preMapVf >= 0.08)) ||
+            (confirmedDrivingVehPreMap && ((hasPreMapCov ? preMapCov >= 0.20 : preMapEgoVis) || preMapMm >= 2.5))
+          )
+        );
+        const uncorroboratedInVehBlip = Boolean(
+          isPostLoadingRespawnInVehFlicker(ctx.obs) || (
+            !stoleThisCycle &&
+            !causalVehicleLatched &&
+            !confirmedDrivingVehPreMap &&
+            ctx.obs &&
+            ctx.obs.s1 === "in_vehicle" &&
+            !preMapEgoVis &&
+            (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
+            (
+              (hasPreMapVf && preMapVf < 0.12) ||
+              (ctx.obs.engineRunning !== true && ((hasPreMapVf && preMapVf < 0.25) || (hasPreMapCov && preMapCov < 0.15)))
+            )
           )
         );
         // v171 (#1389/#1392): NEVER abort a genuinely seated car (`s1 === "in_vehicle" && vf >= 0.12` or already moving/driven)

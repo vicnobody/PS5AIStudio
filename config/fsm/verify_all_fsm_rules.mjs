@@ -22498,7 +22498,7 @@ test("Pit Stop 201 (#1404/#1405 v172-atlas-polarity-cure — 1/3 Polarity-Flip R
 
 test("Pit Stop 201 (#1404/#1405 v172-atlas-polarity-cure — 2/3 On-Foot Gameplay Guard Before Stage 2 & Stage 3): E201 c01 street pixels (`closeDrawerSc=0.72` while `s1='on_foot', mot=18, mm=6.5`) MUST NOT skip Stage 1 or mash `dpad_down` in gameplay, and mid-Stage-2/3 exit to gameplay immediately aborts `aborted_outside_map_in_gameplay` with 0 gameplay `dpad_down`s!", () => {
   // (a) Entering atlas while s1='on_foot', mot=18, mm=6.5 with false closeDrawerSc=0.72 -> MUST press options (or fail Stage 1), NEVER rail_nav!
-  const falseDrawerMatcher = (_roi, sig) => (sig && String(sig.id || "").indexOf("close_drawer") >= 0) ? 0.72 : 0.0;
+  const falseDrawerMatcher = (_roi, sig) => (sig && String(sig.id || "").indexOf("close_menu") >= 0) ? 0.72 : 0.0;
   const hFoot = createHost({ matcher: falseDrawerMatcher, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
   hFoot.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 8.0 });
   let resFoot = null;
@@ -24560,6 +24560,154 @@ test("Pit Stop 216 (v185-promenade-breakout-and-dest-debounce — 2/2 Sustained 
   }
   assert.equal(earlyHoming, 0, `50Hz frames < 0.40s (i<19) must NOT prematurely fire final_garage_homing, got ${earlyHoming}`);
   assert.ok(sustainedHoming >= 18, `once sustained >= 0.40s (20f at 50Hz), genuine bay MUST enter pos:final_garage_homing, got ${sustainedHoming}`);
+});
+
+test("Pit Stop 217 (v186-map-entry-bus-audit-and-respawn-cure — 1/3 Stationary Newly-Stolen Vehicle Atlas Entry Guard on E216 c04/c10): (a) stationary s1='in_vehicle' (mmd=0.3, egoSpeed=0.0, zero Map OCR) with false closeDrawerSc=0.72 classifies as gameplay & presses options (pos:menu_atlas_open_pause, 0 menu_atlas_back_to_rail!), (b) mid-atlas return to moving in_vehicle aborts aborted_outside_map_in_gameplay, (c) genuine s1='map' or Map-OCR '設定目的地' STILL classifies map_expanded_list!", () => {
+  const falseDrawerMatcher = (_roi, sig) => (sig && String(sig.id || "").indexOf("close_menu") >= 0) ? 0.72 : 0.0;
+  const h = createHost({ matcher: falseDrawerMatcher, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+
+  // (a) Stationary Patriot Beer Van (`c04 f=3874`) / Pißwasser Truck (`c10 f=1923`): ZERO Map OCR -> gameplay -> presses options!
+  const visParked = h.sandbox.identifyVisibleMenuState({
+    obs: makeObs({ s1: "in_vehicle", minimapDiff: 0.30, egoSpeed: 0.0, motion: 0.35, v3LiveOCRSample: ["NEVER", "REFUSE", "A PATRIOT"] }),
+    cv: { match: falseDrawerMatcher },
+  });
+  assert.equal(visParked.screen, "gameplay", `stationary 3D in_vehicle with 0 Map OCR MUST classify gameplay, got ${visParked.screen}`);
+
+  h.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 3.0 });
+  let openPauseTicks = 0;
+  let backToRailTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({ dt: 0.10, s1: "in_vehicle", minimapDiff: 0.30, egoSpeed: 0.0, motion: 0.35, v3LiveOCRSample: ["WASSER"] }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:menu_atlas_open_pause") openPauseTicks++;
+    if (r.action.tag === "pos:menu_atlas_back_to_rail") backToRailTicks++;
+  }
+  assert.ok(openPauseTicks >= 1, `stationary newly-stolen vehicle MUST press options (pos:menu_atlas_open_pause), got ${openPauseTicks}`);
+  assert.equal(backToRailTicks, 0, `stationary newly-stolen vehicle MUST emit 0 menu_atlas_back_to_rail, got ${backToRailTicks}`);
+
+  // (b) Mid-Stage-2 return to moving in_vehicle gameplay aborts immediately via aborted_outside_map_in_gameplay!
+  const hVehExit = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hVehExit.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.10, maxTotalSec: 8.0 });
+  let vehExitRes = null;
+  for (let i = 0; i < 40; i++) {
+    const inVehNow = i >= 2;
+    const r = hVehExit.tick(makeObs({
+      dt: 0.10, s1: inVehNow ? "in_vehicle" : "map",
+      minimapDiff: inVehNow ? 3.5 : 0.0, motion: inVehNow ? 4.0 : 0.0,
+      v3LiveOCRSample: inVehNow ? [] : ["重新置"],
+    }));
+    if (r.done) { vehExitRes = r.result; break; }
+  }
+  assert.ok(vehExitRes && vehExitRes.reason === "aborted_outside_map_in_gameplay", `expected aborted_outside_map_in_gameplay on moving in_vehicle, got ${JSON.stringify(vehExitRes)}`);
+
+  // (c) Positive control: genuine s1='map' AND s1='in_vehicle' WITH Map HUD OCR '設定目的地' STILL classify map_expanded_list!
+  const visMap = h.sandbox.identifyVisibleMenuState({
+    obs: makeObs({ s1: "map", minimapDiff: 0.0, v3LiveOCRSample: [] }),
+    cv: { match: falseDrawerMatcher },
+  });
+  assert.equal(visMap.screen, "map_expanded_list");
+  const visMapOcr = h.sandbox.identifyVisibleMenuState({
+    obs: makeObs({ s1: "in_vehicle", minimapDiff: 0.0, v3LiveOCRSample: ["設定目的地", "給點顏色噴漆店"] }),
+    cv: { match: falseDrawerMatcher },
+  });
+  assert.equal(visMapOcr.screen, "map_expanded_list");
+});
+
+test("Pit Stop 217 (v186-map-entry-bus-audit-and-respawn-cure — 2/3 Giant Coach Bus s1='on_foot' Post-Getaway Map-Card Audit on E216 c12): (a) freshly stolen giant bus (stoleThisCycle + seatedByDriveProbe/rolling getaway -> s1='on_foot', egoCarVisible=true, cov=0.29, vf=0.036, mmd=3.5) enters set_paynspray_waypoint for Map-Card audit instead of driving 2.5m unsellable bus, (b) bystander on foot without steal/driving proof STILL refuses Map open!", () => {
+  // (a) Giant Coach Bus (`c12 f=1939..2085`) -> enters set_paynspray_waypoint & emits pos:menu_atlas_open_pause!
+  const hBus = createHost({ matcher: () => 0.0 });
+  hBus.sandbox.registerSkill("steal_car", function* () {
+    return { ok: true, reason: "seated_by_drive_probe", seatedByDriveProbe: true, hotwired: true };
+  });
+  hBus.start("steal_and_sell_car", {
+    continuous: false, assumeAtDoor: true, autoMarkPayNSpray: true,
+    useMenuVisualAtlas: true, disableSurvivalReflex: true, postStealGetawaySec: 1.0,
+  });
+  let busMapOpen = 0;
+  for (let i = 0; i < 45; i++) {
+    const r = hBus.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false,
+      minimapDiff: i < 12 ? 5.5 : 3.5, egoSpeed: 0.16, motion: 8.0, rawFrameDiff: 4.0,
+      minimapGpsConf: 0.0, vehFrac: 0.036, qteCls: 0,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.294 },
+      upperHoodLCR: [0.80, 0.80, 0.80],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if ((r.action.tag === "pos:menu_atlas_open_pause" || r.action.tag === "pos:set_paynspray_waypoint") && (r.action.buttons || []).includes("options")) { busMapOpen++; break; }
+  }
+  assert.ok(busMapOpen >= 1, `freshly stolen giant bus (s1='on_foot', cov=0.294, vf=0.036) MUST enter Map-Card audit, got ${busMapOpen}`);
+
+  // (b) Bystander on foot next to bus (`!stoleThisCycle`, `__FSM_VEHICLE_EVER_MOVED__=false`) STILL refuses set_paynspray_waypoint!
+  const hFoot = createHost({ matcher: () => 0.0 });
+  hFoot.start("set_paynspray_waypoint", { allowSeatedCrossModal: true, useMenuVisualAtlas: true });
+  const rFoot = hFoot.tick(makeObs({
+    dt: 0.10, s1: "on_foot", engineRunning: false, minimapDiff: 0.5, vehFrac: 0.036,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.294 },
+  }));
+  assert.equal(rFoot.done, true);
+  assert.equal(rFoot.result.reason, "skipped_on_foot_not_in_vehicle");
+});
+
+test("Pit Stop 217 (v186-map-entry-bus-audit-and-respawn-cure — 3/3 Post-Loading 3.0s Respawn-Blur s1='in_vehicle' Flicker Guard on E216 c17 AIR_STL): (a) combat_escape_sprint across loading -> 0.24s on_foot -> 0.42s respawn-blur s1='in_vehicle' (gps=0, egoV=true, cov=0.42, vf=0.25) -> on_foot stays in pos:combat_escape_sprint with 0 menu_atlas_open_pause, (b) non-combat post-loading 0.40s flicker ALSO skips Pause Map while genuine sustained >=1.0s seated vehicle STILL enters driving/Map!", () => {
+  // (a) Active combat_escape_sprint across BUSTED loading -> 0.42s respawn blur s1='in_vehicle' -> 0 Map opens!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", {
+    continuous: true, useLockAndApproachSkill: true,
+    autoMarkPayNSpray: true, useMenuVisualAtlas: true, disableSurvivalReflex: true,
+  });
+  let combatTicks = 0;
+  let mapOpenTicks = 0;
+  for (let i = 0; i < 65; i++) {
+    let s1 = "on_foot";
+    if (i < 2) s1 = "in_combat";
+    else if (i < 12) s1 = "loading";
+    else if (i < 24) s1 = "on_foot";
+    else if (i < 45) s1 = "in_vehicle"; // 21f * 0.02s = 0.42s respawn-blur flicker!
+    else s1 = "on_foot";
+    const r = h.tick(makeObs({
+      dt: 0.02, s1, engineRunning: false,
+      minimapDiff: s1 === "loading" ? 0.0 : 15.0, motion: 6.0, egoSpeed: 0.12, minimapGpsConf: 0.0,
+      vehFrac: s1 === "in_vehicle" ? 0.25 : 0.04,
+      traffic: s1 === "in_vehicle" ? { egoCarVisible: true, egoCarCoverage: 0.42 } : { egoCarVisible: false, egoCarCoverage: 0.0 },
+      upperHoodLCR: [0.85, 0.85, 0.85],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:combat_escape_sprint") combatTicks++;
+    if ((r.action.tag === "pos:menu_atlas_open_pause" || r.action.tag === "pos:set_paynspray_waypoint") && (r.action.buttons || []).includes("options")) mapOpenTicks++;
+  }
+  assert.equal(mapOpenTicks, 0, `post-loading 0.42s respawn-blur s1='in_vehicle' MUST emit 0 menu_atlas_open_pause, got ${mapOpenTicks}`);
+  assert.ok(combatTicks >= 60, `combat_escape_sprint must stay unbroken across 0.42s respawn blur, got ${combatTicks}`);
+
+  // (b) Non-combat post-loading settles for first 0.8s (`pos:post_loading_respawn_settle`, 0 premature options), then genuine sustained seated vehicle opens Map cleanly!
+  const hReal = createHost({ matcher: () => 0.0 });
+  hReal.start("steal_and_sell_car", {
+    continuous: true, autoMarkPayNSpray: true, useMenuVisualAtlas: true, disableSurvivalReflex: true,
+  });
+  let earlyMapOpen = 0;
+  let settleTicks = 0;
+  let sawRealMap = false;
+  for (let i = 0; i < 40; i++) {
+    const isLoad = i < 3;
+    const r = hReal.tick(makeObs({
+      dt: 0.10, s1: isLoad ? "loading" : "in_vehicle", engineRunning: !isLoad,
+      minimapDiff: isLoad ? 0.0 : 2.0, egoSpeed: 0.10, motion: 2.0, minimapGpsConf: 0.0,
+      vehFrac: isLoad ? 0.0 : 0.35,
+      traffic: isLoad ? { egoCarVisible: false, egoCarCoverage: 0 } : { egoCarVisible: true, egoCarCoverage: 0.55 },
+      upperHoodLCR: [0.85, 0.85, 0.85],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:post_loading_respawn_settle") settleTicks++;
+    const isMapOpt = (r.action.tag === "pos:menu_atlas_open_pause" || r.action.tag === "pos:set_paynspray_waypoint") && (r.action.buttons || []).includes("options");
+    if (i < 9 && isMapOpt) earlyMapOpen++;
+    if (i >= 9 && isMapOpt) { sawRealMap = true; break; }
+  }
+  assert.equal(earlyMapOpen, 0, `first 0.6s after loading must NOT prematurely open Map, got ${earlyMapOpen}`);
+  assert.ok(settleTicks >= 6, `must emit neutral pos:post_loading_respawn_settle while confirming seated vehicle, got ${settleTicks}`);
+  assert.equal(sawRealMap, true, "genuine sustained >=0.8s seated vehicle after loading MUST still open Map!");
 });
 
 // ---------------------------------------------------------------------------

@@ -461,16 +461,19 @@
       ? Number(ctx.obs.egoSpeed)
       : 0;
     const isMovingOnFoot3d = (s1 === "on_foot" || s1 === "in_water" || s1 === "in_combat") && obsMotAtlas >= 2.0;
-    // v136-pit161 (#1122 E161 c03 f=88 sunset false pause logo): A rolling 3D vehicle (mmd>=1.5 or egoSpeed>=0.12)
-    // CANNOT already be in Pause Menu — ALWAYS press `options` first instead of skipping to `dpad_up`!
+    // v136-pit161 (#1122 E161 c03 f=88 sunset false pause logo) + v186 (#1575 E216 c04/c10 stationary stolen trucks):
+    // A rolling 3D vehicle (mmd>=1.5 or egoSpeed>=0.12) CANNOT already be in Pause Menu, AND any 3D gameplay state
+    // (`in_vehicle` / `on_foot` / `in_water`) with ZERO Map HUD/Card OCR (`!hasMapHudOrCardOcr`) MUST NEVER be
+    // classified as `map_expanded_list` or `map_collapsed_rail` even when stationary (`mmd < 1.5`) — ALWAYS press
+    // `options` (`pos:menu_atlas_open_pause`) first instead of skipping to `dpad_left` (`menu_atlas_back_to_rail`)!
     const isMovingInVeh3d = s1 === "in_vehicle" && (obsMmAtlas >= 1.5 || obsEgoAtlas >= 0.12);
     if (hasPauseGameForbidden) {
       screen = "pause_game_submenu";
       screenTitleZh = "暫停選單 → 遊戲 (含禁區儲存遊戲防護)";
-    } else if (isExpandedDrawer && !isMovingOnFoot3d && !isMovingInVeh3d && !(is3dGameplayS1 && obsMmAtlas >= 1.5 && !hasMapHudOrCardOcr)) {
+    } else if (isExpandedDrawer && !isMovingOnFoot3d && !isMovingInVeh3d && !(is3dGameplayS1 && !hasMapHudOrCardOcr)) {
       screen = "map_expanded_list";
       screenTitleZh = "全螢幕地圖 → 分類展開清單";
-    } else if (isMapVisual && !isMovingOnFoot3d && !isMovingInVeh3d && !(is3dGameplayS1 && obsMmAtlas >= 1.5 && !hasMapHudOrCardOcr)) {
+    } else if (isMapVisual && !isMovingOnFoot3d && !isMovingInVeh3d && !(is3dGameplayS1 && !hasMapHudOrCardOcr)) {
       screen = "map_collapsed_rail";
       screenTitleZh = "全螢幕地圖 → 左側分類圖示列";
     } else if (s1 === "menu" || (!isMovingOnFoot3d && !isMovingInVeh3d && (hasViLogo || pausePromptSc >= 0.66 || (pauseHi.valid && !is3dGameplayS1)))) {
@@ -754,7 +757,7 @@
       if (visG && visG.screen === "gameplay") return true;
       const mmG = (obsG && obsG.minimapDiff !== undefined && Number.isFinite(Number(obsG.minimapDiff))) ? Number(obsG.minimapDiff) : 0;
       const motG = (obsG && obsG.motion !== undefined && Number.isFinite(Number(obsG.motion))) ? Number(obsG.motion) : 0;
-      if ((s1G === "on_foot" || s1G === "in_water" || s1G === "in_combat") && (motG >= 2.0 || mmG >= 1.5)) return true;
+      if ((s1G === "on_foot" || s1G === "in_vehicle" || s1G === "in_water" || s1G === "in_combat") && (motG >= 2.0 || mmG >= 1.5)) return true;
       return false;
     }
 
