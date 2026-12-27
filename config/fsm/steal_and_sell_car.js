@@ -3528,7 +3528,7 @@
                   const plWR = mgPlRaw ? (Number(mgPlRaw.waterRight) || 0) : 0;
                   const plLB = (mgPlRaw && Number.isFinite(Number(mgPlRaw.landBearing))) ? Number(mgPlRaw.landBearing) : 0;
                   const plSeawallGuard = Boolean(plConf >= 0.25 && (plWA >= 0.15 || (plWL + plWR) >= 0.70));
-                  let pBtns = ["cross"];
+                  let pBtns = ((ptEsc % 0.36) < 0.18) ? ["cross"] : [];
                   if (geoPl && geoPl.cliffActive) {
                     pLx = geoPl.cliffLx;
                     pRx = geoPl.cliffRx;
@@ -3546,6 +3546,7 @@
                     pLx = 0.85 * openP;
                     pRx = 0.42 * openP;
                     pLy = 0.55;
+                    pBtns = [];
                   }
                   yield {
                     lx: Number(pLx.toFixed(3)),
@@ -3647,6 +3648,8 @@
                 if (stealRes && stealRes.ok) {
                   causalVehicleLatched = true;
                   globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 0;
+                  globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
+                  globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
                 }
                 break;
               }
@@ -3755,14 +3758,28 @@
                     summary.lastCarSpotReason = null;
                     summary.lastNearDoorReason = null;
                   }
-                  // Pit Stop 40 (#640 Fix B — c02..c05 jammed plaza car loop):
-                  // When walkaway fires >= 2 times without a successful drive, escalate road-seeking sprint from 5.0s -> 10.0s
-                  // (`ly = -1.0`, `cross`, strictly toward `maxRoad9`) so Jason leaves the jammed plaza car 25m behind!
+                  // Pit Stop 40 (#640 Fix B — c02..c05 jammed plaza car loop) + v142-pit167 (#1152 E167 c06/c07 concrete loading-alley wall vault!):
+                  // 1) Pulse `cross` (`0.18s` press / `0.18s` release) instead of 100% solid hold so GTA gets real sprint + button rising edges.
+                  // 2) When facing a waist-high concrete wall (`uC < 0.42 && D[4] >= 0.45`) OR stalled (`flw < 0.018` / `mot < 1.5` >= 0.85s)
+                  //    with sunlit road visible beyond (`maxR >= 0.25 || roadFrac >= 0.15`) and NOT near water, execute a crisp K6-clean
+                  //    rising-edge `cross` vault (`pos:phantom_escape_vault_cross`, Iron Law #4: `cross` ONLY, NEVER `square`!) instead of
+                  //    backing away (`ly = +0.55`) in circles for 46s! Tall 3m walls (`D[4] < 0.45`) still back out cleanly!
                   const escalatedWalkaway = failedWalkawayCount >= 2;
                   const walkawayDurSec = escalatedWalkaway ? 10.0 : 5.0;
                   let wa = 0;
+                  let alleyVaultAttempts = 0;
+                  let alleyVaultCooldownSec = 0;
+                  let alleyLowFlowSec = 0;
+                  let alleyVaultActive = false;
+                  let alleyVaultClock = 0;
+                  let alleyVaultLx = 0;
+                  let alleyVaultRx = 0;
                   while (wa < walkawayDurSec && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
+                    const dtWaProbe = (ctx.obs && Number(ctx.obs.dt) > 0 && Number(ctx.obs.dt) < 0.5) ? Number(ctx.obs.dt) : (1 / 30);
+                    if (alleyVaultCooldownSec > 0) {
+                      alleyVaultCooldownSec = Math.max(0, alleyVaultCooldownSec - dtWaProbe);
+                    }
                     // Pit Stop 21 + Pit Stop 30 (#585) + Pit Stop 40 (#640):
                     // 5.0s (or escalated 10.0s) K6-clean corridor sprint (`cross`) steering strictly toward maxRoadScore!
                     const d9w = Array.isArray(ctx.obs && ctx.obs.corridorDepth9) && ctx.obs.corridorDepth9.length >= 9
@@ -3777,14 +3794,17 @@
                     let sprintLx = 0.75 * walkSign;
                     let sprintRx = 0.45 * walkSign;
                     let sprintLy = escalatedWalkaway ? -1.0 : -0.95;
+                    let maxR = 0;
+                    let bestRoadBi = 4;
+                    let bestRoadVal = -1;
                     if (d9w) {
                       let bestSc = -1;
                       let bestBi = 4;
-                      let maxR = 0;
                       for (let bi = 0; bi < 9; bi++) {
                         const dVal = Number(d9w[bi]) || 0;
                         const rVal = r9w ? (Number(r9w[bi]) || 0) : 0;
                         if (rVal > maxR) maxR = rVal;
+                        if (rVal > bestRoadVal) { bestRoadVal = rVal; bestRoadBi = bi; }
                         // Pit Stop 25 + 30: Road-first escape (`3.0*R + 0.5*D` when `D >= 0.30`; strict road priority on phantom escape)
                         const sc = dVal >= 0.30
                           ? ((isPhantomWallOrCart ? 4.0 : 3.0) * rVal + 0.5 * dVal)
@@ -3793,39 +3813,100 @@
                       }
                       sprintLx = Math.max(-0.85, Math.min(0.85, (bestBi - 4) * 0.22));
                       sprintRx = Math.max(-0.45, Math.min(0.45, sprintLx * 0.50));
-                      // Stage-5.2 Minimap Water Cliff Shield (#762) + Pit Stop 123 (#989 v116-pit123):
-                      // NEVER sprint (`cross`) or run forward (`ly < 0`) off seawalls during phantom/walkaway escape!
-                      const C_geoWa = globalThis.__FSM_DRIVING_CORE__;
-                      const geoWa = (C_geoWa && typeof C_geoWa.readMinimapGeoShield === "function") ? C_geoWa.readMinimapGeoShield(ctx.obs) : null;
-                      var waBtns = ["cross"];
-                      if (geoWa && (geoWa.cliffActive || (Math.max(geoWa.waterLeft, geoWa.waterRight) >= 0.70 && geoWa.waterAhead >= 0.15))) {
-                        sprintLx = geoWa.cliffLx;
-                        sprintRx = geoWa.cliffRx;
-                        sprintLy = Math.max(0.0, geoWa.cliffLy);
-                        waBtns = [];
-                      } else if (geoWa && (geoWa.waterAhead >= 0.15 || (geoWa.waterLeft + geoWa.waterRight) >= 0.70)) {
-                        sprintLx = geoWa.safeSign * 0.80;
-                        sprintRx = geoWa.safeSign * 0.40;
-                        sprintLy = geoWa.waterAhead >= 0.15 ? 0.0 : -0.35;
-                        waBtns = [];
-                      } else if (isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
-                        const openDir = Number(hoodW[2]) >= Number(hoodW[0]) ? 1.0 : -1.0;
-                        sprintLx = 0.85 * openDir;
-                        sprintRx = 0.45 * openDir;
-                        sprintLy = 0.55;
-                      } else if (isPhantomWallOrCart && maxR < 0.10 && Math.abs(sprintLx) < 0.35) {
-                        sprintRx = 0.45 * walkSign;
+                    }
+                    // Stage-5.2 Minimap Water Cliff Shield (#762) + Pit Stop 123 (#989 v116-pit123):
+                    // NEVER sprint (`cross`), vault, or run forward (`ly < 0`) off seawalls during phantom/walkaway escape!
+                    const C_geoWa = globalThis.__FSM_DRIVING_CORE__;
+                    const geoWa = (C_geoWa && typeof C_geoWa.readMinimapGeoShield === "function") ? C_geoWa.readMinimapGeoShield(ctx.obs) : null;
+                    const nearWaterWa = Boolean(
+                      (geoWa && (geoWa.cliffActive || geoWa.waterAhead >= 0.15 || (geoWa.waterLeft + geoWa.waterRight) >= 0.70)) ||
+                      (Number(ctx.obs && ctx.obs.waterFrac) || 0) >= 0.15
+                    );
+                    if (nearWaterWa) {
+                      alleyVaultActive = false;
+                      alleyLowFlowSec = 0;
+                    }
+                    const d4Wa = d9w ? (Number(d9w[4]) || 0) : 0;
+                    const rfWa = Number(ctx.obs && ctx.obs.roadFrac) || 0;
+                    const roadBeyondWa = Boolean(maxR >= 0.25 || rfWa >= 0.15);
+                    const hasFlowWa = ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+                    const flowWa = hasFlowWa ? Number(ctx.obs.flowMagMean) : 99;
+                    const motWa = Number(ctx.obs && (ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion)) || 0;
+                    const waistHighWallAhead = Boolean(
+                      !nearWaterWa &&
+                      isPhantomWallOrCart &&
+                      d9w &&
+                      Number(hoodW[1]) < 0.42 &&
+                      d4Wa >= 0.45 &&
+                      roadBeyondWa
+                    );
+                    if (!alleyVaultActive && !nearWaterWa && isPhantomWallOrCart && alleyVaultAttempts < 2 && alleyVaultCooldownSec <= 0) {
+                      const pushingWallSlow = Boolean(
+                        d9w &&
+                        sprintLy <= -0.5 &&
+                        roadBeyondWa &&
+                        d4Wa >= 0.35 &&
+                        ((hasFlowWa && flowWa < 0.018) || (motWa < 1.5 && Number(hoodW[1]) < 0.58))
+                      );
+                      if (pushingWallSlow) {
+                        alleyLowFlowSec += dtWaProbe;
+                      } else {
+                        alleyLowFlowSec = Math.max(0, alleyLowFlowSec - dtWaProbe * 1.5);
                       }
-                    } else {
-                      var waBtns = ["cross"];
-                      const C_geoWaNoD = globalThis.__FSM_DRIVING_CORE__;
-                      const geoWaNoD = (C_geoWaNoD && typeof C_geoWaNoD.readMinimapGeoShield === "function") ? C_geoWaNoD.readMinimapGeoShield(ctx.obs) : null;
-                      if (geoWaNoD && (geoWaNoD.cliffActive || (Math.max(geoWaNoD.waterLeft, geoWaNoD.waterRight) >= 0.70 && geoWaNoD.waterAhead >= 0.15))) {
-                        sprintLx = geoWaNoD.cliffLx;
-                        sprintRx = geoWaNoD.cliffRx;
-                        sprintLy = Math.max(0.0, geoWaNoD.cliffLy);
-                        waBtns = [];
+                      if (waistHighWallAhead || (alleyLowFlowSec + 1e-6) >= 0.85) {
+                        alleyVaultActive = true;
+                        alleyVaultClock = 0;
+                        alleyVaultAttempts++;
+                        alleyLowFlowSec = 0;
+                        alleyVaultLx = bestRoadVal >= 0.25 ? Math.max(-0.30, Math.min(0.30, (bestRoadBi - 4) * 0.10)) : 0;
+                        alleyVaultRx = Math.max(-0.20, Math.min(0.20, alleyVaultLx * 0.50));
                       }
+                    }
+                    if (alleyVaultActive && !nearWaterWa) {
+                      // 0.00..0.12s release gap -> 0.12..0.38s crisp X (`cross`) vault -> 0.38..0.95s hop follow-through!
+                      const vaultBtns = (alleyVaultClock >= 0.12 && alleyVaultClock < 0.38) ? ["cross"] : [];
+                      yield {
+                        lx: Number(alleyVaultLx.toFixed(3)),
+                        ly: -0.95,
+                        rx: Number(alleyVaultRx.toFixed(3)),
+                        ry: 0,
+                        r2: 0,
+                        l2: 0,
+                        buttons: vaultBtns,
+                        stage: "on_foot",
+                        tag: "pos:phantom_escape_vault_cross",
+                      };
+                      const vdtWa = stepDt(ctx.obs);
+                      wa += vdtWa;
+                      alleyVaultClock += vdtWa;
+                      if (alleyVaultClock >= 0.95) {
+                        alleyVaultActive = false;
+                        alleyVaultCooldownSec = 1.4;
+                      }
+                      continue;
+                    }
+                    var waBtns = isPhantomWallOrCart
+                      ? (((wa % 0.36) < 0.18) ? ["cross"] : [])
+                      : ["cross"];
+                    if (geoWa && (geoWa.cliffActive || (Math.max(geoWa.waterLeft, geoWa.waterRight) >= 0.70 && geoWa.waterAhead >= 0.15))) {
+                      sprintLx = geoWa.cliffLx;
+                      sprintRx = geoWa.cliffRx;
+                      sprintLy = Math.max(0.0, geoWa.cliffLy);
+                      waBtns = [];
+                    } else if (geoWa && (geoWa.waterAhead >= 0.15 || (geoWa.waterLeft + geoWa.waterRight) >= 0.70)) {
+                      sprintLx = geoWa.safeSign * 0.80;
+                      sprintRx = geoWa.safeSign * 0.40;
+                      sprintLy = geoWa.waterAhead >= 0.15 ? 0.0 : -0.35;
+                      waBtns = [];
+                    } else if (d9w && isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
+                      // Tall 3m solid wall (`D[4] < 0.45`) OR already tried 2 vaults -> back out cleanly without holding `cross`!
+                      const openDir = Number(hoodW[2]) >= Number(hoodW[0]) ? 1.0 : -1.0;
+                      sprintLx = 0.85 * openDir;
+                      sprintRx = 0.45 * openDir;
+                      sprintLy = 0.55;
+                      waBtns = [];
+                    } else if (d9w && isPhantomWallOrCart && maxR < 0.10 && Math.abs(sprintLx) < 0.35) {
+                      sprintRx = 0.45 * walkSign;
                     }
                     yield {
                       lx: Number(sprintLx.toFixed(3)),
@@ -3839,6 +3920,18 @@
                       tag: escapeTag,
                     };
                     wa += stepDt(ctx.obs);
+                    // Early exit once cleanly vaulted onto open sunlit road with a real car visible!
+                    if (
+                      alleyVaultAttempts >= 1 &&
+                      wa >= 3.5 &&
+                      rfWa >= 0.28 &&
+                      maxR >= 0.60 &&
+                      Number(hoodW[1]) >= 0.55 &&
+                      (!hasFlowWa || flowWa >= 0.020) &&
+                      (Number(ctx.obs && ctx.obs.vehFrac) || 0) >= 0.08
+                    ) {
+                      break;
+                    }
                   }
                   // Pit Stop 34 (#603 Fix A) + Pit Stop 123 (#989 v116-pit123): Guarded auto-horizon jog!
                   if (relevelHorizonTotalSec < 4.0) {

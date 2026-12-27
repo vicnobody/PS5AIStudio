@@ -614,6 +614,9 @@
       return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
     }
     if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning)) {
+      // v142-pit167 (#1153 audit nit 1): clear post-swim waterfront timers on vehicle entry!
+      globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
+      globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
       return { ok: true, reason: "already_in_vehicle", finalVehBox: null };
     }
 
@@ -779,7 +782,24 @@
       // Epoch 11 Mid-Run Hotfix #1: NEVER let a 1-frame VisionV31 `qteCls===1` blip on a hotel glass door / pedestrian
       // dock in 2 steps when live vehicle segmentation confirms 0% car pixels (`vehFrac<0.04 && lowerVeh<0.04`)!
       const hasExplicitVehSeg = vehFrac >= 0 && lowerVeh >= 0;
-      const emptyAirNoCarNow = hasExplicitVehSeg && vehFrac < 0.04 && lowerVeh < 0.04 && !snapVehNow && !track.locked;
+      const parkedTargetPresent = Boolean(
+        obs && obs.traffic && obs.traffic.parkedCarTarget &&
+        obs.traffic.parkedCarTarget.present === true &&
+        (Number(obs.traffic.parkedCarTarget.area) || 0) >= 0.015
+      );
+      // v142-pit167 (#1152 E167 c06): Live Swift (`NativeChiakiSession.swift:2097`) omits `lowerCenterVehFrac`
+      // (`-1`) while sending live `vehFrac`. Reject empty-air `qteCls === 1` blips on concrete walls/dumpsters
+      // (`vehFrac < 0.03`, no close vehicle box `area >= 0.025` / parkedTarget `>= 0.015`) — including stale
+      // distant `0.006` specks across the street — instead of phantom-docking 6x in a row!
+      const hasLiveEmptyVehSeg = vehFrac >= 0 && vehFrac < 0.03 && (lowerVeh < 0 || lowerVeh < 0.04);
+      const hasCloseVehBoxNow = Boolean(
+        (snapVehNow && Number(snapVehNow.area) >= 0.025) ||
+        (track.locked && track.emaArea >= 0.025)
+      );
+      const emptyAirNoCarNow = (
+        (hasExplicitVehSeg && vehFrac < 0.04 && lowerVeh < 0.04 && !snapVehNow && !track.locked) ||
+        (hasLiveEmptyVehSeg && !parkedTargetPresent && !hasCloseVehBoxNow)
+      );
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
         return "qte_door_prompt";
       }
@@ -804,7 +824,7 @@
       // When live vehicle segmentation confirms ZERO car in frame (`vehFrac < 0.05 && lowerVeh < 0.05`)
       // AND there is NO live door prompt (`qteCls !== 1` and CV door prompt not matched) AND no live bbox on this tick,
       // STRICTLY REFUSE to enter `dock_at_door` — stay in `acquire_target` / walk toward road asphalt!
-      if (hasExplicitVehSeg && vehFrac < 0.05 && lowerVeh < 0.05 && Number(obs && obs.qteCls) !== 1 && lastDoorSigScore < o.doorPromptThresh && !snapVehNow) {
+      if (((hasExplicitVehSeg && vehFrac < 0.05 && lowerVeh < 0.05) || (hasLiveEmptyVehSeg && !parkedTargetPresent)) && Number(obs && obs.qteCls) !== 1 && lastDoorSigScore < o.doorPromptThresh && !snapVehNow) {
         closeContactStreakSec = 0.0;
         return null;
       }
@@ -883,6 +903,9 @@
       if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning)) {
         inVehConfirmSec += dtProbe;
         if (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.35) {
+          // v142-pit167 (#1153 audit nit 1): clear post-swim waterfront timers on vehicle entry!
+          globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
+          globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
           return {
             ok: true,
             reason: "already_in_vehicle",
@@ -1285,7 +1308,8 @@
           track.dipStreak = 0;
           closeContactStreakSec = 0.0;
           phase = "acquire_target";
-          if (waterfrontRetreatLeftSec > 1.3 || wfNow >= 0.16) {
+          // v142-pit167 (#1153 audit nit 2): keep Phase A zero-forward retreat while pierDropOffZeroRoad still holds even when live Swift omits obs.waterFrac!
+          if (waterfrontRetreatLeftSec > 1.3 || wfNow >= 0.16 || pierDropOffZeroRoad) {
             // Phase A (backstep + pivot 180° away from boardwalk/water edge, ZERO forward motion into water!)
             yield {
               lx: round4(waterfrontRetreatSign * 0.80),

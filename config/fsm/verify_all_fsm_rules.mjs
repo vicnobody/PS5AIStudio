@@ -17691,6 +17691,188 @@ test("Pit Stop 166 (#1145 v141-pit166 — 4/4 Post-Swim Inland Sprint Early Exit
   assert.equal(resumedHunt, true, "must immediately resume car approach once deep inland!");
 });
 
+test("Pit Stop 167 (#1152 v142-pit167 — 1/4 Concrete Loading-Alley Waist-High Wall Vault on E167 c06 f=639/729/774): facing waist-high concrete wall (`uC=0.19, D4=0.61, maxR=0.97, rf=0.38`) inside `pos:phantom_steal_road_escape` fires crisp K6-clean `[] -> [\"cross\"] -> []` rising-edge vault (`pos:phantom_escape_vault_cross`, NEVER `square`!) within <=1.5s instead of backing away (`ly=+0.55`), while 3m tall wall (`D4=0.18`) still backs out!", () => {
+  const h = createHost({
+    extraScripts: [
+      `registerSkill("steal_car", function* () {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_alley_fail" };
+         return { ok: false, reason: "steal_not_seated" };
+       });`,
+    ],
+  });
+  h.start("steal_and_sell_car", {
+    continuous: true,
+    assumeAtDoor: true,
+    autoMarkPayNSpray: false,
+    maxSearchAttempts: 4,
+    scanSec: 2.0,
+  });
+  let vaultGapTicks = 0;
+  let vaultCrossTicks = 0;
+  let vaultFollowTicks = 0;
+  let sawSquare = false;
+  let sawVaultRisingEdge = false;
+  let prevCross = false;
+  for (let i = 0; i < 140; i++) {
+    const step = h.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      qteCls: 0,
+      motion: 2.0,
+      flowMagMean: 0.014,
+      vehFrac: 0.01,
+      roadFrac: 0.38,
+      upperHoodLCR: [0.70, 0.19, 0.41], // exact E167 c06 f=774 waist-high concrete wall!
+      corridorDepth9: [0.75, 0.72, 0.65, 0.60, 0.61, 0.58, 0.55, 0.48, 0.42],
+      corridorRoad9:  [0.97, 0.94, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const btns = Array.isArray(step.action.buttons) ? step.action.buttons : [];
+    if (btns.includes("square")) sawSquare = true;
+    const hasCross = btns.includes("cross");
+    if (step.action.tag === "pos:phantom_escape_vault_cross") {
+      assert.equal(step.action.ly, -0.95, "vault must move straight forward into waist-high wall!");
+      if (!prevCross && hasCross) sawVaultRisingEdge = true;
+      if (hasCross) vaultCrossTicks++;
+      else if (vaultCrossTicks === 0) vaultGapTicks++;
+      else vaultFollowTicks++;
+    }
+    prevCross = hasCross;
+    if (vaultFollowTicks >= 3) break;
+  }
+  assert.equal(sawSquare, false, "Iron Law #4: on-foot vault MUST NEVER press square!");
+  assert.ok(vaultGapTicks >= 1, `must include release gap before cross for guaranteed rising edge, got ${vaultGapTicks}`);
+  assert.ok(sawVaultRisingEdge && vaultCrossTicks >= 2, `must emit crisp rising-edge cross vault, got edge=${sawVaultRisingEdge} ticks=${vaultCrossTicks}`);
+  assert.ok(vaultFollowTicks >= 3, `must emit follow-through hop after vault, got ${vaultFollowTicks}`);
+});
+
+test("Pit Stop 167 (#1152 v142-pit167 — 2/4 Low-Flow Alley Stall Vault + Pulsed `cross` Cadence + Seawall Vault Veto): (a) stalled low-flow wall push (`flw=0.012, uC=0.50, D4=0.65, maxR=1.0`) pulses `cross` & fires `pos:phantom_escape_vault_cross` within <=1.5s, (b) waterfront seawall (`waterAhead=0.40`) strictly VETOES vaulting (`0` vault ticks, `0` cross)!", () => {
+  const mkHost = () => createHost({
+    extraScripts: [
+      `registerSkill("steal_car", function* () {
+         yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:mock_alley_stall" };
+         return { ok: false, reason: "steal_not_seated" };
+       });`,
+    ],
+  });
+  // (a) Low-flow stall in loading alley (`E167 c06 f=227..362`)
+  const h1 = mkHost();
+  h1.start("steal_and_sell_car", { continuous: true, assumeAtDoor: true, autoMarkPayNSpray: false, maxSearchAttempts: 4, scanSec: 2.0 });
+  let crossEdges = 0, prevC = false, vaultTicks = 0;
+  for (let i = 0; i < 160; i++) {
+    const step = h1.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, motion: 1.1, flowMagMean: 0.012, vehFrac: 0.01, roadFrac: 0.26,
+      upperHoodLCR: [0.78, 0.50, 0.58],
+      corridorDepth9: [0.75, 0.72, 0.68, 0.64, 0.65, 0.62, 0.58, 0.52, 0.48],
+      corridorRoad9:  [1.00, 0.95, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    const hasC = Array.isArray(step.action.buttons) && step.action.buttons.includes("cross");
+    if (!prevC && hasC) crossEdges++;
+    prevC = hasC;
+    if (step.action.tag === "pos:phantom_escape_vault_cross") vaultTicks++;
+  }
+  assert.ok(crossEdges >= 4, `pulsed cross cadence must generate multiple rising edges (not 1 solid hold!), got ${crossEdges}`);
+  assert.ok(vaultTicks >= 6, `low-flow stall pushing concrete wall must fire pos:phantom_escape_vault_cross, got ${vaultTicks}`);
+
+  // (b) Waterfront seawall MUST strictly veto vaulting and cross!
+  const h2 = mkHost();
+  h2.start("steal_and_sell_car", { continuous: true, assumeAtDoor: true, autoMarkPayNSpray: false, maxSearchAttempts: 4, scanSec: 2.0 });
+  let waterVaults = 0, waterCross = 0;
+  for (let i = 0; i < 120; i++) {
+    const step = h2.tick(makeObs({
+      dt: 0.10, s1: "on_foot", qteCls: 0, motion: 1.0, flowMagMean: 0.010, vehFrac: 0.01, roadFrac: 0.30,
+      upperHoodLCR: [0.70, 0.20, 0.65],
+      corridorDepth9: [0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70],
+      corridorRoad9:  [0.90, 0.90, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+      minimapGeo: { landConf: 0.85, waterAhead: 0.40, waterLeft: 0.10, waterRight: 0.80, landBearing: -0.80, roadAhead: 0.0 },
+    }));
+    if (step.done) break;
+    assert.equal(step.flags.lastMaskedInputs.length, 0);
+    if (step.action.tag === "pos:phantom_escape_vault_cross") waterVaults++;
+    if (step.action.tag === "pos:phantom_steal_road_escape" && Array.isArray(step.action.buttons) && step.action.buttons.includes("cross")) waterCross++;
+  }
+  assert.equal(waterVaults, 0, "waterfront seawall MUST strictly veto vaulting!");
+  assert.equal(waterCross, 0, "waterfront seawall MUST strictly drop sprint cross!");
+});
+
+test("Pit Stop 167 (#1152 v142-pit167 — 3/4 Live-Swift Zero-`lowerCenterVehFrac` Empty-Air Phantom Dock Cure on E167 c06): (a) concrete wall `qteCls=1, vehFrac=0.005` with `lowerCenterVehFrac=undefined` (exact live Swift!) refuses phantom `pos:lock_dock_at_door`, (b) genuine car `qteCls=1, vehFrac=0.18` with `lowerCenterVehFrac=undefined` STILL docks immediately!", () => {
+  // (a) Empty air with live-Swift undefined lowerCenterVehFrac
+  const hEmpty = createHost({ matcher: () => 0.0 });
+  hEmpty.start("lock_and_approach_target", { timeoutSec: 3.0 });
+  let dockedEmpty = false;
+  for (let i = 0; i < 25; i++) {
+    const obsEmpty = makeObs({
+      dt: 0.10, s1: "on_foot", motion: 3.0, qteCls: 1, vehFrac: 0.005, roadFrac: 0.25,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.8, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: false, cx: 0, area: 0, dist: 1, isMovingFast: false } },
+    });
+    delete obsEmpty.lowerCenterVehFrac;
+    const r = hEmpty.tick(obsEmpty);
+    if (r.action.tag === "pos:lock_dock_at_door" || (r.done && r.result.reason === "target_docked")) {
+      dockedEmpty = true;
+      break;
+    }
+  }
+  assert.equal(dockedEmpty, false, "live-Swift empty air (vehFrac=0.005, lowerCenterVehFrac=undefined) MUST NOT phantom-dock on wall qteCls=1!");
+
+  // (b) Genuine car with live-Swift undefined lowerCenterVehFrac MUST STILL dock immediately!
+  const hReal = createHost({ matcher: () => 0.0 });
+  hReal.start("lock_and_approach_target", { timeoutSec: 3.0 });
+  let dockedReal = false;
+  for (let i = 0; i < 15; i++) {
+    const obsReal = makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, qteCls: 1, vehFrac: 0.18, roadFrac: 0.30,
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.0, area: 0.08, dist: 0.25, isMovingFast: false } },
+    });
+    delete obsReal.lowerCenterVehFrac;
+    const r = hReal.tick(obsReal);
+    if (r.action.tag === "pos:lock_dock_at_door" || (r.done && r.result.reason === "target_docked")) {
+      dockedReal = true;
+      break;
+    }
+  }
+  assert.equal(dockedReal, true, "genuine car (vehFrac=0.18, qteCls=1) must STILL dock immediately when lowerCenterVehFrac is omitted!");
+});
+
+test("Pit Stop 167 (#1153 v142-pit167 — 4/4 `@sf-live-reviewer` Dual Hardening Nits): (a) vehicle entry (`already_in_vehicle`) zeroes both `__POST_SWIM_INLAND_SPRINT_SEC__` and `__POST_SWIM_WATERFRONT_GUARD_SEC__`, (b) `pos:waterfront_boardwalk_retreat` Phase B stays in zero-forward retreat (`ly=+0.55`) past `1.5s` when `obs.waterFrac === undefined` and `pierDropOffZeroRoad` still holds!", () => {
+  // (a) Vehicle entry clears both post-swim globals
+  const hCar = createHost({ matcher: () => 0.0 });
+  hCar.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 5.5;
+  hCar.sandbox.globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 35.0;
+  hCar.start("lock_and_approach_target", { timeoutSec: 4.0 });
+  const rCar = hCar.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: true, vehFrac: 0.35, minimapGpsConf: 0.80 }));
+  assert.equal(rCar.done, true);
+  assert.equal(rCar.result.reason, "already_in_vehicle");
+  assert.equal(hCar.sandbox.globalThis.__POST_SWIM_INLAND_SPRINT_SEC__, 0, "vehicle entry must zero __POST_SWIM_INLAND_SPRINT_SEC__!");
+  assert.equal(hCar.sandbox.globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__, 0, "vehicle entry must zero __POST_SWIM_WATERFRONT_GUARD_SEC__!");
+
+  // (b) Phase B with obs.waterFrac === undefined stays in ly=+0.55 retreat past 1.5s while pierDropOffZeroRoad still holds!
+  const hPier = createHost({ matcher: () => 0.0 });
+  hPier.sandbox.globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 25.0;
+  hPier.start("lock_and_approach_target", { timeoutSec: 6.0 });
+  let lateRetreatTicks = 0;
+  for (let i = 0; i < 28; i++) {
+    const obsPier = makeObs({
+      dt: 0.10, s1: "on_foot", motion: 4.0, roadFrac: 0.18, vehFrac: 0.01, qteCls: 0,
+      corridorDepth9: [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75],
+      corridorRoad9:  [0.29, 0.47, 1.00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      minimapGeo: { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, landBearing: 0.0, roadAhead: 0.0 },
+    });
+    delete obsPier.waterFrac;
+    const r = hPier.tick(obsPier);
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (i >= 18 && r.action.tag === "pos:waterfront_boardwalk_retreat") {
+      assert.ok(r.action.ly >= 0.50, `past 1.5s with pierDropOffZeroRoad still active, must keep ly>=+0.50 (no forward walk into water!), got ly=${r.action.ly}`);
+      lateRetreatTicks++;
+    }
+  }
+  assert.ok(lateRetreatTicks >= 8, `expected >=8 late Phase-A zero-forward retreat ticks while pierDropOffZeroRoad holds, got ${lateRetreatTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
