@@ -2744,6 +2744,40 @@
     );
   }
 
+  // v140-pit165 (#1138 E165 c06 f=0..367 `EON`/`EONT`/`EONU`/`EONO` autonomous self-driving EV trap!):
+  // Detect standalone uppercase `EON` EV telemetry/brand OCR while strictly excluding Pause/Map/Shop menus
+  // and normal lowercase English words (`neon`, `leon`, `peon`). Paired with unresponsive/locked vehicle motion
+  // in `opt_a_toggle_shield` so street billboards while driving at speed NEVER false-trigger!
+  function detectEonAutonomousEvOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    const shopCheck = detectPayNSprayShopOcr(obs);
+    if (
+      (shopCheck && (shopCheck.shopOpen || shopCheck.strongShopMenu || shopCheck.pauseOrSettingsUi || shopCheck.sellConfirmModal)) ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0 ||
+      compact.indexOf("地圖") >= 0 ||
+      compact.indexOf("設定") >= 0
+    ) {
+      return false;
+    }
+    return Boolean(
+      /\bEON[TUO]?\b/.test(raw) ||
+      /\bFON[IU]\b/.test(raw) ||
+      compact.indexOf("EO芝") >= 0
+    );
+  }
+
   // v135-pit160 (#1119 E160 c06/c07 LOMBIKE rental bicycle grab & ride):
   // Detect bicycle / rental-bike rack OCR while strictly excluding Pause / Map / Pay 'n' Spray menus!
   function detectBicycleOcr(obs) {
@@ -3583,6 +3617,7 @@
     detectDamagedEngineOcr: detectDamagedEngineOcr,
     detectDestroyedEngineOcr: detectDestroyedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
+    detectEonAutonomousEvOcr: detectEonAutonomousEvOcr,
     detectBicycleOcr: detectBicycleOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,
     detectSmartphoneOcr: detectSmartphoneOcr,

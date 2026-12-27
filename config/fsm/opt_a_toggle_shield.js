@@ -475,6 +475,9 @@
     // + failed `cutscene_wake_pulse` cycles so we fire K6-clean △ (`pos:overturned_car_tri_exit`) instead of looping 363f!
     let deadDarkLoadingSec = 0;
     let cutsceneWakeCycles = 0;
+    // v140-pit165 (#1138 E165 c06 f=0..367 `EON`/`EONT`/`EONU` autonomous anti-theft EV breakout):
+    let eonEvOcrGraceSec = 0;
+    let eonEvLockedSec = 0;
     let sinceWantedSec = 999;
     let sinceOnFootSec = 999;
     let burnoutPinSec = 0;
@@ -590,8 +593,10 @@
       fastCrashStuckSec = 0;
       openRoadDeadStopSec = 0;
       wallWedgeTimer = 0;
-      mmDeadStopSec = 0;
-      zeroDispWedgedSec = 0;
+      // v140-pit165 (#1138 E165 c06 f=1435): Do not wipe dead-stop/wedged timers completely to 0 on a useless
+      // passenger-seat probe inside a locked/trapped vehicle — preserve half credit so unstuck still fires promptly!
+      mmDeadStopSec = Math.min(mmDeadStopSec, 2.0);
+      zeroDispWedgedSec = Math.min(zeroDispWedgedSec, 2.5);
       passengerProbeStallSec = 0;
     }
     // Pit Stop 81 (#827 E81 c08 89s GPS-less blue Lexus cruise): track clean moving time with gps=0 & !wanted!
@@ -705,22 +710,59 @@
       );
       const isRealMenuNow = obs.s1 === "menu" && !falseMenuLiveDriveNow;
 
+      // v140-pit165 (#1138 E165 c06 f=0..367 `EON`/`EONT`/`EONU` autonomous self-driving EV trap):
+      // When standalone uppercase `EON` EV branding is seen while seated AND unresponsive (`mm < 2.0` or frozen
+      // `rfd < 0.35 && motion < 1.0`) for `>= 1.8s`, treat as a locked anti-theft EV and immediately smash out (`□`)!
+      const seatedForAntiTheft = Boolean(
+        obs.s1 === "in_vehicle" ||
+        causalVehicleLatched ||
+        everInVehicle ||
+        falseMenuLiveDriveNow ||
+        (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
+        Boolean(obs.traffic && obs.traffic.egoCarVisible === true)
+      );
+      const eonEvHitNow = Boolean(
+        !allDrivingOff &&
+        !isRealMenuNow &&
+        obs.s1 !== "map" &&
+        seatedForAntiTheft &&
+        C && typeof C.detectEonAutonomousEvOcr === "function" &&
+        C.detectEonAutonomousEvOcr(obs)
+      );
+      if (eonEvHitNow) {
+        eonEvOcrGraceSec = 2.5;
+      } else if (eonEvOcrGraceSec > 0) {
+        eonEvOcrGraceSec = Math.max(0, eonEvOcrGraceSec - dt);
+      }
+      const hasMmEon = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+      const mmEon = hasMmEon ? Number(obs.minimapDiff) : 99.0;
+      const hasRfdEon = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+      const rfdEon = hasRfdEon ? Number(obs.rawFrameDiff) : 99.0;
+      const motEon = Number(obs.motion) || 0.0;
+      const eonUnresponsiveNow = Boolean(
+        eonEvOcrGraceSec > 0 &&
+        seatedForAntiTheft &&
+        ((hasMmEon && mmEon < 2.0) || (hasRfdEon && rfdEon < 0.35 && motEon < 1.0))
+      );
+      if (eonUnresponsiveNow) {
+        eonEvLockedSec += dt;
+      } else if ((hasMmEon && mmEon >= 3.5) || !seatedForAntiTheft) {
+        eonEvLockedSec = 0;
+      }
+      const eonEvTrapTriggered = (eonEvLockedSec + 1e-6) >= 1.8;
+
       const antiTheftTrappedNow = Boolean(
         !allDrivingOff &&
         !isRealMenuNow &&
         obs.s1 !== "map" &&
-        C && typeof C.detectAntiTheftTrapCarOcr === "function" &&
-        C.detectAntiTheftTrapCarOcr(obs) &&
-        (
-          obs.s1 === "in_vehicle" ||
-          causalVehicleLatched ||
-          everInVehicle ||
-          falseMenuLiveDriveNow ||
-          (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
-          Boolean(obs.traffic && obs.traffic.egoCarVisible === true)
+        seatedForAntiTheft && (
+          eonEvTrapTriggered ||
+          (C && typeof C.detectAntiTheftTrapCarOcr === "function" && C.detectAntiTheftTrapCarOcr(obs))
         )
       );
       if (antiTheftTrappedNow) {
+        eonEvLockedSec = 0;
+        eonEvOcrGraceSec = 0;
         const stillTrappedInEv = function (curO) {
           if (!curO || curO.s1 === "map") return false;
           if (curO.s1 === "in_vehicle") return true;
@@ -4368,6 +4410,16 @@
       // and Stage-3 `obs.minimapDiff < 1.2` continuously for `>= 4.5s` (not paused/loading/map/cutscene),
       // trigger clean 2.2s `pos:ego_stuck_rev` (`l2=0.85, r2=0.0`, steering away from poles / opposite nearSteer)
       // followed by `ego_unstuck_pullout` (`r2 >= 0.45, l2 = 0`)!
+      // Pit Stop 59 (#724 Fix #3) + v140-pit165 (#1138 E165 c06 f=82..364 & f=1347..1687):
+      // Trigger clean 2.2s `pos:ego_stuck_rev` at 4.5s when Stage-3 `minimapDiff < 1.2`, OR when `minimapDiff < 1.8`
+      // combined with zero optical flow (`flowMagMean < 0.010`) or frozen frames (`rawFrameDiff < 0.35 && motion < 0.80`)!
+      const mmDeadStopStalledNow = Boolean(
+        hasMmDiffWedged && (
+          mmDiffWedged < 1.2 ||
+          (mmDiffWedged < 1.8 && hasFlowWedged && flowMagWedged < 0.010) ||
+          (mmDiffWedged < 1.8 && hasRawFrameDiffNow && rawFrameDiffNow < 0.35 && (Number(obs.motion) || 0) < 0.80)
+        )
+      );
       const mmDeadStopCond = Boolean(
         drivingOrGpsContext &&
         !isActiveReverseNow &&
@@ -4375,8 +4427,7 @@
         !suppressGarageBayReverse &&
         !k3EngineOff &&
         obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene" &&
-        hasMmDiffWedged &&
-        mmDiffWedged < 1.2
+        mmDeadStopStalledNow
       );
       let triggeredMmDeadStop = false;
       if (mmDeadStopCond) {

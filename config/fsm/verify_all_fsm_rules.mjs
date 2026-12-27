@@ -17463,6 +17463,125 @@ test("Pit Stop 164 (#1135 v139-pit164 — 4/4 `lock_and_approach_target` False `
   assert.ok(rev180LockTicks >= 15, `after 2 failed angled ladder climbs, must execute 180° reverse back-out, got ${rev180LockTicks}`);
 });
 
+test("Pit Stop 165 (#1138 v140-pit165 — 1/4 `EON` Autonomous Anti-Theft EV OCR & Seated Locked Breakout on E165 c06 f=0..367): (a) detectEonAutonomousEvOcr matches standalone uppercase EON/EONT/EONU/EONO/FONI/EO芝 while ignoring neon/leon/Pause menus, (b) locked unresponsive EON EV (`mmd=1.0, rfd=0.1, mot=0.2`) triggers K6-clean □ window smash (`pos:smash_locked_window_exit`) within ~1.8s, while fast normal driving (`mmd=9.0`) past an EON billboard NEVER false-triggers!", () => {
+  const hO = createHost({ matcher: () => 0.0 });
+  const C = hO.sandbox.globalThis.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectEonAutonomousEvOcr({ v3LiveOCRSample: ["EONT", "N"] }), true);
+  assert.equal(C.detectEonAutonomousEvOcr({ v3LiveOCRSample: ["EON", "N"] }), true);
+  assert.equal(C.detectEonAutonomousEvOcr({ v3LiveOCRSample: ["EONU"] }), true);
+  assert.equal(C.detectEonAutonomousEvOcr({ v3LiveOCRSample: ["EO芝", "N"] }), true);
+  assert.equal(C.detectEonAutonomousEvOcr({ v3LiveOCRSample: ["neon sign", "Leonida"] }), false, "lowercase neon/Leonida must NEVER false-trigger");
+  assert.equal(C.detectEonAutonomousEvOcr({ v3LiveOCRSample: ["儲存遊戲", "EON"] }), false, "Pause menu guard must stay sacred");
+
+  // (a) Locked unresponsive EON EV -> smashes window via □ within ~1.8s!
+  const hTrap = createHost({ matcher: () => 0.0 });
+  hTrap.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true });
+  let smashTicks = 0;
+  let trapDone = null;
+  for (let i = 0; i < 45; i++) {
+    const r = hTrap.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 1.0, rawFrameDiff: 0.1, motion: 0.2,
+      v3LiveOCRSample: i % 5 === 0 ? ["EONT", "N"] : [],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+    }));
+    if (r.done) { trapDone = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:smash_locked_window_exit") {
+      assert.equal(r.action.stage, "qte_mash_square");
+      smashTicks++;
+    }
+  }
+  assert.ok(smashTicks >= 5, `locked EON EV must fire pos:smash_locked_window_exit, got ${smashTicks}`);
+  assert.equal(trapDone && trapDone.reason, "anti_theft_trap_escaped");
+
+  // (b) Fast driving past an EON billboard (`mmd=9.0, rfd=6.0, mot=12.0`) -> ZERO false window smash!
+  const hFast = createHost({ matcher: () => 0.0 });
+  hFast.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true });
+  let falseSmash = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hFast.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 9.0, rawFrameDiff: 6.0, motion: 12.0,
+      v3LiveOCRSample: ["EON"],
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:smash_locked_window_exit") falseSmash++;
+  }
+  assert.equal(falseSmash, 0, "fast driving past an EON billboard must NEVER trigger window smash!");
+});
+
+test("Pit Stop 165 (#1138 v140-pit165 — 2/4 `evade_police_sf` Zero-Pedal Paralysis Anti-Bust Cure on E165 c06 f=2367..2491): when police cruiser/blocking car (`lead d=0.25, uC=0.28`) causes Stage-5 to clamp forward throttle (`r2=0, l2=0`) while stalled (`mmd=0.50`), fires crisp `l2=0.95` `pos:evade_police_rev` within `<= 0.8s` instead of sitting paralyzed for 3.2s until Busted (0 K6 masks, 0% r2+l2)!", () => {
+  const hEv = createHost({ matcher: () => 0.0 });
+  hEv.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+  let revTick = -1;
+  let zeroPedalTicks = 0;
+  for (let i = 0; i < 25; i++) {
+    const r = hEv.tick(makeObs({
+      dt: 0.10, s1: "in_combat", wantedLevel: 1, isWanted: true, engineRunning: true,
+      minimapDiff: 0.50, rawFrameDiff: 1.4, motion: 2.2, egoSpeed: 0.30, flowMagMean: 0.012,
+      upperHoodLCR: [0.45, 0.28, 0.60],
+      corridorDepth9: [0.45, 0.45, 0.45, 0.30, 0.28, 0.35, 0.55, 0.60, 0.60],
+      corridorRoad9:  [0.2, 0.3, 0.4, 0.4, 0.4, 0.4, 0.4, 0.3, 0.2],
+      traffic: {
+        egoCarVisible: true, egoCarCoverage: 0.50,
+        leadCar: { present: true, cx: 0.0, dist: 0.24, width: 0.28, closingRate: 0.10 },
+        vehProx9: [0, 0, 0, 0.6, 0.85, 0.6, 0, 0, 0],
+      },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "0% r2+l2");
+    if (r.action.r2 < 0.05 && r.action.l2 < 0.05) zeroPedalTicks++;
+    if (r.action.tag === "pos:evade_police_rev") {
+      assert.ok(Math.abs(r.action.l2 - 0.95) < 1e-6);
+      revTick = i;
+      break;
+    }
+  }
+  assert.ok(revTick >= 0 && revTick <= 10, `zero-pedal cruiser block must fire pos:evade_police_rev within ~0.8s, got tick=${revTick} (zeroPedal=${zeroPedalTicks})`);
+});
+
+test("Pit Stop 165 (#1138 v140-pit165 — 3/4 Zero-Flow & Frozen-Frame `mmDeadStopSec` Unstuck on E165 c06 f=1347..1687): dead-stopped car with `flw=0.004` & `mmd=1.4` (`1.2..1.8` jitter band) reliably triggers `pos:ego_stuck_rev` within 5.0s instead of sitting immobile for 8.6s (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let revTick = -1;
+  for (let i = 0; i < 65; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 1.40, rawFrameDiff: 1.5, motion: 3.5, egoSpeed: 0.08, flowMagMean: 0.004,
+      upperHoodLCR: [0.55, 0.52, 0.64],
+      corridorDepth9: [0.55, 0.55, 0.55, 0.52, 0.52, 0.55, 0.60, 0.64, 0.64],
+      corridorRoad9:  [0.2, 0.4, 0.5, 0.5, 0.5, 0.5, 0.5, 0.4, 0.2],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:ego_stuck_rev") { revTick = i; break; }
+  }
+  assert.ok(revTick >= 35 && revTick <= 55, `flw=0.004 & mmd=1.40 dead-stop must fire pos:ego_stuck_rev at ~4.5s, got tick=${revTick}`);
+});
+
+test("Pit Stop 165 (#1138 v140-pit165 — 4/4 Frozen-Screen `rfd=0.1, mot=0.2, mmd=1.5` Dead-Stop Unstuck on E165 c06 f=82..364): locked car with frozen camera (`rfd=0.1, mot=0.2`) and `mmd=1.5` triggers `pos:ego_stuck_rev` within 5.0s (0 K6 masks, 0% r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+  let revTick = -1;
+  for (let i = 0; i < 65; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapDiff: 1.50, rawFrameDiff: 0.10, motion: 0.20, egoSpeed: 0.24, flowMagMean: 0.025,
+      upperHoodLCR: [0.72, 0.71, 0.62],
+      corridorDepth9: [0.72, 0.72, 0.72, 0.71, 0.71, 0.70, 0.66, 0.62, 0.62],
+      corridorRoad9:  [0.2, 0.4, 0.5, 0.5, 0.5, 0.5, 0.5, 0.4, 0.2],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:ego_stuck_rev") { revTick = i; break; }
+  }
+  assert.ok(revTick >= 35 && revTick <= 55, `frozen-frame rfd=0.10, mot=0.20, mmd=1.50 must fire pos:ego_stuck_rev at ~4.5s, got tick=${revTick}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

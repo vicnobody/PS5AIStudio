@@ -742,6 +742,9 @@
     let pinnedSec = 0;
     let evadeBurnoutPinSec = 0;
     let evadeMoveGraceSec = 0;
+    // v140-pit165 (#1138 E165 c06 f=2367..2491): Never sit paralyzed at `r2=0, l2=0` when a police cruiser/car blocks
+    // our nose (`69/125` zero-pedal frames right before Busted!) — immediately fire `pos:evade_police_rev` in 0.65s!
+    let evadeZeroPedalPinSec = 0;
     let evadeFlashWedgedSec = 0;
     let evadeWedgedMoveSec = 0;
     let evadeWedgedFails = 0;
@@ -1824,14 +1827,32 @@
           evadeFlashWedgedSec = 0;
         }
 
+        // v140-pit165 (#1138 E165 c06 f=2367..2491 `in_combat` police cruiser block `r2=0, l2=0` paralysis cure!):
+        // When Stage-5 ACC / obstacle clamp zeroes forward throttle (`r2 < 0.25 && l2 < 0.20`) while stopped/crawling
+        // (`mmEv < 1.5`, or `motion < 2.2` when `mmEv` omitted), NEVER sit idle for 3.2s letting cops pull Jason out!
+        // Accumulate `evadeZeroPedalPinSec` and fire crisp `l2=0.95` `pos:evade_police_rev` at `>= 0.65s`!
+        const zeroPedalPinCondEv = Boolean(
+          r2 < 0.25 &&
+          l2 < 0.20 &&
+          reverseCooldownSec <= 0 &&
+          ((hasMmEv && mmEv < 1.5) || (!hasMmEv && motion < 2.2))
+        );
+        if (zeroPedalPinCondEv) {
+          evadeZeroPedalPinSec += dt;
+        } else if ((hasMmEv && mmEv >= 2.5) || r2 >= 0.35 || reverseCooldownSec > 0) {
+          evadeZeroPedalPinSec = 0;
+        }
+        const zeroPedalPinTrigEv = (evadeZeroPedalPinSec + 1e-6) >= 0.65;
+
         const lowEgoPin = hasEgoFieldEv && egoSpeed < 0.12 && motion < 2.8;
         const effPinnedTriggerSec = lowEgoPin ? Math.min(p.pinnedTriggerSec, 1.2) : p.pinnedTriggerSec;
         const burnoutTriggeredEv = (evadeBurnoutPinSec + 1e-6) >= 2.2;
-        if ((evadeFlashWedgedTrig || (r2 >= 0.30 && l2 < 0.20 && (motion < p.pinnedMotionMax || lowEgoPin || burnoutTriggeredEv))) && reverseCooldownSec <= 0) {
+        if ((evadeFlashWedgedTrig || zeroPedalPinTrigEv || (r2 >= 0.30 && l2 < 0.20 && (motion < p.pinnedMotionMax || lowEgoPin || burnoutTriggeredEv))) && reverseCooldownSec <= 0) {
           if (motion < p.pinnedMotionMax || lowEgoPin) pinnedSec += dt;
-          if (pinnedSec >= effPinnedTriggerSec || burnoutTriggeredEv || evadeFlashWedgedTrig) {
+          if (pinnedSec >= effPinnedTriggerSec || burnoutTriggeredEv || evadeFlashWedgedTrig || zeroPedalPinTrigEv) {
             pinnedSec = 0;
             evadeBurnoutPinSec = 0;
+            evadeZeroPedalPinSec = 0;
             reverseCount++;
             if (evadeFlashWedgedCond && !evadeFlashWedgedTrig) evadeWedgedFails++;
             reverseSteer = C && typeof C.computeAwayFromCloserHoodSteer === "function"
