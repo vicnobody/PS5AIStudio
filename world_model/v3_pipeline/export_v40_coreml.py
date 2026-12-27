@@ -224,7 +224,7 @@ def main() -> None:
     batch_sizes = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
     benchmarks: Dict[str, Any] = {}
     for b_sz in batch_sizes:
-        keep_art = (not args.smoke_test) and (b_sz == 1)
+        keep_art = not args.smoke_test
         benchmarks[f"B{b_sz}"] = export_and_bench_batch(
             wm=wm,
             out_dir=args.out_dir,

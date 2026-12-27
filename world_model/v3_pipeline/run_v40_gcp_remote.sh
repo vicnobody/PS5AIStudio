@@ -146,13 +146,19 @@ case "$CMD" in
       set -euo pipefail
       export PYTORCH_ALLOC_CONF=expandable_segments:True
       export PYTHONUNBUFFERED=1
-      LOG_FILE=$REMOTE_DIR/out_v40/train_v40_master.log
-      STATUS_FILE=$REMOTE_DIR/out_v40/v40_run_status.json
+      REMOTE_RAW=\"$REMOTE_DIR\"
+      REMOTE_ABS=\"\${REMOTE_RAW/#\~/\$HOME}\"
+      BASE_125K_RAW=\"$REMOTE_BASE_125K\"
+      BASE_125K_ABS=\"\${BASE_125K_RAW/#\~/\$HOME}\"
+      LOG_FILE=\"\${REMOTE_ABS}/out_v40/train_v40_master.log\"
+      HIST_FILE=\"\${REMOTE_ABS}/out_v40/stage2_v40_history.json\"
+      STATUS_FILE=\"\${REMOTE_ABS}/out_v40/v40_run_status.json\"
       HEARTBEAT_PID=\"\"
-      mkdir -p $REMOTE_DIR/out_v40
+      CLEANUP_DONE=0
       write_status() {
         local st=\"\$1\"
         local rc=\"\$2\"
+        mkdir -p \"\${REMOTE_ABS}/out_v40\" 2>/dev/null || true
         cat > \"\$STATUS_FILE\" <<EOF
 {
   \"stage\": \"\$st\",
@@ -165,15 +171,18 @@ EOF
       }
       sync_gcs() {
         if command -v gcloud >/dev/null 2>&1; then
-          gcloud storage rsync --recursive $REMOTE_DIR/out_v40 $GCS_OUT_DIR/ >/dev/null 2>&1 || true
+          gcloud storage rsync --recursive --project=$GCP_PROJECT \"\${REMOTE_ABS}/out_v40\" \"$GCS_OUT_DIR/\" >/dev/null 2>&1 || true
         elif command -v gsutil >/dev/null 2>&1; then
-          gsutil -m rsync -r $REMOTE_DIR/out_v40 $GCS_OUT_DIR/ >/dev/null 2>&1 || true
+          gsutil -m rsync -r \"\${REMOTE_ABS}/out_v40\" \"$GCS_OUT_DIR/\" >/dev/null 2>&1 || true
         fi
       }
       cleanup() {
-        rc=\$?
+        local rc=\$?
+        if [[ \"\$CLEANUP_DONE\" == \"1\" ]]; then return; fi
+        CLEANUP_DONE=1
         set +e
         if [[ -n \"\$HEARTBEAT_PID\" ]]; then kill \"\$HEARTBEAT_PID\" 2>/dev/null || true; fi
+        mkdir -p \"\${REMOTE_ABS}/out_v40\" 2>/dev/null || true
         echo \"[V4.0 Remote] Finished exit_code=\$rc at \$(date -u +%FT%TZ)\" | tee -a \"\$LOG_FILE\"
         write_status \"\$([[ \$rc -eq 0 ]] && echo completed || echo failed)\" \"\$rc\"
         sync_gcs
@@ -184,31 +193,34 @@ EOF
           sudo poweroff || sudo shutdown -h now || true
         fi
       }
+      trap \"exit 143\" TERM
+      trap \"exit 130\" INT
       trap cleanup EXIT
+      mkdir -p \"\${REMOTE_ABS}/out_v40\"
       write_status \"starting\" 0
       # Periodic 120s GCS heartbeat so red-team auditor can inspect live logs & history JSON!
       (
         while true; do
           sleep 120
           if command -v gcloud >/dev/null 2>&1; then
-            [[ -f \"\$LOG_FILE\" ]] && gcloud storage cp --quiet \"\$LOG_FILE\" $GCS_OUT_DIR/train_v40_master.log >/dev/null 2>&1 || true
-            [[ -f \"$REMOTE_DIR/out_v40/stage2_v40_history.json\" ]] && gcloud storage cp --quiet \"$REMOTE_DIR/out_v40/stage2_v40_history.json\" $GCS_OUT_DIR/stage2_v40_history.json >/dev/null 2>&1 || true
-            [[ -f \"\$STATUS_FILE\" ]] && gcloud storage cp --quiet \"\$STATUS_FILE\" $GCS_OUT_DIR/v40_run_status.json >/dev/null 2>&1 || true
+            [[ -f \"\$LOG_FILE\" ]] && gcloud storage cp --project=$GCP_PROJECT --quiet \"\$LOG_FILE\" \"$GCS_OUT_DIR/train_v40_master.log\" >/dev/null 2>&1 || true
+            [[ -f \"\$HIST_FILE\" ]] && gcloud storage cp --project=$GCP_PROJECT --quiet \"\$HIST_FILE\" \"$GCS_OUT_DIR/stage2_v40_history.json\" >/dev/null 2>&1 || true
+            [[ -f \"\$STATUS_FILE\" ]] && gcloud storage cp --project=$GCP_PROJECT --quiet \"\$STATUS_FILE\" \"$GCS_OUT_DIR/v40_run_status.json\" >/dev/null 2>&1 || true
           fi
         done
       ) &
       HEARTBEAT_PID=\$!
-      cd $REMOTE_DIR
+      cd \"\${REMOTE_ABS}\"
       # Pack remote shards automatically if not yet packed
-      if [[ ! -f $REMOTE_DIR/shards/v40_meta.npz ]]; then
+      if [[ ! -f \"\${REMOTE_ABS}/shards/v40_meta.npz\" ]]; then
         write_status \"packing_shards\" 0
         python3 -u v3_pipeline/gcp_v40_prepare_data.py pack \
-          --sprint-manifest $REMOTE_DIR/manifests/sprint_dataset_manifest.json \
-          --human-manifest $REMOTE_DIR/manifests/human_masterclass_20261227_manifest.json \
-          --gcs-staging-uri $GCS_RAW_STAGING \
-          --gcp-project $GCP_PROJECT \
-          --raw-dir $REMOTE_DIR/raw_staging \
-          --shard-out-dir $REMOTE_DIR/shards \
+          --sprint-manifest \"\${REMOTE_ABS}/manifests/sprint_dataset_manifest.json\" \
+          --human-manifest \"\${REMOTE_ABS}/manifests/human_masterclass_20261227_manifest.json\" \
+          --gcs-staging-uri \"$GCS_RAW_STAGING\" \
+          --gcp-project \"$GCP_PROJECT\" \
+          --raw-dir \"\${REMOTE_ABS}/raw_staging\" \
+          --shard-out-dir \"\${REMOTE_ABS}/shards\" \
           --max-gb 115.0 \
           --workers 6 \
           --target-fps 25.0 \
@@ -218,25 +230,25 @@ EOF
       write_status \"training_v40\" 0
       # Resolve VisionV31 frozen checkpoint
       VIS_CKPT=\"\"
-      for vc in $REMOTE_VISION_CKPT $REMOTE_DIR/vision_v31_best.pt ~/v3_work/v31_checkpoints/vision_v31_best.pt; do
+      for vc in $REMOTE_VISION_CKPT \"\${REMOTE_ABS}/vision_v31_best.pt\" \"\${HOME}/v3_work/v31_checkpoints/vision_v31_best.pt\"; do
         if [[ -f \"\$vc\" ]]; then VIS_CKPT=\"\$vc\"; break; fi
       done
       python3 -u v3_pipeline/gcp_v40_step2_world_model.py \
-        --arch-preset $ARCH_PRESET \
-        --cache-dir $REMOTE_BASE_125K \
-        --extra-shard-dir $REMOTE_DIR/shards \
-        --out-dir $REMOTE_DIR/out_v40 \
+        --arch-preset \"$ARCH_PRESET\" \
+        --cache-dir \"\${BASE_125K_ABS}\" \
+        --extra-shard-dir \"\${REMOTE_ABS}/shards\" \
+        --out-dir \"\${REMOTE_ABS}/out_v40\" \
         --vision-ckpt \"\$VIS_CKPT\" \
-        --gcs-dir $GCS_OUT_DIR \
-        --epochs $EPOCHS \
-        --phase-a-epochs $PHASE_A_EPOCHS \
-        --phase-b-human-weight $PHASE_B_HUMAN_WEIGHT \
+        --gcs-dir \"$GCS_OUT_DIR\" \
+        --epochs \"$EPOCHS\" \
+        --phase-a-epochs \"$PHASE_A_EPOCHS\" \
+        --phase-b-human-weight \"$PHASE_B_HUMAN_WEIGHT\" \
         --rollout-max-k 5 \
         --batch-size 32 \
         --workers 6 \
         --flow-workers 6 \
         2>&1 | tee -a \"\$LOG_FILE\"
-    ' >/dev/null 2>&1 & echo \"Launched V4.0 remote training PID=\$!\""
+    ' </dev/null >/dev/null 2>&1 & echo \"Launched V4.0 remote training PID=\$!\""
     ;;
   tail_logs)
     run_ssh "tail -n 80 -f $REMOTE_DIR/out_v40/train_v40_master.log"

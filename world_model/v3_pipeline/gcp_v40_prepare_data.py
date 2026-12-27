@@ -468,13 +468,28 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
     if audit["validMp4WithTelemetryCount"] == 0:
         raise RuntimeError(f"No valid MP4+telemetry pairs found in {args.raw_dir}!")
 
-    # Order extra dirs so Human Masterclass packs are ALWAYS packed FIRST (Priority 0), followed by AI GOLD!
+    # Symlink sorted Human Masterclass packs into `Pack_Human/ep_01..ep_NN` under `--packs-root`
+    # so `pack_v40_memmap_shard.py` assigns Priority `(0, -100.0)` strictly BEFORE `ai_gold` `(0, -95.0)`!
+    # Guarantees all 5 Human packs are packed FIRST (`ord=0..4`, Pack #5 28.7Kf always in `train`, Pack #2 in `val`)
+    # and can NEVER be truncated by `--max-gb` or shifted by skipped AI clips!
+    human_src = args.raw_dir / "human_masterclass_20261227"
+    ai_src = args.raw_dir / "ai_gold"
+    prio0_packs_root = args.raw_dir / "_prio0_human_packs"
+    if prio0_packs_root.exists():
+        shutil.rmtree(prio0_packs_root)
     extra_dirs: List[pathlib.Path] = []
-    for sub_name in ("human_masterclass_20261227", "ai_gold"):
-        cand = args.raw_dir / sub_name
-        if cand.is_dir():
-            extra_dirs.append(cand)
-    if not extra_dirs:
+    human_symlink_count = 0
+    if human_src.is_dir():
+        pack_human_dir = prio0_packs_root / "Pack_Human"
+        pack_human_dir.mkdir(parents=True, exist_ok=True)
+        h_subdirs = sorted([d for d in human_src.iterdir() if d.is_dir() and any(d.glob("*.mp4"))])
+        for idx_h, h_sub in enumerate(h_subdirs, start=1):
+            link_dst = pack_human_dir / f"ep_{idx_h:02d}_{h_sub.name}"
+            os.symlink(str(h_sub.resolve()), str(link_dst))
+            human_symlink_count += 1
+    if ai_src.is_dir():
+        extra_dirs.append(ai_src)
+    if human_symlink_count == 0 and not extra_dirs:
         extra_dirs.append(args.raw_dir)
 
     packer_py = V3_DIR / "pack_v40_memmap_shard.py"
@@ -483,7 +498,7 @@ def cmd_pack(args: argparse.Namespace) -> Dict[str, Any]:
         sys.executable,
         str(packer_py),
         "--packs-only",
-        "--packs-root", str(args.raw_dir / "_no_legacy_packs"),
+        "--packs-root", str(prio0_packs_root if human_symlink_count > 0 else (args.raw_dir / "_no_legacy_packs")),
         "--target-fps", str(args.target_fps),
         "--max-gb", str(args.max_gb),
         "--workers", str(args.workers),
@@ -641,6 +656,11 @@ def run_self_test() -> Dict[str, Any]:
         assert pack_rep["humanDemoFrames"] >= 20, f"Human demo frames missing: {pack_rep}"
         assert pack_rep["audioLabeledFrames"] >= 20, f"Audio labeled frames missing: {pack_rep}"
         assert pack_rep["flowYawLabeledFrames"] >= 20, f"FlowYaw labeled frames missing: {pack_rep}"
+        # Verify Human Masterclass packed strictly BEFORE AI GOLD (Priority 0 `-100.0` vs `-95.0`)!
+        psum = json.loads((out_dir / "pack_v40_summary.json").read_text(encoding="utf-8"))
+        eps = psum.get("episodes") or []
+        assert len(eps) == 2 and eps[0]["kind"] == "human_pack:Pack_Human", f"Human pack did NOT pack first! episodes={eps}"
+        assert eps[0]["split_id"] == 0, f"Human pack #1 (ord=0) should be split_id=0 (train), got {eps[0]}"
 
     report = {
         "status": "PASS",

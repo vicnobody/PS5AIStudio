@@ -966,6 +966,7 @@ class V40WorldModelDataset(Dataset):
             dtype=np.float32,
         )
         z_seq = np.stack([self.z[j] for j in full_idxs]).astype(np.float32)
+        z_now_clean = np.asarray(self.z[i], dtype=np.float32)
 
         mem_info = build_ego_memory_slots(
             i=i,
@@ -1051,6 +1052,7 @@ class V40WorldModelDataset(Dataset):
         a_next = self.act16[i + 1].copy()
 
         # V4.0 H=4 Continuous Action Chunk targets (`[4, 6]`) + per-step policy weight (`[4]`)
+        # Strictly breaks across `ep_id`, `split_id`, or `drop_frame_mask` boundaries!
         a_chunk_gt = np.zeros((ACTION_CHUNK_H, ACTION_CONT_DIM), dtype=np.float32)
         a_chunk_pw = np.zeros((ACTION_CHUNK_H,), dtype=np.float32)
         for h in range(ACTION_CHUNK_H):
@@ -1063,6 +1065,8 @@ class V40WorldModelDataset(Dataset):
             ):
                 a_chunk_gt[h] = self.act16[jh, :ACTION_CONT_DIM]
                 a_chunk_pw[h] = float(self.policy_weight[jh])
+            else:
+                break
 
         img_now_144 = cv2.resize(np.array(self.frames[i]), (SEM_W, SEM_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
@@ -1160,6 +1164,7 @@ class V40WorldModelDataset(Dataset):
         return {
             "global_idx": torch.tensor(int(i), dtype=torch.long),
             "z_seq": torch.from_numpy(z_seq),
+            "z_now_clean": torch.from_numpy(z_now_clean),
             "a_hist": torch.from_numpy(a_hist),
             "dt_seq": torch.from_numpy(dt_seq),
             "vm": torch.from_numpy(vm),
@@ -1331,7 +1336,7 @@ def step_critics_phase_a(
       2. `D_real(z_prev, z_curr)` Spectral-Norm Patch Critic trained via Hinge GAN loss on
          real consecutive transitions vs detached closed-loop & opposite-action rollouts!
     """
-    z0_real = batch["z_seq"][:, -1].detach()
+    z0_real = batch["z_now_clean"].detach()
     z5_real = batch["z_next5"].detach()
     vf5 = batch["valid_f5"].float().squeeze(-1)
     a5_gt = batch["a_exec5"][:, :ACTION_CONT_DIM].float()
@@ -1732,7 +1737,9 @@ def compute_v40_wm_loss(
     gt5_144 = batch["img_next5_144"].float()
     warp_rgb_1 = warp_with_norm_flow(now_144, f1_p, base_grid=grid_144)
     warp_rgb_5 = warp_with_norm_flow(now_144, f5_p, base_grid=grid_144)
-    l_warp_1 = ((warp_rgb_1 - gt_144).abs().mean(dim=(1, 2, 3)) * vf1).sum() / vf1.sum().clamp_min(1.0) + 0.4 * ms_grad_loss(warp_rgb_1, gt_144, 2)
+    l_warp_1 = ((warp_rgb_1 - gt_144).abs().mean(dim=(1, 2, 3)) * vf1).sum() / vf1.sum().clamp_min(1.0) + 0.4 * ms_grad_loss(
+        warp_rgb_1 * vf1.reshape(-1, 1, 1, 1), gt_144 * vf1.reshape(-1, 1, 1, 1), 2
+    )
     l_warp_5 = ((warp_rgb_5 - gt5_144).abs().mean(dim=(1, 2, 3)) * vf5).sum() / vf5.sum().clamp_min(1.0) + 0.3 * ms_grad_loss(
         warp_rgb_5 * vf5.reshape(-1, 1, 1, 1), gt5_144 * vf5.reshape(-1, 1, 1, 1), 2
     )
@@ -1830,7 +1837,7 @@ def compute_v40_wm_loss(
         # Frozen EMA Inverse-Dynamics Discriminator (`D_IDM`) Supervision on 5-step `+a` vs `-a` rollouts!
         if d_idm_ema is not None:
             d_idm_ema.eval()
-            z0_cf = z_now[:b_cf].detach()
+            z0_cf = batch["z_now_clean"][:b_cf].detach()
             ap_mean = a_plus_5[:, :, :ACTION_CONT_DIM].mean(dim=1).float()
             am_mean = a_minus_5[:, :, :ACTION_CONT_DIM].mean(dim=1).float()
             with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=(device_type == "cuda")):
@@ -1853,8 +1860,8 @@ def compute_v40_wm_loss(
                     p.requires_grad_(False)
                 d_real.eval()
 
-                # (a) Realism on 5-step `+a` and `-a` counterfactual dreams
-                z0_cf = z_now[:b_cf].detach()
+                # (a) Realism on 5-step `+a` and `-a` counterfactual dreams (using clean `z_now_clean`!)
+                z0_cf = batch["z_now_clean"][:b_cf].detach()
                 g_logits_l = []
                 for s_idx in (0, 2, 4):
                     p_p = z0_cf if s_idx == 0 else ro_plus["z_preds"][:, s_idx - 1]
@@ -2187,7 +2194,11 @@ def evaluate_gate_e_dream_and_surprise(
             src = list(range(max(ep_s, i - 7), i + 1))
             pad_n = 8 - len(src)
             f_idx = [src[0]] * pad_n + src
-            vm = np.array([0.0] * pad_n + [1.0] * len(src), dtype=np.float32)
+            vm = np.array(
+                [0.0] * pad_n
+                + [0.0 if (j != i and int(dataset.drop_frame_mask[j]) == 1) else 1.0 for j in src],
+                dtype=np.float32,
+            )
             z_sq = np.stack([dataset.z[j] for j in f_idx]).astype(np.float32)
             a_h = (
                 np.stack([
@@ -3428,7 +3439,7 @@ def main() -> None:
     ap.add_argument("--phase-a-epochs", type=int, default=8)
     ap.add_argument("--rollout-max-k", type=int, default=MAX_TRAIN_ROLL_K)
     ap.add_argument("--cf-batch-size", type=int, default=8)
-    ap.add_argument("--critic-warmup-steps", type=int, default=150)
+    ap.add_argument("--critic-warmup-steps", type=int, default=1750)
     ap.add_argument("--phase-b-human-weight", type=float, default=3.5)
     ap.add_argument("--unfreeze-action-flow-in-phase-b", action="store_true")
     ap.add_argument("--gate-e-clips", type=int, default=48)
