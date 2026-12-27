@@ -2114,7 +2114,11 @@ def compute_v40_wm_loss(
     oof_w = (1.0 + 0.5 * batch["mem_is_oof"].float()) * mem_hit_gt
     l_mem_ang = ((1.0 - cos_b) * oof_w).sum() / oof_w.sum().clamp_min(1.0)
 
-    l_stage_done = F.binary_cross_entropy_with_logits(out["stage_done_logit"].float(), batch["stage_done_gt"].float())
+    l_stage_done = F.binary_cross_entropy_with_logits(
+        out["stage_done_logit"].float(),
+        batch["stage_done_gt"].float(),
+        pos_weight=torch.tensor([6.0], device=dev),
+    )
     sk_ids = batch["skill_id_12"]
     sk_valid = sk_ids >= 0
     l_skill = (
@@ -3036,21 +3040,33 @@ def _snapshot_frozen_phase_a_params(
     model: WorldModelV40_CausalFlow_ActionChunk,
     freeze_action_flow: bool = True,
 ) -> Dict[str, torch.Tensor]:
+    """Snapshot BOTH frozen Phase-A parameters AND BatchNorm buffers (`running_mean/var/num_batches_tracked`)."""
     prefixes = model.phase_a_frozen_in_phase_b_prefixes(freeze_action_flow=freeze_action_flow)
-    return {
-        n: p.detach().float().cpu().clone()
-        for n, p in model.named_parameters()
-        if n.startswith(prefixes)
-    }
+    snap: Dict[str, torch.Tensor] = {}
+    for n, p in model.named_parameters():
+        if n.startswith(prefixes):
+            snap["param:" + n] = p.detach().float().cpu().clone()
+    for n, b in model.named_buffers():
+        if n.startswith(prefixes):
+            snap["buf:" + n] = b.detach().float().cpu().clone()
+    return snap
 
 
 def _max_frozen_param_drift(model: WorldModelV40_CausalFlow_ActionChunk, ref: Dict[str, torch.Tensor]) -> float:
+    """Verify 0.000000 drift across BOTH frozen Phase-A parameters AND BatchNorm running buffers."""
     if not ref:
         return 0.0
     mx = 0.0
     for n, p in model.named_parameters():
-        if n in ref:
-            d = float((p.detach().float().cpu() - ref[n]).abs().max().item())
+        k = "param:" + n
+        if k in ref:
+            d = float((p.detach().float().cpu() - ref[k]).abs().max().item())
+            if d > mx:
+                mx = d
+    for n, b in model.named_buffers():
+        k = "buf:" + n
+        if k in ref:
+            d = float((b.detach().float().cpu() - ref[k]).abs().max().item())
             if d > mx:
                 mx = d
     return mx
@@ -4001,7 +4017,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     # Calibration never uses RGB — skip frames reads during dl_va_cal, then restore real RGB for Gate E!
     prev_va_skip_rgb = ds_va.skip_rgb
     ds_va.skip_rgb = True
-    r_l, r_g_soft, b_l, b_g, m_l, m_g, sd_l, sd_g = [], [], [], [], [], [], [], []
+    r_l, r_g_soft, b_l, b_g, m_l, m_g, sd_l, sd_g, sk_l, sk_g = [], [], [], [], [], [], [], [], [], []
     with torch.no_grad():
         for batch in dl_va_cal:
             b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
@@ -4024,17 +4040,34 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             m_g.append(b["mem_hit_gt"].squeeze(-1).float().cpu().numpy())
             sd_l.append(out["stage_done_logit"].squeeze(-1).float().cpu().numpy())
             sd_g.append(b["stage_done_gt"].squeeze(-1).float().cpu().numpy())
+            skm = b["skill_id_12"] >= 0
+            if skm.any():
+                sk_l.append(out["skill_logits"].float()[skm].cpu().numpy())
+                sk_g.append(b["skill_id_12"][skm].cpu().numpy())
     ds_va.skip_rgb = prev_va_skip_rgb
 
     tr_t, rn0, rn1 = fit_temperature_1d(np.concatenate(r_l), np.concatenate(r_g_soft), soft=True) if r_l else (1.0, 0.0, 0.0)
     tb_t, bn0, bn1 = fit_temperature_1d(np.concatenate(b_l), np.concatenate(b_g), soft=False) if b_l else (1.0, 0.0, 0.0)
     tm_t, mn0, mn1 = fit_temperature_1d(np.concatenate(m_l), np.concatenate(m_g), soft=False) if m_l else (1.0, 0.0, 0.0)
     tsd_t, sdn0, sdn1 = fit_temperature_1d(np.concatenate(sd_l), np.concatenate(sd_g), soft=False) if sd_l else (1.0, 0.0, 0.0)
+    if sk_l:
+        sk_lt = torch.from_numpy(np.concatenate(sk_l, axis=0).astype(np.float32))
+        sk_gt = torch.from_numpy(np.concatenate(sk_g, axis=0).astype(np.int64))
+        skn0 = float(F.cross_entropy(sk_lt, sk_gt).item())
+        tsk_t, skn1 = 1.0, skn0
+        for cand_t in np.linspace(0.35, 4.0, 74):
+            val_ce = float(F.cross_entropy(sk_lt / float(cand_t), sk_gt).item())
+            if val_ce < skn1:
+                skn1 = val_ce
+                tsk_t = float(cand_t)
+    else:
+        tsk_t, skn0, skn1 = 1.0, 0.0, 0.0
 
     model.temp_risk.fill_(tr_t)
     model.temp_btn.fill_(tb_t)
     model.temp_mem.fill_(tm_t)
     model.temp_stage_done.fill_(tsd_t)
+    model.temp_skill.fill_(tsk_t)
 
     gate_e_mp4 = os.path.join(args.out_dir, "gate_e_dream_proof.mp4")
     gate_e_json = os.path.join(args.out_dir, "gate_e_report.json")
@@ -4064,6 +4097,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         "mem_nll_before_after": [round(mn0, 4), round(mn1, 4)],
         "temp_stage_done": round(tsd_t, 4),
         "stage_done_nll_before_after": [round(sdn0, 4), round(sdn1, 4)],
+        "temp_skill": round(tsk_t, 4),
+        "skill_nll_before_after": [round(skn0, 4), round(skn1, 4)],
     }
     torch.save(ck, best_ckpt_path)
 

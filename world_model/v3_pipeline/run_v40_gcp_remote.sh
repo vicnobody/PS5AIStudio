@@ -268,6 +268,39 @@ EOF
         --flow-workers 6 \
         \${EXTRA_RESUME_ARGS[@]+\"\${EXTRA_RESUME_ARGS[@]}\"} \
         2>&1 | tee -a \"\$LOG_FILE\"
+      # Stage 4 Automated Visual & Cross-Dream Matrix Proof BEFORE sync_gcs + AUTO_SHUTDOWN=1!
+      if [[ -f \"\${REMOTE_ABS}/out_v40/wm_v40_best.pt\" ]]; then
+        write_status \"stage4_eval\" 0
+        VAL50_MAN=\"\"
+        for cand_m in \"\${REMOTE_ABS}/out_v40/previews_stage2a/v40_val50_manifest.json\" \"\${REMOTE_ABS}/out_v40/v40_val50_manifest.json\"; do
+          if [[ -f \"\$cand_m\" ]]; then VAL50_MAN=\"\$cand_m\"; break; fi
+        done
+        if [[ -z \"\$VAL50_MAN\" ]] && command -v gcloud >/dev/null 2>&1; then
+          gcloud storage cp --project=$GCP_PROJECT --quiet \"$GCS_OUT_DIR/previews_stage2a/v40_val50_manifest.json\" \"\${REMOTE_ABS}/out_v40/v40_val50_manifest.json\" >/dev/null 2>&1 || true
+          [[ -f \"\${REMOTE_ABS}/out_v40/v40_val50_manifest.json\" ]] && VAL50_MAN=\"\${REMOTE_ABS}/out_v40/v40_val50_manifest.json\"
+        fi
+        VAL50_MAN_ARGS=()
+        [[ -n \"\$VAL50_MAN\" ]] && VAL50_MAN_ARGS=(--manifest \"\$VAL50_MAN\")
+        mkdir -p \"\${REMOTE_ABS}/out_v40/stage4_ep16/val50\" \"\${REMOTE_ABS}/out_v40/stage4_ep16/dream_matrix\"
+        python3 -u v3_pipeline/gcp_v40_eval_50_panel.py \
+          --mode v40_worldmodel \
+          --cache-dir \"\${BASE_125K_ABS}\" \
+          --extra-shard-dir \"\${REMOTE_ABS}/shards\" \
+          --vision-ckpt \"\$VIS_CKPT\" \
+          --wm-ckpt \"\${REMOTE_ABS}/out_v40/wm_v40_best.pt\" \
+          \${VAL50_MAN_ARGS[@]+\"\${VAL50_MAN_ARGS[@]}\"} \
+          --out-dir \"\${REMOTE_ABS}/out_v40/stage4_ep16/val50\" \
+          --device cuda \
+          2>&1 | tee -a \"\$LOG_FILE\" || echo \"[V4.0 Remote][WARN] Stage 4 val50 eval returned non-zero\" | tee -a \"\$LOG_FILE\"
+        python3 -u v3_pipeline/gcp_v40_stage4_dream_matrix.py \
+          --base-shard \"\${BASE_125K_ABS}\" \
+          --extra-shard \"\${REMOTE_ABS}/shards\" \
+          --vision-ckpt \"\$VIS_CKPT\" \
+          --wm-ckpt \"\${REMOTE_ABS}/out_v40/wm_v40_best.pt\" \
+          --out-dir \"\${REMOTE_ABS}/out_v40/stage4_ep16/dream_matrix\" \
+          --device cuda \
+          2>&1 | tee -a \"\$LOG_FILE\" || echo \"[V4.0 Remote][WARN] Stage 4 dream matrix eval returned non-zero\" | tee -a \"\$LOG_FILE\"
+      fi
     ' </dev/null >/dev/null 2>&1 & echo \"Launched V4.0 remote training PID=\$!\""
     ;;
   tail_logs)

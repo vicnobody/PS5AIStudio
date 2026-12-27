@@ -199,7 +199,8 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=30)
     ap.add_argument("--max-p50-ms-b1", type=float, default=2.5)
     ap.add_argument("--max-p50-ms-b3", type=float, default=3.8)
-    ap.add_argument("--with-audio", action="store_true", help="Include optional 13th FP16 input `audio_feat8 [B, 8]`")
+    ap.add_argument("--with-audio", dest="with_audio", action="store_true", default=True, help="Include 13th FP16 input `audio_feat8 [B, 8]` (DEFAULT: True!)")
+    ap.add_argument("--no-audio", dest="with_audio", action="store_false", help="Omit `audio_feat8` for legacy 12-input export")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
 
