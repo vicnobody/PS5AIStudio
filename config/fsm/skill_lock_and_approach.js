@@ -643,10 +643,11 @@
       return { ok: false, reason: "aborted_in_menu", finalVehBox: null };
     }
     if (ctx.obs && ctx.obs.s1 === "in_vehicle" && Boolean(ctx.obs.engineRunning)) {
-      // v142-pit167 (#1153 audit nit 1) + v143-pit168: clear post-swim & seated-frozen timers on vehicle entry!
+      // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176: clear post-swim, seated-frozen, & marina-yacht timers on vehicle entry!
       globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
       globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
       globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+      globalThis.__MARINA_YACHT_VETO_SEC__ = 0;
       return { ok: true, reason: "already_in_vehicle", finalVehBox: null };
     }
 
@@ -792,6 +793,11 @@
     let fencedCarTrapSec = 0.0;
     let approachPeakSize = 0.0;
     let approachNoGrowthSec = 0.0;
+    let marinaYachtStallSec = 0.0;
+    let alcoveTrapSec = 0.0;
+    let alcoveTurnSign = 1.0;
+    let ledgeTopDownStallSec = 0.0;
+    let ledgePitchSign = -1.0;
     let wallHugEscapeSec = 0.0;
     let nadirFloorStareSec = 0.0;
     let nadirCameraCooldownSec = 0.0;
@@ -1061,10 +1067,11 @@
       if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning)) {
         inVehConfirmSec += dtProbe;
         if (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.35) {
-          // v142-pit167 (#1153 audit nit 1) + v143-pit168: clear post-swim & seated-frozen timers on vehicle entry!
+          // v142-pit167 (#1153 audit nit 1) + v143-pit168 + v176: clear post-swim, seated-frozen, & marina-yacht timers on vehicle entry!
           globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
           globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
           globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+          globalThis.__MARINA_YACHT_VETO_SEC__ = 0;
           return {
             ok: true,
             reason: "already_in_vehicle",
@@ -1095,6 +1102,9 @@
       }
       if (Number.isFinite(globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__) && globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ > 0) {
         globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = Math.max(0.0, globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ - dtProbe);
+      }
+      if (Number.isFinite(globalThis.__MARINA_YACHT_VETO_SEC__) && globalThis.__MARINA_YACHT_VETO_SEC__ > 0) {
+        globalThis.__MARINA_YACHT_VETO_SEC__ = Math.max(0.0, globalThis.__MARINA_YACHT_VETO_SEC__ - dtProbe);
       }
       if (obs.s1 === "on_foot") {
         const lConf = mgPier ? (Number(mgPier.landConf) || 0.0) : 0.0;
@@ -1743,6 +1753,54 @@
             wallHugEscapeSec = 0.0;
             track.locked = false;
             phase = "acquire_target";
+            // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c12 60s 3-sided concrete alcove cure):
+            // In an enclosed 3-sided concrete alcove (`rawD4 < 0.32 && max(uh) <= 0.58 && vehFrac < 0.01`),
+            // a 90° forward `wall_hug_pivot_escape` (`ly=-0.35`) just walks into the adjacent concrete wall!
+            // Upgrade to a clean 2.4s 180° back-out + open-corridor sprint (`pos:alcove_uturn_escape`)!
+            const uhMaxHug = Math.max(corridor.hood[0], corridor.hood[1], corridor.hood[2]);
+            const hasVfHug = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+            const vfHug = hasVfHug ? Number(obs.vehFrac) : 1.0;
+            if ((corridor.rawD4 < 0.34 || alcoveTrapSec >= 1.5) && uhMaxHug <= 0.64 && vfHug < 0.01) {
+              alcoveTrapSec = 0.0;
+              const aSignH = alcoveTurnSign;
+              alcoveTurnSign = -alcoveTurnSign;
+              let altH = 0.0;
+              while (altH < 2.4 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+                const cAlcH = readCorridor9(ctx.obs);
+                const C_geoAlcH = globalThis.__FSM_DRIVING_CORE__;
+                const geoAlcH = (C_geoAlcH && typeof C_geoAlcH.readMinimapGeoShield === "function") ? C_geoAlcH.readMinimapGeoShield(ctx.obs) : null;
+                let aLxH, aLyH, aRxH;
+                let aBtnsH = [];
+                if (geoAlcH && (geoAlcH.cliffActive || geoAlcH.waterAhead >= 0.35)) {
+                  aLxH = round4(geoAlcH.cliffLx);
+                  aLyH = round4(Math.max(0.0, geoAlcH.cliffLy));
+                  aRxH = round4(geoAlcH.cliffRx);
+                } else if (altH < 1.1 - 1e-6) {
+                  aLxH = round4(0.85 * aSignH);
+                  aLyH = 0.75;
+                  aRxH = round4(0.45 * aSignH);
+                } else {
+                  let dBestIH = 4, dBestVH = -1;
+                  for (let di = 0; di < 9; di++) {
+                    if (cAlcH.D[di] > dBestVH) { dBestVH = cAlcH.D[di]; dBestIH = di; }
+                  }
+                  const xAlcH = CORRIDOR_X[dBestIH];
+                  aLxH = round4(clamp(xAlcH * 0.75, -0.80, 0.80));
+                  aLyH = cAlcH.rawD4 >= 0.36 ? -0.95 : -0.35;
+                  aRxH = round4(clamp(xAlcH * 0.38, -0.42, 0.42));
+                  if (cAlcH.rawD4 >= 0.45) aBtnsH = ["cross"];
+                }
+                yield {
+                  lx: aLxH, ly: aLyH, rx: aRxH, ry: 0, r2: 0, l2: 0,
+                  buttons: aBtnsH, stage: "on_foot", tag: "pos:alcove_uturn_escape",
+                };
+                const adtH = stepDt(ctx.obs);
+                altH += adtH;
+                totalElapsed += adtH;
+                if (cAlcH.rawD4 >= 0.55 && Math.max(cAlcH.hood[0], cAlcH.hood[1], cAlcH.hood[2]) >= 0.70 && altH >= 1.5 - 1e-6) break;
+              }
+              continue;
+            }
             let bestOpenIdx = -1;
             let bestOpenSc = 0.12;
             for (let ri = 0; ri < 9; ri++) {
@@ -1813,21 +1871,34 @@
           const tgtBear = clamp((Number(tgt.cx) - 0.50) * 2.0, -1.0, 1.0);
           return Math.abs(tgtBear - pcAcq.bearing) < 0.45;
         };
-        if (s53Acq.target && !targetMatchesOwnCarDir(s53Acq.target)) {
+        // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c01/c05/c06 marina boardwalk yacht veto):
+        // During 10s post-yacht-abort cooldown while water lies ahead (`waterAhead >= 0.18 && landConf >= 0.25`),
+        // suppress re-locking distant/small water-side yacht blobs (`area < 0.08 && vehFrac < 0.10`).
+        const yachtVetoWaterAheadNow = Boolean(
+          Number(globalThis.__MARINA_YACHT_VETO_SEC__) > 0 &&
+          mgPier &&
+          (Number(mgPier.waterAhead) || 0) >= 0.18 &&
+          (Number(mgPier.landConf) || 0) >= 0.25 &&
+          !((Number(mgPier.waterAhead) || 0) >= 0.95 && (Number(mgPier.waterLeft) || 0) >= 0.95 && (Number(mgPier.waterRight) || 0) >= 0.90) &&
+          (Number(obs.vehFrac) || 0) < 0.10 &&
+          Number(obs.qteCls) !== 1
+        );
+        const isSuppressedWaterYacht = (tgt) => Boolean(yachtVetoWaterAheadNow && tgt && (Number(tgt.area) || 0) < 0.08);
+        if (s53Acq.target && !targetMatchesOwnCarDir(s53Acq.target) && !isSuppressedWaterYacht(s53Acq.target)) {
           track.dipStreak = 0;
           lockOrUpdateTrack(s53Acq.target, dtProbe, 1.0);
           phase = "approach_flank";
           continue;
         }
         const primaryVeh = (s53Acq.onlyFastPassBy || s53Acq.rejectedNonSedanOrOwn) ? null : parseNearestVeh(obs, o.acquireConfMin);
-        if (primaryVeh && !targetMatchesOwnCarDir(primaryVeh)) {
+        if (primaryVeh && !targetMatchesOwnCarDir(primaryVeh) && !isSuppressedWaterYacht(primaryVeh)) {
           track.dipStreak = 0;
           lockOrUpdateTrack(primaryVeh, dtProbe, 1.0);
           phase = "approach_flank";
           continue;
         }
 
-        if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn) {
+        if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn && !yachtVetoWaterAheadNow) {
           const dipTarget = findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta });
           if (dipTarget) {
             track.dipStreak += 1;
@@ -2028,6 +2099,61 @@
         sweepPhaseSec += dt;
 
         const acqMotion = Number((ctx.obs && ctx.obs.motion) || 0);
+        // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c12 60s 3-sided concrete alcove breakout):
+        // When `lock_acquire_target` persists >= 4.0s facing enclosed concrete alcove depth (`rawD4 < 0.32 &&
+        // vehFrac < 0.01 && max(upperHoodLCR) <= 0.58`), execute a clean 2.4s 180° turnaround breakout
+        // (`pos:alcove_uturn_escape`, K6-clean) instead of wall-hugging for 60s!
+        const curObsAlc = ctx.obs || obs || {};
+        const corrAlcNow = readCorridor9(curObsAlc);
+        const uhMaxAlc = Math.max(corrAlcNow.hood[0], corrAlcNow.hood[1], corrAlcNow.hood[2]);
+        const hasVfAlc = curObsAlc.vehFrac !== undefined && curObsAlc.vehFrac !== null && Number.isFinite(Number(curObsAlc.vehFrac));
+        const vfAlc = hasVfAlc ? Number(curObsAlc.vehFrac) : 1.0;
+        if (corrAlcNow.rawD4 < 0.32 && vfAlc < 0.01 && uhMaxAlc <= 0.62 && !track.locked) {
+          alcoveTrapSec += dt;
+          if ((alcoveTrapSec + 1e-6) >= 4.0) {
+            alcoveTrapSec = 0.0;
+            const aSign = alcoveTurnSign;
+            alcoveTurnSign = -alcoveTurnSign;
+            let alt = 0.0;
+            while (alt < 2.4 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+              const cAlc = readCorridor9(ctx.obs);
+              const C_geoAlc = globalThis.__FSM_DRIVING_CORE__;
+              const geoAlc = (C_geoAlc && typeof C_geoAlc.readMinimapGeoShield === "function") ? C_geoAlc.readMinimapGeoShield(ctx.obs) : null;
+              let aLx, aLy, aRx;
+              let aBtns = [];
+              if (geoAlc && (geoAlc.cliffActive || geoAlc.waterAhead >= 0.35)) {
+                aLx = round4(geoAlc.cliffLx);
+                aLy = round4(Math.max(0.0, geoAlc.cliffLy));
+                aRx = round4(geoAlc.cliffRx);
+              } else if (alt < 1.1 - 1e-6) {
+                aLx = round4(0.85 * aSign);
+                aLy = 0.75;
+                aRx = round4(0.45 * aSign);
+              } else {
+                let dBestI = 4, dBestV = -1;
+                for (let di = 0; di < 9; di++) {
+                  if (cAlc.D[di] > dBestV) { dBestV = cAlc.D[di]; dBestI = di; }
+                }
+                const xAlc = CORRIDOR_X[dBestI];
+                aLx = round4(clamp(xAlc * 0.75, -0.80, 0.80));
+                aLy = cAlc.rawD4 >= 0.36 ? -0.95 : -0.35;
+                aRx = round4(clamp(xAlc * 0.38, -0.42, 0.42));
+                if (cAlc.rawD4 >= 0.45) aBtns = ["cross"];
+              }
+              yield {
+                lx: aLx, ly: aLy, rx: aRx, ry: 0, r2: 0, l2: 0,
+                buttons: aBtns, stage: "on_foot", tag: "pos:alcove_uturn_escape",
+              };
+              const adt = stepDt(ctx.obs);
+              alt += adt;
+              totalElapsed += adt;
+              if (cAlc.rawD4 >= 0.55 && Math.max(cAlc.hood[0], cAlc.hood[1], cAlc.hood[2]) >= 0.70 && alt >= 1.5 - 1e-6) break;
+            }
+            continue;
+          }
+        } else if (corrAlcNow.rawD4 >= 0.42 || vfAlc >= 0.03 || uhMaxAlc >= 0.68) {
+          alcoveTrapSec = 0.0;
+        }
         // Pit Stop 6 Fix: Also accumulate balcony/railing frozen timer across `acquire_target` <-> `approach_flank`
         // flickers when pushing forward (`walkLy <= -0.35`) with frozen `upperHoodLCR` and small `vehFrac < 0.14`!
         const acqVehFrac = Number((ctx.obs && ctx.obs.vehFrac) || 0);
@@ -2351,6 +2477,93 @@
         const curAppSize = curVehFracApp >= 0.0
           ? Math.max(curVehFracApp, curPkAreaApp, track.source === "nearest_veh" ? track.emaArea : 0.0)
           : track.emaArea;
+
+        // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c15 60s top-down concrete ledge above white SUV):
+        // When `lock_approach_flank` stalls with low `minimapDiff < 1.0` for >= 4.0s on an elevated/top-down view
+        // (`max(uh) <= 0.66 || motion < 0.80`) without docking (`curAppSize < 0.12 && qteCls !== 1`), re-level camera
+        // pitch cleanly (`qte_lockpick`, `ry = ±0.65`, `pos:ledge_relevel_pitch`) + sidestep/drop-off escape!
+        const uhMaxLedge = Math.max(corridor.hood[0], corridor.hood[1], corridor.hood[2]);
+        const motLedge = Number(curObsFence.motionEma !== undefined && curObsFence.motionEma !== null ? curObsFence.motionEma : curObsFence.motion) || 0.0;
+        if (
+          closeContactStreakSec < 0.04 &&
+          hasMmFence &&
+          mmFence < 1.0 &&
+          Number(curObsFence.qteCls) !== 1 &&
+          curAppSize < 0.12 &&
+          (Number(globalThis.__FSM_SEATED_FROZEN_WALK_SEC__) || 0) < 1.5 &&
+          (uhMaxLedge <= 0.66 || motLedge < 0.80)
+        ) {
+          ledgeTopDownStallSec += dt;
+          if ((ledgeTopDownStallSec + 1e-6) >= 4.0) {
+            ledgeTopDownStallSec = 0.0;
+            fencedCarTrapSec = 0.0;
+            approachNoGrowthSec = 0.0;
+            marinaYachtStallSec = 0.0;
+            track.locked = false;
+            track.holdTicks = 0;
+            phase = "acquire_target";
+            const lPitchRy = Number((0.65 * ledgePitchSign).toFixed(2));
+            ledgePitchSign = -ledgePitchSign;
+            let lpt = 0.0;
+            while (lpt < 0.80 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+              yield {
+                lx: 0, ly: 0, rx: 0, ry: lPitchRy, r2: 0, l2: 0,
+                buttons: [], stage: "qte_lockpick", tag: "pos:ledge_relevel_pitch",
+              };
+              const lpdt = stepDt(ctx.obs);
+              lpt += lpdt;
+              totalElapsed += lpdt;
+            }
+            const leftDepthL = corridor.D[0] + corridor.D[1] + corridor.D[2];
+            const rightDepthL = corridor.D[6] + corridor.D[7] + corridor.D[8];
+            const ledgeEscSign = rightDepthL >= leftDepthL ? 1.0 : -1.0;
+            let lst = 0.0;
+            while (lst < 1.80 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+              const C_geoLdg = globalThis.__FSM_DRIVING_CORE__;
+              const geoLdg = (C_geoLdg && typeof C_geoLdg.readMinimapGeoShield === "function") ? C_geoLdg.readMinimapGeoShield(ctx.obs) : null;
+              const lLx = (geoLdg && (geoLdg.cliffActive || geoLdg.waterAhead >= 0.35)) ? round4(geoLdg.cliffLx) : round4(0.85 * ledgeEscSign);
+              const lLy = (geoLdg && (geoLdg.cliffActive || geoLdg.waterAhead >= 0.35)) ? round4(Math.max(0.0, geoLdg.cliffLy)) : 0.45;
+              const lRx = (geoLdg && (geoLdg.cliffActive || geoLdg.waterAhead >= 0.35)) ? round4(geoLdg.cliffRx) : round4(0.42 * ledgeEscSign);
+              yield {
+                lx: lLx, ly: lLy, rx: lRx, ry: 0, r2: 0, l2: 0,
+                buttons: [], stage: "on_foot", tag: "pos:ledge_sidestep_escape",
+              };
+              const lsdt = stepDt(ctx.obs);
+              lst += lsdt;
+              totalElapsed += lsdt;
+            }
+            continue;
+          }
+        } else if (mmFence >= 1.8 || curAppSize >= 0.14) {
+          ledgeTopDownStallSec = 0.0;
+        }
+
+        // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c01/c05/c06 4+ min marina boardwalk yacht false lock):
+        // When water sits directly ahead on minimap (`waterAhead >= 0.18 && landConf >= 0.25`, immune to 1★ blue flash!)
+        // and we are flanking a small/distant water-side yacht (`curAppSize < 0.10 && qteCls !== 1`), reject after 2.0s
+        // (or immediately upon fenced_car_abort) and execute an inland 180° turn (`pos:marina_yacht_inland_turn`)!
+        const mgYacht = (curObsFence.minimapGeo && typeof curObsFence.minimapGeo === "object") ? curObsFence.minimapGeo : null;
+        const yWA = mgYacht ? (Number(mgYacht.waterAhead) || 0.0) : 0.0;
+        const yWL = mgYacht ? (Number(mgYacht.waterLeft) || 0.0) : 0.0;
+        const yWR = mgYacht ? (Number(mgYacht.waterRight) || 0.0) : 0.0;
+        const yConf = mgYacht ? (Number(mgYacht.landConf) || 0.0) : 0.0;
+        const yBear = (mgYacht && Number.isFinite(Number(mgYacht.landBearing))) ? clamp(Number(mgYacht.landBearing), -1.0, 1.0) : 0.0;
+        const yachtSirenFlashVeto = Boolean(sirenFlashPierSuppressSec > 0 || (yWA >= 0.95 && yWL >= 0.95 && yWR >= 0.90));
+        const waterSideYachtNow = Boolean(
+          curObsFence.s1 === "on_foot" &&
+          mgYacht &&
+          !yachtSirenFlashVeto &&
+          yConf >= 0.25 &&
+          yWA >= 0.18 &&
+          curAppSize < 0.10 &&
+          closeContactStreakSec < 0.04 &&
+          Number(curObsFence.qteCls) !== 1
+        );
+        if (waterSideYachtNow) {
+          marinaYachtStallSec += dt;
+        } else if (yWA < 0.08 || curAppSize >= 0.12) {
+          marinaYachtStallSec = 0.0;
+        }
         if (curAppSize >= approachPeakSize + 0.025 || curAppSize >= 0.12) {
           approachPeakSize = Math.max(approachPeakSize, curAppSize);
           approachNoGrowthSec = 0.0;
@@ -2373,6 +2586,53 @@
           (fencedCarTrapSec + 1e-6) >= 6.0 ||
           (approachNoGrowthSec + 1e-6) >= 5.5
         );
+        if ((marinaYachtStallSec + 1e-6) >= 2.0 || (triggeredFencedOrUnreachable && waterSideYachtNow)) {
+          marinaYachtStallSec = 0.0;
+          fencedCarTrapSec = 0.0;
+          approachNoGrowthSec = 0.0;
+          approachPeakSize = 0.0;
+          ledgeTopDownStallSec = 0.0;
+          track.locked = false;
+          track.holdTicks = 0;
+          phase = "acquire_target";
+          globalThis.__MARINA_YACHT_VETO_SEC__ = 10.0;
+          const inlandSign = Math.abs(yBear) >= 0.30
+            ? (yBear >= 0 ? 1.0 : -1.0)
+            : (yWL > yWR ? 1.0 : -1.0);
+          let myt = 0.0;
+          while (myt < 2.20 && totalElapsed < o.timeoutSec && ctx.obs && ctx.obs.s1 === "on_foot") {
+            const mgYCur = (ctx.obs.minimapGeo && typeof ctx.obs.minimapGeo === "object") ? ctx.obs.minimapGeo : null;
+            const wACur = mgYCur ? (Number(mgYCur.waterAhead) || 0.0) : 0.0;
+            const rACur = mgYCur ? (Number(mgYCur.roadAhead) || 0.0) : 0.0;
+            if (myt >= 0.80 && wACur < 0.05 && rACur >= 0.25) break;
+            const facingWaterNow = wACur >= 0.12;
+            yield {
+              lx: round4(clamp(inlandSign * (facingWaterNow ? 0.85 : 0.55), -0.85, 0.85)),
+              ly: facingWaterNow ? 0.40 : -0.95,
+              rx: round4(clamp(inlandSign * (facingWaterNow ? 0.44 : 0.32), -0.45, 0.45)),
+              ry: 0, r2: 0, l2: 0,
+              buttons: facingWaterNow ? [] : ["cross"],
+              stage: "on_foot",
+              tag: "pos:marina_yacht_inland_turn",
+            };
+            const mydt = stepDt(ctx.obs);
+            myt += mydt;
+            totalElapsed += mydt;
+          }
+          return {
+            ok: false,
+            reason: "marina_yacht_vetoed_inland",
+            marinaYachtVetoed: true,
+            escapedRailing: true,
+            finalVehBox: track.lastBox,
+            stats: {
+              elapsedSec: round3(totalElapsed),
+              acquireSec: round3(acquireSec),
+              approachSec: round3(approachSec),
+              inlandSign: inlandSign,
+            },
+          };
+        }
         if (triggeredFencedOrUnreachable) {
           const wasNoGrowthAbort = (approachNoGrowthSec + 1e-6) >= 5.5;
           fencedCarTrapSec = 0.0;

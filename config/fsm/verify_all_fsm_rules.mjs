@@ -23131,6 +23131,205 @@ test("Pit Stop 206 (#1465/#1466/#1468 v175-map-rail-and-tooltip-cure — 3/3 sel
   assert.ok(resReal && resReal.ok === true && resReal.sold === true && resReal.reason === "car_sold", `genuine Pay 'n' Spray MUST confirm car_sold cleanly, got ${JSON.stringify(resReal)}`);
 });
 
+test("Pit Stop 207 (#1479 v176-onfoot-canopy-marina-alcove-cure — 1/4 Outdoor Tree-Canopy indoor_exit Re-Level & 2-Sweep Cap (E206 c18/c19 184s)): (a) outdoor top-down tree canopy (s1=on_foot, roadFrac=0, uh<0.60, mg.roadAhead=0.35) emits K6-clean alternating qte_lockpick pitch re-level (ry=-0.65 then +0.65) + relevel_horizon_jog and breaks out of indoor_exit after 2 sweeps into street search, (b) genuine s1=indoors still sweeps without prematurely capping!", () => {
+  const hCan = createHost({ matcher: () => 0.0 });
+  hCan.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false });
+  const pitchSigns = [];
+  let jogTicks = 0;
+  let brokeOutToSearch = false;
+  let prevTag = "";
+  for (let i = 0; i < 220; i++) {
+    const r = hCan.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 8.5,
+      motionEma: 8.5,
+      minimapDiff: 1.5,
+      flowMagMean: 0.03,
+      roadFrac: 0.0,
+      vehFrac: 0.0,
+      waterFrac: undefined,
+      upperHoodLCR: [0.27, 0.36, 0.35],
+      corridorDepth9: [0.30, 0.32, 0.35, 0.38, 0.40, 0.38, 0.35, 0.32, 0.30],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.35, landBearing: 0.4, landConf: 0.96 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `tick ${i} MUST have 0 K6 masks (tag=${r.action.tag}, masked=${JSON.stringify(r.flags.lastMaskedInputs)})`);
+    assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false);
+    if (r.action.tag === "pos:indoor_canopy_relevel_pitch") {
+      assert.ok(Math.abs(r.action.ry) >= 0.60, `pitch re-level must set |ry|>=0.60, got ${r.action.ry}`);
+      if (prevTag !== "pos:indoor_canopy_relevel_pitch") pitchSigns.push(Math.sign(r.action.ry));
+    }
+    if (r.action.tag === "pos:relevel_horizon_jog") jogTicks++;
+    if (
+      r.action.tag === "pos:lock_acquire_target" ||
+      r.action.tag === "pos:courtyard_exit_sprint" ||
+      r.action.tag === "mission_scan_for_car" ||
+      r.action.tag === "mission_move_to_car"
+    ) {
+      brokeOutToSearch = true;
+      break;
+    }
+    prevTag = r.action.tag;
+  }
+  assert.ok(pitchSigns.length >= 2, `must emit >=2 alternating canopy pitch re-levels across 2 sweeps, got ${JSON.stringify(pitchSigns)}`);
+  assert.equal(pitchSigns[0], -1, `1st canopy pitch re-level should pull up ry=-0.65, got ${pitchSigns[0]}`);
+  assert.equal(pitchSigns[1], 1, `2nd canopy pitch re-level should alternate ry=+0.65, got ${pitchSigns[1]}`);
+  assert.ok(jogTicks >= 20, `must follow canopy pitch re-level with horizon jog, got ${jogTicks} ticks`);
+  assert.equal(brokeOutToSearch, true, "after 2 consecutive non-indoors sweeps, MUST break out of indoor_exit loop to street search instead of looping 184s!");
+
+  // (b) Genuine s1="indoors" room: keeps sweeping normally without triggering outdoor canopy pitch re-level!
+  const hInd = createHost({ matcher: () => 0.0 });
+  hInd.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false });
+  let indWalkTicks = 0;
+  let indCanopyPitch = 0;
+  for (let i = 0; i < 80; i++) {
+    const r = hInd.tick(makeObs({
+      dt: 0.10, s1: "indoors", motion: 2.0, minimapDiff: 1.5, roadFrac: 0.0, vehFrac: 0.0,
+      upperHoodLCR: [0.30, 0.38, 0.32],
+      corridorDepth9: [0.35, 0.40, 0.42, 0.45, 0.48, 0.45, 0.42, 0.40, 0.35],
+      corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:indoor_exit_corridor_walk" || r.action.tag === "pos:indoor_exit_door_sweep") indWalkTicks++;
+    if (r.action.tag === "pos:indoor_canopy_relevel_pitch") indCanopyPitch++;
+  }
+  assert.ok(indWalkTicks >= 40, `genuine s1=indoors must keep sweeping indoors, got ${indWalkTicks}`);
+  assert.equal(indCanopyPitch, 0, "genuine s1=indoors must not emit outdoor canopy pitch re-level");
+});
+
+test("Pit Stop 207 (#1479 v176-onfoot-canopy-marina-alcove-cure — 2/4 Marina Boardwalk Yacht Target Veto & Inland 180° Turn (E206 c01/c05/c06 4+ min)): (a) marina boardwalk with waterAhead=0.30 & roadAhead=0.633 drops moored yacht target within ~2.0s and turns inland via pos:marina_yacht_inland_turn (0 K6 masks), (b) 1★ blue siren flash (wA=wL=wR=1.0, landConf=0) stays 100% immune!", () => {
+  const hMar = createHost({ matcher: () => 0.0 });
+  hMar.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let yachtTurnTicks = 0;
+  let sawForwardTowardWater = false;
+  let sawRightInland = false;
+  let resMar = null;
+  for (let i = 0; i < 80; i++) {
+    // Turn completes onto inland road once yachtTurnTicks >= 12
+    const turnedInland = yachtTurnTicks >= 12;
+    const r = hMar.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 4.0,
+      minimapDiff: 5.5,
+      roadFrac: 0.15,
+      vehFrac: 0.014,
+      waterFrac: undefined,
+      upperHoodLCR: [0.65, 0.82, 0.88],
+      corridorDepth9: [0.65, 0.72, 0.78, 0.82, 0.85, 0.82, 0.78, 0.72, 0.65],
+      corridorRoad9:  [0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.4, 0.3, 0.2],
+      minimapGeo: turnedInland
+        ? { waterAhead: 0.02, waterLeft: 0.10, waterRight: 0.0, roadAhead: 0.70, landBearing: 0.10, landConf: 0.98 }
+        : { waterAhead: 0.30, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.633, landBearing: 0.95, landConf: 1.0 },
+      traffic: { parkedCarTarget: { present: !turnedInland, cx: 0.90, dist: 0.59, area: 0.02, isMovingFast: false, isSedanCandidate: true } },
+    }));
+    if (r.done) { resMar = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:marina_yacht_inland_turn") {
+      yachtTurnTicks++;
+      if (!turnedInland && r.action.ly < 0) sawForwardTowardWater = true;
+      if (r.action.lx > 0.50 && r.action.rx > 0.25) sawRightInland = true;
+    }
+  }
+  assert.ok(yachtTurnTicks >= 10, `marina boardwalk yacht (wA=0.30, rA=0.633) MUST fire pos:marina_yacht_inland_turn, got ${yachtTurnTicks}`);
+  assert.equal(sawForwardTowardWater, false, "while waterAhead>=0.12, pos:marina_yacht_inland_turn MUST NEVER walk forward into water!");
+  assert.equal(sawRightInland, true, "landBearing=+0.95 must steer inland RIGHT (+lx, +rx)");
+  assert.ok(resMar && resMar.reason === "marina_yacht_vetoed_inland" && resMar.marinaYachtVetoed === true, `expected marina_yacht_vetoed_inland, got ${JSON.stringify(resMar)}`);
+
+  // (b) 1★ blue siren flash (wA=1, wL=1, wR=1, landConf=0) MUST NOT fire pos:marina_yacht_inland_turn!
+  const hSir = createHost({ matcher: () => 0.0 });
+  hSir.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  let sirenYachtTicks = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = hSir.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 3.0, minimapDiff: 4.0, roadFrac: 0.45, vehFrac: 0.04,
+      upperHoodLCR: [0.75, 0.78, 0.75],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.80, 0.78, 0.75, 0.72],
+      corridorRoad9:  [0.8, 0.85, 0.9, 0.92, 0.95, 0.92, 0.9, 0.85, 0.8],
+      minimapGeo: (i % 2 === 0)
+        ? { waterAhead: 1.0, waterLeft: 1.0, waterRight: 1.0, roadAhead: 0.0, landBearing: 0.0, landConf: 0.0 }
+        : { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.9, landBearing: 0.0, landConf: 0.95 },
+      traffic: { parkedCarTarget: { present: true, cx: 0.20, dist: 0.50, area: 0.03, isMovingFast: false, isSedanCandidate: true } },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:marina_yacht_inland_turn") sirenYachtTicks++;
+  }
+  assert.equal(sirenYachtTicks, 0, `1★ blue siren flash MUST emit 0 pos:marina_yacht_inland_turn ticks, got ${sirenYachtTicks}`);
+});
+
+test("Pit Stop 207 (#1479 v176-onfoot-canopy-marina-alcove-cure — 3/4 Dark 3-Sided Concrete Alcove 180° Breakout (E206 c12 60s)): lock_acquire_target trapped >=4.0s facing enclosed alcove (rawD4<0.32, vehFrac<0.01, max(uh)<=0.58) fires K6-clean 180° pos:alcove_uturn_escape back-out + open-corridor sprint!", () => {
+  const hAlc = createHost({ matcher: () => 0.0 });
+  hAlc.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let alcBackTicks = 0;
+  let alcSprintTicks = 0;
+  for (let i = 0; i < 85; i++) {
+    const escaped = alcBackTicks >= 11;
+    const r = hAlc.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 1.5,
+      minimapDiff: 1.8,
+      flowMagMean: 0.025, // above wall_hug 0.015 so ONLY alcove_uturn_escape handles this!
+      roadFrac: 0.17,
+      vehFrac: 0.0,
+      waterFrac: undefined,
+      upperHoodLCR: escaped ? [0.65, 0.72, 0.68] : [0.31, 0.55, 0.56],
+      corridorDepth9: escaped
+        ? [0.60, 0.65, 0.70, 0.75, 0.78, 0.75, 0.70, 0.65, 0.60]
+        : [0.24, 0.25, 0.26, 0.24, 0.23, 0.25, 0.28, 0.26, 0.24],
+      corridorRoad9:  [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:alcove_uturn_escape") {
+      if (r.action.ly > 0.50) alcBackTicks++;
+      else if (r.action.ly < -0.50) alcSprintTicks++;
+    }
+  }
+  assert.ok(alcBackTicks >= 10, `E206 c12 enclosed concrete alcove MUST fire >=1.0s 180° back-out turn in pos:alcove_uturn_escape, got ${alcBackTicks}`);
+  assert.ok(alcSprintTicks >= 1, `alcove_uturn_escape must sprint out once open corridor appears, got ${alcSprintTicks}`);
+});
+
+test("Pit Stop 207 (#1479 v176-onfoot-canopy-marina-alcove-cure — 4/4 Top-Down Concrete Ledge Pitch-Reset & Sidestep Escape (E206 c15 60s)): lock_approach_flank stalled >=4.0s with minimapDiff<1.0 on elevated/top-down view (flw=0.018, uh=[0.55,0.38,0.58], rawD4=0.37) emits K6-clean qte_lockpick pos:ledge_relevel_pitch (ry=-0.65) + pos:ledge_sidestep_escape!", () => {
+  const hLdg = createHost({ matcher: () => 0.0 });
+  hLdg.start("lock_and_approach_target", { timeoutSec: 12.0 });
+  let ledgePitchTicks = 0;
+  let ledgeSideTicks = 0;
+  for (let i = 0; i < 85; i++) {
+    const r = hLdg.tick(makeObs({
+      dt: 0.10,
+      s1: "on_foot",
+      motion: 0.15,
+      motionEma: 0.15,
+      minimapDiff: 0.20,
+      flowMagMean: 0.018, // defeats old fencedCarStallNow (<0.012) & updateFrozenSeatedWalk!
+      roadFrac: 0.78,
+      vehFrac: 0.06,
+      waterFrac: undefined,
+      upperHoodLCR: [0.55, 0.38, 0.58], // >0.36 defeats fencedWallBlocked!
+      corridorDepth9: [0.40, 0.42, 0.45, 0.40, 0.37, 0.40, 0.52, 0.55, 0.58],
+      corridorRoad9:  [0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.75, 0.7, 0.65],
+      traffic: { parkedCarTarget: { present: true, cx: 0.05, dist: 0.55, area: 0.045, isMovingFast: false, isSedanCandidate: true } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `tick ${i} MUST have 0 K6 masks (tag=${r.action.tag}, masked=${JSON.stringify(r.flags.lastMaskedInputs)})`);
+    assert.equal(r.action.r2 > 0 && r.action.l2 > 0, false);
+    if (r.action.tag === "pos:ledge_relevel_pitch") {
+      assert.equal(r.action.ry, -0.65);
+      ledgePitchTicks++;
+    }
+    if (r.action.tag === "pos:ledge_sidestep_escape") {
+      assert.ok(r.action.lx > 0.50, `deeper RIGHT corridor must sidestep RIGHT, got lx=${r.action.lx}`);
+      ledgeSideTicks++;
+    }
+  }
+  assert.ok(ledgePitchTicks >= 7, `E206 c15 top-down ledge stall MUST emit 0.8s pos:ledge_relevel_pitch, got ${ledgePitchTicks}`);
+  assert.ok(ledgeSideTicks >= 16, `E206 c15 ledge escape MUST follow pitch reset with 1.8s pos:ledge_sidestep_escape, got ${ledgeSideTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

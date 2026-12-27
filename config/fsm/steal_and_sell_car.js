@@ -3072,6 +3072,9 @@
           const initialScanSign = computePreferredScanSign(ctx.obs);
           let indoorCircleCooldownSec = 0;
           let indoorExitSweeps = 0;
+          let indoorNonIndoorsSweeps = 0;
+          let indoorCanopyCooldownSec = 0;
+          let indoorCanopyPitchSign = -1.0;
           let indoorZeroMmSec = 0;
           let indoorFoliageRevTried = false;
 
@@ -3220,6 +3223,14 @@
             );
             const hoodInPre = Array.isArray(obsInPre.upperHoodLCR) && obsInPre.upperHoodLCR.length >= 3
               ? obsInPre.upperHoodLCR : [0.85, 0.85, 0.85];
+            const hasStoreBackPromptPre = Boolean(
+              obsInPre.s1 === "indoors" ||
+              (Number(obsInPre.bottomRightPromptBrightFrac) || 0) >= 0.03 ||
+              (typeof globalThis.matchPhoneBackCircle === "function" && globalThis.matchPhoneBackCircle(ctx, obsInPre))
+            );
+            if (obsInPre.s1 === "indoors" || !isIndoorZeroCarContext(obsInPre)) {
+              indoorNonIndoorsSweeps = 0;
+            }
             const enclosedOrStoreUi = Boolean(
               obsInPre.s1 === "indoors" ||
               (!onWaterfrontSeawallPre && (
@@ -3228,7 +3239,7 @@
                 Math.min(Number(hoodInPre[0]) || 0.85, Number(hoodInPre[1]) || 0.85, Number(hoodInPre[2]) || 0.85) < 0.60
               ))
             );
-            if (!globalShadow && !useAssumeAtDoor && hasOnFootCorridorObs(ctx.obs) && isIndoorZeroCarContext(ctx.obs) && enclosedOrStoreUi) {
+            if (!globalShadow && !useAssumeAtDoor && hasOnFootCorridorObs(ctx.obs) && isIndoorZeroCarContext(ctx.obs) && enclosedOrStoreUi && (hasStoreBackPromptPre || indoorCanopyCooldownSec <= 0)) {
               const obsIn0 = ctx.obs || {};
               const hasStoreBackPrompt = Boolean(
                 obsIn0.s1 === "indoors" ||
@@ -3391,9 +3402,82 @@
                   indoorFoliageRevTried = false;
                 }
               }
-              if (ctx.obs && isIndoorZeroCarContext(ctx.obs)) {
+              // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c17..c19 184s outdoor tree-canopy indoor_exit loop!):
+              // When `s1 !== "indoors"` (no store UI) and we either hit >=2 consecutive sweeps OR minimap confirms outdoor
+              // road ahead (`roadAhead >= 0.15 && roadFrac < 0.02`, camera pitched 90° down into tree foliage!), inject a
+              // K6-clean `0.80s` `qte_lockpick` pitch re-level (`ry = ±0.65`, alternating each cycle!) + `2.2s` horizon-jog
+              // sprint, and cap consecutive non-indoors sweeps at `2` (10s cooldown -> falls through to street search!).
+              const obsInEnd = ctx.obs || {};
+              const mgInEnd = (obsInEnd.minimapGeo && typeof obsInEnd.minimapGeo === "object") ? obsInEnd.minimapGeo : null;
+              if (obsInEnd.s1 === "indoors") {
+                indoorNonIndoorsSweeps = 0;
+              } else if (!hasStoreBackPrompt) {
+                indoorNonIndoorsSweeps++;
+                const outdoorRoadOnMinimap = Boolean(
+                  mgInEnd &&
+                  (Number(mgInEnd.roadAhead) || 0) >= 0.15 &&
+                  (Number(obsInEnd.roadFrac) || 0) < 0.02
+                );
+                if (
+                  obsInEnd.s1 === "on_foot" &&
+                  isIndoorZeroCarContext(obsInEnd) &&
+                  (indoorNonIndoorsSweeps >= 2 || outdoorRoadOnMinimap)
+                ) {
+                  const canopyRy = Number((0.65 * indoorCanopyPitchSign).toFixed(2));
+                  indoorCanopyPitchSign = -indoorCanopyPitchSign;
+                  let cpr = 0;
+                  while (cpr < 0.80 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                    cycleYielded = true;
+                    yield {
+                      lx: 0, ly: 0, rx: 0, ry: canopyRy, r2: 0, l2: 0,
+                      buttons: [], stage: "qte_lockpick", tag: "pos:indoor_canopy_relevel_pitch",
+                    };
+                    const cpdt = stepDt(ctx.obs);
+                    cpr += cpdt;
+                    onFootNoVehicleSec += cpdt;
+                  }
+                  // Follow with 2.2s GTA native horizon-leveling forward jog (strictly water-shielded!)
+                  let cjg = 0;
+                  while (cjg < 2.2 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                    const oCj = ctx.obs || {};
+                    if ((Number(oCj.roadFrac) || 0) >= 0.05 || (Number(oCj.vehFrac) || 0) >= 0.08) break;
+                    const C_cj = globalThis.__FSM_DRIVING_CORE__;
+                    const geoCj = (C_cj && typeof C_cj.readMinimapGeoShield === "function") ? C_cj.readMinimapGeoShield(oCj) : null;
+                    cycleYielded = true;
+                    if (geoCj && (geoCj.cliffActive || geoCj.waterAhead >= 0.25)) {
+                      yield { lx: geoCj.cliffLx, ly: Math.max(0.0, geoCj.cliffLy), rx: geoCj.cliffRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                    } else {
+                      const d9Cj = Array.isArray(oCj.corridorDepth9) && oCj.corridorDepth9.length >= 9 ? oCj.corridorDepth9 : null;
+                      let jLxCj = 0.0;
+                      let jRxCj = 0.0;
+                      if (d9Cj) {
+                        let bIdxCj = 4, bValCj = -1;
+                        for (let bi = 0; bi < 9; bi++) {
+                          const dv = Number(d9Cj[bi]) || 0;
+                          if (dv > bValCj) { bValCj = dv; bIdxCj = bi; }
+                        }
+                        const CORR_CJ = [-0.88, -0.66, -0.44, -0.22, 0.0, 0.22, 0.44, 0.66, 0.88];
+                        jLxCj = Number(Math.max(-0.65, Math.min(0.65, CORR_CJ[bIdxCj] * 0.70)).toFixed(3));
+                        jRxCj = Number(Math.max(-0.35, Math.min(0.35, jLxCj * 0.45)).toFixed(3));
+                      }
+                      yield { lx: jLxCj, ly: -0.95, rx: jRxCj, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:relevel_horizon_jog" };
+                    }
+                    const cjdt = stepDt(ctx.obs);
+                    cjg += cjdt;
+                    onFootNoVehicleSec += cjdt;
+                  }
+                  if (indoorNonIndoorsSweeps >= 2) {
+                    indoorNonIndoorsSweeps = 0;
+                    indoorCanopyCooldownSec = 10.0;
+                  }
+                }
+              }
+              if (ctx.obs && isIndoorZeroCarContext(ctx.obs) && (ctx.obs.s1 === "indoors" || hasStoreBackPrompt || indoorCanopyCooldownSec <= 0)) {
                 continue;
               }
+            }
+            if (indoorCanopyCooldownSec > 0) {
+              indoorCanopyCooldownSec = Math.max(0, indoorCanopyCooldownSec - 2.0);
             }
 
             // Pit Stop 34 (#603 Fix B — Zero-Car Pedestrian Courtyard Escape):
