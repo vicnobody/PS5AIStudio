@@ -531,11 +531,15 @@ def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
         if not line or any(tok in line for tok in price_tokens):
             continue
         low = line.lower()
-        # Miles: 0.68 英里 / 0.40-英里 / 1.12 mi / 0,72 英里
-        m = re.search(r"(\d+(?:[.,]\d+)?)[\s\-_·•~]*(?:英里|miles?|mi\b)", low)
+        # Miles: 0.68 英里 / 0.40-英里 / 0.77 英量 (426x240 CJK glyph confusion) / 1.12 mi / 0,72 英里
+        m = re.search(
+            r"(?:(\d+[.,]\d+)[\s\-_·•~]*(?:英[里量重黑理哩甲田日]|miles?|mi\b)|(\d+)[\s\-_·•~]*(?:英里|英哩|miles?|mi\b))",
+            low,
+        )
         if m:
             try:
-                val = float(m.group(1).replace(",", "."))
+                num_s = m.group(1) or m.group(2)
+                val = float(num_s.replace(",", "."))
                 km = val * 1.60934
                 if 0.005 <= km <= 20.0:
                     return round(km, 4)
@@ -550,8 +554,8 @@ def _parse_hud_distance_km(ocr_lines: List[str]) -> Optional[float]:
                     return round(km, 4)
             except Exception:
                 pass
-        # Feet: 154 英尺 / 154-英尺 / 1,250 ft
-        m = re.search(r"(\d[\d,]*)[\s\-_·•~]*(?:英尺|英呎|呎|feet|ft\b)", low)
+        # Feet: 154 英尺 / 154-英尺 / 450 英只 / 1,250 ft
+        m = re.search(r"(\d[\d,]*)[\s\-_·•~]*(?:英[尺呎只兄尸盡尽民]|呎|feet|ft\b)", low)
         if m:
             try:
                 ft = float(m.group(1).replace(",", ""))
@@ -710,6 +714,7 @@ class EpochScoreEngine:
 
         # Scoreboard V2: Goal-approach distance, driving quality & tiered sells
         self.dist_closed_km: float = 0.0
+        self.hud_dist_reads: int = 0
         self._cycle_initial_dist_km: Optional[float] = None
         self._cycle_best_min_dist_km: Optional[float] = None
         self._last_accepted_dist_km: Optional[float] = None
@@ -1702,6 +1707,7 @@ class EpochScoreEngine:
         if accepted_dist_km is not None:
             self._last_accepted_dist_km = accepted_dist_km
             self._last_accepted_dist_t = t_sec
+            self.hud_dist_reads += 1
 
         delta_closed_this_tick = 0.0
         if not is_dead_tick and not is_idle_cutscene:
@@ -2096,6 +2102,7 @@ class EpochScoreEngine:
             "legacyS": round(self.legacy_S, 2),
             "Q_drive": round(self.Q_drive, 3),
             "distClosedKm": round(self.dist_closed_km, 3),
+            "hudDistKm": round(float(accepted_dist_km), 3) if accepted_dist_km is not None else None,
             "dS": round(self.dS, 3),
             "dS_raw": round(self.dS_raw, 3),
             "B": round(self.B, 2),
@@ -2180,6 +2187,8 @@ class EpochScoreEngine:
                 "gpsDrivingSec": round(self.gps_driving_sec, 1),
                 "missionSfSec": round(self.mission_sf_sec, 1),
                 "distClosedKm": round(self.dist_closed_km, 3),
+                "hudDistKm": round(float(self._last_accepted_dist_km), 3) if self._last_accepted_dist_km is not None else None,
+                "hudDistReads": int(self.hud_dist_reads),
                 "crashesPerMin": self.crashes_per_min(),
                 "crashEvents": int(self._crash_events),
                 "flipsPerSec": self.flips_per_sec(),
@@ -4233,11 +4242,17 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
 
     # Scoreboard V2 Audit #23: Offline-Runner HUD Compass Distance OCR (`HudCompassDistOcr` -> 0% :8766 cruise OCR overhead!)
     assert abs((_parse_hud_distance_km(["0.40-英里"]) or 0.0) - 0.6437) < 0.001, "Hyphen-noise '0.40-英里' must parse to 0.6437 km"
+    assert abs((_parse_hud_distance_km(["0.77 英量"]) or 0.0) - 1.2392) < 0.001, "426x240 CJK glyph confusion '0.77 英量' must parse to 1.2392 km"
+    assert abs((_parse_hud_distance_km(["450 英只"]) or 0.0) - 0.1372) < 0.001, "426x240 CJK feet confusion '450 英只' must parse to 0.1372 km"
     compass_test = HudCompassDistOcr()
     real_e158_p = Path("/tmp/e158_live_end.jpg")
     if real_e158_p.exists():
         d_e158, ln_e158 = compass_test.read_distance_km(real_e158_p.read_bytes())
         assert d_e158 is not None and abs(d_e158 - 0.6437) < 0.02, f"Real E158 frame must read 0.40 mi (~0.644 km), got {d_e158} ({ln_e158})"
+    real_e163_p = Path("/tmp/e163_live_end.jpg")
+    if real_e163_p.exists():
+        d_e163, ln_e163 = compass_test.read_distance_km(real_e163_p.read_bytes())
+        assert d_e163 is not None and abs(d_e163 - 1.2392) < 0.02, f"Real E163 frame must read 0.77 mi (~1.239 km), got {d_e163} ({ln_e163})"
     for ref_p_str, exp_km in (
         ("/tmp/e145_day_sunlit_720p.png", 0.6920),
         ("/tmp/e143_night_dark_720p.png", 0.7242),
@@ -4262,6 +4277,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
             hud_dist_km=round(mi_val * 1.60934, 4),
         )
     assert abs(eng_hud.dist_closed_km - 0.853) < 0.01, f"E158 hud_dist_km replay must close ~0.853 km with empty v3LiveOCRSample, got {eng_hud.dist_closed_km}"
+    assert eng_hud.hud_dist_reads == 10 and eng_hud.to_live_payload()["current"]["hudDistReads"] == 10 and eng_hud.series[-1]["hudDistKm"] is not None, "hudDistKm / hudDistReads telemetry must be logged"
     # Confirm stealToSellDistKm captured 0.64 mi = 1.03 km (>= 1.0 km full tier!) when sold!
     eng_hud.step(
         {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.0, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["給點顏色噴漆店 已元交您 $2,950"]},
