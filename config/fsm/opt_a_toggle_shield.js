@@ -1570,11 +1570,13 @@
         }
       }
 
-      // Rule B2 (User High-Priority Driving Audit #482): Proactive Predictive Oncoming-Car Avoidance
-      // Fires 0.8s BEFORE bumper impact when moving (`motion >= 2.2`):
+      // Rule B2 (User High-Priority Driving Audit #482 + v127-pit148 #1069 Direct User Driving Physics):
+      // Proactive Brake-First Obstacle & Oncoming-Car Avoidance ("閃避車子也是，煞車是第一步，也可以煞車時轉向!"):
+      // Fires BEFORE bumper impact when moving (`motion >= 2.2`):
       //   uC < 0.36 OR (closingRateC > 0.25 && uC < 0.48) OR (riskProb >= 0.48 && uC < 0.42)
-      // Steers decisively toward the deeper/wider side (`corridorDepth9` left vs right + `uL` vs `uR`)
-      // and tapers throttle (`r2 <= 0.25`) or applies light braking (`l2 = 0.45`)!
+      //   OR (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && closingRateC >= 0.08 && uC < 0.55)
+      // Step 1 is ALWAYS Brake + Steer (`r2 = 0, l2 = 0.35..0.70` when `egoSpeed >= 0.22` & moving forward)
+      // OR Pure Coast + Steer (`r2 = 0, l2 = 0` when `egoSpeed < 0.22`, anti-reverse guard!) — NEVER full-throttle swerve!
       if (!activeTag && motion >= 2.2) {
         const closingRateC = Math.max(
           Number(obs.closingRateC) || 0,
@@ -1585,7 +1587,8 @@
         const proactiveAvoidCond =
           uC < 0.36 ||
           (closingRateC > 0.25 && uC < 0.48) ||
-          (riskProb >= 0.48 && uC < 0.42);
+          (riskProb >= 0.48 && uC < 0.42) ||
+          (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && closingRateC >= 0.08 && uC < 0.55);
         if (proactiveAvoidCond && toggles.upperHoodShield) {
           let leftDepth = uL;
           let rightDepth = uR;
@@ -1604,16 +1607,38 @@
             if (rightDepth >= 0.40) rightClear += 0.35 * rightRoadAvg;
           }
           const avoidSign = (rightClear >= leftClear) ? 1.0 : -1.0;
-          const needLightBrake = ((uC < 0.28) || (closingRateC > 0.35 && uC < 0.42) || (riskProb >= 0.60)) && C.canBrakeForward(obs);
+          const rollingForAvoidBrake = (obs.minimapDiff === undefined || obs.minimapDiff === null || !Number.isFinite(Number(obs.minimapDiff)))
+            ? true
+            : (Number(obs.minimapDiff) >= 3.5);
           let rawAvoidLx = 0.0;
-          if (needLightBrake) {
-            act.l2 = 0.45;
-            act.r2 = 0;
-            rawAvoidLx = avoidSign * 0.78;
+          if (egoInfo.hasEgoField) {
+            // v127-pit148 Brake-First + Simultaneous Steer:
+            const avoidSev = clamp(
+              Math.max((0.55 - uC) / 0.35, (closingRateC - 0.08) / 0.35, (riskProb - 0.45) / 0.35),
+              0.0,
+              1.0
+            );
+            rawAvoidLx = avoidSign * clamp(0.62 + 0.16 * avoidSev, 0.62, 0.78);
+            if (egoInfo.egoSpeed >= 0.22 && rollingForAvoidBrake) {
+              act.r2 = 0.0;
+              act.l2 = clamp(0.35 + 0.35 * avoidSev, 0.35, 0.70);
+            } else {
+              // Below egoSpeed < 0.22 (or dead-slow mmDiff): pure coast + steer (NEVER reverse gear, NEVER >0.25 throttle!)
+              act.r2 = 0.0;
+              act.l2 = 0.0;
+            }
           } else {
-            act.r2 = Math.min(act.r2 > 0 ? act.r2 : 0.25, 0.25);
-            act.l2 = 0;
-            rawAvoidLx = avoidSign * 0.72;
+            // Backward-compatible legacy path when obs.egoSpeed is omitted
+            const needLightBrake = ((uC < 0.28) || (closingRateC > 0.35 && uC < 0.42) || (riskProb >= 0.60)) && C.canBrakeForward(obs);
+            if (needLightBrake) {
+              act.l2 = 0.45;
+              act.r2 = 0;
+              rawAvoidLx = avoidSign * 0.78;
+            } else {
+              act.r2 = Math.min(act.r2 > 0 ? act.r2 : 0.25, 0.25);
+              act.l2 = 0;
+              rawAvoidLx = avoidSign * 0.72;
+            }
           }
           // Pit Stop 114 (#961 v110-pit114): Route `proactive_depth_avoid` through `applySteeringDynamics` (`emergency: true`, `7.5/s`!)
           // so alternating `proactive_depth_avoid <-> corridor_sf_drive` NEVER causes `±1.5` 1-frame snaps while keeping full emergency agility!
@@ -2575,9 +2600,31 @@
               emergency: urgentAvoidDyn,
               intentionalSharpTurn: sharpIntentNow,
               speedKv: 2.0,
+              enableFlowYawDamp: C.ENABLE_VISUAL_GYRO_DAMP,
               flowYawRate: obsForCorridor.flowYawRate,
               maxSteer: liveCfg.corridorParams.maxSteer,
             });
+          }
+          // v127-pit148 (#1069 Phase 2 Post-Dynamics Apex Throttle Cap): enforce angle-coupled cap on final smoothed lx
+          // when genuinely moving (`motion >= 1.5 && egoSpeed >= 0.22`, preserving boat shore-return, dead-stop launch, & blind-90 slow glide)!
+          const geoBoatHNow = Boolean(
+            obs.minimapGeo && typeof obs.minimapGeo === "object" &&
+            (Number(obs.minimapGeo.landConf) || 0) >= 0.35 &&
+            (Number(obs.minimapGeo.waterAhead) || 0) >= 0.50 &&
+            (Number(obs.minimapGeo.roadAhead) || 0) < 0.05
+          );
+          if (typeof C.computeCornerApexR2Cap === "function" && Number(act.l2) <= 0.05 && !geoBoatHNow && motion >= 1.5 && (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.22)) {
+            const mmNowApex = (obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff)))
+              ? Number(obs.minimapDiff)
+              : 99.0;
+            const isDeadStopLaunchNow = mmNowApex < 4.5 && uC >= 0.55;
+            const isDarkFov90Slow = (Number(obsForCorridor.minimapGpsConf) || 0) >= 0.55 && (Number(obsForCorridor.minimapTurnAhead) || 0) >= 0.65 && egoInfo.hasEgoField && egoInfo.egoSpeed < 0.28;
+            if (!isDeadStopLaunchNow && !isDarkFov90Slow) {
+              const postDynCap = C.computeCornerApexR2Cap(act.lx, obsForCorridor.minimapNearSteer, obsForCorridor.minimapGpsConf);
+              if (postDynCap < 1.0) {
+                act.r2 = Math.min(Number(act.r2) || 0.0, postDynCap);
+              }
+            }
           }
           // Pit Stop 87 (#850 Stage-5.5.2 Early Approach Slowdown `193ft -> 123ft`, `destDistNorm <= 0.90`):
           if (liveDestInH && liveDestDistH <= 0.90) {
@@ -2604,9 +2651,22 @@
                 emergency: uC < 0.25,
                 intentionalSharpTurn: Math.abs(act.lx) >= 0.55,
                 speedKv: 2.0,
+                enableFlowYawDamp: C.ENABLE_VISUAL_GYRO_DAMP,
                 flowYawRate: obsForCorridor.flowYawRate,
                 maxSteer: liveCfg.corridorParams.maxSteer,
               });
+            }
+            const geoBoatLowNow = Boolean(
+              obs.minimapGeo && typeof obs.minimapGeo === "object" &&
+              (Number(obs.minimapGeo.landConf) || 0) >= 0.35 &&
+              (Number(obs.minimapGeo.waterAhead) || 0) >= 0.50 &&
+              (Number(obs.minimapGeo.roadAhead) || 0) < 0.05
+            );
+            if (typeof C.computeCornerApexR2Cap === "function" && Number(act.l2) <= 0.05 && !geoBoatLowNow && motion >= 1.5 && (!egoInfo.hasEgoField || egoInfo.egoSpeed >= 0.22)) {
+              const postDynCap2 = C.computeCornerApexR2Cap(act.lx, obsForCorridor.minimapNearSteer, obsForCorridor.minimapGpsConf);
+              if (postDynCap2 < 1.0) {
+                act.r2 = Math.min(Number(act.r2) || 0.0, postDynCap2);
+              }
             }
             activeTag = makeTag("corridor_sf_drive", toggles, true);
             corridorTookOver = true;

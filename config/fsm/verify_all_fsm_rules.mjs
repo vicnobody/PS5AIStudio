@@ -5100,7 +5100,11 @@ test("Survival SF: evade_police_sf (vehicle roadblock swerve + pinned J-turn rev
     assert.equal(step.flags.actionMaskStage, "driving");
     if (step.action.tag === "pos:evade_police_drive") {
       sawEvadeDrive = true;
-      assert.ok(step.action.r2 >= 0.70, `expected high escape throttle R2>=0.70, got ${step.action.r2}`);
+      if (Math.abs(step.action.lx) < 0.22) {
+        assert.ok(step.action.r2 >= 0.70, `expected high straight escape throttle R2>=0.70, got ${step.action.r2}`);
+      } else if (Math.abs(step.action.lx) >= 0.28) {
+        assert.ok(step.action.r2 <= 0.48 + 1e-6, `v127-pit148 turning apex throttle cap MUST hold <=0.48 while steering |lx|>=0.28, got r2=${step.action.r2} lx=${step.action.lx}`);
+      }
       assert.equal(step.action.l2, 0, "must not brake while escaping cleanly");
     }
     if (step.action.tag === "pos:evade_police_swerve") {
@@ -7488,11 +7492,11 @@ test("Pit Stop 24 (#558 e24_c06_late.jpg & e24_end_frame.jpg): Sharp 90-deg Mint
     corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.85, 0.84, 0.83, 0.82],
     corridorRoad9: [0.40, 0.55, 0.70, 0.80, 0.85, 0.85, 0.82, 0.78, 0.75],
   });
-  // (a) High-speed approach (egoSpeed=0.42) -> light trail-brake (r2=0.0, l2=0.28)
+  // (a) High-speed approach (egoSpeed=0.42) -> proportional trail-brake (r2=0.0, l2 in [0.28..0.55]) while steering!
   const stFast = host.tick(sharpRightObs(0.42, 4.5));
   assert.equal(stFast.flags.lastMaskedInputs.length, 0);
   assert.equal(stFast.action.r2, 0.0, `sharp 90-deg turn at egoSpeed=0.42 must cut throttle (r2=0), got ${stFast.action.r2}`);
-  assert.ok(Math.abs(stFast.action.l2 - 0.28) < 1e-6, `sharp 90-deg turn at egoSpeed=0.42 must trail-brake l2=0.28, got ${stFast.action.l2}`);
+  assert.ok(stFast.action.l2 >= 0.28 - 1e-6 && stFast.action.l2 <= 0.55 + 1e-6, `sharp 90-deg turn at egoSpeed=0.42 must trail-brake l2 in [0.28..0.55], got ${stFast.action.l2}`);
   assert.ok(stFast.action.lx > 0.15, `must keep steering into right turn during trail-brake, got lx=${stFast.action.lx}`);
 
   // (b) Mid-speed cornering (egoSpeed=0.30) -> Pit Stop 59 strict r2/l2 mutual exclusion (r2<=0.28, l2===0 — NEVER brake+gas together!)
@@ -10139,7 +10143,8 @@ test("v62-stage5 (#735 Epoch 60 c06 276ft corner pole fix): evade_police_drive t
   }));
   assert.equal(rHot.flags.lastMaskedInputs.length, 0);
   assert.equal(rHot.action.tag, "pos:evade_police_drive");
-  assert.ok(rHot.action.r2 <= 0.48 + 1e-6 && rHot.action.r2 >= 0.45, `evade_police_drive must pre-taper to r2<=0.48 (anti-bust >=0.45) on tA=1.0, fSt=-1.0, ego=0.43, got r2=${rHot.action.r2}`);
+  assert.equal(rHot.action.r2, 0.0, `v127-pit148 high-speed evade corner (tA=1.0, fSt=-1.0, ego=0.43>=0.34) must trail-brake r2=0, got r2=${rHot.action.r2}`);
+  assert.ok(rHot.action.l2 >= 0.28 && rHot.action.l2 <= 0.55 + 1e-6, `v127-pit148 high-speed evade corner must apply trail-brake l2 in [0.28..0.55], got l2=${rHot.action.l2}`);
 });
 
 test("Pit Stop 62 (#744 v63-pit62 Stage-5 leadCar in-lane filter): Side-parked cars (|cx|>0.38, e.g. cx=0.60, dist=0.16) NEVER trigger false ACC throttle cuts or close-range braking, while true in-lane leadCar (|cx|<=0.38) still brakes/ACC-matches cleanly", () => {
@@ -15458,12 +15463,15 @@ test("Pit Stop 146 (#1055 v126-pit146 — 3/3 Stage-5.6.7 obs.flowYawRate D-Term
   const C = hD.sandbox.__FSM_DRIVING_CORE__;
   const dt60 = 1 / 60;
 
-  // (a) Shadow observe-only default (`enableFlowYawDamp` omitted/false): even saturated stationary `flowYawRate=-1.0` injects 0.0000 offset!
+  // (a) Zero-bias stationary gyro (`flowYawRate=0.0`) AND explicit shadow opt-out (`enableFlowYawDamp: false`) inject 0.0000 offset!
   const sNoYaw = C.createSteeringDynamicsState();
-  const sShadowSat = C.createSteeringDynamicsState();
+  const sZeroYaw = C.createSteeringDynamicsState();
+  const sShadowOff = C.createSteeringDynamicsState();
   const lxNoYaw = C.applySteeringDynamics(sNoYaw, 0.35, 0.35, dt60, { speedKv: 2.0 });
-  const lxShadowSat = C.applySteeringDynamics(sShadowSat, 0.35, 0.35, dt60, { speedKv: 2.0, flowYawRate: -1.0 });
-  assert.ok(Math.abs(lxNoYaw - lxShadowSat) < 1e-9, "default shadow observe-only mode MUST ignore saturated stationary flowYawRate=-1.0 (0.0000 offset)!");
+  const lxZeroYaw = C.applySteeringDynamics(sZeroYaw, 0.35, 0.35, dt60, { speedKv: 2.0, flowYawRate: 0.0 });
+  const lxShadowOff = C.applySteeringDynamics(sShadowOff, 0.35, 0.35, dt60, { speedKv: 2.0, enableFlowYawDamp: false, flowYawRate: -1.0 });
+  assert.ok(Math.abs(lxNoYaw - lxZeroYaw) < 1e-9, "Stage-5.6.7b zero-bias parked flowYawRate=0.0 MUST inject 0.0000 offset!");
+  assert.ok(Math.abs(lxNoYaw - lxShadowOff) < 1e-9, "explicit enableFlowYawDamp=false MUST ignore flowYawRate (0.0000 offset)!");
 
   // (b) When explicitly enabled (`enableFlowYawDamp: true`), positive flowYawRate (+0.50 = yawing right) counter-damps leftward; negative (-0.50) rightward!
   const sYawR = C.createSteeringDynamicsState();
@@ -15484,6 +15492,160 @@ test("Pit Stop 146 (#1055 v126-pit146 — 3/3 Stage-5.6.7 obs.flowYawRate D-Term
   assert.ok(lxEv <= 0.26 && lxEv >= 0.24, `evade k_v=2.4 at v=0.50 must attenuate 0.40 -> ~0.25, got ${lxEv}`);
   const sDb = C.createSteeringDynamicsState();
   assert.equal(C.applySteeringDynamics(sDb, 0.03, 0.30, dt60, { speedKv: 2.0 }), 0.0, "±0.035 straight-cruise deadband must zero tiny micro-wobble");
+});
+
+test("Pit Stop 148 (#1069 v127-pit148 — 1/5 High-Speed Corner Trail-Braking in corridor_sf_drive & evade_police_drive): approaching turn (turnAhead>=0.40 || |farSteer|>=0.45 || |navSteer|>=0.38) at egoSpeed>=0.34 cuts r2=0 and applies smooth l2 in [0.28..0.55] WHILE allowing simultaneous steering lx!=0 (0 K6 masks, 0% r2+l2)!", () => {
+  // (a) corridor_sf_drive
+  const hC = createHost({ matcher: () => 0.0 });
+  hC.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rC = hC.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.42, motion: 8.0, minimapDiff: 13.0,
+    minimapGpsConf: 0.92, minimapNavSteer: 0.48, minimapNearSteer: 0.42, minimapFarSteer: 0.68, minimapTurnAhead: 0.55,
+    upperHoodLCR: [0.82, 0.85, 0.82],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.85, 0.85, 0.80, 0.70, 0.55],
+  }));
+  assert.equal(rC.flags.lastMaskedInputs.length, 0);
+  assert.equal(rC.action.r2, 0.0, `high-speed corner trail-brake MUST cut r2=0, got ${rC.action.r2}`);
+  assert.ok(rC.action.l2 >= 0.28 && rC.action.l2 <= 0.55 + 1e-6, `trail-brake l2 must be in [0.28..0.55], got ${rC.action.l2}`);
+  assert.ok(rC.action.lx > 0.15, `trail-brake MUST allow simultaneous steering lx!=0, got ${rC.action.lx}`);
+
+  // (b) evade_police_drive
+  const hE = createHost({ matcher: () => 0.0 });
+  hE.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  const rE = hE.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.44, motion: 9.0, minimapDiff: 14.0,
+    minimapGpsConf: 0.92, minimapNavSteer: -0.45, minimapNearSteer: -0.40, minimapFarSteer: -0.72, minimapTurnAhead: 0.50,
+    upperHoodLCR: [0.82, 0.85, 0.82],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.55, 0.70, 0.80, 0.85, 0.85, 0.85, 0.75, 0.65, 0.50],
+  }));
+  assert.equal(rE.flags.lastMaskedInputs.length, 0);
+  assert.equal(rE.action.r2, 0.0, `evade high-speed corner trail-brake MUST cut r2=0, got ${rE.action.r2}`);
+  assert.ok(rE.action.l2 >= 0.28 && rE.action.l2 <= 0.55 + 1e-6, `evade trail-brake l2 must be in [0.28..0.55], got ${rE.action.l2}`);
+  assert.ok(rE.action.lx < -0.15, `evade trail-brake MUST steer left simultaneously, got ${rE.action.lx}`);
+});
+
+test("Pit Stop 148 (#1069 v127-pit148 — 2/5 Low-Speed Corner Anti-Reverse Guard): at egoSpeed=0.15 (<0.22), corner approach NEVER presses l2 into accidental reverse gear (l2===0, 0 K6 masks, 0% r2+l2)!", () => {
+  const hLow = createHost({ matcher: () => 0.0 });
+  hLow.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rLow = hLow.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.15, motion: 3.0, minimapDiff: 12.0,
+    minimapGpsConf: 0.92, minimapNavSteer: 0.55, minimapNearSteer: 0.50, minimapFarSteer: 0.78, minimapTurnAhead: 0.70,
+    upperHoodLCR: [0.80, 0.84, 0.80],
+    corridorDepth9: [0.80, 0.82, 0.84, 0.85, 0.85, 0.84, 0.82, 0.80, 0.78],
+    corridorRoad9:  [0.50, 0.65, 0.75, 0.85, 0.85, 0.85, 0.80, 0.70, 0.55],
+  }));
+  assert.equal(rLow.flags.lastMaskedInputs.length, 0);
+  assert.equal(rLow.action.l2, 0.0, `low-speed egoSpeed=0.15 corner MUST NEVER press l2 into reverse, got l2=${rLow.action.l2}`);
+  assert.ok(rLow.action.lx > 0.15, `low-speed corner must still steer smoothly right, got lx=${rLow.action.lx}`);
+});
+
+test("Pit Stop 148 (#1069 v127-pit148 — 3/5 Phase 2 Apex Throttle Cap & Phase 3 Exit Smooth Acceleration): forbids full throttle when turning (|lx|=0.55 -> r2<=0.26) in BOTH corridor_sf_drive and evade_police_drive, and restores full escape throttle once unwound (|lx|<0.22)!", () => {
+  const hA = createHost({ matcher: () => 0.0 });
+  const C = hA.sandbox.__FSM_DRIVING_CORE__;
+  const cap55 = C.computeCornerApexR2Cap(0.55, 0.0, 0.0);
+  assert.ok(cap55 <= 0.26 && cap55 >= 0.24, `computeCornerApexR2Cap(0.55) must be ~0.254, got ${cap55}`);
+  assert.equal(C.computeCornerApexR2Cap(0.18, 0.10, 0.90), 1.0, "straight exit |lx|<0.22 must be uncapped");
+
+  // Evade police drive turning right at |lx|>=0.40 on open road MUST cap r2 <= apexCap (NEVER 0.85+!)
+  const hEvTurn = createHost({ matcher: () => 0.0 });
+  hEvTurn.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  const rEvTurn = hEvTurn.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.30, motion: 7.0, minimapDiff: 8.5,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.55, minimapNearSteer: 0.55, minimapFarSteer: 0.35, minimapTurnAhead: 0.25,
+    upperHoodLCR: [0.80, 0.85, 0.85],
+    corridorDepth9: [0.65, 0.70, 0.75, 0.80, 0.82, 0.85, 0.88, 0.88, 0.85],
+    corridorRoad9:  [0.40, 0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.85, 0.80],
+  }));
+  assert.equal(rEvTurn.flags.lastMaskedInputs.length, 0);
+  assert.equal(rEvTurn.action.l2, 0.0);
+  assert.ok(rEvTurn.action.r2 <= 0.28, `evade mid-turn (|nearSteer|=0.55) MUST forbid full throttle (r2<=0.28, NEVER 0.85+!), got r2=${rEvTurn.action.r2}`);
+
+  // Once unwound straight (|lx|<0.22, |navSteer|<0.22) on open asphalt: restores brisk escape r2>=0.72!
+  const hEvExit = createHost({ matcher: () => 0.0 });
+  hEvExit.start("evade_police_sf", { maxDurationSec: 4.0, causalVehicleLatch: true });
+  const rEvExit = hEvExit.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle", "is_wanted"], isWanted: true, wantedLevel: 1,
+    engineRunning: true, egoSpeed: 0.35, motion: 7.5, minimapDiff: 10.0,
+    minimapGpsConf: 0.90, minimapNavSteer: 0.05, minimapNearSteer: 0.05, minimapFarSteer: 0.05, minimapTurnAhead: 0.0,
+    upperHoodLCR: [0.82, 0.86, 0.82],
+    corridorDepth9: [0.75, 0.80, 0.84, 0.86, 0.88, 0.86, 0.84, 0.80, 0.75],
+    corridorRoad9:  [0.45, 0.60, 0.75, 0.85, 0.88, 0.85, 0.75, 0.60, 0.45],
+  }));
+  assert.ok(rEvExit.action.r2 >= 0.72, `straight unwound exit on open asphalt must restore brisk r2>=0.72, got ${rEvExit.action.r2}`);
+});
+
+test("Pit Stop 148 (#1069 v127-pit148 — 4/5 Brake-First Traffic & Obstacle Avoidance): (a) closing obstacle (closingRateC=0.14, uC=0.46, egoSpeed=0.34) triggers proactive_depth_avoid Brake+Steer (r2=0, l2 in [0.35..0.70], lx!=0), (b) low-speed egoSpeed=0.16 coasts+steers (r2=0, l2=0, lx!=0 — NEVER reverse!), (c) close leadCar at egoSpeed=0.30 brakes first (r2=0, l2>=0.35) while steering into clear lane!", () => {
+  // (a) Moving obstacle closing -> Brake-First + Steer
+  const hBrk = createHost({ matcher: () => 0.0 });
+  hBrk.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rBrk = hBrk.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.34, motion: 6.5, minimapDiff: 8.0,
+    closingRateC: 0.14, upperHoodLCR: [0.35, 0.46, 0.85],
+    corridorDepth9: [0.35, 0.38, 0.40, 0.44, 0.46, 0.62, 0.82, 0.86, 0.84],
+    corridorRoad9:  [0.30, 0.40, 0.50, 0.60, 0.60, 0.75, 0.85, 0.85, 0.75],
+  }));
+  assert.equal(rBrk.flags.lastMaskedInputs.length, 0);
+  assert.equal(rBrk.action.tag, "pos:proactive_depth_avoid");
+  assert.equal(rBrk.action.r2, 0.0, "Brake-First avoidance MUST cut r2=0");
+  assert.ok(rBrk.action.l2 >= 0.35 && rBrk.action.l2 <= 0.70 + 1e-6, `Brake-First l2 must be in [0.35..0.70], got ${rBrk.action.l2}`);
+  assert.ok(rBrk.action.lx >= 0.55, `Brake-First must steer smoothly right into open gap while braking, got lx=${rBrk.action.lx}`);
+
+  // (b) Low-speed egoSpeed=0.16 (<0.22): pure coast + steer (NEVER reverse!)
+  const hCoast = createHost({ matcher: () => 0.0 });
+  hCoast.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rCoast = hCoast.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.16, motion: 3.0, minimapDiff: 4.0,
+    closingRateC: 0.16, upperHoodLCR: [0.85, 0.44, 0.32],
+    corridorDepth9: [0.84, 0.86, 0.82, 0.58, 0.44, 0.38, 0.32, 0.30, 0.28],
+    corridorRoad9:  [0.75, 0.85, 0.85, 0.70, 0.60, 0.50, 0.40, 0.30, 0.25],
+  }));
+  assert.equal(rCoast.action.tag, "pos:proactive_depth_avoid");
+  assert.equal(rCoast.action.r2, 0.0);
+  assert.equal(rCoast.action.l2, 0.0, "egoSpeed=0.16 < 0.22 MUST pure-coast (l2=0) to prevent reverse gear!");
+  assert.ok(rCoast.action.lx <= -0.55, `low-speed coast avoid must steer left into open gap, got lx=${rCoast.action.lx}`);
+
+  // (c) Stage-5 close leadCar at egoSpeed=0.30 with open left lane -> Brake-First (r2=0, l2>=0.35) + steer left!
+  const hLead = createHost({ matcher: () => 0.0 });
+  hLead.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rLead = hLead.tick(makeObs({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.30, motion: 6.0, minimapDiff: 6.5,
+    upperHoodLCR: [0.82, 0.76, 0.78],
+    corridorDepth9: [0.84, 0.85, 0.85, 0.75, 0.72, 0.75, 0.80, 0.78, 0.75],
+    corridorRoad9:  [0.75, 0.82, 0.85, 0.85, 0.85, 0.85, 0.78, 0.70, 0.60],
+    traffic: { vehProx9: [0,0,0,0.4,0.75,0.4,0,0,0], leadCar: { present: true, cx: 0.05, width: 0.26, dist: 0.28, closingRate: 0.15 }, openLaneMask: [true, false, false] },
+  }));
+  assert.equal(rLead.action.r2, 0.0, "close leadCar must cut r2=0");
+  assert.ok(rLead.action.l2 >= 0.35 && rLead.action.l2 <= 0.70 + 1e-6, `close leadCar at egoSpeed=0.30 must Brake-First l2 in [0.35..0.70], got ${rLead.action.l2}`);
+  assert.ok(rLead.action.lx < -0.15, `close leadCar with open left lane must steer left while braking, got lx=${rLead.action.lx}`);
+});
+
+test("Pit Stop 148 (#1071 v127-pit148 — 5/5 Stage-5.6.7b Live Zero-Bias Filtered Hybrid ESC Visual Gyro): ENABLE_VISUAL_GYRO_DAMP===true active by default, 1-frame 0.0 dropout smoothed by tauYaw=0.060s LPF (no sawtooth spike!), and opposite-sign spin-out receives stronger counter-steer arrest than aligned curve!", () => {
+  const hG = createHost({ matcher: () => 0.0 });
+  const C = hG.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.ENABLE_VISUAL_GYRO_DAMP, true, "Stage-5.6.7b passed live 0.000 check -> ENABLE_VISUAL_GYRO_DAMP must be true!");
+  const dt30 = 1 / 30;
+  // (a) Opposite-sign spin-out (`target=-0.35` counter-steering left while `flowYawRate=+0.60` sliding right)
+  //     gets STRONGER damping than aligned right curve (`target=+0.35, flowYawRate=+0.60`)!
+  const sSpin = C.createSteeringDynamicsState();
+  const sSpinBase = C.createSteeringDynamicsState();
+  const lxSpin = C.applySteeringDynamics(sSpin, -0.35, 0.45, dt30, { speedKv: 2.0, flowYawRate: 0.60 });
+  const lxSpinBase = C.applySteeringDynamics(sSpinBase, -0.35, 0.45, dt30, { speedKv: 2.0, enableFlowYawDamp: false });
+  const spinDelta = Math.abs(lxSpin - lxSpinBase);
+
+  const sAlign = C.createSteeringDynamicsState();
+  const sAlignBase = C.createSteeringDynamicsState();
+  const lxAlign = C.applySteeringDynamics(sAlign, 0.35, 0.45, dt30, { speedKv: 2.0, flowYawRate: 0.60 });
+  const lxAlignBase = C.applySteeringDynamics(sAlignBase, 0.35, 0.45, dt30, { speedKv: 2.0, enableFlowYawDamp: false });
+  const alignDelta = Math.abs(lxAlign - lxAlignBase);
+  assert.ok(spinDelta > alignDelta + 0.03, `Hybrid ESC spin-out counter-steer delta (${spinDelta.toFixed(4)}) MUST exceed aligned-curve trim (${alignDelta.toFixed(4)})!`);
+
+  // (b) 1-frame 0.0 dropout during sustained yaw=+0.60 is smoothed by tauYaw=0.060s LPF (filtYawRate stays > 0.35, no zero slam!)
+  C.applySteeringDynamics(sAlign, 0.35, 0.45, dt30, { speedKv: 2.0, flowYawRate: 0.0 });
+  assert.ok(sAlign.filtYawRate > 0.35, `tauYaw=0.060s LPF must smooth 1-frame dropout without slamming filtYawRate to 0, got ${sAlign.filtYawRate}`);
 });
 
 // ---------------------------------------------------------------------------

@@ -1017,7 +1017,14 @@
     // 1) Earlier Curving-GPS Anti-Fishtail Cap: starts at `|navSteer| >= 0.22` (`r2 <= 0.46` at `egoSpeed >= 0.35`).
     // 2) Pre-Wired Stage-2 Early Turn-Ahead Pre-Brake (`minimapTurnAhead >= 0.35`): scrubs `egoSpeed -> 0.24..0.28`
     //    BEFORE entering the intersection (`egoSpeed >= 0.34 -> r2=0, l2=0.22`; `egoSpeed >= 0.26 -> r2<=0.32`).
-    // 3) Sharp-Intersection Apex Grip Control: starts earlier at `|navSteer| >= 0.38` when feasible cross-street opens!
+    // 3) Sharp-Intersection Apex Grip Control + v127-pit148 (#1069 Direct User Driving Physics Directive):
+    //    Three-Phase Cornering (`Slow-In -> Trail-Brake Turn -> Accelerate-Out`, NEVER full-throttle cornering!):
+    //    - Phase 1 (Pre-Corner Trail-Braking): approaching turn (`turnAhead >= 0.40 || |farSteer| >= 0.45 || |navSteer| >= 0.38`)
+    //      at high speed (`egoSpeed >= 0.34`, `canPreTurnBrake(obs)`) -> cut `r2 = 0`, smooth brake `l2 in [0.28..0.55]`
+    //      WHILE preserving simultaneous steering `lx`! (Below `egoSpeed < 0.22`: NEVER press `l2` into reverse gear!)
+    //    - Phase 2 (Apex Throttle Cap): whenever turning (`|lx| >= 0.28 || |nearSteer| >= 0.35`), enforce strict
+    //      angle-coupled throttle cap `r2 <= clamp(0.54 - 0.52 * turnMag, 0.22, 0.48)` (preserving near-zero launch/blind-90 glide).
+    //    - Phase 3 (Exit Smooth Acceleration): only unwind back to full cruise throttle once `|lx| < 0.22 && |navSteer| < 0.22`.
     let l2 = 0;
     const rawMinimapSteer = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
       ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
@@ -1027,26 +1034,60 @@
     }
     const feasibleApexTurn = !turnSideZeroAsphalt && turnSideFeas >= 0.25;
     // Pit Stop 77 (#814 Epoch 77 c06 0.10mi `CRESCENT PIE` 33s 1mph brake-crawl cure):
-    // Hallucinated `egoSpeed=0.35..0.44` during slow 1-3mph crawl (`minimapDiff=3.0..6.5`) kept slamming pre-turn `l2=0.20..0.32`!
-    // Only press pre-turn `L2` brake when Stage-5.4 `minimapDiff >= 7.5` (genuinely fast approach, or unavailable)!
+    // Only press pre-turn `L2` brake when Stage-5.4 `canPreTurnBrake(obs)` confirms genuine high forward speed!
     const fastForPreTurnBrake = canPreTurnBrake(obs);
-    if (hasEgoField && earlyFarTurnActive && feasibleApexTurn) {
+    const cornerTurnApproach = Boolean(
+      minimapConf >= 0.45 && (
+        turnAhead >= 0.40 ||
+        Math.abs(farSteer) >= 0.45 ||
+        (rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38)
+      )
+    );
+    if (hasEgoField && cornerTurnApproach && (feasibleApexTurn || turnAhead >= 0.40 || Math.abs(farSteer) >= 0.45)) {
       if (egoSpeed >= 0.34 && fastForPreTurnBrake) {
+        const cornerUrgency = clamp(
+          Math.max(
+            (turnAhead - 0.35) / 0.55,
+            (Math.abs(farSteer) - 0.40) / 0.55,
+            ((rawMinimapSteer !== null ? Math.abs(rawMinimapSteer) : 0.0) - 0.34) / 0.55
+          ),
+          0.0,
+          1.0
+        );
+        const trailBrakeL2 = clamp(0.28 + 0.15 * cornerUrgency + Math.max(0.0, egoSpeed - 0.34) * 0.65, 0.28, 0.55);
         r2 = 0.0;
-        l2 = Math.max(l2, 0.22);
-      } else if (egoSpeed >= 0.26) {
+        l2 = Math.max(l2, trailBrakeL2);
+      } else if (egoSpeed >= 0.25 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38 && feasibleApexTurn) {
+        // Pit Stop 59 (#724 Fix #2): Strict r2/l2 mutual exclusion — smooth mid-speed apex glide (`r2 <= 0.28, l2 = 0`)
+        r2 = Math.min(r2, 0.28);
+        l2 = 0.0;
+      } else if (egoSpeed >= 0.26 && earlyFarTurnActive && feasibleApexTurn) {
         r2 = Math.min(r2, 0.32);
       }
     }
-    if (hasEgoField && minimapConf >= 0.45 && rawMinimapSteer !== null && Math.abs(rawMinimapSteer) >= 0.38 && feasibleApexTurn) {
-      if (egoSpeed >= 0.38 && fastForPreTurnBrake) {
-        r2 = 0.0;
-        l2 = Math.max(l2, 0.28);
-      } else if (egoSpeed >= 0.25) {
-        // Pit Stop 59 (#724 Fix #2): Strict r2/l2 mutual exclusion — smooth mid-speed apex glide (`r2 <= 0.28, l2 = 0`),
-        // NEVER press gas (0.28) and brake (0.25) simultaneously!
-        r2 = Math.min(r2, 0.28);
-        l2 = 0.0;
+
+    // Phase 2 (Apex Throttle Cap) & Phase 3 (Smooth Exit Acceleration) inside corridor drive:
+    // Only cap throttle when genuinely moving (`motion >= 1.5 || egoSpeed >= 0.22`) and NOT in boat shore-return
+    // (`geoShieldBoat`) or blind-90 slow glide (`egoSpeed < 0.28`), so stalled cars still trigger stuck/launch cleanly!
+    const nearSteerAbsForApex = minimapConf >= 0.45 ? Math.abs(nearSteerCommit) : 0.0;
+    const navSteerAbsForExit = (minimapConf >= 0.45 && rawMinimapSteer !== null) ? Math.abs(rawMinimapSteer) : 0.0;
+    const apexCornerCapVal = computeCornerApexR2Cap(lx, nearSteerCommit, minimapConf);
+    const geoBoatNow = Boolean(
+      obs.minimapGeo && typeof obs.minimapGeo === "object" &&
+      (Number(obs.minimapGeo.landConf) || 0) >= 0.35 &&
+      (Number(obs.minimapGeo.waterAhead) || 0) >= 0.50 &&
+      (Number(obs.minimapGeo.roadAhead) || 0) < 0.05
+    );
+    const movingForApexCap = Boolean(
+      (hasEgoField ? egoSpeed >= 0.22 : true) &&
+      (obs.motion === undefined || obs.motion === null || !Number.isFinite(Number(obs.motion)) || Number(obs.motion) >= 1.5)
+    );
+    if (l2 <= 0.05 && movingForApexCap && !geoBoatNow && !(fovBlind90Active && hasEgoField && egoSpeed < 0.28)) {
+      if (Math.abs(lx) >= 0.28 || nearSteerAbsForApex >= 0.35) {
+        r2 = Math.min(r2, apexCornerCapVal);
+      } else if (Math.abs(lx) >= 0.22 || navSteerAbsForExit >= 0.22) {
+        // Phase 3: Progressive unwind out of corner before full straight acceleration
+        r2 = Math.min(r2, 0.46);
       }
     }
 
@@ -1068,13 +1109,29 @@
     const burnoutStationaryRisk = (hasRawDiffRisk && rawDiffValRisk < 2.0 && motionValRisk < 4.5) || (hasMotionFieldRisk && motionValRisk < 2.8);
     const rollingForRisk = (!hasEgoField || egoSpeed >= 0.10) && !burnoutStationaryRisk;
     const frontClearSideObstacleOnly = (uC >= 0.65 && dChosen >= 0.55 && closingC < 0.08 && Math.min(uL, uR) < 0.25);
+    const rollingForObstacleBrake = (obs.minimapDiff === undefined || obs.minimapDiff === null || !Number.isFinite(Number(obs.minimapDiff)))
+      ? true
+      : (Number(obs.minimapDiff) >= 3.5);
+    let obstacleAvoidBrakeActive = false;
     if (rollingForRisk) {
-      if (riskProb >= 0.22 || closingC >= 0.14) {
+      // v127-pit148 (#1069 Direct User Driving Physics — Brake-First Obstacle Avoidance):
+      // When closing (`closingC >= 0.08`) on a center obstacle (`uC < 0.55`), brake FIRST while steering toward the open gap
+      // (`r2 = 0, l2 in [0.35..0.70]` when `egoSpeed >= 0.22`, or pure coast `r2 = 0, l2 = 0` below `0.22` — NEVER reverse!).
+      if (hasEgoField && closingC >= 0.08 && uC < 0.55) {
+        obstacleAvoidBrakeActive = true;
+        r2 = 0.0;
+        if (egoSpeed >= 0.22 && rollingForObstacleBrake) {
+          const obsCloseSev = clamp(Math.max((0.55 - uC) / 0.35, (closingC - 0.08) / 0.35), 0.0, 1.0);
+          l2 = Math.max(l2, clamp(0.35 + 0.35 * obsCloseSev, 0.35, 0.70));
+        } else {
+          l2 = 0.0;
+        }
+      } else if (riskProb >= 0.22 || closingC >= 0.14) {
         const riskExcess = Math.max((riskProb - 0.22) * 1.45, (closingC - 0.14) * 1.2);
         const riskScale = clamp(1.0 - riskExcess, 0.22, 1.0);
         r2 = r2 * riskScale;
       }
-      if (!frontClearSideObstacleOnly && (riskProb >= 0.42 || (closingC >= 0.26 && (!hasEgoField || egoSpeed >= 0.20)))) {
+      if (!obstacleAvoidBrakeActive && !frontClearSideObstacleOnly && (riskProb >= 0.42 || (closingC >= 0.26 && (!hasEgoField || egoSpeed >= 0.20)))) {
         r2 = riskProb >= 0.55 ? 0.0 : Math.min(r2, 0.12);
         // Pit Stop 47 (#673): Below egoSpeed < 0.18, coast (`l2 = 0`) instead of braking so GTA VI NEVER shifts into Reverse Gear!
         if (!hasEgoField || egoSpeed >= 0.18) {
@@ -1099,6 +1156,7 @@
     const centerPillarClearForGlide = (Number(obs.pillarCenterProx) || 0) < 0.68 && maxCenterPoleRisk < 0.68;
     if (
       hasEgoField &&
+      !obstacleAvoidBrakeActive &&
       (inPreTurnZone || fovBlind90Active) &&
       egoSpeed < (fovBlind90Active ? 0.28 : 0.22) &&
       uC >= (fovBlind90Active ? 0.30 : 0.42) &&
@@ -1111,9 +1169,9 @@
     }
 
     // Pit Stop 71 (#794 Epoch 71 c08 reverse-brake deadlock with Stage-5.4 minimapDiff=0.03..0.19):
-    // NEVER output `l2 > 0` for pre-turn braking, risk braking, or speed capping unless `minimapDiff >= 3.0`
-    // (or `minimapDiff` unavailable). Braking while stationary only shifts GTA VI into Reverse Gear!
-    if (l2 > 0.0 && !canBrakeForward(obs)) {
+    // NEVER output `l2 > 0` for pre-turn braking, risk braking, or speed capping unless `canBrakeForward(obs)` confirms
+    // forward speed (preserving `obstacleAvoidBrakeActive` which uses `rollingForObstacleBrake >= 3.5` + `egoSpeed >= 0.22`).
+    if (l2 > 0.0 && !obstacleAvoidBrakeActive && !canBrakeForward(obs)) {
       l2 = 0.0;
       if (r2 < 0.15 && uC >= 0.35 && riskProb < 0.50) {
         r2 = 0.28;
@@ -1129,6 +1187,7 @@
     if (
       hasMmLaunch &&
       mmLaunch < 4.5 &&
+      !obstacleAvoidBrakeActive &&
       !oneSidedCurbDriftRecovery &&
       uC >= 0.55 &&
       centerPillarClearForGlide &&
@@ -1138,6 +1197,14 @@
     ) {
       l2 = 0.0;
       r2 = Math.max(r2, 0.42);
+    }
+
+    // Strict r2/l2 mutual exclusion for active trail-braking / obstacle-avoid braking (leaving legacy
+    // riskProb=0.45 low-speed crawl intact for opt_a_toggle_shield's stuck detector, which enforces final r2/l2 exclusion!):
+    if (l2 > 0.05 && (obstacleAvoidBrakeActive || (hasEgoField && cornerTurnApproach && egoSpeed >= 0.34))) {
+      r2 = 0.0;
+    } else if (r2 > 0.05 && l2 <= 0.05) {
+      l2 = 0.0;
     }
 
     const baseOut = {
@@ -1305,14 +1372,32 @@
     return lx;
   }
 
+  // Stage-5.6.7b Zero-Bias 1D Horizon Visual Gyro D-Term Toggle (`v127-pit148` #1071):
+  // ENABLED (`true`) after Stage-5.6.7b passed 8/8 live parked PS5 frames with exact `yaw=+0.000`!
+  const ENABLE_VISUAL_GYRO_DAMP = true;
+
+  /**
+   * v127-pit148 (#1069 Direct User Driving Physics — Phase 2 Apex Throttle Cap):
+   * Whenever turning (`|lx| >= 0.28 || |nearSteer| >= 0.35`), enforces strict angle-coupled throttle cap
+   * `clamp(0.54 - 0.52 * turnMag, 0.22, 0.48)` in BOTH `corridor_sf_drive` AND `evade_police_drive` so we
+   * NEVER full-throttle through corners! Returns `1.0` (uncapped) once straight (`|lx| < 0.28 && |nearSteer| < 0.35`).
+   */
+  function computeCornerApexR2Cap(lxVal, nearSteerVal, minimapConfVal) {
+    const absLx = Math.abs(Number(lxVal) || 0.0);
+    const absNear = (Number(minimapConfVal) || 0.0) >= 0.45 ? Math.abs(Number(nearSteerVal) || 0.0) : 0.0;
+    if (absLx < 0.28 && absNear < 0.35) return 1.0;
+    const turnMag = Math.max(absLx, absNear);
+    return clamp(0.54 - 0.52 * turnMag, 0.22, 0.48);
+  }
+
   /**
    * Pit Stop 107 (#926 v106-pit107 — 2nd-Order F1 Control-Dynamics Steering Damper):
    * Eliminates 60Hz `std(lx)=0.451` / `max|Δlx|=1.586` steering oscillation via:
-   *   1) Speed-scheduled gain `1 / (1 + 1.4 * v^2)` for straight/gentle tracking (preserving full authority during
+   *   1) Speed-scheduled gain `1 / (1 + k_v * v^2)` for straight/gentle tracking (preserving full authority during
    *      intentional `90°` turns `|targetLx| >= 0.55 || intentionalSharpTurn` and low-speed `< 0.15` courtyard homing),
-   *   2) Low-pass filtered PD derivative damping (`lx_pd = target - Kd * d(target)/dt`),
-   *   3) Slew-rate limiter (`3.4/s` normal cruise -> `<= 0.057/frame` @ 60Hz, `4.0/s` + `±0.03` deadband on courtyard
-   *      homing, relaxing to `7.5/s` on emergency `uC < 0.25` collision avoid), with clean reset on mode/reverse changes!
+   *   2) Low-pass filtered PD derivative damping (`lx_pd = target - Kd * d(target)/dt`) + causal LPF Hybrid Automotive
+   *      ESC `flowYawRate` D-term (`tauYaw=0.060s`, smooth `0.025` deadband, light aligned / strong opposing spin-out arrest),
+   *   3) Slew-rate limiter (`2.6/s` normal cruise, `4.5/s` homing, `7.5/s` emergency), with clean reset on mode/reverse changes!
    */
   function createSteeringDynamicsState() {
     return {
@@ -1321,6 +1406,7 @@
       prevTargetLx: 0.0,
       lpTarget: 0.0,
       filtDeriv: 0.0,
+      filtYawRate: 0.0,
       prevBestIdx: -1,
     };
   }
@@ -1332,6 +1418,7 @@
     state.prevTargetLx = 0.0;
     state.lpTarget = 0.0;
     state.filtDeriv = 0.0;
+    state.filtYawRate = 0.0;
     state.prevBestIdx = -1;
   }
 
@@ -1356,23 +1443,43 @@
     const speedGain = applySpeedSchedule ? (1.0 / (1.0 + kv * v * v)) : 1.0;
     const targetScaled = clamp(rawTarget * speedGain, -maxSteer, maxSteer);
 
-    // Stage-5.6.7 Physical Optical-Flow Yaw-Rate D-Term Damping Hook (`obs.flowYawRate`):
-    // Sign convention (aligned with Stage-5.6.7): `flowYawRate > 0` means yawing RIGHT (consistent with `lx > 0`),
-    // so damping subtracts `kYaw * flowYawRate` to oppose over-rotation & kill steering limit cycles!
-    // Pit Stop 147 (`v126b-pit147` #1063): Strictly gated behind explicit opt-in `o.enableFlowYawDamp === true`
-    // (shadow telemetry observe-only by default while Stage-5.6.7b calibrates stationary zero-bias) -> 0.0 live offset!
-    const flowYawDampEnabled = Boolean(o.enableFlowYawDamp === true);
+    // Stage-5.6.7b Physical 1D Horizon Visual Gyro Hybrid ESC D-Term (`obs.flowYawRate`):
+    // Sign convention (verified Stage-5.6.7b `31cc055`): `flowYawRate > 0` = yawing RIGHT matching `lx > 0`.
+    // Controlled by `o.enableFlowYawDamp` (defaults to single clean switch `ENABLE_VISUAL_GYRO_DAMP`).
+    // Causal `tauYaw = 0.060s` LPF eliminates 1-frame `corr < 0.70`/dup dropout spikes (-33..-51% lower jerk),
+    // continuous `0.025` deadband prevents threshold chatter, and asymmetric Hybrid ESC gains apply light trim
+    // on aligned curves while aggressively arresting straight drift, zero-crossing overshoot, & spin-outs!
+    const flowYawDampEnabled = (o.enableFlowYawDamp !== undefined) ? Boolean(o.enableFlowYawDamp) : ENABLE_VISUAL_GYRO_DAMP;
     const rawYawInput = (o.flowYawRate !== undefined && o.flowYawRate !== null)
       ? o.flowYawRate
       : (o.obs && typeof o.obs === "object" ? o.obs.flowYawRate : undefined);
     const hasFlowYawRate = flowYawDampEnabled && rawYawInput !== undefined && rawYawInput !== null && Number.isFinite(Number(rawYawInput));
     let yawDampTerm = 0.0;
+    let nextFiltYaw = (state && typeof state === "object" && Number.isFinite(Number(state.filtYawRate))) ? Number(state.filtYawRate) : 0.0;
     if (hasFlowYawRate && !isHoming && !emergency && v >= 0.12) {
-      const yawRate = Number(rawYawInput);
-      if (Math.abs(yawRate) >= 0.015) {
-        const kYaw = intentionalSharpTurn ? 0.14 : clamp(0.22 + 0.35 * v, 0.22, 0.45);
-        yawDampTerm = clamp(kYaw * yawRate, -0.22, 0.22);
+      const yawRaw = clamp(Number(rawYawInput), -1.0, 1.0);
+      if (!state || typeof state !== "object" || !state.initialized) {
+        nextFiltYaw = yawRaw;
+      } else {
+        const alphaYaw = effDt / (0.060 + effDt);
+        nextFiltYaw = nextFiltYaw + alphaYaw * (yawRaw - nextFiltYaw);
       }
+      const absYaw = Math.abs(nextFiltYaw);
+      if (absYaw >= 0.025) {
+        const yawEff = (nextFiltYaw >= 0 ? 1.0 : -1.0) * (absYaw - 0.025);
+        const sameSignYaw = (nextFiltYaw * targetScaled) > 0 && Math.abs(targetScaled) >= 0.08;
+        let kYaw;
+        if (intentionalSharpTurn) {
+          kYaw = sameSignYaw ? 0.08 : 0.30;
+        } else if (sameSignYaw) {
+          kYaw = clamp(0.18 + 0.22 * v, 0.18, 0.28);
+        } else {
+          kYaw = clamp(0.24 + 0.32 * v, 0.24, 0.38);
+        }
+        yawDampTerm = clamp(kYaw * yawEff, -0.22, 0.22);
+      }
+    } else {
+      nextFiltYaw = 0.0;
     }
 
     if (!state || typeof state !== "object" || !state.initialized) {
@@ -1385,20 +1492,22 @@
         state.prevTargetLx = targetScaled;
         state.lpTarget = targetScaled;
         state.filtDeriv = 0.0;
+        state.filtYawRate = nextFiltYaw;
       }
       return initOut;
     }
 
-    // 2) True 2nd-order critically-damped low-pass pre-filter + PD derivative damping + physical flowYawRate D-term
-    //    v108-user-driving-polish (#941 Item 3) + v126-pit146 (#1055):
+    // 2) True 2nd-order critically-damped low-pass pre-filter + PD derivative damping + filtered Hybrid ESC yaw D-term
+    //    v108-user-driving-polish (#941 Item 3) + v126-pit146 (#1055) + v127-pit148 (#1069):
     //    Strengthened normal-cruise damping (`tauLp=0.068`, `kd=0.075`) + `±0.035` straight-cruise deadband
-    //    + `-kYaw * flowYawRate` physical yaw damping + tight `2.6/s` slew rate (`4.5/s` homing, `7.5/s` emergency).
+    //    + filtered Hybrid ESC `-kYaw * filtYawRate` + tight `2.6/s` slew rate (`4.5/s` homing, `7.5/s` emergency).
     const tauLp = emergency ? 0.015 : (isHoming ? 0.030 : 0.068);
     const alphaLp = effDt / (tauLp + effDt);
     state.lpTarget = state.lpTarget + alphaLp * (targetScaled - state.lpTarget);
     const rawDeriv = clamp((targetScaled - state.prevTargetLx) / effDt, -12.0, 12.0);
     const alphaD = effDt / (0.08 + effDt);
     state.filtDeriv = state.filtDeriv + alphaD * (rawDeriv - state.filtDeriv);
+    state.filtYawRate = nextFiltYaw;
     const kd = isHoming ? 0.030 : (emergency ? 0.015 : 0.075);
     let lxPd = clamp(state.lpTarget - kd * state.filtDeriv - yawDampTerm, -maxSteer, maxSteer);
     if (isHoming && Math.abs(lxPd) < 0.03) {
@@ -1565,16 +1674,21 @@
       const dist = clamp(Number(leadCar.dist !== undefined ? leadCar.dist : 1.0), 0.0, 1.0);
       const closing = Number(leadCar.closingRate) || 0.0;
 
-      if (dist < 0.32) {
-        // Earlier close-range lead vehicle anti-ramming (`dist < 0.32`): cut throttle; smooth brake when `egoSpeed >= 0.16`!
+      if (dist < 0.32 || (dist <= 0.45 && closing >= 0.18)) {
+        // v127-pit148 (#1069 Direct User Driving Physics — Brake-First Traffic Avoidance):
+        // Step 1 is ALWAYS Brake + Steer (`r2 = 0, l2 = 0.35..0.70` when `egoSpeed >= 0.22`, smooth `0.18..0.55`
+        // at `0.16..0.22` for close `dist < 0.32`, pure coast `r2 = 0, l2 = 0` below `0.16`) while smoothly steering
+        // into the open adjacent lane (`openLaneMask` / lowest `vehProx9`)!
         closeLeadBraked = true;
         r2 = 0.0;
-        if ((!hasEgoField || egoSpeed >= 0.16) && rollingForCarBrake) {
+        if (hasEgoField && egoSpeed >= 0.22 && rollingForCarBrake) {
+          l2 = Math.max(l2, clamp(0.35 + (0.36 - Math.min(dist, 0.36)) * 1.35 + Math.max(0.0, closing) * 0.65, 0.35, 0.70));
+        } else if (dist < 0.32 && (!hasEgoField || egoSpeed >= 0.16) && rollingForCarBrake) {
           l2 = Math.max(l2, clamp((0.36 - dist) * 1.9 + Math.max(0.0, closing) * 0.55, 0.18, 0.55));
         } else {
           l2 = 0.0;
         }
-        // Smoothly steer into clear adjacent lane while decelerating around the stopped car!
+        // Smoothly steer into clear adjacent lane while decelerating around the stopped/closing car!
         if (!garageEntryMode && (rightSafeT || leftSafeT)) {
           const evPassDir = (rightSafeT && leftSafeT)
             ? ((rightVehProxAvg <= leftVehProxAvg && rightRoadMax >= leftRoadMax - 0.08) ? 1.0 : -1.0)
@@ -1590,13 +1704,13 @@
             passDir = rightSafeT ? 1.0 : -1.0;
           }
           lx = clamp(lx + passDir * 0.32, -maxSteer, maxSteer);
-          r2 = Math.min(r2, mode === "evade" ? 0.68 : 0.44);
+          r2 = Math.min(r2, mode === "evade" ? 0.48 : 0.44);
           overtakingActive = true;
         } else {
-          // Smooth ACC speed-matching behind leadCar
-          if (closing > 0.25 && (!hasEgoField || egoSpeed >= 0.18) && rollingForCarBrake) {
+          // Smooth ACC speed-matching behind leadCar (Brake-First if closing >= 0.18 at speed!)
+          if (closing >= 0.18 && (!hasEgoField || egoSpeed >= 0.22) && rollingForCarBrake) {
             r2 = 0.0;
-            l2 = Math.max(l2, clamp(closing * 0.65, 0.16, 0.32));
+            l2 = Math.max(l2, clamp(0.35 + (closing - 0.18) * 0.90, 0.35, 0.62));
           } else {
             const distScale = clamp((dist - 0.22) / 0.30, 0.22, 0.85);
             const closePen = clamp(Math.max(0.0, closing - 0.06) * 1.1, 0.0, 0.35);
@@ -1608,9 +1722,9 @@
       }
     }
 
-    // 2b) v108-user-driving-polish (#941 Item 5): Center `vehProx9[3..5] >= 0.48` Anti-Ramming Guard!
+    // 2b) v108-user-driving-polish (#941 Item 5) + v127-pit148 (#1069 Brake-First `vehProx9` Guard):
     //     Catches visible cars ahead even when `leadCar` isn't locked or is partially offset:
-    //     cuts throttle, applies earlier smooth brake (`egoSpeed >= 0.16`), and steers into clearest adjacent lane!
+    //     cuts throttle, applies Brake-First (`l2 = 0.35..0.65` at `egoSpeed >= 0.22`), and steers into clearest lane!
     if (centerVehProx >= 0.48 && !overtakingActive) {
       if (!garageEntryMode) {
         let clearDir = 0;
@@ -1635,16 +1749,18 @@
       }
       if (centerVehProx >= 0.68) {
         r2 = 0.0;
-        if ((!hasEgoField || egoSpeed >= 0.16) && rollingForCarBrake) {
+        if (hasEgoField && egoSpeed >= 0.22 && rollingForCarBrake) {
+          l2 = Math.max(l2, clamp(0.35 + (centerVehProx - 0.60) * 0.90, 0.35, 0.65));
+        } else if ((!hasEgoField || egoSpeed >= 0.16) && rollingForCarBrake) {
           l2 = Math.max(l2, clamp((centerVehProx - 0.52) * 1.15, 0.18, 0.50));
         } else {
           l2 = 0.0;
         }
       } else {
-        r2 = Math.min(r2, mode === "evade" ? 0.50 : 0.26);
+        r2 = Math.min(r2, mode === "evade" ? 0.45 : 0.25);
         if (!rightSafeT && !leftSafeT && (!hasEgoField || egoSpeed >= 0.22) && rollingForCarBrake) {
           r2 = 0.0;
-          l2 = Math.max(l2, 0.18);
+          l2 = Math.max(l2, 0.35);
         }
       }
     }
@@ -2671,6 +2787,8 @@
     createSteeringDynamicsState: createSteeringDynamicsState,
     resetSteeringDynamics: resetSteeringDynamics,
     applySteeringDynamics: applySteeringDynamics,
+    ENABLE_VISUAL_GYRO_DAMP: ENABLE_VISUAL_GYRO_DAMP,
+    computeCornerApexR2Cap: computeCornerApexR2Cap,
     detectPayNSprayShopOcr: detectPayNSprayShopOcr,
     detectPassengerSeatOcr: detectPassengerSeatOcr,
     detectDamagedEngineOcr: detectDamagedEngineOcr,

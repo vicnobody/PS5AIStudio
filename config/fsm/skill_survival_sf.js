@@ -755,6 +755,8 @@
     let evadeMmSurgeLeftSec = 0;
     let evadeMmSurgeSteer = 0;
     let evadePrevWasBrake = false;
+    let evadeFwdBrakePulseSec = 0;
+    let evadeFwdBrakeCooldownSec = 0;
     let reverseLeftSec = 0;
     let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
@@ -1287,10 +1289,38 @@
           r2 = clamp(Math.min(0.72, Math.max(p.minEscapeR2, p.escapeCruiseR2 * 0.78)), 0.45, 0.72);
         }
 
-        // High-speed stability cap + GPS-turn & high-risk slowdown (keeping anti-bust floor >= 0.48)
+        // High-speed stability cap + v127-pit148 (#1069 Direct User Driving Physics — Three-Phase Cornering & Brake-First Avoid!)
         const hasEgoFieldEv = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
         const egoSpeed = hasEgoFieldEv ? Number(obs.egoSpeed) : 0;
         const riskProbEv = Number(obs.rawNeuralRiskProb) || 0.0;
+        const closingRateCEv = Math.max(
+          Number(obs.closingRateC) || 0.0,
+          (Array.isArray(obs.depthCue6) && obs.depthCue6.length >= 5 && Number(obs.depthCue6[4]) > 0) ? Number(obs.depthCue6[4]) : 0.0
+        );
+        const rollingForEvAvoidBrake = !hasMmEvPre || mmEvPre >= 3.5;
+        let evadeObstacleBrakeActive = false;
+        if (evadeFwdBrakeCooldownSec > 0) {
+          evadeFwdBrakeCooldownSec = Math.max(0, evadeFwdBrakeCooldownSec - dt);
+        }
+        // v127-pit148 Brake-First Obstacle Closing inside evade (`closingRateC >= 0.08 && uC < 0.55`):
+        // Step 1 is ALWAYS Brake + Steer (`r2 = 0, l2 = 0.35..0.70` when `egoSpeed >= 0.22`, pure coast below `0.22`)!
+        if (rawDiff <= 38.0 && hasEgoFieldEv && closingRateCEv >= 0.08 && uC < 0.55) {
+          evadeObstacleBrakeActive = true;
+          const avoidSevEv = clamp(Math.max((0.55 - uC) / 0.35, (closingRateCEv - 0.08) / 0.35), 0.0, 1.0);
+          if (egoSpeed >= 0.22 && rollingForEvAvoidBrake && evadeFwdBrakeCooldownSec <= 0) {
+            r2 = 0.0;
+            l2 = Math.max(l2, clamp(0.35 + 0.35 * avoidSevEv, 0.35, 0.70));
+          } else {
+            r2 = 0.0;
+            l2 = 0.0;
+          }
+          if (Math.abs(lx) < 0.45) {
+            const openSideEvClose = (Math.abs(target.xStar) >= 0.22)
+              ? (target.xStar >= 0 ? 1 : -1)
+              : (uR >= uL ? 1 : -1);
+            lx = clamp(openSideEvClose * 0.62, -p.maxSteer, p.maxSteer);
+          }
+        }
         if (tag === "pos:evade_police_drive") {
           // Pit Stop 146 (#1052 v126-pit146): Off-asphalt / sidewalk / close-pillar throttle & wing discipline!
           if (offAsphaltEv || closeSideObstacleEv) {
@@ -1325,6 +1355,29 @@
             if (!skipWingForOpenAsphaltReturn) {
               lx = C.applyLowerWingCornerGuard(lx, wingLREv, p.maxSteer);
             }
+          }
+          // v127-pit148 (#1069 Phase 1 Trail-Braking in evade_police_drive):
+          // Approaching a corner (`turnAhead >= 0.40 || |farSteer| >= 0.45 || |navSteer| >= 0.38`) at high speed
+          // (`egoSpeed >= 0.34`, `canBrakeForward(obs)`) -> cut `r2 = 0`, trail-brake `l2 in [0.28..0.55]` WHILE steering!
+          const evadeCornerApproach = Boolean(
+            gpsConfEv >= 0.45 && (
+              turnAheadEv >= 0.40 ||
+              (rawFarSteerEv !== null && Math.abs(rawFarSteerEv) >= 0.45) ||
+              (gpsSteerEv !== null && Math.abs(gpsSteerEv) >= 0.38)
+            )
+          );
+          if (evadeCornerApproach && hasEgoFieldEv && egoSpeed >= 0.34 && C && typeof C.canBrakeForward === "function" && C.canBrakeForward(obs) && evadeFwdBrakeCooldownSec <= 0) {
+            const cornerUrgEv = clamp(
+              Math.max(
+                (turnAheadEv - 0.35) / 0.55,
+                ((rawFarSteerEv !== null ? Math.abs(rawFarSteerEv) : 0.0) - 0.40) / 0.55,
+                ((gpsSteerEv !== null ? Math.abs(gpsSteerEv) : 0.0) - 0.34) / 0.55
+              ),
+              0.0,
+              1.0
+            );
+            r2 = 0.0;
+            l2 = Math.max(l2, clamp(0.28 + 0.15 * cornerUrgEv + Math.max(0.0, egoSpeed - 0.34) * 0.65, 0.28, 0.55));
           }
           if (gpsAlignedActiveEv && Math.abs(gpsSteerEv) >= 0.42 && egoSpeed >= 0.36) {
             r2 = Math.min(r2, 0.52);
@@ -1407,7 +1460,14 @@
         }
 
         // Pit Stop 71 (#794 Fix #1): Real-Odometer Brake Gate inside evade_police_drive too!
-        if (l2 > 0.0 && C && typeof C.canBrakeForward === "function" && !C.canBrakeForward(obs)) {
+        // Preserves active traffic/obstacle Brake-First (`evadeObstacleBrakeActive` / Stage-5 `l2 > 0` at `mm >= 3.5`).
+        const evTrafficBrakedNow = Boolean(
+          obs.traffic && (
+            (obs.traffic.leadCar && obs.traffic.leadCar.present === true && Math.abs(Number(obs.traffic.leadCar.cx) || 0) <= 0.52 && Number(obs.traffic.leadCar.dist !== undefined ? obs.traffic.leadCar.dist : 1.0) < 0.45) ||
+            (Array.isArray(obs.traffic.vehProx9) && obs.traffic.vehProx9.length === 9 && Math.max(Number(obs.traffic.vehProx9[3]) || 0, Number(obs.traffic.vehProx9[4]) || 0, Number(obs.traffic.vehProx9[5]) || 0) >= 0.48)
+          )
+        );
+        if (l2 > 0.0 && !evadeObstacleBrakeActive && !evTrafficBrakedNow && C && typeof C.canBrakeForward === "function" && !C.canBrakeForward(obs)) {
           l2 = 0.0;
           const isSharpGpsTurnEv = gpsConfEv >= 0.45 && Math.abs(nearOrS4Ev) >= 0.65;
           r2 = Math.max(r2, (tag === "pos:final_garage_homing" || isSharpGpsTurnEv || nearOpenPayNSprayEv) ? 0.34 : 0.48);
@@ -1728,9 +1788,47 @@
             emergency: evadeEmergencyNow,
             intentionalSharpTurn: evadeSharpTurn,
             speedKv: 2.4,
+            enableFlowYawDamp: C.ENABLE_VISUAL_GYRO_DAMP,
             flowYawRate: obs.flowYawRate,
             maxSteer: p.maxSteer,
           });
+        }
+
+        // v127-pit148 (#1069 Phase 2 Apex Throttle Cap + Phase 3 Exit Smooth Acceleration in evade_police_drive):
+        // NEVER full-throttle (`r2 = 0.85+`) while turning (`|lx| >= 0.28 || |nearSteer| >= 0.35`) even under 1-2★ chase!
+        // Preserves roadblock emergency bypass (`pos:evade_police_swerve` with no closing traffic) & straight open-asphalt escape (`|lx| < 0.22`).
+        if (tag !== "pos:evade_police_swerve" && l2 <= 0.05) {
+          if (C && typeof C.computeCornerApexR2Cap === "function") {
+            const evApexCap = C.computeCornerApexR2Cap(lx, nearOrS4Ev, gpsConfEv);
+            if (evApexCap < 1.0) {
+              r2 = Math.min(r2, evApexCap);
+            } else if (Math.abs(lx) >= 0.22 || (gpsConfEv >= 0.45 && gpsSteerEv !== null && Math.abs(gpsSteerEv) >= 0.22)) {
+              // Phase 3: Smooth unwind acceleration before returning to full open-asphalt escape throttle
+              r2 = Math.min(r2, 0.58);
+            }
+          }
+        }
+
+        // Hard 0.65s forward-brake pulse limiter + 1.20s cooldown in evade_police_drive (never shift into reverse gear!)
+        // + strict r2 vs l2 mutual exclusion (`0.000%` simultaneous r2+l2!).
+        if (l2 > 0.05) {
+          if (evadeFwdBrakeCooldownSec > 0) {
+            l2 = 0.0;
+          } else {
+            evadeFwdBrakePulseSec += dt;
+            if ((evadeFwdBrakePulseSec + 1e-6) >= 0.65) {
+              evadeFwdBrakePulseSec = 0;
+              evadeFwdBrakeCooldownSec = 1.20;
+              l2 = 0.0;
+            }
+          }
+        } else {
+          evadeFwdBrakePulseSec = Math.max(0, evadeFwdBrakePulseSec - dt * 2.0);
+        }
+        if (l2 > 0.05) {
+          r2 = 0.0;
+        } else if (r2 > 0.05) {
+          l2 = 0.0;
         }
 
         evadePrevWasBrake = (l2 > 0.05);
