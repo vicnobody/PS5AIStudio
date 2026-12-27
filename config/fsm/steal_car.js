@@ -536,6 +536,47 @@
       return { ok: false, reason: "aborted_in_combat", inCombat: true };
     }
 
+    // v150-pit177 (#1209/#1210 E177 c01 f=2150..2485 & f=3177..3515 dark reflective glass alcove veto):
+    // Right after `steal_hold_tri_settle`, if Stage-5.3 `obs.traffic` confirms ZERO car (`!egoCarVisible`,
+    // `!parkedCarTarget >= 0.025`, `s1 !== "in_vehicle"`) AND no lockpick/hotwire CV ring appeared AND either
+    // `vehFrac < 0.04` OR zero-road glass reflection (`maxRoad9 < 0.10 && vehFrac < 0.10`), abort immediately
+    // BEFORE wasting 4.0s in `lockpick_wait_ring` + 9.3s in `steal_break_window` (even if glass hallucinates `qteCls=1`!)!
+    if (!globalShadow && !c.assumeAtDoor && !skipLockpickForBreakWindow && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object" && ctx.obs.s1 !== "in_vehicle" && ctx.obs.traffic.egoCarVisible !== true) {
+      const pkPostTri = ctx.obs.traffic.parkedCarTarget;
+      const hasParkedPostTri = Boolean(pkPostTri && pkPostTri.present === true && (Number(pkPostTri.area) || 0) >= 0.025);
+      const vfPostTri = (ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)))
+        ? Number(ctx.obs.vehFrac) : 99.0;
+      const r9PostTri = Array.isArray(ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9 ? ctx.obs.corridorRoad9 : null;
+      let maxRPostTri = -1.0;
+      if (r9PostTri) {
+        maxRPostTri = 0.0;
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(r9PostTri[ri]) || 0.0;
+          if (rv > maxRPostTri) maxRPostTri = rv;
+        }
+      }
+      const lpSigPostTri = globalThis.LOCKPICK_RING_SIG || null;
+      const lpScorePostTri = (lpSigPostTri && Array.isArray(lpSigPostTri.roi) && ctx.cv && typeof ctx.cv.match === "function")
+        ? (Number(ctx.cv.match(lpSigPostTri.roi, lpSigPostTri)) || 0.0) : 0.0;
+      const emptyOrGlassAfterTri = Boolean(
+        !hasParkedPostTri &&
+        lpScorePostTri < 0.50 &&
+        matchTopdownHotwireSig(ctx) < 0.58 &&
+        (vfPostTri < 0.04 || (maxRPostTri >= 0 && maxRPostTri < 0.10 && vfPostTri < 0.10))
+      );
+      if (emptyOrGlassAfterTri) {
+        return {
+          ok: false,
+          reason: "empty_air_no_car_veto",
+          airStealVetoed: true,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          breakWindowBypassed: false,
+        };
+      }
+    }
+
     // Phase 3: qte_lockpick (active when doorLockpickQTE === true, shadow negative-sample mode when false)
     let lockpickRes = skipLockpickForBreakWindow
       ? { ok: false, reason: "skipped_prefer_break_window" }
@@ -672,25 +713,39 @@
     const needsCancelCircle = Boolean(
       lockpickTimedOut && lockpickRes.reason !== "false_ring_camera_spun"
     );
-    // v146-pit173 (#1187 E173 c02 f=1160..1195 passing-car empty-air smash veto + pitch undo):
-    // When a passing car drives away before `steal_break_window` (`isStage53EmptyAirNoCar === true`,
-    // `qteCls !== 1`, no `(R)` ring), NEVER smash empty asphalt (`□` 1.4s + 3.4s settle + 4.5s wait)!
-    // Undo any downward pitch from `false_ring_camera_spun` and exit immediately so Jason walks back to a real car!
+    // v146-pit173 (#1187 E173 c02) + v150-pit177 (#1209/#1210 E177 c01 dark glass stale `qteCls=1` cure):
+    // After `lockpickTimedOut` (no `(R)` ring ever appeared!), veto empty-air `steal_break_window` when
+    // `!egoCarVisible && !hasParkedPreBreak` and EITHER `vf < 0.04` (even with stale glass `qteCls=1`!),
+    // `vf < 0.06 && qteCls !== 1`, OR zero-road reflective glass (`maxR < 0.10 && vf < 0.10`)!
     const hasTrafficPreBreak = Boolean(ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object");
     const pkPreBreak = hasTrafficPreBreak ? ctx.obs.traffic.parkedCarTarget : null;
     const hasParkedPreBreak = Boolean(pkPreBreak && pkPreBreak.present === true && (Number(pkPreBreak.area) || 0) >= 0.025);
     const vfPreBreak = (ctx.obs && ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)))
       ? Number(ctx.obs.vehFrac)
       : 99.0;
+    const r9PreBreak = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
+      ? ctx.obs.corridorRoad9 : null;
+    let maxRPreBreak = -1.0;
+    if (r9PreBreak) {
+      maxRPreBreak = 0.0;
+      for (let ri = 0; ri < 9; ri++) {
+        const rv = Number(r9PreBreak[ri]) || 0.0;
+        if (rv > maxRPreBreak) maxRPreBreak = rv;
+      }
+    }
+    const emptyOrGlassPreBreak = Boolean(
+      vfPreBreak < 0.04 ||
+      (vfPreBreak < 0.06 && Number(ctx.obs && ctx.obs.qteCls) !== 1) ||
+      (maxRPreBreak >= 0 && maxRPreBreak < 0.10 && vfPreBreak < 0.10)
+    );
     const emptyAirBeforeBreak = Boolean(
       !skipLockpickForBreakWindow &&
       lockpickTimedOut &&
       hasTrafficPreBreak &&
       ctx.obs.s1 !== "in_vehicle" &&
       ctx.obs.traffic.egoCarVisible !== true &&
-      vfPreBreak < 0.06 &&
       !hasParkedPreBreak &&
-      Number(ctx.obs && ctx.obs.qteCls) !== 1 &&
+      emptyOrGlassPreBreak &&
       matchTopdownHotwireSig(ctx) < 0.58
     );
     if (emptyAirBeforeBreak) {

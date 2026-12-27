@@ -855,9 +855,40 @@
         (snapVehNow && Number(snapVehNow.area) >= 0.025) ||
         (track.locked && track.emaArea >= 0.025)
       );
+      // v150-pit177 (#1209/#1210 E177 c01 f=3171 dark reflective glass alcove `qteCls=1` hallucination!):
+      // Dark storefront glass triggers BOTH `qteCls=1` AND faint `vehFrac=0.06..0.08` while `obs.traffic`
+      // confirms zero car (`!egoCarVisible, cov<0.10, !parkedTargetPresent, !hasCloseVehBoxNow`) AND
+      // `corridorRoad9` confirms zero forward road (`maxRoad9 < 0.10`)! Real street cars have `vf>=0.13` & `maxR>=0.86`,
+      // and indoor garage cars have `egoCarVisible=true, cov>=0.75, vf>=0.14` — 0% FP!
+      const r9Dock = Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+      let maxRoad9Dock = -1.0;
+      if (r9Dock) {
+        maxRoad9Dock = 0.0;
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(r9Dock[ri]) || 0.0;
+          if (rv > maxRoad9Dock) maxRoad9Dock = rv;
+        }
+      }
+      const egoVisDock = Boolean(obs && obs.traffic && obs.traffic.egoCarVisible === true);
+      const egoCovDock = (obs && obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage)))
+        ? Number(obs.traffic.egoCarCoverage) : 0.0;
+      const hasRealDetectorBoxNow = Boolean(
+        (snapVehNow && Number(snapVehNow.area) >= 0.025) ||
+        (track.locked && track.source !== "semantic_veh_frac" && track.source !== "road_depth_dip" && track.emaArea >= 0.025)
+      );
+      const glassAlcoveFalseQte1 = Boolean(
+        obs && obs.traffic && typeof obs.traffic === "object" &&
+        !egoVisDock &&
+        egoCovDock < 0.10 &&
+        !parkedTargetPresent &&
+        !hasRealDetectorBoxNow &&
+        vehFrac >= 0 && vehFrac < 0.12 &&
+        maxRoad9Dock >= 0 && maxRoad9Dock < 0.10
+      );
       const emptyAirNoCarNow = (
         (hasExplicitVehSeg && vehFrac < 0.04 && lowerVeh < 0.04 && !snapVehNow && !track.locked) ||
-        (hasLiveEmptyVehSeg && !parkedTargetPresent && !hasCloseVehBoxNow)
+        (hasLiveEmptyVehSeg && !parkedTargetPresent && !hasCloseVehBoxNow) ||
+        glassAlcoveFalseQte1
       );
       if (Number(obs && obs.qteCls) === 1 && !emptyAirNoCarNow) {
         return "qte_door_prompt";

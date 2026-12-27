@@ -18994,6 +18994,188 @@ test("Pit Stop 176 (#1200 Reviewer Nit — 4/4 `州際 97 號公路` Freeway Sig
   assert.equal(bensonCls.unsellableCommercial, true, "real `州際 '97 班森` banner MUST still trigger unsellableCommercial!");
 });
 
+test("Pit Stop 177 (#1209/#1210 v150-pit177 — 1/4 Zero-Road Reflective Glass Vault Veto + Dead-End Alcove 180° K6-Clean Back-Out Pivot on E177 c01): inside dark reflective storefront glass (`corridorRoad9=[0]*9`, `roadFrac=0.16`, `uC=0.45`, `d4=0.55`), NEVER fires `pos:phantom_escape_vault_cross`, commits to single-direction K6-clean `pos:alcove_deadend_uturn_escape` (`ly=+0.95`, constant-sign `|rx|=0.45`, `0` K6 masks, `0` cross) until sunlit street `maxR>=0.35`, and skips zero-road `relevel_horizon_jog`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", {
+    maxCycles: 1,
+    assumeAtDoor: true,
+    enableCarSearch: false,
+    autoMarkPayNSpray: false,
+    steal: { skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.2, lockpickWaitSec: 0.3, breakWindowHoldSec: 0.2, breakWindowSettleSec: 0.2, waitSeatedSec: 0.2 },
+  });
+  let vaultTicks = 0, alcoveTicks = 0, forwardGlassTicks = 0, zeroRoadJogTicks = 0;
+  let rxSign = 0, signFlips = 0;
+  for (let i = 0; i < 120; i++) {
+    // Stay in dead-end zero-road glass alcove (`corridorRoad9=[0]*9`, `roadFrac=0.16` from glare)
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 0.8, flowMagMean: 0.010, minimapDiff: 2.0,
+      vehFrac: 0.005, roadFrac: 0.16,
+      upperHoodLCR: [0.42, 0.45, 0.44],
+      corridorDepth9: [0.36, 0.41, 0.48, 0.42, 0.54, 0.48, 0.40, 0.39, 0.42],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      qteCls: 0,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0, `K6 masks must be 0 on tick ${i}, got ${JSON.stringify(r.flags.lastMaskedInputs)}`);
+    if (r.action.tag === "pos:phantom_escape_vault_cross") vaultTicks++;
+    if (r.action.tag === "pos:alcove_deadend_uturn_escape") {
+      alcoveTicks++;
+      assert.ok(r.action.ly >= 0.85, `alcove escape must back out (ly>=0.85), got ${r.action.ly}`);
+      assert.ok(Math.abs(r.action.rx) >= 0.40 && Math.abs(r.action.rx) <= 0.45, `alcove escape rx must be K6-clean ±0.45, got ${r.action.rx}`);
+      assert.equal((r.action.buttons || []).length, 0, "alcove back-out must NOT press cross!");
+      const s = r.action.rx >= 0 ? 1 : -1;
+      if (rxSign === 0) rxSign = s;
+      else if (s !== rxSign) signFlips++;
+    }
+    if (r.action.tag === "pos:phantom_steal_road_escape" && r.action.ly < -0.5) forwardGlassTicks++;
+    if (r.action.tag === "pos:relevel_horizon_jog") zeroRoadJogTicks++;
+  }
+  assert.equal(vaultTicks, 0, "zero-road reflective glass (`corridorRoad9=[0]*9, rf=0.16`) MUST NOT vault!");
+  assert.ok(alcoveTicks >= 20, `dead-end alcove MUST engage pos:alcove_deadend_uturn_escape, got ${alcoveTicks}`);
+  assert.equal(signFlips, 0, `alcove 180° pivot MUST NOT oscillate turn sign, got flips=${signFlips}`);
+  assert.equal(forwardGlassTicks, 0, `MUST NOT sprint forward into zero-road glass during phantom escape, got ${forwardGlassTicks}`);
+  assert.equal(zeroRoadJogTicks, 0, `MUST skip forward relevel_horizon_jog while still facing zero road, got ${zeroRoadJogTicks}`);
+});
+
+test("Pit Stop 177 (#1209/#1210 v150-pit177 — 2/4 Alcove Pivot Resumes Forward Sprint Once Sunlit Road Appears (`maxR >= 0.35`)): once 180° back-out brings sunlit street (`corridorRoad9=[0,0.2,0.5,0.8,0.9,0.8,0.5,0.2,0]`) into view, `pos:alcove_deadend_uturn_escape` cleanly transitions back to forward `pos:phantom_steal_road_escape`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", {
+    maxCycles: 1,
+    assumeAtDoor: true,
+    enableCarSearch: false,
+    autoMarkPayNSpray: false,
+    steal: { skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.2, lockpickWaitSec: 0.3, breakWindowHoldSec: 0.2, breakWindowSettleSec: 0.2, waitSeatedSec: 0.2 },
+  });
+  let alcoveTicks = 0, resumedRoadTicks = 0;
+  for (let i = 0; i < 120; i++) {
+    const sawStreet = alcoveTicks >= 12;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 1.5, flowMagMean: 0.025, minimapDiff: 6.0,
+      vehFrac: 0.005, roadFrac: sawStreet ? 0.55 : 0.12,
+      upperHoodLCR: sawStreet ? [0.75, 0.78, 0.76] : [0.42, 0.45, 0.44],
+      corridorDepth9: sawStreet ? [0.7, 0.75, 0.8, 0.85, 0.9, 0.85, 0.8, 0.75, 0.7] : [0.4, 0.42, 0.46, 0.48, 0.52, 0.48, 0.42, 0.40, 0.40],
+      corridorRoad9: sawStreet ? [0.2, 0.5, 0.8, 0.9, 0.95, 0.9, 0.8, 0.5, 0.2] : [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      qteCls: 0,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:alcove_deadend_uturn_escape") alcoveTicks++;
+    if (sawStreet && r.action.tag === "pos:phantom_steal_road_escape" && r.action.ly < -0.5) resumedRoadTicks++;
+  }
+  assert.ok(alcoveTicks >= 12, `expected alcove back-out ticks >= 12, got ${alcoveTicks}`);
+  assert.ok(resumedRoadTicks >= 5, `must resume forward road escape once maxR>=0.35, got ${resumedRoadTicks}`);
+});
+
+test("Pit Stop 177 (#1209/#1210 v150-pit177 — 3/4 Phantom `qteCls=1` Dark Glass Reflection Dock Veto on E177 c01 f=3171): (a) dark glass (`qteCls=1, vf=0.072, maxR=0.00, !egoVis, !pk`) refuses `pos:lock_dock_at_door`, (b) real street sedan (`qteCls=1, vf=0.14, maxR=0.90`) AND indoor parking-garage car (`qteCls=1, egoVis=true, cov=0.75, vf=0.15, maxR=0.00`) STILL dock cleanly!", () => {
+  // (a) Dark reflective storefront glass (`c01 f=3171`) -> ZERO dock!
+  const hGlass = createHost({ matcher: () => 0.0 });
+  hGlass.start("lock_and_approach_target", { timeoutSec: 2.0 });
+  let glassDockTicks = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hGlass.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 1, qteProb: 0.90,
+      vehFrac: 0.072, roadFrac: 0.12,
+      upperHoodLCR: [0.40, 0.45, 0.41],
+      corridorDepth9: [0.37, 0.41, 0.55, 0.37, 0.57, 0.51, 0.43, 0.41, 0.41],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:lock_dock_at_door") glassDockTicks++;
+  }
+  assert.equal(glassDockTicks, 0, "dark glass reflection (`vf=0.072, maxR=0, !egoVis, !pk`) MUST NOT dock on qteCls=1!");
+
+  // (b1) Real street sedan (`vf=0.14, maxR=0.90`) -> docks cleanly!
+  const hStreet = createHost({ matcher: () => 0.0 });
+  hStreet.start("lock_and_approach_target", { timeoutSec: 2.0 });
+  let streetDocked = false;
+  for (let i = 0; i < 10; i++) {
+    const r = hStreet.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 1, qteProb: 0.90,
+      vehFrac: 0.14, roadFrac: 0.45,
+      corridorRoad9: [0.8, 0.9, 0.9, 0.2, 0.1, 0.2, 0.8, 0.9, 0.8],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done && r.result && r.result.reason === "target_docked") { streetDocked = true; break; }
+  }
+  assert.equal(streetDocked, true, "real street sedan (`vf=0.14, maxR=0.90`) MUST dock cleanly on qteCls=1!");
+
+  // (b2) Indoor garage car (`egoVis=true, cov=0.75, vf=0.15, maxR=0.00`) -> docks cleanly!
+  const hGarage = createHost({ matcher: () => 0.0 });
+  hGarage.start("lock_and_approach_target", { timeoutSec: 2.0 });
+  let garageDocked = false;
+  for (let i = 0; i < 10; i++) {
+    const r = hGarage.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 1, qteProb: 0.90,
+      vehFrac: 0.15, roadFrac: 0.12,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.75, parkedCarTarget: { present: true, area: 0.04 } },
+    }));
+    if (r.done && r.result && r.result.reason === "target_docked") { garageDocked = true; break; }
+  }
+  assert.equal(garageDocked, true, "indoor garage car (`egoVis=true, cov=0.75, vf=0.15`) MUST dock cleanly!");
+});
+
+test("Pit Stop 177 (#1209/#1210 v150-pit177 — 4/4 `steal_car` Stale Glass `qteCls=1` Empty-Air Veto Before Lockpick & Break-Window on E177 c01 f=2150 & f=3177): (a) post-holdTri drop to `vf=0.005` (`c01 f=2150..2232`) OR zero-road glass (`maxR=0.00, vf=0.072`, `c01 f=3177`) immediately returns `empty_air_no_car_veto` skipping BOTH `4.0s lockpick_wait_ring` AND `steal_break_window` even when glass hallucinates `qteCls=1`, (b) post-lockpick timeout `emptyAirBeforeBreak` also vetoes stale `qteCls=1` empty air!", () => {
+  // (a1) c01 f=2150: enters at vf=0.070, drops to vf=0.005 during steal_hold_tri_settle with stale qteCls=1
+  const hA1 = createHost({ matcher: () => 0.0 });
+  hA1.start("steal_car", { skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.2, lockpickWaitSec: 4.0 });
+  let lockpickTicksA1 = 0, breakTicksA1 = 0, resA1 = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hA1.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 1, qteProb: 0.89,
+      vehFrac: i === 0 ? 0.070 : 0.005, roadFrac: 0.35,
+      corridorRoad9: [0.97, 0.80, 0.29, 0, 0, 0, 0, 0, 0],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.01, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { resA1 = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "lockpick_wait_ring") lockpickTicksA1++;
+    if (r.action.tag === "steal_break_window") breakTicksA1++;
+  }
+  assert.equal(lockpickTicksA1, 0, "c01 f=2150 empty air after holdTri MUST skip 4.0s lockpick_wait_ring!");
+  assert.equal(breakTicksA1, 0, "c01 f=2150 empty air MUST skip steal_break_window!");
+  assert.ok(resA1 && resA1.reason === "empty_air_no_car_veto" && resA1.airStealVetoed === true, `expected empty_air_no_car_veto, got ${JSON.stringify(resA1)}`);
+
+  // (a2) c01 f=3177: zero-road glass (`maxR=0.00, vf=0.072, qteCls=1`) skips lockpick + break_window!
+  const hA2 = createHost({ matcher: () => 0.0 });
+  hA2.start("steal_car", { skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.2, lockpickWaitSec: 4.0 });
+  let lockpickTicksA2 = 0, breakTicksA2 = 0, resA2 = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hA2.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 1, qteProb: 0.88,
+      vehFrac: 0.072, roadFrac: 0.10,
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { resA2 = r.result; break; }
+    if (r.action.tag === "lockpick_wait_ring") lockpickTicksA2++;
+    if (r.action.tag === "steal_break_window") breakTicksA2++;
+  }
+  assert.equal(lockpickTicksA2, 0, "c01 f=3177 zero-road glass MUST skip lockpick_wait_ring!");
+  assert.equal(breakTicksA2, 0, "c01 f=3177 zero-road glass MUST skip steal_break_window!");
+  assert.ok(resA2 && resA2.reason === "empty_air_no_car_veto", `expected empty_air_no_car_veto, got ${JSON.stringify(resA2)}`);
+
+  // (b) Post-lockpick timeout (`assumeAtDoor: true` bypasses pre-lockpick check) -> `emptyAirBeforeBreak` STILL vetoes stale `qteCls=1` at `vf=0.005`!
+  const hB = createHost({ matcher: () => 0.0 });
+  hB.start("steal_car", { assumeAtDoor: true, skipWake: true, holdTriSec: 0.2, holdSettleSec: 0.2, lockpickWaitSec: 0.3 });
+  let breakTicksB = 0, resB = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hB.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, qteCls: 1, qteProb: 0.89,
+      vehFrac: 0.005, roadFrac: 0.35,
+      corridorRoad9: [0.97, 0.80, 0.29, 0, 0, 0, 0, 0, 0],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0, parkedCarTarget: { present: false, area: 0 } },
+    }));
+    if (r.done) { resB = r.result; break; }
+    if (r.action.tag === "steal_break_window") breakTicksB++;
+  }
+  assert.equal(breakTicksB, 0, "post-lockpick emptyAirBeforeBreak MUST veto stale glass qteCls=1 when vf=0.005!");
+  assert.ok(resB && resB.airStealVetoed === true && resB.brokeWindow === false, `expected airStealVetoed after lockpick timeout, got ${JSON.stringify(resB)}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

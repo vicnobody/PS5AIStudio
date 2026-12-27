@@ -3867,7 +3867,12 @@
                   rl += rdt;
                   onFootNoVehicleSec += rdt;
                 }
-                if (consecutiveStealFails === 1 && relevelHorizonTotalSec < 4.0) {
+                const r9Jog1 = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
+                  ? ctx.obs.corridorRoad9 : null;
+                const centerMaxRJog1 = r9Jog1
+                  ? Math.max(Number(r9Jog1[3]) || 0, Number(r9Jog1[4]) || 0, Number(r9Jog1[5]) || 0)
+                  : 1.0;
+                if (consecutiveStealFails === 1 && relevelHorizonTotalSec < 4.0 && centerMaxRJog1 >= 0.15) {
                   let jog1 = 0;
                   while (jog1 < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
@@ -3957,6 +3962,12 @@
                   let alleyVaultClock = 0;
                   let alleyVaultLx = 0;
                   let alleyVaultRx = 0;
+                  // v150-pit177 (#1209/#1210 E177 c01 dark reflective glass alcove dead-end 180° back-out pivot):
+                  // Commit to ONE non-oscillating turn sign (`|rx| = 0.45` K6-clean) + backward exit (`ly = +0.95`)
+                  // whenever `corridorRoad9` shows zero forward road (`maxR < 0.10`) until sunlit road (`maxR >= 0.35`) appears!
+                  let alcoveZeroRoadSec = 0;
+                  let alcovePivotActive = false;
+                  let alcoveTurnSign = 0;
                   while (wa < walkawayDurSec && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
                     const dtWaProbe = (ctx.obs && Number(ctx.obs.dt) > 0 && Number(ctx.obs.dt) < 0.5) ? Number(ctx.obs.dt) : (1 / 30);
@@ -4018,7 +4029,10 @@
                     }
                     const d4Wa = d9w ? (Number(d9w[4]) || 0) : 0;
                     const rfWa = Number(ctx.obs && ctx.obs.roadFrac) || 0;
-                    const roadBeyondWa = Boolean(maxR >= 0.25 || rfWa >= 0.15);
+                    // v150-pit177 (#1209/#1210 E177 c01): When live `corridorRoad9` is present, strictly require
+                    // `maxR >= 0.25` (NEVER vault into floor-to-ceiling reflective glass where `corridorRoad9=[0]*9`
+                    // simply because floor glare gave `roadFrac=0.15`!). Fallback to `rfWa >= 0.15` only when `r9w` absent!
+                    const roadBeyondWa = r9w ? Boolean(maxR >= 0.25) : Boolean(rfWa >= 0.15);
                     const hasFlowWa = ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
                     const flowWa = hasFlowWa ? Number(ctx.obs.flowMagMean) : 99;
                     const motWa = Number(ctx.obs && (ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion)) || 0;
@@ -4078,6 +4092,26 @@
                     var waBtns = isPhantomWallOrCart
                       ? (((wa % 0.36) < 0.18) ? ["cross"] : [])
                       : ["cross"];
+                    let waTagNow = escapeTag;
+                    if (nearWaterWa) {
+                      alcovePivotActive = false;
+                      alcoveZeroRoadSec = 0;
+                    } else if (d9w && r9w) {
+                      if (maxR < 0.10) {
+                        alcoveZeroRoadSec += dtWaProbe;
+                        if (!alcovePivotActive && (isPhantomWallOrCart || (alcoveZeroRoadSec + 1e-6) >= 0.40)) {
+                          alcovePivotActive = true;
+                          if (alcoveTurnSign === 0) {
+                            const hLAlc = Number(hoodW[0]) || 0;
+                            const hRAlc = Number(hoodW[2]) || 0;
+                            alcoveTurnSign = (hRAlc > hLAlc + 0.08) ? 1.0 : ((hLAlc > hRAlc + 0.08) ? -1.0 : walkSign);
+                          }
+                        }
+                      } else if (maxR >= 0.35) {
+                        alcovePivotActive = false;
+                        alcoveZeroRoadSec = 0;
+                      }
+                    }
                     if (geoWa && (geoWa.cliffActive || (Math.max(geoWa.waterLeft, geoWa.waterRight) >= 0.70 && geoWa.waterAhead >= 0.15))) {
                       sprintLx = geoWa.cliffLx;
                       sprintRx = geoWa.cliffRx;
@@ -4088,6 +4122,15 @@
                       sprintRx = geoWa.safeSign * 0.40;
                       sprintLy = geoWa.waterAhead >= 0.15 ? 0.0 : -0.35;
                       waBtns = [];
+                    } else if (alcovePivotActive && !nearWaterWa) {
+                      // v150-pit177 (#1209/#1210 E177 c01): Dead-end zero-road dark glass alcove -> commit to a
+                      // single-direction K6-clean 180° back-out & pivot (`ly=+0.95`, `|rx|=0.45`, `buttons=[]`)
+                      // until sunlit street (`maxR >= 0.35`) re-appears instead of sprinting into solid glass!
+                      sprintLx = 0.85 * alcoveTurnSign;
+                      sprintRx = 0.45 * alcoveTurnSign;
+                      sprintLy = 0.95;
+                      waBtns = [];
+                      waTagNow = "pos:alcove_deadend_uturn_escape";
                     } else if (d9w && isPhantomWallOrCart && Number(hoodW[1]) < 0.32) {
                       // Tall 3m solid wall (`D[4] < 0.45`) OR already tried 2 vaults -> back out cleanly without holding `cross`!
                       const openDir = Number(hoodW[2]) >= Number(hoodW[0]) ? 1.0 : -1.0;
@@ -4107,7 +4150,7 @@
                       l2: 0,
                       buttons: waBtns,
                       stage: "on_foot",
-                      tag: escapeTag,
+                      tag: waTagNow,
                     };
                     wa += stepDt(ctx.obs);
                     // Early exit once cleanly vaulted onto open sunlit road with a real car visible!
@@ -4123,8 +4166,15 @@
                       break;
                     }
                   }
-                  // Pit Stop 34 (#603 Fix A) + Pit Stop 123 (#989 v116-pit123): Guarded auto-horizon jog!
-                  if (relevelHorizonTotalSec < 4.0) {
+                  // Pit Stop 34 (#603 Fix A) + Pit Stop 123 (#989 v116-pit123) + v150-pit177: Guarded auto-horizon jog!
+                  // Skip forward jog (`ly = -0.95`) if `corridorRoad9` STILL shows zero forward road (`maxR < 0.12`)
+                  // so we NEVER walk straight back into a dark glass doorway alcove (`E177 c01 f=3133..3170`)!
+                  const r9PostJog = Array.isArray(ctx.obs && ctx.obs.corridorRoad9) && ctx.obs.corridorRoad9.length >= 9
+                    ? ctx.obs.corridorRoad9 : null;
+                  const centerMaxRPostJog = r9PostJog
+                    ? Math.max(Number(r9PostJog[3]) || 0, Number(r9PostJog[4]) || 0, Number(r9PostJog[5]) || 0)
+                    : 1.0;
+                  if (relevelHorizonTotalSec < 4.0 && centerMaxRPostJog >= 0.15) {
                     let jogPost = 0;
                     while (jogPost < 1.0 && ctx.obs && ctx.obs.s1 === "on_foot") {
                       cycleYielded = true;
