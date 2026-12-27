@@ -141,12 +141,12 @@ class Stage4ShardReader:
         self.z = np.memmap(z_p, dtype=np.float16, mode="r", shape=(self.n, WM_CH, WM_H, WM_W))
 
     def is_clean_span(self, lo: int, hi: int, split: int = 1) -> bool:
-        """True iff `[lo .. hi]` (inclusive) lies inside a single episode, `split_id == split`, and zero drops."""
+        """True iff ALL frames in `[lo .. hi]` (inclusive) share one `ep_id`, `split_id == split`, and zero drops."""
         if lo < 0 or hi >= self.n or lo > hi:
             return False
-        if int(self.split_id[lo]) != split or int(self.split_id[hi]) != split:
+        if not bool(np.all(self.split_id[lo : hi + 1] == split)):
             return False
-        if int(self.ep_id[lo]) != int(self.ep_id[hi]):
+        if not bool(np.all(self.ep_id[lo : hi + 1] == self.ep_id[lo])):
             return False
         if np.any(self.drop_mask[lo : hi + 1] != 0):
             return False
@@ -245,35 +245,55 @@ def select_diverse_target_frames(
             last_taken = t
 
     b_names = list(buckets.keys())
-    selected: List[Tuple[int, int, str]] = []
-    seen = set()
-    quota = max(1, n_total // len(b_names))
+    per_bucket_picks: Dict[str, List[Tuple[int, int]]] = {}
+    quota = max(1, (n_total + len(b_names) - 1) // len(b_names))
 
     for bn in b_names:
         lst = buckets[bn]
         if not lst:
+            per_bucket_picks[bn] = []
             continue
         if len(lst) <= quota:
-            picks = lst
+            per_bucket_picks[bn] = list(lst)
         else:
             idxs = np.linspace(0, len(lst) - 1, quota, dtype=int).tolist()
-            picks = [lst[j] for j in idxs]
-        for si, t in picks:
-            if (si, t) not in seen:
-                seen.add((si, t))
-                selected.append((si, t, bn))
+            per_bucket_picks[bn] = [lst[j] for j in idxs]
 
-    # Top up to `n_total` evenly across remaining candidates
-    if len(selected) < n_total:
-        rem = [(si, t, bn) for bn in b_names for (si, t) in buckets[bn] if (si, t) not in seen]
-        if rem:
-            need = min(n_total - len(selected), len(rem))
-            idxs = np.linspace(0, len(rem) - 1, need, dtype=int).tolist()
-            for j in idxs:
-                si, t, bn = rem[j]
+    # Round-robin interleave across ALL 5 buckets so any prefix `selected[:6]` covers every bucket!
+    selected: List[Tuple[int, int, str]] = []
+    seen = set()
+    cursors = {bn: 0 for bn in b_names}
+    while len(selected) < n_total:
+        progressed = False
+        for bn in b_names:
+            c = cursors[bn]
+            if c < len(per_bucket_picks[bn]) and len(selected) < n_total:
+                si, t = per_bucket_picks[bn][c]
+                cursors[bn] = c + 1
                 if (si, t) not in seen:
                     seen.add((si, t))
                     selected.append((si, t, bn))
+                progressed = True
+        if not progressed:
+            break
+
+    # Top up to `n_total` round-robin across remaining unseen candidates if any bucket was small
+    if len(selected) < n_total:
+        rem_by_b = {bn: [(si, t) for (si, t) in buckets[bn] if (si, t) not in seen] for bn in b_names}
+        r_cur = {bn: 0 for bn in b_names}
+        while len(selected) < n_total:
+            progressed = False
+            for bn in b_names:
+                c = r_cur[bn]
+                if c < len(rem_by_b[bn]) and len(selected) < n_total:
+                    si, t = rem_by_b[bn][c]
+                    r_cur[bn] = c + 1
+                    if (si, t) not in seen:
+                        seen.add((si, t))
+                        selected.append((si, t, bn))
+                    progressed = True
+            if not progressed:
+                break
 
     return selected[:n_total]
 
@@ -396,7 +416,7 @@ def evaluate_cross_dream_matrix(
     sum_lat_l1 = np.zeros((M, M), dtype=np.float64)
     sum_lat_cos = np.zeros((M, M), dtype=np.float64)
     sum_rgb_l1 = np.zeros((M, M), dtype=np.float64)
-    sum_rgb_mse = np.zeros((M, M), dtype=np.float64)
+    sum_rgb_psnr = np.zeros((M, M), dtype=np.float64)
     count_n = 0
 
     visual_rows: List[Dict[str, Any]] = []
@@ -458,11 +478,12 @@ def evaluate_cross_dream_matrix(
                 l1_ij = float((z_by_m[i] - z_by_m[j]).abs().mean(dim=(1, 2, 3)).sum().item())
                 cos_ij = float(F.cosine_similarity(z_by_m[i].flatten(1), z_by_m[j].flatten(1), dim=1).sum().item())
                 rl1_ij = float((rgb_by_m[i] - rgb_by_m[j]).abs().mean(dim=(1, 2, 3)).sum().item())
-                rmse_ij = float(((rgb_by_m[i] - rgb_by_m[j]) ** 2).mean(dim=(1, 2, 3)).sum().item())
+                per_mse = ((rgb_by_m[i] - rgb_by_m[j]) ** 2).mean(dim=(1, 2, 3)).clamp_min(1e-8)
+                rpsnr_ij = float((-10.0 * torch.log10(per_mse)).sum().item())
                 sum_lat_l1[i, j] += l1_ij; sum_lat_l1[j, i] += l1_ij
                 sum_lat_cos[i, j] += cos_ij; sum_lat_cos[j, i] += cos_ij
                 sum_rgb_l1[i, j] += rl1_ij; sum_rgb_l1[j, i] += rl1_ij
-                sum_rgb_mse[i, j] += rmse_ij; sum_rgb_mse[j, i] += rmse_ij
+                sum_rgb_psnr[i, j] += rpsnr_ij; sum_rgb_psnr[j, i] += rpsnr_ij
         count_n += B
 
         # Capture visual proof rows for high-res 6-column comparison sheet
@@ -492,7 +513,7 @@ def evaluate_cross_dream_matrix(
     mat_lat_l1 = (sum_lat_l1 / max(1, count_n))
     mat_lat_cos = (sum_lat_cos / max(1, count_n))
     mat_rgb_l1 = (sum_rgb_l1 / max(1, count_n))
-    mat_rgb_mse = (sum_rgb_mse / max(1, count_n))
+    mat_rgb_psnr_arr = (sum_rgb_psnr / max(1, count_n))
 
     mat_psnr: List[List[Optional[float]]] = []
     for i in range(M):
@@ -501,7 +522,7 @@ def evaluate_cross_dream_matrix(
             if i == j:
                 row_p.append(None)
             else:
-                row_p.append(round(float(-10.0 * math.log10(max(1e-8, float(mat_rgb_mse[i, j])))), 2))
+                row_p.append(round(float(mat_rgb_psnr_arr[i, j]), 2))
         mat_psnr.append(row_p)
 
     lat_l1_list = [[round(float(mat_lat_l1[i, j]), 4) for j in range(M)] for i in range(M)]
