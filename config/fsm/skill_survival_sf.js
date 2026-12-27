@@ -954,8 +954,31 @@
       } else if (s1 === "in_vehicle" || egoCarCrossModalEv) {
         rawOnFootStreakSec = 0;
       }
-      const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= 2.0;
       const gpsActive = Boolean(obs.gpsDetected) || (Number(obs.minimapGpsConf) || 0) >= 0.35;
+      // v162-pit189 (#1299 E189 c04 f=509..586 & c07 f=580..747 pulled out on foot with `投降` SURRENDER prompt!):
+      // Previously held `inVehicleNow=true` for 2.0-2.5s (pressing R2 instead of sprinting -> Busted!).
+      // Drop immediately to `pos:evade_police_sprint` after 0.25s on `投降` (excluding menus) OR 1.0s when
+      // `!egoCarVisible && cov < 0.10` with `!gpsActive` (preserves E72 c03 smoking-SUV via `egoCarCrossModalEv`!).
+      let surrenderPromptEv = false;
+      if (s1 === "on_foot" && !egoCarCrossModalEv && !gpsActive) {
+        const ocrEvArr = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
+        const ocrEvCmp = (ocrEvArr.join(" ") + " " + String(obs.ocrText || "") + " " + String(obs.hudText || "")).replace(/\s+/g, "");
+        const inMenuOcrEv = Boolean(
+          ocrEvCmp.indexOf("儲存遊戲") >= 0 || ocrEvCmp.indexOf("載入遊戲") >= 0 ||
+          ocrEvCmp.indexOf("繼續遊戲") >= 0 || ocrEvCmp.indexOf("攝影工坊") >= 0
+        );
+        if (!inMenuOcrEv && ocrEvCmp.indexOf("投降") >= 0) {
+          surrenderPromptEv = true;
+        }
+      }
+      const egoCarMissingEv = Boolean(
+        s1 === "on_foot" && !egoCarCrossModalEv && !gpsActive &&
+        obs.traffic && typeof obs.traffic === "object" &&
+        obs.traffic.egoCarVisible !== true &&
+        (Number(obs.traffic.egoCarCoverage) || 0) < 0.10
+      );
+      const onFootEjectNeedSec = surrenderPromptEv ? 0.25 : (egoCarMissingEv ? 1.0 : 2.0);
+      const confirmedEjectedOnFoot = (rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec;
       const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;

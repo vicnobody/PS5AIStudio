@@ -5179,6 +5179,7 @@
             let awaySteer = C.computeAwayFromCloserHoodSteer(
               uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
             );
+            let bcrSelectedSteer = false;
             if (triggeredBrakeCreepRock) {
               // Parallel-parked brake-creep breakout: steer reverse OPPOSITE open street / GPS so nose swings cleanly
               // out into the open travel lane before `ego_unstuck_pullout` pulls forward into the street!
@@ -5191,8 +5192,10 @@
               }
               if (bcrRoadPick !== 0) {
                 awaySteer = bcrRoadPick;
+                bcrSelectedSteer = true;
               } else if (Number.isFinite(Number(obs.minimapNavSteer)) && Math.abs(Number(obs.minimapNavSteer)) >= 0.30) {
                 awaySteer = Number(obs.minimapNavSteer) < 0 ? 0.85 : -0.85;
+                bcrSelectedSteer = true;
               }
             } else if (triggeredMmDeadStop) {
               if (Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9) {
@@ -5217,9 +5220,13 @@
               revDur = Math.max(revDur, 3.0);
               awaySteer = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
             }
-            const grAdjW = armGuardrailReverseIfNeeded(obs, uL, uR, awaySteer, revDur);
-            awaySteer = grAdjW.revSteer;
-            revDur = grAdjW.revDur;
+            // v162-pit189 (#1297/#1299 polish): Preserve explicit open-street reverse direction selected by
+            // `triggeredBrakeCreepRock` so `armGuardrailReverseIfNeeded` does not flip `E188 c03` `+0.85 -> -0.72`!
+            if (!bcrSelectedSteer) {
+              const grAdjW = armGuardrailReverseIfNeeded(obs, uL, uR, awaySteer, revDur);
+              awaySteer = grAdjW.revSteer;
+              revDur = grAdjW.revDur;
+            }
             unstuckCount++;
             stuckReversesInSlice++;
             lastRevSteerUsed = awaySteer;

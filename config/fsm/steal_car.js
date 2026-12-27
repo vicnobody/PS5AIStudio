@@ -1133,6 +1133,10 @@
               break;
             }
             const curObs = ctx.obs || {};
+            const C_sp = globalThis.__FSM_DRIVING_CORE__;
+            if (C_sp && typeof C_sp.isOnFootDoorPromptVisible === "function" && C_sp.isOnFootDoorPromptVisible(curObs)) {
+              break;
+            }
             const hasMmP = curObs.minimapDiff !== undefined && curObs.minimapDiff !== null && Number.isFinite(Number(curObs.minimapDiff));
             const hasFlowP = curObs.flowMagMean !== undefined && curObs.flowMagMean !== null && Number.isFinite(Number(curObs.flowMagMean));
             const hasRfdP = curObs.rawFrameDiff !== undefined && curObs.rawFrameDiff !== null && Number.isFinite(Number(curObs.rawFrameDiff));
@@ -1178,13 +1182,18 @@
             (ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && Number(ctx.obs.traffic.egoCarCoverage || 0) >= 0.20) ||
             (Number(ctx.obs && ctx.obs.vehFrac) || 0) >= 0.18
           );
-          if (!seated && (hasSeatedEvidenceRev || Number(curHoodRev[1]) < 0.32) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+          const C_spr = globalThis.__FSM_DRIVING_CORE__;
+          const doorPromptBeforeRev = Boolean(C_spr && typeof C_spr.isOnFootDoorPromptVisible === "function" && C_spr.isOnFootDoorPromptVisible(ctx.obs));
+          if (!seated && !doorPromptBeforeRev && (hasSeatedEvidenceRev || Number(curHoodRev[1]) < 0.32) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
             let revT = 0;
             let revMoveSec = 0;
             let revBurstCount = 0;
             let revPrevWasBurst = false;
             const revLx = Number(curHoodRev[2]) >= Number(curHoodRev[0]) ? -0.55 : 0.55;
             while (revT < 1.15 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water") {
+              if (C_spr && typeof C_spr.isOnFootDoorPromptVisible === "function" && C_spr.isOnFootDoorPromptVisible(ctx.obs)) {
+                break;
+              }
               yield {
                 lx: revLx,
                 ly: 0,
@@ -1198,6 +1207,9 @@
               };
               const rdt = stepDt(ctx.obs);
               revT += rdt;
+              if (C_spr && typeof C_spr.isOnFootDoorPromptVisible === "function" && C_spr.isOnFootDoorPromptVisible(ctx.obs)) {
+                break;
+              }
               if (updateSeatedDebounce(ctx.obs, rdt) || checkSeatedNow(ctx.obs)) {
                 seated = true;
                 seatedByDriveProbe = true;

@@ -20864,6 +20864,145 @@ test("Pit Stop 188 (#1292/#1294 v161-pit188 — 3/3 Defense-in-Depth `abortUnsel
   assert.notEqual(res && res.stolenSedanConfirmed, true, "abortUnsellable in cardScanOut MUST strictly block stolenSedanConfirmed!");
 });
 
+test("Pit Stop 189 (#1299 v162-pit189 — 1/4 Map Card Two-Dollar-Price & `有具趣` Guard (`E189 c02` `$1,925` `絕緻 屌王` + `c08` `$3,495` `威皮 夕浮`)): (a) `出售價值` + TWO `$` prices (`$1,925`, `$6,400`) without `註冊費` yet + `有具趣` confirms sellable (`abortOwnCar:false, confirmedStolenSedan:true`), (b) `$3,495` sellable `威皮 夕浮` stays sellable, (c) Iron Law #2: `已登記` OR single-price `出售價值 $2,530` without `註冊費` STILL returns `abortOwnCar:true, confirmedStolenSedan:false`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  // (a) Exact E189 c02 f=532..555 OCR
+  const c02Res = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對絕緻屌王有具趣", "能提供載具維修與重新噴漆", "出售價值", "$1,925", "$6,400"],
+  });
+  assert.equal(c02Res.abortOwnCar, false, "2 dollar prices ($1,925 & $6,400) MUST NOT false-abort own car!");
+  assert.equal(c02Res.hasInterest, true, "`有具趣` 1-char OCR glitch must match hasInterest!");
+  assert.equal(c02Res.confirmedStolenSedan, true, "2 dollar prices + 出售價值 + no ownText must confirm stolen sedan!");
+
+  // (b) Exact E189 c08 f=2252..2321 `$3,495` sellable `威皮 夕浮`
+  const xifuCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對威皮夕浮有興趣", "出售價值", "$3,495", "註冊費", "$7,250"],
+  });
+  assert.equal(xifuCard.confirmedStolenSedan, true, "威皮 夕浮 ($3,495) is a sellable van — MUST NOT be blacklisted!");
+  const xifuEgo = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["威皮 夕浮", "CORKED WINES", "In Vino Veritas"],
+    traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.50, egoRedFrac: 0.0 } },
+  });
+  assert.equal(xifuEgo.unsellableCommercial, false, "威皮 夕浮 must NOT trigger unsellableCommercial!");
+
+  // (c) Iron Law #2: Own Registered Personal Car (`已登記` or single-price `出售價值 $X` without `註冊費`) MUST STILL abort!
+  const ownSinglePrice = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "能提供載具維修與重新噴漆", "出售價值", "$2,530"],
+  });
+  assert.equal(ownSinglePrice.abortOwnCar, true, "single-price card missing 註冊費 MUST STILL abortOwnCar (Iron Law #2)!");
+  assert.equal(ownSinglePrice.confirmedStolenSedan, false);
+  const ownRegWithTwoPrices = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["悠遊 行者", "已登記", "出售價值", "$2,530", "$10,000"],
+  });
+  assert.equal(ownRegWithTwoPrices.abortOwnCar, true, "已登記 MUST ALWAYS abortOwnCar even with 2 prices (Iron Law #2)!");
+  assert.equal(ownRegWithTwoPrices.confirmedStolenSedan, false);
+});
+
+test("Pit Stop 189 (#1299 v162-pit189 — 2/4 `qteCls===1` / `撬開` On-Foot Door Prompt Guard (`E189 c09 f=1570..2753`)): (a) `set_paynspray_waypoint` with `allowSeatedCrossModal:true` REFUSES to open Map when `qteCls===1` or `撬開` is visible on foot (`skipped_on_foot_not_in_vehicle`), (b) `steal_car` `seated_vehicle_probe_fwd/rev` aborts immediately instead of spoofing `seatedByDriveProbe:true` on L2 camera sway!", () => {
+  // (a) set_paynspray_waypoint refuses on-foot map open when qteCls===1 or 撬開 despite egoCarCoverage=0.463!
+  const hWp = createHost({ matcher: () => 0.0 });
+  hWp.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, allowSeatedCrossModal: true });
+  const rWp = hWp.tick(makeObs({
+    dt: 0.10, s1: "on_foot", qteCls: 1, minimapGpsConf: 0.0, vehFrac: 0.16,
+    v3LiveOCRSample: ["E", "0.53 英里", "撬開"],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.463 },
+  }));
+  assert.equal(rWp.done, true);
+  assert.equal(rWp.result.reason, "skipped_on_foot_not_in_vehicle", "qteCls===1/撬開 on foot MUST block seatedCrossModalOk Map open!");
+
+  // (b) steal_car seated_vehicle_probe_fwd/rev MUST NOT spoof seated when qteCls===1 + mm=14 camera sway!
+  const hSt = createHost({ matcher: () => 0.0 });
+  hSt.start("steal_car", {
+    skipWake: true, holdTriSec: 0.10, holdSettleSec: 0.05, lockpickWaitSec: 0.05,
+    breakWindowOnlyOnRing: true, waitSeatedSec: 0.05,
+    lockpick: { waitRingTimeoutSec: 0.15, timeoutSec: 0.4 },
+  });
+  let stRes = null;
+  for (let i = 0; i < 120; i++) {
+    const r = hSt.tick(makeObs({
+      dt: 0.05, s1: "on_foot", qteCls: 1, minimapGpsConf: 0.0,
+      minimapDiff: 14.0, rawFrameDiff: 8.0, motionEma: 18.0, motion: 18.0, flowMagMean: 0.025,
+      roadFrac: 0.40, vehFrac: 0.22, corridorRoad9: [0.3, 0.5, 0.6, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2],
+      v3LiveOCRSample: [],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.463 },
+    }));
+    if (r.done) { stRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(stRes && stRes.ok, false, `qteCls===1 on foot MUST NOT spoof seatedByDriveProbe, got ${JSON.stringify(stRes)}`);
+});
+
+test("Pit Stop 189 (#1299 v162-pit189 — 3/4 Fast On-Foot Sprint Ejection on `投降` (`0.25s`) & Missing Car (`1.0s`) in `evade_police_sf` (`E189 c04/c07`)): (a) pulled out on foot with `投降` OCR drops from `evade_police_drive` to `pos:evade_police_sprint` within `<= 0.35s` (instead of 2.5s -> Busted!), (b) missing car (`!egoCarVisible && cov<0.10`) without `投降` drops within `<= 1.1s`, (c) seated car (`egoCarVisible && cov=0.45`, `E72 c03`) STILL stays in `pos:evade_police_drive`!", () => {
+  // (a) `投降` prompt while pulled out on foot -> instant sprint in <= 0.35s!
+  const hSur = createHost({ matcher: () => 0.0 });
+  hSur.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let sprintAtSur = -1;
+  for (let i = 0; i < 20; i++) {
+    const r = hSur.tick(makeObs({
+      dt: 0.10, s1: "on_foot", isWanted: true, wantedLevel: 1, engineRunning: false,
+      minimapGpsConf: 0.0, v3LiveOCRSample: ["投降", "R1"],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.02 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:evade_police_sprint") { sprintAtSur = i; break; }
+  }
+  assert.ok(sprintAtSur >= 0 && sprintAtSur <= 3, `投降 on foot MUST drop to evade_police_sprint within <=0.35s (tick<=3), got tick=${sprintAtSur}`);
+
+  // (b) Missing car without `投降` -> drops within <= 1.1s (tick <= 11)!
+  const hMiss = createHost({ matcher: () => 0.0 });
+  hMiss.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let sprintAtMiss = -1;
+  for (let i = 0; i < 20; i++) {
+    const r = hMiss.tick(makeObs({
+      dt: 0.10, s1: "on_foot", isWanted: true, wantedLevel: 1, engineRunning: false,
+      minimapGpsConf: 0.0, v3LiveOCRSample: [],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.03 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:evade_police_sprint") { sprintAtMiss = i; break; }
+  }
+  assert.ok(sprintAtMiss >= 8 && sprintAtMiss <= 11, `missing car (!egoCarVisible, cov<0.10) MUST drop to sprint at ~1.0s, got tick=${sprintAtMiss}`);
+
+  // (c) E72 c03 smoking-SUV shootout (`s1="on_foot"`, `egoCarVisible:true, cov=0.45`) -> stays in vehicle (`0` sprints)!
+  const hCar = createHost({ matcher: () => 0.0 });
+  hCar.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+  let falseSprints = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hCar.tick(makeObs({
+      dt: 0.10, s1: "on_foot", isWanted: true, wantedLevel: 1, engineRunning: true,
+      minimapGpsConf: 0.0, v3LiveOCRSample: [],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+    }));
+    if (r.action.tag === "pos:evade_police_sprint") falseSprints++;
+  }
+  assert.equal(falseSprints, 0, "smoking SUV with egoCarVisible=true & cov=0.45 MUST stay in vehicle!");
+});
+
+test("Pit Stop 189 (#1297/#1299 v162-pit189 — 4/4 Preserve Open-Street Reverse Steer (`+0.85`) in `triggeredBrakeCreepRock` Without Guardrail Flip): when parallel-parked on curb (`r9[4]=0, roadFrac=0.10`, open street LEFT `r9[0..2]=0.90`), `triggeredBrakeCreepRock` rev phase 2 holds `+0.85` (swinging nose sharply left) without `armGuardrailReverseIfNeeded` flipping it negative!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 25.0, causalVehicleLatch: true, disableSurvivalReflex: true });
+  let revPhase2Lx = null;
+  for (let i = 0; i < 220; i++) {
+    const closePhase = (i % 8) < 3;
+    const uCNow = closePhase ? 0.36 : 0.72;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: closePhase ? 0.45 : 0.16, motion: 3.5, minimapDiff: 11.0, flowMagMean: 0.016,
+      roadFrac: 0.10, minimapGpsConf: 0.90, minimapNavSteer: -0.60, minimapNearSteer: -0.60,
+      upperHoodLCR: [0.60, uCNow, 0.35],
+      corridorDepth9: [0.75, 0.72, 0.68, 0.50, uCNow, 0.50, 0.38, 0.35, 0.32],
+      corridorRoad9: [0.90, 0.85, 0.85, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:ego_stuck_rev" && Math.abs(r.action.lx) > 0.2) {
+      revPhase2Lx = r.action.lx;
+      break;
+    }
+  }
+  assert.ok(revPhase2Lx !== null && revPhase2Lx >= 0.80, `brake-creep open-street-left rev phase 2 MUST preserve +0.85 (not guardrail-flipped negative!), got ${revPhase2Lx}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

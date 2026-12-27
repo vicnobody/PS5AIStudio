@@ -3518,10 +3518,16 @@
       low.indexOf("too big") >= 0 ||
       low.indexOf("cannot sell") >= 0
     );
-    const hasInterest = Boolean(!unsellableText && compact.indexOf("有興趣") >= 0);
+    const hasInterest = Boolean(!unsellableText && /有[興具]趣/.test(compact));
 
     const hasSellVal = Boolean(compact.indexOf("出售價值") >= 0 || low.indexOf("sell value") >= 0);
     const hasRegFee = Boolean(compact.indexOf("註冊費") >= 0 || low.indexOf("registration") >= 0);
+    // v162-pit189 (#1299 E189 c02 f=532..555 `$1,925` sellable `絕緻 屌王`):
+    // An Own Registered Personal Car NEVER displays 2 dollar prices (no registration fee). When delayed OCR shows
+    // `出售價值` + TWO `$` amounts (`$1,925 | $6,400`) before `註冊費` settles 16f later, NEVER false-abort own car!
+    // Iron Law #2 stays 100% intact (`已登記`/`個人載具`/`你的載具` OR single-price `出售價值` without `註冊費` STILL aborts!).
+    const dollarMatches = raw.match(/[$＄]\s*\d[\d,]*/g) || [];
+    const hasTwoDollarPrices = dollarMatches.length >= 2;
     const hasDetailBody = Boolean(
       compact.indexOf("提供載具維修") >= 0 ||
       hasInterest ||
@@ -3536,7 +3542,7 @@
     );
     const hasCard = Boolean(hasDetailBody || hasSellVal || hasRegFee || ownText || unsellableText);
     if (!hasCard) return empty;
-    const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && (hasDetailBody || lines.length >= 4)));
+    const abortOwnCar = Boolean(ownText || (hasSellVal && !hasRegFee && !hasTwoDollarPrices && (hasDetailBody || lines.length >= 4)));
     // Pit Stop 92 (#876) + Pit Stop 94 (#883) + v137-pit162 (#1125 E162 c01 `華特羅姆單車`/`單弹`):
     // Any explicit negative/unsellable text (`沒有興趣`/`沒興趣`/`無興趣`/`不感興趣`/`無法`/`不接受`/`不收購`)
     // OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
@@ -3551,9 +3557,9 @@
     );
     const missingSellValOnFullDetailCard = Boolean(!hasSellVal && compact.indexOf("提供載具維修") >= 0 && lines.length >= 6);
     const abortUnsellable = Boolean(!abortOwnCar && (unsellableText || missingSellValOnFullDetailCard));
-    const hasDollarPrice = Boolean(/[$＄]\s*\d/.test(raw));
+    const hasDollarPrice = dollarMatches.length >= 1;
     const isPayNSprayCard = Boolean(compact.indexOf("給點顏色噴漆店") >= 0 || hasDetailBody);
-    const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable && !heavyVehicleNameMatch);
+    const confirmedStolenSedan = Boolean(hasSellVal && (hasRegFee || hasTwoDollarPrices) && !ownText && !abortOwnCar && !abortUnsellable && !heavyVehicleNameMatch);
     const vehicleMapCardSellable = Boolean(confirmedStolenSedan && hasDollarPrice);
     const distMiles = parsePayNSprayDistanceMiles(lines);
     const tooClose = Boolean(distMiles !== null && distMiles < MIN_SELL_BRANCH_MILES);
@@ -3724,6 +3730,23 @@
     };
   }
 
+  // v162-pit189 (#1299 E189 c09 f=1570..2753): Standing outside a locked car on foot (`qteCls === 1` or `撬開`)
+  // with `s1 !== "in_vehicle"` and `gps < 0.45` PROVES Jason is NOT seated inside the vehicle!
+  function isOnFootDoorPromptVisible(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (obs.s1 === "in_vehicle") return false;
+    if ((Number(obs.minimapGpsConf) || 0) >= 0.45) return false;
+    if (Number(obs.qteCls) === 1) return true;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      const cmp = (Array.isArray(v) ? v.join(" ") : String(v)).replace(/\s+/g, "");
+      if (cmp.indexOf("撬開") >= 0) return true;
+    }
+    return false;
+  }
+
   globalThis.RULE_TOGGLE_DEFAULTS = RULE_TOGGLE_DEFAULTS;
   globalThis.isGlobalShadowMode = isGlobalShadowMode;
   globalThis.resolveToggles = resolveToggles;
@@ -3784,5 +3807,6 @@
     isEgoStuckFrame: isEgoStuckFrame,
     isWallWedgeFrame: isWallWedgeFrame,
     canProbeSwitchSeat: canProbeSwitchSeat,
+    isOnFootDoorPromptVisible: isOnFootDoorPromptVisible,
   };
 })();

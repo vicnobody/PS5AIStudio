@@ -1044,9 +1044,14 @@
     // When explicitly authorized by seated driving relock (`allowSeatedCrossModal: true`) AND strong
     // cross-modal vehicle proof holds (`egoCarVisible === true && egoCarCoverage >= 0.35 && vehFrac >= 0.08`),
     // permit opening the Pause Map even if VisionV31 flickers `s1 === "on_foot"` inside a dark sedan!
+    const isDoorPromptOnFootWp = function (curO) {
+      const C_dp = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_dp && typeof C_dp.isOnFootDoorPromptVisible === "function" && C_dp.isOnFootDoorPromptVisible(curO));
+    };
     const seatedCrossModalOk = Boolean(
       c.allowSeatedCrossModal === true &&
       ctx.obs &&
+      !isDoorPromptOnFootWp(ctx.obs) &&
       ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
       (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
       (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
@@ -1108,6 +1113,7 @@
       const seatedCrossModalPostPb = Boolean(
         c.allowSeatedCrossModal === true &&
         ctx.obs &&
+        !isDoorPromptOnFootWp(ctx.obs) &&
         ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
         (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
         (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
@@ -3441,7 +3447,12 @@
                   let fwdPrevWasBurst = false;
                   const prePrS = ctx.obs || {};
                   const prePrIndoorZero = isIndoorZeroRoadNoCarLobby(prePrS);
-                  while (!probeMoved && pt < 1.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                  const isDoorPromptProbeNow = (curO) => {
+                    const C_pr = globalThis.__FSM_DRIVING_CORE__;
+                    return Boolean(C_pr && typeof C_pr.isOnFootDoorPromptVisible === "function" && C_pr.isOnFootDoorPromptVisible(curO));
+                  };
+                  let abortedProbeDoorPrompt = isDoorPromptProbeNow(ctx.obs);
+                  while (!probeMoved && !abortedProbeDoorPrompt && pt < 1.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
                     const pHood = Array.isArray(ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                       ? ctx.obs.upperHoodLCR
                       : [0.85, 0.85, 0.85];
@@ -3449,6 +3460,10 @@
                     yield { lx: fwdLx, ly: 0, rx: 0, ry: 0, r2: 0.55, l2: 0, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_fwd" };
                     const pdt = stepDt(ctx.obs);
                     pt += pdt;
+                    if (isDoorPromptProbeNow(ctx.obs)) {
+                      abortedProbeDoorPrompt = true;
+                      break;
+                    }
                     if (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs)) {
                       probeMoved = true;
                       break;
@@ -3481,16 +3496,24 @@
                       break;
                     }
                   }
-                  if (!probeMoved) {
+                  if (!probeMoved && !abortedProbeDoorPrompt) {
                     pt = 0;
                     let revMoveSec = 0;
                     let revBurstCount = 0;
                     let revPrevWasBurst = false;
                     const revProbeSign = ((summary.searchAttempts || 0) % 2 === 0) ? 1.0 : -1.0;
                     while (pt < 1.40 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+                      if (isDoorPromptProbeNow(ctx.obs)) {
+                        abortedProbeDoorPrompt = true;
+                        break;
+                      }
                       yield { lx: Number((0.70 * revProbeSign).toFixed(2)), ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.88, buttons: [], stage: "driving", tag: "pos:seated_vehicle_probe_rev" };
                       const rdt = stepDt(ctx.obs);
                       pt += rdt;
+                      if (isDoorPromptProbeNow(ctx.obs)) {
+                        abortedProbeDoorPrompt = true;
+                        break;
+                      }
                       if (ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs)) {
                         probeMoved = true;
                         break;
@@ -4656,9 +4679,12 @@
         // Require `s1 === "in_vehicle"` OR freshly stolen vehicle with strong egoCar coverage (`>= 0.35`, `vehFrac >= 0.08`)
         // so standing beside a box truck on foot (`stoleThisCycle === false`) NEVER opens Map, while a stolen dark
         // hatchback immediately locks Pay 'n' Spray GPS!
+        const C_pm = globalThis.__FSM_DRIVING_CORE__;
+        const doorPromptPreMap = Boolean(C_pm && typeof C_pm.isOnFootDoorPromptVisible === "function" && C_pm.isOnFootDoorPromptVisible(ctx.obs));
         const stolenCrossModalPreMap = Boolean(
           stoleThisCycle &&
           ctx.obs &&
+          !doorPromptPreMap &&
           ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" &&
           ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
           (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
