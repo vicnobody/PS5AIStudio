@@ -2336,6 +2336,103 @@
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     }
+    // v154-pit181 (#1234/#1235 E181 c05->c07): Road-guided, water-safe post-bailout walkaway!
+    // Replaces blind constant `{lx:0.45, rx:0.25}` (which arced 180° into the boatyard dumpster!) with
+    // `minimapGeo` water-cliff shield -> `corridorRoad9`-weighted asphalt escape (`|rx| <= 0.40`, `buttons: ["cross"]`,
+    // sidestepping front walls when `d9[4] < 0.26`) so Jason cleanly exits commercial yards onto the main sedan avenue!
+    function computeRoadGuidedWalkawayAction(obs, fallbackSign) {
+      const sign = (fallbackSign !== undefined && Number(fallbackSign) < 0) ? -1.0 : 1.0;
+      const C_wa = globalThis.__FSM_DRIVING_CORE__;
+      const geoWa = (C_wa && typeof C_wa.readMinimapGeoShield === "function") ? C_wa.readMinimapGeoShield(obs) : null;
+      if (geoWa && (geoWa.cliffActive || geoWa.waterAhead >= 0.15 || (geoWa.waterLeft + geoWa.waterRight) >= 0.70)) {
+        const safeS = geoWa.safeSign >= 0 ? 1.0 : -1.0;
+        return {
+          lx: Number((0.80 * safeS).toFixed(2)),
+          ly: geoWa.waterAhead >= 0.15 ? 0.0 : -0.35,
+          rx: Number((0.40 * safeS).toFixed(2)),
+          ry: 0, r2: 0, l2: 0,
+          buttons: [],
+          stage: "on_foot",
+          tag: "pos:own_car_or_nonsedan_walkaway",
+        };
+      }
+      const r9 = Array.isArray(obs && obs.corridorRoad9) && obs.corridorRoad9.length >= 9 ? obs.corridorRoad9 : null;
+      const d9 = Array.isArray(obs && obs.corridorDepth9) && obs.corridorDepth9.length >= 9 ? obs.corridorDepth9 : null;
+      const dC = d9 ? (Number(d9[4]) || 0.5) : 0.85;
+      if (r9) {
+        let maxR = 0;
+        let bestI = 4;
+        let bestScore = -1;
+        for (let i = 0; i < 9; i++) {
+          const rv = Number(r9[i]) || 0;
+          if (rv > maxR) maxR = rv;
+          const dv = d9 ? (Number(d9[i]) || 0.5) : 0.7;
+          const sc = rv * (0.40 + 0.60 * dv);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestI = i;
+          }
+        }
+        if (maxR >= 0.30) {
+          const err = (bestI - 4) / 4.0;
+          if (dC < 0.26) {
+            const side = Math.abs(err) >= 0.15 ? (err >= 0 ? 1.0 : -1.0) : sign;
+            return {
+              lx: Number((0.75 * side).toFixed(2)),
+              ly: -0.35,
+              rx: Number((0.40 * side).toFixed(2)),
+              ry: 0, r2: 0, l2: 0,
+              buttons: [],
+              stage: "on_foot",
+              tag: "pos:own_car_or_nonsedan_walkaway",
+            };
+          }
+          return {
+            lx: Number(Math.max(-0.45, Math.min(0.45, err * 0.45)).toFixed(2)),
+            ly: -1.0,
+            rx: Number(Math.max(-0.40, Math.min(0.40, err * 0.40)).toFixed(2)),
+            ry: 0, r2: 0, l2: 0,
+            buttons: ["cross"],
+            stage: "on_foot",
+            tag: "pos:own_car_or_nonsedan_walkaway",
+          };
+        }
+      }
+      if (d9) {
+        const dL = ((Number(d9[0]) || 0) + (Number(d9[1]) || 0) + (Number(d9[2]) || 0)) / 3.0;
+        const dR = ((Number(d9[6]) || 0) + (Number(d9[7]) || 0) + (Number(d9[8]) || 0)) / 3.0;
+        const openSide = Math.abs(dR - dL) >= 0.06 ? (dR > dL ? 1.0 : -1.0) : sign;
+        if (dC < 0.26) {
+          return {
+            lx: Number((0.75 * openSide).toFixed(2)),
+            ly: -0.25,
+            rx: Number((0.40 * openSide).toFixed(2)),
+            ry: 0, r2: 0, l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:own_car_or_nonsedan_walkaway",
+          };
+        }
+        return {
+          lx: Number((0.45 * openSide).toFixed(2)),
+          ly: -1.0,
+          rx: Number((0.25 * openSide).toFixed(2)),
+          ry: 0, r2: 0, l2: 0,
+          buttons: ["cross"],
+          stage: "on_foot",
+          tag: "pos:own_car_or_nonsedan_walkaway",
+        };
+      }
+      return {
+        lx: Number((0.45 * sign).toFixed(2)),
+        ly: -1.0,
+        rx: Number((0.25 * sign).toFixed(2)),
+        ry: 0, r2: 0, l2: 0,
+        buttons: ["cross"],
+        stage: "on_foot",
+        tag: "pos:own_car_or_nonsedan_walkaway",
+      };
+    }
     const courtyardEscapeAfterSec = (c.courtyardEscapeAfterSec !== undefined && Number.isFinite(Number(c.courtyardEscapeAfterSec)))
       ? Math.max(1.0, Number(c.courtyardEscapeAfterSec))
       : 45.0;
@@ -3805,13 +3902,7 @@
                 const vtSign = (summary.searchAttempts % 2 === 0) ? 1.0 : -1.0;
                 while (vtWalk < 4.5 && ctx.obs && ctx.obs.s1 === "on_foot") {
                   cycleYielded = true;
-                  const C_vt = globalThis.__FSM_DRIVING_CORE__;
-                  const geoVt = (C_vt && typeof C_vt.readMinimapGeoShield === "function") ? C_vt.readMinimapGeoShield(ctx.obs) : null;
-                  if (geoVt && (geoVt.cliffActive || geoVt.waterAhead >= 0.15 || (geoVt.waterLeft + geoVt.waterRight) >= 0.70)) {
-                    yield { lx: Number((0.80 * geoVt.safeSign).toFixed(2)), ly: geoVt.waterAhead >= 0.15 ? 0.0 : -0.35, rx: Number((0.40 * geoVt.safeSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
-                  } else {
-                    yield { lx: Number((0.45 * vtSign).toFixed(2)), ly: -1.0, rx: Number((0.25 * vtSign).toFixed(2)), ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
-                  }
+                  yield computeRoadGuidedWalkawayAction(ctx.obs, vtSign);
                   const vtdt = stepDt(ctx.obs);
                   vtWalk += vtdt;
                   onFootNoVehicleSec += vtdt;
@@ -4431,7 +4522,8 @@
             mcTri += stepDt(ctx.obs);
           }
           let mcWalk = 0;
-          while (mcWalk < 7.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+          const mcWalkSec = (wpRes && wpRes.unsellableCommercial) ? 9.5 : 7.5;
+          while (mcWalk < mcWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
             if (mcWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
               const C_mwk = globalThis.__FSM_DRIVING_CORE__;
               const clsMwk = (C_mwk && typeof C_mwk.inspectEgoVehicleClass === "function") ? C_mwk.inspectEgoVehicleClass(ctx.obs) : null;
@@ -4441,7 +4533,7 @@
               }
             }
             cycleYielded = true;
-            yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+            yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
             mcWalk += stepDt(ctx.obs);
           }
           causalVehicleLatched = false;
@@ -4659,7 +4751,7 @@
             let bkWalk = 0;
             while (bkWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
               cycleYielded = true;
-              yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+              yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
               bkWalk += stepDt(ctx.obs);
             }
             summary.bicycleBailouts = (summary.bicycleBailouts || 0) + 1;
@@ -4690,7 +4782,8 @@
               ocWait += stepDt(ctx.obs);
             }
             let ocWalk = 0;
-            while (ocWalk < 7.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+            const ocWalkSec = (driveRes && driveRes.unsellableCommercial === true) ? 9.5 : 7.5;
+            while (ocWalk < ocWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
               // Pit Stop 96 (#890 E96 c06): Clear walkaway immediately if seated & running in a new confirmed non-red sedan!
               if (ocWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
                 const C_wk = globalThis.__FSM_DRIVING_CORE__;
@@ -4701,7 +4794,7 @@
                 }
               }
               cycleYielded = true;
-              yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+              yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
               ocWalk += stepDt(ctx.obs);
             }
             causalVehicleLatched = false;
@@ -5013,9 +5106,10 @@
                 rTri += stepDt(ctx.obs);
               }
               let rWalk = 0;
-              while (rWalk < 7.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              const rWalkSec = (reWp && reWp.unsellableCommercial) ? 9.5 : 7.5;
+              while (rWalk < rWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
                 cycleYielded = true;
-                yield { lx: 0.45, ly: -1.0, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
+                yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
                 rWalk += stepDt(ctx.obs);
               }
               causalVehicleLatched = false;

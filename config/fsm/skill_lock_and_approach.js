@@ -301,12 +301,28 @@
       }
     }
     // Fallback scan of `obs.traffic.cars[]` for any stationary sellable sedan candidate!
+    let hasProminentDisallowedCar = false;
     if (tr && Array.isArray(tr.cars)) {
       let bestCar = null;
       let bestDist = 99;
       for (let ci = 0; ci < tr.cars.length; ci++) {
         const car = tr.cars[ci];
         if (!car || typeof car !== "object") continue;
+        // v154-pit181 (#1234 E181 c07 f=1995..2115 `喬氏 MB2-10` garbage truck re-board cure!):
+        // Track dominant close towering commercial trucks (`topY<=0.18, h>=0.38, area>=0.08`) or yellow heavy equip /
+        // own Red SUV (`area>=0.030`) even if camera motion marks `isParked=false`, so if NO valid sedan exists,
+        // `rejectedNonSedanOrOwn=true` blocks `semantic_veh_frac` / `road_depth_dip` from locking onto the truck!
+        const cArea = Number(car.area) || 0;
+        const cCx = Math.abs(Number(car.cx) || 0);
+        const cH = Number(car.h !== undefined ? car.h : car.heightFrac) || 0;
+        const hasCTopY = car.topY !== undefined && car.topY !== null && Number.isFinite(Number(car.topY));
+        const cTopY = hasCTopY ? Number(car.topY) : 1.0;
+        if (
+          ((car.isYellowHeavyEquip === true || car.isOwnRedSuvRisk === true) && cArea >= 0.030 && cCx <= 0.75) ||
+          (car.isOversizedCommercial === true && car.isSedanCandidate === false && cArea >= 0.08 && cH >= 0.38 && cTopY <= 0.18 && cCx <= 0.80)
+        ) {
+          hasProminentDisallowedCar = true;
+        }
         if (car.isParked !== true || car.isMovingFast === true) continue;
         if (isDisallowedSedanTarget(car)) continue;
         if (car.isSedanCandidate !== true) continue;
@@ -340,6 +356,9 @@
           rejectedNonSedanOrOwn: false,
         };
       }
+    }
+    if (hasProminentDisallowedCar) {
+      rejectedNonSedanOrOwn = true;
     }
     return {
       target: null,
@@ -1691,7 +1710,11 @@
       }
 
       // Immediate arrival check across both acquire & approach phases
-      if (phase !== "dock_at_door") {
+      // v154-pit181 (#1234 E181 c07 f=1995..2125 giant `喬氏 MB2-10` garbage truck re-board cure!):
+      // NEVER dock via `qte_door_prompt` / `close_vehicle_contact` when `parseStage53ParkedCar(obs)` confirms a
+      // disallowed vehicle (towering commercial truck, yellow heavy equip, or Own Red SUV) with NO valid sedan!
+      const s53DockGuard = parseStage53ParkedCar(obs);
+      if (phase !== "dock_at_door" && !s53DockGuard.rejectedNonSedanOrOwn) {
         const trig = evaluateDockCondition(obs, corridor, o, dtProbe);
         if (trig) {
           const snapDet = parseNearestVeh(obs, 0.22);
@@ -1737,7 +1760,7 @@
           continue;
         }
 
-        if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy) {
+        if (o.enableDepthDipLock && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn) {
           const dipTarget = findRoadEdgeDepthDip(obs, corridor, { dipMinDelta: o.dipMinDelta });
           if (dipTarget) {
             track.dipStreak += 1;
@@ -1786,7 +1809,7 @@
           }
         }
 
-        if (acquireSec >= o.acquireMaxSec && reacquires === 0 && totalElapsed >= o.acquireMaxSec && !s53Acq.onlyFastPassBy) {
+        if (acquireSec >= o.acquireMaxSec && reacquires === 0 && totalElapsed >= o.acquireMaxSec && !s53Acq.onlyFastPassBy && !s53Acq.rejectedNonSedanOrOwn) {
           // Relax vehicle confidence slightly after full corridor sweep if a faint vehicle is visible
           const faintVeh = parseNearestVeh(obs, o.maintainConfMin);
           if (faintVeh) {

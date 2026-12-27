@@ -3591,9 +3591,11 @@
       } else {
         sustainedOnFootSec = 0;
       }
-      // v134-pit159 (#1116 E159 c01 f=1253..1273): Once we have continuously driven a confirmed low non-red sedan
-      // (`confirmedLowSedanSec >= 1.5s`), suppress geometry-only `egoTallBoxy` / `egoTopY` bailout spikes caused by
-      // passing delivery vans / buses overlapping our hood! Explicit work/trailer OCR & Red SUV ALWAYS bail out.
+      // v134-pit159 (#1116 E159 c01 f=1253..1273) + v154-pit181 (#1234/#1235 E181 c06->c07 f=6 `$1,530` green sedan cure!):
+      // Once Pay 'n' Spray Map Card confirmed this vehicle is a stolen sellable sedan (`confirmedStolenSedanInSeat`:
+      // `出售價值` + `註冊費`, ZERO `已登記`/`沒有興趣`/`MAPCARD_HEAVY_RE`) OR we continuously drove a confirmed low
+      // non-red sedan (`confirmedLowSedanSec >= 1.5s`), suppress geometry-only `egoTallBoxy` / `egoTopY` bailout spikes
+      // caused by parked cars / passing vans overlapping our hood! Explicit work/trailer/own-banner OCR & Red SUV still bail.
       const commercialIsGeometryOnly = Boolean(
         egoClsNow &&
         egoClsNow.unsellableCommercial &&
@@ -3603,7 +3605,7 @@
       );
       const sedanImmuneToPassingBoxyOverlap = Boolean(
         commercialIsGeometryOnly &&
-        confirmedLowSedanSec >= 1.5
+        (confirmedStolenSedanInSeat || confirmedLowSedanSec >= 1.5)
       );
       // v138-pit163 (#1129 E163 c07 f=3633 `$9,000` blue `冒險家 野牛` taillight false bailout cure):
       // Once Pay 'n' Spray Map Card confirmed this vehicle is a stolen sellable car (`confirmedStolenSedanInSeat`,

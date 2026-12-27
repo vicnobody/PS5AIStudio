@@ -19626,6 +19626,153 @@ test("Pit Stop 180b (#1231 v153-pit180b Regression Guard — 1★ Siren-Spoofed 
   assert.ok(resEv && resEv.reason === "vehicle_wedged_abandoned" && resEv.highCenteredAbandoned === true, `evade_police MUST NOT reset on 1★ mmd=15+flow=0.008, got ${JSON.stringify(resEv)}`);
 });
 
+test("Pit Stop 181 (#1234/#1235 v154-pit181 — 1/4 Map-Card-Confirmed Sellable Sedan (`賽樂斯特 PMP 700`) Protected From Geometry-Only `egoTallBoxy` Bailout on E181 c06->c07 f=6): `confirmedStolenSedan: true` suppresses geometry-only `egoTallBoxy=true, egoTopY=0.431` overlap bailout while explicit work/banner OCR & Own Red SUV still bail!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  // (a) Confirmed `$1,530` green `賽樂斯特 PMP 700` with parked car overlapping hood (`egoTallBoxy=true`, `egoTopY=0.431`, 0 commercial OCR) -> NEVER bails!
+  h.start("opt_a_toggle_shield", {
+    durationSec: 2.5, causalVehicleLatch: true, confirmedStolenSedan: true, disableSurvivalReflex: true,
+  });
+  let resSedan = null;
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.81, minimapDiff: 13.5,
+      vehFrac: 0.11,
+      traffic: {
+        egoCarVisible: true, egoCarCoverage: 0.615,
+        egoVehicle: { egoHeightFrac: 0.514, egoTopY: 0.431, egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0 },
+      },
+      upperHoodLCR: [0.61, 0.31, 0.64],
+      corridorDepth9: [0.6, 0.6, 0.6, 0.4, 0.3, 0.4, 0.6, 0.6, 0.6],
+      corridorRoad9: [0.5, 0.7, 0.8, 0.9, 0.9, 0.9, 0.8, 0.7, 0.5],
+    }));
+    if (r.done) { resSedan = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(!resSedan || resSedan.reason !== "own_car_or_nonsedan_bailout", `Map-Card-confirmed $1,530 sedan MUST NOT bail on geometry-only egoTallBoxy overlap, got ${JSON.stringify(resSedan)}`);
+
+  // (b) Explicit `喬氏 MB2-10` garbage truck banner STILL bails instantly even if confirmedStolenSedan was stale!
+  h.start("opt_a_toggle_shield", {
+    durationSec: 3.0, causalVehicleLatch: true, confirmedStolenSedan: true, disableSurvivalReflex: true,
+  });
+  let resBanner = null;
+  for (let i = 0; i < 15; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapDiff: 5.0,
+      v3LiveOCRSample: ["喬氏 MB2-10", "商用車"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.58, egoVehicle: { egoHeightFrac: 0.403, egoTopY: 0.542, egoTallBoxy: false, egoOwnRedSuvRisk: false, egoRedFrac: 0 } },
+    }));
+    if (r.done) { resBanner = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resBanner && resBanner.reason === "own_car_or_nonsedan_bailout" && resBanner.unsellableCommercial === true, `explicit 喬氏 MB2-10 banner MUST still bail in <=0.5s, got ${JSON.stringify(resBanner)}`);
+});
+
+test("Pit Stop 181 (#1234/#1235 v154-pit181 — 2/4 Garbage Truck (`喬氏 MB2-10` / `HOUSEHOLD ORDER BIN OPERATIONS`) Instant Commercial Blacklist & Sellable `賽樂斯特 PMP 700` Protected): (a) Map Card `對喬氏MB2-份沒有興趣` & `對喬氏 MB2-10 沒有興趣` set `heavyUnsellableCard=true` on Row 0, (b) `對賽樂斯特 PMP 700 有興趣` + `出售價值 $1,530` + `註冊費 $5,400` sets `confirmedStolenSedan=true`, (c) `HOUSEHOLD ORDER BIN OPERATIONS` bails on tall truck (`egoTallBoxy=true`) without false-bailing low sedan!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  // (a) Row-0 heavyUnsellableCard on live E181 c05 OCR garble & clean OCR
+  const cardGarble = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點願色噴漆店［車中心", "5-對喬氏MB2-份沒有興趣", "能提供載具維修與亘新噴漆", "收購並登記裝有標準追蹤器的載具"],
+  });
+  assert.equal(cardGarble.heavyUnsellableCard, true, `對喬氏MB2-份沒有興趣 must set heavyUnsellableCard=true: ${JSON.stringify(cardGarble)}`);
+  assert.equal(cardGarble.abortUnsellable, true);
+  assert.equal(cardGarble.noInterestBranch, false, "Row-0 heavy truck must NOT step to branch 2..6");
+
+  const cardClean = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "5 對喬氏 MB2-10 沒有興趣", "能提供載具維修與重新噴漆"],
+  });
+  assert.equal(cardClean.heavyUnsellableCard, true);
+  assert.equal(cardClean.abortUnsellable, true);
+
+  // (b) Sellable green `賽樂斯特 PMP 700` MUST NEVER be blacklisted!
+  const cardSedan = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 索爾頓", "5 對賽樂斯特 PMP 700 有興趣", "能提供載具維修與重新噴漆", "出售價值", "註冊費", "$1,530", "$5,400"],
+  });
+  assert.equal(cardSedan.confirmedStolenSedan, true, `賽樂斯特 PMP 700 MUST remain confirmedStolenSedan=true: ${JSON.stringify(cardSedan)}`);
+  assert.equal(cardSedan.abortUnsellable, false);
+  assert.equal(cardSedan.heavyUnsellableCard, false);
+
+  // (c) `HOUSEHOLD ORDER BIN OPERATIONS` livery bails tall truck but NEVER false-bails passing low sedan!
+  const clsTruck = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["HO BO", "HOUSEHOLD ORDER BIN OPERATIONS INC."],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.62, egoVehicle: { egoHeightFrac: 0.50, egoTopY: 0.40, egoTallBoxy: true, egoOwnRedSuvRisk: false, egoRedFrac: 0 } },
+  });
+  assert.equal(clsTruck.unsellableCommercial, true, "HOUSEHOLD ORDER on tall truck must bail");
+  const clsPassSedan = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["HOUSEHOLD ORDER BIN OPERATIONS INC."],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.55, egoVehicle: { egoHeightFrac: 0.22, egoTopY: 0.542, egoTallBoxy: false, egoOwnRedSuvRisk: false, egoRedFrac: 0 } },
+  });
+  assert.equal(clsPassSedan.unsellableCommercial, false, "passing garbage truck livery in low sedan MUST NOT false-bail!");
+});
+
+test("Pit Stop 181 (#1234/#1235 v154-pit181 — 3/4 Road-Guided Water-Safe Post-Bailout Walkaway (`pos:own_car_or_nonsedan_walkaway`)): steers along highest `corridorRoad9` (left road `r9[1..2]=1.0` -> negative `lx/rx`, right road `r9[6..7]=1.0` -> positive `lx/rx`) with `0` K6 masks instead of blind right-arcing into dumpsters, and extends commercial bailout walkaway to `9.5s`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.4, l2: 0, buttons: [], stage: "driving", tag: "pos:mock_bail" };
+    return { ok: true, reason: "own_car_or_nonsedan_bailout", unsellableCommercial: true, elapsed: 0.5 };
+  });
+  h.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 1 });
+  let walkTicks = 0;
+  let leftGuidedTicks = 0;
+  for (let i = 0; i < 130; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: i < 5 ? "in_vehicle" : "on_foot",
+      corridorRoad9: [0.85, 1.0, 0.95, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
+      corridorDepth9: [0.8, 0.85, 0.85, 0.7, 0.75, 0.6, 0.5, 0.4, 0.3],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:own_car_or_nonsedan_walkaway" && r.action.ly < -0.5) {
+      walkTicks++;
+      if (r.action.lx < -0.15 && r.action.rx < -0.15) leftGuidedTicks++;
+    }
+  }
+  assert.ok(walkTicks >= 90, `commercial bailout walkaway must sustain ~9.5s (~95 ticks), got ${walkTicks}`);
+  assert.equal(leftGuidedTicks, walkTicks, `must steer strictly toward left asphalt road (lx<0, rx<0) on every walk tick (${leftGuidedTicks}/${walkTicks})`);
+});
+
+test("Pit Stop 181 (#1234 E181 c07 f=1995..2115 v154-pit181 — 4/4 Block `semantic_veh_frac` From Locking Onto Towering `isOversizedCommercial` Garbage Truck): (a) giant garbage truck (`topY=0.00, h=0.60, area=0.23, isOversizedCommercial=true, isSedanCandidate=false, vf=0.26`) NEVER locks via `semantic_veh_frac`, (b) real green `賽樂斯特 PMP 700` sedan (`topY=0.31, h=0.26, area=0.053` -> `isSedanCandidate=true`) STILL locks & docks cleanly!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  // (a) Giant garbage truck (`c07 f=2055`) -> must stay in `acquire_target` (NEVER lock/dock!)
+  h.start("lock_and_approach_target", { timeoutSec: 3.0 });
+  let truckApproachTicks = 0;
+  for (let i = 0; i < 25; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.26, qteCls: 1,
+      corridorDepth9: [0.7, 0.7, 0.6, 0.5, 0.45, 0.5, 0.6, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.9, 0.9, 0.9, 0.8, 0.6, 0.4],
+      traffic: {
+        parkedCarTarget: { present: false, isMovingFast: false, isSedanCandidate: false, isOversizedCommercial: false, area: 0, cx: 0, dist: 1 },
+        cars: [{ area: 0.232, cx: 0.35, cy: 0.30, dist: 0.53, h: 0.625, heightFrac: 0.625, topY: 0.0, w: 0.461, isOversizedCommercial: true, isSedanCandidate: false, isParked: false }],
+      },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_approach_flank" || r.action.tag === "pos:lock_dock_at_door") truckApproachTicks++;
+  }
+  assert.equal(truckApproachTicks, 0, `MUST NEVER approach or dock giant garbage truck via semantic_veh_frac, got ${truckApproachTicks}`);
+
+  // (b) Real sellable sedan (`c06 f=2030`) -> locks & approaches cleanly!
+  h.start("lock_and_approach_target", { timeoutSec: 3.0 });
+  let sedanApproachTicks = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", vehFrac: 0.15,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.6, 0.55, 0.6, 0.7, 0.7, 0.7],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.9, 0.9, 0.9, 0.8, 0.6, 0.4],
+      traffic: {
+        parkedCarTarget: { present: true, isMovingFast: false, isSedanCandidate: true, isOversizedCommercial: false, area: 0.051, cx: 0.33, dist: 0.28 },
+        cars: [{ area: 0.051, cx: 0.33, cy: 0.51, dist: 0.28, h: 0.292, heightFrac: 0.292, topY: 0.389, w: 0.391, isOversizedCommercial: false, isSedanCandidate: true, isParked: true }],
+      },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_approach_flank" || r.action.tag === "pos:lock_dock_at_door") sedanApproachTicks++;
+  }
+  assert.ok(sedanApproachTicks >= 5, `real green sedan MUST still lock & approach cleanly, got ${sedanApproachTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
