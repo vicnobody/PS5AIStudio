@@ -23932,6 +23932,107 @@ test("Pit Stop 211 (v180-no-suicide-bailout-and-curb-rev-cure — 3/3 First-Prin
 });
 
 // ---------------------------------------------------------------------------
+// Pit Stop 212 (v181-no-false-lockpick-in-running-car — #1532 E211 c15):
+//   #511 Map legend `重新置®` OCR exclusion & dark-overpass moving car immunity
+//   #512 3D chase-camera spin guard (`falseRingAbortSec=0.45, thresh=20.0`) in ignition calls
+// ---------------------------------------------------------------------------
+test("Pit Stop 212 (v181-no-false-lockpick-in-running-car — 1/2 Map Legend `重新置®` OCR Exclusion & Dark-Overpass Moving Car Immunity on E211 c15): (a) stale Map-card OCR containing `重新置®` (misread `重新置中 (R3)`) NEVER triggers `hasRingOcrNow` / `k3_needs_hotwire` while genuine standalone `®` (`[\"®\", \"亞班尼\"]`) STILL triggers <=1.8s, (b) moving car under dark overpass (`mot=5..10, rfd=5..7, flw=0.007`) emits 0 `k3_needs_hotwire`!", () => {
+  // (a1) E211 c15 f=10..90 stale Map-card OCR with `重新置®` -> 0 k3_needs_hotwire!
+  const hMap = createHost({ matcher: () => 0.0 });
+  hMap.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true,
+    disableSurvivalReflex: true, takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let mapRes = null;
+  for (let i = 0; i < 30; i++) {
+    const r = hMap.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, waterFrac: undefined,
+      minimapDiff: 4.5, motion: 1.0, rawFrameDiff: 0.50, flowMagMean: 0.001, egoSpeed: 0.01,
+      upperHoodLCR: [0.70, 0.75, 0.38],
+      v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對絕品瑞巴拉 GTS 有興趣", "出售價值", "$5,720", "重新置®", "載具"],
+    }));
+    if (r.done) { mapRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(!mapRes || mapRes.reason !== "k3_needs_hotwire", `stale Map-card 重新置® MUST NOT trigger k3_needs_hotwire, got ${JSON.stringify(mapRes)}`);
+
+  // (a2) Genuine standalone `®` ignition ring OCR STILL triggers fast k3_needs_hotwire <= 1.8s!
+  const hReal = createHost({ matcher: () => 0.0 });
+  hReal.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true,
+    disableSurvivalReflex: true,
+  });
+  let realRes = null, realTick = -1;
+  for (let i = 0; i < 25; i++) {
+    const r = hReal.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, waterFrac: undefined,
+      minimapDiff: 18.0, motion: 2.0, rawFrameDiff: 0.12, flowMagMean: 0.005, egoSpeed: 0.40,
+      upperHoodLCR: [0.62, 0.38, 0.49],
+      v3LiveOCRSample: ["®", "亞班尼", "騎兵 XL"],
+    }));
+    if (r.done) { realRes = r.result; realTick = i; break; }
+  }
+  assert.ok(realRes && realRes.reason === "k3_needs_hotwire" && realRes.zeroFlowDeadEngine === true, `standalone ® ring OCR must still trigger k3_needs_hotwire, got ${JSON.stringify(realRes)}`);
+  assert.ok(realTick <= 18, `standalone ® must fire <=1.8s, got tick=${realTick}`);
+
+  // (b) E211 c15 f=1265..1405 moving car under dark overpass (`mot=4.5..10.5, rfd=6.2, flw=0.008`, `vehicleConfirmedDriven: false`) -> 0 k3_needs_hotwire!
+  const hMove = createHost({ matcher: () => 0.0 });
+  hMove.start("opt_a_toggle_shield", {
+    durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true,
+    disableSurvivalReflex: true, takeoverActConf: 1.01, takeoverOodConf: 1.01,
+  });
+  let moveRes = null;
+  for (let i = 0; i < 45; i++) {
+    const r = hMove.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: true, minimapGpsConf: 0.0, waterFrac: undefined,
+      minimapDiff: 6.5, motion: 7.5, rawFrameDiff: 6.2, flowMagMean: 0.008, egoSpeed: 0.08,
+      upperHoodLCR: [0.63, 0.40, 0.61],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+    }));
+    if (r.done) { moveRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(!moveRes || moveRes.reason !== "k3_needs_hotwire", `visually moving car under overpass MUST NOT trigger zeroFlowDeadEngine k3_needs_hotwire, got ${JSON.stringify(moveRes)}`);
+});
+
+test("Pit Stop 212 (v181-no-false-lockpick-in-running-car — 2/2 3D Chase-Cam Spin Guard in Live Ignition Calls on E211 c15 f=1435..2003): when `steal_and_sell_car` invokes `qte_lockpick` on an already-running GPS car and Right Stick violently spins the 3D chase camera (`mot=35, mmd=25, gps=0.90, qteCls=0`), `qte_lockpick` aborts via `false_ring_camera_spun` in <=1.5s (not 12s!) AND skips `k3_hotwire` cleanly back into driving (0 K6 masks, 0 r2+l2)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  let optCalls = 0;
+  h.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    optCalls++;
+    if (optCalls === 1) {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.35, l2: 0, buttons: [], stage: "driving", tag: "pos:corridor_sf_drive" };
+      return { ok: true, reason: "k3_needs_hotwire", needsHotwire: true, openHoodDeadEngine: true, zeroFlowDeadEngine: true, causalVehicleLatched: true, elapsed: 0.1 };
+    }
+    for (let k = 0; k < 5; k++) {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:corridor_sf_drive" };
+    }
+    return { ok: true, reason: "slice_complete", causalVehicleLatched: true, elapsed: 0.5 };
+  });
+  h.start("steal_and_sell_car", {
+    continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2,
+  });
+  let lockpickTicks = 0, k3HotwireTicks = 0, resumedDriveTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, qteCls: 0,
+      minimapGpsConf: 0.90, minimapDiff: 25.0, motion: 35.0, rawFrameDiff: 38.0, flowMagMean: 0.016,
+      waterFrac: undefined,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0 && r.action.l2 > 0));
+    if (r.action.tag && r.action.tag.indexOf("lockpick") >= 0) lockpickTicks++;
+    if (r.action.tag === "pos:steal_k3_hotwire") k3HotwireTicks++;
+    if (optCalls >= 2 && r.action.tag === "pos:corridor_sf_drive") resumedDriveTicks++;
+  }
+  assert.ok(lockpickTicks >= 3 && lockpickTicks <= 20, `3D chase-cam spin MUST abort qte_lockpick quickly (<=2.0s, not 12.0s!), got ${lockpickTicks} ticks`);
+  assert.equal(k3HotwireTicks, 0, `false_ring_camera_spun on running GPS car MUST skip k3_hotwire, got ${k3HotwireTicks}`);
+  assert.ok(resumedDriveTicks >= 3, `must resume pos:corridor_sf_drive cleanly after spin abort, got ${resumedDriveTicks}`);
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 let passed = 0;

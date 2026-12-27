@@ -6094,20 +6094,33 @@
             cycleYielded = true;
             // If triggered by open-hood dead engine or visible (R) hotwire ring, solve (R) ignition first, then k3_hotwire ○ fallback!
             let solvedByRing = false;
+            let lpCamSpunRunningCar = false;
             if ((driveRes && driveRes.openHoodDeadEngine) || isTopdownHotwireActive(ctx)) {
+              // v181-no-false-lockpick-in-running-car (#1532 E211 c15): Enable 20.0 chase-cam spin guard (`0.45s`) so
+              // an unexpected `qte_lockpick` inside an already-running car aborts in 0.45s instead of spinning for 12s!
               const lpIgn = yield* safeCall(ctx, "qte_lockpick", Object.assign(
-                { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, falseRingAbortSec: 0, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
+                { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, falseRingMotionThresh: 20.0, falseRingAbortSec: 0.45, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
                 (c.steal && c.steal.lockpick) || {}
               ));
               if (lpIgn && lpIgn.ok) {
                 solvedByRing = true;
                 summary.hotwireCount++;
+              } else if (
+                lpIgn &&
+                lpIgn.reason === "false_ring_camera_spun" &&
+                ctx.obs && (
+                  (Number(ctx.obs.minimapDiff) || 0) >= 8.0 ||
+                  ((Number(ctx.obs.motion) || 0) >= 15.0 && (vehicleConfirmedDriven || summary.payNSprayMarked || (Number(ctx.obs.minimapGpsConf) || 0) >= 0.35))
+                )
+              ) {
+                lpCamSpunRunningCar = true;
+                postHotwireGraceSec = 10.0;
               } else {
                 failedIgnitionAttempts++;
               }
             }
             const isZeroFlowK3 = Boolean(driveRes && driveRes.zeroFlowDeadEngine);
-            if (!solvedByRing && (!ctx.obs.engineRunning || isZeroFlowK3)) {
+            if (!solvedByRing && !lpCamSpunRunningCar && (!ctx.obs.engineRunning || isZeroFlowK3)) {
               const hwPost = yield* safeCall(ctx, "k3_hotwire", Object.assign(
                 { ignoreStaleEngineRunning: isZeroFlowK3 },
                 passToggleCfg,

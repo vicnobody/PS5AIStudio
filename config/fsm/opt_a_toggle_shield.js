@@ -689,7 +689,7 @@
     let alleyHighSirenSec = 0;
     // v180-no-suicide-bailout-and-curb-rev-cure (#1515 E210 c07 119ft & c16 0.35mi):
     // Track physical vehicle motion during `ego_stuck_rev` so a car actively backing free always gets a clean
-    // `3.5s` `ego_unstuck_pullout` drive-away grace window instead of instant `triangle` suicide into `1★` cops!
+    // `2.0s` `ego_unstuck_pullout` drive-away grace window instead of instant `triangle` suicide into `1★` cops!
     let revMovedThisBurstSec = 0;
     let postRevBreakoutGraceSec = 0;
     let prevWasActiveRev = false;
@@ -4639,12 +4639,13 @@
               elapsed: elapsed,
             };
           }
-          // Standalone opt_a_toggle_shield (exitOnK3=false): solve (R) ignition directly!
+          // Standalone opt_a_toggle_shield (exitOnK3=false): solve (R) ignition directly with 20.0 chase-cam spin guard!
           const ignRes = yield* ctx.call("qte_lockpick", {
             isIgnitionAttempt: true,
             exitOnInVehicle: false,
             allowBlindIgnitionSweep: true,
-            falseRingAbortSec: 0,
+            falseRingMotionThresh: 20.0,
+            falseRingAbortSec: 0.45,
             waitRingTimeoutSec: 0.4,
             timeoutSec: 12.0,
           });
@@ -4664,23 +4665,41 @@
       // `<0.30` wall (`uC >= 0.30 && max(uL,uR) >= 0.35`) and pedals are commanded (OR explicit `®` ring OCR appears!)
       // for `>= 2.8s` (or `1.4s` with explicit `®` OCR!) before `vehicleConfirmedDriven`, trigger `k3_needs_hotwire`
       // (`(R)` sweep -> `○` mash fallback) immediately instead of sitting motionless for 50s!
-      // v152-pit179 (#1222 E179 c06 f=1233..1535): Exclude swim prompt OCR (`潛水 ®` / `潛水 ®I` / `浮上水面`)
-      // from `hasRingOcrNow` so swimming underwater NEVER triggers 11s of `lockpick_sweep` + `steal_k3_hotwire`!
+      // v152-pit179 (#1222 E179 c06): Exclude swim prompt OCR (`潛水 ®` / `浮上水面`).
+      // v181-no-false-lockpick-in-running-car (#1532 E211 c15 `對絕品瑞巴拉 GTS 有興趣`, `0.25 mi`):
+      // 1) Exclude Map/Pause legend OCR (`重新置®` = Vision OCR misread of `重新置中 (R3)` lingering 1.5s after closing Map!)
+      //    and require standalone isolated `®` token (preserving `Pit Stop 172` `["®", "亞班尼", "騎兵 XL"]`!).
+      // 2) Never accumulate `zeroFlowDeadEngineSec` (without standalone `®`) when the car is visually moving under dark
+      //    overpass shadows (`motion >= 3.8` OR `rawFrameDiff >= 1.5 && motion >= 2.0`, preserving `Pit Stop 172` `mot=2.8, rfd=0.12`!).
       const SWIM_RING_EXCL_RE = /潛水|浮上|上浮|游泳/;
+      const MAP_CARD_RING_EXCL_RE = /重新置|給點顏色噴漆店|出售價值|註冊費|對[\s\S]{0,16}有興趣|服務時間|新增標記|設定目的地|移除目的地|關閉選單|改裝商店|加油站|洗車中心/;
+      const STANDALONE_R_RING_RE = /(?:^|[\s(（\[])®(?:$|[\s)）\]])/;
       const ocrRingSamples = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
       const hasSwimOcrForRingExcl = Boolean(
         ocrRingSamples.some((s) => SWIM_RING_EXCL_RE.test(String(s || ""))) ||
         (typeof obs.ocrText === "string" && SWIM_RING_EXCL_RE.test(obs.ocrText)) ||
         (typeof obs.hudText === "string" && SWIM_RING_EXCL_RE.test(obs.hudText))
       );
+      const hasMapOcrForRingExcl = Boolean(
+        (C && typeof C.detectPauseOrMapMenuOcr === "function" && C.detectPauseOrMapMenuOcr(obs)) ||
+        ocrRingSamples.some((s) => MAP_CARD_RING_EXCL_RE.test(String(s || ""))) ||
+        (typeof obs.ocrText === "string" && MAP_CARD_RING_EXCL_RE.test(obs.ocrText)) ||
+        (typeof obs.hudText === "string" && MAP_CARD_RING_EXCL_RE.test(obs.hudText))
+      );
       const hasRingOcrNow = Boolean(
-        !hasSwimOcrForRingExcl && (
-          ocrRingSamples.some((s) => String(s || "").indexOf("®") >= 0) ||
-          (typeof obs.ocrText === "string" && obs.ocrText.indexOf("®") >= 0) ||
-          (typeof obs.hudText === "string" && obs.hudText.indexOf("®") >= 0)
+        !hasSwimOcrForRingExcl && !hasMapOcrForRingExcl && (
+          ocrRingSamples.some((s) => STANDALONE_R_RING_RE.test(String(s || ""))) ||
+          (typeof obs.ocrText === "string" && STANDALONE_R_RING_RE.test(obs.ocrText)) ||
+          (typeof obs.hudText === "string" && STANDALONE_R_RING_RE.test(obs.hudText))
         )
       );
-      if (hasFlowTopNow && flowTopNow >= 0.025) {
+      const visuallyMovingUnderShadowNow = Boolean(
+        !hasRingOcrNow && (
+          motion >= 3.8 ||
+          (hasRawFrameDiffNow && rawFrameDiffNow >= 1.5 && motion >= 2.0)
+        )
+      );
+      if ((hasFlowTopNow && flowTopNow >= 0.025) || visuallyMovingUnderShadowNow) {
         zeroFlowDeadEngineSec = 0;
         zeroFlowDeadEngineAnchor = null;
       } else if (
@@ -4730,7 +4749,8 @@
                 isIgnitionAttempt: true,
                 exitOnInVehicle: false,
                 allowBlindIgnitionSweep: true,
-                falseRingAbortSec: 0,
+                falseRingMotionThresh: 20.0,
+                falseRingAbortSec: 0.45,
                 waitRingTimeoutSec: 0.4,
                 timeoutSec: 12.0,
               });
@@ -4828,7 +4848,8 @@
                 isIgnitionAttempt: true,
                 exitOnInVehicle: false,
                 allowBlindIgnitionSweep: true,
-                falseRingAbortSec: 0,
+                falseRingMotionThresh: 20.0,
+                falseRingAbortSec: 0.45,
                 waitRingTimeoutSec: 0.3,
                 timeoutSec: 12.0,
               });

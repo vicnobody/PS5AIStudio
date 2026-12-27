@@ -1279,7 +1279,8 @@
             isIgnitionAttempt: true,
             exitOnInVehicle: false,
             allowBlindIgnitionSweep: true,
-            falseRingAbortSec: 0,
+            falseRingMotionThresh: 20.0,
+            falseRingAbortSec: 0.45,
             waitRingTimeoutSec: 0.3,
             timeoutSec: 15.0,
           });
