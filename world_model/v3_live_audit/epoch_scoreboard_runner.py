@@ -581,9 +581,18 @@ def _parse_hud_cash_usd(ocr_lines: List[str]) -> Optional[int]:
     """Parse GTA VI top-right HUD cash balance (e.g. '$89,530' -> 89530), ignoring shop prices & +/-$ delta toasts/fines."""
     if not ocr_lines:
         return None
+    joined_compact = re.sub(r"\s+", "", _norm_ocr_digits(" ".join(str(x) for x in ocr_lines))).lower()
+    # Inside Pay 'n' Spray shop menus, standalone '$405' (repair) / '$3745' (retail value) / '$11,650' (register) lines
+    # are shop item prices — NEVER the player's top-right HUD cash balance! (Do not reject post-busted tutorial tips.)
+    shop_frame_tokens = (
+        "給點顏色噴漆店", "存放的載具", "出售載具賺錢", "修復引擎", "重新噴漆",
+        "變更載具的顏色", "更換車牌", "要以", "出售嗎", "此操作無法復原", "可出售",
+    )
+    if any(tok in joined_compact for tok in shop_frame_tokens) and not _is_paynspray_tutorial_tip_ocr(joined_compact):
+        return None
     ignore_tokens = (
         "出售", "註冊", "修復", "修理", "價值", "貨物", "要以",
-        "已元交您", "已付款", "已支付", "已交付", "噴漆", "車牌", "購買",
+        "已元交您", "已移交您", "已付款", "已支付", "已交付", "噴漆", "車牌", "購買",
     )
     best: Optional[int] = None
     for raw in ocr_lines:
@@ -646,14 +655,14 @@ def _has_real_paynspray_menu_ocr(ocr_compact: str) -> bool:
 
 
 def _parse_payout_toast_usd(ocr_lines: List[str]) -> Tuple[bool, Optional[int]]:
-    """Detect verified GTA VI Pay 'n' Spray payout toast OCR ('已元交您'/'已付款'/'已支付') + optional USD amount."""
+    """Detect verified GTA VI Pay 'n' Spray payout toast OCR ('已移交您'/'已元交您'/'已付款'/'已支付') + optional USD amount."""
     if not ocr_lines:
         return False, None
     joined = _norm_ocr_digits(" ".join(str(x) for x in ocr_lines))
     compact = re.sub(r"\s+", "", joined).lower()
     if any(bad in compact for bad in ("儲存遊戲", "載入遊戲", "savegame", "loadgame")):
         return False, None
-    toast_tokens = ("已元交您", "已付款", "已支付", "已交付您", "paidyou", "soldfor")
+    toast_tokens = ("已移交您", "已移交", "已元交您", "已元交", "已付款", "已支付", "已交付您", "paidyou", "soldfor")
     if not any(tok in compact for tok in toast_tokens):
         return False, None
     payout: Optional[int] = None
@@ -2029,21 +2038,23 @@ class EpochScoreEngine:
         if (t_sec - self._sell_modal_seen_t) <= 6.0 and ("cross" in buttons_now):
             self._sell_modal_cross_t = t_sec
 
+        valid_hud_cash_now = None if (is_sell_menu_active or sell_modal_now or real_shop_ocr_now) else hud_cash_now
         prev_hud_cash = self._latest_hud_cash_usd
-        if hud_cash_now is not None:
-            if prev_hud_cash is not None and 0 < (prev_hud_cash - hud_cash_now) <= 5000:
+        if valid_hud_cash_now is not None:
+            if prev_hud_cash is not None and 0 < (prev_hud_cash - valid_hud_cash_now) <= 5000:
                 self._last_neg_cash_ocr_t = t_sec
-            self._latest_hud_cash_usd = hud_cash_now
+            self._latest_hud_cash_usd = valid_hud_cash_now
 
         delta_cash_usd = (
             (self._latest_hud_cash_usd - self._pre_sell_cash_usd)
             if (self._latest_hud_cash_usd is not None and self._pre_sell_cash_usd is not None)
             else 0
         )
-        if delta_cash_usd < 0:
+        # Only treat realistic bail/hospital fine drops (<= $5,000) as a negative cash bail fine, never shop-menu artifacts.
+        if 0 < (-delta_cash_usd) <= 5000:
             self._last_neg_cash_ocr_t = t_sec
 
-        if hud_cash_now is not None:
+        if valid_hud_cash_now is not None:
             if (
                 (not is_sell_menu_active)
                 and (not sell_modal_now)
@@ -2051,12 +2062,12 @@ class EpochScoreEngine:
                 and ((t_sec - self._sell_modal_cross_t) > 25.0)
                 and ((t_sec - self._sell_return_confirmed_t) > 15.0)
             ):
-                self._pre_sell_cash_usd = hud_cash_now
+                self._pre_sell_cash_usd = valid_hud_cash_now
 
         last_bust_t = max(self._last_busted_incident_t, self._last_busted_seen_t)
         recent_busted_veto = (last_bust_t > -100.0) and ((t_sec - last_bust_t) <= 60.0)
         bail_fine_veto = (
-            (delta_cash_usd < 0)
+            (0 < (-delta_cash_usd) <= 5000)
             or neg_cash_hit
             or (
                 (self._last_neg_cash_ocr_t > -100.0)
@@ -2112,7 +2123,24 @@ class EpochScoreEngine:
             and has_shop_or_gps_corroboration
         )
 
-        sell_sig_a = payout_toast_hit and sell_safety_ok and (not neg_cash_hit) and (delta_cash_usd >= 0)
+        # Verified GTA VI Pay 'n' Spray payout toast ('已移交您'/'已元交您 $X') is ground-truth sale proof;
+        # never let stale pre-shop cash deltas veto it (only veto if simultaneous red -$NNN fine on the same frame).
+        sell_sig_a = payout_toast_hit and sell_safety_ok and (not neg_cash_hit)
+        # If payout toast arrives a few seconds after fsm_car_sold already logged with payoutUsd=None, backfill exact USD!
+        if (
+            sell_sig_a
+            and payout_toast_usd is not None
+            and self.sell_events
+            and self.sell_events[-1].get("payoutUsd") is None
+            and 0.0 <= (t_sec - float(self.sell_events[-1].get("t", -999.0))) <= 25.0
+        ):
+            self.sell_events[-1]["payoutUsd"] = payout_toast_usd
+            self.sell_events[-1]["source"] = "ocr_payout_toast"
+            for m_ev in reversed(self.milestones):
+                if m_ev.get("kind") == "car_sold":
+                    if f"${payout_toast_usd:,}" not in str(m_ev.get("detail") or ""):
+                        m_ev["detail"] = f"{m_ev.get('detail', '')} ${payout_toast_usd:,}".strip()
+                    break
         sell_sig_b_exit = (
             (t_sec - self._sell_return_confirmed_t) <= 15.0
             and is_on_foot
@@ -4548,6 +4576,53 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     )
     assert eng_bail.milestone_counts["car_sold"] == 0, f"Negative bail fine (-$671 / cash drop) MUST veto fsm_car_sold: {eng_bail.sell_events}"
 
+    # Scoreboard V2 Audit #25 (Exact Epoch #211 SELL #3 c19 False-Negative Regression Guard):
+    # Shop menu standalone '$405' (repair) and '2+$3,060 $3745' (retail value) MUST NOT poison _latest_hud_cash_usd
+    # from $85,579 -> $405/$3745 (which caused delta_cash_usd = -81,834 < 0 to veto '已元交您 $3,060'!)
+    c19_repair_ocr = ["給點顏色噴漆店 - 市中心", "u", "服務", "存放的載具", "RI", "修理", "重新噴漆", "登記", "出售", "$405", "修復引擎和碰撞損傷。", "評級", "317", "購買 X", "511", "離開"]
+    c19_sell_ocr = ["給點顏色噴漆店 - 市中心", "u", "服務", "存放的載具", "修理", "重新噴漆", "登記", "出售", "2+$3,060 $3745", "出售載具賺錢", "可出售", "評級", "317", "X", "5111", "離開"]
+    assert _parse_hud_cash_usd(c19_repair_ocr) is None, "Shop menu standalone $405 repair price must NOT parse as HUD cash"
+    assert _parse_hud_cash_usd(c19_sell_ocr) is None, "Shop menu $3745 retail price must NOT parse as HUD cash"
+    assert _parse_payout_toast_usd(["YG", "給點顏色噴漆店", "已元交您 $3,060"]) == (True, 3060)
+    assert _parse_payout_toast_usd(["給點顏色噴漆店", "已移交您 $3,060"]) == (True, 3060)
+
+    eng_e211 = EpochScoreEngine(epoch_id=211, duration_sec=120, started_at_iso="2026-12-28T02:33:22+08:00")
+    for sec in range(1, 6):
+        eng_e211.step(
+            {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 2.6, "engineRunning": True, "gpsDetected": True, "minimapGpsConf": 0.92, "v3LiveOCRSample": ["$85,579", "0.27 英里"]},
+            {"ok": True, "active": True, "stepCount": sec * 60, "activeCallStack": ["main_loop", "steal_and_sell_car", "opt_a_toggle_shield"], "lastTag": "pos:corridor_sf_drive"},
+            dt_sec=1.0, minimap_diff=4.0,
+        )
+    # Enter Pay 'n' Spray shop menu with $405 repair & $3745 value & confirm modal
+    eng_e211.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 0.0, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": c19_repair_ocr},
+        {"ok": True, "active": True, "stepCount": 360, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "pos:sell_menu_nav"},
+        dt_sec=1.0, minimap_diff=0.0,
+    )
+    eng_e211.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "in_vehicle", "motionEma": 0.0, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": c19_sell_ocr},
+        {"ok": True, "active": True, "stepCount": 420, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "pos:sell_menu_confirm"},
+        dt_sec=1.0, minimap_diff=0.0,
+    )
+    eng_e211.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 0.0, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["給點顏色噴漆店 - 市中心", "要以$3,060 出售嗎？", "此操作無法復原。"]},
+        {"ok": True, "active": True, "stepCount": 480, "activeCallStack": ["main_loop", "steal_and_sell_car", "sell_car_menu"], "lastTag": "pos:sell_menu_confirm", "lastAction": {"buttons": ["cross"]}},
+        dt_sec=1.0, minimap_diff=0.0,
+    )
+    # Exit on foot -> 5s later payout toast '給點顏色噴漆店 已元交您 $3,060' arrives without HUD balance in OCR!
+    eng_e211.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.2, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": []},
+        {"ok": True, "active": True, "stepCount": 540, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:lock_acquire_target"},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    eng_e211.step(
+        {"ok": True, "connected": True, "aiRunning": True, "s1State": "on_foot", "motionEma": 1.2, "gpsDetected": False, "minimapGpsConf": 0.0, "v3LiveOCRSample": ["YG", "給點顏色噴漆店", "已元交您 $3,060"]},
+        {"ok": True, "active": True, "stepCount": 600, "activeCallStack": ["main_loop", "steal_and_sell_car"], "lastTag": "pos:lock_acquire_target"},
+        dt_sec=1.0, minimap_diff=1.5,
+    )
+    assert eng_e211.milestone_counts["car_sold"] == 1 and eng_e211.sells_short_1km == 1 and eng_e211.sell_events[0]["payoutUsd"] == 3060, f"E211 SELL #3 exact replay must record 1 sell ($3,060): {eng_e211.sell_events}"
+    assert eng_e211.M_combo == 1.25, f"E211 SELL #3 must lift M_combo to 1.25, got {eng_e211.M_combo}"
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -4566,7 +4641,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (24/24 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (25/25 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
