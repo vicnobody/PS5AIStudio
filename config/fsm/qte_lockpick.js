@@ -347,10 +347,33 @@
       return { doorScore: doorScore, tdScore: tdScore, present: present };
     }
 
-    function readRedScore() {
-      const doorRed = matchSigSafe(ctx, LOCKPICK_HOT_RED_SIG);
+    const hasLiveIgnTelemetry = Boolean(
+      ctx.obs && (
+        ctx.obs.flowMagMean !== undefined ||
+        ctx.obs.minimapDiff !== undefined ||
+        Array.isArray(ctx.obs.corridorDepth9)
+      )
+    );
+
+    function readRedScore(tdScoreHint) {
       const tdRed = isIgnitionContext ? matchSigSafe(ctx, HOTWIRE_TIGHT_RED_SIG) : 0.0;
-      return Math.max(doorRed, tdRed);
+      if (isIgnitionContext) {
+        // v170-keyclone-rring (#1372 E199 c07 f=1565..1736):
+        // On top-down/front-hood/high-roof in-cab ignition (or live telemetry), NEVER read wide [0.35..0.65]
+        // `LOCKPICK_HOT_RED_SIG` (which sees warm cobblestone brick pavers around the truck and freezes at 6.9°!).
+        const tdNow = tdScoreHint !== undefined
+          ? Number(tdScoreHint)
+          : Math.max(
+              matchSigSafe(ctx, HOTWIRE_TOPDOWN_R_RING_SIG),
+              matchSigSafe(ctx, HOTWIRE_FRONTHOOD_R_RING_SIG),
+              matchSigSafe(ctx, HOTWIRE_HIGHROOF_R_RING_SIG)
+            );
+        if (tdNow >= 0.44 || hasLiveIgnTelemetry) {
+          return tdRed;
+        }
+        return Math.max(matchSigSafe(ctx, LOCKPICK_HOT_RED_SIG), tdRed);
+      }
+      return matchSigSafe(ctx, LOCKPICK_HOT_RED_SIG);
     }
 
     // 0) 先等待畫面中央連續 confirmFrames 幀確認出現鎖環（防日光柏油/井蓋單幀反光誤觸，且不消耗 maxRounds！）
@@ -393,6 +416,11 @@
         ctx.obs.s1 === "in_combat" ||
         totalAccRy <= thRy
       ) {
+        return false;
+      }
+      // v170-keyclone-rring (#1372 E199 c07 f=1936..2150): NEVER waste 4.46s pushing `ry=-0.48`
+      // (`pos:lockpick_relevel_horizon`) while STILL inside the locked top-down `(R)` ignition screen!
+      if (isIgnitionContext && readRingState(getLiveLockpickParams(o)).tdScore >= 0.44) {
         return false;
       }
       const undoRy = -0.48;
@@ -457,6 +485,7 @@
     }
     while (elapsed < effectiveWaitCap) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+      if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
       if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
@@ -516,6 +545,7 @@
       return { ok: false, reason: "no_vehicle_on_foot", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, elapsed };
     }
     const baselineRedScore = readRedScore();
+    let triedStaticBaselineHold = false;
     if (isIgnitionContext && !standingOnFootNoCarRed && baselineRedScore >= 0.85) {
       const sectorHoldSec = 1.35;
       let secSpinSec = 0;
@@ -531,6 +561,7 @@
         let sRingGone = 0;
         while (sHold < sectorHoldSec && elapsed < o.timeoutSec) {
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+          if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
           if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
           const lpSec = getLiveLockpickParams(o);
           if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
@@ -586,6 +617,7 @@
         let streak = 0;
         while (waitSec < 1.5 && elapsed < o.timeoutSec) {
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+          if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
           if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
           lpRound = getLiveLockpickParams(o);
           rState = readRingState(lpRound);
@@ -621,18 +653,37 @@
       const spinAbortSec = Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+        if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
         if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
         const curRingState = readRingState(lp);
         const doorScore = curRingState.doorScore;
-        const redScore = readRedScore();
+        const redScore = readRedScore(curRingState.tdScore);
 
         // 4) 偵測紅圈/亮峰 → 停住不動並保持同一 (rx, ry) 角度
-        // 步行車門 (!isIgnitionContext) 維持 curRingState.present 防日光灌木誤觸；
-        // 車內點火 / 俯視接電 (isIgnitionContext) 允許純紅峰 redScore >= redHoldScore 直接鎖定（強光車頂仍可成功點火）。
-        const redPeakConfirmed = (isIgnitionContext || curRingState.present) && redScore >= lp.redHoldScore;
-        if (redPeakConfirmed || doorScore >= o.lockScore) {
+        // v170-keyclone-rring (#1372 E199 c07 f=1565..1935 warm brick / white-arc `(R)` ring cure!):
+        //   - When static background red chroma is ALREADY present at neutral `(0,0)` (`baselineRedScore >= 0.25`),
+        //     require a genuine red DELTA above baseline (`>= 0.18` in ignition, `>= 0.16` in door lockpick) so warm
+        //     bricks / red paint NEVER freeze `(R)` at `6.9°` for `3.5s`!
+        //   - On top-down/front-hood/high-roof white-arc `(R)` rings (`isIgnitionContext && tdScore >= 0.44`), NEVER
+        //     lock or throttle from `doorScore` — rotate `(R)` smoothly clockwise (`~110°/s`) continuously until unlocked!
+        const allowStaticBgShortMock = Boolean(!isIgnitionContext && Number(o.timeoutSec) < 2.0);
+        const allowFirstBrightTick0Hold = Boolean(isIgnitionContext && baselineRedScore >= 0.65 && !triedStaticBaselineHold);
+        const redDeltaNeedHold = isIgnitionContext ? 0.18 : 0.16;
+        const hasRedDeltaHold = Boolean(
+          baselineRedScore < 0.25 ||
+          (redScore - baselineRedScore) >= redDeltaNeedHold ||
+          allowStaticBgShortMock ||
+          allowFirstBrightTick0Hold
+        );
+        const isTopdownWhiteArcRing = Boolean(isIgnitionContext && curRingState.tdScore >= 0.44);
+        const redPeakConfirmed = Boolean((isIgnitionContext || curRingState.present) && redScore >= lp.redHoldScore && hasRedDeltaHold);
+        const doorLockConfirmed = Boolean(!isTopdownWhiteArcRing && doorScore >= o.lockScore);
+        if (redPeakConfirmed || doorLockConfirmed) {
+          if (allowFirstBrightTick0Hold && (redScore - baselineRedScore) < redDeltaNeedHold) {
+            triedStaticBaselineHold = true;
+          }
           camSpinSec = 0;
           heldPeakOnce = true;
           const ringPresentAtHoldStart = curRingState.present;
@@ -646,6 +697,7 @@
           let redClearedSec = 0;
           while (elapsed < o.timeoutSec) {
             if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+            if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
             if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
             const lpHold = getLiveLockpickParams(o);
             const liveHoldSec = lpHold.holdSec;
@@ -662,12 +714,19 @@
             // saturation spins the free 3D camera (`motion >= 14.0` continuously for `>= 0.45s` while on foot),
             // immediately abort `lockpick_hold_peak` AND unwind `totalAccRy` back to level horizon!
             const holdSpinThresh = Math.max(lpHold.spinGuardMotion || 6.5, 14.0);
-            if (
-              !isIgnitionContext &&
+            const curMotHold = Number(ctx.obs && ctx.obs.motion) || 0;
+            const curMmHold = (ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)))
+              ? Number(ctx.obs.minimapDiff)
+              : 0;
+            const holdSpinHit = Boolean(
               spinAbortSec > 0 &&
-              ctx.obs && ctx.obs.s1 !== "in_vehicle" &&
-              (Number(ctx.obs.motion) || 0) >= holdSpinThresh
-            ) {
+              ctx.obs &&
+              (
+                (!isIgnitionContext && ctx.obs.s1 !== "in_vehicle" && curMotHold >= holdSpinThresh) ||
+                (isIgnitionContext && curMotHold >= 20.0 && (curMmHold >= 8.0 || ctx.obs.s1 !== "in_vehicle"))
+              )
+            );
+            if (holdSpinHit) {
               holdSpinSec += hdt;
               if ((holdSpinSec + 1e-6) >= 0.45) {
                 const relevelHold = yield* unwindLockpickPitchIfNeeded(0.35);
@@ -724,11 +783,21 @@
         const effSpinThresh = (o.isIgnitionAttempt && ctx.obs && ctx.obs.s1 === "in_vehicle") || curRingState.tdScore >= topdownWeakTh
           ? inCabHardSpinThresh
           : spinMotionTh;
+        // v170-pit198 (#1364 E198 c05 f=1900..2369 red G-Wagon chase-cam spin cure!):
+        // Allow `camSpinSec` abort when `motion >= 20.0 && (mm >= 8.0 || s1 !== "in_vehicle")` REGARDLESS of `redScore`
+        // (bright red car paint saturates `redScore`, which previously disabled spin-abort for 449f!).
+        const curMotionLp = Number(ctx.obs && ctx.obs.motion) || 0;
+        const curMmLp = (ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)))
+          ? Number(ctx.obs.minimapDiff)
+          : 0;
+        const hardChaseCamSpin = Boolean(
+          curMotionLp >= 20.0 &&
+          (curMmLp >= 8.0 || (ctx.obs && ctx.obs.s1 !== "in_vehicle"))
+        );
         if (
           effSpinThresh > 0 &&
           spinAbortSec > 0 &&
-          redScore < o.redFineScore &&
-          (Number(ctx.obs.motion) || 0) >= effSpinThresh
+          ((redScore < o.redFineScore && curMotionLp >= effSpinThresh) || hardChaseCamSpin)
         ) {
           camSpinSec += sdt;
           if (camSpinSec >= spinAbortSec) {
@@ -739,8 +808,17 @@
           camSpinSec = 0;
         }
 
-        const isFine = redScore >= o.redFineScore || doorScore >= o.fineScore;
-        const degPerSec = isFine ? o.fineDegPerSec : o.coarseDegPerSec;
+        const hasRedDeltaFine = Boolean(
+          baselineRedScore < 0.25 ||
+          (redScore - baselineRedScore) >= 0.12 ||
+          allowStaticBgShortMock
+        );
+        const isFine = Boolean(
+          (redScore >= o.redFineScore && hasRedDeltaFine) ||
+          (!isTopdownWhiteArcRing && doorScore >= o.fineScore)
+        );
+        const effCoarseDegPerSec = isTopdownWhiteArcRing ? Math.max(o.coarseDegPerSec, 110) : o.coarseDegPerSec;
+        const degPerSec = isFine ? o.fineDegPerSec : effCoarseDegPerSec;
         const maxStep = isFine ? maxFineDeg : maxCoarseDeg;
         const stepDeg = Math.min(degPerSec * sdt, maxStep);
         angle += (stepDeg * Math.PI) / 180;

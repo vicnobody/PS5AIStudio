@@ -429,12 +429,20 @@
     const hasEgoField = obs && obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
     const egoSpeed = hasEgoField ? Number(obs.egoSpeed) : 0.0;
     const everPositive = Boolean(prevEverPositive || (hasEgoField && egoSpeed > 0.0));
-    const isV33Model = String((obs && obs.modelVersion) || "").indexOf("V3.3") >= 0;
+    const verStr = String((obs && obs.modelVersion) || "");
+    const capsEgo = Boolean(obs && obs.caps && obs.caps.egoSpeedV33 === true);
+    const isV40Active = Boolean(
+      verStr.indexOf("V4.") >= 0 || verStr.indexOf("V4-") >= 0 ||
+      verStr.indexOf("V5.") >= 0 || verStr.indexOf("V5-") >= 0 ||
+      (obs && obs.caps && obs.caps.actChunk4 === true)
+    );
+    const isV33Model = capsEgo || verStr.indexOf("V3.3") >= 0 || isV40Active;
     return {
       hasEgoField: Boolean(hasEgoField),
       egoSpeed: egoSpeed,
       everPositiveEgoSpeed: everPositive,
       isV33Active: Boolean(hasEgoField && (isV33Model || everPositive)),
+      isV40Active: isV40Active,
     };
   }
 
@@ -3172,12 +3180,13 @@
     }
 
     // Explicit unmistakable GTA VI `iFruit` smartphone app/UI phrases:
+    // v170-keyclone-rring (#1369/#1372): Removed `鑰匙複製器` from smartphone dismissal — Key Cloner is an active
+    // keyless car-theft tool (`△`), NEVER an accidental iFruit phone screen to cancel with `circle`!
     if (
       compact.indexOf("小提醒") >= 0 ||
       compact.indexOf("則新訊息") >= 0 ||
       compact.indexOf("新訊息") >= 0 ||
       compact.indexOf("警用無線電") >= 0 ||
-      compact.indexOf("鑰匙複製器") >= 0 ||
       compact.indexOf("哩賀") >= 0 ||
       compact.indexOf("快速存檔") >= 0 ||
       compact.indexOf("通訊錄") >= 0 ||
@@ -3204,6 +3213,30 @@
       }
     }
     return false;
+  }
+
+  // v170-keyclone-rring (#1369/#1372): Detect GTA VI Key Cloning prompt / tool (`複製鑰匙` / `鑰匙複製器`).
+  // Whenever active, `steal_car.js` MUST use `△` (`triangle`) ONLY and HARD-VETO `□` (`steal_break_window`)!
+  function detectKeyClonePromptOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const s1 = String(obs.s1 || obs.s1State || "unknown");
+    if (s1 === "menu" || s1 === "map") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    if (compact.indexOf("出售價值") >= 0 || compact.indexOf("註冊費") >= 0 || compact.indexOf("給點顏色噴漆店") >= 0) {
+      return false;
+    }
+    return /複製鑰匙|鑰匙複製器|複製車鑰|key\s*clon|clone\s*key/i.test(raw) ||
+      compact.indexOf("複製鑰匙") >= 0 ||
+      compact.indexOf("鑰匙複製器") >= 0;
   }
 
   function detectPauseOrMapMenuOcr(obs) {
@@ -3893,6 +3926,7 @@
     detectBicycleOcr: detectBicycleOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,
     detectSmartphoneOcr: detectSmartphoneOcr,
+    detectKeyClonePromptOcr: detectKeyClonePromptOcr,
     detectPauseOrMapMenuOcr: detectPauseOrMapMenuOcr,
     isPauseOrMapVerifiedForDpadUp: isPauseOrMapVerifiedForDpadUp,
     readPersonalCarMinimap: readPersonalCarMinimap,

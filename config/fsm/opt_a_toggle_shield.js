@@ -636,6 +636,7 @@
     // Pit Stop 122 (#985 v115-pit122 E122 c03/c05 Passenger Seat `換座位 ⇨` Auto-Slide to Driver Seat!):
     let hasMovedSinceEntry = Boolean(c.vehicleConfirmedDriven || c.hasMovedSinceEntry);
     let movedSinceEntrySec = 0;
+    let highMmDarkMoveSec = 0;
     let prevCmdMoveThrottle = false;
     let passengerProbeStallSec = 0;
     let passengerSeatProbesUsed = 0;
@@ -2290,19 +2291,44 @@
       const hasFlowRollTrack = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
       const flowRollTrack = hasFlowRollTrack ? Number(obs.flowMagMean) : null;
       const trulyMovingSinceEntry = hasMmRollTrack && mmRollTrack >= 2.2 && (!hasFlowRollTrack || flowRollTrack >= 0.018);
+      // v170-pit198 (#1364 E198 c05 f=1781..1940 dark burgundy G-Wagon `s1="on_foot"` flicker):
+      // Do NOT wipe `hasMovedSinceEntry` / `movedSinceEntrySec` during dark-SUV `s1="on_foot"` flickers when
+      // `inDrivingContext && (egoCarVisible || vehFrac >= 0.10)`, AND latch `__FSM_VEHICLE_EVER_MOVED__ = true`
+      // on sustained `minimapDiff >= 8.0` for `>= 1.0s` even if dark-night `flowMagMean < 0.018`!
+      const seatedDarkVehOnFoot = Boolean(
+        inDrivingContext &&
+        ((obs.traffic && obs.traffic.egoCarVisible === true) || (Number(obs.vehFrac) || 0) >= 0.10)
+      );
       if (obs.s1 === "on_foot") {
-        hasMovedSinceEntry = false;
-        movedSinceEntrySec = 0;
         passengerProbeStallSec = 0;
         passengerSeatProbesUsed = 0;
-      } else if (trulyMovingSinceEntry && prevCmdMoveThrottle) {
-        movedSinceEntrySec += dt;
-        if ((movedSinceEntrySec + 1e-6) >= 1.2) {
-          hasMovedSinceEntry = true;
-          globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
-        }
-      } else if ((hasMmRollTrack && mmRollTrack < 1.5) || (hasFlowRollTrack && flowRollTrack < 0.015)) {
+      }
+      if (obs.s1 === "on_foot" && !seatedDarkVehOnFoot) {
+        hasMovedSinceEntry = false;
         movedSinceEntrySec = 0;
+        highMmDarkMoveSec = 0;
+      } else {
+        if (trulyMovingSinceEntry && prevCmdMoveThrottle) {
+          movedSinceEntrySec += dt;
+          if ((movedSinceEntrySec + 1e-6) >= 1.2) {
+            hasMovedSinceEntry = true;
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+          }
+        } else if ((hasMmRollTrack && mmRollTrack < 1.5) || (hasFlowRollTrack && flowRollTrack < 0.015)) {
+          movedSinceEntrySec = 0;
+        }
+        const darkDriveRfd = (obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff)))
+          ? Number(obs.rawFrameDiff)
+          : 0;
+        if (hasMmRollTrack && mmRollTrack >= 8.0 && (motion >= 4.0 || darkDriveRfd >= 2.0) && (obs.s1 === "in_vehicle" || seatedDarkVehOnFoot)) {
+          highMmDarkMoveSec += dt;
+          if ((highMmDarkMoveSec + 1e-6) >= 0.65) {
+            hasMovedSinceEntry = true;
+            globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+          }
+        } else if (hasMmRollTrack && mmRollTrack < 4.0) {
+          highMmDarkMoveSec = 0;
+        }
       }
       if (passengerSeatProbeCooldownSec > 0) {
         passengerSeatProbeCooldownSec = Math.max(0, passengerSeatProbeCooldownSec - dt);
@@ -4351,7 +4377,7 @@
         obs.s1 !== "map" &&
         hasFlowTopNow &&
         flowTopNow < 0.018 &&
-        (!vehicleConfirmedDriven || (hasRingOcrNow && flowTopNow < 0.016)) &&
+        ((!vehicleConfirmedDriven && !hasMovedSinceEntry && globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true) || (hasRingOcrNow && flowTopNow < 0.016)) &&
         uC >= 0.30 &&
         Math.max(uL, uR) >= 0.35 &&
         (act.r2 >= 0.12 || act.l2 >= 0.25 || (egoInfo.egoSpeed >= 0.15 && flowTopNow < 0.016) || hasRingOcrNow)
@@ -4432,6 +4458,8 @@
         inDrivingContext &&
         !overheadCamGpsNow &&
         !vehicleConfirmedDriven &&
+        !hasMovedSinceEntry &&
+        globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true &&
         recentHotwireGraceSec <= 0 &&
         (
           (!hoodBlockedByObstacle && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && act.r2 >= 0.25 && act.l2 < 0.10) ||

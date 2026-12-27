@@ -21983,6 +21983,318 @@ test("Pit Stop 197 (#1354 v169-pit197 — 4/4 `menu_visual_atlas` `sub_nav` Free
   assert.ok(subNavDownCount <= 3, `free-cursor fast-abort MUST cap sub_nav dpad_down <=3 (not 12x / 18s!), got ${subNavDownCount}`);
 });
 
+test("Pit Stop 198 (#1364 v170-pit198 — 1/4 Pause-Menu / Loading False-Swim Veto (`E198 c06 f=569..1226`)): `isInWaterNow` and `matchSwimDivePromptCv` IMMEDIATELY return `false`/`0.0` (clearing hold timers) on `s1='loading'/'cutscene'` OR Pause/Map OCR (`['VD','三','地圖','遊戲']`), while preserving genuine water swimming!", () => {
+  const diveMatcher = (_roi, sig) => (sig && (sig.id === "swim_dive_r1_prompt_v1" || sig.id === "swim_dive_r1_dark_v1")) ? 0.85 : 0.0;
+  const h = createHost({ matcher: diveMatcher });
+  const S = h.sandbox.__FSM_SURVIVAL_SF__;
+  const ctxMock = { stepCount: 1, cv: { match: diveMatcher } };
+
+  // (a) Pause Menu fade OCR (`VD | 三 | 地圖 | 遊戲`) + s1="in_water" flicker + high SWIM_DIVE_R1 match -> MUST return false/0.0!
+  const pauseObs = makeObs({ dt: 0.10, s1: "in_water", v3LiveOCRSample: ["VD", "三", "地圖", "遊戲", "◎商店", "③ 協助"] });
+  assert.equal(S.matchSwimDivePromptCv(pauseObs, ctxMock), 0.0, "Pause Menu OCR must veto SWIM_DIVE_R1 CV!");
+  assert.equal(S.isInWaterNow(pauseObs, ctxMock), false, "Pause Menu OCR must veto isInWaterNow even on s1='in_water' flicker!");
+
+  // (b) s1="loading" / "cutscene" with swim OCR -> MUST return false/0.0!
+  const loadObs = makeObs({ dt: 0.10, s1: "loading", v3LiveOCRSample: ["潛水 R1"] });
+  assert.equal(S.isInWaterNow(loadObs, ctxMock), false, "s1='loading' must veto isInWaterNow!");
+  const cutObs = makeObs({ dt: 0.10, s1: "cutscene", v3LiveOCRSample: ["潛水 R1"] });
+  assert.equal(S.isInWaterNow(cutObs, ctxMock), false, "s1='cutscene' must veto isInWaterNow!");
+
+  // (c) Negative control: genuine open water with `潛水 R1` CV match & no Pause OCR -> STILL returns true!
+  const realWaterObs = makeObs({ dt: 0.10, s1: "in_water", v3LiveOCRSample: [] });
+  assert.ok(S.matchSwimDivePromptCv(realWaterObs, { stepCount: 2, cv: { match: diveMatcher } }) >= 0.72);
+  assert.equal(S.isInWaterNow(realWaterObs, { stepCount: 2, cv: { match: diveMatcher } }), true);
+});
+
+test("Pit Stop 198 (#1364 v170-pit198 — 2/4 `abandon_stubborn_car_walk` Door-Exit Settle + `>=4.5s` Sprint-Away (`E198 c03 f=1142` & `c04 f=172`)): waits up to `1.5s` for `s1 !== 'in_vehicle'` door-exit animation, then pivots (`rx=0.65` for `0.65s`) and sprints (`buttons:['cross'], ly:-1.0`) for `>=4.5s` on foot (0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const mockOptWedged = function* () {
+    yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:abandon_stubborn_car_exit" };
+    return { ok: true, reason: "vehicle_wedged_abandoned", abandonedWedgedCar: true };
+  };
+  h.sandbox.globalThis.opt_a_toggle_shield = mockOptWedged;
+  h.sandbox.registerSkill("opt_a_toggle_shield", mockOptWedged);
+  h.start("steal_and_sell_car", {
+    alreadyInVehicle: true,
+    skipWaypoint: true,
+    continuous: false,
+    maxDriveSec: 10.0,
+    maxLoops: 1,
+  });
+  let doorSettleTicks = 0;
+  let sprintWalkTicks = 0;
+  let sharpPivotTicks = 0;
+  let doneRes = null;
+  for (let i = 0; i < 120; i++) {
+    // First 12 ticks (1.2s) after triangle exit remain s1='in_vehicle' (door-exit animation!), then s1='on_foot'!
+    const inDoorExit = i >= 1 && i <= 12;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: (i === 0 || inDoorExit) ? "in_vehicle" : "on_foot",
+      engineRunning: i === 0,
+      minimapGpsConf: 0.0,
+    }));
+    if (r.done) { doneRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during abandon_stubborn_car_walk");
+    if (r.action.tag === "pos:abandon_stubborn_car_walk") {
+      if (r.action.ly === 0) {
+        doorSettleTicks++;
+      } else {
+        assert.ok((r.action.buttons || []).includes("cross"), "abandon_stubborn_car_walk MUST hold cross sprint on foot!");
+        assert.equal(r.action.ly, -1.0, "abandon_stubborn_car_walk MUST push ly=-1.0 full forward sprint!");
+        sprintWalkTicks++;
+        if (r.action.rx >= 0.40 && r.action.rx <= 0.45) sharpPivotTicks++;
+      }
+    }
+  }
+  assert.ok(doorSettleTicks >= 10, `expected >=10 door-exit settle ticks while s1='in_vehicle', got ${doorSettleTicks}`);
+  assert.ok(sharpPivotTicks >= 7, `expected >=7 K6-clean sharp pivot ticks (0.40<=rx<=0.45), got ${sharpPivotTicks}`);
+  assert.ok(sprintWalkTicks >= 44, `expected >=4.5s (>=44 ticks) of sprint walkaway on foot, got ${sprintWalkTicks}`);
+  assert.ok(doneRes && doneRes.summary && doneRes.summary.abandonedStubbornCars >= 1);
+});
+
+test("Pit Stop 198 (#1364 v170-pit198 — 3/4 `qte_lockpick` Loading/Cutscene Abort + Red-Car Chase-Cam Spin Abort + Dark-SUV `__FSM_VEHICLE_EVER_MOVED__` Latch (`E198 c05`)): (a) `s1='loading'/'cutscene'` aborts immediately (`aborted_in_loading`), (b) `motion>=20 && mm>=8` aborts `lockpick_sweep` even with saturated `redScore=0.90`, (c) `opt_a` sustains `mm>=8` for `>=1.0s` during dark-SUV `s1='on_foot'` flicker to latch `__FSM_VEHICLE_EVER_MOVED__=true`!", () => {
+  // (a) s1="loading" aborts qte_lockpick immediately!
+  const hLoad = createHost({ matcher: () => 0.0 });
+  hLoad.start("qte_lockpick", { isIgnitionAttempt: true, waitRingSec: 0.2, timeoutSec: 8.0 });
+  let resLoad = null;
+  for (let i = 0; i < 20; i++) {
+    const r = hLoad.tick(makeObs({ dt: 0.10, s1: i >= 3 ? "loading" : "in_vehicle", engineRunning: false, motion: 1.0 }));
+    if (r.done) { resLoad = r.result; break; }
+  }
+  assert.ok(resLoad && resLoad.reason === "aborted_in_loading", `expected aborted_in_loading on s1='loading', got ${JSON.stringify(resLoad)}`);
+
+  // (b) Red-car paint saturates redScore=0.68 (>= redFineScore) while spinning chase cam (`motion=28, mm=18`) -> MUST abort via false_ring_camera_spun!
+  const redPaintMatcher = (_roi, sig) => (sig && (sig.id === "lockpick_hot_red_v1" || sig.id === "hotwire_tight_red_v1")) ? 0.68 : 0.0;
+  const hRedSpin = createHost({ matcher: redPaintMatcher });
+  hRedSpin.start("qte_lockpick", { isIgnitionAttempt: true, allowBlindIgnitionSweep: true, waitRingSec: 0.1, falseRingAbortSec: 0.40, timeoutSec: 8.0 });
+  let resRedSpin = null;
+  let sweepTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = hRedSpin.tick(makeObs({ dt: 0.10, s1: "on_foot", engineRunning: false, motion: 28.0, minimapDiff: 18.0, vehFrac: 0.12, traffic: { egoCarVisible: true, egoCarCoverage: 0.65 } }));
+    if (r.done) { resRedSpin = r.result; break; }
+    if (r.action.tag === "lockpick_sweep" || r.action.tag === "lockpick_fine") sweepTicks++;
+  }
+  assert.ok(resRedSpin && resRedSpin.reason === "false_ring_camera_spun", `red-car chase-cam spin MUST abort via false_ring_camera_spun regardless of redScore, got ${JSON.stringify(resRedSpin)}`);
+  assert.ok(sweepTicks <= 8, `red-car chase-cam spin must abort quickly (<=8 ticks, not 449f!), got ${sweepTicks}`);
+
+  // (c) Dark burgundy SUV driving (`s1='on_foot'` flicker with `egoCarVisible=true, vehFrac=0.12, mm=14.0, flow=0.007`) latches __FSM_VEHICLE_EVER_MOVED__=true!
+  const hDark = createHost({ matcher: () => 0.0 });
+  hDark.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+  hDark.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true });
+  for (let i = 0; i < 18; i++) {
+    const r = hDark.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, minimapDiff: 14.0, flowMagMean: 0.007, motion: 4.0,
+      vehFrac: 0.12, traffic: { egoCarVisible: true, egoCarCoverage: 0.68 },
+    }));
+    if (r.done) break;
+  }
+  assert.equal(hDark.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__, true, "dark SUV sustaining mm>=8 for >=1.0s during s1='on_foot' flicker MUST latch __FSM_VEHICLE_EVER_MOVED__=true!");
+});
+
+test("Pit Stop 198 (#1364 v170-pit198 — 4/4 `evade_police_drive` 3★ Flashing-Minimap & Stage-5 Brake-Hold Dead-Stop Reverse Cure (`E198 c07 f=1110..1245`)): (a) `flow=0.012, mm=3.2 (3★ flash), rfd=0.05` with Stage-5 braking/zero-r2 behind stopped sedan triggers `pos:evade_police_rev` in <=1.2s, (b) open-road evasion cruise (`mm=12, flow=0.032`) NEVER false-reverses!", () => {
+  // (a) Stopped behind civilian sedan under 3★ fire: mm=3.2 (flashing), flow=0.012, rfd=0.05, upperHood blocked -> fires evade_police_rev!
+  const hPin = createHost({ matcher: () => 0.0 });
+  hPin.start("evade_police_sf", { maxDurationSec: 5.0 });
+  let revAt = -1;
+  for (let i = 0; i < 30; i++) {
+    const r = hPin.tick(makeObs({
+      dt: 0.10, s1: i === 0 ? "in_vehicle" : "in_combat", s1ActiveStates: ["is_wanted"], wantedLevel: 3, engineRunning: true,
+      minimapDiff: 3.2, flowMagMean: 0.012, motion: (i % 3 === 0) ? 6.5 : 3.2, rawFrameDiff: 0.05,
+      vehFrac: 0.36, upperHoodLCR: [0.65, 0.32, 0.60],
+      corridorDepth9: [0.8, 0.75, 0.65, 0.45, 0.28, 0.45, 0.65, 0.75, 0.8],
+      corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.7, 0.8, 0.8, 0.7, 0.6],
+      pillarCenterProx: 0.68,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.40 },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:evade_police_rev" && revAt < 0) revAt = i;
+  }
+  assert.ok(revAt >= 0 && revAt <= 15, `3★ dead-stop behind traffic MUST fire pos:evade_police_rev in <=1.5s, got revAt=${revAt}`);
+
+  // (b) Negative control: rolling open-road 3★ escape (`mm=12.0, flow=0.032, motion=8.5, uC=0.85`) -> ZERO false reverse!
+  const hRoll = createHost({ matcher: () => 0.0 });
+  hRoll.start("evade_police_sf", { maxDurationSec: 2.5 });
+  let falseRevs = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = hRoll.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_wanted"], wantedLevel: 3, engineRunning: true,
+      minimapDiff: 12.0, flowMagMean: 0.032, motion: 8.5, rawFrameDiff: 4.5,
+      vehFrac: 0.40, upperHoodLCR: [0.85, 0.85, 0.85],
+      corridorDepth9: [0.8, 0.8, 0.85, 0.9, 0.92, 0.9, 0.85, 0.8, 0.8],
+      corridorRoad9: [0.6, 0.7, 0.8, 0.9, 0.9, 0.9, 0.8, 0.7, 0.6],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:evade_police_rev") falseRevs++;
+  }
+  assert.equal(falseRevs, 0, `open-road rolling 3★ escape MUST have 0 false reverses, got ${falseRevs}`);
+});
+
+test("Pit Stop 199 (#1369/#1372 v170-keyclone-rring — 1/4 Dedicated Key-Cloning (`複製鑰匙` / `鑰匙複製器`) Priority & Hard `□` Break-Window Veto): (a) `鑰匙複製器` no longer triggers `detectSmartphoneOcr` (`circle` dismissal!), (b) `detectKeyClonePromptOcr` catches `複製鑰匙`/`鑰匙複製器`, (c) `steal_car` uses `△` (`pos:steal_key_clone_tri`) ONLY and emits ZERO `□` (`square`) presses (0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  // (a) Standalone Key Cloner MUST NOT trigger smartphone circle dismissal!
+  assert.equal(C.detectSmartphoneOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["鑰匙複製器"] })), false, "鑰匙複製器 MUST NOT be dismissed as smartphone!");
+  assert.equal(C.detectSmartphoneOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["△ 複製鑰匙", "□ 破窗"] })), false, "複製鑰匙 prompt MUST NOT be dismissed as smartphone!");
+  assert.equal(C.detectSmartphoneOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["警用無線電"] })), true, "real iFruit phone apps still trigger detectSmartphoneOcr!");
+
+  // (b) detectKeyClonePromptOcr positive & negative controls
+  assert.equal(C.detectKeyClonePromptOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["△ 複製鑰匙", "□ 破窗"] })), true);
+  assert.equal(C.detectKeyClonePromptOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: ["鑰匙複製器"] })), true);
+  assert.equal(C.detectKeyClonePromptOcr(makeObs({ s1: "map", v3LiveOCRSample: ["給點顏色噴漆店", "出售價值", "$2,490", "註冊費"] })), false);
+
+  // (c) steal_car on entry with `複製鑰匙` -> holds △ ONLY, ZERO □ break-window, 0 K6 masks!
+  const hKc = createHost({ matcher: () => 0.0 });
+  hKc.start("steal_car", { skipWake: true, assumeAtDoor: true });
+  let sawTriKc = 0, sawSquareKc = 0, resKc = null;
+  for (let i = 0; i < 120; i++) {
+    const r = hKc.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, vehFrac: 0.30,
+      v3LiveOCRSample: ["△ 複製鑰匙", "□ 破窗"],
+    }));
+    if (r.done) { resKc = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks during pos:steal_key_clone_tri");
+    const btns = Array.from(r.action.buttons || []);
+    if (btns.includes("triangle") && r.action.tag === "pos:steal_key_clone_tri") sawTriKc++;
+    if (btns.includes("square")) sawSquareKc++;
+  }
+  assert.ok(sawTriKc >= 20, `expected >=20 pos:steal_key_clone_tri △ ticks, got ${sawTriKc}`);
+  assert.equal(sawSquareKc, 0, `MUST NEVER press □ square when 複製鑰匙 is detected, got ${sawSquareKc}`);
+  assert.ok(resKc && resKc.keyCloneDetected === true && resKc.brokeWindow === false, `expected keyCloneDetected & brokeWindow=false, got ${JSON.stringify(resKc)}`);
+
+  // (d) Mid-hold `複製鑰匙` appearance after lockpick timeout -> retries △ instead of □ smash!
+  const hMid = createHost({ matcher: () => 0.0 });
+  hMid.start("steal_car", { skipWake: true, assumeAtDoor: true, holdTriSec: 0.4, holdSettleSec: 0.2, lockpickWaitSec: 0.3 });
+  let midSq = 0, midTriKc = 0, resMid = null;
+  for (let i = 0; i < 120; i++) {
+    const r = hMid.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, vehFrac: 0.30,
+      v3LiveOCRSample: i >= 2 ? ["△ 複製鑰匙", "□ 破窗"] : [],
+    }));
+    if (r.done) { resMid = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    const btns = Array.from(r.action.buttons || []);
+    if (btns.includes("square")) midSq++;
+    if (btns.includes("triangle") && r.action.tag === "pos:steal_key_clone_tri") midTriKc++;
+  }
+  assert.equal(midSq, 0, "mid-hold 複製鑰匙 MUST hard-veto □ break-window!");
+  assert.ok(midTriKc >= 15, `mid-hold 複製鑰匙 must retry △ pos:steal_key_clone_tri, got ${midTriKc}`);
+  assert.ok(resMid && resMid.keyCloneDetected === true && resMid.brokeWindow === false);
+});
+
+test("Pit Stop 199 (#1372 v170-keyclone-rring — 2/4 Top-Down `(R)` Ring Smooth 360° White-Arc Rotation & Warm Brick-Paver Immunity (`E199 c07 f=1546..1945`)): (a) wide `LOCKPICK_HOT_RED_SIG=0.65` + static `HOTWIRE_TIGHT_RED_SIG=0.45` NEVER freezes `(R)` at `6.9°`, sweeps >=360° smoothly clockwise, and emits ZERO wasted `pos:lockpick_relevel_horizon` while `tdScore>=0.44`, (b) genuine tight red delta (`+0.25`) STILL locks `lockpick_hold_peak`!", () => {
+  // (a) E199 c07 brick pavers: wide red=0.65, tight static red=0.45, topdown white ring=0.80, doorScore=0.85!
+  const brickMatcher = (_roi, sig) => {
+    if (!sig) return 0.0;
+    if (sig.id === "hotwire_topdown_r_ring_v1") return 0.80;
+    if (sig.id === "lockpick_r_ring_v1") return 0.85;
+    if (sig.id === "lockpick_hot_red_v1") return 0.65; // brick pavers outside tight ROI!
+    if (sig.id === "hotwire_tight_red_v1") return 0.45; // mild static roof tint!
+    return 0.0;
+  };
+  const h = createHost({ matcher: brickMatcher });
+  h.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.3, timeoutSec: 4.5, falseRingAbortSec: 0 });
+  let holdPeakTicks = 0, relevelTicks = 0, sweepTicks = 0;
+  let minRx = 1, maxRx = -1, minRy = 1, maxRy = -1;
+  for (let i = 0; i < 65; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 0.3, rawFrameDiff: 0.1, minimapDiff: 0.2, flowMagMean: 0.005,
+      corridorDepth9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "lockpick_hold_peak") holdPeakTicks++;
+    if (r.action.tag === "pos:lockpick_relevel_horizon") relevelTicks++;
+    if (r.action.tag === "lockpick_sweep") {
+      sweepTicks++;
+      minRx = Math.min(minRx, r.action.rx); maxRx = Math.max(maxRx, r.action.rx);
+      minRy = Math.min(minRy, r.action.ry); maxRy = Math.max(maxRy, r.action.ry);
+    }
+  }
+  assert.equal(holdPeakTicks, 0, `warm brick pavers MUST NOT freeze lockpick_hold_peak at 6.9°, got ${holdPeakTicks}`);
+  assert.equal(relevelTicks, 0, `top-down (R) ring MUST NOT waste 4.46s in pos:lockpick_relevel_horizon while tdScore>=0.44, got ${relevelTicks}`);
+  assert.ok(sweepTicks >= 30 && minRx < -0.8 && maxRx > 0.8 && minRy < -0.8 && maxRy > 0.8, `expected smooth >=360° clockwise rotation, got sweep=${sweepTicks} rx=[${minRx.toFixed(2)},${maxRx.toFixed(2)}] ry=[${minRy.toFixed(2)},${maxRy.toFixed(2)}]`);
+
+  // (b) Genuine tight red peak (+0.27 delta above 0.45 baseline -> 0.72) STILL locks lockpick_hold_peak!
+  let tickB = 0;
+  const peakMatcher = (_roi, sig) => {
+    if (!sig) return 0.0;
+    if (sig.id === "hotwire_topdown_r_ring_v1") return 0.80;
+    if (sig.id === "hotwire_tight_red_v1") return tickB >= 12 ? 0.72 : 0.45;
+    return 0.0;
+  };
+  const hB = createHost({ matcher: peakMatcher });
+  hB.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.2, timeoutSec: 4.0, holdSec: 0.8, falseRingAbortSec: 0 });
+  let lockedPeakB = 0;
+  for (let i = 0; i < 35; i++) {
+    tickB = i;
+    const r = hB.tick(makeObs({ dt: 0.10, s1: "in_vehicle", engineRunning: false, motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.004 }));
+    if (r.done) break;
+    if (r.action.tag === "lockpick_hold_peak") lockedPeakB++;
+  }
+  assert.ok(lockedPeakB >= 5, `genuine +0.27 red delta MUST lock lockpick_hold_peak, got ${lockedPeakB}`);
+});
+
+test("Pit Stop 199 (#1372 v170-keyclone-rring — 3/4 On-Foot Door Lockpick Red-Brick Delta & `evade_police_sf` `15.0s` In-Cab Ignition Timeout (`E199 c07`)): (a) static red brick (`red=0.62` at neutral) does NOT freeze door lockpick at `0.0°` and rotates cleanly, (b) `evade_police_sf` in-cab `(R)` ignition persists past `8.5s` (`timeoutSec=15.0`) instead of aborting at `8.0s` (68% arc kill)!", () => {
+  // (a) Door lockpick (!isIgnitionContext, timeoutSec=12.0) with static red bricks (0.62) -> sweeps instead of freezing at 0°!
+  const doorBrickMatcher = (_roi, sig) => {
+    if (!sig) return 0.0;
+    if (sig.id === "lockpick_r_ring_v1") return 0.70;
+    if (sig.id === "lockpick_hot_red_v1") return 0.62;
+    return 0.0;
+  };
+  const hD = createHost({ matcher: doorBrickMatcher });
+  hD.start("qte_lockpick", { isIgnitionAttempt: false, timeoutSec: 12.0, waitRingTimeoutSec: 1.0, falseRingAbortSec: 0 });
+  let doorHolds = 0, doorSweeps = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = hD.tick(makeObs({ dt: 0.10, s1: "on_foot", engineRunning: false, motion: 0.3 }));
+    if (r.done) break;
+    if (r.action.tag === "lockpick_hold_peak") doorHolds++;
+    if (r.action.tag === "lockpick_sweep") doorSweeps++;
+  }
+  assert.equal(doorHolds, 0, `static red bricks on door lockpick MUST NOT freeze at 0.0°, got ${doorHolds}`);
+  assert.ok(doorSweeps >= 20, `expected smooth door lockpick sweep past static red bricks, got ${doorSweeps}`);
+
+  // (b) evade_police_sf in-cab ignition runs past 10.0s (timeoutSec: 15.0, was killed at 8.0s!)
+  const ringMatcher = (_roi, sig) => (sig && sig.id === "hotwire_topdown_r_ring_v1") ? 0.80 : 0.0;
+  const hEv = createHost({ matcher: ringMatcher });
+  hEv.start("evade_police_sf", { maxDurationSec: 18.0 });
+  let ignSweepTicks = 0;
+  for (let i = 0; i < 120; i++) {
+    const r = hEv.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", s1ActiveStates: ["is_wanted"], wantedLevel: 1,
+      engineRunning: false, motion: 0.2, rawFrameDiff: 0.1, minimapDiff: 0.2, flowMagMean: 0.005,
+      upperHoodLCR: [0.65, 0.65, 0.65],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "lockpick_sweep") ignSweepTicks++;
+  }
+  assert.ok(ignSweepTicks >= 95, `evade_police_sf in-cab (R) ignition MUST persist >=10s (timeoutSec:15.0, not 8.0s!), got ${ignSweepTicks}`);
+});
+
+test("Pit Stop 199 (#1356/#1361/#1373 v170-keyclone-rring — 4/4 `V4.0` / `V5.0` `modelVersion`, `obs.caps`, & `static_guards` Probe Parity): `detectV33EgoSpeed` activates cleanly on `V4.0`/`V5.0`/`obs.caps.egoSpeedV33` and `static_guards` exempts `V4.`/`V5.` telemetry probe tags with 0 K6 masks!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  for (const obsIn of [
+    makeObs({ modelVersion: "V4.0-CausalFlow-ActionChunk", egoSpeed: 0.0 }),
+    makeObs({ modelVersion: "V5.0-JEPA", egoSpeed: 0.0 }),
+    makeObs({ modelVersion: "custom", caps: { egoSpeedV33: true, actChunk4: true }, egoSpeed: 0.0 }),
+  ]) {
+    const res = C.detectV33EgoSpeed(obsIn, false);
+    assert.equal(res.isV33Active, true, `expected isV33Active=true for ${JSON.stringify(obsIn.modelVersion || obsIn.caps)}`);
+    assert.equal(res.isV40Active, true, `expected isV40Active=true for ${JSON.stringify(obsIn.modelVersion || obsIn.caps)}`);
+  }
+  // static_guards V4/V5 synthetic probe passthrough (0 K6 masked inputs!)
+  for (const probeTag of ["V4.0-CausalFlow|6|probe", "V5.0-JEPA|6|probe"]) {
+    const g = h.sandbox.checkStaticGuards(makeObs({ s1: "in_vehicle" }), { lx: 0.5, ly: 0.5, rx: 0.5, r2: 0.5, buttons: ["square"], tag: probeTag });
+    assert.equal(g.flags.lastMaskedInputs.length, 0, `${probeTag} probe must bypass K6 mask cleanly`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -456,6 +456,83 @@
       };
     }
 
+    // v170-keyclone-rring (#1369/#1372/#1373): Dedicated Key Cloning (`複製鑰匙` / `鑰匙複製器`) priority branch!
+    // Whenever `複製鑰匙` / `鑰匙複製器` is detected, ALWAYS use `△` (`triangle`) ONLY and HARD-VETO `□` (`steal_break_window`)!
+    function isKeyClonePromptNow(obsK) {
+      const C_kc = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_kc && typeof C_kc.detectKeyClonePromptOcr === "function" && C_kc.detectKeyClonePromptOcr(obsK));
+    }
+    let sawKeyClonePrompt = isKeyClonePromptNow(ctx.obs);
+    if (!globalShadow && sawKeyClonePrompt && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+      for (let kcTry = 0; kcTry < 2 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat"; kcTry++) {
+        let kcHold = 0;
+        const kcHoldCap = kcTry === 0 ? 2.4 : 1.6;
+        while (kcHold < kcHoldCap && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+          yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
+          const dtK = stepDt(ctx.obs);
+          kcHold += dtK;
+          const vKc1 = updateBoardCommercialGuard(ctx.obs, dtK);
+          if (vKc1) return vKc1;
+          updateSeatedDebounce(ctx.obs, dtK);
+        }
+        let kcSettle = 0;
+        while (kcSettle < 1.6 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+          if (matchTopdownHotwireSig(ctx) >= 0.60) break;
+          yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
+          const dtK2 = stepDt(ctx.obs);
+          kcSettle += dtK2;
+          const vKc2 = updateBoardCommercialGuard(ctx.obs, dtK2);
+          if (vKc2) return vKc2;
+          updateSeatedDebounce(ctx.obs, dtK2);
+        }
+        if (checkSeatedNow(ctx.obs) || matchTopdownHotwireSig(ctx) >= 0.60) break;
+        if (!isKeyClonePromptNow(ctx.obs)) break;
+      }
+      if (checkSeatedNow(ctx.obs)) {
+        return {
+          ok: true,
+          reason: "car_stolen",
+          keyCloneDetected: true,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+        };
+      }
+      // If `複製鑰匙` opened an in-cab `(R)` ignition ring, solve it cleanly without ever pressing `□`!
+      if (toggles.doorLockpickQTE && matchTopdownHotwireSig(ctx) >= 0.60) {
+        const kcIgnRes = yield* ctx.call("qte_lockpick", Object.assign(
+          { isIgnitionAttempt: true, waitRingTimeoutSec: 0.6, timeoutSec: o.breakWindowIgnitionTimeoutSec },
+          o.lockpick || {}
+        ));
+        if (kcIgnRes && kcIgnRes.ok) {
+          let settleKc = 0;
+          while (settleKc < 2.2 && !checkSeatedNow(ctx.obs) && ctx.obs.s1 !== "menu") {
+            yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
+            const dtKc = stepDt(ctx.obs);
+            settleKc += dtKc;
+            if (updateSeatedDebounce(ctx.obs, dtKc)) break;
+          }
+          return {
+            ok: true,
+            reason: "car_stolen",
+            keyCloneDetected: true,
+            hotwired: true,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+            lockpick: kcIgnRes,
+          };
+        }
+      }
+      return {
+        ok: false,
+        reason: "key_clone_triangle_only_no_smash",
+        keyCloneDetected: true,
+        hotwired: false,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+      };
+    }
+
     // Fast-path if already inside on top-down (R) hotwire screen!
     if (!checkSeatedNow(ctx.obs) && toggles.doorLockpickQTE && matchTopdownHotwireSig(ctx) >= 0.60) {
       const tdRes = yield* ctx.call("qte_lockpick", Object.assign(
@@ -534,6 +611,7 @@
         yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vHt1 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vHt1) return vHt1;
         updateSeatedDebounce(ctx.obs, dt);
@@ -546,6 +624,7 @@
         yield { buttons: [], stage: "door_prompt_triangle", tag: "steal_hold_tri_settle" };
         const dt = stepDt(ctx.obs);
         t += dt;
+        if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
         const vHt2 = updateBoardCommercialGuard(ctx.obs, dt);
         if (vHt2) return vHt2;
         updateSeatedDebounce(ctx.obs, dt);
@@ -828,6 +907,35 @@
         breakWindowHotwireSkippedEmptyAir: true,
         hotwired: false,
         hotwire: null,
+      };
+    }
+    // v170-keyclone-rring (#1369/#1372/#1373): Hard `□` break-window veto whenever `複製鑰匙` / `鑰匙複製器`
+    // was seen at any point during wake/hold/lockpick! Retry `△` (`pos:steal_key_clone_tri`) instead of smashing glass!
+    if (isKeyClonePromptNow(ctx.obs)) sawKeyClonePrompt = true;
+    if (!checkSeatedNow(ctx.obs) && sawKeyClonePrompt && (skipLockpickForBreakWindow || lockpickTimedOut)) {
+      let kcRetryHold = 0;
+      while (kcRetryHold < 2.0 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" };
+        const dtKr = stepDt(ctx.obs);
+        kcRetryHold += dtKr;
+        updateSeatedDebounce(ctx.obs, dtKr);
+      }
+      let kcRetrySettle = 0;
+      while (kcRetrySettle < 1.5 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_combat") {
+        yield { buttons: [], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_settle" };
+        const dtKs = stepDt(ctx.obs);
+        kcRetrySettle += dtKs;
+        updateSeatedDebounce(ctx.obs, dtKs);
+      }
+      return {
+        ok: checkSeatedNow(ctx.obs),
+        reason: checkSeatedNow(ctx.obs) ? "car_stolen" : "key_clone_triangle_only_no_smash",
+        keyCloneDetected: true,
+        lockpick: lockpickRes,
+        canceledLockpickUI: false,
+        brokeWindow: false,
+        breakWindowBypassed: false,
+        hotwired: Boolean(postLockpickHotwireRes && postLockpickHotwireRes.hotwired),
       };
     }
     if (!checkSeatedNow(ctx.obs) && (skipLockpickForBreakWindow || lockpickTimedOut)) {

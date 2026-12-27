@@ -150,8 +150,8 @@
     }
 
     const rawTag = safeAct.tag ? String(safeAct.tag) : "";
-    // Preserve synthetic V3 diagnostic telemetry probes (e.g. "V3.3-FlowWarp-PhysRisk|6|...")
-    if (rawTag.indexOf("|") >= 0 && rawTag.indexOf("V3.") === 0) {
+    // Preserve synthetic V3/V4/V5 diagnostic telemetry probes (e.g. "V3.3-FlowWarp-PhysRisk|6|...", "V4.0-...|6|...")
+    if (rawTag.indexOf("|") >= 0 && (rawTag.indexOf("V3.") === 0 || rawTag.indexOf("V4.") === 0 || rawTag.indexOf("V5.") === 0)) {
       return null;
     }
 

@@ -4719,6 +4719,7 @@
             : Math.min(Math.max(baseGetaway, 0), 4.0);
           const getawayR2 = Math.min(Math.max(Number(o.postStealGetawayR2) || 0.65, 0.2), 1.0);
           let gt = 0;
+          let getawayHighMmSec = 0;
           while (gt < getawayCap && ctx.obs.s1 !== "menu" && (ctx.obs.s1 === "in_vehicle" || hotwiredThisCycle || gt < 1.8)) {
             if (isSwimmingWithoutCar(ctx.obs, ctx)) {
               causalVehicleLatched = false;
@@ -4761,7 +4762,31 @@
               stage: "driving",
               tag: "pos:steal_getaway",
             };
-            gt += stepDt(ctx.obs);
+            const gdt = stepDt(ctx.obs);
+            gt += gdt;
+            // v170-pit198 (#1364 E198 c05 f=1679..1781 dark G-Wagon getaway `mm=10..20` with `s1=on_foot` flicker):
+            // Latch `__FSM_VEHICLE_EVER_MOVED__ = true` once `steal_getaway` sustains `minimapDiff >= 8.0` for `>= 1.0s`
+            // while seated (`s1 === "in_vehicle" || egoCarVisible || vehFrac >= 0.10`) so `opt_a` NEVER re-triggers hotwire!
+            const gObs = ctx.obs || {};
+            const gSeated = Boolean(
+              gObs.s1 === "in_vehicle" ||
+              (gObs.traffic && gObs.traffic.egoCarVisible === true) ||
+              (Number(gObs.vehFrac) || 0) >= 0.10
+            );
+            const gHasMm = gObs.minimapDiff !== undefined && gObs.minimapDiff !== null && Number.isFinite(Number(gObs.minimapDiff));
+            const gMm = gHasMm ? Number(gObs.minimapDiff) : 0;
+            const gMot = Number(gObs.motion) || 0;
+            const gRfd = (gObs.rawFrameDiff !== undefined && gObs.rawFrameDiff !== null && Number.isFinite(Number(gObs.rawFrameDiff)))
+              ? Number(gObs.rawFrameDiff)
+              : 0;
+            if (gSeated && gHasMm && gMm >= 8.0 && (gMot >= 4.0 || gRfd >= 2.0)) {
+              getawayHighMmSec += gdt;
+              if ((getawayHighMmSec + 1e-6) >= 0.65) {
+                globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+              }
+            } else if (!gSeated || (gHasMm && gMm < 4.0)) {
+              getawayHighMmSec = 0;
+            }
           }
         }
 
@@ -5143,10 +5168,21 @@
             const S_ov = globalThis.__FSM_SURVIVAL_SF__;
             const wantedAfterOv = Boolean(S_ov && typeof S_ov.isWantedNow === "function" && S_ov.isWantedNow(ctx.obs, ctx));
             if (!wantedAfterOv) {
-              let fWalk = 0;
-              while (fWalk < 2.2 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+              // v170-pit198 (#1364 E198 c03 f=1142 & c04 f=172 wedged-car re-steal loop cure!):
+              // Wait up to 1.5s for door-exit animation (`s1 === "in_vehicle"`) to finish BEFORE counting walkaway time,
+              // then pivot cleanly away (`rx: 0.65` for `0.65s`) and sprint away (`buttons: ["cross"]`, `ly: -1.0`) for
+              // `>= 4.5s` on foot so Jason leaves the wedged car far behind instead of immediately re-stealing it!
+              let fExit = 0;
+              while (fExit < 1.5 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
                 cycleYielded = true;
-                yield { lx: 0.35, ly: -0.95, rx: 0.18, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
+                fExit += stepDt(ctx.obs);
+              }
+              let fWalk = 0;
+              while (fWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
+                cycleYielded = true;
+                const rxPivotAb = fWalk < 0.85 ? 0.44 : 0.18;
+                yield { lx: 0.45, ly: -1.0, rx: rxPivotAb, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
                 fWalk += stepDt(ctx.obs);
               }
             }

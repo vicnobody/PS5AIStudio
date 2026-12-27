@@ -340,6 +340,13 @@
     if (!ctx || !ctx.cv || typeof ctx.cv.match !== "function") return 0.0;
     const s1 = String((obs && (obs.s1 || obs.s1State)) || "");
     if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || s1 === "in_vehicle") return 0.0;
+    // v170-pit198 (#1364 E198 c06 f=569..1226 Pause Menu fade false swim on dry G-Wagon):
+    // Pause Menu bottom-right buttons (`攝影工坊 ⊗ 選擇 ✕ 返回 ◯`) can match `SWIM_DIVE_R1_PROMPT_SIG >= 0.72` while
+    // `s1` flickers `in_water`/`on_foot` during fade-out. Veto whenever Pause/Map OCR is explicitly visible!
+    const C_swCv = globalThis.__FSM_DRIVING_CORE__;
+    if (C_swCv && typeof C_swCv.detectPauseOrMapMenuOcr === "function" && C_swCv.detectPauseOrMapMenuOcr(obs)) {
+      return 0.0;
+    }
     // Epoch 39 Mid-Run Hotfix #1 + Pit Stop 44 (#657 c04_20s.jpg `換座位 ✛` false-match):
     // Bottom-right prompts (`返回 ○` & `換座位 ✛` passenger seat under tree, empirical `swim_day=0.6004` vs genuine
     // `潛水 R1` `0.7879..0.8409`) occupy the exact bottom-right ROI! When `s1 !== "in_water"`:
@@ -523,8 +530,11 @@
       }
     }
     const s1 = String(obs.s1 || obs.s1State || "");
-    if (s1 === "menu" || s1 === "map") {
+    const C_iw = globalThis.__FSM_DRIVING_CORE__;
+    const pauseOrMapOcrNow = Boolean(C_iw && typeof C_iw.detectPauseOrMapMenuOcr === "function" && C_iw.detectPauseOrMapMenuOcr(obs));
+    if (s1 === "menu" || s1 === "map" || s1 === "loading" || s1 === "cutscene" || pauseOrMapOcrNow) {
       waterFracHoldSec = 0;
+      rawInWaterHoldSec = 0;
       return false;
     }
     // Pit Stop 104 (#913 E104 c06-c07) + v152-pit179 (#1221/#1222 E179 c06/c08 nighttime river `s1="in_vehicle"`):
@@ -1264,7 +1274,7 @@
             allowBlindIgnitionSweep: true,
             falseRingAbortSec: 0,
             waitRingTimeoutSec: 0.3,
-            timeoutSec: 8.0,
+            timeoutSec: 15.0,
           });
           elapsed += (ignRes && Number(ignRes.elapsed)) ? Number(ignRes.elapsed) : dt;
           evadeIgnitionCooldownSec = 6.0;
@@ -2127,19 +2137,44 @@
           hcEv.moveResetSec = Math.max(0, hcEv.moveResetSec - dt * 0.25);
         }
 
-        // v140-pit165 (#1138 E165 c06 f=2367..2491 `in_combat` police cruiser block `r2=0, l2=0` paralysis cure!):
-        // When Stage-5 ACC / obstacle clamp zeroes forward throttle (`r2 < 0.25 && l2 < 0.20`) while stopped/crawling
-        // (`mmEv < 1.5`, or `motion < 2.2` when `mmEv` omitted), NEVER sit idle for 3.2s letting cops pull Jason out!
+        // v140-pit165 (#1138 E165 c06 f=2367..2491 `in_combat` police cruiser block `r2=0, l2=0` paralysis cure!)
+        // + v170-pit198 (#1364 E198 c07 f=1110..1245 3★ flashing minimap + Stage-5 brake hold dead-stop cure!):
+        // When Stage-5 ACC / obstacle clamp zeroes forward throttle (`r2 < 0.25`) while dead-stopped:
+        //   1) Classical zero-pedal pin (`l2 < 0.20 && mmEv < 1.5`), OR
+        //   2) Dead-stop optical-flow pin (`flowEv < 0.018 && (motion < 4.5 || rawFrameDiff < 1.5) && mmEv < 5.5`),
+        //      EVEN WHILE 3★ minimap flashes (`mm=2.2..4.3`) and Stage-5 pulses brake (`l2=0.35..0.76`)!
         // Accumulate `evadeZeroPedalPinSec` and fire crisp `l2=0.95` `pos:evade_police_rev` at `>= 0.65s`!
+        const hasRfdEv = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+        const rfdEv = hasRfdEv ? Number(obs.rawFrameDiff) : 99.0;
+        const frontBlockedForZeroPinEv = Boolean(
+          uC < 0.48 ||
+          (Number(obs.pillarCenterProx) || 0) >= 0.55 ||
+          l2 >= 0.20 ||
+          r2 < 0.25
+        );
+        const deadStopKinEv = Boolean(
+          frontBlockedForZeroPinEv &&
+          hasFlowEv &&
+          flowEv < 0.018 &&
+          (motion < 4.5 || (hasRfdEv && rfdEv < 1.5)) &&
+          (!hasMmEv || mmEv < 5.5)
+        );
         const zeroPedalPinCondEv = Boolean(
-          r2 < 0.25 &&
-          l2 < 0.20 &&
           reverseCooldownSec <= 0 &&
-          ((hasMmEv && mmEv < 1.5) || (!hasMmEv && motion < 2.2))
+          (
+            (r2 < 0.25 && l2 < 0.20 && ((hasMmEv && mmEv < 1.5) || (!hasMmEv && motion < 2.2))) ||
+            deadStopKinEv
+          )
         );
         if (zeroPedalPinCondEv) {
           evadeZeroPedalPinSec += dt;
-        } else if ((hasMmEv && mmEv >= 2.5) || r2 >= 0.35 || reverseCooldownSec > 0) {
+        } else if (
+          reverseCooldownSec > 0 ||
+          (hasMmEv && mmEv >= 5.5) ||
+          (hasFlowEv && flowEv >= 0.022 && (!hasMmEv || mmEv >= 2.5)) ||
+          (!hasFlowEv && hasMmEv && mmEv >= 2.5) ||
+          (!frontBlockedForZeroPinEv && r2 >= 0.35)
+        ) {
           evadeZeroPedalPinSec = 0;
         }
         const zeroPedalPinTrigEv = (evadeZeroPedalPinSec + 1e-6) >= 0.65;

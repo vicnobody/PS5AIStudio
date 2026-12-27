@@ -141,11 +141,19 @@
           const hasEgo = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
           const spd = hasEgo ? Number(obs.egoSpeed) : 0.0;
           const everPos = everPositiveEgoSpeed || (hasEgo && spd > 0.0);
+          const verStr = String(obs.modelVersion || "");
+          const isV33Plus = Boolean(
+            (obs.caps && obs.caps.egoSpeedV33 === true) ||
+            verStr.indexOf("V3.3") >= 0 ||
+            verStr.indexOf("V4.") >= 0 || verStr.indexOf("V4-") >= 0 ||
+            verStr.indexOf("V5.") >= 0 || verStr.indexOf("V5-") >= 0
+          );
           return {
             hasEgoField: hasEgo,
             egoSpeed: spd,
             everPositiveEgoSpeed: everPos,
-            isV33Active: Boolean(hasEgo && (String(obs.modelVersion || "").indexOf("V3.3") >= 0 || everPos)),
+            isV33Active: Boolean(hasEgo && (isV33Plus || everPos)),
+            isV40Active: Boolean(verStr.indexOf("V4.") >= 0 || verStr.indexOf("V4-") >= 0 || verStr.indexOf("V5.") >= 0 || verStr.indexOf("V5-") >= 0 || (obs.caps && obs.caps.actChunk4 === true)),
           };
         })();
       everPositiveEgoSpeed = egoInfo.everPositiveEgoSpeed;
