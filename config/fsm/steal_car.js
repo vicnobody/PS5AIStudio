@@ -175,6 +175,9 @@
       if (ctx.obs && ctx.obs.s1 === "menu") {
         return { ok: false, reason: "aborted_in_menu", hotwired: false, elapsed: elapsed };
       }
+      if (ctx.obs && ctx.obs.s1 === "in_combat") {
+        return { ok: false, reason: "aborted_in_combat", inCombat: true, hotwired: false, elapsed: elapsed };
+      }
       const dt = stepDt(ctx.obs);
       if (ignoreStaleEngineRunning) {
         const hasFlowHw = Boolean(
@@ -290,8 +293,18 @@
     if (ctx.obs && ctx.obs.s1 === "menu") {
       return { ok: false, reason: "aborted_in_menu", bypassed: false, elapsed: 0 };
     }
-    // Pit Stop 120 (#978 v113-pit120 E120 c04): NEVER stand still in `steal_hold_tri` / `lockpick` while under melee attack (`in_combat`)!
-    if (!globalShadow && ctx.obs && ctx.obs.s1 === "in_combat") {
+    // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216 E178 c06):
+    // NEVER stand still in `steal_hold_tri` / `lockpick` / `steal_post_lockpick_board` while under melee attack (`in_combat` or `警告 本地人`)!
+    function isStealCombatNow(obsC) {
+      if (!obsC || typeof obsC !== "object") return false;
+      if (obsC.s1 === "in_combat") return true;
+      if (obsC.s1 === "on_foot") {
+        const C_sc = globalThis.__FSM_DRIVING_CORE__;
+        if (C_sc && typeof C_sc.detectHostileNpcCombatOcr === "function" && C_sc.detectHostileNpcCombatOcr(obsC)) return true;
+      }
+      return false;
+    }
+    if (!globalShadow && isStealCombatNow(ctx.obs)) {
       return { ok: false, reason: "aborted_in_combat", inCombat: true, bypassed: false, elapsed: 0 };
     }
     if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) {
@@ -588,6 +601,17 @@
           o.lockpick || {}
         );
         lockpickRes = yield* ctx.call("qte_lockpick", lockpickCfg);
+        if (lockpickRes && (lockpickRes.inCombat || lockpickRes.reason === "aborted_in_combat")) {
+          return {
+            ok: false,
+            reason: "aborted_in_combat",
+            inCombat: true,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+            lockpick: lockpickRes,
+          };
+        }
         if (lockpickRes && (lockpickRes.unsellableCommercialVetoed || lockpickRes.ownRedSuvVetoed)) {
           // v144-pit170: Dismiss door lockpick UI cleanly (`circle`) and immediately abort BEFORE breaking window!
           let cLp = 0;
@@ -656,9 +680,20 @@
     if (lockpickConfirmedPeak && !ctx.obs.engineRunning && toggles.hotwireK3) {
       let bt = 0;
       const boardCap = Math.max(0, Number(o.postLockpickBoardSec) || 0);
-      while (bt < boardCap && !ctx.obs.engineRunning && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu") {
+      while (bt < boardCap && !ctx.obs.engineRunning && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs)) {
         yield { buttons: [], stage: "qte_mash_circle", tag: "steal_post_lockpick_board" };
         bt += safeDt(ctx.obs);
+      }
+      if (isStealCombatNow(ctx.obs)) {
+        return {
+          ok: false,
+          reason: "aborted_in_combat",
+          inCombat: true,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+          lockpick: lockpickRes,
+        };
       }
       const alreadyDriving = ctx.obs.s1 === "in_vehicle" && (Number(ctx.obs.motion) || 0) >= 1.2;
       if (!ctx.obs.engineRunning && !alreadyDriving && ctx.obs.s1 !== "menu") {
@@ -667,6 +702,18 @@
           hotwireSec: o.postLockpickHotwireSec,
           stopOnInVehicle: ctx.obs.s1 !== "in_vehicle",
         });
+        if (postLockpickHotwireRes && (postLockpickHotwireRes.inCombat || postLockpickHotwireRes.reason === "aborted_in_combat")) {
+          return {
+            ok: false,
+            reason: "aborted_in_combat",
+            inCombat: true,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+            lockpick: lockpickRes,
+            hotwire: postLockpickHotwireRes,
+          };
+        }
       }
     }
 
@@ -752,10 +799,10 @@
       const accRyPreBreak = (lockpickRes && !lockpickRes.relevelDone && Number.isFinite(Number(lockpickRes.totalAccRy)))
         ? Number(lockpickRes.totalAccRy)
         : 0;
-      if (accRyPreBreak > 0.14 && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
-        const undoSecPre = Math.min(1.20, Math.max(0.20, (accRyPreBreak * 0.90) / 0.48));
+      if (accRyPreBreak > 0.14 && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat") {
+        const undoSecPre = Math.min(4.50, Math.max(0.20, (accRyPreBreak * 0.92) / 0.48));
         let rlPre = 0;
-        while (rlPre < undoSecPre && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+        while (rlPre < undoSecPre && ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_combat") {
           yield { lx: 0, ly: 0, rx: 0, ry: -0.48, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
           rlPre += stepDt(ctx.obs);
         }

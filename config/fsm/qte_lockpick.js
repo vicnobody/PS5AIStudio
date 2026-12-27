@@ -365,6 +365,48 @@
     let lpExtremeBoxSec = 0;
     let lpOwnOrHeavySec = 0;
     let lpTallHintSec = 0;
+    let totalAccRy = 0;
+
+    function isLockpickCombatAbortNow(obsC) {
+      if (!obsC || typeof obsC !== "object") return false;
+      if (obsC.s1 === "in_combat") return true;
+      if (obsC.s1 === "on_foot") {
+        const C_cb = globalThis.__FSM_DRIVING_CORE__;
+        if (C_cb && typeof C_cb.detectHostileNpcCombatOcr === "function" && C_cb.detectHostileNpcCombatOcr(obsC)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // v151-pit178 (#1216/#1217 E178 c01 90° top-down pitch conservation law):
+    // Shared proportional horizon unwind invoked on EVERY non-seated, non-combat `qte_lockpick` exit
+    // (`false_ring_camera_spun`, `lockpick_timeout`, commercial/own-SUV veto, 8-sector timeout) so a
+    // `+2.4 ry·s` spin NEVER leaks across retries! Cap raised `3.00s -> 4.50s` (`-2.16 ry·s` at `ry=-0.48`).
+    function* unwindLockpickPitchIfNeeded(minAccRy) {
+      const thRy = minAccRy !== undefined ? Number(minAccRy) : 0.14;
+      if (
+        !ctx.obs ||
+        ctx.obs.s1 === "in_vehicle" ||
+        ctx.obs.s1 === "menu" ||
+        ctx.obs.s1 === "map" ||
+        ctx.obs.s1 === "in_combat" ||
+        totalAccRy <= thRy
+      ) {
+        return false;
+      }
+      const undoRy = -0.48;
+      const undoSec = Math.min(4.50, Math.max(0.20, (totalAccRy * 0.92) / Math.abs(undoRy)));
+      let rl = 0;
+      while (rl < undoSec) {
+        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_vehicle" || ctx.obs.s1 === "in_combat")) break;
+        yield { rx: 0, ry: undoRy, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+        const rdt = stepDt(ctx.obs);
+        rl += rdt;
+        elapsed += rdt;
+      }
+      return true;
+    }
     function checkDoorCommercialOrOwnVeto(obsV, dtV) {
       if (isIgnitionContext || !obsV) return null;
       const trV = (obsV.traffic && typeof obsV.traffic === "object") ? obsV.traffic : null;
@@ -415,6 +457,7 @@
     }
     while (elapsed < effectiveWaitCap) {
       if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+      if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, elapsed };
       const lp = getLiveLockpickParams(o);
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (checkUnlockedInVehicle(ctx.obs, safeDt(ctx.obs))) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
@@ -464,10 +507,12 @@
         let sRingGone = 0;
         while (sHold < sectorHoldSec && elapsed < o.timeoutSec) {
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+          if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
           const lpSec = getLiveLockpickParams(o);
           if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
           yield { rx: secRx, ry: secRy, stage: "qte_lockpick", tag: "lockpick_hold_peak" };
           const hdt = stepDt(ctx.obs);
+          totalAccRy += secRy * hdt;
           sHold += hdt;
           elapsed += hdt;
           heldPeakOnce = true;
@@ -487,10 +532,10 @@
           }
         }
       }
-      return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, elapsed };
+      const relevelSec = yield* unwindLockpickPitchIfNeeded();
+      return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, relevelDone: relevelSec, elapsed };
     }
 
-    let totalAccRy = 0;
     for (let round = 1; round <= o.maxRounds && elapsed < o.timeoutSec; round++) {
       // 1) & 2) 截圖特徵比對：確認畫面中央鎖環仍在（遺失後需連續 confirmFrames 幀重新確認）
       let lpRound = getLiveLockpickParams(o);
@@ -500,6 +545,7 @@
         let streak = 0;
         while (waitSec < 1.5 && elapsed < o.timeoutSec) {
           if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+          if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
           lpRound = getLiveLockpickParams(o);
           rState = readRingState(lpRound);
           if (rState.present) {
@@ -534,6 +580,7 @@
       const spinAbortSec = Number(o.falseRingAbortSec);
       while (elapsed < o.timeoutSec) {
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+        if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
         const lp = getLiveLockpickParams(o);
         const spinMotionTh = lp.spinGuardMotion;
         const curRingState = readRingState(lp);
@@ -552,11 +599,13 @@
           const holdRx = Math.cos(holdAngle);
           const holdRy = Math.sin(holdAngle);
           let hold = 0;
+          let holdSpinSec = 0;
           let ringGoneSec = 0;
           let coolOffSec = 0;
           let redClearedSec = 0;
           while (elapsed < o.timeoutSec) {
             if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
+            if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
             const lpHold = getLiveLockpickParams(o);
             const liveHoldSec = lpHold.holdSec;
             const liveMinIgnHold = Math.min(minIgnHold, liveHoldSec);
@@ -567,6 +616,25 @@
             totalAccRy += holdRy * hdt;
             hold += hdt;
             elapsed += hdt;
+            // v151-pit178 (#1216/#1217 E178 c01 food-truck decal & c06 red-suit NPC fistfight):
+            // A real on-foot door lockpick locks the 3D camera (`avgMot=2.56, maxMot=8.31`). When false red
+            // saturation spins the free 3D camera (`motion >= 14.0` continuously for `>= 0.45s` while on foot),
+            // immediately abort `lockpick_hold_peak` AND unwind `totalAccRy` back to level horizon!
+            const holdSpinThresh = Math.max(lpHold.spinGuardMotion || 6.5, 14.0);
+            if (
+              !isIgnitionContext &&
+              spinAbortSec > 0 &&
+              ctx.obs && ctx.obs.s1 !== "in_vehicle" &&
+              (Number(ctx.obs.motion) || 0) >= holdSpinThresh
+            ) {
+              holdSpinSec += hdt;
+              if ((holdSpinSec + 1e-6) >= 0.45) {
+                const relevelHold = yield* unwindLockpickPitchIfNeeded(0.35);
+                return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: false, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelHold, elapsed };
+              }
+            } else {
+              holdSpinSec = 0;
+            }
             // 5) 確認解鎖了嗎？
             if (checkUnlockedInVehicle(ctx.obs, hdt)) {
               return { ok: true, reason: "unlocked", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
@@ -623,7 +691,8 @@
         ) {
           camSpinSec += sdt;
           if (camSpinSec >= spinAbortSec) {
-            return { ok: false, reason: "false_ring_camera_spun", accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, elapsed };
+            const relevelSpin = yield* unwindLockpickPitchIfNeeded(0.35);
+            return { ok: false, reason: "false_ring_camera_spun", accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
           }
         } else {
           camSpinSec = 0;
@@ -642,7 +711,10 @@
         yield { rx: curRx, ry: curRy, stage: "qte_lockpick", tag: isFine ? "lockpick_fine" : "lockpick_sweep" };
         elapsed += sdt;
         const vetoSw = checkDoorCommercialOrOwnVeto(ctx.obs, sdt);
-        if (vetoSw) return vetoSw;
+        if (vetoSw) {
+          const relevelVeto = yield* unwindLockpickPitchIfNeeded();
+          return Object.assign({}, vetoSw, { totalAccRy: totalAccRy, relevelDone: relevelVeto });
+        }
 
         if (checkUnlockedInVehicle(ctx.obs, sdt)) {
           return { ok: true, reason: "unlocked", round, heldPeakOnce: heldPeakOnce, angleDeg: (angle * 180 / Math.PI) % 360, sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
@@ -650,25 +722,7 @@
       }
     }
 
-    // Pit Stop 34 (#603 Fix A) + v146-pit173 (#1187 E173 c02 90° top-down asphalt pitch conservation law!):
-    // Previously `totalAccRy` ignored `lockpick_hold_peak` AND capped undo to a fixed `0.20s * -0.30 = -0.06 ry·s`
-    // while each failed empty-air lockpick added `+0.8..+1.5 ry·s` downward pitch -> camera ratcheted 90° straight
-    // down at the pavement! Proportionally undo `90%` of exact `totalAccRy` (strictly bounded `ry=-0.48`, `0.20..1.40s`)
-    // so the camera returns to level horizon without EVER over-pitching up into ceiling vents!
-    let relevelDone = false;
-    if (ctx.obs && ctx.obs.s1 !== "in_vehicle" && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && totalAccRy > 0.14) {
-      relevelDone = true;
-      const undoRy = -0.48;
-      const undoSec = Math.min(3.00, Math.max(0.20, (totalAccRy * 0.90) / Math.abs(undoRy)));
-      let rl = 0;
-      while (rl < undoSec) {
-        if (ctx.obs && (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_vehicle")) break;
-        yield { rx: 0, ry: undoRy, stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
-        const rdt = stepDt(ctx.obs);
-        rl += rdt;
-        elapsed += rdt;
-      }
-    }
+    const relevelDone = yield* unwindLockpickPitchIfNeeded();
     return { ok: false, reason: "lockpick_timeout", heldPeakOnce: heldPeakOnce, totalAccRy: totalAccRy, relevelDone: relevelDone, elapsed };
   }
 

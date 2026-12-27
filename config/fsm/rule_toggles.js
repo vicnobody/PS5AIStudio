@@ -2765,6 +2765,46 @@
     );
   }
 
+  // v151-pit178 (#1216/#1217 E178 c06 f=1030..1154 + 53-clip sweep: 4/4 TP, 0/49 FP!):
+  // Detects GTA VI's top-left hostile civilian/gang combat alert (`警告 本地人`, `激怒 本地人`, `挑釁 遊客`)
+  // while strictly excluding Pause Menu, Map, and Pay 'n' Spray Shop UI!
+  function detectHostileNpcCombatOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    const shopCheck = detectPayNSprayShopOcr(obs);
+    if (
+      (shopCheck && (shopCheck.shopOpen || shopCheck.strongShopMenu || shopCheck.pauseOrSettingsUi || shopCheck.sellConfirmModal)) ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("繼續遊戲") >= 0 ||
+      compact.indexOf("控制模式") >= 0 ||
+      compact.indexOf("攝影工坊") >= 0
+    ) {
+      return false;
+    }
+    const hasAlertVerb = (
+      compact.indexOf("警告") >= 0 ||
+      compact.indexOf("激怒") >= 0 ||
+      compact.indexOf("挑釁") >= 0
+    );
+    const hasHostileNpcRole = (
+      compact.indexOf("本地人") >= 0 ||
+      compact.indexOf("遊客") >= 0 ||
+      compact.indexOf("居民") >= 0 ||
+      compact.indexOf("幫派") >= 0
+    );
+    return Boolean(hasAlertVerb && hasHostileNpcRole);
+  }
+
   // v140-pit165 (#1138 E165 c06 f=0..367 `EON`/`EONT`/`EONU`/`EONO` autonomous self-driving EV trap!):
   // Detect standalone uppercase `EON` EV telemetry/brand OCR while strictly excluding Pause/Map/Shop menus
   // and normal lowercase English words (`neon`, `leon`, `peon`). Paired with unresponsive/locked vehicle motion
@@ -3649,6 +3689,7 @@
     detectDamagedEngineOcr: detectDamagedEngineOcr,
     detectDestroyedEngineOcr: detectDestroyedEngineOcr,
     detectAntiTheftTrapCarOcr: detectAntiTheftTrapCarOcr,
+    detectHostileNpcCombatOcr: detectHostileNpcCombatOcr,
     detectEonAutonomousEvOcr: detectEonAutonomousEvOcr,
     detectBicycleOcr: detectBicycleOcr,
     isFalseMenuInLiveDriving: isFalseMenuInLiveDriving,

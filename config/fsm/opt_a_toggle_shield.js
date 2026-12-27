@@ -550,6 +550,8 @@
       ? Math.max(0, Number(c.postStealWindowSec))
       : (c.recentlyStolen ? 35.0 : 0.0);
     let yankedInCombatSec = 0;
+    let npcDragoutSec = 0;
+    let everSawEgoCarVisible = false;
     // Pit Stop 122 (#985 v115-pit122 E122 c03/c05 Passenger Seat `換座位 ⇨` Auto-Slide to Driver Seat!):
     let hasMovedSinceEntry = Boolean(c.vehicleConfirmedDriven || c.hasMovedSinceEntry);
     let movedSinceEntrySec = 0;
@@ -1554,13 +1556,21 @@
         postStealGuardLeftSec = Math.max(0, postStealGuardLeftSec - dt);
       }
       if (exitOnStateChange) {
-        // Pit Stop 120 (#978 v113-pit120): If angry owner yanked Jason out of the car into `s1 === "in_combat"`
-        // (`!is_in_vehicle`, `!gpsActiveNow`, `egoCarVisible !== true`), exit driving rapidly (`>= 0.45s`) so
-        // `steal_and_sell_car` immediately runs `8s` `pos:combat_escape_sprint` instead of standing still!
+        // Pit Stop 120 (#978 v113-pit120) + v151-pit178 (#1216/#1217 E178 c06 0.13mi NPC carjack drag-out!):
+        // Exit driving rapidly into `state_changed:in_combat` (`pos:combat_escape_sprint`) when:
+        // (a) `s1 === "in_combat"` OR on-foot hostile NPC OCR (`警告 本地人`/`激怒 本地人`/`挑釁 遊客`) for `>= 0.45s`, OR
+        // (b) Stage-5.3 abrupt drag-out ejection: after driving with live GPS + egoCarVisible (`everInVehicle && everSawGps
+        //     && everSawEgoCarVisible`), `s1 === "on_foot"` AND `gps < 0.15` AND `!egoCarVisible` AND `cov < 0.25` persists
+        //     `>= 1.35s` outside Pay 'n' Spray courtyards! (0% FP on dark overpasses where GPS stays active!)
         const s1ActiveArrC = Array.isArray(obs.s1ActiveStates) ? obs.s1ActiveStates : [];
         const stillMarkedInVehC = s1ActiveArrC.indexOf("is_in_vehicle") >= 0;
         const egoVisCombat = Boolean(obs.traffic && obs.traffic.egoCarVisible === true);
-        if (obs.s1 === "in_combat" && !stillMarkedInVehC && !gpsActiveNow && !egoVisCombat) {
+        if (egoVisCombat) everSawEgoCarVisible = true;
+        const egoCovCombat = (obs.traffic && Number.isFinite(Number(obs.traffic.egoCarCoverage)))
+          ? Number(obs.traffic.egoCarCoverage) : 1.0;
+        const hostileNpcOcrNow = Boolean(C && typeof C.detectHostileNpcCombatOcr === "function" && C.detectHostileNpcCombatOcr(obs));
+        const inCombatOrHostileNow = Boolean(obs.s1 === "in_combat" || (obs.s1 === "on_foot" && hostileNpcOcrNow));
+        if (inCombatOrHostileNow && !stillMarkedInVehC && !gpsActiveNow && !egoVisCombat) {
           yankedInCombatSec += dt;
           if ((yankedInCombatSec + 1e-6) >= 0.45) {
             causalVehicleLatched = false;
@@ -1570,6 +1580,7 @@
               reason: "state_changed:in_combat",
               s1: "in_combat",
               yankedIntoCombat: true,
+              npcDragoutDetected: true,
               needsHotwire: false,
               causalVehicleLatched: false,
               vehicleConfirmedDriven: false,
@@ -1579,6 +1590,47 @@
           }
         } else {
           yankedInCombatSec = 0;
+        }
+        const nearPayNSprayDragGuard = Boolean(
+          sinceDestInMinimapSec <= 18.0 ||
+          (obs.route && typeof obs.route === "object" && obs.route.destInMinimap === true && Number(obs.route.destDistNorm) <= 0.65)
+        );
+        const abruptNpcDragoutNow = Boolean(
+          everInVehicle &&
+          everSawGps &&
+          everSawEgoCarVisible &&
+          obs.traffic && typeof obs.traffic === "object" &&
+          obs.s1 === "on_foot" &&
+          !stillMarkedInVehC &&
+          !gpsActiveNow &&
+          (Number(obs.minimapGpsConf) || 0) < 0.15 &&
+          !egoVisCombat &&
+          egoCovCombat < 0.25 &&
+          !nearPayNSprayDragGuard &&
+          wreckedFrozenSec < 2.5
+        );
+        if (abruptNpcDragoutNow) {
+          npcDragoutSec += dt;
+          if ((npcDragoutSec + 1e-6) >= 1.35) {
+            causalVehicleLatched = false;
+            vehicleConfirmedDriven = false;
+            return {
+              ok: true,
+              reason: "state_changed:in_combat",
+              s1: "in_combat",
+              yankedIntoCombat: true,
+              npcDragoutDetected: true,
+              needsHotwire: false,
+              causalVehicleLatched: false,
+              vehicleConfirmedDriven: false,
+              interventions: interventions,
+              elapsed: elapsed,
+            };
+          }
+        } else if (obs.s1 === "in_vehicle" || gpsActiveNow || (egoVisCombat && egoCovCombat >= 0.35)) {
+          npcDragoutSec = 0;
+        } else if (npcDragoutSec > 0) {
+          npcDragoutSec = Math.max(0, npcDragoutSec - dt * 0.5);
         }
 
         // v108-addendum (#945 + Stage-5.6.4b `obs.route.destOnCooldown`): If targeted `[spray]` icon shows the `🕒` cooldown clock

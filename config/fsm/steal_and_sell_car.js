@@ -2352,11 +2352,18 @@
     let postStealWindowLeftSec = 0;
 
     function isOnFootCombatAttack(obs) {
-      if (!obs || obs.s1 !== "in_combat") return false;
+      if (!obs) return false;
       const activeArr = Array.isArray(obs.s1ActiveStates) ? obs.s1ActiveStates : [];
       if (activeArr.indexOf("is_in_vehicle") >= 0) return false;
       if (isAlreadyInVehicle(obs) || causalVehicleLatched) return false;
-      return true;
+      if (obs.s1 === "in_combat") return true;
+      if (obs.s1 === "on_foot") {
+        const C_cb = globalThis.__FSM_DRIVING_CORE__;
+        if (C_cb && typeof C_cb.detectHostileNpcCombatOcr === "function" && C_cb.detectHostileNpcCombatOcr(obs)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     function* runCombatEscapeSprint() {
@@ -4809,7 +4816,12 @@
             summary.alreadyInVehicle = false;
             summary.stolen = false;
             clearStolenSedanConfirmation();
-            if (driveRes.reason === "state_changed:in_combat" || (ctx.obs && ctx.obs.s1 === "in_combat")) {
+            if (
+              driveRes.reason === "state_changed:in_combat" ||
+              driveRes.npcDragoutDetected ||
+              driveRes.yankedIntoCombat ||
+              (ctx.obs && ctx.obs.s1 === "in_combat")
+            ) {
               combatVetoLeftSec = 8.0;
               yield* runCombatEscapeSprint();
             }

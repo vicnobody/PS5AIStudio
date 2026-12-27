@@ -19176,6 +19176,178 @@ test("Pit Stop 177 (#1209/#1210 v150-pit177 — 4/4 `steal_car` Stale Glass `qte
   assert.ok(resB && resB.airStealVetoed === true && resB.brokeWindow === false, `expected airStealVetoed after lockpick timeout, got ${JSON.stringify(resB)}`);
 });
 
+test("Pit Stop 178 (#1216/#1217 v151-pit178 — 1/4 In-Hold Camera-Spin Abort + Full Proportional Horizon Unwind on `false_ring_camera_spun` on E178 c01): (a) bright mural falsely holding `lockpick_hold_peak` while free 3D camera spins (`motion=24`) aborts in `<=0.6s` (vs 3.5s!) AND unwinds `totalAccRy` (`relevelDone: true`, `0` K6 masks), (b) sweep-exit `false_ring_camera_spun` after `+2.0 ry·s` unwinds full 92% (`<=4.5s` cap) with zero residual leak, (c) real calm door lockpick (`motion=2.5`) holds full peak without aborting!", () => {
+  // (a) False red mural spinning free 3D camera during `lockpick_hold_peak` (`motion=24`) -> aborts in <=0.6s + unwinds!
+  const hSpin = createHost({ matcher: () => 0.90 });
+  hSpin.start("qte_lockpick", { waitRingTimeoutSec: 2.0, timeoutSec: 12.0, holdSec: 3.5 });
+  let holdTicks = 0, relevelTicks = 0, resSpin = null;
+  for (let i = 0; i < 80; i++) {
+    // Advance angle past 0° first (first 2 ticks ring present without red peak? Actually matcher=0.90 fires at angle=0 so give 3 fine ticks first!)
+    const r = hSpin.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 24.0,
+    }));
+    if (r.done) { resSpin = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "lockpick_hold_peak") holdTicks++;
+    if (r.action.tag === "pos:lockpick_relevel_horizon") relevelTicks++;
+  }
+  assert.ok(holdTicks >= 4 && holdTicks <= 7, `spinning lockpick_hold_peak MUST abort in ~0.5s (not 35 ticks!), got holdTicks=${holdTicks}`);
+  assert.ok(resSpin && resSpin.reason === "false_ring_camera_spun" && resSpin.heldPeakOnce === false, `must return false_ring_camera_spun, got ${JSON.stringify(resSpin)}`);
+
+  // (b) Sweep + hold accumulates `+1.8 ry·s` then exits via `false_ring_camera_spun` -> unwinds `relevelDone: true`!
+  let phaseB = 0;
+  const hLeak = createHost({
+    matcher: (_roi, sig) => {
+      if (sig && sig.id === "lockpick_hot_red_v1") return phaseB === 1 ? 0.92 : 0.10;
+      return 0.72; // present (>= 0.66 weakScore) without locking via doorScore (< 0.80 lockScore)
+    },
+  });
+  hLeak.start("qte_lockpick", { waitRingTimeoutSec: 2.0, timeoutSec: 14.0, holdSec: 1.8, maxHotHoldSec: 1.8 });
+  let netRyS = 0, relTicksB = 0, resLeak = null;
+  for (let i = 0; i < 160; i++) {
+    // First 8 ticks: sweep down (`motion=2.0`, angle reaches ~80° so ry~+0.98)
+    // Next 18 ticks (i=8..25): hold peak at ry~+0.98 with calm motion (`+1.75 ry·s` accumulated!)
+    // After i=26: camera spins (`motion=22.0`) -> triggers `false_ring_camera_spun`!
+    phaseB = (i >= 8 && i < 26) ? 1 : 0;
+    const motB = i >= 26 ? 22.0 : 2.0;
+    const r = hLeak.tick(makeObs({ dt: 0.10, s1: "on_foot", engineRunning: false, motion: motB }));
+    if (r.done) { resLeak = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    netRyS += (Number(r.action.ry) || 0) * 0.10;
+    if (r.action.tag === "pos:lockpick_relevel_horizon") relTicksB++;
+  }
+  assert.ok(resLeak && resLeak.reason === "false_ring_camera_spun" && resLeak.relevelDone === true, `false_ring_camera_spun MUST unwind itself with relevelDone=true, got ${JSON.stringify(resLeak)}`);
+  assert.ok(relTicksB >= 30, `must unwind >3.0s for +1.8 ry·s (exceeding old 1.2s cap!), got relTicksB=${relTicksB}`);
+  assert.ok(Math.abs(netRyS) <= 0.35, `net residual pitch after unwind MUST be near 0 (not +1.73!), got netRyS=${netRyS.toFixed(3)}`);
+
+  // (c) Real calm door lockpick (`motion=2.5`) holds full peak without false spin abort!
+  const hCalm = createHost({ matcher: () => 0.90 });
+  hCalm.start("qte_lockpick", { waitRingTimeoutSec: 2.0, timeoutSec: 6.0, holdSec: 1.8 });
+  let calmHoldTicks = 0, resCalm = null;
+  for (let i = 0; i < 30; i++) {
+    const r = hCalm.tick(makeObs({ dt: 0.10, s1: i >= 22 ? "in_vehicle" : "on_foot", engineRunning: i >= 22, motion: 2.5 }));
+    if (r.done) { resCalm = r.result; break; }
+    if (r.action.tag === "lockpick_hold_peak") calmHoldTicks++;
+  }
+  assert.ok(calmHoldTicks >= 15, `real calm door lockpick MUST hold full peak, got ${calmHoldTicks}`);
+  assert.ok(resCalm && resCalm.ok === true && resCalm.reason === "unlocked", `real calm door lockpick must unlock cleanly, got ${JSON.stringify(resCalm)}`);
+});
+
+test("Pit Stop 178 (#1216/#1217 v151-pit178 — 2/4 Instant `in_combat` / `警告 本地人` Abort Inside `qte_lockpick`, `steal_post_lockpick_board`, & `k3_hotwire` on E178 c06): (a) hostile NPC punch/toast mid-lockpick aborts immediately with `aborted_in_combat` (zero freeze!), (b) `s1='in_combat'` during `steal_post_lockpick_board` aborts immediately instead of standing frozen until Wasted!", () => {
+  // (a) `警告 本地人` mid-`lockpick_hold_peak` -> immediate `aborted_in_combat`!
+  const hLp = createHost({ matcher: () => 0.90 });
+  hLp.start("qte_lockpick", { waitRingTimeoutSec: 2.0, timeoutSec: 10.0 });
+  let resLp = null, endI = -1;
+  for (let i = 0; i < 20; i++) {
+    const r = hLp.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, motion: 3.0,
+      v3LiveOCRSample: i >= 3 ? ["半总", "警告 O", "本地人"] : [],
+    }));
+    if (r.done) { resLp = r.result; endI = i; break; }
+  }
+  assert.ok(resLp && resLp.reason === "aborted_in_combat" && resLp.inCombat === true && endI <= 5, `must abort lockpick immediately on 警告 本地人, got i=${endI} res=${JSON.stringify(resLp)}`);
+
+  // (b) `s1='in_combat'` during `steal_post_lockpick_board` -> immediate `aborted_in_combat`!
+  const hSt = createHost({ matcher: () => 0.90 });
+  hSt.start("steal_car", { assumeAtDoor: true, skipWake: true, holdTriSec: 0.1, holdSettleSec: 0.1, lockpickWaitSec: 0.5, postLockpickBoardSec: 2.2, lockpick: { timeoutSec: 0.4, holdSec: 0.2 } });
+  let boardTicks = 0, resSt = null;
+  for (let i = 0; i < 60; i++) {
+    const r = hSt.tick(makeObs({
+      dt: 0.10, s1: boardTicks >= 2 ? "in_combat" : "on_foot", engineRunning: false, motion: 3.0,
+    }));
+    if (r.done) { resSt = r.result; break; }
+    if (r.action.tag === "steal_post_lockpick_board") boardTicks++;
+  }
+  assert.ok(boardTicks >= 1 && boardTicks <= 4, `steal_post_lockpick_board MUST exit immediately on in_combat, got boardTicks=${boardTicks}`);
+  assert.ok(resSt && resSt.reason === "aborted_in_combat" && resSt.inCombat === true, `must propagate aborted_in_combat, got ${JSON.stringify(resSt)}`);
+});
+
+test("Pit Stop 178 (#1216/#1217 v151-pit178 — 3/4 `detectHostileNpcCombatOcr` + `opt_a_toggle_shield` Fast NPC Carjack Drag-Out Exit on E178 c06): (a) `警告 本地人`/`挑釁 遊客`/`激怒 本地人` match (`0` FP on Pause/Shop UI), (b) `opt_a_toggle_shield` exits in `<=0.5s` on `警告 本地人` AND in `<=1.5s` on abrupt Stage-5.3 drag-out (`everSawGps && everSawEgoCarVisible -> on_foot + gps=0 + !egoVis`), (c) dark overpass (`gps=0.90`) NEVER false-exits!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["半总", "警告 O", "本地人"] }), true);
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["尚候", "挑釁", "遊客"] }), true);
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["半息", "激怒", "本地人"] }), true);
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["儲存遊戲", "警告", "本地人"] }), false, "Pause menu must NEVER match hostile NPC OCR!");
+
+  // (b1) Fast exit on hostile NPC OCR (`警告 本地人`)
+  h.start("opt_a_toggle_shield", { durationSec: 15.0, causalVehicleLatch: true, exitOnStateChange: true });
+  let resOcr = null, tickOcr = -1;
+  for (let i = 0; i < 40; i++) {
+    const dragged = i >= 5;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: dragged ? "on_foot" : "in_vehicle", engineRunning: !dragged,
+      minimapGpsConf: dragged ? 0.0 : 1.0,
+      traffic: { egoCarVisible: !dragged, egoCarCoverage: dragged ? 0.02 : 0.65 },
+      v3LiveOCRSample: dragged ? ["半总", "警告 O", "本地人"] : [],
+    }));
+    if (r.done) { resOcr = r.result; tickOcr = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resOcr && resOcr.reason === "state_changed:in_combat" && resOcr.npcDragoutDetected === true && tickOcr <= 12, `must exit in <=0.6s on 警告 本地人, got tick=${tickOcr} res=${JSON.stringify(resOcr)}`);
+
+  // (b2) Abrupt Stage-5.3 drag-out without OCR (`gps=1.0->0.0, egoVis=true->false, cov=0.65->0.02` -> exits in ~1.4s vs 5.7s!)
+  h.start("opt_a_toggle_shield", { durationSec: 15.0, causalVehicleLatch: true, exitOnStateChange: true });
+  let resDrag = null, tickDrag = -1;
+  for (let i = 0; i < 40; i++) {
+    const dragged = i >= 5;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: dragged ? "on_foot" : "in_vehicle", engineRunning: !dragged,
+      minimapGpsConf: dragged ? 0.0 : 1.0,
+      traffic: { egoCarVisible: !dragged, egoCarCoverage: dragged ? 0.05 : 0.65 },
+    }));
+    if (r.done) { resDrag = r.result; tickDrag = i; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resDrag && resDrag.reason === "state_changed:in_combat" && resDrag.npcDragoutDetected === true && tickDrag <= 21, `abrupt drag-out must exit in <=1.6s, got tick=${tickDrag} res=${JSON.stringify(resDrag)}`);
+
+  // (c) Dark overpass negative control (`s1='on_foot'` flicker while `minimapGpsConf=0.90` stays live -> ZERO false exit!)
+  h.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, exitOnStateChange: true });
+  let resOv = null;
+  for (let i = 0; i < 25; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: i >= 5 ? "on_foot" : "in_vehicle", engineRunning: true,
+      minimapGpsConf: 0.90,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.05 },
+    }));
+    if (r.done) { resOv = r.result; break; }
+  }
+  assert.ok(!resOv || resOv.reason !== "state_changed:in_combat", `dark overpass with live GPS=0.90 MUST NOT false-trigger npcDragoutDetected, got ${JSON.stringify(resOv)}`);
+});
+
+test("Pit Stop 178 (#1216/#1217 v151-pit178 — 4/4 End-to-End `steal_and_sell_car` Carjack Drag-Out -> `pos:combat_escape_sprint` on E178 c06): after NPC yanks Jason out of van (`gps 1.0->0.0`, `警告 本地人`), immediately sprints away (`pos:combat_escape_sprint`, `0` K6 masks, `0` lockpick/approach retries into the attacker!)", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_and_sell_car", {
+    maxCycles: 1,
+    autoMarkPayNSpray: false,
+    driveSliceSec: 12.0,
+    enableCarSearch: true,
+  });
+  let sprintTicks = 0, stealTicksAfterYank = 0, yanked = false;
+  for (let i = 0; i < 65; i++) {
+    const dragged = i >= 6;
+    if (dragged) yanked = true;
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: dragged ? "on_foot" : "in_vehicle",
+      engineRunning: !dragged,
+      minimapGpsConf: dragged ? 0.0 : 1.0,
+      vehFrac: dragged ? 0.28 : 0.35,
+      roadFrac: 0.45,
+      corridorDepth9: [0.6, 0.7, 0.8, 0.85, 0.9, 0.85, 0.8, 0.7, 0.6],
+      corridorRoad9: [0.5, 0.7, 0.9, 0.9, 0.9, 0.9, 0.9, 0.7, 0.5],
+      traffic: { egoCarVisible: !dragged, egoCarCoverage: dragged ? 0.04 : 0.68 },
+      v3LiveOCRSample: (dragged && i <= 18) ? ["半总", "警告 O", "本地人"] : [],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:combat_escape_sprint") sprintTicks++;
+    if (yanked && (r.action.tag === "steal_hold_tri" || r.action.tag === "lockpick_hold_peak")) stealTicksAfterYank++;
+  }
+  assert.ok(sprintTicks >= 20, `carjack yankout MUST trigger pos:combat_escape_sprint (>=20 ticks), got ${sprintTicks}`);
+  assert.equal(stealTicksAfterYank, 0, `MUST NOT try to lockpick/steal mid-fistfight after yankout, got ${stealTicksAfterYank}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
