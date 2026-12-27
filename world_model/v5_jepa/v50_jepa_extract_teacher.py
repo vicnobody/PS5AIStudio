@@ -38,8 +38,10 @@ import argparse
 import json
 import math
 import os
+import queue
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -310,6 +312,8 @@ class VJEPA2TeacherAdapter:
         self.hidden_size = JEPA_TEACHER_GLOBAL_DIM
         self.grid_h = self.crop_size // self.patch_size  # 16
         self.grid_w = self.crop_size // self.patch_size  # 16
+        self.mean_t = torch.tensor([0.485, 0.456, 0.406], device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+        self.std_t = torch.tensor([0.229, 0.224, 0.225], device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
 
         mode = backend.strip().lower()
         if mode == "synthetic":
@@ -369,22 +373,17 @@ class VJEPA2TeacherAdapter:
         """
         Input:  `rgb_u8_bthwc` `[B, T, 288, 512, 3]` uint8
         Output: `feats_bt_d_hw` `[B, T, D, 16, 16]` float32 on `self.device` (aligned to every frame `0..T-1`!)
+        GPU-accelerated uint8 transfer + area resize + ImageNet normalization (zero CPU cv2 bottleneck!).
         """
         B, T, H, W, C = rgb_u8_bthwc.shape
         assert C == 3 and T % self.tubelet_size == 0, f"Invalid clip shape {rgb_u8_bthwc.shape}"
 
-        # Resize 288x512 -> 256x256 preserving 100% horizontal FOV (never crop side cars/mirrors!)
-        flat = rgb_u8_bthwc.reshape(B * T, H, W, 3)
+        # Transfer compact uint8 [B, T, H, W, 3] (4x smaller PCIe than FP32) and resize+normalize on GPU!
+        x_u8 = torch.from_numpy(np.ascontiguousarray(rgb_u8_bthwc)).to(self.device, non_blocking=True)
+        x_btchw = x_u8.permute(0, 1, 4, 2, 3).reshape(B * T, 3, H, W).float().div_(255.0)
         if H != self.crop_size or W != self.crop_size:
-            resized = np.stack(
-                [cv2.resize(flat[k], (self.crop_size, self.crop_size), interpolation=cv2.INTER_AREA) for k in range(B * T)],
-                axis=0,
-            )
-        else:
-            resized = flat
-        x_np = resized.reshape(B, T, self.crop_size, self.crop_size, 3).transpose(0, 1, 4, 2, 3).astype(np.float32) / 255.0
-        x_np = (x_np - IMAGENET_MEAN) / IMAGENET_STD
-        x = torch.from_numpy(x_np).to(self.device, non_blocking=True)
+            x_btchw = F.interpolate(x_btchw, size=(self.crop_size, self.crop_size), mode="area")
+        x = (x_btchw.reshape(B, T, 3, self.crop_size, self.crop_size) - self.mean_t) / self.std_t
 
         use_amp = (self.device.type == "cuda") and (self.backend != "synthetic")
         with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=use_amp):
@@ -508,6 +507,44 @@ def fit_or_load_pca_basis(
         flush=True,
     )
     return {"mean": mean.astype(np.float32), "components": comps, "explained_variance_sum": var_sum}
+
+
+def _read_window_rgb_fast(sh: ShardMetaView, f_idxs: List[int]) -> np.ndarray:
+    """Zero-overhead contiguous slice read when window indices are consecutive (99.9% of clips)."""
+    n = len(f_idxs)
+    if n > 0 and (f_idxs[-1] - f_idxs[0] + 1 == n):
+        is_contig = True
+        for k in range(n - 1):
+            if f_idxs[k] + 1 != f_idxs[k + 1]:
+                is_contig = False
+                break
+        if is_contig:
+            return np.array(sh.frames_mm[f_idxs[0] : f_idxs[-1] + 1], dtype=np.uint8, copy=True)
+    return np.asarray(sh.frames_mm[f_idxs], dtype=np.uint8)
+
+
+def _advise_sequential_read(shards: Sequence[ShardMetaView]) -> None:
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+        return
+    for sh in shards:
+        if os.path.isfile(sh.frames_path):
+            try:
+                fd = os.open(sh.frames_path, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
+
+def quantize_grid_int8_torch(grid_f32: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
+    """GPU-native symmetric per-frame per-channel int8 quantization (`[B, T, C, H, W]`)."""
+    absmax = grid_f32.abs().amax(dim=(-2, -1))  # [..., C]
+    scale_f16 = (absmax / 127.0).clamp_min(1e-6).to(torch.float16)
+    scale_f32 = scale_f16.float().clamp_min(1e-6).unsqueeze(-1).unsqueeze(-1)
+    q_i8 = (grid_f32 / scale_f32).round().clamp(-127.0, 127.0).to(torch.int8)
+    return q_i8.cpu().numpy(), scale_f16.cpu().numpy()
 
 
 def quantize_grid_int8(grid_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -757,47 +794,75 @@ def extract_jepa_teacher_caches(
     processed_frames = 0
     since_flush = 0
 
-    for b0 in range(0, len(pending), batch_size):
-        chunk = pending[b0 : b0 + batch_size]
-        clips = np.stack(
-            [np.asarray(shards[w.shard_idx].frames_mm[w.frame_indices], dtype=np.uint8) for w in chunk],
-            axis=0,
-        )
-        fgrid = adapter.extract_clip_frames(clips)  # [B, T, D, 16, 16] float32
+    _advise_sequential_read(shards)
 
-        # Compute full lossless 1024D global vector + PCA-128 projected spatial grid on GPU!
-        f_glob = fgrid.mean(dim=(3, 4)).to(torch.float16).cpu().numpy()  # [B, T, D]
-        # Center & project `[B, T, D, 16, 16]` -> `[B, T, C_g, 16, 16]` via fast einsum
-        f_centered = fgrid - pca_mean_t.view(1, 1, -1, 1, 1)
-        f_proj = torch.einsum("btdhw,cd->btchw", f_centered, pca_comp_t).cpu().numpy()  # [B, T, C_g, 16, 16]
+    # Background disk prefetch queue (overlaps sequential RGB memmap reads 100% with L4 GPU compute!)
+    batch_chunks = [pending[b0 : b0 + batch_size] for b0 in range(0, len(pending), batch_size)]
+    q_pref: "queue.Queue[Any]" = queue.Queue(maxsize=4)
+    stop_ev = threading.Event()
+    sentinel = object()
 
-        for bi, w in enumerate(chunk):
-            c_sh = caches[w.shard_idx]
-            lp = w.write_local_pos
-            gi = w.write_global_idx
-            proj_sel = f_proj[bi, lp]  # [M, C_g, 16, 16]
-            q_i8, sc_f16 = quantize_grid_int8(proj_sel)
-            c_sh["grid"][gi] = q_i8
-            c_sh["scale"][gi] = sc_f16
-            c_sh["global"][gi] = f_glob[bi, lp]
-            c_sh["valid"][gi] = 1
-            processed_frames += len(gi)
+    def _prefetch_worker() -> None:
+        try:
+            for ch in batch_chunks:
+                if stop_ev.is_set():
+                    break
+                clips_np = np.stack(
+                    [_read_window_rgb_fast(shards[w.shard_idx], w.frame_indices) for w in ch],
+                    axis=0,
+                )
+                q_pref.put((ch, clips_np))
+            q_pref.put(sentinel)
+        except Exception as exc:
+            q_pref.put(exc)
 
-        processed_wins += len(chunk)
-        since_flush += len(chunk)
-        if since_flush >= flush_every or (b0 + batch_size >= len(pending)):
-            for c_sh, sh in zip(caches, shards):
-                _flush_shard_cache(c_sh, sh, meta_common)
-            since_flush = 0
-            el = max(1e-3, time.time() - t_start)
-            wps = processed_wins / el
-            fps = processed_frames / el
-            rem_min = max(0.0, (len(pending) - processed_wins) / max(1e-4, wps)) / 60.0
-            print(
-                f"  [V5.0 JEPA] {processed_wins:,}/{len(pending):,} wins (+{skipped:,} skipped) | "
-                f"{wps:.2f} win/s ({fps:.1f} fr/s) | eta={rem_min:.1f}m",
-                flush=True,
-            )
+    th = threading.Thread(target=_prefetch_worker, daemon=True)
+    th.start()
+
+    try:
+        while True:
+            item = q_pref.get()
+            if item is sentinel:
+                break
+            if isinstance(item, Exception):
+                raise item
+            chunk, clips = item
+            fgrid = adapter.extract_clip_frames(clips)  # [B, T, D, 16, 16] float32
+
+            # Compute full lossless 1024D global vector + PCA-128 projected spatial grid + int8 quant ALL on GPU!
+            f_glob = fgrid.mean(dim=(3, 4)).to(torch.float16).cpu().numpy()  # [B, T, D]
+            f_centered = fgrid - pca_mean_t.view(1, 1, -1, 1, 1)
+            f_proj = torch.einsum("btdhw,cd->btchw", f_centered, pca_comp_t)  # [B, T, C_g, 16, 16] on GPU
+            q_i8_all, sc_f16_all = quantize_grid_int8_torch(f_proj)
+
+            for bi, w in enumerate(chunk):
+                c_sh = caches[w.shard_idx]
+                lp = w.write_local_pos
+                gi = w.write_global_idx
+                c_sh["grid"][gi] = q_i8_all[bi, lp]
+                c_sh["scale"][gi] = sc_f16_all[bi, lp]
+                c_sh["global"][gi] = f_glob[bi, lp]
+                c_sh["valid"][gi] = 1
+                processed_frames += len(gi)
+
+            processed_wins += len(chunk)
+            since_flush += len(chunk)
+            if since_flush >= flush_every or processed_wins >= len(pending):
+                for c_sh, sh in zip(caches, shards):
+                    _flush_shard_cache(c_sh, sh, meta_common)
+                since_flush = 0
+                el = max(1e-3, time.time() - t_start)
+                wps = processed_wins / el
+                fps = processed_frames / el
+                rem_min = max(0.0, (len(pending) - processed_wins) / max(1e-4, wps)) / 60.0
+                print(
+                    f"  [V5.0 JEPA] {processed_wins:,}/{len(pending):,} wins (+{skipped:,} skipped) | "
+                    f"{wps:.2f} win/s ({fps:.1f} fr/s) | eta={rem_min:.1f}m",
+                    flush=True,
+                )
+    finally:
+        stop_ev.set()
+        th.join(timeout=5.0)
 
     el_tot = max(1e-3, time.time() - t_start)
     per_shard_cov = []
@@ -987,8 +1052,8 @@ def main() -> None:
     ap.add_argument("--stride", type=int, default=12)
     ap.add_argument("--grid-ch", type=int, default=JEPA_TEACHER_GRID_CH)
     ap.add_argument("--pca-windows", type=int, default=256)
-    ap.add_argument("--batch-size", type=int, default=4)
-    ap.add_argument("--flush-every", type=int, default=250)
+    ap.add_argument("--batch-size", type=int, default=12)
+    ap.add_argument("--flush-every", type=int, default=1000)
     ap.add_argument("--max-windows", type=int, default=0, help="Debug/partial cap (0=all)")
     ap.add_argument("--benchmark-only", action="store_true", help="Measure throughput & L4 ETA without writing cache")
     ap.add_argument("--device", default="auto")
