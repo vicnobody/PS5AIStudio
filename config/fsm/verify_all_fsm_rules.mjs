@@ -21741,7 +21741,7 @@ test("Pit Stop 196 (#1344 v168-pit196 — 1/3 Dead-Stop Curb-Launch `evApexCap` 
   assert.ok(rFast.action.r2 <= 0.28, `high-speed turn in evade_police_drive MUST still enforce evApexCap <= 0.28, got r2=${rFast.action.r2}`);
 });
 
-test("Pit Stop 196 (#1344 v168-pit196 — 2/3 On-Foot Map-Open Blip & Post-`steal_getaway` Seated Guard (`E196 c03 f=2588` & `c05 f=852`)): (a) 3-frame `s1='in_vehicle'` flicker (`vf=0.141, vis=false, cov=0, eng=false, gps=0`) does NOT open Map, (b) NPC speeds off after `steal_getaway` (`vf=0.09, eng=false, gps=0`) skips Map open straight back to search, (c) genuine seated sedan (`vis=true, vf=0.35, cov=0.50`) STILL opens Map!", () => {
+test("Pit Stop 196 (#1344/#1348 v168-pit196 — 2/3 On-Foot Map-Open Blip & Post-`steal_getaway` Seated Guard (`E196 c03 f=2588` & `E187 c01`)): (a) 3-frame `s1='in_vehicle'` flicker (`vf=0.141, vis=false, cov=0, eng=false, gps=0`) does NOT open Map, (b) empty post-`steal_getaway` (`vis=false, cov=0, vf=0.078, eng=false, gps=0`) skips Map open, (c) genuine dark seated stolen sedans (`E189 c02` `vf=0.118, vis=true, cov=0.72` & `E196 c01` `vf=0.082, vis=false, cov=0.20`) STILL open Map!", () => {
   // (a) E196 c03 f=2588 parked-car pass flicker -> 0 Map opens!
   const hBlip = createHost({ matcher: () => 0.0 });
   let mapCallsBlip = 0;
@@ -21765,7 +21765,7 @@ test("Pit Stop 196 (#1344 v168-pit196 — 2/3 On-Foot Map-Open Blip & Post-`stea
   }
   assert.equal(mapCallsBlip, 0, `3-frame uncorroborated s1=in_vehicle blip (vf=0.141, cov=0) MUST NOT open Map, got ${mapCallsBlip}`);
 
-  // (b) E196 c05 f=852 NPC drove off after steal_getaway (`stoleThisCycle=true, vf=0.09, eng=false, gps=0`) -> 0 Map opens!
+  // (b) E187 c01 f=1178 empty post-steal_getaway (`stoleThisCycle=true, vis=false, cov=0.00, vf=0.078, eng=false, gps=0`) -> 0 Map opens!
   const hGetaway = createHost({ matcher: () => 0.0 });
   let mapCallsGetaway = 0;
   hGetaway.sandbox.registerSkill("lock_and_approach_target", function* () {
@@ -21787,35 +21787,45 @@ test("Pit Stop 196 (#1344 v168-pit196 — 2/3 On-Foot Map-Open Blip & Post-`stea
   for (let i = 0; i < 18; i++) {
     const r = hGetaway.tick(makeObs({
       dt: 0.10, s1: i < 2 ? "on_foot" : "in_vehicle", engineRunning: false,
-      vehFrac: i < 2 ? 0.28 : 0.09, minimapGpsConf: 0.0,
-      traffic: { egoCarVisible: true, egoCarCoverage: 0.68 },
+      vehFrac: i < 2 ? 0.28 : 0.078, minimapGpsConf: 0.0,
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
     }));
     if (r.done) break;
     assert.equal(r.flags.lastMaskedInputs.length, 0);
   }
-  assert.equal(mapCallsGetaway, 0, `post-steal_getaway with vf=0.09 & eng=false MUST NOT open Map, got ${mapCallsGetaway}`);
+  assert.equal(mapCallsGetaway, 0, `empty post-steal_getaway (vis=false, cov=0, vf=0.078) MUST NOT open Map, got ${mapCallsGetaway}`);
 
-  // (c) Positive control: genuine seated stolen sedan (`vf=0.38, vis=true, cov=0.52`) STILL opens Map!
-  const hSeated = createHost({ matcher: () => 0.0 });
-  let mapCallsSeated = 0;
-  hSeated.sandbox.registerSkill("set_paynspray_waypoint", function* () { mapCallsSeated++; return { ok: true }; });
-  hSeated.start("steal_and_sell_car", {
-    continuous: false,
-    alreadyInVehicle: true,
-    autoMarkPayNSpray: true,
-    maxSearchAttempts: 1,
-    maxDriveSlices: 1,
-    drive: { durationSec: 0.2 },
-  });
-  for (let i = 0; i < 6; i++) {
-    const r = hSeated.tick(makeObs({
-      dt: 0.10, s1: "in_vehicle", engineRunning: false,
-      vehFrac: 0.38, minimapGpsConf: 0.0,
-      traffic: { egoCarVisible: true, egoCarCoverage: 0.52 },
-    }));
-    if (r.done) break;
+  // (c) Positive controls (#1348): dark seated stolen sedans (`E189 c02` vf=0.118, vis=true, cov=0.72 AND `E196 c01` vf=0.082, vis=false, cov=0.20) STILL open Map!
+  for (const [label, vfC, visC, covC] of [["E189 c02 絕緻 屌王", 0.118, true, 0.72], ["E196 c01 Rebla GTS", 0.082, false, 0.20]]) {
+    const hDark = createHost({ matcher: () => 0.0 });
+    let mapCallsDark = 0;
+    hDark.sandbox.registerSkill("lock_and_approach_target", function* () {
+      yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_approach" };
+      return { ok: true, reason: "target_docked" };
+    });
+    hDark.sandbox.registerSkill("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+      return { ok: true, reason: "boarded_in_vehicle" };
+    });
+    hDark.sandbox.registerSkill("set_paynspray_waypoint", function* () { mapCallsDark++; return { ok: true }; });
+    hDark.start("steal_and_sell_car", {
+      continuous: false,
+      useLockAndApproachSkill: true,
+      autoMarkPayNSpray: true,
+      maxSearchAttempts: 1,
+      maxDriveSlices: 1,
+      drive: { durationSec: 0.2 },
+    });
+    for (let i = 0; i < 20; i++) {
+      const r = hDark.tick(makeObs({
+        dt: 0.10, s1: i < 2 ? "on_foot" : "in_vehicle", engineRunning: false,
+        vehFrac: vfC, minimapGpsConf: 0.0,
+        traffic: { egoCarVisible: visC, egoCarCoverage: covC },
+      }));
+      if (r.done) break;
+    }
+    assert.ok(mapCallsDark >= 1, `real seated stolen car ${label} (vf=${vfC}, vis=${visC}, cov=${covC}) MUST still open Map, got ${mapCallsDark}`);
   }
-  assert.ok(mapCallsSeated >= 1, `genuine seated sedan (vf=0.38, vis=true, cov=0.52) MUST still open Map, got ${mapCallsSeated}`);
 });
 
 test("Pit Stop 196 (#1344 v168-pit196 — 3/3 Police SUV `威皮 警用峻嶺` Blacklist Strictly Preserving Civilian `威皮 峻嶺 XL` & `VICE CITY POLICE DEPT` Wall Signs (`E196 c04`)): police vehicle banners fail sellability (`unsellableCommercial:true`, `heavyUnsellableCard:true`) while civilian `威皮 峻嶺 XL` & building signs stay 100% safe!", () => {

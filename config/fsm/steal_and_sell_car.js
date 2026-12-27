@@ -4781,10 +4781,9 @@
           ctx.obs &&
           ctx.obs.engineRunning !== true &&
           (Number(ctx.obs.minimapGpsConf) || 0) < 0.25 &&
-          (
-            (hasPreMapVf && preMapVf < 0.12) ||
-            (!preMapEgoVis && hasPreMapCov && preMapCov < 0.15)
-          )
+          !preMapEgoVis &&
+          hasPreMapCov &&
+          preMapCov < 0.15
         );
         if (noSeatedCarAfterGetaway) {
           causalVehicleLatched = false;
