@@ -1051,6 +1051,9 @@
       (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
       (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
     );
+    const startedInVehicleWp = Boolean(
+      ctx.obs && (ctx.obs.s1 === "in_vehicle" || seatedCrossModalOk)
+    );
     if (!c.allowOnFoot && !seatedCrossModalOk && ctx.obs && ctx.obs.s1 === "on_foot") {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
     }
@@ -1156,20 +1159,52 @@
       }
 
       const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
+      const cardScanOut = { confirmedSellable: false, abortOwnCar: false, noVehicleOnFoot: false };
       const atlasRes = yield* safeCall(ctx, "navigate_menu_atlas", {
         target: c.target || "給點顏色噴漆店",
         action: "expand",
         branchIndex: branchIndex,
         exitAfter: false,
         maxTotalSec: maxAtlasSec,
+        cardScanOut: cardScanOut,
       });
       if (!atlasRes || !atlasRes.ok) {
+        // v160-pit187 (#1284 E187 c04 f=960..1580 Vehicle Map Card capture before closing Map!):
+        // If Map OCR explicitly displayed `已登記` (own car) -> immediately abort (100% Iron Law #2!).
+        // If Map opened WHILE SEATED IN VEHICLE (`startedInVehicleWp`) and explicitly showed `出售價值 + 註冊費 + $`
+        // (ZERO `已登記`/`沒有興趣`/`無載具可出售`/heavy truck) -> preserve `stolenSedanConfirmed: true`!
+        const C_af = globalThis.__FSM_DRIVING_CORE__;
+        const finalCardAf = (C_af && typeof C_af.inspectPayNSprayMapCardOcr === "function" && ctx.obs && ctx.obs.s1 === "map")
+          ? C_af.inspectPayNSprayMapCardOcr(ctx.obs)
+          : null;
+        const sawOwnCarAf = Boolean(cardScanOut.abortOwnCar || (finalCardAf && finalCardAf.abortOwnCar));
+        const sawNoVehAf = Boolean(cardScanOut.noVehicleOnFoot || (finalCardAf && finalCardAf.noVehicleOnFoot));
+        const sawSellableCardAf = Boolean(
+          startedInVehicleWp &&
+          !sawOwnCarAf &&
+          !sawNoVehAf &&
+          !(finalCardAf && finalCardAf.abortUnsellable) &&
+          (cardScanOut.confirmedSellable || (finalCardAf && finalCardAf.confirmedStolenSedan && (finalCardAf.vehicleMapCardSellable || finalCardAf.isPayNSprayCard)))
+        );
         // Pit Stop 29: Ensure Map is closed cleanly via K6-clean `circle` taps before returning atlas failure!
         for (let mc = 0; mc < 3 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mc++) {
           yield* atlasTap(["circle"]);
           yield* atlasWait(0.45);
         }
-        return atlasRes || { ok: false, reason: "atlas_navigation_failed" };
+        if (sawOwnCarAf) {
+          return {
+            ok: false,
+            reason: "mapcard_own_registered_car_abort",
+            abortVehicle: true,
+            ownCarProtected: true,
+            atlasFailed: true,
+          };
+        }
+        const failOut = Object.assign({}, atlasRes || { ok: false, reason: "atlas_navigation_failed" });
+        if (sawSellableCardAf) {
+          failOut.stolenSedanConfirmed = true;
+        }
+        return failOut;
       }
       if (atlasRes.reason === "waypoint_set") {
         return atlasRes;
@@ -2849,6 +2884,8 @@
         let stoleThisCycle = false;
         let stoleAfterOnFootSec = 0;
         let stoleSawTallBoxy = false;
+        let stoleSawRedHue = false;
+        let bailedOutOwnOrNonSedanThisDriveCycle = false;
         if (hasCredibleVehicleGps(ctx.obs)) {
           causalVehicleLatched = true;
         }
@@ -4102,9 +4139,19 @@
                 stoleThisCycle = true;
                 stoleAfterOnFootSec = onFootNoVehicleSec;
                 stoleSawTallBoxy = Boolean(stealRes && stealRes.sawTallBoxyDuringBoard);
-                // v144-pit170b (#1176): A fresh vehicle can NEVER inherit a previous car's Map-Card confirmation!
-                if (stoleSawTallBoxy || stoleAfterOnFootSec >= 2.0) {
+                const evStolenNow = (ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoVehicle) ? ctx.obs.traffic.egoVehicle : null;
+                stoleSawRedHue = Boolean(
+                  evStolenNow && (
+                    evStolenNow.egoOwnRedSuvRisk === true ||
+                    (Number(evStolenNow.egoRedFrac) || 0) >= 0.12
+                  )
+                );
+                // v144-pit170b (#1176) + v160-pit187 (#1284 E187 c01->c04):
+                // A fresh vehicle can NEVER inherit a previous car's Map-Card confirmation OR a stale pre-steal
+                // on-foot `waypointFailCooldownSec` (which skipped Map-Card audit on freshly stolen `$2,530` red `悠遊 行者`!).
+                if (stoleSawTallBoxy || stoleSawRedHue || stoleAfterOnFootSec >= 2.0) {
                   clearStolenSedanConfirmation();
+                  waypointFailCooldownSec = 0;
                 }
                 consecutiveStealFails = 0;
                 failedWalkawayCount = 0;
@@ -4638,14 +4685,14 @@
             hasActiveGpsRoute(ctx.obs, skipMapGpsConf) ||
             (ctx.obs.route && ctx.obs.route.active === true && Number(ctx.obs.minimapGpsConf || 0) >= 0.15)
           );
-          // v144-pit170 (#1173 E170 c02 f=2936): When a BRAND-NEW car was just stolen after walking on foot (`>=4.0s`)
-          // OR showed `egoTallBoxy` during boarding, NEVER let stale leftover `gps=1.00` from the previous car skip
-          // the Pay 'n' Spray Map-Card inspection! Force 1 clean Map-Card audit to enforce Iron Laws #1, #2, and #3!
+          // v144-pit170 (#1173 E170 c02 f=2936) + v160-pit187 (#1284 E187 c01->c04): When a BRAND-NEW car was just stolen
+          // after walking on foot (`>=4.0s`) OR showed `egoTallBoxy`/`redHue` during boarding, NEVER let stale leftover
+          // `gps=1.00` skip the Pay 'n' Spray Map-Card audit! Force 1 clean Map-Card audit to enforce Iron Laws #1, #2, and #3!
           const needFreshCarMapCardAudit = Boolean(
             stoleThisCycle &&
             !summary.stolenSedanConfirmed &&
             !globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ &&
-            (stoleSawTallBoxy || stoleAfterOnFootSec >= 4.0)
+            (stoleSawTallBoxy || stoleSawRedHue || stoleAfterOnFootSec >= 4.0)
           );
           if (alreadyHasRouteNow && !needFreshCarMapCardAudit) {
             summary.payNSprayMarked = true;
@@ -4700,15 +4747,29 @@
             }
           }
           let mcTri = 0;
+          let sawRedMcBailout = Boolean(
+            ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (
+              ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true ||
+              (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12
+            )
+          );
           while (mcTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+            if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
+              sawRedMcBailout = true;
+            }
             cycleYielded = true;
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
             mcTri += stepDt(ctx.obs);
           }
           let mcWalk = 0;
+          let sawOnFootMcSec = 0;
           const mcWalkSec = (wpRes && (wpRes.unsellableVehicle || wpRes.unsellableCommercial)) ? 9.5 : 7.5;
           while (mcWalk < mcWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
-            if (mcWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
+            if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
+              sawRedMcBailout = true;
+            }
+            const allowMcEarlyBreak = sawRedMcBailout ? (sawOnFootMcSec >= 0.6 && mcWalk >= 1.5) : (mcWalk >= 0.8);
+            if (allowMcEarlyBreak && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
               const C_mwk = globalThis.__FSM_DRIVING_CORE__;
               const clsMwk = (C_mwk && typeof C_mwk.inspectEgoVehicleClass === "function") ? C_mwk.inspectEgoVehicleClass(ctx.obs) : null;
               if (clsMwk && clsMwk.isConfirmedNonRedSedan) {
@@ -4718,7 +4779,9 @@
             }
             cycleYielded = true;
             yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
-            mcWalk += stepDt(ctx.obs);
+            const mdt = stepDt(ctx.obs);
+            mcWalk += mdt;
+            if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootMcSec += mdt;
           }
           causalVehicleLatched = false;
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
@@ -4729,12 +4792,12 @@
           clearStolenSedanConfirmation();
           continue;
         }
+        if (wpRes && wpRes.stolenSedanConfirmed) {
+          summary.stolenSedanConfirmed = true;
+          globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+        }
         if (wpRes && wpRes.ok) {
           summary.payNSprayMarked = true;
-          if (wpRes.stolenSedanConfirmed) {
-            summary.stolenSedanConfirmed = true;
-            globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
-          }
           if (wpRes.branchIndex !== undefined && Number.isFinite(Number(wpRes.branchIndex))) {
             payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpRes.branchIndex))));
             summary.payNSprayBranchIndex = payNSprayBranchIndex;
@@ -4953,24 +5016,44 @@
           }
 
           if (driveRes && driveRes.reason === "own_car_or_nonsedan_bailout") {
-            // Pit Stop 90 (#865/#867/#868): Instant 0.5s in-seat own-Red-SUV / non-sedan bailout -> △ exit + 4.0s walkaway!
+            // Pit Stop 90 (#865/#867/#868): Instant 0.5s in-seat own-Red-SUV / non-sedan bailout -> △ exit + 7.5s walkaway!
+            let sawRedOcBailout = Boolean(
+              ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (
+                ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true ||
+                (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12
+              )
+            );
             let ocTri = 0;
             while (ocTri < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
+                sawRedOcBailout = true;
+              }
               cycleYielded = true;
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
               ocTri += stepDt(ctx.obs);
             }
             let ocWait = 0;
             while (ocWait < 0.45 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map") {
+              if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
+                sawRedOcBailout = true;
+              }
               cycleYielded = true;
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:own_car_or_nonsedan_walkaway" };
               ocWait += stepDt(ctx.obs);
             }
             let ocWalk = 0;
+            let sawOnFootOcSec = 0;
             const ocWalkSec = (driveRes && driveRes.unsellableCommercial === true) ? 9.5 : 7.5;
             while (ocWalk < ocWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
-              // Pit Stop 96 (#890 E96 c06): Clear walkaway immediately if seated & running in a new confirmed non-red sedan!
-              if (ocWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
+              if (ctx.obs.traffic && ctx.obs.traffic.egoVehicle && (ctx.obs.traffic.egoVehicle.egoOwnRedSuvRisk === true || (Number(ctx.obs.traffic.egoVehicle.egoRedFrac) || 0) >= 0.12)) {
+                sawRedOcBailout = true;
+              }
+              // Pit Stop 96 (#890) + v160-pit187 (#1284 E187 c04 f=807->809 & f=2224->2225!):
+              // When bailing out of a red vehicle (`sawRedOcBailout`), REQUIRE `sawOnFootOcSec >= 0.6` (Jason genuinely
+              // exited onto foot!) BEFORE allowing early-break into a brand-new non-red sedan — prevents camera-pan
+              // `redF < 0.12` mid-door-exit from aborting walkaway at 1.2s (while preserving E96 c06 non-red fast-break!).
+              const allowOcEarlyBreak = sawRedOcBailout ? (sawOnFootOcSec >= 0.6 && ocWalk >= 1.5) : (ocWalk >= 0.8);
+              if (allowOcEarlyBreak && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
                 const C_wk = globalThis.__FSM_DRIVING_CORE__;
                 const clsWk = (C_wk && typeof C_wk.inspectEgoVehicleClass === "function") ? C_wk.inspectEgoVehicleClass(ctx.obs) : null;
                 if (clsWk && clsWk.isConfirmedNonRedSedan) {
@@ -4980,8 +5063,11 @@
               }
               cycleYielded = true;
               yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
-              ocWalk += stepDt(ctx.obs);
+              const odt = stepDt(ctx.obs);
+              ocWalk += odt;
+              if (ctx.obs && ctx.obs.s1 === "on_foot") sawOnFootOcSec += odt;
             }
+            bailedOutOwnOrNonSedanThisDriveCycle = sawRedOcBailout || ctx.obs.s1 !== "in_vehicle";
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             summary.payNSprayMarked = false;
@@ -5304,6 +5390,10 @@
               summary.stolen = false;
               clearStolenSedanConfirmation();
               break;
+            }
+            if (reWp && reWp.stolenSedanConfirmed) {
+              summary.stolenSedanConfirmed = true;
+              globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
             }
             if (reWp && reWp.ok) {
               summary.payNSprayMarked = true;
@@ -5670,7 +5760,7 @@
           }
         }
 
-        if (ctx.obs.s1 === "menu" || shopOverlayFromDrive || ctx.obs.s1 === "in_vehicle") {
+        if (ctx.obs.s1 === "menu" || shopOverlayFromDrive || (ctx.obs.s1 === "in_vehicle" && !bailedOutOwnOrNonSedanThisDriveCycle)) {
           break;
         }
         if (globalShadow || driveCycle >= maxDriveRetries) {

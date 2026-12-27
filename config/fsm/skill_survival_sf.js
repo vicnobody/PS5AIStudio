@@ -769,6 +769,7 @@
     }
     const hcEv = globalThis.__FSM_HIGH_CENTERED_STATE__;
     hcEv.evadeInterrupted = true;
+    let hcFastRollEvSec = 0;
     let evadeActiveMovingTagSec = 0;
     let evadeActiveTagPhase = 0;
     let evadeMmSurgeLeftSec = 0;
@@ -1926,12 +1927,29 @@
         );
         // v153-pit180b (#1231 E173 c09): Gate `hcHighSpeedMmEv` on `flowEv >= 0.018` so 1★ red/blue minimap flash
         // spoofs (`mmd>=10, flow=0.004..0.012`) on a high-centered curb NEVER reset `hcEv`!
+        // v160-pit187 (#1284 E187 c08->c09 0.20mi silver `貝飛特 XLS` free-driving abandon cure!):
+        // After cleanly backing off a palm tree (`failedUnstucks >= 2`), 8.2s of 40–50 mph driving (`mm=8..21, mot=10..54,
+        // fl=0.015..0.035`) reached `0.60s` (`fl>=0.026`) and `0.89s` (`mm>=8 & mot>=10 & fl>=0.015`) — vs `0.03s` / `0.13s`
+        // on `E173 c09` high-centered curb (6.8×–20× margin!). Reset `hcEv` once `fastRollResetSec >= 0.55s` so free rolling
+        // vehicles NEVER false-bail while `E173 c09` curb traps STILL abandon cleanly at `f=676`!
+        const hcFastMotionRollEv = Boolean(
+          (hasFlowEv && flowEv >= 0.026) ||
+          (hasMmEv && mmEv >= 8.0 && motion >= 10.0 && (!hasFlowEv || flowEv >= 0.015))
+        );
+        if (hcFastMotionRollEv) {
+          hcFastRollEvSec += dt;
+        } else {
+          hcFastRollEvSec = Math.max(0, hcFastRollEvSec - dt * 0.5);
+        }
         const hcHighSpeedMmEv = Boolean(hasMmEv && mmEv >= 10.0 && (!hasFlowEv || flowEv >= 0.018));
-        if ((hasFlowEv && flowEv >= 0.026) || hcHighSpeedMmEv || nightOpenRollEv) {
+        if (hcFastMotionRollEv || hcHighSpeedMmEv || nightOpenRollEv) {
           hcEv.moveResetSec += dt;
-          if (hcEv.moveResetSec >= 1.2) {
+          if (hcEv.moveResetSec >= 1.2 || hcFastRollEvSec >= 0.55) {
             hcEv.zeroFlowSec = 0;
             hcEv.failedUnstucks = 0;
+            hcEv.moveResetSec = 0;
+            hcFastRollEvSec = 0;
+            hcEv.evadeInterrupted = false;
           }
         } else if (hasFlowEv && flowEv < 0.018 && r2 >= 0.12 && l2 < 0.20) {
           hcEv.moveResetSec = Math.max(0, hcEv.moveResetSec - dt * 0.5);
@@ -1943,6 +1961,7 @@
             hcEv.zeroFlowSec = 0;
             hcEv.failedUnstucks = 0;
             hcEv.moveResetSec = 0;
+            hcFastRollEvSec = 0;
             hcEv.evadeInterrupted = false;
             let abtHcEv = 0;
             while (abtHcEv < 0.35 && elapsed < maxDurationSec) {

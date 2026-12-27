@@ -501,10 +501,12 @@
       globalThis.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 0, failedUnstucks: 0, moveResetSec: 0, evadeInterrupted: false };
     }
     const hcOpt = globalThis.__FSM_HIGH_CENTERED_STATE__;
+    let hcFastRollOptSec = 0;
     function resetHcAfterIgnition() {
       hcOpt.zeroFlowSec = 0;
       hcOpt.failedUnstucks = 0;
       hcOpt.moveResetSec = 0;
+      hcFastRollOptSec = 0;
       hcOpt.evadeInterrupted = false;
       zeroDispUnstuckFails = 0;
     }
@@ -1041,6 +1043,7 @@
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
             hcOpt.moveResetSec = 0;
+            hcFastRollOptSec = 0;
             hcOpt.evadeInterrupted = false;
             return {
               ok: true,
@@ -1061,6 +1064,7 @@
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
             hcOpt.moveResetSec = 0;
+            hcFastRollOptSec = 0;
             hcOpt.evadeInterrupted = false;
             return {
               ok: true,
@@ -4935,14 +4939,27 @@
         //    `minimapDiff >= 2.5` (actively rolling at `mmd=3.0..5.9`!). Preserves 100% of 1★ wanted curb traps (`E173 c08`)!
         // v153-pit180b (#1231 E173 c09 siren-flash fix): 1★ police red/blue minimap flashes spoof `minimapDiff>=10`
         // while stationary on a planter curb (`flow=0.004..0.012`), so ALWAYS gate `hcHighSpeedMm` on `flow >= 0.018`!
+        // v160-pit187 (#1284 E187 c08->c09): Mirror `hcFastMotionRoll` (`>= 0.55s`) into `hcOpt` so free rolling SUVs
+        // (`fl>=0.026` or `mm>=8 & motion>=10 & fl>=0.015`) clear stale failed-unstuck counts cleanly!
+        const hcFastMotionRoll = Boolean(
+          (hasFlowWedged && flowMagWedged >= 0.026) ||
+          (hasMmDiffWedged && mmDiffWedged >= 8.0 && motion >= 10.0 && (!hasFlowWedged || flowMagWedged >= 0.015))
+        );
+        if (hcFastMotionRoll) {
+          hcFastRollOptSec += dt;
+        } else {
+          hcFastRollOptSec = Math.max(0, hcFastRollOptSec - dt * 0.5);
+        }
         const hcRollingNonWanted = Boolean(!isWantedWedgedNow && hasMmDiffWedged && mmDiffWedged >= 3.5);
         const hcHighSpeedMm = Boolean(hasMmDiffWedged && mmDiffWedged >= 10.0 && (!hasFlowWedged || flowMagWedged >= 0.018));
         const hcNonWantedMovingNow = Boolean(!isWantedWedgedNow && hasMmDiffWedged && mmDiffWedged >= 2.5);
-        if ((hasFlowWedged && flowMagWedged >= 0.026) || hcRollingNonWanted || hcHighSpeedMm || (hcOpt.failedUnstucks === 0 && openRoadRollingProven)) {
+        if (hcFastMotionRoll || hcRollingNonWanted || hcHighSpeedMm || (hcOpt.failedUnstucks === 0 && openRoadRollingProven)) {
           hcOpt.moveResetSec += dt;
-          if (hcOpt.moveResetSec >= 1.2) {
+          if (hcOpt.moveResetSec >= 1.2 || hcFastRollOptSec >= 0.55) {
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
+            hcOpt.moveResetSec = 0;
+            hcFastRollOptSec = 0;
             hcOpt.evadeInterrupted = false;
           }
         } else if (
@@ -4962,6 +4979,7 @@
             hcOpt.zeroFlowSec = 0;
             hcOpt.failedUnstucks = 0;
             hcOpt.moveResetSec = 0;
+            hcFastRollOptSec = 0;
             hcOpt.evadeInterrupted = false;
             let abtHc = 0;
             while (abtHc < 0.35 && elapsed < durationSec) {

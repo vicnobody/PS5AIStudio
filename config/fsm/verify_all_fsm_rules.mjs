@@ -20528,6 +20528,226 @@ test("Pit Stop 186 (#1276 v159-pit186 — 3/3 Suppress Nighttime Highway `pos:pa
   assert.equal(sawOcrSlide, true, "explicit OCR 換座位 MUST still slide to driver seat!");
 });
 
+test("Pit Stop 187 (#1284 v160-pit187 — 1/4 Free Rolling SUV `hcFastMotionRollEv` Reset (`E187 c08->c09` `0.20 mi` silver `貝飛特 XLS`)): (a) after `failedUnstucks=2`, `0.60s` of high-speed driving (`mm=12, mot=20, flow=0.017`) resets `hcEv` so a corner slowdown (`mm=3.5, fl=0.012`) NEVER fires `pos:abandon_stubborn_car_exit`, (b) stationary 1★ high-centered curb with siren-flash `mm=14, mot=0.8, fl=0.010` STILL abandons cleanly (`E173 c09`)!", () => {
+  // (a) E187 c08->c09: SUV starts with leaked `failedUnstucks=2, zeroFlowSec=8.5`, rolls free for 0.8s (`mm=12, mot=20, fl=0.017`), then corners (`mm=3.5, mot=3.5, fl=0.012`) for 4.0s -> MUST NOT abandon!
+  const hFree = createHost({ matcher: () => 0.0 });
+  hFree.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 8.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  hFree.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+  let sawFreeAbandon = false;
+  for (let i = 0; i < 55; i++) {
+    const fastPhase = i < 8; // 0.8s >= 0.55s at dt=0.10
+    const r = hFree.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: fastPhase ? 0.30 : 0.20,
+      motion: fastPhase ? 20.0 : 3.5,
+      minimapDiff: fastPhase ? 12.0 : 3.5,
+      flowMagMean: fastPhase ? 0.017 : 0.012,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9: [0.3, 0.5, 0.7, 0.8, 0.8, 0.8, 0.7, 0.5, 0.3],
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") sawFreeAbandon = true;
+    if (r.done) break;
+  }
+  assert.equal(sawFreeAbandon, false, "free rolling SUV (0.8s at mm=12, mot=20, fl=0.017) MUST reset hcEv and NEVER abandon on corner slowdown!");
+  assert.equal(hFree.sandbox.__FSM_HIGH_CENTERED_STATE__.failedUnstucks, 0, "hcEv.failedUnstucks must be reset to 0!");
+
+  // (b) E173 c09 stationary 1★ high-centered curb (siren flash `mm=14, mot=0.8, fl=0.010`, occasional 0.1s jitter `mot=11, fl=0.016`) -> MUST still abandon!
+  const hCurb = createHost({ matcher: () => 0.0 });
+  hCurb.sandbox.__FSM_HIGH_CENTERED_STATE__ = { zeroFlowSec: 8.5, failedUnstucks: 2, moveResetSec: 0, evadeInterrupted: true };
+  hCurb.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true, preserveHighCenteredState: true });
+  let sawCurbAbandon = false;
+  for (let i = 0; i < 40; i++) {
+    const briefJitter = (i === 10); // single 0.10s spike << 0.55s!
+    const r = hCurb.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+      egoSpeed: 0.02,
+      motion: briefJitter ? 11.0 : 0.8,
+      minimapDiff: 14.0, // 1★ red/blue minimap flash!
+      flowMagMean: briefJitter ? 0.016 : 0.010,
+      upperHoodLCR: [0.60, 0.75, 0.60],
+      corridorDepth9: [0.6, 0.65, 0.7, 0.75, 0.75, 0.75, 0.7, 0.65, 0.6],
+      corridorRoad9: [0.2, 0.4, 0.6, 0.7, 0.7, 0.7, 0.6, 0.4, 0.2],
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:abandon_stubborn_car_exit") { sawCurbAbandon = true; break; }
+    if (r.done) break;
+  }
+  assert.equal(sawCurbAbandon, true, "E173 c09 stationary high-centered curb with 1★ siren flash MUST still abandon!");
+});
+
+test("Pit Stop 187 (#1284 v160-pit187 — 2/4 Vehicle Map Card Sellability Capture & Iron Law #2 Strict Guard (`E187 c04 f=960..1580`)): (a) `悠遊 | 行者 | 出售價值 | 註冊費 | $2,530 | $10,000` (without `給點顏色噴漆店`) latches `stolenSedanConfirmed=true` when opened IN-VEHICLE even if `navigate_menu_atlas` times out, (b) REFUSES to latch if opened ON FOOT, (c) `已登記` card IMMEDIATELY returns `abortVehicle=true, ownCarProtected=true` even on atlas timeout, (d) heavy commercial `絕緻 D7700` NEVER confirms sellable!", () => {
+  const hOcr = createHost({ matcher: () => 0.0 });
+  const C = hOcr.sandbox.__FSM_DRIVING_CORE__;
+  const sellCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["悠遊", "行者", "出售價值", "註冊費", "特規", "評級", "$2,530", "$10,000", "改裝車"],
+  });
+  assert.equal(sellCard.confirmedStolenSedan, true);
+  assert.equal(sellCard.vehicleMapCardSellable, true);
+  assert.equal(sellCard.abortOwnCar, false);
+
+  const heavyCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["絕緻 D7700", "出售價值", "註冊費", "$500", "$10,000"],
+  });
+  assert.equal(heavyCard.confirmedStolenSedan, false, "MAPCARD_HEAVY_RE heavy truck MUST NEVER set confirmedStolenSedan!");
+
+  // (a) In-vehicle Map open + atlas timeout while seeing sellable Vehicle Map Card -> returns stolenSedanConfirmed: true!
+  const hInVeh = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hInVeh.sandbox.registerSkill("navigate_menu_atlas", function* (ctx, cfg) {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_sub_settle" };
+    if (cfg && cfg.cardScanOut) cfg.cardScanOut.confirmedSellable = true;
+    return { ok: false, reason: "timeout" };
+  });
+  hInVeh.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true });
+  let resIn = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hInVeh.tick(makeObs({
+      dt: 0.10,
+      s1: i === 0 ? "in_vehicle" : (i < 5 ? "map" : "in_vehicle"),
+      v3LiveOCRSample: i >= 1 && i < 5 ? ["悠遊", "行者", "出售價值", "註冊費", "$2,530", "$10,000"] : [],
+    }));
+    if (r.done) { resIn = r.result; break; }
+  }
+  assert.equal(resIn && resIn.stolenSedanConfirmed, true, "in-vehicle Map seeing 出售價值+註冊費+$ MUST latch stolenSedanConfirmed=true!");
+
+  // (b) On-foot Map open (`allowOnFoot: true`, `s1: "on_foot"`) -> MUST NOT latch `stolenSedanConfirmed`!
+  const hOnFoot = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hOnFoot.sandbox.registerSkill("navigate_menu_atlas", function* (ctx, cfg) {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_sub_settle" };
+    if (cfg && cfg.cardScanOut) cfg.cardScanOut.confirmedSellable = true;
+    return { ok: false, reason: "timeout" };
+  });
+  hOnFoot.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, allowOnFoot: true, force: true });
+  let resFoot = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hOnFoot.tick(makeObs({
+      dt: 0.10,
+      s1: i === 0 ? "on_foot" : (i < 5 ? "map" : "on_foot"),
+      v3LiveOCRSample: i >= 1 && i < 5 ? ["悠遊", "行者", "出售價值", "註冊費", "$2,530", "$10,000"] : [],
+    }));
+    if (r.done) { resFoot = r.result; break; }
+  }
+  assert.notEqual(resFoot && resFoot.stolenSedanConfirmed, true, "on-foot Map MUST NEVER latch stolenSedanConfirmed (Iron Law #2)!");
+
+  // (c) Own registered car (`已登記`) during atlas timeout -> IMMEDIATELY returns abortVehicle: true, ownCarProtected: true!
+  const hOwn = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  hOwn.sandbox.registerSkill("navigate_menu_atlas", function* (ctx, cfg) {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_sub_settle" };
+    if (cfg && cfg.cardScanOut) cfg.cardScanOut.abortOwnCar = true;
+    return { ok: false, reason: "timeout" };
+  });
+  hOwn.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true });
+  let resOwn = null;
+  for (let i = 0; i < 40; i++) {
+    const r = hOwn.tick(makeObs({
+      dt: 0.10,
+      s1: i === 0 ? "in_vehicle" : (i < 5 ? "map" : "in_vehicle"),
+      v3LiveOCRSample: i >= 1 && i < 5 ? ["悠遊", "行者", "已登記", "個人載具"] : [],
+    }));
+    if (r.done) { resOwn = r.result; break; }
+  }
+  assert.equal(resOwn && resOwn.abortVehicle, true, "own registered car card during atlas timeout MUST abort vehicle (Iron Law #2)!");
+  assert.equal(resOwn && resOwn.ownCarProtected, true);
+});
+
+test("Pit Stop 187 (#1284 v160-pit187 — 3/4 Post-Bailout Walkaway Mid-Door-Exit Guard (`E187 c04 f=807->809 & f=2224->2225`)): when bailing out of a red SUV (`egoRedFrac=0.41 -> 0.05` while still stepping out in `s1='in_vehicle'`), `ocWalk` MUST NOT break early at `0.8s` before `sawOnFootOcSec >= 0.6` and MUST NOT open Pause Map on foot!", () => {
+  const hBail = createHost({ matcher: () => 0.0 });
+  let driveCalls = 0;
+  hBail.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+    driveCalls++;
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.3, l2: 0, buttons: [], stage: "driving", tag: "pos:mock_red_drive" };
+    return { ok: true, reason: "own_car_or_nonsedan_bailout", ownCarProtected: true, elapsed: 0.5 };
+  });
+  let mapOpens = 0;
+  hBail.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    mapOpens++;
+    yield { buttons: ["options"], stage: "map_waypoint", tag: "pos:menu_atlas_open_pause" };
+    return { ok: false, reason: "mock_map" };
+  });
+  hBail.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: true, maxDriveSlices: 2 });
+  let walkTicks = 0;
+  for (let i = 0; i < 60; i++) {
+    // Ticks 0..14: red SUV `egoRedFrac=0.38` while stepping out (`s1=in_vehicle`),
+    // Ticks 15..20: door-open camera pan drops `egoRedFrac=0.05` while STILL `s1=in_vehicle` (`f=806/2224`!),
+    // Ticks 21..59: Jason lands `s1=on_foot`!
+    const inVeh = i < 21;
+    const redF = i < 15 ? 0.38 : (i < 21 ? 0.05 : 0.02);
+    const r = hBail.tick(makeObs({
+      dt: 0.10,
+      s1: inVeh ? "in_vehicle" : "on_foot",
+      engineRunning: inVeh,
+      minimapGpsConf: i === 0 ? 0.90 : 0.0,
+      traffic: {
+        egoCarVisible: inVeh,
+        egoCarCoverage: inVeh ? 0.70 : 0.30,
+        egoVehicle: { egoRedFrac: redF, egoHeightFrac: 0.39, egoTopY: 0.54, egoTallBoxy: false, egoYellowHeavy: false, egoOwnRedSuvRisk: redF >= 0.22 },
+      },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:own_car_or_nonsedan_walkaway") walkTicks++;
+    if (r.done) break;
+  }
+  assert.ok(walkTicks >= 45, `red-SUV bailout walkaway MUST NOT break mid-door-exit at 1.2s (ticks=${walkTicks})!`);
+  assert.equal(mapOpens, 0, "post-bailout walkaway MUST NOT open Pause Map on foot (c04 f=809 cure)!");
+  assert.equal(driveCalls, 1, "post-bailout walkaway MUST NOT re-enter corridor_sf_drive mid-exit (c04 f=2225 cure)!");
+});
+
+test("Pit Stop 187 (#1284 v160-pit187 — 4/4 Clear Stale Pre-Steal `waypointFailCooldownSec` & Audit Fresh Stolen Red SUV (`E187 c01->c04`)): after an earlier Map failure (`waypointFailCooldownSec=22s`), stealing a brand-new red SUV (`egoRedFrac=0.32`) clears cooldown, forces 1 clean Pay 'n' Spray Map-Card audit despite active GPS, and latches `confirmedStolenSedan=true` so the `$2,530` red `悠遊 行者` NEVER false-bails at `341 ft`!", () => {
+  const hFresh = createHost({ matcher: () => 0.0 });
+  let stealCalls = 0;
+  let mapAuditForced = false;
+  let mapAuditCount = 0;
+  let driveSawConfirmed = false;
+  hFresh.sandbox.registerSkill("lock_and_approach_target", function* () {
+    yield { lx: 0, ly: -0.9, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:mock_approach" };
+    return { ok: true, reason: "target_docked", elapsed: 3.0 };
+  });
+  hFresh.sandbox.registerSkill("steal_car", function* () {
+    stealCalls++;
+    for (let k = 0; k < 3; k++) {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "steal_hold_tri" };
+    }
+    return { ok: true, reason: "seated_in_vehicle", hotwired: true, elapsed: 4.0 };
+  });
+  hFresh.sandbox.registerSkill("set_paynspray_waypoint", function* (ctx, cfg) {
+    mapAuditCount++;
+    if (cfg && cfg.force) mapAuditForced = true;
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_map_audit" };
+    return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, verifiedGps: true };
+  });
+  hFresh.sandbox.registerSkill("opt_a_toggle_shield", function* (ctx, cfg) {
+    if (cfg && cfg.confirmedStolenSedan) driveSawConfirmed = true;
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.4, l2: 0, buttons: [], stage: "driving", tag: "pos:mock_drive" };
+    return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+  });
+  hFresh.start("steal_and_sell_car", {
+    continuous: false,
+    autoMarkPayNSpray: true,
+    postStealGetawaySec: 0,
+    maxDriveSlices: 1,
+    useLockAndApproachSkill: true,
+  });
+  for (let i = 0; i < 40; i++) {
+    const seated = stealCalls > 0 && i >= 4;
+    const r = hFresh.tick(makeObs({
+      dt: 0.10,
+      s1: seated ? "in_vehicle" : "on_foot",
+      engineRunning: seated,
+      minimapGpsConf: seated ? 0.92 : 0.0, // Stale leftover GPS already active!
+      traffic: {
+        egoCarVisible: seated,
+        egoCarCoverage: seated ? 0.70 : 0.0,
+        egoVehicle: { egoRedFrac: seated ? 0.32 : 0.0, egoHeightFrac: 0.38, egoTopY: 0.54, egoTallBoxy: false, egoYellowHeavy: false, egoOwnRedSuvRisk: seated },
+      },
+    }));
+    if (r.done) break;
+  }
+  assert.equal(mapAuditCount, 1, "freshly stolen red SUV MUST run Map-Card audit even with pre-existing GPS!");
+  assert.equal(mapAuditForced, true, "Map-Card audit on freshly stolen red SUV MUST set force:true!");
+  assert.equal(driveSawConfirmed, true, "driving slice MUST receive confirmedStolenSedan:true after Map-Card confirmation!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

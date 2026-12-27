@@ -3536,14 +3536,18 @@
     // Heavy/work vehicles AND bicycles (`華特羅姆`/`單車`/`單弹`/`自行車`/`腳踏車`/`lombike`/`bicycle`) set
     // `heavyUnsellableCard = true` (`noInterestBranch = false`) so Row 0 aborts immediately without checking branches 2..6!
     const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville|喬氏\s*mb2|mb2[\s\-–—]*10|垃圾車|威皮\s*勁速|勁速|vapid\s*speedo|\bspeedo\b|威皮\s*瀾波|瀾波|\brumpo\b|貨櫃車|廂型貨車|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle/i;
+    const heavyVehicleNameMatch = Boolean(MAPCARD_HEAVY_RE.test(low) || MAPCARD_HEAVY_RE.test(compact));
     const heavyUnsellableCard = Boolean(
       !abortOwnCar &&
       unsellableText &&
-      (MAPCARD_HEAVY_RE.test(low) || MAPCARD_HEAVY_RE.test(compact))
+      heavyVehicleNameMatch
     );
     const missingSellValOnFullDetailCard = Boolean(!hasSellVal && compact.indexOf("提供載具維修") >= 0 && lines.length >= 6);
     const abortUnsellable = Boolean(!abortOwnCar && (unsellableText || missingSellValOnFullDetailCard));
-    const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable);
+    const hasDollarPrice = Boolean(/[$＄]\s*\d/.test(raw));
+    const isPayNSprayCard = Boolean(compact.indexOf("給點顏色噴漆店") >= 0 || hasDetailBody);
+    const confirmedStolenSedan = Boolean(hasSellVal && hasRegFee && !abortOwnCar && !abortUnsellable && !heavyVehicleNameMatch);
+    const vehicleMapCardSellable = Boolean(confirmedStolenSedan && hasDollarPrice);
     const distMiles = parsePayNSprayDistanceMiles(lines);
     const tooClose = Boolean(distMiles !== null && distMiles < MIN_SELL_BRANCH_MILES);
     const preferredRange = Boolean(distMiles !== null && distMiles >= MIN_SELL_BRANCH_MILES && distMiles <= MAX_PREFERRED_SELL_BRANCH_MILES);
@@ -3556,6 +3560,8 @@
       abortOwnCar: abortOwnCar,
       abortUnsellable: abortUnsellable,
       confirmedStolenSedan: confirmedStolenSedan,
+      vehicleMapCardSellable: vehicleMapCardSellable,
+      isPayNSprayCard: isPayNSprayCard,
       distMiles: distMiles,
       tooClose: tooClose,
       preferredRange: preferredRange,

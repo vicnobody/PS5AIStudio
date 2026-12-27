@@ -646,10 +646,30 @@
       return safeDt(ctx.obs);
     }
 
+    const cardScanOut = (c.cardScanOut && typeof c.cardScanOut === "object") ? c.cardScanOut : null;
+    function observeMapCardOcrInAtlas(obs) {
+      if (!cardScanOut || !obs || typeof obs !== "object") return;
+      const s1Cur = String(obs.s1 || obs.s1State || "");
+      if (s1Cur !== "map") return;
+      const C_a = globalThis.__FSM_DRIVING_CORE__;
+      if (!C_a || typeof C_a.inspectPayNSprayMapCardOcr !== "function") return;
+      const resA = C_a.inspectPayNSprayMapCardOcr(obs);
+      if (!resA || !resA.hasCard) return;
+      if (resA.abortOwnCar) {
+        cardScanOut.abortOwnCar = true;
+        cardScanOut.confirmedSellable = false;
+      } else if (resA.noVehicleOnFoot) {
+        cardScanOut.noVehicleOnFoot = true;
+      } else if (!cardScanOut.abortOwnCar && resA.confirmedStolenSedan && (resA.vehicleMapCardSellable || resA.isPayNSprayCard)) {
+        cardScanOut.confirmedSellable = true;
+      }
+    }
+
     function* waitNeutral(sec, tagSuffix) {
       let t = 0;
       const tg = "pos:menu_atlas_" + (tagSuffix || "wait");
       while (t < sec && elapsed < maxTotalSec) {
+        observeMapCardOcrInAtlas(ctx.obs);
         const t0 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
         yield { buttons: [], stage: "map_waypoint", tag: tg };
         const t1 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
@@ -657,6 +677,7 @@
         t += dt;
         elapsed += dt;
       }
+      observeMapCardOcrInAtlas(ctx.obs);
     }
 
     function* tapBtn(btns, tagSuffix, tapOpts) {
