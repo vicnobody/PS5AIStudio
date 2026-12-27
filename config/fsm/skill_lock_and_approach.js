@@ -724,6 +724,7 @@
     let seawallLadderClimbLeftSec = 0.0;
     let fastTrafficOnlySec = 0.0;
     let glassWallStallSec = 0.0;
+    let inVehConfirmSec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
     let frozenApproachSec = 0.0;
@@ -865,16 +866,29 @@
           stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
         };
       }
+      const dtProbe = safeDt(obs);
+      // v138-pit163 (#1129 E163 c08 f=10..15): Ignore transient 1-6 frame (`0.12s`) on-foot `s1 === "in_vehicle"`
+      // flickers with zero vehicle corroboration (`egoVis=false, vehFrac < 0.14, gps < 0.35`) so we NEVER falsely
+      // abort car approach and open the Pause Map while still walking on foot (`無載具可出售`)!
+      const hasVehCorroborationNow = Boolean(
+        (obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.20) ||
+        (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
+        (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) >= 0.14)
+      );
       if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning)) {
-        return {
-          ok: true,
-          reason: "already_in_vehicle",
-          finalVehBox: track.lastBox,
-          stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
-        };
+        inVehConfirmSec += dtProbe;
+        if (hasVehCorroborationNow || (inVehConfirmSec + 1e-6) >= 0.35) {
+          return {
+            ok: true,
+            reason: "already_in_vehicle",
+            finalVehBox: track.lastBox,
+            stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+          };
+        }
+      } else {
+        inVehConfirmSec = 0.0;
       }
 
-      const dtProbe = safeDt(obs);
       const corridor = readCorridor9(obs);
 
       // Pit Stop 125 (#996 + #997 v117) + Pit Stop 127 (#1004 v118-pit127 E127 c09 Angled-Camera Seawall Ladder Climb!):

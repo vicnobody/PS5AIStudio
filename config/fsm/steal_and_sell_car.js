@@ -4001,7 +4001,16 @@
           (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
           (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
         );
-        const seatedVisualPreMap = Boolean((ctx.obs && ctx.obs.s1 === "in_vehicle") || stolenCrossModalPreMap);
+        const uncorroboratedInVehBlip = Boolean(
+          !stoleThisCycle &&
+          !causalVehicleLatched &&
+          ctx.obs &&
+          ctx.obs.s1 === "in_vehicle" &&
+          ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number(ctx.obs.vehFrac) < 0.12 &&
+          !(ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true) &&
+          (Number(ctx.obs.minimapGpsConf) || 0) < 0.25
+        );
+        const seatedVisualPreMap = Boolean((ctx.obs && ctx.obs.s1 === "in_vehicle" && !uncorroboratedInVehBlip) || stolenCrossModalPreMap);
         const alreadyAtPayNSprayPreMap = Boolean(
           ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
           ctx.obs.route.destInMinimap === true &&
@@ -4029,6 +4038,7 @@
         if (wpRes && wpRes.noVehicleOnFoot) {
           // Pit Stop 97 (#893): Map card confirmed `$ 無載具可出售` (on foot!) -> return straight to sedan search (NO △ exit!).
           causalVehicleLatched = false;
+          globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
           summary.alreadyInVehicle = false;
@@ -4083,6 +4093,7 @@
             mcWalk += stepDt(ctx.obs);
           }
           causalVehicleLatched = false;
+          globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
           summary.payNSprayMarked = false;
           summary.alreadyInVehicle = false;
@@ -4091,7 +4102,10 @@
         }
         if (wpRes && wpRes.ok) {
           summary.payNSprayMarked = true;
-          if (wpRes.stolenSedanConfirmed) summary.stolenSedanConfirmed = true;
+          if (wpRes.stolenSedanConfirmed) {
+            summary.stolenSedanConfirmed = true;
+            globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+          }
           if (wpRes.branchIndex !== undefined && Number.isFinite(Number(wpRes.branchIndex))) {
             payNSprayBranchIndex = Math.max(0, Math.min(5, Math.floor(Number(wpRes.branchIndex))));
             summary.payNSprayBranchIndex = payNSprayBranchIndex;
@@ -4170,6 +4184,7 @@
               exitOnFootSec: causalVehicleLatched ? Math.max(liveExitOnFootSec, 3.5) : liveExitOnFootSec,
               causalVehicleLatch: causalVehicleLatched,
               vehicleConfirmedDriven: vehicleConfirmedDriven,
+              confirmedStolenSedan: Boolean(summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__),
               exitOnTrapped: true,
               failedIgnitionAttempts: failedIgnitionAttempts,
               hadActiveGps: summary.payNSprayMarked,
@@ -4251,10 +4266,12 @@
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+            globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            summary.stolenSedanConfirmed = false;
             globalThis.__DEAD_STOPPED_LOCKPICK_STREAK__ = 0;
             break;
           }
@@ -4288,10 +4305,12 @@
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
             globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+            globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
             summary.payNSprayMarked = false;
             summary.payNSpraySkippedAlreadyActive = false;
             summary.alreadyInVehicle = false;
             summary.stolen = false;
+            summary.stolenSedanConfirmed = false;
             break;
           }
 

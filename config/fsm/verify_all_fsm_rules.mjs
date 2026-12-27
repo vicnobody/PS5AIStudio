@@ -17135,6 +17135,167 @@ test("Pit Stop 162 (#1125 v137-pit162 — 4/4 End-to-End `steal_and_sell_car` Ov
   assert.ok(doneRes && doneRes.summary && doneRes.summary.overturnedCarEscapes >= 1, "must record overturnedCarEscapes >= 1");
 });
 
+test("Pit Stop 163 (#1129 v138-pit163 — 1/4 Ego-Roof `R[4]=0` Occlusion & Pitch-Black Night RoadSemSeg Dropout GPS Turn Execution on E163 c07 f=3120/3600): (a) multi-lane road with ego-roof `R[4]=0` & `R[3]=0.60, R[8]=0.34` no longer fires false medianRoadRecovery and executes `+0.53` Mint-Cyan right turn (`lx >= +0.35`, NOT `-0.29` left!), (b) pitch-black night `R9=[0..0]` with wide-open 3D depth executes `+0.54` right turn (`lx >= +0.35`)", () => {
+  // (a) Exact E163 c07 f=3120 telemetry: blue pickup cab occludes R[4]=0, left lane brighter R[2]=0.87, R[3]=0.60,
+  //     right cross-street R[7]=0.17, R[8]=0.34, Mint-Cyan GPS demands RIGHT (nav=+0.53, near=+0.53, st4=[0.83,0.83,0.60,0.26])!
+  const hA = createHost({ matcher: () => 0.0 });
+  hA.start("opt_a_toggle_shield", { durationSec: 4.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rA = hA.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3-FlowWarp",
+    egoSpeed: 0.28, motion: 4.5, minimapDiff: 6.5,
+    gpsDetected: true, minimapGpsConf: 1.0,
+    minimapNavSteer: 0.53, minimapNearSteer: 0.53, minimapFarSteer: 0.52, minimapTurnAhead: 0.58,
+    upperHoodLCR: [0.84, 0.87, 0.82],
+    corridorDepth9: [0.85, 0.83, 0.86, 0.87, 0.88, 0.86, 0.84, 0.81, 0.84],
+    corridorRoad9:  [0.18, 0.46, 0.87, 0.60, 0.0, 0.0, 0.10, 0.17, 0.34],
+    poleProx9:      [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+    route: { active: true, steer4: [0.83, 0.83, 0.60, 0.26], turnAheadDeg: 55, destInMinimap: false },
+  }));
+  assert.equal(rA.flags.lastMaskedInputs.length, 0);
+  assert.ok(!(rA.action.r2 > 0.05 && rA.action.l2 > 0.05));
+  assert.ok(rA.action.lx >= 0.35, `ego-roof R[4]=0 must NOT crush GPS right turn into -0.29 left, got lx=${rA.action.lx}`);
+
+  // (b) Exact E163 c07 f=3600 pitch-black night R9=[0..0] with wide open D9=[0.84..0.94] & nav=+0.54!
+  const hB = createHost({ matcher: () => 0.0 });
+  hB.start("opt_a_toggle_shield", { durationSec: 4.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rB = hB.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3-FlowWarp",
+    egoSpeed: 0.24, motion: 4.0, minimapDiff: 6.0,
+    gpsDetected: true, minimapGpsConf: 1.0,
+    minimapNavSteer: 0.54, minimapNearSteer: 0.54, minimapFarSteer: 0.52, minimapTurnAhead: 0.58,
+    upperHoodLCR: [0.84, 0.93, 0.88],
+    corridorDepth9: [0.77, 0.84, 0.86, 0.96, 0.94, 0.93, 0.90, 0.86, 0.94],
+    corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    poleProx9:      [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+    route: { active: true, steer4: [0.83, 0.83, 0.60, 0.28], turnAheadDeg: 55, destInMinimap: false },
+  }));
+  assert.equal(rB.flags.lastMaskedInputs.length, 0);
+  assert.ok(rB.action.lx >= 0.35, `pitch-black R9=[0..0] with open 3D depth must NOT trip zeroAsphaltTurnSide, got lx=${rB.action.lx}`);
+});
+
+test("Pit Stop 163 (#1129 v138-pit163 — 2/4 Static Corner-Fender `blindSpotRight=0.84` Filter on E163 c06 f=2440..2550): static parked bottom-corner box `(cx=0.80, cy=0.76, isParked=true, relVx=-0.02)` no longer vetoes `+0.86` Mint-Cyan right turn into `-0.14` left counter-steer (`lx >= +0.55`), while a genuine moving side car (`isParked=false`) STILL protects against side-swipe!", () => {
+  // (a) Exact E163 c06 f=2500: parked bottom-right corner box -> executes clean right turn lx >= +0.55!
+  const hF = createHost({ matcher: () => 0.0 });
+  hF.start("opt_a_toggle_shield", { durationSec: 4.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rF = hF.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3-FlowWarp",
+    egoSpeed: 0.32, motion: 5.0, minimapDiff: 7.0,
+    gpsDetected: true, minimapGpsConf: 1.0,
+    minimapNavSteer: 0.86, minimapNearSteer: 0.86, minimapFarSteer: 0.86, minimapTurnAhead: 0.95,
+    upperHoodLCR: [0.86, 0.87, 0.87],
+    corridorDepth9: [0.83, 0.84, 0.87, 0.87, 0.88, 0.86, 0.86, 0.88, 0.90],
+    corridorRoad9:  [0.05, 0.19, 0.47, 0.02, 0.0, 0.49, 0.71, 0.28, 0.0],
+    poleProx9:      [0.05, 0.05, 0.05, 0.05, 0.06, 0.06, 0.06, 0.06, 0.06],
+    traffic: {
+      blindSpotLeft: 0.0,
+      blindSpotRight: 0.83,
+      cars: [{ cx: 0.80, cy: 0.76, dist: 0.03, area: 0.089, isParked: true, relVx: -0.02 }],
+    },
+    route: { active: true, steer4: [0.84, 0.84, 0.87, 0.85], turnAheadDeg: 85, destInMinimap: false },
+  }));
+  assert.equal(rF.flags.lastMaskedInputs.length, 0);
+  assert.ok(rF.action.lx >= 0.55, `static parked corner fender box must NOT veto +0.86 GPS right turn into -0.14 left, got lx=${rF.action.lx}`);
+
+  // (b) Genuine moving side car (`isParked: false, cx: 0.65, cy: 0.55, dist: 0.18`) during highway overtake STILL deflects!
+  const hM = createHost({ matcher: () => 0.0 });
+  hM.start("opt_a_toggle_shield", { durationSec: 4.0, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+  const rM = hM.tick(makeObs({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.28, motion: 5.0,
+    gpsDetected: false, minimapGpsConf: 0.0,
+    upperHoodLCR: [0.85, 0.72, 0.85],
+    corridorDepth9: [0.85, 0.85, 0.85, 0.72, 0.72, 0.72, 0.85, 0.85, 0.85],
+    corridorRoad9:  [0.75, 0.80, 0.82, 0.85, 0.85, 0.85, 0.82, 0.80, 0.75],
+    traffic: {
+      vehProx9: [0, 0, 0, 0.4, 0.65, 0.4, 0, 0, 0],
+      leadCar: { present: true, cx: 0.0, width: 0.22, dist: 0.34, closingRate: 0.14 },
+      openLaneMask: [false, false, true],
+      blindSpotLeft: 0.0,
+      blindSpotRight: 0.78,
+      cars: [{ cx: 0.65, cy: 0.55, dist: 0.18, area: 0.09, isParked: false, relVx: 0.05 }],
+    },
+  }));
+  assert.ok(rM.action.lx <= 0.0, `genuine moving side car in blindSpotRight must still block right overtake, got lx=${rM.action.lx}`);
+});
+
+test("Pit Stop 163 (#1129 v138-pit163 — 3/4 Night Taillight Red-SUV False Bailout Shield on Map-Card-Confirmed Stolen Sedan E163 c07 f=3633): (a) confirmedStolenSedan=true suppresses visual-only egoOwnRedSuvRisk taillight glow bailout, (b) unconfirmed Red SUV STILL bails out immediately in 0.5s (100% Iron Law #2!)", () => {
+  // (a) Map-Card-confirmed `$9,000` stolen sedan -> red taillight glow (`egoOwnRedSuvRisk=true`) MUST NOT bail out!
+  const hConf = createHost({ matcher: () => 0.0 });
+  hConf.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    confirmedStolenSedan: true,
+    hadActiveGps: true,
+  });
+  let bailedConfirmed = false;
+  for (let i = 0; i < 15; i++) {
+    const r = hConf.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, gpsDetected: true,
+      traffic: {
+        egoCarVisible: true, egoCarCoverage: 0.76,
+        egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.28, egoHeightFrac: 0.42, egoTallBoxy: false, egoYellowHeavy: false },
+      },
+    }));
+    if (r.done) {
+      if (r.result && r.result.reason === "own_car_or_nonsedan_bailout") bailedConfirmed = true;
+      break;
+    }
+  }
+  assert.equal(bailedConfirmed, false, "Map-Card-confirmed stolen sedan must NEVER bail out on night red taillight glow!");
+
+  // (b) Unconfirmed Red SUV (`confirmedStolenSedan=false`) MUST still bail out in 0.5s (Iron Law #2!)
+  const hRed = createHost({ matcher: () => 0.0 });
+  hRed.start("opt_a_toggle_shield", {
+    durationSec: 4.0,
+    causalVehicleLatch: true,
+    confirmedStolenSedan: false,
+  });
+  let bailedOwnRed = false;
+  for (let i = 0; i < 12; i++) {
+    const r = hRed.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      traffic: {
+        egoCarVisible: true, egoCarCoverage: 0.76,
+        egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.28, egoHeightFrac: 0.42, egoTallBoxy: false, egoYellowHeavy: false },
+      },
+    }));
+    if (r.done) {
+      if (r.result && r.result.reason === "own_car_or_nonsedan_bailout" && r.result.ownCarProtected) bailedOwnRed = true;
+      break;
+    }
+  }
+  assert.equal(bailedOwnRed, true, "unconfirmed Red SUV MUST still bail out immediately in 0.5s (Iron Law #2)!");
+});
+
+test("Pit Stop 163 (#1129 v138-pit163 — 4/4 Transient 6-Frame On-Foot `s1=in_vehicle` Blip Suppression on E163 c08 f=10..15): uncorroborated `0.12s` `s1=in_vehicle` flicker (`egoCarVisible=false, vehFrac=0.07, gps=0`) neither aborts `lock_and_approach_target` as `already_in_vehicle` nor opens Pause Map on foot (`無載具可出售`)!", () => {
+  const hLk = createHost({ matcher: () => 0.0 });
+  hLk.start("lock_and_approach_target", { timeoutSec: 5.0 });
+  let prematureExit = false;
+  for (let i = 0; i < 20; i++) {
+    const blip = i >= 6 && i < 12; // exact 6-frame (0.12s @ 50Hz) E163 c08 f=10..15 flicker!
+    const r = hLk.tick(makeObs({
+      dt: 0.02,
+      s1: blip ? "in_vehicle" : "on_foot",
+      engineRunning: blip,
+      motion: 2.5,
+      vehFrac: 0.07,
+      roadFrac: 0.30,
+      minimapGpsConf: 0.0,
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+      corridorRoad9:  [0.4, 0.5, 0.6, 0.7, 0.7, 0.7, 0.6, 0.5, 0.4],
+      traffic: {
+        egoCarVisible: false, egoCarCoverage: 0.0,
+        parkedCarTarget: { present: true, cx: 0.25, area: 0.04, dist: 0.35, isMovingFast: false, isSedanCandidate: true },
+      },
+    }));
+    if (r.done) {
+      if (r.result && r.result.reason === "already_in_vehicle") prematureExit = true;
+      break;
+    }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.equal(prematureExit, false, "6-frame uncorroborated s1=in_vehicle blip on foot must NOT exit lock_and_approach_target as already_in_vehicle!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -623,6 +623,16 @@
     // 3b. Minimap <-> 3D Sync Feasibility Gate (#355 empirical calibration + #482 User Driving Audit):
     //     Softened sync-gate floor (0.25) prevents a single passing car on the turn side from wiping out GPS turn authority,
     //     while clear 3D cross-streets (`feas >= 0.36`) elevate nav authority to `>= 0.72`!
+    //     v138-pit163 (#1129 E163 c06/c07 4-min night circling): Compute `maxRoad9Pre` first so pitch-black
+    //     nighttime RoadSemSeg dropouts (`maxRoad9Pre < 0.08`, ALL 9 bins dark — NOT a fence next to bright asphalt!)
+    //     never trip `zeroAsphaltTurnSide` (`0.12` clamp) when 3D depth on the turn side is wide open!
+    let maxRoad9Pre = 0.0;
+    if (hasRoad9) {
+      for (let i = 0; i < 9; i++) {
+        if (R[i] > maxRoad9Pre) maxRoad9Pre = R[i];
+      }
+    }
+    const nightRoadSegBlind = Boolean(hasRoad9 && maxRoad9Pre < 0.08);
     let wNavEff = wNav;
     let syncScore = 1.0;
     let turnSideFeas = 1.0;
@@ -630,26 +640,29 @@
     if (xNav !== null && Math.abs(xNav) >= 0.28 && (hasRoad9 || hasDepth9)) {
       let feas = 0.0;
       let maxTurnSideR = 0.0;
+      let maxTurnSideDPre = 0.0;
       for (let j = 0; j < 9; j++) {
         const onTurnSide = xNav < 0 ? (j <= 3) : (j >= 5);
         if (!onTurnSide) continue;
         if (hasRoad9 && R[j] > maxTurnSideR) maxTurnSideR = R[j];
+        if (D[j] > maxTurnSideDPre) maxTurnSideDPre = D[j];
         const dj = D[j] >= minBinClearance ? D[j] : 0.0;
-        const rj = hasRoad9 ? clamp(R[j] * 1.6, 0.0, 1.0) : 1.0;
+        const rj = (hasRoad9 && !nightRoadSegBlind) ? clamp(R[j] * 1.6, 0.0, 1.0) : 1.0;
         const dn = CORRIDOR_X[j] - xNav;
         const prox = Math.exp(-(dn * dn) / (2.0 * 0.45 * 0.45));
         const fj = dj * rj * prox;
         if (fj > feas) feas = fj;
       }
       turnSideFeas = feas;
-      turnSideZeroAsphalt = Boolean(hasRoad9 && maxTurnSideR < 0.12);
+      turnSideZeroAsphalt = Boolean(hasRoad9 && !nightRoadSegBlind && maxTurnSideR < 0.12);
       syncScore = 0.55 * clamp(1.0 - Math.abs(xNav - roadCx) / 1.10, 0.0, 1.0) + 0.45 * clamp(feas, 0.0, 1.0);
       if (feas < 0.32 && syncScore < 0.68) {
         // Pit Stop 13 Fix (Epoch 13 c04 t=30s/45s fence & bush off-road drift):
-        // When `corridorRoad9` proves ZERO asphalt on the turn side (`maxTurnSideR < 0.12`), keep TURN_PRELOAD strict
-        // (`0.12`) so the car stays on the highway instead of cutting into chain-link fences/palm bushes!
-        // When real cross-street asphalt IS visible (`maxTurnSideR >= 0.12`), keep the softened `0.25` floor!
-        const zeroAsphaltTurnSide = hasRoad9 && maxTurnSideR < 0.12;
+        // When `corridorRoad9` proves ZERO asphalt on the turn side (`maxTurnSideR < 0.12`) while bright asphalt exists
+        // elsewhere (`!nightRoadSegBlind`), keep TURN_PRELOAD strict (`0.12`) so the car stays off fences/bushes!
+        // When real cross-street asphalt IS visible (`maxTurnSideR >= 0.12`) or night RoadSemSeg is blind on open depth,
+        // keep the softened `0.25` floor!
+        const zeroAsphaltTurnSide = hasRoad9 && !nightRoadSegBlind && maxTurnSideR < 0.12;
         wNavEff = (zeroAsphaltTurnSide || syncScore < 0.35)
           ? Math.min(wNav, zeroAsphaltTurnSide ? 0.12 : 0.25)
           : wNav * (0.35 + 0.65 * clamp(feas / 0.32, 0.0, 1.0));
@@ -659,13 +672,13 @@
       }
       // Pit Stop 32 (#595 Fix A — c02 0.17 mi `左轉 0 英尺 ↰` & c05 0.15 mi Pay 'n' Spray turn overshoot):
       // When high-confidence Mint-Cyan GPS commands an active >= 0.42 intersection turn AND front is not wall-blocked
-      // (`uC >= 0.32`) AND turn-side has genuine asphalt (not a zero-asphalt chain-link fence/bush barrier),
+      // (`uC >= 0.32`) AND turn-side has genuine asphalt (or pitch-black night open depth `nightRoadSegBlind && maxTurnSideDPre >= 0.55`),
       // guarantee strong turn authority (`wNavEff >= 0.65`) and soften straight-ahead center pull so wide avenues
       // cannot overpower the narrow Pay 'n' Spray turn!
       const rawSteerUrgent = (obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
         ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
         : null;
-      const zeroAsphaltTurnSideUrgent = hasRoad9 && maxTurnSideR < 0.12;
+      const zeroAsphaltTurnSideUrgent = hasRoad9 && !(nightRoadSegBlind && maxTurnSideDPre >= 0.55) && maxTurnSideR < 0.12;
       // Pit Stop 50 (#686 c05_70s 215ft/0.10mi `左轉 0 英尺 ↰` FOV-blind 90° cross-street breakthrough!):
       // A 90° cross-street lies outside the camera's ±35° horizontal FOV until the car swings its nose!
       // When Stage-2 Dual-Band Mint-Cyan GPS confirms a rock-solid 90° turn (`minimapGpsConf >= 0.55`,
@@ -714,20 +727,36 @@
       obs._fovBlind90TurnDir = turnDir90;
     }
 
-    // Pit Stop 13b (#498 1b) + Pit Stop 36 (#614 c08 wet-asphalt median recovery):
-    // When `corridorRoad9` sees real asphalt right beside us (`maxRoad9 >= 0.25`) while our center bin is riding a
-    // grass palm median / sidewalk (`R[4] < 0.15`, or `R[4] < 0.20 && maxRoad9 >= 0.35`), suppress straight-median
-    // center bias & boost road-recovery weight so the car drops cleanly back onto the asphalt lane first!
-    let maxRoad9 = 0.0;
+    // Pit Stop 13b (#498 1b) + Pit Stop 36 (#614 c08 wet-asphalt median recovery) + v138-pit163 (#1129 E163 c06/c07):
+    // On wide SUVs/pickups (`冒險家 野牛`), the vehicle's own roof/cab occludes center column `R[4] = 0.0` even while
+    // cruising right down a multi-lane road with open center depth (`D[4] >= 0.65`, no pole notch!) and asphalt visible
+    // on BOTH sides (`leftMax >= 0.20 && rightMax >= 0.20`)! During an active Mint-Cyan GPS turn (`|xNav| >= 0.40`),
+    // NEVER mistake ego-roof `R[4]=0` occlusion for a one-sided shoulder/median — otherwise `wNavEff` drops to `0.18`!
+    let maxRoad9 = maxRoad9Pre;
+    const bothSidesAsphalt = hasRoad9 && (Math.max(R[0], R[1], R[2], R[3]) >= 0.20) && (Math.max(R[5], R[6], R[7], R[8]) >= 0.20);
+    const egoRoofOccludesBin4ForTurn = Boolean(
+      hasRoad9 &&
+      R[4] < 0.20 &&
+      bothSidesAsphalt &&
+      D[4] >= 0.65 &&
+      (Number(obs.pillarCenterProx) || 0) < 0.50 &&
+      minimapConf >= 0.45 &&
+      xNav !== null &&
+      Math.abs(xNav) >= 0.40 &&
+      !Boolean(obs.gpsUturnNeeded)
+    );
     if (hasRoad9) {
-      for (let i = 0; i < 9; i++) {
-        if (R[i] > maxRoad9) maxRoad9 = R[i];
-      }
-      if (maxRoad9 >= 0.35 && R[4] < 0.20 && !Boolean(obs.gpsUturnNeeded)) {
+      if (maxRoad9 >= 0.35 && R[4] < 0.20 && !egoRoofOccludesBin4ForTurn && !Boolean(obs.gpsUturnNeeded)) {
         wNavEff = Math.min(wNavEff, 0.22);
       }
     }
-    const medianRoadRecovery = Boolean(hasRoad9 && maxRoad9 >= 0.25 && R[4] < 0.15 && !Boolean(obs.gpsUturnNeeded));
+    const medianRoadRecovery = Boolean(
+      hasRoad9 &&
+      maxRoad9 >= 0.25 &&
+      R[4] < 0.15 &&
+      !egoRoofOccludesBin4ForTurn &&
+      !Boolean(obs.gpsUturnNeeded)
+    );
     // Pit Stop 55 (#708 Epoch 55 c03/c04 drawbridge raised pedestrian sidewalk chute guard):
     // When squeezed between concrete parapets/railings on BOTH outer edges (`poleProx9 >= 0.60` left & right)
     // with low concrete center roadSeg (`centerRoadAvg < 0.30`) while wide asphalt (`>= 0.45`, diff >= 0.22)
@@ -2068,20 +2097,67 @@
     }
 
     // 3b) Stage-5.3 Blind-Spot Side-Collision Steering Deflection (`blindSpotLeft/Right >= 0.45`):
-    if (blindSpotLeft >= 0.45 && blindSpotRight >= 0.45) {
+    // v138-pit163 (#1129 E163 c06 f=2440..2550 & c07 f=3600): Filter static bottom-corner parked/ego-fender boxes
+    // (`isParked === true && |cx| >= 0.72 && cy >= 0.68 && |relVx| <= 0.18`) when `traffic.cars` is populated so
+    // an ego fender / curb shadow NEVER vetoes a `+0.86` Mint-Cyan GPS right turn into `-0.14` left counter-steer!
+    // (When `traffic.cars` is omitted or a genuine moving side car is present, full side-collision protection stays active!)
+    const gpsConfBs = Number(obs.minimapGpsConf) || 0.0;
+    const navSteerBs = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+      ? Number(obs.minimapNearSteer)
+      : ((obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer))) ? Number(obs.minimapNavSteer) : 0.0);
+    const carsArrBs = (traffic && Array.isArray(traffic.cars)) ? traffic.cars : null;
+    const hasMovingSideCar = (sideSign) => {
+      if (!carsArrBs || carsArrBs.length === 0) return true;
+      for (let ci = 0; ci < carsArrBs.length; ci++) {
+        const car = carsArrBs[ci];
+        if (!car) continue;
+        const cxC = Number(car.cx) || 0;
+        const cyC = Number(car.cy) || 0;
+        const dC = Number(car.dist !== undefined ? car.dist : 1.0);
+        const parkedCornerFender = Boolean(
+          car.isParked === true &&
+          Math.abs(cxC) >= 0.72 &&
+          cyC >= 0.68 &&
+          Math.abs(Number(car.relVx) || 0) <= 0.18
+        );
+        if ((sideSign > 0 ? cxC >= 0.45 : cxC <= -0.45) && dC < 0.35 && !parkedCornerFender) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const effBlindRight = (blindSpotRight >= 0.45 && hasMovingSideCar(1)) ? blindSpotRight : 0.0;
+    const effBlindLeft = (blindSpotLeft >= 0.45 && hasMovingSideCar(-1)) ? blindSpotLeft : 0.0;
+    const hoodBs = (Array.isArray(obs.upperHoodLCR) && obs.upperHoodLCR.length >= 3) ? obs.upperHoodLCR : [0.80, uC, 0.80];
+    const uLBs = Number.isFinite(Number(hoodBs[0])) ? Number(hoodBs[0]) : 0.80;
+    const uRBs = Number.isFinite(Number(hoodBs[2])) ? Number(hoodBs[2]) : 0.80;
+    const urgentRightTurnBs = Boolean(gpsConfBs >= 0.50 && navSteerBs >= 0.50 && uRBs >= 0.60 && maxRightPole < 0.60);
+    const urgentLeftTurnBs = Boolean(gpsConfBs >= 0.50 && navSteerBs <= -0.50 && uLBs >= 0.60 && maxLeftPole < 0.60);
+
+    if (effBlindLeft >= 0.45 && effBlindRight >= 0.45) {
       // Squeezed between cars on BOTH sides -> hold steady straight lane!
       lx = clamp(lx, -0.10, 0.10);
-    } else if (blindSpotRight >= 0.45) {
-      const dampR = clamp(1.0 - (blindSpotRight - 0.45) / 0.45, 0.0, 1.0);
-      if (lx > 0.08 * dampR) lx = 0.08 * dampR;
-      if (blindSpotRight >= 0.70 && maxLeftPole < 0.72 && lx > -0.14) {
-        lx = -0.14;
+    } else if (effBlindRight >= 0.45) {
+      const dampR = clamp(1.0 - (effBlindRight - 0.45) / 0.45, 0.0, 1.0);
+      if (urgentRightTurnBs) {
+        if (lx > 0.25 * dampR + 0.10) lx = 0.25 * dampR + 0.10;
+        if (l2 <= 0.05) r2 = Math.min(r2, 0.24);
+      } else {
+        if (lx > 0.08 * dampR) lx = 0.08 * dampR;
+        if (effBlindRight >= 0.70 && maxLeftPole < 0.72 && lx > -0.14) {
+          lx = -0.14;
+        }
       }
-    } else if (blindSpotLeft >= 0.45) {
-      const dampL = clamp(1.0 - (blindSpotLeft - 0.45) / 0.45, 0.0, 1.0);
-      if (lx < -0.08 * dampL) lx = -0.08 * dampL;
-      if (blindSpotLeft >= 0.70 && maxRightPole < 0.72 && lx < 0.14) {
-        lx = 0.14;
+    } else if (effBlindLeft >= 0.45) {
+      const dampL = clamp(1.0 - (effBlindLeft - 0.45) / 0.45, 0.0, 1.0);
+      if (urgentLeftTurnBs) {
+        if (lx < -(0.25 * dampL + 0.10)) lx = -(0.25 * dampL + 0.10);
+        if (l2 <= 0.05) r2 = Math.min(r2, 0.24);
+      } else {
+        if (lx < -0.08 * dampL) lx = -0.08 * dampL;
+        if (effBlindLeft >= 0.70 && maxRightPole < 0.72 && lx < 0.14) {
+          lx = 0.14;
+        }
       }
     }
 

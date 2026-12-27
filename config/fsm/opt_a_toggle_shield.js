@@ -489,6 +489,11 @@
     let ownOrNonSedanEgoSec = 0;
     let sustainedOnFootSec = 0;
     let confirmedLowSedanSec = Number(globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__) || 0;
+    // v138-pit163 (#1129 E163 c07 f=3633): Protect Map-Card-confirmed stolen sellable sedans (`出售價值` + `註冊費`,
+    // zero `已登記`) from nighttime red taillight/brake-light false `egoOwnRedSuvRisk` bailouts!
+    // Strictly cleared on ANY vehicle exit (`sustainedOnFootSec >= 2.0`, bailout, or overturned escape) so unconfirmed
+    // Red SUVs STILL bail out instantly in 0.5s (100% Iron Law #2 compliant!).
+    let confirmedStolenSedanInSeat = Boolean(c.confirmedStolenSedan || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__);
     let bicycleRiderSec = 0;
     let destInMinimapHoldSec = 0;
     let destHomingCoastArmed = false;
@@ -1099,6 +1104,7 @@
         causalVehicleLatched = false;
         vehicleConfirmedDriven = false;
         globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+        globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
         return {
           ok: true,
           reason: "overturned_car_escaped",
@@ -1163,6 +1169,7 @@
         causalVehicleLatched = false;
         vehicleConfirmedDriven = false;
         globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+        globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
         return {
           ok: true,
           reason: "overturned_car_escaped",
@@ -3360,7 +3367,9 @@
         sustainedOnFootSec += dt;
         if (sustainedOnFootSec >= 2.0) {
           confirmedLowSedanSec = 0;
+          confirmedStolenSedanInSeat = false;
           globalThis.__CONFIRMED_LOW_SEDAN_SLICE_SEC__ = 0;
+          globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
         }
         if (sustainedOnFootSec >= 2.0 && pcDriveNow && pcDriveNow.visible && pcDriveNow.distNorm < 0.35) {
           personalCarNearOnFootSec = 3.0;
@@ -3401,12 +3410,20 @@
         commercialIsGeometryOnly &&
         confirmedLowSedanSec >= 1.5
       );
+      // v138-pit163 (#1129 E163 c07 f=3633 `$9,000` blue `冒險家 野牛` taillight false bailout cure):
+      // Once Pay 'n' Spray Map Card confirmed this vehicle is a stolen sellable car (`confirmedStolenSedanInSeat`,
+      // `出售價值` + `註冊費`, ZERO `已登記`) OR we drove a confirmed non-red sedan with active Pay 'n' Spray GPS for
+      // `>= 15.0s`, suppress visual-only nighttime red brake-light/taillight `egoOwnRedSuvRisk` bailouts!
+      const immuneToNightTaillightRedSuv = Boolean(
+        confirmedStolenSedanInSeat ||
+        (confirmedLowSedanSec >= 15.0 && everSawGps)
+      );
       const ownOrNonSedanNow = Boolean(
         !allDrivingOff &&
         obs.s1 === "in_vehicle" && (
-          personalCarVanishedOnBoard ||
+          (personalCarVanishedOnBoard && !immuneToNightTaillightRedSuv) ||
           (egoClsNow && (
-            egoClsNow.ownRedSuv ||
+            (egoClsNow.ownRedSuv && !immuneToNightTaillightRedSuv) ||
             (egoClsNow.unsellableCommercial && !sedanImmuneToPassingBoxyOverlap)
           ))
         )
