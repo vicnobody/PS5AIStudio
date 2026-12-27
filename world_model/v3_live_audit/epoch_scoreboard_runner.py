@@ -739,10 +739,21 @@ def _compute_q_drive(
 class EpochScoreEngine:
     """Honest, monotonic base-value B(t) + survival multiplier A(t) + quality Q_drive + derivative dS/dt engine (Scoreboard V2)."""
 
-    def __init__(self, epoch_id: int, duration_sec: int = 600, started_at_iso: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        epoch_id: int,
+        duration_sec: int = 600,
+        started_at_iso: Optional[str] = None,
+        driving_mode: str = "sf_100pct",
+        takeover_act_conf: float = 1.01,
+        takeover_ood_conf: float = 1.01,
+    ) -> None:
         self.epoch_id = int(epoch_id)
         self.duration_sec = int(duration_sec)
         self.started_at_iso = started_at_iso or datetime.now().astimezone().isoformat(timespec="seconds")
+        self.driving_mode: str = str(driving_mode or "sf_100pct")
+        self.takeover_act_conf: float = float(takeover_act_conf)
+        self.takeover_ood_conf: float = float(takeover_ood_conf)
         self.phase = "RUNNING"
         self.score_version: int = 2
 
@@ -2328,6 +2339,9 @@ class EpochScoreEngine:
             "schemaVersion": 2,
             "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
+            "drivingMode": self.driving_mode,
+            "takeoverActConf": round(self.takeover_act_conf, 4),
+            "takeoverOodConf": round(self.takeover_ood_conf, 4),
             "phase": self.phase,
             "startedAt": self.started_at_iso,
             "updatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -2380,6 +2394,9 @@ class EpochScoreEngine:
         return {
             "scoreVersion": self.score_version,
             "epochId": self.epoch_id,
+            "drivingMode": self.driving_mode,
+            "takeoverActConf": round(self.takeover_act_conf, 4),
+            "takeoverOodConf": round(self.takeover_ood_conf, 4),
             "startedAt": self.started_at_iso,
             "endedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
             "durationSec": round(self.elapsed_sec, 1),
@@ -2911,8 +2928,48 @@ def render_epoch_chart_png(
 # Live Runner (:8766 orchestration + bounded 60Hz 0%-HUD clip rotation)
 # ==============================================================================
 
-def _ensure_100pct_sf_and_main_loop(base_url: str, hotload_manifest: bool = True) -> Dict[str, Any]:
-    report: Dict[str, Any] = {"ok": True, "steps": []}
+def _build_driving_overrides_payload(
+    cur_ov: Optional[Dict[str, Any]],
+    hybrid_gf: bool = False,
+    takeover_act_conf: float = 0.60,
+    takeover_ood_conf: float = 0.35,
+) -> Tuple[Dict[str, Any], str, float, float]:
+    """Build merged /api/v3/fsm/overrides payload for default 100% SF (1.01/1.01) or --hybrid-gf Hybrid 2.0 thresholds."""
+    driving_mode = "hybrid_gf_sf" if hybrid_gf else "sf_100pct"
+    eff_act = round(float(takeover_act_conf), 4) if hybrid_gf else 1.01
+    eff_ood = round(float(takeover_ood_conf), 4) if hybrid_gf else 1.01
+    ov_body: Dict[str, Any] = {}
+    if isinstance(cur_ov, dict):
+        for k, v in cur_ov.items():
+            if k not in ("ok", "minimalFSM"):
+                ov_body[k] = json.loads(json.dumps(v))
+    node_params = ov_body.setdefault("nodeParams", {})
+    if isinstance(node_params, dict):
+        for k in ("opt_a_toggle_shield", "opt_a_driving_shield"):
+            sub = node_params.setdefault(k, {})
+            if isinstance(sub, dict):
+                sub["takeoverActConf"] = eff_act
+                sub["takeoverOodConf"] = eff_ood
+    return ov_body, driving_mode, eff_act, eff_ood
+
+
+def _ensure_100pct_sf_and_main_loop(
+    base_url: str,
+    hotload_manifest: bool = True,
+    hybrid_gf: bool = False,
+    takeover_act_conf: float = 0.60,
+    takeover_ood_conf: float = 0.35,
+) -> Dict[str, Any]:
+    driving_mode = "hybrid_gf_sf" if hybrid_gf else "sf_100pct"
+    eff_act = round(float(takeover_act_conf), 4) if hybrid_gf else 1.01
+    eff_ood = round(float(takeover_ood_conf), 4) if hybrid_gf else 1.01
+    report: Dict[str, Any] = {
+        "ok": True,
+        "drivingMode": driving_mode,
+        "takeoverActConf": eff_act,
+        "takeoverOodConf": eff_ood,
+        "steps": [],
+    }
 
     # 1. Ensure autoStartMinimalFSM + defaultMinimalFSMEntrySkill = main_loop
     st, res = _http_json(
@@ -2923,20 +2980,25 @@ def _ensure_100pct_sf_and_main_loop(base_url: str, hotload_manifest: bool = True
     )
     report["steps"].append({"step": "config", "status": st, "ok": bool(res.get("ok"))})
 
-    # 2. Merge & enforce 100% SF overrides (takeoverActConf=1.01, takeoverOodConf=1.01)
+    # 2. Merge & enforce driving mode overrides (default 100% SF 1.01/1.01, or --hybrid-gf Hybrid 2.0 thresholds)
     st_get, cur_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="GET", timeout=3.0)
-    ov_body: Dict[str, Any] = {}
-    if st_get == 200 and isinstance(cur_ov, dict):
-        ov_body = {k: v for k, v in cur_ov.items() if k not in ("ok", "minimalFSM")}
-    node_params = ov_body.setdefault("nodeParams", {})
-    if isinstance(node_params, dict):
-        for k in ("opt_a_toggle_shield", "opt_a_driving_shield"):
-            sub = node_params.setdefault(k, {})
-            if isinstance(sub, dict):
-                sub["takeoverActConf"] = 1.01
-                sub["takeoverOodConf"] = 1.01
+    ov_body, driving_mode, eff_act, eff_ood = _build_driving_overrides_payload(
+        cur_ov if (st_get == 200 and isinstance(cur_ov, dict)) else None,
+        hybrid_gf=hybrid_gf,
+        takeover_act_conf=takeover_act_conf,
+        takeover_ood_conf=takeover_ood_conf,
+    )
     st_post, res_ov = _http_json(f"{base_url}/api/v3/fsm/overrides", method="POST", body=ov_body, timeout=3.0)
-    report["steps"].append({"step": "overrides_100pct_sf", "status": st_post, "ok": bool(res_ov.get("ok"))})
+    report["steps"].append(
+        {
+            "step": "overrides_hybrid_gf_sf" if hybrid_gf else "overrides_100pct_sf",
+            "drivingMode": driving_mode,
+            "takeoverActConf": eff_act,
+            "takeoverOodConf": eff_ood,
+            "status": st_post,
+            "ok": bool(res_ov.get("ok")),
+        }
+    )
 
     # 3. Optional hot-load from config/fsm/fsm_bundle_manifest.json if present
     if hotload_manifest and BUNDLE_MANIFEST_PATH.exists():
@@ -3181,7 +3243,20 @@ def run_live_epoch(args: argparse.Namespace) -> int:
             settle_rep = _wait_for_ai_slot_load_complete(base_url, min_wait_sec=14.0, max_wait_sec=28.0)
             print(f"[epoch {epoch_id:02d}] load_ai_slot settle: {json.dumps(settle_rep)}")
 
-    engine = EpochScoreEngine(epoch_id=epoch_id, duration_sec=duration_sec)
+    hybrid_gf = bool(getattr(args, "hybrid_gf", False))
+    takeover_act_conf = float(getattr(args, "takeover_act_conf", 0.60))
+    takeover_ood_conf = float(getattr(args, "takeover_ood_conf", 0.35))
+    driving_mode = "hybrid_gf_sf" if hybrid_gf else "sf_100pct"
+    eff_act_conf = round(takeover_act_conf, 4) if hybrid_gf else 1.01
+    eff_ood_conf = round(takeover_ood_conf, 4) if hybrid_gf else 1.01
+
+    engine = EpochScoreEngine(
+        epoch_id=epoch_id,
+        duration_sec=duration_sec,
+        driving_mode=driving_mode,
+        takeover_act_conf=eff_act_conf,
+        takeover_ood_conf=eff_ood_conf,
+    )
     stop_flag = {"stop": False}
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -3236,8 +3311,17 @@ def run_live_epoch(args: argparse.Namespace) -> int:
             engine.clips[-1]["durationSec"] = _safe_float(res_s.get("durationSec"), 0.0)
             engine.clips[-1]["frameCount"] = _safe_int(res_s.get("frameCount"), 0)
 
-    print(f"[epoch {epoch_id:02d}] Configuring 100% SF + main_loop on {base_url} ...")
-    setup_rep = _ensure_100pct_sf_and_main_loop(base_url, hotload_manifest=(not args.no_hotload))
+    print(
+        f"[epoch {epoch_id:02d}] Configuring {driving_mode} "
+        f"(takeoverActConf={eff_act_conf:.2f}, takeoverOodConf={eff_ood_conf:.2f}) + main_loop on {base_url} ..."
+    )
+    setup_rep = _ensure_100pct_sf_and_main_loop(
+        base_url,
+        hotload_manifest=(not args.no_hotload),
+        hybrid_gf=hybrid_gf,
+        takeover_act_conf=takeover_act_conf,
+        takeover_ood_conf=takeover_ood_conf,
+    )
     print(f"[epoch {epoch_id:02d}] Setup: {json.dumps(setup_rep)}")
 
     # Pre-start Chiaki self-healing: if connected == false at launch, auto disconnect -> 2s -> connect!
@@ -3385,7 +3469,13 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                     else:
                         stop_r = "empty_call_stack_halt"
                     engine.record_k2_stop_incident(detail=f"{stop_r} ({k2_halted_cont_sec:.0f}s)")
-                    heal_rep = _ensure_100pct_sf_and_main_loop(base_url, hotload_manifest=(not args.no_hotload))
+                    heal_rep = _ensure_100pct_sf_and_main_loop(
+                        base_url,
+                        hotload_manifest=(not args.no_hotload),
+                        hybrid_gf=hybrid_gf,
+                        takeover_act_conf=takeover_act_conf,
+                        takeover_ood_conf=takeover_ood_conf,
+                    )
                     _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
                     print(f"[epoch {epoch_id:02d}] FSM Auto-Heal ({stop_r}): {json.dumps(heal_rep)}")
                     k2_halted_cont_sec = 0.0
@@ -4750,6 +4840,56 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     is_frz, _, stale_s = ft.update({"connected": False}, 1.0)
     assert (not is_frz) and stale_s == 0.0
 
+    # Scoreboard V2 Audit #27 & #28 (#1607 --hybrid-gf / --takeover-act-conf / --takeover-ood-conf CLI + Override Builder):
+    # 27) Default (no --hybrid-gf) preserves 100% SF (takeoverActConf=1.01, takeoverOodConf=1.01, drivingMode="sf_100pct")
+    a_def = parse_args([])
+    assert a_def.hybrid_gf is False and abs(a_def.takeover_act_conf - 0.60) < 1e-6 and abs(a_def.takeover_ood_conf - 0.35) < 1e-6
+    sample_ov = {
+        "ok": True,
+        "version": 1,
+        "stageMasks": {"driving": True},
+        "nodeParams": {
+            "opt_a_toggle_shield": {"wRoad": 0.34, "takeoverActConf": 0.60, "takeoverOodConf": 0.35},
+            "opt_a_driving_shield": {"wRoad": 0.34, "takeoverActConf": 0.60, "takeoverOodConf": 0.35},
+        },
+    }
+    ov_sf, mode_sf, act_sf, ood_sf = _build_driving_overrides_payload(sample_ov, hybrid_gf=False)
+    assert mode_sf == "sf_100pct" and act_sf == 1.01 and ood_sf == 1.01
+    assert "ok" not in ov_sf and ov_sf["stageMasks"] == {"driving": True}
+    for k_node in ("opt_a_toggle_shield", "opt_a_driving_shield"):
+        assert ov_sf["nodeParams"][k_node]["takeoverActConf"] == 1.01
+        assert ov_sf["nodeParams"][k_node]["takeoverOodConf"] == 1.01
+        assert ov_sf["nodeParams"][k_node]["wRoad"] == 0.34
+    assert payload["drivingMode"] == "sf_100pct" and payload["takeoverActConf"] == 1.01 and payload["takeoverOodConf"] == 1.01
+    hist_def = eng.to_history_entry()
+    assert hist_def["drivingMode"] == "sf_100pct" and hist_def["takeoverActConf"] == 1.01 and hist_def["takeoverOodConf"] == 1.01
+
+    # 28) --hybrid-gf pushes Hybrid 2.0 thresholds (0.60/0.35 default & custom overrides) and tags drivingMode="hybrid_gf_sf"
+    a_hyb = parse_args(["--hybrid-gf"])
+    assert a_hyb.hybrid_gf is True and abs(a_hyb.takeover_act_conf - 0.60) < 1e-6 and abs(a_hyb.takeover_ood_conf - 0.35) < 1e-6
+    ov_hyb, mode_hyb, act_hyb, ood_hyb = _build_driving_overrides_payload(
+        sample_ov, hybrid_gf=a_hyb.hybrid_gf, takeover_act_conf=a_hyb.takeover_act_conf, takeover_ood_conf=a_hyb.takeover_ood_conf
+    )
+    assert mode_hyb == "hybrid_gf_sf" and act_hyb == 0.60 and ood_hyb == 0.35
+    for k_node in ("opt_a_toggle_shield", "opt_a_driving_shield"):
+        assert ov_hyb["nodeParams"][k_node]["takeoverActConf"] == 0.60
+        assert ov_hyb["nodeParams"][k_node]["takeoverOodConf"] == 0.35
+        assert ov_hyb["nodeParams"][k_node]["wRoad"] == 0.34
+    a_cust = parse_args(["--hybrid-gf", "--takeover-act-conf", "0.55", "--takeover-ood-conf", "0.30"])
+    ov_cust, mode_cust, act_cust, ood_cust = _build_driving_overrides_payload(
+        sample_ov, hybrid_gf=a_cust.hybrid_gf, takeover_act_conf=a_cust.takeover_act_conf, takeover_ood_conf=a_cust.takeover_ood_conf
+    )
+    assert mode_cust == "hybrid_gf_sf" and act_cust == 0.55 and ood_cust == 0.30
+    assert ov_cust["nodeParams"]["opt_a_toggle_shield"]["takeoverActConf"] == 0.55
+    assert ov_cust["nodeParams"]["opt_a_driving_shield"]["takeoverOodConf"] == 0.30
+    eng_hyb = EpochScoreEngine(epoch_id=221, duration_sec=60, driving_mode="hybrid_gf_sf", takeover_act_conf=0.60, takeover_ood_conf=0.35)
+    p_hyb = eng_hyb.to_live_payload()
+    h_hyb = eng_hyb.to_history_entry()
+    assert p_hyb["drivingMode"] == "hybrid_gf_sf" and p_hyb["takeoverActConf"] == 0.60 and p_hyb["takeoverOodConf"] == 0.35
+    assert h_hyb["drivingMode"] == "hybrid_gf_sf" and h_hyb["takeoverActConf"] == 0.60 and h_hyb["takeoverOodConf"] == 0.35
+    json.dumps(p_hyb, allow_nan=False)
+    json.dumps(h_hyb, allow_nan=False)
+
     # Verify allow_nan=False strict JSON round-trip
     raw_json = json.dumps(payload, allow_nan=False)
     reparsed = json.loads(raw_json)
@@ -4768,7 +4908,7 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
         assert len(png_bytes) > 15000, f"PNG suspiciously small: {len(png_bytes)} bytes"
 
     print(
-        f"[SELF-TEST PASS] Scoreboard V2 (26/26 audits OK) | B={payload['current']['B']:.1f} | "
+        f"[SELF-TEST PASS] Scoreboard V2 (28/28 audits OK) | B={payload['current']['B']:.1f} | "
         f"S={payload['current']['S']:.1f} (legacy={payload['current']['legacyScore']:.1f}, Q={payload['current']['Q_drive']:.2f}x) | "
         f"dS={payload['current']['dS']:+.2f}/s | T_dead={payload['current']['T_dead_min']:.3f}m | A={payload['current']['A']:.3f} | "
         f"milestones={payload['milestoneCounts']} | PNG={len(png_bytes)} bytes"
@@ -4784,6 +4924,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--clip-chunk-sec", type=int, default=90, help="Max bounded 60Hz clip chunk length in seconds (<= 90)")
     p.add_argument("--no-clips", action="store_true", help="Disable 60Hz clip recording")
     p.add_argument("--no-hotload", action="store_true", help="Skip auto hot-loading fsm_bundle_manifest.json")
+    p.add_argument("--hybrid-gf", action="store_true", help="Enable Hybrid 2.0 GF+SF driving mode (pushes --takeover-act-conf/--takeover-ood-conf instead of 100%% SF 1.01/1.01)")
+    p.add_argument("--takeover-act-conf", type=float, default=0.60, help="Hybrid 2.0 takeoverActConf threshold when --hybrid-gf is set (default 0.60)")
+    p.add_argument("--takeover-ood-conf", type=float, default=0.35, help="Hybrid 2.0 takeoverOodConf threshold when --hybrid-gf is set (default 0.35)")
     p.add_argument("--skip-pause-exit", action="store_true", help="Preserve active interior shop UI at epoch start")
     p.add_argument("--load-ai-slot", type=int, default=None, help="Optional read-only AI fixture slot 2..6 to load before epoch (NEVER saves)")
     p.add_argument("--self-test", action="store_true", help="Run synthetic 60s self-test + PNG render + JSON audit")
