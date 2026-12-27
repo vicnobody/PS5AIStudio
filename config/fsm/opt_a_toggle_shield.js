@@ -2813,9 +2813,49 @@
         closeBayStallSec = 0;
       }
 
+      // v148-pit175 (#1195/#1196 E175 c03 f=1465..1510 & f=2120..2260 Downtown Pay 'n' Spray 21ft early right-turn cure!):
+      // When the Pay 'n' Spray garage is recessed behind a storefront building (`BRAWLS LIBERTY CITY`), `destInMinimap`
+      // turns true `54..94 ft` BEFORE the alley opening (`destDistNorm=0.37..0.52, destBearing=+0.65..+0.82`) while live
+      // Mint-Cyan GPS (`gps >= 0.45`) still directs STRAIGHT along the street (`|minimapNearSteer| <= 0.28` or opposite
+      // `destBearing`), `minimapFarSteer` points toward the upcoming alley, and the building side has ZERO asphalt
+      // (`sideRoadMax < 0.18`). Defer crow-flies `final_garage_homing` until the alley opens or GPS clears!
+      const liveBearHom = (routeHoming && Number.isFinite(Number(routeHoming.destBearing)))
+        ? clamp(Number(routeHoming.destBearing), -1.0, 1.0)
+        : 0.0;
+      const gpsConfHom = Number(obs.minimapGpsConf) || 0.0;
+      const nearSteerHom = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+        ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0)
+        : ((obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+          ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+          : 0.0);
+      const farSteerHom = (obs.minimapFarSteer !== undefined && obs.minimapFarSteer !== null && Number.isFinite(Number(obs.minimapFarSteer)))
+        ? clamp(Number(obs.minimapFarSteer), -1.0, 1.0)
+        : 0.0;
+      const r9Hom = (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) ? obs.corridorRoad9 : null;
+      let sideRoadMaxHom = 1.0;
+      if (r9Hom) {
+        sideRoadMaxHom = liveBearHom >= 0
+          ? Math.max(Number(r9Hom[6]) || 0, Number(r9Hom[7]) || 0, Number(r9Hom[8]) || 0)
+          : Math.max(Number(r9Hom[0]) || 0, Number(r9Hom[1]) || 0, Number(r9Hom[2]) || 0);
+      }
+      const routeSteer0Hom = (routeHoming && Array.isArray(routeHoming.steer4) && routeHoming.steer4.length >= 1 && Number.isFinite(Number(routeHoming.steer4[0])))
+        ? clamp(Number(routeHoming.steer4[0]), -1.0, 1.0)
+        : 0.0;
+      const deferHomingForBuildingWall = Boolean(
+        liveDestInH &&
+        liveDestDistH >= 0.22 &&
+        gpsConfHom >= 0.45 &&
+        Math.abs(liveBearHom) >= 0.50 &&
+        (Math.abs(nearSteerHom) <= 0.28 || (nearSteerHom * liveBearHom) <= 0.05) &&
+        (routeSteer0Hom * liveBearHom) < 0.35 &&
+        (farSteerHom * liveBearHom) >= 0.45 &&
+        (!r9Hom || sideRoadMaxHom < 0.20 || Math.abs(nearSteerHom) <= 0.22)
+      );
+
       const inFinalGarageHoming = Boolean(
         !activeTag &&
         !ocrFarFromShopNow &&
+        !deferHomingForBuildingWall &&
         inCourtyardVehicleNow &&
         !k3EngineOff &&
         !allDrivingOff &&

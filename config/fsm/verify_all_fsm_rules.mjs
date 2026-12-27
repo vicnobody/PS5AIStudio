@@ -18719,6 +18719,152 @@ test("Pit Stop 174 (#1191 v147-pit174 — 4/4 Reviewer Nit #1190 Double-Relevel 
   assert.ok(Math.abs(negRySec) <= posRySec * 1.15 + 0.12, `must NOT over-unwind camera upward! pos=${posRySec.toFixed(2)} neg=${negRySec.toFixed(2)}`);
 });
 
+test("Pit Stop 175 (#1195/#1196 v148-pit175 — 1/4 Delayed Map-Card `對州際'97班森沒有興趣` Catch on E175 c01 f=2835->2857): (a) `inspectPayNSprayMapCardOcr` classifies `5 對州際'97班森沒有興趣` as immediate `heavyUnsellableCard: true` (Row 0 abort!), (b) `set_paynspray_waypoint` catches 1.2s delayed fade-in BEFORE pressing `cross` AND catches post-`cross` fade-in via belt-and-suspenders check -> `mapcard_unsellable_vehicle_abort, abortVehicle: true`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const card = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "5 對州際'97班森沒有興趣", "能提供載具維修與重新噴漆以降"],
+  });
+  assert.equal(card.heavyUnsellableCard, true, "對州際'97班森沒有興趣 MUST be heavyUnsellableCard=true (immediate Row 0 abort!)");
+  assert.equal(card.abortUnsellable, true);
+  assert.equal(card.noInterestBranch, false);
+
+  // (b) 1.55s pre-`cross` read window catches 1.2s delayed fade-in (E175 c01 f=2835->2857) BEFORE pressing `cross`!
+  const hMap = createHost({
+    matcher: () => 0.0,
+    extraScripts: [
+      `registerSkill("navigate_menu_atlas", function* (_ctx, cfg) {
+         return { ok: true, reason: "expanded", target: cfg.target, stepsUsed: 3 };
+       });
+       globalThis.navigate_menu_atlas = function () {};`,
+    ],
+  });
+  hMap.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, target: "給點顏色噴漆店", branchIndex: 0 });
+  let res = null, pressedCross = false, closedCircle = false;
+  for (let i = 0; i < 60; i++) {
+    const crisp = i >= 12; // 1.2s fade-in (would have missed old 0.95s window!)
+    const r = hMap.tick(makeObs({
+      dt: 0.10, s1: i < 20 ? "map" : "in_vehicle",
+      v3LiveOCRSample: crisp
+        ? ["給點顏色噴漆店 - 市中心", "5 對州際'97班森沒有興趣", "能提供載具維修與重新噴漆以降"]
+        : ["0.63英", "給點顏色隤不店，市中心", "沒有即近-"],
+    }));
+    if (r.done) { res = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (Array.isArray(r.action.buttons) && r.action.buttons.includes("cross")) pressedCross = true;
+    if (r.action.tag === "pos:mapcard_unsellable_or_own_car_abort") closedCircle = true;
+  }
+  assert.equal(pressedCross, false, "1.55s Map-Card OCR wait must catch 1.2s delayed 班森 rejection BEFORE pressing cross!");
+  assert.equal(closedCircle, true, "must cleanly close map via pos:mapcard_unsellable_or_own_car_abort!");
+  assert.ok(res && res.abortVehicle === true && res.reason === "mapcard_unsellable_vehicle_abort", `must abort Benson box truck, got ${JSON.stringify(res)}`);
+
+  // (c) Post-`cross` belt-and-suspenders fallback: even if wait was overridden short (`0.5s`) and OCR clears AFTER `cross`, STILL aborts!
+  hMap.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, target: "給點顏色噴漆店", branchIndex: 0, mapCardOcrWaitSec: 0.50 });
+  let resPost = null;
+  for (let i = 0; i < 60; i++) {
+    const crispPost = i >= 8;
+    const r = hMap.tick(makeObs({
+      dt: 0.10, s1: i < 22 ? "map" : "in_vehicle",
+      v3LiveOCRSample: crispPost
+        ? ["給點顏色噴漆店 - 市中心", "5 對州際'97班森沒有興趣", "能提供載具維修與重新噴漆以降"]
+        : ["0.63英", "給點顏色隤不店，市中心", "沒有即近-"],
+    }));
+    if (r.done) { resPost = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(resPost && resPost.abortVehicle === true && resPost.detectedPostTap === true, `post-X check must catch late Benson rejection, got ${JSON.stringify(resPost)}`);
+});
+
+test("Pit Stop 175 (#1195/#1196 v148-pit175 — 2/4 Nighttime Benson Box-Truck Own-Banner Instant Bailout on E175 c04 f=236): `OCR=['州際', \"'97 班森\"]` triggers instant `own_car_or_nonsedan_bailout` EVEN at pitch-black night when `egoTopY=0.542, egoTallBoxy=false`, while sellable `亞班尼 騎兵 XL` NEVER false-bails!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, exitOnK3: true });
+  let bailRes = null;
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.25, motion: 3.0, flowMagMean: 0.03,
+      v3LiveOCRSample: ["州際", "'97 班森"], // exact E175 c04 f=236!
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.50, egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.36, egoOwnRedSuvRisk: false, egoRedFrac: 0.01 } },
+    }));
+    if (r.done) { bailRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+  }
+  assert.ok(bailRes && bailRes.reason === "own_car_or_nonsedan_bailout" && bailRes.unsellableCommercial === true, `must return own_car_or_nonsedan_bailout, got ${JSON.stringify(bailRes)}`);
+
+  // Negative control: sellable `亞班尼 騎兵 XL` SUV -> ZERO bailout!
+  const hOk = createHost({ matcher: () => 0.0 });
+  hOk.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, exitOnK3: true });
+  let okRes = null;
+  for (let i = 0; i < 35; i++) {
+    const r = hOk.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.30, motion: 3.5, flowMagMean: 0.04,
+      v3LiveOCRSample: ["亞班尼", "騎兵 XL"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45, egoVehicle: { egoTallBoxy: false, egoTopY: 0.542, egoHeightFrac: 0.36, egoOwnRedSuvRisk: false, egoRedFrac: 0.02 } },
+    }));
+    if (r.done) { okRes = r.result; break; }
+  }
+  assert.ok(!okRes || okRes.reason !== "own_car_or_nonsedan_bailout", `sellable SUV must NEVER bail out, got ${JSON.stringify(okRes)}`);
+});
+
+test("Pit Stop 175 (#1195/#1196 v148-pit175 — 3/4 Downtown Pay 'n' Spray 21ft Early Right-Turn Deferral on E175 c03 f=1465..2260): while GPS is live (`gps>=0.45`) and `destInMinimap` points sharply sideways through the `BRAWLS` wall (`dist=0.46, brg=+0.73, near=-0.04, far=+0.99, R[6..8]=[0,0,0]`), DEFERS `pos:final_garage_homing` and stays on street `pos:corridor_sf_drive`!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true });
+  let homingTicks = 0, streetTicks = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.28, motion: 3.5, flowMagMean: 0.035, minimapDiff: 5.0,
+      minimapGpsConf: 0.90, minimapNearSteer: -0.04, minimapFarSteer: 0.99, minimapTurnAhead: 1.0,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.46, destBearing: 0.73 },
+      upperHoodLCR: [0.75, 0.72, 0.75],
+      corridorDepth9: [0.75, 0.78, 0.85, 0.86, 0.72, 0.81, 0.81, 0.68, 0.61],
+      corridorRoad9:  [0.0, 0.0, 0.25, 0.55, 0.65, 0.30, 0.0, 0.0, 0.0], // solid BRAWLS building on right!
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:final_garage_homing") homingTicks++;
+    if (r.action.tag === "pos:corridor_sf_drive") streetTicks++;
+  }
+  assert.equal(homingTicks, 0, `must DEFER final_garage_homing through BRAWLS wall while road is straight, got homingTicks=${homingTicks}`);
+  assert.ok(streetTicks >= 15, `must stay in pos:corridor_sf_drive down street until alley opens, got streetTicks=${streetTicks}`);
+});
+
+test("Pit Stop 175 (#1195/#1196 v148-pit175 — 4/4 Final Garage Homing Positive Control): once alley opens (`near=+0.45, R[6..8]=[0.4,0.5,0.3]`) OR inside courtyard (`gps=0.0, dist=0.45, brg=+0.73`), `pos:final_garage_homing` engages immediately!", () => {
+  // (a) Alley opens (`near=+0.45`, road open on right!)
+  const hAlley = createHost({ matcher: () => 0.0 });
+  hAlley.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true });
+  let alleyHoming = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = hAlley.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.22, motion: 3.0, flowMagMean: 0.03, minimapDiff: 4.0,
+      minimapGpsConf: 0.85, minimapNearSteer: 0.45, minimapFarSteer: 0.70, minimapTurnAhead: 0.80,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.42, destBearing: 0.72 },
+      upperHoodLCR: [0.75, 0.75, 0.75],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.75, 0.75, 0.75],
+      corridorRoad9:  [0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.4, 0.5, 0.3],
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:final_garage_homing") alleyHoming++;
+  }
+  assert.ok(alleyHoming >= 8, `once alley opens (near=+0.45, R678 open), final_garage_homing must engage, got ${alleyHoming}`);
+
+  // (b) Inside courtyard (`gps=0.0`, concrete forecourt `R=0`, `dist=0.45, brg=+0.73`)
+  const hYard = createHost({ matcher: () => 0.0 });
+  hYard.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true });
+  let yardHoming = 0;
+  for (let i = 0; i < 10; i++) {
+    const r = hYard.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, egoSpeed: 0.18, motion: 2.5, flowMagMean: 0.025, minimapDiff: 3.0,
+      minimapGpsConf: 0.0, minimapNearSteer: 0.0, minimapFarSteer: 0.0,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.45, destBearing: 0.73 },
+      upperHoodLCR: [0.75, 0.75, 0.75],
+      corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.75, 0.75, 0.75],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:final_garage_homing") yardHoming++;
+  }
+  assert.ok(yardHoming >= 8, `inside concrete courtyard (gps=0), final_garage_homing must engage immediately, got ${yardHoming}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

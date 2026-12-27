@@ -3066,9 +3066,13 @@
     let trailerDetachPrompt = false;
     let explicitWorkPrompt = false;
     let busLiveryOcr = false;
-    // Pit Stop 120 (#978 v113) + Pit Stop 131 (#1014 v121 `麥霸子 猛騾`) + Pit Stop 134 (#1021 v122 `冒險家 過境者` van):
-    // Keep v111 ego-geometry gating intact so passing delivery trucks/Mules/vans never false-trigger on low sedans!
-    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者/i;
+    // Pit Stop 120 (#978 v113) + Pit Stop 131 (#1014 v121 `麥霸子 猛騾`) + Pit Stop 134 (#1021 v122 `冒險家 過境者` van)
+    // + v148-pit175 (#1195/#1196 E175 c01/c04 nighttime `州際 '97 班森` Benson box truck!):
+    // - `OWN_COMMERCIAL_BANNER_RE` matches bottom-left own-vehicle name banners (`班森`, `州際'97`, `猛龐`, `Benson`, `Pounder`, `Boxville`)
+    //   that NEVER appear on street billboards -> bails out in 0.5s even at pitch-black night when `egoTopY=0.542`!
+    // - Keep v111 ego-geometry gating intact on bus/livery words so passing delivery trucks/buses never false-trigger on low sedans!
+    const OWN_COMMERCIAL_BANNER_RE = /班森|州際\s*'?97|benson|猛龐|pounder|boxville/i;
+    const NON_SELLABLE_HEAVY_RE = /d7700|絕緻\s*d77|ocean'?s\s*booty|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville/i;
     if (obs && typeof obs === "object") {
       const flds = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
       for (let i = 0; i < flds.length; i++) {
@@ -3081,6 +3085,8 @@
           trailerDetachPrompt = true;
         }
         if (
+          OWN_COMMERCIAL_BANNER_RE.test(txt) ||
+          OWN_COMMERCIAL_BANNER_RE.test(compactTxt) ||
           compactTxt.indexOf("移動貨叉") >= 0 ||
           compactTxt.indexOf("貨叉") >= 0 ||
           compactTxt.indexOf("堆高機") >= 0 ||
@@ -3399,7 +3405,7 @@
     // OR full detail card missing `出售價值` IMMEDIATELY sets `abortUnsellable = true`!
     // Heavy/work vehicles AND bicycles (`華特羅姆`/`單車`/`單弹`/`自行車`/`腳踏車`/`lombike`/`bicycle`) set
     // `heavyUnsellableCard = true` (`noInterestBranch = false`) so Row 0 aborts immediately without checking branches 2..6!
-    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle/i;
+    const MAPCARD_HEAVY_RE = /d7700|絕緻\s*d77|猛騾|麥霸子\s*猛騾|maibatsu\s*mule|過境者|冒險家\s*過境者|班森|州際\s*'?97|benson|猛龐|pounder|boxville|貨櫃車|廂型貨車|堆高機|推高機|砂石車|水泥車|巴士|公車|客運|遊覽車|華特羅姆|單車|單弹|自行車|腳踏車|lombike|bicycle/i;
     const heavyUnsellableCard = Boolean(
       !abortOwnCar &&
       unsellableText &&

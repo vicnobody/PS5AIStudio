@@ -1161,7 +1161,9 @@
           : { hasCard: false, noVehicleOnFoot: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false, distMiles: null, tooClose: false, preferredRange: false };
         if (!isCardDecisive(mapCardRes) && c.skipMapCardWait !== true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
           let mcWaitT = 0;
-          const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 0.95;
+          // v148-pit175 (#1195/#1196 E175 c01 f=2835->2857): Wait up to 1.55s ONLY when OCR has not yet settled
+          // (`!isCardDecisive`), breaking immediately on tick 1 once `出售價值+註冊費` or `沒有興趣`/`已登記` settles!
+          const mcWindowSec = c.mapCardOcrWaitSec !== undefined ? Math.max(0.0, Number(c.mapCardOcrWaitSec)) : 1.55;
           while (mcWaitT < mcWindowSec && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
             const t0m = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
             yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_mapcard_ocr_read" };
@@ -1284,6 +1286,39 @@
       if (!alreadyMarkedAtlas) {
         yield* atlasTap(["cross"]);
         yield* atlasWait(atlasGapSec);
+        // v148-pit175 (#1195/#1196 E175 c01 f=2857): Belt-and-suspenders post-`X` Map-Card OCR check!
+        // If delayed map-card fade-in reveals `對州際'97班森沒有興趣` / `已登記` / `無載具可出售` during
+        // `set_paynspray_waypoint_wait`, IMMEDIATELY exit Map via `circle` and abort the unsellable vehicle!
+        const postCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
+          ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
+          : null;
+        if (postCardRes && (postCardRes.noVehicleOnFoot || postCardRes.abortOwnCar || postCardRes.heavyUnsellableCard || (postCardRes.abortUnsellable && !postCardRes.noInterestBranch))) {
+          globalThis.__PAYNSPRAY_REJECTED_BRANCHES__ = {};
+          globalThis.__PAYNSPRAY_REJECTED_TOTAL__ = 0;
+          for (let mcP = 0; mcP < 6 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu" || ctx.obs.s1 === "loading"); mcP++) {
+            if (ctx.obs.s1 === "loading") {
+              yield* atlasWait(0.35);
+              continue;
+            }
+            let atP = 0;
+            while (atP < 0.20 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+              yield { buttons: ["circle"], stage: "map_waypoint", tag: "pos:mapcard_unsellable_or_own_car_abort" };
+              atP += atlasDt(ctx.obs);
+            }
+            yield* atlasWait(0.40);
+          }
+          if (postCardRes.noVehicleOnFoot) {
+            return { ok: false, reason: "mapcard_no_vehicle_on_foot", noVehicleOnFoot: true, abortVehicle: false };
+          }
+          return {
+            ok: false,
+            reason: postCardRes.abortOwnCar ? "mapcard_own_registered_car_abort" : "mapcard_unsellable_vehicle_abort",
+            abortVehicle: true,
+            ownCarProtected: postCardRes.abortOwnCar,
+            unsellableVehicle: postCardRes.abortUnsellable,
+            detectedPostTap: true,
+          };
+        }
         if (isMapRemoveDestPromptActive(ctx, pbAtlas)) {
           verifiedAtlas = true;
         } else if (matchMapRemoveDestScore(ctx, pbAtlas) >= 0.28) {
