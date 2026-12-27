@@ -2273,15 +2273,17 @@ def _compute_rolling5_skill(
 
 def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]) -> Dict[str, Any]:
     now_local = datetime.now().astimezone()
-    sec_in_15m = (now_local.minute % 15) * 60 + now_local.second
-    is_run_window = sec_in_15m < 600
-    phase_label = "RUN 00–10m" if is_run_window else "PIT STOP 10–15m"
+    cycle_total_sec = 1800
+    run_duration_sec = 1500
+    sec_in_30m = (now_local.minute % 30) * 60 + now_local.second
+    is_run_window = sec_in_30m < run_duration_sec
+    phase_label = "RUN 00–25m" if is_run_window else "PIT STOP 25–30m"
     phase_code = "RUN" if is_run_window else "PIT_STOP"
-    rem_sec = (600 - sec_in_15m) if is_run_window else (900 - sec_in_15m)
+    rem_sec = (run_duration_sec - sec_in_30m) if is_run_window else (cycle_total_sec - sec_in_30m)
 
-    # Compute 24h extended sprint slot (Epoch 1..96 starting 19:00 local)
+    # Compute 24h sprint slot (30-min cycles: 48 slots/24h starting 19:00 local)
     mins_since_19 = ((now_local.hour - 19) % 24) * 60 + now_local.minute
-    sprint_slot = (mins_since_19 // 15) + 1 if mins_since_19 < 24 * 60 else 0
+    sprint_slot = (mins_since_19 // 30) + 1 if mins_since_19 < 24 * 60 else 0
 
     live_data: Optional[Dict[str, Any]] = None
     if SCOREBOARD_LIVE_PATH.exists():
@@ -2350,12 +2352,12 @@ def _read_scoreboard_payload(raw_status: Dict[str, Any], v3_data: Dict[str, Any]
         "clock": {
             "phase": phase_code,
             "phaseLabel": phase_label,
-            "secInCycle": sec_in_15m,
+            "secInCycle": sec_in_30m,
             "remainingSec": rem_sec,
-            "cycleTotalSec": 900,
-            "runDurationSec": 600,
+            "cycleTotalSec": cycle_total_sec,
+            "runDurationSec": run_duration_sec,
             "sprintSlot": sprint_slot,
-            "sprintTotal": 96,
+            "sprintTotal": 48,
         },
         "upstream": {
             "online": _upstream_online,
@@ -3458,7 +3460,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
     <button class="desk-only" id="bVis" onclick="toggleVideo()">👁 隱藏畫面</button>
     <button id="bConn" class="ok" onclick="act(lite.connected?'disconnect':'connect')">⚡ 連線</button>
     <button id="bAi" onclick="act(lite.aiRunning?'stop_ai':'start_ai')">▶ 開始 AI</button>
-    <a href="/scoreboard" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#1e1b4b);border:1px solid #38bdf8;color:#e0f2fe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🏆 15分計分板 ↗</a>
+    <a href="/scoreboard" style="text-decoration:none;background:linear-gradient(135deg,#0c4a6e,#1e1b4b);border:1px solid #38bdf8;color:#e0f2fe;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:800;white-space:nowrap;">🏆 30分計分板 ↗</a>
   </div>
 
   <nav class="tabs" aria-label="主導覽列">
@@ -3718,7 +3720,7 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
               <button type="button" class="sf-preset-btn" id="btnSfPreset0" onclick="applyWebTakeoverPreset('purenn')" title="設為 takeoverActConf=0.00 (純 V3.3 神經輸出)">🧠 純神經 0%</button>
               <button type="button" class="sf-preset-btn" onclick="setTab('tree')" style="border-color:#38bdf8;color:#7dd3fc;">🌳 Call Graph 圖</button>
               <a href="/api/v3/fsm/graph.html?autolive=1" target="_blank" class="sf-preset-btn" style="text-decoration:none;border-color:#34d399;color:#86efac;">🎛️ 節點編輯器 ↗</a>
-              <a href="/scoreboard" class="sf-preset-btn" style="text-decoration:none;border-color:#facc15;color:#fde047;background:#1e1b08;">🏆 15分 Epoch 計分板 ↗</a>
+              <a href="/scoreboard" class="sf-preset-btn" style="text-decoration:none;border-color:#facc15;color:#fde047;background:#1e1b08;">🏆 30分 Epoch 計分板 ↗</a>
             </div>
           </div>
 
@@ -9803,25 +9805,25 @@ a.chart-link:hover{text-decoration:underline;}
 <div class="wrap">
   <div class="topbar">
     <a class="back-btn" href="/">← 主控制台</a>
-    <span class="title">🏆 PS5 AI Studio · 15-Minute Epoch Live Scoreboard</span>
+    <span class="title">🏆 PS5 AI Studio · 30-Minute Epoch Live Scoreboard</span>
     <span class="pill mono" id="pUpstream">⚪ 連線讀取中...</span>
     <span class="pill mono" id="pEpochState">IDLE</span>
     <span class="pill mono" id="pSrvTime" style="margin-left:auto;">--:--:--</span>
   </div>
 
-  <!-- Live 15-Min Countdown Clock -->
+  <!-- Live 30-Min Countdown Clock (25m RUN / 5m PIT) -->
   <div class="clock-banner">
     <div>
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-        <span class="clock-badge run" id="clkBadge">🟢 RUN 00–10m</span>
+        <span class="clock-badge run" id="clkBadge">🟢 RUN 00–25m</span>
         <span class="mono" id="clkSlot" style="color:#cbd5e1;font-weight:800;">Epoch 1 / 48</span>
-        <span class="mono" id="clkMeta" style="color:#94a3b8;font-size:11px;">10m Live Track Run + 5m F1 Pit Stop</span>
+        <span class="mono" id="clkMeta" style="color:#94a3b8;font-size:11px;">25m Live Track Run + 5m F1 Pit Stop</span>
       </div>
       <div class="clock-bar"><div class="clock-bar-fill" id="clkBarFill" style="width:0%;background:#22c55e;"></div></div>
     </div>
     <div style="text-align:right;">
       <div style="font-size:10px;color:#94a3b8;font-weight:800;letter-spacing:.6px;" id="clkRemLbl">PHASE REMAINING</div>
-      <div class="clock-time mono" id="clkCountdown">10:00</div>
+      <div class="clock-time mono" id="clkCountdown">25:00</div>
     </div>
   </div>
 
@@ -10006,7 +10008,7 @@ function renderScoreSvg(series, milestones, durSec){
   const svg = document.getElementById('svgScore');
   const W = 1160, H = 250, x0 = 62, x1 = W - 18, y0 = 16, y1 = H - 24;
   const pw = x1 - x0, ph = y1 - y0;
-  const maxT = Math.max(durSec || 600, series.length ? series[series.length - 1].t : 60, 10);
+  const maxT = Math.max(durSec || 1500, series.length ? series[series.length - 1].t : 60, 10);
   const vals = series.length ? series.map(p => Number(p.S) || 0) : [0];
   let sMin = Math.min(0, ...vals), sMax = Math.max(100, Math.max(...vals) * 1.12);
   if (sMax - sMin < 1) sMax = sMin + 100;
@@ -10064,7 +10066,7 @@ function renderDerivSvg(series, durSec, milestones){
   const svg = document.getElementById('svgDeriv');
   const W = 1160, H = 155, x0 = 62, x1 = W - 18, y0 = 12, y1 = H - 20;
   const pw = x1 - x0, ph = y1 - y0, yMid = y0 + ph / 2;
-  const maxT = Math.max(durSec || 600, series.length ? series[series.length - 1].t : 60, 10);
+  const maxT = Math.max(durSec || 1500, series.length ? series[series.length - 1].t : 60, 10);
   const dsVals = series.length ? series.map(p => Number(p.dS) || 0) : [0];
   const maxAbs = Math.max(5, Math.max(...dsVals.map(v => Math.abs(v))) * 1.15);
   const sx = t => x0 + Math.max(0, Math.min(1, t / maxT)) * pw;
@@ -10564,17 +10566,20 @@ async function pollScoreboard(){
       upEl.style.color = '#94a3b8';
     }
 
-    // 15-Min Clock
+    // 30-Min Clock (25m RUN / 5m PIT, dynamic from server clock payload)
     const clk = d.clock || {};
+    const runDur = Number(clk.runDurationSec || 1500);
+    const cycTot = Number(clk.cycleTotalSec || 1800);
+    const pitDur = Math.max(60, cycTot - runDur);
     const isRun = clk.phase === 'RUN';
     const badge = document.getElementById('clkBadge');
     badge.className = 'clock-badge ' + (isRun ? 'run' : 'pit');
-    badge.textContent = (isRun ? '🟢 ' : '🟡 ') + (clk.phaseLabel || 'RUN 00–10m');
+    badge.textContent = (isRun ? '🟢 ' : '🟡 ') + (clk.phaseLabel || 'RUN 00–25m');
     document.getElementById('clkSlot').textContent = clk.sprintSlot ? `Sprint Slot ${clk.sprintSlot} / ${clk.sprintTotal || 48}` : 'Pre-Launch Standby (19:00 Start)';
     document.getElementById('clkCountdown').textContent = fmtMMSS(clk.remainingSec);
     document.getElementById('clkCountdown').style.color = isRun ? '#22d3ee' : '#facc15';
     document.getElementById('clkRemLbl').textContent = isRun ? 'RUN TIME REMAINING' : 'PIT STOP REMAINING';
-    const pct = isRun ? ((clk.secInCycle / 600) * 100) : (((clk.secInCycle - 600) / 300) * 100);
+    const pct = isRun ? ((Number(clk.secInCycle || 0) / runDur) * 100) : (((Number(clk.secInCycle || 0) - runDur) / pitDur) * 100);
     const fill = document.getElementById('clkBarFill');
     fill.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + '%';
     fill.style.background = isRun ? '#22c55e' : '#f59e0b';
@@ -10618,15 +10623,15 @@ async function pollScoreboard(){
       document.getElementById('sCurveMeta').textContent = `${(live.series || []).length} pts · updated ${live.updatedAt || '-'}`;
       document.getElementById('dsCurveMeta').textContent = `now ${dS >= 0 ? '+' : ''}${dS.toFixed(2)}/s`;
       renderChecklist(live.checklist);
-      renderScoreSvg(live.series || [], live.milestones || [], live.durationSec || 600);
-      renderDerivSvg(live.series || [], live.durationSec || 600, live.milestones || []);
+      renderScoreSvg(live.series || [], live.milestones || [], live.durationSec || 1500);
+      renderDerivSvg(live.series || [], live.durationSec || 1500, live.milestones || []);
       renderBreakdown(live.deadBreakdownSec, Number(cur.envInterruptSec || 0));
       renderEvents(live.milestones || []);
     } else {
-      epEl.textContent = 'STANDBY (READY FOR EPOCH 1)';
+      epEl.textContent = 'STANDBY (READY FOR NEXT EPOCH)';
       renderChecklist(DEFAULT_CHECKLIST);
-      renderScoreSvg([], [], 600);
-      renderDerivSvg([], 600);
+      renderScoreSvg([], [], 1500);
+      renderDerivSvg([], 1500);
       renderBreakdown({}, 0);
       renderEvents([]);
     }
