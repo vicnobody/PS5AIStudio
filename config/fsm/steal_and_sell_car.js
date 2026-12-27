@@ -1026,8 +1026,19 @@
 
     const checkConf = c.gpsAlreadyActiveConf !== undefined ? Number(c.gpsAlreadyActiveConf) : 0.30;
     const verifyConf = c.gpsVerifyConf !== undefined ? Number(c.gpsVerifyConf) : 0.30;
-    // Pit Stop 30 (#585 c08): NEVER open Pause/Map while standing on foot (GTA VI hides Pay 'n' Spray!).
-    if (!c.allowOnFoot && ctx.obs && ctx.obs.s1 === "on_foot") {
+    // Pit Stop 30 (#585 c08) + v136-pit161 (#1122 E161 c02 dark-hatchback `s1="on_foot"` GPS relock!):
+    // NEVER open Pause/Map while genuinely standing on foot (GTA VI hides Pay 'n' Spray!).
+    // When explicitly authorized by seated driving relock (`allowSeatedCrossModal: true`) AND strong
+    // cross-modal vehicle proof holds (`egoCarVisible === true && egoCarCoverage >= 0.35 && vehFrac >= 0.08`),
+    // permit opening the Pause Map even if VisionV31 flickers `s1 === "on_foot"` inside a dark sedan!
+    const seatedCrossModalOk = Boolean(
+      c.allowSeatedCrossModal === true &&
+      ctx.obs &&
+      ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
+      (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
+      (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
+    );
+    if (!c.allowOnFoot && !seatedCrossModalOk && ctx.obs && ctx.obs.s1 === "on_foot") {
       return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
     }
     // Pit Stop 43 (#652 Fix B) + Pit Stop 121 (#981 v114) + Pit Stop 137 (#1028 v123-pit137):
@@ -1498,12 +1509,26 @@
 
     for (let attempt = 1; attempt <= maxRetries && elapsed < maxTotalSec - 2.0; attempt++) {
       // 1) Closed-loop Open Pause Menu / Map check (retry opening if still in gameplay; works even when s1 is stale in_vehicle!)
+      // v136-pit161 (#1122 E161 c03 f=88 sunset false `isPauseLogoVisible` skipping `options`!):
+      // If vehicle is actively rolling in 3D gameplay (`minimapDiff >= 1.5 || egoSpeed >= 0.12` while not `menu`/`map`),
+      // NEVER let noisy sunset CV matches claim `menuOpened = true` — ALWAYS press `options` first!
       const probeBaseline = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
-      let menuOpened = isMapOrPauseObs(ctx.obs) ||
-        isPauseLogoVisible(ctx, probeBaseline) ||
-        matchCvSig(ctx, PAUSE_MENU_MAP_ROW_SIG) >= pauseMatchThresh ||
-        matchCat5RailSig(ctx, probeBaseline) >= cat5MatchThresh;
-      let alreadyInFullMap = String((ctx.obs && ctx.obs.s1) || "") === "map" || matchCat5RailSig(ctx, probeBaseline) >= cat5MatchThresh;
+      const moving3dVehiclePreOpen = Boolean(
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" && (
+          (ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff)) && Number(ctx.obs.minimapDiff) >= 1.5) ||
+          (ctx.obs.egoSpeed !== undefined && ctx.obs.egoSpeed !== null && Number.isFinite(Number(ctx.obs.egoSpeed)) && Number(ctx.obs.egoSpeed) >= 0.12)
+        )
+      );
+      let menuOpened = isMapOrPauseObs(ctx.obs) || (
+        !moving3dVehiclePreOpen && (
+          isPauseLogoVisible(ctx, probeBaseline) ||
+          matchCvSig(ctx, PAUSE_MENU_MAP_ROW_SIG) >= pauseMatchThresh ||
+          matchCat5RailSig(ctx, probeBaseline) >= cat5MatchThresh
+        )
+      );
+      let alreadyInFullMap = String((ctx.obs && ctx.obs.s1) || "") === "map" || (!moving3dVehiclePreOpen && matchCat5RailSig(ctx, probeBaseline) >= cat5MatchThresh);
 
       for (let openTry = 1; openTry <= 2 && !menuOpened && elapsed < maxTotalSec - 2.0; openTry++) {
         const useTouchpad = Boolean(c.preferTouchpadMap) || (!c.disableTouchpadRetry && attempt >= 2 && openTry >= 2);
@@ -3964,10 +3989,19 @@
         let waypointAttemptsInVeh = 0;
         let atlasFailedInVeh = false;
         const inWaterBeforeMap = isInWaterForMapVeto(ctx.obs, ctx, { confirmedStolenSedan: Boolean(stoleThisCycle) });
-        // Pit Stop 97 (#893 E97 c06 t=66.4s `$ 無載具可出售`):
-        // STRICTLY require `s1 === "in_vehicle"` before opening Pay 'n' Spray map pre-drive so standing beside
-        // a giant box truck on foot (`egoCarVisible=true`) NEVER wastes 12s opening the map on foot!
-        const seatedVisualPreMap = Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
+        // Pit Stop 97 (#893) + v136-pit161 (#1122 E161 c02 dark-hatchback post-steal s1="on_foot" GPS lock!):
+        // Require `s1 === "in_vehicle"` OR freshly stolen vehicle with strong egoCar coverage (`>= 0.35`, `vehFrac >= 0.08`)
+        // so standing beside a box truck on foot (`stoleThisCycle === false`) NEVER opens Map, while a stolen dark
+        // hatchback immediately locks Pay 'n' Spray GPS!
+        const stolenCrossModalPreMap = Boolean(
+          stoleThisCycle &&
+          ctx.obs &&
+          ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" &&
+          ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true &&
+          (Number(ctx.obs.traffic.egoCarCoverage) || 0) >= 0.35 &&
+          (ctx.obs.vehFrac === undefined || Number(ctx.obs.vehFrac) >= 0.08)
+        );
+        const seatedVisualPreMap = Boolean((ctx.obs && ctx.obs.s1 === "in_vehicle") || stolenCrossModalPreMap);
         const alreadyAtPayNSprayPreMap = Boolean(
           ctx.obs && ctx.obs.route && typeof ctx.obs.route === "object" &&
           ctx.obs.route.destInMinimap === true &&
@@ -3990,6 +4024,7 @@
             const wpRes = yield* safeCall(ctx, "set_paynspray_waypoint", Object.assign({}, passToggleCfg, {
               gpsAlreadyActiveConf: o.gpsAlreadyActiveConf,
               branchIndex: payNSprayBranchIndex,
+              allowSeatedCrossModal: stolenCrossModalPreMap,
             }));
         if (wpRes && wpRes.noVehicleOnFoot) {
           // Pit Stop 97 (#893): Map card confirmed `$ 無載具可出售` (on foot!) -> return straight to sedan search (NO △ exit!).
@@ -4534,6 +4569,7 @@
               gpsAlreadyActiveConf: 0.40,
               branchIndex: payNSprayBranchIndex,
               useMenuVisualAtlas: !atlasFailedInVeh,
+              allowSeatedCrossModal: true,
             }));
             sinceLastWaypointSec = 0;
             if (reWp && reWp.noVehicleOnFoot) {
@@ -4599,6 +4635,10 @@
               noGpsSlicesInVeh = 0;
               noGpsReversesInVeh = 0;
               atlasFailedInVeh = false;
+            } else if (reWp && reWp.reason === "skipped_on_foot_not_in_vehicle") {
+              // Transient s1="on_foot" skip without strong egoCar proof: do NOT poison atlasFailedInVeh or burn attempts!
+              waypointAttemptsInVeh = Math.max(0, waypointAttemptsInVeh - 1);
+              waypointFailCooldownSec = 4.0;
             } else {
               atlasFailedInVeh = true;
               waypointFailCooldownSec = 22.0;

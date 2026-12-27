@@ -242,13 +242,40 @@
     if (!pt || typeof pt !== "object") return { target: null, onlyFastPassBy: false, rejectedNonSedanOrOwn: false };
     const isMovingFast = Boolean(pt.isMovingFast === true);
     let rejectedNonSedanOrOwn = false;
+    // v136-pit161 (#1122 E161 c01 STYLE-O HAIRDRESSING storefront glass window reflection guard):
+    // When explicit road semseg confirms ZERO road ahead (`maxRoad9 < 0.08 && roadFrac < 0.08`) AND tiny vehicle
+    // pixels (`vehFrac < 0.06`), reject tiny glass-window car reflections (`area < 0.025`, or edge `|cx|>=0.65 && area < 0.035`)!
+    const hasRoadArrPt = Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9;
+    let maxRoadPt = 1.0;
+    if (hasRoadArrPt) {
+      maxRoadPt = 0.0;
+      for (let rpi = 0; rpi < 9; rpi++) {
+        const rv = Number(obs.corridorRoad9[rpi]) || 0.0;
+        if (rv > maxRoadPt) maxRoadPt = rv;
+      }
+    }
+    const hasRoadFracPt = obs.roadFrac !== undefined && obs.roadFrac !== null && Number.isFinite(Number(obs.roadFrac));
+    const hasVehFracPt = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+    const zeroRoadStorefrontGlassNow = Boolean(
+      hasRoadArrPt &&
+      maxRoadPt < 0.08 &&
+      (!hasRoadFracPt || Number(obs.roadFrac) < 0.08) &&
+      hasVehFracPt &&
+      Number(obs.vehFrac) < 0.06
+    );
+    const isTinyGlassReflection = function (candArea, candCx) {
+      if (!zeroRoadStorefrontGlassNow) return false;
+      const a = Number(candArea) || 0.0;
+      const absCx = Math.abs(Number(candCx) || 0.0);
+      return a < 0.025 || (absCx >= 0.65 && a < 0.035);
+    };
     if (pt.present === true && !isMovingFast) {
       // Pit Stop 90 (#865/#868 Direct User Iron Laws #1 & #2):
       // ONLY steal regular sellable SEDANS! Hard-skip oversized commercial trucks/buses, yellow heavy equipment,
       // and the user's own registered Red SUV!
       if (isDisallowedSedanTarget(pt)) {
         rejectedNonSedanOrOwn = true;
-      } else {
+      } else if (!isTinyGlassReflection(pt.area, pt.cx)) {
         const rawCx = Number.isFinite(Number(pt.cx)) ? clamp(Number(pt.cx), -1.0, 1.0) : 0.0;
         const screenCx = clamp(0.50 + 0.50 * rawCx, 0.06, 0.94);
         const area = clamp(Number(pt.area) || 0.035, 0.008, 0.65);
@@ -282,6 +309,7 @@
         if (car.isParked !== true || car.isMovingFast === true) continue;
         if (isDisallowedSedanTarget(car)) continue;
         if (car.isSedanCandidate !== true) continue;
+        if (isTinyGlassReflection(car.area, car.cx)) continue;
         const d = Number.isFinite(Number(car.dist)) ? Number(car.dist) : 0.6;
         if (d < bestDist) {
           bestDist = d;
@@ -695,6 +723,7 @@
     let seawallLadderStallSec = 0.0;
     let seawallLadderClimbLeftSec = 0.0;
     let fastTrafficOnlySec = 0.0;
+    let glassWallStallSec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
     let frozenApproachSec = 0.0;
@@ -1834,6 +1863,74 @@
           }
         } else if ((hasFlowFence && flowFence >= 0.022) || (hasMmFence && mmFence >= 3.5)) {
           fencedCarTrapSec = 0.0;
+        }
+
+        // v136-pit161 (#1122 E161 c01 75s `STYLE-O HAIRDRESSING` Storefront Glass Reflection Escape!):
+        // Clear glass windows fool DepthAnything (`d4 = 0.48..0.69`), bypassing `fencedWallBlocked`, while road semseg
+        // (`maxRoad9 < 0.08 && roadFrac < 0.08`) + tiny `vehFrac < 0.06` prove we are hugging a zero-road storefront!
+        // After >= 3.5s hugging zero-road glass without reaching a car, abort & pivot 135° back onto the street!
+        const hasRoadGlass = Array.isArray(curObsFence.corridorRoad9) && curObsFence.corridorRoad9.length === 9;
+        let maxRoadGlass = 1.0;
+        if (hasRoadGlass) {
+          maxRoadGlass = 0.0;
+          for (let rgi = 0; rgi < 9; rgi++) {
+            const rvG = Number(curObsFence.corridorRoad9[rgi]) || 0.0;
+            if (rvG > maxRoadGlass) maxRoadGlass = rvG;
+          }
+        }
+        const hasRoadFracGlass = curObsFence.roadFrac !== undefined && curObsFence.roadFrac !== null && Number.isFinite(Number(curObsFence.roadFrac));
+        const hasVehFracGlass = curObsFence.vehFrac !== undefined && curObsFence.vehFrac !== null && Number.isFinite(Number(curObsFence.vehFrac));
+        const zeroRoadGlassHugNow = Boolean(
+          hasRoadGlass &&
+          maxRoadGlass < 0.08 &&
+          (!hasRoadFracGlass || Number(curObsFence.roadFrac) < 0.08) &&
+          hasVehFracGlass &&
+          Number(curObsFence.vehFrac) < 0.06 &&
+          closeContactStreakSec < 0.04
+        );
+        if (zeroRoadGlassHugNow) {
+          glassWallStallSec += dt;
+          if ((glassWallStallSec + 1e-6) >= 3.5) {
+            glassWallStallSec = 0.0;
+            const glassSide = track.emaCx >= 0.50 ? 1.0 : -1.0;
+            const escSignG = -glassSide;
+            let ptG = 0.0;
+            while (ptG < 2.20 && totalElapsed < o.timeoutSec) {
+              const inBackPhaseG = ptG < 1.00;
+              yield {
+                lx: round4(clamp(escSignG * 0.80, -0.85, 0.85)),
+                ly: inBackPhaseG ? 0.35 : -0.85,
+                rx: round4(clamp(escSignG * 0.42, -0.45, 0.45)),
+                ry: 0,
+                r2: 0,
+                l2: 0,
+                buttons: [],
+                stage: "on_foot",
+                tag: "pos:storefront_glass_escape_pivot",
+              };
+              const pdtG = stepDt(ctx.obs);
+              ptG += pdtG;
+              totalElapsed += pdtG;
+            }
+            return {
+              ok: false,
+              reason: "storefront_glass_aborted",
+              storefrontGlassAborted: true,
+              escapedRailing: true,
+              finalVehBox: track.lastBox,
+              stats: {
+                elapsedSec: round3(totalElapsed),
+                acquireSec: round3(acquireSec),
+                approachSec: round3(approachSec),
+                glassSide: glassSide,
+                escSign: escSignG,
+              },
+            };
+          }
+        } else if (maxRoadGlass >= 0.15 || (hasVehFracGlass && Number(curObsFence.vehFrac) >= 0.12)) {
+          glassWallStallSec = 0.0;
+        } else if (glassWallStallSec > 0.0) {
+          glassWallStallSec = Math.max(0.0, glassWallStallSec - dt * 0.5);
         }
 
         // Track physical snag against low bollard/curb when pushing forward without motion

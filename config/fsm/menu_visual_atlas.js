@@ -420,17 +420,26 @@
     const obsMotAtlas = (ctx && ctx.obs && ctx.obs.motion !== undefined && Number.isFinite(Number(ctx.obs.motion)))
       ? Number(ctx.obs.motion)
       : 0;
+    const obsMmAtlas = (ctx && ctx.obs && ctx.obs.minimapDiff !== undefined && Number.isFinite(Number(ctx.obs.minimapDiff)))
+      ? Number(ctx.obs.minimapDiff)
+      : 0;
+    const obsEgoAtlas = (ctx && ctx.obs && ctx.obs.egoSpeed !== undefined && Number.isFinite(Number(ctx.obs.egoSpeed)))
+      ? Number(ctx.obs.egoSpeed)
+      : 0;
     const isMovingOnFoot3d = (s1 === "on_foot" || s1 === "in_water" || s1 === "in_combat") && obsMotAtlas >= 2.0;
+    // v136-pit161 (#1122 E161 c03 f=88 sunset false pause logo): A rolling 3D vehicle (mmd>=1.5 or egoSpeed>=0.12)
+    // CANNOT already be in Pause Menu — ALWAYS press `options` first instead of skipping to `dpad_up`!
+    const isMovingInVeh3d = s1 === "in_vehicle" && (obsMmAtlas >= 1.5 || obsEgoAtlas >= 0.12);
     if (hasPauseGameForbidden) {
       screen = "pause_game_submenu";
       screenTitleZh = "暫停選單 → 遊戲 (含禁區儲存遊戲防護)";
     } else if (isExpandedDrawer) {
       screen = "map_expanded_list";
       screenTitleZh = "全螢幕地圖 → 分類展開清單";
-    } else if (isMapVisual) {
+    } else if (isMapVisual && !isMovingInVeh3d) {
       screen = "map_collapsed_rail";
       screenTitleZh = "全螢幕地圖 → 左側分類圖示列";
-    } else if (s1 === "menu" || (!isMovingOnFoot3d && (hasViLogo || pausePromptSc >= 0.66 || (pauseHi.valid && !is3dGameplayS1)))) {
+    } else if (s1 === "menu" || (!isMovingOnFoot3d && !isMovingInVeh3d && (hasViLogo || pausePromptSc >= 0.66 || (pauseHi.valid && !is3dGameplayS1)))) {
       screen = "pause_menu";
       screenTitleZh = "暫停主選單";
     }

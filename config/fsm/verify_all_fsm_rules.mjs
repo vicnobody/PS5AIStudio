@@ -16836,6 +16836,134 @@ test("Pit Stop 160 (#1119 v135-pit160 — 4/4 End-to-End steal_and_sell_car Bicy
   assert.ok(walkawayTicks >= 20, `must walk away from bicycle cleanly, got ${walkawayTicks}`);
 });
 
+test("Pit Stop 161 (#1122 v136-pit161 — 1/4 Cross-Modal Seated GPS Lock Under Dark-Hatchback s1=on_foot on E161 c02): (a) set_paynspray_waypoint({ allowSeatedCrossModal: true }) with egoCarVisible=true & cov=0.65 & vehFrac=0.14 opens Pause Map (options) instead of aborting skipped_on_foot_not_in_vehicle, (b) direct on-foot call & bicycle (egoCarVisible=false) STILL refuse on tick 0!", () => {
+  // (a) Seated dark hatchback (`s1="on_foot", egoCarVisible=true, egoCarCoverage=0.65, vehFrac=0.14`) -> presses `options`!
+  const hSeated = createHost({ matcher: () => 0.0 });
+  hSeated.start("set_paynspray_waypoint", { allowSeatedCrossModal: true, force: true });
+  const rOpt = hSeated.tick(makeObs({
+    dt: 0.10, s1: "on_foot", minimapGpsConf: 0.0, vehFrac: 0.14,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+  }));
+  assert.equal(rOpt.done, false, "seated dark hatchback with allowSeatedCrossModal MUST NOT abort on tick 0!");
+  assert.equal(rOpt.flags.lastMaskedInputs.length, 0);
+  assert.ok(Array.isArray(rOpt.action.buttons) && rOpt.action.buttons.includes("options"), `must press options to open map, got ${JSON.stringify(rOpt.action)}`);
+
+  // (b1) Bicycle (`egoCarVisible=false, vehFrac=0.04`) STILL refuses immediately even with allowSeatedCrossModal!
+  const hBike = createHost({ matcher: () => 0.0 });
+  hBike.start("set_paynspray_waypoint", { allowSeatedCrossModal: true, force: true });
+  const rBike = hBike.tick(makeObs({
+    dt: 0.10, s1: "on_foot", minimapGpsConf: 0.0, vehFrac: 0.04,
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.04 },
+  }));
+  assert.equal(rBike.done, true);
+  assert.equal(rBike.result.reason, "skipped_on_foot_not_in_vehicle");
+
+  // (b2) Direct on-foot call without allowSeatedCrossModal STILL refuses immediately (Pit Stop 30 preserved!)
+  const hFoot = createHost({ matcher: () => 0.0 });
+  hFoot.start("set_paynspray_waypoint", {});
+  const rFoot = hFoot.tick(makeObs({
+    dt: 0.10, s1: "on_foot", minimapGpsConf: 0.0, vehFrac: 0.25,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+  }));
+  assert.equal(rFoot.done, true);
+  assert.equal(rFoot.result.reason, "skipped_on_foot_not_in_vehicle");
+});
+
+test("Pit Stop 161 (#1122 v136-pit161 — 2/4 Sunset Glare Moving-Car options-First Guard on E161 c03 f=88): when rolling in 3D gameplay (s1=in_vehicle, egoSpeed=0.14, minimapDiff=2.21) with noisy sunset pause_vi_pink_logo match (0.90), BOTH set_paynspray_waypoint AND navigate_menu_atlas press options FIRST instead of falsely assuming menuOpened=true and aborting!", () => {
+  // (a) Deterministic fallback set_paynspray_waypoint
+  const hWp = createHost({
+    matcher: (_roi, sig) => (sig && sig.id === "pause_vi_pink_logo_v1") ? 0.90 : 0.0,
+  });
+  hWp.start("set_paynspray_waypoint", { closedLoop: true, force: true });
+  const rWp0 = hWp.tick(makeObs({ dt: 0.10, s1: "in_vehicle", egoSpeed: 0.14, minimapDiff: 2.21, minimapGpsConf: 0.0 }));
+  assert.equal(rWp0.done, false);
+  assert.equal(rWp0.flags.lastMaskedInputs.length, 0);
+  assert.ok(Array.isArray(rWp0.action.buttons) && rWp0.action.buttons.includes("options"), `moving sunset car MUST press options first, got ${JSON.stringify(rWp0.action)}`);
+
+  // (b) navigate_menu_atlas
+  const hAtl = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (_roi, sig) => (sig && sig.id === "prompt_pause_vi_logo") ? 0.90 : 0.0,
+  });
+  hAtl.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", useWallClock: false, maxTotalSec: 3.0 });
+  const rAtl0 = hAtl.tick(makeObs({ dt: 0.10, s1: "in_vehicle", egoSpeed: 0.14, minimapDiff: 2.21, minimapGpsConf: 0.0 }));
+  assert.equal(rAtl0.done, false);
+  assert.equal(rAtl0.flags.lastMaskedInputs.length, 0);
+  assert.ok(Array.isArray(rAtl0.action.buttons) && rAtl0.action.buttons.includes("options"), `navigate_menu_atlas in moving sunset car MUST press options first, got ${JSON.stringify(rAtl0.action)}`);
+});
+
+test("Pit Stop 161 (#1122 v136-pit161 — 3/4 Zero-Road Storefront Glass Reflection Filter on E161 c01): rejects tiny 0.6%..1.8% glass-window car reflections when maxRoad9=0 & roadFrac<0.08 & vehFrac<0.06, while STILL locking real street-curb sedans (roadFrac=0.25, maxRoad9=0.65)!", () => {
+  // (a) Storefront glass reflection (exact E161 c01 f=1950): stays in acquire_target instead of locking reflection!
+  const hGlass = createHost({ matcher: () => 0.0 });
+  hGlass.start("lock_and_approach_target", { maxSec: 3.0 });
+  let lockedReflection = 0;
+  for (let i = 0; i < 15; i++) {
+    const r = hGlass.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.5, vehFrac: 0.014, roadFrac: 0.02,
+      corridorDepth9: [0.55, 0.55, 0.55, 0.55, 0.52, 0.55, 0.55, 0.55, 0.55],
+      corridorRoad9:  [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      traffic: {
+        parkedCarTarget: { present: true, cx: -0.75, area: 0.014, dist: 0.28, isMovingFast: false, isSedanCandidate: true },
+        cars: [{ cx: -0.75, area: 0.014, dist: 0.28, isParked: true, isMovingFast: false, isSedanCandidate: true }],
+      },
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:lock_approach_flank") lockedReflection++;
+  }
+  assert.equal(lockedReflection, 0, `must NEVER lock tiny glass reflection on zero-road wall, got ${lockedReflection}`);
+
+  // (b) Real street-curb parked sedan (`maxRoad9=0.70, roadFrac=0.25`) STILL locks immediately!
+  const hReal = createHost({ matcher: () => 0.0 });
+  hReal.start("lock_and_approach_target", { maxSec: 3.0 });
+  let lockedReal = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = hReal.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.5, vehFrac: 0.04, roadFrac: 0.25,
+      corridorDepth9: [0.65, 0.65, 0.65, 0.65, 0.60, 0.65, 0.65, 0.65, 0.65],
+      corridorRoad9:  [0.3, 0.5, 0.7, 0.7, 0.7, 0.7, 0.5, 0.3, 0.2],
+      traffic: {
+        parkedCarTarget: { present: true, cx: -0.20, area: 0.018, dist: 0.35, isMovingFast: false, isSedanCandidate: true },
+      },
+    }));
+    if (r.done) break;
+    if (r.action.tag === "pos:lock_approach_flank") lockedReal++;
+  }
+  assert.ok(lockedReal >= 5, `real street-curb sedan must still lock cleanly, got ${lockedReal}`);
+});
+
+test("Pit Stop 161 (#1122 v136-pit161 — 4/4 Storefront Glass Wall 3.5s Escape Pivot on E161 c01): if approach enters a zero-road glass storefront (maxRoad9=0, roadFrac=0.02, vehFrac=0.01, clear-glass d4=0.52), pivots 135° away via pos:storefront_glass_escape_pivot within ~3.5s and returns storefront_glass_aborted (0 K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("lock_and_approach_target", { maxSec: 12.0 });
+  let pivotTicks = 0;
+  let doneRes = null;
+  for (let i = 0; i < 85; i++) {
+    // First 3 ticks lock a real roadside car, then face zero-road glass storefront (`maxRoad9=0, vehFrac=0.01, d4=0.52`)!
+    const onGlass = i >= 3;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.5,
+      vehFrac: onGlass ? 0.01 : 0.10,
+      roadFrac: onGlass ? 0.02 : 0.30,
+      minimapDiff: 0.8,
+      flowMagMean: 0.018,
+      corridorDepth9: [0.55, 0.55, 0.55, 0.55, 0.52, 0.55, 0.55, 0.55, 0.55],
+      corridorRoad9:  onGlass ? [0,0,0,0,0,0,0,0,0] : [0.4,0.6,0.7,0.8,0.8,0.8,0.7,0.6,0.4],
+      traffic: {
+        parkedCarTarget: { present: true, cx: -0.25, area: 0.03, dist: 0.35, isMovingFast: false, isSedanCandidate: true },
+      },
+    }));
+    if (r.done) { doneRes = r.result; break; }
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masked inputs in storefront glass escape");
+    if (r.action.tag === "pos:storefront_glass_escape_pivot") {
+      assert.equal(r.action.stage, "on_foot");
+      assert.ok(Math.abs(r.action.rx) <= 0.45 + 1e-6);
+      pivotTicks++;
+    }
+  }
+  assert.ok(pivotTicks >= 15, `must execute storefront_glass_escape_pivot, got ${pivotTicks}`);
+  assert.equal(doneRes && doneRes.reason, "storefront_glass_aborted");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
