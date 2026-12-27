@@ -2150,7 +2150,8 @@ public final class NativePS5StudioModel: ObservableObject {
                         && (cachedOut.flowMagMean < 0.025 || (cachedOut.egoSpeed < 0.12 && cachedOut.s1.motionEma < 1.2))
                     let fullEventOCRTrigger = nearDestOCRWindow || isMenuForOCR || isMapForOCR || isShopOrMapSkillNow
                     let shouldRunEventOCR = isAIRunning && eventROIOcrEnabled && !v3ContinuousOCREnabled && (fullEventOCRTrigger || isStationaryVehicleForOCR || isStealOrLockpickForOCR)
-                    let ocrMinIntervalSec: Double = isStealOrLockpickForOCR ? 0.85 : 1.25
+                    // Fast 0.45s OCR cadence ONLY while Map/Menu/Sell-Shop is open (~15s/epoch; matches 0.68s atlas step cadence with ~0% epoch GPU cost!).
+                    let ocrMinIntervalSec: Double = (isMapForOCR || isMenuForOCR || isShopOrMapSkillNow) ? 0.45 : (isStealOrLockpickForOCR ? 0.85 : 1.25)
                     if shouldRunEventOCR && !v3EventOCRInFlight && (nowTs - v3EventOCRLastStartTs) >= ocrMinIntervalSec, let pbForOCR = pbNow {
                         v3EventOCRInFlight = true
                         v3EventOCRLastStartTs = nowTs
