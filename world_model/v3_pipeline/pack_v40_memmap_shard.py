@@ -116,6 +116,23 @@ K6_STAGE_ALLOW: Dict[str, Tuple[Set[str], Set[str]]] = {
 HUD_BAD_PATH_RE = re.compile(r"(?:^|[_\-/])(hud_review|with_hud|hud_overlay|burnin_hud|live_hud)(?:$|[_\-/.])", re.I)
 ZERO_HUD_OK_RE = re.compile(r"(?:zero_hud|0pct_hud|0hud|no_hud|clean_0hud)", re.I)
 RAW_SYSID_SCRATCH_RE = re.compile(r"clips_native/[^/]*_ep_\d+_", re.I)
+FORBIDDEN_TRAIN_DIR_RE = re.compile(r"(?:^|/)(evidence_before_fix|hud_review|contact_sheets|quarantine)(?:/|$)", re.I)
+
+
+def has_no_train_sentinel(path: pathlib.Path) -> Optional[str]:
+    """Return exclusion reason if `path` or any ancestor directory carries `.NO_TRAIN_EVIDENCE` or forbidden bucket name."""
+    p_posix = path.as_posix()
+    m = FORBIDDEN_TRAIN_DIR_RE.search(p_posix)
+    if m:
+        return f"forbidden_train_dir:{m.group(1)}"
+    cur = path if path.is_dir() else path.parent
+    for _ in range(5):
+        if (cur / ".NO_TRAIN_EVIDENCE").exists():
+            return f"sentinel_NO_TRAIN_EVIDENCE:{cur.name}"
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
 
 
 def apply_cpu_worker_throttle(workers: int = 2, apply_nice: bool = True) -> int:
@@ -511,15 +528,24 @@ def normalize_row(raw: Dict[str, Any], idx: int, start_ns: Optional[int]) -> Dic
         merged.update(raw)
         raw = merged
 
-    t_rel: Optional[float] = None
+    t_mono_rel: Optional[float] = None
     if start_ns is not None and raw.get("monotonicNs") is not None and int(raw["monotonicNs"]) > 0:
-        t_rel = max(0.0, (int(raw["monotonicNs"]) - start_ns) * 1e-9)
-    elif raw.get("tSec") is not None:
-        t_rel = max(0.0, _f(raw.get("tSec"), 0.0))
-    elif raw.get("t") is not None:
-        t_rel = max(0.0, _f(raw.get("t"), 0.0))
+        t_mono_rel = max(0.0, (int(raw["monotonicNs"]) - start_ns) * 1e-9)
+
+    t_container_rel: Optional[float] = None
+    if raw.get("tSec") is not None:
+        t_container_rel = max(0.0, _f(raw.get("tSec"), 0.0))
     elif raw.get("timestampSec") is not None:
-        t_rel = max(0.0, _f(raw.get("timestampSec"), 0.0))
+        t_container_rel = max(0.0, _f(raw.get("timestampSec"), 0.0))
+    elif raw.get("t") is not None:
+        t_container_rel = max(0.0, _f(raw.get("t"), 0.0))
+
+    t_rel: Optional[float] = t_mono_rel if t_mono_rel is not None else t_container_rel
+    frame_index_val: Optional[int] = None
+    if raw.get("frameIndex") is not None:
+        frame_index_val = int(_f(raw.get("frameIndex"), -1))
+    elif raw.get("frameIdx") is not None:
+        frame_index_val = int(_f(raw.get("frameIdx"), -1))
 
     abs_ts = _f(raw.get("ts"), -1.0) if raw.get("ts") is not None else -1.0
 
@@ -554,7 +580,12 @@ def normalize_row(raw: Dict[str, Any], idx: int, start_ns: Optional[int]) -> Dic
     has_raw_neg = neg_src is not None
     act_neg = parse_action_to_act16(neg_src) if has_raw_neg else np.zeros((16,), dtype=np.float32)
 
-    s1_state = str(raw.get("s1State") or raw.get("s1") or "unknown").strip().lower()
+    raw_s1_str = str(raw.get("s1State") or raw.get("s1") or "").strip().lower()
+    has_s1_state = bool(raw_s1_str) and raw_s1_str != "unknown"
+    s1_state = raw_s1_str if raw_s1_str else "unknown"
+    is_human_demo = bool(raw.get("humanTakeover")) or (str(raw.get("jevActivity") or "").strip().lower() == "manual")
+    has_motion_obs = ("motionEma" in raw) or ("motion" in raw) or ("rawFrameDiff" in raw)
+
     fsm_obj = raw.get("minimalFSM") if isinstance(raw.get("minimalFSM"), dict) else {}
     fsm_tag = str(
         raw.get("fsmLastTag")
@@ -605,14 +636,53 @@ def normalize_row(raw: Dict[str, Any], idx: int, start_ns: Optional[int]) -> Dic
         else -1.0
     )
 
+    # V4.0 Multi-Modal Sensor Bridge: obs.audio, Stage-5.6.7b flowYawRate/flowFoeX/flowDiv, lane & route
+    audio_obj = raw.get("audio") if isinstance(raw.get("audio"), dict) else {}
+    has_audio = bool(audio_obj.get("active", False))
+    rms_db_norm = _clamp((_f(audio_obj.get("rmsDb"), -60.0) + 60.0) / 60.0, 0.0, 1.0) if has_audio else 0.0
+    audio_crash_impact = _clamp(_f(audio_obj.get("crashImpact"), 0.0), 0.0, 1.0)
+    audio_scrape = _clamp(_f(audio_obj.get("scrape"), 0.0), 0.0, 1.0)
+    audio_feat8 = np.asarray(
+        [
+            rms_db_norm,
+            _clamp(_f(audio_obj.get("engineRpm"), 0.0), 0.0, 1.0),
+            audio_crash_impact,
+            audio_scrape,
+            _clamp(_f(audio_obj.get("tireScreech"), 0.0), 0.0, 1.0),
+            _clamp(_f(audio_obj.get("siren"), 0.0), 0.0, 1.0),
+            _clamp(_f(audio_obj.get("horn"), 0.0), 0.0, 1.0),
+            _clamp(_f(audio_obj.get("npcYell"), 0.0), 0.0, 1.0),
+        ],
+        dtype=np.float32,
+    ) if has_audio else np.zeros((8,), dtype=np.float32)
+
+    has_flow_yaw = ("flowYawRate" in raw) and (raw.get("flowYawRate") is not None)
+    flow_yaw_rate = _clamp(_f(raw.get("flowYawRate"), 0.0), -2.0, 2.0) if has_flow_yaw else 0.0
+    flow_foe_x = _clamp(_f(raw.get("flowFoeX"), 0.0), -1.0, 1.0) if raw.get("flowFoeX") is not None else 0.0
+    flow_div = _clamp(_f(raw.get("flowDiv"), 0.0), -2.0, 2.0) if raw.get("flowDiv") is not None else 0.0
+
+    lane_obj = raw.get("lane") if isinstance(raw.get("lane"), dict) else {}
+    lane_conf = _clamp(_f(lane_obj.get("laneConf"), 0.0), 0.0, 1.0) if lane_obj else 0.0
+    night_lift_blend = _clamp(_f(lane_obj.get("nightLiftBlend"), 0.0), 0.0, 1.0) if lane_obj else 0.0
+
+    route_obj = raw.get("route") if isinstance(raw.get("route"), dict) else {}
+    route_dest_dist_norm = _clamp(_f(route_obj.get("destDistNorm"), 1.0), 0.0, 1.0) if route_obj else 1.0
+    route_dest_in_minimap = 1 if route_obj.get("destInMinimap") else 0
+
     return {
         "idx": idx,
         "t_rel": t_rel,
+        "t_mono_rel": t_mono_rel,
+        "t_container_rel": t_container_rel,
+        "frame_index": frame_index_val,
         "abs_ts": abs_ts,
         "act_pos": act_pos,
         "act_neg": act_neg,
         "has_raw_neg": has_raw_neg,
         "s1_state": s1_state,
+        "has_s1_state": has_s1_state,
+        "is_human_demo": is_human_demo,
+        "has_motion_obs": has_motion_obs,
         "fsm_tag": fsm_tag,
         "clean_tag": clean_tag,
         "call_stack": call_stack,
@@ -625,7 +695,7 @@ def normalize_row(raw: Dict[str, Any], idx: int, start_ns: Optional[int]) -> Dic
         "explicit_risk05": explicit_risk05,
         "motion_ema": _f(raw.get("motionEma", raw.get("motion", 0.0)), 0.0),
         "raw_frame_diff": _f(raw.get("rawFrameDiff", 0.0), 0.0),
-        "ego_speed_obs": _f(raw.get("egoSpeed", 0.0), 0.0),
+        "ego_speed_obs": _f(raw.get("egoSpeed", raw.get("speedProxy", 0.0)), 0.0),
         "risk_obs": _f(raw.get("rawNeuralRiskProb", raw.get("riskProbCal", 0.0)), 0.0),
         "stuck_obs": _f(raw.get("stuckProb", 0.0), 0.0),
         "nav_steer": _clamp(nav_steer, -1.0, 1.0),
@@ -643,11 +713,23 @@ def normalize_row(raw: Dict[str, Any], idx: int, start_ns: Optional[int]) -> Dic
         "k3_hotwire": bool(gf.get("k3NeedsHotwire", False)),
         "hud_violation": bool(raw.get("hudViolation", False) or raw.get("hasHudOverlay", False)),
         "skill_id_12": skill_id,
+        "has_audio": has_audio,
+        "audio_feat8": audio_feat8,
+        "audio_crash_impact": audio_crash_impact,
+        "audio_scrape": audio_scrape,
+        "has_flow_yaw": has_flow_yaw,
+        "flow_yaw_rate": flow_yaw_rate,
+        "flow_foe_x": flow_foe_x,
+        "flow_div": flow_div,
+        "lane_conf": lane_conf,
+        "night_lift_blend": night_lift_blend,
+        "route_dest_dist_norm": route_dest_dist_norm,
+        "route_dest_in_minimap": route_dest_in_minimap,
     }
 
 
 def load_companion_telemetry(mp4_path: pathlib.Path, audit_root: pathlib.Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Locate and load companion `actions.jsonl`, `telemetry.jsonl`, or `*_telemetry.json` for `mp4_path`."""
+    """Locate and load companion `<stem>.actions.jsonl`, `actions.jsonl`, `telemetry.jsonl`, or `*_telemetry.json` for `mp4_path`."""
     parent = mp4_path.parent
     meta_doc: Dict[str, Any] = {}
     meta_p = parent / "meta.json"
@@ -658,10 +740,18 @@ def load_companion_telemetry(mp4_path: pathlib.Path, audit_root: pathlib.Path) -
             meta_doc = {}
 
     candidates_jsonl: List[pathlib.Path] = []
-    for fn in ("actions.jsonl", "telemetry.jsonl"):
-        p = parent / fn
-        if p.is_file():
-            candidates_jsonl.append(p)
+    # Bridge 3: Check per-clip `<stem>.actions.jsonl` / `<stem>.telemetry.jsonl` FIRST (used by v40_sprint_dataset/gold_*!)
+    for per_clip in (
+        mp4_path.with_suffix(".actions.jsonl"),
+        mp4_path.with_suffix(".telemetry.jsonl"),
+    ):
+        if per_clip.is_file():
+            candidates_jsonl.append(per_clip)
+    if not candidates_jsonl:
+        for fn in ("actions.jsonl", "telemetry.jsonl"):
+            p = parent / fn
+            if p.is_file():
+                candidates_jsonl.append(p)
 
     if not candidates_jsonl:
         stem_low = mp4_path.stem.lower()
@@ -681,6 +771,7 @@ def load_companion_telemetry(mp4_path: pathlib.Path, audit_root: pathlib.Path) -
 
     raw_rows: List[Dict[str, Any]] = []
     if candidates_jsonl:
+        meta_doc["_telemetryFile"] = str(candidates_jsonl[0])
         for line in candidates_jsonl[0].read_text(encoding="utf-8").splitlines():
             s = line.strip()
             if not s:
@@ -745,6 +836,14 @@ def load_companion_telemetry(mp4_path: pathlib.Path, audit_root: pathlib.Path) -
             break
 
     norm = [normalize_row(r, idx, start_ns) for idx, r in enumerate(raw_rows)]
+    # Seed human demo s1_state cleanly from meta.json["category"] when s1State is absent
+    meta_cat = str(meta_doc.get("category") or "").strip().lower()
+    if meta_cat in ("in_vehicle", "on_foot", "in_water", "menu", "map"):
+        for r in norm:
+            if not r["has_s1_state"]:
+                r["s1_state"] = meta_cat
+                r["has_s1_state"] = True
+
     if any(r["t_rel"] is None for r in norm):
         valid_abs = [r["abs_ts"] for r in norm if r["abs_ts"] > 0]
         base_abs = min(valid_abs) if valid_abs else 0.0
@@ -762,9 +861,88 @@ def load_companion_telemetry(mp4_path: pathlib.Path, audit_root: pathlib.Path) -
         if prev_t >= 0.0 and t < prev_t:
             t = prev_t
         r["t_rel"] = t
+        if r.get("t_container_rel") is None:
+            r["t_container_rel"] = t
         prev_t = t
 
     return norm, meta_doc
+
+
+def resolve_video_timebase_alignment(
+    mp4_path: pathlib.Path,
+    rows: List[Dict[str, Any]],
+    target_fps: float,
+) -> Dict[str, Any]:
+    """
+    Bridge 1: Detect & cure container-FPS vs wall-clock `monotonicNs` drift (e.g. Human Masterclass
+    `frames.mp4` encoded at 50fps container = 89.92s while `monotonicNs` & AAC audio span 158.84s = 1.77x!).
+    Returns `{vid_fps, nb_frames, vid_dur, real_dur, timebase_ratio, decode_fps, use_container_align, bridged}`.
+    """
+    cap = cv2.VideoCapture(str(mp4_path))
+    if not cap.isOpened():
+        return {
+            "vid_fps": 30.0,
+            "nb_frames": 0,
+            "vid_dur": 0.0,
+            "real_dur": 0.0,
+            "timebase_ratio": 1.0,
+            "decode_fps": float(target_fps),
+            "use_container_align": False,
+            "bridged": False,
+        }
+    vid_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    nb_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    if not math.isfinite(vid_fps) or vid_fps <= 1.0 or vid_fps > 240.0:
+        vid_fps = 30.0
+    vid_dur = (nb_frames / vid_fps) if nb_frames > 0 else 0.0
+
+    mono_vals = [float(r["t_mono_rel"]) for r in rows if r.get("t_mono_rel") is not None]
+    cont_vals = [float(r["t_container_rel"]) for r in rows if r.get("t_container_rel") is not None]
+    mono_span = (max(mono_vals) - min(mono_vals)) if len(mono_vals) >= 2 else 0.0
+    cont_span = (max(cont_vals) - min(cont_vals)) if len(cont_vals) >= 2 else 0.0
+    has_1to1_frame_idx = (
+        nb_frames >= 10
+        and abs(len(rows) - nb_frames) <= max(2, int(0.01 * nb_frames))
+        and rows[0].get("frame_index") is not None
+    )
+
+    # Detect container-vs-monotonic timebase divergence (> 10%) where container PTS matches video duration
+    divergent_timebase = (
+        vid_dur >= 1.0
+        and mono_span >= 1.0
+        and abs(mono_span - vid_dur) / max(vid_dur, 1.0) > 0.10
+        and (
+            has_1to1_frame_idx
+            or (cont_span >= 1.0 and abs(cont_span - vid_dur) / max(vid_dur, 1.0) <= 0.12)
+        )
+    )
+
+    if divergent_timebase:
+        timebase_ratio = vid_dur / mono_span  # e.g. 89.92 / 158.84 = 0.566
+        # Decode container at `target_fps / timebase_ratio` so real-world output rate equals exact `target_fps`!
+        decode_fps = min(vid_fps, float(target_fps) / max(timebase_ratio, 0.1)) if target_fps > 0 else vid_fps
+        return {
+            "vid_fps": vid_fps,
+            "nb_frames": nb_frames,
+            "vid_dur": round(vid_dur, 3),
+            "real_dur": round(mono_span, 3),
+            "timebase_ratio": round(timebase_ratio, 4),
+            "decode_fps": float(decode_fps),
+            "use_container_align": True,
+            "bridged": True,
+        }
+
+    return {
+        "vid_fps": vid_fps,
+        "nb_frames": nb_frames,
+        "vid_dur": round(vid_dur, 3),
+        "real_dur": round(vid_dur if vid_dur > 0 else (mono_span or cont_span), 3),
+        "timebase_ratio": 1.0,
+        "decode_fps": float(target_fps),
+        "use_container_align": False,
+        "bridged": False,
+    }
 
 
 def compute_row_labels(rows: List[Dict[str, Any]]) -> None:
@@ -778,17 +956,22 @@ def compute_row_labels(rows: List[Dict[str, Any]]) -> None:
         r["has_stage_done_lbl"] = 0
         r["ego_zero_anchor_lbl"] = 1 if r["ego_zero_anchor"] else 0
         exp_r = float(r.get("explicit_risk05", -1.0))
-        r["risk_hard"] = 1 if exp_r >= 0.5 else 0
-        r["risk_soft"] = max(_clamp(r["risk_obs"], 0.0, 0.35), _clamp(exp_r, 0.0, 1.0) if exp_r > 0.0 else 0.0)
+        r["risk_hard"] = 1 if (exp_r >= 0.5 or float(r.get("audio_crash_impact", 0.0)) >= 0.55) else 0
+        r["risk_soft"] = max(
+            _clamp(r["risk_obs"], 0.0, 0.35),
+            _clamp(exp_r, 0.0, 1.0) if exp_r > 0.0 else 0.0,
+            _clamp(float(r.get("audio_crash_impact", 0.0)), 0.0, 1.0),
+        )
         r["has_risk"] = 1
         r["dead_wall_quarantine"] = False
 
-    # 1. Hard Gate (2): >10.0s Dead-Wall Marathon detection
+    # 1. Hard Gate (2): >10.0s Dead-Wall Marathon detection (ONLY when telemetry actually carries motionEma/rawFrameDiff;
+    #    human recordings lacking telemetry motion fields are checked via real decoded RGB pixel_mad in pack_v40_shards!)
     dw_start: Optional[int] = None
     for i, r in enumerate(rows):
         a = r["act_pos"]
         active_push = float(a[4]) >= 0.25 or abs(float(a[1])) >= 0.35
-        zero_prog = r["motion_ema"] < 0.35 and r["raw_frame_diff"] < 1.2
+        zero_prog = bool(r.get("has_motion_obs", True)) and (r["motion_ema"] < 0.35 and r["raw_frame_diff"] < 1.2)
         if active_push and zero_prog:
             if dw_start is None:
                 dw_start = i
@@ -851,6 +1034,7 @@ def compute_row_labels(rows: List[Dict[str, Any]]) -> None:
         is_ev = (
             exp_rising
             or r["raw_frame_diff"] > 35.0
+            or float(r.get("audio_crash_impact", 0.0)) >= 0.55
             or r["clean_tag"] in ("upper_hood_brake", "crash_cut_brake", "opt_a_crash_cut_brake", "ego_stuck_rev")
             or r["risk_obs"] >= 0.72
         )
@@ -943,17 +1127,32 @@ def discover_candidate_episodes(
                 if mp4s:
                     staged.append((0, -100.0, mp4s[0], f"human_pack:{ep_dir.parent.name}", None))
 
-    # 2. Explicit extra clip directories / files (Priority 0)
+    # 2. Explicit extra clip directories / files (Priority 0 — supports `video.mp4`, `frames.mp4`, & `v40_sprint_dataset/gold_*`
+    #    while strictly blocking `.NO_TRAIN_EVIDENCE`, `evidence_before_fix/`, `hud_review/`, & `contact_sheets/`!)
     for ed in extra_clip_dirs:
         if ed.is_file() and ed.suffix.lower() == ".mp4":
-            staged.append((0, -95.0, ed, "extra_mp4", None))
+            no_train_r = has_no_train_sentinel(ed)
+            if no_train_r:
+                rejected.append({"mp4": str(ed), "kind": "extra_mp4", "gate": "gate3_no_train_evidence_excluded", "reason": no_train_r})
+            else:
+                staged.append((0, -95.0, ed, "extra_mp4", None))
         elif ed.is_dir():
-            # If pointing at an `ep_*` folder with `video.mp4` + timestamped copy, take `video.mp4` once
+            no_train_ed = has_no_train_sentinel(ed)
+            if no_train_ed:
+                rejected.append({"mp4": str(ed), "kind": "extra_dir", "gate": "gate3_no_train_evidence_excluded", "reason": no_train_ed})
+                continue
             vid = ed / "video.mp4"
+            frm = ed / "frames.mp4"
             if vid.is_file():
                 staged.append((0, -95.0, vid, "extra_ep_dir", None))
+            elif frm.is_file():
+                staged.append((0, -95.0, frm, "extra_human_dir", None))
             else:
                 for p in sorted(ed.rglob("*.mp4")):
+                    no_train_p = has_no_train_sentinel(p)
+                    if no_train_p:
+                        rejected.append({"mp4": str(p), "kind": "extra_dir", "gate": "gate3_no_train_evidence_excluded", "reason": no_train_p})
+                        continue
                     staged.append((0, -95.0, p, "extra_dir", None))
 
     # 3. Canonical non-duplicate `TIER_A` and `TIER_B` ONLY from `video_value_catalog.json`
@@ -1037,7 +1236,13 @@ def discover_candidate_episodes(
             seen_inodes.add(inode_key)
             continue
 
-        # Hard Gate (3): Exclude trap blacklist (`training_exclude_clips.json` + `TIER_D`)
+        # Hard Gate (3): Exclude trap blacklist (`training_exclude_clips.json` + `.NO_TRAIN_EVIDENCE` + `TIER_D`)
+        no_train_hit = has_no_train_sentinel(mp4_p)
+        if no_train_hit is not None:
+            rejected.append({"mp4": p_str, "kind": kind, "gate": "gate3_no_train_evidence_excluded", "reason": no_train_hit})
+            seen_inodes.add(inode_key)
+            seen_byte_fps.add(byte_fp)
+            continue
         hit_excl = next((eid for eid in exclude_ids if eid and eid in p_str), None)
         if hit_excl is not None:
             rejected.append({"mp4": p_str, "kind": kind, "gate": "gate3_exclude_blacklist", "reason": hit_excl})
@@ -1140,24 +1345,27 @@ def project_shard_budget(
         ):
             continue
 
-        cap = cv2.VideoCapture(str(mp4_p))
-        if not cap.isOpened():
-            continue
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-        cnt = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        cap.release()
-        if not math.isfinite(fps) or fps <= 1.0 or fps > 240.0:
-            fps = 30.0
-        dur_s = cnt / fps if cnt > 0 else 0.0
-        est_f = int(min(cnt, math.ceil(dur_s * target_fps))) if target_fps > 0 else cnt
+        tb = resolve_video_timebase_alignment(mp4_p, rows, target_fps=target_fps)
+        cnt = int(tb["nb_frames"])
+        dur_s = float(tb["real_dur"])
+        est_f = int(min(cnt, math.ceil(dur_s * target_fps))) if (target_fps > 0 and dur_s > 0) else cnt
         if est_f < 10:
             continue
 
         rec = {
             "mp4": str(mp4_p),
             "kind": cand["kind"],
+            "telemetryFile": str(meta_doc.get("_telemetryFile") or ""),
             "durationSec": round(dur_s, 2),
+            "containerDurSec": round(float(tb["vid_dur"]), 2),
+            "timebaseRatio": float(tb["timebase_ratio"]),
+            "timebaseBridged": bool(tb["bridged"]),
+            "decodeFps": round(float(tb["decode_fps"]), 2),
             "rawFrames": cnt,
+            "telemetryRows": len(rows),
+            "hasAudioTelemetry": any(r.get("has_audio") for r in rows),
+            "hasFlowYawTelemetry": any(r.get("has_flow_yaw") for r in rows),
+            "isHumanDemo": any(r.get("is_human_demo") for r in rows),
             "projectedFrames": est_f,
             "projectedMb": round((est_f * BYTES_PER_FRAME) / 1e6, 2),
         }
@@ -1266,6 +1474,19 @@ def pack_v40_shards(
     is_water_list: List[int] = []
     road_cx_list: List[float] = []
     has_road_list: List[int] = []
+    audio_feat8_list: List[np.ndarray] = []
+    has_audio_list: List[int] = []
+    flow_yaw_list: List[float] = []
+    has_flow_yaw_list: List[int] = []
+    flow_foe_x_list: List[float] = []
+    flow_div_list: List[float] = []
+    ego_speed_obs_list: List[float] = []
+    lane_conf_list: List[float] = []
+    night_lift_list: List[float] = []
+    route_dist_list: List[float] = []
+    route_in_mm_list: List[int] = []
+    is_human_demo_list: List[int] = []
+    has_gs13_lbl_list: List[int] = []
 
     episode_summaries: List[Dict[str, Any]] = []
     skipped_due_to_cap: List[Dict[str, Any]] = []
@@ -1273,7 +1494,7 @@ def pack_v40_shards(
     packed_clip_ord = 0
     bytes_written = 0
     cap_reached = False
-    min_frame_dt = (0.93 / float(target_fps)) if target_fps > 0 else 0.0
+    timebase_bridged_clips = 0
 
     try:
         with open(tmp_rgb_path, "wb") as rgb_fp:
@@ -1303,7 +1524,14 @@ def pack_v40_shards(
                     continue
 
                 compute_row_labels(rows)
-                row_times = [float(r["t_rel"]) for r in rows]
+                tb = resolve_video_timebase_alignment(mp4_p, rows, target_fps=target_fps)
+                use_container_align = bool(tb["use_container_align"])
+                if tb["bridged"]:
+                    timebase_bridged_clips += 1
+                row_times = [
+                    float(r["t_container_rel"]) if use_container_align else float(r["t_rel"])
+                    for r in rows
+                ]
 
                 # Pre-check cap headroom so we don't even decode a clip if <10 frames of budget remain
                 if bytes_written + 10 * BYTES_PER_FRAME > max_rgb_bytes:
@@ -1314,7 +1542,7 @@ def pack_v40_shards(
                 max_clip_frames = max(10, (max_rgb_bytes - bytes_written) // BYTES_PER_FRAME)
                 decoded_frames, hit_clip_cap, dec_err = decode_clip_rgb288x512_throttled(
                     mp4_path=mp4_p,
-                    target_fps=target_fps,
+                    target_fps=float(tb["decode_fps"]),
                     max_clip_frames=int(max_clip_frames),
                     workers=active_workers,
                 )
@@ -1353,7 +1581,7 @@ def pack_v40_shards(
                         sub = sub[: int(avail_frames)]
                         cap_reached = True
 
-                    t0_sub = float(sub[0]["t_vid"])
+                    t0_sub = float(sub[0]["t_real"])
                     prev_ts = -1.0
                     kept_n = 0
                     open_loop_n = 0
@@ -1365,7 +1593,7 @@ def pack_v40_shards(
                         rgb_u8: np.ndarray = item["rgb"]
                         r = item["row"]
                         mad = float(item["mad"])
-                        t_local = max(0.0, float(item["t_vid"]) - t0_sub)
+                        t_local = max(0.0, float(item["t_real"]) - t0_sub)
                         if prev_ts >= 0.0 and t_local <= prev_ts:
                             t_local = prev_ts + 0.005
                         prev_ts = t_local
@@ -1456,6 +1684,19 @@ def pack_v40_shards(
                         is_water_list.append(1 if gs13[5] == 1 else 0)
                         road_cx_list.append(float(r["road_cx"]))
                         has_road_list.append(1 if r["road_frac"] >= 0.08 or in_veh == 1 else 0)
+                        audio_feat8_list.append(r["audio_feat8"])
+                        has_audio_list.append(1 if r["has_audio"] else 0)
+                        flow_yaw_list.append(float(r["flow_yaw_rate"]))
+                        has_flow_yaw_list.append(1 if r["has_flow_yaw"] else 0)
+                        flow_foe_x_list.append(float(r["flow_foe_x"]))
+                        flow_div_list.append(float(r["flow_div"]))
+                        ego_speed_obs_list.append(float(r["ego_speed_obs"]))
+                        lane_conf_list.append(float(r["lane_conf"]))
+                        night_lift_list.append(float(r["night_lift_blend"]))
+                        route_dist_list.append(float(r["route_dest_dist_norm"]))
+                        route_in_mm_list.append(int(r["route_dest_in_minimap"]))
+                        is_human_demo_list.append(1 if r["is_human_demo"] else 0)
+                        has_gs13_lbl_list.append(1 if (r["has_s1_state"] or is_map_v or is_menu_v) else 0)
 
                         kept_n += 1
                         zero_anc_n += ego_zero
@@ -1468,6 +1709,8 @@ def pack_v40_shards(
                         "kind": kind,
                         "split_id": sp_id,
                         "frames": kept_n,
+                        "timebase_bridged": bool(tb["bridged"]),
+                        "timebase_ratio": float(tb["timebase_ratio"]),
                         "drop_masked_frames": drop_n,
                         "open_loop_zero_pw_frames": open_loop_n,
                         "ego_zero_anchor_frames": zero_anc_n,
@@ -1476,6 +1719,7 @@ def pack_v40_shards(
                     next_ep += 1
 
                 prev_rgb: Optional[np.ndarray] = None
+                aligned_stream: List[Dict[str, Any]] = []
                 for t_vid, rgb in decoded_frames:
                     mad = float(np.abs(rgb.astype(np.int16) - prev_rgb.astype(np.int16)).mean()) if prev_rgb is not None else 99.0
                     prev_rgb = rgb
@@ -1490,15 +1734,46 @@ def pack_v40_shards(
                                 best_dt = dt
                                 best_i = c_idx
                     matched_row = rows[best_i]
+                    t_real = (
+                        float(matched_row["t_mono_rel"])
+                        if (use_container_align and matched_row.get("t_mono_rel") is not None)
+                        else float(t_vid)
+                    )
+                    aligned_stream.append({"t_vid": t_vid, "t_real": t_real, "rgb": rgb, "mad": mad, "row": matched_row, "visual_dw": False})
 
-                    # Hard Gate (2): Excise >10s dead-wall marathon ticks
-                    if matched_row["dead_wall_quarantine"]:
+                # Bridge 2: Visual pixel-MAD Gate (2) (>10.0s dead-wall marathon) for human demos lacking telemetry motionEma/rawFrameDiff!
+                vdw_start: Optional[int] = None
+                for k_i, item in enumerate(aligned_stream):
+                    r_k = item["row"]
+                    if r_k.get("has_motion_obs", True):
+                        vdw_start = None
+                        continue
+                    a_k = r_k["act_pos"]
+                    active_push = float(a_k[4]) >= 0.25 or abs(float(a_k[1])) >= 0.35
+                    vis_zero_prog = (k_i > 0) and (float(item["mad"]) < 1.2)
+                    if active_push and vis_zero_prog:
+                        if vdw_start is None:
+                            vdw_start = k_i
+                    else:
+                        if vdw_start is not None:
+                            if float(aligned_stream[k_i - 1]["t_real"]) - float(aligned_stream[vdw_start]["t_real"]) > 10.0:
+                                for kk in range(vdw_start, k_i):
+                                    aligned_stream[kk]["visual_dw"] = True
+                            vdw_start = None
+                if vdw_start is not None and aligned_stream:
+                    if float(aligned_stream[-1]["t_real"]) - float(aligned_stream[vdw_start]["t_real"]) > 10.0:
+                        for kk in range(vdw_start, len(aligned_stream)):
+                            aligned_stream[kk]["visual_dw"] = True
+
+                for item in aligned_stream:
+                    # Hard Gate (2): Excise >10s dead-wall marathon ticks (telemetry OR visual pixel-MAD)
+                    if item["row"]["dead_wall_quarantine"] or item["visual_dw"]:
                         quarantined_dead_wall_frames += 1
                         flush_sub_episode(cur_sub_frames)
                         cur_sub_frames = []
                         continue
 
-                    cur_sub_frames.append({"t_vid": t_vid, "rgb": rgb, "mad": mad, "row": matched_row})
+                    cur_sub_frames.append(item)
 
                 flush_sub_episode(cur_sub_frames)
                 if quarantined_dead_wall_frames > 0 and not any(e["mp4"] == str(mp4_p) for e in episode_summaries):
@@ -1579,6 +1854,19 @@ def pack_v40_shards(
         "pixel_mad_u8": np.asarray(pixel_mad_list, dtype=np.float32),
         "road_cx_hint": np.asarray(road_cx_list, dtype=np.float32),
         "has_road_hint": np.asarray(has_road_list, dtype=np.uint8),
+        "audio_feat8": np.stack(audio_feat8_list, axis=0).astype(np.float32),
+        "has_audio": np.asarray(has_audio_list, dtype=np.uint8),
+        "flow_yaw_rate": np.asarray(flow_yaw_list, dtype=np.float32),
+        "has_flow_yaw": np.asarray(has_flow_yaw_list, dtype=np.uint8),
+        "flow_foe_x": np.asarray(flow_foe_x_list, dtype=np.float32),
+        "flow_div": np.asarray(flow_div_list, dtype=np.float32),
+        "ego_speed_obs": np.asarray(ego_speed_obs_list, dtype=np.float32),
+        "lane_conf": np.asarray(lane_conf_list, dtype=np.float32),
+        "night_lift_blend": np.asarray(night_lift_list, dtype=np.float32),
+        "route_dest_dist_norm": np.asarray(route_dist_list, dtype=np.float32),
+        "route_dest_in_minimap": np.asarray(route_in_mm_list, dtype=np.uint8),
+        "is_human_demo": np.asarray(is_human_demo_list, dtype=np.uint8),
+        "has_game_state_lbl": np.asarray(has_gs13_lbl_list, dtype=np.uint8),
     }
 
     for k, arr in meta_dict.items():
@@ -1613,6 +1901,10 @@ def pack_v40_shards(
         "labeledSkill12Frames": int((meta_dict["skill_id_12"] >= 0).sum()),
         "verifiedStageDonePosFrames": int((meta_dict["stage_done_verified"] > 0.5).sum()),
         "riskHardPosFrames": int(meta_dict["risk_05s"].sum()),
+        "audioLabeledFrames": int(meta_dict["has_audio"].sum()),
+        "flowYawLabeledFrames": int(meta_dict["has_flow_yaw"].sum()),
+        "humanDemoFrames": int(meta_dict["is_human_demo"].sum()),
+        "timebaseBridgedClips": int(timebase_bridged_clips),
         "skippedDueToMaxGbCapCount": len(skipped_due_to_cap),
         "skippedDueToMaxGbCap": skipped_due_to_cap,
         "rejectedSourcesCount": len(rejected),
@@ -1822,6 +2114,114 @@ def run_self_test() -> Dict[str, Any]:
         assert cap_summary["capReached"] is True, "Hard --max-gb cap did not trigger on 0.015 GB ceiling!"
         assert cap_summary["framesByteSize"] <= 15_000_000, f"Cap exceeded: {cap_summary['framesByteSize']} > 15MB!"
 
+        # Bridge V4.0 Self-Test (All 5 Bridges):
+        #  (B1) Human 1.77x timebase drift (50fps container=12.0s vs monotonicNs=21.2s, frameIndex 1:1) -> ZERO drift & ZERO false Gate-2!
+        #  (B2) Missing s1State/motionEma/rawFrameDiff + category="in_vehicle" -> gs13[:,3]==1 & visual MAD passes moving highway!
+        #  (B3) v40_sprint_dataset per-clip `<stem>.actions.jsonl` lookup + (B4) audio_feat8 / flow_yaw_rate / crash->risk_05s!
+        #  (B5) Strict `.NO_TRAIN_EVIDENCE` / `evidence_before_fix/` / `hud_review/` exclusion!
+        bridge_root = tmp / "bridge_sources"
+        bridge_out = tmp / "bridge_out"
+
+        # B1 + B2: Synthetic Human Masterclass (600f @ 50fps = 12.0s container, monotonicNs = 21.2s real time = 1.77x!)
+        h_dir = bridge_root / "20261227_094414_human_timebase_test"
+        n_h = 600
+        h_frames: List[np.ndarray] = []
+        h_rows: List[Dict[str, Any]] = []
+        base_h_ns = 2_000_000_000
+        for i in range(n_h):
+            canvas = np.zeros((IMG_H, IMG_W, 3), dtype=np.uint8)
+            canvas[:110, :] = (165, 135, 98)
+            canvas[110:, :] = (58, 60, 62)
+            # Bottom-left minimap texture so detect_menu_or_map_rgb sees active gameplay
+            canvas[232:274, 12:96] = (35, 42, 48)
+            canvas[232:236, 12:96] = (210, 215, 220)
+            # Fast moving road stripe -> real visual pixel_mad >> 1.2 across full 21.2s highway run!
+            sx = (i * 19) % (IMG_W - 40)
+            canvas[120:275, sx : sx + 36] = (240, 210, 80)
+            h_frames.append(canvas)
+            # Second half (i >= 300) carries distinctive brake l2=0.88 & lx=+0.75 (would be dropped under broken 1.77x timebase!)
+            act19 = [0.75 if i >= 450 else 0.05, 0.0, 0.0, 0.0, 0.0 if i >= 450 else 0.90, 0.88 if i >= 450 else 0.0] + [0.0] * 13
+            h_rows.append({
+                "frameIndex": i,
+                "timestampSec": round(i / 50.0, 4),
+                "monotonicNs": base_h_ns + int(round((i / 28.3) * 1e9)),
+                "humanTakeover": True,
+                "jevActivity": "manual",
+                "scene": "training",
+                "speedProxy": 0.68,
+                "action": act19,
+            })
+        _write_synthetic_mp4(h_dir / "frames.mp4", h_frames, fps=50.0)
+        (h_dir / "actions.jsonl").write_text("\n".join(json.dumps(r) for r in h_rows) + "\n", encoding="utf-8")
+        (h_dir / "meta.json").write_text(json.dumps({"category": "in_vehicle", "fps": 30, "frameCount": n_h}), encoding="utf-8")
+
+        # B3 + B4: Sprint GOLD folder `<stem>.mp4` + `<stem>.actions.jsonl` with audio + flowYawRate + lane + route
+        sp_gold = bridge_root / "gold_sell_runs"
+        sp_clip = sp_gold / "20261227_0803_epoch149_synth_sell_aac.mp4"
+        n_sp = 36
+        sp_rows: List[Dict[str, Any]] = []
+        for i in range(n_sp):
+            sp_rows.append({
+                "frameIdx": i,
+                "tSec": round(i / 30.0, 4),
+                "s1State": "in_vehicle",
+                "egoSpeed": 0.55,
+                "motionEma": 3.4,
+                "rawFrameDiff": 5.2,
+                "flowYawRate": 0.42 if i >= 18 else -0.15,
+                "flowFoeX": 0.08,
+                "flowDiv": 0.22,
+                "audio": {"active": True, "rmsDb": -22.0, "engineRpm": 0.65, "crashImpact": 0.78 if i == 25 else 0.02, "scrape": 0.0, "tireScreech": 0.1, "siren": 0.0, "horn": 0.0, "npcYell": 0.0},
+                "lane": {"laneConf": 0.85, "nightLiftBlend": 0.60},
+                "route": {"destDistNorm": 0.35, "destInMinimap": True},
+                "appliedAction": {"lx": 0.15, "ly": 0.0, "rx": 0.0, "ry": 0.0, "r2": 0.62, "l2": 0.0, "buttons": []},
+            })
+        _write_synthetic_mp4(sp_clip, h_frames[:n_sp], fps=30.0)
+        sp_clip.with_suffix(".actions.jsonl").write_text("\n".join(json.dumps(r) for r in sp_rows) + "\n", encoding="utf-8")
+
+        # B5: Forbidden evidence_before_fix/ (.NO_TRAIN_EVIDENCE) & hud_review/ traps inside bridge_root!
+        ev_dir = bridge_root / "evidence_before_fix"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / ".NO_TRAIN_EVIDENCE").write_text("DO NOT TRAIN\n", encoding="utf-8")
+        _write_synthetic_mp4(ev_dir / "trap_evid.mp4", h_frames[:20], fps=30.0)
+        (ev_dir / "trap_evid.actions.jsonl").write_text("\n".join(json.dumps(r) for r in sp_rows[:20]) + "\n", encoding="utf-8")
+        hud_dir = bridge_root / "hud_review"
+        _write_synthetic_mp4(hud_dir / "trap_hud.mp4", h_frames[:20], fps=30.0)
+        (hud_dir / "trap_hud.actions.jsonl").write_text("\n".join(json.dumps(r) for r in sp_rows[:20]) + "\n", encoding="utf-8")
+
+        b_sum = pack_v40_shards(
+            out_dir=bridge_out,
+            packs_root=tmp / "empty_packs",
+            audit_root=AUDIT_ROOT,
+            catalog_json=tmp / "no_catalog.json",
+            exclude_json=DEFAULT_EXCLUDE_JSON,
+            extra_clip_dirs=[bridge_root],
+            include_audit_catalog=False,
+            target_fps=25.0,
+            max_gb=4.0,
+            workers=2,
+        )
+        b_meta = dict(np.load(bridge_out / "v40_meta.npz", allow_pickle=True))
+        assert b_sum["episodesPacked"] == 2, f"Expected exact 2 bridge episodes (human + sprint gold, 0 evidence/hud), got {b_sum['episodesPacked']}"
+        assert b_sum["timebaseBridgedClips"] == 1, f"Expected 1 timebase-bridged human clip, got {b_sum['timebaseBridgedClips']}"
+        b_rej = {r["gate"] for r in b_sum["rejectedSources"]}
+        assert "gate3_no_train_evidence_excluded" in b_rej, f"Forbidden evidence_before_fix/hud_review not blocked: {b_rej}"
+
+        h_mask = b_meta["is_human_demo"] == 1
+        assert int(h_mask.sum()) >= 450, f"Human 21.2s @ 25Hz should preserve ~530 frames without false Gate-2 quarantine: {int(h_mask.sum())}"
+        h_ts = b_meta["ts_sec"][h_mask]
+        assert float(h_ts[-1] - h_ts[0]) >= 19.5, f"Human ts_sec must span real ~21.2s wall-clock (not 12.0s container!): {float(h_ts[-1] - h_ts[0]):.2f}s"
+        h_act = b_meta["act16"][h_mask]
+        assert int((h_act[:, 5] >= 0.80).sum()) >= 100, "Second-half human trail-brake actions (l2>=0.80) MUST be aligned & preserved!"
+        assert float(b_meta["game_state13"][h_mask, 3].mean()) >= 0.95, "Human category='in_vehicle' must populate gs13[3]==1!"
+
+        sp_mask = b_meta["has_audio"] == 1
+        assert int(sp_mask.sum()) >= 25, f"Sprint GOLD .actions.jsonl audio_feat8 not packed: {int(sp_mask.sum())}"
+        assert int(b_meta["has_flow_yaw"].sum()) >= 25, f"flow_yaw_rate not packed: {int(b_meta['has_flow_yaw'].sum())}"
+        assert float(b_meta["flow_yaw_rate"][sp_mask].max()) >= 0.40, "flow_yaw_rate peak mismatch"
+        assert float(b_meta["audio_feat8"][sp_mask, 2].max()) >= 0.75, "audio crashImpact not packed in audio_feat8[:,2]"
+        assert int(b_meta["risk_05s"][sp_mask].sum()) >= 1, "audio.crashImpact>=0.55 must boost risk_05s!"
+
         report = {
             "status": "PASS",
             "total_frames_packed": total_n,
@@ -1838,6 +2238,16 @@ def run_self_test() -> Dict[str, Any]:
             "ego_zero_anchors": int(meta["ego_speed_zero_anchor"].sum()),
             "k6_dpo_pairs": int(meta["has_k6_neg"].sum()),
             "stage_done_pos": int((meta["stage_done_verified"] > 0.5).sum()),
+            "v40_bridge_test": {
+                "episodes_packed": b_sum["episodesPacked"],
+                "timebase_bridged_clips": b_sum["timebaseBridgedClips"],
+                "human_demo_frames": int(h_mask.sum()),
+                "human_real_wallclock_sec": round(float(h_ts[-1] - h_ts[0]), 2),
+                "human_tail_brake_frames_preserved": int((h_act[:, 5] >= 0.80).sum()),
+                "sprint_audio_frames": int(sp_mask.sum()),
+                "sprint_flow_yaw_frames": int(b_meta["has_flow_yaw"].sum()),
+                "no_train_evidence_blocked": True,
+            },
             "zero_nan_inf": True,
         }
         print(json.dumps(report, indent=2))
