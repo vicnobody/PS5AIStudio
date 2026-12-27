@@ -20748,6 +20748,122 @@ test("Pit Stop 187 (#1284 v160-pit187 — 4/4 Clear Stale Pre-Steal `waypointFai
   assert.equal(driveSawConfirmed, true, "driving slice MUST receive confirmedStolenSedan:true after Map-Card confirmation!");
 });
 
+test("Pit Stop 188 (#1294 v161-pit188 — 1/3 Hostile Construction Worker OCR (`半息 | 激怒 | 工人`, `挑釁 | 工人`, `半息 | 激怒 | 街友`) & `Ryder`/`平板貨車` Commercial Blacklist Protecting Sellable `Maibatsu Penumbra`): (a) `detectHostileNpcCombatOcr` catches `半息 | 激怒 | 工人` / `平息 | 工人` / `半息 | 激怒 | 街友` & exits `opt_a_toggle_shield` in `~0.45s` (`state_changed:in_combat`), (b) `Ryder` / `平板貨車` / `工程車` fail sellability while `Maibatsu Penumbra` / `麥霸子 半影使者` stays 100% sellable!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["半息", "激怒", "工人②"] }), true);
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["S", "挑釁", "工人"] }), true);
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["平息", "工人"] }), true);
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["半息", "激怒", "街友"] }), true);
+  assert.equal(C.detectHostileNpcCombatOcr({ v3LiveOCRSample: ["工人", "設定", "儲存遊戲"] }), false, "Pause menu must never trigger hostile combat OCR!");
+
+  // Iron Law #1: Ryder/flatbed/work truck rejected, Maibatsu Penumbra sedan PROTECTED!
+  const ryderTall = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["RYDER", "平板貨車"],
+    traffic: { egoVehicle: { egoTallBoxy: true, egoTopY: 0.42, egoRedFrac: 0.0 } },
+  });
+  assert.equal(ryderTall.unsellableCommercial, true, "Ryder flatbed truck must be unsellableCommercial!");
+  const penumbra = C.inspectEgoVehicleClass({
+    v3LiveOCRSample: ["麥霸子 半影使者", "Maibatsu Penumbra"],
+    traffic: { egoVehicle: { egoTallBoxy: false, egoTopY: 0.54, egoRedFrac: 0.02 } },
+  });
+  assert.equal(penumbra.unsellableCommercial, false, "Sellable Maibatsu Penumbra sedan MUST NEVER be blacklisted!");
+  const penumbraCard = C.inspectPayNSprayMapCardOcr({
+    v3LiveOCRSample: ["給點顏色噴漆店 - 市中心", "對麥霸子 半影使者 有興趣", "出售價值", "$1,850", "註冊費", "$12,000"],
+  });
+  assert.equal(penumbraCard.confirmedStolenSedan, true, "Maibatsu Penumbra Map Card MUST confirm sellable!");
+
+  // opt_a_toggle_shield on foot under `半息 | 激怒 | 工人` exits `state_changed:in_combat` rapidly!
+  h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, exitOnStateChange: true });
+  let resC = null;
+  for (let i = 0; i < 20; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "on_foot", engineRunning: false, minimapGpsConf: 0.0,
+      v3LiveOCRSample: ["半息", "激怒", "工人"],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+    }));
+    if (r.done) { resC = r.result; break; }
+  }
+  assert.equal(resC && resC.reason, "state_changed:in_combat", "hostile worker OCR on foot must exit opt_a_toggle_shield into combat escape!");
+});
+
+test("Pit Stop 188 (#1294 v161-pit188 — 2/3 Parallel-Parked Brake-Creep Resonant Oscillator (`E188 c03/c04`)): (a) repeated `proactive_depth_avoid` L2 brake-creep cycles (`egoSpeed=0.45, mm=11, fl=0.016`) trigger `pos:ego_stuck_rev` (reversing opposite open left street -> `ego_unstuck_pullout` left!) within `~15s` with `0` K6 masks, (b) healthy cruise (`r2>=0.38, l2=0, fl=0.028`) resets score cleanly (`0` false triggers)!", () => {
+  // (a) Simulated parallel-parked curb oscillation: open street on LEFT (`r9[0..2]=0.90`), close car ahead (`uC` dipping `0.40 <-> 0.56`)
+  const hOsc = createHost({ matcher: () => 0.0 });
+  hOsc.start("opt_a_toggle_shield", { durationSec: 25.0, causalVehicleLatch: true, disableSurvivalReflex: true });
+  let revAt = -1;
+  let revPhase2Lx = null;
+  let sawPullout = false;
+  for (let i = 0; i < 240; i++) {
+    // 0.8s cycle: 0.3s nose-close (triggers L2 brake) + 0.5s backed-off creep (`uC=0.72, egoSpeed=0.16`), spoofed mm=11!
+    const closePhase = (i % 8) < 3;
+    const uCNow = closePhase ? 0.36 : 0.72;
+    const r = hOsc.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: closePhase ? 0.45 : 0.16, motion: 3.5, minimapDiff: 11.0, flowMagMean: 0.016,
+      minimapGpsConf: 0.90, minimapNavSteer: -0.60, minimapNearSteer: -0.60,
+      upperHoodLCR: [0.60, uCNow, 0.35],
+      corridorDepth9: [0.75, 0.72, 0.68, 0.50, uCNow, 0.50, 0.38, 0.35, 0.32],
+      corridorRoad9: [0.90, 0.85, 0.85, 0.30, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+    if (r.action.tag === "pos:ego_stuck_rev") {
+      if (revAt < 0) revAt = i;
+      if (Math.abs(r.action.lx) > 0.2) revPhase2Lx = r.action.lx;
+    }
+    if (r.action.tag === "pos:ego_unstuck_pullout") {
+      sawPullout = true;
+      break;
+    }
+    if (r.done) break;
+  }
+  assert.ok(revAt > 0 && revAt <= 180, `brake-creep oscillator MUST fire pos:ego_stuck_rev within <=18s, got tick=${revAt}`);
+  assert.ok(revPhase2Lx !== null && revPhase2Lx > 0.5, `open street LEFT must reverse rear RIGHT (lx>0.5) to swing nose left, got lx=${revPhase2Lx}`);
+  assert.equal(sawPullout, true, "must transition cleanly from ego_stuck_rev into pos:ego_unstuck_pullout!");
+
+  // (b) Healthy cruise with occasional brake taps (every 5s) -> 0 false ego_stuck_rev triggers!
+  const hHealthy = createHost({ matcher: () => 0.0 });
+  hHealthy.start("opt_a_toggle_shield", { durationSec: 20.0, causalVehicleLatch: true, disableSurvivalReflex: true });
+  let falseRev = 0;
+  for (let i = 0; i < 180; i++) {
+    const briefBrake = (i % 50) >= 46;
+    const r = hHealthy.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true, modelVersion: "V3.3",
+      egoSpeed: 0.30, motion: 8.0, minimapDiff: 12.0, flowMagMean: 0.026,
+      minimapGpsConf: 0.90, minimapNavSteer: 0.0,
+      upperHoodLCR: [0.85, briefBrake ? 0.35 : 0.88, 0.85],
+      corridorDepth9: [0.85, 0.85, 0.85, 0.85, briefBrake ? 0.35 : 0.88, 0.85, 0.85, 0.85, 0.85],
+      corridorRoad9: [0.4, 0.7, 0.85, 0.9, 0.9, 0.9, 0.85, 0.7, 0.4],
+    }));
+    if (r.action.tag === "pos:ego_stuck_rev") falseRev++;
+  }
+  assert.equal(falseRev, 0, "healthy highway cruise with occasional braking MUST have 0 false brakeCreepRock reverses!");
+});
+
+test("Pit Stop 188 (#1292/#1294 v161-pit188 — 3/3 Defense-in-Depth `abortUnsellable` Latch in `observeMapCardOcrInAtlas`): if Map OCR displays `沒有興趣` / unsellable card during `navigate_menu_atlas` timeout, `cardScanOut.abortUnsellable` blocks `stolenSedanConfirmed`!", () => {
+  const h = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+  h.sandbox.registerSkill("navigate_menu_atlas", function* (ctx, cfg) {
+    yield { buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_sub_settle" };
+    if (cfg && cfg.cardScanOut) {
+      cfg.cardScanOut.confirmedSellable = true;
+      cfg.cardScanOut.abortUnsellable = true;
+    }
+    return { ok: false, reason: "timeout" };
+  });
+  h.start("set_paynspray_waypoint", { useMenuVisualAtlas: true, force: true });
+  let res = null;
+  for (let i = 0; i < 40; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: i === 0 ? "in_vehicle" : (i < 5 ? "map" : "in_vehicle"),
+      v3LiveOCRSample: i >= 1 && i < 5 ? ["給點顏色噴漆店", "對班森沒有興趣"] : [],
+    }));
+    if (r.done) { res = r.result; break; }
+  }
+  assert.notEqual(res && res.stolenSedanConfirmed, true, "abortUnsellable in cardScanOut MUST strictly block stolenSedanConfirmed!");
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

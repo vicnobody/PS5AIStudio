@@ -1159,7 +1159,7 @@
       }
 
       const branchIndex = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
-      const cardScanOut = { confirmedSellable: false, abortOwnCar: false, noVehicleOnFoot: false };
+      const cardScanOut = { confirmedSellable: false, abortOwnCar: false, abortUnsellable: false, noVehicleOnFoot: false };
       const atlasRes = yield* safeCall(ctx, "navigate_menu_atlas", {
         target: c.target || "給點顏色噴漆店",
         action: "expand",
@@ -1179,11 +1179,12 @@
           : null;
         const sawOwnCarAf = Boolean(cardScanOut.abortOwnCar || (finalCardAf && finalCardAf.abortOwnCar));
         const sawNoVehAf = Boolean(cardScanOut.noVehicleOnFoot || (finalCardAf && finalCardAf.noVehicleOnFoot));
+        const sawUnsellableAf = Boolean(cardScanOut.abortUnsellable || (finalCardAf && finalCardAf.abortUnsellable));
         const sawSellableCardAf = Boolean(
           startedInVehicleWp &&
           !sawOwnCarAf &&
           !sawNoVehAf &&
-          !(finalCardAf && finalCardAf.abortUnsellable) &&
+          !sawUnsellableAf &&
           (cardScanOut.confirmedSellable || (finalCardAf && finalCardAf.confirmedStolenSedan && (finalCardAf.vehicleMapCardSellable || finalCardAf.isPayNSprayCard)))
         );
         // Pit Stop 29: Ensure Map is closed cleanly via K6-clean `circle` taps before returning atlas failure!

@@ -468,6 +468,12 @@
     let wreckedTriTried = false;
     let frozenPunchImpostorSec = 0;
     let frozenPunchAnchor = null;
+    // v161-pit188 (#1294 E188 c03/c04 154s parallel-parked brake-creep resonant oscillator cure):
+    let brakeCreepRockScore = 0;
+    let brakeCreepRockPrevL2High = false;
+    let brakeCreepRockSinceEdgeSec = 999;
+    let brakeCreepRockHealthySec = 0;
+    let brakeCreepCooldownPulsePending = false;
     let everIndoorsInSlice = false;
     let nonBayLoadingSec = 0;
     // v137-pit162 (#1125 E162 c04 overturned dark car `s1="loading"` trap):
@@ -5095,14 +5101,75 @@
         mmDeadStopSec = 0;
       }
 
-      if (!(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop)) {
+      // v161-pit188 (#1294 E188 c03/c04 154s parallel-parked brake-creep resonant oscillator cure!):
+      // When wedged parallel-parked between a parking meter & parked coupe, repeated `L2 >= 0.25` brake pulses
+      // alternate with `r2 = 0.22` creep (227× in 88s!) spoofing `mm=10..13, egoSpeed=0.41..0.52` so normal
+      // dead-stop detectors never fire. Track rising edges of `act.l2 >= 0.25` (gap >= 0.45s, flow < 0.030)
+      // outside Pay 'n' Spray (`!liveDestInH && sinceDestInMinimapSec > 12.0`), decaying `-0.25/s`, resetting
+      // on `1.2s` of healthy cruise (`r2 >= 0.38 && l2 < 0.05 && flow >= 0.020`) or `ego_stuck_rev`.
+      // 12-clip calibrated (`thresh = 8.5`): fires ~14s on E188 c03/c04 vs 0 FP on ALL healthy/near-sell clips!
+      brakeCreepRockSinceEdgeSec += dt;
+      let triggeredBrakeCreepRock = false;
+      const brakeCreepRockEligible = Boolean(
+        drivingOrGpsContext &&
+        !isActiveReverseNow &&
+        !isActiveRollRockNow &&
+        !suppressGarageBayReverse &&
+        !k3EngineOff &&
+        !liveDestInH &&
+        sinceDestInMinimapSec > 12.0 &&
+        obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "loading" && obs.s1 !== "cutscene"
+      );
+      if (brakeCreepRockEligible) {
+        const healthyCruiseBcr = Boolean(
+          act.r2 >= 0.38 &&
+          act.l2 < 0.05 &&
+          (!hasFlowWedged || flowMagWedged >= 0.020)
+        );
+        if (healthyCruiseBcr) {
+          brakeCreepRockHealthySec += dt;
+          if ((brakeCreepRockHealthySec + 1e-6) >= 1.2) {
+            brakeCreepRockScore = 0;
+            brakeCreepRockHealthySec = 0;
+          }
+        } else {
+          brakeCreepRockHealthySec = 0;
+        }
+        const l2HighNow = act.l2 >= 0.25;
+        const lowFlowBcr = !hasFlowWedged || flowMagWedged < 0.030;
+        if (lowFlowBcr && ((l2HighNow && !brakeCreepRockPrevL2High) || brakeCreepCooldownPulsePending) && brakeCreepRockSinceEdgeSec >= 0.45) {
+          brakeCreepRockScore += 1.0;
+          brakeCreepRockSinceEdgeSec = 0;
+        }
+        brakeCreepCooldownPulsePending = false;
+        brakeCreepRockPrevL2High = l2HighNow;
+        brakeCreepRockScore = Math.max(0, brakeCreepRockScore - 0.25 * dt);
+        if ((brakeCreepRockScore + 1e-6) >= 8.5) {
+          triggeredBrakeCreepRock = true;
+          brakeCreepRockScore = 0;
+          brakeCreepRockHealthySec = 0;
+          brakeCreepRockPrevL2High = false;
+        }
+      } else {
+        brakeCreepCooldownPulsePending = false;
+        brakeCreepRockPrevL2High = false;
+        brakeCreepRockHealthySec = 0;
+        if (isActiveReverseNow || liveDestInH || sinceDestInMinimapSec <= 12.0) {
+          brakeCreepRockScore = 0;
+        }
+      }
+
+      if (!(sinceCloseBaySec <= 25.0 && !liveDestInH && !wantedRetryNow) && (wallWedgeCond || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredBrakeCreepRock)) {
         if (wallWedgeCond) wallWedgeTimer += dt;
-        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop) {
+        if (wallWedgeTimer >= wallWedgeSec || treeCanopyPinSec >= 2.5 || triggeredSustainedHoodPin || triggeredTrafficImmuneNosePin || triggeredSideFencePin || triggeredZeroDispWedged || triggeredHighRiskAlleyPin || triggeredMmDeadStop || triggeredBrakeCreepRock) {
           treeCanopyPinSec = 0;
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
           highRiskAlleyPinSec = 0;
           mmDeadStopSec = 0;
+          brakeCreepRockScore = 0;
+          brakeCreepRockHealthySec = 0;
+          brakeCreepRockPrevL2High = false;
           sidePinAnchor = null;
           sidePinFrozenSec = 0;
           if (egoStuckRecoveryOn || toggles.bumperUnstuck) {
@@ -5112,7 +5179,22 @@
             let awaySteer = C.computeAwayFromCloserHoodSteer(
               uL, uR, obs.corridorDepth9, (unstuckCount % 2 === 0) ? -1 : 1
             );
-            if (triggeredMmDeadStop) {
+            if (triggeredBrakeCreepRock) {
+              // Parallel-parked brake-creep breakout: steer reverse OPPOSITE open street / GPS so nose swings cleanly
+              // out into the open travel lane before `ego_unstuck_pullout` pulls forward into the street!
+              let bcrRoadPick = 0;
+              if (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) {
+                const lRoadB = (Number(obs.corridorRoad9[0]) || 0) + (Number(obs.corridorRoad9[1]) || 0) + (Number(obs.corridorRoad9[2]) || 0);
+                const rRoadB = (Number(obs.corridorRoad9[6]) || 0) + (Number(obs.corridorRoad9[7]) || 0) + (Number(obs.corridorRoad9[8]) || 0);
+                if (lRoadB > rRoadB + 0.35) bcrRoadPick = 0.85;       // open street LEFT -> back rear RIGHT, swing nose LEFT!
+                else if (rRoadB > lRoadB + 0.35) bcrRoadPick = -0.85; // open street RIGHT -> back rear LEFT, swing nose RIGHT!
+              }
+              if (bcrRoadPick !== 0) {
+                awaySteer = bcrRoadPick;
+              } else if (Number.isFinite(Number(obs.minimapNavSteer)) && Math.abs(Number(obs.minimapNavSteer)) >= 0.30) {
+                awaySteer = Number(obs.minimapNavSteer) < 0 ? 0.85 : -0.85;
+              }
+            } else if (triggeredMmDeadStop) {
               if (Array.isArray(obs.poleProx9) && obs.poleProx9.length === 9) {
                 const lPole = Math.max(Number(obs.poleProx9[0]) || 0, Number(obs.poleProx9[1]) || 0, Number(obs.poleProx9[2]) || 0);
                 const rPole = Math.max(Number(obs.poleProx9[6]) || 0, Number(obs.poleProx9[7]) || 0, Number(obs.poleProx9[8]) || 0);
@@ -5127,7 +5209,7 @@
             }
             let revDur = sinceDestInMinimapSec <= 12.0
               ? 1.4
-              : (triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec));
+              : (triggeredBrakeCreepRock ? Math.max(egoUnstuckSec, 2.3) : (triggeredMmDeadStop ? Math.max(egoUnstuckSec, 2.2) : (triggeredSustainedHoodPin ? Math.max(egoUnstuckSec, 2.5) : egoUnstuckSec)));
             if (sinceDestInMinimapSec > 12.0 && repeatStuckStreak === 2) {
               revDur = Math.max(revDur, 2.8);
               awaySteer = awaySteer >= 0 ? 0.95 : -0.95;
@@ -5343,6 +5425,7 @@
               if ((fwdBrakePulseSec + 1e-6) >= 0.65) {
                 fwdBrakePulseSec = 0;
                 fwdBrakeCooldownSec = 1.20;
+                brakeCreepCooldownPulsePending = true;
                 act.l2 = 0.0;
               }
             }

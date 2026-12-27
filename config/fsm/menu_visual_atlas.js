@@ -660,7 +660,10 @@
         cardScanOut.confirmedSellable = false;
       } else if (resA.noVehicleOnFoot) {
         cardScanOut.noVehicleOnFoot = true;
-      } else if (!cardScanOut.abortOwnCar && resA.confirmedStolenSedan && (resA.vehicleMapCardSellable || resA.isPayNSprayCard)) {
+      } else if (resA.abortUnsellable) {
+        cardScanOut.abortUnsellable = true;
+        cardScanOut.confirmedSellable = false;
+      } else if (!cardScanOut.abortOwnCar && !cardScanOut.abortUnsellable && resA.confirmedStolenSedan && (resA.vehicleMapCardSellable || resA.isPayNSprayCard)) {
         cardScanOut.confirmedSellable = true;
       }
     }
