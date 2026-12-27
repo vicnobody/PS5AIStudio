@@ -519,6 +519,71 @@
     let destInMinimapHoldSec = 0;
     let destHomingCoastArmed = false;
     let lastPulloutSteerUsed = 0;
+    // v155-pit182 (#1242/#1243 E182 c07 89s grassy highway embankment guardrail pin cure!):
+    // Track consecutive off-road (`max(r9[3..5]) < 0.12 && roadFrac <= 0.25`) unstucks outside Pay 'n' Spray
+    // courtyards (`sinceDestInMinimapSec > 12s`). On >=2nd consecutive off-road stuck, reverse with active
+    // counter-steer swinging the nose AWAY from the blocked guardrail side (`barrierSideSign * 0.80`), then arm
+    // a 4.5s `pos:guardrail_escape_detour` (suppressing `gps_uturn_turn` & side-edge `r9` across the barrier!)
+    // driving down the open grass corridor until genuine center asphalt (`max(r9[3..5]) >= 0.45`) re-opens!
+    let offRoadGuardrailStuckCount = 0;
+    let offRoadCenterAsphaltSec = 0;
+    let guardrailEscapeLeftSec = 0;
+    let guardrailEscapeSign = -1;
+    let guardrailClearAsphaltSec = 0;
+    let guardrailActiveRevSteer = false;
+    let lastGuardrailAvoidSign = 1;
+    function inspectOffRoadGuardrailState(oGr, uLGr, uRGr) {
+      const r9Gr = Array.isArray(oGr && oGr.corridorRoad9) && oGr.corridorRoad9.length === 9 ? oGr.corridorRoad9 : null;
+      if (!r9Gr) return { isOffRoad: false, centerRoadMax: 1.0, barrierSideSign: 1, escapeSign: -1 };
+      const centerRoadMax = Math.max(Number(r9Gr[3]) || 0, Number(r9Gr[4]) || 0, Number(r9Gr[5]) || 0);
+      const hasRfGr = oGr.roadFrac !== undefined && oGr.roadFrac !== null && Number.isFinite(Number(oGr.roadFrac));
+      const rfGr = hasRfGr ? Number(oGr.roadFrac) : 0.0;
+      const isOffRoad = Boolean(centerRoadMax < 0.12 && (!hasRfGr || rfGr <= 0.25));
+      const rLGr = ((Number(r9Gr[0]) || 0) + (Number(r9Gr[1]) || 0) + (Number(r9Gr[2]) || 0)) / 3.0;
+      const rRGr = ((Number(r9Gr[6]) || 0) + (Number(r9Gr[7]) || 0) + (Number(r9Gr[8]) || 0)) / 3.0;
+      const gpsConfGr = Number(oGr.minimapGpsConf) || 0;
+      const navGr = Number(oGr.minimapNavSteer) || 0;
+      let barrierSideSign = lastGuardrailAvoidSign >= 0 ? -1 : 1;
+      if (Math.abs(rRGr - rLGr) >= 0.20) {
+        barrierSideSign = rRGr > rLGr ? 1 : -1;
+      } else if (gpsConfGr >= 0.45 && Math.abs(navGr) >= 0.40) {
+        barrierSideSign = navGr > 0 ? 1 : -1;
+      } else if (Math.abs(uLGr - uRGr) >= 0.12) {
+        barrierSideSign = uRGr < uLGr ? 1 : -1;
+      }
+      return {
+        isOffRoad: isOffRoad,
+        centerRoadMax: centerRoadMax,
+        barrierSideSign: barrierSideSign,
+        escapeSign: -barrierSideSign,
+      };
+    }
+    function armGuardrailReverseIfNeeded(oGr, uLGr, uRGr, curRevSteer, curRevDur) {
+      if (sinceDestInMinimapSec <= 12.0) {
+        guardrailActiveRevSteer = false;
+        return { revSteer: curRevSteer, revDur: curRevDur };
+      }
+      const gr = inspectOffRoadGuardrailState(oGr, uLGr, uRGr);
+      if (!gr.isOffRoad) {
+        guardrailActiveRevSteer = false;
+        return { revSteer: curRevSteer, revDur: curRevDur };
+      }
+      offRoadGuardrailStuckCount++;
+      guardrailEscapeSign = gr.escapeSign;
+      lastGuardrailAvoidSign = gr.escapeSign;
+      if (offRoadGuardrailStuckCount >= 2) {
+        guardrailActiveRevSteer = true;
+        return {
+          revSteer: gr.barrierSideSign * 0.80,
+          revDur: Math.max(curRevDur, 2.6),
+        };
+      }
+      guardrailActiveRevSteer = false;
+      return {
+        revSteer: gr.barrierSideSign * 0.72,
+        revDur: curRevDur,
+      };
+    }
     let personalCarNearOnFootSec = Number(globalThis.__PERSONAL_CAR_NEAR_TICKS__) > 0 ? 3.0 : 0.0;
     let personalCarVanishedOnBoard = false;
     const boatAbandonSec = (c.boatAbandonSec !== undefined && Number.isFinite(Number(c.boatAbandonSec)))
@@ -2004,7 +2069,7 @@
       //   OR (egoInfo.hasEgoField && egoInfo.egoSpeed >= 0.14 && closingRateC >= 0.08 && uC < 0.55)
       // Step 1 is ALWAYS Brake + Steer (`r2 = 0, l2 = 0.35..0.70` when `egoSpeed >= 0.22` & moving forward)
       // OR Pure Coast + Steer (`r2 = 0, l2 = 0` when `egoSpeed < 0.22`, anti-reverse guard!) — NEVER full-throttle swerve!
-      if (!activeTag && motion >= 2.2) {
+      if (!activeTag && motion >= 2.2 && !(guardrailEscapeLeftSec > 0 && uC >= 0.28)) {
         const closingRateC = Math.max(
           Number(obs.closingRateC) || 0,
           (Array.isArray(obs.depthCue6) && obs.depthCue6.length >= 5 && Number(obs.depthCue6[4]) > 0)
@@ -2348,6 +2413,15 @@
       if (sinceLastStuckSec > 25.0) {
         repeatStuckStreak = 0;
       }
+      const grTickState = inspectOffRoadGuardrailState(obs, uL, uR);
+      if (inDrivingContext && egoUnstuckLeftSec <= 0 && grTickState.centerRoadMax >= 0.45 && (motion >= 2.0 || (hasMmRollTrack && mmRollTrack >= 3.0))) {
+        offRoadCenterAsphaltSec += dt;
+        if (offRoadCenterAsphaltSec >= 2.0) {
+          offRoadGuardrailStuckCount = 0;
+        }
+      } else if (grTickState.isOffRoad) {
+        offRoadCenterAsphaltSec = 0;
+      }
       if (inDrivingContext && egoUnstuckLeftSec <= 0 && unstuckLeftSec <= 0 && motion >= 2.0) {
         healthyDriveSec += dt;
         if (healthyDriveSec >= 10.0) {
@@ -2571,7 +2645,8 @@
           hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
         } else if (!activeTag || activeIsOverridableForReverse) {
-          const inStraightBackPhase = egoUnstuckElapsedSec < STRAIGHT_BACK_SEC;
+          const effStraightBackSec = guardrailActiveRevSteer ? 0.30 : STRAIGHT_BACK_SEC;
+          const inStraightBackPhase = egoUnstuckElapsedSec < effStraightBackSec;
           act.l2 = egoUnstuckRevL2;
           act.r2 = 0;
           act.lx = inStraightBackPhase ? 0.0 : egoUnstuckSteer;
@@ -2626,6 +2701,19 @@
               unstuckPulloutSteer = clamp(C.CORRIDOR_X[bestBayIdx] * 0.92, -0.85, 0.85);
               unstuckPulloutR2 = 0.32;
               unstuckPulloutLeftSec = 1.45;
+            } else if (sinceDestInMinimapSec > 12.0 && offRoadGuardrailStuckCount >= 2 && grTickState.isOffRoad) {
+              // v155-pit182 (#1242/#1243 E182 c07): Arm 4.5s `pos:guardrail_escape_detour` steering AWAY from the
+              // blocked highway guardrail down the open grass corridor until center asphalt (`r9[3..5]>=0.45`) opens!
+              guardrailActiveRevSteer = false;
+              guardrailEscapeLeftSec = 4.5;
+              guardrailClearAsphaltSec = 0;
+              unstuckPulloutLeftSec = 0;
+            } else if (sinceDestInMinimapSec > 12.0 && offRoadGuardrailStuckCount === 1 && grTickState.isOffRoad) {
+              // On 1st off-road guardrail stuck, pull AWAY from the blocked barrier side instead of back into `r9[6..8]`!
+              guardrailActiveRevSteer = false;
+              unstuckPulloutSteer = clamp(guardrailEscapeSign * 0.68, -0.85, 0.85);
+              unstuckPulloutR2 = 0.52;
+              unstuckPulloutLeftSec = rearWallHitCut ? 1.60 : 1.25;
             } else if (repeatStuckStreak <= 1 && gpsPullConf >= 0.45 && Math.abs(gpsPullNav) >= 0.25 && gpsSideClear >= 0.35) {
               unstuckPulloutSteer = clamp(gpsPullSign * 0.85, -0.85, 0.85);
               unstuckPulloutR2 = 0.55;
@@ -2717,6 +2805,61 @@
       }
 
       const k3EngineOff = Boolean(ctx.flags && ctx.flags.k3NeedsHotwire && !obs.engineRunning);
+
+      // v155-pit182 (#1242/#1243 E182 c07 89s grassy highway embankment guardrail pin cure!):
+      // After >=2nd off-road guardrail reverse, drive 4.5s (`pos:guardrail_escape_detour`) along the open grass depth
+      // corridor biased toward `guardrailEscapeSign` (suppressing `gps_uturn_turn`, `minimapNavSteer`, and side-edge
+      // across-barrier `r9` pull!) until genuine center asphalt (`max(r9[3..5]) >= 0.45`) re-opens!
+      if (guardrailEscapeLeftSec > 0) {
+        if (!inDrivingContext || isRealMenuNow || obs.s1 === "map" || obs.s1 === "in_water" || k3EngineOff || sinceDestInMinimapSec <= 12.0 || uC < 0.24) {
+          guardrailEscapeLeftSec = 0;
+          guardrailClearAsphaltSec = 0;
+        } else if (!activeTag) {
+          if (grTickState.centerRoadMax >= 0.45 && uC >= 0.50) {
+            guardrailClearAsphaltSec += dt;
+          } else {
+            guardrailClearAsphaltSec = 0;
+          }
+          if (guardrailClearAsphaltSec >= 0.35) {
+            guardrailEscapeLeftSec = 0;
+            guardrailClearAsphaltSec = 0;
+            offRoadGuardrailStuckCount = 0;
+          } else {
+            let depthBiasSteer = guardrailEscapeSign * 0.55;
+            if (Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length === 9) {
+              let bestGrIdx = guardrailEscapeSign >= 0 ? 6 : 2;
+              let bestGrScore = -1.0;
+              for (let bi = 0; bi < 9; bi++) {
+                const bx = C.CORRIDOR_X[bi];
+                // Never steer back toward the blocked guardrail side (`bx * guardrailEscapeSign < -0.25`)
+                if (bx * guardrailEscapeSign < -0.25) continue;
+                const dv = Number(obs.corridorDepth9[bi]) || 0.0;
+                const sideBonus = (bx * guardrailEscapeSign >= 0) ? 0.14 : 0.0;
+                const sc = dv + sideBonus;
+                if (sc > bestGrScore) { bestGrScore = sc; bestGrIdx = bi; }
+              }
+              depthBiasSteer = clamp(0.45 * guardrailEscapeSign + 0.55 * C.CORRIDOR_X[bestGrIdx], -0.80, 0.80);
+            }
+            const rawGrLx = clamp(depthBiasSteer, -0.80, 0.80);
+            act.lx = (steerDynState && typeof C.applySteeringDynamics === "function")
+              ? C.applySteeringDynamics(steerDynState, rawGrLx, egoInfo.egoSpeed, dt, {
+                isHoming: false,
+                emergency: false,
+                intentionalSharpTurn: Math.abs(rawGrLx) >= 0.50,
+                maxSteer: 0.80,
+              })
+              : rawGrLx;
+            act.r2 = 0.46;
+            act.l2 = 0.0;
+            act.buttons = [];
+            activeTag = makeTag("guardrail_escape_detour", toggles, true);
+            gpsUturnStreakSec = 0;
+            gpsUturnLeftSec = 0;
+            gpsUturnRevLeftSec = 0;
+            guardrailEscapeLeftSec = Math.max(0, guardrailEscapeLeftSec - dt);
+          }
+        }
+      }
 
       // Pit Stop 12 (#490): Native 60Hz Swift Mint-Cyan GPS Wrong-Way 3-Point U-Turn (`obs.gpsUturnNeeded`)
       // When the Pay 'n' Spray Mint-Cyan route exits strictly BEHIND the car for >= 2.0s (clear ahead uC >= 0.40, 12s cooldown),
@@ -3373,6 +3516,9 @@
                 revDur = Math.max(egoUnstuckSec, 3.0);
                 revSteer = 0.0;
               }
+              const grAdj1 = armGuardrailReverseIfNeeded(obs, uL, uR, revSteer, revDur);
+              revSteer = grAdj1.revSteer;
+              revDur = grAdj1.revDur;
               unstuckCount++;
               stuckReversesInSlice++;
               lastRevSteerUsed = revSteer;
@@ -3391,10 +3537,10 @@
               hoodBlockedPinSec = 0;
           trafficImmuneNosePinSec = 0;
               stuckThrottleSec = 0;
-              // Phase 1 (first 0.85s): pure straight reverse (lx=0.0, l2=0.85) before turning!
+              // Phase 1: pure straight reverse (lx=0.0, l2=0.85) before turning (or immediate counter-steer on >=2nd guardrail pin)!
               act.l2 = 0.85;
               act.r2 = 0;
-              act.lx = 0.0;
+              act.lx = guardrailActiveRevSteer ? revSteer : 0.0;
               activeTag = makeTag("ego_stuck_rev", toggles, true);
               emergencyShieldActive = true;
             } else if (!shadowTag) {
@@ -3498,6 +3644,9 @@
               revDurB = Math.max(revDurB, 3.0);
               revSteerB = 0.0;
             }
+            const grAdjB = armGuardrailReverseIfNeeded(obs, uL, uR, revSteerB, revDurB);
+            revSteerB = grAdjB.revSteer;
+            revDurB = grAdjB.revDur;
             unstuckCount++;
             stuckReversesInSlice++;
             lastRevSteerUsed = revSteerB;
@@ -4798,11 +4947,19 @@
       // Pit Stop 59 (#724 Fix #3) + v140-pit165 (#1138 E165 c06 f=82..364 & f=1347..1687):
       // Trigger clean 2.2s `pos:ego_stuck_rev` at 4.5s when Stage-3 `minimapDiff < 1.2`, OR when `minimapDiff < 1.8`
       // combined with zero optical flow (`flowMagMean < 0.010`) or frozen frames (`rawFrameDiff < 0.35 && motion < 0.80`)!
+      const zeroPedalOffRoadStall = Boolean(
+        act.r2 < 0.05 && act.l2 < 0.05 &&
+        grTickState.isOffRoad &&
+        sinceDestInMinimapSec > 12.0 &&
+        ((hasFlowWedged && flowMagWedged < 0.016) || (egoInfo.hasEgoField && egoInfo.egoSpeed < 0.10))
+      );
       const mmDeadStopStalledNow = Boolean(
-        hasMmDiffWedged && (
-          mmDiffWedged < 1.2 ||
-          (mmDiffWedged < 1.8 && hasFlowWedged && flowMagWedged < 0.010) ||
-          (mmDiffWedged < 1.8 && hasRawFrameDiffNow && rawFrameDiffNow < 0.35 && (Number(obs.motion) || 0) < 0.80)
+        zeroPedalOffRoadStall || (
+          hasMmDiffWedged && (
+            mmDiffWedged < 1.2 ||
+            (mmDiffWedged < 1.8 && hasFlowWedged && flowMagWedged < 0.010) ||
+            (mmDiffWedged < 1.8 && hasRawFrameDiffNow && rawFrameDiffNow < 0.35 && (Number(obs.motion) || 0) < 0.80)
+          )
         )
       );
       const mmDeadStopCond = Boolean(
@@ -4817,11 +4974,12 @@
       let triggeredMmDeadStop = false;
       if (mmDeadStopCond) {
         mmDeadStopSec += dt;
-        if ((mmDeadStopSec + 1e-6) >= 4.5) {
+        const mmDeadStopNeedSec = zeroPedalOffRoadStall ? 3.0 : 4.5;
+        if ((mmDeadStopSec + 1e-6) >= mmDeadStopNeedSec) {
           mmDeadStopSec = 0;
           triggeredMmDeadStop = true;
         }
-      } else if ((hasMmDiffWedged && mmDiffWedged >= 2.0) || isActiveReverseNow || !drivingOrGpsContext) {
+      } else if ((!zeroPedalOffRoadStall && hasMmDiffWedged && mmDiffWedged >= 2.0) || isActiveReverseNow || !drivingOrGpsContext) {
         mmDeadStopSec = 0;
       }
 
@@ -4865,6 +5023,9 @@
               revDur = Math.max(revDur, 3.0);
               awaySteer = lastRevSteerUsed >= 0 ? -0.95 : 0.95;
             }
+            const grAdjW = armGuardrailReverseIfNeeded(obs, uL, uR, awaySteer, revDur);
+            awaySteer = grAdjW.revSteer;
+            revDur = grAdjW.revDur;
             unstuckCount++;
             stuckReversesInSlice++;
             lastRevSteerUsed = awaySteer;
@@ -5016,6 +5177,7 @@
             activeTag.indexOf("final_garage_homing") < 0 &&
             activeTag.indexOf("proactive_depth_avoid") < 0 &&
             activeTag.indexOf("gps_uturn_turn") < 0 &&
+            activeTag.indexOf("guardrail_escape_detour") < 0 &&
             activeTag.indexOf("anti_carjack_getaway") < 0
           ) {
             C.resetSteeringDynamics(steerDynState);

@@ -19773,6 +19773,129 @@ test("Pit Stop 181 (#1234 E181 c07 f=1995..2115 v154-pit181 — 4/4 Block `seman
   assert.ok(sedanApproachTicks >= 5, `real green sedan MUST still lock & approach cleanly, got ${sedanApproachTicks}`);
 });
 
+test("Pit Stop 182 (#1242/#1243 v155-pit182 — 1/3 Grassy Highway Embankment Phase-A Guardrail Pin (`E182 c07 f=0..1081`): active counter-steer reverse + `4.5s` `pos:guardrail_escape_detour` AWAY from right-edge `r9[6..8]` across guardrail): on 1st off-road stuck pulls LEFT away from right guardrail (`lx < 0`), on 2nd off-road stuck reverses with active counter-steer (`lx = +0.80` swinging nose LEFT) then runs `pos:guardrail_escape_detour` (`lx < 0, r2 = 0.46, l2 = 0`) with `0` K6 masks & `0` `r2+l2`, early-exiting cleanly once center asphalt (`r9[3..5]>=0.45`) opens!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", {
+    durationSec: 25.0, causalVehicleLatch: true, disableSurvivalReflex: true,
+  });
+  let firstPulloutLx = null;
+  let secondRevCounterSteerTicks = 0;
+  let detourTicks = 0;
+  let detourLeftTicks = 0;
+  let exitedDetourOnAsphalt = false;
+  let revCycles = 0;
+  let prevTag = "";
+  for (let i = 0; i < 200; i++) {
+    const onOpenAsphalt = detourTicks >= 12;
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapGpsConf: 1.0, minimapNavSteer: -0.20, minimapNearSteer: -0.20,
+      minimapDiff: onOpenAsphalt ? 12.0 : 0.6,
+      flowMagMean: onOpenAsphalt ? 0.035 : 0.005,
+      egoSpeed: onOpenAsphalt ? 0.35 : 0.03,
+      motion: onOpenAsphalt ? 4.5 : 0.5,
+      roadFrac: onOpenAsphalt ? 0.65 : 0.18,
+      upperHoodLCR: [0.74, 0.76, 0.79],
+      corridorDepth9: [0.75, 0.80, 0.80, 0.78, 0.76, 0.78, 0.80, 0.80, 0.80],
+      corridorRoad9: onOpenAsphalt
+        ? [0.4, 0.6, 0.8, 0.9, 0.95, 0.9, 0.8, 0.6, 0.4]
+        : [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.65, 0.55, 0.45],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05), "NEVER simultaneous r2+l2");
+    if (r.action.tag === "pos:ego_stuck_rev" && prevTag !== "pos:ego_stuck_rev") revCycles++;
+    if (r.action.tag === "pos:ego_unstuck_pullout" && revCycles === 1 && firstPulloutLx === null) {
+      firstPulloutLx = r.action.lx;
+    }
+    if (r.action.tag === "pos:ego_stuck_rev" && revCycles >= 2 && r.action.lx >= 0.70) {
+      secondRevCounterSteerTicks++;
+    }
+    if (r.action.tag === "pos:guardrail_escape_detour") {
+      detourTicks++;
+      if (r.action.lx < -0.15) detourLeftTicks++;
+      assert.equal(r.action.l2, 0);
+      assert.ok(r.action.r2 >= 0.40);
+    } else if (onOpenAsphalt && detourTicks >= 12 && r.action.tag === "pos:corridor_sf_drive") {
+      exitedDetourOnAsphalt = true;
+      break;
+    }
+    prevTag = r.action.tag;
+  }
+  assert.ok(firstPulloutLx !== null && firstPulloutLx < -0.35, `1st off-road pullout MUST steer LEFT away from right guardrail, got ${firstPulloutLx}`);
+  assert.ok(secondRevCounterSteerTicks >= 10, `2nd off-road stuck MUST apply active counter-steer (+0.80 swinging nose LEFT), got ${secondRevCounterSteerTicks}`);
+  assert.ok(detourTicks >= 12 && detourLeftTicks === detourTicks, `2nd stuck MUST arm pos:guardrail_escape_detour steering LEFT (${detourLeftTicks}/${detourTicks})`);
+  assert.equal(exitedDetourOnAsphalt, true, "pos:guardrail_escape_detour MUST early-exit cleanly once center asphalt re-opens!");
+});
+
+test("Pit Stop 182 (#1242/#1243 v155-pit182 — 2/3 Phase-B Zero-Pedal `proactive_depth_avoid` Guardrail Deadlock Breaker & `gps_uturn_turn` Suppression (`E182 c07 f=1149..3538`)): facing guardrail with `nav=-1.0, gpsUturnNeeded=true, r9=[0]*9, egoSpeed=0.05, uC=0.33, motion=3.0` (`proactive_depth_avoid` outputting `r2=0, l2=0`) breaks cleanly into `pos:ego_stuck_rev` (counter-steer `lx=-0.80` swinging nose RIGHT) -> `pos:guardrail_escape_detour` (`lx > 0`, suppressing `pos:gps_uturn_turn`)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("opt_a_toggle_shield", {
+    durationSec: 25.0, causalVehicleLatch: true, disableSurvivalReflex: true,
+  });
+  let revCycles = 0;
+  let prevTag = "";
+  let detourTicks = 0;
+  let detourRightTicks = 0;
+  let uturnDuringDetour = 0;
+  for (let i = 0; i < 180; i++) {
+    const inDetourPhase = revCycles >= 2 && prevTag === "pos:guardrail_escape_detour";
+    const r = h.tick(makeObs({
+      dt: 0.10, s1: "in_vehicle", engineRunning: true,
+      minimapGpsConf: 1.0, minimapNavSteer: -1.0, minimapNearSteer: -1.0, gpsUturnNeeded: true,
+      minimapDiff: 3.5, // passing highway trucks spoof mmd>=2!
+      flowMagMean: 0.011,
+      egoSpeed: 0.05,
+      motion: 3.0,
+      roadFrac: 0.06,
+      upperHoodLCR: inDetourPhase ? [0.72, 0.72, 0.72] : [0.68, 0.33, 0.30],
+      corridorDepth9: inDetourPhase
+        ? [0.65, 0.65, 0.65, 0.70, 0.75, 0.80, 0.85, 0.85, 0.85]
+        : [0.50, 0.55, 0.55, 0.40, 0.33, 0.30, 0.75, 0.80, 0.80],
+      corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    assert.ok(!(r.action.r2 > 0.05 && r.action.l2 > 0.05));
+    if (r.action.tag === "pos:ego_stuck_rev" && prevTag !== "pos:ego_stuck_rev") revCycles++;
+    if (r.action.tag === "pos:guardrail_escape_detour") {
+      detourTicks++;
+      if (r.action.lx > 0.15) detourRightTicks++;
+    }
+    if (revCycles >= 2 && detourTicks > 0 && detourTicks < 40 && r.action.tag === "pos:gps_uturn_turn") {
+      uturnDuringDetour++;
+    }
+    prevTag = r.action.tag;
+  }
+  assert.ok(revCycles >= 2, `zero-pedal off-road guardrail deadlock MUST break into >=2 ego_stuck_rev cycles even with truck-spoofed mmd=3.5, got ${revCycles}`);
+  assert.ok(detourTicks >= 15 && detourRightTicks === detourTicks, `Phase-B detour MUST steer RIGHT away from left-GPS guardrail (${detourRightTicks}/${detourTicks})`);
+  assert.equal(uturnDuringDetour, 0, "pos:gps_uturn_turn MUST stay suppressed during pos:guardrail_escape_detour!");
+});
+
+test("Pit Stop 182 (#1240 Nit — 3/3 Map-Card `unsellableVehicle: true` Heavy Abort Gets Full `9.5s` Road-Guided Walkaway): `set_paynspray_waypoint` returning `{ abortVehicle: true, unsellableVehicle: true }` sustains ~9.5s road-guided `pos:own_car_or_nonsedan_walkaway` (`0` K6 masks)!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  h.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mock_mapcard_abort" };
+    return { ok: false, abortVehicle: true, unsellableVehicle: true, reason: "unsellable_heavy_vehicle" };
+  });
+  h.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+  let walkTicks = 0;
+  for (let i = 0; i < 140; i++) {
+    const r = h.tick(makeObs({
+      dt: 0.10,
+      s1: i < 5 ? "in_vehicle" : "on_foot",
+      vehFrac: i < 5 ? 0.16 : 0.02,
+      traffic: i < 5 ? { egoCarVisible: true, egoCarCoverage: 0.60 } : { egoCarVisible: false, egoCarCoverage: 0 },
+      corridorRoad9: [0.0, 0.0, 0.0, 0.2, 0.8, 1.0, 0.9, 0.6, 0.3],
+      corridorDepth9: [0.5, 0.5, 0.6, 0.7, 0.8, 0.85, 0.8, 0.7, 0.6],
+    }));
+    if (r.done) break;
+    assert.equal(r.flags.lastMaskedInputs.length, 0);
+    if (r.action.tag === "pos:own_car_or_nonsedan_walkaway" && r.action.ly < -0.5) walkTicks++;
+  }
+  assert.ok(walkTicks >= 90, `Map-Card unsellableVehicle:true abort MUST sustain ~9.5s (~95 ticks) walkaway, got ${walkTicks}`);
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

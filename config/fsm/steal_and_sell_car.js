@@ -4522,7 +4522,7 @@
             mcTri += stepDt(ctx.obs);
           }
           let mcWalk = 0;
-          const mcWalkSec = (wpRes && wpRes.unsellableCommercial) ? 9.5 : 7.5;
+          const mcWalkSec = (wpRes && (wpRes.unsellableVehicle || wpRes.unsellableCommercial)) ? 9.5 : 7.5;
           while (mcWalk < mcWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
             if (mcWalk >= 0.8 && ctx.obs.s1 === "in_vehicle" && ctx.obs.engineRunning === true) {
               const C_mwk = globalThis.__FSM_DRIVING_CORE__;
@@ -5106,7 +5106,7 @@
                 rTri += stepDt(ctx.obs);
               }
               let rWalk = 0;
-              const rWalkSec = (reWp && reWp.unsellableCommercial) ? 9.5 : 7.5;
+              const rWalkSec = (reWp && (reWp.unsellableVehicle || reWp.unsellableCommercial)) ? 9.5 : 7.5;
               while (rWalk < rWalkSec && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water") {
                 cycleYielded = true;
                 yield computeRoadGuidedWalkawayAction(ctx.obs, 1.0);
